@@ -12,7 +12,7 @@ import subprocess
 from typing import Any
 
 # Cubin sections from ``cuobjdump --list-elf``, e.g. ``libtransformer_engine.4.sm_103a.cubin``.
-# The ``[af]`` group must stay: dropping the Blackwell ``a``/``f`` suffix yields the wrong arch.
+# The ``[af]`` group keeps the Blackwell suffix in the recorded architecture string.
 _ELF_ARCH = re.compile(r"\.sm_(\d+)([af]?)\.cubin")
 
 
@@ -38,7 +38,8 @@ def cuda_available() -> bool:
 
 
 def synchronize(output: Any = None) -> None:
-    """Block until all device work, including ``output``, has completed."""
+    """Block until all device work, including ``output``, has completed, or return
+    without blocking when cuda-python is absent."""
     _block_until_ready(output)
     runtime = _runtime()
     if runtime is None:
@@ -65,7 +66,7 @@ def _block_until_ready(value: Any) -> None:
 
 
 def profiler_start() -> bool:
-    """Start CUDA profiler capture, reporting whether it actually started."""
+    """Start CUDA profiler capture, reporting whether the call succeeded."""
     runtime = _runtime()
     if runtime is None:
         return False
@@ -75,7 +76,7 @@ def profiler_start() -> bool:
 
 
 def profiler_stop() -> bool:
-    """Stop CUDA profiler capture, reporting whether it stopped cleanly."""
+    """Stop CUDA profiler capture, reporting whether the call succeeded."""
     runtime = _runtime()
     if runtime is None:
         return False
@@ -142,7 +143,7 @@ def device_architecture() -> str | None:
 def build_architectures() -> dict[str, Any]:
     """Return the SASS architectures embedded in the loaded ``libtransformer_engine.so``.
 
-    Yields ``{"available": False, "reason": ...}`` when they cannot be read.
+    Returns ``{"available": False, "reason": ...}`` when they cannot be read.
     """
     from transformer_engine.common import _get_shared_object_file
 

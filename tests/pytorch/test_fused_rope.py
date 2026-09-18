@@ -77,15 +77,19 @@ def test_fused_rope(
     batch_size, head_num = 2, 64
 
     def setup(state):
+        generator = torch.Generator(device=device).manual_seed(1234)
         t = torch.rand(
             (seq_length - margin, batch_size, head_num, hidden_size),
             dtype=dtype,
             device=device,
+            generator=generator,
         )
 
         # Get arbitrary offsets to be used with RoPE for all the sequences
         sp = (
-            torch.randint(0, margin, (batch_size,), dtype=torch.int32, device=device)
+            torch.randint(
+                0, margin, (batch_size,), dtype=torch.int32, device=device, generator=generator
+            )
             if start_positions
             else None
         )
@@ -102,12 +106,6 @@ def test_fused_rope(
         emb = rotary_pos_emb(seq_length * cp_size)
         assert emb.is_contiguous()
         return {"t": t, "start_positions": sp, "emb": emb}
-
-    def reset(state):
-        # A no-op here (the cp_rank loop already clears `t.grad`); declared to
-        # exercise the runner's reset contract, whose presence pins this case to
-        # batchable=False / inner_iterations=1.
-        state["t"].grad = None
 
     def evaluate(state):
         t, emb, sp = state["t"], state["emb"], state["start_positions"]
@@ -126,10 +124,8 @@ def test_fused_rope(
             loss_fused = loss_func(output_fused)
             loss_fused.backward()
             grad_fused = t.grad.detach()
-            # detach() without clone(): the `t.grad = None` below is what keeps the
-            # capture alias-free -- the next backward() installs a fresh buffer
-            # instead of accumulating into what `grad_fused` aliases. Removing or
-            # reordering it silently corrupts every earlier capture.
+            # t.grad = None keeps grad_fused alias-free: the next backward() installs a
+            # fresh buffer instead of accumulating into what grad_fused aliases.
             t.grad = None
             outputs.append((output_fused, grad_fused))
         return tuple(outputs)
@@ -153,8 +149,7 @@ def test_fused_rope(
             loss_unfused = loss_func(output_unfused)
             loss_unfused.backward()
             grad_unfused = t.grad.detach()
-            # detach() without clone(); as in evaluate(), the `t.grad = None` below
-            # is what keeps the capture alias-free.
+            # As in evaluate().
             t.grad = None
             outputs.append((output_unfused, grad_unfused))
         return tuple(outputs)
@@ -165,7 +160,7 @@ def test_fused_rope(
             torch.testing.assert_close(grad_fused, grad_unfused)
             assert output_fused.is_contiguous()
 
-    return Case(setup=setup, evaluate=evaluate, reference=reference, verify=verify, reset=reset)
+    return Case(setup=setup, evaluate=evaluate, reference=reference, verify=verify, batchable=False)
 
 
 @pytest.mark.parametrize("margin", [10])
