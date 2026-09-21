@@ -68,6 +68,8 @@ run_pass() {
   local mxfp8="${5:-0}"
   local fused="${6:-0}"
   local overlap="${7:-0}"
+  local dtype_pass="${8:-0}"
+  local max_dtype="${9:-bfloat16}"
   local log="stdout_ep_${label}.txt"
   # The overlap passes compile CuTeDSL GEMMs on first use and need a longer timeout.
   local timeout_s="${TEST_TIMEOUT_S}"
@@ -80,6 +82,7 @@ run_pass() {
   # setsid + kill-after so SIGKILL takes down the whole process group, not just torchrun.
   NVTE_EP_ZERO_COPY="${zc}" NVTE_EP_EAGER="${eager}" NVTE_EP_OVERFLOW="${overflow}" \
     NVTE_EP_MXFP8_PASS="${mxfp8}" NVTE_EP_FUSED_PREPARE_DISPATCH="${fused}" NVTE_EP_OVERLAP="${overlap}" \
+    NVTE_EP_DTYPE_PASS="${dtype_pass}" NVTE_EP_MAX_TOKEN_DTYPE="${max_dtype}" \
     setsid timeout --foreground --kill-after="${KILL_AFTER_S}" --signal=TERM "${timeout_s}" \
     torchrun --standalone --nnodes=1 --nproc-per-node="${NUM_RANKS}" \
     "${SCRIPT}" 2>&1 | tee "${log}"
@@ -123,6 +126,9 @@ run_pass "default" 0
 run_pass "zero_copy" 1
 run_pass "eager" 0 1
 run_pass "overflow" 0 0 1
+# High-precision payload dtypes (bf16/fp16/fp32). Bootstrapped with the widest dtype (float32) so a
+# single pass covers every payload width; dtype_pass is the 7th arg, max_token_dtype the 8th.
+run_pass "dtypes" 0 0 0 0 0 0 1 float32
 # The MXFP8 pass uses per-expert alignment 256 for grouped MLP fusion. The backend caches it
 # process-wide, so its tests get their own passes (normal + zero-copy + eager IO). mxfp8 is the
 # 5th arg; eager is the 3rd.
