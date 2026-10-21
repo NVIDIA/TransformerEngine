@@ -260,6 +260,55 @@ def test_fa4_d256_seqused_backend_selection(monkeypatch, version, backward, expe
     assert bool(available[0]) is expected
 
 
+@pytest.mark.parametrize(
+    "capability,layout,mask,padded,backward,kv_heads,cp,expected",
+    [
+        pytest.param((12, 0), "thd", "padding", False, True, 4, False, False, id="compact-gqa"),
+        pytest.param((12, 0), "thd", "padding", True, True, 4, False, False, id="padded-gqa"),
+        pytest.param((12, 1), "thd", "padding", False, True, 1, False, False, id="sm121-mqa"),
+        pytest.param((12, 0), "bshd", "padding", False, True, 4, False, False, id="bshd-varlen"),
+        pytest.param((12, 0), "thd", "padding", True, False, 4, False, True, id="forward-only"),
+        pytest.param((12, 0), "thd", "padding", True, True, 8, False, True, id="mha"),
+        pytest.param((12, 0), "bshd", "causal", False, True, 4, False, True, id="fixed-length"),
+        pytest.param((12, 0), "bshd", "causal", False, True, 4, True, True, id="fixed-length-cp"),
+        pytest.param((10, 0), "thd", "padding", True, True, 4, False, True, id="sm100"),
+    ],
+)
+def test_fa4_sm12x_varlen_gqa_backend_selection(
+    monkeypatch, capability, layout, mask, padded, backward, kv_heads, cp, expected
+):
+    """Reject only FA4 varlen grouped-query backward on SM12x."""
+    monkeypatch.setattr(dpa_utils, "get_device_compute_capability", lambda device: capability)
+    monkeypatch.setattr(dpa_utils, "get_cudnn_version", lambda: (9, 29, 0))
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "v4_is_installed", True)
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "fa4_version", PkgVersion("4.0.0b33"))
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "v4_validate_head_dims", None)
+    params = dpa_utils.AttentionParams(
+        device=torch.device("cuda:0"),
+        qkv_dtype=torch.bfloat16,
+        qkv_layout="_".join([layout] * 3),
+        batch_size=2,
+        num_heads=8,
+        num_gqa_groups=kv_heads,
+        head_dim_qk=64,
+        head_dim_v=64,
+        max_seqlen_q=32,
+        max_seqlen_kv=32,
+        num_tokens_q=48,
+        num_tokens_kv=48,
+        attn_mask_type=mask,
+        pad_between_seqs=padded,
+        context_parallel=cp,
+        cp_size=2 if cp else 1,
+        deterministic=False,
+        is_training=False,
+        requires_backward=backward,
+    )
+    flash, _, _, _, _, available = dpa_utils.get_attention_backend(params)
+    assert bool(flash) is expected
+    assert bool(available[0]) is expected
+
+
 @pytest.mark.parametrize("changed_field", ["device", "requires_backward"])
 def test_thd_backend_cache_tracks_execution_context(monkeypatch, changed_field):
     selector = Mock(return_value=(False, None, False, None, True, [False, False, True]))
