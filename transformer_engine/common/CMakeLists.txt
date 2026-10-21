@@ -147,6 +147,17 @@ if(NOT arch_120_index EQUAL -1)
   endif()
 endif()
 
+# Check for architecture 121
+list(FIND CMAKE_CUDA_ARCHITECTURES "121" arch_121_index)
+if(NOT arch_121_index EQUAL -1)
+  if(CUDAToolkit_VERSION VERSION_LESS 12.9)
+    message(FATAL_ERROR "CUDA 12.9+ is required for SM121, but found CUDA ${CUDAToolkit_VERSION}")
+  endif()
+  list(REMOVE_ITEM CMAKE_CUDA_ARCHITECTURES "121")
+  list(APPEND NVTE_GENERIC_ARCHS "121")
+  list(APPEND NVTE_SPECIFIC_ARCHS "121f")
+endif()
+
 # Move remaining standard (pre-Blackwell) architectures into NVTE_STANDARD_ARCHS.
 # These are applied to all CUDA sources (both generic and arch-specific).
 set(NVTE_STANDARD_ARCHS ${CMAKE_CUDA_ARCHITECTURES})
