@@ -6,7 +6,7 @@ add_executable(test_util
                test_activation_table.cu
                test_nvrtc.cpp
                test_string.cpp
-               test_grouped_tma_workspace.cpp
+               test_grouped_tma_workspace_layout.cpp
                ../test_common.cu)
 
 
