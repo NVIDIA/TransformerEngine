@@ -40,6 +40,8 @@ from transformer_engine.common.CuTeDSL.utils_nvfp4 import (
     cvt_f32x8_to_fp4x8_sr,
     mul_cvt_bf16x8_to_fp4x8,
     mul_cvt_bf16x8_to_fp4x8_sr,
+    philox_seed_and_offset,
+    PhiloxState,
     row_major,
     thread_tile,
 )
@@ -353,7 +355,7 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         mAmaxRow: cute.Tensor,  # (M,) f32 per-row amax if ROW_SCALED_NVFP4, else (1,) global amax
         mAmaxCol: Optional[cute.Tensor],  # (1,) f32 global amax of the transposed output
         mNoop: cute.Pointer,  # f32 cast-noop flag; may be null, checked on device
-        mRngState: Optional[cute.Tensor],  # (2,) i64 Philox {seed, offset}
+        mRngState: Optional[PhiloxState],  # Philox {seed, offset} (philox_seed_and_offset)
         stream: CUstream,
     ):
         """AOT-compiled host entrypoint. `quantize_transpose_nvfp4_cutedsl.cuh` passes these
@@ -444,7 +446,7 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         mAmaxRow: cute.Tensor,
         mAmaxCol: Optional[cute.Tensor],
         mNoop: cute.Pointer,
-        mRngState: Optional[cute.Tensor],
+        mRngState: Optional[PhiloxState],
         tma_atom_in: cute.CopyAtom,
         tma_view_in: cute.Tensor,
         tma_atom_row: cute.CopyAtom,
@@ -477,7 +479,7 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         mS_col: Optional[cute.Tensor],
         mAmaxRow: cute.Tensor,
         mAmaxCol: Optional[cute.Tensor],
-        mRngState: Optional[cute.Tensor],
+        mRngState: Optional[PhiloxState],
         tma_atom_in: cute.CopyAtom,
         tma_view_in: cute.Tensor,
         tma_atom_row: cute.CopyAtom,
@@ -641,10 +643,11 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
                 + Int64(bidx) * self.THREADS
                 + Int64(bidy) * Int64(grid_dim_x) * self.THREADS
             )
+            rng_seed, rng_offset = philox_seed_and_offset(mRngState)
             rng = PhiloxRng(
-                seed=Uint64(mRngState[0]),
+                seed=rng_seed,
                 subsequence=Uint64(rng_sequence),
-                offset=Uint64(mRngState[1]),
+                offset=rng_offset,
             )
 
         # Main loop over tiles/stages in chunk

@@ -286,7 +286,12 @@ def test_stochastic_rounding(kernel, direction, monkeypatch):
     """Every 16-element block holds one exact 6.0, which makes the encode coefficient exactly 1.0,
     and the other elements are 2.75: 3/4 of the way from 2 to 3 on the E2M1 grid. Correct
     stochastic rounding sends them to 3 with probability 0.75 and is deterministic for a fixed
-    seed. The g2s cases force the g2s kernel with a 16-byte-aligned input or fast math."""
+    seed. The g2s cases force the g2s kernel with a 16-byte-aligned input or fast math.
+
+    Two quantizes captured in a CUDA graph and replayed on a doubled input must give the bytes of
+    two eager calls from the same generator state, so the kernels read the Philox seed and offset,
+    and the amax is recomputed, when the graph runs. The seed has its top bit set, so it must
+    reach the kernel intact both by value (eager) and through a pointer (replay)."""
     rowwise, columnwise = direction
     fast_math = kernel == "g2s-fastmath"
     monkeypatch.setenv("NVTE_USE_FAST_MATH", "1" if fast_math else "0")
@@ -304,6 +309,35 @@ def test_stochastic_rounding(kernel, direction, monkeypatch):
     try:
         out = extract_quantized_output(quantize(quantizer, x), shape, rowwise, columnwise)
         out_again = extract_quantized_output(quantize(quantizer, x), shape, rowwise, columnwise)
+
+        seed = 2**63 + SEED
+        graphed = [quantizer.make_empty(shape, dtype=x.dtype, device="cuda") for _ in range(2)]
+        eager_outs = [quantizer.make_empty(shape, dtype=x.dtype, device="cuda") for _ in range(2)]
+
+        def quantize_pair(outs):
+            for o in outs:
+                o.quantize_(x)
+
+        def extract(outs):
+            return [extract_quantized_output(o, shape, rowwise, columnwise) for o in outs]
+
+        # Leaves an amax that is stale once x doubles, unless the replay recomputes it.
+        quantize_pair(graphed)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            quantize_pair(graphed)
+        x.mul_(2)
+        torch.cuda.manual_seed(seed)
+        quantize_pair(eager_outs)
+        eager = extract(eager_outs)
+        torch.cuda.manual_seed(seed + 1)
+        quantize_pair(eager_outs)
+        other_seed = extract(eager_outs)
+        torch.cuda.manual_seed(seed)
+        graph.replay()
+        replay = extract(graphed)
+        graph.replay()
+        replay_again = extract(graphed)
     finally:
         set_cutedsl_backend(False)
     key = get_cfg_key(True, fast_math, False, columnwise)
@@ -320,6 +354,14 @@ def test_stochastic_rounding(kernel, direction, monkeypatch):
         assert bool(((nibbles == 4) | (nibbles == 5)).all()), f"{name}: probe outside {{2, 3}}"
         up_fraction = (nibbles == 5).float().mean().item()
         assert abs(up_fraction - 0.75) < 0.02, f"{name}: rounded up {up_fraction:.4f}, not 0.75"
+
+    for call, expected in enumerate(eager):
+        for name, value in expected.items():
+            assert torch.equal(replay[call][name], value), f"call {call}: {name}: replay differs"
+    for name in masks:
+        assert not torch.equal(eager[1][name], eager[0][name]), f"{name}: calls share draws"
+        assert not torch.equal(other_seed[0][name], eager[0][name]), f"{name}: seed is not used"
+        assert not torch.equal(replay_again[0][name], replay[0][name]), f"{name}: replays repeat"
 
 
 def _philox4x32(key, counter, rounds):

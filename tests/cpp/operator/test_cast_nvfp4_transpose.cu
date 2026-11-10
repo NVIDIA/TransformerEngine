@@ -1126,6 +1126,47 @@ void performTest(float (*OP)(const float),
     }
 
     compare_rowwise_amax(output, ref_amax);
+
+    // Stochastic rounding takes its seed and offset from kNVTEQuantizationConfigPhiloxState, when
+    // set, in place of the RNG state tensor: by value, or read from device memory as under CUDA
+    // graph capture. The tensor is then filled only for a kernel that reads it.
+    if (!use_4over6 && !row_scaled_nvfp4) {
+        Tensor zero_rng_state("zero_rng_state", std::vector<size_t>{2}, DType::kInt64);
+        Tensor offset("offset", std::vector<size_t>{1}, DType::kInt64);
+        offset.rowwise_cpu_dptr<int64_t>()[0] = 257;
+        offset.from_cpu();
+        const auto sr_data = [&](const Tensor &rng, const NVTEPhiloxState *philox_state) {
+            QuantizationConfigWrapper sr_config;
+            sr_config.set_stochastic_rounding(true);
+            sr_config.set_rng_state(rng.data());
+            sr_config.set_nvfp4_2d_quantization(is_2d_quantization);
+            if (philox_state != nullptr) {
+                sr_config.set_philox_state(*philox_state);
+            }
+            nvte_quantize(input.data(), output.data(), sr_config, 0);
+            output.to_cpu();
+            const auto *data =
+                reinterpret_cast<const uint8_t *>(output.rowwise_cpu_dptr<fp4e2m1>());
+            const auto *data_t =
+                reinterpret_cast<const uint8_t *>(output.columnwise_cpu_dptr<fp4e2m1>());
+            std::vector<uint8_t> bytes(data, data + rows * cols / 2);
+            bytes.insert(bytes.end(), data_t, data_t + rows * cols / 2);
+            return bytes;
+        };
+        const std::vector<uint8_t> from_tensor = sr_data(rng_state, nullptr);  // {123, 321}
+        NVTEPhiloxState by_value{};
+        by_value.seed_val = 123;
+        by_value.offset_val = 321;
+        NVTEPhiloxState captured{};
+        captured.captured = true;
+        captured.seed_ptr = static_cast<int64_t *>(rng_state.rowwise_dptr());
+        captured.offset_ptr = static_cast<int64_t *>(offset.rowwise_dptr());
+        captured.offset_intragraph = 64;
+        EXPECT_EQ(sr_data(zero_rng_state, &by_value), from_tensor);
+        EXPECT_EQ(sr_data(zero_rng_state, &captured), from_tensor);
+        by_value.seed_val = 124;
+        EXPECT_NE(sr_data(zero_rng_state, &by_value), from_tensor) << "the seed is not used";
+    }
 }
 
 // Columnwise-only 2D NVFP4 must match the columnwise half of both-directions output

@@ -16,6 +16,7 @@ from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 import tvm_ffi
 
 from transformer_engine.common.CuTeDSL.utils import device_compute_capability
+from transformer_engine.common.CuTeDSL.utils_nvfp4 import PhiloxState
 
 CUTEDSL_DEBUG_LOGGING = os.environ.get("CUTEDSL_DEBUG_LOGGING", "0") == "1"
 
@@ -108,14 +109,15 @@ class NVFP4QuantizeKernelBase(abc.ABC):
         mAmaxRow: cute.Tensor,
         mAmaxCol: Optional[cute.Tensor],
         mNoop: cute.Pointer,
-        mRngState: Optional[cute.Tensor],
+        mRngState: Optional[PhiloxState],
         stream: CUstream,
     ):
         """
         Compiled kernel entrypoint (decorate with @cute.jit).
         All NVFP4 quantize kernels must implement this interface because it is the contract of
         the C++ call site in `quantize_transpose_nvfp4_cutedsl.cuh`, which passes the arguments
-        in this exact order via tvm-ffi; a kernel must accept them even if it does not use them.
+        in this exact order via tvm-ffi, mRngState as its four fields; a kernel must accept them
+        even if it does not use them.
         """
 
 
@@ -153,9 +155,16 @@ class NVFP4QuantizeEntry(NVFP4QuantizeKernelBase):
         mAmaxRow: cute.Tensor,
         mAmaxCol: Optional[cute.Tensor],
         mNoop: cute.Pointer,
-        mRngState: Optional[cute.Tensor],
+        mRngSeed: cute.Pointer,
+        mRngOffset: cute.Pointer,
+        rng_seed_val: Int64,
+        rng_offset_val: Int64,
         stream: CUstream,
     ):
+        # Only stochastic rounding reads the Philox state, so no other kernel takes it.
+        mRngState = None
+        if cutlass.const_expr(self.cfg.USE_STOCHASTIC_ROUNDING):
+            mRngState = PhiloxState(mRngSeed, mRngOffset, rng_seed_val, rng_offset_val)
         args = (mX, mO_row, mS_row, mO_col, mS_col, mAmaxRow, mAmaxCol, mNoop, mRngState, stream)
         dispatched_to_specialized = False
         for kernel in self.specialized_kernels:
@@ -246,9 +255,14 @@ def compile_cutedsl_function_from_cfg(cfg):
     # is only a compile-time placeholder for the pointer the dispatcher passes at launch.
     noop_fake = cute.runtime.nullptr(Float32, mem_space=cutlass.AddressSpace.gmem, assumed_align=4)
 
-    # mRngState: Philox {seed, offset}; present (and consumed) only for stochastic rounding.
-    rng_state_fake = (
-        _gmem(Int64, (2,), stride_order=(0,), align=8) if cfg.USE_STOCHASTIC_ROUNDING else None
+    # mRngSeed / mRngOffset / rng_seed_val / rng_offset_val: the fields of the PhiloxState of
+    # stochastic rounding, unused otherwise. Like mNoop, the pointers may be null at launch, and the
+    # seed and offset are then the values themselves.
+    rng_seed_fake = cute.runtime.nullptr(
+        Int64, mem_space=cutlass.AddressSpace.gmem, assumed_align=8
+    )
+    rng_offset_fake = cute.runtime.nullptr(
+        Int64, mem_space=cutlass.AddressSpace.gmem, assumed_align=8
     )
 
     compiled = cute.compile(
@@ -261,7 +275,10 @@ def compile_cutedsl_function_from_cfg(cfg):
         amax_row_fake,  # mAmaxRow
         amax_col_fake,  # mAmaxCol
         noop_fake,  # mNoop
-        rng_state_fake,  # mRngState
+        rng_seed_fake,  # mRngSeed
+        rng_offset_fake,  # mRngOffset
+        Int64(0),  # rng_seed_val
+        Int64(0),  # rng_offset_val
         cute.runtime.make_fake_stream(),  # stream
         options="--enable-tvm-ffi",
     )

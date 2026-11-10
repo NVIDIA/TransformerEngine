@@ -32,6 +32,8 @@ from transformer_engine.common.CuTeDSL.utils_nvfp4 import (
     load_rows,
     pack_column_block,
     pack_row_block,
+    philox_seed_and_offset,
+    PhiloxState,
     row_major,
     thread_tile,
 )
@@ -175,7 +177,7 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         mAmaxRow: cute.Tensor,
         mAmaxCol: Optional[cute.Tensor],
         mNoop: cute.Pointer,
-        mRngState: Optional[cute.Tensor],
+        mRngState: Optional[PhiloxState],
         stream: CUstream,
     ):
         if cutlass.const_expr(CUTEDSL_DEBUG_LOGGING):
@@ -251,7 +253,7 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         mAmaxRow: cute.Tensor,
         mAmaxCol: cute.Tensor,
         mNoop: cute.Pointer,
-        mRngState: Optional[cute.Tensor],
+        mRngState: Optional[PhiloxState],
         NUM_TILES: Int32,
         ROWWISE_THR: cutlass.Constexpr,
     ):
@@ -369,8 +371,7 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         rng_seed = Uint64(0)
         rng_offset = Uint64(0)
         if cutlass.const_expr(STOCHASTIC):
-            rng_seed = Uint64(mRngState[0])
-            rng_offset = Uint64(mRngState[1])
+            rng_seed, rng_offset = philox_seed_and_offset(mRngState)
 
         # The first real load is inside the tile loop, so it cannot be hoisted above the
         # encode-scale chain; a prefetch can, and warms the first tile meanwhile.
