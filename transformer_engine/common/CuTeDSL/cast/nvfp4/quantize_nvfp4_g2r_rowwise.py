@@ -41,6 +41,7 @@ from .quantize_nvfp4_common import (
     CUTEDSL_DEBUG_LOGGING,
     NVFP4_BLOCK_SCALING_SIZE,
     noop_flag_is_set,
+    philox_seed_and_offset,
     NVFP4QuantizeConfig,
     NVFP4QuantizeKernelBase,
 )
@@ -131,7 +132,10 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
         mAmaxRow: cute.Tensor,
         mAmaxCol: Optional[cute.Tensor],  # Unused, kept for API compatibility
         mNoop: cute.Pointer,
-        mRngState: Optional[cute.Tensor],
+        mRngSeed: Optional[cute.Pointer],
+        mRngOffset: Optional[cute.Pointer],
+        rng_seed_val: Optional[Int64],
+        rng_offset_val: Optional[Int64],
         stream: CUstream,
     ):
         if cutlass.const_expr(CUTEDSL_DEBUG_LOGGING):
@@ -143,7 +147,17 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
         M, K = mX.shape
         tiler, _ = self._tv_layout()
         grid_x = cute.ceil_div(K, tiler[1])
-        args = (mX, mO_row, mS_row, mAmaxRow, mNoop, mRngState)
+        args = (
+            mX,
+            mO_row,
+            mS_row,
+            mAmaxRow,
+            mNoop,
+            mRngSeed,
+            mRngOffset,
+            rng_seed_val,
+            rng_offset_val,
+        )
         if cutlass.const_expr(self.cfg.USE_STOCHASTIC_ROUNDING):
             # Under SR the Philox chain, not DRAM, sets the pace, so the per-CTA prologue (amax
             # load, divides, coefficient table, barrier) is a real fraction of each CTA. Doubling
@@ -184,7 +198,10 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
         mS_row: cute.Tensor,
         mAmaxRow: cute.Tensor,
         mNoop: cute.Pointer,
-        mRngState: Optional[cute.Tensor],
+        mRngSeed: Optional[cute.Pointer],
+        mRngOffset: Optional[cute.Pointer],
+        rng_seed_val: Optional[Int64],
+        rng_offset_val: Optional[Int64],
         NUM_TILES: cutlass.Constexpr,
     ):
         """Device entry for the rowwise-only register kernel."""
@@ -238,8 +255,9 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
         rng_seed = Uint64(0)
         rng_offset = Uint64(0)
         if cutlass.const_expr(STOCHASTIC):
-            rng_seed = Uint64(mRngState[0])
-            rng_offset = Uint64(mRngState[1])
+            rng_seed, rng_offset = philox_seed_and_offset(
+                mRngSeed, mRngOffset, rng_seed_val, rng_offset_val
+            )
 
         # TODO(tdophung): load through the read-only path too once
         # https://github.com/NVIDIA/cutlass/issues/3726 is fixed.

@@ -48,6 +48,7 @@ from .quantize_nvfp4_common import (
     CUTEDSL_DEBUG_LOGGING,
     NVFP4_BLOCK_SCALING_SIZE,
     noop_flag_is_set,
+    philox_seed_and_offset,
     NVFP4QuantizeConfig,
     NVFP4QuantizeKernelBase,
 )
@@ -175,7 +176,10 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         mAmaxRow: cute.Tensor,
         mAmaxCol: Optional[cute.Tensor],
         mNoop: cute.Pointer,
-        mRngState: Optional[cute.Tensor],
+        mRngSeed: Optional[cute.Pointer],
+        mRngOffset: Optional[cute.Pointer],
+        rng_seed_val: Optional[Int64],
+        rng_offset_val: Optional[Int64],
         stream: CUstream,
     ):
         if cutlass.const_expr(CUTEDSL_DEBUG_LOGGING):
@@ -187,7 +191,20 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         mX = cute.make_tensor(mX.iterator.align(32), mX.layout)
         mO_col = cute.make_tensor(mO_col.iterator.align(32), mO_col.layout)
         M, K = mX.shape
-        args = (mX, mO_row, mS_row, mO_col, mS_col, mAmaxRow, mAmaxCol, mNoop, mRngState)
+        args = (
+            mX,
+            mO_row,
+            mS_row,
+            mO_col,
+            mS_col,
+            mAmaxRow,
+            mAmaxCol,
+            mNoop,
+            mRngSeed,
+            mRngOffset,
+            rng_seed_val,
+            rng_offset_val,
+        )
         # A strip tile needs every column of its CTAs to exist.
         strip_tiler, _ = cute.make_layout_tv(
             row_major(self._ROWWISE_STRIP_THR), row_major(self._ROWWISE_VAL)
@@ -251,7 +268,10 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         mAmaxRow: cute.Tensor,
         mAmaxCol: cute.Tensor,
         mNoop: cute.Pointer,
-        mRngState: Optional[cute.Tensor],
+        mRngSeed: Optional[cute.Pointer],
+        mRngOffset: Optional[cute.Pointer],
+        rng_seed_val: Optional[Int64],
+        rng_offset_val: Optional[Int64],
         NUM_TILES: Int32,
         ROWWISE_THR: cutlass.Constexpr,
     ):
@@ -369,8 +389,9 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         rng_seed = Uint64(0)
         rng_offset = Uint64(0)
         if cutlass.const_expr(STOCHASTIC):
-            rng_seed = Uint64(mRngState[0])
-            rng_offset = Uint64(mRngState[1])
+            rng_seed, rng_offset = philox_seed_and_offset(
+                mRngSeed, mRngOffset, rng_seed_val, rng_offset_val
+            )
 
         # The first real load is inside the tile loop, so it cannot be hoisted above the
         # encode-scale chain; a prefetch can, and warms the first tile meanwhile.
