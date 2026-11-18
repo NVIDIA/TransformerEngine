@@ -108,12 +108,14 @@ class _CPProjection:
         interleave_heads=None,
         validate_group=True,
         validation_state=None,
+        peer_cache=None,
     ):
         if head_dim <= 0 or (interleave_heads is not None and interleave_heads <= 0):
             raise ValueError("CP projection head dimensions must be positive")
         self.runtime, self.peer, self.head_dim = runtime, peer, head_dim
         self.interleave_heads = interleave_heads
         self.validate_group, self.validation_state = validate_group, validation_state
+        self.peer_cache = peer_cache
 
     def validate(self, linear, x, fp8_output, fp8_grad):
         weight = getattr(linear, "weight", None)
@@ -143,20 +145,62 @@ class _CPProjection:
             raise ValueError("CP projection input rows must be divisible by CP size")
 
     def forward(self, weight, x):
-        from mega_up import peer_write_gemm_thd, prepare_headshard_pull_gemm_thd
+        from mega_up import (
+            peer_write_gemm_thd,
+            prepare_peer_write_gemm_thd,
+            prepare_headshard_pull_gemm_thd,
+        )
 
         n, k = weight.shape
         d, p = self.head_dim, self.runtime.up
         if self.peer:
+            cache = (
+                self.peer_cache
+                if (
+                    self.interleave_heads is None
+                    and weight.is_contiguous()
+                    and not self.validate_group
+                )
+                else None
+            )
             if self.interleave_heads is not None:
                 weight = weight.view(3, self.interleave_heads, d, k).transpose(0, 1).reshape(n, k)
             weight = weight.contiguous()
-            y = peer_write_gemm_thd(
-                x.detach().contiguous().view(-1, k // d, d),
-                weight.detach(),
-                self.runtime,
-                validate_group=self.validate_group,
-            )
+            source = x.detach().contiguous().view(-1, k // d, d)
+            if cache is None:
+                y = peer_write_gemm_thd(
+                    source, weight.detach(), self.runtime, validate_group=self.validate_group
+                )
+            else:
+                # Bind only stable storage, not derived packed weights. In-place
+                # updates remain live; replacement/storage/geometry changes rebind.
+                key = (
+                    weight.data_ptr(),
+                    tuple(weight.shape),
+                    weight.stride(),
+                    weight.dtype,
+                    weight.device,
+                    id(self.runtime),
+                    source.shape[0],
+                    d,
+                )
+                entry = cache.get("binding")
+                if entry is None or entry[0] is not weight or entry[1] != key:
+                    prepared = prepare_peer_write_gemm_thd(
+                        weight.detach(),
+                        self.runtime,
+                        tokens=source.shape[0],
+                        heads=k // d,
+                        head_dim=d,
+                        validate_group=False,
+                    )
+                    entry = (weight, key, prepared)
+                    cache["binding"] = entry
+                # Cache eviction must not free storage used by an in-flight launch.
+                weight.record_stream(torch.cuda.current_stream(weight.device))
+                # Prepared Peer still allocates an owned output and leases/copies
+                # the arena on every call; no activation storage is cached here.
+                y = entry[2](source, validate_group=False)
             return y.reshape(-1, n // p).detach(), x, weight
         weight = weight.contiguous()
         pull = prepare_headshard_pull_gemm_thd(
@@ -225,6 +269,10 @@ class _CPAttention:
         self.heads, self.d = mha.num_attention_heads, mha.hidden_size_per_attention_head
         self.hidden = mha.proj.out_features
         self.qkv_width = mha.hidden_size_q + 2 * mha.hidden_size_kv
+        peer_cache = getattr(mha, "_megaup_peer_binding", None)
+        if peer_cache is None:
+            peer_cache = {}
+            object.__setattr__(mha, "_megaup_peer_binding", peer_cache)
         self.peer = _CPProjection(
             runtimes[0],
             True,
@@ -232,6 +280,7 @@ class _CPAttention:
             None if mha.qkv_weight_interleaved else self.heads,
             validate,
             contract,
+            peer_cache,
         )
         self.pull = _CPProjection(runtimes[1], False, self.d, validate_group=validate)
         self.to_sequence = self.to_rank = None

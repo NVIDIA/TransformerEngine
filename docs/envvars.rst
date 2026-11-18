@@ -277,7 +277,10 @@ backend-selection overview.
    the values; equivalent values preserve the fixed contract. Inference tensors without
    version counters bypass this cache. Writes bypassing the original tensor's version
    counter (including raw CUDA, ``.data``, or untracked storage-alias writes) are
-   unsupported. Weights, transposes and activations are not cached.
+   unsupported. Weight-derived tensors, transposes and activations are not cached.
+   After nested validation is disabled, one prepared QKV peer-write binding may be
+   retained for contiguous interleaved weights. It reads live original weight storage;
+   parameter, storage or geometry replacement rebuilds it. Each call still owns its output.
 
    This mode is a trusted prototype, not production-safe equivalent validation:
    rank divergence, local contract errors and later setup/allocation failures lose

@@ -1761,6 +1761,93 @@ def run_megaup_linear_hooks():
                 expected_calls = (1, 2 if need_dx else 0) if peer else (2 if need_dx else 0, 1)
                 assert (peers.call_count, pulls.call_count) == expected_calls
 
+        if peer and not interleave:
+            from mega_up import ops
+
+            linear.weight.requires_grad_(True)
+            cache = {}
+            cached_hook = _CPProjection(runtime, True, d, validate_group=False, peer_cache=cache)
+
+            def cached_forward(rows=m):
+                source = all_x[rank, :rows].clone().requires_grad_()
+                result = linear(source, _cp_projection=cached_hook)
+                expected = (all_x[:, :rows] @ linear.weight.detach().t())[
+                    :, :, rank * (n // cp) : (rank + 1) * (n // cp)
+                ].reshape(cp * rows, n // cp)
+                compare(result, expected)
+                return source, result
+
+            with patch.object(ops, "_bind_peer_write", wraps=ops._bind_peer_write) as bindings:
+                first_x, first_y = cached_forward()
+                second_x, second_y = cached_forward()
+                assert bindings.call_count == 1 and first_y.data_ptr() != second_y.data_ptr()
+                for source, result, retained in (
+                    (second_x, second_y, True),
+                    (second_x, second_y, False),
+                    (first_x, first_y, False),
+                ):
+                    source.grad = linear.weight.grad = None
+                    result.backward(all_dy[rank], retain_graph=retained)
+                    compare(source.grad, full_dy @ linear.weight.detach())
+                    compare(linear.weight.grad, full_dy.t() @ all_x[rank])
+                with torch.no_grad():
+                    linear.weight.add_(0.001)
+                _, updated = cached_forward()
+                assert bindings.call_count == 1  # Same storage reads live values.
+                del updated
+                old_weight = linear.weight
+                old_weight.grad = None
+                old_x, old_y = cached_forward()
+                linear.weight = torch.nn.Parameter(old_weight.detach().clone())
+                _, replaced = cached_forward()
+                assert bindings.call_count == 2
+                old_y.backward(all_dy[rank])
+                compare(old_x.grad, full_dy @ old_weight.detach())
+                compare(old_weight.grad, full_dy.t() @ all_x[rank])
+                del replaced, old_x, old_y, old_weight
+                linear.weight.data = linear.weight.detach().clone()
+                _, rebound = cached_forward()
+                assert bindings.call_count == 3
+                del rebound
+                _, resized = cached_forward(m // 2)
+                assert bindings.call_count == 4
+                del resized
+                # Requested validation and derived storage retain the uncached path.
+                checked = _CPProjection(runtime, True, d, peer_cache=cache)
+                linear(all_x[rank], _cp_projection=checked)
+                assert bindings.call_count == 5
+                linear.weight = torch.nn.Parameter(linear.weight.detach().t().contiguous().t())
+                linear(all_x[rank], _cp_projection=cached_hook)
+                linear(all_x[rank], _cp_projection=cached_hook)
+                assert bindings.call_count == 7
+
+            # Inference has no autograd tensor owner: eviction must protect an
+            # older weight still used on another stream, while outputs stay owned.
+            current = torch.cuda.current_stream()
+            first_stream, second_stream = torch.cuda.Stream(), torch.cuda.Stream()
+            with torch.no_grad():
+                linear.weight = torch.nn.Parameter(linear.weight.detach().contiguous())
+                expected_old = (all_x @ linear.weight.t())[
+                    :, :, rank * (n // cp) : (rank + 1) * (n // cp)
+                ].reshape(cp * m, n // cp)
+                first_stream.wait_stream(current)
+                with torch.cuda.stream(first_stream):
+                    old_output = linear(all_x[rank], _cp_projection=cached_hook)
+                old_identity = id(cache["binding"][0])
+                torch.manual_seed(812)
+                linear.weight = torch.nn.Parameter(torch.randn_like(linear.weight) * 0.02)
+                expected_new = (all_x @ linear.weight.t())[
+                    :, :, rank * (n // cp) : (rank + 1) * (n // cp)
+                ].reshape(cp * m, n // cp)
+                second_stream.wait_stream(current)
+                with torch.cuda.stream(second_stream):
+                    new_output = linear(all_x[rank], _cp_projection=cached_hook)
+                assert id(cache["binding"][0]) != old_identity
+                current.wait_stream(first_stream)
+                current.wait_stream(second_stream)
+                compare(old_output, expected_old)
+                compare(new_output, expected_new)
+
         linear.weight.requires_grad_(True)
         x = x.detach().requires_grad_()
         with torch.autocast("cuda", dtype=torch.float16), pytest.raises(ValueError, match="BF16"):
