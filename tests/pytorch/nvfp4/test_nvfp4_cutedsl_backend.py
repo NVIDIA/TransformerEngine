@@ -130,6 +130,13 @@ def get_cfg_key(stochastic_rounding, fast_math, row_scaled, columnwise):
     return f"cutedsl_nvfp4_sm{major * 10 + minor}_" + "_".join("1" if f else "0" for f in flags)
 
 
+def get_amax_key(dtype, columnwise_amax):
+    """Mirror of NVFP4GlobalAmaxConfig::to_key (compute_amax_nvfp4_cutedsl.cuh)."""
+    major, minor = device_compute_capability()
+    name = {torch.float32: "Float32", torch.float16: "Float16", torch.bfloat16: "BFloat16"}[dtype]
+    return f"cutedsl_nvfp4_amax_sm{major * 10 + minor}_{name}_{int(columnwise_amax)}"
+
+
 def extract_quantized_output(out, shape, rowwise, columnwise):
     """The bytes both backends must agree on. Scale padding is not written, so only the valid
     region of the scales is taken."""
@@ -168,11 +175,20 @@ def run_test_case(shape, rowwise, columnwise, row_scaled=False, x=None, stochast
     finally:
         set_cutedsl_backend(False)
 
-    # Guard against a silent CUDA fallback, which would compare CUDA against itself.
-    key = get_cfg_key(stochastic_rounding, fast_math, row_scaled, columnwise)
-    assert (
-        tvm_ffi.get_global_func(key, allow_missing=True) is not None
-    ), f"CuTeDSL kernel not registered for {key}; the backend fell back to CUDA"
+    # Guard against a silent CUDA fallback, which would compare CUDA against itself. The CuTeDSL
+    # quantize kernels take BF16 input.
+    if x.dtype == torch.bfloat16:
+        key = get_cfg_key(stochastic_rounding, fast_math, row_scaled, columnwise)
+        assert (
+            tvm_ffi.get_global_func(key, allow_missing=True) is not None
+        ), f"CuTeDSL kernel not registered for {key}; the backend fell back to CUDA"
+    # quantize_ computes the global amax with nvte_compute_amax, which the CuTeDSL backend serves
+    # outside row-scaled NVFP4.
+    if not row_scaled:
+        amax_key = get_amax_key(x.dtype, columnwise)
+        assert (
+            tvm_ffi.get_global_func(amax_key, allow_missing=True) is not None
+        ), f"CuTeDSL amax kernel not registered for {amax_key}; the amax fell back to CUDA"
 
     tag = f"{get_shape_id(shape)}/{get_direction_id((rowwise, columnwise))}"
     for name, cuda_bytes in cuda_output.items():
@@ -194,28 +210,65 @@ def test_row_scaled(fast_math, monkeypatch):
 
 
 @pytest.mark.parametrize("direction", DIRECTIONS, ids=get_direction_id)
-@pytest.mark.parametrize("kind", ["zero-blocks", "negative-zero-blocks", "all-zero"])
-def test_zero_blocks(kind, direction):
+@pytest.mark.parametrize("shape", [(256, 1024), (2080, 1056)], ids=get_shape_id)
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "zero-blocks",
+        "negative-zero-blocks",
+        "all-zero",
+        "all-negative-zero",
+        "inf",
+        "nan",
+        "subnormal",
+        "max-first",
+        "max-last",
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32], ids=str)
+def test_zero_blocks(dtype, kind, shape, direction):
     """Zero block amaxes (and, for all-zero, a zero global amax) hit the clamped reciprocal;
-    negative zero checks the sign of zero survives the scaling multiply as in CUDA."""
-    shape = (256, 1024)
+    negative zero checks the sign of zero survives the scaling multiply as in CUDA, and that the
+    global amax of an all-negative-zero input is +0. The other kinds feed the global amax an
+    infinity, NaNs, only subnormals, or the maximum at either end, which (2080, 1056) puts in a
+    partial last CTA tile of the amax kernel. FP16 and FP32 inputs are quantized by CUDA, so they
+    check the amax alone."""
     if kind == "all-zero":
-        x = torch.zeros(shape, dtype=torch.bfloat16, device="cuda")
+        x = torch.zeros(shape, dtype=dtype, device="cuda")
+    elif kind == "all-negative-zero":
+        x = torch.full(shape, -0.0, dtype=dtype, device="cuda")
     else:
-        x = generate_input(shape)
-        x.view(-1, NVFP4_BLOCK_SIZE)[::3].fill_(-0.0 if kind == "negative-zero-blocks" else 0.0)
+        x = generate_input(shape).to(dtype)
+        if kind == "inf":
+            x[3, 5], x[100, 7] = float("inf"), float("-inf")
+        elif kind == "nan":
+            x.view(-1)[::97] = float("nan")
+        elif kind == "subnormal":
+            # Without their exponent bits, the values are subnormals or zeros of either sign.
+            int_dtype, exponent_bits = {
+                torch.bfloat16: (torch.int16, 0x7F80),
+                torch.float16: (torch.int16, 0x7C00),
+                torch.float32: (torch.int32, 0x7F800000),
+            }[dtype]
+            x = (x.view(int_dtype) & ~exponent_bits).view(dtype)
+        elif kind in ("max-first", "max-last"):
+            x.view(-1)[0 if kind == "max-first" else -1] = 1024.0
+        else:
+            x.view(-1, NVFP4_BLOCK_SIZE)[::3].fill_(-0.0 if kind == "negative-zero-blocks" else 0.0)
     run_test_case(shape, *direction, x=x)
 
 
 @pytest.mark.parametrize("direction", DIRECTIONS, ids=get_direction_id)
-def test_unaligned_input_uses_g2s(direction):
+@pytest.mark.parametrize("shape", [(256, 384), (2080, 1056)], ids=get_shape_id)
+def test_unaligned_input_uses_g2s(shape, direction):
     """A 16-byte-aligned input is not eligible for the g2r kernels' 32-byte loads, so the g2s
-    kernel serves it."""
-    shape = (256, 384)
+    kernel serves it, and the amax kernel's first 32-byte vector holds only half of it. The maximum
+    is the last element, which (2080, 1056) puts in a partial last CTA tile of the amax kernel."""
     rows, cols = shape
     buffer = torch.empty(rows * cols + 8, dtype=torch.bfloat16, device="cuda")
     x = buffer[8:].view(shape)
     x.copy_(generate_input(shape))
+    x.view(-1)[-1] = 1024.0
     assert x.data_ptr() % 32 == 16
     run_test_case(shape, *direction, x=x)
 
@@ -265,7 +318,8 @@ def test_cast_noop_flag(flag_is_set):
     set_cutedsl_backend(True)
     try:
         expected = extract_quantized_output(quantize(quantizer, x), shape, True, False)
-        out = quantize(quantizer, generate_input(shape, seed=SEED + 1))
+        # Twice another input, so that its amax is not x's and one written under the flag shows.
+        out = quantize(quantizer, 2 * generate_input(shape, seed=SEED + 1))
         before = extract_quantized_output(out, shape, True, False)
         quantize(quantizer, x, noop_flag=flag, out=out)
         after = extract_quantized_output(out, shape, True, False)
@@ -273,7 +327,7 @@ def test_cast_noop_flag(flag_is_set):
         set_cutedsl_backend(False)
 
     reference = before if flag_is_set else expected
-    for name in ("rowwise data", "rowwise scales"):
+    for name in ("rowwise data", "rowwise scales", "rowwise amax"):
         assert torch.equal(after[name], reference[name]), f"{name} differ"
 
 

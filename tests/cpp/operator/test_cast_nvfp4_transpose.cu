@@ -24,6 +24,7 @@
 #include <transformer_engine/cast.h>
 #include <transformer_engine/activation.h>
 #include <transformer_engine/hadamard_transform.h>
+#include <transformer_engine/recipe.h>
 #include "../test_common.h"
 #include "transformer_engine/transformer_engine.h"
 
@@ -1166,6 +1167,46 @@ void performTest(float (*OP)(const float),
         EXPECT_EQ(sr_data(zero_rng_state, &captured), from_tensor);
         by_value.seed_val = 124;
         EXPECT_NE(sr_data(zero_rng_state, &by_value), from_tensor) << "the seed is not used";
+    }
+
+    // nvte_compute_amax replaces the output's amaxes, here the golden amax, with the amax of the
+    // input's elements [begin, end), or leaves them under the noop flag. The two elements at each
+    // end are made the largest, each larger than those it encloses, so each range's amax is one of
+    // them: a range that starts or ends inside a vector must read its elements there and no
+    // others. Each call must leave the next one a clean start.
+    if (!row_scaled_nvfp4) {
+        InputType *input_vals = input.rowwise_cpu_dptr<InputType>();
+        const size_t numel = rows * cols;
+        input_vals[0] = static_cast<InputType>(1024.0f);
+        input_vals[1] = static_cast<InputType>(256.0f);
+        input_vals[numel - 2] = static_cast<InputType>(128.0f);
+        input_vals[numel - 1] = static_cast<InputType>(512.0f);
+        input.from_cpu();
+        Tensor noop("noop", std::vector<size_t>{1}, DType::kFloat32);
+        noop.rowwise_cpu_dptr<float>()[0] = 1.0f;
+        noop.from_cpu();
+        QuantizationConfigWrapper noop_config;
+        noop_config.set_noop_tensor(noop.data());
+        const std::tuple<size_t, size_t, bool, float> element_ranges[] = {
+            {0, numel, false, 1024.0f},
+            {1, numel, false, 512.0f},
+            {0, numel, true, 512.0f},  // noop: the amaxes stay those of the range before
+            {0, 0, false, 0.0f},
+            {1, numel - 1, false, 256.0f},
+            {2, numel - 1, false, 128.0f}};
+        for (const auto &[begin, end, skip, expected_amax] : element_ranges) {
+            TensorWrapper elements(static_cast<InputType *>(input.rowwise_dptr()) + begin,
+                                   std::vector<size_t>{end - begin}, input.dtype());
+            nvte_compute_amax_with_config(elements.data(), output.data(),
+                                          skip ? static_cast<NVTEQuantizationConfig>(noop_config)
+                                               : nullptr,
+                                          0);
+            output.to_cpu();
+            EXPECT_EQ(output.cpu_rowwise_amax_ptr<float>()[0], expected_amax)
+                << "elements [" << begin << ", " << end << ")" << (skip ? " under noop" : "");
+            EXPECT_EQ(output.cpu_columnwise_amax_ptr<float>()[0], expected_amax)
+                << "elements [" << begin << ", " << end << ")" << (skip ? " under noop" : "");
+        }
     }
 }
 

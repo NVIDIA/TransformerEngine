@@ -11,11 +11,15 @@ from typing import Optional
 
 import cutlass
 from cutlass import cute
-from cutlass import BFloat16, Boolean, Float4E2M1FN, Float8E4M3FN, Float32, Int64
+from cutlass import BFloat16, Boolean, Float4E2M1FN, Float8E4M3FN, Float16, Float32, Int64
 from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 import tvm_ffi
 
-from transformer_engine.common.CuTeDSL.utils import device_compute_capability
+from transformer_engine.common.CuTeDSL.utils import (
+    device_compute_capability,
+    str_to_cutlass_dtype,
+    tvm_ffi_function,
+)
 from transformer_engine.common.CuTeDSL.utils_nvfp4 import PhiloxState
 
 CUTEDSL_DEBUG_LOGGING = os.environ.get("CUTEDSL_DEBUG_LOGGING", "0") == "1"
@@ -351,5 +355,55 @@ def get_nvfp4_quantization_function(
     # side already passes the arguments positionally, so the wrapper is pure launch overhead.
     native = getattr(compiled, "__tvm_ffi_object__", lambda: None)()
     tvm_ffi.register_global_func(fn_name, native if native is not None else compiled, override=True)
+
+    return True
+
+
+def get_nvfp4_global_amax_function(fn_name: str, dtype: str, columnwise_amax: bool) -> bool:
+    """Compile the kernels computing the global amax of an input of `dtype`, which also write the
+    columnwise amax if `columnwise_amax`, and register them under EXACTLY `fn_name`. Returns as
+    get_nvfp4_quantization_function does."""
+
+    # Already registered (e.g. by a prior call) -> supported.
+    if tvm_ffi.get_global_func(fn_name, allow_missing=True) is not None:
+        return True
+
+    major, minor = device_compute_capability()
+    if major < 10:
+        logger.warning(
+            "CuTeDSL NVFP4 backend requires compute capability >= 10.0 (Blackwell), "
+            "but detected %d.%d; falling back to the CUDA C++ kernels.",
+            major,
+            minor,
+        )
+        return False
+
+    input_dtype = str_to_cutlass_dtype(dtype)
+    if input_dtype not in (Float32, Float16, BFloat16):
+        logger.warning(
+            "CuTeDSL NVFP4 global amax takes FP32, FP16 or BF16 input, not %s; falling back to "
+            "the CUDA C++ kernels.",
+            dtype,
+        )
+        return False
+
+    # pylint: disable-next=import-outside-toplevel
+    from .quantize_nvfp4_amax import compile_global_amax_function
+
+    logger.debug(
+        "Compiling CuTeDSL NVFP4 global amax kernels (input: %s, columnwise amax: %s)",
+        dtype,
+        columnwise_amax,
+    )
+    try:
+        compiled = compile_global_amax_function(input_dtype, columnwise_amax=columnwise_amax)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        logger.warning(
+            "CuTeDSL NVFP4 global amax compilation failed, falling back to the CUDA C++ "
+            "kernels: %s",
+            e,
+        )
+        return False
+    tvm_ffi.register_global_func(fn_name, tvm_ffi_function(compiled), override=True)
 
     return True
