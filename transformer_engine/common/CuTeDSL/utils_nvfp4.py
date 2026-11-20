@@ -231,6 +231,13 @@ def mul_cvt_bf16x8_to_fp4x8_sr(
     )
 
 
+@cute.jit
+def zero_b32() -> Int32:
+    """A zero the packed abs-max can start from. As a literal it would be folded into an
+    immediate operand, which max.xorsign.abs.bf16x2 does not accept."""
+    return cute.arch.inline_ptx("mov.b32 {$w0}, 0;", write_only_types=[Int32])
+
+
 # --- Register-resident (g2r) kernels: the numeric core ---
 #
 # A 16-element block is eight packed bf16 words; word h holds element 2h in its low half and
