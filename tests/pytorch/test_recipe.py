@@ -444,12 +444,14 @@ class TestFP8Recipe:
             amax_history_len=amax_history_len, amax_compute_algo=amax_compute_algo
         )
         fp8_max = transformer_engine.common.recipe.Format.E4M3.value.max_fwd
-        history = torch.rand(amax_history_len, 1, device="cuda") * 2 + 0.5
-        history[0] = 0.0 if amax_case == "zero_current" else 3.0  # the current slot
+        # Column 0 carries the case; column 1 is a control with a positive amax that must update.
+        history = torch.rand(amax_history_len, 2, device="cuda") * 2 + 0.5
+        history[0, 0] = 0.0 if amax_case == "zero_current" else 3.0  # the current slot
+        history[0, 1] = 2.0
         if amax_case == "inf_entry":
-            history[amax_history_len // 2] = torch.inf
+            history[amax_history_len // 2, 0] = torch.inf
         fused_history, unfused_history = history.clone(), history.clone()
-        fused_scale = torch.full((1,), 7.0, device="cuda")
+        fused_scale = torch.tensor([7.0, 5.0], device="cuda")
         unfused_scale = fused_scale.clone()
         tex.fused_amax_and_scale_update_after_reduction(
             fused_history[0].clone().view(-1),
