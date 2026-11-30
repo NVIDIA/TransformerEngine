@@ -80,6 +80,14 @@ This is a significant overhead compared to other recipes, which typically requir
 
 *Figure 4: FP8 quantization with current scaling recipe - two tensor reads are needed, one to compute amax and one to apply the scaling factor and cast to FP8.*
 
+**Scope of the amax**
+
+The ``amax`` is computed over the whole tensor being quantized, so the scaling factor, and with it the FP8 value of each element, depends on the largest absolute value anywhere in that tensor.
+When a ``Linear`` layer quantizes its input, that tensor holds every token of the micro-batch on that rank: all of its sequences, including later positions of the same sequence.
+When attention runs in FP8 with current scaling (``fp8_dpa=True`` in the recipe, off by default; ``NVTE_DPA_FP8_RECIPE`` can select another recipe for attention) and receives Q, K and V in higher precision, it quantizes them together with one ``amax``.
+So the FP8 value of one token can depend on other tokens in the same micro-batch.
+For tensors that are gathered across nodes, the ``amax`` is also reduced across those nodes (see *Amax reduction* below).
+
 
 Transpose handling
 ------------------
