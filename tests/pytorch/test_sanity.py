@@ -1235,7 +1235,7 @@ def test_sanity_fused_wgrad_none_on_multiple_devices(module, zero_out_wgrad):
     "module", ["Linear", "LayerNormLinear", "LayerNormMLP", "GroupedLinear", "ops.Linear"]
 )
 @pytest.mark.parametrize("zero_out_wgrad", all_boolean)
-def test_sanity_shared_fused_wgrad_returns_none(module, zero_out_wgrad):
+def test_fused_wgrad_after_multiple_forwards_returns_none(module, zero_out_wgrad):
     """Two uses of a weight accumulate in main_grad without a tensor .grad."""
     dtype, hidden, tokens = torch.bfloat16, 128, 64
     torch.manual_seed(seed)
