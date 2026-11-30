@@ -87,6 +87,20 @@ Execute the following command to install the latest development build of Transfo
 
   pip3 install --no-build-isolation git+https://github.com/NVIDIA/TransformerEngine.git@main
 
+.. note::
+
+   The development build includes the ``nccl_ep`` extension, which requires
+   NCCL 2.31.2 or later headers. Building against an older NCCL (for example
+   the 2.30.x shipped in the 26.08 NVIDIA PyTorch container) fails with
+   compile errors in ``nccl_ep.cc``. If the system NCCL is older, install a
+   newer release and point ``NCCL_HOME`` at it -- Transformer Engine's NCCL
+   lookup prefers the system installation over pip packages:
+
+   .. code-block:: bash
+
+      pip3 install "nvidia-nccl-cu13>=2.31.2"
+      export NCCL_HOME=$(python -c "import nvidia.nccl, os; print(os.path.dirname(nvidia.nccl.__file__))")
+
 This will automatically detect if any supported deep learning frameworks are installed and build Transformer Engine support for them. To explicitly specify frameworks, set the environment variable `NVTE_FRAMEWORK` to a comma-separated list (e.g. `NVTE_FRAMEWORK=jax,pytorch`). To only build the framework-agnostic C++ API, set `NVTE_FRAMEWORK=none`.
 
 In order to install a specific PR, execute (after changing NNN to the PR number):
