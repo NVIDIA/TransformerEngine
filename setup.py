@@ -31,6 +31,7 @@ from build_tools.utils import (
     min_python_version_str,
     mpi_home_path,
     nccl_ep_enabled,
+    nccl_include_path,
     get_max_jobs_for_parallel_build,
     nvcc_path,
     nvshmem_home_path,
@@ -126,6 +127,10 @@ def setup_common_extension() -> CMakeExtension:
         cmake_flags.append(f"-DNCCL_INCLUDE_DIR={nccl_home}/include")
     else:
         cmake_flags.append("-DNVTE_WITH_NCCL_EP=OFF")
+        # CMake only searches the interpreter's platlib, which excludes the build environment
+        # of an isolated build.
+        if (nccl_include_dir := nccl_include_path()) is not None:
+            cmake_flags.append(f"-DNCCL_INCLUDE_DIR={nccl_include_dir}")
 
     # Add custom CMake arguments from environment variable
     nvte_cmake_extra_args = os.getenv("NVTE_CMAKE_EXTRA_ARGS")
