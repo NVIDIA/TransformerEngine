@@ -288,10 +288,9 @@ cublasMpMatmulAlgoType_t cublasmp_algo(NVTECommGemmAlgoType algo) {
 }
 
 void cublasmp_gemm(InitMatricesFn init_matrices_fn, NVTECommGemmCtx* ctx, NVTECommGemmAlgoType algo,
-                   int64_t m, int64_t n, int64_t k, const Tensor* a, const Tensor* b,
-                   const Tensor* d, const Tensor* bias, const Tensor* pre_act_out, bool transa,
-                   bool transb, bool grad, bool accumulate, int comm_sm_count,
-                   cudaStream_t main_stream) {
+                   int64_t m, int64_t n, int64_t k, const Tensor* a, const Tensor* b, Tensor* d,
+                   const Tensor* bias, const Tensor* pre_act_out, bool transa, bool transb,
+                   bool grad, bool accumulate, int comm_sm_count, cudaStream_t main_stream) {
   const bool tensor_scaling =
       is_tensor_scaling(a->scaling_mode) && is_tensor_scaling(b->scaling_mode);
   const bool mxfp8 = is_mxfp_scaling(a->scaling_mode) && is_mxfp_scaling(b->scaling_mode);
@@ -626,6 +625,11 @@ void cublasmp_gemm(InitMatricesFn init_matrices_fn, NVTECommGemmCtx* ctx, NVTECo
       std::apply(cublasMpMatmul,
                  std::tuple_cat(args, std::tuple{ctx->workspace, ctx->workspace_size,
                                                  workspace_host.data(), workspace_host.size()})));
+
+  // Like cublaslt_gemm.cu: an FP8 output's scale_inv follows the scale the GEMM quantized it with.
+  if (is_fp8_dtype(d->dtype()) && d->scale_inv.dptr) {
+    update_tensor_scale_inv(d, main_stream);
+  }
 }
 
 }  // namespace
