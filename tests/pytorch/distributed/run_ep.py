@@ -282,6 +282,8 @@ class _EpTestCase(unittest.TestCase):
         top_k=TOP_K,
         dispatch_fwd_quant_recipe=None,
         combine_bwd_quant_recipe=None,
+        combine_fwd_quant_recipe=None,
+        dispatch_bwd_quant_recipe=None,
     ):
         # Primitive/count/overflow tests explicitly cover the unpadded path.
         # The MXFP8 pass overrides this with alignment=256 for grouped MLP fusion.
@@ -297,6 +299,8 @@ class _EpTestCase(unittest.TestCase):
             drop_on_overflow=OVERFLOW,
             dispatch_fwd_quant_recipe=dispatch_fwd_quant_recipe,
             combine_bwd_quant_recipe=combine_bwd_quant_recipe,
+            combine_fwd_quant_recipe=combine_fwd_quant_recipe,
+            dispatch_bwd_quant_recipe=dispatch_bwd_quant_recipe,
         )
 
     def _make_buffer_from_config(self, config):
@@ -311,6 +315,8 @@ class _EpTestCase(unittest.TestCase):
             payload_dtype=config.payload_dtype,
             dispatch_fwd_quant_recipe=config.dispatch_fwd_quant_recipe,
             combine_bwd_quant_recipe=config.combine_bwd_quant_recipe,
+            combine_fwd_quant_recipe=config.combine_fwd_quant_recipe,
+            dispatch_bwd_quant_recipe=config.dispatch_bwd_quant_recipe,
         )
 
     def _make_buffer(
@@ -319,12 +325,16 @@ class _EpTestCase(unittest.TestCase):
         top_k=TOP_K,
         dispatch_fwd_quant_recipe=None,
         combine_bwd_quant_recipe=None,
+        combine_fwd_quant_recipe=None,
+        dispatch_bwd_quant_recipe=None,
     ):
         config = self._make_config(
             alignment=alignment,
             top_k=top_k,
             dispatch_fwd_quant_recipe=dispatch_fwd_quant_recipe,
             combine_bwd_quant_recipe=combine_bwd_quant_recipe,
+            combine_fwd_quant_recipe=combine_fwd_quant_recipe,
+            dispatch_bwd_quant_recipe=dispatch_bwd_quant_recipe,
         )
         return self._make_buffer_from_config(config)
 
@@ -731,6 +741,151 @@ class TestEP(_EpTestCase):
         torch.testing.assert_close(
             _degroup_mxfp8(g_mx).float(), src_bf.grad.float()[:n], atol=5e-2, rtol=5e-2
         )
+
+    # MXFP8 combine-direction wire format (forward combine and dispatch backward)
+
+    # Identity inputs lie in [0.1, 0.91] per row, so no value is subnormal after MXFP8 scaling and
+    # a round-to-nearest E4M3 cast (3 mantissa bits) is off by at most 2^-4 relative.
+    _MXFP8_WIRE_RTOL = 0.07
+    _MXFP8_WIRE_ATOL = 1e-3
+
+    def _combine_identity(self, buf, tokens, topk_idx, w):
+        """Dispatch the identity inputs through ``buf`` and combine the weighted recv tokens."""
+        recv_t, recv_w, _ = ep_dispatch(buf, tokens, topk_idx, w)
+        return ep_combine(buf, self._expert_out(self._weighted(recv_t, recv_w)))
+
+    @_eager_test_include
+    @_zero_copy_test_include
+    @_mxfp8_align_test
+    def test_combine_fwd_mxfp8_wire(self):
+        """combine_fwd_quant_recipe=MXFP8 sends the combine rows as MXFP8. The BF16 result is
+        within the MXFP8 bound of the BF16 combine and differs from it, which shows that the wire
+        format took effect. With the option off, the combine is exact (top_k slots of x/top_k sum
+        back to x)."""
+        self._require_mxfp8_shapes()
+        topk_idx, tokens, w = _make_identity_inputs(self.cfg.rank, self.cfg.ep_size)
+        out_bf = self._combine_identity(self._make_buffer(alignment=256), tokens, topk_idx, w)
+        buf_mx = self._make_buffer(combine_fwd_quant_recipe=MXFP8BlockScaling(), alignment=256)
+        out_mx = self._combine_identity(buf_mx, tokens, topk_idx, w)
+        torch.cuda.synchronize()
+        self.assertEqual(out_mx.dtype, torch.bfloat16)
+        self.assertTrue(torch.equal(out_bf, tokens), "BF16 combine must stay bit-exact")
+        torch.testing.assert_close(
+            out_mx.float(),
+            out_bf.float(),
+            rtol=self._MXFP8_WIRE_RTOL,
+            atol=self._MXFP8_WIRE_ATOL,
+        )
+        self.assertFalse(torch.equal(out_mx, out_bf), "MXFP8 combine wire format had no effect")
+
+    @_eager_test_include
+    @_zero_copy_test_include
+    @_mxfp8_align_test
+    def test_dispatch_bwd_mxfp8_wire(self):
+        """dispatch_bwd_quant_recipe=MXFP8 sends the token grads back as MXFP8. With
+        0.5*||recv||^2 each recv slot's grad is its token, so the grad of tokens is TOP_K * tokens:
+        bit-exact in BF16, and within the MXFP8 bound (and different) with the option on. The
+        routing-weight grads do not go through the token wire format and must match exactly."""
+        self._require_mxfp8_shapes()
+        topk_idx, tokens, w = _make_identity_inputs(self.cfg.rank, self.cfg.ep_size)
+
+        def run(buf):
+            tokens_p = tokens.detach().clone().requires_grad_(True)
+            w_p = w.detach().clone().requires_grad_(True)
+            rt, rw, _ = ep_dispatch(buf, tokens_p, topk_idx, w_p)
+            rt = self._stage_grad_symm(rt)
+            rw = self._stage_grad_symm(rw)
+            (0.5 * (rt.float() ** 2).sum() + rw.float().sum()).backward()
+            torch.cuda.synchronize()
+            return tokens_p.grad, w_p.grad
+
+        g_bf, gw_bf = run(self._make_buffer(alignment=256))
+        g_mx, gw_mx = run(
+            self._make_buffer(dispatch_bwd_quant_recipe=MXFP8BlockScaling(), alignment=256)
+        )
+        self.assertEqual(g_mx.dtype, torch.bfloat16)
+        self.assertTrue(
+            torch.equal(g_bf, tokens * float(TOP_K)), "BF16 dispatch backward must stay bit-exact"
+        )
+        torch.testing.assert_close(
+            g_mx.float(), g_bf.float(), rtol=self._MXFP8_WIRE_RTOL, atol=self._MXFP8_WIRE_ATOL
+        )
+        self.assertFalse(
+            torch.equal(g_mx, g_bf), "MXFP8 dispatch-backward wire format had no effect"
+        )
+        torch.testing.assert_close(gw_mx, gw_bf, rtol=0, atol=0)
+
+    @_mxfp8_align_test
+    def test_combine_mxfp8_wire_both_directions(self):
+        """Both options on one buffer: the forward combine and the dispatch backward both run with
+        the MXFP8 wire format in the same step, and the default call (no wire argument) of the raw
+        combine binding equals an explicit wire_mxfp8=False bit for bit."""
+        self._require_mxfp8_shapes()
+        topk_idx, tokens, w = _make_identity_inputs(self.cfg.rank, self.cfg.ep_size)
+        buf = self._make_buffer(
+            combine_fwd_quant_recipe=MXFP8BlockScaling(),
+            dispatch_bwd_quant_recipe=MXFP8BlockScaling(),
+            alignment=256,
+        )
+        tokens_p = tokens.detach().clone().requires_grad_(True)
+        recv_t, recv_w, _ = ep_dispatch(buf, tokens_p, topk_idx, w)
+        out = ep_combine(buf, self._weighted(recv_t, recv_w))
+        (0.5 * (out.float() ** 2).sum()).backward()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            out.float(), tokens.float(), rtol=self._MXFP8_WIRE_RTOL, atol=self._MXFP8_WIRE_ATOL
+        )
+        # d/dtokens of 0.5*||combine(dispatch(x) * w)||^2 with w = 1/TOP_K is out; two MXFP8 hops.
+        torch.testing.assert_close(
+            tokens_p.grad.float(),
+            tokens.float(),
+            rtol=2 * self._MXFP8_WIRE_RTOL,
+            atol=2 * self._MXFP8_WIRE_ATOL,
+        )
+
+        # Raw binding: default (no wire argument) == explicit False, bit for bit.
+        buf_bf = self._make_buffer(alignment=256)
+        recv_t, recv_w, _ = ep_dispatch(buf_bf, tokens, topk_idx, w)
+        expert_out = self._weighted(recv_t, recv_w)
+        layer_args = (buf_bf.top_k, buf_bf.alignment, buf_bf.topk_idx_dtype)
+        res_default = torch.empty_like(tokens)
+        res_off = torch.empty_like(tokens)
+        tex.ep_combine(buf_bf.handle_mem, expert_out, res_default, *layer_args)
+        tex.ep_combine(buf_bf.handle_mem, expert_out, res_off, *layer_args, False)
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(res_default, res_off))
+        self.assertTrue(torch.equal(res_off, tokens))
+
+    @_mxfp8_align_test
+    def test_combine_mxfp8_wire_rejects_invalid(self):
+        """Invalid MXFP8 wire configurations fail with a clear error before any communication."""
+        from transformer_engine.common.recipe import Float8CurrentScaling
+
+        for name in ("combine_fwd_quant_recipe", "dispatch_bwd_quant_recipe"):
+            with self.subTest(option=name, case="recipe"):
+                with self.assertRaisesRegex(NotImplementedError, "MXFP8BlockScaling only"):
+                    self._make_buffer(alignment=256, **{name: Float8CurrentScaling()})
+            with self.subTest(option=name, case="hidden"):
+                with self.assertRaisesRegex(ValueError, "multiple of 512"):
+                    EpBuffer(
+                        top_k=TOP_K,
+                        max_tokens_per_rank=TOKENS_PER_RANK,
+                        hidden_dim=HIDDEN_DIM + 256,
+                        num_local_experts=NUM_LOCAL_EXPERTS,
+                        recv_capacity_per_rank=None if EAGER else self.cfg.recv_capacity_per_rank,
+                        alignment=256,
+                        **{name: MXFP8BlockScaling()},
+                    )
+        # The C++ backend checks the token dtype before it issues the NCCL EP call, so every rank
+        # raises locally and the group stays in step.
+        buf = self._make_buffer(alignment=256)
+        rows = self.cfg.recv_capacity_per_rank
+        expert_out = torch.zeros(rows, HIDDEN_DIM, dtype=torch.float32, device=self.cfg.device)
+        result = torch.empty(
+            TOKENS_PER_RANK, HIDDEN_DIM, dtype=torch.float32, device=self.cfg.device
+        )
+        with self.assertRaisesRegex(RuntimeError, "requires BF16 input and output tokens"):
+            tex.ep_combine(buf.handle_mem, expert_out, result, TOP_K, 256, torch.int32, True)
 
     @_zero_copy_test_include
     def test_zero_copy_pool_auto_alloc(self):

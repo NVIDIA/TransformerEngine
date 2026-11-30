@@ -132,6 +132,51 @@ class ScopedHandle {
   bool owned_;
 };
 
+// MXFP8 combine packs each row as [FP8 hidden | E8M0 hidden/32]; NCCL EP needs that row
+// 16-byte aligned, i.e. hidden % 512 == 0.
+constexpr size_t kMxfp8CombineHiddenAlign = 512;
+
+// Map a combine-direction wire format to the NCCL EP combine recipe. Checks the contract that TE
+// can see (BF16 rows in and out, hidden alignment); NCCL EP checks the group topology and build.
+ncclEpCombQuant_t to_nccl_combine_quant(NVTEEpCombineQuant quant, const NVTETensor in,
+                                        const NVTETensor out, const char* op) {
+  switch (quant) {
+    case NVTE_EP_COMBINE_QUANT_NONE:
+      return NCCL_EP_COMB_QUANT_NONE;
+    case NVTE_EP_COMBINE_QUANT_MXFP8: {
+      NVTE_CHECK(nvte_tensor_type(in) == kNVTEBFloat16 && nvte_tensor_type(out) == kNVTEBFloat16,
+                 op, " with MXFP8 wire format requires BF16 input and output tokens (got ",
+                 static_cast<int>(nvte_tensor_type(in)), " and ",
+                 static_cast<int>(nvte_tensor_type(out)), "); it quantizes the rows internally");
+      const NVTEShape out_shape = nvte_tensor_shape(out);
+      const size_t hidden = out_shape.data[out_shape.ndim - 1];
+      NVTE_CHECK(hidden % kMxfp8CombineHiddenAlign == 0, op,
+                 " with MXFP8 wire format requires hidden_dim to be a multiple of ",
+                 kMxfp8CombineHiddenAlign, " (got ", hidden, ")");
+      return NCCL_EP_COMB_QUANT_MXFP8;
+    }
+    default:
+      NVTE_ERROR(op, ": unsupported NVTEEpCombineQuant value ", static_cast<int>(quant));
+  }
+  return NCCL_EP_COMB_QUANT_NONE;  // unreachable
+}
+
+// Issue ncclEpCombine. A quantized call that NCCL EP rejects gets the recipe requirements in the
+// error; NCCL EP also prints the specific reason to stderr.
+void issue_combine(ncclEpHandle_t h, const ncclEpCombineInputs_t* in,
+                   const ncclEpCombineOutputs_t* out, const ncclEpCombineConfig_t* cfg,
+                   cudaStream_t stream, const char* op) {
+  const ncclResult_t status = nccl_ep::combine(h, in, out, cfg, stream);
+  if (status == ncclSuccess) return;
+  if (cfg != nullptr && cfg->quant_recipe == NCCL_EP_COMB_QUANT_MXFP8) {
+    NVTE_ERROR("NCCL Error: ", ncclGetErrorString(status), " in ", op,
+               " with MXFP8 wire format. It requires the high-throughput EP group in a single "
+               "NVLink domain (no inter-node ranks), BF16 tokens with hidden_dim % 512 == 0, and "
+               "NCCL EP built with CUDA 12.8 or newer; see the NCCL EP message above.");
+  }
+  NVTE_ERROR("NCCL Error: ", ncclGetErrorString(status));
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -720,13 +765,22 @@ void EPBackend::combine(NVTETensor handle_mem, const NVTETensor expert_out,
   ncclEpCombineOutputs_t out_struct = NCCL_EP_COMBINE_OUTPUTS_INIT;
   out_struct.tokens = &nccl_result_out;
 
+  // The wire format comes from layer_cfg (v2 ops only). With the default (none), pass a null
+  // config exactly as before so the BF16 path is unchanged.
+  const NVTEEpCombineQuant quant =
+      layer_cfg != nullptr ? layer_cfg->combine_quant : NVTE_EP_COMBINE_QUANT_NONE;
+  ncclEpCombineConfig_t cfg = NCCL_EP_COMBINE_CONFIG_INIT;
+  cfg.quant_recipe = to_nccl_combine_quant(quant, expert_out, result, "EP combine");
+  const ncclEpCombineConfig_t* cfg_ptr =
+      cfg.quant_recipe == NCCL_EP_COMB_QUANT_NONE ? nullptr : &cfg;
+
   std::lock_guard<std::mutex> lock(mutex_);
   NVTE_CHECK(initialized_, "EPBackend not initialized");
   bool owned = false;
   ncclEpHandle_t h = acquire_step_handle_locked(hm_ptr, nvte_tensor_size_bytes(handle_mem),
                                                 num_tokens, layer_cfg, &owned);
   ScopedHandle guard(h, owned);
-  NVTE_CHECK_NCCL(nccl_ep::combine(h, &in_struct, &out_struct, /*config=*/nullptr, stream));
+  issue_combine(h, &in_struct, &out_struct, cfg_ptr, stream, "EP combine");
 }
 
 void EPBackend::dispatch_bwd(NVTETensor handle_mem, const NVTETensor grad,
@@ -762,6 +816,10 @@ void EPBackend::dispatch_bwd(NVTETensor handle_mem, const NVTETensor grad,
 
   ncclEpCombineConfig_t cfg = NCCL_EP_COMBINE_CONFIG_INIT;
   cfg.pass_direction = NCCL_EP_BWD_PASS;
+  // Wire format of the token grads (v2 ops only); NONE leaves the config as before.
+  cfg.quant_recipe = to_nccl_combine_quant(
+      layer_cfg != nullptr ? layer_cfg->dispatch_bwd_quant : NVTE_EP_COMBINE_QUANT_NONE, grad,
+      grad_tokens, "EP dispatch backward");
 
   std::lock_guard<std::mutex> lock(mutex_);
   NVTE_CHECK(initialized_, "EPBackend not initialized");
@@ -769,7 +827,7 @@ void EPBackend::dispatch_bwd(NVTETensor handle_mem, const NVTETensor grad,
   ncclEpHandle_t h = acquire_step_handle_locked(hm_ptr, nvte_tensor_size_bytes(handle_mem),
                                                 num_tokens, layer_cfg, &owned);
   ScopedHandle guard(h, owned);
-  NVTE_CHECK_NCCL(nccl_ep::combine(h, &in_struct, &out_struct, &cfg, stream));
+  issue_combine(h, &in_struct, &out_struct, &cfg, stream, "EP dispatch backward");
 }
 
 void EPBackend::combine_bwd(NVTETensor handle_mem, const NVTETensor grad,

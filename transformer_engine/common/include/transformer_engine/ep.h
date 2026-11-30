@@ -74,6 +74,23 @@ typedef struct {
   int drop_on_overflow;
 } NVTEEpGroupConfig;
 
+/*! \brief Wire format of a combine-direction transfer.
+ *
+ *  Selects how NCCL EP moves the BF16 rows of the forward combine and of the
+ *  dispatch backward (the per-token gradients that go back to the token owners).
+ *  The caller tensors stay BF16 in every mode; only the wire format changes.
+ */
+typedef enum {
+  /*! Send the rows in the payload dtype (default). */
+  NVTE_EP_COMBINE_QUANT_NONE = 0,
+  /*! Quantize each BF16 row on the sender to MXFP8 (E4M3 data, one E8M0 scale per
+   *  32 values) and dequantize it in the FP32 reduction on the receiver. The output
+   *  stays BF16. Requires BF16 input and output tokens, hidden_dim % 512 == 0, a
+   *  single-NVLink-domain EP group and NCCL EP built with CUDA 12.8 or newer; NCCL EP
+   *  rejects other configurations with an invalid-argument error. */
+  NVTE_EP_COMBINE_QUANT_MXFP8 = 1,
+} NVTEEpCombineQuant;
+
 /*! \brief Per-layer configuration consumed by nvte_ep_handle_mem_size,
  *         nvte_ep_prepare and the *_v2 per-step ops.
  */
@@ -90,6 +107,13 @@ typedef struct {
   /*! topk_idx dtype used at prepare (kNVTEInt32 or kNVTEInt64). Read only by the
    *  *_v2 ops. */
   NVTEDType topk_idx_dtype;
+  /*! Wire format of the forward combine. Read only by nvte_ep_combine_v2;
+   *  0 (default) = NVTE_EP_COMBINE_QUANT_NONE. */
+  NVTEEpCombineQuant combine_quant;
+  /*! Wire format of the dispatch backward (the token gradients sent back to the
+   *  token owners). Read only by nvte_ep_dispatch_bwd_v2; 0 (default) =
+   *  NVTE_EP_COMBINE_QUANT_NONE. */
+  NVTEEpCombineQuant dispatch_bwd_quant;
 } NVTEEpLayerConfig;
 
 /* Zero-init a config with struct_size set to the current layout:

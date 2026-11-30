@@ -51,6 +51,21 @@ Cfg normalize_ep_config(const Cfg* user, size_t min_size, const char* name) {
   cfg.struct_size = sizeof(Cfg);
   return cfg;
 }
+
+// The combine-quant fields were appended together. Before them, sizeof(NVTEEpLayerConfig) was 32
+// and the bytes at offsetof(combine_quant) were tail padding, so read the fields only when the
+// caller's struct_size covers both of them.
+constexpr size_t kLayerConfigCombineQuantEnd =
+    offsetof(NVTEEpLayerConfig, dispatch_bwd_quant) + sizeof(NVTEEpCombineQuant);
+
+NVTEEpLayerConfig normalize_layer_config(const NVTEEpLayerConfig* user) {
+  NVTEEpLayerConfig cfg = normalize_ep_config(user, kLayerConfigMinSize, "layer_cfg");
+  if (user->struct_size < kLayerConfigCombineQuantEnd) {
+    cfg.combine_quant = NVTE_EP_COMBINE_QUANT_NONE;
+    cfg.dispatch_bwd_quant = NVTE_EP_COMBINE_QUANT_NONE;
+  }
+  return cfg;
+}
 }  // namespace
 
 void nvte_ep_initialize(void* ep_comm, const NVTEEpGroupConfig* group_config) {
@@ -62,14 +77,14 @@ void nvte_ep_initialize(void* ep_comm, const NVTEEpGroupConfig* group_config) {
 void nvte_ep_shutdown(void) { EPBackend::shutdown(); }
 
 size_t nvte_ep_handle_mem_size(const NVTEEpLayerConfig* layer_cfg) {
-  NVTEEpLayerConfig cfg = normalize_ep_config(layer_cfg, kLayerConfigMinSize, "layer_cfg");
+  NVTEEpLayerConfig cfg = normalize_layer_config(layer_cfg);
   return EPBackend::handle_mem_size(cfg);
 }
 
 void nvte_ep_prepare(NVTETensor handle_mem, NVTETensor topk_idx, NVTETensor recv_tokens_per_expert,
                      NVTETensor total_recv_tokens_per_rank, const NVTEEpLayerConfig* layer_cfg,
                      cudaStream_t stream) {
-  NVTEEpLayerConfig cfg = normalize_ep_config(layer_cfg, kLayerConfigMinSize, "layer_cfg");
+  NVTEEpLayerConfig cfg = normalize_layer_config(layer_cfg);
   EPBackend::get().prepare(handle_mem, topk_idx, recv_tokens_per_expert, total_recv_tokens_per_rank,
                            cfg, stream);
 }
@@ -90,7 +105,7 @@ void nvte_ep_dispatch_v2(NVTETensor handle_mem, NVTETensor topk_idx, NVTETensor 
                          NVTECommWindow recv_tokens_win, NVTETensor recv_topk_weights,
                          NVTECommWindow recv_topk_weights_win, const NVTEEpLayerConfig* layer_cfg,
                          cudaStream_t stream) {
-  NVTEEpLayerConfig cfg = normalize_ep_config(layer_cfg, kLayerConfigMinSize, "layer_cfg");
+  NVTEEpLayerConfig cfg = normalize_layer_config(layer_cfg);
   EPBackend::get().dispatch(handle_mem, topk_idx, tokens, tokens_win, topk_weights,
                             topk_weights_win, recv_tokens, recv_tokens_win, recv_topk_weights,
                             recv_topk_weights_win, &cfg, stream);
@@ -104,7 +119,7 @@ void nvte_ep_prepare_and_dispatch(NVTETensor handle_mem, NVTETensor topk_idx, NV
                                   NVTETensor recv_tokens_per_expert,
                                   NVTETensor total_recv_tokens_per_rank,
                                   const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream) {
-  NVTEEpLayerConfig cfg = normalize_ep_config(layer_cfg, kLayerConfigMinSize, "layer_cfg");
+  NVTEEpLayerConfig cfg = normalize_layer_config(layer_cfg);
   EPBackend::get().prepare_and_dispatch(
       handle_mem, topk_idx, tokens, tokens_win, topk_weights, topk_weights_win, recv_tokens,
       recv_tokens_win, recv_topk_weights, recv_topk_weights_win, recv_tokens_per_expert,
@@ -120,7 +135,7 @@ void nvte_ep_combine(NVTETensor handle_mem, NVTETensor expert_out, NVTECommWindo
 void nvte_ep_combine_v2(NVTETensor handle_mem, NVTETensor expert_out, NVTECommWindow expert_out_win,
                         NVTETensor result, const NVTEEpLayerConfig* layer_cfg,
                         cudaStream_t stream) {
-  NVTEEpLayerConfig cfg = normalize_ep_config(layer_cfg, kLayerConfigMinSize, "layer_cfg");
+  NVTEEpLayerConfig cfg = normalize_layer_config(layer_cfg);
   EPBackend::get().combine(handle_mem, expert_out, expert_out_win, result, &cfg, stream);
 }
 
@@ -137,7 +152,7 @@ void nvte_ep_dispatch_bwd_v2(NVTETensor handle_mem, NVTETensor grad, NVTECommWin
                              NVTETensor g_recv_topk_weights, NVTECommWindow g_recv_topk_weights_win,
                              NVTETensor grad_tokens, NVTETensor grad_topk_weights,
                              const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream) {
-  NVTEEpLayerConfig cfg = normalize_ep_config(layer_cfg, kLayerConfigMinSize, "layer_cfg");
+  NVTEEpLayerConfig cfg = normalize_layer_config(layer_cfg);
   EPBackend::get().dispatch_bwd(handle_mem, grad, grad_win, g_recv_topk_weights,
                                 g_recv_topk_weights_win, grad_tokens, grad_topk_weights, &cfg,
                                 stream);
@@ -153,7 +168,7 @@ void nvte_ep_combine_bwd(NVTETensor handle_mem, NVTETensor grad, NVTECommWindow 
 void nvte_ep_combine_bwd_v2(NVTETensor handle_mem, NVTETensor grad, NVTECommWindow grad_win,
                             NVTETensor grad_expert_out, NVTECommWindow grad_expert_out_win,
                             const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream) {
-  NVTEEpLayerConfig cfg = normalize_ep_config(layer_cfg, kLayerConfigMinSize, "layer_cfg");
+  NVTEEpLayerConfig cfg = normalize_layer_config(layer_cfg);
   EPBackend::get().combine_bwd(handle_mem, grad, grad_win, grad_expert_out, grad_expert_out_win,
                                &cfg, stream);
 }
