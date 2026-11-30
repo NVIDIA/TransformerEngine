@@ -51,7 +51,6 @@ from transformer_engine.pytorch.distributed import (
     checkpoint,
     set_all_rng_states,
     CudaRNGStatesTracker,
-    graph_safe_rng_available,
 )
 from transformer_engine.pytorch.jit import no_torch_dynamo
 from transformer_engine.pytorch.utils import SplitAlongDim
@@ -626,7 +625,7 @@ class DotProductAttention(TransformerEngineBaseModule):
 
         Transformer Engine stores the FP8 metadata under a ``._extra_state`` key when checkpointing.
         As the FP8 attention support expands from one backend to multiple backends, the location
-        of that key has also shifted (see `FP8 checkpoint compatibility <https://docs.nvidia.com/deeplearning/transformer-engine/user-guide/faq.html#fp8-checkpoint-compatibility>`_).
+        of that key has also shifted (see `FP8 checkpoint compatibility <https://docs.nvidia.com/deeplearning/transformer-engine/faq.html#fp8-checkpoint-compatibility>`_).
 
     .. rubric:: Fine-grained Linear and attention recipes
 
@@ -1040,7 +1039,7 @@ class DotProductAttention(TransformerEngineBaseModule):
         This function helps to load Transformer Engine 1.6 and 1.7 checkpoints, where FP8 attention
         metadata is stored under the ``core_attention.fused_attention._extra_state`` key and not the
         ``core_attention._extra_state`` key. Please see `FP8 checkpoint compatibility
-        <https://docs.nvidia.com/deeplearning/transformer-engine/user-guide/faq.html#fp8-checkpoint-compatibility>`_ for more details.
+        <https://docs.nvidia.com/deeplearning/transformer-engine/faq.html#fp8-checkpoint-compatibility>`_ for more details.
         """
         fused_attn_key = False
         dot_product_attn_key = False
@@ -1999,7 +1998,7 @@ class DotProductAttention(TransformerEngineBaseModule):
             HazyResearch/Dao-AILab's `flash-attn <https://arxiv.org/pdf/2305.13245.pdf>`_
             PyTorch API, 2) FusedAttention which has multiple fused attention implementations
             based on `cuDNN Graph API
-            <https://docs.nvidia.com/deeplearning/cudnn/developer-guide/index.html#op-fusion>`_
+            <https://docs.nvidia.com/deeplearning/cudnn/latest/developer/graph-api.html>`_
             (see :attr:`FusedAttention` for more details on FusedAttention backends), and 3)
             UnfusedDotProductAttention which is the native PyTorch implementation
             with fused scaled masked softmax.
@@ -2190,6 +2189,10 @@ class DotProductAttention(TransformerEngineBaseModule):
             and is mutually exclusive with masks, bias, ALiBi, sink attention, dropout, FP8,
             context parallelism, THD format, KV caching, and return_max_logit. The callback
             signature is ``score_mod(graph, score, tensors) -> score``.
+            For stateful callbacks, provide ``score_mod_graph_cache_key`` on the callable
+            or bound-method owner to enable graph caching. The key must describe the graph
+            structure and change when that structure changes; it must not contain tensors.
+            Pass runtime data through ``score_mod_tensors`` and ``score_mod_bprop_tensors``.
         score_mod_bprop: Optional[Callable], default = None
             Optional cuDNN frontend callback for the backward pass of score_mod. The callback
             signature is ``score_mod_bprop(graph, dP, tensors) -> dP``.
@@ -2342,9 +2345,6 @@ class DotProductAttention(TransformerEngineBaseModule):
                 assert isinstance(
                     self.rng_states_tracker, CudaRNGStatesTracker
                 ), "Unsupported RNG states tracker."
-                assert (
-                    graph_safe_rng_available()
-                ), "Upgrade PyTorch version to get RNG manipulation support for cuda graph capture."
 
             # checks for FP8
             if self.fp8:
@@ -2798,6 +2798,11 @@ class DotProductAttention(TransformerEngineBaseModule):
                 ),
                 "core_attention_bias_type": core_attention_bias_type,
                 "core_attention_bias_shape": core_attention_bias_shape,
+                "core_attention_bias_stride": (
+                    tuple(core_attention_bias.stride())
+                    if core_attention_bias_type != "no_bias" and core_attention_bias is not None
+                    else None
+                ),
                 "core_attention_bias_requires_grad": (
                     core_attention_bias.requires_grad
                     if core_attention_bias_type != "no_bias" and core_attention_bias is not None
@@ -2812,7 +2817,16 @@ class DotProductAttention(TransformerEngineBaseModule):
                 "is_training": self.training,
                 "device": query_layer.device,
                 "requires_backward": torch.is_grad_enabled()
-                and any(t.requires_grad for t in (query_layer, key_layer, value_layer)),
+                and any(
+                    t is not None and t.requires_grad
+                    for t in (
+                        query_layer,
+                        key_layer,
+                        value_layer,
+                        core_attention_bias,
+                        self.softmax_offset,
+                    )
+                ),
                 "fp8": self.fp8,
                 "fp8_meta": self.fp8_meta,
                 "inference_params": inference_params,
