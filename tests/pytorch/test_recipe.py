@@ -434,6 +434,36 @@ class TestFP8Recipe:
 
         torch.testing.assert_close(fp8_meta[forward_key].scale, expected_scale)
 
+    @pytest.mark.parametrize("amax_history_len", [4, 1024])
+    @pytest.mark.parametrize("amax_compute_algo", ["max", "most_recent"])
+    @pytest.mark.parametrize("amax_case", ["positive", "inf_entry", "zero_current"])
+    def test_fused_and_unfused_update_agree_on_history(
+        self, amax_history_len, amax_compute_algo, amax_case
+    ):
+        recipe = transformer_engine.common.recipe.DelayedScaling(
+            amax_history_len=amax_history_len, amax_compute_algo=amax_compute_algo
+        )
+        fp8_max = transformer_engine.common.recipe.Format.E4M3.value.max_fwd
+        history = torch.rand(amax_history_len, 1, device="cuda") * 2 + 0.5
+        history[0] = 0.0 if amax_case == "zero_current" else 3.0  # the current slot
+        if amax_case == "inf_entry":
+            history[amax_history_len // 2] = torch.inf
+        fused_history, unfused_history = history.clone(), history.clone()
+        fused_scale = torch.full((1,), 7.0, device="cuda")
+        unfused_scale = fused_scale.clone()
+        tex.fused_amax_and_scale_update_after_reduction(
+            fused_history[0].clone().view(-1),
+            [fused_history],
+            [fused_scale],
+            amax_compute_algo,
+            tex.DType.kFloat8E4M3,
+            recipe.margin,
+        )
+        _amax_and_scale_update(unfused_history, unfused_scale, fp8_max, recipe)
+        # Unfused: fp8_max * (1 / amax); fused: fp8_max / amax. At most 1 ulp apart.
+        torch.testing.assert_close(unfused_scale, fused_scale, rtol=2**-23, atol=0.0)
+        torch.testing.assert_close(unfused_history, fused_history, rtol=0.0, atol=0.0)
+
     @pytest.mark.parametrize(
         "model_init_recipe",
         [
