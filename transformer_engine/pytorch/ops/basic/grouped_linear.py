@@ -1334,10 +1334,13 @@ class GroupedLinear(BasicOperation):
         if has_bias:
             bs = self._get_discrete_bias_tensors(dtype)
 
+        # A distributed weight is re-materialized in backward, so the weight gathered for
+        # forward is never used for dgrad: it carries the rowwise form only when it arrives
+        # already quantized, and must not be asked for the columnwise one.
         ws = self._get_discrete_weights_for_gemm(
             weights,
             weight_quantizers,
-            columnwise_usage=input_requires_grad,
+            columnwise_usage=input_requires_grad and not self._is_distributed_weight(),
             with_quantized_compute=with_quantized_compute,
             dtype=dtype,
         )
@@ -1513,10 +1516,13 @@ class GroupedLinear(BasicOperation):
             )
         else:
             # Discrete weights
+            # A distributed weight is re-materialized in backward, so the weight gathered for
+            # forward is never used for dgrad: it carries the rowwise form only when it
+            # arrives already quantized, and must not be asked for the columnwise one.
             grouped_weights = self._get_discrete_weights_for_gemm(
                 self._forward_weight_list(),
                 weight_quantizers,
-                columnwise_usage=input_requires_grad,
+                columnwise_usage=input_requires_grad and not self._is_distributed_weight(),
                 with_quantized_compute=with_quantized_compute,
                 dtype=dtype,
             )
