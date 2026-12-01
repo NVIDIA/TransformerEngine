@@ -344,6 +344,19 @@ def _mxfp8_scale_reciprocal(exponent):
 
 
 @triton.jit
+def _scale_offset(row, col, n_cols, SWIZZLED: tl.constexpr):
+    """Offset of the scale at (row, col) of a scale matrix with n_cols columns: row-major, or
+    swizzled for the GEMM into 128x4 tiles. Swizzled tiles are ordered row-major, and row i,
+    column j of a tile is at byte (i % 32) * 16 + (i // 32) * 4 + j of its 512 bytes."""
+    if SWIZZLED:
+        tile = (row // 128) * (n_cols // 4) + col // 4
+        offset = tile * 512 + (row % 32) * 16 + (row % 128) // 32 * 4 + col % 4
+    else:
+        offset = row * n_cols + col
+    return offset
+
+
+@triton.jit
 def cross_entropy_backward_mxfp8_kernel(
     saved_input_ptr,
     Y_ptr,
@@ -353,10 +366,11 @@ def cross_entropy_backward_mxfp8_kernel(
     grad_output_stride,
     rowwise_data_ptr,
     rowwise_scale_ptr,
-    rowwise_scale_stride,
+    rowwise_scale_cols,
     columnwise_data_ptr,
     columnwise_scale_ptr,
-    columnwise_scale_stride,
+    columnwise_scale_rows,
+    columnwise_scale_cols,
     rank,
     world_size,
     n_cols,
@@ -366,6 +380,7 @@ def cross_entropy_backward_mxfp8_kernel(
     ROWWISE: tl.constexpr,
     COLUMNWISE: tl.constexpr,
     FP8_E5M2: tl.constexpr,
+    SWIZZLED_SCALES: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
 ):
     """Derivative of a 32-row x BLOCK_COLS tile of this rank's vocabulary shard, written as
@@ -373,7 +388,9 @@ def cross_entropy_backward_mxfp8_kernel(
 
     The derivative is computed as cross_entropy_backward_kernel computes it and rounded to the
     input dtype (BF16), then quantized as TE's MXFP8 cast quantizes it: row-wise with 1x32
-    blocks along the vocabulary and column-wise with 32x1 blocks along the tokens."""
+    blocks along the vocabulary and column-wise with 32x1 blocks along the tokens. With
+    SWIZZLED_SCALES, the scales are written in the GEMM-swizzled layout, where column-wise
+    scales are swizzled as their transpose."""
     pid_r = tl.program_id(0)
     pid_c = tl.program_id(1)
     rows = (pid_r * 32 + tl.arange(0, 32)).to(tl.int64)
@@ -417,10 +434,10 @@ def cross_entropy_backward_mxfp8_kernel(
             data = scaled.to(tl.float8e4nv)
         tl.store(rowwise_data_ptr + offsets, data.to(tl.uint8, bitcast=True))
         scale_cols = pid_c * N_BLOCKS + tl.arange(0, N_BLOCKS)
-        tl.store(
-            rowwise_scale_ptr + rows[:, None] * rowwise_scale_stride + scale_cols[None, :],
-            exponent.to(tl.uint8),
+        scale_offsets = _scale_offset(
+            rows[:, None], scale_cols[None, :], rowwise_scale_cols, SWIZZLED_SCALES
         )
+        tl.store(rowwise_scale_ptr + scale_offsets, exponent.to(tl.uint8))
 
     if COLUMNWISE:
         exponent = _mxfp8_scale_exponent(tl.max(grad_abs, axis=0), MAX_NORM_RCP)
@@ -430,7 +447,13 @@ def cross_entropy_backward_mxfp8_kernel(
         else:
             data = scaled.to(tl.float8e4nv)
         tl.store(columnwise_data_ptr + offsets, data.to(tl.uint8, bitcast=True))
-        tl.store(
-            columnwise_scale_ptr + pid_r.to(tl.int64) * columnwise_scale_stride + cols,
-            exponent.to(tl.uint8),
-        )
+        # Scale row pid_r (one 32-token block), one scale per column
+        if SWIZZLED_SCALES:
+            scale_offsets = _scale_offset(
+                cols.to(tl.int64), pid_r.to(tl.int64), columnwise_scale_rows, True
+            )
+        else:
+            scale_offsets = _scale_offset(
+                pid_r.to(tl.int64), cols.to(tl.int64), columnwise_scale_cols, False
+            )
+        tl.store(columnwise_scale_ptr + scale_offsets, exponent.to(tl.uint8))

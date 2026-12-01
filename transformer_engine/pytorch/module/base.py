@@ -897,6 +897,33 @@ def get_cublasmp_all_gather_output(
     )
 
 
+def _quantized_grad_output_matches(
+    grad_output: QuantizedTensorStorage,
+    quantizer: Optional[Quantizer],
+) -> bool:
+    """Whether a gradient that arrives quantized has the storage format and FP8 dtype that
+    ``quantizer`` would give it. Quantizers without a fixed format (custom, hybrid, identity,
+    debug) accept any quantized gradient."""
+
+    if quantizer is None:
+        return False
+    if is_custom(quantizer):
+        return True
+    storage_types = (
+        (MXFP8Quantizer, MXFP8TensorStorage),
+        (Float8BlockQuantizer, Float8BlockwiseQTensorStorage),
+        (NVFP4Quantizer, NVFP4TensorStorage),
+        ((Float8Quantizer, Float8CurrentScalingQuantizer), Float8TensorStorage),
+    )
+    for quantizer_type, storage_type in storage_types:
+        if isinstance(quantizer, quantizer_type):
+            if not isinstance(grad_output, storage_type):
+                return False
+            fp8_dtype = getattr(grad_output, "_fp8_dtype", None)
+            return fp8_dtype is None or fp8_dtype == quantizer.dtype
+    return True
+
+
 def _is_weight_workspace_valid(
     workspace: QuantizedTensorStorage,
     quantizer: Quantizer,
@@ -1844,6 +1871,18 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         grad_output = grad_output.contiguous()
         gather_grad_output = row_parallel_mode and ctx.sequence_parallel
         use_fp8_bwd = ctx.fp8 and ctx.backward_override is None
+
+        # A gradient quantized by the next operation (e.g. by parallel_cross_entropy) is used
+        # as is only if this backward would quantize it the same way.
+        if isinstance(grad_output, QuantizedTensorStorage) and not ctx.debug:
+            if not use_fp8_bwd or not _quantized_grad_output_matches(grad_output, quantizer):
+                warnings.warn(
+                    f"Received a quantized gradient ({type(grad_output).__name__}) that this "
+                    "backward cannot use as is, since it is not quantized or quantizes the "
+                    "gradient in another format; dequantizing it.",
+                    stacklevel=2,
+                )
+                grad_output = grad_output.dequantize(dtype=ctx.activation_dtype)
 
         # Non-FP8 case: bgrad is fused with wgrad for this case.
         if not use_fp8_bwd and not ctx.debug:

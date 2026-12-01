@@ -2,14 +2,26 @@
 #
 # See LICENSE for license information.
 
+import copy
 import math
 import random
 import pytest
 import torch
 import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
-from transformer_engine.common.recipe import Format, MXFP8BlockScaling
-from transformer_engine.pytorch import is_mxfp8_available, parallel_cross_entropy
+from transformer_engine.common.recipe import (
+    CustomRecipe,
+    DelayedScaling,
+    Float8CurrentScaling,
+    Format,
+    MXFP8BlockScaling,
+)
+from transformer_engine.pytorch import (
+    get_cross_entropy_grad_quantizer,
+    is_mxfp8_available,
+    parallel_cross_entropy,
+)
+from transformer_engine.pytorch.tensor.float8_tensor import Float8CurrentScalingQuantizer
 from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer, MXFP8Tensor
 import transformer_engine.pytorch.triton.cross_entropy as triton_cross_entropy
 
@@ -669,9 +681,11 @@ def _heavy_tailed_logits(shape, seed):
 
 
 def _assert_same_mxfp8_bytes(grad, ref):
-    """Same data and scale inverses. Only the valid part of the scale inverses is compared,
-    since the quantizer leaves the padding of its scale layout uninitialized."""
+    """Same data and scale inverses. Only the valid part of compact scale inverses is compared,
+    since the quantizer leaves the padding of its scale layout uninitialized. Swizzled scale
+    inverses are compared entirely, so their shapes must not need padding."""
     assert isinstance(grad, MXFP8Tensor), type(grad)
+    assert grad._with_gemm_swizzled_scales == ref._with_gemm_swizzled_scales
     rows = math.prod(grad.shape[:-1])
     cols = grad.shape[-1]
     valid = {
@@ -684,7 +698,7 @@ def _assert_same_mxfp8_bytes(grad, ref):
         if a is None:
             continue
         assert a.shape == b.shape, (name, a.shape, b.shape)
-        if name in valid:
+        if name in valid and not grad._with_gemm_swizzled_scales:
             a, b = a[: valid[name][0], : valid[name][1]], b[: valid[name][0], : valid[name][1]]
         torch.testing.assert_close(a.view(torch.uint8), b.view(torch.uint8), rtol=0, atol=0)
 
@@ -835,33 +849,100 @@ def test_parallel_cross_entropy_mxfp8_grad_dispatch(mxfp8_kernel_launches):
         assert mxfp8_kernel_launches.launches - launches == int(fused)
         _assert_same_mxfp8_bytes(grad, quantizer(ref_grad))
 
-    # GEMM-swizzled scales fall back to the quantizer.
-    swizzled = MXFP8Quantizer(tex.DType.kFloat8E4M3)
-    swizzled.optimize_for_gemm = True
-    logits = values.to(torch.bfloat16).requires_grad_()
-    launches = mxfp8_kernel_launches.launches
-    parallel_cross_entropy(logits, target, grad_quantizer=swizzled).sum().backward()
-    assert mxfp8_kernel_launches.launches == launches
-    assert isinstance(logits.grad, MXFP8Tensor) and logits.grad._with_gemm_swizzled_scales
 
-    internal = MXFP8Quantizer(tex.DType.kFloat8E4M3)
-    internal.internal = True
-    with pytest.raises(ValueError, match="internal"):
-        parallel_cross_entropy(values, target, grad_quantizer=internal)
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+@pytest.mark.parametrize(
+    "shape",
+    [(2, 64, 4096), (512, 1, 129280), (128, 1, 50304)],
+    ids=["v4096", "v129280", "v50304_cols128"],
+)
+@pytest.mark.parametrize("fp8_dtype", ["e4m3", "e5m2"])
+@pytest.mark.parametrize("usage", ["both", "rowwise", "columnwise"])
+def test_parallel_cross_entropy_mxfp8_grad_swizzled_scales(
+    shape, fp8_dtype, usage, mxfp8_kernel_launches
+):
+    """A quantizer set up as a linear layer sets up its own (internal, GEMM-swizzled scales) is
+    fused and left unchanged, and the gradient has the bytes of the BF16 gradient quantized
+    with GEMM-swizzled scales."""
+
+    values = _heavy_tailed_logits(shape, seed=sum(shape))
+    target = torch.randint(0, shape[-1], shape[:-1], device="cuda")
+    target.view(-1)[:3] = -100
+    quantizer = MXFP8Quantizer(
+        _MXFP8_DTYPES[fp8_dtype],
+        rowwise=usage != "columnwise",
+        columnwise=usage != "rowwise",
+    )
+    quantizer.internal = True
+    quantizer.optimize_for_gemm = True
+
+    logits = values.clone().requires_grad_()
+    (ref_grad,) = torch.autograd.grad(parallel_cross_entropy(logits, target).sum(), logits)
+    (grad,) = torch.autograd.grad(
+        parallel_cross_entropy(logits, target, grad_quantizer=quantizer).sum(), logits
+    )
+
+    assert mxfp8_kernel_launches.launches == 1
+    assert quantizer.internal and quantizer.optimize_for_gemm
+    assert grad._with_gemm_swizzled_scales
+    reference = copy.copy(quantizer)
+    reference.internal = False
+    _assert_same_mxfp8_bytes(grad, reference(ref_grad))
+
+
+def test_get_cross_entropy_grad_quantizer():
+    """The quantizer is the MXFP8 output-gradient quantizer of a linear layer under the
+    recipe, and None if the loss cannot write that gradient."""
+
+    for fp8_format, fp8_dtype in (
+        (Format.E4M3, tex.DType.kFloat8E4M3),
+        (Format.HYBRID, tex.DType.kFloat8E5M2),
+    ):
+        quantizer = get_cross_entropy_grad_quantizer(MXFP8BlockScaling(fp8_format=fp8_format))
+        assert type(quantizer) is MXFP8Quantizer  # pylint: disable=unidiomatic-typecheck
+        assert quantizer.dtype == fp8_dtype
+        assert quantizer.optimize_for_gemm and not quantizer.with_2d_quantization
+
+    def qfactory(role):
+        if role is not None and role.tensor_type == "grad_output" and role.name == "lm_head":
+            return MXFP8Quantizer(tex.DType.kFloat8E5M2)
+        return MXFP8Quantizer(tex.DType.kFloat8E4M3)
+
+    custom = CustomRecipe(qfactory=qfactory)
+    lm_head_quantizer = get_cross_entropy_grad_quantizer(custom, name="lm_head")
+    assert lm_head_quantizer.dtype == tex.DType.kFloat8E5M2
+    assert get_cross_entropy_grad_quantizer(custom).dtype == tex.DType.kFloat8E4M3
+
+    assert get_cross_entropy_grad_quantizer(None) is None
+    assert (
+        get_cross_entropy_grad_quantizer(MXFP8BlockScaling(backward_override="high_precision"))
+        is None
+    )
+    assert get_cross_entropy_grad_quantizer(DelayedScaling()) is None
+    assert get_cross_entropy_grad_quantizer(Float8CurrentScaling()) is None
+
+    def fp8_qfactory(role):  # pylint: disable=unused-argument
+        return Float8CurrentScalingQuantizer(tex.DType.kFloat8E4M3, device="cuda")
+
+    assert get_cross_entropy_grad_quantizer(CustomRecipe(qfactory=fp8_qfactory)) is None
 
 
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+@pytest.mark.parametrize("fp8_format", [Format.E4M3, Format.HYBRID], ids=["e4m3", "hybrid"])
 @pytest.mark.parametrize("overwrite_input", [False, True], ids=["safe", "destructive"])
-def test_parallel_cross_entropy_mxfp8_grad_lm_head(overwrite_input, mxfp8_kernel_launches):
+def test_parallel_cross_entropy_mxfp8_grad_lm_head(
+    fp8_format, overwrite_input, mxfp8_kernel_launches
+):
     """An MXFP8 linear layer followed by the loss gets the same input and weight gradients when
-    the loss returns the MXFP8 gradient of the logits."""
+    the loss returns the MXFP8 gradient of the logits, quantized as the layer's recipe
+    quantizes it. The loss runs outside the layer's autocast."""
 
     tokens, hidden, vocab = 512, 1024, 32768
     torch.manual_seed(0)
     linear = te.Linear(hidden, vocab, bias=False, params_dtype=torch.bfloat16, device="cuda")
     inp = torch.randn(tokens, 1, hidden, device="cuda", dtype=torch.bfloat16)
     target = torch.randint(0, vocab, (tokens, 1), device="cuda")
-    recipe = MXFP8BlockScaling(fp8_format=Format.E4M3)
+    recipe = MXFP8BlockScaling(fp8_format=fp8_format)
 
     def run(grad_quantizer):
         linear.weight.grad = None
@@ -878,8 +959,48 @@ def test_parallel_cross_entropy_mxfp8_grad_lm_head(overwrite_input, mxfp8_kernel
         return loss.detach(), x.grad, linear.weight.grad.clone()
 
     ref = run(None)
-    out = run(MXFP8Quantizer(tex.DType.kFloat8E4M3))
+    out = run(get_cross_entropy_grad_quantizer(recipe))
     assert mxfp8_kernel_launches.launches == 1
+    for a, b in zip(out, ref):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+@pytest.mark.parametrize("case", ["other_fp8_dtype", "backward_override"])
+def test_parallel_cross_entropy_grad_quantizer_mismatch(case):
+    """A linear layer whose backward does not use the quantized gradient as is (another FP8
+    dtype, or a backward that is not quantized) warns, dequantizes it, and gets the gradients
+    it gets for the dequantized gradient."""
+
+    tokens, hidden, vocab = 256, 512, 4096
+    torch.manual_seed(0)
+    linear = te.Linear(hidden, vocab, bias=False, params_dtype=torch.bfloat16, device="cuda")
+    inp = torch.randn(tokens, 1, hidden, device="cuda", dtype=torch.bfloat16)
+    target = torch.randint(0, vocab, (tokens, 1), device="cuda")
+    if case == "other_fp8_dtype":
+        recipe = MXFP8BlockScaling(fp8_format=Format.E4M3)
+        quantizer = MXFP8Quantizer(tex.DType.kFloat8E5M2)
+    else:
+        recipe = MXFP8BlockScaling(backward_override="high_precision")
+        quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3)
+
+    def forward():
+        linear.weight.grad = None
+        x = inp.clone().requires_grad_()
+        with te.autocast(enabled=True, recipe=recipe):
+            logits = linear(x)
+        return x, logits
+
+    x, logits = forward()
+    with pytest.warns(UserWarning, match="dequantizing it"):
+        parallel_cross_entropy(logits, target, grad_quantizer=quantizer).sum().backward()
+    out = (x.grad, linear.weight.grad.clone())
+
+    x, logits = forward()
+    detached = logits.detach().requires_grad_()
+    (grad,) = torch.autograd.grad(parallel_cross_entropy(detached, target).sum(), detached)
+    logits.backward(quantizer(grad).dequantize())
+    ref = (x.grad, linear.weight.grad.clone())
     for a, b in zip(out, ref):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
 

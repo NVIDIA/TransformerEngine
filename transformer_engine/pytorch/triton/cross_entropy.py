@@ -162,8 +162,8 @@ def _mxfp8_backward_block_cols(saved_input: torch.Tensor, grad_quantizer) -> Opt
         return None
     if grad_quantizer.dtype not in (tex.DType.kFloat8E4M3, tex.DType.kFloat8E5M2):
         return None
-    # 2D blocks and GEMM-swizzled scales are left to the quantizer.
-    if grad_quantizer.with_2d_quantization or grad_quantizer.optimize_for_gemm:
+    # 2D blocks are left to the quantizer.
+    if grad_quantizer.with_2d_quantization:
         return None
     if not (grad_quantizer.rowwise_usage or grad_quantizer.columnwise_usage):
         return None
@@ -172,9 +172,9 @@ def _mxfp8_backward_block_cols(saved_input: torch.Tensor, grad_quantizer) -> Opt
     if saved_input.dtype != torch.bfloat16:
         return None
     B, SQ, V = saved_input.shape
-    # Unpadded scale-inverse layouts: 128 rows x 4 blocks of the row-wise scales and
-    # 4 x 128 columns of the column-wise scales. With tensor parallelism, V is this rank's
-    # vocabulary shard.
+    # Unpadded scale-inverse layouts, compact or swizzled: 128 rows x 4 blocks of the row-wise
+    # scales and 4 x 128 columns of the column-wise scales. With tensor parallelism, V is this
+    # rank's vocabulary shard.
     if (B * SQ) % 128 != 0 or V % 128 != 0:
         return None
     return _MXFP8_BWD_BLOCK_COLS if V % _MXFP8_BWD_BLOCK_COLS == 0 else 128
@@ -229,10 +229,11 @@ def cross_entropy_backward(
                 grad_output_stride=0 if reduce_loss else 1,
                 rowwise_data_ptr=grad_input._rowwise_data if rowwise else saved_input,
                 rowwise_scale_ptr=rowwise_scale if rowwise else saved_input,
-                rowwise_scale_stride=rowwise_scale.shape[-1] if rowwise else 0,
+                rowwise_scale_cols=rowwise_scale.shape[-1] if rowwise else 0,
                 columnwise_data_ptr=(grad_input._columnwise_data if columnwise else saved_input),
                 columnwise_scale_ptr=columnwise_scale if columnwise else saved_input,
-                columnwise_scale_stride=columnwise_scale.shape[-1] if columnwise else 0,
+                columnwise_scale_rows=columnwise_scale.shape[0] if columnwise else 0,
+                columnwise_scale_cols=columnwise_scale.shape[-1] if columnwise else 0,
                 rank=rank,
                 world_size=world_size,
                 n_cols=V,
@@ -242,6 +243,7 @@ def cross_entropy_backward(
                 ROWWISE=rowwise,
                 COLUMNWISE=columnwise,
                 FP8_E5M2=grad_quantizer.dtype == tex.DType.kFloat8E5M2,
+                SWIZZLED_SCALES=grad_input._with_gemm_swizzled_scales,
                 BLOCK_COLS=block_cols,
                 num_warps=_MXFP8_BWD_NUM_WARPS,
             )

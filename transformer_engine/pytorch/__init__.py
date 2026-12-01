@@ -91,6 +91,7 @@ from transformer_engine.pytorch import ops
 from transformer_engine.pytorch import optimizers
 from transformer_engine.pytorch.export import onnx_export
 from transformer_engine.pytorch.cross_entropy import parallel_cross_entropy
+from transformer_engine.pytorch.cross_entropy import get_cross_entropy_grad_quantizer
 from transformer_engine.pytorch.optimizers.newton_schulz import (
     CusolverMpCtx,
     newton_schulz,
