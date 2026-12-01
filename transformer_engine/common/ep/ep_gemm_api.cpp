@@ -875,20 +875,24 @@ void nvte_ep_combine_gemm_bwd(
            &alpha, &prob, &norm_const, &ws, static_cast<void*>(stream));
     }
     // The weight gradient once the GEMM and the requant complete: its base, which then lets its
-    // tail in.
+    // tail in. An added or FP32 one runs on every SM: its kernel launches a helper kernel in front,
+    // so a tail would wait for the base to complete.
     if (wgrad) {
-      launch_wgrad(*wgrad, scratch, ctx.num_clusters, true, 0, stream, false);
-      launch_wgrad(*wgrad, scratch, ctx.all_clusters - ctx.num_clusters, false, 0, stream, false);
+      // As wgrad_gemm.build_kernel: the dense kernel implements every MXFP8 shape TE takes, so
+      // only these get the stock kernel.
+      const bool helper = wgrad->config.accumulate || wgrad->config.fp32_out;
+      const int base_clusters = helper ? ctx.all_clusters : ctx.num_clusters;
+      launch_wgrad(*wgrad, scratch, base_clusters, true, 0, stream, false);
+      launch_wgrad(*wgrad, scratch, ctx.all_clusters - base_clusters, false, 0, stream, false);
     }
     return;
   }
   auto b = wrap_rowwise(weight, false);
   gemm(&a, &b, &c, &d, &dprob, &row_ends, &alpha, &prob, &ws, static_cast<void*>(stream));
-  // The weight gradient once the GEMM completes: its base waits for the GEMM, then lets its tail in.
-  // Both launches claim from one shared tile counter, so the split does not re-run the whole GEMM.
+  // The weight gradient once the GEMM completes, on every SM: a BF16 tail would wait for its base
+  // to complete, as the BF16 kernel launches a helper kernel in front of it.
   if (wgrad) {
-    launch_wgrad(*wgrad, scratch, ctx.num_clusters, true, 0, stream, false);
-    launch_wgrad(*wgrad, scratch, ctx.all_clusters - ctx.num_clusters, false, 0, stream, false);
+    launch_wgrad(*wgrad, scratch, ctx.all_clusters, true, 0, stream, false);
   }
 }
 
@@ -993,7 +997,8 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
     auto b = wrap_rowwise(weight, false);
     gemm(&a, &b, &d, &row_ends, &alpha, &prob, &ws, static_cast<void*>(stream));
   }
-  // The weight gradient's base starts once the GEMM completes and lets the dispatch backward in.
+  // The weight gradient starts once the GEMM completes and lets the dispatch backward in. The
+  // dispatch backward completes after it, so a launch behind them would find no tiles left.
   if (wgrad) {
     launch_wgrad(*wgrad, scratch, ctx.num_clusters, true, 0, stream, false);
   }
@@ -1005,10 +1010,6 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   ctx.backend.dispatch_bwd(handle_mem, grad_recv_tokens, no_window, grad_recv_topk_weights,
                            no_window, grad_tokens, grad_topk_weights, &combine_signal,
                            &ctx.layer_cfg, stream);
-  // Its tail takes the tiles the base left; both claim from one shared counter.
-  if (wgrad) {
-    launch_wgrad(*wgrad, scratch, ctx.all_clusters - ctx.num_clusters, false, 0, stream, false);
-  }
 }
 
 }  // extern "C"

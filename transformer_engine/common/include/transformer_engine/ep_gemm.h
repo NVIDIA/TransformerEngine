@@ -230,10 +230,11 @@ void nvte_ep_combine_gemm_bwd(
  *  Schedule (FC1 dgrad, then unsignaled combine overlaps wgrad; combine_bwd_num_sms; time --->):
  *      FC1 dgrad |--- all SMs ---|
  *      combine   |               |--- return dX, dprob ---|
- *      FC1 wgrad |               |--- head ---------------|--- tail ---|
+ *      FC1 wgrad |               |--- other SMs ----------|
  *
  *  Requirements:
  *    - SM 10.0, 10.3 or 10.7; EP within one NVLink domain; num_comm_sms > 0; zero_copy off.
+ *    - A PDL kernel launched after the call must wait before it reads the call's outputs.
  *    - dispatch_output_per_expert_alignment: bfloat16 is 64, 128 or 256; MXFP8 is 256, or 128
  *      except on SM 10.7.
  *    - NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP set.

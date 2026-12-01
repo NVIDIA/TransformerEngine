@@ -239,16 +239,18 @@ def test_combine_gemm_matches_reference(backward, mxfp8, rows_alignment, rows_pe
     assert torch.count_nonzero(d[used:]) == 0
 
 
-def _run_wgrad(rows_per_expert, mxfp8, fp32_out, accumulate):
+def _run_wgrad(rows_per_expert, mxfp8, fp32_out, accumulate, n=512, kernel_class=None):
     """Launch the weight gradient over padded slabs and return (grad, x, init, weight_grad) with
     MXFP8 operands at unit scales in float32. ``weight_grad[e] = grad[e]^T @ x[e]``, written or
-    added to ``init``."""
+    added to ``init``. With ``kernel_class``, the configuration must build that kernel."""
     device = torch.device("cuda")
-    m, n, experts = 256, 512, len(rows_per_expert)
+    m, experts = 256, len(rows_per_expert)
     rows = sum(rows_per_expert) + TILE  # spare tile: the capacity exceeds the rows in use
-    routed = max(sum(rows_per_expert) // experts, 1)
+    routed = sum(rows_per_expert)
     args = (rows, m, n, experts, 8, fp32_out, accumulate, False, 0, mxfp8, False, TILE, routed)
-    name = f"test_ep_wgrad_{rows}_{int(mxfp8)}_{int(fp32_out)}_{int(accumulate)}"
+    if kernel_class is not None:
+        assert isinstance(wgrad_gemm.build_kernel(wgrad_gemm._config(*args)), kernel_class)
+    name = f"test_ep_wgrad_{rows}_{n}_{int(mxfp8)}_{int(fp32_out)}_{int(accumulate)}"
     assert wgrad_gemm.get_ep_wgrad_function(name, *args)
     launches = [tvm_ffi.get_global_func(name)]
     if mxfp8 and wgrad_gemm.get_ep_wgrad_reads_descriptors(*args):
@@ -317,3 +319,19 @@ def test_wgrad_gemm_matches_reference(mxfp8, fp32_out, accumulate, rows_per_expe
     tol = 2.0**-16 if fp32_out else 2.0**-8
     err = (weight_grad - ref).abs() / ref.abs().clamp_min(1e-6)
     assert err.max() <= tol
+
+
+def test_wgrad_gemm_reuse_matches_reference():
+    """An MXFP8 weight gradient written in BF16 over short experts, with three or more units of N
+    tiles per M tile, keeps A across the N tiles of an expert (the A-reuse kernel) and matches a
+    float32 reference."""
+    rows_per_expert = [2 * TILE, TILE, 0, 3 * TILE]
+    reuse = wgrad_gemm._mxfp8_kernels()[2]
+    grad, x, _, weight_grad = _run_wgrad(rows_per_expert, True, False, False, 3072, reuse)
+    ref = torch.zeros_like(weight_grad)
+    start = 0
+    for e, count in enumerate(rows_per_expert):
+        ref[e] = grad[start : start + count].t() @ x[start : start + count]
+        start += count
+    err = (weight_grad - ref).abs() / ref.abs().clamp_min(1e-6)
+    assert err.max() <= 2.0**-8

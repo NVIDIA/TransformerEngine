@@ -45,6 +45,14 @@ _MODULE_PATHS = {
     "moe_blockscaled_grouped_gemm_dglu_rubin": "dglu.moe_blockscaled_grouped_gemm_dglu_rubin",
     "moe_blockscaled_grouped_gemm_wgrad": "wgrad.moe_blockscaled_grouped_gemm_wgrad",
     "moe_blockscaled_grouped_gemm_wgrad_rubin": "wgrad.moe_blockscaled_grouped_gemm_wgrad_rubin",
+    "moe_blockscaled_grouped_gemm_wgrad_dense": "wgrad.moe_blockscaled_grouped_gemm_wgrad_dense",
+    "moe_blockscaled_grouped_gemm_wgrad_reuse": "wgrad.moe_blockscaled_grouped_gemm_wgrad_reuse",
+    "moe_blockscaled_grouped_gemm_wgrad_dense_rubin": (
+        "wgrad.moe_blockscaled_grouped_gemm_wgrad_dense_rubin"
+    ),
+    "moe_blockscaled_grouped_gemm_wgrad_reuse_rubin": (
+        "wgrad.moe_blockscaled_grouped_gemm_wgrad_reuse_rubin"
+    ),
     "moe_grouped_gemm_wgrad": "wgrad.moe_grouped_gemm_wgrad",
 }
 
@@ -69,6 +77,8 @@ _SM100 = GemmArch(
         "moe_blockscaled_grouped_gemm_glu_bias",
         "moe_blockscaled_grouped_gemm_dglu_dbias",
         "moe_blockscaled_grouped_gemm_wgrad",
+        "moe_blockscaled_grouped_gemm_wgrad_dense",
+        "moe_blockscaled_grouped_gemm_wgrad_reuse",
     ),
 )
 # SM 10.7 (Rubin) has no BF16 kernels in cuDNN FE yet, so the BF16 roles reuse the SM 10.0 ones.
@@ -83,6 +93,8 @@ _SM107 = GemmArch(
         "moe_blockscaled_grouped_gemm_glu_rubin",
         "moe_blockscaled_grouped_gemm_dglu_rubin",
         "moe_blockscaled_grouped_gemm_wgrad_rubin",
+        "moe_blockscaled_grouped_gemm_wgrad_dense_rubin",
+        "moe_blockscaled_grouped_gemm_wgrad_reuse_rubin",
     ),
 )
 # Kernels by compute capability; other architectures run the unfused ops.
