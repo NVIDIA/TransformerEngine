@@ -1040,8 +1040,7 @@ namespace {
 
 extern "C" {
 
-size_t nvte_ep_overlap_prepare(size_t, size_t, size_t, size_t, int, int,
-                               const NVTEEpLayerConfig*) {
+size_t nvte_ep_overlap_prepare(size_t, size_t, size_t, size_t, int, int, const NVTEEpLayerConfig*) {
   ep_gemm_not_built();
 }
 
