@@ -11,7 +11,6 @@
 #include <transformer_engine/recipe.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -22,25 +21,12 @@ using namespace transformer_engine;
 
 namespace {
 
-uint8_t fp4_reference(float value) {
-  const float levels[] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
-  int best = 0;
-  for (int i = 1; i < 8; ++i) {
-    const float distance = std::abs(std::abs(value) - levels[i]);
-    const float previous = std::abs(std::abs(value) - levels[best]);
-    if (distance < previous || (distance == previous && i % 2 == 0)) best = i;
-  }
-  return static_cast<uint8_t>(best | (std::signbit(value) ? 8 : 0));
-}
-
 // Use full backing allocations for block FP8, whose in-place all-gather
 // contract permits writes to other elements in an overlapping quantization tile.
 void check_partial_cast(NVTEScalingMode mode, DType dtype, size_t h, size_t w, size_t offset,
                         size_t length, DType input_dtype,
                         DType inverse_scale_dtype = DType::kFloat8E4M3) {
-  cudaDeviceProp prop;
-  NVTE_CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
-  if (mode == NVTE_NVFP4_1D_SCALING && prop.major < 10) {
+  if (mode == NVTE_NVFP4_1D_SCALING && test::getDeviceComputeCapability() < 100) {
     GTEST_SKIP() << "NVFP4 conversion requires compute capability 10.0 or newer";
   }
   test::Tensor input("input", std::vector<size_t>{length}, input_dtype);
@@ -141,9 +127,13 @@ void check_partial_cast(NVTEScalingMode mode, DType dtype, size_t h, size_t w, s
       scaled /= static_cast<float>(1u << ((r + c / 32) % 3));
     }
     if (fp4) {
+#if FP4_TYPE_SUPPORTED
       const uint8_t actual =
           (row_storage.rowwise_cpu_dptr<uint8_t>()[index / 2] >> (4 * (index % 2))) & 0xf;
-      ASSERT_EQ(actual, fp4_reference(scaled)) << "index=" << index;
+      const test::fp4e2m1x2 expected(float2{scaled, 0.f});
+      ASSERT_EQ(actual, *reinterpret_cast<const uint8_t *>(&expected) & 0xf)
+          << "index=" << index;
+#endif
     } else if (dtype == DType::kFloat8E5M2) {
       const __nv_fp8_e5m2 expected(scaled);
       ASSERT_EQ(row_storage.rowwise_cpu_dptr<uint8_t>()[index],

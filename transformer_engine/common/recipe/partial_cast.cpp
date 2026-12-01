@@ -20,8 +20,7 @@ void nvte_partial_cast(const NVTETensor inp, NVTETensor out, size_t h, size_t w,
              "Invalid logical matrix dimensions");
   NVTE_CHECK(start_offset <= h * w && input.numel() <= h * w - start_offset,
              "Input shard exceeds the logical matrix");
-  NVTE_CHECK(input.dtype() == DType::kFloat32 || input.dtype() == DType::kBFloat16 ||
-                 input.dtype() == DType::kFloat16,
+  NVTE_CHECK(is_high_precision_dtype(input.dtype()),
              "Partial cast requires float32, bfloat16, or float16 input");
   NVTE_CHECK(output.numel() == input.numel(),
              "Input and rowwise output must have the same logical size");
