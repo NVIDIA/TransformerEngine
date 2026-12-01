@@ -100,7 +100,7 @@ def test_csa_compressor_vjp(head_dim):
 
 
 @pytest.mark.L0
-def test_dsa_indexer_vjp():
+def test_dsa_indexer_forward():
     _require_sm100("indexer_forward_jax")
     key = jax.random.key(4)
     q = jax.random.normal(key, (1, 16, 64, 128), jnp.bfloat16)
@@ -119,23 +119,11 @@ def test_dsa_indexer_vjp():
 
     got = dsa_indexer(q, k, weights, ratio=4, sm_scale=scale)
     expected = reference(q, k, weights)
+    np.testing.assert_array_equal(np.isfinite(got), np.isfinite(expected))
     valid = jnp.isfinite(got)
     np.testing.assert_allclose(
         np.asarray(got[valid]), np.asarray(expected[valid]), atol=2e-5, rtol=2e-5
     )
-
-    loss = lambda q_, k_, w_: jnp.where(
-        jnp.isfinite(dsa_indexer(q_, k_, w_, ratio=4, sm_scale=scale)),
-        dsa_indexer(q_, k_, w_, ratio=4, sm_scale=scale),
-        0.0,
-    ).sum()
-    reference_loss = lambda q_, k_, w_: jnp.where(
-        jnp.isfinite(reference(q_, k_, w_)), reference(q_, k_, w_), 0.0
-    ).sum()
-    grads = jax.grad(loss, argnums=(0, 1, 2))(q, k, weights)
-    expected_grads = jax.grad(reference_loss, argnums=(0, 1, 2))(q, k, weights)
-    for actual, expected in zip(grads, expected_grads, strict=True):
-        np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), atol=2e-5, rtol=2e-5)
 
 
 @pytest.mark.L0
@@ -266,7 +254,7 @@ def test_batched_csa_kernels_compound_fsdp_ep_batch_sharding():
 
 @pytest.mark.L0
 @pytest.mark.parametrize("lengths", [(21, 33), (3, 33)])
-def test_indexer_thd_vjp_and_segment_isolation(lengths):
+def test_indexer_thd_forward_and_segment_isolation(lengths):
     dsa = _require_sm100("indexer_forward_jax")
     required = {"cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k"}
     if not required.issubset(signature(dsa.indexer_forward_jax).parameters):
@@ -325,23 +313,12 @@ def test_indexer_thd_vjp_and_segment_isolation(lengths):
             qs, ks = qs + nq, ks + nk
         return jnp.pad(jnp.concatenate(rows), ((0, 1), (0, 0)), constant_values=-jnp.inf)
 
-    def loss(fn, x, y, z):
-        scores = fn(x, y, z)
-        return jnp.where(jnp.isfinite(scores), scores, 0).sum()
-
     got, expected = jax.jit(packed)(q, k, w), reference(q, k, w)
     np.testing.assert_array_equal(np.isfinite(got), np.isfinite(expected))
     valid = np.isfinite(expected)
     np.testing.assert_allclose(
         np.asarray(got)[valid], np.asarray(expected)[valid], atol=2e-5, rtol=2e-5
     )
-    actual_grads = jax.jit(jax.grad(lambda x, y, z: loss(packed, x, y, z), argnums=(0, 1, 2)))(
-        q, k, w
-    )
-    expected_grads = jax.grad(lambda x, y, z: loss(reference, x, y, z), argnums=(0, 1, 2))(q, k, w)
-    for actual, expected in zip(actual_grads, expected_grads):
-        np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-5)
-        np.testing.assert_array_equal(actual[-1], 0)
     # Alter only the second segment: first-segment scores must remain unchanged.
     altered = packed(q.at[lengths[0] : sum(lengths)].multiply(2), k, w)
     np.testing.assert_array_equal(got[: lengths[0]], altered[: lengths[0]])

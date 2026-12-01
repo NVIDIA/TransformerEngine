@@ -1,7 +1,7 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
-"""Differentiable per-kernel JAX APIs for DeepSeek-V4 CSA and HCA.
+"""Per-kernel JAX APIs for DeepSeek-V4 CSA and HCA.
 
 The cuDNN Frontend package owns only the raw CuTeDSL forward/backward calls.
 Transformer Engine owns automatic differentiation and the public JAX contract.
@@ -258,82 +258,6 @@ def _cudnn_indexer_forward(
     )
 
 
-def _indexer_reference(q, k, weights, ratio, sm_scale):
-    dots = jnp.einsum("bshd,bwkd->bhsw", q.astype(jnp.float32), k.astype(jnp.float32))
-    scores = jnp.einsum(
-        "bhsw,bsh->bsw",
-        jax.nn.relu(dots) * sm_scale,
-        weights.astype(jnp.bfloat16).astype(jnp.float32),
-    )
-    q_positions = jnp.arange(q.shape[1])[:, None]
-    block_ends = ratio * (jnp.arange(k.shape[1])[None, :] + 1)
-    return jnp.where(block_ends <= q_positions + 1, scores, -jnp.inf)
-
-
-def _indexer_packed_reference(q, k, w, cu_q, cu_k, ratio, scale, max_q, max_k):
-    width = (max_k + 3) // 4 * 4
-    qp = jnp.pad(q, ((0, max_q), (0, 0), (0, 0)))
-    kp = jnp.pad(k, ((0, width), (0, 0), (0, 0)))
-    wp = jnp.pad(w, ((0, max_q), (0, 0)))
-
-    def segment(i, scores):
-        qs = jax.lax.dynamic_slice_in_dim(qp, cu_q[i], max_q)
-        ks = jax.lax.dynamic_slice_in_dim(kp, cu_k[i], width)
-        ws = jax.lax.dynamic_slice_in_dim(wp, cu_q[i], max_q)
-        # Clear invalid slices before arithmetic: output masking alone can leave
-        # 0 * NaN in reverse AD when adjacent segments/capacity contain NaNs.
-        q_valid = jnp.arange(max_q) < cu_q[i + 1] - cu_q[i]
-        k_valid = jnp.arange(width) < cu_k[i + 1] - cu_k[i]
-        qs = jnp.where(q_valid[:, None, None], qs, 0)
-        ks = jnp.where(k_valid[:, None, None], ks, 0)
-        ws = jnp.where(q_valid[:, None], ws, 0)
-        # Reuse existing dense math + ratio-causal mask on one segment only.
-        values = _indexer_reference(qs[None], ks[None], ws[None], ratio, scale)[0]
-        values = jnp.where(jnp.arange(width) < cu_k[i + 1] - cu_k[i], values, -jnp.inf)
-        rows = cu_q[i] + jnp.arange(max_q)
-        rows = jnp.where(jnp.arange(max_q) < cu_q[i + 1] - cu_q[i], rows, q.shape[0])
-        return scores.at[rows].set(values, mode="drop")
-
-    initial = jnp.full((q.shape[0], width), -jnp.inf, jnp.float32)
-    return jax.lax.fori_loop(0, cu_q.shape[0] - 1, segment, initial)
-
-
-@partial(jax.custom_vjp, nondiff_argnums=(5, 6, 7, 8))
-def _dsa_indexer(q, k, weights, cu_q, cu_k, ratio, sm_scale, max_q, max_k):
-    return _dsa_indexer_fwd(q, k, weights, cu_q, cu_k, ratio, sm_scale, max_q, max_k)[0]
-
-
-def _dsa_indexer_fwd(q, k, weights, cu_q, cu_k, ratio, sm_scale, max_q, max_k):
-    out = _cudnn_indexer_forward(
-        q,
-        k,
-        weights,
-        ratio=ratio,
-        sm_scale=sm_scale,
-        cu_seqlens_q=cu_q,
-        cu_seqlens_k=cu_k,
-        max_seqlen_q=max_q,
-        max_seqlen_k=max_k,
-    )
-    return out, (q, k, weights, cu_q, cu_k)
-
-
-def _dsa_indexer_bwd(ratio, sm_scale, max_q, max_k, residual, grad_out):
-    q, k, weights, cu_q, cu_k = residual
-
-    def reference(q_, k_, w_):
-        if cu_q is None:
-            return _indexer_reference(q_, k_, w_, ratio, sm_scale)
-        return _indexer_packed_reference(q_, k_, w_, cu_q, cu_k, ratio, sm_scale, max_q, max_k)
-
-    _, pullback = jax.vjp(reference, q, k, weights)
-    grad_q, grad_k, grad_weights = pullback(grad_out)
-    return grad_q, grad_k, grad_weights, None, None
-
-
-_dsa_indexer.defvjp(_dsa_indexer_fwd, _dsa_indexer_bwd)
-
-
 def _indexer_prefixes(q, sequence_descriptor, max_seqlen_q, max_seqlen_k):
     """Share the contiguous-pack metadata contract between scores and sparse KL."""
     cu_q = cu_k = None
@@ -381,7 +305,7 @@ def dsa_indexer(
     max_seqlen_q: int | None = None,
     max_seqlen_k: int | None = None,
 ) -> jnp.ndarray:
-    """Differentiable SM100 indexer, using cuDNN forward and a JAX reference VJP.
+    """Compute forward-only SM100 indexer scores using cuDNN.
 
     BF16 dense inputs are Q ``[B,Sq,64,128]``, K ``[B,Sk,1,128]``, and
     weights ``[B,Sq,64]``; returns FP32 scores ``[B,Sq,Sk]``. ``Sk`` must be
@@ -401,14 +325,25 @@ def dsa_indexer(
     Packed calls require positive static maximum Q/K lengths, with maxK at
     least ceil(maxQ/ratio). Returns FP32 [Tq,ceil4(maxK)], with segment-local
     key columns and -inf for invalid entries; ceil4 rounds up to a multiple of
-    four. Metadata is not differentiated; Q, K, and weights receive gradients.
+    four. Scores and metadata are not differentiated.
 
     Returns scores, not selected indices. The caller owns top-k selection and
-    the indexer training objective: discrete top-k indices do not propagate
-    attention-output gradients back to the indexer scores.
+    must detach selection inputs when tracing training. Train Q, K, and weights
+    with :func:`dsa_indexer_sparse_kl_loss`; generic losses on scores have no
+    backward implementation.
     """
     cu_q, cu_k = _indexer_prefixes(q, sequence_descriptor, max_seqlen_q, max_seqlen_k)
-    return _dsa_indexer(q, k, weights, cu_q, cu_k, ratio, sm_scale, max_seqlen_q, max_seqlen_k)
+    return _cudnn_indexer_forward(
+        q,
+        k,
+        weights,
+        ratio=ratio,
+        sm_scale=sm_scale,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+    )
 
 
 def dsa_indexer_batched(
@@ -422,7 +357,7 @@ def dsa_indexer_batched(
 ) -> jnp.ndarray:
     """Run the dense :func:`dsa_indexer` locally on each batch shard.
 
-    Input/output shapes, dtypes, scales, and gradients follow its dense
+    Input/output shapes, dtypes, scales, and forward-only behavior follow its dense
     contract. ``batch_axes`` follows :func:`csa_compressor_batched`; this
     wrapper does not accept packed sequence metadata.
     """
