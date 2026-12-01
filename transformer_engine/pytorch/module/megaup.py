@@ -187,6 +187,8 @@ class TELayernormLinearMegaUp(TELinearMegaUp):
             symmetric_ar_type=symmetric_ar_type,
             name=name,
         )
+        # Local normalization selects the activation dtype before Linear.prepare_forward.
+        self.allow_different_data_and_param_types = False
         self.eps, self.normalization = eps, normalization
         self.zero_centered_gamma = zero_centered_gamma
         self.return_layernorm_output = return_layernorm_output
