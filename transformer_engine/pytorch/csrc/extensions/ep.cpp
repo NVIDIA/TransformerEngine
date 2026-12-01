@@ -984,7 +984,7 @@ std::vector<at::Tensor> ep_dispatch_gemm_fwd(
                             recv_topk_weights_te.data(), gemm_out_te.data(), act_out_te.data(),
                             tokens_per_expert_te.data(), expert_token_offsets_te.data(),
                             report_total ? total_recv_tokens_te.data() : nullptr,
-                            workspace_te.data(), &layer_cfg, stream);
+                            workspace_te.data(), NVTE_Activation_Type::SWIGLU, &layer_cfg, stream);
   if (mxfp8) {
     return {recv_tokens,          recv_topk_weights, gemm_out,          act_out,
             expert_token_offsets, *recv_scale_inv,   *act_out_scale_inv};
@@ -1140,7 +1140,7 @@ void ep_combine_gemm_bwd(
       recv_topk_weights_te.data(), tokens_per_expert_te.data(), weight_te.data(), wgrad.input(),
       grad_expert_out_te.data(), grad_gemm_out_te.data(), grad_recv_topk_weights_te.data(),
       mxfp8 ? act_out_te.data() : nullptr, wgrad.output(), accumulate_weight_grad,
-      workspace_te.data(), &layer_cfg, stream);
+      workspace_te.data(), NVTE_Activation_Type::SWIGLU, &layer_cfg, stream);
 }
 
 void ep_dispatch_gemm_bwd(

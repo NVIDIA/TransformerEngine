@@ -29,8 +29,7 @@ namespace ep {
 /*! \brief Readiness flags of an overlapped op: 1D int32, one flag per `granularity` units of the
  *         signaled tensor (rows of recv_tokens for a dispatch, hidden columns for a combine). */
 struct EpSignal {
-  // int32 readiness signal, one entry per granularity units; reset to -1, set to the slot index i
-  // when that unit is ready (consumer waits for signal[s] == s).
+  // Reset to -1; slot s is set to s once its unit is ready (consumer waits for ready[s] == s).
   NVTETensor ready;
   size_t granularity;
 };

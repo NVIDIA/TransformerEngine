@@ -639,9 +639,12 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
                                NVTETensor gemm_out, NVTETensor act_out,
                                NVTETensor recv_tokens_per_expert, NVTETensor expert_token_offsets,
                                NVTETensor total_recv_tokens, NVTETensor workspace,
-                               const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream) {
+                               NVTE_Activation_Type activation, const NVTEEpLayerConfig* layer_cfg,
+                               cudaStream_t stream) {
   NVTE_API_CALL(nvte_ep_dispatch_gemm_fwd);
   using namespace transformer_engine;
+  NVTE_CHECK(activation == NVTE_Activation_Type::SWIGLU,
+             "nvte_ep_dispatch_gemm_fwd supports only the SwiGLU activation");
   const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::dispatch_fwd_num_sms);
   checkCuDriverContext(stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
@@ -834,17 +837,17 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
                       stream);
 }
 
-void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_result,
-                              NVTECommWindow grad_result_win, const NVTETensor gemm_out,
-                              const NVTETensor recv_topk_weights,
-                              const NVTETensor recv_tokens_per_expert, const NVTETensor weight,
-                              const NVTETensor wgrad_input, NVTETensor grad_expert_out,
-                              NVTETensor grad_gemm_out, NVTETensor grad_recv_topk_weights,
-                              NVTETensor act_out, NVTETensor weight_grad,
-                              int accumulate_weight_grad, NVTETensor workspace,
-                              const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream) {
+void nvte_ep_combine_gemm_bwd(
+    NVTETensor handle_mem, const NVTETensor grad_result, NVTECommWindow grad_result_win,
+    const NVTETensor gemm_out, const NVTETensor recv_topk_weights,
+    const NVTETensor recv_tokens_per_expert, const NVTETensor weight, const NVTETensor wgrad_input,
+    NVTETensor grad_expert_out, NVTETensor grad_gemm_out, NVTETensor grad_recv_topk_weights,
+    NVTETensor act_out, NVTETensor weight_grad, int accumulate_weight_grad, NVTETensor workspace,
+    NVTE_Activation_Type activation, const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream) {
   NVTE_API_CALL(nvte_ep_combine_gemm_bwd);
   using namespace transformer_engine;
+  NVTE_CHECK(activation == NVTE_Activation_Type::SWIGLU,
+             "nvte_ep_combine_gemm_bwd supports only the SwiGLU activation");
   const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::dispatch_bwd_num_sms);
   checkCuDriverContext(stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
@@ -1113,7 +1116,7 @@ size_t nvte_ep_overlap_workspace_size(size_t, size_t, size_t, size_t, int, int,
 
 void nvte_ep_dispatch_gemm_fwd(NVTETensor, NVTETensor, NVTETensor, NVTECommWindow, NVTETensor,
                                NVTETensor, NVTETensor, NVTETensor, NVTETensor, NVTETensor,
-                               NVTETensor, NVTETensor, NVTETensor, NVTETensor,
+                               NVTETensor, NVTETensor, NVTETensor, NVTETensor, NVTE_Activation_Type,
                                const NVTEEpLayerConfig*, cudaStream_t) {
   ep_gemm_not_built();
 }
@@ -1127,7 +1130,7 @@ void nvte_ep_combine_gemm_fwd(NVTETensor, NVTETensor, NVTETensor, NVTETensor, NV
 void nvte_ep_combine_gemm_bwd(NVTETensor, NVTETensor, NVTECommWindow, NVTETensor, NVTETensor,
                               NVTETensor, NVTETensor, NVTETensor, NVTETensor, NVTETensor,
                               NVTETensor, NVTETensor, NVTETensor, int, NVTETensor,
-                              const NVTEEpLayerConfig*, cudaStream_t) {
+                              NVTE_Activation_Type, const NVTEEpLayerConfig*, cudaStream_t) {
   ep_gemm_not_built();
 }
 

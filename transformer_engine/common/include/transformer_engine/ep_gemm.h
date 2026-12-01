@@ -7,44 +7,27 @@
 /*! \file ep_gemm.h
  *  \brief Expert-parallel grouped GEMMs overlapped with the NCCL EP dispatch and combine.
  *
- *  Each call overlaps the grouped GEMMs of one expert-MLP stage with an NCCL EP call: the EP call
- *  signals its progress in chunks and the GEMM follows chunk by chunk. The backward calls also
- *  run the stage's weight-gradient GEMM, weight_grad[e] = grad^T wgrad_input over the rows of
- *  expert e, beside the EP call when weight_grad is given (null skips it).
+ *  Each call overlaps an expert-MLP stage's grouped GEMMs with an NCCL EP transfer on disjoint SMs;
+ *  the backward calls also run the stage's weight gradient (weight_grad[e] = grad^T wgrad_input,
+ *  null skips it). T = tokens this rank dispatches; row-sized tensors have recv_capacity rows.
  *
  *    entry                      GEMMs                          EP call       SMs of the EP call
  *    nvte_ep_dispatch_gemm_fwd  FC1 + SwiGLU                   dispatch      dispatch_fwd_num_sms
- *      [dispatch on its SMs] || [FC1 + SwiGLU on the rest, tile by tile as rows arrive]
  *    nvte_ep_combine_gemm_fwd   FC2                            combine       combine_fwd_num_sms
- *      [FC2 on the rest, chunk by chunk] || [combine on its SMs]
  *    nvte_ep_combine_gemm_bwd   FC2 dgrad + SwiGLU bwd, wgrad  dispatch bwd  dispatch_bwd_num_sms
- *      [FC2 dgrad + SwiGLU bwd (+ wgrad) on the rest] || [dispatch bwd on its SMs]
  *    nvte_ep_dispatch_gemm_bwd  FC1 dgrad, wgrad               combine bwd   combine_bwd_num_sms
- *      [FC1 dgrad (+ wgrad) on the rest] || [combine bwd on its SMs]
  *
- *  The SM counts are NVTEEpGroupConfig fields. A GEMM runs on the SMs its EP call leaves and, in
- *  its tail, on the SMs the EP call frees as it ends. A combine readiness flag spans
- *  1024 hidden columns when that divides hidden_dim, else the whole row.
+ *  Overlap (each call draws its own schedule):
+ *    - Dispatch side: the dispatch leads, signaling each row tile; the GEMM consumes tiles beside
+ *      it, then tails onto the SMs it frees.
+ *    - Combine side: the GEMM leads. The forward combine follows the GEMM's hidden-column chunks
+ *      and takes the SMs it frees; the backward combine is unsignaled and overlaps only the weight
+ *      gradient.
+ *    - Backward C names overlap the opposite transfer (see the EP call column).
  *
- *  Each call takes a caller-owned uint8 workspace of nvte_ep_overlap_workspace_size bytes for its
- *  readiness flags and GEMM state; it is read only during the call, so the caller may allocate it
- *  per call or reuse one buffer across the calls of a group.
- *
- *  Requirements: SM 10.0, 10.3 or 10.7, EP within one NVLink domain, num_comm_sms > 0, zero_copy
- *  off, dispatch_output_per_expert_alignment 256, 128 (not MXFP8 on SM 10.7) or (bfloat16 only)
- *  64, and NVTE_ENABLE_CUTEDSL_BACKEND=1 with NVTE_MOE_OVERLAP. MXFP8 needs hidden_dim a multiple
- *  of 512 and ffn_dim a multiple of 256. The first call per shape compiles the GEMM: make it at
- *  warmup, outside CUDA graph capture. Issue the calls of one EP group on one stream, in the same
- *  order on every rank. A call throws when a requirement does not hold.
- *
- *  A symm-mem window (tokens_win, grad_result_win) lets peers read the input in place. Either every
- *  rank passes a window, at the same data and scale offsets, or none does. The input must not be
- *  written until the call's dispatch completes, and then only from a launch with no programmatic
- *  dependency on the stream.
- *
- *  Row-sized tensors have recv_capacity rows, a multiple of the alignment. Under MXFP8: tokens and
- *  received rows carry compact rowwise scales; weights and GEMM inputs carry GEMM-swizzled scales;
- *  the backward reads the weights and wgrad operands columnwise.
+ *  SM budgets: NVTEEpGroupConfig *_num_sms fields (ep.h), set at nvte_ep_initialize, not layer_cfg.
+ *  Workspace: caller-owned uint8, nvte_ep_overlap_workspace_size bytes. Each call resets it before
+ *  use, so one buffer can be reused across the group's calls.
  */
 
 #ifndef TRANSFORMER_ENGINE_EP_GEMM_H_
@@ -52,6 +35,7 @@
 
 #include <cuda_runtime_api.h>
 #include <stddef.h>
+#include <transformer_engine/activation.h>
 #include <transformer_engine/ep.h>
 #include <transformer_engine/transformer_engine.h>
 
@@ -66,6 +50,19 @@ extern "C" {
  *  gemm_out. MXFP8 tokens: tokens, recv_tokens, weight and act_out are MXFP8 and act_out is
  *  silu(gate) * up, the routing weights left to nvte_ep_combine_gemm_fwd.
  *
+ *  Schedule (dispatch leads, row tiles; dispatch_fwd_num_sms; time --->):
+ *      dispatch   |--- deliver tiles ---|
+ *      FC1+SwiGLU |--- head ------------|--- tail ---|
+ *
+ *  Requirements:
+ *    - SM 10.0, 10.3 or 10.7; EP within one NVLink domain; num_comm_sms > 0; zero_copy off.
+ *    - dispatch_output_per_expert_alignment: bfloat16 is 64, 128 or 256; MXFP8 is 256, or 128
+ *      except on SM 10.7.
+ *    - NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP set.
+ *    - MXFP8: hidden_dim a multiple of 512, ffn_dim a multiple of 256.
+ *    - First call per shape compiles its GEMM: run it at warmup, outside CUDA graph capture.
+ *    - A group's calls on one stream, same order on every rank. A call throws otherwise.
+ *
  *  \param[in,out] handle_mem             uint8 routing-state buffer.
  *  \param[in]     topk_idx               [T, top_k] int32 or int64 routing indices.
  *  \param[in]     tokens                 [T, hidden_dim] input tokens.
@@ -79,9 +76,9 @@ extern "C" {
  *  \param[out]    gemm_out               [recv_capacity, 2 * ffn_dim] GEMM output.
  *  \param[out]    act_out                [recv_capacity, ffn_dim] SwiGLU output.
  *  \param[in,out] recv_tokens_per_expert [num_local_experts] int32 padded counts. Eager mode
- *                                        provides them to build the expert layout. Capacity mode
- *                                        writes them: the dispatch without drops and with at most
- *                                        2048 local experts, otherwise the routing prepare.
+ *                                        provides them to build the expert layout; capacity mode
+ *                                        writes them, from the dispatch when there are no drops and
+ *                                        at most 2048 local experts, else from the routing prepare.
  *  \param[out]    expert_token_offsets   [num_local_experts + 1] int32 expert layout in tokens
  *                                        (rows): expert 0's start (0), then each expert's padded
  *                                        row end, the GEMM operand. expert_token_offsets[1:] must
@@ -94,6 +91,8 @@ extern "C" {
  *                                        expert_token_offsets, where expert_token_offsets[-1] is
  *                                        the padded total of the kept rows.
  *  \param[in,out] workspace              uint8 scratch, nvte_ep_overlap_workspace_size bytes.
+ *  \param[in]     activation             Activation between the grouped GEMMs; only
+ *                                        NVTE_Activation_Type::SWIGLU is supported.
  *  \param[in]     layer_cfg              Per-layer EP configuration.
  *  \param[in]     stream                 CUDA stream.
  */
@@ -104,7 +103,8 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
                                NVTETensor gemm_out, NVTETensor act_out,
                                NVTETensor recv_tokens_per_expert, NVTETensor expert_token_offsets,
                                NVTETensor total_recv_tokens, NVTETensor workspace,
-                               const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
+                               NVTE_Activation_Type activation, const NVTEEpLayerConfig* layer_cfg,
+                               cudaStream_t stream);
 
 /*! \brief Second grouped GEMM overlapped with the combine.
  *
@@ -112,6 +112,19 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
  *  unweighted combine of expert_out. BF16 applies the routing weights in the dispatch GEMM's
  *  activation, so recv_topk_weights is null here; MXFP8 leaves them off the activation and applies
  *  them to this FC2 output.
+ *
+ *  Schedule (FC2 leads, hidden chunks; combine_fwd_num_sms; time --->):
+ *      FC2     |--- head ---------------|
+ *      combine |--- push chunks -----------------------------|
+ *
+ *  Requirements:
+ *    - SM 10.0, 10.3 or 10.7; EP within one NVLink domain; num_comm_sms > 0; zero_copy off.
+ *    - dispatch_output_per_expert_alignment: bfloat16 is 64, 128 or 256; MXFP8 is 256, or 128
+ *      except on SM 10.7.
+ *    - NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP set.
+ *    - MXFP8: hidden_dim a multiple of 512, ffn_dim a multiple of 256.
+ *    - First call per shape compiles its GEMM: run it at warmup, outside CUDA graph capture.
+ *    - A group's calls on one stream, same order on every rank. A call throws otherwise.
  *
  *  \param[in,out] handle_mem             uint8 routing-state buffer.
  *  \param[in]     gemm_in                [recv_capacity, ffn_dim] act_out of
@@ -134,10 +147,10 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
                               NVTETensor expert_out, NVTETensor result, NVTETensor workspace,
                               const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
 
-/*! \brief Backward of nvte_ep_combine_gemm_fwd and of the SwiGLU: the combine backward
- *         overlapped with the second GEMM's data gradient, SwiGLU backward in its epilogue.
+/*! \brief Backward of nvte_ep_combine_gemm_fwd and of the SwiGLU: the second GEMM's data gradient,
+ *         SwiGLU backward in its epilogue, overlapped with the backward dispatch.
  *
- *  The combine backward scatters grad_result to the expert rows as grad_expert_out (dy). SwiGLU
+ *  The backward dispatch scatters grad_result to the expert rows as grad_expert_out (dy). SwiGLU
  *  backward over gemm_out = [gate | up] (gate and up in alternating 32-column blocks) gives
  *  grad_gemm_out, scaled by recv_topk_weights (MXFP8) or carrying it from the activation (BF16).
  *  Over expert e's rows, with W2 its forward weight and wgrad_input the route-weighted activation:
@@ -147,6 +160,19 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *
  *  grad_recv_topk_weights uses the unweighted activation silu(gate) * up. weight_grad is written
  *  only when non-null; accumulate_weight_grad adds to it instead of overwriting it.
+ *
+ *  Schedule (backward dispatch leads, dY tiles; dispatch_bwd_num_sms; time --->):
+ *      bwd dispatch |--- deliver tiles ---|
+ *      dGLU         |--- head ------------|--- tail ---|
+ *
+ *  Requirements:
+ *    - SM 10.0, 10.3 or 10.7; EP within one NVLink domain; num_comm_sms > 0; zero_copy off.
+ *    - dispatch_output_per_expert_alignment: bfloat16 is 64, 128 or 256; MXFP8 is 256, or 128
+ *      except on SM 10.7.
+ *    - NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP set.
+ *    - MXFP8: hidden_dim a multiple of 512, ffn_dim a multiple of 256.
+ *    - First call per shape compiles its GEMM: run it at warmup, outside CUDA graph capture.
+ *    - A group's calls on one stream, same order on every rank. A call throws otherwise.
  *
  *  \param[in,out] handle_mem             uint8 routing-state buffer.
  *  \param[in]     grad_result            [T, hidden_dim] gradient of result.
@@ -175,21 +201,44 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *                                        float32 gradient of weight, or null.
  *  \param[in]     accumulate_weight_grad Add to weight_grad instead of writing it.
  *  \param[in,out] workspace              uint8 scratch, nvte_ep_overlap_workspace_size bytes.
+ *  \param[in]     activation             Activation whose backward runs between the grouped GEMMs;
+ *                                        only NVTE_Activation_Type::SWIGLU is supported.
  *  \param[in]     layer_cfg              Per-layer EP configuration.
  *  \param[in]     stream                 CUDA stream.
  */
-void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_result,
-                              NVTECommWindow grad_result_win, const NVTETensor gemm_out,
-                              const NVTETensor recv_topk_weights,
-                              const NVTETensor recv_tokens_per_expert, const NVTETensor weight,
-                              const NVTETensor wgrad_input, NVTETensor grad_expert_out,
-                              NVTETensor grad_gemm_out, NVTETensor grad_recv_topk_weights,
-                              NVTETensor act_out, NVTETensor weight_grad,
-                              int accumulate_weight_grad, NVTETensor workspace,
-                              const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
+void nvte_ep_combine_gemm_bwd(
+    NVTETensor handle_mem, const NVTETensor grad_result, NVTECommWindow grad_result_win,
+    const NVTETensor gemm_out, const NVTETensor recv_topk_weights,
+    const NVTETensor recv_tokens_per_expert, const NVTETensor weight, const NVTETensor wgrad_input,
+    NVTETensor grad_expert_out, NVTETensor grad_gemm_out, NVTETensor grad_recv_topk_weights,
+    NVTETensor act_out, NVTETensor weight_grad, int accumulate_weight_grad, NVTETensor workspace,
+    NVTE_Activation_Type activation, const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
 
-/*! \brief Backward of nvte_ep_dispatch_gemm_fwd: the first GEMM's data gradient overlapped with
- *         the dispatch backward.
+/*! \brief Backward of nvte_ep_dispatch_gemm_fwd: the first GEMM's data and weight gradients, the
+ *         backward combine overlapping the weight gradient.
+ *
+ *  Over expert e's rows, with W1 its forward weight and wgrad_input the received tokens:
+ *
+ *      grad_recv_tokens = grad_gemm_out @ W1            [recv_capacity, hidden_dim]
+ *      weight_grad[e]   = grad_gemm_out^T @ wgrad_input [2 * ffn_dim, hidden_dim]
+ *
+ *  The backward combine then returns grad_recv_tokens as grad_tokens and reduces
+ *  grad_recv_topk_weights into grad_topk_weights. weight_grad is written only when non-null;
+ *  accumulate_weight_grad adds to it instead of overwriting it.
+ *
+ *  Schedule (FC1 dgrad, then unsignaled combine overlaps wgrad; combine_bwd_num_sms; time --->):
+ *      FC1 dgrad |--- all SMs ---|
+ *      combine   |               |--- return dX, dprob ---|
+ *      FC1 wgrad |               |--- head ---------------|--- tail ---|
+ *
+ *  Requirements:
+ *    - SM 10.0, 10.3 or 10.7; EP within one NVLink domain; num_comm_sms > 0; zero_copy off.
+ *    - dispatch_output_per_expert_alignment: bfloat16 is 64, 128 or 256; MXFP8 is 256, or 128
+ *      except on SM 10.7.
+ *    - NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP set.
+ *    - MXFP8: hidden_dim a multiple of 512, ffn_dim a multiple of 256.
+ *    - First call per shape compiles its GEMM: run it at warmup, outside CUDA graph capture.
+ *    - A group's calls on one stream, same order on every rank. A call throws otherwise.
  *
  *  \param[in,out] handle_mem             uint8 routing-state buffer.
  *  \param[in]     grad_gemm_out          [recv_capacity, 2 * ffn_dim] from
@@ -229,7 +278,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
  *  \param[in] hidden_dim        Hidden size.
  *  \param[in] ffn_dim           Expert FFN size.
  *  \param[in] num_local_experts Experts held by this rank.
- *  \param[in] recv_capacity     Rows of the receive buffers (recv_capacity).
+ *  \param[in] recv_capacity     Rows of the receive buffers.
  *  \param[in] with_weight_grad  Nonzero to fit the backward weight-gradient workspace.
  *  \param[in] mxfp8             Nonzero for MXFP8 operands instead of bfloat16.
  *  \param[in] layer_cfg         Per-layer EP configuration.
