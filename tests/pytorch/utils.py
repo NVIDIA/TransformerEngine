@@ -33,7 +33,7 @@ from transformer_engine.pytorch.attention.dot_product_attention.utils import (
     AttentionLogging,
     check_set_window_size,
 )
-from transformer_engine.pytorch.cpp_extensions.fused_attn import FusedAttnBackend
+from transformer_engine.pytorch.constants import FusedAttnBackend
 
 
 # NVFP4 recipe names
@@ -398,8 +398,13 @@ def get_available_attention_backends(
     cp_size_a2a: int = 1,
     num_tokens_q: Optional[int] = None,
     num_tokens_kv: Optional[int] = None,
+    requires_backward: Optional[bool] = None,
 ) -> Tuple[List, List]:
-    """Check for all available attention backends that support a model configuration"""
+    """Check which backends support a model configuration.
+
+    By default, only training requires backward support. Override requires_backward
+    to query evaluation with autograd or training without backward.
+    """
 
     _, q_format, kv_format = get_qkv_format(qkv_layout, inference_params)
     if num_tokens_q is None:
@@ -479,6 +484,7 @@ def get_available_attention_backends(
             fp8=fp8,
             fp8_meta=fp8_meta,
             is_training=is_training,
+            requires_backward=is_training if requires_backward is None else requires_backward,
             inference_params=inference_params,
             softmax_type=config.softmax_type,
             return_max_logit=config.return_max_logit,
@@ -510,7 +516,7 @@ def get_available_attention_backends(
         _attention_backends["backend_selection_requires_update"] = False
         return available_backends, flash_attention_backend, fused_attention_backend
 
-    backends = {1: "F16_arbitrary_seqlen", 2: "FP8"}
+    backends = {1: "F16", 2: "FP8"}
     if AttentionLogging._is_logging_setup is False:
         AttentionLogging.setup_logging()
 
