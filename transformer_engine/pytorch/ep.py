@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import atexit
 import warnings
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Optional, TYPE_CHECKING
 
 import torch
@@ -145,7 +145,7 @@ def _atexit_finalize() -> None:
 class EpSmConfig:
     """Per-kernel SM budgets for an EP group; 0 leaves the choice to NCCL EP.
 
-    Dispatch/combine budgets left at 0 fall back to ``max_num_sms`` of ``ep_bootstrap``.
+    Mutually exclusive with ``max_num_sms`` of ``ep_bootstrap``.
     """
 
     dispatch_num_sms: int = 0
@@ -188,17 +188,16 @@ def ep_bootstrap(
     ``drop_on_overflow`` drops tokens exceeding ``recv_capacity_per_rank`` instead
     of trapping. Requires ``recv_capacity_per_rank``.
 
-    ``sm_config`` (an ``EpSmConfig``) caps the SMs for each EP kernel class; zero
-    budgets are left to NCCL EP (see ``EpSmConfig``).
+    ``max_num_sms`` caps the SMs of the dispatch and combine kernels; ``sm_config``
+    (an ``EpSmConfig``) caps the SMs for each EP kernel class. Zero budgets are left
+    to NCCL EP. Set at most one of the two.
     """
     global _BOOTSTRAPPED, _ATEXIT_REGISTERED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS
-    sm_config = sm_config or EpSmConfig()
+    if max_num_sms and sm_config is not None:
+        raise ValueError("max_num_sms and sm_config are mutually exclusive; set only one")
     if max_num_sms:
-        sm_config = replace(
-            sm_config,
-            dispatch_num_sms=sm_config.dispatch_num_sms or max_num_sms,
-            combine_num_sms=sm_config.combine_num_sms or max_num_sms,
-        )
+        sm_config = EpSmConfig(dispatch_num_sms=max_num_sms, combine_num_sms=max_num_sms)
+    sm_config = sm_config or EpSmConfig()
     eager = recv_capacity_per_rank is None
     if _BOOTSTRAPPED:
         raise RuntimeError("ep_bootstrap was already called in this process")
