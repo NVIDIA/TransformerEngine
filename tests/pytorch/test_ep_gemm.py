@@ -22,7 +22,6 @@ import tvm_ffi
 from transformer_engine.common.CuTeDSL.ep_gemm import (
     combine_gemm,
     dispatch_gemm,
-    requantize,
     wgrad_gemm,
 )
 
@@ -84,7 +83,7 @@ def _run_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layo
         )
         launches.append(tvm_ffi.get_global_func(name))
 
-    gen = torch.Generator(device=device).manual_seed(0)
+    gen = torch.Generator(device=device).manual_seed(7)
     dtype = torch.float8_e4m3fn if mxfp8 else torch.bfloat16
     a = torch.rand(rows, hidden, device=device, generator=gen).to(dtype)
     b = (torch.rand(experts, n, hidden, device=device, generator=gen) * 2 * hidden**-0.5).to(dtype)
@@ -194,7 +193,7 @@ def _run_combine(rows_per_expert, rows_alignment, mxfp8, backward):
     )
     gemm = tvm_ffi.get_global_func(name)
 
-    gen = torch.Generator(device=device).manual_seed(0)
+    gen = torch.Generator(device=device).manual_seed(7)
     dtype = torch.float8_e4m3fn if mxfp8 else torch.bfloat16
     w_shape = (experts, k, n) if backward else (experts, n, k)
     a = torch.rand(rows, k, device=device, generator=gen).to(dtype)
@@ -266,7 +265,7 @@ def _run_wgrad(rows_per_expert, mxfp8, fp32_out, accumulate):
         assert wgrad_gemm.get_ep_wgrad_function(name + "_desc", *desc)
         launches.insert(0, tvm_ffi.get_global_func(name + "_desc"))
 
-    gen = torch.Generator(device=device).manual_seed(0)
+    gen = torch.Generator(device=device).manual_seed(7)
     dtype = torch.float8_e4m3fn if mxfp8 else torch.bfloat16
     # Powers of two keep every product and sum exact in float32; signs on grad add cancellation.
     signs = 1 - 2 * torch.randint(0, 2, (rows, m), device=device, generator=gen)
@@ -324,96 +323,3 @@ def test_wgrad_gemm_matches_reference(mxfp8, fp32_out, accumulate, rows_per_expe
     tol = 2.0**-16 if fp32_out else 2.0**-8
     err = (weight_grad - ref).abs() / ref.abs().clamp_min(1e-6)
     assert err.max() <= tol
-
-
-def _read_col_scales(words, rows_per_expert, cols, device):
-    """Columnwise E8M0 scale per row and column from the GEMM-swizzled per-expert scale words."""
-    scale = torch.ones(sum(rows_per_expert), cols, device=device)
-    col = torch.arange(cols, device=device)
-    start = 0
-    for count in rows_per_expert:
-        if count:
-            r = torch.arange(start, start + count, device=device)
-            group = r // 128 - start // 128
-            index = (
-                start * (cols // 128)
-                + (col // 128) * count
-                + group[:, None] * 128
-                + (col % 32)[None, :] * 4
-                + ((col // 32) % 4)[None, :]
-            )
-            block = (r // 32) % 4
-            e8m0 = (words[index] >> (8 * block[:, None])) & 0xFF
-            scale[start : start + count] = torch.pow(2.0, e8m0.float() - 127)
-        start += count
-    return scale
-
-
-def _run_requant(rows_per_expert, cols, ready_slot_rows=0, nan_scale=None):
-    """Launch the MXFP8 rowwise-to-columnwise requant and return (codes, col_codes, scale words,
-    used). Row scales are unit, so the rowwise values are the codes themselves. With
-    ``ready_slot_rows``, the rows and then their dispatch flags arrive late, on another stream.
-    ``nan_scale`` is a (row, 32-column block) whose rowwise scale is the E8M0 NaN."""
-    device = torch.device("cuda")
-    experts = len(rows_per_expert)
-    # Spare rows, a whole slot: the capacity exceeds the rows in use.
-    rows = sum(rows_per_expert) + max(128, ready_slot_rows)
-    name = f"test_ep_requant_{rows}_{cols}_{ready_slot_rows}"
-    assert requantize.get_ep_requant_function(name, rows, cols, experts, ready_slot_rows)
-    fn = tvm_ffi.get_global_func(name)
-
-    gen = torch.Generator(device=device).manual_seed(0)
-    # Powers of two: the columnwise requant represents them exactly, so it costs no tolerance.
-    exps = torch.randint(-2, 2, (rows, cols), device=device, generator=gen).float()
-    signs = 1 - 2 * torch.randint(0, 2, (rows, cols), device=device, generator=gen)
-    codes = (signs * torch.pow(2.0, exps)).to(torch.float8_e4m3fn)
-    row_scales = _unit_e8m0(rows * cols // 32, device)
-    if nan_scale is not None:
-        row_scales.view(torch.uint8)[nan_scale[0] * (cols // 32) + nan_scale[1]] = 255
-    col_codes = torch.zeros(rows, cols, dtype=torch.float8_e4m3fn, device=device)
-    col_scales = _unit_e8m0(rows * cols // 32, device)
-    ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(torch.int32)
-    stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-    if ready_slot_rows:
-        received = torch.zeros_like(codes)
-        signal = torch.full((rows // ready_slot_rows,), -1, dtype=torch.int32, device=device)
-        # Enqueued first, so a run that serializes kernels does not hang.
-        arrival = torch.cuda.Stream()
-        arrival.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(arrival):
-            torch.cuda._sleep(10**7)
-            received.copy_(codes)
-            signal.fill_(0)
-        fn(received, row_scales, col_codes, col_scales, ends, signal, stream)
-    else:
-        fn(codes, row_scales, col_codes, col_scales, ends, stream)
-    torch.cuda.synchronize()
-    words = col_scales.view(torch.uint8).view(torch.int32)
-    return codes.float(), col_codes.float(), words, sum(rows_per_expert)
-
-
-@pytest.mark.parametrize("ready_slot_rows", [0, 128, 256])
-@pytest.mark.parametrize(
-    "cols,rows_per_expert",
-    [
-        (256, [128, 256, 0, 128]),
-        (512, [256, 0, 128, 128]),
-    ],
-)
-def test_requantize_matches_reference(cols, rows_per_expert, ready_slot_rows):
-    """MXFP8 rowwise-to-columnwise requant reproduces the dequantized rows exactly for power-of-two
-    values; rows past the last expert stay 0. With ``ready_slot_rows``, it waits for rows that
-    arrive after its launch."""
-    codes, col_codes, words, used = _run_requant(rows_per_expert, cols, ready_slot_rows)
-    scale = _read_col_scales(words, rows_per_expert, cols, codes.device)
-    assert torch.equal(col_codes[:used] * scale, codes[:used])
-    assert torch.count_nonzero(col_codes[used:]) == 0
-
-
-def test_requantize_nan_scale():
-    """A rowwise E8M0 scale of 255 makes its 32 values NaN and leaves every other value finite."""
-    cols, row, block = 256, 5, 2
-    _, col_codes, _, used = _run_requant([128], cols, nan_scale=(row, block))
-    expected = torch.zeros(used, cols, dtype=torch.bool, device=col_codes.device)
-    expected[row, block * 32 : (block + 1) * 32] = True
-    assert torch.equal(col_codes[:used].isnan(), expected)

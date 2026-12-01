@@ -33,6 +33,10 @@ struct WorkspaceReset {
   const int32_t* counts = nullptr;  // [num_experts] padded counts; null: no row ends
   int32_t* row_ends = nullptr;      // [num_experts] row ends
   int num_experts = 0;
+  // Optional [num_experts + 1] element offsets of the requant grouped tensor: [0, row_ends * cols].
+  // Written alongside the row ends when offsets is non-null.
+  int64_t* offsets = nullptr;
+  int64_t offsets_cols = 0;
 
   // Fill count words from words with value (a kFill* pattern); a zero count adds nothing.
   void fill(void* words, int count, int32_t value);

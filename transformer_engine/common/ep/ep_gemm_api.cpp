@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "../cast/mxfp8/requantize_mxfp8_cutedsl.cuh"
 #include "../common.h"
 #include "../util/cuda_runtime.h"
 #include "ep_backend.h"
@@ -249,10 +250,11 @@ ep::EpCombineGemmConfig combine_fwd_config(const EpGemmContext& ctx, size_t rows
 // without a buffer, and claim_scratch uses it to resolve the pointers in GemmScratch.
 struct ScratchLayout {
   size_t row_ends;  // [num_experts] int32 per-expert row ends, the grouped GEMM layout operand
-  size_t alpha;  // [num_experts] float32 per-expert output scale, set to 1 (reused as norm_const)
-  size_t ones;   // [rows] float32 of 1, the probability operand when the GEMM is unweighted
-  size_t wgrad;  // backward weight-gradient accumulation workspace, empty when no weight gradient
-  size_t total;  // end offset: the bytes the caller must provide
+  size_t alpha;    // [num_experts] float32 per-expert output scale, set to 1 (reused as norm_const)
+  size_t ones;     // [rows] float32 of 1, the probability operand when the GEMM is unweighted
+  size_t offsets;  // [num_experts + 1] int64 element offsets of the MXFP8 requant grouped tensor
+  size_t wgrad;    // backward weight-gradient accumulation workspace, empty when no weight gradient
+  size_t total;    // end offset: the bytes the caller must provide
 };
 
 ScratchLayout scratch_layout(size_t gemm_bytes, size_t num_experts, size_t rows, bool unit_probs,
@@ -261,7 +263,8 @@ ScratchLayout scratch_layout(size_t gemm_bytes, size_t num_experts, size_t rows,
   l.row_ends = align_up(gemm_bytes + sizeof(int32_t));
   l.alpha = l.row_ends + align_up(sizeof(int32_t) * num_experts);
   l.ones = l.alpha + align_up(sizeof(float) * num_experts);
-  l.wgrad = l.ones + (unit_probs ? align_up(sizeof(float) * rows) : 0);
+  l.offsets = l.ones + (unit_probs ? align_up(sizeof(float) * rows) : 0);
+  l.wgrad = l.offsets + align_up(sizeof(int64_t) * (num_experts + 1));
   l.total = l.wgrad + align_up(wgrad_bytes);
   return l;
 }
@@ -274,6 +277,7 @@ struct GemmScratch {
   int32_t* row_ends = nullptr;  // [num_experts]
   float* alpha = nullptr;       // [num_experts]
   float* ones = nullptr;        // [rows]
+  int64_t* offsets = nullptr;   // [num_experts + 1] requant grouped-tensor element offsets
   int32_t* signal = nullptr;    // [signal_capacity] readiness flags
   int signal_capacity = 0;
   int num_experts = 0;
@@ -291,6 +295,7 @@ GemmScratch claim_scratch(uint8_t* base, size_t workspace_bytes, size_t gemm_byt
   }
   scratch.row_ends = reinterpret_cast<int32_t*>(base + l.row_ends);
   scratch.alpha = reinterpret_cast<float*>(base + l.alpha);
+  scratch.offsets = reinterpret_cast<int64_t*>(base + l.offsets);
   scratch.num_experts = static_cast<int>(num_experts);
   scratch.reset.fill(scratch.alpha, scratch.num_experts, ep::kFillOne);
   if (unit_probs) {
@@ -502,27 +507,36 @@ void launch_wgrad(const Wgrad& wgrad, const GemmScratch& scratch, int num_cluste
 }
 
 // The columnwise MXFP8 copy of t's received rows, requantized from its rowwise data and compact
-// scales; columnwise scales GEMM-swizzled per expert slab. A programmatic dependent of the kernel
-// before it. ready_slot_rows > 0: a tile starts once the dispatch has set the flags of its rows.
+// scales into GEMM-swizzled columnwise scales per expert slab. The shared grouped MXFP8 requant
+// runs as a programmatic dependent (PDL): it overlaps the producing GEMM on the SMs the reverse
+// dispatch frees. The expert slabs are given by the element offsets reset_workspace scans from the
+// row ends.
 void launch_requant(NVTETensor t, const GemmScratch& scratch, size_t rows, size_t cols,
-                    size_t num_experts, size_t ready_slot_rows, cudaStream_t stream) {
-  const ep::EpRequantConfig config{rows, cols, num_experts, ready_slot_rows};
-  const auto kernel = config.get_kernel();
-  NVTE_CHECK(kernel.has_value(),
+                    size_t num_experts, cudaStream_t stream) {
+  using namespace transformer_engine;
+  const NVTEBasicTensor row_data{nvte_tensor_data(t), nvte_tensor_type(t), nvte_tensor_shape(t)};
+  const NVTEBasicTensor row_sf = nvte_get_tensor_param(t, kNVTERowwiseScaleInv);
+  const NVTEBasicTensor col_data = nvte_get_tensor_param(t, kNVTEColumnwiseData);
+  const NVTEBasicTensor col_sf = nvte_get_tensor_param(t, kNVTEColumnwiseScaleInv);
+  const std::vector<size_t> shape{rows, cols};
+  const std::vector<size_t> scale_shape{rows * cols / 32};
+  const std::vector<size_t> offset_shape{num_experts + 1};
+  GroupedTensorWrapper input(num_experts, shape, NVTE_MXFP8_1D_SCALING);
+  input.set_rowwise_data(row_data.data_ptr, static_cast<DType>(row_data.dtype), shape);
+  input.set_rowwise_scale_inv(row_sf.data_ptr, DType::kFloat8E8M0, scale_shape);
+  input.set_tensor_offsets(scratch.offsets, DType::kInt64, offset_shape);
+  GroupedTensorWrapper output(num_experts, shape, NVTE_MXFP8_1D_SCALING);
+  output.set_columnwise_data(col_data.data_ptr, static_cast<DType>(col_data.dtype), shape);
+  output.set_columnwise_scale_inv(col_sf.data_ptr, DType::kFloat8E8M0, scale_shape);
+  output.set_tensor_offsets(scratch.offsets, DType::kInt64, offset_shape);
+  output.set_with_gemm_swizzled_scales(true);
+  GroupedTensor* const in = convertNVTEGroupedTensorCheck(input.data());
+  GroupedTensor* const out = convertNVTEGroupedTensorCheck(output.data());
+  const bool ok =
+      cutedsl_backend::mxfp8_requantize_cutedsl(*in, out, nullptr, stream, /*pdl=*/true);
+  NVTE_CHECK(ok,
              "the EP MXFP8 requant is not available: needs NVTE_ENABLE_CUTEDSL_BACKEND=1, "
              "NVTE_MOE_OVERLAP and SM 10.0, 10.3 or 10.7");
-  auto codes = wrap_rowwise(t, true);
-  auto row_scales = wrap_scales(t, false, rows, cols);
-  auto col_codes = wrap_columnwise(t, true);
-  auto col_scales = wrap_scales(t, true, rows, cols);
-  auto row_ends = wrap_raw(scratch.row_ends, kNVTEInt32, num_experts);
-  if (ready_slot_rows > 0) {
-    auto signal = wrap_raw(scratch.signal, kNVTEInt32, rows / ready_slot_rows);
-    (*kernel)(&codes, &row_scales, &col_codes, &col_scales, &row_ends, &signal,
-              static_cast<void*>(stream));
-    return;
-  }
-  (*kernel)(&codes, &row_scales, &col_codes, &col_scales, &row_ends, static_cast<void*>(stream));
 }
 
 // Bytes of the chained weight-gradient workspace of a backward GEMM over num_experts slabs of
@@ -888,6 +902,10 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
   scratch.reset.fill(nvte_tensor_data(grad_recv_topk_weights), static_cast<int>(rows),
                      ep::kFillZero);
   set_row_ends(scratch, recv_tokens_per_expert);
+  if (requant) {
+    scratch.reset.offsets = scratch.offsets;
+    scratch.reset.offsets_cols = static_cast<int64_t>(hidden);
+  }
   ep::reset_workspace(scratch.reset, stream);
   if (wgrad && needs_descriptors(*wgrad)) {
     launch_wgrad(*wgrad, scratch, 1, false, 0, stream, true);
@@ -924,11 +942,10 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
     auto norm_const = wrap_raw(scratch.alpha, kNVTEFloat32, 1);
     gemm(&a, &b, &sfb, &sfa, &c, &d, &d_col, &sfd_row, &sfd_col, &h, &sfh_col, &dprob, &row_ends,
          &alpha, &prob, &norm_const, &ws, static_cast<void*>(stream));
-    // The columnwise grad_expert_out, a dependent of the GEMM, which starts it at entry: each
-    // tile waits for the reverse dispatch's flags of its rows.
+    // The columnwise grad_expert_out, a dependent of the GEMM. It runs on the SMs the reverse
+    // dispatch frees, so its rows are already delivered and it needs no per-tile readiness signal.
     if (requant) {
-      launch_requant(grad_expert_out, scratch, rows, hidden, num_experts, ctx.ready_slot_rows(),
-                     stream);
+      launch_requant(grad_expert_out, scratch, rows, hidden, num_experts, stream);
     }
     // Its tail on the SMs the reverse dispatch frees takes the tiles the GEMM has not claimed.
     const int tail_clusters = ctx.all_clusters - ctx.num_clusters;
@@ -1027,13 +1044,17 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
     scratch.reset.fill(scratch.wgrad + wgrad->layout.counter, 1, ep::kFillZero);
   }
   set_row_ends(scratch, recv_tokens_per_expert);
+  if (requant) {
+    scratch.reset.offsets = scratch.offsets;
+    scratch.reset.offsets_cols = static_cast<int64_t>(hidden);
+  }
   ep::reset_workspace(scratch.reset, stream);
   if (wgrad && needs_descriptors(*wgrad)) {
     launch_wgrad(*wgrad, scratch, 1, false, 0, stream, true);
   }
   // The columnwise wgrad_input, before the GEMM.
   if (requant) {
-    launch_requant(wgrad_input, scratch, rows, hidden, num_experts, 0, stream);
+    launch_requant(wgrad_input, scratch, rows, hidden, num_experts, stream);
   }
 
   // The GEMM fills the flags; the dispatch backward is its programmatic dependent.

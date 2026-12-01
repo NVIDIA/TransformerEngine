@@ -33,6 +33,9 @@ __global__ void reset_workspace_kernel(WorkspaceReset reset) {
     return;
   }
   // Inclusive prefix sum, kThreads experts per step.
+  if (reset.offsets != nullptr && tid == 0) {
+    reset.offsets[0] = 0;
+  }
   using BlockScan = cub::BlockScan<int32_t, kThreads>;
   __shared__ typename BlockScan::TempStorage scan_storage;
   int32_t running = 0;
@@ -44,6 +47,9 @@ __global__ void reset_workspace_kernel(WorkspaceReset reset) {
     BlockScan(scan_storage).InclusiveSum(count, row_end, step_total);
     if (e < reset.num_experts) {
       reset.row_ends[e] = running + row_end;
+      if (reset.offsets != nullptr) {
+        reset.offsets[e + 1] = static_cast<int64_t>(running + row_end) * reset.offsets_cols;
+      }
     }
     running += step_total;
     __syncthreads();

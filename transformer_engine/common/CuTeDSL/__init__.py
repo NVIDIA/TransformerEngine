@@ -32,7 +32,6 @@ def _register_ep_backends():
         from transformer_engine.common.CuTeDSL.ep_gemm import (  # pylint: disable=import-outside-toplevel
             dispatch_gemm,
             combine_gemm,
-            requantize,
             wgrad_gemm,
         )
 
@@ -44,7 +43,6 @@ def _register_ep_backends():
             wgrad_gemm.get_ep_wgrad_function,
             wgrad_gemm.get_ep_wgrad_workspace_layout,
             wgrad_gemm.get_ep_wgrad_reads_descriptors,
-            requantize.get_ep_requant_function,
         ):
             tvm_ffi.register_global_func(function.__name__, function, override=True)
     except Exception as e:  # pylint: disable=broad-exception-caught

@@ -287,32 +287,6 @@ struct EpWgradConfig {
   }
 };
 
-// Rowwise to columnwise MXFP8 requant of received rows for a weight gradient: one CTA per tile of
-// the receive capacity.
-struct EpRequantConfig {
-  static constexpr const char *kEntrypointName = "get_ep_requant_function";
-
-  size_t rows;  // receive capacity
-  size_t cols;
-  size_t num_experts;
-  size_t ready_slot_rows;  // wait for the dispatch flags of a tile's rows, this many each; 0: none
-
-  // In the parameter order of the get_ep_* function of CuTeDSL/ep_gemm/requantize.py.
-  auto args() const {
-    return std::make_tuple(static_cast<int64_t>(rows), static_cast<int64_t>(cols),
-                           static_cast<int64_t>(num_experts),
-                           static_cast<int64_t>(ready_slot_rows));
-  }
-
-  std::string to_key() const { return config_key("ep_requant", args()); }
-
-  bool retrieve_func_from_python(const std::string &fn_name) const {
-    return retrieve_from_python(*this, fn_name);
-  }
-
-  std::optional<tvm::ffi::Function> get_kernel() const { return get_cached_kernel(*this); }
-};
-
 }  // namespace ep
 }  // namespace transformer_engine
 
