@@ -4,19 +4,14 @@
 
 """Opt-in context-parallel projections for MultiheadAttention."""
 
-import os
-
 import torch
 import transformer_engine_torch as tex
 
 from ..cpp_extensions import general_gemm
-from ..device import te_device_type
-from ..distributed import get_distributed_world_size
 from ..distributed_weight import is_distributed_weight
-from ..quantization import FP8GlobalStateManager
-from ..utils import init_method_constant
 from ._common import apply_normalization
 from .base import _2X_ACC_WGRAD
+from .layernorm_linear import LayerNormLinear
 from .linear import Linear
 
 
@@ -60,7 +55,7 @@ class _Projection(torch.autograd.Function):
 
 
 class _LocalNorm(torch.autograd.Function):
-    """Save local statistics per graph so retained backward can consume them again."""
+    """Keep the input, affine weight and statistics that produced each graph's projection."""
 
     @staticmethod
     def forward(ctx, x, gamma, beta, module, sm_margin):
@@ -115,111 +110,26 @@ class TELinearMegaUp(Linear):
         return (out, None) if self.return_bias else out
 
 
-class TELayernormLinearMegaUp(TELinearMegaUp):
-    """Local TE LayerNorm or RMSNorm followed by a TP1 projection.
+class TELayernormLinearMegaUp(LayerNormLinear):
+    """TE LayerNormLinear with an optional context-parallel QKV projection."""
 
-    Uses the LayerNormLinear constructor and return order. Quantized execution
-    and tensor-parallel normalization require the native LayerNormLinear.
-    """
-
-    def __init__(
-        self,
-        in_features,
-        out_features,
-        eps=1e-5,
-        sequence_parallel=False,
-        fuse_wgrad_accumulation=False,
-        tp_group=None,
-        tp_size=1,
-        get_rng_state_tracker=None,
-        init_method=None,
-        bias=True,
-        normalization="LayerNorm",
-        return_bias=False,
-        params_dtype=None,
-        parallel_mode=None,
-        return_layernorm_output=False,
-        return_layernorm_output_gathered=False,
-        parameters_split=None,
-        zero_centered_gamma=False,
-        device=te_device_type(),
-        ub_overlap_ag=False,
-        ub_overlap_rs=False,
-        ub_overlap_rs_dgrad=False,
-        ub_bulk_wgrad=False,
-        ub_bulk_dgrad=False,
-        ub_name=None,
-        delay_wgrad_compute=False,
-        symmetric_ar_type=None,
-        name=None,
-    ):
-        if normalization not in ("LayerNorm", "RMSNorm"):
-            raise ValueError(f"Unsupported normalization {normalization!r}")
-        size = tp_size if tp_group is None else get_distributed_world_size(tp_group)
-        if parallel_mode == "row" or size != 1:
-            raise NotImplementedError(
-                "Use native LayerNormLinear for tensor-parallel normalization"
-            )
-        if FP8GlobalStateManager.with_fp8_parameters():
-            raise NotImplementedError("Use native LayerNormLinear for quantized parameters")
-        super().__init__(
-            in_features,
-            out_features,
-            sequence_parallel=sequence_parallel,
-            fuse_wgrad_accumulation=fuse_wgrad_accumulation,
-            tp_group=tp_group,
-            tp_size=tp_size,
-            get_rng_state_tracker=get_rng_state_tracker,
-            init_method=init_method,
-            bias=bias,
-            return_bias=return_bias,
-            params_dtype=params_dtype,
-            parallel_mode=parallel_mode,
-            parameters_split=parameters_split,
-            device=device,
-            ub_overlap_ag=ub_overlap_ag,
-            ub_overlap_rs=ub_overlap_rs,
-            ub_overlap_rs_dgrad=ub_overlap_rs_dgrad,
-            ub_bulk_wgrad=ub_bulk_wgrad,
-            ub_bulk_dgrad=ub_bulk_dgrad,
-            ub_name=ub_name,
-            delay_wgrad_compute=delay_wgrad_compute,
-            symmetric_ar_type=symmetric_ar_type,
-            name=name,
-        )
-        # Local normalization selects the activation dtype before Linear.prepare_forward.
-        self.allow_different_data_and_param_types = False
-        self.eps, self.normalization = eps, normalization
-        self.zero_centered_gamma = zero_centered_gamma
-        self.return_layernorm_output = return_layernorm_output
-        self.return_layernorm_output_gathered = (
-            return_layernorm_output and return_layernorm_output_gathered
-        )
-        self.fwd_ln_sm_margin = int(os.getenv("NVTE_FWD_LAYERNORM_SM_MARGIN", "0"))
-        self.bwd_ln_sm_margin = int(os.getenv("NVTE_BWD_LAYERNORM_SM_MARGIN", "0"))
-        self.inf_ln_sm_margin = int(os.getenv("NVTE_INF_LAYERNORM_SM_MARGIN", "0"))
-
-        # Register the same initialization metadata as TE. Deferred materialization
-        # and reset_parameters can initialize these flat parameters with the weights.
-        def norm_parameter(name, value):
-            param = torch.nn.Parameter(
-                torch.full((in_features,), value, dtype=params_dtype, device=device)
-            )
-            self.register_parameter(name, param, init_fn=init_method_constant(value))
-            param.sequence_parallel = False
-
-        norm_parameter("layer_norm_weight", float(not zero_centered_gamma))
-        if normalization == "LayerNorm":
-            norm_parameter("layer_norm_bias", 0.0)
+    def _megaup_norm_supported(self, inp):
+        """Check the affine operands before ranks commit to the fused CP geometry."""
+        if self.normalization == "RMSNorm" and self.layer_norm_bias is None:
+            params = (self.layer_norm_weight,)
+        elif self.normalization == "LayerNorm":
+            params = (self.layer_norm_weight, self.layer_norm_bias)
         else:
-            self.layer_norm_bias = None
-
-    def reset_parameters(self, defer_init=False):
-        super().reset_parameters(defer_init)
-        if not defer_init and hasattr(self, "layer_norm_weight"):
-            self.layer_norm_weight.sequence_parallel = False
-            if self.layer_norm_bias is not None:
-                self.layer_norm_bias.sequence_parallel = False
+            return False
+        return all(
+            type(p) is torch.nn.Parameter
+            and not is_distributed_weight(p)
+            and p.dtype == inp.dtype == torch.bfloat16
+            and p.device == inp.device
+            and p.shape == (self.in_features,)
+            and p.is_contiguous()
+            for p in params
+        )
 
     def forward(
         self,
@@ -230,37 +140,17 @@ class TELayernormLinearMegaUp(TELinearMegaUp):
         *,
         _cp_projection=None,
     ):
-        if (
-            fp8_output
-            or fp8_grad
-            or FP8GlobalStateManager.is_fp8_enabled()
-            or FP8GlobalStateManager.is_fp8_calibration()
-        ):
-            raise NotImplementedError("Use native LayerNormLinear for quantized normalization")
-        if _cp_projection is None and (
-            self.fsdp_group is not None
-            or self.is_fsdp2
-            or any(
-                type(p) not in (torch.Tensor, torch.nn.Parameter) or is_distributed_weight(p)
-                for p in self.parameters(recurse=False)
-            )
-        ):
-            raise NotImplementedError(
-                "Use native LayerNormLinear for distributed or wrapped weights"
-            )
-        self.set_activation_dtype(inp)
-        dtype = self.activation_dtype
-        gamma = self.layer_norm_weight.to(dtype)
-        beta = None if self.layer_norm_bias is None else self.layer_norm_bias.to(dtype)
+        if _cp_projection is None:
+            return super().forward(inp, is_first_microbatch, fp8_output, fp8_grad)
+        _cp_projection.validate(self, inp, fp8_output, fp8_grad)
+        if not _cp_projection.peer or not self._megaup_norm_supported(inp):
+            raise ValueError("Normalized CP projection requires QKV and local BF16 norm parameters")
+
         margin = self.fwd_ln_sm_margin if torch.is_grad_enabled() else self.inf_ln_sm_margin
-        z = _LocalNorm.apply(inp.to(dtype), gamma, beta, self, margin)
-        result = super().forward(
-            z, is_first_microbatch, fp8_output, fp8_grad, _cp_projection=_cp_projection
-        )
+        z = _LocalNorm.apply(inp, self.layer_norm_weight, self.layer_norm_bias, self, margin)
+        out = _Projection.apply(z, self.weight, _cp_projection)
         if self.return_bias:
-            out, bias = result
-            # Native LayerNormLinear returns its empty bias tensor when bias=False.
-            result = (out, bias if self.use_bias else getattr(self, self.bias_names[0]).to(z))
-        if self.return_layernorm_output:
-            return (*result, z) if self.return_bias else (result, z)
-        return result
+            # The descriptor accepts bias-free projections; TE exposes the empty bias here.
+            bias = getattr(self, self.bias_names[0]).to(z)
+            return (out, bias, z) if self.return_layernorm_output else (out, bias)
+        return (out, z) if self.return_layernorm_output else out

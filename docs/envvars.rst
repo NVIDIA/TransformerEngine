@@ -228,15 +228,12 @@ Attention Backend Selection
    installation requirements, including a compatible ``apache-tvm-ffi``.
 
    ``TELinearMegaUp`` inherits the TE Linear constructor. Without an MHA projection
-   descriptor its forward calls native Linear. ``TELayernormLinearMegaUp`` accepts
-   the LayerNormLinear constructor arguments for local TP1 normalization and returns
-   the same optional bias and normalized-output tuple. Set this variable before
-   constructing a BF16, bias-free, fused-QKV model to enable its input LayerNorm
-   or RMSNorm. Ordinary construction retains the native LayerNormLinear module.
-   An opted-in normalized module uses local TE normalization and Linear when
-   MHA chooses native CP. Quantized normalization or distributed/wrapped weights
-   require constructing the native LayerNormLinear. Requesting those features on
-   an already constructed normalized MegaUP module raises NotImplementedError.
+   descriptor its forward calls native Linear. ``TELayernormLinearMegaUp``
+   inherits LayerNormLinear's constructor, parameter registration order and
+   optional return values. Without a descriptor it calls native LayerNormLinear
+   with all forward arguments. Set this variable before constructing a BF16,
+   bias-free, fused-QKV model to enable its local input LayerNorm or RMSNorm.
+   Ordinary construction retains the native LayerNormLinear module.
 
    The dedicated projections use existing CP attention, global-position RoPE and
    the original dense or THD token reorders. Each autograd graph owns its Pull

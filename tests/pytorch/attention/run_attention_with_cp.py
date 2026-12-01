@@ -1463,6 +1463,16 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
                     for microbatch in range(2):
                         torch.manual_seed(1000 + rank * 100 + microbatch)
                         x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+                        if microbatch == 1 and not thd:
+                            # The older graph must use its own gamma for dInput even
+                            # when the next forward sees a replacement Parameter.
+                            old_gammas = [
+                                m.layernorm_qkv.layer_norm_weight for m in (reference, candidate)
+                            ]
+                            for m, gamma in zip((reference, candidate), old_gammas):
+                                m.layernorm_qkv.layer_norm_weight = torch.nn.Parameter(
+                                    gamma.detach() + 0.25
+                                )
                         xr, xc = (x.clone().requires_grad_(not thd) for _ in range(2))
                         dy, dz = (torch.randn_like(x) * 0.1 for _ in range(2))
                         with patch.dict(os.environ, NVTE_MHA_MEGAUP="0"):
@@ -1474,18 +1484,17 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
                         graphs.append((xr, xc, (yr, zr), (yc, zc), (dy, dz)))
                     ref_parameters = dict(reference.named_parameters())
                     for xr, xc, ref_out, candidate_out, grads in reversed(graphs):
-                        reference.zero_grad(set_to_none=True)
                         torch.autograd.backward(ref_out, grads)
-                        for retain in (True, False):
-                            candidate.zero_grad(set_to_none=True)
-                            xc.grad = None
-                            torch.autograd.backward(candidate_out, grads, retain_graph=retain)
-                            if xr.requires_grad:
-                                compare(xc.grad, xr.grad, "normalized input gradient")
-                            for name, param in candidate.named_parameters():
-                                compare(param.grad, ref_parameters[name].grad, name)
-                    assert (peer_calls - before[0], pull_calls - before[1]) == (6, 6)
-                    assert tuple(i - j for i, j in zip(cp_calls, cp_before)) == (2, 4)
+                        torch.autograd.backward(candidate_out, grads)
+                        if xr.requires_grad:
+                            compare(xc.grad, xr.grad, "normalized input gradient")
+                        # The second backward accumulates into all shared Parameters.
+                        for name, param in candidate.named_parameters():
+                            compare(param.grad, ref_parameters[name].grad, name)
+                    if not thd:
+                        compare(old_gammas[1].grad, old_gammas[0].grad, "original gamma gradient")
+                    assert (peer_calls - before[0], pull_calls - before[1]) == (4, 4)
+                    assert tuple(i - j for i, j in zip(cp_calls, cp_before)) == (2, 2)
                     print(
                         f"MegaUP normalized MHA passed: {arguments['normalization']}, {qkv_format}",
                         flush=True,

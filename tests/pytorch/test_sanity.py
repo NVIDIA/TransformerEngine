@@ -1667,6 +1667,8 @@ def test_megaup_norm_native_api(normalization, bias):
     def parameters(cls):
         return [(p.name, p.kind, p.default) for p in signature(cls).parameters.values()]
 
+    assert issubclass(TELinearMegaUp, Linear)
+    assert issubclass(TELayernormLinearMegaUp, LayerNormLinear)
     assert parameters(TELinearMegaUp) == parameters(Linear)
     assert parameters(TELayernormLinearMegaUp) == parameters(LayerNormLinear)
     options = dict(
@@ -1681,12 +1683,26 @@ def test_megaup_norm_native_api(normalization, bias):
     native = LayerNormLinear(32, 64, 2e-4, **options)
     candidate = TELayernormLinearMegaUp(32, 64, 2e-4, **options)
     assert torch.count_nonzero(candidate.layer_norm_weight) == 0
-    assert set(dict(native.named_parameters())) == set(dict(candidate.named_parameters()))
+    native_params = dict(native.named_parameters())
+    candidate_params = dict(candidate.named_parameters())
+    assert list(native_params) == list(candidate_params)
+    # Optimizer checkpoint slots follow parameter-group order, including gamma and beta.
+    src_opt = torch.optim.SGD(native.parameters(), lr=0.1, momentum=0.9)
+    dst_opt = torch.optim.SGD(candidate.parameters(), lr=0.1, momentum=0.9)
+    for i, param in enumerate(native.parameters(), start=1):
+        src_opt.state[param]["momentum_buffer"] = torch.full_like(param, i)
+    dst_opt.load_state_dict(src_opt.state_dict())
+    for name, param in candidate_params.items():
+        torch.testing.assert_close(
+            dst_opt.state[param]["momentum_buffer"],
+            src_opt.state[native_params[name]]["momentum_buffer"],
+        )
     candidate.load_state_dict(native.state_dict(), strict=True)
     native.load_state_dict(candidate.state_dict(), strict=True)
     x = torch.randn(2, 16, 32, device="cuda", dtype=torch.bfloat16)
+    # Native TE accepts the FP8 boundary flags outside quantized execution too.
     for actual, expected in zip(
-        candidate(x, True, False, False), native(x, True, False, False), strict=True
+        candidate(x, True, True, True), native(x, True, True, True), strict=True
     ):
         torch.testing.assert_close(actual, expected)
     with pytest.raises(TypeError):

@@ -463,15 +463,9 @@ def prepare_megaup(
         eligible_call
         and metadata_valid
         and mha.attention_type == "self"
-        and (not mha.input_layernorm or isinstance(qkv, TELayernormLinearMegaUp))
-        and all(
-            type(p) is torch.nn.Parameter
-            and not is_distributed_weight(p)
-            and p.dtype == x.dtype
-            and p.device == x.device
-            and p.shape == (hidden,)
-            and p.is_contiguous()
-            for p in norm_params
+        and (
+            not mha.input_layernorm
+            or (isinstance(qkv, TELayernormLinearMegaUp) and qkv._megaup_norm_supported(x))
         )
         and mha.tp_size == 1
         and not mha.sequence_parallel
