@@ -121,7 +121,9 @@ struct SignalDesc {
   ncclEpTensor_t desc = NCCL_EP_TENSOR_INIT;
   ncclEpSignal_t sig = NCCL_EP_SIGNAL_INIT;
 
-  ncclEpSignal_t* attach(const EpSignal* signal, ncclEpSignalUnit_t unit, const char* call) {
+  // A row tile spans `granularity` rows and every column (dispatch), else every row and
+  // `granularity` hidden columns (combine).
+  ncclEpSignal_t* attach(const EpSignal* signal, bool row_tiles, const char* call) {
     if (signal == nullptr) {
       return nullptr;
     }
@@ -131,8 +133,9 @@ struct SignalDesc {
         call, " signal must be a 1D int32 tensor");
     NVTE_CHECK(signal->granularity > 0, call, " signal granularity must be positive");
     desc = make_nccl_ep_tensor(signal->ready, shape);
-    sig.granularity = static_cast<int>(signal->granularity);
-    sig.unit = unit;
+    const int tile = static_cast<int>(signal->granularity);
+    sig.tile_rows = row_tiles ? tile : NCCL_EP_SIGNAL_TILE_FULL;
+    sig.tile_cols = row_tiles ? NCCL_EP_SIGNAL_TILE_FULL : tile;
     sig.signal = &desc;
     return &sig;
   }
@@ -441,7 +444,8 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
     std::snprintf(sm_buf, sizeof(sm_buf), "%d", device_sms);
     setenv("NCCL_EP_SHUFFLE_SMS", sm_buf, /*overwrite=*/0);
     setenv("NCCL_EP_PREPROCESS_NUM_SMS", sm_buf, /*overwrite=*/0);
-    // The signaled combine pushes its last chunk on its own SMs; 64 of them saturate NVLink.
+    // Split the signaled combine so its last chunk pushes on its own SMs; 64 of them saturate
+    // NVLink. NCCL EP splits only with this set, on every rank of the group.
     constexpr char kCombinePushLastChunkSms[] = "64";
     setenv("NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS", kCombinePushLastChunkSms, /*overwrite=*/0);
   });
@@ -605,7 +609,7 @@ void EPBackend::issue_dispatch_locked(
 
   SignalDesc dispatch_signal_desc;
   out_struct.dispatch_signal =
-      dispatch_signal_desc.attach(dispatch_signal, NCCL_EP_SIGNAL_UNIT_ROWS, "dispatch");
+      dispatch_signal_desc.attach(dispatch_signal, /*row_tiles=*/true, "dispatch");
 
   ncclEpDispatchConfig_t dispatch_cfg = NCCL_EP_DISPATCH_CONFIG_INIT;
   dispatch_cfg.pass_direction = is_forward ? NCCL_EP_FWD_PASS : NCCL_EP_BWD_PASS;
@@ -710,7 +714,7 @@ void EPBackend::combine(NVTETensor handle_mem, const NVTETensor expert_out,
 
   SignalDesc combine_signal_desc;
   in_struct.combine_signal =
-      combine_signal_desc.attach(combine_signal, NCCL_EP_SIGNAL_UNIT_COLUMNS, "combine");
+      combine_signal_desc.attach(combine_signal, /*row_tiles=*/false, "combine");
 
   ncclEpCombineOutputs_t out_struct = NCCL_EP_COMBINE_OUTPUTS_INIT;
   out_struct.tokens = &nccl_result_out;
@@ -753,7 +757,7 @@ void EPBackend::dispatch_bwd(NVTETensor handle_mem, const NVTETensor grad,
 
   SignalDesc combine_signal_desc;
   in_struct.combine_signal =
-      combine_signal_desc.attach(combine_signal, NCCL_EP_SIGNAL_UNIT_COLUMNS, "combine");
+      combine_signal_desc.attach(combine_signal, /*row_tiles=*/false, "combine");
 
   ncclEpCombineOutputs_t out_struct = NCCL_EP_COMBINE_OUTPUTS_INIT;
   out_struct.tokens = &nccl_tok_out;
