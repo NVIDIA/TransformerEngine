@@ -75,7 +75,7 @@ uint8_t fp4_reference(float value) {
 // contract permits writes to other elements in an overlapping quantization tile.
 void check_partial_cast(NVTEScalingMode mode, DType dtype, size_t h, size_t w, size_t offset,
                         size_t length, DType input_dtype,
-                        DType inverse_scale_dtype = DType::kFloat8E4M3, int legacy_api = 0) {
+                        DType inverse_scale_dtype = DType::kFloat8E4M3) {
   cudaDeviceProp prop;
   NVTE_CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
   if (mode == NVTE_NVFP4_1D_SCALING && prop.major < 10) {
@@ -113,9 +113,7 @@ void check_partial_cast(NVTEScalingMode mode, DType dtype, size_t h, size_t w, s
     for (size_t c = 0; c < scale_cols; ++c) {
       const size_t i = r * scale_cols + c;
       if (mode == NVTE_BLOCK_SCALING_2D) {
-        const size_t scale_index = legacy_api ? c * encoded_rows + r : i;
-        scales.rowwise_cpu_dptr<float>()[scale_index] =
-            static_cast<float>(1u << ((r + 2 * c) % 3));
+        scales.rowwise_cpu_dptr<float>()[i] = static_cast<float>(1u << ((r + 2 * c) % 3));
       } else if (fp4) {
 #if CUDA_VERSION >= 13040
         if (inverse_scale_dtype == DType::kFloat8UE5M3) {
@@ -164,44 +162,7 @@ void check_partial_cast(NVTEScalingMode mode, DType dtype, size_t h, size_t w, s
         .set_columnwise_scale_inv(col_scales.rowwise_dptr(), DType::kFloat8E8M0,
                                   std::vector<size_t>{col_rows, col_cols});
   }
-  if (legacy_api == 0) {
-    nvte_partial_cast(input.data(), output.data(), h, w, offset, nullptr);
-  } else {
-    TensorWrapper row;
-    row.set_rowwise_data(output.dptr(), DType::kByte,
-                         std::vector<size_t>{fp4 ? (length + 1) / 2 : length});
-    if (mode == NVTE_BLOCK_SCALING_2D) {
-      nvte_fp8_block_scaling_partial_cast(input.data(), row.data(), scales.data(), h, w,
-                                          1, encoded_rows, offset, 128,
-                                          static_cast<NVTEDType>(dtype), nullptr);
-    } else if (fp4) {
-      const size_t tile_rows = (h + 15) / 16;
-      Buffer tiles("legacy_tile_scales", std::vector<size_t>{scale_cols, tile_rows},
-                    DType::kFloat32);
-      for (size_t r = 0; r < tile_rows; ++r) {
-        for (size_t c = 0; c < scale_cols; ++c) {
-          // The adapter must round float32 tile scales to their encoded type.
-          tiles.rowwise_cpu_dptr<float>()[c * tile_rows + r] =
-              static_cast<float>(1u << ((r + c) % 3)) + .01f;
-        }
-      }
-      tiles.from_cpu();
-      if (legacy_api == 1) {
-        nvte_nvfp4_2d_partial_cast(input.data(), row.data(), tiles.data(), global.data(), h, w,
-                                   1, tile_rows, offset, 16, nullptr);
-      } else {
-        nvte_nvfp4_2d_partial_cast_v2(input.data(), row.data(), tiles.data(), global.data(), h, w,
-                                      1, tile_rows, offset, 16,
-                                      static_cast<NVTEDType>(inverse_scale_dtype), nullptr);
-      }
-    } else {
-      TensorWrapper col;
-      col.set_rowwise_data(output.get_columnwise_data().data_ptr, DType::kByte,
-                           std::vector<size_t>{length});
-      nvte_mxfp8_scaling_partial_cast(input.data(), row.data(), col.data(), scales.data(),
-                                       col_scales.data(), h, w, offset, nullptr);
-    }
-  }
+  nvte_partial_cast(input.data(), output.data(), h, w, offset, nullptr);
   NVTE_CHECK_CUDA(cudaDeviceSynchronize());
   row_storage.to_cpu();
   col_storage.to_cpu();
@@ -267,32 +228,6 @@ TEST(PartialCast, Nvfp4) {
 #endif
 }
 
-TEST(PartialCast, LegacyEntryPoints) {
-  for (auto input_dtype : {DType::kFloat32, DType::kBFloat16, DType::kFloat16}) {
-    for (auto dtype : {DType::kFloat8E4M3, DType::kFloat8E5M2}) {
-      check_partial_cast(NVTE_BLOCK_SCALING_2D, dtype, 132, 130, 126, 395, input_dtype,
-                         DType::kFloat8E4M3, 1);
-    }
-    check_partial_cast(NVTE_MXFP8_1D_SCALING, DType::kFloat8E4M3, 64, 256, 31, 8193,
-                       input_dtype, DType::kFloat8E4M3, 1);
-  }
-}
-
-TEST(PartialCast, LegacyNvfp4EntryPoints) {
-#if CUDA_VERSION >= 12080
-  for (int api : {1, 2}) {
-    check_partial_cast(NVTE_NVFP4_1D_SCALING, DType::kFloat4E2M1, 32, 64, 30, 1043,
-                       DType::kFloat32, DType::kFloat8E4M3, api);
-  }
-#if CUDA_VERSION >= 13040
-  check_partial_cast(NVTE_NVFP4_1D_SCALING, DType::kFloat4E2M1, 32, 64, 30, 1043,
-                     DType::kFloat32, DType::kFloat8UE5M3, 2);
-#endif
-#else
-  GTEST_SKIP() << "NVFP4 conversion requires CUDA 12.8 or newer";
-#endif
-}
-
 TEST(PartialCast, RejectInvalidMetadata) {
   float input_data = 1.f;
   uint8_t output_data = 0;
@@ -341,19 +276,6 @@ TEST(PartialCast, Mxfp8UsageFollowsOutputData) {
   output.set_columnwise_data(col.rowwise_dptr(), DType::kFloat8E4M3, std::vector<size_t>{3});
   EXPECT_THROW(nvte_partial_cast(input.data(), output.data(), 64, 64, 31, nullptr),
                std::runtime_error);
-
-  // The legacy wrapper normalizes an empty output view with a backing pointer,
-  // and also ignores the auxiliary scale tensor when output is absent.
-  TensorWrapper omitted;
-  omitted.set_rowwise_data(col.rowwise_dptr(), DType::kByte, std::vector<size_t>{0});
-  nvte_mxfp8_scaling_partial_cast(input.data(), row.data(), omitted.data(), scales.data(),
-                                   input.data(), 64, 64, 31, nullptr);
-  NVTE_CHECK_CUDA(cudaDeviceSynchronize());
-  row.to_cpu();
-  for (size_t i = 0; i < 3; ++i) {
-    const __nv_fp8_e4m3 expected(values[i]);
-    EXPECT_EQ(row.rowwise_cpu_dptr<uint8_t>()[i], *reinterpret_cast<const uint8_t *>(&expected));
-  }
 }
 
 TEST(PartialCast, EmptyShard) {

@@ -239,32 +239,6 @@ void nvte_fp8_block_scaling_compute_partial_amax(const NVTETensor inp, NVTETenso
 void nvte_partial_cast(const NVTETensor inp, NVTETensor out, size_t h, size_t w,
                        size_t start_offset, cudaStream_t stream);
 
-/*! \brief Perform partial FP8 casting with blockwise scaling.
- *
- *  \deprecated Use nvte_partial_cast with scale metadata attached to the output tensor.
- *
- *  This function casts the input tensor to FP8 format using blockwise scaling factors.
- *  `inp` contains a continuous segment from the flattened original tensor.
- *  The compatibility adapter may allocate temporary CUDA storage for strided scales.
- *
- *  \param[in]     inp              Input tensor.
- *  \param[out]    out              Output tensor in FP8 format.
- *  \param[in]     scale            Scaling factors per block.
- *  \param[in]     h                Height dimension of the tensor.
- *  \param[in]     w                Width dimension of the tensor.
- *  \param[in]     scale_stride_h   Stride in height dimension for scale tensor.
- *  \param[in]     scale_stride_w   Stride in width dimension for scale tensor.
- *  \param[in]     start_offset     Starting offset for partial computation.
- *  \param[in]     block_len        Length of the block to process.
- *  \param[in]     out_dtype        Output FP8 datatype.
- *  \param[in]     stream           CUDA stream used for the operation.
- */
-void nvte_fp8_block_scaling_partial_cast(const NVTETensor inp, NVTETensor out,
-                                         const NVTETensor scale, size_t h, size_t w,
-                                         size_t scale_stride_h, size_t scale_stride_w,
-                                         size_t start_offset, size_t block_len,
-                                         const NVTEDType out_dtype, cudaStream_t stream);
-
 /*! \brief Compute partial amax for MXFP8 scaling.
  *
  *  This function computes the maximum absolute values along both row and column dimensions.
@@ -342,31 +316,6 @@ void nvte_mxfp8_scaling_compute_partial_amax(const NVTETensor input, NVTETensor 
                                              NVTETensor amax_colwise, int rows, int cols,
                                              size_t start_offset, cudaStream_t stream);
 
-/*! \brief Perform partial MXFP8 casting.
- *
- *  \deprecated Use nvte_partial_cast with scale metadata attached to the output tensor.
- *
- *  This function casts the input tensor to MXFP8 format, producing both row-wise and
- *  column-wise scaled outputs. input contains a continuous segment from the flattened
- *  original tensor. To skip column-wise computation, pass an empty NVTETensor for
- *  output_colwise; scale_inv_colwise is ignored in this case. Column-wise output
- *  requires column-wise scales. Row-wise outputs remain required.
- *
- *  \param[in]     input               Input (continuous segment of flattened original tensor).
- *  \param[out]    output_rowwise      Output tensor with row-wise scaling (MXFP8 format).
- *  \param[out]    output_colwise      Output tensor with column-wise scaling (MXFP8 format).
- *  \param[in]     scale_inv_rowwise   Inverse scaling factors for row-wise scaling.
- *  \param[in]     scale_inv_colwise   Inverse scaling factors for column-wise scaling.
- *  \param[in]     rows                Number of rows in the logical tensor.
- *  \param[in]     cols                Number of columns in the logical tensor.
- *  \param[in]     start_offset        Starting offset in the flattened tensor.
- *  \param[in]     stream              CUDA stream used for the operation.
- */
-void nvte_mxfp8_scaling_partial_cast(const NVTETensor input, NVTETensor output_rowwise,
-                                     NVTETensor output_colwise, const NVTETensor scale_inv_rowwise,
-                                     const NVTETensor scale_inv_colwise, int rows, int cols,
-                                     size_t start_offset, cudaStream_t stream);
-
 /*! \brief Compute per-tensor scaling factor for NVFP4 format.
  *
  *  This function computes the scaling factor (alpha) for NVFP4 quantization based
@@ -403,59 +352,6 @@ void nvte_nvfp4_compute_per_tensor_scale(const NVTETensor inpA, const bool use_r
 void nvte_nvfp4_2d_compute_partial_amax(const NVTETensor inp, NVTETensor amax, size_t h, size_t w,
                                         size_t amax_stride_h, size_t amax_stride_w,
                                         size_t start_offset, size_t block_len, cudaStream_t stream);
-
-/*! \brief Cast a partial shard of a tensor to NVFP4 using 2D tile-based quantization.
- *
- *  \deprecated Use nvte_partial_cast with encoded inverse scales in the output tensor.
- *
- *  Quantizes elements in [start_offset, start_offset + len) of the flattened tensor
- *  using precomputed per-tile scales. Each 16x16 tile uses its own scale factor.
- *  Used in distributed settings where each rank casts its owned shard.
- *  Uses E4M3 scale dtype. Use nvte_nvfp4_2d_partial_cast_v2 to specify another scale type.
- *  The compatibility adapter converts tile scales using temporary CUDA storage.
- *
- *  \param[in]     inp             Input tensor (partial shard, high-precision).
- *  \param[out]    out             Output NVFP4 packed tensor (2 values per byte).
- *  \param[in]     scale           Per-tile scale factors [tile_rows, tile_cols], float32.
- *  \param[in]     global_scale    Global scale factor [1], float32.
- *  \param[in]     h               Number of rows in the full 2D tensor.
- *  \param[in]     w               Number of columns in the full 2D tensor.
- *  \param[in]     scale_stride_h  Stride for scale in tile-row dimension.
- *  \param[in]     scale_stride_w  Stride for scale in tile-col dimension.
- *  \param[in]     start_offset    Starting element offset in the flattened tensor.
- *  \param[in]     block_len       Tile dimension (must be 16 for NVFP4 2D).
- *  \param[in]     stream          CUDA stream used for the operation.
- */
-void nvte_nvfp4_2d_partial_cast(const NVTETensor inp, NVTETensor out, const NVTETensor scale,
-                                const NVTETensor global_scale, size_t h, size_t w,
-                                size_t scale_stride_h, size_t scale_stride_w, size_t start_offset,
-                                size_t block_len, cudaStream_t stream);
-
-/*! \brief Cast a partial shard of a tensor to NVFP4 using 2D tile-based quantization.
- *
- *  \deprecated Use nvte_partial_cast with encoded inverse scales in the output tensor.
- *
- *  This variant allows the NVFP4 scale storage type to be specified explicitly.
- *  The compatibility adapter converts tile scales using temporary CUDA storage.
- *
- *  \param[in]     inp             Input tensor (partial shard, high-precision).
- *  \param[out]    out             Output NVFP4 packed tensor (2 values per byte).
- *  \param[in]     scale           Per-tile scale factors [tile_rows, tile_cols], float32.
- *  \param[in]     global_scale    Global scale factor [1], float32.
- *  \param[in]     h               Number of rows in the full 2D tensor.
- *  \param[in]     w               Number of columns in the full 2D tensor.
- *  \param[in]     scale_stride_h  Stride for scale in tile-row dimension.
- *  \param[in]     scale_stride_w  Stride for scale in tile-col dimension.
- *  \param[in]     start_offset    Starting element offset in the flattened tensor.
- *  \param[in]     block_len       Tile dimension (must be 16 for NVFP4 2D).
- *  \param[in]     scale_dtype     NVFP4 scale storage type (E4M3 or UE5M3).
- *  \param[in]     stream          CUDA stream used for the operation.
- */
-void nvte_nvfp4_2d_partial_cast_v2(const NVTETensor inp, NVTETensor out, const NVTETensor scale,
-                                   const NVTETensor global_scale, size_t h, size_t w,
-                                   size_t scale_stride_h, size_t scale_stride_w,
-                                   size_t start_offset, size_t block_len, NVTEDType scale_dtype,
-                                   cudaStream_t stream);
 
 /*! \brief Expand tile-level scales to row-level scales and convert to E4M3 scale type.
  *

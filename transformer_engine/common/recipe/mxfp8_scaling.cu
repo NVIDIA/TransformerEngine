@@ -305,35 +305,3 @@ void nvte_mxfp8_scaling_compute_partial_amax(const NVTETensor input, NVTETensor 
       *convertNVTETensorCheck(input), *convertNVTETensorCheck(amax_rowwise),
       *convertNVTETensorCheck(amax_colwise), rows, cols, start_offset, stream);
 }
-
-void nvte_mxfp8_scaling_partial_cast(const NVTETensor input, NVTETensor output_rowwise,
-                                     NVTETensor output_colwise, const NVTETensor scale_inv_rowwise,
-                                     const NVTETensor scale_inv_colwise, int rows, int cols,
-                                     size_t start_offset, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_mxfp8_scaling_partial_cast);
-  using namespace transformer_engine;
-  const auto &row = *convertNVTETensorCheck(output_rowwise);
-  const auto &col = *convertNVTETensorCheck(output_colwise);
-  const auto &row_scale = *convertNVTETensorCheck(scale_inv_rowwise);
-  NVTE_CHECK(row.dtype() == DType::kFloat8E4M3 || row.dtype() == DType::kByte,
-             "output_rowwise should be E4M3 or uint8");
-  NVTE_CHECK(row_scale.dtype() == DType::kByte || row_scale.dtype() == DType::kFloat8E8M0,
-             "Wrong dtype of scale_inv_rowwise");
-  TensorWrapper view(NVTE_MXFP8_1D_SCALING);
-  view.set_rowwise_data(row.data.dptr, DType::kFloat8E4M3, row.data.shape)
-      .set_rowwise_scale_inv(row_scale.data.dptr, DType::kFloat8E8M0, row_scale.data.shape);
-  // Normalize empty views by their output size, even if they have a backing
-  // pointer. Columnwise scale metadata never selects whether to produce data.
-  if (col.has_data() && col.numel() != 0) {
-    const auto &col_scale = *convertNVTETensorCheck(scale_inv_colwise);
-    NVTE_CHECK(col.dtype() == DType::kFloat8E4M3 || col.dtype() == DType::kByte,
-               "output_colwise should be E4M3 or uint8");
-    NVTE_CHECK(col_scale.dtype() == DType::kByte || col_scale.dtype() == DType::kFloat8E8M0,
-               "Wrong dtype of scale_inv_colwise");
-    view.set_columnwise_data(col.data.dptr, DType::kFloat8E4M3, col.data.shape)
-        .set_columnwise_scale_inv(col_scale.data.dptr, DType::kFloat8E8M0, col_scale.data.shape);
-  }
-  NVTE_CHECK(rows > 0 && cols > 0, "Invalid logical matrix dimensions");
-  nvte_partial_cast(input, view.data(), static_cast<size_t>(rows), static_cast<size_t>(cols),
-                    start_offset, stream);
-}

@@ -130,17 +130,6 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   }
 }
 
-template <typename ScaleType>
-__global__ void expand_legacy_partial_cast_scales(const float *input, ScaleType *output,
-                                                  size_t rows, size_t cols, size_t stride_h,
-                                                  size_t stride_w) {
-  const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (index < rows * cols) {
-    const size_t tile_row = (index / cols) / kTileDim;
-    output[index] = static_cast<ScaleType>(input[tile_row * stride_h + (index % cols) * stride_w]);
-  }
-}
-
 template <typename IType, typename ScaleType, bool kWidthAligned>
 __global__ void __launch_bounds__(kThreadsPerBlock)
     nvfp4_2d_partial_cast_kernel(const IType *input, uint8_t *output,
@@ -953,58 +942,6 @@ void nvte_nvfp4_2d_compute_partial_amax(const NVTETensor inp, NVTETensor amax, s
   nvfp4_recipe::nvfp4_2d_compute_partial_amax(*convertNVTETensorCheck(inp),
                                               *convertNVTETensorCheck(amax), h, w, amax_stride_h,
                                               amax_stride_w, start_offset, block_len, stream);
-#else
-  NVTE_ERROR("FP4 support requires CUDA 12.8+, but compile-time CUDA version is ", CUDA_VERSION);
-#endif  // FP4_TYPE_SUPPORTED
-}
-
-void nvte_nvfp4_2d_partial_cast(const NVTETensor inp, NVTETensor out, const NVTETensor scale,
-                                const NVTETensor global_scale, size_t h, size_t w,
-                                size_t scale_stride_h, size_t scale_stride_w, size_t start_offset,
-                                size_t block_len, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_nvfp4_2d_partial_cast);
-  nvte_nvfp4_2d_partial_cast_v2(inp, out, scale, global_scale, h, w, scale_stride_h, scale_stride_w,
-                                start_offset, block_len, kNVTEFloat8E4M3, stream);
-}
-
-void nvte_nvfp4_2d_partial_cast_v2(const NVTETensor inp, NVTETensor out, const NVTETensor scale,
-                                   const NVTETensor global_scale, size_t h, size_t w,
-                                   size_t scale_stride_h, size_t scale_stride_w,
-                                   size_t start_offset, size_t block_len, NVTEDType scale_dtype,
-                                   cudaStream_t stream) {
-  NVTE_API_CALL(nvte_nvfp4_2d_partial_cast_v2);
-#if FP4_TYPE_SUPPORTED
-  using namespace transformer_engine;
-  NVTE_CHECK(block_len == 16, "NVFP4 2D supports 16x16 tiles only (block_len = 16).");
-  const auto &input = *convertNVTETensorCheck(inp);
-  const auto &output = *convertNVTETensorCheck(out);
-  const auto &scales = *convertNVTETensorCheck(scale);
-  const auto &global = *convertNVTETensorCheck(global_scale);
-  NVTE_CHECK(output.dtype() == DType::kByte, "NVFP4 rowwise data must be uint8.");
-  TensorWrapper view(NVTE_NVFP4_1D_SCALING);
-  view.set_rowwise_data(output.data.dptr, DType::kFloat4E2M1, std::vector<size_t>{input.numel()})
-      .set_scale(global.data.dptr, global.dtype(), global.data.shape);
-  if (input.numel() == 0) {
-    nvte_partial_cast(inp, view.data(), h, w, start_offset, stream);
-    return;
-  }
-  NVTE_CHECK(h > 0 && w > 0 && h <= std::numeric_limits<size_t>::max() / w,
-             "Invalid logical matrix dimensions");
-  NVTE_CHECK(scales.dtype() == DType::kFloat32 && scales.data.dptr != nullptr,
-             "Legacy NVFP4 tile scales must be float32");
-  const size_t cols = DIVUP<size_t>(w, 16);
-  detail::PartialCastWorkspace workspace(h * cols, stream);
-  constexpr size_t threads = 256;
-  TRANSFORMER_ENGINE_NVFP4_SCALE_TYPE_SWITCH(
-      static_cast<DType>(scale_dtype), ScaleType,
-      nvfp4_recipe::expand_legacy_partial_cast_scales<ScaleType>
-      <<<DIVUP(h * cols, threads), threads, 0, stream>>>(
-          static_cast<const float *>(scales.data.dptr), static_cast<ScaleType *>(workspace.data()),
-          h, cols, scale_stride_h, scale_stride_w);)
-  NVTE_CHECK_CUDA(cudaGetLastError());
-  view.set_rowwise_scale_inv(workspace.data(), static_cast<DType>(scale_dtype),
-                             std::vector<size_t>{h, cols});
-  nvte_partial_cast(inp, view.data(), h, w, start_offset, stream);
 #else
   NVTE_ERROR("FP4 support requires CUDA 12.8+, but compile-time CUDA version is ", CUDA_VERSION);
 #endif  // FP4_TYPE_SUPPORTED

@@ -18,14 +18,6 @@ namespace fp8_block_scaling_recipe {
 constexpr int kTileDim = 128;
 constexpr int kThreadsPerBlock = 256;
 
-__global__ void pack_partial_cast_scales(const float *input, float *output, size_t rows,
-                                         size_t cols, size_t stride_h, size_t stride_w) {
-  const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (index < rows * cols) {
-    output[index] = input[(index / cols) * stride_h + (index % cols) * stride_w];
-  }
-}
-
 template <typename IType>
 __global__ void __launch_bounds__(kThreadsPerBlock)
     fp8_block_scaling_compute_partial_amax_kernel(const IType *input, float *amax_ptr,
@@ -247,46 +239,4 @@ void nvte_fp8_block_scaling_compute_partial_amax(const NVTETensor inp, NVTETenso
   fp8_block_scaling_recipe::fp8_block_scaling_compute_partial_amax(
       *convertNVTETensorCheck(inp), *convertNVTETensorCheck(amax), h, w, amax_stride_h,
       amax_stride_w, start_offset, block_len, stream);
-}
-
-void nvte_fp8_block_scaling_partial_cast(const NVTETensor inp, NVTETensor out,
-                                         const NVTETensor scale, size_t h, size_t w,
-                                         size_t scale_stride_h, size_t scale_stride_w,
-                                         size_t start_offset, size_t block_len,
-                                         const NVTEDType out_dtype, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_fp8_block_scaling_partial_cast);
-  using namespace transformer_engine;
-  NVTE_CHECK(block_len == 128, "Currently only block_len = 128 is supported");
-  const auto &input = *convertNVTETensorCheck(inp);
-  const auto &output = *convertNVTETensorCheck(out);
-  const auto &scales = *convertNVTETensorCheck(scale);
-  TensorWrapper view(NVTE_BLOCK_SCALING_2D);
-  view.set_rowwise_data(output.data.dptr, static_cast<DType>(out_dtype),
-                        std::vector<size_t>{input.numel()});
-  if (input.numel() == 0) {
-    nvte_partial_cast(inp, view.data(), h, w, start_offset, stream);
-    return;
-  }
-  NVTE_CHECK(h > 0 && w > 0 && h <= std::numeric_limits<size_t>::max() / w,
-             "Invalid logical matrix dimensions");
-  NVTE_CHECK(scales.dtype() == DType::kFloat32 && scales.data.dptr != nullptr,
-             "Block FP8 encoding scales must be float32");
-  const size_t rows = DIVUP<size_t>(h, 128);
-  const size_t cols = DIVUP<size_t>(w, 128);
-  const bool needs_pack = scale_stride_w != 1 || scale_stride_h < cols;
-  detail::PartialCastWorkspace workspace(needs_pack ? rows * cols * sizeof(float) : 0, stream);
-  void *scale_ptr = scales.data.dptr;
-  size_t row_stride = scale_stride_h;
-  if (needs_pack) {
-    constexpr size_t threads = 256;
-    fp8_block_scaling_recipe::
-        pack_partial_cast_scales<<<DIVUP(rows * cols, threads), threads, 0, stream>>>(
-            static_cast<const float *>(scales.data.dptr), static_cast<float *>(workspace.data()),
-            rows, cols, scale_stride_h, scale_stride_w);
-    NVTE_CHECK_CUDA(cudaGetLastError());
-    scale_ptr = workspace.data();
-    row_stride = cols;
-  }
-  view.set_scale(scale_ptr, DType::kFloat32, std::vector<size_t>{rows, row_stride});
-  nvte_partial_cast(inp, view.data(), h, w, start_offset, stream);
 }
