@@ -66,7 +66,7 @@ struct MXFP8GroupQuantConfig {
   uint32_t to_id() const {
     static_assert(static_cast<uint32_t>(DType::kNumTypes) <= 16,
                   "DType no longer fits in the 4 bits to_id() gives it.");
-    static_assert(ShapeRepresentation::VARYING_BOTH_DIMS < 4,
+    static_assert(ShapeRepresentation::kNumShapeRepresentations <= 4,
                   "ShapeRepresentation no longer fits in the 2 bits to_id() gives it.");
     static_assert(static_cast<uint32_t>(Activation::kNumTypes) <= 64,
                   "Activation no longer fits in the 6 bits to_id() gives it.");
