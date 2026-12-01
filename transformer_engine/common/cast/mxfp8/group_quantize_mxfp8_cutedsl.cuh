@@ -39,8 +39,10 @@ inline const char *shape_rep_to_str(ShapeRepresentation shape_rep) {
       return "vfd";
     case ShapeRepresentation::VARYING_LAST_DIM:
       return "vld";
-    default:
+    case ShapeRepresentation::VARYING_BOTH_DIMS:
       return "vbd";
+    default:
+      NVTE_ERROR("Unsupported grouped tensor shape representation.");
   }
 }
 
