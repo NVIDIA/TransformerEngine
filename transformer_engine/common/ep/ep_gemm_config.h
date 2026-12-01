@@ -174,6 +174,10 @@ struct EpDispatchGemmConfig {
   // Forward: the dispatch writes the expert offsets and the row total, the word before the row
   // ends and the row ends, after the caller set them to -1.
   bool device_layout = false;
+  // MXFP8 backward: writes the columnwise d and h, the weight gradient operands of the first and
+  // second GEMM.
+  bool d_col = true;
+  bool h = true;
 
   bool is_mxfp8() const { return scaling_mode == NVTE_MXFP8_1D_SCALING; }
 
@@ -182,7 +186,7 @@ struct EpDispatchGemmConfig {
     return std::make_tuple(static_cast<int64_t>(rows), static_cast<int64_t>(k),
                            static_cast<int64_t>(n), static_cast<int64_t>(num_experts), num_clusters,
                            backward, static_cast<int64_t>(scaling_mode),
-                           static_cast<int64_t>(token_alignment), device_layout);
+                           static_cast<int64_t>(token_alignment), device_layout, d_col, h);
   }
 
   std::string to_key() const { return config_key("ep_dispatch_gemm", args()); }

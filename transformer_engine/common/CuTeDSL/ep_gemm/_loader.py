@@ -186,6 +186,16 @@ def gemm_interface_reason(mxfp8=False) -> Optional[str]:
     return _gemm_interface_reason(device_compute_capability(), mxfp8)
 
 
+@functools.lru_cache(maxsize=None)
+def dglu_skips_column_outputs() -> bool:
+    """Whether the MXFP8 dGLU leaves out its columnwise D when given none (older cuDNN
+    frontends always write it)."""
+    try:
+        return getattr(importlib.import_module(_PKG), "DGLU_OPTIONAL_SFD_COL", False)
+    except ImportError:
+        return False
+
+
 def unsupported_device_reason(what):
     """Why ``what`` cannot run on the current device, or None."""
     if device_compute_capability() in GEMM_ARCHS:

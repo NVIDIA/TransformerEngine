@@ -1050,7 +1050,8 @@ void ep_combine_gemm_fwd(at::Tensor handle_mem, py::object gemm_in, at::Tensor e
 
 // MXFP8: the weight and act_out are columnwise with GEMM-swizzled scales; grad_result is rowwise
 // with compact scales, grad_expert_out rowwise with compact scales and columnwise when the weight
-// gradient is computed, and grad_gemm_out rowwise and columnwise with swizzled scales.
+// gradient is computed, and grad_gemm_out rowwise with swizzled scales. The columnwise
+// grad_gemm_out and act_out, the weight gradient operands, are written when given.
 void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tensor gemm_out,
                          at::Tensor recv_topk_weights, at::Tensor tokens_per_expert,
                          py::object weight, py::object grad_expert_out, py::object grad_gemm_out,
@@ -1078,7 +1079,7 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
   check_dense_cuda(grad_recv_topk_weights, "grad_recv_topk_weights");
   const bool mxfp8 = is_mxfp8_object(grad_result);
   NVTE_CHECK(is_mxfp8_object(weight) == mxfp8 && is_mxfp8_object(grad_expert_out) == mxfp8 &&
-                 is_mxfp8_object(grad_gemm_out) == mxfp8 && act_out.has_value() == mxfp8 &&
+                 is_mxfp8_object(grad_gemm_out) == mxfp8 && (mxfp8 || !act_out.has_value()) &&
                  (!act_out.has_value() || is_mxfp8_object(*act_out)) &&
                  (!wgrad_input.has_value() || is_mxfp8_object(*wgrad_input) == mxfp8),
              "pass all of the operands as MXFP8 tensors, or all as torch tensors");
@@ -1091,12 +1092,12 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
   auto grad_gemm_out_te = operand_tensor(grad_gemm_out);
   auto grad_recv_topk_weights_te = makeTransformerEngineTensor(grad_recv_topk_weights);
   TensorWrapper act_out_te;
-  if (mxfp8) {
+  if (act_out.has_value()) {
     act_out_te = operand_tensor(*act_out);
   }
-  // The weight is [experts, hidden, ffn], and act_out is [rows, ffn].
-  auto weight_te =
-      weight_operand(weight, tokens_per_expert.numel(), mxfp8 ? act_out_te.shape().data[1] : 0);
+  // The weight is [experts, hidden, ffn], and grad_gemm_out is [rows, 2 * ffn].
+  auto weight_te = weight_operand(weight, tokens_per_expert.numel(),
+                                  mxfp8 ? grad_gemm_out_te.shape().data[1] / 2 : 0);
   WeightGradTensors wgrad(wgrad_input, weight_grad);
   const NVTECommWindow grad_result_win = symm_input ? make_input_window(grad_result) : kNoWindow;
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
@@ -1113,7 +1114,7 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
       handle_mem_te.data(), grad_result_te.data(), grad_result_win, gemm_out_te.data(),
       recv_topk_weights_te.data(), tokens_per_expert_te.data(), weight_te.data(), wgrad.input(),
       grad_expert_out_te.data(), grad_gemm_out_te.data(), grad_recv_topk_weights_te.data(),
-      mxfp8 ? act_out_te.data() : nullptr, wgrad.output(), accumulate_weight_grad,
+      act_out.has_value() ? act_out_te.data() : nullptr, wgrad.output(), accumulate_weight_grad,
       workspace_te.data(), NVTE_Activation_Type::SWIGLU, &layer_cfg, stream);
 }
 

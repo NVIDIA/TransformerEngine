@@ -193,11 +193,13 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *                                        its columnwise data is set, also columnwise, its scales
  *                                        GEMM-swizzled per expert slab, for the weight gradient.
  *  \param[out]    grad_gemm_out          [recv_capacity, 2 * ffn_dim] gradient of gemm_out; MXFP8:
- *                                        rowwise and columnwise.
+ *                                        rowwise and, when its columnwise data is set, also
+ *                                        columnwise.
  *  \param[out]    grad_recv_topk_weights [recv_capacity] float32 gradient of recv_topk_weights.
  *  \param[out]    act_out                [recv_capacity, ffn_dim] columnwise MXFP8
  *                                        recv_topk_weights * silu(gate) * up, the input of the
  *                                        second GEMM's weight gradient; MXFP8 only, else null.
+ *                                        Null with MXFP8 skips it; weight_grad must be null then.
  *  \param[in,out] weight_grad            [num_local_experts, hidden_dim, ffn_dim] bfloat16 or
  *                                        float32 gradient of weight, or null.
  *  \param[in]     accumulate_weight_grad Add to weight_grad instead of writing it.

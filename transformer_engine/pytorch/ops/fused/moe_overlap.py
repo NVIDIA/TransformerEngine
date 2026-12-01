@@ -459,11 +459,14 @@ class FusedMoE(FusedOperation):
             operands.transport_columnwise if fc2_ctx.weight_requires_grad else operands.transport,
             hidden,
         )
-        grad_gemm = empty(operands.gemm_both, 2 * ffn)
-        # The columnwise grad_gemm_out feeds the FC1 weight gradient and act_out the FC2 one, so a
-        # frozen weight reads neither. TODO(phuonguyen): skip the unused one once the cuDNN FE dGLU
-        # kernel makes its columnwise D output optional (a generate_d_col flag like generate_h).
-        act_col = empty(operands.gemm_columnwise, ffn)
+        # The columnwise grad_gemm_out feeds the FC1 weight gradient and act_out the FC2 one, so
+        # the call writes neither for a frozen weight (the columnwise grad_gemm_out only where the
+        # cuDNN FE dGLU can leave it out).
+        grad_gemm_columnwise = fc1_ctx.weight_requires_grad or not _dglu_skips_column_outputs()
+        grad_gemm = empty(
+            operands.gemm_both if grad_gemm_columnwise else operands.gemm_rowwise, 2 * ffn
+        )
+        act_col = empty(operands.gemm_columnwise, ffn) if fc2_ctx.weight_requires_grad else None
         grad_recv_weights = torch.empty(rows, dtype=torch.float32, device=device)
 
         grad_params = functools.partial(
@@ -702,6 +705,15 @@ def _gemm_interface_reason(mxfp8: bool = False) -> Optional[str]:
     except ImportError as err:
         return f"the CuTeDSL EP grouped GEMMs cannot be imported: {err}"
     return gemm_interface_reason(mxfp8)
+
+
+def _dglu_skips_column_outputs() -> bool:
+    """Whether the cuDNN FE MXFP8 dGLU can leave out the columnwise grad_gemm_out."""
+    from ....common.CuTeDSL.ep_gemm._loader import (  # pylint: disable=import-outside-toplevel
+        dglu_skips_column_outputs,
+    )
+
+    return dglu_skips_column_outputs()
 
 
 def _mxfp8_quantizer(*, rowwise: bool, columnwise: bool, swizzled: bool) -> MXFP8Quantizer:

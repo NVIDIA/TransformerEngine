@@ -1986,7 +1986,10 @@ class TestMoeEpSequential(_EpTestCase):
                     num_tokens.append(n.clone() if torch.is_tensor(n) else n)
                 return tensor
 
-            with ctx, te.autocast(
+            combine_bwd = mock.patch.object(
+                moe_overlap.tex, "ep_combine_gemm_bwd", wraps=moe_overlap.tex.ep_combine_gemm_bwd
+            )
+            with ctx, combine_bwd as combine_bwd_spy, te.autocast(
                 enabled=recipe is not None, recipe=recipe
             ), torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
                 model = te_ops.Sequential(*ops)
@@ -2007,9 +2010,17 @@ class TestMoeEpSequential(_EpTestCase):
             grads = [(p.main_grad if main_grad else p.grad).clone() for p in trained]
             counts = [int(n) for n in num_tokens]
             published = (buffer.tokens_per_expert.clone(), int(buffer.total_recv_tokens.item()))
+            # Whether the MXFP8 combine backward writes the columnwise grad_gemm_out and act_out.
+            columnwise_outputs = None
+            if recipe is not None and combine_bwd_spy.called:
+                args, kwargs = combine_bwd_spy.call_args
+                columnwise_outputs = (
+                    args[7]._columnwise_data is not None,
+                    kwargs["act_out"] is not None,
+                )
             return (
                 y.detach(), x.grad, topk_w.grad, grads, bool(fused_ops), stashable, counts,
-                published,
+                published, columnwise_outputs,
             )  # fmt: skip
 
         ref = run(False)
@@ -2051,6 +2062,12 @@ class TestMoeEpSequential(_EpTestCase):
             ffn = ops[3].in_features
             recv_bytes = 0 if 1 in frozen else HIDDEN_DIM + HIDDEN_DIM // 32
             self.assertEqual(saved, rows * (recv_bytes + 2 * ffn * 2 + 4), "saved bytes")
+            # A frozen weight's gradient operand is not written (the columnwise grad_gemm_out only
+            # where the cuDNN FE dGLU can leave it out).
+            fc1_columnwise = 1 not in frozen or not moe_overlap._dglu_skips_column_outputs()
+            self.assertEqual(
+                out[8], (fc1_columnwise, 3 not in frozen), "columnwise grad_gemm_out and act_out"
+            )
         # Where the unfused ops compute the SwiGLU output in their own kernel, single elements may
         # round to another value, so those results are compared in norm. The unfused MXFP8 ops also
         # round the FC2 dgrad and the SwiGLU backward output to BF16 before quantizing them, so

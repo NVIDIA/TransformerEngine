@@ -786,8 +786,12 @@ void nvte_ep_combine_gemm_bwd(
     check_mxfp8(grad_expert_out, false, "grad_expert_out");
     check_mxfp8(weight, true, "weight");
     check_mxfp8(grad_gemm_out, true, "grad_gemm_out");
-    check_mxfp8(act_out, true, "act_out");
-    NVTE_CHECK(nvte_tensor_shape(act_out).data[1] == ffn, "act_out must have ffn columns");
+    if (act_out != nullptr) {
+      check_mxfp8(act_out, true, "act_out");
+      NVTE_CHECK(nvte_tensor_shape(act_out).data[1] == ffn, "act_out must have ffn columns");
+    }
+    NVTE_CHECK(act_out != nullptr || weight_grad == nullptr,
+               "the MXFP8 weight gradient reads the act_out this call writes");
     check_ep_mxfp8_dims(hidden, ffn, ctx.alignment());
   } else {
     NVTE_CHECK(
@@ -809,8 +813,12 @@ void nvte_ep_combine_gemm_bwd(
                  num_experts, scaling_mode);
 
   ep::WorkspaceLayout layout;
-  const ep::EpDispatchGemmConfig config{
+  ep::EpDispatchGemmConfig config{
       rows, hidden, ffn, num_experts, ctx.num_clusters, true, scaling_mode, ctx.alignment()};
+  // MXFP8: the columnwise grad_gemm_out and act_out are written when set.
+  config.d_col =
+      mxfp8 && nvte_get_tensor_param(grad_gemm_out, kNVTEColumnwiseData).data_ptr != nullptr;
+  config.h = act_out != nullptr;
   const tvm::ffi::Function gemm = get_gemm(config, &layout);
   GemmScratch scratch = claim_scratch(ws_base, ws_bytes, layout.total_bytes, num_experts, rows,
                                       false, wgrad ? wgrad->layout.total_bytes : 0);
@@ -854,11 +862,17 @@ void nvte_ep_combine_gemm_bwd(
     auto b = wrap_columnwise(weight, false);
     auto sfb = wrap_scales(weight, true, num_experts * hidden, ffn);
     auto sfa = wrap_scales(grad_expert_out, false, rows, hidden);
-    auto d_col = wrap_columnwise(grad_gemm_out, true);
+    // An output that is not written passes as None.
+    DLTensorWrapper d_col, sfd_col, h, sfh_col;
+    if (config.d_col) {
+      d_col = wrap_columnwise(grad_gemm_out, true);
+      sfd_col = wrap_scales(grad_gemm_out, true, rows, 2 * ffn);
+    }
+    if (config.h) {
+      h = wrap_columnwise(act_out, true);
+      sfh_col = wrap_scales(act_out, true, rows, ffn);
+    }
     auto sfd_row = wrap_scales(grad_gemm_out, false, rows, 2 * ffn);
-    auto sfd_col = wrap_scales(grad_gemm_out, true, rows, 2 * ffn);
-    auto h = wrap_columnwise(act_out, true);
-    auto sfh_col = wrap_scales(act_out, true, rows, ffn);
     auto norm_const = wrap_raw(scratch.alpha, kNVTEFloat32, 1);
     gemm(&a, &b, &sfb, &sfa, &c, &d, &d_col, &sfd_row, &sfd_col, &h, &sfh_col, &dprob, &row_ends,
          &alpha, &prob, &norm_const, &ws, static_cast<void*>(stream));
