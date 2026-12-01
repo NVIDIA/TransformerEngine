@@ -34,6 +34,7 @@ from ._loader import (
     is_sm107,
     register_function,
     scale_fake,
+    wide_bf16_wgrad_kernel,
 )
 
 
@@ -66,6 +67,15 @@ class WgradConfig:
         """Whether each tile waits for the dispatch flags of its rows instead of the kernel before
         it: BF16 with a cuDNN frontend that has the wait."""
         return self.signal_unit_tokens > 0 and not self.mxfp8 and bf16_wgrad_waits_on_signal()
+
+    @property
+    def wide(self) -> bool:
+        """Whether the launch runs the 256 x 512 BF16 kernel: a written BF16 weight gradient on
+        whose shape it implements, with no wait on the dispatch flags."""
+        if self.mxfp8 or self.accumulate or self.fp32_out or self.waits_on_signal:
+            return False
+        kernel_class = wide_bf16_wgrad_kernel()
+        return kernel_class is not None and kernel_class.can_implement(self.m, self.n)
 
 
 def _mxfp8_kernels():
@@ -130,15 +140,14 @@ def reads_descriptors(cfg: WgradConfig) -> bool:
 def build_kernel(cfg: WgradConfig):
     """Weight-gradient kernel for ``cfg``. Persistent clusters claim output tiles from an atomic
     counter in the workspace, so launches sharing one workspace split the tiles across SMs. An
-    MXFP8 weight gradient written in BF16 reads A, B and the scales through global descriptors.
+    MXFP8 weight gradient written in BF16 reads A, B and the scales through global descriptors; a
+    BF16 one runs the 256 x 512 kernel where ``cfg.wide`` says.
 
     A launch with ``wait_primary_at_start`` waits for the kernel before it, then lets the kernel
     behind it start. Another launch follows one that did and reads nothing the kernel before it
     writes: the global-descriptor kernels let the kernel behind them start at entry and wait at
     exit; the others, which launch a helper kernel first, wait at start. A BF16 launch that waits
     on the dispatch flags instead starts beside the kernel before it and waits for it at exit."""
-    # TODO(phuonguyen): use the 256 x 512 wide BF16 kernel on a shared counter once cuDNN FE adds
-    # it; correctness holds without it.
     common = dict(
         acc_dtype=cutlass.Float32,
         use_2cta_instrs=True,
@@ -167,6 +176,13 @@ def build_kernel(cfg: WgradConfig):
             weight_mode=moe_utils.MoEWeightMode.DENSE,
             input_order=moe_utils.WGradInputOrder.Tensor2D,
             **common,
+        )
+    if cfg.wide:
+        return wide_bf16_wgrad_kernel()(
+            expert_cnt=cfg.num_experts,
+            atomic_counter_claim=True,
+            use_pdl=True,
+            launch_pdl_dependents_at_entry=cfg.wait_primary_at_start,
         )
     module, moe_utils = import_gemm_modules("moe_grouped_gemm_wgrad")
     if cfg.waits_on_signal:

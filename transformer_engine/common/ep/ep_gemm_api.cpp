@@ -299,10 +299,12 @@ struct Wgrad {
 };
 
 // Checks the weight-gradient operands of a backward entry; nullopt without weight_grad. MXFP8
-// reads both operands columnwise.
+// reads both operands columnwise. signal_unit_tokens: as its launches pass it, which can select
+// another kernel and workspace layout.
 std::optional<Wgrad> make_wgrad(const EpGemmContext& ctx, NVTETensor grad, NVTETensor x,
                                 NVTETensor weight_grad, bool accumulate, size_t rows,
-                                size_t num_experts, NVTEScalingMode scaling_mode) {
+                                size_t num_experts, NVTEScalingMode scaling_mode,
+                                size_t signal_unit_tokens = 0) {
   const bool mxfp8 = transformer_engine::is_mxfp8_scaling(scaling_mode);
   if (weight_grad == nullptr) {
     NVTE_CHECK(x == nullptr, "wgrad_input needs weight_grad");
@@ -353,8 +355,8 @@ std::optional<Wgrad> make_wgrad(const EpGemmContext& ctx, NVTETensor grad, NVTET
   Wgrad wgrad{grad,
               x,
               weight_grad,
-              {rows, m, n, num_experts, 1, out_type == kNVTEFloat32, accumulate, false, 0,
-               scaling_mode, false, ctx.alignment(), routed_tokens},
+              {rows, m, n, num_experts, 1, out_type == kNVTEFloat32, accumulate, false,
+               signal_unit_tokens, scaling_mode, false, ctx.alignment(), routed_tokens},
               {}};
   const auto layout = wgrad.config.workspace_layout();
   NVTE_CHECK(layout.has_value(), "cannot query the weight-gradient workspace layout");
@@ -812,9 +814,11 @@ void nvte_ep_combine_gemm_bwd(
       mxfp8 && nvte_get_tensor_param(grad_expert_out, kNVTEColumnwiseData).data_ptr != nullptr;
   NVTE_CHECK(!mxfp8 || weight_grad == nullptr || requant,
              "the MXFP8 weight gradient needs the columnwise grad_expert_out");
+  // The BF16 weight gradient takes the dispatch flags.
+  const size_t wgrad_signal_tokens = mxfp8 ? 0 : ctx.signal_unit_tokens();
   const std::optional<Wgrad> wgrad =
       make_wgrad(ctx, grad_expert_out, wgrad_input, weight_grad, accumulate_weight_grad, rows,
-                 num_experts, scaling_mode);
+                 num_experts, scaling_mode, wgrad_signal_tokens);
 
   ep::WorkspaceLayout layout;
   ep::EpDispatchGemmConfig config{
@@ -910,7 +914,7 @@ void nvte_ep_combine_gemm_bwd(
   // The weight gradient on every SM: beside the GEMM, each tile once the dispatch flags of its rows
   // are set, where the kernel waits on them; else once the GEMM completes.
   if (wgrad) {
-    launch_wgrad(*wgrad, scratch, ctx.all_clusters, true, ctx.signal_unit_tokens(), stream, false);
+    launch_wgrad(*wgrad, scratch, ctx.all_clusters, true, wgrad_signal_tokens, stream, false);
   }
 }
 

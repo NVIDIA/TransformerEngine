@@ -10,6 +10,7 @@ compiled once per configuration and registered under a name chosen by C++.
 
 import functools
 import importlib
+import inspect
 import logging
 from dataclasses import dataclass
 from typing import Optional
@@ -54,6 +55,7 @@ _MODULE_PATHS = {
         "wgrad.moe_blockscaled_grouped_gemm_wgrad_reuse_rubin"
     ),
     "moe_grouped_gemm_wgrad": "wgrad.moe_grouped_gemm_wgrad",
+    "moe_grouped_gemm_wgrad_wide": "wgrad.moe_grouped_gemm_wgrad_wide",
 }
 
 
@@ -204,6 +206,24 @@ def bf16_wgrad_waits_on_signal() -> bool:
         return getattr(importlib.import_module(_PKG), "BF16_WGRAD_STREAMING_SIGNAL", False)
     except ImportError:
         return False
+
+
+@functools.lru_cache(maxsize=None)
+def wide_bf16_wgrad_kernel():
+    """The SM 10.x 256 x 512 BF16 weight-gradient kernel class when it claims from a caller's tile
+    counter and checks its shapes, else None (older cuDNN frontends)."""
+    try:
+        kernel_class = import_gemm_modules("moe_grouped_gemm_wgrad_wide")[0]
+        kernel_class = kernel_class.MoEGroupedGemmWgradWideBF16Kernel
+    except (ImportError, AttributeError):
+        return None
+    try:
+        params = inspect.signature(kernel_class.__call__).parameters
+    except (TypeError, ValueError):
+        return None
+    if "scheduler_counter" not in params or not hasattr(kernel_class, "can_implement"):
+        return None
+    return kernel_class
 
 
 def unsupported_device_reason(what):
