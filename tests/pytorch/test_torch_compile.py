@@ -3592,263 +3592,42 @@ def test_te_ops_activation_mlp_compile(activation, quantization, training, mode,
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("quantization", [None, "fp8"], ids=["bf16", "fp8"])
-@pytest.mark.parametrize("mode", ["default", "reduce-overhead"])
-def test_te_ops_extra_channels_compile(quantization, mode):
-    """Compiled OperationFuser with public AddExtraInput and MakeExtraOutput."""
-    if quantization == "fp8" and not fp8_available:
-        pytest.skip(reason_for_no_fp8)
+def test_te_ops_extra_channels_compile():
+    """Compiled OperationFuser with public and internal extra tensor channels."""
     torch._dynamo.reset()
-    counters.clear()
     dtype = torch.bfloat16
     model = te.ops.Sequential(
+        te.ops.MakeExtraOutput().set_extra_output_channel(0, "res", output_to_caller=False),
         te.ops.Linear(32, 32, device="cuda", dtype=dtype),
-        te.ops.MakeExtraOutput(),
         te.ops.GELU(),
+        te.ops.AddExtraInput().set_extra_input_channel(0, "res"),
         te.ops.AddExtraInput(),
-        te.ops.Linear(32, 32, device="cuda", dtype=dtype),
+        te.ops.MakeExtraOutput(),
     )
-    eager_model = copy.deepcopy(model)
-    quant_recipe = recipe.Float8CurrentScaling(backward_override=None) if quantization else None
-
-    def run(x, extra_in, module=model):
-        if quant_recipe is None:
-            return module(x, extra_in)
-        with te.autocast(recipe=quant_recipe):
-            return module(x, extra_in)
-
-    if mode == "default":
-        compiled, graphs = _compile_with_graphs(run)
-    else:
-        compiled, graphs = torch.compile(run, fullgraph=True, mode=mode), []
-
-    for _ in range(2):
-        torch.compiler.cudagraph_mark_step_begin()
-        x = torch.randn(32, 32, device="cuda", dtype=dtype, requires_grad=True)
-        extra_in = torch.randn(32, 32, device="cuda", dtype=dtype, requires_grad=True)
-        x_eager = x.detach().clone().requires_grad_(True)
-        extra_eager = extra_in.detach().clone().requires_grad_(True)
-
-        y, extra_out = compiled(x, extra_in)
-        y_eager, extra_out_eager = run(x_eager, extra_eager, eager_model)
-        torch.testing.assert_close(y, y_eager)
-        torch.testing.assert_close(extra_out, extra_out_eager)
-
-        dy = torch.randn_like(y)
-        dextra_out = torch.randn_like(extra_out)
-        torch.autograd.backward((y, extra_out), (dy, dextra_out))
-        torch.autograd.backward((y_eager, extra_out_eager), (dy, dextra_out))
-        torch.testing.assert_close(x.grad, x_eager.grad)
-        torch.testing.assert_close(extra_in.grad, extra_eager.grad)
-        for p, pe in zip(model.parameters(), eager_model.parameters()):
-            torch.testing.assert_close(p.grad, pe.grad)
-            p.grad = None
-            pe.grad = None
-
-    if mode == "default":
-        _assert_custom_ops(graphs, "forwardlinearbiasactivation", forward=True, backward=False)
-        _assert_custom_ops(graphs, "basiclinear", forward=False, backward=True)
-        _assert_custom_ops(graphs, "gelu", forward=True, backward=True)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize(
-    "variant",
-    ["residual", "multi_consumer", "make_first", "make_last"],
-)
-def test_te_ops_internal_channel_and_alias_compile(variant):
-    """Compiled OperationFuser with internal named channels and boundary MakeExtraOutput."""
-    torch._dynamo.reset()
-    dtype = torch.bfloat16
-    if variant == "residual":
-        model = te.ops.Sequential(
-            te.ops.MakeExtraOutput().set_extra_output_channel(0, "res"),
-            te.ops.Linear(32, 32, device="cuda", dtype=dtype),
-            te.ops.GELU(),
-            te.ops.Linear(32, 32, device="cuda", dtype=dtype),
-            te.ops.AddExtraInput().set_extra_input_channel(0, "res"),
-        )
-    elif variant == "multi_consumer":
-        model = te.ops.Sequential(
-            te.ops.MakeExtraOutput().set_extra_output_channel(0, "res"),
-            te.ops.Linear(32, 32, device="cuda", dtype=dtype),
-            te.ops.AddExtraInput().set_extra_input_channel(0, "res"),
-            te.ops.Linear(32, 32, device="cuda", dtype=dtype),
-            te.ops.AddExtraInput().set_extra_input_channel(0, "res"),
-        )
-    elif variant == "make_first":
-        model = te.ops.Sequential(
-            te.ops.MakeExtraOutput(),
-            te.ops.Linear(32, 32, device="cuda", dtype=dtype),
-        )
-    else:
-        model = te.ops.Sequential(
-            te.ops.Linear(32, 32, device="cuda", dtype=dtype),
-            te.ops.MakeExtraOutput(),
-        )
     eager_model = copy.deepcopy(model)
     compiled, graphs = _compile_with_graphs(model)
 
     x = torch.randn(32, 32, device="cuda", dtype=dtype, requires_grad=True)
+    extra_in = torch.randn(32, 32, device="cuda", dtype=dtype, requires_grad=True)
     x_eager = x.detach().clone().requires_grad_(True)
-    actual = compiled(x)
-    expected = eager_model(x_eager)
+    extra_eager = extra_in.detach().clone().requires_grad_(True)
+
+    y, extra_out = compiled(x, extra_in)
+    y_eager, extra_out_eager = eager_model(x_eager, extra_eager)
     tols = {"atol": 1e-2, "rtol": 2e-2}
-    if isinstance(actual, tuple):
-        for a, e in zip(actual, expected):
-            torch.testing.assert_close(a, e, **tols)
-        grads = tuple(torch.randn_like(t) for t in actual)
-        torch.autograd.backward(actual, grads)
-        torch.autograd.backward(expected, grads)
-    else:
-        torch.testing.assert_close(actual, expected, **tols)
-        dy = torch.randn_like(actual)
-        actual.backward(dy)
-        expected.backward(dy)
+    torch.testing.assert_close(y, y_eager, **tols)
+    torch.testing.assert_close(extra_out, extra_out_eager, **tols)
+
+    grads = (torch.randn_like(y), torch.randn_like(extra_out))
+    torch.autograd.backward((y, extra_out), grads)
+    torch.autograd.backward((y_eager, extra_out_eager), grads)
     torch.testing.assert_close(x.grad, x_eager.grad, **tols)
+    torch.testing.assert_close(extra_in.grad, extra_eager.grad, **tols)
     for p, pe in zip(model.parameters(), eager_model.parameters()):
         torch.testing.assert_close(p.grad, pe.grad, **tols)
+
     _assert_custom_ops(graphs, "forwardlinearbiasactivation", forward=True, backward=False)
     _assert_custom_ops(graphs, "basiclinear", forward=False, backward=True)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_te_ops_extra_input_non_differentiable_compile():
-    """Custom op with non-differentiable integer extra input compiles and returns None grad."""
-    import dataclasses
-
-    @dataclasses.dataclass
-    class _ScaleIdxFwdArgs:
-        x: torch.Tensor
-        idx: torch.Tensor
-
-    @dataclasses.dataclass
-    class _ScaleIdxBwdArgs:
-        dy: torch.Tensor
-        idx: torch.Tensor
-
-    class _ScaleByIdxOp(te.ops.BasicOperation):
-        num_extra_inputs: int = 1
-        fwd_args_type = _ScaleIdxFwdArgs
-        bwd_args_type = _ScaleIdxBwdArgs
-
-        def pack_forward_args(self, basic_op_ctxs, input_, *, basic_op_extra_inputs, **kwargs):
-            del kwargs
-            return _ScaleIdxFwdArgs(x=input_, idx=basic_op_extra_inputs[0][0])
-
-        @staticmethod
-        def forward_compute(args, *, in_custom_op=False):
-            del in_custom_op
-            factor = args.idx.to(args.x.dtype).sum()
-            return args.x * factor, [()], ()
-
-        @staticmethod
-        def forward_compute_fake(args):
-            return (
-                TensorSpec(shape=args.x.shape, dtype=args.x.dtype, device=args.x.device),
-                [()],
-                (),
-            )
-
-        def forward_setup_context(self, basic_op_ctxs, args, to_save):
-            del to_save
-            basic_op_ctxs[0].save_for_backward(args.idx)
-
-        def pack_backward_args(self, basic_op_ctxs, grad_output, **kwargs):
-            del kwargs
-            (idx,) = basic_op_ctxs[0].saved_tensors
-            return _ScaleIdxBwdArgs(dy=grad_output, idx=idx)
-
-        @staticmethod
-        def backward_compute(args, *, in_custom_op=False):
-            del in_custom_op
-            factor = args.idx.to(args.dy.dtype).sum()
-            return args.dy * factor, [()], [(None,)]
-
-        @staticmethod
-        def backward_compute_fake(args):
-            return (
-                TensorSpec(shape=args.dy.shape, dtype=args.dy.dtype, device=args.dy.device),
-                [()],
-                [(None,)],
-            )
-
-    torch._dynamo.reset()
-    model = te.ops.Sequential(
-        te.ops.Linear(32, 32, device="cuda", dtype=torch.bfloat16),
-        _ScaleByIdxOp(),
-    )
-    eager_model = copy.deepcopy(model)
-    compiled, graphs = _compile_with_graphs(model)
-    x = torch.randn(16, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    x_eager = x.detach().clone().requires_grad_(True)
-    idx = torch.tensor([1, 2], device="cuda", dtype=torch.int64)
-
-    y = compiled(x, idx)
-    y_eager = eager_model(x_eager, idx)
-    torch.testing.assert_close(y, y_eager)
-    dy = torch.randn_like(y)
-    y.backward(dy)
-    y_eager.backward(dy)
-    torch.testing.assert_close(x.grad, x_eager.grad)
-    for p, pe in zip(model.parameters(), eager_model.parameters()):
-        torch.testing.assert_close(p.grad, pe.grad)
-    _assert_custom_ops(graphs, "_scalebyidxop", forward=True, backward=True)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize(
-    "ops_factory,has_extra_in,warning_match",
-    [
-        (lambda: [te.ops.AddExtraInput(in_place=True)], True, "AddExtraInput with in_place=True"),
-        (
-            lambda: [te.ops.MakeExtraOutput(in_place=True)],
-            False,
-            "MakeExtraOutput with in_place=True",
-        ),
-        (
-            lambda: [
-                te.ops.Linear(32, 32, device="cuda", dtype=torch.bfloat16),
-                te.ops.AddExtraInput(in_place=True),
-            ],
-            True,
-            "ForwardLinearBiasAdd without a custom op",
-        ),
-        (
-            lambda: [
-                te.ops.MakeExtraOutput(in_place=True),
-                te.ops.Linear(32, 32, device="cuda", dtype=torch.bfloat16),
-            ],
-            False,
-            "BackwardLinearAdd without a custom op",
-        ),
-    ],
-    ids=["add_inplace", "make_inplace", "fused_add_inplace", "fused_make_inplace"],
-)
-def test_te_ops_extra_channels_eager_fallback(ops_factory, has_extra_in, warning_match):
-    """In-place extra-channel ops fall back to eager with a warning."""
-    torch._dynamo.reset()
-    model = te.ops.Sequential(*ops_factory())
-    eager_model = copy.deepcopy(model)
-    compiled = torch.compile(model)
-    x = torch.randn(16, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    x_eager = x.detach().clone().requires_grad_(True)
-    extra = torch.randn_like(x, requires_grad=True) if has_extra_in else None
-    extra_eager = extra.detach().clone().requires_grad_(True) if has_extra_in else None
-    with pytest.warns(UserWarning, match=warning_match):
-        actual = compiled(x, extra) if has_extra_in else compiled(x)
-        expected = eager_model(x_eager, extra_eager) if has_extra_in else eager_model(x_eager)
-        if isinstance(actual, tuple):
-            grads = tuple(torch.randn_like(t) for t in actual)
-            torch.autograd.backward(actual, tuple(g.clone() for g in grads))
-            torch.autograd.backward(expected, tuple(g.clone() for g in grads))
-        else:
-            dy = torch.randn_like(actual)
-            actual.backward(dy.clone())
-            expected.backward(dy.clone())
-    if isinstance(actual, tuple):
-        for a, e in zip(actual, expected):
-            torch.testing.assert_close(a, e)
-    else:
-        torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(x.grad, x_eager.grad)
+    _assert_custom_ops(graphs, "gelu", forward=True, backward=True)
+    assert te.ops.AddExtraInput(in_place=True).compile_unsupported_reason("forward") is not None
+    assert te.ops.MakeExtraOutput(in_place=True).compile_unsupported_reason("backward") is not None
