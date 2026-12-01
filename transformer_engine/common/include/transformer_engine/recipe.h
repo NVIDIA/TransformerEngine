@@ -425,7 +425,6 @@ void nvte_nvfp4_compute_per_block_scale_v2(const NVTETensor block_amax, NVTETens
  *
  *  \param[in]     block_amax      Input block amax tensor [tile_rows, tile_cols], float32.
  *  \param[in]     global_amax     Global amax tensor [1], float32.
- *  \param[out]    per_block_scale Output per-block scale [tile_rows, tile_cols], float32.
  *  \param[out]    target_scale    Output scale tensor [rows_padded, tile_cols], uint8.
  *  \param[out]    target_amax     Output amax tensor [1], float32 (copy of global_amax).
  *  \param[in]     tile_rows       Number of tile rows.
@@ -435,9 +434,9 @@ void nvte_nvfp4_compute_per_block_scale_v2(const NVTETensor block_amax, NVTETens
  *  \param[in]     stream          CUDA stream.
  */
 void nvte_nvfp4_fused_scale(const NVTETensor block_amax, const NVTETensor global_amax,
-                            NVTETensor per_block_scale, NVTETensor target_scale,
-                            NVTETensor target_amax, size_t tile_rows, size_t tile_cols,
-                            size_t rows_padded, size_t block_len, cudaStream_t stream);
+                            NVTETensor target_scale, NVTETensor target_amax, size_t tile_rows,
+                            size_t tile_cols, size_t rows_padded, size_t block_len,
+                            cudaStream_t stream);
 
 /*! \brief Fused kernel for NVFP4 scale computation.
  *
@@ -445,7 +444,6 @@ void nvte_nvfp4_fused_scale(const NVTETensor block_amax, const NVTETensor global
  *
  *  \param[in]     block_amax      Input block amax tensor [tile_rows, tile_cols], float32.
  *  \param[in]     global_amax     Global amax tensor [1], float32.
- *  \param[out]    per_block_scale Output per-block scale [tile_rows, tile_cols], float32.
  *  \param[out]    target_scale    Output scale tensor [rows_padded, tile_cols], uint8.
  *  \param[out]    target_amax     Output amax tensor [1], float32 (copy of global_amax).
  *  \param[in]     tile_rows       Number of tile rows.
@@ -456,10 +454,9 @@ void nvte_nvfp4_fused_scale(const NVTETensor block_amax, const NVTETensor global
  *  \param[in]     stream          CUDA stream.
  */
 void nvte_nvfp4_fused_scale_v2(const NVTETensor block_amax, const NVTETensor global_amax,
-                               NVTETensor per_block_scale, NVTETensor target_scale,
-                               NVTETensor target_amax, size_t tile_rows, size_t tile_cols,
-                               size_t rows_padded, size_t block_len, NVTEDType scale_dtype,
-                               cudaStream_t stream);
+                               NVTETensor target_scale, NVTETensor target_amax, size_t tile_rows,
+                               size_t tile_cols, size_t rows_padded, size_t block_len,
+                               NVTEDType scale_dtype, cudaStream_t stream);
 
 /*! \brief Compute global encode scale from global amax.
  *

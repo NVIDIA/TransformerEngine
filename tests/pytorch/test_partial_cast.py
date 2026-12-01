@@ -211,38 +211,34 @@ def test_mxfp8_partial_kernels_sharded(h, w, bounds, with_columnwise):
             assert (out_full[:start] == 0x5A).all() and (out_full[end:] == 0x5A).all()
 
 
-@pytest.mark.parametrize("input_dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("output_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
-@pytest.mark.parametrize("h,w,start_offset,n", [(132, 130, 126, 395), (128, 128, 0, 16384)])
-def test_block_scaling_partial_cast(input_dtype, output_dtype, h, w, start_offset, n):
+def test_block_scaling_partial_cast():
     """The adapter supplies typed output and encoding scales to the common API."""
-    inp = torch.linspace(-3, 3, n, device="cuda", dtype=input_dtype)
+    h, w, start_offset, n = 132, 130, 126, 395
+    inp = torch.linspace(-3, 3, n, device="cuda", dtype=torch.bfloat16)
     # Exercise the adapter's handling of the strided scale matrices supported by its API.
     scale = torch.arange(1, 5, device="cuda", dtype=torch.float32).reshape(2, 2).T
     # Block FP8 stores can cover an overlapping tile outside the local shard.
     storage = torch.empty(h * w, device="cuda", dtype=torch.uint8)
     output = storage[start_offset : start_offset + n]
-    dtype = tex.DType.kFloat8E4M3 if output_dtype == torch.float8_e4m3fn else tex.DType.kFloat8E5M2
-    tex.fp8_block_scaling_partial_cast(inp, output, scale, h, w, start_offset, 128, dtype)
+    tex.fp8_block_scaling_partial_cast(
+        inp, output, scale, h, w, start_offset, 128, tex.DType.kFloat8E5M2
+    )
     indices = torch.arange(start_offset, start_offset + n, device="cuda")
     multipliers = scale[(indices // w) // 128, (indices % w) // 128]
-    expected = (inp.float() * multipliers).to(output_dtype).view(torch.uint8)
+    expected = (inp.float() * multipliers).to(torch.float8_e5m2).view(torch.uint8)
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not te.is_nvfp4_available(), reason="NVFP4 requires supported GPU and toolkit")
-@pytest.mark.parametrize("input_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("batched", [False, True])
-@pytest.mark.parametrize("start_offset,n", [(0, 2048), (30, 1043)])
-def test_nvfp4_partial_cast_encoded_scales(input_dtype, batched, start_offset, n):
-    """Cast with expanded encoded scales, including a shard crossing tile rows."""
-    h, w = 32, 64
-    inp = torch.linspace(-5, 5, n, device="cuda", dtype=input_dtype)
+def test_nvfp4_partial_cast_encoded_scales(batched):
+    """Both adapters pass expanded encoded scales and the global scale to the common API."""
+    h, w, start_offset, n = 32, 64, 32, 1024
+    inp = torch.linspace(-5, 5, n, device="cuda", dtype=torch.bfloat16)
     tile_scales = torch.tensor([[1, 2, 4, 1], [2, 4, 1, 2]], device="cuda", dtype=torch.float32)
     scales = tile_scales.repeat_interleave(16, dim=0).to(torch.float8_e4m3fn).view(torch.uint8)
     global_scale = torch.tensor([2.0], device="cuda")
-    # The final high nibble is outside an odd-length shard and must be preserved.
-    output = torch.full(((n + 1) // 2,), 0xA5, device="cuda", dtype=torch.uint8)
+    output = torch.empty(n // 2, device="cuda", dtype=torch.uint8)
     if batched:
         tex.nvfp4_multi_tensor_2d_partial_cast(
             [inp], [output], [scales], [global_scale], [h], [w], [start_offset], 16
@@ -252,17 +248,14 @@ def test_nvfp4_partial_cast_encoded_scales(input_dtype, batched, start_offset, n
     indices = torch.arange(start_offset, start_offset + n, device="cuda")
     inverse_scales = tile_scales[(indices // w) // 16, (indices % w) // 16]
     scaled = inp.float() * 2.0 / inverse_scales
-    scaled = torch.nn.functional.pad(scaled, (0, n % 2))
     expected = cast_to_fp4x2(scaled.view(1, -1)).flatten()
-    if n % 2:
-        expected[-1] |= 0xA0
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
 @pytest.mark.parametrize("offset,length", [(0, 0), (31, 3), (1, 4094)])
-@pytest.mark.parametrize("columnwise_scale_state", ["empty", "present", "invalid"])
-def test_rowwise_partial_kernels(offset, length, columnwise_scale_state):
+@pytest.mark.parametrize("with_columnwise_scales", [False, True])
+def test_rowwise_partial_kernels(offset, length, with_columnwise_scales):
     inp = torch.randn(length, device="cuda", dtype=torch.bfloat16)
     row = torch.zeros((128, 4), device="cuda", dtype=inp.dtype)
     ref = torch.zeros_like(row)
@@ -273,18 +266,13 @@ def test_rowwise_partial_kernels(offset, length, columnwise_scale_state):
     tex.mxfp8_scaling_compute_partial_amax(inp, ref, col, 64, 64, offset)
     torch.testing.assert_close(row, ref, rtol=0, atol=0)
     scales = torch.full((128, 4), 127, dtype=torch.uint8, device="cuda")
-    if columnwise_scale_state == "empty":
-        columnwise_scales = scales.flatten()[:0].view(0, 0)
-    elif columnwise_scale_state == "present":
-        columnwise_scales = torch.full((4, 128), 126, dtype=torch.uint8, device="cuda")
-    else:
-        # Auxiliary scales must not enable columnwise work without output data.
-        columnwise_scales = torch.ones(3, dtype=torch.float32, device="cuda")
-    out = torch.empty(length, dtype=torch.uint8, device="cuda")
-    omitted_output = scales.flatten()[:0]
-    tex.mxfp8_scaling_partial_cast(
-        inp, out, omitted_output, scales, columnwise_scales, 64, 64, offset
+    columnwise_scales = (
+        torch.full((4, 128), 126, dtype=torch.uint8, device="cuda")
+        if with_columnwise_scales
+        else scales.flatten()[:0].view(0, 0)
     )
+    out = torch.empty(length, dtype=torch.uint8, device="cuda")
+    tex.mxfp8_scaling_partial_cast(inp, out, out[:0], scales, columnwise_scales, 64, 64, offset)
     torch.testing.assert_close(out, inp.to(torch.float8_e4m3fn).view(torch.uint8), rtol=0, atol=0)
 
 

@@ -748,7 +748,6 @@ void nvfp4_compute_global_scale(const Tensor global_amax, Tensor global_scale, D
  *
  * Input (block_amax): [tile_rows, tile_cols] float32
  * Input (global_amax): [1] float32
- * Output (per_block_scale): [tile_rows, tile_cols] float32 tile scales
  * Output (target_scale): [rows_padded, tile_cols] uint8 (E4M3 or UE5M3)
  * Output (target_amax): [1] float32 (copy of global_amax)
  *
@@ -760,7 +759,6 @@ template <typename ScaleType>
 __global__ void nvfp4_fused_scale_kernel(
     const float *__restrict__ block_amax,   // [tile_rows, tile_cols]
     const float *__restrict__ global_amax,  // [1]
-    float *__restrict__ per_block_scale,    // [tile_rows, tile_cols] - float32 tile scales
     ScaleType *__restrict__ target_scale,   // [rows_padded, tile_cols]
     float *__restrict__ target_amax,        // [1]
     const size_t tile_rows, const size_t tile_cols, const size_t rows_padded,
@@ -798,23 +796,16 @@ __global__ void nvfp4_fused_scale_kernel(
     // Read block amax and compute per-block decode scale
     float amax_val = block_amax[tile_row * tile_cols + out_col];
     scale_val = fminf(amax_val * global_scale_multiplier, flt_max);
-
-    // Write per-block scale (only once per tile, when out_row % block_len == 0)
-    if (out_row % block_len == 0) {
-      per_block_scale[tile_row * tile_cols + out_col] = scale_val;
-    }
   }
 
   target_scale[out_row * tile_cols + out_col] = static_cast<ScaleType>(scale_val);
 }
 
-void nvfp4_fused_scale(const Tensor block_amax, const Tensor global_amax, Tensor per_block_scale,
-                       Tensor target_scale, Tensor target_amax, size_t tile_rows, size_t tile_cols,
-                       size_t rows_padded, size_t block_len, DType scale_dtype,
-                       cudaStream_t stream) {
+void nvfp4_fused_scale(const Tensor block_amax, const Tensor global_amax, Tensor target_scale,
+                       Tensor target_amax, size_t tile_rows, size_t tile_cols, size_t rows_padded,
+                       size_t block_len, DType scale_dtype, cudaStream_t stream) {
   NVTE_CHECK(block_amax.dtype() == DType::kFloat32, "Block amax must be float32.");
   NVTE_CHECK(global_amax.dtype() == DType::kFloat32, "Global amax must be float32.");
-  NVTE_CHECK(per_block_scale.dtype() == DType::kFloat32, "Per-block scale must be float32.");
   NVTE_CHECK(target_scale.dtype() == DType::kByte || target_scale.dtype() == scale_dtype,
              "Target scale must be byte storage or have the selected NVFP4 scale dtype.");
   NVTE_CHECK(target_amax.dtype() == DType::kFloat32, "Target amax must be float32.");
@@ -832,7 +823,6 @@ void nvfp4_fused_scale(const Tensor block_amax, const Tensor global_amax, Tensor
       nvfp4_fused_scale_kernel<ScaleType>
       <<<grid, block, 0, stream>>>(reinterpret_cast<const float *>(block_amax.data.dptr),
                                    reinterpret_cast<const float *>(global_amax.data.dptr),
-                                   reinterpret_cast<float *>(per_block_scale.data.dptr),
                                    reinterpret_cast<ScaleType *>(target_scale.data.dptr),
                                    reinterpret_cast<float *>(target_amax.data.dptr), tile_rows,
                                    tile_cols, rows_padded, block_len);)
@@ -978,27 +968,25 @@ void nvte_nvfp4_compute_per_tensor_scale(const NVTETensor inpA, const bool use_r
 }
 
 void nvte_nvfp4_fused_scale(const NVTETensor block_amax, const NVTETensor global_amax,
-                            NVTETensor per_block_scale, NVTETensor target_scale,
-                            NVTETensor target_amax, size_t tile_rows, size_t tile_cols,
-                            size_t rows_padded, size_t block_len, cudaStream_t stream) {
+                            NVTETensor target_scale, NVTETensor target_amax, size_t tile_rows,
+                            size_t tile_cols, size_t rows_padded, size_t block_len,
+                            cudaStream_t stream) {
   NVTE_API_CALL(nvte_nvfp4_fused_scale);
-  nvte_nvfp4_fused_scale_v2(block_amax, global_amax, per_block_scale, target_scale, target_amax,
-                            tile_rows, tile_cols, rows_padded, block_len, kNVTEFloat8E4M3, stream);
+  nvte_nvfp4_fused_scale_v2(block_amax, global_amax, target_scale, target_amax, tile_rows,
+                            tile_cols, rows_padded, block_len, kNVTEFloat8E4M3, stream);
 }
 
 void nvte_nvfp4_fused_scale_v2(const NVTETensor block_amax, const NVTETensor global_amax,
-                               NVTETensor per_block_scale, NVTETensor target_scale,
-                               NVTETensor target_amax, size_t tile_rows, size_t tile_cols,
-                               size_t rows_padded, size_t block_len, NVTEDType scale_dtype,
-                               cudaStream_t stream) {
+                               NVTETensor target_scale, NVTETensor target_amax, size_t tile_rows,
+                               size_t tile_cols, size_t rows_padded, size_t block_len,
+                               NVTEDType scale_dtype, cudaStream_t stream) {
 #if FP4_TYPE_SUPPORTED
   NVTE_API_CALL(nvte_nvfp4_fused_scale_v2);
   using namespace transformer_engine;
   nvfp4_recipe::nvfp4_fused_scale(
       *convertNVTETensorCheck(block_amax), *convertNVTETensorCheck(global_amax),
-      *convertNVTETensorCheck(per_block_scale), *convertNVTETensorCheck(target_scale),
-      *convertNVTETensorCheck(target_amax), tile_rows, tile_cols, rows_padded, block_len,
-      static_cast<DType>(scale_dtype), stream);
+      *convertNVTETensorCheck(target_scale), *convertNVTETensorCheck(target_amax), tile_rows,
+      tile_cols, rows_padded, block_len, static_cast<DType>(scale_dtype), stream);
 #else
   NVTE_ERROR("FP4 support requires CUDA 12.8+, but compile-time CUDA version is ", CUDA_VERSION);
 #endif  // FP4_TYPE_SUPPORTED
