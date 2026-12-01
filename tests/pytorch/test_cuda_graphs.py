@@ -2482,6 +2482,58 @@ def test_slot_memory_staging_preserves_nonleading_input_aliases() -> None:
         reset_graphs(graphed)
 
 
+@pytest.mark.parametrize("shared_as", ("arg", "kwarg"))
+def test_slot_memory_staging_excludes_inputs_of_other_callables(shared_as) -> None:
+    """A later forward must not overwrite a leading input that an earlier backward reads."""
+
+    class Module(torch.nn.Module):
+        def forward(self, left, right):
+            return left.square() + right.square()
+
+    def sample():
+        return torch.ones(4096, device="cuda", requires_grad=True)
+
+    module = Module().cuda()
+    shared = sample()
+    left_samples = [shared, sample()]
+    right_samples = [sample(), shared]
+    if shared_as == "arg":
+        samples = list(zip(left_samples, right_samples))
+        sample_kwargs = None
+    else:
+        samples = [(left,) for left in left_samples]
+        sample_kwargs = [{"right": right} for right in right_samples]
+    graphed = make_graphed_callables(
+        (module,),
+        samples,
+        sample_kwargs=sample_kwargs,
+        num_warmup_iters=2,
+        _order=[1, 1, -1, -1],
+        _num_layers_per_chunk=[1],
+        _reuse_graph_input_output_buffers=True,
+        _graph_memory_slots=(_slot(0, 0, 0, warmup=0), _slot(1, 1, 1, warmup=0)),
+    )
+
+    try:
+        lefts = [
+            torch.full((4096,), value, device="cuda", requires_grad=True) for value in (2.0, 3.0)
+        ]
+        rights = [
+            torch.full((4096,), value, device="cuda", requires_grad=True) for value in (5.0, 7.0)
+        ]
+        if shared_as == "arg":
+            outputs = [graphed[idx](lefts[idx], rights[idx]) for idx in range(2)]
+        else:
+            outputs = [graphed[idx](lefts[idx], right=rights[idx]) for idx in range(2)]
+        for output in outputs:
+            output.sum().backward()
+        for left, right in zip(lefts, rights):
+            torch.testing.assert_close(left.grad, 2.0 * left.detach())
+            torch.testing.assert_close(right.grad, 2.0 * right.detach())
+    finally:
+        reset_graphs(graphed)
+
+
 @pytest.mark.parametrize("state_kind", ("parameter", "buffer"))
 def test_slot_memory_rejects_user_inputs_aliased_to_module_state(state_kind) -> None:
     """Runtime input staging must not overwrite parameters or buffers."""

@@ -1706,10 +1706,28 @@ def _make_graphed_callables(
             if group_idx is None:
                 group_idx = len(staging_groups)
                 staging_group_by_key[staging_key] = group_idx
-                staging_groups.append({"members": [], "candidates": {}})
+                staging_groups.append({"members": [], "candidates": {}, "template": old_input})
             group = staging_groups[group_idx]
             group["members"].append(func_idx)
             group["candidates"].setdefault(_tensor_storage_ptr(old_input), old_input)
+
+        # Saves that alias the leading input read its staging storage in backward. Replay
+        # copies every other user input into its static surface, so a storage that another
+        # graph input receives as a non-leading input can be overwritten before that backward.
+        # Members of one group share a saved arena, so their lifetimes never overlap; this
+        # keeps a member whose other inputs alias its leading input on that storage.
+        nonleading_input_users = {}
+        for func_idx, user_inputs in enumerate(flatten_sample_args):
+            for user_input in user_inputs[1:]:
+                for storage_id in _tensor_storage_ptrs(user_input):
+                    nonleading_input_users.setdefault(storage_id, set()).add(func_idx)
+        for group in staging_groups:
+            members = set(group["members"])
+            group["candidates"] = {
+                storage_id: tensor
+                for storage_id, tensor in group["candidates"].items()
+                if nonleading_input_users.get(storage_id, set()) <= members
+            }
 
         # MCore's sample-input plan and the union liveness coloring are each safe in
         # isolation, but reusing an arbitrary representative can transitively merge two
@@ -1762,7 +1780,7 @@ def _make_graphed_callables(
                         "CUDA graph slot staging cannot preserve a leading-input storage alias "
                         f"for group {group_idx}."
                     )
-                source = next(iter(group["candidates"].values()))
+                source = group["template"]
                 signature = _saved_tensor_signature(source)
                 storage_numel = signature[-1] // source.element_size()
                 with torch.cuda.use_mem_pool(slot_allocator_pool):
@@ -3425,9 +3443,10 @@ def make_graphed_callables(
         offloaded; these copies stay in the graph pool until the end of that forward graph.
         The caller owns the offload policy. Reconstructed saved views retain their aliases.
         Requires the first positional sample argument of every graph input to be a plain CUDA
-        tensor. Plain
-        CUDA user inputs are snapshotted into the slot arenas whenever forward saves them for
-        backward, so shape-identical graph inputs can safely share staging surfaces. Public CUDA
+        tensor. Shape-identical graph inputs can share staging surfaces for their leading
+        inputs. Forward saves of other plain CUDA user inputs are snapshotted into the slot
+        arenas; saves of the leading input read its staging surface, which no graph input
+        with another saved arena receives as a non-leading input. Public CUDA
         outputs must be plain strided tensors. Output views that share storage retain their relative
         byte offsets in the slot arena, while views of module parameters or buffers remain external
         to the graph pool. Mutually exclusive variants must appear in ``_order`` as complete PP/VPP
