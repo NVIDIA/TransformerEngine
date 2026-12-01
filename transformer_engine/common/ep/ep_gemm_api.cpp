@@ -532,8 +532,8 @@ size_t nvte_ep_overlap_prepare(size_t hidden_dim, size_t ffn_dim, size_t num_loc
     const size_t n_chunk = plain ? 0 : combine_chunk(hidden_dim);
     const size_t wgrad = wg ? wgrad_workspace_bytes(ctx, rows, 2 * ffn_dim, hidden_dim, ne, mx) : 0;
     consider(ep::EpCombineGemmConfig{rows, 2 * ffn_dim, hidden_dim, ne,
-                                     wg ? ctx.all_clusters : ctx.num_clusters, n_chunk,
-                                     !plain, true, mx, ctx.alignment()},
+                                     wg ? ctx.all_clusters : ctx.num_clusters, n_chunk, !plain,
+                                     true, mx, ctx.alignment()},
              true, wgrad);
   }
   return need;
@@ -959,16 +959,9 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   // With the weight gradient the GEMM runs alone on every SM, and the weight gradient beside the
   // dispatch backward.
   ep::WorkspaceLayout layout;
-  const ep::EpCombineGemmConfig config{rows,
-                                       k,
-                                       hidden,
-                                       num_experts,
-                                       wgrad ? ctx.all_clusters : ctx.num_clusters,
-                                       n_chunk,
-                                       !plain,
-                                       true,
-                                       scaling_mode,
-                                       ctx.alignment()};
+  const ep::EpCombineGemmConfig config{
+      rows,    k,      hidden, num_experts,  wgrad ? ctx.all_clusters : ctx.num_clusters,
+      n_chunk, !plain, true,   scaling_mode, ctx.alignment()};
   const tvm::ffi::Function gemm = get_gemm(config, &layout);
   GemmScratch scratch = claim_scratch(ws_base, ws_bytes, layout.total_bytes, num_experts, rows,
                                       true, wgrad ? wgrad->layout.total_bytes : 0);
