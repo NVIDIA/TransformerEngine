@@ -176,7 +176,10 @@ else
   NVTE_EP_HIDDEN_DIM=1536 run_pass "overlap_h1536" 0 0 0 1 0 1
   # Expert alignments below 256 (MXFP8 cases skip at 64): an expert's last GEMM tile holds fewer
   # rows. With 288 tokens per rank each expert also fills a whole tile; only the fused op tests run.
-  for align in 128 64; do
+  # TODO(phuonguyen): FusedMoE takes only alignment 256 until the cuDNN FE grouped GEMMs have
+  # tail-tile kernels; loop over 128 and 64 again then.
+  echo "SKIPPING the overlap passes at expert alignment 128 and 64: FusedMoE takes only 256."
+  for align in; do
     NVTE_EP_OVERLAP_ALIGNMENT=${align} run_pass "overlap_a${align}" 0 0 0 1 0 1
     NVTE_EP_OVERLAP_ALIGNMENT=${align} run_pass "overlap_a${align}_eager" 0 1 0 1 0 1
     NVTE_EP_OVERLAP_ALIGNMENT=${align} NVTE_EP_TOKENS_PER_RANK=288 \
