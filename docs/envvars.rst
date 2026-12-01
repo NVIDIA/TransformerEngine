@@ -214,9 +214,9 @@ Attention Backend Selection
 
    The package must be installed separately; its shape and peer-access
    requirements still apply. The first supported call allocates arenas sized
-   to its local ``B*S`` per CP group, with widths ``3F`` for packed QKV and ``F``
-   for the output projection. Later calls requiring more capacity or a
-   different hidden width fall back collectively. CUDA graph capture is rejected.
+   to its local ``B*S`` per CP group, with widths ``(Hq + 2*Hkv)*D`` for packed
+   QKV and ``Hq*D`` for the output projection. Later calls requiring more capacity
+   or a different hidden width fall back collectively. CUDA graph capture is rejected.
    Missing dependencies and kernel failures are reported rather than hidden by
    fallback. No parameters are replaced, and the state-dict keys are unchanged.
 
@@ -262,8 +262,8 @@ backend-selection overview.
    :Default: ``0``
    :Description: Experimental fixed-contract optimization for ``NVTE_MHA_MEGAUP``.
                  Set consistently across CP ranks. The first supported forward retains
-                 both TE rank checks and nested MegaUP validation. Later forwards skip
-                 both TE checks; nested validation is also skipped after a validated
+                 rank agreement and nested MegaUP validation. Later forwards skip
+                 rank agreement. Nested validation is also skipped after a validated
                  complete forward/backward. Forward-only or frozen-prefix execution may
                  keep nested validation enabled.
 

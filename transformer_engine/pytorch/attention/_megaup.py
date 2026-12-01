@@ -2,11 +2,7 @@
 #
 # See LICENSE for license information.
 
-"""Opt-in PyTorch composition of the external MegaUP projection kernels.
-
-This prototype deliberately keeps kernels in the optional external package. It
-does not introduce a TE kernel backend or change parameter-gradient reduction.
-"""
+"""Opt-in PyTorch composition of MegaUP projections with TE context-parallel attention."""
 
 import os
 
@@ -14,7 +10,7 @@ import torch
 import torch.distributed as dist
 
 from transformer_engine.pytorch.distributed_weight import is_distributed_weight
-from transformer_engine.pytorch.module import TELayernormLinearMegaUp
+from transformer_engine.pytorch.module import TELayernormLinearMegaUp, TELinearMegaUp
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 from transformer_engine.pytorch.quantized_tensor import QuantizedTensorStorage
 from transformer_engine.pytorch.cpu_offload import is_cpu_offload_enabled
@@ -27,8 +23,7 @@ from .dot_product_attention.context_parallel import (
 )
 
 
-# Packed QKV communicates 3F channels; the output projection communicates F.
-# Remember both fixed-capacity arenas so incompatible calls can fall back.
+# Keep both fixed-width arenas per group so incompatible shapes can fall back.
 _RUNTIMES = {}
 
 
@@ -145,12 +140,28 @@ class _CPProjection:
         if not self.peer and x.shape[0] % self.runtime.up:
             raise ValueError("CP projection input rows must be divisible by CP size")
 
-    def forward(self, weight, x):
-        from mega_up import (
-            peer_write_gemm_thd,
-            prepare_peer_write_gemm_thd,
-            prepare_headshard_pull_gemm_thd,
+    def _pull(self, weight, x):
+        from mega_up import prepare_headshard_pull_gemm_thd
+
+        n, k = weight.shape
+        d, p = self.head_dim, self.runtime.up
+        # Each prepared Pull owns its output and materialized input for this graph.
+        pull = prepare_headshard_pull_gemm_thd(
+            weight.detach(),
+            self.runtime,
+            tokens=x.shape[0] // p,
+            heads=k // d,
+            head_dim=d,
+            workspace_epochs=1,
+            validate_group=self.validate_group,
         )
+        y = pull(
+            x.detach().contiguous().view(-1, k // (p * d), d), validate_group=self.validate_group
+        )
+        return y.reshape(-1, n), pull.materialized_input
+
+    def forward(self, weight, x):
+        from mega_up import peer_write_gemm_thd, prepare_peer_write_gemm_thd
 
         n, k = weight.shape
         d, p = self.head_dim, self.runtime.up
@@ -204,22 +215,11 @@ class _CPProjection:
                 y = entry[2](source, validate_group=False)
             return y.reshape(-1, n // p).detach(), x, weight
         weight = weight.contiguous()
-        pull = prepare_headshard_pull_gemm_thd(
-            weight.detach(),
-            self.runtime,
-            tokens=x.shape[0] // p,
-            heads=k // d,
-            head_dim=d,
-            workspace_epochs=1,
-            validate_group=self.validate_group,
-        )
-        y = pull(
-            x.detach().contiguous().view(-1, k // (p * d), d), validate_group=self.validate_group
-        )
-        return y.reshape(-1, n).detach(), pull.materialized_input, weight
+        y, materialized_input = self._pull(weight, x)
+        return y.detach(), materialized_input, weight
 
     def dgrad(self, weight, dy, need_dx):
-        from mega_up import peer_write_gemm_thd, prepare_headshard_pull_gemm_thd
+        from mega_up import peer_write_gemm_thd
 
         n, k = weight.shape
         d, p = self.head_dim, self.runtime.up
@@ -231,22 +231,10 @@ class _CPProjection:
             return None, recv.movedim(0, 1).reshape(-1, n)
         wt = weight.detach().t().contiguous()
         if self.peer:
-            pull = prepare_headshard_pull_gemm_thd(
-                wt,
-                self.runtime,
-                tokens=dy.shape[0] // p,
-                heads=n // d,
-                head_dim=d,
-                workspace_epochs=1,
-                validate_group=self.validate_group,
-            )
-            dx = pull(
-                dy.detach().contiguous().view(-1, n // (p * d), d),
-                validate_group=self.validate_group,
-            )
+            dx, materialized_dy = self._pull(wt, dy)
             if self.validate_group and self.validation_state is not None:
                 self.validation_state["ready"] = True
-            return dx.reshape(-1, k), pull.materialized_input
+            return dx, materialized_dy
         dx = peer_write_gemm_thd(
             dy.detach().contiguous().view(-1, n // d, d),
             wt,
@@ -430,7 +418,7 @@ def prepare_megaup(
     cp = dist.get_world_size(group)
     heads, head_dim = mha.num_attention_heads, mha.hidden_size_per_attention_head
     # Model width, query attention width and packed KV-group width can differ.
-    hidden, groups = mha.proj.out_features, mha.num_gqa_groups
+    hidden, groups = getattr(mha.proj, "out_features", None), mha.num_gqa_groups
     width = heads * head_dim
     qkv_width = (heads + 2 * groups) * head_dim
     thd = mha.qkv_format == "thd"
@@ -459,14 +447,14 @@ def prepare_megaup(
         )
     weight = getattr(qkv, "weight", None)
     out_weight = getattr(mha.proj, "weight", None)
+    qkv_type = TELayernormLinearMegaUp if mha.input_layernorm else TELinearMegaUp
     valid = (
         eligible_call
         and metadata_valid
         and mha.attention_type == "self"
-        and (
-            not mha.input_layernorm
-            or (isinstance(qkv, TELayernormLinearMegaUp) and qkv._megaup_norm_supported(x))
-        )
+        and isinstance(qkv, qkv_type)
+        and isinstance(mha.proj, TELinearMegaUp)
+        and (not mha.input_layernorm or qkv._megaup_norm_supported(x))
         and mha.tp_size == 1
         and not mha.sequence_parallel
         # Interleaved GQA stores each group's queries, K and V contiguously,
@@ -481,14 +469,6 @@ def prepare_megaup(
         and not mha.core_attention.return_max_logit
         and mha.qkv_format in ("bshd", "sbhd", "thd")
         and attn_mask_type in (("padding_causal", "padding") if thd else ("causal", "no_mask"))
-        and not FP8GlobalStateManager.is_fp8_enabled()
-        and not FP8GlobalStateManager.is_fp8_calibration()
-        and not TEDebugState.debug_enabled
-        and not is_cpu_offload_enabled()
-        and not getattr(qkv, "use_bias", True)
-        and not mha.proj.use_bias
-        and not getattr(qkv, "fuse_wgrad_accumulation", True)
-        and not mha.proj.fuse_wgrad_accumulation
         and _linear_supported(qkv)
         and _linear_supported(mha.proj)
         and not isinstance(x, QuantizedTensorStorage)
@@ -499,19 +479,17 @@ def prepare_megaup(
         and cp in (2, 4, 8)
         and heads % cp == 0
         and groups % cp == 0
+        and head_dim > 0
+        and hidden % head_dim == 0
         and hidden % 256 == 0
         and width % 256 == 0
         and qkv_width % 256 == 0
         and (width // cp) % 128 == 0
         and (qkv_width // cp) % 128 == 0
         and torch.cuda.get_device_capability(x.device)[0] == 10
-        and isinstance(weight, torch.Tensor)
-        and not isinstance(weight, QuantizedTensorStorage)
         and weight.dtype == torch.bfloat16
         and tuple(weight.shape) == (qkv_width, hidden)
         and weight.device == x.device
-        and isinstance(out_weight, torch.Tensor)
-        and not isinstance(out_weight, QuantizedTensorStorage)
         and out_weight.dtype == torch.bfloat16
         and tuple(out_weight.shape) == (hidden, width)
         and out_weight.device == x.device
@@ -569,15 +547,18 @@ def prepare_megaup(
         if not all(record == (signature, trusted) for record in records) or not valid:
             return None
         validate_group = True
-        import_error = None
-        try:
-            from mega_up import initialize_runtime
-        except ImportError as error:
-            import_error = str(error)
-        dist.all_gather_object(records, import_error, group=group)
-        if any(error is not None for error in records):
-            raise ImportError(f"NVTE_MHA_MEGAUP requires the optional mega_up package: {records}")
         if runtimes is None:
+            # The signature already established whether every rank has its arenas.
+            import_error = None
+            try:
+                from mega_up import initialize_runtime
+            except ImportError as error:
+                import_error = str(error)
+            dist.all_gather_object(records, import_error, group=group)
+            if any(error is not None for error in records):
+                raise ImportError(
+                    f"NVTE_MHA_MEGAUP requires the optional mega_up package: {records}"
+                )
             runtimes = tuple(
                 initialize_runtime(
                     group, hidden=channels, max_rows=batch * sequence, device=x.device

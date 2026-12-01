@@ -1074,7 +1074,7 @@ def _check_megaup_trusted_state(candidate, reference, x, dy, rope, metadata, com
                 raise AssertionError("Initialized trusted contract accepted a changed input")
             assert gathers.call_count == 0
 
-    step(cu, (16, 14, 1))
+    step(cu, (15, 14, 1))
     step(cu, (0, 0, 0))
     cu = cu.clone()
     step(cu, (0, 0, 1))  # Equivalent new identity rereads without changing the contract.
@@ -1083,13 +1083,13 @@ def _check_megaup_trusted_state(candidate, reference, x, dy, rope, metadata, com
     cu[1] += 2 * cp
     reject(cu)
     reset()
-    step(cu, (16, 14, 0))  # Rejected call already refreshed the metadata cache.
+    step(cu, (15, 14, 0))  # Rejected call already refreshed the metadata cache.
     step(cu, (0, 0, 0))
     one_rank_copy = cu.clone() if rank == 0 else cu
     step(one_rank_copy, (0, 0, int(rank == 0)))
     reject(one_rank_copy, max_length=maximum + 2 * cp)
     reset()
-    step(one_rank_copy, (16, 14, 0), max_length=maximum + 2 * cp)
+    step(one_rank_copy, (15, 14, 0), max_length=maximum + 2 * cp)
     # Deliberate rank-local errors are tested without sending other ranks into payloads.
     dist.barrier(group=group)
     if rank == 0:
@@ -1128,7 +1128,7 @@ def _check_megaup_trusted_state(candidate, reference, x, dy, rope, metadata, com
     short = torch.tensor([0, 32 * cp, 64 * cp], device="cuda", dtype=torch.int32)
     reject(short, rows=64)
     reset()
-    step(short, (16, 14, 0), rows=64)
+    step(short, (15, 14, 0), rows=64)
 
     # Same-contract retained forwards share readiness, but a graph from a reset
     # state cannot certify a new state. Only this test deliberately resets while
@@ -1154,26 +1154,58 @@ def _check_megaup_trusted_state(candidate, reference, x, dy, rope, metadata, com
     yc.backward(dy)
     assert state_c["ready"]
     print(
-        f"Trusted state passed: rank={rank}, CP={cp}; cold16/14, warm0/0/0, fresh0/0/1"
+        f"Trusted state passed: rank={rank}, CP={cp}; renewed15/14, warm0/0/0, fresh0/0/1"
         " (gathers/library/metadata reads)",
         flush=True,
     )
 
 
+def _check_megaup_planning(mha, arguments, x, ranks, group):
+    from unittest.mock import patch
+
+    from transformer_engine.pytorch import Linear, MultiheadAttention
+    from transformer_engine.pytorch.attention._megaup import prepare_megaup
+
+    plan_args = dict(eligible_call=True, rotary_pos_emb=None, attn_mask_type="causal")
+    # The GEMM tile widths fit CP2, but the model width cannot be viewed as D96 heads.
+    rectangular = MultiheadAttention(
+        **{
+            **arguments,
+            "num_attention_heads": 16,
+            "num_gqa_groups": 16,
+            "kv_channels": 96,
+            "input_layernorm": False,
+            "return_layernorm_output": False,
+        }
+    ).cuda()
+    rectangular.set_context_parallel_group(group, ranks, mha.core_attention.cp_stream, "a2a")
+    assert prepare_megaup(rectangular, x, **plan_args) is None
+
+    # One native replacement must keep all ranks on the ordinary MHA path.
+    proj = mha.proj
+    if dist.get_rank(group) == 0:
+        proj = Linear(proj.in_features, proj.out_features, bias=False, params_dtype=x.dtype).cuda()
+    with patch.object(mha, "proj", proj), torch.no_grad():
+        with patch.dict(os.environ, NVTE_MHA_MEGAUP="0"):
+            expected = mha(x)
+        with patch.dict(os.environ, NVTE_MHA_MEGAUP="1"):
+            torch.testing.assert_close(mha(x), expected, atol=0, rtol=0)
+
+    with patch.dict(os.environ, NVTE_MHA_MEGAUP_TRUSTED="0"):
+        assert prepare_megaup(mha, x, **plan_args) is not None
+        with patch.object(dist, "all_gather_object", wraps=dist.all_gather_object) as gathers:
+            assert prepare_megaup(mha, x, **plan_args) is not None
+            assert gathers.call_count == 1  # Only the rank signature on a warm safe call.
+
+
 def run_mha_with_megaup(gqa_only=False, norm_only=False):
-    """Check packed rectangular MHA against native CP, including retained graphs."""
+    """Check packed rectangular MHA against native CP, including outstanding forward graphs."""
     from datetime import timedelta
     from inspect import signature
     from itertools import accumulate
     from unittest.mock import patch
 
-    import mega_up.ops as ops
-    from mega_up.ops import (
-        PreparedHeadShardPullGemm,
-        PreparedHeadShardPullGemmTHD,
-        PreparedPeerWriteGemm,
-        PreparedPeerWriteGemmTHD,
-    )
+    from mega_up.ops import PreparedHeadShardPullGemmTHD, PreparedPeerWriteGemmTHD
 
     from transformer_engine.pytorch import MultiheadAttention
     from transformer_engine.pytorch.attention import RotaryPositionEmbedding
@@ -1253,20 +1285,8 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
 
     peer_calls = 0
     pull_calls = 0
-    original_peer = PreparedPeerWriteGemm.__call__
-    original_pull = PreparedHeadShardPullGemm.__call__
     original_peer_thd = PreparedPeerWriteGemmTHD.__call__
     original_pull_thd = PreparedHeadShardPullGemmTHD.__call__
-
-    def peer(*args, **kwargs):
-        nonlocal peer_calls
-        peer_calls += 1
-        return original_peer(*args, **kwargs)
-
-    def pull(prepared, *args, **kwargs):
-        nonlocal pull_calls
-        pull_calls += 1
-        return original_pull(prepared, *args, **kwargs)
 
     def peer_thd(*args, **kwargs):
         nonlocal peer_calls
@@ -1296,13 +1316,9 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
             failure = str(error)
         uniform(not failure, f"{name}: {failure or 'failed on another rank'}")
 
-    with patch.object(PreparedPeerWriteGemm, "__call__", peer), patch.object(
-        PreparedHeadShardPullGemm, "__call__", pull
-    ), patch.object(PreparedPeerWriteGemmTHD, "__call__", peer_thd), patch.object(
+    with patch.object(PreparedPeerWriteGemmTHD, "__call__", peer_thd), patch.object(
         PreparedHeadShardPullGemmTHD, "__call__", pull_thd
-    ), patch.object(
-        cp_function, "forward", cp_forward
-    ), patch.object(
+    ), patch.object(cp_function, "forward", cp_forward), patch.object(
         cp_function, "backward", cp_backward
     ):
         for ranks, batch, sequence, qkv_format, use_rope, width, heads, groups in cases:
@@ -1406,6 +1422,14 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
                         else (sequence, batch, width)
                     )
                 )
+                if world_size == 2 and qkv_format == "sbhd" and not gqa_only:
+                    _check_megaup_planning(
+                        candidate,
+                        arguments,
+                        torch.randn(shape, device="cuda", dtype=torch.bfloat16),
+                        ranks,
+                        group,
+                    )
                 if groups != heads and not norm_only:
                     from transformer_engine.pytorch.attention._megaup import prepare_megaup
 
@@ -1563,17 +1587,6 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
                         candidate.zero_grad(set_to_none=True)
                         compare(yc, yr, "output")
                         yr.backward(dy)
-                        if graph_index == 0:
-                            yc.backward(dy, retain_graph=True)
-                            compare(xc.grad, xr.grad, "retained dInput")
-                            for name, parameter in candidate.named_parameters():
-                                compare(
-                                    parameter.grad,
-                                    ref_parameters[name].grad,
-                                    f"retained {name}",
-                                )
-                            candidate.zero_grad(set_to_none=True)
-                            xc.grad = None
                         yc.backward(dy)
                         compare(xc.grad, xr.grad, "dInput")
                         for name, parameter in candidate.named_parameters():
@@ -1588,8 +1601,8 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
                                 ):
                                     total.add_(value)
                         del actual, expected
-                    assert (peer_calls - before[0], pull_calls - before[1]) == (5, 5)
-                    assert tuple(x - y for x, y in zip(cp_calls, cp_before)) == (2, 3)
+                    assert (peer_calls - before[0], pull_calls - before[1]) == (4, 4)
+                    assert tuple(x - y for x, y in zip(cp_calls, cp_before)) == (2, 2)
                     # Metadata checks use initialized weights: unnormalized SGD can
                     # amplify cancellation-sensitive GEMM accumulation differences.
                     # Saved FP32 contributions below restore the main SGD gradients.
@@ -1820,16 +1833,14 @@ def run_megaup_projections():
                 saved = weakref.ref(y.grad_fn.saved_tensors[0]) if not peer and need_dw else None
                 y.add_(0.125)
                 compare(y, expected_y + 0.125)
-                for repeat in (True, False):
-                    y.backward(all_dy[rank], retain_graph=repeat)
-                    if need_dx:
-                        compare(x.grad, expected_dx)
-                    if need_dw:
-                        compare(linear.weight.grad, expected_dw)
-                    if saved is not None:
-                        assert (saved() is not None) == repeat
-                    x.grad = linear.weight.grad = None
-                expected_calls = (1, 2 if need_dx else 0) if peer else (2 if need_dx else 0, 1)
+                y.backward(all_dy[rank])
+                if need_dx:
+                    compare(x.grad, expected_dx)
+                if need_dw:
+                    compare(linear.weight.grad, expected_dw)
+                if saved is not None:
+                    assert saved() is None
+                expected_calls = (1, int(need_dx)) if peer else (int(need_dx), 1)
                 assert (peers.call_count, pulls.call_count) == expected_calls
 
         if peer and not interleave:
@@ -1854,13 +1865,9 @@ def run_megaup_projections():
                 first_x, first_y = cached_forward()
                 second_x, second_y = cached_forward()
                 assert bindings.call_count == 1 and first_y.data_ptr() != second_y.data_ptr()
-                for source, result, retained in (
-                    (second_x, second_y, True),
-                    (second_x, second_y, False),
-                    (first_x, first_y, False),
-                ):
+                for source, result in ((second_x, second_y), (first_x, first_y)):
                     source.grad = linear.weight.grad = None
-                    result.backward(all_dy[rank], retain_graph=retained)
+                    result.backward(all_dy[rank])
                     compare(source.grad, full_dy @ linear.weight.detach())
                     compare(linear.weight.grad, full_dy.t() @ all_x[rank])
                 with torch.no_grad():

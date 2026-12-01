@@ -1343,7 +1343,7 @@ class MultiheadAttention(torch.nn.Module):
             context_layer,
             is_first_microbatch=is_first_microbatch,
             fp8_grad=proj_fp8_grad,
-            _cp_projection=cp_plan.pull if cp_plan is not None else None,
+            **({"_cp_projection": cp_plan.pull} if cp_plan is not None else {}),
         )
 
         if self.return_bias:
