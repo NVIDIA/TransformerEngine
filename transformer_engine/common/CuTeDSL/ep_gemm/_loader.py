@@ -2,18 +2,15 @@
 #
 # See LICENSE for license information.
 
-"""Loading of the EP grouped GEMMs: kernel tree, fake operands and TVM-FFI registration.
+"""Loading of the EP grouped GEMMs from the cuDNN frontend package, with TVM-FFI registration.
 
-The kernels are loaded from ``NVTE_MOE_OVERLAP`` (a ``gemm/`` tree with ``blackwell/``,
-``rubin/`` and ``utils/``), compiled once per configuration and registered under a name chosen by
-C++.
+The kernels ship in the installed nvidia-cudnn-frontend package (``cudnn.gemm.cutedsl.grouped``),
+compiled once per configuration and registered under a name chosen by C++.
 """
 
 import functools
 import importlib
 import logging
-import os
-import sys
 from dataclasses import dataclass
 from typing import Optional
 
@@ -23,9 +20,6 @@ from ..utils import device_compute_capability, tvm_ffi_function
 
 logger = logging.getLogger(__name__)
 
-# Points at an external CuTeDSL kernel tree the GEMMs are imported from.
-# TODO(phuonguyen): drop this kernel-root path once the kernels are upstreamed into cuDNN.
-GEMM_PATH_ENV = "NVTE_MOE_OVERLAP"
 MMA_TILER_MN = (256, 256)
 CLUSTER_MN = (2, 1)
 # Rows per M tile. A smaller expert alignment ends an expert in a tail tile.
@@ -33,47 +27,62 @@ ROWS_PER_TILE = MMA_TILER_MN[0] // 2 * CLUSTER_MN[0]
 # Values per MXFP8 E8M0 scale.
 SF_VEC_SIZE = 32
 
+# cuDNN frontend package holding the EP grouped GEMM kernels.
+# TODO(phuonguyen): gate on a cuDNN FE minimum version once the kernels ship versioned.
+_PKG = "cudnn.gemm.cutedsl.grouped"
+
+# Dotted path within _PKG for each module name the kernels load.
+_MODULE_PATHS = {
+    "moe_utils": "moe_utils",
+    "moe_kernel_helpers": "moe_kernel_helpers",
+    "moe_streaming_output_chunk_tile_scheduler": "moe_streaming_output_chunk_tile_scheduler",
+    # MXFP8 kernels (the BF16 path does not load these).
+    "moe_blockscaled_grouped_gemm_quant_sm100": "quant.grouped_gemm_quant",
+    "moe_blockscaled_grouped_gemm_quant_rubin": "quant.moe_blockscaled_grouped_gemm_quant_rubin",
+    "moe_blockscaled_grouped_gemm_glu_rubin": "glu.moe_blockscaled_grouped_gemm_glu_rubin",
+    "moe_blockscaled_grouped_gemm_glu_bias": "glu.moe_blockscaled_grouped_gemm_glu_bias",
+    "moe_blockscaled_grouped_gemm_dglu_dbias": "dglu.moe_blockscaled_grouped_gemm_dglu_dbias",
+    "moe_blockscaled_grouped_gemm_dglu_rubin": "dglu.moe_blockscaled_grouped_gemm_dglu_rubin",
+    "moe_blockscaled_grouped_gemm_wgrad": "wgrad.moe_blockscaled_grouped_gemm_wgrad",
+    "moe_blockscaled_grouped_gemm_wgrad_rubin": "wgrad.moe_blockscaled_grouped_gemm_wgrad_rubin",
+    "moe_grouped_gemm_wgrad": "wgrad.moe_grouped_gemm_wgrad",
+}
+
 
 @dataclass(frozen=True)
 class GemmArch:
-    """The kernels of one architecture: their subdirectories of the GEMM path, searched in order,
-    and the BF16 kernels as ``module.Class``."""
+    """BF16 grouped GEMM kernels of one architecture as ``module.Class`` paths under ``_PKG``."""
 
-    subdirs: tuple
     dispatch_fwd: str  # FC1 + SwiGLU
     dispatch_bwd: str  # FC2 data gradient + SwiGLU backward
     combine: str  # FC2, FC1 data gradient
-    mxfp8_tail_tiles: bool  # MXFP8 kernels for experts padded to fewer rows than a tile
-    mxfp8_modules: tuple  # modules of the MXFP8 kernels
+    # MXFP8 kernel module names, loaded on demand by the MXFP8 paths.
+    mxfp8_modules: tuple
 
 
 _SM100 = GemmArch(
-    subdirs=("blackwell",),
-    dispatch_fwd="moe_grouped_gemm_glu_sm100.MoEGroupedGemmGluBiasBf16Kernel",
-    dispatch_bwd="moe_grouped_gemm_dglu_dbias.MoEGroupedGemmDgluDbiasBf16Kernel",
-    combine="moe_grouped_gemm_sm100.MoEGroupedGemmBf16Kernel",
-    mxfp8_tail_tiles=True,
+    dispatch_fwd="glu.moe_grouped_gemm_glu_bias.MoEGroupedGemmGluBiasBf16Kernel",
+    dispatch_bwd="dglu.moe_grouped_gemm_dglu_dbias.MoEGroupedGemmDgluDbiasBf16Kernel",
+    combine="unfused.moe_grouped_gemm.MoEGroupedGemmBf16Kernel",
     mxfp8_modules=(
         "moe_blockscaled_grouped_gemm_quant_sm100",
+        "moe_blockscaled_grouped_gemm_glu_bias",
         "moe_blockscaled_grouped_gemm_dglu_dbias",
         "moe_blockscaled_grouped_gemm_wgrad",
-        "moe_blockscaled_grouped_gemm_wgrad_dense",
-        "moe_blockscaled_grouped_gemm_wgrad_reuse",
     ),
 )
-# The SM 10.7 kernels build on the SM 10.0 ones.
+# SM 10.7 (Rubin) has no BF16 kernels in cuDNN FE yet, so the BF16 roles reuse the SM 10.0 ones.
+# TODO(phuonguyen): point these at real Rubin BF16 kernels when cuDNN FE adds them; validate on
+# Rubin hardware.
 _SM107 = GemmArch(
-    subdirs=("rubin", "blackwell"),
-    dispatch_fwd="moe_grouped_gemm_glu_sm107.MoEGroupedGemmGluBiasBf16Kernel",
-    dispatch_bwd="moe_grouped_gemm_sm107.MoEGroupedGemmDgluDbiasBf16Kernel",
-    combine="moe_grouped_gemm_sm107.MoEGroupedGemmBf16Kernel",
-    mxfp8_tail_tiles=False,
+    dispatch_fwd=_SM100.dispatch_fwd,
+    dispatch_bwd=_SM100.dispatch_bwd,
+    combine=_SM100.combine,
     mxfp8_modules=(
         "moe_blockscaled_grouped_gemm_quant_rubin",
-        "moe_blockscaled_grouped_gemm_dglu_rubin",
         "moe_blockscaled_grouped_gemm_glu_rubin",
+        "moe_blockscaled_grouped_gemm_dglu_rubin",
         "moe_blockscaled_grouped_gemm_wgrad_rubin",
-        "moe_blockscaled_grouped_gemm_wgrad_reuse_rubin",
     ),
 )
 # Kernels by compute capability; other architectures run the unfused ops.
@@ -87,24 +96,36 @@ def gemm_arch():
 
 def is_sm107():
     """Whether the current device runs the SM 10.7 kernels."""
-    return gemm_arch() is _SM107
+    return device_compute_capability() == (10, 7)
 
 
-_LOADED_ROOT: list = []
+def import_gemm_modules(*names):
+    """Import the named modules of the kernel package (and ``moe_utils`` last)."""
+    out = []
+    for name in (*names, "moe_utils"):
+        out.append(importlib.import_module(f"{_PKG}.{_MODULE_PATHS.get(name, name)}"))
+    return tuple(out)
 
-# What TE reads from the kernel tree, module by module (dotted names are nested attributes).
+
+def import_bf16_kernel(role):
+    """The current device's BF16 kernel class of ``role`` (a ``GemmArch`` field) and
+    ``moe_utils``."""
+    module_name, class_name = getattr(gemm_arch(), role).rsplit(".", 1)
+    module = importlib.import_module(f"{_PKG}.{module_name}")
+    return getattr(module, class_name), importlib.import_module(f"{_PKG}.moe_utils")
+
+
+# What TE reads from the kernel package, module by module (dotted names are nested attributes).
 _SHARED_INTERFACE = {
-    "moe_utils": ("MoEWeightMode.DENSE", "WGradInputOrder.Tensor2D", "WgradTileClaim.COUNTER"),
-    "moe_tail_tiles": ("FUSED_TAIL_MAX_ROWS",),
-    "moe_signal_helpers": ("signal_workspace_offsets",),
+    "moe_utils": ("MoEWeightMode.DENSE", "WGradInputOrder.Tensor2D"),
+    "moe_kernel_helpers": ("streaming_signal_workspace_offsets",),
     "moe_streaming_output_chunk_tile_scheduler": (
-        "OutputNotifyConfig",
-        "OutputNotifyMode.N_CHUNK",
-        "output_notify_capacity",
-        "output_notify_offsets",
+        "StreamingOutputNotifyConfig",
+        "StreamingOutputNotifyMode.N_CHUNK",
+        "streaming_output_notify_capacity",
+        "streaming_output_notify_offsets",
     ),
 }
-_WGRAD_CLASSES = ("MoEGroupedGemmWgradBF16Kernel", "MoEGroupedGemmWgradWideBF16Kernel")
 
 
 def _missing(obj, dotted_names):
@@ -120,8 +141,8 @@ def _missing(obj, dotted_names):
 
 
 @functools.lru_cache(maxsize=None)
-def _gemm_interface_reason(root, capability, mxfp8):
-    del root, capability  # The cache key: the tree and the architecture the checks ran on.
+def _gemm_interface_reason(capability, mxfp8):
+    del capability  # The cache key: the architecture the checks ran on.
     problems = []
     try:
         for name, attributes in _SHARED_INTERFACE.items():
@@ -130,70 +151,27 @@ def _gemm_interface_reason(root, capability, mxfp8):
                 problems.append(f"{name} lacks {', '.join(missing)}")
         arch = gemm_arch()
         for role in ("dispatch_fwd", "dispatch_bwd", "combine"):
-            module_name, class_name = getattr(arch, role).split(".")
-            kernel = getattr(import_gemm_modules(module_name)[0], class_name, None)
-            if kernel is None:
+            module_name, class_name = getattr(arch, role).rsplit(".", 1)
+            module = importlib.import_module(f"{_PKG}.{module_name}")
+            if getattr(module, class_name, None) is None:
                 problems.append(f"{module_name} lacks {class_name}")
-            elif role == "dispatch_fwd" and not hasattr(kernel, "FC1_TAIL_AT_SLOTS_READY"):
-                problems.append(f"{class_name} lacks FC1_TAIL_AT_SLOTS_READY")
         if mxfp8:
             for module_name in arch.mxfp8_modules:
                 import_gemm_modules(module_name)
-        names = (
-            ("moe_grouped_gemm_sm107",) * 2
-            if is_sm107()
-            else ("moe_grouped_gemm_wgrad", "moe_grouped_gemm_wgrad_wide")
-        )
-        for module_name, class_name in zip(names, _WGRAD_CLASSES):
-            if getattr(import_gemm_modules(module_name)[0], class_name, None) is None:
-                problems.append(f"{module_name} lacks {class_name}")
     except ImportError as e:
         problems.append(f"cannot import {e.name or e}")
     if problems:
-        return "the EP grouped GEMM kernel tree does not match Transformer Engine: " + "; ".join(
-            problems
+        return (
+            "the cuDNN frontend grouped GEMM kernels do not match Transformer Engine: "
+            + "; ".join(problems)
         )
     return None
 
 
-# TODO(phuonguyen): check the kernel tree's version (cudnn-frontend release or EPCompOverlap
-# commit) against a minimum once the kernels ship in a versioned package; for now the tree is
-# only checked for the names TE reads.
 def gemm_interface_reason(mxfp8=False) -> Optional[str]:
-    """Why the kernel tree at ``NVTE_MOE_OVERLAP`` lacks what the EP grouped GEMMs read, or None;
-    ``mxfp8`` also checks the MXFP8 kernels. Checked once per tree, architecture and recipe; the
-    tree's version is not otherwise identified."""
-    return _gemm_interface_reason(os.environ.get(GEMM_PATH_ENV), device_compute_capability(), mxfp8)
-
-
-def import_gemm_modules(*names):
-    """Import the named modules of the kernel tree (and ``moe_utils`` last) from the GEMM path."""
-    root = os.environ.get(GEMM_PATH_ENV)
-    if not root:
-        raise ModuleNotFoundError(
-            f"{GEMM_PATH_ENV} is not set: the EP grouped GEMMs are not available"
-        )
-    if _LOADED_ROOT and _LOADED_ROOT[0] != root:
-        # The modules are imported by name, so those of the first tree stay in sys.modules.
-        raise RuntimeError(
-            f"{GEMM_PATH_ENV} changed from {_LOADED_ROOT[0]} to {root} after the EP grouped GEMMs"
-            " were loaded; restart the process to use the other kernel tree."
-        )
-    _LOADED_ROOT[:] = [root]
-    for sub in reversed(("", *gemm_arch().subdirs, "utils")):
-        path = os.path.join(root, sub) if sub else root
-        if path not in sys.path:
-            sys.path.insert(0, path)
-    importlib.invalidate_caches()
-    return tuple(importlib.import_module(name) for name in (*names, "moe_utils"))
-
-
-def import_bf16_kernel(role):
-    """The current device's BF16 kernel class of ``role`` (a ``GemmArch`` field) and
-    ``moe_utils``."""
-    module_name, class_name = getattr(gemm_arch(), role).split(".")
-    module, moe_utils = import_gemm_modules(module_name)
-    return getattr(module, class_name), moe_utils
+    """Why the installed cuDNN frontend lacks what the EP grouped GEMMs read, or None; ``mxfp8``
+    also checks the MXFP8 kernels. Checked once per architecture and recipe."""
+    return _gemm_interface_reason(device_compute_capability(), mxfp8)
 
 
 def unsupported_device_reason(what):
@@ -203,19 +181,6 @@ def unsupported_device_reason(what):
     supported = ", ".join(f"{major}.{minor}" for major, minor in GEMM_ARCHS)
     major, minor = device_compute_capability()
     return f"The {what} needs SM {supported}, got SM {major}.{minor}."
-
-
-def device_smem_optin():
-    """Opt-in shared memory per block of the current CUDA device, in bytes."""
-    from cuda.bindings import runtime as cudart  # pylint: disable=import-outside-toplevel
-
-    err, device = cudart.cudaGetDevice()
-    assert err == cudart.cudaError_t.cudaSuccess, err
-    err, smem = cudart.cudaDeviceGetAttribute(
-        cudart.cudaDeviceAttr.cudaDevAttrMaxSharedMemoryPerBlockOptin, device
-    )
-    assert err == cudart.cudaError_t.cudaSuccess, err
-    return smem
 
 
 def fake_tensor(dtype, shape, order, align):
@@ -290,26 +255,18 @@ def blockscaled_kwargs(num_experts):
     }
 
 
-def tail_tile_kwargs(rows_alignment, fused=False):
-    """Constructor arguments for experts padded to ``rows_alignment`` rows; ``fused`` runs the
-    smallest tails inside their expert's last full tile (BF16 forward GEMMs)."""
-    if rows_alignment >= ROWS_PER_TILE:
-        return {}
-    kwargs = {"tail_rows_alignment": rows_alignment}
-    if fused:
-        tail_tiles = import_gemm_modules("moe_tail_tiles")[0]
-        kwargs["fused_tail_max_rows"] = tail_tiles.FUSED_TAIL_MAX_ROWS
-    return kwargs
+def tail_tile_kwargs(token_alignment, fused=False):
+    """Constructor arguments for experts padded to ``token_alignment`` rows."""
+    del token_alignment, fused
+    # TODO(phuonguyen): cuDNN FE has no sub-tile (tail) kernels, so experts pad to a full row tile
+    # and no tail arguments are passed. Restore the tail arguments once tail-tiles land.
+    return {}
 
 
-def mxfp8_tail_tile_kwargs(rows_alignment):
+def mxfp8_tail_tile_kwargs(token_alignment):
     """``tail_tile_kwargs`` of the MXFP8 kernels."""
-    if gemm_arch().mxfp8_tail_tiles:
-        return tail_tile_kwargs(rows_alignment)
-    if rows_alignment < ROWS_PER_TILE:
-        raise ValueError(
-            f"The MXFP8 kernels of this device need experts padded to {ROWS_PER_TILE} rows."
-        )
+    del token_alignment
+    # TODO(phuonguyen): see tail_tile_kwargs; cuDNN FE has no MXFP8 tail kernels yet.
     return {}
 
 

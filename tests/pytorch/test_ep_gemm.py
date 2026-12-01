@@ -59,7 +59,7 @@ def _run_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layo
         experts,
         num_clusters=8,
         scaling_mode=scaling_mode,
-        rows_alignment=rows_alignment,
+        token_alignment=rows_alignment,
         device_layout=device_layout,
     )
     launches = []
@@ -138,16 +138,8 @@ def _run_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layo
     [
         (TILE, False, [2 * TILE, TILE, 0, 3 * TILE]),
         (TILE, True, [2 * TILE, TILE, 0, 3 * TILE]),
-        # Tail tiles: an expert of only a tail, a tail after full tiles, an empty expert.
-        (128, False, [128, 2 * TILE + 128, 0, TILE]),
-        pytest.param(
-            128,
-            True,
-            [128, 2 * TILE + 128, 0, TILE],
-            marks=pytest.mark.skipif(not MXFP8_TAILS, reason="no MXFP8 tail tiles on SM 10.7"),
-        ),
-        # Every tail height, and the tails that run inside the last full tile of their expert.
-        (64, False, [64, 128, 192, 2 * TILE + 64, 2 * TILE + 128, 0, TILE]),
+        # TODO(phuonguyen): cuDNN FE has no tail-tile kernels yet; restore the 64/128 alignment
+        # cases (experts padded below a full tile) once they land.
     ],
 )
 @pytest.mark.parametrize("tail_clusters", [0, 4])
@@ -226,8 +218,8 @@ def _run_combine(rows_per_expert, rows_alignment, mxfp8, backward):
         (False, True, TILE, [2 * TILE, TILE, 0, 3 * TILE]),
         (True, False, TILE, [2 * TILE, TILE, 0, 3 * TILE]),
         (True, True, TILE, [2 * TILE, TILE, 0, 3 * TILE]),
-        # Tail tiles: an expert of only a tail, a tail after full tiles, an empty expert.
-        (False, False, 128, [128, 2 * TILE + 128, 0, TILE]),
+        # TODO(phuonguyen): cuDNN FE has no tail-tile kernels yet; restore the 128 alignment case
+        # once they land.
     ],
 )
 def test_combine_gemm_matches_reference(backward, mxfp8, rows_alignment, rows_per_expert):
@@ -284,15 +276,17 @@ def _run_wgrad(rows_per_expert, mxfp8, fp32_out, accumulate):
     ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(torch.int32)
     ws_bytes = wgrad_gemm.get_ep_wgrad_workspace_layout(*args)[0]
     workspace = torch.zeros(ws_bytes, dtype=torch.uint8, device=device)
+    # Shared tile counter the launches claim from; the kernel does not reset it.
+    counter = torch.zeros(1, dtype=torch.int32, device=device)
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
     for gemm in launches:
         if mxfp8:
             gemm(
                 grad, x, _unit_e8m0(rows * m // 32, device), _unit_e8m0(rows * n // 32, device),
-                weight_grad, ends, workspace, stream,
+                weight_grad, ends, workspace, counter, stream,
             )  # fmt: skip
         else:
-            gemm(grad, x, weight_grad, ends, workspace, stream)
+            gemm(grad, x, weight_grad, ends, workspace, counter, stream)
     torch.cuda.synchronize()
     base = init if accumulate else torch.zeros_like(init)
     return grad.float(), x.float(), base, weight_grad.float()

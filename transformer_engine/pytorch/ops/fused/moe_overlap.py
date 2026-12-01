@@ -77,8 +77,7 @@ class FusedMoE(FusedOperation):
         primary weights (``quantized_model_init``) under ``MXFP8BlockScaling``.
       - Contiguous forward inputs.
       - EP within one NVLink domain.
-      - ``EpConfig`` ``alignment`` of 256, 128 or (without a recipe) 64, with the receive capacity
-        a multiple of 256.
+      - ``EpConfig`` ``alignment`` of 256, with the receive capacity a multiple of 256.
       - Recipe of none or ``MXFP8BlockScaling``.
 
     Notes:
@@ -225,6 +224,10 @@ class FusedMoE(FusedOperation):
                 buffer.alignment, buffer.total_recv_tokens_i32, **input_kwargs, **scales,
                 **w1_kwargs,
             )[4]  # fmt: skip
+        # Publish the public counters as the unfused prepare does: the kept tokens per expert and
+        # the recv total before any drop.
+        buffer.tokens_per_expert.copy_(tokens_per_expert)
+        buffer.total_recv_tokens.copy_(buffer.total_recv_tokens_i32)
         expert_out = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
         result = torch.empty(buffer.num_local_tokens, hidden, dtype=torch.bfloat16, device=device)
         tex.ep_combine_gemm_fwd(
@@ -263,9 +266,6 @@ class FusedMoE(FusedOperation):
             num_tokens = buffer.tokens_per_expert_i32.sum(0, keepdim=True, dtype=torch.int32)
             for tensor in saved_rows:
                 tensor.grouped_tensor_num_tokens = num_tokens
-            # Publish the kept recv total to the buffer counter paged stashing reads; only needed
-            # when saving for backward, as stashing is.
-            buffer.total_recv_tokens.copy_(num_tokens)
             # CPU offload takes the activations, as the unfused ops do, not the routing weights.
             # The weight copies saved for backward stay on the GPU, as in TE modules.
             if is_cpu_offload_enabled():
@@ -447,6 +447,9 @@ class FusedMoE(FusedOperation):
         grad_expert_out, grad_expert_out_scale = fp8_rows(hidden)
         grad_expert_out_scale = grad_expert_out_scale.view(rows, hidden // _SF_VEC)
         grad_gemm, grad_gemm_scale = fp8_rows(2 * ffn)
+        # The columnwise grad_gemm_out feeds the FC1 weight gradient and act_out the FC2 one, so a
+        # frozen weight reads neither. TODO(phuonguyen): skip the unused one once the cuDNN FE dGLU
+        # kernel makes its columnwise D output optional (a generate_d_col flag like generate_h).
         grad_gemm_col, grad_gemm_col_scale = fp8_rows(2 * ffn)
         act_col, act_col_scale = fp8_rows(ffn)
         grad_recv_weights = torch.empty(rows, dtype=torch.float32, device=device)
@@ -934,6 +937,9 @@ def _moe_overlap_unsupported_reason(
     if isinstance(recipe, MXFP8BlockScaling):
         # The SM 10.7 MXFP8 GEMMs have no tail tiles.
         alignments = (_TILE,) if torch.cuda.get_device_capability() == (10, 7) else (128, _TILE)
+    # TODO(phuonguyen): the cuDNN FE grouped GEMMs have no tail-tile kernels, so every expert must
+    # pad to a full 256-row tile. Delete this line to restore 64/128 alignment once tail-tiles land.
+    alignments = (_TILE,)
     if config.alignment not in alignments:
         return f"the EP alignment must be one of {alignments}"
     if config.zero_copy:
@@ -1037,18 +1043,20 @@ def _unsupported_reason(dispatch, fc1, activation, fc2, combine, recipe=None) ->
         and config.recv_capacity_per_rank == _TILE
     ):
         # Some SM 10.7 MXFP8 weight gradients need more than one receive tile; one into
-        # main_grad counts as added.
+        # main_grad counts as added. Only a weight that gets a gradient runs such a kernel.
         from ....common.CuTeDSL.ep_gemm import (  # pylint: disable=import-outside-toplevel
             wgrad_gemm,
         )
 
         for fc in (fc1, fc2):
+            if not (torch.is_grad_enabled() and fc.weight.requires_grad):
+                continue
             cfg = wgrad_gemm.WgradConfig(
                 _TILE, fc.out_features, fc.in_features, config.num_local_experts, 1,
                 accumulate=fc._accumulate_into_main_grad,
                 scaling_mode=wgrad_gemm.MXFP8_1D_SCALING,
-                rows_alignment=config.alignment,
-                routed_rows=config.max_tokens_per_rank * config.top_k,
+                token_alignment=config.alignment,
+                routed_tokens=config.max_tokens_per_rank * config.top_k,
             )  # fmt: skip
             try:
                 wgrad_gemm.build_kernel(cfg)

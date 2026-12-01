@@ -7,15 +7,10 @@
 ``weight_grad[e] = grad[rows of e]^T x[rows of e]`` per expert: ``grad`` [rows, m] and ``x``
 [rows, n] BF16, or MXFP8 columnwise data with their GEMM-swizzled columnwise scales,
 ``weight_grad`` [experts, m, n] BF16 or FP32, written or added to. Operands: ``expert_row_ends``
-[experts] int32, ``workspace`` uint8, stream; ``signal`` [rows / slot rows] int32 with
-``ready_slot_rows`` (BF16 only).
+[experts] int32, ``workspace`` uint8, stream.
 
-Each launch is a persistent grid that claims output tiles from a counter in ``workspace``, so
-launches sharing one workspace split the tiles. It is a programmatic dependent of the kernel
-before it and lets the kernel behind it start early. MXFP8 launches of an added or FP32 weight
-gradient, and on SM 10.7 of a written BF16 one with long experts, read per-expert descriptors
-that a ``descriptors_only`` launch writes into ``workspace`` ahead of them; the others read global
-descriptors.
+Each launch is a persistent grid that claims output tiles from an atomic counter in ``workspace``,
+so launches sharing one workspace split the tiles across SMs.
 """
 
 import functools
@@ -51,12 +46,7 @@ class WgradConfig:
     num_clusters: int  # persistent clusters
     fp32_out: bool = False  # FP32 instead of BF16 weight gradient
     accumulate: bool = False  # add to the weight gradient instead of writing it
-    wait_primary_at_start: bool = False  # wait for the kernel before it ahead of any load
-    ready_slot_rows: int = 0  # wait until signal[] is set for every slot of these rows
     scaling_mode: int = DELAYED_TENSOR_SCALING  # operand scaling (NVTEScalingMode)
-    descriptors_only: bool = False  # MXFP8: write the per-expert descriptors, no GEMM
-    rows_alignment: int = 0  # rows per expert slab are a multiple of it
-    routed_rows: int = 0  # rows a rank receives on average
     # Kernels, workspace layouts and compiled functions are specific to the device architecture.
     capability: tuple = field(default_factory=device_compute_capability)
 
@@ -66,132 +56,53 @@ class WgradConfig:
         return self.scaling_mode == MXFP8_1D_SCALING
 
 
-def _mxfp8_kernels():
-    """(per-expert descriptor, reuse, dense or None, moe_utils) MXFP8 kernel classes of the
-    device. SM 10.7 has no dense one."""
+def _mxfp8_kernel():
+    """MXFP8 weight-gradient kernel class of the device and moe_utils."""
     if is_sm107():
-        stock, reuse, moe_utils = import_gemm_modules(
-            "moe_blockscaled_grouped_gemm_wgrad_rubin",
-            "moe_blockscaled_grouped_gemm_wgrad_reuse_rubin",
-        )
-        return (
-            stock.BlockScaledMoEGroupedGemmWgradRubinKernel,
-            reuse.BlockScaledMoEGroupedGemmWgradReuseRubinKernel,
-            None,
-            moe_utils,
-        )
-    blockscaled, dense, reuse, moe_utils = import_gemm_modules(
-        "moe_blockscaled_grouped_gemm_wgrad",
-        "moe_blockscaled_grouped_gemm_wgrad_dense",
-        "moe_blockscaled_grouped_gemm_wgrad_reuse",
-    )
-    return (
-        blockscaled.BlockScaledMoEGroupedGemmWgradKernel,
-        reuse.BlockScaledMoEGroupedGemmWgradReuseKernel,
-        dense.BlockScaledMoEGroupedGemmWgradDenseKernel,
-        moe_utils,
-    )
-
-
-def _global_descriptor_kernel(cfg: WgradConfig):
-    """Class of an MXFP8 weight gradient written in BF16 that reads global descriptors: the one
-    keeping A across the N tiles of an expert when the experts are short on average, else the
-    dense one; None for the others."""
-    if cfg.accumulate or cfg.fp32_out:
-        return None
-    _, reuse, dense, _ = _mxfp8_kernels()
-    # Each weight gradient picks for its own shape; EPCompOverlap keeps A only when both can, so
-    # with ffn 256, 1280 or 1792 it runs the first one dense too.
-    if reuse.can_implement(cfg.m, cfg.n, cfg.rows_alignment, cfg.routed_rows, cfg.num_experts):
-        return reuse
-    return dense
+        module, moe_utils = import_gemm_modules("moe_blockscaled_grouped_gemm_wgrad_rubin")
+        return module.BlockScaledMoEGroupedGemmWgradRubinKernel, moe_utils
+    module, moe_utils = import_gemm_modules("moe_blockscaled_grouped_gemm_wgrad")
+    return module.BlockScaledMoEGroupedGemmWgradKernel, moe_utils
 
 
 def reads_descriptors(cfg: WgradConfig) -> bool:
-    """Whether the launches of ``cfg`` read the per-expert descriptors of a ``descriptors_only``
+    """Whether the launches of ``cfg`` read per-expert descriptors from a ``descriptors_only``
     launch."""
-    return cfg.mxfp8 and _global_descriptor_kernel(cfg) is None
+    del cfg
+    # TODO(phuonguyen): cuDNN FE has no descriptors-only / reuse wgrad kernels, so the single
+    # kernel reads its operands directly and no descriptor pre-launch is needed.
+    return False
 
 
 def build_kernel(cfg: WgradConfig):
-    """Kernel for ``cfg``: 256 x 512 output tiles where they divide a BF16 weight gradient that is
-    written, else 256 x 256 tiles. An MXFP8 weight gradient written in BF16 keeps A across the N
-    tiles of an expert when the experts are short on average, else reads A, B and the scales
-    through global descriptors (per-expert ones on SM 10.7)."""
-    if cfg.mxfp8:
-        stock, _, _, moe_utils = _mxfp8_kernels()
-        kernel = _global_descriptor_kernel(cfg)
-        if kernel is not None:
-            # The SM 10.7 reuse kernel sizes its A ring to the average padded expert.
-            padded_rows = cfg.routed_rows + cfg.num_experts * cfg.rows_alignment // 2
-            a_stages = (
-                {"a_stages": kernel.a_stages_for(padded_rows, cfg.num_experts)}
-                if is_sm107()
-                else {}
-            )
-            return kernel(
-                sf_vec_size=SF_VEC_SIZE,
-                acc_dtype=cutlass.Float32,
-                use_2cta_instrs=True,
-                mma_tiler_mn=MMA_TILER_MN,
-                cluster_shape_mn=CLUSTER_MN,
-                expert_cnt=cfg.num_experts,
-                weight_mode=moe_utils.MoEWeightMode.DENSE,
-                input_order=moe_utils.WGradInputOrder.Tensor2D,
-                tile_claim=moe_utils.WgradTileClaim.COUNTER,
-                use_pdl=True,
-                wait_primary_at_start=cfg.wait_primary_at_start,
-                **a_stages,
-            )
-        if is_sm107() and cfg.rows <= 256:
-            # The SM 10.7 kernel faults when the K extent is a single 256-row tile.
-            raise ValueError(
-                "The SM 10.7 MXFP8 weight gradient that is added, FP32 or of long experts needs "
-                "a receive capacity above 256 rows."
-            )
-        return stock(
-            sf_vec_size=SF_VEC_SIZE,
-            acc_dtype=cutlass.Float32,
-            use_2cta_instrs=True,
-            mma_tiler_mn=MMA_TILER_MN,
-            cluster_shape_mn=CLUSTER_MN,
-            accumulate_on_output=cfg.accumulate,
-            expert_cnt=cfg.num_experts,
-            weight_mode=moe_utils.MoEWeightMode.DENSE,
-            input_order=moe_utils.WGradInputOrder.Tensor2D,
-            tile_claim=moe_utils.WgradTileClaim.COUNTER,
-            descriptors_only=cfg.descriptors_only,
-            descriptors_prebuilt=not cfg.descriptors_only,
-            use_pdl=not cfg.descriptors_only,
-            wait_primary_at_start=cfg.wait_primary_at_start,
-        )
-    if is_sm107():
-        # Both kernels, sized for the SM 10.7 shared memory.
-        names = ("moe_grouped_gemm_sm107",) * 2
-    else:
-        names = ("moe_grouped_gemm_wgrad", "moe_grouped_gemm_wgrad_wide")
-    stock, wide, moe_utils = import_gemm_modules(*names)
-    options = {
-        "expert_cnt": cfg.num_experts,
-        "tile_claim": moe_utils.WgradTileClaim.COUNTER,
-    }
-    wide_kernel = wide.MoEGroupedGemmWgradWideBF16Kernel
-    if not (cfg.accumulate or cfg.fp32_out) and wide_kernel.can_implement(cfg.m, cfg.n):
-        return wide_kernel(
-            use_pdl=True,
-            wait_primary_at_start=cfg.wait_primary_at_start,
-            ready_slot_rows=cfg.ready_slot_rows,
-            **options,
-        )
-    return stock.MoEGroupedGemmWgradBF16Kernel(
+    """Weight-gradient kernel for ``cfg``. Persistent clusters claim output tiles from an atomic
+    counter in the workspace, so launches sharing one workspace split the tiles across SMs."""
+    # cuDNN FE splits the output tiles across SMs with atomic_counter_claim. Its finer overlap is
+    # performance-only and not upstreamed yet: use_pdl (WAR for PR #2898), wait_primary_at_start,
+    # signal_unit_tokens, the MXFP8 descriptor-reuse kernels and the 256 x 512 wide BF16 kernel.
+    # TODO(phuonguyen): restore them once cuDNN FE adds them; correctness holds without them.
+    common = dict(
         acc_dtype=cutlass.Float32,
         use_2cta_instrs=True,
         mma_tiler_mn=MMA_TILER_MN,
         cluster_shape_mn=CLUSTER_MN,
         accumulate_on_output=cfg.accumulate,
+        expert_cnt=cfg.num_experts,
+        atomic_counter_claim=True,
+    )
+    if cfg.mxfp8:
+        kernel_class, moe_utils = _mxfp8_kernel()
+        return kernel_class(
+            sf_vec_size=SF_VEC_SIZE,
+            weight_mode=moe_utils.MoEWeightMode.DENSE,
+            input_order=moe_utils.WGradInputOrder.Tensor2D,
+            **common,
+        )
+    module, moe_utils = import_gemm_modules("moe_grouped_gemm_wgrad")
+    return module.MoEGroupedGemmWgradBF16Kernel(
         weight_mode=moe_utils.MoEWeightMode.DENSE,
         input_order=moe_utils.WGradInputOrder.Tensor2D,
-        **options,
+        **common,
     )
 
 
@@ -223,13 +134,15 @@ def _compile(cfg: WgradConfig):
     tail = (
         fake_tensor(cutlass.Int32, (experts,), (0,), 16),
         fake_tensor(cutlass.Uint8, (workspace_layout(cfg)[0],), (0,), 128),
+        # Shared tile counter: launches into one workspace split one tile list.
+        fake_tensor(cutlass.Int32, (1,), (0,), 16),
     )
     if cfg.mxfp8:
         k_scales = rows // SF_VEC_SIZE
 
         @cute.jit
         def launch_mxfp8(
-            grad, x, grad_scales, x_scales, weight_grad, expert_row_ends, workspace, stream
+            grad, x, grad_scales, x_scales, weight_grad, expert_row_ends, workspace, counter, stream
         ):
             a, b, out = views(grad, x, weight_grad)
             # Columnwise scales as (columns, rows / 32) over the per-expert swizzled atoms.
@@ -239,7 +152,10 @@ def _compile(cfg: WgradConfig):
             sfb = cute.make_tensor(
                 x_scales.iterator, cute.make_layout((n, k_scales), stride=(k_scales, 1))
             )
-            kernel(a, b, sfa, sfb, out, expert_row_ends, workspace, num_clusters, stream)
+            kernel(
+                a, b, sfa, sfb, out, expert_row_ends, workspace, num_clusters, stream,
+                scheduler_counter=counter,
+            )  # fmt: skip
 
         return compile_launch(
             launch_mxfp8,
@@ -257,80 +173,62 @@ def _compile(cfg: WgradConfig):
         out_fake,
         *tail,
     )
-    if cfg.ready_slot_rows:
-        # Only the wide kernel waits on the signal. The stock kernel, chosen for FP32 or
-        # accumulated gradients and shapes the wide one cannot implement, is launched without PDL,
-        # so it starts after the signaling kernels complete and has no flags to wait for.
-        wait_on_signal = getattr(kernel, "ready_slot_rows", 0) > 0
-
-        @cute.jit
-        def launch_ready(grad, x, weight_grad, expert_row_ends, workspace, signal, stream):
-            a, b, out = views(grad, x, weight_grad)
-            if cutlass.const_expr(wait_on_signal):
-                kernel(
-                    a, b, out, expert_row_ends, workspace, num_clusters, stream, None,
-                    signal.iterator,
-                )  # fmt: skip
-            else:
-                kernel(a, b, out, expert_row_ends, workspace, num_clusters, stream)
-
-        return compile_launch(
-            launch_ready,
-            *fakes,
-            fake_tensor(cutlass.Int32, (rows // cfg.ready_slot_rows,), (0,), 4),
-        )
 
     @cute.jit
-    def launch(grad, x, weight_grad, expert_row_ends, workspace, stream):
+    def launch(grad, x, weight_grad, expert_row_ends, workspace, counter, stream):
         a, b, out = views(grad, x, weight_grad)
-        kernel(a, b, out, expert_row_ends, workspace, num_clusters, stream)
+        kernel(
+            a, b, out, expert_row_ends, workspace, num_clusters, stream, scheduler_counter=counter
+        )
 
     return compile_launch(launch, *fakes)
 
 
 def _config(
     rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-    ready_slot_rows, scaling_mode, descriptors_only, rows_alignment, routed_rows,
+    signal_unit_tokens, scaling_mode, descriptors_only, token_alignment, routed_tokens,
 ):  # fmt: skip
-    """Build a WgradConfig from the entry-point arguments."""
+    """Build a WgradConfig from the entry-point arguments. The overlap-selection arguments
+    (wait_primary_at_start, signal_unit_tokens, descriptors_only, token_alignment, routed_tokens) select
+    cuDNN FE optimizations that are not upstreamed yet (see build_kernel); they are accepted for ABI
+    stability and currently ignored."""
+    del wait_primary_at_start, signal_unit_tokens, descriptors_only, token_alignment, routed_tokens
     return WgradConfig(
-        rows, m, n, num_experts, num_clusters, bool(fp32_out), bool(accumulate),
-        bool(wait_primary_at_start), ready_slot_rows, int(scaling_mode), bool(descriptors_only),
-        rows_alignment, routed_rows,
-    )  # fmt: skip
+        rows, m, n, num_experts, num_clusters, bool(fp32_out), bool(accumulate), int(scaling_mode)
+    )
 
 
 def get_ep_wgrad_workspace_layout(
     rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-    ready_slot_rows, scaling_mode, descriptors_only, rows_alignment, routed_rows,
+    signal_unit_tokens, scaling_mode, descriptors_only, token_alignment, routed_tokens,
 ):  # fmt: skip
     """[total bytes, counter offset] of the workspace of this configuration."""
     return list(workspace_layout(_config(
         rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-        ready_slot_rows, scaling_mode, descriptors_only, rows_alignment, routed_rows,
+        signal_unit_tokens, scaling_mode, descriptors_only, token_alignment, routed_tokens,
     )))  # fmt: skip
 
 
 def get_ep_wgrad_reads_descriptors(
     rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-    ready_slot_rows, scaling_mode, descriptors_only, rows_alignment, routed_rows,
+    signal_unit_tokens, scaling_mode, descriptors_only, token_alignment, routed_tokens,
 ) -> bool:  # fmt: skip
     """Whether the launches of this configuration read the per-expert descriptors of a
     ``descriptors_only`` launch."""
     return reads_descriptors(_config(
         rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-        ready_slot_rows, scaling_mode, descriptors_only, rows_alignment, routed_rows,
+        signal_unit_tokens, scaling_mode, descriptors_only, token_alignment, routed_tokens,
     ))  # fmt: skip
 
 
 def get_ep_wgrad_function(
     fn_name, rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-    ready_slot_rows, scaling_mode, descriptors_only, rows_alignment, routed_rows,
+    signal_unit_tokens, scaling_mode, descriptors_only, token_alignment, routed_tokens,
 ) -> bool:  # fmt: skip
     """Compile and register the weight gradient of this configuration as ``fn_name``; return
     whether it is."""
     cfg = _config(
         rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-        ready_slot_rows, scaling_mode, descriptors_only, rows_alignment, routed_rows,
+        signal_unit_tokens, scaling_mode, descriptors_only, token_alignment, routed_tokens,
     )  # fmt: skip
     return register_function(fn_name, lambda: _compile(cfg), "EP weight-gradient grouped GEMM")

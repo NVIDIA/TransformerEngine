@@ -61,7 +61,7 @@ class CombineGemmConfig:
     dependents_at_entry: bool  # the combine may start at the GEMM's entry (signaled combine only)
     backward: bool = False
     scaling_mode: int = DELAYED_TENSOR_SCALING  # operand scaling (NVTEScalingMode)
-    rows_alignment: int = ROWS_PER_TILE  # rows per expert slab are a multiple of it
+    token_alignment: int = ROWS_PER_TILE  # rows per expert slab are a multiple of it
     grid_clusters: int = 0  # clusters launched (0: num_clusters), extras stop after the first chunk
     # Kernels, workspace layouts and compiled functions are specific to the device architecture.
     capability: tuple = field(default_factory=device_compute_capability)
@@ -77,12 +77,12 @@ def build_kernel(cfg: CombineGemmConfig):
     comb, moe_utils = import_gemm_modules("moe_streaming_output_chunk_tile_scheduler")
     notify = None
     if cfg.n_chunk:
-        notify = comb.OutputNotifyConfig(
-            comb.OutputNotifyMode.N_CHUNK,
+        notify = comb.StreamingOutputNotifyConfig(
+            comb.StreamingOutputNotifyMode.N_CHUNK,
             cfg.n_chunk,
-            comb.output_notify_capacity(cfg.n_chunk, cfg.n),
+            comb.streaming_output_notify_capacity(cfg.n_chunk, cfg.n),
             caller_reset=True,
-            clusters_beside_combine=cfg.num_clusters,
+            clusters_beside_consumer=cfg.num_clusters,
         )
     if cfg.mxfp8:
         rubin = is_sm107()
@@ -95,11 +95,11 @@ def build_kernel(cfg: CombineGemmConfig):
             generate_sfd=False,
             discrete_col_sfd=False,
             enable_bias=False,
-            output_notify=notify,
-            launch_dependents_at_entry=cfg.dependents_at_entry,
+            streaming_output_notify=notify,
+            launch_pdl_dependents_at_entry=cfg.dependents_at_entry,
             **({"generate_c": False} if rubin else {}),
             **blockscaled_kwargs(cfg.num_experts),
-            **mxfp8_tail_tile_kwargs(cfg.rows_alignment),
+            **mxfp8_tail_tile_kwargs(cfg.token_alignment),
         )
     kernel_class, _ = import_bf16_kernel("combine")
     return kernel_class(
@@ -113,9 +113,9 @@ def build_kernel(cfg: CombineGemmConfig):
         expert_cnt=cfg.num_experts,
         weight_mode=moe_utils.MoEWeightMode.DENSE,
         use_dynamic_sched=True,
-        output_notify=notify,
-        launch_dependents_at_entry=cfg.dependents_at_entry,
-        **tail_tile_kwargs(cfg.rows_alignment, fused=not cfg.backward),
+        streaming_output_notify=notify,
+        launch_pdl_dependents_at_entry=cfg.dependents_at_entry,
+        **tail_tile_kwargs(cfg.token_alignment, fused=not cfg.backward),
     )
 
 
@@ -126,7 +126,7 @@ def workspace_layout(cfg: CombineGemmConfig):
     if not cfg.n_chunk:
         signal = -(-build_kernel(cfg).get_workspace_bytes() // 4) * 4
         return signal + 4, signal, 1
-    offsets = comb.output_notify_offsets(build_kernel(cfg))
+    offsets = comb.streaming_output_notify_offsets(build_kernel(cfg))
     return offsets["total_bytes"], offsets["signal"], offsets["capacity"]
 
 
@@ -166,11 +166,12 @@ def _compile_mxfp8(cfg: CombineGemmConfig):
     @cute.jit
     def launch(a, b, sfb, sfa, d, expert_row_ends, alpha, prob, workspace, stream):
         weight = weight_view(b, n, k, experts, n_major=backward)
+        # The kernel builds a TMA atom for d_col but does not write it (no sfd), so alias it to d.
         d3 = rows_view(d, rows, n)
         kernel(
             rows_view(a, rows, k), weight, sfb, cutlass.Int32(0), cutlass.Int32(0),
             cutlass.Int64(0), OperandMajorMode.K, workspace.iterator, d3, d3, sfa, None, None,
-            None, None, expert_row_ends, alpha, None, None, prob_view(prob, rows), None,
+            None, None, expert_row_ends, alpha, None, None, prob_view(prob, rows),
             num_clusters, stream,
         )  # fmt: skip
 
@@ -198,34 +199,34 @@ def _compile_mxfp8(cfg: CombineGemmConfig):
 
 def _config(
     rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward, scaling_mode,
-    rows_alignment, grid_clusters,
+    token_alignment, grid_clusters,
 ):  # fmt: skip
     """Build a CombineGemmConfig from the entry-point arguments."""
     return CombineGemmConfig(
         rows, k, n, num_experts, num_clusters, n_chunk, bool(dependents_at_entry), bool(backward),
-        int(scaling_mode), rows_alignment, grid_clusters,
+        int(scaling_mode), token_alignment, grid_clusters,
     )  # fmt: skip
 
 
 def get_ep_combine_gemm_workspace_layout(
     rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward,
-    scaling_mode=DELAYED_TENSOR_SCALING, rows_alignment=ROWS_PER_TILE, grid_clusters=0,
+    scaling_mode=DELAYED_TENSOR_SCALING, token_alignment=ROWS_PER_TILE, grid_clusters=0,
 ):  # fmt: skip
     """[total bytes, signal offset, signal entries] of the workspace of this configuration."""
     return list(workspace_layout(_config(
         rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward, scaling_mode,
-        rows_alignment, grid_clusters,
+        token_alignment, grid_clusters,
     )))  # fmt: skip
 
 
 def get_ep_combine_gemm_function(
     fn_name, rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward,
-    scaling_mode=DELAYED_TENSOR_SCALING, rows_alignment=ROWS_PER_TILE, grid_clusters=0,
+    scaling_mode=DELAYED_TENSOR_SCALING, token_alignment=ROWS_PER_TILE, grid_clusters=0,
 ) -> bool:  # fmt: skip
     """Compile and register the GEMM of this configuration as ``fn_name``; return whether it is."""
     cfg = _config(
         rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward, scaling_mode,
-        rows_alignment, grid_clusters,
+        token_alignment, grid_clusters,
     )  # fmt: skip
     compile_fn = _compile_mxfp8 if cfg.mxfp8 else _compile
     return register_function(fn_name, lambda: compile_fn(cfg), "EP grouped GEMM combine")

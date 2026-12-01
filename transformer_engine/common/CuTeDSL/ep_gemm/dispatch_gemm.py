@@ -17,7 +17,7 @@ gradient with the SwiGLU backward in the epilogue; its ``c`` is the FC1 output [
 Common operands: ``expert_row_ends`` [E] int32, ``alpha`` [E] FP32, ``prob`` [rows] FP32,
 ``workspace`` uint8, stream. With ``device_layout`` the forward also waits for the dispatch to
 write ``expert_row_ends`` and the word before it (expert 0's offset), both -1 beforehand. The
-kernel tree must wait until they are at least 0 (EPC fc1db0b8 or later).
+kernel waits until they are at least 0.
 
 MXFP8 scales: ``sfa`` is compact (as the dispatch delivers it) and ``sfb`` swizzled. The forward
 takes no ``prob`` and a ``norm_const`` [1] FP32 of 1. The backward writes ``sfd_row`` (swizzled),
@@ -39,7 +39,6 @@ from ._loader import (
     ROWS_PER_TILE,
     blockscaled_kwargs,
     compile_launch,
-    device_smem_optin,
     fake_tensor,
     fp8_fake,
     import_bf16_kernel,
@@ -57,8 +56,6 @@ from ._loader import (
 
 # Activation of the FC1 GLU to the activation function of its backward epilogue.
 _BACKWARD_ACTIVATIONS = {"swiglu": "dswiglu"}
-# A/B stages of the SM 10.7 forward GEMMs, BF16 and MXFP8 with compact scales read by TMA.
-_RUBIN_FC1_AB_STAGES = 8
 
 
 @dataclass(frozen=True)
@@ -72,7 +69,7 @@ class DispatchGemmConfig:
     num_clusters: int  # persistent clusters beside the dispatch's SMs
     backward: bool = False
     scaling_mode: int = DELAYED_TENSOR_SCALING  # operand scaling (NVTEScalingMode)
-    rows_alignment: int = ROWS_PER_TILE  # rows per expert slab are a multiple of it
+    token_alignment: int = ROWS_PER_TILE  # rows per expert slab are a multiple of it
     device_layout: bool = False  # forward: the dispatch writes the expert row ends
     activation: str = "swiglu"
     # Kernels, workspace layouts and compiled functions are specific to the device architecture.
@@ -93,7 +90,7 @@ class DispatchGemmConfig:
     @property
     def slot_rows(self) -> int:
         """Rows per ``signal[]`` entry: the expert alignment, at most one row tile."""
-        return min(self.rows_alignment, ROWS_PER_TILE)
+        return min(self.token_alignment, ROWS_PER_TILE)
 
     @property
     def signal_capacity(self) -> int:
@@ -101,12 +98,9 @@ class DispatchGemmConfig:
         return self.rows // self.slot_rows
 
 
-def _tail_trigger(kernel_class) -> dict:
-    """PDL trigger of a forward kernel for its tail on the dispatch's SMs: at slots ready or at
-    entry, as the kernel class prefers."""
-    if kernel_class.FC1_TAIL_AT_SLOTS_READY:
-        return {"launch_dependents_at_slots_ready": True}
-    return {"launch_dependents_at_entry": True}
+def _tail_trigger() -> dict:
+    """PDL trigger of a forward kernel for its tail on the dispatch's SMs: at entry."""
+    return {"launch_pdl_dependents_at_entry": True}
 
 
 def build_kernel(cfg: DispatchGemmConfig):
@@ -118,19 +112,18 @@ def build_kernel(cfg: DispatchGemmConfig):
         # The TMA warp turns the received compact scales into the GEMM's layout per tile.
         common = {
             **blockscaled_kwargs(cfg.num_experts),
-            "signal_capacity": cfg.signal_capacity,
+            "streaming_signal_capacity": cfg.signal_capacity,
             "compact_sfa_sf_warp": True,
             "use_pdl": True,
-            **mxfp8_tail_tile_kwargs(cfg.rows_alignment),
+            **mxfp8_tail_tile_kwargs(cfg.token_alignment),
         }
         if cfg.backward and rubin:
             # 128-deep K tiles of one scale atom each: the TMA warp queues the compact scales ahead.
             module = import_gemm_modules("moe_blockscaled_grouped_gemm_dglu_rubin")[0]
+            # TODO(phuonguyen): fp8_k_tile / compact_sfa_queue are computed internally by cuDNN FE.
             return module.BlockScaledMoEGroupedGemmDgluKernel(
                 discrete_col_sfd=True,
                 act_func=backward_activation,
-                fp8_k_tile=128,
-                compact_sfa_queue=True,
                 **common,
             )
         if cfg.backward:
@@ -138,6 +131,7 @@ def build_kernel(cfg: DispatchGemmConfig):
             return module.BlockScaledMoEGroupedGemmDgluDbiasKernel(
                 discrete_col_sfd=True,
                 act_func=backward_activation,
+                launch_pdl_dependents_at_entry=True,
                 **common,
             )
         if rubin:
@@ -145,7 +139,8 @@ def build_kernel(cfg: DispatchGemmConfig):
             # through registers with the opt-in shared memory.
             module = import_gemm_modules("moe_blockscaled_grouped_gemm_glu_rubin")[0]
             kernel_class = module.BlockScaledMoEGroupedGemmGluKernel
-            scale_rows_tma = cfg.k % 1024 == 0
+            # TODO(phuonguyen): smem_capacity / max_ab_stages / compact_sfa_rows are computed
+            # internally by cuDNN FE.
             return kernel_class(
                 generate_sfd=True,
                 discrete_col_sfd=False,
@@ -153,22 +148,19 @@ def build_kernel(cfg: DispatchGemmConfig):
                 enable_bias=False,
                 generate_c=True,
                 generate_sfd_col=False,
-                smem_capacity=None if scale_rows_tma else device_smem_optin(),
                 device_layout=cfg.device_layout,
-                max_ab_stages=_RUBIN_FC1_AB_STAGES if scale_rows_tma else None,
-                compact_sfa_rows=scale_rows_tma,
-                **_tail_trigger(kernel_class),
+                **_tail_trigger(),
                 **{**common, "vectorized_f32": True},
             )
-        module = import_gemm_modules("moe_blockscaled_grouped_gemm_quant_sm100")[0]
-        kernel_class = module.BlockScaledMoEGroupedGemmQuantKernel
+        module = import_gemm_modules("moe_blockscaled_grouped_gemm_glu_bias")[0]
+        kernel_class = module.BlockScaledMoEGroupedGemmGluBiasKernel
         return kernel_class(
+            act_func=cfg.activation,
             generate_sfd=True,
             discrete_col_sfd=False,
             enable_bias=False,
-            fuse_swiglu=True,
             device_layout=cfg.device_layout,
-            **_tail_trigger(kernel_class),
+            **_tail_trigger(),
             **common,
         )
     common = {
@@ -179,25 +171,26 @@ def build_kernel(cfg: DispatchGemmConfig):
         "vectorized_f32": False,
         "expert_cnt": cfg.num_experts,
         "use_dynamic_sched": True,
-        "signal_capacity": cfg.signal_capacity,
+        "streaming_signal_capacity": cfg.signal_capacity,
         "use_pdl": True,
-        **tail_tile_kwargs(cfg.rows_alignment, fused=not cfg.backward),
+        **tail_tile_kwargs(cfg.token_alignment, fused=not cfg.backward),
     }
     if cfg.backward:
         kernel_class, moe_utils = import_bf16_kernel("dispatch_bwd")
         return kernel_class(
             weight_mode=moe_utils.MoEWeightMode.DENSE,
             act_func=backward_activation,
+            launch_pdl_dependents_at_entry=True,
             **common,
         )
     kernel_class, moe_utils = import_bf16_kernel("dispatch_fwd")
     return kernel_class(
         weight_mode=moe_utils.MoEWeightMode.DENSE,
+        act_func=cfg.activation,
         generate_c=True,
         enable_bias=False,
         device_layout=cfg.device_layout,
-        **({"max_ab_stages": _RUBIN_FC1_AB_STAGES} if rubin else {}),
-        **_tail_trigger(kernel_class),
+        **_tail_trigger(),
         **common,
     )
 
@@ -205,8 +198,8 @@ def build_kernel(cfg: DispatchGemmConfig):
 @functools.lru_cache(maxsize=None)
 def workspace_layout(cfg: DispatchGemmConfig):
     """Total bytes and byte offsets of the claim counter, ``signal[]`` and scheduler state."""
-    helpers, _ = import_gemm_modules("moe_signal_helpers")
-    offsets = helpers.signal_workspace_offsets(build_kernel(cfg))
+    helpers, _ = import_gemm_modules("moe_kernel_helpers")
+    offsets = helpers.streaming_signal_workspace_offsets(build_kernel(cfg))
     return offsets["total_bytes"], offsets["counter"], offsets["signal"], offsets["state"]
 
 
@@ -277,12 +270,11 @@ def _compile_forward_mxfp8(cfg: DispatchGemmConfig):
     @cute.jit
     def launch(a, b, sfb, sfa, c, d, sfd, expert_row_ends, alpha, norm_const, workspace, stream):
         weight = weight_view(b, n, k, experts, n_major=False)
-        d3 = rows_view(d, rows, d_cols)
         kernel(
             rows_view(a, rows, k), weight, sfb, cutlass.Int32(0), cutlass.Int32(0),
-            cutlass.Int64(0), OperandMajorMode.K, workspace.iterator, d3, d3, sfa, sfd, None, None,
-            norm_const, expert_row_ends, alpha, None, None, None, rows_view(c, rows, n),
-            num_clusters, stream,
+            cutlass.Int64(0), OperandMajorMode.K, workspace.iterator, rows_view(c, rows, n),
+            rows_view(d, rows, d_cols), None, sfa, sfd, None, None, norm_const, expert_row_ends,
+            alpha, None, None, num_clusters, stream,
         )  # fmt: skip
 
     @cute.jit
@@ -320,8 +312,6 @@ def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
     """MXFP8 FC2 data gradient with the columnwise forward weight [experts, k, n] read N-major,
     SwiGLU backward in the epilogue, and the forward activation recomputed columnwise."""
     kernel, (rows, k, n, experts, num_clusters), tail = _prologue(cfg)
-    # The SM 10.7 kernel takes the GeGLU linear offset (unused by SwiGLU) ahead of the bias.
-    rubin = is_sm107()
 
     @cute.jit
     def launch(
@@ -334,8 +324,8 @@ def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
             cutlass.Int64(0), OperandMajorMode.K, workspace.iterator, rows_view(c, rows, 2 * n),
             rows_view(d, rows, 2 * n), rows_view(d_col, rows, 2 * n), sfa, sfd_row, sfd_col, None,
             norm_const, expert_row_ends, alpha, alpha, prob_view(prob, rows),
-            prob_view(dprob, rows), *((cutlass.Float32(1.0),) if rubin else ()), None,
-            rows_view(h, rows, n), sfh_col, num_clusters, stream,
+            prob_view(dprob, rows), None, num_clusters, stream,
+            h_tensor=rows_view(h, rows, n), sfh_col_tensor=sfh_col,
         )  # fmt: skip
 
     row_ends, alpha, prob, workspace = tail
@@ -369,32 +359,32 @@ _COMPILERS = {
 }
 
 
-def _config(rows, k, n, num_experts, num_clusters, backward, scaling_mode, rows_alignment,
+def _config(rows, k, n, num_experts, num_clusters, backward, scaling_mode, token_alignment,
             device_layout):  # fmt: skip
     """Build a DispatchGemmConfig from the entry-point arguments."""
     return DispatchGemmConfig(
-        rows, k, n, num_experts, num_clusters, bool(backward), int(scaling_mode), rows_alignment,
+        rows, k, n, num_experts, num_clusters, bool(backward), int(scaling_mode), token_alignment,
         bool(device_layout),
     )  # fmt: skip
 
 
 def get_ep_dispatch_gemm_workspace_layout(
     rows, k, n, num_experts, num_clusters, backward, scaling_mode=DELAYED_TENSOR_SCALING,
-    rows_alignment=ROWS_PER_TILE, device_layout=False,
+    token_alignment=ROWS_PER_TILE, device_layout=False,
 ):  # fmt: skip
     """[total bytes, counter, signal, state] byte offsets of the workspace of this configuration."""
     return list(workspace_layout(_config(
-        rows, k, n, num_experts, num_clusters, backward, scaling_mode, rows_alignment, device_layout,
+        rows, k, n, num_experts, num_clusters, backward, scaling_mode, token_alignment, device_layout,
     )))  # fmt: skip
 
 
 def get_ep_dispatch_gemm_function(
     fn_name, rows, k, n, num_experts, num_clusters, backward, scaling_mode=DELAYED_TENSOR_SCALING,
-    rows_alignment=ROWS_PER_TILE, device_layout=False,
+    token_alignment=ROWS_PER_TILE, device_layout=False,
 ) -> bool:  # fmt: skip
     """Compile and register the GEMM of this configuration as ``fn_name``; return whether it is."""
     cfg = _config(
-        rows, k, n, num_experts, num_clusters, backward, scaling_mode, rows_alignment, device_layout,
+        rows, k, n, num_experts, num_clusters, backward, scaling_mode, token_alignment, device_layout,
     )  # fmt: skip
     compile_fn = _COMPILERS[cfg.backward, cfg.mxfp8]
     return register_function(fn_name, lambda: compile_fn(cfg), "EP dispatch grouped GEMM")

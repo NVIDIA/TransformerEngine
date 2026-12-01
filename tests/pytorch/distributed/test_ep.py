@@ -4,6 +4,7 @@
 """Pytest driver — spawns run_ep.py under torchrun and asserts the suite passed."""
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -15,14 +16,21 @@ WORKER = TEST_ROOT / "run_ep.py"
 LAUNCHER = TEST_ROOT / "run_test_ep.sh"
 
 
-def _count_launcher_passes() -> int:
-    # Count run_pass invocations so the outer timeout scales as passes are added.
-    n = 0
-    for line in LAUNCHER.read_text().splitlines():
-        s = line.strip()
-        if s.startswith("run_pass ") or s.startswith("run_pass\t"):
-            n += 1
-    return max(n, 1)
+def _launcher_budget_s(per_pass_s: int) -> int:
+    """Seconds the launcher's passes may take in total, as the launcher reports for the passes it
+    selects: each pass has its own timeout, and the overlap passes need longer than ``per_pass_s``.
+    """
+    proc = subprocess.run(
+        ["bash", str(LAUNCHER)],
+        env={**os.environ, "TEST_TIMEOUT_S": str(per_pass_s), "NVTE_TEST_EP_PRINT_BUDGET": "1"},
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    match = re.search(r"^EP_TEST_BUDGET_S=(\d+)$", proc.stdout, re.MULTILINE)
+    # No budget means the launcher skipped itself (too few GPUs, no NVLink) and runs nothing.
+    return int(match.group(1)) if match else 0
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 4, reason="EP requires >= 4 GPUs")
@@ -30,10 +38,10 @@ def test_multi_process_ep():
     """Launch the EP unit-test suite across all visible GPUs.
 
     Per-pass timeout stays short so a hang on any rank surfaces fast; the outer
-    pytest budget scales with the number of passes the launcher runs.
+    pytest budget is the sum of the per-pass timeouts the launcher selects.
     """
     per_pass_s = int(os.environ.get("NVTE_TEST_EP_TIMEOUT_S", "180"))
-    outer_s = per_pass_s * _count_launcher_passes() + 60
+    outer_s = _launcher_budget_s(per_pass_s) + 60
     proc = subprocess.run(
         ["bash", str(LAUNCHER)],
         env={**os.environ, "KEEP_EP_LOGS": "1", "TEST_TIMEOUT_S": str(per_pass_s)},

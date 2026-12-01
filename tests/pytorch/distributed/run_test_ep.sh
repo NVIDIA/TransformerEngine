@@ -39,6 +39,19 @@ SCRIPT="${SCRIPT_DIR}/run_ep.py"
 
 RET=0
 
+# With NVTE_TEST_EP_PRINT_BUDGET set, no pass runs: the launcher prints the time its passes may take.
+BUDGET_S=0
+# Seconds `timeout --kill-after` may add per pass.
+KILL_AFTER_S=10
+
+finish() {
+  if [ -n "${NVTE_TEST_EP_PRINT_BUDGET:-}" ]; then
+    echo "EP_TEST_BUDGET_S=${BUDGET_S}"
+    exit 0
+  fi
+  exit "${RET}"
+}
+
 # Run the suite once per IO mode. Modes can't be mixed in one process
 # (ep_bootstrap is once-per-process), so zero-copy gets its own run; only the
 # zero-copy-capable tests execute there (the rest self-skip).
@@ -54,11 +67,15 @@ run_pass() {
   # The overlap passes compile CuTeDSL GEMMs on first use and need a longer timeout.
   local timeout_s="${TEST_TIMEOUT_S}"
   if [ "${overlap}" = "1" ] && [ "${timeout_s}" -lt 600 ]; then timeout_s=600; fi
+  if [ -n "${NVTE_TEST_EP_PRINT_BUDGET:-}" ]; then
+    BUDGET_S=$((BUDGET_S + timeout_s + KILL_AFTER_S))
+    return
+  fi
   echo "=== Running ${SCRIPT} [${label}] on ${NUM_RANKS} GPUs (timeout=${timeout_s}s) ==="
   # setsid + kill-after so SIGKILL takes down the whole process group, not just torchrun.
   NVTE_EP_ZERO_COPY="${zc}" NVTE_EP_EAGER="${eager}" NVTE_EP_OVERFLOW="${overflow}" \
     NVTE_EP_MXFP8_PASS="${mxfp8}" NVTE_EP_FUSED_PREPARE_DISPATCH="${fused}" NVTE_EP_OVERLAP="${overlap}" \
-    setsid timeout --foreground --kill-after=10 --signal=TERM "${timeout_s}" \
+    setsid timeout --foreground --kill-after="${KILL_AFTER_S}" --signal=TERM "${timeout_s}" \
     torchrun --standalone --nnodes=1 --nproc-per-node="${NUM_RANKS}" \
     "${SCRIPT}" 2>&1 | tee "${log}"
   local rc=${PIPESTATUS[0]}
@@ -106,7 +123,7 @@ if [ "${NVTE_TEST_EP_CLASSIC_PG:-0}" = "1" ]; then
     exit 1
   fi
   TORCH_DIST_USE_NCCL2=0 run_pass "classic_pg" 0
-  exit $RET
+  finish
 fi
 
 run_pass "default" 0
@@ -129,6 +146,9 @@ run_pass "fused_mxfp8" 0 0 0 1 1
 
 # Overlapped MoE ops (ep_gemm.h, te.ops FusedMoE): alignment 256, capacity and eager IO. Run only
 # when the overlap is available (NVTE_ENABLE_CUTEDSL_BACKEND=1, NVTE_MOE_OVERLAP and SM 10.x).
+# TODO(phuonguyen): once TE builds CuTeDSL by default and ships the cuDNN FE grouped GEMM kernels,
+# set NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP here so the overlap passes run in CI
+# instead of self-skipping.
 PROBE_ERR=$(mktemp)
 OVERLAP_AVAILABLE=$(python3 -c \
   "import transformer_engine.pytorch.ep as ep; print(int(ep._moe_overlap_available()))" 2>"${PROBE_ERR}")
@@ -164,4 +184,4 @@ else
   done
 fi
 
-exit $RET
+finish
