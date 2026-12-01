@@ -1151,7 +1151,7 @@ def _sym_dispatch_buffers(device, quantizer: "Quantizer") -> Optional[MXFP8Tenso
 
         if not isinstance(quantizer, MXFP8Quantizer):
             raise NotImplementedError(
-                "The EP dispatch buffers support only MXFP8; " f"got {type(quantizer).__name__}."
+                f"The EP dispatch buffers support only MXFP8; got {type(quantizer).__name__}."
             )
         if not tex.ep_zero_copy_supported():
             return None

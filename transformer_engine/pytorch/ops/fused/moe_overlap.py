@@ -242,7 +242,8 @@ class FusedMoE(FusedOperation):
         _, fc1_op, _, fc2_op, _ = self.basic_ops
         if fc1_op.need_backward_dw() or fc2_op.need_backward_dw():
             raise RuntimeError(
-                "FusedMoE does not support delayed weight gradient computation (delay_wgrad_compute)."
+                "FusedMoE does not support delayed weight gradient computation"
+                " (delay_wgrad_compute)."
             )
         config = self.basic_ops[0].config
         if (
