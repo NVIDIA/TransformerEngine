@@ -276,6 +276,17 @@ def cross_entropy_tp_post_kernel(
 
 
 @triton.jit
+def _cross_entropy_grad(x, m, d_rcp, eps, is_target, grad_output, label_smoothing: tl.constexpr):
+    """FP32 derivative of the loss with respect to the logits x, given the row's maximum m and
+    the correctly rounded reciprocal d_rcp of its sum of exponentials. Both backward kernels
+    call it. Keep the explicit FMA: the compiler could fuse a separate multiply and add in one
+    kernel but not the other, and the kernels would then round the derivative differently."""
+    grad = tl.fma(tl.exp(x - m), d_rcp, -eps)
+    grad -= tl.where(is_target, 1 - label_smoothing, 0.0)
+    return grad * grad_output
+
+
+@triton.jit
 def cross_entropy_backward_kernel(
     saved_input_ptr,
     Y_ptr,
@@ -304,7 +315,7 @@ def cross_entropy_backward_kernel(
         return
 
     m = tl.load(stats_ptr + row * 2)
-    d = tl.load(stats_ptr + row * 2 + 1)
+    d_rcp = tl.math.div_rn(1.0, tl.load(stats_ptr + row * 2 + 1))
     grad_output = tl.load(grad_output_ptr + row * grad_output_stride).to(tl.float32)
     if reduce_loss:
         grad_output /= tl.load(n_non_ignore_ptr)
@@ -318,10 +329,9 @@ def cross_entropy_backward_kernel(
         offsets = i + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_cols
         x = tl.load(saved_input_ptr + offsets, mask=mask, other=float("-inf")).to(tl.float32)
-        grad = tl.exp(x - m) / d - eps
         is_target = target_is_local & (offsets == target_col)
-        grad -= tl.where(is_target, 1 - label_smoothing, 0.0)
-        tl.store(saved_input_ptr + offsets, grad * grad_output, mask=mask)
+        grad = _cross_entropy_grad(x, m, d_rcp, eps, is_target, grad_output, label_smoothing)
+        tl.store(saved_input_ptr + offsets, grad, mask=mask)
 
 
 @triton.jit
@@ -386,9 +396,9 @@ def cross_entropy_backward_mxfp8_kernel(
     """Derivative of a 32-row x BLOCK_COLS tile of this rank's vocabulary shard, written as
     MXFP8.
 
-    The derivative is computed as cross_entropy_backward_kernel computes it and rounded to the
-    input dtype (BF16), then quantized as TE's MXFP8 cast quantizes it: row-wise with 1x32
-    blocks along the vocabulary and column-wise with 32x1 blocks along the tokens. With
+    The derivative is computed by _cross_entropy_grad, as in cross_entropy_backward_kernel, and
+    rounded to the input dtype (BF16), then quantized as TE's MXFP8 cast quantizes it: row-wise
+    with 1x32 blocks along the vocabulary and column-wise with 32x1 blocks along the tokens. With
     SWIZZLED_SCALES, the scales are written in the GEMM-swizzled layout, where column-wise
     scales are swizzled as their transpose."""
     pid_r = tl.program_id(0)
@@ -399,7 +409,7 @@ def cross_entropy_backward_mxfp8_kernel(
 
     y = tl.load(Y_ptr + rows)
     m = tl.load(stats_ptr + rows * 2)
-    d = tl.load(stats_ptr + rows * 2 + 1)
+    d_rcp = tl.math.div_rn(1.0, tl.load(stats_ptr + rows * 2 + 1))
     grad_output = tl.load(grad_output_ptr + rows * grad_output_stride).to(tl.float32)
     if reduce_loss:
         grad_output = grad_output / tl.load(n_non_ignore_ptr)
@@ -408,9 +418,10 @@ def cross_entropy_backward_mxfp8_kernel(
     # Local column of the target; outside [0, n_cols) if another rank holds it.
     target_col = y - rank * n_cols
     x = tl.load(saved_input_ptr + offsets).to(tl.float32)
-    grad = tl.exp(x - m[:, None]) / d[:, None] - eps
-    grad -= tl.where(cols[None, :] == target_col[:, None], 1 - label_smoothing, 0.0)
-    grad = grad * grad_output[:, None]
+    is_target = cols[None, :] == target_col[:, None]
+    grad = _cross_entropy_grad(
+        x, m[:, None], d_rcp[:, None], eps, is_target, grad_output[:, None], label_smoothing
+    )
     grad = tl.where((y == ignore_idx)[:, None], 0.0, grad)
     grad = grad.to(saved_input_ptr.dtype.element_ty).to(tl.float32)
     grad_abs = tl.abs(grad)

@@ -822,6 +822,41 @@ def test_parallel_cross_entropy_mxfp8_grad_masked_logits(
 
 
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+@pytest.mark.parametrize("reduce_loss", [False, True], ids=["none", "mean"])
+def test_parallel_cross_entropy_mxfp8_grad_smoothed_rounding(reduce_loss, mxfp8_kernel_launches):
+    """The fused kernel rounds the smoothed derivative as the BF16 backward does. With unit-scale
+    logits, the softmax term is comparable to the smoothing term across the vocabulary, so a
+    difference in the last FP32 bit of the derivative would likely change some of the 33M MXFP8
+    bytes. The heavy-tailed logits of the other tests make most smoothed derivatives exactly
+    -eps times the loss gradient, which hides such differences."""
+
+    shape = (1024, 1, 32000)
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    values = torch.randn(shape, device="cuda", generator=generator).to(torch.bfloat16)
+    target = torch.randint(0, shape[-1], shape[:-1], device="cuda", generator=generator)
+    loss_grad = (
+        torch.full((1,), 0.37, device="cuda")
+        if reduce_loss
+        else torch.linspace(0.5, 1.5, target.numel(), device="cuda").reshape(target.shape)
+    )
+
+    def run(grad_quantizer):
+        logits = values.clone().requires_grad_()
+        loss = parallel_cross_entropy(
+            logits, target, 0.1, reduce_loss, grad_quantizer=grad_quantizer
+        )
+        loss.backward(loss_grad)
+        return logits.grad
+
+    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3)
+    ref_grad = run(None)
+    grad = run(quantizer)
+
+    assert mxfp8_kernel_launches.launches == 1
+    _assert_same_mxfp8_bytes(grad, quantizer(ref_grad))
+
+
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
 def test_parallel_cross_entropy_mxfp8_grad_dispatch(mxfp8_kernel_launches):
     """Inputs the fused kernel does not write still return the quantized gradient, and a
     non-contiguous BF16 input is fused, since forward saves a contiguous copy of it."""
@@ -929,9 +964,10 @@ def test_get_cross_entropy_grad_quantizer():
 
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
 @pytest.mark.parametrize("fp8_format", [Format.E4M3, Format.HYBRID], ids=["e4m3", "hybrid"])
+@pytest.mark.parametrize("label_smoothing", [0.0, 0.1], ids=["plain", "smoothed"])
 @pytest.mark.parametrize("overwrite_input", [False, True], ids=["safe", "destructive"])
 def test_parallel_cross_entropy_mxfp8_grad_lm_head(
-    fp8_format, overwrite_input, mxfp8_kernel_launches
+    fp8_format, label_smoothing, overwrite_input, mxfp8_kernel_launches
 ):
     """An MXFP8 linear layer followed by the loss gets the same input and weight gradients when
     the loss returns the MXFP8 gradient of the logits, quantized as the layer's recipe
@@ -952,6 +988,7 @@ def test_parallel_cross_entropy_mxfp8_grad_lm_head(
         loss = parallel_cross_entropy(
             logits,
             target,
+            label_smoothing,
             overwrite_input=overwrite_input,
             grad_quantizer=grad_quantizer,
         )
