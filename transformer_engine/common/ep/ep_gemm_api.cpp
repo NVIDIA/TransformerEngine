@@ -63,9 +63,6 @@ size_t combine_chunk(size_t n) {
   return n % 1024 == 0 ? 1024 : whole_row_chunk(n);
 }
 
-// The combine (or dispatch backward) starts at the GEMM's entry and waits on its chunk flags.
-constexpr bool kCombineAtGemmEntry = true;
-
 // Group and layer state checked by every entry point.
 struct EpGemmContext {
   ep::EPBackend& backend;
@@ -147,7 +144,7 @@ ep::EpCombineGemmConfig combine_fwd_config(const EpGemmContext& ctx, size_t rows
                                  num_experts,
                                  ctx.num_clusters,
                                  combine_chunk(n),
-                                 kCombineAtGemmEntry,
+                                 true,
                                  false,
                                  scaling_mode,
                                  ctx.alignment(),
@@ -450,7 +447,7 @@ void launch_requant(NVTETensor t, const GemmScratch& scratch, size_t rows, size_
 }
 
 // Bytes of the chained weight-gradient workspace of a backward GEMM over num_experts slabs of
-// [m, n], as make_wgrad sizes it; the max over the output precisions, which the query does not know.
+// [m, n], as make_wgrad sizes it; the max over the output precisions, which the query lacks.
 size_t wgrad_workspace_bytes(const EpGemmContext& ctx, size_t rows, size_t m, size_t n,
                              size_t num_experts, NVTEScalingMode scaling_mode) {
   const size_t routed_tokens =
@@ -501,8 +498,8 @@ size_t nvte_ep_overlap_prepare(size_t hidden_dim, size_t ffn_dim, size_t num_loc
   const NVTEScalingMode mx = mxfp8 != 0 ? NVTE_MXFP8_1D_SCALING : NVTE_DELAYED_TENSOR_SCALING;
   const bool wg = with_weight_grad != 0;
   size_t need = 0;
-  // Largest scratch of a call whose GEMM uses `config`; unit_probs sizes the per-row ones buffer and
-  // wgrad the weight-gradient workspace.
+  // Largest scratch of a call whose GEMM uses `config`; unit_probs sizes the per-row ones buffer
+  // and wgrad the weight-gradient workspace.
   const auto consider = [&](const auto& config, bool unit_probs, size_t wgrad) {
     need = std::max(
         need, scratch_layout(gemm_workspace_bytes(config), ne, rows, unit_probs, wgrad).total);
@@ -536,7 +533,7 @@ size_t nvte_ep_overlap_prepare(size_t hidden_dim, size_t ffn_dim, size_t num_loc
     const size_t wgrad = wg ? wgrad_workspace_bytes(ctx, rows, 2 * ffn_dim, hidden_dim, ne, mx) : 0;
     consider(ep::EpCombineGemmConfig{rows, 2 * ffn_dim, hidden_dim, ne,
                                      wg ? ctx.all_clusters : ctx.num_clusters, n_chunk,
-                                     !plain && kCombineAtGemmEntry, true, mx, ctx.alignment()},
+                                     !plain, true, mx, ctx.alignment()},
              true, wgrad);
   }
   return need;
@@ -953,8 +950,8 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   const bool requant =
       wgrad && mxfp8 && nvte_get_tensor_param(wgrad_input, kNVTERowwiseData).data_ptr != nullptr;
   // With the weight gradient the dispatch backward starts behind the weight gradient's base, which
-  // waits for the GEMM to complete: the GEMM publishes nothing and runs in the stock tile order, and
-  // the one flag of the whole row is reset to 0, published.
+  // waits for the GEMM to complete: the GEMM publishes nothing and runs in the stock tile order,
+  // and the one flag of the whole row is reset to 0, published.
   const bool plain = wgrad && ctx.num_clusters > 0;
   const size_t n_chunk = plain ? 0 : combine_chunk(hidden);
   const size_t chunk = plain ? whole_row_chunk(hidden) : n_chunk;
@@ -968,7 +965,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
                                        num_experts,
                                        wgrad ? ctx.all_clusters : ctx.num_clusters,
                                        n_chunk,
-                                       !plain && kCombineAtGemmEntry,
+                                       !plain,
                                        true,
                                        scaling_mode,
                                        ctx.alignment()};

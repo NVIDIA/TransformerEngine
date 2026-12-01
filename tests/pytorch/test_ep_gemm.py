@@ -138,8 +138,7 @@ def _run_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layo
     [
         (TILE, False, [2 * TILE, TILE, 0, 3 * TILE]),
         (TILE, True, [2 * TILE, TILE, 0, 3 * TILE]),
-        # TODO(phuonguyen): cuDNN FE has no tail-tile kernels yet; restore the 64/128 alignment
-        # cases (experts padded below a full tile) once they land.
+        # TODO(phuonguyen): add the 64/128 alignment cases once cuDNN FE has tail-tile kernels.
     ],
 )
 @pytest.mark.parametrize("tail_clusters", [0, 4])
@@ -218,8 +217,7 @@ def _run_combine(rows_per_expert, rows_alignment, mxfp8, backward):
         (False, True, TILE, [2 * TILE, TILE, 0, 3 * TILE]),
         (True, False, TILE, [2 * TILE, TILE, 0, 3 * TILE]),
         (True, True, TILE, [2 * TILE, TILE, 0, 3 * TILE]),
-        # TODO(phuonguyen): cuDNN FE has no tail-tile kernels yet; restore the 128 alignment case
-        # once they land.
+        # TODO(phuonguyen): add the 128 alignment case once cuDNN FE has tail-tile kernels.
     ],
 )
 def test_combine_gemm_matches_reference(backward, mxfp8, rows_alignment, rows_per_expert):

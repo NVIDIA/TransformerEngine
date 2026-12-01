@@ -9,7 +9,7 @@ CUDA-graph modes. Launch with torchrun, one process per GPU:
 
 The op fuses an MoE MLP (dispatch, GroupedLinear, ScaledSwiGLU, GroupedLinear, combine) so the
 NCCL EP dispatch and combine overlap the expert GEMMs. Requires SM 10.0 or 10.3, an EP group
-within one NVLink domain, NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP. The defaults match
+within one NVLink domain, NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1. The defaults match
 the DeepSeek-V3 EP4 shape.
 """
 

@@ -28,7 +28,7 @@
  *  Requirements (all calls):
  *    - SM 10.0, 10.3 or 10.7; EP within one NVLink domain; num_comm_sms > 0; zero_copy off.
  *    - dispatch_output_per_expert_alignment: bfloat16 is 64, 128 or 256; MXFP8 is 256, or 128
- *      except on SM 10.7.
+ *      except on SM 10.7. The cuDNN FE kernels run alignment 256 only until they have tail tiles.
  *    - NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1.
  *    - MXFP8: hidden_dim a multiple of 512, ffn_dim a multiple of 256.
  *    - First call per shape compiles its GEMM: run it at warmup, outside CUDA graph capture.

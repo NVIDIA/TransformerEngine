@@ -84,8 +84,8 @@ class FusedMoE(FusedOperation):
       - Recipe of none or ``MXFP8BlockScaling``.
 
     Notes:
-      - With the overlap enabled (``NVTE_MOE_OVERLAP``), a ``Sequential`` of these ops that does not
-        meet the requirements raises an error naming the reason, instead of running unfused.
+      - With the overlap enabled (``NVTE_MOE_OVERLAP=1``), a ``Sequential`` of these ops that does
+        not meet the requirements raises an error naming the reason, instead of running unfused.
       - Each GEMM allocates a small uint8 workspace for its flags and state in the binding, freed
         after the call; the calls of an EP group must run on one CUDA stream.
       - With a fixed receive capacity the op can be captured in a CUDA graph after a warmup call;
@@ -865,22 +865,17 @@ def _moe_overlap_unsupported_reason(
     """
     if not FusedMoE.is_supported():
         reason = (
-            "needs SM 10.0, 10.3 or 10.7, NVTE_ENABLE_CUTEDSL_BACKEND=1, NVTE_MOE_OVERLAP and"
+            "needs SM 10.0, 10.3 or 10.7, NVTE_ENABLE_CUTEDSL_BACKEND=1, NVTE_MOE_OVERLAP=1 and"
             " the BF16 cuDNN grouped GEMM kernels"
         )
         mismatch = _gemm_interface_reason() if _moe_overlap_available() else None
         return f"{reason}: {mismatch}" if mismatch else reason
     if config.payload_dtype is not torch.bfloat16:
         return "needs a BF16 payload"
-    alignments = (64, 128, _TILE)
-    if isinstance(recipe, MXFP8BlockScaling):
-        # The SM 10.7 MXFP8 GEMMs have no tail tiles.
-        alignments = (_TILE,) if get_device_compute_capability() == (10, 7) else (128, _TILE)
     # TODO(phuonguyen): the cuDNN FE grouped GEMMs have no tail-tile kernels, so every expert must
-    # pad to a full 256-row tile. Delete this line to restore 64/128 alignment once tail-tiles land.
-    alignments = (_TILE,)
-    if config.alignment not in alignments:
-        return f"the EP alignment must be one of {alignments}"
+    # pad to a full 256-row tile. Accept 64/128 alignment again once tail-tiles land.
+    if config.alignment != _TILE:
+        return f"the EP alignment must be {_TILE}"
     if config.zero_copy:
         return "zero-copy EP is not supported"
     if recipe is not None:

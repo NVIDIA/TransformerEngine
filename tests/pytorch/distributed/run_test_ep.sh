@@ -99,7 +99,7 @@ run_pass() {
       echo "[${label}] SKIPPED: NCCL EP has no backward SM budgets"
     elif [ "${executed}" -lt "${NUM_RANKS}" ]; then
       echo "[${label}] ERROR: the fused overlap ops ran on ${executed} of ${NUM_RANKS} ranks;" \
-        "set NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP"
+        "set NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1"
       RET=1
     fi
   fi
@@ -145,9 +145,9 @@ run_pass "fused_overflow" 0 0 1 0 1
 run_pass "fused_mxfp8" 0 0 0 1 1
 
 # Overlapped MoE ops (ep_gemm.h, te.ops FusedMoE): alignment 256, capacity and eager IO. Run only
-# when the overlap is available (NVTE_ENABLE_CUTEDSL_BACKEND=1, NVTE_MOE_OVERLAP and SM 10.x).
+# when the overlap is available (NVTE_ENABLE_CUTEDSL_BACKEND=1, NVTE_MOE_OVERLAP=1 and SM 10.x).
 # TODO(phuonguyen): once TE builds CuTeDSL by default and ships the cuDNN FE grouped GEMM kernels,
-# set NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP here so the overlap passes run in CI
+# set NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1 here so the overlap passes run in CI
 # instead of self-skipping.
 PROBE_ERR=$(mktemp)
 OVERLAP_AVAILABLE=$(python3 -c \
@@ -157,13 +157,14 @@ if [ $? -ne 0 ]; then
   OVERLAP_AVAILABLE=0
   # A failed probe is not "unsupported": when the overlap was requested it is a failure.
   if [ "${NVTE_MOE_OVERLAP:-0}" != "0" ]; then
-    echo "ERROR: the overlap availability probe failed with NVTE_MOE_OVERLAP set"
+    echo "ERROR: the overlap availability probe failed with NVTE_MOE_OVERLAP=1"
     RET=1
   fi
 fi
 rm -f "${PROBE_ERR}"
 if [ "${OVERLAP_AVAILABLE}" != "1" ]; then
-  echo "Overlapped MoE ops unavailable (needs NVTE_ENABLE_CUTEDSL_BACKEND=1, NVTE_MOE_OVERLAP, SM 10.x); SKIPPING overlap passes."
+  echo "Overlapped MoE ops unavailable (needs NVTE_ENABLE_CUTEDSL_BACKEND=1, NVTE_MOE_OVERLAP=1," \
+    "SM 10.x); SKIPPING overlap passes."
 else
   run_pass "overlap" 0 0 0 1 0 1
   run_pass "overlap_eager" 0 1 0 1 0 1
