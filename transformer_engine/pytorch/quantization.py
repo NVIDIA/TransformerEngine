@@ -175,10 +175,9 @@ def _compute_mxfp8_support() -> Tuple[bool, str]:
 
 
 def _compute_mxfp4_support() -> Tuple[bool, str]:
-    """Return if MXFP4 with MXFP8 execution is available."""
-    mxfp8_supported, reason = check_mxfp8_support()
-    if not mxfp8_supported:
-        return False, reason
+    """Return if MXFP4 support is available."""
+    if get_device_compute_capability() < (10, 0):
+        return False, "Device compute capability 10.0 or higher required for MXFP4 execution."
     if float(torch.version.cuda) < 12.8:
         return False, "CUDA 12.8 or newer required for MXFP4 execution."
     return True, ""
@@ -221,7 +220,7 @@ def check_mxfp8_support() -> Tuple[bool, str]:
 
 @torch.compiler.assume_constant_result
 def check_mxfp4_support() -> Tuple[bool, str]:
-    """Return if MXFP4 with MXFP8 execution is available."""
+    """Return if MXFP4 support is available."""
     global _MXFP4_SUPPORT
     if _MXFP4_SUPPORT is None:
         _MXFP4_SUPPORT = _compute_mxfp4_support()
@@ -417,10 +416,11 @@ def is_mxfp8_available(return_reason: bool = False) -> Union[bool, Tuple[bool, s
 
 def is_mxfp4_available(return_reason: bool = False) -> Union[bool, Tuple[bool, str]]:
     """
-    Determine if support is available for MXFP4 with MXFP8 execution.
+    Determine if MXFP4 support is available.
 
-    Requires an MXFP8-compatible GPU and CUDA 12.8 or newer, as reported
-    by ``torch.version.cuda``.
+    Requires device compute capability 10.0 or higher and CUDA 12.8 or newer,
+    as reported by ``torch.version.cuda``. Operations that also use MXFP8
+    must check MXFP8 support separately.
 
     Parameters
     ----------
