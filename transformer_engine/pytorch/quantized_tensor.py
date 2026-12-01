@@ -397,7 +397,7 @@ def restore_from_saved(
             count = len(tensor.inner_names)
             inner = dict(zip(tensor.inner_names, saved_tensors[offset : offset + count]))
             tensor_objects.append(
-                QuantizedTensorStorage.__tensor_unflatten__(inner, tensor.metadata, None, None)
+                tensor.metadata["cls"].__tensor_unflatten__(inner, tensor.metadata, None, None)
             )
             offset += count
         else:
