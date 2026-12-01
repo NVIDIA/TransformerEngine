@@ -15,6 +15,7 @@ from torch.distributed._tensor import DTensor
 import transformer_engine_torch as tex
 from transformer_engine.pytorch.tensor.float8_tensor import Float8Tensor, Float8Quantizer
 from transformer_engine.pytorch.quantized_tensor import QuantizedTensor
+from transformer_engine.pytorch.device import te_device_type
 from ..constants import DType
 from .multi_tensor_apply import multi_tensor_applier
 
@@ -57,7 +58,8 @@ class FusedAdam(torch.optim.Optimizer):
 
     :class:`te.optimizers.FusedAdam` may be used with or without Amp.
 
-    Adam was been proposed in `Adam: A Method for Stochastic Optimization`_.
+    Adam was proposed in `Adam: A Method for Stochastic Optimization
+    <https://arxiv.org/abs/1412.6980>`__.
 
     Arguments:
         params (iterable): iterable of parameters to optimize or dicts defining
@@ -69,8 +71,9 @@ class FusedAdam(torch.optim.Optimizer):
             numerical stability. (default: 1e-8)
         weight_decay (float, optional): weight decay (L2 penalty) (default: 0)
         amsgrad (boolean, optional): whether to use the AMSGrad variant of this
-            algorithm from the paper `On the Convergence of Adam and Beyond`_
-            (default: False) NOT SUPPORTED in FusedAdam!
+            algorithm from the paper `On the Convergence of Adam and Beyond
+            <https://openreview.net/forum?id=ryQu7f-RZ>`__ (default: False).
+            NOT SUPPORTED in FusedAdam!
         bias_correction (bool, optional): apply correction factor to
             moment estimates. (default: True)
         adam_w_mode (boolean, optional): Apply L2 regularization or weight decay
@@ -78,7 +81,7 @@ class FusedAdam(torch.optim.Optimizer):
         capturable (bool, optional): whether to use the version of the optimizer
             that can be used with CUDA Graphs. (default: False)
         master_weights (bool, optional): whether to maintain FP32 master weights
-           in the optimizer with FP16/BF16 mixed precision training.
+            in the optimizer with FP16/BF16 mixed precision training.
             (default: False)
         master_weight_dtype (torch.dtype, optional): The dtype of master weights.
             If master_weights is False, this will be ignored. It can be one of
@@ -105,12 +108,6 @@ class FusedAdam(torch.optim.Optimizer):
             when param type is BF16 and master weight type is FP32, no effect otherwise.
             Useful memory saving optimization.
             (default: False)
-
-
-    .. _Adam - A Method for Stochastic Optimization:
-        https://arxiv.org/abs/1412.6980
-    .. _On the Convergence of Adam and Beyond:
-        https://openreview.net/forum?id=ryQu7f-RZ
     """
 
     def __init__(
@@ -190,7 +187,7 @@ class FusedAdam(torch.optim.Optimizer):
             self._step_supports_amp_scaling = True
 
         # Skip buffer
-        self._dummy_overflow_buf = torch.tensor([0], dtype=torch.int, device="cuda")
+        self._dummy_overflow_buf = torch.tensor([0], dtype=torch.int, device=te_device_type())
         self.multi_tensor_adam = tex.multi_tensor_adam
         self.multi_tensor_adam_param_remainder = tex.multi_tensor_adam_param_remainder
         self.multi_tensor_adam_fp8 = tex.multi_tensor_adam_fp8
@@ -478,6 +475,83 @@ class FusedAdam(torch.optim.Optimizer):
                 else:
                     master = local_param.clone().detach().float()
                 self.set_scaled_state(param, "master_param", master)
+
+    @torch.no_grad()
+    def update_param(self, param: torch.nn.Parameter, values: torch.Tensor) -> None:
+        """Update parameter values.
+
+        Also update optimizer state for master weights, if needed.
+        Other optimizer state is initialized if needed, but otherwise
+        not affected.
+
+        Parameters
+        ----------
+        param : torch.nn.Parameter
+            A parameter belonging to this optimizer (the parameter object itself,
+            not ``param.data`` or another view of it).
+        values : torch.Tensor
+            Update values. Shape must match ``param``. If a DTensor is
+            provided, it must have the same device mesh, placements,
+            and global shape as ``param``.
+        """
+        # Unpack DTensor if needed
+        local_param = param._local_tensor if isinstance(param, DTensor) else param
+        local_values = values._local_tensor if isinstance(values, DTensor) else values
+
+        # Check for invalid configurations
+        if not any(p is param for group in self.param_groups for p in group["params"]):
+            raise ValueError("param is not managed by this optimizer.")
+        if isinstance(values, DTensor) and (
+            not isinstance(param, DTensor)
+            or values.device_mesh != param.device_mesh
+            or values.placements != param.placements
+            or values.shape != param.shape
+        ):
+            raise ValueError(
+                "DTensor values must have the same "
+                "device mesh, placements, and shape as the parameter."
+            )
+        if local_values.shape != local_param.shape:
+            raise ValueError(
+                f"Attempted to update param with shape={tuple(local_param.shape)} "
+                f"using values with shape={tuple(local_values.shape)}."
+            )
+        store_remainders = self.store_param_remainders and param.dtype == torch.bfloat16
+        if store_remainders:
+            if not self.master_weights:
+                raise RuntimeError("Parameter remainders require master_weights=True")
+            if isinstance(local_param, QuantizedTensor):
+                raise ValueError(
+                    "Parameter remainders require non-quantized BF16 parameters "
+                    f"(param type is {local_param.__class__.__name__})."
+                )
+
+        # Initialize optimizer state if needed
+        for name in ("exp_avg", "exp_avg_sq"):
+            if name not in self.state[param]:
+                self._initialize_state(param, name, zero_buffer=True)
+
+        # Handle optimizer state with BF16 remainder optimization
+        if store_remainders:
+            bits = local_values.float().contiguous().view(torch.int32)
+            remainders = bits.to(torch.int16)
+            high_bits = (bits >> 16).to(torch.int16) + (remainders < 0).to(torch.int16)
+            local_param.copy_(high_bits.view(torch.bfloat16))
+            self.set_scaled_state(param, "master_param", remainders)
+            return
+
+        # Update parameter
+        local_param.copy_(local_values)
+
+        # Update master weights
+        if self.master_weights:
+            local_values = local_values.to(
+                device=local_param.device,
+                dtype=torch.float32,
+                # set_scaled_state may modify inputs in-place with non-FP32 masters
+                copy=self.master_weight_dtype != torch.float32,
+            )
+            self.set_scaled_state(param, "master_param", local_values)
 
     def state_dict(self):
         """Override the state_dict() of pytorch. Before returning the state_dict, cast all

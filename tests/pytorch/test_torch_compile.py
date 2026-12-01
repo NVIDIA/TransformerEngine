@@ -22,6 +22,7 @@ try:
 except ImportError:  # pragma: no cover
     counters = None
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+from torch._dynamo.testing import CompileCounterWithBackend
 
 try:
     from torch._opaque_base import OpaqueBaseMeta
@@ -45,8 +46,14 @@ import transformer_engine_torch as tex
 from transformer_engine.common import recipe
 from transformer_engine.pytorch.constants import FP8FwdTensorIdx, FP8BwdTensorIdx
 from transformer_engine.pytorch.module.base import TransformerEngineBaseModule
+from transformer_engine.pytorch.module import (
+    linear as linear_module,
+    layernorm_linear as layernorm_linear_module,
+    layernorm_mlp as layernorm_mlp_module,
+)
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager, QuantizerRole
 from transformer_engine.pytorch.ops.basic.basic_linear import BasicLinear
+from transformer_engine.pytorch.ops.basic.bias import BiasBwdArgs
 from transformer_engine.pytorch.ops.fuser import OperationFuser
 from transformer_engine.pytorch.ops.op import BasicOperation, OperationContext
 from transformer_engine.pytorch.tensor.float8_tensor import Float8CurrentScalingQuantizer
@@ -59,6 +66,7 @@ from transformer_engine.pytorch.quantized_tensor import (
     Quantizer,
 )
 from transformer_engine.pytorch.dynamo import TensorSpec, to_tensor_spec
+from transformer_engine.pytorch.dynamo.fake import fake_bgrad
 from transformer_engine.pytorch import (
     is_fp8_available,
     is_mxfp8_available,
@@ -127,7 +135,8 @@ if fp8_block_scaling_available:
 if mxfp8_available:
     _all_recipes.append(recipe.MXFP8BlockScaling())
 if nvfp4_available:
-    _all_recipes.append(recipe.NVFP4BlockScaling())
+    # Disable stochastic rounding for exact eager/compiled comparisons.
+    _all_recipes.append(recipe.NVFP4BlockScaling(disable_stochastic_rounding=True))
     _all_recipes.append(nvfp4_4over6())
     _all_recipes.append(nvfp4_row_scaled())
 
@@ -173,30 +182,75 @@ def _assert_no_cudagraph_skips(enabled: bool):
 _EAGER_ATOL, _EAGER_RTOL = 0.0, 0.0
 
 
-def _assert_close_eager_compiled(fn, compiled, model, base):
-    """Run ``fn`` eagerly and ``compiled`` on identical inputs; assert the
-    forward output and the input / weight / bias gradients match."""
+def _flatten_outputs(out):
+    return list(out) if isinstance(out, (tuple, list)) else [out]
+
+
+def _assert_close_eager_compiled(fn, compiled, model, base, *, dynamic_batch=False):
+    """Run ``fn`` eagerly and ``compiled`` on identical inputs; assert every
+    forward output and the input / parameter gradients match."""
     inp_eager = base.detach().clone().requires_grad_(True)
     model.zero_grad(set_to_none=True)
-    out_eager = fn(inp_eager)
-    out_eager.sum().backward()
-    ref_out = out_eager.detach().clone()
-    ref_wgrad = model.weight.grad.detach().clone()
+    outs_eager = _flatten_outputs(fn(inp_eager))
+    sum(o.sum() for o in outs_eager).backward()
+    ref_outs = [o.detach().clone() for o in outs_eager]
     ref_igrad = inp_eager.grad.detach().clone()
-    # bias=False keeps a 0-element ``bias`` around; grad is None then.
-    ref_bgrad = model.bias.grad.detach().clone() if model.bias.grad is not None else None
+    ref_pgrads = {
+        name: p.grad.detach().clone() for name, p in model.named_parameters() if p.grad is not None
+    }
 
     inp_compiled = base.detach().clone().requires_grad_(True)
+    if dynamic_batch:
+        torch._dynamo.mark_dynamic(inp_compiled, 0)
     model.zero_grad(set_to_none=True)
     # Clone before a later cuda-graph replay overwrites the static output buffer.
-    out_compiled = compiled(inp_compiled).clone()
-    out_compiled.sum().backward()
+    outs_compiled = [o.clone() for o in _flatten_outputs(compiled(inp_compiled))]
+    sum(o.sum() for o in outs_compiled).backward()
 
-    torch.testing.assert_close(out_compiled, ref_out, atol=_EAGER_ATOL, rtol=_EAGER_RTOL)
+    assert len(outs_compiled) == len(ref_outs)
+    for out, ref in zip(outs_compiled, ref_outs):
+        torch.testing.assert_close(out, ref, atol=_EAGER_ATOL, rtol=_EAGER_RTOL)
     torch.testing.assert_close(inp_compiled.grad, ref_igrad, atol=_EAGER_ATOL, rtol=_EAGER_RTOL)
-    torch.testing.assert_close(model.weight.grad, ref_wgrad, atol=_EAGER_ATOL, rtol=_EAGER_RTOL)
-    if ref_bgrad is not None:
-        torch.testing.assert_close(model.bias.grad, ref_bgrad, atol=_EAGER_ATOL, rtol=_EAGER_RTOL)
+    pgrads = {name: p.grad for name, p in model.named_parameters() if p.grad is not None}
+    assert pgrads.keys() == ref_pgrads.keys()
+    for name, ref in ref_pgrads.items():
+        torch.testing.assert_close(
+            pgrads[name], ref, atol=_EAGER_ATOL, rtol=_EAGER_RTOL, msg=f"grad mismatch: {name}"
+        )
+
+
+def _run_module_compile_test(model, fp8_recipe, compile_mode, in_features, dtype=torch.bfloat16):
+    device = "cuda"
+
+    def fn(inp):
+        if fp8_recipe is None:
+            return model(inp)
+        with te.autocast(recipe=fp8_recipe):
+            return model(inp)
+
+    torch._dynamo.reset()
+    if compile_mode == "reduce-overhead":
+        warm = torch.randn(32, in_features, dtype=dtype, device=device, requires_grad=True)
+        outs = _flatten_outputs(fn(warm))
+        sum(o.sum() for o in outs).backward()
+        model.zero_grad(set_to_none=True)
+    compiled = torch.compile(fn, fullgraph=True, mode=compile_mode)
+
+    n_iters = 3 if compile_mode == "reduce-overhead" else 1
+    with _assert_no_cudagraph_skips(compile_mode == "reduce-overhead"):
+        for _ in range(n_iters):
+            base = torch.randn(32, in_features, dtype=dtype, device=device)
+            _assert_close_eager_compiled(fn, compiled, model, base)
+
+
+_LINEAR_MODULES = ["Linear", "LayerNormLinear", "LayerNormMLP"]
+
+
+def _make_module(module, *, dtype=torch.bfloat16, device="cuda", **kwargs):
+    """Small module with dimensions suitable for FP8 GEMMs."""
+    return getattr(te, module)(
+        64, 128 if module == "LayerNormMLP" else 32, params_dtype=dtype, device=device, **kwargs
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1321,9 +1375,10 @@ def test_get_attention_backend_traceable(monkeypatch):
     """get_attention_backend must trace under torch.compile(fullgraph=True)
     without graph breaks. The compiled selection must stay consistent with
     eager when NVTE_* env vars flip (dynamo guards on os.environ) and when
-    attention params change, and the baked tex.get_fused_attn_backend result
+    attention params change, and the baked Python get_fused_attn_backend result
     must drive the selection."""
     from transformer_engine.pytorch.attention.dot_product_attention import utils as dpa_utils
+    from transformer_engine.pytorch.cpp_extensions import fused_attn
 
     def fn(x, params):
         (
@@ -1401,9 +1456,9 @@ def test_get_attention_backend_traceable(monkeypatch):
     # guard on the wrapped function).
     monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
     monkeypatch.setattr(
-        dpa_utils.tex,
+        fused_attn,
         "get_fused_attn_backend",
-        lambda *args: (tex.NVTE_Fused_Attn_Backend.NVTE_No_Backend, "disabled by test"),
+        lambda _config: (dpa_utils.FusedAttnBackend.No_Backend, "disabled by test"),
     )
 
     def fn_no_backend(x, params):
@@ -1927,7 +1982,7 @@ def test_to_tensor_spec_quantized(factory, shape):
 
 
 # ---------------------------------------------------------------------------
-# te.Linear
+# te.Linear / te.LayerNormLinear / te.LayerNormMLP
 # ---------------------------------------------------------------------------
 
 
@@ -1935,20 +1990,62 @@ def test_to_tensor_spec_quantized(factory, shape):
 @pytest.mark.parametrize("compile_mode", _compile_modes)
 @pytest.mark.parametrize(
     "fp8_recipe",
-    [None, *_all_recipes],
+    [None, *_all_recipes]
+    + (
+        [
+            recipe.CustomRecipe(
+                qfactory=lambda _role: Float8CurrentScalingQuantizer(
+                    tex.DType.kFloat8E4M3, device="cuda"
+                )
+            )
+        ]
+        if fp8_available
+        else []
+    ),
     ids=lambda r: "bf16" if r is None else type(r).__name__,
 )
-def test_te_linear_compiles(fp8_recipe, compile_mode):
-    """
-    torch.compile(fullgraph=True) of ``te.Linear`` under every built-in
-    recipe (plus the bf16-only baseline with no autocast), for both the default
-    backend and ``mode="reduce-overhead"`` (CUDA-graph trees).
-    """
-    dtype = torch.bfloat16
-    device = "cuda"
+@pytest.mark.parametrize("module", _LINEAR_MODULES)
+def test_te_modules_compile(module, fp8_recipe, compile_mode):
+    """Fullgraph forward/backward agrees with eager across modules, recipes and modes."""
+    if module == "LayerNormMLP" and getattr(fp8_recipe, "backward_override", None) is not None:
+        pytest.skip("LayerNormMLP does not support backward_override, including in eager mode")
+    model = _make_module(module)
+    _run_module_compile_test(model, fp8_recipe, compile_mode, 64)
 
-    # FP8 GEMMs require leading dimensions divisible by 16.
-    model = te.Linear(64, 32, params_dtype=dtype, device=device)
+
+_non_2d_cases = [
+    pytest.param((64,), None, id="rank1-bf16"),
+    pytest.param((2, 4, 4, 64), None, id="rank4-bf16"),
+    *(
+        pytest.param(
+            (2, 4, 16, 128) if isinstance(r, recipe.Float8BlockScaling) else (2, 4, 4, 64),
+            r,
+            id=f"rank4-{recipe_id(r)}",
+        )
+        for r in _all_recipes
+    ),
+    *(
+        pytest.param((2, 4, 8, 64), r, id=f"rank4-aligned-{recipe_id(r)}")
+        for r in _all_recipes
+        if isinstance(r, recipe.NVFP4BlockScaling) and not r.disable_rht
+    ),
+]
+
+
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+@pytest.mark.parametrize("compile_mode", _compile_modes)
+@pytest.mark.parametrize("module", _LINEAR_MODULES)
+@pytest.mark.parametrize("input_shape, fp8_recipe", _non_2d_cases)
+def test_te_modules_compile_non_2d_input(input_shape, fp8_recipe, module, compile_mode):
+    """Compiled modules preserve non-matrix activation shapes and gradients."""
+    if module == "LayerNormMLP" and getattr(fp8_recipe, "backward_override", None) is not None:
+        pytest.skip("LayerNormMLP does not support backward_override, including in eager mode")
+    dtype = torch.bfloat16
+    if isinstance(fp8_recipe, recipe.Float8BlockScaling):
+        out_features = 256 if module == "LayerNormMLP" else 128
+        model = getattr(te, module)(128, out_features, params_dtype=dtype, device="cuda")
+    else:
+        model = _make_module(module, dtype=dtype)
 
     def fn(inp):
         if fp8_recipe is None:
@@ -1960,34 +2057,48 @@ def test_te_linear_compiles(fp8_recipe, compile_mode):
     if compile_mode == "reduce-overhead":
         _cudagraph_warmup(
             fn,
-            torch.randn(32, 64, dtype=dtype, device=device, requires_grad=True),
+            torch.randn(input_shape, dtype=dtype, device="cuda", requires_grad=True),
             backward=True,
         )
         model.zero_grad(set_to_none=True)
     compiled = torch.compile(fn, fullgraph=True, mode=compile_mode)
 
-    # Iterate a few times so reduce-overhead actually replays a captured graph.
-    n_iters = 3 if compile_mode == "reduce-overhead" else 1
     with _assert_no_cudagraph_skips(compile_mode == "reduce-overhead"):
-        for _ in range(n_iters):
-            base = torch.randn(32, 64, dtype=dtype, device=device)
+        for _ in range(3 if compile_mode == "reduce-overhead" else 1):
+            base = torch.randn(input_shape, dtype=dtype, device="cuda")
             _assert_close_eager_compiled(fn, compiled, model, base)
 
 
 @pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
 @pytest.mark.parametrize("compile_mode", _compile_modes)
 @pytest.mark.parametrize(
-    "input_shape",
-    [(64,), (2, 4, 4, 64)],
-    ids=["rank1", "rank4"],
+    "fp8_recipe,input_shape",
+    [
+        pytest.param(None, (64,), id="bf16-rank1"),
+        pytest.param(None, (2, 4, 4, 64), id="bf16-rank4"),
+    ]
+    + [
+        pytest.param(fp8_recipe, shape, id=f"{name}-{shape}")
+        for name, fp8_recipe in (
+            ("nvfp4", recipe.NVFP4BlockScaling()),
+            ("nvfp4-no-rht", recipe.NVFP4BlockScaling(disable_rht=True)),
+        )
+        for shape in ((1, 128, 128), (2, 4, 16, 128))
+    ],
 )
-def test_te_linear_compiles_non_2d_input(input_shape, compile_mode):
+def test_te_linear_compiles_non_2d_input(fp8_recipe, input_shape, compile_mode):
     """Compiled Linear preserves non-matrix activation shapes in forward and backward."""
+    if isinstance(fp8_recipe, recipe.NVFP4BlockScaling) and not nvfp4_available:
+        pytest.skip(reason_for_no_nvfp4)
     dtype = torch.bfloat16
-    model = te.Linear(64, 32, params_dtype=dtype, device="cuda")
+    out_features = 32 if fp8_recipe is None else 128
+    model = te.Linear(input_shape[-1], out_features, params_dtype=dtype, device="cuda")
 
     def fn(inp):
-        return model(inp)
+        if fp8_recipe is None:
+            return model(inp)
+        with te.autocast(recipe=fp8_recipe):
+            return model(inp)
 
     torch._dynamo.reset()
     if compile_mode == "reduce-overhead":
@@ -2008,37 +2119,15 @@ def test_te_linear_compiles_non_2d_input(input_shape, compile_mode):
 @pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
 @pytest.mark.parametrize("compile_mode", _compile_modes)
-def test_te_linear_compile_with_quantized_fp8_weight(compile_mode):
-    """torch.compile of Linear with the weight initialized as an FP8 tensor
-    (exercises the wrapper op's ``register_torch_dispatch`` input flattening)."""
-    dtype = torch.bfloat16
-    device = "cuda"
+@pytest.mark.parametrize("module", _LINEAR_MODULES)
+def test_te_modules_compile_with_quantized_fp8_weight(module, compile_mode):
+    """FP8 primary weights cross the wrapper-op boundary in both compile modes."""
     fp8_recipe = recipe.Float8CurrentScaling()
-
     with te.quantized_model_init(enabled=True, recipe=fp8_recipe):
-        model = te.Linear(64, 32, params_dtype=dtype, device=device)
-
-    assert isinstance(model.weight, te.Float8Tensor)
-
-    def fn(inp):
-        with te.autocast(recipe=fp8_recipe):
-            return model(inp)
-
-    torch._dynamo.reset()
-    if compile_mode == "reduce-overhead":
-        _cudagraph_warmup(
-            fn,
-            torch.randn(32, 64, dtype=dtype, device=device, requires_grad=True),
-            backward=True,
-        )
-        model.zero_grad(set_to_none=True)
-    compiled = torch.compile(fn, fullgraph=True, mode=compile_mode)
-
-    n_iters = 3 if compile_mode == "reduce-overhead" else 1
-    with _assert_no_cudagraph_skips(compile_mode == "reduce-overhead"):
-        for _ in range(n_iters):
-            base = torch.randn(32, 64, dtype=dtype, device=device)
-            _assert_close_eager_compiled(fn, compiled, model, base)
+        model = _make_module(module)
+    weights = (model.fc1_weight, model.fc2_weight) if module == "LayerNormMLP" else (model.weight,)
+    assert all(isinstance(weight, te.Float8Tensor) for weight in weights)
+    _run_module_compile_test(model, fp8_recipe, compile_mode, 64)
 
 
 @pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
@@ -2087,7 +2176,7 @@ def test_te_linear_compile_with_fp8_output(compile_mode):
             )
 
 
-# Configs rejected by LinearFwdArgs.compile_unsupported_reason() that a
+# Configs rejected by the modules' early fallback checks that a
 # single-GPU unit test can construct. Distributed-only reasons (fsdp_group,
 # DistributedWeight) and CPU offloading need machinery this file doesn't have;
 # delayed scaling is a hard error (check_recipe_support), tested separately.
@@ -2096,58 +2185,67 @@ def test_te_linear_compile_with_fp8_output(compile_mode):
 # output crossing the graph-break boundary gets a plain-tensor tangent);
 # "no_grad" = forward under no_grad.
 _FALLBACK_CASES = [
-    "fp8_output_differentiable",
-    "fuse_wgrad_accumulation",
-    "delayed_wgrad",
-    "quantized_input",
+    (module, case)
+    for module in _LINEAR_MODULES
+    for case in ("fuse_wgrad_accumulation", "delayed_wgrad")
+] + [
+    ("Linear", "fp8_output_differentiable"),
+    ("Linear", "quantized_input"),
+    ("LayerNormMLP", "checkpoint"),
 ]
 
 
-def _fallback_case(case, dtype, device):
-    """Build ``(model, fn, mode, post_backward, reason)`` for one case."""
+def _fallback_case(module, case, dtype, device):
+    """Build ``(model, fn, mode, post_backward, reason)`` for one fallback case."""
     model_kwargs = {}
     if case == "fuse_wgrad_accumulation":
         model_kwargs["fuse_wgrad_accumulation"] = True
     elif case == "delayed_wgrad":
         model_kwargs["delay_wgrad_compute"] = True
-    model = te.Linear(64, 32, params_dtype=dtype, device=device, **model_kwargs)
+    elif case == "checkpoint":
+        model_kwargs["checkpoint"] = True
+    model = _make_module(module, dtype=dtype, device=device, **model_kwargs)
+    fp8_recipe = recipe.Float8CurrentScaling()
+
+    def fn(inp):
+        # Preserve the original Linear BF16 accumulation/delayed-wgrad cases;
+        # the LayerNorm cases exercise those paths under FP8.
+        use_fp8 = module != "Linear" or case in ("fp8_output_differentiable", "quantized_input")
+        with te.autocast(enabled=use_fp8, recipe=fp8_recipe):
+            if case == "fp8_output_differentiable":
+                return model(inp, fp8_output=True).dequantize()
+            return model(inp)
 
     if case == "fp8_output_differentiable":
-        fp8_recipe = recipe.Float8CurrentScaling()
-
-        def fn(inp):
-            with te.autocast(recipe=fp8_recipe):
-                return model(inp, fp8_output=True).dequantize()
-
         return model, fn, "fwd_grad", None, "differentiable fp8_output=True"
     if case == "fuse_wgrad_accumulation":
-        model.weight.main_grad = torch.zeros_like(model.weight, dtype=torch.float32)
-        return model, model, "bwd", None, "fuse_wgrad_accumulation"
+        weights = (
+            (model.fc1_weight, model.fc2_weight) if module == "LayerNormMLP" else (model.weight,)
+        )
+        for weight in weights:
+            weight.main_grad = torch.zeros_like(weight, dtype=torch.float32)
+        return model, fn, "bwd", None, "fuse_wgrad_accumulation"
     if case == "delayed_wgrad":
-        return model, model, "bwd", model.backward_dw, "delayed wgrad compute"
+        return model, fn, "bwd", model.backward_dw, "delayed wgrad compute"
     if case == "quantized_input":
-        fp8_recipe = recipe.Float8CurrentScaling()
-
-        def fn(inp):
-            with te.autocast(recipe=fp8_recipe):
-                return model(inp)
-
         return model, fn, "no_grad", None, "a quantized input tensor"
+    if case == "checkpoint":
+        return model, fn, "bwd", None, "activation checkpointing"
     raise ValueError(case)
 
 
 @pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
-@pytest.mark.parametrize("case", _FALLBACK_CASES)
-def test_te_linear_compile_eager_fallback(case):
+@pytest.mark.parametrize("module,case", _FALLBACK_CASES)
+def test_te_modules_compile_eager_fallback(module, case):
     """Configs unsupported on the compiled custom-op path must fall back to
     eager under ``torch.compile`` -- warning + numerics identical to eager --
     and graph-break with the explicit reason under ``fullgraph=True``."""
     dtype, device = torch.bfloat16, "cuda"
     torch.manual_seed(0)
-    model_ref, fn_ref, mode, post_bwd_ref, _ = _fallback_case(case, dtype, device)
+    model_ref, fn_ref, mode, post_bwd_ref, _ = _fallback_case(module, case, dtype, device)
     torch.manual_seed(0)
-    model, fn, _, post_bwd, reason = _fallback_case(case, dtype, device)
+    model, fn, _, post_bwd, reason = _fallback_case(module, case, dtype, device)
 
     def make_inp():
         torch.manual_seed(1)
@@ -2176,20 +2274,27 @@ def test_te_linear_compile_eager_fallback(case):
         if post_bwd is not None:
             post_bwd()
         torch.testing.assert_close(inp.grad, inp_ref.grad, atol=_EAGER_ATOL, rtol=_EAGER_RTOL)
-        # The fallback must also preserve the stateful side effects that define
-        # these cases (main_grad accumulation, delayed wgrad), not just inp.grad.
-        if getattr(model_ref.weight, "main_grad", None) is not None:
-            assert model.weight.grad is None
-            torch.testing.assert_close(
-                model.weight.main_grad,
-                model_ref.weight.main_grad,
-                atol=_EAGER_ATOL,
-                rtol=_EAGER_RTOL,
-            )
-        else:
-            torch.testing.assert_close(
-                model.weight.grad, model_ref.weight.grad, atol=_EAGER_ATOL, rtol=_EAGER_RTOL
-            )
+        # Check both gradients and stateful accumulation for every parameter.
+        ref_params = dict(model_ref.named_parameters())
+        for name, param in model.named_parameters():
+            ref_param = ref_params[name]
+            if getattr(ref_param, "main_grad", None) is not None:
+                assert param.grad is None
+                torch.testing.assert_close(
+                    param.main_grad,
+                    ref_param.main_grad,
+                    atol=_EAGER_ATOL,
+                    rtol=_EAGER_RTOL,
+                    msg=f"main_grad mismatch: {name}",
+                )
+            else:
+                torch.testing.assert_close(
+                    param.grad,
+                    ref_param.grad,
+                    atol=_EAGER_ATOL,
+                    rtol=_EAGER_RTOL,
+                    msg=f"grad mismatch: {name}",
+                )
     torch.testing.assert_close(out.detach(), out_ref.detach(), atol=_EAGER_ATOL, rtol=_EAGER_RTOL)
 
     torch._dynamo.reset()
@@ -2220,81 +2325,123 @@ def test_te_linear_compile_delayed_scaling_raises():
 
 
 @pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
-@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
-def test_te_linear_compile_is_first_microbatch():
-    """te.Linear with ``is_first_microbatch`` under torch.compile: FP8 weight
-    caching updates the cached workspace in place, which the functional custom
-    op can't express, so the schedule must fall back to eager -- warning +
-    numerics identical to eager, cache reused in place across steps. The eager
-    reference runs on a separate module so it cannot mask a corrupted or
-    rebuilt cache."""
-    dtype = torch.bfloat16
-    device = "cuda"
-    fp8_recipe = recipe.Float8CurrentScaling()
-    model = te.Linear(64, 32, params_dtype=dtype, device=device)
-    ref_model = te.Linear(64, 32, params_dtype=dtype, device=device)
-    with torch.no_grad():
-        ref_model.weight.copy_(model.weight)
-        ref_model.bias.copy_(model.bias)
+@pytest.mark.parametrize("compile_mode", _compile_modes)
+@pytest.mark.parametrize("deferred_backward", [False, True])
+@pytest.mark.parametrize(
+    "fp8_recipe",
+    [
+        pytest.param(
+            recipe.Float8CurrentScaling(),
+            marks=pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8),
+        ),
+        pytest.param(
+            recipe.Float8BlockScaling(),
+            marks=pytest.mark.skipif(
+                not fp8_block_scaling_available, reason=reason_for_no_fp8_block_scaling
+            ),
+        ),
+        pytest.param(
+            recipe.MXFP8BlockScaling(),
+            marks=pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8),
+        ),
+        pytest.param(
+            recipe.NVFP4BlockScaling(disable_stochastic_rounding=True),
+            marks=pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4),
+        ),
+    ],
+    ids=recipe_id,
+)
+@pytest.mark.parametrize("module", _LINEAR_MODULES)
+def test_te_modules_compile_is_first_microbatch(
+    module, fp8_recipe, compile_mode, deferred_backward, monkeypatch
+):
+    """Reuse cached weights across microbatches and refresh after optimizer updates."""
+    dtype, device = torch.bfloat16, "cuda"
+    model = getattr(te, module)(128, 128, params_dtype=dtype, device=device)
+    ref_model = getattr(te, module)(128, 128, params_dtype=dtype, device=device)
+    ref_model.load_state_dict(model.state_dict())
+    cache_names = ("fc1_weight", "fc2_weight") if module == "LayerNormMLP" else ("weight",)
+    cached_workspaces = {}
 
-    schedule = [True, False, False]
-    is_first = schedule[0]  # rebound each step; closed over by the fns.
-
-    def fn(inp):
+    def fn(inp, is_first):
         with te.autocast(recipe=fp8_recipe):
             return model(inp, is_first_microbatch=is_first)
 
-    def ref_fn(inp):
+    def ref_fn(inp, is_first):
         with te.autocast(recipe=fp8_recipe):
             return ref_model(inp, is_first_microbatch=is_first)
 
-    # Eager priming: FP8 state must exist before tracing (creating quantizers
-    # in-graph breaks later recompiles; upstream Dynamo bug).
-    is_first = None
-    fn(torch.randn(32, 64, dtype=dtype, device=device, requires_grad=True))
-    is_first = schedule[0]
+    for forward in (fn, ref_fn):
+        inp = torch.randn(128, 128, dtype=dtype, device=device, requires_grad=True)
+        forward(inp, None).sum().backward()
+
+    replay_count = 0
+    original_replay = torch.cuda.CUDAGraph.replay
+
+    def replay(graph):
+        nonlocal replay_count
+        replay_count += 1
+        return original_replay(graph)
+
+    if compile_mode == "reduce-overhead":
+        monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", replay)
+    torch._dynamo.reset()
+    compiled = torch.compile(fn, fullgraph=True, mode=compile_mode)
+
+    with _assert_no_cudagraph_skips(compile_mode == "reduce-overhead"):
+        for step in range(5):
+            if compile_mode == "reduce-overhead":
+                torch.compiler.cudagraph_mark_step_begin()
+            model.zero_grad(set_to_none=True)
+            ref_model.zero_grad(set_to_none=True)
+            pending = []
+            replays_before = replay_count
+            for microbatch in range(3):
+                base = torch.randn(128, 128, dtype=dtype, device=device)
+                inp_ref = base.detach().clone().requires_grad_(True)
+                inp = base.detach().clone().requires_grad_(True)
+                is_first = microbatch == 0
+                out_ref = ref_fn(inp_ref, is_first)
+                out = compiled(inp, is_first).clone()
+                torch.testing.assert_close(out, out_ref, atol=_EAGER_ATOL, rtol=_EAGER_RTOL)
+
+                for name in cache_names:
+                    workspace = model._fp8_workspaces[name]
+                    if is_first:
+                        if name in cached_workspaces:
+                            assert workspace is not cached_workspaces[name]
+                        cached_workspaces[name] = workspace
+                    else:
+                        assert workspace is cached_workspaces[name]
+                    torch.testing.assert_close(
+                        workspace.dequantize(),
+                        ref_model._fp8_workspaces[name].dequantize(),
+                        atol=_EAGER_ATOL,
+                        rtol=_EAGER_RTOL,
+                    )
+
+                pending.append((out, out_ref, inp, inp_ref))
+                if not deferred_backward or microbatch == 2:
+                    for result, ref_result, input_tensor, ref_input in pending:
+                        ref_result.sum().backward()
+                        result.sum().backward()
+                        torch.testing.assert_close(
+                            input_tensor.grad, ref_input.grad, atol=_EAGER_ATOL, rtol=_EAGER_RTOL
+                        )
+                        for param, ref_param in zip(model.parameters(), ref_model.parameters()):
+                            torch.testing.assert_close(
+                                param.grad, ref_param.grad, atol=_EAGER_ATOL, rtol=_EAGER_RTOL
+                            )
+                    pending.clear()
+            if step == 4 and compile_mode == "reduce-overhead":
+                assert replay_count > replays_before, "CUDA graphs were recorded but never replayed"
+            with torch.no_grad():
+                for param, ref_param in zip(model.parameters(), ref_model.parameters()):
+                    param.add_(param.grad, alpha=-0.001)
+                    ref_param.add_(ref_param.grad, alpha=-0.001)
+            del workspace, out, out_ref, result, ref_result
 
     torch._dynamo.reset()
-    compiled = torch.compile(fn)
-
-    cached_workspace = None
-    for step, is_first in enumerate(schedule):
-        base = torch.randn(32, 64, dtype=dtype, device=device)
-
-        inp_ref = base.detach().clone().requires_grad_(True)
-        ref_model.zero_grad(set_to_none=True)
-        out_ref = ref_fn(inp_ref)
-        out_ref.sum().backward()
-
-        inp = base.detach().clone().requires_grad_(True)
-        model.zero_grad(set_to_none=True)
-        if step == 0:
-            with pytest.warns(
-                UserWarning, match="Falling back to eager execution under torch.compile"
-            ):
-                out = compiled(inp).clone()
-        else:
-            out = compiled(inp).clone()
-        out.sum().backward()
-
-        torch.testing.assert_close(out, out_ref.detach(), atol=_EAGER_ATOL, rtol=_EAGER_RTOL)
-        torch.testing.assert_close(inp.grad, inp_ref.grad, atol=_EAGER_ATOL, rtol=_EAGER_RTOL)
-        torch.testing.assert_close(
-            model.weight.grad, ref_model.weight.grad, atol=_EAGER_ATOL, rtol=_EAGER_RTOL
-        )
-
-        workspace = model._fp8_workspaces.get("weight")
-        assert workspace is not None, f"no cached FP8 weight after step {step}"
-        if step == 0:
-            cached_workspace = workspace
-        else:
-            assert workspace is cached_workspace, f"cache rebuilt at step {step}"
-
-    torch._dynamo.reset()
-    compiled_fg = torch.compile(fn, fullgraph=True)
-    is_first = True
-    with pytest.raises(Exception, match=re.escape("FP8 weight caching")):
-        compiled_fg(torch.randn(32, 64, dtype=dtype, device=device, requires_grad=True))
 
 
 @pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
@@ -2349,74 +2496,297 @@ def test_te_linear_compile_train_eval_switch():
 
 
 @pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
-def test_te_linear_dynamic_shapes():
-    """torch.compile of ``te.Linear`` with a ``mark_dynamic`` batch dimension:
-    one graph must serve all batch sizes -- no recompiles -- and match eager
-    numerically.
-
-    Only the leading (batch/sequence) dims may be dynamic; the last dim is
-    fixed by the weight's ``in_features``.
-    """
-    dtype = torch.bfloat16
-    device = "cuda"
-    in_features, out_features = 64, 32
-    model = te.Linear(in_features, out_features, params_dtype=dtype, device=device)
+@pytest.mark.parametrize(
+    "module,bias_gelu_fusion",
+    [
+        ("Linear", False),
+        ("LayerNormLinear", False),
+        ("LayerNormMLP", False),
+        ("LayerNormMLP", True),
+    ],
+)
+def test_te_modules_dynamic_shapes(module, bias_gelu_fusion):
+    """Batch sizes share the warmed-up outer graph and match eager outputs/gradients."""
+    dtype, device = torch.bfloat16, "cuda"
+    model = _make_module(module, dtype=dtype, device=device)
+    if module == "LayerNormMLP":
+        model.bias_gelu_nvfusion = bias_gelu_fusion
 
     def fn(inp):
         return model(inp)
 
     torch._dynamo.reset()
-    compiled = torch.compile(fn, fullgraph=True)
-
-    batch_sizes = [16, 32, 48]
-
-    # Two warmup calls: the second absorbs the one-time recompile from module
-    # attributes lazily created during call one (e.g. the cached ``is_fsdp2``).
+    # Count the outer graph independently of lazy compilation of fused helpers.
+    compile_counter = CompileCounterWithBackend("inductor")
+    compiled = torch.compile(fn, fullgraph=True, backend=compile_counter)
     for _ in range(2):
-        warm = torch.randn(batch_sizes[0], in_features, dtype=dtype, device=device)
+        warm = torch.randn(16, 64, dtype=dtype, device=device)
         torch._dynamo.mark_dynamic(warm, 0)
         compiled(warm.requires_grad_(True)).sum().backward()
     model.zero_grad(set_to_none=True)
-    unique_graphs_baseline = _dynamo_counter("stats", "unique_graphs")
-    if not unique_graphs_baseline:
-        warnings.warn("unique_graphs counter is stale; skipping the recompile check")
+    frames_after_warmup = compile_counter.frame_count
+    assert frames_after_warmup > 0
 
-    for batch in batch_sizes:
-        inp = torch.randn(batch, in_features, dtype=dtype, device=device, requires_grad=True)
-        # Mark batch dim as dynamic so Dynamo traces once and reuses across batch sizes.
-        torch._dynamo.mark_dynamic(inp, 0)
-        out = compiled(inp)
-        assert out.shape == (batch, out_features), f"wrong output shape for batch={batch}"
-        out.sum().backward()
-        assert inp.grad is not None, f"no input gradient for batch={batch}"
-        assert inp.grad.shape == inp.shape, f"wrong grad shape for batch={batch}"
+    for batch in (16, 32, 48):
+        base = torch.randn(batch, 64, dtype=dtype, device=device)
+        _assert_close_eager_compiled(fn, compiled, model, base, dynamic_batch=True)
 
-        # Verify numerics against eager on each distinct batch size.
-        inp_eager = inp.detach().clone().requires_grad_(True)
-        model.zero_grad(set_to_none=True)
-        out_eager = model(inp_eager)
-        out_eager.sum().backward()
-        torch.testing.assert_close(
-            out.detach(),
-            out_eager.detach(),
-            atol=_EAGER_ATOL,
-            rtol=_EAGER_RTOL,
-            msg=f"forward mismatch at batch={batch}",
-        )
-        torch.testing.assert_close(
-            inp.grad,
-            inp_eager.grad,
-            atol=_EAGER_ATOL,
-            rtol=_EAGER_RTOL,
-            msg=f"dgrad mismatch at batch={batch}",
-        )
+    assert compile_counter.frame_count == frames_after_warmup
 
-    if unique_graphs_baseline:
-        unique_graphs_after = _dynamo_counter("stats", "unique_graphs")
-        assert unique_graphs_after == unique_graphs_baseline, (
-            "Unexpected recompilation(s) across different batch sizes: "
-            f"{unique_graphs_after - unique_graphs_baseline} extra graph(s) compiled"
+
+# ---------------------------------------------------------------------------
+# Module fake/real metadata and LayerNorm variants
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+@pytest.mark.parametrize("module", ["LayerNormLinear", "LayerNormMLP"])
+@pytest.mark.parametrize("loss_source", ["output", "normalization", "both"])
+@pytest.mark.parametrize("fp8_recipe", [None, recipe.Float8CurrentScaling()])
+def test_te_layernorm_output_gradients(module, loss_source, fp8_recipe):
+    """Route distinct gradients from each public output to the correct backward field."""
+    if fp8_recipe is not None and not fp8_available:
+        pytest.skip(reason_for_no_fp8)
+    model = _make_module(module, return_layernorm_output=True)
+
+    def fn(inp):
+        if fp8_recipe is None:
+            output, norm_output = model(inp)
+        else:
+            with te.autocast(recipe=fp8_recipe):
+                output, norm_output = model(inp)
+        if loss_source == "output":
+            return output
+        if loss_source == "normalization":
+            return norm_output
+        return output, 0.25 * norm_output
+
+    torch._dynamo.reset()
+    compiled = torch.compile(fn, fullgraph=True)
+    base = torch.randn(32, 64, dtype=torch.bfloat16, device="cuda")
+    _assert_close_eager_compiled(fn, compiled, model, base)
+
+
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+@pytest.mark.parametrize(
+    "case", ["linear", "layernorm_linear", "mlp_bias_gelu", "mlp_gemm_gelu", "mlp_swiglu"]
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("fp8_recipe", [None, recipe.Float8CurrentScaling()])
+def test_te_modules_fake_matches_real(monkeypatch, case, dtype, bias, fp8_recipe):
+    """Compare fake outputs, saved buffers and gradients against the eager kernels."""
+    from transformer_engine.pytorch.dynamo.custom_op import _parse_arg_type, _spec_view
+
+    if fp8_recipe is not None and not fp8_available:
+        pytest.skip(reason_for_no_fp8)
+    if fp8_recipe is not None and case == "mlp_gemm_gelu":
+        if dtype == torch.float32 or (dtype == torch.float16 and not bias):
+            pytest.skip(
+                "cuBLAS FP8 GELU requires matching output and auxiliary dtypes (BF16 without bias)"
+            )
+    module_name = case if case in ("linear", "layernorm_linear") else "layernorm_mlp"
+    module = {
+        "linear": linear_module,
+        "layernorm_linear": layernorm_linear_module,
+        "layernorm_mlp": layernorm_mlp_module,
+    }[module_name]
+    checked = []
+
+    def assert_metadata(spec, real):
+        if isinstance(spec, TensorSpec):
+            assert real is not None
+            assert tuple(spec.shape) == tuple(real.shape)
+            assert spec.dtype == to_tensor_spec(real).dtype
+            assert spec.device == real.device
+            names = (
+                tuple(real.__tensor_flatten__()[0])
+                if hasattr(real, "__tensor_flatten__")
+                else ("data",)
+            )
+            assert spec.inner_names() == names
+            for name, fake_inner in zip(names, spec.create_inner_tensors()):
+                real_inner = real if name == "data" else getattr(real, name)
+                assert fake_inner.shape == real_inner.shape
+                assert fake_inner.dtype == real_inner.dtype
+                assert fake_inner.stride() == real_inner.stride()
+        elif isinstance(spec, tuple):
+            assert isinstance(real, tuple) and len(spec) == len(real)
+            for fake_value, real_value in zip(spec, real):
+                assert_metadata(fake_value, real_value)
+        elif isinstance(spec, dict):
+            # No manual FSDP or checkpointing here; [] and None both denote no shards.
+            for key in spec.keys() | real.keys():
+                if key in ("fsdp_shapes", "checkpoint"):
+                    assert not spec.get(key) and not real.get(key)
+                else:
+                    assert spec[key] == real[key]
+        else:
+            assert spec == real
+
+    def checked_impl(direction):
+        real_impl = getattr(module, f"_{module_name}_{direction}_impl")
+        fake_impl = getattr(module, f"_{module_name}_{direction}_fake")
+
+        def wrapper(args):
+            spec_args = _spec_view(args, _parse_arg_type(type(args)).tensor_field_names())
+            # Fake execution may change quantizer usage; leave the real invocation untouched.
+            spec_args = dataclasses.replace(
+                spec_args,
+                **{
+                    field.name: value.copy()
+                    for field in dataclasses.fields(spec_args)
+                    if isinstance(value := getattr(spec_args, field.name), Quantizer)
+                },
+            )
+            expected = fake_impl(spec_args)
+            actual = real_impl(args)
+            assert_metadata(expected, actual)
+            checked.append(direction)
+            return actual
+
+        return wrapper
+
+    for direction in ("forward", "backward"):
+        monkeypatch.setattr(module, f"_{module_name}_{direction}_impl", checked_impl(direction))
+    kwargs = dict(params_dtype=dtype, device="cuda", bias=bias)
+    if case != "linear":
+        kwargs["return_layernorm_output"] = True
+    if case == "linear":
+        model = te.Linear(64, 32, **kwargs)
+    elif case == "layernorm_linear":
+        model = te.LayerNormLinear(64, 32, **kwargs)
+    else:
+        model = te.LayerNormMLP(
+            64, 128, activation="swiglu" if case == "mlp_swiglu" else "gelu", **kwargs
         )
+        model.bias_gelu_nvfusion = case == "mlp_bias_gelu"
+        model.gemm_gelu_fusion = case == "mlp_gemm_gelu"
+    inp = torch.randn(2, 16, 64, dtype=dtype, device="cuda", requires_grad=True)
+    with te.autocast(enabled=fp8_recipe is not None, recipe=fp8_recipe):
+        outs = _flatten_outputs(model(inp))
+    sum(out.sum() for out in outs).backward()
+    assert checked == ["forward", "backward"]
+
+
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize(
+    "dtype,bias", [(torch.bfloat16, False), (torch.bfloat16, True), (torch.float16, True)]
+)
+@pytest.mark.parametrize("compile_mode", _compile_modes)
+def test_te_layernorm_mlp_compile_fp8_gemm_gelu(dtype, bias, compile_mode):
+    """Fused FP8 GEMM-GELU must preserve the auxiliary tensor dtype through backward."""
+    model = te.LayerNormMLP(64, 128, params_dtype=dtype, device="cuda", bias=bias)
+    model.gemm_gelu_fusion = True
+    _run_module_compile_test(model, recipe.Float8CurrentScaling(), compile_mode, 64, dtype=dtype)
+
+
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+@pytest.mark.parametrize("gathered", [False, True])
+@pytest.mark.parametrize("input_shape", [(128, 128), (2, 64, 128)])
+def test_te_layernorm_mlp_fake_gathered_output(
+    monkeypatch, sequence_parallel, gathered, input_shape
+):
+    """The normalization gather is independent of set_parallel_mode."""
+    from transformer_engine.pytorch.dynamo.custom_op import _parse_arg_type, _spec_view
+
+    module = layernorm_mlp_module
+    real_impl = module._layernorm_mlp_forward_impl
+    checked = []
+
+    def checked_impl(args):
+        args = dataclasses.replace(
+            args,
+            sequence_parallel=sequence_parallel,
+            tp_size=2,
+            return_layernorm_output_gathered=gathered,
+        )
+        spec_args = _spec_view(args, _parse_arg_type(type(args)).tensor_field_names())
+        expected = module._layernorm_mlp_forward_fake(spec_args)
+        actual = real_impl(args)
+        for spec, tensor in zip(expected[:2], actual[:2]):
+            assert tuple(spec.shape) == tuple(tensor.shape)
+        checked.append(True)
+        return actual
+
+    # Emulate a two-rank gather while exercising the real normalization and GEMMs.
+    monkeypatch.setattr(module, "get_distributed_world_size", lambda group: 2)
+    monkeypatch.setattr(
+        module,
+        "gather_along_first_dim",
+        lambda tensor, group, quantizer=None: (torch.cat([tensor, tensor]), None),
+    )
+    monkeypatch.setattr(module, "_layernorm_mlp_forward_impl", checked_impl)
+    model = te.LayerNormMLP(
+        128,
+        128,
+        params_dtype=torch.bfloat16,
+        device="cuda",
+        set_parallel_mode=False,
+        return_layernorm_output=True,
+    )
+    with torch.no_grad():
+        model(torch.randn(input_shape, dtype=torch.bfloat16, device="cuda"))
+    assert checked == [True]
+
+
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+@pytest.mark.parametrize("normalization", ["LayerNorm", "RMSNorm"])
+@pytest.mark.parametrize("return_layernorm_output", [False, True])
+@pytest.mark.parametrize("zero_centered_gamma", [False, True])
+def test_te_layernorm_linear_compile_variants(
+    normalization, return_layernorm_output, zero_centered_gamma
+):
+    """Norm-type / returned-norm-output / zero-centered-gamma variants of
+    ``te.LayerNormLinear`` under torch.compile, bf16 and FP8 current scaling."""
+    model = te.LayerNormLinear(
+        64,
+        32,
+        params_dtype=torch.bfloat16,
+        device="cuda",
+        normalization=normalization,
+        return_layernorm_output=return_layernorm_output,
+        zero_centered_gamma=zero_centered_gamma,
+    )
+    _run_module_compile_test(model, None, "default", 64)
+    if fp8_available:
+        _run_module_compile_test(model, recipe.Float8CurrentScaling(), "default", 64)
+
+
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+@pytest.mark.parametrize("activation", ["gelu", "swiglu", "relu", "qgeglu"])
+@pytest.mark.parametrize("normalization", ["LayerNorm", "RMSNorm"])
+@pytest.mark.parametrize("return_layernorm_output", [False, True])
+def test_te_layernorm_mlp_compile_variants(activation, normalization, return_layernorm_output):
+    """Activation / norm-type / returned-norm-output variants of
+    ``te.LayerNormMLP`` under torch.compile, bf16 and FP8 current scaling."""
+    model = te.LayerNormMLP(
+        64,
+        128,
+        params_dtype=torch.bfloat16,
+        device="cuda",
+        activation=activation,
+        normalization=normalization,
+        return_layernorm_output=return_layernorm_output,
+    )
+    _run_module_compile_test(model, None, "default", 64)
+    if fp8_available:
+        _run_module_compile_test(model, recipe.Float8CurrentScaling(), "default", 64)
+
+
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+@pytest.mark.parametrize("bias", [True, False])
+def test_te_layernorm_mlp_compile_no_bias_or_frozen(bias):
+    """``te.LayerNormMLP`` without biases, and with frozen FC1 weight (exercises
+    the ``None`` saved-tensor / grad slots)."""
+    model = te.LayerNormMLP(64, 128, params_dtype=torch.bfloat16, device="cuda", bias=bias)
+    _run_module_compile_test(model, None, "default", 64)
+    model.fc1_weight.requires_grad_(False)
+    _run_module_compile_test(model, None, "default", 64)
+    if fp8_available:
+        _run_module_compile_test(model, recipe.Float8CurrentScaling(), "default", 64)
 
 
 # --------------------------------------------------------------------------- #
@@ -2857,12 +3227,88 @@ def test_te_ops_bias_compile_with_fp8_input(backward):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("quantization", [None, "fp8"])
-@pytest.mark.parametrize("case", ["linear", "bias", "pair", "unfused"])
-@pytest.mark.parametrize("grads", ["all", "input", "weight", "bias", "none"])
-def test_te_ops_linear_bias_compile(dtype, quantization, case, grads, monkeypatch):
-    _check_linear_bias_compile(dtype, quantization, case, grads, monkeypatch)
+@pytest.mark.parametrize(
+    "dtype,quantization,shape,disable_rht_fusion,case,grads",
+    [
+        (dtype, quantization, (2, 16, 32), False, case, grads)
+        for dtype in (torch.float16, torch.bfloat16)
+        for quantization in (None, "fp8")
+        for case in ("linear", "bias", "pair", "unfused")
+        for grads in ("all", "input", "weight", "bias", "none")
+    ]
+    + [
+        (torch.bfloat16, "nvfp4", (2, 16, 128), False, "pair", "all"),
+        (torch.bfloat16, "nvfp4", (64, 128), False, "pair", "all"),
+        (torch.bfloat16, "nvfp4", (64, 128), True, "pair", "all"),
+        (torch.bfloat16, "nvfp4-no-rht", (2, 16, 128), False, "pair", "all"),
+    ],
+)
+def test_te_ops_linear_bias_compile(
+    dtype, quantization, shape, disable_rht_fusion, case, grads, monkeypatch
+):
+    monkeypatch.setenv("NVTE_NVFP4_DISABLE_RHT_CAST_FUSION", str(int(disable_rht_fusion)))
+    _check_linear_bias_compile(dtype, quantization, case, grads, monkeypatch, input_shape=shape)
+
+
+@pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
+@pytest.mark.parametrize("mode", ["rht", "2d", "row-scaled"])
+def test_te_ops_bias_nvfp4_layout(mode, monkeypatch):
+    quantizer = NVFP4Quantizer(
+        columnwise=True,
+        with_rht=mode == "rht",
+        with_post_rht_amax=mode == "rht",
+        with_2d_quantization=mode == "2d",
+        row_scaled_nvfp4=mode == "row-scaled",
+        with_random_sign_mask=False,
+    )
+
+    def bgrad(inp):
+        dx, ((db,),), _ = te.ops.Bias.compile_ops[1](BiasBwdArgs(inp, quantizer))
+        return dx, db
+
+    torch._dynamo.reset()
+    compiled, graphs = _compile_with_graphs(bgrad)
+    # Pairs preserve alignment, including distinct nonzero remainders.
+    shapes = ((128, 128), (256, 256), (96, 160), (160, 224))
+    if mode == "row-scaled":
+        shapes = shapes[:1]
+    cases = [(False, True, shape) for shape in shapes]
+    if mode == "rht":
+        cases += [(True, True, (128, 128)), (False, True, (128, 128))]
+    if mode != "row-scaled":
+        cases.append((False, False, (128, 128)))
+
+    for i, (disable_fusion, optimize_for_gemm, shape) in enumerate(cases):
+        monkeypatch.setenv("NVTE_NVFP4_DISABLE_RHT_CAST_FUSION", str(int(disable_fusion)))
+        quantizer.optimize_for_gemm = optimize_for_gemm
+        inp = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+        torch._dynamo.mark_dynamic(inp, (0, 1))
+        previous_graph_count = len(graphs)
+        dx, db = compiled(inp)
+        expected_db, expected_dx = tex.bgrad_quantize(inp, quantizer)
+        assert dx._with_gemm_swizzled_scales == optimize_for_gemm
+        assert expected_dx._with_gemm_swizzled_scales == optimize_for_gemm
+        torch.testing.assert_close(db, expected_db, atol=0, rtol=0)
+        torch.testing.assert_close(dx.dequantize(), expected_dx.dequantize(), atol=0, rtol=0)
+        torch.testing.assert_close(
+            dx._columnwise_data, expected_dx._columnwise_data, atol=0, rtol=0
+        )
+        if i < len(shapes) and i % 2 == 1:
+            assert len(graphs) == previous_graph_count
+
+    shape = (64, 1, 128)
+    inp = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+    _, expected_dx = tex.bgrad_quantize(inp, quantizer)
+    _, dx_spec = fake_bgrad(to_tensor_spec(inp), quantizer)
+    metadata = dx_spec.create_metadata()
+    assert (
+        metadata["nontensor_kwargs"]["with_gemm_swizzled_scales"]
+        == expected_dx._with_gemm_swizzled_scales
+    )
+    for name, (inner_shape, inner_dtype) in dx_spec.quantizer.inner_tensor_specs(shape).items():
+        inner = getattr(expected_dx, name)
+        assert inner.shape == inner_shape
+        assert inner.dtype == inner_dtype
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -2933,22 +3379,43 @@ def test_te_ops_linear_workspace_fake_mode(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("training", [False, True])
-@pytest.mark.parametrize("initial_device", ["cuda", "cpu", "meta"])
-def test_te_ops_linear_bias_cold_cudagraphs(training, initial_device):
+@pytest.mark.parametrize(
+    "initial_device,quantization",
+    [("cuda", None), ("cpu", None), ("meta", None), ("cuda", "nvfp4"), ("cuda", "nvfp4-no-rht")],
+)
+def test_te_ops_linear_bias_cold_cudagraphs(training, initial_device, quantization):
     """A fresh process prevents earlier GEMMs from hiding lazy workspace allocation."""
+    if quantization is not None and not nvfp4_available:
+        pytest.skip(reason_for_no_nvfp4)
     script = textwrap.dedent(
         """
         import contextlib
+        import copy
         import sys
         import torch
         import transformer_engine.pytorch as te
+        from transformer_engine.common import recipe
         from transformer_engine.pytorch.cpp_extensions.gemm import get_cublas_workspace
         from torch._dynamo.utils import counters
 
-        training, initial_device = sys.argv[1:]
+        training, initial_device, quantization = sys.argv[1:]
         training = training == "True"
+        is_nvfp4 = quantization != "None"
+        quant_recipe = (
+            recipe.NVFP4BlockScaling(
+                disable_rht=quantization == "nvfp4-no-rht",
+                disable_stochastic_rounding=True,
+            )
+            if is_nvfp4
+            else None
+        )
+        in_features, out_features = (128, 128) if is_nvfp4 else (32, 64)
+        batch_size = 32
+        eager_tols = {"rtol": 0, "atol": 0} if is_nvfp4 else {}
         assert get_cublas_workspace.cache_info().currsize == 0
-        linear = te.ops.BasicLinear(32, 64, device=initial_device, dtype=torch.bfloat16)
+        linear = te.ops.BasicLinear(
+            in_features, out_features, device=initial_device, dtype=torch.bfloat16
+        )
         if initial_device == "cpu":
             assert get_cublas_workspace.cache_info().currsize == 0
             linear.cuda()
@@ -2957,28 +3424,35 @@ def test_te_ops_linear_bias_cold_cudagraphs(training, initial_device):
             linear.to_empty(device="cuda")
             linear.reset_parameters()
         assert get_cublas_workspace.cache_info().currsize > 0
-        model = te.ops.Sequential(linear, te.ops.Bias(64, dtype=torch.bfloat16))
-        x = torch.randn(32, 32, device="cuda", dtype=torch.bfloat16, requires_grad=training)
+        model = te.ops.Sequential(linear, te.ops.Bias(out_features, dtype=torch.bfloat16))
+        reference_model = copy.deepcopy(model)
+        x = torch.randn(
+            batch_size, in_features, device="cuda", dtype=torch.bfloat16, requires_grad=training
+        )
         targets = (x, *model.parameters())
-        dy = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+        reference_targets = (x, *reference_model.parameters())
+        dy = torch.randn(batch_size, out_features, device="cuda", dtype=torch.bfloat16)
 
-        def forward(x):
-            return model(x)
+        def forward(x, module):
+            if quant_recipe is None:
+                return module(x)
+            with te.autocast(recipe=quant_recipe):
+                return module(x)
 
         compiled = torch.compile(forward, fullgraph=True, mode="reduce-overhead")
         counters.clear()
         with contextlib.nullcontext() if training else torch.no_grad():
             for _ in range(5):
                 torch.compiler.cudagraph_mark_step_begin()
-                actual = compiled(x)
+                actual = compiled(x, model)
                 if training:
                     grads = torch.autograd.grad(actual, targets, dy)
                 # Eager reference runs only after the first compiled invocation.
-                expected = forward(x)
-                torch.testing.assert_close(actual, expected)
+                expected = forward(x, reference_model)
+                torch.testing.assert_close(actual, expected, **eager_tols)
                 if training:
-                    expected_grads = torch.autograd.grad(expected, targets, dy)
-                    torch.testing.assert_close(grads, expected_grads)
+                    expected_grads = torch.autograd.grad(expected, reference_targets, dy)
+                    torch.testing.assert_close(grads, expected_grads, **eager_tols)
                     del grads, expected_grads
                 del actual, expected
         torch.cuda.synchronize()
@@ -2989,7 +3463,7 @@ def test_te_ops_linear_bias_cold_cudagraphs(training, initial_device):
         """
     )
     result = subprocess.run(
-        [sys.executable, "-c", script, str(training), initial_device],
+        [sys.executable, "-c", script, str(training), initial_device, str(quantization)],
         capture_output=True,
         text=True,
         check=False,
@@ -2999,29 +3473,44 @@ def test_te_ops_linear_bias_cold_cudagraphs(training, initial_device):
 
 
 def _check_linear_bias_compile(
-    dtype, quantization, case, grads, monkeypatch, *, backward_override=None
+    dtype,
+    quantization,
+    case,
+    grads,
+    monkeypatch,
+    *,
+    backward_override=None,
+    input_shape=(2, 16, 32),
 ):
+    is_nvfp4 = quantization in ("nvfp4", "nvfp4-no-rht")
     if quantization == "fp8" and not fp8_available:
         pytest.skip(reason_for_no_fp8)
+    if is_nvfp4 and not nvfp4_available:
+        pytest.skip(reason_for_no_nvfp4)
     if (case == "linear" and grads == "bias") or (case == "bias" and grads == "weight"):
         pytest.skip("Requested parameter is absent")
     torch._dynamo.reset()
     if case == "unfused":
         monkeypatch.setattr(OperationFuser, "forward_fusion_functions", [])
+    in_features = input_shape[-1]
+    out_features = 128 if is_nvfp4 else 64
     ops = []
     if case != "bias":
-        ops.append(te.ops.BasicLinear(32, 64, dtype=dtype))
+        ops.append(te.ops.BasicLinear(in_features, out_features, dtype=dtype))
         ops[-1].weight.requires_grad_(grads in ("all", "weight"))
     if case != "linear":
-        ops.append(te.ops.Bias(32 if case == "bias" else 64, dtype=dtype))
+        ops.append(te.ops.Bias(in_features if case == "bias" else out_features, dtype=dtype))
         ops[-1].bias.requires_grad_(grads in ("all", "bias"))
     model = te.ops.Sequential(*ops)
     eager_model = copy.deepcopy(model)
-    quant_recipe = (
-        recipe.Float8CurrentScaling(backward_override=backward_override)
-        if quantization == "fp8"
-        else None
-    )
+    quant_recipe = None
+    if quantization == "fp8":
+        quant_recipe = recipe.Float8CurrentScaling(backward_override=backward_override)
+    elif is_nvfp4:
+        quant_recipe = recipe.NVFP4BlockScaling(
+            disable_rht=quantization == "nvfp4-no-rht", disable_stochastic_rounding=True
+        )
+    eager_tols = {"rtol": 0, "atol": 0} if is_nvfp4 else {}
 
     def run(x, module=model):
         if quant_recipe is None:
@@ -3030,16 +3519,17 @@ def _check_linear_bias_compile(
             return module(x)
 
     compiled, graphs = _compile_with_graphs(run)
-    x = torch.randn(2, 16, 32, device="cuda", dtype=dtype)
+    x = torch.randn(input_shape, device="cuda", dtype=dtype)
     x.requires_grad_(grads in ("all", "input"))
     targets = tuple(t for t in (x, *model.parameters()) if t.requires_grad)
     eager_targets = tuple(t for t in (x, *eager_model.parameters()) if t.requires_grad)
     graph_count = None
     with torch.no_grad() if grads == "none" else contextlib.nullcontext():
         for iteration in range(3):
+            check_reference = iteration == 0 and not is_nvfp4
             with torch.no_grad():
                 for tensor in (x, *model.parameters()):
-                    if iteration == 0:
+                    if check_reference:
                         # These binary fractions survive FP8 quantization exactly,
                         # allowing a strict comparison with native PyTorch.
                         tensor.copy_(torch.randint(-2, 3, tensor.shape, device=tensor.device) / 16)
@@ -3049,8 +3539,8 @@ def _check_linear_bias_compile(
                     eager_param.copy_(param)
             actual = compiled(x)
             expected = run(x, eager_model)
-            torch.testing.assert_close(actual, expected)
-            if iteration == 0:
+            torch.testing.assert_close(actual, expected, **eager_tols)
+            if check_reference:
                 reference = x.double()
                 for op in ops:
                     reference = (
@@ -3064,14 +3554,14 @@ def _check_linear_bias_compile(
             if targets:
                 dy = (
                     torch.randint_like(actual, -2, 3) / 16
-                    if iteration == 0
+                    if check_reference
                     else torch.randn_like(actual)
                 )
                 actual_grads = torch.autograd.grad(actual, targets, dy)
                 torch.testing.assert_close(
-                    actual_grads, torch.autograd.grad(expected, eager_targets, dy)
+                    actual_grads, torch.autograd.grad(expected, eager_targets, dy), **eager_tols
                 )
-                if iteration == 0:
+                if check_reference:
                     torch.testing.assert_close(
                         actual_grads,
                         torch.autograd.grad(reference, targets, dy.double()),
@@ -3099,3 +3589,319 @@ def _check_linear_bias_compile(
         forward=case in ("bias", "unfused"),
         backward=case != "linear" and bool(targets),
     )
+
+
+def _ops_activation_reference(
+    name,
+    x,
+    *,
+    beta1=4.0,
+    beta2=25.0,
+    limit=7.0,
+    alpha=1.702,
+    glu_linear_offset=1.0,
+    interleave_size=None,
+):
+    gate = None
+    if name in ("GLU", "GEGLU", "QGEGLU", "ReGLU", "SReGLU", "SwiGLU", "SiTUGLU", "ClampedSwiGLU"):
+        if interleave_size is None:
+            x, gate = x.chunk(2, dim=-1)
+        else:
+            x, gate = x.reshape(*x.shape[:-1], -1, 2, interleave_size).unbind(-2)
+            x, gate = x.flatten(-2), gate.flatten(-2)
+    if name in ("GELU", "GEGLU"):
+        x = torch.nn.functional.gelu(x, approximate="tanh")
+    elif name in ("QGELU", "QGEGLU"):
+        x = x * torch.sigmoid(1.702 * x)
+    elif name in ("ReLU", "ReGLU"):
+        x = x.relu()
+    elif name in ("SReLU", "SReGLU"):
+        x = x.relu().square()
+    elif name in ("SiLU", "SwiGLU"):
+        x = torch.nn.functional.silu(x)
+    elif name == "SiTUGLU":
+        x = beta1 * torch.tanh(x / beta1) * x.sigmoid()
+        gate = beta2 * torch.tanh(gate / beta2)
+    elif name == "ClampedSwiGLU":
+        x = x.clamp(max=limit)
+        x = x * torch.sigmoid(alpha * x)
+        gate = gate.clamp(min=-limit, max=limit) + glu_linear_offset
+    elif name == "GLU":
+        x = x.sigmoid()
+    else:
+        raise ValueError(name)
+    return x if gate is None else x * gate
+
+
+def _check_te_ops_activation_compile(
+    activation,
+    *,
+    dtype=torch.float32,
+    layout="contiguous",
+    cache_input=False,
+    autocast=False,
+    training=True,
+    interleave_size=None,
+    dynamic=False,
+    activation_kwargs=None,
+):
+    if (layout == "fp8" or cache_input) and not fp8_available:
+        pytest.skip(reason_for_no_fp8)
+    torch._dynamo.reset()
+    activation_kwargs = activation_kwargs or {}
+    kwargs = {"cache_quantized_input": cache_input, **activation_kwargs}
+    if interleave_size is not None:
+        kwargs["glu_interleave_size"] = interleave_size
+    model = te.ops.Sequential(getattr(te.ops, activation)(**kwargs))
+
+    def run(x):
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+            return model(x)
+
+    compiled, graphs = _compile_with_graphs(run)
+    eager_reference = autocast or dynamic
+    tols = {} if eager_reference else dtype_tols(dtype)
+    for step, rows in enumerate((16, 16, 32, 48) if dynamic else (32,)):
+        shape = (rows, 64) if dynamic else (2, 16, 64)
+        x = torch.randn(shape, device="cuda", dtype=dtype)
+        if layout == "fp8" or (cache_input and not eager_reference):
+            quantizer = Float8CurrentScalingQuantizer(tex.DType.kFloat8E4M3, device="cuda")
+            x = quantizer(x)
+            if layout != "fp8":
+                x = x.dequantize()
+        if layout == "strided":
+            x = x.transpose(0, 1)
+        x = x.detach().requires_grad_(training)
+        if dynamic:
+            torch._dynamo.mark_dynamic(x, 0)
+        ref_x = (
+            x.detach().clone()
+            if eager_reference
+            else (x.dequantize() if layout == "fp8" else x).detach().double()
+        ).requires_grad_(training)
+        with torch.set_grad_enabled(training):
+            if layout == "strided":
+                with pytest.raises(
+                    Exception, match="requires contiguous inputs under torch.compile"
+                ):
+                    compiled(x)
+                actual = run(x)
+            else:
+                actual = compiled(x)
+            expected = (
+                run(ref_x)
+                if eager_reference
+                else _ops_activation_reference(
+                    activation, ref_x, interleave_size=interleave_size, **activation_kwargs
+                )
+            )
+            torch.testing.assert_close(actual.to(expected.dtype), expected, **tols)
+            if training:
+                dy = torch.randn_like(actual)
+                got = torch.autograd.grad(actual, x, dy)[0]
+                want = torch.autograd.grad(expected, ref_x, dy.to(expected.dtype))[0]
+                torch.testing.assert_close(got.to(want.dtype), want, **tols)
+        if autocast:
+            assert actual.dtype == torch.bfloat16
+            torch.testing.assert_close(x, ref_x)
+        if dynamic:
+            if step == 1:
+                graph_count = len(graphs)
+            elif step > 1:
+                assert len(graphs) == graph_count
+    if layout != "strided":
+        _assert_custom_ops(graphs, activation.lower(), backward=training)
+
+
+@pytest.mark.parametrize(
+    "activation",
+    [
+        "GELU",
+        "GEGLU",
+        "GLU",
+        "QGELU",
+        "QGEGLU",
+        "ReLU",
+        "ReGLU",
+        "SReLU",
+        "SReGLU",
+        "SiLU",
+        "SwiGLU",
+        "SiTUGLU",
+        "ClampedSwiGLU",
+    ],
+)
+def test_te_ops_activation_compile(activation):
+    _check_te_ops_activation_compile(activation, dtype=torch.bfloat16)
+
+
+@pytest.mark.parametrize("activation", ["GELU", "GEGLU", "SwiGLU"])
+@pytest.mark.parametrize(
+    "dtype,layout,cache_input",
+    [
+        (torch.float32, "contiguous", False),
+        (torch.float16, "contiguous", False),
+        (torch.bfloat16, "strided", False),
+        (torch.bfloat16, "fp8", False),
+        (torch.bfloat16, "contiguous", True),
+        (torch.bfloat16, "fp8", True),
+    ],
+)
+def test_te_ops_activation_variants_compile(activation, dtype, layout, cache_input):
+    _check_te_ops_activation_compile(
+        activation, dtype=dtype, layout=layout, cache_input=cache_input
+    )
+
+
+@pytest.mark.parametrize("activation", ["GELU", "SwiGLU", "SiTUGLU", "ClampedSwiGLU"])
+@pytest.mark.parametrize("cache_input", [False, True])
+@pytest.mark.parametrize("training", [False, True])
+def test_te_ops_activation_autocast_compile(activation, cache_input, training):
+    _check_te_ops_activation_compile(
+        activation, cache_input=cache_input, autocast=True, training=training
+    )
+
+
+@pytest.mark.parametrize("activation", ["SwiGLU", "SiTUGLU", "ClampedSwiGLU"])
+@pytest.mark.parametrize("cache_input", [False, True])
+@pytest.mark.parametrize("interleave_size", [None, 4])
+def test_te_ops_swiglu_dynamic_compile(activation, cache_input, interleave_size):
+    _check_te_ops_activation_compile(
+        activation, cache_input=cache_input, interleave_size=interleave_size, dynamic=True
+    )
+
+
+@pytest.mark.parametrize("beta1,beta2", [(0.75, 1.5), (3.0, 12.0)])
+def test_te_ops_situglu_parameters_compile(beta1, beta2):
+    _check_te_ops_activation_compile(
+        "SiTUGLU",
+        cache_input=True,
+        interleave_size=4,
+        activation_kwargs={"beta1": beta1, "beta2": beta2},
+    )
+
+
+@pytest.mark.parametrize("limit,alpha,glu_linear_offset", [(0.75, 1.3, 0.0), (1.25, 2.0, 0.5)])
+def test_te_ops_clamped_swiglu_parameters_compile(limit, alpha, glu_linear_offset):
+    _check_te_ops_activation_compile(
+        "ClampedSwiGLU",
+        cache_input=True,
+        interleave_size=4,
+        activation_kwargs={"limit": limit, "alpha": alpha, "glu_linear_offset": glu_linear_offset},
+    )
+
+
+@pytest.mark.parametrize("quantization", [None, "fp8", "nvfp4", "nvfp4_no_rht"])
+@pytest.mark.parametrize(
+    "activation,training,mode",
+    [
+        ("GELU", True, "default"),
+        ("ReLU", True, "default"),
+        ("GEGLU", True, "default"),
+        ("SwiGLU", True, "default"),
+        ("SiTUGLU", True, "default"),
+        ("ClampedSwiGLU", True, "default"),
+        ("GELU", False, "default"),
+        ("SwiGLU", False, "default"),
+        ("GELU", True, "reduce-overhead"),
+        ("SwiGLU", True, "reduce-overhead"),
+    ],
+)
+def test_te_ops_activation_mlp_compile(activation, quantization, training, mode, monkeypatch):
+    nvfp4 = quantization in ("nvfp4", "nvfp4_no_rht")
+    if nvfp4 and not nvfp4_available:
+        pytest.skip(reason_for_no_nvfp4)
+    if quantization == "fp8" and not fp8_available:
+        pytest.skip(reason_for_no_fp8)
+    dtype = torch.float16 if quantization is None else torch.bfloat16
+    tols = {"rtol": 0, "atol": 0} if nvfp4 or not training else {}
+    torch._dynamo.reset()
+    counters.clear()
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    in_features, hidden = (128, 128) if nvfp4 else (32, 64)
+    gated = activation in ("GEGLU", "SwiGLU", "SiTUGLU", "ClampedSwiGLU")
+    cache_input = training and activation == "GELU" and quantization == "fp8"
+    rows = 64 if activation == "GELU" and quantization == "nvfp4" else 32
+    model = (
+        te.ops.Sequential(
+            te.ops.Linear(in_features, hidden * (2 if gated else 1), device="cuda", dtype=dtype),
+            getattr(te.ops, activation)(cache_quantized_input=cache_input),
+            te.ops.Linear(hidden, in_features, device="cuda", dtype=dtype),
+        )
+        .train(training)
+        .requires_grad_(training)
+    )
+    if training:
+        with torch.no_grad():
+            for param in model.parameters():
+                param.copy_(torch.randint(0, 3, param.shape, device=param.device) / 32)
+    eager_model = copy.deepcopy(model)
+    if nvfp4:
+        quant_recipe = recipe.NVFP4BlockScaling(
+            disable_rht=quantization == "nvfp4_no_rht", disable_stochastic_rounding=True
+        )
+    else:
+        quant_recipe = recipe.Float8CurrentScaling(backward_override=None) if quantization else None
+
+    def run(x, module=model):
+        if quant_recipe is None:
+            return module(x)
+        with te.autocast(recipe=quant_recipe):
+            return module(x)
+
+    if mode == "default":
+        compiled, graphs = _compile_with_graphs(run)
+    else:
+        compiled, graphs = torch.compile(run, fullgraph=True, mode=mode), []
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    eager_optimizer = torch.optim.SGD(eager_model.parameters(), lr=0.01)
+    for step in range(4 if training else 1):
+        torch.compiler.cudagraph_mark_step_begin()
+        shape = (2, rows // 2, in_features) if training else (rows, in_features)
+        x = torch.randn(shape, device="cuda", dtype=dtype, requires_grad=training)
+        if training and step == 0:
+            # Keep the independent reference reductions well-conditioned.
+            with torch.no_grad():
+                x.copy_(torch.randint(0, 9, x.shape, device=x.device) / 8)
+        eager_x = x.detach().clone().requires_grad_(training)
+        with torch.set_grad_enabled(training):
+            actual = compiled(x)
+            expected = run(eager_x, eager_model)
+        torch.testing.assert_close(actual, expected, **tols)
+        if not training:
+            continue
+        dy = torch.randn_like(actual)
+        if step == 0:
+            dy.copy_(torch.randint(0, 9, dy.shape, device=dy.device) / 8)
+        actual.backward(dy)
+        expected.backward(dy)
+        torch.testing.assert_close(x.grad, eager_x.grad, **tols)
+        for param, reference in zip(model.parameters(), eager_model.parameters()):
+            torch.testing.assert_close(param.grad, reference.grad, **tols)
+        if quantization is None and step == 0:
+            ref_x = x.detach().clone().requires_grad_()
+            params = [p.detach().clone().requires_grad_() for p in model.parameters()]
+            ref = torch.nn.functional.linear(ref_x.float(), *[p.float() for p in params[:2]])
+            ref = _ops_activation_reference(activation, ref.to(dtype).float()).to(dtype)
+            ref = torch.nn.functional.linear(ref.float(), *[p.float() for p in params[2:]])
+            ref = ref.to(dtype)
+            grads = torch.autograd.grad(ref, (ref_x, *params), dy)
+            torch.testing.assert_close(actual, ref, **dtype_tols(dtype))
+            for got, want in zip((x.grad, *(p.grad for p in model.parameters())), grads):
+                torch.testing.assert_close(got, want, **dtype_tols(dtype))
+        optimizer.step()
+        eager_optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        eager_optimizer.zero_grad(set_to_none=True)
+        if step == 1:
+            graph_count = len(graphs)
+        elif step > 1:
+            assert len(graphs) == graph_count
+        del actual, expected, x, eager_x
+    if mode == "default":
+        fused = training and quantization is not None and activation in ("GELU", "ReLU")
+        _assert_custom_ops(graphs, activation.lower(), backward=training and not fused)
+        _assert_custom_ops(graphs, "backwardactivationbias", forward=False, backward=fused)
+    else:
+        assert not counters["inductor"]["cudagraph_skips"], counters["inductor"]
+        assert counters["inductor"]["cudagraph_recorded_non_static_inputs"] > 0

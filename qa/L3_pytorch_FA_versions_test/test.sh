@@ -20,7 +20,7 @@ FAILED_CASES=""
 : ${XML_LOG_DIR:=/logs}
 mkdir -p "$XML_LOG_DIR"
 
-pip3 install pytest==8.2.1 || error_exit "Failed to install pytest"
+pip3 install pytest==8.4.2 || error_exit "Failed to install pytest"
 
 # Limit parallel build jobs to avoid overwhelming system resources
 export MAX_JOBS=32
@@ -37,14 +37,31 @@ export FLASH_ATTN_CUDA_ARCHS=$sm_arch
 # FA4: routine tests are here; sm100+ only; non-CP and CP
 FA2_SOURCE_VERSION="2.8.4"
 FA2_SOURCE_COMMIT="1fc0221183e799363001394a12dd9e78e15f5dda"
+FA2_SOURCE_GENCODE_ARCHS="80 90 100 110 120 121"
+# FA2 names only family base archs, and a base build covers the rest of its major
+# family, so sm103/sm107 run the compute_100f cubin that "100" produces.
+fa2_arch=$(( sm_arch / 10 * 10 ))
+case " $FA2_SOURCE_GENCODE_ARCHS " in
+  *" $sm_arch "*) fa2_arch=$sm_arch ;;
+esac
+FA2_versions=()
+case " $FA2_SOURCE_GENCODE_ARCHS " in
+  *" $fa2_arch "*)
+    FA2_versions=("$FA2_SOURCE_VERSION")
+    export FLASH_ATTN_CUDA_ARCHS=$fa2_arch
+    [ "$fa2_arch" = "$sm_arch" ] \
+      || echo "Building FA2 for sm${fa2_arch} on sm${sm_arch} (FA2 has no --gencode for sm${sm_arch})"
+    ;;
+  *) echo "Skipping FA2 on sm${sm_arch} as FA2 has no --gencode for this arch" ;;
+esac
 CP_FA_VERSION=""
 if [ $sm_arch -gt 90 ]
 then
-  FA_versions=(2.8.4 4.0.0b33)
+  FA_versions=("${FA2_versions[@]}" 4.0.0b33)
   CP_FA_VERSION="4.0.0b33"
 elif [ $sm_arch -eq 90 ]
 then
-  FA_versions=(2.8.4 3.0.0b1)
+  FA_versions=("${FA2_versions[@]}" 3.0.0b1)
   CP_FA_VERSION="3.0.0b1"
 else
   error_exit "No L3 FlashAttention generation is defined for sm${sm_arch}"
@@ -144,6 +161,11 @@ do
       NVTE_TORCH_COMPILE=0 NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE=1 python3 -m pytest -v -s --junitxml=$XML_ATTN $TE_PATH/tests/pytorch/attention/test_attention.py || test_fail "test_attention.py (FA $fa_version)"
       NVTE_TORCH_COMPILE=0 python3 -m pytest -v -s --junitxml=$XML_CP $TE_PATH/tests/pytorch/attention/test_attention_with_cp.py || test_fail "test_attention_with_cp.py (FA $fa_version)"
     fi
+    # Wait for both suites before CP8 uses all visible GPUs; Fused is covered by L1.
+    NVTE_TORCH_COMPILE=0 python3 -m pytest -v -s \
+      --junitxml="$XML_LOG_DIR/pytest_cp_uniform_flash_fa${fa_tag}.xml" \
+      "$TE_PATH/tests/pytorch/attention/benchmark_cp.py::test_cp_benchmark_configs["{2,4,8}"-FlashAttention-"{p2p,all_gather,a2a}"-thd-uniform_256x2k]" \
+      || test_fail "CP uniform correctness (FA $fa_version)"
   else
     if [ -n "$CP_FA_VERSION" ]; then
       echo "Skipping CP tests for FA $fa_version (CP uses FA $CP_FA_VERSION on sm$sm_arch)"

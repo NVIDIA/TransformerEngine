@@ -11,8 +11,11 @@ from typing import Optional
 import torch
 
 import transformer_engine_torch as tex
+from transformer_engine.pytorch.device import te_device_type
 from ...dynamo import TensorOrQuantized, TensorSpec
+from ...dynamo.fake import fake_bgrad
 from ...quantization import FP8GlobalStateManager
+from .._common import is_quantized_tensor
 from ..op import BasicOperation
 from ...utils import canonicalize_device, canonicalize_dtype
 from ...tensor import Quantizer
@@ -114,7 +117,7 @@ class Bias(BasicOperation):
 
         # Make sure parameter is initialized
         bias = self.bias
-        if bias.device.type != "cuda":
+        if bias.device.type != te_device_type():
             bias = torch.empty_like(bias, device=self.device)
         else:
             bias = bias.to(device=self.device)
@@ -137,10 +140,17 @@ class Bias(BasicOperation):
         *,
         prev_op_grad_output_quantizer,
         basic_op_kwargs,
-        **unused,  # pylint: disable=unused-argument
+        **_unused,
     ) -> BiasFwdArgs:
         if basic_op_kwargs[0]:
             raise ValueError("Bias forward does not expect keyword arguments")
+        if torch.compiler.is_compiling() and (
+            (not is_quantized_tensor(input_) and not input_.is_contiguous())
+            or not self.bias.is_contiguous()
+        ):
+            raise RuntimeError(
+                "Bias forward requires contiguous inputs and bias under torch.compile"
+            )
         quantizer = prev_op_grad_output_quantizer
         if FP8GlobalStateManager.is_fp8_enabled():
             if FP8GlobalStateManager.get_fp8_recipe().backward_override is not None:
@@ -189,13 +199,8 @@ class Bias(BasicOperation):
     @classmethod
     def backward_compute_fake(cls, args: BiasBwdArgs):
         dy = args.grad_output
-        dx = None
-        if len(dy.shape) > 1 and args.grad_input_quantizer is not None:
-            dx = TensorSpec(
-                shape=dy.shape,
-                dtype=dy.dtype,
-                device=dy.device,
-                quantizer=args.grad_input_quantizer,
-            )
-        db = TensorSpec(shape=(dy.shape[-1],), dtype=dy.dtype, device=dy.device)
+        quantizer = args.grad_input_quantizer if len(dy.shape) > 1 else None
+        db, dx = fake_bgrad(dy, quantizer)
+        if quantizer is None:
+            dx = None
         return dx, [(db,)], [()]

@@ -149,7 +149,7 @@ void init_router_bindings(pybind11::module &m) {
   m.def("fused_topk_with_score_function_qb_fwd", &fused_topk_with_score_function_qb_fwd,
         py::arg("logits"), py::arg("topk"), py::arg("scaling_factor"), py::arg("expert_bias"),
         py::arg("routing_map_format"), py::arg("topk_indices"), py::arg("histogram"),
-        py::arg("bin_bounds"), py::arg("histogram_mode"), py::arg("bin_bounds_validated") = false,
+        py::arg("bin_bounds"), py::arg("histogram_mode"),
         "Kimi K3 QB fused topk with histogram accumulation");
   m.def("fused_topk_with_score_function_bwd", &fused_topk_with_score_function_bwd,
         py::arg("routing_map"), py::arg("intermediate_output"), py::arg("grad_probs"),
@@ -157,6 +157,19 @@ void init_router_bindings(pybind11::module &m) {
         py::arg("scaling_factor"), py::arg("score_function"), py::arg("use_dense_indices") = false,
         py::arg("routing_map_format") = static_cast<int>(NVTE_ROUTING_MAP_FORMAT_BYTEMAP),
         "Fused topk with score function bwd");
+  m.def("fused_topk_with_aux_loss_scores_is_supported",
+        &fused_topk_with_aux_loss_scores_is_supported, py::arg("num_experts"), py::arg("topk"),
+        py::arg("num_groups"), py::arg("group_topk"), py::arg("score_function"),
+        "Whether the single-pass top-k with aux-loss scores supports a router configuration");
+  m.def("fused_topk_with_aux_loss_scores_fwd", &fused_topk_with_aux_loss_scores_fwd,
+        py::arg("logits"), py::arg("topk"), py::arg("num_groups"), py::arg("group_topk"),
+        py::arg("scaling_factor"), py::arg("score_function"), py::arg("expert_bias"),
+        py::arg("tokens_per_expert"), py::arg("fp32_probs"), py::arg("index_dtype"),
+        "Single-pass top-k routing with aux-loss scores fwd");
+  m.def("fused_topk_with_aux_loss_scores_bwd", &fused_topk_with_aux_loss_scores_bwd,
+        py::arg("logits"), py::arg("topk_indices"), py::arg("grad_probs"),
+        py::arg("grad_aux_scores"), py::arg("scaling_factor"), py::arg("score_function"),
+        "Single-pass top-k routing with aux-loss scores bwd");
   m.def("fused_score_for_moe_aux_loss_fwd", &fused_score_for_moe_aux_loss_fwd, py::arg("logits"),
         py::arg("topk"), py::arg("score_function"),
         py::arg("routing_map_format") = static_cast<int>(NVTE_ROUTING_MAP_FORMAT_BYTEMAP),
@@ -164,13 +177,16 @@ void init_router_bindings(pybind11::module &m) {
   m.def("fused_score_for_moe_aux_loss_bwd", &fused_score_for_moe_aux_loss_bwd,
         py::arg("intermediate_output"), py::arg("grad_scores"), py::arg("grad_logits"),
         py::arg("topk"), py::arg("score_function"), "Fused aux loss with score function bwd");
+  m.def("get_moe_aux_loss_workspace_config", &get_moe_aux_loss_workspace_config);
   m.def("fused_moe_aux_loss_fwd", &fused_moe_aux_loss_fwd, py::arg("probs"),
         py::arg("tokens_per_expert"), py::arg("total_num_tokens"), py::arg("num_experts"),
         py::arg("num_rows"), py::arg("num_cols"), py::arg("topk"), py::arg("coeff"),
+        py::arg("deterministic") = false, py::arg("workspace") = py::none(),
         "Fused aux loss fwd (host-int total_num_tokens, host-folded C_coeff)");
   m.def("fused_moe_aux_loss_fwd_graph_safe", &fused_moe_aux_loss_fwd_graph_safe, py::arg("probs"),
         py::arg("tokens_per_expert"), py::arg("total_num_tokens"), py::arg("num_experts"),
         py::arg("num_rows"), py::arg("num_cols"), py::arg("topk"), py::arg("coeff"),
+        py::arg("deterministic") = false, py::arg("workspace") = py::none(),
         "Fused aux loss fwd (device-tensor total_num_tokens, CUDA-graph-safe)");
   m.def("fused_moe_aux_loss_bwd", &fused_moe_aux_loss_bwd, py::arg("Const_buf"),
         py::arg("tokens_per_expert"), py::arg("num_rows"), py::arg("num_cols"),
@@ -184,6 +200,10 @@ void bind_quantize_with_amax_extensions(py::module_ &m) {
         py::arg("quantizer"), py::arg("num_tensors"), py::arg("first_dims"),
         py::arg("last_dims") = py::none(), py::arg("rowwise_amax"), py::arg("columnwise_amax"),
         py::arg("tensor_offsets") = py::none());
+  m.def("nvfp4_group_hadamard_amax", nvfp4_group_hadamard_amax, py::arg("tensor"),
+        py::arg("quantizer"), py::arg("num_tensors"), py::arg("first_dims"),
+        py::arg("last_dims") = py::none(), py::arg("tensor_offsets") = py::none(),
+        "Per-group (pre-RHT, post-RHT) NVFP4 amax of a grouped tensor without quantizing it");
 }
 
 }  // namespace transformer_engine::pytorch
@@ -251,6 +271,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("comm_overlap") = nullptr, py::arg("comm_type") = std::nullopt,
         py::arg("extra_output") = std::nullopt, py::arg("bulk_overlap") = false,
         py::arg("alpha") = 1.0f, py::arg("beta") = std::nullopt);
+  m.def("strided_batched_gemm", transformer_engine::pytorch::strided_batched_gemm,
+        "Compute experimental strided batched GEMM", py::arg("A"), py::arg("transA"),
+        py::arg("batch_dim_A"), py::arg("B"), py::arg("transB"), py::arg("batch_dim_B"),
+        py::arg("D"), py::arg("batch_dim_D"), py::arg("workspace"), py::arg("accumulate"),
+        py::arg("use_split_accumulator"), py::arg("math_sm_count"), py::arg("alpha") = 1.0f,
+        py::arg("beta") = std::nullopt);
   /* GLU (sigmoid gate) */
   m.def("glu", transformer_engine::pytorch::glu, "GLU activation", py::arg("input"),
         py::arg("quantizer"));
@@ -374,27 +400,33 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("scaled_softmax_forward", &transformer_engine::pytorch::scaled_softmax_forward,
         "Scaled Softmax FWD", py::call_guard<py::gil_scoped_release>());
   m.def("scaled_softmax_backward", &transformer_engine::pytorch::scaled_softmax_backward,
-        "Scaled Softmax BWD", py::call_guard<py::gil_scoped_release>());
+        "Scaled Softmax BWD", py::arg("output_grads"), py::arg("softmax_results"),
+        py::arg("scale_factor"), py::arg("overwrite_output_grads") = false,
+        py::call_guard<py::gil_scoped_release>());
   m.def("scaled_masked_softmax_forward",
         &transformer_engine::pytorch::scaled_masked_softmax_forward, "Scaled Masked Softmax FWD",
         py::call_guard<py::gil_scoped_release>());
   m.def("scaled_masked_softmax_backward",
         &transformer_engine::pytorch::scaled_masked_softmax_backward, "Scaled Masked Softmax BWD",
-        py::call_guard<py::gil_scoped_release>());
+        py::arg("output_grads"), py::arg("softmax_results"), py::arg("scale_factor"),
+        py::arg("overwrite_output_grads") = false, py::call_guard<py::gil_scoped_release>());
   m.def("scaled_upper_triang_masked_softmax_forward",
         &transformer_engine::pytorch::scaled_upper_triang_masked_softmax_forward,
         "Scaled Upper-Triangular Masked Softmax FWD", py::call_guard<py::gil_scoped_release>());
   m.def("scaled_upper_triang_masked_softmax_backward",
         &transformer_engine::pytorch::scaled_upper_triang_masked_softmax_backward,
-        "Scaled Upper-Triangular Masked Softmax BWD", py::call_guard<py::gil_scoped_release>());
+        "Scaled Upper-Triangular Masked Softmax BWD", py::arg("output_grads"),
+        py::arg("softmax_results"), py::arg("scale_factor"),
+        py::arg("overwrite_output_grads") = false, py::call_guard<py::gil_scoped_release>());
   m.def("scaled_aligned_causal_masked_softmax_forward",
         &transformer_engine::pytorch::scaled_aligned_causal_masked_softmax_forward,
         "Scaled Bottom-Right Corner Aligned Masked Softmax FWD",
         py::call_guard<py::gil_scoped_release>());
   m.def("scaled_aligned_causal_masked_softmax_backward",
         &transformer_engine::pytorch::scaled_aligned_causal_masked_softmax_backward,
-        "Scaled Bottom-Right Corner Aligned Masked Softmax BWD",
-        py::call_guard<py::gil_scoped_release>());
+        "Scaled Bottom-Right Corner Aligned Masked Softmax BWD", py::arg("output_grads"),
+        py::arg("softmax_results"), py::arg("scale_factor"),
+        py::arg("overwrite_output_grads") = false, py::call_guard<py::gil_scoped_release>());
 
   // Other granular functions
   m.def("layernorm_fwd", &transformer_engine::pytorch::layernorm_fwd, "LayerNorm", py::arg("input"),
@@ -475,8 +507,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("swap_first_dims", &transformer_engine::pytorch::swap_first_dims,
         "Swap first two tensor dimensions", py::arg("tensor"), py::kw_only(), py::arg("out"),
         py::call_guard<py::gil_scoped_release>());
-  m.def("get_fused_attn_backend", &transformer_engine::pytorch::get_fused_attn_backend,
-        "Get Fused Attention backend", py::arg("fused_attn_params"));
   m.def("compute_amax", &transformer_engine::pytorch::compute_amax,
         "Compute absolute max value in tensor", py::arg("input"), py::arg("amax"),
         py::call_guard<py::gil_scoped_release>());
@@ -569,10 +599,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("multi_tensor_pad_last_dim", &transformer_engine::pytorch::multi_tensor_pad_last_dim,
         "Pad multiple tensors' last dimension to a common alignment.", py::arg("inputs"),
         py::arg("alignment"), py::call_guard<py::gil_scoped_release>());
-  m.def("fused_attn_fwd", &transformer_engine::pytorch::fused_attn_fwd,
-        "Fused Attention FP8/BF16/FP16 FWD with separate Q, K and V");
-  m.def("fused_attn_bwd", &transformer_engine::pytorch::fused_attn_bwd,
-        "Fused Attention FP8/BF16/FP16 BWD with separate Q, K and V");
+  m.def("fused_attn_rng_state", &transformer_engine::pytorch::fused_attn_rng_state,
+        "Reserve and unpack the CUDA generator's Philox state", py::arg("generator"),
+        py::arg("elts_per_thread"));
+  m.def("cu_seqlens_to_actual_seqlens", &transformer_engine::pytorch::cu_seqlens_to_actual_seqlens,
+        "Convert and pad cumulative Q and KV sequence lengths", py::arg("cu_seqlens_q"),
+        py::arg("cu_seqlens_kv"), py::arg("max_batch"), py::call_guard<py::gil_scoped_release>());
   m.def("copy_to_kv_cache", &transformer_engine::pytorch::copy_to_kv_cache,
         "Copy new KV tokens to KV cache", py::call_guard<py::gil_scoped_release>());
   m.def("convert_thd_to_bshd", &transformer_engine::pytorch::convert_thd_to_bshd,
@@ -607,6 +639,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   // Misc
   m.def("get_cublasLt_version", &transformer_engine::pytorch::get_cublasLt_version,
         "Get cublasLt version", py::call_guard<py::gil_scoped_release>());
+  m.def("get_cublasLt_build_version", &nvte_get_cublaslt_build_version,
+        "Get the cublasLt version that Transformer Engine was built against",
+        py::call_guard<py::gil_scoped_release>());
   m.def("get_cudnn_version", &transformer_engine::pytorch::get_cudnn_version, "Get cuDNN version",
         py::call_guard<py::gil_scoped_release>());
   m.def("copy_data_ptrs_to_device", &transformer_engine::pytorch::copy_data_ptrs_to_device,
@@ -617,7 +652,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("splits_to_offsets_multi", &transformer_engine::pytorch::splits_to_offsets_multi,
         "Compute multiple scaled inclusive-scan offsets from a split-sizes vector",
         py::arg("split_sizes"), py::arg("device"), py::kw_only(), py::arg("strides"),
-        py::arg("include_leading_zero"), py::arg("dtypes"), py::arg("bulk_allocate") = false);
+        py::arg("include_leading_zero"), py::arg("dtypes"), py::arg("bulk_allocate") = false,
+        py::arg("split_alignment") = 1);
   m.def("get_num_cublas_streams", &nvte_get_num_compute_streams, "Get number of compute streams",
         py::call_guard<py::gil_scoped_release>());
 
@@ -652,6 +688,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &transformer_engine::pytorch::thd_copy_valid_tokens_from_per_split_to_rank_local,
         "Copy valid THD token entries from a per-split tensor into a rank-local accumulator",
         py::call_guard<py::gil_scoped_release>());
+
+  // Linear attention context parallelism
+  m.def("linear_attention_affine_prefix",
+        &transformer_engine::pytorch::linear_attention_affine_prefix,
+        "Apply ordered linear-attention state summaries", py::call_guard<py::gil_scoped_release>());
 
   // nvshmem functions
   m.def("init_nvshmem_backend", &transformer_engine::pytorch::init_nvshmem_backend,

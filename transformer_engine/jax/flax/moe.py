@@ -34,7 +34,12 @@ import jax.numpy as jnp
 from flax import linen as nn
 
 from transformer_engine.common.recipe import Recipe
-from ..moe import _moe_mesh_axes, _resolve_moe_mesh_resource, moe
+from ..moe import (
+    RouterComputationInfo,
+    _moe_mesh_axes,
+    _resolve_moe_mesh_resource,
+    moe,
+)
 from ..quantize import QuantizerSet
 from ..router import ScoreFunction
 from ..sharding import MeshResource, _get_mesh, global_shard_guard
@@ -69,7 +74,13 @@ class _MoEBlock(TransformerEngineBase):
         Hidden dim of the per-expert FFN (the inner ``mlp`` axis).
     activation_type : str
         Activation between ``layer_w0 @ wi_0`` and the elementwise
-        product with ``layer_w0 @ wi_1``. Default ``"silu"``.
+        product with ``layer_w0 @ wi_1``. Default ``"silu"``. Pass
+        ``"situglu"`` for fused MXFP8
+        SiTU-GLU on SM100/SM103. SiTU requires cuDNN Frontend >= 1.33.0 with compatible JAX
+        APIs and ``use_cudnn_fusion=True``; there is no unfused SiTU path.
+    activation_params : Optional[dict]
+        Static SiTU soft caps: ``gate_beta`` (default 4.0) and ``up_beta``
+        (default 25.0). Values must be finite and positive.
 
     score_function : Union[str, ScoreFunction]
         ``"softmax"`` (default), ``"sigmoid"``, or ``"sqrtsoftplus"`` for the routing scores.
@@ -96,7 +107,7 @@ class _MoEBlock(TransformerEngineBase):
         Physical DP, FSDP and EP mesh axes. ``None`` resolves the active global
         MeshResource context. An explicit resource takes precedence; one of
         these is required. Batch sharding uses DP and FSDP as outer axes and
-        EP innermost.
+        EP innermost; EP may be an ordered tuple of axes.
     quant_before_fsdp_ag : bool
         Quantize MXFP8 weight shards before their FSDP all-gather. Defaults to
         ``False``; ``True`` requires ``mesh_resource.fsdp_resource``.
@@ -115,6 +126,15 @@ class _MoEBlock(TransformerEngineBase):
     dispatch_checkpoint_name : Optional[str]
         JAX rematerialization checkpoint name for the EP dispatch outputs.
         ``None`` leaves them unnamed.
+    dispatch_quantization_recipe : Optional[Recipe]
+        Recipe used to quantize tokens before EP dispatch so that the dispatch moves quantized
+        data plus compact scales instead of high-precision activations. Only MXFP8 recipes are
+        supported, and the hidden size must be a multiple of 512. Defaults to ``None`` (no
+        dispatch quantization).
+    collect_expert_counts : bool
+        Compute global per-expert assignment counts. Set to ``False`` when
+        callers do not consume the counts to avoid the associated all-reduce;
+        the returned ``expert_counts`` is then a zero-filled array.
 
     Per-expert dispatch-slot alignment is 256 tokens when fusion is requested,
     including fallbacks, and 128 tokens with ``use_cudnn_fusion=False``.
@@ -162,6 +182,8 @@ class _MoEBlock(TransformerEngineBase):
     apply_topk_weights_early: bool = False
     recv_capacity_per_rank: Optional[int] = None
     dispatch_checkpoint_name: Optional[str] = None
+    dispatch_quantization_recipe: Optional[Recipe] = None
+    collect_expert_counts: bool = True
 
     # Dtypes / init / misc
     dtype: DType = jnp.float32
@@ -170,6 +192,7 @@ class _MoEBlock(TransformerEngineBase):
     expert_bias_init: Initializer = nn.initializers.zeros
     use_ffn_bias: bool = False
     quantization_recipe: Optional[Recipe] = None
+    activation_params: Optional[dict] = None
 
     def __post_init__(self):
         if self.kernel_init is None:
@@ -183,34 +206,37 @@ class _MoEBlock(TransformerEngineBase):
         super().__post_init__()
 
     @nn.compact
-    def __call__(self, inputs: Array) -> Tuple[Array, Optional[Array], Array]:
+    def __call__(self, inputs: Array) -> Tuple[Array, Optional[Array], Array, Array]:
         """Run the MoE forward pass.
 
         Parameters
         ----------
         inputs : jnp.ndarray
-            ``[batch, sequence, hidden]``.
+            ``[batch, sequence, hidden]`` or ``[tokens, hidden]``.
 
         Returns
         -------
         output : jnp.ndarray
-            ``[batch, sequence, hidden]``.
+            Same shape as ``inputs``.
         aux_loss : Optional[jnp.ndarray]
             Scalar load-balancing loss when ``aux_loss_coeff > 0``,
             else ``None``.
         total_recv_tokens : jnp.ndarray
             Non-differentiable per-rank pre-drop recv-slot total; flags
             overflow when ``drop_on_overflow`` is set at ep_bootstrap.
+        expert_counts : jnp.ndarray
+            Global assignment counts for each expert.
         """
         mesh_resource, quant_before_fsdp_ag = _resolve_moe_mesh_resource(
             self.mesh_resource,
             self.quant_before_fsdp_ag,
         )
         _, data_parallelism_axes = _moe_mesh_axes(mesh_resource)
-        assert (
-            inputs.ndim == 3
-        ), f"_MoEBlock expects [batch, sequence, hidden] input, got shape {inputs.shape}"
-        _, _, hidden_size = inputs.shape
+        assert inputs.ndim in (2, 3), (
+            "_MoEBlock expects [tokens, hidden] or [batch, sequence, hidden] input, got shape"
+            f" {inputs.shape}"
+        )
+        hidden_size = inputs.shape[-1]
 
         # Param registrations -- must run OUTSIDE any JAX transform that
         # alters the variable scope (e.g. shard_map). The functional
@@ -295,40 +321,52 @@ class _MoEBlock(TransformerEngineBase):
                     dgrad=token_set.dgrad,
                 )
 
+            dispatch_quantizer = None
+            if self.dispatch_quantization_recipe is not None:
+                dispatch_quantizer = self.generate_quantizer_set(
+                    "_dispatch", fp8_recipe=self.dispatch_quantization_recipe
+                ).x
+
             quantizer_sets = (
                 make_grouped_quantizer_set("_fc1"),
                 make_grouped_quantizer_set("_fc2"),
             )
 
-            return moe(
-                inputs,
-                gate_kernel,
-                wi,
-                wo,
-                wi_0_bias,
-                wi_1_bias,
-                wo_bias,
-                expert_bias,
-                num_experts=self.num_experts,
+            router_info = RouterComputationInfo(
+                gate_kernel=gate_kernel,
                 num_experts_per_tok=self.num_experts_per_tok,
-                activation_type=self.activation_type,
+                expert_bias=expert_bias,
                 score_function=self.score_function,
                 use_pre_softmax=self.use_pre_softmax,
                 num_groups=self.num_groups,
                 group_topk=self.group_topk,
                 scaling_factor=self.scaling_factor,
                 aux_loss_coeff=self.aux_loss_coeff,
+                gate_kernel_axes=self.gate_kernel_axes,
+            )
+            return moe(
+                inputs,
+                router_info,
+                wi,
+                wo,
+                wi_0_bias,
+                wi_1_bias,
+                wo_bias,
+                num_experts=self.num_experts,
+                activation_type=self.activation_type,
+                activation_params=self.activation_params,
                 use_cudnn_fusion=self.use_cudnn_fusion,
                 cudnn_native_weight_layout=False,
                 apply_topk_weights_early=self.apply_topk_weights_early,
                 quantizer_sets=quantizer_sets,
                 recv_capacity_per_rank=self.recv_capacity_per_rank,
+                collect_expert_counts=self.collect_expert_counts,
                 quant_before_fsdp_ag=quant_before_fsdp_ag,
                 mesh_resource=mesh_resource,
                 input_axes=self.input_axes,
-                gate_kernel_axes=self.gate_kernel_axes,
                 wi_kernel_axes=self.wi_kernel_axes,
                 wo_kernel_axes=self.wo_kernel_axes,
                 dtype=self.dtype,
                 dispatch_checkpoint_name=self.dispatch_checkpoint_name,
+                dispatch_quantizer=dispatch_quantizer,
             )

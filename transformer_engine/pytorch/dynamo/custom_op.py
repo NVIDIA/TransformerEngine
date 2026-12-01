@@ -168,7 +168,7 @@ class OpaqueValueBundle:
     """
 
     PRIMITIVE_TYPES: Tuple[type, ...] = (
-        type(None),
+        _types.NoneType,
         bool,
         int,
         float,
@@ -385,8 +385,8 @@ def _strip_optional(annot: Any) -> Tuple[Any, bool]:
     """If ``annot`` is ``Optional[X]`` return ``(X, True)``; else ``(annot, False)``."""
     if _is_union(annot):
         args = get_args(annot)
-        if type(None) in args:
-            non_none = [a for a in args if a is not type(None)]
+        if _types.NoneType in args:
+            non_none = [a for a in args if a is not _types.NoneType]
             if len(non_none) == 1:
                 return non_none[0], True
     return annot, False
@@ -443,7 +443,7 @@ def _is_tensor_storage_union(annot: Any) -> bool:
     """Whether ``annot`` is exactly the tensor-or-quantized union."""
     if not _is_union(annot):
         return False
-    members = frozenset(a for a in get_args(annot) if a is not type(None))
+    members = frozenset(a for a in get_args(annot) if a is not _types.NoneType)
     return members == _TQ_MEMBERS
 
 
@@ -475,6 +475,9 @@ def _is_simple_annot(annot: Any) -> bool:
     if get_origin(annot) in (tuple, list):
         inner = [a for a in get_args(annot) if a is not Ellipsis]
         return bool(inner) and all(_is_simple_annot(a) for a in inner)
+    if get_origin(annot) is dict:
+        args = get_args(annot)
+        return len(args) == 2 and args[0] is str and (args[1] is Any or _is_simple_annot(args[1]))
     return False
 
 
@@ -495,7 +498,7 @@ def _parse_field(name: str, annot: Any) -> _FieldPlan:
     # (e.g. a bare quantized-storage Optional, or Tensor | int): reject it at
     # registration instead of silently degrading to an unsupported field.
     if _is_union(annot):
-        members = [a for a in get_args(annot) if a is not type(None)]
+        members = [a for a in get_args(annot) if a is not _types.NoneType]
         if any(
             isinstance(m, type) and issubclass(m, (torch.Tensor, QuantizedTensorStorage))
             for m in members
@@ -985,14 +988,24 @@ def _register_base_op(
     ``pack_result``.
     """
 
+    def _pack_on_input_device(result: Any, flat: Sequence[Any]) -> List[torch.Tensor]:
+        device = torch.device("cpu")
+        for tensor in tree_flatten(flat)[0]:
+            if isinstance(tensor, torch.Tensor) and tensor.device.type != "cpu":
+                device = tensor.device
+                break
+        # Keep None sentinels on the op device for CUDA Graph partitioning.
+        with device:
+            return pack_result(result)
+
     def _impl(*flat: Any) -> List[torch.Tensor]:
         obj = plan.unpack(dict(zip(plan.slot_names, flat)))
-        return pack_result(impl(obj))
+        return _pack_on_input_device(impl(obj), flat)
 
     def _fake(*flat: Any) -> List[torch.Tensor]:
         obj = plan.unpack(dict(zip(plan.slot_names, flat)))
         spec_obj = _spec_view(obj, plan.tensor_field_names())
-        return pack_result(fake_impl(spec_obj))
+        return _pack_on_input_device(fake_impl(spec_obj), flat)
 
     op = torch.library.custom_op(
         f"{_TE_OP_NAMESPACE}::{op_name}", _impl, mutates_args=(), schema=schema_str, tags=tags
@@ -1059,7 +1072,9 @@ def _register_autograd_for_op(
         ctx.tensor_objects = None
         user_grads = _slice_user_grads(ctx.output_ranges, grad_outputs[0])
         ctx.output_ranges = None
-        if bwd_takes_grad_tuple:
+        if hasattr(bwd_obj, "setup_grad_outputs"):
+            bwd_obj.setup_grad_outputs(user_grads)
+        elif bwd_takes_grad_tuple:
             bwd_obj.grad_outputs = tuple(user_grads)
         else:
             bwd_obj.grad_output = user_grads[0]
@@ -1349,6 +1364,8 @@ def register_custom_op_with_autograd(
       non-differentiable input).
     * ``bwd_fake_impl(bwd_args)`` -- data-free twin of ``bwd_impl`` returning
       :class:`TensorSpec` grads.
+    * ``bwd_arg_type.setup_grad_outputs(grads)`` -- optional hook overriding
+      the default output-gradient assignment.
     * ``bwd_arg_type.setup_saved_tensors(ctx)`` -- optional hook; skipped if
       absent.
 
