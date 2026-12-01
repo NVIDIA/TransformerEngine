@@ -3,6 +3,7 @@
 # See LICENSE for license information.
 
 """Base modules and utilities for TransformerEngine PyTorch API"""
+import functools
 import io
 import math
 import os
@@ -20,6 +21,7 @@ from torch.distributed.tensor import DTensor
 
 import transformer_engine_torch as tex
 
+from transformer_engine.pytorch.device import te_device_type
 from ._common import _ParameterInitMeta, noop_cat, sum_bias_grad
 from .._extra_state import (
     extra_state_pickle_advisory,
@@ -62,6 +64,7 @@ from ..tensor.storage.hybrid_tensor_storage import HybridQuantizedTensorStorage
 from ..utils import (
     is_non_tn_fp8_gemm_supported,
     torch_get_autocast_gpu_dtype,
+    torch_is_autocast_gpu_enabled,
     get_device_compute_capability,
     get_nvtx_range_context,
     nvtx_range_push,
@@ -90,6 +93,19 @@ _ub_initialized = False
 _ub_with_cublasmp = False
 _MIN_STREAM_PRIORITY, _MAX_STREAM_PRIORITY = None, None
 layers_atomic_ring_exchange = []
+
+# Default overlap method for each comm+GEMM overlap, named "<ub_name>_<fprop|dgrad|wgrad>"
+_DEFAULT_UB_METHODS = {
+    "ring_exchange": ["qkv_fprop", "fc1_fprop", "proj_dgrad", "fc2_dgrad"],
+    "pipeline": ["proj_fprop", "fc2_fprop"],
+    "bulk": ["qkv_dgrad", "qkv_wgrad", "fc1_dgrad", "fc1_wgrad"],
+    "external": ["proj_wgrad", "fc2_wgrad"],
+}
+_UB_NAMES = list(
+    dict.fromkeys(
+        name.rsplit("_", 1)[0] for names in _DEFAULT_UB_METHODS.values() for name in names
+    )
+)
 
 
 def _get_high_precision_init_val(parameter: torch.Tensor) -> Optional[torch.Tensor]:
@@ -132,16 +148,29 @@ class UserBufferQuantizationMode(Enum):
     FP8 = "fp8"
 
 
-def get_dummy_wgrad(shape: list, dtype: torch.dtype, zero=False) -> torch.Tensor:
-    """Returns a dummy tensor of given shape."""
+def get_dummy_wgrad(
+    shape: list, dtype: torch.dtype, zero: bool = False, zero_tensor: bool = False
+) -> torch.Tensor:
+    """Returns a dummy tensor of given shape.
 
-    key = (*shape, dtype)
+    With ``zero=True`` the cached dummy is filled with zeros. Otherwise, with
+    ``zero_tensor=True`` the dummy is a ZeroTensor: it has no storage and adding it costs
+    nothing, e.g. when autograd sums the dummy weight gradients of a weight used more than
+    once in one backward pass.
+    """
+
+    # The dummy goes on the current device (the one the backward pass runs on), and the cache
+    # is keyed by it so that a dummy is never returned for a weight on another device.
+    device = torch.device(te_device_type(), torch.cuda.current_device())
+    if zero_tensor and not zero:
+        return torch._efficientzerotensor(shape, dtype=dtype, device=device)
+    key = (*shape, dtype, device)
     global _dummy_wgrads
     if key not in _dummy_wgrads:
         _dummy_wgrads[key] = torch.empty(
             shape,
             dtype=dtype,
-            device="cuda",
+            device=device,
             requires_grad=False,
         )
     if zero:
@@ -158,6 +187,7 @@ def initialize_ub(
     ub_cfgs: Optional[Union[dict, List[dict]]] = None,
     bootstrap_backend: Union[str, torch.distributed.Backend] = None,
     with_cublasmp: bool = False,
+    ub_names: Optional[List[str]] = None,
 ) -> None:
     r"""
     Initialize the Userbuffers communicator for overlapping tensor-parallel communications with
@@ -257,8 +287,18 @@ def initialize_ub(
     with_cublasmp : bool = False
                     Whether to use cuBlasMp for the all-gather and reduce-scatter overlaps. TE must
                     be compiled with `NVTE_WITH_CUBLASMP=1` for this option to work.
+    ub_names : List[str] = None
+               layer names (the ``ub_name`` of each module) to create communicators for, out of
+               ``["qkv", "proj", "fc1", "fc2"]``. For example, ``["proj"]`` creates only the
+               ``proj_*`` communicators. All layers are initialized when left unset. Modules
+               whose ``ub_name`` is not listed cannot use comm+GEMM overlap.
 
     """
+    if ub_names is not None:
+        invalid_names = [name for name in ub_names if name not in _UB_NAMES]
+        if invalid_names:
+            raise ValueError(f"Invalid ub_names {invalid_names}, must be a subset of {_UB_NAMES}")
+
     # The cuBLASMp backend falls back to a non-multicast algorithm in C++ when multicast is
     # unsupported or disabled (via UB_SKIPMC), so only enforce the multicast requirement for
     # the Userbuffers backend.
@@ -391,18 +431,8 @@ def initialize_ub(
     layers_reduce_scatter_overlap = ["proj_fprop", "fc2_fprop", "qkv_wgrad", "fc1_wgrad"]
     dgrad_reduce_scatter_overlap = ["qkv_dgrad", "fc1_dgrad"]
 
-    # Default overlap methods for layers
-    methods = {
-        "ring_exchange": [
-            "qkv_fprop",
-            "fc1_fprop",
-            "proj_dgrad",
-            "fc2_dgrad",
-        ],
-        "pipeline": ["proj_fprop", "fc2_fprop"],
-        "bulk": ["qkv_dgrad", "qkv_wgrad", "fc1_dgrad", "fc1_wgrad"],
-        "external": ["proj_wgrad", "fc2_wgrad"],
-    }
+    # Copied because user configs and the cuBLASMp backend change methods below
+    methods = {method: list(names) for method, names in _DEFAULT_UB_METHODS.items()}
 
     # AG-RS overlap pairs of layers forming a tensor-parallel block
     ag_rs_pairs = {"qkv_fprop": "proj_fprop", "fc1_fprop": "fc2_fprop"}
@@ -604,6 +634,8 @@ def initialize_ub(
 
         configured_methods = ["ring_exchange", "pipeline", "bulk", "external"]
         for name in (m for k in configured_methods for m in methods[k]):
+            if ub_names is not None and name.rsplit("_", 1)[0] not in ub_names:
+                continue
             ub_cfg = get_default_config(name)
             if user_ub_cfg is not None and name in user_ub_cfg:
                 fp8_buf = (name in layers_all_gather_overlap) or (
@@ -628,6 +660,15 @@ def get_ub(name: str, use_fp8: bool):
     if key not in _ub_communicators:
         raise KeyError(f"UB for {name} with use_fp8={use_fp8} is not registered.")
     return _ub_communicators[key]
+
+
+def check_ub_name_initialized(ub_name: str) -> None:
+    """Raise an error if initialize_ub created no communicators for a layer name."""
+    if not any(name.rsplit("_", 1)[0] == ub_name for name, _ in _ub_communicators):
+        raise RuntimeError(
+            f"initialize_ub() did not create comm+GEMM overlap communicators for '{ub_name}'. "
+            f"If `ub_names` was passed to initialize_ub(), it must include '{ub_name}'."
+        )
 
 
 @torch.compiler.assume_constant_result
@@ -799,6 +840,63 @@ def fill_userbuffers_buffer_for_all_gather(
     raise ValueError(f"Unsupported quantizer for Userbuffers ({quantizer})")
 
 
+@functools.lru_cache(maxsize=None)
+def _cublasmp_keeps_gathered_input() -> bool:
+    """Whether the loaded cuBLASMp leaves the gathered all-gather GEMM input at the start of its workspace
+
+    cuBLASMp 0.11.0 and newer do; earlier versions keep it elsewhere.
+
+    """
+    return tex.nvte_cublasmp_version() >= 1100
+
+
+def get_cublasmp_all_gather_output(
+    comm,
+    local_tensor: torch.Tensor | QuantizedTensorStorage,
+    quantizer: Optional[Quantizer],
+    process_group,
+) -> Optional[torch.Tensor | QuantizedTensorStorage]:
+    """Get the tensor gathered by the last cuBLASMp all-gather GEMM
+
+    cuBLASMp leaves the gathered input at the start of its workspace,
+    which ``comm.get_buffer`` views. As with the Userbuffers buffer of
+    ``fill_userbuffers_buffer_for_all_gather``, the returned tensor
+    uses that memory and is overwritten by the next operation with
+    ``comm`` on any rank. ``local_tensor`` must be the input of that
+    GEMM.
+
+    Returns ``None`` for formats that wgrad cannot use as gathered
+    (anything but unquantized and per-tensor FP8 data) and with
+    cuBLASMp versions before 0.11.0, which keep the gathered input
+    elsewhere; callers all-gather those separately.
+
+    """
+    if not _cublasmp_keeps_gathered_input():
+        return None
+    if isinstance(local_tensor, Float8TensorStorage):
+        local_data = local_tensor._data
+    elif isinstance(local_tensor, QuantizedTensorStorage):
+        return None
+    else:
+        local_data = local_tensor
+    if local_data is None:
+        return None
+    global_shape = list(local_data.size())
+    global_shape[0] *= torch.distributed.get_world_size(process_group)
+    global_data = comm.get_buffer(shape=global_shape)
+    if global_data.dtype != local_data.dtype:
+        return None
+    if not isinstance(local_tensor, Float8TensorStorage):
+        return global_data
+    return Float8TensorStorage(
+        data=global_data,
+        fp8_scale_inv=local_tensor._scale_inv,
+        fp8_dtype=local_tensor._fp8_dtype,
+        fake_dtype=local_tensor._dtype,
+        quantizer=quantizer,
+    )
+
+
 def _is_weight_workspace_valid(
     workspace: QuantizedTensorStorage,
     quantizer: Quantizer,
@@ -950,6 +1048,7 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         self.fp8_meta_tensors_initialized = False
         self.quantizers = {"scaling_fwd": [], "scaling_bwd": []}
         self.tp_group = None
+        self.tp_group_initialized = False
         self.tp_size = 1
         self.sequence_parallel = False
         self.param_init_meta = {}
@@ -1483,7 +1582,7 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
             if not unsafe_pickle_extra_state_enabled():
                 raise RuntimeError(extra_state_pickle_advisory(context))
             state.seek(0)
-            state = torch.load(state, map_location="cuda", weights_only=False)
+            state = torch.load(state, map_location=te_device_type(), weights_only=False)
         else:
             raise RuntimeError("Unsupported checkpoint format.")
 
@@ -1527,7 +1626,7 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
     def set_activation_dtype(self, inp: torch.Tensor) -> None:
         """Get activation data type for AMP."""
         # Native AMP (`torch.autocast`) gets highest priority
-        if torch.is_autocast_enabled():
+        if torch_is_autocast_gpu_enabled():
             self.fast_setattr("activation_dtype", torch_get_autocast_gpu_dtype())
             return
         dtype = inp.dtype
@@ -1647,9 +1746,9 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
             delayed_scaling_recipe = _has_delayed_scaling_state(self.fp8_meta)
             FP8GlobalStateManager.get_old_fp8_meta_tensors_for_recompute(self.fp8_meta)
         else:
-            if not inp.is_cuda:
+            if inp.device.type != te_device_type():
                 raise RuntimeError(
-                    f"TransformerEngine needs CUDA. Got input on device: {inp.device}"
+                    f"TransformerEngine needs {te_device_type()}. Got input on device: {inp.device}"
                 )
 
             if self.tp_size > 1:
@@ -1863,7 +1962,7 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
             param = param._local_tensor if is_dtensor else param
             # Ensure parameter is on a real device
             if param.device == torch.device("meta"):
-                param = torch.empty_like(param, device="cuda")
+                param = torch.empty_like(param, device=te_device_type())
             # Initialize the parameter values on device
             init_fn = self.param_init_meta[name].init_fn
             get_rng_state_tracker = self.param_init_meta[name].get_rng_state_tracker
@@ -2005,11 +2104,19 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
             (wgrad, bgrad), _ = self.wgrad_store.pop()
             if not self.fuse_wgrad_accumulation:
                 weight_tensor = noop_cat(self._get_weight_tensors())
-                weight_tensor.grad = wgrad.to(weight_tensor.dtype)
+                wgrad = wgrad.to(weight_tensor.dtype)
+                # Tied parameters and microbatches contribute to the same gradient.
+                if weight_tensor.grad is None:
+                    weight_tensor.grad = wgrad
+                else:
+                    weight_tensor.grad.add_(wgrad)
             if self.use_bias and bgrad is not None and bgrad.numel() != 0:
                 bias_tensor = noop_cat([getattr(self, name) for name in self.bias_names])
+                bgrad = bgrad.to(bias_tensor.dtype)
                 if bias_tensor.grad is None:
-                    bias_tensor.grad = bgrad.to(bias_tensor.dtype)
+                    bias_tensor.grad = bgrad
+                else:
+                    bias_tensor.grad.add_(bgrad)
             del wgrad
             del bgrad
             self._trigger_wgrad_accumulation_and_reduce_hooks()
@@ -2106,6 +2213,10 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
             return
 
         recipe = self.fp8_meta["recipe"]
+        if recipe.custom():
+            # Custom quantization recipes are compatible with all quantizers
+            return
+
         weight_tensors = [getattr(self, name) for name in self.weight_names]
         for i, tensor in enumerate(weight_tensors):
             if isinstance(tensor, QuantizedTensorStorage):

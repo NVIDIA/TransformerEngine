@@ -5,12 +5,20 @@
 """Python interface for GEMM extensions"""
 
 from typing import Iterable, Literal, Optional, Tuple, Union, List
+import itertools
 import os
 import functools
+import warnings
 import torch
 import transformer_engine_torch as tex
+from transformer_engine.pytorch.device import te_device_type
 from ..constants import TE_DType, DType
-from ..utils import get_sm_count, _empty_tensor
+from ..utils import (
+    get_cached_ones_tensor,
+    get_device_compute_capability,
+    get_sm_count,
+    _empty_tensor,
+)
 
 from ..quantized_tensor import QuantizedTensorStorage, Quantizer
 from ..tensor.float8_blockwise_tensor import Float8BlockQuantizer
@@ -29,6 +37,7 @@ from ...debug.pytorch.debug_quantization import DebugQuantizedTensor, DebugQuant
 
 __all__ = [
     "general_gemm",
+    "strided_batched_gemm",
     "general_grouped_gemm",
     "general_grouped_gemm_for_grouped_tensor",
     "get_cublas_workspace",
@@ -82,6 +91,18 @@ def _is_nvfp4_row_scaled_tensor(tensor: torch.Tensor) -> bool:
     return isinstance(tensor, NVFP4TensorStorage) and tensor._row_scaled_nvfp4
 
 
+def _nvfp4_unit_amax_alias(
+    tensor: NVFP4TensorStorage, amax_key: str
+) -> Tuple[NVFP4TensorStorage, torch.Tensor]:
+    """Return a per-tensor alias with unit ``amax_key`` and the replaced FP32 amax."""
+    metadata = tensor.get_metadata()
+    amax = metadata[amax_key]
+    assert amax is not None and amax.dtype == torch.float32
+    metadata[amax_key] = get_cached_ones_tensor(1, dtype=torch.float32, device=amax.device)
+    metadata["row_scaled_nvfp4"] = False
+    return NVFP4TensorStorage(**metadata), amax
+
+
 def _nvfp4_row_scaled_gemm_inputs(
     A: NVFP4TensorStorage,
     B: NVFP4TensorStorage,
@@ -90,27 +111,13 @@ def _nvfp4_row_scaled_gemm_inputs(
     transb: bool,
 ) -> Tuple[NVFP4TensorStorage, NVFP4TensorStorage, torch.Tensor, torch.Tensor]:
     """Return per-tensor GEMM aliases and row/column FP32 output scales."""
-    A_metadata = A.get_metadata()
-    a_amax_key = "amax_rowwise" if transa else "amax_columnwise"
-    output_col_scales = A_metadata[a_amax_key]
-    assert output_col_scales is not None
-    A_metadata[a_amax_key] = output_col_scales.new_ones(1)
-    A_metadata["row_scaled_nvfp4"] = False
-
-    B_metadata = B.get_metadata()
-    b_amax_key = "amax_columnwise" if transb else "amax_rowwise"
-    output_row_scales = B_metadata[b_amax_key]
-    assert output_row_scales is not None
-    B_metadata[b_amax_key] = output_row_scales.new_ones(1)
-    B_metadata["row_scaled_nvfp4"] = False
-
-    assert output_row_scales.dtype == torch.float32 and output_col_scales.dtype == torch.float32
-    return (
-        NVFP4TensorStorage(**A_metadata),
-        NVFP4TensorStorage(**B_metadata),
-        output_row_scales.view(-1, 1),
-        output_col_scales.view(1, -1),
+    gemm_A, output_col_scales = _nvfp4_unit_amax_alias(
+        A, "amax_rowwise" if transa else "amax_columnwise"
     )
+    gemm_B, output_row_scales = _nvfp4_unit_amax_alias(
+        B, "amax_columnwise" if transb else "amax_rowwise"
+    )
+    return gemm_A, gemm_B, output_row_scales.view(-1, 1), output_col_scales.view(1, -1)
 
 
 _NATIVE_GEMM_INPUT_STORAGES = (
@@ -187,6 +194,32 @@ def _validate_native_gemm_output_quantizer(quantization_params):
             "Return a TE-native quantizer for output/grad_input roles or disable "
             "quantized GEMM output for this boundary."
         )
+
+
+def validate_or_alloc_output(
+    buffer: Optional[torch.Tensor],
+    shape: tuple[int, ...] | list[int],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Return the caller's output buffer, or allocate one if it is None.
+
+    The buffer must be a contiguous tensor matching the required
+    shape, dtype, and device.
+
+    """
+    shape = tuple(shape)
+    if buffer is None:
+        return torch.empty(shape, dtype=dtype, device=device)
+    if tuple(buffer.shape) != shape:
+        raise ValueError(f"Output buffer shape {tuple(buffer.shape)} does not match {shape}.")
+    if buffer.dtype != dtype:
+        raise ValueError(f"Output buffer dtype {buffer.dtype} does not match {dtype}.")
+    if buffer.device != device:
+        raise ValueError(f"Output buffer device {buffer.device} does not match {device}.")
+    if not buffer.is_contiguous():
+        raise ValueError("Output buffer must be contiguous.")
+    return buffer
 
 
 def general_gemm(
@@ -377,6 +410,94 @@ def general_gemm(
     return out, bias_grad, gelu_input, extra_output
 
 
+def strided_batched_gemm(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    batch_dim_a: int = 0,
+    batch_dim_b: int = 0,
+    batch_dim_out: int = 0,
+    layout: str = "TN",
+    accumulate: bool = False,
+    use_split_accumulator: bool = False,
+    alpha: float = 1.0,
+    beta: Optional[float] = None,
+) -> torch.Tensor:
+    """Experimental strided batched GEMM.
+
+    Each tensor holds a batch of matrices and is flattened to 3D based on
+    its batch dim: with ``batch_dim=0``, ``[G, ..., C]`` is interpreted as
+    ``[G, R, C]``, and with ``batch_dim=-2``, ``[..., G, C]`` is interpreted
+    as ``[R, G, C]``. Following the same convention as ``general_gemm``,
+    this computes per batch entry (e.g. for ``layout="TN"``):
+    ``out[i] = B[i] @ A[i].T``. ``out`` serves as both the C and D
+    matrices, so accumulation applies ``beta`` to the existing contents of
+    ``out`` in place.
+
+    MXFP8 inputs must use compact scales. The extension packs and
+    GEMM-swizzles the required scaling direction for each operand before
+    launching cuBLASLt. A 2D MXFP8 tensor with ``batch_dim=-2`` is always
+    interpreted as a ``[R, G*C]`` view of a ``[R, G, C]`` tensor, which is
+    required for column-wise MXFP8 data with ``batch_dim=-2``. A 2D
+    ``[G, C]`` tensor (one row per batch entry) has the same layout with
+    ``batch_dim=0``, so pass ``batch_dim=0`` or a 3D tensor in that case.
+    Other input formats fall back to a high-precision GEMM.
+    """
+    assert layout in ("TN", "NN", "NT"), f"GEMM layout {layout} not supported."
+
+    # Output dtype
+    dtype = out.dtype
+    if dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        raise ValueError(f"Strided batched GEMM requires a high-precision output (got {dtype}).")
+
+    # Make sure data is in supported format
+    if isinstance(A, MXFP8TensorStorage) and isinstance(B, MXFP8TensorStorage):
+        # MXFP8 GEMM
+        if A._with_gemm_swizzled_scales or B._with_gemm_swizzled_scales:
+            raise ValueError("Strided batched GEMM expects compact MXFP8 scales.")
+    else:
+        # Fallback to high-precision GEMM
+        A_is_quantized = isinstance(A, QuantizedTensorStorage)
+        B_is_quantized = isinstance(B, QuantizedTensorStorage)
+        if A_is_quantized or B_is_quantized:
+            warnings.warn(
+                "Strided batched GEMM does not support this quantization format "
+                f"(A is {A.__class__.__name__}, B is {B.__class__.__name__}). "
+                "Falling back to high-precision GEMM."
+            )
+        if A_is_quantized:
+            A = A.dequantize(dtype=dtype)
+        elif A.dtype != dtype:
+            A = A.to(dtype=dtype)
+        if B_is_quantized:
+            B = B.dequantize(dtype=dtype)
+        elif B.dtype != dtype:
+            B = B.to(dtype=dtype)
+
+    transa = layout[0] == "T"
+    transb = layout[1] == "T"
+    beta = validate_gemm_scale(beta, accumulate)
+    workspace = get_cublas_workspace(out.device.index, False, False)
+    sm_count = get_sm_count()
+    return tex.strided_batched_gemm(
+        A,
+        transa,
+        batch_dim_a,
+        B,
+        transb,
+        batch_dim_b,
+        out,
+        batch_dim_out,
+        workspace,
+        accumulate,
+        use_split_accumulator,
+        sm_count - int(os.getenv("NVTE_EXT_MARGIN_SM", str(sm_count))),
+        alpha,
+        beta,
+    )
+
+
 def general_grouped_gemm(
     A: List[torch.Tensor],
     B: List[torch.Tensor],
@@ -417,7 +538,8 @@ def general_grouped_gemm(
 
     if grad and use_bias:
         grad_bias = [
-            torch.empty(B[i].size(1), dtype=out[0].dtype, device="cuda") for i in range(num_gemms)
+            torch.empty(B[i].size(1), dtype=out[0].dtype, device=te_device_type())
+            for i in range(num_gemms)
         ]
     else:
         grad_bias = empty_tensors
@@ -427,73 +549,63 @@ def general_grouped_gemm(
     else:
         bias_dtype = TE_DType[torch.bfloat16]
 
-    if any(_is_nvfp4_row_scaled_tensor(tensor) for tensor in A) or any(
-        _is_nvfp4_row_scaled_tensor(tensor) for tensor in B
-    ):
-        assert D_dtype is None, "Row-scaled NVFP4 grouped GEMM currently does not support D_dtype."
-        if single_output:
-            assert (
-                m_splits is not None
-            ), "Row-scaled NVFP4 grouped GEMM requires m_splits with single output."
-        out_init = out[0] if single_output else None
+    # Determine whether to repeatedly call general_gemm
+    use_general_gemm_impl = False
+    if isinstance(quantization_params[0], DebugQuantizer):
+        use_general_gemm_impl = True
+    elif any(_is_nvfp4_row_scaled_tensor(tensor) for tensor in itertools.chain(A, B)):
+        has_unsupported_epilogue = gelu or (grad and use_bias) or D_dtype is not None
+        if (
+            has_unsupported_epilogue
+            or any(q is not None for q in quantization_params)
+            or not all(isinstance(t, NVFP4TensorStorage) for t in itertools.chain(A, B))
+        ):
+            use_general_gemm_impl = True
+        else:
+            out = _general_grouped_gemm_row_scaled_nvfp4(
+                A,
+                B,
+                out,
+                layout=layout,
+                m_splits=m_splits,
+                grad=grad,
+                accumulate=accumulate,
+                bias=bias if use_bias else None,
+                use_split_accumulator=use_split_accumulator,
+                single_output=single_output,
+            )
+            return out, grad_bias if grad else bias, gelu_input
+
+    # Repeatedly call general_gemm if needed
+    if use_general_gemm_impl:
+        out_views = out
         if single_output:
             start_idx = 0
-            out_views = []
+            out = out[0]
+            out_views = [None] * num_gemms
             for i in range(num_gemms):
                 size = m_splits[i]
-                out_views.append(out_init[start_idx : start_idx + size])
+                out_views[i] = out[start_idx : start_idx + size]
                 start_idx += size
-        else:
-            out_views = out
         for i in range(num_gemms):
-            if out_views[i].numel() == 0:
-                continue
-            general_gemm(
+            _, bias_or_grad, gelu_input_i, _ = general_gemm(
                 A[i],
                 B[i],
                 quantization_params=quantization_params[i],
                 out_dtype=out_views[i].dtype,
+                layout=layout,
+                accumulate=accumulate,
                 out=out_views[i],
                 gelu=gelu,
-                accumulate=accumulate,
-                layout=layout,
-                bias=bias[i] if use_bias else None,
-                use_split_accumulator=use_split_accumulator,
-                grad=grad,
-            )
-        if single_output:
-            out = out_init
-        return out, grad_bias, gelu_input
-
-    if isinstance(quantization_params[0], DebugQuantizer):
-        assert not gelu, "GELU not supported in debug mode"
-        if single_output:
-            out_init = out[0]
-            start_idx = 0
-            out = [None] * num_gemms
-            for i in range(num_gemms):
-                size = m_splits[i]
-                out[i] = out_init[start_idx : start_idx + size]
-                start_idx += size
-        for i in range(num_gemms):
-            _, bias_or_grad, _, _ = general_gemm(
-                A[i],
-                B[i],
-                quantization_params=quantization_params[i],
-                out_dtype=out[0].dtype,
-                layout=layout,
-                accumulate=accumulate,
-                out=out[i],
                 bias=bias[i] if use_bias else None,
                 use_split_accumulator=use_split_accumulator,
                 grad=grad,
             )
             if grad and use_bias:
                 grad_bias[i] = bias_or_grad
-        if single_output:
-            out = out_init
-
-        return out, grad_bias if grad else bias, None
+            if gelu:
+                gelu_input[i] = gelu_input_i
+        return out, grad_bias if grad else bias, gelu_input
 
     if gelu:
         gelu_input = [
@@ -522,6 +634,101 @@ def general_grouped_gemm(
     )
 
     return out, bias, gelu_input
+
+
+def _general_grouped_gemm_row_scaled_nvfp4(
+    A: List[NVFP4TensorStorage],
+    B: List[NVFP4TensorStorage],
+    out: List[torch.Tensor],
+    *,
+    layout: str,
+    m_splits: Optional[List[int]],
+    grad: bool,
+    accumulate: bool,
+    bias: Optional[List[torch.Tensor]],
+    use_split_accumulator: bool,
+    single_output: bool,
+) -> Union[torch.Tensor, List[torch.Tensor]]:
+    """Grouped GEMM with row-scaled NVFP4 operands.
+
+    Runs the grouped GEMM with unit global scales into FP32 buffers, then applies
+    the per-row scales of B to the output rows and the per-column scales of A to the
+    output columns, then adds the bias. Matches calling ``general_gemm`` per group.
+    """
+    num_gemms = len(A)
+    transa = layout[0] == "T"
+    transb = layout[1] == "T"
+
+    # Cache row and column scales
+    gemm_A, gemm_B, row_scales, col_scales = map(
+        list,
+        zip(
+            *(
+                _nvfp4_row_scaled_gemm_inputs(a, b, transa=transa, transb=transb)
+                for a, b in zip(A, B)
+            )
+        ),
+    )
+    # Like general_gemm, fold both scales into one factor when either side is scalar
+    fold_scales = all(s.numel() == 1 for s in row_scales) or all(s.numel() == 1 for s in col_scales)
+
+    # Tensor-scaled NVFP4 grouped GEMM
+    if single_output:
+        fp32_out = [torch.empty_like(out[0], dtype=torch.float32)]
+    else:
+        # Groups with an empty contraction dimension must read back as zeros.
+        fp32_out = [torch.zeros_like(o, dtype=torch.float32) for o in out]
+    general_grouped_gemm(
+        gemm_A,
+        gemm_B,
+        fp32_out,
+        [None] * num_gemms,
+        torch.float32,
+        layout=layout,
+        m_splits=m_splits,
+        grad=grad,
+        use_split_accumulator=use_split_accumulator,
+        single_output=single_output,
+    )
+
+    # Multiply out by row and column scales, then add bias
+    if single_output:
+        flat = fp32_out[0].view(-1, fp32_out[0].shape[-1])
+        num_cols = max(s.numel() for s in col_scales)
+        row_factor = torch.cat([s.expand(m, 1) for s, m in zip(row_scales, m_splits)])
+        col_factor = torch.cat([s.expand(m, num_cols) for s, m in zip(col_scales, m_splits)])
+        if not fold_scales:
+            flat.mul_(row_factor)
+            flat.mul_(col_factor)
+        elif num_cols == 1:
+            flat.mul_(row_factor.mul_(col_factor))
+        else:
+            flat.mul_(col_factor.mul_(row_factor))
+        if bias is not None:
+            flat.add_(
+                torch.cat([b.view(1, -1).expand(m, -1) for b, m in zip(bias, m_splits)]).to(
+                    dtype=torch.float32
+                )
+            )
+        if accumulate:
+            out[0].add_(fp32_out[0].to(dtype=out[0].dtype))
+        else:
+            out[0].copy_(fp32_out[0])
+        return out[0]
+
+    if fold_scales:
+        torch._foreach_mul_(fp32_out, torch._foreach_mul(row_scales, col_scales))
+    else:
+        torch._foreach_mul_(fp32_out, row_scales)
+        torch._foreach_mul_(fp32_out, col_scales)
+    if bias is not None:
+        torch._foreach_add_(fp32_out, list(torch.stack(bias).to(dtype=torch.float32)))
+    converted = [src.to(dtype=dst.dtype) for src, dst in zip(fp32_out, out)]
+    if accumulate:
+        torch._foreach_add_(out, converted)
+    else:
+        torch._foreach_copy_(out, converted)
+    return out
 
 
 @functools.lru_cache(maxsize=None)
@@ -598,25 +805,33 @@ def general_grouped_gemm_for_grouped_tensor(
     if is_discrete_in and is_discrete_out:
         raise ValueError("Both A and out are discrete. This is not supported yet.")
 
-    if isinstance(A, GroupedTensorStorage) and A.row_scaled_nvfp4:
-        raise NotImplementedError("Row-scaled NVFP4 GroupedTensor GEMM is not supported yet.")
-    if isinstance(B, GroupedTensorStorage) and B.row_scaled_nvfp4:
-        raise NotImplementedError("Row-scaled NVFP4 GroupedTensor GEMM is not supported yet.")
-    if isinstance(out, GroupedTensorStorage) and out.row_scaled_nvfp4:
-        raise NotImplementedError("Row-scaled NVFP4 GroupedTensor GEMM is not supported yet.")
+    if _is_row_scaled_nvfp4(A) or _is_row_scaled_nvfp4(B):
+        return _grouped_gemm_row_scaled_nvfp4(
+            A,
+            B,
+            out,
+            layout=layout,
+            accumulate=accumulate,
+            use_split_accumulator=use_split_accumulator,
+            bias=bias,
+            bias_scale=bias_scale,
+            beta=beta,
+            alpha=alpha,
+        )
 
-    def _is_fp8_blockwise(operand) -> bool:
-        if isinstance(operand, (list, tuple)):
-            return any(isinstance(t, Float8BlockwiseQTensorStorage) for t in operand)
-        if isinstance(operand, GroupedTensorStorage):
-            return isinstance(operand.quantizer, Float8BlockQuantizer)
-        return False
-
-    if _is_fp8_blockwise(A) or _is_fp8_blockwise(B):
+    # Discrete expert tensors share a scaling mode, so inspect only the first one.
+    is_fp8_blockwise_A = (
+        isinstance(A[0], Float8BlockwiseQTensorStorage)
+        if is_discrete_in
+        else isinstance(A.quantizer, Float8BlockQuantizer)
+    )
+    if is_fp8_blockwise_A or isinstance(B.quantizer, Float8BlockQuantizer):
         # The fused grouped FP8 block-scaling GEMM only supports split accumulation,
         # so force it on and intentionally override any caller-supplied value. This
         # matches the Float8BlockScaling recipe, which fixes use_split_accumulator=True
         # for all of fprop/dgrad/wgrad, so no user-configurable setting is discarded.
+        # On Blackwell and newer the binding emulates this GEMM with MXFP8 (as for
+        # non-grouped GEMM); the setting is passed through unchanged.
         use_split_accumulator = True
 
     if is_discrete_out:
@@ -644,7 +859,7 @@ def general_grouped_gemm_for_grouped_tensor(
 
     # Hopper (SM90) uses a single shared alpha/beta scalar;
     # Blackwell+ (SM100) supports per-group alpha/beta arrays.
-    per_group = torch.cuda.get_device_capability() >= (10, 0)
+    per_group = get_device_compute_capability(device) >= (10, 0)
     num_alphabeta = num_tensors if per_group else 1
 
     if alpha is None:
@@ -683,3 +898,161 @@ def general_grouped_gemm_for_grouped_tensor(
         use_split_accumulator,
         sm_count,
     )
+
+
+def _is_row_scaled_nvfp4(tensors) -> bool:
+    """Whether a grouped GEMM operand carries row-scaled NVFP4 data."""
+    if isinstance(tensors, GroupedTensorStorage):
+        return tensors.row_scaled_nvfp4
+    if isinstance(tensors, (list, tuple)):
+        return any(_is_nvfp4_row_scaled_tensor(t) for t in tensors)
+    return False
+
+
+def _grouped_gemm_row_scaled_nvfp4(
+    A,
+    B,
+    out,
+    *,
+    layout: str,
+    accumulate: bool,
+    use_split_accumulator: bool,
+    bias,
+    bias_scale: Optional[torch.Tensor],
+    beta: Optional[torch.Tensor],
+    alpha: Optional[torch.Tensor],
+) -> Union[torch.Tensor, List[torch.Tensor]]:
+    """Grouped GEMM with row-scaled NVFP4 operands.
+
+    Runs the grouped GEMM with unit global scales into an FP32 buffer, then applies
+    the per-row scales of B to the output rows and the per-column scales of A to the
+    output columns, then adds the bias.
+    """
+    if bias_scale is not None and bias is None:
+        raise ValueError("bias_scale requires bias to be provided.")
+    if beta is not None:
+        raise NotImplementedError(
+            "Row-scaled NVFP4 grouped GEMM does not support explicit beta; use accumulate."
+        )
+    if isinstance(B, (list, tuple)) and _is_row_scaled_nvfp4(B):
+        raise NotImplementedError(
+            "Row-scaled NVFP4 B operands passed as a list are not supported; pass a GroupedTensor."
+        )
+    transa = layout[0] == "T"
+    transb = layout[1] == "T"
+
+    col_scales = None
+    if isinstance(A, (list, tuple)):
+        if _is_row_scaled_nvfp4(A):
+            if not all(_is_nvfp4_row_scaled_tensor(a) for a in A):
+                raise NotImplementedError("Row-scaled NVFP4 A operands must all be row-scaled.")
+            amax_key = "amax_rowwise" if transa else "amax_columnwise"
+            A, a_amaxes = zip(*(_nvfp4_unit_amax_alias(a, amax_key) for a in A))
+            A = list(A)
+            col_scales = torch.cat([s.view(-1) for s in a_amaxes])
+    elif _is_row_scaled_nvfp4(A):
+        A = A.copy()
+        if transa:
+            col_scales = A.amax
+            A.amax = col_scales.new_ones(A.num_tensors)
+        else:
+            col_scales = A.columnwise_amax
+            A.columnwise_amax = col_scales.new_ones(A.num_tensors)
+        A.row_scaled_nvfp4 = False
+
+    row_scales = None
+    if _is_row_scaled_nvfp4(B):
+        B = B.copy()
+        if transb:
+            row_scales = B.columnwise_amax
+            B.columnwise_amax = row_scales.new_ones(B.num_tensors)
+        else:
+            row_scales = B.amax
+            B.amax = row_scales.new_ones(B.num_tensors)
+        B.row_scaled_nvfp4 = False
+
+    is_discrete_out = isinstance(out, list)
+    if is_discrete_out and bias is not None:
+        raise ValueError(
+            "Bias is not supported when out is a list (discrete_out mode) yet. "
+            "Apply bias manually after the GEMM."
+        )
+    # Groups with an empty contraction dimension must read back as zeros.
+    if is_discrete_out:
+        scratch = [torch.zeros_like(o, dtype=torch.float32) for o in out]
+    else:
+        scratch = out.copy()
+        scratch.rowwise_data = torch.zeros_like(out.rowwise_data, dtype=torch.float32)
+        scratch.fake_dtype = torch.float32
+    general_grouped_gemm_for_grouped_tensor(
+        A,
+        B,
+        scratch,
+        layout=layout,
+        accumulate=False,
+        use_split_accumulator=use_split_accumulator,
+        alpha=alpha,
+    )
+
+    def _store(dst: torch.Tensor, src: torch.Tensor) -> None:
+        if accumulate:
+            dst.add_(src.to(dst.dtype))
+        else:
+            dst.copy_(src.to(dst.dtype))
+
+    num_tensors = B.num_tensors
+    if is_discrete_out:
+        row_offset = 0
+        col_offset = 0
+        for i in range(num_tensors):
+            scaled = scratch[i]
+            rows = scaled.shape[-2]
+            cols = scaled.shape[-1]
+            if row_scales is not None:
+                row_scale_i = row_scales[row_offset : row_offset + rows]
+                scaled = scaled.mul_(row_scale_i.reshape((1,) * (scaled.dim() - 2) + (rows, 1)))
+            if col_scales is not None:
+                col_scale_i = col_scales[col_offset : col_offset + cols]
+                scaled = scaled.mul_(col_scale_i.reshape((1,) * (scaled.dim() - 1) + (cols,)))
+            _store(out[i], scaled)
+            row_offset += rows
+            col_offset += cols
+    else:
+        if out.last_dims is not None:
+            raise NotImplementedError(
+                "Row-scaled grouped GEMM does not support a varying per-expert output width."
+            )
+        last_dim = out.logical_shape[-1]
+        live_rows = out.logical_shape[0]
+        flat = scratch.rowwise_data.view(-1, last_dim)[:live_rows]
+        dst = out.rowwise_data.view(-1, last_dim)[:live_rows]
+        live_mask = None
+        if out.first_dims is None:
+            rows = live_rows // num_tensors
+            repeats = torch.full((num_tensors,), rows, dtype=torch.int64, device=flat.device)
+        else:
+            # Spare capacity rows past sum(first_dims) form a trailing group so that
+            # repeat_interleave can use output_size without a host sync.
+            used_rows = out.first_dims.sum()
+            repeats = torch.cat((out.first_dims, (live_rows - used_rows).view(1)))
+            live_mask = (torch.arange(live_rows, device=flat.device) < used_rows).view(-1, 1)
+
+        def _per_row(per_group: torch.Tensor) -> torch.Tensor:
+            if live_mask is not None:
+                per_group = torch.cat((per_group, per_group.new_zeros(1, last_dim)))
+            return per_group.repeat_interleave(repeats, dim=0, output_size=live_rows)
+
+        if row_scales is not None:
+            flat.mul_(row_scales.view(-1, 1))
+        if col_scales is not None:
+            flat.mul_(_per_row(col_scales.view(num_tensors, last_dim)))
+        if bias is not None:
+            bias_rows = _per_row(bias.rowwise_data.view(num_tensors, last_dim))
+            if bias_scale is not None:
+                bias_rows = bias_rows * bias_scale.view(-1, 1)[:live_rows]
+            flat.add_(bias_rows)
+        if live_mask is not None:
+            fill = 0.0 if accumulate else dst.to(flat.dtype)
+            flat = torch.where(live_mask, flat, fill)
+        _store(dst, flat)
+    return out

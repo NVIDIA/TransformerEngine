@@ -72,6 +72,7 @@ from __future__ import annotations
 from typing import Optional
 
 from transformer_engine.pytorch.quantization import QuantizerRole
+from transformer_engine.pytorch.device import te_device_type
 from ..constants import DType
 from .quantizer_factories import mxfp8_factory, nvfp4_factory
 
@@ -262,7 +263,7 @@ def nvfp4_row_scaled_fwd_mxfp8_bwd_factory(
         * ``grad_output`` -> MXFP8
         * everything else -> MXFP8
 
-    Row-scaled NVFP4 is fprop-only, so the forward NVFP4 quantizers avoid RHT,
+    NVFP4 is used only for fprop here, so the forward NVFP4 quantizers avoid RHT,
     stochastic rounding, and 2D scaling. The backward input and weight
     representations are quantized to MXFP8 from the dequantized NVFP4 forward
     representations rather than directly from the original high-precision
@@ -314,7 +315,7 @@ def nvfp4_row_scaled_fwd_high_precision_bwd_factory(
         * ``grad_output`` -> ``IdentityQuantizer``
         * everything else -> plain NVFP4
 
-    Row-scaled NVFP4 is fprop-only, so the forward quantizers avoid RHT,
+    NVFP4 is used only for fprop here, so the forward quantizers avoid RHT,
     stochastic rounding, and 2D scaling.
 
     The backward input and weight representations are high-precision values
@@ -426,6 +427,6 @@ def nvfp4_linear_fp8_dpa_factory(
             is_dpa_boundary and "dpa_grad_input" in role.name
         )
         fp8_dtype = DType.kFloat8E5M2 if is_bwd_role else DType.kFloat8E4M3
-        return Float8CurrentScalingQuantizer(fp8_dtype=fp8_dtype, device="cuda")
+        return Float8CurrentScalingQuantizer(fp8_dtype=fp8_dtype, device=te_device_type())
 
     return nvfp4_factory(role)

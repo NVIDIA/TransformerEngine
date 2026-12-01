@@ -27,6 +27,7 @@ from transformer_engine.pytorch import (
     is_bf16_available,
 )
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+import transformer_engine.pytorch.cpp_extensions.gemm as gemm_module
 import transformer_engine.pytorch.ops as te_ops
 from transformer_engine.common import recipe
 from utils import ModelConfig, recipe_id, reset_rng_states, skip_unsupported_backward_override
@@ -68,17 +69,14 @@ def nvfp4_rht_and_2d_quantization():
 
 
 def nvfp4_row_scaled():
-    nvfp4_recipe = recipe.NVFP4BlockScaling(
-        disable_rht=True,
+    return recipe.NVFP4BlockScaling(
+        disable_rht=False,
         disable_stochastic_rounding=True,
         disable_2d_quantization=True,
         row_scaled_activation=True,
-        backward_override="dequantized",
+        row_scaled_weight=True,
+        backward_override=None,
     )
-    nvfp4_recipe.fp4_quant_fwd_inp = recipe.QParams()
-    nvfp4_recipe.fp4_quant_fwd_weight = recipe.QParams()
-    nvfp4_recipe.fp4_quant_bwd_grad = recipe.QParams()
-    return nvfp4_recipe
 
 
 def nvfp4_4over6():
@@ -139,6 +137,29 @@ if is_bf16_available():  # bf16 requires sm_80 or higher
 def reset_global_fp8_state():
     yield
     FP8GlobalStateManager.reset()
+
+
+def test_capture_preserves_eager_calibration_for_subclass():
+    """Capturing a base and derived layer must preserve later eager calibration."""
+
+    class DerivedLinear(Linear):
+        pass
+
+    kwargs = dict(params_dtype=torch.bfloat16, device="cuda")
+    modules = (Linear(32, 32, **kwargs), DerivedLinear(32, 32, **kwargs))
+    inp = torch.randn(8, 32, device="cuda", dtype=torch.bfloat16)
+    graphs = make_graphed_callables(modules, ((inp,), (inp,)), num_warmup_iters=1)
+    try:
+        for graph in graphs:
+            graph(inp).sum().backward()
+    finally:
+        for graph in graphs:
+            graph.reset()
+
+    eager = DerivedLinear(32, 32, **kwargs)
+    with autocast(enabled=False, calibrating=True, recipe=recipe.DelayedScaling()):
+        eager(inp)
+    assert eager.fp8_calibration
 
 
 def assert_all_equal(l1: List[torch.Tensor], l2: List[torch.Tensor], names=None) -> bool:
@@ -591,6 +612,48 @@ def test_make_graphed_callables_grouped_linear_with_fp8_weight_caching(
     assert_all_equal(outputs, graph_outputs_individual)
 
 
+@pytest.mark.skipif(not nvfp4_available, reason="NVFP4 is not supported")
+@pytest.mark.parametrize("backward_override", (None, "dequantized"))
+def test_make_graphed_callables_grouped_linear_row_scaled_nvfp4(
+    *,
+    backward_override: str,
+    monkeypatch,
+    model_config: str = "small",
+    num_layers: int = 3,
+) -> None:
+    """Row-scaled NVFP4 grouped GEMM with host m_splits must be capturable in CUDA graphs."""
+    gemm_calls = []
+    row_scaled_grouped_gemm = gemm_module._general_grouped_gemm_row_scaled_nvfp4
+
+    def counting_row_scaled_grouped_gemm(*args, **kwargs):
+        gemm_calls.append(1)
+        return row_scaled_grouped_gemm(*args, **kwargs)
+
+    monkeypatch.setattr(
+        gemm_module, "_general_grouped_gemm_row_scaled_nvfp4", counting_row_scaled_grouped_gemm
+    )
+
+    fp8_recipe = nvfp4_row_scaled()
+    fp8_recipe.backward_override = backward_override
+    kwargs = dict(
+        module="grouped_linear",
+        model_config=model_configs[model_config],
+        num_layers=num_layers,
+        dtype=torch.bfloat16,
+        fp8=True,
+        fp8_params=False,
+        fp8_weight_caching=False,
+        fp8_recipe=fp8_recipe,
+    )
+    graph_outputs_full = _test_cuda_graphs(graph_mode="full", **kwargs)
+    graph_outputs_individual = _test_cuda_graphs(graph_mode="individual", **kwargs)
+    outputs = _test_cuda_graphs(graph_mode="none", **kwargs)
+
+    assert gemm_calls
+    assert_all_equal(outputs, graph_outputs_full)
+    assert_all_equal(outputs, graph_outputs_individual)
+
+
 def generate_data_for_dot_product_attention(
     model_config: ModelConfig,
     dtype: torch.dtype,
@@ -751,6 +814,208 @@ def test_make_graphed_callables_with_kwargs(
     outputs = _test_cuda_graphs_with_kwargs(with_graph=False, **kwargs)
     graph_outputs = _test_cuda_graphs_with_kwargs(with_graph=True, **kwargs)
     assert_all_equal(outputs, graph_outputs)
+
+
+@pytest.mark.parametrize("with_order", (False, True))
+@pytest.mark.parametrize("set_to_none", (False, True))
+@pytest.mark.parametrize("bias", (False, True))
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
+def test_make_graphed_callables_with_delayed_wgrad(with_order, set_to_none, bias, dtype):
+    """Delayed replay survives zero_grad and matches independent optimizer steps."""
+    reset_rng_states()
+    hidden_size, batch_size = 16, 8
+    module = Linear(
+        hidden_size,
+        hidden_size,
+        bias=bias,
+        params_dtype=dtype,
+        delay_wgrad_compute=True,
+        fuse_wgrad_accumulation=False,
+    )
+    reference = torch.nn.Linear(hidden_size, hidden_size, bias=bias, device="cuda", dtype=dtype)
+    with torch.no_grad():
+        module.weight.fill_(0.25)
+        reference.weight.copy_(module.weight)
+        if bias:
+            module.bias.fill_(0.125)
+            reference.bias.copy_(module.bias)
+    graph_options = {}
+    if with_order:
+        graph_options = {"_order": [1, -1, -1.5], "_num_layers_per_chunk": [1]}
+    graphed = make_graphed_callables(
+        module,
+        (torch.ones(batch_size, hidden_size, device="cuda", dtype=dtype, requires_grad=True),),
+        **graph_options,
+    )
+    optimizers = [torch.optim.SGD(model.parameters(), lr=1 / 64) for model in (module, reference)]
+    saved_grads = []
+    try:
+        for _ in range(3):
+            for optimizer in optimizers:
+                optimizer.zero_grad(set_to_none=set_to_none)
+            # Bound the ordinary-allocator reuse pressure and check every buffer.
+            guards = [torch.full_like(module.weight, 17 + index) for index in range(32)]
+            input_ = torch.randint(-2, 3, (batch_size, hidden_size), device="cuda").to(dtype) / 4
+            graph_input = input_.detach().requires_grad_(True)
+            reference_input = input_.detach().clone().requires_grad_(True)
+            grad_output = (
+                torch.randint(-2, 3, (batch_size, hidden_size), device="cuda").to(dtype) / 8
+            )
+            output, expected = graphed(graph_input), reference(reference_input)
+            torch.testing.assert_close(output, expected, rtol=0, atol=0)
+            output.backward(grad_output)
+            expected.backward(grad_output)
+            graphed.backward_dw()
+            for index, guard in enumerate(guards):
+                torch.testing.assert_close(
+                    guard, torch.full_like(guard, 17 + index), rtol=0, atol=0
+                )
+            torch.testing.assert_close(graph_input.grad, reference_input.grad, rtol=0, atol=0)
+            for param, reference_param in zip(module.parameters(), reference.parameters()):
+                assert param.grad is not None
+                torch.testing.assert_close(param.grad, reference_param.grad, rtol=0, atol=0)
+            if set_to_none:
+                for grad, snapshot in saved_grads:
+                    torch.testing.assert_close(grad, snapshot, rtol=0, atol=0)
+                saved_grads.extend(
+                    (param.grad, param.grad.clone()) for param in module.parameters()
+                )
+            for optimizer in optimizers:
+                optimizer.step()
+            for param, reference_param in zip(module.parameters(), reference.parameters()):
+                torch.testing.assert_close(param, reference_param, rtol=0, atol=0)
+    finally:
+        graphed.reset()
+
+
+@pytest.mark.parametrize("with_order", (False, True))
+@pytest.mark.parametrize("set_to_none", (False, True))
+@pytest.mark.parametrize("tied", (False, True))
+def test_graphed_delayed_wgrad_accumulates_microbatches(with_order, set_to_none, tied):
+    """Separate delayed graphs contribute to shared weights across microbatches.
+
+    Graph replay must match the same TE modules run eagerly bitwise. The independent PyTorch
+    FP32 reference gets a TF32 tolerance: TE computes FP32 GEMMs in TF32, so once SGD moves
+    the weights off TF32-representable values the two no longer agree bitwise.
+    """
+    reset_rng_states()
+    modules = tuple(
+        Linear(16, 16, bias=False, params_dtype=torch.float32, delay_wgrad_compute=True)
+        for _ in range(2)
+    )
+    reference = torch.nn.Sequential(
+        *(
+            Linear(16, 16, bias=False, params_dtype=torch.float32, delay_wgrad_compute=True)
+            for _ in range(2)
+        )
+    )
+    torch_reference = torch.nn.Sequential(
+        torch.nn.Linear(16, 16, bias=False, device="cuda"),
+        torch.nn.Linear(16, 16, bias=False, device="cuda"),
+    )
+    if tied:
+        modules[1].weight = modules[0].weight
+        reference[1].weight = reference[0].weight
+        torch_reference[1].weight = torch_reference[0].weight
+    with torch.no_grad():
+        for module, reference_module, torch_module in zip(modules, reference, torch_reference):
+            module.weight.fill_(0.25)
+            reference_module.weight.copy_(module.weight)
+            torch_module.weight.copy_(module.weight)
+    tf32_tols = {"rtol": 1e-2, "atol": 1e-2}
+    graph_options = {}
+    if with_order:
+        graph_options = {"_order": [1, 2, -2, -2.5, -1, -1.5], "_num_layers_per_chunk": [1, 1]}
+    graphed = make_graphed_callables(
+        modules,
+        tuple((torch.ones(8, 16, device="cuda", requires_grad=True),) for _ in modules),
+        **graph_options,
+    )
+    optimizer = torch.optim.SGD(reference.parameters(), lr=1 / 64)
+    torch_optimizer = torch.optim.SGD(torch_reference.parameters(), lr=1 / 64)
+    parameters = tuple(dict.fromkeys(param for module in modules for param in module.parameters()))
+    graph_optimizer = torch.optim.SGD(parameters, lr=1 / 64)
+    try:
+        for _ in range(3):
+            optimizer.zero_grad(set_to_none=set_to_none)
+            graph_optimizer.zero_grad(set_to_none=set_to_none)
+            torch_optimizer.zero_grad(set_to_none=set_to_none)
+            for _ in range(2):
+                input_ = torch.randint(-2, 3, (8, 16), device="cuda").float() / 4
+                graph_input = input_.detach().requires_grad_(True)
+                reference_input = input_.detach().clone().requires_grad_(True)
+                torch_input = input_.detach().clone().requires_grad_(True)
+                output = graphed[1](graphed[0](graph_input))
+                expected = reference(reference_input)
+                torch_expected = torch_reference(torch_input)
+                torch.testing.assert_close(output, expected, rtol=0, atol=0)
+                torch.testing.assert_close(output, torch_expected, **tf32_tols)
+                output.sum().backward()
+                expected.sum().backward()
+                torch_expected.sum().backward()
+                for callable_ in reversed(graphed):
+                    callable_.backward_dw()
+                for reference_module in reversed(reference):
+                    reference_module.backward_dw()
+                torch.testing.assert_close(graph_input.grad, reference_input.grad, rtol=0, atol=0)
+                torch.testing.assert_close(graph_input.grad, torch_input.grad, **tf32_tols)
+            for module, reference_module, torch_module in zip(modules, reference, torch_reference):
+                assert module.weight.grad is not None
+                torch.testing.assert_close(
+                    module.weight.grad, reference_module.weight.grad, rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    module.weight.grad, torch_module.weight.grad, **tf32_tols
+                )
+            graph_optimizer.step()
+            optimizer.step()
+            torch_optimizer.step()
+            for module, reference_module, torch_module in zip(modules, reference, torch_reference):
+                torch.testing.assert_close(module.weight, reference_module.weight, rtol=0, atol=0)
+                torch.testing.assert_close(module.weight, torch_module.weight, **tf32_tols)
+    finally:
+        reset_graphs(graphed)
+
+
+@pytest.mark.parametrize("with_order", (False, True))
+def test_graphed_delayed_wgrad_preserves_main_grad(with_order):
+    """Fused accumulation continues to write main_grad across optimizer boundaries."""
+    reset_rng_states()
+    module = Linear(
+        16,
+        16,
+        bias=False,
+        params_dtype=torch.float32,
+        delay_wgrad_compute=True,
+        fuse_wgrad_accumulation=True,
+    )
+    module.weight.main_grad = torch.zeros_like(module.weight)
+    reference = torch.nn.Linear(16, 16, bias=False, device="cuda")
+    with torch.no_grad():
+        module.weight.fill_(0.25)
+        reference.weight.copy_(module.weight)
+    graph_options = {}
+    if with_order:
+        graph_options = {"_order": [1, -1, -1.5], "_num_layers_per_chunk": [1]}
+    graphed = make_graphed_callables(
+        module, (torch.ones(8, 16, device="cuda", requires_grad=True),), **graph_options
+    )
+    try:
+        for _ in range(2):
+            module.zero_grad()
+            module.weight.main_grad.zero_()
+            reference.zero_grad()
+            for _ in range(2):
+                input_ = torch.randint(-2, 3, (8, 16), device="cuda").float() / 4
+                graphed(input_.detach().requires_grad_(True)).sum().backward()
+                reference(input_.detach().clone().requires_grad_(True)).sum().backward()
+                graphed.backward_dw()
+            assert module.weight.grad is None
+            torch.testing.assert_close(
+                module.weight.main_grad, reference.weight.grad, rtol=0, atol=0
+            )
+    finally:
+        graphed.reset()
 
 
 def test_make_graphed_callables_returns_owned_parameter_grads() -> None:

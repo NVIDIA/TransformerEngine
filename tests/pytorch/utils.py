@@ -17,9 +17,14 @@ import pytest
 import torch
 
 import transformer_engine
-from transformer_engine.common.recipe import Recipe
-from transformer_engine.pytorch import InferenceParams, QuantizedTensor
-from transformer_engine.pytorch import DType
+from transformer_engine.common.recipe import Format as RecipeFormat, Recipe
+from transformer_engine.pytorch import (
+    DType,
+    InferenceParams,
+    NVFP4Quantizer,
+    QuantizedTensor,
+    QuantizerRole,
+)
 from transformer_engine.pytorch.attention.dot_product_attention import _attention_backends
 from transformer_engine.pytorch.attention.dot_product_attention.utils import (
     get_attention_backend,
@@ -28,8 +33,19 @@ from transformer_engine.pytorch.attention.dot_product_attention.utils import (
     AttentionLogging,
     check_set_window_size,
 )
-from transformer_engine.pytorch.cpp_extensions.fused_attn import FusedAttnBackend
+from transformer_engine.pytorch.constants import FusedAttnBackend
 from transformer_engine.pytorch.module.base import get_dummy_wgrad
+
+
+# NVFP4 recipe names
+nvfp4_variant_names: Tuple[str, ...] = (
+    "nvfp4",
+    "nvfp4_row_scaled",
+    "nvfp4_4over6",
+    "nvfp4_rht",
+    "nvfp4_ue5m3",
+    "nvfp4_rht_ue5m3",
+)
 
 
 def str_to_dtype(dtype: str | torch.dtype) -> torch.dtype:
@@ -120,7 +136,7 @@ def quantization_tols(name: str) -> dict[str, float]:
         "mxfp8_block_scaling",
     ):
         return dtype_tols(DType.kFloat8E4M3)
-    if name in ("nvfp4", "nvfp4_row_scaled", "nvfp4_4over6", "nvfp4_rht"):
+    if name in nvfp4_variant_names:
         return dtype_tols(DType.kFloat4E2M1)
     raise ValueError(f"Unsupported quantization scheme ({name})")
 
@@ -131,29 +147,56 @@ def make_recipe(name: Optional[str], **recipe_kwargs: Any) -> Optional[Recipe]:
         return None
     if name in ("fp8", "fp8_delayed_scaling"):
         return transformer_engine.common.recipe.DelayedScaling(
-            fp8_format=transformer_engine.common.recipe.Format.E4M3,
+            fp8_format=RecipeFormat.E4M3,
             amax_history_len=8,
             **recipe_kwargs,
         )
     if name == "fp8_current_scaling":
         return transformer_engine.common.recipe.Float8CurrentScaling(
-            fp8_format=transformer_engine.common.recipe.Format.E4M3,
+            fp8_format=RecipeFormat.E4M3,
             **recipe_kwargs,
         )
     if name == "mxfp8":
         return transformer_engine.common.recipe.MXFP8BlockScaling(
-            fp8_format=transformer_engine.common.recipe.Format.E4M3,
+            fp8_format=RecipeFormat.E4M3,
             **recipe_kwargs,
         )
     if name == "fp8_block_scaling":
         return transformer_engine.common.recipe.Float8BlockScaling(**recipe_kwargs)
-    if name in ("nvfp4", "nvfp4_row_scaled", "nvfp4_4over6", "nvfp4_rht"):
+    if name in ("nvfp4_ue5m3", "nvfp4_rht_ue5m3"):
+
+        def make_nvfp4_ue5m3_quantizer(role: QuantizerRole) -> NVFP4Quantizer:
+            """Quantizer factory for NVFP4-UE5M3 recipe."""
+            tensor_type = role.tensor_type if role is not None else None
+            if not tensor_type:
+                tensor_type = "input"
+            with_rht = name == "nvfp4_rht_ue5m3" and tensor_type != "weight"
+            return NVFP4Quantizer(
+                scale_dtype=DType.kFloat8UE5M3,
+                with_rht=with_rht,
+                with_post_rht_amax=with_rht,
+                with_2d_quantization=False,
+                stochastic_rounding=False,
+                with_random_sign_mask=False,
+                disable_second_level_scale=tensor_type == "input",
+            )
+
+        recipe = transformer_engine.common.recipe.CustomRecipe(
+            qfactory=make_nvfp4_ue5m3_quantizer,
+            **recipe_kwargs,
+        )
+        recipe.enable_cutedsl_fused_grouped_mlp = True
+        return recipe
+    if name in nvfp4_variant_names:
+        row_scaled = name == "nvfp4_row_scaled"
+        with_rht = row_scaled or name in ("nvfp4_rht", "nvfp4_rht_ue5m3")
         use_4over6 = name == "nvfp4_4over6"
         kwargs = {
-            "disable_rht": name != "nvfp4_rht",
+            "disable_rht": not with_rht,
             "disable_stochastic_rounding": True,
             "disable_2d_quantization": not use_4over6,
-            "row_scaled_activation": name == "nvfp4_row_scaled",
+            "row_scaled_activation": row_scaled,
+            "row_scaled_weight": row_scaled,
             "nvfp4_4over6": "all" if use_4over6 else "none",
         }
         kwargs.update(recipe_kwargs)
@@ -173,6 +216,8 @@ def recipe_id(recipe: Optional[Recipe]) -> str:
             nvfp4_features.append("4Over6")
         if not recipe.disable_rht:
             nvfp4_features.append("RHT")
+        if recipe.fp8_format == RecipeFormat.UE5M3:
+            nvfp4_features.append("UE5M3")
         if nvfp4_features:
             return f"NVFP4{''.join(nvfp4_features)}BlockScaling"
     return type(recipe).__name__
@@ -184,13 +229,6 @@ def skip_unsupported_backward_override(
     backward_override: Optional[str],
 ) -> None:
     """Skip known unsupported layer/recipe/backward-override combinations used in tests."""
-    if (
-        quant_recipe is not None
-        and quant_recipe.nvfp4()
-        and getattr(quant_recipe, "row_scaled_activation", False)
-        and backward_override is None
-    ):
-        pytest.skip("Row-scaled NVFP4 does not support default quantized backward.")
     if (
         quant_recipe is not None
         and quant_recipe.nvfp4()
@@ -356,8 +394,13 @@ def get_available_attention_backends(
     cp_size_a2a: int = 1,
     num_tokens_q: Optional[int] = None,
     num_tokens_kv: Optional[int] = None,
+    requires_backward: Optional[bool] = None,
 ) -> Tuple[List, List]:
-    """Check for all available attention backends that support a model configuration"""
+    """Check which backends support a model configuration.
+
+    By default, only training requires backward support. Override requires_backward
+    to query evaluation with autograd or training without backward.
+    """
 
     _, q_format, kv_format = get_qkv_format(qkv_layout, inference_params)
     if num_tokens_q is None:
@@ -437,6 +480,7 @@ def get_available_attention_backends(
             fp8=fp8,
             fp8_meta=fp8_meta,
             is_training=is_training,
+            requires_backward=is_training if requires_backward is None else requires_backward,
             inference_params=inference_params,
             softmax_type=config.softmax_type,
             return_max_logit=config.return_max_logit,
@@ -468,7 +512,7 @@ def get_available_attention_backends(
         _attention_backends["backend_selection_requires_update"] = False
         return available_backends, flash_attention_backend, fused_attention_backend
 
-    backends = {1: "F16_arbitrary_seqlen", 2: "FP8"}
+    backends = {1: "F16", 2: "FP8"}
     if AttentionLogging._is_logging_setup is False:
         AttentionLogging.setup_logging()
 
