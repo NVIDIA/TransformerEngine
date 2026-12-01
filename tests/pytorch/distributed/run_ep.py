@@ -19,6 +19,7 @@ import torch.distributed as dist
 from ep_reference import BlockScaledTensor, MoeEpReference, MoeFormat, quantize_blockwise
 import transformer_engine.pytorch as te
 from transformer_engine.pytorch import ops as te_ops
+from transformer_engine.pytorch.ops.fused.moe_overlap import _moe_overlap_unsupported_reason
 from transformer_engine.common.recipe import MXFP8BlockScaling
 from transformer_engine.pytorch.ep import (
     EpBuffer,
@@ -851,12 +852,12 @@ class TestEP(_EpTestCase):
         self.assertTrue(out[4], "fusion selection")
         # The launcher requires this line from every rank of an overlap pass.
         print(f"OVERLAP_EXECUTED rank={self.cfg.rank}", flush=True)
-        supported = te_ops.moe_overlap_supported(
+        reason = _moe_overlap_unsupported_reason(
             config, ffn, params_dtype=torch.bfloat16,
             glu_interleave_size=glu_interleave_size, single_grouped_weight=True, recipe=recipe,
             primary_weights_in_fp8=quantized_weights,
         )  # fmt: skip
-        self.assertTrue(supported, "moe_overlap_supported matches the fuser")
+        self.assertIsNone(reason, "the fuser selects FusedMoE but the support check rejects it")
         # Row tensors saved: recv tokens (and their scales), the FC1 output and the routing
         # weights, plus the SwiGLU output in BF16. A frozen weight leaves out the input of its
         # weight gradient: the recv tokens and scales for FC1, the SwiGLU output (BF16) for FC2.

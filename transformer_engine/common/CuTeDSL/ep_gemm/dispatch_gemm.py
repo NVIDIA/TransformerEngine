@@ -31,12 +31,11 @@ import cutlass
 from cutlass import cute
 from cutlass.cute.nvgpu import OperandMajorMode
 
+from ..utils import DELAYED_TENSOR_SCALING, MXFP8_1D_SCALING
 from ._loader import (
     device_compute_capability,
     CLUSTER_MN,
-    DELAYED_TENSOR_SCALING,
     MMA_TILER_MN,
-    MXFP8_1D_SCALING,
     ROWS_PER_TILE,
     blockscaled_kwargs,
     compile_launch,

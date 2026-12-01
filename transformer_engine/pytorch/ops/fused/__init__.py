@@ -15,7 +15,6 @@ from .forward_linear_scale_add import ForwardLinearScaleAdd
 from .userbuffers_backward_linear import UserbuffersBackwardLinear
 from .userbuffers_forward_linear import UserbuffersForwardLinear
 
-
 # Register forward fusions
 register_forward_fusion(UserbuffersForwardLinear.fuse_forward_ops)
 register_forward_fusion(ForwardLinearBiasAdd.fuse_forward_ops)
@@ -36,8 +35,4 @@ from .grouped_mlp import (  # pylint: disable=wrong-import-position
     GroupedMLP_CuTeGEMMUnary,
     GroupedMLP_CuTeGEMMGLUBf16,
 )
-from .moe_overlap import (  # pylint: disable=wrong-import-position
-    FusedMoE,
-    moe_overlap_supported,
-    moe_overlap_unsupported_reason,
-)
+from .moe_overlap import FusedMoE  # pylint: disable=wrong-import-position

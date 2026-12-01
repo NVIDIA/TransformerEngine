@@ -24,6 +24,11 @@ _CUTLASS_DTYPE_FROM_STR = {
 }
 _STR_FROM_CUTLASS_DTYPE = {v: k for k, v in _CUTLASS_DTYPE_FROM_STR.items()}
 
+# Operand scaling modes, mirroring the C NVTEScalingMode enum (transformer_engine.h): BF16 operands
+# carry the delayed default, MXFP8 the 1D scaling.
+DELAYED_TENSOR_SCALING = 0
+MXFP8_1D_SCALING = 1
+
 logger = logging.getLogger("transformer_engine.cutedsl.utils")
 
 

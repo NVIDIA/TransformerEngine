@@ -24,13 +24,12 @@ from dataclasses import dataclass, field
 import cutlass
 from cutlass import cute
 
+from ..utils import DELAYED_TENSOR_SCALING, MXFP8_1D_SCALING
 from ._loader import (
     compile_launch,
     device_compute_capability,
     CLUSTER_MN,
-    DELAYED_TENSOR_SCALING,
     MMA_TILER_MN,
-    MXFP8_1D_SCALING,
     SF_VEC_SIZE,
     fake_tensor,
     fp8_fake,

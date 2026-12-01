@@ -83,8 +83,7 @@ class FusedMoE(FusedOperation):
 
     Notes:
       - With the overlap enabled (``NVTE_MOE_OVERLAP``), a ``Sequential`` of these ops that does not
-        meet the requirements raises an error naming the reason, instead of running unfused;
-        ``moe_overlap_unsupported_reason`` gives it beforehand.
+        meet the requirements raises an error naming the reason, instead of running unfused.
       - Each GEMM allocates a small uint8 workspace for its flags and state in the binding, freed
         after the call; the calls of an EP group must run on one CUDA stream.
       - With a fixed receive capacity the op can be captured in a CUDA graph after a warmup call;
@@ -871,7 +870,7 @@ def _routing_extras_internal(dispatch, fc1, activation, fc2) -> bool:
     )
 
 
-def moe_overlap_unsupported_reason(
+def _moe_overlap_unsupported_reason(
     config: EpConfig,
     ffn_hidden_size: int,
     *,
@@ -886,8 +885,9 @@ def moe_overlap_unsupported_reason(
     """Why a ``Sequential`` of ``MoeDispatch``, ``GroupedLinear``, ``ScaledSwiGLU``,
     ``GroupedLinear`` and ``MoeCombine`` built with these settings does not run as one
     ``FusedMoE``, or ``None`` when it does. The reason names an unsupported setting or the
-    grouped GEMM backend failing to load on this device. See ``moe_overlap_supported`` for what
-    the query covers.
+    grouped GEMM backend failing to load on this device. It only queries the device;
+    deterministic execution and an autocast dtype other than BF16 are unsupported, and the answer
+    follows the settings in effect at the call.
 
     Parameters
     ----------
@@ -986,50 +986,11 @@ def moe_overlap_unsupported_reason(
     return None
 
 
-def moe_overlap_supported(
-    config: EpConfig,
-    ffn_hidden_size: int,
-    *,
-    params_dtype: torch.dtype,
-    activation: str = "swiglu",
-    glu_interleave_size: Optional[int] = None,
-    bias: bool = False,
-    single_grouped_weight: bool = False,
-    recipe: Optional[Recipe] = None,
-    primary_weights_in_fp8: bool = False,
-) -> bool:
-    """Whether a ``Sequential`` of ``MoeDispatch``, ``GroupedLinear``, ``ScaledSwiGLU``,
-    ``GroupedLinear`` and ``MoeCombine`` built with these settings runs as one ``FusedMoE``;
-    ``moe_overlap_unsupported_reason`` gives the reason when it does not and takes the same
-    parameters.
-
-    Call it after ``ep_bootstrap``. It only queries the device. Deterministic execution
-    (``NVTE_ALLOW_NONDETERMINISTIC_ALGO=0`` or ``torch.use_deterministic_algorithms``) and an
-    autocast dtype other than BF16 are unsupported; the answer follows the settings in effect at
-    the call. GroupedLinear settings it does not take, such as ``delay_wgrad_compute`` or
-    ``accumulate_into_main_grad``, can still make the ops unsupported.
-    """
-    return (
-        moe_overlap_unsupported_reason(
-            config,
-            ffn_hidden_size,
-            params_dtype=params_dtype,
-            activation=activation,
-            glu_interleave_size=glu_interleave_size,
-            bias=bias,
-            single_grouped_weight=single_grouped_weight,
-            recipe=recipe,
-            primary_weights_in_fp8=primary_weights_in_fp8,
-        )
-        is None
-    )
-
-
 def _unsupported_reason(dispatch, fc1, activation, fc2, combine, recipe=None) -> Optional[str]:
     """Why a window cannot use the overlapped ops, or ``None`` when it can."""
     config = dispatch.config
     dtypes = {w.dtype for fc in (fc1, fc2) for w in fc._get_weight_tensors()}
-    reason = moe_overlap_unsupported_reason(
+    reason = _moe_overlap_unsupported_reason(
         config,
         fc2.in_features,
         params_dtype=dtypes.pop() if len(dtypes) == 1 else None,
