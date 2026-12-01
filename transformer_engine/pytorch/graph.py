@@ -1706,27 +1706,35 @@ def _make_graphed_callables(
             if group_idx is None:
                 group_idx = len(staging_groups)
                 staging_group_by_key[staging_key] = group_idx
-                staging_groups.append({"members": [], "candidates": {}, "template": old_input})
+                staging_groups.append(
+                    {
+                        "members": [],
+                        "candidates": {},
+                        "saved_arena": saved_arena_id,
+                        "template": old_input,
+                    }
+                )
             group = staging_groups[group_idx]
             group["members"].append(func_idx)
             group["candidates"].setdefault(_tensor_storage_ptr(old_input), old_input)
 
         # Saves that alias the leading input read its staging storage in backward. Replay
-        # copies every other user input into its static surface, so a storage that another
-        # graph input receives as a non-leading input can be overwritten before that backward.
-        # Members of one group share a saved arena, so their lifetimes never overlap; this
-        # keeps a member whose other inputs alias its leading input on that storage.
-        nonleading_input_users = {}
+        # copies every other user input into its static surface, so a storage that a graph
+        # input with another saved arena receives as a non-leading input can be overwritten
+        # before that backward. Graph inputs that share a saved arena have disjoint
+        # forward-to-backward lifetimes, so they may receive it as a non-leading input.
+        nonleading_input_arenas = {}
         for func_idx, user_inputs in enumerate(flatten_sample_args):
             for user_input in user_inputs[1:]:
                 for storage_id in _tensor_storage_ptrs(user_input):
-                    nonleading_input_users.setdefault(storage_id, set()).add(func_idx)
+                    nonleading_input_arenas.setdefault(storage_id, set()).add(
+                        saved_tensor_arena_ids[func_idx]
+                    )
         for group in staging_groups:
-            members = set(group["members"])
             group["candidates"] = {
                 storage_id: tensor
                 for storage_id, tensor in group["candidates"].items()
-                if nonleading_input_users.get(storage_id, set()) <= members
+                if nonleading_input_arenas.get(storage_id, set()) <= {group["saved_arena"]}
             }
 
         # MCore's sample-input plan and the union liveness coloring are each safe in

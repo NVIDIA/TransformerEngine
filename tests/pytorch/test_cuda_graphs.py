@@ -2534,6 +2534,38 @@ def test_slot_memory_staging_excludes_inputs_of_other_callables(shared_as) -> No
         reset_graphs(graphed)
 
 
+def test_slot_memory_staging_shares_inputs_within_saved_arena() -> None:
+    """A staging storage may be a non-leading input of a variant with the same saved arena."""
+
+    class Module(torch.nn.Module):
+        def forward(self, left, right):
+            return left.square() + right.square()
+
+    module = Module().cuda()
+    shared = torch.ones(4096, device="cuda", requires_grad=True)
+    # A storage offset puts the second variant's leading input in its own staging group.
+    offset = torch.ones(4352, device="cuda")[256:].requires_grad_()
+    graphed = make_graphed_callables(
+        (module, module),
+        ((shared, shared.detach()), (offset, shared.detach())),
+        num_warmup_iters=2,
+        _order=_variant_major_order([1, -1], 2),
+        _num_layers_per_chunk=[1, 1],
+        _reuse_graph_input_output_buffers=True,
+        _graph_memory_slots=(_slot(0, 0, 0, warmup=0), _slot(0, 1, 0, warmup=1)),
+    )
+
+    try:
+        inp = torch.randn(4096, device="cuda", requires_grad=True)
+        graphed[0](inp, inp.detach()).sum().backward()
+        torch.testing.assert_close(inp.grad, 2.0 * inp.detach())
+        left = torch.randn(4096, device="cuda", requires_grad=True)
+        graphed[1](left, torch.randn(4096, device="cuda")).sum().backward()
+        torch.testing.assert_close(left.grad, 2.0 * left.detach())
+    finally:
+        reset_graphs(graphed)
+
+
 @pytest.mark.parametrize("state_kind", ("parameter", "buffer"))
 def test_slot_memory_rejects_user_inputs_aliased_to_module_state(state_kind) -> None:
     """Runtime input staging must not overwrite parameters or buffers."""
