@@ -58,7 +58,8 @@ class FusedAdam(torch.optim.Optimizer):
 
     :class:`te.optimizers.FusedAdam` may be used with or without Amp.
 
-    Adam was been proposed in `Adam: A Method for Stochastic Optimization`_.
+    Adam was proposed in `Adam: A Method for Stochastic Optimization
+    <https://arxiv.org/abs/1412.6980>`__.
 
     Arguments:
         params (iterable): iterable of parameters to optimize or dicts defining
@@ -70,8 +71,9 @@ class FusedAdam(torch.optim.Optimizer):
             numerical stability. (default: 1e-8)
         weight_decay (float, optional): weight decay (L2 penalty) (default: 0)
         amsgrad (boolean, optional): whether to use the AMSGrad variant of this
-            algorithm from the paper `On the Convergence of Adam and Beyond`_
-            (default: False) NOT SUPPORTED in FusedAdam!
+            algorithm from the paper `On the Convergence of Adam and Beyond
+            <https://openreview.net/forum?id=ryQu7f-RZ>`__ (default: False).
+            NOT SUPPORTED in FusedAdam!
         bias_correction (bool, optional): apply correction factor to
             moment estimates. (default: True)
         adam_w_mode (boolean, optional): Apply L2 regularization or weight decay
@@ -79,7 +81,7 @@ class FusedAdam(torch.optim.Optimizer):
         capturable (bool, optional): whether to use the version of the optimizer
             that can be used with CUDA Graphs. (default: False)
         master_weights (bool, optional): whether to maintain FP32 master weights
-           in the optimizer with FP16/BF16 mixed precision training.
+            in the optimizer with FP16/BF16 mixed precision training.
             (default: False)
         master_weight_dtype (torch.dtype, optional): The dtype of master weights.
             If master_weights is False, this will be ignored. It can be one of
@@ -106,12 +108,6 @@ class FusedAdam(torch.optim.Optimizer):
             when param type is BF16 and master weight type is FP32, no effect otherwise.
             Useful memory saving optimization.
             (default: False)
-
-
-    .. _Adam - A Method for Stochastic Optimization:
-        https://arxiv.org/abs/1412.6980
-    .. _On the Convergence of Adam and Beyond:
-        https://openreview.net/forum?id=ryQu7f-RZ
     """
 
     def __init__(
