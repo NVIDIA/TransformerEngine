@@ -16,49 +16,11 @@
 #include <limits>
 #include <vector>
 
-#include "util/logging.h"
+#include "../test_common.h"
 
 using namespace transformer_engine;
 
 namespace {
-
-// Keep these tests independent of recipe-specific allocation in the shared test tensor:
-// the API under test gets all quantization metadata through TensorWrapper.
-class Buffer {
- public:
-  Buffer(const char *, const std::vector<size_t> &shape, DType dtype) {
-    size_t numel = 1;
-    for (auto dim : shape) numel *= dim;
-    size_t element_size = 1;
-    if (dtype == DType::kFloat32) element_size = 4;
-    if (dtype == DType::kBFloat16 || dtype == DType::kFloat16) element_size = 2;
-    size_ = numel * element_size;
-    host_.resize((size_ + sizeof(uint64_t) - 1) / sizeof(uint64_t));
-    NVTE_CHECK_CUDA(cudaMalloc(&device_, size_));
-    tensor_.set_rowwise_data(device_, dtype, shape);
-  }
-  Buffer(const Buffer &) = delete;
-  Buffer &operator=(const Buffer &) = delete;
-  ~Buffer() { cudaFree(device_); }
-  template <typename T>
-  T *rowwise_cpu_dptr() {
-    return reinterpret_cast<T *>(host_.data());
-  }
-  void *rowwise_dptr() { return device_; }
-  NVTETensor data() { return tensor_.data(); }
-  void from_cpu() {
-    NVTE_CHECK_CUDA(cudaMemcpy(device_, host_.data(), size_, cudaMemcpyHostToDevice));
-  }
-  void to_cpu() {
-    NVTE_CHECK_CUDA(cudaMemcpy(host_.data(), device_, size_, cudaMemcpyDeviceToHost));
-  }
-
- private:
-  std::vector<uint64_t> host_;
-  void *device_ = nullptr;
-  size_t size_ = 0;
-  TensorWrapper tensor_;
-};
 
 uint8_t fp4_reference(float value) {
   const float levels[] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
@@ -81,7 +43,7 @@ void check_partial_cast(NVTEScalingMode mode, DType dtype, size_t h, size_t w, s
   if (mode == NVTE_NVFP4_1D_SCALING && prop.major < 10) {
     GTEST_SKIP() << "NVFP4 conversion requires compute capability 10.0 or newer";
   }
-  Buffer input("input", std::vector<size_t>{length}, input_dtype);
+  test::Tensor input("input", std::vector<size_t>{length}, input_dtype);
   std::vector<float> values(length);
   for (size_t i = 0; i < length; ++i) {
     values[i] = static_cast<float>(static_cast<int>(i % 47) - 23) / 8.f;
@@ -104,9 +66,9 @@ void check_partial_cast(NVTEScalingMode mode, DType dtype, size_t h, size_t w, s
   const size_t col_rows = ((h / 32 + 3) / 4) * 4;
   const size_t col_cols = ((w + 127) / 128) * 128;
   const DType scale_dtype = mode == NVTE_BLOCK_SCALING_2D ? DType::kFloat32 : DType::kByte;
-  Buffer scales("scales", std::vector<size_t>{encoded_rows, scale_cols}, scale_dtype);
-  Buffer col_scales("col_scales", std::vector<size_t>{col_rows, col_cols}, DType::kByte);
-  Buffer global("global", std::vector<size_t>{1}, DType::kFloat32);
+  test::Tensor scales("scales", std::vector<size_t>{encoded_rows, scale_cols}, scale_dtype);
+  test::Tensor col_scales("col_scales", std::vector<size_t>{col_rows, col_cols}, DType::kByte);
+  test::Tensor global("global", std::vector<size_t>{1}, DType::kFloat32);
   global.rowwise_cpu_dptr<float>()[0] = 2.f;
   global.from_cpu();
   for (size_t r = 0; r < encoded_rows; ++r) {
@@ -135,9 +97,9 @@ void check_partial_cast(NVTEScalingMode mode, DType dtype, size_t h, size_t w, s
   scales.from_cpu();
   col_scales.from_cpu();
 
-  Buffer row_storage("row_output", std::vector<size_t>{fp4 ? (h * w + 1) / 2 : h * w},
-                     DType::kByte);
-  Buffer col_storage("col_output", std::vector<size_t>{h * w}, DType::kByte);
+  test::Tensor row_storage("row_output", std::vector<size_t>{fp4 ? (h * w + 1) / 2 : h * w},
+                            DType::kByte);
+  test::Tensor col_storage("col_output", std::vector<size_t>{h * w}, DType::kByte);
   std::fill_n(row_storage.rowwise_cpu_dptr<uint8_t>(), fp4 ? (h * w + 1) / 2 : h * w, 0xa5);
   std::fill_n(col_storage.rowwise_cpu_dptr<uint8_t>(), h * w, 0xa5);
   row_storage.from_cpu();
@@ -248,10 +210,10 @@ TEST(PartialCast, RejectInvalidMetadata) {
 }
 
 TEST(PartialCast, Mxfp8UsageFollowsOutputData) {
-  Buffer input("row_only_input", std::vector<size_t>{3}, DType::kFloat32);
-  Buffer row("row_only_output", std::vector<size_t>{3}, DType::kByte);
-  Buffer col("columnwise_output", std::vector<size_t>{3}, DType::kByte);
-  Buffer scales("row_only_scales", std::vector<size_t>{128, 4}, DType::kByte);
+  test::Tensor input("row_only_input", std::vector<size_t>{3}, DType::kFloat32);
+  test::Tensor row("row_only_output", std::vector<size_t>{3}, DType::kByte);
+  test::Tensor col("columnwise_output", std::vector<size_t>{3}, DType::kByte);
+  test::Tensor scales("row_only_scales", std::vector<size_t>{128, 4}, DType::kByte);
   const float values[] = {1.f, 2.f, -3.f};
   std::copy_n(values, 3, input.rowwise_cpu_dptr<float>());
   std::fill_n(scales.rowwise_cpu_dptr<uint8_t>(), 128 * 4, 127);
