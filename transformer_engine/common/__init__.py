@@ -495,6 +495,15 @@ def _load_core_library():
     return ctypes.CDLL(_get_shared_object_file("core"), mode=ctypes.RTLD_GLOBAL | os.RTLD_LAZY)
 
 
+@functools.lru_cache(maxsize=None)
+def cutedsl_backend_built() -> bool:
+    """Whether the core library was built with the CuTeDSL backend."""
+    core = _load_core_library()
+    return hasattr(core, "nvte_is_cutedsl_backend_built") and bool(
+        core.nvte_is_cutedsl_backend_built()
+    )
+
+
 if "NVTE_PROJECT_BUILDING" not in os.environ or bool(int(os.getenv("NVTE_RELEASE_BUILD", "0"))):
     sanity_checks_for_pypi_installation()
 

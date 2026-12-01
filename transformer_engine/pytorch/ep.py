@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import atexit
-import functools
 import math
 import os
 import warnings
@@ -18,13 +17,13 @@ import torch.distributed as dist
 
 import transformer_engine_torch as tex
 
-from ..common import _load_core_library
+from ..common import cutedsl_backend_built
 from .constants import DType
 from .cpu_offload import mark_not_offload
 from .distributed import symm_mem_alloc, release_symm_mem_pool
 from .quantized_tensor import QuantizedTensor, QuantizedTensorStorage
 from .tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
-from .utils import round_up_to_nearest_multiple
+from .utils import get_device_compute_capability, round_up_to_nearest_multiple
 
 # Type-hint-only import; keeps the ``Recipe`` annotation without a runtime import of
 # common.recipe (the concrete recipe classes are imported lazily where used).
@@ -97,7 +96,7 @@ _OVERLAP_COMM_SMS = 24
 _EAGER = False
 _BOOTSTRAP_SETTINGS: Optional[dict[str, object]] = None
 # Symm-mem data and scale buffers the overlapped MoE ops quantize their MXFP8 dispatch inputs into.
-_DISPATCH_WINDOW: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+_SYM_DISPATCH_BUFFERS: Optional[MXFP8TensorStorage] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,10 +133,10 @@ class EpConfig:
 
 def _atexit_finalize() -> None:
     """Best-effort teardown at interpreter shutdown; swallows errors."""
-    global _BOOTSTRAPPED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS, _DISPATCH_WINDOW
+    global _BOOTSTRAPPED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS, _SYM_DISPATCH_BUFFERS
     if _BOOTSTRAPPED:
         try:
-            _DISPATCH_WINDOW = None
+            _SYM_DISPATCH_BUFFERS = None
             tex.ep_finalize()
         except Exception:  # pylint: disable=broad-exception-caught
             import traceback
@@ -285,25 +284,16 @@ def get_ep_drop_on_overflow() -> Optional[bool]:
     return bool(_BOOTSTRAP_SETTINGS["drop_on_overflow"])
 
 
-@functools.lru_cache(maxsize=None)
-def _cutedsl_backend_built() -> bool:
-    """Whether the core library was built with the CuTeDSL backend."""
-    core = _load_core_library()
-    return hasattr(core, "nvte_is_cutedsl_backend_built") and bool(
-        core.nvte_is_cutedsl_backend_built()
-    )
-
-
 def _moe_overlap_available() -> bool:
     """Whether the overlapped MoE GEMMs can run: SM 10.0, 10.3 or 10.7 (tcgen05 kernels), the
     CuTeDSL backend built and on, and the GEMM path set."""
     if not torch.cuda.is_available():
         return False
     return (
-        torch.cuda.get_device_capability() in ((10, 0), (10, 3), (10, 7))
+        get_device_compute_capability() in ((10, 0), (10, 3), (10, 7))
         and os.environ.get("NVTE_ENABLE_CUTEDSL_BACKEND", "0") != "0"
         and bool(os.environ.get("NVTE_MOE_OVERLAP"))
-        and _cutedsl_backend_built()
+        and cutedsl_backend_built()
     )
 
 
@@ -322,11 +312,11 @@ def ep_finalize() -> None:
     a caller that used ``symm_mem_alloc(use_pool=True)`` does not need a separate
     ``release_symm_mem_pool()`` before destroying the PG.
     """
-    global _BOOTSTRAPPED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS, _DISPATCH_WINDOW
+    global _BOOTSTRAPPED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS, _SYM_DISPATCH_BUFFERS
     if not _BOOTSTRAPPED:
         return
     try:
-        _DISPATCH_WINDOW = None
+        _SYM_DISPATCH_BUFFERS = None
         # Deregister pooled symm-mem windows while the group's comm is still valid.
         release_symm_mem_pool()
         tex.ep_finalize()
@@ -1151,12 +1141,18 @@ def _alloc_io(shape, dtype: torch.dtype, device, zero_copy: bool) -> torch.Tenso
     return torch.empty(*shape, dtype=dtype, device=device)
 
 
-def _dispatch_window(device) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
-    """Symm-mem data and scale buffers of one MXFP8 dispatch input, or None without symm-mem
-    support. Allocated collectively on first use and shared by every layer and direction, so the
-    EP calls of the group must share one stream."""
-    global _DISPATCH_WINDOW
-    if _DISPATCH_WINDOW is None:
+def _sym_dispatch_buffers(device, quantizer: "Quantizer") -> Optional[MXFP8TensorStorage]:
+    """Symm-mem rowwise storage of one dispatch input quantized by ``quantizer``, or None without
+    symm-mem support. Allocated collectively on first use and shared by every layer and
+    direction, so the EP calls of the group must share one stream."""
+    global _SYM_DISPATCH_BUFFERS
+    if _SYM_DISPATCH_BUFFERS is None:
+        from .tensor.mxfp8_tensor import MXFP8Quantizer
+
+        if not isinstance(quantizer, MXFP8Quantizer):
+            raise NotImplementedError(
+                "The EP dispatch buffers support only MXFP8; " f"got {type(quantizer).__name__}."
+            )
         if not tex.ep_zero_copy_supported():
             return None
         if torch.cuda.is_current_stream_capturing():
@@ -1164,22 +1160,26 @@ def _dispatch_window(device) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
                 "The EP dispatch window is allocated on first use; run a warmup step before "
                 "CUDA graph capture."
             )
-        from .tensor.mxfp8_tensor import MXFP8Quantizer
 
         shape = (_BOOTSTRAP_SETTINGS["max_tokens_per_rank"], _BOOTSTRAP_SETTINGS["hidden_dim"])
         data_bytes = round_up_to_nearest_multiple(math.prod(shape), 256)
-        scale_shape = MXFP8Quantizer(DType.kFloat8E4M3).get_scale_shape(shape, False)
+        scale_shape = quantizer.get_scale_shape(shape, False)
         window = symm_mem_alloc(
             (data_bytes + math.prod(scale_shape),), torch.uint8, _EP_GROUP, device=device
         )
         mark_not_offload(window)
-        _DISPATCH_WINDOW = (window[:data_bytes], window[data_bytes:])
-    return _DISPATCH_WINDOW
+        _SYM_DISPATCH_BUFFERS = _mxfp8_storage(
+            (window[:data_bytes], window[data_bytes:]), shape, quantizer
+        )
+    return _SYM_DISPATCH_BUFFERS
 
 
-def _mxfp8_storage(out, shape, quantizer: "MXFP8Quantizer", fake_dtype=None) -> MXFP8TensorStorage:
-    """Rowwise MXFP8 storage of ``shape`` at the start of the uint8 data and scale buffers ``out``."""
-    data, scales = out
+def _mxfp8_storage(
+    buffers, shape, quantizer: "MXFP8Quantizer", fake_dtype=None
+) -> MXFP8TensorStorage:
+    """Rowwise MXFP8 storage of ``shape`` at the start of ``buffers``, a pair of uint8 data and
+    scale buffers."""
+    data, scales = buffers
     for name, buf in (("data", data), ("scale", scales)):
         if buf.dtype != torch.uint8 or not buf.is_contiguous():
             raise ValueError(f"MXFP8 {name} output buffer must be a contiguous uint8 tensor.")
@@ -1201,17 +1201,21 @@ def _mxfp8_storage(out, shape, quantizer: "MXFP8Quantizer", fake_dtype=None) -> 
     )
 
 
+def _buffers(storage: MXFP8TensorStorage) -> tuple[torch.Tensor, torch.Tensor]:
+    """The rowwise data and scale buffers of a storage."""
+    return storage._rowwise_data, storage._rowwise_scale_inv
+
+
 def quantize_for_ep(
     input_: torch.Tensor | QuantizedTensorStorage,
     quantizer: Optional["Quantizer"],
-    out: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    out: Optional[MXFP8TensorStorage] = None,
 ) -> tuple[MXFP8TensorStorage, torch.Tensor]:
     """Quantize an EP input with a supported quantizer.
 
-    ``out`` is a pair of contiguous uint8 tensors on the input's device, the data and the scales.
-    The data holds ``input_.numel()`` bytes and the scales the rowwise scale shape of the quantizer
-    (``get_scale_shape(shape, False)``, rows padded to 128). When given, the returned storage and
-    the compact scales it returns are views of them, so they alias ``out``.
+    ``out`` is a rowwise storage on the input's device that holds at least the input's rows. When
+    given, the returned storage and the compact scales it returns are views of its buffers, so
+    they alias ``out``.
     """
     from .tensor.mxfp8_tensor import MXFP8Quantizer
 
@@ -1228,7 +1232,7 @@ def quantize_for_ep(
 def _quantize_mxfp8(
     input_: torch.Tensor | QuantizedTensorStorage,
     quantizer: "MXFP8Quantizer",
-    out: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    out: Optional[MXFP8TensorStorage] = None,
 ) -> tuple[MXFP8TensorStorage, torch.Tensor]:
     """Return E4M3 MXFP8 storage and compact rowwise scales for EP."""
     from .constants import MXFP8_BLOCK_SCALING_SIZE
@@ -1239,7 +1243,7 @@ def _quantize_mxfp8(
         input_device = (
             input_._rowwise_data.device if isinstance(input_, MXFP8TensorStorage) else input_.device
         )
-        if out[0].device != input_device:
+        if out._rowwise_data.device != input_device:
             raise ValueError(f"EP output buffers must be on the input's device {input_device}.")
     if isinstance(input_, MXFP8TensorStorage):
         quantized = input_
@@ -1252,7 +1256,7 @@ def _quantize_mxfp8(
         if out is None:
             quantized = quantizer(input_)
         else:
-            quantized = _mxfp8_storage(out, input_.shape, quantizer, input_.dtype)
+            quantized = _mxfp8_storage(_buffers(out), input_.shape, quantizer, input_.dtype)
             tex.quantize(input_, quantizer, quantized, None)
 
     if quantized._fp8_dtype != DType.kFloat8E4M3:
@@ -1282,7 +1286,7 @@ def _quantize_mxfp8(
         raise ValueError("EP requires compact contiguous MXFP8 scales.")
     if out is not None and quantized is input_:
         # An MXFP8 input is copied into out, so the result is there whatever the input.
-        quantized = _mxfp8_storage(out, input_.shape, quantizer, fake_dtype=input_.dtype)
+        quantized = _mxfp8_storage(_buffers(out), input_.shape, quantizer, fake_dtype=input_.dtype)
         quantized._rowwise_data.copy_(data)
         quantized._rowwise_scale_inv[:t_flat, :scale_cols].copy_(scale_inv)
         scale_inv = quantized._rowwise_scale_inv[:t_flat, :scale_cols]
