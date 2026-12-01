@@ -106,6 +106,24 @@ void nvte_group_silu(const NVTEGroupedTensor input, NVTEGroupedTensor output, cu
 void nvte_group_scaled_swiglu(const NVTEGroupedTensor input, const NVTETensor prob,
                               NVTEGroupedTensor output, cudaStream_t stream);
 
+/*! \brief Grouped weighted SwiGLU with a quantization configuration.
+ *
+ *  Supports the existing columnwise MXFP8 path and Hopper 1D blockwise FP8.
+ *  On the Hopper path, input is contiguous BF16, prob is contiguous FP32, and
+ *  output contains both rowwise and columnwise operands. All experts have the
+ *  same token count, a multiple of 128, and H is also a multiple of 128.
+ *  A noop tensor in the quantization configuration is supported only for MXFP8.
+ *
+ *  \param[in]     input     Grouped input [N, 2H], with the activation half first.
+ *  \param[in]     prob      Per-token routing weights.
+ *  \param[in,out] output    Grouped output tensor [N, H].
+ *  \param[in]     config    Optional quantization configuration.
+ *  \param[in]     stream    CUDA stream used for the operation.
+ */
+void nvte_group_scaled_swiglu_v2(const NVTEGroupedTensor input, const NVTETensor prob,
+                                NVTEGroupedTensor output, const NVTEQuantizationConfig config,
+                                cudaStream_t stream);
+
 /*! \brief Clamped variant of nvte_group_scaled_swiglu.
  *
  *  Computes, per token n and feature h, with x = input[n, h] and g = input[n, H + h]:

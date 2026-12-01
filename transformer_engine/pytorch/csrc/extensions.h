@@ -402,7 +402,8 @@ py::object group_scaled_swiglu(const at::Tensor &input_2h, const at::Tensor &pro
                                py::handle quantizer, const size_t num_tensors,
                                std::optional<at::Tensor> first_dims,
                                std::optional<at::Tensor> last_dims,
-                               std::optional<at::Tensor> tensor_offsets);
+                               std::optional<at::Tensor> tensor_offsets,
+                               int64_t glu_interleave_size);
 
 py::object group_scaled_clamped_swiglu(const at::Tensor &input_2h, const at::Tensor &prob,
                                        py::handle quantizer, const size_t num_tensors, float limit,
