@@ -371,9 +371,11 @@ bool needs_descriptors(const Wgrad& wgrad) {
 
 // One launch of a weight gradient on num_clusters clusters (none: no launch), a programmatic
 // dependent of the kernel before it. Launches sharing the call's workspace split the tiles.
-// wait_primary_at_start: no load before that kernel completes. signal_unit_tokens: no load before
-// every dispatch flag of the expert rows is set. descriptors_only (MXFP8): a plain launch that
-// writes the per-expert descriptors the other launches read; it follows the scratch reset.
+// wait_primary_at_start: no load before that kernel completes. signal_unit_tokens (BF16): the
+// launch takes the dispatch flags of that many rows each; where the kernel waits on them, no load
+// before every flag of the expert rows is set, in place of wait_primary_at_start.
+// descriptors_only (MXFP8): a plain launch that writes the per-expert descriptors the other
+// launches read; it follows the scratch reset.
 void launch_wgrad(const Wgrad& wgrad, const GemmScratch& scratch, int num_clusters,
                   bool wait_primary_at_start, size_t signal_unit_tokens, cudaStream_t stream,
                   bool descriptors_only) {
@@ -410,6 +412,11 @@ void launch_wgrad(const Wgrad& wgrad, const GemmScratch& scratch, int num_cluste
   }
   auto grad = wrap_rowwise(wgrad.grad, true);
   auto x = wrap_rowwise(wgrad.x, true);
+  if (signal_unit_tokens > 0) {
+    auto signal = wrap_raw(scratch.signal, kNVTEInt32, config.rows / signal_unit_tokens);
+    gemm(&grad, &x, &out, &row_ends, &ws, &counter, &signal, static_cast<void*>(stream));
+    return;
+  }
   gemm(&grad, &x, &out, &row_ends, &ws, &counter, static_cast<void*>(stream));
 }
 
@@ -900,10 +907,10 @@ void nvte_ep_combine_gemm_bwd(
   }
   auto b = wrap_rowwise(weight, false);
   gemm(&a, &b, &c, &d, &dprob, &row_ends, &alpha, &prob, &ws, static_cast<void*>(stream));
-  // The weight gradient once the GEMM completes, on every SM: a BF16 tail would wait for its base
-  // to complete, as the BF16 kernel launches a helper kernel in front of it.
+  // The weight gradient on every SM: beside the GEMM, each tile once the dispatch flags of its rows
+  // are set, where the kernel waits on them; else once the GEMM completes.
   if (wgrad) {
-    launch_wgrad(*wgrad, scratch, ctx.all_clusters, true, 0, stream, false);
+    launch_wgrad(*wgrad, scratch, ctx.all_clusters, true, ctx.signal_unit_tokens(), stream, false);
   }
 }
 

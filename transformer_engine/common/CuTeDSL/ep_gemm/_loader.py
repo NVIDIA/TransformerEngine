@@ -196,6 +196,16 @@ def dglu_skips_column_outputs() -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=None)
+def bf16_wgrad_waits_on_signal() -> bool:
+    """Whether the SM 10.x BF16 weight gradient can wait per tile on a readiness signal (older
+    cuDNN frontends lack it)."""
+    try:
+        return getattr(importlib.import_module(_PKG), "BF16_WGRAD_STREAMING_SIGNAL", False)
+    except ImportError:
+        return False
+
+
 def unsupported_device_reason(what):
     """Why ``what`` cannot run on the current device, or None."""
     if device_compute_capability() in GEMM_ARCHS:

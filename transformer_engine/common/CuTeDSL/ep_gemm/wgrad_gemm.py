@@ -27,6 +27,7 @@ from ._loader import (
     CLUSTER_MN,
     MMA_TILER_MN,
     SF_VEC_SIZE,
+    bf16_wgrad_waits_on_signal,
     fake_tensor,
     fp8_fake,
     import_gemm_modules,
@@ -51,6 +52,7 @@ class WgradConfig:
     wait_primary_at_start: bool = False  # wait for the kernel before it ahead of any load
     token_alignment: int = 0  # rows per expert slab are a multiple of it
     routed_tokens: int = 0  # rows a rank receives on average
+    signal_unit_tokens: int = 0  # rows per dispatch flag the launch takes, 0: none
     # Kernels, workspace layouts and compiled functions are specific to the device architecture.
     capability: tuple = field(default_factory=device_compute_capability)
 
@@ -58,6 +60,12 @@ class WgradConfig:
     def mxfp8(self) -> bool:
         """Whether the operands are MXFP8 rather than BF16."""
         return self.scaling_mode == MXFP8_1D_SCALING
+
+    @property
+    def waits_on_signal(self) -> bool:
+        """Whether each tile waits for the dispatch flags of its rows instead of the kernel before
+        it: BF16 with a cuDNN frontend that has the wait."""
+        return self.signal_unit_tokens > 0 and not self.mxfp8 and bf16_wgrad_waits_on_signal()
 
 
 def _mxfp8_kernels():
@@ -127,10 +135,10 @@ def build_kernel(cfg: WgradConfig):
     A launch with ``wait_primary_at_start`` waits for the kernel before it, then lets the kernel
     behind it start. Another launch follows one that did and reads nothing the kernel before it
     writes: the global-descriptor kernels let the kernel behind them start at entry and wait at
-    exit; the others, which launch a helper kernel first, wait at start."""
-    # TODO(phuonguyen): restore the wait on the dispatch readiness signal, a BF16 launch with no
-    # helper kernel in front and the 256 x 512 wide BF16 kernel on a shared counter once cuDNN FE
-    # adds them; correctness holds without them.
+    exit; the others, which launch a helper kernel first, wait at start. A BF16 launch that waits
+    on the dispatch flags instead starts beside the kernel before it and waits for it at exit."""
+    # TODO(phuonguyen): use the 256 x 512 wide BF16 kernel on a shared counter once cuDNN FE adds
+    # it; correctness holds without it.
     common = dict(
         acc_dtype=cutlass.Float32,
         use_2cta_instrs=True,
@@ -161,10 +169,14 @@ def build_kernel(cfg: WgradConfig):
             **common,
         )
     module, moe_utils = import_gemm_modules("moe_grouped_gemm_wgrad")
+    if cfg.waits_on_signal:
+        common["pdl_mode"] = "trigger_then_wait_at_exit"
+        common["streaming_signal_rows"] = cfg.signal_unit_tokens
+    else:
+        common["launch_pdl_dependents_at_entry"] = cfg.wait_primary_at_start
     return module.MoEGroupedGemmWgradBF16Kernel(
         weight_mode=moe_utils.MoEWeightMode.DENSE,
         input_order=moe_utils.WGradInputOrder.Tensor2D,
-        launch_pdl_dependents_at_entry=cfg.wait_primary_at_start,
         **common,
     )
 
@@ -244,20 +256,41 @@ def _compile(cfg: WgradConfig):
             a, b, out, expert_row_ends, workspace, num_clusters, stream, scheduler_counter=counter
         )
 
-    return compile_launch(launch, *fakes)
+    if not cfg.signal_unit_tokens:
+        return compile_launch(launch, *fakes)
+    waits_on_signal = cfg.waits_on_signal
+
+    @cute.jit
+    def launch_signal(grad, x, weight_grad, expert_row_ends, workspace, counter, signal, stream):
+        a, b, out = views(grad, x, weight_grad)
+        if cutlass.const_expr(waits_on_signal):
+            kernel(
+                a, b, out, expert_row_ends, workspace, num_clusters, stream,
+                scheduler_counter=counter, streaming_signal=signal,
+            )  # fmt: skip
+        else:
+            # A cuDNN frontend without the wait: the flags go unread.
+            kernel(
+                a, b, out, expert_row_ends, workspace, num_clusters, stream,
+                scheduler_counter=counter,
+            )  # fmt: skip
+
+    signal_fake = fake_tensor(cutlass.Int32, (rows // cfg.signal_unit_tokens,), (0,), 4)
+    return compile_launch(launch_signal, *fakes, signal_fake)
 
 
 def _config(
     rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
     signal_unit_tokens, scaling_mode, descriptors_only, token_alignment, routed_tokens,
 ):  # fmt: skip
-    """Build a WgradConfig from the entry-point arguments. signal_unit_tokens and
-    descriptors_only select cuDNN FE kernels that do not exist (see build_kernel); they are
-    accepted for ABI stability and ignored."""
-    del signal_unit_tokens, descriptors_only
+    """Build a WgradConfig from the entry-point arguments. descriptors_only selects a cuDNN FE
+    kernel that does not exist (see build_kernel); it is accepted for ABI stability and ignored.
+    A launch with signal_unit_tokens takes the dispatch flags, which it reads where the kernel
+    waits on them and ignores elsewhere (it then waits as wait_primary_at_start says)."""
+    del descriptors_only
     return WgradConfig(
         rows, m, n, num_experts, num_clusters, bool(fp32_out), bool(accumulate), int(scaling_mode),
-        bool(wait_primary_at_start), token_alignment, routed_tokens,
+        bool(wait_primary_at_start), token_alignment, routed_tokens, int(signal_unit_tokens),
     )  # fmt: skip
 
 
