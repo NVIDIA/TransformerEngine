@@ -375,16 +375,17 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
       group_config.drop_on_overflow ? NCCL_EP_OVERFLOW_DROP : NCCL_EP_OVERFLOW_AUTO;
 
   // The local shuffle/preprocess SM budgets are process-wide NCCL EP env vars; an unset (0)
-  // budget leaves them to NCCL EP. Set once before concurrent NCCL EP group creation.
-  static std::once_flag sm_env_once;
-  std::call_once(sm_env_once, [&sm_cfg]() {
+  // budget leaves them to NCCL EP. Set before NCCL EP group creation on every init.
+  static std::mutex sm_env_mutex;
+  {
+    std::lock_guard<std::mutex> lock(sm_env_mutex);
     auto set_sm_env = [](const char* name, int value) {
       if (value <= 0) return;
       setenv(name, std::to_string(value).c_str(), /*overwrite=*/1);
     };
     set_sm_env("NCCL_EP_SHUFFLE_SMS", sm_cfg.shuffle_num_sms);
     set_sm_env("NCCL_EP_PREPROCESS_NUM_SMS", sm_cfg.preprocess_num_sms);
-  });
+  }
 
   NVTE_CHECK_NCCL(nccl_ep::create_group(&ep_group_, ep_comm, &cfg));
 
