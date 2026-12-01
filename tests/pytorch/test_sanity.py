@@ -1651,3 +1651,43 @@ def test_inference_mode(
         with autocast(enabled=with_quantization, recipe=quantization_recipe):
             y = module(x, **kwargs)
     check_weights()
+
+
+@pytest.mark.parametrize("normalization,bias", [("LayerNorm", True), ("RMSNorm", False)])
+def test_megaup_norm_native_api(normalization, bias):
+    """Flat native checkpoints and public return tuples work without the optional runtime."""
+    from inspect import signature
+    from transformer_engine.pytorch import (
+        LayerNormLinear,
+        Linear,
+        TELayernormLinearMegaUp,
+        TELinearMegaUp,
+    )
+
+    def parameters(cls):
+        return [(p.name, p.kind, p.default) for p in signature(cls).parameters.values()]
+
+    assert parameters(TELinearMegaUp) == parameters(Linear)
+    assert parameters(TELayernormLinearMegaUp) == parameters(LayerNormLinear)
+    options = dict(
+        bias=bias,
+        normalization=normalization,
+        params_dtype=torch.bfloat16,
+        return_bias=True,
+        return_layernorm_output=True,
+        return_layernorm_output_gathered=True,
+        zero_centered_gamma=True,
+    )
+    native = LayerNormLinear(32, 64, 2e-4, **options)
+    candidate = TELayernormLinearMegaUp(32, 64, 2e-4, **options)
+    assert torch.count_nonzero(candidate.layer_norm_weight) == 0
+    assert set(dict(native.named_parameters())) == set(dict(candidate.named_parameters()))
+    candidate.load_state_dict(native.state_dict(), strict=True)
+    native.load_state_dict(candidate.state_dict(), strict=True)
+    x = torch.randn(2, 16, 32, device="cuda", dtype=torch.bfloat16)
+    for actual, expected in zip(
+        candidate(x, True, False, False), native(x, True, False, False), strict=True
+    ):
+        torch.testing.assert_close(actual, expected)
+    with pytest.raises(TypeError):
+        candidate(x, unknown_keyword=True)

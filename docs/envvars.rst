@@ -201,7 +201,7 @@ Attention Backend Selection
    model hidden width may differ from query-head count times head dimension.
    Non-interleaved QKV weights are supported only for equal Q/K/V head counts;
    non-interleaved GQA uses the original path.
-   Input LayerNorm, QK normalization, bias, FP8 (including calibration), debug
+   QK normalization, bias, FP8 (including calibration), debug
    instrumentation, KV caching, checkpointing, CPU offload, fused
    weight-gradient accumulation, and dense-format sequence metadata
    use the original path. THD supports ``padding`` and ``padding_causal`` masks
@@ -227,20 +227,22 @@ Attention Backend Selection
    cuDNN attention, and ``NVTE_FLASH_ATTN=0``. Follow the external package's
    installation requirements, including a compatible ``apache-tvm-ffi``.
 
-   This opt-in prototype replaces the forward and input-gradient GEMM calls
-   inside TE Linear with projection/exchange hooks, while reusing Linear autograd
-   and weight-gradient GEMMs. MHA keeps its split, global-position RoPE, and
-   existing CP attention/autograd flow. A private external-exchange mode accepts
-   global-sequence tensors with local heads and returns rank-major context to the
-   output projection. CP attention keeps its attention kernels, saved tensors,
-   and output/inverse-gradient reorders while the Linear hooks perform all four
-   exchanges. Dense row maps account for the differing batch/chunk order;
-   THD uses the existing CP permutations. No separate local DPA is constructed.
-   The private hook
-   is eager-only; normal Linear calls and unsupported MHA calls remain unchanged.
-   This frontend calls external Python APIs, not a common-layer kernel integration. Non-interleaved QKV weights are
-   packed into head-major Q/K/V triplets before projection. Weight packing,
-   validation collectives, and buffer copies can outweigh overlap gains.
+   ``TELinearMegaUp`` inherits the TE Linear constructor. Without an MHA projection
+   descriptor its forward calls native Linear. ``TELayernormLinearMegaUp`` accepts
+   the LayerNormLinear constructor arguments for local TP1 normalization and returns
+   the same optional bias and normalized-output tuple. Set this variable before
+   constructing a BF16, bias-free, fused-QKV model to enable its input LayerNorm
+   or RMSNorm. Ordinary construction retains the native LayerNormLinear module.
+   An opted-in normalized module uses local TE normalization and Linear when
+   MHA chooses native CP. Quantized normalization or distributed/wrapped weights
+   require constructing the native LayerNormLinear. Requesting those features on
+   an already constructed normalized MegaUP module raises NotImplementedError.
+
+   The dedicated projections use existing CP attention, global-position RoPE and
+   the original dense or THD token reorders. Each autograd graph owns its Pull
+   materialized input. Local weight gradients use the TE GEMM with normalized
+   input for QKV when the model requested normalization. The CP ranks must agree
+   on gradient requirements. Set up a new trusted contract after changing them.
 
 Transformer Engine attention selects a backend in two stages. First, it filters the available
 backends by environment variables, GPU architecture, installed ``flash-attn`` and cuDNN versions,

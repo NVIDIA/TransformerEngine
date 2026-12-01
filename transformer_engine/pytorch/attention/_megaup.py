@@ -13,6 +13,8 @@ import os
 import torch
 import torch.distributed as dist
 
+from transformer_engine.pytorch.distributed_weight import is_distributed_weight
+from transformer_engine.pytorch.module import TELayernormLinearMegaUp
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 from transformer_engine.pytorch.quantized_tensor import QuantizedTensorStorage
 from transformer_engine.pytorch.cpu_offload import is_cpu_offload_enabled
@@ -57,7 +59,6 @@ class _THDReorder(torch.autograd.Function):
 
 def _linear_supported(linear):
     """The same local eligibility test is used before MHA's collective decision."""
-    from transformer_engine.pytorch.distributed_weight import is_distributed_weight
     from transformer_engine.pytorch.utils import (
         torch_is_autocast_gpu_enabled,
         torch_get_autocast_gpu_dtype,
@@ -450,14 +451,28 @@ def prepare_megaup(
             metadata_valid = False
     else:
         metadata_valid = all(value is None for value in (*metadata, max_seqlen_q, max_seqlen_kv))
-    qkv = getattr(mha, "qkv", None)
+    qkv = getattr(mha, "layernorm_qkv" if mha.input_layernorm else "qkv", None)
+    norm_params = ()
+    if isinstance(qkv, TELayernormLinearMegaUp):
+        norm_params = tuple(
+            p for p in (qkv.layer_norm_weight, qkv.layer_norm_bias) if p is not None
+        )
     weight = getattr(qkv, "weight", None)
     out_weight = getattr(mha.proj, "weight", None)
     valid = (
         eligible_call
         and metadata_valid
         and mha.attention_type == "self"
-        and not mha.input_layernorm
+        and (not mha.input_layernorm or isinstance(qkv, TELayernormLinearMegaUp))
+        and all(
+            type(p) is torch.nn.Parameter
+            and not is_distributed_weight(p)
+            and p.dtype == x.dtype
+            and p.device == x.device
+            and p.shape == (hidden,)
+            and p.is_contiguous()
+            for p in norm_params
+        )
         and mha.tp_size == 1
         and not mha.sequence_parallel
         # Interleaved GQA stores each group's queries, K and V contiguously,
@@ -529,6 +544,12 @@ def prepare_megaup(
     # A local unsupported input must not leave peers entering symmetric barriers.
     signature = (
         bool(valid),
+        torch.is_grad_enabled(),
+        tuple(
+            t.requires_grad if t is not None else None
+            for t in (x, weight, out_weight, *norm_params)
+        ),
+        getattr(qkv, "normalization", None),
         shape,
         heads,
         groups,

@@ -1160,7 +1160,7 @@ def _check_megaup_trusted_state(candidate, reference, x, dy, rope, metadata, com
     )
 
 
-def run_mha_with_megaup(gqa_only=False):
+def run_mha_with_megaup(gqa_only=False, norm_only=False):
     """Check packed rectangular MHA against native CP, including retained graphs."""
     from datetime import timedelta
     from inspect import signature
@@ -1213,6 +1213,13 @@ def run_mha_with_megaup(gqa_only=False):
                 (list(range(world_size)), 2, (32, 48), "thd", True, width, heads, 2)
                 for width, heads in ((4096, 32), (8192, 64))
             )
+    if norm_only:
+        # SBHD with B>1 catches a transposed returned norm. Unequal THD tests
+        # both directions of the packed sequence permutation.
+        cases = [
+            (list(range(world_size)), 2, 32, "sbhd", True, 1024, 8, max(4, world_size)),
+            (list(range(world_size)), 2, (32, 48), "thd", True, 1024, 8, max(4, world_size)),
+        ]
     cp_calls = [0, 0]
     cp_function = cp_ops.AttnFuncWithCPAndQKVOA2A
     original_cp_forward, original_cp_backward = cp_function.forward, cp_function.backward
@@ -1277,15 +1284,17 @@ def run_mha_with_megaup(gqa_only=False):
         assert flag.item(), name
 
     def compare(actual, expected, name):
-        # Match the established BF16 CP tolerance, with a relative-norm guard
-        # so small tensors cannot pass solely on the absolute tolerance.
-        torch.testing.assert_close(
-            actual, expected, atol=2.5e-2, rtol=2.5e-2, msg=lambda detail: f"{name}: {detail}"
-        )
-        relative = (actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(
-            1e-12
-        )
-        assert relative < 2.5e-2, f"{name}: relative L2={relative.item()}"
+        # Report a rank-local numerical failure before peers enter the next exchange.
+        failure = ""
+        try:
+            torch.testing.assert_close(actual, expected, atol=2.5e-2, rtol=2.5e-2)
+            relative = (
+                actual.float() - expected.float()
+            ).norm() / expected.float().norm().clamp_min(1e-12)
+            assert relative < 2.5e-2, f"relative L2={relative.item()}"
+        except AssertionError as error:
+            failure = str(error)
+        uniform(not failure, f"{name}: {failure or 'failed on another rank'}")
 
     with patch.object(PreparedPeerWriteGemm, "__call__", peer), patch.object(
         PreparedHeadShardPullGemm, "__call__", pull
@@ -1368,8 +1377,18 @@ def run_mha_with_megaup(gqa_only=False):
                     qkv_weight_interleaved=(groups != heads or use_rope),
                     qkv_format=qkv_format,
                 )
-                reference = MultiheadAttention(**arguments).cuda()
-                candidate = MultiheadAttention(**arguments).cuda()
+                if norm_only:
+                    arguments.update(
+                        input_layernorm=True,
+                        return_layernorm_output=True,
+                        normalization="RMSNorm" if thd else "LayerNorm",
+                        zero_centered_gamma=thd,
+                        layernorm_epsilon=3e-4,
+                    )
+                with patch.dict(os.environ, NVTE_MHA_MEGAUP="0"):
+                    reference = MultiheadAttention(**arguments).cuda()
+                with patch.dict(os.environ, NVTE_MHA_MEGAUP="1"):
+                    candidate = MultiheadAttention(**arguments).cuda()
                 candidate.load_state_dict(reference.state_dict())
                 original_keys = set(candidate.state_dict())
                 original_parameters = {
@@ -1387,7 +1406,7 @@ def run_mha_with_megaup(gqa_only=False):
                         else (sequence, batch, width)
                     )
                 )
-                if groups != heads:
+                if groups != heads and not norm_only:
                     from transformer_engine.pytorch.attention._megaup import prepare_megaup
 
                     # Independent head IDs expose actual packed group ownership:
@@ -1429,6 +1448,49 @@ def run_mha_with_megaup(gqa_only=False):
                         version_rejected = "modified by an inplace operation" in str(error)
                     uniform(version_rejected, "GQA projection ignored original weight mutation")
                     del result, actual, expected, probe, plan
+                    # The training inputs below have a different gradient route.
+                    object.__setattr__(candidate, "_megaup_validated_contract", None)
+                if norm_only:
+                    from transformer_engine.pytorch import LayerNormLinear, TELayernormLinearMegaUp
+
+                    assert type(reference.layernorm_qkv) is LayerNormLinear
+                    assert type(candidate.layernorm_qkv) is TELayernormLinearMegaUp
+                    reference.load_state_dict(candidate.state_dict(), strict=True)
+                    # Compare two outstanding graphs against native backward. Frozen x
+                    # still needs dz for gamma/beta. The returned norm gets its own dy.
+                    before, cp_before = (peer_calls, pull_calls), tuple(cp_calls)
+                    graphs = []
+                    for microbatch in range(2):
+                        torch.manual_seed(1000 + rank * 100 + microbatch)
+                        x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+                        xr, xc = (x.clone().requires_grad_(not thd) for _ in range(2))
+                        dy, dz = (torch.randn_like(x) * 0.1 for _ in range(2))
+                        with patch.dict(os.environ, NVTE_MHA_MEGAUP="0"):
+                            yr, zr = reference(xr, rotary_pos_emb=rope, **metadata)
+                        with patch.dict(os.environ, NVTE_MHA_MEGAUP="1"):
+                            yc, zc = candidate(xc, rotary_pos_emb=rope, **metadata)
+                        compare(yc, yr, "normalized MHA output")
+                        compare(zc, zr, "local returned norm")
+                        graphs.append((xr, xc, (yr, zr), (yc, zc), (dy, dz)))
+                    ref_parameters = dict(reference.named_parameters())
+                    for xr, xc, ref_out, candidate_out, grads in reversed(graphs):
+                        reference.zero_grad(set_to_none=True)
+                        torch.autograd.backward(ref_out, grads)
+                        for retain in (True, False):
+                            candidate.zero_grad(set_to_none=True)
+                            xc.grad = None
+                            torch.autograd.backward(candidate_out, grads, retain_graph=retain)
+                            if xr.requires_grad:
+                                compare(xc.grad, xr.grad, "normalized input gradient")
+                            for name, param in candidate.named_parameters():
+                                compare(param.grad, ref_parameters[name].grad, name)
+                    assert (peer_calls - before[0], pull_calls - before[1]) == (6, 6)
+                    assert tuple(i - j for i, j in zip(cp_calls, cp_before)) == (2, 4)
+                    print(
+                        f"MegaUP normalized MHA passed: {arguments['normalization']}, {qkv_format}",
+                        flush=True,
+                    )
+                    continue
                 # The second step must consume updated weights, not a cached transpose.
                 for step in range(2):
                     reference.zero_grad(set_to_none=True)
@@ -1677,7 +1739,7 @@ def run_megaup_linear_hooks():
     from unittest.mock import patch
     import pytest
     import mega_up
-    from transformer_engine.pytorch import Linear
+    from transformer_engine.pytorch import TELinearMegaUp
     from transformer_engine.pytorch.attention._megaup import _CPProjection
 
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
@@ -1705,7 +1767,7 @@ def run_megaup_linear_hooks():
             group, hidden=n if peer else k, max_rows=m, device=torch.device("cuda")
         )
         hook = _CPProjection(runtime, peer, d, k // d if interleave else None)
-        linear = Linear(k, n, bias=False, params_dtype=torch.bfloat16).cuda()
+        linear = TELinearMegaUp(k, n, bias=False, params_dtype=torch.bfloat16).cuda()
         torch.manual_seed(941)
         with torch.no_grad():
             linear.weight.copy_(torch.randn_like(linear.weight) * 0.02)
@@ -1886,6 +1948,8 @@ if __name__ == "__main__":
         run_mha_with_megaup()
     elif sys.argv[1:2] == ["megaup-gqa"]:
         run_mha_with_megaup(gqa_only=True)
+    elif sys.argv[1:2] == ["megaup-norm"]:
+        run_mha_with_megaup(norm_only=True)
     elif sys.argv[1:2] == ["megaup-linear"]:
         run_megaup_linear_hooks()
     else:

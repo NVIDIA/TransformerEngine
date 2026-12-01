@@ -13,6 +13,7 @@ from transformer_engine.pytorch.quantized_tensor import QuantizedTensorStorage
 from transformer_engine.pytorch.tensor.float8_tensor import Float8Tensor
 from transformer_engine.pytorch.module.base import TransformerEngineBaseModule
 from transformer_engine.pytorch.module import LayerNormLinear, Linear, RMSNorm, LayerNorm
+from transformer_engine.pytorch.module import TELinearMegaUp, TELayernormLinearMegaUp
 from transformer_engine.pytorch.ops.basic.l2normalization import L2Normalization
 from transformer_engine.pytorch.device import te_device_type
 from transformer_engine.pytorch.utils import (
@@ -381,7 +382,20 @@ class MultiheadAttention(torch.nn.Module):
                     ]
                 )
             if self.input_layernorm:
-                self.layernorm_qkv = LayerNormLinear(
+                # Keep the ordinary native normalized module for default and advanced
+                # configurations. An opted-in TP1 BF16 model keeps one parameter owner.
+                norm_linear = (
+                    TELayernormLinearMegaUp
+                    if os.getenv("NVTE_MHA_MEGAUP", "0") == "1"
+                    and self.params_dtype == torch.bfloat16
+                    and tp_size == 1
+                    and not bias
+                    and fuse_qkv_params
+                    and not fuse_wgrad_accumulation
+                    and not FP8GlobalStateManager.with_fp8_parameters()
+                    else LayerNormLinear
+                )
+                self.layernorm_qkv = norm_linear(
                     hidden_size,
                     self.hidden_size_q + 2 * self.hidden_size_kv,
                     eps=layernorm_epsilon,
@@ -402,7 +416,7 @@ class MultiheadAttention(torch.nn.Module):
                     **common_gemm_kwargs,
                 )
             else:
-                self.qkv = Linear(
+                self.qkv = TELinearMegaUp(
                     hidden_size,
                     self.hidden_size_q + 2 * self.hidden_size_kv,
                     init_method=init_method,
@@ -475,7 +489,7 @@ class MultiheadAttention(torch.nn.Module):
         )
 
         # Linear
-        self.proj = Linear(
+        self.proj = TELinearMegaUp(
             self.hidden_size_q,
             hidden_size,
             init_method=output_layer_init_method,
@@ -1034,25 +1048,20 @@ class MultiheadAttention(torch.nn.Module):
         layernorm_output = None
         if self.attention_type == "self":
             # Attention heads [sq, b, h] --> [sq, b, ng * (np/ng + 2) * hn]
-            if self.input_layernorm:
-                layernorm_qkv_outputs = self.layernorm_qkv(
-                    hidden_states,
-                    is_first_microbatch=is_first_microbatch,
-                    fp8_output=qkv_fp8_output,
-                )
-                if self.return_layernorm_output:
-                    mixed_x_layer, layernorm_output = layernorm_qkv_outputs
-                else:
-                    mixed_x_layer = layernorm_qkv_outputs
-            else:
-                mixed_x_layer = self.qkv(
-                    cp_plan.local_rows(hidden_states) if cp_plan is not None else hidden_states,
-                    is_first_microbatch=is_first_microbatch,
-                    fp8_output=qkv_fp8_output,
-                    _cp_projection=cp_plan.peer if cp_plan is not None else None,
-                )
+            qkv = self.layernorm_qkv if self.input_layernorm else self.qkv
+            projection_args = {"_cp_projection": cp_plan.peer} if cp_plan is not None else {}
+            mixed_x_layer = qkv(
+                cp_plan.local_rows(hidden_states) if cp_plan is not None else hidden_states,
+                is_first_microbatch=is_first_microbatch,
+                fp8_output=qkv_fp8_output,
+                **projection_args,
+            )
+            if self.input_layernorm and self.return_layernorm_output:
+                mixed_x_layer, layernorm_output = mixed_x_layer
                 if cp_plan is not None:
-                    mixed_x_layer = cp_plan.global_order(mixed_x_layer)
+                    layernorm_output = cp_plan.restore_output(layernorm_output)
+            if cp_plan is not None:
+                mixed_x_layer = cp_plan.global_order(mixed_x_layer)
 
             # MegaUP emits complete KV groups (queries, K, V) for this rank.
             local_gqa_groups = self.num_gqa_groups_per_partition // (
