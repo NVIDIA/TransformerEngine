@@ -58,6 +58,27 @@ def test_mxfp4_mxfp8_fprop_gemm(tokens, in_features, out_features, out_dtype, sw
         torch.testing.assert_close(out, ref.to(out_dtype), rtol=1e-2, atol=1e-2)
 
 
+@pytest.mark.parametrize("bias_dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("layout", ["TN", "NN"])
+@pytest.mark.parametrize("swizzled", [True, False])
+def test_mxfp4_mxfp8_gemm_bias_precision(bias_dtype, out_dtype, layout, swizzled):
+    inputs = -torch.ones((96, 128), dtype=torch.bfloat16, device="cuda")
+    weight = torch.eye(128, dtype=torch.bfloat16, device="cuda")
+    bias = (1 + (2 * (torch.arange(128, device="cuda") % 4) + 1) / 256).to(bias_dtype)
+
+    quantized_inputs = _quantize(_mxfp8_quantizer(), inputs, swizzled)
+    quantized_weight = _quantize(
+        MXFP4Quantizer(rowwise=layout == "TN", columnwise=layout == "NN"), weight, swizzled
+    )
+    out, *_ = general_gemm(
+        quantized_weight, quantized_inputs, out_dtype=out_dtype, layout=layout, bias=bias
+    )
+
+    expected = (bias.float() - 1).to(out_dtype).expand_as(out)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("tokens,in_features,out_features", SHAPES)
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("swizzled", [True, False])

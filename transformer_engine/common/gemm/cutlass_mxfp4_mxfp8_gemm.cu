@@ -13,6 +13,7 @@
 #include "cutlass/cutlass.h"
 #include "cutlass/detail/sm100_blockscaled_layout.hpp"
 #include "cutlass/epilogue/collective/collective_builder.hpp"
+#include "cutlass/epilogue/fusion/operations.hpp"
 #include "cutlass/gemm/collective/collective_builder.hpp"
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
 #include "cutlass/gemm/dispatch_policy.hpp"
@@ -27,7 +28,7 @@ namespace {
 using namespace cute;
 
 // CUTLASS A is TE's B (MXFP8) and CUTLASS B is TE's A (MXFP4).
-template <typename LayoutBTag, typename ElementOut>
+template <typename LayoutBTag, typename ElementOut, typename ElementBias_>
 struct Mxfp4Mxfp8GemmConfig {
   using ElementA = cutlass::mx_float8_t<cutlass::float_e4m3_t>;
   using LayoutATag = cutlass::layout::RowMajor;
@@ -36,6 +37,7 @@ struct Mxfp4Mxfp8GemmConfig {
   static constexpr int AlignmentB = 128;
   using ElementC = ElementOut;
   using ElementD = ElementOut;
+  using ElementBias = ElementBias_;
   using LayoutCTag = cutlass::layout::RowMajor;
   static constexpr int AlignmentC = 128 / cutlass::sizeof_bits<ElementOut>::value;
   using ElementAccumulator = float;
@@ -48,7 +50,9 @@ struct Mxfp4Mxfp8GemmConfig {
       ArchTag, OperatorClass, TileShape, ClusterShape,
       cutlass::epilogue::collective::EpilogueTileAuto, ElementAccumulator, ElementAccumulator,
       ElementC, LayoutCTag, AlignmentC, ElementD, LayoutCTag, AlignmentC,
-      cutlass::epilogue::collective::EpilogueScheduleAuto>::CollectiveOp;
+      cutlass::epilogue::collective::EpilogueScheduleAuto,
+      cutlass::epilogue::fusion::LinCombPerColBias<ElementOut, float, ElementBias, ElementOut,
+                                                   float, 1>>::CollectiveOp;
 
   using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
       ArchTag, OperatorClass, ElementA, LayoutATag, AlignmentA, ElementB, LayoutBTag, AlignmentB,
@@ -65,8 +69,8 @@ struct Mxfp4Mxfp8GemmConfig {
 
 template <typename Config>
 void run_gemm(const void *a_fp8, const void *a_scale, const void *b_fp4, const void *b_scale,
-              const void *c, void *d, int m, int n, int k, float alpha, float beta, void *workspace,
-              size_t workspace_size, cudaStream_t stream) {
+              const void *c, void *d, const void *bias, int m, int n, int k, float alpha,
+              float beta, void *workspace, size_t workspace_size, cudaStream_t stream) {
   using Gemm = typename Config::Gemm;
   using ElementA = typename Config::ElementA;
   using ElementB = typename Config::ElementB;
@@ -89,6 +93,7 @@ void run_gemm(const void *a_fp8, const void *a_scale, const void *b_fp4, const v
        reinterpret_cast<const typename ElementA::ScaleFactorType *>(a_scale), layout_SFA,
        reinterpret_cast<const typename ElementB::ScaleFactorType *>(b_scale), layout_SFB},
       {{alpha, beta}, c_ptr, stride_D, d_ptr, stride_D}};
+  arguments.epilogue.thread.bias_ptr = reinterpret_cast<const typename Config::ElementBias *>(bias);
 
   Gemm gemm;
   NVTE_CHECK(gemm.can_implement(arguments) == cutlass::Status::kSuccess,
@@ -101,14 +106,6 @@ void run_gemm(const void *a_fp8, const void *a_scale, const void *b_fp4, const v
              "Failed to initialize MXFP4 x MXFP8 GEMM.");
   NVTE_CHECK(gemm.run(stream) == cutlass::Status::kSuccess, "Failed to run MXFP4 x MXFP8 GEMM.");
   NVTE_CHECK_CUDA(cudaGetLastError());
-}
-
-template <typename OType, typename BiasType>
-__global__ void broadcast_bias_kernel(OType *out, const BiasType *bias, size_t rows, size_t cols) {
-  const size_t idx = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-  if (idx < rows * cols) {
-    out[idx] = static_cast<OType>(static_cast<float>(bias[idx % cols]));
-  }
 }
 
 }  // namespace
@@ -176,47 +173,52 @@ void cutlass_mxfp4_mxfp8_gemm(const Tensor *inputA, const Tensor *inputB, const 
     c_ptr = inputC->data.dptr;
   }
 
-  // D = alpha * acc + bias, with bias broadcast into D as the epilogue source operand.
+  const void *bias_ptr = nullptr;
+  DType bias_dtype = DType::kFloat32;
   if (inputBias != nullptr && inputBias->data.has_data()) {
     NVTE_CHECK(beta == 0.0f, "MXFP4 x MXFP8 GEMM does not support bias with accumulation.");
     NVTE_CHECK(inputBias->data.numel() == m, "Bias has invalid size (expected ", m, ", got ",
                inputBias->data.numel(), ").");
-    constexpr size_t threads = 256;
-    const size_t numel = m * n;
-    TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
-        out_dtype, OType,
-        TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
-            inputBias->data.dtype, BiasType,
-            broadcast_bias_kernel<<<DIVUP(numel, threads), threads, 0, stream>>>(
-                reinterpret_cast<OType *>(outputD->data.dptr),
-                reinterpret_cast<const BiasType *>(inputBias->data.dptr), n, m);););
-    NVTE_CHECK_CUDA(cudaGetLastError());
-    c_ptr = outputD->data.dptr;
-    beta = 1.0f;
+    bias_ptr = inputBias->data.dptr;
+    bias_dtype = inputBias->data.dtype;
   }
 
+  auto dispatch = [&](auto bias_type) {
+    using BiasType = decltype(bias_type);
 #define NVTE_MXFP4_MXFP8_GEMM_LAUNCH(LAYOUT_B, OTYPE)                              \
-  run_gemm<Mxfp4Mxfp8GemmConfig<LAYOUT_B, OTYPE>>(                                 \
+  run_gemm<Mxfp4Mxfp8GemmConfig<LAYOUT_B, OTYPE, BiasType>>(                       \
       inputB->data.dptr, inputB->scale_inv.dptr, a_data.dptr, a_scale.dptr, c_ptr, \
-      outputD->data.dptr, cm, cn, ck, alpha, beta, workspace, workspace_size, stream)
+      outputD->data.dptr, bias_ptr, cm, cn, ck, alpha, beta, workspace, workspace_size, stream)
 
-  if (out_dtype == DType::kBFloat16) {
-    if (transa) {
-      NVTE_MXFP4_MXFP8_GEMM_LAUNCH(cutlass::layout::ColumnMajor, cutlass::bfloat16_t);
+    if (out_dtype == DType::kBFloat16) {
+      if (transa) {
+        NVTE_MXFP4_MXFP8_GEMM_LAUNCH(cutlass::layout::ColumnMajor, cutlass::bfloat16_t);
+      } else {
+        NVTE_MXFP4_MXFP8_GEMM_LAUNCH(cutlass::layout::RowMajor, cutlass::bfloat16_t);
+      }
+    } else if (out_dtype == DType::kFloat32) {
+      if (transa) {
+        NVTE_MXFP4_MXFP8_GEMM_LAUNCH(cutlass::layout::ColumnMajor, float);
+      } else {
+        NVTE_MXFP4_MXFP8_GEMM_LAUNCH(cutlass::layout::RowMajor, float);
+      }
     } else {
-      NVTE_MXFP4_MXFP8_GEMM_LAUNCH(cutlass::layout::RowMajor, cutlass::bfloat16_t);
+      NVTE_ERROR("MXFP4 x MXFP8 GEMM supports BF16 and FP32 outputs, got ", to_string(out_dtype),
+                 ".");
     }
-  } else if (out_dtype == DType::kFloat32) {
-    if (transa) {
-      NVTE_MXFP4_MXFP8_GEMM_LAUNCH(cutlass::layout::ColumnMajor, float);
-    } else {
-      NVTE_MXFP4_MXFP8_GEMM_LAUNCH(cutlass::layout::RowMajor, float);
-    }
+#undef NVTE_MXFP4_MXFP8_GEMM_LAUNCH
+  };
+
+  if (bias_dtype == DType::kFloat32) {
+    dispatch(float{});
+  } else if (bias_dtype == DType::kFloat16) {
+    dispatch(cutlass::half_t{});
+  } else if (bias_dtype == DType::kBFloat16) {
+    dispatch(cutlass::bfloat16_t{});
   } else {
-    NVTE_ERROR("MXFP4 x MXFP8 GEMM supports BF16 and FP32 outputs, got ", to_string(out_dtype),
+    NVTE_ERROR("MXFP4 x MXFP8 GEMM supports BF16, FP16, and FP32 bias, got ", to_string(bias_dtype),
                ".");
   }
-#undef NVTE_MXFP4_MXFP8_GEMM_LAUNCH
 #else
   NVTE_ERROR("MXFP4 x MXFP8 GEMM requires CUDA 12.8 or newer.");
 #endif
