@@ -23,6 +23,12 @@ import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
 
 from transformer_engine.common import _get_shared_object_file
+from transformer_engine.common.CuTeDSL.cast.mxfp8.group_quantize_mxfp8_common import (
+    SAME_BOTH_DIMS,
+    VARYING_BOTH_DIMS,
+    VARYING_FIRST_DIM,
+    VARYING_LAST_DIM,
+)
 from transformer_engine.common.CuTeDSL.utils import device_compute_capability
 from transformer_engine.pytorch import MXFP8Quantizer
 
@@ -430,22 +436,22 @@ def test_dtypes(swizzled, method, act, fp8_dtype, in_dtype):
 # NVTE_ENABLE_CUTEDSL_BACKEND=1.
 # (name, shape representation in the config key, per-member shapes)
 GROUP_CASES = [
-    ("same_both", "sbd", [(256, 512)] * 3),
-    ("single_member", "sbd", [(384, 384)]),
+    ("same_both", SAME_BOTH_DIMS, [(256, 512)] * 3),
+    ("single_member", SAME_BOTH_DIMS, [(384, 384)]),
     # N is 32- but not 128-divisible, so the rowwise and colwise scales carry zeroed padding.
-    ("same_both_n96", "sbd", [(128, 96)] * 2),
-    ("varying_first", "vfd", [(128, 256), (384, 256), (256, 256)]),
-    ("varying_first_n160", "vfd", [(128, 160), (256, 160)]),
+    ("same_both_n96", SAME_BOTH_DIMS, [(128, 96)] * 2),
+    ("varying_first", VARYING_FIRST_DIM, [(128, 256), (384, 256), (256, 256)]),
+    ("varying_first_n160", VARYING_FIRST_DIM, [(128, 160), (256, 160)]),
     # Partial 32-element blocks (e.g. N=144) are covered by the C++ grouped tests;
     # the PyTorch MXFP8 quantizer requires dimensions divisible by 32.
-    ("varying_last", "vld", [(256, 128), (256, 384), (256, 256)]),
-    ("varying_both", "vbd", [(128, 256), (256, 128), (384, 512)]),
+    ("varying_last", VARYING_LAST_DIM, [(256, 128), (256, 384), (256, 256)]),
+    ("varying_both", VARYING_BOTH_DIMS, [(128, 256), (256, 128), (384, 512)]),
     # Multiple chunks in both dimensions, including a final half-width 128-column strip.
-    ("varying_both_multichunk", "vbd", [(128, 128), (256, 384), (384, 640)]),
-    ("varying_first_empty", "vfd", [(128, 256), (0, 256), (384, 256)]),
-    ("varying_both_empty", "vbd", [(128, 128), (0, 256), (256, 384)]),
+    ("varying_both_multichunk", VARYING_BOTH_DIMS, [(128, 128), (256, 384), (384, 640)]),
+    ("varying_first_empty", VARYING_FIRST_DIM, [(128, 256), (0, 256), (384, 256)]),
+    ("varying_both_empty", VARYING_BOTH_DIMS, [(128, 128), (0, 256), (256, 384)]),
 ]
-SINGLE_TENSOR_GROUP_CASES = [c for c in GROUP_CASES if c[1] in ("sbd", "vfd")]
+SINGLE_TENSOR_GROUP_CASES = [c for c in GROUP_CASES if c[1] in (SAME_BOTH_DIMS, VARYING_FIRST_DIM)]
 get_group_case_id = lambda c: c[0]
 
 
@@ -634,7 +640,7 @@ def test_group_noop(cutedsl):
         set_cutedsl_backend(False)
     if cutedsl:
         assert_group_cutedsl_registered(
-            "sbd", torch.bfloat16, tex.DType.kFloat8E4M3, True, True, False, False
+            SAME_BOTH_DIMS, torch.bfloat16, tex.DType.kFloat8E4M3, True, True, False, False
         )
     for name, first_bytes in first.items():
         assert torch.equal(skipped[name], first_bytes), f"{name} changed under a set noop flag"

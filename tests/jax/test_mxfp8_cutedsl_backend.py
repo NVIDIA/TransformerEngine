@@ -21,6 +21,9 @@ pytest.importorskip("cutlass")
 from utils import assert_allclose
 
 from transformer_engine.common import _get_shared_object_file
+from transformer_engine.common.CuTeDSL.cast.mxfp8.group_quantize_mxfp8_common import (
+    VARYING_FIRST_DIM,
+)
 from transformer_engine.common.CuTeDSL.utils import device_compute_capability
 from transformer_engine.jax import cpp_extensions as tex
 from transformer_engine.jax.cpp_extensions.activation import ActivationParams
@@ -304,11 +307,11 @@ def test_dtypes(method, act_type, act_desc, fp8_dtype, in_dtype):
 # through the C API / PyTorch, since JAX has no wrappers for those operations.
 # (name, shape representation, input shape, optional device-resident row counts)
 GROUP_CASES = [
-    ("single_member", "vfd", (1, 128, 128), None),
-    ("same_both_multichunk", "vfd", (3, 384, 384), None),
-    ("varying_first", "vfd", (768, 256), (128, 384, 256)),
-    ("varying_first_multichunk", "vfd", (1024, 384), (128, 256, 384, 256)),
-    ("varying_first_empty", "vfd", (512, 256), (128, 0, 384)),
+    ("single_member", VARYING_FIRST_DIM, (1, 128, 128), None),
+    ("same_both_multichunk", VARYING_FIRST_DIM, (3, 384, 384), None),
+    ("varying_first", VARYING_FIRST_DIM, (768, 256), (128, 384, 256)),
+    ("varying_first_multichunk", VARYING_FIRST_DIM, (1024, 384), (128, 256, 384, 256)),
+    ("varying_first_empty", VARYING_FIRST_DIM, (512, 256), (128, 0, 384)),
 ]
 GROUP_Q_LAYOUTS = [QuantizeLayout.ROWWISE, QuantizeLayout.COLWISE, QuantizeLayout.ROWWISE_COLWISE]
 
