@@ -6,6 +6,11 @@
 The cuDNN Frontend package owns only the raw CuTeDSL forward/backward calls.
 Transformer Engine owns automatic differentiation and the public JAX contract.
 These functions intentionally do not compose a higher-level attention module.
+
+Requires cuDNN Frontend's ``cudnn.ops.dsa`` JAX operations and their JAX
+dependencies. Sparse indexer KL requires ``indexer_backward_jax`` with
+``clip_log=False`` support; packed THD also requires its sequence-prefix
+and maximum-length arguments. Legacy top-level bindings are unsupported.
 """
 
 from __future__ import annotations
