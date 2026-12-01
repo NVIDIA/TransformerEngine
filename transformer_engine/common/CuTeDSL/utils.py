@@ -458,8 +458,8 @@ def abs_max_tree_bf16x2(words):
 # --- Global memory access by address ---
 #
 # The register-resident (g2r) kernels address global memory with 64-bit byte addresses rather
-# than through layouts: every access is one row offset from a thread-constant base, and the cache
-# hints and vector widths are part of what makes them fast.
+# than through layouts: every access is one row offset from a thread-constant base, and the vector
+# widths are part of what makes them fast.
 
 
 def _vec(prefix: str, count: int) -> str:
@@ -479,31 +479,6 @@ def prefetch_l2(addr: Int64):
     """Bring one global cache line into L2. Names no destination register, so it can be issued
     ahead of a chain the thread is already stalled on."""
     cute.arch.inline_ptx("prefetch.global.L2 [{$r0}];", read_only_args=[addr])
-
-
-@cute.jit
-def ld_global_nc_evict_first_v8(addr: Int64):
-    """32 bytes of input read once: read-only path, evicted first from L2. 32-byte aligned."""
-    return list(
-        cute.arch.inline_ptx(
-            "ld.global.nc.L2::evict_first.v8.b32 " + _vec("w", 8) + ", [{$r0}];",
-            write_only_types=[Uint32] * 8,
-            read_only_args=[addr],
-        )
-    )
-
-
-@cute.jit
-def ld_global_evict_last_v8(addr: Int64):
-    """32 bytes of input that is read again soon: coherent path (the read-only path would not
-    keep the line for the re-read) and kept in L2 until then. 32-byte aligned."""
-    return list(
-        cute.arch.inline_ptx(
-            "ld.global.L2::evict_last.v8.b32 " + _vec("w", 8) + ", [{$r0}];",
-            write_only_types=[Uint32] * 8,
-            read_only_args=[addr],
-        )
-    )
 
 
 @cute.jit

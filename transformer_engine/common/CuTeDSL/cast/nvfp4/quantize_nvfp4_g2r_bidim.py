@@ -15,20 +15,17 @@ from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 
 from transformer_engine.common.CuTeDSL.utils import (
     abs_max_tree_bf16x2,
-    ld_global_evict_last_v8,
+    create_l2_policy,
     ld_global_v2,
+    max_num_bits_per_copy_ld_global,
     pack_f32x2,
     pack_u32x2,
-    prefetch_l2,
     rcp_rn_f32,
     row_offset,
     st_global_u16,
     st_global_u32,
     st_global_u8,
     st_global_v2,
-    st_global_v4,
-    st_global_v8,
-    unpack_i64_to_i32x2,
 )
 from transformer_engine.common.CuTeDSL.utils_fp8 import (
     cvt_f32_to_fp8e4m3_code,
@@ -57,6 +54,29 @@ from .quantize_nvfp4_common import (
     NVFP4QuantizeConfig,
     NVFP4QuantizeKernelBase,
 )
+
+
+@cute.jit
+def _gmem_at(dtype, addr: Int64, size: cutlass.Constexpr, align: cutlass.Constexpr) -> cute.Tensor:
+    """size elements of dtype at an align-byte aligned global address."""
+    return cute.make_tensor(
+        cute.make_ptr(dtype, addr, cute.AddressSpace.gmem, assumed_align=align),
+        cute.make_layout(size),
+    )
+
+
+@cute.jit
+def _load_block(atom: cute.CopyAtom, addr: Int64, cache_policy: Int64):
+    """The eight words of one input block at a 32-byte aligned global address."""
+    words = cute.make_rmem_tensor(8, Uint32)
+    cute.copy(atom, _gmem_at(Uint32, addr, 8, 32), words, cache_policy=cache_policy)
+    return [words[i] for i in range(8)]
+
+
+@cute.jit
+def _prefetch_l2(addr: Int64):
+    """Bring the cache line at a global address into L2."""
+    cute.arch.prefetch(_gmem_at(Uint32, addr, 1, 4).iterator.llvm_ptr, cache_level="L2")
 
 
 class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
@@ -300,7 +320,7 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             else:
                 if r >= M:
                     r = r00
-            prefetch_l2(x_col + row_offset(r, x_pitch))
+            _prefetch_l2(x_col + row_offset(r, x_pitch))
 
         if not skip:  # CTA-uniform, and no barrier has been reached yet
             S_enc_row = compute_global_encode_sf(amax_row)
@@ -331,6 +351,8 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             table[THREADS + tidx] = col_coeff
             cute.arch.sync_threads()
 
+            evict_last = create_l2_policy(True)  # phase B re-reads these rows from L2
+
             for sub in cutlass.range(num_slabs, unroll=1):
                 r0 = r00 + sub * SLAB_M
                 if r0 < M:
@@ -360,6 +382,7 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
                         S_enc_col_div6,
                         fold_row,
                         fold_col,
+                        evict_last,
                         GROUP,
                         BAND_SAFE,
                         STOCHASTIC,
@@ -378,24 +401,22 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             wide = q_col_pitch % 32 == 0  # 32-byte alignment of a transposed row
             q_ptr = q_col_base + row_offset(cbase, q_col_pitch) + Int64(r00 // 2 + 32 * ll)
             s_ptr = s_col_base + row_offset(cbase, s_col_pitch) + Int64(r00 // BLOCK + 4 * ll)
+            sector_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Int64, num_bits_per_copy=256)
+            half_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Int64, num_bits_per_copy=128)
             for q in cutlass.range_constexpr(4):
                 slot = cgrp + 32 * q
                 if cbase + q < K and nblk > 0:
-                    d = []
+                    d = cute.make_rmem_tensor(4, Int64)
                     for t in cutlass.range_constexpr(4):
-                        lo, hi = unpack_i64_to_i32x2(
-                            staging[slot * (self._STAGING_WORDS // 2) + 4 * ll + t]
-                        )
-                        d.append(Uint32(lo))
-                        d.append(Uint32(hi))
+                        d[t] = staging[slot * (self._STAGING_WORDS // 2) + 4 * ll + t]
                     if nblk >= 4:
-                        if wide:
-                            st_global_v8(q_ptr, d)  # one 32-byte sector
+                        if wide:  # one 32-byte sector
+                            cute.copy(sector_atom, d, _gmem_at(Int64, q_ptr, 4, 32))
                         else:  # rows are only 16-byte aligned when M % 64 != 0
-                            st_global_v4(q_ptr, d[0:4])
-                            st_global_v4(q_ptr + Int64(16), d[4:8])
+                            cute.copy(half_atom, d, _gmem_at(Int64, q_ptr, 4, 16))
                     else:  # tail slab: this lane owns exactly two blocks
-                        st_global_v4(q_ptr, d[0:4])
+                        head = cute.make_tensor(d.iterator, cute.make_layout(2))
+                        cute.copy(half_atom, head, _gmem_at(Int64, q_ptr, 2, 16))
                     scale_word = staging_scales[slot * (self._STAGING_SCALE_BYTES // 4) + ll]
                     if nblk >= 4:
                         st_global_u32(s_ptr, scale_word)
@@ -432,6 +453,7 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         S_enc_col_div6: Float32,
         fold_row,
         fold_col,
+        evict_last: Int64,
         GROUP: cutlass.Constexpr,
         BAND_SAFE: cutlass.Constexpr,
         STOCHASTIC: cutlass.Constexpr,
@@ -448,6 +470,11 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         rbase = r0 + ROWS_A * qa + rl
         afull = arow and r0 + SLAB_M <= M
         rows = [rbase + RG * i for i in range(4)]
+        load_atom = cute.make_copy_atom(
+            cute.nvgpu.CopyG2ROp(),
+            Uint32,
+            num_bits_per_copy=min(256, max_num_bits_per_copy_ld_global()),
+        )
         v = []
         for i in cutlass.range_constexpr(4):
             r = rows[i]
@@ -457,14 +484,14 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             else:
                 if r >= M:
                     r = r0
-            v.append(ld_global_evict_last_v8(x_col + row_offset(r, x_pitch)))
+            v.append(_load_block(load_atom, x_col + row_offset(r, x_pitch), evict_last))
 
         # Warm L2 for the next slab under SR only: RNE streams near its DRAM ceiling and a
         # lookahead competes with demand loads, while SR has the slack for it to land.
         if cutlass.const_expr(STOCHASTIC):
             if sub + 1 < num_slabs and r0 + 2 * SLAB_M <= M:
                 for i in cutlass.range_constexpr(4):
-                    prefetch_l2(x_col + row_offset(rows[i] + SLAB_M, x_pitch))
+                    _prefetch_l2(x_col + row_offset(rows[i] + SLAB_M, x_pitch))
 
         # The Philox chain depends only on the row, never on the data, so it goes before the
         # amax trees that stall on the loads.

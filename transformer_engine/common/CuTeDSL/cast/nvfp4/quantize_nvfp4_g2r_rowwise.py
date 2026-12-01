@@ -13,9 +13,9 @@ from cutlass import Boolean, Float32, Int32, Int64, Uint32, Uint64
 from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 
 from transformer_engine.common.CuTeDSL.utils import (
-    ld_global_nc_evict_first_v8,
+    create_l2_policy,
+    max_num_bits_per_copy_ld_global,
     pack_f32x2,
-    prefetch_l2,
     rcp_rn_f32,
     row_offset,
     st_global_u8,
@@ -42,6 +42,29 @@ from .quantize_nvfp4_common import (
     NVFP4QuantizeConfig,
     NVFP4QuantizeKernelBase,
 )
+
+
+@cute.jit
+def _gmem_at(dtype, addr: Int64, size: cutlass.Constexpr, align: cutlass.Constexpr) -> cute.Tensor:
+    """size elements of dtype at an align-byte aligned global address."""
+    return cute.make_tensor(
+        cute.make_ptr(dtype, addr, cute.AddressSpace.gmem, assumed_align=align),
+        cute.make_layout(size),
+    )
+
+
+@cute.jit
+def _load_block(atom: cute.CopyAtom, addr: Int64, cache_policy: Int64):
+    """The eight words of one input block at a 32-byte aligned global address."""
+    words = cute.make_rmem_tensor(8, Uint32)
+    cute.copy(atom, _gmem_at(Uint32, addr, 8, 32), words, cache_policy=cache_policy)
+    return [words[i] for i in range(8)]
+
+
+@cute.jit
+def _prefetch_l2(addr: Int64):
+    """Bring the cache line at a global address into L2."""
+    cute.arch.prefetch(_gmem_at(Uint32, addr, 1, 4).iterator.llvm_ptr, cache_level="L2")
 
 
 class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
@@ -203,7 +226,22 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
         x_pitch = K * 2  # bytes per input row
         q_pitch = K // 2  # bytes per output row
 
-        v = [ld_global_nc_evict_first_v8(x_j + row_offset(r0 + i, x_pitch)) for i in range(WAVE)]
+        # TODO(tdophung): load through the read-only path too once
+        # https://github.com/NVIDIA/cutlass/issues/3726 is fixed. ld.global.nc.L2::evict_first.v8.b32
+        # can be faster here, but a CuTe copy cannot set both hints today: invariant=True drops the
+        # cache policy. A copy atom with both hints, or that PTX through cute.arch.inline_ptx,
+        # restores it.
+        load_atom = cute.make_copy_atom(
+            cute.nvgpu.CopyG2ROp(),
+            Uint32,
+            num_bits_per_copy=min(256, max_num_bits_per_copy_ld_global()),
+        )
+        evict_first = create_l2_policy(False)  # the input is read once
+
+        v = [
+            _load_block(load_atom, x_j + row_offset(r0 + i, x_pitch), evict_first)
+            for i in range(WAVE)
+        ]
 
         if not skip:  # CTA-uniform, and no barrier has been reached yet
             # Resolve the RNG first: its offset-dependent multiply has the longer wait, and the
@@ -229,14 +267,14 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
             for w in cutlass.range_constexpr(0, ROWS, WAVE):
                 if cutlass.const_expr(w > 0):
                     v = [
-                        ld_global_nc_evict_first_v8(x_j + row_offset(r0 + w + i, x_pitch))
+                        _load_block(load_atom, x_j + row_offset(r0 + w + i, x_pitch), evict_first)
                         for i in range(WAVE)
                     ]
                 # Register-free L2 warm-up for the next wave. Those rows are inside this CTA's
                 # stripe (ROWS divides 32 and M % 32 == 0), so no bounds test is needed.
                 if cutlass.const_expr(w + WAVE < ROWS):
                     for i in cutlass.range_constexpr(WAVE):
-                        prefetch_l2(x_j + row_offset(r0 + w + WAVE + i, x_pitch))
+                        _prefetch_l2(x_j + row_offset(r0 + w + WAVE + i, x_pitch))
                 # The wave's first random pair needs none of the loaded data, so draw it before
                 # the amax trees that stall on the loads.
                 rnd0 = None
