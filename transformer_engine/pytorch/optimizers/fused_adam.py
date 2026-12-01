@@ -482,9 +482,11 @@ class FusedAdam(torch.optim.Optimizer):
 
     @torch.no_grad()
     def update_param(self, param: torch.nn.Parameter, values: torch.Tensor) -> None:
-        """Update parameter values and optimizer state for master weights.
+        """Update parameter values.
 
-        Existing moment estimates and step counters are preserved.
+        Also update optimizer state for master weights, if needed.
+        Other optimizer state is initialized if needed, but otherwise
+        not affected.
 
         Parameters
         ----------
@@ -492,14 +494,17 @@ class FusedAdam(torch.optim.Optimizer):
             A parameter belonging to this optimizer (the parameter object itself,
             not ``param.data`` or another view of it).
         values : torch.Tensor
-            FP32 values with the same local shape as ``param``. A DTensor must have
-            the same device mesh, placements and global shape as ``param``. Values
-            are copied to the parameter's device if necessary.
+            Update values. Shape must match ``param``. If a DTensor is
+            provided, it must have the same device mesh, placements,
+            and global shape as ``param``.
         """
-        if not self.master_weights:
-            raise RuntimeError("update_param requires master_weights=True")
+        # Unpack DTensor if needed
+        local_param = param._local_tensor if isinstance(param, DTensor) else param
+        local_values = values._local_tensor if isinstance(values, DTensor) else values
+
+        # Check for invalid configurations
         if not any(p is param for group in self.param_groups for p in group["params"]):
-            raise ValueError("param is not managed by this optimizer")
+            raise ValueError("param is not managed by this optimizer.")
         if isinstance(values, DTensor) and (
             not isinstance(param, DTensor)
             or values.device_mesh != param.device_mesh
@@ -507,40 +512,50 @@ class FusedAdam(torch.optim.Optimizer):
             or values.shape != param.shape
         ):
             raise ValueError(
-                "DTensor master values must have the same device mesh, placements and shape"
-                " as the parameter"
+                "DTensor values must have the same "
+                "device mesh, placements, and shape as the parameter."
             )
-        local_param = param._local_tensor if isinstance(param, DTensor) else param
-        master = values._local_tensor if isinstance(values, DTensor) else values
-        if master.dtype != torch.float32:
-            raise ValueError("update_param requires FP32 master values")
-        if master.shape != local_param.shape:
-            raise ValueError("Master values must have the same local shape as the parameter")
+        if local_values.shape != local_param.shape:
+            raise ValueError(
+                f"Attempted to update param with shape={tuple(local_param.shape)} "
+                f"using values with shape={tuple(local_values.shape)}."
+            )
         store_remainders = self.store_param_remainders and param.dtype == torch.bfloat16
-        if store_remainders and isinstance(local_param, QuantizedTensor):
-            raise ValueError("Parameter remainders require non-quantized BF16 parameters")
-        # set_scaled_state scales its FP32 input in-place for non-FP32 master storage,
-        # so copy the caller's tensor in that case.
-        master = master.detach().to(
-            device=local_param.device, copy=self.master_weight_dtype != torch.float32
-        )
+        if store_remainders:
+            if not self.master_weights:
+                raise RuntimeError("Parameter remainders require master_weights=True")
+            if isinstance(local_param, QuantizedTensor):
+                raise ValueError(
+                    "Parameter remainders require non-quantized BF16 parameters "
+                    f"(param type is {local_param.__class__.__name__})."
+                )
 
-        # Create missing moments directly; set_scaled_state creates the master below.
-        # initialize_state would also copy the parameter into a master we overwrite.
+        # Initialize optimizer state if needed
         for name in ("exp_avg", "exp_avg_sq"):
             if name not in self.state[param]:
                 self._initialize_state(param, name, zero_buffer=True)
 
+        # Handle optimizer state with BF16 remainder optimization
         if store_remainders:
-            # Match AdamFunctorMasterParamRemainder's signed low bits and round-up convention.
-            bits = master.contiguous().view(torch.int32)
+            bits = local_values.float().contiguous().view(torch.int32)
             remainders = bits.to(torch.int16)
             high_bits = (bits >> 16).to(torch.int16) + (remainders < 0).to(torch.int16)
             local_param.copy_(high_bits.view(torch.bfloat16))
             self.set_scaled_state(param, "master_param", remainders)
-        else:
-            local_param.copy_(master)
-            self.set_scaled_state(param, "master_param", master)
+            return
+
+        # Update parameter
+        local_param.copy_(local_values)
+
+        # Update master weights
+        if self.master_weights:
+            local_values = local_values.to(
+                device=local_param.device,
+                dtype=torch.float32,
+                # set_scaled_state may modify inputs in-place with non-FP32 masters
+                copy=self.master_weight_dtype != torch.float32,
+            )
+            self.set_scaled_state(param, "master_param", local_values)
 
     def state_dict(self):
         """Override the state_dict() of pytorch. Before returning the state_dict, cast all

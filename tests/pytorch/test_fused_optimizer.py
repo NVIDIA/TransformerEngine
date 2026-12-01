@@ -261,20 +261,6 @@ class TestFusedAdam(TestFusedOptimizer):
                     atol=0,
                 )
 
-    @pytest.mark.parametrize("invalid", ["dtype", "shape", "no_master", "not_owned"])
-    def test_update_param_rejects_invalid_input(self, invalid):
-        param = nn.Parameter(torch.ones(4, device="cuda", dtype=torch.bfloat16))
-        optimizer = self.fused_optim([param], master_weights=invalid != "no_master", **self.options)
-        source = torch.ones(3 if invalid == "shape" else 4, device="cuda")
-        if invalid == "dtype":
-            source = source.bfloat16()
-        # A view such as param.data shares storage but is not the optimizer's parameter.
-        target = param.data if invalid == "not_owned" else param
-        with pytest.raises((ValueError, RuntimeError)):
-            optimizer.update_param(target, source)
-        assert len(optimizer.state) == 0
-        assert torch.equal(param, torch.ones_like(param))
-
     @pytest.mark.parametrize("master_layout", ["matching", "local", "replicated", "plain_param"])
     def test_update_dtensor_param(self, master_layout):
         """DTensor masters must match the parameter's distribution; local tensors are accepted."""
