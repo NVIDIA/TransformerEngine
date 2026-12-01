@@ -152,7 +152,7 @@ an ``EpBuffer``. A buffer holds the routing state of one call until its backward
 several calls in flight (for example pipeline microbatches) each need their own ``EpBuffer`` and
 op instance. The guide shows how to connect the per-expert counts and routing weights through the
 sequence's extra-tensor channels. With the overlap enabled (``NVTE_MOE_OVERLAP``) such a sequence
-fuses into one op, or raises an error naming the reason when its settings are unsupported.
+fuses into one op. If its settings are unsupported, an error names the reason.
 
 .. autoapiclass:: transformer_engine.pytorch.ops.MoeDispatch
 

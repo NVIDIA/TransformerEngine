@@ -156,7 +156,7 @@ if [ $? -ne 0 ]; then
   cat "${PROBE_ERR}"
   OVERLAP_AVAILABLE=0
   # A failed probe is not "unsupported": when the overlap was requested it is a failure.
-  if [ -n "${NVTE_MOE_OVERLAP:-}" ]; then
+  if [ "${NVTE_MOE_OVERLAP:-0}" != "0" ]; then
     echo "ERROR: the overlap availability probe failed with NVTE_MOE_OVERLAP set"
     RET=1
   fi
@@ -174,17 +174,8 @@ else
   NVTE_EP_COMM_SMS=12,20,24,16 run_pass "overlap_split_bwd" 0 0 0 1 0 1
   # A hidden size that 1024 does not divide: the combine waits on whole rows.
   NVTE_EP_HIDDEN_DIM=1536 run_pass "overlap_h1536" 0 0 0 1 0 1
-  # Expert alignments below 256 (MXFP8 cases skip at 64): an expert's last GEMM tile holds fewer
-  # rows. With 288 tokens per rank each expert also fills a whole tile; only the fused op tests run.
-  # TODO(phuonguyen): FusedMoE takes only alignment 256 until the cuDNN FE grouped GEMMs have
-  # tail-tile kernels; loop over 128 and 64 again then.
-  echo "SKIPPING the overlap passes at expert alignment 128 and 64: FusedMoE takes only 256."
-  for align in; do
-    NVTE_EP_OVERLAP_ALIGNMENT=${align} run_pass "overlap_a${align}" 0 0 0 1 0 1
-    NVTE_EP_OVERLAP_ALIGNMENT=${align} run_pass "overlap_a${align}_eager" 0 1 0 1 0 1
-    NVTE_EP_OVERLAP_ALIGNMENT=${align} NVTE_EP_TOKENS_PER_RANK=288 \
-      NVTE_EP_TEST_FILTER=test_moe_overlap run_pass "overlap_a${align}_t288" 0 0 0 1 0 1
-  done
+  # TODO(phuonguyen): FusedMoE takes only expert alignment 256 until the cuDNN FE grouped GEMMs
+  # have tail-tile kernels; add the alignment 128 and 64 passes back then.
 fi
 
 finish

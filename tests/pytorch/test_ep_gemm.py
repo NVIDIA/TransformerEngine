@@ -14,8 +14,8 @@ import torch
 
 # The optional CuTeDSL dependencies are imported only when the overlap is requested, where a
 # missing one fails the module.
-if not os.environ.get("NVTE_MOE_OVERLAP"):
-    pytest.skip("NVTE_MOE_OVERLAP is not set", allow_module_level=True)
+if os.environ.get("NVTE_MOE_OVERLAP", "0") == "0":
+    pytest.skip("NVTE_MOE_OVERLAP is not 1", allow_module_level=True)
 
 import tvm_ffi
 

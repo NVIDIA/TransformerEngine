@@ -187,7 +187,7 @@ def ep_bootstrap(
     of trapping. Requires ``recv_capacity_per_rank``.
 
     ``max_num_sms`` defaults to 24 when the ``te.ops`` MoE overlap is available
-    (``NVTE_ENABLE_CUTEDSL_BACKEND=1``, ``NVTE_MOE_OVERLAP`` set) and ``zero_copy`` is off.
+    (``NVTE_ENABLE_CUTEDSL_BACKEND=1``, ``NVTE_MOE_OVERLAP=1``) and ``zero_copy`` is off.
 
     ``dispatch_fwd_num_sms``, ``combine_fwd_num_sms``, ``dispatch_bwd_num_sms`` and
     ``combine_bwd_num_sms`` set the SMs of the NCCL EP kernels of the dispatch and combine of the
@@ -292,7 +292,7 @@ def _moe_overlap_available() -> bool:
     return (
         get_device_compute_capability() in ((10, 0), (10, 3), (10, 7))
         and os.environ.get("NVTE_ENABLE_CUTEDSL_BACKEND", "0") != "0"
-        and bool(os.environ.get("NVTE_MOE_OVERLAP"))
+        and os.environ.get("NVTE_MOE_OVERLAP", "0") != "0"
         and cutedsl_backend_built()
     )
 

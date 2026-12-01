@@ -155,7 +155,7 @@ ep::EpCombineGemmConfig combine_fwd_config(const EpGemmContext& ctx, size_t rows
 }
 
 // Per-call scratch for the GEMM's readiness flags and state, sliced from the caller's workspace.
-// ScratchLayout is the byte layout; nvte_ep_overlap_workspace_size uses it to size the workspace
+// ScratchLayout is the byte layout; nvte_ep_overlap_prepare uses it to size the workspace
 // without a buffer, and claim_scratch uses it to resolve the pointers in GemmScratch.
 struct ScratchLayout {
   size_t row_ends;  // [num_experts] int32 per-expert row ends, the grouped GEMM layout operand
@@ -197,7 +197,7 @@ GemmScratch claim_scratch(uint8_t* base, size_t workspace_bytes, size_t gemm_byt
                           size_t num_experts, size_t rows, bool unit_probs, size_t wgrad_bytes) {
   const ScratchLayout l = scratch_layout(gemm_bytes, num_experts, rows, unit_probs, wgrad_bytes);
   NVTE_CHECK(l.total <= workspace_bytes, "the EP overlap workspace needs ", l.total, " bytes, got ",
-             workspace_bytes, "; size it with nvte_ep_overlap_workspace_size");
+             workspace_bytes, "; size it with nvte_ep_overlap_prepare");
   GemmScratch scratch{base};
   if (wgrad_bytes > 0) {
     scratch.wgrad = base + l.wgrad;
@@ -271,7 +271,7 @@ tvm::ffi::Function get_gemm(const Config& config, ep::WorkspaceLayout* layout) {
   auto kernel = config.get_kernel();
   NVTE_CHECK(kernel.has_value(),
              "the EP grouped GEMM is not available: needs NVTE_ENABLE_CUTEDSL_BACKEND=1, "
-             "NVTE_MOE_OVERLAP and SM 10.0, 10.3 or 10.7");
+             "NVTE_MOE_OVERLAP=1 and SM 10.0, 10.3 or 10.7");
   const auto offsets = config.workspace_layout();
   NVTE_CHECK(offsets.has_value(), "cannot query the GEMM workspace layout");
   *layout = *offsets;
@@ -446,7 +446,7 @@ void launch_requant(NVTETensor t, const GemmScratch& scratch, size_t rows, size_
       cutedsl_backend::mxfp8_requantize_cutedsl(*in, out, nullptr, stream, /*pdl=*/true);
   NVTE_CHECK(ok,
              "the EP MXFP8 requant is not available: needs NVTE_ENABLE_CUTEDSL_BACKEND=1, "
-             "NVTE_MOE_OVERLAP and SM 10.0, 10.3 or 10.7");
+             "NVTE_MOE_OVERLAP=1 and SM 10.0, 10.3 or 10.7");
 }
 
 // Bytes of the chained weight-gradient workspace of a backward GEMM over num_experts slabs of
@@ -481,7 +481,7 @@ size_t gemm_workspace_bytes(const Config& config) {
   const auto layout = config.workspace_layout();
   NVTE_CHECK(layout.has_value(),
              "the EP grouped GEMM is not available: needs NVTE_ENABLE_CUTEDSL_BACKEND=1, "
-             "NVTE_MOE_OVERLAP and SM 10.0, 10.3 or 10.7");
+             "NVTE_MOE_OVERLAP=1 and SM 10.0, 10.3 or 10.7");
   return layout->total_bytes;
 }
 
@@ -491,10 +491,10 @@ extern "C" {
 
 // Returns the max scratch over every op of the group, not per op: the scratch is small, so one
 // size that fits any call lets a caller size one workspace instead of querying each op.
-size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
-                                      size_t recv_capacity, int with_weight_grad, int mxfp8,
-                                      const NVTEEpLayerConfig* layer_cfg) {
-  NVTE_API_CALL(nvte_ep_overlap_workspace_size);
+size_t nvte_ep_overlap_prepare(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
+                               size_t recv_capacity, int with_weight_grad, int mxfp8,
+                               const NVTEEpLayerConfig* layer_cfg) {
+  NVTE_API_CALL(nvte_ep_overlap_prepare);
   using namespace transformer_engine;
   const size_t ne = num_local_experts;
   const size_t rows = recv_capacity;
@@ -1040,8 +1040,8 @@ namespace {
 
 extern "C" {
 
-size_t nvte_ep_overlap_workspace_size(size_t, size_t, size_t, size_t, int, int,
-                                      const NVTEEpLayerConfig*) {
+size_t nvte_ep_overlap_prepare(size_t, size_t, size_t, size_t, int, int,
+                               const NVTEEpLayerConfig*) {
   ep_gemm_not_built();
 }
 

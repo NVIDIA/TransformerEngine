@@ -161,23 +161,16 @@ General
                  ``WARN`` emits a warning explaining why CuTeDSL kernels are unavailable and falls back to CUDA kernels. ``ERROR`` raises an error and fails instead.
                  Only effective when the CuTeDSL backend is enabled (see :envvar:`NVTE_ENABLE_CUTEDSL_BACKEND`).
 
-..
-   TODO(phuonguyen): once the CuTeDSL kernels are upstreamed into cuDNN, this should take a plain
-   0/1 (or false/true) toggle instead of a directory path.
-
 .. envvar:: NVTE_MOE_OVERLAP
 
-   :Type: ``str`` (directory)
-   :Default: unset (overlap off)
-   :Description: Directory of the CuTeDSL grouped GEMMs that overlap the NCCL EP dispatch and
-                 combine with the expert GEMMs (``ep_gemm.h``, used by the fused
-                 :class:`transformer_engine.pytorch.ops.MoeDispatch` expert MLP). The overlap is
-                 off unless this is set together with ``NVTE_ENABLE_CUTEDSL_BACKEND=1``; then
-                 ``ep_bootstrap`` defaults to 24 communication SMs unless ``max_num_sms`` is
-                 given. If unset, the unfused ops run; if set, a dispatch, grouped MLP and combine
-                 sequence that cannot run fused raises an error. The directory is the ``gemm/``
-                 tree of the EPCompOverlap kernel sources (with ``blackwell/``, ``rubin/`` and
-                 ``utils/``); its modules are imported by name and their version is not checked.
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Set to ``1`` to overlap the NCCL EP dispatch and combine with the expert grouped
+                 GEMMs (``ep_gemm.h``, used by the fused
+                 :class:`transformer_engine.pytorch.ops.MoeDispatch` expert MLP). Requires
+                 ``NVTE_ENABLE_CUTEDSL_BACKEND=1`` and the CuTeDSL grouped GEMMs from the cuDNN
+                 frontend. If ``0``, the unfused ops run; if ``1``, a dispatch, grouped MLP and
+                 combine sequence that cannot run fused raises an error.
 
 .. envvar:: NVTE_GROUPED_TENSOR_HANDLE_POOL_SIZE_MB
 

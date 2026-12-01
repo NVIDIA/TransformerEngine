@@ -23,7 +23,7 @@ struct MXFP8RequantConfig {
   DType dtype;
   size_t rows, hidden, groups, uniform_rows;
   bool swizzled, rowwise_output, return_dequantized;
-  bool pdl = false;  // run the warp-tile kernel as a programmatic dependent (EP overlap)
+  bool pdl = false;  // run the warp-tile kernel as a programmatic dependent
   int sm_arch = cuda::sm_arch();
   int sm_count = cuda::sm_count();
 

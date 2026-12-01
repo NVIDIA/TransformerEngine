@@ -19,15 +19,26 @@
  *
  *  Overlap (each call draws its own schedule):
  *    - Dispatch side: the dispatch leads, signaling each row tile; the GEMM consumes tiles beside
- *      it, then tails onto the SMs it frees.
+ *      it (head), then runs its remaining tiles on all SMs once the dispatch frees its own (tail).
  *    - Combine side: the GEMM leads. The forward combine follows the GEMM's hidden-column chunks
  *      and takes the SMs it frees; the backward combine is unsignaled and overlaps only the weight
  *      gradient.
  *    - Backward C names overlap the opposite transfer (see the EP call column).
  *
+ *  Requirements (all calls):
+ *    - SM 10.0, 10.3 or 10.7; EP within one NVLink domain; num_comm_sms > 0; zero_copy off.
+ *    - dispatch_output_per_expert_alignment: bfloat16 is 64, 128 or 256; MXFP8 is 256, or 128
+ *      except on SM 10.7.
+ *    - NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1.
+ *    - MXFP8: hidden_dim a multiple of 512, ffn_dim a multiple of 256.
+ *    - First call per shape compiles its GEMM: run it at warmup, outside CUDA graph capture.
+ *    - A group's calls on one stream, same order on every rank. A call throws otherwise.
+ *    - A PDL kernel launched after nvte_ep_dispatch_gemm_bwd must wait before it reads the call's
+ *      outputs.
+ *
  *  SM budgets: NVTEEpGroupConfig *_num_sms fields (ep.h), set at nvte_ep_initialize, not layer_cfg.
- *  Workspace: caller-owned uint8, nvte_ep_overlap_workspace_size bytes. Each call resets it before
- *  use, so one buffer can be reused across the group's calls.
+ *  Workspace: caller-owned uint8 of the size nvte_ep_overlap_prepare returns. Each call resets it
+ *  before use, so one buffer can be reused across the group's calls.
  */
 
 #ifndef TRANSFORMER_ENGINE_EP_GEMM_H_
@@ -53,15 +64,6 @@ extern "C" {
  *  Schedule (dispatch leads, row tiles; dispatch_fwd_num_sms; time --->):
  *      dispatch   |--- deliver tiles ---|
  *      FC1+SwiGLU |--- head ------------|--- tail ---|
- *
- *  Requirements:
- *    - SM 10.0, 10.3 or 10.7; EP within one NVLink domain; num_comm_sms > 0; zero_copy off.
- *    - dispatch_output_per_expert_alignment: bfloat16 is 64, 128 or 256; MXFP8 is 256, or 128
- *      except on SM 10.7.
- *    - NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP set.
- *    - MXFP8: hidden_dim a multiple of 512, ffn_dim a multiple of 256.
- *    - First call per shape compiles its GEMM: run it at warmup, outside CUDA graph capture.
- *    - A group's calls on one stream, same order on every rank. A call throws otherwise.
  *
  *  \param[in,out] handle_mem             uint8 routing-state buffer.
  *  \param[in]     topk_idx               [T, top_k] int32 or int64 routing indices.
@@ -91,7 +93,7 @@ extern "C" {
  *                                        expert_token_offsets instead (no drops), it is
  *                                        expert_token_offsets[-1], the padded total of the kept
  *                                        rows.
- *  \param[in,out] workspace              uint8 scratch, nvte_ep_overlap_workspace_size bytes.
+ *  \param[in,out] workspace              uint8 scratch of the size nvte_ep_overlap_prepare returns.
  *  \param[in]     activation             Activation between the grouped GEMMs; only
  *                                        NVTE_Activation_Type::SWIGLU is supported.
  *  \param[in]     layer_cfg              Per-layer EP configuration.
@@ -116,16 +118,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
  *
  *  Schedule (FC2 leads, hidden chunks; combine_fwd_num_sms; time --->):
  *      FC2     |--- head ---------------|
- *      combine |--- push chunks -----------------------------|
- *
- *  Requirements:
- *    - SM 10.0, 10.3 or 10.7; EP within one NVLink domain; num_comm_sms > 0; zero_copy off.
- *    - dispatch_output_per_expert_alignment: bfloat16 is 64, 128 or 256; MXFP8 is 256, or 128
- *      except on SM 10.7.
- *    - NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP set.
- *    - MXFP8: hidden_dim a multiple of 512, ffn_dim a multiple of 256.
- *    - First call per shape compiles its GEMM: run it at warmup, outside CUDA graph capture.
- *    - A group's calls on one stream, same order on every rank. A call throws otherwise.
+ *      combine |--- push chunks ---------------|
  *
  *  \param[in,out] handle_mem             uint8 routing-state buffer.
  *  \param[in]     gemm_in                [recv_capacity, ffn_dim] act_out of
@@ -138,7 +131,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
  *  \param[in]     weight                 [num_local_experts, hidden_dim, ffn_dim] weights.
  *  \param[out]    expert_out             [recv_capacity, hidden_dim] GEMM output.
  *  \param[out]    result                 [T, hidden_dim] combined output.
- *  \param[in,out] workspace              uint8 scratch, nvte_ep_overlap_workspace_size bytes.
+ *  \param[in,out] workspace              uint8 scratch of the size nvte_ep_overlap_prepare returns.
  *  \param[in]     layer_cfg              Per-layer EP configuration.
  *  \param[in]     stream                 CUDA stream.
  */
@@ -165,15 +158,6 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *  Schedule (backward dispatch leads, dY tiles; dispatch_bwd_num_sms; time --->):
  *      bwd dispatch |--- deliver tiles ---|
  *      dGLU         |--- head ------------|--- tail ---|
- *
- *  Requirements:
- *    - SM 10.0, 10.3 or 10.7; EP within one NVLink domain; num_comm_sms > 0; zero_copy off.
- *    - dispatch_output_per_expert_alignment: bfloat16 is 64, 128 or 256; MXFP8 is 256, or 128
- *      except on SM 10.7.
- *    - NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP set.
- *    - MXFP8: hidden_dim a multiple of 512, ffn_dim a multiple of 256.
- *    - First call per shape compiles its GEMM: run it at warmup, outside CUDA graph capture.
- *    - A group's calls on one stream, same order on every rank. A call throws otherwise.
  *
  *  \param[in,out] handle_mem             uint8 routing-state buffer.
  *  \param[in]     grad_result            [T, hidden_dim] gradient of result.
@@ -203,7 +187,7 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *  \param[in,out] weight_grad            [num_local_experts, hidden_dim, ffn_dim] bfloat16 or
  *                                        float32 gradient of weight, or null.
  *  \param[in]     accumulate_weight_grad Add to weight_grad instead of writing it.
- *  \param[in,out] workspace              uint8 scratch, nvte_ep_overlap_workspace_size bytes.
+ *  \param[in,out] workspace              uint8 scratch of the size nvte_ep_overlap_prepare returns.
  *  \param[in]     activation             Activation whose backward runs between the grouped GEMMs;
  *                                        only NVTE_Activation_Type::SWIGLU is supported.
  *  \param[in]     layer_cfg              Per-layer EP configuration.
@@ -234,16 +218,6 @@ void nvte_ep_combine_gemm_bwd(
  *      combine   |               |--- return dX, dprob ---|
  *      FC1 wgrad |               |--- other SMs ----------|
  *
- *  Requirements:
- *    - SM 10.0, 10.3 or 10.7; EP within one NVLink domain; num_comm_sms > 0; zero_copy off.
- *    - A PDL kernel launched after the call must wait before it reads the call's outputs.
- *    - dispatch_output_per_expert_alignment: bfloat16 is 64, 128 or 256; MXFP8 is 256, or 128
- *      except on SM 10.7.
- *    - NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP set.
- *    - MXFP8: hidden_dim a multiple of 512, ffn_dim a multiple of 256.
- *    - First call per shape compiles its GEMM: run it at warmup, outside CUDA graph capture.
- *    - A group's calls on one stream, same order on every rank. A call throws otherwise.
- *
  *  \param[in,out] handle_mem             uint8 routing-state buffer.
  *  \param[in]     grad_gemm_out          [recv_capacity, 2 * ffn_dim] from
  *                                        nvte_ep_combine_gemm_bwd; MXFP8 with weight_grad: also
@@ -263,7 +237,7 @@ void nvte_ep_combine_gemm_bwd(
  *  \param[in,out] weight_grad            [num_local_experts, 2 * ffn_dim, hidden_dim] bfloat16 or
  *                                        float32 gradient of weight, or null.
  *  \param[in]     accumulate_weight_grad Add to weight_grad instead of writing it.
- *  \param[in,out] workspace              uint8 scratch, nvte_ep_overlap_workspace_size bytes.
+ *  \param[in,out] workspace              uint8 scratch of the size nvte_ep_overlap_prepare returns.
  *  \param[in]     layer_cfg              Per-layer EP configuration.
  *  \param[in]     stream                 CUDA stream.
  */
@@ -276,8 +250,8 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
                                NVTETensor workspace, const NVTEEpLayerConfig* layer_cfg,
                                cudaStream_t stream);
 
-/*! \brief Bytes of a workspace that fits every overlapped GEMM call of a group. Queryable once the
- *         EP group is bootstrapped; call it at warmup, as it compiles the group's GEMMs.
+/*! \brief Compile the group's overlapped GEMMs and return the bytes of a workspace that fits every
+ *         call of the group. Queryable once the EP group is bootstrapped; call it at warmup.
  *
  *  \param[in] hidden_dim        Hidden size.
  *  \param[in] ffn_dim           Expert FFN size.
@@ -288,9 +262,9 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
  *  \param[in] layer_cfg         Per-layer EP configuration.
  *  \return Required workspace size in bytes.
  */
-size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
-                                      size_t recv_capacity, int with_weight_grad, int mxfp8,
-                                      const NVTEEpLayerConfig* layer_cfg);
+size_t nvte_ep_overlap_prepare(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
+                               size_t recv_capacity, int with_weight_grad, int mxfp8,
+                               const NVTEEpLayerConfig* layer_cfg);
 
 #ifdef __cplusplus
 }

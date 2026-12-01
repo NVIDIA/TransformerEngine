@@ -893,13 +893,13 @@ void ep_combine_bwd(at::Tensor handle_mem, at::Tensor grad, at::Tensor grad_expe
 }
 
 // Fresh per-call scratch for the overlapped GEMMs, sized for the group by
-// nvte_ep_overlap_workspace_size. Allocated per call like the op's other IO tensors and kept alive
+// nvte_ep_overlap_prepare. Allocated per call like the op's other IO tensors and kept alive
 // by the stream until the async GEMM completes; under graph capture it is served from the graph
 // pool, as those IO tensors are.
 at::Tensor overlap_workspace(int64_t hidden_dim, int64_t ffn_dim, int64_t num_local_experts,
                              int64_t rows, bool with_weight_grad, bool mxfp8,
                              const NVTEEpLayerConfig& layer_cfg, const at::Tensor& like) {
-  const int64_t bytes = static_cast<int64_t>(nvte_ep_overlap_workspace_size(
+  const int64_t bytes = static_cast<int64_t>(nvte_ep_overlap_prepare(
       hidden_dim, ffn_dim, num_local_experts, rows, with_weight_grad, mxfp8, &layer_cfg));
   return at::empty({bytes}, like.options().dtype(at::kByte));
 }
