@@ -166,7 +166,9 @@ class _OperationFuserAutogradFunction(torch.autograd.Function):
             if next_op is not None:
                 next_op_input_quantizer = next_op.get_input_quantizer()
 
-            compile_kwargs = {"use_custom_ops": True} if use_custom_ops[0] else {}
+            compile_kwargs = (
+                {"use_custom_ops": True} if use_custom_ops[0] and not op.compile_inline else {}
+            )
             x, fused_op_extra_outputs = op.fuser_forward(
                 [basic_op_ctxs[idx] for idx in basic_op_idxs],
                 x,
@@ -212,6 +214,7 @@ class _OperationFuserAutogradFunction(torch.autograd.Function):
                         continue
                     if (
                         set_output_requires_grad
+                        and not torch.compiler.is_compiling()
                         and idx >= fuser.first_op_requiring_backward
                         and y.is_floating_point()
                     ):
@@ -356,7 +359,11 @@ class _OperationFuserAutogradFunction(torch.autograd.Function):
                                 channel_grad if output_grad is None else output_grad + channel_grad
                             )
             grad_extra_outputs = [basic_op_grad_extra_outputs[idx] for idx in basic_op_idxs]
-            compile_kwargs = {"use_custom_ops": True} if func_ctx.use_custom_ops else {}
+            compile_kwargs = (
+                {"use_custom_ops": True}
+                if func_ctx.use_custom_ops and not op.compile_inline
+                else {}
+            )
             dx, fused_op_grad_params, fused_op_grad_extra_inputs = op.fuser_backward(
                 [basic_op_ctxs[idx] for idx in basic_op_idxs],
                 dx,
@@ -753,9 +760,6 @@ class OperationFuser:
             values = sorted(name for name, v in kwargs.items() if not isinstance(v, torch.Tensor))
             if values:
                 return f"{type(op).__name__} with non-tensor keyword arguments {values}"
-        for op in self._basic_ops:
-            if op.num_extra_inputs or op.num_extra_outputs:
-                return f"{type(op).__name__} with extra tensor inputs or outputs"
         for op, basic_op_idxs in ops:
             # A frozen prefix is not visited by backward, so its missing
             # backward custom ops must not force the trainable suffix to eager.

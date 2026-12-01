@@ -37,10 +37,16 @@ class AddExtraInput(BasicOperation):
 
     # Operation expects buffer for output tensor
     num_extra_inputs: int = 1
+    compile_inline: bool = True
 
     def __init__(self, *, in_place: bool = False):
         super().__init__()
         self._in_place = in_place
+
+    def compile_unsupported_reason(self, mode: str) -> Optional[str]:
+        if self._in_place:
+            return f"{self.__class__.__name__} with in_place=True"
+        return super().compile_unsupported_reason(mode)
 
     def op_forward(self, *args, **kwargs) -> None:
         raise RuntimeError(

@@ -42,10 +42,16 @@ class MakeExtraOutput(BasicOperation):
 
     # Operation expects buffer for output tensor
     num_extra_outputs: int = 1
+    compile_inline: bool = True
 
     def __init__(self, *, in_place: bool = False):
         super().__init__()
         self._in_place: bool = in_place
+
+    def compile_unsupported_reason(self, mode: str) -> Optional[str]:
+        if self._in_place:
+            return f"{self.__class__.__name__} with in_place=True"
+        return super().compile_unsupported_reason(mode)
 
     def op_forward(self, *args, **kwargs) -> None:
         raise RuntimeError(
@@ -73,7 +79,13 @@ class MakeExtraOutput(BasicOperation):
         next_op_input_quantizer: Optional[Quantizer],
         basic_op_kwargs: list[dict[str, Any]],
     ) -> tuple[torch.Tensor, Sequence[Sequence[torch.Tensor]]]:
-        return input_, [(input_,)]
+        # Dynamo's AutogradFunctionApply fails if forward returns the same proxy node twice.
+        extra_output = (
+            input_.view_as(input_)
+            if torch.compiler.is_compiling() and isinstance(input_, torch.Tensor)
+            else input_
+        )
+        return input_, [(extra_output,)]
 
     def fuser_backward(
         self,
