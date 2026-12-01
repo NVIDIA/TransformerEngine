@@ -1536,7 +1536,7 @@ class TestEpCommPathSwitchGuard(unittest.TestCase):
 
         max_token_dtype = int(jax_dtype_to_te_dtype(jnp.bfloat16))
         transformer_engine_jax.set_ep_bootstrap_params(
-            bytes(128), 2, 0, 2, 4, 8, HIDDEN_DIM, max_token_dtype, False, borrowed_comm=True
+            bytes(128), 2, 0, 2, 4, 8, HIDDEN_DIM, 0, max_token_dtype, False, borrowed_comm=True
         )
         try:
             with self.assertRaisesRegex(RuntimeError, "switching between self-hosted"):
@@ -1548,6 +1548,7 @@ class TestEpCommPathSwitchGuard(unittest.TestCase):
                     4,
                     8,
                     HIDDEN_DIM,
+                    0,
                     max_token_dtype,
                     False,
                     borrowed_comm=False,
