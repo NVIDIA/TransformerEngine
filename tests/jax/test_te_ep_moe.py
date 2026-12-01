@@ -285,6 +285,7 @@ def mesh(use_cudnn_fusion):
             hidden_dim=HIDDEN,
             max_token_dtype=DTYPE,
             mesh_resource=EXPLICIT_MESH_RESOURCE,
+            num_topk=TOPK,
         )
     record_ep_bootstrap_signature_for_moe(
         num_experts=NUM_EXPERTS,

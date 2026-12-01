@@ -40,6 +40,7 @@ struct EpBootstrapParams {
   int max_recv_tokens_per_rank = 0;
   int hidden_dim = 0;
   int max_num_sms = 0;
+  int num_topk = 0;
   NVTEDType max_token_dtype = kNVTEBFloat16;
   bool drop_on_overflow = false;
   bool deterministic = true;
@@ -59,6 +60,7 @@ static NVTEEpGroupConfig MakeEpGroupConfig(const EpBootstrapParams& p) {
                            .num_comm_sms = p.max_num_sms,
                            .max_token_dtype = p.max_token_dtype,
                            .zero_copy = 0,
+                           .num_topk = p.num_topk,
                            .drop_on_overflow = p.drop_on_overflow,
                            .deterministic = p.deterministic};
 }
@@ -193,7 +195,8 @@ struct EpConfig {
 void SetEpBootstrapParams(pybind11::bytes unique_id_bytes_obj, int ep_size, int rank_within_group,
                           int num_experts, int max_tokens_per_rank, int max_recv_tokens_per_rank,
                           int hidden_dim, int max_num_sms, int max_token_dtype,
-                          bool drop_on_overflow, bool borrowed_comm, bool deterministic) {
+                          bool drop_on_overflow, bool borrowed_comm, bool deterministic,
+                          int num_topk) {
   std::string uid_str = unique_id_bytes_obj;
   NVTE_CHECK(static_cast<int>(uid_str.size()) >= 128,
              "unique_id_bytes must be at least 128 bytes (ncclUniqueId size).");
@@ -215,6 +218,7 @@ void SetEpBootstrapParams(pybind11::bytes unique_id_bytes_obj, int ep_size, int 
     g_ep_params.max_recv_tokens_per_rank = max_recv_tokens_per_rank;
     g_ep_params.hidden_dim = hidden_dim;
     g_ep_params.max_num_sms = max_num_sms;
+    g_ep_params.num_topk = num_topk;
     g_ep_params.max_token_dtype = static_cast<NVTEDType>(max_token_dtype);
     g_ep_params.drop_on_overflow = drop_on_overflow;
     g_ep_params.borrowed_comm = borrowed_comm;

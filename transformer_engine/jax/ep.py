@@ -132,6 +132,7 @@ def ep_bootstrap(
     drop_on_overflow=False,
     mesh_resource=None,
     deterministic=True,
+    num_topk=0,
 ):
     """Initialize the EP communicator. Call once per process before any EP op.
 
@@ -167,6 +168,8 @@ def ep_bootstrap(
             when dispatch can be recomputed in backward, as under a selective
             remat policy. Set False for up to ~4% faster dispatch when running
             without remat or with full remat. Unused at EP=1.
+        num_topk: Max per-token top-k the group will use; sizes NCCL EP internal
+            buffers and lets NCCL EP pick its HT algorithm. 0 = unset.
     """
     if mesh_resource is not None and not isinstance(mesh_resource, MeshResource):
         raise TypeError("mesh_resource must be a MeshResource or None.")
@@ -253,6 +256,7 @@ def ep_bootstrap(
             drop_on_overflow=bool(drop_on_overflow),
             borrowed_comm=True,
             deterministic=bool(deterministic),
+            num_topk=int(num_topk),
         )
         tex.ep.set_ep_config(tex.ep.EpConfig(**common_cfg))
         # Initialize EPBackend now so trace-time handle_mem_size finds it ready.
@@ -288,6 +292,7 @@ def ep_bootstrap(
         max_token_dtype=int(jax_dtype_to_te_dtype(max_token_dtype)),
         drop_on_overflow=bool(drop_on_overflow),
         deterministic=bool(deterministic),
+        num_topk=int(num_topk),
     )
 
     # Release the C++ anchor at interpreter shutdown so RAII can tear down NCCL.

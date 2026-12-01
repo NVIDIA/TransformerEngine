@@ -137,6 +137,7 @@ def main():
             recv_capacity_per_rank=recv_capacity_per_rank,
             hidden_dim=args.hidden,
             max_num_sms=args.max_num_sms,
+            num_topk=args.top_k,
         )
 
         tokens, topk_idx, topk_w = _make_inputs(args, ep_size)

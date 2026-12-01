@@ -181,6 +181,7 @@ class TestEP(unittest.TestCase):
                 recv_capacity_per_rank=cls.recv_capacity_per_rank,
                 hidden_dim=HIDDEN_DIM,
                 deterministic=cls.DETERMINISTIC,
+                num_topk=TOP_K,
             )
         # Bootstrap must snapshot ep_size and num_ep_groups onto EpConfig so
         # abstract-eval never needs the active mesh.
@@ -255,6 +256,7 @@ class TestEP(unittest.TestCase):
                     max_tokens_per_rank=TOKENS_PER_DP_SHARD,
                     recv_capacity_per_rank=self.recv_capacity_per_rank,
                     hidden_dim=HIDDEN_DIM,
+                    num_topk=TOP_K,
                 )
         self.assertEqual(current, other)
 
@@ -1075,6 +1077,7 @@ class TestEPOverflowDrop(unittest.TestCase):
                 recv_capacity_per_rank=cls.recv_capacity_per_rank,
                 hidden_dim=HIDDEN_DIM,
                 drop_on_overflow=True,
+                num_topk=TOP_K,
             )
         cls.hk = EpLayerConfig(
             top_k=TOP_K,
