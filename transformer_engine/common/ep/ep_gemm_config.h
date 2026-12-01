@@ -27,6 +27,17 @@
 namespace transformer_engine {
 namespace ep {
 
+// Rows per GEMM M tile (cluster tile M). Smaller expert alignments end an expert in a tail tile.
+constexpr size_t kRowsPerTile = 256;
+// GEMM CTA tile N; combine readiness flags cover a multiple of it.
+constexpr size_t kTileN = 256;
+constexpr size_t kClusterSize = 2;
+
+// MXFP8 GEMM shape requirements: hidden and ffn dims, and the smallest expert row alignment.
+constexpr size_t kMxfp8HiddenMultiple = 512;
+constexpr size_t kMxfp8FfnMultiple = 256;
+constexpr size_t kMxfp8MinAlignment = 128;
+
 // Signal-aware grouped GEMMs (CuTeDSL via TVM-FFI), keyed by configuration. The first
 // get_kernel of a configuration compiles: call it at warmup, outside graph capture.
 

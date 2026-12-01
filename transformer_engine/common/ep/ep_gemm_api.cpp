@@ -22,8 +22,10 @@
 #include "../cast/mxfp8/requantize_mxfp8_cutedsl.cuh"
 #include "../common.h"
 #include "../util/cuda_runtime.h"
+#include "../util/tensor_utils.h"
 #include "ep_backend.h"
 #include "ep_gemm_config.h"
+#include "ep_gemm_utils.h"
 #include "ep_overlap_workspace.h"
 
 namespace ep = transformer_engine::ep;
@@ -31,87 +33,22 @@ namespace ep = transformer_engine::ep;
 namespace {
 
 constexpr size_t kWorkspaceAlign = 128;
-// Rows per GEMM M tile (cluster tile M). Smaller expert alignments end an expert in a tail tile.
-constexpr size_t kRowsPerTile = 256;
-// GEMM CTA tile N; combine readiness flags cover a multiple of it.
-constexpr size_t kTileN = 256;
-constexpr size_t kClusterSize = 2;
+using ep::check_ep_expert_token_offsets;
+using ep::check_ep_mxfp8_dims;
+using ep::ep_overlap_scaling_mode;
+using ep::kClusterSize;
+using ep::kRowsPerTile;
+using ep::kTileN;
+using transformer_engine::check_mxfp8;
+using transformer_engine::check_vector;
+using transformer_engine::is_mxfp8;
+using transformer_engine::wrap_columnwise;
+using transformer_engine::wrap_raw;
+using transformer_engine::wrap_rowwise;
+using transformer_engine::wrap_scales;
 
 size_t align_up(size_t value) {
   return (value + kWorkspaceAlign - 1) / kWorkspaceAlign * kWorkspaceAlign;
-}
-
-using transformer_engine::tvm_ffi_bridge::DLTensorWrapper;
-
-// Operands live on the current device.
-DLTensorWrapper wrap_data(const NVTEBasicTensor& data, bool flatten_2d) {
-  return DLTensorWrapper(data, flatten_2d, transformer_engine::cuda::current_device());
-}
-
-DLTensorWrapper wrap_rowwise(NVTETensor t, bool flatten_2d) {
-  return wrap_data(NVTEBasicTensor{nvte_tensor_data(t), nvte_tensor_type(t), nvte_tensor_shape(t)},
-                   flatten_2d);
-}
-
-DLTensorWrapper wrap_raw(void* ptr, NVTEDType dtype, size_t count) {
-  NVTEShape shape{};
-  shape.ndim = 1;
-  shape.data[0] = count;
-  return wrap_data(NVTEBasicTensor{ptr, dtype, shape}, false);
-}
-
-// Columnwise data of an MXFP8 operand.
-DLTensorWrapper wrap_columnwise(NVTETensor t, bool flatten_2d) {
-  const NVTEBasicTensor data = nvte_get_tensor_param(t, kNVTEColumnwiseData);
-  NVTE_CHECK(data.data_ptr != nullptr, "MXFP8 operand without columnwise data");
-  return wrap_data(data, flatten_2d);
-}
-
-// E8M0 scales of a [rows, cols] MXFP8 operand, rowwise or columnwise.
-DLTensorWrapper wrap_scales(NVTETensor t, bool columnwise, size_t rows, size_t cols) {
-  const NVTEBasicTensor scales =
-      nvte_get_tensor_param(t, columnwise ? kNVTEColumnwiseScaleInv : kNVTERowwiseScaleInv);
-  size_t count = 1;
-  for (size_t i = 0; i < scales.shape.ndim; ++i) {
-    count *= scales.shape.data[i];
-  }
-  NVTE_CHECK(scales.data_ptr != nullptr && count == rows * cols / 32, "expected ", rows * cols / 32,
-             columnwise ? " columnwise" : " rowwise", " MXFP8 scales, got ", count);
-  return wrap_raw(scales.data_ptr, kNVTEFloat8E8M0, count);
-}
-
-bool is_mxfp8(NVTETensor t) {
-  return transformer_engine::is_mxfp8_scaling(nvte_tensor_scaling_mode(t));
-}
-
-// The operand scaling of a MoE overlap op: BF16 (the delayed default) or MXFP8; any other mode is
-// unsupported for now.
-NVTEScalingMode overlap_scaling_mode(NVTETensor t) {
-  const NVTEScalingMode mode = nvte_tensor_scaling_mode(t);
-  NVTE_CHECK(mode == NVTE_DELAYED_TENSOR_SCALING || mode == NVTE_MXFP8_1D_SCALING,
-             "the MoE overlap ops support BF16 or MXFP8 operands only, got scaling mode ",
-             static_cast<int>(mode));
-  return mode;
-}
-
-// An MXFP8 operand: E4M3 data with compact or GEMM-swizzled scales.
-void check_mxfp8(NVTETensor t, bool swizzled, const char* name) {
-  NVTE_CHECK(t != nullptr && is_mxfp8(t) && nvte_tensor_type(t) == kNVTEFloat8E4M3, name,
-             " must be MXFP8 E4M3");
-  uint8_t with_swizzled = 0;
-  nvte_get_tensor_param_v2(t, kNVTEWithGEMMSwizzledScales, &with_swizzled, sizeof(with_swizzled),
-                           nullptr);
-  NVTE_CHECK((with_swizzled != 0) == swizzled, name,
-             swizzled ? " needs GEMM-swizzled scales" : " needs compact scales");
-}
-
-// Shapes the MXFP8 GEMMs take: compact scale rows of whole 16-byte TMA boxes, SwiGLU tiles and
-// expert slabs of whole 128-row scale tiles.
-void check_mxfp8_dims(size_t hidden, size_t ffn, size_t alignment) {
-  NVTE_CHECK(hidden % 512 == 0 && ffn % 256 == 0, "MXFP8 needs hidden_dim (", hidden,
-             ") a multiple of 512 and ffn_dim (", ffn, ") a multiple of 256");
-  NVTE_CHECK(alignment >= 128, "MXFP8 needs dispatch_output_per_expert_alignment 128 or ",
-             kRowsPerTile);
 }
 
 // Columns of one combine flag over the whole row: the row rounded up to whole NCCL EP push tiles
@@ -181,34 +118,6 @@ EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg, int NVTEEpGroupCo
                     sm_count / static_cast<int>(kClusterSize),
                     group.max_recv_tokens_per_rank == 0};
   return ctx;
-}
-
-// A caller-owned [num_experts] int32 count tensor.
-void check_counts(NVTETensor counts, size_t num_experts, const char* name) {
-  NVTE_CHECK(counts != nullptr, name, " must not be null");
-  NVTE_CHECK(nvte_tensor_shape(counts).ndim == 1 && nvte_tensor_numel(counts) == num_experts &&
-                 nvte_tensor_type(counts) == kNVTEInt32,
-             name, " must be an int32 tensor of ", num_experts, " elements");
-}
-
-// A caller-owned float32 [rows] tensor.
-void check_row_floats(NVTETensor t, size_t rows, const char* name) {
-  NVTE_CHECK(t != nullptr, name, " must not be null");
-  NVTE_CHECK(nvte_tensor_shape(t).ndim == 1 && nvte_tensor_numel(t) == rows &&
-                 nvte_tensor_type(t) == kNVTEFloat32,
-             name, " must be a float32 tensor of recv_capacity (", rows, ") elements");
-}
-
-// The GEMM reads the per-expert row ends from expert_token_offsets[1:] and requires them 16-byte
-// aligned; callers front-pad the [num_experts + 1] int32 layout by 3 elements to achieve that.
-void check_expert_token_offsets(const NVTETensor expert_token_offsets, size_t num_experts) {
-  NVTE_CHECK(nvte_tensor_numel(expert_token_offsets) == num_experts + 1 &&
-                 nvte_tensor_type(expert_token_offsets) == kNVTEInt32,
-             "expert_token_offsets must be an int32 tensor of num_experts + 1 elements");
-  const int32_t* row_ends = static_cast<int32_t*>(nvte_tensor_data(expert_token_offsets)) + 1;
-  NVTE_CHECK(reinterpret_cast<uintptr_t>(row_ends) % 16 == 0,
-             "expert_token_offsets[1:] (the per-expert row ends) must start 16-byte aligned; "
-             "front-pad the num_experts + 1 int32 layout by 3 elements");
 }
 
 // Rows: the group capacity, or any multiple of the flag rows in eager mode.
@@ -660,12 +569,12 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
              ctx.group.num_experts / ctx.group.ep_size);
   NVTE_CHECK(nvte_tensor_shape(act_out).data[1] * 2 == n, "weight rows (", n,
              ") must be 2 * the act_out columns: SwiGLU");
-  check_counts(recv_tokens_per_expert, num_experts, "recv_tokens_per_expert");
-  check_row_floats(recv_topk_weights, rows, "recv_topk_weights");
+  check_vector(recv_tokens_per_expert, num_experts, kNVTEInt32, "recv_tokens_per_expert");
+  check_vector(recv_topk_weights, rows, kNVTEFloat32, "recv_topk_weights");
   NVTE_CHECK(total_recv_tokens == nullptr || (nvte_tensor_numel(total_recv_tokens) == 1 &&
                                               nvte_tensor_type(total_recv_tokens) == kNVTEInt32),
              "total_recv_tokens must be an int32 tensor of 1 element");
-  const NVTEScalingMode scaling_mode = overlap_scaling_mode(tokens);
+  const NVTEScalingMode scaling_mode = ep_overlap_scaling_mode(tokens);
   const bool mxfp8 = scaling_mode == NVTE_MXFP8_1D_SCALING;
   if (mxfp8) {
     check_mxfp8(tokens, false, "tokens");
@@ -673,7 +582,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
     check_mxfp8(weight, true, "weight");
     check_mxfp8(act_out, true, "act_out");
     NVTE_CHECK(nvte_tensor_type(gemm_out) == kNVTEBFloat16, "gemm_out must be bfloat16");
-    check_mxfp8_dims(hidden, n / 2, ctx.alignment());
+    check_ep_mxfp8_dims(hidden, n / 2, ctx.alignment());
   } else {
     NVTE_CHECK(
         nvte_tensor_type(tokens) == kNVTEBFloat16 && nvte_tensor_type(weight) == kNVTEBFloat16,
@@ -700,7 +609,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   // The GEMM reads the expert row ends from the caller's [num_experts + 1] int32
   // expert_token_offsets (expert 0's start, then the per-expert ends); the dispatch writes them in
   // capacity mode.
-  check_expert_token_offsets(expert_token_offsets, num_experts);
+  check_ep_expert_token_offsets(expert_token_offsets, num_experts);
   scratch.row_ends = static_cast<int32_t*>(nvte_tensor_data(expert_token_offsets)) + 1;
 
   // The dispatch publishes one flag per slot of rows; the GEMM behind it consumes ready tiles.
@@ -788,18 +697,18 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
   const size_t n = nvte_tensor_shape(weight).data[1];
   check_rows(ctx, rows, "gemm_in");
   NVTE_CHECK(nvte_tensor_shape(weight).data[2] == k, "weight columns must equal gemm_in columns");
-  const NVTEScalingMode scaling_mode = overlap_scaling_mode(gemm_in);
+  const NVTEScalingMode scaling_mode = ep_overlap_scaling_mode(gemm_in);
   const bool mxfp8 = scaling_mode == NVTE_MXFP8_1D_SCALING;
   if (mxfp8) {
     check_mxfp8(gemm_in, true, "gemm_in");
     check_mxfp8(weight, true, "weight");
-    check_mxfp8_dims(n, k, ctx.alignment());
+    check_ep_mxfp8_dims(n, k, ctx.alignment());
   } else {
     NVTE_CHECK(
         nvte_tensor_type(gemm_in) == kNVTEBFloat16 && nvte_tensor_type(weight) == kNVTEBFloat16,
         "gemm_in and weight must be bfloat16 or MXFP8");
   }
-  check_expert_token_offsets(expert_token_offsets, num_experts);
+  check_ep_expert_token_offsets(expert_token_offsets, num_experts);
   const bool weighted = recv_topk_weights != nullptr;
   NVTE_CHECK(!weighted || (nvte_tensor_type(recv_topk_weights) == kNVTEFloat32 &&
                            nvte_tensor_numel(recv_topk_weights) == rows),
@@ -870,7 +779,7 @@ void nvte_ep_combine_gemm_bwd(
                  nvte_tensor_shape(grad_gemm_out).data[1] == 2 * ffn,
              "weight must be [experts, hidden, ffn] with 2 * ffn the gemm_out columns: SwiGLU");
   NVTE_CHECK(nvte_tensor_type(gemm_out) == kNVTEBFloat16, "gemm_out must be bfloat16");
-  const NVTEScalingMode scaling_mode = overlap_scaling_mode(grad_result);
+  const NVTEScalingMode scaling_mode = ep_overlap_scaling_mode(grad_result);
   const bool mxfp8 = scaling_mode == NVTE_MXFP8_1D_SCALING;
   if (mxfp8) {
     check_mxfp8(grad_result, false, "grad_result");
@@ -879,16 +788,16 @@ void nvte_ep_combine_gemm_bwd(
     check_mxfp8(grad_gemm_out, true, "grad_gemm_out");
     check_mxfp8(act_out, true, "act_out");
     NVTE_CHECK(nvte_tensor_shape(act_out).data[1] == ffn, "act_out must have ffn columns");
-    check_mxfp8_dims(hidden, ffn, ctx.alignment());
+    check_ep_mxfp8_dims(hidden, ffn, ctx.alignment());
   } else {
     NVTE_CHECK(
         nvte_tensor_type(grad_result) == kNVTEBFloat16 && nvte_tensor_type(weight) == kNVTEBFloat16,
         "grad_result and weight must be bfloat16 or MXFP8");
     NVTE_CHECK(act_out == nullptr, "act_out is written for MXFP8 only");
   }
-  check_counts(recv_tokens_per_expert, num_experts, "recv_tokens_per_expert");
-  check_row_floats(recv_topk_weights, rows, "recv_topk_weights");
-  check_row_floats(grad_recv_topk_weights, rows, "grad_recv_topk_weights");
+  check_vector(recv_tokens_per_expert, num_experts, kNVTEInt32, "recv_tokens_per_expert");
+  check_vector(recv_topk_weights, rows, kNVTEFloat32, "recv_topk_weights");
+  check_vector(grad_recv_topk_weights, rows, kNVTEFloat32, "grad_recv_topk_weights");
 
   // The MXFP8 weight gradient reads the columnwise grad_expert_out that this call writes.
   const bool requant =
@@ -1004,16 +913,16 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   check_rows(ctx, rows, "grad_gemm_out");
   NVTE_CHECK(nvte_tensor_shape(weight).data[1] == k && nvte_tensor_shape(weight).data[2] == hidden,
              "weight must be [experts, 2 * ffn, hidden]");
-  check_counts(recv_tokens_per_expert, num_experts, "recv_tokens_per_expert");
-  check_row_floats(grad_recv_topk_weights, rows, "grad_recv_topk_weights");
-  const NVTEScalingMode scaling_mode = overlap_scaling_mode(grad_gemm_out);
+  check_vector(recv_tokens_per_expert, num_experts, kNVTEInt32, "recv_tokens_per_expert");
+  check_vector(grad_recv_topk_weights, rows, kNVTEFloat32, "grad_recv_topk_weights");
+  const NVTEScalingMode scaling_mode = ep_overlap_scaling_mode(grad_gemm_out);
   const bool mxfp8 = scaling_mode == NVTE_MXFP8_1D_SCALING;
   if (mxfp8) {
     check_mxfp8(grad_gemm_out, true, "grad_gemm_out");
     check_mxfp8(weight, true, "weight");
     NVTE_CHECK(nvte_tensor_type(grad_recv_tokens) == kNVTEBFloat16,
                "grad_recv_tokens must be bfloat16");
-    check_mxfp8_dims(hidden, k / 2, ctx.alignment());
+    check_ep_mxfp8_dims(hidden, k / 2, ctx.alignment());
   } else {
     NVTE_CHECK(nvte_tensor_type(grad_gemm_out) == kNVTEBFloat16 &&
                    nvte_tensor_type(weight) == kNVTEBFloat16,
