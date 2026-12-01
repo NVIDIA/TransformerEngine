@@ -10,7 +10,7 @@ from typing import List, Optional, Tuple
 import torch
 from torch.utils._pytree import tree_map
 
-from transformer_engine import te_device_type
+from transformer_engine.pytorch.device import te_device_type
 from ..quantized_tensor import QuantizedTensorStorage, Quantizer
 from .storage.grouped_tensor_storage import GroupedTensorStorage
 from ..constants import DType
@@ -100,7 +100,7 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
         scale_inv_dtype: Optional[DType] = None,
     ):
         if (
-            shapes is not None
+            shapes is not None  # pylint: disable=chained-comparison
             and len(shapes) == num_tensors
             and num_tensors > 0
             and all(shapes[0] == s for s in shapes)

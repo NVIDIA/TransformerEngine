@@ -18,8 +18,9 @@ from packaging.version import Version as PkgVersion
 
 import torch
 import torch.nn.functional as F
+from transformer_engine.common.cudnn.graph import uses_ragged_attention_graph
 
-from transformer_engine import te_device_type
+from transformer_engine.pytorch.device import te_device_type
 from transformer_engine.pytorch.utils import (
     get_device_compute_capability,
     split_tensor_along_dim,
@@ -45,13 +46,13 @@ from transformer_engine.pytorch.constants import (
     CPLoadBalancingStrategy,
     QKVLayouts,
     dist_group_type,
+    FusedAttnBackend,
+    META_O,
+    META_QKV,
 )
 from transformer_engine.pytorch.cpp_extensions.fused_attn import (
     fused_attn_fwd,
     fused_attn_bwd,
-    FusedAttnBackend,
-    META_O,
-    META_QKV,
 )
 from transformer_engine.pytorch.quantization import get_fp8_torch_dtype, FP8GlobalStateManager
 from transformer_engine.pytorch.distributed import get_distributed_world_size
@@ -256,17 +257,12 @@ except PackageNotFoundError:
     _flash_attn_bwd_v4 = None
 else:
     try:
-        cutlass_dsl_version = PkgVersion(get_pkg_version("nvidia-cutlass-dsl"))
-
-        # FA4 4.0.0b24 requires CUTLASS DSL 4.6.2 or newer.
-        if fa_utils.fa4_version == PkgVersion("4.0.0b24") and cutlass_dsl_version < PkgVersion(
-            "4.6.2"
-        ):
+        if fa_utils.fa4_version < fa_utils.v4_version_required:
             raise ImportError(
-                "flash-attn-4 4.0.0b24 requires nvidia-cutlass-dsl>=4.6.2; "
-                f"found {cutlass_dsl_version}"
+                f"flash-attn-4>={fa_utils.v4_version_required} is required; "
+                f"found {fa_utils.fa4_version}"
             )
-
+        cutlass_dsl_version = PkgVersion(get_pkg_version("nvidia-cutlass-dsl"))
         from flash_attn.cute.interface import (  # pylint: disable=ungrouped-imports,no-name-in-module
             flash_attn_func as _flash_attn_func_v4,
             flash_attn_varlen_func as _flash_attn_varlen_func_v4,
@@ -295,6 +291,11 @@ else:
         _flash_attn_bwd_v4 = no_torch_dynamo()(_fa4_with_none_window_sentinel(_flash_attn_bwd_v4))
 
         fa_utils.v4_validate_head_dims = _fa4_validate_head_dims
+        fa_utils.cutlass_dsl_version = cutlass_dsl_version
+        try:
+            fa_utils.quack_version = PkgVersion(get_pkg_version("quack-kernels"))
+        except PackageNotFoundError:
+            fa_utils.quack_version = None
         fa_utils.set_flash_attention_4_params()
 
 # Float8CurrentScaling: fused_attn_bwd takes O in FP8 by default, this flag allows it in F16
@@ -800,7 +801,18 @@ class UnfusedDotProductAttention(torch.nn.Module):
         # attention scores and attention mask
         softmax_scale = self.layer_number if apply_qk_layer_scaling else None
         attention_probs = self.scale_mask_softmax(
-            matmul_result, attention_mask, attn_mask_type, softmax_scale
+            matmul_result,
+            attention_mask,
+            attn_mask_type,
+            softmax_scale,
+            overwrite_output_grads=not any(
+                (
+                    self.attention_dropout._forward_hooks,
+                    self.attention_dropout._forward_pre_hooks,
+                    self.attention_dropout._backward_hooks,
+                    self.attention_dropout._backward_pre_hooks,
+                )
+            ),
         )
 
         # mask out the pad positions in softmax results, mostly for the rows (pad tokens from q)
@@ -2090,7 +2102,7 @@ def _fused_attn_setup_ctx(
     bwd_args.window_size = fwd_args.window_size
     bwd_args.bottom_right_diagonal = fwd_args.bottom_right_diagonal
     bwd_args.fused_attention_backend = (
-        ctx_attrs["fused_attention_backend"] if fp8 else FusedAttnBackend["F16_arbitrary_seqlen"]
+        ctx_attrs["fused_attention_backend"] if fp8 else FusedAttnBackend["F16"]
     )
     bwd_args.use_FAv2_bwd = fwd_args.use_FAv2_bwd
     bwd_args.deterministic = fwd_args.deterministic
@@ -2444,7 +2456,7 @@ def _fused_attn_stats_shape(
     if q_format == "thd":
         num_heads = q_shape[1]
         sm = get_device_compute_capability()
-        if sm >= (9, 0) and sm != (12, 0):
+        if uses_ragged_attention_graph(10 * sm[0] + sm[1]):
             return (q_shape[0], num_heads, 1)
         batch_size = args.cu_seqlens_q.shape[0] - 1
         return (batch_size, num_heads, args.max_seqlen_q, 1)
@@ -2602,13 +2614,16 @@ def _needs_eager_fused_attention(call: Dict[str, Any]) -> Optional[str]:
 class FusedAttention(torch.nn.Module):
     """Dot product attention using `cuDNN attention <https://github.com/NVIDIA/cudnn-frontend>`_:
 
-    FusedAttnBackend["F16_arbitrary_seqlen"]
+    PyTorch constructs and executes attention graphs through the cuDNN frontend Python API.
+    Standard attention and experimental score modification share graph lifecycle helpers.
+    Plans are cached per device and tensor metadata; support queries do not compile plans.
+
+    FusedAttnBackend["F16"]
        cuDNN attention for FP16/BF16 with any sequence length.
     FusedAttnBackend["FP8"]
        cuDNN attention for FP8 with any sequence length. It supports the following recipes, where
        "Inputs", "Intermediates" and "Outputs" are in the format of "tensor: quantizer". The recipes
-       are implemented in transformer_engine.pytorch.cpp_extension.fused_attn.fused_attn_fwd and
-       transformer_engine.pytorch.cpp_extension.fused_attn.fused_attn_bwd.
+       are implemented in transformer_engine.pytorch.cpp_extensions.fused_attn.
 
                                     Direction   Inputs                                       Intermediates  Outputs
        DelayedScaling (DS)          forward     Q/K/V: DS                                    S: DS          O: DS
@@ -2807,7 +2822,7 @@ class FusedAttention(torch.nn.Module):
         use_FAv2_bwd = (
             self.use_FAv2_bwd
             and (core_attention_bias_type == "no_bias")
-            and (fused_attention_backend == FusedAttnBackend["F16_arbitrary_seqlen"])
+            and (fused_attention_backend == FusedAttnBackend["F16"])
         )
 
         if fp8:
@@ -2835,7 +2850,7 @@ class FusedAttention(torch.nn.Module):
 
         if context_parallel:
             assert (
-                fp8 or fused_attention_backend == FusedAttnBackend["F16_arbitrary_seqlen"]
+                fp8 or fused_attention_backend == FusedAttnBackend["F16"]
             ), f"{fused_attention_backend} does not work with context parallelism!"
             assert core_attention_bias_type not in [
                 "alibi"

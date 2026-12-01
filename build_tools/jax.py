@@ -6,6 +6,7 @@
 
 import os
 import warnings
+from importlib.metadata import PackageNotFoundError, version as distribution_version
 from pathlib import Path
 from packaging import version
 
@@ -27,7 +28,17 @@ from typing import List
 
 def install_requirements() -> List[str]:
     """Install dependencies for TE/JAX extensions."""
-    return ["jax", "flax>=0.7.1", "nvidia-cudnn-frontend>=1.25.0", "triton"]
+    # Python serializes graphs for C++ built with headers from this distribution.
+    # Keep the runtime serializer at the exact version used by this build.
+    try:
+        frontend_version = distribution_version("nvidia-cudnn-frontend")
+    except PackageNotFoundError as exc:
+        raise RuntimeError(
+            "Building TE/JAX requires nvidia-cudnn-frontend>=1.31.0 to be installed."
+        ) from exc
+    if version.parse(frontend_version) < version.parse("1.31.0"):
+        raise RuntimeError("Building TE/JAX requires nvidia-cudnn-frontend>=1.31.0.")
+    return ["jax>=0.5.3", "flax>=0.7.1", f"nvidia-cudnn-frontend=={frontend_version}", "triton"]
 
 
 def test_requirements() -> List[str]:
@@ -61,13 +72,7 @@ def xla_path() -> str:
     Throws FileNotFoundError if XLA source is not found."""
 
     try:
-        import jax
-
-        if version.parse(jax.__version__) >= version.parse("0.5.0"):
-            from jax import ffi  # pylint: disable=ungrouped-imports
-        else:
-            from jax.extend import ffi  # pylint: disable=ungrouped-imports
-
+        from jax import ffi
     except ImportError:
         if os.getenv("XLA_HOME"):
             xla_home = Path(os.getenv("XLA_HOME"))

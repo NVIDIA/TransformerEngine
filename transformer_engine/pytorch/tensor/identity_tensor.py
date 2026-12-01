@@ -19,7 +19,7 @@ from typing import Any, Iterable, Optional, Tuple, Union
 import torch
 from torch.ops import aten
 
-from transformer_engine import te_device_type
+from transformer_engine.pytorch.device import te_device_type
 from .storage.identity_tensor_storage import IdentityTensorStorage
 from ..quantized_tensor import QuantizedTensor, QuantizedTensorStorage, Quantizer
 
@@ -321,9 +321,6 @@ class IdentityTensor(IdentityTensorStorage, QuantizedTensor):
 
         if func == aten.detach.default:
             return args[0].detach()
-
-        if func == aten.clone.default:
-            return args[0].clone()
 
         if func in (
             aten.view.default,
