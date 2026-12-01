@@ -71,8 +71,6 @@ class FusibleOperation(torch.nn.Module, metaclass=abc.ABCMeta):
     bwd_args_type: Optional[type] = None
     # Each pass may provide its own custom op.
     compile_ops: tuple[Optional[Callable[..., Any]], Optional[Callable[..., Any]]] = (None, None)
-    # Pure-PyTorch ops that trace inline inside compiled OperationFuser without custom ops.
-    compile_inline: bool = False
 
     def __init_subclass__(cls, **kwargs) -> None:
         super().__init_subclass__(**kwargs)
@@ -104,10 +102,7 @@ class FusibleOperation(torch.nn.Module, metaclass=abc.ABCMeta):
 
     def compile_unsupported_reason(self, mode: str) -> Optional[str]:
         """Why this operation cannot run through its custom op, or ``None``."""
-        if (
-            not self.compile_inline
-            and self.compile_ops[("forward", "backward").index(mode)] is None
-        ):
+        if self.compile_ops[("forward", "backward").index(mode)] is None:
             return f"{self.__class__.__name__} without a custom op for {mode}"
         basic_ops = self.basic_ops if self.is_fused_op else (self,)
         for op in basic_ops:

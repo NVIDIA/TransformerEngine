@@ -166,9 +166,7 @@ class _OperationFuserAutogradFunction(torch.autograd.Function):
             if next_op is not None:
                 next_op_input_quantizer = next_op.get_input_quantizer()
 
-            compile_kwargs = (
-                {"use_custom_ops": True} if use_custom_ops[0] and not op.compile_inline else {}
-            )
+            compile_kwargs = {"use_custom_ops": True} if use_custom_ops[0] else {}
             x, fused_op_extra_outputs = op.fuser_forward(
                 [basic_op_ctxs[idx] for idx in basic_op_idxs],
                 x,
@@ -359,11 +357,7 @@ class _OperationFuserAutogradFunction(torch.autograd.Function):
                                 channel_grad if output_grad is None else output_grad + channel_grad
                             )
             grad_extra_outputs = [basic_op_grad_extra_outputs[idx] for idx in basic_op_idxs]
-            compile_kwargs = (
-                {"use_custom_ops": True}
-                if func_ctx.use_custom_ops and not op.compile_inline
-                else {}
-            )
+            compile_kwargs = {"use_custom_ops": True} if func_ctx.use_custom_ops else {}
             dx, fused_op_grad_params, fused_op_grad_extra_inputs = op.fuser_backward(
                 [basic_op_ctxs[idx] for idx in basic_op_idxs],
                 dx,

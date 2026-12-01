@@ -42,16 +42,14 @@ class MakeExtraOutput(BasicOperation):
 
     # Operation expects buffer for output tensor
     num_extra_outputs: int = 1
-    compile_inline: bool = True
 
     def __init__(self, *, in_place: bool = False):
         super().__init__()
         self._in_place: bool = in_place
 
     def compile_unsupported_reason(self, mode: str) -> Optional[str]:
-        if self._in_place:
-            return f"{self.__class__.__name__} with in_place=True"
-        return super().compile_unsupported_reason(mode)
+        del mode
+        return f"{self.__class__.__name__} with in_place=True" if self._in_place else None
 
     def op_forward(self, *args, **kwargs) -> None:
         raise RuntimeError(
@@ -78,7 +76,9 @@ class MakeExtraOutput(BasicOperation):
         prev_op_grad_output_quantizer: Optional[Quantizer],
         next_op_input_quantizer: Optional[Quantizer],
         basic_op_kwargs: list[dict[str, Any]],
+        use_custom_ops: bool = False,
     ) -> tuple[torch.Tensor, Sequence[Sequence[torch.Tensor]]]:
+        del use_custom_ops
         # Dynamo's AutogradFunctionApply fails if forward returns the same proxy node twice.
         extra_output = (
             input_.view_as(input_)
@@ -93,11 +93,13 @@ class MakeExtraOutput(BasicOperation):
         grad_output: torch.Tensor,
         *,
         basic_op_grad_extra_outputs: list[tuple[Optional[torch.Tensor], ...]],
+        use_custom_ops: bool = False,
     ) -> tuple[
         torch.Tensor,
         Iterable[Iterable[Optional[torch.Tensor]]],
         Iterable[Iterable[Optional[torch.Tensor]]],
     ]:
+        del use_custom_ops
         grad_extra_output = basic_op_grad_extra_outputs[0][0]
         if grad_extra_output is None:
             # Extra output is not consumed, so its gradient is zero
