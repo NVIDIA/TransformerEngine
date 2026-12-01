@@ -1733,8 +1733,8 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
     dist.destroy_process_group()
 
 
-def run_megaup_linear_hooks():
-    """Check both projection hooks against explicit rank/feature routing and GEMMs."""
+def run_megaup_projections():
+    """Check dedicated projections against explicit rank/feature routing and GEMMs."""
     import weakref
     from unittest.mock import patch
     import pytest
@@ -1766,7 +1766,7 @@ def run_megaup_linear_hooks():
         runtime = mega_up.initialize_runtime(
             group, hidden=n if peer else k, max_rows=m, device=torch.device("cuda")
         )
-        hook = _CPProjection(runtime, peer, d, k // d if interleave else None)
+        projection = _CPProjection(runtime, peer, d, k // d if interleave else None)
         linear = TELinearMegaUp(k, n, bias=False, params_dtype=torch.bfloat16).cuda()
         torch.manual_seed(941)
         with torch.no_grad():
@@ -1807,7 +1807,7 @@ def run_megaup_linear_hooks():
                 "prepare_headshard_pull_gemm_thd",
                 wraps=mega_up.prepare_headshard_pull_gemm_thd,
             ) as pulls:
-                y = linear(x, _cp_projection=hook)
+                y = linear(x, _cp_projection=projection)
                 saved = weakref.ref(y.grad_fn.saved_tensors[0]) if not peer and need_dw else None
                 y.add_(0.125)
                 compare(y, expected_y + 0.125)
@@ -1828,11 +1828,13 @@ def run_megaup_linear_hooks():
 
             linear.weight.requires_grad_(True)
             cache = {}
-            cached_hook = _CPProjection(runtime, True, d, validate_group=False, peer_cache=cache)
+            cached_projection = _CPProjection(
+                runtime, True, d, validate_group=False, peer_cache=cache
+            )
 
             def cached_forward(rows=m):
                 source = all_x[rank, :rows].clone().requires_grad_()
-                result = linear(source, _cp_projection=cached_hook)
+                result = linear(source, _cp_projection=cached_projection)
                 expected = (all_x[:, :rows] @ linear.weight.detach().t())[
                     :, :, rank * (n // cp) : (rank + 1) * (n // cp)
                 ].reshape(cp * rows, n // cp)
@@ -1879,8 +1881,8 @@ def run_megaup_linear_hooks():
                 linear(all_x[rank], _cp_projection=checked)
                 assert bindings.call_count == 5
                 linear.weight = torch.nn.Parameter(linear.weight.detach().t().contiguous().t())
-                linear(all_x[rank], _cp_projection=cached_hook)
-                linear(all_x[rank], _cp_projection=cached_hook)
+                linear(all_x[rank], _cp_projection=cached_projection)
+                linear(all_x[rank], _cp_projection=cached_projection)
                 assert bindings.call_count == 7
 
             # Inference has no autograd tensor owner: eviction must protect an
@@ -1894,7 +1896,7 @@ def run_megaup_linear_hooks():
                 ].reshape(cp * m, n // cp)
                 first_stream.wait_stream(current)
                 with torch.cuda.stream(first_stream):
-                    old_output = linear(all_x[rank], _cp_projection=cached_hook)
+                    old_output = linear(all_x[rank], _cp_projection=cached_projection)
                 old_identity = id(cache["binding"][0])
                 torch.manual_seed(812)
                 linear.weight = torch.nn.Parameter(torch.randn_like(linear.weight) * 0.02)
@@ -1903,7 +1905,7 @@ def run_megaup_linear_hooks():
                 ].reshape(cp * m, n // cp)
                 second_stream.wait_stream(current)
                 with torch.cuda.stream(second_stream):
-                    new_output = linear(all_x[rank], _cp_projection=cached_hook)
+                    new_output = linear(all_x[rank], _cp_projection=cached_projection)
                 assert id(cache["binding"][0]) != old_identity
                 current.wait_stream(first_stream)
                 current.wait_stream(second_stream)
@@ -1913,26 +1915,26 @@ def run_megaup_linear_hooks():
         linear.weight.requires_grad_(True)
         x = x.detach().requires_grad_()
         with torch.autocast("cuda", dtype=torch.float16), pytest.raises(ValueError, match="BF16"):
-            linear(x, _cp_projection=hook)
+            linear(x, _cp_projection=projection)
         with pytest.raises((ValueError, torch._dynamo.exc.Unsupported)):
             torch.compile(
-                lambda z: linear(z, _cp_projection=hook), backend="eager", fullgraph=True
+                lambda z: linear(z, _cp_projection=projection), backend="eager", fullgraph=True
             )(x)
         # Packing must not hide an in-place update of the original Parameter.
-        y = linear(x, _cp_projection=hook)
+        y = linear(x, _cp_projection=projection)
         with torch.no_grad():
             linear.weight.add_(0.001)
         with pytest.raises(RuntimeError, match="modified by an inplace operation"):
             y.backward(torch.ones_like(y))
         if interleave:
-            y = linear(x, _cp_projection=hook)
+            y = linear(x, _cp_projection=projection)
             with torch.no_grad():
                 y.grad_fn.saved_tensors[1].add_(0.001)
             with pytest.raises(RuntimeError, match="modified by an inplace operation"):
                 y.backward(torch.ones_like(y))
     if rank == 0:
         print(
-            "MegaUP Linear hooks passed: routing, frozen gradients, retained graphs, ownership,"
+            "MegaUP projections passed: routing, frozen gradients, retained graphs, ownership,"
             " guards",
             flush=True,
         )
@@ -1951,7 +1953,7 @@ if __name__ == "__main__":
     elif sys.argv[1:2] == ["megaup-norm"]:
         run_mha_with_megaup(norm_only=True)
     elif sys.argv[1:2] == ["megaup-linear"]:
-        run_megaup_linear_hooks()
+        run_megaup_projections()
     else:
         kwargs = dict(arg.split("=") for arg in sys.argv[2:])
         main(**kwargs)

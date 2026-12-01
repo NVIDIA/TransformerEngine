@@ -99,7 +99,7 @@ def _linear_supported(linear):
 
 
 class _CPProjection:
-    """Per-call GEMM/exchange policy; tensors remain owned by Linear autograd."""
+    """Per-call GEMM/exchange policy for the dedicated projection autograd."""
 
     def __init__(
         self,
@@ -132,7 +132,7 @@ class _CPProjection:
             and not fp8_grad
         ):
             raise ValueError(
-                "CP projection hooks require eager BF16 TP1 plain Linear without auxiliary features"
+                "CP projections require eager BF16 TP1 plain weights without auxiliary features"
             )
         n, k = weight.shape
         p, d = self.runtime.up, self.head_dim
@@ -416,7 +416,7 @@ def prepare_megaup(
     max_seqlen_q=None,
     max_seqlen_kv=None,
 ):
-    """Prepare projection hooks and external CP exchanges, or choose rank-uniform fallback."""
+    """Prepare dedicated projections and external CP exchanges, or choose rank-uniform fallback."""
     trusted = os.getenv("NVTE_MHA_MEGAUP_TRUSTED", "0") == "1"
     contract = getattr(mha, "_megaup_validated_contract", None) if trusted else None
     group = mha.core_attention.cp_group

@@ -243,6 +243,8 @@ Attention Backend Selection
    materialized input. Local weight gradients use the TE GEMM with normalized
    input for QKV when the model requested normalization. The CP ranks must agree
    on gradient requirements. Set up a new trusted contract after changing them.
+   Native Linear and its autograd implementation are unchanged; projection
+   descriptors are accepted only by the dedicated MegaUP modules.
 
 Transformer Engine attention selects a backend in two stages. First, it filters the available
 backends by environment variables, GPU architecture, installed ``flash-attn`` and cuDNN versions,
