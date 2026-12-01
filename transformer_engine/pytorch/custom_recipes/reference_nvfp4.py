@@ -578,6 +578,37 @@ class NVFP4QuantizerRef(Quantizer):
         return result[:m, :scale_n]
 
     @staticmethod
+    def _round_to_fp16(x: torch.Tensor) -> torch.Tensor:
+        """Round FP64 values to FP16, ties to even, without an intermediate FP32 rounding."""
+        _, exponent = torch.frexp(x)
+        ulp_exponent = torch.clamp(exponent - 11, min=-24)
+        rounded = torch.ldexp(torch.round(torch.ldexp(x, -ulp_exponent)), ulp_exponent)
+        return rounded.to(torch.float16)
+
+    @staticmethod
+    def _ref_nvfp4_4over6_fp16_mae(
+        scaled_x: torch.Tensor, fp4_values: torch.Tensor, block_scale: torch.Tensor
+    ) -> torch.Tensor:
+        """Fast-math MAE of a candidate with the kernel's FP16x2 arithmetic.
+
+        scaled_x is the input multiplied by the candidate's encode scale, the value its E2M1
+        conversion rounds. The kernel rounds it to FP16, takes the FP16 difference from the E2M1
+        value, and accumulates its magnitude in FP16 with even and odd elements in separate
+        lanes. The lane sums are added in FP32 and multiplied by the E4M3 block scale. A zero
+        block scale ranks the candidate last.
+        """
+        round_fp16 = NVFP4QuantizerRef._round_to_fp16
+        y = round_fp16(scaled_x.to(torch.float64)).to(torch.float64)
+        diff = round_fp16(y - fp4_values.to(torch.float64)).to(torch.float64)
+        acc = torch.zeros_like(diff[..., 0:2])
+        for idx in range(0, diff.shape[-1], 2):
+            acc = round_fp16(acc + torch.abs(diff[..., idx : idx + 2])).to(torch.float64)
+        lane_sum = acc[..., 0].to(torch.float32) + acc[..., 1].to(torch.float32)
+        sf = block_scale.to(torch.float32).squeeze(-1)
+        err = torch.where(sf == 0, torch.full_like(lane_sum, float("inf")), lane_sum * sf)
+        return err.unsqueeze(-1)
+
+    @staticmethod
     def _ref_nvfp4_4over6_fp16_candidate(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
         """Decode E2M1 x E4M3 with the kernel's FP16 product semantics."""
         q_float = q.to(torch.float32)
@@ -652,7 +683,8 @@ class NVFP4QuantizerRef(Quantizer):
 
         This mirrors the CUDA path: map-to-4 uses a 1.5x expanded E4M3 block scale,
         MAE/MSE compute error in the original input domain by default, the
-        fast-math error path computes error in the E4M3-scaled FP16 product
+        fast-math error path computes MAE in FP16 on the input scaled by each
+        candidate's encode scale and MSE in the E4M3-scaled FP16 product
         domain, and ties choose map-to-6.
         """
         m, num_blocks, tile_len_x = x.shape
@@ -705,7 +737,14 @@ class NVFP4QuantizerRef(Quantizer):
         fp4_map4 = cast_from_fp4x2(qx_map4, torch.float32).view(m, num_blocks, tile_len_x)
         fp4_map6 = cast_from_fp4x2(qx_map6, torch.float32).view(m, num_blocks, tile_len_x)
         x_float = x.to(torch.float32)
-        if nvfp4_4over6_err_use_fast_math:
+        if nvfp4_4over6_err_use_fast_math and nvfp4_4over6_err_mode == "MAE":
+            err_map4 = NVFP4QuantizerRef._ref_nvfp4_4over6_fp16_mae(
+                x_float * encode_scale_map4, fp4_map4, decode_scale_map4
+            )
+            err_map6 = NVFP4QuantizerRef._ref_nvfp4_4over6_fp16_mae(
+                x_float * encode_scale_map6, fp4_map6, decode_scale_map6
+            )
+        elif nvfp4_4over6_err_use_fast_math:
             original_scaled = x_float * global_encode_scale
             candidate_map4 = NVFP4QuantizerRef._ref_nvfp4_4over6_fp16_candidate(
                 fp4_map4, decode_scale_map4
