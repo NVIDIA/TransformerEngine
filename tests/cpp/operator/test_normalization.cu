@@ -43,7 +43,13 @@ void performTest(const size_t N, const size_t H, const bool zero_centered_gamma,
                  << "in fused norm backward+add";
   }
 
-  if (getDeviceComputeCapability() < hopperComputeCapability && use_cudnn) {
+  int device = 0;
+  ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+  cudaDeviceProp prop{};
+  ASSERT_EQ(cudaGetDeviceProperties(&prop, device), cudaSuccess);
+  const int compute_capability = 10 * prop.major + prop.minor;
+
+  if (compute_capability < hopperComputeCapability && use_cudnn) {
     GTEST_SKIP() << "cuDNN normalizations not supported on pre-Hopper GPUs yet!";
   }
 
@@ -91,9 +97,6 @@ void performTest(const size_t N, const size_t H, const bool zero_centered_gamma,
   std::unique_ptr<InputType[]> ref_dx = std::make_unique<InputType[]>(N * H);
   std::unique_ptr<WeightType[]> ref_dgamma = std::make_unique<InputType[]>(H);
   std::unique_ptr<WeightType[]> ref_dbeta = std::make_unique<InputType[]>(H);
-
-  cudaDeviceProp prop;
-  cudaGetDeviceProperties(&prop, 0);
 
   if ((!use_cudnn || !zero_centered_gamma) && zero_centered_gamma_in_weight_dtype) {
     // Skip duplicate tests when zero_centered_gamma_in_weight_dtype is true and won't affect the implementation
