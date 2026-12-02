@@ -245,7 +245,8 @@ def parallel_cross_entropy(
     """Cross entropy loss with optional distributed reduction.
 
     Loss and derivative calculations use FP32 arithmetic for BF16 and FP32
-    inputs. The returned loss is FP32.
+    inputs. The returned loss is FP32. Input gradients use the input dtype unless
+    ``grad_quantizer`` is specified.
 
     By default, ``inp`` is preserved. With ``overwrite_input=True``, ``inp``
     must be contiguous and its storage is overwritten during backward. Callers
@@ -306,12 +307,12 @@ def parallel_cross_entropy(
         has GEMM-swizzled ones (a row-parallel layer with sequence parallelism).
 
     stable : bool, default = False
-        Avoid softmax collapse for integer targets by accumulating non-target
-        exponentials separately, using log1p for confident predictions, and
-        computing the target derivative without subtracting one. Supports label
-        smoothing and vocabulary sharding. Adds one FP32 statistic per row.
-        Gradients can still underflow in the input dtype. This does not implement
-        the teacher-logit distillation API from arXiv:2610.31642.
+        Preserve small losses and target gradients for highly confident predictions
+        by avoiding rounding the target probability to one (softmax collapse; see
+        `arXiv:2610.31642 <https://arxiv.org/abs/2610.31642>`_). Works with label
+        smoothing, vocabulary sharding, argmax output, and input-buffer reuse.
+        Saves one additional FP32 value per input row for backward. Gradients can
+        still underflow if they are too small to represent in the input dtype.
 
     Returns
     -------
