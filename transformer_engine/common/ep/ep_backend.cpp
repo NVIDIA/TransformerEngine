@@ -242,9 +242,13 @@ void EPBackend::validate_config(const NVTEEpGroupConfig& config) {
              "dispatch/combine fwd/bwd num_sms must be >= 0 (0 = inherit), got ",
              sm_cfg.dispatch_fwd_num_sms, ", ", sm_cfg.combine_fwd_num_sms, ", ",
              sm_cfg.dispatch_bwd_num_sms, ", ", sm_cfg.combine_bwd_num_sms);
-  NVTE_CHECK(sm_cfg.combine_push_last_chunk_sms >= 0 && sm_cfg.combine_reduce_last_chunk_sms >= 0,
+  const NVTEEpOverlapConfig& ov_cfg = config.overlap_config;
+  NVTE_CHECK(ov_cfg.combine_push_last_chunk_sms >= 0 && ov_cfg.combine_reduce_last_chunk_sms >= 0,
              "combine last-chunk SM counts must be >= 0 (0 = environment), got ",
-             sm_cfg.combine_push_last_chunk_sms, ", ", sm_cfg.combine_reduce_last_chunk_sms);
+             ov_cfg.combine_push_last_chunk_sms, ", ", ov_cfg.combine_reduce_last_chunk_sms);
+  NVTE_CHECK(ov_cfg.dispatch_chunk_tokens >= 0 && ov_cfg.combine_chunk_hidden >= 0,
+             "overlap chunk sizes must be >= 0 (0 = auto), got ", ov_cfg.dispatch_chunk_tokens,
+             ", ", ov_cfg.combine_chunk_hidden);
 
   const int sm = cuda::sm_arch();
   NVTE_CHECK(sm >= 90, "NCCL EP requires SM_90+ (Hopper or later), but current device is SM_", sm);
@@ -461,9 +465,9 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
     }
   };
   set_last_chunk_sms("NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS",
-                     group_config.sm_config.combine_push_last_chunk_sms);
+                     group_config.overlap_config.combine_push_last_chunk_sms);
   set_last_chunk_sms("NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS",
-                     group_config.sm_config.combine_reduce_last_chunk_sms);
+                     group_config.overlap_config.combine_reduce_last_chunk_sms);
 
   NVTE_CHECK_NCCL(nccl_ep::create_group(&ep_group_, ep_comm, &cfg));
 

@@ -769,6 +769,7 @@ void ep_initialize(uintptr_t comm_ptr, const std::string &group_name, int64_t nu
                    bool zero_copy, int64_t num_topk, bool drop_on_overflow,
                    int64_t dispatch_fwd_num_sms, int64_t combine_fwd_num_sms,
                    int64_t dispatch_bwd_num_sms, int64_t combine_bwd_num_sms,
+                   int64_t dispatch_chunk_tokens, int64_t combine_chunk_hidden,
                    int64_t combine_push_last_chunk_sms, int64_t combine_reduce_last_chunk_sms);
 
 void ep_finalize();

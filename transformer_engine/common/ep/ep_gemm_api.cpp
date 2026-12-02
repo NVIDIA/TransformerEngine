@@ -58,11 +58,18 @@ size_t whole_row_chunk(size_t n) {
   return transformer_engine::DIVUP_TO_MULTIPLE(n, std::min<size_t>(n, 1024));
 }
 
-// Columns per combine flag: one NCCL EP push tile, or the row when shorter. The last chunk of a
-// row that 1024 does not divide is the shorter remainder.
-size_t combine_chunk(size_t n) {
+// Hidden columns per combine flag. configured overrides the default of one NCCL EP push tile
+// (1024 bfloat16 elements, or the row when shorter); the last chunk of a row the width does not
+// divide is the shorter remainder.
+size_t combine_chunk(size_t n, int configured) {
   NVTE_CHECK(n % kTileN == 0, "output columns (", n, ") must be a multiple of ", kTileN);
-  return n % 1024 == 0 ? 1024 : whole_row_chunk(n);
+  if (configured <= 0) return std::min<size_t>(n, 1024);
+  const size_t chunk = static_cast<size_t>(configured);
+  NVTE_CHECK(chunk >= kTileN && chunk % kTileN == 0, "combine_chunk_hidden (", chunk,
+             ") must be a multiple of ", kTileN, " and at least ", kTileN);
+  NVTE_CHECK(chunk <= n, "combine_chunk_hidden (", chunk,
+             ") must not exceed the hidden dimension (", n, ")");
+  return chunk;
 }
 
 // Group and layer state checked by every entry point.
@@ -74,11 +81,11 @@ struct EpGemmContext {
   int all_clusters;  // clusters of every SM
   // max_recv_tokens_per_rank == 0: the caller sized the recv buffers with nvte_ep_prepare.
   bool eager;
+  // Rows the dispatch writes per readiness flag and the GEMM waits on, resolved in make_context.
+  size_t dispatch_signal_unit;
 
   size_t alignment() const { return layer_cfg.dispatch_output_per_expert_alignment; }
-  // Rows per dispatch readiness flag: the alignment. A GEMM M tile (kRowsPerTile rows) is a whole
-  // multiple of every allowed alignment, so each tile spans a whole number of readiness slots.
-  size_t signal_unit_tokens() const { return alignment(); }
+  size_t signal_unit_tokens() const { return dispatch_signal_unit; }
 };
 
 // comm_sms: the group's SM count of the NCCL EP call that the entry point overlaps; the GEMM runs
@@ -111,12 +118,20 @@ EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg, int NVTEEpSmConfi
   NVTE_CHECK(max_clusters == sm_count / static_cast<int>(kClusterSize), "the device runs ",
              max_clusters, " clusters of ", kClusterSize, " SMs at once, not ", sm_count, " / ",
              kClusterSize);
+  // The dispatch writes one flag per alignment rows and the GEMM waits on it. dispatch_chunk_tokens
+  // is a placeholder: the kernel honors only the alignment until it supports coarser granularity.
+  const int dispatch_chunk = group.overlap_config.dispatch_chunk_tokens;
+  NVTE_CHECK(dispatch_chunk == 0 || static_cast<size_t>(dispatch_chunk) == alignment,
+             "dispatch_chunk_tokens (", dispatch_chunk,
+             ") is not supported yet: set it to the alignment (", alignment,
+             ") or leave it 0 until the dispatch kernel supports coarser granularity");
   EpGemmContext ctx{backend,
                     group,
                     cfg,
                     (sm_count - comm_sms_count) / static_cast<int>(kClusterSize),
                     sm_count / static_cast<int>(kClusterSize),
-                    group.max_recv_tokens_per_rank == 0};
+                    group.max_recv_tokens_per_rank == 0,
+                    alignment};
   return ctx;
 }
 
@@ -147,7 +162,7 @@ ep::EpCombineGemmConfig combine_fwd_config(const EpGemmContext& ctx, size_t rows
                                  n,
                                  num_experts,
                                  ctx.num_clusters,
-                                 combine_chunk(n),
+                                 combine_chunk(n, ctx.group.overlap_config.combine_chunk_hidden),
                                  true,
                                  false,
                                  scaling_mode,
@@ -546,7 +561,8 @@ size_t nvte_ep_overlap_prepare(size_t hidden_dim, size_t ffn_dim, size_t num_loc
   {
     const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::combine_bwd_num_sms);
     const bool plain = wg && ctx.num_clusters > 0;
-    const size_t n_chunk = plain ? 0 : combine_chunk(hidden_dim);
+    const size_t n_chunk =
+        plain ? 0 : combine_chunk(hidden_dim, ctx.group.overlap_config.combine_chunk_hidden);
     const size_t wgrad = wg ? wgrad_workspace_bytes(ctx, rows, 2 * ffn_dim, hidden_dim, ne, mx) : 0;
     consider(ep::EpCombineGemmConfig{rows, 2 * ffn_dim, hidden_dim, ne,
                                      wg ? ctx.all_clusters : ctx.num_clusters, n_chunk, !plain,
@@ -976,7 +992,8 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   // waits for the GEMM to complete: the GEMM publishes nothing and runs in the stock tile order,
   // and the one flag of the whole row is reset to 0, published.
   const bool plain = wgrad && ctx.num_clusters > 0;
-  const size_t n_chunk = plain ? 0 : combine_chunk(hidden);
+  const size_t n_chunk =
+      plain ? 0 : combine_chunk(hidden, ctx.group.overlap_config.combine_chunk_hidden);
   const size_t chunk = plain ? whole_row_chunk(hidden) : n_chunk;
 
   // With the weight gradient the GEMM runs alone on every SM, and the weight gradient beside the

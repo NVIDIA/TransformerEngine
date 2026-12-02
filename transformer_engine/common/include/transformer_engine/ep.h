@@ -53,15 +53,23 @@ typedef struct {
   /*! Backward combine, which carries the dispatch's gradient: nvte_ep_dispatch_bwd(_v2),
    *  nvte_ep_dispatch_gemm_bwd. */
   int combine_bwd_num_sms;
-  /*! Signaled combine only (nvte_ep_combine_gemm_fwd): SMs that push the last chunk, beside the
-   *  reduce of the other chunks; the combine splits only when this is set. 0 leaves
+} NVTEEpSmConfig;
+
+/*! \brief Tuning for the signaled overlap ops (ep_gemm.h); the plain EP ops ignore it. 0 (default)
+ *  takes the backend default. Trailing member of NVTEEpGroupConfig; append new fields only. */
+typedef struct {
+  /*! Recv rows per dispatch flag. 0 takes the alignment; must equal the alignment for now. */
+  int dispatch_chunk_tokens;
+  /*! Hidden columns per combine flag. 0 takes one push tile (<= 1024); else a multiple of 256
+   *  within the hidden dimension. */
+  int combine_chunk_hidden;
+  /*! SMs that push the combine's last chunk; the combine splits only when set. 0 leaves
    *  NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS to the environment. Same on every rank. */
   int combine_push_last_chunk_sms;
-  /*! Signaled combine only: SMs that reduce the last chunk; 0 leaves
-   *  NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS to the environment, unset the SMs of the other
-   *  chunks' reduce. */
+  /*! SMs that reduce the combine's last chunk. 0 leaves NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS
+   *  to the environment. */
   int combine_reduce_last_chunk_sms;
-} NVTEEpSmConfig;
+} NVTEEpOverlapConfig;
 
 /*! \brief Group-level EP configuration (fixed for the EP group lifetime). */
 typedef struct {
@@ -98,6 +106,8 @@ typedef struct {
   int drop_on_overflow;
   /*! Per-kernel SM budgets. All-zero (default) inherits num_comm_sms. */
   NVTEEpSmConfig sm_config;
+  /*! Signaled overlap-op tuning. All-zero (default) takes the backend defaults. */
+  NVTEEpOverlapConfig overlap_config;
 } NVTEEpGroupConfig;
 
 /*! \brief Per-layer configuration consumed by nvte_ep_handle_mem_size,

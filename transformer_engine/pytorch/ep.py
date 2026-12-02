@@ -36,6 +36,7 @@ __all__ = [
     "EpConfig",
     "EpBuffer",
     "EpSmConfig",
+    "EpOverlapConfig",
     "ep_bootstrap",
     "get_ep_drop_on_overflow",
     "get_ep_group",
@@ -156,19 +157,31 @@ class EpSmConfig:
 
     0 inherits: a forward budget takes ``max_num_sms`` of ``ep_bootstrap``, a backward budget the
     forward one.
-
-    ``combine_push_last_chunk_sms`` and ``combine_reduce_last_chunk_sms`` apply only to the
-    signaled combine of the ``te.ops`` MoE overlap; other EP ops ignore them. The push takes 64 SMs
-    by default, which saturate NVLink; 0 leaves it to ``NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS``
-    (unset: the combine does not split). A 0 reduce leaves it to
-    ``NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS`` (unset: the SMs of the other chunks' reduce). Use
-    the same values on every rank.
     """
 
     dispatch_fwd_num_sms: int = 0
     combine_fwd_num_sms: int = 0
     dispatch_bwd_num_sms: int = 0
     combine_bwd_num_sms: int = 0
+
+
+@dataclass
+class EpOverlapConfig:
+    """Tuning for the signaled ``te.ops`` MoE overlap ops; the plain EP ops ignore it. Use the same
+    values on every rank.
+
+    - ``dispatch_chunk_tokens``: recv rows per dispatch flag. 0 takes the EP alignment; only the
+      alignment is allowed for now.
+    - ``combine_chunk_hidden``: hidden columns per combine flag. 0 takes one push tile (<= 1024),
+      else a multiple of 256 within the hidden dimension.
+    - ``combine_push_last_chunk_sms``: SMs that push the combine's last chunk; the combine splits
+      only when set (64 by default). 0 leaves ``NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS``.
+    - ``combine_reduce_last_chunk_sms``: SMs that reduce the combine's last chunk. 0 leaves
+      ``NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS``.
+    """
+
+    dispatch_chunk_tokens: int = 0
+    combine_chunk_hidden: int = 0
     combine_push_last_chunk_sms: int = 64
     combine_reduce_last_chunk_sms: int = 0
 
@@ -185,6 +198,7 @@ def ep_bootstrap(
     drop_on_overflow: bool = False,
     max_token_dtype: torch.dtype = torch.bfloat16,
     sm_config: Optional[EpSmConfig] = None,
+    overlap_config: Optional[EpOverlapConfig] = None,
 ) -> None:
     """Initialize EP by borrowing ep_group's NCCL comm. Call once per process.
 
@@ -211,16 +225,21 @@ def ep_bootstrap(
     (``NVTE_ENABLE_CUTEDSL_BACKEND=1``, ``NVTE_MOE_OVERLAP=1``) and ``zero_copy`` is off.
 
     ``sm_config`` (an ``EpSmConfig``) sets the SMs of the NCCL EP kernels of the dispatch and
-    combine of the layer forward and backward, overlapped or not, and of the last chunk of the
-    signaled combine. ``FusedMoE`` runs the GEMMs on the remaining SMs. A backward budget other
-    than the forward one needs NCCL EP with backward SM budgets. ``NCCL_EP_COMM_SMS`` and NCCL
-    EP's per-call SM variables override these counts, and ``FusedMoE`` rejects them.
+    combine of the layer forward and backward, overlapped or not. ``FusedMoE`` runs the GEMMs on
+    the remaining SMs. A backward budget other than the forward one needs NCCL EP with backward SM
+    budgets. ``NCCL_EP_COMM_SMS`` and NCCL EP's per-call SM variables override these counts, and
+    ``FusedMoE`` rejects them.
+
+    ``overlap_config`` (an ``EpOverlapConfig``) tunes the signaled ``te.ops`` MoE overlap ops: the
+    last-chunk push and reduce SMs and the dispatch and combine signaling chunk sizes. The plain EP
+    ops ignore it.
     """
     global _BOOTSTRAPPED, _ATEXIT_REGISTERED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS
     eager = recv_capacity_per_rank is None
     if max_num_sms == 0 and _moe_overlap_available() and not zero_copy:
         max_num_sms = _OVERLAP_COMM_SMS
     sm_config = sm_config or EpSmConfig()
+    overlap_config = overlap_config or EpOverlapConfig()
     if _BOOTSTRAPPED:
         raise RuntimeError("ep_bootstrap was already called in this process")
     if ep_group.size() < 2:
@@ -266,8 +285,10 @@ def ep_bootstrap(
         int(sm_config.combine_fwd_num_sms),
         int(sm_config.dispatch_bwd_num_sms),
         int(sm_config.combine_bwd_num_sms),
-        int(sm_config.combine_push_last_chunk_sms),
-        int(sm_config.combine_reduce_last_chunk_sms),
+        int(overlap_config.dispatch_chunk_tokens),
+        int(overlap_config.combine_chunk_hidden),
+        int(overlap_config.combine_push_last_chunk_sms),
+        int(overlap_config.combine_reduce_last_chunk_sms),
     )
     _BOOTSTRAPPED = True
     _EP_GROUP = ep_group

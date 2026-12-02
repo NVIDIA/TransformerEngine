@@ -2056,11 +2056,9 @@ class TestMoeEpSequential(_EpTestCase):
             ffn = ops[3].in_features
             recv_bytes = 0 if 1 in frozen else HIDDEN_DIM + HIDDEN_DIM // 32
             self.assertEqual(saved, rows * (recv_bytes + 2 * ffn * 2 + 4), "saved bytes")
-            # A frozen weight's gradient operand is not written (the columnwise grad_gemm_out only
-            # where the cuDNN FE dGLU can leave it out).
-            fc1_columnwise = 1 not in frozen or not moe_overlap._dglu_skips_column_outputs()
+            # A frozen weight's gradient operand is not written.
             self.assertEqual(
-                out[8], (fc1_columnwise, 3 not in frozen), "columnwise grad_gemm_out and act_out"
+                out[8], (1 not in frozen, 3 not in frozen), "columnwise grad_gemm_out and act_out"
             )
         # Where the unfused ops compute the SwiGLU output in their own kernel, single elements may
         # round to another value, so those results are compared in norm. The unfused MXFP8 ops also
