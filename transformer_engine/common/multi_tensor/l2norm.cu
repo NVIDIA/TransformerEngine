@@ -70,6 +70,14 @@ reduce_block_into_lanes(T *x, T val, int lanes = 1,
   return final;
 }
 
+__device__ __forceinline__ float max_abs_propagate_nan(float a, float b) {
+  float abs_a = fabsf(a);
+  float abs_b = fabsf(b);
+  if (isnan(abs_a)) return abs_a;
+  if (isnan(abs_b)) return abs_b;
+  return fmaxf(abs_a, abs_b);
+}
+
 template <typename T>
 __device__ __forceinline__ T
 reduce_block_into_lanes_max_op(T *x, T val, int lanes = 1,
@@ -84,7 +92,7 @@ reduce_block_into_lanes_max_op(T *x, T val, int lanes = 1,
 
 #pragma unroll
   for (int i = (blockSize >> 1); i >= 64; i >>= 1) {
-    if (tid < i) x[tid] = fmaxf(fabsf(x[tid]), fabsf(x[tid + i]));
+    if (tid < i) x[tid] = max_abs_propagate_nan(x[tid], x[tid + i]);
     __syncthreads();
   }
 
@@ -92,21 +100,23 @@ reduce_block_into_lanes_max_op(T *x, T val, int lanes = 1,
 
   if (tid < 32) {
     if (blockSize >= 64)
-      final = fmaxf(fabsf(x[tid]), fabsf(x[tid + 32]));
+      final = max_abs_propagate_nan(x[tid], x[tid + 32]);
     else
-      final = val;
+      final = fabsf(val);
       // __SYNCWARP();
 
 #pragma unroll
     for (int i = 16; i >= lanes; i >>= 1)
-      final = fmaxf(fabsf(final), fabsf(__shfl_down_sync(0xffffffff, final, i)));
+      final = max_abs_propagate_nan(final, __shfl_down_sync(0xffffffff, final, i));
   }
 
   if (share_result) {
     if (tid < lanes) x[tid] = final;  // EpilogueOp
     // Make sure the smem result is visible to all warps.
-    __syncthreads();
   }
+  __syncthreads();
+  // Avoid potential write before read race when reduce_block_into_lanes_max_op is called back to
+  // back
 
   return final;
 }
@@ -288,7 +298,7 @@ struct MaxNormFunctor {
 #pragma unroll
         for (int ii = 0; ii < ILP; ii++) {
           float next = static_cast<float>(r_x[ii]);
-          vals[ii] = fmaxf(fabsf(vals[ii]), fabsf(next));
+          vals[ii] = max_abs_propagate_nan(vals[ii], next);
         }
       }
     } else {
@@ -298,21 +308,21 @@ struct MaxNormFunctor {
           int i = i_start + threadIdx.x + ii * blockDim.x;
           if (i < n && i < chunk_size) {
             float next = static_cast<float>(x[i]);
-            vals[ii] = fmaxf(fabsf(vals[ii]), fabsf(next));
+            vals[ii] = max_abs_propagate_nan(vals[ii], next);
           }
         }
       }
     }
 
     float val = 0.f;
-    for (int i = 0; i < ILP; i++) val = fmaxf(fabsf(val), fabsf(vals[i]));
+    for (int i = 0; i < ILP; i++) val = max_abs_propagate_nan(val, vals[i]);
 
     float final = reduce_block_into_lanes_max_op(s_vals, val);
 
     if (threadIdx.x == 0) {
       if (!isfinite(final))
         *noop_gmem = 1;  // Blindly fire off a write.  These will race but that's ok.
-      output[blockIdx.x] = fmaxf(fabsf(output[blockIdx.x]), fabsf(final));
+      output[blockIdx.x] = max_abs_propagate_nan(output[blockIdx.x], final);
       if (per_tensor)
         output_per_tensor[(tl.start_tensor_this_launch + tensor_loc) * max_chunks_per_tensor +
                           chunk_idx] = final;
@@ -370,7 +380,7 @@ __global__ void cleanup_v2(float *output, float *output_per_tensor, float *ret,
     if (norm_type == 0) {
       float val = 0;
       for (int i = threadIdx.x; i < max_chunks_per_tensor; i += blockDim.x)
-        val = fmaxf(fabsf(val), fabsf(output_this_tensor[i]));
+        val = max_abs_propagate_nan(val, output_this_tensor[i]);
 
       float final = reduce_block_into_lanes_max_op(vals, val);
 
