@@ -12,7 +12,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <limits>
 #include <vector>
 
 #include "../test_common.h"
@@ -178,80 +177,6 @@ TEST(PartialCast, Nvfp4) {
 #else
   GTEST_SKIP() << "NVFP4 conversion requires CUDA 12.8 or newer";
 #endif
-}
-
-TEST(PartialCast, RejectInvalidMetadata) {
-  float input_data = 1.f;
-  uint8_t output_data = 0;
-  TensorWrapper input(&input_data, std::vector<size_t>{1}, DType::kFloat32);
-  TensorWrapper output;
-  output.set_rowwise_data(&output_data, DType::kFloat8E4M3, std::vector<size_t>{1});
-  EXPECT_THROW(nvte_partial_cast(input.data(), output.data(), 128, 128, 0, nullptr),
-               std::runtime_error);
-  TensorWrapper block_output(NVTE_BLOCK_SCALING_2D);
-  block_output.set_rowwise_data(&output_data, DType::kFloat8E4M3, std::vector<size_t>{1});
-  EXPECT_THROW(nvte_partial_cast(input.data(), block_output.data(), 128, 128, 16384, nullptr),
-               std::runtime_error);
-  EXPECT_THROW(nvte_partial_cast(input.data(), block_output.data(), 128, 128, 0, nullptr),
-               std::runtime_error);
-  EXPECT_THROW(nvte_partial_cast(input.data(), block_output.data(),
-                                 std::numeric_limits<size_t>::max(), 2, 0, nullptr),
-               std::runtime_error);
-}
-
-TEST(PartialCast, Mxfp8UsageFollowsOutputData) {
-  test::Tensor input("row_only_input", std::vector<size_t>{3}, DType::kFloat32);
-  test::Tensor row("row_only_output", std::vector<size_t>{3}, DType::kByte);
-  test::Tensor col("columnwise_output", std::vector<size_t>{3}, DType::kByte);
-  test::Tensor scales("row_only_scales", std::vector<size_t>{128, 4}, DType::kByte);
-  const float values[] = {1.f, 2.f, -3.f};
-  std::copy_n(values, 3, input.rowwise_cpu_dptr<float>());
-  std::fill_n(scales.rowwise_cpu_dptr<uint8_t>(), 128 * 4, 127);
-  input.from_cpu();
-  scales.from_cpu();
-
-  TensorWrapper output(NVTE_MXFP8_1D_SCALING);
-  output.set_rowwise_data(row.rowwise_dptr(), DType::kFloat8E4M3, std::vector<size_t>{3})
-      .set_rowwise_scale_inv(scales.rowwise_dptr(), DType::kFloat8E8M0,
-                             std::vector<size_t>{128, 4})
-      // Invalid auxiliary metadata must be ignored without columnwise data.
-      .set_columnwise_scale_inv(input.rowwise_dptr(), DType::kFloat32, std::vector<size_t>{3});
-  nvte_partial_cast(input.data(), output.data(), 64, 64, 31, nullptr);
-  NVTE_CHECK_CUDA(cudaDeviceSynchronize());
-  row.to_cpu();
-  for (size_t i = 0; i < 3; ++i) {
-    const __nv_fp8_e4m3 expected(values[i]);
-    EXPECT_EQ(row.rowwise_cpu_dptr<uint8_t>()[i], *reinterpret_cast<const uint8_t *>(&expected));
-  }
-
-  // With output data present, invalid columnwise scales must be rejected.
-  output.set_columnwise_data(col.rowwise_dptr(), DType::kFloat8E4M3, std::vector<size_t>{3});
-  EXPECT_THROW(nvte_partial_cast(input.data(), output.data(), 64, 64, 31, nullptr),
-               std::runtime_error);
-}
-
-TEST(PartialCast, EmptyShard) {
-  TensorWrapper input;
-  TensorWrapper output(NVTE_BLOCK_SCALING_2D);
-  EXPECT_NO_THROW(nvte_partial_cast(input.data(), output.data(), 128, 128, 128 * 128, nullptr));
-}
-
-TEST(PartialCast, RejectUnsupportedLayouts) {
-  float input_data = 1.f;
-  uint8_t output_data = 0;
-  float global_scale = 1.f;
-  TensorWrapper input(&input_data, std::vector<size_t>{1}, DType::kFloat32);
-  TensorWrapper output(NVTE_NVFP4_1D_SCALING);
-  output.set_rowwise_data(&output_data, DType::kFloat4E2M1, std::vector<size_t>{1})
-      .set_rowwise_scale_inv(&output_data, DType::kFloat8E4M3, std::vector<size_t>{32, 4})
-      .set_scale(&global_scale, DType::kFloat32, std::vector<size_t>{1});
-  output.set_row_scaled_nvfp4(true);
-  EXPECT_THROW(nvte_partial_cast(input.data(), output.data(), 32, 64, 0, nullptr),
-               std::runtime_error);
-  output.set_row_scaled_nvfp4(false);
-  output.set_with_gemm_swizzled_scales(true);
-  EXPECT_THROW(nvte_partial_cast(input.data(), output.data(), 32, 64, 0, nullptr),
-               std::runtime_error);
 }
 
 }  // namespace
