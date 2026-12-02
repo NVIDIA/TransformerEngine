@@ -13,7 +13,6 @@
 
 #include <cuda_runtime_api.h>
 #include <stddef.h>
-#include <transformer_engine/transformer_engine.h>
 
 #ifdef __cplusplus
 extern "C" {

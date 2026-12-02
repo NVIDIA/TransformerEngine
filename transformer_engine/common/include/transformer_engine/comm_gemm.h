@@ -27,15 +27,16 @@
 #ifndef TRANSFORMER_ENGINE_COMMON_COMM_GEMM_H_
 #define TRANSFORMER_ENGINE_COMMON_COMM_GEMM_H_
 
+#include <cuda_runtime_api.h>
 #include <nccl.h>
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "transformer_engine.h"
 
 #ifdef __cplusplus
 extern "C" {
-#else
-#include <stdbool.h>
 #endif
 
 typedef struct NVTECommGemmCtx NVTECommGemmCtx;

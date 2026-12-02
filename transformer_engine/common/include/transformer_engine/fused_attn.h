@@ -11,7 +11,11 @@
 #ifndef TRANSFORMER_ENGINE_FUSED_ATTN_H_
 #define TRANSFORMER_ENGINE_FUSED_ATTN_H_
 
-#include "stdint.h"
+#include <cuda_runtime_api.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
 #include "transformer_engine.h"
 
 #ifdef __cplusplus

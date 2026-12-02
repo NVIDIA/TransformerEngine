@@ -11,8 +11,6 @@
 #ifndef TRANSFORMER_ENGINE_CUDNN_H_
 #define TRANSFORMER_ENGINE_CUDNN_H_
 
-#include "transformer_engine.h"
-
 #ifdef __cplusplus
 extern "C" {
 #endif

@@ -11,15 +11,16 @@
 #error "comm_gemm_overlap.h is a C++ header"
 #endif
 
-#include <cuda.h>
-#include <cuda_fp8.h>
+#include <cuda_runtime_api.h>
 #include <nccl.h>
 #include <transformer_engine/comm_gemm.h>
 #include <transformer_engine/transformer_engine.h>
 
-#include <functional>
+#include <cstddef>
+#include <vector>
 
 #include "common/comm_gemm_overlap/userbuffers/userbuffers.h"
+#include "common/util/logging.h"
 
 #define NVTE_COMM_OVERLAP_MAX_STREAMS 3
 

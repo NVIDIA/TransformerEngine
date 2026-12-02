@@ -7,6 +7,9 @@
 #ifndef TRANSFORMER_ENGINE_FUSED_ROUTER_H_
 #define TRANSFORMER_ENGINE_FUSED_ROUTER_H_
 
+#include <cuda_runtime_api.h>
+#include <stdbool.h>
+
 #include "transformer_engine.h"
 
 #ifdef __cplusplus

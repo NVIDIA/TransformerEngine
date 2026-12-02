@@ -11,6 +11,10 @@
 #ifndef TRANSFORMER_ENGINE_MULTI_TENSOR_H_
 #define TRANSFORMER_ENGINE_MULTI_TENSOR_H_
 
+#include <cuda_runtime_api.h>
+#include <stdbool.h>
+#include <stddef.h>
+
 #include "transformer_engine.h"
 
 #ifdef __cplusplus
