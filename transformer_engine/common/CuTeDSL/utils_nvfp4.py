@@ -2,20 +2,21 @@
 #
 # See LICENSE for license information.
 
-"""NVFP4 scaling math and E2M1 conversion helpers for the CuTeDSL kernels."""
+"""NVFP4 scaling math, E2M1 conversion and register-kernel layout helpers for the CuTeDSL
+kernels."""
+
+from typing import Optional
 
 import cutlass
 from cutlass import cute
-from cutlass import BFloat16, Boolean, Float32, Float8E4M3FN, Int64, Uint32
-from cutlass._mlir.dialects import arith as mlir_arith
-from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass import BFloat16, Float32, Float8E4M3FN, Int64, Uint32
 
 from transformer_engine.common.CuTeDSL.utils import (
     BFLOAT16_MAX,
     FLOAT32_MAX,
     abs_max_tree_bf16x2,
     rcp_rn_f32,
+    select_f32,
     swap_halves_b32,
 )
 from transformer_engine.common.CuTeDSL.utils_fp8 import (
@@ -26,20 +27,6 @@ from transformer_engine.common.CuTeDSL.utils_fp8 import (
 
 # Largest finite E2M1 value.
 FP4E2M1_MAX_NORM = 6.0
-
-
-@dsl_user_op
-def select_f32(cond: Boolean, if_true: Float32, if_false: Float32, *, loc=None, ip=None) -> Float32:
-    """`cond ? if_true : if_false` as one select, never a branch."""
-    return Float32(
-        mlir_arith.select(
-            cond.ir_value(loc=loc, ip=ip),
-            if_true.ir_value(loc=loc, ip=ip),
-            if_false.ir_value(loc=loc, ip=ip),
-            loc=loc,
-            ip=ip,
-        )
-    )
 
 
 @cute.jit
@@ -83,7 +70,7 @@ def compute_block_encode_sf(
     raise ValueError("Unsupported scaling-factor type. Only FP32 and BF16 are supported.")
 
 
-@dsl_user_op
+@cute.jit
 def cvt_f32x8_to_fp4x8(
     v0: Float32,
     v1: Float32,
@@ -93,9 +80,6 @@ def cvt_f32x8_to_fp4x8(
     v5: Float32,
     v6: Float32,
     v7: Float32,
-    *,
-    loc=None,
-    ip=None,
 ) -> Uint32:
     """Convert eight f32 values to eight E2M1 values packed into four bytes, v0 in the lowest.
 
@@ -106,39 +90,21 @@ def cvt_f32x8_to_fp4x8(
     instruction that one fuses is a plain `mul.f32x2`; the bf16 coefficient fuses an fma instead
     and is not interchangeable that way, hence mul_cvt_bf16x8_to_fp4x8 below.
     """
-    asm = (
+    return cute.arch.inline_ptx(
         "{\n"
         ".reg.b8 f0; .reg.b8 f1; .reg.b8 f2; .reg.b8 f3;\n\t"
-        "cvt.rn.satfinite.e2m1x2.f32 f0, $2, $1;\n\t"
-        "cvt.rn.satfinite.e2m1x2.f32 f1, $4, $3;\n\t"
-        "cvt.rn.satfinite.e2m1x2.f32 f2, $6, $5;\n\t"
-        "cvt.rn.satfinite.e2m1x2.f32 f3, $8, $7;\n\t"
-        "mov.b32 $0, {f0, f1, f2, f3};\n\t"
-        "}"
-    )
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [
-                v0.ir_value(loc=loc, ip=ip),
-                v1.ir_value(loc=loc, ip=ip),
-                v2.ir_value(loc=loc, ip=ip),
-                v3.ir_value(loc=loc, ip=ip),
-                v4.ir_value(loc=loc, ip=ip),
-                v5.ir_value(loc=loc, ip=ip),
-                v6.ir_value(loc=loc, ip=ip),
-                v7.ir_value(loc=loc, ip=ip),
-            ],
-            asm,
-            "=r,f,f,f,f,f,f,f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
+        "cvt.rn.satfinite.e2m1x2.f32 f0, {$r1}, {$r0};\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 f1, {$r3}, {$r2};\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 f2, {$r5}, {$r4};\n\t"
+        "cvt.rn.satfinite.e2m1x2.f32 f3, {$r7}, {$r6};\n\t"
+        "mov.b32 {$w0}, {f0, f1, f2, f3};\n\t"
+        "}",
+        write_only_types=[Uint32],
+        read_only_args=[v0, v1, v2, v3, v4, v5, v6, v7],
     )
 
 
-@dsl_user_op
+@cute.jit
 def cvt_f32x8_to_fp4x8_sr(
     v0: Float32,
     v1: Float32,
@@ -150,9 +116,6 @@ def cvt_f32x8_to_fp4x8_sr(
     v7: Float32,
     rbits03: Uint32,
     rbits47: Uint32,
-    *,
-    loc=None,
-    ip=None,
 ) -> Uint32:
     """Stochastic-rounding variant of cvt_f32x8_to_fp4x8: the same packing, but through
     `cvt.rs.satfinite.e2m1x4.f32`, which rounds each conversion with random bits. One b16 result
@@ -161,48 +124,25 @@ def cvt_f32x8_to_fp4x8_sr(
     mul_cvt_bf16_to_fp4_8x_stochastic_rounding<float> in ptx.cuh (whose multiplies are plain
     `mul.f32`, which is what the caller's scaling multiply lowers to).
     """
-    asm = (
+    return cute.arch.inline_ptx(
         "{\n"
         ".reg.b16 b03, b47;\n\t"
-        "cvt.rs.satfinite.e2m1x4.f32 b03, {$4, $3, $2, $1}, $9;\n\t"
-        "cvt.rs.satfinite.e2m1x4.f32 b47, {$8, $7, $6, $5}, $10;\n\t"
-        "mov.b32 $0, {b03, b47};\n\t"
-        "}"
-    )
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [
-                v0.ir_value(loc=loc, ip=ip),
-                v1.ir_value(loc=loc, ip=ip),
-                v2.ir_value(loc=loc, ip=ip),
-                v3.ir_value(loc=loc, ip=ip),
-                v4.ir_value(loc=loc, ip=ip),
-                v5.ir_value(loc=loc, ip=ip),
-                v6.ir_value(loc=loc, ip=ip),
-                v7.ir_value(loc=loc, ip=ip),
-                rbits03.ir_value(loc=loc, ip=ip),
-                rbits47.ir_value(loc=loc, ip=ip),
-            ],
-            asm,
-            "=r,f,f,f,f,f,f,f,f,r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
+        "cvt.rs.satfinite.e2m1x4.f32 b03, {{$r3}, {$r2}, {$r1}, {$r0}}, {$r8};\n\t"
+        "cvt.rs.satfinite.e2m1x4.f32 b47, {{$r7}, {$r6}, {$r5}, {$r4}}, {$r9};\n\t"
+        "mov.b32 {$w0}, {b03, b47};\n\t"
+        "}",
+        write_only_types=[Uint32],
+        read_only_args=[v0, v1, v2, v3, v4, v5, v6, v7, rbits03, rbits47],
     )
 
 
-@dsl_user_op
+@cute.jit
 def mul_cvt_bf16x8_to_fp4x8(
     v01: Uint32,
     v23: Uint32,
     v45: Uint32,
     v67: Uint32,
     coeff: Float32,
-    *,
-    loc=None,
-    ip=None,
 ) -> Uint32:
     """Scale eight bf16 values by a bf16 coefficient and pack them into eight E2M1 values.
 
@@ -217,17 +157,17 @@ def mul_cvt_bf16x8_to_fp4x8(
     The coefficient arrives widened to f32 and is rounded back to bf16 here, which is exact, and
     keeps the operands to the f32 and u32 registers the other PTX wrappers here use.
     """
-    asm = (
+    return cute.arch.inline_ptx(
         "{\n"
         ".reg.f32 zero;\n\t"
         "mov.b32 zero, 0;\n\t"
         ".reg.b16 c;\n\t"
-        "cvt.rn.bf16.f32 c, $5;\n\t"
+        "cvt.rn.bf16.f32 c, {$r4};\n\t"
         ".reg.b16 h0, h1, h2, h3, h4, h5, h6, h7;\n\t"
-        "mov.b32 {h0, h1}, $1;\n\t"
-        "mov.b32 {h2, h3}, $2;\n\t"
-        "mov.b32 {h4, h5}, $3;\n\t"
-        "mov.b32 {h6, h7}, $4;\n\t"
+        "mov.b32 {h0, h1}, {$r0};\n\t"
+        "mov.b32 {h2, h3}, {$r1};\n\t"
+        "mov.b32 {h4, h5}, {$r2};\n\t"
+        "mov.b32 {h6, h7}, {$r3};\n\t"
         ".reg.f32 v0, v1, v2, v3, v4, v5, v6, v7;\n\t"
         "fma.rn.f32.bf16 v0, h0, c, zero;\n\t"
         "fma.rn.f32.bf16 v1, h1, c, zero;\n\t"
@@ -242,29 +182,14 @@ def mul_cvt_bf16x8_to_fp4x8(
         "cvt.rn.satfinite.e2m1x2.f32 f1, v3, v2;\n\t"
         "cvt.rn.satfinite.e2m1x2.f32 f2, v5, v4;\n\t"
         "cvt.rn.satfinite.e2m1x2.f32 f3, v7, v6;\n\t"
-        "mov.b32 $0, {f0, f1, f2, f3};\n\t"
-        "}"
-    )
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [
-                v01.ir_value(loc=loc, ip=ip),
-                v23.ir_value(loc=loc, ip=ip),
-                v45.ir_value(loc=loc, ip=ip),
-                v67.ir_value(loc=loc, ip=ip),
-                coeff.ir_value(loc=loc, ip=ip),
-            ],
-            asm,
-            "=r,r,r,r,r,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
+        "mov.b32 {$w0}, {f0, f1, f2, f3};\n\t"
+        "}",
+        write_only_types=[Uint32],
+        read_only_args=[v01, v23, v45, v67, coeff],
     )
 
 
-@dsl_user_op
+@cute.jit
 def mul_cvt_bf16x8_to_fp4x8_sr(
     v01: Uint32,
     v23: Uint32,
@@ -273,24 +198,21 @@ def mul_cvt_bf16x8_to_fp4x8_sr(
     coeff: Float32,
     rbits03: Uint32,
     rbits47: Uint32,
-    *,
-    loc=None,
-    ip=None,
 ) -> Uint32:
     """Stochastic-rounding variant of mul_cvt_bf16x8_to_fp4x8: the same bf16-coefficient fma
     scaling, but converted through `cvt.rs.satfinite.e2m1x4.f32` with random bits, mirroring
     mul_cvt_bf16_to_fp4_8x_stochastic_rounding<bf16> in ptx.cuh."""
-    asm = (
+    return cute.arch.inline_ptx(
         "{\n"
         ".reg.f32 zero;\n\t"
         "mov.b32 zero, 0;\n\t"
         ".reg.b16 c;\n\t"
-        "cvt.rn.bf16.f32 c, $5;\n\t"
+        "cvt.rn.bf16.f32 c, {$r4};\n\t"
         ".reg.b16 h0, h1, h2, h3, h4, h5, h6, h7;\n\t"
-        "mov.b32 {h0, h1}, $1;\n\t"
-        "mov.b32 {h2, h3}, $2;\n\t"
-        "mov.b32 {h4, h5}, $3;\n\t"
-        "mov.b32 {h6, h7}, $4;\n\t"
+        "mov.b32 {h0, h1}, {$r0};\n\t"
+        "mov.b32 {h2, h3}, {$r1};\n\t"
+        "mov.b32 {h4, h5}, {$r2};\n\t"
+        "mov.b32 {h6, h7}, {$r3};\n\t"
         ".reg.f32 v0, v1, v2, v3, v4, v5, v6, v7;\n\t"
         "fma.rn.f32.bf16 v0, h0, c, zero;\n\t"
         "fma.rn.f32.bf16 v1, h1, c, zero;\n\t"
@@ -301,29 +223,12 @@ def mul_cvt_bf16x8_to_fp4x8_sr(
         "fma.rn.f32.bf16 v6, h6, c, zero;\n\t"
         "fma.rn.f32.bf16 v7, h7, c, zero;\n\t"
         ".reg.b16 b03, b47;\n\t"
-        "cvt.rs.satfinite.e2m1x4.f32 b03, {v3, v2, v1, v0}, $6;\n\t"
-        "cvt.rs.satfinite.e2m1x4.f32 b47, {v7, v6, v5, v4}, $7;\n\t"
-        "mov.b32 $0, {b03, b47};\n\t"
-        "}"
-    )
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [
-                v01.ir_value(loc=loc, ip=ip),
-                v23.ir_value(loc=loc, ip=ip),
-                v45.ir_value(loc=loc, ip=ip),
-                v67.ir_value(loc=loc, ip=ip),
-                coeff.ir_value(loc=loc, ip=ip),
-                rbits03.ir_value(loc=loc, ip=ip),
-                rbits47.ir_value(loc=loc, ip=ip),
-            ],
-            asm,
-            "=r,r,r,r,r,f,r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
+        "cvt.rs.satfinite.e2m1x4.f32 b03, {v3, v2, v1, v0}, {$r5};\n\t"
+        "cvt.rs.satfinite.e2m1x4.f32 b47, {v7, v6, v5, v4}, {$r6};\n\t"
+        "mov.b32 {$w0}, {b03, b47};\n\t"
+        "}",
+        write_only_types=[Uint32],
+        read_only_args=[v01, v23, v45, v67, coeff, rbits03, rbits47],
     )
 
 
@@ -332,7 +237,13 @@ def mul_cvt_bf16x8_to_fp4x8_sr(
 # A 16-element block is eight packed bf16 words; word h holds element 2h in its low half and
 # 2h+1 in its high half. Block scale -> coefficient -> E2M1 follows TE's formulas
 # (compute_decoding_scaling_factor, compute_nvfp4_scaling_coefficient<float>), so the output is
-# bit-identical to the CUDA kernels.
+# bit-identical to the CUDA kernels. Parameter names:
+#   words:  a block's eight Uint32 register words, as above;
+#   floats: eight scaled Float32 elements, element 0 first;
+#   coeff2: the block's f32 coefficient twice, packed into one Int64 (pack_f32x2(c, c)), the
+#           operand of a paired mul.f32x2;
+#   rbits:  under stochastic rounding, the block's Philox draw: four Uint32 random words, one per
+#           four elements; None under round-to-nearest.
 
 
 @cute.jit
@@ -344,7 +255,7 @@ def coefficient_of(code: Uint32, S_dec: Float32) -> Float32:
 
 @cute.jit
 def scale_bf16x2(v: Uint32, coeff2: Int64):
-    """Both bf16 halves of v widened to f32 and multiplied by the packed coefficient, (lo, hi)."""
+    """Both bf16 halves of v widened to f32 and multiplied by coeff2, as (lo, hi)."""
     return cute.arch.inline_ptx(
         "{ .reg .b32 lo, hi; .reg .b64 p, r; shl.b32 lo, {$r0}, 16; "
         "and.b32 hi, {$r0}, 0xffff0000; mov.b64 p, {lo, hi}; mul.f32x2 r, p, {$r1}; "
@@ -355,9 +266,10 @@ def scale_bf16x2(v: Uint32, coeff2: Int64):
 
 
 @cute.jit
-def scale_column_bf16(a: Uint32, b: Uint32, coeff2: Int64, LOW: cutlass.Constexpr[bool]):
-    """Two rows of one column of a packed column pair, scaled: the low (LOW) or high halves of
-    the row words a and b, as (row a, row b)."""
+def scale_bf16x2x2_halves(a: Uint32, b: Uint32, coeff2: Int64, LOW: cutlass.Constexpr[bool]):
+    """The low (LOW) or high bf16 halves of the words a and b, widened to f32 and multiplied by
+    coeff2, as (a's, b's). With a and b two rows of a packed column pair, that is two rows of one
+    column."""
     if cutlass.const_expr(LOW):
         widen = "shl.b32 ea, {$r0}, 16; shl.b32 eb, {$r1}, 16; "
     else:
@@ -373,8 +285,9 @@ def scale_column_bf16(a: Uint32, b: Uint32, coeff2: Int64, LOW: cutlass.Constexp
 
 @cute.jit
 def block_scale_code(words, S_enc_div6: Float32) -> Uint32:
-    """E4M3 scale byte of one rowwise block (eight packed words) for the encode scale
+    """E4M3 scale byte of one rowwise block, given as its words, for the encode scale
     S_enc_div6 = S_enc * (1 / 6)."""
+    assert len(words) == 8
     m = abs_max_tree_bf16x2(words)
     # Fold the two halves with the same unit: swap them and take one more abs-max.
     folded = abs_max_tree_bf16x2([m, swap_halves_b32(m)]) & Uint32(0x7FFF0000)
@@ -383,8 +296,9 @@ def block_scale_code(words, S_enc_div6: Float32) -> Uint32:
 
 @cute.jit
 def pack_half_block(floats, r0: Uint32, r1: Uint32, STOCHASTIC: cutlass.Constexpr[bool]) -> Uint32:
-    """Pack 8 scaled elements into one word of E2M1 nibbles, element 0 in the lowest; under
-    stochastic rounding r0 and r1 are the random words of elements 0..3 and 4..7."""
+    """Pack floats into one word of E2M1 nibbles, element 0 in the lowest; under stochastic
+    rounding r0 and r1 are the random words of elements 0..3 and 4..7."""
+    assert len(floats) == 8
     if cutlass.const_expr(STOCHASTIC):
         return cvt_f32x8_to_fp4x8_sr(*floats, r0, r1)
     return cvt_f32x8_to_fp4x8(*floats)
@@ -392,8 +306,12 @@ def pack_half_block(floats, r0: Uint32, r1: Uint32, STOCHASTIC: cutlass.Constexp
 
 @cute.jit
 def pack_row_block(words, coeff2: Int64, rbits, STOCHASTIC: cutlass.Constexpr[bool]):
-    """Scale and pack one rowwise block (eight packed words) into two words; rbits is the block's
-    draw under stochastic rounding. Half a block at a time keeps 8 floats live, not 16."""
+    """Scale one rowwise block, given as its words, by coeff2 and pack it into two words of E2M1
+    nibbles, rounding with rbits under stochastic rounding. Half a block at a time keeps 8 floats
+    live, not 16."""
+    assert len(words) == 8
+    if cutlass.const_expr(STOCHASTIC):
+        assert len(rbits) == 4
     halves = []
     for half in cutlass.range_constexpr(2):
         floats = []
@@ -413,14 +331,41 @@ def pack_column_block(
     LOW: cutlass.Constexpr[bool],
     STOCHASTIC: cutlass.Constexpr[bool],
 ):
-    """Columnwise twin of pack_row_block: rows[t] is row t of a packed column pair, and LOW
-    selects its even column."""
+    """Columnwise twin of pack_row_block: rows holds the 16 Uint32 rows of a packed column pair
+    (row t's even column in the low half of rows[t]), and LOW selects the even column."""
+    assert len(rows) == 16
+    if cutlass.const_expr(STOCHASTIC):
+        assert len(rbits) == 4
     halves = []
     for half in cutlass.range_constexpr(2):
         floats = []
         for h in cutlass.range_constexpr(4 * half, 4 * half + 4):
-            floats.extend(scale_column_bf16(rows[2 * h], rows[2 * h + 1], coeff2, LOW))
+            floats.extend(scale_bf16x2x2_halves(rows[2 * h], rows[2 * h + 1], coeff2, LOW))
         r0 = rbits[2 * half] if cutlass.const_expr(STOCHASTIC) else None
         r1 = rbits[2 * half + 1] if cutlass.const_expr(STOCHASTIC) else None
         halves.append(pack_half_block(floats, r0, r1, STOCHASTIC))
     return halves[0], halves[1]
+
+
+# --- Register-resident (g2r) kernels: TV layouts and loads ---
+
+
+def row_major(shape) -> cute.Layout:
+    """A row-major layout of a (rows, columns) shape."""
+    return cute.make_ordered_layout(shape, order=(1, 0))
+
+
+def thread_tile(tensor: cute.Tensor, tiler, tv_layout: cute.Layout, tile, tidx) -> cute.Tensor:
+    """Thread tidx's values of tensor in the tile at tile coordinate tile."""
+    return cute.composition(cute.local_tile(tensor, tiler, tile), tv_layout)[tidx, None]
+
+
+@cute.jit
+def load_rows(atom: cute.CopyAtom, gX: cute.Tensor, cache_policy: Optional[Int64]):
+    """Load a thread's (16 columns, rows) input fragment gX; returns each row's words."""
+    BLOCK, ROWS = gX.shape[0]
+    rX = cute.make_rmem_tensor((BLOCK, ROWS), BFloat16)
+    for i in cutlass.range_constexpr(ROWS):
+        cute.copy(atom, gX[(None, i),], rX[None, i], cache_policy=cache_policy)
+    words = cute.recast_tensor(rX, Uint32)
+    return [[words[k, i] for k in range(BLOCK // 2)] for i in range(ROWS)]

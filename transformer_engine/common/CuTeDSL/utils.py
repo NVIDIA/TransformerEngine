@@ -4,12 +4,15 @@
 
 """Low-level CuTeDSL helpers for bitcasts, math intrinsics, and packed FP16/BF16 ops."""
 
+import functools
 import logging
 from typing import Optional
 
 import cutlass
 from cutlass import cute
-from cutlass import Boolean, Float32, Int64, Int32, Uint16, Uint32, Uint64
+from cutlass import Boolean, Float32, Int64, Int32, Uint16, Uint32
+from cutlass._mlir.dialects import arith as mlir_arith
+from cutlass.cutlass_dsl import dsl_user_op
 
 # This must match `inline std::string to_string(const DType type)`` in transformer_engine/common/common.h exactly
 # which is how we encode types to strings in C++
@@ -64,6 +67,14 @@ def device_compute_capability(device_id: Optional[int] = None) -> tuple:
         return (0, 0)
 
 
+@functools.lru_cache(maxsize=None)
+def device_sm_count() -> int:
+    """SM count of the current device, which kernels size their grids against. Read when a
+    kernel is compiled, so a compiled kernel assumes the SM count of the device it was compiled
+    on; the C++ side keys kernels by SM architecture."""
+    return cutlass.utils.HardwareInfo().get_device_multiprocessor_count()
+
+
 def str_to_cutlass_dtype(dtype_str: str):
     """Convert a string dtype to a cutlass dtype, or None if unknown."""
     return _CUTLASS_DTYPE_FROM_STR.get(dtype_str, None)
@@ -87,13 +98,18 @@ def fabs_f32(val: Float32) -> Float32:
     return (val.bitcast(Int32) & Int32(0x7FFFFFFF)).bitcast(Float32)
 
 
-@cute.jit
-def select_f32(pred: Boolean, if_true: Float32, if_false: Float32) -> Float32:
-    """Return if_true if the runtime predicate pred holds, else if_false."""
-    result = if_false
-    if pred:
-        result = if_true
-    return result
+@dsl_user_op
+def select_f32(pred: Boolean, if_true: Float32, if_false: Float32, *, loc=None, ip=None) -> Float32:
+    """`pred ? if_true : if_false` as one select, never a branch."""
+    return Float32(
+        mlir_arith.select(
+            pred.ir_value(loc=loc, ip=ip),
+            if_true.ir_value(loc=loc, ip=ip),
+            if_false.ir_value(loc=loc, ip=ip),
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @cute.jit
@@ -443,93 +459,14 @@ def rcp_rn_f32(x: Float32) -> Float32:
 
 
 def abs_max_tree_bf16x2(words):
-    """Packed abs-max over a power-of-two count of words, as a balanced tree: the magnitudes of
-    both halves are the abs-maxes of the even and odd elements (signs are unreliable,
-    max.xorsign.abs leaves the XOR of the operands' signs)."""
+    """Packed abs-max over a power-of-two count of words (Uint32 registers, each two bf16
+    values), as a balanced tree: the magnitudes of both halves are the abs-maxes of the even and
+    odd elements (signs are unreliable, max.xorsign.abs leaves the XOR of the operands' signs)."""
     level = list(words)
+    assert len(level) & (len(level) - 1) == 0, "expected a power-of-two count of words"
     while len(level) > 1:
         level = [
             Uint32(abs_max_x2_bf16(Int32(level[2 * i]), Int32(level[2 * i + 1])))
             for i in range(len(level) // 2)
         ]
     return level[0]
-
-
-# --- Global memory access by address ---
-#
-# The register-resident (g2r) kernels address global memory with 64-bit byte addresses rather
-# than through layouts: every access is one row offset from a thread-constant base, and the vector
-# widths are part of what makes them fast.
-
-
-def _vec(prefix: str, count: int) -> str:
-    return "{" + ", ".join(f"{{${prefix}{i}}}" for i in range(count)) + "}"
-
-
-@cute.jit
-def row_offset(row: Int32, pitch: Int32) -> Int64:
-    """row * pitch for non-negative 32-bit operands. A product of two zero-extended words lowers
-    to one IMAD.WIDE.U32; plain arithmetic rather than inline PTX, so ptxas can recompute an
-    address instead of keeping it live."""
-    return Int64(Uint64(Uint32(row)) * Uint64(Uint32(pitch)))
-
-
-@cute.jit
-def prefetch_l2(addr: Int64):
-    """Bring one global cache line into L2. Names no destination register, so it can be issued
-    ahead of a chain the thread is already stalled on."""
-    cute.arch.inline_ptx("prefetch.global.L2 [{$r0}];", read_only_args=[addr])
-
-
-@cute.jit
-def ld_global_v2(addr: Int64):
-    """8 bytes, 8-byte aligned."""
-    return list(
-        cute.arch.inline_ptx(
-            "ld.global.v2.b32 " + _vec("w", 2) + ", [{$r0}];",
-            write_only_types=[Uint32] * 2,
-            read_only_args=[addr],
-        )
-    )
-
-
-@cute.jit
-def st_global_u8(addr: Int64, value: Uint32):
-    """Store the low byte of value."""
-    cute.arch.inline_ptx("st.global.u8 [{$r0}], {$r1};", read_only_args=[addr, value])
-
-
-@cute.jit
-def st_global_u16(addr: Int64, value: Uint32):
-    """Store the low two bytes of value, 2-byte aligned."""
-    cute.arch.inline_ptx("st.global.u16 [{$r0}], {$r1};", read_only_args=[addr, value])
-
-
-@cute.jit
-def st_global_u32(addr: Int64, value: Uint32):
-    """4-byte aligned."""
-    cute.arch.inline_ptx("st.global.b32 [{$r0}], {$r1};", read_only_args=[addr, value])
-
-
-@cute.jit
-def st_global_v2(addr: Int64, w0: Uint32, w1: Uint32):
-    """8 bytes, 8-byte aligned."""
-    cute.arch.inline_ptx("st.global.v2.b32 [{$r0}], {{$r1}, {$r2}};", read_only_args=[addr, w0, w1])
-
-
-@cute.jit
-def st_global_v4(addr: Int64, words):
-    """16 bytes, 16-byte aligned."""
-    cute.arch.inline_ptx(
-        "st.global.v4.b32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}};",
-        read_only_args=[addr] + list(words),
-    )
-
-
-@cute.jit
-def st_global_v8(addr: Int64, words):
-    """32 bytes (one sector), 32-byte aligned."""
-    cute.arch.inline_ptx(
-        "st.global.v8.b32 [{$r0}], {" + ", ".join(f"{{$r{i}}}" for i in range(1, 9)) + "};",
-        read_only_args=[addr] + list(words),
-    )

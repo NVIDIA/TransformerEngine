@@ -5,12 +5,10 @@
 """Shared definitions, kernel dispatch and TVM-FFI registration for CuTeDSL NVFP4."""
 
 import abc
-import functools
 import logging
 import os
 from typing import Optional
 
-import cutlass
 from cutlass import cute
 from cutlass import BFloat16, Boolean, Float4E2M1FN, Float8E4M3FN, Float32, Int64
 from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
@@ -31,14 +29,6 @@ NVFP4_SCALE_PAD_ROWS = 128
 NVFP4_SCALE_PAD_COLS = 4
 
 logger = logging.getLogger("transformer_engine.cutedsl.nvfp4")
-
-
-@functools.lru_cache(maxsize=None)
-def device_sm_count() -> int:
-    """SM count of the current device, which kernels size their grids against. Read when a
-    kernel is compiled, so a compiled kernel assumes the SM count of the device it was compiled
-    on; the C++ side keys kernels by SM architecture."""
-    return cutlass.utils.HardwareInfo().get_device_multiprocessor_count()
 
 
 @cute.jit

@@ -14,6 +14,7 @@ from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 
 from transformer_engine.common.CuTeDSL.utils import (
     create_l2_policy,
+    device_sm_count,
     max_num_bits_per_copy_ld_global,
     pack_f32x2,
     pack_u32x2,
@@ -23,7 +24,10 @@ from transformer_engine.common.CuTeDSL.utils_nvfp4 import (
     block_scale_code,
     coefficient_of,
     compute_global_encode_sf,
+    load_rows,
     pack_row_block,
+    row_major,
+    thread_tile,
 )
 from transformer_engine.common.CuTeDSL.philox_rng import (
     BLOCK_PHILOX_FOLD_SUPPORTED,
@@ -35,33 +39,10 @@ from transformer_engine.common.CuTeDSL.philox_rng import (
 from .quantize_nvfp4_common import (
     CUTEDSL_DEBUG_LOGGING,
     NVFP4_BLOCK_SCALING_SIZE,
-    device_sm_count,
     noop_flag_is_set,
     NVFP4QuantizeConfig,
     NVFP4QuantizeKernelBase,
 )
-
-
-def _row_major(shape) -> cute.Layout:
-    """A row-major layout of a (rows, columns) shape."""
-    return cute.make_ordered_layout(shape, order=(1, 0))
-
-
-def _thread_tile(tensor: cute.Tensor, tiler, tv_layout: cute.Layout, tile, tidx) -> cute.Tensor:
-    """Thread tidx's values of tensor in the tile at tile coordinate tile."""
-    return cute.composition(cute.local_tile(tensor, tiler, tile), tv_layout)[tidx, None]
-
-
-@cute.jit
-def _load_rows(atom: cute.CopyAtom, gX: cute.Tensor, cache_policy: Int64):
-    """Load a thread's (16 columns, rows) input fragment gX; returns each row's eight packed bf16
-    words."""
-    BLOCK, ROWS = gX.shape[0]
-    rX = cute.make_rmem_tensor((BLOCK, ROWS), BFloat16)
-    for i in cutlass.range_constexpr(ROWS):
-        cute.copy(atom, gX[(None, i),], rX[None, i], cache_policy=cache_policy)
-    words = cute.recast_tensor(rX, Uint32)
-    return [[words[k, i] for k in range(BLOCK // 2)] for i in range(ROWS)]
 
 
 class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
@@ -75,12 +56,14 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
     (philox_rng.make_block_philox_fold).
     """
 
+    # One thread per non-negative E4M3 scale byte: each fills that byte's coefficient-table entry.
     _THREADS = 128
     # Core knobs: the thread layout (how threads tile a tile) and the value layout (the values
     # one thread holds), both row-major (rows, columns) shapes. make_layout_tv derives a (4, 2048)
     # tile from them: one 16-element block of each of four rows per thread.
     _THR = (1, 128)
     _VAL = (4, 16)
+    assert _THR[0] * _THR[1] == _THREADS
     # Tiles per CTA. Round-to-nearest is memory-bound, and one tile (four loads in flight per
     # thread) is where more CTAs stop buying latency hiding. Stochastic rounding is bound by the
     # Philox chain, so taller CTAs amortize the per-CTA prologue; it doubles _NUM_TILES_SR while
@@ -96,7 +79,7 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
     @classmethod
     def _tv_layout(cls):
         """The tile and its TV layout, from the core knobs."""
-        return cute.make_layout_tv(_row_major(cls._THR), _row_major(cls._VAL))
+        return cute.make_layout_tv(row_major(cls._THR), row_major(cls._VAL))
 
     @staticmethod
     def supports(cfg: NVFP4QuantizeConfig) -> bool:
@@ -210,7 +193,7 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
         # each one payload word and one scale byte.
         tiler, tv = self._tv_layout()
         blk_tiler, tv_blk = cute.make_layout_tv(
-            _row_major(self._THR), _row_major((self._VAL[0], self._VAL[1] // BLOCK))
+            row_major(self._THR), row_major((self._VAL[0], self._VAL[1] // BLOCK))
         )
         mO_blk = cute.recast_tensor(mO_row, Int64)
         mS_blk = cute.recast_tensor(mS_row, Uint8)
@@ -222,7 +205,7 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
 
         # A thread past the last column loads thread 0's blocks instead, so the loads need no
         # predicate; its results are not stored.
-        _, col = _thread_tile(cX, tiler, tv, tiles[0], tidx)[0]
+        _, col = thread_tile(cX, tiler, tv, tiles[0], tidx)[0]
         in_bounds = col < K
         x_tidx = tidx
         if not in_bounds:
@@ -259,7 +242,7 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
         payload_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Int64, num_bits_per_copy=64)
         scale_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Uint8, num_bits_per_copy=8)
 
-        v = _load_rows(load_atom, _thread_tile(mX, tiler, tv, tiles[0], x_tidx), evict_first)
+        v = load_rows(load_atom, thread_tile(mX, tiler, tv, tiles[0], x_tidx), evict_first)
 
         if not skip:  # CTA-uniform, and no barrier has been reached yet
             # Resolve the RNG first: its offset-dependent multiply has the longer wait, and the
@@ -283,18 +266,18 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
 
             for t in cutlass.range_constexpr(NUM_TILES):
                 if cutlass.const_expr(t > 0):
-                    v = _load_rows(
-                        load_atom, _thread_tile(mX, tiler, tv, tiles[t], x_tidx), evict_first
+                    v = load_rows(
+                        load_atom, thread_tile(mX, tiler, tv, tiles[t], x_tidx), evict_first
                     )
                 # Register-free L2 warm-up for the next tile.
                 if cutlass.const_expr(t + 1 < NUM_TILES):
                     if in_bounds:
-                        gX_next = _thread_tile(mX, tiler, tv, tiles[t + 1], tidx)
+                        gX_next = thread_tile(mX, tiler, tv, tiles[t + 1], tidx)
                         for i in cutlass.range_constexpr(ROWS):
                             cute.arch.prefetch(
                                 gX_next[(None, i),].iterator.llvm_ptr, cache_level="L2"
                             )
-                cX_tile = _thread_tile(cX, tiler, tv, tiles[t], tidx)
+                cX_tile = thread_tile(cX, tiler, tv, tiles[t], tidx)
                 rows = [Uint32(cX_tile[(0, i),][0]) for i in range(ROWS)]
                 # The tile's first random pair needs none of the loaded data, so draw it before
                 # the amax trees that stall on the loads.
@@ -325,7 +308,7 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
                         rO[i] = pack_u32x2(w0, w1)
                         rS[i] = Uint8(codes[i])
                 if in_bounds:
-                    gO = _thread_tile(mO_blk, blk_tiler, tv_blk, tiles[t], tidx)
-                    gS = _thread_tile(mS_blk, blk_tiler, tv_blk, tiles[t], tidx)
+                    gO = thread_tile(mO_blk, blk_tiler, tv_blk, tiles[t], tidx)
+                    gS = thread_tile(mS_blk, blk_tiler, tv_blk, tiles[t], tidx)
                     cute.copy(payload_atom, rO, gO)
                     cute.copy(scale_atom, rS, gS)

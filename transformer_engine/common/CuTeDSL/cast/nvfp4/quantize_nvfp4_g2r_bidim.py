@@ -16,6 +16,7 @@ from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 from transformer_engine.common.CuTeDSL.utils import (
     abs_max_tree_bf16x2,
     create_l2_policy,
+    device_sm_count,
     max_num_bits_per_copy_ld_global,
     pack_f32x2,
     pack_u32x2,
@@ -28,8 +29,11 @@ from transformer_engine.common.CuTeDSL.utils_nvfp4 import (
     block_scale_code,
     coefficient_of,
     compute_global_encode_sf,
+    load_rows,
     pack_column_block,
     pack_row_block,
+    row_major,
+    thread_tile,
 )
 from transformer_engine.common.CuTeDSL.philox_rng import (
     BLOCK_PHILOX_FOLD_SUPPORTED,
@@ -43,16 +47,10 @@ from transformer_engine.common.CuTeDSL.philox_rng import (
 from .quantize_nvfp4_common import (
     CUTEDSL_DEBUG_LOGGING,
     NVFP4_BLOCK_SCALING_SIZE,
-    device_sm_count,
     noop_flag_is_set,
     NVFP4QuantizeConfig,
     NVFP4QuantizeKernelBase,
 )
-
-
-def _row_major(shape) -> cute.Layout:
-    """A row-major layout of a (rows, columns) shape."""
-    return cute.make_ordered_layout(shape, order=(1, 0))
 
 
 def _thread_tiles(tensor: cute.Tensor, tiler, tv_layout: cute.Layout, tidx, tile_col):
@@ -61,14 +59,9 @@ def _thread_tiles(tensor: cute.Tensor, tiler, tv_layout: cute.Layout, tidx, tile
     return tiles[(tidx, None), (None, tile_col)]
 
 
-def _thread_values(tensor: cute.Tensor, tiler, tv_layout: cute.Layout, tidx) -> cute.Tensor:
-    """This thread's values in the first tile of tensor."""
-    return cute.composition(cute.local_tile(tensor, tiler, (0, 0)), tv_layout)[tidx, None]
-
-
 def _fragment(tensor: cute.Tensor, coord, value_layout: cute.Layout) -> cute.Tensor:
     """A thread's values of tensor, from the coordinate of its first value; value_layout is
-    where its values lie relative to the first, the .layout of _thread_values."""
+    where its values lie relative to the first, the .layout of a thread_tile."""
     return cute.make_tensor(cute.domain_offset(coord, tensor).iterator, value_layout)
 
 
@@ -96,10 +89,8 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
       drain: four lanes per four columns, lane l writing tile l of each column's transposed run.
     """
 
+    # One thread per non-negative E4M3 scale byte: each fills that byte's coefficient-table entries.
     _THREADS = 128
-    _TILE_M = 64
-    _TILE_K = 128
-    _MAX_TILES = 4
     # Core knobs: each pass's thread layout (how threads tile the pass's tile) and value layout
     # (the values one thread holds), both row-major (rows, columns) shapes. make_layout_tv derives
     # the tiler and the TV layout from them.
@@ -109,12 +100,17 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
     _ROWWISE_STRIP_THR = (4, 32)
     _ROWWISE_THR = (16, 8)
     _ROWWISE_VAL = (4, 16)
-    # Colwise: a (64, 128) tile.
+    # Colwise: a (64, 128) tile, which is the CTA's tile.
     _COLWISE_THR = (4, 32)
     _COLWISE_VAL = (16, 4)
-    # Drain, over the transposed output in 16-element blocks: a (128 columns, 16 blocks) tile.
+    # Drain, over the transposed output in 16-element blocks: a (128 columns, 16 blocks) tile, in
+    # which lane l of each column quad writes tile l.
     _DRAIN_THR = (32, 4)
     _DRAIN_VAL = (4, 4)
+    # Derived: the CTA's tile, and the tiles the drain covers, the most NUM_TILES can be.
+    _TILE_M = _COLWISE_THR[0] * _COLWISE_VAL[0]
+    _TILE_K = _COLWISE_THR[1] * _COLWISE_VAL[1]
+    _MAX_TILES = _DRAIN_THR[1]
     # Cost model for the tile count: waves * (_TILE_WORK * tiles + _DRAIN_WORK), in memory
     # instructions per thread.
     _TILE_WORK = 36
@@ -197,7 +193,7 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         args = (mX, mO_row, mS_row, mO_col, mS_col, mAmaxRow, mAmaxCol, mNoop, mRngState)
         # A strip tile needs every column of its CTAs to exist.
         strip_tiler, _ = cute.make_layout_tv(
-            _row_major(self._ROWWISE_STRIP_THR), _row_major(self._ROWWISE_VAL)
+            row_major(self._ROWWISE_STRIP_THR), row_major(self._ROWWISE_VAL)
         )
         if K % strip_tiler[1] == 0:
             self._launch(args, M, K, stream, self._ROWWISE_STRIP_THR)
@@ -272,23 +268,28 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
 
         # TV layouts. A pass's block layout maps the same threads onto the 16-element blocks of
         # its tile, each holding one payload word and one scale byte.
-        thr_row = _row_major(ROWWISE_THR)
-        val_row = _row_major(self._ROWWISE_VAL)
+        thr_row = row_major(ROWWISE_THR)
+        val_row = row_major(self._ROWWISE_VAL)
         tiler_row, tv_row = cute.make_layout_tv(thr_row, val_row)
         blk_tiler_row, tv_row_blk = cute.make_layout_tv(
-            thr_row, _row_major((self._ROWWISE_VAL[0], self._ROWWISE_VAL[1] // BLOCK))
+            thr_row, row_major((self._ROWWISE_VAL[0], self._ROWWISE_VAL[1] // BLOCK))
         )
-        thr_col = _row_major(self._COLWISE_THR)
-        tiler_col, tv_col = cute.make_layout_tv(thr_col, _row_major(self._COLWISE_VAL))
+        thr_col = row_major(self._COLWISE_THR)
+        tiler_col, tv_col = cute.make_layout_tv(thr_col, row_major(self._COLWISE_VAL))
         blk_tiler_col, tv_col_blk = cute.make_layout_tv(
-            thr_col, _row_major((self._COLWISE_VAL[0] // BLOCK, self._COLWISE_VAL[1]))
+            thr_col, row_major((self._COLWISE_VAL[0] // BLOCK, self._COLWISE_VAL[1]))
         )
-        tiler_drain, tv_drain = cute.make_layout_tv(
-            _row_major(self._DRAIN_THR), _row_major(self._DRAIN_VAL)
-        )
+        thr_drain = row_major(self._DRAIN_THR)
+        tiler_drain, tv_drain = cute.make_layout_tv(thr_drain, row_major(self._DRAIN_VAL))
         # The CTAs sharing a rowwise tile; CTA bidx takes band bidx % ctas_per_row_tile of it.
         ctas_per_row_tile = tiler_row[1] // self._TILE_K
         row_band = bidx % ctas_per_row_tile
+        # The knobs agree: every pass runs on all the CTA's threads, the rowwise bands of the CTAs
+        # sharing a rowwise tile stack to _TILE_M rows, and the drain spans the CTA's columns and
+        # the blocks of _MAX_TILES tiles.
+        assert all(cute.size(thr) == THREADS for thr in (thr_row, thr_col, thr_drain))
+        assert tiler_row[0] * ctas_per_row_tile == self._TILE_M
+        assert tiler_drain == (self._TILE_K, BLOCKS_PER_TILE * self._MAX_TILES)
 
         # This thread's coordinates in every tile of the CTA's tile column, indexed by tile row,
         # and where its values of each tensor lie relative to the first one. A tile's fragments
@@ -299,17 +300,18 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         cX_col_thread = _thread_tiles(cX, tiler_col, tv_col, tidx, bidx)
         mO_row_blk = cute.recast_tensor(mO_row, Int64)
         mS_row_blk = cute.recast_tensor(mS_row, Uint8)
-        x_row_layout = _thread_values(mX, tiler_row, tv_row, 0).layout
-        o_row_layout = _thread_values(mO_row_blk, blk_tiler_row, tv_row_blk, 0).layout
-        s_row_layout = _thread_values(mS_row_blk, blk_tiler_row, tv_row_blk, 0).layout
-        x_col_layout = _thread_values(mX, tiler_col, tv_col, 0).layout
+        x_row_layout = thread_tile(mX, tiler_row, tv_row, (0, 0), 0).layout
+        o_row_layout = thread_tile(mO_row_blk, blk_tiler_row, tv_row_blk, (0, 0), 0).layout
+        s_row_layout = thread_tile(mS_row_blk, blk_tiler_row, tv_row_blk, (0, 0), 0).layout
+        x_col_layout = thread_tile(mX, tiler_col, tv_col, (0, 0), 0).layout
 
         smem = cutlass.memory.SmemAllocator()
         # [0, 128) rowwise coefficients by scale byte, [128, 256) columnwise.
         table = smem.allocate_tensor(Float32, cute.make_layout(2 * THREADS), byte_alignment=16)
-        slots = self._TILE_K // 4
+        quad = self._COLWISE_VAL[1]  # a colwise thread's columns
+        slots = self._TILE_K // quad
         slot_words = self._STAGING_WORDS // 2
-        staging_shape = ((4, slots), (BLOCKS_PER_TILE, self._MAX_TILES))
+        staging_shape = ((quad, slots), (BLOCKS_PER_TILE, self._MAX_TILES))
         sO_col = smem.allocate_tensor(
             Int64,
             cute.make_layout(
@@ -448,12 +450,12 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             gS_col = cute.domain_offset(origin, mS_col_blk)
             cO_col = cute.domain_offset(origin, cute.make_identity_tensor(mO_col_blk.shape))
             self._drain(
-                _thread_values(sO_col, tiler_drain, tv_drain, tidx),
-                _thread_values(sS_col, tiler_drain, tv_drain, tidx),
-                _thread_values(gO_col_32, tiler_drain, tv_drain, tidx),
-                _thread_values(gO_col_16, tiler_drain, tv_drain, tidx),
-                _thread_values(gS_col, tiler_drain, tv_drain, tidx),
-                _thread_values(cO_col, tiler_drain, tv_drain, tidx),
+                thread_tile(sO_col, tiler_drain, tv_drain, (0, 0), tidx),
+                thread_tile(sS_col, tiler_drain, tv_drain, (0, 0), tidx),
+                thread_tile(gO_col_32, tiler_drain, tv_drain, (0, 0), tidx),
+                thread_tile(gO_col_16, tiler_drain, tv_drain, (0, 0), tidx),
+                thread_tile(gS_col, tiler_drain, tv_drain, (0, 0), tidx),
+                thread_tile(cO_col, tiler_drain, tv_drain, (0, 0), tidx),
                 K,
                 # This CTA's blocks of a transposed row end at its last tile or the matrix's end.
                 cutlass.min((tile0 + NUM_TILES) * BLOCKS_PER_TILE, num_blocks),
@@ -487,11 +489,7 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             BFloat16,
             num_bits_per_copy=min(BLOCK * BFloat16.width, max_num_bits_per_copy_ld_global()),
         )
-        rX = cute.make_rmem_tensor((BLOCK, ROWS), BFloat16)
-        for i in cutlass.range_constexpr(ROWS):
-            cute.copy(load_atom, gX[(None, i),], rX[None, i], cache_policy=load_policy)
-        words = cute.recast_tensor(rX, Uint32)
-        v = [[words[k, i] for k in range(BLOCK // 2)] for i in range(ROWS)]
+        v = load_rows(load_atom, gX, load_policy)
 
         # Warm L2 for the next tile under SR only: RNE streams near its DRAM ceiling and a
         # lookahead competes with demand loads, while SR has the slack for it to land.
