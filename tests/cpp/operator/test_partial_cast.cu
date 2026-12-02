@@ -113,6 +113,8 @@ void check_partial_cast(NVTEScalingMode mode, DType dtype, size_t h, size_t w, s
   NVTE_CHECK_CUDA(cudaDeviceSynchronize());
   row_storage.to_cpu();
   col_storage.to_cpu();
+  std::vector<uint8_t> row_reference(fp4 ? (length + 1) / 2 : length, 0xa5);
+  std::vector<uint8_t> col_reference(mode == NVTE_MXFP8_1D_SCALING ? length : 0);
   for (size_t i = 0; i < length; ++i) {
     const size_t index = offset + i;
     const size_t r = index / w;
@@ -127,26 +129,29 @@ void check_partial_cast(NVTEScalingMode mode, DType dtype, size_t h, size_t w, s
     }
     if (fp4) {
 #if FP4_TYPE_SUPPORTED
-      const uint8_t actual =
-          (row_storage.rowwise_cpu_dptr<uint8_t>()[index / 2] >> (4 * (index % 2))) & 0xf;
       const test::fp4e2m1x2 expected(float2{scaled, 0.f});
-      ASSERT_EQ(actual, *reinterpret_cast<const uint8_t *>(&expected) & 0xf)
-          << "index=" << index;
+      const uint8_t nibble = *reinterpret_cast<const uint8_t *>(&expected) & 0xf;
+      const size_t shift = 4 * (i % 2);
+      row_reference[i / 2] = (row_reference[i / 2] & ~(0xf << shift)) | (nibble << shift);
 #endif
     } else if (dtype == DType::kFloat8E5M2) {
       const __nv_fp8_e5m2 expected(scaled);
-      ASSERT_EQ(row_storage.rowwise_cpu_dptr<uint8_t>()[index],
-                *reinterpret_cast<const uint8_t *>(&expected));
+      row_reference[i] = *reinterpret_cast<const uint8_t *>(&expected);
     } else {
       const __nv_fp8_e4m3 expected(scaled);
-      ASSERT_EQ(row_storage.rowwise_cpu_dptr<uint8_t>()[index],
-                *reinterpret_cast<const uint8_t *>(&expected));
+      row_reference[i] = *reinterpret_cast<const uint8_t *>(&expected);
     }
     if (mode == NVTE_MXFP8_1D_SCALING) {
       const __nv_fp8_e4m3 expected(values[i] / static_cast<float>(1u << ((r / 32 + c + 1) % 3)));
-      ASSERT_EQ(col_storage.rowwise_cpu_dptr<uint8_t>()[index],
-                *reinterpret_cast<const uint8_t *>(&expected));
+      col_reference[i] = *reinterpret_cast<const uint8_t *>(&expected);
     }
+  }
+  test::compareResults("row_output",
+                       row_storage.rowwise_cpu_dptr<uint8_t>() + (fp4 ? offset / 2 : offset),
+                       row_reference.data(), row_reference.size());
+  if (mode == NVTE_MXFP8_1D_SCALING) {
+    test::compareResults("col_output", col_storage.rowwise_cpu_dptr<uint8_t>() + offset,
+                         col_reference.data(), col_reference.size());
   }
 }
 
