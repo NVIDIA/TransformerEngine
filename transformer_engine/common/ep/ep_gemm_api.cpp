@@ -58,7 +58,8 @@ size_t whole_row_chunk(size_t n) {
   return transformer_engine::DIVUP_TO_MULTIPLE(n, std::min<size_t>(n, 1024));
 }
 
-// Columns per combine flag: 1024 when it divides n, else one flag over the whole row.
+// Columns per combine flag: one NCCL EP push tile, or the row when shorter. The last chunk of a
+// row that 1024 does not divide is the shorter remainder.
 size_t combine_chunk(size_t n) {
   NVTE_CHECK(n % kTileN == 0, "output columns (", n, ") must be a multiple of ", kTileN);
   return n % 1024 == 0 ? 1024 : whole_row_chunk(n);

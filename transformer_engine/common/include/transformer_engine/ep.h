@@ -53,11 +53,11 @@ typedef struct {
   /*! Backward combine, which carries the dispatch's gradient: nvte_ep_dispatch_bwd(_v2),
    *  nvte_ep_dispatch_gemm_bwd. */
   int combine_bwd_num_sms;
-  /*! SMs that push the last chunk of a signaled forward combine (nvte_ep_combine_gemm_fwd),
-   *  beside the reduce of the other chunks; the combine splits only when this is set. 0 leaves
+  /*! Signaled combine only (nvte_ep_combine_gemm_fwd): SMs that push the last chunk, beside the
+   *  reduce of the other chunks; the combine splits only when this is set. 0 leaves
    *  NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS to the environment. Same on every rank. */
   int combine_push_last_chunk_sms;
-  /*! SMs that reduce the last chunk of a signaled forward combine; 0 leaves
+  /*! Signaled combine only: SMs that reduce the last chunk; 0 leaves
    *  NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS to the environment, unset the SMs of the other
    *  chunks' reduce. */
   int combine_reduce_last_chunk_sms;

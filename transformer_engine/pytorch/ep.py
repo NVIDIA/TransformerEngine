@@ -155,10 +155,14 @@ class EpSmConfig:
     """SM budgets of the NCCL EP kernels of an EP group.
 
     0 inherits: a forward budget takes ``max_num_sms`` of ``ep_bootstrap``, a backward budget the
-    forward one. The last-chunk push takes 64 SMs by default, which saturate NVLink; 0 leaves it
-    to ``NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS`` (unset: the signaled combine does not split),
-    and a 0 reduce to ``NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS`` (unset: the SMs of the other
-    chunks' reduce). Use the same values on every rank.
+    forward one.
+
+    ``combine_push_last_chunk_sms`` and ``combine_reduce_last_chunk_sms`` apply only to the
+    signaled combine of the ``te.ops`` MoE overlap; other EP ops ignore them. The push takes 64 SMs
+    by default, which saturate NVLink; 0 leaves it to ``NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS``
+    (unset: the combine does not split). A 0 reduce leaves it to
+    ``NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS`` (unset: the SMs of the other chunks' reduce). Use
+    the same values on every rank.
     """
 
     dispatch_fwd_num_sms: int = 0
