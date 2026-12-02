@@ -309,10 +309,9 @@ def parallel_cross_entropy(
     stable : bool, default = False
         Preserve small losses and target gradients for highly confident predictions
         by avoiding rounding the target probability to one (softmax collapse; see
-        `arXiv:2610.31642 <https://arxiv.org/abs/2610.31642>`_). Works with label
-        smoothing, vocabulary sharding, argmax output, and input-buffer reuse.
-        Saves one additional FP32 value per input row for backward. Gradients can
-        still underflow if they are too small to represent in the input dtype.
+        `arXiv:2610.31642 <https://arxiv.org/abs/2610.31642>`_). Saves one additional
+        FP32 value per input row for backward. Gradients can still underflow if
+        they are too small to represent in the input dtype.
 
     Returns
     -------
