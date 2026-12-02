@@ -40,6 +40,8 @@ from transformer_engine.common.CuTeDSL.utils_nvfp4 import (
     cvt_f32x8_to_fp4x8_sr,
     mul_cvt_bf16x8_to_fp4x8,
     mul_cvt_bf16x8_to_fp4x8_sr,
+    row_major,
+    thread_tile,
 )
 from transformer_engine.common.CuTeDSL.philox_rng import PhiloxRng
 from .quantize_nvfp4_common import (
@@ -98,24 +100,18 @@ def rowwise_tile(
     # rows, which the tile repeats every iteration. A thread holds one block: its input, the u32
     # words of its output (8 nibbles each) and its scale.
     THREADS_X = TILE // BLOCK  # 4
-    thr_layout = cute.make_layout((THREADS // THREADS_X, THREADS_X), stride=(THREADS_X, 1))
-    tiler, tv = cute.make_layout_tv(thr_layout, cute.make_layout((1, BLOCK), stride=(BLOCK, 1)))
-    out_tiler, tv_out = cute.make_layout_tv(
-        thr_layout, cute.make_layout((1, WAVES), stride=(WAVES, 1))
-    )
-    scale_tiler, tv_scale = cute.make_layout_tv(thr_layout, cute.make_layout((1, 1)))
+    thr_layout = row_major((THREADS // THREADS_X, THREADS_X))
+    tiler, tv = cute.make_layout_tv(thr_layout, row_major((1, BLOCK)))
+    out_tiler, tv_out = cute.make_layout_tv(thr_layout, row_major((1, WAVES)))
+    scale_tiler, tv_scale = cute.make_layout_tv(thr_layout, row_major((1, 1)))
     sO_u32 = cute.recast_tensor(sO_tile, Uint32)
 
     for it in cutlass.range_constexpr(TILE // tiler[0]):
         # This thread's block, as (element, pack): each pack one 16-byte vectorized SMEM access.
-        sX_thread = cute.composition(cute.local_tile(sX_tile, tiler, (it, 0)), tv)[tidx, None]
+        sX_thread = thread_tile(sX_tile, tiler, tv, (it, 0), tidx)
         sX_packs = cute.zipped_divide(sX_thread, (PACK_SIZE,))
-        sO_thread = cute.composition(cute.local_tile(sO_u32, out_tiler, (it, 0)), tv_out)[
-            tidx, None
-        ]
-        sS_thread = cute.composition(cute.local_tile(sS_tile, scale_tiler, (it, 0)), tv_scale)[
-            tidx, None
-        ]
+        sO_thread = thread_tile(sO_u32, out_tiler, tv_out, (it, 0), tidx)
+        sS_thread = thread_tile(sS_tile, scale_tiler, tv_scale, (it, 0), tidx)
 
         # Read this thread's scaling block, one staggered 8-element wave at a time, and
         # accumulate the block amax as packed bf16 pairs (max.xorsign.abs.bf16x2).
@@ -137,7 +133,7 @@ def rowwise_tile(
         # observable -- its data rows are dropped by the output TMA and its scale rows are
         # not flushed -- so the amax load clamps the index instead of branching.
         if cutlass.const_expr(ROW_SCALED_NVFP4):
-            row, _ = cute.composition(cute.local_tile(cX_tile, tiler, (it, 0)), tv)[tidx, 0]
+            row, _ = thread_tile(cX_tile, tiler, tv, (it, 0), tidx)[0]
             S_enc_block = compute_global_encode_sf(mAmaxRow[cutlass.min(row, rows - 1)])
         else:
             S_enc_block = S_enc
@@ -221,7 +217,7 @@ def colwise_tile(
     blocks = TILE // BLOCK
     assert pairs_per_row * blocks == THREADS
     _, tv_in = cute.make_layout_tv(
-        cute.make_layout((blocks, pairs_per_row), stride=(pairs_per_row, 1)),
+        row_major((blocks, pairs_per_row)),
         cute.make_layout((BLOCK, 1)),
     )
     _, tv_out = cute.make_layout_tv(

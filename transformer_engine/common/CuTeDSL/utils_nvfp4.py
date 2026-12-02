@@ -2,8 +2,7 @@
 #
 # See LICENSE for license information.
 
-"""NVFP4 scaling math, E2M1 conversion and register-kernel layout helpers for the CuTeDSL
-kernels."""
+"""NVFP4 scaling math, E2M1 conversion and TV-layout helpers for the CuTeDSL kernels."""
 
 from typing import Optional
 
@@ -347,7 +346,7 @@ def pack_column_block(
     return halves[0], halves[1]
 
 
-# --- Register-resident (g2r) kernels: TV layouts and loads ---
+# --- TV layouts and loads ---
 
 
 def row_major(shape) -> cute.Layout:
