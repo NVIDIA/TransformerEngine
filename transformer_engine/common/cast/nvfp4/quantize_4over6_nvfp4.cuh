@@ -172,7 +172,8 @@ void quantize_4over6(const Tensor &input, const Tensor *noop, Tensor *output,
           quant_config->nvfp4_4over6_mode, MODE,
           TRANSFORMER_ENGINE_SWITCH_CONDITION(
               quant_config->nvfp4_4over6_err_use_fast_math, ERR_USE_FAST_MATH, {
-                using Cfg = quantize_4over6_kernel::Config<static_cast<int>(MODE), ERR_USE_FAST_MATH>;
+                using Cfg =
+                    quantize_4over6_kernel::Config<static_cast<int>(MODE), ERR_USE_FAST_MATH>;
                 TRANSFORMER_ENGINE_TYPE_SWITCH_INPUT(
                     input.dtype(), IType,
                     quantize_4over6_kernel::launch_quantize_4over6<use_2d_quantization, Cfg,
