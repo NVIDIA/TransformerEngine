@@ -24,6 +24,39 @@ import torch
 recipe_available, reason_for_no_recipe = te.is_nvfp4_available(return_reason=True)
 
 
+@pytest.fixture(autouse=True)
+def disable_bf16_reduced_precision_reduction():
+    """Match TE's reduction precision for exact BF16 RHT comparisons.
+
+    Reduced precision BF16 GEMM reductions can introduce numerical
+    differences in the reference Hadamard transform"""
+    matmul = torch.backends.cuda.matmul
+    original_value = matmul.allow_bf16_reduced_precision_reduction
+    original_split_k = getattr(
+        matmul,
+        "allow_bf16_reduced_precision_reduction_split_k",
+        None,
+    )
+
+    try:
+        if original_split_k is None:
+            matmul.allow_bf16_reduced_precision_reduction = False
+        else:
+            matmul.allow_bf16_reduced_precision_reduction = (
+                False,
+                original_split_k,
+            )
+        yield
+    finally:
+        if original_split_k is None:
+            matmul.allow_bf16_reduced_precision_reduction = original_value
+        else:
+            matmul.allow_bf16_reduced_precision_reduction = (
+                original_value,
+                original_split_k,
+            )
+
+
 def unpack_fp4(x: torch.Tensor) -> torch.Tensor:
     repeated = x.repeat_interleave(2, dim=1)
     repeated[:, 0::2] &= 0x0F
