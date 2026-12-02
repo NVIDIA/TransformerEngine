@@ -83,7 +83,8 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
     A CTA owns _TILE_K columns and NUM_TILES tiles of _TILE_M rows, and keeps the whole
     transposed FP4 result for its columns in shared memory. Each pass maps threads to data with
     the TV layout of its thread and value layouts:
-      rowwise: four contiguous rows of one 16-element block per thread;
+      rowwise: four rows of one 16-element block per thread, contiguous in a strip tile and
+        raked through the warp's rows otherwise;
       colwise: four adjacent columns of one 16-row block per thread, re-reading from L2 the rows
         the rowwise pass just loaded, into the transposed staging buffer;
       drain: four lanes per four columns, lane l writing tile l of each column's transposed run.
@@ -272,6 +273,22 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         blk_tiler_row, tv_row_blk = cute.make_layout_tv(
             thr_row, row_major((self._ROWWISE_VAL[0], self._ROWWISE_VAL[1] // BLOCK))
         )
+        row_extent = self._ROWWISE_VAL  # the rows and columns a thread's values span
+        warp_rows = cute.arch.WARP_SIZE // ROWWISE_THR[1]  # thread rows per warp
+        if cutlass.const_expr(warp_rows > 1):
+            # Rake each thread's rows through its warp's band of the tile, so that each load
+            # instruction of a warp reads adjacent rows rather than rows four apart: the rowwise
+            # pass then waits less on its loads.
+            warp_band = warp_rows * self._ROWWISE_VAL[0]
+            # Tile row (value row, thread row in the warp, warp) -> row; make_layout_tv's TV
+            # layout is unchanged.
+            rows = cute.make_layout(
+                (self._ROWWISE_VAL[0], warp_rows, tiler_row[0] // warp_band),
+                stride=(warp_rows, 1, warp_band),
+            )
+            tiler_row = (rows, tiler_row[1])
+            blk_tiler_row = (rows, blk_tiler_row[1])
+            row_extent = (cute.cosize(rows[0]), self._ROWWISE_VAL[1])
         thr_col = row_major(self._COLWISE_THR)
         tiler_col, tv_col = cute.make_layout_tv(thr_col, row_major(self._COLWISE_VAL))
         blk_tiler_col, tv_col_blk = cute.make_layout_tv(
@@ -286,7 +303,7 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         # sharing a rowwise tile stack to _TILE_M rows, and the drain spans the CTA's columns and
         # the blocks of _MAX_TILES tiles.
         assert all(cute.size(thr) == THREADS for thr in (thr_row, thr_col, thr_drain))
-        assert tiler_row[0] * ctas_per_row_tile == self._TILE_M
+        assert cute.size(tiler_row[0]) * ctas_per_row_tile == self._TILE_M
         assert tiler_drain == (self._TILE_K, BLOCKS_PER_TILE * self._MAX_TILES)
 
         # This thread's coordinates in every tile of the CTA's tile column, indexed by tile row,
@@ -404,7 +421,7 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
                     # A thread past the last row or column loads data that exists instead, so
                     # the loads need no predicate; its results are not stored.
                     self._rowwise_pass(
-                        _fragment(mX, _clamp((row, col), (M, K), self._ROWWISE_VAL), x_row_layout),
+                        _fragment(mX, _clamp((row, col), (M, K), row_extent), x_row_layout),
                         cX_row,
                         cute.elem_less((row, col), (M, K)),  # a thread's rows are all in or out
                         _fragment(mO_row_blk, (row, col // BLOCK), o_row_layout),
