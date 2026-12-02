@@ -1215,13 +1215,15 @@ def _amax_and_scale_update(
     recipe: DelayedScaling,
 ) -> None:
     """Updates FP8 meta tensors."""
+    skip = amax_history[0] == 0
+    old_amax_history, old_scale = amax_history.clone(), scale.clone()
     new_amax_history, amax = _compute_amax_and_update_history(
         amax_history,
         recipe.amax_compute_algo,
     )
     new_scale = _compute_scaling_factor(amax, scale, fp8_max, recipe)
-    scale.copy_(new_scale)
-    amax_history.copy_(new_amax_history)
+    scale.copy_(torch.where(skip, old_scale, new_scale))
+    amax_history.copy_(torch.where(skip, old_amax_history, new_amax_history))
 
 
 def split_and_copy(
@@ -1807,9 +1809,12 @@ class NVFP4BlockScalingRecipeState(RecipeState):
                 with_2d_quantization=qparams.fp4_2d_quantization,
                 stochastic_rounding=qparams.stochastic_rounding,
                 row_scaled_nvfp4=(
-                    self.mode == "forward"
-                    and tensor_type != "weight"
-                    and self.recipe.row_scaled_activation
+                    self.recipe.row_scaled_weight
+                    if tensor_type == "weight"
+                    else (
+                        self.recipe.row_scaled_activation
+                        and tensor_type in ("input", "output", "grad_output", "grad_input")
+                    )
                 ),
                 nvfp4_use_4over6=nvfp4_use_4over6,
                 nvfp4_e4m3_max=nvfp4_e4m3_max,
