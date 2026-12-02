@@ -110,10 +110,6 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
     _TILE_M = _COLWISE_THR[0] * _COLWISE_VAL[0]
     _TILE_K = _COLWISE_THR[1] * _COLWISE_VAL[1]
     _MAX_TILES = _DRAIN_THR[1]
-    # Cost model for the tile count: waves * (_TILE_WORK * tiles + _DRAIN_WORK), in memory
-    # instructions per thread.
-    _TILE_WORK = 36
-    _DRAIN_WORK = 51
     # Minimum resident CTAs per SM (launch bounds): the occupancy each reaches anyway.
     _MIN_CTAS_PER_SM_RNE = 7
     _MIN_CTAS_PER_SM_SR = 5
@@ -202,23 +198,15 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
     @staticmethod
     @cute.jit
     def _num_tiles(M: Int32, K: Int32, resident: Int64) -> Int32:
-        """Tiles per CTA. Taller CTAs make each transposed run longer (the drain costs one
-        request per column whatever the run length) but shrink the grid, and a grid that no
-        longer covers the device several times wastes its tail. Picks the count by
-        waves * (tile streaming work + per-CTA drain), scaled up when the grid cannot fill the
-        resident CTA slots."""
+        """Tiles per CTA: the most whose grid still covers half a wave of resident CTAs. Taller
+        CTAs amortize the per-CTA prologue and drain; a grid under half a wave leaves SMs idle."""
         cls = NVFP4QuantizeBidimensionalG2RKernel
         grid_x = cute.ceil_div(K, cls._TILE_K)
         num_tiles = Int32(1)
-        best = Int64(-1)
-        for n in cutlass.range_constexpr(cls._MAX_TILES.bit_length()):
+        for n in cutlass.range_constexpr(1, cls._MAX_TILES.bit_length()):
             tiles = 1 << n
             grid = Int64(grid_x) * cute.ceil_div(Int64(M), tiles * cls._TILE_M)
-            waves = (grid + resident - 1) // resident
-            filled = cutlass.min(grid, resident)
-            cost = waves * (cls._TILE_WORK * tiles + cls._DRAIN_WORK) * resident // filled
-            if best < 0 or cost < best:
-                best = cost
+            if 2 * grid >= resident:
                 num_tiles = Int32(tiles)
         return num_tiles
 
