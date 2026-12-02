@@ -14,6 +14,7 @@ _core_modules = [
     te.LayerNormLinear,
     te.LayerNormMLP,
     te.GroupedLinear,
+    te.DotProductAttention,
 ]
 
 _composed_modules = [
@@ -49,13 +50,18 @@ class TestDeferredInit:
         elif module == te.GroupedLinear:
             args = (num_gemms,) + args + (2 * hidden_size,)
             kwargs["bias"] = True
+        elif module == te.DotProductAttention:
+            args = (num_heads, head_dim)
+            kwargs = {"device": "meta", "softmax_type": "learnable"}
         elif module == te.MultiheadAttention:
             args += (num_heads,)
             kwargs["fuse_qkv_params"] = True
+            kwargs["softmax_type"] = "learnable"
         elif module == te.TransformerLayer:
             args += (3 * hidden_size, num_heads)
             kwargs["fuse_qkv_params"] = True
             kwargs["seq_length"] = seq_length
+            kwargs["softmax_type"] = "learnable"
 
         return args, kwargs
 
