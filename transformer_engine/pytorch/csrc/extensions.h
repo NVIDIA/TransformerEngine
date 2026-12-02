@@ -51,6 +51,23 @@ void fused_topk_with_score_function_bwd(
     std::string score_function, bool use_dense_indices = false,
     int routing_map_format = static_cast<int>(NVTE_ROUTING_MAP_FORMAT_BYTEMAP));
 
+bool fused_topk_with_aux_loss_scores_is_supported(int num_experts, int topk,
+                                                  std::optional<int> num_groups,
+                                                  std::optional<int> group_topk,
+                                                  std::string score_function);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> fused_topk_with_aux_loss_scores_fwd(
+    at::Tensor logits, int topk, std::optional<int> num_groups, std::optional<int> group_topk,
+    std::optional<float> scaling_factor, std::string score_function,
+    std::optional<at::Tensor> expert_bias, std::optional<at::Tensor> tokens_per_expert,
+    bool fp32_probs, at::ScalarType index_dtype);
+
+at::Tensor fused_topk_with_aux_loss_scores_bwd(at::Tensor logits, at::Tensor topk_indices,
+                                               at::Tensor grad_probs,
+                                               std::optional<at::Tensor> grad_aux_scores,
+                                               std::optional<float> scaling_factor,
+                                               std::string score_function);
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_score_for_moe_aux_loss_fwd(
     at::Tensor logits, int topk, std::string score_function,
     int routing_map_format = static_cast<int>(NVTE_ROUTING_MAP_FORMAT_BYTEMAP));
@@ -58,15 +75,17 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_score_for_moe_aux_loss_fwd(
 void fused_score_for_moe_aux_loss_bwd(at::Tensor intermediate_output, at::Tensor grad_scores,
                                       at::Tensor grad_logits, int topk, std::string score_function);
 
-std::tuple<at::Tensor, at::Tensor> fused_moe_aux_loss_fwd(at::Tensor probs,
-                                                          at::Tensor tokens_per_expert,
-                                                          int total_num_tokens, int num_experts,
-                                                          int num_rows, int num_cols, int topk,
-                                                          float coeff);
+std::pair<std::vector<size_t>, DType> get_moe_aux_loss_workspace_config();
+
+std::tuple<at::Tensor, at::Tensor> fused_moe_aux_loss_fwd(
+    at::Tensor probs, at::Tensor tokens_per_expert, int total_num_tokens, int num_experts,
+    int num_rows, int num_cols, int topk, float coeff, bool deterministic = false,
+    std::optional<at::Tensor> workspace = std::nullopt);
 
 std::tuple<at::Tensor, at::Tensor> fused_moe_aux_loss_fwd_graph_safe(
     at::Tensor probs, at::Tensor tokens_per_expert, at::Tensor total_num_tokens, int num_experts,
-    int num_rows, int num_cols, int topk, float coeff);
+    int num_rows, int num_cols, int topk, float coeff, bool deterministic = false,
+    std::optional<at::Tensor> workspace = std::nullopt);
 
 at::Tensor fused_moe_aux_loss_bwd(at::Tensor Const_buf, at::Tensor tokens_per_expert, int num_rows,
                                   int num_cols, at::Tensor grad_aux_loss);
@@ -93,36 +112,11 @@ std::tuple<at::Tensor, at::Tensor> moe_unpermute_bwd(at::Tensor input_bwd, at::T
  * Attention
  **************************************************************************************************/
 
-std::tuple<NVTE_Fused_Attn_Backend, std::string> get_fused_attn_backend(
-    const py::object &fused_attn_params);
+at::Tensor fused_attn_rng_state(const std::optional<at::Generator> rng_gen, size_t elts_per_thread);
 
-std::vector<py::object> fused_attn_fwd(
-    size_t max_seqlen_q, size_t max_seqlen_kv, bool is_training, float attn_scale, float p_dropout,
-    bool set_zero, NVTE_QKV_Layout qkv_layout, NVTE_QKV_Format o_format,
-    NVTE_QKV_Format qkv_scale_inv_format, NVTE_Bias_Type bias_type, NVTE_Mask_Type attn_mask_type,
-    NVTE_Softmax_Type softmax_type, const std::vector<int64_t> window_size,
-    bool bottom_right_diagonal, const at::Tensor cu_seqlens_q, const at::Tensor cu_seqlens_kv,
-    const py::handle Q, const py::handle K, const py::handle V, const at::ScalarType fake_dtype,
-    const std::optional<at::Tensor> cu_seqlens_q_padded,
-    const std::optional<at::Tensor> cu_seqlens_kv_padded,
-    const std::optional<at::Tensor> page_table_k, const std::optional<at::Tensor> page_table_v,
-    py::handle s_quantizer, py::handle o_quantizer, const std::optional<at::Tensor> Bias,
-    const std::optional<at::Tensor> SoftmaxOffset, const std::optional<at::Generator> rng_gen,
-    size_t rng_elts_per_thread, bool return_max_logit, bool cuda_graph);
-
-std::vector<py::object> fused_attn_bwd(
-    size_t max_seqlen_q, size_t max_seqlen_kv, float attn_scale, float p_dropout, bool set_zero,
-    NVTE_QKV_Layout qkv_layout, NVTE_QKV_Format o_format, NVTE_QKV_Format do_format,
-    NVTE_QKV_Layout dqkv_layout, NVTE_QKV_Format qkv_scale_inv_format,
-    NVTE_QKV_Format do_scale_inv_format, NVTE_Bias_Type bias_type, NVTE_Mask_Type attn_mask_type,
-    NVTE_Softmax_Type softmax_type, const std::vector<int64_t> window_size,
-    bool bottom_right_diagonal, bool deterministic, const at::Tensor cu_seqlens_q,
-    const at::Tensor cu_seqlens_kv, const py::handle Q, const py::handle K, const py::handle V,
-    const py::handle O, const py::handle dO, const at::ScalarType fake_dtype,
-    const std::vector<at::Tensor> Aux_CTX_Tensors,
-    const std::optional<at::Tensor> cu_seqlens_q_padded,
-    const std::optional<at::Tensor> cu_seqlens_kv_padded, py::handle s_quantizer,
-    py::handle dp_quantizer, py::handle dqkv_quantizer, bool cuda_graph);
+std::tuple<at::Tensor, at::Tensor> cu_seqlens_to_actual_seqlens(const at::Tensor &cu_seqlens_q,
+                                                                const at::Tensor &cu_seqlens_kv,
+                                                                int64_t max_batch);
 
 at::Tensor fa_prepare_fwd(at::Tensor qkvi);
 at::Tensor fa_prepare_bwd(at::Tensor q, at::Tensor k, at::Tensor v);
@@ -141,6 +135,10 @@ void copy_to_kv_cache(at::Tensor new_k, at::Tensor new_v, at::Tensor k_cache, at
                       NVTE_QKV_Format kv_format, int b, int max_ctx_len, int max_seq_len,
                       int max_pages_per_seq, bool is_non_paged);
 
+at::Tensor linear_attention_affine_prefix(const at::Tensor &initial_states,
+                                          const at::Tensor &additive, const at::Tensor &transitions,
+                                          const at::Tensor &descriptors);
+
 /***************************************************************************************************
  * GEMM
  **************************************************************************************************/
@@ -155,6 +153,12 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
                              std::optional<CommOverlapType> comm_type = std::nullopt,
                              MaybeTensor extra_output = std::nullopt, bool bulk_overlap = false,
                              float alpha = 1.0f, std::optional<float> beta = std::nullopt);
+
+at::Tensor strided_batched_gemm(py::handle A, bool transa, int64_t batch_dim_a, py::handle B,
+                                bool transb, int64_t batch_dim_b, at::Tensor D, int64_t batch_dim_d,
+                                at::Tensor workspace, bool accumulate, bool use_split_accumulator,
+                                int math_sm_count, float alpha = 1.0f,
+                                std::optional<float> beta = std::nullopt);
 
 void te_atomic_gemm(at::Tensor A, at::Tensor A_scale_inverse, DType A_type,
                     std::vector<int64_t> A_scaling_mode, bool transa, at::Tensor B,
@@ -419,6 +423,18 @@ py::object nvfp4_group_quantize_with_amax(const at::Tensor &tensor, py::handle q
                                           const at::Tensor &columnwise_amax,
                                           std::optional<at::Tensor> tensor_offsets);
 
+/*! @brief Per-group NVFP4 amax of a grouped BF16 tensor without quantizing it.
+ *
+ *  Returns (pre-RHT amax, post-RHT amax), one float32 value per group, as the group
+ *  Hadamard-amax kernel computes them for the RHT recipe. Lets a caller quantize row-wise
+ *  now and column-wise later from the same amax, e.g. when the column-wise copy is
+ *  regenerated in the backward pass.
+ */
+std::tuple<at::Tensor, at::Tensor> nvfp4_group_hadamard_amax(
+    const at::Tensor &tensor, py::handle quantizer, const size_t num_tensors,
+    std::optional<at::Tensor> first_dims, std::optional<at::Tensor> last_dims,
+    std::optional<at::Tensor> tensor_offsets);
+
 py::object group_dequantize(const py::handle &input, DType otype);
 
 py::object bgrad_group_quantize(const at::Tensor &tensor, py::handle quantizer,
@@ -478,24 +494,26 @@ py::object dropout_bwd(const at::Tensor &grad_output, const at::Tensor &mask,
 at::Tensor scaled_softmax_forward(at::Tensor input, float scale_factor);
 
 at::Tensor scaled_softmax_backward(at::Tensor output_grad_, at::Tensor softmax_results_,
-                                   float scale_factor);
+                                   float scale_factor, bool overwrite_output_grads = false);
 
 at::Tensor scaled_masked_softmax_forward(at::Tensor input, at::Tensor mask, float scale_factor);
 
 at::Tensor scaled_masked_softmax_backward(at::Tensor output_grad_, at::Tensor softmax_results_,
-                                          float scale_factor);
+                                          float scale_factor, bool overwrite_output_grads = false);
 
 at::Tensor scaled_upper_triang_masked_softmax_forward(at::Tensor input, float scale_factor);
 
 at::Tensor scaled_upper_triang_masked_softmax_backward(at::Tensor output_grads_,
                                                        at::Tensor softmax_results_,
-                                                       float scale_factor);
+                                                       float scale_factor,
+                                                       bool overwrite_output_grads = false);
 
 at::Tensor scaled_aligned_causal_masked_softmax_forward(at::Tensor input, float scale_factor);
 
 at::Tensor scaled_aligned_causal_masked_softmax_backward(at::Tensor output_grads_,
                                                          at::Tensor softmax_results_,
-                                                         float scale_factor);
+                                                         float scale_factor,
+                                                         bool overwrite_output_grads = false);
 
 /***************************************************************************************************
  * FP8 recipe
@@ -764,6 +782,7 @@ void ep_prepare(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens_pe
 
 void ep_dispatch(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens,
                  at::Tensor topk_weights, at::Tensor recv_tokens, at::Tensor recv_topk_weights,
+                 int64_t top_k, int64_t dispatch_output_per_expert_alignment,
                  std::optional<at::Tensor> tokens_scale_inv = std::nullopt,
                  std::optional<at::Tensor> recv_scale_inv = std::nullopt);
 
@@ -785,12 +804,16 @@ std::vector<at::Tensor> ep_prepare_and_dispatch(
     std::optional<at::Tensor> recv_scale_inv = std::nullopt,
     std::optional<at::Tensor> tokens_scale_inv = std::nullopt);
 
-void ep_combine(at::Tensor handle_mem, at::Tensor expert_out, at::Tensor result);
+void ep_combine(at::Tensor handle_mem, at::Tensor expert_out, at::Tensor result, int64_t top_k,
+                int64_t dispatch_output_per_expert_alignment, at::ScalarType topk_idx_dtype);
 
 void ep_dispatch_bwd(at::Tensor handle_mem, at::Tensor grad, at::Tensor g_recv_topk_weights,
-                     at::Tensor grad_tokens, at::Tensor grad_topk_weights);
+                     at::Tensor grad_tokens, at::Tensor grad_topk_weights, int64_t top_k,
+                     int64_t dispatch_output_per_expert_alignment, at::ScalarType topk_idx_dtype);
 
 void ep_combine_bwd(at::Tensor handle_mem, at::Tensor grad, at::Tensor grad_expert_out,
+                    int64_t top_k, int64_t dispatch_output_per_expert_alignment,
+                    at::ScalarType topk_idx_dtype,
                     std::optional<at::Tensor> grad_scale_inv = std::nullopt,
                     std::optional<at::Tensor> grad_expert_out_scale_inv = std::nullopt);
 

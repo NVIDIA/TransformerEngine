@@ -25,11 +25,47 @@ extern "C" {
  *
  *  Requirements:
  *  - scale_inv is stored in row-major.
- *  - scale_inv size is padded to 128x4 for row-scale and 4x128 for col-scale.
+ *  - Output scale_inv size is padded to 128x4 for row-scale and 4x128 for col-scale.
+ *  - MXFP8 and NVFP4 input scale_inv may omit padding on the outer dimension, while retaining
+ *    contiguous-dimension padding so each scale row is 4-byte aligned. Missing outer-dimension
+ *    padding is filled with zeros during swizzling.
  *  - Input and output scale_inv buffer pointers used by this operation must be 16-byte aligned.
  *  - data is quantized along K-dimension, i.e. 1D-scaling block lies along the K-dimension.
  */
 void nvte_swizzle_scaling_factors(const NVTETensor input, NVTETensor output, cudaStream_t stream);
+
+/*! \brief Pack and swizzle MXFP8 scaling factors for strided batched GEMM.
+ *
+ *  \param[in]     input       Input MXFP8 tensor with compact row-wise scale_inv.
+ *  \param[out]    output      E8M0 tensor for packed, GEMM-swizzled scaling factors.
+ *  \param[in]     batch_dim   GEMM batch dimension. Only the first or penultimate dimension is
+ *                             supported.
+ *  \param[in]     batch_in_features
+ *                             Whether compact scales were produced from a 2D view with batches
+ *                             concatenated in the feature dimension. This is supported only for
+ *                             a penultimate batch dimension.
+ *  \param[in]     stream      CUDA stream used for the operation.
+ *
+ *  Output scales are laid out as [batch0_swizzled_scales][batch1_swizzled_scales]... and are
+ *  intended only for nvte_cublas_gemm_strided_batched_mxfp8.
+ */
+void nvte_pack_mxfp8_scales_for_batched_gemm(const NVTETensor input, NVTETensor output,
+                                             int64_t batch_dim, int batch_in_features,
+                                             cudaStream_t stream);
+
+/*! \brief Pack and swizzle column-wise MXFP8 scaling factors for strided batched GEMM.
+ *
+ *  \param[in]     input       Input MXFP8 tensor with compact column-wise scale_inv.
+ *  \param[out]    output      E8M0 tensor for packed, GEMM-swizzled scaling factors.
+ *  \param[in]     batch_dim   GEMM batch dimension. Only the first or penultimate dimension is
+ *                             supported.
+ *  \param[in]     stream      CUDA stream used for the operation.
+ *
+ *  Output scales are laid out as [batch0_swizzled_scales][batch1_swizzled_scales]... and are
+ *  intended only for nvte_cublas_gemm_strided_batched_mxfp8.
+ */
+void nvte_pack_mxfp8_columnwise_scales_for_batched_gemm(const NVTETensor input, NVTETensor output,
+                                                        int64_t batch_dim, cudaStream_t stream);
 
 /*! \brief Swizzling scaling factors into the required interleaved layout for GEMM
  *
@@ -40,7 +76,10 @@ void nvte_swizzle_scaling_factors(const NVTETensor input, NVTETensor output, cud
  *
  *  Requirements:
  *  - scale_inv is stored in row-major.
- *  - scale_inv size is padded to 128x4 for row-scale and 4x128 for col-scale.
+ *  - Output scale_inv size is padded to 128x4 for row-scale and 4x128 for col-scale.
+ *  - MXFP8 and NVFP4 input scale_inv may omit padding on the outer dimension, while retaining
+ *    contiguous-dimension padding so each scale row is 4-byte aligned. Missing outer-dimension
+ *    padding is filled with zeros during swizzling.
  *  - Input and output scale_inv buffer pointers used by this operation must be 16-byte aligned.
  *  - data is quantized along K-dimension, i.e. 1D-scaling block lies along the K-dimension.
  */

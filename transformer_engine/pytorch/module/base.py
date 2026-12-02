@@ -52,6 +52,7 @@ from ..cpp_extensions.gemm import _NUM_MAX_UB_STREAMS
 from ..quantized_tensor import QuantizedTensor, QuantizedTensorStorage, Quantizer
 from ..tensor.float8_tensor import Float8Quantizer, Float8CurrentScalingQuantizer
 from ..tensor.mxfp8_tensor import MXFP8Quantizer
+from ..tensor.mxfp4_tensor import MXFP4Quantizer
 from ..tensor.nvfp4_tensor import NVFP4Quantizer
 from ..tensor.float8_blockwise_tensor import Float8BlockQuantizer
 from ..tensor.hybrid_tensor import HybridQuantizer
@@ -59,6 +60,7 @@ from ..tensor.identity_tensor import IdentityQuantizer
 from ..tensor.utils import is_custom
 from ..tensor.storage.float8_tensor_storage import Float8TensorStorage
 from ..tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
+from ..tensor.storage.mxfp4_tensor_storage import MXFP4TensorStorage
 from ..tensor.storage.nvfp4_tensor_storage import NVFP4TensorStorage
 from ..tensor.storage.hybrid_tensor_storage import HybridQuantizedTensorStorage
 from ..utils import (
@@ -87,12 +89,24 @@ __all__ = [
 _2X_ACC_FPROP = False
 _2X_ACC_DGRAD = True
 _2X_ACC_WGRAD = True
-_dummy_wgrads = {}
 _ub_communicators = None
 _ub_initialized = False
 _ub_with_cublasmp = False
 _MIN_STREAM_PRIORITY, _MAX_STREAM_PRIORITY = None, None
 layers_atomic_ring_exchange = []
+
+# Default overlap method for each comm+GEMM overlap, named "<ub_name>_<fprop|dgrad|wgrad>"
+_DEFAULT_UB_METHODS = {
+    "ring_exchange": ["qkv_fprop", "fc1_fprop", "proj_dgrad", "fc2_dgrad"],
+    "pipeline": ["proj_fprop", "fc2_fprop"],
+    "bulk": ["qkv_dgrad", "qkv_wgrad", "fc1_dgrad", "fc1_wgrad"],
+    "external": ["proj_wgrad", "fc2_wgrad"],
+}
+_UB_NAMES = list(
+    dict.fromkeys(
+        name.rsplit("_", 1)[0] for names in _DEFAULT_UB_METHODS.values() for name in names
+    )
+)
 
 
 def _get_high_precision_init_val(parameter: torch.Tensor) -> Optional[torch.Tensor]:
@@ -135,36 +149,6 @@ class UserBufferQuantizationMode(Enum):
     FP8 = "fp8"
 
 
-def get_dummy_wgrad(
-    shape: list, dtype: torch.dtype, zero: bool = False, zero_tensor: bool = False
-) -> torch.Tensor:
-    """Returns a dummy tensor of given shape.
-
-    With ``zero=True`` the cached dummy is filled with zeros. Otherwise, with
-    ``zero_tensor=True`` the dummy is a ZeroTensor: it has no storage and adding it costs
-    nothing, e.g. when autograd sums the dummy weight gradients of a weight used more than
-    once in one backward pass.
-    """
-
-    # The dummy goes on the current device (the one the backward pass runs on), and the cache
-    # is keyed by it so that a dummy is never returned for a weight on another device.
-    device = torch.device(te_device_type(), torch.cuda.current_device())
-    if zero_tensor and not zero:
-        return torch._efficientzerotensor(shape, dtype=dtype, device=device)
-    key = (*shape, dtype, device)
-    global _dummy_wgrads
-    if key not in _dummy_wgrads:
-        _dummy_wgrads[key] = torch.empty(
-            shape,
-            dtype=dtype,
-            device=device,
-            requires_grad=False,
-        )
-    if zero:
-        _dummy_wgrads[key].fill_(0)
-    return _dummy_wgrads[key].detach()
-
-
 def initialize_ub(
     shape: list,
     tp_size: int,
@@ -174,6 +158,7 @@ def initialize_ub(
     ub_cfgs: Optional[Union[dict, List[dict]]] = None,
     bootstrap_backend: Union[str, torch.distributed.Backend] = None,
     with_cublasmp: bool = False,
+    ub_names: Optional[List[str]] = None,
 ) -> None:
     r"""
     Initialize the Userbuffers communicator for overlapping tensor-parallel communications with
@@ -273,8 +258,18 @@ def initialize_ub(
     with_cublasmp : bool = False
                     Whether to use cuBlasMp for the all-gather and reduce-scatter overlaps. TE must
                     be compiled with `NVTE_WITH_CUBLASMP=1` for this option to work.
+    ub_names : List[str] = None
+               layer names (the ``ub_name`` of each module) to create communicators for, out of
+               ``["qkv", "proj", "fc1", "fc2"]``. For example, ``["proj"]`` creates only the
+               ``proj_*`` communicators. All layers are initialized when left unset. Modules
+               whose ``ub_name`` is not listed cannot use comm+GEMM overlap.
 
     """
+    if ub_names is not None:
+        invalid_names = [name for name in ub_names if name not in _UB_NAMES]
+        if invalid_names:
+            raise ValueError(f"Invalid ub_names {invalid_names}, must be a subset of {_UB_NAMES}")
+
     # The cuBLASMp backend falls back to a non-multicast algorithm in C++ when multicast is
     # unsupported or disabled (via UB_SKIPMC), so only enforce the multicast requirement for
     # the Userbuffers backend.
@@ -407,18 +402,8 @@ def initialize_ub(
     layers_reduce_scatter_overlap = ["proj_fprop", "fc2_fprop", "qkv_wgrad", "fc1_wgrad"]
     dgrad_reduce_scatter_overlap = ["qkv_dgrad", "fc1_dgrad"]
 
-    # Default overlap methods for layers
-    methods = {
-        "ring_exchange": [
-            "qkv_fprop",
-            "fc1_fprop",
-            "proj_dgrad",
-            "fc2_dgrad",
-        ],
-        "pipeline": ["proj_fprop", "fc2_fprop"],
-        "bulk": ["qkv_dgrad", "qkv_wgrad", "fc1_dgrad", "fc1_wgrad"],
-        "external": ["proj_wgrad", "fc2_wgrad"],
-    }
+    # Copied because user configs and the cuBLASMp backend change methods below
+    methods = {method: list(names) for method, names in _DEFAULT_UB_METHODS.items()}
 
     # AG-RS overlap pairs of layers forming a tensor-parallel block
     ag_rs_pairs = {"qkv_fprop": "proj_fprop", "fc1_fprop": "fc2_fprop"}
@@ -620,6 +605,8 @@ def initialize_ub(
 
         configured_methods = ["ring_exchange", "pipeline", "bulk", "external"]
         for name in (m for k in configured_methods for m in methods[k]):
+            if ub_names is not None and name.rsplit("_", 1)[0] not in ub_names:
+                continue
             ub_cfg = get_default_config(name)
             if user_ub_cfg is not None and name in user_ub_cfg:
                 fp8_buf = (name in layers_all_gather_overlap) or (
@@ -644,6 +631,15 @@ def get_ub(name: str, use_fp8: bool):
     if key not in _ub_communicators:
         raise KeyError(f"UB for {name} with use_fp8={use_fp8} is not registered.")
     return _ub_communicators[key]
+
+
+def check_ub_name_initialized(ub_name: str) -> None:
+    """Raise an error if initialize_ub created no communicators for a layer name."""
+    if not any(name.rsplit("_", 1)[0] == ub_name for name, _ in _ub_communicators):
+        raise RuntimeError(
+            f"initialize_ub() did not create comm+GEMM overlap communicators for '{ub_name}'. "
+            f"If `ub_names` was passed to initialize_ub(), it must include '{ub_name}'."
+        )
 
 
 @torch.compiler.assume_constant_result
@@ -872,6 +868,75 @@ def get_cublasmp_all_gather_output(
     )
 
 
+def _quantized_grad_output_matches(
+    grad_output: QuantizedTensorStorage,
+    quantizer: Optional[Quantizer],
+    *,
+    requires_wgrad: bool,
+) -> bool:
+    """Whether a gradient that arrives quantized can be used as is by a backward that would
+    quantize it with ``quantizer``.
+
+    Only MXFP8 and per-tensor FP8 gradients are used as is, since their data and scales
+    describe the values completely. Other formats depend on quantizer settings that the
+    tensor does not record, such as NVFP4's random Hadamard transform, which wgrad needs on
+    both of its operands. The gradient needs the quantizer's format and FP8 dtype, row-wise
+    data, column-wise data if wgrad is computed, and compact scales if the quantizer keeps
+    compact ones (for example to all-gather the gradient)."""
+
+    if quantizer is None or is_custom(quantizer):
+        return False
+    if isinstance(quantizer, MXFP8Quantizer):
+        if not isinstance(grad_output, MXFP8TensorStorage):
+            return False
+        # The GEMM swizzles compact scales itself, but other consumers of compact scales,
+        # such as the all-gather, would misread swizzled ones.
+        if grad_output._with_gemm_swizzled_scales and not quantizer.optimize_for_gemm:
+            return False
+        has_rowwise = grad_output._rowwise_data is not None
+        has_columnwise = grad_output._columnwise_data is not None
+    elif isinstance(quantizer, (Float8Quantizer, Float8CurrentScalingQuantizer)):
+        if not isinstance(grad_output, Float8TensorStorage):
+            return False
+        # Per-tensor FP8 makes the transpose for column-wise usage from its data.
+        has_rowwise = has_columnwise = grad_output._data is not None
+    else:
+        return False
+    if grad_output._fp8_dtype != quantizer.dtype:
+        return False
+    return has_rowwise and (has_columnwise or not requires_wgrad)
+
+
+def dequantize_unusable_grad_output(
+    ctx: Any,
+    grad_output: torch.Tensor,
+    quantizer: Optional[Quantizer],
+    *,
+    requires_wgrad: bool,
+) -> torch.Tensor:
+    """Dequantize an output gradient that arrives quantized (for example from
+    ``parallel_cross_entropy``) unless the layer's backward can use it as is.
+
+    Call it before the gradient is used: some all-gathers of the wgrad path read the
+    gradient as it arrived rather than the one ``grad_output_preprocess`` returns. ``ctx``
+    provides ``fp8``, ``backward_override``, ``debug`` and ``activation_dtype``."""
+
+    if not isinstance(grad_output, QuantizedTensorStorage) or ctx.debug:
+        return grad_output
+    use_fp8_bwd = ctx.fp8 and ctx.backward_override is None
+    if use_fp8_bwd and _quantized_grad_output_matches(
+        grad_output, quantizer, requires_wgrad=requires_wgrad
+    ):
+        return grad_output
+    warnings.warn(
+        f"Received a quantized gradient ({type(grad_output).__name__}) that this backward "
+        "cannot use as is, since it is not quantized or needs the gradient in another format, "
+        "scale layout or usage; dequantizing it.",
+        stacklevel=2,
+    )
+    return grad_output.dequantize(dtype=ctx.activation_dtype)
+
+
 def _is_weight_workspace_valid(
     workspace: QuantizedTensorStorage,
     quantizer: Quantizer,
@@ -889,7 +954,7 @@ def _is_weight_workspace_valid(
             return False
         if quantizer.columnwise_usage and workspace._columnwise_data is None:
             return False
-    elif isinstance(workspace, NVFP4TensorStorage):
+    elif isinstance(workspace, (NVFP4TensorStorage, MXFP4TensorStorage)):
         if quantizer.rowwise_usage and workspace._rowwise_data is None:
             return False
         if quantizer.columnwise_usage and workspace._columnwise_data is None:
@@ -1023,6 +1088,7 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         self.fp8_meta_tensors_initialized = False
         self.quantizers = {"scaling_fwd": [], "scaling_bwd": []}
         self.tp_group = None
+        self.tp_group_initialized = False
         self.tp_size = 1
         self.sequence_parallel = False
         self.param_init_meta = {}
@@ -1409,7 +1475,7 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         """
         if self.primary_weights_in_fp8:
             return False
-        if isinstance(quantizer, MXFP8Quantizer):
+        if isinstance(quantizer, (MXFP8Quantizer, MXFP4Quantizer)):
             return True
         if isinstance(quantizer, NVFP4Quantizer):
             rows, cols = weight.numel() // weight.shape[-1], weight.shape[-1]
@@ -2078,11 +2144,19 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
             (wgrad, bgrad), _ = self.wgrad_store.pop()
             if not self.fuse_wgrad_accumulation:
                 weight_tensor = noop_cat(self._get_weight_tensors())
-                weight_tensor.grad = wgrad.to(weight_tensor.dtype)
+                wgrad = wgrad.to(weight_tensor.dtype)
+                # Tied parameters and microbatches contribute to the same gradient.
+                if weight_tensor.grad is None:
+                    weight_tensor.grad = wgrad
+                else:
+                    weight_tensor.grad.add_(wgrad)
             if self.use_bias and bgrad is not None and bgrad.numel() != 0:
                 bias_tensor = noop_cat([getattr(self, name) for name in self.bias_names])
+                bgrad = bgrad.to(bias_tensor.dtype)
                 if bias_tensor.grad is None:
-                    bias_tensor.grad = bgrad.to(bias_tensor.dtype)
+                    bias_tensor.grad = bgrad
+                else:
+                    bias_tensor.grad.add_(bgrad)
             del wgrad
             del bgrad
             self._trigger_wgrad_accumulation_and_reduce_hooks()

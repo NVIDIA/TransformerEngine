@@ -14,13 +14,13 @@ import torch
 import transformer_engine_torch as tex
 
 from transformer_engine.common.recipe import Recipe
-from transformer_engine.pytorch.torch_version import torch_version
 
 from transformer_engine.pytorch.device import te_device_type
 from .base import (
+    dequantize_unusable_grad_output,
     fill_userbuffers_buffer_for_all_gather,
     get_cublasmp_all_gather_output,
-    get_dummy_wgrad,
+    check_ub_name_initialized,
     get_ub,
     get_ub_is_fp8,
     is_ub_initialized,
@@ -46,7 +46,6 @@ from ..utils import (
     divide,
     init_method_constant,
     needs_quantized_gemm,
-    assert_dim_for_fp8_exec,
     nvtx_range_pop,
     nvtx_range_push,
     get_nvtx_range_context,
@@ -457,8 +456,6 @@ def _linear_forward_impl(
     inputmat = inp  # Input tensor to save for backward (maybe sharded)
     inputmat_total = None  # Input tensor to pass to GEMM (gathered)
     own_quantized_input = False
-    if fp8:
-        assert_dim_for_fp8_exec(inputmat, weight)
 
     if with_input_all_gather_nccl or ub_overlap_ag_fprop:  # All-gather input tensor
 
@@ -1219,7 +1216,14 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
         # Note: Cast to expected dtype and perform tensor-parallel communication
         # --------------------------------------------------
 
-        # Unmodified grad output tensor
+        # Grad output tensor before communication, which the wgrad path
+        # reuses. A quantized one this backward cannot use is dequantized.
+        grad_output = dequantize_unusable_grad_output(
+            bwd_args,
+            grad_output,
+            grad_output_quantizer,
+            requires_wgrad=bwd_args.requires_wgrad,
+        )
         grad_output_arg = grad_output
 
         # Configure quantizer for grad output tensor
@@ -1712,24 +1716,7 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
             origin_weight_python_object, "grad_added_to_main_grad"
         ):
             origin_weight_python_object.grad_added_to_main_grad = True
-            # Use the param's local shape (sharded under GTP) so the dummy wgrad
-            # matches the saved weight shape; main_grad_func() under GTP returns
-            # an unsharded scratch and would otherwise mismatch.
-            wgrad_shape = list(origin_weight_python_object.shape)
-            if getattr(origin_weight_python_object, "zero_out_wgrad", False):
-                wgrad = get_dummy_wgrad(
-                    wgrad_shape,
-                    origin_weight_python_object.dtype,
-                    zero=True,
-                )
-            else:
-                wgrad = get_dummy_wgrad(
-                    wgrad_shape,
-                    origin_weight_python_object.dtype,
-                    zero_tensor=getattr(
-                        origin_weight_python_object, "zero_tensor_dummy_wgrad", False
-                    ),
-                )
+            wgrad = None
         elif bwd_args.fuse_wgrad_accumulation:
             wgrad = None
     else:
@@ -2006,8 +1993,7 @@ class Linear(TransformerEngineBaseModule):
     symmetric_ar_type : {None, 'multimem_all_reduce', 'two_shot', 'one_shot'}, default = None
                    Type of symmetric memory all-reduce to use during the forward pass.
                    This can help in latency bound communication situations.
-                   Requires PyTorch version 2.7.0 or higher. When set to ``None``, standard all-reduce
-                   is used.
+                   When set to ``None``, standard all-reduce is used.
     save_original_input : bool, default = False
                        If set to ``True``, always saves the original input tensor rather than the
                        cast tensor. In some scenarios, the input tensor is used by multiple modules,
@@ -2125,6 +2111,7 @@ class Linear(TransformerEngineBaseModule):
         ):
             assert is_ub_initialized(), "initialize_ub() must be called before layer construction."
             assert ub_name is not None, f"Comm+GEMM overlap layer '{ub_name}' is not initialized."
+            check_ub_name_initialized(ub_name)
         self.ub_name = ub_name
 
         if using_cublasmp_backend():
@@ -2139,13 +2126,6 @@ class Linear(TransformerEngineBaseModule):
             self.ub_overlap_rs_dgrad = self.ub_overlap_rs_dgrad or self.ub_bulk_dgrad
             self.ub_bulk_dgrad = False
             self.ub_bulk_wgrad = False
-
-        if self.symmetric_ar_type is not None:
-            assert torch_version() >= (
-                2,
-                7,
-                0,
-            ), "Torch version must be at least 2.7 to use symmetric memory"
 
         # Initialize params in FP8
         with_fp8_params = FP8GlobalStateManager.with_fp8_parameters()
@@ -2580,7 +2560,7 @@ class Linear(TransformerEngineBaseModule):
                     use_compiled_op = False
 
             if use_compiled_op:
-                check_gemm_dims(inp, weight_tensor, self.fp8)
+                check_gemm_dims(inp, weight_tensor)
                 out, new_weight_workspace = _linear_op(fwd_args)
             else:
                 out, new_weight_workspace = _linear_eager(
