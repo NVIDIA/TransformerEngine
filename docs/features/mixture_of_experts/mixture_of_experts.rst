@@ -668,6 +668,15 @@ same static capacity to ``ep_bootstrap``.
       expert kernels. See the configurations in
       `tests/pytorch/distributed/run_ep.py <https://github.com/NVIDIA/TransformerEngine/blob/main/tests/pytorch/distributed/run_ep.py>`_.
 
+      The combine direction (the forward combine and the dispatch backward,
+      which sends the token gradients back to the token owners) can also move
+      MXFP8 rows: set ``combine_fwd_quant_recipe`` and
+      ``dispatch_bwd_quant_recipe`` to ``MXFP8BlockScaling()`` in both
+      ``EpConfig`` and ``EpBuffer``. NCCL EP then quantizes each BF16 row on the
+      sender and dequantizes it in the receiver's FP32 reduction, so the tensors
+      that the caller sees stay BF16. This needs a hidden size that is a multiple
+      of 512 and an EP group inside one NVLink domain.
+
       The lower-level ``ep_dispatch`` and ``ep_combine`` functions remain
       available for custom expert code or explicit receive-buffer management.
       ``ep_dispatch`` returns ``(recv_tokens, recv_topk_weights,

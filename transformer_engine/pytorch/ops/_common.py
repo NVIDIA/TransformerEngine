@@ -102,7 +102,12 @@ def validate_ep_buffer(
     }
     # The communication recipes are backend configuration, so compare the format
     # they select rather than the recipe instances themselves.
-    for name in ("dispatch_fwd_quant_recipe", "combine_bwd_quant_recipe"):
+    for name in (
+        "dispatch_fwd_quant_recipe",
+        "combine_bwd_quant_recipe",
+        "combine_fwd_quant_recipe",
+        "dispatch_bwd_quant_recipe",
+    ):
         buffer_recipe = getattr(buffer, name)
         config_recipe = getattr(expected_config, name)
         if type(buffer_recipe) is not type(config_recipe):

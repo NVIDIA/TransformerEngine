@@ -563,7 +563,8 @@ std::vector<at::Tensor> ep_prepare_and_dispatch(
 }
 
 void ep_combine(at::Tensor handle_mem, at::Tensor expert_out, at::Tensor result, int64_t top_k,
-                int64_t dispatch_output_per_expert_alignment, at::ScalarType topk_idx_dtype) {
+                int64_t dispatch_output_per_expert_alignment, at::ScalarType topk_idx_dtype,
+                bool wire_mxfp8) {
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   NVTE_CHECK(expert_out.dim() >= 2, "expert_out must be at least 2D [..., recv_pr, H]");
   NVTE_CHECK(result.dim() >= 2, "result must be at least 2D [..., H]");
@@ -589,13 +590,15 @@ void ep_combine(at::Tensor handle_mem, at::Tensor expert_out, at::Tensor result,
   NVTECommWindow expert_out_win = maybe_make_window(expert_out);
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
                                   get_topk_idx_te_dtype(topk_idx_dtype));
+  layer_cfg.combine_quant = wire_mxfp8 ? NVTE_EP_COMBINE_QUANT_MXFP8 : NVTE_EP_COMBINE_QUANT_NONE;
   nvte_ep_combine_v2(handle_mem_te.data(), expert_out_te.data(), expert_out_win, result_te.data(),
                      &layer_cfg, stream);
 }
 
 void ep_dispatch_bwd(at::Tensor handle_mem, at::Tensor grad, at::Tensor g_recv_topk_weights,
                      at::Tensor grad_tokens, at::Tensor grad_topk_weights, int64_t top_k,
-                     int64_t dispatch_output_per_expert_alignment, at::ScalarType topk_idx_dtype) {
+                     int64_t dispatch_output_per_expert_alignment, at::ScalarType topk_idx_dtype,
+                     bool wire_mxfp8) {
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   NVTE_CHECK(grad.dim() >= 2, "grad must be at least 2D [..., recv_pr, H]");
   NVTE_CHECK(grad_tokens.dim() >= 2, "grad_tokens must be at least 2D [..., H]");
@@ -634,6 +637,8 @@ void ep_dispatch_bwd(at::Tensor handle_mem, at::Tensor grad, at::Tensor g_recv_t
   NVTECommWindow g_recv_w_win = maybe_make_window(g_recv_topk_weights);
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
                                   get_topk_idx_te_dtype(topk_idx_dtype));
+  layer_cfg.dispatch_bwd_quant =
+      wire_mxfp8 ? NVTE_EP_COMBINE_QUANT_MXFP8 : NVTE_EP_COMBINE_QUANT_NONE;
   nvte_ep_dispatch_bwd_v2(handle_mem_te.data(), grad_te.data(), grad_win, g_recv_w_te.data(),
                           g_recv_w_win, grad_tokens_te.data(), grad_topk_w_te.data(), &layer_cfg,
                           stream);
@@ -745,12 +750,13 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("tokens_scale_inv") = std::nullopt, py::call_guard<py::gil_scoped_release>());
   m.def("ep_combine", &ep_combine, "EP combine", py::arg("handle_mem"), py::arg("expert_out"),
         py::arg("result"), py::arg("top_k"), py::arg("dispatch_output_per_expert_alignment"),
-        py::arg("topk_idx_dtype"), py::call_guard<py::gil_scoped_release>());
+        py::arg("topk_idx_dtype"), py::arg("wire_mxfp8") = false,
+        py::call_guard<py::gil_scoped_release>());
   m.def("ep_dispatch_bwd", &ep_dispatch_bwd, "EP dispatch backward", py::arg("handle_mem"),
         py::arg("grad"), py::arg("g_recv_topk_weights"), py::arg("grad_tokens"),
         py::arg("grad_topk_weights"), py::arg("top_k"),
         py::arg("dispatch_output_per_expert_alignment"), py::arg("topk_idx_dtype"),
-        py::call_guard<py::gil_scoped_release>());
+        py::arg("wire_mxfp8") = false, py::call_guard<py::gil_scoped_release>());
   m.def("ep_combine_bwd", &ep_combine_bwd, "EP combine backward", py::arg("handle_mem"),
         py::arg("grad"), py::arg("grad_expert_out"), py::arg("top_k"),
         py::arg("dispatch_output_per_expert_alignment"), py::arg("topk_idx_dtype"),

@@ -121,6 +121,35 @@ class EpConfig:
     # combined gradient backward; ``None`` moves BF16 both ways.
     dispatch_fwd_quant_recipe: Optional["Recipe"] = None
     combine_bwd_quant_recipe: Optional["Recipe"] = None
+    # Wire formats of the combine-direction transfers: the forward combine and the dispatch
+    # backward (token grads sent back to the token owners). ``None`` moves BF16; an
+    # ``MXFP8BlockScaling`` recipe makes NCCL EP quantize each BF16 row on the sender and
+    # dequantize it in the receiver's FP32 reduction. Inputs and outputs stay BF16.
+    combine_fwd_quant_recipe: Optional["Recipe"] = None
+    dispatch_bwd_quant_recipe: Optional["Recipe"] = None
+
+
+# MXFP8 combine packs each row as [FP8 hidden | E8M0 hidden/32]; NCCL EP needs it 16-byte aligned.
+_MXFP8_COMBINE_HIDDEN_ALIGN = 512
+
+
+def _validate_combine_wire_recipe(name: str, recipe: Optional["Recipe"], hidden_dim: int) -> None:
+    """Check a combine-direction wire recipe (``combine_fwd_quant_recipe`` or
+    ``dispatch_bwd_quant_recipe``). NCCL EP checks the rest at the first call: a high-throughput
+    group in one NVLink domain and a CUDA 12.8+ build."""
+    if recipe is None:
+        return
+    from ..common.recipe import MXFP8BlockScaling
+
+    if not isinstance(recipe, MXFP8BlockScaling):
+        raise NotImplementedError(
+            f"EP {name} supports MXFP8BlockScaling only; got {type(recipe).__name__}."
+        )
+    if hidden_dim % _MXFP8_COMBINE_HIDDEN_ALIGN != 0:
+        raise ValueError(
+            f"EP {name}=MXFP8BlockScaling requires hidden_dim to be a multiple of "
+            f"{_MXFP8_COMBINE_HIDDEN_ALIGN} (got {hidden_dim})."
+        )
 
 
 def _atexit_finalize() -> None:
@@ -312,6 +341,13 @@ class EpBuffer:
     Use one EpBuffer per concurrently-in-flight call (e.g. per PP-1F1B microbatch).
     ``alignment`` defaults to 256 tokens per expert to support grouped MLP
     fusion. ``recv_capacity_per_rank`` must accommodate the padded token counts.
+
+    ``combine_fwd_quant_recipe`` and ``dispatch_bwd_quant_recipe`` select the wire format of the
+    forward combine and of the dispatch backward. ``None`` (default) moves BF16.
+    ``MXFP8BlockScaling`` makes NCCL EP send each BF16 row as MXFP8 (E4M3 data and one E8M0
+    scale per 32 values) and dequantize it in the receiver's FP32 reduction, so the caller
+    tensors stay BF16. MXFP8 needs ``hidden_dim % 512 == 0``, an EP group in one NVLink
+    domain, and NCCL EP built with CUDA 12.8 or newer.
     """
 
     __slots__ = (
@@ -332,6 +368,8 @@ class EpBuffer:
         "total_recv_tokens",
         "dispatch_fwd_quant_recipe",
         "combine_bwd_quant_recipe",
+        "combine_fwd_quant_recipe",
+        "dispatch_bwd_quant_recipe",
     )
 
     def __init__(
@@ -346,6 +384,8 @@ class EpBuffer:
         device: Optional[torch.device] = None,
         dispatch_fwd_quant_recipe: Optional["Recipe"] = None,
         combine_bwd_quant_recipe: Optional["Recipe"] = None,
+        combine_fwd_quant_recipe: Optional["Recipe"] = None,
+        dispatch_bwd_quant_recipe: Optional["Recipe"] = None,
     ) -> None:
         if not _BOOTSTRAPPED:
             raise RuntimeError("EpBuffer requires ep_bootstrap() to be called first.")
@@ -374,6 +414,14 @@ class EpBuffer:
         self.zero_copy = bool(tex.ep_get_zero_copy())
         self.dispatch_fwd_quant_recipe = dispatch_fwd_quant_recipe
         self.combine_bwd_quant_recipe = combine_bwd_quant_recipe
+        _validate_combine_wire_recipe(
+            "combine_fwd_quant_recipe", combine_fwd_quant_recipe, self.hidden_dim
+        )
+        _validate_combine_wire_recipe(
+            "dispatch_bwd_quant_recipe", dispatch_bwd_quant_recipe, self.hidden_dim
+        )
+        self.combine_fwd_quant_recipe = combine_fwd_quant_recipe
+        self.dispatch_bwd_quant_recipe = dispatch_bwd_quant_recipe
 
         size_bytes = tex.ep_handle_mem_size(self.top_k, self.alignment)
         self.handle_mem = torch.empty(int(size_bytes), dtype=torch.uint8, device=device)
@@ -517,8 +565,9 @@ def _combine_op(
     top_k: int,
     alignment: int,
     topk_idx_dtype: torch.dtype,
+    wire_mxfp8: bool = False,
 ) -> None:
-    tex.ep_combine(handle_mem, expert_out, result, top_k, alignment, topk_idx_dtype)
+    tex.ep_combine(handle_mem, expert_out, result, top_k, alignment, topk_idx_dtype, wire_mxfp8)
 
 
 @_combine_op.register_fake
@@ -540,6 +589,7 @@ def _dispatch_bwd_op(
     top_k: int,
     alignment: int,
     topk_idx_dtype: torch.dtype,
+    wire_mxfp8: bool = False,
 ) -> None:
     tex.ep_dispatch_bwd(
         handle_mem,
@@ -550,6 +600,7 @@ def _dispatch_bwd_op(
         top_k,
         alignment,
         topk_idx_dtype,
+        wire_mxfp8,
     )
 
 
@@ -638,7 +689,13 @@ def _ep_dispatch_raw(
 def _ep_combine_raw(buffer: "EpBuffer", expert_out: torch.Tensor, result: torch.Tensor) -> None:
     """Raw combine; no autograd. Caller pre-weights expert_out."""
     tex.ep_combine(
-        buffer.handle_mem, expert_out, result, buffer.top_k, buffer.alignment, buffer.topk_idx_dtype
+        buffer.handle_mem,
+        expert_out,
+        result,
+        buffer.top_k,
+        buffer.alignment,
+        buffer.topk_idx_dtype,
+        buffer.combine_fwd_quant_recipe is not None,
     )
 
 
@@ -662,6 +719,8 @@ class _DispatchState:
     hidden_dim: int
     eager: bool
     is_scaled: bool
+    # Send the token grads back as MXFP8 (buffer.dispatch_bwd_quant_recipe is set).
+    bwd_wire_mxfp8: bool
 
 
 def _ep_prepare_and_dispatch_fwd(
@@ -769,6 +828,7 @@ def _ep_prepare_and_dispatch_fwd(
         hidden_dim=hidden,
         eager=eager,
         is_scaled=is_scaled,
+        bwd_wire_mxfp8=buffer.dispatch_bwd_quant_recipe is not None,
     )
     # For scaled inputs the expert-major recv data + scales are wrapped into a per-expert
     # GroupedTensor so downstream grouped GEMM and autograd see a proper quantized grouped tensor.
@@ -812,6 +872,7 @@ def _ep_dispatch_bwd(
             grad_tokens,
             grad_topk_weights,
             *state.layer_args,
+            state.bwd_wire_mxfp8,
         )
     else:
         torch.ops.transformer_engine_ep.dispatch_bwd(
@@ -821,6 +882,7 @@ def _ep_dispatch_bwd(
             grad_tokens,
             grad_topk_weights,
             *state.layer_args,
+            state.bwd_wire_mxfp8,
         )
     return (
         grad_tokens.view(state.tokens_shape),
@@ -920,10 +982,13 @@ def _ep_combine_fwd(
     eager = buffer.eager
     device = expert_out.device
     result = torch.empty(num_local_tokens, buffer.hidden_dim, dtype=expert_out.dtype, device=device)
+    wire_mxfp8 = buffer.combine_fwd_quant_recipe is not None
     if eager:
-        tex.ep_combine(handle_mem, expert_out, result, *layer_args)
+        tex.ep_combine(handle_mem, expert_out, result, *layer_args, wire_mxfp8)
     else:
-        torch.ops.transformer_engine_ep.combine(handle_mem, expert_out, result, *layer_args)
+        torch.ops.transformer_engine_ep.combine(
+            handle_mem, expert_out, result, *layer_args, wire_mxfp8
+        )
     state = _CombineState(
         handle_mem=handle_mem,
         layer_args=layer_args,
@@ -1225,7 +1290,9 @@ def ep_dispatch(
     the symm-mem pool, which is not CUDA-graph capturable; pass persistent buffers to capture a graph.
 
     Returns (recv_tokens, recv_topk_weights, tokens_per_expert); tokens_per_expert is non-diff. See
-    ``buffer.total_recv_tokens`` for the per-step recv total.
+    ``buffer.total_recv_tokens`` for the per-step recv total. When the buffer's
+    ``dispatch_bwd_quant_recipe`` is set, the backward sends the token grads back as MXFP8 and
+    the grad of ``tokens`` is still BF16.
     """
     if topk_weights.dtype is not torch.float32:
         raise TypeError(
@@ -1283,7 +1350,8 @@ def ep_combine(
     the grad target per step and forbids a caller-supplied buffer. Under zero-copy, leaving it None
     allocates from the symm-mem pool, which is not CUDA-graph capturable; pass a persistent buffer to
     capture a graph. Result shape is (num_local_tokens, hidden_dim); num_local_tokens defaults to
-    buffer.max_tokens_per_rank.
+    buffer.max_tokens_per_rank. When the buffer's ``combine_fwd_quant_recipe`` is set, the rows
+    travel as MXFP8 and the result is still BF16.
     """
     _require_bf16("expert_out", expert_out)
     if buffer.eager and grad_out is not None:
