@@ -66,9 +66,17 @@ def setup_common_extension() -> CMakeExtension:
         f"-DCUDNN_FRONTEND_INCLUDE_DIR={cudnn_frontend_include_path()}",
     ]
 
-    with_cutedsl = bool(int(os.getenv("NVTE_WITH_CUTEDSL", "0")))
+    with_cutedsl = bool(int(os.getenv("NVTE_WITH_CUTEDSL", "1")))
     if with_cutedsl:
-        tvm_ffi_include_dir = metadata.distribution("apache-tvm-ffi").locate_file("tvm_ffi/include")
+        try:
+            tvm_ffi = metadata.distribution("apache-tvm-ffi")
+        except metadata.PackageNotFoundError as e:
+            raise RuntimeError(
+                "apache-tvm-ffi is required to build Transformer Engine with the CuTeDSL backend. "
+                "Install it with `pip install apache-tvm-ffi`, or set NVTE_WITH_CUTEDSL=0 to "
+                "build without the backend."
+            ) from e
+        tvm_ffi_include_dir = tvm_ffi.locate_file("tvm_ffi/include")
         cmake_flags.append(f"-DTVM_FFI_INCLUDE_DIR={tvm_ffi_include_dir}")
         cmake_flags.append("-DNVTE_WITH_CUTEDSL=ON")
     else:
@@ -137,6 +145,10 @@ def setup_requirements() -> Tuple[List[str], List[str]]:
         "packaging",
     ]
     test_reqs: List[str] = ["pytest>=8.2.1"]
+
+    # The CuTeDSL backend compiles its kernels at runtime
+    if bool(int(os.getenv("NVTE_WITH_CUTEDSL", "1"))):
+        install_reqs.extend(["apache-tvm-ffi>=0.1.12", "nvidia-cutlass-dsl>=4.8.0"])
 
     # Framework-specific requirements
     if not bool(int(os.getenv("NVTE_RELEASE_BUILD", "0"))):

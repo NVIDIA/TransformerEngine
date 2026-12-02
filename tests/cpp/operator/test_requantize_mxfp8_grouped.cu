@@ -291,7 +291,7 @@ void expect_bytes_equal(const std::string &name, const void *actual_dptr,
 
 bool cutedsl_backend_env_enabled() {
   const char *flag = std::getenv("NVTE_ENABLE_CUTEDSL_BACKEND");
-  return flag != nullptr && std::atoi(flag) != 0;
+  return flag == nullptr || flag[0] == '\0' || std::atoi(flag) != 0;
 }
 
 // Selects the CuTeDSL or CUDA kernels while in scope, then restores the
@@ -428,7 +428,8 @@ TEST(GroupedRequantizeTest, SpecialValuesMatchGeneralKernel) {
     GTEST_SKIP();
   }
   if (!nvte_is_cutedsl_backend_built() || !cutedsl_backend_env_enabled()) {
-    GTEST_SKIP() << "Needs the CuTeDSL backend (NVTE_ENABLE_CUTEDSL_BACKEND=1).";
+    GTEST_SKIP() << "Needs the CuTeDSL backend (built with NVTE_WITH_CUTEDSL=1 and not "
+                    "disabled by NVTE_ENABLE_CUTEDSL_BACKEND=0).";
   }
   // An odd number of live 128 x 128 tiles, an empty member and a capacity tail.
   const auto shape_info = make_shape_info({"Special", {{256, 384}, {0, 384}, {128, 384}}, 512});

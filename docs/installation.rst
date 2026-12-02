@@ -16,6 +16,8 @@ Prerequisites
 3. |driver link|_ supporting CUDA 12.1 or later.
 4. `cuDNN 9.12 <https://developer.nvidia.com/cudnn>`__ or later.
 5. `cuDNN Frontend 1.31.0 <https://pypi.org/project/nvidia-cudnn-frontend/>`__ or later.
+6. `apache-tvm-ffi 0.1.12 <https://pypi.org/project/apache-tvm-ffi/>`__ or later, to build the
+   CuTeDSL backend. Set :envvar:`NVTE_WITH_CUTEDSL` to ``0`` to build without it.
 
 PyTorch and JAX cuDNN attention require ``nvidia-cudnn-frontend`` version
 1.31.0 or later. JAX builds pin the runtime dependency to the frontend version
