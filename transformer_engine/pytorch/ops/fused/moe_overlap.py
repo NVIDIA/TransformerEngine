@@ -101,20 +101,8 @@ class FusedMoE(FusedOperation):
     @classmethod
     def is_supported(cls) -> bool:
         """Whether this fused operation can run on the current system."""
-        # TODO(phuonguyen): once the kernels and the overlap signals are upstreamed into cuDNN and
-        # NCCL EP, gate this on their minimum versions instead of the kernel path and interface
-        # check.
-        if not _moe_overlap_available() or _gemm_interface_reason() is not None:
-            return False
-        if get_device_compute_capability() != (10, 7):
-            return GroupedMLP_CuTeGEMMGLUBf16.is_supported()
-        # SM 10.7 has no BF16 cuDNN GLU kernels; the EP GEMMs replace them, and this op takes only
-        # the cuDNN wgrad kernel.
-        try:
-            kernel = GroupedMLP_CuTeGEMMGLUBf16.grouped_gemm_wgrad_kernel()
-        except ImportError:
-            return False
-        return getattr(kernel, "supports_bf16_canonical_layouts", False)
+        # TODO(phuonguyen): gate on the cuDNN FE minimum version once the kernels are upstreamed.
+        return _moe_overlap_available()
 
     def __init__(
         self,
@@ -467,11 +455,9 @@ class FusedMoE(FusedOperation):
             hidden,
         )
         # The columnwise grad_gemm_out feeds the FC1 weight gradient and act_out the FC2 one, so
-        # the call writes neither for a frozen weight (the columnwise grad_gemm_out only where the
-        # cuDNN FE dGLU can leave it out).
-        grad_gemm_columnwise = fc1_ctx.weight_requires_grad or not _dglu_skips_column_outputs()
+        # the call writes neither for a frozen weight.
         grad_gemm = empty(
-            operands.gemm_both if grad_gemm_columnwise else operands.gemm_rowwise, 2 * ffn
+            operands.gemm_both if fc1_ctx.weight_requires_grad else operands.gemm_rowwise, 2 * ffn
         )
         act_col = empty(operands.gemm_columnwise, ffn) if fc2_ctx.weight_requires_grad else None
         grad_recv_weights = torch.empty(rows, dtype=torch.float32, device=device)
@@ -703,27 +689,6 @@ class _MxFp8WeightOperands(NamedTuple):
     columnwise: Optional[MXFP8TensorStorage] = None
 
 
-def _gemm_interface_reason(mxfp8: bool = False) -> Optional[str]:
-    """Why the EP grouped GEMM kernel tree does not match Transformer Engine, or ``None``."""
-    try:
-        from ....common.CuTeDSL.ep_gemm._loader import (  # pylint: disable=import-outside-toplevel
-            gemm_interface_reason,
-        )
-    except ImportError as err:
-        return f"the CuTeDSL EP grouped GEMMs cannot be imported: {err}"
-    # PyTorch passes int64 expert counts and offsets.
-    return gemm_interface_reason(mxfp8, int64_offsets=True)
-
-
-def _dglu_skips_column_outputs() -> bool:
-    """Whether the cuDNN FE MXFP8 dGLU can leave out the columnwise grad_gemm_out."""
-    from ....common.CuTeDSL.ep_gemm._loader import (  # pylint: disable=import-outside-toplevel
-        dglu_skips_column_outputs,
-    )
-
-    return dglu_skips_column_outputs()
-
-
 def _mxfp8_quantizer(*, rowwise: bool, columnwise: bool, swizzled: bool) -> MXFP8Quantizer:
     """E4M3 quantizer of the MXFP8 EP transport and GEMM operands; it makes internal storages."""
     quantizer = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=rowwise, columnwise=columnwise)
@@ -844,9 +809,9 @@ def _moe_overlap_unsupported_reason(
 ) -> Optional[str]:
     """Why a ``Sequential`` of ``MoeDispatch``, ``GroupedLinear``, ``ScaledSwiGLU``,
     ``GroupedLinear`` and ``MoeCombine`` built with these settings does not run as one
-    ``FusedMoE``, or ``None`` when it does. The reason names an unsupported setting or the
-    grouped GEMM backend failing to load on this device. It only queries the device and the
-    static settings; those that can change between calls are checked when the op runs.
+    ``FusedMoE``, or ``None`` when it does. The reason names an unsupported setting. It only
+    queries the device and the static settings; those that can change between calls are checked
+    when the op runs.
 
     Parameters
     ----------
@@ -872,16 +837,9 @@ def _moe_overlap_unsupported_reason(
         They must be MXFP8 and need the ``MXFP8BlockScaling`` recipe.
     """
     if not FusedMoE.is_supported():
-        reason = (
-            "needs SM 10.0, 10.3 or 10.7, NVTE_ENABLE_CUTEDSL_BACKEND=1, NVTE_MOE_OVERLAP=1 and"
-            " the BF16 cuDNN grouped GEMM kernels"
-        )
-        mismatch = _gemm_interface_reason() if _moe_overlap_available() else None
-        return f"{reason}: {mismatch}" if mismatch else reason
+        return "needs SM 10.0, 10.3 or 10.7, NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1"
     if config.payload_dtype is not torch.bfloat16:
         return "needs a BF16 payload"
-    # TODO(phuonguyen): the cuDNN FE grouped GEMMs have no tail-tile kernels, so every expert must
-    # pad to a full 256-row tile. Accept 64/128 alignment again once tail-tiles land.
     if config.alignment != _TILE:
         return f"the EP alignment must be {_TILE}"
     if config.zero_copy:
@@ -889,11 +847,6 @@ def _moe_overlap_unsupported_reason(
     if recipe is not None:
         if not isinstance(recipe, MXFP8BlockScaling):
             return "quantized GEMMs other than MXFP8BlockScaling are not supported"
-        if not GroupedMLP_CuTeGEMMGLU.is_supported():
-            return "MXFP8 needs the MXFP8 cuDNN grouped GEMM kernels"
-        mismatch = _gemm_interface_reason(mxfp8=True)
-        if mismatch:
-            return mismatch
         if recipe.fp8_format != Format.E4M3 or recipe.backward_override is not None:
             return "MXFP8 needs fp8_format E4M3 and no backward_override"
         # MXFP8 FusedMoE quantizes the EP transport itself, so the transport recipes need not be

@@ -7,7 +7,6 @@
 # pylint: disable=wrong-import-position
 
 import ctypes
-import importlib
 import os
 
 import pytest
@@ -21,7 +20,6 @@ if os.environ.get("NVTE_MOE_OVERLAP", "0") == "0":
 import tvm_ffi
 
 from transformer_engine.common.CuTeDSL.ep_gemm import (
-    _loader,
     combine_gemm,
     dispatch_gemm,
     wgrad_gemm,
@@ -148,7 +146,6 @@ def _run_gemm(
     [
         (TILE, False, [2 * TILE, TILE, 0, 3 * TILE]),
         (TILE, True, [2 * TILE, TILE, 0, 3 * TILE]),
-        # TODO(phuonguyen): add the 64/128 alignment cases once cuDNN FE has tail-tile kernels.
     ],
 )
 @pytest.mark.parametrize("tail_clusters", [0, 4])
@@ -160,8 +157,6 @@ def test_dispatch_gemm_matches_reference(
     """Grouped GEMM over padded slabs matches a float32 reference, also with experts padded to
     fewer rows than a tile, with a tail launch sharing the tiles, with the dispatch-written
     layout and with int64 row ends; rows past the last expert stay 0."""
-    if int64_offsets and not _loader.int64_offsets_supported():
-        pytest.skip("the cuDNN frontend takes int32 expert offsets only")
     args = (rows_per_expert, rows_alignment, mxfp8)
     a, b, alpha, prob, c, d, claims = _run_gemm(*args, tail_clusters, device_layout, int64_offsets)
     if tail_clusters:
@@ -181,19 +176,6 @@ def test_dispatch_gemm_matches_reference(
         err = (got[:used].float() - ref[:used]).abs() / ref[:used].abs().clamp_min(1e-6)
         assert err.max() <= tol
         assert torch.count_nonzero(got[used:]) == 0
-
-
-def test_int64_offsets_needs_frontend_support(monkeypatch):
-    """A cuDNN frontend without INT64_OFFSETS is refused for int64 expert offsets only."""
-    monkeypatch.delattr(importlib.import_module(_loader._PKG), "INT64_OFFSETS", raising=False)
-    _loader._gemm_interface_reason.cache_clear()
-    try:
-        assert "INT64_OFFSETS" in (_loader.gemm_interface_reason(int64_offsets=True) or "")
-        assert "INT64_OFFSETS" not in (_loader.gemm_interface_reason() or "")
-        with pytest.raises(RuntimeError, match="INT64_OFFSETS"):
-            _loader.offsets_dtype(True)
-    finally:
-        _loader._gemm_interface_reason.cache_clear()
 
 
 def _run_combine(rows_per_expert, rows_alignment, mxfp8, backward):
@@ -242,7 +224,6 @@ def _run_combine(rows_per_expert, rows_alignment, mxfp8, backward):
         (False, True, TILE, [2 * TILE, TILE, 0, 3 * TILE]),
         (True, False, TILE, [2 * TILE, TILE, 0, 3 * TILE]),
         (True, True, TILE, [2 * TILE, TILE, 0, 3 * TILE]),
-        # TODO(phuonguyen): add the 128 alignment case once cuDNN FE has tail-tile kernels.
     ],
 )
 def test_combine_gemm_matches_reference(backward, mxfp8, rows_alignment, rows_per_expert):
@@ -270,17 +251,12 @@ def _run_wgrad(rows_per_expert, mxfp8, fp32_out, accumulate, n=512, kernel_class
     m, experts = 256, len(rows_per_expert)
     rows = sum(rows_per_expert) + TILE  # spare tile: the capacity exceeds the rows in use
     routed = sum(rows_per_expert)
-    args = (rows, m, n, experts, 8, fp32_out, accumulate, False, 0, mxfp8, False, TILE, routed)
+    args = (rows, m, n, experts, 8, fp32_out, accumulate, False, 0, mxfp8, TILE, routed)
     if kernel_class is not None:
         assert isinstance(wgrad_gemm.build_kernel(wgrad_gemm._config(*args)), kernel_class)
     name = f"test_ep_wgrad_{rows}_{n}_{int(mxfp8)}_{int(fp32_out)}_{int(accumulate)}"
     assert wgrad_gemm.get_ep_wgrad_function(name, *args)
-    launches = [tvm_ffi.get_global_func(name)]
-    if mxfp8 and wgrad_gemm.get_ep_wgrad_reads_descriptors(*args):
-        # A descriptors-only launch writes the per-expert descriptors the GEMM launch reads.
-        desc = (rows, m, n, experts, 1, fp32_out, accumulate, False, 0, mxfp8, True, TILE, routed)
-        assert wgrad_gemm.get_ep_wgrad_function(name + "_desc", *desc)
-        launches.insert(0, tvm_ffi.get_global_func(name + "_desc"))
+    launch = tvm_ffi.get_global_func(name)
 
     gen = torch.Generator(device=device).manual_seed(7)
     dtype = torch.float8_e4m3fn if mxfp8 else torch.bfloat16
@@ -304,14 +280,13 @@ def _run_wgrad(rows_per_expert, mxfp8, fp32_out, accumulate, n=512, kernel_class
     # Shared tile counter the launches claim from; the kernel does not reset it.
     counter = torch.zeros(1, dtype=torch.int32, device=device)
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-    for gemm in launches:
-        if mxfp8:
-            gemm(
-                grad, x, _unit_e8m0(rows * m // 32, device), _unit_e8m0(rows * n // 32, device),
-                weight_grad, ends, workspace, counter, stream,
-            )  # fmt: skip
-        else:
-            gemm(grad, x, weight_grad, ends, workspace, counter, stream)
+    if mxfp8:
+        launch(
+            grad, x, _unit_e8m0(rows * m // 32, device), _unit_e8m0(rows * n // 32, device),
+            weight_grad, ends, workspace, counter, stream,
+        )  # fmt: skip
+    else:
+        launch(grad, x, weight_grad, ends, workspace, counter, stream)
     torch.cuda.synchronize()
     base = init if accumulate else torch.zeros_like(init)
     return grad.float(), x.float(), base, weight_grad.float()

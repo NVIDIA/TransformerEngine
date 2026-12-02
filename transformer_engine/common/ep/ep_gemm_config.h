@@ -249,25 +249,20 @@ struct EpCombineGemmConfig {
 struct EpWgradConfig {
   static constexpr const char *kEntrypointName = "get_ep_wgrad_function";
   static constexpr const char *kLayoutName = "get_ep_wgrad_workspace_layout";
-  static constexpr const char *kDescriptorsName = "get_ep_wgrad_reads_descriptors";
 
   size_t rows;  // receive capacity
   size_t m;     // rows of each expert's weight gradient
   size_t n;     // columns of each expert's weight gradient
   size_t num_experts;
-  int num_clusters;            // persistent clusters
-  bool fp32_out;               // FP32 instead of BF16 weight gradient
-  bool accumulate;             // add to the weight gradient instead of writing it
-  bool wait_primary_at_start;  // wait for the kernel before it ahead of any load
-  size_t signal_unit_tokens;   // wait for every dispatch flag of this many rows, 0: none
-  // Operand scaling: delayed for BF16, MXFP8 1D for MXFP8. With MXFP8 the GEMM launches of some
-  // weight gradients (reads_descriptors) read the per-expert descriptors that one launch with
-  // descriptors_only writes into the workspace first.
-  NVTEScalingMode scaling_mode;
-  bool descriptors_only;
-  size_t token_alignment;      // rows per expert slab are a multiple of it
-  size_t routed_tokens;        // rows a rank receives at capacity under uniform routing, unpadded
-  bool int64_offsets = false;  // the row ends are int64 instead of int32
+  int num_clusters;              // persistent clusters
+  bool fp32_out;                 // FP32 instead of BF16 weight gradient
+  bool accumulate;               // add to the weight gradient instead of writing it
+  bool wait_primary_at_start;    // wait for the kernel before it ahead of any load
+  size_t signal_unit_tokens;     // wait for every dispatch flag of this many rows, 0: none
+  NVTEScalingMode scaling_mode;  // operand scaling: delayed for BF16, MXFP8 1D for MXFP8
+  size_t token_alignment;        // rows per expert slab are a multiple of it
+  size_t routed_tokens;          // rows a rank receives at capacity under uniform routing, unpadded
+  bool int64_offsets = false;    // the row ends are int64 instead of int32
 
   bool is_mxfp8() const { return scaling_mode == NVTE_MXFP8_1D_SCALING; }
 
@@ -277,7 +272,7 @@ struct EpWgradConfig {
         static_cast<int64_t>(rows), static_cast<int64_t>(m), static_cast<int64_t>(n),
         static_cast<int64_t>(num_experts), num_clusters, fp32_out, accumulate,
         wait_primary_at_start, static_cast<int64_t>(signal_unit_tokens),
-        static_cast<int64_t>(scaling_mode), descriptors_only, static_cast<int64_t>(token_alignment),
+        static_cast<int64_t>(scaling_mode), static_cast<int64_t>(token_alignment),
         static_cast<int64_t>(routed_tokens), int64_offsets);
   }
 
@@ -291,19 +286,6 @@ struct EpWgradConfig {
 
   // total_bytes and the byte offset of the claim counter.
   std::optional<WorkspaceLayout> workspace_layout() const { return query_layout(*this); }
-
-  // Whether the GEMM launches read the per-expert descriptors of a descriptors_only launch, kept
-  // per configuration once found. Without an answer, the added and FP32 ones read them.
-  bool reads_descriptors() const {
-    static auto &cache = KeyedCache<bool>::create();
-    return cache
-        .get(to_key(),
-             [&]() -> std::optional<bool> {
-               auto result = call_entry(kDescriptorsName, *this);
-               return result.has_value() ? result->template try_cast<bool>() : std::nullopt;
-             })
-        .value_or(is_mxfp8() && (accumulate || fp32_out));
-  }
 };
 
 }  // namespace ep

@@ -27,7 +27,6 @@ from ._loader import (
     CLUSTER_MN,
     MMA_TILER_MN,
     SF_VEC_SIZE,
-    bf16_wgrad_waits_on_signal,
     fake_tensor,
     fp8_fake,
     import_gemm_modules,
@@ -67,8 +66,8 @@ class WgradConfig:
     @property
     def waits_on_signal(self) -> bool:
         """Whether each tile waits for the dispatch flags of its rows instead of the kernel before
-        it: BF16 with a cuDNN frontend that has the wait."""
-        return self.signal_unit_tokens > 0 and not self.mxfp8 and bf16_wgrad_waits_on_signal()
+        it."""
+        return self.signal_unit_tokens > 0
 
     @property
     def wide(self) -> bool:
@@ -76,8 +75,7 @@ class WgradConfig:
         whose shape it implements, with no wait on the dispatch flags."""
         if self.mxfp8 or self.accumulate or self.fp32_out or self.waits_on_signal:
             return False
-        kernel_class = wide_bf16_wgrad_kernel()
-        return kernel_class is not None and kernel_class.can_implement(self.m, self.n)
+        return wide_bf16_wgrad_kernel().can_implement(self.m, self.n)
 
 
 def _mxfp8_kernels():
@@ -129,14 +127,6 @@ def _global_descriptor_kernel(cfg: WgradConfig):
     ):
         return reuse
     return dense
-
-
-def reads_descriptors(cfg: WgradConfig) -> bool:
-    """Whether the launches of ``cfg`` read per-expert descriptors from a ``descriptors_only``
-    launch."""
-    del cfg
-    # The cuDNN FE stock kernel builds its per-expert descriptors in its own helper kernel.
-    return False
 
 
 def build_kernel(cfg: WgradConfig):
@@ -276,22 +266,14 @@ def _compile(cfg: WgradConfig):
 
     if not cfg.signal_unit_tokens:
         return compile_launch(launch, *fakes)
-    waits_on_signal = cfg.waits_on_signal
 
     @cute.jit
     def launch_signal(grad, x, weight_grad, expert_row_ends, workspace, counter, signal, stream):
         a, b, out = views(grad, x, weight_grad)
-        if cutlass.const_expr(waits_on_signal):
-            kernel(
-                a, b, out, expert_row_ends, workspace, num_clusters, stream,
-                scheduler_counter=counter, streaming_signal=signal,
-            )  # fmt: skip
-        else:
-            # A cuDNN frontend without the wait: the flags go unread.
-            kernel(
-                a, b, out, expert_row_ends, workspace, num_clusters, stream,
-                scheduler_counter=counter,
-            )  # fmt: skip
+        kernel(
+            a, b, out, expert_row_ends, workspace, num_clusters, stream,
+            scheduler_counter=counter, streaming_signal=signal,
+        )  # fmt: skip
 
     signal_fake = fake_tensor(cutlass.Int32, (rows // cfg.signal_unit_tokens,), (0,), 4)
     return compile_launch(launch_signal, *fakes, signal_fake)
@@ -299,14 +281,11 @@ def _compile(cfg: WgradConfig):
 
 def _config(
     rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-    signal_unit_tokens, scaling_mode, descriptors_only, token_alignment, routed_tokens,
+    signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
     int64_offsets=False,
 ):  # fmt: skip
-    """Build a WgradConfig from the entry-point arguments. descriptors_only selects a cuDNN FE
-    kernel that does not exist (see build_kernel); it is accepted for ABI stability and ignored.
-    A launch with signal_unit_tokens takes the dispatch flags, which it reads where the kernel
-    waits on them and ignores elsewhere (it then waits as wait_primary_at_start says)."""
-    del descriptors_only
+    """Build a WgradConfig from the entry-point arguments. A launch with signal_unit_tokens takes
+    the dispatch flags and waits on them per tile."""
     return WgradConfig(
         rows, m, n, num_experts, num_clusters, bool(fp32_out), bool(accumulate), int(scaling_mode),
         bool(wait_primary_at_start), token_alignment, routed_tokens, int(signal_unit_tokens),
@@ -316,41 +295,27 @@ def _config(
 
 def get_ep_wgrad_workspace_layout(
     rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-    signal_unit_tokens, scaling_mode, descriptors_only, token_alignment, routed_tokens,
+    signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
     int64_offsets=False,
 ):  # fmt: skip
     """[total bytes, counter offset] of the workspace of this configuration."""
     return list(workspace_layout(_config(
         rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-        signal_unit_tokens, scaling_mode, descriptors_only, token_alignment, routed_tokens,
+        signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
         int64_offsets,
     )))  # fmt: skip
 
 
-def get_ep_wgrad_reads_descriptors(
-    rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-    signal_unit_tokens, scaling_mode, descriptors_only, token_alignment, routed_tokens,
-    int64_offsets=False,
-) -> bool:  # fmt: skip
-    """Whether the launches of this configuration read the per-expert descriptors of a
-    ``descriptors_only`` launch."""
-    return reads_descriptors(_config(
-        rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-        signal_unit_tokens, scaling_mode, descriptors_only, token_alignment, routed_tokens,
-        int64_offsets,
-    ))  # fmt: skip
-
-
 def get_ep_wgrad_function(
     fn_name, rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-    signal_unit_tokens, scaling_mode, descriptors_only, token_alignment, routed_tokens,
+    signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
     int64_offsets=False,
 ) -> bool:  # fmt: skip
     """Compile and register the weight gradient of this configuration as ``fn_name``; return
     whether it is."""
     cfg = _config(
         rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-        signal_unit_tokens, scaling_mode, descriptors_only, token_alignment, routed_tokens,
+        signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
         int64_offsets,
     )  # fmt: skip
     return register_function(fn_name, lambda: _compile(cfg), "EP weight-gradient grouped GEMM")

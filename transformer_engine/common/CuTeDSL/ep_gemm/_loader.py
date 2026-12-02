@@ -8,12 +8,9 @@ The kernels ship in the installed nvidia-cudnn-frontend package (``cudnn.gemm.cu
 compiled once per configuration and registered under a name chosen by C++.
 """
 
-import functools
 import importlib
-import inspect
 import logging
 from dataclasses import dataclass
-from typing import Optional
 
 import tvm_ffi
 
@@ -29,7 +26,7 @@ ROWS_PER_TILE = MMA_TILER_MN[0] // 2 * CLUSTER_MN[0]
 SF_VEC_SIZE = 32
 
 # cuDNN frontend package holding the EP grouped GEMM kernels.
-# TODO(phuonguyen): gate on a cuDNN FE minimum version once the kernels ship versioned.
+# TODO(phuonguyen): gate on a cuDNN FE minimum version once the kernels are upstreamed.
 _PKG = "cudnn.gemm.cutedsl.grouped"
 
 # Dotted path within _PKG for each module name the kernels load.
@@ -66,38 +63,18 @@ class GemmArch:
     dispatch_fwd: str  # FC1 + SwiGLU
     dispatch_bwd: str  # FC2 data gradient + SwiGLU backward
     combine: str  # FC2, FC1 data gradient
-    # MXFP8 kernel module names, loaded on demand by the MXFP8 paths.
-    mxfp8_modules: tuple
 
 
 _SM100 = GemmArch(
     dispatch_fwd="glu.moe_grouped_gemm_glu_bias.MoEGroupedGemmGluBiasBf16Kernel",
     dispatch_bwd="dglu.moe_grouped_gemm_dglu_dbias.MoEGroupedGemmDgluDbiasBf16Kernel",
     combine="unfused.moe_grouped_gemm.MoEGroupedGemmBf16Kernel",
-    mxfp8_modules=(
-        "moe_blockscaled_grouped_gemm_quant_sm100",
-        "moe_blockscaled_grouped_gemm_glu_bias",
-        "moe_blockscaled_grouped_gemm_dglu_dbias",
-        "moe_blockscaled_grouped_gemm_wgrad",
-        "moe_blockscaled_grouped_gemm_wgrad_dense",
-        "moe_blockscaled_grouped_gemm_wgrad_reuse",
-    ),
 )
-# SM 10.7 (Rubin) has no BF16 kernels in cuDNN FE yet, so the BF16 roles reuse the SM 10.0 ones.
-# TODO(phuonguyen): point these at real Rubin BF16 kernels when cuDNN FE adds them; validate on
-# Rubin hardware.
+# SM 10.7 (Rubin) runs the SM 10.0 BF16 kernels, which cuDNN FE sizes to the device's shared memory.
 _SM107 = GemmArch(
     dispatch_fwd=_SM100.dispatch_fwd,
     dispatch_bwd=_SM100.dispatch_bwd,
     combine=_SM100.combine,
-    mxfp8_modules=(
-        "moe_blockscaled_grouped_gemm_quant_rubin",
-        "moe_blockscaled_grouped_gemm_glu_rubin",
-        "moe_blockscaled_grouped_gemm_dglu_rubin",
-        "moe_blockscaled_grouped_gemm_wgrad_rubin",
-        "moe_blockscaled_grouped_gemm_wgrad_dense_rubin",
-        "moe_blockscaled_grouped_gemm_wgrad_reuse_rubin",
-    ),
 )
 # Kernels by compute capability; other architectures run the unfused ops.
 GEMM_ARCHS = {(10, 0): _SM100, (10, 3): _SM100, (10, 7): _SM107}
@@ -129,115 +106,9 @@ def import_bf16_kernel(role):
     return getattr(module, class_name), importlib.import_module(f"{_PKG}.moe_utils")
 
 
-# What TE reads from the kernel package, module by module (dotted names are nested attributes).
-_SHARED_INTERFACE = {
-    "moe_utils": ("MoEWeightMode.DENSE", "WGradInputOrder.Tensor2D"),
-    "moe_kernel_helpers": ("streaming_signal_workspace_offsets",),
-    "moe_streaming_output_chunk_tile_scheduler": (
-        "StreamingOutputNotifyConfig",
-        "StreamingOutputNotifyMode.N_CHUNK",
-        "streaming_output_notify_capacity",
-        "streaming_output_notify_offsets",
-    ),
-}
-
-
-def _missing(obj, dotted_names):
-    """The names of ``dotted_names`` that ``obj`` lacks."""
-    missing = []
-    for dotted in dotted_names:
-        target = obj
-        for part in dotted.split("."):
-            target = getattr(target, part, None)
-        if target is None:
-            missing.append(dotted)
-    return missing
-
-
-@functools.lru_cache(maxsize=None)
-def _gemm_interface_reason(capability, mxfp8, int64_offsets):
-    del capability  # The cache key: the architecture the checks ran on.
-    problems = []
-    try:
-        if int64_offsets and not int64_offsets_supported():
-            problems.append(
-                f"{_PKG} lacks INT64_OFFSETS: install a cuDNN frontend whose grouped GEMMs take"
-                " int64 expert offsets"
-            )
-        for name, attributes in _SHARED_INTERFACE.items():
-            missing = _missing(import_gemm_modules(name)[0], attributes)
-            if missing:
-                problems.append(f"{name} lacks {', '.join(missing)}")
-        arch = gemm_arch()
-        for role in ("dispatch_fwd", "dispatch_bwd", "combine"):
-            module_name, class_name = getattr(arch, role).rsplit(".", 1)
-            module = importlib.import_module(f"{_PKG}.{module_name}")
-            if getattr(module, class_name, None) is None:
-                problems.append(f"{module_name} lacks {class_name}")
-        if mxfp8:
-            for module_name in arch.mxfp8_modules:
-                import_gemm_modules(module_name)
-    except ImportError as e:
-        problems.append(f"cannot import {e.name or e}")
-    if problems:
-        return (
-            "the cuDNN frontend grouped GEMM kernels do not match Transformer Engine: "
-            + "; ".join(problems)
-        )
-    return None
-
-
-def gemm_interface_reason(mxfp8=False, int64_offsets=False) -> Optional[str]:
-    """Why the installed cuDNN frontend lacks what the EP grouped GEMMs read, or None; ``mxfp8``
-    also checks the MXFP8 kernels, ``int64_offsets`` int64 expert offsets. Checked once per
-    architecture and setting."""
-    return _gemm_interface_reason(device_compute_capability(), mxfp8, int64_offsets)
-
-
-def int64_offsets_supported() -> bool:
-    """Whether the cuDNN frontend grouped GEMMs take int64 expert offsets (int32 always works)."""
-    try:
-        return getattr(importlib.import_module(_PKG), "INT64_OFFSETS", False)
-    except ImportError:
-        return False
-
-
-@functools.lru_cache(maxsize=None)
-def dglu_skips_column_outputs() -> bool:
-    """Whether the MXFP8 dGLU leaves out its columnwise D when given none (older cuDNN
-    frontends always write it)."""
-    try:
-        return getattr(importlib.import_module(_PKG), "DGLU_OPTIONAL_SFD_COL", False)
-    except ImportError:
-        return False
-
-
-@functools.lru_cache(maxsize=None)
-def bf16_wgrad_waits_on_signal() -> bool:
-    """Whether the SM 10.x BF16 weight gradient can wait per tile on a readiness signal (older
-    cuDNN frontends lack it)."""
-    try:
-        return getattr(importlib.import_module(_PKG), "BF16_WGRAD_STREAMING_SIGNAL", False)
-    except ImportError:
-        return False
-
-
-@functools.lru_cache(maxsize=None)
 def wide_bf16_wgrad_kernel():
-    """The SM 10.x 256 x 512 BF16 weight-gradient kernel class when it claims from a caller's tile
-    counter and checks its shapes, else None (older cuDNN frontends)."""
-    try:
-        kernel_class = import_gemm_modules("moe_grouped_gemm_wgrad_wide")[0]
-        kernel_class = kernel_class.MoEGroupedGemmWgradWideBF16Kernel
-    except (ImportError, AttributeError):
-        return None
-    try:
-        params = inspect.signature(kernel_class.__call__).parameters
-    except (TypeError, ValueError):
-        return None
-    if "scheduler_counter" not in params or not hasattr(kernel_class, "can_implement"):
-        return None
-    return kernel_class
+    """The SM 10.x 256 x 512 BF16 weight-gradient kernel class."""
+    return import_gemm_modules("moe_grouped_gemm_wgrad_wide")[0].MoEGroupedGemmWgradWideBF16Kernel
 
 
 def unsupported_device_reason(what):
@@ -321,27 +192,10 @@ def blockscaled_kwargs(num_experts):
     }
 
 
-def tail_tile_kwargs(token_alignment, fused=False):
-    """Constructor arguments for experts padded to ``token_alignment`` rows."""
-    del token_alignment, fused
-    # TODO(phuonguyen): cuDNN FE has no sub-tile (tail) kernels, so experts pad to a full row tile
-    # and no tail arguments are passed. Restore the tail arguments once tail-tiles land.
-    return {}
-
-
-def mxfp8_tail_tile_kwargs(token_alignment):
-    """``tail_tile_kwargs`` of the MXFP8 kernels."""
-    del token_alignment
-    # TODO(phuonguyen): see tail_tile_kwargs; cuDNN FE has no MXFP8 tail kernels yet.
-    return {}
-
-
 def offsets_dtype(int64_offsets):
-    """CuTe dtype of the expert row ends: Int64 needs a cuDNN frontend with INT64_OFFSETS."""
+    """CuTe dtype of the expert row ends."""
     import cutlass  # pylint: disable=import-outside-toplevel
 
-    if int64_offsets and not int64_offsets_supported():
-        raise RuntimeError(f"{_PKG} lacks INT64_OFFSETS: it takes int32 expert offsets only")
     return cutlass.Int64 if int64_offsets else cutlass.Int32
 
 

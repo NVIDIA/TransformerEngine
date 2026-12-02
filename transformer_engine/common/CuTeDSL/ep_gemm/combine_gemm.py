@@ -37,13 +37,11 @@ from ._loader import (
     import_bf16_kernel,
     import_gemm_modules,
     is_sm107,
-    mxfp8_tail_tile_kwargs,
     prob_view,
     register_function,
     rows_view,
     scale_fake,
     tail_fakes,
-    tail_tile_kwargs,
     weight_view,
 )
 
@@ -100,7 +98,6 @@ def build_kernel(cfg: CombineGemmConfig):
             launch_pdl_dependents_at_entry=cfg.dependents_at_entry,
             **({"generate_c": False} if rubin else {}),
             **blockscaled_kwargs(cfg.num_experts),
-            **mxfp8_tail_tile_kwargs(cfg.token_alignment),
         )
     kernel_class, _ = import_bf16_kernel("combine")
     return kernel_class(
@@ -116,7 +113,6 @@ def build_kernel(cfg: CombineGemmConfig):
         use_dynamic_sched=True,
         streaming_output_notify=notify,
         launch_pdl_dependents_at_entry=cfg.dependents_at_entry,
-        **tail_tile_kwargs(cfg.token_alignment, fused=not cfg.backward),
     )
 
 

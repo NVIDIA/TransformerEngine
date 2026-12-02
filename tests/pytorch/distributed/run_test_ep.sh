@@ -175,8 +175,6 @@ else
   NVTE_EP_COMM_SMS=12,20,24,16 run_pass "overlap_split_bwd" 0 0 0 1 0 1
   # A hidden size that 1024 does not divide: the combine waits on whole rows.
   NVTE_EP_HIDDEN_DIM=1536 run_pass "overlap_h1536" 0 0 0 1 0 1
-  # TODO(phuonguyen): FusedMoE takes only expert alignment 256 until the cuDNN FE grouped GEMMs
-  # have tail-tile kernels; add the alignment 128 and 64 passes back then.
 fi
 
 finish

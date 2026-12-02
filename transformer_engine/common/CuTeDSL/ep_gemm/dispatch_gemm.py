@@ -46,13 +46,11 @@ from ._loader import (
     import_bf16_kernel,
     import_gemm_modules,
     is_sm107,
-    mxfp8_tail_tile_kwargs,
     prob_view,
     register_function,
     rows_view,
     scale_fake,
     tail_fakes,
-    tail_tile_kwargs,
     weight_view,
 )
 
@@ -120,7 +118,6 @@ def build_kernel(cfg: DispatchGemmConfig):
             "streaming_signal_capacity": cfg.signal_capacity,
             "compact_sfa_sf_warp": True,
             "use_pdl": True,
-            **mxfp8_tail_tile_kwargs(cfg.token_alignment),
         }
         if cfg.backward and rubin:
             # 128-deep K tiles of one scale atom each: the TMA warp queues the compact scales ahead.
@@ -178,7 +175,6 @@ def build_kernel(cfg: DispatchGemmConfig):
         "use_dynamic_sched": True,
         "streaming_signal_capacity": cfg.signal_capacity,
         "use_pdl": True,
-        **tail_tile_kwargs(cfg.token_alignment, fused=not cfg.backward),
     }
     if cfg.backward:
         kernel_class, moe_utils = import_bf16_kernel("dispatch_bwd")
