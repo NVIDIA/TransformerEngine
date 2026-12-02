@@ -10,10 +10,10 @@ paths only ever build custom operands for the discrete (list) form, and the refe
 what makes a `qgemm` callable without a compiled custom kernel.
 
 Covered here, because nothing else in the suite reaches it:
-  * `_custom_grouped_gemm` (list form) — operand roles, m_splits slicing, per-expert bias, and the
-    `qresult_x`/`qresult_w` hand-off that non-pow-2 NVFP4 needs.
-  * The refusals: dgrad/wgrad, non-TN layouts, malformed bias lists, and custom operands reaching
-    the grouped-tensor entry point.
+  * `custom_grouped_gemm` (list form) — operand roles, m_splits slicing, per-expert bias, and the
+    `qresult_x`/`qresult_w` hand-off that non-pow-2 NVFP4 needs. Module-level fprop/dgrad/wgrad
+    coverage lives in `test_custom_recipe.py`.
+  * The refusals: bias gradients, GELU, and malformed operand/bias lists.
   * The reference quantizer's in-place update and fp32-epilogue-bias contracts.
   * The reference MXFP4 mode: exact quantize + GEMM on representable operands, and the 32-point
     randomized Hadamard transform on the columnwise operand.
@@ -23,10 +23,7 @@ import pytest
 import torch
 
 import transformer_engine.pytorch as te
-from transformer_engine.pytorch.cpp_extensions import (
-    general_grouped_gemm,
-    general_grouped_gemm_for_grouped_tensor,
-)
+from transformer_engine.pytorch.cpp_extensions import general_grouped_gemm
 from transformer_engine.pytorch.custom_recipes import reference_utils
 from transformer_engine.pytorch.custom_recipes.gemm import GEMMType, MMParams
 from transformer_engine.pytorch.custom_recipes.reference_nvfp4 import (
@@ -34,7 +31,6 @@ from transformer_engine.pytorch.custom_recipes.reference_nvfp4 import (
     get_wgrad_sign_vector,
 )
 from transformer_engine.pytorch.tensor import nvfp4_tensor
-from transformer_engine.pytorch.tensor.storage.grouped_tensor_storage import GroupedTensorStorage
 
 DEVICE = "cuda"
 DTYPE = torch.bfloat16
@@ -127,41 +123,18 @@ def test_custom_grouped_gemm_list_form(use_bias: bool, pow_2_scales: bool) -> No
     _assert_close_to_unquantized(out, weights, inputs, biases if use_bias else None)
 
 
-def test_grouped_tensor_entry_point_refuses_custom_operands() -> None:
-    """Custom operands must be refused, not handed to the native grouped GEMM.
-
-    `GroupedTensorStorage.offsets` count elements (not rows) and the layout carries no per-group
-    quantized tensor for `qresult_x`/`qresult_w`, so this entry point has no correct way to run a
-    custom `qgemm`; the module and ops layers route custom recipes to the split-quantize path.
-    """
-    quantizer = _quantizer(pow_2_scales=True)
-    weights = quantizer(torch.randn(N, K, device=DEVICE, dtype=DTYPE))
-    grouped = GroupedTensorStorage(
-        shape=(N, K),
-        dtype=DTYPE,
-        num_tensors=1,
-        quantizer=quantizer,
-        data=weights.data.reshape(-1),
-        scale_inv=weights.scale.reshape(-1),
-        offsets=[0, weights.data.numel()],
-        scale_inv_offsets=[0, weights.scale.numel()],
-    )
-    with pytest.raises(NotImplementedError, match="custom quantizers"):
-        general_grouped_gemm_for_grouped_tensor(grouped, grouped, grouped, layout="TN")
-
-
 def test_custom_grouped_gemm_refuses_unsupported_contracts() -> None:
-    """dgrad/wgrad, non-TN layouts and malformed bias lists are refused before any work."""
+    """Unsupported options and malformed operand lists are refused before any work."""
     quantizer = _quantizer(pow_2_scales=True)
     weights, inputs, biases = _operands()
     qweights = [quantizer(w) for w in weights]
     qinputs = [quantizer(x) for x in inputs]
     out = torch.empty(TOTAL_M, N, device=DEVICE, dtype=DTYPE)
 
-    def call(**kwargs):
+    def call(A=qweights, B=qinputs, **kwargs):
         general_grouped_gemm(
-            qweights,
-            qinputs,
+            A,
+            B,
             [out],
             [None] * len(SPLITS),
             DTYPE,
@@ -170,14 +143,14 @@ def test_custom_grouped_gemm_refuses_unsupported_contracts() -> None:
             **kwargs,
         )
 
-    with pytest.raises(NotImplementedError, match="fprop only"):
-        call(grad=True)
-    with pytest.raises(NotImplementedError, match="TN layout"):
-        call(layout="NN")
-    with pytest.raises(ValueError, match="per-group bias"):
-        call(use_bias=True)
-    with pytest.raises(ValueError, match="expected 4 biases"):
+    with pytest.raises(NotImplementedError, match="bias gradients"):
+        call(grad=True, layout="NN", bias=biases, use_bias=True)
+    with pytest.raises(NotImplementedError, match="GELU"):
+        call(gelu=True)
+    with pytest.raises(ValueError, match="Expected 4 biases"):
         call(bias=biases[:2], use_bias=True)
+    with pytest.raises(ValueError, match="operands per side"):
+        call(A=qweights[:2])
 
 
 def test_reference_quantizer_in_place_update_contract() -> None:

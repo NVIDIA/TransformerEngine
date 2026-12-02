@@ -5,7 +5,7 @@
 """NVFP4 recipe reference implementation."""
 
 import dataclasses
-from typing import Optional, Tuple, Union
+from typing import Dict, Optional, Tuple, Union
 
 import torch
 
@@ -419,6 +419,10 @@ class NVFP4TensorRef(QuantizedTensorStorage):
         self.original_shape = original_shape
         return self
 
+    def get_usages(self) -> Dict[str, bool]:
+        """Which directions of quantized data this tensor currently holds."""
+        return {"rowwise": self.data is not None, "columnwise": self.data_t is not None}
+
     def update_usage(
         self,
         rowwise_usage: Optional[bool] = None,
@@ -455,11 +459,16 @@ class NVFP4TensorRef(QuantizedTensorStorage):
             self.data_t = None
 
     def _create_transpose(self):
-        """Create transposed quantized tensor"""
-        if not self.data.is_contiguous():
-            self.data = self.data.contiguous()
-        self.data_t = self.data.t().contiguous()
-        self.scale_t = self.scale
+        """Columnwise FP4 data cannot be derived from rowwise data.
+
+        Columnwise blocks run along the other dimension and need their own scales, and
+        the packed bytes hold two values each, so transposing them is not a transpose of
+        the tensor. The columnwise data has to come from quantizing the high-precision
+        tensor with columnwise usage.
+        """
+        raise RuntimeError(
+            "Cannot derive columnwise FP4 data from rowwise data; quantize with columnwise usage"
+        )
 
     def size(self, dim=None):
         """Return the logical original shape, honouring `dim`.
@@ -496,6 +505,13 @@ def get_wgrad_sign_vector(size: int = 16) -> torch.Tensor:
             f" {sorted(_WGRAD_SIGN_VECTORS)}"
         )
     return torch.tensor(_WGRAD_SIGN_VECTORS[size], dtype=torch.float32)
+
+
+def _global_amax(x: torch.Tensor) -> torch.Tensor:
+    """Absolute maximum of ``x`` as a 1-element fp32 tensor; zero for an empty tensor."""
+    if x.numel() == 0:
+        return torch.zeros(1, dtype=torch.float32, device=x.device)
+    return torch.max(torch.abs(x)).to(torch.float32).view(1)
 
 
 class NVFP4QuantizerRef(Quantizer):
@@ -1049,12 +1065,8 @@ class NVFP4QuantizerRef(Quantizer):
             )
         else:
             # Compute amax for rowwise and columnwise paths separately
-            global_amax_row = torch.max(torch.abs(row_input)).to(torch.float32).view(1)
-            global_amax_col = (
-                torch.max(torch.abs(col_input)).to(torch.float32).view(1)
-                if self.columnwise_usage
-                else global_amax_row
-            )
+            global_amax_row = _global_amax(row_input)
+            global_amax_col = _global_amax(col_input) if self.columnwise_usage else global_amax_row
 
         transpose_scales = False
 

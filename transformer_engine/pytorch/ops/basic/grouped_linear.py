@@ -21,6 +21,7 @@ from ...constants import DType, TE_DType
 from ...cpp_extensions import general_grouped_gemm, general_grouped_gemm_for_grouped_tensor
 from ...distributed import CudaRNGStatesTracker
 from ...module._common import WeightGradStore
+from ...module._split_quantization import _split_quantize
 from ...module.base import (
     _2X_ACC_FPROP,
     _2X_ACC_DGRAD,
@@ -1359,7 +1360,7 @@ class GroupedLinear(BasicOperation):
         if with_quantized_compute:
             for quantizer in input_quantizers:
                 quantizer.set_usage(rowwise=True, columnwise=weight_requires_grad)
-            xs = tex.split_quantize(x, split_sizes_int, input_quantizers)
+            xs, _ = _split_quantize(x, split_sizes_int, input_quantizers, dtype)
         else:
             xs = torch.split(x, split_sizes_int)
         if is_cpu_offload_enabled():
@@ -1671,7 +1672,7 @@ class GroupedLinear(BasicOperation):
                     rowwise=ctx.input_requires_grad,
                     columnwise=ctx.weight_requires_grad,
                 )
-            dys = tex.split_quantize(dy, split_sizes_int, ctx.grad_output_quantizers)
+            dys, _ = _split_quantize(dy, split_sizes_int, ctx.grad_output_quantizers, ctx.dtype)
         else:
             dys = torch.split(dy, split_sizes_int)
 
@@ -1751,6 +1752,7 @@ class GroupedLinear(BasicOperation):
                 m_splits=split_sizes_int,
                 use_split_accumulator=_2X_ACC_DGRAD,
                 single_output=True,
+                grad=True,
             )
 
         # Perform wgrad GEMMs
@@ -1769,6 +1771,7 @@ class GroupedLinear(BasicOperation):
                     m_splits=split_sizes_int,
                     use_split_accumulator=_2X_ACC_WGRAD,
                     accumulate=accumulate_into_main_grad,
+                    grad=True,
                 )
                 self.wgrad_store.put([xs, dys, grad_weights], grouped_gemm_wgrad)
             else:
@@ -1782,6 +1785,7 @@ class GroupedLinear(BasicOperation):
                     m_splits=split_sizes_int,
                     use_split_accumulator=_2X_ACC_WGRAD,
                     accumulate=accumulate_into_main_grad,
+                    grad=True,
                 )
 
         if not delay_wgrad:

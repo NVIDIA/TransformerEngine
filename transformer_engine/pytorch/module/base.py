@@ -898,6 +898,14 @@ def _is_weight_workspace_valid(
             return False
         if quantizer.columnwise_usage and workspace._columnwise_storage is None:
             return False
+    elif isinstance(workspace, QuantizedTensorStorage) and is_custom(workspace):
+        # A custom storage reports the directions it holds; a cached entry whose
+        # rowwise data was released after a previous forward must be rebuilt.
+        usages = workspace.get_usages()
+        if quantizer.rowwise_usage and not usages["rowwise"]:
+            return False
+        if quantizer.columnwise_usage and not usages["columnwise"]:
+            return False
     if isinstance(workspace, DebugQuantizedTensor) != isinstance(quantizer, DebugQuantizer):
         return False
     return True
@@ -959,15 +967,6 @@ def quantize_weight(
         return tensor, None
 
     # Validate workspace
-    # A custom (reference) quantizer cannot be cached safely. The cached entry is a
-    # TensorSpec whose storage is driven by `update_usage`, and a gradient-checkpoint
-    # replay can reach the GEMM after that storage has been released, which surfaces as
-    # "FPROP GEMM: quantized weight data (B.data) is None" in a model that trains fine
-    # for a single un-replayed forward. Re-quantising per call is cheap next to a wrong
-    # result, so the workspace path is skipped for custom quantizers.
-    if quantizer is not None and getattr(quantizer, "custom", False):
-        workspace = None
-
     if workspace is not None and quantizer is not None:
         if not _is_weight_workspace_valid(workspace, quantizer):
             workspace = None
