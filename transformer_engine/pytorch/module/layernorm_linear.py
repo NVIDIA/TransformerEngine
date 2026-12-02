@@ -2658,6 +2658,14 @@ class LayerNormLinear(TransformerEngineBaseModule):
             if is_grad_enabled and inp.requires_grad:
                 # Consumed only by a call that reports to it in backward (see supports_grad_fanin).
                 fwd_args.grad_fanin = self.__dict__.pop("_grad_fanin", None)
+            if use_compiled_op and fwd_args.grad_fanin is not None:
+                # The custom op does not run the fan-in in backward (same as Linear).
+                fallback_reason = "a gradient fan-in (grad_fanin)"
+                warn_compile_eager_fallback(fallback_reason)
+                torch._dynamo.graph_break(
+                    msg=f"te.LayerNormLinear falling back to eager: {fallback_reason}"
+                )
+                use_compiled_op = False
 
             if use_compiled_op:
                 check_gemm_dims(inp, weight_tensor)
