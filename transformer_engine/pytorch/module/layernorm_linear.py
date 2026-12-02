@@ -38,6 +38,7 @@ from ..utils import (
     divide,
     get_default_init_method,
     init_method_constant,
+    is_meta_device,
     nvtx_range_pop,
     nvtx_range_push,
     needs_quantized_gemm,
@@ -2238,7 +2239,7 @@ class LayerNormLinear(TransformerEngineBaseModule):
         if with_fp8_params:
             self.init_fp8_metadata()
 
-        self.reset_parameters(defer_init=device == "meta")
+        self.reset_parameters(defer_init=is_meta_device(device))
 
         # For RPL, bias has to be added after TP collectives
         # So it cannot be fused with the GEMM

@@ -22,6 +22,7 @@ from ...utils import (
     canonicalize_dtype,
     clear_tensor_data,
     devices_match,
+    is_meta_device,
 )
 from ..op import BasicOperation, OperationContext
 from .._common import (
@@ -52,7 +53,8 @@ class LayerNorm(BasicOperation):
         A value added to the denominator of layer normalization for
         numerical stability
     device : torch.device, default = default CUDA device
-        Tensor device
+        Tensor device. If ``None`` and PyTorch's default device is meta,
+        parameters are created on the meta device.
     dtype : torch.dtype, default = default dtype
         Tensor datatype
     zero_centered_gamma : bool, default = False
@@ -93,7 +95,7 @@ class LayerNorm(BasicOperation):
 
         # Parameter device
         defer_param_init = False
-        device = canonicalize_device(device)
+        device = torch.device("meta") if is_meta_device(device) else canonicalize_device(device)
         if device.type == "meta":
             defer_param_init = True
 

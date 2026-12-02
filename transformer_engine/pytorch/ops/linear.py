@@ -34,7 +34,8 @@ class Linear(FusedOperation):
     bias : bool, default = True
         Apply additive bias
     device : torch.device, default = default CUDA device
-        Tensor device
+        Tensor device. If ``None`` and PyTorch's default device is meta,
+        parameters are created on the meta device.
     dtype : torch.dtype, default = default dtype
         Tensor datatype
     tensor_parallel_mode : {None, "column", "row"}, default = None

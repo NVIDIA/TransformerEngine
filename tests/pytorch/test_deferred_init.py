@@ -13,6 +13,7 @@ _core_modules = [
     te.Linear,
     te.LayerNormLinear,
     te.LayerNormMLP,
+    te.GroupedLinear,
 ]
 
 _composed_modules = [
@@ -24,7 +25,13 @@ batch_size = 32
 seq_length = 2048
 num_heads = 16
 head_dim = 64
+num_gemms = 2
 dtype = torch.bfloat16
+
+# Ways to request the meta device. None requests PyTorch's default device,
+# which the tests set to meta.
+_meta_devices = ("meta", torch.device("meta"), None)
+_meta_device_ids = ("str", "torch.device", "default_device")
 
 
 class TestDeferredInit:
@@ -39,6 +46,9 @@ class TestDeferredInit:
             kwargs["bias"] = True
             if module == te.LayerNormMLP:
                 kwargs["seq_length"] = seq_length
+        elif module == te.GroupedLinear:
+            args = (num_gemms,) + args + (2 * hidden_size,)
+            kwargs["bias"] = True
         elif module == te.MultiheadAttention:
             args += (num_heads,)
             kwargs["fuse_qkv_params"] = True
@@ -49,37 +59,51 @@ class TestDeferredInit:
 
         return args, kwargs
 
+    @staticmethod
+    def make_meta_module(module_type, meta_device):
+        """Construct a module whose device argument requests the meta device"""
+        args, kwargs = TestDeferredInit.get_module_args(module_type)
+        kwargs["device"] = meta_device
+        if meta_device is None:
+            with torch.device("meta"):
+                return module_type(*args, **kwargs)
+        return module_type(*args, **kwargs)
+
+    @pytest.mark.parametrize("meta_device", _meta_devices, ids=_meta_device_ids)
     @pytest.mark.parametrize("module_type", _core_modules + _composed_modules)
     def test_zero_memory_init(
         self,
         module_type: torch.nn.Module,
+        meta_device,
     ) -> None:
-        """Test deferred initialization via device='meta'."""
+        """Test deferred initialization on the meta device."""
         # This should not allocate any memory on CUDA device until we call reset_parameters() later.
-        args, kwargs = TestDeferredInit.get_module_args(module_type)
-        module = module_type(*args, **kwargs)
+        module = TestDeferredInit.make_meta_module(module_type, meta_device)
         assert torch.cuda.memory_allocated(device=0) == 0.0, (
-            f"Initializing {module_type.__name__} with device='meta' prematurely allocated "
-            "memory on CUDA device"
+            f"Initializing {module_type.__name__} with device={meta_device!r} prematurely "
+            "allocated memory on CUDA device"
         )
         del module
 
+    @pytest.mark.parametrize("meta_device", _meta_devices, ids=_meta_device_ids)
     @pytest.mark.parametrize("module_type", _core_modules)
     def test_reset_parameters(
         self,
         module_type: torch.nn.Module,
+        meta_device,
     ) -> None:
-        """Test parameter reset for core modules that have been initialized with device='meta'."""
+        """Test parameter reset for core modules that have been initialized on the meta device."""
         # Core modules own their own parameters so calling reset_parameters() here should
         # materialize them on CUDA device.
-        args, kwargs = TestDeferredInit.get_module_args(module_type)
-        module = module_type(*args, **kwargs)
+        module = TestDeferredInit.make_meta_module(module_type, meta_device)
         with torch.no_grad():
             module.reset_parameters()
         assert torch.cuda.memory_allocated(device=0) > 0.0, (
             f"{module_type.__name__}.reset_parameters() failed to materialize parameters "
             "on CUDA device"
         )
+        for name, param in module.named_parameters():
+            assert not param.is_meta, f"{module_type.__name__}.{name} is still on the meta device"
         del module
 
     @pytest.mark.parametrize("module_type", _core_modules)

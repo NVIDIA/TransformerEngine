@@ -36,6 +36,7 @@ from ...utils import (
     canonicalize_dtype,
     clear_tensor_data,
     devices_match,
+    is_meta_device,
 )
 from ..op import BasicOperation
 from .._common import (
@@ -136,7 +137,8 @@ class BasicLinear(BasicOperation):
     out_features : int
         Inner dimension of output tensor
     device : torch.device, default = default CUDA device
-        Tensor device
+        Tensor device. If ``None`` and PyTorch's default device is meta,
+        parameters are created on the meta device.
     dtype : torch.dtype, default = default dtype
         Tensor datatype
     tensor_parallel_mode : {None, "column", "row"}, default = None
@@ -188,7 +190,7 @@ class BasicLinear(BasicOperation):
         self.out_features: int = out_features
 
         # Weight tensor attributes
-        device = canonicalize_device(device)
+        device = torch.device("meta") if is_meta_device(device) else canonicalize_device(device)
         dtype = canonicalize_dtype(dtype)
         if dtype not in (torch.float32, torch.float16, torch.bfloat16):
             raise ValueError(f"Supported dtypes are float32, float16, bfloat16 (got {dtype})")
