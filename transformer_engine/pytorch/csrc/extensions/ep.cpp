@@ -362,7 +362,8 @@ void ep_initialize(uintptr_t comm_ptr, const std::string& group_name, int64_t nu
                    int64_t hidden_dim, int64_t max_num_sms, pybind11::object max_token_dtype,
                    bool zero_copy, int64_t num_topk, bool drop_on_overflow,
                    int64_t dispatch_fwd_num_sms, int64_t combine_fwd_num_sms,
-                   int64_t dispatch_bwd_num_sms, int64_t combine_bwd_num_sms) {
+                   int64_t dispatch_bwd_num_sms, int64_t combine_bwd_num_sms,
+                   int64_t combine_push_last_chunk_sms, int64_t combine_reduce_last_chunk_sms) {
   NVTE_CHECK(!group_name.empty(), "group_name must be non-empty (used for symm-mem lookup)");
   NVTE_CHECK(comm_ptr != 0, "comm_ptr must be non-null (torch NCCL host comm pointer)");
   NVTE_CHECK(!g_ep_initialized, "ep_initialize called twice without ep_finalize");
@@ -383,10 +384,10 @@ void ep_initialize(uintptr_t comm_ptr, const std::string& group_name, int64_t nu
       .zero_copy = zero_copy ? 1 : 0,
       .num_topk = static_cast<int>(num_topk),
       .drop_on_overflow = drop_on_overflow ? 1 : 0,
-      .dispatch_fwd_num_sms = static_cast<int>(dispatch_fwd_num_sms),
-      .combine_fwd_num_sms = static_cast<int>(combine_fwd_num_sms),
-      .dispatch_bwd_num_sms = static_cast<int>(dispatch_bwd_num_sms),
-      .combine_bwd_num_sms = static_cast<int>(combine_bwd_num_sms),
+      .sm_config = {static_cast<int>(dispatch_fwd_num_sms), static_cast<int>(combine_fwd_num_sms),
+                    static_cast<int>(dispatch_bwd_num_sms), static_cast<int>(combine_bwd_num_sms),
+                    static_cast<int>(combine_push_last_chunk_sms),
+                    static_cast<int>(combine_reduce_last_chunk_sms)},
   };
   // Release the GIL only around the native init. It must stay held while pybind11 casts
   // the ``max_token_dtype`` object above and destroys the by-value ``pybind11::object``
@@ -1190,7 +1191,8 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("max_num_sms") = 0, py::arg("max_token_dtype"), py::arg("zero_copy") = false,
         py::arg("num_topk") = 0, py::arg("drop_on_overflow") = false,
         py::arg("dispatch_fwd_num_sms") = 0, py::arg("combine_fwd_num_sms") = 0,
-        py::arg("dispatch_bwd_num_sms") = 0, py::arg("combine_bwd_num_sms") = 0);
+        py::arg("dispatch_bwd_num_sms") = 0, py::arg("combine_bwd_num_sms") = 0,
+        py::arg("combine_push_last_chunk_sms") = 0, py::arg("combine_reduce_last_chunk_sms") = 0);
   m.def("ep_finalize", &ep_finalize, "Tear down the EP backend. Idempotent.",
         py::call_guard<py::gil_scoped_release>());
   m.def("ep_get_zero_copy", &ep_get_zero_copy, "Return the current EP zero-copy toggle state.");

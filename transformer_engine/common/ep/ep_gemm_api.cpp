@@ -82,7 +82,7 @@ struct EpGemmContext {
 
 // comm_sms: the group's SM count of the NCCL EP call that the entry point overlaps; the GEMM runs
 // on the other SMs.
-EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg, int NVTEEpGroupConfig::*comm_sms) {
+EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg, int NVTEEpSmConfig::*comm_sms) {
   const NVTEEpLayerConfig cfg = ep::normalize_layer_config(layer_cfg);
   const size_t alignment = cfg.dispatch_output_per_expert_alignment;
   NVTE_CHECK(alignment == 64 || alignment == 128 || alignment == kRowsPerTile,
@@ -101,8 +101,9 @@ EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg, int NVTEEpGroupCo
                name);
   }
   const int sm_count = transformer_engine::cuda::sm_count();
-  NVTE_CHECK(sm_count - group.*comm_sms >= static_cast<int>(kClusterSize), "fewer than ",
-             kClusterSize, " SMs left beside the ", group.*comm_sms, " communication SMs");
+  const int comm_sms_count = group.sm_config.*comm_sms;
+  NVTE_CHECK(sm_count - comm_sms_count >= static_cast<int>(kClusterSize), "fewer than ",
+             kClusterSize, " SMs left beside the ", comm_sms_count, " communication SMs");
   // The GEMM tails take the clusters of every SM.
   const int max_clusters =
       transformer_engine::cuda::max_active_clusters(static_cast<int>(kClusterSize));
@@ -112,7 +113,7 @@ EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg, int NVTEEpGroupCo
   EpGemmContext ctx{backend,
                     group,
                     cfg,
-                    (sm_count - group.*comm_sms) / static_cast<int>(kClusterSize),
+                    (sm_count - comm_sms_count) / static_cast<int>(kClusterSize),
                     sm_count / static_cast<int>(kClusterSize),
                     group.max_recv_tokens_per_rank == 0};
   return ctx;
@@ -522,19 +523,19 @@ size_t nvte_ep_overlap_prepare(size_t hidden_dim, size_t ffn_dim, size_t num_loc
 
   // Forward dispatch: FC1 + SwiGLU, no weight gradient.
   {
-    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::dispatch_fwd_num_sms);
+    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::dispatch_fwd_num_sms);
     consider(ep::EpDispatchGemmConfig{rows, hidden_dim, 2 * ffn_dim, ne, ctx.num_clusters, false,
                                       mx, ctx.alignment(), dispatch_writes_layout(ctx, ne)},
              false, 0);
   }
   // Forward combine: FC2. Size the unit-probs row buffer, which the MXFP8 path omits.
   {
-    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::combine_fwd_num_sms);
+    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::combine_fwd_num_sms);
     consider(combine_fwd_config(ctx, rows, ffn_dim, hidden_dim, ne, mx), true, 0);
   }
   // Backward combine: FC2 dgrad + SwiGLU backward, with the FC2 weight gradient [hidden, ffn].
   {
-    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::dispatch_bwd_num_sms);
+    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::dispatch_bwd_num_sms);
     const size_t wgrad = wg ? wgrad_workspace_bytes(ctx, rows, hidden_dim, ffn_dim, ne, mx) : 0;
     consider(ep::EpDispatchGemmConfig{rows, hidden_dim, ffn_dim, ne, ctx.num_clusters, true, mx,
                                       ctx.alignment()},
@@ -542,7 +543,7 @@ size_t nvte_ep_overlap_prepare(size_t hidden_dim, size_t ffn_dim, size_t num_loc
   }
   // Backward dispatch: FC1 dgrad, with the FC1 weight gradient [2 * ffn, hidden].
   {
-    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::combine_bwd_num_sms);
+    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::combine_bwd_num_sms);
     const bool plain = wg && ctx.num_clusters > 0;
     const size_t n_chunk = plain ? 0 : combine_chunk(hidden_dim);
     const size_t wgrad = wg ? wgrad_workspace_bytes(ctx, rows, 2 * ffn_dim, hidden_dim, ne, mx) : 0;
@@ -567,7 +568,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   using namespace transformer_engine;
   NVTE_CHECK(activation == NVTE_Activation_Type::SWIGLU,
              "nvte_ep_dispatch_gemm_fwd supports only the SwiGLU activation");
-  const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::dispatch_fwd_num_sms);
+  const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::dispatch_fwd_num_sms);
   checkCuDriverContext(stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
 
@@ -702,7 +703,7 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
                               const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream) {
   NVTE_API_CALL(nvte_ep_combine_gemm_fwd);
   using namespace transformer_engine;
-  const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::combine_fwd_num_sms);
+  const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::combine_fwd_num_sms);
   checkCuDriverContext(stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
 
@@ -780,7 +781,7 @@ void nvte_ep_combine_gemm_bwd(
   using namespace transformer_engine;
   NVTE_CHECK(activation == NVTE_Activation_Type::SWIGLU,
              "nvte_ep_combine_gemm_bwd supports only the SwiGLU activation");
-  const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::dispatch_bwd_num_sms);
+  const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::dispatch_bwd_num_sms);
   checkCuDriverContext(stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
 
@@ -938,7 +939,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
                                cudaStream_t stream) {
   NVTE_API_CALL(nvte_ep_dispatch_gemm_bwd);
   using namespace transformer_engine;
-  const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::combine_bwd_num_sms);
+  const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::combine_bwd_num_sms);
   checkCuDriverContext(stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
 

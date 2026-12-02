@@ -23,7 +23,7 @@ import torch.distributed as dist
 import transformer_engine.pytorch as te
 from transformer_engine.pytorch import ops as te_ops
 from transformer_engine.common.recipe import MXFP8BlockScaling
-from transformer_engine.pytorch.ep import EpBuffer, EpConfig, ep_bootstrap, ep_finalize
+from transformer_engine.pytorch.ep import EpBuffer, EpConfig, EpSmConfig, ep_bootstrap, ep_finalize
 
 
 def _parse_args():
@@ -68,10 +68,7 @@ def _build(args):
         num_topk=args.top_k,
         recv_capacity_per_rank=args.recv_capacity_per_rank,
         max_num_sms=max(sms),
-        dispatch_fwd_num_sms=sms[0],
-        combine_fwd_num_sms=sms[1],
-        dispatch_bwd_num_sms=sms[2],
-        combine_bwd_num_sms=sms[3],
+        sm_config=EpSmConfig(*sms),
     )
 
     config = EpConfig(

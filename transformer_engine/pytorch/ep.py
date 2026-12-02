@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 __all__ = [
     "EpConfig",
     "EpBuffer",
+    "EpSmConfig",
     "ep_bootstrap",
     "get_ep_drop_on_overflow",
     "get_ep_group",
@@ -149,6 +150,25 @@ def _atexit_finalize() -> None:
             _BOOTSTRAP_SETTINGS = None
 
 
+@dataclass
+class EpSmConfig:
+    """SM budgets of the NCCL EP kernels of an EP group.
+
+    0 inherits: a forward budget takes ``max_num_sms`` of ``ep_bootstrap``, a backward budget the
+    forward one. The last-chunk push takes 64 SMs by default, which saturate NVLink; 0 leaves it
+    to ``NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS`` (unset: the signaled combine does not split),
+    and a 0 reduce to ``NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS`` (unset: the SMs of the other
+    chunks' reduce). Use the same values on every rank.
+    """
+
+    dispatch_fwd_num_sms: int = 0
+    combine_fwd_num_sms: int = 0
+    dispatch_bwd_num_sms: int = 0
+    combine_bwd_num_sms: int = 0
+    combine_push_last_chunk_sms: int = 64
+    combine_reduce_last_chunk_sms: int = 0
+
+
 def ep_bootstrap(
     ep_group: dist.ProcessGroup,
     num_experts: int,
@@ -160,10 +180,7 @@ def ep_bootstrap(
     zero_copy: bool = False,
     drop_on_overflow: bool = False,
     max_token_dtype: torch.dtype = torch.bfloat16,
-    dispatch_fwd_num_sms: int = 0,
-    combine_fwd_num_sms: int = 0,
-    dispatch_bwd_num_sms: int = 0,
-    combine_bwd_num_sms: int = 0,
+    sm_config: Optional[EpSmConfig] = None,
 ) -> None:
     """Initialize EP by borrowing ep_group's NCCL comm. Call once per process.
 
@@ -189,18 +206,17 @@ def ep_bootstrap(
     ``max_num_sms`` defaults to 24 when the ``te.ops`` MoE overlap is available
     (``NVTE_ENABLE_CUTEDSL_BACKEND=1``, ``NVTE_MOE_OVERLAP=1``) and ``zero_copy`` is off.
 
-    ``dispatch_fwd_num_sms``, ``combine_fwd_num_sms``, ``dispatch_bwd_num_sms`` and
-    ``combine_bwd_num_sms`` set the SMs of the NCCL EP kernels of the dispatch and combine of the
-    layer forward and backward, overlapped or not. The backward of MoeCombine is a dispatch and the
-    backward of MoeDispatch a combine. 0 inherits: a forward budget takes ``max_num_sms``, a
-    backward budget the forward one. ``FusedMoE`` runs the GEMMs on the remaining SMs. A backward
-    budget other than the forward one needs NCCL EP with backward SM budgets. ``NCCL_EP_COMM_SMS``
-    and NCCL EP's per-call SM variables override these counts, and ``FusedMoE`` rejects them.
+    ``sm_config`` (an ``EpSmConfig``) sets the SMs of the NCCL EP kernels of the dispatch and
+    combine of the layer forward and backward, overlapped or not, and of the last chunk of the
+    signaled combine. ``FusedMoE`` runs the GEMMs on the remaining SMs. A backward budget other
+    than the forward one needs NCCL EP with backward SM budgets. ``NCCL_EP_COMM_SMS`` and NCCL
+    EP's per-call SM variables override these counts, and ``FusedMoE`` rejects them.
     """
     global _BOOTSTRAPPED, _ATEXIT_REGISTERED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS
     eager = recv_capacity_per_rank is None
     if max_num_sms == 0 and _moe_overlap_available() and not zero_copy:
         max_num_sms = _OVERLAP_COMM_SMS
+    sm_config = sm_config or EpSmConfig()
     if _BOOTSTRAPPED:
         raise RuntimeError("ep_bootstrap was already called in this process")
     if ep_group.size() < 2:
@@ -242,10 +258,12 @@ def ep_bootstrap(
         bool(zero_copy),
         int(num_topk),
         bool(drop_on_overflow),
-        int(dispatch_fwd_num_sms),
-        int(combine_fwd_num_sms),
-        int(dispatch_bwd_num_sms),
-        int(combine_bwd_num_sms),
+        int(sm_config.dispatch_fwd_num_sms),
+        int(sm_config.combine_fwd_num_sms),
+        int(sm_config.dispatch_bwd_num_sms),
+        int(sm_config.combine_bwd_num_sms),
+        int(sm_config.combine_push_last_chunk_sms),
+        int(sm_config.combine_reduce_last_chunk_sms),
     )
     _BOOTSTRAPPED = True
     _EP_GROUP = ep_group

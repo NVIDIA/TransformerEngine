@@ -24,6 +24,7 @@ from transformer_engine.common.recipe import MXFP8BlockScaling
 from transformer_engine.pytorch.ep import (
     EpBuffer,
     EpConfig,
+    EpSmConfig,
     ep_bootstrap,
     ep_finalize,
     get_ep_drop_on_overflow,
@@ -311,10 +312,7 @@ class _EpTestCase(unittest.TestCase):
                 zero_copy=ZERO_COPY,
                 drop_on_overflow=OVERFLOW,
                 max_num_sms=OVERLAP_COMM_SMS if OVERLAP else 0,
-                dispatch_fwd_num_sms=COMM_SMS[0],
-                combine_fwd_num_sms=COMM_SMS[1],
-                dispatch_bwd_num_sms=COMM_SMS[2],
-                combine_bwd_num_sms=COMM_SMS[3],
+                sm_config=EpSmConfig(*COMM_SMS),
             )
         except RuntimeError as err:
             # A backward count other than the forward one needs NCCL EP backward budgets.

@@ -160,6 +160,8 @@ fuses into one op. If its settings are unsupported, an error names the reason.
 
 .. autoapiclass:: transformer_engine.pytorch.ep.EpConfig
 
+.. autoapiclass:: transformer_engine.pytorch.ep.EpSmConfig
+
 .. autoapifunction:: transformer_engine.pytorch.ep.ep_bootstrap
 
 .. autoapifunction:: transformer_engine.pytorch.ep.ep_finalize

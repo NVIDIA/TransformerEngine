@@ -20,6 +20,7 @@
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -235,11 +236,15 @@ void EPBackend::validate_config(const NVTEEpGroupConfig& config) {
              ") must be divisible by ep_size (", config.ep_size, ")");
   NVTE_CHECK(config.num_comm_sms >= 0, "num_comm_sms must be >= 0 (0 = auto), got ",
              config.num_comm_sms);
-  NVTE_CHECK(config.dispatch_fwd_num_sms >= 0 && config.combine_fwd_num_sms >= 0 &&
-                 config.dispatch_bwd_num_sms >= 0 && config.combine_bwd_num_sms >= 0,
+  const NVTEEpSmConfig& sm_cfg = config.sm_config;
+  NVTE_CHECK(sm_cfg.dispatch_fwd_num_sms >= 0 && sm_cfg.combine_fwd_num_sms >= 0 &&
+                 sm_cfg.dispatch_bwd_num_sms >= 0 && sm_cfg.combine_bwd_num_sms >= 0,
              "dispatch/combine fwd/bwd num_sms must be >= 0 (0 = inherit), got ",
-             config.dispatch_fwd_num_sms, ", ", config.combine_fwd_num_sms, ", ",
-             config.dispatch_bwd_num_sms, ", ", config.combine_bwd_num_sms);
+             sm_cfg.dispatch_fwd_num_sms, ", ", sm_cfg.combine_fwd_num_sms, ", ",
+             sm_cfg.dispatch_bwd_num_sms, ", ", sm_cfg.combine_bwd_num_sms);
+  NVTE_CHECK(sm_cfg.combine_push_last_chunk_sms >= 0 && sm_cfg.combine_reduce_last_chunk_sms >= 0,
+             "combine last-chunk SM counts must be >= 0 (0 = environment), got ",
+             sm_cfg.combine_push_last_chunk_sms, ", ", sm_cfg.combine_reduce_last_chunk_sms);
 
   const int sm = cuda::sm_arch();
   NVTE_CHECK(sm >= 90, "NCCL EP requires SM_90+ (Hopper or later), but current device is SM_", sm);
@@ -396,19 +401,19 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   const auto inherit = [](int num_sms, int fallback) { return num_sms > 0 ? num_sms : fallback; };
   const int comm_sms = group_config.num_comm_sms > 0 ? group_config.num_comm_sms
                                                      : std::min(kDefaultCommSms, device_sms);
-  const int dispatch_fwd = inherit(group_config.dispatch_fwd_num_sms, comm_sms);
-  const int combine_fwd = inherit(group_config.combine_fwd_num_sms, comm_sms);
-  const int dispatch_bwd = inherit(group_config.dispatch_bwd_num_sms, dispatch_fwd);
-  const int combine_bwd = inherit(group_config.combine_bwd_num_sms, combine_fwd);
+  const int dispatch_fwd = inherit(group_config.sm_config.dispatch_fwd_num_sms, comm_sms);
+  const int combine_fwd = inherit(group_config.sm_config.combine_fwd_num_sms, comm_sms);
+  const int dispatch_bwd = inherit(group_config.sm_config.dispatch_bwd_num_sms, dispatch_fwd);
+  const int combine_bwd = inherit(group_config.sm_config.combine_bwd_num_sms, combine_fwd);
   NVTE_CHECK(comm_sms <= device_sms && dispatch_fwd <= device_sms && combine_fwd <= device_sms &&
                  dispatch_bwd <= device_sms && combine_bwd <= device_sms,
              "num_comm_sms and dispatch/combine fwd/bwd num_sms must be <= the device SM count (",
              device_sms, "), got num_comm_sms ", comm_sms, ", dispatch fwd/bwd ", dispatch_fwd, "/",
              dispatch_bwd, ", combine fwd/bwd ", combine_fwd, "/", combine_bwd);
-  group_config_.dispatch_fwd_num_sms = dispatch_fwd;
-  group_config_.combine_fwd_num_sms = combine_fwd;
-  group_config_.dispatch_bwd_num_sms = dispatch_bwd;
-  group_config_.combine_bwd_num_sms = combine_bwd;
+  group_config_.sm_config.dispatch_fwd_num_sms = dispatch_fwd;
+  group_config_.sm_config.combine_fwd_num_sms = combine_fwd;
+  group_config_.sm_config.dispatch_bwd_num_sms = dispatch_bwd;
+  group_config_.sm_config.combine_bwd_num_sms = combine_bwd;
   cfg.dispatch_num_sms = static_cast<unsigned int>(dispatch_fwd);
   cfg.combine_num_sms = static_cast<unsigned int>(combine_fwd);
   // NCCL EP's backward counts default to its forward ones; set them only where they differ.
@@ -444,11 +449,21 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
     std::snprintf(sm_buf, sizeof(sm_buf), "%d", device_sms);
     setenv("NCCL_EP_SHUFFLE_SMS", sm_buf, /*overwrite=*/0);
     setenv("NCCL_EP_PREPROCESS_NUM_SMS", sm_buf, /*overwrite=*/0);
-    // Split the signaled combine so its last chunk pushes on its own SMs; 64 of them saturate
-    // NVLink. NCCL EP splits only with this set, on every rank of the group.
-    constexpr char kCombinePushLastChunkSms[] = "64";
-    setenv("NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS", kCombinePushLastChunkSms, /*overwrite=*/0);
   });
+
+  // NCCL EP reads the last-chunk SM counts of the signaled combine from the environment at group
+  // creation, and splits the combine only when the push count is set.
+  const auto set_last_chunk_sms = [device_sms](const char* name, int sms) {
+    if (sms > 0) {
+      NVTE_CHECK(sms <= device_sms, name, " must be <= the device SM count (", device_sms,
+                 "), got ", sms);
+      setenv(name, std::to_string(sms).c_str(), /*overwrite=*/1);
+    }
+  };
+  set_last_chunk_sms("NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS",
+                     group_config.sm_config.combine_push_last_chunk_sms);
+  set_last_chunk_sms("NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS",
+                     group_config.sm_config.combine_reduce_last_chunk_sms);
 
   NVTE_CHECK_NCCL(nccl_ep::create_group(&ep_group_, ep_comm, &cfg));
 

@@ -37,6 +37,32 @@ extern "C" {
  * zero-defaults the rest; struct_size 0 means the base layout. Append new
  * fields at the end only; never reorder, resize, or remove existing ones. */
 
+/*! \brief SM budgets of the NCCL EP kernels per pass direction, for every EP op of the group.
+ *  0 (default) inherits: a forward count from num_comm_sms, a backward count from the forward
+ *  count of the same kind. Each ep_gemm.h call runs its GEMM on the SMs its NCCL EP call leaves.
+ *  Embedded as the trailing member of NVTEEpGroupConfig; append new budgets at the end only. */
+typedef struct {
+  /*! Forward dispatch: nvte_ep_dispatch(_v2), nvte_ep_prepare_and_dispatch,
+   *  nvte_ep_dispatch_gemm_fwd. */
+  int dispatch_fwd_num_sms;
+  /*! Forward combine: nvte_ep_combine(_v2), nvte_ep_combine_gemm_fwd. */
+  int combine_fwd_num_sms;
+  /*! Backward dispatch, which carries the combine's gradient: nvte_ep_combine_bwd(_v2),
+   *  nvte_ep_combine_gemm_bwd. */
+  int dispatch_bwd_num_sms;
+  /*! Backward combine, which carries the dispatch's gradient: nvte_ep_dispatch_bwd(_v2),
+   *  nvte_ep_dispatch_gemm_bwd. */
+  int combine_bwd_num_sms;
+  /*! SMs that push the last chunk of a signaled forward combine (nvte_ep_combine_gemm_fwd),
+   *  beside the reduce of the other chunks; the combine splits only when this is set. 0 leaves
+   *  NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS to the environment. Same on every rank. */
+  int combine_push_last_chunk_sms;
+  /*! SMs that reduce the last chunk of a signaled forward combine; 0 leaves
+   *  NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS to the environment, unset the SMs of the other
+   *  chunks' reduce. */
+  int combine_reduce_last_chunk_sms;
+} NVTEEpSmConfig;
+
 /*! \brief Group-level EP configuration (fixed for the EP group lifetime). */
 typedef struct {
   /*! Struct size in bytes, or 0 for the base layout. Set to
@@ -70,21 +96,8 @@ typedef struct {
   /*! Recv overflow policy. Nonzero drops tokens past max_recv_tokens_per_rank
    *  and continues; 0 (default) traps. Not supported in eager mode. */
   int drop_on_overflow;
-  /* SMs of the NCCL EP dispatch and combine kernels per pass direction, for every EP op of the
-   * group. 0 (default) inherits: a forward count from num_comm_sms, a backward count from the
-   * forward count of the same kind. Each ep_gemm.h call runs its GEMM on the SMs its NCCL EP call
-   * leaves. */
-  /*! Forward dispatch: nvte_ep_dispatch(_v2), nvte_ep_prepare_and_dispatch,
-   *  nvte_ep_dispatch_gemm_fwd. */
-  int dispatch_fwd_num_sms;
-  /*! Forward combine: nvte_ep_combine(_v2), nvte_ep_combine_gemm_fwd. */
-  int combine_fwd_num_sms;
-  /*! Backward dispatch, which carries the combine's gradient: nvte_ep_combine_bwd(_v2),
-   *  nvte_ep_combine_gemm_bwd. */
-  int dispatch_bwd_num_sms;
-  /*! Backward combine, which carries the dispatch's gradient: nvte_ep_dispatch_bwd(_v2),
-   *  nvte_ep_dispatch_gemm_bwd. */
-  int combine_bwd_num_sms;
+  /*! Per-kernel SM budgets. All-zero (default) inherits num_comm_sms. */
+  NVTEEpSmConfig sm_config;
 } NVTEEpGroupConfig;
 
 /*! \brief Per-layer configuration consumed by nvte_ep_handle_mem_size,
