@@ -84,16 +84,8 @@ void mxfp8_scaling_partial_cast(const at::Tensor &input, at::Tensor output_rowwi
   TORCH_CHECK(scale_inv_rowwise.scalar_type() == at::ScalarType::Byte,
               "MXFP8 rowwise inverse scales must use uint8 storage");
 
-  const TensorWrapper input_cu = makeTransformerEngineTensor(input);
-  TensorWrapper output_cu(NVTE_MXFP8_1D_SCALING);
-  output_cu
-      .set_rowwise_data(output_rowwise.data_ptr(), DType::kFloat8E4M3,
-                        std::vector<size_t>{static_cast<size_t>(output_rowwise.numel())})
-      .set_rowwise_scale_inv(scale_inv_rowwise.data_ptr(), DType::kFloat8E8M0,
-                             getTensorShape(scale_inv_rowwise));
-  // Normalize empty output views, which may still have a backing data pointer,
-  // to an absent columnwise data field. Auxiliary scales do not select usage.
-  if (output_colwise.numel() != 0) {
+  const bool with_columnwise = output_colwise.numel() != 0;
+  if (with_columnwise) {
     TORCH_CHECK(scale_inv_colwise.numel() != 0, "Columnwise output requires columnwise scales");
     TORCH_CHECK(output_colwise.is_contiguous(), "output_colwise must be contiguous");
     TORCH_CHECK(scale_inv_colwise.is_contiguous(), "scale_inv_colwise must be contiguous");
@@ -102,12 +94,18 @@ void mxfp8_scaling_partial_cast(const at::Tensor &input, at::Tensor output_rowwi
                 "columnwise output must be uint8 or float8_e4m3fn");
     TORCH_CHECK(scale_inv_colwise.scalar_type() == at::ScalarType::Byte,
                 "MXFP8 columnwise inverse scales must use uint8 storage");
-    output_cu
-        .set_columnwise_data(output_colwise.data_ptr(), DType::kFloat8E4M3,
-                             std::vector<size_t>{static_cast<size_t>(output_colwise.numel())})
-        .set_columnwise_scale_inv(scale_inv_colwise.data_ptr(), DType::kFloat8E8M0,
-                                  getTensorShape(scale_inv_colwise));
   }
+
+  const TensorWrapper input_cu = makeTransformerEngineTensor(input);
+  // Empty output views may still have a backing pointer; omit columnwise metadata with them.
+  TensorWrapper output_cu = makeTransformerEngineTensor(
+      output_rowwise.data_ptr(), with_columnwise ? output_colwise.data_ptr() : nullptr,
+      std::vector<size_t>{static_cast<size_t>(output_rowwise.numel())},
+      std::vector<size_t>{static_cast<size_t>(output_colwise.numel())}, DType::kFloat8E4M3, nullptr,
+      nullptr, scale_inv_rowwise.data_ptr(),
+      with_columnwise ? scale_inv_colwise.data_ptr() : nullptr, getTensorShape(scale_inv_rowwise),
+      with_columnwise ? getTensorShape(scale_inv_colwise) : std::vector<size_t>{},
+      NVTE_MXFP8_1D_SCALING);
 
   nvte_partial_cast(input_cu.data(), output_cu.data(), rows, cols, start_offset,
                     at::cuda::getCurrentCUDAStream());
