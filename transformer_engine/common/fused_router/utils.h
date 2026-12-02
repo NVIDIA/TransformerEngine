@@ -180,6 +180,8 @@ __device__ inline void apply_softmax_on_float(float *scores, int data_size, int 
 
   for (int i = lane_id; i < data_size; i += kThreadsPerWarp) {
     float val = scores[i];
+    // Masked scores contribute zero, including when the lane has no finite scores.
+    if (val == -std::numeric_limits<float>::infinity()) continue;
     if (val > local_max) {
       // Rescale accumulated sum for the new max
       local_sum *= expf(local_max - val);
@@ -209,8 +211,10 @@ __device__ inline void apply_softmax_on_float(float *scores, int data_size, int 
       float other_scale =
           (other_max > -std::numeric_limits<float>::infinity()) ? expf(other_max - new_max) : 0.0f;
       local_sum = local_sum * my_scale + other_sum * other_scale;
+    } else {
+      // Both sides have max == -inf (each sum is 0 or NaN); propagate NaN across partners.
+      local_sum += other_sum;
     }
-    // else: both sides are -inf (no data), keep local_sum = 0
     local_max = new_max;
   }
   // After reduction, all lanes have the same (local_max, local_sum)
@@ -415,6 +419,17 @@ __device__ inline void radix_topk_and_mask(CompType *scores, int data_size, int 
   __syncwarp();
 }
 
+__device__ inline bool is_better_topk_candidate(CompType cand_val, int cand_idx, CompType best_val,
+                                                int best_idx) {
+  if (cand_idx < 0) return false;
+  if (best_idx < 0) return true;
+  const bool cand_nan = isnan(cand_val);
+  const bool best_nan = isnan(best_val);
+  if (cand_nan != best_nan) return cand_nan;
+  if (cand_nan) return cand_idx < best_idx;
+  return cand_val > best_val || (cand_val == best_val && cand_idx < best_idx);
+}
+
 template <int K>
 __device__ inline void naive_topk_and_mask_smallk(CompType *scores, int data_size,
                                                   int *topk_indices, CompType *topk_scores,
@@ -429,7 +444,7 @@ __device__ inline void naive_topk_and_mask_smallk(CompType *scores, int data_siz
 #pragma unroll
   for (int k = 0; k < K; ++k) {
     CompType val = -std::numeric_limits<CompType>::infinity();
-    int index = (lane_id < data_size) ? lane_id : -1;
+    int index = -1;
     for (int i = lane_id; i < data_size; i += kThreadsPerWarp) {
       bool masked = false;
 #pragma unroll
@@ -438,7 +453,7 @@ __device__ inline void naive_topk_and_mask_smallk(CompType *scores, int data_siz
       }
       if (masked) continue;
       CompType cur_val = scores[i];
-      if (cur_val > val) {
+      if (is_better_topk_candidate(cur_val, i, val, index)) {
         val = cur_val;
         index = i;
       }
@@ -446,7 +461,7 @@ __device__ inline void naive_topk_and_mask_smallk(CompType *scores, int data_siz
     for (int s = kThreadsPerWarp / 2; s > 0; s /= 2) {
       auto shuffled_val = __shfl_xor_sync(0xffffffff, val, s);
       auto shuffled_index = __shfl_xor_sync(0xffffffff, index, s);
-      if (shuffled_val > val) {
+      if (is_better_topk_candidate(shuffled_val, shuffled_index, val, index)) {
         val = shuffled_val;
         index = shuffled_index;
       }
@@ -479,16 +494,15 @@ __device__ inline void naive_topk_and_mask_generic(CompType *scores, int data_si
   // After looping topk times, the topk_indices will be the topk indices
   for (int k = 0; k < topk; k++) {
     // Find the max value and its index
-    CompType val = (lane_id < data_size && !is_masked(k, lane_id))
-                       ? scores[lane_id]
-                       : -std::numeric_limits<CompType>::infinity();
-    int index = (lane_id < data_size) ? lane_id : 0;
+    CompType val = -std::numeric_limits<CompType>::infinity();
+    int index = -1;
     // Some value is handled in local thread
     // Thread 0 is responsible for the: 0-th, 32-th, 64-th, 96-th ...
     // Reduce the value in local thread
-    for (int i = lane_id + kThreadsPerWarp; i < data_size; i += kThreadsPerWarp) {
-      CompType cur_val = (is_masked(k, i)) ? -std::numeric_limits<CompType>::infinity() : scores[i];
-      if (cur_val > val) {
+    for (int i = lane_id; i < data_size; i += kThreadsPerWarp) {
+      if (is_masked(k, i)) continue;
+      CompType cur_val = scores[i];
+      if (is_better_topk_candidate(cur_val, i, val, index)) {
         val = cur_val;
         index = i;
       }
@@ -497,7 +511,7 @@ __device__ inline void naive_topk_and_mask_generic(CompType *scores, int data_si
     for (int s = 16; s > 0; s /= 2) {
       auto shuffled_val = __shfl_xor_sync(0xffffffff, val, s);
       auto shuffled_index = __shfl_xor_sync(0xffffffff, index, s);
-      if (shuffled_val > val) {
+      if (is_better_topk_candidate(shuffled_val, shuffled_index, val, index)) {
         val = shuffled_val;
         index = shuffled_index;
       }

@@ -1279,6 +1279,44 @@ def test_topk_softmax(
     )
 
 
+@pytest.mark.parametrize("num_experts,topk", [(4, 2), (16, 9), (40, 2), (40, 9)])
+@pytest.mark.parametrize("use_pre_softmax", [False, True])
+def test_naive_topk_softmax_edge_scores(num_experts, topk, use_pre_softmax):
+    logits = torch.ones((3, num_experts), device="cuda")
+    logits[0, 1:] = float("-inf")
+    # Row 1 contains finite ties. Row 2 has more NaNs than available routes.
+    first_nan = num_experts - topk - 1
+    logits[2, first_nan:] = float("nan")
+
+    expected_indices = torch.arange(topk, dtype=torch.int32, device="cuda").repeat(3, 1)
+    if not use_pre_softmax:
+        expected_indices[2] += first_nan
+    expected_routing = topk_indices_to_routing_map(expected_indices, num_experts)
+    expected_probs = torch.zeros_like(logits[0])
+    expected_probs[0] = 1.0
+
+    probs, routing_map = fused_topk_with_score_function(
+        logits, topk, use_pre_softmax, None, None, None, "softmax", None
+    )
+    assert torch.all(routing_map.sum(dim=-1) == topk)
+    torch.testing.assert_close(routing_map, expected_routing)
+    torch.testing.assert_close(probs[0], expected_probs, atol=0, rtol=0)
+
+    probs, indices = fused_topk_with_score_function(
+        logits,
+        topk,
+        use_pre_softmax,
+        None,
+        None,
+        None,
+        "softmax",
+        None,
+        topk_indices=torch.empty_like(expected_indices),
+    )
+    torch.testing.assert_close(indices, expected_indices)
+    torch.testing.assert_close(probs[0], expected_probs, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize(
     "execution,topk_index_dtype", product(["eager", "compile"], [None, torch.int16])
 )
