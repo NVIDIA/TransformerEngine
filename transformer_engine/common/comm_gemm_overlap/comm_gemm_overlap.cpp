@@ -46,6 +46,8 @@ void launch_gemm(const TensorWrapper &A, const TensorWrapper &B, const TensorWra
                  const TensorWrapper &bias, const TensorWrapper &pre_gelu_out, bool transa,
                  bool transb, bool grad, const TensorWrapper &workspace, bool accumulate,
                  bool use_split_accumulator, int sm_count, cudaStream_t stream) {
+  NVTE_CHECK(!is_nvfp_scaling(A.scaling_mode()) && !is_nvfp_scaling(B.scaling_mode()),
+             "Comm+GEMM overlap does not support NVFP4 data.");
   const bool with_gelu = pre_gelu_out.dptr() != nullptr;
   MatmulConfigWrapper config;
   if (grad) {

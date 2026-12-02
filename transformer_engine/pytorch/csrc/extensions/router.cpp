@@ -539,8 +539,7 @@ std::pair<std::vector<size_t>, DType> get_moe_aux_loss_workspace_config() {
   return {std::vector<size_t>(shape.data, shape.data + shape.ndim), workspace.dtype()};
 }
 
-static TensorWrapper make_aux_loss_workspace(const at::Tensor &workspace,
-                                             const at::Tensor &probs) {
+static TensorWrapper make_aux_loss_workspace(const at::Tensor &workspace, const at::Tensor &probs) {
   TORCH_CHECK(workspace.is_cuda() && workspace.device() == probs.device(),
               "aux-loss workspace must be on the same CUDA device as probs");
   TORCH_CHECK(workspace.scalar_type() == at::kFloat && workspace.is_contiguous(),
@@ -604,8 +603,8 @@ std::tuple<at::Tensor, at::Tensor> fused_moe_aux_loss_fwd_graph_safe(
   auto workspace_cu = make_aux_loss_workspace(workspace, probs);
   nvte_fused_moe_aux_loss_forward_graph_safe(
       probs_cu.data(), tokens_per_expert_cu.data(), total_num_tokens_cu.data(), num_experts,
-      num_rows, num_cols, topk, coeff, aux_loss_cu.data(), Const_buf_cu.data(),
-      workspace_cu.data(), at::cuda::getCurrentCUDAStream());
+      num_rows, num_cols, topk, coeff, aux_loss_cu.data(), Const_buf_cu.data(), workspace_cu.data(),
+      at::cuda::getCurrentCUDAStream());
 
   return std::make_tuple(aux_loss, Const_buf);
 }

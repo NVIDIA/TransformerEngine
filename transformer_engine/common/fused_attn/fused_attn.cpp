@@ -247,10 +247,8 @@ thread_local std::string fused_attn_backend_message_buffer;
 }  // namespace
 
 // Fused attention backend query: runs TE's specific rules first, then cuDNN's. First rejection wins.
-
-// Select a backend for fused attention
-NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend(
-    NVTEFusedAttnConfig config, const char **message) {
+NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend(NVTEFusedAttnConfig config,
+                                                    const char **message) {
   NVTE_API_CALL(nvte_get_fused_attn_backend);
   using namespace transformer_engine;
   using namespace transformer_engine::fused_attn;
@@ -415,15 +413,13 @@ NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend(
   return reject(message, "Unsupported QKV dtype qkv_dtype=" + std::to_string(cfg.qkv_dtype) + " .");
 }
 
-NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend_v2(
-    NVTEFusedAttnConfig config, const char **message) {
+NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend_v2(NVTEFusedAttnConfig config,
+                                                       const char **message) {
   return nvte_get_fused_attn_backend(config, message);
 }
 
 // Fused attention forward: create a config based on the params, check which backend supports it,
 // and run that backend's implementation.
-
-// NVTE fused attention FWD with separate Q, K and V
 void nvte_fused_attn_fwd(NVTEFusedAttnFwdParams params) {
   NVTE_API_CALL(nvte_fused_attn_fwd);
   using namespace transformer_engine;
@@ -469,14 +465,10 @@ void nvte_fused_attn_fwd(NVTEFusedAttnFwdParams params) {
   }
 }
 
-void nvte_fused_attn_fwd_v2(NVTEFusedAttnFwdParams params) {
-  nvte_fused_attn_fwd(params);
-}
+void nvte_fused_attn_fwd_v2(NVTEFusedAttnFwdParams params) { nvte_fused_attn_fwd(params); }
 
 // Fused attention backward. Same shape as nvte_fused_attn_fwd, whose comment sketches the path;
 // this one asks the selector for backward support and probes the backward builders.
-
-// NVTE fused attention BWD with separate Q, K and V
 void nvte_fused_attn_bwd(NVTEFusedAttnBwdParams params) {
   NVTE_API_CALL(nvte_fused_attn_bwd);
   using namespace transformer_engine;
@@ -548,9 +540,7 @@ void nvte_fused_attn_bwd(NVTEFusedAttnBwdParams params) {
   }
 }
 
-void nvte_fused_attn_bwd_v2(NVTEFusedAttnBwdParams params) {
-  nvte_fused_attn_bwd(params);
-}
+void nvte_fused_attn_bwd_v2(NVTEFusedAttnBwdParams params) { nvte_fused_attn_bwd(params); }
 
 uint32_t nvte_get_runtime_num_segments(NVTETensor cu_seqlen, NVTETensor workspace, size_t len,
                                        cudaStream_t stream) {

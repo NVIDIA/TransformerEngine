@@ -975,11 +975,6 @@ def fused_moe_aux_loss(
     """Fused MoE aux loss.
     Supports ``torch.compile(fullgraph=True)`` with either form of ``total_num_tokens``.
 
-    The loss is computed with a fixed-order two-stage FP32 reduction, so
-    repeated calls with identical inputs on the same hardware and software
-    are bitwise reproducible. Eager calls reuse scratch per device and stream;
-    CUDA Graph capture uses private scratch that is reused on replay.
-
     Parameters
     ----------
     probs : torch.Tensor in fp32/bf16/fp16

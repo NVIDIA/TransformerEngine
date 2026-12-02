@@ -377,7 +377,7 @@ typedef struct NVTETensorPack {
   size_t size;
 } NVTETensorPack;
 
-/*! \brief Create `tensors` in NVTETensorPack.
+/*! \brief Create `tensors` in NVTETensorPack and set its size to 0.
  */
 void nvte_tensor_pack_create(NVTETensorPack *pack);
 
@@ -402,7 +402,6 @@ typedef enum NVTEQuantizationConfigAttribute {
    conditional early even when captured in a static CUDA graph.
   */
   kNVTEQuantizationConfigNoopTensor = 2,
-  /* Value 3 is unused. */
   /*! RNG state (NVTETensor with 2 elements - seed and offset */
   kNVTEQuantizationConfigRNGState = 4,
   /*! Whether to use 2D block scaling for NVFP4 */

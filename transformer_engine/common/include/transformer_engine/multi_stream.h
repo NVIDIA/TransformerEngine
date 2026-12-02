@@ -22,7 +22,7 @@ int nvte_get_num_compute_streams(void);
 
 /*! \brief Get a CUDA stream for compute operations.
  *
- *  \param[in] idx Index of the stream to retrieve.Add commentMore actions
+ *  \param[in] idx Index of the stream to retrieve.
  *  \return A cudaStream_t.
  *
  *  This function returns a CUDA stream that can be used for compute operations.

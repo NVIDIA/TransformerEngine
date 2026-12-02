@@ -147,7 +147,7 @@ void fused_moe_aux_loss_forward_kernel_launcher(
   const size_t smem_size = block_size * sizeof(CompType);
   check_shared_memory_capacity_num_experts(smem_size, num_cols);
 
-  // Keep coefficient placement unchanged: scale each partial before summing.
+  // The forward kernel scales each partial sum by C_coeff before the final reduction.
   const float C_coeff = (num_experts * coeff) / topk / total_num_tokens / total_num_tokens;
   fused_moe_aux_loss_forward_kernel<DataType, IndexType>
       <<<grid_size, block_size, smem_size, stream>>>(probs, tokens_per_expert, total_num_tokens,

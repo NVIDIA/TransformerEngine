@@ -97,7 +97,7 @@ Step 2: Cast and store to output_c
 |                                                              ...                                                              |
 +-------------------------------+-------------------------------+-------------------------------+-------------------------------+
 
-Step 3 (if columnwise transpose is True, GEMM_READY): Transpose, cast and store to output_t
+Step 3 (if columnwise output is requested): Transpose, cast and store to output_t
 * shard memory: 128x128 elements with type=InputType (below graph doesn't consider padding)
 * 8 warps
 * Loop 2 times

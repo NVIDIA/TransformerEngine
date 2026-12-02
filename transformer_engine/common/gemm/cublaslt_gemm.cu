@@ -1126,8 +1126,8 @@ void multi_stream_cublas_gemm(const NVTETensor *A, const NVTETensor *B, NVTETens
     // Launch GEMM
     const float alpha = 1.f;
     const float beta = accumulate ? 1.f : 0.f;
-    nvte_cublas_gemm(transa, transb, &alpha, A[i], B[i], &beta, accumulate ? D[i] : nullptr,
-                     D[i], workspace[i % num_streams], &config,
+    nvte_cublas_gemm(transa, transb, &alpha, A[i], B[i], &beta, accumulate ? D[i] : nullptr, D[i],
+                     workspace[i % num_streams], &config,
                      detail::get_compute_stream(i % num_streams));
   }
 

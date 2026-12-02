@@ -1044,8 +1044,6 @@ void performTest(float (*OP)(const float),
     quant_config.set_nvfp4_4over6_err_use_fast_math(use_4over6 && use_4over6_err_use_fast_math);
 
     // Call appropriate function based on operation type
-    // Activation functions take 3 parameters (input, output, stream)
-    // nvte_quantize takes 4 parameters (input, output, quant_config, stream)
     if (OP == &gelu) {
         nvte_gelu(input.data(), output.data(), 0);
     } else if (OP == &silu) {

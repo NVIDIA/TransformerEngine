@@ -990,6 +990,7 @@ NVTEScalingMode nvte_tensor_scaling_mode(const NVTETensor tensor) {
 void nvte_tensor_pack_create(NVTETensorPack *pack) {
   transformer_engine::TensorAllocator::instance().Allocate(
       NVTE_DELAYED_TENSOR_SCALING, pack->tensors, NVTE_TENSOR_PACK_MAX_SIZE);
+  pack->size = 0;
 }
 
 void nvte_tensor_pack_destroy(NVTETensorPack *pack) {

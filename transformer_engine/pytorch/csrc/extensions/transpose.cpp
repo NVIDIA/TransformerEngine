@@ -163,8 +163,8 @@ void nvfp4_compute_per_block_scale(at::Tensor block_amax, at::Tensor scale, at::
   auto scale_cu = makeTransformerEngineTensor(scale);
   auto global_amax_cu = makeTransformerEngineTensor(global_amax);
 
-  nvte_nvfp4_compute_per_block_scale(block_amax_cu.data(), scale_cu.data(),
-                                     global_amax_cu.data(), static_cast<NVTEDType>(scale_dtype),
+  nvte_nvfp4_compute_per_block_scale(block_amax_cu.data(), scale_cu.data(), global_amax_cu.data(),
+                                     static_cast<NVTEDType>(scale_dtype),
                                      at::cuda::getCurrentCUDAStream());
 }
 
