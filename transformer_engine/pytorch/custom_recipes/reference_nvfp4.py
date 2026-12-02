@@ -123,15 +123,18 @@ def cast_from_fp4x2(x, dq_dtype):
 
 
 def cast_to_e8(decode_scale):
-    """Cast to a value that is representable in FP8 E8M0.
+    """Round up to a power of two representable in FP8 E8M0.
 
-    The result is in FP32, not FP8 E8M0.
+    The result is in FP32, not FP8 E8M0. The exponent comes from frexp: ceil(log2(x))
+    rounds down to 2^k when x is within an ulp above 2^k, because log2 cannot resolve
+    the difference in FP32.
     """
-    max_exponent = torch.tensor(127, device=decode_scale.device, dtype=torch.float32)
-    exponent = torch.ceil(torch.log2(decode_scale))
-    exponent = torch.clamp(exponent, min=-max_exponent, max=max_exponent)
-
-    return torch.tensor(2.0, device=decode_scale.device, dtype=torch.float32) ** exponent
+    mantissa, exponent = torch.frexp(decode_scale)  # mantissa in [0.5, 1)
+    exponent = exponent - (mantissa == 0.5).to(exponent.dtype)  # exact powers of two
+    exponent = torch.where(decode_scale == 0, -127, exponent)
+    exponent = torch.where(torch.isinf(decode_scale), 127, exponent).clamp(-127, 127)
+    scale = torch.ldexp(torch.ones_like(decode_scale, dtype=torch.float32), exponent)
+    return torch.where(torch.isnan(decode_scale), decode_scale, scale)
 
 
 def cast_to_e4m3(decode_scale, global_amax):
