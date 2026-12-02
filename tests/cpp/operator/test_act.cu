@@ -5,6 +5,7 @@
  ************************************************************************/
 
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <iomanip>
@@ -424,3 +425,54 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::ValuesIn(test::all_fp_types),
         ::testing::Values(std::pair<size_t, size_t>{768, 2816})),
     test_name_generator);
+
+template <typename T>
+class SwiGLUGradAlignmentTest : public ::testing::Test {};
+
+using SwiGLUGradTypes = ::testing::Types<test::bf16, test::fp16>;
+TYPED_TEST_SUITE(SwiGLUGradAlignmentTest, SwiGLUGradTypes);
+
+TYPED_TEST(SwiGLUGradAlignmentTest, MisalignedGrad) {
+  constexpr size_t N = 4;
+  // Keep the halves vector-aligned and bypass TMA on Blackwell and newer GPUs.
+  const size_t H = test::getDeviceComputeCapability() >= 100 ? 240 : 256;
+  constexpr DType dtype = test::TypeInfo<TypeParam>::dtype;
+
+  test::Tensor input("input", std::vector<size_t>{N, 2 * H}, dtype);
+  test::Tensor output("output", std::vector<size_t>{N, 2 * H}, dtype);
+  auto grad_buffer = test::cuda_alloc<TypeParam>((N * H + 1) * sizeof(TypeParam));
+  auto *grad_ptr = grad_buffer.get() + 1;
+  TensorWrapper grad(grad_ptr, std::vector<size_t>{N, H}, dtype);
+
+  ASSERT_EQ(reinterpret_cast<std::uintptr_t>(input.rowwise_dptr()) % 32, 0u);
+  ASSERT_EQ(reinterpret_cast<std::uintptr_t>(output.rowwise_dptr()) % 32, 0u);
+  ASSERT_EQ(reinterpret_cast<std::uintptr_t>(grad_ptr) % 32, sizeof(TypeParam));
+
+  auto *input_h = input.rowwise_cpu_dptr<TypeParam>();
+  std::vector<TypeParam> grad_h(N * H);
+  // Powers of two keep the gradient products exact after the SiLU computation.
+  for (size_t row = 0; row < N; ++row) {
+    const float grad_magnitude = static_cast<float>(1 << row);
+    for (size_t col = 0; col < H; ++col) {
+      input_h[row * 2 * H + col] = static_cast<TypeParam>(col % 2 == 0 ? 1.0f : -1.0f);
+      input_h[row * 2 * H + H + col] = static_cast<TypeParam>(col % 4 < 2 ? 0.5f : -2.0f);
+      grad_h[row * H + col] =
+          static_cast<TypeParam>(col % 8 < 4 ? grad_magnitude : -grad_magnitude);
+    }
+  }
+  input.from_cpu();
+  NVTE_CHECK_CUDA(
+      cudaMemcpy(grad_ptr, grad_h.data(), N * H * sizeof(TypeParam), cudaMemcpyHostToDevice));
+
+  nvte_dswiglu(grad.data(), input.data(), output.data(), nullptr);
+  NVTE_CHECK_CUDA(cudaStreamSynchronize(nullptr));
+
+  std::vector<TypeParam> expected(N * 2 * H);
+  compute_ref_dglu_act_cast<test::dsilu, test::silu>(input_h, grad_h.data(), expected.data(), N, H);
+  output.to_cpu();
+  const auto *actual = output.rowwise_cpu_dptr<TypeParam>();
+  for (size_t i = 0; i < expected.size(); ++i) {
+    ASSERT_EQ(static_cast<float>(actual[i]), static_cast<float>(expected[i]))
+        << "Output element " << i;
+  }
+}

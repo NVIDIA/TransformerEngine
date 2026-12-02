@@ -603,7 +603,7 @@ void DGatedActivationKernelLauncher(const InputType *grad, const InputType *inpu
     constexpr size_t max_blocks = 65535;
     num_blocks = std::min(num_blocks, max_blocks);
 
-    switch (auto align = CheckAlignment(n, nvec, input, input + n, output, output + n)) {
+    switch (auto align = CheckAlignment(n, nvec, grad, input, input + n, output, output + n)) {
       case Alignment::SAME_ALIGNED:
         dgated_act_kernel<nvec, true, ComputeType, Param, Activation, Dactivation>
             <<<num_blocks, threads, 0, stream>>>(grad, input, output, scale, amax, scale_inv, m, n,
