@@ -529,6 +529,8 @@ NormalizationPlanBase* NormalizationPlanRegistry::getNormalizationPlan(
       get_key(NormBackend, NormType, NormStage, wtype, itype, otype, ctype, batch_size, hidden_size,
               zero_centered_gamma, is_tuned, mode, training, gamma_in_weight_dtype);
 
+  // Plans retain device-specific cuDNN handles and kernel launch parameters.
+  auto& normalizationPlanMap = normalizationPlanMaps[cuda::current_device()];
   auto it = normalizationPlanMap.find(key);
   if (it != normalizationPlanMap.end()) {
     return it->second.get();
