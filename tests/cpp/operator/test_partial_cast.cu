@@ -184,4 +184,79 @@ TEST(PartialCast, Nvfp4) {
 #endif
 }
 
+TEST(PartialCast, Nvfp4FusedScalePaddedWidth) {
+#if FP4_TYPE_SUPPORTED
+  if (test::getDeviceComputeCapability() < 100) {
+    GTEST_SKIP() << "NVFP4 conversion requires compute capability 10.0 or newer";
+  }
+  constexpr size_t h = 128, w = 96, block = 16;
+  constexpr size_t tile_rows = h / block, tile_cols = w / block;
+  constexpr size_t scale_cols = 8;
+  test::Tensor input("input", std::vector<size_t>{h * w}, DType::kFloat32);
+  test::Tensor block_amax("block_amax", std::vector<size_t>{tile_rows, tile_cols}, DType::kFloat32);
+  test::Tensor global_amax("global_amax", std::vector<size_t>{1}, DType::kFloat32);
+  test::Tensor global_scale("global_scale", std::vector<size_t>{1}, DType::kFloat32);
+  test::Tensor scales("scales", std::vector<size_t>{h, scale_cols}, DType::kByte);
+  test::Tensor output_amax("output_amax", std::vector<size_t>{1}, DType::kFloat32);
+  test::Tensor output("output", std::vector<size_t>{h * w / 2}, DType::kByte);
+
+  // The largest tile gives a global encoding scale of 2 and exact E4M3 tile scales.
+  for (size_t r = 0; r < tile_rows; ++r) {
+    for (size_t c = 0; c < tile_cols; ++c) {
+      const float scale = r == tile_rows - 1 && c == tile_cols - 1
+                              ? 448.f
+                              : static_cast<float>(1u << ((r + c) % 3));
+      block_amax.rowwise_cpu_dptr<float>()[r * tile_cols + c] = 3.f * scale;
+    }
+  }
+  global_amax.rowwise_cpu_dptr<float>()[0] = 1344.f;
+  global_scale.rowwise_cpu_dptr<float>()[0] = 2.f;
+  std::vector<uint8_t> reference(h * w / 2);
+  for (size_t i = 0; i < h * w; i += 2) {
+    const size_t tile = (i / w / block) * tile_cols + (i % w) / block;
+    const float scale = block_amax.rowwise_cpu_dptr<float>()[tile] / 3.f;
+    const float x = static_cast<float>(static_cast<int>(i % 7) - 3);
+    const float y = static_cast<float>(static_cast<int>((i + 1) % 7) - 3);
+    input.rowwise_cpu_dptr<float>()[i] = x * scale;
+    input.rowwise_cpu_dptr<float>()[i + 1] = y * scale;
+    const test::fp4e2m1x2 expected(float2{2.f * x, 2.f * y});
+    reference[i / 2] = *reinterpret_cast<const uint8_t *>(&expected);
+  }
+  std::vector<uint8_t> scale_reference(h * scale_cols, 0);
+  for (size_t r = 0; r < h; ++r) {
+    for (size_t c = 0; c < tile_cols; ++c) {
+      const __nv_fp8_e4m3 expected(
+          block_amax.rowwise_cpu_dptr<float>()[(r / block) * tile_cols + c] / 3.f);
+      scale_reference[r * scale_cols + c] = *reinterpret_cast<const uint8_t *>(&expected);
+    }
+  }
+  std::fill_n(scales.rowwise_cpu_dptr<uint8_t>(), h * scale_cols, 0xa5);
+  input.from_cpu();
+  block_amax.from_cpu();
+  global_amax.from_cpu();
+  global_scale.from_cpu();
+  scales.from_cpu();
+
+  nvte_nvfp4_fused_scale(block_amax.data(), global_amax.data(), scales.data(), output_amax.data(),
+                         tile_rows, tile_cols, h, block, nullptr);
+  TensorWrapper output_cu(NVTE_NVFP4_1D_SCALING);
+  output_cu.set_rowwise_data(output.rowwise_dptr(), DType::kFloat4E2M1, std::vector<size_t>{h * w})
+      .set_rowwise_scale_inv(scales.rowwise_dptr(), DType::kFloat8E4M3,
+                             std::vector<size_t>{h, scale_cols})
+      .set_scale(global_scale.rowwise_dptr(), DType::kFloat32, std::vector<size_t>{1});
+  nvte_partial_cast(input.data(), output_cu.data(), h, w, 0, nullptr);
+  NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+  output.to_cpu();
+  scales.to_cpu();
+  output_amax.to_cpu();
+  test::compareResults("output", output.rowwise_cpu_dptr<uint8_t>(), reference.data(),
+                       reference.size());
+  test::compareResults("scales", scales.rowwise_cpu_dptr<uint8_t>(), scale_reference.data(),
+                       scale_reference.size());
+  test::compareResults("amax", output_amax.rowwise_cpu_dptr<float>()[0], 1344.f, 0, 0);
+#else
+  GTEST_SKIP() << "NVFP4 conversion requires CUDA 12.8 or newer";
+#endif
+}
+
 }  // namespace
