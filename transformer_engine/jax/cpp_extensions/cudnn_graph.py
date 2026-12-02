@@ -1,7 +1,7 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
-"""Serialize Python-built cuDNN graphs for the JAX-owned FFI executor."""
+"""Package Python-built cuDNN graphs for the JAX-owned FFI executor."""
 
 import hashlib
 from dataclasses import dataclass
@@ -26,7 +26,8 @@ _diagnostics = CacheDiagnostics("JAX")
 class SerializedGraph:
     """A compiled graph and its buffer bindings."""
 
-    serialized_graph: bytes
+    serialized_graph: bytes | None
+    graph_description: bytes | None
     graph_hash: Tuple[int, int]
     cudnn_frontend_version: int
     workspace_size: int
@@ -70,9 +71,9 @@ def import_cudnn():
     return cudnn
 
 
-def graph_hash(serialized_graph: bytes) -> Tuple[int, int]:
-    """Identify a serialized plan independently of Python object lifetimes."""
-    digest = hashlib.sha256(serialized_graph).digest()
+def graph_hash(data: bytes) -> Tuple[int, int]:
+    """Identify a graph independently of Python object lifetimes."""
+    digest = hashlib.sha256(data).digest()
     return tuple(int.from_bytes(digest[i : i + 8], "little", signed=True) for i in (0, 8))
 
 
@@ -96,12 +97,17 @@ def serialize_graph(
     output_uids,
     scalar_uids=(),
     scalar_values=(),
+    graph_description=None,
 ) -> SerializedGraph:
-    """Package a graph and its stable tensor UIDs."""
+    """Package a graph and register the plan locally when its description can rebuild it."""
     sizes, values = pack_scalar_values(scalar_values)
+    identity = graph_hash(serialized_graph if graph_description is None else graph_description)
+    if graph_description is not None:
+        transformer_engine_jax.register_cudnn_graph(*identity, serialized_graph)
     return SerializedGraph(
-        serialized_graph,
-        graph_hash(serialized_graph),
+        serialized_graph if graph_description is None else None,
+        graph_description,
+        identity,
         int(cudnn_frontend_version),
         int(workspace_size),
         np.asarray(input_uids, dtype=np.int64),
@@ -164,8 +170,7 @@ def finalize_graph(cudnn, graph, run_stage=None, *, has_score_mod=False):
 
 def graph_attributes(graph):
     """Attributes shared by ordinary and score-modified attention."""
-    return {
-        "serialized_graph": graph.serialized_graph,
+    attrs = {
         "graph_hash0": graph.graph_hash[0],
         "graph_hash1": graph.graph_hash[1],
         "cudnn_frontend_version": graph.cudnn_frontend_version,
@@ -175,3 +180,8 @@ def graph_attributes(graph):
         "scalar_sizes": graph.scalar_sizes,
         "scalar_values": graph.scalar_values,
     }
+    if graph.graph_description is None:
+        attrs["serialized_graph"] = graph.serialized_graph
+    else:
+        attrs["graph_description"] = graph.graph_description
+    return attrs

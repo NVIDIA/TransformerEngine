@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../extensions.h"
 #include "common/util/logging.h"
 #include "cudnn_utils.h"
 
@@ -40,6 +41,21 @@ T Attribute(ffi::Dictionary &attrs, const char *name) {
 
 using Graph = cudnn_frontend::graph::Graph;
 
+struct GraphCache {
+  std::mutex mutex;
+  std::unordered_map<std::string, std::string> serialized_plans;
+  std::unordered_map<std::string, std::shared_ptr<Graph>> device_graphs;
+};
+
+GraphCache &GetGraphCache() {
+  static GraphCache cache;
+  return cache;
+}
+
+std::string GraphKey(int64_t hash0, int64_t hash1) {
+  return std::to_string(hash0) + ":" + std::to_string(hash1);
+}
+
 std::shared_ptr<Graph> GetGraph(cudnnHandle_t handle, ffi::Dictionary &attrs) {
   const auto version = Attribute<int64_t>(attrs, "cudnn_frontend_version");
   if (version != CUDNN_FRONTEND_VERSION) {
@@ -48,22 +64,41 @@ std::shared_ptr<Graph> GetGraph(cudnnHandle_t handle, ffi::Dictionary &attrs) {
   }
   int device;
   NVTE_CHECK_CUDA(cudaGetDevice(&device));
-  const auto key = std::to_string(device) + ":" +
-                   std::to_string(Attribute<int64_t>(attrs, "graph_hash0")) + ":" +
-                   std::to_string(Attribute<int64_t>(attrs, "graph_hash1")) + ":" +
-                   std::to_string(version);
-  static std::mutex mutex;
-  static std::unordered_map<std::string, std::shared_ptr<Graph>> cache;
-  std::lock_guard<std::mutex> lock(mutex);
-  auto &graph = cache[key];
-  if (!graph) {
-    const auto data = Attribute<std::string_view>(attrs, "serialized_graph");
-    auto candidate = std::make_shared<Graph>();
-    auto status = candidate->deserialize(handle, std::vector<uint8_t>(data.begin(), data.end()),
-                                         /*enforce_precompiled=*/true);
-    if (!status.is_good()) throw std::runtime_error(status.get_message());
-    graph = std::move(candidate);
+  const auto key = GraphKey(Attribute<int64_t>(attrs, "graph_hash0"),
+                            Attribute<int64_t>(attrs, "graph_hash1"));
+  auto &cache = GetGraphCache();
+  const auto device_key = std::to_string(device) + ":" + key;
+  std::unique_lock<std::mutex> lock(cache.mutex);
+  if (const auto graph = cache.device_graphs.find(device_key); graph != cache.device_graphs.end()) {
+    return graph->second;
   }
+
+  std::string_view data;
+  const auto embedded_plan = attrs.get<std::string_view>("serialized_graph");
+  if (embedded_plan.has_value()) {
+    data = embedded_plan.value();
+  } else {
+    auto plan = cache.serialized_plans.find(key);
+    if (plan == cache.serialized_plans.end()) {
+      // Loading an executable can bypass lowering and the SPMD partitioner. Release the lock
+      // before re-entering Python so another lowering can register its plans while we rebuild.
+      const auto description = Attribute<std::string_view>(attrs, "graph_description");
+      lock.unlock();
+      auto serialized = RebuildCudnnAttentionPlan(description);
+      lock.lock();
+      if (const auto graph = cache.device_graphs.find(device_key);
+          graph != cache.device_graphs.end()) {
+        return graph->second;
+      }
+      plan = cache.serialized_plans.try_emplace(key, std::move(serialized)).first;
+    }
+    data = plan->second;
+  }
+  auto graph = std::make_shared<Graph>();
+  auto status = graph->deserialize(handle, std::vector<uint8_t>(data.begin(), data.end()),
+                                   /*enforce_precompiled=*/true);
+  if (!status.is_good()) throw std::runtime_error(status.get_message());
+  cache.device_graphs.emplace(device_key, graph);
   return graph;
 }
 
@@ -172,6 +207,12 @@ ffi::Error ExecuteGraph(cudaStream_t stream, ffi::RemainingArgs args, ffi::Remai
 }
 
 }  // namespace
+
+void RegisterCudnnGraph(int64_t hash0, int64_t hash1, std::string serialized_graph) {
+  auto &cache = GetGraphCache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  cache.serialized_plans.try_emplace(GraphKey(hash0, hash1), std::move(serialized_graph));
+}
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(CudnnGraphHandler, ExecuteGraph,
                               xla::ffi::Ffi::Bind()

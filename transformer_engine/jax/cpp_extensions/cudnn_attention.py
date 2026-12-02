@@ -3,9 +3,10 @@
 # See LICENSE for license information.
 """JAX cuDNN attention graphs, metadata preparation and cached plan dispatch."""
 
+import json
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import lru_cache
 
 import jax
@@ -40,6 +41,8 @@ from .cudnn_graph import (
     _diagnostics,
 )
 from . import mxfp8_attention
+
+_GRAPH_DESCRIPTION_VERSION = 1
 
 
 def device_capabilities():
@@ -167,17 +170,9 @@ def get_graph(direction, avals, config):
     return _build_graph(*_request(direction, avals, config))
 
 
-@lru_cache(maxsize=None)
-def _build_graph(direction, shapes, config, capabilities, nondeterministic, fp8_backward):
-    description = _describe_graph(
-        direction, shapes, config, capabilities, nondeterministic, fp8_backward
-    )
-    cudnn = import_cudnn()
-    version = check_frontend_version(cudnn)
-    entry = _get_supported_graph(
-        description.spec, capabilities, version, int(cudnn.backend_version())
-    )
-    backend, direction = _site(description.spec)
+def _compile_attention_plan(cudnn, spec, capabilities, frontend_version, backend_version):
+    entry = _get_supported_graph(spec, capabilities, frontend_version, backend_version)
+    backend, direction = _site(spec)
     _graph_cache.compile(
         entry,
         lambda: compile_graph(
@@ -188,10 +183,59 @@ def _build_graph(direction, shapes, config, capabilities, nondeterministic, fp8_
         serialize=True,
         event=lambda event: _diagnostics.event(backend, direction, capabilities, event),
     )
+    return entry
+
+
+def _rebuild_attention_plan(data):
+    """Recover the local plan when XLA loads an executable without partitioning again."""
+    recipe = json.loads(data)
+    if recipe["version"] != _GRAPH_DESCRIPTION_VERSION:
+        raise RuntimeError("Recompile the JAX function to update its cuDNN graph description.")
+    cudnn = import_cudnn()
+    backend_version = int(cudnn.backend_version())
+    if backend_version != recipe["cudnn_backend_version"]:
+        raise RuntimeError("Cached JAX attention requires the cuDNN version used during lowering.")
+    options = AttentionOptions(**recipe["graph"]["options"])
+    tensors = []
+    for name, tensor in recipe["graph"]["tensors"]:
+        tensor["dim"] = tuple(tensor["dim"])
+        tensor["stride"] = tuple(tensor["stride"])
+        tensors.append((name, TensorSpec(**tensor)))
+    spec = AttentionGraphSpec(options, tuple(tensors))
+    entry = _compile_attention_plan(
+        cudnn, spec, device_capabilities(), check_frontend_version(cudnn), backend_version
+    )
+    if entry.workspace_size > recipe["workspace_size"]:
+        raise RuntimeError("Rebuilt cuDNN attention plan exceeds its reserved workspace.")
+    return entry.serialized_graph
+
+
+@lru_cache(maxsize=None)
+def _build_graph(direction, shapes, config, capabilities, nondeterministic, fp8_backward):
+    description = _describe_graph(
+        direction, shapes, config, capabilities, nondeterministic, fp8_backward
+    )
+    cudnn = import_cudnn()
+    frontend_version = check_frontend_version(cudnn)
+    backend_version = int(cudnn.backend_version())
+    entry = _compile_attention_plan(
+        cudnn, description.spec, capabilities, frontend_version, backend_version
+    )
+    graph_description = json.dumps(
+        {
+            "version": _GRAPH_DESCRIPTION_VERSION,
+            "graph": asdict(description.spec),
+            "cudnn_backend_version": backend_version,
+            "workspace_size": entry.workspace_size,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
     uids = entry.built.uids
     serialized = serialize_graph(
         serialized_graph=entry.serialized_graph,
-        cudnn_frontend_version=version,
+        graph_description=graph_description,
+        cudnn_frontend_version=frontend_version,
         workspace_size=entry.workspace_size,
         input_uids=[uids[name] for name, _, _ in description.inputs],
         output_uids=[uids[name] for name, _, _ in description.outputs],
