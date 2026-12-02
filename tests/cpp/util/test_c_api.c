@@ -117,7 +117,6 @@ void call_every_c_api_function(void) {
   nvte_group_requantize(NULL, NULL, NULL, NULL, NULL);
   nvte_multi_tensor_quantize(NULL, NULL, NULL, 0, NULL);
   nvte_group_nvfp4_quantize_with_amax(NULL, NULL, NULL, 0, NULL, NULL);
-  nvte_group_nvfp4_compute_amax(NULL, NULL, NULL, 0, NULL);
 
   /* cast_transpose_noop.h */
   nvte_transpose_with_noop(NULL, NULL, NULL, NULL);
@@ -465,6 +464,4 @@ void call_every_c_api_function(void) {
 
   /* utils.h */
   nvte_copy_host_to_device_via_kernel(NULL, NULL, 0, NULL);
-  nvte_convert_pointers_to_tensor(NULL, NULL, 0, NULL);
-
 }

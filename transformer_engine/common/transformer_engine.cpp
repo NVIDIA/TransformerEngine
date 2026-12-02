@@ -1065,12 +1065,6 @@ void nvte_get_quantization_config_attribute(NVTEQuantizationConfig config,
     case kNVTEQuantizationConfigNoopTensor:
       std::memcpy(buf, &config_.noop_tensor, attr_size);
       break;
-    case kNVTEQuantizationConfigFloat8BlockScaleTensorFormat: {
-      // Deprecated
-      const auto invalid = Float8BlockScaleTensorFormat::INVALID;
-      std::memcpy(buf, &invalid, attr_size);
-      break;
-    }
     case kNVTEQuantizationConfigRNGState:
       std::memcpy(buf, &config_.rng_state, attr_size);
       break;
@@ -1133,9 +1127,6 @@ void nvte_set_quantization_config_attribute(NVTEQuantizationConfig config,
       break;
     case kNVTEQuantizationConfigNoopTensor:
       std::memcpy(&config_.noop_tensor, buf, attr_size);
-      break;
-    case kNVTEQuantizationConfigFloat8BlockScaleTensorFormat:
-      // Deprecated
       break;
     case kNVTEQuantizationConfigRNGState:
       std::memcpy(&config_.rng_state, buf, attr_size);

@@ -402,8 +402,7 @@ typedef enum NVTEQuantizationConfigAttribute {
    conditional early even when captured in a static CUDA graph.
   */
   kNVTEQuantizationConfigNoopTensor = 2,
-  /*! \warning Deprecated */
-  kNVTEQuantizationConfigFloat8BlockScaleTensorFormat = 3,
+  /* Value 3 is unused. */
   /*! RNG state (NVTETensor with 2 elements - seed and offset */
   kNVTEQuantizationConfigRNGState = 4,
   /*! Whether to use 2D block scaling for NVFP4 */
@@ -1421,17 +1420,6 @@ class GroupedTensorWrapper {
   NVTEGroupedTensor tensor_ = nullptr;
 };
 
-/*! \enum Float8BlockScaleTensorFormat
- *  \brief Data format for an FP8 block-scaled tensor
- */
-enum class Float8BlockScaleTensorFormat {
-  /*! FP8 data is transposed if needed and scales are swizzled */
-  GEMM_READY = 0,
-  /*! FP8 data is untransposed and scales are not swizzled or padded */
-  COMPACT = 1,
-  INVALID
-};
-
 /*! \struct QuantizationConfigWrapper
  *  \brief C++ wrapper for NVTEQuantizationConfigWrapper.
  */
@@ -1487,9 +1475,6 @@ class QuantizationConfigWrapper {
     nvte_set_quantization_config_attribute(config_, kNVTEQuantizationConfigNoopTensor, &noop_tensor,
                                            sizeof(NVTETensor));
   }
-
-  /*! \warning Deprecated */
-  void set_float8_block_scale_tensor_format(Float8BlockScaleTensorFormat format) {}
 
   /*! \brief Set stochastic rounding state */
   void set_rng_state(NVTETensor rng_state) {

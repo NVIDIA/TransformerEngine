@@ -472,11 +472,6 @@ void nvte_group_nvfp4_quantize_with_amax(const NVTETensor input, NVTETensor *out
                                          const NVTEQuantizationConfig quant_config,
                                          cudaStream_t stream);
 
-/*! \deprecated Use nvte_group_amax instead. */
-void nvte_group_nvfp4_compute_amax(const NVTETensor input, NVTETensor *outputs,
-                                   const size_t *split_sections, size_t num_tensors,
-                                   cudaStream_t stream);
-
 #ifdef __cplusplus
 }  // extern "C"
 #endif

@@ -1142,25 +1142,6 @@ void multi_stream_cublas_gemm(const NVTETensor *A, const NVTETensor *B, NVTETens
   }
 }
 
-void nvte_multi_stream_cublas_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor *D,
-                                   const NVTETensor *bias, NVTETensor *pre_gelu_out,
-                                   const int num_gemms, bool transa, bool transb, bool grad,
-                                   NVTETensor *workspace, bool accumulate,
-                                   bool use_split_accumulator, int math_sm_count,
-                                   cudaStream_t stream) {
-  NVTE_API_CALL(nvte_multi_stream_cublas_gemm);
-  using namespace transformer_engine;
-
-  // Deprecation warning
-  NVTE_WARN(
-      "nvte_multi_stream_cublas_gemm is deprecated and will be removed in a future release. "
-      "Please migrate to nvte_multi_tensor_gemm (with CUTLASS Grouped GEMM support when "
-      "applicable).");
-
-  multi_stream_cublas_gemm(A, B, D, bias, pre_gelu_out, num_gemms, transa, transb, grad, workspace,
-                           accumulate, use_split_accumulator, math_sm_count, stream);
-}
-
 namespace transformer_engine {
 
 using cublasHandleManager = detail::HandleManager<cublasLtHandle_t, CreateCublasHandle>;
