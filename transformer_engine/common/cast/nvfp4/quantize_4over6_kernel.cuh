@@ -61,9 +61,11 @@ constexpr int kPackedWordsPerGroup = 2;
 static_assert(kTileRows == kPipelineStages * kStageRows);
 static_assert(kStageRows % kGroupSize == 0);
 
-template <NVTENVFP44Over6Mode kMode, bool kErrUseFastMath>
+// The mode is an int template parameter because nvcc mishandles the typedef'd C enum
+// NVTENVFP44Over6Mode as a template parameter type when generating host code.
+template <int kMode, bool kErrUseFastMath>
 struct Config {
-  static constexpr NVTENVFP44Over6Mode mode = kMode;
+  static constexpr NVTENVFP44Over6Mode mode = static_cast<NVTENVFP44Over6Mode>(kMode);
   static constexpr bool err_use_fast_math = kErrUseFastMath;
 };
 
@@ -90,7 +92,7 @@ struct FP16ErrorScalePair {
   uint32_t map6;
 };
 
-template <NVTENVFP44Over6Mode kMode>
+template <int kMode>
 __device__ __forceinline__ float compute_error_rn(const float diff) {
   if constexpr (kMode == kNVTENVFP44Over6MinMSE) {
     return __fmul_rn(diff, diff);
