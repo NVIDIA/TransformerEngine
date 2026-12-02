@@ -127,6 +127,7 @@ def check_quantization_nvfp4_versus_reference(
         assert x_nvfp4_ref.scale_t is not None
         qx_t_ref = unpack_fp4(x_nvfp4_ref.data_t.view(dtype=torch.uint8))
         sx_t_ref = x_nvfp4_ref.scale_t.view(dtype=torch.uint8)
+        ref_sx_t_shape = sx_t_ref.shape
         # Compute transpose amax using the same reference quantizer
         x_t_for_amax = (
             ref_quantizer._apply_rht(x.t().contiguous()) if with_rht else x.t().contiguous()
@@ -185,11 +186,15 @@ def check_quantization_nvfp4_versus_reference(
 
         torch.testing.assert_close(qx_t, qx_t_ref, atol=0.0, rtol=0.0)
 
-        # Compare only the valid portion of transpose scale tensors
-        ref_sx_t_shape = sx_t_ref.shape
+        # Compare only the logical scale region.
+        # The native reference on SM120/SM121 may also contain padding.
         sx_t_valid = sx_t[: ref_sx_t_shape[0], : ref_sx_t_shape[1]]
-        torch.testing.assert_close(sx_t_valid, sx_t_ref, atol=0.0, rtol=0.0)
+        sx_t_ref_valid = sx_t_ref[: ref_sx_t_shape[0], : ref_sx_t_shape[1]]
 
+        assert sx_t_valid.shape == ref_sx_t_shape
+        assert sx_t_ref_valid.shape == ref_sx_t_shape
+
+        torch.testing.assert_close(sx_t_valid, sx_t_ref_valid, atol=0.0, rtol=0.0)
 
 @pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
 @pytest.mark.parametrize(
