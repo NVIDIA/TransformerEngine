@@ -2023,6 +2023,26 @@ def test_permutation_index_map_topk1_no_probs(
     )
 
 
+def test_permutation_index_map_cuda_graph():
+    tokens = torch.arange(64 * 128, dtype=torch.float32, device="cuda").view(64, 128)
+    routing_map = torch.arange(64, dtype=torch.int32, device="cuda").remainder(4).unsqueeze(1)
+    replay_routing_map = routing_map.flip(0)
+    te_permute(tokens, routing_map, num_out_tokens=0, map_type="index")
+
+    graph = torch.cuda.CUDAGraph()
+    capture_stream = torch.cuda.Stream()
+    with torch.cuda.graph(graph, stream=capture_stream):
+        captured = te_permute(tokens, routing_map, num_out_tokens=0, map_type="index")
+
+    # Change the routing so replay must sort the new indices.
+    routing_map.copy_(replay_routing_map)
+    graph.replay()
+    expected, _ = pytorch_permute_index_map(tokens, replay_routing_map)
+    torch.testing.assert_close(captured[0], expected, rtol=0, atol=0)
+    eager = te_permute(tokens, routing_map, num_out_tokens=0, map_type="index")
+    torch.testing.assert_close(captured, eager, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("te_dtype", _te_dtypes)
 @pytest.mark.parametrize("num_tokens", [4096])
 @pytest.mark.parametrize("num_expert", [7, 16])

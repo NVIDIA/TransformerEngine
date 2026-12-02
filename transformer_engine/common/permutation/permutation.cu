@@ -370,6 +370,13 @@ void nvte_unpermute(const NVTETensor input, NVTETensor output, NVTETensor row_id
 void nvte_device_radix_sort_pairs(void *temp_storage, size_t *temp_storage_bytes, int *keys_in,
                                   int *keys_out, int *values_in, int *values_out,
                                   size_t num_items) {
+  nvte_device_radix_sort_pairs(temp_storage, temp_storage_bytes, keys_in, keys_out, values_in,
+                               values_out, num_items, nullptr);
+}
+
+void nvte_device_radix_sort_pairs(void *temp_storage, size_t *temp_storage_bytes, int *keys_in,
+                                  int *keys_out, int *values_in, int *values_out, size_t num_items,
+                                  cudaStream_t stream) {
   NVTE_API_CALL(nvte_device_radix_sort_pairs);
   // Sort keys as uint32_t so any negative-int sentinel (e.g. `-1` placed by an
   // expert-parallel rank mask) becomes a large unsigned value and lands at the
@@ -378,6 +385,7 @@ void nvte_device_radix_sort_pairs(void *temp_storage, size_t *temp_storage_bytes
   // `idx >= num_out_tokens` drop branch in moe_permute_row_map.
   auto *u_keys_in = reinterpret_cast<uint32_t *>(keys_in);
   auto *u_keys_out = reinterpret_cast<uint32_t *>(keys_out);
-  cub::DeviceRadixSort::SortPairs(temp_storage, *temp_storage_bytes, u_keys_in, u_keys_out,
-                                  values_in, values_out, num_items);
+  NVTE_CHECK_CUDA(cub::DeviceRadixSort::SortPairs(temp_storage, *temp_storage_bytes, u_keys_in,
+                                                  u_keys_out, values_in, values_out, num_items, 0,
+                                                  sizeof(uint32_t) * 8, stream));
 }
