@@ -422,10 +422,12 @@ void nvte_nvfp4_compute_per_block_scale_v2(const NVTETensor block_amax, NVTETens
  *  3. Expand tile-level scales to row-level and convert to E4M3 scale type
  *
  *  Saves 2 kernel launches per parameter.
+ *  The target tensor shape determines the physical row width; column padding is zeroed.
  *
  *  \param[in]     block_amax      Input block amax tensor [tile_rows, tile_cols], float32.
  *  \param[in]     global_amax     Global amax tensor [1], float32.
- *  \param[out]    target_scale    Output scale tensor [rows_padded, tile_cols], uint8.
+ *  \param[out]    target_scale    Output scale tensor [rows_padded, padded_tile_cols], uint8,
+ *                               where padded_tile_cols >= tile_cols.
  *  \param[out]    target_amax     Output amax tensor [1], float32 (copy of global_amax).
  *  \param[in]     tile_rows       Number of tile rows.
  *  \param[in]     tile_cols       Number of tile columns.
@@ -441,10 +443,12 @@ void nvte_nvfp4_fused_scale(const NVTETensor block_amax, const NVTETensor global
 /*! \brief Fused kernel for NVFP4 scale computation.
  *
  *  This variant allows the NVFP4 scale storage type to be specified explicitly.
+ *  The target tensor shape determines the physical row width; column padding is zeroed.
  *
  *  \param[in]     block_amax      Input block amax tensor [tile_rows, tile_cols], float32.
  *  \param[in]     global_amax     Global amax tensor [1], float32.
- *  \param[out]    target_scale    Output scale tensor [rows_padded, tile_cols], uint8.
+ *  \param[out]    target_scale    Output scale tensor [rows_padded, padded_tile_cols], uint8,
+ *                               where padded_tile_cols >= tile_cols.
  *  \param[out]    target_amax     Output amax tensor [1], float32 (copy of global_amax).
  *  \param[in]     tile_rows       Number of tile rows.
  *  \param[in]     tile_cols       Number of tile columns.

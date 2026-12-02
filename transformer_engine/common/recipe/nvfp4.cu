@@ -748,7 +748,7 @@ void nvfp4_compute_global_scale(const Tensor global_amax, Tensor global_scale, D
  *
  * Input (block_amax): [tile_rows, tile_cols] float32
  * Input (global_amax): [1] float32
- * Output (target_scale): [rows_padded, tile_cols] uint8 (E4M3 or UE5M3)
+ * Output (target_scale): [rows_padded, padded_tile_cols] uint8 (E4M3 or UE5M3)
  * Output (target_amax): [1] float32 (copy of global_amax)
  *
  * Saves 2 kernel launches per parameter (eliminates nvfp4_compute_per_block_scale and
@@ -759,10 +759,10 @@ template <typename ScaleType>
 __global__ void nvfp4_fused_scale_kernel(
     const float *__restrict__ block_amax,   // [tile_rows, tile_cols]
     const float *__restrict__ global_amax,  // [1]
-    ScaleType *__restrict__ target_scale,   // [rows_padded, tile_cols]
+    ScaleType *__restrict__ target_scale,   // [rows_padded, scale_stride_h]
     float *__restrict__ target_amax,        // [1]
     const size_t tile_rows, const size_t tile_cols, const size_t rows_padded,
-    const size_t block_len) {
+    const size_t block_len, const size_t scale_stride_h) {
   const size_t out_row = blockIdx.y * blockDim.y + threadIdx.y;
   const size_t out_col = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -774,7 +774,7 @@ __global__ void nvfp4_fused_scale_kernel(
     *target_amax = g_amax;
   }
 
-  if (out_row >= rows_padded || out_col >= tile_cols) return;
+  if (out_row >= rows_padded || out_col >= scale_stride_h) return;
 
   // Determine which tile row this output row belongs to
   const size_t tile_row = out_row / block_len;
@@ -786,7 +786,7 @@ __global__ void nvfp4_fused_scale_kernel(
   constexpr float tiny = 1.17549435e-38f;
 
   float scale_val = 0.0f;
-  if (tile_row < tile_rows) {
+  if (tile_row < tile_rows && out_col < tile_cols) {
     float safe_global_amax = fmaxf(g_amax, tiny);
     float global_scale =
         (g_amax > 0.0f) ? fminf((scale_max * fp4_max) / safe_global_amax, flt_max) : 1.0f;
@@ -798,7 +798,7 @@ __global__ void nvfp4_fused_scale_kernel(
     scale_val = fminf(amax_val * global_scale_multiplier, flt_max);
   }
 
-  target_scale[out_row * tile_cols + out_col] = static_cast<ScaleType>(scale_val);
+  target_scale[out_row * scale_stride_h + out_col] = static_cast<ScaleType>(scale_val);
 }
 
 void nvfp4_fused_scale(const Tensor block_amax, const Tensor global_amax, Tensor target_scale,
@@ -814,9 +814,16 @@ void nvfp4_fused_scale(const Tensor block_amax, const Tensor global_amax, Tensor
 
   if (tile_rows == 0 || tile_cols == 0 || rows_padded == 0) return;
 
+  const auto &scale_shape = target_scale.data.shape;
+  NVTE_CHECK(
+      scale_shape.size() == 2 && scale_shape[0] >= rows_padded && scale_shape[1] >= tile_cols,
+      "Invalid NVFP4 expanded scale buffer");
+  const size_t scale_stride_h = scale_shape[1];
+
   constexpr int kBlockDim = 16;
   dim3 block(kBlockDim, kBlockDim);
-  dim3 grid((tile_cols + kBlockDim - 1) / kBlockDim, (rows_padded + kBlockDim - 1) / kBlockDim);
+  dim3 grid((scale_stride_h + kBlockDim - 1) / kBlockDim,
+            (rows_padded + kBlockDim - 1) / kBlockDim);
 
   TRANSFORMER_ENGINE_NVFP4_SCALE_TYPE_SWITCH(
       scale_dtype, ScaleType,
@@ -825,7 +832,7 @@ void nvfp4_fused_scale(const Tensor block_amax, const Tensor global_amax, Tensor
                                    reinterpret_cast<const float *>(global_amax.data.dptr),
                                    reinterpret_cast<ScaleType *>(target_scale.data.dptr),
                                    reinterpret_cast<float *>(target_amax.data.dptr), tile_rows,
-                                   tile_cols, rows_padded, block_len);)
+                                   tile_cols, rows_padded, block_len, scale_stride_h);)
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
