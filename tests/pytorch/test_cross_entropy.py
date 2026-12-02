@@ -22,13 +22,15 @@ from transformer_engine.pytorch import (
     parallel_cross_entropy,
 )
 from transformer_engine.pytorch.module.base import _quantized_grad_output_matches
+from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockQuantizer
 from transformer_engine.pytorch.tensor.float8_tensor import Float8CurrentScalingQuantizer
 from transformer_engine.pytorch.tensor.hybrid_tensor import HybridQuantizer
 from transformer_engine.pytorch.tensor.identity_tensor import IdentityQuantizer
 from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer, MXFP8Tensor
+from transformer_engine.pytorch.tensor.nvfp4_tensor import NVFP4Quantizer
 import transformer_engine.pytorch.triton.cross_entropy as triton_cross_entropy
 
-from utils import KernelLaunchCounter, dtype_tols
+from utils import KernelLaunchCounter, dtype_tols, skip_unsupported_backward_override
 
 
 class TestParallelCrossEntropy:
@@ -417,7 +419,8 @@ def test_parallel_cross_entropy_safe_mode_supported_layouts(layout):
 
 
 def test_parallel_cross_entropy_validation_errors():
-    """Reject inputs that violate dtype, shape, device, or overwrite assumptions."""
+    """Reject inputs that violate dtype, shape, device, overwrite, or gradient quantizer
+    assumptions."""
 
     target = torch.zeros((2, 3), dtype=torch.int64, device="cuda")
     logits = torch.randn(2, 3, 5, device="cuda")
@@ -440,6 +443,12 @@ def test_parallel_cross_entropy_validation_errors():
         )
     with pytest.raises(ValueError, match="cuda"):
         parallel_cross_entropy(logits.cpu(), target.cpu())
+    with pytest.raises(TypeError, match="MXFP8Quantizer"):
+        parallel_cross_entropy(
+            logits,
+            target,
+            grad_quantizer=Float8CurrentScalingQuantizer(tex.DType.kFloat8E4M3, device="cuda"),
+        )
 
 
 def test_parallel_cross_entropy_deprecated_input_alias():
@@ -1009,17 +1018,13 @@ def test_parallel_cross_entropy_mxfp8_grad_lm_head(
 
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
 @pytest.mark.parametrize("case", ["other_fp8_dtype", "missing_usage", "backward_override"])
-def test_parallel_cross_entropy_grad_quantizer_mismatch(case):
-    """A linear layer whose backward does not use the quantized gradient as is (another FP8
-    dtype, a gradient without the column-wise data for wgrad, or a backward that is not
-    quantized) warns, dequantizes it, and gets the gradients it gets for the dequantized
-    gradient."""
+@pytest.mark.parametrize("module", ["linear", "layernorm_linear", "layernorm_mlp"])
+def test_parallel_cross_entropy_grad_quantizer_mismatch(case, module):
+    """A layer whose backward does not use the quantized gradient as is (another FP8 dtype, a
+    gradient without the column-wise data for wgrad, or a backward that is not quantized)
+    warns, dequantizes it, and gets the gradients it gets for the dequantized gradient."""
 
     tokens, hidden, vocab = 256, 512, 4096
-    torch.manual_seed(0)
-    linear = te.Linear(hidden, vocab, bias=False, params_dtype=torch.bfloat16, device="cuda")
-    inp = torch.randn(tokens, 1, hidden, device="cuda", dtype=torch.bfloat16)
-    target = torch.randint(0, vocab, (tokens, 1), device="cuda")
     if case == "other_fp8_dtype":
         recipe = MXFP8BlockScaling(fp8_format=Format.E4M3)
         quantizer = MXFP8Quantizer(tex.DType.kFloat8E5M2)
@@ -1029,54 +1034,92 @@ def test_parallel_cross_entropy_grad_quantizer_mismatch(case):
     else:
         recipe = MXFP8BlockScaling(backward_override="high_precision")
         quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3)
+    skip_unsupported_backward_override(module, recipe, recipe.backward_override)
+
+    torch.manual_seed(0)
+    kwargs = {"bias": False, "params_dtype": torch.bfloat16, "device": "cuda"}
+    if module == "linear":
+        layer = te.Linear(hidden, vocab, **kwargs)
+    elif module == "layernorm_linear":
+        layer = te.LayerNormLinear(hidden, vocab, **kwargs)
+    else:
+        # The output of the MLP has the size of its input.
+        hidden = vocab
+        layer = te.LayerNormMLP(hidden, 512, **kwargs)
+    inp = torch.randn(tokens, 1, hidden, device="cuda", dtype=torch.bfloat16)
+    target = torch.randint(0, vocab, (tokens, 1), device="cuda")
 
     def forward():
-        linear.weight.grad = None
+        layer.zero_grad(set_to_none=True)
         x = inp.clone().requires_grad_()
         with te.autocast(enabled=True, recipe=recipe):
-            logits = linear(x)
+            logits = layer(x)
         return x, logits
+
+    def grads(x):
+        return [x.grad] + [param.grad.clone() for param in layer.parameters()]
 
     x, logits = forward()
     with pytest.warns(UserWarning, match="dequantizing it"):
         parallel_cross_entropy(logits, target, grad_quantizer=quantizer).sum().backward()
-    out = (x.grad, linear.weight.grad.clone())
+    out = grads(x)
 
     x, logits = forward()
     detached = logits.detach().requires_grad_()
     (grad,) = torch.autograd.grad(parallel_cross_entropy(detached, target).sum(), detached)
     logits.backward(quantizer(grad).dequantize())
-    ref = (x.grad, linear.weight.grad.clone())
+    ref = grads(x)
     for a, b in zip(out, ref):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
 def test_quantized_grad_output_matches():
-    """A layer's backward uses a gradient that arrives quantized as is only if it has the
-    format, FP8 dtype, usages and scale layout that the layer's own quantizer gives it."""
+    """A layer's backward uses a gradient that arrives quantized as is only if it is MXFP8 or
+    per-tensor FP8 with the FP8 dtype and scale layout of the layer's own quantizer, and has
+    the data the backward reads: row-wise, and column-wise if wgrad is computed."""
 
     def quantizer(fp8_dtype=tex.DType.kFloat8E4M3, *, columnwise=True, swizzled=True):
         q = MXFP8Quantizer(fp8_dtype, columnwise=columnwise)
         q.optimize_for_gemm = swizzled
         return q
 
-    def grad(**kwargs):
-        return quantizer(**kwargs).make_empty((128, 1, 256), dtype=torch.bfloat16, device="cuda")
+    def grad(grad_quantizer=None, **kwargs):
+        if grad_quantizer is None:
+            grad_quantizer = quantizer(**kwargs)
+        return grad_quantizer.make_empty((128, 1, 256), dtype=torch.bfloat16, device="cuda")
 
-    matches = _quantized_grad_output_matches
+    def matches(grad_output, layer_quantizer, *, requires_wgrad=True):
+        return _quantized_grad_output_matches(
+            grad_output, layer_quantizer, requires_wgrad=requires_wgrad
+        )
+
     assert matches(grad(), quantizer())
-    assert matches(grad(), quantizer(columnwise=False))
+    assert matches(grad(), quantizer(), requires_wgrad=False)
     # A layer that keeps compact scales (to all-gather the gradient) cannot read swizzled ones,
     # but the GEMM of a layer that wants swizzled scales swizzles compact ones itself.
     assert not matches(grad(), quantizer(swizzled=False))
     assert matches(grad(swizzled=False), quantizer())
-    # A gradient without the column-wise data for wgrad
+    # A gradient without the column-wise data for wgrad. The layer's quantizer usage does not
+    # matter: it may be narrowed for communication, while the wgrad path still reads the
+    # gradient as it arrived.
     assert not matches(grad(columnwise=False), quantizer())
-    assert matches(grad(columnwise=False), quantizer(columnwise=False))
+    assert not matches(grad(columnwise=False), quantizer(columnwise=False))
+    assert matches(grad(columnwise=False), quantizer(), requires_wgrad=False)
     # Another FP8 dtype or format
     assert not matches(grad(), quantizer(tex.DType.kFloat8E5M2))
-    assert not matches(grad(), Float8CurrentScalingQuantizer(tex.DType.kFloat8E4M3, device="cuda"))
+    current_scaling = Float8CurrentScalingQuantizer(tex.DType.kFloat8E4M3, device="cuda")
+    assert not matches(grad(), current_scaling)
+    # Per-tensor FP8, as FP8 attention returns it, makes its column-wise data from its data.
+    assert matches(grad(current_scaling), current_scaling)
+    e5m2_current_scaling = Float8CurrentScalingQuantizer(tex.DType.kFloat8E5M2, device="cuda")
+    assert not matches(grad(current_scaling), e5m2_current_scaling)
+    # Formats that depend on quantizer settings the tensor does not record, such as NVFP4's
+    # random Hadamard transform, are never used as is.
+    nvfp4 = NVFP4Quantizer()
+    assert not matches(grad(nvfp4), nvfp4)
+    blockwise = Float8BlockQuantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    assert not matches(grad(blockwise), blockwise)
     # Layers without a quantizer of a fixed format
     assert not matches(grad(), None)
     assert not matches(grad(), IdentityQuantizer())

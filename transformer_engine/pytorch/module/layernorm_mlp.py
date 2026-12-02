@@ -19,6 +19,7 @@ from transformer_engine.common.recipe import Recipe
 from transformer_engine.pytorch.tensor.utils import clear_columnwise_cache, is_custom
 from transformer_engine.pytorch.device import te_device_type
 from .base import (
+    dequantize_unusable_grad_output,
     fill_userbuffers_buffer_for_all_gather,
     get_cublasmp_all_gather_output,
     _ub_communicators,
@@ -1317,7 +1318,14 @@ def _layernorm_mlp_backward_impl(
         fc2_bias = args.fc2_bias
         mu = args.mu
         rsigma = args.rsigma
-        grad_output_arg = args.grad_output
+        # Grad output tensor before communication, which the FC2 wgrad path
+        # reuses. A quantized one this backward cannot use is dequantized.
+        grad_output_arg = dequantize_unusable_grad_output(
+            args,
+            args.grad_output,
+            args.fc2_grad_output_quantizer,
+            requires_wgrad=args.fc2_weight_requires_grad,
+        )
 
         # Restore origin weights from weakrefs
         # Only needed when fuse_wgrad_accumulation is enabled.

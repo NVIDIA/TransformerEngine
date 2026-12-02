@@ -15,7 +15,6 @@ import transformer_engine.pytorch.triton.cross_entropy as triton_cross_entropy
 from transformer_engine.pytorch.device import te_device_type
 from transformer_engine.pytorch.jit import no_torch_dynamo
 from transformer_engine.pytorch.quantization import QuantizerRole, RecipeState
-from transformer_engine.pytorch.quantized_tensor import Quantizer
 from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
 __all__ = ["parallel_cross_entropy", "get_cross_entropy_grad_quantizer"]
@@ -25,7 +24,7 @@ def get_cross_entropy_grad_quantizer(
     recipe: Optional[Recipe],
     *,
     name: str = "",
-) -> Optional[Quantizer]:
+) -> Optional[MXFP8Quantizer]:
     """Quantizer for the ``grad_quantizer`` of :func:`parallel_cross_entropy`.
 
     Returns the quantizer that a linear layer (for example an LM head) running under
@@ -165,7 +164,7 @@ def _validate_inputs(
     target: torch.Tensor,
     label_smoothing: float,
     overwrite_input: bool,
-    grad_quantizer: Optional[Quantizer] = None,
+    grad_quantizer: Optional[MXFP8Quantizer] = None,
 ) -> None:
     """Validate assumptions made by the cross entropy Triton kernels."""
 
@@ -190,8 +189,10 @@ def _validate_inputs(
         raise ValueError(f"label_smoothing must be in [0, 1], but got {label_smoothing}")
     if overwrite_input and not inp.is_contiguous():
         raise ValueError("overwrite_input=True requires a contiguous input")
-    if grad_quantizer is not None and not isinstance(grad_quantizer, Quantizer):
-        raise TypeError(f"grad_quantizer must be a Quantizer, but got {type(grad_quantizer)}")
+    if grad_quantizer is not None and not isinstance(grad_quantizer, MXFP8Quantizer):
+        raise TypeError(
+            f"grad_quantizer must be an MXFP8Quantizer, but got {type(grad_quantizer).__name__}"
+        )
 
 
 @no_torch_dynamo()
@@ -203,7 +204,7 @@ def _parallel_cross_entropy_overwrite_input(
     dist_process_group: Optional[torch.distributed.ProcessGroup],
     ignore_idx: int,
     return_argmax: bool,
-    grad_quantizer: Optional[Quantizer],
+    grad_quantizer: Optional[MXFP8Quantizer],
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """Run destructive cross entropy outside Torch Dynamo's compiled graph."""
 
@@ -231,7 +232,7 @@ def parallel_cross_entropy(
     *,
     overwrite_input: bool = False,
     return_argmax: bool = False,
-    grad_quantizer: Optional[Quantizer] = None,
+    grad_quantizer: Optional[MXFP8Quantizer] = None,
     _input: Optional[torch.Tensor] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """Cross entropy loss with optional distributed reduction.
@@ -277,15 +278,15 @@ def parallel_cross_entropy(
         if several logits are equal. Rows with an ignored target get one too.
         As with ``torch.argmax``, a NaN logit counts as the maximum: a row with
         NaN logits gets the index of its first NaN (and a NaN loss).
-    grad_quantizer : Quantizer, default = None
-        Return the gradient of ``inp`` quantized with this quantizer, for the quantized
-        linear layer that produced ``inp`` (for example an MXFP8 LM head), which then uses it
-        instead of quantizing the gradient itself. Get it with
-        :func:`get_cross_entropy_grad_quantizer` from that layer's recipe. The quantizer is
-        copied when the loss is computed, and its ``internal`` setting is ignored.
-        With an ``MXFP8Quantizer`` (E4M3 or E5M2, 1D blocks), a BF16 ``inp``, a row count that
-        is a multiple of 128 and a vocabulary (per rank, with ``dist_process_group``) that is
-        a multiple of 128, backward writes the MXFP8 gradient directly, bit-identical to
+    grad_quantizer : MXFP8Quantizer, default = None
+        Return the gradient of ``inp`` quantized with this quantizer, for the MXFP8 linear
+        layer that produced ``inp`` (for example an LM head), which then uses it instead of
+        quantizing the gradient itself. Get it with :func:`get_cross_entropy_grad_quantizer`
+        from that layer's recipe. The quantizer is copied when the loss is computed, and its
+        ``internal`` setting is ignored.
+        With E4M3 or E5M2 and 1D blocks, a BF16 ``inp``, a row count that is a multiple of
+        128 and a vocabulary (per rank, with ``dist_process_group``) that is a multiple of
+        128, backward writes the MXFP8 gradient directly, bit-identical to
         quantizing the BF16 gradient with ``grad_quantizer`` (for finite gradients), with
         GEMM-swizzled scales if ``grad_quantizer.optimize_for_gemm`` is set. In all other cases
         the gradient is computed as usual and then quantized.
