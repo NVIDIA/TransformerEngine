@@ -338,10 +338,10 @@ Error_Type GemmV2FFI(cudaStream_t stream, Buffer_Type lhs, Buffer_Type lhs_scale
                ", out_shape[1]=", out_shape[1]);
 
     // Launch TE/common kernel with swapped LHS/RHS for cuBLAS column-major order
-    nvte_cublas_gemm_v2(config.rhs_transposed /*transa*/, config.lhs_transposed /*transb*/,
-                        alpha_ptr, rhs_.data() /*A*/, lhs_.data() /*B*/, beta_ptr,
-                        out_.data() /*C*/, out_.data() /*D*/, workspace_.data(), matmul_config,
-                        stream);
+    nvte_cublas_gemm(config.rhs_transposed /*transa*/, config.lhs_transposed /*transb*/,
+                     alpha_ptr, rhs_.data() /*A*/, lhs_.data() /*B*/, beta_ptr,
+                     out_.data() /*C*/, out_.data() /*D*/, workspace_.data(), matmul_config,
+                     stream);
   } else {
     std::vector<size_t> buffer_shape{0, 0};
     DType buffer_dtype = out_dtype;

@@ -74,7 +74,7 @@ void call_every_c_api_function(void) {
   nvte_geglu(NULL, NULL, NULL);
   nvte_swiglu(NULL, NULL, NULL);
   nvte_situglu(NULL, NULL, 0, 0, NULL);
-  nvte_clamped_swiglu(NULL, NULL, 0, 0, NULL);
+  nvte_clamped_swiglu(NULL, NULL, 0, 0, 0, NULL);
   nvte_clamped_swiglu_v2(NULL, NULL, 0, 0, 0, NULL);
   nvte_scaled_swiglu(NULL, NULL, NULL, 0, NULL);
   nvte_scaled_situglu(NULL, NULL, NULL, 0, 0, 0, NULL);
@@ -85,7 +85,7 @@ void call_every_c_api_function(void) {
   nvte_dgeglu(NULL, NULL, NULL, NULL);
   nvte_dswiglu(NULL, NULL, NULL, NULL);
   nvte_dsituglu(NULL, NULL, NULL, 0, 0, NULL);
-  nvte_clamped_dswiglu(NULL, NULL, NULL, 0, 0, NULL);
+  nvte_clamped_dswiglu(NULL, NULL, NULL, 0, 0, 0, NULL);
   nvte_clamped_dswiglu_v2(NULL, NULL, NULL, 0, 0, 0, NULL);
   nvte_scaled_dswiglu(NULL, NULL, NULL, NULL, NULL, 0, NULL);
   nvte_scaled_dsituglu(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, NULL);
@@ -97,10 +97,9 @@ void call_every_c_api_function(void) {
   nvte_scaled_dsrelu(NULL, NULL, NULL, NULL, NULL, NULL);
 
   /* cast.h */
-  nvte_quantize(NULL, NULL, NULL);
-  nvte_group_quantize(NULL, NULL, NULL, NULL);
-  nvte_quantize_noop(NULL, NULL, NULL, NULL);
+  nvte_quantize(NULL, NULL, NULL, NULL);
   nvte_quantize_v2(NULL, NULL, NULL, NULL);
+  nvte_group_quantize(NULL, NULL, NULL, NULL);
   nvte_quantize_dbias(NULL, NULL, NULL, NULL, NULL);
   nvte_group_quantize_dbias(NULL, NULL, NULL, NULL, NULL, NULL);
   nvte_quantize_dbias_dgelu(NULL, NULL, NULL, NULL, NULL, NULL);
@@ -176,15 +175,12 @@ void call_every_c_api_function(void) {
   nvte_destroy_fused_attn_bwd_params(NULL);
   nvte_get_fused_attn_bwd_params_attribute(NULL, 0, NULL, 0, NULL);
   nvte_set_fused_attn_bwd_params_attribute(NULL, 0, NULL, 0);
+  nvte_get_fused_attn_backend(NULL, NULL);
   nvte_get_fused_attn_backend_v2(NULL, NULL);
-  nvte_get_fused_attn_backend(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+  nvte_fused_attn_fwd(NULL);
   nvte_fused_attn_fwd_v2(NULL);
-  nvte_fused_attn_fwd(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-                      NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL);
+  nvte_fused_attn_bwd(NULL);
   nvte_fused_attn_bwd_v2(NULL);
-  nvte_fused_attn_bwd(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-                      NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                      NULL, NULL);
   nvte_populate_rng_state_async(NULL, NULL, 0, 0, 0, NULL);
   nvte_get_runtime_num_segments(NULL, NULL, 0, NULL);
   nvte_cu_seqlens_to_actual_seqlens(NULL, NULL, NULL, NULL, NULL);
@@ -218,24 +214,20 @@ void call_every_c_api_function(void) {
   nvte_fused_mla_kv_rope_mxfp8(NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL);
 
   /* fused_router.h */
-  nvte_fused_topk_with_score_function_forward(NULL, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL,
-                                              NULL);
+  nvte_fused_topk_with_score_function_forward(NULL, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL, 0,
+                                              NULL, NULL);
   nvte_fused_topk_with_score_function_forward_v2(NULL, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL, 0,
                                                  NULL, NULL);
   nvte_fused_topk_with_score_function_forward_with_indices(NULL, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL,
                                                            NULL, NULL, NULL);
+  nvte_fused_topk_with_score_function_forward_qb(NULL, 0, 0, 0, 0, NULL, NULL, NULL, 0, NULL, NULL,
+                                                 NULL, NULL, 0, NULL);
   nvte_fused_topk_with_score_function_forward_qb_v2(NULL, 0, 0, 0, 0, NULL, NULL, NULL, 0, NULL,
                                                     NULL, NULL, NULL, 0, NULL);
-  nvte_fused_topk_with_score_function_forward_qb_v2_unchecked(NULL, 0, 0, 0, 0, NULL, NULL, NULL, 0,
-                                                              NULL, NULL, NULL, NULL, 0, NULL);
   nvte_fused_topk_with_score_function_forward_qb_with_indices(NULL, 0, 0, 0, 0, NULL, NULL, NULL,
                                                               NULL, NULL, NULL, NULL, 0, NULL);
-  nvte_fused_topk_with_score_function_forward_qb_with_indices_unchecked(NULL, 0, 0, 0, 0, NULL,
-                                                                        NULL, NULL, NULL, NULL,
-                                                                        NULL, NULL, 0, NULL);
   nvte_qb_histogram_accumulate(NULL, NULL, NULL, NULL, NULL);
-  nvte_qb_histogram_accumulate_unchecked(NULL, NULL, NULL, NULL, NULL);
-  nvte_fused_topk_with_score_function_backward(NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, NULL, NULL);
+  nvte_fused_topk_with_score_function_backward(NULL, 0, NULL, NULL, 0, 0, 0, 0, 0, 0, NULL, NULL);
   nvte_fused_topk_with_score_function_backward_v2(NULL, 0, NULL, NULL, 0, 0, 0, 0, 0, 0, NULL,
                                                   NULL);
   nvte_fused_topk_with_score_function_backward_with_indices(NULL, NULL, NULL, 0, 0, 0, 0, 0, 0,
@@ -244,12 +236,13 @@ void call_every_c_api_function(void) {
   nvte_fused_topk_with_aux_loss_scores_forward(NULL, 0, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL,
                                                NULL, NULL, NULL);
   nvte_fused_topk_with_aux_loss_scores_backward(NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL, NULL);
-  nvte_fused_score_for_moe_aux_loss_forward(NULL, 0, 0, 0, 0, NULL, NULL, NULL, NULL);
+  nvte_fused_score_for_moe_aux_loss_forward(NULL, 0, 0, 0, 0, NULL, NULL, 0, NULL, NULL);
   nvte_fused_score_for_moe_aux_loss_forward_v2(NULL, 0, 0, 0, 0, NULL, NULL, 0, NULL, NULL);
   nvte_fused_score_for_moe_aux_loss_backward(NULL, NULL, 0, 0, 0, 0, NULL, NULL);
-  nvte_fused_moe_aux_loss_forward(NULL, NULL, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL);
-  nvte_fused_moe_aux_loss_forward_graph_safe(NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL, NULL, NULL);
+  nvte_fused_moe_aux_loss_forward(NULL, NULL, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL);
   nvte_fused_moe_aux_loss_forward_v2(NULL, NULL, 0, 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL);
+  nvte_fused_moe_aux_loss_forward_graph_safe(NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL, NULL, NULL,
+                                             NULL);
   nvte_fused_moe_aux_loss_forward_graph_safe_v2(NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL, NULL, NULL,
                                                 NULL);
   nvte_fused_moe_aux_loss_backward(NULL, NULL, 0, 0, NULL, NULL, NULL);
@@ -264,13 +257,12 @@ void call_every_c_api_function(void) {
   nvte_get_grouped_matmul_config_attribute(NULL, 0, NULL, 0, NULL);
   nvte_set_grouped_matmul_config_attribute(NULL, 0, NULL, 0);
   nvte_destroy_grouped_matmul_config(NULL);
-  nvte_cublas_gemm(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, NULL, 0, 0, 0, NULL);
+  nvte_cublas_gemm(0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
   nvte_cublas_gemm_v2(0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
   nvte_cublas_gemm_strided_batched(0, 0, NULL, NULL, 0, NULL, 0, NULL, NULL, NULL, 0, NULL, NULL,
                                    NULL);
   nvte_cublas_gemm_strided_batched_mxfp8(0, 0, NULL, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL, NULL,
                                          0, NULL, NULL, NULL);
-  nvte_cublas_gemm_scaled(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, NULL, 0, 0, 0, 0, NULL);
   nvte_cublas_atomic_gemm(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, NULL, 0, 0, 0, 0, 0, 0, NULL,
                           NULL);
   nvte_multi_tensor_gemm(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, NULL, 0, 0, 0, NULL);
@@ -364,15 +356,15 @@ void call_every_c_api_function(void) {
   nvte_mxfp8_scaling_partial_cast(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, NULL);
   nvte_nvfp4_compute_per_tensor_scale(NULL, 0, NULL, 0, 0, NULL, NULL);
   nvte_nvfp4_2d_compute_partial_amax(NULL, NULL, 0, 0, 0, 0, 0, 0, NULL);
-  nvte_nvfp4_2d_partial_cast(NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, NULL);
+  nvte_nvfp4_2d_partial_cast(NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, NULL);
   nvte_nvfp4_2d_partial_cast_v2(NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, NULL);
-  nvte_nvfp4_expand_scale_to_fp8(NULL, NULL, 0, 0, 0, 0, NULL);
+  nvte_nvfp4_expand_scale_to_fp8(NULL, NULL, 0, 0, 0, 0, 0, NULL);
   nvte_nvfp4_expand_scale_to_fp8_v2(NULL, NULL, 0, 0, 0, 0, 0, NULL);
-  nvte_nvfp4_compute_per_block_scale(NULL, NULL, NULL, NULL);
+  nvte_nvfp4_compute_per_block_scale(NULL, NULL, NULL, 0, NULL);
   nvte_nvfp4_compute_per_block_scale_v2(NULL, NULL, NULL, 0, NULL);
-  nvte_nvfp4_fused_scale(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, NULL);
+  nvte_nvfp4_fused_scale(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL);
   nvte_nvfp4_fused_scale_v2(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL);
-  nvte_nvfp4_compute_global_scale(NULL, NULL, NULL);
+  nvte_nvfp4_compute_global_scale(NULL, NULL, 0, NULL);
   nvte_nvfp4_compute_global_scale_v2(NULL, NULL, 0, NULL);
 
   /* softmax.h */
@@ -425,9 +417,9 @@ void call_every_c_api_function(void) {
   nvte_tensor_scale_inv(NULL);
   nvte_tensor_scale_inv_shape(NULL);
   nvte_zero_tensor(NULL, NULL);
-  nvte_set_tensor_param(NULL, 0, NULL);
-  nvte_get_tensor_param(NULL, 0);
+  nvte_set_tensor_param(NULL, 0, NULL, 0);
   nvte_set_tensor_param_v2(NULL, 0, NULL, 0);
+  nvte_get_tensor_param(NULL, 0, NULL, 0, NULL);
   nvte_get_tensor_param_v2(NULL, 0, NULL, 0, NULL);
   nvte_tensor_scaling_mode(NULL);
   nvte_tensor_pack_create(NULL);
@@ -440,7 +432,7 @@ void call_every_c_api_function(void) {
   nvte_memset(NULL, 0, 0, NULL);
   nvte_splits_to_offsets(NULL, NULL, 0, 0, NULL);
   nvte_splits_to_offsets_2d(NULL, NULL, NULL, NULL);
-  nvte_splits_to_offsets_multi(NULL, NULL, NULL, NULL, 0, NULL);
+  nvte_splits_to_offsets_multi(NULL, 0, NULL, NULL, NULL, 0, NULL);
   nvte_splits_to_offsets_multi_v2(NULL, 0, NULL, NULL, NULL, 0, NULL);
   nvte_create_grouped_tensor(0, 0, shape);
   nvte_destroy_grouped_tensor(NULL);

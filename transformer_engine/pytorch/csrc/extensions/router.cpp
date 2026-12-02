@@ -144,7 +144,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_topk_with_score_function_fw
         get_score_function_value(score_function), expert_bias_cu.data(), probs_cu.data(),
         routing_map_cu.data(), intermediate_output_cu.data(), at::cuda::getCurrentCUDAStream());
   } else {
-    nvte_fused_topk_with_score_function_forward_v2(
+    nvte_fused_topk_with_score_function_forward(
         logits_cu.data(), static_cast<int>(num_tokens), static_cast<int>(num_experts), topk,
         use_pre_softmax, num_groups_value, group_topk_value, scaling_factor_value,
         get_score_function_value(score_function), expert_bias_cu.data(), probs_cu.data(),
@@ -245,7 +245,7 @@ fused_topk_with_score_function_qb_fwd(at::Tensor logits, int topk,
         intermediate_output_cu.data(), cutoff_cu.data(), histogram_cu.data(), bin_bounds_cu.data(),
         mode, stream);
   } else {
-    nvte_fused_topk_with_score_function_forward_qb_v2(
+    nvte_fused_topk_with_score_function_forward_qb(
         logits_cu.data(), static_cast<int>(num_tokens), static_cast<int>(num_experts), topk,
         scaling_factor_value, expert_bias_cu.data(), probs_cu.data(), routing_output_cu.data(),
         static_cast<NVTERoutingMapFormat>(routing_map_format), intermediate_output_cu.data(),
@@ -315,7 +315,7 @@ void fused_topk_with_score_function_bwd(at::Tensor routing_map, at::Tensor inter
         scaling_factor_value, score_function_value, grad_logits_cu.data(),
         at::cuda::getCurrentCUDAStream());
   } else {
-    nvte_fused_topk_with_score_function_backward_v2(
+    nvte_fused_topk_with_score_function_backward(
         routing_map_cu.data(), static_cast<NVTERoutingMapFormat>(routing_map_format),
         intermediate_output_cu.data(), grad_probs_cu.data(), static_cast<int>(num_tokens),
         static_cast<int>(num_experts), topk, use_pre_softmax, scaling_factor_value,
@@ -490,7 +490,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_score_for_moe_aux_loss_fwd(
   auto intermediate_output_cu =
       makeTransformerEngineTensor(intermediate_output.data_ptr(), shape_2d, DType::kFloat32);
 
-  nvte_fused_score_for_moe_aux_loss_forward_v2(
+  nvte_fused_score_for_moe_aux_loss_forward(
       logits_cu.data(), static_cast<int>(num_tokens), static_cast<int>(num_experts), topk,
       score_function_value, scores_cu.data(), routing_map_cu.data(),
       static_cast<NVTERoutingMapFormat>(routing_map_format), intermediate_output_cu.data(),
@@ -533,29 +533,27 @@ std::pair<std::vector<size_t>, DType> get_moe_aux_loss_workspace_config() {
   TensorWrapper workspace;
   // Query the operation with an empty workspace, then let Python own the
   // allocation and its per-stream or CUDA Graph lifetime.
-  nvte_fused_moe_aux_loss_forward_v2(nullptr, nullptr, 0, 0, 0, 0, 0, 0.0f, nullptr, nullptr,
-                                     workspace.data(), nullptr);
+  nvte_fused_moe_aux_loss_forward(nullptr, nullptr, 0, 0, 0, 0, 0, 0.0f, nullptr, nullptr,
+                                  workspace.data(), nullptr);
   const auto shape = workspace.shape();
   return {std::vector<size_t>(shape.data, shape.data + shape.ndim), workspace.dtype()};
 }
 
-static TensorWrapper make_aux_loss_workspace(const std::optional<at::Tensor> &workspace,
+static TensorWrapper make_aux_loss_workspace(const at::Tensor &workspace,
                                              const at::Tensor &probs) {
-  TORCH_CHECK(workspace.has_value(), "deterministic aux loss requires a workspace");
-  TORCH_CHECK(workspace->is_cuda() && workspace->device() == probs.device(),
+  TORCH_CHECK(workspace.is_cuda() && workspace.device() == probs.device(),
               "aux-loss workspace must be on the same CUDA device as probs");
-  TORCH_CHECK(workspace->scalar_type() == at::kFloat && workspace->is_contiguous(),
+  TORCH_CHECK(workspace.scalar_type() == at::kFloat && workspace.is_contiguous(),
               "aux-loss workspace must be contiguous FP32 storage");
-  TORCH_CHECK(workspace->numel() > 0, "aux-loss workspace must not be empty");
-  return makeTransformerEngineTensor(*workspace);
+  TORCH_CHECK(workspace.numel() > 0, "aux-loss workspace must not be empty");
+  return makeTransformerEngineTensor(workspace);
 }
 
 std::tuple<at::Tensor, at::Tensor> fused_moe_aux_loss_fwd(at::Tensor probs,
                                                           at::Tensor tokens_per_expert,
                                                           int total_num_tokens, int num_experts,
                                                           int num_rows, int num_cols, int topk,
-                                                          float coeff, bool deterministic,
-                                                          std::optional<at::Tensor> workspace) {
+                                                          float coeff, at::Tensor workspace) {
   at::cuda::CUDAGuard device_guard(probs.device());
   TORCH_CHECK(topk > 0, "topk must be greater than 0");
   TORCH_CHECK(total_num_tokens > 0, "total_num_tokens must be greater than 0");
@@ -570,26 +568,18 @@ std::tuple<at::Tensor, at::Tensor> fused_moe_aux_loss_fwd(at::Tensor probs,
   auto aux_loss_cu = makeTransformerEngineTensor(aux_loss);
   auto Const_buf_cu = makeTransformerEngineTensor(Const_buf);
 
-  const auto stream = at::cuda::getCurrentCUDAStream();
-  if (!deterministic) {
-    nvte_fused_moe_aux_loss_forward(probs_cu.data(), tokens_per_expert_cu.data(), total_num_tokens,
-                                    num_experts, num_rows, num_cols, topk, coeff,
-                                    aux_loss_cu.data(), Const_buf_cu.data(), stream);
-    return std::make_tuple(aux_loss, Const_buf);
-  }
-
   auto workspace_cu = make_aux_loss_workspace(workspace, probs);
-  nvte_fused_moe_aux_loss_forward_v2(
-      probs_cu.data(), tokens_per_expert_cu.data(), total_num_tokens, num_experts, num_rows,
-      num_cols, topk, coeff, aux_loss_cu.data(), Const_buf_cu.data(), workspace_cu.data(), stream);
+  nvte_fused_moe_aux_loss_forward(probs_cu.data(), tokens_per_expert_cu.data(), total_num_tokens,
+                                  num_experts, num_rows, num_cols, topk, coeff, aux_loss_cu.data(),
+                                  Const_buf_cu.data(), workspace_cu.data(),
+                                  at::cuda::getCurrentCUDAStream());
 
   return std::make_tuple(aux_loss, Const_buf);
 }
 
 std::tuple<at::Tensor, at::Tensor> fused_moe_aux_loss_fwd_graph_safe(
     at::Tensor probs, at::Tensor tokens_per_expert, at::Tensor total_num_tokens, int num_experts,
-    int num_rows, int num_cols, int topk, float coeff, bool deterministic,
-    std::optional<at::Tensor> workspace) {
+    int num_rows, int num_cols, int topk, float coeff, at::Tensor workspace) {
   at::cuda::CUDAGuard device_guard(probs.device());
   TORCH_CHECK(topk > 0, "topk must be greater than 0");
   TORCH_CHECK(num_experts > 0, "num_experts must be greater than 0");
@@ -611,19 +601,11 @@ std::tuple<at::Tensor, at::Tensor> fused_moe_aux_loss_fwd_graph_safe(
   auto aux_loss_cu = makeTransformerEngineTensor(aux_loss);
   auto Const_buf_cu = makeTransformerEngineTensor(Const_buf);
 
-  const auto stream = at::cuda::getCurrentCUDAStream();
-  if (!deterministic) {
-    nvte_fused_moe_aux_loss_forward_graph_safe(
-        probs_cu.data(), tokens_per_expert_cu.data(), total_num_tokens_cu.data(), num_experts,
-        num_rows, num_cols, topk, coeff, aux_loss_cu.data(), Const_buf_cu.data(), stream);
-    return std::make_tuple(aux_loss, Const_buf);
-  }
-
   auto workspace_cu = make_aux_loss_workspace(workspace, probs);
-  nvte_fused_moe_aux_loss_forward_graph_safe_v2(probs_cu.data(), tokens_per_expert_cu.data(),
-                                                total_num_tokens_cu.data(), num_experts, num_rows,
-                                                num_cols, topk, coeff, aux_loss_cu.data(),
-                                                Const_buf_cu.data(), workspace_cu.data(), stream);
+  nvte_fused_moe_aux_loss_forward_graph_safe(
+      probs_cu.data(), tokens_per_expert_cu.data(), total_num_tokens_cu.data(), num_experts,
+      num_rows, num_cols, topk, coeff, aux_loss_cu.data(), Const_buf_cu.data(),
+      workspace_cu.data(), at::cuda::getCurrentCUDAStream());
 
   return std::make_tuple(aux_loss, Const_buf);
 }

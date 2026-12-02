@@ -1381,12 +1381,12 @@ GroupedBuffers build_grouped_tensor(const std::vector<Tensor*>& tensors,
     // Gather per-tensor amax values for NVFP4 global scale computation
     auto gather_amax = [&](NVTETensorParam param) -> CudaPtr<> {
       // Check if first tensor has this amax
-      NVTEBasicTensor first_amax = nvte_get_tensor_param(tensors[0]->data(), param);
+      NVTEBasicTensor first_amax = get_tensor_param(tensors[0]->data(), param);
       if (first_amax.data_ptr == nullptr) return CudaPtr<>();
 
       std::vector<float> amax_cpu(num_tensors);
       for (size_t i = 0; i < num_tensors; ++i) {
-        NVTEBasicTensor amax_bt = nvte_get_tensor_param(tensors[i]->data(), param);
+        NVTEBasicTensor amax_bt = get_tensor_param(tensors[i]->data(), param);
         NVTE_CHECK(amax_bt.data_ptr != nullptr, "Tensor ", i, " is missing amax");
         float val;
         NVTE_CHECK_CUDA(cudaMemcpy(&val, amax_bt.data_ptr, sizeof(float), cudaMemcpyDeviceToHost));

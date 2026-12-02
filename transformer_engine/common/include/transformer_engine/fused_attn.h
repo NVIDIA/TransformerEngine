@@ -467,7 +467,7 @@ void nvte_set_fused_attn_bwd_params_attribute(NVTEFusedAttnBwdParams params,
  *                         a diagnostic message explaining why the configuration is rejected. Pass
  *                         `NULL` to skip the diagnostics. The library maintains a per-thread buffer,
  *                         and callers do not need to allocate memory for the message. The buffer
- *                         content stays valid until the next call of `nvte_get_fused_attn_backend_v2`.
+ *                         content stays valid until the next call of `nvte_get_fused_attn_backend`.
  *
  *  \return Fused-attention backend, `NVTE_F16_arbitrary_seqlen` or `NVTE_FP8`,
  *          if the configuration is supported; otherwise, `NVTE_No_Backend`.
@@ -475,64 +475,16 @@ void nvte_set_fused_attn_bwd_params_attribute(NVTEFusedAttnBwdParams params,
  *  \deprecated The C fused-attention API will be removed in the next major release.
  *  Use Transformer Engine Python attention APIs instead.
  */
+NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend(NVTEFusedAttnConfig cfg, const char **message);
+
+/*! \brief Deprecated alias for nvte_get_fused_attn_backend.
+ *
+ *  \deprecated Use nvte_get_fused_attn_backend instead.
+ */
 NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend_v2(NVTEFusedAttnConfig cfg,
                                                        const char **message);
 
-/*! \brief Get fused attention backend based on input parameters.
- *
- *  \param[in]     is_training         Whether the model is in training mode.
- *  \param[in]     q_dtype             The data type of Tensor Q.
- *  \param[in]     kv_dtype            The data type of Tensors K, V.
- *  \param[in]     qkv_layout          The layout of Tensors Q, K, V.
- *  \param[in]     bias_type           The attention bias type.
- *  \param[in]     attn_mask_type      The attention mask type.
- *  \param[in]     softmax_type        The attention softmax type.
- *  \param[in]     dropout             The dropout probability.
- *  \param[in]     num_attn_heads      The number of heads in Q.
- *  \param[in]     num_gqa_groups      The number of heads in K, V.
- *  \param[in]     max_seqlen_q        The sequence length of Q.
- *  \param[in]     max_seqlen_kv       The sequence length of K, V.
- *  \param[in]     head_dim_qk         The head dimension of Q, K.
- *  \param[in]     head_dim_v          The head dimension of V.
- *  \param[in]     window_size_left    Sliding window size (the left half).
- *  \param[in]     window_size_right   Sliding window size (the right half).
- *  \param[in]     return_max_logit    Whether to produce Max along with Stats.
- *  \param[in]     cuda_graph          Whether cuda graph capture is enabled or not.
- *  \param[in]     deterministic       Whether determinism is required or not.
- *
- *  \deprecated The C fused-attention API will be removed in the next major release.
- *  Use Transformer Engine Python attention APIs instead.
- *
- *  \note `nvte_get_fused_attn_backend` has a narrower input signature compared to
- *        `nvte_get_fused_attn_backend_v2`. For the fields it cannot express, it fills them with
- *        the default values of `nvte_get_fused_attn_backend_v2`. This includes setting
- *        `batch_size` = 1, deriving output/gradient formats from `qkv_layout`, assuming a standard
- *        bias shape [b, h, sq, skv] for `NVTE_POST_SCALE_BIAS`, using delayed scaling for all FP8,
- *        and not supporting paged-KV attention checks. Users who need more precise control should
- *        use `nvte_get_fused_attn_backend_v2` instead.
- */
-NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend(
-    bool is_training, NVTEDType q_dtype, NVTEDType kv_dtype, NVTE_QKV_Layout qkv_layout,
-    NVTE_Bias_Type bias_type, NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type,
-    float dropout, size_t num_attn_heads, size_t num_gqa_groups, size_t max_seqlen_q,
-    size_t max_seqlen_kv, size_t head_dim_qk, size_t head_dim_v, int64_t window_size_left,
-    int64_t window_size_right, bool return_max_logit, bool cuda_graph, bool deterministic);
-
 /*! \brief Compute dot product attention with Q, K, and V.
- *
- *  All inputs and outputs are carried by the opaque \p params handle. Create it with
- *  `nvte_create_fused_attn_fwd_params()`, populate it with
- *  `nvte_set_fused_attn_fwd_params_attribute()` or `FusedAttnFwdParamsWrapper` setters, and
- *  destroy it with `nvte_destroy_fused_attn_fwd_params()`.
- *
- *  \param[in,out] params                Fused-attention forward-parameter handle.
- *
- *  \deprecated The C fused-attention API will be removed in the next major release.
- *  Use Transformer Engine Python attention APIs instead.
- */
-void nvte_fused_attn_fwd_v2(NVTEFusedAttnFwdParams params);
-
-/*! \brief Compute dot product attention with separate Q, K and V.
  *
  * Computes:
  *  - P = Q * Transpose(K) + Bias
@@ -553,78 +505,25 @@ void nvte_fused_attn_fwd_v2(NVTEFusedAttnFwdParams params);
  * For example, a tensor of 4 sequences `[a, PAD, b, b, c, PAD, PAD, d, d]` should have
  * `cu_seqlens = [0, 1, 3, 4, 6]` and `cu_seqlens_padded= [0, 2, 4, 7, 9]`.
  *
- *  \param[in]     Q                         The Q tensor.
- *  \param[in]     K                         The K tensor.
- *  \param[in]     V                         The V tensor.
- *  \param[in]     Bias                      The Bias tensor.
- *  \param[in]     SoftmaxOffset             The SoftmaxOffset tensor.
- *  \param[in,out] S                         The S tensor.
- *  \param[out]    O                         The output O tensor.
- *  \param[out]    Aux_CTX_Tensors           Auxiliary output tensors when training,
- *                                           e.g. softmax stats, optional Max, rng_state.
- *  \param[in]     cu_seqlens_q              Cumulative sequence lengths for Q, [batch_size + 1].
- *  \param[in]     cu_seqlens_kv             Cumulative sequence lengths for K and V, [batch_size + 1].
- *  \param[in]     cu_seqlens_q_padded       Cumulative sequence offsets for Q, [batch_size + 1].
- *  \param[in]     cu_seqlens_kv_padded      Cumulative sequence offsets for KV, [batch_size + 1].
- *  \param[in]     page_table_k              Page table for K cache, [batch_size, max_pages_per_seq_k].
- *  \param[in]     page_table_v              Page table for V cache, [batch_size, max_pages_per_seq_v].
- *  \param[in]     rng_state                 Seed and offset of CUDA random number generator.
- *  \param[in]     max_seqlen_q              Max sequence length used for computing for Q.
- *                                           it may be >= max(seqlen_q_i) for i=0,...batch_size-1.
- *  \param[in]     max_seqlen_kv             Max sequence length used for computing for K and V.
- *                                           it may be >= max(seqlen_kv_i) for i=0,...batch_size-1.
- *  \param[in]     is_training               Whether this is in training mode or inference.
- *  \param[in]     return_max_logit          Whether to produce Max along with Stats.
- *  \param[in]     cuda_graph                Whether cuda graph capture is enabled or not.
- *  \param[in]     attn_scale                Scaling factor for Q * K.T.
- *  \param[in]     dropout                   Dropout probability.
- *  \param[in]     qkv_layout                QKV tensors' layout.
- *  \param[in]     o_format                  Output format.
- *  \param[in]     qkv_scale_inv_format      Format of scale-inverse tensors for QKV;
- *                                           if `NVTE_QKV_Format_NOT_SET`, inferred from
- *                                           `qkv_layout`.
- *  \param[in]     bias_type                 Bias type.
- *  \param[in]     attn_mask_type            Attention mask type.
- *  \param[in]     softmax_type              Attention softmax type.
- *  \param[in]     window_size_left          Sliding window size (the left half).
- *  \param[in]     window_size_right         Sliding window size (the right half).
- *  \param[in]     bottom_right_diagonal     Whether to align sliding window and ALiBi diagonal to the bottom right corner of the softmax matrix.
- *  \param[in]     workspace                 Workspace tensor.
- *  \param[in]     stream                    CUDA stream used for this operation.
+ *  All inputs and outputs are carried by the opaque \p params handle. Create it with
+ *  `nvte_create_fused_attn_fwd_params()`, populate it with
+ *  `nvte_set_fused_attn_fwd_params_attribute()` or `FusedAttnFwdParamsWrapper` setters, and
+ *  destroy it with `nvte_destroy_fused_attn_fwd_params()`.
+ *
+ *  \param[in,out] params                Fused-attention forward-parameter handle.
  *
  *  \deprecated The C fused-attention API will be removed in the next major release.
  *  Use Transformer Engine Python attention APIs instead.
  */
-void nvte_fused_attn_fwd(const NVTETensor Q, const NVTETensor K, const NVTETensor V,
-                         const NVTETensor Bias, const NVTETensor SoftmaxOffset, NVTETensor S,
-                         NVTETensor O, NVTETensorPack *Aux_CTX_Tensors,
-                         const NVTETensor cu_seqlens_q, const NVTETensor cu_seqlens_kv,
-                         const NVTETensor cu_seqlens_q_padded,
-                         const NVTETensor cu_seqlens_kv_padded, const NVTETensor page_table_k,
-                         const NVTETensor page_table_v, const NVTETensor rng_state,
-                         size_t max_seqlen_q, size_t max_seqlen_kv, bool is_training,
-                         bool return_max_logit, bool cuda_graph, float attn_scale, float dropout,
-                         NVTE_QKV_Layout qkv_layout, NVTE_QKV_Format o_format,
-                         NVTE_QKV_Format qkv_scale_inv_format, NVTE_Bias_Type bias_type,
-                         NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type,
-                         int64_t window_size_left, int64_t window_size_right,
-                         bool bottom_right_diagonal, NVTETensor workspace, cudaStream_t stream);
+void nvte_fused_attn_fwd(NVTEFusedAttnFwdParams params);
+
+/*! \brief Deprecated alias for nvte_fused_attn_fwd.
+ *
+ *  \deprecated Use nvte_fused_attn_fwd instead.
+ */
+void nvte_fused_attn_fwd_v2(NVTEFusedAttnFwdParams params);
 
 /*! \brief Compute the backward of the dot product attention with Q, K and V.
- *
- *  All inputs and outputs are carried by the opaque \p params handle. Create it with
- *  `nvte_create_fused_attn_bwd_params()`, populate it with
- *  `nvte_set_fused_attn_bwd_params_attribute()` or `FusedAttnBwdParamsWrapper` setters, and
- *  destroy it with `nvte_destroy_fused_attn_bwd_params()`.
- *
- *  \param[in,out] params                Fused-attention backward-parameter handle.
- *
- *  \deprecated The C fused-attention API will be removed in the next major release.
- *  Use Transformer Engine Python attention APIs instead.
- */
-void nvte_fused_attn_bwd_v2(NVTEFusedAttnBwdParams params);
-
-/*! \brief Compute the backward of the dot product attention with separate Q, K and V.
  *
  * Notes:
  *
@@ -639,69 +538,23 @@ void nvte_fused_attn_bwd_v2(NVTEFusedAttnBwdParams params);
  * For example, a tensor of 4 sequences `[a, PAD, b, b, c, PAD, PAD, d, d]` should have
  * `cu_seqlens = [0, 1, 3, 4, 6]` and `cu_seqlens_padded= [0, 2, 4, 7, 9]`.
  *
- *  \param[in]     Q                         The Q tensor.
- *  \param[in]     K                         The K tensor.
- *  \param[in]     V                         The V tensor.
- *  \param[in]     O                         The O tensor from forward.
- *  \param[in]     dO                        The gradient of the O tensor.
- *  \param[in]     S                         The S tensor.
- *  \param[in,out] dP                        The gradient of the P tensor.
- *  \param[in]     Aux_CTX_Tensors           Auxiliary tensors from context when in training mode,
- *                                           e.g. softmax stats, optional Max, rng_state.
- *  \param[out]    dQ                        The gradient of the Q tensor.
- *  \param[out]    dK                        The gradient of the K tensor.
- *  \param[out]    dV                        The gradient of the V tensor.
- *  \param[out]    dBias                     The gradient of the Bias tensor.
- *  \param[out]    dSoftmaxOffset            The gradient of the SoftmaxOffset tensor.
- *  \param[in]     cu_seqlens_q              Cumulative sequence lengths for Q, [batch_size + 1].
- *  \param[in]     cu_seqlens_kv             Cumulative sequence lengths for K and V, [batch_size + 1].
- *  \param[in]     cu_seqlens_q_padded       Cumulative sequence offsets for Q, [batch_size + 1].
- *  \param[in]     cu_seqlens_kv_padded      Cumulative sequence offsets for KV, [batch_size + 1].
- *  \param[in]     max_seqlen_q              Max sequence length used for computing for Q.
- *                                           it may be >= max(seqlen_q_i) for i=0,...batch_size-1.
- *  \param[in]     max_seqlen_kv             Max sequence length used for computing for K and V.
- *                                           it may be >= max(seqlen_kv_i) for i=0,...batch_size-1.
- *  \param[in]     attn_scale                Scaling factor for Q * K.T.
- *  \param[in]     dropout                   Dropout probability.
- *  \param[in]     qkv_layout                QKV tensors' layout.
- *  \param[in]     o_format                  Output format.
- *  \param[in]     do_format                 Output gradient's format.
- *  \param[in]     dqkv_layout               QKV gradient tensors' layout.
- *  \param[in]     qkv_scale_inv_format      Format of scale-inverse tensors for QKV;
- *                                           if `NVTE_QKV_Format_NOT_SET`, inferred from
- *                                           `qkv_layout`.
- *  \param[in]     do_scale_inv_format       Format of scale-inverse tensors for dO;
- *                                           if `NVTE_QKV_Format_NOT_SET`, inferred from the
- *                                           output layout.
- *  \param[in]     bias_type                 Bias type.
- *  \param[in]     attn_mask_type            Attention mask type.
- *  \param[in]     softmax_type              Attention softmax type.
- *  \param[in]     window_size_left          Sliding window size (the left half).
- *  \param[in]     window_size_right         Sliding window size (the right half).
- *  \param[in]     bottom_right_diagonal     Whether to align sliding window and ALiBi diagonal to the bottom right corner of the softmax matrix.
- *  \param[in]     deterministic             Whether to execute with deterministic behaviours.
- *  \param[in]     cuda_graph                Whether cuda graph capture is enabled or not.
- *  \param[in]     workspace                 Workspace tensor.
- *  \param[in]     stream                    CUDA stream used for this operation.
+ *  All inputs and outputs are carried by the opaque \p params handle. Create it with
+ *  `nvte_create_fused_attn_bwd_params()`, populate it with
+ *  `nvte_set_fused_attn_bwd_params_attribute()` or `FusedAttnBwdParamsWrapper` setters, and
+ *  destroy it with `nvte_destroy_fused_attn_bwd_params()`.
+ *
+ *  \param[in,out] params                Fused-attention backward-parameter handle.
  *
  *  \deprecated The C fused-attention API will be removed in the next major release.
  *  Use Transformer Engine Python attention APIs instead.
  */
-void nvte_fused_attn_bwd(const NVTETensor Q, const NVTETensor K, const NVTETensor V,
-                         const NVTETensor O, const NVTETensor dO, const NVTETensor S, NVTETensor dP,
-                         const NVTETensorPack *Aux_CTX_Tensors, NVTETensor dQ, NVTETensor dK,
-                         NVTETensor dV, NVTETensor dBias, NVTETensor dSoftmaxOffset,
-                         const NVTETensor cu_seqlens_q, const NVTETensor cu_seqlens_kv,
-                         const NVTETensor cu_seqlens_q_padded,
-                         const NVTETensor cu_seqlens_kv_padded, size_t max_seqlen_q,
-                         size_t max_seqlen_kv, float attn_scale, float dropout,
-                         NVTE_QKV_Layout qkv_layout, NVTE_QKV_Format o_format,
-                         NVTE_QKV_Format do_format, NVTE_QKV_Layout dqkv_layout,
-                         NVTE_QKV_Format qkv_scale_inv_format, NVTE_QKV_Format do_scale_inv_format,
-                         NVTE_Bias_Type bias_type, NVTE_Mask_Type attn_mask_type,
-                         NVTE_Softmax_Type softmax_type, int64_t window_size_left,
-                         int64_t window_size_right, bool bottom_right_diagonal, bool deterministic,
-                         bool cuda_graph, NVTETensor workspace, cudaStream_t stream);
+void nvte_fused_attn_bwd(NVTEFusedAttnBwdParams params);
+
+/*! \brief Deprecated alias for nvte_fused_attn_bwd.
+ *
+ *  \deprecated Use nvte_fused_attn_bwd instead.
+ */
+void nvte_fused_attn_bwd_v2(NVTEFusedAttnBwdParams params);
 
 /*!  \brief Update the RNG state with the seed and calculated offset.
  *

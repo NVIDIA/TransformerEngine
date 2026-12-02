@@ -85,15 +85,24 @@ extern "C" {
  *  absolute max is required. The scaling factors are also rounded to powers of 2.
  */
 
-/*! \brief Casts input tensor to FP8/MXFP8/BlockwiseFP8.
+/*! \brief Casts input tensor to a quantized output tensor.
  *         The type of quantized tensor in the output depends on the scaling mode of the output
  *         tensor. See file level comments.
  *
- *  \param[in]     input            Input tensor to be cast.
- *  \param[in,out] output           Output FP8/MXFP8/BlockwiseFP8 tensor.
- *  \param[in]     stream           CUDA stream used for the operation.
+ *  \param[in]      input            Input tensor to be cast.
+ *  \param[in,out]  output           Output quantized tensor.
+ *  \param[in]      quant_config     Quantization configuration, or NULL for defaults.
+ *  \param[in]      stream           CUDA stream used for the operation.
  */
-void nvte_quantize(const NVTETensor input, NVTETensor output, cudaStream_t stream);
+void nvte_quantize(const NVTETensor input, NVTETensor output,
+                   const NVTEQuantizationConfig quant_config, cudaStream_t stream);
+
+/*! \brief Deprecated alias for nvte_quantize.
+ *
+ *  \deprecated Use nvte_quantize instead.
+ */
+void nvte_quantize_v2(const NVTETensor input, NVTETensor output,
+                      const NVTEQuantizationConfig quant_config, cudaStream_t stream);
 
 /*! \brief Casts input grouped tensor.
  *         The type of quantized tensor in the output depends on the scaling mode of the output
@@ -108,29 +117,6 @@ void nvte_quantize(const NVTETensor input, NVTETensor output, cudaStream_t strea
  */
 void nvte_group_quantize(const NVTEGroupedTensor input, NVTEGroupedTensor output,
                          const NVTEQuantizationConfig quant_config, cudaStream_t stream);
-
-/*! \brief Casts input tensor to FP8/MXFP8/BlockwiseFP8, providing the option to immediately exit the kernel
- *         based on the value of the 'noop' tensor.
- *         The type of quantized tensor in the output depends on the scaling mode of the output
- *         tensor. See file level comments.
- *
- *  \param[in]      input            Input tensor to be cast.
- *  \param[in,out]  output           Output quantized tensor.
- *  \param[out]     noop             Noop tensor.
- *  \param[in]      stream           CUDA stream used for the operation.
- */
-void nvte_quantize_noop(const NVTETensor input, NVTETensor output, NVTETensor noop,
-                        cudaStream_t stream);
-
-/*! \brief Casts input tensor to quantized output tensor, with advanced quantization options.
- *
- *  \param[in]      input            Input tensor to be cast.
- *  \param[in,out]  output           Output quantized tensor.
- *  \param[in]      quant_config     Quantization configuration.
- *  \param[in]      stream           CUDA stream used for the operation.
- */
-void nvte_quantize_v2(const NVTETensor input, NVTETensor output,
-                      const NVTEQuantizationConfig quant_config, cudaStream_t stream);
 
 /*! \brief Casts input tensor to MXFP8. Additionally, reduces the input along columns.
  *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,

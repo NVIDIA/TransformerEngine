@@ -155,7 +155,7 @@ FusedAttnConfig FusedAttnConfig::make_cache_key(Pass pass) const {
   cache_cfg.attn_scale = 1.0f;
 
   // cuda_graph never reaches a graph builder. Its one use is the cuDNN <= 9.15 rejection in
-  // nvte_get_fused_attn_backend_v2().
+  // nvte_get_fused_attn_backend().
   cache_cfg.cuda_graph = false;
 
   // Normalize the fields its graph actually consumes

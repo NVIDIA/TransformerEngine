@@ -638,7 +638,7 @@ void Float8Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
     quant_config.set_noop_tensor(noop_flag->data());
   }
   NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize_v2(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
+    nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
   });
 }
 
@@ -1023,7 +1023,7 @@ void Float8CurrentScalingQuantizer::quantize_impl(const TensorWrapper& input, Te
 
   // Cast to FP8
   out.set_amax(nullptr, DType::kFloat32, out.defaultShape);  // Avoid atomic amax updates
-  NVTE_SCOPED_GIL_RELEASE({ nvte_quantize_v2(input.data(), out.data(), quant_config, stream); });
+  NVTE_SCOPED_GIL_RELEASE({ nvte_quantize(input.data(), out.data(), quant_config, stream); });
 
   // Clear scale pointer defensively: amax_buf/scale_buf are caller-owned locals
   // that may be released right after this call, leaving a dangling raw pointer in `out`.
@@ -1432,7 +1432,7 @@ void Float8BlockQuantizer::quantize(const TensorWrapper& input, TensorWrapper& o
   quant_config.set_force_pow_2_scales(force_pow_2_scales);
   quant_config.set_amax_epsilon(amax_epsilon);
   NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize_v2(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
+    nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
   });
 }
 
@@ -1841,7 +1841,7 @@ void MXFP8Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
     quant_config.set_mxfp8_2d_quantization(true);
   }
   NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize_v2(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
+    nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
   });
 }
 
@@ -2517,7 +2517,7 @@ void NVFP4Quantizer::quantize_with_rht_unfused_helper(
     out_identity.set_row_scaled_nvfp4(out.get_row_scaled_nvfp4());
 
     NVTE_SCOPED_GIL_RELEASE(
-        { nvte_quantize_v2(input.data(), out_identity.data(), quant_config, stream); });
+        { nvte_quantize(input.data(), out_identity.data(), quant_config, stream); });
   }
 
   if (columnwise_usage) {
@@ -2558,8 +2558,8 @@ void NVFP4Quantizer::quantize_with_rht_unfused_helper(
     // Quantize kernel will treat everything as rowwise input/output, which is
     // intended.
     NVTE_SCOPED_GIL_RELEASE({
-      nvte_quantize_v2(rht_output_t_cpp.data(), out_transpose.data(), quant_config_columnwise,
-                       stream);
+      nvte_quantize(rht_output_t_cpp.data(), out_transpose.data(), quant_config_columnwise,
+                    stream);
     });
   }
 }
@@ -2813,7 +2813,7 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
     }
   } else {
     NVTE_SCOPED_GIL_RELEASE(
-        { nvte_quantize_v2(input.data(), kernel_out.data(), quant_config, stream); });
+        { nvte_quantize(input.data(), kernel_out.data(), quant_config, stream); });
   }
   for (auto& scale_view : scale_inputs) {
     NVTE_SCOPED_GIL_RELEASE(

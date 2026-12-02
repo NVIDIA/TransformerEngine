@@ -115,7 +115,7 @@ Tensor make_fp8_operand(const std::string& name, const std::vector<size_t>& shap
   nvte_compute_amax(input_fp32.data(), fp8.data(), 0);
   QuantizationConfigWrapper config;
   nvte_compute_scale_from_amax(fp8.data(), config, 0);
-  nvte_quantize(input_fp32.data(), fp8.data(), 0);
+  nvte_quantize(input_fp32.data(), fp8.data(), nullptr, 0);
   return fp8;
 }
 
@@ -136,7 +136,7 @@ Tensor make_mxfp8_operand(const std::string& name, const std::vector<size_t>& sh
 
   Tensor mxfp8(name, shape, TypeInfo<fp8e4m3>::dtype, use_rowwise, !use_rowwise,
                NVTE_MXFP8_1D_SCALING);
-  nvte_quantize(input_bf16.data(), mxfp8.data(), 0);
+  nvte_quantize(input_bf16.data(), mxfp8.data(), nullptr, 0);
 
   Tensor mxfp8_swizzled(name + "_swizzled", shape, TypeInfo<fp8e4m3>::dtype,
                         use_rowwise, !use_rowwise, NVTE_MXFP8_1D_SCALING);
@@ -162,7 +162,7 @@ Tensor make_nvfp4_operand(const std::string& name, const std::vector<size_t>& sh
   Tensor nvfp4(name, shape, DType::kFloat4E2M1, use_rowwise, !use_rowwise,
                NVTE_NVFP4_1D_SCALING);
   QuantizationConfigWrapper quant_config;
-  nvte_quantize_v2(input_bf16.data(), nvfp4.data(), quant_config, 0);
+  nvte_quantize(input_bf16.data(), nvfp4.data(), quant_config, 0);
 
   Tensor nvfp4_sw(name + "_sw", shape, DType::kFloat4E2M1, use_rowwise, !use_rowwise,
                   NVTE_NVFP4_1D_SCALING);
@@ -170,8 +170,8 @@ Tensor make_nvfp4_operand(const std::string& name, const std::vector<size_t>& sh
 
   // Copy quantized data + amax to swizzled tensor (swizzle only rewrites scale_inv).
   const auto amax_kind = use_rowwise ? kNVTEAmax : kNVTEColumnwiseAmax;
-  const NVTEBasicTensor src_amax = nvte_get_tensor_param(nvfp4.data(), amax_kind);
-  const NVTEBasicTensor dst_amax = nvte_get_tensor_param(nvfp4_sw.data(), amax_kind);
+  const NVTEBasicTensor src_amax = get_tensor_param(nvfp4.data(), amax_kind);
+  const NVTEBasicTensor dst_amax = get_tensor_param(nvfp4_sw.data(), amax_kind);
   NVTE_CHECK_CUDA(cudaMemcpy(dst_amax.data_ptr, src_amax.data_ptr, sizeof(float),
                              cudaMemcpyDeviceToDevice));
   const size_t data_bytes = test::bytes(
@@ -196,7 +196,7 @@ Tensor make_fp8_block_scaling_operand(const std::string& name, const std::vector
                 scaling_mode);
   QuantizationConfigWrapper quant_config;
   quant_config.set_force_pow_2_scales(true);
-  nvte_quantize_v2(input_bf16.data(), fp8_bs.data(), quant_config, 0);
+  nvte_quantize(input_bf16.data(), fp8_bs.data(), quant_config, 0);
   NVTE_CHECK_CUDA(cudaDeviceSynchronize());
   return fp8_bs;
 }

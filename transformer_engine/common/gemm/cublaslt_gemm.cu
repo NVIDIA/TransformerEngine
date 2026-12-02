@@ -972,42 +972,10 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, const Tensor *input
 
 int nvte_get_cublaslt_build_version() { return CUBLAS_VERSION; }
 
-void nvte_cublas_gemm(const NVTETensor A, const NVTETensor B, NVTETensor D, const NVTETensor bias,
-                      NVTETensor pre_gelu_out, bool transa, bool transb, bool grad,
-                      NVTETensor workspace, bool accumulate, bool use_split_accumulator,
-                      int math_sm_count, cudaStream_t stream) {
+void nvte_cublas_gemm(bool transa, bool transb, const float *alpha, const NVTETensor A,
+                      const NVTETensor B, const float *beta, const NVTETensor C, NVTETensor D,
+                      NVTETensor workspace, NVTEMatmulConfig config, cudaStream_t stream) {
   NVTE_API_CALL(nvte_cublas_gemm);
-  using namespace transformer_engine;
-
-  // Tensors
-  const Tensor *inputA = convertNVTETensorCheck(A);
-  const Tensor *inputB = convertNVTETensorCheck(B);
-  Tensor *outputD = convertNVTETensorCheck(D);
-  const Tensor *biasTensor = convertNVTETensor(bias);
-  Tensor *outputGelu = convertNVTETensor(pre_gelu_out);
-  Tensor *wspace = convertNVTETensor(workspace);
-
-  // Scales
-  const float alpha = 1;
-  const float beta = accumulate ? 1 : 0;
-
-  // Check for NVFP4
-  // TODO Remove once alpha scale logic is moved into cublas_gemm function
-  if (is_nvfp_scaling(inputA->scaling_mode) || is_nvfp_scaling(inputB->scaling_mode)) {
-    NVTE_ERROR("nvte_cublas_gemm does not support NVFP4 data. Use nvte_cublas_gemm_v2 instead.");
-  }
-
-  // Launch GEMM, accumulating in-place if needed
-  cublas_gemm(inputA, inputB, accumulate ? outputD : nullptr, outputD, biasTensor, outputGelu,
-              (transa) ? CUBLAS_OP_T : CUBLAS_OP_N, (transb) ? CUBLAS_OP_T : CUBLAS_OP_N, grad,
-              wspace->data.dptr, wspace->data.shape[0], &alpha, &beta, false, use_split_accumulator,
-              math_sm_count, 0, 0, false, nullptr, stream);
-}
-
-void nvte_cublas_gemm_v2(bool transa, bool transb, const float *alpha, const NVTETensor A,
-                         const NVTETensor B, const float *beta, const NVTETensor C, NVTETensor D,
-                         NVTETensor workspace, NVTEMatmulConfig config, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_cublas_gemm_v2);
   using namespace transformer_engine;
 
   // Data tensors
@@ -1064,32 +1032,10 @@ void nvte_cublas_gemm_v2(bool transa, bool transb, const float *alpha, const NVT
               false, nullptr, stream);
 }
 
-void nvte_cublas_gemm_scaled(const NVTETensor A, const NVTETensor B, NVTETensor D,
-                             const NVTETensor bias, NVTETensor pre_gelu_out, bool transa,
-                             bool transb, bool grad, NVTETensor workspace, float alpha, float beta,
-                             bool use_split_accumulator, int math_sm_count, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_cublas_gemm);
-  using namespace transformer_engine;
-
-  // Tensors
-  const Tensor *inputA = convertNVTETensorCheck(A);
-  const Tensor *inputB = convertNVTETensorCheck(B);
-  Tensor *outputD = convertNVTETensorCheck(D);
-  const Tensor *biasTensor = convertNVTETensor(bias);
-  Tensor *outputGelu = convertNVTETensor(pre_gelu_out);
-  Tensor *wspace = convertNVTETensor(workspace);
-
-  // Check for NVFP4
-  // TODO Remove once alpha scale logic is moved into cublas_gemm function
-  if (is_nvfp_scaling(inputA->scaling_mode) || is_nvfp_scaling(inputB->scaling_mode)) {
-    NVTE_ERROR("nvte_cublas_gemm does not support NVFP4 data. Use nvte_cublas_gemm_v2 instead.");
-  }
-
-  // Launch GEMM, accumulating in-place if needed
-  cublas_gemm(inputA, inputB, beta != 0 ? outputD : nullptr, outputD, biasTensor, outputGelu,
-              (transa) ? CUBLAS_OP_T : CUBLAS_OP_N, (transb) ? CUBLAS_OP_T : CUBLAS_OP_N, grad,
-              wspace->data.dptr, wspace->data.shape[0], &alpha, &beta, false, use_split_accumulator,
-              math_sm_count, 0, 0, false, nullptr, stream);
+void nvte_cublas_gemm_v2(bool transa, bool transb, const float *alpha, const NVTETensor A,
+                         const NVTETensor B, const float *beta, const NVTETensor C, NVTETensor D,
+                         NVTETensor workspace, NVTEMatmulConfig config, cudaStream_t stream) {
+  nvte_cublas_gemm(transa, transb, alpha, A, B, beta, C, D, workspace, config, stream);
 }
 
 void nvte_cublas_atomic_gemm(const NVTETensor A, const NVTETensor B, NVTETensor D,
@@ -1180,9 +1126,9 @@ void multi_stream_cublas_gemm(const NVTETensor *A, const NVTETensor *B, NVTETens
     // Launch GEMM
     const float alpha = 1.f;
     const float beta = accumulate ? 1.f : 0.f;
-    nvte_cublas_gemm_v2(transa, transb, &alpha, A[i], B[i], &beta, accumulate ? D[i] : nullptr,
-                        D[i], workspace[i % num_streams], &config,
-                        detail::get_compute_stream(i % num_streams));
+    nvte_cublas_gemm(transa, transb, &alpha, A[i], B[i], &beta, accumulate ? D[i] : nullptr,
+                     D[i], workspace[i % num_streams], &config,
+                     detail::get_compute_stream(i % num_streams));
   }
 
   // record events on compute streams

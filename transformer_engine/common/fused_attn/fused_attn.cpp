@@ -247,9 +247,11 @@ thread_local std::string fused_attn_backend_message_buffer;
 }  // namespace
 
 // Fused attention backend query: runs TE's specific rules first, then cuDNN's. First rejection wins.
-NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend_v2(NVTEFusedAttnConfig config,
-                                                       const char **message) {
-  NVTE_API_CALL(nvte_get_fused_attn_backend_v2);
+
+// Select a backend for fused attention
+NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend(
+    NVTEFusedAttnConfig config, const char **message) {
+  NVTE_API_CALL(nvte_get_fused_attn_backend);
   using namespace transformer_engine;
   using namespace transformer_engine::fused_attn;
   FusedAttnConfig cfg = *get_fused_attn_config(config);
@@ -413,60 +415,17 @@ NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend_v2(NVTEFusedAttnConfig confi
   return reject(message, "Unsupported QKV dtype qkv_dtype=" + std::to_string(cfg.qkv_dtype) + " .");
 }
 
-// Select a backend for fused attention
-NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend(
-    bool is_training, NVTEDType q_dtype, NVTEDType kv_dtype, NVTE_QKV_Layout qkv_layout,
-    NVTE_Bias_Type bias_type, NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type,
-    float dropout, size_t num_attn_heads, size_t num_gqa_groups, size_t max_seqlen_q,
-    size_t max_seqlen_kv, size_t head_dim_qk, size_t head_dim_v, int64_t window_size_left,
-    int64_t window_size_right, bool return_max_logit, bool cuda_graph, bool deterministic) {
-  NVTE_API_CALL(nvte_get_fused_attn_backend);
-  transformer_engine::fused_attn::FusedAttnConfig cfg{};
-  cfg.qkv_layout = qkv_layout;
-  cfg.bias_type = bias_type;
-  cfg.attn_mask_type = attn_mask_type;
-  cfg.softmax_type = softmax_type;
-  cfg.dropout = dropout;
-  cfg.max_seqlen_q = max_seqlen_q;
-  cfg.max_seqlen_kv = max_seqlen_kv;
-  cfg.window_size_left = window_size_left;
-  cfg.window_size_right = window_size_right;
-  cfg.cuda_graph = cuda_graph;
-  NVTE_CHECK(q_dtype == kv_dtype, "Q and KV must have the same data type.");
-  cfg.qkv_dtype = q_dtype;
-  cfg.o_dtype = q_dtype;
-  cfg.do_dtype = q_dtype;
-  cfg.dqkv_dtype = q_dtype;
-  cfg.num_attn_heads = num_attn_heads;
-  cfg.num_gqa_groups = num_gqa_groups;
-  cfg.head_dim_qk = head_dim_qk;
-  cfg.head_dim_v = head_dim_v;
-  cfg.is_training = is_training;
-  cfg.return_max_logit = return_max_logit;
-  cfg.deterministic = deterministic;
-  // fill in the missing fields with the most common use case;
-  // otherwise it would return NVTE_No_Backend always
-  cfg.batch_size = 1;
-  cfg.num_tokens_q = cfg.batch_size * max_seqlen_q;
-  cfg.num_tokens_kv = cfg.batch_size * max_seqlen_kv;
-  cfg.o_format = nvte_get_q_format(qkv_layout);
-  cfg.do_format = cfg.o_format;
-  cfg.dqkv_layout = qkv_layout;
-  if (bias_type == NVTE_Bias_Type::NVTE_POST_SCALE_BIAS) {
-    cfg.bias_batch_size = cfg.batch_size;
-    cfg.bias_num_heads = num_attn_heads;
-    cfg.bias_seqlen_q = max_seqlen_q;
-    cfg.bias_seqlen_kv = max_seqlen_kv;
-  }
-
-  return nvte_get_fused_attn_backend_v2(reinterpret_cast<NVTEFusedAttnConfig>(&cfg),
-                                        /*message=*/nullptr);
+NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend_v2(
+    NVTEFusedAttnConfig config, const char **message) {
+  return nvte_get_fused_attn_backend(config, message);
 }
 
 // Fused attention forward: create a config based on the params, check which backend supports it,
 // and run that backend's implementation.
-void nvte_fused_attn_fwd_v2(NVTEFusedAttnFwdParams params) {
-  NVTE_API_CALL(nvte_fused_attn_fwd_v2);
+
+// NVTE fused attention FWD with separate Q, K and V
+void nvte_fused_attn_fwd(NVTEFusedAttnFwdParams params) {
+  NVTE_API_CALL(nvte_fused_attn_fwd);
   using namespace transformer_engine;
   using namespace transformer_engine::fused_attn;
   const FusedAttnFwdParams &p = *get_fused_attn_fwd_params(params);
@@ -490,7 +449,7 @@ void nvte_fused_attn_fwd_v2(NVTEFusedAttnFwdParams params) {
   FusedAttnConfig cfg = p.make_config();
   cfg.derive();
   const char *fused_attn_reject_reason = nullptr;
-  NVTE_Fused_Attn_Backend fused_attention_backend = nvte_get_fused_attn_backend_v2(
+  NVTE_Fused_Attn_Backend fused_attention_backend = nvte_get_fused_attn_backend(
       reinterpret_cast<NVTEFusedAttnConfig>(&cfg), &fused_attn_reject_reason);
 
   if (fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_F16_arbitrary_seqlen) {
@@ -510,63 +469,16 @@ void nvte_fused_attn_fwd_v2(NVTEFusedAttnFwdParams params) {
   }
 }
 
-// NVTE fused attention FWD with separate Q, K and V
-void nvte_fused_attn_fwd(const NVTETensor Q, const NVTETensor K, const NVTETensor V,
-                         const NVTETensor Bias, const NVTETensor SoftmaxOffset, NVTETensor S,
-                         NVTETensor O, NVTETensorPack *Aux_CTX_Tensors,
-                         const NVTETensor cu_seqlens_q, const NVTETensor cu_seqlens_kv,
-                         const NVTETensor cu_seqlens_q_padded,
-                         const NVTETensor cu_seqlens_kv_padded, const NVTETensor page_table_k,
-                         const NVTETensor page_table_v, const NVTETensor rng_state,
-                         size_t max_seqlen_q, size_t max_seqlen_kv, bool is_training,
-                         bool return_max_logit, bool cuda_graph, float attn_scale, float dropout,
-                         NVTE_QKV_Layout qkv_layout, NVTE_QKV_Format o_format,
-                         NVTE_QKV_Format qkv_scale_inv_format, NVTE_Bias_Type bias_type,
-                         NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type,
-                         int64_t window_size_left, int64_t window_size_right,
-                         bool bottom_right_diagonal, NVTETensor workspace, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_fused_attn_fwd);
-  transformer_engine::fused_attn::FusedAttnFwdParams p{};
-  p.Q = Q;
-  p.K = K;
-  p.V = V;
-  p.Bias = Bias;
-  p.SoftmaxOffset = SoftmaxOffset;
-  p.S = S;
-  p.O = O;
-  p.Aux_CTX_Tensors = Aux_CTX_Tensors;
-  p.cu_seqlens_q = cu_seqlens_q;
-  p.cu_seqlens_kv = cu_seqlens_kv;
-  p.cu_seqlens_q_padded = cu_seqlens_q_padded;
-  p.cu_seqlens_kv_padded = cu_seqlens_kv_padded;
-  p.page_table_k = page_table_k;
-  p.page_table_v = page_table_v;
-  p.rng_state = rng_state;
-  p.is_training = is_training;
-  p.cuda_graph = cuda_graph;
-  p.return_max_logit = return_max_logit;
-  p.attn_mask_type = attn_mask_type;
-  p.bias_type = bias_type;
-  p.window_size_left = window_size_left;
-  p.window_size_right = window_size_right;
-  p.bottom_right_diagonal = bottom_right_diagonal;
-  p.softmax_type = softmax_type;
-  p.dropout = dropout;
-  p.attn_scale = attn_scale;
-  p.qkv_layout = qkv_layout;
-  p.o_format = o_format;
-  p.qkv_scale_inv_format = qkv_scale_inv_format;
-  p.max_seqlen_q = max_seqlen_q;
-  p.max_seqlen_kv = max_seqlen_kv;
-  p.workspace = workspace;
-  p.stream = stream;
-  nvte_fused_attn_fwd_v2(reinterpret_cast<NVTEFusedAttnFwdParams>(&p));
+void nvte_fused_attn_fwd_v2(NVTEFusedAttnFwdParams params) {
+  nvte_fused_attn_fwd(params);
 }
 
-// Fused attention backward. Same shape as nvte_fused_attn_fwd_v2, whose comment sketches the path;
+// Fused attention backward. Same shape as nvte_fused_attn_fwd, whose comment sketches the path;
 // this one asks the selector for backward support and probes the backward builders.
-void nvte_fused_attn_bwd_v2(NVTEFusedAttnBwdParams params) {
-  NVTE_API_CALL(nvte_fused_attn_bwd_v2);
+
+// NVTE fused attention BWD with separate Q, K and V
+void nvte_fused_attn_bwd(NVTEFusedAttnBwdParams params) {
+  NVTE_API_CALL(nvte_fused_attn_bwd);
   using namespace transformer_engine;
   using namespace transformer_engine::fused_attn;
   const FusedAttnBwdParams &p = *get_fused_attn_bwd_params(params);
@@ -594,7 +506,7 @@ void nvte_fused_attn_bwd_v2(NVTEFusedAttnBwdParams params) {
   // that goes on to the backend and must arrive with its derived fields filled in.
   cfg.derive();
   const char *fused_attn_reject_reason = nullptr;
-  NVTE_Fused_Attn_Backend fused_attention_backend = nvte_get_fused_attn_backend_v2(
+  NVTE_Fused_Attn_Backend fused_attention_backend = nvte_get_fused_attn_backend(
       reinterpret_cast<NVTEFusedAttnConfig>(&cfg), &fused_attn_reject_reason);
 
   if (fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_F16_arbitrary_seqlen) {
@@ -636,62 +548,8 @@ void nvte_fused_attn_bwd_v2(NVTEFusedAttnBwdParams params) {
   }
 }
 
-// NVTE fused attention BWD with separate Q, K and V
-void nvte_fused_attn_bwd(const NVTETensor Q, const NVTETensor K, const NVTETensor V,
-                         const NVTETensor O, const NVTETensor dO, const NVTETensor S, NVTETensor dP,
-                         const NVTETensorPack *Aux_CTX_Tensors, NVTETensor dQ, NVTETensor dK,
-                         NVTETensor dV, NVTETensor dBias, NVTETensor dSoftmaxOffset,
-                         const NVTETensor cu_seqlens_q, const NVTETensor cu_seqlens_kv,
-                         const NVTETensor cu_seqlens_q_padded,
-                         const NVTETensor cu_seqlens_kv_padded, size_t max_seqlen_q,
-                         size_t max_seqlen_kv, float attn_scale, float dropout,
-                         NVTE_QKV_Layout qkv_layout, NVTE_QKV_Format o_format,
-                         NVTE_QKV_Format do_format, NVTE_QKV_Layout dqkv_layout,
-                         NVTE_QKV_Format qkv_scale_inv_format, NVTE_QKV_Format do_scale_inv_format,
-                         NVTE_Bias_Type bias_type, NVTE_Mask_Type attn_mask_type,
-                         NVTE_Softmax_Type softmax_type, int64_t window_size_left,
-                         int64_t window_size_right, bool bottom_right_diagonal, bool deterministic,
-                         bool cuda_graph, NVTETensor workspace, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_fused_attn_bwd);
-  transformer_engine::fused_attn::FusedAttnBwdParams p{};
-  p.Q = Q;
-  p.K = K;
-  p.V = V;
-  p.O = O;
-  p.dO = dO;
-  p.S = S;
-  p.dP = dP;
-  p.Aux_CTX_Tensors = Aux_CTX_Tensors;
-  p.dQ = dQ;
-  p.dK = dK;
-  p.dV = dV;
-  p.dBias = dBias;
-  p.dSoftmaxOffset = dSoftmaxOffset;
-  p.cu_seqlens_q = cu_seqlens_q;
-  p.cu_seqlens_kv = cu_seqlens_kv;
-  p.cu_seqlens_q_padded = cu_seqlens_q_padded;
-  p.cu_seqlens_kv_padded = cu_seqlens_kv_padded;
-  p.deterministic = deterministic;
-  p.cuda_graph = cuda_graph;
-  p.attn_mask_type = attn_mask_type;
-  p.bias_type = bias_type;
-  p.window_size_left = window_size_left;
-  p.window_size_right = window_size_right;
-  p.bottom_right_diagonal = bottom_right_diagonal;
-  p.softmax_type = softmax_type;
-  p.dropout = dropout;
-  p.attn_scale = attn_scale;
-  p.qkv_layout = qkv_layout;
-  p.o_format = o_format;
-  p.do_format = do_format;
-  p.dqkv_layout = dqkv_layout;
-  p.qkv_scale_inv_format = qkv_scale_inv_format;
-  p.do_scale_inv_format = do_scale_inv_format;
-  p.max_seqlen_q = max_seqlen_q;
-  p.max_seqlen_kv = max_seqlen_kv;
-  p.workspace = workspace;
-  p.stream = stream;
-  nvte_fused_attn_bwd_v2(reinterpret_cast<NVTEFusedAttnBwdParams>(&p));
+void nvte_fused_attn_bwd_v2(NVTEFusedAttnBwdParams params) {
+  nvte_fused_attn_bwd(params);
 }
 
 uint32_t nvte_get_runtime_num_segments(NVTETensor cu_seqlen, NVTETensor workspace, size_t len,

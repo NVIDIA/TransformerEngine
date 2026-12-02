@@ -1706,12 +1706,12 @@ void fused_topk_with_score_function_backward_with_indices(
 }  // namespace fused_router
 }  // namespace transformer_engine
 
-void nvte_fused_topk_with_score_function_forward_v2(
+void nvte_fused_topk_with_score_function_forward(
     const NVTETensor logits, int num_tokens, int num_experts, int topk, bool use_pre_softmax,
     int num_groups, int group_topk, float scaling_factor, int score_function,
     const NVTETensor expert_bias, NVTETensor probs, NVTETensor routing_map,
     NVTERoutingMapFormat routing_map_format, NVTETensor intermediate_output, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_fused_topk_with_score_function_forward_v2);
+  NVTE_API_CALL(nvte_fused_topk_with_score_function_forward);
   using namespace transformer_engine;
   fused_router::fused_topk_with_score_function_forward(
       *convertNVTETensorCheck(logits), num_tokens, num_experts, topk,
@@ -1721,16 +1721,16 @@ void nvte_fused_topk_with_score_function_forward_v2(
       *convertNVTETensorCheck(intermediate_output), stream);
 }
 
-void nvte_fused_topk_with_score_function_forward(
+void nvte_fused_topk_with_score_function_forward_v2(
     const NVTETensor logits, int num_tokens, int num_experts, int topk, bool use_pre_softmax,
     int num_groups, int group_topk, float scaling_factor, int score_function,
     const NVTETensor expert_bias, NVTETensor probs, NVTETensor routing_map,
-    NVTETensor intermediate_output, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_fused_topk_with_score_function_forward);
-  nvte_fused_topk_with_score_function_forward_v2(
-      logits, num_tokens, num_experts, topk, use_pre_softmax, num_groups, group_topk,
-      scaling_factor, score_function, expert_bias, probs, routing_map,
-      NVTE_ROUTING_MAP_FORMAT_BYTEMAP, intermediate_output, stream);
+    NVTERoutingMapFormat routing_map_format, NVTETensor intermediate_output, cudaStream_t stream) {
+  nvte_fused_topk_with_score_function_forward(logits, num_tokens, num_experts, topk,
+                                              use_pre_softmax, num_groups, group_topk,
+                                              scaling_factor, score_function, expert_bias, probs,
+                                              routing_map, routing_map_format, intermediate_output,
+                                              stream);
 }
 
 void nvte_fused_topk_with_score_function_forward_with_indices(
@@ -1747,13 +1747,13 @@ void nvte_fused_topk_with_score_function_forward_with_indices(
       *convertNVTETensorCheck(topk_indices), *convertNVTETensorCheck(intermediate_output), stream);
 }
 
-void nvte_fused_topk_with_score_function_forward_qb_v2(
+void nvte_fused_topk_with_score_function_forward_qb(
     const NVTETensor logits, int num_tokens, int num_experts, int topk, float scaling_factor,
     const NVTETensor expert_bias, NVTETensor probs, NVTETensor routing_map,
     NVTERoutingMapFormat routing_map_format, NVTETensor intermediate_output, NVTETensor cutoff,
     NVTETensor histogram, NVTETensor bin_bounds, NVTEQBHistogramMode histogram_mode,
     cudaStream_t stream) {
-  NVTE_API_CALL(nvte_fused_topk_with_score_function_forward_qb_v2);
+  NVTE_API_CALL(nvte_fused_topk_with_score_function_forward_qb);
   using namespace transformer_engine;
   fused_router::fused_topk_with_score_function_forward_qb(
       *convertNVTETensorCheck(logits), num_tokens, num_experts, topk, scaling_factor,
@@ -1764,17 +1764,16 @@ void nvte_fused_topk_with_score_function_forward_qb_v2(
       stream);
 }
 
-void nvte_fused_topk_with_score_function_forward_qb_v2_unchecked(
+void nvte_fused_topk_with_score_function_forward_qb_v2(
     const NVTETensor logits, int num_tokens, int num_experts, int topk, float scaling_factor,
     const NVTETensor expert_bias, NVTETensor probs, NVTETensor routing_map,
     NVTERoutingMapFormat routing_map_format, NVTETensor intermediate_output, NVTETensor cutoff,
     NVTETensor histogram, NVTETensor bin_bounds, NVTEQBHistogramMode histogram_mode,
     cudaStream_t stream) {
-  NVTE_API_CALL(nvte_fused_topk_with_score_function_forward_qb_v2_unchecked);
-  nvte_fused_topk_with_score_function_forward_qb_v2(logits, num_tokens, num_experts, topk,
-                                                    scaling_factor, expert_bias, probs, routing_map,
-                                                    routing_map_format, intermediate_output, cutoff,
-                                                    histogram, bin_bounds, histogram_mode, stream);
+  nvte_fused_topk_with_score_function_forward_qb(logits, num_tokens, num_experts, topk,
+                                                 scaling_factor, expert_bias, probs, routing_map,
+                                                 routing_map_format, intermediate_output, cutoff,
+                                                 histogram, bin_bounds, histogram_mode, stream);
 }
 
 void nvte_fused_topk_with_score_function_forward_qb_with_indices(
@@ -1792,17 +1791,6 @@ void nvte_fused_topk_with_score_function_forward_qb_with_indices(
       *convertNVTETensorCheck(bin_bounds), histogram_mode, stream);
 }
 
-void nvte_fused_topk_with_score_function_forward_qb_with_indices_unchecked(
-    const NVTETensor logits, int num_tokens, int num_experts, int topk, float scaling_factor,
-    const NVTETensor expert_bias, NVTETensor probs, NVTETensor topk_indices,
-    NVTETensor intermediate_output, NVTETensor cutoff, NVTETensor histogram, NVTETensor bin_bounds,
-    NVTEQBHistogramMode histogram_mode, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_fused_topk_with_score_function_forward_qb_with_indices_unchecked);
-  nvte_fused_topk_with_score_function_forward_qb_with_indices(
-      logits, num_tokens, num_experts, topk, scaling_factor, expert_bias, probs, topk_indices,
-      intermediate_output, cutoff, histogram, bin_bounds, histogram_mode, stream);
-}
-
 void nvte_qb_histogram_accumulate(const NVTETensor raw_scores, const NVTETensor cutoff,
                                   const NVTETensor bin_bounds, NVTETensor histogram,
                                   cudaStream_t stream) {
@@ -1813,22 +1801,12 @@ void nvte_qb_histogram_accumulate(const NVTETensor raw_scores, const NVTETensor 
       *convertNVTETensorCheck(bin_bounds), *convertNVTETensorCheck(histogram), stream);
 }
 
-void nvte_qb_histogram_accumulate_unchecked(const NVTETensor raw_scores, const NVTETensor cutoff,
-                                            const NVTETensor bin_bounds, NVTETensor histogram,
-                                            cudaStream_t stream) {
-  NVTE_API_CALL(nvte_qb_histogram_accumulate_unchecked);
-  nvte_qb_histogram_accumulate(raw_scores, cutoff, bin_bounds, histogram, stream);
-}
-
-void nvte_fused_topk_with_score_function_backward_v2(const NVTETensor routing_map,
-                                                     NVTERoutingMapFormat routing_map_format,
-                                                     const NVTETensor intermediate_output,
-                                                     const NVTETensor grad_probs, int num_tokens,
-                                                     int num_experts, int topk,
-                                                     bool use_pre_softmax, float scaling_factor,
-                                                     int score_function, NVTETensor grad_logits,
-                                                     cudaStream_t stream) {
-  NVTE_API_CALL(nvte_fused_topk_with_score_function_backward_v2);
+void nvte_fused_topk_with_score_function_backward(
+    const NVTETensor routing_map, NVTERoutingMapFormat routing_map_format,
+    const NVTETensor intermediate_output, const NVTETensor grad_probs, int num_tokens,
+    int num_experts, int topk, bool use_pre_softmax, float scaling_factor, int score_function,
+    NVTETensor grad_logits, cudaStream_t stream) {
+  NVTE_API_CALL(nvte_fused_topk_with_score_function_backward);
   using namespace transformer_engine;
   fused_router::fused_topk_with_score_function_backward(
       *convertNVTETensorCheck(routing_map), routing_map_format,
@@ -1837,16 +1815,15 @@ void nvte_fused_topk_with_score_function_backward_v2(const NVTETensor routing_ma
       *convertNVTETensorCheck(grad_logits), stream);
 }
 
-void nvte_fused_topk_with_score_function_backward(const NVTETensor routing_map,
-                                                  const NVTETensor intermediate_output,
-                                                  const NVTETensor grad_probs, int num_tokens,
-                                                  int num_experts, int topk, bool use_pre_softmax,
-                                                  float scaling_factor, int score_function,
-                                                  NVTETensor grad_logits, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_fused_topk_with_score_function_backward);
-  nvte_fused_topk_with_score_function_backward_v2(
-      routing_map, NVTE_ROUTING_MAP_FORMAT_BYTEMAP, intermediate_output, grad_probs, num_tokens,
-      num_experts, topk, use_pre_softmax, scaling_factor, score_function, grad_logits, stream);
+void nvte_fused_topk_with_score_function_backward_v2(
+    const NVTETensor routing_map, NVTERoutingMapFormat routing_map_format,
+    const NVTETensor intermediate_output, const NVTETensor grad_probs, int num_tokens,
+    int num_experts, int topk, bool use_pre_softmax, float scaling_factor, int score_function,
+    NVTETensor grad_logits, cudaStream_t stream) {
+  nvte_fused_topk_with_score_function_backward(routing_map, routing_map_format, intermediate_output,
+                                               grad_probs, num_tokens, num_experts, topk,
+                                               use_pre_softmax, scaling_factor, score_function,
+                                               grad_logits, stream);
 }
 
 void nvte_fused_topk_with_score_function_backward_with_indices(
