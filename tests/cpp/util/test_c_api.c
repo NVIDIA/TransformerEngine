@@ -15,7 +15,6 @@
 #include <stddef.h>
 #include <transformer_engine/activation.h>
 #include <transformer_engine/cast.h>
-#include <transformer_engine/cast_transpose_noop.h>
 #include <transformer_engine/comm_gemm.h>
 #include <transformer_engine/cudnn.h>
 #include <transformer_engine/dropout.h>
@@ -117,10 +116,6 @@ void call_every_c_api_function(void) {
   nvte_group_requantize(NULL, NULL, NULL, NULL, NULL);
   nvte_multi_tensor_quantize(NULL, NULL, NULL, 0, NULL);
   nvte_group_nvfp4_quantize_with_amax(NULL, NULL, NULL, 0, NULL, NULL);
-
-  /* cast_transpose_noop.h */
-  nvte_transpose_with_noop(NULL, NULL, NULL, NULL);
-  nvte_cast_transpose_with_noop(NULL, NULL, NULL, NULL);
 
   /* comm_gemm.h */
   nvte_comm_gemm_ctx_create(NULL, 0, 0);
@@ -443,16 +438,10 @@ void call_every_c_api_function(void) {
   nvte_get_grouped_tensor_logical_shape(NULL);
 
   /* transpose.h */
-  nvte_cast_transpose(NULL, NULL, NULL);
   nvte_transpose(NULL, NULL, NULL);
-  nvte_cast_transpose_dbias(NULL, NULL, NULL, NULL, NULL);
+  nvte_transpose_with_noop(NULL, NULL, NULL, NULL);
   nvte_fp8_transpose_dbias(NULL, NULL, NULL, NULL, NULL);
   nvte_multi_cast_transpose(0, NULL, NULL, NULL);
-  nvte_cast_transpose_dbias_dgelu(NULL, NULL, NULL, NULL, NULL, NULL);
-  nvte_cast_transpose_dbias_dsilu(NULL, NULL, NULL, NULL, NULL, NULL);
-  nvte_cast_transpose_dbias_drelu(NULL, NULL, NULL, NULL, NULL, NULL);
-  nvte_cast_transpose_dbias_dqgelu(NULL, NULL, NULL, NULL, NULL, NULL);
-  nvte_cast_transpose_dbias_dsrelu(NULL, NULL, NULL, NULL, NULL, NULL);
   nvte_dgeglu_cast_transpose(NULL, NULL, NULL, NULL);
   nvte_dswiglu_cast_transpose(NULL, NULL, NULL, NULL);
   nvte_dreglu_cast_transpose(NULL, NULL, NULL, NULL);
