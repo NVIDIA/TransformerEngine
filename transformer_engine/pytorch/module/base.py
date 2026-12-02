@@ -52,6 +52,7 @@ from ..cpp_extensions.gemm import _NUM_MAX_UB_STREAMS
 from ..quantized_tensor import QuantizedTensor, QuantizedTensorStorage, Quantizer
 from ..tensor.float8_tensor import Float8Quantizer, Float8CurrentScalingQuantizer
 from ..tensor.mxfp8_tensor import MXFP8Quantizer
+from ..tensor.mxfp4_tensor import MXFP4Quantizer
 from ..tensor.nvfp4_tensor import NVFP4Quantizer
 from ..tensor.float8_blockwise_tensor import Float8BlockQuantizer
 from ..tensor.hybrid_tensor import HybridQuantizer
@@ -59,6 +60,7 @@ from ..tensor.identity_tensor import IdentityQuantizer
 from ..tensor.utils import is_custom
 from ..tensor.storage.float8_tensor_storage import Float8TensorStorage
 from ..tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
+from ..tensor.storage.mxfp4_tensor_storage import MXFP4TensorStorage
 from ..tensor.storage.nvfp4_tensor_storage import NVFP4TensorStorage
 from ..tensor.storage.hybrid_tensor_storage import HybridQuantizedTensorStorage
 from ..utils import (
@@ -87,7 +89,6 @@ __all__ = [
 _2X_ACC_FPROP = False
 _2X_ACC_DGRAD = True
 _2X_ACC_WGRAD = True
-_dummy_wgrads = {}
 _ub_communicators = None
 _ub_initialized = False
 _ub_with_cublasmp = False
@@ -146,36 +147,6 @@ class UserBufferQuantizationMode(Enum):
 
     NONE = "none"
     FP8 = "fp8"
-
-
-def get_dummy_wgrad(
-    shape: list, dtype: torch.dtype, zero: bool = False, zero_tensor: bool = False
-) -> torch.Tensor:
-    """Returns a dummy tensor of given shape.
-
-    With ``zero=True`` the cached dummy is filled with zeros. Otherwise, with
-    ``zero_tensor=True`` the dummy is a ZeroTensor: it has no storage and adding it costs
-    nothing, e.g. when autograd sums the dummy weight gradients of a weight used more than
-    once in one backward pass.
-    """
-
-    # The dummy goes on the current device (the one the backward pass runs on), and the cache
-    # is keyed by it so that a dummy is never returned for a weight on another device.
-    device = torch.device(te_device_type(), torch.cuda.current_device())
-    if zero_tensor and not zero:
-        return torch._efficientzerotensor(shape, dtype=dtype, device=device)
-    key = (*shape, dtype, device)
-    global _dummy_wgrads
-    if key not in _dummy_wgrads:
-        _dummy_wgrads[key] = torch.empty(
-            shape,
-            dtype=dtype,
-            device=device,
-            requires_grad=False,
-        )
-    if zero:
-        _dummy_wgrads[key].fill_(0)
-    return _dummy_wgrads[key].detach()
 
 
 def initialize_ub(
@@ -914,7 +885,7 @@ def _is_weight_workspace_valid(
             return False
         if quantizer.columnwise_usage and workspace._columnwise_data is None:
             return False
-    elif isinstance(workspace, NVFP4TensorStorage):
+    elif isinstance(workspace, (NVFP4TensorStorage, MXFP4TensorStorage)):
         if quantizer.rowwise_usage and workspace._rowwise_data is None:
             return False
         if quantizer.columnwise_usage and workspace._columnwise_data is None:
@@ -1435,7 +1406,7 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         """
         if self.primary_weights_in_fp8:
             return False
-        if isinstance(quantizer, MXFP8Quantizer):
+        if isinstance(quantizer, (MXFP8Quantizer, MXFP4Quantizer)):
             return True
         if isinstance(quantizer, NVFP4Quantizer):
             rows, cols = weight.numel() // weight.shape[-1], weight.shape[-1]

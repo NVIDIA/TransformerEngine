@@ -39,7 +39,7 @@ PyTorch
 .. autoapifunction:: transformer_engine.pytorch.dense_indexer_loss_backward
 
 .. autoapiclass:: transformer_engine.pytorch.GatedDeltaNetAttention(num_attention_heads, kv_channels, **kwargs)
-  :members: forward
+  :members: forward, set_context_parallel_group
 
 .. autoapiclass:: transformer_engine.pytorch.GatedDeltaNet2Attention(num_attention_heads, kv_channels, **kwargs)
   :members: forward
@@ -96,6 +96,8 @@ Recipe availability
 .. autoapifunction:: transformer_engine.pytorch.is_fp8_available
 
 .. autoapifunction:: transformer_engine.pytorch.is_mxfp8_available
+
+.. autoapifunction:: transformer_engine.pytorch.is_mxfp4_available
 
 .. autoapifunction:: transformer_engine.pytorch.is_fp8_block_scaling_available
 
@@ -315,6 +317,8 @@ Operation fuser
 
 .. autoapiclass:: transformer_engine.pytorch.ops.RMSNorm
 
+.. autoapiclass:: transformer_engine.pytorch.ops.SiLUGate
+
 .. autoapiclass:: transformer_engine.pytorch.ops.SReGLU
 
 .. autoapiclass:: transformer_engine.pytorch.ops.SReLU
@@ -336,6 +340,12 @@ Operation fuser
 .. autoapifunction:: transformer_engine.pytorch.triton.mhc.mhc_fused_expand_combine
 
 .. autoapifunction:: transformer_engine.pytorch.triton.mhc.mhc_fused_projection
+
+Optimizers
+----------
+
+.. autoapiclass:: transformer_engine.pytorch.optimizers.FusedAdam
+  :members: update_param
 
 Deprecated functions
 --------------------
