@@ -873,6 +873,43 @@ class TestQuantizedTensor:
         assert extracted_scale_inv.shape == (2, 128)
         torch.testing.assert_close(extracted_scale_inv, columnwise_scale_inv[:2], rtol=0, atol=0)
 
+    @pytest.mark.parametrize("shape", [(48, 64), (64, 64), (160, 64)])
+    def test_mxfp8_new_zeros_pads_scales_for_copy(self, shape: Tuple[int, int]) -> None:
+        """Allocate MXFP8 buffers with padded scales and copy them on CPU."""
+        quantizer = MXFP8Quantizer(te.DType.kFloat8E4M3)
+        rowwise_scale_shape = quantizer.get_scale_shape(shape, columnwise=False)
+        columnwise_scale_shape = quantizer.get_scale_shape(shape, columnwise=True)
+        device = torch.device("cpu")
+        src = MXFP8Tensor(
+            shape=shape,
+            dtype=torch.bfloat16,
+            rowwise_data=torch.full(shape, 1, dtype=torch.uint8, device=device),
+            rowwise_scale_inv=torch.full(
+                rowwise_scale_shape, 127, dtype=torch.uint8, device=device
+            ),
+            columnwise_data=torch.full(shape, 2, dtype=torch.uint8, device=device),
+            columnwise_scale_inv=torch.full(
+                columnwise_scale_shape, 128, dtype=torch.uint8, device=device
+            ),
+            fp8_dtype=quantizer.dtype,
+            quantizer=quantizer,
+            with_gemm_swizzled_scales=False,
+            device=device,
+        )
+
+        dst = src.new_zeros(shape)
+        assert isinstance(dst, MXFP8Tensor)
+        assert dst._rowwise_scale_inv.shape == rowwise_scale_shape
+        assert dst._columnwise_scale_inv.shape == columnwise_scale_shape
+
+        dst.copy_(src)
+        torch.testing.assert_close(dst._rowwise_data, src._rowwise_data, rtol=0, atol=0)
+        torch.testing.assert_close(dst._columnwise_data, src._columnwise_data, rtol=0, atol=0)
+        torch.testing.assert_close(dst._rowwise_scale_inv, src._rowwise_scale_inv, rtol=0, atol=0)
+        torch.testing.assert_close(
+            dst._columnwise_scale_inv, src._columnwise_scale_inv, rtol=0, atol=0
+        )
+
     @pytest.mark.parametrize("quantization", _quantization_list)
     @pytest.mark.parametrize("dim", [0, 1])
     def test_chunk(
