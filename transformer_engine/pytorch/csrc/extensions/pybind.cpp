@@ -244,6 +244,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("input_2h"), py::arg("prob"), py::arg("quantizer"), py::arg("num_tensors"),
         py::arg("first_dims") = py::none(), py::arg("last_dims") = py::none(),
         py::arg("tensor_offsets") = py::none(), py::arg("glu_interleave_size") = 0);
+  m.def("group_scaled_dswiglu", transformer_engine::pytorch::group_scaled_dswiglu,
+        "Grouped weighted SwiGLU backward fused with Hopper 1D blockwise FP8 quantization. "
+        "Returns (quantized_input_grad, routing_weight_grad).",
+        py::arg("grad"), py::arg("input_2h"), py::arg("prob"), py::arg("quantizer"),
+        py::arg("num_tensors"), py::arg("glu_interleave_size") = 0);
   m.def("group_scaled_clamped_swiglu", transformer_engine::pytorch::group_scaled_clamped_swiglu,
         "Grouped scaled clamped-SwiGLU recompute fused with columnwise MXFP8 quantization",
         py::arg("input_2h"), py::arg("prob"), py::arg("quantizer"), py::arg("num_tensors"),

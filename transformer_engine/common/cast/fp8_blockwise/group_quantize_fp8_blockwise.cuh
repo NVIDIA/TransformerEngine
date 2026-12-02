@@ -617,7 +617,8 @@ __device__ __forceinline__ void quantize_column_pairs(
 // quantization stages the transposed output in shared memory.
 
 template <bool kSameBothDims, bool kReturnRowwise, bool kReturnColwise, typename CType,
-          typename IType, typename OType, bool kScaledSwiGLU = false>
+          typename IType, typename OType, bool kScaledSwiGLU = false,
+          bool kSwiGLUBackward = false>
 __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_kernel(
     const __grid_constant__ CUtensorMap tensor_map_input, OType* __restrict__ output_base,
     OType* __restrict__ output_t_base, CType* __restrict__ scale_inv_base,
@@ -626,7 +627,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
     const size_t total_row_blocks, const size_t blocks_X, const size_t scale_t_stride_aligned_K,
     const size_t R_total, const float epsilon, const bool pow_2_scales,
     const float* __restrict__ noop_ptr, float* __restrict__ dbias_workspace,
-    const IType* __restrict__ swiglu_input, const float* __restrict__ swiglu_prob) {
+    const IType* __restrict__ swiglu_input, const float* __restrict__ swiglu_prob,
+    const IType* __restrict__ swiglu_grad, float* __restrict__ scale_grad_partials) {
   // Skipping is only safe without dbias: the grouped_reduce_dbias launch is unconditional, so an
   // early return would leave it reducing a workspace this kernel never wrote.
   if (dbias_workspace == nullptr && noop_ptr != nullptr && noop_ptr[0] == 1.0f) return;
@@ -659,7 +661,54 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
   IType(*smem)[kTileDim] = reinterpret_cast<IType(*)[kTileDim]>(smem_base);
 
   const int tid = threadIdx.x;
-  if constexpr (kScaledSwiGLU) {
+  if constexpr (kSwiGLUBackward) {
+    constexpr int kVec = 8;
+    constexpr int kThreadsPerRow = kTileDim / kVec;
+    constexpr int kRowsPerStep = kThreadsPerBlock / kThreadsPerRow;
+    const int col = (tid % kThreadsPerRow) * kVec;
+    const size_t H = K / 2;
+    const bool gate_tile = global_col_base >= H;
+    const size_t feature = global_col_base - (gate_tile ? H : 0) + col;
+#pragma unroll
+    for (int row = tid / kThreadsPerRow; row < kTileDim; row += kRowsPerStep) {
+      const size_t global_row = global_row_base + row;
+      const IType* act = swiglu_input + global_row * K + feature;
+      Vec<IType, kVec> activation, gate, grad, result;
+      activation.load_from(act);
+      grad.load_from(swiglu_grad + global_row * H + feature);
+      if (!gate_tile) {
+        gate.load_from(act + H);
+      }
+      const float prob = swiglu_prob[global_row];
+      float scale_grad = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        const float g = static_cast<float>(activation.data.elt[i]);
+        const float s = sigmoid<float, float>(g, Empty{});
+        const float grad_value = static_cast<float>(grad.data.elt[i]);
+        const float scaled_grad = grad_value * prob;
+        if (!gate_tile) {
+          scale_grad += grad_value * ((g * s) * static_cast<float>(gate.data.elt[i]));
+        }
+        // Match the FP32 operation order of nvte_scaled_dswiglu before BF16 rounding.
+        const float factor = gate_tile ? g * s
+                                       : (s + g * s * (1.0f - s)) *
+                                             static_cast<float>(gate.data.elt[i]);
+        result.data.elt[i] = static_cast<IType>(scaled_grad * factor);
+      }
+      if (!gate_tile) {
+#pragma unroll
+        for (int offset = kThreadsPerRow / 2; offset > 0; offset /= 2) {
+          scale_grad += __shfl_xor_sync(0xFFFFFFFFu, scale_grad, offset, kThreadsPerRow);
+        }
+        if (col == 0) {
+          scale_grad_partials[tile_x * R_total + global_row] = scale_grad;
+        }
+      }
+      result.store_to(&smem[row][col]);
+    }
+    __syncthreads();
+  } else if constexpr (kScaledSwiGLU) {
     constexpr int kVec = 8;  // 16-byte BF16 loads from each half.
     constexpr int kThreadsPerRow = kTileDim / kVec;
     constexpr int kRowsPerStep = kThreadsPerBlock / kThreadsPerRow;
@@ -796,7 +845,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
     __shared__ OType smem_T[kTileDim][kSMemTRowStride];
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-    if constexpr (kScaledSwiGLU && std::is_same_v<IType, bf16>) {
+    if constexpr ((kScaledSwiGLU || kSwiGLUBackward) && std::is_same_v<IType, bf16>) {
       quantize_column_pairs(
           smem, smem_T, scale_inv_t_base + tile_y_global * scale_t_stride_aligned_K,
           global_col_base, K, epsilon, pow_2_scales, tid);
@@ -1096,7 +1145,7 @@ inline void group_quantize_blockwise_1d(const GroupedTensor* input, GroupedTenso
                             info.tensor_offsets_d, info.num_tensors, info.common_first_dim_blocks,
                             info.K, info.total_row_blocks, info.blocks_X, scale_t_stride_aligned_K,
                             info.R_total, epsilon, pow_2_scales, noop_ptr, dbias_workspace,
-                            nullptr, nullptr);
+                            nullptr, nullptr, nullptr, nullptr);
                         if (dbias_workspace != nullptr) {
                           const ShapeRepresentation shape_rep =
                               info.same_both_dims ? ShapeRepresentation::SAME_BOTH_DIMS
@@ -1113,17 +1162,24 @@ inline void group_quantize_blockwise_1d(const GroupedTensor* input, GroupedTenso
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
-// Hopper grouped weighted SwiGLU followed by 1D quantization without a global BF16 output.
+// Hopper grouped weighted SwiGLU forward or backward with fused 1D quantization.
+// Backward also computes routing-weight gradients.
 inline void group_scaled_swiglu_blockwise_1d(const GroupedTensor* input, const Tensor* prob,
                                             GroupedTensor* output, float epsilon,
-                                            bool pow_2_scales, cudaStream_t stream) {
+                                            bool pow_2_scales, cudaStream_t stream,
+                                            const Tensor* grad = nullptr,
+                                            float* scale_grad_partials = nullptr) {
+  const bool backward = grad != nullptr;
+  NVTE_CHECK(backward == (scale_grad_partials != nullptr),
+             "Grouped SwiGLU backward requires a routing-weight gradient workspace.");
   NVTE_CHECK(cuda::sm_arch() == 90, "Grouped blockwise SwiGLU requires Hopper.");
   NVTE_CHECK(input->dtype() == DType::kBFloat16 && prob->dtype() == DType::kFloat32,
              "Grouped blockwise SwiGLU requires BF16 input and FP32 routing weights.");
   NVTE_CHECK(output->all_same_shape() && input->all_same_shape() &&
                  input->num_tensors == output->num_tensors &&
                  input->get_common_first_dim() == output->get_common_first_dim() &&
-                 input->get_common_last_dim() == 2 * output->get_common_last_dim(),
+                 input->get_common_last_dim() ==
+                     (backward ? 1 : 2) * output->get_common_last_dim(),
              "Grouped blockwise SwiGLU requires matching uniform input/output shapes.");
   NVTE_CHECK(output->has_data() && output->has_columnwise_data() &&
                  is_fp8_dtype(output->dtype()) && output->columnwise_data.dtype == output->dtype() &&
@@ -1131,11 +1187,18 @@ inline void group_scaled_swiglu_blockwise_1d(const GroupedTensor* input, const T
              "Grouped blockwise SwiGLU requires both FP8 layouts with standard scales.");
 
   const auto info = prepare_grouped_blockwise_launch(output);
-  NVTE_CHECK(info.K % kTileDim == 0,
+  const size_t H = backward ? info.K / 2 : info.K;
+  NVTE_CHECK(info.K == (backward ? 2 : 1) * H && H % kTileDim == 0,
              "Grouped blockwise SwiGLU requires the hidden size to be divisible by 128.");
+  if (backward) {
+    NVTE_CHECK(grad->dtype() == DType::kBFloat16 &&
+                   grad->data.shape == std::vector<size_t>({info.R_total, H}),
+               "Grouped blockwise SwiGLU backward requires BF16 dY of shape [N, H].");
+  }
   if (info.R_total == 0 || info.K == 0) return;
   NVTE_CHECK(input->data.dptr != nullptr && is_aligned_ptr(input->data.dptr, 16) &&
                  prob->data.dptr != nullptr && prob->data.numel() == info.R_total &&
+                 (!backward || (grad->data.dptr != nullptr && is_aligned_ptr(grad->data.dptr, 16))) &&
                  output->data.dptr != nullptr && output->columnwise_data.dptr != nullptr &&
                  output->scale_inv.dptr != nullptr && output->columnwise_scale_inv.dptr != nullptr,
              "Grouped blockwise SwiGLU requires aligned input and complete output buffers.");
@@ -1146,7 +1209,11 @@ inline void group_scaled_swiglu_blockwise_1d(const GroupedTensor* input, const T
   constexpr size_t smem_bytes = kTileDim * kTileDim * sizeof(bf16) + TMA_SHMEM_ALIGNMENT - 1;
   TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
       output->dtype(), OType,
-      auto kernel = group_block_scaled_1d_tma_kernel<true, true, true, float, bf16, OType, true>;
+      auto kernel = backward
+                        ? group_block_scaled_1d_tma_kernel<true, true, true, float, bf16, OType,
+                                                           false, true>
+                        : group_block_scaled_1d_tma_kernel<true, true, true, float, bf16, OType,
+                                                           true, false>;
       NVTE_CHECK_CUDA(cudaFuncSetAttribute(
           kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
       const CUtensorMap unused_map{};
@@ -1157,7 +1224,8 @@ inline void group_scaled_swiglu_blockwise_1d(const GroupedTensor* input, const T
           static_cast<float*>(output->columnwise_scale_inv.dptr), nullptr, info.num_tensors,
           info.common_first_dim_blocks, info.K, info.total_row_blocks, info.blocks_X, info.K,
           info.R_total, epsilon, pow_2_scales, nullptr, nullptr,
-          static_cast<const bf16*>(input->data.dptr), static_cast<const float*>(prob->data.dptr)););
+          static_cast<const bf16*>(input->data.dptr), static_cast<const float*>(prob->data.dptr),
+          backward ? static_cast<const bf16*>(grad->data.dptr) : nullptr, scale_grad_partials););
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
