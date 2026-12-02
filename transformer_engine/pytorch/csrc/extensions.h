@@ -780,7 +780,8 @@ int64_t ep_handle_mem_size(int64_t top_k, int64_t dispatch_output_per_expert_ali
 
 void ep_prepare(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens_per_expert,
                 int64_t top_k, int64_t dispatch_output_per_expert_alignment,
-                at::Tensor total_recv_tokens);
+                at::Tensor total_recv_tokens,
+                std::optional<at::Tensor> expert_offsets = std::nullopt);
 
 void ep_dispatch(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens,
                  at::Tensor topk_weights, at::Tensor recv_tokens, at::Tensor recv_topk_weights,

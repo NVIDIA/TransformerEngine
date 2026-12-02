@@ -76,12 +76,12 @@ size_t nvte_ep_handle_mem_size(const NVTEEpLayerConfig* layer_cfg) {
 }
 
 void nvte_ep_prepare(NVTETensor handle_mem, NVTETensor topk_idx, NVTETensor recv_tokens_per_expert,
-                     NVTETensor total_recv_tokens_per_rank, const NVTEEpLayerConfig* layer_cfg,
-                     cudaStream_t stream) {
+                     NVTETensor total_recv_tokens_per_rank, NVTETensor expert_offsets,
+                     const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream) {
   NVTE_API_CALL(nvte_ep_prepare);
   NVTEEpLayerConfig cfg = normalize_ep_config(layer_cfg, kLayerConfigMinSize, "layer_cfg");
   EPBackend::get().prepare(handle_mem, topk_idx, recv_tokens_per_expert, total_recv_tokens_per_rank,
-                           cfg, stream);
+                           expert_offsets, cfg, stream);
 }
 
 void nvte_ep_dispatch(NVTETensor handle_mem, NVTETensor topk_idx, NVTETensor tokens,
@@ -198,7 +198,7 @@ size_t nvte_ep_handle_mem_size(const NVTEEpLayerConfig* /*layer_cfg*/) { ep_not_
 
 void nvte_ep_prepare(NVTETensor /*handle_mem*/, NVTETensor /*topk_idx*/,
                      NVTETensor /*recv_tokens_per_expert*/,
-                     NVTETensor /*total_recv_tokens_per_rank*/,
+                     NVTETensor /*total_recv_tokens_per_rank*/, NVTETensor /*expert_offsets*/,
                      const NVTEEpLayerConfig* /*layer_cfg*/, cudaStream_t /*stream*/) {
   ep_not_built();
 }

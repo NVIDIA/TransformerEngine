@@ -433,12 +433,11 @@ int64_t ep_handle_mem_size(int64_t top_k, int64_t dispatch_output_per_expert_ali
 
 void ep_prepare(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens_per_expert,
                 int64_t top_k, int64_t dispatch_output_per_expert_alignment,
-                at::Tensor total_recv_tokens) {
+                at::Tensor total_recv_tokens, std::optional<at::Tensor> expert_offsets) {
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   NVTE_CHECK(topk_idx.dim() >= 2, "topk_idx must be at least 2D [..., top_k]");
   auto idx_dtype = get_contiguous_topk_idx_te_dtype(topk_idx);
-  // NCCL EP requires all prepare int output counters to share a dtype: int64, or int32 for the
-  // overlapped GEMMs.
+  // NCCL EP requires all prepare int outputs to share a dtype, int32 or int64.
   NVTE_CHECK(
       tokens_per_expert.scalar_type() == at::kLong || tokens_per_expert.scalar_type() == at::kInt,
       "tokens_per_expert must be int64 or int32");
@@ -460,10 +459,23 @@ void ep_prepare(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens_pe
   auto total_recv_tokens_te = makeTransformerEngineTensor(
       total_recv_tokens.data_ptr(), Shape{static_cast<size_t>(total_recv_tokens.numel())},
       count_dtype);
+  // [num_local_experts] padded start row of each expert, for the overlapped GEMMs' layout.
+  TensorWrapper expert_offsets_te;
+  if (expert_offsets.has_value()) {
+    NVTE_CHECK(expert_offsets->scalar_type() == tokens_per_expert.scalar_type() &&
+                   expert_offsets->numel() == tokens_per_expert.numel() &&
+                   expert_offsets->is_contiguous(),
+               "expert_offsets must be contiguous with the dtype and size of tokens_per_expert");
+    expert_offsets_te = makeTransformerEngineTensor(
+        expert_offsets->data_ptr(), Shape{static_cast<size_t>(expert_offsets->numel())},
+        count_dtype);
+  }
 
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment, idx_dtype);
   nvte_ep_prepare(handle_mem_te.data(), topk_idx_te.data(), tokens_per_expert_te.data(),
-                  total_recv_tokens_te.data(), &layer_cfg, stream);
+                  total_recv_tokens_te.data(),
+                  expert_offsets.has_value() ? expert_offsets_te.data() : nullptr, &layer_cfg,
+                  stream);
 }
 
 // tokens_scale_inv / recv_scale_inv are set only for block-scaled dispatch (for
@@ -907,17 +919,18 @@ at::Tensor overlap_workspace(int64_t hidden_dim, int64_t ffn_dim, int64_t num_lo
 // MXFP8 operands are MXFP8 tensors (their data, scales and scale layout travel with them), BF16
 // ones torch tensors; every operand of a call is of the one kind. The weights are
 // [experts, out_features, in_features].
-at::Tensor ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::object tokens,
-                                at::Tensor topk_weights, py::object weight, py::object recv_tokens,
-                                at::Tensor recv_topk_weights, at::Tensor tokens_per_expert,
-                                at::Tensor gemm_out, py::object act_out, int64_t top_k,
-                                int64_t dispatch_output_per_expert_alignment,
-                                std::optional<at::Tensor> total_recv_tokens, bool symm_input) {
+void ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::object tokens,
+                          at::Tensor topk_weights, py::object weight, py::object recv_tokens,
+                          at::Tensor recv_topk_weights, at::Tensor tokens_per_expert,
+                          at::Tensor expert_token_offsets, at::Tensor gemm_out, py::object act_out,
+                          int64_t top_k, int64_t dispatch_output_per_expert_alignment,
+                          std::optional<at::Tensor> total_recv_tokens, bool symm_input) {
   check_cuda_operands({{"handle_mem", operand(handle_mem)},
                        {"topk_idx", operand(topk_idx)},
                        {"topk_weights", operand(topk_weights)},
                        {"recv_topk_weights", operand(recv_topk_weights)},
                        {"tokens_per_expert", operand(tokens_per_expert)},
+                       {"expert_token_offsets", operand(expert_token_offsets)},
                        {"gemm_out", operand(gemm_out)}});
   check_cuda_object("tokens", tokens);
   check_cuda_object("weight", weight);
@@ -928,8 +941,6 @@ at::Tensor ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::
   NVTE_CHECK(is_mxfp8_object(weight) == mxfp8 && is_mxfp8_object(recv_tokens) == mxfp8 &&
                  is_mxfp8_object(act_out) == mxfp8,
              "pass all of tokens, weight, recv_tokens and act_out as MXFP8 tensors, or none");
-  NVTE_CHECK(!total_recv_tokens.has_value() || total_recv_tokens->scalar_type() == at::kInt,
-             "total_recv_tokens must be int32");
   NVTE_CHECK(!total_recv_tokens.has_value() || total_recv_tokens->is_pinned() ||
                  (total_recv_tokens->is_cuda() &&
                   total_recv_tokens->device().index() == c10::cuda::current_device()),
@@ -958,12 +969,8 @@ at::Tensor ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::
              "recv_tokens, recv_topk_weights, gemm_out and act_out must have the rows of the "
              "recv buffer and the hidden, 2 * ffn and ffn columns of the operands");
   check_dense_cuda(tokens_per_expert, "tokens_per_expert");
+  check_dense_cuda(expert_token_offsets, "expert_token_offsets");
   check_dense_cuda(recv_topk_weights, "recv_topk_weights");
-  // The expert layout the GEMMs read: expert 0's start (0), then each expert's padded row end.
-  // Front-pad by 3 so the row ends (expert_token_offsets[1:]) start 16-byte aligned, as the GEMM
-  // needs.
-  auto expert_token_offsets =
-      at::empty({num_experts + 4}, tokens_per_expert.options().dtype(at::kInt)).slice(0, 3);
   auto handle_mem_te = makeTransformerEngineTensor(handle_mem);
   auto topk_idx_te = makeTransformerEngineTensor(topk_idx);
   auto topk_weights_te = makeTransformerEngineTensor(topk_weights);
@@ -971,7 +978,7 @@ at::Tensor ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::
   auto tokens_per_expert_te = makeTransformerEngineTensor(tokens_per_expert);
   auto gemm_out_te = makeTransformerEngineTensor(gemm_out);
   auto expert_token_offsets_te = makeTransformerEngineTensor(expert_token_offsets);
-  // Eager: the prepare before this call wrote the total.
+  // Eager: the prepare before this call wrote the total and the expert starts.
   TensorWrapper total_recv_tokens_te;
   if (total_recv_tokens.has_value()) {
     total_recv_tokens_te = makeTransformerEngineTensor(*total_recv_tokens);
@@ -993,7 +1000,6 @@ at::Tensor ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::
         total_recv_tokens.has_value() ? total_recv_tokens_te.data() : nullptr, workspace_te.data(),
         NVTE_Activation_Type::SWIGLU, &layer_cfg, stream);
   }
-  return expert_token_offsets;
 }
 
 void ep_combine_gemm_fwd(at::Tensor handle_mem, py::object gemm_in, at::Tensor expert_token_offsets,
@@ -1053,7 +1059,7 @@ void ep_combine_gemm_fwd(at::Tensor handle_mem, py::object gemm_in, at::Tensor e
 // gradient is computed, and grad_gemm_out rowwise with swizzled scales. The columnwise
 // grad_gemm_out and act_out, the weight gradient operands, are written when given.
 void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tensor gemm_out,
-                         at::Tensor recv_topk_weights, at::Tensor tokens_per_expert,
+                         at::Tensor recv_topk_weights, at::Tensor expert_token_offsets,
                          py::object weight, py::object grad_expert_out, py::object grad_gemm_out,
                          at::Tensor grad_recv_topk_weights, int64_t top_k,
                          int64_t dispatch_output_per_expert_alignment,
@@ -1064,7 +1070,7 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
   check_cuda_operands({{"handle_mem", operand(handle_mem)},
                        {"gemm_out", operand(gemm_out)},
                        {"recv_topk_weights", operand(recv_topk_weights)},
-                       {"tokens_per_expert", operand(tokens_per_expert)},
+                       {"expert_token_offsets", operand(expert_token_offsets)},
                        {"grad_recv_topk_weights", operand(grad_recv_topk_weights)},
                        {"weight_grad", operand(weight_grad)}});
   check_cuda_object("grad_result", grad_result);
@@ -1075,7 +1081,7 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
   check_cuda_object("wgrad_input", wgrad_input);
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   NVTE_CHECK(gemm_out.is_contiguous(), "gemm_out must be contiguous");
-  check_dense_cuda(tokens_per_expert, "tokens_per_expert");
+  check_dense_cuda(expert_token_offsets, "expert_token_offsets");
   check_dense_cuda(grad_recv_topk_weights, "grad_recv_topk_weights");
   const bool mxfp8 = is_mxfp8_object(grad_result);
   NVTE_CHECK(is_mxfp8_object(weight) == mxfp8 && is_mxfp8_object(grad_expert_out) == mxfp8 &&
@@ -1087,7 +1093,7 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
   auto grad_result_te = compact_scales_operand(grad_result);
   auto gemm_out_te = makeTransformerEngineTensor(gemm_out);
   auto recv_topk_weights_te = makeTransformerEngineTensor(recv_topk_weights);
-  auto tokens_per_expert_te = makeTransformerEngineTensor(tokens_per_expert);
+  auto expert_token_offsets_te = makeTransformerEngineTensor(expert_token_offsets);
   auto grad_expert_out_te = operand_tensor(grad_expert_out);
   auto grad_gemm_out_te = operand_tensor(grad_gemm_out);
   auto grad_recv_topk_weights_te = makeTransformerEngineTensor(grad_recv_topk_weights);
@@ -1096,7 +1102,7 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
     act_out_te = operand_tensor(*act_out);
   }
   // The weight is [experts, hidden, ffn], and grad_gemm_out is [rows, 2 * ffn].
-  auto weight_te = weight_operand(weight, tokens_per_expert.numel(),
+  auto weight_te = weight_operand(weight, expert_token_offsets.numel() - 1,
                                   mxfp8 ? grad_gemm_out_te.shape().data[1] / 2 : 0);
   WeightGradTensors wgrad(wgrad_input, weight_grad);
   const NVTECommWindow grad_result_win = symm_input ? make_input_window(grad_result) : kNoWindow;
@@ -1107,12 +1113,12 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
   auto workspace_t =
       overlap_workspace(weight_shape.data[1], weight_shape.data[2], weight_shape.data[0],
                         grad_expert_out_te.shape().data[0], weight_grad.has_value(), mxfp8,
-                        layer_cfg, tokens_per_expert);
+                        layer_cfg, expert_token_offsets);
   auto workspace_te = makeTransformerEngineTensor(workspace_t);
   py::gil_scoped_release release;
   nvte_ep_combine_gemm_bwd(
       handle_mem_te.data(), grad_result_te.data(), grad_result_win, gemm_out_te.data(),
-      recv_topk_weights_te.data(), tokens_per_expert_te.data(), weight_te.data(), wgrad.input(),
+      recv_topk_weights_te.data(), expert_token_offsets_te.data(), weight_te.data(), wgrad.input(),
       grad_expert_out_te.data(), grad_gemm_out_te.data(), grad_recv_topk_weights_te.data(),
       act_out.has_value() ? act_out_te.data() : nullptr, wgrad.output(), accumulate_weight_grad,
       workspace_te.data(), NVTE_Activation_Type::SWIGLU, &layer_cfg, stream);
@@ -1123,7 +1129,7 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
 // of the weight gradient; when it also holds the rowwise data (compact scales), the call writes the
 // columnwise data from there.
 void ep_dispatch_gemm_bwd(at::Tensor handle_mem, py::object grad_gemm_out,
-                          at::Tensor grad_recv_topk_weights, at::Tensor tokens_per_expert,
+                          at::Tensor grad_recv_topk_weights, at::Tensor expert_token_offsets,
                           py::object weight, at::Tensor grad_recv_tokens, at::Tensor grad_tokens,
                           at::Tensor grad_topk_weights, int64_t top_k,
                           int64_t dispatch_output_per_expert_alignment,
@@ -1131,7 +1137,7 @@ void ep_dispatch_gemm_bwd(at::Tensor handle_mem, py::object grad_gemm_out,
                           std::optional<at::Tensor> weight_grad, bool accumulate_weight_grad) {
   check_cuda_operands({{"handle_mem", operand(handle_mem)},
                        {"grad_recv_topk_weights", operand(grad_recv_topk_weights)},
-                       {"tokens_per_expert", operand(tokens_per_expert)},
+                       {"expert_token_offsets", operand(expert_token_offsets)},
                        {"grad_recv_tokens", operand(grad_recv_tokens)},
                        {"grad_tokens", operand(grad_tokens)},
                        {"grad_topk_weights", operand(grad_topk_weights)},
@@ -1141,7 +1147,7 @@ void ep_dispatch_gemm_bwd(at::Tensor handle_mem, py::object grad_gemm_out,
   check_cuda_object("wgrad_input", wgrad_input);
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   NVTE_CHECK(grad_recv_tokens.is_contiguous(), "grad_recv_tokens must be contiguous");
-  check_dense_cuda(tokens_per_expert, "tokens_per_expert");
+  check_dense_cuda(expert_token_offsets, "expert_token_offsets");
   check_dense_cuda(grad_recv_topk_weights, "grad_recv_topk_weights");
   const bool mxfp8 = is_mxfp8_object(grad_gemm_out);
   NVTE_CHECK(is_mxfp8_object(weight) == mxfp8 &&
@@ -1150,8 +1156,9 @@ void ep_dispatch_gemm_bwd(at::Tensor handle_mem, py::object grad_gemm_out,
   auto handle_mem_te = makeTransformerEngineTensor(handle_mem);
   auto grad_gemm_out_te = operand_tensor(grad_gemm_out);
   auto grad_recv_topk_weights_te = makeTransformerEngineTensor(grad_recv_topk_weights);
-  auto tokens_per_expert_te = makeTransformerEngineTensor(tokens_per_expert);
-  auto weight_te = weight_operand(weight, tokens_per_expert.numel(), grad_recv_tokens.size(1));
+  auto expert_token_offsets_te = makeTransformerEngineTensor(expert_token_offsets);
+  auto weight_te =
+      weight_operand(weight, expert_token_offsets.numel() - 1, grad_recv_tokens.size(1));
   auto grad_recv_tokens_te = makeTransformerEngineTensor(grad_recv_tokens);
   auto grad_tokens_te = makeTransformerEngineTensor(grad_tokens);
   auto grad_topk_weights_te = makeTransformerEngineTensor(grad_topk_weights);
@@ -1164,11 +1171,11 @@ void ep_dispatch_gemm_bwd(at::Tensor handle_mem, py::object grad_gemm_out,
   auto workspace_t =
       overlap_workspace(weight_shape.data[2], weight_shape.data[1] / 2, weight_shape.data[0],
                         grad_gemm_out_te.shape().data[0], weight_grad.has_value(), mxfp8, layer_cfg,
-                        tokens_per_expert);
+                        expert_token_offsets);
   auto workspace_te = makeTransformerEngineTensor(workspace_t);
   py::gil_scoped_release release;
   nvte_ep_dispatch_gemm_bwd(handle_mem_te.data(), grad_gemm_out_te.data(),
-                            grad_recv_topk_weights_te.data(), tokens_per_expert_te.data(),
+                            grad_recv_topk_weights_te.data(), expert_token_offsets_te.data(),
                             weight_te.data(), wgrad.input(), grad_recv_tokens_te.data(),
                             grad_tokens_te.data(), grad_topk_weights_te.data(), wgrad.output(),
                             accumulate_weight_grad, workspace_te.data(), &layer_cfg, stream);
@@ -1195,7 +1202,7 @@ void register_ep_bindings(pybind11::module_& m) {
   m.def("ep_prepare", &ep_prepare, "EP prepare", py::arg("handle_mem"), py::arg("topk_idx"),
         py::arg("tokens_per_expert"), py::arg("top_k"),
         py::arg("dispatch_output_per_expert_alignment"), py::arg("total_recv_tokens"),
-        py::call_guard<py::gil_scoped_release>());
+        py::arg("expert_offsets") = std::nullopt, py::call_guard<py::gil_scoped_release>());
   m.def("ep_dispatch", &ep_dispatch, "EP dispatch", py::arg("handle_mem"), py::arg("topk_idx"),
         py::arg("tokens"), py::arg("topk_weights"), py::arg("recv_tokens"),
         py::arg("recv_topk_weights"), py::arg("top_k"),
@@ -1211,11 +1218,11 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("result"), py::arg("top_k"), py::arg("dispatch_output_per_expert_alignment"),
         py::arg("topk_idx_dtype"), py::call_guard<py::gil_scoped_release>());
   m.def("ep_dispatch_gemm_fwd", &ep_dispatch_gemm_fwd,
-        "EP dispatch overlapped with the first GEMM; returns expert_token_offsets",
+        "EP dispatch overlapped with the first GEMM; writes the expert layout expert_token_offsets",
         py::arg("handle_mem"), py::arg("topk_idx"), py::arg("tokens"), py::arg("topk_weights"),
         py::arg("weight"), py::arg("recv_tokens"), py::arg("recv_topk_weights"),
-        py::arg("tokens_per_expert"), py::arg("gemm_out"), py::arg("act_out"), py::arg("top_k"),
-        py::arg("dispatch_output_per_expert_alignment"),
+        py::arg("tokens_per_expert"), py::arg("expert_token_offsets"), py::arg("gemm_out"),
+        py::arg("act_out"), py::arg("top_k"), py::arg("dispatch_output_per_expert_alignment"),
         py::arg("total_recv_tokens") = std::nullopt, py::arg("symm_input") = false);
   m.def("ep_combine_gemm_fwd", &ep_combine_gemm_fwd, "EP second GEMM overlapped with the combine",
         py::arg("handle_mem"), py::arg("gemm_in"), py::arg("expert_token_offsets"),
@@ -1225,7 +1232,7 @@ void register_ep_bindings(pybind11::module_& m) {
   m.def("ep_combine_gemm_bwd", &ep_combine_gemm_bwd,
         "Backward of the second GEMM and the combine, with the activation backward",
         py::arg("handle_mem"), py::arg("grad_result"), py::arg("gemm_out"),
-        py::arg("recv_topk_weights"), py::arg("tokens_per_expert"), py::arg("weight"),
+        py::arg("recv_topk_weights"), py::arg("expert_token_offsets"), py::arg("weight"),
         py::arg("grad_expert_out"), py::arg("grad_gemm_out"), py::arg("grad_recv_topk_weights"),
         py::arg("top_k"), py::arg("dispatch_output_per_expert_alignment"),
         py::arg("topk_idx_dtype"), py::arg("act_out") = std::nullopt,
@@ -1233,9 +1240,9 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("accumulate_weight_grad") = false, py::arg("symm_input") = false);
   m.def("ep_dispatch_gemm_bwd", &ep_dispatch_gemm_bwd,
         "Backward of the first GEMM and the dispatch", py::arg("handle_mem"),
-        py::arg("grad_gemm_out"), py::arg("grad_recv_topk_weights"), py::arg("tokens_per_expert"),
-        py::arg("weight"), py::arg("grad_recv_tokens"), py::arg("grad_tokens"),
-        py::arg("grad_topk_weights"), py::arg("top_k"),
+        py::arg("grad_gemm_out"), py::arg("grad_recv_topk_weights"),
+        py::arg("expert_token_offsets"), py::arg("weight"), py::arg("grad_recv_tokens"),
+        py::arg("grad_tokens"), py::arg("grad_topk_weights"), py::arg("top_k"),
         py::arg("dispatch_output_per_expert_alignment"), py::arg("topk_idx_dtype"),
         py::arg("wgrad_input") = std::nullopt, py::arg("weight_grad") = std::nullopt,
         py::arg("accumulate_weight_grad") = false);

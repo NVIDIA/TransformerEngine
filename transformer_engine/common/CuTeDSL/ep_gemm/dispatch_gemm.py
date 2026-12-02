@@ -14,10 +14,10 @@ An M tile starts once each of its slots s has ``signal[s] == s``. Operands (rows
 
 Forward is FC1 (gate and up alternate in 32-column blocks of ``c``). Backward is the FC2 data
 gradient with the SwiGLU backward in the epilogue; its ``c`` is the FC1 output [rows, 2n].
-Common operands: ``expert_row_ends`` [E] int32, ``alpha`` [E] FP32, ``prob`` [rows] FP32,
-``workspace`` uint8, stream. With ``device_layout`` the forward also waits for the dispatch to
-write ``expert_row_ends`` and the word before it (expert 0's offset), both -1 beforehand. The
-kernel waits until they are at least 0.
+Common operands: ``expert_row_ends`` [E] int32 (int64 with ``int64_offsets``), ``alpha`` [E]
+FP32, ``prob`` [rows] FP32, ``workspace`` uint8, stream. With ``device_layout`` the forward also
+waits for the dispatch to write ``expert_row_ends`` and the entry before it (expert 0's offset),
+both -1 beforehand. The kernel waits until they are at least 0.
 
 MXFP8 scales: ``sfa`` is compact (as the dispatch delivers it) and ``sfb`` swizzled. The forward
 takes no ``prob`` and a ``norm_const`` [1] FP32 of 1. The backward writes ``sfd_row`` (swizzled),
@@ -75,6 +75,7 @@ class DispatchGemmConfig:
     device_layout: bool = False  # forward: the dispatch writes the expert row ends
     d_col: bool = True  # MXFP8 backward: writes the columnwise d and its scales
     h: bool = True  # MXFP8 backward: writes the columnwise h and its scales
+    int64_offsets: bool = False  # int64 instead of int32 expert row ends
     activation: str = "swiglu"
     # Kernels, workspace layouts and compiled functions are specific to the device architecture.
     capability: tuple = field(default_factory=device_compute_capability)
@@ -211,7 +212,7 @@ def _prologue(cfg: DispatchGemmConfig):
     """Kernel, (rows, k, n, experts, num_clusters) and workspace tail fakes shared by a compiler."""
     kernel = build_kernel(cfg)
     dims = (cfg.rows, cfg.k, cfg.n, cfg.num_experts, cfg.num_clusters)
-    tail = tail_fakes(cfg.rows, cfg.num_experts, workspace_layout(cfg)[0])
+    tail = tail_fakes(cfg.rows, cfg.num_experts, workspace_layout(cfg)[0], cfg.int64_offsets)
     return kernel, dims, tail
 
 
@@ -369,33 +370,35 @@ _COMPILERS = {
 
 
 def _config(rows, k, n, num_experts, num_clusters, backward, scaling_mode, token_alignment,
-            device_layout, d_col, h):  # fmt: skip
+            device_layout, d_col, h, int64_offsets):  # fmt: skip
     """Build a DispatchGemmConfig from the entry-point arguments."""
     return DispatchGemmConfig(
         rows, k, n, num_experts, num_clusters, bool(backward), int(scaling_mode), token_alignment,
-        bool(device_layout), bool(d_col), bool(h),
+        bool(device_layout), bool(d_col), bool(h), bool(int64_offsets),
     )  # fmt: skip
 
 
 def get_ep_dispatch_gemm_workspace_layout(
     rows, k, n, num_experts, num_clusters, backward, scaling_mode=DELAYED_TENSOR_SCALING,
     token_alignment=ROWS_PER_TILE, device_layout=False, d_col=True, h=True,
+    int64_offsets=False,
 ):  # fmt: skip
     """[total bytes, counter, signal, state] byte offsets of the workspace of this configuration."""
     return list(workspace_layout(_config(
         rows, k, n, num_experts, num_clusters, backward, scaling_mode, token_alignment, device_layout,
-        d_col, h,
+        d_col, h, int64_offsets,
     )))  # fmt: skip
 
 
 def get_ep_dispatch_gemm_function(
     fn_name, rows, k, n, num_experts, num_clusters, backward, scaling_mode=DELAYED_TENSOR_SCALING,
     token_alignment=ROWS_PER_TILE, device_layout=False, d_col=True, h=True,
+    int64_offsets=False,
 ) -> bool:  # fmt: skip
     """Compile and register the GEMM of this configuration as ``fn_name``; return whether it is."""
     cfg = _config(
         rows, k, n, num_experts, num_clusters, backward, scaling_mode, token_alignment, device_layout,
-        d_col, h,
+        d_col, h, int64_offsets,
     )  # fmt: skip
     compile_fn = _COMPILERS[cfg.backward, cfg.mxfp8]
     return register_function(fn_name, lambda: compile_fn(cfg), "EP dispatch grouped GEMM")

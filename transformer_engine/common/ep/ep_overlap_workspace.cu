@@ -5,7 +5,6 @@
  ************************************************************************/
 
 #include <algorithm>
-#include <cub/cub.cuh>
 
 #include "../util/logging.h"
 #include "ep_overlap_workspace.h"
@@ -29,30 +28,29 @@ __global__ void reset_workspace_kernel(WorkspaceReset reset) {
       }
     }
   }
-  if (blockIdx.x != 0 || reset.counts == nullptr) {
+  if (blockIdx.x != 0 || reset.layout == nullptr) {
     return;
   }
-  // Inclusive prefix sum, kThreads experts per step.
-  if (reset.offsets != nullptr && tid == 0) {
-    reset.offsets[0] = 0;
-  }
-  using BlockScan = cub::BlockScan<int32_t, kThreads>;
-  __shared__ typename BlockScan::TempStorage scan_storage;
-  int32_t running = 0;
-  for (int first = 0; first < reset.num_experts; first += kThreads) {
-    const int e = first + tid;
-    const int32_t count = e < reset.num_experts ? reset.counts[e] : 0;
-    int32_t row_end = 0;
-    int32_t step_total = 0;
-    BlockScan(scan_storage).InclusiveSum(count, row_end, step_total);
-    if (e < reset.num_experts) {
-      reset.row_ends[e] = running + row_end;
-      if (reset.offsets != nullptr) {
-        reset.offsets[e + 1] = static_cast<int64_t>(running + row_end) * reset.offsets_cols;
-      }
+  const int64_t num_experts = reset.num_experts;
+  const auto load = [&](const void* p, int64_t i) -> int64_t {
+    return reset.layout_int64 ? static_cast<const int64_t*>(p)[i]
+                              : static_cast<const int32_t*>(p)[i];
+  };
+  // TODO(phuonguyen): drop offsets + counts once NCCL EP outputs the final post-drop num total
+  // recv tokens, and read the row ends straight from NCCL EP.
+  if (reset.counts != nullptr && tid == 0) {
+    const int64_t end = load(reset.layout, num_experts - 1) + load(reset.counts, num_experts - 1);
+    if (reset.layout_int64) {
+      static_cast<int64_t*>(reset.layout)[num_experts] = end;
+    } else {
+      static_cast<int32_t*>(reset.layout)[num_experts] = static_cast<int32_t>(end);
     }
-    running += step_total;
+  }
+  if (reset.offsets != nullptr) {
     __syncthreads();
+    for (int64_t e = tid; e <= num_experts; e += kThreads) {
+      reset.offsets[e] = load(reset.layout, e) * reset.offsets_cols;
+    }
   }
 }
 

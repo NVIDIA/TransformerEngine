@@ -57,8 +57,8 @@ class EPBackend {
   // Updates handle_mem with this step's routing and writes the recv counts. NCCL EP uses count
   // mode; the scan path is used only when the transport is IB.
   void prepare(NVTETensor handle_mem, const NVTETensor topk_idx, NVTETensor recv_tokens_per_expert,
-               NVTETensor total_recv_tokens_per_rank, NVTEEpLayerConfig layer_cfg,
-               cudaStream_t stream);
+               NVTETensor total_recv_tokens_per_rank, NVTETensor expert_offsets,
+               NVTEEpLayerConfig layer_cfg, cudaStream_t stream);
 
   // Per-step ops below require a prior prepare(); layer_cfg rebinds the handle from handle_mem.
   // A non-null dispatch_signal publishes one flag per signal granularity rows of recv_tokens.

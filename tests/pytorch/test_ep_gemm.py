@@ -7,6 +7,7 @@
 # pylint: disable=wrong-import-position
 
 import ctypes
+import importlib
 import os
 
 import pytest
@@ -20,6 +21,7 @@ if os.environ.get("NVTE_MOE_OVERLAP", "0") == "0":
 import tvm_ffi
 
 from transformer_engine.common.CuTeDSL.ep_gemm import (
+    _loader,
     combine_gemm,
     dispatch_gemm,
     wgrad_gemm,
@@ -43,11 +45,14 @@ def _unit_e8m0(count, device):
     return torch.full((count,), 127, dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
 
 
-def _run_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layout):
+def _run_gemm(
+    rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layout, int64_offsets=False
+):
     """Launch the forward GEMM with every row tile ready, and with ``tail_clusters`` a second
     launch behind it on the same workspace; return (a, b, alpha, prob, c, d, claims) with MXFP8
     operands at unit scales in float32, the MXFP8 ``d`` dequantized and the final claim counter.
-    ``device_layout``: the row ends follow expert 0's offset, as the dispatch writes them."""
+    ``device_layout``: the row ends follow expert 0's offset, as the dispatch writes them.
+    ``int64_offsets``: the row ends are int64."""
     device = torch.device("cuda")
     hidden, n, experts = 1024, 1024, len(rows_per_expert)
     rows = sum(rows_per_expert) + TILE  # spare tile: the capacity exceeds the rows in use
@@ -61,6 +66,7 @@ def _run_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layo
         scaling_mode=scaling_mode,
         token_alignment=rows_alignment,
         device_layout=device_layout,
+        int64_offsets=int64_offsets,
     )
     launches = []
     for num_clusters in (cfg.num_clusters, tail_clusters):
@@ -68,6 +74,7 @@ def _run_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layo
             continue
         name = (
             f"test_ep_gemm_{rows}_{rows_alignment}_{int(mxfp8)}_{num_clusters}_{int(device_layout)}"
+            f"_{int(int64_offsets)}"
         )
         assert dispatch_gemm.get_ep_dispatch_gemm_function(
             name,
@@ -80,6 +87,7 @@ def _run_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layo
             mxfp8,
             rows_alignment,
             device_layout,
+            int64_offsets=int64_offsets,
         )
         launches.append(tvm_ffi.get_global_func(name))
 
@@ -90,12 +98,14 @@ def _run_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layo
     # Powers of two: alpha and prob cost no tolerance.
     alpha = torch.pow(2.0, (torch.arange(experts, device=device) % 5 - 2).float())
     prob = torch.pow(2.0, (torch.arange(rows, device=device) % 3 - 1).float())
-    ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(torch.int32)
+    offsets_type = torch.int64 if int64_offsets else torch.int32
+    ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(offsets_type)
     if device_layout:
-        # Offsets then the total: expert 0's offset is the word before the 16-byte aligned ends.
-        layout = torch.zeros(4 + experts, dtype=torch.int32, device=device)
-        layout[4:] = ends
-        ends = layout[4:]
+        # Offsets then the total: expert 0's offset is the entry before the 16-byte aligned ends.
+        pad = 16 // ends.element_size()
+        layout = torch.zeros(pad + experts, dtype=offsets_type, device=device)
+        layout[pad:] = ends
+        ends = layout[pad:]
     d_cols = n // 2
     c = torch.zeros(rows, n, dtype=torch.bfloat16, device=device)
     d = torch.zeros(rows, d_cols, dtype=dtype, device=device)
@@ -143,18 +153,20 @@ def _run_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layo
 )
 @pytest.mark.parametrize("tail_clusters", [0, 4])
 @pytest.mark.parametrize("device_layout", [False, True])
+@pytest.mark.parametrize("int64_offsets", [False, True])
 def test_dispatch_gemm_matches_reference(
-    rows_alignment, mxfp8, rows_per_expert, tail_clusters, device_layout
+    rows_alignment, mxfp8, rows_per_expert, tail_clusters, device_layout, int64_offsets
 ):
     """Grouped GEMM over padded slabs matches a float32 reference, also with experts padded to
-    fewer rows than a tile, with a tail launch sharing the tiles and with the dispatch-written
-    layout; rows past the last expert stay 0."""
-    a, b, alpha, prob, c, d, claims = _run_gemm(
-        rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layout
-    )
+    fewer rows than a tile, with a tail launch sharing the tiles, with the dispatch-written
+    layout and with int64 row ends; rows past the last expert stay 0."""
+    if int64_offsets and not _loader.int64_offsets_supported():
+        pytest.skip("the cuDNN frontend takes int32 expert offsets only")
+    args = (rows_per_expert, rows_alignment, mxfp8)
+    a, b, alpha, prob, c, d, claims = _run_gemm(*args, tail_clusters, device_layout, int64_offsets)
     if tail_clusters:
         # The tail's schedulers claimed from the counter they share with the base's.
-        assert claims > _run_gemm(rows_per_expert, rows_alignment, mxfp8, 0, device_layout)[-1]
+        assert claims > _run_gemm(*args, 0, device_layout, int64_offsets)[-1]
     used = sum(rows_per_expert)
     ref_c = torch.zeros(a.shape[0], b.shape[1], dtype=torch.float32, device=a.device)
     start = 0
@@ -169,6 +181,19 @@ def test_dispatch_gemm_matches_reference(
         err = (got[:used].float() - ref[:used]).abs() / ref[:used].abs().clamp_min(1e-6)
         assert err.max() <= tol
         assert torch.count_nonzero(got[used:]) == 0
+
+
+def test_int64_offsets_needs_frontend_support(monkeypatch):
+    """A cuDNN frontend without INT64_OFFSETS is refused for int64 expert offsets only."""
+    monkeypatch.delattr(importlib.import_module(_loader._PKG), "INT64_OFFSETS", raising=False)
+    _loader._gemm_interface_reason.cache_clear()
+    try:
+        assert "INT64_OFFSETS" in (_loader.gemm_interface_reason(int64_offsets=True) or "")
+        assert "INT64_OFFSETS" not in (_loader.gemm_interface_reason() or "")
+        with pytest.raises(RuntimeError, match="INT64_OFFSETS"):
+            _loader.offsets_dtype(True)
+    finally:
+        _loader._gemm_interface_reason.cache_clear()
 
 
 def _run_combine(rows_per_expert, rows_alignment, mxfp8, backward):

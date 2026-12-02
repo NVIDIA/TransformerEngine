@@ -155,10 +155,15 @@ def _missing(obj, dotted_names):
 
 
 @functools.lru_cache(maxsize=None)
-def _gemm_interface_reason(capability, mxfp8):
+def _gemm_interface_reason(capability, mxfp8, int64_offsets):
     del capability  # The cache key: the architecture the checks ran on.
     problems = []
     try:
+        if int64_offsets and not int64_offsets_supported():
+            problems.append(
+                f"{_PKG} lacks INT64_OFFSETS: install a cuDNN frontend whose grouped GEMMs take"
+                " int64 expert offsets"
+            )
         for name, attributes in _SHARED_INTERFACE.items():
             missing = _missing(import_gemm_modules(name)[0], attributes)
             if missing:
@@ -182,10 +187,19 @@ def _gemm_interface_reason(capability, mxfp8):
     return None
 
 
-def gemm_interface_reason(mxfp8=False) -> Optional[str]:
+def gemm_interface_reason(mxfp8=False, int64_offsets=False) -> Optional[str]:
     """Why the installed cuDNN frontend lacks what the EP grouped GEMMs read, or None; ``mxfp8``
-    also checks the MXFP8 kernels. Checked once per architecture and recipe."""
-    return _gemm_interface_reason(device_compute_capability(), mxfp8)
+    also checks the MXFP8 kernels, ``int64_offsets`` int64 expert offsets. Checked once per
+    architecture and setting."""
+    return _gemm_interface_reason(device_compute_capability(), mxfp8, int64_offsets)
+
+
+def int64_offsets_supported() -> bool:
+    """Whether the cuDNN frontend grouped GEMMs take int64 expert offsets (int32 always works)."""
+    try:
+        return getattr(importlib.import_module(_PKG), "INT64_OFFSETS", False)
+    except ImportError:
+        return False
 
 
 @functools.lru_cache(maxsize=None)
@@ -322,12 +336,21 @@ def mxfp8_tail_tile_kwargs(token_alignment):
     return {}
 
 
-def tail_fakes(rows, experts, ws_bytes):
+def offsets_dtype(int64_offsets):
+    """CuTe dtype of the expert row ends: Int64 needs a cuDNN frontend with INT64_OFFSETS."""
+    import cutlass  # pylint: disable=import-outside-toplevel
+
+    if int64_offsets and not int64_offsets_supported():
+        raise RuntimeError(f"{_PKG} lacks INT64_OFFSETS: it takes int32 expert offsets only")
+    return cutlass.Int64 if int64_offsets else cutlass.Int32
+
+
+def tail_fakes(rows, experts, ws_bytes, int64_offsets=False):
     """Fake row ends, alpha, prob and workspace operands shared by every launch."""
     import cutlass  # pylint: disable=import-outside-toplevel
 
     return (
-        fake_tensor(cutlass.Int32, (experts,), (0,), 16),
+        fake_tensor(offsets_dtype(int64_offsets), (experts,), (0,), 16),
         fake_tensor(cutlass.Float32, (experts,), (0,), 16),
         fake_tensor(cutlass.Float32, (rows,), (0,), 16),
         fake_tensor(cutlass.Uint8, (ws_bytes,), (0,), 128),

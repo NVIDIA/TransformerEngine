@@ -77,18 +77,20 @@ extern "C" {
  *  \param[out]    recv_topk_weights      [recv_capacity] float32 per-row routing weights.
  *  \param[out]    gemm_out               [recv_capacity, 2 * ffn_dim] GEMM output.
  *  \param[out]    act_out                [recv_capacity, ffn_dim] SwiGLU output.
- *  \param[in,out] recv_tokens_per_expert [num_local_experts] int32 padded counts. Eager mode
- *                                        provides them to build the expert layout; capacity mode
- *                                        writes them, from the dispatch when there are no drops and
- *                                        at most 2048 local experts, else from the routing prepare.
- *  \param[out]    expert_token_offsets   [num_local_experts + 1] int32 expert layout in tokens
- *                                        (rows): expert 0's start (0), then each expert's padded
- *                                        row end, the GEMM operand. expert_token_offsets[1:] must
- *                                        start 16-byte aligned, so front-pad the allocation by 3
- *                                        int32 elements. Capacity mode writes it; eager mode builds
- *                                        it from recv_tokens_per_expert. The last element is the
- *                                        recv total; the per-expert counts are its diffs.
- *  \param[out]    total_recv_tokens      [1] int32 recv total before any overflow drop, or null.
+ *  \param[in,out] recv_tokens_per_expert [num_local_experts] int32 or int64 padded counts, the
+ *                                        dtype of expert_token_offsets. Eager mode passes the ones
+ *                                        nvte_ep_prepare wrote; capacity mode writes them, from the
+ *                                        dispatch when there are no drops and at most 2048 local
+ *                                        experts, else from the routing prepare.
+ *  \param[in,out] expert_token_offsets   [num_local_experts + 1] int32 or int64 expert layout in
+ *                                        tokens (rows): expert 0's start (0), then each expert's
+ *                                        padded row end, the GEMM operand. expert_token_offsets[1:]
+ *                                        must start 16-byte aligned. NCCL EP writes the starts
+ *                                        (eager mode: nvte_ep_prepare); the last entry, the final
+ *                                        post-drop num total recv tokens, is the dispatch's total
+ *                                        or the last start plus the last count.
+ *  \param[out]    total_recv_tokens      [1] recv total before any overflow drop, of the
+ *                                        expert_token_offsets dtype, or null.
  *                                        The routing prepare writes it; when the dispatch writes
  *                                        expert_token_offsets instead (no drops), it is
  *                                        expert_token_offsets[-1], the padded total of the kept
@@ -125,7 +127,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
  *                                        nvte_ep_dispatch_gemm_fwd, bfloat16 or MXFP8.
  *  \param[in]     recv_topk_weights      [recv_capacity] float32 per-row routing weights; null for
  *                                        unit weights (bfloat16 act_out carries them).
- *  \param[in]     expert_token_offsets   [num_local_experts + 1] int32 expert layout from
+ *  \param[in]     expert_token_offsets   [num_local_experts + 1] int32 or int64 expert layout from
  *                                        nvte_ep_dispatch_gemm_fwd (the GEMM reads its row ends);
  *                                        expert_token_offsets[1:] must start 16-byte aligned.
  *  \param[in]     weight                 [num_local_experts, hidden_dim, ffn_dim] weights.
@@ -167,7 +169,8 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *  \param[in]     gemm_out               [recv_capacity, 2 * ffn_dim] gemm_out of
  *                                        nvte_ep_dispatch_gemm_fwd.
  *  \param[in]     recv_topk_weights      [recv_capacity] float32 per-row routing weights.
- *  \param[in]     recv_tokens_per_expert [num_local_experts] int32 padded counts.
+ *  \param[in]     expert_token_offsets   [num_local_experts + 1] expert layout of
+ *                                        nvte_ep_dispatch_gemm_fwd.
  *  \param[in]     weight                 [num_local_experts, hidden_dim, ffn_dim] forward weights.
  *  \param[in]     wgrad_input            [recv_capacity, ffn_dim] bfloat16 act_out of
  *                                        nvte_ep_dispatch_gemm_fwd, or MXFP8 act_out of this
@@ -196,7 +199,7 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
 void nvte_ep_combine_gemm_bwd(
     NVTETensor handle_mem, const NVTETensor grad_result, NVTECommWindow grad_result_win,
     const NVTETensor gemm_out, const NVTETensor recv_topk_weights,
-    const NVTETensor recv_tokens_per_expert, const NVTETensor weight, const NVTETensor wgrad_input,
+    const NVTETensor expert_token_offsets, const NVTETensor weight, const NVTETensor wgrad_input,
     NVTETensor grad_expert_out, NVTETensor grad_gemm_out, NVTETensor grad_recv_topk_weights,
     NVTETensor act_out, NVTETensor weight_grad, int accumulate_weight_grad, NVTETensor workspace,
     NVTE_Activation_Type activation, const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
@@ -223,7 +226,8 @@ void nvte_ep_combine_gemm_bwd(
  *                                        nvte_ep_combine_gemm_bwd; MXFP8 with weight_grad: also
  *                                        columnwise.
  *  \param[in]     grad_recv_topk_weights [recv_capacity] float32 from nvte_ep_combine_gemm_bwd.
- *  \param[in]     recv_tokens_per_expert [num_local_experts] int32 padded counts.
+ *  \param[in]     expert_token_offsets   [num_local_experts + 1] expert layout of
+ *                                        nvte_ep_dispatch_gemm_fwd.
  *  \param[in]     weight                 [num_local_experts, 2 * ffn_dim, hidden_dim] forward
  *                                        weights.
  *  \param[in,out] wgrad_input            [recv_capacity, hidden_dim] recv_tokens of
@@ -243,7 +247,7 @@ void nvte_ep_combine_gemm_bwd(
  */
 void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm_out,
                                const NVTETensor grad_recv_topk_weights,
-                               const NVTETensor recv_tokens_per_expert, const NVTETensor weight,
+                               const NVTETensor expert_token_offsets, const NVTETensor weight,
                                const NVTETensor wgrad_input, NVTETensor grad_recv_tokens,
                                NVTETensor grad_tokens, NVTETensor grad_topk_weights,
                                NVTETensor weight_grad, int accumulate_weight_grad,

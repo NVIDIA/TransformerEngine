@@ -162,12 +162,16 @@ size_t nvte_ep_handle_mem_size(const NVTEEpLayerConfig* layer_cfg);
  *  \param[out]    recv_tokens_per_expert     [num_local_experts] int32/int64 counts.
  *  \param[out]    total_recv_tokens_per_rank Optional [1] int32/int64 scalar: padded
  *                                            recv-slot total for this rank. May be null.
+ *  \param[out]    expert_offsets             Optional [num_local_experts] int32/int64 padded
+ *                                            start row of each expert. May be null.
  *  \param[in]     layer_cfg                  Per-call layer configuration (struct_size set).
  *  \param[in]     stream                     CUDA stream.
+ *
+ *  The int outputs share one dtype.
  */
 void nvte_ep_prepare(NVTETensor handle_mem, NVTETensor topk_idx, NVTETensor recv_tokens_per_expert,
-                     NVTETensor total_recv_tokens_per_rank, const NVTEEpLayerConfig* layer_cfg,
-                     cudaStream_t stream);
+                     NVTETensor total_recv_tokens_per_rank, NVTETensor expert_offsets,
+                     const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
 
 /*! \brief Dispatch tokens (and routing weights) to expert ranks.
  *

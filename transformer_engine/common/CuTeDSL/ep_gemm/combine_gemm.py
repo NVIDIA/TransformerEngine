@@ -10,11 +10,11 @@
     backward    [rows,k]  [E,k,n] (the forward weight) [rows,n] BF16, scaled per row by prob
 
 BF16 operands, or E4M3 with GEMM-swizzled E8M0 scales ``sfa`` and ``sfb`` for MXFP8 (the backward
-reads the columnwise forward weight). Common operands: ``expert_row_ends`` [E] int32, ``alpha``
-[E] FP32, ``prob`` [rows] FP32, ``workspace`` uint8, stream. ``signal[u] = u`` once columns
-``[u * n_chunk, (u + 1) * n_chunk)`` of ``d`` are final; the caller sets ``signal[]`` to -1 before
-each launch. With ``n_chunk`` 0 the GEMM publishes nothing and runs in the stock tile order; its
-workspace ends in one flag word the caller sets.
+reads the columnwise forward weight). Common operands: ``expert_row_ends`` [E] int32 (int64
+with ``int64_offsets``), ``alpha`` [E] FP32, ``prob`` [rows] FP32, ``workspace`` uint8, stream.
+``signal[u] = u`` once columns ``[u * n_chunk, (u + 1) * n_chunk)`` of ``d`` are final; the caller
+sets ``signal[]`` to -1 before each launch. With ``n_chunk`` 0 the GEMM publishes nothing and runs
+in the stock tile order; its workspace ends in one flag word the caller sets.
 """
 
 import functools
@@ -63,6 +63,7 @@ class CombineGemmConfig:
     scaling_mode: int = DELAYED_TENSOR_SCALING  # operand scaling (NVTEScalingMode)
     token_alignment: int = ROWS_PER_TILE  # rows per expert slab are a multiple of it
     grid_clusters: int = 0  # clusters launched (0: num_clusters), extras stop after the first chunk
+    int64_offsets: bool = False  # int64 instead of int32 expert row ends
     # Kernels, workspace layouts and compiled functions are specific to the device architecture.
     capability: tuple = field(default_factory=device_compute_capability)
 
@@ -153,7 +154,7 @@ def _compile(cfg: CombineGemmConfig):
             cutlass.BFloat16, (experts, k, n) if backward else (experts, n, k), (2, 1, 0), 16
         ),
         fake_tensor(cutlass.BFloat16, (rows, n), (1, 0), 16),
-        *tail_fakes(rows, experts, workspace_layout(cfg)[0]),
+        *tail_fakes(rows, experts, workspace_layout(cfg)[0], cfg.int64_offsets),
     )
 
 
@@ -193,40 +194,42 @@ def _compile_mxfp8(cfg: CombineGemmConfig):
         scale_fake(experts * n, k),
         scale_fake(rows, k),
         fake_tensor(cutlass.BFloat16, (rows, n), (1, 0), 16),
-        *tail_fakes(rows, experts, workspace_layout(cfg)[0]),
+        *tail_fakes(rows, experts, workspace_layout(cfg)[0], cfg.int64_offsets),
     )
 
 
 def _config(
     rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward, scaling_mode,
-    token_alignment, grid_clusters,
+    token_alignment, grid_clusters, int64_offsets,
 ):  # fmt: skip
     """Build a CombineGemmConfig from the entry-point arguments."""
     return CombineGemmConfig(
         rows, k, n, num_experts, num_clusters, n_chunk, bool(dependents_at_entry), bool(backward),
-        int(scaling_mode), token_alignment, grid_clusters,
+        int(scaling_mode), token_alignment, grid_clusters, bool(int64_offsets),
     )  # fmt: skip
 
 
 def get_ep_combine_gemm_workspace_layout(
     rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward,
     scaling_mode=DELAYED_TENSOR_SCALING, token_alignment=ROWS_PER_TILE, grid_clusters=0,
+    int64_offsets=False,
 ):  # fmt: skip
     """[total bytes, signal offset, signal entries] of the workspace of this configuration."""
     return list(workspace_layout(_config(
         rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward, scaling_mode,
-        token_alignment, grid_clusters,
+        token_alignment, grid_clusters, int64_offsets,
     )))  # fmt: skip
 
 
 def get_ep_combine_gemm_function(
     fn_name, rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward,
     scaling_mode=DELAYED_TENSOR_SCALING, token_alignment=ROWS_PER_TILE, grid_clusters=0,
+    int64_offsets=False,
 ) -> bool:  # fmt: skip
     """Compile and register the GEMM of this configuration as ``fn_name``; return whether it is."""
     cfg = _config(
         rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward, scaling_mode,
-        token_alignment, grid_clusters,
+        token_alignment, grid_clusters, int64_offsets,
     )  # fmt: skip
     compile_fn = _compile_mxfp8 if cfg.mxfp8 else _compile
     return register_function(fn_name, lambda: compile_fn(cfg), "EP grouped GEMM combine")

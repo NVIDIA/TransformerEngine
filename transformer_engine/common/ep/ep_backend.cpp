@@ -490,7 +490,8 @@ size_t EPBackend::handle_mem_size(NVTEEpLayerConfig layer_cfg) {
 
 void EPBackend::prepare(NVTETensor handle_mem, const NVTETensor topk_idx,
                         NVTETensor recv_tokens_per_expert, NVTETensor total_recv_tokens_per_rank,
-                        NVTEEpLayerConfig layer_cfg, cudaStream_t stream) {
+                        NVTETensor expert_offsets, NVTEEpLayerConfig layer_cfg,
+                        cudaStream_t stream) {
   void* hm_ptr = handle_mem_ptr(handle_mem);
   NVTE_CHECK(layer_cfg.top_k > 0, "top_k must be > 0, got ", layer_cfg.top_k);
   NVTE_CHECK(nvte_tensor_shape(topk_idx).ndim == 2, "topk_idx must be 2D [T, top_k]");
@@ -499,7 +500,8 @@ void EPBackend::prepare(NVTETensor handle_mem, const NVTETensor topk_idx,
   ncclEpTensor_t nccl_topk_idx = make_nccl_ep_tensor(topk_idx, topk_idx_shape);
 
   // ncclEpUpdateHandle writes per-expert counts via expert_counters and, when
-  // provided, the scalar padded recv-slot total via recv_total_counter.
+  // provided, the scalar padded recv-slot total via recv_total_counter and the
+  // per-expert start rows via expert_offsets.
   NVTEShape recv_tokens_per_expert_shape;
   ncclEpTensor_t recv_tokens_per_expert_desc;
   if (recv_tokens_per_expert != nullptr) {
@@ -511,11 +513,17 @@ void EPBackend::prepare(NVTETensor handle_mem, const NVTETensor topk_idx,
   if (total_recv_tokens_per_rank != nullptr) {
     total_recv_desc = make_nccl_ep_tensor(total_recv_tokens_per_rank, total_recv_shape);
   }
+  NVTEShape expert_offsets_shape;
+  ncclEpTensor_t expert_offsets_desc;
+  if (expert_offsets != nullptr) {
+    expert_offsets_desc = make_nccl_ep_tensor(expert_offsets, expert_offsets_shape);
+  }
   ncclEpLayoutInfo_t layout_info = NCCL_EP_LAYOUT_INFO_INIT;
   layout_info.expert_counters =
       (recv_tokens_per_expert != nullptr) ? &recv_tokens_per_expert_desc : nullptr;
   layout_info.recv_total_counter =
       (total_recv_tokens_per_rank != nullptr) ? &total_recv_desc : nullptr;
+  layout_info.expert_offsets = (expert_offsets != nullptr) ? &expert_offsets_desc : nullptr;
 
   std::lock_guard<std::mutex> lock(mutex_);
   NVTE_CHECK(initialized_, "EPBackend not initialized");

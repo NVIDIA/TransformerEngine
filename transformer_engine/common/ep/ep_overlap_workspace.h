@@ -19,8 +19,8 @@ constexpr int32_t kFillZero = 0;
 constexpr int32_t kFillMinusOne = -1;
 constexpr int32_t kFillOne = 0x3F800000;
 
-// The words one launch writes before a call: constant fills and, optionally, the expert row ends
-// as the inclusive prefix sums of the padded int32 counts.
+// The words one launch writes before a call: constant fills and, optionally, the final post-drop
+// num total recv tokens of an expert layout and the requant element offsets read from it.
 struct WorkspaceReset {
   static constexpr int kMaxFills = 8;
   struct Fill {
@@ -30,11 +30,15 @@ struct WorkspaceReset {
   };
   Fill fills[kMaxFills];
   int num_fills = 0;
-  const int32_t* counts = nullptr;  // [num_experts] padded counts; null: no row ends
-  int32_t* row_ends = nullptr;      // [num_experts] row ends
+  // Expert layout [num_experts + 1] of int32 or int64: expert 0's start (0), then the row ends.
+  void* layout = nullptr;
+  bool layout_int64 = false;
   int num_experts = 0;
-  // Optional [num_experts + 1] element offsets of the requant grouped tensor: [0, row_ends * cols].
-  // Written alongside the row ends when offsets is non-null.
+  // Optional [num_experts] padded counts of the layout's dtype. The reset writes the final
+  // post-drop num total recv tokens, layout[num_experts] = layout[num_experts - 1] +
+  // counts[num_experts - 1].
+  const void* counts = nullptr;
+  // Optional [num_experts + 1] int64 element offsets of the requant grouped tensor: layout * cols.
   int64_t* offsets = nullptr;
   int64_t offsets_cols = 0;
 
@@ -42,7 +46,7 @@ struct WorkspaceReset {
   void fill(void* words, int count, int32_t value);
 };
 
-// One launch performing every fill and the row-ends scan of reset.
+// One launch performing every fill and the layout writes of reset.
 void reset_workspace(const WorkspaceReset& reset, cudaStream_t stream);
 
 }  // namespace ep

@@ -41,6 +41,7 @@ using ep::kRowsPerTile;
 using ep::kTileN;
 using transformer_engine::check_mxfp8;
 using transformer_engine::check_vector;
+using transformer_engine::DLTensorWrapper;
 using transformer_engine::is_mxfp8;
 using transformer_engine::wrap_columnwise;
 using transformer_engine::wrap_raw;
@@ -137,7 +138,8 @@ bool dispatch_writes_layout(const EpGemmContext& ctx, size_t num_local_experts) 
 // The forward combine_gemm GEMM of [rows, k] inputs and n output columns.
 ep::EpCombineGemmConfig combine_fwd_config(const EpGemmContext& ctx, size_t rows, size_t k,
                                            size_t n, size_t num_experts,
-                                           NVTEScalingMode scaling_mode) {
+                                           NVTEScalingMode scaling_mode,
+                                           bool int64_offsets = false) {
   return ep::EpCombineGemmConfig{rows,
                                  k,
                                  n,
@@ -148,14 +150,14 @@ ep::EpCombineGemmConfig combine_fwd_config(const EpGemmContext& ctx, size_t rows
                                  false,
                                  scaling_mode,
                                  ctx.alignment(),
-                                 ctx.all_clusters};
+                                 ctx.all_clusters,
+                                 int64_offsets};
 }
 
 // Per-call scratch for the GEMM's readiness flags and state, sliced from the caller's workspace.
 // ScratchLayout is the byte layout; nvte_ep_overlap_prepare uses it to size the workspace
 // without a buffer, and claim_scratch uses it to resolve the pointers in GemmScratch.
 struct ScratchLayout {
-  size_t row_ends;  // [num_experts] int32 per-expert row ends, the grouped GEMM layout operand
   size_t alpha;    // [num_experts] float32 per-expert output scale, set to 1 (reused as norm_const)
   size_t ones;     // [rows] float32 of 1, the probability operand when the GEMM is unweighted
   size_t offsets;  // [num_experts + 1] int64 element offsets of the MXFP8 requant grouped tensor
@@ -166,8 +168,7 @@ struct ScratchLayout {
 ScratchLayout scratch_layout(size_t gemm_bytes, size_t num_experts, size_t rows, bool unit_probs,
                              size_t wgrad_bytes) {
   ScratchLayout l;
-  l.row_ends = align_up(gemm_bytes + sizeof(int32_t));
-  l.alpha = l.row_ends + align_up(sizeof(int32_t) * num_experts);
+  l.alpha = align_up(gemm_bytes);
   l.ones = l.alpha + align_up(sizeof(float) * num_experts);
   l.offsets = l.ones + (unit_probs ? align_up(sizeof(float) * rows) : 0);
   l.wgrad = l.offsets + align_up(sizeof(int64_t) * (num_experts + 1));
@@ -175,16 +176,17 @@ ScratchLayout scratch_layout(size_t gemm_bytes, size_t num_experts, size_t rows,
   return l;
 }
 
-// Resolved pointers into the workspace slices, plus the words each launch resets. row_ends usually
-// addresses the layout slice, but dispatch_fwd re-points it to the caller's expert_token_offsets.
+// Resolved pointers into the workspace slices, plus the words each launch resets. layout is the
+// caller's expert_token_offsets, whose row ends the GEMMs read.
 struct GemmScratch {
   uint8_t* base;
   uint8_t* wgrad = nullptr;
-  int32_t* row_ends = nullptr;  // [num_experts]
-  float* alpha = nullptr;       // [num_experts]
-  float* ones = nullptr;        // [rows]
-  int64_t* offsets = nullptr;   // [num_experts + 1] requant grouped-tensor element offsets
-  int32_t* signal = nullptr;    // [signal_capacity] readiness flags
+  void* layout = nullptr;      // [num_experts + 1] int32 or int64
+  bool int64_offsets = false;  // layout dtype
+  float* alpha = nullptr;      // [num_experts]
+  float* ones = nullptr;       // [rows]
+  int64_t* offsets = nullptr;  // [num_experts + 1] requant grouped-tensor element offsets
+  int32_t* signal = nullptr;   // [signal_capacity] readiness flags
   int signal_capacity = 0;
   int num_experts = 0;
   ep::WorkspaceReset reset;
@@ -199,7 +201,6 @@ GemmScratch claim_scratch(uint8_t* base, size_t workspace_bytes, size_t gemm_byt
   if (wgrad_bytes > 0) {
     scratch.wgrad = base + l.wgrad;
   }
-  scratch.row_ends = reinterpret_cast<int32_t*>(base + l.row_ends);
   scratch.alpha = reinterpret_cast<float*>(base + l.alpha);
   scratch.offsets = reinterpret_cast<int64_t*>(base + l.offsets);
   scratch.num_experts = static_cast<int>(num_experts);
@@ -223,7 +224,7 @@ std::pair<uint8_t*, size_t> workspace_span(const NVTETensor workspace) {
 }
 
 // Stage a GemmScratch's reset words once the GEMM's WorkspaceLayout is known: the readiness flags,
-// scheduler state and row ends each launch reinitializes.
+// scheduler state and layout entries each launch reinitializes.
 
 // Words of a GEMM that waits on the dispatch tile flags: its tile counter, flags and scheduler
 // state.
@@ -246,20 +247,24 @@ void set_chunk_words(GemmScratch& scratch, const ep::WorkspaceLayout& layout, si
   scratch.reset.fill(scratch.signal, scratch.signal_capacity, ep::kFillMinusOne);
 }
 
-// Row ends the dispatch writes: unset until it does, together with the reserved word before them.
-void unset_row_ends(GemmScratch& scratch) {
-  scratch.reset.fill(scratch.row_ends - 1, scratch.num_experts + 1, ep::kFillMinusOne);
+// The caller's expert layout the GEMMs read, checked by check_ep_expert_token_offsets.
+void set_layout(GemmScratch& scratch, NVTETensor expert_token_offsets, bool int64_offsets) {
+  scratch.layout = nvte_tensor_data(expert_token_offsets);
+  scratch.int64_offsets = int64_offsets;
+  scratch.reset.layout = scratch.layout;
+  scratch.reset.layout_int64 = int64_offsets;
+  scratch.reset.num_experts = scratch.num_experts;
 }
 
-// Row ends computed by the reset from the padded int32 counts per local expert; write_layout_base
-// also writes the reserved word before them, expert 0's start, as 0.
-void set_row_ends(GemmScratch& scratch, NVTETensor counts, bool write_layout_base = false) {
-  scratch.reset.counts = static_cast<const int32_t*>(nvte_tensor_data(counts));
-  scratch.reset.row_ends = scratch.row_ends;
-  scratch.reset.num_experts = scratch.num_experts;
-  if (write_layout_base) {
-    scratch.reset.fill(scratch.row_ends - 1, 1, ep::kFillZero);
-  }
+// Bytes of one layout entry.
+size_t layout_entry_bytes(const GemmScratch& scratch) {
+  return scratch.int64_offsets ? sizeof(int64_t) : sizeof(int32_t);
+}
+
+// The per-expert row ends operand: the layout past expert 0's start.
+DLTensorWrapper wrap_row_ends(const GemmScratch& scratch) {
+  return wrap_raw(static_cast<uint8_t*>(scratch.layout) + layout_entry_bytes(scratch),
+                  scratch.int64_offsets ? kNVTEInt64 : kNVTEInt32, scratch.num_experts);
 }
 
 // Compiled GEMM and workspace layout of a configuration.
@@ -304,7 +309,7 @@ struct Wgrad {
 std::optional<Wgrad> make_wgrad(const EpGemmContext& ctx, NVTETensor grad, NVTETensor x,
                                 NVTETensor weight_grad, bool accumulate, size_t rows,
                                 size_t num_experts, NVTEScalingMode scaling_mode,
-                                size_t signal_unit_tokens = 0) {
+                                bool int64_offsets, size_t signal_unit_tokens = 0) {
   const bool mxfp8 = transformer_engine::is_mxfp8_scaling(scaling_mode);
   if (weight_grad == nullptr) {
     NVTE_CHECK(x == nullptr, "wgrad_input needs weight_grad");
@@ -352,12 +357,13 @@ std::optional<Wgrad> make_wgrad(const EpGemmContext& ctx, NVTETensor grad, NVTET
              "weight_grad must be bfloat16 or float32");
   const size_t routed_tokens =
       static_cast<size_t>(ctx.group.max_tokens_per_rank) * ctx.layer_cfg.top_k;
-  Wgrad wgrad{grad,
-              x,
-              weight_grad,
-              {rows, m, n, num_experts, 1, out_type == kNVTEFloat32, accumulate, false,
-               signal_unit_tokens, scaling_mode, false, ctx.alignment(), routed_tokens},
-              {}};
+  Wgrad wgrad{
+      grad,
+      x,
+      weight_grad,
+      {rows, m, n, num_experts, 1, out_type == kNVTEFloat32, accumulate, false, signal_unit_tokens,
+       scaling_mode, false, ctx.alignment(), routed_tokens, int64_offsets},
+      {}};
   const auto layout = wgrad.config.workspace_layout();
   NVTE_CHECK(layout.has_value(), "cannot query the weight-gradient workspace layout");
   wgrad.layout = *layout;
@@ -398,7 +404,7 @@ void launch_wgrad(const Wgrad& wgrad, const GemmScratch& scratch, int num_cluste
       layout.total_bytes <= wgrad.layout.total_bytes && layout.counter == wgrad.layout.counter,
       "weight-gradient launches must share one workspace and tile counter");
   auto out = wrap_rowwise(wgrad.weight_grad, false);
-  auto row_ends = wrap_raw(scratch.row_ends, kNVTEInt32, config.num_experts);
+  auto row_ends = wrap_row_ends(scratch);
   auto ws = wrap_raw(scratch.wgrad, kNVTEByte, layout.total_bytes);
   // The tile counter the launches share: the caller zeroed it and the kernel does not reset it, so
   // a base and tail into one workspace split one tile list instead of each draining it.
@@ -425,8 +431,8 @@ void launch_wgrad(const Wgrad& wgrad, const GemmScratch& scratch, int num_cluste
 // The columnwise MXFP8 copy of t's received rows, requantized from its rowwise data and compact
 // scales into GEMM-swizzled columnwise scales per expert slab. The shared grouped MXFP8 requant
 // runs as a programmatic dependent (PDL): it overlaps the producing GEMM on the SMs the reverse
-// dispatch frees. The expert slabs are given by the element offsets reset_workspace scans from the
-// row ends.
+// dispatch frees. The expert slabs are given by the element offsets reset_workspace writes from the
+// expert layout.
 void launch_requant(NVTETensor t, const GemmScratch& scratch, size_t rows, size_t cols,
                     size_t num_experts, cudaStream_t stream) {
   using namespace transformer_engine;
@@ -575,11 +581,13 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
              ctx.group.num_experts / ctx.group.ep_size);
   NVTE_CHECK(nvte_tensor_shape(act_out).data[1] * 2 == n, "weight rows (", n,
              ") must be 2 * the act_out columns: SwiGLU");
-  check_vector(recv_tokens_per_expert, num_experts, kNVTEInt32, "recv_tokens_per_expert");
+  const bool int64_offsets =
+      check_ep_expert_token_offsets(expert_token_offsets, num_experts, recv_tokens_per_expert);
+  const NVTEDType offsets_type = int64_offsets ? kNVTEInt64 : kNVTEInt32;
   check_vector(recv_topk_weights, rows, kNVTEFloat32, "recv_topk_weights");
   NVTE_CHECK(total_recv_tokens == nullptr || (nvte_tensor_numel(total_recv_tokens) == 1 &&
-                                              nvte_tensor_type(total_recv_tokens) == kNVTEInt32),
-             "total_recv_tokens must be an int32 tensor of 1 element");
+                                              nvte_tensor_type(total_recv_tokens) == offsets_type),
+             "total_recv_tokens must be a tensor of 1 element of the expert_token_offsets dtype");
   const NVTEScalingMode scaling_mode = ep_overlap_scaling_mode(tokens);
   const bool mxfp8 = scaling_mode == NVTE_MXFP8_1D_SCALING;
   if (mxfp8) {
@@ -601,9 +609,10 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   // The GEMM runs beside the dispatch, and its tail on the SMs the dispatch frees. Both launches
   // claim tiles from one workspace.
   ep::WorkspaceLayout layout;
-  const ep::EpDispatchGemmConfig config{rows,         hidden,           n,
-                                        num_experts,  ctx.num_clusters, false,
-                                        scaling_mode, ctx.alignment(),  device_layout};
+  ep::EpDispatchGemmConfig config{rows,         hidden,           n,
+                                  num_experts,  ctx.num_clusters, false,
+                                  scaling_mode, ctx.alignment(),  device_layout};
+  config.int64_offsets = int64_offsets;
   std::vector<tvm::ffi::Function> gemms{get_gemm(config, &layout)};
   const int tail_clusters = ctx.all_clusters - ctx.num_clusters;
   if (tail_clusters > 0) {
@@ -612,11 +621,11 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   GemmScratch scratch =
       claim_scratch(ws_base, ws_bytes, layout.total_bytes, num_experts, rows, false, 0);
   set_signal_words(scratch, layout, rows / ctx.signal_unit_tokens());
-  // The GEMM reads the expert row ends from the caller's [num_experts + 1] int32
-  // expert_token_offsets (expert 0's start, then the per-expert ends); the dispatch writes them in
-  // capacity mode.
-  check_ep_expert_token_offsets(expert_token_offsets, num_experts);
-  scratch.row_ends = static_cast<int32_t*>(nvte_tensor_data(expert_token_offsets)) + 1;
+  // NCCL EP writes the expert starts, layout[0, num_experts), and the padded counts.
+  set_layout(scratch, expert_token_offsets, int64_offsets);
+  const size_t entry_bytes = layout_entry_bytes(scratch);
+  TensorWrapper offsets(scratch.layout, std::vector<size_t>{num_experts},
+                        static_cast<DType>(offsets_type));
 
   // The dispatch publishes one flag per slot of rows; the GEMM behind it consumes ready tiles.
   TensorWrapper signal(scratch.signal,
@@ -625,14 +634,14 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   const ep::EpSignal dispatch_signal{signal.data(), ctx.signal_unit_tokens()};
   NVTECommWindow no_window{};
   if (device_layout) {
-    // Flags, scheduler state and unset layout words, before the dispatch that sets them. The fused
-    // dispatch writes the GEMM's expert layout and the padded counts in one scan.
-    unset_row_ends(scratch);
+    // Flags, scheduler state and unset layout entries, before the dispatch that sets them. The
+    // fused dispatch writes the starts and the padded counts in one scan, and the num total recv
+    // tokens after them, final as it does not run with drops.
+    scratch.reset.fill(scratch.layout, static_cast<int>((num_experts + 1) * entry_bytes / 4),
+                       ep::kFillMinusOne);  // in int32 words
     ep::reset_workspace(scratch.reset, stream);
-    // Expert offsets, then the row total: the expert row ends sit one word in.
-    int32_t* const expert_layout = scratch.row_ends - 1;
-    TensorWrapper offsets(expert_layout, std::vector<size_t>{num_experts}, DType::kInt32);
-    TensorWrapper total(expert_layout + num_experts, std::vector<size_t>{1}, DType::kInt32);
+    TensorWrapper total(static_cast<uint8_t*>(scratch.layout) + num_experts * entry_bytes,
+                        std::vector<size_t>{1}, static_cast<DType>(offsets_type));
     ctx.backend.prepare_and_dispatch(handle_mem, topk_idx, tokens, tokens_win, topk_weights,
                                      no_window, recv_tokens, no_window, recv_topk_weights,
                                      no_window, recv_tokens_per_expert, total.data(),
@@ -641,12 +650,11 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
     // Capacity mode runs the routing prepare; eager mode ran nvte_ep_prepare already.
     if (!ctx.eager) {
       ctx.backend.prepare(handle_mem, topk_idx, recv_tokens_per_expert, total_recv_tokens,
-                          ctx.layer_cfg, stream);
+                          offsets.data(), ctx.layer_cfg, stream);
     }
-    // Flags, scheduler state and expert row ends, before the dispatch that sets the flags. The
-    // reset also writes the caller offsets' leading 0 (expert 0's start), which the dispatch
-    // layout scan does not touch here.
-    set_row_ends(scratch, recv_tokens_per_expert, /*write_layout_base=*/true);
+    // Flags, scheduler state and the final post-drop num total recv tokens, from NCCL EP's
+    // post-drop starts and counts, before the dispatch that sets the flags.
+    scratch.reset.counts = nvte_tensor_data(recv_tokens_per_expert);
     ep::reset_workspace(scratch.reset, stream);
     ctx.backend.dispatch(handle_mem, topk_idx, tokens, tokens_win, topk_weights, no_window,
                          recv_tokens, no_window, recv_topk_weights, no_window, &dispatch_signal,
@@ -659,7 +667,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   auto b = wrap_rowwise(weight, false);
   auto c = wrap_rowwise(gemm_out, true);
   auto d = wrap_rowwise(act_out, true);
-  auto row_ends = wrap_raw(scratch.row_ends, kNVTEInt32, num_experts);
+  auto row_ends = wrap_row_ends(scratch);
   auto alpha = wrap_raw(scratch.alpha, kNVTEFloat32, num_experts);
   auto ws = wrap_raw(scratch.base, kNVTEByte, layout.total_bytes);
   if (mxfp8) {
@@ -680,9 +688,10 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   // The layout the dispatch wrote ends in the recv total; no row drops in this mode. It follows
   // the GEMM launches so that it does not sit between the dispatch and its programmatic dependent.
   if (device_layout && total_recv_tokens != nullptr) {
-    NVTE_CHECK_CUDA(cudaMemcpyAsync(nvte_tensor_data(total_recv_tokens),
-                                    scratch.row_ends + (num_experts - 1), sizeof(int32_t),
-                                    cudaMemcpyDefault, stream));
+    NVTE_CHECK_CUDA(
+        cudaMemcpyAsync(nvte_tensor_data(total_recv_tokens),
+                        static_cast<uint8_t*>(scratch.layout) + num_experts * entry_bytes,
+                        entry_bytes, cudaMemcpyDefault, stream));
   }
 }
 
@@ -714,7 +723,7 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
         nvte_tensor_type(gemm_in) == kNVTEBFloat16 && nvte_tensor_type(weight) == kNVTEBFloat16,
         "gemm_in and weight must be bfloat16 or MXFP8");
   }
-  check_ep_expert_token_offsets(expert_token_offsets, num_experts);
+  const bool int64_offsets = check_ep_expert_token_offsets(expert_token_offsets, num_experts);
   const bool weighted = recv_topk_weights != nullptr;
   NVTE_CHECK(!weighted || (nvte_tensor_type(recv_topk_weights) == kNVTEFloat32 &&
                            nvte_tensor_numel(recv_topk_weights) == rows),
@@ -724,7 +733,7 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
   // first chunk and leave their SMs to the combine.
   ep::WorkspaceLayout layout;
   const ep::EpCombineGemmConfig config =
-      combine_fwd_config(ctx, rows, k, n, num_experts, scaling_mode);
+      combine_fwd_config(ctx, rows, k, n, num_experts, scaling_mode, int64_offsets);
   const size_t n_chunk = config.n_chunk;
   const tvm::ffi::Function gemm = get_gemm(config, &layout);
   // Own workspace for the signal, scheduler and alpha words; the expert layout is the caller's
@@ -732,14 +741,14 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
   GemmScratch scratch =
       claim_scratch(ws_base, ws_bytes, layout.total_bytes, num_experts, rows, !weighted, 0);
   set_chunk_words(scratch, layout, DIVUP(n, n_chunk), layout.signal);
+  set_layout(scratch, expert_token_offsets, int64_offsets);
   ep::reset_workspace(scratch.reset, stream);
 
   // The GEMM fills the flags; the combine is its programmatic dependent.
   auto a = wrap_rowwise(gemm_in, true);
   auto b = wrap_rowwise(weight, false);
   auto d = wrap_rowwise(expert_out, true);
-  auto row_ends = wrap_raw(static_cast<int32_t*>(nvte_tensor_data(expert_token_offsets)) + 1,
-                           kNVTEInt32, num_experts);
+  auto row_ends = wrap_row_ends(scratch);
   auto alpha = wrap_raw(scratch.alpha, kNVTEFloat32, num_experts);
   auto prob = weighted ? wrap_rowwise(recv_topk_weights, false)
                        : wrap_raw(scratch.ones, kNVTEFloat32, rows);
@@ -763,7 +772,7 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
 void nvte_ep_combine_gemm_bwd(
     NVTETensor handle_mem, const NVTETensor grad_result, NVTECommWindow grad_result_win,
     const NVTETensor gemm_out, const NVTETensor recv_topk_weights,
-    const NVTETensor recv_tokens_per_expert, const NVTETensor weight, const NVTETensor wgrad_input,
+    const NVTETensor expert_token_offsets, const NVTETensor weight, const NVTETensor wgrad_input,
     NVTETensor grad_expert_out, NVTETensor grad_gemm_out, NVTETensor grad_recv_topk_weights,
     NVTETensor act_out, NVTETensor weight_grad, int accumulate_weight_grad, NVTETensor workspace,
     NVTE_Activation_Type activation, const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream) {
@@ -805,7 +814,7 @@ void nvte_ep_combine_gemm_bwd(
         "grad_result and weight must be bfloat16 or MXFP8");
     NVTE_CHECK(act_out == nullptr, "act_out is written for MXFP8 only");
   }
-  check_vector(recv_tokens_per_expert, num_experts, kNVTEInt32, "recv_tokens_per_expert");
+  const bool int64_offsets = check_ep_expert_token_offsets(expert_token_offsets, num_experts);
   check_vector(recv_topk_weights, rows, kNVTEFloat32, "recv_topk_weights");
   check_vector(grad_recv_topk_weights, rows, kNVTEFloat32, "grad_recv_topk_weights");
 
@@ -818,7 +827,7 @@ void nvte_ep_combine_gemm_bwd(
   const size_t wgrad_signal_tokens = mxfp8 ? 0 : ctx.signal_unit_tokens();
   const std::optional<Wgrad> wgrad =
       make_wgrad(ctx, grad_expert_out, wgrad_input, weight_grad, accumulate_weight_grad, rows,
-                 num_experts, scaling_mode, wgrad_signal_tokens);
+                 num_experts, scaling_mode, int64_offsets, wgrad_signal_tokens);
 
   ep::WorkspaceLayout layout;
   ep::EpDispatchGemmConfig config{
@@ -827,6 +836,7 @@ void nvte_ep_combine_gemm_bwd(
   config.d_col =
       mxfp8 && nvte_get_tensor_param(grad_gemm_out, kNVTEColumnwiseData).data_ptr != nullptr;
   config.h = act_out != nullptr;
+  config.int64_offsets = int64_offsets;
   const tvm::ffi::Function gemm = get_gemm(config, &layout);
   GemmScratch scratch = claim_scratch(ws_base, ws_bytes, layout.total_bytes, num_experts, rows,
                                       false, wgrad ? wgrad->layout.total_bytes : 0);
@@ -837,7 +847,7 @@ void nvte_ep_combine_gemm_bwd(
   // The GEMM adds each row's routing-weight gradient into grad_recv_topk_weights.
   scratch.reset.fill(nvte_tensor_data(grad_recv_topk_weights), static_cast<int>(rows),
                      ep::kFillZero);
-  set_row_ends(scratch, recv_tokens_per_expert);
+  set_layout(scratch, expert_token_offsets, int64_offsets);
   if (requant) {
     scratch.reset.offsets = scratch.offsets;
     scratch.reset.offsets_cols = static_cast<int64_t>(hidden);
@@ -861,7 +871,7 @@ void nvte_ep_combine_gemm_bwd(
   auto c = wrap_rowwise(gemm_out, true);
   auto d = wrap_rowwise(grad_gemm_out, true);
   auto dprob = wrap_rowwise(grad_recv_topk_weights, false);
-  auto row_ends = wrap_raw(scratch.row_ends, kNVTEInt32, num_experts);
+  auto row_ends = wrap_row_ends(scratch);
   auto alpha = wrap_raw(scratch.alpha, kNVTEFloat32, num_experts);
   auto prob = wrap_rowwise(recv_topk_weights, false);
   auto ws = wrap_raw(scratch.base, kNVTEByte, layout.total_bytes);
@@ -920,7 +930,7 @@ void nvte_ep_combine_gemm_bwd(
 
 void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm_out,
                                const NVTETensor grad_recv_topk_weights,
-                               const NVTETensor recv_tokens_per_expert, const NVTETensor weight,
+                               const NVTETensor expert_token_offsets, const NVTETensor weight,
                                const NVTETensor wgrad_input, NVTETensor grad_recv_tokens,
                                NVTETensor grad_tokens, NVTETensor grad_topk_weights,
                                NVTETensor weight_grad, int accumulate_weight_grad,
@@ -939,7 +949,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   check_rows(ctx, rows, "grad_gemm_out");
   NVTE_CHECK(nvte_tensor_shape(weight).data[1] == k && nvte_tensor_shape(weight).data[2] == hidden,
              "weight must be [experts, 2 * ffn, hidden]");
-  check_vector(recv_tokens_per_expert, num_experts, kNVTEInt32, "recv_tokens_per_expert");
+  const bool int64_offsets = check_ep_expert_token_offsets(expert_token_offsets, num_experts);
   check_vector(grad_recv_topk_weights, rows, kNVTEFloat32, "grad_recv_topk_weights");
   const NVTEScalingMode scaling_mode = ep_overlap_scaling_mode(grad_gemm_out);
   const bool mxfp8 = scaling_mode == NVTE_MXFP8_1D_SCALING;
@@ -956,7 +966,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   }
   const std::optional<Wgrad> wgrad =
       make_wgrad(ctx, grad_gemm_out, wgrad_input, weight_grad, accumulate_weight_grad, rows,
-                 num_experts, scaling_mode);
+                 num_experts, scaling_mode, int64_offsets);
   // MXFP8: the call writes the columnwise wgrad_input from its rowwise data when that is set.
   const bool requant =
       wgrad && mxfp8 && nvte_get_tensor_param(wgrad_input, kNVTERowwiseData).data_ptr != nullptr;
@@ -970,9 +980,10 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   // With the weight gradient the GEMM runs alone on every SM, and the weight gradient beside the
   // dispatch backward.
   ep::WorkspaceLayout layout;
-  const ep::EpCombineGemmConfig config{
+  ep::EpCombineGemmConfig config{
       rows,    k,      hidden, num_experts,  wgrad ? ctx.all_clusters : ctx.num_clusters,
       n_chunk, !plain, true,   scaling_mode, ctx.alignment()};
+  config.int64_offsets = int64_offsets;
   const tvm::ffi::Function gemm = get_gemm(config, &layout);
   GemmScratch scratch = claim_scratch(ws_base, ws_bytes, layout.total_bytes, num_experts, rows,
                                       true, wgrad ? wgrad->layout.total_bytes : 0);
@@ -981,7 +992,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   if (wgrad) {
     scratch.reset.fill(scratch.wgrad + wgrad->layout.counter, 1, ep::kFillZero);
   }
-  set_row_ends(scratch, recv_tokens_per_expert);
+  set_layout(scratch, expert_token_offsets, int64_offsets);
   if (requant) {
     scratch.reset.offsets = scratch.offsets;
     scratch.reset.offsets_cols = static_cast<int64_t>(hidden);
@@ -998,7 +1009,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   // The GEMM fills the flags; the dispatch backward is its programmatic dependent.
   auto a = wrap_rowwise(grad_gemm_out, true);
   auto d = wrap_rowwise(grad_recv_tokens, true);
-  auto row_ends = wrap_raw(scratch.row_ends, kNVTEInt32, num_experts);
+  auto row_ends = wrap_row_ends(scratch);
   auto alpha = wrap_raw(scratch.alpha, kNVTEFloat32, num_experts);
   auto prob = wrap_raw(scratch.ones, kNVTEFloat32, rows);
   auto ws = wrap_raw(scratch.base, kNVTEByte, layout.total_bytes);

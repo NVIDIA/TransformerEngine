@@ -1971,10 +1971,6 @@ class TestMoeEpSequential(_EpTestCase):
             # Each run publishes its own counts: a stale value would show.
             buffer.tokens_per_expert.fill_(-1)
             buffer.total_recv_tokens.fill_(-1)
-            if fused:
-                # The fused op uses its own counts and recv total, not the reference's.
-                buffer.tokens_per_expert_i32.fill_(-1)
-                buffer.total_recv_tokens_i32.fill_(-1)
             # Paged stashing pages the tensors that carry a token count.
             stashable = []
             num_tokens = []
@@ -2042,7 +2038,7 @@ class TestMoeEpSequential(_EpTestCase):
         stashed = 4 - (fc1_inputs if 1 in frozen else 0) - (fc2_inputs if 3 in frozen else 0)
         self.assertEqual(len(out[5]), stashed, "the fused op saves the stashable tensors")
         # Their token count is the number of received rows kept.
-        kept = int(buffer.tokens_per_expert_i32.sum())
+        kept = int(buffer.tokens_per_expert.sum())
         self.assertEqual(out[6], [kept] * stashed, "stashed token counts")
         # The fused op publishes the buffer counters as the unfused ops do: the kept tokens per
         # expert and the recv total before any drop, which exceeds the kept total on overflow.
@@ -2345,6 +2341,49 @@ class TestMoeEpSequential(_EpTestCase):
             self.assertEqual(int(per_expert[int(has_tokens) :].count_nonzero()), 0)
             if has_tokens:
                 self.assertGreater(int(per_expert[0].count_nonzero()), 0)
+
+    @_eager_test_include
+    @_overflow_test_include
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_int32_counts(self):
+        """With int32 per-expert counts and recv total the fused op matches its int64 run, and
+        the overlapped dispatch refuses counts and expert offsets of different dtypes."""
+        from transformer_engine.pytorch.ops.fused import moe_overlap
+
+        self._require_moe_overlap()
+        config = self._overlap_config()
+        buffer = self._make_buffer_from_config(config)
+        ops = self._moe_ops(config, buffer)
+        tokens, topk_idx, w, grad = self._moe_calls(1)[0]
+        results = []
+        for dtype in (torch.int64, torch.int32):
+            total = buffer.total_recv_tokens
+            buffer.tokens_per_expert = buffer.tokens_per_expert.to(dtype)
+            buffer.total_recv_tokens = torch.empty(
+                1, dtype=dtype, device=total.device, pin_memory=total.is_pinned()
+            )
+            for p in ops[1].parameters():
+                p.grad = None
+            for p in ops[3].parameters():
+                p.grad = None
+            model = te_ops.Sequential(*ops)
+            out = self._moe_call(model, tokens, topk_idx, w, grad)
+            torch.cuda.synchronize()
+            self.assertTrue(self._moe_overlap_selected(model))
+            results.append((out, self._param_grads(model)))
+        self._assert_moe_close(results[1], results[0])
+
+        dispatch_gemm_fwd = moe_overlap.tex.ep_dispatch_gemm_fwd
+
+        def int64_offsets(*args, **kwargs):
+            offsets = args[8]
+            mixed = torch.zeros(offsets.numel() + 1, dtype=torch.int64, device=offsets.device)
+            return dispatch_gemm_fwd(*args[:8], mixed[1:], *args[9:], **kwargs)
+
+        with mock.patch.object(moe_overlap.tex, "ep_dispatch_gemm_fwd", side_effect=int64_offsets):
+            with self.assertRaisesRegex(RuntimeError, "must share a dtype"):
+                self._moe_call(te_ops.Sequential(*ops), tokens, topk_idx, w, None)
 
     @_mxfp8_align_test
     @_overlap_test

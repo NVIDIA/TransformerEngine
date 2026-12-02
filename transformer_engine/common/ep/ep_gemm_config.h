@@ -171,13 +171,14 @@ struct EpDispatchGemmConfig {
   bool backward;  // the second GEMM's data gradient and SwiGLU backward instead of the first GEMM
   NVTEScalingMode scaling_mode;  // operand scaling: delayed for BF16, MXFP8 1D for MXFP8
   size_t token_alignment;        // rows per expert slab are a multiple of it
-  // Forward: the dispatch writes the expert offsets and the row total, the word before the row
+  // Forward: the dispatch writes the expert offsets and the row total, the entry before the row
   // ends and the row ends, after the caller set them to -1.
   bool device_layout = false;
   // MXFP8 backward: writes the columnwise d and h, the weight gradient operands of the first and
   // second GEMM.
   bool d_col = true;
   bool h = true;
+  bool int64_offsets = false;  // the row ends are int64 instead of int32
 
   bool is_mxfp8() const { return scaling_mode == NVTE_MXFP8_1D_SCALING; }
 
@@ -186,7 +187,8 @@ struct EpDispatchGemmConfig {
     return std::make_tuple(static_cast<int64_t>(rows), static_cast<int64_t>(k),
                            static_cast<int64_t>(n), static_cast<int64_t>(num_experts), num_clusters,
                            backward, static_cast<int64_t>(scaling_mode),
-                           static_cast<int64_t>(token_alignment), device_layout, d_col, h);
+                           static_cast<int64_t>(token_alignment), device_layout, d_col, h,
+                           int64_offsets);
   }
 
   std::string to_key() const { return config_key("ep_dispatch_gemm", args()); }
@@ -217,6 +219,7 @@ struct EpCombineGemmConfig {
   size_t token_alignment;        // rows per expert slab are a multiple of it
   // Clusters launched, 0: num_clusters. Those past num_clusters stop after the first chunk.
   int grid_clusters = 0;
+  bool int64_offsets = false;  // the row ends are int64 instead of int32
 
   bool is_mxfp8() const { return scaling_mode == NVTE_MXFP8_1D_SCALING; }
 
@@ -226,7 +229,7 @@ struct EpCombineGemmConfig {
                            static_cast<int64_t>(n), static_cast<int64_t>(num_experts), num_clusters,
                            static_cast<int64_t>(n_chunk), dependents_at_entry, backward,
                            static_cast<int64_t>(scaling_mode),
-                           static_cast<int64_t>(token_alignment), grid_clusters);
+                           static_cast<int64_t>(token_alignment), grid_clusters, int64_offsets);
   }
 
   std::string to_key() const { return config_key("ep_combine_gemm", args()); }
@@ -262,8 +265,9 @@ struct EpWgradConfig {
   // descriptors_only writes into the workspace first.
   NVTEScalingMode scaling_mode;
   bool descriptors_only;
-  size_t token_alignment;  // rows per expert slab are a multiple of it
-  size_t routed_tokens;    // rows a rank receives at capacity under uniform routing, unpadded
+  size_t token_alignment;      // rows per expert slab are a multiple of it
+  size_t routed_tokens;        // rows a rank receives at capacity under uniform routing, unpadded
+  bool int64_offsets = false;  // the row ends are int64 instead of int32
 
   bool is_mxfp8() const { return scaling_mode == NVTE_MXFP8_1D_SCALING; }
 
@@ -274,7 +278,7 @@ struct EpWgradConfig {
         static_cast<int64_t>(num_experts), num_clusters, fp32_out, accumulate,
         wait_primary_at_start, static_cast<int64_t>(signal_unit_tokens),
         static_cast<int64_t>(scaling_mode), descriptors_only, static_cast<int64_t>(token_alignment),
-        static_cast<int64_t>(routed_tokens));
+        static_cast<int64_t>(routed_tokens), int64_offsets);
   }
 
   std::string to_key() const { return config_key("ep_wgrad", args()); }
