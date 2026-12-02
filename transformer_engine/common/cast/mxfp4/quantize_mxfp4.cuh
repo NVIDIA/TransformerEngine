@@ -179,7 +179,9 @@ inline void quantize(const Tensor &input, const Tensor *noop, Tensor *output, cu
                     reinterpret_cast<e8m0_t *>(output->scale_inv.dptr), noop_ptr, rows, cols,
                     scales_stride);
             NVTE_CHECK_CUDA(cudaGetLastError());
-          } if (use_colwise) {
+          }
+
+          if (use_colwise) {
             const size_t num_threads = (rows / kBlockSize) * (cols / 2);
             const size_t scales_stride = output->columnwise_scale_inv.shape.back();
             quantize_mxfp4_columnwise_kernel<IType, WITH_GEMM_SWIZZLED_SCALES>
