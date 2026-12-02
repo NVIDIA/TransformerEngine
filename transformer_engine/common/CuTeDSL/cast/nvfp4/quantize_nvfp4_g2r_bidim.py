@@ -10,22 +10,16 @@ from typing import Optional
 
 import cutlass
 from cutlass import cute
-from cutlass import Boolean, Float32, Int32, Int64, Uint32, Uint64
+from cutlass import BFloat16, Boolean, Float32, Int32, Int64, Uint8, Uint32, Uint64
 from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 
 from transformer_engine.common.CuTeDSL.utils import (
     abs_max_tree_bf16x2,
     create_l2_policy,
-    ld_global_v2,
     max_num_bits_per_copy_ld_global,
     pack_f32x2,
     pack_u32x2,
     rcp_rn_f32,
-    row_offset,
-    st_global_u16,
-    st_global_u32,
-    st_global_u8,
-    st_global_v2,
 )
 from transformer_engine.common.CuTeDSL.utils_fp8 import (
     cvt_f32_to_fp8e4m3_code,
@@ -56,66 +50,89 @@ from .quantize_nvfp4_common import (
 )
 
 
-@cute.jit
-def _gmem_at(dtype, addr: Int64, size: cutlass.Constexpr, align: cutlass.Constexpr) -> cute.Tensor:
-    """size elements of dtype at an align-byte aligned global address."""
-    return cute.make_tensor(
-        cute.make_ptr(dtype, addr, cute.AddressSpace.gmem, assumed_align=align),
-        cute.make_layout(size),
-    )
+def _row_major(shape) -> cute.Layout:
+    """A row-major layout of a (rows, columns) shape."""
+    return cute.make_ordered_layout(shape, order=(1, 0))
 
 
-@cute.jit
-def _load_block(atom: cute.CopyAtom, addr: Int64, cache_policy: Int64):
-    """The eight words of one input block at a 32-byte aligned global address."""
-    words = cute.make_rmem_tensor(8, Uint32)
-    cute.copy(atom, _gmem_at(Uint32, addr, 8, 32), words, cache_policy=cache_policy)
-    return [words[i] for i in range(8)]
+def _thread_tiles(tensor: cute.Tensor, tiler, tv_layout: cute.Layout, tidx, tile_col):
+    """This thread's values in every tile of column tile_col of tensor, as (value, tile row)."""
+    tiles = cute.composition(cute.zipped_divide(tensor, tiler), (tv_layout, None))
+    return tiles[(tidx, None), (None, tile_col)]
 
 
-@cute.jit
-def _prefetch_l2(addr: Int64):
-    """Bring the cache line at a global address into L2."""
-    cute.arch.prefetch(_gmem_at(Uint32, addr, 1, 4).iterator.llvm_ptr, cache_level="L2")
+def _thread_values(tensor: cute.Tensor, tiler, tv_layout: cute.Layout, tidx) -> cute.Tensor:
+    """This thread's values in the first tile of tensor."""
+    return cute.composition(cute.local_tile(tensor, tiler, (0, 0)), tv_layout)[tidx, None]
+
+
+def _fragment(tensor: cute.Tensor, coord, value_layout: cute.Layout) -> cute.Tensor:
+    """A thread's values of tensor, from the coordinate of its first value; value_layout is
+    where its values lie relative to the first, the .layout of _thread_values."""
+    return cute.make_tensor(cute.domain_offset(coord, tensor).iterator, value_layout)
+
+
+def _clamp(coord, shape, extent):
+    """coord, moved back so that an extent-sized box from it lies inside shape."""
+    (row, col), (M, K), (rows, cols) = coord, shape, extent
+    return (cutlass.min(row, M - rows), cute.assume(cutlass.min(col, K - cols), divby=cols))
+
+
+def _aligned_rows(tensor: cute.Tensor, align: int) -> cute.Tensor:
+    """A row-major 2D tensor whose rows are known to start align-byte aligned."""
+    row_stride = cute.assume(tensor.layout.stride[0], divby=align * 8 // tensor.element_type.width)
+    return cute.make_tensor(tensor.iterator, cute.make_layout(tensor.shape, stride=(row_stride, 1)))
 
 
 class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
     """Rowwise + columnwise NVFP4 quantization from registers.
 
-    A CTA owns _TILE_K columns and walks up to _MAX_SLABS slabs of _SLAB_M rows, keeping the
-    whole transposed FP4 result for its columns in shared memory:
-      A. rowwise: one block per thread per quarter slab, from a GROUP-CTA wide strip (adjacent
-         CTAs pool their rowwise work so a warp writes 256 contiguous payload bytes and whole
-         32-byte scale sectors);
-      B. columnwise: four adjacent columns per thread over one 16-row block, re-reading the rows
-         phase A just brought into L2, into the transposed staging buffer;
-      C. drain: four lanes per column, each writing one 32-byte sector of its transposed run.
-    The slab count is chosen per launch by a cost model of streaming work against the per-CTA
-    drain.
+    A CTA owns _TILE_K columns and NUM_TILES tiles of _TILE_M rows, and keeps the whole
+    transposed FP4 result for its columns in shared memory. Each pass maps threads to data with
+    the TV layout of its thread and value layouts:
+      rowwise: four contiguous rows of one 16-element block per thread;
+      colwise: four adjacent columns of one 16-row block per thread, re-reading from L2 the rows
+        the rowwise pass just loaded, into the transposed staging buffer;
+      drain: four lanes per four columns, lane l writing tile l of each column's transposed run.
     """
 
     _THREADS = 128
+    _TILE_M = 64
     _TILE_K = 128
-    _SLAB_M = 64
-    _MAX_SLABS = 4
-    _GROUP_CTAS = 4
-    # Cost model for the slab count: waves * (_SLAB_WORK * slabs + _DRAIN_WORK), in memory
+    _MAX_TILES = 4
+    # Core knobs: each pass's thread layout (how threads tile the pass's tile) and value layout
+    # (the values one thread holds), both row-major (rows, columns) shapes. make_layout_tv derives
+    # the tiler and the TV layout from them.
+    # Rowwise, when K % 512 == 0: a (16, 512) tile. The four CTAs of a 512-column strip each take
+    # a 16-row band of the strip's _TILE_M rows, so a warp writes 256 contiguous payload bytes and
+    # whole 32-byte scale sectors. Otherwise each CTA takes its own (64, 128) tile.
+    _ROWWISE_STRIP_THR = (4, 32)
+    _ROWWISE_THR = (16, 8)
+    _ROWWISE_VAL = (4, 16)
+    # Colwise: a (64, 128) tile.
+    _COLWISE_THR = (4, 32)
+    _COLWISE_VAL = (16, 4)
+    # Drain, over the transposed output in 16-element blocks: a (128 columns, 16 blocks) tile.
+    _DRAIN_THR = (32, 4)
+    _DRAIN_VAL = (4, 4)
+    # Cost model for the tile count: waves * (_TILE_WORK * tiles + _DRAIN_WORK), in memory
     # instructions per thread.
-    _SLAB_WORK = 36
+    _TILE_WORK = 36
     _DRAIN_WORK = 51
     # Minimum resident CTAs per SM (launch bounds): the occupancy each reaches anyway.
     _MIN_CTAS_PER_SM_RNE = 7
     _MIN_CTAS_PER_SM_SR = 5
     _MAX_GRID_Y = 65535
 
-    _BLOCKS_PER_SLAB = _SLAB_M // NVFP4_BLOCK_SCALING_SIZE
-    # Transposed staging buffer: one row of _STAGING_WORDS words per column. A row stride of
-    # 2 (mod 32) words puts the sixteen lanes of an 8-byte shared access on sixteen disjoint bank
-    # pairs for both the staging store and the drain's gather, and an even stride keeps every
-    # slot 8-byte aligned.
+    _BLOCKS_PER_TILE = _TILE_M // NVFP4_BLOCK_SCALING_SIZE
+    # Transposed staging buffer, indexed (column, block): column c sits in slot
+    # (c % 4) * 32 + c // 4, slots _STAGING_WORDS words apart. A slot stride of 2 (mod 32) words
+    # puts the sixteen lanes of an 8-byte shared access on sixteen disjoint bank pairs for both
+    # the colwise store and the drain's gather, and an even stride keeps every slot 8-byte
+    # aligned. The scale bytes use the same slots, _STAGING_SCALE_BYTES apart.
     _STAGING_WORDS = 34
-    _STAGING_SCALE_BYTES = _BLOCKS_PER_SLAB * _MAX_SLABS + 4
-    assert _STAGING_WORDS >= 2 * _BLOCKS_PER_SLAB * _MAX_SLABS
+    _STAGING_SCALE_BYTES = _BLOCKS_PER_TILE * _MAX_TILES + 4
+    assert _STAGING_WORDS >= 2 * _BLOCKS_PER_TILE * _MAX_TILES
     assert _STAGING_WORDS % 32 == 2
     assert _STAGING_SCALE_BYTES % 4 == 0
 
@@ -138,13 +155,12 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         mO_col: Optional[cute.Tensor],
         mS_col: Optional[cute.Tensor],
     ) -> Boolean:
-        M, K = mX.shape
-        # Row strides in elements stay 32-bit (16 rows of K per pass), and the 32-byte loads,
-        # 8-byte rowwise stores, 32-byte transposed stores and 4-byte transposed scale stores are
-        # aligned (rows and columns are multiples of 32, so only the bases matter).
+        M = mX.shape[0]
+        # Rows fit grid.y at one tile per CTA, and the 32-byte loads, 8-byte rowwise stores,
+        # 32-byte transposed stores and 4-byte transposed scale stores are aligned (rows and
+        # columns are multiples of 32, so only the bases matter).
         return (
-            K <= (2**31 - 1) // 16
-            and cute.ceil_div(M, NVFP4QuantizeBidimensionalG2RKernel._SLAB_M)
+            cute.ceil_div(M, NVFP4QuantizeBidimensionalG2RKernel._TILE_M)
             <= NVFP4QuantizeBidimensionalG2RKernel._MAX_GRID_Y
             and mX.iterator.toint() % 32 == 0
             and mO_row.iterator.toint() % 8 == 0
@@ -174,41 +190,53 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
                 "[CuTeDSL] NVFP4QuantizeBidimensionalG2RKernel.__call__() with config:"
                 f" {self.cfg}\n"
             )
+        # eligible_to_dispatch checked these alignments.
+        mX = cute.make_tensor(mX.iterator.align(32), mX.layout)
+        mO_col = cute.make_tensor(mO_col.iterator.align(32), mO_col.layout)
         M, K = mX.shape
         args = (mX, mO_row, mS_row, mO_col, mS_col, mAmaxRow, mAmaxCol, mNoop, mRngState)
-        # The strip remap needs every column of a GROUP-CTA strip to exist.
-        if K % (self._GROUP_CTAS * self._TILE_K) == 0:
-            self._launch(args, M, K, stream, self._GROUP_CTAS)
+        # A strip tile needs every column of its CTAs to exist.
+        strip_tiler, _ = cute.make_layout_tv(
+            _row_major(self._ROWWISE_STRIP_THR), _row_major(self._ROWWISE_VAL)
+        )
+        if K % strip_tiler[1] == 0:
+            self._launch(args, M, K, stream, self._ROWWISE_STRIP_THR)
         else:
-            self._launch(args, M, K, stream, 1)
+            self._launch(args, M, K, stream, self._ROWWISE_THR)
+
+    @staticmethod
+    @cute.jit
+    def _num_tiles(M: Int32, K: Int32, resident: Int64) -> Int32:
+        """Tiles per CTA. Taller CTAs make each transposed run longer (the drain costs one
+        request per column whatever the run length) but shrink the grid, and a grid that no
+        longer covers the device several times wastes its tail. Picks the count by
+        waves * (tile streaming work + per-CTA drain), scaled up when the grid cannot fill the
+        resident CTA slots."""
+        cls = NVFP4QuantizeBidimensionalG2RKernel
+        grid_x = cute.ceil_div(K, cls._TILE_K)
+        num_tiles = Int32(1)
+        best = Int64(-1)
+        for n in cutlass.range_constexpr(cls._MAX_TILES.bit_length()):
+            tiles = 1 << n
+            grid = Int64(grid_x) * cute.ceil_div(Int64(M), tiles * cls._TILE_M)
+            waves = (grid + resident - 1) // resident
+            filled = cutlass.min(grid, resident)
+            cost = waves * (cls._TILE_WORK * tiles + cls._DRAIN_WORK) * resident // filled
+            if best < 0 or cost < best:
+                best = cost
+                num_tiles = Int32(tiles)
+        return num_tiles
 
     @cute.jit
-    def _launch(self, args, M: Int32, K: Int32, stream: CUstream, GROUP: cutlass.Constexpr):
+    def _launch(self, args, M: Int32, K: Int32, stream: CUstream, ROWWISE_THR: cutlass.Constexpr):
         min_ctas = (
             self._MIN_CTAS_PER_SM_SR
             if self.cfg.USE_STOCHASTIC_ROUNDING
             else self._MIN_CTAS_PER_SM_RNE
         )
-        resident = Int64(min_ctas * device_sm_count())
-        grid_x = cute.ceil_div(K, self._TILE_K)
-        # Taller CTAs make each transposed run longer (the drain costs one request per column
-        # whatever the run length) but shrink the grid, and a grid that no longer covers the
-        # device several times wastes its tail. Pick the slab count by
-        # waves * (slab streaming work + per-CTA drain).
-        num_slabs = Int32(1)
-        best = Int64(-1)
-        for n in cutlass.range_constexpr(3):
-            slabs = 1 << n
-            if cutlass.const_expr(slabs <= self._MAX_SLABS):
-                grid = Int64(grid_x) * cute.ceil_div(Int64(M), slabs * self._SLAB_M)
-                waves = (grid + resident - 1) // resident
-                filled = cutlass.min(grid, resident)
-                cost = waves * (self._SLAB_WORK * slabs + self._DRAIN_WORK) * resident // filled
-                if best < 0 or cost < best:
-                    best = cost
-                    num_slabs = Int32(slabs)
-        self.kernel(*args, num_slabs, GROUP).launch(
-            grid=[grid_x, cute.ceil_div(M, num_slabs * self._SLAB_M), 1],
+        num_tiles = self._num_tiles(M, K, Int64(min_ctas * device_sm_count()))
+        self.kernel(*args, num_tiles, ROWWISE_THR).launch(
+            grid=[cute.ceil_div(K, self._TILE_K), cute.ceil_div(M, num_tiles * self._TILE_M), 1],
             block=[self._THREADS, 1, 1],
             stream=stream,
             min_blocks_per_mp=min_ctas,
@@ -229,40 +257,91 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         mAmaxCol: cute.Tensor,
         mNoop: cute.Pointer,
         mRngState: Optional[cute.Tensor],
-        num_slabs: Int32,
-        GROUP: cutlass.Constexpr,
+        NUM_TILES: Int32,
+        ROWWISE_THR: cutlass.Constexpr,
     ):
         """Device entry for the rowwise + columnwise register kernel."""
         STOCHASTIC = self.cfg.USE_STOCHASTIC_ROUNDING
         THREADS = self._THREADS
-        TILE_K = self._TILE_K
-        SLAB_M = self._SLAB_M
         BLOCK = NVFP4_BLOCK_SCALING_SIZE
+        BLOCKS_PER_TILE = self._BLOCKS_PER_TILE
         tidx, _, _ = cute.arch.thread_idx()
         bidx, bidy, _ = cute.arch.block_idx()
         M, K = mX.shape
-        blocks_per_row = K // BLOCK
-        s_row_pitch = cute.size(mS_row, mode=[1])
-        s_col_pitch = cute.size(mS_col, mode=[1])
-        x_base = mX.iterator.toint()
-        q_row_base = mO_row.iterator.toint()
-        s_row_base = mS_row.iterator.toint()
-        q_col_base = mO_col.iterator.toint()
-        s_col_base = mS_col.iterator.toint()
+        tile0 = bidy * NUM_TILES  # this CTA's first tile of _TILE_M rows
+
+        # TV layouts. A pass's block layout maps the same threads onto the 16-element blocks of
+        # its tile, each holding one payload word and one scale byte.
+        thr_row = _row_major(ROWWISE_THR)
+        val_row = _row_major(self._ROWWISE_VAL)
+        tiler_row, tv_row = cute.make_layout_tv(thr_row, val_row)
+        blk_tiler_row, tv_row_blk = cute.make_layout_tv(
+            thr_row, _row_major((self._ROWWISE_VAL[0], self._ROWWISE_VAL[1] // BLOCK))
+        )
+        thr_col = _row_major(self._COLWISE_THR)
+        tiler_col, tv_col = cute.make_layout_tv(thr_col, _row_major(self._COLWISE_VAL))
+        blk_tiler_col, tv_col_blk = cute.make_layout_tv(
+            thr_col, _row_major((self._COLWISE_VAL[0] // BLOCK, self._COLWISE_VAL[1]))
+        )
+        tiler_drain, tv_drain = cute.make_layout_tv(
+            _row_major(self._DRAIN_THR), _row_major(self._DRAIN_VAL)
+        )
+        # The CTAs sharing a rowwise tile; CTA bidx takes band bidx % ctas_per_row_tile of it.
+        ctas_per_row_tile = tiler_row[1] // self._TILE_K
+        row_band = bidx % ctas_per_row_tile
+
+        # This thread's coordinates in every tile of the CTA's tile column, indexed by tile row,
+        # and where its values of each tensor lie relative to the first one. A tile's fragments
+        # are addressed from its coordinates, so the tile loop carries 32-bit coordinates rather
+        # than a 64-bit pointer per tensor.
+        cX = cute.make_identity_tensor(mX.shape)
+        cX_row_thread = _thread_tiles(cX, tiler_row, tv_row, tidx, bidx // ctas_per_row_tile)
+        cX_col_thread = _thread_tiles(cX, tiler_col, tv_col, tidx, bidx)
+        mO_row_blk = cute.recast_tensor(mO_row, Int64)
+        mS_row_blk = cute.recast_tensor(mS_row, Uint8)
+        x_row_layout = _thread_values(mX, tiler_row, tv_row, 0).layout
+        o_row_layout = _thread_values(mO_row_blk, blk_tiler_row, tv_row_blk, 0).layout
+        s_row_layout = _thread_values(mS_row_blk, blk_tiler_row, tv_row_blk, 0).layout
+        x_col_layout = _thread_values(mX, tiler_col, tv_col, 0).layout
 
         smem = cutlass.memory.SmemAllocator()
         # [0, 128) rowwise coefficients by scale byte, [128, 256) columnwise.
         table = smem.allocate_tensor(Float32, cute.make_layout(2 * THREADS), byte_alignment=16)
-        # Transposed result, column-major: staging[column slot][word], as 8-byte pairs.
-        staging = smem.allocate_tensor(
-            Int64, cute.make_layout(TILE_K * self._STAGING_WORDS // 2), byte_alignment=16
+        slots = self._TILE_K // 4
+        slot_words = self._STAGING_WORDS // 2
+        staging_shape = ((4, slots), (BLOCKS_PER_TILE, self._MAX_TILES))
+        sO_col = smem.allocate_tensor(
+            Int64,
+            cute.make_layout(
+                staging_shape, stride=((slots * slot_words, slot_words), (1, BLOCKS_PER_TILE))
+            ),
+            byte_alignment=16,
         )
-        staging_scales = smem.allocate_tensor(
-            Uint32, cute.make_layout(TILE_K * self._STAGING_SCALE_BYTES // 4), byte_alignment=16
+        sS_col = smem.allocate_tensor(
+            Uint8,
+            cute.make_layout(
+                staging_shape,
+                stride=(
+                    (slots * self._STAGING_SCALE_BYTES, self._STAGING_SCALE_BYTES),
+                    (1, BLOCKS_PER_TILE),
+                ),
+            ),
+            byte_alignment=16,
         )
-        staging_scales_u8 = cute.make_tensor(
-            cute.recast_ptr(staging_scales.iterator, dtype=cutlass.Uint8),
-            cute.make_layout(TILE_K * self._STAGING_SCALE_BYTES),
+        # The colwise pass writes the staging buffers as (block, column) tiles.
+        sO_col_thread = _thread_tiles(
+            cute.make_tensor(sO_col.iterator, cute.select(sO_col.layout, mode=[1, 0])),
+            blk_tiler_col,
+            tv_col_blk,
+            tidx,
+            0,
+        )
+        sS_col_thread = _thread_tiles(
+            cute.make_tensor(sS_col.iterator, cute.select(sS_col.layout, mode=[1, 0])),
+            blk_tiler_col,
+            tv_col_blk,
+            tidx,
+            0,
         )
 
         # Launch-wide scalars are read here but consumed further down: each heads a dependency
@@ -276,51 +355,13 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             rng_seed = Uint64(mRngState[0])
             rng_offset = Uint64(mRngState[1])
 
-        c0 = bidx * TILE_K
-        r00 = bidy * (num_slabs * SLAB_M)
-
-        # Phase A lanes: JA block columns per row x RG rows per pass, from the GROUP-wide strip
-        # this CTA belongs to (GROUP == 1 is the plain per-tile mapping).
-        JA = 8 * GROUP
-        RG = THREADS // JA
-        ROWS_A = SLAB_M // GROUP
-        qa = bidx % GROUP  # position inside the strip
-        jbase = (bidx - qa) * (TILE_K // BLOCK)
-        jl = tidx % JA
-        rl = tidx // JA
-        j0 = jbase + jl
-        j = j0
-        if j0 >= blocks_per_row:
-            j = jbase
-        arow = j0 < blocks_per_row
-        # A band of at most 32 rows that starts inside the matrix also ends inside it
-        # (M % 32 == 0), so clamping the band base is all the bounds work phase A's walk needs.
-        BAND_SAFE = ROWS_A <= 32
-        x_pitch = K * 2
-        q_pitch = K // 2
-        x_col = x_base + Int64(j) * (BLOCK * 2)
-        q_col_off = q_row_base + Int64(j) * (BLOCK // 2)
-        s_col_off = s_row_base + Int64(j)
-
-        # Phase B lanes: four adjacent columns per thread (a warp spans 128 columns, one
-        # 256-byte request per row) and one of the slab's four column blocks.
-        cp = tidx % 32
-        mb = tidx // 32
-        c = c0 + 4 * cp
-        cok = c < K
-
-        # The first real load is inside the slab loop, so it cannot be hoisted above the
-        # encode-scale chain; a prefetch can, and warms the first slab meanwhile.
-        pb = r00 + ROWS_A * qa + rl
-        for i in cutlass.range_constexpr(4):
-            r = pb + RG * i
-            if cutlass.const_expr(BAND_SAFE):
-                if pb >= M:
-                    r = r00 + RG * i
-            else:
-                if r >= M:
-                    r = r00
-            _prefetch_l2(x_col + row_offset(r, x_pitch))
+        # The first real load is inside the tile loop, so it cannot be hoisted above the
+        # encode-scale chain; a prefetch can, and warms the first tile meanwhile.
+        first = cX_row_thread[0, tile0 * ctas_per_row_tile + row_band]
+        if cute.elem_less(first, mX.shape):
+            gX_first = _fragment(mX, first, x_row_layout)
+            for i in cutlass.range_constexpr(self._ROWWISE_VAL[0]):
+                cute.arch.prefetch(gX_first[(None, i),].iterator.llvm_ptr, cache_level="L2")
 
         if not skip:  # CTA-uniform, and no barrier has been reached yet
             S_enc_row = compute_global_encode_sf(amax_row)
@@ -332,14 +373,17 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             S_enc_row_div6 = S_enc_row * Float32(1.0 / 6.0)
             S_enc_col_div6 = S_enc_col * Float32(1.0 / 6.0)
             # Both halves fold Philox rounds 0..2 against a low word that is constant for the
-            # CTA: the rowwise half keys on its block column, the columnwise half on the base of
-            # its four columns, with the column's offset in the quad folded into the high word.
+            # thread: the rowwise half keys on its block column, the columnwise half on the base
+            # of its four columns, with the column's offset in the quad folded into the high
+            # word.
             fold_row = None
             fold_col = None
             if cutlass.const_expr(STOCHASTIC):
                 state = make_block_philox(rng_seed, rng_offset)
-                fold_row = make_block_philox_fold(state, rowwise_sub_lo(Uint32(j)))
-                fold_col = make_block_philox_fold(state, columnwise_sub_lo(Uint32(c)))
+                _, first_col = first
+                fold_row = make_block_philox_fold(state, rowwise_sub_lo(Uint32(first_col // BLOCK)))
+                _, quad_col = cX_col_thread[0, tile0]
+                fold_col = make_block_philox_fold(state, columnwise_sub_lo(Uint32(quad_col)))
 
             # Equal encode scales share one set of divides.
             S_dec_row = rcp_rn_f32(S_enc_row)
@@ -351,218 +395,245 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             table[THREADS + tidx] = col_coeff
             cute.arch.sync_threads()
 
-            evict_last = create_l2_policy(True)  # phase B re-reads these rows from L2
+            # The colwise pass re-reads these rows from L2.
+            load_policy = create_l2_policy(True)
 
-            for sub in cutlass.range(num_slabs, unroll=1):
-                r0 = r00 + sub * SLAB_M
-                if r0 < M:
-                    self._slab(
-                        r0,
-                        sub,
-                        M,
-                        x_base,
-                        x_col,
-                        q_col_off,
-                        s_col_off,
-                        x_pitch,
-                        q_pitch,
-                        s_row_pitch,
-                        qa,
-                        rl,
-                        arow,
-                        cp,
-                        mb,
-                        c,
-                        cok,
-                        num_slabs,
+            for t in cutlass.range(NUM_TILES, unroll=1):
+                tile = tile0 + t
+                if tile * self._TILE_M < M:
+                    row_tile = tile * ctas_per_row_tile + row_band
+                    cX_row = cX_row_thread[None, row_tile]
+                    row, col = cX_row[0]
+                    # A thread past the last row or column loads data that exists instead, so
+                    # the loads need no predicate; its results are not stored.
+                    self._rowwise_pass(
+                        _fragment(mX, _clamp((row, col), (M, K), self._ROWWISE_VAL), x_row_layout),
+                        cX_row,
+                        cute.elem_less((row, col), (M, K)),  # a thread's rows are all in or out
+                        _fragment(mO_row_blk, (row, col // BLOCK), o_row_layout),
+                        _fragment(mS_row_blk, (row, col // BLOCK), s_row_layout),
+                        _fragment(mX, cX_row_thread[0, row_tile + ctas_per_row_tile], x_row_layout),
+                        t + 1 < NUM_TILES and (tile + 2) * self._TILE_M <= M,
                         table,
-                        staging,
-                        staging_scales_u8,
                         S_enc_row_div6,
-                        S_enc_col_div6,
                         fold_row,
+                        load_policy,
+                        STOCHASTIC,
+                    )
+                    cX_col = cX_col_thread[None, tile]
+                    self._colwise_pass(
+                        _fragment(mX, _clamp(cX_col[0], (M, K), self._COLWISE_VAL), x_col_layout),
+                        cX_col,
+                        sO_col_thread[None, t],
+                        sS_col_thread[None, t],
+                        table,
+                        S_enc_col_div6,
                         fold_col,
-                        evict_last,
-                        GROUP,
-                        BAND_SAFE,
                         STOCHASTIC,
                     )
 
             cute.arch.sync_threads()
 
-            # Phase C: four lanes cooperate on one column, each writing a whole 32-byte sector,
-            # so a column's transposed run leaves as one coalesced request.
-            valid_blocks = cutlass.min(num_slabs * self._BLOCKS_PER_SLAB, (M - r00) // BLOCK)
-            ll = tidx % 4
-            cgrp = tidx // 4  # this lane group's column quad
-            cbase = c0 + 4 * cgrp
-            nblk = valid_blocks - 4 * ll  # payload blocks this lane owns (always even)
-            q_col_pitch = M // 2
-            wide = q_col_pitch % 32 == 0  # 32-byte alignment of a transposed row
-            q_ptr = q_col_base + row_offset(cbase, q_col_pitch) + Int64(r00 // 2 + 32 * ll)
-            s_ptr = s_col_base + row_offset(cbase, s_col_pitch) + Int64(r00 // BLOCK + 4 * ll)
-            sector_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Int64, num_bits_per_copy=256)
-            half_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Int64, num_bits_per_copy=128)
-            for q in cutlass.range_constexpr(4):
-                slot = cgrp + 32 * q
-                if cbase + q < K and nblk > 0:
-                    d = cute.make_rmem_tensor(4, Int64)
-                    for t in cutlass.range_constexpr(4):
-                        d[t] = staging[slot * (self._STAGING_WORDS // 2) + 4 * ll + t]
-                    if nblk >= 4:
-                        if wide:  # one 32-byte sector
-                            cute.copy(sector_atom, d, _gmem_at(Int64, q_ptr, 4, 32))
-                        else:  # rows are only 16-byte aligned when M % 64 != 0
-                            cute.copy(half_atom, d, _gmem_at(Int64, q_ptr, 4, 16))
-                    else:  # tail slab: this lane owns exactly two blocks
-                        head = cute.make_tensor(d.iterator, cute.make_layout(2))
-                        cute.copy(half_atom, head, _gmem_at(Int64, q_ptr, 2, 16))
-                    scale_word = staging_scales[slot * (self._STAGING_SCALE_BYTES // 4) + ll]
-                    if nblk >= 4:
-                        st_global_u32(s_ptr, scale_word)
-                    else:
-                        st_global_u16(s_ptr, scale_word)
-                q_ptr = q_ptr + Int64(q_col_pitch)
-                s_ptr = s_ptr + Int64(s_col_pitch)
+            # Drain from this CTA's first transposed column and tile; tiles start 32-byte aligned.
+            mO_col_blk = cute.recast_tensor(mO_col, Int64)
+            mS_col_blk = cute.recast_tensor(mS_col, Uint8)
+            origin = (
+                bidx * self._TILE_K,
+                cute.assume(tile0 * BLOCKS_PER_TILE, divby=BLOCKS_PER_TILE),
+            )
+            num_blocks = M // BLOCK  # blocks in a transposed row
+            # Transposed rows are 32-byte aligned when M % 64 == 0, and 16-byte aligned otherwise.
+            gO_col_32 = cute.domain_offset(origin, _aligned_rows(mO_col_blk, 32))
+            gO_col_16 = cute.domain_offset(origin, _aligned_rows(mO_col_blk, 16))
+            gS_col = cute.domain_offset(origin, mS_col_blk)
+            cO_col = cute.domain_offset(origin, cute.make_identity_tensor(mO_col_blk.shape))
+            self._drain(
+                _thread_values(sO_col, tiler_drain, tv_drain, tidx),
+                _thread_values(sS_col, tiler_drain, tv_drain, tidx),
+                _thread_values(gO_col_32, tiler_drain, tv_drain, tidx),
+                _thread_values(gO_col_16, tiler_drain, tv_drain, tidx),
+                _thread_values(gS_col, tiler_drain, tv_drain, tidx),
+                _thread_values(cO_col, tiler_drain, tv_drain, tidx),
+                K,
+                # This CTA's blocks of a transposed row end at its last tile or the matrix's end.
+                cutlass.min((tile0 + NUM_TILES) * BLOCKS_PER_TILE, num_blocks),
+                num_blocks % BLOCKS_PER_TILE == 0,
+            )
 
     @cute.jit
-    def _slab(
+    def _rowwise_pass(
         self,
-        r0: Int32,
-        sub: Int32,
-        M: Int32,
-        x_base: Int64,
-        x_col: Int64,
-        q_col_off: Int64,
-        s_col_off: Int64,
-        x_pitch: Int32,
-        q_pitch: Int32,
-        s_row_pitch: Int32,
-        qa: Int32,
-        rl: Int32,
-        arow: Boolean,
-        cp: Int32,
-        mb: Int32,
-        c: Int32,
-        cok: Boolean,
-        num_slabs: Int32,
+        gX: cute.Tensor,
+        cX: cute.Tensor,
+        in_bounds: Boolean,
+        gO: cute.Tensor,
+        gS: cute.Tensor,
+        gX_next: cute.Tensor,
+        prefetch_next: Boolean,
         table: cute.Tensor,
-        staging: cute.Tensor,
-        staging_scales_u8: cute.Tensor,
-        S_enc_row_div6: Float32,
-        S_enc_col_div6: Float32,
-        fold_row,
-        fold_col,
-        evict_last: Int64,
-        GROUP: cutlass.Constexpr,
-        BAND_SAFE: cutlass.Constexpr,
+        S_enc_div6: Float32,
+        fold,
+        load_policy: Optional[Int64],
         STOCHASTIC: cutlass.Constexpr,
     ):
-        """Phases A and B for the slab of rows [r0, r0 + _SLAB_M)."""
-        THREADS = self._THREADS
-        SLAB_M = self._SLAB_M
+        """Quantize this thread's rowwise blocks of one tile: gX holds its (16 columns, 4 rows)
+        of input and cX their coordinates, gO and gS the four rows' payload words and scale
+        bytes, and gX_next its input in the next tile."""
         BLOCK = NVFP4_BLOCK_SCALING_SIZE
-        RG = THREADS // (8 * GROUP)
-        ROWS_A = SLAB_M // GROUP
+        ROWS = self._ROWWISE_VAL[0]
 
-        # Phase A: one rowwise block per thread per quarter slab. A full slab needs no per-row
-        # bounds test.
-        rbase = r0 + ROWS_A * qa + rl
-        afull = arow and r0 + SLAB_M <= M
-        rows = [rbase + RG * i for i in range(4)]
         load_atom = cute.make_copy_atom(
             cute.nvgpu.CopyG2ROp(),
-            Uint32,
-            num_bits_per_copy=min(256, max_num_bits_per_copy_ld_global()),
+            BFloat16,
+            num_bits_per_copy=min(BLOCK * BFloat16.width, max_num_bits_per_copy_ld_global()),
         )
-        v = []
-        for i in cutlass.range_constexpr(4):
-            r = rows[i]
-            if cutlass.const_expr(BAND_SAFE):
-                if rbase >= M:
-                    r = r0 + RG * i
-            else:
-                if r >= M:
-                    r = r0
-            v.append(_load_block(load_atom, x_col + row_offset(r, x_pitch), evict_last))
+        rX = cute.make_rmem_tensor((BLOCK, ROWS), BFloat16)
+        for i in cutlass.range_constexpr(ROWS):
+            cute.copy(load_atom, gX[(None, i),], rX[None, i], cache_policy=load_policy)
+        words = cute.recast_tensor(rX, Uint32)
+        v = [[words[k, i] for k in range(BLOCK // 2)] for i in range(ROWS)]
 
-        # Warm L2 for the next slab under SR only: RNE streams near its DRAM ceiling and a
+        # Warm L2 for the next tile under SR only: RNE streams near its DRAM ceiling and a
         # lookahead competes with demand loads, while SR has the slack for it to land.
         if cutlass.const_expr(STOCHASTIC):
-            if sub + 1 < num_slabs and r0 + 2 * SLAB_M <= M:
-                for i in cutlass.range_constexpr(4):
-                    _prefetch_l2(x_col + row_offset(rows[i] + SLAB_M, x_pitch))
+            if prefetch_next and in_bounds:
+                for i in cutlass.range_constexpr(ROWS):
+                    cute.arch.prefetch(gX_next[(None, i),].iterator.llvm_ptr, cache_level="L2")
 
         # The Philox chain depends only on the row, never on the data, so it goes before the
         # amax trees that stall on the loads.
-        rnd_row = [None] * 4
+        rnd = [None] * ROWS
         if cutlass.const_expr(STOCHASTIC):
-            for g in cutlass.range_constexpr(0, 4, 2):
-                draws = block_philox_draws([Uint32(rows[g]), Uint32(rows[g + 1])], fold_row)
-                rnd_row[g] = draws[0]
-                rnd_row[g + 1] = draws[1]
-        codes_a = [block_scale_code(v[i], S_enc_row_div6) for i in range(4)]
-        coeffs_a = [table[Int32(codes_a[i])] for i in range(4)]
-        coeff2_a = [pack_f32x2(c, c) for c in coeffs_a]
-        for i in cutlass.range_constexpr(4):
-            w0, w1 = pack_row_block(v[i], coeff2_a[i], rnd_row[i], STOCHASTIC)
-            if afull or (rows[i] < M and arow):
-                st_global_v2(q_col_off + row_offset(rows[i], q_pitch), w0, w1)
-                st_global_u8(s_col_off + row_offset(rows[i], s_row_pitch), codes_a[i])
+            rows = [Uint32(cX[(0, i),][0]) for i in range(ROWS)]
+            for g in cutlass.range_constexpr(0, ROWS, 2):
+                draws = block_philox_draws([rows[g], rows[g + 1]], fold)
+                rnd[g] = draws[0]
+                rnd[g + 1] = draws[1]
+        codes = [block_scale_code(v[i], S_enc_div6) for i in range(ROWS)]
+        coeffs = [table[Int32(codes[i])] for i in range(ROWS)]
+        coeff2 = [pack_f32x2(c, c) for c in coeffs]
+        rO = cute.make_rmem_tensor(ROWS, Int64)
+        rS = cute.make_rmem_tensor(ROWS, Uint8)
+        for i in cutlass.range_constexpr(ROWS):
+            w0, w1 = pack_row_block(v[i], coeff2[i], rnd[i], STOCHASTIC)
+            rO[i] = pack_u32x2(w0, w1)
+            rS[i] = Uint8(codes[i])
+        if in_bounds:
+            payload_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Int64, num_bits_per_copy=64)
+            scale_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Uint8, num_bits_per_copy=8)
+            cute.copy(payload_atom, rO, gO)
+            cute.copy(scale_atom, rS, gS)
 
-        # Phase B: the rows phase A just read are still in L2, so this column-major pass is a
+    @cute.jit
+    def _colwise_pass(
+        self,
+        gX: cute.Tensor,
+        cX: cute.Tensor,
+        sO: cute.Tensor,
+        sS: cute.Tensor,
+        table: cute.Tensor,
+        S_enc_div6: Float32,
+        fold,
+        STOCHASTIC: cutlass.Constexpr,
+    ):
+        """Quantize this thread's columnwise blocks of one tile: gX holds its (4 columns, 16 rows)
+        of input and cX their coordinates, sO and sS the four columns' staging slots. A block
+        past the matrix's end is staged but never drained."""
+        THREADS = self._THREADS
+        BLOCK = NVFP4_BLOCK_SCALING_SIZE
+        COLS = self._COLWISE_VAL[1]
+
+        # The rows the rowwise pass just read are still in L2, so this column-major pass is a
         # cache re-read rather than a second DRAM stream.
-        rb = r0 + mb * BLOCK
-        bok = cok and rb + BLOCK <= M
-        cc = c
-        rr = rb
-        if not bok:
-            cc = Int32(0)
-            rr = r0
-        x_ptr = x_base + row_offset(rr, x_pitch) + Int64(cc) * 2
-        raw = [[], []]
-        for _ in cutlass.range_constexpr(BLOCK):
-            lo, hi = ld_global_v2(x_ptr)
-            raw[0].append(lo)
-            raw[1].append(hi)
-            x_ptr = x_ptr + Int64(x_pitch)
+        load_atom = cute.make_copy_atom(
+            cute.nvgpu.CopyG2ROp(), BFloat16, num_bits_per_copy=COLS * BFloat16.width
+        )
+        rX = cute.make_rmem_tensor((COLS, BLOCK), BFloat16)
+        for r in cutlass.range_constexpr(BLOCK):
+            cute.copy(load_atom, gX[(None, r),], rX[None, r])
+        words = cute.recast_tensor(rX, Uint32)
+        raw = [[words[p, r] for r in range(BLOCK)] for p in range(COLS // 2)]  # column pair p
 
-        word_offset = (sub * self._BLOCKS_PER_SLAB + mb) * 2
-        byte_offset = sub * self._BLOCKS_PER_SLAB + mb
         # High word = (row block, column inside the quad); the quad base is in the folded low
         # word, so the four columns differ only in two bits.
-        rnd = [None] * 4
+        rnd = [None] * COLS
         if cutlass.const_expr(STOCHASTIC):
-            row_block = Uint32(rb) >> Uint32(4)
-            for g in cutlass.range_constexpr(0, 4, 2):
+            row, _ = cX[0]
+            row_block = Uint32(row) >> Uint32(4)
+            for g in cutlass.range_constexpr(0, COLS, 2):
                 draws = block_philox_draws(
                     [
                         columnwise_sub_hi(row_block, Uint32(g)),
                         columnwise_sub_hi(row_block, Uint32(g + 1)),
                     ],
-                    fold_col,
+                    fold,
                 )
                 rnd[g] = draws[0]
                 rnd[g + 1] = draws[1]
         # Both 16-row amax trees and all four coefficient lookups resolve before any column
         # packs, so the four shared loads are in flight together.
-        codes_b = [None] * 4
-        for p in cutlass.range_constexpr(2):  # one packed word holds a pair of adjacent columns
+        codes = [None] * COLS
+        for p in cutlass.range_constexpr(COLS // 2):  # one packed word holds a pair of columns
             pair_amax = abs_max_tree_bf16x2(raw[p]) & Uint32(0x7FFF7FFF)
-            codes_b[2 * p] = cvt_f32_to_fp8e4m3_code(
-                (pair_amax << Uint32(16)).bitcast(Float32) * S_enc_col_div6
+            codes[2 * p] = cvt_f32_to_fp8e4m3_code(
+                (pair_amax << Uint32(16)).bitcast(Float32) * S_enc_div6
             )
-            codes_b[2 * p + 1] = cvt_f32_to_fp8e4m3_code(
-                (pair_amax & Uint32(0xFFFF0000)).bitcast(Float32) * S_enc_col_div6
+            codes[2 * p + 1] = cvt_f32_to_fp8e4m3_code(
+                (pair_amax & Uint32(0xFFFF0000)).bitcast(Float32) * S_enc_div6
             )
-        coeffs_b = [table[THREADS + Int32(codes_b[k])] for k in range(4)]
-        coeff2_b = [pack_f32x2(c, c) for c in coeffs_b]
-        for p in cutlass.range_constexpr(2):
+        coeffs = [table[THREADS + Int32(codes[k])] for k in range(COLS)]
+        coeff2 = [pack_f32x2(c, c) for c in coeffs]
+        for p in cutlass.range_constexpr(COLS // 2):
             for q in cutlass.range_constexpr(2):
-                cs = 2 * p + q
-                w0, w1 = pack_column_block(raw[p], coeff2_b[cs], rnd[cs], q == 0, STOCHASTIC)
-                slot = cs * 32 + cp  # one 8-byte staging store per column block
-                staging[slot * (self._STAGING_WORDS // 2) + word_offset // 2] = pack_u32x2(w0, w1)
-                staging_scales_u8[slot * self._STAGING_SCALE_BYTES + byte_offset] = cutlass.Uint8(
-                    codes_b[cs]
-                )
+                k = 2 * p + q
+                w0, w1 = pack_column_block(raw[p], coeff2[k], rnd[k], q == 0, STOCHASTIC)
+                sO[k] = pack_u32x2(w0, w1)
+                sS[k] = Uint8(codes[k])
+
+    @cute.jit
+    def _drain(
+        self,
+        sO_thread: cute.Tensor,
+        sS_thread: cute.Tensor,
+        gO_thread_32: cute.Tensor,
+        gO_thread_16: cute.Tensor,
+        gS_thread: cute.Tensor,
+        cO_thread: cute.Tensor,
+        K: Int32,
+        end_block: Int32,
+        wide: Boolean,
+    ):
+        """Write this thread's tile of four transposed columns: sO_thread and sS_thread hold the
+        staged (4 blocks, 4 columns) of payload and scales, gO_thread_* (32- and 16-byte aligned
+        views) and gS_thread their destinations, cO_thread their (column, block) coordinates.
+        end_block bounds the CTA's blocks; wide says whole tiles are 32-byte aligned."""
+        COLUMNS, BLOCKS = self._DRAIN_VAL
+        sector_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Int64, num_bits_per_copy=256)
+        pair_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Int64, num_bits_per_copy=128)
+        scale_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Uint8, num_bits_per_copy=32)
+        scale_pair_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Uint8, num_bits_per_copy=16)
+        pair = (BLOCKS // 2,)
+        for q in cutlass.range_constexpr(COLUMNS):
+            col, blk = cO_thread[(0, q),]
+            if col < K and blk < end_block:
+                rO = cute.make_rmem_tensor(BLOCKS, Int64)
+                rS = cute.make_rmem_tensor(BLOCKS, Uint8)
+                cute.autovec_copy(sO_thread[(None, q),], rO)
+                cute.autovec_copy(sS_thread[(None, q),], rS)
+                if blk + BLOCKS <= end_block:
+                    if wide:
+                        cute.copy(sector_atom, rO, gO_thread_32[(None, q),])
+                    else:
+                        cute.copy(pair_atom, rO, gO_thread_16[(None, q),])
+                    cute.copy(scale_atom, rS, gS_thread[(None, q),])
+                else:  # the last tile of an M % 64 == 32 matrix holds two blocks
+                    cute.copy(
+                        pair_atom,
+                        cute.local_tile(rO, pair, (0,)),
+                        cute.local_tile(gO_thread_16[(None, q),], pair, (0,)),
+                    )
+                    cute.copy(
+                        scale_pair_atom,
+                        cute.local_tile(rS, pair, (0,)),
+                        cute.local_tile(gS_thread[(None, q),], pair, (0,)),
+                    )
