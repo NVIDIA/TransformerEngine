@@ -153,8 +153,8 @@ XLA_FFI_DECLARE_HANDLER_SYMBOL(ScaledUpperTriangMaskedSoftmaxBackwardHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(ScaledUpperTriangMaskedSoftmaxBackwardInitializeHandler);
 
 // Attention
-std::string RebuildCudnnAttentionPlan(std::string_view description);
-void RegisterCudnnGraph(int64_t hash0, int64_t hash1, std::string serialized_graph);
+std::string RebuildCudnnAttentionPlan(std::string_view description, int device);
+void RegisterCudnnGraph(int device, int64_t hash0, int64_t hash1, std::string serialized_graph);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(CudnnGraphHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(CudnnGraphInitializeHandler);
 

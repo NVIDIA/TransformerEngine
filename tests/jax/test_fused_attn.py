@@ -537,19 +537,21 @@ def _run_fused_attn_subprocess(function, *args):
     return data
 
 
+def _matching_cuda_ordinals(device_count):
+    first, *others = jax.local_devices(backend="cuda")
+    devices = [first, *(device for device in others if device.device_kind == first.device_kind)]
+    if len(devices) < device_count:
+        pytest.skip(f"This case requires {device_count} visible GPUs of the same model")
+    return tuple(device.local_hardware_id for device in devices[:device_count])
+
+
 @pytest.mark.parametrize("different_gpus", (False, True), ids=("same_gpu", "different_gpus"))
 def test_fused_attn_stablehlo_is_process_independent(different_gpus):
     """Identical attention must lower identically across processes for PGLE profile matching."""
     ordinals = (None, None)
     device_description = "the default CUDA device"
     if different_gpus:
-        first, *other_devices = jax.local_devices()
-        second = next(
-            (device for device in other_devices if device.device_kind == first.device_kind), None
-        )
-        if second is None:
-            pytest.skip("Different CUDA ordinals require two GPUs of the same model")
-        ordinals = (first.local_hardware_id, second.local_hardware_id)
+        ordinals = _matching_cuda_ordinals(2)
         device_description = f"CUDA ordinals {ordinals}"
 
     # Keep visibility fixed so CUDA preserves the ordinals in both fresh interpreters.
@@ -562,7 +564,7 @@ def test_fused_attn_stablehlo_is_process_independent(different_gpus):
     ), f"cuDNN fused attention lowered differently in fresh processes using {device_description}"
 
 
-def _execute_fused_attn_with_empty_plan_cache():
+def _execute_fused_attn_with_empty_plan_cache(ordinals):
     from unittest.mock import Mock
     import transformer_engine_jax
     from transformer_engine.jax.cpp_extensions import cudnn_attention
@@ -570,31 +572,55 @@ def _execute_fused_attn_with_empty_plan_cache():
     with pytest.MonkeyPatch.context() as monkeypatch:
         # Simulate loading a cached executable in a process that never lowered its attention.
         monkeypatch.setattr(transformer_engine_jax, "register_cudnn_graph", lambda *_args: None)
-        lowered, message = _lower_causal_gqa(None, (2, 128, 4, 2, 64))
-        if lowered is None:
-            return {"unsupported": message}
+        devices = {dev.local_hardware_id: dev for dev in jax.local_devices(backend="cuda")}
+        lowerings = []
+        for ordinal in ordinals:
+            device = devices[ordinal]
+            with jax.default_device(device):
+                lowered, message = _lower_causal_gqa(None, (2, 128, 4, 2, 64))
+            if lowered is None:
+                return {"unsupported": message}
+            lowerings.append((device, lowered))
+
         cudnn_attention._graph_cache.entries.clear()
         rebuild = Mock(wraps=cudnn_attention._rebuild_attention_plan)
+        compile_plan = cudnn_attention.compile_graph
+        compiled_plan_devices = []
+
+        def compile_on_current_device(*args, **kwargs):
+            compiled_plan_devices.append(transformer_engine_jax.get_current_cuda_device())
+            return compile_plan(*args, **kwargs)
+
         monkeypatch.setattr(cudnn_attention, "_rebuild_attention_plan", rebuild)
+        monkeypatch.setattr(cudnn_attention, "compile_graph", compile_on_current_device)
 
-        compiled = lowered.compile()
-        q_spec, kv_spec, _ = lowered.in_avals[0]
-        q = jnp.zeros(q_spec.shape, q_spec.dtype)
-        k = jnp.zeros(kv_spec.shape, kv_spec.dtype)
-        v = jnp.ones(kv_spec.shape, kv_spec.dtype)
-        for _ in range(2):
-            loss, (dq, dk, dv) = compiled(q, k, v)
-            np.testing.assert_equal(float(loss), q.size)
-            np.testing.assert_array_equal(dq, 0)
-            np.testing.assert_array_equal(dk, 0)
-            np.testing.assert_allclose(float(dv.astype(jnp.float32).sum()), q.size, rtol=0.01)
-        return {"rebuilds": rebuild.call_count}
+        rebuilds = []
+        for device, lowered in lowerings:
+            with jax.default_device(device):
+                compiled = lowered.compile()
+                q_spec, kv_spec, _ = lowered.in_avals[0]
+                q = jnp.zeros(q_spec.shape, q_spec.dtype)
+                k = jnp.zeros(kv_spec.shape, kv_spec.dtype)
+                v = jnp.ones(kv_spec.shape, kv_spec.dtype)
+                for _ in range(2):
+                    loss, (dq, dk, dv) = compiled(q, k, v)
+                    np.testing.assert_equal(float(loss), q.size)
+                    np.testing.assert_array_equal(dq, 0)
+                    np.testing.assert_array_equal(dk, 0)
+                    np.testing.assert_allclose(
+                        float(dv.astype(jnp.float32).sum()), q.size, rtol=0.01
+                    )
+            rebuilds.append(rebuild.call_count)
+        return {"rebuilds": rebuilds, "compiled_plan_devices": compiled_plan_devices}
 
 
-def test_fused_attn_rebuilds_and_caches_missing_plans():
-    """An executable can restore its forward and backward plans once per process."""
-    result = _run_fused_attn_subprocess("_execute_fused_attn_with_empty_plan_cache")
-    assert result["rebuilds"] == 2
+@pytest.mark.parametrize("device_count", (1, 2), ids=("one_gpu", "two_gpus"))
+def test_fused_attn_rebuilds_and_caches_missing_plans(device_count):
+    """An executable restores and reuses its forward and backward plans on each GPU."""
+    ordinals = _matching_cuda_ordinals(device_count)
+    result = _run_fused_attn_subprocess("_execute_fused_attn_with_empty_plan_cache", ordinals)
+    assert result["rebuilds"] == [2 * count for count in range(1, device_count + 1)]
+    assert result["compiled_plan_devices"] == [ordinal for ordinal in ordinals for _ in range(2)]
 
 
 @pytest.mark.parametrize("setup_error", (None, RuntimeError("frontend version mismatch")))

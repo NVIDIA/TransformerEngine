@@ -52,8 +52,8 @@ GraphCache &GetGraphCache() {
   return cache;
 }
 
-std::string GraphKey(int64_t hash0, int64_t hash1) {
-  return std::to_string(hash0) + ":" + std::to_string(hash1);
+std::string GraphKey(int device, int64_t hash0, int64_t hash1) {
+  return std::to_string(device) + ":" + std::to_string(hash0) + ":" + std::to_string(hash1);
 }
 
 std::shared_ptr<Graph> GetGraph(cudnnHandle_t handle, ffi::Dictionary &attrs) {
@@ -64,12 +64,11 @@ std::shared_ptr<Graph> GetGraph(cudnnHandle_t handle, ffi::Dictionary &attrs) {
   }
   int device;
   NVTE_CHECK_CUDA(cudaGetDevice(&device));
-  const auto key =
-      GraphKey(Attribute<int64_t>(attrs, "graph_hash0"), Attribute<int64_t>(attrs, "graph_hash1"));
+  const auto key = GraphKey(device, Attribute<int64_t>(attrs, "graph_hash0"),
+                            Attribute<int64_t>(attrs, "graph_hash1"));
   auto &cache = GetGraphCache();
-  const auto device_key = std::to_string(device) + ":" + key;
   std::unique_lock<std::mutex> lock(cache.mutex);
-  if (const auto graph = cache.device_graphs.find(device_key); graph != cache.device_graphs.end()) {
+  if (const auto graph = cache.device_graphs.find(key); graph != cache.device_graphs.end()) {
     return graph->second;
   }
 
@@ -84,10 +83,9 @@ std::shared_ptr<Graph> GetGraph(cudnnHandle_t handle, ffi::Dictionary &attrs) {
       // before re-entering Python so another lowering can register its plans while we rebuild.
       const auto description = Attribute<std::string_view>(attrs, "graph_description");
       lock.unlock();
-      auto serialized = RebuildCudnnAttentionPlan(description);
+      auto serialized = RebuildCudnnAttentionPlan(description, device);
       lock.lock();
-      if (const auto graph = cache.device_graphs.find(device_key);
-          graph != cache.device_graphs.end()) {
+      if (const auto graph = cache.device_graphs.find(key); graph != cache.device_graphs.end()) {
         return graph->second;
       }
       plan = cache.serialized_plans.try_emplace(key, std::move(serialized)).first;
@@ -98,7 +96,7 @@ std::shared_ptr<Graph> GetGraph(cudnnHandle_t handle, ffi::Dictionary &attrs) {
   auto status = graph->deserialize(handle, std::vector<uint8_t>(data.begin(), data.end()),
                                    /*enforce_precompiled=*/true);
   if (!status.is_good()) throw std::runtime_error(status.get_message());
-  cache.device_graphs.emplace(device_key, graph);
+  cache.device_graphs.emplace(key, graph);
   return graph;
 }
 
@@ -208,10 +206,10 @@ ffi::Error ExecuteGraph(cudaStream_t stream, ffi::RemainingArgs args, ffi::Remai
 
 }  // namespace
 
-void RegisterCudnnGraph(int64_t hash0, int64_t hash1, std::string serialized_graph) {
+void RegisterCudnnGraph(int device, int64_t hash0, int64_t hash1, std::string serialized_graph) {
   auto &cache = GetGraphCache();
   std::lock_guard<std::mutex> lock(cache.mutex);
-  cache.serialized_plans.try_emplace(GraphKey(hash0, hash1), std::move(serialized_graph));
+  cache.serialized_plans.try_emplace(GraphKey(device, hash0, hash1), std::move(serialized_graph));
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(CudnnGraphHandler, ExecuteGraph,

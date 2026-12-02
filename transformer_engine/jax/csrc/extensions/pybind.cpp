@@ -13,12 +13,13 @@
 namespace transformer_engine {
 namespace jax {
 
-std::string RebuildCudnnAttentionPlan(std::string_view description) {
+std::string RebuildCudnnAttentionPlan(std::string_view description, int device) {
   pybind11::gil_scoped_acquire gil;
   try {
     const auto module =
         pybind11::module_::import("transformer_engine.jax.cpp_extensions.cudnn_attention");
-    return module.attr("_rebuild_attention_plan")(pybind11::bytes(description)).cast<std::string>();
+    return module.attr("_rebuild_attention_plan")(pybind11::bytes(description), device)
+        .cast<std::string>();
   } catch (const pybind11::error_already_set &error) {
     throw std::runtime_error(error.what());
   }
@@ -167,6 +168,7 @@ PYBIND11_MODULE(transformer_engine_jax, m) {
   m.def("get_cudnn_version", &GetCudnnRuntimeVersion);
   m.def("get_cudnn_frontend_version", &GetCudnnFrontendVersion);
   m.def("register_cudnn_graph", &RegisterCudnnGraph);
+  m.def("get_current_cuda_device", &transformer_engine::cuda::current_device);
   m.def("get_device_compute_capability", &GetDeviceComputeCapability);
   m.def("get_num_compute_streams", &nvte_get_num_compute_streams);
   m.def("get_cublasLt_version", &cublasLtGetVersion);
