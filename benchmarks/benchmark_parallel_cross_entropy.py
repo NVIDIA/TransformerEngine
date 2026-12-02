@@ -6,7 +6,7 @@
 
 import argparse
 import gc
-from statistics import mean
+from statistics import mean, median
 
 import torch
 
@@ -26,6 +26,11 @@ def parse_args():
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--trials", type=int, default=10)
     parser.add_argument("--label-smoothing", type=float, default=0.0)
+    parser.add_argument(
+        "--compare-stable",
+        action="store_true",
+        help="Compare default and stable arithmetic with CUDA graph replay",
+    )
     return parser.parse_args()
 
 
@@ -142,6 +147,76 @@ def _print_results(results):
         print("  ".join(value.ljust(widths[idx]) for idx, value in enumerate(row)))
 
 
+def _compare_stable(args, shape, dtype):
+    """Exclude compilation and Python launch overhead using CUDA graph replay."""
+    import triton.testing  # pylint: disable=import-outside-toplevel
+    import transformer_engine  # pylint: disable=import-outside-toplevel
+
+    torch.manual_seed(1234)
+    values = torch.randn(shape, dtype=dtype, device="cuda")
+    target = torch.randint(0, shape[-1], shape[:-1], device="cuda")
+    print(f"torch={torch.__version__} cuda={torch.version.cuda} triton={triton.__version__}")
+    print(f"TE={transformer_engine.__file__} GPU={torch.cuda.get_device_name()}")
+    print(f"shape={shape} dtype={dtype} smoothing={args.label_smoothing}")
+    print("N(0,1) logits; seed=1234; single GPU; fused Triton; median CUDA graph replay ms")
+    print("Replay includes identical input restoration, forward, mean reduction, and backward")
+    for overwrite in (False, True):
+        for stable in (False, True):
+            # Validate each configuration against FP64 before measuring it.
+            reference = values.double().requires_grad_()
+            ref_loss = torch.nn.functional.cross_entropy(
+                reference.reshape(-1, shape[-1]),
+                target.flatten(),
+                label_smoothing=args.label_smoothing,
+            )
+            ref_loss.backward()
+            logits = values.clone().requires_grad_()
+            loss = parallel_cross_entropy(
+                logits,
+                target,
+                label_smoothing=args.label_smoothing,
+                reduce_loss=True,
+                overwrite_input=overwrite,
+                stable=stable,
+            )
+            loss.backward()
+            torch.testing.assert_close(
+                loss.flatten().double(), ref_loss.reshape(1), rtol=3e-6, atol=0
+            )
+            torch.testing.assert_close(
+                logits.grad,
+                reference.grad.to(dtype),
+                rtol=0.008 if dtype == torch.bfloat16 else 1e-5,
+                atol=1e-10,
+            )
+            del reference, ref_loss, logits, loss
+            logits = values.clone().requires_grad_()
+
+            def step():
+                # Restore logits in both modes for an equivalent replay workload.
+                with torch.no_grad():
+                    logits.copy_(values)
+                logits.grad = None
+                parallel_cross_entropy(
+                    logits,
+                    target,
+                    label_smoothing=args.label_smoothing,
+                    reduce_loss=True,
+                    overwrite_input=overwrite,
+                    stable=stable,
+                ).backward()
+
+            for _ in range(args.warmup):
+                step()
+            torch.cuda.synchronize()
+            samples = [triton.testing.do_bench_cudagraph(step, rep=200) for _ in range(args.trials)]
+            print(
+                f"overwrite={overwrite} stable={stable} median_ms={median(samples):.6f} "
+                f"min_ms={min(samples):.6f} max_ms={max(samples):.6f}",
+                flush=True,
+            )
+
+
 def main():
     """Run the benchmark."""
 
@@ -150,6 +225,9 @@ def main():
         raise RuntimeError("This benchmark requires CUDA")
     dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float32
     shape = (args.batch_size, args.sequence_length, args.vocab_size)
+    if args.compare_stable:
+        _compare_stable(args, shape, dtype)
+        return
     n_logits = args.batch_size * args.sequence_length * args.vocab_size
     n_rows = args.batch_size * args.sequence_length
     input_bytes = n_logits * dtype.itemsize

@@ -6,6 +6,21 @@
 
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
+
+
+def cross_entropy_forward_config(n_rows, n_cols, element_size):
+    """Use smaller CTAs when enough rows are available to fill the GPU."""
+    min_rows = 256 if element_size == 2 else 512
+    if n_rows < min_rows:
+        return min(32768, triton.next_power_of_2(n_cols)), 32
+    block_size = 8192 if element_size == 2 else 4096
+    return min(block_size, triton.next_power_of_2(n_cols)), 4
+
+
+def cross_entropy_backward_config(n_cols):
+    """Split each row into independent vocabulary tiles."""
+    return min(4096, triton.next_power_of_2(n_cols)), 4
 
 
 @triton.jit
@@ -56,13 +71,14 @@ def cross_entropy_forward_kernel(
     stats_ptr,
     argmax_ptr,
     n_non_ignore,
-    n_cols,
+    n_cols: tl.constexpr,
     n_rows_1,
     ignore_idx,
     label_smoothing: tl.constexpr,
     COUNT_NON_IGNORE: tl.constexpr,
     COPY_INPUT: tl.constexpr,
     COMPUTE_ARGMAX: tl.constexpr,
+    STABLE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Compute single-rank loss/statistics and optionally preserve the input and find the
@@ -78,6 +94,12 @@ def cross_entropy_forward_kernel(
     if COUNT_NON_IGNORE:
         if y != ignore_idx:
             tl.atomic_add(n_non_ignore, 1)
+
+    # Keep comparisons shard-local and narrow when the vocabulary permits it.
+    target_col = y
+    if n_cols < 2**31:
+        target_col = target_col.to(tl.int32)
+    target_is_local = (y >= 0) & (y < n_cols)
 
     m = float("-inf")
     d = 0.0
@@ -99,13 +121,27 @@ def cross_entropy_forward_kernel(
         block_max = tl.max(x)
         m_new = tl.maximum(m, block_max)
         shift = _softmax_shift(m_new)
-        d = d * tl.exp(m - shift) + tl.sum(tl.exp(x - shift))
+        exponentials = tl.exp(x - shift)
+        if STABLE:
+            exponentials = tl.where(target_is_local & (offsets == target_col), 0.0, exponentials)
+        d = d * tl.exp(m - shift) + tl.sum(exponentials)
         m = m_new
         if label_smoothing > 0:
             x_sum += tl.sum(tl.where(mask, x, 0.0))
 
-    tl.store(stats_ptr + row * 2, m)
-    tl.store(stats_ptr + row * 2 + 1, d)
+    x_y = float("-inf")
+    if y >= 0:
+        if y < n_cols:
+            x_y = tl.load(X_ptr + y * X_stride_2).to(tl.float32)
+
+    if STABLE:
+        non_target_sum = d
+        d += tl.exp(x_y - m)
+    STATS_SIZE: tl.constexpr = 3 if STABLE else 2
+    tl.store(stats_ptr + row * STATS_SIZE, m)
+    tl.store(stats_ptr + row * STATS_SIZE + 1, d)
+    if STABLE:
+        tl.store(stats_ptr + row * STATS_SIZE + 2, non_target_sum / d)
     if COMPUTE_ARGMAX:
         tl.store(argmax_ptr + row, argmax.to(tl.int64))
 
@@ -113,12 +149,12 @@ def cross_entropy_forward_kernel(
         tl.store(loss_ptr + row, 0.0)
         return
 
-    x_y = float("-inf")
-    if y >= 0:
-        if y < n_cols:
-            x_y = tl.load(X_ptr + y * X_stride_2).to(tl.float32)
-
     loss = -(x_y - m - tl.log(d))
+    if STABLE:
+        # If the target is maximal, log(d) would lose the non-target tail.
+        loss = tl.where(
+            (x_y == m) & (tl.abs(m) != float("inf")), libdevice.log1p(non_target_sum), loss
+        )
     if label_smoothing > 0:
         eps = label_smoothing / n_cols
         smooth_loss = -eps * x_sum + label_smoothing * (m + tl.log(d))
@@ -137,13 +173,14 @@ def cross_entropy_tp_pre_kernel(
     local_data_ptr,
     n_non_ignore,
     rank,
-    n_cols,
+    n_cols: tl.constexpr,
     n_rows_1,
     ignore_idx,
     COUNT_NON_IGNORE: tl.constexpr,
     COMPUTE_X_SUM: tl.constexpr,
     COPY_INPUT: tl.constexpr,
     COMPUTE_ARGMAX: tl.constexpr,
+    STABLE: tl.constexpr,
     LOCAL_DATA_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -166,6 +203,11 @@ def cross_entropy_tp_pre_kernel(
         if y < vocab_start + n_cols:
             x_y = tl.load(X_ptr + (y - vocab_start) * X_stride_2).to(tl.float32)
 
+    target_col = y - vocab_start
+    if n_cols < 2**31:
+        target_col = target_col.to(tl.int32)
+    target_is_local = (y >= vocab_start) & (y < vocab_start + n_cols)
+
     m = float("-inf")
     d = 0.0
     x_sum = 0.0
@@ -186,7 +228,10 @@ def cross_entropy_tp_pre_kernel(
         block_max = tl.max(x)
         m_new = tl.maximum(m, block_max)
         shift = _softmax_shift(m_new)
-        d = d * tl.exp(m - shift) + tl.sum(tl.exp(x - shift))
+        exponentials = tl.exp(x - shift)
+        if STABLE:
+            exponentials = tl.where(target_is_local & (offsets == target_col), 0.0, exponentials)
+        d = d * tl.exp(m - shift) + tl.sum(exponentials)
         m = m_new
         if COMPUTE_X_SUM:
             x_sum += tl.sum(tl.where(mask, x, 0.0))
@@ -213,10 +258,11 @@ def cross_entropy_tp_post_kernel(
     argmax_ptr,
     world_size,
     n_rows,
-    n_cols,
+    n_cols: tl.constexpr,
     ignore_idx,
     label_smoothing: tl.constexpr,
     COMPUTE_ARGMAX: tl.constexpr,
+    STABLE: tl.constexpr,
     LOCAL_DATA_SIZE: tl.constexpr,
 ):
     """Combine tensor-parallel statistics and compute loss/global statistics."""
@@ -256,8 +302,14 @@ def cross_entropy_tp_post_kernel(
         if label_smoothing > 0:
             x_sum += tl.load(rank_data_ptr + 3)
 
-    tl.store(stats_ptr + row * 2, m)
-    tl.store(stats_ptr + row * 2 + 1, d)
+    if STABLE:
+        non_target_sum = d
+        d += tl.exp(x_y - m)
+    STATS_SIZE: tl.constexpr = 3 if STABLE else 2
+    tl.store(stats_ptr + row * STATS_SIZE, m)
+    tl.store(stats_ptr + row * STATS_SIZE + 1, d)
+    if STABLE:
+        tl.store(stats_ptr + row * STATS_SIZE + 2, non_target_sum / d)
     if COMPUTE_ARGMAX:
         tl.store(argmax_ptr + row, argmax)
 
@@ -267,6 +319,11 @@ def cross_entropy_tp_post_kernel(
         return
 
     loss = -(x_y - m - tl.log(d))
+    if STABLE:
+        # If the target is maximal, log(d) would lose the non-target tail.
+        loss = tl.where(
+            (x_y == m) & (tl.abs(m) != float("inf")), libdevice.log1p(non_target_sum), loss
+        )
     if label_smoothing > 0:
         vocab_size = n_cols * world_size
         eps = label_smoothing / vocab_size
@@ -276,13 +333,34 @@ def cross_entropy_tp_post_kernel(
 
 
 @triton.jit
-def _cross_entropy_grad(x, m, d_rcp, eps, is_target, grad_output, label_smoothing: tl.constexpr):
+def _cross_entropy_grad(
+    x,
+    m,
+    d_rcp,
+    eps,
+    is_target,
+    grad_output,
+    complement,
+    vocab_size,
+    label_smoothing: tl.constexpr,
+    STABLE: tl.constexpr,
+):
     """FP32 derivative of the loss with respect to the logits x, given the row's maximum m and
     the correctly rounded reciprocal d_rcp of its sum of exponentials. Both backward kernels
     call it. Keep the explicit FMA: the compiler could fuse a separate multiply and add in one
     kernel but not the other, and the kernels would then round the derivative differently."""
     grad = tl.fma(tl.exp(x - m), d_rcp, -eps)
     grad -= tl.where(is_target, 1 - label_smoothing, 0.0)
+    if STABLE:
+        target_grad = tl.fma(
+            label_smoothing, 1.0 - tl.math.div_rn(1.0, 1.0 * vocab_size), -complement
+        )
+        # For rare targets, use their probability directly to avoid cancellation
+        # between a near-unit complement and a near-unit smoothing correction.
+        if label_smoothing == 0.0:
+            grad = tl.where(is_target, target_grad, grad)
+        else:
+            grad = tl.where(is_target & (complement < 0.5), target_grad, grad)
     return grad * grad_output
 
 
@@ -296,42 +374,56 @@ def cross_entropy_backward_kernel(
     grad_output_stride,
     rank,
     world_size,
-    n_cols,
+    n_cols: tl.constexpr,
     ignore_idx,
     reduce_loss: tl.constexpr,
     label_smoothing: tl.constexpr,
+    STABLE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Reconstruct the FP32 derivative and store it in the saved input buffer."""
 
     row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1)
+    offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_cols
     saved_input_ptr += row * n_cols
     y = tl.load(Y_ptr + row)
 
     if y == ignore_idx:
-        for i in range(0, n_cols, BLOCK_SIZE):
-            offsets = i + tl.arange(0, BLOCK_SIZE)
-            tl.store(saved_input_ptr + offsets, 0.0, mask=offsets < n_cols)
+        tl.store(saved_input_ptr + offsets, 0.0, mask=mask)
         return
 
-    m = tl.load(stats_ptr + row * 2)
-    d_rcp = tl.math.div_rn(1.0, tl.load(stats_ptr + row * 2 + 1))
+    STATS_SIZE: tl.constexpr = 3 if STABLE else 2
+    m = tl.load(stats_ptr + row * STATS_SIZE)
+    d_rcp = tl.math.div_rn(1.0, tl.load(stats_ptr + row * STATS_SIZE + 1))
     grad_output = tl.load(grad_output_ptr + row * grad_output_stride).to(tl.float32)
     if reduce_loss:
         grad_output /= tl.load(n_non_ignore_ptr)
 
     eps = label_smoothing / (n_cols * world_size)
-    vocab_start = rank * n_cols
-    target_col = y - vocab_start
-    target_is_local = (y >= vocab_start) & (y < vocab_start + n_cols)
-
-    for i in range(0, n_cols, BLOCK_SIZE):
-        offsets = i + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < n_cols
-        x = tl.load(saved_input_ptr + offsets, mask=mask, other=float("-inf")).to(tl.float32)
-        is_target = target_is_local & (offsets == target_col)
-        grad = _cross_entropy_grad(x, m, d_rcp, eps, is_target, grad_output, label_smoothing)
-        tl.store(saved_input_ptr + offsets, grad, mask=mask)
+    x = tl.load(saved_input_ptr + offsets, mask=mask, other=float("-inf")).to(tl.float32)
+    target_col = y - rank * n_cols
+    target_is_local = (target_col >= 0) & (target_col < n_cols)
+    if n_cols < 2**31:
+        target_col = target_col.to(tl.int32)
+    is_target = target_is_local & (offsets == target_col)
+    complement = 0.0
+    if STABLE:
+        complement = tl.load(stats_ptr + row * STATS_SIZE + 2)
+    grad = _cross_entropy_grad(
+        x,
+        m,
+        d_rcp,
+        eps,
+        is_target,
+        grad_output,
+        complement,
+        n_cols * world_size,
+        label_smoothing,
+        STABLE,
+    )
+    tl.store(saved_input_ptr + offsets, grad, mask=mask)
 
 
 @triton.jit
@@ -383,10 +475,11 @@ def cross_entropy_backward_mxfp8_kernel(
     columnwise_scale_cols,
     rank,
     world_size,
-    n_cols,
+    n_cols: tl.constexpr,
     ignore_idx,
     reduce_loss: tl.constexpr,
     label_smoothing: tl.constexpr,
+    STABLE: tl.constexpr,
     ROWWISE: tl.constexpr,
     COLUMNWISE: tl.constexpr,
     FP8_E5M2: tl.constexpr,
@@ -408,8 +501,9 @@ def cross_entropy_backward_mxfp8_kernel(
     offsets = rows[:, None] * n_cols + cols[None, :]
 
     y = tl.load(Y_ptr + rows)
-    m = tl.load(stats_ptr + rows * 2)
-    d_rcp = tl.math.div_rn(1.0, tl.load(stats_ptr + rows * 2 + 1))
+    STATS_SIZE: tl.constexpr = 3 if STABLE else 2
+    m = tl.load(stats_ptr + rows * STATS_SIZE)
+    d_rcp = tl.math.div_rn(1.0, tl.load(stats_ptr + rows * STATS_SIZE + 1))
     grad_output = tl.load(grad_output_ptr + rows * grad_output_stride).to(tl.float32)
     if reduce_loss:
         grad_output = grad_output / tl.load(n_non_ignore_ptr)
@@ -419,8 +513,20 @@ def cross_entropy_backward_mxfp8_kernel(
     target_col = y - rank * n_cols
     x = tl.load(saved_input_ptr + offsets).to(tl.float32)
     is_target = cols[None, :] == target_col[:, None]
+    complement = tl.full((32,), 0.0, tl.float32)
+    if STABLE:
+        complement = tl.load(stats_ptr + rows * STATS_SIZE + 2)
     grad = _cross_entropy_grad(
-        x, m[:, None], d_rcp[:, None], eps, is_target, grad_output[:, None], label_smoothing
+        x,
+        m[:, None],
+        d_rcp[:, None],
+        eps,
+        is_target,
+        grad_output[:, None],
+        complement[:, None],
+        n_cols * world_size,
+        label_smoothing,
+        STABLE,
     )
     grad = tl.where((y == ignore_idx)[:, None], 0.0, grad)
     grad = grad.to(saved_input_ptr.dtype.element_ty).to(tl.float32)

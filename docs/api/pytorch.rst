@@ -80,6 +80,16 @@ PyTorch
 
 .. autoapifunction:: transformer_engine.pytorch.parallel_cross_entropy
 
+   Pass ``stable=True`` to preserve small hard-target losses and target gradients
+   for confident predictions (the softmax-collapse fix in
+   `arXiv:2610.31642 <https://arxiv.org/abs/2610.31642>`_).
+   This opt-in mode supports label smoothing, vocabulary sharding, argmax output,
+   and input-buffer reuse. It adds one FP32 statistic per input row; the default
+   remains unchanged. Arithmetic uses FP32, and gradients are returned in the
+   input dtype, so sufficiently small gradients still underflow. Targets remain
+   integer token IDs: this option does not add teacher-logit distillation.
+
+
 .. autoapifunction:: transformer_engine.pytorch.get_cross_entropy_grad_quantizer
 
 .. autoapifunction:: transformer_engine.pytorch.interleave_glu_tensor

@@ -266,7 +266,9 @@ def test_bfloat16_loss_matches_float32_input():
 @pytest.mark.parametrize("reduce_loss", [False, True], ids=["none", "mean"])
 @pytest.mark.parametrize("label_smoothing", [0.0, 0.1], ids=["plain", "smoothed"])
 @pytest.mark.parametrize("overwrite_input", [False, True], ids=["safe", "destructive"])
+@pytest.mark.parametrize("stable", [False, True])
 def test_parallel_cross_entropy_matches_pytorch(
+    stable,
     dtype,
     reduce_loss,
     label_smoothing,
@@ -291,6 +293,7 @@ def test_parallel_cross_entropy_matches_pytorch(
         label_smoothing,
         reduce_loss,
         overwrite_input=overwrite_input,
+        stable=stable,
     )
     ref_loss = torch.nn.functional.cross_entropy(
         ref_logits.reshape(-1, shape[-1]),
@@ -469,7 +472,9 @@ def _logits_with_argmax_cases(shape, dtype):
     torch.manual_seed(7)
     values = torch.randn(shape, dtype=torch.bfloat16, device="cuda").to(dtype)
     vocab = shape[-1]
-    block = triton_cross_entropy._FWD_BLOCK_SIZE
+    block, _ = triton_cross_entropy.cross_entropy_forward_config(
+        shape[0] * shape[1], vocab, values.element_size()
+    )
     peak = 8.0
     values[0, 0, [5, vocab - 30000]] = peak  # equal maxima in different blocks
     values[0, 1, [vocab - 30000, vocab - 4]] = peak  # equal maxima in later blocks
@@ -564,7 +569,11 @@ def _masked_logits(n_rows, vocab, dtype, seed):
     whose first or last block is masked entirely, rows that keep only one or a few logits, and
     rows masked elsewhere. Row patterns repeat every eight rows."""
 
-    block = triton_cross_entropy._FWD_BLOCK_SIZE
+    block, _ = triton_cross_entropy.cross_entropy_forward_config(
+        n_rows, vocab, 2 if dtype == torch.bfloat16 else 4
+    )
+    # A single-block vocabulary must retain finite logits in each masked row.
+    block = min(block, vocab // 2)
     generator = torch.Generator(device="cuda").manual_seed(seed)
     values = torch.randn((n_rows, vocab), device="cuda", generator=generator)
     values[0::8, :block] = -math.inf  # the first block is masked
@@ -1171,7 +1180,8 @@ def test_parallel_cross_entropy_mxfp8_grad_cuda_graph(masked):
     assert outputs["grad"].dequantize().isfinite().all()
 
 
-def test_parallel_cross_entropy_leading_neg_inf_block():
+@pytest.mark.parametrize("stable", [False, True])
+def test_parallel_cross_entropy_leading_neg_inf_block(stable):
     """A masked prefix contributes zero mass, but a NaN in that prefix propagates."""
     vocab = 32768 + 8
     logits = torch.full((1, 2, vocab), float("-inf"), device="cuda", dtype=torch.float32)
@@ -1180,7 +1190,7 @@ def test_parallel_cross_entropy_leading_neg_inf_block():
     logits.requires_grad_()
     target = torch.full((1, 2), vocab - 1, device="cuda", dtype=torch.long)
 
-    loss = parallel_cross_entropy(logits, target)
+    loss = parallel_cross_entropy(logits, target, stable=stable)
     loss.backward(torch.ones_like(loss))
 
     expected_loss = logits.new_tensor([[math.log(8), float("nan")]])
@@ -1190,3 +1200,158 @@ def test_parallel_cross_entropy_leading_neg_inf_block():
     expected_grad[0, 1] = float("nan")
     torch.testing.assert_close(loss, expected_loss, equal_nan=True)
     torch.testing.assert_close(logits.grad, expected_grad, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("vocab", [1, 3, 32769, 70000])
+@pytest.mark.parametrize("reduce_loss", [False, True])
+@pytest.mark.parametrize("overwrite_input", [False, True])
+def test_stable_cross_entropy_collapse(dtype, vocab, reduce_loss, overwrite_input):
+    """Preserve losses and target gradients far beyond the FP32 precision cliff."""
+    margins = torch.tensor([0.0, 18.0, 40.0, 70.0], device="cuda")
+    values = torch.zeros(1, len(margins), vocab, dtype=dtype, device="cuda")
+    target = torch.full((1, len(margins)), vocab - 1, device="cuda", dtype=torch.long)
+    values[..., -1] = margins
+    logits = values.clone().requires_grad_()
+    loss, argmax = parallel_cross_entropy(
+        logits,
+        target,
+        reduce_loss=reduce_loss,
+        overwrite_input=overwrite_input,
+        return_argmax=True,
+        stable=True,
+    )
+    # Analytic FP64 reference avoids subtracting 1 even after FP64 itself collapses.
+    tail = (vocab - 1) * torch.exp(-margins.double())
+    expected_loss = torch.log1p(tail).reshape_as(target)
+    expected_grad = torch.exp(-margins.double()) / (1 + tail)
+    expected_grad = expected_grad[None, :, None].expand_as(values).clone()
+    expected_grad[..., -1] = -tail / (1 + tail)
+    if reduce_loss:
+        expected_loss = expected_loss.mean().reshape_as(loss)
+        expected_grad /= target.numel()
+    loss.backward(torch.full_like(loss, 0.37))
+    expected_grad = (expected_grad * 0.37).to(dtype)
+    torch.testing.assert_close(loss.double(), expected_loss, rtol=3e-6, atol=0)
+    torch.testing.assert_close(
+        logits.grad, expected_grad, rtol=1e-5 if dtype == torch.float32 else 0.008, atol=0
+    )
+    torch.testing.assert_close(argmax, values.argmax(-1))
+    if vocab > 1:
+        assert (logits.grad[..., -1] < 0).all()
+
+
+def test_stable_cross_entropy_ignored_and_strided():
+    """Ignore rows and preserve strided inputs in stable mode, including all-ignored batches."""
+    values = torch.randn(2, 3, 74, device="cuda")[..., ::2]
+    for all_ignored in (False, True):
+        for reduced in (False, True):
+            logits = values.detach().requires_grad_()
+            reference = values.double().requires_grad_()
+            target = torch.full((2, 3), -100, device="cuda", dtype=torch.long)
+            if not all_ignored:
+                target[0, 0] = 17
+            loss = parallel_cross_entropy(logits, target, reduce_loss=reduced, stable=True)
+            ref_loss = torch.nn.functional.cross_entropy(
+                reference.reshape(-1, 37), target.flatten(), reduction="none"
+            ).reshape_as(target)
+            if reduced:
+                ref_loss = (ref_loss.sum() / (target != -100).sum().clamp_min(1)).reshape_as(loss)
+            loss.backward(torch.full_like(loss, 0.37))
+            ref_loss.backward(torch.full_like(ref_loss, 0.37))
+            torch.testing.assert_close(loss.double(), ref_loss, rtol=2e-6, atol=0)
+            torch.testing.assert_close(logits.grad.double(), reference.grad, rtol=3e-6, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("stable", [False, True])
+@pytest.mark.parametrize("label_smoothing", [0.0, 0.1, 1.0])
+def test_parallel_cross_entropy_vocabulary_tiles(dtype, stable, label_smoothing):
+    """Exercise the small-CTA forward and target-owning backward tiles through the API."""
+    torch.manual_seed(123)
+    shape = (32, 16, 8193)
+    values = torch.randn(*shape[:-1], 2 * shape[-1], dtype=dtype, device="cuda")[..., ::2]
+    values[0, 0, [0, 4096]] = 8.0  # argmax tie across tile boundaries
+    if label_smoothing == 0.0:
+        values[1, 0, :8192] = -torch.inf  # a fully masked first tile
+        values[1, 2, 4096:8192] = -torch.inf  # a masked tile after a finite tile
+    targets = torch.tensor([0, 4095, 4096, 8191, 8192, -7], device="cuda")
+    target = targets.repeat((shape[0] * shape[1] + 5) // 6)[: shape[0] * shape[1]]
+    target = target.reshape(shape[:-1])
+    for reduce_loss, overwrite_input in ((False, True), (True, False)):
+        logits = (values.contiguous() if overwrite_input else values.detach()).requires_grad_()
+        reference = values.double().requires_grad_()
+        loss, argmax = parallel_cross_entropy(
+            logits,
+            target,
+            label_smoothing=label_smoothing,
+            reduce_loss=reduce_loss,
+            ignore_idx=-7,
+            overwrite_input=overwrite_input,
+            return_argmax=True,
+            stable=stable,
+        )
+        ref_loss = torch.nn.functional.cross_entropy(
+            reference.reshape(-1, shape[-1]),
+            target.flatten(),
+            ignore_index=-7,
+            label_smoothing=label_smoothing,
+            reduction="mean" if reduce_loss else "none",
+        ).reshape_as(loss)
+        upstream = torch.full_like(loss, 0.37) if reduce_loss else torch.randn_like(loss)
+        loss.backward(upstream)
+        ref_loss.backward(upstream.double())
+        torch.testing.assert_close(loss.double(), ref_loss, rtol=1e-5, atol=0)
+        # Smoothed target derivatives can subtract quantities of order one.
+        normalizer = int((target != -7).sum()) if reduce_loss else 1
+        torch.testing.assert_close(
+            logits.grad,
+            reference.grad.to(dtype),
+            rtol=1e-5 if dtype == torch.float32 else 0.008,
+            atol=1e-7 / normalizer,
+        )
+        torch.testing.assert_close(argmax, values.argmax(-1))
+
+
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+@pytest.mark.parametrize("shape", [(128, 1, 4096), (96, 1, 4096), (128, 1, 4000)])
+@pytest.mark.parametrize("fp8_dtype", ["e4m3", "e5m2"])
+@pytest.mark.parametrize("label_smoothing", [0.0, 0.1, 1.0])
+@pytest.mark.parametrize("reduce_loss", [False, True])
+def test_stable_cross_entropy_mxfp8_grad(
+    shape, fp8_dtype, label_smoothing, reduce_loss, mxfp8_kernel_launches
+):
+    """Fused and fallback MXFP8 paths quantize the stable BF16 gradient identically."""
+    torch.manual_seed(123)
+    values = torch.zeros(shape, dtype=torch.bfloat16, device="cuda")
+    target = torch.randint(0, shape[-1], shape[:-1], device="cuda")
+    margins = torch.tensor([18.0, 40.0, 70.0, -18.0], device="cuda")
+    rows = torch.arange(shape[0], device="cuda")
+    values.reshape(-1, shape[-1])[rows, target.flatten()] = margins[rows % 4].to(values.dtype)
+    target[:3] = -100
+    loss_grad = (
+        torch.full((1,), 0.37, device="cuda")
+        if reduce_loss
+        else torch.linspace(-0.5, 1.5, shape[0], device="cuda").reshape(shape[:-1])
+    )
+
+    def run(grad_quantizer):
+        logits = values.clone().requires_grad_()
+        loss = parallel_cross_entropy(
+            logits,
+            target,
+            label_smoothing,
+            reduce_loss,
+            grad_quantizer=grad_quantizer,
+            stable=True,
+        )
+        (grad,) = torch.autograd.grad(loss, logits, loss_grad)
+        return loss, grad
+
+    quantizer = MXFP8Quantizer(_MXFP8_DTYPES[fp8_dtype])
+    expected_loss, expected_grad = run(None)
+    launches = mxfp8_kernel_launches.launches
+    loss, grad = run(quantizer)
+    assert mxfp8_kernel_launches.launches - launches == int(shape[0] == 128 and shape[-1] == 4096)
+    torch.testing.assert_close(loss, expected_loss, rtol=0, atol=0)
+    _assert_same_mxfp8_bytes(grad, quantizer(expected_grad))
