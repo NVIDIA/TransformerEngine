@@ -16,8 +16,8 @@ namespace jax {
 std::string RebuildCudnnAttentionPlan(std::string_view description) {
   pybind11::gil_scoped_acquire gil;
   try {
-    const auto module = pybind11::module_::import(
-        "transformer_engine.jax.cpp_extensions.cudnn_attention");
+    const auto module =
+        pybind11::module_::import("transformer_engine.jax.cpp_extensions.cudnn_attention");
     return module.attr("_rebuild_attention_plan")(pybind11::bytes(description)).cast<std::string>();
   } catch (const pybind11::error_already_set &error) {
     throw std::runtime_error(error.what());

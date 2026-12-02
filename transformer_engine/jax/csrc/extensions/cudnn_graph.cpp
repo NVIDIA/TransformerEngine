@@ -64,8 +64,8 @@ std::shared_ptr<Graph> GetGraph(cudnnHandle_t handle, ffi::Dictionary &attrs) {
   }
   int device;
   NVTE_CHECK_CUDA(cudaGetDevice(&device));
-  const auto key = GraphKey(Attribute<int64_t>(attrs, "graph_hash0"),
-                            Attribute<int64_t>(attrs, "graph_hash1"));
+  const auto key =
+      GraphKey(Attribute<int64_t>(attrs, "graph_hash0"), Attribute<int64_t>(attrs, "graph_hash1"));
   auto &cache = GetGraphCache();
   const auto device_key = std::to_string(device) + ":" + key;
   std::unique_lock<std::mutex> lock(cache.mutex);

@@ -519,9 +519,11 @@ def _run_fused_attn_subprocess(function, *args):
     command = [
         sys.executable,
         "-c",
-        "import json, sys; sys.path.insert(0, sys.argv[1]); "
-        "import test_fused_attn; "
-        "print(json.dumps(getattr(test_fused_attn, sys.argv[2])(*json.loads(sys.argv[3]))))",
+        (
+            "import json, sys; sys.path.insert(0, sys.argv[1]); "
+            "import test_fused_attn; "
+            "print(json.dumps(getattr(test_fused_attn, sys.argv[2])(*json.loads(sys.argv[3]))))"
+        ),
         os.path.dirname(os.path.abspath(__file__)),
         function,
         json.dumps(args),
@@ -555,9 +557,9 @@ def test_fused_attn_stablehlo_is_process_independent(different_gpus):
         _run_fused_attn_subprocess("_fused_attn_stablehlo_digest", ordinal)["digest"]
         for ordinal in ordinals
     ]
-    assert digests[0] == digests[1], (
-        f"cuDNN fused attention lowered differently in fresh processes using {device_description}"
-    )
+    assert (
+        digests[0] == digests[1]
+    ), f"cuDNN fused attention lowered differently in fresh processes using {device_description}"
 
 
 def _execute_fused_attn_with_empty_plan_cache():
