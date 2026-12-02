@@ -61,8 +61,7 @@ constexpr int kPackedWordsPerGroup = 2;
 static_assert(kTileRows == kPipelineStages * kStageRows);
 static_assert(kStageRows % kGroupSize == 0);
 
-// The mode is an int template parameter because nvcc mishandles the typedef'd C enum
-// NVTENVFP44Over6Mode as a template parameter type when generating host code.
+// The mode is an int to hackily work around a compilation error with C enum template args.
 template <int kMode, bool kErrUseFastMath>
 struct Config {
   static constexpr NVTENVFP44Over6Mode mode = static_cast<NVTENVFP44Over6Mode>(kMode);
