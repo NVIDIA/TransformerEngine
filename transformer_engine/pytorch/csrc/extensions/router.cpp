@@ -330,7 +330,7 @@ bool fused_topk_with_aux_loss_scores_is_supported(int num_experts, int topk,
   auto it = score_function_map.find(score_function);
   if (it == score_function_map.end()) return false;
   return nvte_fused_topk_with_aux_loss_scores_is_supported(
-             num_experts, topk, num_groups.value_or(-1), group_topk.value_or(-1), it->second) != 0;
+      num_experts, topk, num_groups.value_or(-1), group_topk.value_or(-1), it->second);
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> fused_topk_with_aux_loss_scores_fwd(

@@ -923,7 +923,7 @@ void nvte_cp_thd_read_half_tensor(const NVTETensor tensor, const NVTETensor cu_s
 }
 
 void nvte_cp_thd_second_half_lse_correction(NVTETensor lse, const NVTETensor lse_per_step,
-                                            const NVTETensor cu_seqlens, int lse_packed,
+                                            const NVTETensor cu_seqlens, bool lse_packed,
                                             cudaStream_t stream) {
   NVTE_API_CALL(nvte_thd_second_half_lse_correction);
   using namespace transformer_engine;
@@ -934,7 +934,7 @@ void nvte_cp_thd_second_half_lse_correction(NVTETensor lse, const NVTETensor lse
 }
 
 void nvte_cp_thd_read_second_half_lse(const NVTETensor lse, const NVTETensor cu_seqlens,
-                                      NVTETensor half_lse, int lse_packed,
+                                      NVTETensor half_lse, bool lse_packed,
                                       int second_half_lse_seqlen, cudaStream_t stream) {
   NVTE_API_CALL(nvte_thd_read_second_half_lse);
   using namespace transformer_engine;
@@ -947,7 +947,7 @@ void nvte_cp_thd_read_second_half_lse(const NVTETensor lse, const NVTETensor cu_
 void nvte_cp_thd_out_correction(NVTETensor out, const NVTETensor out_per_step,
                                 const NVTETensor old_lse, const NVTETensor lse,
                                 const NVTETensor lse_per_step, const NVTETensor cu_seqlens,
-                                int only_second_half, int lse_packed, cudaStream_t stream) {
+                                bool only_second_half, bool lse_packed, cudaStream_t stream) {
   NVTE_API_CALL(nvte_thd_out_correction);
   using namespace transformer_engine;
 

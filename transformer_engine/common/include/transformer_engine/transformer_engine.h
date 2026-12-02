@@ -482,7 +482,7 @@ void nvte_destroy_quantization_config(NVTEQuantizationConfig config);
  *
  *  \return A flag which indicates whether non-TN FP8 Gemm is supported or not.
  */
-int nvte_is_non_tn_fp8_gemm_supported(void);
+bool nvte_is_non_tn_fp8_gemm_supported(void);
 
 /*! \brief Performs a memset of the data at the given pointer and size in bytes.
  *

@@ -1707,7 +1707,7 @@ void fused_topk_with_score_function_backward_with_indices(
 }  // namespace transformer_engine
 
 void nvte_fused_topk_with_score_function_forward_v2(
-    const NVTETensor logits, int num_tokens, int num_experts, int topk, int use_pre_softmax,
+    const NVTETensor logits, int num_tokens, int num_experts, int topk, bool use_pre_softmax,
     int num_groups, int group_topk, float scaling_factor, int score_function,
     const NVTETensor expert_bias, NVTETensor probs, NVTETensor routing_map,
     NVTERoutingMapFormat routing_map_format, NVTETensor intermediate_output, cudaStream_t stream) {
@@ -1722,7 +1722,7 @@ void nvte_fused_topk_with_score_function_forward_v2(
 }
 
 void nvte_fused_topk_with_score_function_forward(
-    const NVTETensor logits, int num_tokens, int num_experts, int topk, int use_pre_softmax,
+    const NVTETensor logits, int num_tokens, int num_experts, int topk, bool use_pre_softmax,
     int num_groups, int group_topk, float scaling_factor, int score_function,
     const NVTETensor expert_bias, NVTETensor probs, NVTETensor routing_map,
     NVTETensor intermediate_output, cudaStream_t stream) {
@@ -1734,7 +1734,7 @@ void nvte_fused_topk_with_score_function_forward(
 }
 
 void nvte_fused_topk_with_score_function_forward_with_indices(
-    const NVTETensor logits, int num_tokens, int num_experts, int topk, int use_pre_softmax,
+    const NVTETensor logits, int num_tokens, int num_experts, int topk, bool use_pre_softmax,
     int num_groups, int group_topk, float scaling_factor, int score_function,
     const NVTETensor expert_bias, NVTETensor probs, NVTETensor topk_indices,
     NVTETensor intermediate_output, cudaStream_t stream) {
@@ -1824,9 +1824,10 @@ void nvte_fused_topk_with_score_function_backward_v2(const NVTETensor routing_ma
                                                      NVTERoutingMapFormat routing_map_format,
                                                      const NVTETensor intermediate_output,
                                                      const NVTETensor grad_probs, int num_tokens,
-                                                     int num_experts, int topk, int use_pre_softmax,
-                                                     float scaling_factor, int score_function,
-                                                     NVTETensor grad_logits, cudaStream_t stream) {
+                                                     int num_experts, int topk,
+                                                     bool use_pre_softmax, float scaling_factor,
+                                                     int score_function, NVTETensor grad_logits,
+                                                     cudaStream_t stream) {
   NVTE_API_CALL(nvte_fused_topk_with_score_function_backward_v2);
   using namespace transformer_engine;
   fused_router::fused_topk_with_score_function_backward(
@@ -1839,7 +1840,7 @@ void nvte_fused_topk_with_score_function_backward_v2(const NVTETensor routing_ma
 void nvte_fused_topk_with_score_function_backward(const NVTETensor routing_map,
                                                   const NVTETensor intermediate_output,
                                                   const NVTETensor grad_probs, int num_tokens,
-                                                  int num_experts, int topk, int use_pre_softmax,
+                                                  int num_experts, int topk, bool use_pre_softmax,
                                                   float scaling_factor, int score_function,
                                                   NVTETensor grad_logits, cudaStream_t stream) {
   NVTE_API_CALL(nvte_fused_topk_with_score_function_backward);
@@ -1850,7 +1851,7 @@ void nvte_fused_topk_with_score_function_backward(const NVTETensor routing_map,
 
 void nvte_fused_topk_with_score_function_backward_with_indices(
     const NVTETensor topk_indices, const NVTETensor intermediate_output,
-    const NVTETensor grad_probs, int num_tokens, int num_experts, int topk, int use_pre_softmax,
+    const NVTETensor grad_probs, int num_tokens, int num_experts, int topk, bool use_pre_softmax,
     float scaling_factor, int score_function, NVTETensor grad_logits, cudaStream_t stream) {
   NVTE_API_CALL(nvte_fused_topk_with_score_function_backward_with_indices);
   using namespace transformer_engine;

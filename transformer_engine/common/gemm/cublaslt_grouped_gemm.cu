@@ -1692,9 +1692,9 @@ size_t nvte_get_grouped_gemm_setup_workspace_size(size_t num_tensors) {
   return grouped_gemm_setup_workspace_size(num_tensors);
 }
 
-void nvte_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGroupedTensor B, int transb,
-                       const NVTEGroupedTensor C, NVTEGroupedTensor D, const NVTETensor alpha,
-                       const NVTETensor beta, NVTETensor workspace_setup,
+void nvte_grouped_gemm(const NVTEGroupedTensor A, bool transa, const NVTEGroupedTensor B,
+                       bool transb, const NVTEGroupedTensor C, NVTEGroupedTensor D,
+                       const NVTETensor alpha, const NVTETensor beta, NVTETensor workspace_setup,
                        NVTETensor workspace_cublas, NVTEGroupedMatmulConfig config,
                        cudaStream_t stream) {
   NVTE_API_CALL(nvte_grouped_gemm);
@@ -1769,7 +1769,7 @@ void nvte_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGroupedT
 }
 
 void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num_a_tensors,
-                                            int transa, const NVTEGroupedTensor B, int transb,
+                                            bool transa, const NVTEGroupedTensor B, bool transb,
                                             const NVTEGroupedTensor C, NVTEGroupedTensor D,
                                             const NVTETensor alpha, const NVTETensor beta,
                                             NVTETensor workspace_setup, NVTETensor workspace_cublas,
@@ -1915,8 +1915,8 @@ void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num
                        gemm_config, workspace.cublas_workspace_ptr, stream);
 }
 
-void nvte_grouped_gemm_with_discrete_out(const NVTEGroupedTensor A, int transa,
-                                         const NVTEGroupedTensor B, int transb,
+void nvte_grouped_gemm_with_discrete_out(const NVTEGroupedTensor A, bool transa,
+                                         const NVTEGroupedTensor B, bool transb,
                                          const NVTETensor *C_list, size_t num_c_tensors,
                                          NVTETensor *D_list, size_t num_d_tensors,
                                          const NVTETensor alpha, const NVTETensor beta,
@@ -2126,9 +2126,9 @@ void nvte_grouped_scaled_bias_add(const NVTEGroupedTensor output, const NVTEGrou
 
 #else  // CUBLAS_VERSION < CUBLAS_GROUPED_GEMM_VERSION
 
-void nvte_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGroupedTensor B, int transb,
-                       const NVTEGroupedTensor C, NVTEGroupedTensor D, const NVTETensor alpha,
-                       const NVTETensor beta, NVTETensor workspace_setup,
+void nvte_grouped_gemm(const NVTEGroupedTensor A, bool transa, const NVTEGroupedTensor B,
+                       bool transb, const NVTEGroupedTensor C, NVTEGroupedTensor D,
+                       const NVTETensor alpha, const NVTETensor beta, NVTETensor workspace_setup,
                        NVTETensor workspace_cublas, NVTEGroupedMatmulConfig config,
                        cudaStream_t stream) {
   NVTE_ERROR("nvte_grouped_gemm requires cuBLAS 13.3+, but compile-time cuBLAS version is ",
@@ -2136,7 +2136,7 @@ void nvte_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGroupedT
 }
 
 void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num_a_tensors,
-                                            int transa, const NVTEGroupedTensor B, int transb,
+                                            bool transa, const NVTEGroupedTensor B, bool transb,
                                             const NVTEGroupedTensor C, NVTEGroupedTensor D,
                                             const NVTETensor alpha, const NVTETensor beta,
                                             NVTETensor workspace_setup, NVTETensor workspace_cublas,
@@ -2147,8 +2147,8 @@ void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num
       CUBLAS_VERSION, ". Please upgrade to cuBLAS 13.3 (shipped with CUDA 13.2) or newer.");
 }
 
-void nvte_grouped_gemm_with_discrete_out(const NVTEGroupedTensor A, int transa,
-                                         const NVTEGroupedTensor B, int transb,
+void nvte_grouped_gemm_with_discrete_out(const NVTEGroupedTensor A, bool transa,
+                                         const NVTEGroupedTensor B, bool transb,
                                          const NVTETensor *C_list, size_t num_c_tensors,
                                          NVTETensor *D_list, size_t num_d_tensors,
                                          const NVTETensor alpha, const NVTETensor beta,

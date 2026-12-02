@@ -130,7 +130,7 @@ GemmParam CanonicalizeGemmInput(const transformer_engine::Tensor &A, const cubla
   // Set conditions for MXFP8 and NVFP4 gemm execution.
   const auto nvfp4 = is_nvfp_scaling(A.scaling_mode) && is_nvfp_scaling(B.scaling_mode);
   const auto mxfp8 = !nvfp4 && is_mxfp_scaling(A.scaling_mode) && is_mxfp_scaling(B.scaling_mode);
-  int is_nvte_non_tn_fp8_gemm_supported = 0;  // needed only for per tensor scaling
+  bool is_nvte_non_tn_fp8_gemm_supported = false;  // needed only for per tensor scaling
   if (is_tensor_scaling(A.scaling_mode) || is_tensor_scaling(B.scaling_mode)) {
     is_nvte_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
   }
@@ -1004,7 +1004,7 @@ void nvte_cublas_gemm(const NVTETensor A, const NVTETensor B, NVTETensor D, cons
               math_sm_count, 0, 0, false, nullptr, stream);
 }
 
-void nvte_cublas_gemm_v2(int transa, int transb, const float *alpha, const NVTETensor A,
+void nvte_cublas_gemm_v2(bool transa, bool transb, const float *alpha, const NVTETensor A,
                          const NVTETensor B, const float *beta, const NVTETensor C, NVTETensor D,
                          NVTETensor workspace, NVTEMatmulConfig config, cudaStream_t stream) {
   NVTE_API_CALL(nvte_cublas_gemm_v2);

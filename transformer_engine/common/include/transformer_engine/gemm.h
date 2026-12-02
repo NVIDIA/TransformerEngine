@@ -214,7 +214,7 @@ void nvte_cublas_gemm(const NVTETensor A, const NVTETensor B, NVTETensor D, cons
  *  \param[in]  config    Additional configuration.
  *  \param[in]  stream    CUDA stream used for the operation.
  */
-void nvte_cublas_gemm_v2(int transa, int transb, const float *alpha, const NVTETensor A,
+void nvte_cublas_gemm_v2(bool transa, bool transb, const float *alpha, const NVTETensor A,
                          const NVTETensor B, const float *beta, const NVTETensor C, NVTETensor D,
                          NVTETensor workspace, NVTEMatmulConfig config, cudaStream_t stream);
 
@@ -248,7 +248,7 @@ void nvte_cublas_gemm_v2(int transa, int transb, const float *alpha, const NVTET
  *  \param[in]  config       Additional configuration.
  *  \param[in]  stream       CUDA stream used for the operation.
  */
-void nvte_cublas_gemm_strided_batched(int transa, int transb, const float *alpha,
+void nvte_cublas_gemm_strided_batched(bool transa, bool transb, const float *alpha,
                                       const NVTETensor A, int batch_dim_a, const NVTETensor B,
                                       int batch_dim_b, const float *beta, const NVTETensor C,
                                       NVTETensor D, int batch_dim_d, NVTETensor workspace,
@@ -283,7 +283,7 @@ void nvte_cublas_gemm_strided_batched(int transa, int transb, const float *alpha
  *  \param[in]  config       Additional configuration.
  *  \param[in]  stream       CUDA stream used for the operation.
  */
-void nvte_cublas_gemm_strided_batched_mxfp8(int transa, int transb, const float *alpha,
+void nvte_cublas_gemm_strided_batched_mxfp8(bool transa, bool transb, const float *alpha,
                                             const NVTETensor A_data, const NVTETensor A_scale_inv,
                                             int batch_dim_a, const NVTETensor B_data,
                                             const NVTETensor B_scale_inv, int batch_dim_b,
@@ -475,9 +475,9 @@ void nvte_compute_grouped_tensor_offsets(const int64_t *first_dims, int64_t *off
  * - Shape compatibility: if transa=false, transb=false:
  *   - A[i]: (M[i], K[i]), B[i]: (K[i], N[i]), D[i]: (M[i], N[i])
  */
-void nvte_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGroupedTensor B, int transb,
-                       const NVTEGroupedTensor C, NVTEGroupedTensor D, const NVTETensor alpha,
-                       const NVTETensor beta, NVTETensor workspace_setup,
+void nvte_grouped_gemm(const NVTEGroupedTensor A, bool transa, const NVTEGroupedTensor B,
+                       bool transb, const NVTEGroupedTensor C, NVTEGroupedTensor D,
+                       const NVTETensor alpha, const NVTETensor beta, NVTETensor workspace_setup,
                        NVTETensor workspace_cublas, NVTEGroupedMatmulConfig config,
                        cudaStream_t stream);
 
@@ -503,7 +503,7 @@ void nvte_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGroupedT
  *  \param[in]  stream           CUDA stream for the operation.
  */
 void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num_a_tensors,
-                                            int transa, const NVTEGroupedTensor B, int transb,
+                                            bool transa, const NVTEGroupedTensor B, bool transb,
                                             const NVTEGroupedTensor C, NVTEGroupedTensor D,
                                             const NVTETensor alpha, const NVTETensor beta,
                                             NVTETensor workspace_setup, NVTETensor workspace_cublas,
@@ -532,8 +532,8 @@ void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num
 *  \param[in]  stream           CUDA stream for the operation.
 *  \note  All tensors in C_list and D_list must share the same dtype.
 */
-void nvte_grouped_gemm_with_discrete_out(const NVTEGroupedTensor A, int transa,
-                                         const NVTEGroupedTensor B, int transb,
+void nvte_grouped_gemm_with_discrete_out(const NVTEGroupedTensor A, bool transa,
+                                         const NVTEGroupedTensor B, bool transb,
                                          const NVTETensor *C_list, size_t num_c_tensors,
                                          NVTETensor *D_list, size_t num_d_tensors,
                                          const NVTETensor alpha, const NVTETensor beta,

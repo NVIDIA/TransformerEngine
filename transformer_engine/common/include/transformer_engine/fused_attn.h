@@ -765,7 +765,7 @@ void nvte_cu_seqlens_to_actual_seqlens(const NVTETensor cu_seqlens_q,
  *  \param[in]     offset_intragraph        Intragraph offset in RNG states. For use with CUDA Graphs.
  *  \param[in]     stream                   CUDA stream used for this operation.
  */
-void nvte_extract_seed_and_offset(int64_t *rng_state_ptr, int captured, int64_t *seed_ptr,
+void nvte_extract_seed_and_offset(int64_t *rng_state_ptr, bool captured, int64_t *seed_ptr,
                                   uint64_t seed_val, int64_t *offset_ptr, uint64_t offset_val,
                                   uint32_t offset_intragraph, cudaStream_t stream);
 
@@ -785,14 +785,14 @@ void nvte_extract_seed_and_offset(int64_t *rng_state_ptr, int captured, int64_t 
  *  \param[in]     max_ctx_len         Maximum context length.
  *  \param[in]     max_seq_len         Maximum sequence length.
  *  \param[in]     max_pages_per_seq   Maximum number of pages per sequence.
- *  \param[in]     is_non_paged        Whether the cache is paged or not.
+ *  \param[in]     is_non_paged        Whether the cache is non-paged.
  *  \param[in]     stream              CUDA stream used for this operation.
  */
 void nvte_copy_to_kv_cache(NVTETensor new_k, NVTETensor new_v, NVTETensor k_cache,
                            NVTETensor v_cache, NVTETensor page_table, NVTETensor cu_new_lens,
                            NVTETensor cu_cached_lens, NVTE_QKV_Format qkv_format, int b,
                            int max_ctx_len, int max_seq_len, int max_pages_per_seq,
-                           int is_non_paged, cudaStream_t stream);
+                           bool is_non_paged, cudaStream_t stream);
 
 /*!  \brief Extract the first half (half_idx=0) or second half (half_idx=1) of a THD tensor.
  *
@@ -818,7 +818,7 @@ void nvte_cp_thd_read_half_tensor(const NVTETensor tensor, const NVTETensor cu_s
  *  \param[in]     stream              CUDA stream used for this operation.
  */
 void nvte_cp_thd_second_half_lse_correction(NVTETensor lse, const NVTETensor lse_per_step,
-                                            const NVTETensor cu_seqlens, int lse_packed,
+                                            const NVTETensor cu_seqlens, bool lse_packed,
                                             cudaStream_t stream);
 
 /*!  \brief Read the second half of the softmax LSE (LogSumExp) for context parallelism.
@@ -833,7 +833,7 @@ void nvte_cp_thd_second_half_lse_correction(NVTETensor lse, const NVTETensor lse
  *  \param[in]     stream                   CUDA stream used for this operation.
  */
 void nvte_cp_thd_read_second_half_lse(const NVTETensor lse, const NVTETensor cu_seqlens,
-                                      NVTETensor half_lse, int lse_packed,
+                                      NVTETensor half_lse, bool lse_packed,
                                       int second_half_lse_seqlen, cudaStream_t stream);
 
 /*!  \brief Correct the THD format output of context parallelism in forward pass.
@@ -853,7 +853,7 @@ void nvte_cp_thd_read_second_half_lse(const NVTETensor lse, const NVTETensor cu_
 void nvte_cp_thd_out_correction(NVTETensor out, const NVTETensor out_per_step,
                                 const NVTETensor old_lse, const NVTETensor lse,
                                 const NVTETensor lse_per_step, const NVTETensor cu_seqlens,
-                                int only_second_half, int lse_packed, cudaStream_t stream);
+                                bool only_second_half, bool lse_packed, cudaStream_t stream);
 
 /*!  \brief Update the two halves of each packed THD sequence during context-parallel backward.
  *
