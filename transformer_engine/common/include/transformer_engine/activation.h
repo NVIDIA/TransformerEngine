@@ -28,6 +28,7 @@ extern "C" {
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 
+#ifdef __cplusplus
 enum class NVTE_Activation_Type {
   GELU,
   GEGLU,
@@ -42,6 +43,7 @@ enum class NVTE_Activation_Type {
   SREGLU,
   CLAMPED_SWIGLU
 };
+#endif
 
 /*! \brief Computes the GeLU activation of the input.
  *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,

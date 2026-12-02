@@ -1037,12 +1037,12 @@ NVTEScalingMode nvte_tensor_scaling_mode(const NVTETensor tensor) {
 }
 
 void nvte_tensor_pack_create(NVTETensorPack *pack) {
-  transformer_engine::TensorAllocator::instance().Allocate(NVTE_DELAYED_TENSOR_SCALING,
-                                                           pack->tensors, pack->MAX_SIZE);
+  transformer_engine::TensorAllocator::instance().Allocate(
+      NVTE_DELAYED_TENSOR_SCALING, pack->tensors, NVTE_TENSOR_PACK_MAX_SIZE);
 }
 
 void nvte_tensor_pack_destroy(NVTETensorPack *pack) {
-  transformer_engine::TensorAllocator::instance().Free(pack->tensors, pack->MAX_SIZE);
+  transformer_engine::TensorAllocator::instance().Free(pack->tensors, NVTE_TENSOR_PACK_MAX_SIZE);
 }
 
 void nvte_zero_tensor(const NVTETensor tensor, cudaStream_t stream) {

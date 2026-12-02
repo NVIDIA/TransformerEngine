@@ -11,7 +11,7 @@
 #ifndef TRANSFORMER_ENGINE_UTILS_H_
 #define TRANSFORMER_ENGINE_UTILS_H_
 
-#include <cuda_runtime.h>
+#include <cuda_runtime_api.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <transformer_engine/transformer_engine.h>

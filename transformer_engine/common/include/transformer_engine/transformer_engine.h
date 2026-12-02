@@ -12,19 +12,20 @@
 #define TRANSFORMER_ENGINE_TRANSFORMER_ENGINE_H_
 
 #include <cuda_runtime_api.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#include <transformer_engine/nvfp4/4over6.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#include <transformer_engine/nvfp4/4over6.h>
-
 /*! \enum NVTEDType
  *  \brief TE datatype.
  */
-enum NVTEDType {
+typedef enum NVTEDType {
   kNVTEByte = 0,         /*!< Byte */
   kNVTEInt16 = 1,        /*!< 16-bit integer */
   kNVTEInt32 = 2,        /*!< 32-bit integer */
@@ -38,35 +39,35 @@ enum NVTEDType {
   kNVTEFloat4E2M1 = 10,  /*!< 4-bit float (E2M1) */
   kNVTEFloat8UE5M3 = 11, /*!< 8-bit float (UE5M3) */
   kNVTENumTypes          /*!< Number of supported types */
-};
+} NVTEDType;
 
 /*! \struct NVTEShape
  *  \brief Shape of the tensor.
  */
-struct NVTEShape {
+typedef struct NVTEShape {
   /*! \brief Shape data, with ndim valid elements. */
   size_t data[15];
   /*! \brief Number of dimensions. */
   size_t ndim;
-};
+} NVTEShape;
 
 /*! \struct NVTEBasicTensor
  *  \brief A basic tensor type used to populate parameters of NVTETensor.
  *  It does not own the memory it points to.
  */
-struct NVTEBasicTensor {
+typedef struct NVTEBasicTensor {
   /*! Pointer to data buffer. */
   void *data_ptr;
   /*! Data type. */
   NVTEDType dtype;
   /*! Tensor shape. */
   NVTEShape shape;
-};
+} NVTEBasicTensor;
 
 /*! \enum NVTETensorParam
  *  \brief Indicates the kind of the tensor parameter to set/get.
  */
-enum NVTETensorParam {
+typedef enum NVTETensorParam {
   kNVTERowwiseData = 0,            /*!< Data usable in rowwise manner */
   kNVTEColumnwiseData = 1,         /*!< Data usable in columnwise manner */
   kNVTEScale = 2,                  /*!< Scale tensor */
@@ -98,12 +99,12 @@ enum NVTETensorParam {
    */
   kNVTENVFP4E4M3Max = 9,
   kNVTENumTensorParams
-};
+} NVTETensorParam;
 
 /*! \enum NVTEScalingMode
  * \brief Tensor data format.
  */
-enum NVTEScalingMode {
+typedef enum NVTEScalingMode {
   /*! Either an unquantized tensor or an FP8 tensor with per-tensor scaling
    *
    * Not necessary used for delayed tensor scaling. The unintuitive
@@ -123,7 +124,7 @@ enum NVTEScalingMode {
    * rowwise or columnwise direction */
   NVTE_NVFP4_1D_SCALING = 4,
   NVTE_INVALID_SCALING = 100
-};
+} NVTEScalingMode;
 
 /*! \brief TE Tensor type
  *
@@ -372,14 +373,15 @@ NVTEScalingMode nvte_tensor_scaling_mode(const NVTETensor tensor);
 /*! \struct NVTETensorPack
     \brief Pack of tensors, generally used for auxiliary outputs.
  */
-struct NVTETensorPack {
-  /*! Max number of tensors in the pack. Assumed <= 10. */
-  static const int MAX_SIZE = 10;
+/*! Max number of tensors in an NVTETensorPack. */
+#define NVTE_TENSOR_PACK_MAX_SIZE 10
+
+typedef struct NVTETensorPack {
   /*! Wrappers of tensors. They do not hold the associated memory. */
-  NVTETensor tensors[MAX_SIZE];
-  /*! Actual number of tensors in the pack, 0 <= size <= MAX_SIZE. */
-  size_t size = 0;
-};
+  NVTETensor tensors[NVTE_TENSOR_PACK_MAX_SIZE];
+  /*! Actual number of tensors in the pack, 0 <= size <= NVTE_TENSOR_PACK_MAX_SIZE. */
+  size_t size;
+} NVTETensorPack;
 
 /*! \brief Create `tensors` in NVTETensorPack.
  */
@@ -395,7 +397,7 @@ typedef void *NVTEQuantizationConfig;
 /*! \enum NVTEQuantizationConfigAttribute
  * \brief Type of option for tensor quantization.
  */
-enum NVTEQuantizationConfigAttribute {
+typedef enum NVTEQuantizationConfigAttribute {
   /*! Whether to force power of 2 scales */
   kNVTEQuantizationConfigForcePow2Scales = 0,
   /*! Small value to add to amax for numerical stability */
@@ -437,12 +439,12 @@ enum NVTEQuantizationConfigAttribute {
   /*! Whether to use 2D block scaling for MXFP8 */
   kNVTEQuantizationConfigMXFP82DQuantization = 10,
   kNVTEQuantizationConfigNumAttributes
-};
+} NVTEQuantizationConfigAttribute;
 
 /*! \brief Create a new quantization config.
  *  \return A new quantization config.
  */
-NVTEQuantizationConfig nvte_create_quantization_config();
+NVTEQuantizationConfig nvte_create_quantization_config(void);
 
 /*! \brief Query an option in quantization config.
  *
@@ -480,7 +482,7 @@ void nvte_destroy_quantization_config(NVTEQuantizationConfig config);
  *
  *  \return A flag which indicates whether non-TN FP8 Gemm is supported or not.
  */
-int nvte_is_non_tn_fp8_gemm_supported();
+int nvte_is_non_tn_fp8_gemm_supported(void);
 
 /*! \brief Performs a memset of the data at the given pointer and size in bytes.
  *
@@ -569,7 +571,7 @@ typedef void *NVTEGroupedTensor;
 /*! \enum NVTEGroupedTensorParam
  *  \brief Indicates the kind of the grouped tensor parameter to set/get.
  */
-enum NVTEGroupedTensorParam {
+typedef enum NVTEGroupedTensorParam {
   kNVTEGroupedRowwiseData = 0,        /*!< Data usable in rowwise manner */
   kNVTEGroupedColumnwiseData = 1,     /*!< Data usable in columnwise manner */
   kNVTEGroupedScale = 2,              /*!< Scale tensor */
@@ -586,7 +588,7 @@ enum NVTEGroupedTensorParam {
   kNVTEGroupedRowScaledNVFP4 =
       11, /*!< Whether NVFP4 data uses row scaling instead of tensor scaling */
   kNVTENumGroupedTensorParams
-};
+} NVTEGroupedTensorParam;
 
 /* EXPERIMENTAL FEATURE AND SUBJECT TO CHANGE. */
 /*! \brief Create a new TE grouped tensor.

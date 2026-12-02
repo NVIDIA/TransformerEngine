@@ -24,7 +24,7 @@
 
 using namespace std::placeholders;
 
-bool nvte_built_with_cublasmp() {
+bool nvte_built_with_cublasmp(void) {
 #ifdef NVTE_WITH_CUBLASMP
   return true;
 #else

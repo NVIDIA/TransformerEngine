@@ -1219,9 +1219,11 @@ namespace transformer_engine {
 
 using cublasHandleManager = detail::HandleManager<cublasLtHandle_t, CreateCublasHandle>;
 
-void nvte_cublas_handle_init() { auto _ = cublasHandleManager::Instance().GetHandle(); }
-
 }  //  namespace transformer_engine
+
+void nvte_cublas_handle_init(void) {
+  auto _ = transformer_engine::cublasHandleManager::Instance().GetHandle();
+}
 
 void nvte_multi_tensor_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor *D,
                             const NVTETensor *bias, NVTETensor *pre_gelu_out, const int num_gemms,

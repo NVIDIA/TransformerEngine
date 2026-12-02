@@ -17,10 +17,10 @@
 /*! \enum NVTENVFP44Over6Mode
  * \brief Method for NVFP4 4over6 quantization.
  */
-enum NVTENVFP44Over6Mode {
+typedef enum NVTENVFP44Over6Mode {
   kNVTENVFP44Over6Disabled = 0, /*!< 4over6 is not applied */
   kNVTENVFP44Over6MinMAE = 1,   /*!< Select the candidate with lower mean absolute error */
   kNVTENVFP44Over6MinMSE = 2,   /*!< Select the candidate with lower mean squared error */
-};
+} NVTENVFP44Over6Mode;
 
 #endif  // TRANSFORMER_ENGINE_NVFP4_4OVER6_H_

@@ -26,7 +26,7 @@ extern "C" {
  *   or padded to the same length, and `THD`-based layouts are used when sequences have
  *   different lengths in a batch. `Paged_KV`-based layouts are used for paged attention.
  */
-enum NVTE_QKV_Layout {
+typedef enum NVTE_QKV_Layout {
   NVTE_SB3HD = 0,                    /*!< SB3HD layout */
   NVTE_SBH3D = 1,                    /*!< SBH3D layout */
   NVTE_SBHD_SB2HD = 2,               /*!< SBHD_SB2HD layout */
@@ -54,12 +54,12 @@ enum NVTE_QKV_Layout {
   NVTE_Paged_KV_THD_SBHD_SBHD = 24,  /*!< Paged_KV_THD_SBHD_SBHD layout */
   NVTE_BHSD_BHSD_BHSD = 25,          /*!< BHSD_BHSD_BHSD layout */
   NVTE_QKV_Layout_NOT_SET,           /*!< Not set */
-};
+} NVTE_QKV_Layout;
 
 /*! \enum NVTE_QKV_Layout_Group
  *  \brief QKV layout groups
  */
-enum NVTE_QKV_Layout_Group {
+typedef enum NVTE_QKV_Layout_Group {
   /*! 3HD QKV layouts, i.e. BS3HD, SB3HD, T3HD */
   NVTE_3HD = 0,
   /*! H3D QKV layouts, i.e. BSH3D, SBH3D, TH3D */
@@ -74,12 +74,12 @@ enum NVTE_QKV_Layout_Group {
   NVTE_Paged_KV_HD_HD_HD = 5,
   /*! SD_SD_SD QKV layouts, e.g. BHSD_BHSD_BHSD */
   NVTE_SD_SD_SD = 6,
-};
+} NVTE_QKV_Layout_Group;
 
 /*! \enum NVTE_QKV_Format
  *  \brief QKV formats
  */
-enum NVTE_QKV_Format {
+typedef enum NVTE_QKV_Format {
   /*! SBHD QKV format, i.e. SB3HD, SBH3D, SBHD_SB2HD, SBHD_SBH2D, SBHD_SBHD_SBHD, Paged_KV_SBHD_SBHD_SBHD */
   NVTE_SBHD = 0,
   /*! BSHD QKV format, i.e. BS3HD, BSH3D, BSHD_BS2HD, BSHD_BSH2D, BSHD_BSHD_BSHD, Paged_KV_BSHD_BSHD_BSHD */
@@ -98,12 +98,12 @@ enum NVTE_QKV_Format {
   NVTE_BHSD = 7,
   /*! Not set */
   NVTE_QKV_Format_NOT_SET,
-};
+} NVTE_QKV_Format;
 
 /*! \enum NVTE_Bias_Type
  *  \brief Bias types
  */
-enum NVTE_Bias_Type {
+typedef enum NVTE_Bias_Type {
   /*! No bias */
   NVTE_NO_BIAS = 0,
   /*! Bias before scale */
@@ -112,12 +112,12 @@ enum NVTE_Bias_Type {
   NVTE_POST_SCALE_BIAS = 2,
   /*! ALiBi */
   NVTE_ALIBI = 3,
-};
+} NVTE_Bias_Type;
 
 /*! \enum NVTE_Mask_Type
  *  \brief Attention mask types
  */
-enum NVTE_Mask_Type {
+typedef enum NVTE_Mask_Type {
   /*! No masking */
   NVTE_NO_MASK = 0,
   /*! Padding attention mask */
@@ -130,7 +130,7 @@ enum NVTE_Mask_Type {
   NVTE_CAUSAL_BOTTOM_RIGHT_MASK = 4,
   /*! Padding and causal attention mask (aligned to the bottom right corner) */
   NVTE_PADDING_CAUSAL_BOTTOM_RIGHT_MASK = 5,
-};
+} NVTE_Mask_Type;
 
 /*! \enum NVTE_Softmax_Type
  *  \brief Attention softmax types as described in
@@ -141,26 +141,26 @@ enum NVTE_Mask_Type {
  *  NVTE_LEARNABLE_SOFTMAX: S[:,j,:,i] = exp(S[:,j,:,i])/(exp(alpha[j]) + sum(exp(S[:,j,:,:]), dim=-1)),
  *  where alpha is a learnable parameter of shape [H].
  */
-enum NVTE_Softmax_Type {
+typedef enum NVTE_Softmax_Type {
   /*! Vanilla softmax */
   NVTE_VANILLA_SOFTMAX = 0,
   /*! Off-by-one softmax */
   NVTE_OFF_BY_ONE_SOFTMAX = 1,
   /*! Learnable softmax */
   NVTE_LEARNABLE_SOFTMAX = 2,
-};
+} NVTE_Softmax_Type;
 
 /*! \enum NVTE_Fused_Attn_Backend
  *  \brief Fused attention backends
  */
-enum NVTE_Fused_Attn_Backend {
+typedef enum NVTE_Fused_Attn_Backend {
   /*! No supported backend */
   NVTE_No_Backend = -1,
   /*! cuDNN-based FP16/BF16 fused attention for any sequence length */
   NVTE_F16_arbitrary_seqlen = 1,
   /*! cuDNN-based FP8 fused attention */
   NVTE_FP8 = 2,
-};
+} NVTE_Fused_Attn_Backend;
 
 /*!  \brief Get QKV layout group for a given QKV layout.
  *
@@ -204,7 +204,7 @@ typedef void *NVTEFusedAttnConfig;
  *  that of the declaration fields and the `attr_sizes` array of `FusedAttnConfig`. New fields
  *  may be appended at the end, and existing fields are never reordered, removed, or resized.
  */
-enum NVTEFusedAttnConfigAttribute {
+typedef enum NVTEFusedAttnConfigAttribute {
   // Basic attention settings
   kNVTEFusedAttnConfigIsTraining = 0,
   kNVTEFusedAttnConfigDeterministic,
@@ -255,7 +255,7 @@ enum NVTEFusedAttnConfigAttribute {
   kNVTEFusedAttnConfigBiasSeqlenKV,
   // Number of attributes
   kNVTEFusedAttnConfigNumAttributes
-};
+} NVTEFusedAttnConfigAttribute;
 
 /*! \brief Create a fused-attention configuration.
  *
@@ -299,7 +299,7 @@ typedef void *NVTEFusedAttnFwdParams;
  *  that of the declaration fields and the `attr_sizes` array of `FusedAttnFwdParams`. New fields
  *  may be appended at the end, and existing fields are never reordered, removed, or resized.
  */
-enum NVTEFusedAttnFwdParamsAttribute {
+typedef enum NVTEFusedAttnFwdParamsAttribute {
   // Tensor handles
   kNVTEFusedAttnFwdParamsQ = 0,
   kNVTEFusedAttnFwdParamsK,
@@ -338,7 +338,7 @@ enum NVTEFusedAttnFwdParamsAttribute {
   kNVTEFusedAttnFwdParamsStream,
   // Number of attributes
   kNVTEFusedAttnFwdParamsNumAttributes
-};
+} NVTEFusedAttnFwdParamsAttribute;
 
 /*! \brief Create a fused-attention forward-parameter object.
  *
@@ -382,7 +382,7 @@ typedef void *NVTEFusedAttnBwdParams;
  *  that of the declaration fields and the `attr_sizes` array of `FusedAttnBwdParams`. New fields
  *  may be appended at the end, and existing fields are never reordered, removed, or resized.
  */
-enum NVTEFusedAttnBwdParamsAttribute {
+typedef enum NVTEFusedAttnBwdParamsAttribute {
   // Tensor handles
   kNVTEFusedAttnBwdParamsQ = 0,
   kNVTEFusedAttnBwdParamsK,
@@ -425,7 +425,7 @@ enum NVTEFusedAttnBwdParamsAttribute {
   kNVTEFusedAttnBwdParamsStream,
   // Number of attributes
   kNVTEFusedAttnBwdParamsNumAttributes
-};
+} NVTEFusedAttnBwdParamsAttribute;
 
 /*! \brief Create a fused-attention backward-parameter object.
  *
@@ -804,7 +804,7 @@ void nvte_copy_to_kv_cache(NVTETensor new_k, NVTETensor new_v, NVTETensor k_cach
  *  \param[in]     half_idx            Whether to read first or second half of input tensor.
  *  \param[in]     stream              CUDA stream used for this operation.
  */
-void nvte_cp_thd_read_half_tensor(const NVTETensor &tensor, const NVTETensor &cu_seqlens,
+void nvte_cp_thd_read_half_tensor(const NVTETensor tensor, const NVTETensor cu_seqlens,
                                   NVTETensor half, int half_idx, cudaStream_t stream);
 
 /*!  \brief Correct the second half of the softmax LSE (LogSumExp) for context parallelism.
@@ -817,8 +817,8 @@ void nvte_cp_thd_read_half_tensor(const NVTETensor &tensor, const NVTETensor &cu
  *  \param[in]     lse_packed          Whether or not lse_per_step is packed.
  *  \param[in]     stream              CUDA stream used for this operation.
  */
-void nvte_cp_thd_second_half_lse_correction(NVTETensor lse, const NVTETensor &lse_per_step,
-                                            const NVTETensor &cu_seqlens, int lse_packed,
+void nvte_cp_thd_second_half_lse_correction(NVTETensor lse, const NVTETensor lse_per_step,
+                                            const NVTETensor cu_seqlens, int lse_packed,
                                             cudaStream_t stream);
 
 /*!  \brief Read the second half of the softmax LSE (LogSumExp) for context parallelism.
@@ -832,7 +832,7 @@ void nvte_cp_thd_second_half_lse_correction(NVTETensor lse, const NVTETensor &ls
  *  \param[in]     second_half_lse_seqlen   Sequence length.
  *  \param[in]     stream                   CUDA stream used for this operation.
  */
-void nvte_cp_thd_read_second_half_lse(const NVTETensor &lse, const NVTETensor &cu_seqlens,
+void nvte_cp_thd_read_second_half_lse(const NVTETensor lse, const NVTETensor cu_seqlens,
                                       NVTETensor half_lse, int lse_packed,
                                       int second_half_lse_seqlen, cudaStream_t stream);
 
@@ -850,9 +850,9 @@ void nvte_cp_thd_read_second_half_lse(const NVTETensor &lse, const NVTETensor &c
  *  \param[in]     lse_packed            Whether or the softmax LSE is in packed format.
  *  \param[in]     stream                CUDA stream used for this operation.
  */
-void nvte_cp_thd_out_correction(NVTETensor out, const NVTETensor &out_per_step,
-                                const NVTETensor &old_lse, const NVTETensor &lse,
-                                const NVTETensor &lse_per_step, const NVTETensor &cu_seqlens,
+void nvte_cp_thd_out_correction(NVTETensor out, const NVTETensor out_per_step,
+                                const NVTETensor old_lse, const NVTETensor lse,
+                                const NVTETensor lse_per_step, const NVTETensor cu_seqlens,
                                 int only_second_half, int lse_packed, cudaStream_t stream);
 
 /*!  \brief Update the two halves of each packed THD sequence during context-parallel backward.
@@ -873,8 +873,8 @@ void nvte_cp_thd_out_correction(NVTETensor out, const NVTETensor &out_per_step,
  *  \param[in]     second_half         Operation for each sequence's second half.
  *  \param[in]     stream              CUDA stream used for this operation.
  */
-void nvte_cp_thd_grad_correction(NVTETensor grad, const NVTETensor &grad_per_step,
-                                 const NVTETensor &cu_seqlens, const char *first_half,
+void nvte_cp_thd_grad_correction(NVTETensor grad, const NVTETensor grad_per_step,
+                                 const NVTETensor cu_seqlens, const char *first_half,
                                  const char *second_half, cudaStream_t stream);
 
 /*!  \brief Generate partitioned indices for inputs in THD format.
@@ -888,7 +888,7 @@ void nvte_cp_thd_grad_correction(NVTETensor grad, const NVTETensor &grad_per_ste
  *  \param[in]     rank                Device ID for current device.
  *  \param[in]     stream              CUDA stream used for this operation.
  */
-void nvte_cp_thd_get_partitioned_indices(const NVTETensor &cu_seqlens, NVTETensor output,
+void nvte_cp_thd_get_partitioned_indices(const NVTETensor cu_seqlens, NVTETensor output,
                                          int total_tokens, int world_size, int rank,
                                          cudaStream_t stream);
 
@@ -904,7 +904,7 @@ void nvte_cp_thd_get_partitioned_indices(const NVTETensor &cu_seqlens, NVTETenso
  *  \param[in]     total_tokens  Total padded tokens (= inp.shape[0]).
  *  \param[in]     stream        CUDA stream used for this operation.
  */
-void nvte_thd_sequence_order_to_cp_rank_order(const NVTETensor &inp, const NVTETensor &cu_seqlens,
+void nvte_thd_sequence_order_to_cp_rank_order(const NVTETensor inp, const NVTETensor cu_seqlens,
                                               NVTETensor out, int world_size, int total_tokens,
                                               cudaStream_t stream);
 
@@ -920,7 +920,7 @@ void nvte_thd_sequence_order_to_cp_rank_order(const NVTETensor &inp, const NVTET
  *  \param[in]     total_tokens  Total padded tokens (= inp.shape[0]).
  *  \param[in]     stream        CUDA stream used for this operation.
  */
-void nvte_thd_cp_rank_order_to_sequence_order(const NVTETensor &inp, const NVTETensor &cu_seqlens,
+void nvte_thd_cp_rank_order_to_sequence_order(const NVTETensor inp, const NVTETensor cu_seqlens,
                                               NVTETensor out, int world_size, int total_tokens,
                                               cudaStream_t stream);
 
@@ -936,9 +936,9 @@ void nvte_thd_cp_rank_order_to_sequence_order(const NVTETensor &inp, const NVTET
  *  \param[in]     total_tokens        Total padded tokens (= inp.shape[0]).
  *  \param[in]     stream              CUDA stream used for this operation.
  */
-void nvte_thd_copy_valid_tokens_from_per_split_to_rank_local(const NVTETensor &inp,
-                                                             const NVTETensor &cu_seqlens_padded,
-                                                             const NVTETensor &cu_seqlens,
+void nvte_thd_copy_valid_tokens_from_per_split_to_rank_local(const NVTETensor inp,
+                                                             const NVTETensor cu_seqlens_padded,
+                                                             const NVTETensor cu_seqlens,
                                                              NVTETensor out, int total_tokens,
                                                              cudaStream_t stream);
 

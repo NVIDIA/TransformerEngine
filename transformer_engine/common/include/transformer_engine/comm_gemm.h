@@ -40,13 +40,13 @@ extern "C" {
 
 typedef struct NVTECommGemmCtx NVTECommGemmCtx;
 
-enum NVTECommGemmAlgoType {
+typedef enum NVTECommGemmAlgoType {
   kNVTECommGemmAlgoDefault = 0,
   kNVTECommGemmAlgoSplitP2P = 1,
   kNVTECommGemmAlgoSplitMulticast = 2,
   kNVTECommGemmAlgoAtomicP2P = 3,
   kNVTECommGemmAlgoAtomicMulticast = 4
-};
+} NVTECommGemmAlgoType;
 
 /*! \brief Create a comm-gemm context.
  *
@@ -175,6 +175,12 @@ void* nvte_comm_gemm_workspace(NVTECommGemmCtx* ctx, size_t* size);
  *          Transformer Engine has not been built with cuBLASMp support.
  */
 int nvte_cublasmp_version(void);
+
+/*! \brief Check if Transformer Engine is built with cuBLASMp.
+ *
+ *  \return True if Transformer Engine is built with cuBLASMp.
+ */
+bool nvte_built_with_cublasmp(void);
 
 #ifdef __cplusplus
 }  // extern "C"

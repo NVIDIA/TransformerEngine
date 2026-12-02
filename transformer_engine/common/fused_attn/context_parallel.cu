@@ -912,7 +912,7 @@ void thd_copy_valid_tokens_from_per_split_to_rank_local(const Tensor &inp,
 }  // namespace context_parallel
 }  // namespace transformer_engine
 
-void nvte_cp_thd_read_half_tensor(const NVTETensor &tensor, const NVTETensor &cu_seqlens,
+void nvte_cp_thd_read_half_tensor(const NVTETensor tensor, const NVTETensor cu_seqlens,
                                   NVTETensor half, int half_idx, cudaStream_t stream) {
   NVTE_API_CALL(nvte_thd_read_half_tensor);
   using namespace transformer_engine;
@@ -922,8 +922,8 @@ void nvte_cp_thd_read_half_tensor(const NVTETensor &tensor, const NVTETensor &cu
                                          *convertNVTETensorCheck(half), half_idx, stream);
 }
 
-void nvte_cp_thd_second_half_lse_correction(NVTETensor lse, const NVTETensor &lse_per_step,
-                                            const NVTETensor &cu_seqlens, int lse_packed,
+void nvte_cp_thd_second_half_lse_correction(NVTETensor lse, const NVTETensor lse_per_step,
+                                            const NVTETensor cu_seqlens, int lse_packed,
                                             cudaStream_t stream) {
   NVTE_API_CALL(nvte_thd_second_half_lse_correction);
   using namespace transformer_engine;
@@ -933,7 +933,7 @@ void nvte_cp_thd_second_half_lse_correction(NVTETensor lse, const NVTETensor &ls
       *convertNVTETensorCheck(cu_seqlens), lse_packed, stream);
 }
 
-void nvte_cp_thd_read_second_half_lse(const NVTETensor &lse, const NVTETensor &cu_seqlens,
+void nvte_cp_thd_read_second_half_lse(const NVTETensor lse, const NVTETensor cu_seqlens,
                                       NVTETensor half_lse, int lse_packed,
                                       int second_half_lse_seqlen, cudaStream_t stream) {
   NVTE_API_CALL(nvte_thd_read_second_half_lse);
@@ -944,9 +944,9 @@ void nvte_cp_thd_read_second_half_lse(const NVTETensor &lse, const NVTETensor &c
       *convertNVTETensorCheck(half_lse), lse_packed, second_half_lse_seqlen, stream);
 }
 
-void nvte_cp_thd_out_correction(NVTETensor out, const NVTETensor &out_per_step,
-                                const NVTETensor &old_lse, const NVTETensor &lse,
-                                const NVTETensor &lse_per_step, const NVTETensor &cu_seqlens,
+void nvte_cp_thd_out_correction(NVTETensor out, const NVTETensor out_per_step,
+                                const NVTETensor old_lse, const NVTETensor lse,
+                                const NVTETensor lse_per_step, const NVTETensor cu_seqlens,
                                 int only_second_half, int lse_packed, cudaStream_t stream) {
   NVTE_API_CALL(nvte_thd_out_correction);
   using namespace transformer_engine;
@@ -958,8 +958,8 @@ void nvte_cp_thd_out_correction(NVTETensor out, const NVTETensor &out_per_step,
       lse_packed, stream);
 }
 
-void nvte_cp_thd_grad_correction(NVTETensor grad, const NVTETensor &grad_per_step,
-                                 const NVTETensor &cu_seqlens, const char *first_half,
+void nvte_cp_thd_grad_correction(NVTETensor grad, const NVTETensor grad_per_step,
+                                 const NVTETensor cu_seqlens, const char *first_half,
                                  const char *second_half, cudaStream_t stream) {
   NVTE_API_CALL(nvte_thd_grad_correction);
   using namespace transformer_engine;
@@ -972,7 +972,7 @@ void nvte_cp_thd_grad_correction(NVTETensor grad, const NVTETensor &grad_per_ste
       *convertNVTETensorCheck(cu_seqlens), first_half_str, second_half_str, stream);
 }
 
-void nvte_cp_thd_get_partitioned_indices(const NVTETensor &cu_seqlens, NVTETensor output,
+void nvte_cp_thd_get_partitioned_indices(const NVTETensor cu_seqlens, NVTETensor output,
                                          int total_tokens, int world_size, int rank,
                                          cudaStream_t stream) {
   NVTE_API_CALL(nvte_thd_get_partitioned_indices);
@@ -983,7 +983,7 @@ void nvte_cp_thd_get_partitioned_indices(const NVTETensor &cu_seqlens, NVTETenso
                                                 world_size, rank, stream);
 }
 
-void nvte_thd_sequence_order_to_cp_rank_order(const NVTETensor &inp, const NVTETensor &cu_seqlens,
+void nvte_thd_sequence_order_to_cp_rank_order(const NVTETensor inp, const NVTETensor cu_seqlens,
                                               NVTETensor out, int world_size, int total_tokens,
                                               cudaStream_t stream) {
   NVTE_API_CALL(nvte_thd_sequence_order_to_cp_rank_order);
@@ -994,7 +994,7 @@ void nvte_thd_sequence_order_to_cp_rank_order(const NVTETensor &inp, const NVTET
       *convertNVTETensorCheck(out), world_size, false, total_tokens, stream);
 }
 
-void nvte_thd_cp_rank_order_to_sequence_order(const NVTETensor &inp, const NVTETensor &cu_seqlens,
+void nvte_thd_cp_rank_order_to_sequence_order(const NVTETensor inp, const NVTETensor cu_seqlens,
                                               NVTETensor out, int world_size, int total_tokens,
                                               cudaStream_t stream) {
   NVTE_API_CALL(nvte_thd_cp_rank_order_to_sequence_order);
@@ -1005,9 +1005,9 @@ void nvte_thd_cp_rank_order_to_sequence_order(const NVTETensor &inp, const NVTET
       *convertNVTETensorCheck(out), world_size, true, total_tokens, stream);
 }
 
-void nvte_thd_copy_valid_tokens_from_per_split_to_rank_local(const NVTETensor &inp,
-                                                             const NVTETensor &cu_seqlens_padded,
-                                                             const NVTETensor &cu_seqlens,
+void nvte_thd_copy_valid_tokens_from_per_split_to_rank_local(const NVTETensor inp,
+                                                             const NVTETensor cu_seqlens_padded,
+                                                             const NVTETensor cu_seqlens,
                                                              NVTETensor out, int total_tokens,
                                                              cudaStream_t stream) {
   NVTE_API_CALL(nvte_thd_copy_valid_tokens_from_per_split_to_rank_local);

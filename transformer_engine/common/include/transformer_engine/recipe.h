@@ -58,10 +58,11 @@ void nvte_delayed_scaling_recipe_amax_and_scale_update(
  *
  *  \param[in] amax_reduction_buffer    The contiguous buffer used for amax reduction.
  *                                      Shape: [num_scales * num_tensors]
- *  \param[in,out] amax_histories       List of amax histories of maximum absolute values.
+ *  \param[in,out] amax_histories       Array of amax histories of maximum absolute values.
  *                                      Shape: num_tensors x [history_length, num_scales]
- *  \param[in,out] scales               List of scaling factors for casting to FP8.
+ *  \param[in,out] scales               Array of scaling factors for casting to FP8.
  *                                      Shape: num_tensors x [num_scales]
+ *  \param[in] num_tensors              Number of tensors in amax_histories and scales.
  *  \param[in] amax_compute_algo        Method to reduce amax history. Options are "max" and
  *                                      "most_recent".
  *  \param[in] fp8_dtype                FP8 datatype.
@@ -69,9 +70,9 @@ void nvte_delayed_scaling_recipe_amax_and_scale_update(
  *  \param[in] stream                   CUDA stream.
  */
 void nvte_delayed_scaling_recipe_amax_and_scale_update_after_reduction(
-    const NVTETensor amax_reduction_buffer, std::vector<NVTETensor> amax_histories,
-    std::vector<NVTETensor> scales, const char* amax_compute_algo, NVTEDType fp8_dtype,
-    float margin, cudaStream_t stream);
+    const NVTETensor amax_reduction_buffer, NVTETensor* amax_histories, NVTETensor* scales,
+    size_t num_tensors, const char* amax_compute_algo, NVTEDType fp8_dtype, float margin,
+    cudaStream_t stream);
 
 /*! \brief Compute an FP8 tensor's amax.
  *

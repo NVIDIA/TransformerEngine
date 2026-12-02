@@ -52,13 +52,10 @@ void fused_amax_and_scale_update_after_reduction(const at::Tensor& amax_reductio
                                   scale_shape};
     nvte_set_tensor_param_v2(te_scales[i], kNVTERowwiseData, &scale_data, sizeof(scale_data));
   }
-  // The recipe function takes std::vector<NVTETensor> by value, so
-  // construct fresh vectors from the batches.
   nvte_delayed_scaling_recipe_amax_and_scale_update_after_reduction(
-      makeTransformerEngineTensor(amax_reduction_buffer).data(),
-      std::vector<NVTETensor>(te_amax_histories.begin(), te_amax_histories.end()),
-      std::vector<NVTETensor>(te_scales.begin(), te_scales.end()), amax_compute_algo.c_str(),
-      static_cast<NVTEDType>(fp8_dtype), margin, at::cuda::getCurrentCUDAStream());
+      makeTransformerEngineTensor(amax_reduction_buffer).data(), te_amax_histories.data(),
+      te_scales.data(), num_tensors, amax_compute_algo.c_str(), static_cast<NVTEDType>(fp8_dtype),
+      margin, at::cuda::getCurrentCUDAStream());
 }
 
 }  // namespace transformer_engine::pytorch

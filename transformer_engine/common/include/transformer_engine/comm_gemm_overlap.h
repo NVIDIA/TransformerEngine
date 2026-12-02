@@ -7,6 +7,10 @@
 #ifndef TRANSFORMER_ENGINE_COMMON_COMM_GEMM_OVERLAP_H_
 #define TRANSFORMER_ENGINE_COMMON_COMM_GEMM_OVERLAP_H_
 
+#ifndef __cplusplus
+#error "comm_gemm_overlap.h is a C++ header"
+#endif
+
 #include <cuda.h>
 #include <cuda_fp8.h>
 #include <nccl.h>
@@ -18,12 +22,6 @@
 #include "common/comm_gemm_overlap/userbuffers/userbuffers.h"
 
 #define NVTE_COMM_OVERLAP_MAX_STREAMS 3
-
-/* \brief Check if TE is built with cuBLASMp.
- *
- * \return True if TE is built with cuBLASMp.
- */
-bool nvte_built_with_cublasmp();
 
 namespace transformer_engine {
 

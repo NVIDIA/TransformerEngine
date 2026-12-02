@@ -13,17 +13,19 @@
 
 #include "transformer_engine.h"
 
-/*! \namespace transformer_engine
- */
-namespace transformer_engine {
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /*! \brief TE/JAX cudaGraph requires the cuDNN initialization to happen outside of the capturing
  * region. This function is a helper to call cudnnCreate() which allocate memory for the handle.
  * The function will be called in the initialize() phase of the related XLA custom calls.
  */
 
-void nvte_cudnn_handle_init();
+void nvte_cudnn_handle_init(void);
 
-}  // namespace transformer_engine
+#ifdef __cplusplus
+}  // extern "C"
+#endif
 
 #endif  // TRANSFORMER_ENGINE_CUDNN_H_

@@ -7,9 +7,6 @@
 #ifndef TRANSFORMER_ENGINE_SOFTMAX_H_
 #define TRANSFORMER_ENGINE_SOFTMAX_H_
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-
 #include "transformer_engine.h"
 
 #ifdef __cplusplus

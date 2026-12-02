@@ -28,7 +28,7 @@ typedef void *NVTEGroupedMatmulConfig;
 /*! \enum NVTEMatmulConfigAttribute
  * \brief Type of option for matrix multiplication.
  */
-enum NVTEMatmulConfigAttribute {
+typedef enum NVTEMatmulConfigAttribute {
   /*! Bias tensor
    *
    * If provided, the bias tensor is applied in the GEMM epilogue.
@@ -63,12 +63,12 @@ enum NVTEMatmulConfigAttribute {
    */
   kNVTEMatmulConfigAlphaBetaOnDevice = 7,
   kNVTEMatmulConfigNumAttributes
-};
+} NVTEMatmulConfigAttribute;
 
 /*! \enum NVTEGroupedMatmulConfigAttribute
  * \brief Type of option for grouped matrix multiplication.
  */
-enum NVTEGroupedMatmulConfigAttribute {
+typedef enum NVTEGroupedMatmulConfigAttribute {
   /*! Average M dimension hint
    *
    * Optional hint for average M dimension across all matrices in the group.
@@ -95,13 +95,13 @@ enum NVTEGroupedMatmulConfigAttribute {
   /*! Split accumulator mode. Only taken into account on Hopper. Default: true. */
   kNVTEGroupedMatmulConfigUseSplitAccumulator = 4,
   kNVTEGroupedMatmulConfigNumAttributes
-};
+} NVTEGroupedMatmulConfigAttribute;
 
 /*! \brief Get the cuBLASLt version that Transformer Engine was built against. */
-int nvte_get_cublaslt_build_version();
+int nvte_get_cublaslt_build_version(void);
 
 /*! \brief Create a matrix multiplication configuration. */
-NVTEMatmulConfig nvte_create_matmul_config();
+NVTEMatmulConfig nvte_create_matmul_config(void);
 
 /*! \brief Query an option in matrix multiplication configuration.
  *
@@ -131,7 +131,7 @@ void nvte_set_matmul_config_attribute(NVTEMatmulConfig config, NVTEMatmulConfigA
 void nvte_destroy_matmul_config(NVTEMatmulConfig config);
 
 /*! \brief Create a grouped matrix multiplication configuration. */
-NVTEGroupedMatmulConfig nvte_create_grouped_matmul_config();
+NVTEGroupedMatmulConfig nvte_create_grouped_matmul_config(void);
 
 /*! \brief Query an option in grouped matrix multiplication configuration.
  *
@@ -557,6 +557,12 @@ void nvte_grouped_bias_add(const NVTEGroupedTensor output, const NVTEGroupedTens
 void nvte_grouped_scaled_bias_add(const NVTEGroupedTensor output, const NVTEGroupedTensor bias,
                                   const NVTETensor scale, cudaStream_t stream);
 
+/*! \brief TE/JAX cudaGraph requires the cuBLAS initialization to happen outside of the capturing
+ * region. This function is a helper to call cublasCreate() which allocate memory for the handle.
+ * The function will be called in the initialize phase of the related XLA custom calls.
+ */
+void nvte_cublas_handle_init(void);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus
@@ -566,13 +572,6 @@ void nvte_grouped_scaled_bias_add(const NVTEGroupedTensor output, const NVTEGrou
 /*! \namespace transformer_engine
  */
 namespace transformer_engine {
-
-/*! \brief TE/JAX cudaGraph requires the cuBLAS initialization to happen outside of the capturing
- * region. This function is a helper to call cublasCreate() which allocate memory for the handle.
- * The function will be called in the initialize phase of the related XLA custom calls.
- */
-
-void nvte_cublas_handle_init();
 
 /*! \struct MatmulConfigWrapper
  *  \brief C++ wrapper for NVTEMatmulConfig.
