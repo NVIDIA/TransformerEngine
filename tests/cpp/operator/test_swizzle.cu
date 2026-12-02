@@ -856,8 +856,10 @@ void performTestGroupedSwizzleMXFP8Variable(const std::vector<std::pair<size_t, 
     auto output = std::make_unique<Tensor>("output_" + std::to_string(i), shape,
                                            DType::kFloat8E4M3, true, true,
                                            NVTE_MXFP8_1D_SCALING);
-    fillUniform(input.get());
-    fillUniform(output.get());
+    input->fill_uniform_rowwise_scale_inv();
+    input->fill_uniform_columnwise_scale_inv();
+    output->fill_uniform_rowwise_scale_inv();
+    output->fill_uniform_columnwise_scale_inv();
 
     // Zero padding
     input->to_cpu();
@@ -893,8 +895,7 @@ void performTestGroupedSwizzleMXFP8Variable(const std::vector<std::pair<size_t, 
                                        grouped_output.get_handle(),
                                        0);
 
-  cudaDeviceSynchronize();
-  NVTE_CHECK_CUDA(cudaGetLastError());
+  NVTE_CHECK_CUDA(cudaDeviceSynchronize());
 
   // Verification
   size_t row_offset = 0;
@@ -904,6 +905,11 @@ void performTestGroupedSwizzleMXFP8Variable(const std::vector<std::pair<size_t, 
     const NVTEShape col_shape = input_tensors[i]->columnwise_scale_inv_shape();
     const size_t row_numel = row_shape.data[0] * row_shape.data[1];
     const size_t col_numel = col_shape.data[0] * col_shape.data[1];
+    if (shapes[i].first == 0 || shapes[i].second == 0) {
+      ASSERT_EQ(row_numel, 0);
+      ASSERT_EQ(col_numel, 0);
+      continue;
+    }
 
     std::vector<uint8_t> output_row_host(row_numel);
     std::vector<uint8_t> output_col_host(col_numel);
@@ -955,7 +961,7 @@ INSTANTIATE_TEST_SUITE_P(
     // Case 3: Mixed small/irregular shapes.
     std::vector<std::pair<size_t, size_t>>{{200, 160}, {33, 64}, {1, 32}},
 
-    // Case 4: Large workload to verify persistent grid
+    // Case 4: Large uniform shape group
     std::vector<std::pair<size_t, size_t>>(10, {4096, 4096}),
 
     // Case 5: Variable M, Uniform K (Semi-variable)
@@ -968,6 +974,32 @@ INSTANTIATE_TEST_SUITE_P(
     return "VariableShapes_" + std::to_string(info.index) + "_N" + std::to_string(info.param.size());
   }
 );
+
+TEST(SwizzleTest, GroupedVariablePersistentGrid) {
+  int device;
+  cudaDeviceProp properties;
+  NVTE_CHECK_CUDA(cudaGetDevice(&device));
+  NVTE_CHECK_CUDA(cudaGetDeviceProperties(&properties, device));
+
+  // The variable-shape kernel launches 32 x 32 threads per CTA.
+  constexpr size_t threads_per_block = 32 * 32;
+  const size_t max_grid_blocks = static_cast<size_t>(properties.multiProcessorCount) *
+                                 (properties.maxThreadsPerMultiProcessor / threads_per_block);
+
+  // Each wide tensor needs more columnwise CTAs than the grid can hold, with two
+  // outer tiles per logical CTA. The first tensor has one inner tile and the
+  // second has two, so a CTA crossing that boundary reuses shared memory with a
+  // different layout.
+  const size_t wide_tiles = 4 * test::divide_round_up(max_grid_blocks, size_t{2}) + 2;
+  const size_t width = wide_tiles * MAT_TILE_DIM_K;
+  // The tall tensor alone has twice the maximum grid size in rowwise work.
+  const size_t height = 2 * max_grid_blocks * MAT_TILE_DIM_M;
+  performTestGroupedSwizzleMXFP8Variable({{128, width}, {160, width}, {height, 96}});
+}
+
+TEST(SwizzleTest, GroupedVariableEmptyTensors) {
+  performTestGroupedSwizzleMXFP8Variable({{128, 160}, {0, 160}, {160, 160}, {160, 0}, {96, 96}});
+}
 
 class SwizzleGroupedTestSuite
     : public ::testing::TestWithParam<std::tuple<int, size_t, size_t>> {};

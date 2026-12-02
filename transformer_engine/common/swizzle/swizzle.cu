@@ -2366,6 +2366,7 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
 
       int num_tiles_m = padded_m / SF_TILE_DIM_M;
       int num_tiles_k = padded_k / SF_TILE_DIM_K;
+      if (num_tiles_m == 0 || num_tiles_k == 0) continue;
 
       int vec_load_size = (rowwise ? ((num_tiles_k - 1) % 4 + 1) : ((num_tiles_m - 1) % 4 + 1));
       if (vec_load_size == 3) vec_load_size = 1;
@@ -2406,6 +2407,7 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
 
       int num_tiles_m = padded_m / SF_TILE_DIM_M;
       int num_tiles_k = padded_k / SF_TILE_DIM_K;
+      if (num_tiles_m == 0 || num_tiles_k == 0) continue;
 
       vec_load_size = (rowwise ? ((num_tiles_k - 1) % 4 + 1) : ((num_tiles_m - 1) % 4 + 1));
       if (vec_load_size == 3) vec_load_size = 1;
@@ -2437,6 +2439,9 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
     const int original_K = static_cast<int>(DIVUP(K, static_cast<size_t>(MXFP8_BLOCK_SIZE)));
     const bool padding_m = (block_y == grid_dim_y - 1) && (original_M < padded_m);
     const bool padding_k = (block_x == grid_dim_x - 1) && (original_K < padded_k);
+
+    // Finish reading s_total_blocks or the previous tile before reusing shared memory.
+    __syncthreads();
 
     if (rowwise) {
       if (vec_load_size == 4) {
@@ -2477,9 +2482,8 @@ int grouped_swizzle_variable_max_active_blocks_per_sm(int device_id) {
   NVTE_CHECK(0 <= device_id && device_id < cuda::num_devices(), "invalid CUDA device ID");
 
   auto init = [&]() {
-    constexpr int metadata_shmem = sizeof(int);  // s_total_blocks
-    constexpr int dynamic_smem_size =
-        TB_DIM * 4 * SF_TILE_DIM_M * SF_TILE_DIM_K * sizeof(int8_t) + metadata_shmem;
+    constexpr int dynamic_smem_size = TB_DIM * 4 * SF_TILE_DIM_M * SF_TILE_DIM_K * sizeof(int8_t);
+    static_assert(dynamic_smem_size >= sizeof(int));  // s_total_blocks aliases tile storage.
     int max_active_blocks_per_sm;
     NVTE_CHECK_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
         &max_active_blocks_per_sm,
@@ -2642,9 +2646,7 @@ void swizzle_grouped_scaling_factors(const GroupedTensor* input, GroupedTensor* 
     constexpr int SF_TILE_DIM_M = 128;
     constexpr int SF_TILE_DIM_K = 4;
     const dim3 block_size(TB_DIM, TB_DIM);
-    const int max_slm_size = TB_DIM * 4 * SF_TILE_DIM_M * SF_TILE_DIM_K * sizeof(int8_t);
-    const int metadata_shmem = sizeof(int);  // s_total_blocks
-    const int dynamic_smem_size = max_slm_size + metadata_shmem;
+    constexpr int dynamic_smem_size = TB_DIM * 4 * SF_TILE_DIM_M * SF_TILE_DIM_K * sizeof(int8_t);
 
     size_t common_m = input->all_same_first_dim() ? input->get_common_first_dim() : 0;
     size_t common_k = input->all_same_last_dim() ? input->get_common_last_dim() : 0;
