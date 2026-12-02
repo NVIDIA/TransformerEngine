@@ -28,6 +28,7 @@ from transformer_engine.common.CuTeDSL.utils_nvfp4 import (
     pack_row_block,
     row_major,
     thread_tile,
+    with_int32_row_stride,
 )
 from transformer_engine.common.CuTeDSL.philox_rng import (
     BLOCK_PHILOX_FOLD_SUPPORTED,
@@ -101,15 +102,20 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
         mS_col: Optional[cute.Tensor],
     ) -> Boolean:
         cls = NVFP4QuantizeRowwiseG2RKernel
-        M = mX.shape[0]
+        M, K = mX.shape
         tiler, _ = cls._tv_layout()
         # Rows fit grid.y at one tile per CTA, and the 32-byte loads and 8-byte stores are
         # aligned (rows and columns are multiples of 32, so only the bases matter).
-        return (
+        eligible = (
             cute.ceil_div(M, tiler[0]) <= cls._MAX_GRID_Y
             and mX.iterator.toint() % 32 == 0
             and mO_row.iterator.toint() % 8 == 0
         )
+        if cutlass.const_expr(cfg.USE_STOCHASTIC_ROUNDING):
+            # SR addresses rows with 32-bit strides (see kernel), so every element offset must
+            # fit in an Int32; larger inputs go to the g2s kernel.
+            eligible = eligible and Int64(M) * K < 2**31
+        return eligible
 
     def __init__(self, cfg: NVFP4QuantizeConfig):
         self.cfg = cfg
@@ -187,6 +193,13 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
         ROWS = self._VAL[0]  # a thread's rows in a tile, one 32-byte load each
         tidx, _, _ = cute.arch.thread_idx()
         bidx, bidy, _ = cute.arch.block_idx()
+        if cutlass.const_expr(STOCHASTIC):
+            # SR is issue-bound, and 32-bit row strides address rows in fewer instructions than
+            # CuTe's 64-bit layout math; they need the size limit in eligible_to_dispatch. Rows
+            # start on a whole block.
+            mX = with_int32_row_stride(mX, BLOCK)
+            mO_row = with_int32_row_stride(mO_row, BLOCK)
+            mS_row = with_int32_row_stride(mS_row)
         K = mX.shape[1]
 
         # TV layouts. The block layout maps the same threads onto the tile's 16-element blocks,

@@ -144,12 +144,12 @@ def extract_quantized_output(out, shape, rowwise, columnwise):
     return parts
 
 
-def run_test_case(shape, rowwise, columnwise, row_scaled=False, x=None):
+def run_test_case(shape, rowwise, columnwise, row_scaled=False, x=None, stochastic_rounding=False):
     """Assert the CuTeDSL and CUDA backends produce bit-identical outputs for the same input."""
     if x is None:
         x = generate_input(shape)
     fast_math = os.environ.get("NVTE_USE_FAST_MATH", "0") == "1"
-    quantizer = make_quantizer(rowwise, columnwise, row_scaled)
+    quantizer = make_quantizer(rowwise, columnwise, row_scaled, stochastic_rounding)
 
     set_cutedsl_backend(False)
     out_cuda = quantize(quantizer, x)
@@ -163,7 +163,7 @@ def run_test_case(shape, rowwise, columnwise, row_scaled=False, x=None):
         set_cutedsl_backend(False)
 
     # Guard against a silent CUDA fallback, which would compare CUDA against itself.
-    key = get_cfg_key(False, fast_math, row_scaled, columnwise)
+    key = get_cfg_key(stochastic_rounding, fast_math, row_scaled, columnwise)
     assert (
         tvm_ffi.get_global_func(key, allow_missing=True) is not None
     ), f"CuTeDSL kernel not registered for {key}; the backend fell back to CUDA"
@@ -224,6 +224,25 @@ def test_bidimensional_g2r_grid_y_overflow_uses_g2s():
     """The rowwise + columnwise g2r kernel covers 64 rows per CTA, so this shape needs
     grid.y = 65536 and the g2s kernel must serve it."""
     run_test_case((64 * 65536, 32), True, True)
+
+
+@pytest.mark.skipif(
+    device_compute_capability()[0] != 10, reason="CuTeDSL stochastic rounding needs SM 10.x"
+)
+def test_rowwise_g2r_stochastic_rounding_int32_overflow_uses_g2s():
+    """Under stochastic rounding the rowwise g2r kernel uses 32-bit row strides and takes only
+    inputs under 2**31 elements, so the g2s kernel must serve this one. Its elements are E2M1
+    values and every block holds a 6.0, which makes the encode coefficient exactly 1.0 and
+    stochastic rounding exact, so the backends must agree byte for byte."""
+    rows, cols = 65536 + 32, 32768
+    e2m1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device="cuda")
+    e2m1 = torch.cat([-e2m1[1:], e2m1])
+    g = torch.Generator(device="cuda").manual_seed(SEED)
+    # 32 random rows repeated down the matrix, so no full-size temporary is needed.
+    x = e2m1[torch.randint(0, len(e2m1), (32, cols), device="cuda", generator=g)]
+    x[:, ::NVFP4_BLOCK_SIZE] = 6.0
+    x = x.to(torch.bfloat16).repeat(rows // 32, 1)
+    run_test_case((rows, cols), True, False, x=x, stochastic_rounding=True)
 
 
 @pytest.mark.parametrize("flag_is_set", [True, False], ids=["noop-set", "noop-clear"])

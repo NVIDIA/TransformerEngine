@@ -8,7 +8,7 @@ from typing import Optional
 
 import cutlass
 from cutlass import cute
-from cutlass import BFloat16, Float32, Float8E4M3FN, Int64, Uint32
+from cutlass import BFloat16, Float32, Float8E4M3FN, Int32, Int64, Uint32
 
 from transformer_engine.common.CuTeDSL.utils import (
     BFLOAT16_MAX,
@@ -357,6 +357,13 @@ def row_major(shape) -> cute.Layout:
 def thread_tile(tensor: cute.Tensor, tiler, tv_layout: cute.Layout, tile, tidx) -> cute.Tensor:
     """Thread tidx's values of tensor in the tile at tile coordinate tile."""
     return cute.composition(cute.local_tile(tensor, tiler, tile), tv_layout)[tidx, None]
+
+
+def with_int32_row_stride(tensor: cute.Tensor, divby: int = 1) -> cute.Tensor:
+    """A row-major 2D tensor with a 32-bit row stride, known to be a multiple of divby, so its
+    offsets take 32-bit math. Every element offset of tensor must fit in an Int32."""
+    row_stride = cute.assume(Int32(tensor.layout.stride[0]), divby=divby)
+    return cute.make_tensor(tensor.iterator, cute.make_layout(tensor.shape, stride=(row_stride, 1)))
 
 
 @cute.jit
