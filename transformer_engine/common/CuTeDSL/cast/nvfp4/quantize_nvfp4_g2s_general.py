@@ -62,6 +62,251 @@ prmt_lo_u32 = make_prmt_u32(0x5410)
 prmt_hi_u32 = make_prmt_u32(0x7632)
 
 
+@cute.jit
+def rowwise_tile(
+    sX_tile: cute.Tensor,  # (TILE, TILE) bf16 SMEM input tile
+    sO_tile: cute.Tensor,  # (TILE, TILE/2) u8 SMEM staged rowwise output
+    sS_tile: cute.Tensor,  # (TILE, TILE/16) e4m3 SMEM staged scales of the tile
+    cX_tile: Optional[cute.Tensor],  # (TILE, TILE) input coordinates (ROW_SCALED_NVFP4 only)
+    mAmaxRow: cute.Tensor,  # per-row amax (ROW_SCALED_NVFP4) or the global amax (unused here)
+    S_enc: Float32,  # global rowwise encode scale (ignored when ROW_SCALED_NVFP4)
+    rows: Int32,  # input rows
+    rng,
+    THREADS: cutlass.Constexpr[int],
+    USE_FAST_MATH: cutlass.Constexpr[bool],
+    USE_STOCHASTIC_ROUNDING: cutlass.Constexpr[bool],
+    ROW_SCALED_NVFP4: cutlass.Constexpr[bool],
+):
+    """Quantize one SMEM tile rowwise: a thread owns one 16-element scaling block per
+    iteration, so the block amax never leaves the thread. Mirrors rowwise_scaling in the
+    CUDA kernel, including the bank-group stagger of the two 16-byte reads per block."""
+    BLOCK = NVFP4_BLOCK_SCALING_SIZE
+    TILE = cute.size(sX_tile, mode=[1])
+    PACK_SIZE = 8  # elements per vectorized SMEM access
+    WAVES = BLOCK // PACK_SIZE  # 2
+    # Threads that span the 32 4-byte SMEM banks at 16 bf16 per thread (the rowwise swizzle).
+    THREADS_PER_BANK = (32 * 4 * 8) // 4 // BLOCK  # 16
+    tidx, _, _ = cute.arch.thread_idx()
+    bank_group = (tidx % 32) // THREADS_PER_BANK  # which 16-byte wave this thread starts on
+
+    if cutlass.const_expr(USE_FAST_MATH):
+        sf_type = BFloat16
+    else:
+        sf_type = Float32
+
+    # TV layouts: TILE / 16 threads cover a row's blocks, so THREADS of them cover a band of
+    # rows, which the tile repeats every iteration. A thread holds one block: its input, the u32
+    # words of its output (8 nibbles each) and its scale.
+    THREADS_X = TILE // BLOCK  # 4
+    thr_layout = cute.make_layout((THREADS // THREADS_X, THREADS_X), stride=(THREADS_X, 1))
+    tiler, tv = cute.make_layout_tv(thr_layout, cute.make_layout((1, BLOCK), stride=(BLOCK, 1)))
+    out_tiler, tv_out = cute.make_layout_tv(
+        thr_layout, cute.make_layout((1, WAVES), stride=(WAVES, 1))
+    )
+    scale_tiler, tv_scale = cute.make_layout_tv(thr_layout, cute.make_layout((1, 1)))
+    sO_u32 = cute.recast_tensor(sO_tile, Uint32)
+
+    for it in cutlass.range_constexpr(TILE // tiler[0]):
+        # This thread's block, as (element, pack): each pack one 16-byte vectorized SMEM access.
+        sX_thread = cute.composition(cute.local_tile(sX_tile, tiler, (it, 0)), tv)[tidx, None]
+        sX_packs = cute.zipped_divide(sX_thread, (PACK_SIZE,))
+        sO_thread = cute.composition(cute.local_tile(sO_u32, out_tiler, (it, 0)), tv_out)[
+            tidx, None
+        ]
+        sS_thread = cute.composition(cute.local_tile(sS_tile, scale_tiler, (it, 0)), tv_scale)[
+            tidx, None
+        ]
+
+        # Read this thread's scaling block, one staggered 8-element wave at a time, and
+        # accumulate the block amax as packed bf16 pairs (max.xorsign.abs.bf16x2).
+        rX = cute.make_rmem_tensor((PACK_SIZE, WAVES), BFloat16)
+        rX_u32 = cute.recast_tensor(rX, Uint32)  # (PACK_SIZE / 2, WAVES)
+        amax_2x = zero_b32()
+        for w in cutlass.range_constexpr(WAVES):
+            pack = (w + bank_group) % WAVES
+            cute.autovec_copy(sX_packs[None, pack], rX[None, w])
+            for j in cutlass.range_constexpr(PACK_SIZE // 2):
+                amax_2x = abs_max_x2_bf16(amax_2x, Int32(rX_u32[j, w]))
+        block_amax = cute.arch.fmax(
+            fabs_f32(x2_lo_to_f32_bf16(amax_2x)),
+            fabs_f32(x2_hi_to_f32_bf16(amax_2x)),
+        )
+
+        # The encode scale: global, or this row's own under row-scaled quantization. An
+        # out-of-bounds row (the CUDA kernel gives it encode scale 1.0) produces nothing
+        # observable -- its data rows are dropped by the output TMA and its scale rows are
+        # not flushed -- so the amax load clamps the index instead of branching.
+        if cutlass.const_expr(ROW_SCALED_NVFP4):
+            row, _ = cute.composition(cute.local_tile(cX_tile, tiler, (it, 0)), tv)[tidx, 0]
+            S_enc_block = compute_global_encode_sf(mAmaxRow[cutlass.min(row, rows - 1)])
+        else:
+            S_enc_block = S_enc
+
+        block_decode_sf = compute_block_decode_sf(block_amax, S_enc_block)
+        sS_thread[0] = block_decode_sf
+        coeff = compute_block_encode_sf(block_decode_sf, S_enc_block, sf_type)
+
+        # Scale and convert one wave (8 elements, one u32 of nibbles) at a time, storing to
+        # the same staggered pack the wave was read from. Each coefficient type gets the
+        # multiply the CUDA kernel pairs it with: an fma against a zero addend for the bf16
+        # one (which flushes a -0 product to +0, and E2M1 has a signed zero, so the
+        # instruction has to match) and a plain f32 multiply for the f32 one.
+        for w in cutlass.range_constexpr(WAVES):
+            pack = (w + bank_group) % WAVES
+            if cutlass.const_expr(USE_FAST_MATH):
+                coeff_f32 = coeff.to(Float32)
+                if cutlass.const_expr(USE_STOCHASTIC_ROUNDING):
+                    rbits03 = rng.get_rbits()
+                    rbits47 = rng.get_rbits()
+                    out = mul_cvt_bf16x8_to_fp4x8_sr(
+                        rX_u32[0, w],
+                        rX_u32[1, w],
+                        rX_u32[2, w],
+                        rX_u32[3, w],
+                        coeff_f32,
+                        rbits03,
+                        rbits47,
+                    )
+                else:
+                    out = mul_cvt_bf16x8_to_fp4x8(
+                        rX_u32[0, w], rX_u32[1, w], rX_u32[2, w], rX_u32[3, w], coeff_f32
+                    )
+            else:
+                scaled = []
+                for j in cutlass.range_constexpr(PACK_SIZE // 2):
+                    pair = Int32(rX_u32[j, w])
+                    scaled.append(x2_lo_to_f32_bf16(pair) * coeff)
+                    scaled.append(x2_hi_to_f32_bf16(pair) * coeff)
+                if cutlass.const_expr(USE_STOCHASTIC_ROUNDING):
+                    rbits03 = rng.get_rbits()
+                    rbits47 = rng.get_rbits()
+                    # pylint: disable-next=no-value-for-parameter
+                    out = cvt_f32x8_to_fp4x8_sr(*scaled, rbits03, rbits47)
+                else:
+                    out = cvt_f32x8_to_fp4x8(*scaled)  # pylint: disable=no-value-for-parameter
+            sO_thread[pack] = out
+
+
+@cute.jit
+def colwise_tile(
+    sX_tile: cute.Tensor,  # (TILE, TILE) bf16 SMEM input tile
+    sO_tile: cute.Tensor,  # (TILE, TILE/2) u8 SMEM staged transposed output
+    sS_tile: cute.Tensor,  # (TILE, TILE/16) e4m3 SMEM staged scales of the transposed tile
+    S_enc: Float32,
+    rng,
+    THREADS: cutlass.Constexpr[int],
+    USE_FAST_MATH: cutlass.Constexpr[bool],
+    USE_STOCHASTIC_ROUNDING: cutlass.Constexpr[bool],
+):
+    """Quantize one SMEM tile columnwise into the transposed staged output: a thread owns
+    two adjacent columns of one 16-row scaling block, read as bf16 pairs, with the block row
+    staggered by warp so consecutive lanes hit different SMEM rows (conflict-free 4-byte
+    reads). Mirrors colwise_scaling in the CUDA kernel."""
+    BLOCK = NVFP4_BLOCK_SCALING_SIZE
+    TILE = cute.size(sX_tile, mode=[0])
+    tidx, _, _ = cute.arch.thread_idx()
+    lane = tidx % 32
+    warp = tidx // 32
+
+    if cutlass.const_expr(USE_FAST_MATH):
+        sf_type = BFloat16
+    else:
+        sf_type = Float32
+
+    # TV layouts: thread l owns column pair l % pairs_per_row of row block l // pairs_per_row.
+    # The input is read as (row, column pair) words, 16 rows per thread; the output and scales
+    # are written transposed, as (column, row block), two columns per thread, the output one
+    # u64 per 16-element block.
+    pairs_per_row = TILE // 2
+    blocks = TILE // BLOCK
+    assert pairs_per_row * blocks == THREADS
+    _, tv_in = cute.make_layout_tv(
+        cute.make_layout((blocks, pairs_per_row), stride=(pairs_per_row, 1)),
+        cute.make_layout((BLOCK, 1)),
+    )
+    _, tv_out = cute.make_layout_tv(
+        cute.make_layout((pairs_per_row, blocks), stride=(1, pairs_per_row)),
+        cute.make_layout((2, 1)),
+    )
+    # The block row is staggered by warp, so consecutive lanes read different SMEM rows.
+    # TODO(kainingz): also start each thread at a different value (V0 or V8 of the output, and
+    # likewise for the scales) to remove the remaining bank conflicts, if the extra
+    # instructions pay off.
+    tidx_remap = lane + pairs_per_row * ((lane // 2 + warp) % blocks)
+    sX_thread = cute.composition(cute.recast_tensor(sX_tile, Uint32), tv_in)[tidx_remap, None]
+    sO_thread = cute.composition(cute.recast_tensor(sO_tile, Int64), tv_out)[tidx_remap, None]
+    sS_thread = cute.composition(sS_tile, tv_out)[tidx_remap, None]
+
+    # Read the two columns' 16-row block as pairs, accumulating both block amaxes at once
+    # in the packed halves.
+    pairs = []
+    amax_2x = zero_b32()
+    for i in cutlass.range_constexpr(BLOCK):
+        pair = sX_thread[i]
+        pairs.append(pair)
+        amax_2x = abs_max_x2_bf16(amax_2x, Int32(pair))
+    block_amax = [
+        fabs_f32(x2_lo_to_f32_bf16(amax_2x)),
+        fabs_f32(x2_hi_to_f32_bf16(amax_2x)),
+    ]
+
+    for w in cutlass.range_constexpr(2):
+        block_decode_sf = compute_block_decode_sf(block_amax[w], S_enc)
+        sS_thread[w] = block_decode_sf
+        coeff = compute_block_encode_sf(block_decode_sf, S_enc, sf_type)
+
+        outs = []
+        if cutlass.const_expr(USE_FAST_MATH):
+            coeff_f32 = coeff.to(Float32)
+            # Repack this column's elements into adjacent bf16 pairs for the fma-based
+            # conversion: bytes of (row 2j, row 2j+1) picked by a byte permute.
+            prmt = prmt_lo_u32 if w == 0 else prmt_hi_u32
+            packed = [prmt(pairs[2 * j], pairs[2 * j + 1]) for j in range(BLOCK // 2)]
+            for e in cutlass.range_constexpr(BLOCK // 8):
+                if cutlass.const_expr(USE_STOCHASTIC_ROUNDING):
+                    rbits03 = rng.get_rbits()
+                    rbits47 = rng.get_rbits()
+                    outs.append(
+                        mul_cvt_bf16x8_to_fp4x8_sr(
+                            packed[4 * e],
+                            packed[4 * e + 1],
+                            packed[4 * e + 2],
+                            packed[4 * e + 3],
+                            coeff_f32,
+                            rbits03,
+                            rbits47,
+                        )
+                    )
+                else:
+                    outs.append(
+                        mul_cvt_bf16x8_to_fp4x8(
+                            packed[4 * e],
+                            packed[4 * e + 1],
+                            packed[4 * e + 2],
+                            packed[4 * e + 3],
+                            coeff_f32,
+                        )
+                    )
+        else:
+            widen = x2_lo_to_f32_bf16 if w == 0 else x2_hi_to_f32_bf16
+            scaled = [widen(Int32(pairs[i])) * coeff for i in range(BLOCK)]
+            for e in cutlass.range_constexpr(BLOCK // 8):
+                if cutlass.const_expr(USE_STOCHASTIC_ROUNDING):
+                    rbits03 = rng.get_rbits()
+                    rbits47 = rng.get_rbits()
+                    outs.append(
+                        cvt_f32x8_to_fp4x8_sr(
+                            *scaled[8 * e : 8 * e + 8], rbits03, rbits47
+                        )  # pylint: disable=no-value-for-parameter
+                    )
+                else:
+                    outs.append(
+                        cvt_f32x8_to_fp4x8(*scaled[8 * e : 8 * e + 8])
+                    )  # pylint: disable=no-value-for-parameter
+
+        sO_thread[w] = pack_u32x2(outs[0], outs[1])
+
+
 class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
     """Tuned kernel to cast to NVFP4 and transpose.
 
@@ -84,20 +329,13 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
     PREFETCH_STAGES = 1
 
     # Derived tiling constants (names follow the CUDA kernel).
-    NUM_BUFFERS = PREFETCH_STAGES + 1
-    STAGES_Y = CHUNK_DIM_Y // TILE_DIM
-    STAGES_X = CHUNK_DIM_X // TILE_DIM
-    STAGES = STAGES_Y * STAGES_X
+    NUM_BUFFERS = PREFETCH_STAGES + 1  # 2
+    STAGES_Y = CHUNK_DIM_Y // TILE_DIM  # 2
+    STAGES_X = CHUNK_DIM_X // TILE_DIM  # 2
+    STAGES = STAGES_Y * STAGES_X  # 4
     SCALES_PER_TILE = TILE_DIM // NVFP4_BLOCK_SCALING_SIZE  # 4
     SCALES_PER_CHUNK_X = CHUNK_DIM_X // NVFP4_BLOCK_SCALING_SIZE  # 8
     SCALES_PER_CHUNK_Y = CHUNK_DIM_Y // NVFP4_BLOCK_SCALING_SIZE  # 8
-    THREADS_X_ROWWISE = TILE_DIM // NVFP4_BLOCK_SCALING_SIZE  # 4
-    THREADS_Y_ROWWISE = THREADS // THREADS_X_ROWWISE  # 32
-    ITERATIONS_ROWWISE = TILE_DIM // THREADS_Y_ROWWISE  # 2
-    PACK_SIZE = 8  # elements per vectorized SMEM access
-    WAVES = NVFP4_BLOCK_SCALING_SIZE // PACK_SIZE  # 2
-    # Threads that span the 32 4-byte SMEM banks at 16 bf16 per thread (the rowwise swizzle).
-    THREADS_PER_BANK = (32 * 4 * 8) // 4 // NVFP4_BLOCK_SCALING_SIZE  # 16
     assert NUM_BUFFERS <= STAGES  # otherwise, prefetch loop would read OOB
 
     @staticmethod
@@ -297,7 +535,7 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
                 ]
 
         # "Allocate" shared memory
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(SharedStorage)
 
         # Create views into the shared memory
@@ -346,6 +584,14 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, bidy, _ = cute.arch.block_idx()  # (chunk_x, chunk_y)
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        # The input coordinates of this CTA's chunk, for the row-scaled amax lookup.
+        cX_chunk = None
+        if cutlass.const_expr(cfg.ROW_SCALED_NVFP4):
+            cX_chunk = cute.local_tile(
+                cute.make_identity_tensor(mX.shape),
+                (self.CHUNK_DIM_Y, self.CHUNK_DIM_X),
+                (bidy, bidx),
+            )
 
         # Prefetch TMA descriptor of the input
         if warp_idx == 0:
@@ -400,9 +646,9 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
                 + Int64(bidy) * Int64(grid_dim_x) * self.THREADS
             )
             rng = PhiloxRng(
-                seed=Uint64(mRngState[0].ir_value()),
-                subsequence=Uint64(rng_sequence.ir_value()),
-                offset=Uint64(mRngState[1].ir_value()),
+                seed=Uint64(mRngState[0]),
+                subsequence=Uint64(rng_sequence),
+                offset=Uint64(mRngState[1]),
             )
 
         # Main loop over tiles/stages in chunk
@@ -415,30 +661,36 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
             # Wait for TMA G2S tile load to complete
             cute.arch.mbarrier_wait(mbar + buf, parity)
 
-            sX_tile = sX[(None, buf)]
-            sO_row_tile = sO_row[(None, buf)]
-
-            self.rowwise_tile(
+            # This stage's input tile, its staged outputs, and its tiles of the chunk's scales.
+            sX_tile = sX[(None, None), buf]
+            scale_tiler = (TILE, self.SCALES_PER_TILE)
+            cX_tile = None
+            if cutlass.const_expr(cfg.ROW_SCALED_NVFP4):
+                cX_tile = cute.local_tile(cX_chunk, (TILE, TILE), (stage_y, stage_x))
+            rowwise_tile(
                 sX_tile,
-                sO_row_tile,
-                sS_row,
+                sO_row[(None, None), buf],
+                cute.local_tile(sS_row, scale_tiler, (stage_y, stage_x)),
+                cX_tile,
                 mAmaxRow,
                 S_enc_rowwise,
-                bidy * self.CHUNK_DIM_Y,
                 rows,
-                stage_y,
-                stage_x,
                 rng,
+                THREADS=self.THREADS,
+                USE_FAST_MATH=cfg.USE_FAST_MATH,
+                USE_STOCHASTIC_ROUNDING=cfg.USE_STOCHASTIC_ROUNDING,
+                ROW_SCALED_NVFP4=cfg.ROW_SCALED_NVFP4,
             )
             if cutlass.const_expr(cfg.RETURN_TRANSPOSE):
-                self.colwise_tile(
+                colwise_tile(
                     sX_tile,
-                    sO_col[(None, buf)],
-                    sS_col,
+                    sO_col[(None, None), buf],
+                    cute.local_tile(sS_col, scale_tiler, (stage_x, stage_y)),
                     S_enc_colwise,
-                    stage_y,
-                    stage_x,
                     rng,
+                    THREADS=self.THREADS,
+                    USE_FAST_MATH=cfg.USE_FAST_MATH,
+                    USE_STOCHASTIC_ROUNDING=cfg.USE_STOCHASTIC_ROUNDING,
                 )
 
             # Make the SMEM output writes visible to the TMA async proxy. The dedicated
@@ -501,317 +753,60 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         ## syncthreads ordered every thread's scale writes before this point. This is the one
         ## place anything is predicated: the data tensors are covered by TMA's out-of-bounds
         ## handling, the scale tensors are not.
+        row_scales_tiler = (self.CHUNK_DIM_Y, self.SCALES_PER_CHUNK_X)
         self.flush_scales(
-            sS_row, mS_row, bidy * self.CHUNK_DIM_Y, bidx * self.SCALES_PER_CHUNK_X, rows, cols
+            sS_row,
+            mS_row,
+            cute.local_tile(
+                cute.make_identity_tensor(mS_row.shape), row_scales_tiler, (bidy, bidx)
+            ),
+            (rows, cols // NVFP4_BLOCK_SCALING_SIZE),
         )
         if cutlass.const_expr(cfg.RETURN_TRANSPOSE):
+            col_scales_tiler = (self.CHUNK_DIM_X, self.SCALES_PER_CHUNK_Y)
             self.flush_scales(
-                sS_col, mS_col, bidx * self.CHUNK_DIM_X, bidy * self.SCALES_PER_CHUNK_Y, cols, rows
+                sS_col,
+                mS_col,
+                cute.local_tile(
+                    cute.make_identity_tensor(mS_col.shape), col_scales_tiler, (bidx, bidy)
+                ),
+                (cols, rows // NVFP4_BLOCK_SCALING_SIZE),
             )
 
         # Wait for in-flight TMA stores before the kernel returns.
         cute.arch.cp_async_bulk_wait_group(0, read=False)
 
     @cute.jit
-    def rowwise_tile(
-        self,
-        sX_tile: cute.Tensor,  # (TILE, TILE) bf16 SMEM input tile
-        sO_row_tile: cute.Tensor,  # (TILE, TILE/2) u8 SMEM staged rowwise output
-        sS_row: cute.Tensor,  # (CHUNK_DIM_Y, SCALES_PER_CHUNK_X) e4m3 SMEM staged scales
-        mAmaxRow: cute.Tensor,  # per-row amax (ROW_SCALED) or the global amax (unused here)
-        S_enc: Float32,  # global rowwise encode scale (ignored when ROW_SCALED)
-        chunk_row0: Int32,  # global row of the chunk's first row
-        rows: Int32,
-        stage_y: cutlass.Constexpr,
-        stage_x: cutlass.Constexpr,
-        rng,
-    ):
-        """Quantize one SMEM tile rowwise: a thread owns one 16-element scaling block per
-        iteration, so the block amax never leaves the thread. Mirrors rowwise_scaling in the
-        CUDA kernel, including the bank-group stagger of the two 16-byte reads per block."""
-        cfg = self.cfg
-        tidx, _, _ = cute.arch.thread_idx()
-        lane = tidx % 32
-        bank_group = lane // self.THREADS_PER_BANK  # which 16-byte wave this thread starts on
-        tid_y = tidx // self.THREADS_X_ROWWISE
-        tid_x = tidx % self.THREADS_X_ROWWISE
-
-        if cutlass.const_expr(cfg.USE_FAST_MATH):
-            sf_type = BFloat16
-        else:
-            sf_type = Float32
-
-        # The tile as (row * 8-element group, element): a flat first mode so a slice needs only
-        # one dynamic index, each group one 16-byte vectorized SMEM access. A fresh view on the
-        # tile's pointer rather than cute.composition, whose right operand maps into the tile's
-        # colexicographic element order, not its memory order.
-        groups_per_row = self.TILE_DIM // self.PACK_SIZE
-        sX_groups = cute.make_tensor(
-            sX_tile.iterator,
-            cute.make_layout(
-                (self.TILE_DIM * groups_per_row, self.PACK_SIZE), stride=(self.PACK_SIZE, 1)
-            ),
-        )
-        # The staged output as u32: one conversion of 8 elements fills one u32.
-        sO_u32 = cute.make_tensor(
-            cute.recast_ptr(sO_row_tile.iterator, dtype=Uint32),
-            cute.make_layout(
-                (self.TILE_DIM * self.TILE_DIM // 8,),
-                stride=(1,),
-            ),
-        )
-        u32_per_row = self.TILE_DIM // 8
-
-        for it in cutlass.range_constexpr(self.ITERATIONS_ROWWISE):
-            row = tid_y + it * self.THREADS_Y_ROWWISE
-
-            # Read this thread's scaling block, one staggered 8-element wave at a time, and
-            # accumulate the block amax as packed bf16 pairs (max.xorsign.abs.bf16x2).
-            frg = []
-            frg_u32 = []
-            for w in cutlass.range_constexpr(self.WAVES):
-                frg.append(cute.make_rmem_tensor(self.PACK_SIZE, BFloat16))
-                frg_u32.append(
-                    cute.make_tensor(
-                        cute.recast_ptr(frg[w].iterator, dtype=Uint32),
-                        cute.make_layout((self.PACK_SIZE // 2,), stride=(1,)),
-                    )
-                )
-            amax_2x = zero_b32()
-            for w in cutlass.range_constexpr(self.WAVES):
-                group = tid_x * self.WAVES + ((w + bank_group) % self.WAVES)
-                cute.autovec_copy(sX_groups[row * groups_per_row + group, None], frg[w])
-                for j in cutlass.range_constexpr(self.PACK_SIZE // 2):
-                    amax_2x = abs_max_x2_bf16(amax_2x, Int32(frg_u32[w][j].ir_value()))
-            block_amax = cute.arch.fmax(
-                fabs_f32(x2_lo_to_f32_bf16(amax_2x)),
-                fabs_f32(x2_hi_to_f32_bf16(amax_2x)),
-            )
-
-            # The encode scale: global, or this row's own under row-scaled quantization. An
-            # out-of-bounds row (the CUDA kernel gives it encode scale 1.0) produces nothing
-            # observable -- its data rows are dropped by the output TMA and its scale rows are
-            # not flushed -- so the amax load clamps the index instead of branching.
-            if cutlass.const_expr(cfg.ROW_SCALED_NVFP4):
-                row_idx = chunk_row0 + stage_y * self.TILE_DIM + row
-                S_enc_block = compute_global_encode_sf(mAmaxRow[cutlass.min(row_idx, rows - 1)])
-            else:
-                S_enc_block = S_enc
-
-            block_decode_sf = compute_block_decode_sf(block_amax, S_enc_block)
-            sS_row[stage_y * self.TILE_DIM + row, stage_x * self.SCALES_PER_TILE + tid_x] = (
-                block_decode_sf
-            )
-            coeff = compute_block_encode_sf(block_decode_sf, S_enc_block, sf_type)
-
-            # Scale and convert one wave (8 elements, one u32 of nibbles) at a time, storing to
-            # the same staggered group the wave was read from. Each coefficient type gets the
-            # multiply the CUDA kernel pairs it with: an fma against a zero addend for the bf16
-            # one (which flushes a -0 product to +0, and E2M1 has a signed zero, so the
-            # instruction has to match) and a plain f32 multiply for the f32 one.
-            for w in cutlass.range_constexpr(self.WAVES):
-                group = tid_x * self.WAVES + ((w + bank_group) % self.WAVES)
-                if cutlass.const_expr(cfg.USE_FAST_MATH):
-                    coeff_f32 = coeff.to(Float32)
-                    if cutlass.const_expr(cfg.USE_STOCHASTIC_ROUNDING):
-                        rbits03 = rng.get_rbits()
-                        rbits47 = rng.get_rbits()
-                        out = mul_cvt_bf16x8_to_fp4x8_sr(
-                            frg_u32[w][0],
-                            frg_u32[w][1],
-                            frg_u32[w][2],
-                            frg_u32[w][3],
-                            coeff_f32,
-                            rbits03,
-                            rbits47,
-                        )
-                    else:
-                        out = mul_cvt_bf16x8_to_fp4x8(
-                            frg_u32[w][0], frg_u32[w][1], frg_u32[w][2], frg_u32[w][3], coeff_f32
-                        )
-                else:
-                    scaled = []
-                    for j in cutlass.range_constexpr(self.PACK_SIZE // 2):
-                        pair = Int32(frg_u32[w][j].ir_value())
-                        scaled.append(x2_lo_to_f32_bf16(pair) * coeff)
-                        scaled.append(x2_hi_to_f32_bf16(pair) * coeff)
-                    if cutlass.const_expr(cfg.USE_STOCHASTIC_ROUNDING):
-                        rbits03 = rng.get_rbits()
-                        rbits47 = rng.get_rbits()
-                        # pylint: disable-next=no-value-for-parameter
-                        out = cvt_f32x8_to_fp4x8_sr(*scaled, rbits03, rbits47)
-                    else:
-                        out = cvt_f32x8_to_fp4x8(*scaled)  # pylint: disable=no-value-for-parameter
-                sO_u32[row * u32_per_row + group] = out
-
-    @cute.jit
-    def colwise_tile(
-        self,
-        sX_tile: cute.Tensor,  # (TILE, TILE) bf16 SMEM input tile
-        sO_col_tile: cute.Tensor,  # (TILE, TILE/2) u8 SMEM staged transposed output
-        sS_col: cute.Tensor,  # (CHUNK_DIM_X, SCALES_PER_CHUNK_Y) e4m3 SMEM staged scales
-        S_enc: Float32,
-        stage_y: cutlass.Constexpr,
-        stage_x: cutlass.Constexpr,
-        rng,
-    ):
-        """Quantize one SMEM tile columnwise into the transposed staged output: a thread owns
-        two adjacent columns of one 16-row scaling block, read as bf16 pairs, with the block row
-        staggered by warp so consecutive lanes hit different SMEM rows (conflict-free 4-byte
-        reads). Mirrors colwise_scaling in the CUDA kernel."""
-        cfg = self.cfg
-        tidx, _, _ = cute.arch.thread_idx()
-        lane = tidx % 32
-        warp = tidx // 32
-        tid_y = (lane // 2 + warp) % self.SCALES_PER_TILE  # which 16-row block
-
-        if cutlass.const_expr(cfg.USE_FAST_MATH):
-            sf_type = BFloat16
-        else:
-            sf_type = Float32
-
-        # The tile as (row, column pair): a pair-register read per row.
-        sX_pairs = cute.make_tensor(
-            cute.recast_ptr(sX_tile.iterator, dtype=Uint32),
-            cute.make_layout(
-                (self.TILE_DIM * (self.TILE_DIM // 2),),
-                stride=(1,),
-            ),
-        )
-        pairs_per_row = self.TILE_DIM // 2
-        # The transposed staged output as u64: one 16-element block of a transposed row is 8
-        # bytes, one two-conversion store.
-        sO_u64 = cute.make_tensor(
-            cute.recast_ptr(sO_col_tile.iterator, dtype=Int64),
-            cute.make_layout(
-                (self.TILE_DIM * self.TILE_DIM // 16,),
-                stride=(1,),
-            ),
-        )
-        u64_per_row = self.TILE_DIM // 16
-
-        # Read the two columns' 16-row block as pairs, accumulating both block amaxes at once
-        # in the packed halves.
-        row0 = tid_y * NVFP4_BLOCK_SCALING_SIZE
-        pairs = []
-        amax_2x = zero_b32()
-        for i in cutlass.range_constexpr(NVFP4_BLOCK_SCALING_SIZE):
-            pair = sX_pairs[(row0 + i) * pairs_per_row + lane]
-            pairs.append(pair)
-            amax_2x = abs_max_x2_bf16(amax_2x, Int32(pair.ir_value()))
-        block_amax = [
-            fabs_f32(x2_lo_to_f32_bf16(amax_2x)),
-            fabs_f32(x2_hi_to_f32_bf16(amax_2x)),
-        ]
-
-        for w in cutlass.range_constexpr(2):
-            block_decode_sf = compute_block_decode_sf(block_amax[w], S_enc)
-            sS_col[
-                stage_x * self.TILE_DIM + 2 * lane + w,
-                stage_y * self.SCALES_PER_TILE + tid_y,
-            ] = block_decode_sf
-            coeff = compute_block_encode_sf(block_decode_sf, S_enc, sf_type)
-
-            outs = []
-            if cutlass.const_expr(cfg.USE_FAST_MATH):
-                coeff_f32 = coeff.to(Float32)
-                # Repack this column's elements into adjacent bf16 pairs for the fma-based
-                # conversion: bytes of (row 2j, row 2j+1) picked by a byte permute.
-                prmt = prmt_lo_u32 if w == 0 else prmt_hi_u32
-                packed = [
-                    prmt(pairs[2 * j], pairs[2 * j + 1])
-                    for j in range(NVFP4_BLOCK_SCALING_SIZE // 2)
-                ]
-                for e in cutlass.range_constexpr(NVFP4_BLOCK_SCALING_SIZE // 8):
-                    if cutlass.const_expr(cfg.USE_STOCHASTIC_ROUNDING):
-                        rbits03 = rng.get_rbits()
-                        rbits47 = rng.get_rbits()
-                        outs.append(
-                            mul_cvt_bf16x8_to_fp4x8_sr(
-                                packed[4 * e],
-                                packed[4 * e + 1],
-                                packed[4 * e + 2],
-                                packed[4 * e + 3],
-                                coeff_f32,
-                                rbits03,
-                                rbits47,
-                            )
-                        )
-                    else:
-                        outs.append(
-                            mul_cvt_bf16x8_to_fp4x8(
-                                packed[4 * e],
-                                packed[4 * e + 1],
-                                packed[4 * e + 2],
-                                packed[4 * e + 3],
-                                coeff_f32,
-                            )
-                        )
-            else:
-                widen = x2_lo_to_f32_bf16 if w == 0 else x2_hi_to_f32_bf16
-                scaled = [
-                    widen(Int32(pairs[i].ir_value())) * coeff
-                    for i in range(NVFP4_BLOCK_SCALING_SIZE)
-                ]
-                for e in cutlass.range_constexpr(NVFP4_BLOCK_SCALING_SIZE // 8):
-                    if cutlass.const_expr(cfg.USE_STOCHASTIC_ROUNDING):
-                        rbits03 = rng.get_rbits()
-                        rbits47 = rng.get_rbits()
-                        outs.append(
-                            cvt_f32x8_to_fp4x8_sr(
-                                *scaled[8 * e : 8 * e + 8], rbits03, rbits47
-                            )  # pylint: disable=no-value-for-parameter
-                        )
-                    else:
-                        outs.append(
-                            cvt_f32x8_to_fp4x8(*scaled[8 * e : 8 * e + 8])
-                        )  # pylint: disable=no-value-for-parameter
-
-            sO_u64[(2 * lane + w) * u64_per_row + tid_y] = pack_u32x2(outs[0], outs[1])
-
-    @cute.jit
     def flush_scales(
         self,
-        sS: cute.Tensor,  # (128, 8) e4m3 SMEM staged scales for the whole chunk
+        sS: cute.Tensor,  # (CHUNK, SCALES_PER_CHUNK) e4m3 SMEM staged scales for the whole chunk
         mS: cute.Tensor,  # padded gmem scale tensor
-        chunk_row0: Int32,  # global row of the chunk's first scale row
-        chunk_sf_col0: Int32,  # global scale column of the chunk's first scale
-        outer: Int32,  # valid rows of the scale tensor (input rows / cols)
-        inner_elems: Int32,  # input elements along the scaled direction (cols / rows)
-        # -> valid scale columns = inner_elems / 16
+        cS: cute.Tensor,  # this chunk's tile of mS's coordinates
+        valid: tuple,  # (rows, columns) of the scale tensor that hold scales; the rest is padding
     ):
         """Write one chunk's staged scale bytes out, one row per thread, predicated against the
         input's real extents: the padding region of the scale tensors is left untouched and
         rows/columns past the input's edge are skipped, like the CUDA kernel's Vec-based scale
-        store. An interior chunk takes the vectorized path -- one 8-byte SMEM read and two
-        4-byte gmem stores (the padded scale stride only guarantees 4-byte alignment) -- since
-        the elementwise fallback's divergent byte stores are what an unoptimized epilogue
+        store. An interior chunk takes the vectorized path -- one 8-byte SMEM read and a
+        vectorized gmem store (the padded scale stride only guarantees 4-byte alignment) --
+        since the elementwise fallback's divergent byte stores are what an unoptimized epilogue
         spends most of the kernel's stalls on."""
         tidx, _, _ = cute.arch.thread_idx()
-        row_global = chunk_row0 + tidx
-        count = cutlass.min(
-            Int32(self.SCALES_PER_CHUNK_X),
-            (inner_elems - chunk_sf_col0 * NVFP4_BLOCK_SCALING_SIZE) // NVFP4_BLOCK_SCALING_SIZE,
-        )
-        frg = cute.make_rmem_tensor(self.SCALES_PER_CHUNK_X, Float8E4M3FN)
+        frg = cute.make_rmem_tensor(cute.size(sS, mode=[1]), Float8E4M3FN)
         cute.autovec_copy(sS[tidx, None], frg)
-        frg_u32 = cute.make_tensor(
-            cute.recast_ptr(frg.iterator, dtype=Uint32),
-            cute.make_layout((self.SCALES_PER_CHUNK_X // 4,), stride=(1,)),
+        cS_row = cS[tidx, None]
+        # This thread's row of the chunk, addressed from its first coordinate.
+        gS_row = cute.make_tensor(
+            cute.domain_offset(cS_row[0], mS).iterator, cute.make_layout(cute.size(frg))
         )
-        # A u32 view of the scale tensor: its padded inner extent (= the row stride) is a
-        # multiple of NVFP4_SCALE_PAD_COLS = 4, so rows stay u32-aligned, and a chunk's first
-        # scale column is a multiple of SCALES_PER_CHUNK_X.
-        scale_stride = cute.size(mS.shape[1])
-        mS_u32 = cute.make_tensor(
-            cute.recast_ptr(mS.iterator, dtype=Uint32),
-            cute.make_layout((mS.shape[0], scale_stride // 4), stride=(scale_stride // 4, 1)),
-        )
-        if row_global < outer:
-            if count == self.SCALES_PER_CHUNK_X:
-                for c4 in cutlass.range_constexpr(self.SCALES_PER_CHUNK_X // 4):
-                    mS_u32[row_global, chunk_sf_col0 // 4 + c4] = frg_u32[c4]
+        row, _ = cS_row[0]
+        if row < valid[0]:
+            if cute.elem_less(cS_row[cute.size(frg) - 1], valid):  # the whole row holds scales
+                # TODO(kainingz): store all 8 bytes at once where the padded scale stride allows
+                # it (CuTe needs that divisibility proven), and vectorize the partial chunk
+                # below, whose length is a runtime value.
+                cute.autovec_copy(frg, gS_row)
             else:
-                for c in cutlass.range_constexpr(self.SCALES_PER_CHUNK_X):
-                    if c < count:
-                        mS[row_global, chunk_sf_col0 + c] = frg[c]
+                for c in cutlass.range_constexpr(cute.size(frg)):
+                    if cute.elem_less(cS_row[c], valid):
+                        gS_row[c] = frg[c]
