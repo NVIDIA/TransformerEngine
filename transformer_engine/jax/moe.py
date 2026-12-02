@@ -867,6 +867,8 @@ def _prepare_fc1_weight(
             gate, up = tex.unpack_gated_activation_pair(wi)
             wi = jnp.concatenate((gate, up), axis=-1)
     elif fused and not native_layout and not convert_after_gather:
+        # pylint cannot infer the number of arrays returned by jnp.split.
+        # pylint: disable-next=unbalanced-tuple-unpacking
         gate, up = jnp.split(wi, 2, axis=-1)
         wi = tex.pack_gated_activation_pair(gate, up)
 
@@ -1029,6 +1031,7 @@ def _ffn_fwd_per_shard(
             contracting_dims=((1,), (1,)),
             bias=wi_combined_bias,
         )
+        # pylint: disable-next=unbalanced-tuple-unpacking
         gate_proj_out, up_proj_out = jnp.split(combined_out, 2, axis=-1)
     if not use_cudnn_jax_fusion:
         if wi_0_checkpoint_name is not None:
@@ -1257,10 +1260,12 @@ def _ffn_bwd_per_shard(
         d_wi_gate, d_wi_up = tex.unpack_gated_activation_pair(d_wi_combined)
         d_wi_combined = jnp.concatenate([d_wi_gate, d_wi_up], axis=-1)
     elif not use_cudnn_jax_fusion and cudnn_native_weight_layout:
+        # pylint: disable-next=unbalanced-tuple-unpacking
         d_wi_gate, d_wi_up = jnp.split(d_wi_combined, 2, axis=-1)
         d_wi_combined = tex.pack_gated_activation_pair(d_wi_gate, d_wi_up).transpose(0, 2, 1)
     if has_bias:
         d_wi_combined_bias = tex.grouped_dbias(d_combined_for_bias, group_sizes)
+        # pylint: disable-next=unbalanced-tuple-unpacking
         d_wi_0_bias, d_wi_1_bias = jnp.split(d_wi_combined_bias, 2, axis=-1)
     else:
         d_wi_0_bias = None
