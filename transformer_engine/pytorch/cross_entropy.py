@@ -39,6 +39,10 @@ def get_cross_entropy_grad_quantizer(
     high-precision gradient) and for other formats, where quantizing in the loss would not
     save any work.
 
+    The quantizer writes both usages with GEMM-swizzled scales. A row-parallel layer with
+    sequence parallelism all-gathers its output gradient with compact scales instead, so it
+    dequantizes this gradient with a warning and quantizing in the loss saves no work.
+
     Parameters
     ----------
     recipe : Recipe, optional
@@ -56,7 +60,8 @@ def get_cross_entropy_grad_quantizer(
     (quantizer,) = RecipeState.create(recipe, mode="backward", roles=[role]).make_quantizers()
     if type(quantizer) is not MXFP8Quantizer:  # pylint: disable=unidiomatic-typecheck
         return None
-    # GEMM-ready scales, as a linear layer quantizes its own output gradient
+    # Both usages and GEMM-ready scales, as a linear layer quantizes its own output gradient
+    quantizer.set_usage(rowwise=True, columnwise=True)
     quantizer.optimize_for_gemm = True
     return quantizer
 
@@ -286,9 +291,11 @@ def parallel_cross_entropy(
         the gradient is computed as usual and then quantized.
         This only saves work if ``inp`` is the output of that layer with no operation in
         between and no other use that is differentiated; otherwise autograd dequantizes the
-        gradient and the layer quantizes it again. A layer whose backward is not quantized
-        (for example with ``backward_override``), or that quantizes its output gradient in a
-        different format, dequantizes the gradient with a warning.
+        gradient and the layer quantizes it again. A layer that cannot use the gradient as
+        is dequantizes it with a warning: one whose backward is not quantized (for example
+        with ``backward_override``), or that quantizes its output gradient in a different
+        format, with a usage the gradient lacks, or with compact scales where the gradient
+        has GEMM-swizzled ones (a row-parallel layer with sequence parallelism).
 
     Returns
     -------

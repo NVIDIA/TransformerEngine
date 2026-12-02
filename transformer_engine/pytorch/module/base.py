@@ -901,27 +901,43 @@ def _quantized_grad_output_matches(
     grad_output: QuantizedTensorStorage,
     quantizer: Optional[Quantizer],
 ) -> bool:
-    """Whether a gradient that arrives quantized has the storage format and FP8 dtype that
-    ``quantizer`` would give it. Quantizers without a fixed format (custom, hybrid, identity,
-    debug) accept any quantized gradient."""
+    """Whether a gradient that arrives quantized can be used as is by a backward that would
+    quantize it with ``quantizer``. The gradient needs the quantizer's storage format and FP8
+    dtype, the data of every usage the quantizer is set up for, and compact scales if the
+    quantizer keeps compact ones (for example to all-gather the gradient). A gradient for any
+    other quantizer (custom, hybrid, identity) is not used as is."""
 
-    if quantizer is None:
+    if quantizer is None or is_custom(quantizer):
         return False
-    if is_custom(quantizer):
-        return True
-    storage_types = (
-        (MXFP8Quantizer, MXFP8TensorStorage),
-        (Float8BlockQuantizer, Float8BlockwiseQTensorStorage),
-        (NVFP4Quantizer, NVFP4TensorStorage),
-        ((Float8Quantizer, Float8CurrentScalingQuantizer), Float8TensorStorage),
+    if isinstance(quantizer, MXFP8Quantizer):
+        storage_type = MXFP8TensorStorage
+    elif isinstance(quantizer, Float8BlockQuantizer):
+        storage_type = Float8BlockwiseQTensorStorage
+    elif isinstance(quantizer, NVFP4Quantizer):
+        storage_type = NVFP4TensorStorage
+    elif isinstance(quantizer, (Float8Quantizer, Float8CurrentScalingQuantizer)):
+        storage_type = Float8TensorStorage
+    else:
+        return False
+    if not isinstance(grad_output, storage_type):
+        return False
+    fp8_dtype = getattr(grad_output, "_fp8_dtype", None)
+    if fp8_dtype is not None and fp8_dtype != quantizer.dtype:
+        return False
+    # The GEMM swizzles compact scales itself, but other consumers of compact scales, such as
+    # the all-gather, would misread swizzled ones.
+    swizzled = getattr(grad_output, "_with_gemm_swizzled_scales", False)
+    if swizzled and not quantizer.optimize_for_gemm:
+        return False
+    if isinstance(grad_output, Float8TensorStorage):
+        # Per-tensor FP8 makes the transpose for column-wise usage from its data.
+        has_rowwise = has_columnwise = grad_output._data is not None
+    else:
+        has_rowwise = grad_output._rowwise_data is not None
+        has_columnwise = grad_output._columnwise_data is not None
+    return (has_rowwise or not quantizer.rowwise_usage) and (
+        has_columnwise or not quantizer.columnwise_usage
     )
-    for quantizer_type, storage_type in storage_types:
-        if isinstance(quantizer, quantizer_type):
-            if not isinstance(grad_output, storage_type):
-                return False
-            fp8_dtype = getattr(grad_output, "_fp8_dtype", None)
-            return fp8_dtype is None or fp8_dtype == quantizer.dtype
-    return True
 
 
 def _is_weight_workspace_valid(
@@ -1878,8 +1894,8 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
             if not use_fp8_bwd or not _quantized_grad_output_matches(grad_output, quantizer):
                 warnings.warn(
                     f"Received a quantized gradient ({type(grad_output).__name__}) that this "
-                    "backward cannot use as is, since it is not quantized or quantizes the "
-                    "gradient in another format; dequantizing it.",
+                    "backward cannot use as is, since it is not quantized or needs the gradient in "
+                    "another format, scale layout or usage; dequantizing it.",
                     stacklevel=2,
                 )
                 grad_output = grad_output.dequantize(dtype=ctx.activation_dtype)

@@ -21,7 +21,10 @@ from transformer_engine.pytorch import (
     is_mxfp8_available,
     parallel_cross_entropy,
 )
+from transformer_engine.pytorch.module.base import _quantized_grad_output_matches
 from transformer_engine.pytorch.tensor.float8_tensor import Float8CurrentScalingQuantizer
+from transformer_engine.pytorch.tensor.hybrid_tensor import HybridQuantizer
+from transformer_engine.pytorch.tensor.identity_tensor import IdentityQuantizer
 from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer, MXFP8Tensor
 import transformer_engine.pytorch.triton.cross_entropy as triton_cross_entropy
 
@@ -940,12 +943,14 @@ def test_get_cross_entropy_grad_quantizer():
 
     def qfactory(role):
         if role is not None and role.tensor_type == "grad_output" and role.name == "lm_head":
-            return MXFP8Quantizer(tex.DType.kFloat8E5M2)
+            # The linear layer sets the usages itself, and so does the loss.
+            return MXFP8Quantizer(tex.DType.kFloat8E5M2, columnwise=False)
         return MXFP8Quantizer(tex.DType.kFloat8E4M3)
 
     custom = CustomRecipe(qfactory=qfactory)
     lm_head_quantizer = get_cross_entropy_grad_quantizer(custom, name="lm_head")
     assert lm_head_quantizer.dtype == tex.DType.kFloat8E5M2
+    assert lm_head_quantizer.rowwise_usage and lm_head_quantizer.columnwise_usage
     assert get_cross_entropy_grad_quantizer(custom).dtype == tex.DType.kFloat8E4M3
 
     assert get_cross_entropy_grad_quantizer(None) is None
@@ -1003,11 +1008,12 @@ def test_parallel_cross_entropy_mxfp8_grad_lm_head(
 
 
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
-@pytest.mark.parametrize("case", ["other_fp8_dtype", "backward_override"])
+@pytest.mark.parametrize("case", ["other_fp8_dtype", "missing_usage", "backward_override"])
 def test_parallel_cross_entropy_grad_quantizer_mismatch(case):
     """A linear layer whose backward does not use the quantized gradient as is (another FP8
-    dtype, or a backward that is not quantized) warns, dequantizes it, and gets the gradients
-    it gets for the dequantized gradient."""
+    dtype, a gradient without the column-wise data for wgrad, or a backward that is not
+    quantized) warns, dequantizes it, and gets the gradients it gets for the dequantized
+    gradient."""
 
     tokens, hidden, vocab = 256, 512, 4096
     torch.manual_seed(0)
@@ -1017,6 +1023,9 @@ def test_parallel_cross_entropy_grad_quantizer_mismatch(case):
     if case == "other_fp8_dtype":
         recipe = MXFP8BlockScaling(fp8_format=Format.E4M3)
         quantizer = MXFP8Quantizer(tex.DType.kFloat8E5M2)
+    elif case == "missing_usage":
+        recipe = MXFP8BlockScaling(fp8_format=Format.E4M3)
+        quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, columnwise=False)
     else:
         recipe = MXFP8BlockScaling(backward_override="high_precision")
         quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3)
@@ -1040,6 +1049,39 @@ def test_parallel_cross_entropy_grad_quantizer_mismatch(case):
     ref = (x.grad, linear.weight.grad.clone())
     for a, b in zip(out, ref):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+def test_quantized_grad_output_matches():
+    """A layer's backward uses a gradient that arrives quantized as is only if it has the
+    format, FP8 dtype, usages and scale layout that the layer's own quantizer gives it."""
+
+    def quantizer(fp8_dtype=tex.DType.kFloat8E4M3, *, columnwise=True, swizzled=True):
+        q = MXFP8Quantizer(fp8_dtype, columnwise=columnwise)
+        q.optimize_for_gemm = swizzled
+        return q
+
+    def grad(**kwargs):
+        return quantizer(**kwargs).make_empty((128, 1, 256), dtype=torch.bfloat16, device="cuda")
+
+    matches = _quantized_grad_output_matches
+    assert matches(grad(), quantizer())
+    assert matches(grad(), quantizer(columnwise=False))
+    # A layer that keeps compact scales (to all-gather the gradient) cannot read swizzled ones,
+    # but the GEMM of a layer that wants swizzled scales swizzles compact ones itself.
+    assert not matches(grad(), quantizer(swizzled=False))
+    assert matches(grad(swizzled=False), quantizer())
+    # A gradient without the column-wise data for wgrad
+    assert not matches(grad(columnwise=False), quantizer())
+    assert matches(grad(columnwise=False), quantizer(columnwise=False))
+    # Another FP8 dtype or format
+    assert not matches(grad(), quantizer(tex.DType.kFloat8E5M2))
+    assert not matches(grad(), Float8CurrentScalingQuantizer(tex.DType.kFloat8E4M3, device="cuda"))
+    # Layers without a quantizer of a fixed format
+    assert not matches(grad(), None)
+    assert not matches(grad(), IdentityQuantizer())
+    hybrid = HybridQuantizer(rowwise_quantizer=quantizer(), columnwise_quantizer=quantizer())
+    assert not matches(grad(), hybrid)
 
 
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)

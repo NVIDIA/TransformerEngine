@@ -13,7 +13,13 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 import transformer_engine_torch as tex
-from transformer_engine.pytorch import is_mxfp8_available, parallel_cross_entropy
+import transformer_engine.pytorch as te
+from transformer_engine.common.recipe import MXFP8BlockScaling
+from transformer_engine.pytorch import (
+    get_cross_entropy_grad_quantizer,
+    is_mxfp8_available,
+    parallel_cross_entropy,
+)
 from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 import transformer_engine.pytorch.triton.cross_entropy as triton_cross_entropy
 
@@ -350,6 +356,63 @@ def _run_tensor_parallel_mxfp8_grad(rank, world_size, init_file, label_smoothing
         dist.destroy_process_group()
 
 
+def _run_sequence_parallel_row_linear_mxfp8_grad(rank, world_size, init_file):
+    """Two-rank worker: a row-parallel linear layer with sequence parallelism all-gathers its
+    output gradient with compact scales, so it dequantizes the MXFP8 gradient of the loss,
+    whose scales are GEMM-swizzled, and gets the gradients it gets for the dequantized
+    gradient."""
+
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        backend="nccl",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        device_id=device,
+    )
+    try:
+        tokens, hidden, vocab = 512, 1024, 4096
+        torch.manual_seed(rank)
+        linear = te.Linear(
+            hidden,
+            vocab,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            device=device,
+            parallel_mode="row",
+            sequence_parallel=True,
+            tp_group=dist.group.WORLD,
+        )
+        # The input is split along the hidden dimension and the logits along the tokens.
+        inp = torch.randn(tokens, 1, hidden // world_size, device=device, dtype=torch.bfloat16)
+        target = torch.randint(0, vocab, (tokens // world_size, 1), device=device)
+        recipe = MXFP8BlockScaling()
+        quantizer = get_cross_entropy_grad_quantizer(recipe)
+
+        def forward():
+            linear.weight.grad = None
+            x = inp.clone().requires_grad_()
+            with te.autocast(enabled=True, recipe=recipe):
+                logits = linear(x)
+            return x, logits
+
+        x, logits = forward()
+        with pytest.warns(UserWarning, match="dequantizing it"):
+            parallel_cross_entropy(logits, target, grad_quantizer=quantizer).sum().backward()
+        out = (x.grad, linear.weight.grad.clone())
+
+        x, logits = forward()
+        detached = logits.detach().requires_grad_()
+        (grad,) = torch.autograd.grad(parallel_cross_entropy(detached, target).sum(), detached)
+        logits.backward(quantizer(grad).dequantize())
+        ref = (x.grad, linear.weight.grad.clone())
+        for a, b in zip(out, ref):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
 @pytest.mark.parametrize("label_smoothing", [0.0, 0.1], ids=["plain", "smoothed"])
 def test_parallel_cross_entropy_tensor_parallel(label_smoothing):
     """Validate tensor-parallel loss and gradients on two ranks."""
@@ -416,6 +479,26 @@ def test_parallel_cross_entropy_tensor_parallel_mxfp8_grad(label_smoothing):
         mp.spawn(
             _run_tensor_parallel_mxfp8_grad,
             args=(world_size, init_file, label_smoothing),
+            nprocs=world_size,
+            join=True,
+        )
+
+
+def test_parallel_cross_entropy_mxfp8_grad_sequence_parallel_row_linear():
+    """Validate that a row-parallel linear layer with sequence parallelism dequantizes the
+    MXFP8 gradient, whose GEMM-swizzled scales it cannot all-gather, on two ranks."""
+
+    if torch.cuda.device_count() < 2:
+        pytest.skip("tensor-parallel cross entropy test requires two CUDA devices")
+    mxfp8_available, reason_for_no_mxfp8 = is_mxfp8_available(return_reason=True)
+    if not mxfp8_available:
+        pytest.skip(reason_for_no_mxfp8)
+    world_size = 2
+    with tempfile.TemporaryDirectory() as temp_dir:
+        init_file = os.path.join(temp_dir, "distributed_init")
+        mp.spawn(
+            _run_sequence_parallel_row_linear_mxfp8_grad,
+            args=(world_size, init_file),
             nprocs=world_size,
             join=True,
         )
