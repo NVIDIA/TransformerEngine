@@ -1988,10 +1988,10 @@ def symmetric_all_reduce(
 ):
     """
     Performs an all-reduce operation across multiple processes using symmetric memory.
-    If the input tensor is already in the symmetric memory cache we can avoid copy
-    overheads by just directly using the input tensor for all reduce.  Externally
-    created symmetric memory tensors not in the cache currently will not be able to
-    avoid the extra copies.
+    For multi-rank symmetric backends, inputs in the symmetric memory cache are reduced
+    directly, while other inputs (including externally created symmetric memory tensors)
+    are staged in a scratch buffer. The one-shot implementation returns a separate
+    result that is copied into the input.
 
     Note: Scratch buffers for uncached inputs are rounded up to a bucketed capacity, so
     each one may use up to 25% more symmetric memory than the input tensor.
@@ -2059,13 +2059,10 @@ def symmetric_all_reduce(
 
     input_id = id(inp)
     is_cached = any(id(cached_tensor) == input_id for cached_tensor in symmetric_mem_cache.values())
-    # Check if the input tensor is already in the symmetric memory cache. If it is we can avoid copy overheads.
     if is_cached:
-        all_reduce_impl(
-            inp,
-            "sum",
-            group_name,
-        )
+        out = all_reduce_impl(inp, "sum", group_name)
+        if all_reduce_type == "one_shot":
+            inp.copy_(out)
     else:
         # Round up to one of four capacities per power of two. This bounds retained
         # scratch space by the largest request while padding each buffer by at most 25%.
@@ -2078,14 +2075,10 @@ def symmetric_all_reduce(
 
         msg.copy_(inp.reshape(-1))
 
-        all_reduce_impl(
-            msg,
-            "sum",
-            group_name,
-        )
+        out = all_reduce_impl(msg, "sum", group_name)
 
         # Copy the result back to the input tensor
-        inp.copy_(msg.reshape(tensor_shape))
+        inp.copy_((out if all_reduce_type == "one_shot" else msg).reshape(tensor_shape))
 
     return inp, None
 
