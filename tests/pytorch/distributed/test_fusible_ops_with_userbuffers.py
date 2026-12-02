@@ -499,9 +499,11 @@ def main() -> None:
     parser.add_argument("--use-cublasmp", action="store_true")
     args = parser.parse_args()
 
-    # Run parallel tests if needed
-    if args.parallel:
+    # Nothing to be done if no parallel tests are needed
+    if not args.parallel:
+        return
 
+    try:
         # Model config
         model_config = ModelConfig(
             sequence_length=args.sequence_length,
@@ -545,7 +547,13 @@ def main() -> None:
 
         # Clean up
         te.module.base.destroy_ub()
+        torch.distributed.barrier(group)
+        torch.cuda.synchronize()
 
+    finally:
+        # Stop NCCL background work before the CUDA runtime shuts down.
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
 
 if __name__ == "__main__":
     main()
