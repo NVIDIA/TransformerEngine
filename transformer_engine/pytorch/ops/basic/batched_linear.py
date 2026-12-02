@@ -29,7 +29,7 @@ from ...utils import (
 )
 from .._common import (
     get_accumulate_flag_in_param,
-    get_dummy_wgrads_for_params,
+    mark_wgrads_accumulated,
     get_main_grad_from_param,
     is_quantized_tensor,
     maybe_autocast_dtype,
@@ -701,7 +701,7 @@ class BatchedLinear(BasicOperation):
             )
 
             if self._accumulate_into_main_grad:
-                grad_weight = get_dummy_wgrads_for_params([self.weight])[0]
+                grad_weight = mark_wgrads_accumulated([self.weight])[0]
 
         grad_bias = None
         if ctx.bias_requires_grad:
