@@ -196,6 +196,7 @@ def check_quantization_nvfp4_versus_reference(
 
         torch.testing.assert_close(sx_t_valid, sx_t_ref_valid, atol=0.0, rtol=0.0)
 
+
 @pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
 @pytest.mark.parametrize(
     "M, N",
