@@ -15,6 +15,8 @@ Covered here, because nothing else in the suite reaches it:
   * The refusals: dgrad/wgrad, non-TN layouts, malformed bias lists, and custom operands reaching
     the grouped-tensor entry point.
   * The reference quantizer's in-place update and fp32-epilogue-bias contracts.
+  * The reference MXFP4 mode: exact quantize + GEMM on representable operands, and the 32-point
+    randomized Hadamard transform on the columnwise operand.
 """
 
 import pytest
@@ -27,7 +29,11 @@ from transformer_engine.pytorch.cpp_extensions import (
 )
 from transformer_engine.pytorch.custom_recipes import reference_utils
 from transformer_engine.pytorch.custom_recipes.gemm import GEMMType, MMParams
-from transformer_engine.pytorch.custom_recipes.reference_nvfp4 import NVFP4QuantizerRef
+from transformer_engine.pytorch.custom_recipes.reference_nvfp4 import (
+    NVFP4QuantizerRef,
+    get_wgrad_sign_vector,
+)
+from transformer_engine.pytorch.tensor import nvfp4_tensor
 from transformer_engine.pytorch.tensor.storage.grouped_tensor_storage import GroupedTensorStorage
 
 DEVICE = "cuda"
@@ -41,12 +47,13 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _quantizer(pow_2_scales: bool) -> NVFP4QuantizerRef:
+def _quantizer(pow_2_scales: bool, with_rht: bool = False) -> NVFP4QuantizerRef:
     # MXFP4 (E8M0 scales) is defined on 1x32 tiles, NVFP4 on 1x16.
     return NVFP4QuantizerRef(
         dtype=reference_utils.Fp4Formats.E2M1,
         pow_2_scales=pow_2_scales,
         quant_tile_shape=(1, 32) if pow_2_scales else (1, 16),
+        with_rht=with_rht,
     )
 
 
@@ -217,3 +224,104 @@ def test_reference_qgemm_applies_bias_in_fp32_epilogue() -> None:
         gemm_type=GEMMType.FPROP,
     )
     torch.testing.assert_close(with_bias, plain + bias, rtol=2e-2, atol=2e-2)
+
+
+def _mxfp4_representable(rows: int, cols: int, seed: int) -> torch.Tensor:
+    """BF16 tensor that MXFP4 represents exactly, both rowwise and columnwise.
+
+    Each 32x32 tile holds E2M1 values times one power-of-two scale, with +-6 (the E2M1 maximum) on
+    the tile diagonal, so every 1x32 block in either direction has amax == 6 * scale. Exponents
+    stay in [-1, 1], which keeps every partial sum of a GEMM over these operands exact in fp32.
+    """
+    gen = torch.Generator(device=DEVICE).manual_seed(seed)
+    e2m1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=DEVICE)
+    values = e2m1[torch.randint(0, len(e2m1), (rows, cols), device=DEVICE, generator=gen)]
+    row_ids = torch.arange(rows, device=DEVICE)[:, None]
+    col_ids = torch.arange(cols, device=DEVICE)[None, :]
+    values = torch.where(row_ids % 32 == col_ids % 32, 6.0, values)
+    signs = torch.randint(0, 2, (rows, cols), device=DEVICE, generator=gen) * 2 - 1
+    exponents = torch.randint(-1, 2, (rows // 32, cols // 32), device=DEVICE, generator=gen)
+    scales = torch.exp2(exponents.float()).repeat_interleave(32, 0).repeat_interleave(32, 1)
+    return (values * signs * scales).to(DTYPE)
+
+
+def test_reference_mxfp4_gemm_is_exact_on_representable_operands() -> None:
+    """MXFP4 quantize + qgemm reproduce an fp32 GEMM exactly when MXFP4 represents the operands.
+
+    Rowwise data feeds FPROP and columnwise data feeds WGRAD, so both directions are covered.
+    """
+    quantizer = _quantizer(pow_2_scales=True)
+    m = 64
+    x = _mxfp4_representable(m, K, seed=1)
+    w = _mxfp4_representable(N, K, seed=2)
+    dy = _mxfp4_representable(m, N, seed=3)
+    qx, qw, qdy = quantizer(x), quantizer(w), quantizer(dy)
+    for qresult in (qx, qw, qdy):
+        # MXFP4 has no second-level (per-tensor) scale.
+        assert qresult.global_amax_row is None and qresult.global_amax_col is None
+    params = MMParams(out_dtype=torch.float32, use_split_accumulator=False)
+
+    y = quantizer.qgemm(
+        qx.data, qw.data, params, torch.float32, qx.scale, qw.scale, gemm_type=GEMMType.FPROP
+    )
+    torch.testing.assert_close(y, x.float() @ w.float().t(), rtol=0, atol=0)
+
+    dw = quantizer.qgemm(
+        qdy.data_t,
+        qx.data_t,
+        params,
+        torch.float32,
+        qdy.scale_t,
+        qx.scale_t,
+        gemm_type=GEMMType.WGRAD,
+    )
+    torch.testing.assert_close(dw, dy.float().t() @ x.float(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("size", [16, 32])
+def test_reference_signed_hadamard_is_orthogonal(size: int) -> None:
+    """The sign-flipped Hadamard matrix of each supported RHT size satisfies H @ H.T == size * I."""
+    signed = NVFP4QuantizerRef._build_hadamard_matrix(size, DEVICE, torch.float32, True)
+    unsigned = NVFP4QuantizerRef._build_hadamard_matrix(size, DEVICE, torch.float32, False)
+    assert not torch.equal(signed, unsigned), "random signs were not applied"
+    identity = size * torch.eye(size, device=DEVICE)
+    torch.testing.assert_close(signed @ signed.t(), identity, rtol=0, atol=0)
+
+
+def test_reference_rht_signs_match_native_nvfp4() -> None:
+    """The reference 16-point RHT uses the same signs as the native NVFP4 kernels."""
+    native = nvfp4_tensor.get_wgrad_sign_vector(device=torch.cuda.current_device())
+    assert torch.equal(get_wgrad_sign_vector(16), native.cpu().to(torch.float32))
+
+
+def test_reference_mxfp4_rht_transforms_columnwise_operand_only() -> None:
+    """MXFP4 with RHT: rowwise data is unchanged and the transform cancels in WGRAD."""
+    torch.manual_seed(0)
+    m = 256
+    x = torch.randn(m, K, device=DEVICE, dtype=DTYPE)
+    dy = torch.randn(m, N, device=DEVICE, dtype=DTYPE)
+    reference = dy.float().t() @ x.float()
+    params = MMParams(out_dtype=torch.float32, use_split_accumulator=False)
+
+    def wgrad_error(quantizer: NVFP4QuantizerRef) -> float:
+        qx, qdy = quantizer(x), quantizer(dy)
+        dw = quantizer.qgemm(
+            qdy.data_t,
+            qx.data_t,
+            params,
+            torch.float32,
+            qdy.scale_t,
+            qx.scale_t,
+            gemm_type=GEMMType.WGRAD,
+        )
+        return ((dw - reference).norm() / reference.norm()).item()
+
+    plain = _quantizer(pow_2_scales=True)
+    rht = _quantizer(pow_2_scales=True, with_rht=True)
+    plain_x, rht_x = plain(x), rht(x)
+    assert torch.equal(rht_x.data, plain_x.data) and torch.equal(rht_x.scale, plain_x.scale)
+    assert not torch.equal(rht_x.data_t, plain_x.data_t), "RHT was not applied columnwise"
+    # The transform is orthogonal and applied to both WGRAD operands along the reduction
+    # dimension, so it cancels in the product; only the 4-bit rounding differs. An uncancelled
+    # transform gives an error of order 1.
+    assert wgrad_error(rht) <= 1.1 * wgrad_error(plain)

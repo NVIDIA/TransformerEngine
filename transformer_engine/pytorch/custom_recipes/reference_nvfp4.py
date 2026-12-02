@@ -474,12 +474,25 @@ class NVFP4TensorRef(QuantizedTensorStorage):
         return shape if dim is None else shape[dim]
 
 
-def get_wgrad_sign_vector() -> torch.Tensor:
-    """Hard-coded signs for Hadamard transform"""
-    return torch.tensor(
-        [1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0, -1.0],
-        dtype=torch.float32,
-    )
+# fmt: off
+_WGRAD_SIGN_VECTORS = {
+    16: [1, 1, 1, -1, 1, -1, -1, -1, -1, -1, -1, 1, -1, 1, -1, -1],
+    32: [
+        1, 1, 1, -1, -1, -1, -1, -1, 1, 1, -1, -1, 1, -1, 1, 1,
+        -1, 1, -1, -1, 1, -1, -1, 1, -1, 1, -1, -1, -1, -1, 1, 1,
+    ],
+}
+# fmt: on
+
+
+def get_wgrad_sign_vector(size: int = 16) -> torch.Tensor:
+    """Hard-coded random signs for a Hadamard transform of the given size."""
+    if size not in _WGRAD_SIGN_VECTORS:
+        raise ValueError(
+            f"No Hadamard sign vector for size {size}, expected one of"
+            f" {sorted(_WGRAD_SIGN_VECTORS)}"
+        )
+    return torch.tensor(_WGRAD_SIGN_VECTORS[size], dtype=torch.float32)
 
 
 class NVFP4QuantizerRef(Quantizer):
@@ -560,22 +573,20 @@ class NVFP4QuantizerRef(Quantizer):
                 dim=0,
             )
         if with_random_sign_mask:
-            sign_mat = get_wgrad_sign_vector().to(device) * torch.eye(
-                size, device=device, dtype=torch.float32
-            )
-            h = sign_mat @ h
+            h = torch.diag(get_wgrad_sign_vector(size).to(device)) @ h
         return h.to(dtype)
 
     def _apply_rht(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply randomized Hadamard transform without random signs (reference path).
+        """Apply the randomized Hadamard transform along the last dimension (reference path).
 
-        This matches the reference used in tests: x_reshaped @ (H * (1/sqrt(g))).
+        Computes x_reshaped @ (S @ H * (1/sqrt(g))), where S is the diagonal random sign
+        matrix (identity when `with_random_sign_mask` is False).
         """
         # Only apply when enabled
         if not self.with_rht:
             return x
 
-        # RHT dimension equals the quantization tile length (NVFP4 uses 16)
+        # RHT dimension equals the quantization block length (16 for NVFP4, 32 for MXFP4)
         rht_dim = self.quant_tile_shape[1]
         if x.shape[-1] % rht_dim != 0:
             raise ValueError(
@@ -589,7 +600,6 @@ class NVFP4QuantizerRef(Quantizer):
         # Perform blockwise transform along the last dimension
         original_shape = x.shape
         x_mat = x.contiguous().view(-1, rht_dim)
-        # Random sign matrix is identity in this reference (no sign flipping)
         transform = H * scale
         out = x_mat @ transform
         return out.view(original_shape)
@@ -799,7 +809,7 @@ class NVFP4QuantizerRef(Quantizer):
     def _quantize_blockwise_reference(
         cls,
         x: torch.Tensor,
-        global_amax: torch.Tensor,
+        global_amax: Optional[torch.Tensor],
         tile_len_x: int,
         tile_len_y: int,
         *,
@@ -998,9 +1008,8 @@ class NVFP4QuantizerRef(Quantizer):
             - sx: scale tensor for qx (if rowwise_usage), None otherwise
             - qx_t: quantized data in column-major order (if columnwise_usage), None otherwise
             - sx_t: scale tensor for qx_t (if columnwise_usage), None otherwise
-            - global_amax_row, global_amax_col: global amax tensors
+            - global_amax_row, global_amax_col: global amax tensors (None for MXFP4)
         """
-        global_amax_col = None
         if self.pow_2_scales:
             if self.quant_tile_shape != (1, 32):
                 raise ValueError(
@@ -1008,60 +1017,44 @@ class NVFP4QuantizerRef(Quantizer):
                 )
             if self.row_scaled_nvfp4:
                 raise ValueError("Row-scaled NVFP4 is only supported for NVFP4 (non-pow2) mode.")
-            # MXFP4 path: the branch above validated the configuration but never
-            # prepared the operands, so the common tail raised UnboundLocalError at
-            # `x_input = row_input`. Prepare them here, and guard the empty splits
-            # that _split_quantization can produce (torch.max() with no dim raises on
-            # a 0-element tensor).
-            row_input = tensor
-            col_input = tensor.t().contiguous()
-            if row_input.numel():
-                global_amax_row = torch.max(torch.abs(row_input)).to(torch.float32).view(1)
-            else:
-                global_amax_row = torch.zeros(1, device=row_input.device, dtype=torch.float32)
-            if col_input.numel():
-                global_amax_col = torch.max(torch.abs(col_input)).to(torch.float32).view(1)
-            else:
-                global_amax_col = torch.zeros(1, device=col_input.device, dtype=torch.float32)
-            # TODO(etsykunov): Fix bug where global_amax_row and
-            # global_amax_col are not defined
-            # global_amax = torch.empty(0, device=tensor.device, dtype=torch.float32)
         else:
             if self.quant_tile_shape not in ((1, 16), (16, 16)):
                 raise ValueError(
                     f"NVFP4 only supports 1x16 or 16x16 tile shape, got {self.quant_tile_shape}"
                 )
-            # Prepare inputs once so we can reuse for both amax and quantization
-            # Row-input will always be the original input.
-            row_input = tensor
-            col_input = (
-                self._apply_rht(tensor.t().contiguous())
-                if self.with_rht
-                else tensor.t().contiguous()
+            if self.row_scaled_nvfp4 and self.quant_tile_shape != (1, 16):
+                raise ValueError(
+                    "Row-scaled NVFP4 only supports NVFP4 1x16 tile shape, "
+                    f"got {self.quant_tile_shape}"
+                )
+
+        # Prepare inputs once so we can reuse for both amax and quantization.
+        # Row-input is always the original input; RHT applies to the columnwise input only.
+        row_input = tensor
+        col_input = self._apply_rht(tensor.t().contiguous()) if self.columnwise_usage else None
+
+        if self.pow_2_scales:
+            # MXFP4 scales each 1x32 block by an E8M0 power of two; there is no global scale.
+            global_amax_row = None
+            global_amax_col = None
+        elif self.row_scaled_nvfp4:
+            global_amax_row = torch.max(torch.abs(row_input), dim=1).values.to(torch.float32)
+            # Columnwise (transpose) uses per-row-of-transpose amax, i.e. the
+            # per-column amax of the original input. When columnwise output is
+            # not requested, keep it aliased to the rowwise amax as before.
+            global_amax_col = (
+                torch.max(torch.abs(col_input), dim=1).values.to(torch.float32)
+                if self.columnwise_usage
+                else global_amax_row
             )
-            if self.row_scaled_nvfp4:
-                if self.quant_tile_shape != (1, 16):
-                    raise ValueError(
-                        "Row-scaled NVFP4 only supports NVFP4 1x16 tile shape, "
-                        f"got {self.quant_tile_shape}"
-                    )
-                global_amax_row = torch.max(torch.abs(row_input), dim=1).values.to(torch.float32)
-                # Columnwise (transpose) uses per-row-of-transpose amax, i.e. the
-                # per-column amax of the original input. When columnwise output is
-                # not requested, keep it aliased to the rowwise amax as before.
-                global_amax_col = (
-                    torch.max(torch.abs(col_input), dim=1).values.to(torch.float32)
-                    if self.columnwise_usage
-                    else global_amax_row
-                )
-            else:
-                # Compute amax for rowwise and columnwise paths separately
-                global_amax_row = torch.max(torch.abs(row_input)).to(torch.float32).view(1)
-                global_amax_col = (
-                    torch.max(torch.abs(col_input)).to(torch.float32).view(1)
-                    if self.columnwise_usage
-                    else global_amax_row
-                )
+        else:
+            # Compute amax for rowwise and columnwise paths separately
+            global_amax_row = torch.max(torch.abs(row_input)).to(torch.float32).view(1)
+            global_amax_col = (
+                torch.max(torch.abs(col_input)).to(torch.float32).view(1)
+                if self.columnwise_usage
+                else global_amax_row
+            )
 
         transpose_scales = False
 
