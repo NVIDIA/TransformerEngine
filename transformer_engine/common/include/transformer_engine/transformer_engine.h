@@ -364,12 +364,12 @@ void nvte_get_tensor_param_v2(const NVTETensor tensor, NVTETensorParam param, vo
  */
 NVTEScalingMode nvte_tensor_scaling_mode(const NVTETensor tensor);
 
-/*! \struct NVTETensorPack
-    \brief Pack of tensors, generally used for auxiliary outputs.
- */
 /*! Max number of tensors in an NVTETensorPack. */
 #define NVTE_TENSOR_PACK_MAX_SIZE 10
 
+/*! \struct NVTETensorPack
+    \brief Pack of tensors, generally used for auxiliary outputs.
+ */
 typedef struct NVTETensorPack {
   /*! Wrappers of tensors. They do not hold the associated memory. */
   NVTETensor tensors[NVTE_TENSOR_PACK_MAX_SIZE];
