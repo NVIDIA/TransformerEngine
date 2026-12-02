@@ -124,10 +124,12 @@ __global__ void reduce_aux_loss_partials(const float* partial_sums, int num_part
  *  Kernel launcher -- simplified (no cluster launch).
  * ------------------------------------------------------------------------- */
 template <typename DataType, typename IndexType>
-void fused_moe_aux_loss_forward_kernel_launcher(
-    const DataType* probs, const IndexType* tokens_per_expert, int total_num_tokens,
-    int num_experts, int num_rows, int num_cols, int topk, float coeff, DataType* aux_loss,
-    float* Coeff_buf, cudaStream_t stream, float* partial_sums) {
+void fused_moe_aux_loss_forward_kernel_launcher(const DataType* probs,
+                                                const IndexType* tokens_per_expert,
+                                                int total_num_tokens, int num_experts, int num_rows,
+                                                int num_cols, int topk, float coeff,
+                                                DataType* aux_loss, float* Coeff_buf,
+                                                cudaStream_t stream, float* partial_sums) {
   NVTE_CHECK(num_cols > 0, "num_cols must be positive, got ", num_cols);
   NVTE_CHECK(num_experts > 0, "num_experts must be positive, got ", num_experts);
   NVTE_CHECK(static_cast<int64_t>(num_rows) * num_cols <= INT_MAX,
@@ -358,10 +360,12 @@ void nvte_fused_moe_aux_loss_forward_v2(const NVTETensor probs, const NVTETensor
                                   num_cols, topk, coeff, aux_loss, Const_buf, workspace, stream);
 }
 
-void nvte_fused_moe_aux_loss_forward_graph_safe(
-    const NVTETensor probs, const NVTETensor tokens_per_expert, const NVTETensor total_num_tokens,
-    int num_experts, int num_rows, int num_cols, int topk, float coeff, NVTETensor aux_loss,
-    NVTETensor Const_buf, NVTETensor workspace, cudaStream_t stream) {
+void nvte_fused_moe_aux_loss_forward_graph_safe(const NVTETensor probs,
+                                                const NVTETensor tokens_per_expert,
+                                                const NVTETensor total_num_tokens, int num_experts,
+                                                int num_rows, int num_cols, int topk, float coeff,
+                                                NVTETensor aux_loss, NVTETensor Const_buf,
+                                                NVTETensor workspace, cudaStream_t stream) {
   NVTE_API_CALL(nvte_fused_moe_aux_loss_forward_graph_safe);
   using namespace transformer_engine;
   auto& scratch = *convertNVTETensorCheck(workspace);

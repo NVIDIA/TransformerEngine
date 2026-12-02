@@ -163,14 +163,11 @@ void nvte_fused_topk_with_score_function_backward(const NVTETensor routing_map,
  *
  *  \deprecated Use nvte_fused_topk_with_score_function_backward instead.
  */
-void nvte_fused_topk_with_score_function_backward_v2(const NVTETensor routing_map,
-                                                     NVTERoutingMapFormat routing_map_format,
-                                                     const NVTETensor intermediate_output,
-                                                     const NVTETensor grad_probs, int num_tokens,
-                                                     int num_experts, int topk,
-                                                     bool use_pre_softmax, float scaling_factor,
-                                                     int score_function, NVTETensor grad_logits,
-                                                     cudaStream_t stream);
+void nvte_fused_topk_with_score_function_backward_v2(
+    const NVTETensor routing_map, NVTERoutingMapFormat routing_map_format,
+    const NVTETensor intermediate_output, const NVTETensor grad_probs, int num_tokens,
+    int num_experts, int topk, bool use_pre_softmax, float scaling_factor, int score_function,
+    NVTETensor grad_logits, cudaStream_t stream);
 
 /*! \brief Backward pass for fused topk + score function with dense top-k indices.
  *
@@ -361,10 +358,12 @@ void nvte_fused_moe_aux_loss_forward_v2(const NVTETensor probs, const NVTETensor
  *  \param[in]     total_num_tokens   0-dim int64 GPU tensor with the total token count.
  *  Other parameters as in :c:func:`nvte_fused_moe_aux_loss_forward`.
  */
-void nvte_fused_moe_aux_loss_forward_graph_safe(
-    const NVTETensor probs, const NVTETensor tokens_per_expert, const NVTETensor total_num_tokens,
-    int num_experts, int num_rows, int num_cols, int topk, float coeff, NVTETensor aux_loss,
-    NVTETensor Const_buf, NVTETensor workspace, cudaStream_t stream);
+void nvte_fused_moe_aux_loss_forward_graph_safe(const NVTETensor probs,
+                                                const NVTETensor tokens_per_expert,
+                                                const NVTETensor total_num_tokens, int num_experts,
+                                                int num_rows, int num_cols, int topk, float coeff,
+                                                NVTETensor aux_loss, NVTETensor Const_buf,
+                                                NVTETensor workspace, cudaStream_t stream);
 
 /*! \brief Deprecated alias for nvte_fused_moe_aux_loss_forward_graph_safe.
  *

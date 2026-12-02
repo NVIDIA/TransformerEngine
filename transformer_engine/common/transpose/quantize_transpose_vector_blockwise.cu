@@ -141,13 +141,16 @@ static_assert(kNumThreadsStore <= kThreadsPerWarp, "kNumThreadsStore must be <= 
 constexpr int kNumWarps = kThreadsPerBlock / kThreadsPerWarp;
 
 template <bool kAligned, typename CType, typename IType, typename OType>
-__global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpose_kernel(
-    const IType* const input, OType* const output_c, OType* const output_t,
-    CType* const tile_scales_inv_c, CType* const tile_scales_inv_t, const size_t row_length,
-    const size_t num_rows, const size_t scale_stride_x, const size_t scale_stride_y,
-    const size_t scale_t_stride_x, const size_t scale_t_stride_y, const float epsilon,
-    const bool return_rowwise, const bool return_columnwise, const bool pow_2_scaling,
-    const float* noop_ptr) {
+__global__ void __launch_bounds__(kThreadsPerBlock)
+    block_scaled_1d_cast_transpose_kernel(const IType* const input, OType* const output_c,
+                                          OType* const output_t, CType* const tile_scales_inv_c,
+                                          CType* const tile_scales_inv_t, const size_t row_length,
+                                          const size_t num_rows, const size_t scale_stride_x,
+                                          const size_t scale_stride_y,
+                                          const size_t scale_t_stride_x,
+                                          const size_t scale_t_stride_y, const float epsilon,
+                                          const bool return_rowwise, const bool return_columnwise,
+                                          const bool pow_2_scaling, const float* noop_ptr) {
   // skip execution if noop
   if (noop_ptr != nullptr && noop_ptr[0] == 1.0f) {
     return;

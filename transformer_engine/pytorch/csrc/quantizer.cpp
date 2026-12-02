@@ -637,9 +637,8 @@ void Float8Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
   if (noop_flag) {
     quant_config.set_noop_tensor(noop_flag->data());
   }
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
-  });
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
 }
 
 Float8CurrentScalingQuantizer::Float8CurrentScalingQuantizer(const py::handle& quantizer)
@@ -1431,9 +1430,8 @@ void Float8BlockQuantizer::quantize(const TensorWrapper& input, TensorWrapper& o
   }
   quant_config.set_force_pow_2_scales(force_pow_2_scales);
   quant_config.set_amax_epsilon(amax_epsilon);
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
-  });
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
 }
 
 std::vector<size_t> Float8BlockQuantizer::get_scale_shape(const std::vector<size_t>& shape,
@@ -1840,9 +1838,8 @@ void MXFP8Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
   if (this->with_2d_quantization) {
     quant_config.set_mxfp8_2d_quantization(true);
   }
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
-  });
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
 }
 
 std::vector<size_t> MXFP8Quantizer::get_scale_shape(const std::vector<size_t>& shape,
@@ -2558,8 +2555,7 @@ void NVFP4Quantizer::quantize_with_rht_unfused_helper(
     // Quantize kernel will treat everything as rowwise input/output, which is
     // intended.
     NVTE_SCOPED_GIL_RELEASE({
-      nvte_quantize(rht_output_t_cpp.data(), out_transpose.data(), quant_config_columnwise,
-                    stream);
+      nvte_quantize(rht_output_t_cpp.data(), out_transpose.data(), quant_config_columnwise, stream);
     });
   }
 }

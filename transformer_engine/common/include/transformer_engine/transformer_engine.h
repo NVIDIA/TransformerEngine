@@ -15,7 +15,6 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-
 #include <transformer_engine/nvfp4/4over6.h>
 
 #ifdef __cplusplus

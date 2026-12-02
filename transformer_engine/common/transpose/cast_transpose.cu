@@ -343,4 +343,3 @@ void cast_transpose(const Tensor &input, const Tensor &noop, Tensor *output_, cu
 }
 
 }  // namespace transformer_engine::detail
-

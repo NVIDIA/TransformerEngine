@@ -660,10 +660,12 @@ void fused_score_for_moe_aux_loss_backward(const Tensor &intermediate_output,
 }  // namespace fused_router
 }  // namespace transformer_engine
 
-void nvte_fused_score_for_moe_aux_loss_forward(
-    const NVTETensor logits, int num_tokens, int num_experts, int topk, int score_function,
-    NVTETensor scores, NVTETensor routing_map, NVTERoutingMapFormat routing_map_format,
-    const NVTETensor intermediate_output, cudaStream_t stream) {
+void nvte_fused_score_for_moe_aux_loss_forward(const NVTETensor logits, int num_tokens,
+                                               int num_experts, int topk, int score_function,
+                                               NVTETensor scores, NVTETensor routing_map,
+                                               NVTERoutingMapFormat routing_map_format,
+                                               const NVTETensor intermediate_output,
+                                               cudaStream_t stream) {
   NVTE_API_CALL(nvte_fused_score_for_moe_aux_loss_forward);
   using namespace transformer_engine;
   fused_router::fused_score_for_moe_aux_loss_forward(
@@ -672,10 +674,12 @@ void nvte_fused_score_for_moe_aux_loss_forward(
       *convertNVTETensorCheck(intermediate_output), stream);
 }
 
-void nvte_fused_score_for_moe_aux_loss_forward_v2(
-    const NVTETensor logits, int num_tokens, int num_experts, int topk, int score_function,
-    NVTETensor scores, NVTETensor routing_map, NVTERoutingMapFormat routing_map_format,
-    const NVTETensor intermediate_output, cudaStream_t stream) {
+void nvte_fused_score_for_moe_aux_loss_forward_v2(const NVTETensor logits, int num_tokens,
+                                                  int num_experts, int topk, int score_function,
+                                                  NVTETensor scores, NVTETensor routing_map,
+                                                  NVTERoutingMapFormat routing_map_format,
+                                                  const NVTETensor intermediate_output,
+                                                  cudaStream_t stream) {
   nvte_fused_score_for_moe_aux_loss_forward(logits, num_tokens, num_experts, topk, score_function,
                                             scores, routing_map, routing_map_format,
                                             intermediate_output, stream);
