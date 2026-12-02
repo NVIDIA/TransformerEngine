@@ -40,6 +40,7 @@ from transformer_engine.pytorch.attention.dot_product_attention.utils import (
     FlashAttentionUtils as fa_utils,
     FusedAttentionParams,
 )
+from transformer_engine.pytorch.attention.inference import PagedKVCacheManager
 from transformer_engine.pytorch.utils import (
     init_method_normal,
     scaled_init_method_normal,
@@ -68,6 +69,121 @@ model_configs_infer = {
 }
 
 qkv_formats = ["bshd", "sbhd", "thd"]
+
+
+@pytest.fixture(params=[False, True], ids=["nonpaged", "paged"])
+def pre_step_inference_params(request):
+    return InferenceParams(
+        max_batch_size=5,
+        max_sequence_length=16,
+        num_heads_kv=1,
+        head_dim_k=64,
+        dtype=torch.float16,
+        is_paged=request.param,
+        page_size=4,
+        total_num_pages=20,
+    )
+
+
+def test_kv_cache_pre_step_initial_order(pre_step_inference_params):
+    inference_params = pre_step_inference_params
+    step_dict = OrderedDict([(10, 5), (1, 12), (7, 3)])
+    inference_params.pre_step(step_dict)
+
+    assert list(inference_params.sequences.items()) == list(step_dict.items())
+    assert inference_params.cu_seqlens_q.tolist() == [0, 5, 17, 20, 20, 20]
+    assert inference_params.cu_seqlens_kv.tolist() == [0, 5, 17, 20, 20, 20]
+    assert inference_params.get_seqlens_pre_step().tolist() == [0, 0, 0, 0, 0]
+
+
+def test_kv_cache_pre_step_multi_token_continuation(pre_step_inference_params):
+    inference_params = pre_step_inference_params
+    inference_params.pre_step(OrderedDict([(7, 3)]))
+    inference_params.pre_step(OrderedDict([(7, 6)]))
+
+    assert list(inference_params.sequences.items()) == [(7, 9)]
+    assert inference_params.cu_seqlens_q.tolist() == [0, 6, 6, 6, 6, 6]
+    assert inference_params.cu_seqlens_kv.tolist() == [0, 9, 9, 9, 9, 9]
+    assert inference_params.get_seqlens_pre_step()[0].item() == 3
+    if inference_params.is_paged:
+        assert inference_params.cache_manager.get_page_count(7) == 3
+
+
+def test_kv_cache_pre_step_reorder(pre_step_inference_params):
+    inference_params = pre_step_inference_params
+    inference_params.pre_step(OrderedDict([(10, 5), (1, 12), (7, 3), (98, 1)]))
+    inference_params.pre_step(OrderedDict([(90, 2), (7, 1), (8, 5), (10, 1)]))
+
+    if inference_params.is_paged:
+        assert list(inference_params.sequences.items()) == [(90, 2), (7, 4), (8, 5), (10, 6)]
+        assert inference_params.cu_seqlens_q.tolist() == [0, 2, 3, 8, 9, 9]
+        assert inference_params.cu_seqlens_kv.tolist() == [0, 2, 6, 11, 17, 17]
+        assert inference_params.get_seqlens_pre_step()[:4].tolist() == [0, 3, 0, 5]
+        assert inference_params.cache_manager.page_table[:4].tolist() == [
+            [7, 0, 0, 0],
+            [5, 0, 0, 0],
+            [8, 9, 0, 0],
+            [0, 1, 0, 0],
+        ]
+    else:
+        assert list(inference_params.sequences.items()) == [(10, 6), (7, 4), (90, 2), (8, 5)]
+        assert inference_params.cu_seqlens_q.tolist() == [0, 1, 2, 4, 9, 9]
+        assert inference_params.cu_seqlens_kv.tolist() == [0, 6, 10, 12, 17, 17]
+        assert inference_params.get_seqlens_pre_step()[:4].tolist() == [5, 3, 0, 0]
+        assert inference_params.cache_manager.batch_indices.tolist() == [0, 2, 1, 3, 4]
+
+
+@pytest.mark.parametrize("pre_step_inference_params", [True], indirect=True, ids=["paged"])
+def test_kv_cache_pre_step_paged_capacity(pre_step_inference_params):
+    inference_params = pre_step_inference_params
+    cache_manager = inference_params.cache_manager
+    inference_params.pre_step(OrderedDict([(1, 3), (7, 11)]))
+    inference_params.pre_step(OrderedDict([(1, 1), (7, 5)]))
+
+    assert list(inference_params.sequences.items()) == [(1, 4), (7, 16)]
+    assert cache_manager.get_page_count(1) == 1
+    assert cache_manager.get_page_count(7) == 4
+
+    with pytest.raises(ValueError, match="max_seqlen"):
+        inference_params.pre_step(OrderedDict([(1, 5), (7, 1), (10, 1)]))
+    assert inference_params.batch_size == 2
+    assert list(cache_manager.sequences.items()) == [(1, 4), (7, 16)]
+    assert cache_manager.get_page_count(1) == 1
+    assert cache_manager.get_page_count(7) == 4
+    assert len(cache_manager.free_pages) == 15
+
+    inference_params.pre_step(OrderedDict())
+    assert not inference_params.sequences
+    assert not cache_manager.allocated_pages
+    assert len(cache_manager.free_pages) == inference_params.total_num_pages
+    assert inference_params.cu_seqlens_q.tolist() == [0, 0, 0, 0, 0, 0]
+    assert inference_params.cu_seqlens_kv.tolist() == [0, 0, 0, 0, 0, 0]
+
+
+def test_kv_cache_pre_step_paged_pool_exhaustion():
+    cache_manager = PagedKVCacheManager(
+        total_num_pages=4,
+        page_size=4,
+        num_heads=1,
+        head_dim_k=64,
+        dtype=torch.float16,
+        max_batch_size=2,
+        max_seqlen=16,
+    )
+    cache_manager.pre_step(OrderedDict([(10, 5), (7, 3)]))
+
+    with pytest.raises(RuntimeError, match="KV cache is full"):
+        cache_manager.pre_step(OrderedDict([(7, 6), (10, 1)]))
+    assert list(cache_manager.sequences.items()) == [(10, 5), (7, 3)]
+    assert cache_manager.get_page_list(10) == [0, 1]
+    assert cache_manager.get_page_list(7) == [2]
+    assert len(cache_manager.free_pages) == 1
+
+    cache_manager.pre_step(OrderedDict([(7, 6)]))
+    assert list(cache_manager.sequences.items()) == [(7, 9)]
+    assert list(cache_manager.allocated_pages) == [7]
+    assert cache_manager.get_page_list(7) == [2, 3, 0]
+    assert len(cache_manager.free_pages) == 1
 
 
 @pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))

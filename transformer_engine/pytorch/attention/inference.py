@@ -4,6 +4,7 @@
 
 """Inference"""
 import logging
+import math
 from collections import OrderedDict, defaultdict
 from typing import Optional, List
 from einops import rearrange
@@ -270,10 +271,14 @@ class InferenceParams:
         self,
         step_dict: OrderedDict,
     ):
-        """Update tracked sequences and prepare for step()"""
-        self.batch_size = len(step_dict)
+        """Update tracked sequences and prepare for step().
 
+        Pack the input tensors in the order of ``self.sequences`` after this call.
+        Paged caches follow ``step_dict`` order. Non-paged caches keep unfinished
+        sequences in their previous order and append new sequences in ``step_dict`` order.
+        """
         self.sequences = self.cache_manager.pre_step(step_dict)
+        self.batch_size = len(step_dict)
         # track the pre-step seqlens for the next layer in the model
         self.sequences_pre_step = OrderedDict()
         for k, v in self.sequences.items():
@@ -288,7 +293,7 @@ class InferenceParams:
             pre_step_seqlens_temp, non_blocking=False
         )
 
-        seqlens_q = list(step_dict.values())
+        seqlens_q = [step_dict[seq] for seq in self.sequences]
         cu_seqlens_q = [0] + [sum(seqlens_q[:i]) for i in range(1, self.batch_size + 1)]
         cu_seqlens_q = cu_seqlens_q + [cu_seqlens_q[-1]] * (self.max_batch_size - self.batch_size)
         self.cu_seqlens_q.copy_(torch.Tensor(cu_seqlens_q).to(dtype=torch.int32, device="cpu"))
@@ -477,10 +482,10 @@ class NonPagedKVCacheManager(KVCacheManager):
         # they are contiguous and match the indexing in q
         prev_batch_size = len(self.sequences)
         prev_seq_ids = set(self.sequences.keys())
-        unfinished_seqs = self.sequences.keys() & step_dict.keys()
-        finished_seqs = self.sequences.keys() - unfinished_seqs
-        unfinished_indices = [i for i, j in enumerate(self.sequences) if j in unfinished_seqs]
-        finished_indices = [i for i, j in enumerate(self.sequences) if j in finished_seqs]
+        unfinished_seqs = [seq for seq in self.sequences if seq in step_dict]
+        finished_seqs = self.sequences.keys() - step_dict.keys()
+        unfinished_indices = [i for i, seq in enumerate(self.sequences) if seq in step_dict]
+        finished_indices = [i for i, seq in enumerate(self.sequences) if seq in finished_seqs]
         self.batch_indices.data[:].copy_(
             torch.Tensor(
                 (
@@ -492,15 +497,15 @@ class NonPagedKVCacheManager(KVCacheManager):
         )
 
         # Advance unfinished sequences
-        for i in unfinished_seqs:
-            self.sequences[i] += 1
+        for seq in unfinished_seqs:
+            self.sequences[seq] += step_dict[seq]
 
         # Remove finished sequences
         for i in finished_seqs:
             self.sequences.pop(i)
 
         # Add new sequences
-        new_seqs = step_dict.keys() - self.sequences.keys()
+        new_seqs = [seq for seq in step_dict if seq not in self.sequences]
         for i in new_seqs:
             self.sequences[i] = step_dict[i]
 
@@ -710,6 +715,8 @@ class PagedKVCacheManager(KVCacheManager):
 
     def get_page_table(self, sequences: List[int]):
         """Get the page table, of shape [batch_size, max_pages_per_seq]"""
+        if not sequences:
+            return self.page_table
         page_table = torch.Tensor(
             [
                 self.get_page_list(seq) + [0] * (self.max_pages_per_seq - self.get_page_count(seq))
@@ -748,22 +755,27 @@ class PagedKVCacheManager(KVCacheManager):
         step_dict: OrderedDict,
     ):
         """Update tracked sequences and prepare for step()"""
-        # Remove finished sequences and advance unfinished sequences
-        unfinished_seqs = self.sequences.keys() & step_dict.keys()
-        finished_seqs = self.sequences.keys() - unfinished_seqs
-        for seq in finished_seqs:
-            self.sequences.pop(seq)
-            self.deallocate_sequence(seq)
-        for seq in unfinished_seqs:
-            if self.sequences[seq] % self.page_size == 0 and self.sequences[seq] < self.max_seqlen:
-                self.allocate_page(seq)
-            self.sequences[seq] += 1
+        sequences = OrderedDict(
+            (seq, self.sequences.get(seq, 0) + step_len) for seq, step_len in step_dict.items()
+        )
+        page_counts = {seq: math.ceil(length / self.page_size) for seq, length in sequences.items()}
+        if max(page_counts.values(), default=0) > self.max_pages_per_seq:
+            raise ValueError(f"KV cache sequence length exceeds max_seqlen ({self.max_seqlen})")
+        if sum(page_counts.values()) > self.total_num_pages:
+            raise RuntimeError("KV cache is full!")
 
-        # Add new sequences
-        new_seqs = step_dict.keys() - self.sequences.keys()
-        for seq in new_seqs:
-            self.sequences[seq] = step_dict[seq]
-            self.allocate_sequence(seq, step_dict[seq])
+        for seq in self.sequences:
+            if seq not in step_dict:
+                self.deallocate_sequence(seq)
+
+        for seq, step_len in step_dict.items():
+            if seq in self.sequences:
+                for _ in range(page_counts[seq] - len(self.allocated_pages[seq])):
+                    self.allocate_page(seq)
+            else:
+                self.allocate_sequence(seq, step_len)
+
+        self.sequences = sequences
 
         # Get page table
         self.page_table = self.get_page_table(list(self.sequences.keys()))
