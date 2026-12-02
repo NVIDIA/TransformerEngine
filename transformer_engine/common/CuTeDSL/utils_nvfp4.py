@@ -361,7 +361,7 @@ def thread_tile(tensor: cute.Tensor, tiler, tv_layout: cute.Layout, tile, tidx) 
 
 
 @cute.jit
-def load_rows(atom: cute.CopyAtom, gX: cute.Tensor, cache_policy: Optional[Int64]):
+def load_rows(atom: cute.CopyAtom, gX: cute.Tensor, cache_policy: Optional[Int64] = None):
     """Load a thread's (16 columns, rows) input fragment gX; returns each row's words."""
     BLOCK, ROWS = gX.shape[0]
     rX = cute.make_rmem_tensor((BLOCK, ROWS), BFloat16)

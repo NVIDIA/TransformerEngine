@@ -15,7 +15,6 @@ from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 
 from transformer_engine.common.CuTeDSL.utils import (
     abs_max_tree_bf16x2,
-    create_l2_policy,
     device_sm_count,
     max_num_bits_per_copy_ld_global,
     pack_f32x2,
@@ -397,9 +396,6 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             table[THREADS + tidx] = col_coeff
             cute.arch.sync_threads()
 
-            # The colwise pass re-reads these rows from L2.
-            load_policy = create_l2_policy(True)
-
             for t in cutlass.range(NUM_TILES, unroll=1):
                 tile = tile0 + t
                 if tile * self._TILE_M < M:
@@ -419,7 +415,6 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
                         table,
                         S_enc_row_div6,
                         fold_row,
-                        load_policy,
                         STOCHASTIC,
                     )
                     cX_col = cX_col_thread[None, tile]
@@ -475,7 +470,6 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         table: cute.Tensor,
         S_enc_div6: Float32,
         fold,
-        load_policy: Optional[Int64],
         STOCHASTIC: cutlass.Constexpr,
     ):
         """Quantize this thread's rowwise blocks of one tile: gX holds its (16 columns, 4 rows)
@@ -489,7 +483,7 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             BFloat16,
             num_bits_per_copy=min(BLOCK * BFloat16.width, max_num_bits_per_copy_ld_global()),
         )
-        v = load_rows(load_atom, gX, load_policy)
+        v = load_rows(load_atom, gX)
 
         # Warm L2 for the next tile under SR only: RNE streams near its DRAM ceiling and a
         # lookahead competes with demand loads, while SR has the slack for it to land.
