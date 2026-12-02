@@ -15,6 +15,7 @@ from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 
 from transformer_engine.common.CuTeDSL.utils import (
     abs_max_tree_bf16x2,
+    device_compute_capability,
     device_sm_count,
     max_num_bits_per_copy_ld_global,
     pack_f32x2,
@@ -197,9 +198,12 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
 
     @staticmethod
     @cute.jit
-    def _num_tiles(M: Int32, K: Int32, resident: Int64) -> Int32:
+    def _num_tiles(
+        M: Int32, K: Int32, resident: Int64, STOCHASTIC: cutlass.Constexpr[bool]
+    ) -> Int32:
         """Tiles per CTA: the most whose grid still covers half a wave of resident CTAs. Taller
-        CTAs amortize the per-CTA prologue and drain; a grid under half a wave leaves SMs idle."""
+        CTAs amortize the per-CTA prologue and drain; a grid under half a wave under-fills the
+        device."""
         cls = NVFP4QuantizeBidimensionalG2RKernel
         grid_x = cute.ceil_div(K, cls._TILE_K)
         num_tiles = Int32(1)
@@ -208,6 +212,11 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             grid = Int64(grid_x) * cute.ceil_div(Int64(M), tiles * cls._TILE_M)
             if 2 * grid >= resident:
                 num_tiles = Int32(tiles)
+        # SR, which is issue-bound, loses to the thin last wave of a tallest-CTA grid just over one
+        # wave on these GPUs, so it halves the tiles there; on others the same band measured mixed.
+        if cutlass.const_expr(STOCHASTIC and device_compute_capability() in ((10, 0), (10, 3))):
+            if resident < grid and 4 * grid < 5 * resident:
+                num_tiles = Int32(cls._MAX_TILES // 2)
         return num_tiles
 
     @cute.jit
@@ -217,7 +226,9 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             if self.cfg.USE_STOCHASTIC_ROUNDING
             else self._MIN_CTAS_PER_SM_RNE
         )
-        num_tiles = self._num_tiles(M, K, Int64(min_ctas * device_sm_count()))
+        num_tiles = self._num_tiles(
+            M, K, Int64(min_ctas * device_sm_count()), self.cfg.USE_STOCHASTIC_ROUNDING
+        )
         self.kernel(*args, num_tiles, ROWWISE_THR).launch(
             grid=[cute.ceil_div(K, self._TILE_K), cute.ceil_div(M, num_tiles * self._TILE_M), 1],
             block=[self._THREADS, 1, 1],
