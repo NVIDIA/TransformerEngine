@@ -375,15 +375,10 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             # Both halves fold Philox rounds 0..2 against a low word that is constant for the
             # thread: the rowwise half keys on its block column, the columnwise half on the base
             # of its four columns, with the column's offset in the quad folded into the high
-            # word.
-            fold_row = None
-            fold_col = None
+            # word. Each tile folds them again, since holding both across the tile loop spills.
+            state = None
             if cutlass.const_expr(STOCHASTIC):
                 state = make_block_philox(rng_seed, rng_offset)
-                _, first_col = first
-                fold_row = make_block_philox_fold(state, rowwise_sub_lo(Uint32(first_col // BLOCK)))
-                _, quad_col = cX_col_thread[0, tile0]
-                fold_col = make_block_philox_fold(state, columnwise_sub_lo(Uint32(quad_col)))
 
             # Equal encode scales share one set of divides.
             S_dec_row = rcp_rn_f32(S_enc_row)
@@ -401,6 +396,11 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
                     row_tile = tile * ctas_per_row_tile + row_band
                     cX_row = cX_row_thread[None, row_tile]
                     row, col = cX_row[0]
+                    fold_row = None
+                    if cutlass.const_expr(STOCHASTIC):
+                        fold_row = make_block_philox_fold(
+                            state, rowwise_sub_lo(Uint32(col // BLOCK))
+                        )
                     # A thread past the last row or column loads data that exists instead, so
                     # the loads need no predicate; its results are not stored.
                     self._rowwise_pass(
@@ -417,6 +417,12 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
                         STOCHASTIC,
                     )
                     cX_col = cX_col_thread[None, tile]
+                    fold_col = None
+                    if cutlass.const_expr(STOCHASTIC):
+                        _, quad_col = cX_col[0]
+                        fold_col = make_block_philox_fold(
+                            state, columnwise_sub_lo(Uint32(quad_col))
+                        )
                     self._colwise_pass(
                         _fragment(mX, _clamp(cX_col[0], (M, K), self._COLWISE_VAL), x_col_layout),
                         cX_col,
