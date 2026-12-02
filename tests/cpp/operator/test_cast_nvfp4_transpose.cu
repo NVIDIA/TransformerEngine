@@ -25,6 +25,7 @@
 #include <transformer_engine/activation.h>
 #include <transformer_engine/hadamard_transform.h>
 #include <transformer_engine/recipe.h>
+#include <transformer_engine/swizzle.h>
 #include "../test_common.h"
 #include "transformer_engine/transformer_engine.h"
 
@@ -839,6 +840,25 @@ void compare_rowwise_amax(Tensor &output, const std::vector<float> &ref_amax) {
     }
 }
 
+// One direction of a compact NVFP4 tensor's scales, swizzled for GEMM by
+// nvte_swizzle_scaling_factors, which takes one direction at a time.
+Tensor gemm_swizzled_scales(const Tensor& compact, const std::vector<size_t>& shape,
+                            const bool columnwise) {
+    const NVTETensorParam param = columnwise ? kNVTEColumnwiseScaleInv : kNVTERowwiseScaleInv;
+    const NVTEBasicTensor src = get_tensor_param(compact.data(), param);
+    const DType scale_type = static_cast<DType>(src.dtype);
+    Tensor compact_scales("compact_scales", shape, DType::kFloat4E2M1, !columnwise, columnwise,
+                          NVTE_NVFP4_1D_SCALING, scale_type);
+    Tensor swizzled("swizzled", shape, DType::kFloat4E2M1, !columnwise, columnwise,
+                    NVTE_NVFP4_1D_SCALING, scale_type);
+    swizzled.set_with_gemm_swizzled_scales(true);
+    NVTE_CHECK_CUDA(cudaMemcpy(get_tensor_param(compact_scales.data(), param).data_ptr,
+                               src.data_ptr, bytes(src.shape, scale_type),
+                               cudaMemcpyDeviceToDevice));
+    nvte_swizzle_scaling_factors(compact_scales.data(), swizzled.data(), 0);
+    return swizzled;
+}
+
 template <typename InputType, typename ScaleType = fp8e4m3>
 void performTest(float (*OP)(const float),
                  const std::vector<size_t>& shape,
@@ -1127,6 +1147,34 @@ void performTest(float (*OP)(const float),
     }
 
     compare_rowwise_amax(output, ref_amax);
+
+    // An output with GEMM-swizzled scales gets the compact output's data, and its scales swizzled
+    // by nvte_swizzle_scaling_factors. Multiples of 128 fill whole 128x4 scale tiles.
+    if (!use_4over6 && !row_scaled_nvfp4 && !is_2d_quantization && rows % 128 == 0 &&
+        cols % 128 == 0) {
+        Tensor swizzled("swizzled", shape, otype, rowwise, columnwise, NVTE_NVFP4_1D_SCALING,
+                        scale_type);
+        swizzled.set_with_gemm_swizzled_scales(true);
+        swizzled.cpu_rowwise_amax_ptr<float>()[0] = ref_amax[0];
+        swizzled.cpu_columnwise_amax_ptr<float>()[0] = ref_amax[0];
+        swizzled.from_cpu();
+        nvte_quantize(input.data(), swizzled.data(), quant_config, 0);
+        swizzled.to_cpu();
+        Tensor ref = gemm_swizzled_scales(output, shape, /*columnwise=*/false);
+        Tensor ref_t = gemm_swizzled_scales(output, shape, /*columnwise=*/true);
+        compare_nvfp4_tensors("swizzled_scales_data", swizzled.rowwise_cpu_dptr<fp4e2m1>(),
+                              output.rowwise_cpu_dptr<fp4e2m1>(), static_cast<int>(rows),
+                              static_cast<int>(cols), /*atol=*/0.0, /*rtol=*/0.0);
+        compare_nvfp4_tensors("swizzled_scales_data_t", swizzled.columnwise_cpu_dptr<fp4e2m1>(),
+                              output.columnwise_cpu_dptr<fp4e2m1>(), static_cast<int>(cols),
+                              static_cast<int>(rows), /*atol=*/0.0, /*rtol=*/0.0);
+        compareResults("swizzled_scales", swizzled.rowwise_cpu_scale_inv_ptr<uint8_t>(),
+                       ref.rowwise_cpu_scale_inv_ptr<uint8_t>(),
+                       product(swizzled.rowwise_scale_inv_shape()));
+        compareResults("swizzled_scales_t", swizzled.columnwise_cpu_scale_inv_ptr<uint8_t>(),
+                       ref_t.columnwise_cpu_scale_inv_ptr<uint8_t>(),
+                       product(swizzled.columnwise_scale_inv_shape()));
+    }
 
     // Stochastic rounding takes its seed and offset from kNVTEQuantizationConfigPhiloxState, when
     // set, in place of the RNG state tensor: by value, or read from device memory as under CUDA

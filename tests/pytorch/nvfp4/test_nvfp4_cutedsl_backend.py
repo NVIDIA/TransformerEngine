@@ -11,6 +11,10 @@ TMA-staged (g2s) kernel. Only configs the CuTeDSL backend serves are tested.
 
 Stochastic rounding is checked statistically rather than byte for byte, since the g2r kernels draw
 Philox per output block and the CUDA kernel per thread.
+
+A quantizer that optimizes for GEMM gets GEMM-swizzled scales from the CuTeDSL kernels themselves
+on 128-aligned shapes, and from a swizzle after the compact kernel otherwise. The kernels' swizzled
+scales must be the compact ones swizzled.
 """
 
 # pylint: disable=wrong-import-position
@@ -29,6 +33,8 @@ import transformer_engine.pytorch as te
 from transformer_engine.common import _get_shared_object_file
 from transformer_engine.common.CuTeDSL.utils import device_compute_capability
 from transformer_engine.pytorch import NVFP4Quantizer
+
+from nvfp4_utils import swizzle_nvfp4_scale
 
 recipe_available, reason_for_no_recipe = te.is_nvfp4_available(return_reason=True)
 
@@ -64,6 +70,7 @@ DIRECTIONS = [(True, False), (True, True)]
 get_shape_id = lambda s: "x".join(str(d) for d in s)
 get_direction_id = lambda d: "rowwise-columnwise" if d[1] else "rowwise"
 get_fast_math_id = lambda f: "fastmath" if f else "exact"
+get_optimize_for_gemm_id = lambda o: "swizzled" if o else "compact"
 
 
 def set_cutedsl_backend(enabled):
@@ -106,12 +113,31 @@ def generate_e2m1_input(rows, cols):
     return x.to(torch.bfloat16).repeat(rows // 32, 1)
 
 
-def make_quantizer(rowwise, columnwise, row_scaled=False, stochastic_rounding=False):
-    return NVFP4Quantizer(
+def make_quantizer(
+    rowwise, columnwise, row_scaled=False, stochastic_rounding=False, optimize_for_gemm=False
+):
+    quantizer = NVFP4Quantizer(
         rowwise=rowwise,
         columnwise=columnwise,
         row_scaled_nvfp4=row_scaled,
         stochastic_rounding=stochastic_rounding,
+    )
+    quantizer.optimize_for_gemm = optimize_for_gemm
+    return quantizer
+
+
+def kernel_writes_swizzled_scales(shape, row_scaled=False, stochastic_rounding=False):
+    """Whether a quantizer that optimizes for GEMM gets its GEMM-swizzled scales from the CuTeDSL
+    kernel rather than the later swizzle. Mirror of nvfp4_gemm_swizzled_scales_alignment
+    (cutedsl_gemm_swizzled_scales.h) for the rowwise E4M3 quantizers with an amax used here."""
+    major, minor = device_compute_capability()
+    rows, cols = flat_dims(shape)
+    return (
+        100 <= major * 10 + minor <= 110
+        and not (stochastic_rounding and major != 10)
+        and not row_scaled
+        and rows % 128 == 0
+        and cols % 128 == 0
     )
 
 
@@ -123,10 +149,10 @@ def quantize(quantizer, x, noop_flag=None, out=None):
     return out.quantize_(x, noop_flag=noop_flag)
 
 
-def get_cfg_key(stochastic_rounding, fast_math, row_scaled, columnwise):
+def get_cfg_key(stochastic_rounding, fast_math, row_scaled, columnwise, swizzled=False):
     """Mirror of NVFP4QuantConfig::to_key (quantize_transpose_nvfp4_cutedsl.cuh)."""
     major, minor = device_compute_capability()
-    flags = (stochastic_rounding, fast_math, row_scaled, columnwise)
+    flags = (stochastic_rounding, fast_math, row_scaled, columnwise, swizzled)
     return f"cutedsl_nvfp4_sm{major * 10 + minor}_" + "_".join("1" if f else "0" for f in flags)
 
 
@@ -157,8 +183,18 @@ def extract_quantized_output(out, shape, rowwise, columnwise):
     return parts
 
 
-def run_test_case(shape, rowwise, columnwise, row_scaled=False, x=None, stochastic_rounding=False):
-    """Assert the CuTeDSL and CUDA backends produce bit-identical outputs for the same input."""
+def run_test_case(
+    shape,
+    rowwise,
+    columnwise,
+    row_scaled=False,
+    x=None,
+    stochastic_rounding=False,
+    optimize_for_gemm=False,
+):
+    """Assert the CuTeDSL and CUDA backends produce bit-identical outputs for the same input. With
+    optimize_for_gemm, a quantizer that optimizes for GEMM must also give the CuTeDSL output, with
+    its scales GEMM-swizzled."""
     if x is None:
         x = generate_input(shape)
     fast_math = os.environ.get("NVTE_USE_FAST_MATH", "0") == "1"
@@ -172,6 +208,11 @@ def run_test_case(shape, rowwise, columnwise, row_scaled=False, x=None, stochast
     try:
         out_cutedsl = quantize(quantizer, x)
         cutedsl_output = extract_quantized_output(out_cutedsl, shape, rowwise, columnwise)
+        if optimize_for_gemm:
+            gemm_quantizer = make_quantizer(
+                rowwise, columnwise, row_scaled, stochastic_rounding, optimize_for_gemm
+            )
+            out_swizzled = quantize(gemm_quantizer, x)
     finally:
         set_cutedsl_backend(False)
 
@@ -194,13 +235,27 @@ def run_test_case(shape, rowwise, columnwise, row_scaled=False, x=None, stochast
     for name, cuda_bytes in cuda_output.items():
         assert torch.equal(cutedsl_output[name], cuda_bytes), f"{tag}: {name} differ"
 
+    if optimize_for_gemm:
+        assert out_swizzled._with_gemm_swizzled_scales, f"{tag}: scales not GEMM-swizzled"
+        # On other shapes the scales are swizzled after the compact kernel.
+        if kernel_writes_swizzled_scales(shape, row_scaled, stochastic_rounding):
+            key = get_cfg_key(stochastic_rounding, fast_math, row_scaled, columnwise, True)
+            assert tvm_ffi.get_global_func(key, allow_missing=True) is not None, key
+            rows, cols = flat_dims(shape)
+            swizzled = extract_quantized_output(out_swizzled, shape, rowwise, columnwise)
+            for name, value in cutedsl_output.items():
+                if "scales" in name:
+                    value = swizzle_nvfp4_scale(rows, cols, value, name.startswith("columnwise"))
+                assert torch.equal(swizzled[name], value), f"{tag}: GEMM-swizzled {name} differ"
+
 
 @pytest.mark.parametrize("shape", MATRIX_SIZES, ids=get_shape_id)
 @pytest.mark.parametrize("direction", DIRECTIONS, ids=get_direction_id)
 @pytest.mark.parametrize("fast_math", [False, True], ids=get_fast_math_id)
-def test_cast(fast_math, direction, shape, monkeypatch):
+@pytest.mark.parametrize("optimize_for_gemm", [False, True], ids=get_optimize_for_gemm_id)
+def test_cast(optimize_for_gemm, fast_math, direction, shape, monkeypatch):
     monkeypatch.setenv("NVTE_USE_FAST_MATH", "1" if fast_math else "0")
-    run_test_case(shape, *direction)
+    run_test_case(shape, *direction, optimize_for_gemm=optimize_for_gemm)
 
 
 @pytest.mark.parametrize("fast_math", [False, True], ids=get_fast_math_id)
@@ -260,7 +315,8 @@ def test_zero_blocks(dtype, kind, shape, direction):
 
 @pytest.mark.parametrize("direction", DIRECTIONS, ids=get_direction_id)
 @pytest.mark.parametrize("shape", [(256, 384), (2080, 1056)], ids=get_shape_id)
-def test_unaligned_input_uses_g2s(shape, direction):
+@pytest.mark.parametrize("optimize_for_gemm", [False, True], ids=get_optimize_for_gemm_id)
+def test_unaligned_input_uses_g2s(optimize_for_gemm, shape, direction):
     """A 16-byte-aligned input is not eligible for the g2r kernels' 32-byte loads, so the g2s
     kernel serves it, and the amax kernel's first 32-byte vector holds only half of it. The maximum
     is the last element, which (2080, 1056) puts in a partial last CTA tile of the amax kernel."""
@@ -270,7 +326,7 @@ def test_unaligned_input_uses_g2s(shape, direction):
     x.copy_(generate_input(shape))
     x.view(-1)[-1] = 1024.0
     assert x.data_ptr() % 32 == 16
-    run_test_case(shape, *direction, x=x)
+    run_test_case(shape, *direction, x=x, optimize_for_gemm=optimize_for_gemm)
 
 
 def test_rowwise_g2r_grid_y_overflow_uses_g2s():
@@ -334,13 +390,18 @@ def test_cast_noop_flag(flag_is_set):
 @pytest.mark.skipif(
     device_compute_capability()[0] != 10, reason="CuTeDSL stochastic rounding needs SM 10.x"
 )
+# The g2r kernels tile (512, 1152) and (8192, 7168) differently from (256, 1024).
+@pytest.mark.parametrize("shape", [(256, 1024), (512, 1152), (8192, 7168)], ids=get_shape_id)
 @pytest.mark.parametrize("direction", DIRECTIONS, ids=get_direction_id)
 @pytest.mark.parametrize("kernel", ["g2r", "g2s-unaligned", "g2s-fastmath"])
-def test_stochastic_rounding(kernel, direction, monkeypatch):
-    """Every 16-element block holds one exact 6.0, which makes the encode coefficient exactly 1.0,
-    and the other elements are 2.75: 3/4 of the way from 2 to 3 on the E2M1 grid. Correct
-    stochastic rounding sends them to 3 with probability 0.75 and is deterministic for a fixed
-    seed. The g2s cases force the g2s kernel with a 16-byte-aligned input or fast math.
+@pytest.mark.parametrize("optimize_for_gemm", [False, True], ids=get_optimize_for_gemm_id)
+def test_stochastic_rounding(optimize_for_gemm, kernel, direction, shape, monkeypatch):
+    """Every 16-element block holds one exact 6.0 and otherwise 2.75, 3/4 of the way from 2 to 3
+    on the E2M1 grid, times the power of two of its 16x16 tile, so the scales vary while the encode
+    coefficient stays exact. Correct stochastic rounding sends the 2.75s to 3 with probability
+    0.75 and is deterministic for a fixed seed. The g2s cases force the g2s kernel with a
+    16-byte-aligned input or fast math. The draws do not depend on the scale layout, so with
+    GEMM-swizzled scales the output is the compact one with its scales swizzled.
 
     Two quantizes captured in a CUDA graph and replayed on a doubled input must give the bytes of
     two eager calls from the same generator state, so the kernels read the Philox seed and offset,
@@ -349,7 +410,6 @@ def test_stochastic_rounding(kernel, direction, monkeypatch):
     rowwise, columnwise = direction
     fast_math = kernel == "g2s-fastmath"
     monkeypatch.setenv("NVTE_USE_FAST_MATH", "1" if fast_math else "0")
-    shape = (256, 1024)
     offset = 8 if kernel == "g2s-unaligned" else 0
     x = torch.full((shape[0] * shape[1] + offset,), 2.75, dtype=torch.bfloat16, device="cuda")
     x = x[offset:].view(shape)
@@ -357,12 +417,21 @@ def test_stochastic_rounding(kernel, direction, monkeypatch):
     x[::NVFP4_BLOCK_SIZE, :] = 6.0
     x[:, ::NVFP4_BLOCK_SIZE] = 6.0
     probe = x == 2.75
-    quantizer = make_quantizer(rowwise, columnwise, stochastic_rounding=True)
+    g = torch.Generator(device="cuda").manual_seed(SEED)
+    tiles = torch.randint(-3, 4, (shape[0] // 16, shape[1] // 16), device="cuda", generator=g)
+    x.mul_(torch.exp2(tiles.float()).repeat_interleave(16, 0).repeat_interleave(16, 1).to(x.dtype))
+    quantizer = make_quantizer(
+        rowwise, columnwise, stochastic_rounding=True, optimize_for_gemm=optimize_for_gemm
+    )
+    compact_quantizer = make_quantizer(rowwise, columnwise, stochastic_rounding=True)
 
     set_cutedsl_backend(True)
     try:
         out = extract_quantized_output(quantize(quantizer, x), shape, rowwise, columnwise)
         out_again = extract_quantized_output(quantize(quantizer, x), shape, rowwise, columnwise)
+        compact = extract_quantized_output(
+            quantize(compact_quantizer, x), shape, rowwise, columnwise
+        )
 
         seed = 2**63 + SEED
         graphed = [quantizer.make_empty(shape, dtype=x.dtype, device="cuda") for _ in range(2)]
@@ -394,8 +463,13 @@ def test_stochastic_rounding(kernel, direction, monkeypatch):
         replay_again = extract(graphed)
     finally:
         set_cutedsl_backend(False)
-    key = get_cfg_key(True, fast_math, False, columnwise)
+    key = get_cfg_key(True, fast_math, False, columnwise, optimize_for_gemm)
     assert tvm_ffi.get_global_func(key, allow_missing=True) is not None, key
+
+    for name, value in compact.items():
+        if optimize_for_gemm and "scales" in name:
+            value = swizzle_nvfp4_scale(*shape, value, columnwise=name.startswith("columnwise"))
+        assert torch.equal(out[name], value), f"{name} differ from the compact quantizer's"
 
     masks = {"rowwise data": probe}
     if columnwise:
