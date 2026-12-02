@@ -239,35 +239,6 @@ def trace_glu_wrappers():
 
 
 @contextmanager
-def canonical_fc1_tile_override(tile_m):
-    """Benchmark control for regular canonical GLU; production follows the frontend hint."""
-    if tile_m is None:
-        yield
-        return
-    import cudnn
-
-    kernel = cudnn.grouped_gemm_glu_wrapper_sm100
-    missing = object()
-    preference = getattr(kernel, "preferred_gate_then_up_mma_tiler", missing)
-    arch_preferences = getattr(kernel, "preferred_gate_then_up_mma_tiler_by_arch", missing)
-    try:
-        kernel.preferred_gate_then_up_mma_tiler = (tile_m, 256)
-        if arch_preferences is not missing:
-            # The explicit benchmark override must take precedence over the GPU hint.
-            temporary_preferences = dict(arch_preferences)
-            temporary_preferences.pop(torch.cuda.get_device_capability(), None)
-            kernel.preferred_gate_then_up_mma_tiler_by_arch = temporary_preferences
-        yield
-    finally:
-        if preference is missing:
-            del kernel.preferred_gate_then_up_mma_tiler
-        else:
-            kernel.preferred_gate_then_up_mma_tiler = preference
-        if arch_preferences is not missing:
-            kernel.preferred_gate_then_up_mma_tiler_by_arch = arch_preferences
-
-
-@contextmanager
 def canonical_rht_override(mode):
     """Disable canonical RHT fusion for the separate control; otherwise use normal dispatch."""
     if mode != "separate":
@@ -460,7 +431,6 @@ def benchmark_case(
     precision: str,
     comparison_round: int,
     canonical_rht: str,
-    canonical_fc1_tile_m: Optional[int] = None,
     reference: Optional[dict[str, torch.Tensor]] = None,
 ) -> tuple[dict[str, dict], dict[str, torch.Tensor]]:
     """Benchmark one grouped MLP shape."""
@@ -515,7 +485,6 @@ def benchmark_case(
         f"layout={layout}",
         f"precision={precision}",
         f"comparison_round={comparison_round}",
-        f"canonical_fc1_tile_m={canonical_fc1_tile_m}",
     )
     print(f"m_splits: {split_sizes_list}")
     print(
@@ -546,11 +515,6 @@ def benchmark_case(
         )
     torch.cuda.synchronize()
     print("Actual cuDNN GLU wrappers:", wrapper_calls)
-    if canonical_fc1_tile_m is not None and layout == "gate_then_up" and precision != "bf16":
-        for call in wrapper_calls:
-            if call["wrapper"] == "grouped_gemm_glu_wrapper_sm100":
-                if call["mma_tiler_mn"] != (canonical_fc1_tile_m, 256):
-                    raise RuntimeError("The canonical FC1 tile control was not honored")
     if layout == "gate_then_up" and precision == "nvfp4":
         fused_rht = any("hadamard" in call["wrapper"] for call in wrapper_calls)
         if canonical_rht == "fused" and not fused_rht:
@@ -717,15 +681,6 @@ def main() -> None:
         ),
     )
     parser.add_argument(
-        "--canonical-fc1-tile-m",
-        type=int,
-        choices=(128, 256),
-        help=(
-            "Override regular canonical quantized FC1 tile M for before/after controls; default"
-            " follows the frontend preference"
-        ),
-    )
-    parser.add_argument(
         "--num-groups",
         type=str,
         default=None,
@@ -876,7 +831,6 @@ def main() -> None:
                             with (
                                 fusion_enabled(layout != "unfused"),
                                 canonical_rht_override(args.canonical_rht),
-                                canonical_fc1_tile_override(args.canonical_fc1_tile_m),
                             ):
                                 timings, result = benchmark_case(
                                     total_tokens=total_tokens,
@@ -899,7 +853,6 @@ def main() -> None:
                                     precision=precision,
                                     comparison_round=round_index + 1,
                                     canonical_rht=args.canonical_rht,
-                                    canonical_fc1_tile_m=args.canonical_fc1_tile_m,
                                     reference=reference,
                                 )
                             if layout == "unfused":

@@ -1026,22 +1026,6 @@ def _cudnn_kernel_supports_gate_then_up(kernel, precision: str, sf_fp8_dtype_ove
     )
 
 
-def _gate_then_up_launch_kwargs(kernel) -> dict:
-    """Use the selected kernel's preferred or supported gate/up tile."""
-    tile = getattr(kernel, "preferred_gate_then_up_mma_tiler_by_arch", {}).get(
-        get_device_compute_capability(),
-        getattr(kernel, "preferred_gate_then_up_mma_tiler", None),
-    )
-    if tile is None:
-        tilers = getattr(kernel, "supports_gate_then_up_mma_tilers", ((128, 256),))
-        tile = (128, 256) if (128, 256) in tilers else tilers[0]
-    return {
-        "glu_layout": "gate_then_up",
-        "mma_tiler_mn": tile,
-        "cluster_shape_mn": (1, 1) if tile[0] == 128 else (2, 1),
-    }
-
-
 def _cudnn_frontend_supports_gate_then_up(
     precision: str = "mxfp8", sf_fp8_dtype_override=None
 ) -> bool:
@@ -1881,7 +1865,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         elif self._cudnn_act_func is not None:
             fc1_activation_kwargs["act_func"] = self._cudnn_act_func
         if self._gate_then_up:
-            fc1_activation_kwargs.update(_gate_then_up_launch_kwargs(fc1_kernel))
+            fc1_activation_kwargs["glu_layout"] = "gate_then_up"
         if self._cudnn_act_func == "geglu" and self._pass_geglu_runtime_params:
             if kernel_impl == "gemm_act_rht_quant":
                 fc1_activation_kwargs["glu_alpha"] = self._cudnn_geglu_alpha

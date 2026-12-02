@@ -7,7 +7,6 @@ from __future__ import annotations
 from collections.abc import Iterable
 from contextlib import nullcontext
 import functools
-import inspect
 import os
 import math
 import random
@@ -238,6 +237,9 @@ def traced_cudnn_grouped_glu_wrappers(monkeypatch):
 
     def _call_with_layout_check(function, *args, **kwargs):
         if kwargs.get("glu_layout") == "gate_then_up":
+            # Launch geometry belongs to cuDNN frontend.
+            assert "mma_tiler_mn" not in kwargs
+            assert "cluster_shape_mn" not in kwargs
             assert kwargs["a_tensor"].ndim == 2
             b_tensor = kwargs.get("b_tensor")
             if b_tensor is not None:
@@ -269,16 +271,6 @@ def traced_cudnn_grouped_glu_wrappers(monkeypatch):
                 "c_dtype": kwargs["c_dtype"],
                 "d_dtype": kwargs["d_dtype"],
                 "act_func": kwargs["act_func"],
-                **(
-                    {
-                        key: kwargs.get(
-                            key, inspect.signature(original_fwd).parameters[key].default
-                        )
-                        for key in ("mma_tiler_mn", "cluster_shape_mn")
-                    }
-                    if kwargs.get("glu_layout") == "gate_then_up"
-                    else {}
-                ),
                 **({"glu_layout": kwargs["glu_layout"]} if "glu_layout" in kwargs else {}),
                 "situ_betas": (kwargs.get("situ_beta1"), kwargs.get("situ_beta2")),
                 "with_bias": kwargs.get("bias_tensor") is not None,
@@ -328,16 +320,6 @@ def traced_cudnn_grouped_glu_wrappers(monkeypatch):
                     "c_dtype": kwargs["c_dtype"],
                     "d_dtype": kwargs["d_dtype"],
                     "act_func": kwargs["act_func"],
-                    **(
-                        {
-                            key: kwargs.get(
-                                key, inspect.signature(original_hadamard).parameters[key].default
-                            )
-                            for key in ("mma_tiler_mn", "cluster_shape_mn")
-                        }
-                        if kwargs.get("glu_layout") == "gate_then_up"
-                        else {}
-                    ),
                     **({"glu_layout": kwargs["glu_layout"]} if "glu_layout" in kwargs else {}),
                     "situ_betas": (kwargs.get("situ_beta1"), kwargs.get("situ_beta2")),
                     "with_bias": kwargs.get("bias_tensor") is not None,
