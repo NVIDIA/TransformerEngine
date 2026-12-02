@@ -80,6 +80,8 @@ PyTorch
 
 .. autoapifunction:: transformer_engine.pytorch.parallel_cross_entropy
 
+.. autoapifunction:: transformer_engine.pytorch.get_cross_entropy_grad_quantizer
+
 .. autoapifunction:: transformer_engine.pytorch.interleave_glu_tensor
 
 .. autoapifunction:: transformer_engine.pytorch.deinterleave_glu_tensor
@@ -96,6 +98,8 @@ Recipe availability
 .. autoapifunction:: transformer_engine.pytorch.is_fp8_available
 
 .. autoapifunction:: transformer_engine.pytorch.is_mxfp8_available
+
+.. autoapifunction:: transformer_engine.pytorch.is_mxfp4_available
 
 .. autoapifunction:: transformer_engine.pytorch.is_fp8_block_scaling_available
 

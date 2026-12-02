@@ -23,7 +23,6 @@ from transformer_engine.pytorch.tensor.grouped_tensor import (
     GroupedTensorStorage,
 )
 from .base import (
-    get_dummy_wgrad,
     quantize_weight,
     TransformerEngineBaseModule,
     _2X_ACC_FPROP,
@@ -550,7 +549,7 @@ def _grouped_linear_setup_ctx(
         bwd_args.grad_output_quantizers = [None] * num_gemms
 
 
-def _finish_wgrad(weight, main_grad, wgrad, fuse_wgrad_accumulation, delayed=False):
+def _finish_wgrad(weight, wgrad, fuse_wgrad_accumulation, delayed=False):
     """Return the gradient expected by autograd or MCore's main-grad hooks."""
     if not fuse_wgrad_accumulation:
         # A delayed wgrad is written later by backward_dw(), which accumulates into
@@ -559,12 +558,7 @@ def _finish_wgrad(weight, main_grad, wgrad, fuse_wgrad_accumulation, delayed=Fal
     if not hasattr(weight, "grad_added_to_main_grad"):
         return None
     weight.grad_added_to_main_grad = True
-    return get_dummy_wgrad(
-        list(main_grad.shape),
-        weight.dtype,
-        zero=getattr(weight, "zero_out_wgrad", False),
-        zero_tensor=getattr(weight, "zero_tensor_dummy_wgrad", False),
-    )
+    return None
 
 
 def _grouped_linear_backward_impl(
@@ -786,8 +780,8 @@ def _grouped_linear_backward_impl(
         else:
             delayed = args.wgrad_store is not None and args.wgrad_store.delay_wgrad_compute()
             wgrad_list = [
-                _finish_wgrad(weight, main_grad, wgrad, args.fuse_wgrad_accumulation, delayed)
-                for weight, main_grad, wgrad in zip(origin_weights, main_grads, wgrad_list)
+                _finish_wgrad(weight, wgrad, args.fuse_wgrad_accumulation, delayed)
+                for weight, wgrad in zip(origin_weights, wgrad_list)
             ]
     else:
         wgrad_list = [None] * num_gemms
@@ -1306,8 +1300,8 @@ def _grouped_linear_graph_safe_backward(
         else:
             delayed = args.wgrad_store is not None and args.wgrad_store.delay_wgrad_compute()
             wgrad_list = [
-                _finish_wgrad(weight, main_grad, wgrad, args.fuse_wgrad_accumulation, delayed)
-                for weight, main_grad, wgrad in zip(origin_weights, main_grads, wgrad_list)
+                _finish_wgrad(weight, wgrad, args.fuse_wgrad_accumulation, delayed)
+                for weight, wgrad in zip(origin_weights, wgrad_list)
             ]
     else:
         wgrad_list = [None] * num_weight_args
