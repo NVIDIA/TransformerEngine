@@ -35,6 +35,9 @@ PyTypeObject *Float8BlockwiseQuantizerClass = nullptr;
 PyTypeObject *NVFP4TensorPythonClass = nullptr;
 PyTypeObject *NVFP4TensorStoragePythonClass = nullptr;
 PyTypeObject *NVFP4QuantizerClass = nullptr;
+PyTypeObject *MXFP4TensorPythonClass = nullptr;
+PyTypeObject *MXFP4TensorStoragePythonClass = nullptr;
+PyTypeObject *MXFP4QuantizerClass = nullptr;
 PyTypeObject *GroupedTensorPythonClass = nullptr;
 PyTypeObject *GroupedTensorStoragePythonClass = nullptr;
 std::once_flag extension_init_flag;
@@ -103,6 +106,20 @@ void init_nvfp4_extensions() {
              "Internal error: could not initialize pyTorch NVFP4 extension.");
 }
 
+void init_mxfp4_extension() {
+  auto mxfp4_module = py::module_::import("transformer_engine.pytorch.tensor.mxfp4_tensor");
+  MXFP4QuantizerClass = reinterpret_cast<PyTypeObject *>(
+      PyObject_GetAttrString(mxfp4_module.ptr(), "MXFP4Quantizer"));
+  MXFP4TensorPythonClass =
+      reinterpret_cast<PyTypeObject *>(PyObject_GetAttrString(mxfp4_module.ptr(), "MXFP4Tensor"));
+  auto mxfp4_base_module =
+      py::module_::import("transformer_engine.pytorch.tensor.storage.mxfp4_tensor_storage");
+  MXFP4TensorStoragePythonClass = reinterpret_cast<PyTypeObject *>(
+      PyObject_GetAttrString(mxfp4_base_module.ptr(), "MXFP4TensorStorage"));
+  NVTE_CHECK(MXFP4TensorPythonClass != nullptr,
+             "Internal error: could not initialize pyTorch MXFP4 extension.");
+}
+
 void init_grouped_tensor_extension() {
   if (GroupedTensorPythonClass && GroupedTensorStoragePythonClass) return;
   auto grouped_tensor_module =
@@ -126,6 +143,7 @@ void init_extension() {
     init_mxfp8_extension();
     init_float8blockwise_extension();
     init_nvfp4_extensions();
+    init_mxfp4_extension();
     init_grouped_tensor_extension();
   });
 }
@@ -157,6 +175,19 @@ void init_router_bindings(pybind11::module &m) {
         py::arg("scaling_factor"), py::arg("score_function"), py::arg("use_dense_indices") = false,
         py::arg("routing_map_format") = static_cast<int>(NVTE_ROUTING_MAP_FORMAT_BYTEMAP),
         "Fused topk with score function bwd");
+  m.def("fused_topk_with_aux_loss_scores_is_supported",
+        &fused_topk_with_aux_loss_scores_is_supported, py::arg("num_experts"), py::arg("topk"),
+        py::arg("num_groups"), py::arg("group_topk"), py::arg("score_function"),
+        "Whether the single-pass top-k with aux-loss scores supports a router configuration");
+  m.def("fused_topk_with_aux_loss_scores_fwd", &fused_topk_with_aux_loss_scores_fwd,
+        py::arg("logits"), py::arg("topk"), py::arg("num_groups"), py::arg("group_topk"),
+        py::arg("scaling_factor"), py::arg("score_function"), py::arg("expert_bias"),
+        py::arg("tokens_per_expert"), py::arg("fp32_probs"), py::arg("index_dtype"),
+        "Single-pass top-k routing with aux-loss scores fwd");
+  m.def("fused_topk_with_aux_loss_scores_bwd", &fused_topk_with_aux_loss_scores_bwd,
+        py::arg("logits"), py::arg("topk_indices"), py::arg("grad_probs"),
+        py::arg("grad_aux_scores"), py::arg("scaling_factor"), py::arg("score_function"),
+        "Single-pass top-k routing with aux-loss scores bwd");
   m.def("fused_score_for_moe_aux_loss_fwd", &fused_score_for_moe_aux_loss_fwd, py::arg("logits"),
         py::arg("topk"), py::arg("score_function"),
         py::arg("routing_map_format") = static_cast<int>(NVTE_ROUTING_MAP_FORMAT_BYTEMAP),
@@ -217,11 +248,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("output") = py::none(), py::arg("noop") = py::none());
   m.def("dequantize", &transformer_engine::pytorch::dequantize, "Dequantize", py::arg("input"),
         py::arg("otype"));
-  m.def("nvfp4_gemm_swizzled_scales_alignment",
-        &transformer_engine::pytorch::NVFP4Quantizer::gemm_swizzled_scales_alignment,
-        py::arg("optimize_for_gemm"), py::arg("with_rht"), py::arg("with_2d_quantization"),
-        py::arg("row_scaled_nvfp4"), py::arg("nvfp4_use_4over6"), py::arg("sm_arch"),
-        py::arg("disable_rht_cast_fusion"));
   m.def("create_empty_quantized_tensor",
         &transformer_engine::pytorch::create_empty_quantized_tensor,
         "Create an empty quantized tensor", py::arg("quantizer"), py::arg("shape"),
@@ -499,8 +525,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("swap_first_dims", &transformer_engine::pytorch::swap_first_dims,
         "Swap first two tensor dimensions", py::arg("tensor"), py::kw_only(), py::arg("out"),
         py::call_guard<py::gil_scoped_release>());
-  m.def("get_fused_attn_backend", &transformer_engine::pytorch::get_fused_attn_backend,
-        "Get Fused Attention backend", py::arg("fused_attn_params"));
   m.def("compute_amax", &transformer_engine::pytorch::compute_amax,
         "Compute absolute max value in tensor", py::arg("input"), py::arg("amax"),
         py::call_guard<py::gil_scoped_release>());
@@ -593,10 +617,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("multi_tensor_pad_last_dim", &transformer_engine::pytorch::multi_tensor_pad_last_dim,
         "Pad multiple tensors' last dimension to a common alignment.", py::arg("inputs"),
         py::arg("alignment"), py::call_guard<py::gil_scoped_release>());
-  m.def("fused_attn_fwd", &transformer_engine::pytorch::fused_attn_fwd,
-        "Fused Attention FP8/BF16/FP16 FWD with separate Q, K and V");
-  m.def("fused_attn_bwd", &transformer_engine::pytorch::fused_attn_bwd,
-        "Fused Attention FP8/BF16/FP16 BWD with separate Q, K and V");
+  m.def("fused_attn_rng_state", &transformer_engine::pytorch::fused_attn_rng_state,
+        "Reserve and unpack the CUDA generator's Philox state", py::arg("generator"),
+        py::arg("elts_per_thread"));
+  m.def("cu_seqlens_to_actual_seqlens", &transformer_engine::pytorch::cu_seqlens_to_actual_seqlens,
+        "Convert and pad cumulative Q and KV sequence lengths", py::arg("cu_seqlens_q"),
+        py::arg("cu_seqlens_kv"), py::arg("max_batch"), py::call_guard<py::gil_scoped_release>());
   m.def("copy_to_kv_cache", &transformer_engine::pytorch::copy_to_kv_cache,
         "Copy new KV tokens to KV cache", py::call_guard<py::gil_scoped_release>());
   m.def("convert_thd_to_bshd", &transformer_engine::pytorch::convert_thd_to_bshd,
@@ -680,6 +706,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &transformer_engine::pytorch::thd_copy_valid_tokens_from_per_split_to_rank_local,
         "Copy valid THD token entries from a per-split tensor into a rank-local accumulator",
         py::call_guard<py::gil_scoped_release>());
+
+  // Linear attention context parallelism
+  m.def("linear_attention_affine_prefix",
+        &transformer_engine::pytorch::linear_attention_affine_prefix,
+        "Apply ordered linear-attention state summaries", py::call_guard<py::gil_scoped_release>());
 
   // nvshmem functions
   m.def("init_nvshmem_backend", &transformer_engine::pytorch::init_nvshmem_backend,
