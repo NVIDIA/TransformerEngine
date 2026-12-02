@@ -17,6 +17,7 @@ from transformer_engine.common.CuTeDSL.utils import (
     abs_max_tree_bf16x2,
     device_compute_capability,
     device_sm_count,
+    gemm_swizzled_scale_layout,
     max_num_bits_per_copy_ld_global,
     pack_f32x2,
     pack_u32x2,
@@ -32,8 +33,10 @@ from transformer_engine.common.CuTeDSL.utils_nvfp4 import (
     load_rows,
     pack_column_block,
     pack_row_block,
+    quad_transposed_tv,
     row_major,
     thread_tile,
+    transpose_quad_bytes,
 )
 from transformer_engine.common.CuTeDSL.philox_rng import (
     BLOCK_PHILOX_FOLD_SUPPORTED,
@@ -72,6 +75,11 @@ def _clamp(coord, shape, extent):
     return (cutlass.min(row, M - rows), cute.assume(cutlass.min(col, K - cols), divby=cols))
 
 
+def _rows_in(tensor: cute.Tensor, row_order: Optional[cute.Layout]) -> cute.Tensor:
+    """tensor with its rows taken in row_order, or in their order if row_order is None."""
+    return tensor if row_order is None else cute.composition(tensor, (row_order, None))
+
+
 def _aligned_rows(tensor: cute.Tensor, align: int) -> cute.Tensor:
     """A row-major 2D tensor whose rows are known to start align-byte aligned."""
     row_stride = cute.assume(tensor.layout.stride[0], divby=align * 8 // tensor.element_type.width)
@@ -85,10 +93,12 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
     transposed FP4 result for its columns in shared memory. Each pass maps threads to data with
     the TV layout of its thread and value layouts:
       rowwise: four rows of one 16-element block per thread, contiguous in a strip tile and
-        raked through the warp's rows otherwise;
+        raked through the warp's rows otherwise, or with GEMM-swizzled scales rows
+        (2, 2) : (1, 32) of a tile, whose scales a lane quad stores row by row;
       colwise: four adjacent columns of one 16-row block per thread, re-reading from L2 the rows
         the rowwise pass just loaded, into the transposed staging buffer;
-      drain: four lanes per four columns, lane l writing tile l of each column's transposed run.
+      drain: four lanes per four columns, lane l writing tile l of each column's transposed run;
+        GEMM-swizzled transposed scales leave as whole 512-byte tiles.
     """
 
     # One thread per non-negative E4M3 scale byte: each fills that byte's coefficient-table entries.
@@ -277,6 +287,7 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
     ):
         """Device entry for the rowwise + columnwise register kernel."""
         STOCHASTIC = self.cfg.USE_STOCHASTIC_ROUNDING
+        SWIZZLED = self.cfg.WITH_GEMM_SWIZZLED_SCALES
         THREADS = self._THREADS
         BLOCK = NVFP4_BLOCK_SCALING_SIZE
         BLOCKS_PER_TILE = self._BLOCKS_PER_TILE
@@ -295,7 +306,8 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         )
         row_extent = self._ROWWISE_VAL  # the rows and columns a thread's values span
         warp_rows = cute.arch.WARP_SIZE // ROWWISE_THR[1]  # thread rows per warp
-        if cutlass.const_expr(warp_rows > 1):
+        # GEMM-swizzled scales take their own row order (row_order, below).
+        if cutlass.const_expr(warp_rows > 1 and not SWIZZLED):
             # Rake each thread's rows through its warp's band of the tile, so that each load
             # instruction of a warp reads adjacent rows rather than rows four apart: the rowwise
             # pass then waits less on its loads.
@@ -309,6 +321,11 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             tiler_row = (rows, tiler_row[1])
             blk_tiler_row = (rows, blk_tiler_row[1])
             row_extent = (cute.cosize(rows[0]), self._ROWWISE_VAL[1])
+        # The rowwise scales leave a byte at a time through the block layout, or GEMM-swizzled
+        # four bytes of a row at a time through its quad transpose.
+        scale_tiler_row, tv_row_scale = blk_tiler_row, tv_row_blk
+        if cutlass.const_expr(SWIZZLED):
+            scale_tiler_row, tv_row_scale = quad_transposed_tv(ROWWISE_THR)
         thr_col = row_major(self._COLWISE_THR)
         tiler_col, tv_col = cute.make_layout_tv(thr_col, row_major(self._COLWISE_VAL))
         blk_tiler_col, tv_col_blk = cute.make_layout_tv(
@@ -326,19 +343,44 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         assert cute.size(tiler_row[0]) * ctas_per_row_tile == self._TILE_M
         assert tiler_drain == (self._TILE_K, BLOCKS_PER_TILE * self._MAX_TILES)
 
+        # The rows of a rowwise tile in the order its TV layout takes them. With GEMM-swizzled
+        # scales, row 4p + 2j + i of a 64-row tile is row 2p + 32j + i, so a thread's four rows
+        # are (2, 2) : (1, 32): two adjacent 16-byte lines of both 32-row groups of the swizzled
+        # layout, and a lane quad's 16 scale bytes fill half a 32-byte sector. M and K are then
+        # multiples of 128, so every tile is whole.
+        row_order = None
+        if cutlass.const_expr(SWIZZLED):
+            assert self._TILE_M == 64
+            row_order = cute.make_layout((2, 2, 16, M // 64), stride=(1, 32, 2, 64))
+
         # This thread's coordinates in every tile of the CTA's tile column, indexed by tile row,
         # and where its values of each tensor lie relative to the first one. A tile's fragments
         # are addressed from its coordinates, so the tile loop carries 32-bit coordinates rather
         # than a 64-bit pointer per tensor.
         cX = cute.make_identity_tensor(mX.shape)
-        cX_row_thread = _thread_tiles(cX, tiler_row, tv_row, tidx, bidx // ctas_per_row_tile)
+        cX_row_thread = _thread_tiles(
+            _rows_in(cX, row_order), tiler_row, tv_row, tidx, bidx // ctas_per_row_tile
+        )
         cX_col_thread = _thread_tiles(cX, tiler_col, tv_col, tidx, bidx)
         mO_row_blk = cute.recast_tensor(mO_row, Int64)
         mS_row_blk = cute.recast_tensor(mS_row, Uint8)
-        x_row_layout = thread_tile(mX, tiler_row, tv_row, (0, 0), 0).layout
-        o_row_layout = thread_tile(mO_row_blk, blk_tiler_row, tv_row_blk, (0, 0), 0).layout
-        s_row_layout = thread_tile(mS_row_blk, blk_tiler_row, tv_row_blk, (0, 0), 0).layout
+        x_row_layout = thread_tile(_rows_in(mX, row_order), tiler_row, tv_row, (0, 0), 0).layout
+        o_row_layout = thread_tile(
+            _rows_in(mO_row_blk, row_order), blk_tiler_row, tv_row_blk, (0, 0), 0
+        ).layout
+        s_row_layout = thread_tile(mS_row_blk, scale_tiler_row, tv_row_scale, (0, 0), 0).layout
         x_col_layout = thread_tile(mX, tiler_col, tv_col, (0, 0), 0).layout
+        # A lane's swizzled scales are not its own blocks' (quad transpose), so they have their
+        # own coordinates.
+        cS_row_thread = None
+        if cutlass.const_expr(SWIZZLED):
+            cS_row_thread = _thread_tiles(
+                _rows_in(cute.make_identity_tensor((M, K // BLOCK)), row_order),
+                scale_tiler_row,
+                tv_row_scale,
+                tidx,
+                bidx // ctas_per_row_tile,
+            )
 
         smem = cutlass.memory.SmemAllocator()
         # [0, 128) rowwise coefficients by scale byte, [128, 256) columnwise.
@@ -446,7 +488,11 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
                         cX_row,
                         cute.elem_less((row, col), (M, K)),  # a thread's rows are all in or out
                         _fragment(mO_row_blk, (row, col // BLOCK), o_row_layout),
-                        _fragment(mS_row_blk, (row, col // BLOCK), s_row_layout),
+                        _fragment(
+                            mS_row_blk,
+                            cS_row_thread[0, row_tile] if SWIZZLED else (row, col // BLOCK),
+                            s_row_layout,
+                        ),
                         _fragment(mX, cX_row_thread[0, row_tile + ctas_per_row_tile], x_row_layout),
                         t + 1 < NUM_TILES and (tile + 2) * self._TILE_M <= M,
                         table,
@@ -499,6 +545,13 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
                 cutlass.min((tile0 + NUM_TILES) * BLOCKS_PER_TILE, num_blocks),
                 num_blocks % BLOCKS_PER_TILE == 0,
             )
+            if cutlass.const_expr(SWIZZLED):
+                self._drain_swizzled_scales(
+                    sS_col,
+                    mS_col_blk,
+                    tile0,
+                    cutlass.min((tile0 + NUM_TILES) * BLOCKS_PER_TILE, num_blocks),
+                )
 
     @cute.jit
     def _rowwise_pass(
@@ -516,8 +569,10 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         STOCHASTIC: cutlass.Constexpr,
     ):
         """Quantize this thread's rowwise blocks of one tile: gX holds its (16 columns, 4 rows)
-        of input and cX their coordinates, gO and gS the four rows' payload words and scale
-        bytes, and gX_next its input in the next tile."""
+        of input and cX their coordinates, gO the four rows' payload words, gS their scale bytes
+        (with GEMM-swizzled scales, the four scales its lane stores after the quad transpose),
+        and gX_next its input in the next tile."""
+        SWIZZLED = self.cfg.WITH_GEMM_SWIZZLED_SCALES
         BLOCK = NVFP4_BLOCK_SCALING_SIZE
         ROWS = self._ROWWISE_VAL[0]
 
@@ -545,6 +600,14 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
                 rnd[g] = draws[0]
                 rnd[g + 1] = draws[1]
         codes = [block_scale_code(v[i], S_enc_div6) for i in range(ROWS)]
+        if cutlass.const_expr(SWIZZLED):
+            # Stored before the blocks pack, so that the word is not held across them.
+            tidx, _, _ = cute.arch.thread_idx()
+            rS_quad = cute.make_rmem_tensor(ROWS, Uint8)
+            cute.recast_tensor(rS_quad, Uint32)[0] = transpose_quad_bytes(codes, tidx)
+            if in_bounds:
+                quad_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Uint8, num_bits_per_copy=32)
+                cute.copy(quad_atom, rS_quad, gS)
         coeffs = [table[Int32(codes[i])] for i in range(ROWS)]
         coeff2 = [pack_f32x2(c, c) for c in coeffs]
         rO = cute.make_rmem_tensor(ROWS, Int64)
@@ -557,7 +620,8 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             payload_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Int64, num_bits_per_copy=64)
             scale_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Uint8, num_bits_per_copy=8)
             cute.copy(payload_atom, rO, gO)
-            cute.copy(scale_atom, rS, gS)
+            if cutlass.const_expr(not SWIZZLED):
+                cute.copy(scale_atom, rS, gS)
 
     @cute.jit
     def _colwise_pass(
@@ -641,7 +705,9 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         """Write this thread's tile of four transposed columns: sO_thread and sS_thread hold the
         staged (4 blocks, 4 columns) of payload and scales, gO_thread_* (32- and 16-byte aligned
         views) and gS_thread their destinations, cO_thread their (column, block) coordinates.
-        end_block bounds the CTA's blocks; wide says whole tiles are 32-byte aligned."""
+        end_block bounds the CTA's blocks; wide says whole tiles are 32-byte aligned. GEMM-swizzled
+        scales leave separately (_drain_swizzled_scales)."""
+        SCALES = not self.cfg.WITH_GEMM_SWIZZLED_SCALES
         COLUMNS, BLOCKS = self._DRAIN_VAL
         sector_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Int64, num_bits_per_copy=256)
         pair_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Int64, num_bits_per_copy=128)
@@ -654,21 +720,47 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
                 rO = cute.make_rmem_tensor(BLOCKS, Int64)
                 rS = cute.make_rmem_tensor(BLOCKS, Uint8)
                 cute.autovec_copy(sO_thread[(None, q),], rO)
-                cute.autovec_copy(sS_thread[(None, q),], rS)
+                if cutlass.const_expr(SCALES):
+                    cute.autovec_copy(sS_thread[(None, q),], rS)
                 if blk + BLOCKS <= end_block:
                     if wide:
                         cute.copy(sector_atom, rO, gO_thread_32[(None, q),])
                     else:
                         cute.copy(pair_atom, rO, gO_thread_16[(None, q),])
-                    cute.copy(scale_atom, rS, gS_thread[(None, q),])
+                    if cutlass.const_expr(SCALES):
+                        cute.copy(scale_atom, rS, gS_thread[(None, q),])
                 else:  # the last tile of an M % 64 == 32 matrix holds two blocks
                     cute.copy(
                         pair_atom,
                         cute.local_tile(rO, pair, (0,)),
                         cute.local_tile(gO_thread_16[(None, q),], pair, (0,)),
                     )
-                    cute.copy(
-                        scale_pair_atom,
-                        cute.local_tile(rS, pair, (0,)),
-                        cute.local_tile(gS_thread[(None, q),], pair, (0,)),
-                    )
+                    if cutlass.const_expr(SCALES):
+                        cute.copy(
+                            scale_pair_atom,
+                            cute.local_tile(rS, pair, (0,)),
+                            cute.local_tile(gS_thread[(None, q),], pair, (0,)),
+                        )
+
+    @cute.jit
+    def _drain_swizzled_scales(
+        self, sS: cute.Tensor, mS_col: cute.Tensor, tile0: Int32, end_block: Int32
+    ):
+        """Write this CTA's staged transposed scales, sS, to the GEMM-swizzled mS_col: the
+        (128 columns, 4 blocks) of a tile are one 512-byte tile of the layout, of which thread t
+        writes bytes [4t, 4t + 4). end_block bounds the CTA's blocks."""
+        BLOCKS_PER_TILE = self._BLOCKS_PER_TILE
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        tiler = (self._TILE_K, BLOCKS_PER_TILE)
+        tv = cute.composition(
+            cute.right_inverse(gemm_swizzled_scale_layout(*tiler)),
+            row_major((self._THREADS, BLOCKS_PER_TILE)),
+        )
+        assert cute.size(tv) == self._TILE_K * BLOCKS_PER_TILE
+        atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Uint8, num_bits_per_copy=32)
+        for t in cutlass.range_constexpr(self._MAX_TILES):
+            if (tile0 + t) * BLOCKS_PER_TILE < end_block:
+                rS = cute.make_rmem_tensor(BLOCKS_PER_TILE, Uint8)
+                cute.autovec_copy(thread_tile(sS, tiler, tv, (0, t), tidx), rS)
+                cute.copy(atom, rS, thread_tile(mS_col, tiler, tv, (bidx, tile0 + t), tidx))

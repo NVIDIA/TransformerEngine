@@ -761,13 +761,16 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         ## Epilogue: flush the chunk's staged scales with predicated stores. The last stage's
         ## syncthreads ordered every thread's scale writes before this point. This is the one
         ## place anything is predicated: the data tensors are covered by TMA's out-of-bounds
-        ## handling, the scale tensors are not.
+        ## handling, the scale tensors are not. The coordinates are (row, scale column) in either
+        ## scale layout.
         row_scales_tiler = (self.CHUNK_DIM_Y, self.SCALES_PER_CHUNK_X)
         self.flush_scales(
             sS_row,
             mS_row,
             cute.local_tile(
-                cute.make_identity_tensor(mS_row.shape), row_scales_tiler, (bidy, bidx)
+                cute.make_identity_tensor(cute.product_each(mS_row.shape)),
+                row_scales_tiler,
+                (bidy, bidx),
             ),
             (rows, cols // NVFP4_BLOCK_SCALING_SIZE),
         )
@@ -777,7 +780,9 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
                 sS_col,
                 mS_col,
                 cute.local_tile(
-                    cute.make_identity_tensor(mS_col.shape), col_scales_tiler, (bidx, bidy)
+                    cute.make_identity_tensor(cute.product_each(mS_col.shape)),
+                    col_scales_tiler,
+                    (bidx, bidy),
                 ),
                 (cols, rows // NVFP4_BLOCK_SCALING_SIZE),
             )
@@ -789,7 +794,7 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
     def flush_scales(
         self,
         sS: cute.Tensor,  # (CHUNK, SCALES_PER_CHUNK) e4m3 SMEM staged scales for the whole chunk
-        mS: cute.Tensor,  # padded gmem scale tensor
+        mS: cute.Tensor,  # padded gmem scale tensor, compact or GEMM-swizzled
         cS: cute.Tensor,  # this chunk's tile of mS's coordinates
         valid: tuple,  # (rows, columns) of the scale tensor that hold scales; the rest is padding
     ):
@@ -804,9 +809,10 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         frg = cute.make_rmem_tensor(cute.size(sS, mode=[1]), Float8E4M3FN)
         cute.autovec_copy(sS[tidx, None], frg)
         cS_row = cS[tidx, None]
-        # This thread's row of the chunk, addressed from its first coordinate.
-        gS_row = cute.make_tensor(
-            cute.domain_offset(cS_row[0], mS).iterator, cute.make_layout(cute.size(frg))
+        # This thread's row of the chunk, addressed from its first coordinate. The chunk's first
+        # scale column is a multiple of 4, so the row keeps mS's layout from there.
+        gS_row = cute.local_tile(
+            cute.domain_offset(cS_row[0], mS)[0, None], (cute.size(frg),), (0,)
         )
         row, _ = cS_row[0]
         if row < valid[0]:
