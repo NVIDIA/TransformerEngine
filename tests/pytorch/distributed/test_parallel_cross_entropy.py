@@ -42,7 +42,7 @@ def _run_tensor_parallel(rank, world_size, init_file, label_smoothing, stable):
     )
     try:
         generator = torch.Generator().manual_seed(2025)
-        for shape in ((2, 3, 22), (32, 16, 16386)):
+        for shape in ((2, 3, 22), (32, 16, 16386), (256, 16, 16386)):
             local_vocab = shape[-1] // world_size
             target = torch.randint(
                 0,

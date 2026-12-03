@@ -1206,9 +1206,10 @@ def test_parallel_cross_entropy_leading_neg_inf_block(stable):
 @pytest.mark.parametrize("vocab", [1, 3, 32769, 70000])
 @pytest.mark.parametrize("reduce_loss", [False, True])
 @pytest.mark.parametrize("overwrite_input", [False, True])
-def test_stable_cross_entropy_collapse(dtype, vocab, reduce_loss, overwrite_input):
+@pytest.mark.parametrize("row_repeats", [1, 1024])
+def test_stable_cross_entropy_collapse(dtype, vocab, reduce_loss, overwrite_input, row_repeats):
     """Preserve losses and target gradients far beyond the FP32 precision cliff."""
-    margins = torch.tensor([0.0, 18.0, 40.0, 70.0], device="cuda")
+    margins = torch.tensor([0.0, 18.0, 40.0, 70.0], device="cuda").repeat(row_repeats)
     values = torch.zeros(1, len(margins), vocab, dtype=dtype, device="cuda")
     target = torch.full((1, len(margins)), vocab - 1, device="cuda", dtype=torch.long)
     values[..., -1] = margins
@@ -1266,10 +1267,10 @@ def test_stable_cross_entropy_ignored_and_strided():
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("stable", [False, True])
 @pytest.mark.parametrize("label_smoothing", [0.0, 0.1, 1.0])
-def test_parallel_cross_entropy_vocabulary_tiles(dtype, stable, label_smoothing):
-    """Exercise the small-CTA forward and target-owning backward tiles through the API."""
+@pytest.mark.parametrize("shape", [(8, 16, 8193), (32, 16, 8193), (512, 16, 8193)])
+def test_parallel_cross_entropy_vocabulary_tiles(dtype, stable, label_smoothing, shape):
+    """Exercise both backward launch layouts, including targets across vocabulary tiles."""
     torch.manual_seed(123)
-    shape = (32, 16, 8193)
     values = torch.randn(*shape[:-1], 2 * shape[-1], dtype=dtype, device="cuda")[..., ::2]
     values[0, 0, [0, 4096]] = 8.0  # argmax tie across tile boundaries
     if label_smoothing == 0.0:

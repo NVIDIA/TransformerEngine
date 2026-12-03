@@ -44,7 +44,11 @@ def cross_entropy_forward(
 
     B, SQ, V = _input.shape
     n_rows = B * SQ
-    BLOCK_SIZE, num_warps = cross_entropy_forward_config(n_rows, V, _input.element_size())
+    rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)
+    world_size = 1 if dist_process_group is None else dist.get_world_size(dist_process_group)
+    BLOCK_SIZE, num_warps = cross_entropy_forward_config(
+        n_rows, V, _input.element_size(), world_size
+    )
 
     target = target.contiguous()
     saved_input = (
@@ -58,9 +62,6 @@ def cross_entropy_forward(
     argmax = (
         torch.empty(n_rows, dtype=torch.int64, device=_input.device) if compute_argmax else None
     )
-
-    rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)
-    world_size = 1 if dist_process_group is None else dist.get_world_size(dist_process_group)
 
     if world_size == 1:
         cross_entropy_forward_kernel[(n_rows,)](
@@ -197,7 +198,7 @@ def cross_entropy_backward(
 
     B, SQ, V = saved_input.shape
     n_rows = B * SQ
-    BLOCK_SIZE, num_warps = cross_entropy_backward_config(V)
+    BLOCK_SIZE, num_warps, split_vocab = cross_entropy_backward_config(n_rows, V)
     grad_output = grad_output.contiguous()
 
     if grad_quantizer is not None:
@@ -244,7 +245,7 @@ def cross_entropy_backward(
             )
             return grad_input
 
-    cross_entropy_backward_kernel[(n_rows, triton.cdiv(V, BLOCK_SIZE))](
+    cross_entropy_backward_kernel[(n_rows, triton.cdiv(V, BLOCK_SIZE) if split_vocab else 1)](
         saved_input_ptr=saved_input,
         Y_ptr=target,
         stats_ptr=stats,
@@ -258,6 +259,7 @@ def cross_entropy_backward(
         reduce_loss=reduce_loss,
         label_smoothing=label_smoothing,
         STABLE=stable,
+        SPLIT_VOCAB=split_vocab,
         BLOCK_SIZE=BLOCK_SIZE,
         num_warps=num_warps,
     )

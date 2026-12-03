@@ -8,19 +8,25 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+# With enough rows, one CTA per row avoids repeating row statistics in vocabulary tiles.
+_ROW_PARALLELISM_THRESHOLD = 4096
 
-def cross_entropy_forward_config(n_rows, n_cols, element_size):
+
+def cross_entropy_forward_config(n_rows, n_cols, element_size, world_size=1):
     """Use smaller CTAs when enough rows are available to fill the GPU."""
     min_rows = 256 if element_size == 2 else 512
     if n_rows < min_rows:
         return min(32768, triton.next_power_of_2(n_cols)), 32
+    if world_size == 1 and n_rows >= _ROW_PARALLELISM_THRESHOLD:
+        return min(4096, triton.next_power_of_2(n_cols)), 4
     block_size = 8192 if element_size == 2 else 4096
     return min(block_size, triton.next_power_of_2(n_cols)), 4
 
 
-def cross_entropy_backward_config(n_cols):
-    """Split each row into independent vocabulary tiles."""
-    return min(4096, triton.next_power_of_2(n_cols)), 4
+def cross_entropy_backward_config(n_rows, n_cols):
+    """Split the vocabulary only when row parallelism is limited."""
+    split_vocab = n_rows < _ROW_PARALLELISM_THRESHOLD
+    return min(4096, triton.next_power_of_2(n_cols)), 4 if split_vocab else 8, split_vocab
 
 
 @triton.jit
@@ -379,19 +385,21 @@ def cross_entropy_backward_kernel(
     reduce_loss: tl.constexpr,
     label_smoothing: tl.constexpr,
     STABLE: tl.constexpr,
+    SPLIT_VOCAB: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Reconstruct the FP32 derivative and store it in the saved input buffer."""
 
     row = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1)
-    offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_cols
+    block_start = tl.program_id(1) * BLOCK_SIZE if SPLIT_VOCAB else 0
+    loop_end = BLOCK_SIZE if SPLIT_VOCAB else n_cols
     saved_input_ptr += row * n_cols
     y = tl.load(Y_ptr + row)
 
     if y == ignore_idx:
-        tl.store(saved_input_ptr + offsets, 0.0, mask=mask)
+        for i in range(0, loop_end, BLOCK_SIZE):
+            offsets = block_start + i + tl.arange(0, BLOCK_SIZE)
+            tl.store(saved_input_ptr + offsets, 0.0, mask=offsets < n_cols)
         return
 
     STATS_SIZE: tl.constexpr = 3 if STABLE else 2
@@ -402,28 +410,31 @@ def cross_entropy_backward_kernel(
         grad_output /= tl.load(n_non_ignore_ptr)
 
     eps = label_smoothing / (n_cols * world_size)
-    x = tl.load(saved_input_ptr + offsets, mask=mask, other=float("-inf")).to(tl.float32)
     target_col = y - rank * n_cols
     target_is_local = (target_col >= 0) & (target_col < n_cols)
     if n_cols < 2**31:
         target_col = target_col.to(tl.int32)
-    is_target = target_is_local & (offsets == target_col)
     complement = 0.0
     if STABLE:
         complement = tl.load(stats_ptr + row * STATS_SIZE + 2)
-    grad = _cross_entropy_grad(
-        x,
-        m,
-        d_rcp,
-        eps,
-        is_target,
-        grad_output,
-        complement,
-        n_cols * world_size,
-        label_smoothing,
-        STABLE,
-    )
-    tl.store(saved_input_ptr + offsets, grad, mask=mask)
+    for i in range(0, loop_end, BLOCK_SIZE):
+        offsets = block_start + i + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_cols
+        x = tl.load(saved_input_ptr + offsets, mask=mask, other=float("-inf")).to(tl.float32)
+        is_target = target_is_local & (offsets == target_col)
+        grad = _cross_entropy_grad(
+            x,
+            m,
+            d_rcp,
+            eps,
+            is_target,
+            grad_output,
+            complement,
+            n_cols * world_size,
+            label_smoothing,
+            STABLE,
+        )
+        tl.store(saved_input_ptr + offsets, grad, mask=mask)
 
 
 @triton.jit
