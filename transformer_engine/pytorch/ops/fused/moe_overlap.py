@@ -91,9 +91,9 @@ class FusedMoE(FusedOperation):
         with eager receive sizing (no ``recv_capacity_per_rank``) the host is synchronized and it
         cannot be captured.
       - Without a recipe the routing weights are applied in the activation; under
-        ``MXFP8BlockScaling`` the GEMMs and the EP transport run in MXFP8 (the config's dispatch
-        and combine transport recipes must both be ``MXFP8BlockScaling``) and the routing weights
-        are applied to the second GEMM's output. Either way their gradient goes to the dispatch's
+        ``MXFP8BlockScaling`` the GEMMs and the EP transport run in MXFP8 (an unset transport
+        recipe of the config defaults to MXFP8; another recipe is not supported yet) and the
+        routing weights are applied to the second GEMM's output. Either way their gradient goes to the dispatch's
         ``topk_weights``.
       - The weights are prepared for the GEMMs (quantized to MXFP8) at each forward.
     """
@@ -859,8 +859,8 @@ def _moe_overlap_unsupported_reason(
         ``single_grouped_weight`` of the GroupedLinear ops.
     recipe : Recipe, optional
         Quantization recipe the ops run under, ``None`` for BF16. Under ``MXFP8BlockScaling`` the
-        EP transport of each direction is MXFP8, so ``config``'s ``dispatch_fwd_quant_recipe`` and
-        ``combine_bwd_quant_recipe`` must both be MXFP8BlockScaling.
+        EP transport of each direction is MXFP8: ``config``'s ``dispatch_fwd_quant_recipe`` and
+        ``combine_bwd_quant_recipe`` must be MXFP8BlockScaling or unset, which defaults to MXFP8.
     primary_weights_in_fp8 : bool, default = ``False``
         Whether the GroupedLinear weights are quantized parameters (``quantized_model_init``).
         They must be MXFP8 and need the ``MXFP8BlockScaling`` recipe.
@@ -882,11 +882,13 @@ def _moe_overlap_unsupported_reason(
             return "quantized GEMMs other than MXFP8BlockScaling are not supported"
         if recipe.fp8_format != Format.E4M3 or recipe.backward_override is not None:
             return "MXFP8 needs fp8_format E4M3 and no backward_override"
+        # An unset transport recipe defaults to MXFP8; another recipe is not supported yet.
         for name in ("dispatch_fwd_quant_recipe", "combine_bwd_quant_recipe"):
-            if not isinstance(getattr(config, name), MXFP8BlockScaling):
+            transport_recipe = getattr(config, name)
+            if transport_recipe is not None and not isinstance(transport_recipe, MXFP8BlockScaling):
                 return (
-                    f"MXFP8 FusedMoE needs {name} to be MXFP8BlockScaling; an EP transport"
-                    " other than MXFP8 with MXFP8 GEMMs is not supported yet"
+                    f"MXFP8 FusedMoE needs {name} to be MXFP8BlockScaling or unset; an EP"
+                    " transport other than MXFP8 with MXFP8 GEMMs is not supported yet"
                 )
         if config.hidden_dim % 512 != 0 or ffn_hidden_size % _TILE != 0:
             return f"MXFP8 needs hidden_dim a multiple of 512 and ffn_hidden_size of {_TILE}"
