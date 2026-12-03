@@ -4,16 +4,65 @@
 
 """Cross Entropy Loss API"""
 
+import copy
 from typing import Optional, Tuple, Union
 import warnings
 
 import torch
 
+from transformer_engine.common.recipe import Recipe
 import transformer_engine.pytorch.triton.cross_entropy as triton_cross_entropy
 from transformer_engine.pytorch.device import te_device_type
 from transformer_engine.pytorch.jit import no_torch_dynamo
+from transformer_engine.pytorch.quantization import QuantizerRole, RecipeState
+from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
-__all__ = ["parallel_cross_entropy"]
+__all__ = ["parallel_cross_entropy", "get_cross_entropy_grad_quantizer"]
+
+
+def get_cross_entropy_grad_quantizer(
+    recipe: Optional[Recipe],
+    *,
+    name: str = "",
+) -> Optional[MXFP8Quantizer]:
+    """Quantizer for the ``grad_quantizer`` of :func:`parallel_cross_entropy`.
+
+    Returns the quantizer that a linear layer (for example an LM head) running under
+    ``recipe`` applies to its output gradient, if the cross entropy backward can write the
+    gradient in that format directly, and None otherwise. Pass the recipe that the linear
+    layer whose output is ``inp`` runs under; it need not be active when this is called.
+
+    Currently a quantizer is returned for MXFP8 gradients (``MXFP8BlockScaling``, or a
+    ``CustomRecipe`` whose factory gives an ``MXFP8Quantizer`` for the role below). None is
+    returned without a recipe, with ``backward_override`` (the layer's backward then wants a
+    high-precision gradient) and for other formats, where quantizing in the loss would not
+    save any work.
+
+    The quantizer writes both usages with GEMM-swizzled scales. A row-parallel layer with
+    sequence parallelism all-gathers its output gradient with compact scales instead, so it
+    dequantizes this gradient with a warning and quantizing in the loss saves no work.
+
+    Parameters
+    ----------
+    recipe : Recipe, optional
+        Quantization recipe of the linear layer that consumes the gradient.
+    name : str, default = ""
+        Name of that linear layer, passed to ``CustomRecipe`` factories in the
+        :class:`QuantizerRole` ``(module_type="linear", tensor_type="grad_output")``.
+    """
+
+    if recipe is None or recipe.backward_override is not None:
+        return None
+    if not (recipe.mxfp8() or recipe.custom()):
+        return None
+    role = QuantizerRole(module_type="linear", tensor_type="grad_output", name=name)
+    (quantizer,) = RecipeState.create(recipe, mode="backward", roles=[role]).make_quantizers()
+    if type(quantizer) is not MXFP8Quantizer:  # pylint: disable=unidiomatic-typecheck
+        return None
+    # Both usages and GEMM-ready scales, as a linear layer quantizes its own output gradient
+    quantizer.set_usage(rowwise=True, columnwise=True)
+    quantizer.optimize_for_gemm = True
+    return quantizer
 
 
 class CrossEntropyFunction(torch.autograd.Function):
@@ -34,8 +83,15 @@ class CrossEntropyFunction(torch.autograd.Function):
         ignore_idx=-100,
         overwrite_input=False,
         return_argmax=False,
+        grad_quantizer=None,
     ):
         """Compute the loss and save the input and softmax statistics for backward."""
+
+        if grad_quantizer is not None:
+            # Backward uses a snapshot, since the caller may reconfigure its quantizer, and
+            # returns a QuantizedTensor, since the gradient goes through autograd.
+            grad_quantizer = copy.copy(grad_quantizer)
+            grad_quantizer.internal = False
 
         (
             loss,
@@ -66,6 +122,7 @@ class CrossEntropyFunction(torch.autograd.Function):
         ctx.world_size = world_size
         ctx.ignore_idx = ignore_idx
         ctx.overwrite_input = overwrite_input
+        ctx.grad_quantizer = grad_quantizer
         ctx.did_backward = False
         if return_argmax:
             ctx.mark_non_differentiable(argmax)
@@ -95,10 +152,11 @@ class CrossEntropyFunction(torch.autograd.Function):
             ctx.rank,
             ctx.world_size,
             ctx.ignore_idx,
+            ctx.grad_quantizer,
         )
         if ctx.overwrite_input:
             torch.autograd.graph.increment_version(saved_input)
-        return grad_input, None, None, None, None, None, None, None
+        return grad_input, None, None, None, None, None, None, None, None
 
 
 def _validate_inputs(
@@ -106,6 +164,7 @@ def _validate_inputs(
     target: torch.Tensor,
     label_smoothing: float,
     overwrite_input: bool,
+    grad_quantizer: Optional[MXFP8Quantizer] = None,
 ) -> None:
     """Validate assumptions made by the cross entropy Triton kernels."""
 
@@ -130,6 +189,10 @@ def _validate_inputs(
         raise ValueError(f"label_smoothing must be in [0, 1], but got {label_smoothing}")
     if overwrite_input and not inp.is_contiguous():
         raise ValueError("overwrite_input=True requires a contiguous input")
+    if grad_quantizer is not None and not isinstance(grad_quantizer, MXFP8Quantizer):
+        raise TypeError(
+            f"grad_quantizer must be an MXFP8Quantizer, but got {type(grad_quantizer).__name__}"
+        )
 
 
 @no_torch_dynamo()
@@ -141,6 +204,7 @@ def _parallel_cross_entropy_overwrite_input(
     dist_process_group: Optional[torch.distributed.ProcessGroup],
     ignore_idx: int,
     return_argmax: bool,
+    grad_quantizer: Optional[MXFP8Quantizer],
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """Run destructive cross entropy outside Torch Dynamo's compiled graph."""
 
@@ -153,6 +217,7 @@ def _parallel_cross_entropy_overwrite_input(
         ignore_idx,
         True,
         return_argmax,
+        grad_quantizer,
     )
 
 
@@ -167,6 +232,7 @@ def parallel_cross_entropy(
     *,
     overwrite_input: bool = False,
     return_argmax: bool = False,
+    grad_quantizer: Optional[MXFP8Quantizer] = None,
     _input: Optional[torch.Tensor] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """Cross entropy loss with optional distributed reduction.
@@ -212,6 +278,25 @@ def parallel_cross_entropy(
         if several logits are equal. Rows with an ignored target get one too.
         As with ``torch.argmax``, a NaN logit counts as the maximum: a row with
         NaN logits gets the index of its first NaN (and a NaN loss).
+    grad_quantizer : MXFP8Quantizer, default = None
+        Return the gradient of ``inp`` quantized with this quantizer, for the MXFP8 linear
+        layer that produced ``inp`` (for example an LM head), which then uses it instead of
+        quantizing the gradient itself. Get it with :func:`get_cross_entropy_grad_quantizer`
+        from that layer's recipe. The quantizer is copied when the loss is computed, and its
+        ``internal`` setting is ignored.
+        With E4M3 or E5M2 and 1D blocks, a BF16 ``inp``, a row count that is a multiple of
+        128 and a vocabulary (per rank, with ``dist_process_group``) that is a multiple of
+        128, backward writes the MXFP8 gradient directly, bit-identical to
+        quantizing the BF16 gradient with ``grad_quantizer`` (for finite gradients), with
+        GEMM-swizzled scales if ``grad_quantizer.optimize_for_gemm`` is set. In all other cases
+        the gradient is computed as usual and then quantized.
+        This only saves work if ``inp`` is the output of that layer with no operation in
+        between and no other use that is differentiated; otherwise autograd dequantizes the
+        gradient and the layer quantizes it again. A layer that cannot use the gradient as
+        is dequantizes it with a warning: one whose backward is not quantized (for example
+        with ``backward_override``), or that quantizes its output gradient in a different
+        format, with a usage the gradient lacks, or with compact scales where the gradient
+        has GEMM-swizzled ones (a row-parallel layer with sequence parallelism).
 
     Returns
     -------
@@ -234,7 +319,7 @@ def parallel_cross_entropy(
             FutureWarning,
         )
 
-    _validate_inputs(inp, target, label_smoothing, overwrite_input)
+    _validate_inputs(inp, target, label_smoothing, overwrite_input, grad_quantizer)
     if overwrite_input:
         return _parallel_cross_entropy_overwrite_input(
             inp,
@@ -244,6 +329,7 @@ def parallel_cross_entropy(
             dist_process_group,
             ignore_idx,
             return_argmax,
+            grad_quantizer,
         )
     return CrossEntropyFunction.apply(
         inp,
@@ -254,4 +340,5 @@ def parallel_cross_entropy(
         ignore_idx,
         overwrite_input,
         return_argmax,
+        grad_quantizer,
     )
