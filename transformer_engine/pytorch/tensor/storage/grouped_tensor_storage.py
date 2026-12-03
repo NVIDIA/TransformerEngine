@@ -22,6 +22,17 @@ from .nvfp4_tensor_storage import NVFP4TensorStorage
 from ...utils import is_non_tn_fp8_gemm_supported
 
 
+def _uniform_offset_step(vals: Optional[List[int]], num_tensors: int) -> Optional[int]:
+    if not isinstance(vals, list) or len(vals) != num_tensors + 1 or num_tensors <= 0:
+        return None
+    if vals[0] != 0:
+        return None
+    step = vals[1]
+    if all(vals[i] == i * step for i in range(2, num_tensors + 1)):
+        return step
+    return None
+
+
 class GroupedTensorStorage:
     """
     EXPERIMENTAL FEATURE AND SUBJECT TO CHANGE.
@@ -363,33 +374,54 @@ class GroupedTensorStorage:
         ("tensor_offsets", "tensor_offsets"),
     )
 
+    _UNIFORM_OFFSET_FIELDS = (
+        ("offsets", "uniform_offsets_step"),
+        ("scale_inv_offsets", "uniform_scale_inv_offsets_step"),
+        ("columnwise_scale_inv_offsets", "uniform_columnwise_scale_inv_offsets_step"),
+    )
+
     def __tensor_flatten__(self) -> Tuple[List[str], Dict[str, Any]]:
         """Separate grouped buffers from their reconstruction metadata."""
         names = [name for name, _ in self._INNER_TENSORS if getattr(self, name) is not None]
         shared_scale = self.scale_inv is not None and self.columnwise_scale_inv is self.scale_inv
         if shared_scale:
             names.remove("columnwise_scale_inv")
-        return names, {
+        nontensor_kwargs: Dict[str, Any] = {
+            "shape": self.logical_shape,
+            "dtype": self.fake_dtype,
+            "num_tensors": self.num_tensors,
+            "quantizer": self.quantizer,
+            "scale_inv_dtype": self._scale_inv_dtype,
+            "with_gemm_swizzled_scales": self._with_gemm_swizzled_scales,
+            "row_scaled_nvfp4": self.row_scaled_nvfp4,
+            "nvfp4_use_4over6": self.nvfp4_use_4over6,
+            "nvfp4_e4m3_max": self.nvfp4_e4m3_max,
+        }
+        metadata: Dict[str, Any] = {
             "cls": type(self),
             "is_tensor": isinstance(self, torch.Tensor),
             "requires_grad": getattr(self, "requires_grad", False),
             "shared_scale": shared_scale,
-            "nontensor_kwargs": {
-                "shape": self.logical_shape,
-                "dtype": self.fake_dtype,
-                "num_tensors": self.num_tensors,
-                "shapes": self.tensor_shapes,
-                "quantizer": self.quantizer,
-                "scale_inv_dtype": self._scale_inv_dtype,
-                "offsets": self.offsets,
-                "scale_inv_offsets": self.scale_inv_offsets,
-                "columnwise_scale_inv_offsets": self.columnwise_scale_inv_offsets,
-                "with_gemm_swizzled_scales": self._with_gemm_swizzled_scales,
-                "row_scaled_nvfp4": self.row_scaled_nvfp4,
-                "nvfp4_use_4over6": self.nvfp4_use_4over6,
-                "nvfp4_e4m3_max": self.nvfp4_e4m3_max,
-            },
+            "nontensor_kwargs": nontensor_kwargs,
         }
+        same_shape = self.first_dims is None and self.last_dims is None
+        if (
+            same_shape
+            and isinstance(self.tensor_shapes, list)
+            and len(self.tensor_shapes) == self.num_tensors > 0
+            and all(s == self.tensor_shapes[0] for s in self.tensor_shapes)
+        ):
+            metadata["uniform_shape"] = self.tensor_shapes[0]
+        else:
+            nontensor_kwargs["shapes"] = self.tensor_shapes
+        for attr, key in self._UNIFORM_OFFSET_FIELDS:
+            vals = getattr(self, attr)
+            step = _uniform_offset_step(vals, self.num_tensors) if same_shape else None
+            if step is not None:
+                metadata[key] = step
+            else:
+                nontensor_kwargs[attr] = vals
+        return names, metadata
 
     @staticmethod
     def __tensor_unflatten__(inner_tensors, metadata, outer_size, outer_stride):
@@ -397,6 +429,13 @@ class GroupedTensorStorage:
         del outer_size
         cls = metadata["cls"]
         kwargs = dict(metadata["nontensor_kwargs"])
+        num_tensors = kwargs["num_tensors"]
+        if "uniform_shape" in metadata:
+            kwargs["shapes"] = [metadata["uniform_shape"]] * num_tensors
+        for attr, key in cls._UNIFORM_OFFSET_FIELDS:
+            if key in metadata:
+                step = metadata[key]
+                kwargs[attr] = [i * step for i in range(num_tensors + 1)]
         kwargs.update({kwarg: inner_tensors.get(name) for name, kwarg in cls._INNER_TENSORS})
         if metadata.get("shared_scale", False):
             kwargs["columnwise_scale_inv"] = kwargs["scale_inv"]

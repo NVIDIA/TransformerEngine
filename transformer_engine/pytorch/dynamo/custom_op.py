@@ -124,32 +124,6 @@ _TE_OP_NAMESPACE = "transformer_engine_compile"
 TensorOrQuantized = Union[torch.Tensor, QuantizedTensorStorage]
 
 
-# ``None`` entries in an op's flat ``Tensor[]`` return are smuggled through a
-# 0-element sentinel tensor: a non-nullable ``Tensor[]`` schema is required for
-# ``register_autograd`` to attach a ``grad_fn`` to the outputs. The sentinel is
-# recognized by (numel == 0, dtype), so its dtype must be one no real payload
-# tensor can have -- complex is never a TE payload (quantized data / scales are
-# uint8 / fp32, outputs are float), while e.g. a uint8 sentinel would collide
-# with a genuinely empty FP8 data buffer (empty batch).
-_NONE_SENTINEL_DTYPE = torch.complex32
-
-
-def _encode_none(t: Optional[torch.Tensor]) -> torch.Tensor:
-    """Replace ``None`` with a 0-element sentinel tensor."""
-    if t is None:
-        return torch.empty(0, dtype=_NONE_SENTINEL_DTYPE)
-    return t
-
-
-def _decode_none(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
-    """Inverse of :func:`_encode_none`."""
-    if t is None:
-        return None
-    if t.numel() == 0 and t.dtype == _NONE_SENTINEL_DTYPE:
-        return None
-    return t
-
-
 # --------------------------------------------------------------------------- #
 # OpaqueValueBundle: bundle of simple / value-opaque Python values
 # --------------------------------------------------------------------------- #
@@ -343,6 +317,8 @@ def _extract_symints(obj: Any, symints: List[int]) -> Any:
         symints.append(obj)
         return (_SYMINT_TAG, idx)
     if isinstance(obj, torch.Size):
+        if not obj:
+            return obj
         return (_TORCH_SIZE_TAG, tuple(_extract_symints(v, symints) for v in obj))
     if isinstance(obj, tuple):
         return tuple(_extract_symints(v, symints) for v in obj)
@@ -367,10 +343,10 @@ def _restore_symints(obj: Any, symints: Sequence[int]) -> Any:
     return obj
 
 
-def _storage_flatten(
+def _storage_flatten_dict(
     value: Any, extra_meta: Optional[Dict[str, Any]] = None
-) -> Tuple["OpaqueValueBundle", List[torch.Tensor], List[int]]:
-    """Split a ``QuantizedTensor`` / bare storage into ``(meta, Tensor[], SymInt[])``."""
+) -> Tuple[Dict[str, Any], List[torch.Tensor], List[int]]:
+    """Split a ``QuantizedTensor`` / bare storage into ``(meta_dict, Tensor[], SymInt[])``."""
     inner_names, ctx = value.__tensor_flatten__()
     meta = dict(ctx)
     meta["_inner_names"] = list(inner_names)
@@ -381,7 +357,30 @@ def _storage_flatten(
     symints: List[int] = []
     meta = _extract_symints(meta, symints)
     tensors = [getattr(value, name) for name in inner_names]
+    return meta, tensors, symints
+
+
+def _storage_flatten(
+    value: Any, extra_meta: Optional[Dict[str, Any]] = None
+) -> Tuple["OpaqueValueBundle", List[torch.Tensor], List[int]]:
+    """Split a ``QuantizedTensor`` / bare storage into ``(meta, Tensor[], SymInt[])``."""
+    meta, tensors, symints = _storage_flatten_dict(value, extra_meta)
     return OpaqueValueBundle(meta), tensors, symints
+
+
+def _storage_unflatten_dict(
+    meta_dict: Dict[str, Any],
+    tensors: List[torch.Tensor],
+    symints: Sequence[int] = (),
+) -> Any:
+    """Inverse of :func:`_storage_flatten_dict`."""
+    if symints:
+        meta_dict = _restore_symints(meta_dict, symints)
+    inner_names = meta_dict["_inner_names"]
+    inner = dict(zip(inner_names, tensors))
+    outer_shape = meta_dict.get("_outer_shape")
+    stride = make_contiguous_strides_for(tuple(outer_shape)) if outer_shape is not None else None
+    return meta_dict["cls"].__tensor_unflatten__(inner, meta_dict, outer_shape, stride)
 
 
 def _storage_unflatten(
@@ -390,12 +389,7 @@ def _storage_unflatten(
     symints: Sequence[int] = (),
 ) -> Any:
     """Inverse of :func:`_storage_flatten`."""
-    meta_dict = _restore_symints(meta.as_dict(), symints)
-    inner_names = meta_dict["_inner_names"]
-    inner = dict(zip(inner_names, tensors))
-    outer_shape = meta_dict.get("_outer_shape")
-    stride = make_contiguous_strides_for(tuple(outer_shape)) if outer_shape is not None else None
-    return meta_dict["cls"].__tensor_unflatten__(inner, meta_dict, outer_shape, stride)
+    return _storage_unflatten_dict(meta._data, tensors, symints)
 
 
 # --------------------------------------------------------------------------- #
@@ -447,6 +441,14 @@ class _TensorOrQuantizedKind(Enum):
 
 _TQ_KIND_KEY = "__kind__"
 _SIMPLE_META_SLOT = "_simple_meta"
+_LIST_ALL_PRESENT = "all_present"
+_LIST_ALL_NONE = "all_none"
+_LIST_ALL_TENSORS = "all_tensors"
+
+_TQ_META_NONE = OpaqueValueBundle({_TQ_KIND_KEY: _TensorOrQuantizedKind.NONE})
+_TQ_META_TENSOR = OpaqueValueBundle({_TQ_KIND_KEY: _TensorOrQuantizedKind.TENSOR})
+_TQ_LIST_META_NONE = OpaqueValueBundle({"entries": None})
+_TQ_LIST_META_ALL_TENSORS = OpaqueValueBundle({"entries": _LIST_ALL_TENSORS})
 
 # Matched by exact member set, so a bare quantized annotation or an accidental
 # extra union member is rejected rather than silently taken as tensor-or-quantized.
@@ -473,6 +475,7 @@ class _FieldPlan:
     kind: _FieldKind
     slots: Tuple[_SlotSpec, ...]
     is_list: bool = False
+    slot_indices: Tuple[int, ...] = ()
 
 
 def _storage_base_types() -> Tuple[type, ...]:
@@ -512,7 +515,9 @@ def _has_tensor_or_storage_member(annot: Any) -> bool:
             if m is not type(None)
         )
     if get_origin(stripped) in (list, tuple):
-        return any(_has_tensor_or_storage_member(a) for a in get_args(stripped) if a is not Ellipsis)
+        return any(
+            _has_tensor_or_storage_member(a) for a in get_args(stripped) if a is not Ellipsis
+        )
     return False
 
 
@@ -608,30 +613,30 @@ def _is_trivial(value: Any) -> bool:
     return False
 
 
-def _pack_tensor_or_quantized(field: _FieldPlan, value: Any, slots: Dict[str, Any]) -> None:
+def _pack_tensor_or_quantized(field: _FieldPlan, value: Any, slots: List[Any]) -> None:
     """Fill a tensor-or-quantized field's four slots from its runtime value."""
-    tensor_slot, inner_slot, meta_slot, symints_slot = (s.name for s in field.slots)
+    tensor_idx, inner_idx, meta_idx, symints_idx = field.slot_indices
     if value is None:
-        slots[tensor_slot] = None
-        slots[inner_slot] = []
-        slots[meta_slot] = OpaqueValueBundle({_TQ_KIND_KEY: _TensorOrQuantizedKind.NONE})
-        slots[symints_slot] = []
+        slots[tensor_idx] = None
+        slots[inner_idx] = []
+        slots[meta_idx] = _TQ_META_NONE
+        slots[symints_idx] = []
     elif isinstance(value, torch.Tensor):
         # Plain tensor *and* subclass (e.g. Float8Tensor) pass through the
         # ``Tensor?`` slot; subclass flattening (if any) is done by the
         # wrapper op's ``register_torch_dispatch`` rule.
-        slots[tensor_slot] = value
-        slots[inner_slot] = []
-        slots[meta_slot] = OpaqueValueBundle({_TQ_KIND_KEY: _TensorOrQuantizedKind.TENSOR})
-        slots[symints_slot] = []
+        slots[tensor_idx] = value
+        slots[inner_idx] = []
+        slots[meta_idx] = _TQ_META_TENSOR
+        slots[symints_idx] = []
     elif _is_tensor_storage(value):
         meta, tensors, symints = _storage_flatten(
             value, {_TQ_KIND_KEY: _TensorOrQuantizedKind.STORAGE}
         )
-        slots[tensor_slot] = None
-        slots[inner_slot] = tensors
-        slots[meta_slot] = meta
-        slots[symints_slot] = symints
+        slots[tensor_idx] = None
+        slots[inner_idx] = tensors
+        slots[meta_idx] = meta
+        slots[symints_idx] = symints
     else:
         raise TypeError(
             f"field {field.name!r} expected None, torch.Tensor, or tensor storage, "
@@ -639,37 +644,51 @@ def _pack_tensor_or_quantized(field: _FieldPlan, value: Any, slots: Dict[str, An
         )
 
 
-def _unpack_tensor_or_quantized(field: _FieldPlan, slots: Dict[str, Any]) -> Any:
+def _unpack_tensor_or_quantized(field: _FieldPlan, flat: Sequence[Any]) -> Any:
     """Inverse of :func:`_pack_tensor_or_quantized`."""
-    tensor_slot, inner_slot, meta_slot, symints_slot = (s.name for s in field.slots)
-    meta = slots[meta_slot]
-    kind = meta[_TQ_KIND_KEY]
-    if kind == _TensorOrQuantizedKind.NONE:
+    tensor_idx, inner_idx, meta_idx, symints_idx = field.slot_indices
+    meta = flat[meta_idx]
+    kind = meta._data[_TQ_KIND_KEY]
+    if kind is _TensorOrQuantizedKind.NONE:
         return None
-    if kind == _TensorOrQuantizedKind.TENSOR:
-        return slots[tensor_slot]
-    return _storage_unflatten(meta, slots[inner_slot], slots[symints_slot])
+    if kind is _TensorOrQuantizedKind.TENSOR:
+        return flat[tensor_idx]
+    return _storage_unflatten_dict(meta._data, flat[inner_idx], flat[symints_idx])
 
 
 def _pack_tensor_list(
-    field: _FieldPlan, values: Any, slots: Dict[str, Any], simple: Dict[str, Any]
+    field: _FieldPlan, values: Any, slots: List[Any], simple: Dict[str, Any]
 ) -> None:
     """Pack a tensor or tensor-or-quantized list into compact ``Tensor[]`` slots."""
     if field.kind is _FieldKind.TENSOR:
+        slot_idx = field.slot_indices[0]
         if values is None:
-            slots[field.slots[0].name] = []
+            slots[slot_idx] = []
             simple[field.name] = None
             return
-        slots[field.slots[0].name] = [v for v in values if v is not None]
-        simple[field.name] = tuple(v is not None for v in values)
+        compact = [v for v in values if v is not None]
+        slots[slot_idx] = compact
+        n = len(values)
+        if len(compact) == n:
+            simple[field.name] = _LIST_ALL_PRESENT
+        elif not compact:
+            simple[field.name] = (_LIST_ALL_NONE, n)
+        else:
+            simple[field.name] = tuple(v is not None for v in values)
         return
 
-    tensor_slot, inner_slot, meta_slot, symints_slot = (s.name for s in field.slots)
+    tensor_idx, inner_idx, meta_idx, symints_idx = field.slot_indices
     if values is None:
-        slots[tensor_slot] = []
-        slots[inner_slot] = []
-        slots[meta_slot] = OpaqueValueBundle({"entries": None})
-        slots[symints_slot] = []
+        slots[tensor_idx] = []
+        slots[inner_idx] = []
+        slots[meta_idx] = _TQ_LIST_META_NONE
+        slots[symints_idx] = []
+        return
+    if all(isinstance(v, torch.Tensor) for v in values):
+        slots[tensor_idx] = list(values)
+        slots[inner_idx] = []
+        slots[meta_idx] = _TQ_LIST_META_ALL_TENSORS
+        slots[symints_idx] = []
         return
     outer: List[torch.Tensor] = []
     inner: List[torch.Tensor] = []
@@ -682,32 +701,36 @@ def _pack_tensor_list(
             outer.append(value)
             entries.append(_TensorOrQuantizedKind.TENSOR)
         elif _is_tensor_storage(value):
-            meta, tensors, item_symints = _storage_flatten(value)
+            meta_dict, tensors, item_symints = _storage_flatten_dict(value)
             inner.extend(tensors)
             symints.extend(item_symints)
             entries.append(
-                (_TensorOrQuantizedKind.STORAGE, meta.as_dict(), len(tensors), len(item_symints))
+                (_TensorOrQuantizedKind.STORAGE, meta_dict, len(tensors), len(item_symints))
             )
         else:
             raise TypeError(
                 f"field {field.name!r}[{idx}] expected None, torch.Tensor, or tensor storage, "
                 f"got {type(value).__name__}"
             )
-    slots[tensor_slot] = outer
-    slots[inner_slot] = inner
-    slots[meta_slot] = OpaqueValueBundle({"entries": entries})
-    slots[symints_slot] = symints
+    slots[tensor_idx] = outer
+    slots[inner_idx] = inner
+    slots[meta_idx] = OpaqueValueBundle({"entries": entries})
+    slots[symints_idx] = symints
 
 
 def _unpack_tensor_list(
-    field: _FieldPlan, slots: Dict[str, Any], bundle: Optional[OpaqueValueBundle]
+    field: _FieldPlan, flat: Sequence[Any], bundle_data: Optional[Dict[str, Any]]
 ) -> Optional[List[Any]]:
     """Inverse of :func:`_pack_tensor_list`."""
     if field.kind is _FieldKind.TENSOR:
-        mask = bundle[field.name] if bundle is not None else None
+        mask = bundle_data[field.name] if bundle_data is not None else None
         if mask is None:
             return None
-        compact = slots[field.slots[0].name]
+        compact = flat[field.slot_indices[0]]
+        if mask == _LIST_ALL_PRESENT:
+            return list(compact)
+        if isinstance(mask, tuple) and mask and mask[0] == _LIST_ALL_NONE:
+            return [None] * mask[1]
         result: List[Any] = []
         pos = 0
         for present in mask:
@@ -718,21 +741,23 @@ def _unpack_tensor_list(
                 result.append(None)
         return result
 
-    tensor_slot, inner_slot, meta_slot, symints_slot = (s.name for s in field.slots)
-    entries = slots[meta_slot]["entries"]
+    tensor_idx, inner_idx, meta_idx, symints_idx = field.slot_indices
+    entries = flat[meta_idx]._data["entries"]
     if entries is None:
         return None
-    outer = slots[tensor_slot]
-    inner = slots[inner_slot]
-    symints = slots[symints_slot]
+    outer = flat[tensor_idx]
+    if entries == _LIST_ALL_TENSORS:
+        return list(outer)
+    inner = flat[inner_idx]
+    symints = flat[symints_idx]
     result = []
     outer_pos = 0
     inner_pos = 0
     symint_pos = 0
     for entry in entries:
-        if entry == _TensorOrQuantizedKind.NONE:
+        if entry is _TensorOrQuantizedKind.NONE:
             result.append(None)
-        elif entry == _TensorOrQuantizedKind.TENSOR:
+        elif entry is _TensorOrQuantizedKind.TENSOR:
             result.append(outer[outer_pos])
             outer_pos += 1
         else:
@@ -741,7 +766,7 @@ def _unpack_tensor_list(
             inner_pos += count
             symint_chunk = symints[symint_pos : symint_pos + symint_count]
             symint_pos += symint_count
-            result.append(_storage_unflatten(OpaqueValueBundle(meta_dict), chunk, symint_chunk))
+            result.append(_storage_unflatten_dict(meta_dict, chunk, symint_chunk))
     return result
 
 
@@ -763,14 +788,12 @@ class _ArgPlan:
     fields: Tuple[_FieldPlan, ...]
     slot_names: Tuple[str, ...]
     schema_str: str
+    simple_meta_index: Optional[int] = None
+    _tensor_field_names: Tuple[str, ...] = ()
 
     def tensor_field_names(self) -> Tuple[str, ...]:
         """Names of the tensor-valued fields (the ones :func:`_spec_view` converts)."""
-        return tuple(
-            f.name
-            for f in self.fields
-            if f.kind in (_FieldKind.TENSOR, _FieldKind.TENSOR_OR_QUANTIZED)
-        )
+        return self._tensor_field_names
 
     def tensor_or_quantized_offsets(self) -> List[Tuple[int, bool]]:
         """Start offset and list flag of each tensor-or-quantized slot group.
@@ -778,13 +801,11 @@ class _ArgPlan:
         Derived from ``fields`` on demand -- used once per registration, for
         the subclass-flattening dispatch wiring.
         """
-        offsets: List[Tuple[int, bool]] = []
-        offset = 0
-        for field in self.fields:
-            if field.kind is _FieldKind.TENSOR_OR_QUANTIZED:
-                offsets.append((offset, field.is_list))
-            offset += len(field.slots)
-        return offsets
+        return [
+            (field.slot_indices[0], field.is_list)
+            for field in self.fields
+            if field.kind is _FieldKind.TENSOR_OR_QUANTIZED
+        ]
 
     def resolve_grad_targets(self, input_tensors_for_grad: Sequence[str]) -> List[int]:
         """Absolute schema-slot index receiving each requested field's gradient.
@@ -792,15 +813,11 @@ class _ArgPlan:
         Derived from ``fields`` on demand -- called once per registration, so
         the plan doesn't cache the mapping.
         """
-        index: Dict[str, int] = {}
-        offset = 0
-        for field in self.fields:
-            if field.kind in (_FieldKind.TENSOR, _FieldKind.TENSOR_OR_QUANTIZED):
-                # The gradient flows to the group's first slot -- for
-                # tensor-or-quantized that is the ``Tensor?`` slot, the one
-                # autograd sees the (subclass) tensor in.
-                index[field.name] = offset
-            offset += len(field.slots)
+        index: Dict[str, int] = {
+            field.name: field.slot_indices[0]
+            for field in self.fields
+            if field.kind in (_FieldKind.TENSOR, _FieldKind.TENSOR_OR_QUANTIZED)
+        }
         non_differentiable = [n for n in input_tensors_for_grad if n not in index]
         if non_differentiable:
             raise ValueError(
@@ -808,78 +825,76 @@ class _ArgPlan:
             )
         return [index[n] for n in input_tensors_for_grad]
 
-    def pack(self, obj: Any) -> Dict[str, Any]:
-        """Flatten an ``arg_type`` instance into the op's ``{slot: value}`` dict.
+    def pack(self, obj: Any) -> List[Any]:
+        """Flatten an ``arg_type`` instance into the op's flat slot list.
 
         Inverse of :meth:`unpack`.
         """
-        slots: Dict[str, Any] = {}
+        slots: List[Any] = [None] * len(self.slot_names)
         simple: Dict[str, Any] = {}
         for field in self.fields:
             value = getattr(obj, field.name, None)
-            match field.kind:
-                case _FieldKind.TENSOR:
-                    if field.is_list:
-                        _pack_tensor_list(field, value, slots, simple)
-                    else:
-                        slots[field.slots[0].name] = value
-                case _FieldKind.TENSOR_OR_QUANTIZED:
-                    if field.is_list:
-                        _pack_tensor_list(field, value, slots, simple)
-                    else:
-                        _pack_tensor_or_quantized(field, value, slots)
-                case _FieldKind.PROCESS_GROUP:
-                    simple[field.name] = None if value is None else value.group_name
-                case _FieldKind.SIMPLE:
-                    simple[field.name] = value
-                case _FieldKind.UNSUPPORTED:
-                    # Annotation alone (e.g. Optional[Any]) can't decide; only
-                    # the runtime value can, so the check runs at pack time.
-                    if not _is_trivial(value):
-                        raise TypeError(
-                            f"{self.arg_type.__name__} field {field.name!r} has a type not "
-                            "supported by torch.compile (not Tensor, simple, Quantizer, or "
-                            "ProcessGroup) and carries a "
-                            "non-trivial value; add a matching field kind in custom_op.py "
-                            "to handle it."
-                        )
-        # Non-empty exactly when the dataclass has SIMPLE / PROCESS_GROUP /
-        # TENSOR-list fields, i.e. when the schema ends with the shared bundle slot.
-        if simple:
-            slots[_SIMPLE_META_SLOT] = OpaqueValueBundle(simple)
+            kind = field.kind
+            if kind is _FieldKind.TENSOR:
+                if field.is_list:
+                    _pack_tensor_list(field, value, slots, simple)
+                else:
+                    slots[field.slot_indices[0]] = value
+            elif kind is _FieldKind.TENSOR_OR_QUANTIZED:
+                if field.is_list:
+                    _pack_tensor_list(field, value, slots, simple)
+                else:
+                    _pack_tensor_or_quantized(field, value, slots)
+            elif kind is _FieldKind.SIMPLE:
+                simple[field.name] = value
+            elif kind is _FieldKind.PROCESS_GROUP:
+                simple[field.name] = None if value is None else value.group_name
+            else:
+                if not _is_trivial(value):
+                    raise TypeError(
+                        f"{self.arg_type.__name__} field {field.name!r} has a type not "
+                        "supported by torch.compile (not Tensor, simple, Quantizer, or "
+                        "ProcessGroup) and carries a "
+                        "non-trivial value; add a matching field kind in custom_op.py "
+                        "to handle it."
+                    )
+        if self.simple_meta_index is not None:
+            slots[self.simple_meta_index] = OpaqueValueBundle(simple)
         return slots
 
-    def unpack(self, slots: Dict[str, Any]) -> Any:
-        """Rebuild a fresh ``arg_type`` instance from the op's flat slot dict.
+    def unpack(self, flat: Sequence[Any]) -> Any:
+        """Rebuild a fresh ``arg_type`` instance from the op's flat slot tuple.
 
         Inverse of :meth:`pack`.
         """
-        kwargs: Dict[str, Any] = {}
-        bundle = slots.get(_SIMPLE_META_SLOT)
-        for field in self.fields:
-            match field.kind:
-                case _FieldKind.TENSOR:
-                    if field.is_list:
-                        kwargs[field.name] = _unpack_tensor_list(field, slots, bundle)
-                    else:
-                        kwargs[field.name] = slots[field.slots[0].name]
-                case _FieldKind.TENSOR_OR_QUANTIZED:
-                    if field.is_list:
-                        kwargs[field.name] = _unpack_tensor_list(field, slots, bundle)
-                    else:
-                        kwargs[field.name] = _unpack_tensor_or_quantized(field, slots)
-                case _FieldKind.PROCESS_GROUP:
-                    if bundle is not None:
-                        name = bundle[field.name]
-                        kwargs[field.name] = None if name is None else _resolve_process_group(name)
-                case _FieldKind.SIMPLE:
-                    if bundle is not None:
-                        kwargs[field.name] = bundle[field.name]
-                case _FieldKind.UNSUPPORTED:
-                    kwargs[field.name] = None
         obj = self.arg_type.__new__(self.arg_type)  # pylint: disable=no-value-for-parameter
-        for k, v in kwargs.items():
-            object.__setattr__(obj, k, v)
+        bundle = flat[self.simple_meta_index] if self.simple_meta_index is not None else None
+        bundle_data = bundle._data if bundle is not None else None
+        setattr_ = object.__setattr__
+        for field in self.fields:
+            kind = field.kind
+            if kind is _FieldKind.TENSOR:
+                if field.is_list:
+                    val = _unpack_tensor_list(field, flat, bundle_data)
+                else:
+                    val = flat[field.slot_indices[0]]
+            elif kind is _FieldKind.TENSOR_OR_QUANTIZED:
+                if field.is_list:
+                    val = _unpack_tensor_list(field, flat, bundle_data)
+                else:
+                    val = _unpack_tensor_or_quantized(field, flat)
+            elif kind is _FieldKind.SIMPLE:
+                if bundle_data is None:
+                    continue
+                val = bundle_data[field.name]
+            elif kind is _FieldKind.PROCESS_GROUP:
+                if bundle_data is None:
+                    continue
+                name = bundle_data[field.name]
+                val = None if name is None else _resolve_process_group(name)
+            else:
+                val = None
+            setattr_(obj, field.name, val)
         return obj
 
 
@@ -907,16 +922,25 @@ def _parse_arg_type(cls: type) -> _ArgPlan:
             "is not registered as a torch._library value-opaque type (PyTorch build "
             "without opaque-object support)."
         )
-    fields = tuple(_parse_field(name, annot) for name, annot in _resolved_field_annotations(cls))
+    raw_fields = [_parse_field(name, annot) for name, annot in _resolved_field_annotations(cls)]
 
     slot_specs: List[_SlotSpec] = []
-    for field in fields:
+    fields_with_indices: List[_FieldPlan] = []
+    for field in raw_fields:
+        start = len(slot_specs)
         slot_specs.extend(field.slots)
+        fields_with_indices.append(
+            dataclasses.replace(field, slot_indices=tuple(range(start, len(slot_specs))))
+        )
+    fields = tuple(fields_with_indices)
+
+    simple_meta_index: Optional[int] = None
     if any(
         f.kind in (_FieldKind.SIMPLE, _FieldKind.PROCESS_GROUP)
         or (f.kind is _FieldKind.TENSOR and f.is_list)
         for f in fields
     ):
+        simple_meta_index = len(slot_specs)
         slot_specs.append(_SlotSpec(_SIMPLE_META_SLOT, _OPAQUE_VALUE_BUNDLE_TYPE_NAME))
 
     slot_names = tuple(s.name for s in slot_specs)
@@ -924,12 +948,17 @@ def _parse_arg_type(cls: type) -> _ArgPlan:
         dupes = sorted(n for n in set(slot_names) if slot_names.count(n) > 1)
         raise ValueError(f"{cls.__name__}: duplicate schema slot names: {dupes}")
     schema_str = "(" + ", ".join(f"{s.type_str} {s.name}" for s in slot_specs) + ")"
+    tensor_field_names = tuple(
+        f.name for f in fields if f.kind in (_FieldKind.TENSOR, _FieldKind.TENSOR_OR_QUANTIZED)
+    )
 
     return _ArgPlan(
         arg_type=cls,
         fields=fields,
         slot_names=slot_names,
         schema_str=schema_str,
+        simple_meta_index=simple_meta_index,
+        _tensor_field_names=tensor_field_names,
     )
 
 
@@ -969,7 +998,7 @@ def _spec_view(obj: Any, tensor_field_names: Sequence[str]) -> Any:
 def _spec_slot_count(spec: Optional[TensorSpec]) -> int:
     """Flat ``Tensor[]`` slots the value for ``spec`` occupies."""
     if spec is None:
-        return 1
+        return 0
     return len(spec.inner_names())
 
 
@@ -982,14 +1011,22 @@ def _flatten_value(
     matches :func:`_spec_slot_count`.
     """
     if value is None:
-        return [_encode_none(None)]
+        return []
+    if type(value) is torch.Tensor:  # pylint: disable=unidiomatic-typecheck
+        return [value]
     if isinstance(value, TensorSpec):
-        return [_encode_none(t) for t in value.create_inner_tensors()]
+        tensors = value.create_inner_tensors()
+        if any(t is None for t in tensors):
+            raise RuntimeError("TensorSpec.create_inner_tensors produced a None tensor")
+        return tensors
     if hasattr(value, "__tensor_flatten__"):
         inner_names, _ = value.__tensor_flatten__()
-        return [_encode_none(getattr(value, n)) for n in inner_names]
+        tensors = [getattr(value, n) for n in inner_names]
+        if any(t is None for t in tensors):
+            raise RuntimeError(f"{type(value).__name__}.__tensor_flatten__ produced a None tensor")
+        return tensors
     if isinstance(value, torch.Tensor):
-        return [_encode_none(value)]
+        return [value]
     raise TypeError(
         f"unsupported value type {type(value).__name__}; expected None / "
         "torch.Tensor / tensor subclass / bare storage / TensorSpec."
@@ -1033,55 +1070,46 @@ def _pack_fwd_result(result: Any) -> List[torch.Tensor]:
     num_outputs = len(result) - _FWD_TRAILING_SLOTS
     flat: List[torch.Tensor] = []
     for value in result[:num_outputs]:
-        flat.extend(_flatten_value(value))
+        if value is None:
+            continue
+        if type(value) is torch.Tensor:  # pylint: disable=unidiomatic-typecheck
+            flat.append(value)
+        else:
+            flat.extend(_flatten_value(value))
     saved = result[num_outputs]
     if saved is not None:
         for value in saved:
-            flat.extend(_flatten_value(value))
+            if value is None:
+                continue
+            if type(value) is torch.Tensor:  # pylint: disable=unidiomatic-typecheck
+                flat.append(value)
+            else:
+                flat.extend(_flatten_value(value))
     return flat
 
 
-def _pack_grad_value(g: Any) -> torch.Tensor:
-    if isinstance(g, TensorSpec):
-        return _encode_none(g.create_tensor())
-    return _encode_none(g)
-
-
 def _pack_bwd_result(
-    grads: Any, num_grad_inputs: Optional[int], op_qualname: str
-) -> List[torch.Tensor]:
-    """Pack a backward-impl return tuple into the op's ``Tensor[]`` payload.
-
-    Each grad occupies exactly one slot (validated against ``num_grad_inputs``
-    when given); a :class:`TensorSpec` grad is materialized into a single tensor.
-    """
-    grads = list(grads)
-    if num_grad_inputs is not None and len(grads) != num_grad_inputs:
-        raise RuntimeError(
-            f"{op_qualname} expected bwd_impl to return {num_grad_inputs} grads "
-            f"(one per input_tensors_for_grad entry), got {len(grads)}"
-        )
-    return [_pack_grad_value(g) for g in grads]
-
-
-def _pack_bwd_result_structured(
     grads: Any, grad_is_list: Tuple[bool, ...], op_qualname: str
-) -> Any:
-    """Pack backward grads when at least one grad target is a tensor list."""
+) -> List[torch.Tensor]:
+    """Pack a backward-impl return tuple into a flat ``Tensor[]`` of non-None grads."""
     grads = list(grads)
     if len(grads) != len(grad_is_list):
         raise RuntimeError(
             f"{op_qualname} expected bwd_impl to return {len(grad_is_list)} grads "
             f"(one per input_tensors_for_grad entry), got {len(grads)}"
         )
-    out: List[Any] = []
+    flat: List[torch.Tensor] = []
     for g, is_list in zip(grads, grad_is_list):
         if is_list:
-            items = () if g is None else g
-            out.append([_pack_grad_value(item) for item in items])
-        else:
-            out.append(_pack_grad_value(g))
-    return out[0] if len(out) == 1 else tuple(out)
+            if g is None:
+                continue
+            for item in g:
+                if item is None:
+                    continue
+                flat.append(item.create_tensor() if isinstance(item, TensorSpec) else item)
+        elif g is not None:
+            flat.append(g.create_tensor() if isinstance(g, TensorSpec) else g)
+    return flat
 
 
 def _restore_grad_shape(grad: Any, shape: Any) -> Any:
@@ -1139,9 +1167,9 @@ class _OutputPlan:
     def _assemble(
         spec: Optional[TensorSpec], flat: Sequence[Optional[torch.Tensor]], start: int, stop: int
     ) -> Any:
-        chunk = [_decode_none(t) for t in flat[start:stop]]
-        # ``spec is None`` is the op-boundary sentinel for an absent output.
-        return spec.assemble(chunk) if spec is not None else None
+        if spec is None:
+            return None
+        return spec.assemble(flat[start:stop])
 
     def user_outputs(self, flat: Sequence[Optional[torch.Tensor]]) -> List[Any]:
         """Rebuild the structured user outputs from the op's flat return."""
@@ -1174,8 +1202,12 @@ def _slice_user_grads(
     """
     grads: List[Any] = []
     for start, stop in user_ranges:
-        chunk = [_decode_none(g) for g in flat_grads[start:stop]]
-        grads.append(chunk[0] if stop - start == 1 else tuple(chunk))
+        if start == stop:
+            grads.append(None)
+        elif stop - start == 1:
+            grads.append(flat_grads[start])
+        else:
+            grads.append(tuple(flat_grads[start:stop]))
     return grads
 
 
@@ -1226,24 +1258,13 @@ def _register_base_op(
     ``pack_result``.
     """
 
-    def _pack_on_input_device(result: Any, flat: Sequence[Any]) -> List[torch.Tensor]:
-        device = torch.device("cpu")
-        for tensor in tree_flatten(flat)[0]:
-            if isinstance(tensor, torch.Tensor) and tensor.device.type != "cpu":
-                device = tensor.device
-                break
-        # Keep None sentinels on the op device for CUDA Graph partitioning.
-        with device:
-            return pack_result(result)
-
     def _impl(*flat: Any) -> List[torch.Tensor]:
-        obj = plan.unpack(dict(zip(plan.slot_names, flat)))
-        return _pack_on_input_device(impl(obj), flat)
+        return pack_result(impl(plan.unpack(flat)))
 
     def _fake(*flat: Any) -> List[torch.Tensor]:
-        obj = plan.unpack(dict(zip(plan.slot_names, flat)))
+        obj = plan.unpack(flat)
         spec_obj = _spec_view(obj, plan.tensor_field_names())
-        return _pack_on_input_device(fake_impl(spec_obj), flat)
+        return pack_result(fake_impl(spec_obj))
 
     op = torch.library.custom_op(
         f"{_TE_OP_NAMESPACE}::{op_name}", _impl, mutates_args=(), schema=schema_str, tags=tags
@@ -1260,9 +1281,10 @@ def _register_autograd_for_op(
     fwd_plan: _ArgPlan,
     bwd_plan: _ArgPlan,
     grad_targets: List[int],
-    grad_is_list: Optional[Tuple[bool, ...]],
+    grad_is_list: Tuple[bool, ...],
     setup_context_user: Callable[..., Any],
     fwd_fake_impl: Callable[[Any], Tuple[Any, ...]],
+    bwd_fake_impl: Callable[[Any], Tuple[Any, ...]],
 ) -> None:
     """Wire ``register_autograd`` on a forward op so its backward calls ``bwd_op``.
 
@@ -1272,12 +1294,11 @@ def _register_autograd_for_op(
     the plan on ``ctx`` so backward can slice its grads per user output.
     """
     bwd_takes_grad_tuple = any(f.name == "grad_outputs" for f in bwd_plan.fields)
-    grad_list_fields: Dict[int, _FieldPlan] = {}
-    offset = 0
-    for field in fwd_plan.fields:
-        if field.is_list and offset in grad_targets:
-            grad_list_fields[offset] = field
-        offset += len(field.slots)
+    grad_list_fields: Dict[int, _FieldPlan] = {
+        field.slot_indices[0]: field
+        for field in fwd_plan.fields
+        if field.is_list and field.slot_indices[0] in grad_targets
+    }
 
     def _setup_context(ctx, inputs, output):
         # Match torch._library.autograd.supports_tensorlist: only lists whose elements
@@ -1288,8 +1309,7 @@ def _register_autograd_for_op(
             for i, value in enumerate(inputs)
             if isinstance(value, list) and all(isinstance(v, torch.Tensor) for v in value)
         }
-        inputs_dict = dict(zip(fwd_plan.slot_names, inputs))
-        fwd_obj = fwd_plan.unpack(inputs_dict)
+        fwd_obj = fwd_plan.unpack(inputs)
         spec_obj = _spec_view(fwd_obj, fwd_plan.tensor_field_names())
 
         out_plan = _OutputPlan.parse(fwd_fake_impl(spec_obj))
@@ -1309,18 +1329,23 @@ def _register_autograd_for_op(
         ctx.save_for_backward(*tensors_to_save)
         ctx.backward_objects = bwd_obj
         ctx.output_ranges = out_plan.user_ranges
-        grad_list_masks: Dict[int, Optional[Tuple[bool, ...]]] = {}
-        bundle = inputs_dict.get(_SIMPLE_META_SLOT)
+        grad_list_masks: Dict[int, Any] = {}
+        bundle = (
+            inputs[fwd_plan.simple_meta_index] if fwd_plan.simple_meta_index is not None else None
+        )
         for pos, field in grad_list_fields.items():
             if field.kind is _FieldKind.TENSOR:
-                grad_list_masks[pos] = bundle[field.name] if bundle is not None else None
+                grad_list_masks[pos] = bundle._data[field.name] if bundle is not None else None
             else:
-                entries = inputs[pos + 2]["entries"]
-                grad_list_masks[pos] = (
-                    None
-                    if entries is None
-                    else tuple(e == _TensorOrQuantizedKind.TENSOR for e in entries)
-                )
+                entries = inputs[pos + 2]._data["entries"]
+                if entries is None:
+                    grad_list_masks[pos] = None
+                elif entries == _LIST_ALL_TENSORS:
+                    grad_list_masks[pos] = _LIST_ALL_PRESENT
+                else:
+                    grad_list_masks[pos] = tuple(
+                        e is _TensorOrQuantizedKind.TENSOR for e in entries
+                    )
         ctx.grad_list_masks = grad_list_masks
         # Input shapes for the grad slots (SymInt-safe on ctx): a bwd impl may
         # rederive shapes lossily (e.g. rank-1 inputs come back rank-2), so the
@@ -1345,17 +1370,47 @@ def _register_autograd_for_op(
             bwd_obj.grad_outputs = tuple(user_grads)
         else:
             bwd_obj.grad_output = user_grads[0]
-        kwargs = bwd_plan.pack(bwd_obj)
-        bwd_args_flat = [kwargs[name] for name in bwd_plan.slot_names]
+        bwd_args_flat = bwd_plan.pack(bwd_obj)
+        expected_grads = list(bwd_fake_impl(_spec_view(bwd_obj, bwd_plan.tensor_field_names())))
+        if len(expected_grads) != len(grad_is_list):
+            raise RuntimeError(
+                f"expected bwd_fake_impl to return {len(grad_is_list)} grads "
+                f"(one per input_tensors_for_grad entry), got {len(expected_grads)}"
+            )
         raw_grads = bwd_op(*bwd_args_flat)
-        if grad_is_list is not None:
-            raw_tuple = (raw_grads,) if len(grad_is_list) == 1 else raw_grads
-            grads = [
-                [_decode_none(item) for item in g] if is_list else _decode_none(g)
-                for g, is_list in zip(raw_tuple, grad_is_list)
-            ]
-        else:
-            grads = [_decode_none(g) for g in raw_grads]
+        expected_non_none = sum(
+            (
+                (sum(item is not None for item in exp) if exp is not None else 0)
+                if is_list
+                else (1 if exp is not None else 0)
+            )
+            for exp, is_list in zip(expected_grads, grad_is_list)
+        )
+        if len(raw_grads) != expected_non_none:
+            raise RuntimeError(
+                f"backward returned {len(raw_grads)} non-None grads, "
+                f"expected {expected_non_none}"
+            )
+        grads: List[Any] = []
+        raw_pos = 0
+        for expected, is_list in zip(expected_grads, grad_is_list):
+            if is_list:
+                if expected is None:
+                    grads.append(None)
+                else:
+                    list_grads: List[Optional[torch.Tensor]] = []
+                    for item in expected:
+                        if item is None:
+                            list_grads.append(None)
+                        else:
+                            list_grads.append(raw_grads[raw_pos])
+                            raw_pos += 1
+                    grads.append(list_grads)
+            elif expected is None:
+                grads.append(None)
+            else:
+                grads.append(raw_grads[raw_pos])
+                raw_pos += 1
         ctx.backward_objects = None
         out: List[Any] = [None] * len(fwd_plan.slot_names)
         for pos, length in ctx.fwd_tensor_list_lengths.items():
@@ -1366,6 +1421,20 @@ def _register_autograd_for_op(
                 compact_len = ctx.fwd_tensor_list_lengths.get(pos, 0)
                 if g is None or not g or mask is None:
                     g = [None] * compact_len
+                elif mask == _LIST_ALL_PRESENT:
+                    if len(g) != compact_len:
+                        raise RuntimeError(
+                            f"backward returned {len(g)} grads for list slot {pos}, "
+                            f"expected {compact_len}"
+                        )
+                    g = _restore_grad_shape(g, ctx.grad_input_shapes.get(pos))
+                elif isinstance(mask, tuple) and mask and mask[0] == _LIST_ALL_NONE:
+                    if len(g) != mask[1]:
+                        raise RuntimeError(
+                            f"backward returned {len(g)} grads for list slot {pos}, "
+                            f"expected {mask[1]}"
+                        )
+                    g = []
                 else:
                     if len(g) != len(mask):
                         raise RuntimeError(
@@ -1384,48 +1453,63 @@ def _register_autograd_for_op(
     fwd_op.register_autograd(_autograd_backward, setup_context=_setup_context)
 
 
-def _flatten_list_subclasses(new_args: List[Any], offset: int, subclass: type) -> None:
+def _flatten_list_subclasses(
+    new_args: List[Any], offset: int, subclasses: Tuple[type, ...]
+) -> None:
     outer = new_args[offset]
-    if not any(isinstance(v, subclass) for v in outer):
+    if not any(isinstance(v, subclasses) for v in outer):
         return
     inner = new_args[offset + 1]
-    entries = new_args[offset + 2]["entries"]
+    entries = new_args[offset + 2]._data["entries"]
     symints = new_args[offset + 3]
     new_outer: List[torch.Tensor] = []
     new_inner: List[torch.Tensor] = []
     new_symints: List[int] = []
     new_entries: List[Any] = []
-    outer_pos = 0
-    inner_pos = 0
-    symint_pos = 0
-    for entry in entries:
-        if entry == _TensorOrQuantizedKind.TENSOR:
-            val = outer[outer_pos]
-            outer_pos += 1
-            if isinstance(val, subclass):
-                meta, tensors, item_symints = _storage_flatten(val)
+    if entries == _LIST_ALL_TENSORS:
+        for val in outer:
+            if isinstance(val, subclasses):
+                meta_dict, tensors, item_symints = _storage_flatten_dict(val)
                 new_inner.extend(tensors)
                 new_symints.extend(item_symints)
                 new_entries.append(
-                    (
-                        _TensorOrQuantizedKind.STORAGE,
-                        meta.as_dict(),
-                        len(tensors),
-                        len(item_symints),
-                    )
+                    (_TensorOrQuantizedKind.STORAGE, meta_dict, len(tensors), len(item_symints))
                 )
             else:
                 new_outer.append(val)
+                new_entries.append(_TensorOrQuantizedKind.TENSOR)
+    else:
+        outer_pos = 0
+        inner_pos = 0
+        symint_pos = 0
+        for entry in entries:
+            if entry is _TensorOrQuantizedKind.TENSOR:
+                val = outer[outer_pos]
+                outer_pos += 1
+                if isinstance(val, subclasses):
+                    meta_dict, tensors, item_symints = _storage_flatten_dict(val)
+                    new_inner.extend(tensors)
+                    new_symints.extend(item_symints)
+                    new_entries.append(
+                        (
+                            _TensorOrQuantizedKind.STORAGE,
+                            meta_dict,
+                            len(tensors),
+                            len(item_symints),
+                        )
+                    )
+                else:
+                    new_outer.append(val)
+                    new_entries.append(entry)
+            elif isinstance(entry, tuple):
+                _, _, count, symint_count = entry
+                new_inner.extend(inner[inner_pos : inner_pos + count])
+                inner_pos += count
+                new_symints.extend(symints[symint_pos : symint_pos + symint_count])
+                symint_pos += symint_count
                 new_entries.append(entry)
-        elif isinstance(entry, tuple):
-            _, _, count, symint_count = entry
-            new_inner.extend(inner[inner_pos : inner_pos + count])
-            inner_pos += count
-            new_symints.extend(symints[symint_pos : symint_pos + symint_count])
-            symint_pos += symint_count
-            new_entries.append(entry)
-        else:
-            new_entries.append(entry)
+            else:
+                new_entries.append(entry)
     new_args[offset] = new_outer
     new_args[offset + 1] = new_inner
     new_args[offset + 2] = OpaqueValueBundle({"entries": new_entries})
@@ -1433,17 +1517,17 @@ def _flatten_list_subclasses(new_args: List[Any], offset: int, subclass: type) -
 
 
 def _flatten_subclass_into_slots(
-    new_args: List[Any], slot_offsets: Sequence[Tuple[int, bool]], subclass: type
+    new_args: List[Any], slot_offsets: Sequence[Tuple[int, bool]], subclasses: Tuple[type, ...]
 ) -> None:
     """Rewrite each tensor-or-quantized slot group whose ``Tensor?`` / ``Tensor[]``
-    slot holds an instance of ``subclass`` into the storage layout.
+    slot holds an instance of ``subclasses`` into the storage layout.
     """
     for offset, is_list in slot_offsets:
         if is_list:
-            _flatten_list_subclasses(new_args, offset, subclass)
+            _flatten_list_subclasses(new_args, offset, subclasses)
             continue
         val = new_args[offset]
-        if not isinstance(val, subclass):
+        if not isinstance(val, subclasses):
             continue
         meta, tensors, symints = _storage_flatten(
             val, {_TQ_KIND_KEY: _TensorOrQuantizedKind.STORAGE}
@@ -1467,13 +1551,32 @@ def _make_slot_forwarder(
     subclasses to flatten it is a plain pass-through.
     """
     enabled = bool(slot_offsets) and bool(subclasses)
+    slot_offsets_tuple = tuple(slot_offsets)
+    subclasses_tuple = tuple(subclasses)
 
     def call(args: Sequence[Any]) -> List[torch.Tensor]:
         if not enabled:
             return base_op(*args)
+        has_subclass = False
+        for offset, is_list in slot_offsets_tuple:
+            val = args[offset]
+            if is_list:
+                for elem in val:
+                    if type(elem) is not torch.Tensor:  # pylint: disable=unidiomatic-typecheck
+                        has_subclass = True
+                        break
+                if has_subclass:
+                    break
+            elif (
+                val is not None
+                and type(val) is not torch.Tensor  # pylint: disable=unidiomatic-typecheck
+            ):
+                has_subclass = True
+                break
+        if not has_subclass:
+            return base_op(*args)
         new_args = list(args)
-        for sub in subclasses:
-            _flatten_subclass_into_slots(new_args, slot_offsets, sub)
+        _flatten_subclass_into_slots(new_args, slot_offsets_tuple, subclasses_tuple)
         return base_op(*new_args)
 
     return call
@@ -1547,8 +1650,7 @@ class _RegisteredOp:
 
     def __call__(self, args: Any) -> Any:
         """Pack the args dataclass into slots and call the wrapper op."""
-        kwargs = self.plan.pack(args)
-        return self.wrapper_op(*[kwargs[name] for name in self.plan.slot_names])
+        return self.wrapper_op(*self.plan.pack(args))
 
 
 def _register_op(
@@ -1558,14 +1660,13 @@ def _register_op(
     impl: Callable[[Any], Any],
     fake_impl: Callable[[Any], Any],
     pack_result: Callable[[Any], Any],
-    return_schema: str = "Tensor[]",
     tags: Sequence[torch.Tag] = (),
 ) -> _RegisteredOp:
     """Define one two-tier custom op: the base kernel, the wrapper op that lets
     tensor subclasses be inputs, and the passthrough registrations.
     """
     plan = _parse_arg_type(arg_type)
-    schema = f"{plan.schema_str} -> {return_schema}"
+    schema = f"{plan.schema_str} -> Tensor[]"
     subclasses = _all_tensor_subclasses()
     slot_offsets = plan.tensor_or_quantized_offsets()
     namespace = getattr(torch.ops, _TE_OP_NAMESPACE)
@@ -1631,7 +1732,15 @@ def register_custom_op(
 
     def pack_result(result):
         values, _ = tree_flatten(result)
-        return [tensor for value in values for tensor in _flatten_value(value)]
+        flat: List[torch.Tensor] = []
+        for value in values:
+            if value is None:
+                continue
+            if type(value) is torch.Tensor:  # pylint: disable=unidiomatic-typecheck
+                flat.append(value)
+            else:
+                flat.extend(_flatten_value(value))
+        return flat
 
     try:
         op = _register_op(
@@ -1775,27 +1884,11 @@ def _register_custom_op_with_autograd_impl(
         tags=fwd_tags,
     )
     bwd_qualname = f"{_TE_OP_NAMESPACE}::{op_name}_backward_base"
-    num_grad_inputs = len(input_tensors_for_grad)
     fwd_fields = {f.name: f for f in fwd_op.plan.fields}
     grad_is_list_flags = tuple(fwd_fields[n].is_list for n in input_tensors_for_grad)
-    if any(grad_is_list_flags):
-        bwd_return_types = ["Tensor[]" if is_list else "Tensor" for is_list in grad_is_list_flags]
-        bwd_return_schema = (
-            bwd_return_types[0]
-            if len(bwd_return_types) == 1
-            else "(" + ", ".join(bwd_return_types) + ")"
-        )
-        grad_is_list: Optional[Tuple[bool, ...]] = grad_is_list_flags
 
-        def _pack_bwd(grads: Any) -> Any:
-            return _pack_bwd_result_structured(grads, grad_is_list_flags, bwd_qualname)
-
-    else:
-        bwd_return_schema = "Tensor[]"
-        grad_is_list = None
-
-        def _pack_bwd(grads: Any) -> Any:
-            return _pack_bwd_result(grads, num_grad_inputs, bwd_qualname)
+    def _pack_bwd(grads: Any) -> List[torch.Tensor]:
+        return _pack_bwd_result(grads, grad_is_list_flags, bwd_qualname)
 
     bwd_op = _register_op(
         name=f"{op_name}_backward",
@@ -1803,16 +1896,16 @@ def _register_custom_op_with_autograd_impl(
         impl=bwd_impl,
         fake_impl=bwd_fake_impl,
         pack_result=_pack_bwd,
-        return_schema=bwd_return_schema,
     )
 
     autograd_common = {
         "fwd_plan": fwd_op.plan,
         "bwd_plan": bwd_op.plan,
         "grad_targets": fwd_op.plan.resolve_grad_targets(input_tensors_for_grad),
-        "grad_is_list": grad_is_list,
+        "grad_is_list": grad_is_list_flags,
         "setup_context_user": setup_context,
         "fwd_fake_impl": fwd_fake_impl,
+        "bwd_fake_impl": bwd_fake_impl,
     }
     _register_autograd_for_op(fwd_op=fwd_op.base_def, bwd_op=bwd_op.base_op, **autograd_common)
     _register_autograd_for_op(
