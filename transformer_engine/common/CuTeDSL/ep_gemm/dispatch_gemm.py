@@ -142,6 +142,7 @@ def build_kernel(cfg: DispatchGemmConfig):
             return _backward_kernel_class(True)(
                 discrete_col_sfd=True,
                 act_func=backward_activation,
+                launch_pdl_dependents_at_entry=True,
                 **deterministic,
                 **common,
             )
@@ -166,7 +167,6 @@ def build_kernel(cfg: DispatchGemmConfig):
                 act_func=cfg.activation,
                 enable_bias=False,
                 generate_c=True,
-                generate_sfd_col=False,
                 device_layout=cfg.device_layout,
                 **_tail_trigger(),
                 **{**common, "vectorized_f32": True},
@@ -339,6 +339,11 @@ def _optional_rows_view(t, rows, cols):
 def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
     """MXFP8 FC2 data gradient with the columnwise forward weight [experts, k, n] read N-major,
     SwiGLU backward in the epilogue, and the forward activation recomputed columnwise."""
+    if cfg.h and is_sm107():
+        raise NotImplementedError(
+            "The SM 10.7 MXFP8 dGLU kernel (cuDNN FE moe_blockscaled_grouped_gemm_dglu_rubin) has"
+            " no h output, the recomputed columnwise forward activation."
+        )
     kernel, (rows, k, n, experts, num_clusters), tail = _prologue(cfg)
     n_slots = dprob_n_slots(n) if cfg.deterministic else 1
 
@@ -360,9 +365,27 @@ def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
             h_tensor=_optional_rows_view(h, rows, n), sfh_col_tensor=sfh_col,
         )  # fmt: skip
 
+    @cute.jit
+    def launch_rubin(
+        a, b, sfb, sfa, c, d, d_col, sfd_row, sfd_col, h, sfh_col, dprob, expert_row_ends, alpha,
+        prob, norm_const, workspace, stream,
+    ):  # fmt: skip  # pylint: disable=unused-argument
+        # The SM 10.7 kernel takes the SwiGLU linear offset ahead of dbias and has no h output.
+        weight = weight_view(b, n, k, experts, n_major=True)
+        dprob_out = (
+            slots_view(dprob, rows, n_slots) if cfg.deterministic else prob_view(dprob, rows)
+        )
+        kernel(
+            rows_view(a, rows, k), weight, sfb, cutlass.Int32(0), cutlass.Int32(0),
+            cutlass.Int64(0), OperandMajorMode.K, workspace.iterator, rows_view(c, rows, 2 * n),
+            rows_view(d, rows, 2 * n), _optional_rows_view(d_col, rows, 2 * n), sfa, sfd_row,
+            sfd_col, None, norm_const, expert_row_ends, alpha, alpha, prob_view(prob, rows),
+            dprob_out, cutlass.Float32(0.0), None, num_clusters, stream,
+        )  # fmt: skip
+
     row_ends, alpha, prob, workspace = tail
     return compile_launch(
-        launch,
+        launch_rubin if is_sm107() else launch,
         fp8_fake((rows, k), (1, 0)),
         fp8_fake((experts, k, n), (2, 1, 0)),
         scale_fake(experts * n, k),

@@ -82,20 +82,29 @@ def build_kernel(cfg: CombineGemmConfig):
             caller_reset=True,
             clusters_beside_consumer=cfg.num_clusters,
         )
+    if cfg.mxfp8 and is_sm107():
+        if notify is not None or cfg.dependents_at_entry:
+            raise NotImplementedError(
+                "The SM 10.7 MXFP8 grouped GEMM (cuDNN FE moe_blockscaled_grouped_gemm_quant_rubin)"
+                " has no streaming_output_notify or launch_pdl_dependents_at_entry option, which"
+                " the overlapped MXFP8 combine needs."
+            )
+        module = import_gemm_modules("moe_blockscaled_grouped_gemm_quant_rubin")[0]
+        return module.BlockScaledMoEGroupedGemmQuantKernel(
+            generate_sfd=False,
+            discrete_col_sfd=False,
+            generate_c=False,
+            enable_bias=False,
+            **blockscaled_kwargs(cfg.num_experts),
+        )
     if cfg.mxfp8:
-        rubin = is_sm107()
-        module = import_gemm_modules(
-            "moe_blockscaled_grouped_gemm_quant_rubin"
-            if rubin
-            else "moe_blockscaled_grouped_gemm_quant_sm100"
-        )[0]
+        module = import_gemm_modules("moe_blockscaled_grouped_gemm_quant_sm100")[0]
         return module.BlockScaledMoEGroupedGemmQuantKernel(
             generate_sfd=False,
             discrete_col_sfd=False,
             enable_bias=False,
             streaming_output_notify=notify,
             launch_pdl_dependents_at_entry=cfg.dependents_at_entry,
-            **({"generate_c": False} if rubin else {}),
             **blockscaled_kwargs(cfg.num_experts),
         )
     kernel_class, _ = import_bf16_kernel("combine")
