@@ -4314,11 +4314,21 @@ class GroupedMLP_CuTeGEMMUnaryBf16(_GroupedMLPBf16Base):
     def activation_kernels_supported(cls) -> bool:
         if get_device_compute_capability() not in ((10, 0), (10, 3)):
             return False
+        # Ask cuDNN Frontend which CuTe DSL is loaded: package metadata can name a stale public
+        # wheel while an internal DSL distribution provides the ``cutlass`` actually imported.
         try:
-            if PkgVersion(get_pkg_version("nvidia-cutlass-dsl")) < PkgVersion("4.8.0"):
+            from cudnn.frost.buffers import cutedsl_requirement_error
+        except ImportError:
+            cutedsl_requirement_error = None
+        if cutedsl_requirement_error is not None:
+            if cutedsl_requirement_error("BF16 grouped sReLU", floor=(4, 8, 0)) is not None:
                 return False
-        except PackageNotFoundError:
-            return False
+        else:
+            try:
+                if PkgVersion(get_pkg_version("nvidia-cutlass-dsl")) < PkgVersion("4.8.0"):
+                    return False
+            except PackageNotFoundError:
+                return False
         # These appended options identify the BF16-capable sReLU facades. They use
         # kernel-facing layouts rather than the canonical-layout marker on GLU.
         try:
