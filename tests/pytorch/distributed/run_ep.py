@@ -2298,6 +2298,8 @@ class TestMoeEpSequential(_EpTestCase):
                 config = self._overlap_config(recipe)
                 buffer = self._make_buffer_from_config(config)
                 ops = self._moe_ops(config, buffer, accumulate_into_main_grad=True)
+                for p in (ops[1].weight, ops[3].weight):
+                    p.main_grad = torch.zeros(p.size(), dtype=torch.float32, device=self.cfg.device)
                 results = []
                 for fused in (False, True):
                     # Each run publishes its own counts: a stale value would show.
