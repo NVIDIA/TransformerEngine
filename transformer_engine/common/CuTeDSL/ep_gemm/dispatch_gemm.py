@@ -136,16 +136,6 @@ def build_kernel(cfg: DispatchGemmConfig):
             "compact_sfa_sf_warp": True,
             "use_pdl": True,
         }
-        if cfg.backward and rubin:
-            # 128-deep K tiles of one scale atom each: the TMA warp queues the compact scales ahead.
-            # TODO(phuonguyen): fp8_k_tile / compact_sfa_queue are computed internally by cuDNN FE.
-            return _backward_kernel_class(True)(
-                discrete_col_sfd=True,
-                act_func=backward_activation,
-                launch_pdl_dependents_at_entry=True,
-                **deterministic,
-                **common,
-            )
         if cfg.backward:
             return _backward_kernel_class(True)(
                 discrete_col_sfd=True,
@@ -230,6 +220,11 @@ def _prologue(cfg: DispatchGemmConfig):
     return kernel, dims, tail
 
 
+def _dprob_view(cfg: DispatchGemmConfig, dprob, rows, n_slots):
+    """The routing-weight gradient output: ``n_slots`` per row when deterministic, else one."""
+    return slots_view(dprob, rows, n_slots) if cfg.deterministic else prob_view(dprob, rows)
+
+
 def _compile_forward(cfg: DispatchGemmConfig):
     """FC1: SwiGLU GEMM with the weight [experts, n, k], writing ``c`` and ``d``."""
     kernel, (rows, k, n, experts, num_clusters), tail = _prologue(cfg)
@@ -264,9 +259,7 @@ def _compile_backward(cfg: DispatchGemmConfig):
     @cute.jit
     def launch(a, b, c, d, dprob, expert_row_ends, alpha, prob, workspace, stream):
         weight = weight_view(b, n, k, experts, n_major=True)
-        dprob_out = (
-            slots_view(dprob, rows, n_slots) if cfg.deterministic else prob_view(dprob, rows)
-        )
+        dprob_out = _dprob_view(cfg, dprob, rows, n_slots)
         kernel(
             rows_view(a, rows, k), weight, cutlass.Int32(0), cutlass.Int32(0), cutlass.Int64(0),
             OperandMajorMode.K, workspace.iterator, rows_view(c, rows, 2 * n),
@@ -353,9 +346,7 @@ def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
         prob, norm_const, workspace, stream,
     ):  # fmt: skip
         weight = weight_view(b, n, k, experts, n_major=True)
-        dprob_out = (
-            slots_view(dprob, rows, n_slots) if cfg.deterministic else prob_view(dprob, rows)
-        )
+        dprob_out = _dprob_view(cfg, dprob, rows, n_slots)
         kernel(
             rows_view(a, rows, k), weight, sfb, cutlass.Int32(0), cutlass.Int32(0),
             cutlass.Int64(0), OperandMajorMode.K, workspace.iterator, rows_view(c, rows, 2 * n),
@@ -372,9 +363,7 @@ def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
     ):  # fmt: skip  # pylint: disable=unused-argument
         # The SM 10.7 kernel takes the SwiGLU linear offset ahead of dbias and has no h output.
         weight = weight_view(b, n, k, experts, n_major=True)
-        dprob_out = (
-            slots_view(dprob, rows, n_slots) if cfg.deterministic else prob_view(dprob, rows)
-        )
+        dprob_out = _dprob_view(cfg, dprob, rows, n_slots)
         kernel(
             rows_view(a, rows, k), weight, sfb, cutlass.Int32(0), cutlass.Int32(0),
             cutlass.Int64(0), OperandMajorMode.K, workspace.iterator, rows_view(c, rows, 2 * n),
