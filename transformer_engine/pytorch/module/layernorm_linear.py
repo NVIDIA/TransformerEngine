@@ -532,7 +532,10 @@ def _layernorm_linear_forward_impl(
             skip_update_flag=args.skip_fp8_weight_update,
             fsdp_group=fsdp_group,
             workspace_dtype=activation_dtype,
-            cache=args.cache_weight,
+            # A distributed weight is gathered into new buffers for each forward, so caching a
+            # quantized one would only keep the gathered weight alive.
+            cache=args.cache_weight
+            and not (is_dist_weight and isinstance(weight, QuantizedTensor)),
         )
 
         weightmat.update_usage(rowwise_usage=True)
@@ -2373,7 +2376,8 @@ class LayerNormLinear(TransformerEngineBaseModule):
                              * during FP8 training, it allows caching of the FP8 versions of
                                the weights; for weights that are already quantized (e.g. from
                                ``quantized_model_init``) with MXFP8 or NVFP4 scales, it allows
-                               caching of the GEMM-swizzled scales
+                               caching of the GEMM-swizzled scales. After such weights are
+                               updated in place, the next call must pass ``True``.
                              * it also allows skipping gradient accumulation during the
                                first microbatch (since it is the first gradient being
                                produced)
@@ -2464,6 +2468,12 @@ class LayerNormLinear(TransformerEngineBaseModule):
                         set_quantizer_amax_reduction_group(quantizer, None)
 
             cache_name = None if (is_first_microbatch is None or self.is_fsdp2) else "weight"
+            if use_compiled_op and isinstance(weight_tensor, QuantizedTensor):
+                # The custom op's fake implementation uses a primary quantized weight as
+                # ``weightmat`` directly, and a custom op may not return a tensor that aliases
+                # an input. The GEMM-swizzled-scales view shares the weight's data, so it can't
+                # be returned as a new workspace; compiled calls keep swizzling in the GEMMs.
+                cache_name = None
             weight_workspace = None
             if cache_name is not None and not (use_compiled_op and is_first_microbatch):
                 weight_workspace = self._fp8_workspaces.get(cache_name)

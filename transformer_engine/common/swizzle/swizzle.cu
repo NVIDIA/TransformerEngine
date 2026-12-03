@@ -469,9 +469,7 @@ __device__ __forceinline__ void dispatch_swizzle_row_scaling_kernel_impl(
 template <typename LType, int SF_TILE_DIM_M, int SF_TILE_DIM_K>
 __global__ void __launch_bounds__(TB_DIM* TB_DIM)
     swizzle_row_scaling_kernel(const void* input, void* output, const int M, const int K,
-                               const int original_M, const int original_K,
-                               const float* noop = nullptr) {
-  if (swizzle_is_noop(noop)) return;
+                               const int original_M, const int original_K) {
   const bool padding_m = (blockIdx.y == gridDim.y - 1) && (original_M < M);
   const bool padding_k = (blockIdx.x == gridDim.x - 1) && (original_K < K);
   dispatch_swizzle_row_scaling_kernel_impl<LType, SF_TILE_DIM_M, SF_TILE_DIM_K>(
@@ -649,7 +647,7 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
                                                      const int original_K,
                                                      const size_t input_stride_bytes,
                                                      const size_t output_stride_bytes,
-                                                     const float* noop = nullptr) {
+                                                     const float* noop) {
   if (swizzle_is_noop(noop)) return;
   const int tensor_id = blockIdx.z;
   // Input and output strides may differ: input is in the kernel-produced "compact"
@@ -673,7 +671,7 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
                                                      const int original_K,
                                                      const size_t input_stride_bytes,
                                                      const size_t output_stride_bytes,
-                                                     const float* noop = nullptr) {
+                                                     const float* noop) {
   if (swizzle_is_noop(noop)) return;
   const int tensor_id = blockIdx.z;
   // See the rowwise kernel for stride semantics. For columnwise the per-tensor
@@ -988,9 +986,8 @@ template <bool kUnpaddedOuterDim>
 __global__ void __launch_bounds__(kRowwiseThreadsPerBlock)
     swizzle_rowwise_full_width_kernel(const uint8_t* __restrict__ input,
                                       uint8_t* __restrict__ output, int padded_k,
-                                      uint32_t words_per_row_magic, int original_m, int original_k,
-                                      const float* noop = nullptr) {
-  if (swizzle_is_noop(noop)) return;
+                                      uint32_t words_per_row_magic, int original_m,
+                                      int original_k) {
   extern __shared__ uint32_t rowwise_smem[];
   swizzle_rowwise_tiles<kUnpaddedOuterDim>(input, output, padded_k, words_per_row_magic, original_m,
                                            original_k, blockIdx.x, 1, rowwise_smem);
@@ -999,9 +996,7 @@ __global__ void __launch_bounds__(kRowwiseThreadsPerBlock)
 template <bool kUnpaddedOuterDim>
 __global__ void __launch_bounds__(kColumnwiseThreadsPerBlock)
     swizzle_columnwise_chunk_kernel(const uint8_t* __restrict__ input, uint8_t* __restrict__ output,
-                                    int padded_m, int padded_k, int original_m, int original_k,
-                                    const float* noop = nullptr) {
-  if (swizzle_is_noop(noop)) return;
+                                    int padded_m, int padded_k, int original_m, int original_k) {
   __shared__ int4 columnwise_smem[kColumnwiseSmallChunkRows * kVectorsPerMSpan];
   swizzle_columnwise_chunk<kColumnwiseSmallChunkRows, kUnpaddedOuterDim>(
       input, output, padded_m, padded_k, original_m, original_k, blockIdx.x,
@@ -1172,43 +1167,40 @@ inline void launch_multi_tensor_columnwise_chunk_swizzle(const SwizzleTensorDesc
 
 // Each block stages the full padded K dimension for one 128-row tile.
 inline void launch_rowwise_full_width_swizzle(const SwizzleTensorDescriptor& tensor,
-                                              cudaStream_t stream, const float* noop = nullptr) {
+                                              cudaStream_t stream) {
   const int grid = tensor.padded_m / kSwizzleTileDimM;
   const int smem = kSwizzleTileDimM * ((tensor.padded_k / kScalesPerWord) | 1) * kBytesPerWord;
   if (tensor.input_has_unpadded_outer_dim) {
     swizzle_rowwise_full_width_kernel<true><<<grid, kRowwiseThreadsPerBlock, smem, stream>>>(
         tensor.input, tensor.output, tensor.padded_k,
-        division_magic(tensor.padded_k / kScalesPerWord), tensor.original_m, tensor.original_k,
-        noop);
+        division_magic(tensor.padded_k / kScalesPerWord), tensor.original_m, tensor.original_k);
   } else {
     swizzle_rowwise_full_width_kernel<false><<<grid, kRowwiseThreadsPerBlock, smem, stream>>>(
         tensor.input, tensor.output, tensor.padded_k,
-        division_magic(tensor.padded_k / kScalesPerWord), tensor.original_m, tensor.original_k,
-        noop);
+        division_magic(tensor.padded_k / kScalesPerWord), tensor.original_m, tensor.original_k);
   }
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
 // Each block stages a 32-row K chunk for one 128-column M tile.
 inline void launch_columnwise_chunk_swizzle(const SwizzleTensorDescriptor& tensor,
-                                            cudaStream_t stream, const float* noop = nullptr) {
+                                            cudaStream_t stream) {
   dim3 grid(tensor.padded_m / kSwizzleTileDimM, DIVUP(tensor.padded_k, kColumnwiseSmallChunkRows));
   if (tensor.input_has_unpadded_outer_dim) {
     swizzle_columnwise_chunk_kernel<true><<<grid, kColumnwiseThreadsPerBlock, 0, stream>>>(
         tensor.input, tensor.output, tensor.padded_m, tensor.padded_k, tensor.original_m,
-        tensor.original_k, noop);
+        tensor.original_k);
   } else {
     swizzle_columnwise_chunk_kernel<false><<<grid, kColumnwiseThreadsPerBlock, 0, stream>>>(
         tensor.input, tensor.output, tensor.padded_m, tensor.padded_k, tensor.original_m,
-        tensor.original_k, noop);
+        tensor.original_k);
   }
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
 }  // namespace
 
-void swizzle_scaling_factors(const Tensor* input, Tensor* output, cudaStream_t stream,
-                             const float* noop = nullptr) {
+void swizzle_scaling_factors(const Tensor* input, Tensor* output, cudaStream_t stream) {
   // Check scaling mode
   const auto& scaling_mode = input->scaling_mode;
   NVTE_CHECK(is_mxfp_scaling(scaling_mode) || is_nvfp4_scaling(scaling_mode),
@@ -1387,12 +1379,12 @@ void swizzle_scaling_factors(const Tensor* input, Tensor* output, cudaStream_t s
                                               descriptor.padded_m / SF_TILE_DIM_M)) {
       if (m / SF_TILE_DIM_M > kRowwiseMaxBlocks) {
         if (input_has_unpadded_outer_dim) {
-          launch_multi_tensor_rowwise_full_width_swizzle<true>(&descriptor, 1, stream, noop);
+          launch_multi_tensor_rowwise_full_width_swizzle<true>(&descriptor, 1, stream);
         } else {
-          launch_multi_tensor_rowwise_full_width_swizzle<false>(&descriptor, 1, stream, noop);
+          launch_multi_tensor_rowwise_full_width_swizzle<false>(&descriptor, 1, stream);
         }
       } else {
-        launch_rowwise_full_width_swizzle(descriptor, stream, noop);
+        launch_rowwise_full_width_swizzle(descriptor, stream);
       }
     } else {
       int n_tiles_in_tb = TB_DIM * vec_load_size;
@@ -1406,7 +1398,7 @@ void swizzle_scaling_factors(const Tensor* input, Tensor* output, cudaStream_t s
                                    cudaFuncAttributeMaxDynamicSharedMemorySize, slm_size));
           swizzle_row_scaling_kernel<int4, SF_TILE_DIM_M, SF_TILE_DIM_K>
               <<<num_blocks, block_size, slm_size, stream>>>(
-                  input_scale_inv_ptr, output_scale_inv_ptr, m, k, original_M, original_K, noop);
+                  input_scale_inv_ptr, output_scale_inv_ptr, m, k, original_M, original_K);
           break;
         case 2:
           NVTE_CHECK_CUDA(
@@ -1414,7 +1406,7 @@ void swizzle_scaling_factors(const Tensor* input, Tensor* output, cudaStream_t s
                                    cudaFuncAttributeMaxDynamicSharedMemorySize, slm_size));
           swizzle_row_scaling_kernel<int2, SF_TILE_DIM_M, SF_TILE_DIM_K>
               <<<num_blocks, block_size, slm_size, stream>>>(
-                  input_scale_inv_ptr, output_scale_inv_ptr, m, k, original_M, original_K, noop);
+                  input_scale_inv_ptr, output_scale_inv_ptr, m, k, original_M, original_K);
           break;
         case 1:
           NVTE_CHECK_CUDA(
@@ -1422,7 +1414,7 @@ void swizzle_scaling_factors(const Tensor* input, Tensor* output, cudaStream_t s
                                    cudaFuncAttributeMaxDynamicSharedMemorySize, slm_size));
           swizzle_row_scaling_kernel<int, SF_TILE_DIM_M, SF_TILE_DIM_K>
               <<<num_blocks, block_size, slm_size, stream>>>(
-                  input_scale_inv_ptr, output_scale_inv_ptr, m, k, original_M, original_K, noop);
+                  input_scale_inv_ptr, output_scale_inv_ptr, m, k, original_M, original_K);
           break;
         default:
           NVTE_ERROR("Not valid vec_load_size.");
@@ -1449,12 +1441,12 @@ void swizzle_scaling_factors(const Tensor* input, Tensor* output, cudaStream_t s
         static_cast<int64_t>(m / SF_TILE_DIM_M) * DIVUP(k, kColumnwiseSmallChunkRows);
     if (grid_size > kColumnwiseMaxBlocksWith32RowChunks) {
       if (input_has_unpadded_outer_dim) {
-        launch_multi_tensor_columnwise_chunk_swizzle<true>(&descriptor, 1, stream, noop);
+        launch_multi_tensor_columnwise_chunk_swizzle<true>(&descriptor, 1, stream);
       } else {
-        launch_multi_tensor_columnwise_chunk_swizzle<false>(&descriptor, 1, stream, noop);
+        launch_multi_tensor_columnwise_chunk_swizzle<false>(&descriptor, 1, stream);
       }
     } else {
-      launch_columnwise_chunk_swizzle(descriptor, stream, noop);
+      launch_columnwise_chunk_swizzle(descriptor, stream);
     }
     NVTE_CHECK_CUDA(cudaGetLastError());
   }
@@ -2324,27 +2316,17 @@ void nvte_pack_mxfp8_columnwise_scales_for_batched_gemm(const NVTETensor input, 
 
 namespace {
 
-// Device pointer of an optional single-FP32 noop tensor, or nullptr if it is absent or empty.
+// Device pointer of an optional single-FP32 noop tensor, or nullptr if it is null or empty.
 const float* swizzle_noop_ptr(const NVTETensor noop) {
   const transformer_engine::Tensor* noop_tensor = transformer_engine::convertNVTETensor(noop);
   if (noop_tensor == nullptr || !noop_tensor->data.has_data()) {
     return nullptr;
   }
-  NVTE_CHECK(noop_tensor->data.dtype == transformer_engine::DType::kFloat32 &&
-                 noop_tensor->data.numel() == 1,
-             "Expected noop tensor to be a single FP32 value.");
+  transformer_engine::CheckNoopTensor(*noop_tensor, "swizzle");
   return reinterpret_cast<const float*>(noop_tensor->data.dptr);
 }
 
 }  // namespace
-
-void nvte_swizzle_scaling_factors_noop(const NVTETensor input, NVTETensor output,
-                                       const NVTETensor noop, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_swizzle_scaling_factors_noop);
-  using namespace transformer_engine;
-  swizzle_scaling_factors(convertNVTETensorCheck(input), convertNVTETensorCheck(output), stream,
-                          swizzle_noop_ptr(noop));
-}
 
 void nvte_multi_tensor_swizzle_scaling_factors(const NVTETensor* inputs, NVTETensor* outputs,
                                                const size_t num_tensors, cudaStream_t stream) {
@@ -2423,7 +2405,7 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
                                                   const int64_t* m_array, const int64_t* k_array,
                                                   int num_tensors, bool rowwise,
                                                   size_t scale_elem_size, size_t common_m,
-                                                  size_t common_k, const float* noop = nullptr) {
+                                                  size_t common_k, const float* noop) {
   if (swizzle_is_noop(noop)) return;
   extern __shared__ int s_metadata[];
   int* s_total_blocks = &s_metadata[0];
