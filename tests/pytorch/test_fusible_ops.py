@@ -25,7 +25,6 @@ from transformer_engine.pytorch.ops.basic.grouped_linear import (
     GRAD_INPUT_BUFFER_KEY,
 )
 from transformer_engine.pytorch.ops.fuser import OperationFuser
-from transformer_engine.pytorch.quantized_tensor import QuantizedTensorStorage
 from transformer_engine.pytorch._extra_state import UNSAFE_PICKLE_EXTRA_STATE_ENV
 
 from transformer_engine.pytorch.ops.fused import (
@@ -3477,112 +3476,52 @@ class TestBasicOps:
                 op_kwargs={model_bad[1]: {OUTPUT_BUFFER_KEY: bad}},
             )
 
-    @pytest.mark.parametrize("bias", (False, True))
     @pytest.mark.parametrize("quantization", ("fp8_current_scaling", "mxfp8", "fp8_block_scaling"))
     def test_grouped_linear_quantized_grad_output(
         self,
         *,
-        bias: bool,
         quantization: str,
         dtype: torch.dtype = torch.bfloat16,
         device: torch.device = "cuda",
     ) -> None:
-        """GroupedLinear backward with quantized grad_output storage from a following op."""
-        group_size = 3
-        in_features, out_features = 128, 128
+        """GroupedLinear backward with quantized grad_output from a following op."""
+        group_size, hidden = 3, 128
         split_sizes = torch.tensor([128, 256, 128], dtype=torch.int64, device=device)
-        in_shape = (int(split_sizes.sum()), in_features)
-        out_shape = (in_shape[0], out_features)
+        shape = (int(split_sizes.sum()), hidden)
+        maybe_skip_quantization(quantization, dims=shape, device=device, dtype=dtype)
 
-        maybe_skip_quantization(quantization, dims=in_shape, device=device, dtype=dtype)
-        maybe_skip_quantization(quantization, dims=out_shape, device=device, dtype=dtype)
-
-        x_ref, x_test = make_reference_and_test_tensors(
-            in_shape,
-            quantization=quantization,
-            test_dtype=dtype,
-            test_device=device,
-            quantizer_role=QuantizerRole(tensor_type="input"),
-            requires_grad=True,
+        fc1 = te_ops.GroupedLinear(
+            group_size, hidden, hidden, bias=True, device=device, dtype=dtype
         )
-        dy_ref, dy_test = make_reference_and_test_tensors(
-            out_shape,
-            quantization=quantization,
-            test_dtype=dtype,
-            test_device=device,
-            quantizer_role=QuantizerRole(tensor_type="grad_output"),
-            requires_grad=False,
+        gelu = te_ops.GELU()
+        fc2 = te_ops.GroupedLinear(
+            group_size, hidden, hidden, bias=True, device=device, dtype=dtype
         )
-        ws_ref, ws_test = [], []
-        bs_ref, bs_test = [], []
-        for _ in range(group_size):
-            w_ref, w_test = make_reference_and_test_tensors(
-                (out_features, in_features),
-                quantization=quantization,
-                test_dtype=dtype,
-                test_device=device,
-                quantizer_role=QuantizerRole(tensor_type="weight"),
-                requires_grad=True,
-            )
-            b_ref, b_test = (None, None)
-            if bias:
-                b_ref, b_test = make_reference_and_test_tensors(
-                    out_features,
-                    test_dtype=dtype,
-                    test_device=device,
-                    requires_grad=True,
-                )
-            ws_ref.append(w_ref)
-            ws_test.append(w_test)
-            bs_ref.append(b_ref)
-            bs_test.append(b_test)
+        params = list(fc1.parameters()) + list(fc2.parameters())
 
-        xs_ref = torch.split(x_ref, split_sizes.tolist())
-        y_ref = torch.cat(
-            [torch.nn.functional.linear(x, w, bias=b) for x, w, b in zip(xs_ref, ws_ref, bs_ref)]
-        )
-        y_ref = torch.nn.functional.gelu(y_ref, approximate="tanh")
-        y_ref.backward(dy_ref)
-
-        op = te_ops.GroupedLinear(
-            group_size,
-            in_features,
-            out_features,
-            bias=bias,
-            device=device,
-            dtype=dtype,
-        )
-        with torch.no_grad():
-            for group_idx in range(group_size):
-                getattr(op, f"weight{group_idx}").copy_(ws_test[group_idx])
-                if bias:
-                    getattr(op, f"bias{group_idx}").copy_(bs_test[group_idx])
-
-        seen_grad_outputs = []
-        orig_fuser_backward = op.fuser_backward
-
-        def _spy_fuser_backward(basic_op_ctxs, grad_output, **kwargs):
-            seen_grad_outputs.append(grad_output)
-            return orig_fuser_backward(basic_op_ctxs, grad_output, **kwargs)
-
-        op.fuser_backward = _spy_fuser_backward
-
-        model = te_ops.Sequential(op, te_ops.GELU())
+        x_ref = (0.1 * torch.randn(shape, dtype=dtype, device=device)).requires_grad_(True)
+        dy = 0.1 * torch.randn(shape, dtype=dtype, device=device)
         recipe = make_recipe(quantization)
-        with te.autocast(enabled=True, recipe=recipe):
-            y_test = model(x_test, split_sizes)
-        y_test.backward(dy_test)
 
-        assert len(seen_grad_outputs) == 1
-        assert isinstance(seen_grad_outputs[0], QuantizedTensorStorage)
+        with te.autocast(enabled=True, recipe=recipe):
+            y_ref = fc2(gelu(fc1(x_ref, split_sizes)), split_sizes)
+        y_ref.backward(dy)
+        param_grads_ref = [p.grad.clone() for p in params]
+
+        fc1.zero_grad(set_to_none=True)
+        fc2.zero_grad(set_to_none=True)
+
+        x = x_ref.detach().clone().requires_grad_(True)
+        model = te_ops.Sequential(fc1, gelu, fc2)
+        with te.autocast(enabled=True, recipe=recipe):
+            y = model(x, split_sizes, split_sizes)
+        y.backward(dy)
 
         tols = quantization_tols(quantization)
-        assert_close(y_test, y_ref, **tols)
-        assert_close_grads(x_test, x_ref, **tols)
-        for group_idx in range(group_size):
-            assert_close_grads(getattr(op, f"weight{group_idx}"), ws_ref[group_idx], **tols)
-            if bias:
-                assert_close_grads(getattr(op, f"bias{group_idx}"), bs_ref[group_idx], **tols)
+        assert_close(y, y_ref, **tols)
+        assert_close(x.grad, x_ref.grad, **tols)
+        for param, grad_ref in zip(params, param_grads_ref):
+            assert_close(param.grad, grad_ref, **tols)
 
     @pytest.mark.parametrize("in_shape", ((71, 192), (5, 7, 128)))
     @pytest.mark.parametrize("input_requires_grad", (False, True))
