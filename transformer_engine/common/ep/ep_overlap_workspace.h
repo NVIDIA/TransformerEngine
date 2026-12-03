@@ -27,6 +27,7 @@ struct WorkspaceReset {
     int32_t* words;
     int count;
     int32_t value;
+    bool iota;  // word i is set to i instead of value
   };
   Fill fills[kMaxFills];
   int num_fills = 0;
@@ -43,6 +44,8 @@ struct WorkspaceReset {
 
   // Fill count words from words with value (a kFill* pattern); a zero count adds nothing.
   void fill(void* words, int count, int32_t value);
+  // Fill count words with 0, 1, ... count - 1: the flags of chunks that are all ready.
+  void fill_iota(void* words, int count);
 };
 
 // One launch performing every fill and the layout writes of reset.

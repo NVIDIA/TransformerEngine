@@ -122,6 +122,10 @@ std::optional<tvm::ffi::Function> get_cached_kernel(const Config &config) {
 template <typename Config, typename... Prefix>
 std::optional<tvm::ffi::Any> call_entry(const char *name, const Config &config,
                                         const Prefix &...prefix) {
+  // Without TVM-FFI the bridge's lookup function pointer is null.
+  if (!tvm_ffi_bridge::TVMFFICentral::getInstance().get_tvm_ffi_available()) {
+    return std::nullopt;
+  }
   auto fn = tvm::ffi::Function::GetGlobal(name);
   if (!fn.has_value()) {
     return std::nullopt;

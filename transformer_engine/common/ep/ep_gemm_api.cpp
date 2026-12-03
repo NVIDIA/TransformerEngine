@@ -58,12 +58,6 @@ size_t align_up(size_t value) {
   return (value + kWorkspaceAlign - 1) / kWorkspaceAlign * kWorkspaceAlign;
 }
 
-// Columns of one combine flag over the whole row: the row rounded up to whole NCCL EP push tiles
-// (1024 bfloat16 elements, or the row when shorter). NCCL EP takes a chunk past the row as one.
-size_t whole_row_chunk(size_t n) {
-  return transformer_engine::DIVUP_TO_MULTIPLE(n, std::min<size_t>(n, 1024));
-}
-
 // Hidden columns per combine flag. configured overrides the default of one NCCL EP push tile
 // (1024 bfloat16 elements, or the row when shorter); the last chunk of a row the width does not
 // divide is the shorter remainder.
@@ -181,7 +175,7 @@ ep::EpCombineGemmConfig combine_fwd_config(const EpGemmContext& ctx, size_t rows
 }
 
 // Per-call scratch for the GEMM's readiness flags and state, sliced from the caller's workspace.
-// ScratchLayout is the byte layout; nvte_ep_overlap_prepare uses it to size the workspace
+// ScratchLayout is the byte layout; nvte_ep_overlap_workspace_size uses it to size the workspace
 // without a buffer, and claim_scratch uses it to resolve the pointers in GemmScratch.
 struct ScratchLayout {
   size_t alpha;    // [num_experts] float32 per-expert output scale, set to 1 (reused as norm_const)
@@ -189,18 +183,21 @@ struct ScratchLayout {
   size_t offsets;  // [num_experts + 1] int64 element offsets of the MXFP8 requant grouped tensor
   size_t wgrad;    // backward weight-gradient accumulation workspace, empty when no weight gradient
   size_t dprob_slots;  // [rows, slots per row] float32 of a deterministic routing-weight gradient
+  size_t flags;        // int32 chunk flags of a combine the GEMM does not publish, all ready
   size_t total;        // end offset: the bytes the caller must provide
 };
 
 ScratchLayout scratch_layout(size_t gemm_bytes, size_t num_experts, size_t rows, bool unit_probs,
-                             size_t wgrad_bytes, size_t dprob_slots_bytes = 0) {
+                             size_t wgrad_bytes, size_t dprob_slots_bytes = 0,
+                             size_t flag_words = 0) {
   ScratchLayout l;
   l.alpha = align_up(gemm_bytes);
   l.ones = l.alpha + align_up(sizeof(float) * num_experts);
   l.offsets = l.ones + (unit_probs ? align_up(sizeof(float) * rows) : 0);
   l.wgrad = l.offsets + align_up(sizeof(int64_t) * (num_experts + 1));
   l.dprob_slots = l.wgrad + align_up(wgrad_bytes);
-  l.total = l.dprob_slots + align_up(dprob_slots_bytes);
+  l.flags = l.dprob_slots + align_up(dprob_slots_bytes);
+  l.total = l.flags + align_up(sizeof(int32_t) * flag_words);
   return l;
 }
 
@@ -215,6 +212,7 @@ struct GemmScratch {
   float* dprob_slots = nullptr;  // [rows * slots per row] deterministic routing-weight gradient
   int64_t* offsets = nullptr;    // [num_experts + 1] requant grouped-tensor element offsets
   int32_t* signal = nullptr;     // [signal_capacity] readiness flags
+  int32_t* flags = nullptr;      // [flag words] chunk flags the GEMM does not publish
   int signal_capacity = 0;
   int num_experts = 0;
   ep::WorkspaceReset reset;
@@ -222,17 +220,20 @@ struct GemmScratch {
 
 GemmScratch claim_scratch(uint8_t* base, size_t workspace_bytes, size_t gemm_bytes,
                           size_t num_experts, size_t rows, bool unit_probs, size_t wgrad_bytes,
-                          size_t dprob_slots_bytes = 0) {
-  const ScratchLayout l =
-      scratch_layout(gemm_bytes, num_experts, rows, unit_probs, wgrad_bytes, dprob_slots_bytes);
+                          size_t dprob_slots_bytes = 0, size_t flag_words = 0) {
+  const ScratchLayout l = scratch_layout(gemm_bytes, num_experts, rows, unit_probs, wgrad_bytes,
+                                         dprob_slots_bytes, flag_words);
   NVTE_CHECK(l.total <= workspace_bytes, "the EP overlap workspace needs ", l.total, " bytes, got ",
-             workspace_bytes, "; size it with nvte_ep_overlap_prepare");
+             workspace_bytes, "; size it with nvte_ep_overlap_workspace_size");
   GemmScratch scratch{base};
   if (wgrad_bytes > 0) {
     scratch.wgrad = base + l.wgrad;
   }
   if (dprob_slots_bytes > 0) {
     scratch.dprob_slots = reinterpret_cast<float*>(base + l.dprob_slots);
+  }
+  if (flag_words > 0) {
+    scratch.flags = reinterpret_cast<int32_t*>(base + l.flags);
   }
   scratch.alpha = reinterpret_cast<float*>(base + l.alpha);
   scratch.offsets = reinterpret_cast<int64_t*>(base + l.offsets);
@@ -275,6 +276,15 @@ void set_chunk_words(GemmScratch& scratch, const ep::WorkspaceLayout& layout, si
   scratch.signal_capacity = static_cast<int>(chunks);
   scratch.reset.fill(scratch.base, zeroed_bytes / 4, ep::kFillZero);
   scratch.reset.fill(scratch.signal, scratch.signal_capacity, ep::kFillMinusOne);
+}
+
+// Words of a GEMM that publishes nothing: its first gemm_bytes (zero at entry), and the chunk flags
+// of the combine behind it, all ready.
+void set_published_chunk_words(GemmScratch& scratch, size_t gemm_bytes, size_t chunks) {
+  scratch.signal = scratch.flags;
+  scratch.signal_capacity = static_cast<int>(chunks);
+  scratch.reset.fill(scratch.base, gemm_bytes / 4, ep::kFillZero);
+  scratch.reset.fill_iota(scratch.flags, scratch.signal_capacity);
 }
 
 // The caller's expert layout the GEMMs read, checked by check_ep_expert_token_offsets.
@@ -521,10 +531,10 @@ extern "C" {
 
 // Returns the max scratch over every op of the group, not per op: the scratch is small, so one
 // size that fits any call lets a caller size one workspace instead of querying each op.
-size_t nvte_ep_overlap_prepare(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
-                               size_t recv_capacity, int with_weight_grad, int mxfp8,
-                               const NVTEEpLayerConfig* layer_cfg) {
-  NVTE_API_CALL(nvte_ep_overlap_prepare);
+size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
+                                      size_t recv_capacity, int with_weight_grad, int mxfp8,
+                                      const NVTEEpLayerConfig* layer_cfg) {
+  NVTE_API_CALL(nvte_ep_overlap_workspace_size);
   using namespace transformer_engine;
   const size_t ne = num_local_experts;
   const size_t rows = recv_capacity;
@@ -534,9 +544,9 @@ size_t nvte_ep_overlap_prepare(size_t hidden_dim, size_t ffn_dim, size_t num_loc
   // Largest scratch of a call whose GEMM uses `config`; unit_probs sizes the per-row ones buffer
   // and wgrad the weight-gradient workspace.
   const auto consider = [&](const auto& config, bool unit_probs, size_t wgrad,
-                            size_t dprob_slots_bytes = 0) {
+                            size_t dprob_slots_bytes = 0, size_t flag_words = 0) {
     need = std::max(need, scratch_layout(gemm_workspace_bytes(config), ne, rows, unit_probs, wgrad,
-                                         dprob_slots_bytes)
+                                         dprob_slots_bytes, flag_words)
                               .total);
   };
 
@@ -568,13 +578,12 @@ size_t nvte_ep_overlap_prepare(size_t hidden_dim, size_t ffn_dim, size_t num_loc
   {
     const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::combine_bwd_num_sms);
     const bool plain = wg && ctx.num_clusters > 0;
-    const size_t n_chunk =
-        plain ? 0 : combine_chunk(hidden_dim, ctx.group.overlap_config.combine_chunk_hidden);
+    const size_t chunk = combine_chunk(hidden_dim, ctx.group.overlap_config.combine_chunk_hidden);
     const size_t wgrad = wg ? wgrad_workspace_bytes(ctx, rows, 2 * ffn_dim, hidden_dim, ne, mx) : 0;
     consider(ep::EpCombineGemmConfig{rows, 2 * ffn_dim, hidden_dim, ne,
-                                     wg ? ctx.all_clusters : ctx.num_clusters, n_chunk, !plain,
-                                     true, mx, ctx.alignment()},
-             true, wgrad);
+                                     wg ? ctx.all_clusters : ctx.num_clusters, plain ? 0 : chunk,
+                                     !plain, true, mx, ctx.alignment()},
+             true, wgrad, 0, plain ? DIVUP(hidden_dim, chunk) : 0);
   }
   return need;
 }
@@ -1041,9 +1050,11 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   // waits for the GEMM to complete: the GEMM publishes nothing and runs in the stock tile order,
   // and the one flag of the whole row is reset to 0, published.
   const bool plain = wgrad && ctx.num_clusters > 0;
-  const size_t n_chunk =
-      plain ? 0 : combine_chunk(hidden, ctx.group.overlap_config.combine_chunk_hidden);
-  const size_t chunk = plain ? whole_row_chunk(hidden) : n_chunk;
+  // The combine's chunk schedule is the group's on every rank, whether or not this rank computes a
+  // weight gradient; peers must agree on it.
+  const size_t chunk = combine_chunk(hidden, ctx.group.overlap_config.combine_chunk_hidden);
+  const size_t n_chunk = plain ? 0 : chunk;
+  const size_t num_chunks = DIVUP(hidden, chunk);
 
   // With the weight gradient the GEMM runs alone on every SM, and the weight gradient beside the
   // dispatch backward.
@@ -1052,10 +1063,14 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
       rows,    k,      hidden, num_experts,  wgrad ? ctx.all_clusters : ctx.num_clusters,
       n_chunk, !plain, true,   scaling_mode, ctx.alignment()};
   const tvm::ffi::Function gemm = get_gemm(config, &layout);
-  GemmScratch scratch = claim_scratch(ws_base, ws_bytes, layout.total_bytes, num_experts, rows,
-                                      true, wgrad ? wgrad->layout.total_bytes : 0);
-  set_chunk_words(scratch, layout, plain ? 0 : DIVUP(hidden, chunk),
-                  plain ? layout.total_bytes : layout.signal);
+  GemmScratch scratch =
+      claim_scratch(ws_base, ws_bytes, layout.total_bytes, num_experts, rows, true,
+                    wgrad ? wgrad->layout.total_bytes : 0, 0, plain ? num_chunks : 0);
+  if (plain) {
+    set_published_chunk_words(scratch, layout.total_bytes, num_chunks);
+  } else {
+    set_chunk_words(scratch, layout, num_chunks, layout.signal);
+  }
   if (wgrad) {
     scratch.reset.fill(scratch.wgrad + wgrad->layout.counter, 1, ep::kFillZero);
   }
@@ -1095,8 +1110,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   }
 
   NVTECommWindow no_window{};
-  TensorWrapper signal(scratch.base + layout.signal, std::vector<size_t>{DIVUP(hidden, chunk)},
-                       DType::kInt32);
+  TensorWrapper signal(scratch.signal, std::vector<size_t>{num_chunks}, DType::kInt32);
   const ep::EpSignal combine_signal{signal.data(), chunk};
   ctx.backend.dispatch_bwd(handle_mem, grad_recv_tokens, no_window, grad_recv_topk_weights,
                            no_window, grad_tokens, grad_topk_weights, &combine_signal,
@@ -1117,7 +1131,8 @@ namespace {
 
 extern "C" {
 
-size_t nvte_ep_overlap_prepare(size_t, size_t, size_t, size_t, int, int, const NVTEEpLayerConfig*) {
+size_t nvte_ep_overlap_workspace_size(size_t, size_t, size_t, size_t, int, int,
+                                      const NVTEEpLayerConfig*) {
   ep_gemm_not_built();
 }
 

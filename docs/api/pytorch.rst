@@ -151,8 +151,9 @@ NCCL-based dispatch and combine for experts sharded across ranks. See
 an ``EpBuffer``. A buffer holds the routing state of one call until its backward has run, so
 several calls in flight (for example pipeline microbatches) each need their own ``EpBuffer`` and
 op instance. The guide shows how to connect the per-expert counts and routing weights through the
-sequence's extra-tensor channels. With the overlap enabled (``NVTE_MOE_OVERLAP=1``) such a sequence
-fuses into one op. If its settings are unsupported, an error names the reason.
+sequence's extra-tensor channels. With the overlap enabled (``NVTE_MOE_OVERLAP=1``), a dispatch,
+grouped MLP and combine sequence runs as one fused op, and a setting the fused op does not support
+raises an error that names the reason.
 
 .. autoapiclass:: transformer_engine.pytorch.ops.MoeDispatch
 

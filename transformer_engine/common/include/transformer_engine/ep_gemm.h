@@ -39,7 +39,7 @@
  *      outputs.
  *
  *  SM budgets: NVTEEpGroupConfig *_num_sms fields (ep.h), set at nvte_ep_initialize, not layer_cfg.
- *  Workspace: caller-owned uint8 of the size nvte_ep_overlap_prepare returns. Each call resets it
+ *  Workspace: caller-owned uint8 of the size nvte_ep_overlap_workspace_size returns. Each call resets it
  *  before use, so one buffer can be reused across the group's calls.
  */
 
@@ -63,9 +63,13 @@ extern "C" {
  *  gemm_out. MXFP8 tokens: tokens, recv_tokens, weight and act_out are MXFP8 and act_out is
  *  silu(gate) * up, the routing weights left to nvte_ep_combine_gemm_fwd.
  *
+ *  Requirements: see the file overview.
+ *
  *  Schedule (dispatch leads, row tiles; dispatch_fwd_num_sms; time --->):
  *      dispatch   |--- deliver tiles ---|
  *      FC1+SwiGLU |--- head ------------|--- tail ---|
+ *  Head tiles run beside the EP call on the SMs it leaves; the tail runs the remaining tiles on all
+ *  SMs once the EP call has freed its own.
  *
  *  \param[in,out] handle_mem             uint8 routing-state buffer.
  *  \param[in]     topk_idx               [T, top_k] int32 or int64 routing indices.
@@ -96,7 +100,7 @@ extern "C" {
  *                                        expert_token_offsets instead (no drops), it is
  *                                        expert_token_offsets[-1], the padded total of the kept
  *                                        rows.
- *  \param[in,out] workspace              uint8 scratch of the size nvte_ep_overlap_prepare returns.
+ *  \param[in,out] workspace              uint8 scratch of the size nvte_ep_overlap_workspace_size returns.
  *  \param[in]     activation             Activation between the grouped GEMMs; only
  *                                        NVTE_Activation_Type::SWIGLU is supported.
  *  \param[in]     layer_cfg              Per-layer EP configuration.
@@ -119,9 +123,11 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
  *  activation, so recv_topk_weights is null here; MXFP8 leaves them off the activation and applies
  *  them to this FC2 output.
  *
+ *  Requirements: see the file overview.
+ *
  *  Schedule (FC2 leads, hidden chunks; combine_fwd_num_sms; time --->):
  *      FC2     |--- head ---------------|
- *      combine |--- push chunks ---------------|
+ *      combine |--- push chunks -----------|
  *
  *  \param[in,out] handle_mem             uint8 routing-state buffer.
  *  \param[in]     gemm_in                [recv_capacity, ffn_dim] act_out of
@@ -134,7 +140,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
  *  \param[in]     weight                 [num_local_experts, hidden_dim, ffn_dim] weights.
  *  \param[out]    expert_out             [recv_capacity, hidden_dim] GEMM output.
  *  \param[out]    result                 [T, hidden_dim] combined output.
- *  \param[in,out] workspace              uint8 scratch of the size nvte_ep_overlap_prepare returns.
+ *  \param[in,out] workspace              uint8 scratch of the size nvte_ep_overlap_workspace_size returns.
  *  \param[in]     layer_cfg              Per-layer EP configuration.
  *  \param[in]     stream                 CUDA stream.
  */
@@ -162,6 +168,8 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *  == 0): bitwise reproducible, at the cost of workspace for one float per row and 256 ffn columns
  *  and a reduce kernel after the call's GEMMs. Nonzero allow_nondeterministic adds into it
  *  atomically instead.
+ *
+ *  Requirements: see the file overview.
  *
  *  Schedule (backward dispatch leads, dY tiles; dispatch_bwd_num_sms; time --->):
  *      bwd dispatch |--- deliver tiles ---|
@@ -196,7 +204,7 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *  \param[in,out] weight_grad            [num_local_experts, hidden_dim, ffn_dim] bfloat16 or
  *                                        float32 gradient of weight, or null.
  *  \param[in]     accumulate_weight_grad Add to weight_grad instead of writing it.
- *  \param[in,out] workspace              uint8 scratch of the size nvte_ep_overlap_prepare returns.
+ *  \param[in,out] workspace              uint8 scratch of the size nvte_ep_overlap_workspace_size returns.
  *  \param[in]     activation             Activation whose backward runs between the grouped GEMMs;
  *                                        only NVTE_Activation_Type::SWIGLU is supported.
  *  \param[in]     layer_cfg              Per-layer EP configuration.
@@ -221,6 +229,8 @@ void nvte_ep_combine_gemm_bwd(
  *  The backward combine then returns grad_recv_tokens as grad_tokens and reduces
  *  grad_recv_topk_weights into grad_topk_weights. weight_grad is written only when non-null;
  *  accumulate_weight_grad adds to it instead of overwriting it.
+ *
+ *  Requirements: see the file overview.
  *
  *  Schedule (FC1 dgrad, then unsignaled combine overlaps wgrad; combine_bwd_num_sms; time --->):
  *      FC1 dgrad |--- all SMs ---|
@@ -247,7 +257,7 @@ void nvte_ep_combine_gemm_bwd(
  *  \param[in,out] weight_grad            [num_local_experts, 2 * ffn_dim, hidden_dim] bfloat16 or
  *                                        float32 gradient of weight, or null.
  *  \param[in]     accumulate_weight_grad Add to weight_grad instead of writing it.
- *  \param[in,out] workspace              uint8 scratch of the size nvte_ep_overlap_prepare returns.
+ *  \param[in,out] workspace              uint8 scratch of the size nvte_ep_overlap_workspace_size returns.
  *  \param[in]     layer_cfg              Per-layer EP configuration.
  *  \param[in]     stream                 CUDA stream.
  */
@@ -260,9 +270,10 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
                                NVTETensor workspace, const NVTEEpLayerConfig* layer_cfg,
                                cudaStream_t stream);
 
-/*! \brief Return the bytes of a workspace that fits every call of the group. Queryable once the EP
- *         group is bootstrapped. It only queries the GEMM workspace layouts: the first call of
- *         each op still compiles its GEMM, so run each at warmup, outside CUDA graph capture.
+/*! \brief Return the byte size of the caller-owned workspace that fits every call of the group.
+ *         Queryable once the EP group is bootstrapped. It only queries the GEMM workspace
+ *         layouts and compiles nothing: the first call of each op still compiles its GEMM, so run
+ *         each at warmup, outside CUDA graph capture.
  *
  *  \param[in] hidden_dim        Hidden size.
  *  \param[in] ffn_dim           Expert FFN size.
@@ -274,9 +285,9 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
  *                               kernels sized, and the size fits either mode.
  *  \return Required workspace size in bytes.
  */
-size_t nvte_ep_overlap_prepare(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
-                               size_t recv_capacity, int with_weight_grad, int mxfp8,
-                               const NVTEEpLayerConfig* layer_cfg);
+size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
+                                      size_t recv_capacity, int with_weight_grad, int mxfp8,
+                                      const NVTEEpLayerConfig* layer_cfg);
 
 #ifdef __cplusplus
 }

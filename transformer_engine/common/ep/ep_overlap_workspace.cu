@@ -24,7 +24,7 @@ __global__ void reset_workspace_kernel(WorkspaceReset reset) {
   for (int f = 0; f < WorkspaceReset::kMaxFills; ++f) {
     if (f < reset.num_fills) {
       for (int i = index; i < reset.fills[f].count; i += stride) {
-        reset.fills[f].words[i] = reset.fills[f].value;
+        reset.fills[f].words[i] = reset.fills[f].iota ? i : reset.fills[f].value;
       }
     }
   }
@@ -65,7 +65,15 @@ void WorkspaceReset::fill(void* words, int count, int32_t value) {
     return;
   }
   NVTE_CHECK(num_fills < kMaxFills, "too many workspace fills");
-  fills[num_fills++] = {static_cast<int32_t*>(words), count, value};
+  fills[num_fills++] = {static_cast<int32_t*>(words), count, value, false};
+}
+
+void WorkspaceReset::fill_iota(void* words, int count) {
+  if (count == 0) {
+    return;
+  }
+  NVTE_CHECK(num_fills < kMaxFills, "too many workspace fills");
+  fills[num_fills++] = {static_cast<int32_t*>(words), count, 0, true};
 }
 
 void reset_workspace(const WorkspaceReset& reset, cudaStream_t stream) {
