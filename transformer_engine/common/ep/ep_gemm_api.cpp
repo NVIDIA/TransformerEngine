@@ -669,7 +669,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
     ep::reset_workspace(scratch.reset, stream);
     ctx.backend.dispatch(handle_mem, topk_idx, tokens, tokens_win, topk_weights, no_window,
                          recv_tokens, no_window, recv_topk_weights, no_window, &dispatch_signal,
-                         &ctx.layer_cfg, stream);
+                         ctx.layer_cfg, stream);
   }
 
   // The GEMM is a programmatic dependent of the dispatch: tiles start as their flags are set. The
@@ -776,7 +776,7 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
   TensorWrapper signal(scratch.base + layout.signal, std::vector<size_t>{DIVUP(n, n_chunk)},
                        DType::kInt32);
   const ep::EpSignal combine_signal{signal.data(), n_chunk};
-  ctx.backend.combine(handle_mem, expert_out, no_window, result, &combine_signal, &ctx.layer_cfg,
+  ctx.backend.combine(handle_mem, expert_out, no_window, result, &combine_signal, ctx.layer_cfg,
                       stream);
 }
 
@@ -872,7 +872,7 @@ void nvte_ep_combine_gemm_bwd(
   const ep::EpSignal dispatch_signal{signal.data(), ctx.signal_unit_tokens()};
   NVTECommWindow no_window{};
   ctx.backend.combine_bwd(handle_mem, grad_result, grad_result_win, grad_expert_out, no_window,
-                          &dispatch_signal, &ctx.layer_cfg, stream);
+                          &dispatch_signal, ctx.layer_cfg, stream);
 
   // FC2 data gradient with the SwiGLU backward in its epilogue.
   auto a = wrap_rowwise(grad_expert_out, true);
@@ -1042,7 +1042,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   const ep::EpSignal combine_signal{signal.data(), chunk};
   ctx.backend.dispatch_bwd(handle_mem, grad_recv_tokens, no_window, grad_recv_topk_weights,
                            no_window, grad_tokens, grad_topk_weights, &combine_signal,
-                           &ctx.layer_cfg, stream);
+                           ctx.layer_cfg, stream);
 }
 
 }  // extern "C"
