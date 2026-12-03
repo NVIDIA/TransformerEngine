@@ -89,7 +89,7 @@ _TENSOR_METHODS = {
 
 
 def _unwrap(value):
-    if type(value) is _GraphObject:
+    if isinstance(value, _GraphObject):
         return value._value
     if type(value) in (tuple, list):
         return type(value)(_unwrap(item) for item in value)
@@ -155,6 +155,7 @@ class ScoreModRecorder:
         return self._tensors[identity]
 
     def wrap_result(self, result):
+        """Wrap tensor results so subsequent mutations can be recorded."""
         if isinstance(result, (tuple, list)):
             return type(result)(self.wrap_result(item) for item in result)
         if hasattr(result, "get_uid"):
@@ -162,21 +163,24 @@ class ScoreModRecorder:
         return result
 
     def _encode(self, value):
-        if type(value) is _GraphObject and value._recorder is self and value._index is not None:
+        if isinstance(value, _GraphObject) and value._recorder is self and value._index is not None:
             return {"tensor": value._index}
-        if type(value) in (type(None), bool, int, float, str):
+        # Replay restores plain Python values, so preserve exact types in the codec.
+        value_type = type(value)
+        if value_type in (type(None), bool, int, float, str):
             return value
-        if type(value) is tuple:
+        if value_type is tuple:
             return {"tuple": [self._encode(item) for item in value]}
-        if type(value) is list:
+        if value_type is list:
             return [self._encode(item) for item in value]
-        enum_type = type(value).__name__
-        if getattr(self.cudnn, enum_type, None) is type(value) and hasattr(value, "name"):
+        enum_type = value_type.__name__
+        if getattr(self.cudnn, enum_type, None) is value_type and hasattr(value, "name"):
             return {"enum": [enum_type, value.name]}
         self.replayable = False
         return None
 
     def record_call(self, index, name, args, kwargs, result):
+        """Save a graph or tensor call with its argument and result bindings."""
         self._calls.append(
             (
                 index,
@@ -197,7 +201,7 @@ class ScoreModRecorder:
             operands = {key: self._tensor(value) for key, value in operands.items()}
             self._calls = []
             output = callback(_GraphObject(self, graph), score, operands)
-            if type(output) is _GraphObject and output._recorder is self:
+            if isinstance(output, _GraphObject) and output._recorder is self:
                 self.callbacks.append(
                     (
                         name,
@@ -251,6 +255,8 @@ class ScoreModReplay:
             self._tensors[binding["tensor"]] = value
 
     def callback(self, name):
+        """Return the cuDNN callback for a recorded modifier."""
+
         def replay(graph, score, operands):
             recording = next(self.callbacks, None)
             if recording is None or recording[0] != name:
@@ -275,5 +281,6 @@ class ScoreModReplay:
         return replay
 
     def check_complete(self):
+        """Raise if cuDNN left any recorded modifier calls unused."""
         if next(self.callbacks, None) is not None:
             raise RuntimeError("cuDNN did not replay all recorded score modifiers.")
