@@ -1858,10 +1858,12 @@ class GroupedLinear(BasicOperation):
                 )
             dy_2d = None
             total_tokens = grad_output.size(0)
+            grad_input_shape = [total_tokens, self.in_features]
         else:
-            dy_2d = grad_output.reshape(-1, self.out_features)
+            dy = maybe_dequantize(grad_output, dtype)
+            grad_input_shape = list(dy.size())[:-1] + [self.in_features]
+            dy_2d = dy.reshape(-1, self.out_features)
             total_tokens = dy_2d.size(0)
-        grad_input_shape = list(grad_output.size())[:-1] + [self.in_features]
 
         # Build the grad_output GroupedTensor.
         # Optionally get dbias is fusion available with bgrad_group_quantize
@@ -1909,7 +1911,6 @@ class GroupedLinear(BasicOperation):
                     tensor_offsets=output_tensor_offsets,
                 )
         else:
-            dy_2d = maybe_dequantize(dy_2d, dtype)
             grouped_dy = GroupedTensorStorage(
                 shape=(total_tokens, self.out_features),
                 dtype=dtype,
