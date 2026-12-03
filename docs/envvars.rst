@@ -93,15 +93,6 @@ Optional Dependencies
    :Default: ``0``
    :Description: Enable NVSHMEM support. When set to ``1``, requires ``NVSHMEM_HOME`` to be set to the NVSHMEM installation directory.
 
-.. envvar:: NVTE_WITH_CUTEDSL
-
-   :Type: ``int`` (0 or 1)
-   :Default: ``1``
-   :Description: Enable CuTeDSL support when building ``libtransformer_engine.so``. When set to ``1``, requires
-                 CPython Stable ABIs from Python 3.10 and above, and ``apache-tvm-ffi`` installed. Set to ``0`` to build without it.
-                 Note: when linking ``libtransformer_engine.so`` built with ``NVTE_WITH_CUTEDSL=1`` to a standalone C++ executable,
-                 you must provide the definition of these CPython symbols. See ``tests/cpp/CMakeLists.txt`` for an example.
-
 .. envvar:: NVTE_BUILD_ACTIVATION_WITH_FAST_MATH
 
    :Type: CMake option
@@ -149,8 +140,8 @@ General
 
    :Type: ``int`` (0 or 1)
    :Default: ``1``
-   :Description: Use CuTeDSL kernel implementations when available. This requires that Transformer Engine was built with ``NVTE_WITH_CUTEDSL=1``.
-                 It also requires ``apache-tvm-ffi`` and ``nvidia-cutlass-dsl>=4.8.0`` to be installed and you are using CPython 3.10 or later.
+   :Description: Use CuTeDSL kernel implementations when available.
+                 This requires ``apache-tvm-ffi`` and ``nvidia-cutlass-dsl>=4.8.0`` to be installed and you are using CPython 3.10 or later.
                  If these requirements are not met, Transformer Engine will fall back to using CUDA C++ kernels if possible.
                  Set to ``0`` to always use the CUDA C++ kernels.
 

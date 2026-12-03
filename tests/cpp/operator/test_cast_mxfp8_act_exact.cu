@@ -6,10 +6,9 @@
 
 // The fused MXFP8 activation quantize must round exactly as if the activation were computed per
 // element, truncated to the input type, and then quantized on its own. This compares the fused
-// kernels (CuTeDSL when built in and not disabled by NVTE_ENABLE_CUTEDSL_BACKEND=0, CUDA
-// otherwise) bit for bit against that composition: the activation is computed on the GPU, and the
-// result is quantized by the generic cast-only kernel (a noop tensor keeps the call off the
-// specialized cast kernels).
+// kernels (CuTeDSL, or CUDA with NVTE_ENABLE_CUTEDSL_BACKEND=0) bit for bit against that
+// composition: the activation is computed on the GPU, and the result is quantized by the generic
+// cast-only kernel (a noop tensor keeps the call off the specialized cast kernels).
 // dbias is compared against a host sum in the order the kernels accumulate it, and the tensor amax
 // against the largest magnitude of the activation.
 //
@@ -40,8 +39,6 @@
 #include "../test_common.h"
 #include "transformer_engine/transformer_engine.h"
 #include "util/math.h"
-
-extern "C" int nvte_is_cutedsl_backend_built();
 
 using namespace transformer_engine;
 using namespace test;
@@ -397,8 +394,7 @@ void run_case(const Mode mode, const Fill fill, const size_t rows, const size_t 
   if (is_dbias(mode)) {
     // CuTeDSL's general kernel adds FP32 rows in row order too (no rowwise dbias pass).
     const char *cutedsl = std::getenv("NVTE_ENABLE_CUTEDSL_BACKEND");
-    const bool cutedsl_on = nvte_is_cutedsl_backend_built() &&
-                            (cutedsl == nullptr || cutedsl[0] == '\0' || std::atoi(cutedsl) != 0);
+    const bool cutedsl_on = cutedsl == nullptr || cutedsl[0] == '\0' || std::atoi(cutedsl) != 0;
     const bool rowwise_reduction = std::is_same_v<IType, float> && !colwise && !cutedsl_on;
     const std::vector<float> expected = reference_dbias(z, rows, cols, rowwise_reduction);
     dbias.to_cpu();

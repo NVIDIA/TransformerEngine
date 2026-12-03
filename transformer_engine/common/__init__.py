@@ -514,20 +514,12 @@ if "NVTE_PROJECT_BUILDING" not in os.environ or bool(int(os.getenv("NVTE_RELEASE
         _CUDART_LIB_CTYPES = _load_cuda_library_from_python("cudart", strict=True)
         _CUDNN_ALL_LIB_CTYPES = _load_cuda_library_from_python("cudnn", strict=True)
 
-    _TE_LIB_CTYPES = _load_core_library()
-
     # Prepare CuTeDSL backend for on-demand compilation via TVM-FFI unless the user disables it.
     if os.environ.get("NVTE_ENABLE_CUTEDSL_BACKEND", "1") != "0":
-        if bool(_TE_LIB_CTYPES.nvte_is_cutedsl_backend_built()):
-            _load_tvm_ffi_library()
-            _register_cutedsl_backends()
-        else:
-            logging.warning(
-                "The CuTeDSL backend is enabled, but Transformer Engine was built without it"
-                " (NVTE_WITH_CUTEDSL=0). Will fall back to default TE CUDA C++ kernels. Set"
-                " NVTE_ENABLE_CUTEDSL_BACKEND=0 to silence this warning or"
-                " rebuild Transformer Engine with NVTE_WITH_CUTEDSL=1."
-            )
+        _load_tvm_ffi_library()
+        _register_cutedsl_backends()
+
+    _TE_LIB_CTYPES = _load_core_library()
 
     # Needed to find the correct headers for NVRTC kernels.
     _cuda_major_version = _cuda_runtime_major(_TE_LIB_CTYPES)

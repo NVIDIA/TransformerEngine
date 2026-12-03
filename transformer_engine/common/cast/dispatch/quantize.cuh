@@ -28,14 +28,12 @@
 #include "../mxfp8/group_quantize_mxfp8.cuh"
 #include "../mxfp8/group_scaled_swiglu_mxfp8.cuh"
 #include "../mxfp8/quantize_mxfp8.cuh"
+#include "../mxfp8/quantize_mxfp8_cutedsl.cuh"
 #include "../nvfp4/group_quantize_transpose_nvfp4.cuh"
 #include "../nvfp4/quantize_4over6_nvfp4.cuh"
 #include "../nvfp4/quantize_transpose_nvfp4.cuh"
-
-#ifdef NVTE_WITH_CUTEDSL
 #include "../mxfp8/group_quantize_mxfp8_cutedsl.cuh"
 #include "../mxfp8/quantize_mxfp8_cutedsl.cuh"
-#endif
 
 namespace transformer_engine {
 namespace dispatch {
@@ -119,15 +117,12 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
       const activation_table::TableRef activation_lut =
           IS_ACT ? activation_lut_for<ParamOP, OP>(input_tensor->dtype())
                  : activation_table::TableRef{};
-      bool quantized_with_cutedsl = false;
-#ifdef NVTE_WITH_CUTEDSL
-      quantized_with_cutedsl =
+      const bool quantized_with_cutedsl =
           cutedsl_backend::mxfp8_quantize_cutedsl</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT,
                                                   ParamOP, OP>(
               input_tensor, dummy_input_tensor, noop_tensor, output_tensor, dummy_dbias_tensor,
               dummy_workspace_tensor, quant_config_cpp.mxfp8_2d_quantization, activation_lut,
               stream);
-#endif
       if (!quantized_with_cutedsl) {
         mxfp8::quantize</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT, ParamOP, OP>(
             *input_tensor, dummy_input_tensor, noop_tensor, output_tensor, dummy_dbias_tensor,
@@ -317,13 +312,10 @@ void quantize_bwd_helper(const NVTETensor grad, const NVTETensor input, NVTETens
       if constexpr (IS_DACT) {
         activation_lut = activation_lut_for<ParamOP, OP>(input_tensor->dtype());
       }
-      bool quantized_with_cutedsl = false;
-#ifdef NVTE_WITH_CUTEDSL
-      quantized_with_cutedsl =
+      const bool quantized_with_cutedsl =
           cutedsl_backend::mxfp8_quantize_cutedsl<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
               grad_tensor, input_tensor, noop_tensor, output_tensor, dbias_tensor, workspace_tensor,
               quant_config_cpp.mxfp8_2d_quantization, activation_lut, stream);
-#endif
       if (!quantized_with_cutedsl) {
         mxfp8::quantize<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
             *grad_tensor, input_tensor, noop_tensor, output_tensor, dbias_tensor, workspace_tensor,

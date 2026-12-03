@@ -28,7 +28,6 @@ using namespace test;
 
 // Exported by the TE library for tests, not declared in a public header.
 extern "C" void nvte_set_cutedsl_backend(int enabled);
-extern "C" int nvte_is_cutedsl_backend_built();
 
 namespace {
 
@@ -427,9 +426,8 @@ TEST(GroupedRequantizeTest, SpecialValuesMatchGeneralKernel) {
   if (test::getDeviceComputeCapability() < test::blackwellComputeCapability) {
     GTEST_SKIP();
   }
-  if (!nvte_is_cutedsl_backend_built() || !cutedsl_backend_env_enabled()) {
-    GTEST_SKIP() << "Needs the CuTeDSL backend (built with NVTE_WITH_CUTEDSL=1 and not "
-                    "disabled by NVTE_ENABLE_CUTEDSL_BACKEND=0).";
+  if (!cutedsl_backend_env_enabled()) {
+    GTEST_SKIP() << "Needs the CuTeDSL backend (disabled by NVTE_ENABLE_CUTEDSL_BACKEND=0).";
   }
   // An odd number of live 128 x 128 tiles, an empty member and a capacity tail.
   const auto shape_info = make_shape_info({"Special", {{256, 384}, {0, 384}, {128, 384}}, 512});

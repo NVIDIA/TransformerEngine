@@ -40,18 +40,13 @@ recipe_available, reason_for_no_recipe = helper.is_scaling_mode_supported(
 )
 
 CORE_LIB = ctypes.CDLL(str(_get_shared_object_file("core")))
-cutedsl_built = hasattr(CORE_LIB, "nvte_is_cutedsl_backend_built") and bool(
-    CORE_LIB.nvte_is_cutedsl_backend_built()
-)
 cutedsl_enabled = os.environ.get("NVTE_ENABLE_CUTEDSL_BACKEND", "1") != "0"
-if not cutedsl_built:
-    skip_reason = "Transformer Engine was built without NVTE_WITH_CUTEDSL=1"
-elif not cutedsl_enabled:
+if not cutedsl_enabled:
     skip_reason = "NVTE_ENABLE_CUTEDSL_BACKEND=0 disables the CuTeDSL backend"
 else:
     skip_reason = reason_for_no_recipe
 pytestmark = pytest.mark.skipif(
-    not (recipe_available and cutedsl_built and cutedsl_enabled),
+    not (recipe_available and cutedsl_enabled),
     reason=skip_reason,
 )
 
