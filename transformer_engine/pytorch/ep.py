@@ -9,7 +9,7 @@ import atexit
 import math
 import os
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Optional, TYPE_CHECKING
 
 import torch
@@ -60,6 +60,16 @@ __all__ = [
 
 # NCCL EP requires NCCL >= 2.30.4 (matches the C++ backend's runtime check).
 _MIN_NCCL_VERSION = (2, 30, 4)
+
+
+def _check_non_negative_ints(config) -> None:
+    """Raise if a field of a dataclass of SM or chunk settings is not a non-negative int."""
+    for field in fields(config):
+        value = getattr(config, field.name)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(
+                f"{type(config).__name__}.{field.name} must be a non-negative int (got {value!r})."
+            )
 
 
 def _check_nccl_runtime_version() -> None:
@@ -240,6 +250,8 @@ def ep_bootstrap(
         max_num_sms = _OVERLAP_COMM_SMS
     sm_config = sm_config or EpSmConfig()
     overlap_config = overlap_config or EpOverlapConfig()
+    _check_non_negative_ints(sm_config)
+    _check_non_negative_ints(overlap_config)
     if _BOOTSTRAPPED:
         raise RuntimeError("ep_bootstrap was already called in this process")
     if ep_group.size() < 2:
@@ -329,15 +341,21 @@ def get_ep_drop_on_overflow() -> Optional[bool]:
 
 def _moe_overlap_available() -> bool:
     """Whether the overlapped MoE GEMMs can run: SM 10.0, 10.3 or 10.7 (tcgen05 kernels), the
-    CuTeDSL backend built and on, and the GEMM path set."""
+    CuTeDSL backend built and on, the GEMM path set, and cuDNN FE grouped kernels that take int64
+    expert offsets."""
     if not torch.cuda.is_available():
         return False
-    return (
+    if not (
         get_device_compute_capability() in ((10, 0), (10, 3), (10, 7))
         and os.environ.get("NVTE_ENABLE_CUTEDSL_BACKEND", "0") != "0"
         and os.environ.get("NVTE_MOE_OVERLAP", "0") != "0"
         and cutedsl_backend_built()
-    )
+    ):
+        return False
+    # pylint: disable-next=import-outside-toplevel
+    from .ops.fused.grouped_mlp import _cudnn_frontend_supports_int64_offsets
+
+    return _cudnn_frontend_supports_int64_offsets()
 
 
 def _ep_is_eager() -> bool:
@@ -1176,13 +1194,13 @@ def _sym_dispatch_buffers(device, quantizer: "Quantizer") -> Optional[MXFP8Tenso
     symm-mem support. Allocated collectively on first use and shared by every layer and
     direction, so the EP calls of the group must share one stream."""
     global _SYM_DISPATCH_BUFFERS
-    if _SYM_DISPATCH_BUFFERS is None:
-        from .tensor.mxfp8_tensor import MXFP8Quantizer
+    from .tensor.mxfp8_tensor import MXFP8Quantizer
 
-        if not isinstance(quantizer, MXFP8Quantizer):
-            raise NotImplementedError(
-                f"The EP dispatch buffers support only MXFP8; got {type(quantizer).__name__}."
-            )
+    if not isinstance(quantizer, MXFP8Quantizer):
+        raise NotImplementedError(
+            f"The EP dispatch buffers support only MXFP8; got {type(quantizer).__name__}."
+        )
+    if _SYM_DISPATCH_BUFFERS is None:
         if not tex.ep_zero_copy_supported():
             return None
         if torch.cuda.is_current_stream_capturing():

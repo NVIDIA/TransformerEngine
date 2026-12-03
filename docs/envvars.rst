@@ -167,10 +167,17 @@ General
    :Default: ``0``
    :Description: Set to ``1`` to overlap the NCCL EP dispatch and combine with the expert grouped
                  GEMMs (``ep_gemm.h``, used by the fused
-                 :class:`transformer_engine.pytorch.ops.MoeDispatch` expert MLP). Requires
-                 ``NVTE_ENABLE_CUTEDSL_BACKEND=1`` and the CuTeDSL grouped GEMMs from the cuDNN
-                 frontend. If ``0``, the unfused ops run; if ``1``, a dispatch, grouped MLP and
-                 combine sequence that cannot run fused raises an error.
+                 :class:`transformer_engine.pytorch.ops.MoeDispatch` expert MLP). Requires a
+                 Transformer Engine build with ``NVTE_WITH_CUTEDSL=1``, ``NVTE_ENABLE_CUTEDSL_BACKEND=1``,
+                 an SM 10.0, 10.3 or 10.7 GPU and a cuDNN frontend package whose CuTeDSL grouped
+                 GEMMs take int64 expert offsets. If ``0``, the unfused ops run; if ``1``, a
+                 dispatch, grouped MLP and combine sequence that cannot run fused raises an error.
+                 With ``NVTE_ALLOW_NONDETERMINISTIC_ALGO=0`` or
+                 ``torch.use_deterministic_algorithms(True)``, the fused backward reduces the
+                 routing-weight gradient in a fixed order. This needs a per-token scratch of one
+                 fp32 slot per output tile column in the overlap workspace, and the setting is
+                 fixed when a CUDA graph is captured. The weight gradients are not yet reproducible
+                 bit for bit.
 
 .. envvar:: NVTE_GROUPED_TENSOR_HANDLE_POOL_SIZE_MB
 

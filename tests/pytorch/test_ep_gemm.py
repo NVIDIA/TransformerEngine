@@ -19,6 +19,8 @@ if os.environ.get("NVTE_MOE_OVERLAP", "0") == "0":
 
 import tvm_ffi
 
+import transformer_engine.pytorch  # pylint: disable=unused-import
+import transformer_engine_torch as tex
 from transformer_engine.common.CuTeDSL.ep_gemm import (
     combine_gemm,
     dispatch_gemm,
@@ -43,14 +45,11 @@ def _unit_e8m0(count, device):
     return torch.full((count,), 127, dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
 
 
-def _run_gemm(
-    rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layout, int64_offsets=False
-):
+def _run_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layout):
     """Launch the forward GEMM with every row tile ready, and with ``tail_clusters`` a second
     launch behind it on the same workspace; return (a, b, alpha, prob, c, d, claims) with MXFP8
     operands at unit scales in float32, the MXFP8 ``d`` dequantized and the final claim counter.
-    ``device_layout``: the row ends follow expert 0's offset, as the dispatch writes them.
-    ``int64_offsets``: the row ends are int64."""
+    ``device_layout``: the row ends follow expert 0's offset, as the dispatch writes them."""
     device = torch.device("cuda")
     hidden, n, experts = 1024, 1024, len(rows_per_expert)
     rows = sum(rows_per_expert) + TILE  # spare tile: the capacity exceeds the rows in use
@@ -64,7 +63,6 @@ def _run_gemm(
         scaling_mode=scaling_mode,
         token_alignment=rows_alignment,
         device_layout=device_layout,
-        int64_offsets=int64_offsets,
     )
     launches = []
     for num_clusters in (cfg.num_clusters, tail_clusters):
@@ -72,7 +70,6 @@ def _run_gemm(
             continue
         name = (
             f"test_ep_gemm_{rows}_{rows_alignment}_{int(mxfp8)}_{num_clusters}_{int(device_layout)}"
-            f"_{int(int64_offsets)}"
         )
         assert dispatch_gemm.get_ep_dispatch_gemm_function(
             name,
@@ -85,7 +82,6 @@ def _run_gemm(
             mxfp8,
             rows_alignment,
             device_layout,
-            int64_offsets=int64_offsets,
         )
         launches.append(tvm_ffi.get_global_func(name))
 
@@ -96,12 +92,11 @@ def _run_gemm(
     # Powers of two: alpha and prob cost no tolerance.
     alpha = torch.pow(2.0, (torch.arange(experts, device=device) % 5 - 2).float())
     prob = torch.pow(2.0, (torch.arange(rows, device=device) % 3 - 1).float())
-    offsets_type = torch.int64 if int64_offsets else torch.int32
-    ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(offsets_type)
+    ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(torch.int64)
     if device_layout:
         # Offsets then the total: expert 0's offset is the entry before the 16-byte aligned ends.
         pad = 16 // ends.element_size()
-        layout = torch.zeros(pad + experts, dtype=offsets_type, device=device)
+        layout = torch.zeros(pad + experts, dtype=torch.int64, device=device)
         layout[pad:] = ends
         ends = layout[pad:]
     d_cols = n // 2
@@ -150,18 +145,17 @@ def _run_gemm(
 )
 @pytest.mark.parametrize("tail_clusters", [0, 4])
 @pytest.mark.parametrize("device_layout", [False, True])
-@pytest.mark.parametrize("int64_offsets", [False, True])
 def test_dispatch_gemm_matches_reference(
-    rows_alignment, mxfp8, rows_per_expert, tail_clusters, device_layout, int64_offsets
+    rows_alignment, mxfp8, rows_per_expert, tail_clusters, device_layout
 ):
     """Grouped GEMM over padded slabs matches a float32 reference, also with experts padded to
-    fewer rows than a tile, with a tail launch sharing the tiles, with the dispatch-written
-    layout and with int64 row ends; rows past the last expert stay 0."""
+    fewer rows than a tile, with a tail launch sharing the tiles and with the dispatch-written
+    layout; rows past the last expert stay 0."""
     args = (rows_per_expert, rows_alignment, mxfp8)
-    a, b, alpha, prob, c, d, claims = _run_gemm(*args, tail_clusters, device_layout, int64_offsets)
+    a, b, alpha, prob, c, d, claims = _run_gemm(*args, tail_clusters, device_layout)
     if tail_clusters:
         # The tail's schedulers claimed from the counter they share with the base's.
-        assert claims > _run_gemm(*args, 0, device_layout, int64_offsets)[-1]
+        assert claims > _run_gemm(*args, 0, device_layout)[-1]
     used = sum(rows_per_expert)
     ref_c = torch.zeros(a.shape[0], b.shape[1], dtype=torch.float32, device=a.device)
     start = 0
@@ -199,7 +193,7 @@ def _run_combine(rows_per_expert, rows_alignment, mxfp8, backward):
     # Powers of two: alpha and prob cost no tolerance.
     alpha = torch.pow(2.0, (torch.arange(experts, device=device) % 5 - 2).float())
     prob = torch.pow(2.0, (torch.arange(rows, device=device) % 3 - 1).float())
-    ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(torch.int32)
+    ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(torch.int64)
     d = torch.zeros(rows, n, dtype=torch.bfloat16, device=device)
     ws_bytes = combine_gemm.get_ep_combine_gemm_workspace_layout(
         rows, k, n, experts, 8, 0, False, backward, mxfp8, rows_alignment
@@ -274,7 +268,7 @@ def _run_wgrad(rows_per_expert, mxfp8, fp32_out, accumulate, n=512, kernel_class
         experts, m, n
     )
     weight_grad = (init if accumulate else torch.zeros_like(init)).to(out_dtype, copy=True)
-    ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(torch.int32)
+    ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(torch.int64)
     ws_bytes = wgrad_gemm.get_ep_wgrad_workspace_layout(*args)[0]
     workspace = torch.zeros(ws_bytes, dtype=torch.uint8, device=device)
     # Shared tile counter the launches claim from; the kernel does not reset it.
@@ -333,3 +327,33 @@ def test_wgrad_gemm_reuse_matches_reference():
         start += count
     err = (weight_grad - ref).abs() / ref.abs().clamp_min(1e-6)
     assert err.max() <= 2.0**-8
+
+
+def _dispatch_gemm_fwd_args(tokens_shape=(8, 1024)):
+    """Arguments of ``tex.ep_dispatch_gemm_fwd`` with BF16 operands of consistent shapes, 4 local
+    experts and 2 tiles of receive rows; the call needs no EP group when it is rejected."""
+    device = torch.device("cuda")
+    hidden, ffn, experts, rows = 1024, 1024, 4, 2 * TILE
+    # Offsets then the total, 16-byte aligned: the layout the dispatch writes.
+    offsets = torch.zeros(1 + experts + 1, dtype=torch.int64, device=device)
+    return (
+        torch.empty(4096, dtype=torch.uint8, device=device),
+        torch.zeros(8, 2, dtype=torch.int64, device=device),
+        torch.zeros(tokens_shape, dtype=torch.bfloat16, device=device),
+        torch.ones(8, 2, dtype=torch.float32, device=device),
+        torch.zeros(experts, 2 * ffn, hidden, dtype=torch.bfloat16, device=device),
+        torch.zeros(rows, hidden, dtype=torch.bfloat16, device=device),
+        torch.zeros(rows, dtype=torch.float32, device=device),
+        torch.zeros(experts, dtype=torch.int64, device=device),
+        offsets[1:],
+        torch.zeros(rows, 2 * ffn, dtype=torch.bfloat16, device=device),
+        torch.zeros(rows, ffn, dtype=torch.bfloat16, device=device),
+        2,
+        TILE,
+    )
+
+
+def test_dispatch_gemm_fwd_rejects_flat_tokens():
+    """Tokens that are not [num_tokens, hidden] raise an error before any GEMM work."""
+    with pytest.raises(RuntimeError, match="tokens must be"):
+        tex.ep_dispatch_gemm_fwd(*_dispatch_gemm_fwd_args(tokens_shape=(8 * 1024,)))

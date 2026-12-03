@@ -27,16 +27,24 @@
 namespace transformer_engine {
 namespace ep {
 
-// Rows per GEMM M tile (cluster tile M). Smaller expert alignments end an expert in a tail tile.
+// Rows per GEMM M tile (cluster tile M); the expert alignment equals it.
 constexpr size_t kRowsPerTile = 256;
 // GEMM CTA tile N; combine readiness flags cover a multiple of it.
 constexpr size_t kTileN = 256;
 constexpr size_t kClusterSize = 2;
+// Cluster extent along N, as CLUSTER_MN[1] of CuTeDSL/ep_gemm/_loader.py.
+constexpr size_t kClusterTileN = 1;
 
-// MXFP8 GEMM shape requirements: hidden and ffn dims, and the smallest expert row alignment.
+// FP32 slots per row of the deterministic routing-weight gradient of a GEMM with n columns: one per
+// N tile, as dprob_n_slots of CuTeDSL/ep_gemm/_loader.py (tiles are scheduled per cluster).
+inline size_t dprob_slots_per_row(size_t n) {
+  const size_t cluster_cols = kTileN * kClusterTileN;
+  return (n + cluster_cols - 1) / cluster_cols * kClusterTileN;
+}
+
+// MXFP8 GEMM shape requirements: hidden and ffn dims.
 constexpr size_t kMxfp8HiddenMultiple = 512;
 constexpr size_t kMxfp8FfnMultiple = 256;
-constexpr size_t kMxfp8MinAlignment = 128;
 
 // Signal-aware grouped GEMMs (CuTeDSL via TVM-FFI), keyed by configuration. The first
 // get_kernel of a configuration compiles: call it at warmup, outside graph capture.
@@ -61,6 +69,9 @@ class KeyedCache {
   static KeyedCache &create() { return *new KeyedCache(); }
 
   // The value of key, from make() on a miss. A missing value is cached only with cache_missing.
+  // make() runs unlocked: it calls into Python and may compile. Threads missing the same key may
+  // each run it, which is harmless as registering a compiled function overrides; the first value
+  // stored wins.
   template <typename Make>
   std::optional<Value> get(const std::string &key, Make &&make, bool cache_missing = false) {
     {
@@ -70,14 +81,10 @@ class KeyedCache {
         return it->second;
       }
     }
-    std::unique_lock<std::shared_mutex> lock(mutex_);
-    auto it = map_.find(key);
-    if (it != map_.end()) {
-      return it->second;
-    }
     std::optional<Value> value = make();
     if (value.has_value() || cache_missing) {
-      map_.emplace(key, value);
+      std::unique_lock<std::shared_mutex> lock(mutex_);
+      return map_.emplace(key, value).first->second;
     }
     return value;
   }
@@ -104,9 +111,11 @@ std::optional<tvm::ffi::Function> get_cached_kernel(const Config &config) {
     return central.load_tvm_ffi_function(config);
   }
   static auto &cache = KeyedCache<tvm::ffi::Function>::create();
+  // A failed compile throws and is not cached. A missing kernel is cached once TVM-FFI is loaded:
+  // it means the device is unsupported.
   return cache.get(
       config.to_key(), [&] { return central.load_tvm_ffi_function(config); },
-      /*cache_missing=*/true);
+      /*cache_missing=*/central.get_tvm_ffi_available());
 }
 
 // Calls the global function `name` with the configuration's arguments, prefixed by `prefix`.
@@ -178,7 +187,8 @@ struct EpDispatchGemmConfig {
   // second GEMM.
   bool d_col = true;
   bool h = true;
-  bool int64_offsets = false;  // the row ends are int64 instead of int32
+  // Backward: the routing-weight gradient in per-tile slots, summed in a fixed order afterwards.
+  bool deterministic = false;
 
   bool is_mxfp8() const { return scaling_mode == NVTE_MXFP8_1D_SCALING; }
 
@@ -188,7 +198,7 @@ struct EpDispatchGemmConfig {
                            static_cast<int64_t>(n), static_cast<int64_t>(num_experts), num_clusters,
                            backward, static_cast<int64_t>(scaling_mode),
                            static_cast<int64_t>(token_alignment), device_layout, d_col, h,
-                           int64_offsets);
+                           deterministic);
   }
 
   std::string to_key() const { return config_key("ep_dispatch_gemm", args()); }
@@ -219,7 +229,6 @@ struct EpCombineGemmConfig {
   size_t token_alignment;        // rows per expert slab are a multiple of it
   // Clusters launched, 0: num_clusters. Those past num_clusters stop after the first chunk.
   int grid_clusters = 0;
-  bool int64_offsets = false;  // the row ends are int64 instead of int32
 
   bool is_mxfp8() const { return scaling_mode == NVTE_MXFP8_1D_SCALING; }
 
@@ -229,7 +238,7 @@ struct EpCombineGemmConfig {
                            static_cast<int64_t>(n), static_cast<int64_t>(num_experts), num_clusters,
                            static_cast<int64_t>(n_chunk), dependents_at_entry, backward,
                            static_cast<int64_t>(scaling_mode),
-                           static_cast<int64_t>(token_alignment), grid_clusters, int64_offsets);
+                           static_cast<int64_t>(token_alignment), grid_clusters);
   }
 
   std::string to_key() const { return config_key("ep_combine_gemm", args()); }
@@ -262,7 +271,6 @@ struct EpWgradConfig {
   NVTEScalingMode scaling_mode;  // operand scaling: delayed for BF16, MXFP8 1D for MXFP8
   size_t token_alignment;        // rows per expert slab are a multiple of it
   size_t routed_tokens;          // rows a rank receives at capacity under uniform routing, unpadded
-  bool int64_offsets = false;    // the row ends are int64 instead of int32
 
   bool is_mxfp8() const { return scaling_mode == NVTE_MXFP8_1D_SCALING; }
 
@@ -273,7 +281,7 @@ struct EpWgradConfig {
         static_cast<int64_t>(num_experts), num_clusters, fp32_out, accumulate,
         wait_primary_at_start, static_cast<int64_t>(signal_unit_tokens),
         static_cast<int64_t>(scaling_mode), static_cast<int64_t>(token_alignment),
-        static_cast<int64_t>(routed_tokens), int64_offsets);
+        static_cast<int64_t>(routed_tokens));
   }
 
   std::string to_key() const { return config_key("ep_wgrad", args()); }

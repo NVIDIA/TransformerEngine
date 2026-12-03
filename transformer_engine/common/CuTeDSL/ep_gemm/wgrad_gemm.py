@@ -7,7 +7,7 @@
 ``weight_grad[e] = grad[rows of e]^T x[rows of e]`` per expert: ``grad`` [rows, m] and ``x``
 [rows, n] BF16, or MXFP8 columnwise data with their GEMM-swizzled columnwise scales,
 ``weight_grad`` [experts, m, n] BF16 or FP32, written or added to. Operands: ``expert_row_ends``
-[experts] int32 (int64 with ``int64_offsets``), ``workspace`` uint8, stream.
+[experts] int64, ``workspace`` uint8, stream.
 
 Each launch is a persistent grid that claims output tiles from an atomic counter in ``workspace``,
 so launches sharing one workspace split the tiles across SMs. It is a programmatic dependent of the
@@ -31,7 +31,6 @@ from ._loader import (
     fp8_fake,
     import_gemm_modules,
     is_sm107,
-    offsets_dtype,
     register_function,
     scale_fake,
     wide_bf16_wgrad_kernel,
@@ -54,7 +53,6 @@ class WgradConfig:
     token_alignment: int = 0  # rows per expert slab are a multiple of it
     routed_tokens: int = 0  # rows a rank receives on average
     signal_unit_tokens: int = 0  # rows per dispatch flag the launch takes, 0: none
-    int64_offsets: bool = False  # int64 instead of int32 expert row ends
     # Kernels, workspace layouts and compiled functions are specific to the device architecture.
     capability: tuple = field(default_factory=device_compute_capability)
 
@@ -140,16 +138,16 @@ def build_kernel(cfg: WgradConfig):
     writes: the global-descriptor kernels let the kernel behind them start at entry and wait at
     exit; the others, which launch a helper kernel first, wait at start. A BF16 launch that waits
     on the dispatch flags instead starts beside the kernel before it and waits for it at exit."""
-    common = dict(
-        acc_dtype=cutlass.Float32,
-        use_2cta_instrs=True,
-        mma_tiler_mn=MMA_TILER_MN,
-        cluster_shape_mn=CLUSTER_MN,
-        accumulate_on_output=cfg.accumulate,
-        expert_cnt=cfg.num_experts,
-        atomic_counter_claim=True,
-        use_pdl=True,
-    )
+    common = {
+        "acc_dtype": cutlass.Float32,
+        "use_2cta_instrs": True,
+        "mma_tiler_mn": MMA_TILER_MN,
+        "cluster_shape_mn": CLUSTER_MN,
+        "accumulate_on_output": cfg.accumulate,
+        "expert_cnt": cfg.num_experts,
+        "atomic_counter_claim": True,
+        "use_pdl": True,
+    }
     if cfg.mxfp8:
         stock, _, _, moe_utils = _mxfp8_kernels()
         kernel_class = _global_descriptor_kernel(cfg)
@@ -215,7 +213,7 @@ def _compile(cfg: WgradConfig):
         cutlass.Float32 if cfg.fp32_out else cutlass.BFloat16, (experts, m, n), (2, 1, 0), 16
     )
     tail = (
-        fake_tensor(offsets_dtype(cfg.int64_offsets), (experts,), (0,), 16),
+        fake_tensor(cutlass.Int64, (experts,), (0,), 16),
         fake_tensor(cutlass.Uint8, (workspace_layout(cfg)[0],), (0,), 128),
         # Shared tile counter: launches into one workspace split one tile list.
         fake_tensor(cutlass.Int32, (1,), (0,), 16),
@@ -282,40 +280,34 @@ def _compile(cfg: WgradConfig):
 def _config(
     rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
     signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
-    int64_offsets=False,
 ):  # fmt: skip
     """Build a WgradConfig from the entry-point arguments. A launch with signal_unit_tokens takes
     the dispatch flags and waits on them per tile."""
     return WgradConfig(
         rows, m, n, num_experts, num_clusters, bool(fp32_out), bool(accumulate), int(scaling_mode),
         bool(wait_primary_at_start), token_alignment, routed_tokens, int(signal_unit_tokens),
-        bool(int64_offsets),
     )  # fmt: skip
 
 
 def get_ep_wgrad_workspace_layout(
     rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
     signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
-    int64_offsets=False,
 ):  # fmt: skip
     """[total bytes, counter offset] of the workspace of this configuration."""
     return list(workspace_layout(_config(
         rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
         signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
-        int64_offsets,
     )))  # fmt: skip
 
 
 def get_ep_wgrad_function(
     fn_name, rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
     signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
-    int64_offsets=False,
 ) -> bool:  # fmt: skip
     """Compile and register the weight gradient of this configuration as ``fn_name``; return
     whether it is."""
     cfg = _config(
         rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
         signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
-        int64_offsets,
     )  # fmt: skip
     return register_function(fn_name, lambda: _compile(cfg), "EP weight-gradient grouped GEMM")

@@ -228,6 +228,8 @@ TensorWrapper weight_operand(const py::object& weight, size_t num_experts, size_
   if (!is_mxfp8_object(weight)) {
     return t;
   }
+  NVTE_CHECK(num_experts > 0 && in_features > 0,
+             "MXFP8 weight needs at least one expert and input");
   for (const bool columnwise : {false, true}) {
     const NVTEBasicTensor data =
         nvte_get_tensor_param(t.data(), columnwise ? kNVTEColumnwiseData : kNVTERowwiseData);
@@ -296,6 +298,13 @@ class WeightGradTensors {
 void check_dense_cuda(const at::Tensor& t, const char* name) {
   NVTE_CHECK(t.is_cuda() && t.is_contiguous() && t.device().index() == c10::cuda::current_device(),
              name, " must be a contiguous tensor on the current CUDA device");
+}
+
+// Experts of expert_token_offsets [num_experts + 1].
+size_t num_experts_of(const at::Tensor& expert_token_offsets) {
+  NVTE_CHECK(expert_token_offsets.numel() >= 2,
+             "expert_token_offsets must have num_experts + 1 entries");
+  return static_cast<size_t>(expert_token_offsets.numel() - 1);
 }
 
 using NamedOperand = std::pair<const char*, const at::Tensor*>;
@@ -416,13 +425,15 @@ void ep_finalize() {
 namespace {
 
 NVTEEpLayerConfig make_layer_cfg(int64_t top_k, int64_t dispatch_output_per_expert_alignment,
-                                 DType topk_idx_dtype = DType::kInt32) {
+                                 DType topk_idx_dtype = DType::kInt32,
+                                 bool allow_nondeterministic = false) {
   return NVTEEpLayerConfig{
       .struct_size = sizeof(NVTEEpLayerConfig),
       .top_k = static_cast<int>(top_k),
       .dispatch_output_per_expert_alignment =
           static_cast<size_t>(dispatch_output_per_expert_alignment),
       .topk_idx_dtype = static_cast<NVTEDType>(topk_idx_dtype),
+      .allow_nondeterministic = allow_nondeterministic ? 1 : 0,
   };
 }
 
@@ -470,6 +481,7 @@ void ep_prepare(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens_pe
                    expert_offsets->numel() == tokens_per_expert.numel() &&
                    expert_offsets->is_contiguous(),
                "expert_offsets must be contiguous with the dtype and size of tokens_per_expert");
+    check_dense_cuda(*expert_offsets, "expert_offsets");
     expert_offsets_te = makeTransformerEngineTensor(
         expert_offsets->data_ptr(), Shape{static_cast<size_t>(expert_offsets->numel())},
         count_dtype);
@@ -951,6 +963,7 @@ void ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::object
              "total_recv_tokens must be pinned host memory or on the current CUDA device");
   NVTE_CHECK(gemm_out.is_contiguous(), "gemm_out must be contiguous");
   auto tokens_te = compact_scales_operand(tokens);
+  NVTE_CHECK(tokens_te.shape().ndim == 2, "tokens must be [num_tokens, hidden]");
   auto weight_te = weight_operand(weight, tokens_per_expert.numel(), tokens_te.shape().data[1]);
   auto recv_tokens_te = operand_tensor(recv_tokens);
   auto act_out_te = operand_tensor(act_out);
@@ -974,6 +987,7 @@ void ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::object
              "recv buffer and the hidden, 2 * ffn and ffn columns of the operands");
   check_dense_cuda(tokens_per_expert, "tokens_per_expert");
   check_dense_cuda(expert_token_offsets, "expert_token_offsets");
+  check_dense_cuda(topk_weights, "topk_weights");
   check_dense_cuda(recv_topk_weights, "recv_topk_weights");
   auto handle_mem_te = makeTransformerEngineTensor(handle_mem);
   auto topk_idx_te = makeTransformerEngineTensor(topk_idx);
@@ -1024,8 +1038,9 @@ void ep_combine_gemm_fwd(at::Tensor handle_mem, py::object gemm_in, at::Tensor e
              "pass gemm_in and weight as MXFP8 tensors, or both as torch tensors");
   NVTE_CHECK(expert_out.is_contiguous() && result.is_contiguous(), "operands must be contiguous");
   auto gemm_in_te = operand_tensor(gemm_in);
+  NVTE_CHECK(gemm_in_te.shape().ndim == 2, "gemm_in must be [rows, ffn]");
   auto weight_te =
-      weight_operand(weight, expert_token_offsets.numel() - 1, gemm_in_te.shape().data[1]);
+      weight_operand(weight, num_experts_of(expert_token_offsets), gemm_in_te.shape().data[1]);
   const NVTEShape gemm_in_shape = gemm_in_te.shape();
   const NVTEShape weight_shape = weight_te.shape();
   NVTE_CHECK(gemm_in_shape.ndim == 2 && weight_shape.ndim == 3 &&
@@ -1061,7 +1076,8 @@ void ep_combine_gemm_fwd(at::Tensor handle_mem, py::object gemm_in, at::Tensor e
 // MXFP8: the weight and act_out are columnwise with GEMM-swizzled scales; grad_result is rowwise
 // with compact scales, grad_expert_out rowwise with compact scales and columnwise when the weight
 // gradient is computed, and grad_gemm_out rowwise with swizzled scales. The columnwise
-// grad_gemm_out and act_out, the weight gradient operands, are written when given.
+// grad_gemm_out and act_out, the weight gradient operands, are written when given. deterministic
+// reduces the routing-weight gradient in a fixed order.
 void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tensor gemm_out,
                          at::Tensor recv_topk_weights, at::Tensor expert_token_offsets,
                          py::object weight, py::object grad_expert_out, py::object grad_gemm_out,
@@ -1070,7 +1086,7 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
                          at::ScalarType topk_idx_dtype, std::optional<py::object> act_out,
                          std::optional<py::object> wgrad_input,
                          std::optional<at::Tensor> weight_grad, bool accumulate_weight_grad,
-                         bool symm_input) {
+                         bool symm_input, bool deterministic) {
   check_cuda_operands({{"handle_mem", operand(handle_mem)},
                        {"gemm_out", operand(gemm_out)},
                        {"recv_topk_weights", operand(recv_topk_weights)},
@@ -1106,12 +1122,14 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
     act_out_te = operand_tensor(*act_out);
   }
   // The weight is [experts, hidden, ffn], and grad_gemm_out is [rows, 2 * ffn].
-  auto weight_te = weight_operand(weight, expert_token_offsets.numel() - 1,
+  NVTE_CHECK(grad_gemm_out_te.shape().ndim == 2, "grad_gemm_out must be [rows, 2 * ffn]");
+  auto weight_te = weight_operand(weight, num_experts_of(expert_token_offsets),
                                   mxfp8 ? grad_gemm_out_te.shape().data[1] / 2 : 0);
   WeightGradTensors wgrad(wgrad_input, weight_grad);
   const NVTECommWindow grad_result_win = symm_input ? make_input_window(grad_result) : kNoWindow;
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
-                                  get_topk_idx_te_dtype(topk_idx_dtype));
+                                  get_topk_idx_te_dtype(topk_idx_dtype),
+                                  /*allow_nondeterministic=*/!deterministic);
   // FC2 weight is [experts, hidden, ffn]; size the wgrad region when a weight gradient is written.
   const NVTEShape weight_shape = weight_te.shape();
   auto workspace_t =
@@ -1161,8 +1179,9 @@ void ep_dispatch_gemm_bwd(at::Tensor handle_mem, py::object grad_gemm_out,
   auto grad_gemm_out_te = operand_tensor(grad_gemm_out);
   auto grad_recv_topk_weights_te = makeTransformerEngineTensor(grad_recv_topk_weights);
   auto expert_token_offsets_te = makeTransformerEngineTensor(expert_token_offsets);
+  NVTE_CHECK(grad_recv_tokens.dim() == 2, "grad_recv_tokens must be [rows, hidden]");
   auto weight_te =
-      weight_operand(weight, expert_token_offsets.numel() - 1, grad_recv_tokens.size(1));
+      weight_operand(weight, num_experts_of(expert_token_offsets), grad_recv_tokens.size(1));
   auto grad_recv_tokens_te = makeTransformerEngineTensor(grad_recv_tokens);
   auto grad_tokens_te = makeTransformerEngineTensor(grad_tokens);
   auto grad_topk_weights_te = makeTransformerEngineTensor(grad_topk_weights);
@@ -1243,7 +1262,8 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("top_k"), py::arg("dispatch_output_per_expert_alignment"),
         py::arg("topk_idx_dtype"), py::arg("act_out") = std::nullopt,
         py::arg("wgrad_input") = std::nullopt, py::arg("weight_grad") = std::nullopt,
-        py::arg("accumulate_weight_grad") = false, py::arg("symm_input") = false);
+        py::arg("accumulate_weight_grad") = false, py::arg("symm_input") = false,
+        py::arg("deterministic") = true);
   m.def("ep_dispatch_gemm_bwd", &ep_dispatch_gemm_bwd,
         "Backward of the first GEMM and the dispatch", py::arg("handle_mem"),
         py::arg("grad_gemm_out"), py::arg("grad_recv_topk_weights"),

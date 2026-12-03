@@ -30,14 +30,13 @@ struct WorkspaceReset {
   };
   Fill fills[kMaxFills];
   int num_fills = 0;
-  // Expert layout [num_experts + 1] of int32 or int64: expert 0's start (0), then the row ends.
-  void* layout = nullptr;
-  bool layout_int64 = false;
+  // Expert layout [num_experts + 1] int64: expert 0's start (0), then the row ends.
+  int64_t* layout = nullptr;
   int num_experts = 0;
-  // Optional [num_experts] padded counts of the layout's dtype. The reset writes the final
+  // Optional [num_experts] int64 padded counts. The reset writes the final
   // post-drop num total recv tokens, layout[num_experts] = layout[num_experts - 1] +
   // counts[num_experts - 1].
-  const void* counts = nullptr;
+  const int64_t* counts = nullptr;
   // Optional [num_experts + 1] int64 element offsets of the requant grouped tensor: layout * cols.
   int64_t* offsets = nullptr;
   int64_t offsets_cols = 0;
@@ -48,6 +47,11 @@ struct WorkspaceReset {
 
 // One launch performing every fill and the layout writes of reset.
 void reset_workspace(const WorkspaceReset& reset, cudaStream_t stream);
+
+// dprob[row] = the sum of slots[row, 0 .. n_slots) in ascending order, for rows rows: the fixed
+// order reduction of a deterministic routing-weight gradient.
+void reduce_dprob_slots(const float* slots, float* dprob, int rows, int n_slots,
+                        cudaStream_t stream);
 
 }  // namespace ep
 }  // namespace transformer_engine

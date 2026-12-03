@@ -1830,33 +1830,17 @@ class TestGroupedMLPFusedOp:
         assert traced_cudnn_grouped_glu_wrappers == expected_calls
 
     @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
-    @pytest.mark.parametrize(
-        "int64_offsets",
-        (False, True, None),
-        ids=("offsets_int32", "offsets_int64", "offsets_detected"),
-    )
-    def test_grouped_mlp_mxfp8_offsets_dtype(
-        self, monkeypatch, int64_offsets: Optional[bool]
-    ) -> None:
-        """The cuDNN MXFP8 GEMMs take int64 offsets where the frontend accepts them.
-
-        ``None`` keeps the dtype detected from the installed frontend.
-        """
+    def test_grouped_mlp_mxfp8_offsets_dtype(self, monkeypatch) -> None:
+        """The cuDNN MXFP8 GEMMs take int64 offsets."""
         if not _cudnn_frontend_version_supported():
             pytest.skip("Requires cuDNN frontend >= 1.31.0")
         if not device_is_blackwell:
             pytest.skip("Requires Blackwell")
         import cudnn
+        from cudnn.gemm.cutedsl import grouped
 
-        supported = grouped_mlp_module._cudnn_frontend_supports_int64_offsets()
-        if int64_offsets and not supported:
+        if not getattr(grouped, "INT64_OFFSETS", False):
             pytest.skip("The cuDNN frontend takes only int32 offsets")
-        if int64_offsets is None:
-            int64_offsets = supported
-        else:
-            monkeypatch.setattr(
-                grouped_mlp_module, "_cudnn_frontend_supports_int64_offsets", lambda: int64_offsets
-            )
         offsets_dtypes = {}
         for name, key in (
             ("grouped_gemm_glu_wrapper_sm100", "padded_offsets"),
@@ -1891,11 +1875,10 @@ class TestGroupedMLPFusedOp:
         finally:
             _clear_grouped_glu_kernel_caches()
             fused_cls.grouped_gemm_wgrad_kernel.cache_clear()
-        expected = torch.int64 if int64_offsets else torch.int32
         assert offsets_dtypes == {
-            "grouped_gemm_glu_wrapper_sm100": {expected},
-            "grouped_gemm_dglu_wrapper_sm100": {expected},
-            "grouped_gemm_wgrad_wrapper_sm100": {expected},
+            "grouped_gemm_glu_wrapper_sm100": {torch.int64},
+            "grouped_gemm_dglu_wrapper_sm100": {torch.int64},
+            "grouped_gemm_wgrad_wrapper_sm100": {torch.int64},
         }
 
     @pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)

@@ -24,6 +24,7 @@ from transformer_engine.common.recipe import MXFP8BlockScaling
 from transformer_engine.pytorch.ep import (
     EpBuffer,
     EpConfig,
+    EpOverlapConfig,
     EpSmConfig,
     ep_bootstrap,
     ep_finalize,
@@ -76,6 +77,20 @@ OVERLAP_COMM_SMS = 16  # SMs the dispatch keeps; the overlapped GEMM runs on the
 COMM_SMS = tuple(int(sms) for sms in os.environ.get("NVTE_EP_COMM_SMS", "0,0,0,0").split(","))
 if len(COMM_SMS) != 4:
     raise ValueError(f"NVTE_EP_COMM_SMS needs 4 comma-separated counts, got {COMM_SMS}")
+# Overlap tuning of the group (NVTE_EP_OVERLAP_CONFIG=combine_chunk_hidden,push_last_chunk_sms,
+# reduce_last_chunk_sms,dispatch_chunk_tokens); unset keeps the ep_bootstrap defaults.
+_OVERLAP_CONFIG_ENV = os.environ.get("NVTE_EP_OVERLAP_CONFIG")
+OVERLAP_CONFIG = None
+if _OVERLAP_CONFIG_ENV:
+    _chunk_hidden, _push_sms, _reduce_sms, _dispatch_chunk = (
+        int(value) for value in _OVERLAP_CONFIG_ENV.split(",")
+    )
+    OVERLAP_CONFIG = EpOverlapConfig(
+        dispatch_chunk_tokens=_dispatch_chunk,
+        combine_chunk_hidden=_chunk_hidden,
+        combine_push_last_chunk_sms=_push_sms,
+        combine_reduce_last_chunk_sms=_reduce_sms,
+    )
 
 
 def _zero_copy_test_include(fn):
@@ -302,6 +317,7 @@ class _EpTestCase(unittest.TestCase):
                 drop_on_overflow=OVERFLOW,
                 max_num_sms=OVERLAP_COMM_SMS if OVERLAP else 0,
                 sm_config=EpSmConfig(*COMM_SMS),
+                overlap_config=OVERLAP_CONFIG,
             )
         except RuntimeError as err:
             # A backward count other than the forward one needs NCCL EP backward budgets.
@@ -1840,7 +1856,7 @@ class TestMoeEpSequential(_EpTestCase):
         topk_idx, tokens, w = _make_identity_inputs(self.cfg.rank, self.cfg.ep_size)
         with te.autocast(recipe=recipe):
             model(tokens, topk_idx, w, topk_idx)
-        self.assertTrue(self._moe_overlap_selected(model))
+        self._assert_fusion(model, True)
 
     @_eager_test_include
     @_overflow_test_include
@@ -2008,8 +2024,7 @@ class TestMoeEpSequential(_EpTestCase):
         out = run(True)
         self.assertFalse(ref[4])
         self.assertTrue(out[4], "fusion selection")
-        # The launcher requires this line from every rank of an overlap pass.
-        print(f"OVERLAP_EXECUTED rank={self.cfg.rank}", flush=True)
+        self._report_overlap_executed()
         reason = _moe_overlap_unsupported_reason(
             config, ffn, params_dtype=torch.bfloat16,
             glu_interleave_size=32, single_grouped_weight=True, recipe=recipe,
@@ -2119,7 +2134,7 @@ class TestMoeEpSequential(_EpTestCase):
                         y = model(x, topk_idx, topk_w, topk_idx)
                     y.backward(grad_out)
                 torch.cuda.synchronize()
-                self.assertTrue(self._moe_overlap_selected(model))
+                self._assert_fusion(model, True)
                 self.assertEqual(bool(saved), offload, "offloaded tensors")
                 for before, after in saved:
                     self.assertTrue(torch.equal(before, after.cpu()), "a saved tensor changed")
@@ -2149,6 +2164,17 @@ class TestMoeEpSequential(_EpTestCase):
         if fused:
             return contextlib.nullcontext()
         return mock.patch.object(moe_overlap, "_moe_overlap_available", return_value=False)
+
+    def _report_overlap_executed(self):
+        """Tell the launcher this test ran the fused overlap ops on this rank; an overlap pass
+        needs a minimum number of such tests on every rank."""
+        print(f"OVERLAP_EXECUTED test={self._testMethodName} rank={self.cfg.rank}", flush=True)
+
+    def _assert_fusion(self, model, fused):
+        """Check that ``model`` ran FusedMoE exactly when ``fused``, and report it when it did."""
+        self.assertEqual(bool(self._moe_overlap_selected(model)), fused)
+        if fused:
+            self._report_overlap_executed()
 
     @staticmethod
     def _moe_overlap_selected(model):
@@ -2232,7 +2258,7 @@ class TestMoeEpSequential(_EpTestCase):
                     model = te_ops.Sequential(*ops)
                     outs = [self._moe_call(model, *call) for call in calls]
                 torch.cuda.synchronize()
-                self.assertEqual(bool(self._moe_overlap_selected(model)), fused)
+                self._assert_fusion(model, fused)
                 for p in weights:
                     self.assertTrue(p.grad_added_to_main_grad)
                 results.append((outs, [p.main_grad.clone() for p in weights]))
@@ -2271,7 +2297,7 @@ class TestMoeEpSequential(_EpTestCase):
                         model = te_ops.Sequential(*ops)
                         out = model(tokens, topk_idx, w, topk_idx)
                     torch.cuda.synchronize()
-                    self.assertEqual(bool(self._moe_overlap_selected(model)), fused)
+                    self._assert_fusion(model, fused)
                     results.append(
                         (
                             out,
@@ -2313,7 +2339,7 @@ class TestMoeEpSequential(_EpTestCase):
                 model = te_ops.Sequential(*ops)
                 out = self._moe_call(model, tokens, topk_idx, w, grad)
             torch.cuda.synchronize()
-            self.assertEqual(bool(self._moe_overlap_selected(model)), fused)
+            self._assert_fusion(model, fused)
             results.append((out, self._param_grads(model)))
         self._assert_moe_close(results[1], results[0])
         has_tokens = self.cfg.rank < 2
@@ -2327,44 +2353,134 @@ class TestMoeEpSequential(_EpTestCase):
     @_overflow_test_include
     @_mxfp8_align_test
     @_overlap_test
-    def test_moe_overlap_int32_counts(self):
-        """With int32 per-expert counts and recv total the fused op matches its int64 run, and
-        the overlapped dispatch refuses counts and expert offsets of different dtypes."""
-        from transformer_engine.pytorch.ops.fused import moe_overlap
-
+    def test_moe_overlap_rejects_int32_counts(self):
+        """The fused op reads the per-expert counts as int64 and rejects other dtypes."""
         self._require_moe_overlap()
         config = self._overlap_config()
         buffer = self._make_buffer_from_config(config)
         ops = self._moe_ops(config, buffer)
+        buffer.tokens_per_expert = buffer.tokens_per_expert.to(torch.int32)
+        model = te_ops.Sequential(*ops)
         tokens, topk_idx, w, grad = self._moe_calls(1)[0]
-        results = []
-        for dtype in (torch.int64, torch.int32):
-            total = buffer.total_recv_tokens
-            buffer.tokens_per_expert = buffer.tokens_per_expert.to(dtype)
-            buffer.total_recv_tokens = torch.empty(
-                1, dtype=dtype, device=total.device, pin_memory=total.is_pinned()
-            )
-            for p in ops[1].parameters():
+        with self.assertRaisesRegex(TypeError, "int64"):
+            self._moe_call(model, tokens, topk_idx, w, grad)
+
+    def _native_dispatch_gemm_fwd(self, alignment, offsets_dtype=torch.int64):
+        """tex.ep_dispatch_gemm_fwd on zero operands, as a caller that bypasses FusedMoE."""
+        device = self.cfg.device
+        buffer = self._make_buffer_from_config(self._overlap_config())
+        ffn = 256
+        rows = buffer.recv_capacity_per_rank or 2 * OVERLAP_ALIGNMENT
+        return tex.ep_dispatch_gemm_fwd(
+            buffer.handle_mem,
+            torch.zeros(TOKENS_PER_RANK, TOP_K, dtype=torch.int64, device=device),
+            torch.zeros(TOKENS_PER_RANK, HIDDEN_DIM, dtype=torch.bfloat16, device=device),
+            torch.ones(TOKENS_PER_RANK, TOP_K, dtype=torch.float32, device=device),
+            torch.zeros(
+                NUM_LOCAL_EXPERTS, 2 * ffn, HIDDEN_DIM, dtype=torch.bfloat16, device=device
+            ),
+            torch.zeros(rows, HIDDEN_DIM, dtype=torch.bfloat16, device=device),
+            torch.zeros(rows, dtype=torch.float32, device=device),
+            torch.zeros(NUM_LOCAL_EXPERTS, dtype=torch.int64, device=device),
+            torch.zeros(NUM_LOCAL_EXPERTS + 1, dtype=offsets_dtype, device=device),
+            torch.zeros(rows, 2 * ffn, dtype=torch.bfloat16, device=device),
+            torch.zeros(rows, ffn, dtype=torch.bfloat16, device=device),
+            TOP_K,
+            alignment,
+        )
+
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_rejects_other_alignment(self):
+        """The native overlapped dispatch takes the alignment 256 only, for callers that bypass
+        FusedMoE."""
+        self._require_moe_overlap()
+        with self.assertRaisesRegex(RuntimeError, "must be 256"):
+            self._native_dispatch_gemm_fwd(128)
+
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_rejects_int32_expert_offsets(self):
+        """The expert layout the native overlapped GEMMs read is int64."""
+        self._require_moe_overlap()
+        with self.assertRaisesRegex(RuntimeError, "(?i)int64"):
+            self._native_dispatch_gemm_fwd(OVERLAP_ALIGNMENT, offsets_dtype=torch.int32)
+
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_rejects_dispatch_chunk(self):
+        """A dispatch chunk other than the alignment, set through the group's overlap config, is
+        rejected when the overlapped op runs. Runs in the pass that sets such a chunk."""
+        chunk = OVERLAP_CONFIG.dispatch_chunk_tokens if OVERLAP_CONFIG is not None else 0
+        if chunk in (0, OVERLAP_ALIGNMENT):
+            self.skipTest("needs NVTE_EP_OVERLAP_CONFIG with a dispatch chunk other than 256")
+        self._require_moe_overlap()
+        config = self._overlap_config()
+        model = te_ops.Sequential(*self._moe_ops(config, self._make_buffer_from_config(config)))
+        tokens, topk_idx, w, _ = self._moe_calls(1)[0]
+        with self.assertRaisesRegex(RuntimeError, "dispatch_chunk_tokens"):
+            self._moe_call(model, tokens, topk_idx, w, None)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _deterministic_algorithms():
+        """Require deterministic algorithms, warning for torch ops that have none."""
+        enabled = torch.are_deterministic_algorithms_enabled()
+        warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        try:
+            yield
+        finally:
+            torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+
+    def _assert_bitwise_equal(self, got, ref, path="result"):
+        """Nested lists of tensors (or None) are equal bit for bit."""
+        if isinstance(ref, (list, tuple)):
+            self.assertEqual(len(got), len(ref), path)
+            for i, (g, r) in enumerate(zip(got, ref)):
+                self._assert_bitwise_equal(g, r, f"{path}[{i}]")
+        elif ref is None:
+            self.assertIsNone(got, path)
+        else:
+            diff = (got.float() - ref.float()).abs().max().item()
+            self.assertTrue(torch.equal(got, ref), f"{path} differs between runs by {diff}")
+
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_deterministic(self):
+        """With deterministic algorithms required, two runs of the fused forward and backward agree
+        bit for bit in the output and the input and routing-weight gradients, and within tolerance
+        in the weight gradients, and match the run that allows non-deterministic algorithms within
+        tolerance; in BF16 and, where the overlap tests run MXFP8, under MXFP8 transport."""
+        self._require_moe_overlap()
+        for recipe in [None] + ([MXFP8BlockScaling()] if _mxfp8_overlap() else []):
+            with self.subTest(recipe=recipe):
+                self._run_moe_overlap_deterministic(recipe)
+
+    def _run_moe_overlap_deterministic(self, recipe):
+        if recipe is not None:
+            self._require_mxfp8_shapes()
+        config = self._overlap_config(recipe)
+        model = te_ops.Sequential(*self._moe_ops(config, self._make_buffer_from_config(config)))
+        tokens, topk_idx, w, grad = self._moe_calls(1)[0]
+
+        def run():
+            for p in model.parameters():
                 p.grad = None
-            for p in ops[3].parameters():
-                p.grad = None
-            model = te_ops.Sequential(*ops)
-            out = self._moe_call(model, tokens, topk_idx, w, grad)
+            with te.autocast(enabled=recipe is not None, recipe=recipe):
+                out = self._moe_call(model, tokens, topk_idx, w, grad)
             torch.cuda.synchronize()
-            self.assertTrue(self._moe_overlap_selected(model))
-            results.append((out, self._param_grads(model)))
-        self._assert_moe_close(results[1], results[0])
+            return out, self._param_grads(model)
 
-        dispatch_gemm_fwd = moe_overlap.tex.ep_dispatch_gemm_fwd
-
-        def int64_offsets(*args, **kwargs):
-            offsets = args[8]
-            mixed = torch.zeros(offsets.numel() + 1, dtype=torch.int64, device=offsets.device)
-            return dispatch_gemm_fwd(*args[:8], mixed[1:], *args[9:], **kwargs)
-
-        with mock.patch.object(moe_overlap.tex, "ep_dispatch_gemm_fwd", side_effect=int64_offsets):
-            with self.assertRaisesRegex(RuntimeError, "must share a dtype"):
-                self._moe_call(te_ops.Sequential(*ops), tokens, topk_idx, w, None)
+        fast = run()
+        self._assert_fusion(model, True)
+        with self._deterministic_algorithms():
+            first = run()
+            second = run()
+        self._assert_fusion(model, True)
+        self._assert_bitwise_equal(second[0], first[0])
+        self._assert_moe_close(second[1], first[1])
+        self._assert_moe_close(first, fast)
 
     @_mxfp8_align_test
     @_overlap_test
@@ -2427,7 +2543,7 @@ class TestMoeEpSequential(_EpTestCase):
                 out["y"].backward(grad)
 
         graph = self._capture(step)
-        self.assertTrue(self._moe_overlap_selected(model))
+        self._assert_fusion(model, True)
         results = []
         for call in replays:
             with torch.no_grad():
@@ -2471,7 +2587,7 @@ class TestMoeEpSequential(_EpTestCase):
             topk_idx, tokens, w = _make_identity_inputs(self.cfg.rank, self.cfg.ep_size)
             model(tokens, topk_idx, w, topk_idx)
             torch.cuda.synchronize()
-            self.assertTrue(self._moe_overlap_selected(model))
+            self._assert_fusion(model, True)
 
         # Separate instances and buffers; _moe_ops seeds identical weights.
         model_a = te_ops.Sequential(*self._moe_ops(config, self._make_buffer_from_config(config)))
@@ -2493,10 +2609,10 @@ class TestMoeEpSequential(_EpTestCase):
         # Each call run alone, as the serial reference.
         xa, wa, ya = forward(model_a, call_a)
         alone_a = backward(model_a, xa, wa, ya, call_a[3])
-        self.assertTrue(self._moe_overlap_selected(model_a))
+        self._assert_fusion(model_a, True)
         xb, wb, yb = forward(model_b, call_b)
         alone_b = backward(model_b, xb, wb, yb, call_b[3])
-        self.assertTrue(self._moe_overlap_selected(model_b))
+        self._assert_fusion(model_b, True)
 
         # Interleaved: the second instance's whole call lands between the first's forward and
         # backward; separate buffers keep each call's routing state intact.

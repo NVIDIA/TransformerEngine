@@ -126,6 +126,11 @@ typedef struct {
   /*! topk_idx dtype used at prepare (kNVTEInt32 or kNVTEInt64). Read only by the
    *  per-step ops. */
   NVTEDType topk_idx_dtype;
+  /*! Read only by nvte_ep_combine_gemm_bwd. 0 (default) writes the routing-weight gradient in a
+   *  fixed summation order, at the cost of a scratch of one FP32 slot per row and output tile and a
+   *  reduce kernel. Nonzero lets the GEMM add into it atomically, in tile scheduling order. The
+   *  deterministic mode errors on a GEMM kernel that has no such mode; it never falls back. */
+  int allow_nondeterministic;
 } NVTEEpLayerConfig;
 
 /* Zero-init a config with struct_size set to the current layout:

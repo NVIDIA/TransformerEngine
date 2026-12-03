@@ -79,22 +79,17 @@ def _cudnn_frontend_version_at_least(min_version: str) -> bool:
 
 def _cudnn_frontend_version_supported() -> bool:
     """Check the minimum cuDNN frontend version for block-scaled grouped MLP."""
-    return _cudnn_frontend_version_at_least("1.31.0")
+    return _cudnn_frontend_version_at_least("1.31.0") and _cudnn_frontend_supports_int64_offsets()
 
 
 @functools.lru_cache(maxsize=None)
 def _cudnn_frontend_supports_int64_offsets() -> bool:
-    """Whether the cuDNN FE grouped GEMMs take int64 offsets as well as int32 ones."""
+    """Whether the cuDNN FE grouped GEMMs take the int64 expert offsets passed to them."""
     try:
         from cudnn.gemm.cutedsl import grouped  # pylint: disable=import-outside-toplevel
     except ImportError:
         return False
-    return getattr(grouped, "INT64_OFFSETS", False)
-
-
-def _cudnn_offsets_dtype() -> torch.dtype:
-    """Dtype of the expert offsets passed to the cuDNN FE grouped GEMMs."""
-    return torch.int64 if _cudnn_frontend_supports_int64_offsets() else torch.int32
+    return bool(getattr(grouped, "INT64_OFFSETS", False))
 
 
 @functools.lru_cache(maxsize=None)
@@ -952,8 +947,6 @@ def _compute_grad_params(
                 accumulate=accumulate_into_main_grad,
             )
         elif cudnn_wgrad_kernel_fn is not None:
-            if offsets.dtype != torch.int32 and not _cudnn_frontend_supports_int64_offsets():
-                offsets = offsets.to(dtype=torch.int32)
             gemm_fn = functools.partial(
                 _cudnn_compute_wgrad,
                 weight_shape=weight_shape,
@@ -1405,14 +1398,9 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         # Prepare split metadata
         if use_offsetless_metadata:
             # The use_single_group_runtime_offsets specialization never loads
-            # the pointer. This aliases the live caller-owned [M] int64 tensor
-            # (an int32 view where cuDNN takes only int32 offsets), has value M,
-            # and requires no allocation or CUDA kernel.
-            split_points = (
-                split_sizes[:1]
-                if _cudnn_frontend_supports_int64_offsets()
-                else split_sizes.view(torch.int32)[:1]
-            )
+            # the pointer. This aliases the live caller-owned [M] int64 tensor,
+            # has value M, and requires no allocation or CUDA kernel.
+            split_points = split_sizes[:1]
             # Backward saves this slot for the generic path. The optimized
             # shared-expert path never consumes it.
             base_split_offsets = split_sizes
@@ -1444,7 +1432,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 ],
                 include_leading_zero=[False, True, True, True, True, True],
                 dtypes=[
-                    _cudnn_offsets_dtype(),
+                    torch.int64,
                     torch.int64,
                     torch.int64,
                     torch.int64,
@@ -3710,7 +3698,10 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
         if not (device_arch[0] == 10 and device_arch[1] < 7):
             return False
         # Canonical layouts and device-only offsets need cuDNN frontend PR #1602.
-        if not _cudnn_frontend_version_at_least(_BF16_MIN_CUDNN_FRONTEND_VERSION):
+        if not (
+            _cudnn_frontend_version_at_least(_BF16_MIN_CUDNN_FRONTEND_VERSION)
+            and _cudnn_frontend_supports_int64_offsets()
+        ):
             return False
         try:
             kernels = (
@@ -3858,7 +3849,7 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
             device,
             strides=[1, 1],
             include_leading_zero=[False, True],
-            dtypes=[_cudnn_offsets_dtype(), torch.int64],
+            dtypes=[torch.int64, torch.int64],
             bulk_allocate=True,
             split_alignment=_BF16_M_ALIGNMENT,
         )

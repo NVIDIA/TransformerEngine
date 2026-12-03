@@ -63,6 +63,8 @@ run_pass() {
   local mxfp8="${5:-0}"
   local fused="${6:-0}"
   local overlap="${7:-0}"
+  # Overlap passes: fused-op tests that must have run on every rank (0 for a pass that runs none).
+  local min_executed="${8:-3}"
   local log="stdout_ep_${label}.txt"
   # The overlap passes compile CuTeDSL GEMMs on first use and need a longer timeout.
   local timeout_s="${TEST_TIMEOUT_S}"
@@ -89,18 +91,24 @@ run_pass() {
     echo "[${label}] ERROR: no test summary — likely hang or early crash"
     RET=1
   fi
-  # An overlap pass in which a rank never ran the fused ops covers nothing: tests that skip, or
-  # that fall back to the unfused ops, do not report. Every rank reports from a numerical test.
-  if [ "${overlap}" = "1" ]; then
-    local executed
-    executed=$(grep -oE "OVERLAP_EXECUTED rank=[0-9]+" "${log}" | sort -u | wc -l)
+  # An overlap pass in which a rank ran too few fused-op tests covers nothing: tests that skip, or
+  # that fall back to the unfused ops, do not report. Each such test prints
+  # "OVERLAP_EXECUTED test=<name> rank=<rank>".
+  if [ "${overlap}" = "1" ] && [ "${min_executed}" -gt 0 ]; then
     # A pass skipped for lack of backward SM budgets in NCCL EP executed nothing, by design.
     if grep -q "NCCL EP has no backward SM budgets" "${log}"; then
       echo "[${label}] SKIPPED: NCCL EP has no backward SM budgets"
-    elif [ "${executed}" -lt "${NUM_RANKS}" ]; then
-      echo "[${label}] ERROR: the fused overlap ops ran on ${executed} of ${NUM_RANKS} ranks;" \
-        "set NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1"
-      RET=1
+    else
+      local rank executed
+      for ((rank = 0; rank < NUM_RANKS; rank++)); do
+        executed=$(grep -oE "OVERLAP_EXECUTED test=[A-Za-z0-9_]+ rank=${rank}\b" "${log}" \
+          | sort -u | wc -l)
+        if [ "${executed}" -lt "${min_executed}" ]; then
+          echo "[${label}] ERROR: rank ${rank} ran ${executed} fused overlap tests, need at least" \
+            "${min_executed}; set NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1"
+          RET=1
+        fi
+      done
     fi
   fi
   if [ -z "${KEEP_EP_LOGS:-}" ]; then rm -f "${log}"; fi
@@ -171,10 +179,17 @@ else
   run_pass "overlap_overflow" 0 0 1 1 0 1
   # Per-direction SM counts (dispatch fwd, combine fwd, dispatch bwd, combine bwd). The backward
   # split skips when Transformer Engine was built against an NCCL EP without backward SM budgets.
-  NVTE_EP_COMM_SMS=12,20,0,0 run_pass "overlap_split" 0 0 0 1 0 1
+  # NVTE_EP_OVERLAP_CONFIG: combine_chunk_hidden,push_last_chunk_sms,reduce_last_chunk_sms,
+  # dispatch_chunk_tokens. Flags per 256 combine columns without splitting the last chunk here,
+  # three combine chunks per row with split last chunks in the hidden 1536 pass below.
+  NVTE_EP_OVERLAP_CONFIG=256,0,0,0 NVTE_EP_COMM_SMS=12,20,0,0 run_pass "overlap_split" 0 0 0 1 0 1
   NVTE_EP_COMM_SMS=12,20,24,16 run_pass "overlap_split_bwd" 0 0 0 1 0 1
   # A hidden size that 1024 does not divide: the combine waits on whole rows.
-  NVTE_EP_HIDDEN_DIM=1536 run_pass "overlap_h1536" 0 0 0 1 0 1
+  NVTE_EP_OVERLAP_CONFIG=512,16,8,0 NVTE_EP_HIDDEN_DIM=1536 run_pass "overlap_h1536" 0 0 0 1 0 1
+  # A dispatch chunk other than the alignment is rejected; only that test runs and it runs no
+  # fused op.
+  NVTE_EP_OVERLAP_CONFIG=0,0,0,128 NVTE_EP_TEST_FILTER=test_moe_overlap_rejects_dispatch_chunk \
+    run_pass "overlap_dispatch_chunk" 0 0 0 1 0 1 0
 fi
 
 finish

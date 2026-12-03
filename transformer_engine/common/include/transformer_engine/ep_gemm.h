@@ -23,12 +23,15 @@
  *    - Combine side: the GEMM leads. The forward combine follows the GEMM's hidden-column chunks
  *      and takes the SMs it frees; the backward combine is unsignaled and overlaps only the weight
  *      gradient.
- *    - Backward C names overlap the opposite transfer (see the EP call column).
+ *    - Each backward call overlaps the reverse of its forward's transfer (EP call column): the
+ *      FC2 backward with a dispatch backward, the FC1 backward with a combine backward.
  *
  *  Requirements (all calls):
  *    - SM 10.0, 10.3 or 10.7; EP within one NVLink domain; num_comm_sms > 0; zero_copy off.
  *    - dispatch_output_per_expert_alignment is 256.
- *    - NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1.
+ *    - TE built with NVTE_WITH_CUTEDSL=1, NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1, and
+ *      the nvidia-cudnn-frontend package with the EP grouped GEMM kernels.
+ *    - recv_tokens_per_expert, expert_token_offsets and total_recv_tokens are int64.
  *    - MXFP8: hidden_dim a multiple of 512, ffn_dim a multiple of 256.
  *    - First call per shape compiles its GEMM: run it at warmup, outside CUDA graph capture.
  *    - A group's calls on one stream, same order on every rank. A call throws otherwise.
@@ -76,20 +79,19 @@ extern "C" {
  *  \param[out]    recv_topk_weights      [recv_capacity] float32 per-row routing weights.
  *  \param[out]    gemm_out               [recv_capacity, 2 * ffn_dim] GEMM output.
  *  \param[out]    act_out                [recv_capacity, ffn_dim] SwiGLU output.
- *  \param[in,out] recv_tokens_per_expert [num_local_experts] int32 or int64 padded counts, the
- *                                        dtype of expert_token_offsets. Eager mode passes the ones
- *                                        nvte_ep_prepare wrote; capacity mode writes them, from the
+ *  \param[in,out] recv_tokens_per_expert [num_local_experts] int64 padded counts. Eager mode
+ *                                        passes the ones nvte_ep_prepare wrote; capacity mode
+ *                                        writes them, from the
  *                                        dispatch when there are no drops and at most 2048 local
  *                                        experts, else from the routing prepare.
- *  \param[in,out] expert_token_offsets   [num_local_experts + 1] int32 or int64 expert layout in
+ *  \param[in,out] expert_token_offsets   [num_local_experts + 1] int64 expert layout in
  *                                        tokens (rows): expert 0's start (0), then each expert's
  *                                        padded row end, the GEMM operand. expert_token_offsets[1:]
  *                                        must start 16-byte aligned. NCCL EP writes the starts
  *                                        (eager mode: nvte_ep_prepare); the last entry, the final
  *                                        post-drop num total recv tokens, is the dispatch's total
  *                                        or the last start plus the last count.
- *  \param[out]    total_recv_tokens      [1] recv total before any overflow drop, of the
- *                                        expert_token_offsets dtype, or null.
+ *  \param[out]    total_recv_tokens      [1] int64 recv total before any overflow drop, or null.
  *                                        The routing prepare writes it; when the dispatch writes
  *                                        expert_token_offsets instead (no drops), it is
  *                                        expert_token_offsets[-1], the padded total of the kept
@@ -126,7 +128,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
  *                                        nvte_ep_dispatch_gemm_fwd, bfloat16 or MXFP8.
  *  \param[in]     recv_topk_weights      [recv_capacity] float32 per-row routing weights; null for
  *                                        unit weights (bfloat16 act_out carries them).
- *  \param[in]     expert_token_offsets   [num_local_experts + 1] int32 or int64 expert layout from
+ *  \param[in]     expert_token_offsets   [num_local_experts + 1] int64 expert layout from
  *                                        nvte_ep_dispatch_gemm_fwd (the GEMM reads its row ends);
  *                                        expert_token_offsets[1:] must start 16-byte aligned.
  *  \param[in]     weight                 [num_local_experts, hidden_dim, ffn_dim] weights.
@@ -155,6 +157,11 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *
  *  grad_recv_topk_weights uses the unweighted activation silu(gate) * up. weight_grad is written
  *  only when non-null; accumulate_weight_grad adds to it instead of overwriting it.
+ *
+ *  grad_recv_topk_weights is summed in a fixed order by default (layer_cfg->allow_nondeterministic
+ *  == 0): bitwise reproducible, at the cost of workspace for one float per row and 256 ffn columns
+ *  and a reduce kernel after the call's GEMMs. Nonzero allow_nondeterministic adds into it
+ *  atomically instead.
  *
  *  Schedule (backward dispatch leads, dY tiles; dispatch_bwd_num_sms; time --->):
  *      bwd dispatch |--- deliver tiles ---|
@@ -253,8 +260,9 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
                                NVTETensor workspace, const NVTEEpLayerConfig* layer_cfg,
                                cudaStream_t stream);
 
-/*! \brief Compile the group's overlapped GEMMs and return the bytes of a workspace that fits every
- *         call of the group. Queryable once the EP group is bootstrapped; call it at warmup.
+/*! \brief Return the bytes of a workspace that fits every call of the group. Queryable once the EP
+ *         group is bootstrapped. It only queries the GEMM workspace layouts: the first call of
+ *         each op still compiles its GEMM, so run each at warmup, outside CUDA graph capture.
  *
  *  \param[in] hidden_dim        Hidden size.
  *  \param[in] ffn_dim           Expert FFN size.
@@ -262,7 +270,8 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
  *  \param[in] recv_capacity     Rows of the receive buffers.
  *  \param[in] with_weight_grad  Nonzero to fit the backward weight-gradient workspace.
  *  \param[in] mxfp8             Nonzero for MXFP8 operands instead of bfloat16.
- *  \param[in] layer_cfg         Per-layer EP configuration.
+ *  \param[in] layer_cfg         Per-layer EP configuration; allow_nondeterministic selects the GEMM
+ *                               kernels sized, and the size fits either mode.
  *  \return Required workspace size in bytes.
  */
 size_t nvte_ep_overlap_prepare(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,

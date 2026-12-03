@@ -28,39 +28,31 @@ inline NVTEScalingMode ep_overlap_scaling_mode(NVTETensor t) {
   return mode;
 }
 
-// Shapes the MXFP8 GEMMs take: compact scale rows of whole 16-byte TMA boxes, SwiGLU tiles and
-// expert slabs of whole 128-row scale tiles.
-inline void check_ep_mxfp8_dims(size_t hidden, size_t ffn, size_t alignment) {
+// Shapes the MXFP8 GEMMs take: compact scale rows of whole 16-byte TMA boxes and SwiGLU tiles.
+inline void check_ep_mxfp8_dims(size_t hidden, size_t ffn) {
   NVTE_CHECK(hidden % kMxfp8HiddenMultiple == 0 && ffn % kMxfp8FfnMultiple == 0,
              "MXFP8 needs hidden_dim (", hidden, ") a multiple of ", kMxfp8HiddenMultiple,
              " and ffn_dim (", ffn, ") a multiple of ", kMxfp8FfnMultiple);
-  NVTE_CHECK(alignment >= kMxfp8MinAlignment, "MXFP8 needs dispatch_output_per_expert_alignment ",
-             kMxfp8MinAlignment, " or ", kRowsPerTile);
 }
 
-// The expert layout the GEMMs read: [num_experts + 1] int32 or int64, expert 0's start (0), then
-// the row ends from expert_token_offsets[1:], which must start 16-byte aligned. Returns whether
-// it is int64. counts, when given, must share its dtype.
-inline bool check_ep_expert_token_offsets(const NVTETensor expert_token_offsets, size_t num_experts,
+// The expert layout the GEMMs read: [num_experts + 1] int64, expert 0's start (0), then the row
+// ends from expert_token_offsets[1:], which must start 16-byte aligned. counts, when given, must
+// be int64 too.
+inline void check_ep_expert_token_offsets(const NVTETensor expert_token_offsets, size_t num_experts,
                                           const NVTETensor counts = nullptr) {
   NVTE_CHECK(expert_token_offsets != nullptr, "expert_token_offsets must not be null");
-  const NVTEDType dtype = nvte_tensor_type(expert_token_offsets);
   NVTE_CHECK(nvte_tensor_numel(expert_token_offsets) == num_experts + 1 &&
-                 (dtype == kNVTEInt32 || dtype == kNVTEInt64),
-             "expert_token_offsets must be an int32 or int64 tensor of num_experts + 1 elements");
-  const size_t elem = dtype == kNVTEInt64 ? sizeof(int64_t) : sizeof(int32_t);
+                 nvte_tensor_type(expert_token_offsets) == kNVTEInt64,
+             "expert_token_offsets must be an int64 tensor of num_experts + 1 elements");
   const auto *row_ends =
-      static_cast<const uint8_t *>(nvte_tensor_data(expert_token_offsets)) + elem;
+      static_cast<const uint8_t *>(nvte_tensor_data(expert_token_offsets)) + sizeof(int64_t);
   NVTE_CHECK(reinterpret_cast<uintptr_t>(row_ends) % 16 == 0,
              "expert_token_offsets[1:] (the per-expert row ends) must start 16-byte aligned");
   if (counts != nullptr) {
-    NVTE_CHECK(nvte_tensor_shape(counts).ndim == 1 && nvte_tensor_numel(counts) == num_experts,
-               "recv_tokens_per_expert must be a 1-D tensor of num_experts elements");
-    NVTE_CHECK(nvte_tensor_type(counts) == dtype,
-               "recv_tokens_per_expert and expert_token_offsets must share a dtype, int32 or "
-               "int64");
+    NVTE_CHECK(nvte_tensor_shape(counts).ndim == 1 && nvte_tensor_numel(counts) == num_experts &&
+                   nvte_tensor_type(counts) == kNVTEInt64,
+               "recv_tokens_per_expert must be an int64 tensor of num_experts elements");
   }
-  return dtype == kNVTEInt64;
 }
 
 }  // namespace ep

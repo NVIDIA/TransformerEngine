@@ -70,14 +70,9 @@ _SM100 = GemmArch(
     dispatch_bwd="dglu.moe_grouped_gemm_dglu_dbias.MoEGroupedGemmDgluDbiasBf16Kernel",
     combine="unfused.moe_grouped_gemm.MoEGroupedGemmBf16Kernel",
 )
-# SM 10.7 (Rubin) runs the SM 10.0 BF16 kernels, which cuDNN FE sizes to the device's shared memory.
-_SM107 = GemmArch(
-    dispatch_fwd=_SM100.dispatch_fwd,
-    dispatch_bwd=_SM100.dispatch_bwd,
-    combine=_SM100.combine,
-)
-# Kernels by compute capability; other architectures run the unfused ops.
-GEMM_ARCHS = {(10, 0): _SM100, (10, 3): _SM100, (10, 7): _SM107}
+# Kernels by compute capability; other architectures run the unfused ops. SM 10.7 runs the SM 10.0
+# BF16 kernels, which cuDNN FE sizes to the device's shared memory.
+GEMM_ARCHS = {(10, 0): _SM100, (10, 3): _SM100, (10, 7): _SM100}
 
 
 def gemm_arch():
@@ -92,10 +87,10 @@ def is_sm107():
 
 def import_gemm_modules(*names):
     """Import the named modules of the kernel package (and ``moe_utils`` last)."""
-    out = []
-    for name in (*names, "moe_utils"):
-        out.append(importlib.import_module(f"{_PKG}.{_MODULE_PATHS.get(name, name)}"))
-    return tuple(out)
+    return tuple(
+        importlib.import_module(f"{_PKG}.{_MODULE_PATHS.get(name, name)}")
+        for name in (*names, "moe_utils")
+    )
 
 
 def import_bf16_kernel(role):
@@ -160,6 +155,22 @@ def prob_view(prob, rows):
     return cute.make_tensor(prob.iterator, cute.make_layout((rows, 1, 1), stride=(1, 1, 1)))
 
 
+def dprob_n_slots(n):
+    """Slots per row of the deterministic routing-weight gradient of a GEMM with n columns: one per
+    N tile. Tiles are scheduled per cluster, so the count rounds up to the cluster's N extent."""
+    cluster_n = CLUSTER_MN[1]
+    return -(-n // (MMA_TILER_MN[1] * cluster_n)) * cluster_n
+
+
+def slots_view(slots, rows, n_slots):
+    """[rows * n_slots] slots as the kernel's (rows, n_slots, 1) tensor."""
+    from cutlass import cute  # pylint: disable=import-outside-toplevel
+
+    return cute.make_tensor(
+        slots.iterator, cute.make_layout((rows, n_slots, 1), stride=(n_slots, 1, rows * n_slots))
+    )
+
+
 def fp8_fake(shape, order):
     """A fake E4M3 operand."""
     import cutlass  # pylint: disable=import-outside-toplevel
@@ -192,19 +203,12 @@ def blockscaled_kwargs(num_experts):
     }
 
 
-def offsets_dtype(int64_offsets):
-    """CuTe dtype of the expert row ends."""
-    import cutlass  # pylint: disable=import-outside-toplevel
-
-    return cutlass.Int64 if int64_offsets else cutlass.Int32
-
-
-def tail_fakes(rows, experts, ws_bytes, int64_offsets=False):
-    """Fake row ends, alpha, prob and workspace operands shared by every launch."""
+def tail_fakes(rows, experts, ws_bytes):
+    """Fake int64 row ends, alpha, prob and workspace operands shared by every launch."""
     import cutlass  # pylint: disable=import-outside-toplevel
 
     return (
-        fake_tensor(offsets_dtype(int64_offsets), (experts,), (0,), 16),
+        fake_tensor(cutlass.Int64, (experts,), (0,), 16),
         fake_tensor(cutlass.Float32, (experts,), (0,), 16),
         fake_tensor(cutlass.Float32, (rows,), (0,), 16),
         fake_tensor(cutlass.Uint8, (ws_bytes,), (0,), 128),
@@ -212,15 +216,16 @@ def tail_fakes(rows, experts, ws_bytes, int64_offsets=False):
 
 
 def register_function(fn_name, compile_fn, what) -> bool:
-    """Compile and register ``fn_name`` unless registered; return whether it is."""
-    try:
-        if tvm_ffi.get_global_func(fn_name, allow_missing=True) is not None:
-            return True
-        if (reason := unsupported_device_reason(what)) is not None:
-            logger.warning("%s", reason)
-            return False
-        tvm_ffi.register_global_func(fn_name, tvm_ffi_function(compile_fn()), override=True)
+    """Compile and register ``fn_name`` unless registered; return whether it is. False means the
+    device is unsupported. A failed compile or import raises, so that it is reported with its cause
+    and retried by the next call."""
+    if tvm_ffi.get_global_func(fn_name, allow_missing=True) is not None:
         return True
-    except Exception as e:  # pylint: disable=broad-exception-caught
-        logger.error("The %s is not available: %s", what, e)
+    if (reason := unsupported_device_reason(what)) is not None:
+        logger.warning("%s", reason)
         return False
+    try:
+        tvm_ffi.register_global_func(fn_name, tvm_ffi_function(compile_fn()), override=True)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        raise RuntimeError(f"The {what} is not available: {e}") from e
+    return True

@@ -29,7 +29,6 @@ from ...ep import (
 )
 from ...distributed_weight import is_distributed_weight
 from ...quantization import Recipe
-from ...tensor.grouped_tensor import GroupedTensor
 from ...tensor.mxfp8_tensor import MXFP8Quantizer
 from ...tensor.storage.grouped_tensor_storage import GroupedTensorStorage
 from ...tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
@@ -101,7 +100,6 @@ class FusedMoE(FusedOperation):
     @classmethod
     def is_supported(cls) -> bool:
         """Whether this fused operation can run on the current system."""
-        # TODO(phuonguyen): gate on the cuDNN FE minimum version once the kernels are upstreamed.
         return _moe_overlap_available()
 
     def __init__(
@@ -122,6 +120,7 @@ class FusedMoE(FusedOperation):
                 raise RuntimeError(f"FusedMoE is not supported: {reason}.")
         self._mxfp8 = recipe is not None
         self._operands = _Mxfp8Operands() if self._mxfp8 else _Bf16Operands()
+        self._weight_quantizers = {1: {}, 3: {}}
         # The dispatch and combine share one EpBuffer (see _unsupported_reason); FusedMoE reads it
         # from self.basic_ops[0].buffer at each forward.
 
@@ -145,7 +144,13 @@ class FusedMoE(FusedOperation):
         fc2_op = self.basic_ops[3]
         topk_idx, topk_weights = basic_op_extra_inputs[0]
 
+        backward = any(ctx.requires_grad for ctx in basic_op_ctxs)
+        self._check_runtime_support(backward)
         buffer = validate_ep_buffer("FusedMoE", self.basic_ops[0].config, self.basic_ops[0].buffer)
+        if buffer.tokens_per_expert.dtype != torch.int64:
+            raise TypeError(
+                f"FusedMoE needs int64 tokens_per_expert, got {buffer.tokens_per_expert.dtype}."
+            )
         input_shape = _validate_dispatch_input(input_, buffer)
         _validate_routing_inputs(topk_idx, topk_weights, device=buffer.device)
         if topk_idx.dtype not in (torch.int32, torch.int64):
@@ -162,19 +167,21 @@ class FusedMoE(FusedOperation):
         device = buffer.device
         hidden = buffer.hidden_dim
         ffn = fc2_op.in_features
-        backward = any(ctx.requires_grad for ctx in basic_op_ctxs)
-        self._check_runtime_support(backward)
         topk_idx = _require_contiguous(topk_idx, "topk_idx")
         topk_weights = _require_contiguous(topk_weights, "topk_weights")
         tokens_per_expert = buffer.tokens_per_expert
-        # The expert layout the GEMMs read, in the counts' dtype: expert 0's start (0), then each
-        # expert's padded row end. Front-pad so the row ends (expert_token_offsets[1:]) start
-        # 16-byte aligned.
-        pad = 16 // tokens_per_expert.element_size() - 1
+        # The int64 expert layout the GEMMs read: expert 0's start (0), then each expert's padded
+        # row end. Front-pad one element so the row ends (expert_token_offsets[1:]) start 16-byte
+        # aligned.
         expert_token_offsets = torch.empty(
-            buffer.num_local_experts + 1 + pad, dtype=tokens_per_expert.dtype, device=device
-        )[pad:]
+            buffer.num_local_experts + 2, dtype=torch.int64, device=device
+        )[1:]
         if buffer.eager:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "Eager FusedMoE reads the recv total on the host and cannot be captured in a"
+                    " CUDA graph; bootstrap EP with recv_capacity_per_rank."
+                )
             # The prepare writes the recv total to pinned host memory, and the expert starts.
             # Launch it first and mark its completion with an event, so the weight and input
             # preparation below overlaps it; only the total read waits.
@@ -221,13 +228,6 @@ class FusedMoE(FusedOperation):
 
     def _check_runtime_support(self, backward: bool) -> None:
         """Raise for a setting that can change between calls and the GEMMs do not support."""
-        # TODO(phuonguyen): drop the deterministic gate once the routing-weight gradient is
-        # reworked to avoid the atomic reduction, which makes it reproducible.
-        if _deterministic_algorithms_required():
-            raise RuntimeError(
-                "FusedMoE does not support deterministic execution: the routing-weight gradient is"
-                " reduced with atomics."
-            )
         # TODO(phuonguyen): revisit once non-BF16 compute dtypes are supported.
         if torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") != torch.bfloat16:
             raise RuntimeError("FusedMoE computes in BF16; keep the autocast dtype BF16.")
@@ -302,16 +302,18 @@ class FusedMoE(FusedOperation):
         or the BF16 weight. Prepared fresh at each forward."""
         fc_op = self.basic_ops[idx]
         if self._mxfp8:
-            return _mxfp8_weight_operands(fc_op, fc_op.num_groups, columnwise)
+            return _mxfp8_weight_operands(
+                fc_op, fc_op.num_groups, columnwise, self._weight_quantizers[idx]
+            )
         return _bf16_weight(fc_op, fc_op.num_groups)
 
-    def fuser_backward(
+    def fuser_backward(  # pylint: disable=unused-argument
         self,
         basic_op_ctxs: list[OperationContext],
         grad_output: torch.Tensor,
         *,
         basic_op_grad_extra_outputs: list[tuple[Optional[torch.Tensor], ...]],
-        **unused,  # pylint: disable=unused-argument
+        **unused,
     ):
         # A later op that also reads the dispatch's routing weights delivers their gradient here;
         # fold it into the routing-weight gradient the dispatch backward scatters to topk_weights.
@@ -346,7 +348,7 @@ class FusedMoE(FusedOperation):
         tex.ep_combine_gemm_bwd(
             buffer.handle_mem, grad_result, gemm_out, recv_weights, expert_token_offsets, w2,
             grad_expert_out, grad_gemm, grad_recv_weights, buffer.top_k, buffer.alignment,
-            buffer.topk_idx_dtype, **fc2_wgrad,
+            buffer.topk_idx_dtype, deterministic=_deterministic_algorithms_required(), **fc2_wgrad,
         )  # fmt: skip
         if fc2_grads is None:
             fc2_grads = grad_params(fc2_op, fc2_ctx, act_out, grad_expert_out, "FC2")
@@ -507,7 +509,8 @@ class FusedMoE(FusedOperation):
         tex.ep_combine_gemm_bwd(
             buffer.handle_mem, grad_result, gemm_out, recv_weights, expert_token_offsets, w2,
             grad_expert_out, grad_gemm, grad_recv_weights, buffer.top_k, buffer.alignment,
-            buffer.topk_idx_dtype, act_out=act_col, symm_input=symm_input, **fc2_wgrad,
+            buffer.topk_idx_dtype, act_out=act_col, symm_input=symm_input,
+            deterministic=_deterministic_algorithms_required(), **fc2_wgrad,
         )  # fmt: skip
 
         grad_tokens = grad_topk = fc1_grads = None
@@ -556,7 +559,8 @@ class _Bf16Operands:
 
     @staticmethod
     def recv_buffers(rows, hidden, ffn, device):
-        """Receive buffers of a fixed capacity: recv tokens, GEMM output and activation output."""
+        """Receive buffers of ``rows`` rows (the recv capacity, or the bucketed total in eager
+        mode): recv tokens, GEMM output and activation output."""
         return (
             torch.empty(rows, hidden, dtype=torch.bfloat16, device=device),
             torch.empty(rows, 2 * ffn, dtype=torch.bfloat16, device=device),
@@ -648,9 +652,7 @@ def _require_contiguous(tensor: torch.Tensor, name: str) -> torch.Tensor:
 
 
 def _bf16_grad_output(grad_output) -> torch.Tensor:
-    """Contiguous BF16 gradient of the combine output."""
-    if isinstance(grad_output, GroupedTensor):
-        raise RuntimeError("FusedMoE does not accept a quantized grad output.")
+    """Contiguous BF16 gradient of the combine output; a quantized gradient is dequantized."""
     return maybe_dequantize(grad_output, torch.bfloat16).contiguous()
 
 
@@ -738,12 +740,14 @@ def _with_columnwise_data(recv_tokens, first_dims, expert_token_offsets, operand
 
 
 def _mxfp8_weight_operands(
-    fc_op: GroupedLinear, num_groups: int, columnwise: bool
+    fc_op: GroupedLinear, num_groups: int, columnwise: bool, quantizer_cache: dict
 ) -> _MxFp8WeightOperands:
     """GEMM operands of the weight quantized to MXFP8, with the columnwise ones when asked; data
     is flat; the bindings shape it as [num_groups, out_features, in_features].
     BF16 weights are quantized with GEMM-swizzled scales; the scales of MXFP8 weight parameters
-    are swizzled into a copy. Each direction is swizzled along its own scaling axis."""
+    are swizzled into a copy. Each direction is swizzled along its own scaling axis.
+    ``quantizer_cache`` keeps the quantizer copy of BF16 weights per direction; a new quantizer of
+    the op, as after a recipe change, replaces it."""
     weight = fc_op.weight
     if weight.quantizer is not None:
         # Only add usages, never drop: later weight updates keep what this op needs.
@@ -753,9 +757,14 @@ def _mxfp8_weight_operands(
         weight = weight.copy()
         tex.grouped_swizzle_for_gemm(weight, rowwise=True, columnwise=columnwise)
     else:
-        quantizer = fc_op.get_quantizer("forward", 1).copy()
-        quantizer.set_usage(rowwise=True, columnwise=columnwise)
-        quantizer.optimize_for_gemm = True
+        base = fc_op.get_quantizer("forward", 1)
+        cached = quantizer_cache.get(columnwise)
+        if cached is None or cached[0] is not base:
+            quantizer = base.copy()
+            quantizer.set_usage(rowwise=True, columnwise=columnwise)
+            quantizer.optimize_for_gemm = True
+            cached = quantizer_cache[columnwise] = (base, quantizer)
+        quantizer = cached[1]
         weight = tex.group_quantize(
             weight.rowwise_data.view(weight.logical_shape), quantizer, num_groups, None
         )
@@ -837,7 +846,11 @@ def _moe_overlap_unsupported_reason(
         They must be MXFP8 and need the ``MXFP8BlockScaling`` recipe.
     """
     if not FusedMoE.is_supported():
-        return "needs SM 10.0, 10.3 or 10.7, NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1"
+        return (
+            "needs SM 10.0, 10.3 or 10.7, TE built with NVTE_WITH_CUTEDSL=1, "
+            "NVTE_ENABLE_CUTEDSL_BACKEND=1, NVTE_MOE_OVERLAP=1 and a cuDNN frontend whose "
+            "grouped kernels take int64 expert offsets (INT64_OFFSETS)"
+        )
     if config.payload_dtype is not torch.bfloat16:
         return "needs a BF16 payload"
     if config.alignment != _TILE:
@@ -959,11 +972,11 @@ _WINDOW = (
 )
 
 
-def fuse_moe_overlap_ops(
+def fuse_moe_overlap_ops(  # pylint: disable=unused-argument
     ops: list[FusibleOperation],
     *,
     recipe=None,
-    **unused,  # pylint: disable=unused-argument
+    **unused,
 ) -> list[FusibleOperation]:
     """Fuse dispatch, grouped MLP and combine. A window that cannot be fused raises when the
     overlap is enabled and keeps the unfused ops otherwise."""
