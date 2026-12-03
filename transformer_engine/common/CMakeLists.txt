@@ -300,6 +300,7 @@ list(APPEND transformer_engine_cuda_sources
      transpose/swap_first_dims.cu
      dropout/dropout.cu
      fused_attn/context_parallel.cu
+     linear_attention/affine_prefix.cu
      fused_attn/kv_cache.cu
      fused_attn/fused_attn_f16_arbitrary_seqlen.cu
      fused_attn/fused_attn_fp8.cu
@@ -368,6 +369,7 @@ list(APPEND transformer_engine_cuda_arch_specific_sources
      cast/mxfp8/requantize_mxfp8.cu
      fused_rope/fused_mla_kv_rope_mxfp8.cu
      gemm/cutlass_grouped_gemm.cu
+     gemm/cutlass_mxfp4_mxfp8_gemm.cu
      hadamard_transform/group_hadamard_transform.cu
      hadamard_transform/graph_safe_group_hadamard_transform.cu
      hadamard_transform/hadamard_transform.cu
@@ -473,6 +475,7 @@ set_property(
 # CUTLASS kernels could cause hang in debug build
 set(CUTLASS_KERNEL_SOURCES
     gemm/cutlass_grouped_gemm.cu
+    gemm/cutlass_mxfp4_mxfp8_gemm.cu
     hadamard_transform/group_hadamard_transform_cast_fusion.cu
     hadamard_transform/group_row_cast_col_hadamard_transform_cast_fusion.cu
     hadamard_transform/hadamard_transform_cast_fusion.cu)
