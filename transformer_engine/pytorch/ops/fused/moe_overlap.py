@@ -868,8 +868,7 @@ def _moe_overlap_unsupported_reason(
     if not FusedMoE.is_supported():
         return (
             "needs SM 10.0, 10.3 or 10.7, TE built with NVTE_WITH_CUTEDSL=1, "
-            "NVTE_ENABLE_CUTEDSL_BACKEND=1, NVTE_MOE_OVERLAP=1 and a cuDNN frontend whose "
-            "grouped kernels take int64 expert offsets (INT64_OFFSETS)"
+            "NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1"
         )
     if config.payload_dtype is not torch.bfloat16:
         return "needs a BF16 payload"

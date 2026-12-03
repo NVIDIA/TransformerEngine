@@ -341,8 +341,7 @@ def get_ep_drop_on_overflow() -> Optional[bool]:
 
 def _moe_overlap_available() -> bool:
     """Whether the overlapped MoE GEMMs can run: SM 10.0, 10.3 or 10.7 (tcgen05 kernels), the
-    CuTeDSL backend built and on, the GEMM path set, and cuDNN FE grouped kernels that take int64
-    expert offsets."""
+    CuTeDSL backend built and on, and the GEMM path set."""
     if not torch.cuda.is_available():
         return False
     if not (
@@ -352,10 +351,7 @@ def _moe_overlap_available() -> bool:
         and cutedsl_backend_built()
     ):
         return False
-    # pylint: disable-next=import-outside-toplevel
-    from .ops.fused.grouped_mlp import _cudnn_frontend_supports_int64_offsets
-
-    return _cudnn_frontend_supports_int64_offsets()
+    return True
 
 
 def _ep_is_eager() -> bool:

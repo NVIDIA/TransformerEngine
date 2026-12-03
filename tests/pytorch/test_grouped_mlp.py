@@ -1837,10 +1837,7 @@ class TestGroupedMLPFusedOp:
         if not device_is_blackwell:
             pytest.skip("Requires Blackwell")
         import cudnn
-        from cudnn.gemm.cutedsl import grouped
 
-        if not getattr(grouped, "INT64_OFFSETS", False):
-            pytest.skip("The cuDNN frontend takes only int32 offsets")
         offsets_dtypes = {}
         for name, key in (
             ("grouped_gemm_glu_wrapper_sm100", "padded_offsets"),
@@ -4870,37 +4867,6 @@ class TestGroupedMLPBf16FusedOp:
                 torch.testing.assert_close(
                     shard.main_grad.bfloat16(), ref_grad[: shard.shape[0]], rtol=0, atol=0
                 )
-
-    def test_int64_offsets(self, monkeypatch) -> None:
-        """int64 cuDNN offsets give the results of int32 ones."""
-        self._skip_unless_bf16_fusion()
-        if not grouped_mlp_module._cudnn_frontend_supports_int64_offsets():
-            pytest.skip("The cuDNN frontend takes only int32 offsets")
-        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
-        num_groups = 2
-        ops = _bf16_mlp_ops(num_groups=num_groups, single_grouped_weight=True)
-        split_sizes, x_ref, probs_ref = _bf16_mlp_inputs(ops, num_groups)
-        dy = torch.randn(x_ref.shape[0], ops[2].out_features, dtype=torch.bfloat16, device="cuda")
-        outs = []
-        for int64_offsets in (False, True):
-            monkeypatch.setattr(
-                grouped_mlp_module,
-                "_cudnn_frontend_supports_int64_offsets",
-                lambda value=int64_offsets: value,
-            )
-            model = te.ops.Sequential(*ops)
-            x = x_ref.clone().requires_grad_(True)
-            probs = probs_ref.clone().requires_grad_(True)
-            for p in model.parameters():
-                p.grad = None
-            y = model(x, split_sizes, probs, split_sizes)
-            y.backward(dy)
-            assert isinstance(model._module_groups[0]._forward_ops[0][0], fused_cls)
-            outs.append((probs.grad, y, x.grad, *(p.grad for p in model.parameters())))
-        # dprob is summed with atomics.
-        torch.testing.assert_close(outs[1][0], outs[0][0], **dtype_tols(torch.bfloat16))
-        for got, want in zip(outs[1][1:], outs[0][1:]):
-            torch.testing.assert_close(got, want, rtol=0, atol=0)
 
     @pytest.mark.parametrize(
         "fc1_scale_bias,fc2_scale_bias,should_fuse",

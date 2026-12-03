@@ -79,17 +79,7 @@ def _cudnn_frontend_version_at_least(min_version: str) -> bool:
 
 def _cudnn_frontend_version_supported() -> bool:
     """Check the minimum cuDNN frontend version for block-scaled grouped MLP."""
-    return _cudnn_frontend_version_at_least("1.31.0") and _cudnn_frontend_supports_int64_offsets()
-
-
-@functools.lru_cache(maxsize=None)
-def _cudnn_frontend_supports_int64_offsets() -> bool:
-    """Whether the cuDNN FE grouped GEMMs take the int64 expert offsets passed to them."""
-    try:
-        from cudnn.gemm.cutedsl import grouped  # pylint: disable=import-outside-toplevel
-    except ImportError:
-        return False
-    return bool(getattr(grouped, "INT64_OFFSETS", False))
+    return _cudnn_frontend_version_at_least("1.31.0")
 
 
 @functools.lru_cache(maxsize=None)
@@ -3698,10 +3688,7 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
         if not (device_arch[0] == 10 and device_arch[1] < 7):
             return False
         # Canonical layouts and device-only offsets need cuDNN frontend PR #1602.
-        if not (
-            _cudnn_frontend_version_at_least(_BF16_MIN_CUDNN_FRONTEND_VERSION)
-            and _cudnn_frontend_supports_int64_offsets()
-        ):
+        if not _cudnn_frontend_version_at_least(_BF16_MIN_CUDNN_FRONTEND_VERSION):
             return False
         try:
             kernels = (
