@@ -114,6 +114,7 @@ reset_rng_states()
 # holding attention activations survive hundreds of tests and exhaust the GPU. The
 # incremental collector was reverted in 3.14.5, so this whole block can go once CI
 # is past 3.14.4.
+# TODO(Charlene): Remove this workaround once the CI image uses Python 3.14.5 or newer.
 _NEEDS_GC_WORKAROUND = (3, 14, 0) <= sys.version_info[:3] < (3, 14, 5)
 
 # Memory left free for the next test to run in.
