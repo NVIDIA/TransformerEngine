@@ -34,13 +34,14 @@
  *    - recv_tokens_per_expert, expert_token_offsets and total_recv_tokens are int64.
  *    - MXFP8: hidden_dim a multiple of 512, ffn_dim a multiple of 256.
  *    - First call per shape compiles its GEMM: run it at warmup, outside CUDA graph capture.
- *    - A group's calls on one stream, same order on every rank. A call throws otherwise.
+ *    - A group's calls on one stream, same order on every rank. This is not checked: a call on
+ *      another stream, or in another order on some rank, can corrupt data or hang.
  *    - A PDL kernel launched after nvte_ep_dispatch_gemm_bwd must wait before it reads the call's
  *      outputs.
  *
  *  SM budgets: NVTEEpGroupConfig *_num_sms fields (ep.h), set at nvte_ep_initialize, not layer_cfg.
- *  Workspace: caller-owned uint8 of the size nvte_ep_overlap_workspace_size returns. Each call resets it
- *  before use, so one buffer can be reused across the group's calls.
+ *  Workspace: caller-owned uint8 of the size nvte_ep_overlap_workspace_size returns, 128-byte
+ *  aligned. Each call resets it before use, so one buffer can be reused across the group's calls.
  */
 
 #ifndef TRANSFORMER_ENGINE_EP_GEMM_H_

@@ -8,7 +8,7 @@ CUDA-graph modes. Launch with torchrun, one process per GPU:
     torchrun --standalone --nproc-per-node=4 bench_moe_overlap.py --precision bf16
 
 The op fuses an MoE MLP (dispatch, GroupedLinear, ScaledSwiGLU, GroupedLinear, combine) so the
-NCCL EP dispatch and combine overlap the expert GEMMs. Requires SM 10.0 or 10.3, an EP group
+NCCL EP dispatch and combine overlap the expert GEMMs. Requires SM 10.0, 10.3 or 10.7, an EP group
 within one NVLink domain, NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1. The defaults match
 the DeepSeek-V3 EP4 shape.
 """

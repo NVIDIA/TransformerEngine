@@ -173,6 +173,7 @@ General
                  frontend package whose CuTeDSL grouped GEMMs take int64 expert offsets. If
                  ``0``, the unfused ops run; if ``1``, a
                  dispatch, grouped MLP and combine sequence that cannot run fused raises an error.
+                 With it set, ``ep_bootstrap`` defaults ``max_num_sms`` to 24 unless ``zero_copy`` is on.
                  With ``NVTE_ALLOW_NONDETERMINISTIC_ALGO=0`` or
                  ``torch.use_deterministic_algorithms(True)``, the fused backward reduces the
                  routing-weight gradient in a fixed order. This needs a per-token scratch of one
