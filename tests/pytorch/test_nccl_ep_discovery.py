@@ -5,6 +5,12 @@
 import pytest
 
 import transformer_engine
+from transformer_engine.common.recipe import (
+    DelayedScaling,
+    Float8CurrentScaling,
+    Format,
+    MXFP8BlockScaling,
+)
 
 
 def _hide_packaged_library(monkeypatch):
@@ -125,6 +131,33 @@ def _overlap_ep_config(**overrides):
         ({}, {"activation": "ScaledGeGLU"}, "SwiGLU"),
         ({}, {"glu_interleave_size": 16}, "glu_interleave_size 32"),
         ({}, {"glu_interleave_size": None}, "glu_interleave_size 32"),
+        ({}, {"recipe": MXFP8BlockScaling()}, None),
+        (
+            {
+                "dispatch_fwd_quant_recipe": MXFP8BlockScaling(),
+                "combine_bwd_quant_recipe": MXFP8BlockScaling(),
+            },
+            {"recipe": MXFP8BlockScaling()},
+            None,
+        ),
+        (
+            {"dispatch_fwd_quant_recipe": Float8CurrentScaling()},
+            {"recipe": MXFP8BlockScaling()},
+            "dispatch_fwd_quant_recipe",
+        ),
+        (
+            {"combine_bwd_quant_recipe": Float8CurrentScaling()},
+            {"recipe": MXFP8BlockScaling()},
+            "combine_bwd_quant_recipe",
+        ),
+        ({}, {"recipe": DelayedScaling()}, "other than MXFP8BlockScaling"),
+        ({}, {"recipe": MXFP8BlockScaling(fp8_format=Format.HYBRID)}, "E4M3"),
+        ({"hidden_dim": 768}, {"recipe": MXFP8BlockScaling()}, "multiple of 512"),
+        (
+            {"dispatch_fwd_quant_recipe": MXFP8BlockScaling()},
+            {},
+            "BF16 FusedMoE cannot use a quantized EP transport recipe",
+        ),
     ],
 )
 def test_moe_overlap_unsupported_reason(monkeypatch, config_overrides, reason_overrides, expected):

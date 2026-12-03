@@ -391,6 +391,46 @@ TYPED_TEST(EPDispatchTest, PrepareAndDispatch) {
   NVTE_CHECK_CUDA(cudaStreamDestroy(stream));
 }
 
+// nvte_ep_prepare writes the padded start row of each local expert to expert_offsets.
+TYPED_TEST(EPDispatchTest, PrepareExpertOffsets) {
+  using Tok = TypeParam;
+  EP_PULL_FIXTURE();
+  for (const size_t alignment : {size_t{0}, size_t{16}}) {
+    EPBuffers<Tok> buf;
+    buf.alloc(num_tokens_, top_k_, hidden_dim_, num_local_experts_,
+              ep_size_, max_tokens_per_rank_, alignment);
+    this->template upload_inputs<Tok>(buf);
+    EPTensors<Tok> t(buf, num_tokens_, top_k_, hidden_dim_, num_local_experts_);
+    DevBuf<int32_t> d_offsets;
+    d_offsets.alloc(num_local_experts_);
+    NVTE_CHECK_CUDA(cudaMemset(d_offsets.get(), 0xFF, d_offsets.bytes()));  // -1: unwritten
+    TensorWrapper offsets(d_offsets.get(), std::vector<size_t>{(size_t)num_local_experts_},
+                          DType::kInt32);
+
+    cudaStream_t stream;
+    NVTE_CHECK_CUDA(cudaStreamCreate(&stream));
+    ASSERT_NO_THROW(nvte_ep_prepare(t.handle_mem.data(), t.topk_idx.data(),
+                                    t.recv_tokens_per_expert.data(), nullptr, offsets.data(),
+                                    &t.layer_cfg_, stream));
+    NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));
+
+    std::vector<int32_t> counts(num_local_experts_), starts(num_local_experts_);
+    NVTE_CHECK_CUDA(cudaMemcpy(counts.data(), buf.recv_tokens_per_expert.get(),
+                               counts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    NVTE_CHECK_CUDA(cudaMemcpy(starts.data(), d_offsets.get(), starts.size() * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost));
+    int32_t expected_start = 0;
+    for (int e = 0; e < num_local_experts_; ++e) {
+      EXPECT_EQ(starts[e], expected_start) << "alignment " << alignment << ", local expert " << e;
+      const int32_t align = static_cast<int32_t>(alignment);
+      expected_start += align > 1 ? (counts[e] + align - 1) / align * align : counts[e];
+    }
+    ASSERT_LE(expected_start, static_cast<int>(buf.recv_capacity));
+    NVTE_CHECK_CUDA(cudaStreamDestroy(stream));
+  }
+  if (g_process_id == 0) printf("  PrepareExpertOffsets: passed (starts follow the counts)\n");
+}
+
 // =============================================================================
 // EPDispatchScaledTest: MXFP8 dispatch routes each token's e8m0 scale row in
 // lockstep with its e4m3 data row.
