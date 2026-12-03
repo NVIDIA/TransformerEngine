@@ -3749,15 +3749,6 @@ def test_grouped_linear_fused_path_cuda_graph_safe(fp8_recipe, bias, monkeypatch
     static_dy = torch.randn(total_tokens, out_features, dtype=dtype, device=device)
     static_out_buf = torch.empty(total_tokens, out_features, dtype=dtype, device=device)
 
-    def _zero_grads():
-        if static_x.grad is not None:
-            static_x.grad.zero_()
-        for param in grouped_linear.parameters():
-            if param.grad is None:
-                param.grad = torch.zeros_like(param)
-            else:
-                param.grad.zero_()
-
     def _train_step(x, dy, out_buf, *, use_graphed):
         with autocast(enabled=use_fp8, recipe=fp8_recipe):
             out = (
@@ -3795,11 +3786,19 @@ def test_grouped_linear_fused_path_cuda_graph_safe(fp8_recipe, bias, monkeypatch
         tols = dict(rtol=0.05, atol=0.05)
     # Older cuBLASLt could fail on the second FP8 block-scaling backward replay.
     replay_count = 2 if isinstance(fp8_recipe, recipe.Float8BlockScaling) else 1
-    for _ in range(replay_count):
-        _zero_grads()
+    for replay in range(replay_count):
+        # A previous replay's returned gradient can alias a static graph output.
+        # Drop the leaf references instead of writing into the graph's buffers.
+        static_x.grad = None
+        grouped_linear.zero_grad(set_to_none=True)
         graph_out = _train_step(static_x, static_dy, static_out_buf, use_graphed=True)
         torch.testing.assert_close(graph_out.float(), expected_out.float(), **tols)
-        torch.testing.assert_close(static_x.grad.float(), expected_x.grad.float(), **tols)
+        torch.testing.assert_close(
+            static_x.grad.float(),
+            expected_x.grad.float(),
+            msg=lambda msg: f"Replay {replay + 1}: {msg}",
+            **tols,
+        )
         for param, ref in zip(grouped_linear.parameters(), reference_grouped_linear.parameters()):
             assert param.grad is not None and ref.grad is not None
             torch.testing.assert_close(param.grad.float(), ref.grad.float(), **tols)
