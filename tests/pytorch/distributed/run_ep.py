@@ -1840,7 +1840,8 @@ class TestMoeEpSequential(_EpTestCase):
     def test_moe_overlap_op_mxfp8(self):
         """Under MXFP8 with MXFP8 EP transport the fused op matches the unfused ops, with weight
         scales that differ across blocks in both directions. The fused op dispatches x and dY in
-        place from the EP dispatch window. An unset config transport runs MXFP8."""
+        place from the EP dispatch window. A config whose dispatch or combine transport is not
+        MXFP8 is rejected."""
         self._require_mxfp8_shapes()
         recipe = MXFP8BlockScaling()
         with mock.patch.object(
@@ -1851,13 +1852,15 @@ class TestMoeEpSequential(_EpTestCase):
             self._check_moe_overlap_op(recipe, recipe)
         for call in fwd.call_args_list + bwd.call_args_list:
             self.assertEqual(call.kwargs["symm_input"], tex.ep_zero_copy_supported())
-        # MXFP8 FusedMoE quantizes the EP transport itself, so an unset config transport fuses.
-        config = self._overlap_config()
-        model = te_ops.Sequential(*self._moe_ops(config, self._make_buffer_from_config(config)))
-        topk_idx, tokens, w = _make_identity_inputs(self.cfg.rank, self.cfg.ep_size)
-        with te.autocast(recipe=recipe):
-            model(tokens, topk_idx, w, topk_idx)
-        self._assert_fusion(model, True)
+        # An EP transport other than MXFP8 with MXFP8 GEMMs is rejected, per direction.
+        for name in ("dispatch_fwd_quant_recipe", "combine_bwd_quant_recipe"):
+            with self.subTest(unset=name):
+                config = replace(self._overlap_config(recipe), **{name: None})
+                reason = _moe_overlap_unsupported_reason(
+                    config, HIDDEN_DIM, params_dtype=torch.bfloat16, glu_interleave_size=32,
+                    single_grouped_weight=True, recipe=recipe,
+                )  # fmt: skip
+                self.assertIn(name, reason or "")
 
     @_eager_test_include
     @_overflow_test_include

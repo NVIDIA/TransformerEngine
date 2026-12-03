@@ -91,7 +91,8 @@ class FusedMoE(FusedOperation):
         with eager receive sizing (no ``recv_capacity_per_rank``) the host is synchronized and it
         cannot be captured.
       - Without a recipe the routing weights are applied in the activation; under
-        ``MXFP8BlockScaling`` the GEMMs and the EP transport run in MXFP8 and the routing weights
+        ``MXFP8BlockScaling`` the GEMMs and the EP transport run in MXFP8 (the config's dispatch
+        and combine transport recipes must both be ``MXFP8BlockScaling``) and the routing weights
         are applied to the second GEMM's output. Either way their gradient goes to the dispatch's
         ``topk_weights``.
       - The weights are prepared for the GEMMs (quantized to MXFP8) at each forward.
@@ -446,14 +447,18 @@ class FusedMoE(FusedOperation):
         expert_token_offsets = fc1_ctx.expert_token_offsets
         grad_result = _bf16_grad_output(grad_output)
         num_tokens = grad_result.shape[0]
-        grad_result, symm_input = operands.dispatch_input(grad_result, device)
+        grad_result, symm_input = operands.grad_input(grad_result, device)
 
         def empty(quantizer, cols):
             return quantizer.make_empty((rows, cols), dtype=torch.bfloat16, device=device)
 
         # The call writes the columnwise grad_expert_out for the FC2 weight gradient.
         grad_expert_out = empty(
-            operands.transport_columnwise if fc2_ctx.weight_requires_grad else operands.transport,
+            (
+                operands.combine_bwd_transport_columnwise
+                if fc2_ctx.weight_requires_grad
+                else operands.combine_bwd_transport
+            ),
             hidden,
         )
         # The columnwise grad_gemm_out feeds the FC1 weight gradient and act_out the FC2 one, so
@@ -472,7 +477,7 @@ class FusedMoE(FusedOperation):
             # Expert slabs of a row-sized MXFP8 tensor with GEMM-swizzled scales.
             return GroupedTensorStorage(
                 shape=(rows, cols), dtype=torch.bfloat16, num_tensors=num_groups,
-                quantizer=operands.transport, data=data, columnwise_data=col_data.view(-1),
+                quantizer=operands.gemm_both, data=data, columnwise_data=col_data.view(-1),
                 scale_inv=scale, columnwise_scale_inv=col_scale, first_dims=first_dims,
                 tensor_offsets=expert_token_offsets.long() * cols, with_gemm_swizzled_scales=True,
             )  # fmt: skip
@@ -589,19 +594,33 @@ class _Mxfp8Operands:
     offload_slots = (0, 1, 2)
 
     def __init__(self) -> None:
-        # Transport tensors have compact scales, GEMM operands GEMM-swizzled ones.
-        self.transport = _mxfp8_quantizer(rowwise=True, columnwise=False, swizzled=False)
-        self.transport_columnwise = _mxfp8_quantizer(rowwise=True, columnwise=True, swizzled=False)
+        # Transport tensors have compact scales, GEMM operands GEMM-swizzled ones. Each direction
+        # has its own transport quantizer, independent of the GEMM operands'.
+        self.dispatch_transport = _mxfp8_quantizer(rowwise=True, columnwise=False, swizzled=False)
+        self.combine_bwd_transport = _mxfp8_quantizer(
+            rowwise=True, columnwise=False, swizzled=False
+        )
+        self.combine_bwd_transport_columnwise = _mxfp8_quantizer(
+            rowwise=True, columnwise=True, swizzled=False
+        )
         self.gemm_rowwise = _mxfp8_quantizer(rowwise=True, columnwise=False, swizzled=True)
         self.gemm_both = _mxfp8_quantizer(rowwise=True, columnwise=True, swizzled=True)
         self.gemm_columnwise = _mxfp8_quantizer(rowwise=False, columnwise=True, swizzled=True)
 
     def dispatch_input(self, input_, device):
-        """Dispatch input quantized to MXFP8, and whether the dispatch reads it in place from a
-        symm-mem window: the quantized rows are in the window whenever it exists, alike on every
-        rank."""
-        window = _sym_dispatch_buffers(device, self.transport)
-        quantized, _ = quantize_for_ep(input_, self.transport, window)
+        """Forward dispatch input quantized to MXFP8, and whether the dispatch reads it in place
+        from a symm-mem window: the quantized rows are in the window whenever it exists, alike on
+        every rank."""
+        return self._transport_input(input_, self.dispatch_transport, device)
+
+    def grad_input(self, grad, device):
+        """Backward combine input (the result gradient), as ``dispatch_input``."""
+        return self._transport_input(grad, self.combine_bwd_transport, device)
+
+    @staticmethod
+    def _transport_input(input_, quantizer, device):
+        window = _sym_dispatch_buffers(device, quantizer)
+        quantized, _ = quantize_for_ep(input_, quantizer, window)
         return quantized, window is not None
 
     @staticmethod
@@ -612,7 +631,7 @@ class _Mxfp8Operands:
     def recv_buffers(self, rows, hidden, ffn, device):
         """MXFP8 recv tokens, BF16 GEMM output and MXFP8 activation output."""
         return (
-            self.transport.make_empty((rows, hidden), dtype=torch.bfloat16, device=device),
+            self.dispatch_transport.make_empty((rows, hidden), dtype=torch.bfloat16, device=device),
             torch.empty(rows, 2 * ffn, dtype=torch.bfloat16, device=device),
             self.gemm_rowwise.make_empty((rows, ffn), dtype=torch.bfloat16, device=device),
         )
@@ -728,7 +747,7 @@ def _with_columnwise_data(recv_tokens, first_dims, expert_token_offsets, operand
     rows, hidden = recv_tokens._rowwise_data.shape
     grouped = GroupedTensorStorage(
         shape=(rows, hidden), dtype=torch.bfloat16, num_tensors=first_dims.numel(),
-        quantizer=operands.transport, data=recv_tokens._rowwise_data.view(-1),
+        quantizer=operands.dispatch_transport, data=recv_tokens._rowwise_data.view(-1),
         scale_inv=recv_tokens._rowwise_scale_inv.view(-1), first_dims=first_dims,
         tensor_offsets=expert_token_offsets.long() * hidden,
     )  # fmt: skip
@@ -840,7 +859,8 @@ def _moe_overlap_unsupported_reason(
         ``single_grouped_weight`` of the GroupedLinear ops.
     recipe : Recipe, optional
         Quantization recipe the ops run under, ``None`` for BF16. Under ``MXFP8BlockScaling`` the
-        EP transport is MXFP8; ``config``'s transport recipes must be MXFP8BlockScaling or unset.
+        EP transport of each direction is MXFP8, so ``config``'s ``dispatch_fwd_quant_recipe`` and
+        ``combine_bwd_quant_recipe`` must both be MXFP8BlockScaling.
     primary_weights_in_fp8 : bool, default = ``False``
         Whether the GroupedLinear weights are quantized parameters (``quantized_model_init``).
         They must be MXFP8 and need the ``MXFP8BlockScaling`` recipe.
@@ -862,16 +882,12 @@ def _moe_overlap_unsupported_reason(
             return "quantized GEMMs other than MXFP8BlockScaling are not supported"
         if recipe.fp8_format != Format.E4M3 or recipe.backward_override is not None:
             return "MXFP8 needs fp8_format E4M3 and no backward_override"
-        # MXFP8 FusedMoE quantizes the EP transport itself, so the transport recipes need not be
-        # set; if set they must be MXFP8, not a different recipe.
-        if any(
-            r is not None and not isinstance(r, MXFP8BlockScaling)
-            for r in (config.dispatch_fwd_quant_recipe, config.combine_bwd_quant_recipe)
-        ):
-            return (
-                "MXFP8 FusedMoE uses MXFP8 EP transport; dispatch_fwd_quant_recipe and"
-                " combine_bwd_quant_recipe must be MXFP8BlockScaling or unset"
-            )
+        for name in ("dispatch_fwd_quant_recipe", "combine_bwd_quant_recipe"):
+            if not isinstance(getattr(config, name), MXFP8BlockScaling):
+                return (
+                    f"MXFP8 FusedMoE needs {name} to be MXFP8BlockScaling; an EP transport"
+                    " other than MXFP8 with MXFP8 GEMMs is not supported yet"
+                )
         if config.hidden_dim % 512 != 0 or ffn_hidden_size % _TILE != 0:
             return f"MXFP8 needs hidden_dim a multiple of 512 and ffn_hidden_size of {_TILE}"
     elif (
