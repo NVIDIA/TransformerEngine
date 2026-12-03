@@ -52,6 +52,14 @@ def _require_sm100(*required_ops):
     return dsa
 
 
+def _indexer_scores_reference(q, keys, weights, relu_scale=1.0):
+    """Weighted ReLU scores with leading axes broadcast across queries."""
+    dots = jnp.einsum("...hd,...kd->...hk", q.astype(jnp.float32), keys.astype(jnp.float32))
+    return jnp.einsum(
+        "...hk,...h->...k", jax.nn.relu(dots) * relu_scale, weights.astype(jnp.float32)
+    )
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize("head_dim", [128, 512])
 def test_csa_compressor_vjp(head_dim):
@@ -100,30 +108,98 @@ def test_csa_compressor_vjp(head_dim):
 
 
 @pytest.mark.L0
-def test_dsa_indexer_forward():
-    _require_sm100("indexer_forward_jax")
-    key = jax.random.key(4)
-    q = jax.random.normal(key, (1, 16, 64, 128), jnp.bfloat16)
-    k = jax.random.normal(jax.random.fold_in(key, 1), (1, 4, 1, 128), jnp.bfloat16)
-    weights = jax.random.normal(jax.random.fold_in(key, 2), (1, 16, 64), jnp.bfloat16)
+@pytest.mark.parametrize(
+    "qkv_format,case",
+    [
+        pytest.param("bshd", None, id="BSHD"),
+        pytest.param("thd", (21, 33), id="THD-unaligned"),
+        pytest.param("thd", (3, 33), id="THD-no-keys"),
+    ],
+)
+def test_dsa_indexer_forward(qkv_format, case):
+    dsa = _require_sm100("indexer_forward_jax")
     scale = 128**-0.5
+    kwargs = {}
+    if qkv_format == "bshd":
+        key = jax.random.key(4)
+        q = jax.random.normal(key, (1, 16, 64, 128), jnp.bfloat16)
+        k = jax.random.normal(jax.random.fold_in(key, 1), (1, 4, 1, 128), jnp.bfloat16)
+        w = jax.random.normal(jax.random.fold_in(key, 2), (1, 16, 64), jnp.bfloat16)
 
-    def reference(q_, k_, weights_):
-        dots = jnp.einsum("bshd,bwkd->bhsw", q_.astype(jnp.float32), k_.astype(jnp.float32))
-        scores = jnp.einsum(
-            "bhsw,bsh->bsw", jax.nn.relu(dots) * scale, weights_.astype(jnp.float32)
+        lengths = (q.shape[1],) * q.shape[0]
+        counts = (k.shape[1],) * k.shape[0]
+        bound = k.shape[1]
+
+    else:
+        required = {"cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k"}
+        if not required.issubset(signature(dsa.indexer_forward_jax).parameters):
+            pytest.skip("installed cuDNN Frontend lacks THD indexer forward")
+        from transformer_engine.jax.attention import SequenceDescriptor
+
+        lengths = case
+        counts = [n // 4 for n in lengths]
+        descriptor = SequenceDescriptor.from_seqlens_and_offsets(
+            (jnp.array([[*lengths, -1]], jnp.int32), jnp.array([[*counts, -1]], jnp.int32)),
+            (
+                jnp.array([[0, lengths[0], sum(lengths), -1]], jnp.int32),
+                jnp.array([[0, counts[0], sum(counts), -1]], jnp.int32),
+            ),
         )
-        q_pos = jnp.arange(q_.shape[1])[:, None]
-        block_ends = 4 * (jnp.arange(k_.shape[1])[None, :] + 1)
-        return jnp.where(block_ends <= q_pos + 1, scores, -jnp.inf)
+        key = jax.random.key(19)
+        q = jax.random.normal(key, (sum(lengths) + 1, 64, 128), jnp.bfloat16).at[-1].set(jnp.nan)
+        k = (
+            jax.random.normal(jax.random.fold_in(key, 1), (sum(counts) + 1, 1, 128), jnp.bfloat16)
+            .at[-1]
+            .set(jnp.nan)
+        )
+        w = (
+            jax.random.normal(jax.random.fold_in(key, 2), q.shape[:2], jnp.bfloat16)
+            .at[-1]
+            .set(jnp.nan)
+        )
+        bound = (max(lengths) + 3) // 4
+        kwargs = dict(sequence_descriptor=descriptor, max_seqlen_q=max(lengths), max_seqlen_k=bound)
 
-    got = dsa_indexer(q, k, weights, ratio=4, sm_scale=scale)
-    expected = reference(q, k, weights)
+    def reference(x, y, z):
+        # Flatten only oracle views; native inputs retain their BSHD/THD layouts.
+        width = (bound + 3) // 4 * 4
+        output_shape = (*x.shape[:-2], width)
+        x = x.reshape(-1, 64, 128)
+        y = y.reshape(-1, 1, 128)
+        z = z.reshape(-1, 64)
+        rows = []
+        qs = ks = 0
+        for nq, nk in zip(lengths, counts):
+            score = _indexer_scores_reference(
+                x[qs : qs + nq], y[ks : ks + nk, 0], z[qs : qs + nq], relu_scale=scale
+            )
+            visible = 4 * (jnp.arange(nk)[None] + 1) <= jnp.arange(nq)[:, None] + 1
+            rows.append(
+                jnp.pad(
+                    jnp.where(visible, score, -jnp.inf),
+                    ((0, 0), (0, width - nk)),
+                    constant_values=-jnp.inf,
+                )
+            )
+            qs, ks = qs + nq, ks + nk
+        return jnp.pad(
+            jnp.concatenate(rows), ((0, x.shape[0] - qs), (0, 0)), constant_values=-jnp.inf
+        ).reshape(output_shape)
+
+    def native(x, y, z):
+        return dsa_indexer(x, y, z, ratio=4, sm_scale=scale, **kwargs)
+
+    got = jax.jit(native)(q, k, w) if qkv_format == "thd" else native(q, k, w)
+    expected = reference(q, k, w)
     np.testing.assert_array_equal(np.isfinite(got), np.isfinite(expected))
-    valid = jnp.isfinite(got)
+    valid = np.isfinite(expected)
     np.testing.assert_allclose(
-        np.asarray(got[valid]), np.asarray(expected[valid]), atol=2e-5, rtol=2e-5
+        np.asarray(got)[valid], np.asarray(expected)[valid], atol=2e-5, rtol=2e-5
     )
+    if qkv_format == "thd":
+        # Alter only the second segment: first-segment scores must remain unchanged.
+        altered = native(q.at[lengths[0] : sum(lengths)].multiply(2), k, w)
+        np.testing.assert_array_equal(got[: lengths[0]], altered[: lengths[0]])
 
 
 @pytest.mark.L0
@@ -253,222 +329,128 @@ def test_batched_csa_kernels_compound_fsdp_ep_batch_sharding():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("lengths", [(21, 33), (3, 33)])
-def test_indexer_thd_forward_and_segment_isolation(lengths):
-    dsa = _require_sm100("indexer_forward_jax")
-    required = {"cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k"}
-    if not required.issubset(signature(dsa.indexer_forward_jax).parameters):
-        pytest.skip("installed cuDNN Frontend lacks THD indexer forward")
-    from transformer_engine.jax.attention import SequenceDescriptor
-
-    counts = [n // 4 for n in lengths]
-    descriptor = SequenceDescriptor.from_seqlens_and_offsets(
-        (jnp.array([[*lengths, -1]], jnp.int32), jnp.array([[*counts, -1]], jnp.int32)),
-        (
-            jnp.array([[0, lengths[0], sum(lengths), -1]], jnp.int32),
-            jnp.array([[0, counts[0], sum(counts), -1]], jnp.int32),
-        ),
-    )
-    key = jax.random.key(19)
-    q = jax.random.normal(key, (sum(lengths) + 1, 64, 128), jnp.bfloat16).at[-1].set(jnp.nan)
-    k = (
-        jax.random.normal(jax.random.fold_in(key, 1), (sum(counts) + 1, 1, 128), jnp.bfloat16)
-        .at[-1]
-        .set(jnp.nan)
-    )
-    w = jax.random.normal(jax.random.fold_in(key, 2), q.shape[:2], jnp.bfloat16).at[-1].set(jnp.nan)
-    bound = (max(lengths) + 3) // 4
-
-    def packed(x, y, z):
-        return dsa_indexer(
-            x,
-            y,
-            z,
-            sm_scale=128**-0.5,
-            sequence_descriptor=descriptor,
-            max_seqlen_q=max(lengths),
-            max_seqlen_k=bound,
-        )
-
-    def reference(x, y, z):
-        rows = []
-        qs = ks = 0
-        for nq, nk in zip(lengths, counts):
-            dots = jnp.einsum(
-                "thd,kd->thk",
-                x[qs : qs + nq].astype(jnp.float32),
-                y[ks : ks + nk, 0].astype(jnp.float32),
-            )
-            score = jnp.einsum(
-                "thk,th->tk", jax.nn.relu(dots) * 128**-0.5, z[qs : qs + nq].astype(jnp.float32)
-            )
-            visible = 4 * (jnp.arange(nk)[None] + 1) <= jnp.arange(nq)[:, None] + 1
-            rows.append(
-                jnp.pad(
-                    jnp.where(visible, score, -jnp.inf),
-                    ((0, 0), (0, (bound + 3) // 4 * 4 - nk)),
-                    constant_values=-jnp.inf,
-                )
-            )
-            qs, ks = qs + nq, ks + nk
-        return jnp.pad(jnp.concatenate(rows), ((0, 1), (0, 0)), constant_values=-jnp.inf)
-
-    got, expected = jax.jit(packed)(q, k, w), reference(q, k, w)
-    np.testing.assert_array_equal(np.isfinite(got), np.isfinite(expected))
-    valid = np.isfinite(expected)
-    np.testing.assert_allclose(
-        np.asarray(got)[valid], np.asarray(expected)[valid], atol=2e-5, rtol=2e-5
-    )
-    # Alter only the second segment: first-segment scores must remain unchanged.
-    altered = packed(q.at[lengths[0] : sum(lengths)].multiply(2), k, w)
-    np.testing.assert_array_equal(got[: lengths[0]], altered[: lengths[0]])
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize("batch", [1, 2])
-def test_dsa_indexer_sparse_kl_loss_native_gradients(batch):
+@pytest.mark.parametrize(
+    "qkv_format,case",
+    [
+        pytest.param("bshd", 1, id="BSHD-B1"),
+        pytest.param("bshd", 2, id="BSHD-B2"),
+        pytest.param("thd", ((7, 0, 13, 2, 0), (1, 0, 3, 0, 0)), id="THD-mixed"),
+        pytest.param("thd", ((0, 0), (0, 0)), id="THD-all-empty"),
+    ],
+)
+def test_dsa_indexer_sparse_kl_loss_native_gradients(qkv_format, case):
     from transformer_engine.jax.deepseek_v4 import dsa_indexer_sparse_kl_loss
 
     dsa = _require_sm100("indexer_backward_jax")
     if "clip_log" not in signature(dsa.indexer_backward_jax).parameters:
         pytest.skip("installed cuDNN Frontend lacks unclipped indexer backward")
-    key = jax.random.key(31)
-    q = jax.random.normal(key, (batch, 16, 64, 128), jnp.bfloat16)
-    k = jax.random.normal(jax.random.fold_in(key, 1), (batch, 32, 1, 128), jnp.bfloat16)
-    w = jax.random.normal(jax.random.fold_in(key, 2), (batch, 16, 64), jnp.bfloat16)
-    ids = jnp.broadcast_to(jnp.arange(512), (batch, 16, 512))
-    valid = ids < (jnp.arange(16)[None, :, None] % 9)
-    ids = jnp.where(valid, ids, -1).astype(jnp.int32)
-    target = jnp.where(valid, 0.7 / jnp.maximum(valid.sum(-1, keepdims=True), 1), 0).astype(
-        jnp.float32
-    )
-    scale, coefficient, upstream = 0.17, 0.4, 1.7
-    count = jnp.maximum(jnp.sum(valid.any(-1)), 1)
+    kwargs = {}
+    if qkv_format == "bshd":
+        batch = case
+        key = jax.random.key(31)
+        q = jax.random.normal(key, (batch, 16, 64, 128), jnp.bfloat16)
+        k = jax.random.normal(jax.random.fold_in(key, 1), (batch, 32, 1, 128), jnp.bfloat16)
+        w = jax.random.normal(jax.random.fold_in(key, 2), (batch, 16, 64), jnp.bfloat16)
+        ids = jnp.broadcast_to(jnp.arange(512), (batch, 16, 512))
+        valid = ids < (jnp.arange(16)[None, :, None] % 9)
+        ids = jnp.where(valid, ids, -1).astype(jnp.int32)
+        target = jnp.where(valid, 0.7 / jnp.maximum(valid.sum(-1, keepdims=True), 1), 0).astype(
+            jnp.float32
+        )
+        scale, coefficient, upstream = 0.17, 0.4, 1.7
+        factor = upstream * coefficient
+        count = jnp.maximum(jnp.sum(valid.any(-1)), 1)
+        before = [np.asarray(x).copy() for x in (q, k, w, target)]
 
-    def scores(x, y, weights):
-        dots = jnp.einsum("bshd,bkd->bshk", x.astype(jnp.float32), y[:, :, 0].astype(jnp.float32))
-        return jnp.einsum("bshk,bsh->bsk", jax.nn.relu(dots), weights.astype(jnp.float32)) * scale
+        def scores(x, y, weights):
+            return _indexer_scores_reference(x, y[:, None, :, 0, :], weights) * scale
+
+    else:
+        required = {"cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k"}
+        if not required.issubset(signature(dsa.indexer_backward_jax).parameters):
+            pytest.skip("installed cuDNN Frontend lacks unclipped THD indexer backward")
+        from transformer_engine.jax.attention import SequenceDescriptor
+
+        lengths, counts = case
+        cq = np.cumsum((0,) + lengths).astype(np.int32)
+        ck = np.cumsum((0,) + counts).astype(np.int32)
+        tq, tk, width = int(cq[-1]) + 3, int(ck[-1]) + 2, 4
+        key = jax.random.key(73)
+        q = jax.random.normal(key, (tq, 64, 128), jnp.bfloat16).at[cq[-1] :].set(jnp.nan)
+        k = (
+            jax.random.normal(jax.random.fold_in(key, 1), (tk, 1, 128), jnp.bfloat16)
+            .at[ck[-1] :]
+            .set(jnp.nan)
+        )
+        w = (
+            (jax.random.normal(jax.random.fold_in(key, 2), (tq, 64), jnp.bfloat16) * 0.125)
+            .at[cq[-1] :]
+            .set(jnp.nan)
+        )
+        descriptor = SequenceDescriptor.from_seqlens_and_offsets(
+            (jnp.array([lengths], jnp.int32), jnp.array([counts], jnp.int32)),
+            (jnp.array(cq[None]), jnp.array(ck[None])),
+        )
+        kwargs = dict(
+            sequence_descriptor=descriptor,
+            max_seqlen_q=max(max(lengths), 1),
+            max_seqlen_k=width,
+        )
+        # Independent host construction maps selected columns to packed K for the oracle.
+        row_counts = np.zeros(tq, np.int32)
+        row_starts = np.zeros(tq, np.int32)
+        for i in range(len(lengths)):
+            row_counts[cq[i] : cq[i + 1]] = counts[i]
+            row_starts[cq[i] : cq[i + 1]] = ck[i]
+        valid_cols = jnp.arange(width)[None] < jnp.array(row_counts)[:, None]
+        ids = jnp.broadcast_to(jnp.arange(512), (tq, 512))
+        valid = ids < jnp.array(row_counts)[:, None]
+        valid = valid.at[0].set(False)
+        ids = jnp.where(valid, ids, -1).at[:, -1].set(jnp.array(row_counts)).astype(jnp.int32)
+        # Invalid selected slots and physical capacity are poisoned deliberately.
+        target = jnp.where(
+            valid, 0.7 / jnp.maximum(valid.sum(-1, keepdims=True), 1), jnp.nan
+        ).astype(jnp.float32)
+        scale, factor, count = 0.13, 0.37, 1
+
+        def scores(x, y, weights):
+            active = jnp.any(valid_cols, -1)
+            x = jnp.where(active[:, None, None], x, 0).astype(jnp.float32)
+            weights = jnp.where(active[:, None], weights, 0).astype(jnp.float32)
+            columns = jnp.array(row_starts)[:, None] + jnp.arange(width)[None]
+            keys = y[jnp.clip(columns, 0, tk - 1), 0].astype(jnp.float32)
+            keys = jnp.where(valid_cols[:, :, None], keys, 0)
+            logits = _indexer_scores_reference(x, keys, weights) * scale
+            return jnp.where(valid_cols, logits, jnp.nan)
 
     def reference(x, y, weights, teacher):
-        selected = jnp.take_along_axis(scores(x, y, weights), jnp.maximum(ids, 0), axis=-1)
+        # These synthetic selections need not satisfy forward's causal block mask.
+        raw_scores = scores(x, y, weights)
+        selected = jnp.take_along_axis(raw_scores, jnp.clip(ids, 0, raw_scores.shape[-1] - 1), -1)
         logits = jnp.where(valid, selected, -jnp.inf)
         logits = jnp.where(valid.any(-1, keepdims=True), logits, 0)
         log_probs = jnp.where(valid, jax.nn.log_softmax(logits), 0)
-        teacher = jax.lax.stop_gradient(teacher)
+        teacher = jax.lax.stop_gradient(jnp.where(valid, teacher, 0))
         return (
-            upstream
-            * coefficient
+            factor
             / count
             * jnp.sum(jnp.where(teacher > 0, teacher * (jnp.log(teacher + 1e-8) - log_probs), 0))
         )
 
     def native(x, y, weights, teacher):
-        detached_scores = jax.lax.stop_gradient(scores(x, y, weights))
         return (
-            upstream
-            * coefficient
+            factor
             / count
             * dsa_indexer_sparse_kl_loss(
-                x, y, weights, detached_scores, ids, teacher, sm_scale=scale
+                x,
+                y,
+                weights,
+                jax.lax.stop_gradient(scores(x, y, weights)),
+                ids,
+                teacher,
+                sm_scale=scale,
+                **kwargs,
             )
-        )
-
-    before = [np.asarray(x).copy() for x in (q, k, w, target)]
-    with Mesh(np.array(jax.devices()[:1]), ("data",)):
-        got_value, got = jax.jit(jax.value_and_grad(native, argnums=(0, 1, 2, 3)))(q, k, w, target)
-        ref_value, expected = jax.jit(jax.value_and_grad(reference, argnums=(0, 1, 2, 3)))(
-            q, k, w, target
-        )
-    np.testing.assert_allclose(np.asarray(got_value), np.asarray(ref_value), atol=2e-5, rtol=2e-5)
-    for actual, ref in zip(got[:3], expected[:3], strict=True):
-        a, b = np.asarray(actual, np.float32).ravel(), np.asarray(ref, np.float32).ravel()
-        cosine = a @ b / (np.linalg.norm(a) * np.linalg.norm(b))
-        rms_relative = np.linalg.norm(a - b) / np.linalg.norm(b)
-        assert cosine >= 0.999 and rms_relative <= 0.02, (cosine, rms_relative)
-    np.testing.assert_array_equal(np.asarray(got[3]), np.zeros(target.shape, np.float32))
-    for original, operand in zip(before, (q, k, w, target), strict=True):
-        np.testing.assert_array_equal(original, np.asarray(operand))
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize("lengths,counts", [((7, 0, 13, 2, 0), (1, 0, 3, 0, 0)), ((0, 0), (0, 0))])
-def test_dsa_indexer_sparse_kl_loss_thd_native_gradients(lengths, counts):
-    from transformer_engine.jax.attention import SequenceDescriptor
-    from transformer_engine.jax.deepseek_v4 import dsa_indexer_sparse_kl_loss
-
-    dsa = _require_sm100("indexer_backward_jax")
-    required = {"clip_log", "cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k"}
-    if not required.issubset(signature(dsa.indexer_backward_jax).parameters):
-        pytest.skip("installed cuDNN Frontend lacks unclipped THD indexer backward")
-    cq = np.cumsum((0,) + lengths).astype(np.int32)
-    ck = np.cumsum((0,) + counts).astype(np.int32)
-    tq, tk, width = int(cq[-1]) + 3, int(ck[-1]) + 2, 4
-    key = jax.random.key(73)
-    q = jax.random.normal(key, (tq, 64, 128), jnp.bfloat16).at[cq[-1] :].set(jnp.nan)
-    k = (
-        jax.random.normal(jax.random.fold_in(key, 1), (tk, 1, 128), jnp.bfloat16)
-        .at[ck[-1] :]
-        .set(jnp.nan)
-    )
-    w = (
-        (jax.random.normal(jax.random.fold_in(key, 2), (tq, 64), jnp.bfloat16) * 0.125)
-        .at[cq[-1] :]
-        .set(jnp.nan)
-    )
-    descriptor = SequenceDescriptor.from_seqlens_and_offsets(
-        (jnp.array([lengths], jnp.int32), jnp.array([counts], jnp.int32)),
-        (jnp.array(cq[None]), jnp.array(ck[None])),
-    )
-    # Independent host construction maps selected columns to packed K for the oracle.
-    row_counts = np.zeros(tq, np.int32)
-    row_starts = np.zeros(tq, np.int32)
-    for i in range(len(lengths)):
-        row_counts[cq[i] : cq[i + 1]] = counts[i]
-        row_starts[cq[i] : cq[i + 1]] = ck[i]
-    valid_cols = jnp.arange(width)[None] < jnp.array(row_counts)[:, None]
-    ids = jnp.broadcast_to(jnp.arange(512), (tq, 512))
-    valid = ids < jnp.array(row_counts)[:, None]
-    valid = valid.at[0].set(False)
-    ids = jnp.where(valid, ids, -1).at[:, -1].set(jnp.array(row_counts)).astype(jnp.int32)
-    # Invalid selected slots and physical capacity are poisoned deliberately.
-    target = jnp.where(valid, 0.7 / jnp.maximum(valid.sum(-1, keepdims=True), 1), jnp.nan).astype(
-        jnp.float32
-    )
-    scale, factor = 0.13, 0.37
-
-    def scores(x, y, weights):
-        active = jnp.any(valid_cols, -1)
-        x = jnp.where(active[:, None, None], x, 0).astype(jnp.float32)
-        weights = jnp.where(active[:, None], weights, 0).astype(jnp.float32)
-        columns = jnp.array(row_starts)[:, None] + jnp.arange(width)[None]
-        keys = y[jnp.clip(columns, 0, tk - 1), 0].astype(jnp.float32)
-        keys = jnp.where(valid_cols[:, :, None], keys, 0)
-        dots = jnp.einsum("qhd,qkd->qhk", x, keys)
-        logits = jnp.einsum("qhk,qh->qk", jax.nn.relu(dots), weights) * scale
-        return jnp.where(valid_cols, logits, jnp.nan)
-
-    def reference(x, y, weights, teacher):
-        selected = jnp.take_along_axis(scores(x, y, weights), jnp.clip(ids, 0, width - 1), -1)
-        logits = jnp.where(valid, selected, -jnp.inf)
-        logits = jnp.where(valid.any(-1, keepdims=True), logits, 0)
-        log_probs = jnp.where(valid, jax.nn.log_softmax(logits), 0)
-        teacher = jax.lax.stop_gradient(jnp.where(valid, teacher, 0))
-        return factor * jnp.sum(
-            jnp.where(teacher > 0, teacher * (jnp.log(teacher + 1e-8) - log_probs), 0)
-        )
-
-    def native(x, y, weights, teacher):
-        return factor * dsa_indexer_sparse_kl_loss(
-            x,
-            y,
-            weights,
-            jax.lax.stop_gradient(scores(x, y, weights)),
-            ids,
-            teacher,
-            sm_scale=scale,
-            sequence_descriptor=descriptor,
-            max_seqlen_q=max(max(lengths), 1),
-            max_seqlen_k=width,
         )
 
     with Mesh(np.array(jax.devices()[:1]), ("data",)):
@@ -476,14 +458,20 @@ def test_dsa_indexer_sparse_kl_loss_thd_native_gradients(lengths, counts):
         expected_value, expected = jax.jit(jax.value_and_grad(reference, argnums=(0, 1, 2, 3)))(
             q, k, w, target
         )
-    np.testing.assert_allclose(value, expected_value, atol=2e-5, rtol=2e-5)
-    for got, ref in zip(actual, expected, strict=True):
+    np.testing.assert_allclose(np.asarray(value), np.asarray(expected_value), atol=2e-5, rtol=2e-5)
+    for got, ref in zip(actual[:3], expected[:3], strict=True):
         a, r = np.asarray(got, np.float32).ravel(), np.asarray(ref, np.float32).ravel()
         assert np.isfinite(a).all()
         if np.any(r):
-            assert a @ r / (np.linalg.norm(a) * np.linalg.norm(r)) >= 0.999
-            assert np.linalg.norm(a - r) / np.linalg.norm(r) <= 0.02
+            cosine = a @ r / (np.linalg.norm(a) * np.linalg.norm(r))
+            rms_relative = np.linalg.norm(a - r) / np.linalg.norm(r)
+            assert cosine >= 0.999 and rms_relative <= 0.02, (cosine, rms_relative)
         else:
             np.testing.assert_array_equal(a, np.zeros_like(a))
-    for got, end in zip(actual[:3], (cq[-1], ck[-1], cq[-1]), strict=True):
-        np.testing.assert_array_equal(np.asarray(got[end:]), 0)
+    np.testing.assert_array_equal(np.asarray(actual[3]), np.zeros(target.shape, np.float32))
+    if qkv_format == "thd":
+        for got, end in zip(actual[:3], (cq[-1], ck[-1], cq[-1]), strict=True):
+            np.testing.assert_array_equal(np.asarray(got[end:]), 0)
+    else:
+        for original, operand in zip(before, (q, k, w, target), strict=True):
+            np.testing.assert_array_equal(original, np.asarray(operand))
