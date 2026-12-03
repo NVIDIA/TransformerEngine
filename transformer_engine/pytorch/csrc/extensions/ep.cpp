@@ -1059,6 +1059,7 @@ void ep_combine_gemm_fwd(at::Tensor handle_mem, py::object gemm_in, at::Tensor e
   auto handle_mem_te = makeTransformerEngineTensor(handle_mem);
   TensorWrapper recv_topk_weights_te;
   if (recv_topk_weights.has_value()) {
+    check_dense_cuda(*recv_topk_weights, "recv_topk_weights");
     recv_topk_weights_te = makeTransformerEngineTensor(*recv_topk_weights);
   }
   auto expert_token_offsets_te = makeTransformerEngineTensor(expert_token_offsets);
@@ -1176,6 +1177,8 @@ void ep_dispatch_gemm_bwd(at::Tensor handle_mem, py::object grad_gemm_out,
   NVTE_CHECK(grad_recv_tokens.is_contiguous(), "grad_recv_tokens must be contiguous");
   check_dense_cuda(expert_token_offsets, "expert_token_offsets");
   check_dense_cuda(grad_recv_topk_weights, "grad_recv_topk_weights");
+  check_dense_cuda(grad_tokens, "grad_tokens");
+  check_dense_cuda(grad_topk_weights, "grad_topk_weights");
   const bool mxfp8 = is_mxfp8_object(grad_gemm_out);
   NVTE_CHECK(is_mxfp8_object(weight) == mxfp8 &&
                  (!wgrad_input.has_value() || is_mxfp8_object(*wgrad_input) == mxfp8),

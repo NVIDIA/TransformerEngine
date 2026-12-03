@@ -2402,6 +2402,63 @@ class TestMoeEpSequential(_EpTestCase):
 
     @_mxfp8_align_test
     @_overlap_test
+    def test_moe_overlap_rejects_strided_outputs(self):
+        """The native overlapped calls reject strided tensors they read or write through a raw
+        pointer, for callers that bypass FusedMoE."""
+        self._require_moe_overlap()
+        device = self.cfg.device
+        buffer = self._make_buffer_from_config(self._overlap_config())
+        rows = buffer.recv_capacity_per_rank or 2 * OVERLAP_ALIGNMENT
+        ffn = 256
+        bf16 = {"dtype": torch.bfloat16, "device": device}
+        offsets = torch.zeros(NUM_LOCAL_EXPERTS + 2, dtype=torch.int64, device=device)[1:]
+
+        def strided(*shape, dtype):
+            return torch.zeros(*shape, 2, dtype=dtype, device=device)[..., 0]
+
+        with self.assertRaisesRegex(RuntimeError, "recv_topk_weights must be a contiguous"):
+            tex.ep_combine_gemm_fwd(
+                buffer.handle_mem,
+                torch.zeros(rows, ffn, **bf16),
+                offsets,
+                torch.zeros(NUM_LOCAL_EXPERTS, HIDDEN_DIM, ffn, **bf16),
+                torch.zeros(rows, HIDDEN_DIM, **bf16),
+                torch.zeros(TOKENS_PER_RANK, HIDDEN_DIM, **bf16),
+                TOP_K,
+                OVERLAP_ALIGNMENT,
+                torch.int64,
+                strided(rows, dtype=torch.float32),
+            )
+        for name, grad_tokens, grad_topk in (
+            (
+                "grad_tokens",
+                strided(TOKENS_PER_RANK, HIDDEN_DIM, dtype=torch.bfloat16),
+                torch.zeros(TOKENS_PER_RANK, TOP_K, dtype=torch.float32, device=device),
+            ),
+            (
+                "grad_topk_weights",
+                torch.zeros(TOKENS_PER_RANK, HIDDEN_DIM, **bf16),
+                strided(TOKENS_PER_RANK, TOP_K, dtype=torch.float32),
+            ),
+        ):
+            with self.subTest(strided=name):
+                with self.assertRaisesRegex(RuntimeError, f"{name} must be a contiguous"):
+                    tex.ep_dispatch_gemm_bwd(
+                        buffer.handle_mem,
+                        torch.zeros(rows, 2 * ffn, **bf16),
+                        torch.zeros(rows, dtype=torch.float32, device=device),
+                        offsets,
+                        torch.zeros(NUM_LOCAL_EXPERTS, 2 * ffn, HIDDEN_DIM, **bf16),
+                        torch.zeros(rows, HIDDEN_DIM, **bf16),
+                        grad_tokens,
+                        grad_topk,
+                        TOP_K,
+                        OVERLAP_ALIGNMENT,
+                        torch.int64,
+                    )
+
+    @_mxfp8_align_test
+    @_overlap_test
     def test_moe_overlap_rejects_other_alignment(self):
         """The native overlapped dispatch takes the alignment 256 only, for callers that bypass
         FusedMoE."""
