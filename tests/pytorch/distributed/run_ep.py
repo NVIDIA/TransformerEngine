@@ -58,9 +58,9 @@ OVERLAP_ALIGNMENT = 256
 import transformer_engine_torch as tex  # noqa: F401
 
 # SM 10.7 has no BF16 grouped MLP fusion, so there the BF16 unfused ops never fuse into it.
-UNFUSED_BF16_MLP_REFERENCE = torch.cuda.is_available() and torch.cuda.get_device_capability() == (
-    10,
-    7,
+_SM107 = (10, 7)
+UNFUSED_BF16_MLP_REFERENCE = torch.cuda.is_available() and (
+    torch.cuda.get_device_capability() == _SM107
 )
 
 NUM_LOCAL_EXPERTS = 2
