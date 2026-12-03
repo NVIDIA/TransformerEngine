@@ -99,9 +99,11 @@ def serialize_graph(
     scalar_values=(),
     graph_description=None,
 ) -> SerializedGraph:
-    """Package a graph and its stable tensor UIDs."""
+    """Package a graph and register the plan locally when its description can rebuild it."""
     sizes, values = pack_scalar_values(scalar_values)
     identity = graph_hash(serialized_graph if graph_description is None else graph_description)
+    if graph_description is not None:
+        transformer_engine_jax.register_cudnn_graph(*identity, serialized_graph)
     return SerializedGraph(
         serialized_graph if graph_description is None else None,
         graph_description,

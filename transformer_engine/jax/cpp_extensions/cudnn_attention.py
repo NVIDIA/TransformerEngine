@@ -12,7 +12,6 @@ from functools import lru_cache
 import jax
 import jax.numpy as jnp
 import numpy as np
-import transformer_engine_jax
 from jax import ffi
 
 from transformer_engine.common.cudnn.attention import (
@@ -115,12 +114,12 @@ def _site(spec):
     return "fp8" if spec.options.fp8 else "f16", "bwd" if spec.options.backward else "fwd"
 
 
-def _build_supported_graph(spec, device):
+def _build_supported_graph(spec, capabilities):
     cudnn = import_cudnn()
     backend, direction = _site(spec)
     graph = create_graph(cudnn, dict(spec.tensors)["o"].dtype)
     built = build_attention_graph(cudnn, graph, spec)
-    _diagnostics.event(backend, direction, device, "CREATE_GRAPH")
+    _diagnostics.event(backend, direction, capabilities, "CREATE_GRAPH")
     check_graph_support(
         cudnn, graph, lambda stage, function: _diagnostics.run(backend, direction, stage, function)
     )
@@ -145,12 +144,12 @@ def _request(direction, avals, config):
     )
 
 
-def _get_supported_graph(spec, device, frontend_version, backend_version):
+def _get_supported_graph(spec, capabilities, frontend_version, backend_version):
     """Share support-query graphs with compilation, and report cache reuse."""
     return _graph_cache.get(
-        ("attention", spec, device, frontend_version, backend_version),
-        lambda: _build_supported_graph(spec, device),
-        event=lambda event, key=None: _diagnostics.event(*_site(spec), device, event, key),
+        ("attention", spec, capabilities, frontend_version, backend_version),
+        lambda: _build_supported_graph(spec, capabilities),
+        event=lambda event, key=None: _diagnostics.event(*_site(spec), capabilities, event, key),
     )
 
 
@@ -160,7 +159,7 @@ def check_attention_support(direction, avals, config):
     cudnn = import_cudnn()
     _get_supported_graph(
         description.spec,
-        transformer_engine_jax.get_current_cuda_device(),
+        device_capabilities(),
         check_frontend_version(cudnn),
         int(cudnn.backend_version()),
     )
@@ -168,12 +167,11 @@ def check_attention_support(direction, avals, config):
 
 def get_graph(direction, avals, config):
     """Compile when tracing requires workspace sizes and serialized FFI attributes."""
-    request = _request(direction, avals, config)
-    return _build_graph(transformer_engine_jax.get_current_cuda_device(), *request)
+    return _build_graph(*_request(direction, avals, config))
 
 
-def _compile_attention_plan(cudnn, spec, device, frontend_version, backend_version):
-    entry = _get_supported_graph(spec, device, frontend_version, backend_version)
+def _compile_attention_plan(cudnn, spec, capabilities, frontend_version, backend_version):
+    entry = _get_supported_graph(spec, capabilities, frontend_version, backend_version)
     backend, direction = _site(spec)
     _graph_cache.compile(
         entry,
@@ -183,13 +181,13 @@ def _compile_attention_plan(cudnn, spec, device, frontend_version, backend_versi
             lambda stage, function: _diagnostics.run(backend, direction, stage, function),
         ),
         serialize=True,
-        event=lambda event: _diagnostics.event(backend, direction, device, event),
+        event=lambda event: _diagnostics.event(backend, direction, capabilities, event),
     )
     return entry
 
 
-def _rebuild_attention_plan(data, device):
-    """Recover the plan with the FFI thread's execution device already current."""
+def _rebuild_attention_plan(data):
+    """Recover the local plan when XLA loads an executable without partitioning again."""
     recipe = json.loads(data)
     if recipe["version"] != _GRAPH_DESCRIPTION_VERSION:
         raise RuntimeError("Recompile the JAX function to update its cuDNN graph description.")
@@ -205,7 +203,7 @@ def _rebuild_attention_plan(data, device):
         tensors.append((name, TensorSpec(**tensor)))
     spec = AttentionGraphSpec(options, tuple(tensors))
     entry = _compile_attention_plan(
-        cudnn, spec, device, check_frontend_version(cudnn), backend_version
+        cudnn, spec, device_capabilities(), check_frontend_version(cudnn), backend_version
     )
     if entry.workspace_size > recipe["workspace_size"]:
         raise RuntimeError("Rebuilt cuDNN attention plan exceeds its reserved workspace.")
@@ -213,7 +211,7 @@ def _rebuild_attention_plan(data, device):
 
 
 @lru_cache(maxsize=None)
-def _build_graph(device, direction, shapes, config, capabilities, nondeterministic, fp8_backward):
+def _build_graph(direction, shapes, config, capabilities, nondeterministic, fp8_backward):
     description = _describe_graph(
         direction, shapes, config, capabilities, nondeterministic, fp8_backward
     )
@@ -221,7 +219,7 @@ def _build_graph(device, direction, shapes, config, capabilities, nondeterminist
     frontend_version = check_frontend_version(cudnn)
     backend_version = int(cudnn.backend_version())
     entry = _compile_attention_plan(
-        cudnn, description.spec, device, frontend_version, backend_version
+        cudnn, description.spec, capabilities, frontend_version, backend_version
     )
     graph_description = json.dumps(
         {
@@ -243,9 +241,6 @@ def _build_graph(device, direction, shapes, config, capabilities, nondeterminist
         output_uids=[uids[name] for name, _, _ in description.outputs],
         scalar_uids=[uids[name] for name, _ in description.scalars],
         scalar_values=[value for _, value in description.scalars],
-    )
-    transformer_engine_jax.register_cudnn_graph(
-        device, *serialized.graph_hash, entry.serialized_graph
     )
     return AttentionGraph(
         serialized,

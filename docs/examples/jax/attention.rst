@@ -19,9 +19,9 @@ operation after the projection stages in DeepSeek-style MLA.
 Reusing the same dropout key repeats the mask, including during forward
 recomputation.
 
-For ordinary fused attention, each process builds and caches cuDNN execution
-plans per CUDA device. JAX can reuse the compiled computation across processes
-and rebuild a missing cuDNN plan from its graph description when loading it.
+For ordinary fused attention, each process builds and caches its own cuDNN
+execution plans. JAX can reuse the compiled computation across processes and
+rebuild a missing cuDNN plan from its graph description when loading it.
 
 For long contexts, selected BSHD and THD configurations support context
 parallelism with Ring or AllGather collectives. Exact fused-kernel availability
