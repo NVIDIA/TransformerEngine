@@ -240,9 +240,6 @@ std::pair<uint8_t*, size_t> workspace_span(const NVTETensor workspace) {
   return {static_cast<uint8_t*>(ptr), nvte_tensor_numel(workspace)};
 }
 
-// Stage a GemmScratch's reset words once the GEMM's WorkspaceLayout is known: the readiness flags,
-// scheduler state and layout entries each launch reinitializes.
-
 // Words of a GEMM that waits on the dispatch tile flags: its tile counter, flags and scheduler
 // state.
 void set_signal_words(GemmScratch& scratch, const ep::WorkspaceLayout& layout, size_t slots) {
