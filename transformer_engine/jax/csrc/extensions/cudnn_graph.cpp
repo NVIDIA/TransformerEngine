@@ -56,7 +56,7 @@ std::string GraphKey(int64_t hash0, int64_t hash1) {
   return std::to_string(hash0) + ":" + std::to_string(hash1);
 }
 
-std::shared_ptr<Graph> GetGraph(cudnnHandle_t handle, ffi::Dictionary &attrs) {
+std::shared_ptr<Graph> GetGraph(cudaStream_t stream, ffi::Dictionary &attrs) {
   const auto version = Attribute<int64_t>(attrs, "cudnn_frontend_version");
   if (version != CUDNN_FRONTEND_VERSION) {
     throw std::runtime_error(
@@ -71,6 +71,12 @@ std::shared_ptr<Graph> GetGraph(cudnnHandle_t handle, ffi::Dictionary &attrs) {
   std::unique_lock<std::mutex> lock(cache.mutex);
   if (const auto graph = cache.device_graphs.find(device_key); graph != cache.device_graphs.end()) {
     return graph->second;
+  }
+
+  cudaStreamCaptureStatus capture_status;
+  NVTE_CHECK_CUDA(cudaStreamIsCapturing(stream, &capture_status));
+  if (capture_status != cudaStreamCaptureStatusNone) {
+    throw std::runtime_error("Initialize the cuDNN attention graph before CUDA Graph capture.");
   }
 
   std::string_view data;
@@ -95,8 +101,18 @@ std::shared_ptr<Graph> GetGraph(cudnnHandle_t handle, ffi::Dictionary &attrs) {
     data = plan->second;
   }
   auto graph = std::make_shared<Graph>();
-  auto status = graph->deserialize(handle, std::vector<uint8_t>(data.begin(), data.end()),
-                                   /*enforce_precompiled=*/true);
+  const std::vector<uint8_t> serialized(data.begin(), data.end());
+  auto handle = nvte_get_cudnn_handle();
+  // cuDNN warms the plan with its own throwaway capture. Keep that capture off XLA's stream.
+  NVTE_CHECK_CUDNN(cudnnSetStream(handle, captureStreamForCurrentDevice()));
+  cudnn_frontend::error_t status;
+  try {
+    status = graph->deserialize(handle, serialized, /*enforce_precompiled=*/true);
+  } catch (...) {
+    cudnnSetStream(handle, stream);
+    throw;
+  }
+  NVTE_CHECK_CUDNN(cudnnSetStream(handle, stream));
   if (!status.is_good()) throw std::runtime_error(status.get_message());
   cache.device_graphs.emplace(device_key, graph);
   return graph;
@@ -127,9 +143,7 @@ const std::vector<Scalar> &GetScalars(ffi::Span<const uint8_t> values) {
 ffi::Error InitializeGraph(cudaStream_t stream, ffi::RemainingArgs, ffi::RemainingRets,
                            ffi::Dictionary attrs) {
   try {
-    auto handle = nvte_get_cudnn_handle();
-    NVTE_CHECK_CUDNN(cudnnSetStream(handle, stream));
-    GetGraph(handle, attrs);
+    GetGraph(stream, attrs);
     return ffi::Error::Success();
   } catch (const std::exception &error) {
     return ffi::Error::Internal(std::string("JAX cuDNN attention initialization: ") + error.what());
@@ -139,9 +153,9 @@ ffi::Error InitializeGraph(cudaStream_t stream, ffi::RemainingArgs, ffi::Remaini
 ffi::Error ExecuteGraph(cudaStream_t stream, ffi::RemainingArgs args, ffi::RemainingRets rets,
                         ffi::Dictionary attrs) {
   try {
+    auto graph = GetGraph(stream, attrs);
     auto handle = nvte_get_cudnn_handle();
     NVTE_CHECK_CUDNN(cudnnSetStream(handle, stream));
-    auto graph = GetGraph(handle, attrs);
     auto input_uids = Attribute<ffi::Span<const int64_t>>(attrs, "input_uids");
     auto output_uids = Attribute<ffi::Span<const int64_t>>(attrs, "output_uids");
     auto input_indices = attrs.get<ffi::Span<const int64_t>>("input_indices");
