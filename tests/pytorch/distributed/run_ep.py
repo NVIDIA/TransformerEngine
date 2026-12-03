@@ -5,6 +5,7 @@
 
 from dataclasses import replace
 import contextlib
+import ctypes
 from contextlib import nullcontext
 import itertools
 import os
@@ -2382,7 +2383,7 @@ class TestMoeEpSequential(_EpTestCase):
             torch.zeros(rows, HIDDEN_DIM, dtype=torch.bfloat16, device=device),
             torch.zeros(rows, dtype=torch.float32, device=device),
             torch.zeros(NUM_LOCAL_EXPERTS, dtype=torch.int64, device=device),
-            torch.zeros(NUM_LOCAL_EXPERTS + 1, dtype=offsets_dtype, device=device),
+            torch.zeros(NUM_LOCAL_EXPERTS + 2, dtype=offsets_dtype, device=device)[1:],
             torch.zeros(rows, 2 * ffn, dtype=torch.bfloat16, device=device),
             torch.zeros(rows, ffn, dtype=torch.bfloat16, device=device),
             TOP_K,
@@ -2405,6 +2406,22 @@ class TestMoeEpSequential(_EpTestCase):
         self._require_moe_overlap()
         with self.assertRaisesRegex(RuntimeError, "(?i)int64"):
             self._native_dispatch_gemm_fwd(OVERLAP_ALIGNMENT, offsets_dtype=torch.int32)
+
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_names_disabled_cutedsl(self):
+        """With the CuTeDSL backend switched off at run time, the native overlapped calls name the
+        missing backend instead of failing inside the workspace layout query."""
+        self._require_moe_overlap()
+        from transformer_engine.common import _get_shared_object_file
+
+        core_lib = ctypes.CDLL(str(_get_shared_object_file("core")))
+        core_lib.nvte_set_cutedsl_backend(0)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "NVTE_ENABLE_CUTEDSL_BACKEND"):
+                self._native_dispatch_gemm_fwd(OVERLAP_ALIGNMENT)
+        finally:
+            core_lib.nvte_set_cutedsl_backend(1)
 
     @_mxfp8_align_test
     @_overlap_test
