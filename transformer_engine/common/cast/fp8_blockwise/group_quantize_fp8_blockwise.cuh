@@ -796,7 +796,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
     __shared__ OType smem_T[kTileDim][kSMemTRowStride];
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-    if constexpr (std::is_same_v<IType, bf16>) {
+    if constexpr (kScaledSwiGLU && std::is_same_v<IType, bf16>) {
       quantize_column_pairs(
           smem, smem_T, scale_inv_t_base + tile_y_global * scale_t_stride_aligned_K,
           global_col_base, K, epsilon, pow_2_scales, tid);
