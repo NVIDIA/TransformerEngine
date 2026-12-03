@@ -293,23 +293,9 @@ def _compile_forward_mxfp8(cfg: DispatchGemmConfig):
             alpha, None, None, num_clusters, stream,
         )  # fmt: skip
 
-    @cute.jit
-    def launch_rubin(
-        a, b, sfb, sfa, c, d, sfd, expert_row_ends, alpha, norm_const, workspace, stream
-    ):
-        # The SM 10.7 kernel takes c ahead of d and no row scale.
-        weight = weight_view(b, n, k, experts, n_major=False)
-        d3 = rows_view(d, rows, d_cols)
-        kernel(
-            rows_view(a, rows, k), weight, sfb, cutlass.Int32(0), cutlass.Int32(0),
-            cutlass.Int64(0), OperandMajorMode.K, workspace.iterator, rows_view(c, rows, n), d3,
-            d3, sfa, sfd, None, None, norm_const, expert_row_ends, alpha, None, None, num_clusters,
-            stream,
-        )  # fmt: skip
-
     row_ends, alpha, _, workspace = tail
     return compile_launch(
-        launch_rubin if is_sm107() else launch,
+        launch,
         fp8_fake((rows, k), (1, 0)),
         fp8_fake((experts, n, k), (2, 1, 0)),
         scale_fake(experts * n, k),
