@@ -59,9 +59,9 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
 
     # One thread per non-negative E4M3 scale byte: each fills that byte's coefficient-table entry.
     _THREADS = 128
-    # Core knobs: the thread layout (how threads tile a tile) and the value layout (the values
-    # one thread holds), both row-major (rows, columns) shapes. make_layout_tv derives a (4, 2048)
-    # tile from them: one 16-element block of each of four rows per thread.
+    # Core knobs: the thread layout (how threads are arranged over a tile) and the value layout
+    # (the values one thread holds), both row-major (rows, columns) shapes. make_layout_tv derives
+    # a (4, 2048) tile from them: one 16-element block of each of four rows per thread.
     _THR = (1, 128)
     _VAL = (4, 16)
     assert _THR[0] * _THR[1] == _THREADS

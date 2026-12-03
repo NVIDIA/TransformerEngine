@@ -92,9 +92,9 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
 
     # One thread per non-negative E4M3 scale byte: each fills that byte's coefficient-table entries.
     _THREADS = 128
-    # Core knobs: each pass's thread layout (how threads tile the pass's tile) and value layout
-    # (the values one thread holds), both row-major (rows, columns) shapes. make_layout_tv derives
-    # the tiler and the TV layout from them.
+    # Core knobs: each pass's thread layout (how threads are arranged over the pass's tile) and
+    # value layout (the values one thread holds), both row-major (rows, columns) shapes.
+    # make_layout_tv derives the tiler and the TV layout from them.
     # Rowwise, when K % 512 == 0: a (16, 512) tile. The four CTAs of a 512-column strip each take
     # a 16-row band of the strip's _TILE_M rows, so a warp writes 256 contiguous payload bytes and
     # whole 32-byte scale sectors. Otherwise each CTA takes its own (64, 128) tile.
@@ -204,7 +204,7 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
     ) -> Int32:
         """Tiles per CTA: the most whose grid still covers half a wave of resident CTAs. Taller
         CTAs amortize the per-CTA prologue and drain; a grid under half a wave under-fills the
-        device."""
+        device. SR on SM 10.0/10.3 makes one exception, below."""
         cls = NVFP4QuantizeBidimensionalG2RKernel
         grid_x = cute.ceil_div(K, cls._TILE_K)
         num_tiles = Int32(1)
@@ -389,10 +389,10 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
                 S_enc_col = compute_global_encode_sf(amax_col)
             S_enc_row_div6 = S_enc_row * Float32(1.0 / 6.0)
             S_enc_col_div6 = S_enc_col * Float32(1.0 / 6.0)
-            # Both halves fold Philox rounds 0..2 against a low word that is constant for the
-            # thread: the rowwise half keys on its block column, the columnwise half on the base
-            # of its four columns, with the column's offset in the quad folded into the high
-            # word. Each tile folds them again, since holding both across the tile loop spills.
+            # Each tile folds Philox rounds 0..2 for both halves from this state, against a low
+            # word that is constant for the thread: the rowwise half keys on its block column, the
+            # columnwise half on the base of its four columns, with the column's offset in the quad
+            # folded into the high word. Holding the folds across the tile loop can spill.
             state = None
             if cutlass.const_expr(STOCHASTIC):
                 state = make_block_philox(rng_seed, rng_offset)
