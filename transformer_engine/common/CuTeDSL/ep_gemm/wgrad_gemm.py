@@ -56,6 +56,13 @@ class WgradConfig:
     # Kernels, workspace layouts and compiled functions are specific to the device architecture.
     capability: tuple = field(default_factory=device_compute_capability)
 
+    def __post_init__(self):
+        if self.mxfp8 and self.signal_unit_tokens:
+            raise ValueError(
+                "An MXFP8 weight gradient takes no dispatch flags: it reads operands that the GEMM"
+                " before it writes."
+            )
+
     @property
     def mxfp8(self) -> bool:
         """Whether the operands are MXFP8 rather than BF16."""

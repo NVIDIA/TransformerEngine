@@ -353,6 +353,20 @@ def _dispatch_gemm_fwd_args(tokens_shape=(8, 1024)):
     )
 
 
+def test_mxfp8_wgrad_rejects_dispatch_flags():
+    """An MXFP8 weight gradient waits on the GEMM before it, not on the dispatch flags."""
+    with pytest.raises(ValueError, match="takes no dispatch flags"):
+        wgrad_gemm.WgradConfig(
+            rows=2 * TILE,
+            m=256,
+            n=256,
+            num_experts=2,
+            num_clusters=1,
+            scaling_mode=wgrad_gemm.MXFP8_1D_SCALING,
+            signal_unit_tokens=TILE,
+        )
+
+
 def test_dispatch_gemm_fwd_rejects_flat_tokens():
     """Tokens that are not [num_tokens, hidden] raise an error before any GEMM work."""
     with pytest.raises(RuntimeError, match="tokens must be"):
