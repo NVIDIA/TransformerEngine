@@ -540,7 +540,9 @@ def _run_fused_attn_subprocess(function, *args, env=None):
     subprocess_env = dict(os.environ, XLA_PYTHON_CLIENT_PREALLOCATE="false")
     if env is not None:
         subprocess_env.update(env)
-    result = subprocess.run(command, env=subprocess_env, capture_output=True, text=True, timeout=120)
+    result = subprocess.run(
+        command, env=subprocess_env, capture_output=True, text=True, timeout=120
+    )
     assert result.returncode == 0, result.stderr
     data = json.loads(result.stdout.splitlines()[-1])
     if "unsupported" in data:
@@ -566,9 +568,9 @@ def _assert_stablehlo_is_process_independent(stablehlo_digest, different_gpus, *
         _run_fused_attn_subprocess(stablehlo_digest, ordinal, *args)["digest"]
         for ordinal in ordinals
     )
-    assert first == second, (
-        f"cuDNN attention lowered differently in fresh processes using {device_description}"
-    )
+    assert (
+        first == second
+    ), f"cuDNN attention lowered differently in fresh processes using {device_description}"
 
 
 @pytest.mark.parametrize("different_gpus", (False, True), ids=("same_gpu", "different_gpus"))
