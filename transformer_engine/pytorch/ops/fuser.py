@@ -128,10 +128,8 @@ class _OperationFuserAutogradFunction(torch.autograd.Function):
         # Operation autograd contexts
         basic_op_ctxs = [OperationContext() for _ in range(fuser._num_basic_ops)]
 
-        num_unique_tensors = 0
         if dedup_map is not None:
             unique_tensors = (input_,) + params_and_extra_inputs
-            num_unique_tensors = len(unique_tensors)
             expanded = tuple(unique_tensors[i] for i in dedup_map)
             input_ = expanded[0]
             params_and_extra_inputs = expanded[1:]
@@ -296,7 +294,6 @@ class _OperationFuserAutogradFunction(torch.autograd.Function):
             func_ctx.is_first_module = is_first_module
             func_ctx.use_custom_ops = use_custom_ops[1]
             func_ctx.dedup_map = dedup_map
-            func_ctx.num_unique_tensors = num_unique_tensors
 
         # Mark output tensors as not deletable in backward (eager only; see above)
         if not torch.compiler.is_compiling():
@@ -451,34 +448,24 @@ class _OperationFuserAutogradFunction(torch.autograd.Function):
         if func_ctx.is_first_module and not _is_graph_capturing():
             FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)
 
+        input_grads: list[Optional[torch.Tensor]] = [dx, *grad_params_flat, *grad_extra_inputs_flat]
         if func_ctx.dedup_map is not None:
-            raw_grads = (dx, *grad_params_flat, *grad_extra_inputs_flat)
-            unique_grads: list[Optional[torch.Tensor]] = [None] * func_ctx.num_unique_tensors
-            for u_idx, grad in zip(func_ctx.dedup_map, raw_grads, strict=True):
-                if grad is None:
-                    continue
-                unique_grads[u_idx] = (
-                    grad if unique_grads[u_idx] is None else unique_grads[u_idx] + grad
-                )
-            return (
-                unique_grads[0],  # input_
-                None,  # fuser
-                None,  # basic_op_kwargs
-                None,  # set_output_requires_grad
-                None,  # use_custom_ops
-                None,  # dedup_map
-                *unique_grads[1:],
-            )
+            unique_grads: list[Optional[torch.Tensor]] = [None] * (max(func_ctx.dedup_map) + 1)
+            for u_idx, grad in zip(func_ctx.dedup_map, input_grads, strict=True):
+                if grad is not None:
+                    unique_grads[u_idx] = (
+                        grad if unique_grads[u_idx] is None else unique_grads[u_idx] + grad
+                    )
+            input_grads = unique_grads
 
         return (
-            dx,  # input_
+            input_grads[0],  # input_
             None,  # fuser
             None,  # basic_op_kwargs
             None,  # set_output_requires_grad
             None,  # use_custom_ops
             None,  # dedup_map
-            *grad_params_flat,
-            *grad_extra_inputs_flat,
+            *input_grads[1:],
         )
 
 
@@ -884,44 +871,25 @@ class OperationFuser:
             and self._use_custom_ops(basic_op_kwargs, "backward"),
         )
 
-        if not is_grad_enabled:
-            return _OperationFuserAutogradFunction.forward(
-                None,
-                input,
-                self,
-                basic_op_kwargs,
-                False,  # set_output_requires_grad
-                use_custom_ops,
-                None,  # dedup_map
-                *self._flat_basic_op_params,
-                *extra_inputs,
-            )
+        tensors = (input, *self._flat_basic_op_params, *extra_inputs)
+        dedup_map = None
+        if is_grad_enabled and torch.compiler.is_compiling() and len(tensors) > 1:
+            tensors, dedup_map = _dedup_tensors(tensors)
 
-        if torch.compiler.is_compiling() and (self._flat_basic_op_params or extra_inputs):
-            unique_tensors, dedup_map = _dedup_tensors(
-                (input, *self._flat_basic_op_params, *extra_inputs)
-            )
-            if dedup_map is not None:
-                return _OperationFuserAutogradFunction.apply(
-                    unique_tensors[0],
-                    self,
-                    basic_op_kwargs,
-                    True,  # set_output_requires_grad
-                    use_custom_ops,
-                    dedup_map,
-                    *unique_tensors[1:],
-                )
-
-        return _OperationFuserAutogradFunction.apply(
-            input,
+        args = (
+            tensors[0],
             self,
             basic_op_kwargs,
-            True,  # set_output_requires_grad
+            is_grad_enabled,  # set_output_requires_grad
             use_custom_ops,
-            None,  # dedup_map
-            *self._flat_basic_op_params,
-            *extra_inputs,
+            dedup_map,
+            *tensors[1:],
         )
+
+        if not is_grad_enabled:
+            return _OperationFuserAutogradFunction.forward(None, *args)
+
+        return _OperationFuserAutogradFunction.apply(*args)
 
 
 def register_forward_backward_fusion(
