@@ -653,7 +653,7 @@ class ScaledTanhSReLU(_ScaledUnary):
         with the same tanh configuration. This is not a bitwise guarantee for
         the full MLP or for comparison with unfused execution.
     bf16_tanh_mode : {"approx", "accurate"}, default = ``"approx"``
-        Use hardware approximate tanh or the accurate FP32 cuDNN implementation
+        Use hardware approximate tanh or the CUDA math library's FP32 ``tanhf``
         in both directions of BF16 fused grouped MLP. Standalone and quantized
         execution retain their existing implementations.
     """

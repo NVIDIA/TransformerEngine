@@ -483,7 +483,8 @@ Both activations accept the following BF16 fusion options:
   FC1 accumulator. ``"saved"`` applies it to the BF16 pre-activation saved for
   backward. Backward always evaluates the derivative on that saved BF16 tensor.
 * ``bf16_tanh_mode="approx"`` (default) uses hardware approximate tanh.
-  ``"accurate"`` uses cuDNN's accurate FP32 tanh. The option affects only
+  ``"accurate"`` uses the CUDA math library's FP32 ``tanhf`` (the same function as
+  PyTorch's FP32 ``torch.tanh`` on CUDA). The option affects only
   ``ScaledTanhSReLU``, and is used consistently in forward and backward.
 * ``activation_recompute_in_mlp=False`` (default) retains the actual forward
   FC2 input for FC2 wgrad. ``True`` reconstructs it from the saved BF16
