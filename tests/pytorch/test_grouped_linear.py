@@ -1188,6 +1188,109 @@ def test_grouped_gemm_grouped_tensor(z, m, n, k, case, layout, accumulate, use_b
             torch.testing.assert_close(o, o_ref, **tols)
 
 
+@pytest.mark.parametrize("layouts", [("TN",), ("NN",), ("NT",), ("NN", "NT")])
+def test_grouped_gemm_grouped_tensor_workspace_isolation(layouts, monkeypatch) -> None:
+    """Independent streams/graphs must not share mutable grouped GEMM workspaces.
+
+    The NN followed by NT case also covers workspace reuse across layouts.
+    """
+    dtype = torch.bfloat16
+    if not is_module_grouped_tensor_path_supported(None, dtype):
+        pytest.skip("BF16 GroupedTensor GEMM is unavailable.")
+
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    z, n, k = 3, 256, 128
+    # Same group count and total rows, but different per-group pointer/dimension arrays.
+    split_sets = ([128, 256, 384], [384, 128, 256])
+    invocations = []
+    for splits in split_sets:
+        calls = []
+        for layout in layouts:
+            if layout == "NT":
+                a = _make_grouped_tensor_from_splits(splits, k, device, dtype)
+                out = _make_grouped_tensor_uniform(z, n, k, device, dtype)
+            else:
+                a = _make_grouped_tensor_uniform(z, n, k, device, dtype)
+                out = _make_grouped_tensor_from_splits(
+                    splits, n if layout == "TN" else k, device, dtype
+                )
+            b = _make_grouped_tensor_from_splits(splits, k if layout == "TN" else n, device, dtype)
+            a.rowwise_data.normal_()
+            b.rowwise_data.normal_()
+            calls.append((a, b, out, layout))
+        invocations.append(calls)
+
+    def run(calls):
+        for a, b, out, layout in calls:
+            general_grouped_gemm_for_grouped_tensor(a, b, out, layout=layout)
+
+    # Serial execution is also the warm-up for all layouts before stream use/capture.
+    expected = []
+    for calls in invocations:
+        run(calls)
+        expected.append([out.rowwise_data.clone() for _, _, out, _ in calls])
+    torch.cuda.synchronize()
+
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    for stream in streams:
+        stream.wait_stream(torch.cuda.current_stream())
+
+    def check():
+        for calls, references in zip(invocations, expected):
+            for (_, _, out, _), reference in zip(calls, references):
+                torch.testing.assert_close(out.rowwise_data, reference, **dtype_tols(dtype))
+
+    # Submit both workloads before synchronizing either stream.
+    for _ in range(3):
+        for stream, calls in zip(streams, invocations):
+            with torch.cuda.stream(stream):
+                for _, _, out, _ in calls:
+                    out.rowwise_data.fill_(float("nan"))
+                run(calls)
+        for stream in streams:
+            stream.synchronize()
+        check()
+
+    # Observe the actual native call, without extending any workspace tensor's lifetime.
+    native = tex.te_general_grouped_gemm_for_grouped_tensor
+    addresses = []
+
+    def record_workspaces(*args, **kwargs):
+        addresses.append((args[9].data_ptr(), args[10].data_ptr()))
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(tex, "te_general_grouped_gemm_for_grouped_tensor", record_workspaces)
+    graphs = [torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()]
+    capture_stream = torch.cuda.Stream()
+    # Inputs and split metadata were initialized on the caller stream. Both graphs
+    # use one capture stream so a cache keyed by capture stream also fails this test.
+    capture_stream.wait_stream(torch.cuda.current_stream())
+    for graph, calls in zip(graphs, invocations):
+        # Separate default graph pools: sharing a pool would require serial replay.
+        with torch.cuda.graph(graph, stream=capture_stream):
+            run(calls)
+    for stream in streams:
+        stream.wait_stream(capture_stream)
+
+    assert len(addresses) == 2 * len(layouts)
+    # Independent graph pools must not alias. Reuse between ordered calls within
+    # one graph is legal (and exercises the legacy scratch reset for NN -> NT).
+    first, second = addresses[: len(layouts)], addresses[len(layouts) :]
+    assert {setup for setup, _ in first}.isdisjoint(setup for setup, _ in second)
+    assert {scratch for _, scratch in first}.isdisjoint(scratch for _, scratch in second)
+
+    for _ in range(5):
+        for graph, stream, calls in zip(graphs, streams, invocations):
+            with torch.cuda.stream(stream):
+                for _, _, out, _ in calls:
+                    out.rowwise_data.fill_(float("nan"))
+                graph.replay()
+        for stream in streams:
+            stream.synchronize()
+        check()
+
+
 @pytest.mark.parametrize("out_kind", ["discrete", "grouped"])
 @pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("accumulate", [False, True])
@@ -3655,9 +3758,6 @@ def test_grouped_linear_fused_path_cuda_graph_safe(fp8_recipe, bias, monkeypatch
             else:
                 param.grad.zero_()
 
-    def _clone_param_grads():
-        return [param.grad.detach().clone() for param in grouped_linear.parameters()]
-
     def _train_step(x, dy, out_buf, *, use_graphed):
         with autocast(enabled=use_fp8, recipe=fp8_recipe):
             out = (
@@ -3684,21 +3784,6 @@ def test_grouped_linear_fused_path_cuda_graph_safe(fp8_recipe, bias, monkeypatch
         static_dy.copy_(fresh_dy)
 
     _zero_grads()
-    graph_out = (
-        _train_step(
-            static_x,
-            static_dy,
-            static_out_buf,
-            use_graphed=True,
-        )
-        .detach()
-        .clone()
-    )
-    torch.cuda.synchronize()
-    graph_dx = static_x.grad.detach().clone()
-    graph_param_grads = _clone_param_grads()
-
-    _zero_grads()
     expected_x = fresh_x.detach().clone().requires_grad_(True)
     expected_dy = fresh_dy.detach().clone()
     with autocast(enabled=use_fp8, recipe=fp8_recipe):
@@ -3708,11 +3793,16 @@ def test_grouped_linear_fused_path_cuda_graph_safe(fp8_recipe, bias, monkeypatch
     tols = dict(rtol=1e-2, atol=5e-3)
     if use_fp8:
         tols = dict(rtol=0.05, atol=0.05)
-    torch.testing.assert_close(graph_out.float(), expected_out.float(), **tols)
-    torch.testing.assert_close(graph_dx.float(), expected_x.grad.float(), **tols)
-    for graph_grad, param in zip(graph_param_grads, reference_grouped_linear.parameters()):
-        assert param.grad is not None
-        torch.testing.assert_close(graph_grad.float(), param.grad.float(), **tols)
+    # Older cuBLASLt could fail on the second FP8 block-scaling backward replay.
+    replay_count = 2 if isinstance(fp8_recipe, recipe.Float8BlockScaling) else 1
+    for _ in range(replay_count):
+        _zero_grads()
+        graph_out = _train_step(static_x, static_dy, static_out_buf, use_graphed=True)
+        torch.testing.assert_close(graph_out.float(), expected_out.float(), **tols)
+        torch.testing.assert_close(static_x.grad.float(), expected_x.grad.float(), **tols)
+        for param, ref in zip(grouped_linear.parameters(), reference_grouped_linear.parameters()):
+            assert param.grad is not None and ref.grad is not None
+            torch.testing.assert_close(param.grad.float(), ref.grad.float(), **tols)
 
 
 def test_fp8_block_scaling_grouped_tensor_path_matches_mxfp8_support():
