@@ -2,6 +2,8 @@
 #
 # See LICENSE for license information.
 import collections
+import functools
+import gc
 import logging
 import os
 import re
@@ -100,11 +102,31 @@ seed = 1234
 reset_rng_states()
 
 
+# Python 3.14.0 through 3.14.4 collect the old generation incrementally, so cycles
+# holding attention activations survive hundreds of tests and exhaust the GPU. The
+# incremental collector was reverted in 3.14.5, so this whole block can go once CI
+# is past 3.14.4.
+# TODO(Charlene): Remove this workaround once the CI image uses Python 3.14.5 or newer.
+_NEEDS_GC_WORKAROUND = (3, 14, 0) <= sys.version_info[:3] < (3, 14, 5)
+
+# Memory left free for the next test to run in.
+_GC_HEADROOM_BYTES = 64 * 1024**3
+_GC_MIN_BUDGET_BYTES = 4 * 1024**3
+
+
+@functools.lru_cache(maxsize=None)
+def _gc_budget_bytes() -> int:
+    total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+    return max(total - _GC_HEADROOM_BYTES, _GC_MIN_BUDGET_BYTES)
+
+
 # Reset FP8 global state manager
 @pytest.fixture(autouse=True)
 def reset_global_fp8_state():
     yield
     FP8GlobalStateManager.reset()
+    if _NEEDS_GC_WORKAROUND and torch.cuda.memory_allocated() > _gc_budget_bytes():
+        gc.collect()
 
 
 @pytest.mark.parametrize(
