@@ -632,6 +632,13 @@ py::object group_scaled_swiglu_impl(const char *api_name, const at::Tensor &inpu
     NVTE_CHECK(fp8->get_scaling_mode() == NVTE_BLOCK_SCALING_1D &&
                    fp8->rowwise_usage && fp8->columnwise_usage,
                "Grouped blockwise SwiGLU requires both layouts of FP8 1D block scaling.");
+    if (!empty_input_buffer && (!fp8->force_pow_2_scales || fp8->amax_epsilon != 0.0f)) {
+      NVTE_CHECK(transformer_engine::cuda::sm_arch() == 90, "Grouped blockwise SwiGLU requires Hopper.");
+      // Keep the requested scales when the existing C API's fused defaults do not apply.
+      auto activation = scaled_swiglu(input_2h, prob, py::none(), 0).cast<at::Tensor>();
+      return group_quantize(activation, quantizer, num_tensors, std::nullopt, std::nullopt,
+                            std::nullopt, std::nullopt, py::none());
+    }
   }
 
   // Input GroupedTensor: [N, 2H].
@@ -659,13 +666,6 @@ py::object group_scaled_swiglu_impl(const char *api_name, const at::Tensor &inpu
       nvte_group_scaled_clamped_swiglu(grouped_input_tensor.data(), prob_te.data(),
                                        grouped_output_tensor_cpp.data(), clamp->limit, clamp->alpha,
                                        clamp->glu_linear_offset, at::cuda::getCurrentCUDAStream());
-    } else if (fp8 != nullptr) {
-      QuantizationConfigWrapper config;
-      config.set_force_pow_2_scales(fp8->force_pow_2_scales);
-      config.set_amax_epsilon(fp8->amax_epsilon);
-      nvte_group_scaled_swiglu_v2(grouped_input_tensor.data(), prob_te.data(),
-                                  grouped_output_tensor_cpp.data(), config,
-                                  at::cuda::getCurrentCUDAStream());
     } else {
       nvte_group_scaled_swiglu(grouped_input_tensor.data(), prob_te.data(),
                                grouped_output_tensor_cpp.data(), at::cuda::getCurrentCUDAStream());

@@ -1096,15 +1096,22 @@ class TestGroupedTensor:
             row += rows
 
     @pytest.mark.skipif(_device_cc != (9, 0), reason="requires Hopper")
-    @pytest.mark.parametrize("pow2", [False, True])
+    @pytest.mark.parametrize("pow2,epsilon", [(True, 0.0), (False, 0.0), (True, 64.0)])
     @pytest.mark.parametrize("fp8_dtype", [te.DType.kFloat8E4M3, te.DType.kFloat8E5M2])
-    def test_group_scaled_swiglu_blockwise_fp8(self, pow2: bool, fp8_dtype: te.DType) -> None:
-        """Match separate TE SwiGLU and grouped quantization across CUDA graph replays."""
+    def test_group_scaled_swiglu_blockwise_fp8(
+        self, pow2: bool, epsilon: float, fp8_dtype: te.DType
+    ) -> None:
+        """Match TE across CUDA graph replays with fused and fallback scale settings."""
         groups, m, h = 3, 256, 384
         gu = torch.randint(-6, 7, (groups * m, 2 * h), device="cuda").bfloat16()
         prob = torch.rand(groups * m, dtype=torch.float32, device="cuda")
         quantizer = Float8BlockQuantizer(
-            fp8_dtype, rowwise=True, columnwise=True, block_scaling_dim=1, force_pow_2_scales=pow2
+            fp8_dtype,
+            rowwise=True,
+            columnwise=True,
+            block_scaling_dim=1,
+            force_pow_2_scales=pow2,
+            amax_epsilon=epsilon,
         )
         capture_stream = torch.cuda.Stream()
         capture_stream.wait_stream(torch.cuda.current_stream())
@@ -1146,6 +1153,35 @@ class TestGroupedTensor:
         )
         with pytest.raises(RuntimeError, match="requires glu_interleave_size=0"):
             tex.group_scaled_swiglu(gu, prob, quantizer, 2, glu_interleave_size=glu_interleave_size)
+
+    @pytest.mark.skipif(_device_cc != (9, 0), reason="requires Hopper")
+    @pytest.mark.parametrize("rowwise", [False, True])
+    @pytest.mark.parametrize("pow2", [False, True])
+    @pytest.mark.parametrize("fp8_dtype", [te.DType.kFloat8E4M3, te.DType.kFloat8E5M2])
+    def test_group_quantize_packed_columnwise_amax(
+        self, rowwise: bool, pow2: bool, fp8_dtype: te.DType
+    ) -> None:
+        x = torch.randn(256, 272, dtype=torch.bfloat16, device="cuda")
+        x[:, 0] = float("nan")
+        x[0, 1] = float("-inf")
+        x[:, 2] = 2.0**-133
+        x[:, 3] = -0.0
+        quantizer = Float8BlockQuantizer(
+            fp8_dtype,
+            rowwise=rowwise,
+            columnwise=True,
+            block_scaling_dim=1,
+            force_pow_2_scales=pow2,
+            amax_epsilon=2.0**-110,
+        )
+        # FP32 keeps the scalar path and exactly represents each BF16 input. The epsilon
+        # keeps the tiny column's scale representable for both input dtypes.
+        expected = tex.group_quantize(x.float(), quantizer, 2, None)
+        actual = tex.group_quantize(x, quantizer, 2, None)
+        for name in ("columnwise_data", "columnwise_scale_inv"):
+            actual_bytes = getattr(actual, name).contiguous().view(torch.uint8)
+            expected_bytes = getattr(expected, name).contiguous().view(torch.uint8)
+            assert torch.equal(actual_bytes, expected_bytes), name
 
     @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
     def test_bgrad_group_quantize_zero_size_tensor(self) -> None:

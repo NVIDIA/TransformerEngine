@@ -562,6 +562,55 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
 #endif  // __CUDA_ARCH__ >= 900
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+// A four-thread subgroup handles two adjacent columns. Each 32-bit shared load
+// feeds two independent column maxima and holds both BF16 values in one register.
+template <typename OType, int kSMemTRowStride>
+__device__ __forceinline__ void quantize_column_pairs(
+    const bf16 (*smem)[kTileDim], OType (&smem_T)[kTileDim][kSMemTRowStride],
+    float* scale_inv_t_base, size_t global_col_base, size_t K, float epsilon,
+    bool pow_2_scales, int tid) {
+  constexpr int kThreadsPerPair = 4;
+  constexpr int kRowsPerThread = kTileDim / kThreadsPerPair;
+  static_assert(kThreadsPerBlock / kThreadsPerPair == kTileDim / 2);
+  const int sub = tid % kThreadsPerPair;
+  const int col = 2 * (tid / kThreadsPerPair);
+  const int row_start = sub * kRowsPerThread;
+  const size_t c_global = global_col_base + col;
+
+  Vec<bf16, 2> values[kRowsPerThread];
+  ptx::bf16x2 amax_pair{static_cast<bf16>(0.f), static_cast<bf16>(0.f)};
+#pragma unroll
+  for (int row = 0; row < kRowsPerThread; ++row) {
+    auto& pair = values[row];
+    pair.load_from(&smem[row_start + row][col]);
+    const auto& bf16_pair = reinterpret_cast<const ptx::bf16x2&>(pair.data.vec);
+    ptx::abs_max_2x(amax_pair, amax_pair, bf16_pair);
+  }
+  const float amax_x = subwarp_reduce_max_broadcast<kThreadsPerPair>(
+      static_cast<float>(__habs(amax_pair.x)));
+  const float amax_y = subwarp_reduce_max_broadcast<kThreadsPerPair>(
+      static_cast<float>(__habs(amax_pair.y)));
+  const float scale_x = compute_scale_from_types<bf16, OType>(amax_x, epsilon, pow_2_scales);
+  const float scale_y = compute_scale_from_types<bf16, OType>(amax_y, epsilon, pow_2_scales);
+
+  // Hopper's existing blockwise path requires K to be aligned to a multiple of 2.
+  if (c_global < K) {
+    if (sub == 0) {
+      scale_inv_t_base[c_global] = 1.f / scale_x;
+      scale_inv_t_base[c_global + 1] = 1.f / scale_y;
+    }
+#pragma unroll
+    for (int row = 0; row < kRowsPerThread; ++row) {
+      smem_T[col][row_start + row] = static_cast<OType>(
+          static_cast<float>(values[row].data.elt[0]) * scale_x);
+      smem_T[col + 1][row_start + row] = static_cast<OType>(
+          static_cast<float>(values[row].data.elt[1]) * scale_y);
+    }
+  }
+}
+#endif
+
 // ----- 1D block scaling kernel with TMA input ------------------------------------------------
 // The input tile comes from a TMA load or an in-kernel weighted SwiGLU.
 // Rowwise quantization stores directly to global memory. Columnwise
@@ -746,42 +795,51 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
     constexpr int kSMemTRowStride = kTileDim + 4;
     __shared__ OType smem_T[kTileDim][kSMemTRowStride];
 
-    constexpr int kThreadsPerColCW = kReturnRowwise ? 4 : 2;
-    constexpr int kRowsPerThreadCW = kTileDim / kThreadsPerColCW;        // 32 (BOTH) / 64 (CW)
-    constexpr int kColsPerCWPass = kThreadsPerBlock / kThreadsPerColCW;  // 64 (BOTH) / 128 (CW)
-    constexpr int kCWPasses = kTileDim / kColsPerCWPass;                 // 2 (BOTH) / 1 (CW)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    if constexpr (std::is_same_v<IType, bf16>) {
+      quantize_column_pairs(
+          smem, smem_T, scale_inv_t_base + tile_y_global * scale_t_stride_aligned_K,
+          global_col_base, K, epsilon, pow_2_scales, tid);
+    } else
+#endif
+    {
+      constexpr int kThreadsPerColCW = kReturnRowwise ? 4 : 2;
+      constexpr int kRowsPerThreadCW = kTileDim / kThreadsPerColCW;        // 32 (BOTH) / 64 (CW)
+      constexpr int kColsPerCWPass = kThreadsPerBlock / kThreadsPerColCW;  // 64 (BOTH) / 128 (CW)
+      constexpr int kCWPasses = kTileDim / kColsPerCWPass;                 // 2 (BOTH) / 1 (CW)
 
-    const int sub = tid % kThreadsPerColCW;
-    const int col_in_pass = tid / kThreadsPerColCW;
-    const int row_start = sub * kRowsPerThreadCW;
+      const int sub = tid % kThreadsPerColCW;
+      const int col_in_pass = tid / kThreadsPerColCW;
+      const int row_start = sub * kRowsPerThreadCW;
 
 #pragma unroll
-    for (int pass = 0; pass < kCWPasses; ++pass) {
-      const int col_local = pass * kColsPerCWPass + col_in_pass;
+      for (int pass = 0; pass < kCWPasses; ++pass) {
+        const int col_local = pass * kColsPerCWPass + col_in_pass;
 
-      CType reg_data[kRowsPerThreadCW];
-      CType amax = 0.f;
-#pragma unroll
-      for (int e = 0; e < kRowsPerThreadCW; ++e) {
-        reg_data[e] = static_cast<CType>(smem[row_start + e][col_local]);
-        amax = fmaxf(amax, fabsf(reg_data[e]));
-      }
-      amax = subwarp_reduce_max_broadcast<kThreadsPerColCW>(amax);
-
-      const CType scale = compute_scale_from_types<IType, OType>(amax, epsilon, pow_2_scales);
-      const CType scale_inv = 1.f / scale;
-
-      const size_t c_global = global_col_base + col_local;
-      const bool col_in_bounds = (c_global < K);
-
-      if (col_in_bounds && sub == 0) {
-        scale_inv_t_base[c_global + tile_y_global * scale_t_stride_aligned_K] = scale_inv;
-      }
-
-      if (col_in_bounds) {
+        CType reg_data[kRowsPerThreadCW];
+        CType amax = 0.f;
 #pragma unroll
         for (int e = 0; e < kRowsPerThreadCW; ++e) {
-          smem_T[col_local][row_start + e] = static_cast<OType>(reg_data[e] * scale);
+          reg_data[e] = static_cast<CType>(smem[row_start + e][col_local]);
+          amax = fmaxf(amax, fabsf(reg_data[e]));
+        }
+        amax = subwarp_reduce_max_broadcast<kThreadsPerColCW>(amax);
+
+        const CType scale = compute_scale_from_types<IType, OType>(amax, epsilon, pow_2_scales);
+        const CType scale_inv = 1.f / scale;
+
+        const size_t c_global = global_col_base + col_local;
+        const bool col_in_bounds = (c_global < K);
+
+        if (col_in_bounds && sub == 0) {
+          scale_inv_t_base[c_global + tile_y_global * scale_t_stride_aligned_K] = scale_inv;
+        }
+
+        if (col_in_bounds) {
+#pragma unroll
+          for (int e = 0; e < kRowsPerThreadCW; ++e) {
+            smem_T[col_local][row_start + e] = static_cast<OType>(reg_data[e] * scale);
+          }
         }
       }
     }

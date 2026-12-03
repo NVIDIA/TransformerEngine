@@ -85,44 +85,29 @@ void nvte_silu(const NVTETensor input, NVTETensor output, cudaStream_t stream);
  */
 void nvte_group_silu(const NVTEGroupedTensor input, NVTEGroupedTensor output, cudaStream_t stream);
 
-/*! \brief Grouped scaled SwiGLU "recompute" fused with MXFP8 columnwise quantization.
+/*! \brief Grouped scaled SwiGLU with fused quantization.
  *
  *  Computes, per token n and feature h:
  *      output[n, h] = ( silu(input[n, h]) * input[n, H + h] ) * prob[n]
  *  where the grouped input has logical shape [N, 2H] (last dim = [act | gate]) and
- *  the grouped output has logical shape [N, H]. Only the columnwise MXFP8 output is
- *  produced (it feeds the MoE FC2 weight-gradient GEMM). Restrictions:
- *  NVTE_MXFP8_1D_SCALING output, uniform H across experts (SAME_BOTH_DIMS /
- *  VARYING_FIRST_DIM), per-expert token counts divisible by 128. Scales may be
- *  compact or in the cuBLAS GEMM-swizzled layout; the swizzled layout additionally
- *  requires H divisible by 128 and, for multiple experts, VARYING_FIRST_DIM.
+ *  the grouped output has logical shape [N, H].
+ *
+ *  NVTE_MXFP8_1D_SCALING produces only the columnwise output with uniform H
+ *  across experts and per-expert token counts divisible by 128. Scales may be
+ *  compact or GEMM-swizzled. The swizzled layout requires H divisible by 128
+ *  and, for multiple experts, VARYING_FIRST_DIM.
+ *
+ *  NVTE_BLOCK_SCALING_1D on Hopper requires BF16 input, FP32 weights and uniform
+ *  expert shapes with M and H divisible by 128. Both FP8 layouts are produced
+ *  with power-of-two scales and zero amax epsilon.
  *
  *  \param[in]     input     Grouped input tensor [N, 2H] ([act|gate]).
- *  \param[in]     prob      Per-token weights, at least N elements, in the same
- *                           dtype as \p input.
- *  \param[in,out] output    Grouped output tensor [N, H] (columnwise MXFP8).
+ *  \param[in]     prob      Per-token weights (input dtype for MXFP8, FP32 for block-scaled FP8).
+ *  \param[in,out] output    Grouped output tensor [N, H].
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_scaled_swiglu(const NVTEGroupedTensor input, const NVTETensor prob,
                               NVTEGroupedTensor output, cudaStream_t stream);
-
-/*! \brief Grouped weighted SwiGLU with a quantization configuration.
- *
- *  Supports the existing columnwise MXFP8 path and Hopper 1D blockwise FP8.
- *  On the Hopper path, input is contiguous BF16, prob is contiguous FP32, and
- *  output contains both rowwise and columnwise operands. All experts have the
- *  same token count, a multiple of 128, and H is also a multiple of 128.
- *  A noop tensor in the quantization configuration is supported only for MXFP8.
- *
- *  \param[in]     input     Grouped input [N, 2H], with the activation half first.
- *  \param[in]     prob      Per-token routing weights.
- *  \param[in,out] output    Grouped output tensor [N, H].
- *  \param[in]     config    Optional quantization configuration.
- *  \param[in]     stream    CUDA stream used for the operation.
- */
-void nvte_group_scaled_swiglu_v2(const NVTEGroupedTensor input, const NVTETensor prob,
-                                NVTEGroupedTensor output, const NVTEQuantizationConfig config,
-                                cudaStream_t stream);
 
 /*! \brief Clamped variant of nvte_group_scaled_swiglu.
  *
@@ -132,7 +117,7 @@ void nvte_group_scaled_swiglu_v2(const NVTEGroupedTensor input, const NVTETensor
  *                       * (clamp(g, -limit, limit) + glu_linear_offset) ) * prob[n]
  *  Note the asymmetry, which matches nvte_clamped_swiglu and the forward path of the
  *  gated MXFP8 kernels: the activation half is clamped from above only, the gate half
- *  on both sides and then offset. Same shape, layout and scaling-mode restrictions as
+ *  on both sides and then offset. Uses the MXFP8 shape and layout restrictions of
  *  nvte_group_scaled_swiglu.
  *
  *  \param[in]     input              Grouped input tensor [N, 2H] ([act|gate]).
