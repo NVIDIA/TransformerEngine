@@ -4,7 +4,8 @@
 """Package Python-built cuDNN graphs for the JAX-owned FFI executor."""
 
 import hashlib
-from dataclasses import dataclass
+import json
+from dataclasses import asdict, dataclass
 from typing import Sequence, Tuple
 
 import numpy as np
@@ -20,6 +21,9 @@ from transformer_engine.common.cudnn.graph import (
 
 _graph_cache = GraphCache()
 _diagnostics = CacheDiagnostics("JAX")
+
+_ATTENTION_DESCRIPTION_VERSION = 1
+_SCORE_MOD_DESCRIPTION_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -75,6 +79,19 @@ def graph_hash(data: bytes) -> Tuple[int, int]:
     """Identify a graph independently of Python object lifetimes."""
     digest = hashlib.sha256(data).digest()
     return tuple(int.from_bytes(digest[i : i + 8], "little", signed=True) for i in (0, 8))
+
+
+def attention_graph_description(spec, cudnn_backend_version, workspace_size, *, score_mod=None):
+    """Serialize the versioned, device-independent inputs to cuDNN plan construction."""
+    recipe = {
+        "version": _ATTENTION_DESCRIPTION_VERSION,
+        "graph": asdict(spec),
+        "cudnn_backend_version": cudnn_backend_version,
+        "workspace_size": workspace_size,
+    }
+    if score_mod is not None:
+        recipe.update(version=_SCORE_MOD_DESCRIPTION_VERSION, score_mod=score_mod)
+    return json.dumps(recipe, sort_keys=True, separators=(",", ":")).encode()
 
 
 def pack_scalar_values(values: Sequence[bytes]) -> Tuple[np.ndarray, np.ndarray]:

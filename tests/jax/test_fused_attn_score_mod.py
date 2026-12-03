@@ -3,8 +3,10 @@
 # See LICENSE for license information.
 """Tests for cuDNN frontend score_mod fused attention."""
 
+import os
 from math import sqrt
 from collections import Counter
+from pathlib import Path
 from types import FunctionType, SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -12,9 +14,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental import serialize_executable
 
 from transformer_engine.common.cudnn.graph import UnsupportedGraph
 import transformer_engine.jax.cpp_extensions.flex_attention as tex_attention
+import transformer_engine.jax.cpp_extensions.cudnn_attention as tex_cudnn_attention
 import transformer_engine.jax.cpp_extensions.cudnn_graph as tex_cudnn_graph
 from transformer_engine.jax.attention import (
     FusedAttnBackend,
@@ -33,6 +37,7 @@ from test_fused_attn import (
     _assert_stablehlo_is_process_independent,
     _cudnn_attention_stablehlo_digest,
     _initialize_cuda_for_lowering,
+    _run_fused_attn_subprocess,
 )
 
 _CONFIG_TEST_HEAD_DIM = 128
@@ -934,9 +939,30 @@ def test_fused_attn_score_mod_config_leaves_unkeyed_bound_methods_uncached():
     assert tex_attention._graph_cache_key("fwd", config_1, ()) is None
 
 
-def _score_mod_stablehlo_digest(cuda_ordinal):
+_SCORE_MOD_TEST_SHAPES = {"causal": (1, 64, 2, 128), "softcap": (1, 16, 2, 64)}
+_SCORE_MOD_TEST_MODIFIERS = (
+    "causal",
+    pytest.param(
+        "softcap",
+        marks=pytest.mark.skipif(
+            get_device_compute_capability(0) < 90, reason="Softcap score_mod tests require sm90+"
+        ),
+    ),
+)
+
+
+def _lower_score_mod(cuda_ordinal, modifier):
     _initialize_cuda_for_lowering(cuda_ordinal)
     cudnn = tex_attention._import_cudnn_for_score_mod()
+    shape = _SCORE_MOD_TEST_SHAPES[modifier]
+    qkv = jax.ShapeDtypeStruct(shape, jnp.float16)
+    if modifier == "causal":
+        score_mod, score_mod_bprop = _score_mod_causal, _score_mod_causal_bprop
+        tensors, bprop_tensors = {"neg_inf": -1e9}, {"zero": 0.0}
+    else:
+        softcap = _ScoreModSoftcap()
+        score_mod, score_mod_bprop = softcap.forward, softcap.backward
+        tensors = bprop_tensors = {"softcap": 0.8}
 
     def loss(q, k, v):
         output = fused_attn(
@@ -948,29 +974,101 @@ def _score_mod_stablehlo_digest(cuda_ordinal):
             attn_mask_type=AttnMaskType.NO_MASK,
             qkv_layout=QKVLayout.BSHD_BSHD_BSHD,
             softmax_type=AttnSoftmaxType.VANILLA_SOFTMAX,
-            scaling_factor=_CONFIG_TEST_SCALING_FACTOR,
+            scaling_factor=shape[-1] ** -0.5,
             dropout_probability=0.0,
             is_training=True,
-            score_mod=_score_mod_causal,
-            score_mod_bprop=_score_mod_causal_bprop,
-            score_mod_tensors={"neg_inf": -1e9},
-            score_mod_bprop_tensors={"zero": 0.0},
+            score_mod=score_mod,
+            score_mod_bprop=score_mod_bprop,
+            score_mod_tensors=tensors,
+            score_mod_bprop_tensors=bprop_tensors,
         )
-        return output.astype(jnp.float32).sum()
+        return output.astype(jnp.float32).sum(), output
 
-    qkv = jax.ShapeDtypeStruct((1, 64, 2, _CONFIG_TEST_HEAD_DIM), jnp.float16)
     try:
-        lowered = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2))).lower(qkv, qkv, qkv)
+        grad = jax.value_and_grad(loss, argnums=(0, 1, 2), has_aux=True)
+        return jax.jit(grad).lower(qkv, qkv, qkv), None
     except (UnsupportedGraph, cudnn.cudnnGraphNotSupportedError) as exc:
-        return {"unsupported": str(exc)}
+        return None, str(exc)
+
+
+def _score_mod_stablehlo_digest(cuda_ordinal, modifier):
+    lowered, error = _lower_score_mod(cuda_ordinal, modifier)
+    if lowered is None:
+        return {"unsupported": error}
+    assert lowered.as_text().count("graph_description =") == 2
     return {"digest": _cudnn_attention_stablehlo_digest(lowered)}
 
 
+@pytest.mark.parametrize("modifier", _SCORE_MOD_TEST_MODIFIERS)
 @pytest.mark.parametrize("different_gpus", (False, True), ids=("same_gpu", "different_gpus"))
-def test_fused_attn_score_mod_stablehlo_is_process_independent(different_gpus):
+def test_fused_attn_score_mod_stablehlo_is_process_independent(different_gpus, modifier):
     """FlexAttention forward and backward must lower identically for PGLE profile matching."""
     ScoreModFusedAttnRunner.require_cudnn_frontend()
-    _assert_stablehlo_is_process_independent(_score_mod_stablehlo_digest, different_gpus)
+    _assert_stablehlo_is_process_independent(_score_mod_stablehlo_digest, different_gpus, modifier)
+
+
+def _save_score_mod_executable(path, modifier):
+    cuda_ordinal = jax.local_devices(backend="cuda")[0].local_hardware_id
+    lowered, error = _lower_score_mod(cuda_ordinal, modifier)
+    if lowered is None:
+        return {"unsupported": error}
+    serialized, _, _ = serialize_executable.serialize(lowered.compile())
+    Path(path).write_bytes(serialized)
+    return {}
+
+
+def _run_saved_score_mod_executable(path, modifier):
+    device = jax.local_devices(backend="cuda")[0]
+    input_tree = jax.tree_util.tree_structure(((0, 0, 0), {}))
+    output_tree = jax.tree_util.tree_structure(((0, 0), (0, 0, 0)))
+    rng = np.random.default_rng(2026)
+    inputs = [
+        jax.device_put(
+            rng.normal(0, 0.5, _SCORE_MOD_TEST_SHAPES[modifier]).astype(np.float16), device
+        )
+        for _ in range(3)
+    ]
+
+    def reference(q, k, v):
+        q, k, v = (array.astype(jnp.float32) for array in (q, k, v))
+        scores = jnp.einsum("bqhd,bkhd->bhqk", q, k) * (q.shape[-1] ** -0.5)
+        modify = (
+            _reference_score_mod_causal
+            if modifier == "causal"
+            else _reference_score_mod_softcap(0.8)
+        )
+        output = jnp.einsum("bhqk,bkhd->bqhd", jax.nn.softmax(modify(scores)), v)
+        return output.sum(), output
+
+    expected = jax.value_and_grad(reference, argnums=(0, 1, 2), has_aux=True)(*inputs)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        rebuild = Mock(wraps=tex_cudnn_attention._rebuild_attention_plan)
+        monkeypatch.setattr(tex_cudnn_attention, "_rebuild_attention_plan", rebuild)
+        compiled = serialize_executable.deserialize_and_load(
+            Path(path).read_bytes(), input_tree, output_tree, backend=device.client
+        )
+        for _ in range(2):
+            actual = compiled(*inputs)
+            jax.tree_util.tree_map(
+                lambda a, b: np.testing.assert_allclose(a, b, rtol=0.05, atol=0.02),
+                actual,
+                expected,
+            )
+        return {"rebuilds": rebuild.call_count}
+
+
+@pytest.mark.parametrize("modifier", _SCORE_MOD_TEST_MODIFIERS)
+def test_fused_attn_score_mod_rebuilds_cached_executable(tmp_path, modifier):
+    """Reload in a fresh process and verify that both rebuilt plans are reused."""
+    ScoreModFusedAttnRunner.require_cudnn_frontend()
+    path = str(tmp_path / "attention.bin")
+    cuda_ordinal = jax.local_devices(backend="cuda")[0].local_hardware_id
+    visible = os.getenv("CUDA_VISIBLE_DEVICES")
+    device = visible.split(",")[cuda_ordinal] if visible else str(cuda_ordinal)
+    env = {"CUDA_VISIBLE_DEVICES": device, "JAX_CUDA_VISIBLE_DEVICES": "all"}
+    _run_fused_attn_subprocess(_save_score_mod_executable, path, modifier, env=env)
+    result = _run_fused_attn_subprocess(_run_saved_score_mod_executable, path, modifier, env=env)
+    assert result["rebuilds"] == 2
 
 
 @pytest.mark.skipif(not _has_cudnn_frontend_python(), reason="cuDNN Python frontend is required")

@@ -523,7 +523,7 @@ def _cudnn_attention_stablehlo_digest(lowered):
     return hashlib.sha256(stablehlo.encode()).hexdigest()
 
 
-def _run_fused_attn_subprocess(function, *args):
+def _run_fused_attn_subprocess(function, *args, env=None):
     command = [
         sys.executable,
         "-c",
@@ -537,8 +537,10 @@ def _run_fused_attn_subprocess(function, *args):
         function.__name__,
         json.dumps(args),
     ]
-    env = dict(os.environ, XLA_PYTHON_CLIENT_PREALLOCATE="false")
-    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=120)
+    subprocess_env = dict(os.environ, XLA_PYTHON_CLIENT_PREALLOCATE="false")
+    if env is not None:
+        subprocess_env.update(env)
+    result = subprocess.run(command, env=subprocess_env, capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
     data = json.loads(result.stdout.splitlines()[-1])
     if "unsupported" in data:
@@ -546,7 +548,7 @@ def _run_fused_attn_subprocess(function, *args):
     return data
 
 
-def _assert_stablehlo_is_process_independent(stablehlo_digest, different_gpus):
+def _assert_stablehlo_is_process_independent(stablehlo_digest, different_gpus, *args):
     ordinals = (None, None)
     device_description = "the default CUDA device"
     if different_gpus:
@@ -561,7 +563,8 @@ def _assert_stablehlo_is_process_independent(stablehlo_digest, different_gpus):
 
     # Keep visibility fixed so CUDA preserves the ordinals in both fresh interpreters.
     first, second = (
-        _run_fused_attn_subprocess(stablehlo_digest, ordinal)["digest"] for ordinal in ordinals
+        _run_fused_attn_subprocess(stablehlo_digest, ordinal, *args)["digest"]
+        for ordinal in ordinals
     )
     assert first == second, (
         f"cuDNN attention lowered differently in fresh processes using {device_description}"

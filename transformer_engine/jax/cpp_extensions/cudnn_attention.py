@@ -6,7 +6,7 @@
 import json
 import math
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from functools import lru_cache
 
 import jax
@@ -36,13 +36,14 @@ from .cudnn_graph import (
     check_graph_support,
     compile_graph,
     serialize_graph,
+    attention_graph_description,
     graph_attributes,
+    _ATTENTION_DESCRIPTION_VERSION,
+    _SCORE_MOD_DESCRIPTION_VERSION,
     _graph_cache,
     _diagnostics,
 )
 from . import mxfp8_attention
-
-_GRAPH_DESCRIPTION_VERSION = 1
 
 
 def device_capabilities():
@@ -189,7 +190,11 @@ def _compile_attention_plan(cudnn, spec, capabilities, frontend_version, backend
 def _rebuild_attention_plan(data):
     """Recover the local plan when XLA loads an executable without partitioning again."""
     recipe = json.loads(data)
-    if recipe["version"] != _GRAPH_DESCRIPTION_VERSION:
+    score_mod = recipe.get("score_mod")
+    version = (
+        _SCORE_MOD_DESCRIPTION_VERSION if score_mod is not None else _ATTENTION_DESCRIPTION_VERSION
+    )
+    if recipe["version"] != version:
         raise RuntimeError("Recompile the JAX function to update its cuDNN graph description.")
     cudnn = import_cudnn()
     backend_version = int(cudnn.backend_version())
@@ -202,12 +207,21 @@ def _rebuild_attention_plan(data):
         tensor["stride"] = tuple(tensor["stride"])
         tensors.append((name, TensorSpec(**tensor)))
     spec = AttentionGraphSpec(options, tuple(tensors))
-    entry = _compile_attention_plan(
-        cudnn, spec, device_capabilities(), check_frontend_version(cudnn), backend_version
-    )
-    if entry.workspace_size > recipe["workspace_size"]:
+    if score_mod is not None:
+        from .flex_attention import _rebuild_score_mod_plan
+
+        workspace_size, serialized_graph = _graph_cache.get(
+            ("score_mod_rebuild", data),
+            lambda: _rebuild_score_mod_plan(cudnn, spec, score_mod),
+        )
+    else:
+        entry = _compile_attention_plan(
+            cudnn, spec, device_capabilities(), check_frontend_version(cudnn), backend_version
+        )
+        workspace_size, serialized_graph = entry.workspace_size, entry.serialized_graph
+    if workspace_size > recipe["workspace_size"]:
         raise RuntimeError("Rebuilt cuDNN attention plan exceeds its reserved workspace.")
-    return entry.serialized_graph
+    return serialized_graph
 
 
 @lru_cache(maxsize=None)
@@ -221,16 +235,9 @@ def _build_graph(direction, shapes, config, capabilities, nondeterministic, fp8_
     entry = _compile_attention_plan(
         cudnn, description.spec, capabilities, frontend_version, backend_version
     )
-    graph_description = json.dumps(
-        {
-            "version": _GRAPH_DESCRIPTION_VERSION,
-            "graph": asdict(description.spec),
-            "cudnn_backend_version": backend_version,
-            "workspace_size": entry.workspace_size,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode()
+    graph_description = attention_graph_description(
+        description.spec, backend_version, entry.workspace_size
+    )
     uids = entry.built.uids
     serialized = serialize_graph(
         serialized_graph=entry.serialized_graph,
