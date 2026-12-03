@@ -92,8 +92,9 @@ inline bool mxfp8_requantize_cutedsl(const GroupedTensor &input, GroupedTensor *
   // The narrow specializations copy full-width compact scales as 1D bulk data.
   if (!warp_tile && input.all_same_shape() && (rows % groups || (rows / groups) % 128))
     return false;
-  // The warp-tile kernel reads per-group boundaries from element offsets.
-  if (warp_tile &&
+  // Kernels for unequal groups read per-group boundaries from element offsets.
+  const bool needs_offsets = warp_tile || !input.all_same_shape();
+  if (needs_offsets &&
       (input.tensor_offsets.dptr == nullptr || input.tensor_offsets.numel() < groups + 1)) {
     return false;
   }
@@ -122,7 +123,7 @@ inline bool mxfp8_requantize_cutedsl(const GroupedTensor &input, GroupedTensor *
                             DType::kFloat8E8M0);
   DLTensorWrapper mSrc(src, false, device), mSf(sf, false, device), mDst(dst, false, device),
       mColSf(col_sf, false, device), mOffsets, mRowSf, mDequantized;
-  if (warp_tile) {
+  if (needs_offsets) {
     const SimpleTensor offsets(input.tensor_offsets.dptr, {groups + 1}, DType::kInt64);
     mOffsets = DLTensorWrapper(offsets, false, device);
   }
