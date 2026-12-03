@@ -115,6 +115,7 @@ def register_value_opaque_quantizer(cls: type) -> None:
 
     try:
         from torch._library.opaque_object import (  # pylint: disable=import-outside-toplevel
+            MemberType,
             register_custom_class,
             is_opaque_constant_type,
         )
@@ -128,7 +129,11 @@ def register_value_opaque_quantizer(cls: type) -> None:
 
     try:
         if not is_opaque_constant_type(cls):
-            register_custom_class(cls, typ="constant")
+            register_custom_class(
+                cls,
+                typ="constant",
+                members={"copy": MemberType.USE_REAL},
+            )
     except (RuntimeError, TypeError) as e:
         # Keep TE importable: neither the opaque-type query nor the registration
         # must crash the import, e.g. on PyTorch versions with only partial /
