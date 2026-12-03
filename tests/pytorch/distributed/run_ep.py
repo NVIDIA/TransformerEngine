@@ -10,6 +10,7 @@ from contextlib import nullcontext
 import itertools
 import os
 import sys
+import threading
 import unittest
 from unittest import mock
 
@@ -2376,11 +2377,10 @@ class TestMoeEpSequential(_EpTestCase):
         with self.assertRaisesRegex(TypeError, "int64"):
             self._moe_call(model, tokens, topk_idx, w, grad)
 
-    def _native_dispatch_gemm_fwd(self, alignment, offsets_dtype=torch.int64):
+    def _native_dispatch_gemm_fwd(self, alignment, offsets_dtype=torch.int64, ffn=256):
         """tex.ep_dispatch_gemm_fwd on zero operands, as a caller that bypasses FusedMoE."""
         device = self.cfg.device
         buffer = self._make_buffer_from_config(self._overlap_config())
-        ffn = 256
         rows = buffer.recv_capacity_per_rank or 2 * OVERLAP_ALIGNMENT
         return tex.ep_dispatch_gemm_fwd(
             buffer.handle_mem,
@@ -2416,6 +2416,41 @@ class TestMoeEpSequential(_EpTestCase):
         self._require_moe_overlap()
         with self.assertRaisesRegex(RuntimeError, "(?i)int64"):
             self._native_dispatch_gemm_fwd(OVERLAP_ALIGNMENT, offsets_dtype=torch.int32)
+
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_cold_sizing_from_two_threads(self):
+        """The first workspace sizing of a shape queries the CuTeDSL layouts through Python. Two
+        host threads sizing the same cold shape, and two different ones, both finish."""
+        self._require_moe_overlap()
+        for ffns in ((320, 320), (384, 448)):
+            with self.subTest(ffns=ffns):
+                barrier = threading.Barrier(2)
+                errors = [None, None]
+
+                def size(idx, ffn):
+                    torch.cuda.set_device(self.cfg.device)
+                    barrier.wait()
+                    # The int32 offsets fail the call after its sizing, before any launch.
+                    try:
+                        self._native_dispatch_gemm_fwd(
+                            OVERLAP_ALIGNMENT, offsets_dtype=torch.int32, ffn=ffn
+                        )
+                    except RuntimeError as err:
+                        errors[idx] = err
+
+                threads = [
+                    threading.Thread(target=size, args=(idx, ffn), daemon=True)
+                    for idx, ffn in enumerate(ffns)
+                ]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=120)
+                self.assertFalse(any(t.is_alive() for t in threads), "the cold sizing hangs")
+                for err in errors:
+                    self.assertIsNotNone(err)
+                    self.assertRegex(str(err), "(?i)int64")
 
     @_mxfp8_align_test
     @_overlap_test
