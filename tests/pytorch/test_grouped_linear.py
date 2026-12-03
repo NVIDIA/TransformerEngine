@@ -3774,7 +3774,6 @@ def test_grouped_linear_fused_path_cuda_graph_safe(fp8_recipe, bias, monkeypatch
         static_x.copy_(fresh_x)
         static_dy.copy_(fresh_dy)
 
-    _zero_grads()
     expected_x = fresh_x.detach().clone().requires_grad_(True)
     expected_dy = fresh_dy.detach().clone()
     with autocast(enabled=use_fp8, recipe=fp8_recipe):
