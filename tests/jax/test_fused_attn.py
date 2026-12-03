@@ -459,14 +459,18 @@ def test_fused_attn_backend_message():
     assert message != ""
 
 
-def _lower_causal_gqa(cuda_ordinal, dimensions):
-    jax.local_devices()  # Initialize CUDA before querying cuDNN support.
+def _initialize_cuda_for_lowering(cuda_ordinal):
+    jax.local_devices(backend="cuda")
     if cuda_ordinal is not None:
         # cuDNN builds plans on the calling thread's current CUDA device.
         cudart = ctypes.CDLL(ctypes.util.find_library("cudart") or "libcudart.so")
         status = cudart.cudaSetDevice(cuda_ordinal)
         if status != 0:
             raise RuntimeError(f"cudaSetDevice({cuda_ordinal}) failed with status {status}")
+
+
+def _lower_causal_gqa(cuda_ordinal, dimensions):
+    _initialize_cuda_for_lowering(cuda_ordinal)
     batch, seqlen, q_heads, kv_heads, head_dim = dimensions
     dtype = jnp.bfloat16
     scale = head_dim**-0.5
@@ -510,9 +514,13 @@ def _fused_attn_stablehlo_digest(cuda_ordinal):
     lowered, message = _lower_causal_gqa(cuda_ordinal, (2, 2048, 16, 8, 128))
     if lowered is None:
         return {"unsupported": message}
+    return {"digest": _cudnn_attention_stablehlo_digest(lowered)}
+
+
+def _cudnn_attention_stablehlo_digest(lowered):
     stablehlo = lowered.as_text()
-    assert "stablehlo.custom_call @te_cudnn_graph_ffi" in stablehlo
-    return {"digest": hashlib.sha256(stablehlo.encode()).hexdigest()}
+    assert stablehlo.count("stablehlo.custom_call @te_cudnn_graph_ffi") == 2
+    return hashlib.sha256(stablehlo.encode()).hexdigest()
 
 
 def _run_fused_attn_subprocess(function, *args):
@@ -520,12 +528,13 @@ def _run_fused_attn_subprocess(function, *args):
         sys.executable,
         "-c",
         (
-            "import json, sys; sys.path.insert(0, sys.argv[1]); "
-            "import test_fused_attn; "
-            "print(json.dumps(getattr(test_fused_attn, sys.argv[2])(*json.loads(sys.argv[3]))))"
+            "import importlib, json, sys; sys.path.insert(0, sys.argv[1]); "
+            "module = importlib.import_module(sys.argv[2]); "
+            "print(json.dumps(getattr(module, sys.argv[3])(*json.loads(sys.argv[4]))))"
         ),
         os.path.dirname(os.path.abspath(__file__)),
-        function,
+        function.__module__,
+        function.__name__,
         json.dumps(args),
     ]
     env = dict(os.environ, XLA_PYTHON_CLIENT_PREALLOCATE="false")
@@ -533,7 +542,7 @@ def _run_fused_attn_subprocess(function, *args):
     assert result.returncode == 0, result.stderr
     data = json.loads(result.stdout.splitlines()[-1])
     if "unsupported" in data:
-        pytest.skip(f"Causal GQA is unsupported: {data['unsupported']}")
+        pytest.skip(f"Fused attention is unsupported: {data['unsupported']}")
     return data
 
 
@@ -545,9 +554,7 @@ def _matching_cuda_ordinals(device_count):
     return tuple(device.local_hardware_id for device in devices[:device_count])
 
 
-@pytest.mark.parametrize("different_gpus", (False, True), ids=("same_gpu", "different_gpus"))
-def test_fused_attn_stablehlo_is_process_independent(different_gpus):
-    """Identical attention must lower identically across processes for PGLE profile matching."""
+def _assert_stablehlo_is_process_independent(stablehlo_digest, different_gpus):
     ordinals = (None, None)
     device_description = "the default CUDA device"
     if different_gpus:
@@ -555,13 +562,18 @@ def test_fused_attn_stablehlo_is_process_independent(different_gpus):
         device_description = f"CUDA ordinals {ordinals}"
 
     # Keep visibility fixed so CUDA preserves the ordinals in both fresh interpreters.
-    digests = [
-        _run_fused_attn_subprocess("_fused_attn_stablehlo_digest", ordinal)["digest"]
-        for ordinal in ordinals
-    ]
-    assert (
-        digests[0] == digests[1]
-    ), f"cuDNN fused attention lowered differently in fresh processes using {device_description}"
+    first, second = (
+        _run_fused_attn_subprocess(stablehlo_digest, ordinal)["digest"] for ordinal in ordinals
+    )
+    assert first == second, (
+        f"cuDNN attention lowered differently in fresh processes using {device_description}"
+    )
+
+
+@pytest.mark.parametrize("different_gpus", (False, True), ids=("same_gpu", "different_gpus"))
+def test_fused_attn_stablehlo_is_process_independent(different_gpus):
+    """Identical attention must lower identically across processes for PGLE profile matching."""
+    _assert_stablehlo_is_process_independent(_fused_attn_stablehlo_digest, different_gpus)
 
 
 def _execute_fused_attn_with_empty_plan_cache(ordinals):
@@ -618,7 +630,7 @@ def _execute_fused_attn_with_empty_plan_cache(ordinals):
 def test_fused_attn_rebuilds_and_caches_missing_plans(device_count):
     """An executable restores and reuses its forward and backward plans on each GPU."""
     ordinals = _matching_cuda_ordinals(device_count)
-    result = _run_fused_attn_subprocess("_execute_fused_attn_with_empty_plan_cache", ordinals)
+    result = _run_fused_attn_subprocess(_execute_fused_attn_with_empty_plan_cache, ordinals)
     assert result["rebuilds"] == [2 * count for count in range(1, device_count + 1)]
     assert result["compiled_plan_devices"] == [ordinal for ordinal in ordinals for _ in range(2)]
 

@@ -13,6 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from transformer_engine.common.cudnn.graph import UnsupportedGraph
 import transformer_engine.jax.cpp_extensions.flex_attention as tex_attention
 import transformer_engine.jax.cpp_extensions.cudnn_graph as tex_cudnn_graph
 from transformer_engine.jax.attention import (
@@ -21,11 +22,18 @@ from transformer_engine.jax.attention import (
     AttnMaskType,
     AttnSoftmaxType,
     QKVLayout,
+    fused_attn,
 )
 from transformer_engine.jax.cpp_extensions import make_fused_attn_score_mod_config
 from transformer_engine.jax.flax import transformer as flax_transformer
 from transformer_engine_jax import get_device_compute_capability
-from test_fused_attn import FusedAttnRunner, SeqDescFormat
+from test_fused_attn import (
+    FusedAttnRunner,
+    SeqDescFormat,
+    _assert_stablehlo_is_process_independent,
+    _cudnn_attention_stablehlo_digest,
+    _initialize_cuda_for_lowering,
+)
 
 _CONFIG_TEST_HEAD_DIM = 128
 _CONFIG_TEST_SCALING_FACTOR = 1.0 / sqrt(_CONFIG_TEST_HEAD_DIM)
@@ -924,6 +932,45 @@ def test_fused_attn_score_mod_config_leaves_unkeyed_bound_methods_uncached():
 
     assert config_1 != config_2
     assert tex_attention._graph_cache_key("fwd", config_1, ()) is None
+
+
+def _score_mod_stablehlo_digest(cuda_ordinal):
+    _initialize_cuda_for_lowering(cuda_ordinal)
+    cudnn = tex_attention._import_cudnn_for_score_mod()
+
+    def loss(q, k, v):
+        output = fused_attn(
+            (q, k, v),
+            None,
+            None,
+            None,
+            attn_bias_type=AttnBiasType.NO_BIAS,
+            attn_mask_type=AttnMaskType.NO_MASK,
+            qkv_layout=QKVLayout.BSHD_BSHD_BSHD,
+            softmax_type=AttnSoftmaxType.VANILLA_SOFTMAX,
+            scaling_factor=_CONFIG_TEST_SCALING_FACTOR,
+            dropout_probability=0.0,
+            is_training=True,
+            score_mod=_score_mod_causal,
+            score_mod_bprop=_score_mod_causal_bprop,
+            score_mod_tensors={"neg_inf": -1e9},
+            score_mod_bprop_tensors={"zero": 0.0},
+        )
+        return output.astype(jnp.float32).sum()
+
+    qkv = jax.ShapeDtypeStruct((1, 64, 2, _CONFIG_TEST_HEAD_DIM), jnp.float16)
+    try:
+        lowered = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2))).lower(qkv, qkv, qkv)
+    except (UnsupportedGraph, cudnn.cudnnGraphNotSupportedError) as exc:
+        return {"unsupported": str(exc)}
+    return {"digest": _cudnn_attention_stablehlo_digest(lowered)}
+
+
+@pytest.mark.parametrize("different_gpus", (False, True), ids=("same_gpu", "different_gpus"))
+def test_fused_attn_score_mod_stablehlo_is_process_independent(different_gpus):
+    """FlexAttention forward and backward must lower identically for PGLE profile matching."""
+    ScoreModFusedAttnRunner.require_cudnn_frontend()
+    _assert_stablehlo_is_process_independent(_score_mod_stablehlo_digest, different_gpus)
 
 
 @pytest.mark.skipif(not _has_cudnn_frontend_python(), reason="cuDNN Python frontend is required")
