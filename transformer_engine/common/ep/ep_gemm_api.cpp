@@ -184,7 +184,8 @@ ep::EpDispatchGemmConfig dispatch_fwd_config(const EpGemmContext& ctx, size_t ro
       scaling_mode, ctx.alignment(),  dispatch_writes_layout(ctx, num_experts)};
 }
 
-// The backward combine_gemm GEMM: the data gradient of [rows, hidden] inputs and ffn output columns.
+// The backward combine_gemm GEMM: the data gradient of [rows, hidden] inputs and ffn output
+// columns.
 // The routing-weight gradient is summed in a fixed order unless the layer allows atomics.
 ep::EpDispatchGemmConfig combine_bwd_config(const EpGemmContext& ctx, size_t rows, size_t hidden,
                                             size_t ffn, size_t num_experts,
@@ -611,12 +612,14 @@ size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t 
   {
     const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::dispatch_bwd_num_sms);
     const size_t wgrad = wg ? wgrad_workspace_bytes(ctx, rows, hidden_dim, ffn_dim, ne, mx) : 0;
-    // The slots of a deterministic routing-weight gradient are sized for every call, so the
-    // workspace fits either mode.
-    const ep::EpDispatchGemmConfig config =
-        combine_bwd_config(ctx, rows, hidden_dim, ffn_dim, ne, mx);
+    // The call's mode is not known here, so size both the atomic and the deterministic
+    // routing-weight gradient.
+    ep::EpDispatchGemmConfig config = combine_bwd_config(ctx, rows, hidden_dim, ffn_dim, ne, mx);
     const size_t slots_bytes = rows * ep::dprob_slots_per_row(ffn_dim) * sizeof(float);
-    consider(config, false, wgrad, slots_bytes);
+    for (const bool deterministic : {false, true}) {
+      config.deterministic = deterministic;
+      consider(config, false, wgrad, deterministic ? slots_bytes : 0);
+    }
   }
   // Backward dispatch: FC1 dgrad, with the FC1 weight gradient [2 * ffn, hidden].
   {
