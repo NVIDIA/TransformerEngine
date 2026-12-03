@@ -100,6 +100,18 @@ def generate_input(shape, seed=SEED):
     return x.to(torch.bfloat16).view(shape)
 
 
+def generate_e2m1_input(rows, cols):
+    """E2M1 values with a 6.0 in every 16-element block, which makes the encode coefficient exactly
+    1.0 and stochastic rounding exact, so the backends must agree byte for byte. 32 random rows
+    are repeated down the matrix, so no full-size temporary is needed."""
+    e2m1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device="cuda")
+    e2m1 = torch.cat([-e2m1[1:], e2m1])
+    g = torch.Generator(device="cuda").manual_seed(SEED)
+    x = e2m1[torch.randint(0, len(e2m1), (32, cols), device="cuda", generator=g)]
+    x[:, ::NVFP4_BLOCK_SIZE] = 6.0
+    return x.to(torch.bfloat16).repeat(rows // 32, 1)
+
+
 def make_quantizer(rowwise, columnwise, row_scaled=False, stochastic_rounding=False):
     return NVFP4Quantizer(
         rowwise=rowwise,
@@ -229,19 +241,22 @@ def test_bidimensional_g2r_grid_y_overflow_uses_g2s():
 @pytest.mark.skipif(
     device_compute_capability()[0] != 10, reason="CuTeDSL stochastic rounding needs SM 10.x"
 )
+def test_rowwise_g2r_stochastic_rounding_under_int32_limit():
+    """Under stochastic rounding the rowwise g2r kernel takes inputs under 2**31 elements. This
+    one is just under, so the g2r kernel serves it, while its bf16 byte offsets pass 2**31."""
+    rows, cols = 65536, 32768 - 32
+    x = generate_e2m1_input(rows, cols)
+    run_test_case((rows, cols), True, False, x=x, stochastic_rounding=True)
+
+
+@pytest.mark.skipif(
+    device_compute_capability()[0] != 10, reason="CuTeDSL stochastic rounding needs SM 10.x"
+)
 def test_rowwise_g2r_stochastic_rounding_int32_overflow_uses_g2s():
     """Under stochastic rounding the rowwise g2r kernel uses 32-bit row strides and takes only
-    inputs under 2**31 elements, so the g2s kernel must serve this one. Its elements are E2M1
-    values and every block holds a 6.0, which makes the encode coefficient exactly 1.0 and
-    stochastic rounding exact, so the backends must agree byte for byte."""
+    inputs under 2**31 elements, so the g2s kernel must serve this one."""
     rows, cols = 65536 + 32, 32768
-    e2m1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device="cuda")
-    e2m1 = torch.cat([-e2m1[1:], e2m1])
-    g = torch.Generator(device="cuda").manual_seed(SEED)
-    # 32 random rows repeated down the matrix, so no full-size temporary is needed.
-    x = e2m1[torch.randint(0, len(e2m1), (32, cols), device="cuda", generator=g)]
-    x[:, ::NVFP4_BLOCK_SIZE] = 6.0
-    x = x.to(torch.bfloat16).repeat(rows // 32, 1)
+    x = generate_e2m1_input(rows, cols)
     run_test_case((rows, cols), True, False, x=x, stochastic_rounding=True)
 
 
