@@ -3631,3 +3631,42 @@ def test_te_ops_extra_channels_compile():
     _assert_custom_ops(graphs, "gelu", forward=True, backward=True)
     assert te.ops.AddExtraInput(in_place=True).compile_unsupported_reason("forward") is not None
     assert te.ops.MakeExtraOutput(in_place=True).compile_unsupported_reason("backward") is not None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_te_ops_repeated_inputs_compile():
+    """Compiled OperationFuser deduplicates repeated tensor inputs."""
+    torch._dynamo.reset()
+    dtype = torch.bfloat16
+    tols = {"atol": 1e-2, "rtol": 2e-2}
+
+    res_model = te.ops.Sequential(
+        te.ops.BasicLinear(32, 32, device="cuda", dtype=dtype),
+        te.ops.AddExtraInput(),
+    )
+    res_eager = copy.deepcopy(res_model)
+    x = torch.randn(32, 32, device="cuda", dtype=dtype, requires_grad=True)
+    x_eager = x.detach().clone().requires_grad_(True)
+    y = torch.compile(res_model, fullgraph=True)(x, x)
+    y_eager = res_eager(x_eager, x_eager)
+    torch.testing.assert_close(y, y_eager, **tols)
+    dy = torch.randn_like(y)
+    y.backward(dy)
+    y_eager.backward(dy)
+    torch.testing.assert_close(x.grad, x_eager.grad, **tols)
+    for p, pe in zip(res_model.parameters(), res_eager.parameters()):
+        torch.testing.assert_close(p.grad, pe.grad, **tols)
+
+    add_model = te.ops.Sequential(te.ops.AddExtraInput(), te.ops.AddExtraInput())
+    x = torch.randn(32, 32, device="cuda", dtype=dtype, requires_grad=True)
+    ext = torch.randn(32, 32, device="cuda", dtype=dtype, requires_grad=True)
+    x_eager = x.detach().clone().requires_grad_(True)
+    ext_eager = ext.detach().clone().requires_grad_(True)
+    y = torch.compile(add_model, fullgraph=True)(x, ext, ext)
+    y_eager = add_model(x_eager, ext_eager, ext_eager)
+    torch.testing.assert_close(y, y_eager, **tols)
+    dy = torch.randn_like(y)
+    y.backward(dy)
+    y_eager.backward(dy)
+    torch.testing.assert_close(x.grad, x_eager.grad, **tols)
+    torch.testing.assert_close(ext.grad, ext_eager.grad, **tols)
