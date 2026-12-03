@@ -82,7 +82,8 @@ inline bool mxfp8_requantize_cutedsl(const GroupedTensor &input, GroupedTensor *
   const size_t groups = input.num_tensors;
   const bool return_dequantized = dequantized != nullptr && dequantized->data.dptr != nullptr;
   // Varying first dims without BF16 output use the warp-tile kernel, which loads scales as words.
-  // force_warp_tile selects it for expert slabs given by element offsets.
+  // force_warp_tile selects it for unequal expert slabs given by element offsets, which the
+  // uniform-slab kernel does not take.
   const bool warp_tile = force_warp_tile || (!input.all_same_shape() && !return_dequantized);
   if (rows == 0 || hidden == 0 || rows % 128 || hidden % 128 ||
       (!warp_tile && hidden >= 512 && hidden % 512))

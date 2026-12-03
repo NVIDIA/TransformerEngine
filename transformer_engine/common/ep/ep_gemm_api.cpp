@@ -93,8 +93,8 @@ struct EpGemmContext {
 EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg, int NVTEEpSmConfig::*comm_sms) {
   const NVTEEpLayerConfig cfg = ep::normalize_layer_config(layer_cfg);
   const size_t alignment = cfg.dispatch_output_per_expert_alignment;
-  NVTE_CHECK(alignment == 64 || alignment == 128 || alignment == kRowsPerTile,
-             "dispatch_output_per_expert_alignment must be 64, 128 or ", kRowsPerTile);
+  NVTE_CHECK(alignment == kRowsPerTile, "dispatch_output_per_expert_alignment must be ",
+             kRowsPerTile, " for the overlapped ops, got ", alignment);
   ep::EPBackend& backend = ep::EPBackend::get();
   const NVTEEpGroupConfig& group = backend.group_config();
   NVTE_CHECK(group.num_comm_sms > 0, "the overlapped ops need an explicit num_comm_sms");

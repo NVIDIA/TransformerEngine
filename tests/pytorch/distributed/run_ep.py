@@ -51,18 +51,16 @@ OVERLAP = os.environ.get("NVTE_EP_OVERLAP", "0") == "1"
 if not OVERLAP:
     # The other passes keep the MoE ops unfused, which the fuser rejects while the overlap is on.
     os.environ.pop("NVTE_MOE_OVERLAP", None)
-# Per-expert alignment of the overlap tests: 256, 128 or 64 (BF16 only; MXFP8 cases skip).
-OVERLAP_ALIGNMENT = int(os.environ.get("NVTE_EP_OVERLAP_ALIGNMENT", "256"))
-# Below alignment 256 the unfused ops do not fuse into the grouped MLP, so single results of the
-# fused op may round to other values than theirs.
-UNFUSED_MLP_REFERENCE = OVERLAP_ALIGNMENT % 256 != 0
+# Per-expert alignment of the overlap tests: the overlap GEMMs take 256 only.
+OVERLAP_ALIGNMENT = 256
 
 # Must come after the transformer_engine import so libtransformer_engine.so is loaded.
 import transformer_engine_torch as tex  # noqa: F401
 
 # SM 10.7 has no BF16 grouped MLP fusion, so there the BF16 unfused ops never fuse into it.
-UNFUSED_BF16_MLP_REFERENCE = UNFUSED_MLP_REFERENCE or (
-    torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
+UNFUSED_BF16_MLP_REFERENCE = torch.cuda.is_available() and torch.cuda.get_device_capability() == (
+    10,
+    7,
 )
 
 NUM_LOCAL_EXPERTS = 2
@@ -116,18 +114,9 @@ def _overlap_test(fn):
     return fn
 
 
-def _mxfp8_overlap_min_alignment() -> int:
-    """Smallest expert alignment of FusedMoE under MXFP8: SM 10.7 has no MXFP8 tail tiles."""
-    return 256 if torch.cuda.get_device_capability() == (10, 7) else 128
-
-
 def _mxfp8_overlap() -> bool:
-    """Whether the overlap tests run their MXFP8 cases: shapes and alignment FusedMoE takes."""
-    return (
-        HIDDEN_DIM % 512 == 0
-        and TOKENS_PER_RANK % 32 == 0
-        and OVERLAP_ALIGNMENT >= _mxfp8_overlap_min_alignment()
-    )
+    """Whether the overlap tests run their MXFP8 cases: shapes FusedMoE takes."""
+    return HIDDEN_DIM % 512 == 0 and TOKENS_PER_RANK % 32 == 0
 
 
 class _StageToSymm(torch.autograd.Function):
@@ -415,8 +404,6 @@ class _EpTestCase(unittest.TestCase):
                 "MXFP8 needs HIDDEN_DIM % 512 == 0 and TOKENS_PER_RANK % 32 == 0 "
                 "(set NVTE_EP_HIDDEN_DIM / NVTE_EP_TOKENS_PER_RANK)"
             )
-        if OVERLAP and OVERLAP_ALIGNMENT < _mxfp8_overlap_min_alignment():
-            self.skipTest("FusedMoE runs MXFP8 with alignment 128 or 256 (256 on SM 10.7)")
 
     def _capture(self, step):
         """Warm up ``step`` on a side stream then capture it into a CUDA graph. Returns
@@ -2065,21 +2052,19 @@ class TestMoeEpSequential(_EpTestCase):
         # round the FC2 dgrad and the SwiGLU backward output to BF16 before quantizing them, so
         # outputs and weight gradients may differ by up to the E4M3 epsilon.
         norm_rtol = 2e-2 if recipe is None else 1 / 32
-        unfused_reference = UNFUSED_BF16_MLP_REFERENCE if recipe is None else UNFUSED_MLP_REFERENCE
-        outputs_in_norm = unfused_reference or params_to_bf16
-        outputs_rtol = 1 / 16 if recipe is not None and unfused_reference else norm_rtol
+        outputs_in_norm = (recipe is None and UNFUSED_BF16_MLP_REFERENCE) or params_to_bf16
         if not input_grad:
             self.assertTrue(all(g is None for g in out[1:3] + ref[1:3]))
         for got, want in zip(out[: 3 if input_grad else 1], ref[:3]):
             if outputs_in_norm:
-                _assert_close_in_norm(got, want, rtol=outputs_rtol)
+                _assert_close_in_norm(got, want, rtol=norm_rtol)
             else:
                 torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2)
         for g, g_ref in zip(out[3], ref[3]):
             if recipe is None and not (UNFUSED_BF16_MLP_REFERENCE or params_to_bf16):
                 torch.testing.assert_close(g, g_ref, rtol=2e-2, atol=2e-2)
             else:
-                _assert_close_in_norm(g, g_ref, rtol=outputs_rtol)
+                _assert_close_in_norm(g, g_ref, rtol=norm_rtol)
 
     @_eager_test_include
     @_mxfp8_align_test
@@ -2519,8 +2504,8 @@ class TestMoeEpSequential(_EpTestCase):
         xb, wb, yb = forward(model_b, call_b)
         inter_b = backward(model_b, xb, wb, yb, call_b[3])
         inter_a = backward(model_a, xa, wa, ya, call_a[3])
-        self._assert_moe_close(inter_a, alone_a, UNFUSED_MLP_REFERENCE, outputs_in_norm=False)
-        self._assert_moe_close(inter_b, alone_b, UNFUSED_MLP_REFERENCE, outputs_in_norm=False)
+        self._assert_moe_close(inter_a, alone_a, False, outputs_in_norm=False)
+        self._assert_moe_close(inter_b, alone_b, False, outputs_in_norm=False)
 
     # Autograd
 
