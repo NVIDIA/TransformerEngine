@@ -22,6 +22,6 @@ void nvte_group_scaled_swiglu(const NVTEGroupedTensor input, const NVTETensor pr
 
   // MXFP8 halves prob in the kernel, so use the doubled approximate SiLU.
   Empty e = {};
-  dispatch::group_scaled_swiglu_fwd_helper<Empty, silu_approx_x2<fp32, fp32>>(
-      input, prob, output, e, nullptr, stream);
+  dispatch::group_scaled_swiglu_fwd_helper<Empty, silu_approx_x2<fp32, fp32>>(input, prob, output,
+                                                                              e, nullptr, stream);
 }

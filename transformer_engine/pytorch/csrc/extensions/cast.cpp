@@ -574,8 +574,8 @@ py::object group_scaled_swiglu_impl(const char *api_name, const at::Tensor &inpu
   const size_t H = two_h / 2;
 
   const bool blockwise = !clamp.has_value() && IsFloat8BlockwiseQuantizers(quantizer.ptr());
-  NVTE_CHECK(IsMXFP8Quantizers(quantizer.ptr()) || blockwise,
-             api_name, " requires an MXFP8 quantizer or, for plain SwiGLU, an FP8 blockwise quantizer.");
+  NVTE_CHECK(IsMXFP8Quantizers(quantizer.ptr()) || blockwise, api_name,
+             " requires an MXFP8 quantizer or, for plain SwiGLU, an FP8 blockwise quantizer.");
   NVTE_CHECK(input_2h.is_cuda(), "group_scaled_swiglu input must be a CUDA tensor.");
   // Both operands are handed to the kernel as raw pointers over a densely packed
   // range, so a strided view would be read as if it were contiguous.
@@ -626,14 +626,15 @@ py::object group_scaled_swiglu_impl(const char *api_name, const at::Tensor &inpu
   const bool empty_input_buffer = (N == 0 || H == 0);
 
   auto quantizer_cpp = convert_quantizer(quantizer);
-  const auto* fp8 = blockwise ? static_cast<const Float8BlockQuantizer*>(quantizer_cpp.get())
-                             : nullptr;
+  const auto *fp8 =
+      blockwise ? static_cast<const Float8BlockQuantizer *>(quantizer_cpp.get()) : nullptr;
   if (fp8 != nullptr) {
-    NVTE_CHECK(fp8->get_scaling_mode() == NVTE_BLOCK_SCALING_1D &&
-                   fp8->rowwise_usage && fp8->columnwise_usage,
+    NVTE_CHECK(fp8->get_scaling_mode() == NVTE_BLOCK_SCALING_1D && fp8->rowwise_usage &&
+                   fp8->columnwise_usage,
                "Grouped blockwise SwiGLU requires both layouts of FP8 1D block scaling.");
     if (!empty_input_buffer && (!fp8->force_pow_2_scales || fp8->amax_epsilon != 0.0f)) {
-      NVTE_CHECK(transformer_engine::cuda::sm_arch() == 90, "Grouped blockwise SwiGLU requires Hopper.");
+      NVTE_CHECK(transformer_engine::cuda::sm_arch() == 90,
+                 "Grouped blockwise SwiGLU requires Hopper.");
       // Keep the requested scales when the existing C API's fused defaults do not apply.
       auto activation = scaled_swiglu(input_2h, prob, py::none(), 0).cast<at::Tensor>();
       return group_quantize(activation, quantizer, num_tensors, std::nullopt, std::nullopt,
