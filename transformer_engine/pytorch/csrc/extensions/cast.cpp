@@ -575,8 +575,8 @@ py::object group_scaled_swiglu_impl(const char *api_name, const at::Tensor &inpu
   const size_t H = two_h / 2;
 
   const bool blockwise = !clamp.has_value() && IsFloat8BlockwiseQuantizers(quantizer.ptr());
-  NVTE_CHECK(IsMXFP8Quantizers(quantizer.ptr()) || blockwise,
-             api_name, " requires an MXFP8 quantizer or, for plain SwiGLU, an FP8 blockwise quantizer.");
+  NVTE_CHECK(IsMXFP8Quantizers(quantizer.ptr()) || blockwise, api_name,
+             " requires an MXFP8 quantizer or, for plain SwiGLU, an FP8 blockwise quantizer.");
   NVTE_CHECK(input_2h.is_cuda(), "group_scaled_swiglu input must be a CUDA tensor.");
   // Both operands are handed to the kernel as raw pointers over a densely packed
   // range, so a strided view would be read as if it were contiguous.
@@ -627,14 +627,15 @@ py::object group_scaled_swiglu_impl(const char *api_name, const at::Tensor &inpu
   const bool empty_input_buffer = (N == 0 || H == 0);
 
   auto quantizer_cpp = convert_quantizer(quantizer);
-  const auto* fp8 = blockwise ? static_cast<const Float8BlockQuantizer*>(quantizer_cpp.get())
-                             : nullptr;
+  const auto *fp8 =
+      blockwise ? static_cast<const Float8BlockQuantizer *>(quantizer_cpp.get()) : nullptr;
   if (fp8 != nullptr) {
-    NVTE_CHECK(fp8->get_scaling_mode() == NVTE_BLOCK_SCALING_1D &&
-                   fp8->rowwise_usage && fp8->columnwise_usage,
+    NVTE_CHECK(fp8->get_scaling_mode() == NVTE_BLOCK_SCALING_1D && fp8->rowwise_usage &&
+                   fp8->columnwise_usage,
                "Grouped blockwise SwiGLU requires both layouts of FP8 1D block scaling.");
     if (!empty_input_buffer && (!fp8->force_pow_2_scales || fp8->amax_epsilon != 0.0f)) {
-      NVTE_CHECK(transformer_engine::cuda::sm_arch() == 90, "Grouped blockwise SwiGLU requires Hopper.");
+      NVTE_CHECK(transformer_engine::cuda::sm_arch() == 90,
+                 "Grouped blockwise SwiGLU requires Hopper.");
       // Keep the requested scales when the existing C API's fused defaults do not apply.
       auto activation = scaled_swiglu(input_2h, prob, py::none(), 0).cast<at::Tensor>();
       return group_quantize(activation, quantizer, num_tensors, std::nullopt, std::nullopt,
@@ -695,8 +696,9 @@ py::object group_scaled_dswiglu(const at::Tensor &grad, const at::Tensor &input_
                                 int64_t glu_interleave_size) {
   using namespace transformer_engine::pytorch::detail;
   init_extension();
-  NVTE_CHECK(glu_interleave_size == 0,
-             "group_scaled_dswiglu requires glu_interleave_size=0 and input in [act | gate] order.");
+  NVTE_CHECK(
+      glu_interleave_size == 0,
+      "group_scaled_dswiglu requires glu_interleave_size=0 and input in [act | gate] order.");
   NVTE_CHECK(input_2h.is_cuda() && input_2h.dim() == 2 && input_2h.is_contiguous() &&
                  input_2h.scalar_type() == at::kBFloat16,
              "group_scaled_dswiglu requires contiguous CUDA BF16 input of shape [N, 2H].");
@@ -704,13 +706,14 @@ py::object group_scaled_dswiglu(const at::Tensor &grad, const at::Tensor &input_
   const size_t N = input_2h.size(0);
   const size_t two_h = input_2h.size(1);
   const size_t H = two_h / 2;
-  NVTE_CHECK(num_tensors > 0 && N % num_tensors == 0 && (N / num_tensors) % 128 == 0 &&
-                 two_h % 256 == 0,
-             "group_scaled_dswiglu requires uniform expert dimensions divisible by 128.");
-  NVTE_CHECK(grad.device() == input_2h.device() && grad.is_contiguous() &&
-                 grad.scalar_type() == at::kBFloat16 && grad.dim() == 2 &&
-                 grad.size(0) == input_2h.size(0) && grad.size(1) == input_2h.size(1) / 2,
-             "group_scaled_dswiglu requires contiguous BF16 dY of shape [N, H] on the input device.");
+  NVTE_CHECK(
+      num_tensors > 0 && N % num_tensors == 0 && (N / num_tensors) % 128 == 0 && two_h % 256 == 0,
+      "group_scaled_dswiglu requires uniform expert dimensions divisible by 128.");
+  NVTE_CHECK(
+      grad.device() == input_2h.device() && grad.is_contiguous() &&
+          grad.scalar_type() == at::kBFloat16 && grad.dim() == 2 &&
+          grad.size(0) == input_2h.size(0) && grad.size(1) == input_2h.size(1) / 2,
+      "group_scaled_dswiglu requires contiguous BF16 dY of shape [N, H] on the input device.");
   NVTE_CHECK(prob.device() == input_2h.device() && prob.is_contiguous() &&
                  prob.scalar_type() == at::kFloat && prob.dim() == 1 &&
                  prob.size(0) == input_2h.size(0),
@@ -720,9 +723,9 @@ py::object group_scaled_dswiglu(const at::Tensor &grad, const at::Tensor &input_
 
   at::cuda::CUDAGuard device_guard(input_2h.device());
   auto quantizer_cpp = convert_quantizer(quantizer);
-  const auto* fp8 = static_cast<const Float8BlockQuantizer*>(quantizer_cpp.get());
-  NVTE_CHECK(fp8->get_scaling_mode() == NVTE_BLOCK_SCALING_1D &&
-                 fp8->rowwise_usage && fp8->columnwise_usage,
+  const auto *fp8 = static_cast<const Float8BlockQuantizer *>(quantizer_cpp.get());
+  NVTE_CHECK(fp8->get_scaling_mode() == NVTE_BLOCK_SCALING_1D && fp8->rowwise_usage &&
+                 fp8->columnwise_usage,
              "group_scaled_dswiglu requires both layouts of FP8 1D block scaling.");
 
   const std::vector<size_t> shape = {N, two_h};

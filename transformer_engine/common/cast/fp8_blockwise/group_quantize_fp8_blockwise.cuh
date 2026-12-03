@@ -566,10 +566,11 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
 // A four-thread subgroup handles two adjacent columns. Each 32-bit shared load
 // feeds two independent column maxima and holds both BF16 values in one register.
 template <typename OType, int kSMemTRowStride>
-__device__ __forceinline__ void quantize_column_pairs(
-    const bf16 (*smem)[kTileDim], OType (&smem_T)[kTileDim][kSMemTRowStride],
-    float* scale_inv_t_base, size_t global_col_base, size_t K, float epsilon,
-    bool pow_2_scales, int tid) {
+__device__ __forceinline__ void quantize_column_pairs(const bf16 (*smem)[kTileDim],
+                                                      OType (&smem_T)[kTileDim][kSMemTRowStride],
+                                                      float* scale_inv_t_base,
+                                                      size_t global_col_base, size_t K,
+                                                      float epsilon, bool pow_2_scales, int tid) {
   constexpr int kThreadsPerPair = 4;
   constexpr int kRowsPerThread = kTileDim / kThreadsPerPair;
   static_assert(kThreadsPerBlock / kThreadsPerPair == kTileDim / 2);
@@ -587,10 +588,10 @@ __device__ __forceinline__ void quantize_column_pairs(
     const auto& bf16_pair = reinterpret_cast<const ptx::bf16x2&>(pair.data.vec);
     ptx::abs_max_2x(amax_pair, amax_pair, bf16_pair);
   }
-  const float amax_x = subwarp_reduce_max_broadcast<kThreadsPerPair>(
-      static_cast<float>(__habs(amax_pair.x)));
-  const float amax_y = subwarp_reduce_max_broadcast<kThreadsPerPair>(
-      static_cast<float>(__habs(amax_pair.y)));
+  const float amax_x =
+      subwarp_reduce_max_broadcast<kThreadsPerPair>(static_cast<float>(__habs(amax_pair.x)));
+  const float amax_y =
+      subwarp_reduce_max_broadcast<kThreadsPerPair>(static_cast<float>(__habs(amax_pair.y)));
   const float scale_x = compute_scale_from_types<bf16, OType>(amax_x, epsilon, pow_2_scales);
   const float scale_y = compute_scale_from_types<bf16, OType>(amax_y, epsilon, pow_2_scales);
 
@@ -602,10 +603,10 @@ __device__ __forceinline__ void quantize_column_pairs(
     }
 #pragma unroll
     for (int row = 0; row < kRowsPerThread; ++row) {
-      smem_T[col][row_start + row] = static_cast<OType>(
-          static_cast<float>(values[row].data.elt[0]) * scale_x);
-      smem_T[col + 1][row_start + row] = static_cast<OType>(
-          static_cast<float>(values[row].data.elt[1]) * scale_y);
+      smem_T[col][row_start + row] =
+          static_cast<OType>(static_cast<float>(values[row].data.elt[0]) * scale_x);
+      smem_T[col + 1][row_start + row] =
+          static_cast<OType>(static_cast<float>(values[row].data.elt[1]) * scale_y);
     }
   }
 }
@@ -617,8 +618,7 @@ __device__ __forceinline__ void quantize_column_pairs(
 // quantization stages the transposed output in shared memory.
 
 template <bool kSameBothDims, bool kReturnRowwise, bool kReturnColwise, typename CType,
-          typename IType, typename OType, bool kScaledSwiGLU = false,
-          bool kSwiGLUBackward = false>
+          typename IType, typename OType, bool kScaledSwiGLU = false, bool kSwiGLUBackward = false>
 __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_kernel(
     const __grid_constant__ CUtensorMap tensor_map_input, OType* __restrict__ output_base,
     OType* __restrict__ output_t_base, CType* __restrict__ scale_inv_base,
@@ -691,9 +691,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
           scale_grad += grad_value * ((g * s) * static_cast<float>(gate.data.elt[i]));
         }
         // Match the FP32 operation order of nvte_scaled_dswiglu before BF16 rounding.
-        const float factor = gate_tile ? g * s
-                                       : (s + g * s * (1.0f - s)) *
-                                             static_cast<float>(gate.data.elt[i]);
+        const float factor =
+            gate_tile ? g * s : (s + g * s * (1.0f - s)) * static_cast<float>(gate.data.elt[i]);
         result.data.elt[i] = static_cast<IType>(scaled_grad * factor);
       }
       if (!gate_tile) {
@@ -751,7 +750,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
       ptx::cp_async_bulk_tensor_2d_global_to_shared_cta(
           reinterpret_cast<uint64_t*>(smem_base),
           reinterpret_cast<const uint64_t*>(&tensor_map_input),
-          static_cast<uint32_t>(global_col_base), static_cast<uint32_t>(global_row_base), &tma_mbar);
+          static_cast<uint32_t>(global_col_base), static_cast<uint32_t>(global_row_base),
+          &tma_mbar);
     }
     ptx::mbarrier_wait_parity(&tma_mbar, 0);
     // Every thread must finish waiting before the leader invalidates the barrier.
@@ -846,9 +846,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
     if constexpr ((kScaledSwiGLU || kSwiGLUBackward) && std::is_same_v<IType, bf16>) {
-      quantize_column_pairs(
-          smem, smem_T, scale_inv_t_base + tile_y_global * scale_t_stride_aligned_K,
-          global_col_base, K, epsilon, pow_2_scales, tid);
+      quantize_column_pairs(smem, smem_T,
+                            scale_inv_t_base + tile_y_global * scale_t_stride_aligned_K,
+                            global_col_base, K, epsilon, pow_2_scales, tid);
     } else
 #endif
     {
@@ -1144,8 +1144,8 @@ inline void group_quantize_blockwise_1d(const GroupedTensor* input, GroupedTenso
                                      : nullptr,
                             info.tensor_offsets_d, info.num_tensors, info.common_first_dim_blocks,
                             info.K, info.total_row_blocks, info.blocks_X, scale_t_stride_aligned_K,
-                            info.R_total, epsilon, pow_2_scales, noop_ptr, dbias_workspace,
-                            nullptr, nullptr, nullptr, nullptr);
+                            info.R_total, epsilon, pow_2_scales, noop_ptr, dbias_workspace, nullptr,
+                            nullptr, nullptr, nullptr);
                         if (dbias_workspace != nullptr) {
                           const ShapeRepresentation shape_rep =
                               info.same_both_dims ? ShapeRepresentation::SAME_BOTH_DIMS
@@ -1165,10 +1165,10 @@ inline void group_quantize_blockwise_1d(const GroupedTensor* input, GroupedTenso
 // Hopper grouped weighted SwiGLU forward or backward with fused 1D quantization.
 // Backward also computes routing-weight gradients.
 inline void group_scaled_swiglu_blockwise_1d(const GroupedTensor* input, const Tensor* prob,
-                                            GroupedTensor* output, float epsilon,
-                                            bool pow_2_scales, cudaStream_t stream,
-                                            const Tensor* grad = nullptr,
-                                            float* scale_grad_partials = nullptr) {
+                                             GroupedTensor* output, float epsilon,
+                                             bool pow_2_scales, cudaStream_t stream,
+                                             const Tensor* grad = nullptr,
+                                             float* scale_grad_partials = nullptr) {
   const bool backward = grad != nullptr;
   NVTE_CHECK(backward == (scale_grad_partials != nullptr),
              "Grouped SwiGLU backward requires a routing-weight gradient workspace.");
@@ -1178,11 +1178,10 @@ inline void group_scaled_swiglu_blockwise_1d(const GroupedTensor* input, const T
   NVTE_CHECK(output->all_same_shape() && input->all_same_shape() &&
                  input->num_tensors == output->num_tensors &&
                  input->get_common_first_dim() == output->get_common_first_dim() &&
-                 input->get_common_last_dim() ==
-                     (backward ? 1 : 2) * output->get_common_last_dim(),
+                 input->get_common_last_dim() == (backward ? 1 : 2) * output->get_common_last_dim(),
              "Grouped blockwise SwiGLU requires matching uniform input/output shapes.");
-  NVTE_CHECK(output->has_data() && output->has_columnwise_data() &&
-                 is_fp8_dtype(output->dtype()) && output->columnwise_data.dtype == output->dtype() &&
+  NVTE_CHECK(output->has_data() && output->has_columnwise_data() && is_fp8_dtype(output->dtype()) &&
+                 output->columnwise_data.dtype == output->dtype() &&
                  !output->with_gemm_swizzled_scales,
              "Grouped blockwise SwiGLU requires both FP8 layouts with standard scales.");
 
@@ -1196,12 +1195,13 @@ inline void group_scaled_swiglu_blockwise_1d(const GroupedTensor* input, const T
                "Grouped blockwise SwiGLU backward requires BF16 dY of shape [N, H].");
   }
   if (info.R_total == 0 || info.K == 0) return;
-  NVTE_CHECK(input->data.dptr != nullptr && is_aligned_ptr(input->data.dptr, 16) &&
-                 prob->data.dptr != nullptr && prob->data.numel() == info.R_total &&
-                 (!backward || (grad->data.dptr != nullptr && is_aligned_ptr(grad->data.dptr, 16))) &&
-                 output->data.dptr != nullptr && output->columnwise_data.dptr != nullptr &&
-                 output->scale_inv.dptr != nullptr && output->columnwise_scale_inv.dptr != nullptr,
-             "Grouped blockwise SwiGLU requires aligned input and complete output buffers.");
+  NVTE_CHECK(
+      input->data.dptr != nullptr && is_aligned_ptr(input->data.dptr, 16) &&
+          prob->data.dptr != nullptr && prob->data.numel() == info.R_total &&
+          (!backward || (grad->data.dptr != nullptr && is_aligned_ptr(grad->data.dptr, 16))) &&
+          output->data.dptr != nullptr && output->columnwise_data.dptr != nullptr &&
+          output->scale_inv.dptr != nullptr && output->columnwise_scale_inv.dptr != nullptr,
+      "Grouped blockwise SwiGLU requires aligned input and complete output buffers.");
   NVTE_CHECK(info.total_row_blocks <= 65535 && info.blocks_X <= 2147483647,
              "Grouped blockwise SwiGLU grid is too large.");
 
@@ -1209,15 +1209,13 @@ inline void group_scaled_swiglu_blockwise_1d(const GroupedTensor* input, const T
   constexpr size_t smem_bytes = kTileDim * kTileDim * sizeof(bf16) + TMA_SHMEM_ALIGNMENT - 1;
   TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
       output->dtype(), OType,
-      auto kernel = backward
-                        ? group_block_scaled_1d_tma_kernel<true, true, true, float, bf16, OType,
-                                                           false, true>
-                        : group_block_scaled_1d_tma_kernel<true, true, true, float, bf16, OType,
-                                                           true, false>;
-      NVTE_CHECK_CUDA(cudaFuncSetAttribute(
-          kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-      const CUtensorMap unused_map{};
-      kernel<<<grid, kThreadsPerBlock, smem_bytes, stream>>>(
+      auto kernel =
+          backward
+              ? group_block_scaled_1d_tma_kernel<true, true, true, float, bf16, OType, false, true>
+              : group_block_scaled_1d_tma_kernel<true, true, true, float, bf16, OType, true, false>;
+      NVTE_CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                           static_cast<int>(smem_bytes)));
+      const CUtensorMap unused_map{}; kernel<<<grid, kThreadsPerBlock, smem_bytes, stream>>>(
           unused_map, static_cast<OType*>(output->data.dptr),
           static_cast<OType*>(output->columnwise_data.dptr),
           static_cast<float*>(output->scale_inv.dptr),

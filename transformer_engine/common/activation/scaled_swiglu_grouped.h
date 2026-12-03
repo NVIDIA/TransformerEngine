@@ -13,9 +13,9 @@ namespace transformer_engine::detail {
 
 // Internal entry point for the PyTorch grouped blockwise SwiGLU backward.
 void launch_group_scaled_dswiglu_blockwise(const NVTETensor grad, const NVTEGroupedTensor input,
-                                          const NVTETensor prob, NVTEGroupedTensor output,
-                                          float epsilon, bool pow_2_scales, cudaStream_t stream,
-                                          float* scale_grad_partials, float* scale_grad);
+                                           const NVTETensor prob, NVTEGroupedTensor output,
+                                           float epsilon, bool pow_2_scales, cudaStream_t stream,
+                                           float* scale_grad_partials, float* scale_grad);
 
 }  // namespace transformer_engine::detail
 
