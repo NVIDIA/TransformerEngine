@@ -324,7 +324,72 @@ def test_dpa_dispatches_to_mla_triton(monkeypatch, dtype, is_causal, qkv_format)
     out_direct = mla_attention(
         q, k, v, softmax_scale=softmax_scale, is_causal=is_causal, qkv_format=qkv_format
     )
+    # DotProductAttention joins heads into the last dimension, like the other backends.
+    out_direct = out_direct.reshape(*out_direct.shape[:-2], -1)
+    assert out_dpa.shape == out_direct.shape
     torch.testing.assert_close(out_dpa, out_direct, atol=0.0, rtol=0.0)
+
+
+class _DispatchedToMLATriton(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    "case", ["gqa", "return_max_logit", "top_left_causal_cross", "onnx_export"]
+)
+def test_dpa_falls_through_for_unsupported_calls(monkeypatch, case):
+    """With NVTE_MLA_TRITON=1, calls the Triton path cannot serve as the other
+    backends would must not reach it."""
+    import contextlib
+
+    import transformer_engine.pytorch as te
+    from transformer_engine.pytorch.attention.dot_product_attention import (
+        dot_product_attention as dpa_mod,
+    )
+    from transformer_engine.pytorch.export import onnx_export
+
+    reset_rng_states()
+    monkeypatch.setenv("NVTE_MLA_TRITON", "1")
+    dpa_mod._attention_backends["backend_selection_requires_update"] = True
+
+    h, h_kv, s_q, s_kv, d_qk, d_v = 4, 4, 256, 256, 192, 128
+    kwargs = {"attn_mask_type": "no_mask"}
+    if case == "gqa":
+        h_kv = 2
+        kwargs["num_gqa_groups"] = h_kv
+    elif case == "return_max_logit":
+        kwargs["return_max_logit"] = True
+    elif case == "top_left_causal_cross":
+        s_q = 128
+        kwargs["attn_mask_type"] = "causal"
+
+    dtype = torch.bfloat16
+    q = torch.randn(2, s_q, h, d_qk, device="cuda", dtype=dtype) * 0.5
+    k = torch.randn(2, s_kv, h_kv, d_qk, device="cuda", dtype=dtype) * 0.5
+    v = torch.randn(2, s_kv, h_kv, d_v, device="cuda", dtype=dtype) * 0.5
+
+    dpa = te.DotProductAttention(
+        num_attention_heads=h,
+        kv_channels=(d_qk, d_v),
+        attention_dropout=0.0,
+        softmax_scale=d_qk**-0.5,
+        qkv_format="bshd",
+        **kwargs,
+    ).cuda()
+
+    def _dispatched(*args, **kw):
+        raise _DispatchedToMLATriton()
+
+    monkeypatch.setattr(dpa.mla_triton_attention, "forward", _dispatched)
+    ctx = onnx_export(True) if case == "onnx_export" else contextlib.nullcontext()
+    try:
+        with ctx:
+            dpa(q, k, v)
+    except _DispatchedToMLATriton:
+        pytest.fail(f"{case}: the call was routed to the MLA Triton backend")
+    except Exception:  # pylint: disable=broad-except
+        # Another backend may reject this shape on this GPU; only the routing matters here.
+        pass
 
 
 def test_dpa_falls_through_when_env_var_unset(monkeypatch):

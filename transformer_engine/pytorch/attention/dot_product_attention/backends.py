@@ -2185,7 +2185,8 @@ class MLATritonAttention(torch.nn.Module):
     :class:`DotProductAttention` for the dispatch conditions. Inputs are
     expected to already be in ``[B, S, H, D]`` (``bshd``) or
     ``[S, B, H, D]`` (``sbhd``) layout — ``thd`` and ``no_mask``-padding
-    variants fall through to the regular cascade.
+    variants fall through to the regular cascade. Like the other backends, the
+    output joins heads into the last dimension (``[..., H * D_v]``).
     """
 
     def __init__(self, softmax_scale: float, attention_dropout: float = 0.0) -> None:
@@ -2206,7 +2207,7 @@ class MLATritonAttention(torch.nn.Module):
         # the import cost when this backend is never selected.
         from transformer_engine.pytorch.triton.mla import mla_attention
 
-        return mla_attention(
+        output = mla_attention(
             query_layer,
             key_layer,
             value_layer,
@@ -2214,3 +2215,5 @@ class MLATritonAttention(torch.nn.Module):
             is_causal=is_causal,
             qkv_format=qkv_format,
         )
+        # Match the other backends: ...hd -> ...(hd)
+        return output.reshape(*output.shape[:-2], -1)

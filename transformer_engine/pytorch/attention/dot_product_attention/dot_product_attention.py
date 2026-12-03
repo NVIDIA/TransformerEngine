@@ -1517,12 +1517,24 @@ class DotProductAttention(TransformerEngineBaseModule):
             # Optional MLA Triton fast path. Opt-in via NVTE_MLA_TRITON=1 and
             # only activated when every supported precondition holds. Any
             # mismatch (FP8, dropout, CP, sliding window, alibi, padding mask,
-            # cross-attn with top-left causal, etc.) silently falls through to
-            # the regular FA/Fused/Unfused cascade — defaulting to no behavior
-            # change when the env var is unset.
+            # GQA, cross-attn with top-left causal, ONNX export, max-logit
+            # output, etc.) silently falls through to the regular
+            # FA/Fused/Unfused cascade — defaulting to no behavior change when
+            # the env var is unset.
+            #
+            # The kernel's causal diagonal is bottom-right aligned. "causal" and
+            # a window of (-1, 0) under a non-bottom-right mask are top-left
+            # aligned, which only coincides when S_q == S_kv.
+            top_left_causal = attn_mask_type == "causal" or (
+                window_size == (-1, 0) and attn_mask_type != "causal_bottom_right"
+            )
             if (
                 os.getenv("NVTE_MLA_TRITON", "0") == "1"
+                and not is_in_onnx_export_mode()
                 and self.mla_triton_attention is not None
+                and not self.return_max_logit
+                and num_attention_heads == num_gqa_groups
+                and (not top_left_causal or max_seqlen_q == max_seqlen_kv)
                 and head_dim_qk != head_dim_v
                 and head_dim_qk in (128, 192, 256)
                 and head_dim_v in (64, 128)
@@ -1540,10 +1552,10 @@ class DotProductAttention(TransformerEngineBaseModule):
                 and torch.cuda.get_device_capability(query_layer.device)[0] >= 8
             ):
                 # Causal masking can be requested via either ``attn_mask_type``
-                # (TE's bottom-right alignment when S_q != S_kv matches our
-                # kernel's right-aligned diagonal) or via FlashAttention-style
-                # ``window_size=(-1, 0)`` (left=infinite, right=0 → causal).
-                # Both paths must map to the kernel's ``is_causal=True``.
+                # or FlashAttention-style ``window_size=(-1, 0)`` (left=infinite,
+                # right=0 → causal). Both map to the kernel's ``is_causal=True``;
+                # the gate above has already excluded top-left causal calls
+                # whose alignment differs from the kernel's.
                 is_causal_dispatch = attn_mask_type in (
                     "causal",
                     "causal_bottom_right",
