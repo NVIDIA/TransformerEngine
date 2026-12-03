@@ -73,7 +73,8 @@ struct MXFP8RequantConfig {
 };
 
 inline bool mxfp8_requantize_cutedsl(const GroupedTensor &input, GroupedTensor *output,
-                                     Tensor *dequantized, cudaStream_t stream, bool pdl = false) {
+                                     Tensor *dequantized, cudaStream_t stream, bool pdl = false,
+                                     bool force_warp_tile = false) {
   using namespace tvm_ffi_bridge;
   if (!TVMFFICentral::getInstance().get_cutedsl_backend_enabled() || !input.all_same_last_dim())
     return false;
@@ -82,8 +83,9 @@ inline bool mxfp8_requantize_cutedsl(const GroupedTensor &input, GroupedTensor *
   const size_t groups = input.num_tensors;
   const bool return_dequantized = dequantized != nullptr && dequantized->data.dptr != nullptr;
   // Varying first dims without BF16 output use the warp-tile kernel, which loads scales as words.
-  // PDL is a warp-tile-only overlap, so pdl forces it regardless of whether the groups match.
-  const bool warp_tile = pdl || (!input.all_same_shape() && !return_dequantized);
+  // PDL is a warp-tile-only overlap, so pdl forces it regardless of whether the groups match;
+  // force_warp_tile selects it for expert slabs given by element offsets without PDL.
+  const bool warp_tile = pdl || force_warp_tile || (!input.all_same_shape() && !return_dequantized);
   if (pdl && return_dequantized) return false;
   if (rows == 0 || hidden == 0 || rows % 128 || hidden % 128 ||
       (!warp_tile && hidden >= 512 && hidden % 512))

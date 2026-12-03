@@ -459,7 +459,8 @@ void launch_requant(NVTETensor t, const GemmScratch& scratch, size_t rows, size_
   output.set_with_gemm_swizzled_scales(true);
   GroupedTensor* const in = convertNVTEGroupedTensorCheck(input.data());
   GroupedTensor* const out = convertNVTEGroupedTensorCheck(output.data());
-  const bool ok = cutedsl_backend::mxfp8_requantize_cutedsl(*in, out, nullptr, stream, pdl);
+  const bool ok = cutedsl_backend::mxfp8_requantize_cutedsl(*in, out, nullptr, stream, pdl,
+                                                            /*force_warp_tile=*/true);
   NVTE_CHECK(ok,
              "the EP MXFP8 requant is not available: needs NVTE_ENABLE_CUTEDSL_BACKEND=1, "
              "NVTE_MOE_OVERLAP=1 and SM 10.0, 10.3 or 10.7");
@@ -905,17 +906,17 @@ void nvte_ep_combine_gemm_bwd(
     auto norm_const = wrap_raw(scratch.alpha, kNVTEFloat32, 1);
     gemm(&a, &b, &sfb, &sfa, &c, &d, &d_col, &sfd_row, &sfd_col, &h, &sfh_col, &dprob, &row_ends,
          &alpha, &prob, &norm_const, &ws, static_cast<void*>(stream));
-    // The columnwise grad_expert_out, a dependent of the GEMM. It runs on the SMs the reverse
-    // dispatch frees, so its rows are already delivered and it needs no per-tile readiness signal.
-    if (requant) {
-      launch_requant(grad_expert_out, scratch, rows, hidden, num_experts, /*pdl=*/true, stream);
-    }
     // Its tail on the SMs the reverse dispatch frees takes the tiles the GEMM has not claimed.
     const int tail_clusters = ctx.all_clusters - ctx.num_clusters;
     if (tail_clusters > 0) {
       const tvm::ffi::Function tail = get_tail_gemm(config, tail_clusters, layout, "the dGLU tail");
       tail(&a, &b, &sfb, &sfa, &c, &d, &d_col, &sfd_row, &sfd_col, &h, &sfh_col, &dprob, &row_ends,
            &alpha, &prob, &norm_const, &ws, static_cast<void*>(stream));
+    }
+    // The columnwise grad_expert_out, on every SM once the GEMM and its tail complete: only then
+    // are all rows delivered, and it takes no per-tile readiness signal.
+    if (requant) {
+      launch_requant(grad_expert_out, scratch, rows, hidden, num_experts, /*pdl=*/false, stream);
     }
     // The weight gradient once the GEMM and the requant complete: its base, which then lets its
     // tail in. An added or FP32 one runs on every SM: its kernel launches a helper kernel in front,
