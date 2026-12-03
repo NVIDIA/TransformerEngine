@@ -23,7 +23,6 @@ struct MXFP8RequantConfig {
   DType dtype;
   size_t rows, hidden, groups, uniform_rows;
   bool swizzled, rowwise_output, return_dequantized;
-  bool pdl = false;  // run the warp-tile kernel as a programmatic dependent
   int sm_arch = cuda::sm_arch();
   int sm_count = cuda::sm_count();
 
@@ -32,7 +31,7 @@ struct MXFP8RequantConfig {
            "_" + std::to_string(hidden) + "_" + std::to_string(groups) + "_" +
            std::to_string(uniform_rows) + "_" + std::to_string(swizzled) + "_" +
            std::to_string(rowwise_output) + "_" + std::to_string(return_dequantized) + "_" +
-           std::to_string(pdl) + "_" + std::to_string(sm_arch) + "_" + std::to_string(sm_count);
+           std::to_string(sm_arch) + "_" + std::to_string(sm_count);
   }
 
   bool retrieve_func_from_python(const std::string &name) const {
@@ -41,7 +40,7 @@ struct MXFP8RequantConfig {
     return (*entrypoint)(tvm::ffi::String(name), tvm::ffi::String(to_string(dtype)),
                          static_cast<int64_t>(rows), static_cast<int64_t>(hidden),
                          static_cast<int64_t>(groups), static_cast<int64_t>(uniform_rows), swizzled,
-                         rowwise_output, return_dequantized, sm_count, pdl)
+                         rowwise_output, return_dequantized, sm_count)
         .try_cast<bool>()
         .value_or(false);
   }
@@ -73,7 +72,7 @@ struct MXFP8RequantConfig {
 };
 
 inline bool mxfp8_requantize_cutedsl(const GroupedTensor &input, GroupedTensor *output,
-                                     Tensor *dequantized, cudaStream_t stream, bool pdl = false,
+                                     Tensor *dequantized, cudaStream_t stream,
                                      bool force_warp_tile = false) {
   using namespace tvm_ffi_bridge;
   if (!TVMFFICentral::getInstance().get_cutedsl_backend_enabled() || !input.all_same_last_dim())
@@ -83,10 +82,8 @@ inline bool mxfp8_requantize_cutedsl(const GroupedTensor &input, GroupedTensor *
   const size_t groups = input.num_tensors;
   const bool return_dequantized = dequantized != nullptr && dequantized->data.dptr != nullptr;
   // Varying first dims without BF16 output use the warp-tile kernel, which loads scales as words.
-  // PDL is a warp-tile-only overlap, so pdl forces it regardless of whether the groups match;
-  // force_warp_tile selects it for expert slabs given by element offsets without PDL.
-  const bool warp_tile = pdl || force_warp_tile || (!input.all_same_shape() && !return_dequantized);
-  if (pdl && return_dequantized) return false;
+  // force_warp_tile selects it for expert slabs given by element offsets.
+  const bool warp_tile = force_warp_tile || (!input.all_same_shape() && !return_dequantized);
   if (rows == 0 || hidden == 0 || rows % 128 || hidden % 128 ||
       (!warp_tile && hidden >= 512 && hidden % 512))
     return false;
@@ -112,8 +109,7 @@ inline bool mxfp8_requantize_cutedsl(const GroupedTensor &input, GroupedTensor *
                                   (!warp_tile && input.all_same_shape()) ? rows / groups : 0,
                                   output->with_gemm_swizzled_scales,
                                   rowwise,
-                                  return_dequantized,
-                                  pdl};
+                                  return_dequantized};
   auto kernel = config.get_kernel();
   if (!kernel) return false;
 

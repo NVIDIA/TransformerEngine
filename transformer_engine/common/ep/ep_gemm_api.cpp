@@ -434,12 +434,11 @@ void launch_wgrad(const Wgrad& wgrad, const GemmScratch& scratch, int num_cluste
 }
 
 // The columnwise MXFP8 copy of t's received rows, requantized from its rowwise data and compact
-// scales into GEMM-swizzled columnwise scales per expert slab. The shared grouped MXFP8 requant
-// With pdl it runs as a programmatic dependent that overlaps the producing GEMM; without it the
-// kernel waits for the preceding one on the stream. The expert slabs are given by the element
-// offsets reset_workspace writes from the expert layout.
+// scales into GEMM-swizzled columnwise scales per expert slab. It runs after the preceding kernel
+// on the stream, on every SM. The expert slabs are given by the element offsets reset_workspace
+// writes from the expert layout.
 void launch_requant(NVTETensor t, const GemmScratch& scratch, size_t rows, size_t cols,
-                    size_t num_experts, bool pdl, cudaStream_t stream) {
+                    size_t num_experts, cudaStream_t stream) {
   using namespace transformer_engine;
   const NVTEBasicTensor row_data{nvte_tensor_data(t), nvte_tensor_type(t), nvte_tensor_shape(t)};
   const NVTEBasicTensor row_sf = nvte_get_tensor_param(t, kNVTERowwiseScaleInv);
@@ -459,7 +458,7 @@ void launch_requant(NVTETensor t, const GemmScratch& scratch, size_t rows, size_
   output.set_with_gemm_swizzled_scales(true);
   GroupedTensor* const in = convertNVTEGroupedTensorCheck(input.data());
   GroupedTensor* const out = convertNVTEGroupedTensorCheck(output.data());
-  const bool ok = cutedsl_backend::mxfp8_requantize_cutedsl(*in, out, nullptr, stream, pdl,
+  const bool ok = cutedsl_backend::mxfp8_requantize_cutedsl(*in, out, nullptr, stream,
                                                             /*force_warp_tile=*/true);
   NVTE_CHECK(ok,
              "the EP MXFP8 requant is not available: needs NVTE_ENABLE_CUTEDSL_BACKEND=1, "
@@ -916,7 +915,7 @@ void nvte_ep_combine_gemm_bwd(
     // The columnwise grad_expert_out, on every SM once the GEMM and its tail complete: only then
     // are all rows delivered, and it takes no per-tile readiness signal.
     if (requant) {
-      launch_requant(grad_expert_out, scratch, rows, hidden, num_experts, /*pdl=*/false, stream);
+      launch_requant(grad_expert_out, scratch, rows, hidden, num_experts, stream);
     }
     // The weight gradient once the GEMM and the requant complete: its base, which then lets its
     // tail in. An added or FP32 one runs on every SM: its kernel launches a helper kernel in front,
@@ -1012,9 +1011,9 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   }
   ep::reset_workspace(scratch.reset, stream);
   // The columnwise wgrad_input, before the GEMM. It reads the resident dispatched tokens, so it
-  // overlaps as a programmatic dependent without a readiness signal.
+  // needs no readiness signal.
   if (requant) {
-    launch_requant(wgrad_input, scratch, rows, hidden, num_experts, /*pdl=*/true, stream);
+    launch_requant(wgrad_input, scratch, rows, hidden, num_experts, stream);
   }
 
   // The GEMM fills the flags; the dispatch backward is its programmatic dependent.

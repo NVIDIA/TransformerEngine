@@ -1019,9 +1019,8 @@ class GroupedRequantizeWarpTile:
     BlocksPerTile = 4
 
     def __init__(
-        self, hidden, *, input_dtype=cutlass.Float8E4M3FN, swizzled=True, rowwise_output=True,
-        pdl=False,
-    ):  # fmt: skip
+        self, hidden, *, input_dtype=cutlass.Float8E4M3FN, swizzled=True, rowwise_output=True
+    ):
         if hidden <= 0 or hidden % self.TILE:
             raise ValueError("Grouped MXFP8 requantization requires a 128-aligned hidden size")
         if input_dtype not in (cutlass.Float8E4M3FN, cutlass.Float8E5M2):
@@ -1031,9 +1030,6 @@ class GroupedRequantizeWarpTile:
         self.use_scaled_cvt = _supports_scaled_bf16_conversion()
         self.swizzled = bool(swizzled)
         self.rowwise_output = bool(rowwise_output and swizzled)
-        # Run as a programmatic dependent (PDL) so it can overlap a producing kernel on the SMs
-        # that kernel frees, instead of waiting for it to finish.
-        self.pdl = bool(pdl)
 
     @cute.jit
     def __call__(
@@ -1054,7 +1050,6 @@ class GroupedRequantizeWarpTile:
             # At most 96 registers: ten CTAs per SM keep enough loads in flight.
             min_blocks_per_mp=10,
             stream=stream,
-            use_pdl=self.pdl,
         )
 
     @cute.kernel
@@ -1072,8 +1067,6 @@ class GroupedRequantizeWarpTile:
         tiles_x = cutlass.const_expr(cols // self.TILE)
         sf_stride = cutlass.const_expr(cols // 32)
         rows_per_lane = cutlass.const_expr(self.RowsPerLane)
-        if cutlass.const_expr(self.pdl):
-            cute.arch.griddepcontrol_launch_dependents()
         tid, _, _ = cute.arch.thread_idx()
         bid, _, _ = cute.arch.block_idx()
         lane = tid % 32
@@ -1241,14 +1234,10 @@ class GroupedRequantizeWarpTile:
                             ),
                             cute.make_layout((1,)),
                         )[0] = Uint8(col_scales[pair] >> (block * 8))
-        if cutlass.const_expr(self.pdl):
-            # The grid completes after the producing kernel: CTA 0 waits for it at exit.
-            if bid == 0:
-                cute.arch.griddepcontrol_wait()
 
 
 @functools.lru_cache(maxsize=None)
-def _compile_warp_tile_requantization(input_dtype, hidden, swizzled, rowwise_output, pdl):
+def _compile_warp_tile_requantization(input_dtype, hidden, swizzled, rowwise_output):
     """Compile the warp-tile kernel once for every row and group count."""
     rows = cute.sym_int32(divisibility=128)
     scales = cute.sym_int32()
@@ -1264,11 +1253,7 @@ def _compile_warp_tile_requantization(input_dtype, hidden, swizzled, rowwise_out
 
     compiled = cute.compile(
         GroupedRequantizeWarpTile(
-            hidden,
-            input_dtype=input_dtype,
-            swizzled=swizzled,
-            rowwise_output=rowwise_output,
-            pdl=pdl,
+            hidden, input_dtype=input_dtype, swizzled=swizzled, rowwise_output=rowwise_output
         ),
         tensor(input_dtype, (rows, hidden)),
         tensor(cutlass.Float8E8M0FNU, (rows, hidden // 32)),
@@ -1295,10 +1280,8 @@ def get_mxfp8_requantization_function(
     rowwise_output,
     return_dequantized,
     sm_count,
-    pdl=False,
 ):
-    """Compile/register one common C API specialization, or request CUDA fallback.
-    ``pdl`` runs the warp-tile kernel as a programmatic dependent (EP overlap)."""
+    """Compile/register one common C API specialization, or request CUDA fallback."""
     if tvm_ffi.get_global_func(fn_name, allow_missing=True) is not None:
         return True
     try:
@@ -1307,13 +1290,11 @@ def get_mxfp8_requantization_function(
             tvm_ffi.register_global_func(
                 fn_name,
                 _compile_warp_tile_requantization(
-                    input_dtype, hidden, bool(swizzled), bool(rowwise_output), bool(pdl)
+                    input_dtype, hidden, bool(swizzled), bool(rowwise_output)
                 ),
                 override=True,
             )
             return True
-        if pdl:
-            raise ValueError("PDL grouped MXFP8 requantization is not supported for now")
         kernel = GroupedRequantize(
             hidden,
             groups,
