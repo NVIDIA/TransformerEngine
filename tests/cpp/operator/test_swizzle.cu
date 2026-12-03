@@ -633,7 +633,7 @@ void performTestGroupedSwizzleMXFP8(const int num_tensors, const size_t M, const
                  num_tensors * col_numel);
 }
 
-// nvte_swizzle_scaling_factors_noop leaves the output untouched when noop holds 1 and
+// nvte_multi_tensor_swizzle_scaling_factors_noop leaves the output untouched when noop holds 1 and
 // matches the reference swizzle when it holds 0.
 void performTestSwizzle1DNoop(const int num_tiles_M, const int num_tiles_K, const bool rowwise) {
   using namespace test;
@@ -666,14 +666,16 @@ void performTestSwizzle1DNoop(const int num_tiles_M, const int num_tiles_K, cons
   };
 
   set_noop(1.0f);
-  nvte_swizzle_scaling_factors_noop(input.data(), output.data(), noop.data(), 0);
+  NVTETensor inputs[] = {input.data()};
+  NVTETensor outputs[] = {output.data()};
+  nvte_multi_tensor_swizzle_scaling_factors_noop(inputs, outputs, 1, noop.data(), 0);
   cudaDeviceSynchronize();
   ASSERT_EQ(cudaGetLastError(), cudaSuccess);
   output.to_cpu();
   compareResults("output_noop", output_scales(), before.data(), num_scales);
 
   set_noop(0.0f);
-  nvte_swizzle_scaling_factors_noop(input.data(), output.data(), noop.data(), 0);
+  nvte_multi_tensor_swizzle_scaling_factors_noop(inputs, outputs, 1, noop.data(), 0);
   cudaDeviceSynchronize();
   ASSERT_EQ(cudaGetLastError(), cudaSuccess);
   output.to_cpu();
@@ -700,20 +702,20 @@ TEST_P(SwizzleNoopTestSuite, TestSwizzleNoop) {
   performTestSwizzle1DNoop(num_tiles.first, num_tiles.second, std::get<1>(GetParam()));
 }
 
-// The shapes cover the narrow (full-width) and wide row-wise kernels, and grids large
-// enough to go through the multi-tensor launchers.
-INSTANTIATE_TEST_SUITE_P(OperatorTest, SwizzleNoopTestSuite,
-                         ::testing::Combine(::testing::Values(std::make_pair(1, 1),
-                                                              std::make_pair(4, 8),
-                                                              std::make_pair(16, 3),
-                                                              std::make_pair(2, 64),
-                                                              std::make_pair(256, 4)),
-                                            ::testing::Values(true, false)),
-                         [](const testing::TestParamInfo<SwizzleNoopTestSuite::ParamType>& info) {
-                           return "ntiles" + std::to_string(std::get<0>(info.param).first) + "X" +
-                                  std::to_string(std::get<0>(info.param).second) +
-                                  (std::get<1>(info.param) ? "Rowwise" : "Colwise");
-                         });
+// The shapes cover the multi-tensor full-width row-wise kernel, the generic multi-tensor row-wise
+// kernel used for wide K, and the column-wise chunk kernel with 32-row chunks and, for more than
+// 1024 chunks (256x33), with 128-row chunks.
+INSTANTIATE_TEST_SUITE_P(
+    OperatorTest, SwizzleNoopTestSuite,
+    ::testing::Combine(::testing::Values(std::make_pair(1, 1), std::make_pair(4, 8),
+                                         std::make_pair(16, 3), std::make_pair(2, 64),
+                                         std::make_pair(256, 4), std::make_pair(256, 33)),
+                       ::testing::Values(true, false)),
+    [](const testing::TestParamInfo<SwizzleNoopTestSuite::ParamType>& info) {
+      return "ntiles" + std::to_string(std::get<0>(info.param).first) + "X" +
+             std::to_string(std::get<0>(info.param).second) +
+             (std::get<1>(info.param) ? "Rowwise" : "Colwise");
+    });
 
 TEST_P(SwizzleTestSuite, TestSwizzle) {
     using namespace transformer_engine;

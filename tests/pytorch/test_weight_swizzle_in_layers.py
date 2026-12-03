@@ -5,13 +5,19 @@
 Tests for eager GEMM-swizzling of weight scale factors during quantization.
 Except for the case when primary weights are in fp8, we preswizzle the weights during quantization
 instead of lazily swizzling inside every GEMM.
+
+Primary MXFP8/NVFP4 weights keep compact scales; with ``is_first_microbatch`` set, the modules
+swizzle them once into a cached view on the first micro-batch and reuse it afterwards.
 """
 
 import pytest
 import torch
 
 import transformer_engine.pytorch as te
+import transformer_engine_torch as tex
 from transformer_engine.common.recipe import MXFP8BlockScaling, NVFP4BlockScaling
+from transformer_engine.pytorch.module.grouped_linear import is_module_grouped_tensor_path_supported
+from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
 
 
 mxfp8_available, reason_for_no_mxfp8 = te.is_mxfp8_available(return_reason=True)
@@ -162,8 +168,8 @@ def test_weight_swizzling_with_primary_fp8_weights(layer_type, recipe_name):
     all-gathered (FSDP2) / optimizer-updated in its unswizzled layout, so the
     eager-swizzle optimization must stay off: the weight quantizer must keep
     ``optimize_for_gemm`` disabled and the weight parameter must not have
-    GEMM-swizzled scales. Workspace caching is not a use case here, so
-    ``is_first_microbatch`` is irrelevant and left unset.
+    GEMM-swizzled scales. ``is_first_microbatch`` is left unset; the cached
+    swizzled-scales view is covered by the cache tests below.
     """
     torch.manual_seed(1234)
     device = "cuda"
@@ -275,3 +281,374 @@ def test_weight_caching_matches_no_caching(layer_type, recipe_name, features):
             torch.testing.assert_close(
                 cg, ug, atol=0, rtol=0, msg=f"wgrad[{i}] mismatch at microbatch {mb}"
             )
+
+
+# Cached GEMM-swizzled scales of primary quantized weights
+
+_BATCH = 256
+_NUM_GEMMS = 2
+
+
+def _make_primary_module(layer_type, recipe, features=1024):
+    """Module whose weights are primary quantized tensors (``quantized_model_init``)."""
+    common = dict(bias=True, params_dtype=torch.bfloat16, device="cuda")
+    with te.quantized_model_init(enabled=True, recipe=recipe):
+        if layer_type == "Linear":
+            return te.Linear(features, features, **common)
+        if layer_type == "LayerNormLinear":
+            return te.LayerNormLinear(features, features, **common)
+        if layer_type == "LayerNormMLP":
+            return te.LayerNormMLP(features, features, **common)
+        if layer_type == "GroupedLinear":
+            return te.GroupedLinear(_NUM_GEMMS, features, features, **common)
+    raise ValueError(f"unknown layer type {layer_type}")
+
+
+def _quantized_weights(module):
+    return [p for _, p in module.named_parameters() if hasattr(p, "_with_gemm_swizzled_scales")]
+
+
+def _primary_step(module, x, is_first_microbatch, recipe):
+    """One fwd+bwd; returns (output, dgrad, [wgrads]) with grads reset per call."""
+    x = x.detach().clone().requires_grad_(True)
+    module.zero_grad(set_to_none=True)
+    with te.autocast(enabled=True, recipe=recipe):
+        if isinstance(module, te.GroupedLinear):
+            m_splits = [x.shape[0] // _NUM_GEMMS] * _NUM_GEMMS
+            if module.single_grouped_weight:
+                # A single grouped weight requires device-side splits.
+                m_splits = torch.tensor(m_splits, dtype=torch.int64, device="cuda")
+            out = module(x, m_splits, is_first_microbatch=is_first_microbatch)
+        else:
+            out = module(x, is_first_microbatch=is_first_microbatch)
+    out.sum().backward()
+    wgrads = [p.grad.detach().clone() for _, p in module.named_parameters() if p.grad is not None]
+    return out.detach().clone(), x.grad.detach().clone(), wgrads
+
+
+def _assert_steps_equal(actual, expected, what):
+    a_out, a_dgrad, a_wgrads = actual
+    e_out, e_dgrad, e_wgrads = expected
+    torch.testing.assert_close(a_out, e_out, atol=0, rtol=0, msg=f"fprop mismatch ({what})")
+    torch.testing.assert_close(a_dgrad, e_dgrad, atol=0, rtol=0, msg=f"dgrad mismatch ({what})")
+    assert len(a_wgrads) == len(e_wgrads)
+    for i, (a, e) in enumerate(zip(a_wgrads, e_wgrads)):
+        torch.testing.assert_close(a, e, atol=0, rtol=0, msg=f"wgrad[{i}] mismatch ({what})")
+
+
+def _scale_snapshot(weight):
+    return [
+        (s.data_ptr(), s.clone())
+        for s in (weight._rowwise_scale_inv, weight._columnwise_scale_inv)
+        if s is not None
+    ]
+
+
+def _count_swizzle_kernels(fn):
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        fn()
+        torch.cuda.synchronize()
+    return sum(
+        1 for e in prof.events() if "swizzle" in e.name.lower() and "quantize" not in e.name.lower()
+    )
+
+
+@pytest.mark.parametrize("layer_type", _LAYER_TYPES)
+@pytest.mark.parametrize("recipe_name", _SWIZZLING_RECIPES)
+@pytest.mark.parametrize("features", _WEIGHT_SHAPES)
+def test_cached_view_matches_uncached(layer_type, recipe_name, features):
+    """True/False micro-batches match swizzling in every GEMM, and the parameter is untouched."""
+    torch.manual_seed(1234)
+    recipe = _make_recipe(recipe_name)
+    module = _make_primary_module(layer_type, recipe, features)
+    weights = _quantized_weights(module)
+    assert weights, "expected quantized weight parameters"
+    snapshots = [_scale_snapshot(w) for w in weights]
+
+    inputs = [torch.randn(_BATCH, features, dtype=torch.bfloat16, device="cuda") for _ in range(3)]
+    for mb, x in enumerate(inputs):
+        expected = _primary_step(module, x, None, recipe)
+        actual = _primary_step(module, x, mb == 0, recipe)
+        _assert_steps_equal(actual, expected, f"microbatch {mb}")
+
+    # One cached swizzled view per quantized weight.
+    views = list(module._fp8_workspaces.values())
+    assert len(views) == len(weights)
+    for view in views:
+        assert view._with_gemm_swizzled_scales is True
+
+    # The parameters keep their compact scales, in place.
+    for w, snapshot in zip(weights, snapshots):
+        assert w._with_gemm_swizzled_scales is False
+        for (ptr, values), scales in zip(
+            snapshot, (s for s in (w._rowwise_scale_inv, w._columnwise_scale_inv) if s is not None)
+        ):
+            assert scales.data_ptr() == ptr
+            torch.testing.assert_close(scales, values, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("layer_type", _LAYER_TYPES)
+@pytest.mark.parametrize("recipe_name", _SWIZZLING_RECIPES)
+def test_no_weight_swizzle_on_followup_microbatch(layer_type, recipe_name):
+    """Micro-batches after the first launch fewer swizzle kernels than the uncached path."""
+    torch.manual_seed(1234)
+    recipe = _make_recipe(recipe_name)
+    module = _make_primary_module(layer_type, recipe)
+    x = torch.randn(_BATCH, 1024, dtype=torch.bfloat16, device="cuda")
+
+    _primary_step(module, x, True, recipe)
+    cached = _count_swizzle_kernels(lambda: _primary_step(module, x, False, recipe))
+    uncached = _count_swizzle_kernels(lambda: _primary_step(module, x, None, recipe))
+    # Uncached, each weight is swizzled in fprop and dgrad; GroupedLinear batches all
+    # experts into one launch per GEMM.
+    num_weight_launches = 1 if layer_type == "GroupedLinear" else len(_quantized_weights(module))
+    assert uncached - cached >= 2 * num_weight_launches, (cached, uncached)
+
+
+@pytest.mark.parametrize("layer_type", _LAYER_TYPES)
+@pytest.mark.parametrize("recipe_name", _SWIZZLING_RECIPES)
+def test_refresh_after_inplace_update(layer_type, recipe_name):
+    """After an in-place weight update, the first micro-batch refreshes the cached scales."""
+    torch.manual_seed(1234)
+    recipe = _make_recipe(recipe_name)
+    module = _make_primary_module(layer_type, recipe)
+    x = torch.randn(_BATCH, 1024, dtype=torch.bfloat16, device="cuda")
+
+    _primary_step(module, x, True, recipe)
+    _primary_step(module, x, False, recipe)
+    views_before = dict(module._fp8_workspaces)
+
+    # Optimizer-style in-place update of every quantized weight.
+    with torch.no_grad():
+        for w in _quantized_weights(module):
+            w.quantize_(torch.randn(w.shape, dtype=torch.bfloat16, device="cuda"))
+
+    actual = _primary_step(module, x, True, recipe)
+    expected = _primary_step(module, x, None, recipe)
+    _assert_steps_equal(actual, expected, "first micro-batch after update")
+    _assert_steps_equal(
+        _primary_step(module, x, False, recipe), expected, "second micro-batch after update"
+    )
+    # The refresh reuses the cached views and their buffers.
+    for key, view in module._fp8_workspaces.items():
+        assert view is views_before[key]
+
+
+@pytest.mark.parametrize("recipe_name", _SWIZZLING_RECIPES)
+def test_view_rebuilt_on_buffer_replacement(recipe_name):
+    """Replacing a weight's data buffer rebuilds the cached view instead of reading old memory."""
+    torch.manual_seed(1234)
+    recipe = _make_recipe(recipe_name)
+    module = _make_primary_module("Linear", recipe)
+    x = torch.randn(_BATCH, 1024, dtype=torch.bfloat16, device="cuda")
+
+    _primary_step(module, x, True, recipe)
+    old_view = module._fp8_workspaces["weight"]
+    weight = module.weight
+    weight._rowwise_data = torch.zeros_like(weight._rowwise_data)
+
+    actual = _primary_step(module, x, False, recipe)
+    expected = _primary_step(module, x, None, recipe)
+    _assert_steps_equal(actual, expected, "after buffer replacement")
+    assert module._fp8_workspaces["weight"] is not old_view
+
+
+@pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
+def test_rowwise_only_weight_cached_once_backward_adds_columnwise():
+    """A weight without column-wise data is not cached until backward builds that data on it.
+
+    NVFP4 derives column-wise data from compact row-wise scales, so a cached view (which holds
+    swizzled scales) must not be asked to build it.
+    """
+    torch.manual_seed(1234)
+    recipe = _make_recipe("nvfp4-2d")
+    with torch.no_grad():
+        module = _make_primary_module("Linear", recipe)
+    weight = module.weight
+    assert weight._columnwise_data is None, "weights built under no_grad hold row-wise data only"
+    x = torch.randn(_BATCH, 1024, dtype=torch.bfloat16, device="cuda")
+
+    first = _primary_step(module, x, True, recipe)
+    assert "weight" not in module._fp8_workspaces
+    assert weight._columnwise_data is not None
+    expected = _primary_step(module, x, None, recipe)
+    _assert_steps_equal(first, expected, "uncached first step")
+
+    _assert_steps_equal(_primary_step(module, x, True, recipe), expected, "cached refresh")
+    assert "weight" in module._fp8_workspaces
+    _assert_steps_equal(_primary_step(module, x, False, recipe), expected, "cached reuse")
+
+
+@pytest.mark.parametrize("recipe_name", _SWIZZLING_RECIPES)
+def test_fsdp_managed_weight_not_cached(recipe_name):
+    """Weights whose data buffers are reassigned between forward and backward (Megatron-FSDP)
+    keep swizzling in the GEMMs."""
+    torch.manual_seed(1234)
+    recipe = _make_recipe(recipe_name)
+    module = _make_primary_module("Linear", recipe)
+    module.weight.__fsdp_param__ = True
+    x = torch.randn(_BATCH, 1024, dtype=torch.bfloat16, device="cuda")
+
+    expected = _primary_step(module, x, None, recipe)
+    _assert_steps_equal(_primary_step(module, x, True, recipe), expected, "first micro-batch")
+    _assert_steps_equal(_primary_step(module, x, False, recipe), expected, "later micro-batch")
+    assert "weight" not in module._fp8_workspaces
+
+
+def _assert_noop_respected(swizzle, view_scales):
+    """``swizzle(noop)`` leaves the destination untouched for noop=1 and refills it for noop=0."""
+    reference = [s.clone() for s in view_scales]
+    for s in view_scales:
+        s.fill_(0xAB)
+    swizzle(torch.ones(1, dtype=torch.float32, device="cuda"))
+    for s in view_scales:
+        assert bool((s == 0xAB).all()), "noop=1 must leave the destination untouched"
+    swizzle(torch.zeros(1, dtype=torch.float32, device="cuda"))
+    for s, ref in zip(view_scales, reference):
+        torch.testing.assert_close(s, ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("layer_type", ["Linear", "GroupedLinear"])
+@pytest.mark.parametrize("recipe_name", _SWIZZLING_RECIPES)
+def test_multi_tensor_swizzle_scales_for_gemm_into_noop(layer_type, recipe_name):
+    """``multi_tensor_swizzle_scales_for_gemm_into_`` honors the device-side noop flag."""
+    torch.manual_seed(1234)
+    recipe = _make_recipe(recipe_name)
+    module = _make_primary_module(layer_type, recipe)
+    x = torch.randn(_BATCH, 1024, dtype=torch.bfloat16, device="cuda")
+    _primary_step(module, x, True, recipe)
+    weights = _quantized_weights(module)
+    if layer_type == "GroupedLinear":
+        views = [module._fp8_workspaces[f"weight{i}"] for i in range(len(weights))]
+    else:
+        views = [module._fp8_workspaces["weight"]]
+    view_scales = [
+        s
+        for view in views
+        for s in (view._rowwise_scale_inv, view._columnwise_scale_inv)
+        if s is not None
+    ]
+    _assert_noop_respected(
+        lambda noop: tex.multi_tensor_swizzle_scales_for_gemm_into_(weights, views, noop),
+        view_scales,
+    )
+
+
+@pytest.mark.parametrize("recipe_name", _SWIZZLING_RECIPES)
+def test_grouped_refresh_is_batched(recipe_name):
+    """A first-micro-batch refresh of GroupedLinear experts uses no more swizzle launches than
+    the uncached path, which swizzles all experts in one launch per GEMM."""
+    torch.manual_seed(1234)
+    recipe = _make_recipe(recipe_name)
+    module = _make_primary_module("GroupedLinear", recipe)
+    x = torch.randn(_BATCH, 1024, dtype=torch.bfloat16, device="cuda")
+
+    _primary_step(module, x, True, recipe)
+    refresh = _count_swizzle_kernels(lambda: _primary_step(module, x, True, recipe))
+    uncached = _count_swizzle_kernels(lambda: _primary_step(module, x, None, recipe))
+    assert refresh <= uncached, (refresh, uncached)
+
+
+_single_grouped_weight_supported = mxfp8_available and is_module_grouped_tensor_path_supported(
+    MXFP8BlockScaling(), torch.bfloat16
+)
+_requires_single_grouped_weight = pytest.mark.skipif(
+    not _single_grouped_weight_supported, reason="MXFP8 GroupedTensor GEMM is unavailable."
+)
+
+
+def _make_single_grouped_weight_module():
+    with te.quantized_model_init(enabled=True, recipe=MXFP8BlockScaling()):
+        return te.GroupedLinear(
+            _NUM_GEMMS,
+            1024,
+            1024,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            device="cuda",
+            single_grouped_weight=True,
+            use_grouped_tensor=True,
+        )
+
+
+def _grouped_scales(tensor):
+    return [s for s in (tensor.scale_inv, tensor.columnwise_scale_inv) if s is not None]
+
+
+@_requires_single_grouped_weight
+def test_single_grouped_weight_matches_uncached():
+    """A primary MXFP8 single grouped weight caches one swizzled GroupedTensor view."""
+    torch.manual_seed(1234)
+    recipe = MXFP8BlockScaling()
+    module = _make_single_grouped_weight_module()
+    weight = module.weight
+    snapshot = [(s.data_ptr(), s.clone()) for s in _grouped_scales(weight)]
+
+    inputs = [torch.randn(_BATCH, 1024, dtype=torch.bfloat16, device="cuda") for _ in range(3)]
+    for mb, x in enumerate(inputs):
+        expected = _primary_step(module, x, None, recipe)
+        actual = _primary_step(module, x, mb == 0, recipe)
+        _assert_steps_equal(actual, expected, f"microbatch {mb}")
+
+    view = module._fp8_workspaces["weight"]
+    assert isinstance(view, GroupedTensor) and view._with_gemm_swizzled_scales
+    assert view.rowwise_data.data_ptr() == weight.rowwise_data.data_ptr()
+    assert weight._with_gemm_swizzled_scales is False
+    for (ptr, values), scales in zip(snapshot, _grouped_scales(weight)):
+        assert scales.data_ptr() == ptr
+        torch.testing.assert_close(scales, values, atol=0, rtol=0)
+
+
+@_requires_single_grouped_weight
+def test_single_grouped_weight_no_swizzle_on_followup_microbatch():
+    """Micro-batches after the first skip the grouped weight swizzle."""
+    torch.manual_seed(1234)
+    recipe = MXFP8BlockScaling()
+    module = _make_single_grouped_weight_module()
+    x = torch.randn(_BATCH, 1024, dtype=torch.bfloat16, device="cuda")
+
+    _primary_step(module, x, True, recipe)
+    refresh = _count_swizzle_kernels(lambda: _primary_step(module, x, True, recipe))
+    cached = _count_swizzle_kernels(lambda: _primary_step(module, x, False, recipe))
+    uncached = _count_swizzle_kernels(lambda: _primary_step(module, x, None, recipe))
+    # Uncached, the weight is swizzled once in fprop and once in dgrad.
+    assert uncached - cached >= 2, (cached, uncached)
+    assert refresh <= uncached, (refresh, uncached)
+
+
+@_requires_single_grouped_weight
+def test_single_grouped_weight_refresh_after_inplace_update():
+    """After an in-place update of the grouped weight, the first micro-batch refreshes the view."""
+    torch.manual_seed(1234)
+    recipe = MXFP8BlockScaling()
+    module = _make_single_grouped_weight_module()
+    weight = module.weight
+    x = torch.randn(_BATCH, 1024, dtype=torch.bfloat16, device="cuda")
+
+    _primary_step(module, x, True, recipe)
+    _primary_step(module, x, False, recipe)
+    view = module._fp8_workspaces["weight"]
+
+    with torch.no_grad():
+        source = torch.randn(weight.logical_shape, dtype=torch.bfloat16, device="cuda")
+        tex.group_quantize(source, weight.quantizer, _NUM_GEMMS, None, output=weight)
+
+    expected = _primary_step(module, x, None, recipe)
+    _assert_steps_equal(_primary_step(module, x, True, recipe), expected, "first after update")
+    _assert_steps_equal(_primary_step(module, x, False, recipe), expected, "second after update")
+    assert module._fp8_workspaces["weight"] is view
+
+
+@_requires_single_grouped_weight
+def test_grouped_swizzle_for_gemm_into_noop():
+    """``grouped_swizzle_for_gemm_into_`` honors the device-side noop flag."""
+    torch.manual_seed(1234)
+    recipe = MXFP8BlockScaling()
+    module = _make_single_grouped_weight_module()
+    x = torch.randn(_BATCH, 1024, dtype=torch.bfloat16, device="cuda")
+    _primary_step(module, x, True, recipe)
+    weight, view = module.weight, module._fp8_workspaces["weight"]
+    _assert_noop_respected(
+        lambda noop: tex.grouped_swizzle_for_gemm_into_(weight, view, noop),
+        _grouped_scales(view),
+    )

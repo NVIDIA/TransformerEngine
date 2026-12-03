@@ -24,8 +24,8 @@ from transformer_engine.pytorch.tensor.grouped_tensor import (
 )
 from .base import (
     quantize_weights,
-    _get_gemm_views,
-    _needs_gemm_view,
+    _get_grouped_tensor_gemm_swizzled_scales_view,
+    _needs_grouped_tensor_gemm_swizzled_scales_view,
     TransformerEngineBaseModule,
     _attach_high_precision_init_val,
     _clear_high_precision_init_val,
@@ -1420,10 +1420,10 @@ class _GroupedLinear(torch.autograd.Function):
                     rowwise=True if rowwise_usage else None,
                     columnwise=True if columnwise_usage else None,
                 )
-                if cache_weight and _needs_gemm_view(weight):
-                    (weight,), new_workspaces = _get_gemm_views(
-                        [weight],
-                        [weight_workspaces[0] if weight_workspaces else None],
+                if cache_weight and _needs_grouped_tensor_gemm_swizzled_scales_view(weight):
+                    weight, new_workspaces[0] = _get_grouped_tensor_gemm_swizzled_scales_view(
+                        weight,
+                        weight_workspaces[0] if weight_workspaces else None,
                         is_first_microbatch is None or is_first_microbatch,
                         skip_fp8_weight_update,
                     )
@@ -2336,7 +2336,8 @@ class GroupedLinear(TransformerEngineBaseModule):
                              * during FP8 training, it allows caching of the FP8 versions of
                                the weights; for weights that are already quantized (e.g. from
                                ``quantized_model_init``) with MXFP8 or NVFP4 scales, it allows
-                               caching of the GEMM-swizzled scales
+                               caching of the GEMM-swizzled scales. After such weights are
+                               updated in place, the next call must pass ``True``.
                              * it also allows skipping gradient accumulation during the
                                first microbatch (since it is the first gradient being
                                produced)
