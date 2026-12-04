@@ -312,6 +312,7 @@ def traced_cudnn_grouped_glu_wrappers(monkeypatch):
             calls.append(
                 {
                     "kind": "fwd_hadamard",
+                    "sf_fp8_dtype_override": kwargs.get("sf_fp8_dtype_override"),
                     "weight_mode": "dense" if kwargs.get("b_tensor") is not None else "discrete",
                     "a_dtype": kwargs["a_tensor"].dtype,
                     "b_dtype": _weight_dtype(kwargs),
@@ -1279,6 +1280,7 @@ class TestGroupedMLPFusedOp:
 
         fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLU
         monkeypatch.setattr(fused_cls, "is_supported", classmethod(lambda cls: True))
+        monkeypatch.setattr(grouped_mlp_module, "get_device_compute_capability", lambda: (10, 7))
         supports = Mock(return_value=capability)
         monkeypatch.setattr(grouped_mlp_module, "_cudnn_frontend_supports_gate_then_up", supports)
         fc1 = te.ops.GroupedLinear(1, 128, 256, device="cuda", split_alignment=256)
@@ -2222,6 +2224,7 @@ class TestGroupedMLPFusedOp:
         expected_calls = [
             {
                 "kind": "fwd",
+                "sf_fp8_dtype_override": None,
                 "weight_mode": expected_mode,
                 "a_dtype": torch.float8_e4m3fn,
                 "b_dtype": torch.float8_e4m3fn,
@@ -2235,6 +2238,7 @@ class TestGroupedMLPFusedOp:
             },
             {
                 "kind": "bwd",
+                "sf_fp8_dtype_override": None,
                 "weight_mode": expected_mode,
                 "a_dtype": torch.float8_e4m3fn,
                 "b_dtype": torch.float8_e4m3fn,
@@ -2290,6 +2294,7 @@ class TestGroupedMLPFusedOp:
         assert traced_cudnn_grouped_glu_wrappers == [
             {
                 "kind": "fwd_hadamard" if uses_hadamard_kernel else "fwd",
+                "sf_fp8_dtype_override": None,
                 "weight_mode": "discrete",
                 "a_dtype": torch.float4_e2m1fn_x2,
                 "b_dtype": torch.float4_e2m1fn_x2,
@@ -2303,6 +2308,7 @@ class TestGroupedMLPFusedOp:
             },
             {
                 "kind": "bwd",
+                "sf_fp8_dtype_override": None,
                 "weight_mode": "discrete",
                 "a_dtype": torch.float4_e2m1fn_x2,
                 "b_dtype": torch.float4_e2m1fn_x2,
