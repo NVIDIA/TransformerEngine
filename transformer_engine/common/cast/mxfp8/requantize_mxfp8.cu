@@ -19,6 +19,7 @@
 #include "../../util/cuda_runtime.h"
 #include "../../util/ptx.cuh"
 #include "../../util/ptx_arch_spec.cuh"
+#include "../../util/workspace.h"
 #include "../../utils.cuh"
 #include "../core/grouped_tma.cuh"
 #include "requantize_mxfp8_cutedsl.cuh"
@@ -887,12 +888,11 @@ void group_requantize(const GroupedTensor &input, GroupedTensor *output, Tensor 
   const int64_t *const first_dims_ptr = reinterpret_cast<const int64_t *>(input.first_dims.dptr);
   const int64_t *const last_dims_ptr = reinterpret_cast<const int64_t *>(input.last_dims.dptr);
 
-  common::dispatch_grouped_tma_workspace(
-      workspace, common::grouped_tma_workspace_bytes(input), [&](Tensor *workspace_cu) {
-        const bool query = workspace_cu != nullptr && workspace_cu->data.dptr == nullptr;
-        if (!query &&
-            cutedsl_backend::mxfp8_requantize_cutedsl(input, output, dequantized, stream)) {
-          NVTE_CHECK_CUDA(cudaGetLastError());
+  const size_t bytes = common::grouped_tma_workspace_bytes(input);
+  const bool launched = query_workspace_or_launch_kernel(
+      workspace, bytes, bytes == 0 ? 1 : common::kGroupedTmaWorkspaceAlignment,
+      [&](Tensor *workspace_cu) {
+        if (cutedsl_backend::mxfp8_requantize_cutedsl(input, output, dequantized, stream)) {
           return;
         }
 
@@ -911,8 +911,8 @@ void group_requantize(const GroupedTensor &input, GroupedTensor *output, Tensor 
                               last_logical_dim, total_elements, offsets_ptr, first_dims_ptr,
                               last_dims_ptr, shape_rep, workspace_cu, stream);
                         }););););  // NOLINT(*), readability/fn_size
-        if (!query) NVTE_CHECK_CUDA(cudaGetLastError());
       });
+  if (launched) NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
 }  // namespace mxfp8

@@ -1307,7 +1307,7 @@ void group_quantize(const GroupedTensor *input, const GroupedTensor *activations
                           const size_t descriptor_count = is_single_tensor ? 0 : num_tensors;
                           if (workspace->data.dptr == nullptr) {
                             workspace->data.shape = {
-                                get_grouped_tma_workspace_size(descriptor_count)};
+                                std::max(size_t{1}, get_grouped_tma_workspace_size(descriptor_count))};
                             workspace->data.dtype = DType::kByte;
                             return;
                           }

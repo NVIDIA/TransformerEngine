@@ -9,10 +9,8 @@
 
 #include <cuda.h>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 
 #include "../../common.h"
 
@@ -67,13 +65,9 @@ struct GroupedTmaWorkspaceLayout {
  private:
   template <typename T>
   size_t reserve(size_t count) {
-    constexpr size_t max_bytes = std::numeric_limits<size_t>::max();
-    NVTE_CHECK(count <= max_bytes / sizeof(T), "Grouped TMA workspace size overflows size_t.");
     const size_t bytes = count * sizeof(T);
     const size_t padding = (kGroupedTmaWorkspaceAlignment - bytes % kGroupedTmaWorkspaceAlignment) %
                            kGroupedTmaWorkspaceAlignment;
-    NVTE_CHECK(bytes <= max_bytes - padding && bytes + padding <= max_bytes - size_,
-               "Grouped TMA workspace size overflows size_t.");
     const size_t offset = size_;
     size_ += bytes + padding;
     return offset;
@@ -82,9 +76,7 @@ struct GroupedTmaWorkspaceLayout {
 };
 
 inline size_t get_grouped_tma_workspace_size(size_t num_tensors) {
-  // One byte distinguishes execution from an empty-tensor size query when the
-  // selected kernel needs no descriptor arrays.
-  return std::max(size_t{1}, GroupedTmaWorkspaceLayout(num_tensors).size());
+  return GroupedTmaWorkspaceLayout(num_tensors).size();
 }
 
 inline size_t grouped_tma_workspace_bytes(const GroupedTensor &tensor) {
@@ -96,36 +88,6 @@ inline size_t grouped_tma_workspace_bytes(const GroupedTensor &tensor) {
 inline GroupedTmaStorageView get_grouped_tma_storage(Tensor *workspace, size_t num_tensors) {
   if (num_tensors == 0) return {};
   return GroupedTmaWorkspaceLayout(num_tensors).view(workspace->data.dptr);
-}
-
-// The caller owns the buffer and orders all uses of it. Separate independently
-// executing streams/graphs must receive separate mutable storage.
-template <typename Launch>
-void dispatch_grouped_tma_workspace(NVTETensor workspace, size_t bytes, Launch &&launch) {
-  if (workspace == nullptr) {
-    NVTE_CHECK(bytes == 0,
-               "Grouped MXFP8 with varying last dimensions requires caller-owned workspace. "
-               "Use the workspace-enabled _v2 API (e.g. nvte_group_quantize_v2).");
-    launch(nullptr);
-    return;
-  }
-  auto *tensor = convertNVTETensorCheck(workspace);
-  const size_t required_bytes = std::max(size_t{1}, bytes);
-  if (tensor->data.dptr == nullptr) {
-    // Preserve backend input validation before reporting the size. Empty
-    // workspace calls return before launching GPU work.
-    launch(tensor);
-    tensor->data.dtype = DType::kByte;
-    tensor->data.shape = {required_bytes};
-    return;
-  }
-  NVTE_CHECK(tensor->data.buffer_size_bytes() >= required_bytes,
-             "Workspace tensor is smaller than the queried allocation requirement.");
-  NVTE_CHECK(
-      bytes == 0 ||
-          reinterpret_cast<uintptr_t>(tensor->data.dptr) % kGroupedTmaWorkspaceAlignment == 0,
-      "Workspace allocation does not satisfy the queried base alignment.");
-  launch(tensor);
 }
 
 }  // namespace common
