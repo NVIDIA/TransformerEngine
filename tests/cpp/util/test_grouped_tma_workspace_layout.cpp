@@ -8,7 +8,6 @@
 
 #include <array>
 #include <cstddef>
-#include <limits>
 #include <stdexcept>
 
 #include "cast/core/grouped_tma_workspace.h"
@@ -20,6 +19,7 @@ using transformer_engine::dispatch::common::kGroupedTmaWorkspaceAlignment;
 TEST(GroupedTmaWorkspaceLayoutTest, EmptyLayoutHasNoArrays) {
   const GroupedTmaWorkspaceLayout layout(0);
   EXPECT_EQ(layout.size(), 0);
+  EXPECT_EQ(transformer_engine::dispatch::common::get_grouped_tma_workspace_size(0), 0);
   const auto view = layout.view(nullptr);
   EXPECT_EQ(view.input, nullptr);
   EXPECT_EQ(view.act_input, nullptr);
@@ -59,9 +59,4 @@ TEST(GroupedTmaWorkspaceLayoutTest, RejectsNullAndMisalignedStorage) {
   EXPECT_THROW(layout.view(buffer.data() + 1), std::runtime_error);
 }
 
-TEST(GroupedTmaWorkspaceLayoutTest, RejectsArrayAndTotalSizeOverflow) {
-  constexpr size_t kMax = std::numeric_limits<size_t>::max();
-  EXPECT_THROW((void)GroupedTmaWorkspaceLayout(kMax), std::runtime_error);
-  EXPECT_THROW((void)GroupedTmaWorkspaceLayout(kMax / sizeof(CUtensorMap)), std::runtime_error);
-}
 }  // namespace

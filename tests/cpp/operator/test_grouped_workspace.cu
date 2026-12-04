@@ -307,40 +307,44 @@ class GroupedWorkspaceQuery : public ::testing::TestWithParam<NVTEScalingMode> {
   }
 };
 
-TEST_P(GroupedWorkspaceQuery, RejectsUnsupportedActivation) {
+TEST_P(GroupedWorkspaceQuery, RejectsUnsupportedActivationOnExecution) {
   if (GetParam() == NVTE_DELAYED_TENSOR_SCALING || GetParam() == NVTE_MXFP8_1D_SCALING) {
     GTEST_SKIP() << "This format supports grouped activation.";
   }
   QueryData data(GetParam());
   Tensor storage("query_workspace", std::vector<size_t>{1}, DType::kByte);
-  TensorWrapper workspace;
   const std::array<void (*)(NVTEGroupedTensor, NVTEGroupedTensor, NVTETensor, cudaStream_t), 5>
       forward{nvte_group_gelu_v2, nvte_group_silu_v2, nvte_group_relu_v2, nvte_group_qgelu_v2,
               nvte_group_srelu_v2};
   for (size_t i = 0; i < forward.size(); ++i) {
     SCOPED_TRACE(i);
     const auto operation = forward[i];
-    EXPECT_THROW(operation(data.input.data(), data.output.data(), workspace.data(), 0),
-                 std::runtime_error);
     TensorWrapper execution(storage.rowwise_dptr(), std::vector<size_t>{1}, DType::kByte);
     EXPECT_THROW(operation(data.input.data(), data.output.data(), execution.data(), 0),
                  std::runtime_error);
   }
 }
 
-TEST_P(GroupedWorkspaceQuery, RejectsUnsupportedInputType) {
+TEST_P(GroupedWorkspaceQuery, DefersKernelInputValidationUntilExecution) {
   QueryData data(GetParam());
   data.input.set_rowwise_data(data.values.rowwise_dptr(), DType::kInt32,
                               std::vector<size_t>{256 * 128});
   QuantizationConfigWrapper config;
   config.set_force_pow_2_scales(true);
-  TensorWrapper workspace;
+  TensorWrapper query;
+  EXPECT_NO_THROW(
+      nvte_group_quantize_v2(data.input.data(), data.output.data(), query.data(), config, 0));
+  EXPECT_EQ(query.dtype(), DType::kByte);
+  ASSERT_EQ(query.shape().ndim, 1);
+  EXPECT_EQ(query.shape().data[0], 1);
+  Tensor storage("execution_workspace", std::vector<size_t>{1}, DType::kByte);
+  TensorWrapper workspace(storage.rowwise_dptr(), std::vector<size_t>{1}, DType::kByte);
   EXPECT_THROW(
       nvte_group_quantize_v2(data.input.data(), data.output.data(), workspace.data(), config, 0),
       std::runtime_error);
 }
 
-TEST_P(GroupedWorkspaceQuery, RejectsInvalidFormatConfiguration) {
+TEST_P(GroupedWorkspaceQuery, RejectsInvalidFormatConfigurationOnExecution) {
   QueryData data(GetParam());
   QuantizationConfigWrapper config;
   if (GetParam() == NVTE_DELAYED_TENSOR_SCALING) {
@@ -355,10 +359,6 @@ TEST_P(GroupedWorkspaceQuery, RejectsInvalidFormatConfiguration) {
     }
     config.set_force_pow_2_scales(false);
   }
-  TensorWrapper workspace;
-  EXPECT_THROW(
-      nvte_group_quantize_v2(data.input.data(), data.output.data(), workspace.data(), config, 0),
-      std::runtime_error);
   Tensor storage("query_workspace", std::vector<size_t>{1}, DType::kByte);
   TensorWrapper execution(storage.rowwise_dptr(), std::vector<size_t>{1}, DType::kByte);
   EXPECT_THROW(
@@ -407,13 +407,14 @@ TEST_P(GroupedWorkspaceQuery, SupportedQueriesDoNotLaunchOrWrite) {
   ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
-TEST_P(GroupedWorkspaceQuery, DequantizeRejectsInvalidLayoutAndType) {
+TEST_P(GroupedWorkspaceQuery, DequantizeRejectsInvalidLayoutAndTypeOnExecution) {
   if (GetParam() != NVTE_BLOCK_SCALING_1D && GetParam() != NVTE_BLOCK_SCALING_2D &&
       GetParam() != NVTE_MXFP8_1D_SCALING) {
     GTEST_SKIP() << "This regression targets block-scaled and MXFP8 dequantization.";
   }
   QueryData data(GetParam());
-  TensorWrapper workspace;
+  Tensor storage("execution_workspace", std::vector<size_t>{1}, DType::kByte);
+  TensorWrapper workspace(storage.rowwise_dptr(), std::vector<size_t>{1}, DType::kByte);
   data.output.set_with_gemm_swizzled_scales(true);
   EXPECT_THROW(
       nvte_group_dequantize_v2(data.output.data(), data.dequantized.data(), workspace.data(), 0),
@@ -426,12 +427,13 @@ TEST_P(GroupedWorkspaceQuery, DequantizeRejectsInvalidLayoutAndType) {
       std::runtime_error);
 }
 
-TEST(GroupedWorkspaceQueryConfig, Mxfp8RejectsMisalignedTensorMaps) {
+TEST(GroupedWorkspaceQueryConfig, Mxfp8RejectsMisalignedTensorMapsOnExecution) {
   if (test::getDeviceComputeCapability() < test::blackwellComputeCapability) GTEST_SKIP();
   QueryData data(NVTE_MXFP8_1D_SCALING);
   data.output.set_rowwise_data(static_cast<char *>(data.result.rowwise_dptr()) + 1,
                                DType::kFloat8E4M3, std::vector<size_t>{256 * 128});
-  TensorWrapper workspace;
+  Tensor storage("execution_workspace", std::vector<size_t>{1}, DType::kByte);
+  TensorWrapper workspace(storage.rowwise_dptr(), std::vector<size_t>{1}, DType::kByte);
   EXPECT_THROW(
       nvte_group_quantize_v2(data.input.data(), data.output.data(), workspace.data(), nullptr, 0),
       std::runtime_error);
@@ -453,7 +455,7 @@ TEST(GroupedWorkspaceQueryConfig, Mxfp8DbiasRejectsUnsupportedInputType) {
                std::runtime_error);
 }
 
-TEST(GroupedWorkspaceQueryConfig, RejectsInvalidNvfp4Options) {
+TEST(GroupedWorkspaceQueryConfig, RejectsInvalidNvfp4OptionsOnExecution) {
   if (test::getDeviceComputeCapability() < test::blackwellComputeCapability) {
     GTEST_SKIP() << "Grouped NVFP4 requires Blackwell or newer.";
   }
@@ -463,7 +465,8 @@ TEST(GroupedWorkspaceQueryConfig, RejectsInvalidNvfp4Options) {
     if (option == 0) config.set_stochastic_rounding(true);
     if (option == 1) config.set_nvfp4_2d_quantization(true);
     if (option == 2) config.set_nvfp4_4over6_mode(kNVTENVFP44Over6MinMAE);
-    TensorWrapper workspace;
+    Tensor storage("execution_workspace", std::vector<size_t>{1}, DType::kByte);
+    TensorWrapper workspace(storage.rowwise_dptr(), std::vector<size_t>{1}, DType::kByte);
     EXPECT_THROW(
         nvte_group_quantize_v2(data.input.data(), data.output.data(), workspace.data(), config, 0),
         std::runtime_error);

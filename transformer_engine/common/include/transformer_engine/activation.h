@@ -67,15 +67,12 @@ void nvte_group_gelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, cu
 
 /*! \brief Workspace-aware variant of nvte_group_gelu.
  *
- *  Use the empty-tensor query/allocate/execute protocol of nvte_group_quantize_v2.
- *  MXFP8 groups with varying last dimensions store descriptors and metadata in
- *  the caller-owned workspace. Use a separate workspace per independently executing stream.
- *  Keep the workspace alive for all submitted work and graphs.
+ *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *
  *  \param[in] input Input grouped tensor.
  *  \param[in,out] output Output grouped tensor.
  *  \param[in,out] workspace Workspace tensor, or an empty tensor to query requirements.
  *  \param[in] stream CUDA stream used for the operation.
- *  \see nvte_group_quantize_v2
  */
 void nvte_group_gelu_v2(const NVTEGroupedTensor input, NVTEGroupedTensor output,
                         NVTETensor workspace, cudaStream_t stream);
@@ -104,15 +101,12 @@ void nvte_group_silu(const NVTEGroupedTensor input, NVTEGroupedTensor output, cu
 
 /*! \brief Workspace-aware variant of nvte_group_silu.
  *
- *  Use the empty-tensor query/allocate/execute protocol of nvte_group_quantize_v2.
- *  MXFP8 groups with varying last dimensions store descriptors and metadata in
- *  the caller-owned workspace. Use a separate workspace per independently executing stream.
- *  Keep the workspace alive for all submitted work and graphs.
+ *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *
  *  \param[in] input Input grouped tensor.
  *  \param[in,out] output Output grouped tensor.
  *  \param[in,out] workspace Workspace tensor, or an empty tensor to query requirements.
  *  \param[in] stream CUDA stream used for the operation.
- *  \see nvte_group_quantize_v2
  */
 void nvte_group_silu_v2(const NVTEGroupedTensor input, NVTEGroupedTensor output,
                         NVTETensor workspace, cudaStream_t stream);
@@ -186,15 +180,12 @@ void nvte_group_relu(const NVTEGroupedTensor input, NVTEGroupedTensor output, cu
 
 /*! \brief Workspace-aware variant of nvte_group_relu.
  *
- *  Use the empty-tensor query/allocate/execute protocol of nvte_group_quantize_v2.
- *  MXFP8 groups with varying last dimensions store descriptors and metadata in
- *  the caller-owned workspace. Use a separate workspace per independently executing stream.
- *  Keep the workspace alive for all submitted work and graphs.
+ *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *
  *  \param[in] input Input grouped tensor.
  *  \param[in,out] output Output grouped tensor.
  *  \param[in,out] workspace Workspace tensor, or an empty tensor to query requirements.
  *  \param[in] stream CUDA stream used for the operation.
- *  \see nvte_group_quantize_v2
  */
 void nvte_group_relu_v2(const NVTEGroupedTensor input, NVTEGroupedTensor output,
                         NVTETensor workspace, cudaStream_t stream);
@@ -223,15 +214,12 @@ void nvte_group_qgelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, c
 
 /*! \brief Workspace-aware variant of nvte_group_qgelu.
  *
- *  Use the empty-tensor query/allocate/execute protocol of nvte_group_quantize_v2.
- *  MXFP8 groups with varying last dimensions store descriptors and metadata in
- *  the caller-owned workspace. Use a separate workspace per independently executing stream.
- *  Keep the workspace alive for all submitted work and graphs.
+ *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *
  *  \param[in] input Input grouped tensor.
  *  \param[in,out] output Output grouped tensor.
  *  \param[in,out] workspace Workspace tensor, or an empty tensor to query requirements.
  *  \param[in] stream CUDA stream used for the operation.
- *  \see nvte_group_quantize_v2
  */
 void nvte_group_qgelu_v2(const NVTEGroupedTensor input, NVTEGroupedTensor output,
                          NVTETensor workspace, cudaStream_t stream);
@@ -260,15 +248,12 @@ void nvte_group_srelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, c
 
 /*! \brief Workspace-aware variant of nvte_group_srelu.
  *
- *  Use the empty-tensor query/allocate/execute protocol of nvte_group_quantize_v2.
- *  MXFP8 groups with varying last dimensions store descriptors and metadata in
- *  the caller-owned workspace. Use a separate workspace per independently executing stream.
- *  Keep the workspace alive for all submitted work and graphs.
+ *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *
  *  \param[in] input Input grouped tensor.
  *  \param[in,out] output Output grouped tensor.
  *  \param[in,out] workspace Workspace tensor, or an empty tensor to query requirements.
  *  \param[in] stream CUDA stream used for the operation.
- *  \see nvte_group_quantize_v2
  */
 void nvte_group_srelu_v2(const NVTEGroupedTensor input, NVTEGroupedTensor output,
                          NVTETensor workspace, cudaStream_t stream);
@@ -301,16 +286,13 @@ void nvte_group_dgelu(const NVTEGroupedTensor grad, const NVTEGroupedTensor inpu
 
 /*! \brief Workspace-aware variant of nvte_group_dgelu.
  *
- *  Use the empty-tensor query/allocate/execute protocol of nvte_group_quantize_v2.
- *  MXFP8 groups with varying last dimensions store descriptors and metadata in
- *  the caller-owned workspace. Use a separate workspace per independently executing stream.
- *  Keep the workspace alive for all submitted work and graphs.
+ *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *
  *  \param[in] grad Incoming grouped gradient.
  *  \param[in] input Input grouped tensor.
  *  \param[in,out] output Output grouped tensor.
  *  \param[in,out] workspace Workspace tensor, or an empty tensor to query requirements.
  *  \param[in] stream CUDA stream used for the operation.
- *  \see nvte_group_quantize_v2
  */
 void nvte_group_dgelu_v2(const NVTEGroupedTensor grad, const NVTEGroupedTensor input,
                          NVTEGroupedTensor output, NVTETensor workspace, cudaStream_t stream);
@@ -343,16 +325,13 @@ void nvte_group_dsilu(const NVTEGroupedTensor grad, const NVTEGroupedTensor inpu
 
 /*! \brief Workspace-aware variant of nvte_group_dsilu.
  *
- *  Use the empty-tensor query/allocate/execute protocol of nvte_group_quantize_v2.
- *  MXFP8 groups with varying last dimensions store descriptors and metadata in
- *  the caller-owned workspace. Use a separate workspace per independently executing stream.
- *  Keep the workspace alive for all submitted work and graphs.
+ *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *
  *  \param[in] grad Incoming grouped gradient.
  *  \param[in] input Input grouped tensor.
  *  \param[in,out] output Output grouped tensor.
  *  \param[in,out] workspace Workspace tensor, or an empty tensor to query requirements.
  *  \param[in] stream CUDA stream used for the operation.
- *  \see nvte_group_quantize_v2
  */
 void nvte_group_dsilu_v2(const NVTEGroupedTensor grad, const NVTEGroupedTensor input,
                          NVTEGroupedTensor output, NVTETensor workspace, cudaStream_t stream);
@@ -385,16 +364,13 @@ void nvte_group_drelu(const NVTEGroupedTensor grad, const NVTEGroupedTensor inpu
 
 /*! \brief Workspace-aware variant of nvte_group_drelu.
  *
- *  Use the empty-tensor query/allocate/execute protocol of nvte_group_quantize_v2.
- *  MXFP8 groups with varying last dimensions store descriptors and metadata in
- *  the caller-owned workspace. Use a separate workspace per independently executing stream.
- *  Keep the workspace alive for all submitted work and graphs.
+ *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *
  *  \param[in] grad Incoming grouped gradient.
  *  \param[in] input Input grouped tensor.
  *  \param[in,out] output Output grouped tensor.
  *  \param[in,out] workspace Workspace tensor, or an empty tensor to query requirements.
  *  \param[in] stream CUDA stream used for the operation.
- *  \see nvte_group_quantize_v2
  */
 void nvte_group_drelu_v2(const NVTEGroupedTensor grad, const NVTEGroupedTensor input,
                          NVTEGroupedTensor output, NVTETensor workspace, cudaStream_t stream);
@@ -427,16 +403,13 @@ void nvte_group_dqgelu(const NVTEGroupedTensor grad, const NVTEGroupedTensor inp
 
 /*! \brief Workspace-aware variant of nvte_group_dqgelu.
  *
- *  Use the empty-tensor query/allocate/execute protocol of nvte_group_quantize_v2.
- *  MXFP8 groups with varying last dimensions store descriptors and metadata in
- *  the caller-owned workspace. Use a separate workspace per independently executing stream.
- *  Keep the workspace alive for all submitted work and graphs.
+ *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *
  *  \param[in] grad Incoming grouped gradient.
  *  \param[in] input Input grouped tensor.
  *  \param[in,out] output Output grouped tensor.
  *  \param[in,out] workspace Workspace tensor, or an empty tensor to query requirements.
  *  \param[in] stream CUDA stream used for the operation.
- *  \see nvte_group_quantize_v2
  */
 void nvte_group_dqgelu_v2(const NVTEGroupedTensor grad, const NVTEGroupedTensor input,
                           NVTEGroupedTensor output, NVTETensor workspace, cudaStream_t stream);
@@ -469,16 +442,13 @@ void nvte_group_dsrelu(const NVTEGroupedTensor grad, const NVTEGroupedTensor inp
 
 /*! \brief Workspace-aware variant of nvte_group_dsrelu.
  *
- *  Use the empty-tensor query/allocate/execute protocol of nvte_group_quantize_v2.
- *  MXFP8 groups with varying last dimensions store descriptors and metadata in
- *  the caller-owned workspace. Use a separate workspace per independently executing stream.
- *  Keep the workspace alive for all submitted work and graphs.
+ *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *
  *  \param[in] grad Incoming grouped gradient.
  *  \param[in] input Input grouped tensor.
  *  \param[in,out] output Output grouped tensor.
  *  \param[in,out] workspace Workspace tensor, or an empty tensor to query requirements.
  *  \param[in] stream CUDA stream used for the operation.
- *  \see nvte_group_quantize_v2
  */
 void nvte_group_dsrelu_v2(const NVTEGroupedTensor grad, const NVTEGroupedTensor input,
                           NVTEGroupedTensor output, NVTETensor workspace, cudaStream_t stream);

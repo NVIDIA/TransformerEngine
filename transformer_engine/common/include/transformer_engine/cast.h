@@ -123,21 +123,14 @@ void nvte_group_quantize(const NVTEGroupedTensor input, NVTEGroupedTensor output
  *  Supports the same scaling modes as nvte_group_quantize. Calling with an empty workspace
  *  tensor (a tensor with a NULL data pointer) sets its required shape and dtype without
  *  performing quantization. Allocate that workspace and call again to execute the operation.
- *  Query and execution reconstruct the same TMA-specific layout from the group count.
- *  They may use different tensor handles; no persistent host metadata is attached to either.
  *  The workspace is a one-dimensional byte tensor and requires at least one byte even when
  *  the selected kernel does not need temporary storage.
- *  Execution validates the tensor's declared byte capacity and base alignment.
- *  The caller is responsible for the actual allocation behind the supplied pointer.
  *
- *  MXFP8 groups with varying last dimensions use the workspace for TMA descriptors and
- *  metadata, without a fixed group-count limit. Its data pointer must be 128-byte aligned.
- *  Contents are rebuilt on every invocation; no initialization is required. Keep the memory
- *  alive until submitted work completes, and for the lifetime of captured graphs that use it.
- *  Each workspace is used by one CUDA stream. The caller supplies separate allocations
- *  for independently executing streams and serializes complete host submissions using the same buffer.
- *  Independent graphs require separate mutable storage, even if captured on the same stream.
- *  Query and allocate the workspace before CUDA graph capture.
+ *  For MXFP8 groups with varying last dimensions, the workspace data pointer must be
+ *  128-byte aligned.
+ *  No workspace initialization is required. Use one workspace per CUDA stream and keep it
+ *  alive for all uses, including graph replay. Serialize host calls that share a workspace,
+ *  even on the same stream. Graph executions that can overlap require separate workspaces.
  *
  *  \param[in]     input            Input grouped tensor to be cast.
  *  \param[in,out] output           Output grouped tensor.
@@ -479,9 +472,8 @@ void nvte_group_dequantize(const NVTEGroupedTensor input, NVTEGroupedTensor outp
 
 /*! \brief Dequantizes grouped tensors using caller-owned workspace.
  *
- *  Uses the query/allocate/execute protocol and single-stream lifetime contract of
- *  nvte_group_quantize_v2. MXFP8 groups with varying last dimensions keep their
- *  TMA descriptors in the workspace; no descriptor-count limit is imposed.
+ *  Uses the query/allocate/execute protocol of
+ *  nvte_group_quantize_v2.
  *  \param[in] input Input grouped tensor.
  *  \param[in,out] output Output grouped tensor.
  *  \param[in,out] workspace Workspace tensor, or an empty tensor to query requirements.
@@ -517,9 +509,7 @@ void nvte_group_requantize(const NVTEGroupedTensor input, NVTEGroupedTensor outp
 
 /*! \brief Requantizes grouped MXFP8 tensors using caller-owned workspace.
  *
- *  Uses the query/allocate/execute protocol and single-stream lifetime contract of
- *  nvte_group_quantize_v2. Supports the same inputs and outputs as nvte_group_requantize,
- *  including groups with varying last dimensions. No workspace initialization is required.
+ *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
  *
  *  \param[in] input Compact rowwise MXFP8 grouped tensor.
  *  \param[in,out] output Columnwise MXFP8 grouped tensor with optional rowwise fields.
