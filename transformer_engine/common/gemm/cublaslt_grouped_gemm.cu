@@ -280,7 +280,7 @@ inline size_t validate_grouped_gemm_inputs(
   if (ref != nullptr) {
     const bool ref_is_fp8 = is_fp8_dtype(ref->dtype());
     const bool ref_is_fp4 = is_fp4_dtype(ref->dtype());
-    const bool ref_is_mxfp8 = transformer_engine::is_mxfp_scaling(ref->scaling_mode);
+    const bool ref_is_mxfp8 = transformer_engine::is_mxfp8_scaling(ref->scaling_mode);
     const bool ref_is_nvfp4 = transformer_engine::is_nvfp_scaling(ref->scaling_mode);
     const bool ref_is_fp8_block = transformer_engine::is_fp8_block_scaling(ref->scaling_mode);
     for (const auto *tensor : inputs) {
@@ -289,7 +289,7 @@ inline size_t validate_grouped_gemm_inputs(
                  "Grouped GEMM: A and B must both be FP8 or both be non-FP8.");
       NVTE_CHECK(is_fp4_dtype(tensor->dtype()) == ref_is_fp4,
                  "Grouped GEMM: A and B must both be NVFP4 or both be non-NVFP4.");
-      NVTE_CHECK(transformer_engine::is_mxfp_scaling(tensor->scaling_mode) == ref_is_mxfp8,
+      NVTE_CHECK(transformer_engine::is_mxfp8_scaling(tensor->scaling_mode) == ref_is_mxfp8,
                  "Grouped GEMM: A and B must both use MXFP8 scaling or both not.");
       NVTE_CHECK(transformer_engine::is_nvfp_scaling(tensor->scaling_mode) == ref_is_nvfp4,
                  "Grouped GEMM: A and B must both use NVFP4 scaling or both not.");
@@ -573,6 +573,19 @@ inline OperandStorageChoice choose_grouped_operand_storage(bool trans, bool is_A
   return {true, false, trans};
 }
 
+// cuBLASLt grouped GEMM requires 16-byte aligned matrix pointers, but a view into a larger
+// buffer need not be (e.g. a wgrad output in an unpadded gradient buffer). Check on the host:
+// a misaligned pointer otherwise fails inside the kernel with a misaligned address error.
+template <typename... Args>
+inline void check_grouped_gemm_ptr_alignment(const transformer_engine::SimpleTensor &data,
+                                             const Args &...operand) {
+  if (data.numel() == 0) return;
+  const auto misalignment = reinterpret_cast<uintptr_t>(data.dptr) % 16;
+  NVTE_CHECK(misalignment == 0, "Grouped GEMM: ", operand...,
+             " data pointer must be 16-byte aligned, but it is ", misalignment,
+             " bytes past a 16-byte boundary.");
+}
+
 // Build Kernel Arguments detailing out addresses and other metadata for list of C/D tensors
 // passed to the grouped GEMM kernel. Use-case: C/D --> List of wgrads for experts in MOE
 inline MultiTensorGroupGemmOutputArgs build_grouped_gemm_multi_out_args(
@@ -600,6 +613,7 @@ inline MultiTensorGroupGemmOutputArgs build_grouped_gemm_multi_out_args(
                transformer_engine::to_string(t->dtype()));
     const auto &shape = t->shape();
     NVTE_CHECK(shape.size() == 2, "Grouped GEMM: ", name, "_list tensor ", i, " must be 2D.");
+    check_grouped_gemm_ptr_alignment(t->data, name, "_list tensor ", i);
     args.data_ptrs[i] = t->data.dptr;
     args.rows[i] = static_cast<int>(shape[1]);
     args.cols[i] = static_cast<int>(shape[0]);
@@ -627,6 +641,7 @@ inline MultiTensorGroupGemmInputArgs build_grouped_gemm_multi_inputA_args(
         use_rowwise ? t->scale_inv : t->columnwise_scale_inv;
     NVTE_CHECK(data.has_data(), "Grouped GEMM: ", name, "_list tensor ", i,
                " is missing required data.");
+    check_grouped_gemm_ptr_alignment(data, name, "_list tensor ", i);
     args.data_ptrs[i] = data.dptr;
     const auto &shape = t->shape();
     NVTE_CHECK(shape.size() == 2, "Grouped GEMM: ", name, "_list tensor ", i, " must be 2D.");
@@ -685,7 +700,7 @@ inline MultiTensorListInfo validate_grouped_gemm_multi_inputA_list(const NVTETen
   const transformer_engine::Tensor *t0 = transformer_engine::convertNVTETensorCheck(tensor_list[0]);
   info.scaling_mode = t0->scaling_mode;
   info.with_gemm_swizzled_scales = t0->with_gemm_swizzled_scales;
-  const bool mxfp8 = transformer_engine::is_mxfp_scaling(info.scaling_mode);
+  const bool mxfp8 = transformer_engine::is_mxfp8_scaling(info.scaling_mode);
   const bool nvfp4 = transformer_engine::is_nvfp_scaling(info.scaling_mode);
   const bool fp8_block = transformer_engine::is_fp8_block_scaling(info.scaling_mode);
   NVTE_CHECK(info.scaling_mode == NVTE_DELAYED_TENSOR_SCALING || mxfp8 || nvfp4 || fp8_block,
@@ -764,7 +779,7 @@ inline GroupedOperandSelection select_grouped_operand(const transformer_engine::
   }
 
   const auto sm = t->scaling_mode;
-  const bool mxfp8 = is_mxfp_scaling(sm);
+  const bool mxfp8 = is_mxfp8_scaling(sm);
   const bool nvfp4 = is_nvfp_scaling(sm);
   const bool fp8_block = is_fp8_block_scaling(sm);
 
@@ -819,6 +834,10 @@ inline GroupedOperandSelection select_grouped_operand(const transformer_engine::
   } else {
     use_columnwise(choice.storage_transposed);
   }
+  // With 16-byte rows (checked in launch_grouped_gemm_setup), every group is aligned when the
+  // base pointer is.
+  check_grouped_gemm_ptr_alignment(choice.use_rowwise ? t->data : t->columnwise_data,
+                                   is_A ? "A" : "B");
   return sel;
 }
 
@@ -1115,7 +1134,7 @@ inline void execute_grouped_gemm(const GroupedGemmSetupWorkspace &setup_workspac
   cublasLtMatmulDescOpaque_t matmulDesc;
   init_matmul_desc(matmulDesc, op_A, op_B, config.use_fp8, config.use_split_accumulator,
                    config.use_per_group_alpha_beta);
-  if (transformer_engine::is_mxfp_scaling(A_sel.scaling_mode)) {
+  if (transformer_engine::is_mxfp8_scaling(A_sel.scaling_mode)) {
     set_mxfp8_scale_pointers(matmulDesc, setup_workspace.a_scale_inv_ptrs,
                              setup_workspace.b_scale_inv_ptrs);
   } else if (transformer_engine::is_nvfp_scaling(A_sel.scaling_mode)) {
@@ -1624,6 +1643,10 @@ inline void launch_grouped_gemm_setup(
   check_uniform_last_dim_alignment(B_meta, B_sel.dtype, "B");
   if (!d_is_discrete) {
     check_uniform_last_dim_alignment(D_meta, d_dtype, "D");
+    check_grouped_gemm_ptr_alignment(D->data, "D");
+  }
+  if (!c_is_discrete) {
+    check_grouped_gemm_ptr_alignment(C->data, "C");
   }
 
   const int threads_per_block = 256;
@@ -1809,7 +1832,7 @@ void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num
              "Grouped GEMM: A and B must both be NVFP4 or both be non-NVFP4.");
   validate_grouped_gemm_scaling_modes(A_list_info.scaling_mode, inputB->scaling_mode, sm,
                                       "nvte_grouped_gemm_with_discrete_inputA");
-  if (transformer_engine::is_mxfp_scaling(A_list_info.scaling_mode) ||
+  if (transformer_engine::is_mxfp8_scaling(A_list_info.scaling_mode) ||
       transformer_engine::is_nvfp_scaling(A_list_info.scaling_mode)) {
     NVTE_CHECK(A_list_info.with_gemm_swizzled_scales,
                "Grouped GEMM: A scales must be swizzled for GEMM (MXFP8/NVFP4).");
@@ -1832,7 +1855,7 @@ void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num
 
   const DType rep_dtype = A_list_info.all_row ? A_list_info.row_dtype : A_list_info.col_dtype;
   const bool is_fp8 = is_fp8_dtype(rep_dtype);
-  const bool mxfp8 = transformer_engine::is_mxfp_scaling(A_list_info.scaling_mode);
+  const bool mxfp8 = transformer_engine::is_mxfp8_scaling(A_list_info.scaling_mode);
   const bool nvfp4 = transformer_engine::is_nvfp_scaling(A_list_info.scaling_mode);
   const bool fp8_block = transformer_engine::is_fp8_block_scaling(A_list_info.scaling_mode);
   // FP8 block scaling on Hopper requires TN layout (matches select_grouped_operand logic for B).

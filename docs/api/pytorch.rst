@@ -25,8 +25,21 @@ PyTorch
 .. autoapiclass:: transformer_engine.pytorch.DotProductAttention(num_attention_heads, kv_channels, **kwargs)
   :members: forward, set_context_parallel_group
 
-.. autoapiclass:: transformer_engine.pytorch.GatedDeltaNetAttention(num_attention_heads, kv_channels, **kwargs)
+.. autoapiclass:: transformer_engine.pytorch.DSv4Attention(hidden_size, q_lora_rank, **kwargs)
   :members: forward
+
+.. autoapiclass:: transformer_engine.pytorch.Compressor(hidden_size, width, ratio, overlap, eps, device, params_dtype, **kwargs)
+  :members: forward
+
+.. autoapiclass:: transformer_engine.pytorch.Indexer(hidden_size, q_lora_rank, head_dim, n_heads, top_k, ratio, eps, device, params_dtype, **kwargs)
+  :members: forward
+
+.. autoapifunction:: transformer_engine.pytorch.dense_indexer_loss_scores
+
+.. autoapifunction:: transformer_engine.pytorch.dense_indexer_loss_backward
+
+.. autoapiclass:: transformer_engine.pytorch.GatedDeltaNetAttention(num_attention_heads, kv_channels, **kwargs)
+  :members: forward, set_context_parallel_group
 
 .. autoapiclass:: transformer_engine.pytorch.GatedDeltaNet2Attention(num_attention_heads, kv_channels, **kwargs)
   :members: forward
@@ -67,6 +80,8 @@ PyTorch
 
 .. autoapifunction:: transformer_engine.pytorch.parallel_cross_entropy
 
+.. autoapifunction:: transformer_engine.pytorch.get_cross_entropy_grad_quantizer
+
 .. autoapifunction:: transformer_engine.pytorch.interleave_glu_tensor
 
 .. autoapifunction:: transformer_engine.pytorch.deinterleave_glu_tensor
@@ -83,6 +98,8 @@ Recipe availability
 .. autoapifunction:: transformer_engine.pytorch.is_fp8_available
 
 .. autoapifunction:: transformer_engine.pytorch.is_mxfp8_available
+
+.. autoapifunction:: transformer_engine.pytorch.is_mxfp4_available
 
 .. autoapifunction:: transformer_engine.pytorch.is_fp8_block_scaling_available
 
@@ -118,6 +135,8 @@ expert layers) is documented above with the other modules.
 .. autoapifunction:: transformer_engine.pytorch.router.fused_topk_with_score_function
 
 .. autoapifunction:: transformer_engine.pytorch.router.fused_compute_score_for_moe_aux_loss
+
+.. autoapifunction:: transformer_engine.pytorch.router.fused_topk_with_aux_loss_scores
 
 .. autoapifunction:: transformer_engine.pytorch.router.fused_moe_aux_loss
 
@@ -300,6 +319,8 @@ Operation fuser
 
 .. autoapiclass:: transformer_engine.pytorch.ops.RMSNorm
 
+.. autoapiclass:: transformer_engine.pytorch.ops.SiLUGate
+
 .. autoapiclass:: transformer_engine.pytorch.ops.SReGLU
 
 .. autoapiclass:: transformer_engine.pytorch.ops.SReLU
@@ -321,6 +342,12 @@ Operation fuser
 .. autoapifunction:: transformer_engine.pytorch.triton.mhc.mhc_fused_expand_combine
 
 .. autoapifunction:: transformer_engine.pytorch.triton.mhc.mhc_fused_projection
+
+Optimizers
+----------
+
+.. autoapiclass:: transformer_engine.pytorch.optimizers.FusedAdam
+  :members: update_param
 
 Deprecated functions
 --------------------

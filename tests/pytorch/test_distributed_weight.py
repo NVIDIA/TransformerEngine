@@ -11,7 +11,7 @@ Module tests check that ``Linear`` / ``LayerNormLinear`` / ``GroupedLinear`` kee
 distributed-weight path in backward when saved-tensor hooks are installed (directly, or via
 non-reentrant activation checkpointing); see the notes above those tests.
 
-LayerNormLinear dummy-gradient tests check gradient shapes and accumulation. Their fixture
+LayerNormLinear fused-gradient tests check None gradients and accumulation. Their fixture
 keeps ``main_grad`` the same shape as the parameter and uses ``grad_buffer()`` for separate
 GEMM scratch that is finalized into ``main_grad``.
 """
@@ -566,17 +566,15 @@ class _ShardedWeight(torch.nn.Parameter):
         self.calls["finalize"] += 1
         assert gradient.shape == self.full_weight.shape
         self.main_grad.add_(gradient[: self.shape[0]])
-        # The real gradient lives in main_grad. TE may replace this placeholder
-        # for DDP, but that replacement must still have the leaf parameter shape.
         return torch.zeros(self.shape, dtype=self.dtype, device=self.device)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 @pytest.mark.parametrize("shards", [1, 2])
-@pytest.mark.parametrize("zero_dummy", [False, True])
+@pytest.mark.parametrize("zero_out_wgrad", [False, True])
 @pytest.mark.parametrize("normalization", ["LayerNorm", "RMSNorm"])
-def test_layernorm_linear_fused_ddp_dummy_gradient_shape(shards, zero_dummy, normalization):
-    """Check both DDP branches and real gradient accumulation over two microbatches."""
+def test_layernorm_linear_fused_ddp_returns_none(shards, zero_out_wgrad, normalization):
+    """Check None hooks and real gradient accumulation over two microbatches."""
     torch.manual_seed(271828)
     module, reference = (
         te.LayerNormLinear(
@@ -595,17 +593,15 @@ def test_layernorm_linear_fused_ddp_dummy_gradient_shape(shards, zero_dummy, nor
     reference.weight.main_grad = torch.zeros_like(reference.weight, dtype=torch.float32)
     reference.weight.grad_added_to_main_grad = False
     for weight in (module.weight, reference.weight):
-        weight.zero_out_wgrad = zero_dummy
+        weight.zero_out_wgrad = zero_out_wgrad
 
-    placeholder_shapes = []
+    observed_gradients = []
 
-    def observe_placeholder(gradient):
-        placeholder_shapes.append(tuple(gradient.shape))
-        if zero_dummy:
-            assert torch.count_nonzero(gradient) == 0
+    def observe_gradient(gradient):
+        observed_gradients.append(gradient)
         return gradient
 
-    module.weight.register_hook(observe_placeholder)
+    module.weight.register_hook(observe_gradient)
     for microbatch in range(2):
         inputs = torch.randn(16, 128, device="cuda", dtype=torch.bfloat16)
         actual_input = inputs.clone().requires_grad_(True)
@@ -633,11 +629,9 @@ def test_layernorm_linear_fused_ddp_dummy_gradient_shape(shards, zero_dummy, nor
         assert module.weight.grad_added_to_main_grad
         assert module.weight.main_grad.shape == module.weight.shape
         assert module.weight.scratch.shape == reference.weight.shape
-        assert placeholder_shapes[-1] == tuple(module.weight.shape)
-        # DDP discards the placeholder after its hook; do not accumulate its
-        # unspecified contents in .grad across microbatches.
-        module.weight.grad = None
-        reference.weight.grad = None
+        assert observed_gradients[-1] is None
+        assert module.weight.grad is None
+        assert reference.weight.grad is None
 
     assert module.weight.calls == {"forward": 2, "backward": 2, "finalize": 2}
-    assert len(placeholder_shapes) == 2
+    assert observed_gradients == [None, None]
