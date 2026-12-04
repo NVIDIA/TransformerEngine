@@ -386,6 +386,8 @@ class _FusedDotProductAttention(nn.Module):  # pylint: disable=too-few-public-me
             if self.transpose_batch_sequence:
                 qkv_packed = qkv_packed.transpose([1, 0, 2, 3, 4])
             if self.score_mod_requested:
+                # pylint cannot infer the number of arrays returned by jnp.split.
+                # pylint: disable-next=unbalanced-tuple-unpacking
                 query, key, value = jnp.split(qkv_packed, [1, 2], axis=-3)
                 query, key, value = map(
                     functools.partial(jnp.squeeze, axis=-3), [query, key, value]
@@ -414,6 +416,7 @@ class _FusedDotProductAttention(nn.Module):  # pylint: disable=too-few-public-me
                 query = query.transpose([1, 0, 2, 3])
                 kv_packed = kv_packed.transpose([1, 0, 2, 3, 4])
             if self.score_mod_requested:
+                # pylint: disable-next=unbalanced-tuple-unpacking
                 key, value = jnp.split(kv_packed, [1], axis=-3)
                 key, value = map(functools.partial(jnp.squeeze, axis=-3), [key, value])
                 qkv_layout = self.qkv_layout.to_separate()
@@ -935,11 +938,13 @@ class DotProductAttention(nn.Module):  # pylint: disable=too-few-public-methods
         if not use_fused_attn:
             # unfused attention only supports splitted query, key, value
             if qkv_layout.is_qkvpacked():
+                # pylint: disable-next=unbalanced-tuple-unpacking
                 query, key, value = jnp.split(query, [1, 2], axis=-3)
                 query, key, value = map(
                     functools.partial(jnp.squeeze, axis=-3), [query, key, value]
                 )
             elif qkv_layout.is_kvpacked():
+                # pylint: disable-next=unbalanced-tuple-unpacking
                 key, value = jnp.split(key, [1], axis=-3)
                 key, value = map(functools.partial(jnp.squeeze, axis=-3), [key, value])
             else:
@@ -1044,6 +1049,7 @@ def rotary_pos_emb(
     def alternate_impl():
         sin, cos = generate_sin_cos(time_scales)
 
+        # pylint: disable-next=unbalanced-tuple-unpacking
         x1, x2 = jnp.split(x, 2, axis=-1)
         part_1 = (x1 * cos - x2 * sin).astype(dtype=x.dtype)
         part_2 = (x2 * cos + x1 * sin).astype(dtype=x.dtype)
@@ -1650,8 +1656,10 @@ class MultiHeadAttention(nn.Module):  # pylint: disable=too-few-public-methods
 
         if self.enable_rotary_pos_emb:
             if qkv_layout == QKVLayout.BS3HD:
+                # pylint: disable-next=unbalanced-tuple-unpacking
                 query, key, value = jnp.split(qkv_proj, [1, 2], axis=-2)
             elif qkv_layout == QKVLayout.BSHD_BS2HD:
+                # pylint: disable-next=unbalanced-tuple-unpacking
                 key, value = jnp.split(kv_proj, [1], axis=-2)
             else:
                 assert (
