@@ -7,7 +7,7 @@ import os
 import warnings
 import weakref
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Tuple, Union, List
+from typing import Sequence, Any, Callable, Dict, Optional, Tuple, Union, List
 
 import torch
 from torch.nn import init
@@ -15,19 +15,19 @@ from torch.nn import init
 import transformer_engine_torch as tex
 
 from transformer_engine.common.recipe import Recipe
-from transformer_engine.pytorch.torch_version import torch_version
 from transformer_engine.pytorch.tensor.utils import clear_columnwise_cache, is_custom
 from transformer_engine.pytorch.device import te_device_type
 from .base import (
+    dequantize_unusable_grad_output,
     fill_userbuffers_buffer_for_all_gather,
     get_cublasmp_all_gather_output,
+    check_ub_name_initialized,
     get_ub,
     get_ub_is_fp8,
     is_ub_initialized,
     using_cublasmp_backend,
     quantize_weight,
     TransformerEngineBaseModule,
-    get_dummy_wgrad,
     _2X_ACC_FPROP,
     _2X_ACC_DGRAD,
     _2X_ACC_WGRAD,
@@ -43,6 +43,9 @@ from ..utils import (
     nvtx_range_push,
     needs_quantized_gemm,
     get_nvtx_range_context,
+    warn_compile_eager_fallback,
+    warn_if_compile_disabled,
+    check_gemm_dims,
 )
 from ..distributed import (
     set_tensor_model_parallel_attributes,
@@ -64,9 +67,12 @@ from ..constants import FP8BwdTensorIdx, FP8FwdTensorIdx, GemmParallelModes, dis
 from ..jit import no_torch_dynamo
 from ..graph import is_graph_capturing
 from ._common import (
+    compile_unsupported_quantizer_reason,
     apply_normalization,
     check_fp8_reduce_and_update,
+    fake_quantized_weight,
     prepare_parameter,
+    get_output_first_dim_size,
     set_quantizer_amax_reduction_group,
     set_quantizer_usage_for_wgrad_all_gather,
     WeightGradStore,
@@ -78,10 +84,16 @@ from ..quantized_tensor import (
     prepare_for_saving,
     restore_from_func_ctx,
 )
-from ..dynamo.concat import concat_shape, materialize_concat
-from ..dynamo import TensorOrQuantized
+from ..dynamo.concat import concat_shape, concat_to_spec, materialize_concat
+from ..dynamo.fake import fake_norm
+from ..dynamo import (
+    TensorSpec,
+    TensorOrQuantized,
+    register_custom_op_with_autograd,
+)
 from ...debug.pytorch.debug_state import TEDebugState
 from ..tensor.mxfp8_tensor import MXFP8Quantizer
+from ..tensor.float8_blockwise_tensor import Float8BlockQuantizer
 from ..tensor.hybrid_tensor import HybridQuantizer
 from ..tensor.identity_tensor import IdentityQuantizer
 from ..cpu_offload import (
@@ -144,6 +156,7 @@ class LayerNormLinearFwdArgs:
     fp8: bool
     fp8_calibration: bool
     backward_override: Optional[str]
+    fprop_use_split_accumulator: bool
     dgrad_use_split_accumulator: bool
     wgrad_use_split_accumulator: bool
     debug: bool
@@ -214,6 +227,8 @@ class LayerNormLinearBwdArgs:
     ln_out: Optional[TensorOrQuantized] = None
     mu: Optional[torch.Tensor] = None
     rsigma: Optional[torch.Tensor] = None
+    weight_list: Optional[List[torch.Tensor]] = None
+    bias_list: Optional[List[torch.Tensor]] = None
 
     # --- Quantizers ---
     input_quantizer: Optional[Quantizer] = None
@@ -227,7 +242,6 @@ class LayerNormLinearBwdArgs:
     requires_dgrad: bool = False
     requires_wgrad: bool = False
     ln_out_needs_gather: bool = False
-    inp_shape: Optional[torch.Size] = None
 
     # --- Normalization ---
     normalization: str = "LayerNorm"
@@ -281,8 +295,13 @@ class LayerNormLinearBwdArgs:
     # --- Per-backward scratch state (populated inside the backward impl) ---
     ub_obj_gradout: Optional[Any] = None
 
+    def setup_grad_outputs(self, grads: Sequence[Any]) -> None:
+        """Unpack gradients in forward-output order, ignoring weight workspaces."""
+        self.grad_output, self.grad_ln_out, _ = grads
+
     def setup_saved_tensors(self, ctx: torch.autograd.function.FunctionCtx) -> None:
         """Pull saved tensors from ``ctx`` into the fields backward consumes."""
+        saved = restore_from_func_ctx(ctx)
         (
             self.inputmat,
             self.weight_fp8,
@@ -292,13 +311,37 @@ class LayerNormLinearBwdArgs:
             self.ln_out,
             self.mu,
             self.rsigma,
-        ) = restore_from_func_ctx(
-            ctx
-        )  # pylint: disable=unbalanced-tuple-unpacking
+        ) = saved[:8]
+        if len(saved) == 8:
+            return
+        weight_count = ctx.fwd_tensor_list_lengths.get("weight_list", 0)
+        self.weight_list = saved[8 : 8 + weight_count] if weight_count else None
+        self.bias_list = saved[8 + weight_count :] or None
+
+    def postprocess_gradients(self, grads):
+        """Split gradients outside the op so the parts can share storage."""
+        dgrad, dgamma, dbeta, wgrad, bgrad = grads
+        weight_grads = None
+        bias_grads = None
+        if self.weight_list and wgrad is not None:
+            weight_grads = list(wgrad.split([t.shape[0] for t in self.weight_list]))
+        if self.bias_list and bgrad is not None:
+            bias_grads = list(bgrad.split([t.shape[0] for t in self.bias_list]))
+        return (
+            dgrad,
+            dgamma,
+            dbeta,
+            None if self.weight_list else wgrad,
+            None if self.bias_list else bgrad,
+            weight_grads,
+            bias_grads,
+        )
 
 
 def _layernorm_linear_forward_impl(
     args: LayerNormLinearFwdArgs,
+    *,
+    save_materialized_parameters: bool = False,
 ) -> Tuple[
     torch.Tensor,
     Optional[torch.Tensor],
@@ -319,7 +362,7 @@ def _layernorm_linear_forward_impl(
     ln_bias = args.ln_bias
     weight = materialize_concat(args.weight_list) if args.weight_list else args.weight
     bias = materialize_concat(args.bias_list) if args.bias_list else args.bias
-    if args.weight_list or args.bias_list:
+    if save_materialized_parameters and (args.weight_list or args.bias_list):
         args.weight, args.bias = weight, bias
         args.weight_list = args.bias_list = None
     input_quantizer = args.input_quantizer
@@ -366,7 +409,7 @@ def _layernorm_linear_forward_impl(
         ln_bias = cast_if_needed(ln_bias, activation_dtype)
     nvtx_range_pop(f"{nvtx_label}.norm_input_cast")
 
-    if is_cpu_offload_enabled():
+    if cpu_offloading:
         start_offload(inputmat)
 
     tp_world_size = get_distributed_world_size(tp_group)
@@ -488,7 +531,7 @@ def _layernorm_linear_forward_impl(
     # ------------------------------------------------------
     # Prepare weight tensor
     # ------------------------------------------------------
-    is_dist_weight = is_distributed_weight(args.weight)
+    is_dist_weight = is_distributed_weight(weight)
     if is_dist_weight:
         weight = materialize_weight_for_forward(weight)[0]
         out_features = weight.shape[0]
@@ -548,11 +591,7 @@ def _layernorm_linear_forward_impl(
             weight_quantizer.calibrate(weight)
 
     # Choose whether to use GEMM kernel with split accumulator
-    use_split_accumulator = _2X_ACC_FPROP
-    if fp8:
-        recipe = FP8GlobalStateManager.get_fp8_recipe()
-        if hasattr(recipe, "fp8_gemm_fprop"):
-            use_split_accumulator = recipe.fp8_gemm_fprop.use_split_accumulator
+    use_split_accumulator = args.fprop_use_split_accumulator
 
     # Configure output quantizer
     if output_quantizer is not None:
@@ -770,11 +809,10 @@ def _layernorm_linear_setup_ctx(
     bwd_args.grad_output_quantizer = fwd_args.grad_output_quantizer
 
     # Differentiability summary
-    bwd_args.use_bias = bias is not None
+    bwd_args.use_bias = bias is not None or bool(fwd_args.bias_list)
     bwd_args.requires_dgrad = fwd_args.input_requires_grad
     bwd_args.requires_wgrad = fwd_args.weight_requires_grad
     bwd_args.ln_out_needs_gather = ctx_attrs["ln_out_needs_gather"]
-    bwd_args.inp_shape = inp.shape
 
     # Normalization
     bwd_args.normalization = fwd_args.normalization
@@ -884,7 +922,7 @@ def _layernorm_linear_setup_ctx(
             saved_inputmat if inputmat_alias == "inp" else None,
             saved_ln_out if ln_out_alias == "ln_out" else None,
         )
-    return (
+    saved_tensors = (
         saved_inputmat,
         wt_save,
         saved_weight,
@@ -893,6 +931,13 @@ def _layernorm_linear_setup_ctx(
         saved_ln_out,
         mu,
         rsigma,
+    )
+    if not fwd_args.weight_list and not fwd_args.bias_list:
+        return saved_tensors
+    return (
+        *saved_tensors,
+        *(fwd_args.weight_list or ()),
+        *(fwd_args.bias_list or ()),
     )
 
 
@@ -916,8 +961,14 @@ def _layernorm_linear_backward_impl(
     with get_nvtx_range_context("_LayerNormLinear_backward"):
         inputmat = args.inputmat
         weight = args.weight_fp8
-        saved_weight = args.saved_weight
-        bias = args.bias
+        saved_weight = (
+            materialize_concat(args.weight_list) if args.weight_list else args.saved_weight
+        )
+        bias = (
+            args.bias
+            if args.bias is not None
+            else (materialize_concat(args.bias_list) if args.bias_list else None)
+        )
         ln_weight = args.ln_weight
         ln_out = args.ln_out
         mu = args.mu
@@ -964,7 +1015,7 @@ def _layernorm_linear_backward_impl(
         ub_obj_wgrad = None
         ub_type_dgrad = None
         ub_type_wgrad = None
-        dgrad_shape = args.inp_shape
+        dgrad_shape = inputmat.shape
         if args.ub_overlap_ag:
             # Overlap grad_output all-gather with dgrad compute
             args.ub_obj_gradout = get_ub(args.ub_name + "_dgrad", args.fp8)
@@ -990,6 +1041,17 @@ def _layernorm_linear_backward_impl(
         # Prepare grad output tensor
         # Note: Cast to expected dtype and perform tensor-parallel communication
         # --------------------------------------------------
+
+        # The wgrad path reuses args.grad_output, the grad output tensor
+        # before communication. A quantized one this backward cannot use is
+        # dequantized.
+        grad_output = dequantize_unusable_grad_output(
+            args,
+            grad_output,
+            args.grad_output_quantizer,
+            requires_wgrad=args.requires_wgrad,
+        )
+        args.grad_output = grad_output
 
         # Configure quantizer for grad output tensor
         # Note: dgrad GEMM requires row-wise usage, wgrad GEMM
@@ -1087,6 +1149,8 @@ def _layernorm_linear_backward_impl(
             elif args.weight_quantizer is not None:
                 args.weight_quantizer.set_usage(rowwise=True, columnwise=True)
                 weight = args.weight_quantizer(saved_weight)
+            elif args.weight_list:
+                weight = cast_if_needed(saved_weight, args.activation_dtype)
 
         # Make sure required data is available
         if isinstance(grad_output, QuantizedTensorStorage):
@@ -1443,19 +1507,7 @@ def _layernorm_linear_backward_impl(
         # Handle custom DDP from mcore.
         if args.fuse_wgrad_accumulation and hasattr(origin_weight, "grad_added_to_main_grad"):
             origin_weight.grad_added_to_main_grad = True
-            # The dummy gradient must match the original autograd input.
-            if getattr(origin_weight, "zero_out_wgrad", False):
-                wgrad = get_dummy_wgrad(
-                    list(origin_weight.shape),
-                    origin_weight.dtype,
-                    zero=True,
-                )
-            else:
-                wgrad = get_dummy_wgrad(
-                    list(origin_weight.shape),
-                    origin_weight.dtype,
-                    zero_tensor=getattr(origin_weight, "zero_tensor_dummy_wgrad", False),
-                )
+            wgrad = None
         elif args.fuse_wgrad_accumulation:
             wgrad = None
     else:
@@ -1468,6 +1520,325 @@ def _layernorm_linear_backward_impl(
         wgrad,
         grad_bias,
     )
+
+
+def _layernorm_linear_forward_fake(
+    args: LayerNormLinearFwdArgs,
+) -> Tuple[
+    TensorSpec,
+    Optional[TensorSpec],
+    Optional[TensorSpec],
+    Optional[Tuple[Any, ...]],
+    Optional[Dict],
+]:
+    """Shape/metadata-only twin of :func:`_layernorm_linear_forward_impl` for
+    torch.compile, returning ``TensorSpec`` descriptors for the outputs and
+    saved tensors instead of allocating real data."""
+    if args.fsdp_group is not None and args.is_grad_enabled:
+        raise NotImplementedError(
+            "Compile-time LayerNormLinear forward does not support manual TE FSDP "
+            "(fsdp_group is not None); use FSDP2 or MCore FSDP."
+        )
+
+    weight = concat_to_spec(args.weight_list) if args.weight_list else args.weight
+    bias = concat_to_spec(args.bias_list) if args.bias_list else args.bias
+    weight_quantizer = args.weight_quantizer
+    fp8_or_debug = args.fp8 or args.debug
+    with_input_all_gather = args.parallel_mode == "column" and args.sequence_parallel
+    backward_needs_input = args.is_grad_enabled and args.weight_requires_grad
+    device = args.inp.device
+
+    out_features, in_features = weight.shape
+    inp_leading = args.inp.shape[0] if len(args.inp.shape) > 1 else 1
+    inputmat_aliases_inp = args.inp.dtype == args.activation_dtype
+    ln_weight_aliases = args.ln_weight.dtype == args.activation_dtype
+
+    # Norm output quantizer usage -- mirrors the impl; the ln_out spec must be
+    # taken now, before the later rowwise-only usage for the all-gather.
+    if args.fp8:
+        if args.input_quantizer is None:
+            raise ValueError("Missing quantizer for input tensor")
+        args.input_quantizer.set_usage(
+            rowwise=True,
+            columnwise=backward_needs_input and args.backward_override is None,
+        )
+        if with_input_all_gather and args.input_quantizer.supports_only_rowwise_all_gather():
+            args.input_quantizer.set_usage(columnwise=False)
+    custom = is_custom(args.input_quantizer)
+    hybrid = isinstance(args.input_quantizer, HybridQuantizer)
+    identity = isinstance(args.input_quantizer, IdentityQuantizer)
+    with_quantized_norm = (
+        args.fp8
+        and not args.debug
+        and not args.return_layernorm_output
+        and not args.return_layernorm_output_gathered
+        and args.backward_override is None
+        and not custom
+        and not hybrid
+        and not identity
+    )
+    # A custom quantizer's ln_out stays in high precision on the plain
+    # all-gather path (only the gathered copy is quantized).
+    ln_out_quantized = fp8_or_debug and not (
+        with_input_all_gather and not args.return_layernorm_output_gathered and custom
+    )
+    ln_out_spec, mu, rsigma = fake_norm(
+        args.inp,
+        args.input_quantizer if with_quantized_norm else None,
+        normalization=args.normalization,
+        dtype=args.activation_dtype,
+    )
+    if ln_out_quantized and not with_quantized_norm:
+        ln_out_spec = TensorSpec(
+            shape=ln_out_spec.shape,
+            dtype=args.activation_dtype,
+            quantizer=args.input_quantizer,
+            device=device,
+        )
+    if with_input_all_gather and fp8_or_debug:
+        args.input_quantizer.set_usage(rowwise=True, columnwise=False)
+    # ``ln_out_return`` is the high-precision norm output (or its all-gathered copy).
+    ln_out_return_is_total = with_input_all_gather and args.return_layernorm_output_gathered
+    # Whether the quantized ln_out is a different object from the returned one.
+    ln_out_rebound = ln_out_quantized and not with_quantized_norm
+
+    # ------------------------------------------------------
+    # Weight pipeline -- mirror ``quantize_weight`` / ``cast_if_needed``.
+    # ------------------------------------------------------
+    new_weight_workspace = None
+    is_weight_param_quantized = False
+    if fp8_or_debug:
+        is_weight_param_quantized = weight.is_quantized
+        if is_weight_param_quantized and not args.debug:
+            weight_quantizer = weight.quantizer
+        elif weight_quantizer is not None:
+            weight_quantizer.set_usage(
+                rowwise=True,
+                columnwise=args.is_grad_enabled
+                and not args.is_fsdp2
+                and args.backward_override is None,
+            )
+        weightmat, new_weight_workspace, wt_alias = fake_quantized_weight(
+            weight,
+            weight_quantizer,
+            args.weight_workspace,
+            activation_dtype=args.activation_dtype,
+            cache_weight=args.cache_weight,
+        )
+    else:
+        weightmat = TensorSpec(
+            shape=tuple(weight.shape), dtype=args.activation_dtype, device=weight.device
+        )
+        wt_alias = "weight" if weight.dtype == args.activation_dtype else None
+
+    # Bias cast: cuBLAS has no FP8 GEMM with FP32 bias.
+    bias_dtype = args.activation_dtype
+    if fp8_or_debug and args.activation_dtype == torch.float32:
+        bias_dtype = torch.bfloat16
+    bias_aliases = bias is not None and bias.dtype == bias_dtype
+
+    if args.output_quantizer is not None:
+        args.output_quantizer.set_usage(rowwise=True, columnwise=False)
+
+    # ------------------------------------------------------
+    # Outputs: y = norm(x) @ w^T and the optional norm output.
+    # ------------------------------------------------------
+    requires_grad = args.is_grad_enabled and args.any_requires_grad()
+    out = TensorSpec(
+        shape=(
+            (out_features,)
+            if len(args.inp.shape) == 1
+            else (
+                get_output_first_dim_size(inp_leading, args),
+                *tuple(args.inp.shape[1:-1]),
+                out_features,
+            )
+        ),
+        dtype=args.activation_dtype,
+        quantizer=args.output_quantizer,
+        requires_grad=requires_grad,
+        device=device,
+    )
+    ln_out_for_return = None
+    if args.return_layernorm_output:
+        ln_leading = inp_leading
+        if args.return_layernorm_output_gathered and with_input_all_gather:
+            ln_leading = inp_leading * args.tp_size
+        ln_out_for_return = TensorSpec(
+            shape=(
+                (ln_leading, *tuple(args.inp.shape[1:]))
+                if len(args.inp.shape) > 1
+                else (in_features,)
+            ),
+            dtype=args.activation_dtype,
+            requires_grad=requires_grad,
+            device=device,
+        )
+
+    # ------------------------------------------------------
+    # Backward state -- saved-tensor layout
+    # (inputmat, wt_save, saved_weight, bias, ln_weight, ln_out, mu, rsigma).
+    # ------------------------------------------------------
+    tensors_to_save_from_forward = None
+    ctx_attrs = None
+    if args.is_grad_enabled:
+        ln_out_needs_gather = args.weight_requires_grad and with_input_all_gather
+
+        # Slot 5 -- ``ln_out_to_save``.
+        ln_out_alias = None
+        ln_out_to_save = None
+        if args.backward_override == "high_precision":
+            # ``ln_out_hp`` is taken before ln_out may be dropped, so it is always saved.
+            ln_out_to_save = TensorSpec(
+                shape=tuple(args.inp.shape), dtype=args.activation_dtype, device=device
+            )
+            if args.return_layernorm_output and not ln_out_return_is_total:
+                ln_out_alias = "ln_out"
+        elif args.weight_requires_grad or args.return_layernorm_output:
+            ln_out_to_save = ln_out_spec
+            if (
+                backward_needs_input
+                and args.backward_override is None
+                and ln_out_quantized
+                and (
+                    isinstance(args.input_quantizer, (MXFP8Quantizer, Float8BlockQuantizer))
+                    or not ln_out_needs_gather
+                )
+            ):
+                ln_out_to_save.update_usage(rowwise_usage=False)
+            if args.return_layernorm_output and not ln_out_return_is_total and not ln_out_rebound:
+                ln_out_alias = "ln_out"
+
+        # Slot 1 -- ``wt_save``, with the impl's alias dedup.
+        wt_save = weightmat
+        if args.is_fsdp2 and wt_alias != "weight":
+            wt_save, wt_alias = None, None
+        if wt_alias is not None:
+            wt_save = None
+
+        saved_tensor_aliases = (
+            "inp" if inputmat_aliases_inp else None,
+            wt_alias,
+            "weight",
+            "bias" if bias_aliases else None,
+            "ln_weight" if ln_weight_aliases else None,
+            ln_out_alias,
+            None,
+            None,
+        )
+        tensors_to_save_from_forward = (
+            (
+                None
+                if inputmat_aliases_inp
+                else TensorSpec(
+                    shape=tuple(args.inp.shape), dtype=args.activation_dtype, device=device
+                )
+            ),
+            wt_save,
+            None,
+            (
+                None
+                if (bias is None or bias_aliases)
+                else TensorSpec(shape=tuple(bias.shape), dtype=bias_dtype, device=device)
+            ),
+            (
+                None
+                if ln_weight_aliases
+                else TensorSpec(
+                    shape=tuple(args.ln_weight.shape), dtype=args.activation_dtype, device=device
+                )
+            ),
+            None if ln_out_alias is not None else ln_out_to_save,
+            mu,
+            rsigma,
+        )
+        ctx_attrs = {
+            "fsdp_shapes": [],
+            "saved_tensor_aliases": saved_tensor_aliases,
+            "is_weight_param_quantized": is_weight_param_quantized,
+            "ln_out_needs_gather": ln_out_needs_gather,
+        }
+
+    return out, ln_out_for_return, new_weight_workspace, tensors_to_save_from_forward, ctx_attrs
+
+
+def _layernorm_linear_backward_fake(
+    args: LayerNormLinearBwdArgs,
+) -> Tuple[Optional[TensorSpec], ...]:
+    """Allocation-free fake of :func:`_layernorm_linear_backward_impl` on
+    ``TensorSpec``. Returns ``(dgrad, dgamma, dbeta, wgrad, grad_bias)`` specs;
+    TP/SP gather/scatter happens inside the eager op, so the specs carry
+    rank-local shapes."""
+    if args.fsdp_group is not None:
+        raise NotImplementedError(
+            "Fake LayerNormLinear backward does not support manual TE FSDP "
+            "(fsdp_group is not None); use FSDP2 or MCore FSDP."
+        )
+
+    weight = concat_to_spec(args.weight_list) if args.weight_list else args.saved_weight
+    out_dtype = args.activation_dtype
+    out_features, in_features = weight.shape
+    device = args.grad_output.device
+
+    # Mirrors the impl; affects dgrad's buffer layout.
+    if args.grad_input_quantizer is not None:
+        args.grad_input_quantizer.set_usage(rowwise=True, columnwise=False)
+
+    dgrad = None
+    if args.requires_dgrad:
+        dgrad = TensorSpec(
+            shape=args.inputmat.shape,
+            dtype=out_dtype,
+            device=device,
+        )
+
+    # The norm backward always runs; its grads take the saved (cast) ln_weight dtype.
+    dgamma = TensorSpec(shape=(in_features,), dtype=args.ln_weight.dtype, device=device)
+    dbeta = None
+    if args.normalization == "LayerNorm":
+        dbeta = TensorSpec(shape=(in_features,), dtype=args.ln_weight.dtype, device=device)
+
+    wgrad = None
+    # Under fuse_wgrad_accumulation the grad goes into main_grad in place.
+    if args.requires_wgrad and not args.fuse_wgrad_accumulation:
+        wgrad = TensorSpec(
+            shape=(out_features, in_features),
+            dtype=out_dtype,
+            quantizer=args.grad_weight_quantizer,
+            device=weight.device,
+        )
+
+    grad_bias = None
+    # FP8 backward computes bgrad in grad_output_preprocess whenever bias is
+    # used; in high precision it is fused into the wgrad GEMM, so it only
+    # exists when wgrad runs.
+    fp8_bwd = args.fp8 and args.backward_override is None
+    if args.use_bias and (args.requires_wgrad or fp8_bwd):
+        grad_bias = TensorSpec(shape=(out_features,), dtype=out_dtype, device=device)
+
+    return dgrad, dgamma, dbeta, wgrad, grad_bias
+
+
+# Custom op used under ``torch.compile``.
+_layernorm_linear_op = register_custom_op_with_autograd(
+    op_name="layernorm_linear",
+    input_tensors_for_grad=[
+        "inp",
+        "ln_weight",
+        "ln_bias",
+        "weight",
+        "bias",
+        "weight_list",
+        "bias_list",
+    ],
+    fwd_arg_type=LayerNormLinearFwdArgs,
+    fwd_impl=_layernorm_linear_forward_impl,
+    fwd_fake_impl=_layernorm_linear_forward_fake,
+    setup_context=_layernorm_linear_setup_ctx,
+    bwd_arg_type=LayerNormLinearBwdArgs,
+    bwd_impl=_layernorm_linear_backward_impl,
+    bwd_fake_impl=_layernorm_linear_backward_fake,
+)
 
 
 class _LayerNormLinear(torch.autograd.Function):
@@ -1513,7 +1884,7 @@ class _LayerNormLinear(torch.autograd.Function):
             new_weight_workspace,
             tensors_to_save_from_forward,
             ctx_attrs,
-        ) = _layernorm_linear_forward_impl(fwd_args)
+        ) = _layernorm_linear_forward_impl(fwd_args, save_materialized_parameters=True)
         if ctx is not None:
             bwd_args = LayerNormLinearBwdArgs()
             tensors_to_save_from_setup = _layernorm_linear_setup_ctx(
@@ -1543,8 +1914,7 @@ class _LayerNormLinear(torch.autograd.Function):
     ) -> Tuple[Union[torch.Tensor, None], ...]:
         """Backward pass: compute gradients and reduce FP8 scaling factors."""
         bwd_args: LayerNormLinearBwdArgs = ctx.backward_objects
-        bwd_args.grad_output = grad_output
-        bwd_args.grad_ln_out = grad_ln_out
+        bwd_args.setup_grad_outputs((grad_output, grad_ln_out, _grad_weight_workspace))
         bwd_args.setup_saved_tensors(ctx)
         nvtx_label = "transformer_engine._LayerNormLinear.backward"
         if bwd_args.ub_name is not None:
@@ -1577,6 +1947,33 @@ class _LayerNormLinear(torch.autograd.Function):
                 *part_grads,
             )
         return dgrad, dgamma, dbeta, wgrad, grad_bias, None
+
+
+@no_torch_dynamo()
+def _layernorm_linear_eager(
+    inp: torch.Tensor,
+    ln_weight: torch.Tensor,
+    ln_bias: Optional[torch.Tensor],
+    weight: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor],
+    fwd_args: LayerNormLinearFwdArgs,
+    is_grad_enabled: bool,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Run ``_LayerNormLinear`` eagerly, bypassing Dynamo."""
+    if is_grad_enabled:
+        if fwd_args.weight_list or fwd_args.bias_list:
+            return _LayerNormLinear.apply(
+                inp,
+                ln_weight,
+                ln_bias,
+                weight,
+                bias,
+                fwd_args,
+                *(fwd_args.weight_list or ()),
+                *(fwd_args.bias_list or ()),
+            )
+        return _LayerNormLinear.apply(inp, ln_weight, ln_bias, weight, bias, fwd_args)
+    return _LayerNormLinear.forward(None, inp, ln_weight, ln_bias, weight, bias, fwd_args)
 
 
 class LayerNormLinear(TransformerEngineBaseModule):
@@ -1616,7 +2013,9 @@ class LayerNormLinear(TransformerEngineBaseModule):
                       (preferably an OrderedDict) is provided, the keys are used as names and
                       values as split sizes along dim 0. The resulting parameters will have
                       names that end in ``_weight`` or ``_bias``, so trailing underscores are
-                      stripped from any provided names.
+                      stripped from any provided names. Under ``torch.compile``, adjacent
+                      parts sharing storage are consumed without a concatenation copy.
+                      Disjoint parts and returned split biases still require concatenation.
     zero_centered_gamma : bool, default = 'False'
                          if set to ``'True'``, gamma parameter in LayerNorm is initialized to 0 and
                          the LayerNorm formula changes to
@@ -1674,8 +2073,7 @@ class LayerNormLinear(TransformerEngineBaseModule):
     symmetric_ar_type : {None, 'multimem_all_reduce', 'two_shot', 'one_shot'}, default = None
                    Type of symmetric memory all-reduce to use during the forward pass.
                    This can help in latency bound communication situations.
-                   Requires PyTorch version 2.7.0 or higher. When set to ``None``, standard all-reduce
-                   is used.
+                   When set to ``None``, standard all-reduce is used.
     """
 
     def __init__(
@@ -1798,6 +2196,7 @@ class LayerNormLinear(TransformerEngineBaseModule):
         ):
             assert is_ub_initialized(), "initialize_ub() must be called before layer construction."
             assert ub_name is not None, "Userbuffer name [string] is not set."
+            check_ub_name_initialized(ub_name)
         self.ub_name = ub_name
 
         if using_cublasmp_backend():
@@ -1812,13 +2211,6 @@ class LayerNormLinear(TransformerEngineBaseModule):
             self.ub_overlap_rs_dgrad = self.ub_overlap_rs_dgrad or self.ub_bulk_dgrad
             self.ub_bulk_dgrad = False
             self.ub_bulk_wgrad = False
-
-        if self.symmetric_ar_type is not None:
-            assert torch_version() >= (
-                2,
-                7,
-                0,
-            ), "Torch version must be at least 2.7 to use symmetric memory"
 
         self.eps = eps
         layer_norm_weight = torch.nn.Parameter(
@@ -2046,7 +2438,6 @@ class LayerNormLinear(TransformerEngineBaseModule):
                     elif self.parallel_mode == "column":
                         set_tensor_model_parallel_attributes(getattr(self, bias), True, 0, 1)
 
-    @no_torch_dynamo()
     def forward(
         self,
         inp: torch.Tensor,
@@ -2074,6 +2465,12 @@ class LayerNormLinear(TransformerEngineBaseModule):
                              * it also allows skipping gradient accumulation during the
                                first microbatch (since it is the first gradient being
                                produced)
+
+                             With ``torch.compile`` and ``mode="reduce-overhead"``, call
+                             ``torch.compiler.cudagraph_mark_step_begin()`` once before
+                             each minibatch to keep the cached FP8 weights valid across
+                             microbatches. Under ``torch.compile``,
+                             ``fuse_wgrad_accumulation=True`` falls back to eager execution.
         """
         is_grad_enabled = torch.is_grad_enabled()
 
@@ -2103,8 +2500,11 @@ class LayerNormLinear(TransformerEngineBaseModule):
         )
 
         try:
-            # Get concatenated weight and bias tensors
             weight, bias, weight_list, bias_list = self._get_weight_and_bias()
+            weight_shape = concat_shape(weight_list) if weight_list else None
+            weight_requires_grad = (
+                any(t.requires_grad for t in weight_list) if weight_list else weight.requires_grad
+            )
 
             quantizers = (
                 self._get_quantizers(fp8_output, fp8_grad, is_grad_enabled)
@@ -2128,19 +2528,47 @@ class LayerNormLinear(TransformerEngineBaseModule):
                 weight_quantizer.optimize_for_gemm = self._enable_weight_preswizzle(
                     weight_quantizer,
                     weight,
-                    weight_shape=concat_shape(weight_list) if weight_list else None,
+                    weight_shape=weight_shape,
                 )
 
-            cache_name = None if (is_first_microbatch is None or self.is_fsdp2) else "weight"
-            weight_workspace = (
-                self._fp8_workspaces.get(cache_name) if cache_name is not None else None
-            )
+            use_compiled_op = torch.compiler.is_compiling() and _layernorm_linear_op is not None
+            if _layernorm_linear_op is None and torch.compiler.is_compiling():
+                warn_if_compile_disabled()
+            if use_compiled_op:
+                fallback_reason = self._compile_eager_fallback_reason(
+                    inp,
+                    skip_fp8_weight_update,
+                    fp8_output,
+                    fp8_grad,
+                    is_grad_enabled,
+                    debug,
+                    quantizers,
+                )
+                if fallback_reason is not None:
+                    warn_compile_eager_fallback(fallback_reason)
+                    torch._dynamo.graph_break(
+                        msg=f"te.LayerNormLinear falling back to eager: {fallback_reason}"
+                    )
+                    use_compiled_op = False
+            if use_compiled_op:
+                # Process groups cross the op boundary separately from quantizers.
+                for quantizer in (input_quantizer, grad_output_quantizer):
+                    if getattr(quantizer, "amax_reduction_group", None) is not None:
+                        set_quantizer_amax_reduction_group(quantizer, None)
 
+            cache_name = None if (is_first_microbatch is None or self.is_fsdp2) else "weight"
+            weight_workspace = None
+            if cache_name is not None and not (use_compiled_op and is_first_microbatch):
+                weight_workspace = self._fp8_workspaces.get(cache_name)
+
+            fprop_use_split_accumulator = _2X_ACC_FPROP
             dgrad_use_split_accumulator = _2X_ACC_DGRAD
             wgrad_use_split_accumulator = _2X_ACC_WGRAD
             if self.fp8:
                 _recipe = FP8GlobalStateManager.get_fp8_recipe()
                 backward_override = _recipe.backward_override
+                if hasattr(_recipe, "fp8_gemm_fprop"):
+                    fprop_use_split_accumulator = _recipe.fp8_gemm_fprop.use_split_accumulator
                 if hasattr(_recipe, "fp8_gemm_dgrad"):
                     dgrad_use_split_accumulator = _recipe.fp8_gemm_dgrad.use_split_accumulator
                 if hasattr(_recipe, "fp8_gemm_wgrad"):
@@ -2164,6 +2592,8 @@ class LayerNormLinear(TransformerEngineBaseModule):
                 ub_bulk_dgrad = self.ub_bulk_dgrad
 
             linear_bias = bias if (self.apply_bias and not self.gemm_bias_unfused_add) else None
+            wgrad_store = None if use_compiled_op else self.wgrad_store
+
             fwd_args = LayerNormLinearFwdArgs(
                 # tensors
                 inp=inp,
@@ -2182,11 +2612,7 @@ class LayerNormLinear(TransformerEngineBaseModule):
                     if self.layer_norm_bias is not None
                     else False
                 ),
-                weight_requires_grad=(
-                    any(t.requires_grad for t in weight_list)
-                    if weight_list
-                    else weight.requires_grad
-                ),
+                weight_requires_grad=weight_requires_grad,
                 bias_requires_grad=(
                     any(t.requires_grad for t in bias_list)
                     if bias_list
@@ -2214,6 +2640,7 @@ class LayerNormLinear(TransformerEngineBaseModule):
                 fp8=self.fp8,
                 fp8_calibration=self.fp8_calibration,
                 backward_override=backward_override,
+                fprop_use_split_accumulator=fprop_use_split_accumulator,
                 dgrad_use_split_accumulator=dgrad_use_split_accumulator,
                 wgrad_use_split_accumulator=wgrad_use_split_accumulator,
                 debug=debug,
@@ -2241,41 +2668,26 @@ class LayerNormLinear(TransformerEngineBaseModule):
                 is_fsdp2=self.is_fsdp2,
                 # weight-grad scheduling
                 fuse_wgrad_accumulation=self.fuse_wgrad_accumulation,
-                wgrad_store=self.wgrad_store,
+                wgrad_store=wgrad_store,
                 # misc
                 cpu_offloading=is_cpu_offload_enabled(),
                 is_grad_enabled=is_grad_enabled,
             )
 
-            if is_grad_enabled and (weight_list or bias_list):
-                out, ln_out, new_weight_workspace = _LayerNormLinear.apply(
-                    inp,
-                    self.layer_norm_weight,
-                    self.layer_norm_bias,
-                    weight,
-                    linear_bias,
-                    fwd_args,
-                    *(weight_list or ()),
-                    *(bias_list or ()),
+            if use_compiled_op:
+                check_gemm_dims(
+                    inp.shape, weight_shape if weight_shape is not None else weight.shape
                 )
-            elif is_grad_enabled:
-                out, ln_out, new_weight_workspace = _LayerNormLinear.apply(
-                    inp,
-                    self.layer_norm_weight,
-                    self.layer_norm_bias,
-                    weight,
-                    linear_bias,
-                    fwd_args,
-                )
+                out, ln_out, new_weight_workspace = _layernorm_linear_op(fwd_args)
             else:
-                out, ln_out, new_weight_workspace = _LayerNormLinear.forward(
-                    None,
+                out, ln_out, new_weight_workspace = _layernorm_linear_eager(
                     inp,
                     self.layer_norm_weight,
                     self.layer_norm_bias,
                     weight,
                     linear_bias,
                     fwd_args,
+                    is_grad_enabled,
                 )
 
             if new_weight_workspace is not None and cache_name is not None:
@@ -2341,6 +2753,58 @@ class LayerNormLinear(TransformerEngineBaseModule):
             DebugQuantizer(self.name, name, q, self.tp_group, self.tp_size)
             for name, q in zip(names, original_quantizers)
         )
+
+    def _compile_eager_fallback_reason(
+        self,
+        inp: torch.Tensor,
+        skip_fp8_weight_update: Optional[torch.Tensor],
+        fp8_output: bool,
+        fp8_grad: bool,
+        is_grad_enabled: bool,
+        debug: bool,
+        quantizers: Sequence[Optional[Quantizer]],
+    ) -> Optional[str]:
+        """Return a fallback reason after preparing the forward quantizers."""
+        if debug:
+            return "debug instrumentation (nvidia-dlfw-inspect)"
+        if any(is_distributed_weight(getattr(self, name)) for name in self.weight_names):
+            return "a DistributedWeight (custom weight parallelism, e.g. GTP)"
+        if isinstance(inp, (QuantizedTensor, QuantizedTensorStorage)):
+            return "a quantized input tensor"
+        if self.fsdp_group is not None:
+            return "manual TE FSDP (fsdp_group); use FSDP2 or MCore FSDP"
+        any_requires_grad = (
+            inp.requires_grad
+            or self.layer_norm_weight.requires_grad
+            or (self.layer_norm_bias is not None and self.layer_norm_bias.requires_grad)
+            or any(getattr(self, name).requires_grad for name in self.weight_names)
+            or (
+                self.use_bias and any(getattr(self, name).requires_grad for name in self.bias_names)
+            )
+        )
+        if fp8_output and is_grad_enabled and any_requires_grad:
+            return "differentiable fp8_output=True"
+        if is_cpu_offload_enabled():
+            return "CPU activation offloading"
+        # A queued store can be enabled between forward and backward.
+        if self.wgrad_store is not None and (
+            self.wgrad_store.context is not None or self.wgrad_store.delay_wgrad_compute()
+        ):
+            return "delayed wgrad compute (wgrad_store)"
+        if self.fuse_wgrad_accumulation:
+            return "fuse_wgrad_accumulation (main_grad)"
+        fp8 = FP8GlobalStateManager.is_fp8_enabled()
+        needs_dgrad = is_grad_enabled and inp.requires_grad
+        if (
+            fp8
+            and fp8_grad
+            and needs_dgrad
+            and not (self.ub_overlap_rs_dgrad or self.ub_bulk_wgrad)
+        ):
+            return "a quantized input grad (fp8_grad=True)"
+        if fp8 and skip_fp8_weight_update is not None:
+            return "GPU-controlled FP8 weight cache updates"
+        return compile_unsupported_quantizer_reason(quantizers)
 
     def _get_weight_and_bias(self):
         weight, weight_list = prepare_parameter(self._get_weight_tensors(), defer=True)

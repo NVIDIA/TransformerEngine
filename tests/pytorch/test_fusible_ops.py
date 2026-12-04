@@ -1881,7 +1881,7 @@ class TestBasicOps:
                 pytest.skip("FP8 output is only supported with FP8 GEMMs")
             if quantized_grad_input and not quantized_compute:
                 pytest.skip("FP8 grad input is only supported with FP8 GEMMs")
-        if quantization not in (None, "fp8"):
+        if quantization not in (None, "fp8", "fp8_delayed_scaling"):
             if quantized_output or quantized_grad_input:
                 pytest.skip("Recipe does not support quantized GEMM output")
 
@@ -2392,6 +2392,156 @@ class TestBasicOps:
         torch.testing.assert_close(y_test, y_ref, **tols)
         torch.testing.assert_close(dx_test, x_ref.grad, **tols)
         torch.testing.assert_close(dw_test, w_ref.grad, **tols)
+
+    @pytest.mark.parametrize("in_shape", ((1, 37, 16, 128), (6, 16, 64)))
+    @pytest.mark.parametrize("dtype", _dtypes)
+    def test_silu_gate(
+        self,
+        *,
+        in_shape: Iterable[int],
+        dtype: torch.dtype,
+        device: torch.device = "cuda",
+    ) -> None:
+        """SiLU gate"""
+
+        # Random data
+        x_ref, x_test = make_reference_and_test_tensors(
+            in_shape,
+            test_dtype=dtype,
+            test_device=device,
+        )
+        # Signed gates cover SiLU's negative side, where its derivative changes sign
+        g_ref, g_test = make_reference_and_test_tensors(
+            in_shape,
+            min=-6.0,
+            max=4.0,
+            test_dtype=dtype,
+            test_device=device,
+        )
+        dy_ref, dy_test = make_reference_and_test_tensors(
+            in_shape,
+            test_dtype=dtype,
+            test_device=device,
+            requires_grad=False,
+        )
+
+        # Plain PyTorch implementation
+        y_ref = x_ref * torch.nn.functional.silu(g_ref)
+        y_ref.backward(dy_ref)
+
+        # Implementation with fusible operation
+        op = te_ops.SiLUGate()
+        y_test = op(x_test, g_test)
+        y_test.backward(dy_test)
+
+        # Expected numerical error
+        tols = dtype_tols(dtype)
+
+        # Check results
+        assert_close(y_test, y_ref, **tols)
+        assert_close_grads(x_test, x_ref, **tols)
+        assert_close_grads(g_test, g_ref, **tols)
+
+    @pytest.mark.parametrize("in_shape", ((1, 37, 16, 128), (6, 16, 64)))
+    @pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
+    @pytest.mark.parametrize("zero_centered_gamma", (False, True))
+    @pytest.mark.parametrize("gate_layout", ("contiguous", "strided"))
+    def test_rmsnorm_silu_gate(
+        self,
+        *,
+        in_shape: Iterable[int],
+        dtype: torch.dtype,
+        device: torch.device = "cuda",
+        eps: float = 1e-6,
+        zero_centered_gamma: bool,
+        gate_layout: str,
+    ) -> None:
+        """RMSNorm with SiLU gate"""
+
+        # Skip unsupported BF16
+        if dtype == torch.bfloat16 and not is_bf16_available():
+            pytest.skip("BF16 requires sm_80 or higher")
+
+        # Make input and weight shapes consistent
+        in_shape = list(in_shape)
+        weight_shape = (in_shape[-1],)
+
+        # Random data
+        x_ref, x_test = make_reference_and_test_tensors(
+            in_shape,
+            test_dtype=dtype,
+            test_device=device,
+        )
+        w_ref, w_test = make_reference_and_test_tensors(
+            weight_shape,
+            test_dtype=dtype,
+            test_device=device,
+        )
+        dy_ref, dy_test = make_reference_and_test_tensors(
+            in_shape,
+            test_dtype=dtype,
+            test_device=device,
+            requires_grad=False,
+        )
+
+        # Gate tensor, optionally a non-contiguous view of a larger tensor
+        if gate_layout == "contiguous":
+            g_ref, g_test = make_reference_and_test_tensors(
+                in_shape,
+                min=-6.0,
+                max=4.0,
+                test_dtype=dtype,
+                test_device=device,
+            )
+        else:
+            g_base_ref, g_base_test = make_reference_and_test_tensors(
+                [*in_shape[:-1], 2 * in_shape[-1]],
+                test_dtype=dtype,
+                test_device=device,
+            )
+            g_ref = g_base_ref[..., ::2]
+            g_test = g_base_test[..., ::2]
+            g_ref.retain_grad()
+            g_test.retain_grad()
+            assert not g_test.is_contiguous()
+
+        # Plain PyTorch implementation
+        var_ref = x_ref.square().mean(dim=-1, keepdim=True)
+        gamma_ref = 1 + w_ref if zero_centered_gamma else w_ref
+        n_ref = x_ref * torch.rsqrt(eps + var_ref) * gamma_ref
+        # RMSNorm returns the normalized output and SiLUGate passes its
+        # gradient back in the input dtype. Round both in the reference:
+        # with signed gates, positive and negative contributions can nearly
+        # cancel, so comparing against an unrounded BF16 reference fails
+        # near zero even for a correct implementation.
+        n_ref = n_ref + (n_ref.to(dtype).to(n_ref.dtype) - n_ref).detach()
+        n_ref.register_hook(lambda grad: grad.to(dtype).to(grad.dtype))
+        y_ref = n_ref * torch.nn.functional.silu(g_ref)
+        y_ref.backward(dy_ref)
+
+        # Implementation with fusible operation
+        op = te_ops.RMSNorm(
+            weight_shape,
+            eps=eps,
+            device=device,
+            dtype=dtype,
+            zero_centered_gamma=zero_centered_gamma,
+        )
+        with torch.no_grad():
+            op.weight.copy_(w_test)
+            del w_test
+        forward = te_ops.Sequential(op, te_ops.SiLUGate())
+        y_test = forward(x_test, g_test)
+        y_test.backward(dy_test)
+
+        # Expected numerical error
+        tols = dtype_tols(dtype)
+
+        # Check results
+        assert_close(y_test, y_ref, **tols)
+        assert_close_grads(x_test, x_ref, **tols)
+        assert_close_grads(op.weight, w_ref, **tols)
+        assert_close_grads(g_test, g_ref, **tols)
 
     @pytest.mark.parametrize("in_shape", ((32,), (6, 16, 64), (32, 64)))
     @pytest.mark.parametrize("dtype", _dtypes)
@@ -4261,7 +4411,7 @@ class TestFusedOps:
         torch.testing.assert_close(dx_test, x_ref.grad, **tols)
         torch.testing.assert_close(db_test, b_ref.grad, **tols)
 
-    @pytest.mark.parametrize("weight_shape", ((19,), (64,)))
+    @pytest.mark.parametrize("weight_shape", ((19,), (64,), (4, 16)))
     @pytest.mark.parametrize("in_shape", ((-1,), (6, 16, -1)))
     @pytest.mark.parametrize("dtype", _dtypes)
     @pytest.mark.parametrize("zero_centered_gamma", (False, True))
@@ -4567,6 +4717,7 @@ class TestCheckpointing:
 
     @pytest.mark.parametrize("quantization", _quantization_list)
     @pytest.mark.parametrize("quantized_weight", (False, True))
+    @pytest.mark.parametrize("bias", (False, True))
     def test_linear(
         self,
         *,
@@ -4578,6 +4729,7 @@ class TestCheckpointing:
         device: torch.device = "cuda",
         quantization: Optional[str],
         quantized_weight: bool,
+        bias: bool,
     ) -> None:
         """Check checkpointing with linear op"""
 
@@ -4595,7 +4747,7 @@ class TestCheckpointing:
         recipe = make_recipe(quantization)
         with te.quantized_model_init(enabled=quantized_weight, recipe=recipe):
             model_save = te_ops.Sequential(
-                te_ops.Linear(in_features, out_features, device=device, dtype=dtype)
+                te_ops.Linear(in_features, out_features, bias=bias, device=device, dtype=dtype)
             )
         optim_save = torch.optim.SGD(model_save.parameters(), lr=0.25)
 
@@ -4642,7 +4794,7 @@ class TestCheckpointing:
         # Load checkpoint
         with te.quantized_model_init(enabled=quantized_weight, recipe=recipe):
             model_load = te_ops.Sequential(
-                te_ops.Linear(in_features, out_features, device=device, dtype=dtype)
+                te_ops.Linear(in_features, out_features, bias=bias, device=device, dtype=dtype)
             )
         optim_load = torch.optim.SGD(model_load.parameters(), lr=0.25)
         state_dict = torch.load(io.BytesIO(checkpoint_bytes), weights_only=False)
