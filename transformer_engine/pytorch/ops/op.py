@@ -449,13 +449,9 @@ class BasicOperation(FusibleOperation, metaclass=abc.ABCMeta):
         return None
 
     def get_input_quantizer(self) -> Optional[Quantizer]:
-        if self.num_quantizers("forward") > 0:
-            return self.get_quantizer("forward", 0)
         return None
 
     def get_grad_output_quantizer(self) -> Optional[Quantizer]:
-        if self.num_quantizers("backward") > 0:
-            return self.get_quantizer("backward", 0)
         return None
 
     def reset_recipe_state(
