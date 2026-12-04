@@ -9,6 +9,7 @@ from .backward_activation_bias import BackwardActivationBias
 from .backward_add_rmsnorm import BackwardAddRMSNorm
 from .backward_linear_add import BackwardLinearAdd
 from .backward_linear_scale import BackwardLinearScale
+from .forward_grouped_linear_scaled_glu import ForwardGroupedLinearScaledGLU
 from .forward_linear_bias_activation import ForwardLinearBiasActivation
 from .forward_linear_bias_add import ForwardLinearBiasAdd
 from .forward_linear_scale_add import ForwardLinearScaleAdd
@@ -21,6 +22,7 @@ register_forward_fusion(UserbuffersForwardLinear.fuse_forward_ops)
 register_forward_fusion(ForwardLinearBiasAdd.fuse_forward_ops)
 register_forward_fusion(ForwardLinearBiasActivation.fuse_forward_ops)
 register_forward_fusion(ForwardLinearScaleAdd.fuse_forward_ops)
+register_forward_fusion(ForwardGroupedLinearScaledGLU.fuse_forward_ops)
 
 # Register backward fusions
 register_backward_fusion(UserbuffersBackwardLinear.fuse_backward_ops)

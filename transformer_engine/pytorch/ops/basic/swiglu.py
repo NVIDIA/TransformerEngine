@@ -407,6 +407,39 @@ class _ScaledGLU(BasicOperation):
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         raise NotImplementedError
 
+    def supports_group_splits(self) -> bool:
+        """Whether ``fuser_forward`` can take the row groups of its input.
+
+        With them, the rows past the last group (e.g. the unused capacity of an
+        expert-parallel receive buffer) are neither computed in the forward nor in the
+        backward, and their output and gradient values are undefined.
+
+        """
+        return False
+
+    def _group_scaled_glu_forward(
+        self,
+        input_: torch.Tensor,
+        scales: torch.Tensor,
+        num_groups: int,
+        split_sizes: torch.Tensor,
+        output_offsets: torch.Tensor,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
+    def _group_scaled_glu_backward(
+        self,
+        grad_output: torch.Tensor,
+        input_: torch.Tensor,
+        scales: torch.Tensor,
+        num_groups: int,
+        split_sizes: torch.Tensor,
+        grad_input_offsets: torch.Tensor,
+        *,
+        compute_scale_grad: bool,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        raise NotImplementedError
+
     def op_forward(self, *args, **kwargs) -> None:
         raise RuntimeError(
             f"{self.__class__.__name__} operation has "
@@ -432,7 +465,15 @@ class _ScaledGLU(BasicOperation):
         prev_op_grad_output_quantizer: Optional[Quantizer],
         next_op_input_quantizer: Optional[Quantizer],
         basic_op_kwargs: list[dict[str, Any]],
+        group_splits: Optional[tuple[int, torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, Sequence[Sequence[torch.Tensor]]]:
+        """Forward pass
+
+        ``group_splits`` is ``(num_groups, split_sizes)``, the row groups of a 2D input
+        (see ``supports_group_splits``). ``split_sizes`` is an integer tensor; on the
+        input's device, the groups are read without a host sync.
+
+        """
         if self.activation_recompute_in_mlp:
             raise RuntimeError(
                 f"{self.__class__.__name__}(activation_recompute_in_mlp=True) requires the "
@@ -447,7 +488,25 @@ class _ScaledGLU(BasicOperation):
         # Prepare the activation input in the compute dtype.
         input_ = maybe_dequantize(input_, dtype)
         scales = maybe_dequantize(extra_input, extra_input_dtype)
-        out = self._scaled_glu_forward(input_, scales)
+        num_groups, split_sizes, grad_input_offsets = None, None, None
+        if group_splits is not None and input_.dim() == 2 and input_.is_contiguous():
+            num_groups, split_sizes = group_splits
+            hidden = input_.size(-1) // 2
+            split_sizes, (output_offsets, grad_input_offsets) = tex.splits_to_offsets_multi(
+                split_sizes,
+                input_.device,
+                strides=[hidden, 2 * hidden],
+                include_leading_zero=[True, True],
+                dtypes=[torch.int64, torch.int64],
+                bulk_allocate=True,
+                split_alignment=1,
+            )
+            scales = scales.reshape(-1).contiguous()
+            out = self._group_scaled_glu_forward(
+                input_, scales, num_groups, split_sizes, output_offsets
+            )
+        else:
+            out = self._scaled_glu_forward(input_, scales)
 
         # Save state for backward pass
         ctx = basic_op_ctxs[0]
@@ -457,10 +516,14 @@ class _ScaledGLU(BasicOperation):
             ctx.input_requires_grad = True
             ctx.extra_input_dtype = extra_input_dtype
             ctx.extra_input_requires_grad = extra_input.requires_grad
+            ctx.extra_input_shape = extra_input.shape
             ctx.dtype = dtype
+            ctx.num_groups = num_groups
             ctx.save_for_backward(
                 input_,
                 scales if ctx.input_requires_grad or ctx.extra_input_requires_grad else None,
+                split_sizes,
+                grad_input_offsets,
             )
 
         return out, [()]
@@ -483,18 +546,31 @@ class _ScaledGLU(BasicOperation):
             )
 
         ctx = basic_op_ctxs[0]
-        input_, scales = ctx.saved_tensors
+        input_, scales, split_sizes, grad_input_offsets = ctx.saved_tensors
         input_ = maybe_dequantize(input_, ctx.dtype)
         if scales is not None:
             scales = maybe_dequantize(scales, ctx.extra_input_dtype)
         grad_output = maybe_dequantize(grad_output, ctx.dtype)
 
-        grad_input, grad_extra_input = self._scaled_glu_backward(
-            grad_output,
-            input_,
-            scales,
-            compute_scale_grad=ctx.extra_input_requires_grad,
-        )
+        if split_sizes is not None:
+            grad_input, grad_extra_input = self._group_scaled_glu_backward(
+                grad_output.contiguous(),
+                input_,
+                scales,
+                ctx.num_groups,
+                split_sizes,
+                grad_input_offsets,
+                compute_scale_grad=ctx.extra_input_requires_grad,
+            )
+            if grad_extra_input is not None:
+                grad_extra_input = grad_extra_input.view(ctx.extra_input_shape)
+        else:
+            grad_input, grad_extra_input = self._scaled_glu_backward(
+                grad_output,
+                input_,
+                scales,
+                compute_scale_grad=ctx.extra_input_requires_grad,
+            )
         if not ctx.input_requires_grad:
             grad_input = None
 
@@ -519,6 +595,11 @@ class ScaledSwiGLU(_ScaledGLU):
     activation_recompute_in_mlp : bool, default = ``False``
         Must be ``False``. Fused grouped-MLP activation recomputation is not
         implemented for SwiGLU.
+
+    Directly after a ``GroupedLinear``, without GLU interleaving, the operation
+    computes only the rows of the GroupedLinear's groups. Rows past the last group
+    (which the GroupedLinear does not write either) have undefined outputs and
+    gradients, including the gradient of the extra input.
 
     """
 
@@ -549,6 +630,47 @@ class ScaledSwiGLU(_ScaledGLU):
             None,
             int(self.glu_interleave_size or 0),
             compute_scale_grad,
+        )
+
+    def supports_group_splits(self) -> bool:
+        return not self.glu_interleave_size
+
+    def _group_scaled_glu_forward(
+        self,
+        input_: torch.Tensor,
+        scales: torch.Tensor,
+        num_groups: int,
+        split_sizes: torch.Tensor,
+        output_offsets: torch.Tensor,
+    ) -> torch.Tensor:
+        return tex.group_scaled_swiglu(
+            input_,
+            scales,
+            None,
+            num_groups,
+            first_dims=split_sizes,
+            tensor_offsets=output_offsets,
+        )
+
+    def _group_scaled_glu_backward(
+        self,
+        grad_output: torch.Tensor,
+        input_: torch.Tensor,
+        scales: torch.Tensor,
+        num_groups: int,
+        split_sizes: torch.Tensor,
+        grad_input_offsets: torch.Tensor,
+        *,
+        compute_scale_grad: bool,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        return tex.group_scaled_dswiglu(
+            grad_output,
+            input_,
+            scales,
+            num_groups,
+            first_dims=split_sizes,
+            tensor_offsets=grad_input_offsets,
+            compute_prob_grad=compute_scale_grad,
         )
 
 
