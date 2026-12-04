@@ -13,6 +13,8 @@ from mxfp4_utils import (
     BLOCK_SIZE,
     dequantize_mxfp4_columnwise,
     dequantize_mxfp4_rowwise,
+    e2m1_codes_to_float,
+    pack_e2m1,
     quantize_mxfp4_columnwise,
     quantize_mxfp4_rowwise,
     unpack_e2m1,
@@ -89,6 +91,43 @@ def test_mxfp4_quantize_rowwise_only_and_internal(shape):
     ref_codes, ref_scales = quantize_mxfp4_rowwise(x2d)
     ref = dequantize_mxfp4_rowwise(ref_codes, ref_scales).view(shape)
     torch.testing.assert_close(qx.dequantize(dtype=torch.float32), ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float16])
+@pytest.mark.parametrize("layout", ["rowwise", "columnwise", "unaligned_rowwise"])
+def test_mxfp4_dequantize_packed_extreme_scales(dtype, layout):
+    shape = (2, 48, 160)
+    rows, cols = shape[0] * shape[1], shape[2]
+    codes = torch.arange(cols, dtype=torch.uint8).expand(rows, cols) % 16
+    scale_bytes = torch.tensor([0, 1, 99, 123, 127, 143, 253, 254, 255], dtype=torch.uint8)
+    rowwise = layout != "columnwise"
+    scale_shape = (rows, cols // BLOCK_SIZE) if rowwise else (rows // BLOCK_SIZE, cols)
+    scale_ids = torch.arange(scale_shape[0] * scale_shape[1]).reshape(scale_shape)
+    scales = scale_bytes[scale_ids % len(scale_bytes)]
+    # Decode on the host in FP64 to cover subnormals and output overflow independently.
+    factors = torch.ldexp(torch.ones_like(scales, dtype=torch.float64), scales.int() - 127)
+    factors.masked_fill_(scales == 255, float("nan"))
+    factors = factors.repeat_interleave(BLOCK_SIZE, dim=1 if rowwise else 0)
+    expected = (e2m1_codes_to_float(codes) * factors).to(dtype).reshape(shape)
+
+    qx = MXFP4Quantizer(rowwise=rowwise, columnwise=not rowwise)(
+        torch.zeros(shape, device="cuda", dtype=dtype)
+    )
+    packed = pack_e2m1(codes).reshape(*shape[:-1], cols // 2).cuda()
+    if rowwise:
+        if layout == "unaligned_rowwise":
+            unaligned = torch.empty(packed.numel() + 1, dtype=torch.uint8, device="cuda")[1:]
+            qx._rowwise_data = unaligned.view_as(packed)
+        qx._rowwise_data.copy_(packed)
+        qx._rowwise_scale_inv[:rows, : cols // BLOCK_SIZE].copy_(scales)
+    else:
+        qx._columnwise_data.copy_(packed)
+        qx._columnwise_scale_inv[: rows // BLOCK_SIZE, :cols].copy_(scales)
+
+    actual = qx.dequantize(dtype=dtype).cpu()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    zeros = expected == 0
+    torch.testing.assert_close(torch.signbit(actual[zeros]), torch.signbit(expected[zeros]))
 
 
 def test_mxfp4_quantize_in_place_update():

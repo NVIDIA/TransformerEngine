@@ -535,8 +535,37 @@ static_assert(sizeof(fp8e5m2x2) == 2);
 using fp4e2m1 = __nv_fp4_e2m1;
 using fp4e2m1x2 = __nv_fp4x2_e2m1;
 using fp4e2m1x4 = __nv_fp4x4_e2m1;
+constexpr uint32_t FP4_BITS_PER_ELEMENT = 4;
 static_assert(sizeof(fp4e2m1x2) == 1);
 static_assert(sizeof(fp4e2m1x4) == 2);
+
+__device__ __forceinline__ float decode_e2m1(uint32_t code) {
+  constexpr uint32_t E2M1_EXPONENT_BIAS = 1;
+  constexpr uint32_t E2M1_SIGN_BIT = 3;
+  constexpr uint32_t FP32_SIGN_BIT = 31;
+  const uint32_t sign = (code & (1u << E2M1_SIGN_BIT)) << (FP32_SIGN_BIT - E2M1_SIGN_BIT);
+  const uint32_t exponent = (code >> 1) & 3u;
+  const uint32_t mantissa = code & 1u;
+  const uint32_t fp32_exponent = exponent + FP32_EXPONENT_BIAS - E2M1_EXPONENT_BIAS;
+  // Exponent zero encodes zero or 0.5. Apply the sign separately to preserve negative zero.
+  const uint32_t magnitude = exponent == 0 ? mantissa * __float_as_uint(0.5f)
+                                           : (fp32_exponent << FP32_MANTISSA_BITS) |
+                                                 (mantissa << (FP32_MANTISSA_BITS - 1));
+  return __uint_as_float(sign | magnitude);
+}
+
+__device__ __forceinline__ float4 decode_fp4x4(uint16_t bits) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+  // Decode directly to avoid the software FP6 conversion used by CUDA on Hopper.
+  return make_float4(decode_e2m1(bits), decode_e2m1(bits >> FP4_BITS_PER_ELEMENT),
+                     decode_e2m1(bits >> (2 * FP4_BITS_PER_ELEMENT)),
+                     decode_e2m1(bits >> (3 * FP4_BITS_PER_ELEMENT)));
+#else
+  fp4e2m1x4 packed;
+  packed.__x = bits;
+  return static_cast<float4>(packed);
+#endif
+}
 
 // When converting to .e2m1x2 data formats, the destination operand d has .b8 type.
 // When converting two .f32 inputs to .e2m1x2, each input is converted to the specified format,
