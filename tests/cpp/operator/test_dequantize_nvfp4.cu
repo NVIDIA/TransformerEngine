@@ -4,6 +4,7 @@
  * See LICENSE for license information.
  ************************************************************************/
 
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -310,6 +311,42 @@ std::vector<std::pair<size_t, size_t>> nvfp4_tensor_dims = {
 };
 
 }  // namespace
+
+TEST(DequantizeNVFP4Test, PackedInputOnHopper) {
+  if (getDeviceComputeCapability() != hopperComputeCapability) {
+    GTEST_SKIP() << "Requires the Hopper FP4 decoder.";
+  }
+
+  // Pack all 16 E2M1 codes in one block, with the first value in each byte's low nibble.
+  constexpr std::array<uint8_t, 8> kPacked = {0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe};
+  constexpr std::array<float, 16> kExpected = {
+      0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+      -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+  };
+  const std::vector<size_t> shape = {32, 32};
+  Tensor input("packed_input", shape, DType::kFloat4E2M1, true, false, NVTE_NVFP4_1D_SCALING);
+  Tensor output("output", shape, DType::kFloat32);
+
+  auto *packed_data = reinterpret_cast<uint8_t *>(input.rowwise_cpu_dptr<fp4e2m1>());
+  std::memcpy(packed_data, kPacked.data(), kPacked.size());
+  // Use unit block scale and disable tensor scaling to check the decoded values directly.
+  input.rowwise_cpu_scale_inv_ptr<fp8e4m3>()[0] = fp8e4m3(1.0f);
+  input.set_tensor_amax_nullptr();
+  input.from_cpu();
+
+  nvte_dequantize(input.data(), output.data(), 0);
+  const auto err = cudaDeviceSynchronize();
+  ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
+  output.to_cpu();
+
+  const auto *actual = output.rowwise_cpu_dptr<float>();
+  for (size_t i = 0; i < kExpected.size(); ++i) {
+    EXPECT_EQ(actual[i], kExpected[i]) << "E2M1 code " << i;
+    if (kExpected[i] == 0.0f) {
+      EXPECT_EQ(std::signbit(actual[i]), std::signbit(kExpected[i])) << "E2M1 code " << i;
+    }
+  }
+}
 
 class DequantizeNVFP4TestSuite : public ::testing::TestWithParam
     <std::tuple<std::pair<size_t, size_t>,
