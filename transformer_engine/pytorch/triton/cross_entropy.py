@@ -12,25 +12,14 @@ import triton
 
 from transformer_engine.common.triton.cross_entropy import (
     cross_entropy_forward_kernel,
+    cross_entropy_forward_config,
+    cross_entropy_backward_config,
     cross_entropy_tp_pre_kernel,
     cross_entropy_tp_post_kernel,
     cross_entropy_backward_kernel,
     cross_entropy_backward_mxfp8_kernel,
 )
 
-# The optimal maximum block size depends on your hardware, your kernel, and your dtype
-MAX_FUSED_SIZE = 65536 // 2
-
-# Launch configuration of the single-rank forward kernel and of the backward kernel, which run
-# one program per row. Small blocks with few warps keep more rows in flight per SM: one
-# 1024-thread program per row reaches well under half of the HBM bandwidth at a 129k
-# vocabulary. Only the order in which the softmax statistics are accumulated changes. The
-# forward uses one block size with and without the argmax so that the loss does not depend on
-# return_argmax.
-_FWD_BLOCK_SIZE = 4096
-_FWD_NUM_WARPS = 4
-_BWD_BLOCK_SIZE = 4096
-_BWD_NUM_WARPS = 8
 # Tile width and warps of the backward that writes an MXFP8 gradient (32-row tiles).
 _MXFP8_BWD_BLOCK_COLS = 256
 _MXFP8_BWD_NUM_WARPS = 4
@@ -45,6 +34,7 @@ def cross_entropy_forward(
     ignore_idx: int,
     overwrite_input: bool,
     compute_argmax: bool = False,
+    stable: bool = False,
 ):
     """Forward implementation that saves the input and compact softmax statistics.
 
@@ -54,7 +44,11 @@ def cross_entropy_forward(
 
     B, SQ, V = _input.shape
     n_rows = B * SQ
-    BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
+    rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)
+    world_size = 1 if dist_process_group is None else dist.get_world_size(dist_process_group)
+    BLOCK_SIZE, num_warps = cross_entropy_forward_config(
+        n_rows, V, _input.element_size(), world_size
+    )
 
     target = target.contiguous()
     saved_input = (
@@ -63,14 +57,11 @@ def cross_entropy_forward(
         else torch.empty(_input.shape, dtype=_input.dtype, device=_input.device)
     )
     loss_1d = torch.empty(n_rows, dtype=torch.float32, device=_input.device)
-    stats = torch.empty((n_rows, 2), dtype=torch.float32, device=_input.device)
+    stats = torch.empty((n_rows, 3 if stable else 2), dtype=torch.float32, device=_input.device)
     n_non_ignore = torch.zeros(1, dtype=torch.int64, device=_input.device) if reduce_loss else None
     argmax = (
         torch.empty(n_rows, dtype=torch.int64, device=_input.device) if compute_argmax else None
     )
-
-    rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)
-    world_size = 1 if dist_process_group is None else dist.get_world_size(dist_process_group)
 
     if world_size == 1:
         cross_entropy_forward_kernel[(n_rows,)](
@@ -91,8 +82,9 @@ def cross_entropy_forward(
             COUNT_NON_IGNORE=reduce_loss,
             COPY_INPUT=not overwrite_input,
             COMPUTE_ARGMAX=compute_argmax,
-            BLOCK_SIZE=min(_FWD_BLOCK_SIZE, BLOCK_SIZE),
-            num_warps=_FWD_NUM_WARPS,
+            STABLE=stable,
+            BLOCK_SIZE=BLOCK_SIZE,
+            num_warps=num_warps,
         )
     else:
         # Per row and rank: max, sum of exponentials, target logit, logit sum, and with
@@ -118,9 +110,10 @@ def cross_entropy_forward(
             COMPUTE_X_SUM=label_smoothing > 0,
             COPY_INPUT=not overwrite_input,
             COMPUTE_ARGMAX=compute_argmax,
+            STABLE=stable,
             LOCAL_DATA_SIZE=local_data_size,
             BLOCK_SIZE=BLOCK_SIZE,
-            num_warps=32,
+            num_warps=num_warps,
         )
         gathered_data = torch.empty(
             (world_size * n_rows, local_data_size), dtype=torch.float32, device=_input.device
@@ -138,6 +131,7 @@ def cross_entropy_forward(
             ignore_idx=ignore_idx,
             label_smoothing=label_smoothing,
             COMPUTE_ARGMAX=compute_argmax,
+            STABLE=stable,
             LOCAL_DATA_SIZE=local_data_size,
             num_warps=1,
         )
@@ -192,6 +186,7 @@ def cross_entropy_backward(
     world_size: int,
     ignore_idx: int,
     grad_quantizer=None,
+    stable: bool = False,
 ):
     """Reconstruct the derivative in FP32.
 
@@ -203,7 +198,7 @@ def cross_entropy_backward(
 
     B, SQ, V = saved_input.shape
     n_rows = B * SQ
-    BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
+    BLOCK_SIZE, num_warps, split_vocab = cross_entropy_backward_config(n_rows, V)
     grad_output = grad_output.contiguous()
 
     if grad_quantizer is not None:
@@ -240,6 +235,7 @@ def cross_entropy_backward(
                 ignore_idx=ignore_idx,
                 reduce_loss=reduce_loss,
                 label_smoothing=label_smoothing,
+                STABLE=stable,
                 ROWWISE=rowwise,
                 COLUMNWISE=columnwise,
                 FP8_E5M2=grad_quantizer.dtype == tex.DType.kFloat8E5M2,
@@ -249,7 +245,7 @@ def cross_entropy_backward(
             )
             return grad_input
 
-    cross_entropy_backward_kernel[(n_rows,)](
+    cross_entropy_backward_kernel[(n_rows, triton.cdiv(V, BLOCK_SIZE) if split_vocab else 1)](
         saved_input_ptr=saved_input,
         Y_ptr=target,
         stats_ptr=stats,
@@ -262,8 +258,10 @@ def cross_entropy_backward(
         ignore_idx=ignore_idx,
         reduce_loss=reduce_loss,
         label_smoothing=label_smoothing,
-        BLOCK_SIZE=min(_BWD_BLOCK_SIZE, BLOCK_SIZE),
-        num_warps=_BWD_NUM_WARPS,
+        STABLE=stable,
+        SPLIT_VOCAB=split_vocab,
+        BLOCK_SIZE=BLOCK_SIZE,
+        num_warps=num_warps,
     )
     if grad_quantizer is not None:
         return grad_quantizer(saved_input)
