@@ -592,23 +592,24 @@ void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor 
             break;
           }
           case NVTE_MXFP8_1D_SCALING: {
-            dispatch_group_quantize_mxfp8</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT, ParamOP, OP>(
-                input_tensor, activations_tensor, noop_tensor, output_tensor, dbias_tensor, scratch,
-                &quant_config_cpp, stream);
+            dispatch_group_quantize_mxfp8</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT, ParamOP,
+                                          OP>(input_tensor, activations_tensor, noop_tensor,
+                                              output_tensor, dbias_tensor, scratch,
+                                              &quant_config_cpp, stream);
             break;
           }
           case NVTE_BLOCK_SCALING_1D: {
             NVTE_CHECK(!IS_ACT, "IS_ACT is not implemented for grouped NVTE_BLOCK_SCALING_1D.");
-            fp8_blockwise::group_quantize_blockwise_1d(
-                input_tensor, output_tensor, noop_tensor, quant_config_cpp.amax_epsilon,
-                quant_config_cpp.force_pow_2_scales, stream);
+            fp8_blockwise::group_quantize_blockwise_1d(input_tensor, output_tensor, noop_tensor,
+                                                       quant_config_cpp.amax_epsilon,
+                                                       quant_config_cpp.force_pow_2_scales, stream);
             break;
           }
           case NVTE_BLOCK_SCALING_2D: {
             NVTE_CHECK(!IS_ACT, "IS_ACT is not implemented for grouped NVTE_BLOCK_SCALING_2D.");
-            fp8_blockwise::group_quantize_blockwise_2d(
-                input_tensor, output_tensor, noop_tensor, quant_config_cpp.amax_epsilon,
-                quant_config_cpp.force_pow_2_scales, stream);
+            fp8_blockwise::group_quantize_blockwise_2d(input_tensor, output_tensor, noop_tensor,
+                                                       quant_config_cpp.amax_epsilon,
+                                                       quant_config_cpp.force_pow_2_scales, stream);
             break;
           }
           case NVTE_NVFP4_1D_SCALING: {

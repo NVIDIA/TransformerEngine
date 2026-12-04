@@ -25,9 +25,10 @@ inline void validate_workspace(const Tensor *workspace, size_t required_workspac
   if (workspace->data.dptr == nullptr) return;
   NVTE_CHECK(workspace->data.buffer_size_bytes() >= std::max(size_t{1}, required_workspace_size),
              "Workspace tensor is smaller than the queried allocation requirement.");
-  NVTE_CHECK(required_workspace_alignment <= 1 ||
-                 reinterpret_cast<uintptr_t>(workspace->data.dptr) % required_workspace_alignment == 0,
-             "Workspace allocation does not satisfy the queried base alignment.");
+  NVTE_CHECK(
+      required_workspace_alignment <= 1 ||
+          reinterpret_cast<uintptr_t>(workspace->data.dptr) % required_workspace_alignment == 0,
+      "Workspace allocation does not satisfy the queried base alignment.");
 }
 
 // Returns false for a size query and true after invoking launch.

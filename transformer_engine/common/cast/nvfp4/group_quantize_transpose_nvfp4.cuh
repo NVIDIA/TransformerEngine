@@ -490,7 +490,6 @@ inline void group_row_amax_graph_safe(const GroupedTensor *input, const Tensor *
   create_2D_tensor_map(tensor_map_input, input->data, capacity_rows, cols, FA_TILE_DIM_Y,
                        FA_TILE_DIM_X, cols, 0, sizeof(__nv_bfloat16) * 8);
 
-
   // Zero the capacity-sized amax buffers before atomicMax.
   {
     const size_t row_count = do_row ? capacity_rows : 0;
