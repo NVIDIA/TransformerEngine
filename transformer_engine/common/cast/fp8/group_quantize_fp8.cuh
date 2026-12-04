@@ -983,8 +983,7 @@ __global__ void __launch_bounds__(THREADS_PER_TILE) group_cast_fp8_varying_first
 
 template <bool IS_ACT, typename ParamOP, float (*OP)(float, const ParamOP &)>
 void group_quantize(const GroupedTensor *input, const Tensor *noop, GroupedTensor *output,
-                    const QuantizationConfig *quant_config, cudaStream_t stream,
-                    bool query_only = false) {
+                    const QuantizationConfig *quant_config, cudaStream_t stream) {
   using namespace group_quantize_kernel;
   (void)quant_config;
 
@@ -1112,7 +1111,6 @@ void group_quantize(const GroupedTensor *input, const Tensor *noop, GroupedTenso
                                flat_nvec,
                                " and the input/output base pointers must be vector aligned.");
                   }
-                  if (query_only) return;
                   bool launched_fast_path = false;
                   if constexpr (SHAPE_REP == ShapeRepresentation::SAME_BOTH_DIMS) {
                     const size_t rows_per_tensor = first_logical_dim / num_tensors;

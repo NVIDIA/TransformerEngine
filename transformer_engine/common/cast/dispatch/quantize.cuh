@@ -548,6 +548,16 @@ void dispatch_group_quantize_mxfp8(const GroupedTensor *input, const GroupedTens
                                    const Tensor *noop, GroupedTensor *output, GroupedTensor *dbias,
                                    Tensor *workspace, const QuantizationConfig *quant_config,
                                    cudaStream_t stream) {
+  if constexpr (!IS_DBIAS) {
+    if (workspace != nullptr && workspace->data.dptr != nullptr) {
+      const size_t bytes = common::grouped_tma_workspace_bytes(*output);
+      NVTE_CHECK(workspace->data.buffer_size_bytes() >= std::max(size_t{1}, bytes),
+                 "Workspace tensor is smaller than the queried allocation requirement.");
+      NVTE_CHECK(bytes == 0 || reinterpret_cast<uintptr_t>(workspace->data.dptr) %
+                                      common::kGroupedTmaWorkspaceAlignment == 0,
+                 "Workspace allocation does not satisfy the queried base alignment.");
+    }
+  }
 #ifdef NVTE_WITH_CUTEDSL
   // For an empty workspace, the CUDA path validates tensor maps and reports the size
   // without JIT compilation or kernel launches.
@@ -596,11 +606,10 @@ void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor 
   query_workspace_or_launch_kernel(
       workspace, bytes, bytes == 0 ? 1 : common::kGroupedTmaWorkspaceAlignment,
       [&](Tensor *scratch) {
-        const bool query_only = scratch != nullptr && scratch->data.dptr == nullptr;
         switch (scaling_mode) {
           case NVTE_DELAYED_TENSOR_SCALING: {
             fp8::group_quantize<IS_ACT, ParamOP, OP>(input_tensor, noop_tensor, output_tensor,
-                                                     &quant_config_cpp, stream, query_only);
+                                                     &quant_config_cpp, stream);
             break;
           }
           case NVTE_MXFP8_1D_SCALING: {
@@ -613,14 +622,14 @@ void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor 
             NVTE_CHECK(!IS_ACT, "IS_ACT is not implemented for grouped NVTE_BLOCK_SCALING_1D.");
             fp8_blockwise::group_quantize_blockwise_1d(
                 input_tensor, output_tensor, noop_tensor, quant_config_cpp.amax_epsilon,
-                quant_config_cpp.force_pow_2_scales, stream, nullptr, nullptr, query_only);
+                quant_config_cpp.force_pow_2_scales, stream);
             break;
           }
           case NVTE_BLOCK_SCALING_2D: {
             NVTE_CHECK(!IS_ACT, "IS_ACT is not implemented for grouped NVTE_BLOCK_SCALING_2D.");
             fp8_blockwise::group_quantize_blockwise_2d(
                 input_tensor, output_tensor, noop_tensor, quant_config_cpp.amax_epsilon,
-                quant_config_cpp.force_pow_2_scales, stream, nullptr, nullptr, query_only);
+                quant_config_cpp.force_pow_2_scales, stream);
             break;
           }
           case NVTE_NVFP4_1D_SCALING: {
@@ -632,17 +641,14 @@ void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor 
             NVTE_CHECK(quant_config_cpp.nvfp4_4over6_mode == kNVTENVFP44Over6Disabled,
                        "Grouped row-scaled NVFP4 quantization does not support 4over6.");
             if (input_tensor->num_tensors == 0) break;
-            nvfp4::group_row_amax_graph_safe(input_tensor, noop_tensor, output_tensor, stream,
-                                             /*apply_col_rht=*/false, /*rht_sign_mask_t=*/0,
-                                             query_only);
+            nvfp4::group_row_amax_graph_safe(input_tensor, noop_tensor, output_tensor, stream);
             const DType scale_dtype = output_tensor->scale_inv.has_data()
                                           ? output_tensor->scale_inv.dtype
                                           : output_tensor->columnwise_scale_inv.dtype;
             TRANSFORMER_ENGINE_NVFP4_SCALE_TYPE_SWITCH(
                 scale_dtype, ScaleType,
                 nvfp4::group_row_scaled_cast_graph_safe<ScaleType>(
-                    input_tensor, noop_tensor, output_tensor, &quant_config_cpp, stream,
-                    /*rht_matrix=*/nullptr, query_only););
+                    input_tensor, noop_tensor, output_tensor, &quant_config_cpp, stream););
             break;
           }
           default:
@@ -722,18 +728,9 @@ void group_quantize_bwd_helper(const NVTEGroupedTensor grad, const NVTEGroupedTe
   // Dispatch to quantization kernel depending on data format
   switch (scaling_mode) {
     case NVTE_MXFP8_1D_SCALING: {
-      auto launch = [&](Tensor *scratch) {
-        dispatch_group_quantize_mxfp8<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
-            grad_tensor, input_tensor, noop_tensor, output_tensor, dbias_tensor, scratch,
-            &quant_config_cpp, stream);
-      };
-      if constexpr (IS_DBIAS) {
-        launch(workspace_tensor);
-      } else {
-        const size_t bytes = common::grouped_tma_workspace_bytes(*output_tensor);
-        query_workspace_or_launch_kernel(
-            workspace, bytes, bytes == 0 ? 1 : common::kGroupedTmaWorkspaceAlignment, launch);
-      }
+      dispatch_group_quantize_mxfp8<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
+          grad_tensor, input_tensor, noop_tensor, output_tensor, dbias_tensor, workspace_tensor,
+          &quant_config_cpp, stream);
       break;
     }
     case NVTE_BLOCK_SCALING_1D:

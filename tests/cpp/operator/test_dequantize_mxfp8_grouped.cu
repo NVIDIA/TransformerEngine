@@ -230,11 +230,10 @@ void performTest(const ShapeRepresentation shape_rep, const size_t num_tensors,
   }
 
   // Run grouped dequantize
-  if (shape_rep == SAME_BOTH_DIMS || shape_rep == VARYING_FIRST_DIM) {
-    nvte_group_dequantize(in_group_tensor, out_group_tensor, 0);
-  } else {
+  if (shape_rep == VARYING_LAST_DIM || shape_rep == VARYING_BOTH_DIMS) {
     EXPECT_THROW(nvte_group_dequantize(in_group_tensor, out_group_tensor, 0), std::runtime_error);
   }
+  NVTE_CHECK_CUDA(cudaMemset(out_grouped_d, 0, out_data_size));
   TensorWrapper requirement;
   nvte_group_dequantize_v2(in_group_tensor, out_group_tensor, requirement.data(), 0);
   Tensor workspace("workspace", requirement.shape(), requirement.dtype());
