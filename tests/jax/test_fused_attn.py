@@ -832,14 +832,9 @@ class FusedAttnRunner:
                     "For sm100+, non-deterministic bprop does not support bias with dropout"
                 )
             if not FusedAttnHelper.is_non_deterministic_allowed() and (
-                self.dropout_prob != 0.0
-                or self.attn_bias_type != AttnBiasType.NO_BIAS
-                or cudnn_version < 91801
+                self.dropout_prob != 0.0 or self.attn_bias_type != AttnBiasType.NO_BIAS
             ):
-                pytest.skip(
-                    "For sm100+, deterministic bprop (cuDNN 9.18.1+) does not support bias or"
-                    " dropout"
-                )
+                pytest.skip("For sm100+, deterministic bprop does not support bias or dropout")
         # Test the MLA case where head dims for qk differ from head dims for v, only if the tensors
         # are provided in BSHD_BSHD_BSHD or THD_THD_THD formats
         if self.head_dim_qk != self.head_dim_v and not self.qkv_layout.is_separate():

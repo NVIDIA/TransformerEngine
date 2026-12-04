@@ -795,12 +795,6 @@ def test_fused_attn_query_propagates_setup_errors(error, monkeypatch):
     (
         ({"qkv_dtype": DType.kFloat32}, 92700, (10, 0), "Unsupported QKV dtype"),
         (
-            {"cuda_graph": True, "max_seqlen_kv": 127},
-            91500,
-            (10, 0),
-            "Known cuDNN <= 9.15 issue with CUDA graph",
-        ),
-        (
             {"qkv_layout": QKVLayout["thd_thd_thd"], "num_tokens_q": 256, "num_tokens_kv": 256},
             92700,
             (10, 0),
@@ -2034,7 +2028,6 @@ def test_dpa_softmax(dtype, model_configs, model):
     test_dot_product_attention(dtype, model_configs, model, True, "bshd_bshd_bshd", False, False)
 
 
-@pytest.mark.skipif(get_cudnn_version() < (9, 18, 0), reason="cuDNN 9.18.0+ is required.")
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("model_configs", [model_configs_softmax])
 @pytest.mark.parametrize("model", model_configs_softmax.keys())

@@ -315,12 +315,6 @@ NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend_v2(NVTEFusedAttnConfig confi
     if (cfg.is_ragged_q && cfg.is_ragged_kv && sm_arch < 90) {
       return reject(message, "F16/BF16 fused attention with THD format requires sm90 or later.");
     }
-    if (cudnn_runtime_version <= 91500 && cfg.is_training &&
-        (cfg.qkv_format == NVTE_QKV_Format::NVTE_BSHD ||
-         cfg.qkv_format == NVTE_QKV_Format::NVTE_SBHD) &&
-        (cfg.max_seqlen_kv % 128 != 0) && cfg.cuda_graph && !cfg.is_padding) {
-      return reject(message, "Known cuDNN <= 9.15 issue with CUDA graph. Please upgrade cuDNN.");
-    }
     if (cfg.is_training && cfg.check_for_backward_support && cfg.uses_ragged_stats &&
         cfg.softmax_type == NVTE_Softmax_Type::NVTE_LEARNABLE_SOFTMAX &&
         cudnn_runtime_version < 92600 && cfg.head_dim_v != 64 && cfg.head_dim_v != 128 &&
