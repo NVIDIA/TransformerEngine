@@ -54,6 +54,9 @@ class OperationContext:
     # Whether backward pass is required
     requires_grad: bool = True
 
+    # Per-slot requires_grad flags for extra inputs
+    extra_inputs_requires_grad: Optional[tuple[Optional[bool], ...]] = None
+
     def save_for_backward(self, *tensors: Optional[torch.Tensor]) -> None:
         """Register tensors to be saved for the backward function
 

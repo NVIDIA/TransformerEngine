@@ -4100,3 +4100,119 @@ def test_te_ops_normalization_multidim_compile(normalization, quantization):
     for param, reference in zip(model.parameters(), eager_model.parameters()):
         torch.testing.assert_close(param.grad, reference.grad)
     _assert_custom_ops(graphs, normalization.lower(), backward=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_te_ops_extra_channels_compile():
+    """Compiled OperationFuser with public and internal extra tensor channels."""
+    torch._dynamo.reset()
+    dtype = torch.bfloat16
+    model = te.ops.Sequential(
+        te.ops.MakeExtraOutput().set_extra_output_channel(0, "res", output_to_caller=False),
+        te.ops.Linear(32, 32, device="cuda", dtype=dtype),
+        te.ops.GELU(),
+        te.ops.AddExtraInput().set_extra_input_channel(0, "res"),
+        te.ops.AddExtraInput(),
+        te.ops.MakeExtraOutput(),
+    )
+    eager_model = copy.deepcopy(model)
+    compiled, graphs = _compile_with_graphs(model)
+
+    x = torch.randn(32, 32, device="cuda", dtype=dtype, requires_grad=True)
+    extra_in = torch.randn(32, 32, device="cuda", dtype=dtype, requires_grad=True)
+    x_eager = x.detach().clone().requires_grad_(True)
+    extra_eager = extra_in.detach().clone().requires_grad_(True)
+
+    y, extra_out = compiled(x, extra_in)
+    y_eager, extra_out_eager = eager_model(x_eager, extra_eager)
+    tols = {"atol": 1e-2, "rtol": 2e-2}
+    torch.testing.assert_close(y, y_eager, **tols)
+    torch.testing.assert_close(extra_out, extra_out_eager, **tols)
+
+    grads = (torch.randn_like(y), torch.randn_like(extra_out))
+    torch.autograd.backward((y, extra_out), grads)
+    torch.autograd.backward((y_eager, extra_out_eager), grads)
+    torch.testing.assert_close(x.grad, x_eager.grad, **tols)
+    torch.testing.assert_close(extra_in.grad, extra_eager.grad, **tols)
+    for p, pe in zip(model.parameters(), eager_model.parameters()):
+        torch.testing.assert_close(p.grad, pe.grad, **tols)
+
+    _assert_custom_ops(graphs, "forwardlinearbiasactivation", forward=True, backward=False)
+    _assert_custom_ops(graphs, "basiclinear", forward=False, backward=True)
+    _assert_custom_ops(graphs, "gelu", forward=True, backward=True)
+    assert te.ops.AddExtraInput(in_place=True).compile_unsupported_reason("forward") is not None
+    assert te.ops.MakeExtraOutput(in_place=True).compile_unsupported_reason("backward") is not None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_te_ops_repeated_inputs_compile():
+    """Compiled OperationFuser deduplicates repeated tensor inputs."""
+    torch._dynamo.reset()
+    dtype = torch.bfloat16
+    tols = {"atol": 1e-2, "rtol": 2e-2}
+
+    res_model = te.ops.Sequential(
+        te.ops.BasicLinear(32, 32, device="cuda", dtype=dtype),
+        te.ops.AddExtraInput(),
+    )
+    res_eager = copy.deepcopy(res_model)
+    x = torch.randn(32, 32, device="cuda", dtype=dtype, requires_grad=True)
+    x_eager = x.detach().clone().requires_grad_(True)
+    y = torch.compile(res_model, fullgraph=True)(x, x)
+    y_eager = res_eager(x_eager, x_eager)
+    torch.testing.assert_close(y, y_eager, **tols)
+    dy = torch.randn_like(y)
+    y.backward(dy)
+    y_eager.backward(dy)
+    torch.testing.assert_close(x.grad, x_eager.grad, **tols)
+    for p, pe in zip(res_model.parameters(), res_eager.parameters()):
+        torch.testing.assert_close(p.grad, pe.grad, **tols)
+
+    add_model = te.ops.Sequential(te.ops.AddExtraInput(), te.ops.AddExtraInput())
+    x = torch.randn(32, 32, device="cuda", dtype=dtype, requires_grad=True)
+    ext = torch.randn(32, 32, device="cuda", dtype=dtype, requires_grad=True)
+    x_eager = x.detach().clone().requires_grad_(True)
+    ext_eager = ext.detach().clone().requires_grad_(True)
+    y = torch.compile(add_model, fullgraph=True)(x, ext, ext)
+    y_eager = add_model(x_eager, ext_eager, ext_eager)
+    torch.testing.assert_close(y, y_eager, **tols)
+    dy = torch.randn_like(y)
+    y.backward(dy)
+    y_eager.backward(dy)
+    torch.testing.assert_close(x.grad, x_eager.grad, **tols)
+    torch.testing.assert_close(ext.grad, ext_eager.grad, **tols)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("scale_requires_grad", [True, False])
+def test_te_ops_internal_scale_channel_compile(scale_requires_grad):
+    """Internal extra channels propagate grad requirements to scale consumers."""
+    torch._dynamo.reset()
+    dtype = torch.bfloat16
+    tols = {"atol": 1e-2, "rtol": 2e-2}
+    model = te.ops.Sequential(
+        te.ops.ScaledTanhSReLU(tanh_clamp_scale=1.0),
+        te.ops.Reshape((-1,)),
+        te.ops.MakeExtraOutput().set_extra_output_channel(0, "s", output_to_caller=False),
+        te.ops.Reshape((-1, 1)),
+        te.ops.ScaledTanhSReLU(tanh_clamp_scale=1.0).set_extra_input_channel(0, "s"),
+    )
+    eager_model = copy.deepcopy(model)
+    x = (torch.rand(32, 1, device="cuda", dtype=dtype) + 0.5).requires_grad_(True)
+    scales = (torch.rand(32, device="cuda", dtype=dtype) + 0.5).requires_grad_(scale_requires_grad)
+    x_eager = x.detach().clone().requires_grad_(True)
+    scales_eager = scales.detach().clone().requires_grad_(scale_requires_grad)
+
+    y = torch.compile(model, fullgraph=True)(x, scales)
+    y_eager = eager_model(x_eager, scales_eager)
+    torch.testing.assert_close(y, y_eager, **tols)
+
+    dy = torch.randn_like(y)
+    y.backward(dy)
+    y_eager.backward(dy)
+    torch.testing.assert_close(x.grad, x_eager.grad, **tols)
+    if scale_requires_grad:
+        assert scales.grad is not None and scales.grad.abs().sum() > 0
+        torch.testing.assert_close(scales.grad, scales_eager.grad, **tols)
+    else:
+        assert scales.grad is None
