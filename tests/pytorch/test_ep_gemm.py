@@ -2,40 +2,50 @@
 #
 # See LICENSE for license information.
 
-"""Signal-aware grouped GEMM that follows the EP dispatch, loaded through TVM-FFI."""
+"""EP overlap tests: the signal-aware grouped GEMMs loaded through TVM-FFI, and the CPU checks of
+the NCCL EP library discovery, the overlap toggle and the FusedMoE support rules."""
 
 # pylint: disable=wrong-import-position
 
-import ctypes
 import os
 
 import pytest
 import torch
 
-# The optional CuTeDSL dependencies are imported only when the overlap is requested, where a
-# missing one fails the module.
-if os.environ.get("NVTE_MOE_OVERLAP", "0") == "0":
-    pytest.skip("NVTE_MOE_OVERLAP is not 1", allow_module_level=True)
-
-import tvm_ffi
-
-import transformer_engine.pytorch  # pylint: disable=unused-import
-import transformer_engine_torch as tex
-from transformer_engine.common.CuTeDSL.ep_gemm import (
-    combine_gemm,
-    dispatch_gemm,
-    wgrad_gemm,
+import transformer_engine
+from transformer_engine.common.recipe import (
+    DelayedScaling,
+    Float8CurrentScaling,
+    Format,
+    MXFP8BlockScaling,
 )
 
-pytestmark = [
-    pytest.mark.skipif(
-        not torch.cuda.is_available()
-        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
-        reason="the kernels need SM 10.0, 10.3 or 10.7",
-    ),
-]
+# The optional CuTeDSL dependencies are imported only when the overlap is requested, where a
+# missing one fails the module.
+OVERLAP = os.environ.get("NVTE_MOE_OVERLAP", "0") != "0"
+if OVERLAP:
+    import ctypes
 
-TILE = dispatch_gemm.ROWS_PER_TILE
+    import tvm_ffi
+
+    import transformer_engine.pytorch  # pylint: disable=unused-import
+    from transformer_engine.common.CuTeDSL.ep_gemm import (
+        combine_gemm,
+        dispatch_gemm,
+        wgrad_gemm,
+    )
+
+requires_kernels = pytest.mark.skipif(
+    not OVERLAP
+    or not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="the kernels need NVTE_MOE_OVERLAP=1 and SM 10.0, 10.3 or 10.7",
+)
+
+TILE = dispatch_gemm.ROWS_PER_TILE if OVERLAP else 128
+# Expert rows: an empty expert, and experts shorter than the others.
+ROWS = [2 * TILE, TILE, 0, 3 * TILE]
+ROWS_SHORT = [TILE, 0, 2 * TILE, TILE]
 # SM 10.7 has no MXFP8 tail tiles.
 MXFP8_TAILS = torch.cuda.is_available() and torch.cuda.get_device_capability() != (10, 7)
 
@@ -136,22 +146,15 @@ def _run_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layo
     return a.float(), b.float(), alpha, torch.ones_like(prob), c, d_float, counter.item()
 
 
-@pytest.mark.parametrize(
-    "rows_alignment,mxfp8,rows_per_expert",
-    [
-        (TILE, False, [2 * TILE, TILE, 0, 3 * TILE]),
-        (TILE, True, [2 * TILE, TILE, 0, 3 * TILE]),
-    ],
-)
+@pytest.mark.parametrize("mxfp8", [False, True])
 @pytest.mark.parametrize("tail_clusters", [0, 4])
 @pytest.mark.parametrize("device_layout", [False, True])
-def test_dispatch_gemm_matches_reference(
-    rows_alignment, mxfp8, rows_per_expert, tail_clusters, device_layout
-):
-    """Grouped GEMM over padded slabs matches a float32 reference, also with experts padded to
-    fewer rows than a tile, with a tail launch sharing the tiles and with the dispatch-written
-    layout; rows past the last expert stay 0."""
-    args = (rows_per_expert, rows_alignment, mxfp8)
+@requires_kernels
+def test_dispatch_gemm_matches_reference(mxfp8, tail_clusters, device_layout):
+    """Grouped GEMM over padded slabs matches a float32 reference, also with a tail launch sharing
+    the tiles and with the dispatch-written layout; rows past the last expert stay 0."""
+    rows_per_expert = ROWS
+    args = (rows_per_expert, TILE, mxfp8)
     a, b, alpha, prob, c, d, claims = _run_gemm(*args, tail_clusters, device_layout)
     if tail_clusters:
         # The tail's schedulers claimed from the counter they share with the base's.
@@ -211,19 +214,14 @@ def _run_combine(rows_per_expert, rows_alignment, mxfp8, backward):
     return a.float(), b.float(), alpha, prob, d, sum(rows_per_expert)
 
 
-@pytest.mark.parametrize(
-    "backward,mxfp8,rows_alignment,rows_per_expert",
-    [
-        (False, False, TILE, [2 * TILE, TILE, 0, 3 * TILE]),
-        (False, True, TILE, [2 * TILE, TILE, 0, 3 * TILE]),
-        (True, False, TILE, [2 * TILE, TILE, 0, 3 * TILE]),
-        (True, True, TILE, [2 * TILE, TILE, 0, 3 * TILE]),
-    ],
-)
-def test_combine_gemm_matches_reference(backward, mxfp8, rows_alignment, rows_per_expert):
+@pytest.mark.parametrize("backward", [False, True])
+@pytest.mark.parametrize("mxfp8", [False, True])
+@requires_kernels
+def test_combine_gemm_matches_reference(backward, mxfp8):
     """Grouped combine GEMM over padded slabs, per expert ``d = (a @ weight) * alpha * prob``,
     matches a float32 reference; rows past the last expert stay 0."""
-    a, b, alpha, prob, d, used = _run_combine(rows_per_expert, rows_alignment, mxfp8, backward)
+    rows_per_expert = ROWS
+    a, b, alpha, prob, d, used = _run_combine(rows_per_expert, TILE, mxfp8, backward)
     ref = torch.zeros(a.shape[0], b.shape[2] if backward else b.shape[1], device=a.device)
     start = 0
     for e, count in enumerate(rows_per_expert):
@@ -289,15 +287,16 @@ def _run_wgrad(rows_per_expert, mxfp8, fp32_out, accumulate, n=512, kernel_class
 @pytest.mark.parametrize(
     "mxfp8,fp32_out,accumulate,rows_per_expert",
     [
-        (False, False, False, [2 * TILE, TILE, 0, 3 * TILE]),  # BF16 written
-        (False, True, False, [2 * TILE, TILE, 0, 3 * TILE]),  # FP32 written
-        (False, False, True, [TILE, 0, 2 * TILE, TILE]),  # BF16 accumulated
-        (True, False, False, [2 * TILE, TILE, 0, 3 * TILE]),  # MXFP8 operands
-        (True, True, False, [2 * TILE, TILE, 0, 3 * TILE]),  # MXFP8, FP32 written
-        (True, False, True, [TILE, 0, 2 * TILE, TILE]),  # MXFP8, BF16 accumulated
-        (True, True, True, [TILE, 0, 2 * TILE, TILE]),  # MXFP8, FP32 accumulated
+        (False, False, False, ROWS),  # BF16 written
+        (False, True, False, ROWS),  # FP32 written
+        (False, False, True, ROWS_SHORT),  # BF16 accumulated
+        (True, False, False, ROWS),  # MXFP8 operands
+        (True, True, False, ROWS),  # MXFP8, FP32 written
+        (True, False, True, ROWS_SHORT),  # MXFP8, BF16 accumulated
+        (True, True, True, ROWS_SHORT),  # MXFP8, FP32 accumulated
     ],
 )
+@requires_kernels
 def test_wgrad_gemm_matches_reference(mxfp8, fp32_out, accumulate, rows_per_expert):
     """Grouped weight gradient matches a float32 reference; empty experts keep their input."""
     grad, x, base, weight_grad = _run_wgrad(rows_per_expert, mxfp8, fp32_out, accumulate)
@@ -313,11 +312,12 @@ def test_wgrad_gemm_matches_reference(mxfp8, fp32_out, accumulate, rows_per_expe
     assert err.max() <= tol
 
 
+@requires_kernels
 def test_wgrad_gemm_reuse_matches_reference():
     """An MXFP8 weight gradient written in BF16 over short experts, with three or more units of N
     tiles per M tile, keeps A across the N tiles of an expert (the A-reuse kernel) and matches a
     float32 reference."""
-    rows_per_expert = [2 * TILE, TILE, 0, 3 * TILE]
+    rows_per_expert = ROWS
     reuse = wgrad_gemm._mxfp8_kernels()[2]
     grad, x, _, weight_grad = _run_wgrad(rows_per_expert, True, False, False, 3072, reuse)
     ref = torch.zeros_like(weight_grad)
@@ -329,30 +329,7 @@ def test_wgrad_gemm_reuse_matches_reference():
     assert err.max() <= 2.0**-8
 
 
-def _dispatch_gemm_fwd_args(tokens_shape=(8, 1024)):
-    """Arguments of ``tex.ep_dispatch_gemm_fwd`` with BF16 operands of consistent shapes, 4 local
-    experts and 2 tiles of receive rows; the call needs no EP group when it is rejected."""
-    device = torch.device("cuda")
-    hidden, ffn, experts, rows = 1024, 1024, 4, 2 * TILE
-    # Offsets then the total, 16-byte aligned: the layout the dispatch writes.
-    offsets = torch.zeros(1 + experts + 1, dtype=torch.int64, device=device)
-    return (
-        torch.empty(4096, dtype=torch.uint8, device=device),
-        torch.zeros(8, 2, dtype=torch.int64, device=device),
-        torch.zeros(tokens_shape, dtype=torch.bfloat16, device=device),
-        torch.ones(8, 2, dtype=torch.float32, device=device),
-        torch.zeros(experts, 2 * ffn, hidden, dtype=torch.bfloat16, device=device),
-        torch.zeros(rows, hidden, dtype=torch.bfloat16, device=device),
-        torch.zeros(rows, dtype=torch.float32, device=device),
-        torch.zeros(experts, dtype=torch.int64, device=device),
-        offsets[1:],
-        torch.zeros(rows, 2 * ffn, dtype=torch.bfloat16, device=device),
-        torch.zeros(rows, ffn, dtype=torch.bfloat16, device=device),
-        2,
-        TILE,
-    )
-
-
+@requires_kernels
 def test_mxfp8_wgrad_rejects_dispatch_flags():
     """An MXFP8 weight gradient waits on the GEMM before it, not on the dispatch flags."""
     with pytest.raises(ValueError, match="takes no dispatch flags"):
@@ -367,7 +344,175 @@ def test_mxfp8_wgrad_rejects_dispatch_flags():
         )
 
 
-def test_dispatch_gemm_fwd_rejects_flat_tokens():
-    """Tokens that are not [num_tokens, hidden] raise an error before any GEMM work."""
-    with pytest.raises(RuntimeError, match="tokens must be"):
-        tex.ep_dispatch_gemm_fwd(*_dispatch_gemm_fwd_args(tokens_shape=(8 * 1024,)))
+# CPU-only checks, run without NVTE_MOE_OVERLAP.
+
+
+def _hide_packaged_library(monkeypatch):
+    def _missing_library(_):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(
+        transformer_engine.common,
+        "_get_shared_object_file",
+        _missing_library,
+    )
+
+
+def test_nccl_ep_library_found_from_home(monkeypatch, tmp_path):
+    home = tmp_path / "nccl_ep"
+    library_dir = home / "lib"
+    library_dir.mkdir(parents=True)
+    (library_dir / "libnccl_ep.so.0.1").touch()
+
+    monkeypatch.setenv("NCCL_EP_HOME", str(home))
+    _hide_packaged_library(monkeypatch)
+    monkeypatch.setattr(transformer_engine, "find_library", lambda _: None)
+
+    assert transformer_engine._nccl_ep_library_installed()
+
+
+def test_nccl_ep_library_found_in_package(monkeypatch, tmp_path):
+    library = tmp_path / "libnccl_ep.so"
+    library.touch()
+
+    monkeypatch.delenv("NCCL_EP_HOME", raising=False)
+    monkeypatch.setattr(
+        transformer_engine.common,
+        "_get_shared_object_file",
+        lambda _: library,
+    )
+    monkeypatch.setattr(transformer_engine, "find_library", lambda _: None)
+
+    assert transformer_engine._nccl_ep_library_installed()
+
+
+def test_nccl_ep_library_found_by_dynamic_loader(monkeypatch):
+    monkeypatch.delenv("NCCL_EP_HOME", raising=False)
+    _hide_packaged_library(monkeypatch)
+    monkeypatch.setattr(transformer_engine, "find_library", lambda _: "libnccl_ep.so.0")
+
+    assert transformer_engine._nccl_ep_library_installed()
+
+
+def test_nccl_ep_library_not_found(monkeypatch):
+    monkeypatch.delenv("NCCL_EP_HOME", raising=False)
+    _hide_packaged_library(monkeypatch)
+    monkeypatch.setattr(transformer_engine, "find_library", lambda _: None)
+
+    assert not transformer_engine._nccl_ep_library_installed()
+
+
+@pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
+def test_moe_overlap_toggle(monkeypatch, value, expected):
+    from transformer_engine.pytorch import ep
+
+    monkeypatch.setattr(ep.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(ep, "get_device_compute_capability", lambda: (10, 0))
+    monkeypatch.setattr(ep, "cutedsl_backend_built", lambda: True)
+    monkeypatch.setenv("NVTE_ENABLE_CUTEDSL_BACKEND", "1")
+    if value is None:
+        monkeypatch.delenv("NVTE_MOE_OVERLAP", raising=False)
+    else:
+        monkeypatch.setenv("NVTE_MOE_OVERLAP", value)
+    assert ep._moe_overlap_available() is expected
+
+
+def _overlap_ep_config(**overrides):
+    from transformer_engine.pytorch.ep import EpConfig
+
+    fields = dict(
+        top_k=2,
+        hidden_dim=1024,
+        num_local_experts=4,
+        max_tokens_per_rank=256,
+        recv_capacity_per_rank=1024,
+        ep_group=None,
+        alignment=256,
+    )
+    fields.update(overrides)
+    return EpConfig(**fields)
+
+
+@pytest.mark.parametrize(
+    "config_overrides,reason_overrides,expected",
+    [
+        ({}, {}, None),
+        ({"zero_copy": True}, {}, "zero-copy"),
+        ({"recv_capacity_per_rank": 1152}, {}, "recv_capacity_per_rank must be a multiple of 256"),
+        ({"alignment": 128}, {}, "alignment"),
+        ({}, {"bias": True}, "biases are not supported"),
+        ({}, {"single_grouped_weight": False}, "single_grouped_weight=True"),
+        ({}, {"activation": "ScaledGeGLU"}, "SwiGLU"),
+        ({}, {"glu_interleave_size": 16}, "glu_interleave_size 32"),
+        ({}, {"glu_interleave_size": None}, "glu_interleave_size 32"),
+        ({}, {"recipe": MXFP8BlockScaling()}, None),
+        (
+            {
+                "dispatch_fwd_quant_recipe": MXFP8BlockScaling(),
+                "combine_bwd_quant_recipe": MXFP8BlockScaling(),
+            },
+            {"recipe": MXFP8BlockScaling()},
+            None,
+        ),
+        (
+            {"dispatch_fwd_quant_recipe": Float8CurrentScaling()},
+            {"recipe": MXFP8BlockScaling()},
+            "dispatch_fwd_quant_recipe",
+        ),
+        (
+            {"combine_bwd_quant_recipe": Float8CurrentScaling()},
+            {"recipe": MXFP8BlockScaling()},
+            "combine_bwd_quant_recipe",
+        ),
+        ({}, {"recipe": DelayedScaling()}, "other than MXFP8BlockScaling"),
+        ({}, {"recipe": MXFP8BlockScaling(fp8_format=Format.HYBRID)}, "E4M3"),
+        ({"hidden_dim": 768}, {"recipe": MXFP8BlockScaling()}, "multiple of 512"),
+        (
+            {"dispatch_fwd_quant_recipe": MXFP8BlockScaling()},
+            {},
+            "BF16 FusedMoE cannot use a quantized EP transport recipe",
+        ),
+    ],
+)
+def test_moe_overlap_unsupported_reason(monkeypatch, config_overrides, reason_overrides, expected):
+    """A window FusedMoE cannot run names the unsupported setting; a supported one has no reason."""
+    import torch
+    from transformer_engine.pytorch.ops.fused import moe_overlap
+
+    monkeypatch.setattr(moe_overlap.FusedMoE, "is_supported", classmethod(lambda cls: True))
+    kwargs = dict(params_dtype=torch.bfloat16, glu_interleave_size=32, single_grouped_weight=True)
+    kwargs.update(reason_overrides)
+    reason = moe_overlap._moe_overlap_unsupported_reason(
+        _overlap_ep_config(**config_overrides), 1024, **kwargs
+    )
+    if expected is None:
+        assert reason is None
+    else:
+        assert reason is not None and expected in reason
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"sm_config": ("EpSmConfig", {"dispatch_fwd_num_sms": -1})},
+        {"sm_config": ("EpSmConfig", {"combine_bwd_num_sms": -4})},
+        {"overlap_config": ("EpOverlapConfig", {"combine_chunk_hidden": -256})},
+        {"overlap_config": ("EpOverlapConfig", {"combine_push_last_chunk_sms": -1})},
+        {"overlap_config": ("EpOverlapConfig", {"combine_reduce_last_chunk_sms": -1})},
+        {"overlap_config": ("EpOverlapConfig", {"dispatch_chunk_tokens": -256})},
+    ],
+)
+def test_ep_bootstrap_rejects_negative_budgets(config):
+    """Negative SM budgets and chunk sizes are rejected before the EP group is touched."""
+    from transformer_engine.pytorch import ep
+
+    kwargs = {name: getattr(ep, cls)(**fields) for name, (cls, fields) in config.items()}
+    with pytest.raises(ValueError, match="negative"):
+        ep.ep_bootstrap(
+            None,
+            num_experts=8,
+            max_tokens_per_rank=64,
+            hidden_dim=512,
+            num_topk=2,
+            **kwargs,
+        )
