@@ -1581,6 +1581,34 @@ class TestFuser:
 class TestBasicOps:
     """Tests for individual operations"""
 
+    @pytest.mark.parametrize(
+        "op_type, forward, backward",
+        (
+            (te_ops.GroupedLinear, False, False),
+            (te_ops.BasicLinear, True, True),
+            (te_ops.Quantize, False, False),
+            (te_ops.Quantize, False, True),
+            (te_ops.Quantize, True, False),
+            (te_ops.Quantize, True, True),
+        ),
+    )
+    def test_neighbor_quantizer_opt_in(self, op_type, forward: bool, backward: bool) -> None:
+        if op_type is te_ops.Quantize:
+            op = op_type(forward=forward, backward=backward)
+        elif op_type is te_ops.GroupedLinear:
+            op = op_type(2, 128, 128, device="meta")
+        else:
+            op = op_type(128, 128, device="meta")
+
+        op._quantizers = {
+            mode: [object() for _ in range(op.num_quantizers(mode))]
+            for mode in ("forward", "backward")
+        }
+        expected_input = op._quantizers["forward"][0] if forward else None
+        expected_grad_output = op._quantizers["backward"][0] if backward else None
+        assert op.get_input_quantizer() is expected_input
+        assert op.get_grad_output_quantizer() is expected_grad_output
+
     @pytest.mark.parametrize("dtype", _dtypes)
     @pytest.mark.parametrize("device", ("cuda", "cpu"))
     @pytest.mark.parametrize("quantization", _quantization_list)
