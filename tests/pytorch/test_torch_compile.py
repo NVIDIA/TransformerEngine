@@ -1135,6 +1135,198 @@ def test_dpa_torch_compile(monkeypatch, backend, config, dtype):
     )
 
 
+@pytest.mark.parametrize("backend", ["flash", "fused", "unfused"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "options, use_rope",
+    [
+        pytest.param({}, False, id="default"),
+        pytest.param(dict(input_layernorm=True), False, id="layernorm"),
+        pytest.param(dict(fuse_qkv_params=True), False, id="packed_h3d"),
+        pytest.param(
+            dict(fuse_qkv_params=True, qkv_weight_interleaved=False), False, id="packed_3hd"
+        ),
+        pytest.param(dict(num_gqa_groups=2), False, id="gqa"),
+        pytest.param(dict(num_gqa_groups=2, fuse_qkv_params=True), True, id="gqa_rope"),
+        pytest.param(dict(input_layernorm=True, rotary_pos_interleaved=True), True, id="rope"),
+        pytest.param(dict(attention_type="cross"), False, id="cross"),
+        pytest.param(
+            dict(attention_type="cross", input_layernorm=True, fuse_qkv_params=True),
+            True,
+            id="cross_rope",
+        ),
+        pytest.param(
+            dict(
+                input_layernorm=True,
+                normalization="RMSNorm",
+                return_layernorm_output=True,
+                return_bias=True,
+            ),
+            False,
+            id="outputs",
+        ),
+    ],
+)
+@pytest.mark.parametrize("qkv_format", ["sbhd", "bshd"])
+def test_mha_torch_compile(monkeypatch, backend, dtype, options, use_rope, qkv_format):
+    _check_mha_compile(monkeypatch, backend, dtype, options, use_rope, qkv_format)
+
+
+@pytest.mark.parametrize("backend", ["flash", "fused", "unfused"])
+@pytest.mark.parametrize(
+    "dtype, qkv_format, options, use_rope",
+    [
+        pytest.param(
+            torch.bfloat16,
+            "sbhd",
+            dict(qk_norm_type="LayerNorm"),
+            False,
+            id="layernorm",
+        ),
+        pytest.param(
+            torch.float16,
+            "bshd",
+            dict(qk_norm_type="LayerNorm", qk_norm_before_rope=True, fuse_qkv_params=True),
+            True,
+            id="layernorm_before_rope",
+        ),
+        pytest.param(
+            torch.bfloat16,
+            "bshd",
+            dict(
+                qk_norm_type="RMSNorm",
+                qk_norm_before_rope=True,
+                num_gqa_groups=2,
+                fuse_qkv_params=True,
+            ),
+            True,
+            id="rmsnorm_gqa_before_rope",
+        ),
+        pytest.param(
+            torch.float16,
+            "sbhd",
+            dict(
+                qk_norm_type="RMSNorm",
+                attention_type="cross",
+                input_layernorm=True,
+                normalization="RMSNorm",
+            ),
+            False,
+            id="rmsnorm_cross",
+        ),
+        pytest.param(
+            torch.bfloat16,
+            "sbhd",
+            dict(qk_norm_type="L2Normalization", fuse_qkv_params=True),
+            False,
+            id="l2norm",
+        ),
+        pytest.param(
+            torch.float16,
+            "bshd",
+            dict(
+                qk_norm_type="L2Normalization",
+                qk_norm_before_rope=True,
+                num_gqa_groups=2,
+                attention_type="cross",
+            ),
+            True,
+            id="l2norm_gqa_cross_before_rope",
+        ),
+    ],
+)
+def test_mha_qk_norm_torch_compile(monkeypatch, backend, dtype, qkv_format, options, use_rope):
+    _check_mha_compile(monkeypatch, backend, dtype, options, use_rope, qkv_format)
+
+
+@pytest.mark.parametrize("backend", ["flash", "fused", "unfused"])
+@pytest.mark.parametrize("training", [True, False])
+def test_mha_torch_compile_cudagraphs(monkeypatch, backend, training):
+    if counters is None:
+        pytest.skip("Dynamo counters are unavailable")
+    counters.clear()
+    _check_mha_compile(
+        monkeypatch,
+        backend,
+        torch.bfloat16,
+        dict(input_layernorm=True, fuse_qkv_params=True, qk_norm_type="RMSNorm"),
+        True,
+        "bshd",
+        mode="reduce-overhead",
+        training=training,
+    )
+    assert not counters["inductor"]["cudagraph_skips"], "inductor skipped CUDA graphs"
+
+
+def _check_mha_compile(
+    monkeypatch,
+    backend,
+    dtype,
+    options,
+    use_rope,
+    qkv_format,
+    mode="default",
+    training=True,
+):
+    torch.manual_seed(1234)
+    torch._dynamo.reset()
+    _force_dpa_backend(monkeypatch, backend)
+    module = te.MultiheadAttention(
+        256,
+        4,
+        attention_dropout=0.0,
+        params_dtype=dtype,
+        device="cuda",
+        qkv_format=qkv_format,
+        attn_mask_type="no_mask" if options.get("attention_type") == "cross" else "causal",
+        **options,
+    ).train(training)
+    shape = (32, 2, 256) if qkv_format == "sbhd" else (2, 32, 256)
+    inp = torch.randn(shape, device="cuda", dtype=dtype, requires_grad=training)
+    kwargs = {}
+    grad_tensors = [inp, *module.parameters()] if training else []
+    if options.get("attention_type") == "cross":
+        enc_shape = (48, 2, 256) if qkv_format == "sbhd" else (2, 48, 256)
+        encoder = torch.randn(enc_shape, device="cuda", dtype=dtype, requires_grad=training)
+        kwargs["encoder_output"] = encoder
+        if training:
+            grad_tensors.append(encoder)
+    if use_rope:
+        kwargs["rotary_pos_emb"] = te.RotaryPositionEmbedding(
+            64, rotary_percent=0.5, interleaved=options.get("rotary_pos_interleaved", False)
+        )(48)
+    compiled = torch.compile(module, fullgraph=True, mode=mode)
+
+    def run(fn, output_grads=None):
+        with torch.set_grad_enabled(training):
+            outputs = fn(inp, **kwargs)
+        if isinstance(outputs, torch.Tensor):
+            outputs = (outputs,)
+        if training:
+            if output_grads is None:
+                output_grads = tuple(torch.randn_like(t) for t in outputs)
+            torch.autograd.backward(outputs, output_grads)
+        captured = [t.detach().clone() for t in outputs]
+        for tensor in grad_tensors:
+            assert tensor.grad is not None
+            captured.append(tensor.grad.clone())
+            tensor.grad = None
+        return captured, output_grads
+
+    # Compile the cold module, then exercise replay with changed inputs and weights.
+    for _ in range(3):
+        torch.compiler.cudagraph_mark_step_begin()
+        actual, output_grads = run(compiled)
+        _assert_dpa_backend(backend)
+        expected, _ = run(module, output_grads)
+        for result, reference in zip(actual, expected):
+            torch.testing.assert_close(result, reference, **dtype_tols(dtype))
+        with torch.no_grad():
+            inp.copy_(torch.randn_like(inp))
+            for parameter in module.parameters():
+                parameter.add_(0.001)
+
+
 def test_dpa_torch_compile_fused_op_unavailable(monkeypatch):
     """Without the fused attention custom op, FusedAttention is an eager island
     and everything around it is compiled: DotProductAttention traces up to the
@@ -1986,6 +2178,234 @@ def test_to_tensor_spec_quantized(factory, shape):
 # ---------------------------------------------------------------------------
 
 
+def _check_module_outputs_and_grads(
+    model,
+    fp8_recipe=None,
+    compile_mode=None,
+    *,
+    grads="all",
+    check_storage=False,
+    recompute_workspace=False,
+):
+    """Compare module outputs and gradients through parameter storage changes."""
+    torch._dynamo.reset()
+    training = grads != "none"
+    dtype = next(model.parameters()).dtype
+    in_features = model.in_features
+    tolerances = (
+        dict(atol=_EAGER_ATOL, rtol=_EAGER_RTOL)
+        if len(model.weight_names) == 1
+        else dtype_tols(dtype)
+    )
+    bias_mode = "returned" if model.return_bias else "fused" if model.use_bias else "none"
+    for name, parameter in model.named_parameters():
+        parameter.requires_grad_(
+            grads == "all"
+            or (grads == "mixed" and name not in ("k_weight", "v_bias"))
+            or (grads == "weight" and name == "v_weight")
+        )
+    reference = copy.deepcopy(model)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    ref_optimizer = torch.optim.SGD(reference.parameters(), lr=0.01)
+    quant_recipe = copy.deepcopy(fp8_recipe)
+    if quant_recipe is not None and quant_recipe.nvfp4():
+        quant_recipe.disable_stochastic_rounding = True
+
+    autocast_enabled = False
+
+    def run(inp, current=model):
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast_enabled):
+            if quant_recipe is None:
+                out = current(inp)
+            else:
+                with te.autocast(recipe=quant_recipe):
+                    out = current(inp)
+        return out[0] + out[1] if bias_mode == "returned" else out
+
+    def reference_parameters():
+        weight = torch.cat([getattr(reference, name) for name in reference.weight_names])
+        bias = (
+            torch.cat([getattr(reference, name) for name in reference.bias_names])
+            if reference.use_bias
+            else (
+                getattr(reference, reference.bias_names[0])
+                if isinstance(reference, te.LayerNormLinear)
+                else None
+            )
+        )
+        return weight, bias, None, None
+
+    reference._get_weight_and_bias = reference_parameters
+
+    if compile_mode == "default" and check_storage:
+        inp = torch.randn(32, in_features, device="cuda", dtype=dtype, requires_grad=True)
+        out = torch.compile(model, fullgraph=True, backend="aot_eager")(inp)
+        with torch.no_grad():
+            model.v_weight.add_(0.01)
+            reference.v_weight.add_(0.01)
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            out.sum().backward()
+
+    if compile_mode == "reduce-overhead":
+        _cudagraph_warmup(
+            run,
+            torch.randn(
+                32,
+                in_features,
+                device="cuda",
+                dtype=dtype,
+                requires_grad=grads in ("all", "mixed", "input"),
+            ),
+            backward=training,
+        )
+        model.zero_grad(set_to_none=True)
+    actual_forward = torch.compile(run, fullgraph=True, mode=compile_mode) if compile_mode else run
+    check_cats = (
+        check_storage
+        and compile_mode != "reduce-overhead"
+        and dtype == torch.bfloat16
+        and fp8_recipe is None
+        and bias_mode == "fused"
+    )
+    mutations = (
+        ["none", "optimizer", "data", "parameter", "assign", "dtype", "mixed_dtype"]
+        if check_storage
+        else ["none"]
+    )
+    if recompute_workspace:
+        mutations.append("fsdp2")
+    for mutation in mutations:
+        autocast_enabled = mutation == "mixed_dtype"
+        for current in (model, reference):
+            if mutation == "data":
+                current.k_weight.data = current.k_weight.detach().clone() + 0.01
+                current.k_bias.data = current.k_bias.detach().clone() + 0.01
+            elif mutation == "parameter":
+                current.q_weight = torch.nn.Parameter(
+                    current.q_weight.detach().clone() + 0.01,
+                    requires_grad=current.q_weight.requires_grad,
+                )
+            elif mutation == "assign":
+                state = {name: value.clone() for name, value in current.state_dict().items()}
+                current.load_state_dict(state, assign=True)
+            elif mutation == "dtype":
+                current.to(torch.float64).to(dtype)
+            elif mutation == "mixed_dtype":
+                current.k_weight.data = current.k_weight.float()
+                if current.use_bias:
+                    current.k_bias.data = current.k_bias.float()
+            elif mutation == "fsdp2":
+                current._is_fsdp2 = True
+        if mutation == "optimizer" and training:
+            optimizer.step()
+            ref_optimizer.step()
+        for iteration in range(3):
+            torch.compiler.cudagraph_mark_step_begin()
+            inp = torch.randn(
+                32,
+                in_features,
+                device="cuda",
+                dtype=dtype,
+                requires_grad=grads in ("all", "mixed", "input"),
+            )
+            ref_inp = inp.detach().clone().requires_grad_(inp.requires_grad)
+            model.zero_grad(set_to_none=True)
+            reference.zero_grad(set_to_none=True)
+            grad = torch.randn(32, model.out_features, device="cuda", dtype=dtype)
+            rng_state = torch.cuda.get_rng_state() if quant_recipe is not None else None
+            profile = check_cats and iteration == 2 and mutation in ("none", "optimizer", "data")
+            with (
+                torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU])
+                if profile
+                else contextlib.nullcontext()
+            ) as prof:
+                with torch.set_grad_enabled(training):
+                    out = actual_forward(inp)
+                    if training:
+                        out.backward(grad)
+            if profile:
+                cats = sum(event.count for event in prof.key_averages() if event.key == "aten::cat")
+                expected_cats = (
+                    0
+                    if mutation in ("none", "optimizer")
+                    else (4 if compile_mode and training else 2)
+                )
+                assert cats == expected_cats
+            if rng_state is not None:
+                torch.cuda.set_rng_state(rng_state)
+            with torch.set_grad_enabled(training):
+                ref_out = run(ref_inp, reference)
+                if training:
+                    ref_out.backward(grad)
+            torch.testing.assert_close(out, ref_out, **tolerances)
+            for actual, expected in zip(
+                (inp, *model.parameters()), (ref_inp, *reference.parameters())
+            ):
+                if not actual.requires_grad:
+                    assert actual.grad is None
+                else:
+                    assert actual.grad is not None
+                    torch.testing.assert_close(actual.grad, expected.grad, **tolerances)
+
+
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+@pytest.mark.parametrize("module", ["Linear", "LayerNormLinear"])
+@pytest.mark.parametrize(
+    "fp8_recipe,compile_mode,dtype,parameters_split,bias_mode,grads",
+    [
+        (None, "default", torch.float32, ("q", "k", "v"), "fused", "all"),
+        (None, "default", torch.float16, dict(q=128, k=64, v=64), "fused", "all"),
+        (None, "default", torch.bfloat16, dict(q=128, k=64, v=64), "fused", "mixed"),
+        (None, "reduce-overhead", torch.bfloat16, ("q", "k", "v"), "fused", "all"),
+        (None, "default", torch.bfloat16, dict(q=128, k=64, v=64), "none", "all"),
+        (None, "default", torch.bfloat16, dict(q=128, k=64, v=64), "returned", "all"),
+    ]
+    + [
+        (None, "default", torch.bfloat16, dict(q=128, k=64, v=64), "fused", grads)
+        for grads in ("none", "input", "weight")
+    ]
+    + [
+        (q, "default", torch.bfloat16, dict(q=128, k=64, v=64), "fused", "all")
+        for q in _all_recipes
+    ]
+    + [
+        (
+            recipe.Float8CurrentScaling(backward_override=override),
+            "default",
+            torch.bfloat16,
+            dict(q=128, k=64, v=64),
+            "fused",
+            "all",
+        )
+        for override in ("high_precision", "dequantized")
+        if fp8_available
+    ],
+)
+def test_te_split_parameters_compile(
+    module, fp8_recipe, compile_mode, dtype, parameters_split, bias_mode, grads
+):
+    """Check compiled split-parameter Linear and LayerNormLinear outputs and gradients."""
+    model = getattr(te, module)(
+        128,
+        256 if isinstance(parameters_split, dict) else 384,
+        params_dtype=dtype,
+        device="cuda",
+        parameters_split=parameters_split,
+        bias=bias_mode != "none",
+        return_bias=bias_mode == "returned",
+    )
+    with _assert_no_cudagraph_skips(compile_mode == "reduce-overhead"):
+        _check_module_outputs_and_grads(
+            model,
+            fp8_recipe,
+            compile_mode,
+            grads=grads,
+            check_storage=grads == "mixed",
+            recompute_workspace=isinstance(fp8_recipe, recipe.Float8CurrentScaling)
+            and fp8_recipe.backward_override is None,
+        )
+
+
 @pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
 @pytest.mark.parametrize("compile_mode", _compile_modes)
 @pytest.mark.parametrize(
@@ -2441,6 +2861,75 @@ def test_te_modules_compile_is_first_microbatch(
                     ref_param.add_(ref_param.grad, alpha=-0.001)
             del workspace, out, out_ref, result, ref_result
 
+    torch._dynamo.reset()
+
+
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize("module", ["Linear", "LayerNormLinear"])
+def test_te_split_parameters_compile_is_first_microbatch(module):
+    """Reuse cached split-parameter weights across microbatches and refresh after updates."""
+    dtype, device = torch.bfloat16, "cuda"
+    fp8_recipe = recipe.Float8CurrentScaling()
+    parameters_split = dict(q=64, k=32, v=32)
+    model = getattr(te, module)(
+        128, 128, params_dtype=dtype, device=device, parameters_split=parameters_split
+    )
+    ref_model = getattr(te, module)(
+        128, 128, params_dtype=dtype, device=device, parameters_split=parameters_split
+    )
+    ref_model.load_state_dict(model.state_dict())
+
+    def fn(inp, is_first):
+        with te.autocast(recipe=fp8_recipe):
+            return model(inp, is_first_microbatch=is_first)
+
+    def ref_fn(inp, is_first):
+        with te.autocast(recipe=fp8_recipe):
+            return ref_model(inp, is_first_microbatch=is_first)
+
+    for forward in (fn, ref_fn):
+        inp = torch.randn(128, 128, dtype=dtype, device=device, requires_grad=True)
+        forward(inp, None).sum().backward()
+
+    torch._dynamo.reset()
+    compiled = torch.compile(fn, fullgraph=True, mode="default")
+    cached_workspace = None
+    for _ in range(3):
+        model.zero_grad(set_to_none=True)
+        ref_model.zero_grad(set_to_none=True)
+        for microbatch in range(3):
+            base = torch.randn(128, 128, dtype=dtype, device=device)
+            inp_ref = base.detach().clone().requires_grad_(True)
+            inp = base.detach().clone().requires_grad_(True)
+            is_first = microbatch == 0
+            out_ref = ref_fn(inp_ref, is_first)
+            out = compiled(inp, is_first).clone()
+            torch.testing.assert_close(out, out_ref, atol=_EAGER_ATOL, rtol=_EAGER_RTOL)
+            workspace = model._fp8_workspaces["weight"]
+            if is_first:
+                if cached_workspace is not None:
+                    assert workspace is not cached_workspace
+                cached_workspace = workspace
+            else:
+                assert workspace is cached_workspace
+            torch.testing.assert_close(
+                workspace.dequantize(),
+                ref_model._fp8_workspaces["weight"].dequantize(),
+                atol=_EAGER_ATOL,
+                rtol=_EAGER_RTOL,
+            )
+            out_ref.sum().backward()
+            out.sum().backward()
+            torch.testing.assert_close(inp.grad, inp_ref.grad, atol=_EAGER_ATOL, rtol=_EAGER_RTOL)
+            for param, ref_param in zip(model.parameters(), ref_model.parameters()):
+                torch.testing.assert_close(
+                    param.grad, ref_param.grad, atol=_EAGER_ATOL, rtol=_EAGER_RTOL
+                )
+        with torch.no_grad():
+            for param, ref_param in zip(model.parameters(), ref_model.parameters()):
+                param.sub_(0.1 * param.grad)
+                ref_param.sub_(0.1 * ref_param.grad)
     torch._dynamo.reset()
 
 
@@ -4100,3 +4589,40 @@ def test_te_ops_normalization_multidim_compile(normalization, quantization):
     for param, reference in zip(model.parameters(), eager_model.parameters()):
         torch.testing.assert_close(param.grad, reference.grad)
     _assert_custom_ops(graphs, normalization.lower(), backward=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("tensor_format", ["sbhd", "bshd", "thd"])
+@pytest.mark.parametrize("interleaved", [False, True])
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_rope_torch_compile(dtype, tensor_format, interleaved, cp_size):
+    from transformer_engine.pytorch.attention.rope import apply_rotary_pos_emb
+
+    torch.manual_seed(4321)
+    freqs = te.RotaryPositionEmbedding(64, rotary_percent=0.5, interleaved=interleaved)(40)
+    positions = torch.tensor([1, 3], device="cuda", dtype=torch.int32)
+    cu_seqlens = torch.tensor([0, 16, 24], device="cuda", dtype=torch.int32)
+    shape = {"sbhd": (16, 2, 4, 64), "bshd": (2, 16, 4, 64), "thd": (24 // cp_size, 4, 64)}[
+        tensor_format
+    ]
+    inp = torch.randn((*shape[:-1], 128), device="cuda", dtype=dtype)[..., ::2].requires_grad_()
+    kwargs = dict(
+        tensor_format=tensor_format,
+        start_positions=positions,
+        interleaved=interleaved,
+        cu_seqlens=cu_seqlens if tensor_format == "thd" else None,
+        cp_size=cp_size,
+        cp_rank=cp_size - 1,
+    )
+
+    def fused(x):
+        return apply_rotary_pos_emb(x, freqs, fused=True, **kwargs)
+
+    torch._dynamo.reset()
+    actual = torch.compile(fused, fullgraph=True)(inp)
+    expected = apply_rotary_pos_emb(inp.float(), freqs, fused=False, **kwargs).to(dtype)
+    grad = torch.randn_like(expected)
+    (actual_grad,) = torch.autograd.grad(actual, inp, grad)
+    (expected_grad,) = torch.autograd.grad(expected, inp, grad)
+    torch.testing.assert_close(actual, expected, **dtype_tols(dtype))
+    torch.testing.assert_close(actual_grad, expected_grad, **dtype_tols(dtype))
