@@ -59,13 +59,13 @@ class MultiheadAttention(torch.nn.Module):
     .. note::
 
         ``torch.compile(fullgraph=True)`` supports single-GPU FP16/BF16 self- and
-        cross-attention in ``sbhd`` and ``bshd`` formats, including GQA, input
-        normalization and rotary embeddings, with the FlashAttention 2, fused
-        cuDNN and unfused backends. The projection and attention modules retain
-        their own compilation restrictions. GQA and rotary embeddings may require
-        contiguous copies of the projected Q/K/V tensors. Q/K normalization,
-        attention checkpointing, FP8 attention and context parallelism are not
-        supported with ``fullgraph=True``.
+        cross-attention in ``sbhd`` and ``bshd`` formats, including GQA, input and
+        Q/K normalization and rotary embeddings, with the FlashAttention 2, fused
+        cuDNN and unfused backends. The projection, normalization and attention
+        modules retain their own compilation restrictions. GQA, Q/K normalization
+        and rotary embeddings may require contiguous copies of the projected Q/K/V
+        tensors. Attention checkpointing, FP8 attention and context parallelism
+        are not supported with ``fullgraph=True``.
 
     Parameters
     ----------
@@ -1197,6 +1197,8 @@ class MultiheadAttention(torch.nn.Module):
         # ===========================
 
         if self.q_norm is not None and self.qk_norm_before_rope:
+            if torch.compiler.is_compiling():
+                query_layer, key_layer = query_layer.contiguous(), key_layer.contiguous()
             query_layer = self.q_norm(query_layer)
             key_layer = self.k_norm(key_layer)
 
@@ -1255,6 +1257,8 @@ class MultiheadAttention(torch.nn.Module):
         # ===========================
 
         if self.q_norm is not None and not self.qk_norm_before_rope:
+            if torch.compiler.is_compiling():
+                query_layer, key_layer = query_layer.contiguous(), key_layer.contiguous()
             query_layer = self.q_norm(query_layer)
             key_layer = self.k_norm(key_layer)
 

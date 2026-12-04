@@ -1173,6 +1173,73 @@ def test_mha_torch_compile(monkeypatch, backend, dtype, options, use_rope, qkv_f
 
 
 @pytest.mark.parametrize("backend", ["flash", "fused", "unfused"])
+@pytest.mark.parametrize(
+    "dtype, qkv_format, options, use_rope",
+    [
+        pytest.param(
+            torch.bfloat16,
+            "sbhd",
+            dict(qk_norm_type="LayerNorm"),
+            False,
+            id="layernorm",
+        ),
+        pytest.param(
+            torch.float16,
+            "bshd",
+            dict(qk_norm_type="LayerNorm", qk_norm_before_rope=True, fuse_qkv_params=True),
+            True,
+            id="layernorm_before_rope",
+        ),
+        pytest.param(
+            torch.bfloat16,
+            "bshd",
+            dict(
+                qk_norm_type="RMSNorm",
+                qk_norm_before_rope=True,
+                num_gqa_groups=2,
+                fuse_qkv_params=True,
+            ),
+            True,
+            id="rmsnorm_gqa_before_rope",
+        ),
+        pytest.param(
+            torch.float16,
+            "sbhd",
+            dict(
+                qk_norm_type="RMSNorm",
+                attention_type="cross",
+                input_layernorm=True,
+                normalization="RMSNorm",
+            ),
+            False,
+            id="rmsnorm_cross",
+        ),
+        pytest.param(
+            torch.bfloat16,
+            "sbhd",
+            dict(qk_norm_type="L2Normalization", fuse_qkv_params=True),
+            False,
+            id="l2norm",
+        ),
+        pytest.param(
+            torch.float16,
+            "bshd",
+            dict(
+                qk_norm_type="L2Normalization",
+                qk_norm_before_rope=True,
+                num_gqa_groups=2,
+                attention_type="cross",
+            ),
+            True,
+            id="l2norm_gqa_cross_before_rope",
+        ),
+    ],
+)
+def test_mha_qk_norm_torch_compile(monkeypatch, backend, dtype, qkv_format, options, use_rope):
+    _check_mha_compile(monkeypatch, backend, dtype, options, use_rope, qkv_format)
+
+
+@pytest.mark.parametrize("backend", ["flash", "fused", "unfused"])
 @pytest.mark.parametrize("training", [True, False])
 def test_mha_torch_compile_cudagraphs(monkeypatch, backend, training):
     if counters is None:
@@ -1182,7 +1249,7 @@ def test_mha_torch_compile_cudagraphs(monkeypatch, backend, training):
         monkeypatch,
         backend,
         torch.bfloat16,
-        dict(input_layernorm=True, fuse_qkv_params=True),
+        dict(input_layernorm=True, fuse_qkv_params=True, qk_norm_type="RMSNorm"),
         True,
         "bshd",
         mode="reduce-overhead",
