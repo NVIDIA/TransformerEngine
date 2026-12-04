@@ -192,25 +192,32 @@ ep::EpDispatchGemmConfig combine_bwd_config(const EpGemmContext& ctx, size_t row
   return config;
 }
 
-// With the weight gradient the dispatch backward starts behind the weight gradient's base, so the
-// GEMM publishes nothing and runs in the stock tile order.
-bool dispatch_bwd_plain(const EpGemmContext& ctx, bool with_wgrad) {
-  return with_wgrad && ctx.num_clusters > 0;
+// Where the forward dispatch writes the layout, the dispatch backward is unsignaled: NCCL EP then
+// launches its push as the programmatic dependent of the kernel before it, which lets it in only
+// once the GEMM completes. The choice is the group's, so peers agree on it.
+bool dispatch_bwd_unsignaled(const EpGemmContext& ctx, size_t num_experts) {
+  return dispatch_writes_layout(ctx, num_experts);
 }
 
-// The backward dispatch_gemm GEMM of [rows, k] inputs and hidden output columns; with the weight
-// gradient it runs alone on every SM. The chunk schedule is the group's, so peers agree on it
-// whether or not this rank computes a weight gradient.
+// When the dispatch backward is unsignaled, or starts behind the weight gradient's base, the GEMM
+// publishes nothing and runs in the stock tile order.
+bool dispatch_bwd_plain(const EpGemmContext& ctx, bool with_wgrad, size_t num_experts) {
+  return dispatch_bwd_unsignaled(ctx, num_experts) || (with_wgrad && ctx.num_clusters > 0);
+}
+
+// The backward dispatch_gemm GEMM of [rows, k] inputs and hidden output columns; plain, it runs
+// alone on every SM. The chunk schedule is the group's, so peers agree on it whether or not this
+// rank computes a weight gradient.
 ep::EpCombineGemmConfig dispatch_bwd_config(const EpGemmContext& ctx, size_t rows, size_t k,
                                             size_t hidden, size_t num_experts,
                                             NVTEScalingMode scaling_mode, bool with_wgrad) {
-  const bool plain = dispatch_bwd_plain(ctx, with_wgrad);
+  const bool plain = dispatch_bwd_plain(ctx, with_wgrad, num_experts);
   const size_t chunk = combine_chunk(hidden, ctx.group.overlap_config.combine_chunk_hidden);
   return ep::EpCombineGemmConfig{rows,
                                  k,
                                  hidden,
                                  num_experts,
-                                 with_wgrad ? ctx.all_clusters : ctx.num_clusters,
+                                 plain ? ctx.all_clusters : ctx.num_clusters,
                                  plain ? 0 : chunk,
                                  !plain,
                                  true,
@@ -606,11 +613,11 @@ size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t 
   // Backward dispatch: FC1 dgrad, with the FC1 weight gradient [2 * ffn, hidden].
   {
     const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::combine_bwd_num_sms);
-    const bool plain = dispatch_bwd_plain(ctx, wg);
+    const bool plain = dispatch_bwd_plain(ctx, wg, ne);
     const size_t chunk = combine_chunk(hidden_dim, ctx.group.overlap_config.combine_chunk_hidden);
     const size_t wgrad = wg ? wgrad_workspace_bytes(ctx, rows, 2 * ffn_dim, hidden_dim, ne, mx) : 0;
     consider(dispatch_bwd_config(ctx, rows, 2 * ffn_dim, hidden_dim, ne, mx, wg), true, wgrad, 0,
-             plain ? DIVUP(hidden_dim, chunk) : 0);
+             plain && !dispatch_bwd_unsignaled(ctx, ne) ? DIVUP(hidden_dim, chunk) : 0);
   }
   return need;
 }
@@ -1070,21 +1077,22 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   // MXFP8: the call writes the columnwise wgrad_input from its rowwise data when that is set.
   const bool requant =
       wgrad && mxfp8 && nvte_get_tensor_param(wgrad_input, kNVTERowwiseData).data_ptr != nullptr;
-  // A plain GEMM publishes nothing: its chunk flags are all ready.
-  const bool plain = dispatch_bwd_plain(ctx, wgrad.has_value());
+  // A plain GEMM publishes nothing: the chunk flags of a signaled dispatch backward are all ready.
+  const bool unsignaled = dispatch_bwd_unsignaled(ctx, num_experts);
+  const bool plain = dispatch_bwd_plain(ctx, wgrad.has_value(), num_experts);
   const size_t chunk = combine_chunk(hidden, ctx.group.overlap_config.combine_chunk_hidden);
   const size_t num_chunks = DIVUP(hidden, chunk);
+  const size_t flag_words = plain && !unsignaled ? num_chunks : 0;
 
   // The weight gradient runs beside the dispatch backward.
   ep::WorkspaceLayout layout;
   const ep::EpCombineGemmConfig config =
       dispatch_bwd_config(ctx, rows, k, hidden, num_experts, scaling_mode, wgrad.has_value());
   const tvm::ffi::Function gemm = get_gemm(config, &layout);
-  GemmScratch scratch =
-      claim_scratch(ws_base, ws_bytes, layout.total_bytes, num_experts, rows, true,
-                    wgrad ? wgrad->layout.total_bytes : 0, 0, plain ? num_chunks : 0);
+  GemmScratch scratch = claim_scratch(ws_base, ws_bytes, layout.total_bytes, num_experts, rows,
+                                      true, wgrad ? wgrad->layout.total_bytes : 0, 0, flag_words);
   if (plain) {
-    set_published_chunk_words(scratch, layout.total_bytes, num_chunks);
+    set_published_chunk_words(scratch, layout.total_bytes, flag_words);
   } else {
     set_chunk_words(scratch, layout, num_chunks, layout.signal);
   }
@@ -1130,8 +1138,8 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   TensorWrapper signal(scratch.signal, std::vector<size_t>{num_chunks}, DType::kInt32);
   const ep::EpSignal combine_signal{signal.data(), chunk};
   ctx.backend.dispatch_bwd(handle_mem, grad_recv_tokens, no_window, grad_recv_topk_weights,
-                           no_window, grad_tokens, grad_topk_weights, &combine_signal,
-                           ctx.layer_cfg, stream);
+                           no_window, grad_tokens, grad_topk_weights,
+                           unsignaled ? nullptr : &combine_signal, ctx.layer_cfg, stream);
 }
 
 }  // extern "C"
