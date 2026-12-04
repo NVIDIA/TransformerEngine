@@ -17,7 +17,7 @@ from transformer_engine.pytorch.tensor.float8_tensor import Float8Tensor, Float8
 from transformer_engine.pytorch.quantized_tensor import QuantizedTensor
 from transformer_engine.pytorch.device import te_device_type
 from ..constants import DType
-from .multi_tensor_apply import multi_tensor_applier
+from .multi_tensor_apply import check_multi_tensor_layouts, multi_tensor_applier
 
 
 # Bound temporary NVTETensor handles created before the CUDA launcher chunks its metadata.
@@ -57,6 +57,10 @@ class FusedAdam(torch.optim.Optimizer):
         opt.step()
 
     :class:`te.optimizers.FusedAdam` may be used with or without Amp.
+
+    Parameters, gradients and optimizer states must be contiguous, or be dense with an
+    identical memory layout (e.g. all ``channels_last``); ``step()`` raises a ``ValueError``
+    otherwise.
 
     Adam was proposed in `Adam: A Method for Stochastic Optimization
     <https://arxiv.org/abs/1412.6980>`__.
@@ -824,6 +828,15 @@ class FusedAdam(torch.optim.Optimizer):
                     raise RuntimeError(
                         "FusedAdam does not support a mix of float16 and bfloat16 model weights."
                     )
+
+            # Check every list before launching any kernel for this group. The master weight
+            # lists are empty without master_weights.
+            for tensor_lists in (
+                (g_of_f16_model, p_f16_model, m_of_f16_model, v_of_f16_model, p_main_of_f16_model),
+                (g_of_fp8_model, p_fp8_model, m_of_fp8_model, v_of_fp8_model, p_main_of_fp8_model),
+                (g_of_f32_model, p_f32_model, m_of_f32_model, v_of_f32_model),
+            ):
+                check_multi_tensor_layouts("FusedAdam", tensor_lists)
 
             def apply_multi_tensor_adam(adam_func, tensor_lists, inv_scale=None, out_dtype=None):
                 # Closures defined in a loop can have unexpected
