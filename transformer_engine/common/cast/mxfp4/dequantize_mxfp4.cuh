@@ -99,14 +99,14 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   e8m0_t exponent0, exponent1;
   if constexpr (ROWWISE_SCALING) {
     const size_t block = col / kBlockSize;
-    const size_t num_tiles_X = DIVUP(cols, kSwizzleTileWidth);
+    const size_t num_tiles_X = DIVUP(cols, static_cast<size_t>(kSwizzleTileWidth));
     exponent0 = scales[WITH_GEMM_SWIZZLED_SCALES
                            ? mxfp8::swizzle::gemm_swizzled_scale_idx(row, block, num_tiles_X)
                            : row * scales_stride + block];
     exponent1 = exponent0;
   } else {
     const size_t block = row / kBlockSize;
-    const size_t num_tiles_X = DIVUP(rows, kSwizzleTileWidth);
+    const size_t num_tiles_X = DIVUP(rows, static_cast<size_t>(kSwizzleTileWidth));
     if constexpr (WITH_GEMM_SWIZZLED_SCALES) {
       exponent0 = scales[mxfp8::swizzle::gemm_swizzled_scale_idx(col, block, num_tiles_X)];
       exponent1 = scales[mxfp8::swizzle::gemm_swizzled_scale_idx(col + 1, block, num_tiles_X)];
