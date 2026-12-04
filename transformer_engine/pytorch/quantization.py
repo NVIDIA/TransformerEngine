@@ -325,6 +325,7 @@ def get_default_fp8_recipe() -> Recipe:
     )
     if get_device_compute_capability() >= (12, 0):
         # Keep the established SM12x default separate from MXFP8 availability.
+        # pylint: disable-next=fixme
         # TODO: Evaluate making MXFP8BlockScaling the default on supported SM12x
         # systems, as on other MXFP8-capable architectures.
         return Float8CurrentScaling()
