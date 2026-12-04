@@ -93,7 +93,11 @@ inline bool is_nvfp4_scaling(const NVTEScalingMode &mode) { return mode == NVTE_
 
 inline bool is_mxfp8_scaling(const NVTEScalingMode &mode) { return mode == NVTE_MXFP8_1D_SCALING; }
 
-inline bool is_mxfp_scaling(const NVTEScalingMode &mode) { return mode == NVTE_MXFP8_1D_SCALING; }
+inline bool is_mxfp4_scaling(const NVTEScalingMode &mode) { return mode == NVTE_MXFP4_1D_SCALING; }
+
+inline bool is_mxfp_scaling(const NVTEScalingMode &mode) {
+  return is_mxfp8_scaling(mode) || is_mxfp4_scaling(mode);
+}
 
 inline bool is_nvfp_scaling(const NVTEScalingMode &mode) { return mode == NVTE_NVFP4_1D_SCALING; }
 
@@ -409,7 +413,8 @@ struct Tensor {
         }
         return data.shape;
       }
-      case NVTE_MXFP8_1D_SCALING: {
+      case NVTE_MXFP8_1D_SCALING:
+      case NVTE_MXFP4_1D_SCALING: {
         // Row-wise and column-wise data shapes both match tensor
         // logical shape
         if (!has_data() && has_columnwise_data()) {
@@ -1161,6 +1166,9 @@ struct is_fp4 : std::false_type {};
 template <>
 struct is_fp4<fp4e2m1> : std::true_type {};
 #endif
+
+// Number of values represented by one MXFP8 E8M0 scaling factor.
+constexpr size_t MXFP8_SCALE_DIM = 32;
 
 // [128,4] rowwise and [4,128] colwise alignment requirements for the tensor with scaling factors
 constexpr size_t scale_tensor_alignment_X_rowwise = 4;
