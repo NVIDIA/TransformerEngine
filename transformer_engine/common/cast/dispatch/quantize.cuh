@@ -27,6 +27,7 @@
 #include "../fp8_blockwise/group_quantize_fp8_blockwise.cuh"
 #include "../mxfp4/quantize_mxfp4.cuh"
 #include "../mxfp8/group_quantize_mxfp8.cuh"
+#include "../mxfp8/group_quantize_mxfp8_cutedsl.cuh"
 #include "../mxfp8/group_scaled_swiglu_mxfp8.cuh"
 #include "../mxfp8/quantize_mxfp8.cuh"
 #include "../mxfp8/quantize_mxfp8_cutedsl.cuh"
@@ -531,6 +532,23 @@ void group_quantize_fwd_host_aware_helper(const NVTETensor input, NVTETensor *ou
   }
 }
 
+template <bool IS_DBIAS, bool IS_DACT, bool IS_ACT, typename ParamOP,
+          float (*OP)(float, const ParamOP &)>
+void dispatch_group_quantize_mxfp8(const GroupedTensor *input, const GroupedTensor *activations,
+                                   const Tensor *noop, GroupedTensor *output, GroupedTensor *dbias,
+                                   Tensor *workspace, const QuantizationConfig *quant_config,
+                                   cudaStream_t stream) {
+  // For an empty workspace, the CUDA path validates tensor maps and reports the size
+  // without JIT compilation or kernel launches.
+  if ((workspace == nullptr || workspace->data.dptr != nullptr) &&
+      cutedsl_backend::mxfp8_group_quantize_cutedsl<IS_DBIAS, IS_DACT, IS_ACT, ParamOP, OP>(
+          input, activations, noop, output, dbias, workspace, quant_config, stream)) {
+    return;
+  }
+  mxfp8::group_quantize<IS_DBIAS, IS_DACT, IS_ACT, ParamOP, OP>(
+      input, activations, noop, output, dbias, workspace, quant_config, stream);
+}
+
 template <bool IS_ACT, typename ParamOP, float (*OP)(float, const ParamOP &)>
 void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor output,
                                const NVTEQuantizationConfig quant_config, cudaStream_t stream,
@@ -574,7 +592,7 @@ void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor 
         break;
       }
       case NVTE_MXFP8_1D_SCALING: {
-        mxfp8::group_quantize</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT, ParamOP, OP>(
+        dispatch_group_quantize_mxfp8</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT, ParamOP, OP>(
             input_tensor, activations_tensor, noop_tensor, output_tensor, dbias_tensor, scratch,
             &quant_config_cpp, stream);
         break;
@@ -603,7 +621,8 @@ void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor 
                    "Grouped row-scaled NVFP4 quantization does not support 4over6.");
         if (input_tensor->num_tensors == 0) break;
         nvfp4::group_row_amax_graph_safe(input_tensor, noop_tensor, output_tensor, stream,
-                                        /*apply_col_rht=*/false, /*rht_sign_mask_t=*/0, query_only);
+                                         /*apply_col_rht=*/false, /*rht_sign_mask_t=*/0,
+                                         query_only);
         const DType scale_dtype = output_tensor->scale_inv.has_data()
                                       ? output_tensor->scale_inv.dtype
                                       : output_tensor->columnwise_scale_inv.dtype;
@@ -692,7 +711,7 @@ void group_quantize_bwd_helper(const NVTEGroupedTensor grad, const NVTEGroupedTe
   switch (scaling_mode) {
     case NVTE_MXFP8_1D_SCALING: {
       auto launch = [&](Tensor *scratch) {
-        mxfp8::group_quantize<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
+        dispatch_group_quantize_mxfp8<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
             grad_tensor, input_tensor, noop_tensor, output_tensor, dbias_tensor, scratch,
             &quant_config_cpp, stream);
       };
