@@ -23,6 +23,7 @@ import transformer_engine.pytorch.ops as te_ops
 from transformer_engine.pytorch.ops.basic.grouped_linear import (
     OUTPUT_BUFFER_KEY,
     GRAD_INPUT_BUFFER_KEY,
+    is_op_fuser_grouped_tensor_path_supported,
 )
 from transformer_engine.pytorch.ops.fuser import OperationFuser
 from transformer_engine.pytorch._extra_state import UNSAFE_PICKLE_EXTRA_STATE_ENV
@@ -32,6 +33,7 @@ from transformer_engine.pytorch.ops.fused import (
     BackwardAddRMSNorm,
     BackwardLinearAdd,
     BackwardLinearScale,
+    ForwardGroupedLinearScaledGLU,
     ForwardLinearBiasActivation,
     ForwardLinearBiasAdd,
     ForwardLinearScaleAdd,
@@ -5214,6 +5216,122 @@ class TestSequentialModules:
             if bias:
                 assert_close_grads(getattr(fc2, f"bias{group_idx}"), fc2_bs_ref[group_idx], **tols)
                 assert_close_grads(getattr(fc1, f"bias{group_idx}"), fc1_bs_ref[group_idx], **tols)
+
+    @pytest.mark.parametrize(
+        "quantization",
+        # NVFP4 rounds gradients stochastically, so two runs are not bitwise comparable
+        [q for q in _quantization_list if q is None or not q.startswith("nvfp4")],
+    )
+    def test_grouped_mlp_unused_rows(
+        self,
+        *,
+        quantization: Optional[str],
+        dtype: torch.dtype = torch.bfloat16,
+        device: torch.device = "cuda",
+        hidden_size: int = 128,
+        split_alignment: int = 128,  # below 256, so the cuDNN fused grouped MLP does not apply
+        unused_rows: int = 3 * 128,
+    ) -> None:
+        """GroupedLinear + ScaledSwiGLU + GroupedLinear on a buffer with rows past its groups
+
+        An expert-parallel receive buffer sized for the worst case ends with rows that
+        belong to no group (as many as a multiple of the split alignment). They hold NaN
+        here. The sequence must take the grouped activation, and every output and gradient
+        of the groups' rows must match the unfused activation bit for bit, free of NaN.
+        (tests/cpp/operator/test_scaled_activation.cu checks that the rows past the groups
+        are not written.)
+
+        """
+
+        # Split sizes and buffer size
+        split_sizes = [split_alignment * i for i in (2, 0, 3, 1)]
+        rows = sum(split_sizes)
+        total_rows = rows + unused_rows
+        split_sizes = torch.tensor(split_sizes, dtype=torch.int64, device=device)
+        group_size = split_sizes.numel()
+
+        # Skip invalid configurations
+        maybe_skip_quantization(
+            quantization, dims=(total_rows, hidden_size), device=device, dtype=dtype
+        )
+        recipe = make_recipe(quantization)
+        if not is_op_fuser_grouped_tensor_path_supported(recipe, dtype, split_alignment):
+            pytest.skip("Rows past the last group need GroupedLinear's grouped-tensor path")
+
+        # Random data, NaN past the last group
+        x = torch.empty(total_rows, hidden_size, dtype=dtype, device=device).uniform_(-0.25, 0.25)
+        probs = torch.rand(total_rows, dtype=torch.float32, device=device)
+        dy = torch.empty(total_rows, hidden_size, dtype=dtype, device=device).uniform_(-0.25, 0.25)
+        for tensor in (x, probs, dy):
+            tensor[rows:] = float("nan")
+
+        # Two copies of the operations with the same weights
+        fc1s, acts, fc2s = [], [], []
+        for _ in range(2):
+            fc1s.append(
+                te_ops.GroupedLinear(
+                    group_size,
+                    hidden_size,
+                    2 * hidden_size,
+                    bias=False,
+                    device=device,
+                    dtype=dtype,
+                    split_alignment=split_alignment,
+                )
+            )
+            acts.append(te_ops.ScaledSwiGLU())
+            fc2s.append(
+                te_ops.GroupedLinear(
+                    group_size,
+                    hidden_size,
+                    hidden_size,
+                    bias=False,
+                    device=device,
+                    dtype=dtype,
+                    split_alignment=split_alignment,
+                )
+            )
+        with torch.no_grad():
+            for group_idx in range(group_size):
+                for fcs in (fc1s, fc2s):
+                    getattr(fcs[1], f"weight{group_idx}").copy_(
+                        getattr(fcs[0], f"weight{group_idx}")
+                    )
+
+        # One sequence, which passes the groups to the activation
+        module = te_ops.Sequential(fc1s[0], acts[0], fc2s[0])
+        x_test = x.clone().requires_grad_()
+        probs_test = probs.clone().requires_grad_()
+        with te.autocast(enabled=quantization is not None, recipe=recipe):
+            y_test = module(x_test, split_sizes, probs_test, split_sizes)
+        y_test.backward(dy)
+        forward_ops = module._module_groups[0]._forward_ops
+        assert isinstance(forward_ops[0][0], ForwardGroupedLinearScaledGLU)
+
+        # Separate sequences, in which the activation covers every row
+        x_ref = x.clone().requires_grad_()
+        probs_ref = probs.clone().requires_grad_()
+        with te.autocast(enabled=quantization is not None, recipe=recipe):
+            h = te_ops.Sequential(fc1s[1])(x_ref, split_sizes)
+            h = te_ops.Sequential(acts[1])(h, probs_ref)
+            y_ref = te_ops.Sequential(fc2s[1])(h, split_sizes)
+        y_ref.backward(dy)
+
+        # The groups' rows are bitwise identical and free of NaN
+        exact = {"rtol": 0, "atol": 0}
+        for test, ref in (
+            (y_test, y_ref),
+            (x_test.grad, x_ref.grad),
+            (probs_test.grad, probs_ref.grad),
+        ):
+            assert torch.isfinite(test[:rows]).all()
+            torch.testing.assert_close(test[:rows], ref[:rows], **exact)
+        for group_idx in range(group_size):
+            for fcs in (fc1s, fc2s):
+                test = getattr(fcs[0], f"weight{group_idx}").grad
+                ref = getattr(fcs[1], f"weight{group_idx}").grad
+                assert torch.isfinite(test).all()
+                torch.testing.assert_close(test, ref, **exact)
 
     def test_grouped_mlp_nvfp4_rht_srelu(
         self,

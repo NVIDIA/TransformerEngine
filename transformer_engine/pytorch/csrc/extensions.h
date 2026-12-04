@@ -415,6 +415,11 @@ py::object group_scaled_clamped_swiglu(const at::Tensor &input_2h, const at::Ten
                                        std::optional<at::Tensor> last_dims,
                                        std::optional<at::Tensor> tensor_offsets);
 
+py::tuple group_scaled_dswiglu(const at::Tensor &grad, const at::Tensor &input_2h,
+                               const at::Tensor &prob, const size_t num_tensors,
+                               std::optional<at::Tensor> first_dims,
+                               std::optional<at::Tensor> tensor_offsets, bool compute_prob_grad);
+
 py::object nvfp4_group_quantize_with_amax(const at::Tensor &tensor, py::handle quantizer,
                                           const size_t num_tensors,
                                           std::optional<at::Tensor> first_dims,

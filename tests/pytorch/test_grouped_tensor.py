@@ -1095,6 +1095,79 @@ class TestGroupedTensor:
             )
             row += rows
 
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    @pytest.mark.parametrize("prob_dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize("split_sizes_list", [[64, 0, 37, 128], [16, 16]])
+    @pytest.mark.parametrize("unused_rows", [0, 51])
+    def test_group_scaled_swiglu_unquantized(
+        self,
+        dtype: torch.dtype,
+        prob_dtype: torch.dtype,
+        split_sizes_list: List[int],
+        unused_rows: int,
+    ) -> None:
+        """Test the unquantized grouped scaled SwiGLU and its backward.
+
+        The rows past the last group hold NaN. The groups' rows must match the dense
+        scaled_swiglu / scaled_dswiglu bit for bit, so no NaN may reach them.
+        """
+        num_tensors = len(split_sizes_list)
+        hidden = 96
+        rows = sum(split_sizes_list)
+        total_rows = rows + unused_rows
+
+        input_2h = torch.randn(total_rows, 2 * hidden, dtype=dtype, device="cuda")
+        prob = torch.rand(total_rows, dtype=prob_dtype, device="cuda")
+        grad = torch.randn(total_rows, hidden, dtype=dtype, device="cuda")
+        for tensor in (input_2h, prob, grad):
+            tensor[rows:] = float("nan")
+        first_dims = torch.tensor(split_sizes_list, dtype=torch.int64, device="cuda")
+        row_offsets = torch.zeros(num_tensors + 1, dtype=torch.int64, device="cuda")
+        row_offsets[1:] = torch.cumsum(first_dims, dim=0)
+
+        output = tex.group_scaled_swiglu(
+            input_2h,
+            prob,
+            None,
+            num_tensors,
+            first_dims=first_dims,
+            tensor_offsets=row_offsets * hidden,
+        )
+        grad_input, grad_prob = tex.group_scaled_dswiglu(
+            grad,
+            input_2h,
+            prob,
+            num_tensors,
+            first_dims=first_dims,
+            tensor_offsets=row_offsets * 2 * hidden,
+        )
+        expected_output = tex.scaled_swiglu(input_2h, prob, None, 0)
+        expected_grad_input, expected_grad_prob = tex.scaled_dswiglu(
+            grad, input_2h, prob, None, 0, True
+        )
+
+        assert output.shape == (total_rows, hidden)
+        assert grad_input.shape == input_2h.shape
+        assert grad_prob.shape == prob.shape
+        torch.testing.assert_close(output[:rows], expected_output[:rows], rtol=0, atol=0)
+        torch.testing.assert_close(grad_input[:rows], expected_grad_input[:rows], rtol=0, atol=0)
+        torch.testing.assert_close(grad_prob[:rows], expected_grad_prob[:rows], rtol=0, atol=0)
+
+        _, no_grad_prob = tex.group_scaled_dswiglu(
+            grad,
+            input_2h,
+            prob,
+            num_tensors,
+            first_dims=first_dims,
+            tensor_offsets=row_offsets * 2 * hidden,
+            compute_prob_grad=False,
+        )
+        assert no_grad_prob is None
+
+        # Varying first dims need the offsets that mark where the groups end.
+        with pytest.raises(RuntimeError):
+            tex.group_scaled_swiglu(input_2h, prob, None, num_tensors, first_dims=first_dims)
+
     @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
     def test_bgrad_group_quantize_zero_size_tensor(self) -> None:
         """Test bgrad_group_quantize handles zero-row input without error."""

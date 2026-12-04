@@ -580,6 +580,35 @@ struct ClampedSwigluArgs {
   float glu_linear_offset;
 };
 
+// Wraps a contiguous [rows, cols] CUDA tensor as an unquantized grouped tensor. With varying
+// first dims, tensor_offsets (element offsets in this tensor) mark where the groups end, which
+// may be before the last row.
+GroupedTensorWrapper make_unquantized_grouped_tensor(
+    const at::Tensor &data, const size_t num_tensors, const std::optional<at::Tensor> &first_dims,
+    const std::optional<at::Tensor> &tensor_offsets, const char *api_name) {
+  const auto rows = static_cast<size_t>(data.size(0));
+  const auto cols = static_cast<size_t>(data.size(1));
+  GroupedTensorWrapper grouped(num_tensors, std::vector<size_t>{rows, cols});
+  grouped.set_rowwise_data(data.data_ptr(), GetTransformerEngineDType(data.scalar_type()),
+                           std::vector<size_t>{rows * cols});
+  NVTE_CHECK(first_dims.has_value() == tensor_offsets.has_value(), api_name,
+             " needs first_dims and tensor_offsets together.");
+  if (first_dims.has_value()) {
+    auto check = [&](const at::Tensor &t, const char *name, const size_t numel) {
+      NVTE_CHECK(t.scalar_type() == at::kLong && t.is_contiguous() &&
+                     static_cast<size_t>(t.numel()) == numel && t.device() == data.device(),
+                 api_name, " ", name, " must be a contiguous int64 tensor with ", numel,
+                 " entries on the data's device.");
+    };
+    check(*first_dims, "first_dims", num_tensors);
+    check(*tensor_offsets, "tensor_offsets", num_tensors + 1);
+    grouped.set_first_dims(first_dims->data_ptr(), DType::kInt64, std::vector<size_t>{num_tensors});
+    grouped.set_tensor_offsets(tensor_offsets->data_ptr(), DType::kInt64,
+                               std::vector<size_t>{num_tensors + 1});
+  }
+  return grouped;
+}
+
 // Shared body of group_scaled_swiglu and group_scaled_clamped_swiglu, which differ only
 // in the nvte entry point they call at the end.
 py::object group_scaled_swiglu_impl(const char *api_name, const at::Tensor &input_2h,
@@ -591,18 +620,20 @@ py::object group_scaled_swiglu_impl(const char *api_name, const at::Tensor &inpu
   using namespace transformer_engine::pytorch::detail;
   init_extension();
 
-  // Grouped scaled SwiGLU recompute of the MoE FC2 input:
+  // Grouped scaled SwiGLU of the MoE FC2 input:
   //   input_2h : [N, 2H] ([act|gate]) in model dtype (bf16).
-  //   prob     : [N] per-token weights, model dtype (matches TE fc1_prob_tensor).
-  //   output   : columnwise MXFP8 of (silu(act) * gate) * prob, logical [N, H].
+  //   prob     : [N] per-token weights; in the model dtype with an MXFP8 quantizer (matches
+  //              TE fc1_prob_tensor).
+  //   output   : with an MXFP8 quantizer, the columnwise MXFP8 recompute of
+  //              (silu(act) * gate) * prob, logical [N, H]; without one, a plain [N, H] tensor.
   NVTE_CHECK(input_2h.dim() == 2, "group_scaled_swiglu input must be 2D [N, 2H].");
   const auto N = static_cast<size_t>(input_2h.size(0));
   const auto two_h = static_cast<size_t>(input_2h.size(1));
   NVTE_CHECK(two_h % 2 == 0, "group_scaled_swiglu input last dim must be even (=2H).");
   const size_t H = two_h / 2;
 
-  NVTE_CHECK(IsMXFP8Quantizers(quantizer.ptr()),
-             "group_scaled_swiglu only supports MXFP8 quantizers.");
+  NVTE_CHECK(quantizer.is_none() || IsMXFP8Quantizers(quantizer.ptr()),
+             "group_scaled_swiglu only supports MXFP8 quantizers or no quantizer.");
   NVTE_CHECK(input_2h.is_cuda(), "group_scaled_swiglu input must be a CUDA tensor.");
   // Both operands are handed to the kernel as raw pointers over a densely packed
   // range, so a strided view would be read as if it were contiguous.
@@ -612,7 +643,7 @@ py::object group_scaled_swiglu_impl(const char *api_name, const at::Tensor &inpu
              "group_scaled_swiglu prob must be on the same device as the input.");
   NVTE_CHECK(prob.dim() == 1 && prob.numel() == static_cast<int64_t>(N),
              "group_scaled_swiglu prob must be a 1D tensor with exactly N elements.");
-  NVTE_CHECK(prob.scalar_type() == input_2h.scalar_type(),
+  NVTE_CHECK(quantizer.is_none() || prob.scalar_type() == input_2h.scalar_type(),
              "group_scaled_swiglu prob must have the same dtype as the input (model dtype).");
 
   if (clamp.has_value()) {
@@ -642,6 +673,26 @@ py::object group_scaled_swiglu_impl(const char *api_name, const at::Tensor &inpu
   at::cuda::CUDAGuard device_guard(input_2h.device());
 
   const bool empty_input_buffer = (N == 0 || H == 0);
+
+  if (quantizer.is_none()) {
+    // Unquantized output: a plain [N, H] tensor whose rows past the groups are not written.
+    NVTE_CHECK(!clamp.has_value(), api_name, " needs an MXFP8 quantizer.");
+    NVTE_CHECK(!last_dims.has_value(), api_name, " without a quantizer takes no last_dims.");
+    auto output = at::empty({static_cast<int64_t>(N), static_cast<int64_t>(H)}, input_2h.options());
+    if (empty_input_buffer) {
+      return py::cast(output);
+    }
+    auto grouped_input = make_unquantized_grouped_tensor(input_2h, num_tensors, std::nullopt,
+                                                         std::nullopt, api_name);
+    auto grouped_output =
+        make_unquantized_grouped_tensor(output, num_tensors, first_dims, tensor_offsets, api_name);
+    auto prob_te = makeTransformerEngineTensor(prob);
+    NVTE_SCOPED_GIL_RELEASE({
+      nvte_group_scaled_swiglu(grouped_input.data(), prob_te.data(), grouped_output.data(),
+                               at::cuda::getCurrentCUDAStream());
+    });
+    return py::cast(output);
+  }
 
   auto quantizer_cpp = convert_quantizer(quantizer);
 
@@ -699,6 +750,50 @@ py::object group_scaled_clamped_swiglu(const at::Tensor &input_2h, const at::Ten
   return group_scaled_swiglu_impl("group_scaled_clamped_swiglu", input_2h, prob, quantizer,
                                   num_tensors, first_dims, last_dims, tensor_offsets,
                                   ClampedSwigluArgs{limit, alpha, glu_linear_offset});
+}
+
+py::tuple group_scaled_dswiglu(const at::Tensor &grad, const at::Tensor &input_2h,
+                               const at::Tensor &prob, const size_t num_tensors,
+                               std::optional<at::Tensor> first_dims,
+                               std::optional<at::Tensor> tensor_offsets, bool compute_prob_grad) {
+  init_extension();
+  constexpr const char *api_name = "group_scaled_dswiglu";
+  NVTE_CHECK(input_2h.dim() == 2 && input_2h.size(1) % 2 == 0, api_name,
+             " input must be 2D [N, 2H].");
+  const auto N = input_2h.size(0);
+  const auto H = input_2h.size(1) / 2;
+  NVTE_CHECK(grad.dim() == 2 && grad.size(0) == N && grad.size(1) == H, api_name,
+             " grad must be [N, H].");
+  NVTE_CHECK(prob.dim() == 1 && prob.numel() == N, api_name,
+             " prob must be a 1D tensor with N elements.");
+  for (const at::Tensor *t : {&grad, &input_2h, &prob}) {
+    NVTE_CHECK(t->is_cuda() && t->is_contiguous() && t->device() == input_2h.device(), api_name,
+               " tensors must be contiguous and on one CUDA device.");
+  }
+  at::cuda::CUDAGuard device_guard(input_2h.device());
+
+  auto grad_input = at::empty_like(input_2h);
+  auto grad_prob = compute_prob_grad ? at::empty_like(prob) : at::Tensor();
+  if (N == 0 || H == 0) {
+    return py::make_tuple(grad_input, compute_prob_grad ? py::cast(grad_prob) : py::none());
+  }
+  auto grouped_grad =
+      make_unquantized_grouped_tensor(grad, num_tensors, std::nullopt, std::nullopt, api_name);
+  auto grouped_input =
+      make_unquantized_grouped_tensor(input_2h, num_tensors, std::nullopt, std::nullopt, api_name);
+  auto grouped_grad_input = make_unquantized_grouped_tensor(grad_input, num_tensors, first_dims,
+                                                            tensor_offsets, api_name);
+  auto prob_te = makeTransformerEngineTensor(prob);
+  std::optional<TensorWrapper> grad_prob_te;
+  if (compute_prob_grad) {
+    grad_prob_te.emplace(makeTransformerEngineTensor(grad_prob));
+  }
+  NVTE_SCOPED_GIL_RELEASE({
+    nvte_group_scaled_dswiglu(
+        grouped_grad.data(), grouped_input.data(), prob_te.data(), grouped_grad_input.data(),
+        compute_prob_grad ? grad_prob_te->data() : nullptr, at::cuda::getCurrentCUDAStream());
+  });
+  return py::make_tuple(grad_input, compute_prob_grad ? py::cast(grad_prob) : py::none());
 }
 
 py::object nvfp4_group_quantize_with_amax(const at::Tensor &tensor, py::handle quantizer,
