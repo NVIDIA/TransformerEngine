@@ -67,7 +67,7 @@ void nvte_group_gelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, cu
 
 /*! \brief Workspace-aware variant of nvte_group_gelu.
  *
- *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *  Uses the workspace contract of nvte_group_quantize_v2.
  *
  *  \param[in] input Input grouped tensor.
  *  \param[in,out] output Output grouped tensor.
@@ -101,7 +101,7 @@ void nvte_group_silu(const NVTEGroupedTensor input, NVTEGroupedTensor output, cu
 
 /*! \brief Workspace-aware variant of nvte_group_silu.
  *
- *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *  Uses the workspace contract of nvte_group_quantize_v2.
  *
  *  \param[in] input Input grouped tensor.
  *  \param[in,out] output Output grouped tensor.
@@ -180,7 +180,7 @@ void nvte_group_relu(const NVTEGroupedTensor input, NVTEGroupedTensor output, cu
 
 /*! \brief Workspace-aware variant of nvte_group_relu.
  *
- *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *  Uses the workspace contract of nvte_group_quantize_v2.
  *
  *  \param[in] input Input grouped tensor.
  *  \param[in,out] output Output grouped tensor.
@@ -214,7 +214,7 @@ void nvte_group_qgelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, c
 
 /*! \brief Workspace-aware variant of nvte_group_qgelu.
  *
- *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *  Uses the workspace contract of nvte_group_quantize_v2.
  *
  *  \param[in] input Input grouped tensor.
  *  \param[in,out] output Output grouped tensor.
@@ -248,7 +248,7 @@ void nvte_group_srelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, c
 
 /*! \brief Workspace-aware variant of nvte_group_srelu.
  *
- *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *  Uses the workspace contract of nvte_group_quantize_v2.
  *
  *  \param[in] input Input grouped tensor.
  *  \param[in,out] output Output grouped tensor.
@@ -286,7 +286,7 @@ void nvte_group_dgelu(const NVTEGroupedTensor grad, const NVTEGroupedTensor inpu
 
 /*! \brief Workspace-aware variant of nvte_group_dgelu.
  *
- *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *  Uses the workspace contract of nvte_group_quantize_v2.
  *
  *  \param[in] grad Incoming grouped gradient.
  *  \param[in] input Input grouped tensor.
@@ -325,7 +325,7 @@ void nvte_group_dsilu(const NVTEGroupedTensor grad, const NVTEGroupedTensor inpu
 
 /*! \brief Workspace-aware variant of nvte_group_dsilu.
  *
- *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *  Uses the workspace contract of nvte_group_quantize_v2.
  *
  *  \param[in] grad Incoming grouped gradient.
  *  \param[in] input Input grouped tensor.
@@ -364,7 +364,7 @@ void nvte_group_drelu(const NVTEGroupedTensor grad, const NVTEGroupedTensor inpu
 
 /*! \brief Workspace-aware variant of nvte_group_drelu.
  *
- *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *  Uses the workspace contract of nvte_group_quantize_v2.
  *
  *  \param[in] grad Incoming grouped gradient.
  *  \param[in] input Input grouped tensor.
@@ -403,7 +403,7 @@ void nvte_group_dqgelu(const NVTEGroupedTensor grad, const NVTEGroupedTensor inp
 
 /*! \brief Workspace-aware variant of nvte_group_dqgelu.
  *
- *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *  Uses the workspace contract of nvte_group_quantize_v2.
  *
  *  \param[in] grad Incoming grouped gradient.
  *  \param[in] input Input grouped tensor.
@@ -442,7 +442,7 @@ void nvte_group_dsrelu(const NVTEGroupedTensor grad, const NVTEGroupedTensor inp
 
 /*! \brief Workspace-aware variant of nvte_group_dsrelu.
  *
- *  Uses the query/allocate/execute protocol of nvte_group_quantize_v2.
+ *  Uses the workspace contract of nvte_group_quantize_v2.
  *
  *  \param[in] grad Incoming grouped gradient.
  *  \param[in] input Input grouped tensor.

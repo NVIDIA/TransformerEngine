@@ -23,7 +23,7 @@ executing. Allocate the buffer, set its data pointer, and call the operation aga
    nvte_group_quantize_v2(input, output, workspace.data(), config, stream);
 
 ``framework_allocate`` represents allocation through the application or
-framework. The allocation must satisfy the operation's documented alignment
-requirements; this example uses 128-byte alignment.
+framework. This example uses 128-byte alignment. See the workspace contract
+of ``nvte_group_quantize_v2`` for alignment, reuse, and lifetime requirements.
 
 .. doxygenfile:: cast.h
