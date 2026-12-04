@@ -83,8 +83,7 @@ struct FusedAttnConfig {
   size_t bias_seqlen_kv = 0;
 
   // ============================================================================
-  // Internal fields: not part of attr_sizes[] or NVTEFusedAttnConfigAttribute, and
-  // unreachable from nvte_set_fused_attn_config_attribute, hence "internal".
+  // Internal fields: filled in by derive() rather than set by the caller, hence "internal".
   //
   // - Keyed: do participate in operator<, and can distinguish graphs in the cache,
   //   e.g. device_id;
@@ -145,61 +144,6 @@ struct FusedAttnConfig {
   DType ragged_offset_type_bwd = DType::kInt32;
   RaggedOffsetMultipliers ragged_offset_mults;
 
-  static constexpr size_t attr_sizes[] = {
-      // Basic attention settings
-      sizeof(uint8_t),            // is_training
-      sizeof(uint8_t),            // deterministic
-      sizeof(uint8_t),            // cuda_graph
-      sizeof(uint8_t),            // return_max_logit
-      sizeof(NVTE_Mask_Type),     // attn_mask_type
-      sizeof(NVTE_Bias_Type),     // bias_type
-      sizeof(int64_t),            // window_size_left
-      sizeof(int64_t),            // window_size_right
-      sizeof(uint8_t),            // bottom_right_diagonal
-      sizeof(NVTE_Softmax_Type),  // softmax_type
-      sizeof(NVTEScalingMode),    // scaling_mode
-      sizeof(float),              // dropout
-      sizeof(float),              // attn_scale
-      // Tensor types
-      sizeof(NVTEDType),  // qkv_dtype
-      sizeof(NVTEDType),  // o_dtype
-      sizeof(NVTEDType),  // do_dtype
-      sizeof(NVTEDType),  // dqkv_dtype
-      // Tensor layouts
-      sizeof(NVTE_QKV_Layout),  // qkv_layout
-      sizeof(NVTE_QKV_Format),  // o_format
-      sizeof(NVTE_QKV_Format),  // do_format
-      sizeof(NVTE_QKV_Layout),  // dqkv_layout
-      sizeof(NVTE_QKV_Format),  // qkv_scale_inv_format
-      sizeof(NVTE_QKV_Format),  // do_scale_inv_format
-      // Tensor dimensions
-      sizeof(size_t),  // batch_size
-      sizeof(size_t),  // num_attn_heads
-      sizeof(size_t),  // num_gqa_groups
-      sizeof(size_t),  // head_dim_qk
-      sizeof(size_t),  // head_dim_v
-      sizeof(size_t),  // max_seqlen_q
-      sizeof(size_t),  // max_seqlen_kv
-      sizeof(size_t),  // num_tokens_q
-      sizeof(size_t),  // num_tokens_kv
-      // Paged KV dimensions
-      sizeof(size_t),  // num_pages_k
-      sizeof(size_t),  // num_pages_v
-      sizeof(size_t),  // page_size_k
-      sizeof(size_t),  // page_size_v
-      sizeof(size_t),  // max_pages_per_seq_k
-      sizeof(size_t),  // max_pages_per_seq_v
-      // Bias dimensions
-      sizeof(size_t),  // bias_batch_size
-      sizeof(size_t),  // bias_num_heads
-      sizeof(size_t),  // bias_seqlen_q
-      sizeof(size_t),  // bias_seqlen_kv
-  };
-
-  static_assert(sizeof(attr_sizes) / sizeof(attr_sizes[0]) == kNVTEFusedAttnConfigNumAttributes,
-                "attr_sizes must have one entry per NVTEFusedAttnConfigAttribute; add the size of "
-                "the new attribute alongside its enumerator.");
-
   bool operator<(const FusedAttnConfig &rhs) const {
     return std::tie(is_training, deterministic, cuda_graph, return_max_logit, attn_mask_type,
                     bias_type, window_size_left, window_size_right, bottom_right_diagonal,
@@ -243,16 +187,6 @@ struct FusedAttnConfig {
   std::string to_string() const;
 };
 
-inline const FusedAttnConfig *get_fused_attn_config(NVTEFusedAttnConfig config) {
-  NVTE_CHECK(config != nullptr, "NVTEFusedAttnConfig must not be NULL.");
-  return reinterpret_cast<const FusedAttnConfig *>(config);
-}
-
-inline FusedAttnConfig *get_fused_attn_config_mutable(NVTEFusedAttnConfig config) {
-  NVTE_CHECK(config != nullptr, "NVTEFusedAttnConfig must not be NULL.");
-  return reinterpret_cast<FusedAttnConfig *>(config);
-}
-
 struct FusedAttnFwdParams {
   // Input tensors
   NVTETensor Q = nullptr;
@@ -295,65 +229,12 @@ struct FusedAttnFwdParams {
   NVTETensor workspace = nullptr;
   cudaStream_t stream = nullptr;
 
-  static constexpr size_t attr_sizes[] = {
-      // Tensor handles
-      sizeof(NVTETensor),        // Q
-      sizeof(NVTETensor),        // K
-      sizeof(NVTETensor),        // V
-      sizeof(NVTETensor),        // Bias
-      sizeof(NVTETensor),        // SoftmaxOffset
-      sizeof(NVTETensor),        // S
-      sizeof(NVTETensor),        // O
-      sizeof(NVTETensorPack *),  // Aux_CTX_Tensors
-      sizeof(NVTETensor),        // cu_seqlens_q
-      sizeof(NVTETensor),        // cu_seqlens_kv
-      sizeof(NVTETensor),        // cu_seqlens_q_padded
-      sizeof(NVTETensor),        // cu_seqlens_kv_padded
-      sizeof(NVTETensor),        // page_table_k
-      sizeof(NVTETensor),        // page_table_v
-      sizeof(NVTETensor),        // rng_state
-      // Configuration knobs
-      sizeof(uint8_t),            // is_training
-      sizeof(uint8_t),            // cuda_graph
-      sizeof(uint8_t),            // return_max_logit
-      sizeof(NVTE_Mask_Type),     // attn_mask_type
-      sizeof(NVTE_Bias_Type),     // bias_type
-      sizeof(int64_t),            // window_size_left
-      sizeof(int64_t),            // window_size_right
-      sizeof(uint8_t),            // bottom_right_diagonal
-      sizeof(NVTE_Softmax_Type),  // softmax_type
-      sizeof(float),              // dropout
-      sizeof(float),              // attn_scale
-      sizeof(NVTE_QKV_Layout),    // qkv_layout
-      sizeof(NVTE_QKV_Format),    // o_format
-      sizeof(NVTE_QKV_Format),    // qkv_scale_inv_format
-      sizeof(size_t),             // max_seqlen_q
-      sizeof(size_t),             // max_seqlen_kv
-      // Workspace and stream
-      sizeof(NVTETensor),    // workspace
-      sizeof(cudaStream_t),  // stream
-  };
-
-  static_assert(sizeof(attr_sizes) / sizeof(attr_sizes[0]) == kNVTEFusedAttnFwdParamsNumAttributes,
-                "attr_sizes must have one entry per NVTEFusedAttnFwdParamsAttribute; add the size "
-                "of the new attribute alongside its enumerator.");
-
   // Build a FusedAttnConfig from the scalar "knobs" carried here (e.g. attn_mask_type, bias_type)
   // and the fields derived from the tensor handles (dtypes, dims, scaling mode, paged-KV and bias
   // broadcast shapes). Returns the real execution config; call FusedAttnConfig::make_cache_key on
   // it to obtain the normalized cuDNN graph-cache key.
   FusedAttnConfig make_config() const;
 };
-
-inline const FusedAttnFwdParams *get_fused_attn_fwd_params(NVTEFusedAttnFwdParams params) {
-  NVTE_CHECK(params != nullptr, "NVTEFusedAttnFwdParams must not be NULL.");
-  return reinterpret_cast<const FusedAttnFwdParams *>(params);
-}
-
-inline FusedAttnFwdParams *get_fused_attn_fwd_params_mutable(NVTEFusedAttnFwdParams params) {
-  NVTE_CHECK(params != nullptr, "NVTEFusedAttnFwdParams must not be NULL.");
-  return reinterpret_cast<FusedAttnFwdParams *>(params);
-}
 
 struct FusedAttnBwdParams {
   // Input tensors
@@ -399,69 +280,12 @@ struct FusedAttnBwdParams {
   NVTETensor workspace = nullptr;
   cudaStream_t stream = nullptr;
 
-  static constexpr size_t attr_sizes[] = {
-      // Tensor handles
-      sizeof(NVTETensor),              // Q
-      sizeof(NVTETensor),              // K
-      sizeof(NVTETensor),              // V
-      sizeof(NVTETensor),              // O
-      sizeof(NVTETensor),              // dO
-      sizeof(NVTETensor),              // S
-      sizeof(NVTETensor),              // dP
-      sizeof(const NVTETensorPack *),  // Aux_CTX_Tensors
-      sizeof(NVTETensor),              // dQ
-      sizeof(NVTETensor),              // dK
-      sizeof(NVTETensor),              // dV
-      sizeof(NVTETensor),              // dBias
-      sizeof(NVTETensor),              // dSoftmaxOffset
-      sizeof(NVTETensor),              // cu_seqlens_q
-      sizeof(NVTETensor),              // cu_seqlens_kv
-      sizeof(NVTETensor),              // cu_seqlens_q_padded
-      sizeof(NVTETensor),              // cu_seqlens_kv_padded
-      // Configuration knobs
-      sizeof(uint8_t),            // deterministic
-      sizeof(uint8_t),            // cuda_graph
-      sizeof(NVTE_Mask_Type),     // attn_mask_type
-      sizeof(NVTE_Bias_Type),     // bias_type
-      sizeof(int64_t),            // window_size_left
-      sizeof(int64_t),            // window_size_right
-      sizeof(uint8_t),            // bottom_right_diagonal
-      sizeof(NVTE_Softmax_Type),  // softmax_type
-      sizeof(float),              // dropout
-      sizeof(float),              // attn_scale
-      sizeof(NVTE_QKV_Layout),    // qkv_layout
-      sizeof(NVTE_QKV_Format),    // o_format
-      sizeof(NVTE_QKV_Format),    // do_format
-      sizeof(NVTE_QKV_Layout),    // dqkv_layout
-      sizeof(NVTE_QKV_Format),    // qkv_scale_inv_format
-      sizeof(NVTE_QKV_Format),    // do_scale_inv_format
-      sizeof(size_t),             // max_seqlen_q
-      sizeof(size_t),             // max_seqlen_kv
-      // Workspace and stream
-      sizeof(NVTETensor),    // workspace
-      sizeof(cudaStream_t),  // stream
-  };
-
-  static_assert(sizeof(attr_sizes) / sizeof(attr_sizes[0]) == kNVTEFusedAttnBwdParamsNumAttributes,
-                "attr_sizes must have one entry per NVTEFusedAttnBwdParamsAttribute; add the size "
-                "of the new attribute alongside its enumerator.");
-
   // Build a FusedAttnConfig from the scalar "knobs" carried here (e.g. attn_mask_type, bias_type)
   // and the fields derived from the tensor handles (e.g. dtypes, dims, scaling mode and bias broadcast
   // shape). Returns the real execution config; call FusedAttnConfig::make_cache_key on it to
   // obtain the normalized cuDNN graph-cache key.
   FusedAttnConfig make_config() const;
 };
-
-inline const FusedAttnBwdParams *get_fused_attn_bwd_params(NVTEFusedAttnBwdParams params) {
-  NVTE_CHECK(params != nullptr, "NVTEFusedAttnBwdParams must not be NULL.");
-  return reinterpret_cast<const FusedAttnBwdParams *>(params);
-}
-
-inline FusedAttnBwdParams *get_fused_attn_bwd_params_mutable(NVTEFusedAttnBwdParams params) {
-  NVTE_CHECK(params != nullptr, "NVTEFusedAttnBwdParams must not be NULL.");
-  return reinterpret_cast<FusedAttnBwdParams *>(params);
-}
 
 }  // namespace fused_attn
 }  // namespace transformer_engine
