@@ -321,11 +321,6 @@ def _optional_rows_view(t, rows, cols):
 def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
     """MXFP8 FC2 data gradient with the columnwise forward weight [experts, k, n] read N-major,
     SwiGLU backward in the epilogue, and the forward activation recomputed columnwise."""
-    if cfg.h and is_sm107():
-        raise NotImplementedError(
-            "The SM 10.7 MXFP8 dGLU kernel (cuDNN FE moe_blockscaled_grouped_gemm_dglu_rubin) has"
-            " no h output, the recomputed columnwise forward activation."
-        )
     kernel, (rows, k, n, experts, num_clusters), tail = _prologue(cfg)
     n_slots = dprob_n_slots(n) if cfg.deterministic else 1
 
@@ -349,8 +344,8 @@ def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
     def launch_rubin(
         a, b, sfb, sfa, c, d, d_col, sfd_row, sfd_col, h, sfh_col, dprob, expert_row_ends, alpha,
         prob, norm_const, workspace, stream,
-    ):  # fmt: skip  # pylint: disable=unused-argument
-        # The SM 10.7 kernel takes the SwiGLU linear offset ahead of dbias and has no h output.
+    ):  # fmt: skip
+        # The SM 10.7 kernel takes the SwiGLU linear offset ahead of dbias.
         weight = weight_view(b, n, k, experts, n_major=True)
         dprob_out = _dprob_view(cfg, dprob, rows, n_slots)
         kernel(
@@ -359,6 +354,7 @@ def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
             rows_view(d, rows, 2 * n), _optional_rows_view(d_col, rows, 2 * n), sfa, sfd_row,
             sfd_col, None, norm_const, expert_row_ends, alpha, alpha, prob_view(prob, rows),
             dprob_out, cutlass.Float32(0.0), None, num_clusters, stream,
+            h_tensor=_optional_rows_view(h, rows, n), sfh_col_tensor=sfh_col,
         )  # fmt: skip
 
     row_ends, alpha, prob, workspace = tail
