@@ -514,50 +514,6 @@ void nvte_multi_tensor_pad_last_dim(NVTETensor *inputs, NVTETensor *outputs, siz
 
 #ifdef __cplusplus
 }  // extern "C"
-
-#include <array>
-#include <cstddef>
-#include <utility>
-
-/*! \brief Parses a QKV tensor shape into canonical (b, h, s, d, t) dimensions
- *         and converts between QKV formats.
- */
-class AttentionShape {
- public:
-  inline AttentionShape(NVTE_QKV_Format fmt, const size_t *shape) : canonical_{} {
-    auto [ndim, order] = dim_order(fmt);
-    for (size_t i = 0; i < ndim; ++i) canonical_[order[i]] = shape[i];
-  }
-
-  size_t b() const { return canonical_[0]; }
-  size_t h() const { return canonical_[1]; }
-  size_t s() const { return canonical_[2]; }
-  size_t d() const { return canonical_[3]; }
-  size_t t() const { return canonical_[4]; }
-
-  inline void to_format(NVTE_QKV_Format dst_fmt, size_t *dst_shape) const {
-    auto [ndim, order] = dim_order(dst_fmt);
-    for (size_t i = 0; i < ndim; ++i) dst_shape[i] = canonical_[order[i]];
-  }
-
- private:
-  static inline std::pair<size_t, std::array<int, 4>> dim_order(NVTE_QKV_Format fmt) {
-    switch (fmt) {
-      case NVTE_QKV_Format::NVTE_BSHD:
-        return {4, {0, 2, 1, 3}};  // b s h d
-      case NVTE_QKV_Format::NVTE_SBHD:
-        return {4, {2, 0, 1, 3}};  // s b h d
-      case NVTE_QKV_Format::NVTE_BHSD:
-        return {4, {0, 1, 2, 3}};  // b h s d
-      case NVTE_QKV_Format::NVTE_THD:
-        return {3, {4, 1, 3, -1}};  // t h d
-      default:
-        return {0, {}};
-    }
-  }
-  size_t canonical_[5] = {};
-};
-
 #endif  // __cplusplus
 
 #endif
