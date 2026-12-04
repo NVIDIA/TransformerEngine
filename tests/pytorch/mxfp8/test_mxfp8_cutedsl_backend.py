@@ -23,6 +23,12 @@ import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
 
 from transformer_engine.common import _get_shared_object_file
+from transformer_engine.common.CuTeDSL.cast.mxfp8.group_quantize_mxfp8_common import (
+    SAME_BOTH_DIMS,
+    VARYING_BOTH_DIMS,
+    VARYING_FIRST_DIM,
+    VARYING_LAST_DIM,
+)
 from transformer_engine.common.CuTeDSL.utils import device_compute_capability
 from transformer_engine.pytorch import MXFP8Quantizer
 
@@ -57,6 +63,9 @@ MATRIX_SIZES = [
     # M is 32- but not 64-divisible, so the last CTA's block hangs past M and num_tiles
     # clamps it. Covers the clamp that makes TILE_ROWS (not TILE_ROWS*NUM_TILES) the bound.
     (96, 128),
+    # Whole 32x256 tiles but an odd row-tile count: the register-resident kernel's last 64-row
+    # dbias chunk has a single tile.
+    (96, 2048),
 ]
 # (block_rows, block_cols): (1,32)=rowwise, (32,1)=colwise, (32,32)=both.
 ROW, COL, BOTH = (1, 32), (32, 1), (32, 32)
@@ -236,7 +245,7 @@ def get_cfg_key(method, act, in_dtype, fp8_dtype, rowwise, colwise, swizzled, us
     # with_amax is hardcoded to False for now because currently MXFP8 quantizers never allocate an amax
     flags = (rowwise, colwise, swizzled, False, with_dbias, with_dact, with_act, use_2d_quant)
     major, minor = device_compute_capability()
-    return (
+    key = (
         f"cutedsl_mxfp8_sm{major * 10 + minor}_"
         + DTYPE_TO_STR[in_dtype]
         + "_"
@@ -246,6 +255,15 @@ def get_cfg_key(method, act, in_dtype, fp8_dtype, rowwise, colwise, swizzled, us
         + "_"
         + desc
     )
+    # Kernels that read a BF16 activation table carry its layout in the name.
+    if (
+        in_dtype == torch.bfloat16
+        and desc in ("gelu", "silu", "dgelu", "dsilu")
+        and int(os.getenv("NVTE_ACTIVATION_TABLE") or 0)
+    ):
+        exact = desc == "dsilu" and int(os.getenv("NVTE_ACTIVATION_TABLE_EXACT_DSILU") or 0)
+        key += "_table_exact" if exact else "_table_default"
+    return key
 
 
 def extract_quantized_output(out, rowwise, columnwise, swizzled):
@@ -284,15 +302,18 @@ def run_test_case(
     swizzled=False,
     input_offset=0,
     use_2d_quant=False,
+    x=None,
 ):
     """Assert the CuTeDSL and CUDA backends produce bit-identical outputs for the
     same input and config. input_offset (in elements) shifts x's data pointer past the
-    start of its allocation, to test misaligned inputs.
+    start of its allocation, to test misaligned inputs. x, if given, replaces the generated input.
     """
     M, N = shape
     rowwise = block_size[1] != 1
     columnwise = block_size[0] != 1
-    x, act_input = generate_inputs(M, N, in_dtype)
+    generated_x, act_input = generate_inputs(M, N, in_dtype)
+    if x is None:
+        x = generated_x
     if input_offset:
         buf = torch.empty(input_offset + M * N, dtype=in_dtype, device="cuda")
         x = buf[input_offset:].view(M, N).copy_(x)
@@ -415,22 +436,22 @@ def test_dtypes(swizzled, method, act, fp8_dtype, in_dtype):
 # NVTE_ENABLE_CUTEDSL_BACKEND=1.
 # (name, shape representation in the config key, per-member shapes)
 GROUP_CASES = [
-    ("same_both", "sbd", [(256, 512)] * 3),
-    ("single_member", "sbd", [(384, 384)]),
+    ("same_both", SAME_BOTH_DIMS, [(256, 512)] * 3),
+    ("single_member", SAME_BOTH_DIMS, [(384, 384)]),
     # N is 32- but not 128-divisible, so the rowwise and colwise scales carry zeroed padding.
-    ("same_both_n96", "sbd", [(128, 96)] * 2),
-    ("varying_first", "vfd", [(128, 256), (384, 256), (256, 256)]),
-    ("varying_first_n160", "vfd", [(128, 160), (256, 160)]),
+    ("same_both_n96", SAME_BOTH_DIMS, [(128, 96)] * 2),
+    ("varying_first", VARYING_FIRST_DIM, [(128, 256), (384, 256), (256, 256)]),
+    ("varying_first_n160", VARYING_FIRST_DIM, [(128, 160), (256, 160)]),
     # Partial 32-element blocks (e.g. N=144) are covered by the C++ grouped tests;
     # the PyTorch MXFP8 quantizer requires dimensions divisible by 32.
-    ("varying_last", "vld", [(256, 128), (256, 384), (256, 256)]),
-    ("varying_both", "vbd", [(128, 256), (256, 128), (384, 512)]),
+    ("varying_last", VARYING_LAST_DIM, [(256, 128), (256, 384), (256, 256)]),
+    ("varying_both", VARYING_BOTH_DIMS, [(128, 256), (256, 128), (384, 512)]),
     # Multiple chunks in both dimensions, including a final half-width 128-column strip.
-    ("varying_both_multichunk", "vbd", [(128, 128), (256, 384), (384, 640)]),
-    ("varying_first_empty", "vfd", [(128, 256), (0, 256), (384, 256)]),
-    ("varying_both_empty", "vbd", [(128, 128), (0, 256), (256, 384)]),
+    ("varying_both_multichunk", VARYING_BOTH_DIMS, [(128, 128), (256, 384), (384, 640)]),
+    ("varying_first_empty", VARYING_FIRST_DIM, [(128, 256), (0, 256), (384, 256)]),
+    ("varying_both_empty", VARYING_BOTH_DIMS, [(128, 128), (0, 256), (256, 384)]),
 ]
-SINGLE_TENSOR_GROUP_CASES = [c for c in GROUP_CASES if c[1] in ("sbd", "vfd")]
+SINGLE_TENSOR_GROUP_CASES = [c for c in GROUP_CASES if c[1] in (SAME_BOTH_DIMS, VARYING_FIRST_DIM)]
 get_group_case_id = lambda c: c[0]
 
 
@@ -619,7 +640,7 @@ def test_group_noop(cutedsl):
         set_cutedsl_backend(False)
     if cutedsl:
         assert_group_cutedsl_registered(
-            "sbd", torch.bfloat16, tex.DType.kFloat8E4M3, True, True, False, False
+            SAME_BOTH_DIMS, torch.bfloat16, tex.DType.kFloat8E4M3, True, True, False, False
         )
     for name, first_bytes in first.items():
         assert torch.equal(skipped[name], first_bytes), f"{name} changed under a set noop flag"
@@ -693,6 +714,27 @@ def test_specialized_kernels(shape, block_size, in_dtype, swizzled, input_offset
         tex.DType.kFloat8E4M3,
         swizzled,
         input_offset,
+    )
+
+
+@pytest.mark.parametrize("shape", [(512, 1024), (512, 768)], ids=get_shape_id)
+@pytest.mark.parametrize("block_size", [BOTH, COL], ids=get_block_id)
+@pytest.mark.parametrize("swizzled", SWIZZLE_MODES, ids=get_swizzle_id)
+def test_silu_fast_reciprocal_rows(monkeypatch, swizzled, block_size, shape):
+    """SiLU forward without a table on the register-resident kernel: a thread row takes the
+    sigmoid's fast reciprocal only if all its values are at least -80, and -100 changes the result
+    on that path. Each 16 columns of a row hold one -100, at another position in each of 16
+    consecutive rows, so the row check must read every value. N = 1024 runs 512-column tiles,
+    N = 768 256-column tiles."""
+    monkeypatch.setenv("NVTE_ACTIVATION_TABLE", "0")
+    M, N = shape
+    x, _ = generate_inputs(M, N, torch.bfloat16)
+    rows = torch.arange(M, device="cuda").unsqueeze(1)
+    cols = torch.arange(N, device="cuda")
+    x = x.masked_fill(cols % 16 == rows % 16, -100.0)
+    silu = next(a for a in ACTIVATIONS if a["name"] == "SiLU")
+    run_test_case(
+        "CAST_ACT", silu, shape, block_size, torch.bfloat16, tex.DType.kFloat8E4M3, swizzled, x=x
     )
 
 

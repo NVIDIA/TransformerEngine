@@ -100,6 +100,10 @@ class MXFP8GroupQuantizeG2RKernel(MXFP8GroupQuantizeKernelBase):
             # The common cols must tile exactly; VARYING_LAST_DIM / VARYING_BOTH_DIMS members
             # are 128-aligned by the grouped kernels' contract and use 128-wide tiles.
             eligible = eligible and mX.shape[1] % self.TILE_COLS == 0
+        if cutlass.const_expr(self.SAME_BOTH_DIMS):
+            # The dispatcher only guarantees 32-row members for SAME_BOTH_DIMS with compact
+            # scales; the general kernel handles those by tiling the stacked rows.
+            eligible = eligible and (Int64(mX.shape[0]) // Int64(num_tensors)) % 128 == 0
         return eligible
 
     @cute.jit
@@ -247,10 +251,18 @@ class MXFP8GroupQuantizeG2RKernel(MXFP8GroupQuantizeKernelBase):
             ROWWISE=cfg.ROWWISE,
             COLWISE=cfg.COLWISE,
             ACTIVATION=None,
+            ACTIVATION_TABLE="none",
+            sTable=None,
+            sDbias=None,
+            EDGE=False,
+            rows_valid=Int32(self.TILE_ROWS),
+            cols_valid=Int32(self.TILE_COLS),
+            WITH_AMAX=False,
             WITH_ACT=False,
             WITH_DACT=False,
             DTYPE=cfg.DTYPE,
             FP8_DTYPE=cfg.FP8_DTYPE,
+            MAX_NORM_RCP=cfg.MAX_NORM_RCP,
             WITH_GEMM_SWIZZLED_SCALES=cfg.WITH_GEMM_SWIZZLED_SCALES,
             CTA_THREADS_Y=self._CTA_THREADS_Y,
             CTA_THREADS_X=self._CTA_THREADS_X,

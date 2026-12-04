@@ -39,8 +39,10 @@ inline const char *shape_rep_to_str(ShapeRepresentation shape_rep) {
       return "vfd";
     case ShapeRepresentation::VARYING_LAST_DIM:
       return "vld";
-    default:
+    case ShapeRepresentation::VARYING_BOTH_DIMS:
       return "vbd";
+    default:
+      NVTE_ERROR("Unsupported grouped tensor shape representation.");
   }
 }
 
@@ -66,7 +68,7 @@ struct MXFP8GroupQuantConfig {
   uint32_t to_id() const {
     static_assert(static_cast<uint32_t>(DType::kNumTypes) <= 16,
                   "DType no longer fits in the 4 bits to_id() gives it.");
-    static_assert(ShapeRepresentation::VARYING_BOTH_DIMS < 4,
+    static_assert(ShapeRepresentation::kNumShapeRepresentations <= 4,
                   "ShapeRepresentation no longer fits in the 2 bits to_id() gives it.");
     static_assert(static_cast<uint32_t>(Activation::kNumTypes) <= 64,
                   "Activation no longer fits in the 6 bits to_id() gives it.");
@@ -350,12 +352,18 @@ bool mxfp8_group_quantize_cutedsl(const GroupedTensor *input_tensor,
     }
 
     if (shape_rep == ShapeRepresentation::SAME_BOTH_DIMS) {
-      // The kernel tiles the stacked rows without tensor boundaries, which matches the CUDA
-      // kernel's per-tensor tiling only when every member's rows are a multiple of its
-      // 128-row chunk. mxfp8::group_quantize raises for a non-integral row count.
+      // The kernel tiles the stacked rows without tensor boundaries. With compact scales this
+      // matches the CUDA kernel's per-tensor tiling as long as no 32-row scale block straddles
+      // two members. GEMM-swizzled scales are padded per member and the dbias partials are
+      // reduced per 128-row job, so those need members aligned to the 128-row chunk.
+      // mxfp8::group_quantize raises for a non-integral row count.
       const size_t first_logical_dim = input_tensor->logical_shape.data[0];
-      if (first_logical_dim % num_tensors != 0 || (first_logical_dim / num_tensors) % 128 != 0) {
-        report_cutedsl_not_chosen("the rows of each group member are not a multiple of 128.");
+      const size_t row_alignment =
+          (IS_DBIAS || output_tensor->with_gemm_swizzled_scales) ? 128 : 32;
+      if (first_logical_dim % num_tensors != 0 ||
+          (first_logical_dim / num_tensors) % row_alignment != 0) {
+        report_cutedsl_not_chosen("the rows of each group member are not a multiple of ",
+                                  row_alignment, ".");
         return false;
       }
     } else if (!output_tensor->tensor_offsets.has_data()) {

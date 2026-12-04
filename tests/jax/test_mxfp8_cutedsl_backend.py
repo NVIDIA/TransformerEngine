@@ -21,6 +21,9 @@ pytest.importorskip("cutlass")
 from utils import assert_allclose
 
 from transformer_engine.common import _get_shared_object_file
+from transformer_engine.common.CuTeDSL.cast.mxfp8.group_quantize_mxfp8_common import (
+    VARYING_FIRST_DIM,
+)
 from transformer_engine.common.CuTeDSL.utils import device_compute_capability
 from transformer_engine.jax import cpp_extensions as tex
 from transformer_engine.jax.cpp_extensions.activation import ActivationParams
@@ -177,7 +180,7 @@ def get_cfg_key(method, act_desc, in_dtype, fp8_dtype, q_layout):
     # trailing False is use_2d_quantization; JAX never requests 2D block scaling
     flags = (True, q_layout.has_colwise, False, False, with_dbias, with_dact, with_act, False)
     major, minor = device_compute_capability()
-    return (
+    key = (
         f"cutedsl_mxfp8_sm{major * 10 + minor}_"
         + DTYPE_TO_STR[in_dtype]
         + "_"
@@ -187,6 +190,15 @@ def get_cfg_key(method, act_desc, in_dtype, fp8_dtype, q_layout):
         + "_"
         + desc
     )
+    # Kernels that read a BF16 activation table carry its layout in the name.
+    if (
+        in_dtype == jnp.bfloat16
+        and desc in ("gelu", "silu", "dgelu", "dsilu")
+        and int(os.getenv("NVTE_ACTIVATION_TABLE") or 0)
+    ):
+        exact = desc == "dsilu" and int(os.getenv("NVTE_ACTIVATION_TABLE_EXACT_DSILU") or 0)
+        key += "_table_exact" if exact else "_table_default"
+    return key
 
 
 def extract_quantized_output(out, dbias):
@@ -295,11 +307,11 @@ def test_dtypes(method, act_type, act_desc, fp8_dtype, in_dtype):
 # through the C API / PyTorch, since JAX has no wrappers for those operations.
 # (name, shape representation, input shape, optional device-resident row counts)
 GROUP_CASES = [
-    ("single_member", "vfd", (1, 128, 128), None),
-    ("same_both_multichunk", "vfd", (3, 384, 384), None),
-    ("varying_first", "vfd", (768, 256), (128, 384, 256)),
-    ("varying_first_multichunk", "vfd", (1024, 384), (128, 256, 384, 256)),
-    ("varying_first_empty", "vfd", (512, 256), (128, 0, 384)),
+    ("single_member", VARYING_FIRST_DIM, (1, 128, 128), None),
+    ("same_both_multichunk", VARYING_FIRST_DIM, (3, 384, 384), None),
+    ("varying_first", VARYING_FIRST_DIM, (768, 256), (128, 384, 256)),
+    ("varying_first_multichunk", VARYING_FIRST_DIM, (1024, 384), (128, 256, 384, 256)),
+    ("varying_first_empty", VARYING_FIRST_DIM, (512, 256), (128, 0, 384)),
 ]
 GROUP_Q_LAYOUTS = [QuantizeLayout.ROWWISE, QuantizeLayout.COLWISE, QuantizeLayout.ROWWISE_COLWISE]
 
