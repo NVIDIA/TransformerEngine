@@ -263,7 +263,6 @@ list(APPEND transformer_engine_cpp_sources
      transformer_engine.cpp
      fused_attn/fused_attn.cpp
      cast/nvfp4/rtc_dispatch.cpp
-     fused_attn/config_and_params.cpp
      gemm/config.cpp
      normalization/common.cpp
      normalization/rtc_dispatch.cpp
@@ -302,8 +301,6 @@ list(APPEND transformer_engine_cuda_sources
      fused_attn/context_parallel.cu
      linear_attention/affine_prefix.cu
      fused_attn/kv_cache.cu
-     fused_attn/fused_attn_f16_arbitrary_seqlen.cu
-     fused_attn/fused_attn_fp8.cu
      fused_attn/utils.cu
      gemm/cublaslt_batched_gemm.cu
      gemm/cublaslt_gemm.cu
