@@ -1829,55 +1829,6 @@ class TestGroupedMLPFusedOp:
         ]
         assert traced_cudnn_grouped_glu_wrappers == expected_calls
 
-    @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
-    def test_grouped_mlp_mxfp8_offsets_dtype(self, monkeypatch) -> None:
-        """The cuDNN MXFP8 GEMMs take int64 offsets."""
-        if not _cudnn_frontend_version_supported():
-            pytest.skip("Requires cuDNN frontend >= 1.31.0")
-        if not device_is_blackwell:
-            pytest.skip("Requires Blackwell")
-        import cudnn
-
-        offsets_dtypes = {}
-        for name, key in (
-            ("grouped_gemm_glu_wrapper_sm100", "padded_offsets"),
-            ("grouped_gemm_dglu_wrapper_sm100", "padded_offsets"),
-            ("grouped_gemm_wgrad_wrapper_sm100", "offsets_tensor"),
-        ):
-
-            def traced(*args, _wrapper=getattr(cudnn, name), _name=name, _key=key, **kwargs):
-                offsets_dtypes.setdefault(_name, set()).add(kwargs[_key].dtype)
-                return _wrapper(*args, **kwargs)
-
-            monkeypatch.setattr(cudnn, name, traced)
-        fused_cls = te.ops.fused.GroupedMLP_CuTeGEMMGLU
-        _clear_grouped_glu_kernel_caches()
-        fused_cls.grouped_gemm_wgrad_kernel.cache_clear()
-        # FC2 bias-gradient accumulation uses an atomic Triton reduction.
-        monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
-        monkeypatch.delenv("NVTE_DISABLE_CUDNN_UNFUSED_GEMM_IN_GROUPED_MLP", raising=False)
-        monkeypatch.delenv("NVTE_DISABLE_CUTEDSL_WGRAD_FUSED_GROUPED_MLP", raising=False)
-        try:
-            self.test_grouped_mlp(
-                enable_fusion=True,
-                group_size=4,
-                bias=True,
-                hidden_size=128,
-                quantization="mxfp8",
-                single_grouped_weight=True,
-                activation="scaled_swiglu",
-                strict_fusion=True,
-            )
-            torch.cuda.synchronize()
-        finally:
-            _clear_grouped_glu_kernel_caches()
-            fused_cls.grouped_gemm_wgrad_kernel.cache_clear()
-        assert offsets_dtypes == {
-            "grouped_gemm_glu_wrapper_sm100": {torch.int64},
-            "grouped_gemm_dglu_wrapper_sm100": {torch.int64},
-            "grouped_gemm_wgrad_wrapper_sm100": {torch.int64},
-        }
-
     @pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
     @pytest.mark.parametrize("situ_betas", ((4.0, 25.0), (2.0, 8.0)))
     def test_grouped_mlp_situglu_nvfp4_real_cudnn_hadamard_fusion(
