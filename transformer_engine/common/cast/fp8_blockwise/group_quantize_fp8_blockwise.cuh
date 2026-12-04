@@ -25,6 +25,7 @@
 #include "../../recipe/recipe_common.cuh"
 #include "../../transpose/cast_transpose.h"
 #include "../../util/cuda_runtime.h"
+#include "../../util/math.h"
 #include "../../util/ptx.cuh"
 #include "../../utils.cuh"
 #include "../core/common.cuh"
@@ -561,13 +562,63 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
 #endif  // __CUDA_ARCH__ >= 900
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+// A four-thread subgroup handles two adjacent columns. Each 32-bit shared load
+// feeds two independent column maxima and holds both BF16 values in one register.
+template <typename OType, int kSMemTRowStride>
+__device__ __forceinline__ void quantize_column_pairs(const bf16 (*smem)[kTileDim],
+                                                      OType (&smem_T)[kTileDim][kSMemTRowStride],
+                                                      float* scale_inv_t_base,
+                                                      size_t global_col_base, size_t K,
+                                                      float epsilon, bool pow_2_scales, int tid) {
+  constexpr int kThreadsPerPair = 4;
+  constexpr int kRowsPerThread = kTileDim / kThreadsPerPair;
+  static_assert(kThreadsPerBlock / kThreadsPerPair == kTileDim / 2);
+  const int sub = tid % kThreadsPerPair;
+  const int col = 2 * (tid / kThreadsPerPair);
+  const int row_start = sub * kRowsPerThread;
+  const size_t c_global = global_col_base + col;
+
+  Vec<bf16, 2> values[kRowsPerThread];
+  ptx::bf16x2 amax_pair{static_cast<bf16>(0.f), static_cast<bf16>(0.f)};
+#pragma unroll
+  for (int row = 0; row < kRowsPerThread; ++row) {
+    auto& pair = values[row];
+    pair.load_from(&smem[row_start + row][col]);
+    const auto& bf16_pair = reinterpret_cast<const ptx::bf16x2&>(pair.data.vec);
+    ptx::abs_max_2x(amax_pair, amax_pair, bf16_pair);
+  }
+  const float amax_x =
+      subwarp_reduce_max_broadcast<kThreadsPerPair>(static_cast<float>(__habs(amax_pair.x)));
+  const float amax_y =
+      subwarp_reduce_max_broadcast<kThreadsPerPair>(static_cast<float>(__habs(amax_pair.y)));
+  const float scale_x = compute_scale_from_types<bf16, OType>(amax_x, epsilon, pow_2_scales);
+  const float scale_y = compute_scale_from_types<bf16, OType>(amax_y, epsilon, pow_2_scales);
+
+  // Hopper's existing blockwise path requires K to be aligned to a multiple of 2.
+  if (c_global < K) {
+    if (sub == 0) {
+      scale_inv_t_base[c_global] = 1.f / scale_x;
+      scale_inv_t_base[c_global + 1] = 1.f / scale_y;
+    }
+#pragma unroll
+    for (int row = 0; row < kRowsPerThread; ++row) {
+      smem_T[col][row_start + row] =
+          static_cast<OType>(static_cast<float>(values[row].data.elt[0]) * scale_x);
+      smem_T[col + 1][row_start + row] =
+          static_cast<OType>(static_cast<float>(values[row].data.elt[1]) * scale_y);
+    }
+  }
+}
+#endif
+
 // ----- 1D block scaling kernel with TMA input ------------------------------------------------
-// CW and BOTH path. TMA fills a 128x128 smem input cache. RW pass reads rows
-// and stores quantized output. CW pass stages a column slice in registers,
-// computes the per-column amax there, then fills smem_T and drains to gmem.
+// The input tile comes from a TMA load or an in-kernel weighted SwiGLU.
+// Rowwise quantization stores directly to global memory. Columnwise
+// quantization stages the transposed output in shared memory.
 
 template <bool kSameBothDims, bool kReturnRowwise, bool kReturnColwise, typename CType,
-          typename IType, typename OType>
+          typename IType, typename OType, bool kScaledSwiGLU = false>
 __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_kernel(
     const __grid_constant__ CUtensorMap tensor_map_input, OType* __restrict__ output_base,
     OType* __restrict__ output_t_base, CType* __restrict__ scale_inv_base,
@@ -575,8 +626,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
     const size_t num_tensors, const size_t common_first_dim_blocks, const size_t K,
     const size_t total_row_blocks, const size_t blocks_X, const size_t scale_t_stride_aligned_K,
     const size_t R_total, const float epsilon, const bool pow_2_scales,
-    const float* __restrict__ noop_ptr, float* __restrict__ dbias_workspace) {
-#if __CUDA_ARCH__ >= 900
+    const float* __restrict__ noop_ptr, float* __restrict__ dbias_workspace,
+    const IType* __restrict__ swiglu_input, const float* __restrict__ swiglu_prob) {
   // Skipping is only safe without dbias: the grouped_reduce_dbias launch is unconditional, so an
   // early return would leave it reducing a workspace this kernel never wrote.
   if (dbias_workspace == nullptr && noop_ptr != nullptr && noop_ptr[0] == 1.0f) return;
@@ -608,30 +659,61 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
   char* smem_base = align_up(smem_raw_1d_tma, TMA_SHMEM_ALIGNMENT);
   IType(*smem)[kTileDim] = reinterpret_cast<IType(*)[kTileDim]>(smem_base);
 
-  __shared__ uint64_t tma_mbar;
   const int tid = threadIdx.x;
-  const bool leading_thread = (tid == 0);
+  if constexpr (kScaledSwiGLU) {
+    constexpr int kVec = 8;  // 16-byte BF16 loads from each half.
+    constexpr int kThreadsPerRow = kTileDim / kVec;
+    constexpr int kRowsPerStep = kThreadsPerBlock / kThreadsPerRow;
+    const int col = (tid % kThreadsPerRow) * kVec;
+#pragma unroll
+    for (int row = tid / kThreadsPerRow; row < kTileDim; row += kRowsPerStep) {
+      const size_t global_row = global_row_base + row;
+      const IType* act = swiglu_input + global_row * (2 * K) + global_col_base + col;
+      Vec<IType, kVec> activation, gate, result;
+      activation.load_from(act);
+      gate.load_from(act + K);
+      const float prob = swiglu_prob[global_row];
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        const float act = static_cast<float>(activation.data.elt[i]);
+        const float up = static_cast<float>(gate.data.elt[i]);
+        // Match nvte_scaled_swiglu: keep the products in FP32 until storing Y.
+        const float unscaled = silu<float, float>(act, Empty{}) * up;
+        result.data.elt[i] = static_cast<IType>(unscaled * prob);
+      }
+      result.store_to(&smem[row][col]);
+    }
+    __syncthreads();
+  } else {
+#if __CUDA_ARCH__ >= 900
+    __shared__ uint64_t tma_mbar;
+    const bool leading_thread = (tid == 0);
 
-  // ---- TMA async load of the input tile ----
-  if (leading_thread) {
-    ptx::mbarrier_init(&tma_mbar, 1);
-    // Fence so the TMA engine (async proxy) and the threads (generic proxy)
-    // both observe the just-initialized mbarrier consistently.
-    ptx::fence_proxy_async_shared_cta();
+    // ---- TMA async load of the input tile ----
+    if (leading_thread) {
+      ptx::mbarrier_init(&tma_mbar, 1);
+      // Fence so the TMA engine (async proxy) and the threads (generic proxy)
+      // both observe the just-initialized mbarrier consistently.
+      ptx::fence_proxy_async_shared_cta();
+    }
+    __syncthreads();
+    if (leading_thread) {
+      constexpr uint32_t tx_bytes = kTileDim * kTileDim * sizeof(IType);
+      ptx::mbarrier_arrive_expect_tx(&tma_mbar, tx_bytes);
+      ptx::cp_async_bulk_tensor_2d_global_to_shared_cta(
+          reinterpret_cast<uint64_t*>(smem_base),
+          reinterpret_cast<const uint64_t*>(&tensor_map_input),
+          static_cast<uint32_t>(global_col_base), static_cast<uint32_t>(global_row_base),
+          &tma_mbar);
+    }
+    ptx::mbarrier_wait_parity(&tma_mbar, 0);
+    // Every thread must finish waiting before the leader invalidates the barrier.
+    __syncthreads();
+    if (leading_thread) ptx::mbarrier_invalid(&tma_mbar);
+#else
+    return;
+#endif
   }
-  __syncthreads();
-  if (leading_thread) {
-    constexpr uint32_t tx_bytes = kTileDim * kTileDim * sizeof(IType);
-    ptx::mbarrier_arrive_expect_tx(&tma_mbar, tx_bytes);
-    ptx::cp_async_bulk_tensor_2d_global_to_shared_cta(
-        reinterpret_cast<uint64_t*>(smem_base),
-        reinterpret_cast<const uint64_t*>(&tensor_map_input),
-        static_cast<uint32_t>(global_col_base), static_cast<uint32_t>(global_row_base), &tma_mbar);
-  }
-  ptx::mbarrier_wait_parity(&tma_mbar, 0);
-  // Every thread must finish waiting before the leader invalidates the barrier.
-  __syncthreads();
-  if (leading_thread) ptx::mbarrier_invalid(&tma_mbar);
 
   // ---- Optional dbias: per-tile column sum of the high-precision input (smem-resident) ----
   if (dbias_workspace != nullptr) {
@@ -715,42 +797,51 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
     constexpr int kSMemTRowStride = kTileDim + 4;
     __shared__ OType smem_T[kTileDim][kSMemTRowStride];
 
-    constexpr int kThreadsPerColCW = kReturnRowwise ? 4 : 2;
-    constexpr int kRowsPerThreadCW = kTileDim / kThreadsPerColCW;        // 32 (BOTH) / 64 (CW)
-    constexpr int kColsPerCWPass = kThreadsPerBlock / kThreadsPerColCW;  // 64 (BOTH) / 128 (CW)
-    constexpr int kCWPasses = kTileDim / kColsPerCWPass;                 // 2 (BOTH) / 1 (CW)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    if constexpr (kScaledSwiGLU && std::is_same_v<IType, bf16>) {
+      quantize_column_pairs(smem, smem_T,
+                            scale_inv_t_base + tile_y_global * scale_t_stride_aligned_K,
+                            global_col_base, K, epsilon, pow_2_scales, tid);
+    } else
+#endif
+    {
+      constexpr int kThreadsPerColCW = kReturnRowwise ? 4 : 2;
+      constexpr int kRowsPerThreadCW = kTileDim / kThreadsPerColCW;        // 32 (BOTH) / 64 (CW)
+      constexpr int kColsPerCWPass = kThreadsPerBlock / kThreadsPerColCW;  // 64 (BOTH) / 128 (CW)
+      constexpr int kCWPasses = kTileDim / kColsPerCWPass;                 // 2 (BOTH) / 1 (CW)
 
-    const int sub = tid % kThreadsPerColCW;
-    const int col_in_pass = tid / kThreadsPerColCW;
-    const int row_start = sub * kRowsPerThreadCW;
+      const int sub = tid % kThreadsPerColCW;
+      const int col_in_pass = tid / kThreadsPerColCW;
+      const int row_start = sub * kRowsPerThreadCW;
 
 #pragma unroll
-    for (int pass = 0; pass < kCWPasses; ++pass) {
-      const int col_local = pass * kColsPerCWPass + col_in_pass;
+      for (int pass = 0; pass < kCWPasses; ++pass) {
+        const int col_local = pass * kColsPerCWPass + col_in_pass;
 
-      CType reg_data[kRowsPerThreadCW];
-      CType amax = 0.f;
-#pragma unroll
-      for (int e = 0; e < kRowsPerThreadCW; ++e) {
-        reg_data[e] = static_cast<CType>(smem[row_start + e][col_local]);
-        amax = fmaxf(amax, fabsf(reg_data[e]));
-      }
-      amax = subwarp_reduce_max_broadcast<kThreadsPerColCW>(amax);
-
-      const CType scale = compute_scale_from_types<IType, OType>(amax, epsilon, pow_2_scales);
-      const CType scale_inv = 1.f / scale;
-
-      const size_t c_global = global_col_base + col_local;
-      const bool col_in_bounds = (c_global < K);
-
-      if (col_in_bounds && sub == 0) {
-        scale_inv_t_base[c_global + tile_y_global * scale_t_stride_aligned_K] = scale_inv;
-      }
-
-      if (col_in_bounds) {
+        CType reg_data[kRowsPerThreadCW];
+        CType amax = 0.f;
 #pragma unroll
         for (int e = 0; e < kRowsPerThreadCW; ++e) {
-          smem_T[col_local][row_start + e] = static_cast<OType>(reg_data[e] * scale);
+          reg_data[e] = static_cast<CType>(smem[row_start + e][col_local]);
+          amax = fmaxf(amax, fabsf(reg_data[e]));
+        }
+        amax = subwarp_reduce_max_broadcast<kThreadsPerColCW>(amax);
+
+        const CType scale = compute_scale_from_types<IType, OType>(amax, epsilon, pow_2_scales);
+        const CType scale_inv = 1.f / scale;
+
+        const size_t c_global = global_col_base + col_local;
+        const bool col_in_bounds = (c_global < K);
+
+        if (col_in_bounds && sub == 0) {
+          scale_inv_t_base[c_global + tile_y_global * scale_t_stride_aligned_K] = scale_inv;
+        }
+
+        if (col_in_bounds) {
+#pragma unroll
+          for (int e = 0; e < kRowsPerThreadCW; ++e) {
+            smem_T[col_local][row_start + e] = static_cast<OType>(reg_data[e] * scale);
+          }
         }
       }
     }
@@ -761,7 +852,6 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
     drain_smem_t_to_gmem<false, OType, kSMemTRowStride>(
         smem_T, output_t_base, global_col_base, global_row_base, tensor_row_base, tensor_M, K, tid);
   }
-#endif  // __CUDA_ARCH__ >= 900
 }
 
 // ----- Host-side dispatchers --------------------------------------------------------------------
@@ -1007,7 +1097,8 @@ inline void group_quantize_blockwise_1d(const GroupedTensor* input, GroupedTenso
                                      : nullptr,
                             info.tensor_offsets_d, info.num_tensors, info.common_first_dim_blocks,
                             info.K, info.total_row_blocks, info.blocks_X, scale_t_stride_aligned_K,
-                            info.R_total, epsilon, pow_2_scales, noop_ptr, dbias_workspace);
+                            info.R_total, epsilon, pow_2_scales, noop_ptr, dbias_workspace, nullptr,
+                            nullptr);
                         if (dbias_workspace != nullptr) {
                           const ShapeRepresentation shape_rep =
                               info.same_both_dims ? ShapeRepresentation::SAME_BOTH_DIMS
@@ -1021,6 +1112,53 @@ inline void group_quantize_blockwise_1d(const GroupedTensor* input, GroupedTenso
                         }
                       })))));
 
+  NVTE_CHECK_CUDA(cudaGetLastError());
+}
+
+// Hopper grouped weighted SwiGLU followed by 1D quantization without a global BF16 output.
+inline void group_scaled_swiglu_blockwise_1d(const GroupedTensor* input, const Tensor* prob,
+                                             GroupedTensor* output, float epsilon,
+                                             bool pow_2_scales, cudaStream_t stream) {
+  NVTE_CHECK(cuda::sm_arch() == 90, "Grouped blockwise SwiGLU requires Hopper.");
+  NVTE_CHECK(input->dtype() == DType::kBFloat16 && prob->dtype() == DType::kFloat32,
+             "Grouped blockwise SwiGLU requires BF16 input and FP32 routing weights.");
+  NVTE_CHECK(output->all_same_shape() && input->all_same_shape() &&
+                 input->num_tensors == output->num_tensors &&
+                 input->get_common_first_dim() == output->get_common_first_dim() &&
+                 input->get_common_last_dim() == 2 * output->get_common_last_dim(),
+             "Grouped blockwise SwiGLU requires matching uniform input/output shapes.");
+  NVTE_CHECK(output->has_data() && output->has_columnwise_data() && is_fp8_dtype(output->dtype()) &&
+                 output->columnwise_data.dtype == output->dtype() &&
+                 !output->with_gemm_swizzled_scales,
+             "Grouped blockwise SwiGLU requires both FP8 layouts with standard scales.");
+
+  const auto info = prepare_grouped_blockwise_launch(output);
+  NVTE_CHECK(info.K % kTileDim == 0,
+             "Grouped blockwise SwiGLU requires the hidden size to be divisible by 128.");
+  if (info.R_total == 0 || info.K == 0) return;
+  NVTE_CHECK(input->data.dptr != nullptr && is_aligned_ptr(input->data.dptr, 16) &&
+                 prob->data.dptr != nullptr && prob->data.numel() == info.R_total &&
+                 output->data.dptr != nullptr && output->columnwise_data.dptr != nullptr &&
+                 output->scale_inv.dptr != nullptr && output->columnwise_scale_inv.dptr != nullptr,
+             "Grouped blockwise SwiGLU requires aligned input and complete output buffers.");
+  NVTE_CHECK(info.total_row_blocks <= 65535 && info.blocks_X <= 2147483647,
+             "Grouped blockwise SwiGLU grid is too large.");
+
+  const dim3 grid(info.blocks_X, info.total_row_blocks);
+  constexpr size_t smem_bytes = kTileDim * kTileDim * sizeof(bf16) + TMA_SHMEM_ALIGNMENT - 1;
+  TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
+      output->dtype(), OType,
+      auto kernel = group_block_scaled_1d_tma_kernel<true, true, true, float, bf16, OType, true>;
+      NVTE_CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                           static_cast<int>(smem_bytes)));
+      const CUtensorMap unused_map{}; kernel<<<grid, kThreadsPerBlock, smem_bytes, stream>>>(
+          unused_map, static_cast<OType*>(output->data.dptr),
+          static_cast<OType*>(output->columnwise_data.dptr),
+          static_cast<float*>(output->scale_inv.dptr),
+          static_cast<float*>(output->columnwise_scale_inv.dptr), nullptr, info.num_tensors,
+          info.common_first_dim_blocks, info.K, info.total_row_blocks, info.blocks_X, info.K,
+          info.R_total, epsilon, pow_2_scales, nullptr, nullptr,
+          static_cast<const bf16*>(input->data.dptr), static_cast<const float*>(prob->data.dptr)););
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 

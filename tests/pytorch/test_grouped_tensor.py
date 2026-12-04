@@ -1095,6 +1095,65 @@ class TestGroupedTensor:
             )
             row += rows
 
+    @pytest.mark.skipif(_device_cc != (9, 0), reason="requires Hopper")
+    @pytest.mark.parametrize("pow2,epsilon", [(True, 0.0), (False, 0.0), (True, 64.0)])
+    @pytest.mark.parametrize("fp8_dtype", [te.DType.kFloat8E4M3, te.DType.kFloat8E5M2])
+    def test_group_scaled_swiglu_blockwise_fp8(
+        self, pow2: bool, epsilon: float, fp8_dtype: te.DType
+    ) -> None:
+        """Match TE across CUDA graph replays with fused and fallback scale settings."""
+        groups, m, h = 3, 256, 384
+        gu = torch.randint(-6, 7, (groups * m, 2 * h), device="cuda").bfloat16()
+        prob = torch.rand(groups * m, dtype=torch.float32, device="cuda")
+        quantizer = Float8BlockQuantizer(
+            fp8_dtype,
+            rowwise=True,
+            columnwise=True,
+            block_scaling_dim=1,
+            force_pow_2_scales=pow2,
+            amax_epsilon=epsilon,
+        )
+        capture_stream = torch.cuda.Stream()
+        capture_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(capture_stream):
+            tex.group_scaled_swiglu(gu, prob, quantizer, groups)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture_stream):
+            actual = tex.group_scaled_swiglu(gu, prob, quantizer, groups, glu_interleave_size=0)
+        torch.cuda.current_stream().wait_stream(capture_stream)
+
+        for _ in range(2):
+            prob.uniform_()
+            weighted = tex.scaled_swiglu(gu, prob, None)
+            expected = tex.group_quantize(weighted, quantizer, groups, None)
+            graph.replay()
+            for name in ("rowwise_data", "columnwise_data", "scale_inv", "columnwise_scale_inv"):
+                assert torch.equal(getattr(actual, name), getattr(expected, name)), name
+
+    @pytest.mark.skipif(_device_cc != (9, 0), reason="requires Hopper")
+    @pytest.mark.parametrize("rowwise,columnwise", [(True, False), (False, True)])
+    def test_group_scaled_swiglu_blockwise_fp8_requires_both_layouts(
+        self, rowwise: bool, columnwise: bool
+    ) -> None:
+        gu = torch.empty(256, 256, dtype=torch.bfloat16, device="cuda")
+        prob = torch.empty(256, dtype=torch.float32, device="cuda")
+        quantizer = Float8BlockQuantizer(
+            te.DType.kFloat8E4M3, rowwise=rowwise, columnwise=columnwise, block_scaling_dim=1
+        )
+        with pytest.raises(RuntimeError, match="requires both layouts"):
+            tex.group_scaled_swiglu(gu, prob, quantizer, 2)
+
+    @pytest.mark.parametrize("glu_interleave_size", [-1, 128])
+    def test_group_scaled_swiglu_rejects_glu_interleave(self, glu_interleave_size: int) -> None:
+        """Reject interleaving in the binding before dispatching to CUDA."""
+        gu = torch.empty(256, 512, dtype=torch.bfloat16)
+        prob = torch.empty(256, dtype=torch.float32)
+        quantizer = Float8BlockQuantizer(
+            te.DType.kFloat8E4M3, rowwise=True, columnwise=True, block_scaling_dim=1
+        )
+        with pytest.raises(RuntimeError, match="requires glu_interleave_size=0"):
+            tex.group_scaled_swiglu(gu, prob, quantizer, 2, glu_interleave_size=glu_interleave_size)
+
     @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
     def test_bgrad_group_quantize_zero_size_tensor(self) -> None:
         """Test bgrad_group_quantize handles zero-row input without error."""
