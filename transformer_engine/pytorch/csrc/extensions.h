@@ -9,6 +9,7 @@
 
 #include <nccl.h>
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -763,10 +764,13 @@ int64_t get_nccl_comm_ptr(c10d::ProcessGroup *process_group);
 // Borrows torch's NCCL host comm (``comm_ptr`` from ``get_nccl_comm_ptr``).
 // ``group_name`` is the PG name used by the symm-mem window resolver.
 // ``zero_copy`` is forwarded into ``NVTEEpGroupConfig.zero_copy``.
+// ``sm_config``: dispatch fwd, combine fwd, dispatch bwd, combine bwd SM counts.
+// ``overlap_config``: dispatch chunk tokens, combine chunk hidden, push and reduce last-chunk SMs.
 void ep_initialize(uintptr_t comm_ptr, const std::string &group_name, int64_t num_experts,
                    int64_t max_tokens_per_rank, int64_t max_recv_tokens_per_rank,
                    int64_t hidden_dim, int64_t max_num_sms, pybind11::object max_token_dtype,
-                   bool zero_copy, int64_t num_topk, bool drop_on_overflow);
+                   bool zero_copy, int64_t num_topk, bool drop_on_overflow,
+                   std::array<int64_t, 4> sm_config, std::array<int64_t, 4> overlap_config);
 
 void ep_finalize();
 
@@ -778,7 +782,8 @@ int64_t ep_handle_mem_size(int64_t top_k, int64_t dispatch_output_per_expert_ali
 
 void ep_prepare(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens_per_expert,
                 int64_t top_k, int64_t dispatch_output_per_expert_alignment,
-                at::Tensor total_recv_tokens);
+                at::Tensor total_recv_tokens,
+                std::optional<at::Tensor> expert_offsets = std::nullopt);
 
 void ep_dispatch(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens,
                  at::Tensor topk_weights, at::Tensor recv_tokens, at::Tensor recv_topk_weights,

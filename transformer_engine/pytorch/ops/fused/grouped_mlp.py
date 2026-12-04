@@ -937,7 +937,8 @@ def _compute_grad_params(
                 accumulate=accumulate_into_main_grad,
             )
         elif cudnn_wgrad_kernel_fn is not None:
-            offsets = offsets if offsets.dtype == torch.int32 else offsets.to(dtype=torch.int32)
+            # The MoE overlap path passes int64 offsets; the fused grouped MLP passes int32.
+            # TODO: move the fused grouped MLP to int64 offsets as well.
             gemm_fn = functools.partial(
                 _cudnn_compute_wgrad,
                 weight_shape=weight_shape,

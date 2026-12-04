@@ -72,7 +72,8 @@ struct MXFP8RequantConfig {
 };
 
 inline bool mxfp8_requantize_cutedsl(const GroupedTensor &input, GroupedTensor *output,
-                                     Tensor *dequantized, cudaStream_t stream) {
+                                     Tensor *dequantized, cudaStream_t stream,
+                                     bool force_warp_tile = false) {
   using namespace tvm_ffi_bridge;
   if (!TVMFFICentral::getInstance().get_cutedsl_backend_enabled() || !input.all_same_last_dim())
     return false;
@@ -80,15 +81,21 @@ inline bool mxfp8_requantize_cutedsl(const GroupedTensor &input, GroupedTensor *
   const size_t hidden = input.logical_shape.data[1];
   const size_t groups = input.num_tensors;
   const bool return_dequantized = dequantized != nullptr && dequantized->data.dptr != nullptr;
-  // Varying first dims without BF16 output use the warp-tile kernel, which loads scales as words.
-  const bool warp_tile = !input.all_same_shape() && !return_dequantized;
+  // Varying first dims without BF16 output use the warp-tile kernel. force_warp_tile is for MoE
+  // overlap: its expert slabs are unequal and given only by element offsets, but the tensor is
+  // declared with equal shapes, so the shape test would pick the uniform-slab kernel, which cannot
+  // read them.
+  const bool warp_tile = force_warp_tile || (!input.all_same_shape() && !return_dequantized);
   if (rows == 0 || hidden == 0 || rows % 128 || hidden % 128 ||
       (!warp_tile && hidden >= 512 && hidden % 512))
     return false;
   // TMA's compact scale matrix requires a 16-byte row stride for wide tensors.
   // The narrow specializations copy full-width compact scales as 1D bulk data.
-  if (input.all_same_shape() && (rows % groups || (rows / groups) % 128)) return false;
-  if (!input.all_same_shape() &&
+  if (!warp_tile && input.all_same_shape() && (rows % groups || (rows / groups) % 128))
+    return false;
+  // Kernels for unequal groups read per-group boundaries from element offsets.
+  const bool needs_offsets = warp_tile || !input.all_same_shape();
+  if (needs_offsets &&
       (input.tensor_offsets.dptr == nullptr || input.tensor_offsets.numel() < groups + 1)) {
     return false;
   }
@@ -102,7 +109,7 @@ inline bool mxfp8_requantize_cutedsl(const GroupedTensor &input, GroupedTensor *
                                   warp_tile ? 0 : rows,
                                   hidden,
                                   warp_tile ? 0 : groups,
-                                  input.all_same_shape() ? rows / groups : 0,
+                                  (!warp_tile && input.all_same_shape()) ? rows / groups : 0,
                                   output->with_gemm_swizzled_scales,
                                   rowwise,
                                   return_dequantized};
@@ -117,7 +124,7 @@ inline bool mxfp8_requantize_cutedsl(const GroupedTensor &input, GroupedTensor *
                             DType::kFloat8E8M0);
   DLTensorWrapper mSrc(src, false, device), mSf(sf, false, device), mDst(dst, false, device),
       mColSf(col_sf, false, device), mOffsets, mRowSf, mDequantized;
-  if (!input.all_same_shape()) {
+  if (needs_offsets) {
     const SimpleTensor offsets(input.tensor_offsets.dptr, {groups + 1}, DType::kInt64);
     mOffsets = DLTensorWrapper(offsets, false, device);
   }
