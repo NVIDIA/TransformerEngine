@@ -26,14 +26,13 @@
 #include "../fp8_blockwise/group_quantize_fp8_blockwise.cuh"
 #include "../mxfp4/quantize_mxfp4.cuh"
 #include "../mxfp8/group_quantize_mxfp8.cuh"
+#include "../mxfp8/group_quantize_mxfp8_cutedsl.cuh"
 #include "../mxfp8/group_scaled_swiglu_mxfp8.cuh"
 #include "../mxfp8/quantize_mxfp8.cuh"
 #include "../mxfp8/quantize_mxfp8_cutedsl.cuh"
 #include "../nvfp4/group_quantize_transpose_nvfp4.cuh"
 #include "../nvfp4/quantize_4over6_nvfp4.cuh"
 #include "../nvfp4/quantize_transpose_nvfp4.cuh"
-#include "../mxfp8/group_quantize_mxfp8_cutedsl.cuh"
-#include "../mxfp8/quantize_mxfp8_cutedsl.cuh"
 
 namespace transformer_engine {
 namespace dispatch {
