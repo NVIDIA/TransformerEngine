@@ -354,22 +354,23 @@ class FusedMoE(FusedOperation):
         if fc2_grads is None:
             fc2_grads = grad_params(fc2_op, fc2_ctx, act_out, grad_expert_out, "FC2")
 
-        # Neither the input nor the routing weights need a gradient: no dispatch backward.
-        grad_tokens = grad_topk = fc1_grads = None
-        if dispatch_ctx.requires_grad:
-            if grad_recv_weights_extra is not None:
-                grad_recv_weights.add_(grad_recv_weights_extra.to(torch.float32))
-            fc1_wgrad = _CallWgrad()
-            if fc1_ctx.weight_requires_grad:
-                fc1_grads = grad_params(fc1_op, fc1_ctx, recv_tokens, None, "FC1", fc1_wgrad)
-            grad_recv = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
-            grad_tokens = torch.empty(num_tokens, hidden, dtype=torch.bfloat16, device=device)
-            grad_topk = torch.empty(fc1_ctx.topk_weights_shape, dtype=torch.float32, device=device)
-            tex.ep_dispatch_gemm_bwd(
-                buffer.handle_mem, grad_gemm, grad_recv_weights, expert_token_offsets, w1,
-                grad_recv, grad_tokens, grad_topk, buffer.top_k, buffer.alignment,
-                buffer.topk_idx_dtype, **fc1_wgrad,
-            )  # fmt: skip
+        # The reverse dispatch is a collective: every rank runs it, as a peer may need its gradient.
+        fc1_grads = None
+        if grad_recv_weights_extra is not None:
+            grad_recv_weights.add_(grad_recv_weights_extra.to(torch.float32))
+        fc1_wgrad = _CallWgrad()
+        if fc1_ctx.weight_requires_grad:
+            fc1_grads = grad_params(fc1_op, fc1_ctx, recv_tokens, None, "FC1", fc1_wgrad)
+        grad_recv = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
+        grad_tokens = torch.empty(num_tokens, hidden, dtype=torch.bfloat16, device=device)
+        grad_topk = torch.empty(fc1_ctx.topk_weights_shape, dtype=torch.float32, device=device)
+        tex.ep_dispatch_gemm_bwd(
+            buffer.handle_mem, grad_gemm, grad_recv_weights, expert_token_offsets, w1,
+            grad_recv, grad_tokens, grad_topk, buffer.top_k, buffer.alignment,
+            buffer.topk_idx_dtype, **fc1_wgrad,
+        )  # fmt: skip
+        if not dispatch_ctx.requires_grad:
+            grad_tokens = grad_topk = None
 
         if fc1_grads is None:
             fc1_grads = grad_params(fc1_op, fc1_ctx, recv_tokens, grad_gemm, "FC1")
@@ -518,22 +519,24 @@ class FusedMoE(FusedOperation):
             deterministic=_deterministic_algorithms_required(), **fc2_wgrad,
         )  # fmt: skip
 
-        grad_tokens = grad_topk = fc1_grads = None
-        if dispatch_ctx.requires_grad:
-            if grad_recv_weights_extra is not None:
-                grad_recv_weights.add_(grad_recv_weights_extra.to(torch.float32))
-            fc1_wgrad = _CallWgrad()
-            if fc1_ctx.weight_requires_grad:
-                fc1_grads = fc1_grad_params(fc1_wgrad)
-            grad_recv = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
-            grad_tokens = torch.empty(num_tokens, hidden, dtype=torch.bfloat16, device=device)
-            grad_topk = torch.empty(fc1_ctx.topk_weights_shape, dtype=torch.float32, device=device)
-            # The columnwise grad_gemm_out is read only by the in-call weight gradient.
-            tex.ep_dispatch_gemm_bwd(
-                buffer.handle_mem, grad_gemm if fc1_wgrad else _rowwise_only(grad_gemm),
-                grad_recv_weights, expert_token_offsets, w1, grad_recv, grad_tokens, grad_topk,
-                buffer.top_k, buffer.alignment, buffer.topk_idx_dtype, **fc1_wgrad,
-            )  # fmt: skip
+        # The reverse dispatch is a collective: every rank runs it, as a peer may need its gradient.
+        fc1_grads = None
+        if grad_recv_weights_extra is not None:
+            grad_recv_weights.add_(grad_recv_weights_extra.to(torch.float32))
+        fc1_wgrad = _CallWgrad()
+        if fc1_ctx.weight_requires_grad:
+            fc1_grads = fc1_grad_params(fc1_wgrad)
+        grad_recv = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
+        grad_tokens = torch.empty(num_tokens, hidden, dtype=torch.bfloat16, device=device)
+        grad_topk = torch.empty(fc1_ctx.topk_weights_shape, dtype=torch.float32, device=device)
+        # The columnwise grad_gemm_out is read only by the in-call weight gradient.
+        tex.ep_dispatch_gemm_bwd(
+            buffer.handle_mem, grad_gemm if fc1_wgrad else _rowwise_only(grad_gemm),
+            grad_recv_weights, expert_token_offsets, w1, grad_recv, grad_tokens, grad_topk,
+            buffer.top_k, buffer.alignment, buffer.topk_idx_dtype, **fc1_wgrad,
+        )  # fmt: skip
+        if not dispatch_ctx.requires_grad:
+            grad_tokens = grad_topk = None
 
         if fc1_grads is None:
             fc1_grads = fc1_grad_params()

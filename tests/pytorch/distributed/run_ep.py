@@ -1975,12 +1975,8 @@ class TestMoeEpSequential(_EpTestCase):
                 ctx.enter_context(self._moe_fusion(False))
             elif not fused:
                 ctx = self._moe_fusion(False)
-            elif input_grad:
-                ctx = contextlib.nullcontext()
             else:
-                ctx = mock.patch.object(
-                    moe_overlap.tex, "ep_dispatch_gemm_bwd", side_effect=AssertionError("called")
-                )
+                ctx = contextlib.nullcontext()
             # Each run publishes its own counts: a stale value would show.
             buffer.tokens_per_expert.fill_(-1)
             buffer.total_recv_tokens.fill_(-1)
@@ -2362,6 +2358,41 @@ class TestMoeEpSequential(_EpTestCase):
             self.assertEqual(int(per_expert[int(has_tokens) :].count_nonzero()), 0)
             if has_tokens:
                 self.assertGreater(int(per_expert[0].count_nonzero()), 0)
+
+    @_eager_test_include
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_rank_without_input_grad(self):
+        """Rank 0 needs neither the token nor the routing weight gradient, its peers do. Every
+        rank joins the reverse dispatch, and the peers' gradients match a run where all ranks
+        need them."""
+        self._require_moe_overlap()
+        if self.cfg.ep_size < 2:
+            self.skipTest("needs a peer rank")
+        config = self._overlap_config()
+        ops = self._moe_ops(config, self._make_buffer_from_config(config))
+        tokens, topk_idx, w, grad = self._moe_calls(1)[0]
+        detached = self.cfg.rank == 0
+        with self._moe_fusion(True):
+            model = te_ops.Sequential(*ops)
+            _, ref_tokens_grad, ref_weights_grad = self._moe_call(model, tokens, topk_idx, w, grad)
+            _, tokens_grad, weights_grad = self._moe_call(
+                model,
+                tokens,
+                topk_idx,
+                w,
+                grad,
+                tokens_grad=not detached,
+                weights_grad=not detached,
+            )
+        torch.cuda.synchronize()
+        self._assert_fusion(model, True)
+        if detached:
+            self.assertIsNone(tokens_grad)
+            self.assertIsNone(weights_grad)
+        else:
+            torch.testing.assert_close(tokens_grad, ref_tokens_grad)
+            torch.testing.assert_close(weights_grad, ref_weights_grad)
 
     @_eager_test_include
     @_overflow_test_include
