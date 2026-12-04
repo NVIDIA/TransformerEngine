@@ -3,6 +3,7 @@
 # See LICENSE for license information.
 """JAX cuDNN attention graphs, metadata preparation and cached plan dispatch."""
 
+import json
 import math
 import os
 from dataclasses import dataclass
@@ -35,7 +36,10 @@ from .cudnn_graph import (
     check_graph_support,
     compile_graph,
     serialize_graph,
+    attention_graph_description,
     graph_attributes,
+    _ATTENTION_DESCRIPTION_VERSION,
+    _SCORE_MOD_DESCRIPTION_VERSION,
     _graph_cache,
     _diagnostics,
 )
@@ -167,17 +171,9 @@ def get_graph(direction, avals, config):
     return _build_graph(*_request(direction, avals, config))
 
 
-@lru_cache(maxsize=None)
-def _build_graph(direction, shapes, config, capabilities, nondeterministic, fp8_backward):
-    description = _describe_graph(
-        direction, shapes, config, capabilities, nondeterministic, fp8_backward
-    )
-    cudnn = import_cudnn()
-    version = check_frontend_version(cudnn)
-    entry = _get_supported_graph(
-        description.spec, capabilities, version, int(cudnn.backend_version())
-    )
-    backend, direction = _site(description.spec)
+def _compile_attention_plan(cudnn, spec, capabilities, frontend_version, backend_version):
+    entry = _get_supported_graph(spec, capabilities, frontend_version, backend_version)
+    backend, direction = _site(spec)
     _graph_cache.compile(
         entry,
         lambda: compile_graph(
@@ -188,10 +184,65 @@ def _build_graph(direction, shapes, config, capabilities, nondeterministic, fp8_
         serialize=True,
         event=lambda event: _diagnostics.event(backend, direction, capabilities, event),
     )
+    return entry
+
+
+def _rebuild_attention_plan(data):
+    """Recover the local plan when XLA loads an executable without partitioning again."""
+    recipe = json.loads(data)
+    score_mod = recipe.get("score_mod")
+    version = (
+        _SCORE_MOD_DESCRIPTION_VERSION if score_mod is not None else _ATTENTION_DESCRIPTION_VERSION
+    )
+    if recipe["version"] != version:
+        raise RuntimeError("Recompile the JAX function to update its cuDNN graph description.")
+    cudnn = import_cudnn()
+    backend_version = int(cudnn.backend_version())
+    if backend_version != recipe["cudnn_backend_version"]:
+        raise RuntimeError("Cached JAX attention requires the cuDNN version used during lowering.")
+    options = AttentionOptions(**recipe["graph"]["options"])
+    tensors = []
+    for name, tensor in recipe["graph"]["tensors"]:
+        tensor["dim"] = tuple(tensor["dim"])
+        tensor["stride"] = tuple(tensor["stride"])
+        tensors.append((name, TensorSpec(**tensor)))
+    spec = AttentionGraphSpec(options, tuple(tensors))
+    if score_mod is not None:
+        from .flex_attention import _rebuild_score_mod_plan
+
+        workspace_size, serialized_graph = _graph_cache.get(
+            ("score_mod_rebuild", data),
+            lambda: _rebuild_score_mod_plan(cudnn, spec, score_mod),
+        )
+    else:
+        entry = _compile_attention_plan(
+            cudnn, spec, device_capabilities(), check_frontend_version(cudnn), backend_version
+        )
+        workspace_size, serialized_graph = entry.workspace_size, entry.serialized_graph
+    if workspace_size > recipe["workspace_size"]:
+        raise RuntimeError("Rebuilt cuDNN attention plan exceeds its reserved workspace.")
+    return serialized_graph
+
+
+@lru_cache(maxsize=None)
+def _build_graph(direction, shapes, config, capabilities, nondeterministic, fp8_backward):
+    description = _describe_graph(
+        direction, shapes, config, capabilities, nondeterministic, fp8_backward
+    )
+    cudnn = import_cudnn()
+    frontend_version = check_frontend_version(cudnn)
+    backend_version = int(cudnn.backend_version())
+    entry = _compile_attention_plan(
+        cudnn, description.spec, capabilities, frontend_version, backend_version
+    )
+    graph_description = attention_graph_description(
+        description.spec, backend_version, entry.workspace_size
+    )
     uids = entry.built.uids
     serialized = serialize_graph(
         serialized_graph=entry.serialized_graph,
-        cudnn_frontend_version=version,
+        graph_description=graph_description,
+        cudnn_frontend_version=frontend_version,
         workspace_size=entry.workspace_size,
         input_uids=[uids[name] for name, _, _ in description.inputs],
         output_uids=[uids[name] for name, _, _ in description.outputs],
