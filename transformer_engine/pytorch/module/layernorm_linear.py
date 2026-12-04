@@ -18,6 +18,7 @@ from transformer_engine.common.recipe import Recipe
 from transformer_engine.pytorch.tensor.utils import clear_columnwise_cache, is_custom
 from transformer_engine.pytorch.device import te_device_type
 from .base import (
+    dequantize_unusable_grad_output,
     fill_userbuffers_buffer_for_all_gather,
     get_cublasmp_all_gather_output,
     check_ub_name_initialized,
@@ -994,6 +995,17 @@ def _layernorm_linear_backward_impl(
         # Prepare grad output tensor
         # Note: Cast to expected dtype and perform tensor-parallel communication
         # --------------------------------------------------
+
+        # The wgrad path reuses args.grad_output, the grad output tensor
+        # before communication. A quantized one this backward cannot use is
+        # dequantized.
+        grad_output = dequantize_unusable_grad_output(
+            args,
+            grad_output,
+            args.grad_output_quantizer,
+            requires_wgrad=args.requires_wgrad,
+        )
+        args.grad_output = grad_output
 
         # Configure quantizer for grad output tensor
         # Note: dgrad GEMM requires row-wise usage, wgrad GEMM

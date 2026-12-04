@@ -17,6 +17,7 @@ from transformer_engine.common.recipe import Recipe
 
 from transformer_engine.pytorch.device import te_device_type
 from .base import (
+    dequantize_unusable_grad_output,
     fill_userbuffers_buffer_for_all_gather,
     get_cublasmp_all_gather_output,
     check_ub_name_initialized,
@@ -1214,7 +1215,14 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
         # Note: Cast to expected dtype and perform tensor-parallel communication
         # --------------------------------------------------
 
-        # Unmodified grad output tensor
+        # Grad output tensor before communication, which the wgrad path
+        # reuses. A quantized one this backward cannot use is dequantized.
+        grad_output = dequantize_unusable_grad_output(
+            bwd_args,
+            grad_output,
+            grad_output_quantizer,
+            requires_wgrad=bwd_args.requires_wgrad,
+        )
         grad_output_arg = grad_output
 
         # Configure quantizer for grad output tensor
