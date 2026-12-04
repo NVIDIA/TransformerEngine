@@ -12,16 +12,16 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
-#include <functional>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "../extensions.h"
-#include "common/comm_gemm/userbuffers/userbuffers.h"
 #include "common/util/cuda_runtime.h"
 #include "common/util/logging.h"
-#include "transformer_engine/comm_gemm_overlap.h"
+#include "transformer_engine/comm_gemm.h"
 
 namespace transformer_engine {
 namespace jax {
@@ -50,8 +50,9 @@ class CgemmConfig {
     config.use_cublasmp = _use_cublasmp;
   }
 
+  // Process-wide, since XLA may run the GEMM handlers on other threads than the bootstrap's.
   static CgemmConfig &get(bool is_initialized = true) {
-    static thread_local CgemmConfig instance;
+    static CgemmConfig instance;
     NVTE_CHECK(
         instance._initialized == is_initialized,
         "CgemmConfig must be initialized before using it, got is_initialized=", is_initialized);
@@ -96,9 +97,7 @@ class CommunicatorHandler {
     return global_device_ids[device_idx];
   }
 
-  void nccl_device_barrier_impl(ExtComm);
-  void nccl_allgather_impl(void *output_buf, size_t output_bytes, void *input_buf,
-                           size_t input_bytes, ExtComm);
+  void nccl_device_barrier_impl();
 
   ncclComm_t get_comm_for_current_device() const {
     int device_idx = get_local_device_idx_for_current_device();
@@ -143,14 +142,11 @@ class CommunicatorHandler {
     return instance;
   }
 
-  ExtAllgatherOp allgather_func;
-  ExtBarrierOp barrier_func;
-
   CommunicatorHandler(const CommunicatorHandler &) = delete;
   CommunicatorHandler &operator=(const CommunicatorHandler &) = delete;
 
  private:
-  CommunicatorHandler();
+  CommunicatorHandler() = default;
   ~CommunicatorHandler();
 
   bool _initialize = false;
@@ -158,23 +154,32 @@ class CommunicatorHandler {
   std::vector<std::string> _nccl_id_file_name;
 };
 
-// Plan registry for caching collective GEMM executors
+// Plan registry for caching comm+GEMM contexts. Contexts live until the process exits: destroying
+// one is collective over its TP group, which would hang at exit if any rank of the group exited
+// differently.
 class CollectiveGemmPlanRegistry {
  public:
   static CollectiveGemmPlanRegistry &getInstance() {
-    static thread_local CollectiveGemmPlanRegistry instance;
-    return instance;
+    static auto *instance = new CollectiveGemmPlanRegistry();
+    return *instance;
   }
 
-  CommOverlapCore *get_executor(std::vector<size_t> buffer_shape, DType dtype,
-                                JAXX_Collective_Op collective_op);
+  // Returns the context for a buffer of `buffer_shape` and `dtype`, creating it on first use, which
+  // raises if `stream` is capturing a CUDA graph.
+  NVTECommGemmCtx *get_context(std::vector<size_t> buffer_shape, DType dtype,
+                               JAXX_Collective_Op collective_op, cudaStream_t stream);
+
+  // Records that the GEMM with `gemm_signature` has run on `ctx`. Returns false if it had already.
+  bool mark_warmed_up(NVTECommGemmCtx *ctx, int64_t gemm_signature);
 
  private:
   CollectiveGemmPlanRegistry() {}
   CollectiveGemmPlanRegistry(const CollectiveGemmPlanRegistry &) = delete;
   CollectiveGemmPlanRegistry &operator=(const CollectiveGemmPlanRegistry &) = delete;
 
-  std::unordered_map<int64_t, std::unique_ptr<CommOverlapCore>> plan_map;
+  std::mutex mutex;
+  std::unordered_map<int64_t, NVTECommGemmCtx *> plan_map;
+  std::unordered_set<int64_t> warmed_up_gemms;
 };
 
 // Function declarations
@@ -182,10 +187,6 @@ void InitializeCgemmCommunicator(int num_total_devices, int num_devices_per_proc
                                  int tp_size, int num_max_streams, int gemm_priority,
                                  int comm_priority, int num_comm_sm, bool use_ce, bool aggregate_ag,
                                  bool use_cublasmp = false);
-
-bool IsCollectiveGemmWithCublasmp();
-
-int GetCgemmNumMaxStreams();
 
 }  // namespace jax
 }  // namespace transformer_engine

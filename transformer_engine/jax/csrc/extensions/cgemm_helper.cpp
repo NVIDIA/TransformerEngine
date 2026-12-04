@@ -133,11 +133,6 @@ void CommunicatorHandler::init(int num_total_devices, int num_devices_per_proces
   NVTE_CHECK_CUDA(cudaMalloc(&handler._device_barrier, sizeof(int)));
 
   handler._initialize = true;
-
-  // Bootstrap UB/cuBlasMp via creating a dummy CommOverlapP2PBase object
-  std::vector<size_t> buffer_shape{1, 1};
-  [[maybe_unused]] auto _ = CollectiveGemmPlanRegistry::getInstance().get_executor(
-      buffer_shape, DType::kFloat32, JAXX_Collective_Op::ALL_GATHER);
 }
 
 void InitializeCgemmCommunicator(int num_total_devices, int num_devices_per_process, int process_id,
@@ -151,19 +146,19 @@ void InitializeCgemmCommunicator(int num_total_devices, int num_devices_per_proc
   handler.init(num_total_devices, num_devices_per_process, process_id, tp_size);
 }
 
-bool IsCollectiveGemmWithCublasmp() {
-  auto &config = CgemmConfig::get();
-  return config.use_cublasmp;
+namespace {
+
+template <typename T>
+void set_comm_gemm_attribute(NVTECommGemmCtx *ctx, NVTECommGemmAttribute attr, T value) {
+  nvte_comm_gemm_ctx_set_attribute(ctx, attr, &value, sizeof(value));
 }
 
-int GetCgemmNumMaxStreams() {
-  auto &config = CgemmConfig::get();
-  return config.num_max_streams;
-}
+}  // namespace
 
-CommOverlapCore *CollectiveGemmPlanRegistry::get_executor(std::vector<size_t> buffer_shape,
-                                                          DType dtype,
-                                                          JAXX_Collective_Op collective_op) {
+NVTECommGemmCtx *CollectiveGemmPlanRegistry::get_context(std::vector<size_t> buffer_shape,
+                                                         DType dtype,
+                                                         JAXX_Collective_Op collective_op,
+                                                         cudaStream_t stream) {
   auto &comm_handler = CommunicatorHandler::get();
   auto &cgemm_config = CgemmConfig::get();
 
@@ -175,10 +170,18 @@ CommOverlapCore *CollectiveGemmPlanRegistry::get_executor(std::vector<size_t> bu
                cgemm_config.use_ce, cgemm_config.aggregate_ag, device_idx,
                cgemm_config.use_cublasmp);
 
+  std::lock_guard<std::mutex> lock(mutex);
   auto it = plan_map.find(plan_id);
   if (it != plan_map.end()) {
-    return it->second.get();
+    return it->second;
   }
+
+  // Creating a context sets up communication over the TP group, which a CUDA graph can't capture.
+  cudaStreamCaptureStatus capture_status;
+  NVTE_CHECK_CUDA(cudaStreamIsCapturing(stream, &capture_status));
+  NVTE_CHECK(capture_status == cudaStreamCaptureStatusNone,
+             "first use of a comm+GEMM context must happen outside CUDA graph capture; run an "
+             "eager warmup iteration");
 
   if (comm_handler.num_devices_per_process == comm_handler.tp_size) {
     // Multi-device per process
@@ -196,30 +199,36 @@ CommOverlapCore *CollectiveGemmPlanRegistry::get_executor(std::vector<size_t> bu
                "(2) num_devices_per_process == 1 (single device per process)");
   }
 
-  std::unique_ptr<CommOverlapCore> executor;
-  if (cgemm_config.use_cublasmp) {
-    executor = std::make_unique<CommOverlapP2PBase>(
-        comm_handler.get_comm_for_current_device(),
-        comm_handler.get_local_device_id_within_tp_domain(), comm_handler.tp_size,
-        cgemm_config.num_comm_sm, false /*atomic_gemm*/);
-  } else {
-    executor = std::make_unique<CommOverlapP2PBase>(
-        buffer_shape, dtype, comm_handler.get_global_rank(), comm_handler.num_total_devices,
-        comm_handler.get_local_device_id_within_tp_domain(), comm_handler.tp_size,
-        comm_handler.get_tp_domain_id(), comm_handler.get_tp_num_domains(), comm_handler.tp_size,
-        comm_handler.allgather_func, comm_handler.barrier_func,
-        get_nvte_collective_op(collective_op), cgemm_config.num_max_streams, 1 /*comm_cga_size*/,
-        cgemm_config.gemm_priority, cgemm_config.comm_priority, cgemm_config.num_comm_sm,
-        true /*set_sm_margin*/, cgemm_config.use_ce, false /*atomic_gemm*/,
-        cgemm_config.aggregate_ag);
-  }
-
-  CommOverlapCore *executor_ptr = executor.get();
-  plan_map[plan_id] = std::move(executor);
-  return executor_ptr;
+  std::unique_ptr<NVTECommGemmCtx, decltype(&nvte_comm_gemm_ctx_destroy)> ctx(
+      nvte_comm_gemm_ctx_create_v2(comm_handler.get_comm_for_current_device(), comm_handler.tp_size,
+                                   comm_handler.get_local_device_id_within_tp_domain(),
+                                   cgemm_config.use_cublasmp ? kNVTECommGemmBackendCublasMp
+                                                             : kNVTECommGemmBackendUserbuffers),
+      &nvte_comm_gemm_ctx_destroy);
+  set_comm_gemm_attribute(ctx.get(), kNVTECommGemmAttrNumMaxStreams,
+                          static_cast<int32_t>(cgemm_config.num_max_streams));
+  set_comm_gemm_attribute(ctx.get(), kNVTECommGemmAttrCgaSize, static_cast<int32_t>(1));
+  set_comm_gemm_attribute(ctx.get(), kNVTECommGemmAttrGemmPriority,
+                          static_cast<int32_t>(cgemm_config.gemm_priority));
+  set_comm_gemm_attribute(ctx.get(), kNVTECommGemmAttrCommPriority,
+                          static_cast<int32_t>(cgemm_config.comm_priority));
+  set_comm_gemm_attribute(ctx.get(), kNVTECommGemmAttrSetSmMargin, static_cast<uint8_t>(true));
+  set_comm_gemm_attribute(ctx.get(), kNVTECommGemmAttrUseCopyEngine,
+                          static_cast<uint8_t>(cgemm_config.use_ce));
+  set_comm_gemm_attribute(ctx.get(), kNVTECommGemmAttrAggregate,
+                          static_cast<uint8_t>(cgemm_config.aggregate_ag));
+  plan_map[plan_id] = ctx.get();
+  return ctx.release();
 }
 
-void CommunicatorHandler::nccl_device_barrier_impl(ExtComm) {
+bool CollectiveGemmPlanRegistry::mark_warmed_up(NVTECommGemmCtx *ctx, int64_t gemm_signature) {
+  int64_t key = 0;
+  hash_combine(key, ctx, gemm_signature);
+  std::lock_guard<std::mutex> lock(mutex);
+  return warmed_up_gemms.insert(key).second;
+}
+
+void CommunicatorHandler::nccl_device_barrier_impl() {
   NVTE_CHECK(_initialize, "CommunicatorHandler must be initialized before using barrier");
 
   int device_idx = get_local_device_idx_for_current_device();
@@ -228,29 +237,6 @@ void CommunicatorHandler::nccl_device_barrier_impl(ExtComm) {
   NVTE_CHECK_NCCL(
       ncclAllReduce(_device_barrier, _device_barrier, 1, ncclInt, ncclSum, tp_comm, nullptr));
   cudaDeviceSynchronize();
-}
-
-void CommunicatorHandler::nccl_allgather_impl(void *output_buf, size_t output_bytes,
-                                              void *input_buf, size_t input_bytes, ExtComm) {
-  NVTE_CHECK(_initialize, "CommunicatorHandler must be initialized before using allgather");
-
-  int device_idx = get_local_device_idx_for_current_device();
-  ncclComm_t tp_comm = tp_comms[device_idx];
-
-  size_t expected_output_bytes = input_bytes * tp_size;
-  NVTE_CHECK(output_bytes == expected_output_bytes, "TP allgather buffer size mismatch: expected ",
-             expected_output_bytes, ", got ", output_bytes);
-
-  NVTE_CHECK_NCCL(ncclAllGather(input_buf, output_buf, input_bytes, ncclChar, tp_comm, nullptr));
-  cudaDeviceSynchronize();
-}
-
-CommunicatorHandler::CommunicatorHandler() : _device_barrier(nullptr) {
-  allgather_func = [this](void *output_buf, size_t output_bytes, void *input_buf,
-                          size_t input_bytes, ExtComm comm) {
-    this->nccl_allgather_impl(output_buf, output_bytes, input_buf, input_bytes, comm);
-  };
-  barrier_func = [this](ExtComm comm) { this->nccl_device_barrier_impl(comm); };
 }
 
 CommunicatorHandler::~CommunicatorHandler() {
