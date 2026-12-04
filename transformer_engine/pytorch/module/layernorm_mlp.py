@@ -1695,19 +1695,30 @@ def _layernorm_mlp_backward_impl(
         elif args.debug:
             dact_func = _act_func(args.activation)[1]
             dact = dact_func(fc2_dgrad, fc1_out.to(args.activation_dtype), None, **act_params)
-            fc1_bias_grad = sum_bias_grad(dact)
+            if fc1_bias is not None:
+                fc1_bias_grad = sum_bias_grad(dact)
             dact = args.fc1_grad_output_quantizer(dact)
         elif (
             args.fp8 and args.recipe_dbias_dact_fusion and _act_func(args.activation)[2] is not None
         ):
-            # Fusion: gemm, bias + gelu + quantize
-            dbias_dact_quantize_func = _act_func(args.activation)[2]
-            fc1_bias_grad, dact = dbias_dact_quantize_func(
-                fc2_dgrad,
-                fc1_out.to(args.activation_dtype),
-                args.fc1_grad_output_quantizer,
-                **act_params,
-            )  # quantize bgrad gelu fused
+            if fc1_bias is None:
+                # Fusion: gemm, gelu + quantize
+                dact_quantize_func = _act_func(args.activation)[1]
+                dact = dact_quantize_func(
+                    fc2_dgrad,
+                    fc1_out.to(args.activation_dtype),
+                    args.fc1_grad_output_quantizer,
+                    **act_params,
+                )
+            else:
+                # Fusion: gemm, bias + gelu + quantize
+                dbias_dact_quantize_func = _act_func(args.activation)[2]
+                fc1_bias_grad, dact = dbias_dact_quantize_func(
+                    fc2_dgrad,
+                    fc1_out.to(args.activation_dtype),
+                    args.fc1_grad_output_quantizer,
+                    **act_params,
+                )  # quantize bgrad gelu fused
         else:
             # Fusion: gemm + gelu,
             if not fc2_dgrad_gemm_gelu_fusion:
@@ -1716,7 +1727,9 @@ def _layernorm_mlp_backward_impl(
                     fc2_dgrad, fc1_out.to(args.activation_dtype), None, **act_params
                 )  # activation in high precision
 
-            if args.fp8:
+            if args.fp8 and fc1_bias is None:
+                dact = args.fc1_grad_output_quantizer(dact)
+            elif args.fp8:
                 # TODO float8 blockwise current scaling (as well as custom quantizers) has no bgrad fusion for now
                 if (
                     isinstance(

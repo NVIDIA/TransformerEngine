@@ -2299,6 +2299,47 @@ def test_layernorm_mlp_accuracy(dtype, bs, model, activation, normalization, ret
             assert_allclose(te_output, torch_output, atol[dtype], rtol[dtype])
 
 
+@pytest.mark.parametrize("recipe", fp8_recipes, ids=recipe_id)
+@pytest.mark.parametrize("activation", all_activations)
+def test_layernorm_mlp_quantized_without_bias(recipe, activation):
+    """Quantized LayerNormMLP without biases matches the same module with frozen zero biases.
+
+    Without biases, the backward pass quantizes the activation gradients without computing
+    bias gradients. The reference computes them, which must not change any other result.
+    """
+    skip_unsupported_backward_override(
+        "layernorm_mlp", recipe, getattr(recipe, "backward_override", None)
+    )
+    dtype = torch.bfloat16
+    bs = 2
+    config = model_configs["small"]
+
+    module_kwargs = dict(
+        hidden_size=config.hidden_size,
+        ffn_hidden_size=4 * config.hidden_size,
+        eps=config.eps,
+        activation=activation,
+        params_dtype=dtype,
+        device="cuda",
+    )
+    ln_mlp = LayerNormMLP(bias=False, **module_kwargs)
+    ln_mlp_ref = LayerNormMLP(bias=True, **module_kwargs)
+    with torch.no_grad():
+        for name, param in ln_mlp.named_parameters():
+            getattr(ln_mlp_ref, name).copy_(param)
+        for bias in (ln_mlp_ref.fc1_bias, ln_mlp_ref.fc2_bias):
+            bias.zero_()
+            bias.requires_grad_(False)
+
+    te_outputs = _test_granular_accuracy(ln_mlp, bs, dtype, config, recipe=recipe)
+    te_outputs_ref = _test_granular_accuracy(ln_mlp_ref, bs, dtype, config, recipe=recipe)
+
+    # Adding a zero bias is exact, and the quantized gradients hold the same values
+    # with or without bias-gradient fusion, so results should be bit-wise identical
+    for o, o_ref in zip(te_outputs, te_outputs_ref):
+        torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("dtype", param_types)
 @pytest.mark.parametrize("bs", [2])
 @pytest.mark.parametrize("model", ["small"])
