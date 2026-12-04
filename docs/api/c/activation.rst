@@ -6,4 +6,12 @@
 activation.h
 ============
 
+Grouped activation workspace
+----------------------------
+
+Grouped GeLU, SiLU, ReLU, Quick GeLU, and Squared ReLU provide workspace-enabled
+``_v2`` entry points for forward and backward. These entry points retain the
+supported data formats of the corresponding operations and follow the
+workspace contract of ``nvte_group_quantize_v2`` (see :doc:`cast`).
+
 .. doxygenfile:: activation.h
