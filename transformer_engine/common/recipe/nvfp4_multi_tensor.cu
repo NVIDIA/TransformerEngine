@@ -410,10 +410,13 @@ int64_t make_shard_args(ShardArgs *args, const Tensor *const *inp, Tensor *const
     } else {
       m.first_tile_row = 0;
     }
-    const uintptr_t in_ptr = reinterpret_cast<uintptr_t>(m.input);
-    m.vec_load = (m.w % 4 == 0) && (m.start % 4 == 0) && (in_ptr % (4 * elem_size) == 0);
-    const uintptr_t out_ptr = reinterpret_cast<uintptr_t>(m.output);
-    m.vec_store = (m.w % kTileDim == 0) && (m.start % kTileDim == 0) && (out_ptr % 8 == 0);
+    // Tile rows are addressed from where element 0 of the tensor would be (input - start and
+    // output - start / 2), at element offsets that are multiples of 4 (loads) and 16 (stores)
+    // for these widths, so the alignment of element 0 decides, not that of the shard start.
+    const uintptr_t in_base = reinterpret_cast<uintptr_t>(m.input) - m.start * elem_size;
+    m.vec_load = (m.w % 4 == 0) && (in_base % (4 * elem_size) == 0);
+    const uintptr_t out_base = reinterpret_cast<uintptr_t>(m.output) - m.start / 2;
+    m.vec_store = (m.w % kTileDim == 0) && (out_base % 8 == 0);
   }
   args->tile_offset[end - begin] = tiles;
   return tiles;

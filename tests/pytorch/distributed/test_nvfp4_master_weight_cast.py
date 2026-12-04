@@ -68,17 +68,28 @@ def _masters(shapes):
     return masters
 
 
-def _rank_slice(numels, rank, world, seed):
-    """Uneven contiguous slice of the flat space, cut at even offsets."""
+def _rank_slice(numels, rank, world, seed, cuts_2_mod_4=False):
+    """Uneven contiguous slice of the flat space, cut at even offsets (all of them 2 mod 4 with
+    cuts_2_mod_4, which no tensor boundary is, since every numel is a multiple of 16)."""
     total = sum(numels)
     g = torch.Generator().manual_seed(seed)
-    cuts = sorted({int(x) // 2 * 2 for x in (torch.rand(world - 1, generator=g) * total).tolist()})
+    cuts = (torch.rand(world - 1, generator=g) * total).tolist()
+    if cuts_2_mod_4:
+        cuts = sorted({int(x) // 4 * 4 + 2 for x in cuts})
+    else:
+        cuts = sorted({int(x) // 2 * 2 for x in cuts})
     bounds = [0] + cuts + [total] * (world - len(cuts))
     return bounds[rank], bounds[rank + 1]
 
 
-def _shards(masters, lo, hi, dtype, contiguous):
-    """This rank's master shards, their start offsets and their [start, end) element spans."""
+def _shards(masters, lo, hi, dtype, layout):
+    """This rank's master shards, their start offsets and their [start, end) element spans.
+
+    layout "clone": each shard in its own allocation, so a shard that starts at an offset of
+    2 mod 4 is misaligned for vector loads. "view": each shard is a view into a buffer of the
+    whole tensor, as in a distributed optimizer's flat buffer, so its tile rows stay aligned
+    at any even offset. "strided": non-contiguous shards.
+    """
     shards, offsets, spans = [], [], []
     base = 0
     for m in masters:
@@ -86,9 +97,13 @@ def _shards(masters, lo, hi, dtype, contiguous):
         s, e = max(lo, base), min(hi, base + n)
         if s < e:
             values = m.view(-1)[s - base : e - base].to(dtype)
-            if contiguous:
+            if layout == "clone":
                 shard = values.clone()
+            elif layout == "view":
+                shard = torch.empty(n, dtype=dtype, device="cuda")[s - base : e - base]
+                shard.copy_(values)
             else:
+                assert layout == "strided", layout
                 shard = torch.empty(2 * values.numel(), dtype=dtype, device="cuda")[::2]
                 shard.copy_(values)
             shards.append(shard)
@@ -149,13 +164,13 @@ def _snapshot(weights):
     return [w._rowwise_data.view(torch.uint8).view(-1).clone() for w in weights]
 
 
-def _check_cast(model_dtypes, master_dtype, seed, contiguous=True):
+def _check_cast(model_dtypes, master_dtype, seed, layout="clone", cuts_2_mod_4=False):
     rank, world = dist.get_rank(), dist.get_world_size()
     group = dist.new_group(ranks=list(range(world)))
     weights = _make_weights(SHAPES, model_dtypes)
     masters = _masters(SHAPES)
-    lo, hi = _rank_slice([h * w for h, w in SHAPES], rank, world, seed)
-    shards, offsets, spans = _shards(masters, lo, hi, master_dtype, contiguous)
+    lo, hi = _rank_slice([h * w for h, w in SHAPES], rank, world, seed, cuts_2_mod_4)
+    shards, offsets, spans = _shards(masters, lo, hi, master_dtype, layout)
     generator = torch.Generator(device="cuda").manual_seed(seed)
     for step in range(3):
         if step > 0:
@@ -174,7 +189,7 @@ def _check_cuda_graph(seed):
     weights = _make_weights(shapes, [torch.bfloat16] * len(shapes))
     masters = _masters(shapes)
     lo, hi = _rank_slice([h * w for h, w in shapes], rank, world, seed)
-    shards, offsets, spans = _shards(masters, lo, hi, torch.float32, contiguous=True)
+    shards, offsets, spans = _shards(masters, lo, hi, torch.float32, layout="clone")
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -222,7 +237,11 @@ def _worker():
         # Mixed model dtypes in one call, including FP16.
         _check_cast([(bf16, fp32, fp16)[i % 3] for i in range(n)], fp32, seed=82)
         # Non-contiguous master shards.
-        _check_cast([bf16] * n, fp32, seed=83, contiguous=False)
+        _check_cast([bf16] * n, fp32, seed=83, layout="strided")
+        # Shards that start at offsets of 2 mod 4: vector loads and stores as views into
+        # whole-tensor buffers, per-element accesses as separate allocations.
+        _check_cast([bf16] * n, fp32, seed=84, layout="view", cuts_2_mod_4=True)
+        _check_cast([bf16] * n, fp32, seed=85, layout="clone", cuts_2_mod_4=True)
         _check_odd_offset_rejected()
         _check_cuda_graph(seed=81)
         dist.barrier()
