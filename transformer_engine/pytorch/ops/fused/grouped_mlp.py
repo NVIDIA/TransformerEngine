@@ -1186,31 +1186,14 @@ def fuse_grouped_mlp_ops(
             matches_pattern = False
         else:
             try:
-                gate_then_up = (
+                allow_gate_then_up = (
                     isinstance(window[1], ScaledSwiGLU) and window[1].glu_interleave_size is None
                 )
-                if recipe.custom():
-                    input_quantizer = window[0].get_quantizer("forward", 0)
-                    use_nvfp4 = isinstance(input_quantizer, NVFP4Quantizer)
-                    sf_override = _nvfp4_sf_dtype_override(input_quantizer) if use_nvfp4 else None
-                    grad_quantizer = window[2].get_quantizer("backward", 0)
-                    grad_sf_override = (
-                        _nvfp4_sf_dtype_override(grad_quantizer)
-                        if isinstance(grad_quantizer, NVFP4Quantizer)
-                        else None
-                    )
-                else:
-                    use_nvfp4 = recipe.nvfp4()
-                    sf_override = (
-                        "e5m3" if use_nvfp4 and recipe.fp8_format == RecipeFormat.UE5M3 else None
-                    )
-                    grad_sf_override = sf_override
-                precision = "nvfp4" if use_nvfp4 else "mxfp8"
-                allow_gate_then_up = (
-                    gate_then_up
-                    and _cudnn_frontend_supports_gate_then_up(precision, sf_override)
-                    and _cudnn_frontend_supports_gate_then_up(precision, grad_sf_override)
-                )
+                if allow_gate_then_up and recipe.nvfp4():
+                    sf_override = "e5m3" if recipe.fp8_format == RecipeFormat.UE5M3 else None
+                    allow_gate_then_up = _cudnn_frontend_supports_gate_then_up("nvfp4", sf_override)
+                elif allow_gate_then_up and recipe.mxfp8():
+                    allow_gate_then_up = _cudnn_frontend_supports_gate_then_up("mxfp8")
                 validate_grouped_mlp_dims(
                     window[0], window[1], window[2], allow_gate_then_up=allow_gate_then_up
                 )
