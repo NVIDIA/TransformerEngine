@@ -1831,7 +1831,8 @@ class TestMoeEpSequential(_EpTestCase):
             (None, {"params_to_bf16": True, "main_grad": torch.float32}),
             (None, {"frozen": (1,)}),
             (None, {"frozen": (3,)}),
-            (None, {"frozen": (1, 3), "main_grad": torch.bfloat16, "overwrite": True}),
+            (None, {"main_grad": torch.bfloat16, "overwrite": True}),
+            (None, {"frozen": (1, 3), "main_grad": torch.bfloat16}),
         ]
         if len(_overlap_recipes()) > 1:
             recipe = MXFP8BlockScaling()
@@ -1905,7 +1906,10 @@ class TestMoeEpSequential(_EpTestCase):
                 for p in model.parameters():
                     p.grad = None
                     if main_grad is not None:
-                        p.main_grad = torch.full(p.shape, 0.5, dtype=main_grad, device=device)
+                        # An overwritten reference starts at zero, so it holds the fresh
+                        # weight gradient the fused op must leave over its nonzero start.
+                        start = 0.0 if overwrite and not fused else 0.5
+                        p.main_grad = torch.full(p.shape, start, dtype=main_grad, device=device)
                         p.overwrite_main_grad = overwrite
                         p.grad_added_to_main_grad = False
                 y = model(x, topk_idx, topk_w, topk_idx)
