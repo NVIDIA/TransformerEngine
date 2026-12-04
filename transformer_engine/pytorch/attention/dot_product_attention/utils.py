@@ -1225,6 +1225,23 @@ def get_attention_backend(
                 use_flash_attention_4 = False
 
     # Filter: QKV layout
+    # FA4's SM12x varlen backward can write grouped K/V gradients at the wrong offsets.
+    # TODO(KshitijLakhani): Requalify FA4 with the fix in flash-attention PR #2814.
+    requires_grouped_query_backward = (
+        attention_params.requires_backward and num_heads != num_gqa_groups
+    )
+    if (
+        is_sm12x
+        and use_flash_attention_4
+        and FlashAttentionUtils.v4_is_installed
+        and requires_grouped_query_backward
+    ):
+        uses_varlen = "thd" in (q_format, kv_format) or (
+            "padding" in attn_mask_type and not context_parallel
+        )
+        if uses_varlen:
+            logger.debug("Disabling FlashAttention 4 varlen GQA/MQA backward on SM12x")
+            use_flash_attention_4 = False
     if "thd" in (q_format, kv_format):
         if pad_between_seqs:
             if (  # pylint: disable=too-many-boolean-expressions
