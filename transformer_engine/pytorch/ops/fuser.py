@@ -149,17 +149,26 @@ class _OperationFuserAutogradFunction(torch.autograd.Function):
         basic_op_extra_inputs: list[list[Optional[torch.Tensor]]] = [
             [None] * op.num_extra_inputs for op in fuser._basic_ops
         ]
+        basic_op_extra_inputs_requires_grad: list[list[Optional[bool]]] = [
+            [None] * op.num_extra_inputs for op in fuser._basic_ops
+        ]
         for tensor, (op_idx, input_idx) in zip(
             extra_inputs,
             fuser._external_extra_input_slots,
         ):
             basic_op_extra_inputs[op_idx][input_idx] = tensor
+            basic_op_extra_inputs_requires_grad[op_idx][input_idx] = bool(
+                set_output_requires_grad and tensor.requires_grad
+            )
 
         # Apply forward ops
         x = input_
         extra_outputs: list[Optional[Sequence[Optional[torch.Tensor]]]] = [
             None
         ] * fuser._num_basic_ops
+        extra_outputs_requires_grad: list[list[bool]] = [
+            [False] * op.num_extra_outputs for op in fuser._basic_ops
+        ]
         for op, basic_op_idxs in fuser._forward_ops:
 
             # Set if backward op is required
@@ -180,6 +189,12 @@ class _OperationFuserAutogradFunction(torch.autograd.Function):
                         continue
                     producer_outputs = extra_outputs[producer_idx]
                     basic_op_extra_inputs[idx][input_idx] = producer_outputs[output_idx]
+                    basic_op_extra_inputs_requires_grad[idx][input_idx] = (
+                        extra_outputs_requires_grad[producer_idx][output_idx]
+                    )
+                basic_op_ctxs[idx].extra_inputs_requires_grad = tuple(
+                    basic_op_extra_inputs_requires_grad[idx]
+                )
 
             # Prepare args for op forward
             extra_inputs = [basic_op_extra_inputs[idx] for idx in basic_op_idxs]
@@ -238,12 +253,13 @@ class _OperationFuserAutogradFunction(torch.autograd.Function):
                                 f"but {type(op).__name__} returned None"
                             )
                         continue
-                    if (
+                    needs_grad = bool(
                         set_output_requires_grad
-                        and not torch.compiler.is_compiling()
                         and idx >= fuser.first_op_requiring_backward
                         and y.is_floating_point()
-                    ):
+                    )
+                    extra_outputs_requires_grad[idx][output_idx] = needs_grad
+                    if needs_grad and not torch.compiler.is_compiling():
                         y.requires_grad_(True)
                 extra_outputs[idx] = ys
 

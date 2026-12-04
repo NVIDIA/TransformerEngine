@@ -4181,3 +4181,38 @@ def test_te_ops_repeated_inputs_compile():
     y_eager.backward(dy)
     torch.testing.assert_close(x.grad, x_eager.grad, **tols)
     torch.testing.assert_close(ext.grad, ext_eager.grad, **tols)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("scale_requires_grad", [True, False])
+def test_te_ops_internal_scale_channel_compile(scale_requires_grad):
+    """Internal extra channels propagate grad requirements to scale consumers."""
+    torch._dynamo.reset()
+    dtype = torch.bfloat16
+    tols = {"atol": 1e-2, "rtol": 2e-2}
+    model = te.ops.Sequential(
+        te.ops.ScaledTanhSReLU(tanh_clamp_scale=1.0),
+        te.ops.Reshape((-1,)),
+        te.ops.MakeExtraOutput().set_extra_output_channel(0, "s", output_to_caller=False),
+        te.ops.Reshape((-1, 1)),
+        te.ops.ScaledTanhSReLU(tanh_clamp_scale=1.0).set_extra_input_channel(0, "s"),
+    )
+    eager_model = copy.deepcopy(model)
+    x = (torch.rand(32, 1, device="cuda", dtype=dtype) + 0.5).requires_grad_(True)
+    scales = (torch.rand(32, device="cuda", dtype=dtype) + 0.5).requires_grad_(scale_requires_grad)
+    x_eager = x.detach().clone().requires_grad_(True)
+    scales_eager = scales.detach().clone().requires_grad_(scale_requires_grad)
+
+    y = torch.compile(model, fullgraph=True)(x, scales)
+    y_eager = eager_model(x_eager, scales_eager)
+    torch.testing.assert_close(y, y_eager, **tols)
+
+    dy = torch.randn_like(y)
+    y.backward(dy)
+    y_eager.backward(dy)
+    torch.testing.assert_close(x.grad, x_eager.grad, **tols)
+    if scale_requires_grad:
+        assert scales.grad is not None and scales.grad.abs().sum() > 0
+        torch.testing.assert_close(scales.grad, scales_eager.grad, **tols)
+    else:
+        assert scales.grad is None
