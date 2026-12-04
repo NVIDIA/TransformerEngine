@@ -15,17 +15,31 @@
 
 namespace transformer_engine {
 
+inline void validate_workspace(const Tensor *workspace, size_t required_workspace_size,
+                               size_t required_workspace_alignment) {
+  if (workspace == nullptr) {
+    NVTE_CHECK(required_workspace_size == 0, "Require a ", required_workspace_size,
+               " byte workspace, but no workspace was provided.");
+    return;
+  }
+  if (workspace->data.dptr == nullptr) return;
+  NVTE_CHECK(workspace->data.buffer_size_bytes() >= std::max(size_t{1}, required_workspace_size),
+             "Workspace tensor is smaller than the queried allocation requirement.");
+  NVTE_CHECK(required_workspace_alignment <= 1 ||
+                 reinterpret_cast<uintptr_t>(workspace->data.dptr) % required_workspace_alignment == 0,
+             "Workspace allocation does not satisfy the queried base alignment.");
+}
+
 // Returns false for a size query and true after invoking launch.
 template <typename Launch>
 bool query_workspace_or_launch_kernel(NVTETensor workspace, size_t required_workspace_size,
                                       size_t required_workspace_alignment, Launch &&launch) {
-  if (workspace == nullptr) {
-    NVTE_CHECK(required_workspace_size == 0, "Require a ", required_workspace_size,
-               " byte workspace, but no workspace was provided.");
+  auto *tensor = workspace != nullptr ? convertNVTETensorCheck(workspace) : nullptr;
+  validate_workspace(tensor, required_workspace_size, required_workspace_alignment);
+  if (tensor == nullptr) {
     launch(nullptr);
     return true;
   }
-  auto *tensor = convertNVTETensorCheck(workspace);
   // Execution needs a non-null pointer even when no temporary storage is used.
   const size_t required_bytes = std::max(size_t{1}, required_workspace_size);
   if (tensor->data.dptr == nullptr) {
@@ -33,11 +47,6 @@ bool query_workspace_or_launch_kernel(NVTETensor workspace, size_t required_work
     tensor->data.shape = {required_bytes};
     return false;
   }
-  NVTE_CHECK(tensor->data.buffer_size_bytes() >= required_bytes,
-             "Workspace tensor is smaller than the queried allocation requirement.");
-  NVTE_CHECK(required_workspace_alignment <= 1 ||
-                 reinterpret_cast<uintptr_t>(tensor->data.dptr) % required_workspace_alignment == 0,
-             "Workspace allocation does not satisfy the queried base alignment.");
   launch(tensor);
   return true;
 }

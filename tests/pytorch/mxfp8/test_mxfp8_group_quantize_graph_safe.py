@@ -726,8 +726,9 @@ def test_prequantized_requantize_concurrent_streams(capture: bool, return_dequan
                 actual.append(launch(*inputs[i]))
     if capture:
         for _ in range(20):
-            for graph in reversed(graphs):
-                graph.replay()
+            for i in reversed(range(len(graphs))):
+                with torch.cuda.stream(streams[i]):
+                    graphs[i].replay()
     for stream, outputs, reference in zip(streams, actual, expected):
         stream.synchronize()
         for tensor, expected_tensor in zip(outputs, reference):

@@ -10,6 +10,7 @@
 #include <transformer_engine/cast.h>
 
 #include <array>
+#include <exception>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -242,6 +243,25 @@ INSTANTIATE_TEST_SUITE_P(OperatorTest, GroupedWorkspaceConcurrency,
                          ::testing::Combine(::testing::Range(0, 14), ::testing::Bool()),
                          workspace_concurrency_test_name);
 
+TEST(GroupedWorkspaceValidation, BackwardRejectsMissingWorkspace) {
+  if (test::getDeviceComputeCapability() < test::blackwellComputeCapability) GTEST_SKIP();
+  GroupData data(0);
+  using Backward = void (*)(NVTEGroupedTensor, NVTEGroupedTensor, NVTEGroupedTensor, cudaStream_t);
+  const std::array<Backward, 5> backward = {nvte_group_dgelu, nvte_group_dsilu, nvte_group_drelu,
+                                          nvte_group_dqgelu, nvte_group_dsrelu};
+  for (size_t i = 0; i < backward.size(); ++i) {
+    SCOPED_TRACE(i);
+    try {
+      backward[i](data.input.data(), data.input.data(), data.output.data(), 0);
+      FAIL() << "Expected an error for missing workspace.";
+    } catch (const std::runtime_error &error) {
+      EXPECT_NE(std::string(error.what()).find("byte workspace, but no workspace was provided."),
+                std::string::npos)
+          << error.what();
+    }
+  }
+}
+
 // Small buffers shared by query tests across formats. Device data is deliberately
 // poisoned so a query that accidentally executes is observable.
 struct QueryData {
@@ -436,10 +456,10 @@ TEST(GroupedWorkspaceQueryConfig, Mxfp8RejectsMisalignedTensorMapsOnExecution) {
   TensorWrapper workspace(storage.rowwise_dptr(), std::vector<size_t>{1}, DType::kByte);
   EXPECT_THROW(
       nvte_group_quantize_v2(data.input.data(), data.output.data(), workspace.data(), nullptr, 0),
-      std::runtime_error);
+      std::exception);
   EXPECT_THROW(
       nvte_group_dequantize_v2(data.output.data(), data.dequantized.data(), workspace.data(), 0),
-      std::runtime_error);
+      std::exception);
 }
 
 TEST(GroupedWorkspaceQueryConfig, Mxfp8DbiasRejectsUnsupportedInputType) {

@@ -112,8 +112,7 @@ void nvte_quantize(const NVTETensor input, NVTETensor output, cudaStream_t strea
  *  \param[in,out] output           Output grouped tensor.
  *  \param[in]     quant_config     Quantization configuration.
  *  \param[in]     stream           CUDA stream used for the operation.
- *  MXFP8 groups with varying last dimensions require caller-owned descriptor storage.
- *  This entry point rejects those layouts; use nvte_group_quantize_v2 instead.
+ *  MXFP8 groups with varying last dimensions require nvte_group_quantize_v2.
  */
 void nvte_group_quantize(const NVTEGroupedTensor input, NVTEGroupedTensor output,
                          const NVTEQuantizationConfig quant_config, cudaStream_t stream);
@@ -128,9 +127,8 @@ void nvte_group_quantize(const NVTEGroupedTensor input, NVTEGroupedTensor output
  *
  *  For MXFP8 groups with varying last dimensions, the workspace data pointer must be
  *  128-byte aligned.
- *  No workspace initialization is required. Use one workspace per CUDA stream and keep it
- *  alive for all uses, including graph replay. Serialize host calls that share a workspace,
- *  even on the same stream. Graph executions that can overlap require separate workspaces.
+ *  No workspace initialization is required. Serialize host calls that share a workspace,
+ *  even on the same stream.
  *
  *  \param[in]     input            Input grouped tensor to be cast.
  *  \param[in,out] output           Output grouped tensor.

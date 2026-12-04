@@ -752,8 +752,6 @@ void launch_group_requantize(const GroupedTensor &input, GroupedTensor *output, 
                        last_logical_dim, Traits::BUFF_DIM_Y, Traits::BUFF_DIM_X, last_logical_dim,
                        0, TypeInfo<OType>::size, tma_swizzle);
 
-  if (workspace != nullptr && workspace->data.dptr == nullptr) return;
-
   constexpr bool single_tma_tensor =
       Traits::SHAPE_REPRESENTATION == ShapeRepresentation::SAME_BOTH_DIMS ||
       Traits::SHAPE_REPRESENTATION == ShapeRepresentation::VARYING_FIRST_DIM;

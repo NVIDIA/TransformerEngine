@@ -539,16 +539,6 @@ void dispatch_group_quantize_mxfp8(const GroupedTensor *input, const GroupedTens
                                    const Tensor *noop, GroupedTensor *output, GroupedTensor *dbias,
                                    Tensor *workspace, const QuantizationConfig *quant_config,
                                    cudaStream_t stream) {
-  if constexpr (!IS_DBIAS) {
-    if (workspace != nullptr && workspace->data.dptr != nullptr) {
-      const size_t bytes = common::grouped_tma_workspace_bytes(*output);
-      NVTE_CHECK(workspace->data.buffer_size_bytes() >= std::max(size_t{1}, bytes),
-                 "Workspace tensor is smaller than the queried allocation requirement.");
-      NVTE_CHECK(bytes == 0 || reinterpret_cast<uintptr_t>(workspace->data.dptr) %
-                                      common::kGroupedTmaWorkspaceAlignment == 0,
-                 "Workspace allocation does not satisfy the queried base alignment.");
-    }
-  }
   // For an empty workspace, the CUDA path validates tensor maps and reports the size
   // without JIT compilation or kernel launches.
   if ((workspace == nullptr || workspace->data.dptr != nullptr) &&
@@ -717,6 +707,11 @@ void group_quantize_bwd_helper(const NVTEGroupedTensor grad, const NVTEGroupedTe
   // Dispatch to quantization kernel depending on data format
   switch (scaling_mode) {
     case NVTE_MXFP8_1D_SCALING: {
+      if constexpr (!IS_DBIAS) {
+        const size_t bytes = common::grouped_tma_workspace_bytes(*output_tensor);
+        validate_workspace(workspace_tensor, bytes,
+                           bytes == 0 ? 1 : common::kGroupedTmaWorkspaceAlignment);
+      }
       dispatch_group_quantize_mxfp8<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
           grad_tensor, input_tensor, noop_tensor, output_tensor, dbias_tensor, workspace_tensor,
           &quant_config_cpp, stream);
