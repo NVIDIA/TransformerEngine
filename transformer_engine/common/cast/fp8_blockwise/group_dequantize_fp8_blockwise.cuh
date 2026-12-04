@@ -376,8 +376,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
 // ``group_quantize_fp8_blockwise``. The input GroupedTensor must have exactly
 // one of rowwise / columnwise data populated (the dequantize API rejects
 // both).
-inline void group_dequantize(const GroupedTensor* input, GroupedTensor* output, cudaStream_t stream,
-                             bool query_only = false) {
+inline void group_dequantize(const GroupedTensor* input, GroupedTensor* output,
+                             cudaStream_t stream) {
   using namespace group_dequantize_kernel;
 
   const int sm = transformer_engine::cuda::sm_arch();
@@ -452,7 +452,6 @@ inline void group_dequantize(const GroupedTensor* input, GroupedTensor* output, 
       TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
           output->dtype(), OType,
           {
-            if (query_only) return;
             using CType = float;
             const IType* const input_dptr = reinterpret_cast<const IType*>(input_data.dptr);
             OType* const output_dptr = reinterpret_cast<OType*>(output->data.dptr);

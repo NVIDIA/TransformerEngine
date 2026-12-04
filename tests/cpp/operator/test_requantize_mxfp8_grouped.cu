@@ -567,13 +567,21 @@ TEST_P(GroupedRequantizeMXFP8TestSuite, MatchesDequantizeThenQuantize) {
     dequantized_nvte.set_rowwise_data(dequantized_out.get(), DType::kBFloat16,
                                     shape_info.logical_shape);
   }
+  test::CudaPtr<> requantize_workspace_data;
   if (shape_info.same_last_dim) {
     nvte_group_requantize(input.data(), actual.data(),
                          return_dequantized ? dequantized_nvte.data() : nullptr, nullptr, 0);
   } else {
+    TensorWrapper requantize_workspace;
     nvte_group_requantize_v2(input.data(), actual.data(),
                             return_dequantized ? dequantized_nvte.data() : nullptr,
-                            workspace.data(), nullptr, 0);
+                            requantize_workspace.data(), nullptr, 0);
+    requantize_workspace_data = test::cuda_alloc(requantize_workspace.shape().data[0]);
+    requantize_workspace.set_rowwise_data(
+        requantize_workspace_data.get(), requantize_workspace.dtype(), requantize_workspace.shape());
+    nvte_group_requantize_v2(input.data(), actual.data(),
+                            return_dequantized ? dequantized_nvte.data() : nullptr,
+                            requantize_workspace.data(), nullptr, 0);
   }
 
   // Reference descriptors delimit the live prefix, while allocations retain
@@ -596,13 +604,27 @@ TEST_P(GroupedRequantizeMXFP8TestSuite, MatchesDequantizeThenQuantize) {
                                          NVTE_DELAYED_TENSOR_SCALING,
                                          /*rowwise=*/true, /*columnwise=*/false);
   fill_output_sentinel(dequantized);
-  nvte_group_dequantize_v2(reference_input.data(), dequantized.data(), workspace.data(), 0);
+  TensorWrapper dequantize_workspace;
+  nvte_group_dequantize_v2(reference_input.data(), dequantized.data(),
+                           dequantize_workspace.data(), 0);
+  auto dequantize_workspace_data = test::cuda_alloc(dequantize_workspace.shape().data[0]);
+  dequantize_workspace.set_rowwise_data(dequantize_workspace_data.get(), dequantize_workspace.dtype(),
+                                        dequantize_workspace.shape());
+  nvte_group_dequantize_v2(reference_input.data(), dequantized.data(),
+                           dequantize_workspace.data(), 0);
 
   auto reference_compact = make_grouped_tensor(
       reference_shape_info, DType::kFloat8E4M3, NVTE_MXFP8_1D_SCALING,
       /*rowwise=*/false, /*columnwise=*/true, /*swizzled=*/false);
   fill_output_sentinel(reference_compact);
-  nvte_group_quantize_v2(dequantized.data(), reference_compact.data(), workspace.data(), nullptr, 0);
+  TensorWrapper reference_workspace;
+  nvte_group_quantize_v2(dequantized.data(), reference_compact.data(), reference_workspace.data(),
+                         nullptr, 0);
+  auto reference_workspace_data = test::cuda_alloc(reference_workspace.shape().data[0]);
+  reference_workspace.set_rowwise_data(reference_workspace_data.get(), reference_workspace.dtype(),
+                                       reference_workspace.shape());
+  nvte_group_quantize_v2(dequantized.data(), reference_compact.data(), reference_workspace.data(),
+                         nullptr, 0);
 
   std::unique_ptr<OwnedGroupedTensor> reference_swizzled;
   if (output_swizzled) {

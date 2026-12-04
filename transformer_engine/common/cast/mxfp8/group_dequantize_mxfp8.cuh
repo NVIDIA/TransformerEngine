@@ -468,20 +468,9 @@ inline void group_dequantize(const GroupedTensor *input, GroupedTensor *output, 
                                SHMEM_DIM_Y, SHMEM_DIM_X, last_logical_dim, 0,
                                typeToNumBits(output->dtype()));
 
-          // Queries validate types and tensor maps without updating device descriptors.
-          if (workspace != nullptr) {
-            if (workspace->data.dptr == nullptr) {
-              workspace->data.shape = {
-                  std::max(size_t{1}, common::grouped_tma_workspace_bytes(*input))};
-              workspace->data.dtype = DType::kByte;
-              return;
-            }
-            storage =
-                common::get_grouped_tma_storage(workspace, is_single_tensor ? 0 : num_tensors);
-          }
-
           // Update tensor descriptors before launching the kernel
           if (!is_single_tensor) {
+            storage = common::get_grouped_tma_storage(workspace, num_tensors);
             const IType *const input_dptr = reinterpret_cast<const IType *>(input_data.dptr);
             OType *const output_dptr = reinterpret_cast<OType *>(output->data.dptr);
 

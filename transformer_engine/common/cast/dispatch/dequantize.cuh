@@ -87,9 +87,8 @@ inline void group_dequantize_helper(const GroupedTensor &input, GroupedTensor *o
     }
     case NVTE_BLOCK_SCALING_1D:
     case NVTE_BLOCK_SCALING_2D: {
-      query_workspace_or_launch_kernel(workspace, 0, 1, [&](Tensor *scratch) {
-        const bool query_only = scratch != nullptr && scratch->data.dptr == nullptr;
-        fp8_blockwise::group_dequantize(&input, output, stream, query_only);
+      query_workspace_or_launch_kernel(workspace, 0, 1, [&](Tensor *) {
+        fp8_blockwise::group_dequantize(&input, output, stream);
       });
       break;
     }

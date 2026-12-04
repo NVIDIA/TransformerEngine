@@ -1038,15 +1038,15 @@ py::object group_dequantize(const py::handle &input, transformer_engine::DType o
 
   NVTE_SCOPED_GIL_RELEASE({
     const auto stream = at::cuda::getCurrentCUDAStream();
-    if (scaling_mode == NVTE_MXFP8_1D_SCALING) {
+    if (scaling_mode == NVTE_NVFP4_1D_SCALING) {
+      nvte_group_dequantize(input_cpp.data(), out_cpp.data(), stream);
+    } else {
       TensorWrapper workspace_nvte;
       nvte_group_dequantize_v2(input_cpp.data(), out_cpp.data(), workspace_nvte.data(), stream);
       auto workspace_torch = allocateSpace(workspace_nvte.shape(), workspace_nvte.dtype());
       workspace_nvte.set_rowwise_data(workspace_torch.data_ptr(), workspace_nvte.dtype(),
                                       workspace_nvte.shape());
       nvte_group_dequantize_v2(input_cpp.data(), out_cpp.data(), workspace_nvte.data(), stream);
-    } else {
-      nvte_group_dequantize(input_cpp.data(), out_cpp.data(), stream);
     }
   });
 
