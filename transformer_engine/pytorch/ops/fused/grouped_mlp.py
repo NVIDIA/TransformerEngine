@@ -4347,6 +4347,17 @@ class GroupedMLP_CuTeGEMMUnaryBf16(_GroupedMLPBf16Base):
         """BF16 dSReLU offers a fixed-order dprob reduction."""
         return True
 
+    @classmethod
+    @functools.lru_cache(maxsize=None)
+    def activation_kernel_skips_preactivation(cls) -> bool:
+        """Whether the sReLU forward can omit its pre-activation output (``generate_c``)."""
+        try:
+            return (
+                "generate_c" in inspect.signature(cls.grouped_gemm_activation_kernel()).parameters
+            )
+        except (TypeError, ValueError):
+            return False
+
     def activation_options(self) -> dict[str, Any]:
         activation = self.basic_ops[1]
         return {
@@ -4361,6 +4372,9 @@ class GroupedMLP_CuTeGEMMUnaryBf16(_GroupedMLPBf16Base):
         if "b_tensor" in weight_kwargs:
             # (experts, N, K) -> (N, K, experts), without copying the weights.
             weight_kwargs["b_tensor"] = weight_kwargs["b_tensor"].permute(1, 2, 0)
+        # Without autograd (e.g. the no-grad pass of a recomputed MLP) nothing reads the pre-activation,
+        # so the kernel need not store it.
+        skip_c = not requires_grad and self.activation_kernel_skips_preactivation()
         out = self.grouped_gemm_activation_kernel()(
             a_tensor=x.unsqueeze(-1),
             padded_offsets=offsets,
@@ -4369,6 +4383,7 @@ class GroupedMLP_CuTeGEMMUnaryBf16(_GroupedMLPBf16Base):
             current_stream=stream,
             **options,
             **weight_kwargs,
+            **({"generate_c": False} if skip_c else {}),
         )
         saved = out["c_tensor"].squeeze(-1) if requires_grad else None
         return saved, out["d_tensor"].squeeze(-1)

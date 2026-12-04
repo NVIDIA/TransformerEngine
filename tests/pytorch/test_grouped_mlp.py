@@ -5500,6 +5500,33 @@ class TestGroupedMLPBf16SReLU:
             if left is not None:
                 assert torch.equal(left.view(torch.int16), right.view(torch.int16))
 
+    def test_forward_without_grad_skips_preactivation(self, monkeypatch):
+        cls = self._require_backend()
+        if not cls.activation_kernel_skips_preactivation():
+            pytest.skip("cuDNN frontend without generate_c on the BF16 sReLU forward")
+        torch.manual_seed(5)
+        ops = _bf16_mlp_ops(activation=te.ops.ScaledTanhSReLU(tanh_clamp_scale=16.0))
+        splits, x, prob = _bf16_mlp_inputs(ops, 1)
+        fused = cls(fc1=ops[0], activation=ops[1], fc2=ops[2])
+        options = fused.activation_options()
+        kernel = cls.grouped_gemm_activation_kernel()
+        calls = []
+
+        def recording_kernel(**kwargs):
+            calls.append(kwargs.get("generate_c", True))
+            return kernel(**kwargs)
+
+        monkeypatch.setattr(
+            cls, "grouped_gemm_activation_kernel", staticmethod(lambda: recording_kernel)
+        )
+        saved, h_grad = fused.activation_forward(x, splits, prob.float(), None, options, True, None)
+        not_saved, h_nograd = fused.activation_forward(
+            x, splits, prob.float(), None, options, False, None
+        )
+        assert calls == [True, False]
+        assert saved is not None and not_saved is None
+        assert torch.equal(h_grad.view(torch.int16), h_nograd.view(torch.int16))
+
     @pytest.mark.parametrize("recompute", (False, True))
     @pytest.mark.parametrize("delay_wgrad", (False, True))
     @pytest.mark.parametrize("empty", (False, True))
