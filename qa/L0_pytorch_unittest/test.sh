@@ -32,8 +32,10 @@ export NVTE_REPORT_IF_CUTEDSL_BACKEND_NOT_CHOSEN=ERROR
 
 pip3 install pytest==8.4.2 pytest-xdist==3.8.0 || error_exit "Failed to install pytest"
 
-# $SPLIT_ACROSS_GPUS runs a file's tests on all GPUs, one pytest-xdist worker per GPU. Only add it to
-# files whose tests don't share files on disk, don't depend on test order and need only one GPU.
+# $SPLIT_ACROSS_GPUS runs a file's tests on all GPUs, one pytest-xdist worker per GPU. When you add
+# a test command, use it if the tests don't share files on disk, don't depend on test order and need
+# only one GPU. Otherwise leave it out: each worker sees only one GPU, so multi-GPU tests are
+# silently skipped.
 SPLIT_ACROSS_GPUS=""
 if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
     NUM_GPUS=$(echo "$CUDA_VISIBLE_DEVICES" | tr ',' '\n' | wc -l)
@@ -57,7 +59,7 @@ python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_jit.xml $TE_PATH
 python3 -m pytest $SPLIT_ACROSS_GPUS --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_fused_rope.xml $TE_PATH/tests/pytorch/test_fused_rope.py || test_fail "test_fused_rope.py"
 python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_nvfp4.xml $TE_PATH/tests/pytorch/nvfp4 || test_fail "test_nvfp4"
 python3 -m pytest $SPLIT_ACROSS_GPUS --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_mxfp8.xml $TE_PATH/tests/pytorch/mxfp8 || test_fail "test_mxfp8"
-python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_mxfp4.xml $TE_PATH/tests/pytorch/mxfp4 || test_fail "test_mxfp4"
+python3 -m pytest $SPLIT_ACROSS_GPUS --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_mxfp4.xml $TE_PATH/tests/pytorch/mxfp4 || test_fail "test_mxfp4"
 python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_strided_batched_gemm.xml $TE_PATH/tests/pytorch/test_strided_batched_gemm.py || test_fail "test_strided_batched_gemm.py"
 python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_batched_linear.xml $TE_PATH/tests/pytorch/test_batched_linear.py || test_fail "test_batched_linear.py"
 python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_weight_swizzle_in_layers.xml $TE_PATH/tests/pytorch/test_weight_swizzle_in_layers.py || test_fail "test_weight_swizzle_in_layers.py"

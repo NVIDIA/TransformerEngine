@@ -31,8 +31,10 @@ pip3 install pytest==8.4.2 pytest-timeout==2.4.0 pytest-xdist==3.8.0 || error_ex
 : ${XML_LOG_DIR:=/logs}
 mkdir -p "$XML_LOG_DIR"
 
-# $SPLIT_ACROSS_GPUS runs a file's tests on all GPUs, one pytest-xdist worker per GPU. Only add it to
-# files whose tests don't share files on disk, don't depend on test order and need only one GPU.
+# $SPLIT_ACROSS_GPUS runs a file's tests on all GPUs, one pytest-xdist worker per GPU. When you add
+# a test command, use it if the tests don't share files on disk, don't depend on test order and need
+# only one GPU. Otherwise leave it out: each worker sees only one GPU, so multi-GPU tests are
+# silently skipped.
 SPLIT_ACROSS_GPUS=""
 if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
     NUM_GPUS=$(echo "$CUDA_VISIBLE_DEVICES" | tr ',' '\n' | wc -l)
