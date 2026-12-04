@@ -12,13 +12,13 @@
 #include <cassert>
 #include <numeric>
 
+#include "common/comm_gemm/userbuffers/userbuffers.h"
 #include "common/common.h"
 #include "common/gemm/config.h"
 #include "common/util/cuda_driver.h"
 #include "common/util/cuda_runtime.h"
 #include "common/util/logging.h"
 #include "common/util/system.h"
-#include "userbuffers/userbuffers.h"
 
 #define HALF_BYTES 2
 #define UB_MAX_SM 32

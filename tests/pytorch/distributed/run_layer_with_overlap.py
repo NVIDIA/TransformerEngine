@@ -388,8 +388,6 @@ def _ub_alias_hooks(aliases):
         # cuBLASMp reallocates its workspace when a GEMM needs more space, so query on every save
         for (name, quantization_mode), ub_obj in te.module.base._ub_communicators.items():
             if ub_obj.with_cublasmp():
-                if not te.module.base._cublasmp_keeps_gathered_input():
-                    continue  # get_buffer() requires cuBLASMp 0.11.0 or newer
                 backend = "cuBLASMp"
             else:
                 backend = "Userbuffers"

@@ -19,7 +19,7 @@
 #include <cstddef>
 #include <vector>
 
-#include "common/comm_gemm_overlap/userbuffers/userbuffers.h"
+#include "common/comm_gemm/userbuffers/userbuffers.h"
 #include "common/util/logging.h"
 
 #define NVTE_COMM_OVERLAP_MAX_STREAMS 3

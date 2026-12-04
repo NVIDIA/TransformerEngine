@@ -18,7 +18,7 @@
 #include <unordered_map>
 
 #include "../extensions.h"
-#include "common/comm_gemm_overlap/userbuffers/userbuffers.h"
+#include "common/comm_gemm/userbuffers/userbuffers.h"
 #include "common/util/cuda_runtime.h"
 #include "common/util/logging.h"
 #include "transformer_engine/comm_gemm_overlap.h"

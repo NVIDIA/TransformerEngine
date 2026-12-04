@@ -17,6 +17,8 @@
 #include <chrono>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <random>
 #include <utility>
 
 #include "common/util/cuda_driver.h"
@@ -227,6 +229,27 @@ int create_communicator_grouped2(communicator **comm, int myrank, int numranks, 
   (*comm)->num_nodes = numnodes;
   (*comm)->my_node = mynode;
 
+  {
+    // Pinned, since some bootstrap all-gathers hand host buffers straight to NCCL.
+    struct PinnedDeleter {
+      void operator()(uint64_t *p) const { cudaFreeHost(p); }
+    };
+    uint64_t *hashes;
+    NVTE_CHECK_CUDA(
+        cudaMallocHost(reinterpret_cast<void **>(&hashes), (numlocal + 1) * sizeof(uint64_t)));
+    std::unique_ptr<uint64_t, PinnedDeleter> hashes_guard(hashes);
+    uint64_t *my_hash = hashes + numlocal;
+    *my_hash = 0;
+    if (mylocal == 0) {
+      std::random_device entropy;
+      *my_hash =
+          ((static_cast<uint64_t>(entropy()) << 32) | entropy()) ^ static_cast<uint64_t>(getpid());
+    }
+    (*comm)->_allgather(reinterpret_cast<void *>(hashes), numlocal * sizeof(uint64_t),
+                        reinterpret_cast<void *>(my_hash), sizeof(uint64_t), (*comm)->comm_intra);
+    (*comm)->ipc_socket_hash = hashes[0];
+  }
+
 #define NBUF 2
 
 #if CUDART_VERSION >= 12010
@@ -292,7 +315,7 @@ int create_communicator_grouped2(communicator **comm, int myrank, int numranks, 
       int fd;
       volatile uint32_t abortFlag = 0;
       IpcSocketHandle ipcSock = {0};
-      uint64_t opId = 0xdeadcafe0000 + (*comm)->my_node;
+      uint64_t opId = (*comm)->ipc_socket_hash;
       ipcSocketResult_t ret = ipcSocketSuccess;
       IPCCHECK(ipcSocketInit(&ipcSock, (*comm)->ar2_nvrank, (uint64_t)opId, &abortFlag));
       (*comm)->_barrier((*comm)->comm_world);
@@ -583,7 +606,7 @@ int register_user_buffer_collective(void **gpubuff, size_t bytes, communicator *
 
       volatile uint32_t abortFlag = 0;
       IpcSocketHandle ipcSock = {0};
-      uint64_t opId = 0xdeadcafe0000 + comm->my_node;
+      uint64_t opId = comm->ipc_socket_hash;
       ipcSocketResult_t ret = ipcSocketSuccess;
 
       // All-gather POSIX file descriptors across local ranks

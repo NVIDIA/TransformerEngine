@@ -3,7 +3,6 @@
 # See LICENSE for license information.
 
 """Base modules and utilities for TransformerEngine PyTorch API"""
-import functools
 import io
 import math
 import os
@@ -808,16 +807,6 @@ def fill_userbuffers_buffer_for_all_gather(
     raise ValueError(f"Unsupported quantizer for Userbuffers ({quantizer})")
 
 
-@functools.lru_cache(maxsize=None)
-def _cublasmp_keeps_gathered_input() -> bool:
-    """Whether the loaded cuBLASMp leaves the gathered all-gather GEMM input at the start of its workspace
-
-    cuBLASMp 0.11.0 and newer do; earlier versions keep it elsewhere.
-
-    """
-    return tex.nvte_cublasmp_version() >= 1100
-
-
 def get_cublasmp_all_gather_output(
     comm,
     local_tensor: torch.Tensor | QuantizedTensorStorage,
@@ -834,13 +823,10 @@ def get_cublasmp_all_gather_output(
     GEMM.
 
     Returns ``None`` for formats that wgrad cannot use as gathered
-    (anything but unquantized and per-tensor FP8 data) and with
-    cuBLASMp versions before 0.11.0, which keep the gathered input
-    elsewhere; callers all-gather those separately.
+    (anything but unquantized and per-tensor FP8 data); callers
+    all-gather those separately.
 
     """
-    if not _cublasmp_keeps_gathered_input():
-        return None
     if isinstance(local_tensor, Float8TensorStorage):
         local_data = local_tensor._data
     elif isinstance(local_tensor, QuantizedTensorStorage):

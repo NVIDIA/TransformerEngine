@@ -269,8 +269,10 @@ list(APPEND transformer_engine_cpp_sources
      util/multi_stream.cpp
      util/rtc.cpp
      comm_gemm/comm_gemm.cpp
-     comm_gemm_overlap/userbuffers/ipcsocket.cc
-     comm_gemm_overlap/userbuffers/userbuffers-host.cpp
+     comm_gemm/cublasmp_backend.cpp
+     comm_gemm/userbuffers_backend.cpp
+     comm_gemm/userbuffers/ipcsocket.cc
+     comm_gemm/userbuffers/userbuffers-host.cpp
      comm_gemm_overlap/comm_gemm_overlap.cpp
      newton_schulz/newton_schulz.cpp
      init_python.cpp
@@ -319,7 +321,7 @@ list(APPEND transformer_engine_cuda_sources
      recipe/current_scaling.cu
      recipe/delayed_scaling.cu
      recipe/fp8_block_scaling.cu
-     comm_gemm_overlap/userbuffers/userbuffers.cu)
+     comm_gemm/userbuffers/userbuffers.cu)
 
 list(APPEND transformer_engine_cuda_arch_specific_sources
      fused_attn/flash_attn.cu
@@ -513,6 +515,13 @@ if (NVTE_ENABLE_NVSHMEM)
     target_include_directories(transformer_engine PUBLIC ${NVSHMEMAPI_INCLUDE_DIR})
 endif()
 
+find_library(NCCL_LIB
+             NAMES nccl libnccl
+             PATH_SUFFIXES lib
+             REQUIRED)
+target_link_libraries(transformer_engine PUBLIC ${NCCL_LIB})
+message(STATUS "Using NCCL ${NCCL_VERSION} at: ${NCCL_LIB}")
+
 option(NVTE_WITH_CUBLASMP "Use cuBLASMp for tensor parallel GEMMs" OFF)
 if (NVTE_WITH_CUBLASMP)
 
@@ -524,16 +533,13 @@ if (NVTE_WITH_CUBLASMP)
                  PATHS ${CUBLASMP_DIR}
                  PATH_SUFFIXES lib lib64 lib/aarch64-linux-gnu lib/sbsa-linux-gnu lib/x86_64-linux-gnu
                  REQUIRED)
-    find_library(NCCL_LIB
-                 NAMES nccl libnccl
-                 PATH_SUFFIXES lib
-                 REQUIRED)
-    # cuBLASMp 0.8.1 adds MXFP8 support to the CUDA-graph-safe overlap algos,
-    # and NCCL 2.30 is the first release with graph-safe one-sided RMA
-    # primitives (ncclPutSignal/ncclWaitSignal) that those algos use.
-    if (CUBLASMP_VERSION VERSION_LESS 0.8.1)
+    # cuBLASMp 0.12.0 documents where cublasMpMatmul keeps the gathered operand,
+    # which the comm+GEMM C API exposes, and NCCL 2.30 is the first release with
+    # graph-safe one-sided RMA primitives (ncclPutSignal/ncclWaitSignal) that
+    # cuBLASMp's overlap algos use.
+    if (CUBLASMP_VERSION VERSION_LESS 0.12.0)
       message(FATAL_ERROR
-              "NVTE_WITH_CUBLASMP requires cuBLASMp >= 0.8.1, but found cuBLASMp "
+              "NVTE_WITH_CUBLASMP requires cuBLASMp >= 0.12.0, but found cuBLASMp "
               "${CUBLASMP_VERSION} in ${CUBLASMP_INCLUDE_DIR}/cublasmp.h")
     endif()
     if (NCCL_VERSION VERSION_LESS 2.30.0)
@@ -542,9 +548,8 @@ if (NVTE_WITH_CUBLASMP)
               "one-sided RMA primitives used by cuBLASMp's overlap algorithms), but "
               "found NCCL ${NCCL_VERSION} in ${NCCL_INCLUDE_DIR}/nccl.h")
     endif()
-    target_link_libraries(transformer_engine PUBLIC ${NCCL_LIB} ${CUBLASMP_LIB})
+    target_link_libraries(transformer_engine PUBLIC ${CUBLASMP_LIB})
     message(STATUS "Using cuBLASMp ${CUBLASMP_VERSION} at: ${CUBLASMP_DIR}")
-    message(STATUS "Using NCCL ${NCCL_VERSION} at: ${NCCL_LIB}")
 endif()
 
 option(NVTE_WITH_CUSOLVERMP "Use cuSolverMp for distributed Newton-Schulz" OFF)

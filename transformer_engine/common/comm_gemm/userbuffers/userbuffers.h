@@ -143,6 +143,9 @@ struct communicator {
   int *send_id, *recv_id;
   int mydev;
   uint64_t ub_timeout;
+  // Names the IPC sockets of this communicator's file-descriptor exchanges. Drawn by local rank 0
+  // and shared over comm_intra, so concurrently bootstrapping communicators on a node don't collide.
+  uint64_t ipc_socket_hash;
 };
 typedef struct communicator communicator;
 

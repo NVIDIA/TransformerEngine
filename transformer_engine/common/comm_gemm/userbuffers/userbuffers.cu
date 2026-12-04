@@ -1359,7 +1359,7 @@ __global__ void __launch_bounds__(MAX_THREADS)
 
 #define SETUP_LAUNCH_CONFIG(sms, threads, stream)                                    \
   cudaLaunchConfig_t cfg = {sms, threads, 0, stream, NULL, 0};                       \
-  cudaLaunchAttribute attribute_ub[2];                                               \
+  cudaLaunchAttribute attribute_ub[2] = {};                                          \
   attribute_ub[1].id = cudaLaunchAttributeClusterDimension;                          \
   attribute_ub[1].val.clusterDim.x = sms % comm->cga_size == 0 ? comm->cga_size : 1; \
   attribute_ub[1].val.clusterDim.y = 1;                                              \
