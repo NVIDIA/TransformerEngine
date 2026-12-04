@@ -1341,11 +1341,12 @@ def test_fp8_non_tn_gemm_storage_layouts(layout, a_usage, b_usage):
     if not is_non_tn_fp8_gemm_supported():
         pytest.skip("Non-TN per-tensor FP8 GEMM is unsupported")
 
+    generator = torch.Generator(device="cuda").manual_seed(87)
     m, n, k = 32, 48, 64
     a_shape = (n, k) if layout[0] == "T" else (k, n)
     b_shape = (k, m) if layout[1] == "T" else (m, k)
-    a = torch.randn(a_shape, device="cuda", dtype=torch.bfloat16)
-    b = torch.randn(b_shape, device="cuda", dtype=torch.bfloat16)
+    a = torch.randn(a_shape, device="cuda", dtype=torch.bfloat16, generator=generator)
+    b = torch.randn(b_shape, device="cuda", dtype=torch.bfloat16, generator=generator)
 
     def quantize(x, usage):
         quantizer = Float8CurrentScalingQuantizer(
@@ -1359,14 +1360,15 @@ def test_fp8_non_tn_gemm_storage_layouts(layout, a_usage, b_usage):
     a_fp8 = quantize(a, a_usage)
     b_fp8 = quantize(b, b_usage)
     actual, *_ = general_gemm(a_fp8, b_fp8, torch.float32, layout=layout)
-    a_ref = a_fp8.dequantize().float()
-    b_ref = b_fp8.dequantize().float()
+    # Decode in FP32 and use FP64 matmul to avoid BF16 rounding and TF32.
+    a_ref = a_fp8.dequantize(dtype=torch.float32).double()
+    b_ref = b_fp8.dequantize(dtype=torch.float32).double()
     if layout[0] == "T":
         a_ref = a_ref.T
     if layout[1] == "T":
         b_ref = b_ref.T
     # Match the existing per-tensor FP8 GEMM numerical tolerance.
-    torch.testing.assert_close(actual, b_ref @ a_ref, rtol=0.125, atol=0.0675)
+    torch.testing.assert_close(actual, (b_ref @ a_ref).float(), rtol=0.125, atol=0.0675)
 
 
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
