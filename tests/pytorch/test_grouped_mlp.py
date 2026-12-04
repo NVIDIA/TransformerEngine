@@ -1269,7 +1269,7 @@ class TestGroupedMLPFusedOp:
     @pytest.mark.parametrize("capability", (False, True))
     @pytest.mark.parametrize("interleave_size", (None, 32, 64))
     def test_uninterleaved_glu_fusion_selection(self, monkeypatch, capability, interleave_size):
-        """Built-in recipes check capabilities; custom recipes explicitly opt in."""
+        """Recipe matching respects backend support without inspecting custom quantizers."""
         from transformer_engine.common.recipe import (
             CustomRecipe,
             Format,
@@ -1279,8 +1279,6 @@ class TestGroupedMLPFusedOp:
 
         fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLU
         monkeypatch.setattr(fused_cls, "is_supported", classmethod(lambda cls: True))
-        # Isolate recipe matching from the constructor's separate backend validation.
-        monkeypatch.setattr(fused_cls, "__init__", Mock(return_value=None))
         supports = Mock(return_value=capability)
         monkeypatch.setattr(grouped_mlp_module, "_cudnn_frontend_supports_gate_then_up", supports)
         fc1 = te.ops.GroupedLinear(1, 128, 256, device="cuda", split_alignment=256)
@@ -1296,11 +1294,13 @@ class TestGroupedMLPFusedOp:
             fused = grouped_mlp_module.fuse_glu_ops(ops, recipe=recipe)
             expected = interleave_size == 32 or (interleave_size is None and capability)
             assert (len(fused) == 1 and isinstance(fused[0], fused_cls)) == expected
+            if not expected:
+                assert fused == ops
             if interleave_size is None:
                 if precision == "mxfp8":
-                    supports.assert_called_once_with(precision)
+                    supports.assert_any_call(precision)
                 else:
-                    supports.assert_called_once_with(precision, sf_override)
+                    supports.assert_any_call(precision, sf_override)
             else:
                 supports.assert_not_called()
 
@@ -1311,9 +1311,17 @@ class TestGroupedMLPFusedOp:
         custom.enable_cutedsl_fused_grouped_mlp = True
         supports.reset_mock()
         fused = grouped_mlp_module.fuse_glu_ops(ops, recipe=custom)
-        assert (len(fused) == 1) == (interleave_size in (None, 32))
+        expected = interleave_size == 32 or (interleave_size is None and capability)
+        if expected:
+            assert len(fused) == 1 and isinstance(fused[0], fused_cls)
+            assert all(actual is original for actual, original in zip(fused[0].basic_ops, ops))
+        else:
+            assert fused == ops
         factory.assert_not_called()
-        supports.assert_not_called()
+        if interleave_size is None:
+            supports.assert_any_call("mxfp8")
+        else:
+            supports.assert_not_called()
         if interleave_size is None:
             fc1.out_features = 128
             fc2.in_features = 64

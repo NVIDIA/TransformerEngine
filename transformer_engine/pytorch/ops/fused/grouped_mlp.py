@@ -1194,6 +1194,11 @@ def fuse_grouped_mlp_ops(
                     allow_gate_then_up = _cudnn_frontend_supports_gate_then_up("nvfp4", sf_override)
                 elif allow_gate_then_up and recipe.mxfp8():
                     allow_gate_then_up = _cudnn_frontend_supports_gate_then_up("mxfp8")
+                elif allow_gate_then_up and recipe.custom():
+                    # Opt-in trusts the quantizers, not the backend's layout support.
+                    allow_gate_then_up = any(
+                        _cudnn_frontend_supports_gate_then_up(p) for p in ("mxfp8", "nvfp4")
+                    )
                 validate_grouped_mlp_dims(
                     window[0], window[1], window[2], allow_gate_then_up=allow_gate_then_up
                 )
