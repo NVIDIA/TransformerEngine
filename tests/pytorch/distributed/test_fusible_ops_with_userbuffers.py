@@ -499,7 +499,7 @@ def main() -> None:
     parser.add_argument("--use-cublasmp", action="store_true")
     args = parser.parse_args()
 
-    # Nothing to be done if no parallel tests are needed
+    # Exit early if no parallel tests are needed
     if not args.parallel:
         return
 
