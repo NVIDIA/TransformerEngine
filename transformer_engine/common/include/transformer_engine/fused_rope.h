@@ -21,7 +21,8 @@ extern "C" {
  *                                 (Required for the thd format, empty tensor for other formats)
  *  \param[in]     freqs           The freqs tensor.
  *  \param[in]     start_positions The beginning offsets for applying RoPE embeddings.
- *  \param[out]    output          Output tensor.
+ *  \param[out]    output          Output tensor. For thd, rows past cu_seqlens[b] / cp_size are
+ *                                 set to zero.
  *  \param[in]     qkv_format      QKV format.
  *  \param[in]     interleaved     Whether to use interleaved rotary position embedding.
  *  \param[in]     cp_size         Context parallel world size.
@@ -52,7 +53,8 @@ void nvte_fused_rope_forward(const NVTETensor input, const NVTETensor cu_seqlens
  *                                 (Required for the thd format, empty tensor for other formats)
  *  \param[in]     freqs           The freqs tensor.
  *  \param[in]     start_positions The beginning offsets for applying RoPE embeddings.
- *  \param[out]    input_grads     Input gradient tensor to calculate.
+ *  \param[out]    input_grads     Input gradient tensor to calculate. For thd, rows past
+ *                                 cu_seqlens[b] / cp_size are set to zero.
  *  \param[in]     qkv_format      QKV format.
  *  \param[in]     interleaved     Whether to use interleaved rotary position embedding.
  *  \param[in]     cp_size         Context parallel world size.
