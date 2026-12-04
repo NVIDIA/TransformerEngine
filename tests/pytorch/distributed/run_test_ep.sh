@@ -180,14 +180,12 @@ else
   # Per-direction SM counts (dispatch fwd, combine fwd, dispatch bwd, combine bwd). The backward
   # split skips when Transformer Engine was built against an NCCL EP without backward SM budgets.
   # NVTE_EP_OVERLAP_CONFIG: combine_chunk_hidden,push_last_chunk_sms,reduce_last_chunk_sms,
-  # dispatch_chunk_tokens. The combine chunk is a multiple of the NCCL EP push tile (1024 columns
-  # for hidden sizes of 1024 and above). Two combine chunks per row without splitting the last
-  # chunk here, a full and a shorter last chunk with split last chunks in the hidden 1536 pass.
-  NVTE_EP_OVERLAP_CONFIG=1024,0,0,0 NVTE_EP_HIDDEN_DIM=2048 NVTE_EP_COMM_SMS=12,20,0,0 \
-    run_pass "overlap_split" 0 0 0 1 0 1
+  # dispatch_chunk_tokens. Flags per 256 combine columns without splitting the last chunk here,
+  # three combine chunks per row with split last chunks in the hidden 1536 pass below.
+  NVTE_EP_OVERLAP_CONFIG=256,0,0,0 NVTE_EP_COMM_SMS=12,20,0,0 run_pass "overlap_split" 0 0 0 1 0 1
   NVTE_EP_COMM_SMS=12,20,24,16 run_pass "overlap_split_bwd" 0 0 0 1 0 1
   # A hidden size that 1024 does not divide: the combine waits on whole rows.
-  NVTE_EP_OVERLAP_CONFIG=1024,16,8,0 NVTE_EP_HIDDEN_DIM=1536 run_pass "overlap_h1536" 0 0 0 1 0 1
+  NVTE_EP_OVERLAP_CONFIG=512,16,8,0 NVTE_EP_HIDDEN_DIM=1536 run_pass "overlap_h1536" 0 0 0 1 0 1
   # A dispatch chunk other than the alignment is rejected; only that test runs and it runs no
   # fused op.
   NVTE_EP_OVERLAP_CONFIG=0,0,0,128 NVTE_EP_TEST_FILTER=test_moe_overlap_rejects_dispatch_chunk \
