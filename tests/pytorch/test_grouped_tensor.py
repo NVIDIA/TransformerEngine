@@ -869,8 +869,9 @@ class TestGroupedTensor:
 
     @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
     @pytest.mark.parametrize("capture", [False, True])
-    def test_group_quantize_multiple_streams(self, capture: bool) -> None:
-        """Framework allocations isolate the TMA storage used by independent streams."""
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+    def test_group_quantize_multiple_streams(self, capture: bool, dtype: torch.dtype) -> None:
+        """Independent streams use separate TMA storage. FP16 exercises the CuTeDSL TMA kernel."""
         quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3)
         quantizer.set_usage(rowwise=True, columnwise=True)
         streams = [torch.cuda.Stream() for _ in range(5)]
@@ -882,7 +883,7 @@ class TestGroupedTensor:
             tensor = torch.randn(
                 (1, sum(m * n for m, n in zip(first, last))),
                 device="cuda",
-                dtype=torch.bfloat16,
+                dtype=dtype,
             )
             rows = torch.tensor(first, device="cuda", dtype=torch.int64)
             cols = torch.tensor(last, device="cuda", dtype=torch.int64)

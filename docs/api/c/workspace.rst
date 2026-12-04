@@ -52,7 +52,8 @@ Layout and concurrency
 ``GroupedTmaWorkspaceLayout`` in ``common/cast/core/grouped_tma_workspace.h``
 contains four tensor-map arrays and three mapper arrays (rows, columns, offsets).
 Each array starts on a 128-byte boundary. The same layout computes the query size
-and resolves the non-owning ``GroupedTmaStorageView`` passed to GPU kernels.
+and provides descriptor storage to the CUDA and CuTeDSL grouped quantization
+backends.
 Callers query sizes rather than hard-code offsets. More than 64 groups are supported.
 
 Use separate allocations for independently executing CUDA streams. TE does not
@@ -73,8 +74,8 @@ storage, or retire those graphs and recapture.
 Frameworks and other operations
 --------------------------------
 
-PyTorch grouped MXFP8 quantize/dequantize allocate temporary TMA workspace through
-the framework, including graph-pool allocations during capture. Other formats
+PyTorch grouped MXFP8 quantize, dequantize, and requantize allocate temporary TMA
+workspace through the framework, including graph-pool allocations during capture. Other formats
 retain their existing API calls. The JAX grouped MXFP8 FFI also retains the
 original API: its constant last dimension uses launch-local descriptors and
 needs no descriptor arrays.

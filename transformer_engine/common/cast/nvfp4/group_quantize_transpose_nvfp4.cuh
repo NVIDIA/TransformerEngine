@@ -452,8 +452,7 @@ inline void group_row_amax(const Tensor &input, const Tensor *noop,
 inline void group_row_amax_graph_safe(const GroupedTensor *input, const Tensor *noop,
                                       GroupedTensor *output, cudaStream_t stream,
                                       const bool apply_col_rht = false,
-                                      const uint16_t rht_sign_mask_t = 0,
-                                      bool query_only = false) {
+                                      const uint16_t rht_sign_mask_t = 0, bool query_only = false) {
 #if FP4_TYPE_SUPPORTED
   using namespace group_row_scaled_amax_kernel;
 

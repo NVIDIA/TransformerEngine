@@ -12,7 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -21,9 +21,9 @@
 #include "../../tvm_ffi_bridge.h"
 #include "../../util/cuda_runtime.h"
 #include "../../util/cutedsl_utils.h"
-#include "../../utils.cuh"          // ShapeRepresentation
-#include "../core/common.cuh"       // grouped_reduce_dbias
-#include "../core/grouped_tma.cuh"  // TensorMapStorage
+#include "../../utils.cuh"
+#include "../core/common.cuh"
+#include "../core/grouped_tma_workspace.h"
 
 namespace transformer_engine {
 namespace cutedsl_backend {
@@ -133,43 +133,10 @@ struct MXFP8GroupQuantConfig {
   }
 };
 
-using dispatch::common::TensorMapStorage;
-constexpr size_t kGroupTensorMapSlots = 4;
-constexpr size_t kMaxGroupTensors = dispatch::common::MAX_SUPPORTED_TENSOR_DESCRIPTORS;
-
-// Make sure TensorMapStorage from grouped_tma.cuh still works with CuTeDSL.
-// If someone modified that, they need to fix how the CuTeDSL path uses it too.
+// Keep the descriptor width and alignment in sync with group_quantize_mxfp8_common.py.
 static_assert(sizeof(CUtensorMap) == 128);
 static_assert(sizeof(size_t) == sizeof(int64_t));
-static_assert(offsetof(TensorMapStorage, act_input) == kMaxGroupTensors * sizeof(CUtensorMap));
-static_assert(offsetof(TensorMapStorage, output_rowwise) ==
-              2 * kMaxGroupTensors * sizeof(CUtensorMap));
-static_assert(offsetof(TensorMapStorage, output_colwise) ==
-              3 * kMaxGroupTensors * sizeof(CUtensorMap));
-static_assert(offsetof(TensorMapStorage, rows) ==
-              kGroupTensorMapSlots * kMaxGroupTensors * sizeof(CUtensorMap));
-static_assert(sizeof(TensorMapStorage) ==
-              kGroupTensorMapSlots * kMaxGroupTensors * sizeof(CUtensorMap) +
-                  3 * kMaxGroupTensors * sizeof(size_t));
-static_assert(offsetof(TensorMapStorage, cols) - offsetof(TensorMapStorage, rows) ==
-              kMaxGroupTensors * sizeof(size_t));
-static_assert(offsetof(TensorMapStorage, offsets) - offsetof(TensorMapStorage, rows) ==
-              2 * kMaxGroupTensors * sizeof(size_t));
-
-// Cache the address of CUDA's device workspace once per device. Internal linkage
-// keeps this cache paired with the translation unit's static g_tensor_maps symbol.
-static TensorMapStorage *group_tensor_map_storage_ptr() {
-  static std::vector<TensorMapStorage *> cache(cuda::num_devices(), nullptr);
-  static std::vector<std::once_flag> flags(cuda::num_devices());
-  const int device_id = cuda::current_device();
-  NVTE_CHECK(0 <= device_id && device_id < cuda::num_devices(), "invalid CUDA device ID");
-  std::call_once(flags[device_id], [&]() {
-    void *ptr = nullptr;
-    NVTE_CHECK_CUDA(cudaGetSymbolAddress(&ptr, dispatch::common::g_tensor_maps));
-    cache[device_id] = static_cast<TensorMapStorage *>(ptr);
-  });
-  return cache[device_id];
-}
+static_assert(dispatch::common::kGroupedTmaWorkspaceAlignment == sizeof(CUtensorMap));
 
 // Signature mirrors mxfp8::group_quantize (input, act_input, noop, output, dbias, workspace,
 // stream). Returns false to fall back to the CUDA kernel.
@@ -271,12 +238,9 @@ inline bool mxfp8_group_quantize_cutedsl(const MXFP8GroupQuantConfig &config,
   const bool is_single_tensor = config.shape_rep == ShapeRepresentation::SAME_BOTH_DIMS ||
                                 config.shape_rep == ShapeRepresentation::VARYING_FIRST_DIM;
   if (!is_single_tensor) {
-    TensorMapStorage *const ptr = group_tensor_map_storage_ptr();
-
-    // Keep CUDA's native layout: input, activation input, rowwise output, colwise output,
-    // then rows, cols, and offsets. CuTeDSL accesses these arrays by their int64 offsets.
-    mTensormaps = DLTensorWrapper(make_basic_tensor(static_cast<void *>(ptr), DType::kInt64,
-                                                    {sizeof(TensorMapStorage) / sizeof(int64_t)}),
+    const dispatch::common::GroupedTmaWorkspaceLayout layout(num_tensors);
+    mTensormaps = DLTensorWrapper(make_basic_tensor(workspace_tensor->data.dptr, DType::kInt64,
+                                                    {layout.size() / sizeof(int64_t)}),
                                   false, device_index);
   }
 
@@ -342,12 +306,11 @@ bool mxfp8_group_quantize_cutedsl(const GroupedTensor *input_tensor,
     const bool is_single_tensor = shape_rep == ShapeRepresentation::SAME_BOTH_DIMS ||
                                   shape_rep == ShapeRepresentation::VARYING_FIRST_DIM;
 
-    // Leave invalid group sizes to mxfp8::group_quantize, which raises a proper error.
-    // Keep the same group-size limit as the CUDA implementation.
     const size_t num_tensors = input_tensor->num_tensors;
-    if (num_tensors == 0 || num_tensors > kMaxGroupTensors) {
-      report_cutedsl_not_chosen("the group size ", num_tensors, " is not between 1 and ",
-                                kMaxGroupTensors, ".");
+    // The varying-last kernel maps members along grid.y.
+    if (num_tensors == 0 || num_tensors > std::numeric_limits<int32_t>::max() ||
+        (!is_single_tensor && num_tensors > std::numeric_limits<uint16_t>::max())) {
+      report_cutedsl_not_chosen("the group size ", num_tensors, " is outside the launch limits.");
       return false;
     }
 
