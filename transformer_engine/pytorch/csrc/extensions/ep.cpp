@@ -15,6 +15,7 @@
 #include <torch/extension.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -57,19 +58,15 @@ std::string g_ep_group_name;  // NOLINT(runtime/string)
 // True while the EP backend holds a borrowed reference to torch's NCCL comm.
 bool g_ep_initialized = false;
 
-// Zero-copy IO toggle captured at ep_initialize. Atomic so the Python-side
-// toggle is safe against concurrent ep_dispatch/combine (which release the GIL).
+// Zero-copy toggle captured at ep_initialize; atomic as dispatch/combine release the GIL.
 std::atomic<bool> g_zero_copy_enabled{false};
 
-// Sentinel returned by maybe_make_window when zero-copy is off or the tensor
-// is not symm-mem-backed; the backend treats it as "no window, use staged copy".
+// No window: the backend uses a staged copy.
 constexpr NVTECommWindow kNoWindow = {nullptr, 0};
 
 #ifdef NCCL_HAS_SYMMEM_SUPPORT
-// Offset of a symm-mem allocation relative to the start of its NCCL window.
-// Newer torch places the signal pad at the front of the allocation and exposes
-// get_window_offset() for it; on older torch the window starts at the buffer
-// base, where get_offset() is already window-relative.
+// Offset of a symm-mem allocation in its NCCL window: get_window_offset() on newer torch, which
+// puts the signal pad first, else get_offset().
 template <typename T>
 auto symm_mem_window_offset(T* sm, int) -> decltype(sm->get_window_offset()) {
   return sm->get_window_offset();
@@ -78,27 +75,28 @@ template <typename T>
 size_t symm_mem_window_offset(T* sm, ...) {
   return sm->get_offset();
 }
+
+// The symm-mem handle of t on the EP group, or null when t is not symm-mem-backed.
+c10::intrusive_ptr<c10d::symmetric_memory::SymmetricMemory> symm_mem_of(const at::Tensor& t) {
+  try {
+    return c10d::symmetric_memory::rendezvous(t, g_ep_group_name);
+  } catch (const std::exception&) {
+    return nullptr;
+  }
+}
 #endif
 
-// Resolve ``t`` to its NCCL symm-mem window. Returns ``kNoWindow`` when symm-mem
-// support isn't compiled in, no group is set, or ``t`` isn't symm-mem-backed.
+// The NCCL symm-mem window of t, or kNoWindow without symm-mem support, a group or backing.
 NVTECommWindow make_window(const at::Tensor& t) {
 #ifdef NCCL_HAS_SYMMEM_SUPPORT
   if (g_ep_group_name.empty()) return kNoWindow;
-  c10::intrusive_ptr<c10d::symmetric_memory::SymmetricMemory> sm;
-  try {
-    sm = c10d::symmetric_memory::rendezvous(t, g_ep_group_name);
-  } catch (const std::exception&) {
-    return kNoWindow;  // Tensor not symm-mem-backed; fall back to staged copy.
-  }
+  const auto sm = symm_mem_of(t);
   if (sm == nullptr) return kNoWindow;
   auto* nccl_sm = dynamic_cast<c10d::symmetric_memory::NCCLSymmetricMemory*>(sm.get());
   NVTE_CHECK(nccl_sm != nullptr,
              "Symm-mem backend mismatch: expected NCCLSymmetricMemory. Set the backend to "
              "\"NCCL\" before allocating EP payload buffers.");
-  // NCCL EP consumes window-relative offsets. Add ``t``'s own storage offset so a
-  // slice/view of a symm-mem allocation (e.g. the scale region carved from a shared
-  // recv buffer) resolves to its true position in the window.
+  // Window-relative offset, including t's storage offset for a slice of the allocation.
   const uint64_t offset =
       static_cast<uint64_t>(symm_mem_window_offset(nccl_sm, 0)) +
       static_cast<uint64_t>(t.storage_offset()) * static_cast<uint64_t>(t.element_size());
@@ -109,16 +107,14 @@ NVTECommWindow make_window(const at::Tensor& t) {
 #endif
 }
 
-// Resolve ``t`` to an NCCL symm-mem window for the zero-copy one-sided path.
-// Returns ``kNoWindow`` when zero-copy is disabled or make_window finds none;
-// callers pass the resulting window unconditionally to the backend.
+// make_window when zero-copy is enabled, else kNoWindow.
 NVTECommWindow maybe_make_window(const at::Tensor& t) {
   if (!g_zero_copy_enabled.load(std::memory_order_relaxed)) return kNoWindow;
   return make_window(t);
 }
 
-// Window of a symm-mem input and, for MXFP8, of its scales, whatever the
-// zero-copy setting. Throws when either is not symm-mem-backed on the EP group.
+// Window of a symm-mem input and, for MXFP8, its scales, whatever the zero-copy setting. Throws
+// when either is not symm-mem-backed on the EP group.
 NVTECommWindow make_input_window(const at::Tensor& t, const std::optional<at::Tensor>& scale_inv) {
   NVTECommWindow win = make_window(t);
   NVTE_CHECK(win.window != nullptr, "symm_input needs a symm-mem input on the EP group");
@@ -132,22 +128,13 @@ NVTECommWindow make_input_window(const at::Tensor& t, const std::optional<at::Te
   return win;
 }
 
-// When zero-copy is enabled, the named tensor must be symm-mem-backed on the
-// EP group. Throws a clear error otherwise. No-op when zero-copy is off or
-// symm-mem support isn't compiled in. Mirrors maybe_make_window's resolution
-// path but turns the "not symm-mem" outcome into a hard error.
+// With zero-copy enabled, throws unless the named tensor is symm-mem-backed on the EP group.
 void check_symm_mem_required(const at::Tensor& t, const char* name) {
 #ifdef NCCL_HAS_SYMMEM_SUPPORT
   if (!g_zero_copy_enabled.load(std::memory_order_relaxed)) return;
   NVTE_CHECK(!g_ep_group_name.empty(),
              "Zero-copy is enabled but EP group name is unset; call ep_initialize first.");
-  c10::intrusive_ptr<c10d::symmetric_memory::SymmetricMemory> sm;
-  try {
-    sm = c10d::symmetric_memory::rendezvous(t, g_ep_group_name);
-  } catch (const std::exception&) {
-    sm = nullptr;
-  }
-  NVTE_CHECK(sm != nullptr, "ep zero-copy: ", name,
+  NVTE_CHECK(symm_mem_of(t) != nullptr, "ep zero-copy: ", name,
              " must be symm-mem-backed on the EP group (allocate via symm_mem_alloc).");
 #else
   (void)t;
@@ -370,10 +357,7 @@ void ep_initialize(uintptr_t comm_ptr, const std::string& group_name, int64_t nu
                    int64_t max_tokens_per_rank, int64_t max_recv_tokens_per_rank,
                    int64_t hidden_dim, int64_t max_num_sms, pybind11::object max_token_dtype,
                    bool zero_copy, int64_t num_topk, bool drop_on_overflow,
-                   int64_t dispatch_fwd_num_sms, int64_t combine_fwd_num_sms,
-                   int64_t dispatch_bwd_num_sms, int64_t combine_bwd_num_sms,
-                   int64_t dispatch_chunk_tokens, int64_t combine_chunk_hidden,
-                   int64_t combine_push_last_chunk_sms, int64_t combine_reduce_last_chunk_sms) {
+                   std::array<int64_t, 4> sm_config, std::array<int64_t, 4> overlap_config) {
   NVTE_CHECK(!group_name.empty(), "group_name must be non-empty (used for symm-mem lookup)");
   NVTE_CHECK(comm_ptr != 0, "comm_ptr must be non-null (torch NCCL host comm pointer)");
   NVTE_CHECK(!g_ep_initialized, "ep_initialize called twice without ep_finalize");
@@ -394,12 +378,10 @@ void ep_initialize(uintptr_t comm_ptr, const std::string& group_name, int64_t nu
       .zero_copy = zero_copy ? 1 : 0,
       .num_topk = static_cast<int>(num_topk),
       .drop_on_overflow = drop_on_overflow ? 1 : 0,
-      .sm_config = {static_cast<int>(dispatch_fwd_num_sms), static_cast<int>(combine_fwd_num_sms),
-                    static_cast<int>(dispatch_bwd_num_sms), static_cast<int>(combine_bwd_num_sms)},
-      .overlap_config = {static_cast<int>(dispatch_chunk_tokens),
-                         static_cast<int>(combine_chunk_hidden),
-                         static_cast<int>(combine_push_last_chunk_sms),
-                         static_cast<int>(combine_reduce_last_chunk_sms)},
+      .sm_config = {static_cast<int>(sm_config[0]), static_cast<int>(sm_config[1]),
+                    static_cast<int>(sm_config[2]), static_cast<int>(sm_config[3])},
+      .overlap_config = {static_cast<int>(overlap_config[0]), static_cast<int>(overlap_config[1]),
+                         static_cast<int>(overlap_config[2]), static_cast<int>(overlap_config[3])},
   };
   // Release the GIL only around the native init. It must stay held while pybind11 casts
   // the ``max_token_dtype`` object above and destroys the by-value ``pybind11::object``
@@ -1220,10 +1202,8 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("max_tokens_per_rank"), py::arg("max_recv_tokens_per_rank"), py::arg("hidden_dim"),
         py::arg("max_num_sms") = 0, py::arg("max_token_dtype"), py::arg("zero_copy") = false,
         py::arg("num_topk") = 0, py::arg("drop_on_overflow") = false,
-        py::arg("dispatch_fwd_num_sms") = 0, py::arg("combine_fwd_num_sms") = 0,
-        py::arg("dispatch_bwd_num_sms") = 0, py::arg("combine_bwd_num_sms") = 0,
-        py::arg("dispatch_chunk_tokens") = 0, py::arg("combine_chunk_hidden") = 0,
-        py::arg("combine_push_last_chunk_sms") = 0, py::arg("combine_reduce_last_chunk_sms") = 0);
+        py::arg("sm_config") = std::array<int64_t, 4>{},
+        py::arg("overlap_config") = std::array<int64_t, 4>{});
   m.def("ep_finalize", &ep_finalize, "Tear down the EP backend. Idempotent.",
         py::call_guard<py::gil_scoped_release>());
   m.def("ep_get_zero_copy", &ep_get_zero_copy, "Return the current EP zero-copy toggle state.");

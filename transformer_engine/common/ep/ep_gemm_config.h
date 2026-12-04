@@ -60,8 +60,9 @@ struct WorkspaceLayout {
 // Compiled functions and workspace layouts depend on the architecture of the current device.
 inline std::string arch_key() { return "_sm" + std::to_string(cuda::sm_arch()); }
 
-// Cache keyed by a configuration string, read under a shared lock. Configurations carry sizes that
-// do not fit the 32-bit id of tvm_ffi_bridge::TVMFFIConfigCache.
+// Cache of compiled TVM-FFI GEMM functions keyed by a configuration string, read under a shared
+// lock. The first lookup of a configuration compiles, so warm up outside graph capture.
+// Configurations carry sizes that do not fit the 32-bit id of tvm_ffi_bridge::TVMFFIConfigCache.
 template <typename Value>
 class KeyedCache {
  public:

@@ -293,14 +293,18 @@ def ep_bootstrap(
         bool(zero_copy),
         int(num_topk),
         bool(drop_on_overflow),
-        int(sm_config.dispatch_fwd_num_sms),
-        int(sm_config.combine_fwd_num_sms),
-        int(sm_config.dispatch_bwd_num_sms),
-        int(sm_config.combine_bwd_num_sms),
-        int(overlap_config.dispatch_chunk_tokens),
-        int(overlap_config.combine_chunk_hidden),
-        int(overlap_config.combine_push_last_chunk_sms),
-        int(overlap_config.combine_reduce_last_chunk_sms),
+        (
+            int(sm_config.dispatch_fwd_num_sms),
+            int(sm_config.combine_fwd_num_sms),
+            int(sm_config.dispatch_bwd_num_sms),
+            int(sm_config.combine_bwd_num_sms),
+        ),
+        (
+            int(overlap_config.dispatch_chunk_tokens),
+            int(overlap_config.combine_chunk_hidden),
+            int(overlap_config.combine_push_last_chunk_sms),
+            int(overlap_config.combine_reduce_last_chunk_sms),
+        ),
     )
     _BOOTSTRAPPED = True
     _EP_GROUP = ep_group

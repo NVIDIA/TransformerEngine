@@ -87,6 +87,8 @@ void reset_workspace(const WorkspaceReset& reset, cudaStream_t stream) {
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
+// Fixed-order sum of each row's per-ffn-column-cluster partial routing-weight gradients, so the
+// result is bitwise reproducible. The nondeterministic mode adds atomically and skips this kernel.
 void reduce_dprob_slots(const float* slots, float* dprob, int rows, int n_slots,
                         cudaStream_t stream) {
   if (rows == 0) {

@@ -165,10 +165,8 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *  grad_recv_topk_weights uses the unweighted activation silu(gate) * up. weight_grad is written
  *  only when non-null; accumulate_weight_grad adds to it instead of overwriting it.
  *
- *  grad_recv_topk_weights is summed in a fixed order by default (layer_cfg->allow_nondeterministic
- *  == 0): bitwise reproducible, at the cost of workspace for one float per row and 256 ffn columns
- *  and a reduce kernel after the call's GEMMs. Nonzero allow_nondeterministic adds into it
- *  atomically instead.
+ *  grad_recv_topk_weights is summed in a fixed order by default (bitwise reproducible, needs
+ *  workspace and a reduce kernel). A nonzero layer_cfg->allow_nondeterministic adds atomically.
  *
  *  Requirements: see the file overview.
  *

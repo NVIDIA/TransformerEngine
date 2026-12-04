@@ -103,9 +103,8 @@ inline ncclEpTensor_t make_nccl_ep_tensor(const NVTETensor t, NVTEShape& shape_o
   return desc;
 }
 
-// NCCL EP first published the overlap completion signal in 0.3.0. An older runtime loaded through
-// NCCL_EP_HOME ignores the signal output field and returns success without ever raising the flags,
-// leaving the overlapped GEMM waiting forever. Reject a signaled op on such a runtime up front.
+// A runtime older than NCCL EP 0.3.0 ignores the signal and never raises the flags, so the
+// overlapped GEMM would wait forever. Reject a signaled op on such a runtime up front.
 void require_signal_capable(const char* call) {
   constexpr int kMinSignalVersion = 300;  // NCCL EP 0.3.0
   const int version = nccl_ep::runtime_version();
@@ -115,15 +114,13 @@ void require_signal_capable(const char* call) {
              "; it needs NCCL EP >= 0.3.0. Use a compatible runtime or disable the overlap.");
 }
 
-// Signal descriptor of a dispatch or combine call; attach() returns the NCCL EP signal to wire into
-// the call, or nullptr when no signal is given.
+// attach() returns the NCCL EP signal to wire into a call, or nullptr when no signal is given.
 struct SignalDesc {
   NVTEShape shape;
   ncclEpTensor_t desc = NCCL_EP_TENSOR_INIT;
   ncclEpSignal_t sig = NCCL_EP_SIGNAL_INIT;
 
-  // A row tile spans `granularity` rows and every column (dispatch), else every row and
-  // `granularity` hidden columns (combine).
+  // Tiles are `granularity` rows (dispatch) or hidden columns (combine).
   ncclEpSignal_t* attach(const EpSignal* signal, bool row_tiles, const char* call) {
     if (signal == nullptr) {
       return nullptr;
@@ -142,8 +139,7 @@ struct SignalDesc {
   }
 };
 
-// NCCL EP rejects a signaled call it cannot serve with ncclInvalidUsage, e.g. on a group of more
-// than one LSA team (NVLink domain).
+// NCCL EP returns ncclInvalidUsage for a signaled call on a group of more than one LSA team.
 void check_signaled_call(ncclResult_t status, bool signaled, const char* call) {
   NVTE_CHECK(!signaled || status != ncclInvalidUsage, "NCCL EP rejected the signaled ", call,
              " (invalid usage): the overlapped EP ops need the EP group within one NVLink domain "

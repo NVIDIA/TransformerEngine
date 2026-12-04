@@ -9,6 +9,7 @@
 
 #include <nccl.h>
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -763,14 +764,13 @@ int64_t get_nccl_comm_ptr(c10d::ProcessGroup *process_group);
 // Borrows torch's NCCL host comm (``comm_ptr`` from ``get_nccl_comm_ptr``).
 // ``group_name`` is the PG name used by the symm-mem window resolver.
 // ``zero_copy`` is forwarded into ``NVTEEpGroupConfig.zero_copy``.
+// ``sm_config``: dispatch fwd, combine fwd, dispatch bwd, combine bwd SM counts.
+// ``overlap_config``: dispatch chunk tokens, combine chunk hidden, push and reduce last-chunk SMs.
 void ep_initialize(uintptr_t comm_ptr, const std::string &group_name, int64_t num_experts,
                    int64_t max_tokens_per_rank, int64_t max_recv_tokens_per_rank,
                    int64_t hidden_dim, int64_t max_num_sms, pybind11::object max_token_dtype,
                    bool zero_copy, int64_t num_topk, bool drop_on_overflow,
-                   int64_t dispatch_fwd_num_sms, int64_t combine_fwd_num_sms,
-                   int64_t dispatch_bwd_num_sms, int64_t combine_bwd_num_sms,
-                   int64_t dispatch_chunk_tokens, int64_t combine_chunk_hidden,
-                   int64_t combine_push_last_chunk_sms, int64_t combine_reduce_last_chunk_sms);
+                   std::array<int64_t, 4> sm_config, std::array<int64_t, 4> overlap_config);
 
 void ep_finalize();
 

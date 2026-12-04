@@ -26,10 +26,9 @@
 namespace transformer_engine {
 namespace ep {
 
-/*! \brief Readiness flags of an overlapped op: 1D int32, one flag per `granularity` units of the
- *         signaled tensor (rows of recv_tokens for a dispatch, hidden columns for a combine). */
+/*! \brief Readiness flags of an overlapped op: 1D int32, one flag per `granularity` rows (dispatch)
+ *         or hidden columns (combine). Reset to -1; slot s is set to s once its unit is ready. */
 struct EpSignal {
-  // Reset to -1; slot s is set to s once its unit is ready (consumer waits for ready[s] == s).
   NVTETensor ready;
   size_t granularity;
 };
@@ -40,28 +39,23 @@ class EPBackend {
   /*! \brief Access the current device's backend. Aborts if not initialized. */
   static EPBackend& get();
 
-  /*! \brief Bootstrap from an existing EP sub-communicator.
-   *  ep_comm is borrowed; the caller keeps it alive until shutdown() returns
-   *  and must span exactly config.ep_size ranks.
-   *  Initializes the backend on the current CUDA device.
-   */
+  /*! \brief Bootstrap on the current CUDA device. ep_comm is borrowed, must span config.ep_size
+   *  ranks and must outlive shutdown(). */
   static void initialize(ncclComm_t ep_comm, NVTEEpGroupConfig config);
 
   /*! \brief Tear down all local backends. Idempotent. Does not destroy ep_comm_. */
   static void shutdown();
 
-  // Host-only: report handle_mem byte size for layer_cfg.
-  // Returns the maximum across initialized local devices.
+  // Host-only: handle_mem byte size for layer_cfg, the maximum across initialized local devices.
   static size_t handle_mem_size(NVTEEpLayerConfig layer_cfg);
 
-  // Updates handle_mem with this step's routing and writes the recv counts. NCCL EP uses count
-  // mode; the scan path is used only when the transport is IB.
+  // Updates handle_mem with this step's routing and writes the recv counts.
   void prepare(NVTETensor handle_mem, const NVTETensor topk_idx, NVTETensor recv_tokens_per_expert,
                NVTETensor total_recv_tokens_per_rank, NVTETensor expert_offsets,
                NVTEEpLayerConfig layer_cfg, cudaStream_t stream);
 
-  // Per-step ops below require a prior prepare(); layer_cfg rebinds the handle from handle_mem.
-  // A non-null dispatch_signal publishes one flag per signal granularity rows of recv_tokens.
+  // Per-step ops below require a prior prepare(). A non-null dispatch_signal publishes one flag
+  // per signal granularity rows of recv_tokens.
   void dispatch(NVTETensor handle_mem, const NVTETensor topk_idx, const NVTETensor tokens,
                 const NVTECommWindow& tokens_win, const NVTETensor topk_weights,
                 const NVTECommWindow& topk_weights_win, NVTETensor recv_tokens,
@@ -69,12 +63,9 @@ class EPBackend {
                 const NVTECommWindow& recv_topk_weights_win, const EpSignal* dispatch_signal,
                 const NVTEEpLayerConfig& layer_cfg, cudaStream_t stream);
 
-  // Fused prepare + dispatch: seeds routing then dispatches in one call. Routing writes the
-  // per-expert recv counts to recv_tokens_per_expert and the scalar pre-drop per-rank recv total
-  // to total_recv_tokens_per_rank (nullable); the dispatch then reads the counts from the handle.
-  // expert_token_offsets (nullable): the padded per-expert token offsets; NCCL EP requires them,
-  // the counts and the total, when given, to share one integer type.
-  // dispatch_signal: as for dispatch().
+  // Prepare and dispatch in one call. Writes the per-expert recv counts to recv_tokens_per_expert
+  // and the pre-drop per-rank total to total_recv_tokens_per_rank (nullable). expert_token_offsets
+  // (nullable) gets the padded offsets; the counts, total and offsets share one integer type.
   void prepare_and_dispatch(NVTETensor handle_mem, const NVTETensor topk_idx,
                             const NVTETensor tokens, const NVTECommWindow& tokens_win,
                             const NVTETensor topk_weights, const NVTECommWindow& topk_weights_win,
@@ -86,22 +77,21 @@ class EPBackend {
                             const EpSignal* dispatch_signal, NVTEEpLayerConfig layer_cfg,
                             cudaStream_t stream);
 
-  // A non-null combine_signal makes the combine start on column chunks as the producer of
-  // expert_out publishes them.
+  // A non-null combine_signal starts the combine on column chunks as expert_out's producer
+  // publishes them.
   void combine(NVTETensor handle_mem, const NVTETensor expert_out,
                const NVTECommWindow& expert_out_win, NVTETensor result,
                const EpSignal* combine_signal, const NVTEEpLayerConfig& layer_cfg,
                cudaStream_t stream);
 
   // g_recv_topk_weights: 1D [recv_capacity] f32; grad_topk_weights: 2D [T, top_k] f32.
-  // combine_signal: as for combine().
   void dispatch_bwd(NVTETensor handle_mem, const NVTETensor grad, const NVTECommWindow& grad_win,
                     const NVTETensor g_recv_topk_weights,
                     const NVTECommWindow& g_recv_topk_weights_win, NVTETensor grad_tokens,
                     NVTETensor grad_topk_weights, const EpSignal* combine_signal,
                     const NVTEEpLayerConfig& layer_cfg, cudaStream_t stream);
 
-  // dispatch_signal: as for dispatch(), over the rows of grad_expert_out.
+  // dispatch_signal covers the rows of grad_expert_out.
   void combine_bwd(NVTETensor handle_mem, const NVTETensor grad, const NVTECommWindow& grad_win,
                    NVTETensor grad_expert_out, const NVTECommWindow& grad_expert_out_win,
                    const EpSignal* dispatch_signal, const NVTEEpLayerConfig& layer_cfg,
@@ -116,7 +106,6 @@ class EPBackend {
   EPBackend(const EPBackend&) = delete;
   EPBackend& operator=(const EPBackend&) = delete;
 
-  // ep_comm is borrowed; caller retains ownership across the backend lifetime.
   void init(ncclComm_t ep_comm, NVTEEpGroupConfig config);
 
   // Caller must hold mutex_.
@@ -125,8 +114,7 @@ class EPBackend {
   static EPBackend& instance(int device);
   static void validate_config(const NVTEEpGroupConfig& config);
 
-  // Open a fresh ncclEpHandle over handle_mem. num_topk=-1 for paths
-  // that don't carry per-token weights.
+  // Open a fresh ncclEpHandle over handle_mem; num_topk=-1 when no per-token weights are carried.
   ncclEpHandle_t open_handle(void* handle_mem, size_t handle_mem_size, int num_topk,
                              size_t dispatch_output_per_expert_alignment);
 
@@ -136,16 +124,12 @@ class EPBackend {
   std::atomic<bool> initialized_{false};
   std::mutex mutex_;
 
-  // Bind a fresh handle to handle_mem's already-prepared contents via ncclEpImportHandle.
-  // The caller owns the returned handle. Caller must hold mutex_.
+  // Bind a new handle to handle_mem's prepared contents; the caller owns it. Holds mutex_.
   ncclEpHandle_t import_handle_locked(void* handle_mem, size_t handle_mem_size, int num_tokens,
                                       NVTEEpLayerConfig layer_cfg);
 
-  // Build the dispatch in/out structs and issue ncclEpDispatch on the given
-  // handle. When recv_tokens_per_expert != nullptr (count mode), it is wired to
-  // layout_info.expert_counters so the dispatch writes per-expert recv counts; likewise
-  // expert_token_offsets to layout_info.expert_offsets.
-  // Caller must hold mutex_.
+  // Issue ncclEpDispatch on handle; recv_tokens_per_expert and expert_token_offsets, when given,
+  // receive the counts and offsets. Caller must hold mutex_.
   void issue_dispatch_locked(ncclEpHandle_t handle, const NVTETensor topk_idx,
                              const NVTETensor tokens, const NVTECommWindow& tokens_win,
                              const NVTETensor topk_weights, const NVTECommWindow& topk_weights_win,
