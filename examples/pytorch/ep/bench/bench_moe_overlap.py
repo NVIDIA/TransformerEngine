@@ -5,12 +5,12 @@
 """Timing harness for the overlapped MoE op (FusedMoE), forward and backward, in eager and
 CUDA-graph modes. Launch with torchrun, one process per GPU:
 
-    torchrun --standalone --nproc-per-node=4 bench_moe_overlap.py --precision bf16
+    NVTE_ENABLE_CUTEDSL_BACKEND=1 NVTE_MOE_OVERLAP=1 \\
+        torchrun --standalone --nproc-per-node=4 bench_moe_overlap.py --precision bf16
 
 The op fuses an MoE MLP (dispatch, GroupedLinear, ScaledSwiGLU, GroupedLinear, combine) so the
-NCCL EP dispatch and combine overlap the expert GEMMs. Requires SM 10.0, 10.3 or 10.7, an EP group
-within one NVLink domain, NVTE_ENABLE_CUTEDSL_BACKEND=1 and NVTE_MOE_OVERLAP=1. The defaults match
-the DeepSeek-V3 EP4 shape.
+NCCL EP dispatch and combine overlap the expert GEMMs. Requires SM 10.0, 10.3 or 10.7 and an EP
+group within one NVLink domain. The defaults match the DeepSeek-V3 EP4 shape.
 """
 
 import argparse
@@ -24,6 +24,7 @@ import transformer_engine.pytorch as te
 from transformer_engine.pytorch import ops as te_ops
 from transformer_engine.common.recipe import MXFP8BlockScaling
 from transformer_engine.pytorch.ep import EpBuffer, EpConfig, EpSmConfig, ep_bootstrap, ep_finalize
+from transformer_engine.pytorch.ops.fused import moe_overlap
 
 
 def _parse_args():
@@ -145,11 +146,10 @@ def _autocast(recipe):
 
 
 def _assert_fused(args, recipe, num_experts, device, model):
-    from transformer_engine.pytorch.ops.fused import moe_overlap
-
-    topk_idx, x, topk_w, _ = _inputs(args, num_experts, device)
+    topk_idx, x, topk_w, grad_out = _inputs(args, num_experts, device)
     with _autocast(recipe):
-        model(x, topk_idx, topk_w, topk_idx)
+        y = model(x, topk_idx, topk_w, topk_idx)
+    y.backward(grad_out)
     torch.cuda.synchronize()
     fused = any(
         isinstance(op, moe_overlap.FusedMoE)

@@ -2,19 +2,24 @@
 #
 # See LICENSE for license information.
 
-"""Grouped GEMM that publishes its output to the EP combine (BF16 or MXFP8, SM 10.0, 10.3 and
-10.7).
+"""Grouped GEMM that publishes its output to the EP combine (SM 10.0, 10.3 and 10.7).
 
-    mode        a         b (weight)                   d
-    forward     [rows,k]  [E,n,k]                      [rows,n] BF16, scaled per row by prob
-    backward    [rows,k]  [E,k,n] (the forward weight) [rows,n] BF16, scaled per row by prob
+    mode      a         b (weight)                    d
+    forward   [rows,k]  [E,n,k]                       [rows,n] BF16, scaled per row by prob
+    backward  [rows,k]  [E,k,n] (the forward weight)  [rows,n] BF16, scaled per row by prob
 
-BF16 operands, or E4M3 with GEMM-swizzled E8M0 scales ``sfa`` and ``sfb`` for MXFP8 (the backward
-reads the columnwise forward weight). Common operands: ``expert_row_ends`` [E] int64,
-``alpha`` [E] FP32, ``prob`` [rows] FP32, ``workspace`` uint8, stream.
-``signal[u] = u`` once columns ``[u * n_chunk, (u + 1) * n_chunk)`` of ``d`` are final; the caller
-sets ``signal[]`` to -1 before each launch. With ``n_chunk`` 0 the GEMM publishes nothing and runs
-in the stock tile order; its workspace ends in one flag word the caller sets.
+Operands:
+- BF16: ``a`` and ``b`` as above.
+- MXFP8: ``a`` and ``b`` in E4M3 with GEMM-swizzled E8M0 scales ``sfa`` and ``sfb``; the backward
+  reads the columnwise forward weight.
+- Both: ``expert_row_ends`` [E] int64, ``alpha`` [E] FP32, ``prob`` [rows] FP32, ``workspace``
+  uint8, stream.
+
+Signals:
+- ``signal[u] = u`` once columns ``[u * n_chunk, (u + 1) * n_chunk)`` of ``d`` are final; the
+  caller sets ``signal[]`` to -1 before each launch.
+- With ``n_chunk`` 0 the GEMM publishes nothing and runs in the stock tile order; its workspace
+  ends in one flag word the caller sets.
 """
 
 import functools

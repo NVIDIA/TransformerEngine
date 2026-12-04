@@ -85,16 +85,14 @@ class FusedMoE(FusedOperation):
     Notes:
       - With the overlap enabled (``NVTE_MOE_OVERLAP=1``), a ``Sequential`` of these ops that does
         not meet the requirements raises an error naming the reason, instead of running unfused.
-      - Each GEMM allocates a small uint8 workspace for its flags and state in the binding, freed
-        after the call; the calls of an EP group must run on one CUDA stream.
+      - The calls of an EP group must run on one CUDA stream.
       - With a fixed receive capacity the op can be captured in a CUDA graph after a warmup call;
-        with eager receive sizing (no ``recv_capacity_per_rank``) the host is synchronized and it
+        with eager receive sizing (no ``recv_capacity_per_rank``) it synchronizes the host and
         cannot be captured.
-      - Without a recipe the routing weights are applied in the activation; under
+      - Without a recipe the routing weights are applied in the activation. Under
         ``MXFP8BlockScaling`` the GEMMs and the EP transport run in MXFP8 (an unset transport
-        recipe of the config defaults to MXFP8; another recipe is not supported yet) and the
-        routing weights are applied to the second GEMM's output. Either way their gradient goes to the dispatch's
-        ``topk_weights``.
+        recipe defaults to MXFP8) and the routing weights scale the second GEMM's output. Their
+        gradient goes to the dispatch's ``topk_weights`` either way.
       - The weights are prepared for the GEMMs (quantized to MXFP8) at each forward.
     """
 
@@ -122,8 +120,7 @@ class FusedMoE(FusedOperation):
         self._mxfp8 = recipe is not None
         self._operands = _Mxfp8Operands() if self._mxfp8 else _Bf16Operands()
         self._weight_quantizers = {1: {}, 3: {}}
-        # The dispatch and combine share one EpBuffer (see _unsupported_reason); FusedMoE reads it
-        # from self.basic_ops[0].buffer at each forward.
+        # The dispatch and combine share one EpBuffer; it is read from basic_ops[0] at each forward.
 
     def fuser_forward(
         self,
@@ -171,8 +168,8 @@ class FusedMoE(FusedOperation):
         topk_idx = _require_contiguous(topk_idx, "topk_idx")
         topk_weights = _require_contiguous(topk_weights, "topk_weights")
         tokens_per_expert = buffer.tokens_per_expert
-        # The int64 expert layout the GEMMs read: expert 0's start (0), then each expert's padded
-        # row end. Front-pad one element so the row ends (expert_token_offsets[1:]) start 16-byte
+        # Int64 expert layout the GEMMs read: expert 0's start (0), then each expert's padded row
+        # end. One element of front padding keeps the row ends (expert_token_offsets[1:]) 16-byte
         # aligned.
         expert_token_offsets = torch.empty(
             buffer.num_local_experts + 2, dtype=torch.int64, device=device
@@ -183,9 +180,8 @@ class FusedMoE(FusedOperation):
                     "Eager FusedMoE reads the recv total on the host and cannot be captured in a"
                     " CUDA graph; bootstrap EP with recv_capacity_per_rank."
                 )
-            # The prepare writes the recv total to pinned host memory, and the expert starts.
-            # Launch it first and mark its completion with an event, so the weight and input
-            # preparation below overlaps it; only the total read waits.
+            # The prepare writes the recv total to pinned host memory. Launch it first so the
+            # weight and input preparation below overlaps it; only the total read waits.
             tex.ep_prepare(
                 buffer.handle_mem, topk_idx, tokens_per_expert, buffer.top_k, buffer.alignment,
                 buffer.total_recv_tokens, expert_token_offsets[:-1],
@@ -680,8 +676,7 @@ def _bf16_grad_output(grad_output) -> torch.Tensor:
 
 class _CallWgrad(dict):
     """Keyword arguments of a weight gradient computed inside a backward call, passed as
-    ``**wgrad``. Its wgrad factory only records the input and the output; the call runs the kernel
-    later, so distributed weights, which FusedMoE rejects, do not fit."""
+    ``**wgrad``. Its wgrad factory only records the operands; the call runs the kernel."""
 
     def gemm_fn_factory(self, num_groups: int, weight_shape) -> Callable:
         """Wgrad factory that records the operands of a weight of shape ``weight_shape``."""
@@ -764,12 +759,11 @@ def _with_columnwise_data(recv_tokens, first_dims, expert_token_offsets, operand
 def _mxfp8_weight_operands(
     fc_op: GroupedLinear, num_groups: int, columnwise: bool, quantizer_cache: dict
 ) -> _MxFp8WeightOperands:
-    """GEMM operands of the weight quantized to MXFP8, with the columnwise ones when asked; data
-    is flat; the bindings shape it as [num_groups, out_features, in_features].
-    BF16 weights are quantized with GEMM-swizzled scales; the scales of MXFP8 weight parameters
-    are swizzled into a copy. Each direction is swizzled along its own scaling axis.
-    ``quantizer_cache`` keeps the quantizer copy of BF16 weights per direction; a new quantizer of
-    the op, as after a recipe change, replaces it."""
+    """MXFP8 GEMM operands of the weight, with the columnwise ones when asked; data is flat and the
+    bindings shape it as [num_groups, out_features, in_features]. BF16 weights are quantized with
+    GEMM-swizzled scales; the scales of MXFP8 weight parameters are swizzled into a copy.
+    ``quantizer_cache`` keeps the quantizer copy of BF16 weights per direction until the op's
+    quantizer changes, as after a recipe change."""
     weight = fc_op.weight
     if weight.quantizer is not None:
         # Only add usages, never drop: later weight updates keep what this op needs.
@@ -840,9 +834,8 @@ def _moe_overlap_unsupported_reason(
 ) -> Optional[str]:
     """Why a ``Sequential`` of ``MoeDispatch``, ``GroupedLinear``, ``ScaledSwiGLU``,
     ``GroupedLinear`` and ``MoeCombine`` built with these settings does not run as one
-    ``FusedMoE``, or ``None`` when it does. The reason names an unsupported setting. It only
-    queries the device and the static settings; those that can change between calls are checked
-    when the op runs.
+    ``FusedMoE``, or ``None`` when it does. It checks the device and the static settings; those
+    that can change between calls are checked when the op runs.
 
     Parameters
     ----------

@@ -2,31 +2,34 @@
 #
 # See LICENSE for license information.
 
-"""Signal-aware grouped GEMMs that follow an EP dispatch (BF16 or MXFP8, SM 10.0, 10.3 and 10.7).
+"""Signal-aware grouped GEMMs that follow an EP dispatch (SM 10.0, 10.3 and 10.7).
 
-An M tile starts once each of its slots s has ``signal[s] == s``. Operands (rows = receive rows):
+An M tile starts once each of its slots s has ``signal[s] == s``. Rows = receive rows.
 
-    mode           a        b (weight)       outputs
-    fwd BF16       [rows,k] [E,n,k]          c [rows,n]; d [rows,n/2] = silu(gate)*up*prob
-    bwd BF16       [rows,k] [E,k,n]          d [rows,2n] = grad of c; dprob [rows] FP32 (added to)
-    fwd MXFP8      E4M3     E4M3             c BF16 [rows,n]; d E4M3 [rows,n/2] + swizzled sfd
-    bwd MXFP8      E4M3     columnwise E4M3  d rowwise + d_col columnwise, h [rows,n] columnwise
+    mode      a         b (weight)  outputs
+    forward   [rows,k]  [E,n,k]     c [rows,n]; d [rows,n/2] = silu(gate) * up * prob
+    backward  [rows,k]  [E,k,n]     d [rows,2n] = grad of c; dprob [rows] FP32, added to
 
 Forward is FC1 (gate and up alternate in 32-column blocks of ``c``). Backward is the FC2 data
-gradient with the SwiGLU backward in the epilogue; its ``c`` is the FC1 output [rows, 2n].
-Common operands: ``expert_row_ends`` [E] int64, ``alpha`` [E]
-FP32, ``prob`` [rows] FP32, ``workspace`` uint8, stream. With ``device_layout`` the forward also
-waits for the dispatch to write ``expert_row_ends`` and the entry before it (expert 0's offset),
-both -1 beforehand. The kernel waits until they are at least 0.
+gradient with the SwiGLU backward in the epilogue; its ``c`` is the FC1 output [rows,2n].
 
-MXFP8 scales: ``sfa`` is compact (as the dispatch delivers it) and ``sfb`` swizzled. The forward
-takes no ``prob`` and a ``norm_const`` [1] FP32 of 1. The backward writes ``sfd_row`` (swizzled),
-``sfd_col`` and ``sfh_col`` (swizzled per expert). Without ``d_col`` or ``h`` in the configuration
-the backward takes None for ``d_col`` and ``sfd_col``, or ``h`` and ``sfh_col``, and does not write
-them.
+Operands:
+- BF16: as in the table.
+- MXFP8: ``a`` and ``b`` in E4M3, the backward ``b`` columnwise. ``sfa`` is compact (as the
+  dispatch delivers it) and ``sfb`` swizzled.
+    - forward: ``c`` BF16, ``d`` E4M3 with swizzled ``sfd``; takes no ``prob`` and a
+      ``norm_const`` [1] FP32 of 1.
+    - backward: ``d`` rowwise (``sfd_row`` swizzled) and ``d_col`` columnwise (``sfd_col``), and
+      ``h`` [rows,n] columnwise (``sfh_col`` swizzled per expert). Without ``d_col`` or ``h`` in the
+      configuration, pass None for it and its scale; it is not written.
+- Both: ``expert_row_ends`` [E] int64, ``alpha`` [E] FP32, ``prob`` [rows] FP32, ``workspace``
+  uint8, stream.
 
-The routing-weight gradient dprob is added to atomically, or with ``deterministic`` written to one
-FP32 slot per row and N tile, ``dprob`` then being [rows * dprob_n_slots(n)] to sum in a fixed order.
+Options:
+- ``device_layout``: the forward also waits for the dispatch to write ``expert_row_ends`` and the
+  entry before it (expert 0's offset), both -1 beforehand; the kernel waits until they are >= 0.
+- ``deterministic``: ``dprob`` is added to atomically by default; with this it is written to one
+  FP32 slot per row and N tile, [rows * dprob_n_slots(n)], to sum in a fixed order.
 """
 
 import functools

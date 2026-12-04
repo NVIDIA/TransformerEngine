@@ -4,14 +4,18 @@
 
 """Grouped weight gradient chained into the overlapped backward (SM 10.0, 10.3 and 10.7).
 
-``weight_grad[e] = grad[rows of e]^T x[rows of e]`` per expert: ``grad`` [rows, m] and ``x``
-[rows, n] BF16, or MXFP8 columnwise data with their GEMM-swizzled columnwise scales,
-``weight_grad`` [experts, m, n] BF16 or FP32, written or added to. Operands: ``expert_row_ends``
-[experts] int64, ``workspace`` uint8, stream.
+``weight_grad[e] = grad[rows of e]^T x[rows of e]`` per expert, with ``grad`` [rows,m], ``x``
+[rows,n] and ``weight_grad`` [experts,m,n] written or added to.
 
-Each launch is a persistent grid that claims output tiles from an atomic counter in ``workspace``,
-so launches sharing one workspace split the tiles across SMs. It is a programmatic dependent of the
-kernel before it and lets the kernel behind it start early.
+Operands:
+- BF16: ``grad`` and ``x`` BF16.
+- MXFP8: ``grad`` and ``x`` columnwise E4M3 with GEMM-swizzled columnwise scales.
+- Both: ``weight_grad`` BF16 or FP32, ``expert_row_ends`` [experts] int64, ``workspace`` uint8,
+  stream.
+
+Schedule: each launch is a persistent grid that claims output tiles from an atomic counter in
+``workspace``, so launches sharing one workspace split the tiles across SMs. It is a programmatic
+dependent of the kernel before it and lets the kernel behind it start early.
 """
 
 import functools
