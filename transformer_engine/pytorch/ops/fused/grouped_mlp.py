@@ -937,6 +937,8 @@ def _compute_grad_params(
                 accumulate=accumulate_into_main_grad,
             )
         elif cudnn_wgrad_kernel_fn is not None:
+            # The MoE overlap path passes int64 offsets; the fused grouped MLP passes int32.
+            # TODO: move the fused grouped MLP to int64 offsets as well.
             gemm_fn = functools.partial(
                 _cudnn_compute_wgrad,
                 weight_shape=weight_shape,
@@ -1387,10 +1389,11 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
 
         # Prepare split metadata
         if use_offsetless_metadata:
-            # The use_single_group_runtime_offsets specialization never loads
-            # the pointer. This aliases the live caller-owned [M] int64 tensor,
+            # cuDNN requires an int32 tensor descriptor, although its
+            # use_single_group_runtime_offsets specialization never loads the
+            # pointer. This view aliases the live caller-owned [M] int64 tensor,
             # has value M, and requires no allocation or CUDA kernel.
-            split_points = split_sizes[:1]
+            split_points = split_sizes.view(torch.int32)[:1]
             # Backward saves this slot for the generic path. The optimized
             # shared-expert path never consumes it.
             base_split_offsets = split_sizes
@@ -1422,7 +1425,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 ],
                 include_leading_zero=[False, True, True, True, True, True],
                 dtypes=[
-                    torch.int64,
+                    torch.int32,
                     torch.int64,
                     torch.int64,
                     torch.int64,
@@ -3818,7 +3821,7 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
         fc1_weight_requires_grad = requires_grad and fc1_weight_param.requires_grad
         fc2_weight_requires_grad = requires_grad and fc2_weight_param.requires_grad
 
-        # cuDNN padded offsets and dbias offsets (int64, leading zero).
+        # cuDNN padded offsets (int32) and dbias offsets (int64, leading zero).
         fc1_split_sizes = basic_op_extra_inputs[0][0]
         fc2_split_sizes = basic_op_extra_inputs[2][0]
         if (
@@ -3836,7 +3839,7 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
             device,
             strides=[1, 1],
             include_leading_zero=[False, True],
-            dtypes=[torch.int64, torch.int64],
+            dtypes=[torch.int32, torch.int64],
             bulk_allocate=True,
             split_alignment=_BF16_M_ALIGNMENT,
         )
@@ -4102,7 +4105,11 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
                 fc1_bias_grads = [fc1_dbias[idx] for idx in range(num_groups)]
 
         wgrad_kernel_fn = self.grouped_gemm_wgrad_kernel()
-        wgrad_offsets = split_points
+        wgrad_offsets = (
+            split_points
+            if split_points.dtype == torch.int32
+            else split_points.to(dtype=torch.int32)
+        )
 
         # FC2 wgrad.
         fc2_grad_params = _compute_grad_params(
