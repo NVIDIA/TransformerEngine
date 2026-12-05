@@ -48,24 +48,79 @@ __device__ __forceinline__ float compute_scale_from_amax(float amax, float max_f
   return scale;
 }
 
-// Calculate the quantization scale for an individual data element
-// given the amax(abs(tile)) value for a given quantization tile.
+// Calculate the dequantization scale (scale_inv) first from amax / max_fp8
+// for blockwise FP8 quantization, then derive quantization scale = 1 / scale_inv.
 //
-//
-// Arguments:
-// IType: data type of the tensor being quantized (float or bf16)
-// OType: quantized data type (e4m3 or e5m2)
-// amax: The evaluation of amax(abs(tile)) for the quantization tile.
-// eps: An epsilon used as a floor for amax.
-// pow_2_scaling: Whether to force the scale to be a power of 2.
-template <typename IType, typename OType>
-__device__ __forceinline__ float compute_scale_from_types(const float amax, const float eps,
-                                                          const float pow_2_scaling) {
+// Computing scale_inv first matches the blockwise FP8 convention used by
+// inference and kernel libraries: when force_pow_2_scales is true, scale_inv is
+// rounded up to a power of two (>= amax / max_fp8); when force_pow_2_scales is
+// false, scale_inv = __fdiv_rn(amax, max_fp8) directly without double-reciprocal
+// rounding drift. Positive scale_inv is floored at FLT_MIN (2^-126) so both
+// scale_inv and its reciprocal stay normal in FP32.
+__device__ __forceinline__ float compute_decoding_scaling_factor_blockwise(float amax,
+                                                                           float max_fp8,
+                                                                           bool force_pow_2_scales,
+                                                                           float epsilon) {
+  // Use IEEE-754 bit operations for NaN/zero/epsilon handling so subnormal
+  // amax/epsilon values are preserved even in translation units compiled with
+  // --use_fast_math (-ftz=true).
+  uint32_t amax_bits = __float_as_uint(amax);
+  if ((amax_bits & 0x7FFFFFFFu) > 0x7F800000u) {
+    return 1.f;
+  }
+
+  const uint32_t eps_bits = __float_as_uint(epsilon);
+  if ((eps_bits & 0x7FFFFFFFu) <= 0x7F800000u) {
+    const bool amax_neg = (amax_bits & 0x80000000u) != 0u;
+    const bool eps_neg = (eps_bits & 0x80000000u) != 0u;
+    const uint32_t amax_mag = amax_bits & 0x7FFFFFFFu;
+    const uint32_t eps_mag = eps_bits & 0x7FFFFFFFu;
+    bool less_than_eps = false;
+    if (amax_mag == 0u && eps_mag == 0u) {
+      less_than_eps = false;
+    } else if (amax_neg != eps_neg) {
+      less_than_eps = amax_neg;
+    } else if (amax_neg) {
+      less_than_eps = amax_mag > eps_mag;
+    } else {
+      less_than_eps = amax_mag < eps_mag;
+    }
+    if (less_than_eps) {
+      amax_bits = eps_bits;
+    }
+  }
+
+  // Zero (+0.0 / -0.0), negative amax, or +-inf -> unit scale.
+  if ((amax_bits & 0x7FFFFFFFu) == 0u || (amax_bits & 0x80000000u) != 0u ||
+      amax_bits >= 0x7F800000u) {
+    return 1.f;
+  }
+
+  constexpr uint32_t kMinNormalFp32Bits = 0x00800000u;  // 2^-126 (FLT_MIN)
+  const float raw_scale_inv = __fdiv_rn(__uint_as_float(amax_bits), max_fp8);
+  uint32_t scale_inv_bits = max(__float_as_uint(raw_scale_inv), kMinNormalFp32Bits);
+
+  if (force_pow_2_scales) {
+    constexpr uint32_t kMaxPow2Bits = 0x7F000000u;  // 2^127
+    scale_inv_bits = ((min(scale_inv_bits, kMaxPow2Bits) + 0x7FFFFFu) & 0xFF800000u);
+  }
+
+  __builtin_assume(scale_inv_bits != 0u);
+  __builtin_assume(scale_inv_bits != 0x80000000u);
+  return __uint_as_float(scale_inv_bits);
+}
+
+template <typename OType>
+__device__ __forceinline__ void compute_blockwise_scale_and_scale_inv(const float amax,
+                                                                      const float eps,
+                                                                      const bool pow_2_scaling,
+                                                                      float *scale_out,
+                                                                      float *scale_inv_out) {
   constexpr float fp8_max = TypeInfo<OType>::max_finite_value;
-  // NOTE: We're relying on compute_scale_from_amax to have behavior where it
-  // clips the mantissa of the max_finite_value if power of 2 scaling applies.
-  constexpr float value_for_inf = TypeInfo<IType>::max_finite_value;
-  return compute_scale_from_amax(amax, fp8_max, pow_2_scaling, eps, value_for_inf);
+  const float scale_inv =
+      compute_decoding_scaling_factor_blockwise(amax, fp8_max, pow_2_scaling, eps);
+  *scale_inv_out = scale_inv;
+  *scale_out = __frcp_rn(scale_inv);
 }
 
 }  // namespace transformer_engine

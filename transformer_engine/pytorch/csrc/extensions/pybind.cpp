@@ -773,6 +773,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("multi_tensor_compute_scale_and_scale_inv",
         &transformer_engine::pytorch::multi_tensor_compute_scale_and_scale_inv_cuda,
         "Fused compute scale and scale_inv from amax", py::call_guard<py::gil_scoped_release>());
+  m.def("multi_tensor_compute_scale_and_scale_inv_blockwise",
+        &transformer_engine::pytorch::multi_tensor_compute_scale_and_scale_inv_blockwise_cuda,
+        "Fused compute blockwise scale_inv first from amax and derive scale",
+        py::call_guard<py::gil_scoped_release>());
   m.def("multi_tensor_compute_scale_inv_e8m0",
         &transformer_engine::pytorch::multi_tensor_compute_scale_inv_e8m0_cuda,
         "Fused compute E8M0 scale_inv from amax", py::call_guard<py::gil_scoped_release>());

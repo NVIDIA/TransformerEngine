@@ -6,7 +6,7 @@ import dataclasses
 import math
 import torch
 from typing import Optional, Protocol, Tuple
-from references.quantize_scale_calc import scale_from_amax_tensor
+from references.quantize_scale_calc import blockwise_scale_from_amax_tensor
 
 
 @dataclasses.dataclass()
@@ -118,8 +118,7 @@ class BlockwiseQuantizerReference:
         ).float()
         dtype_max = torch.finfo(quant_dtype).max
 
-        scale, scale_inv, _ = scale_from_amax_tensor(
-            x_dtype=x.dtype,
+        scale, scale_inv, _ = blockwise_scale_from_amax_tensor(
             amax=amax_grid,
             quant_dtype=quant_dtype,
             pow_2_scales=pow_2_scales,
@@ -155,8 +154,7 @@ class BlockwiseQuantizerReference:
         dtype_max = torch.finfo(quant_dtype).max
         x_tiled = x.reshape(M, K // tile_len, tile_len)
         amax_grid = torch.abs(x_tiled).amax(dim=-1).float()
-        scale, scale_inv, _ = scale_from_amax_tensor(
-            x_dtype=x.dtype,
+        scale, scale_inv, _ = blockwise_scale_from_amax_tensor(
             amax=amax_grid,
             quant_dtype=quant_dtype,
             pow_2_scales=pow_2_scales,

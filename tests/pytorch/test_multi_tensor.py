@@ -10,7 +10,10 @@ import transformer_engine_torch as tex
 from transformer_engine.pytorch import is_mxfp8_available
 from transformer_engine.pytorch.optimizers import MultiTensorApply
 
-from references.quantize_scale_calc import scale_from_amax_tensor
+from references.quantize_scale_calc import (
+    blockwise_scale_from_amax_tensor,
+    scale_from_amax_tensor,
+)
 
 
 input_size_pairs = [
@@ -369,6 +372,74 @@ def test_multi_tensor_compute_scale_and_scale_inv(
     for amax, scale, scale_inv in zip(amax_list, scale_list, scale_inv_list):
         scale_ref, scale_inv_ref, _ = scale_from_amax_tensor(
             torch.float32, amax, fp8_dtype, eps=epsilon, pow_2_scales=pow_2_scales
+        )
+        torch.testing.assert_close(scale, scale_ref, rtol=0, atol=0)
+        torch.testing.assert_close(scale_inv, scale_inv_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("input_size_pair", [(777, 555), (555, 2048 * 32 + 1), (8, 8)])
+@pytest.mark.parametrize("applier", appliers)
+@pytest.mark.parametrize("fp8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("pow_2_scales", [False, True])
+@pytest.mark.parametrize("epsilon", [0.0, float.fromhex("0x1p-149"), 1e-12])
+def test_multi_tensor_compute_scale_and_scale_inv_blockwise(
+    input_size_pair, applier, fp8_dtype, pow_2_scales, epsilon
+):
+    sizea, sizeb = input_size_pair
+    device = torch.device("cuda")
+    overflow_buf = torch.zeros(1, dtype=torch.int32, device=device)
+    a = torch.randn([sizea], dtype=torch.float32, device=device).abs()
+    b = torch.randn([sizeb], dtype=torch.float32, device=device).abs()
+    special = torch.tensor(
+        [
+            0.0,
+            -0.0,
+            1e-45,
+            1e-38,
+            1e-36,
+            2.6331075e-36,
+            0.51171875,
+            3.03125,
+            448.0,
+            float("inf"),
+            float("nan"),
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    a[: min(sizea, special.numel())] = special[: min(sizea, special.numel())]
+    max_fp8 = torch.finfo(fp8_dtype).max
+
+    amax_list = [a, b]
+    scale_list = [torch.full_like(x, -1.0) for x in amax_list]
+    scale_inv_list = [torch.full_like(x, -1.0) for x in amax_list]
+
+    # Verify non-zero noop_flag leaves outputs untouched.
+    noop_buf = torch.ones(1, dtype=torch.int32, device=device)
+    applier(
+        tex.multi_tensor_compute_scale_and_scale_inv_blockwise,
+        noop_buf,
+        [amax_list, scale_list, scale_inv_list],
+        max_fp8,
+        pow_2_scales,
+        epsilon,
+    )
+    for scale, scale_inv in zip(scale_list, scale_inv_list):
+        assert torch.all(scale == -1.0)
+        assert torch.all(scale_inv == -1.0)
+
+    applier(
+        tex.multi_tensor_compute_scale_and_scale_inv_blockwise,
+        overflow_buf,
+        [amax_list, scale_list, scale_inv_list],
+        max_fp8,
+        pow_2_scales,
+        epsilon,
+    )
+
+    for amax, scale, scale_inv in zip(amax_list, scale_list, scale_inv_list):
+        scale_ref, scale_inv_ref, _ = blockwise_scale_from_amax_tensor(
+            amax, fp8_dtype, eps=epsilon, pow_2_scales=pow_2_scales
         )
         torch.testing.assert_close(scale, scale_ref, rtol=0, atol=0)
         torch.testing.assert_close(scale_inv, scale_inv_ref, rtol=0, atol=0)
