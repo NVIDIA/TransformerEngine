@@ -5823,29 +5823,31 @@ def pad_thd_sequences_for_cp(
     if labels.dim() == 2:
         labels = labels.squeeze(0)
 
-    # Compute the sequence lengths from cu_seqlens
-    seqlens = cu_seqlens[1:] - cu_seqlens[:-1]
+    # Compute the sequence lengths from cu_seqlens with a single host transfer
+    cu_seqlens_list = cu_seqlens.tolist()
+    seqlens_list = [end - start for start, end in zip(cu_seqlens_list[:-1], cu_seqlens_list[1:])]
 
     # List: amount of padding needed for each sequence (make length a multiple of divisibility_factor)
     padding_amounts = [
-        ((l.item() + divisibility_factor - 1) // divisibility_factor) * divisibility_factor
-        - l.item()
-        for l in seqlens
+        ((length + divisibility_factor - 1) // divisibility_factor) * divisibility_factor - length
+        for length in seqlens_list
     ]
 
     # Extract sequences and labels for each batch item
     batch_sequences = [
-        input_ids[start.item() : end.item()] for start, end in zip(cu_seqlens[:-1], cu_seqlens[1:])
+        input_ids[start:end] for start, end in zip(cu_seqlens_list[:-1], cu_seqlens_list[1:])
     ]
     batch_labels = [
-        labels[start.item() : end.item()] for start, end in zip(cu_seqlens[:-1], cu_seqlens[1:])
+        labels[start:end] for start, end in zip(cu_seqlens_list[:-1], cu_seqlens_list[1:])
     ]
 
     # Pad sequences and labels to required length
     input_ids_padded = torch.cat(
         [
             (
-                torch.cat([seq, torch.full((pad,), padding_token_id, dtype=seq.dtype)])
+                torch.cat(
+                    [seq, torch.full((pad,), padding_token_id, dtype=seq.dtype, device=seq.device)]
+                )
                 if pad > 0
                 else seq
             )
@@ -5855,7 +5857,9 @@ def pad_thd_sequences_for_cp(
     labels_padded = torch.cat(
         [
             (
-                torch.cat([seq, torch.full((pad,), padding_label_id, dtype=seq.dtype)])
+                torch.cat(
+                    [seq, torch.full((pad,), padding_label_id, dtype=seq.dtype, device=seq.device)]
+                )
                 if pad > 0
                 else seq
             )
@@ -5864,9 +5868,11 @@ def pad_thd_sequences_for_cp(
     )
 
     # Compute cumulative padded sequence lengths, starting from 0
-    padded_lengths = seqlens + torch.tensor(padding_amounts, dtype=seqlens.dtype)
-    cu_seqlens_padded = torch.cumsum(
-        torch.cat([torch.tensor([0], dtype=cu_seqlens.dtype), padded_lengths]), dim=0
+    cu_seqlens_padded_list = [0]
+    for length, pad in zip(seqlens_list, padding_amounts):
+        cu_seqlens_padded_list.append(cu_seqlens_padded_list[-1] + length + pad)
+    cu_seqlens_padded = torch.tensor(
+        cu_seqlens_padded_list, dtype=cu_seqlens.dtype, device=cu_seqlens.device
     )
 
     return input_ids_padded, labels_padded, cu_seqlens_padded
@@ -5887,21 +5893,19 @@ def generate_positional_ids_for_cp(
     Returns:
         Generated positional_ids tensor where each sequence starts from 0 and continues through padding
     """
-    # Compute the sequence lengths from cu_seqlens
-    seqlens = cu_seqlens[1:] - cu_seqlens[:-1]
+    # Compute the sequence lengths from cu_seqlens with a single host transfer
+    cu_seqlens_list = cu_seqlens.tolist()
+    seqlens_list = [end - start for start, end in zip(cu_seqlens_list[:-1], cu_seqlens_list[1:])]
 
     # List: amount of padding needed for each sequence
     padding_amounts = [
-        ((l.item() + divisibility_factor - 1) // divisibility_factor) * divisibility_factor
-        - l.item()
-        for l in seqlens
+        ((length + divisibility_factor - 1) // divisibility_factor) * divisibility_factor - length
+        for length in seqlens_list
     ]
 
     # Generate positional IDs for each padded sequence (each starts from 0)
-    padded_lengths = seqlens + torch.tensor(padding_amounts, dtype=seqlens.dtype)
-    positional_ids = torch.cat(
-        [torch.arange(0, int(length), dtype=dtype) for length in padded_lengths]
-    )
+    padded_lengths = [length + pad for length, pad in zip(seqlens_list, padding_amounts)]
+    positional_ids = torch.cat([torch.arange(0, length, dtype=dtype) for length in padded_lengths])
 
     return positional_ids
 
