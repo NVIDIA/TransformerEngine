@@ -154,13 +154,12 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK)
   __syncthreads();
   block_tile_amax = block_tile_amax_shared[0];
 
-  block_tile_scale =
-      compute_scale_from_types<IType, OType>(block_tile_amax, epsilon, pow_2_scaling);
+  static_assert(std::is_same<CType, float>::value);
+  CType scale_inv;
+  compute_blockwise_scale_and_scale_inv<OType>(block_tile_amax, epsilon, pow_2_scaling,
+                                               &block_tile_scale, &scale_inv);
 
   if (threadIdx.x == 0) {
-    static_assert(std::is_same<CType, float>::value);
-    const CType scale_inv = 1.0f / block_tile_scale;
-
     if (tile_scales_inv_c != nullptr) {
       size_t row_idx = tile_id_y;
       size_t col_idx = tile_id_x;
@@ -385,13 +384,12 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK) block_scaled_cast_transpose
   __syncthreads();
   block_tile_amax = block_tile_amax_shared[0];
 
-  block_tile_scale =
-      compute_scale_from_types<IType, OType>(block_tile_amax, epsilon, pow_2_scaling);
+  static_assert(std::is_same<CType, float>::value);
+  CType scale_inv;
+  compute_blockwise_scale_and_scale_inv<OType>(block_tile_amax, epsilon, pow_2_scaling,
+                                               &block_tile_scale, &scale_inv);
 
   if (threadIdx.x == 0) {
-    static_assert(std::is_same<CType, float>::value);
-    const CType scale_inv = 1.0f / block_tile_scale;
-
     if (tile_scales_inv_c != nullptr) {
       size_t row_idx = tile_id_y;
       size_t col_idx = tile_id_x;

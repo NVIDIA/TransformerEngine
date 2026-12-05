@@ -291,15 +291,16 @@ __global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpo
       }
       amax = __shfl_sync(mask, amax, src_lane);
       CType scale;
-      // Step 2.4: Compute scale
-      scale = compute_scale_from_types<IType, OType>(amax, epsilon, pow_2_scaling);
+      CType scale_inv;
+      // Step 2.4: Compute scale_inv and scale
+      compute_blockwise_scale_and_scale_inv<OType>(amax, epsilon, pow_2_scaling, &scale,
+                                                   &scale_inv);
       // Step 2.5: Write scale_inv
       bool write_scale_inv = is_src_lane;
       if constexpr (!kAligned) {
         write_scale_inv &= (r_g < num_rows);
       }
       if (write_scale_inv) {
-        CType scale_inv = 1.0 / scale;
         size_t row_idx = static_cast<size_t>(blockIdx.y) * kTileDim + r_s;
         size_t col_idx = static_cast<size_t>(blockIdx.x);
         tile_scales_inv_c[row_idx * scale_stride_y + col_idx * scale_stride_x] = scale_inv;
@@ -379,16 +380,17 @@ __global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpo
           amax = fmaxf(amax, other_amax);
         }
         amax = __shfl_sync(mask, amax, src_lane);
-        // Step 3.4: Compute scale
+        // Step 3.4: Compute scale_inv and scale
         CType scale;
-        scale = compute_scale_from_types<IType, OType>(amax, epsilon, pow_2_scaling);
+        CType scale_inv;
+        compute_blockwise_scale_and_scale_inv<OType>(amax, epsilon, pow_2_scaling, &scale,
+                                                     &scale_inv);
         // Step 3.5: Write scale_inv_t
         bool write_scale_inv = is_src_lane;
         if constexpr (!kAligned) {
           write_scale_inv &= (r_g + smem_idx < row_length);
         }
         if (write_scale_inv) {
-          CType scale_inv = 1.0 / scale;
           size_t row_idx = static_cast<size_t>(blockIdx.x) * kTileDim + c_s * kNVecSMem + smem_idx;
           size_t col_idx = static_cast<size_t>(blockIdx.y);
           tile_scales_inv_t[row_idx * scale_t_stride_y + col_idx * scale_t_stride_x] = scale_inv;
@@ -475,9 +477,11 @@ __global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpo
         amax = warp_reduce_max<kThreadsPerWarp>(amax);
         constexpr int lane_zero = 0;
         amax = __shfl_sync(0xFFFFFFFF, amax, lane_zero);
-        // Step 3.4: Compute scale
+        // Step 3.4: Compute scale_inv and scale
         CType scale;
-        scale = compute_scale_from_types<IType, OType>(amax, epsilon, pow_2_scaling);
+        CType scale_inv;
+        compute_blockwise_scale_and_scale_inv<OType>(amax, epsilon, pow_2_scaling, &scale,
+                                                     &scale_inv);
         thr_scale.data.elt[reg_idx] = scale;
         // Step 3.5: Write scale_inv_t
         bool write_scale_inv = is_src_lane;
@@ -485,7 +489,6 @@ __global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpo
           write_scale_inv &= (c_g + reg_idx < row_length);
         }
         if (write_scale_inv) {
-          CType scale_inv = 1.0 / scale;
           size_t row_idx = static_cast<size_t>(blockIdx.y);
           size_t col_idx = static_cast<size_t>(blockIdx.x) * kTileDim + c_s * kNVecSMem + reg_idx;
           tile_scales_inv_t[row_idx * scale_t_stride_y + col_idx * scale_t_stride_x] = scale_inv;

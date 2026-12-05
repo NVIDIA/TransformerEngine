@@ -58,3 +58,39 @@ def scale_from_amax_tensor(
     scale_inv = torch.reciprocal(scale)
 
     return scale, scale_inv, amax
+
+
+def blockwise_scale_from_amax_tensor(
+    amax: torch.Tensor,
+    quant_dtype: torch.dtype,
+    *,
+    eps: float,
+    pow_2_scales: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Derives blockwise quantization and dequantization scales from amax.
+
+    Computes the dequantization scale (scale_inv) first from amax / fp8_max
+    (rounded up to a power of two when pow_2_scales is True), then derives
+    the quantization scale as 1 / scale_inv.
+    """
+    assert amax.dtype == torch.float, "amax must be a float tensor."
+    fp8_max = torch.tensor(torch.finfo(quant_dtype).max, dtype=torch.float32, device=amax.device)
+    eps_tensor = torch.tensor(eps, dtype=torch.float32, device=amax.device)
+    amax = torch.where(amax < eps_tensor, eps_tensor, amax)
+
+    invalid_amax = (amax <= 0.0) | torch.isinf(amax) | torch.isnan(amax)
+    min_normal_fp32 = torch.tensor(
+        torch.finfo(torch.float32).tiny, dtype=torch.float32, device=amax.device
+    )
+    scale_inv = torch.maximum(torch.div(amax, fp8_max), min_normal_fp32)
+
+    if pow_2_scales:
+        scale_inv_bits = scale_inv.view(torch.int32)
+        max_pow2_bits = 0x7F000000  # 2^127
+        scale_inv_bits = (torch.clamp(scale_inv_bits, max=max_pow2_bits) + 0x7FFFFF) & 0x7F800000
+        scale_inv = scale_inv_bits.view(torch.float32)
+
+    ones = torch.ones_like(scale_inv)
+    scale_inv = torch.where(invalid_amax, ones, scale_inv)
+    scale = torch.div(ones, scale_inv)
+    return scale, scale_inv, amax

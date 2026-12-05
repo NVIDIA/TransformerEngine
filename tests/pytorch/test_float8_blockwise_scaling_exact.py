@@ -502,3 +502,71 @@ class TestFP8BlockScalingRecipeLayerNormLinear(TestFP8RecipeLayerNormLinearBase)
             recipe1_golden_tensors=None,
             recipe2_golden_tensors=fp8_zero_tolerance_tensor_dumps_recipe2,
         )
+
+
+@pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
+@pytest.mark.parametrize("block_scaling_dim", [1, 2])
+@pytest.mark.parametrize("shape", [(128, 128), (160, 160)])
+@pytest.mark.parametrize("pow_2_scales", [False, True])
+def test_float8_blockwise_decode_scale_first(
+    block_scaling_dim: int,
+    shape: Tuple[int, int],
+    pow_2_scales: bool,
+) -> None:
+    if recipe_emulated and not pow_2_scales:
+        pytest.skip(
+            "On Blackwell and newer, the FP8 block scaling recipe is emulated "
+            "with MXFP8, which requires using power of two scaling factors."
+        )
+
+    device = "cuda"
+    quantizer = Float8BlockQuantizer(
+        fp8_dtype=te.DType.kFloat8E4M3,
+        rowwise=True,
+        columnwise=True,
+        amax_epsilon=0.0,
+        force_pow_2_scales=pow_2_scales,
+        block_scaling_dim=block_scaling_dim,
+    )
+
+    if not pow_2_scales:
+        # 0.51171875 and 3.03125 are exact in BF16/FP32 and distinguish decode-first
+        # (amax / 448 = 0x3a95b6db / 0x3bddb6db) from encode-first
+        # (1 / (448 / amax) = 0x3a95b6dc / 0x3bddb6dc) in IEEE-754 FP32.
+        for amax_val in (0.51171875, 3.03125):
+            x = torch.zeros(shape, dtype=torch.bfloat16, device=device)
+            x[0, 0] = amax_val
+            q = quantizer(x)
+
+            expected_scale_inv = torch.div(
+                torch.tensor(amax_val, dtype=torch.float32, device=device),
+                torch.tensor(448.0, dtype=torch.float32, device=device),
+            )
+            encode_first_scale_inv = torch.reciprocal(
+                torch.div(
+                    torch.tensor(448.0, dtype=torch.float32, device=device),
+                    torch.tensor(amax_val, dtype=torch.float32, device=device),
+                )
+            )
+            assert expected_scale_inv.item() != encode_first_scale_inv.item()
+            assert q._rowwise_scale_inv.flatten()[0].item() == expected_scale_inv.item()
+            assert q._columnwise_scale_inv.flatten()[0].item() == expected_scale_inv.item()
+    else:
+        # Tiny positive amax (1e-37 in BF16/FP32, and 0x04600001 in FP32) previously
+        # produced subnormal scale_inv = 2^-127 under encode-first; decode-first floors
+        # positive scale_inv at FLT_MIN = 2^-126 so both scale_inv and scale stay normal.
+        min_normal = torch.finfo(torch.float32).tiny
+        for x_dtype, tiny_bits in [
+            (torch.bfloat16, None),
+            (torch.float32, 0x04600001),
+        ]:
+            x = torch.zeros(shape, dtype=x_dtype, device=device)
+            if tiny_bits is None:
+                x[0, 0] = torch.tensor(1e-37, dtype=torch.float32, device=device).to(x_dtype)
+            else:
+                x[0, 0] = torch.tensor([tiny_bits], dtype=torch.int32, device=device).view(
+                    torch.float32
+                )[0]
+            q = quantizer(x)
+            assert q._rowwise_scale_inv.flatten()[0].item() == min_normal
+            assert q._columnwise_scale_inv.flatten()[0].item() == min_normal

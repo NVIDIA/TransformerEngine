@@ -23,6 +23,7 @@ namespace multi_tensor_compute_scale {
 
 #define BLOCK_SIZE 256
 
+template <bool kDecodeScaleFirst>
 struct ComputeScaleAndScaleInvFunctor {
   __device__ __forceinline__ void operator()(int64_t chunk_size, volatile int *noop_gmem,
                                              TensorListMetadata<3> &tl,  // NOLINT(*)
@@ -31,6 +32,11 @@ struct ComputeScaleAndScaleInvFunctor {
     // I'd like this kernel to propagate infs/nans.
     // if(*noop_gmem == 1)
     //   return;
+    if constexpr (kDecodeScaleFirst) {
+      if (noop_gmem != nullptr && *noop_gmem) {
+        return;
+      }
+    }
 
     int tensor_loc = tl.block_to_tensor[blockIdx.x];
     int chunk_idx = tl.block_to_chunk[blockIdx.x];
@@ -48,10 +54,17 @@ struct ComputeScaleAndScaleInvFunctor {
     n -= chunk_idx * chunk_size;
 
     for (int i_start = threadIdx.x; i_start < n && i_start < chunk_size; i_start += blockDim.x) {
-      float scale_val = transformer_engine::compute_scale_from_amax(
-          amax[i_start], max_fp8, force_pow_2_scales, epsilon, std::numeric_limits<float>::max());
-      scale[i_start] = scale_val;
-      transformer_engine::reciprocal(scale_inv + i_start, scale_val);
+      if constexpr (kDecodeScaleFirst) {
+        float scale_inv_val = transformer_engine::compute_decoding_scaling_factor_blockwise(
+            amax[i_start], max_fp8, force_pow_2_scales, epsilon);
+        scale_inv[i_start] = scale_inv_val;
+        transformer_engine::reciprocal(scale + i_start, scale_inv_val);
+      } else {
+        float scale_val = transformer_engine::compute_scale_from_amax(
+            amax[i_start], max_fp8, force_pow_2_scales, epsilon, std::numeric_limits<float>::max());
+        scale[i_start] = scale_val;
+        transformer_engine::reciprocal(scale_inv + i_start, scale_val);
+      }
     }
   }
 };
@@ -83,7 +96,23 @@ void multi_tensor_compute_scale_and_scale_inv_cuda(int chunk_size, Tensor noop_f
                                                    float max_fp8, bool force_pow_2_scales,
                                                    float epsilon, cudaStream_t stream) {
   multi_tensor_apply<3>(BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
-                        ComputeScaleAndScaleInvFunctor(), stream, max_fp8, force_pow_2_scales,
+                        ComputeScaleAndScaleInvFunctor<false>(), stream, max_fp8,
+                        force_pow_2_scales, epsilon);
+  NVTE_CHECK_CUDA(cudaGetLastError());
+}
+
+void multi_tensor_compute_scale_and_scale_inv_blockwise_cuda(
+    int chunk_size, Tensor noop_flag, std::vector<std::vector<Tensor *>> tensor_lists,
+    float max_fp8, bool force_pow_2_scales, float epsilon, cudaStream_t stream) {
+  if (noop_flag.data.dptr != nullptr) {
+    NVTE_CHECK(noop_flag.data.dtype == DType::kInt32,
+               "Expected noop_flag to have int32 dtype, but got ", to_string(noop_flag.data.dtype),
+               ".");
+    NVTE_CHECK(noop_flag.numel() == 1, "Expected noop_flag to have 1 element, but got ",
+               noop_flag.numel(), ".");
+  }
+  multi_tensor_apply<3>(BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
+                        ComputeScaleAndScaleInvFunctor<true>(), stream, max_fp8, force_pow_2_scales,
                         epsilon);
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
@@ -114,6 +143,19 @@ void nvte_multi_tensor_compute_scale_and_scale_inv_cuda(int chunk_size, NVTETens
   using namespace transformer_engine;
 
   multi_tensor_compute_scale::multi_tensor_compute_scale_and_scale_inv_cuda(
+      chunk_size, *convertNVTETensorCheck(noop_flag),
+      convert_tensor_array(tensor_lists, num_tensor_lists, num_tensors_per_list), max_fp8,
+      force_pow_2_scales, epsilon, stream);
+}
+
+void nvte_multi_tensor_compute_scale_and_scale_inv_blockwise_cuda(
+    int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists, const size_t num_tensor_lists,
+    const size_t num_tensors_per_list, float max_fp8, int force_pow_2_scales, float epsilon,
+    cudaStream_t stream) {
+  NVTE_API_CALL(nvte_multi_tensor_compute_scale_and_scale_inv_blockwise_cuda);
+  using namespace transformer_engine;
+
+  multi_tensor_compute_scale::multi_tensor_compute_scale_and_scale_inv_blockwise_cuda(
       chunk_size, *convertNVTETensorCheck(noop_flag),
       convert_tensor_array(tensor_lists, num_tensor_lists, num_tensors_per_list), max_fp8,
       force_pow_2_scales, epsilon, stream);

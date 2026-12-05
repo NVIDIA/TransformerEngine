@@ -382,7 +382,10 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 4) group_block_scaled_2d_tma
   for (int w = 1; w < kNumWarps; ++w) {
     block_amax = fmaxf(block_amax, warp_amaxes[w]);
   }
-  const CType scale = compute_scale_from_types<IType, OType>(block_amax, epsilon, pow_2_scales);
+  CType scale;
+  CType scale_inv;
+  compute_blockwise_scale_and_scale_inv<OType>(block_amax, epsilon, pow_2_scales, &scale,
+                                               &scale_inv);
 
   // The 2D colwise per-expert scale offset requires a CTA-cooperative prefix
   // sum in the VARYING_FIRST_DIM case, so compute it across all threads before
@@ -396,7 +399,6 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 4) group_block_scaled_2d_tma
   }
 
   if (leading_thread) {
-    const CType scale_inv = 1.f / scale;
     if constexpr (kReturnRowwise) {
       // 2D rowwise: kernel-global stride matches per-expert layout naturally.
       // Expert t's rows occupy [tensor_block_y_base, +blocks_y_t) of the buffer,
@@ -533,8 +535,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     CType amax = compute_row_amax<IType, CType, kVec>(in_vec[it]);
     amax = subwarp_reduce_max_broadcast<kThreadsPerRow>(amax);
 
-    const CType scale = compute_scale_from_types<IType, OType>(amax, epsilon, pow_2_scales);
-    const CType scale_inv = 1.f / scale;
+    CType scale;
+    CType scale_inv;
+    compute_blockwise_scale_and_scale_inv<OType>(amax, epsilon, pow_2_scales, &scale, &scale_inv);
     if (thr_col == 0 && r_global < R_total) {
       // Per-expert layout: (blocks_X, roundup(M_t, 4)). Compute expert base
       // offset + local stride matching cuBLAS grouped GEMM's per-expert view.
@@ -661,8 +664,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
       CType amax = compute_row_amax<IType, CType, kVec>(in_vec);
       amax = subwarp_reduce_max_broadcast<kThreadsPerRowRW>(amax);
 
-      const CType scale = compute_scale_from_types<IType, OType>(amax, epsilon, pow_2_scales);
-      const CType scale_inv = 1.f / scale;
+      CType scale;
+      CType scale_inv;
+      compute_blockwise_scale_and_scale_inv<OType>(amax, epsilon, pow_2_scales, &scale, &scale_inv);
 
       const size_t r_global = global_row_base + row_local;
       const bool row_in_bounds = (r_global < R_total);
@@ -737,8 +741,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
       }
       amax = subwarp_reduce_max_broadcast<kThreadsPerColCW>(amax);
 
-      const CType scale = compute_scale_from_types<IType, OType>(amax, epsilon, pow_2_scales);
-      const CType scale_inv = 1.f / scale;
+      CType scale;
+      CType scale_inv;
+      compute_blockwise_scale_and_scale_inv<OType>(amax, epsilon, pow_2_scales, &scale, &scale_inv);
 
       const size_t c_global = global_col_base + col_local;
       const bool col_in_bounds = (c_global < K);
