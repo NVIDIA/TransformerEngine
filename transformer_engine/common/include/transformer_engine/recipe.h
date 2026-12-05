@@ -239,6 +239,28 @@ void nvte_fp8_block_scaling_compute_partial_amax(const NVTETensor inp, NVTETenso
 void nvte_partial_cast(const NVTETensor inp, NVTETensor out, size_t h, size_t w,
                        size_t start_offset, cudaStream_t stream);
 
+/*! \brief Cast multiple shards using each output tensor's scaling metadata.
+ *
+ *  Uses the layouts of nvte_partial_cast. Consecutive NVFP4 tensors with the same
+ *  input and scale dtypes share multi-tensor kernel launches. Other recipes use
+ *  their scalar dispatch paths. Empty shards are skipped.
+ *
+ *  \param[in]     inp           Input shards, one per tensor.
+ *  \param[in,out] out           Outputs with data, scales and scaling modes populated.
+ *  \param[in]     h             Full logical matrix heights.
+ *  \param[in]     w             Full logical matrix widths.
+ *  \param[in]     start_offset  Logical element offsets (even for NVFP4).
+ *  \param[in]     num_tensors   Number of tensors.
+ *  \param[in]     cast_dtype    kNVTENumTypes retains each input dtype. For NVFP4,
+ *                               FP32, BF16 or FP16 rounds values to that dtype before
+ *                               scaling, without materializing a converted tensor.
+ *                               Other recipes require the input dtype or kNVTENumTypes.
+ *  \param[in]     stream        CUDA stream.
+ */
+void nvte_multi_tensor_partial_cast(const NVTETensor* inp, NVTETensor* out, const size_t* h,
+                                    const size_t* w, const size_t* start_offset, size_t num_tensors,
+                                    NVTEDType cast_dtype, cudaStream_t stream);
+
 /*! \brief Compute partial amax for MXFP8 scaling.
  *
  *  This function computes the maximum absolute values along both row and column dimensions.
@@ -485,6 +507,65 @@ void nvte_nvfp4_compute_global_scale(const NVTETensor global_amax, NVTETensor gl
  */
 void nvte_nvfp4_compute_global_scale_v2(const NVTETensor global_amax, NVTETensor global_scale,
                                         NVTEDType scale_dtype, cudaStream_t stream);
+
+/*! \brief Compute the 16x16 tile amaxes of the partial shards of several 2D tensors.
+ *
+ *  Multi-tensor version of nvte_nvfp4_2d_compute_partial_amax for contiguous amax buffers.
+ *  The shards of one call share one dtype (FP32, BF16 or FP16). Each value is converted to
+ *  `cast_dtype` before the amax is taken, so an FP32 master shard with `cast_dtype` = BF16
+ *  gives the amaxes of the shard cast to BF16. Tiles that do not overlap a shard are not
+ *  written, so the amax buffers should be zero-initialized.
+ *
+ *  \param[in]     inp            Input shards, one per tensor (may be empty).
+ *  \param[out]    amax           Amax buffers [ceil(h / 16), ceil(w / 16)], float32.
+ *  \param[in]     h              Number of rows of each full 2D tensor.
+ *  \param[in]     w              Number of columns of each full 2D tensor.
+ *  \param[in]     start_offset   Element offset of each shard in its flattened tensor (even).
+ *  \param[in]     num_tensors    Number of tensors.
+ *  \param[in]     block_len      Tile dimension (must be 16).
+ *  \param[in]     cast_dtype     kNVTEFloat32, kNVTEBFloat16 or kNVTEFloat16.
+ *  \param[in]     stream         CUDA stream used for the operation.
+ */
+void nvte_nvfp4_2d_multi_tensor_partial_amax(const NVTETensor* inp, NVTETensor* amax,
+                                             const size_t* h, const size_t* w,
+                                             const size_t* start_offset, size_t num_tensors,
+                                             size_t block_len, NVTEDType cast_dtype,
+                                             cudaStream_t stream);
+
+/*! \brief Compute per-tensor global amaxes as the maximum of each tensor's tile amaxes.
+ *
+ *  After the tile amaxes have been max-reduced across the ranks that hold shards of a
+ *  tensor, this equals the reduced amax of the whole tensor.
+ *
+ *  \param[in]     block_amax     Tile amax buffers, float32, contiguous.
+ *  \param[out]    global_amax    Global amaxes [1], float32.
+ *  \param[in]     num_tensors    Number of tensors.
+ *  \param[in]     stream         CUDA stream used for the operation.
+ */
+void nvte_nvfp4_2d_multi_tensor_global_amax(const NVTETensor* block_amax, NVTETensor* global_amax,
+                                            size_t num_tensors, cudaStream_t stream);
+
+/*! \brief Multi-tensor version of nvte_nvfp4_fused_scale_v2.
+ *
+ *  Computes the same per-block decode scales, row-expanded target scales and target amaxes as
+ *  nvte_nvfp4_fused_scale_v2 for every tensor. The tile counts are the shape of `block_amax`,
+ *  and the padded rows and row stride are the shape of `target_scale`. All buffers are
+ *  contiguous.
+ *
+ *  \param[in]     block_amax       Tile amaxes [tile_rows, tile_cols], float32.
+ *  \param[in]     global_amax      Global amaxes [1], float32.
+ *  \param[out]    target_scale     Expanded scales [rows_padded, columns >= tile_cols], uint8.
+ *  \param[out]    target_amax      Copies of the global amaxes [1], float32.
+ *  \param[in]     num_tensors      Number of tensors.
+ *  \param[in]     block_len        Tile dimension (must be 16).
+ *  \param[in]     scale_dtype      NVFP4 scale storage type (E4M3 or UE5M3).
+ *  \param[in]     stream           CUDA stream used for the operation.
+ */
+void nvte_nvfp4_2d_multi_tensor_fused_scale(const NVTETensor* block_amax,
+                                            const NVTETensor* global_amax, NVTETensor* target_scale,
+                                            NVTETensor* target_amax, size_t num_tensors,
+                                            size_t block_len, NVTEDType scale_dtype,
+                                            cudaStream_t stream);
 
 #ifdef __cplusplus
 }  // extern "C"

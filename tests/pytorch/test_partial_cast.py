@@ -240,7 +240,7 @@ def test_nvfp4_partial_cast_encoded_scales(batched):
     global_scale = torch.tensor([2.0], device="cuda")
     output = torch.empty(n // 2, device="cuda", dtype=torch.uint8)
     if batched:
-        tex.nvfp4_multi_tensor_2d_partial_cast(
+        tex.nvfp4_2d_multi_tensor_partial_cast(
             [inp], [output], [scales], [global_scale], [h], [w], [start_offset], 16
         )
     else:

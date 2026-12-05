@@ -21,6 +21,11 @@ void partial_cast(const Tensor &inp, Tensor &out, size_t h, size_t w, size_t sta
 namespace nvfp4_recipe {
 void partial_cast(const Tensor &inp, Tensor &out, size_t h, size_t w, size_t start_offset,
                   cudaStream_t stream);
+namespace multi_tensor {
+void partial_cast(const Tensor *const *inp, Tensor *const *out, const size_t *h, const size_t *w,
+                  const size_t *start_offset, size_t num_tensors, DType cast_dtype,
+                  cudaStream_t stream);
+}  // namespace multi_tensor
 }  // namespace nvfp4_recipe
 }  // namespace transformer_engine
 
