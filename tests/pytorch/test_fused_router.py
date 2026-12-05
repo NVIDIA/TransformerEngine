@@ -2662,9 +2662,7 @@ def test_topk_non_contiguous_inputs(execution, dtype, score_function, layout):
     probs_nc.backward(grad_out)
     probs_c.backward(grad_out)
     if layout == "slice":
-        torch.testing.assert_close(
-            base_logits.grad[:, :num_experts], logits_c.grad, atol=0, rtol=0
-        )
+        torch.testing.assert_close(base_logits.grad[:, :num_experts], logits_c.grad, atol=0, rtol=0)
         torch.testing.assert_close(
             base_logits.grad[:, num_experts:],
             torch.zeros_like(base_logits.grad[:, num_experts:]),
@@ -2672,9 +2670,7 @@ def test_topk_non_contiguous_inputs(execution, dtype, score_function, layout):
             rtol=0,
         )
     else:
-        torch.testing.assert_close(
-            base_logits.grad.transpose(0, 1), logits_c.grad, atol=0, rtol=0
-        )
+        torch.testing.assert_close(base_logits.grad.transpose(0, 1), logits_c.grad, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("execution", ["eager", "compile"])
