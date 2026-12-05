@@ -2597,15 +2597,28 @@ def test_fused_topk_with_aux_loss_scores_radix_threshold(threshold, expected):
     assert out.stdout.strip().splitlines()[-1] == expected
 
 
+@pytest.mark.parametrize("execution", ["eager", "compile"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("score_function", ["softmax", "sigmoid"])
-def test_topk_non_contiguous_inputs(dtype, score_function):
+@pytest.mark.parametrize("layout", ["slice", "transpose_dense"])
+def test_topk_non_contiguous_inputs(execution, dtype, score_function, layout):
     """Non-contiguous logits and expert_bias views must match contiguous inputs."""
     num_tokens, num_experts, topk = 16, 8, 2
-    full_logits = torch.randn(
-        num_tokens, 2 * num_experts, device="cuda", dtype=dtype, requires_grad=True
-    )
-    logits_nc = full_logits[:, :num_experts]
+    if layout == "slice":
+        base_logits = torch.randn(
+            num_tokens, 2 * num_experts, device="cuda", dtype=dtype, requires_grad=True
+        )
+        logits_nc = base_logits[:, :num_experts]
+        topk_indices_nc = None
+        topk_indices_c = None
+    else:
+        base_logits = torch.randn(
+            num_experts, num_tokens, device="cuda", dtype=dtype, requires_grad=True
+        )
+        logits_nc = base_logits.transpose(0, 1)
+        topk_indices_nc = torch.empty((num_tokens, topk), device="cuda", dtype=torch.int16)
+        topk_indices_c = torch.empty((num_tokens, topk), device="cuda", dtype=torch.int16)
+
     assert not logits_nc.is_contiguous()
     logits_c = logits_nc.detach().clone().contiguous().requires_grad_(True)
 
@@ -2617,7 +2630,8 @@ def test_topk_non_contiguous_inputs(dtype, score_function):
         assert not expert_bias_nc.is_contiguous()
         expert_bias_c = expert_bias_nc.contiguous()
 
-    probs_nc, map_nc = fused_topk_with_score_function(
+    router = _router_function(fused_topk_with_score_function, execution)
+    probs_nc, map_nc = router(
         logits_nc,
         topk=topk,
         use_pre_softmax=False,
@@ -2626,6 +2640,7 @@ def test_topk_non_contiguous_inputs(dtype, score_function):
         scaling_factor=None,
         score_function=score_function,
         expert_bias=expert_bias_nc,
+        topk_indices=topk_indices_nc,
     )
     probs_c, map_c = fused_topk_with_score_function(
         logits_c,
@@ -2636,21 +2651,106 @@ def test_topk_non_contiguous_inputs(dtype, score_function):
         scaling_factor=None,
         score_function=score_function,
         expert_bias=expert_bias_c,
+        topk_indices=topk_indices_c,
     )
 
+    assert probs_nc.is_contiguous()
     torch.testing.assert_close(probs_nc, probs_c, atol=0, rtol=0)
     torch.testing.assert_close(map_nc, map_c, atol=0, rtol=0)
 
     grad_out = torch.randn_like(probs_c)
     probs_nc.backward(grad_out)
     probs_c.backward(grad_out)
-    torch.testing.assert_close(full_logits.grad[:, :num_experts], logits_c.grad, atol=0, rtol=0)
-    torch.testing.assert_close(
-        full_logits.grad[:, num_experts:],
-        torch.zeros_like(full_logits.grad[:, num_experts:]),
-        atol=0,
-        rtol=0,
+    if layout == "slice":
+        torch.testing.assert_close(
+            base_logits.grad[:, :num_experts], logits_c.grad, atol=0, rtol=0
+        )
+        torch.testing.assert_close(
+            base_logits.grad[:, num_experts:],
+            torch.zeros_like(base_logits.grad[:, num_experts:]),
+            atol=0,
+            rtol=0,
+        )
+    else:
+        torch.testing.assert_close(
+            base_logits.grad.transpose(0, 1), logits_c.grad, atol=0, rtol=0
+        )
+
+
+@pytest.mark.parametrize("execution", ["eager", "compile"])
+@pytest.mark.parametrize("use_dense_indices", [False, True])
+def test_qb_topk_non_contiguous_inputs(execution, use_dense_indices):
+    """Non-contiguous logits, expert_bias, and qb_bin_bounds match contiguous QB inputs."""
+    num_tokens, num_experts, topk, num_bins = 16, 8, 2, 16
+    base_logits = torch.randn(
+        num_experts, num_tokens, device="cuda", dtype=torch.float32, requires_grad=True
     )
+    logits_nc = base_logits.transpose(0, 1)
+    assert not logits_nc.is_contiguous()
+    logits_c = logits_nc.detach().clone().contiguous().requires_grad_(True)
+
+    full_bias = torch.randn(2 * num_experts, device="cuda", dtype=torch.float32)
+    expert_bias_nc = full_bias[::2]
+    assert not expert_bias_nc.is_contiguous()
+    expert_bias_c = expert_bias_nc.contiguous()
+
+    full_bounds = torch.tensor([-1.0, 99.0, 1.0, -99.0], device="cuda", dtype=torch.float32)
+    bin_bounds_nc = full_bounds[::2]
+    assert not bin_bounds_nc.is_contiguous()
+    bin_bounds_c = bin_bounds_nc.contiguous()
+
+    histogram_nc = torch.zeros(num_experts, num_bins, dtype=torch.int32, device="cuda")
+    histogram_c = torch.zeros(num_experts, num_bins, dtype=torch.int32, device="cuda")
+    topk_indices_nc = (
+        torch.empty((num_tokens, topk), device="cuda", dtype=torch.int16)
+        if use_dense_indices
+        else None
+    )
+    topk_indices_c = (
+        torch.empty((num_tokens, topk), device="cuda", dtype=torch.int16)
+        if use_dense_indices
+        else None
+    )
+
+    router = _router_function(fused_topk_with_score_function, execution)
+    probs_nc, map_nc = router(
+        logits_nc,
+        topk=topk,
+        use_pre_softmax=False,
+        num_groups=None,
+        group_topk=None,
+        scaling_factor=None,
+        score_function="sigmoid",
+        expert_bias=expert_bias_nc,
+        topk_indices=topk_indices_nc,
+        qb_histogram=histogram_nc,
+        qb_bin_bounds=bin_bounds_nc,
+        qb_histogram_mode="two_kernel",
+    )
+    probs_c, map_c = fused_topk_with_score_function(
+        logits_c,
+        topk=topk,
+        use_pre_softmax=False,
+        num_groups=None,
+        group_topk=None,
+        scaling_factor=None,
+        score_function="sigmoid",
+        expert_bias=expert_bias_c,
+        topk_indices=topk_indices_c,
+        qb_histogram=histogram_c,
+        qb_bin_bounds=bin_bounds_c,
+        qb_histogram_mode="two_kernel",
+    )
+
+    assert probs_nc.is_contiguous()
+    torch.testing.assert_close(probs_nc, probs_c, atol=0, rtol=0)
+    torch.testing.assert_close(map_nc, map_c, atol=0, rtol=0)
+    torch.testing.assert_close(histogram_nc, histogram_c, atol=0, rtol=0)
+
+    grad_out = torch.randn_like(probs_c)
+    probs_nc.backward(grad_out)
+    probs_c.backward(grad_out)
+    torch.testing.assert_close(base_logits.grad.transpose(0, 1), logits_c.grad, atol=0, rtol=0)
 
 
 def profile_topk_softmax(

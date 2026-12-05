@@ -1216,7 +1216,7 @@ def _topk_indices_forward_fake(
 ):
     del topk, use_pre_softmax, num_groups, group_topk, scaling_factor
     del score_function, expert_bias, routing_map_format, topk_indices
-    return torch.empty_like(logits), torch.empty_like(logits, dtype=torch.float32)
+    return logits.new_empty(logits.shape), logits.new_empty(logits.shape, dtype=torch.float32)
 
 
 @torch.library.custom_op("te_moe::router_topk_bwd", mutates_args=())
@@ -1362,7 +1362,7 @@ def _qb_indices_forward_fake(
 ):
     del topk, scaling_factor, expert_bias, routing_map_format, topk_indices
     del histogram, bin_bounds, histogram_mode
-    return torch.empty_like(logits), torch.empty_like(logits, dtype=torch.float32)
+    return logits.new_empty(logits.shape), logits.new_empty(logits.shape, dtype=torch.float32)
 
 
 @torch.library.custom_op("te_moe::router_score_fwd", mutates_args=())
