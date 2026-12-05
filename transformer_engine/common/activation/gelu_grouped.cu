@@ -7,10 +7,11 @@
 #include "../util/math.h"
 #include "./activation_template.h"
 
-void nvte_group_gelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, cudaStream_t stream) {
+void nvte_group_gelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
+                     cudaStream_t stream) {
   NVTE_API_CALL(nvte_group_gelu);
   using namespace transformer_engine;
-  constexpr bool IS_ACT = true;
-  dispatch::group_quantize_fwd_helper<IS_ACT, Empty, gelu<fp32, fp32>>(input, output, nullptr,
-                                                                       stream);
+  convertNVTETensorCheck(workspace);
+  dispatch::group_quantize_fwd_helper<true, Empty, gelu<fp32, fp32>>(input, output, nullptr, stream,
+                                                                     workspace);
 }

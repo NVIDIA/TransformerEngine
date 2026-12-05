@@ -214,7 +214,7 @@ void perform_test(ShapeRep shape_rep, BlockDim block_dim, ScalingDir dir,
   QuantizationConfigWrapper quant_config;
   quant_config.set_force_pow_2_scales(force_pow_2_scales);
   quant_config.set_amax_epsilon(epsilon);
-  nvte_group_quantize(in_gt, out_gt, quant_config, 0);
+  nvte_group_quantize(in_gt, out_gt, nullptr, quant_config, 0);
   cudaDeviceSynchronize();
   ASSERT_EQ(cudaGetLastError(), cudaSuccess);
 
@@ -456,7 +456,7 @@ TEST(GroupedFP8BlockwiseBlackwell, RejectsNonPow2Scales) {
 
   QuantizationConfigWrapper quant_config;
   quant_config.set_force_pow_2_scales(false);
-  EXPECT_THROW(nvte_group_quantize(in_gt, out_gt, quant_config, 0), std::runtime_error);
+  EXPECT_THROW(nvte_group_quantize(in_gt, out_gt, nullptr, quant_config, 0), std::runtime_error);
 
   nvte_destroy_grouped_tensor(in_gt);
   nvte_destroy_grouped_tensor(out_gt);
