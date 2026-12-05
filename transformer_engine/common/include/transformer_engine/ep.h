@@ -37,6 +37,40 @@ extern "C" {
  * zero-defaults the rest; struct_size 0 means the base layout. Append new
  * fields at the end only; never reorder, resize, or remove existing ones. */
 
+/*! \brief SM budgets of the NCCL EP kernels per pass direction, for every EP op of the group.
+ *  0 (default) inherits: a forward count from num_comm_sms, a backward count from the forward
+ *  count of the same kind. Each ep_gemm.h call runs its GEMM on the SMs its NCCL EP call leaves.
+ *  Embedded as the trailing member of NVTEEpGroupConfig; append new budgets at the end only. */
+typedef struct {
+  /*! Forward dispatch: nvte_ep_dispatch(_v2), nvte_ep_prepare_and_dispatch,
+   *  nvte_ep_dispatch_gemm_fwd. */
+  int dispatch_fwd_num_sms;
+  /*! Forward combine: nvte_ep_combine(_v2), nvte_ep_combine_gemm_fwd. */
+  int combine_fwd_num_sms;
+  /*! Backward dispatch, which carries the combine's gradient: nvte_ep_combine_bwd(_v2),
+   *  nvte_ep_combine_gemm_bwd. */
+  int dispatch_bwd_num_sms;
+  /*! Backward combine, which carries the dispatch's gradient: nvte_ep_dispatch_bwd(_v2),
+   *  nvte_ep_dispatch_gemm_bwd. */
+  int combine_bwd_num_sms;
+} NVTEEpSmConfig;
+
+/*! \brief Tuning for the signaled overlap ops (ep_gemm.h); the plain EP ops ignore it. 0 (default)
+ *  takes the backend default. Trailing member of NVTEEpGroupConfig; append new fields only. */
+typedef struct {
+  /*! Recv rows per dispatch flag. 0 takes the alignment; must equal the alignment for now. */
+  int dispatch_chunk_tokens;
+  /*! Hidden columns per combine flag. 0 takes one push tile (<= 1024); else a multiple of 256
+   *  within the hidden dimension. */
+  int combine_chunk_hidden;
+  /*! SMs that push the combine's last chunk; the combine splits only when set. 0 leaves
+   *  NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS to the environment. Same on every rank. */
+  int combine_push_last_chunk_sms;
+  /*! SMs that reduce the combine's last chunk. 0 leaves NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS
+   *  to the environment. */
+  int combine_reduce_last_chunk_sms;
+} NVTEEpOverlapConfig;
+
 /*! \brief Group-level EP configuration (fixed for the EP group lifetime). */
 typedef struct {
   /*! Struct size in bytes, or 0 for the base layout. Set to
@@ -53,7 +87,8 @@ typedef struct {
   int max_recv_tokens_per_rank;
   /*! Token hidden dimension. */
   int hidden_dim;
-  /*! Max SMs for NCCL EP dispatch/combine kernels. 0 = default (32, clamped to device SM count). */
+  /*! SMs for NCCL EP dispatch/combine kernels where no per-direction count below is set.
+   *  0 = default (32, clamped to device SM count). */
   int num_comm_sms;
   /*! Widest token dtype the group will dispatch; sizes staging buffers.
    *  Required (no default): must be set to a real token dtype. Per-dispatch
@@ -69,6 +104,10 @@ typedef struct {
   /*! Recv overflow policy. Nonzero drops tokens past max_recv_tokens_per_rank
    *  and continues; 0 (default) traps. Not supported in eager mode. */
   int drop_on_overflow;
+  /*! Per-kernel SM budgets. All-zero (default) inherits num_comm_sms. */
+  NVTEEpSmConfig sm_config;
+  /*! Signaled overlap-op tuning. All-zero (default) takes the backend defaults. */
+  NVTEEpOverlapConfig overlap_config;
 } NVTEEpGroupConfig;
 
 /*! \brief Per-layer configuration consumed by nvte_ep_handle_mem_size,
@@ -87,6 +126,11 @@ typedef struct {
   /*! topk_idx dtype used at prepare (kNVTEInt32 or kNVTEInt64). Read only by the
    *  per-step ops. */
   NVTEDType topk_idx_dtype;
+  /*! Read only by nvte_ep_combine_gemm_bwd. 0 (default) writes the routing-weight gradient in a
+   *  fixed summation order, at the cost of a scratch of one FP32 slot per row and output tile and a
+   *  reduce kernel. Nonzero lets the GEMM add into it atomically, in tile scheduling order. The
+   *  deterministic mode errors on a GEMM kernel that has no such mode; it never falls back. */
+  int allow_nondeterministic;
 } NVTEEpLayerConfig;
 
 /* Zero-init a config with struct_size set to the current layout:
@@ -146,12 +190,16 @@ size_t nvte_ep_handle_mem_size(const NVTEEpLayerConfig* layer_cfg);
  *  \param[out]    recv_tokens_per_expert     [num_local_experts] int32/int64 counts.
  *  \param[out]    total_recv_tokens_per_rank Optional [1] int32/int64 scalar: padded
  *                                            recv-slot total for this rank. May be null.
+ *  \param[out]    expert_offsets             Optional [num_local_experts] int32/int64 padded
+ *                                            start row of each expert. May be null.
  *  \param[in]     layer_cfg                  Per-call layer configuration (struct_size set).
  *  \param[in]     stream                     CUDA stream.
+ *
+ *  The int outputs share one dtype.
  */
 void nvte_ep_prepare(NVTETensor handle_mem, NVTETensor topk_idx, NVTETensor recv_tokens_per_expert,
-                     NVTETensor total_recv_tokens_per_rank, const NVTEEpLayerConfig* layer_cfg,
-                     cudaStream_t stream);
+                     NVTETensor total_recv_tokens_per_rank, NVTETensor expert_offsets,
+                     const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
 
 /*! \brief Dispatch tokens (and routing weights) to expert ranks.
  *
@@ -214,7 +262,7 @@ void nvte_ep_dispatch_v2(NVTETensor handle_mem, NVTETensor topk_idx, NVTETensor 
  *  \param[out]    recv_topk_weights      [recv_T] float32 per-slot weights.
  *  \param[in]     recv_topk_weights_win  Optional symmem window for recv_topk_weights.
  *  \param[out]    recv_tokens_per_expert [num_local_experts] int32/int64 counts.
- *  \param[out]    total_recv_tokens_per_rank Optional [1] int32/int64 scalar recv total. May be null.
+ *  \param[out]    total_recv_tokens_per_rank [1] int32/int64 scalar recv total, or null.
  *  \param[in]     layer_cfg              Per-call layer configuration (struct_size set).
  *  \param[in]     stream                 CUDA stream.
  */
