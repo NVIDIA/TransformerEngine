@@ -803,34 +803,10 @@ def get_attention_backend(
             if not allow_emulation:
                 logger.debug("Disabling UnfusedDotProductAttention for FP8 attention")
                 use_unfused_attention = False
-        if use_fused_attention and fp8_recipe.delayed():
-            if (
-                device_compute_capability >= (10, 0)
-                and deterministic
-                and cudnn_version < (9, 18, 0)
-            ):
-                logger.debug(
-                    "Disabling FusedAttention for FP8 delayed scaling on arch >= sm100 with"
-                    " determinism for cuDNN < 9.18.0"
-                )
-                use_fused_attention = False
         if use_fused_attention and fp8_recipe.float8_current_scaling():
             if device_compute_capability < (10, 0):
                 logger.debug("Disabling FusedAttention for FP8 current scaling on arch < sm100")
                 use_fused_attention = False
-            else:
-                if cudnn_version < (9, 14, 0):
-                    logger.debug(
-                        "Disabling FusedAttention for FP8 current scaling with cuDNN < 9.14.0"
-                    )
-                    use_fused_attention = False
-                else:
-                    if deterministic and cudnn_version < (9, 18, 0):
-                        logger.debug(
-                            "Disabling FusedAttention for FP8 current scaling with determinism"
-                            " for cuDNN < 9.18.0"
-                        )
-                        use_fused_attention = False
         if use_fused_attention and fp8_recipe.mxfp8():
             reason = mxfp8_support_error(
                 10 * device_compute_capability[0] + device_compute_capability[1],
@@ -1239,22 +1215,14 @@ def get_attention_backend(
             if use_unfused_attention:
                 logger.debug("Disabling UnfusedDotProductAttention for pad_between_seqs = True")
             use_unfused_attention = False
-        if is_sm12x:
-            if cudnn_version < (9, 18, 1):
-                if use_fused_attention:
-                    logger.debug(
-                        "Disabling FusedAttention when Q or KV uses THD because it is"
-                        " not supported for compute capability = sm12x and cuDNN version < 9.18.1"
-                    )
-                use_fused_attention = False
-            elif qkv_layout in {"t3hd", "th3d"}:
-                if use_fused_attention:
-                    logger.debug(
-                        "Disabling FusedAttention as qkv_layout = %s is not supported for"
-                        " compute capability = sm12x",
-                        qkv_layout,
-                    )
-                use_fused_attention = False
+        if is_sm12x and qkv_layout in {"t3hd", "th3d"}:
+            if use_fused_attention:
+                logger.debug(
+                    "Disabling FusedAttention as qkv_layout = %s is not supported for"
+                    " compute capability = sm12x",
+                    qkv_layout,
+                )
+            use_fused_attention = False
 
     # Filter: Dropout
     if attention_dropout != 0.0:
@@ -1293,13 +1261,6 @@ def get_attention_backend(
                     softmax_type,
                 )
                 use_unfused_attention = False
-        if qkv_format == "thd" and cudnn_version < (9, 18, 0):
-            logger.debug(
-                "Disabling FusedAttention for softmax_type = %s, qkv_format = thd and cuDNN"
-                " version < 9.18",
-                softmax_type,
-            )
-            use_fused_attention = False
         if context_parallel and cp_comm_type != "a2a":
             logger.debug(
                 "Disabling FusedAttention for context parallelism with softmax_type = %s and"
