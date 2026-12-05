@@ -470,6 +470,81 @@ def test_fused_attn_query_matches_runtime_graph(layout, backward, dropout):
     assert query.description() == runtime.description()
 
 
+@pytest.mark.parametrize("backward", (False, True))
+def test_fused_attn_query_constant_scale(backward):
+    """Above head_dim 256 attn_scale is a graph constant, so it keys the queried graph."""
+    from transformer_engine.pytorch.cpp_extensions import fused_attn as implementation
+
+    batch, seqlen, heads = 2, 128, 4
+
+    def graphs(dim, attn_scale):
+        q, k, v = (
+            torch.empty(batch, seqlen, heads, dim, device="cuda", dtype=torch.bfloat16)
+            for _ in range(3)
+        )
+        cu = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * seqlen
+        params = dict(
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=cu,
+            cu_seqlens_kv=cu,
+            cu_seqlens_q_padded=cu,
+            cu_seqlens_kv_padded=cu,
+            qkv_layout="bshd_bshd_bshd",
+            max_seqlen_q=seqlen,
+            max_seqlen_kv=seqlen,
+            attn_mask_type="no_mask",
+            attn_bias_type="no_bias",
+            softmax_type="vanilla",
+            dropout=0.0,
+            attn_scale=attn_scale,
+            window_size=(-1, -1),
+            bottom_right_diagonal=True,
+        )
+        config = FusedAttentionParams(
+            qkv_layout=QKVLayout["bshd_bshd_bshd"],
+            o_format=QKVFormat["bshd"],
+            do_format=QKVFormat["bshd"],
+            batch_size=batch,
+            num_attn_heads=heads,
+            num_gqa_groups=heads,
+            head_dim_qk=dim,
+            head_dim_v=dim,
+            max_seqlen_q=seqlen,
+            max_seqlen_kv=seqlen,
+            attn_scale=attn_scale,
+        )
+        runtime = implementation._AttentionGraph(params, backward)
+        implementation._prepare_inputs(runtime)
+        out = torch.empty_like(q)
+        runtime.tensor("o", out, "bshd", heads, seqlen, cu, output=not backward)
+        stats = torch.empty(batch, heads, seqlen, 1, device="cuda")
+        runtime.stats("stats", stats, output=not backward)
+        if backward:
+            runtime.tensor("do", torch.empty_like(out), "bshd", heads, seqlen, cu)
+            for name in ("dq", "dk", "dv"):
+                runtime.tensor(name, torch.empty_like(q), "bshd", heads, seqlen, cu, output=True)
+        query = implementation._query_graph(config, backward)
+        return query.description(), runtime.description(), params
+
+    for dim in (256, 512):
+        query, runtime, params = graphs(dim, 0.125)
+        other_scale = graphs(dim, 0.25)[1]
+        assert query == runtime
+        if dim > 256:
+            assert query.options.attn_scale == 0.125
+            assert "attn_scale" not in dict(query.tensors)
+            # A plan built for one scale must not be served to another.
+            assert other_scale != runtime
+        else:
+            assert query.options.attn_scale == "attn_scale"
+            assert other_scale == runtime
+    assert not implementation._AttentionGraph(params, backward, fp8=True).constant_scale()
+    thd = {**params, "qkv_layout": "thd_thd_thd"}
+    assert not implementation._AttentionGraph(thd, backward).constant_scale()
+
+
 @pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
 @pytest.mark.parametrize("qkv_format", ("bshd", "sbhd"))
 @pytest.mark.parametrize("bias_layout", ("contiguous", "gapped", "permuted"))
@@ -1863,6 +1938,31 @@ model_configs_d256 = {
 )
 def test_dpa_d256(dtype, model_configs, model, qkv_layout):
     """Test DotProductAttention with head_dim=256 backward on Blackwell"""
+    test_dot_product_attention(dtype, model_configs, model, False, qkv_layout, False, False)
+
+
+# Head dims in (256, 512] train on SM100/SM103 through cuDNN frontend's FROST engines, in BSHD
+# and SBHD layouts, including packed ones.
+model_configs_d512 = {
+    # test: ModelConfig(b, sq, hq, dqk)
+    "d512_no_mask": ModelConfig(2, 512, 16, 512),
+    "d512_causal_gqa": ModelConfig(2, 1024, 16, 512, num_gqa_groups=4, attn_mask_type="causal"),
+    "d512_causal_bottom_right": ModelConfig(
+        2, 512, 16, 512, max_seqlen_kv=1024, attn_mask_type="causal_bottom_right"
+    ),
+}
+
+
+@pytest.mark.skipif(
+    device_compute_capability not in ((10, 0), (10, 3)),
+    reason="cuDNN FusedAttention head_dim=512 is Blackwell server (SM100/SM103) only.",
+)
+@pytest.mark.parametrize("dtype", param_types)
+@pytest.mark.parametrize("model_configs", [model_configs_d512])
+@pytest.mark.parametrize("model", model_configs_d512.keys())
+@pytest.mark.parametrize("qkv_layout", ["sbhd_sbhd_sbhd", "bshd_bs2hd"])
+def test_dpa_d512(dtype, model_configs, model, qkv_layout):
+    """Test DotProductAttention with head_dim=512 on Blackwell"""
     test_dot_product_attention(dtype, model_configs, model, False, qkv_layout, False, False)
 
 

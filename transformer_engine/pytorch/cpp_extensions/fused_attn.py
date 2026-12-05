@@ -194,6 +194,7 @@ class _AttentionGraph:
         data = _raw(tensor, columnwise)
         dim = (self.graph_b, heads, seqlen, tensor.shape[-1])
         offset_name = name + "_offset" if fmt == "thd" else ""
+        view = data
         if offset_name:
             self.add(
                 offset_name,
@@ -201,10 +202,15 @@ class _AttentionGraph:
                 (self.graph_b + 1, 1, 1, 1),
                 (1, 1, 1, 1),
             )
-        elif name in ("k", "v") and self.params.get("page_table_k") is not None:
-            order = {"bshd": (0, 2, 1, 3), "sbhd": (1, 2, 0, 3), "bhsd": (0, 1, 2, 3)}[fmt]
-            dim = tuple(data.shape[index] for index in order)
-        self.tensors[name] = data
+        else:
+            # Bind the (b, h, s, d) view the graph declares. cuDNN frontend's Python engines take
+            # a strided input's shape, such as k sliced from a packed buffer, from the tensor.
+            view = data.permute(
+                {"bshd": (0, 2, 1, 3), "sbhd": (1, 2, 0, 3), "bhsd": (0, 1, 2, 3)}[fmt]
+            )
+            if name in ("k", "v") and self.params.get("page_table_k") is not None:
+                dim = tuple(view.shape)
+        self.tensors[name] = view
         self.specs[name] = attention_tensor_spec(
             dim,
             fmt,
@@ -253,6 +259,16 @@ class _AttentionGraph:
         self.specs[name] = mxfp8_scale_spec(self.specs[tensor_name].dim, fmt, columnwise)
         return name
 
+    def constant_scale(self):
+        """Whether attn_scale is built into the graph rather than bound on every call.
+
+        Above head_dim 256 cuDNN frontend's FROST engines serve the backward and, ranked against
+        the backend, the forward. They take the scale only as a graph constant. THD keeps the
+        bound scale: FROST's backward needs storage for the bucketed token capacity declared here.
+        """
+        ragged = "thd" in (self.q_format, self.kv_format)
+        return not self.fp8 and not ragged and max(self.dq, self.dv) > 256
+
     def options(self):
         """Return graph attributes that affect support and plan caching."""
         p = self.params
@@ -269,6 +285,7 @@ class _AttentionGraph:
             backward=self.backward,
             fp8=self.fp8,
             mxfp8=self.mxfp8,
+            attn_scale=float(p["attn_scale"]) if self.constant_scale() else "attn_scale",
             bottom_right=bottom_right,
             left_bound=left + 1 if left != -1 else None,
             right_bound=0 if causal else (right if right != -1 else None),
@@ -339,8 +356,9 @@ def _prepare_inputs(attn):
         if attn.fp8:
             scale_fmt = p.get("qkv_scale_inv_format") or fmt
             attn.scale("descale_" + name, _descale(p[name], col), name, scale_fmt, col)
-    attn_scale = torch.tensor([p["attn_scale"]], dtype=torch.float32, device="cpu")
-    attn.scalar("attn_scale", attn_scale, by_value=True)
+    if not attn.constant_scale():
+        attn_scale = torch.tensor([p["attn_scale"]], dtype=torch.float32, device="cpu")
+        attn.scalar("attn_scale", attn_scale, by_value=True)
     if "padding" in p["attn_mask_type"]:
         lengths = (p["cu_seqlens_q"], p["cu_seqlens_kv"])
         if not attn.use_cu_seqlens:
@@ -495,6 +513,7 @@ def _query_graph(config, backward):
         "return_max_logit": config.return_max_logit if not backward else False,
         "max_seqlen_kv": config.max_seqlen_kv,
         "page_table_k": True if layout.startswith("paged_kv_") else None,
+        "attn_scale": config.attn_scale,
     }
     params.update(qkv_layout=layout, max_seqlen_q=config.max_seqlen_q)
     attn = _AttentionGraph(
@@ -567,7 +586,8 @@ def _query_graph(config, backward):
         if attn.fp8:
             scale_fmt = name(QKVFormat, config.qkv_scale_inv_format) or fmt
             scale("descale_" + n, n, scale_fmt, attn.mxfp8 and n == "v" and not backward)
-    spec("attn_scale", by_value=True)
+    if not attn.constant_scale():
+        spec("attn_scale", by_value=True)
     if "padding" in attn.params["attn_mask_type"]:
         for n in ("seq_q", "seq_kv"):
             spec(n, (attn.graph_b + int(attn.use_cu_seqlens), 1, 1, 1), dtype="INT32")
