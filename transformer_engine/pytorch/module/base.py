@@ -63,6 +63,8 @@ from ..tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
 from ..tensor.storage.mxfp4_tensor_storage import MXFP4TensorStorage
 from ..tensor.storage.nvfp4_tensor_storage import NVFP4TensorStorage
 from ..tensor.storage.hybrid_tensor_storage import HybridQuantizedTensorStorage
+from ..tensor.storage.grouped_tensor_storage import GroupedTensorStorage
+from ..tensor.grouped_tensor import GroupedTensor
 from ..utils import (
     is_non_tn_fp8_gemm_supported,
     torch_get_autocast_gpu_dtype,
@@ -972,6 +974,240 @@ def _is_weight_workspace_valid(
     return True
 
 
+# Cached GEMM-swizzled scales of primary quantized weights
+#
+# Primary MXFP8/NVFP4 weights keep their block scales in the compact layout, which all-gather,
+# dequantization and checkpointing expect, so every GEMM would swizzle them again. With
+# ``is_first_microbatch`` set, the modules keep a view of each such weight that shares its data
+# and owns its scales in the GEMM-swizzled layout. The view is refreshed when the weights may
+# have changed (the first micro-batch); under CUDA graphs the refresh is recorded on every capture
+# and skipped on the device when ``skip_update_flag`` holds 1. Refreshes write into the view's
+# existing buffers, so captured graphs stay valid.
+#
+# There are two paths: a list of weights (a dense layer is a list of one; GroupedLinear experts
+# with discrete weights are a list of several), and a single grouped tensor.
+#
+# A view is saved for backward in place of the weight, so it is only built when the weight holds
+# both data orientations, and not for weights whose data buffers are reassigned between forward
+# and backward (Megatron-FSDP marks those with ``__fsdp_param__``).
+
+_warned_swizzled_scales_view_missed_in_capture = False
+
+
+def _swizzled_scales_view_missed_in_capture() -> bool:
+    """Whether a missing view must not be built now. Warns once when it is during graph capture.
+
+    An allocation made during capture belongs to the graph's memory pool, so a view is never
+    built there; the captured GEMMs then swizzle the weight's compact scales on every replay.
+    """
+    global _warned_swizzled_scales_view_missed_in_capture
+    if not torch.cuda.is_current_stream_capturing():
+        return False
+    if not _warned_swizzled_scales_view_missed_in_capture:
+        warnings.warn(
+            "The GEMM-swizzled scales of a quantized weight were not cached before CUDA graph"
+            " capture, so the captured GEMMs swizzle them on every replay. Run a warmup"
+            " iteration with is_first_microbatch set before capturing."
+        )
+        _warned_swizzled_scales_view_missed_in_capture = True
+    return True
+
+
+def _can_cache_swizzled_scales_view(tensor: QuantizedTensorStorage, columnwise_data) -> bool:
+    """Whether a view of ``tensor`` can stand in for it in forward and backward.
+
+    Backward may need column-wise data. A weight without it gets it built in backward (NVFP4
+    derives it from compact row-wise scales), which must happen on the weight itself, so such a
+    weight is not cached until it holds both orientations. Grad mode cannot tell whether
+    backward will run: module forwards execute inside autograd functions, where it is disabled.
+    """
+    return columnwise_data is not None and not getattr(tensor, "__fsdp_param__", False)
+
+
+def _needs_gemm_swizzled_scales_view(tensor: QuantizedTensor) -> bool:
+    """Whether a primary quantized weight keeps compact block scales that each GEMM swizzles,
+    and a cached view of it can be used."""
+    return (
+        isinstance(tensor, (MXFP8TensorStorage, NVFP4TensorStorage))
+        and tensor._quantizer is not None
+        and not tensor._with_gemm_swizzled_scales
+        and _can_cache_swizzled_scales_view(tensor, tensor._columnwise_data)
+    )
+
+
+def _swizzled_scales_like(
+    scales: Optional[torch.Tensor],
+    quantizer: Quantizer,
+    shape: Tuple[int, ...],
+    columnwise: bool,
+    num_tensors: int = 1,
+) -> Optional[torch.Tensor]:
+    """Uninitialized buffer for the GEMM-swizzled layout of ``scales``.
+
+    ``scales`` belong to ``num_tensors`` weights of the same ``shape``: one dense weight, or the
+    experts of a grouped weight, stored one after another. The swizzled scales of each weight are
+    padded to the GEMM tile, which is the quantizer's scale shape.
+    """
+    if scales is None:
+        return None
+    scale_shape = quantizer.get_scale_shape(shape, columnwise)
+    if num_tensors > 1:
+        scale_shape = [num_tensors * math.prod(scale_shape)]
+    return torch.empty(scale_shape, dtype=scales.dtype, device=scales.device)
+
+
+def _make_gemm_swizzled_scales_view(tensor: QuantizedTensor) -> QuantizedTensor:
+    """View of ``tensor`` that shares its data and owns buffers for GEMM-swizzled scales."""
+    kwargs = tensor.get_metadata()
+    for key, columnwise in (("rowwise_scale_inv", False), ("columnwise_scale_inv", True)):
+        kwargs[key] = _swizzled_scales_like(
+            kwargs[key], tensor._quantizer, tensor.shape, columnwise
+        )
+    kwargs["with_gemm_swizzled_scales"] = True
+    return type(tensor)(
+        shape=tensor.shape,
+        dtype=tensor.dtype,
+        requires_grad=False,
+        device=tensor.device,
+        **kwargs,
+    )
+
+
+def _view_shares_buffers(view: Optional[QuantizedTensor], tensor: QuantizedTensor) -> bool:
+    """Whether a cached view was built from the weight's current data (and NVFP4 amax) buffers."""
+    if type(view) is not type(tensor):
+        return False
+    if view._rowwise_data is not tensor._rowwise_data:
+        return False
+    if view._columnwise_data is not tensor._columnwise_data:
+        return False
+    if isinstance(tensor, NVFP4TensorStorage):
+        return (
+            view._amax_rowwise is tensor._amax_rowwise
+            and view._amax_columnwise is tensor._amax_columnwise
+        )
+    return True
+
+
+def _get_gemm_swizzled_scales_views(
+    tensors: List[QuantizedTensor],
+    views: List[Optional[QuantizedTensor]],
+    update_views: bool,
+    skip_update_flag: Optional[torch.Tensor],
+) -> Tuple[List[QuantizedTensor], List[Optional[QuantizedTensor]]]:
+    """Return the cached GEMM-swizzled-scales views of a list of weights, refreshing them.
+
+    All weights are refreshed together, with one swizzle launch per scale orientation. A view
+    stays valid while the weight keeps the data buffers it was built from; buffers replaced by
+    reassignment are detected by identity, so the check costs no device or shape queries.
+
+    Returns the tensors to use in the GEMMs and, per weight, a newly built view for the caller
+    to cache (``None`` if the cached view was reused).
+    """
+    gemm_tensors, new_views = [], []
+    for tensor, view in zip(tensors, views):
+        if _view_shares_buffers(view, tensor):
+            gemm_tensors.append(view)
+            new_views.append(None)
+            continue
+        if _swizzled_scales_view_missed_in_capture():
+            return list(tensors), [None] * len(tensors)
+        view = _make_gemm_swizzled_scales_view(tensor)
+        gemm_tensors.append(view)
+        new_views.append(view)
+    if any(view is not None for view in new_views):
+        # Newly built views must be filled, whatever the flag says.
+        tex.multi_tensor_swizzle_scales_for_gemm_into_(tensors, gemm_tensors)
+    elif skip_update_flag is not None:
+        tex.multi_tensor_swizzle_scales_for_gemm_into_(tensors, gemm_tensors, skip_update_flag)
+    elif update_views:
+        tex.multi_tensor_swizzle_scales_for_gemm_into_(tensors, gemm_tensors)
+    return gemm_tensors, new_views
+
+
+def _needs_grouped_tensor_gemm_swizzled_scales_view(tensor: GroupedTensorStorage) -> bool:
+    """Whether a primary quantized grouped weight keeps compact block scales, and a cached view
+    of it can be used.
+
+    Only recipes that the grouped scale swizzle in the common layer supports (MXFP8) qualify;
+    the grouped GEMM swizzles exactly those on every call. A grouped weight's experts all have
+    the same shape.
+    """
+    return (
+        isinstance(tensor.quantizer, MXFP8Quantizer)
+        and tensor.all_same_shape()
+        and not tensor._with_gemm_swizzled_scales
+        and _can_cache_swizzled_scales_view(tensor, tensor.columnwise_data)
+    )
+
+
+def _make_grouped_tensor_gemm_swizzled_scales_view(tensor: GroupedTensorStorage) -> GroupedTensor:
+    """Grouped counterpart of :func:`_make_gemm_swizzled_scales_view`."""
+    expert_shape = (tensor.get_common_first_dim(), tensor.get_common_last_dim())
+    return GroupedTensor(
+        shape=tensor.logical_shape,
+        dtype=tensor.fake_dtype,
+        num_tensors=tensor.num_tensors,
+        shapes=tensor.tensor_shapes,
+        quantizer=tensor.quantizer,
+        data=tensor.rowwise_data,
+        columnwise_data=tensor.columnwise_data,
+        scale_inv=_swizzled_scales_like(
+            tensor.scale_inv, tensor.quantizer, expert_shape, False, tensor.num_tensors
+        ),
+        columnwise_scale_inv=_swizzled_scales_like(
+            tensor.columnwise_scale_inv, tensor.quantizer, expert_shape, True, tensor.num_tensors
+        ),
+        amax=tensor.amax,
+        columnwise_amax=tensor.columnwise_amax,
+        scale=tensor.scale,
+        first_dims=tensor.first_dims,
+        last_dims=tensor.last_dims,
+        tensor_offsets=tensor.tensor_offsets,
+        offsets=tensor.offsets,
+        with_gemm_swizzled_scales=True,
+        scale_inv_dtype=tensor._scale_inv_dtype,
+    )
+
+
+def _get_grouped_tensor_gemm_swizzled_scales_view(
+    tensor: GroupedTensorStorage,
+    view: Optional[GroupedTensor],
+    update_view: bool,
+    skip_update_flag: Optional[torch.Tensor],
+) -> Tuple[GroupedTensorStorage, Optional[GroupedTensor]]:
+    """Grouped counterpart of :func:`_get_gemm_swizzled_scales_views` for one grouped weight.
+
+    Returns the tensor to use in the GEMM and a newly built view for the caller to cache
+    (``None`` if the cached view was reused).
+    """
+    if (
+        isinstance(view, GroupedTensor)
+        and view.rowwise_data is tensor.rowwise_data
+        and view.columnwise_data is tensor.columnwise_data
+        and view.amax is tensor.amax
+        and view.columnwise_amax is tensor.columnwise_amax
+    ):
+        if skip_update_flag is not None:
+            tex.grouped_swizzle_for_gemm_into_(tensor, view, skip_update_flag)
+        elif update_view:
+            tex.grouped_swizzle_for_gemm_into_(tensor, view)
+        return view, None
+    if _swizzled_scales_view_missed_in_capture():
+        return tensor, None
+    view = _make_grouped_tensor_gemm_swizzled_scales_view(tensor)
+    tex.grouped_swizzle_for_gemm_into_(tensor, view)
+    return view, view
+
+
+def _update_primary_weight_usage(tensor: QuantizedTensor, quantizer: Quantizer) -> None:
+    """Make an already-quantized weight hold the data orientations its quantizer uses."""
+    tensor.update_usage(
+        rowwise_usage=True if quantizer.rowwise_usage else None,
+        columnwise_usage=True if quantizer.columnwise_usage else None,
+    )
+
+
 def quantize_weight(
     *,
     tensor: Optional[torch.Tensor] = None,
@@ -1004,7 +1240,10 @@ def quantize_weight(
         High-precision dtype for debug quantization workspaces.
     cache: bool, default = False
         If ``True`` and a new workspace is created, it will be returned
-        as the second element so the caller can store it.
+        as the second element so the caller can store it. For a primary
+        MXFP8/NVFP4 weight with compact scales, the workspace is a view
+        that shares the weight's data and holds GEMM-swizzled scales; it is
+        refreshed under the same rules as a quantized workspace.
 
     Returns
     -------
@@ -1017,15 +1256,16 @@ def quantize_weight(
 
     # Already-quantized weight (primary FP8 parameters)
     if isinstance(tensor, QuantizedTensor):
-        update_rowwise = True if quantizer.rowwise_usage else None
-        update_columnwise = True if quantizer.columnwise_usage else None
-        tensor.update_usage(
-            rowwise_usage=update_rowwise,
-            columnwise_usage=update_columnwise,
-        )
+        _update_primary_weight_usage(tensor, quantizer)
         if isinstance(quantizer, DebugQuantizer):
             tensor = quantizer.wrap_quantized_tensor(tensor)
-        return tensor, None
+            return tensor, None
+        if not cache or fsdp_group is not None or not _needs_gemm_swizzled_scales_view(tensor):
+            return tensor, None
+        (view,), (new_view,) = _get_gemm_swizzled_scales_views(
+            [tensor], [workspace], update_workspace, skip_update_flag
+        )
+        return view, new_view
 
     # Validate workspace
     if workspace is not None and quantizer is not None:
@@ -1068,6 +1308,56 @@ def quantize_weight(
         quantizer.internal = saved_internal
         return out, out
     return out, None
+
+
+def quantize_weights(
+    *,
+    tensors: List[torch.Tensor],
+    quantizers: List[Optional[Quantizer]],
+    workspaces: Optional[List[Optional[QuantizedTensorStorage]]],
+    update_workspace: bool,
+    skip_update_flag: Optional[torch.Tensor],
+    workspace_dtype: Optional[torch.dtype],
+    cache: bool,
+) -> Tuple[List[QuantizedTensorStorage], List[Optional[QuantizedTensorStorage]]]:
+    """Apply :func:`quantize_weight` to several weights, e.g. the experts of a grouped GEMM.
+
+    The weights are assumed to be of one kind, as GroupedLinear experts are, so the first one
+    decides the path: primary MXFP8/NVFP4 weights refresh their cached GEMM-swizzled scales
+    together, with one swizzle launch per scale orientation; other weights go through
+    :func:`quantize_weight` one at a time.
+
+    Returns per-weight ``(weightmat, new_workspace)`` lists, as :func:`quantize_weight`.
+    """
+    if not tensors:
+        return [], []
+    workspaces = workspaces if workspaces else [None] * len(tensors)
+    if (
+        cache
+        and isinstance(tensors[0], QuantizedTensor)
+        and not isinstance(quantizers[0], DebugQuantizer)
+    ):
+        for tensor, quantizer in zip(tensors, quantizers):
+            _update_primary_weight_usage(tensor, quantizer)
+        if not _needs_gemm_swizzled_scales_view(tensors[0]):
+            return list(tensors), [None] * len(tensors)
+        return _get_gemm_swizzled_scales_views(
+            tensors, workspaces, update_workspace, skip_update_flag
+        )
+    weightmats, new_workspaces = [], []
+    for tensor, quantizer, workspace in zip(tensors, quantizers, workspaces):
+        weightmat, new_workspace = quantize_weight(
+            tensor=tensor,
+            quantizer=quantizer,
+            workspace=workspace,
+            update_workspace=update_workspace,
+            skip_update_flag=skip_update_flag,
+            workspace_dtype=workspace_dtype,
+            cache=cache,
+        )
+        weightmats.append(weightmat)
+        new_workspaces.append(new_workspace)
+    return weightmats, new_workspaces
 
 
 class TransformerEngineBaseModule(torch.nn.Module, ABC):

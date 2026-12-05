@@ -596,6 +596,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("grouped_swizzle_for_gemm", &transformer_engine::pytorch::grouped_swizzle_for_gemm,
         "In-place swizzle of grouped tensor scales for GEMM", py::arg("tensor"), py::arg("rowwise"),
         py::arg("columnwise"));
+  m.def("multi_tensor_swizzle_scales_for_gemm_into_",
+        &transformer_engine::pytorch::multi_tensor_swizzle_scales_for_gemm_into,
+        "Write the GEMM-swizzled layout of each src's compact block scales into the matching "
+        "dst's preallocated scale buffers, skipping the work on the device when noop holds 1.0",
+        py::arg("srcs"), py::arg("dsts"), py::arg("noop") = py::none());
+  m.def("grouped_swizzle_for_gemm_into_",
+        &transformer_engine::pytorch::grouped_swizzle_for_gemm_into,
+        "Write the GEMM-swizzled layout of a grouped src's compact block scales into dst's "
+        "preallocated scale buffers, skipping the work on the device when noop holds 1.0",
+        py::arg("src"), py::arg("dst"), py::arg("noop") = py::none());
 
   // Tensor allocation
   m.def("bulk_allocate", &transformer_engine::pytorch::bulk_allocate,

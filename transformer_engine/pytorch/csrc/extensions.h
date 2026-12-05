@@ -753,6 +753,12 @@ void inplace_multi_tensor_swizzle_scales_for_gemm_unchecked(std::vector<py::obje
 
 void grouped_swizzle_for_gemm(py::handle &tensor, bool rowwise, bool columnwise);
 
+void multi_tensor_swizzle_scales_for_gemm_into(std::vector<py::handle> srcs,
+                                               std::vector<py::handle> dsts,
+                                               std::optional<at::Tensor> noop);
+
+void grouped_swizzle_for_gemm_into(py::handle src, py::handle dst, std::optional<at::Tensor> noop);
+
 /***************************************************************************************************
  * Expert Parallelism
  **************************************************************************************************/
