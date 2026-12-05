@@ -11,6 +11,7 @@ import transformer_engine_torch as tex
 from transformer_engine_torch import (
     multi_tensor_scale,
     multi_tensor_compute_scale_and_scale_inv,
+    multi_tensor_compute_scale_and_scale_inv_blockwise,
     multi_tensor_compute_scale_inv_e8m0,
 )
 
@@ -709,7 +710,7 @@ def _cast_master_weights_to_fp8_blockwise_scaling(
     else:
         raise ValueError(f"Unsupported FP8 dtype: {fp8_dtype}")
     multi_tensor_applier(
-        multi_tensor_compute_scale_and_scale_inv,
+        multi_tensor_compute_scale_and_scale_inv_blockwise,
         dummy_overflow_buf,
         [amaxes, scales, scale_invs],
         max_fp8,

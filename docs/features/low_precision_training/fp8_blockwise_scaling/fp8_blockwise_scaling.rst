@@ -89,17 +89,25 @@ By default, they are constrained to powers of 2 (utilizing the 8 exponent bits o
 On Hopper, this constraint can be relaxed by setting the environment variable ``NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1``.
 On Blackwell, only powers of 2 are supported.
 
-Each block's scaling factor is computed through the following steps:
+Each block's scaling factor ``s_block`` (stored as ``scale_inv`` in Transformer Engine) is computed
+through the following steps:
 
 1. Find the maximum absolute value (``amax_block``) across all elements in the block
-   (128 consecutive values for 1D blocks, or 128×128 values for 2D blocks).
-2. Calculate ``s_block = max_fp8 / amax_block``, where ``max_fp8`` is
-   the maximum representable value in the FP8 format (448 for E4M3, 57344 for E5M2).
-3. If the power-of-2 constraint is enabled, round down to the nearest power of 2
-   by zeroing out the mantissa bits, retaining only the sign and exponent.
-4. Multiply each element in the block by ``s_block`` before converting to FP8.
+   (128 consecutive values for 1D blocks, or 128×128 values for 2D blocks), clamping to
+   ``amax_epsilon`` when configured.
+2. If ``amax_block`` is zero or non-finite, set ``s_block = 1``. Otherwise, calculate the
+   dequantization scale ``s_block = max(amax_block / max_fp8, 2^-126)``, where ``max_fp8`` is the
+   maximum finite representable value in the FP8 format (448 for E4M3, 57344 for E5M2) and
+   ``2^-126`` is the minimum positive normal FP32 value.
+3. If the power-of-2 constraint is enabled, round ``s_block`` up to the smallest power of 2
+   greater than or equal to ``s_block``.
+4. Compute the quantization multiplier ``1 / s_block``, multiply each element in the block by
+   ``1 / s_block``, and cast (with saturation) to FP8.
 
-This approach ensures that the largest value in each block fits within the FP8 representable range without overflow.
+Computing ``s_block`` first and deriving ``1 / s_block`` from it matches standard blockwise FP8
+quantization conventions and keeps ``s_block >= amax_block / max_fp8`` under power-of-2 rounding
+(up to single-ULP FP32 rounding when the power-of-2 constraint is disabled, which is handled by
+the saturating FP8 cast).
 
 
 Handling transposes
