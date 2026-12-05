@@ -748,6 +748,18 @@ class FusedAdam(torch.optim.Optimizer):
                             unscaled = self.get_unscaled_state(
                                 p, name, skip_unscale=self.fuse_unscale
                             )
+                            local_grad = (
+                                p_grad._local_tensor if isinstance(p_grad, DTensor) else p_grad
+                            )
+                            if (
+                                self.name_to_dtype_map[name] == torch.uint8
+                                and not local_grad.is_contiguous()
+                            ):
+                                # FP8 states dequantize to a contiguous buffer. Give it the
+                                # gradient's layout, as the kernels require.
+                                unscaled = torch.empty_like(local_grad, dtype=unscaled.dtype).copy_(
+                                    unscaled
+                                )
                             unscaled_state[name] = unscaled
                         if self.name_to_dtype_map[name] != torch.float32:
                             unscaled_lists[name].append(unscaled)

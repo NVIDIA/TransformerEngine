@@ -1411,6 +1411,31 @@ class TestFusedOptimizerMemoryLayout:
 
         torch.testing.assert_close(tst_param.contiguous(), ref_param)
 
+    @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+    def test_shared_dense_layout_fp8_states(self):
+        """FP8 states are stored contiguously, which a channels_last parameter must accept."""
+        torch.manual_seed(1234)
+        init = torch.rand(2, 3, 4, 5, device="cuda")
+        ref_param = nn.Parameter(init.clone())
+        tst_param = nn.Parameter(init.to(memory_format=torch.channels_last))
+        state_dtypes = {"exp_avg_dtype": torch.uint8, "exp_avg_sq_dtype": torch.uint8}
+        ref_optim = _make_fused_optimizer("adam", [ref_param], **state_dtypes)
+        tst_optim = _make_fused_optimizer("adam", [tst_param], **state_dtypes)
+
+        for _ in range(3):
+            grad = torch.rand_like(init)
+            ref_param.grad = grad
+            tst_param.grad = grad.to(memory_format=torch.channels_last)
+            ref_optim.step()
+            tst_optim.step()
+
+        torch.testing.assert_close(tst_param.contiguous(), ref_param)
+        for name in ("exp_avg", "exp_avg_sq"):
+            torch.testing.assert_close(
+                tst_optim.get_unscaled_state(tst_param, name),
+                ref_optim.get_unscaled_state(ref_param, name),
+            )
+
     @pytest.mark.parametrize("optimizer", ["adam", "sgd"])
     def test_mismatched_dense_layout(self, optimizer):
         init = torch.ones(2, 3, 4, 5, device="cuda")
