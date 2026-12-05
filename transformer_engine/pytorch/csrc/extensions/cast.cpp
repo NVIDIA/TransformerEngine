@@ -39,10 +39,10 @@ namespace {
 void quantize_grouped_with_workspace(NVTEGroupedTensor input, NVTEGroupedTensor output,
                                      NVTEQuantizationConfig config, cudaStream_t stream) {
   TensorWrapper requirement;
-  nvte_group_quantize_v2(input, output, requirement.data(), config, stream);
+  nvte_group_quantize(input, output, requirement.data(), config, stream);
   auto storage = allocateSpace(requirement.shape(), requirement.dtype());
   requirement.set_rowwise_data(storage.data_ptr(), requirement.dtype(), requirement.shape());
-  nvte_group_quantize_v2(input, output, requirement.data(), config, stream);
+  nvte_group_quantize(input, output, requirement.data(), config, stream);
 }
 
 std::vector<size_t> get_tensor_shape(const TensorWrapper &tensor) {
@@ -328,8 +328,8 @@ void group_quantize_nvfp4_row_scaled_impl(const GroupedTensorWrapper &grouped_in
     return;
   }
   NVTE_SCOPED_GIL_RELEASE({
-    nvte_group_quantize(grouped_input_tensor.data(), grouped_output_tensor.data(), quant_config_cpp,
-                        stream);
+    nvte_group_quantize(grouped_input_tensor.data(), grouped_output_tensor.data(), nullptr,
+                        quant_config_cpp, stream);
   });
 }
 
@@ -538,7 +538,7 @@ py::object group_quantize(const at::Tensor &input, py::handle quantizer, const s
         quant_config_cpp.set_noop_tensor(noop_flag_cpp->data());
       }
       NVTE_SCOPED_GIL_RELEASE({
-        nvte_group_quantize(grouped_input_tensor.data(), grouped_output_tensor_cpp.data(),
+        nvte_group_quantize(grouped_input_tensor.data(), grouped_output_tensor_cpp.data(), nullptr,
                             quant_config_cpp, at::cuda::getCurrentCUDAStream());
       });
       break;
@@ -567,7 +567,7 @@ py::object group_quantize(const at::Tensor &input, py::handle quantizer, const s
         quant_config_cpp.set_noop_tensor(noop_flag_cpp->data());
       }
       NVTE_SCOPED_GIL_RELEASE({
-        nvte_group_quantize(grouped_input_tensor.data(), grouped_output_tensor_cpp.data(),
+        nvte_group_quantize(grouped_input_tensor.data(), grouped_output_tensor_cpp.data(), nullptr,
                             quant_config_cpp, at::cuda::getCurrentCUDAStream());
       });
       break;
@@ -1038,15 +1038,15 @@ py::object group_dequantize(const py::handle &input, transformer_engine::DType o
 
   NVTE_SCOPED_GIL_RELEASE({
     const auto stream = at::cuda::getCurrentCUDAStream();
-    if (scaling_mode == NVTE_NVFP4_1D_SCALING) {
-      nvte_group_dequantize(input_cpp.data(), out_cpp.data(), stream);
+    if (scaling_mode != NVTE_MXFP8_1D_SCALING) {
+      nvte_group_dequantize(input_cpp.data(), out_cpp.data(), nullptr, stream);
     } else {
       TensorWrapper workspace_nvte;
-      nvte_group_dequantize_v2(input_cpp.data(), out_cpp.data(), workspace_nvte.data(), stream);
+      nvte_group_dequantize(input_cpp.data(), out_cpp.data(), workspace_nvte.data(), stream);
       auto workspace_torch = allocateSpace(workspace_nvte.shape(), workspace_nvte.dtype());
       workspace_nvte.set_rowwise_data(workspace_torch.data_ptr(), workspace_nvte.dtype(),
                                       workspace_nvte.shape());
-      nvte_group_dequantize_v2(input_cpp.data(), out_cpp.data(), workspace_nvte.data(), stream);
+      nvte_group_dequantize(input_cpp.data(), out_cpp.data(), workspace_nvte.data(), stream);
     }
   });
 
@@ -1195,15 +1195,15 @@ py::object group_requantize_inplace(py::handle grouped_x, py::handle quantizer,
     const NVTETensor dequantized_output = return_dequantized ? dequantized_nvte.data() : nullptr;
     const auto stream = at::cuda::getCurrentCUDAStream();
     NVTE_SCOPED_GIL_RELEASE({
-      nvte_group_requantize_v2(input_nvte.data(), output_nvte.data(), dequantized_output,
-                               workspace_nvte.data(), nullptr, stream);
+      nvte_group_requantize(input_nvte.data(), output_nvte.data(), dequantized_output,
+                            workspace_nvte.data(), nullptr, stream);
     });
     auto workspace_torch = allocateSpace(workspace_nvte.shape(), workspace_nvte.dtype());
     workspace_nvte.set_rowwise_data(workspace_torch.data_ptr(), workspace_nvte.dtype(),
                                     workspace_nvte.shape());
     NVTE_SCOPED_GIL_RELEASE({
-      nvte_group_requantize_v2(input_nvte.data(), output_nvte.data(), dequantized_output,
-                               workspace_nvte.data(), nullptr, stream);
+      nvte_group_requantize(input_nvte.data(), output_nvte.data(), dequantized_output,
+                            workspace_nvte.data(), nullptr, stream);
     });
 
     grouped_x.attr("scale_inv") = swizzled_rowwise_scale_inv;

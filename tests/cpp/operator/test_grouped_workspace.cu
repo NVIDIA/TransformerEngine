@@ -145,9 +145,9 @@ TEST_P(GroupedWorkspaceConcurrency, ConcurrentStreamsMatchSerialResults) {
       backward[operation - 5](group.input.data(), group.input.data(), group.output.data(), scratch,
                               stream);
     } else if (operation == 10) {
-      nvte_group_dequantize_v2(group.output.data(), group.dequant_output.data(), scratch, stream);
+      nvte_group_dequantize(group.output.data(), group.dequant_output.data(), scratch, stream);
     } else {
-      nvte_group_requantize_v2(group.output.data(), group.requant_output.data(), nullptr, scratch,
+      nvte_group_requantize(group.output.data(), group.requant_output.data(), nullptr, scratch,
                                nullptr, stream);
     }
   };
@@ -156,12 +156,12 @@ TEST_P(GroupedWorkspaceConcurrency, ConcurrentStreamsMatchSerialResults) {
     ASSERT_EQ(cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking), cudaSuccess);
     if (operation >= 10) {
       TensorWrapper quant_workspace;
-      nvte_group_quantize_v2(data[i]->input.data(), data[i]->output.data(), quant_workspace.data(),
+      nvte_group_quantize(data[i]->input.data(), data[i]->output.data(), quant_workspace.data(),
                              nullptr, streams[i]);
       Tensor quant_storage("quant_workspace", quant_workspace.shape(), quant_workspace.dtype());
       quant_workspace.set_rowwise_data(quant_storage.rowwise_dptr(), quant_workspace.dtype(),
                                        quant_workspace.shape());
-      nvte_group_quantize_v2(data[i]->input.data(), data[i]->output.data(), quant_workspace.data(),
+      nvte_group_quantize(data[i]->input.data(), data[i]->output.data(), quant_workspace.data(),
                              nullptr, streams[i]);
       ASSERT_EQ(cudaStreamSynchronize(streams[i]), cudaSuccess);
     }
@@ -348,14 +348,14 @@ TEST_P(GroupedWorkspaceQuery, DefersKernelInputValidationUntilExecution) {
   config.set_force_pow_2_scales(true);
   TensorWrapper query;
   EXPECT_NO_THROW(
-      nvte_group_quantize_v2(data.input.data(), data.output.data(), query.data(), config, 0));
+      nvte_group_quantize(data.input.data(), data.output.data(), query.data(), config, 0));
   EXPECT_EQ(query.dtype(), DType::kByte);
   ASSERT_EQ(query.shape().ndim, 1);
   EXPECT_EQ(query.shape().data[0], 1);
   Tensor storage("execution_workspace", std::vector<size_t>{1}, DType::kByte);
   TensorWrapper workspace(storage.rowwise_dptr(), std::vector<size_t>{1}, DType::kByte);
   EXPECT_THROW(
-      nvte_group_quantize_v2(data.input.data(), data.output.data(), workspace.data(), config, 0),
+      nvte_group_quantize(data.input.data(), data.output.data(), workspace.data(), config, 0),
       std::runtime_error);
 }
 
@@ -377,7 +377,7 @@ TEST_P(GroupedWorkspaceQuery, RejectsInvalidFormatConfigurationOnExecution) {
   Tensor storage("query_workspace", std::vector<size_t>{1}, DType::kByte);
   TensorWrapper execution(storage.rowwise_dptr(), std::vector<size_t>{1}, DType::kByte);
   EXPECT_THROW(
-      nvte_group_quantize_v2(data.input.data(), data.output.data(), execution.data(), config, 0),
+      nvte_group_quantize(data.input.data(), data.output.data(), execution.data(), config, 0),
       std::runtime_error);
 }
 
@@ -391,22 +391,22 @@ TEST_P(GroupedWorkspaceQuery, SupportedQueriesDoNotLaunchOrWrite) {
   const auto expected_values = read_bytes(data.values.rowwise_dptr(), 256 * 128 * sizeof(float));
   TensorWrapper workspace;
   // Warm host-side CUDA state before capture; the second query must still be empty.
-  nvte_group_quantize_v2(data.input.data(), data.output.data(), workspace.data(), config, 0);
+  nvte_group_quantize(data.input.data(), data.output.data(), workspace.data(), config, 0);
   EXPECT_EQ(workspace.dtype(), DType::kByte);
   ASSERT_EQ(workspace.shape().ndim, 1);
   EXPECT_EQ(workspace.shape().data[0], 1);
   if (GetParam() == NVTE_BLOCK_SCALING_1D || GetParam() == NVTE_BLOCK_SCALING_2D ||
       GetParam() == NVTE_MXFP8_1D_SCALING) {
-    nvte_group_dequantize_v2(data.output.data(), data.dequantized.data(), workspace.data(), 0);
+    nvte_group_dequantize(data.output.data(), data.dequantized.data(), workspace.data(), 0);
   }
   cudaStream_t stream;
   ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
   ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
-  EXPECT_NO_THROW(nvte_group_quantize_v2(data.input.data(), data.output.data(), workspace.data(),
+  EXPECT_NO_THROW(nvte_group_quantize(data.input.data(), data.output.data(), workspace.data(),
                                          config, stream));
   if (GetParam() == NVTE_BLOCK_SCALING_1D || GetParam() == NVTE_BLOCK_SCALING_2D ||
       GetParam() == NVTE_MXFP8_1D_SCALING) {
-    EXPECT_NO_THROW(nvte_group_dequantize_v2(data.output.data(), data.dequantized.data(),
+    EXPECT_NO_THROW(nvte_group_dequantize(data.output.data(), data.dequantized.data(),
                                              workspace.data(), stream));
   }
   cudaGraph_t graph;
@@ -432,13 +432,13 @@ TEST_P(GroupedWorkspaceQuery, DequantizeRejectsInvalidLayoutAndTypeOnExecution) 
   TensorWrapper workspace(storage.rowwise_dptr(), std::vector<size_t>{1}, DType::kByte);
   data.output.set_with_gemm_swizzled_scales(true);
   EXPECT_THROW(
-      nvte_group_dequantize_v2(data.output.data(), data.dequantized.data(), workspace.data(), 0),
+      nvte_group_dequantize(data.output.data(), data.dequantized.data(), workspace.data(), 0),
       std::runtime_error);
   data.output.set_with_gemm_swizzled_scales(false);
   data.dequantized.set_rowwise_data(data.values.rowwise_dptr(), DType::kInt32,
                                     std::vector<size_t>{256 * 128});
   EXPECT_THROW(
-      nvte_group_dequantize_v2(data.output.data(), data.dequantized.data(), workspace.data(), 0),
+      nvte_group_dequantize(data.output.data(), data.dequantized.data(), workspace.data(), 0),
       std::runtime_error);
 }
 
@@ -450,10 +450,10 @@ TEST(GroupedWorkspaceQueryConfig, Mxfp8RejectsMisalignedTensorMapsOnExecution) {
   Tensor storage("execution_workspace", std::vector<size_t>{1}, DType::kByte);
   TensorWrapper workspace(storage.rowwise_dptr(), std::vector<size_t>{1}, DType::kByte);
   EXPECT_THROW(
-      nvte_group_quantize_v2(data.input.data(), data.output.data(), workspace.data(), nullptr, 0),
+      nvte_group_quantize(data.input.data(), data.output.data(), workspace.data(), nullptr, 0),
       std::exception);
   EXPECT_THROW(
-      nvte_group_dequantize_v2(data.output.data(), data.dequantized.data(), workspace.data(), 0),
+      nvte_group_dequantize(data.output.data(), data.dequantized.data(), workspace.data(), 0),
       std::exception);
 }
 
@@ -483,7 +483,7 @@ TEST(GroupedWorkspaceQueryConfig, RejectsInvalidNvfp4OptionsOnExecution) {
     Tensor storage("execution_workspace", std::vector<size_t>{1}, DType::kByte);
     TensorWrapper workspace(storage.rowwise_dptr(), std::vector<size_t>{1}, DType::kByte);
     EXPECT_THROW(
-        nvte_group_quantize_v2(data.input.data(), data.output.data(), workspace.data(), config, 0),
+        nvte_group_quantize(data.input.data(), data.output.data(), workspace.data(), config, 0),
         std::runtime_error);
   }
 }
