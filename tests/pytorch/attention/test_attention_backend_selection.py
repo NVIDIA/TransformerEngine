@@ -223,6 +223,84 @@ def test_sm12x_fused_backend_restrictions(monkeypatch, capability, case):
 
 
 @pytest.mark.parametrize(
+    "capability,head_dim,dropout,training,backward,expected",
+    [
+        ((12, 0), 192, 0.1, True, True, True),
+        ((12, 0), 224, 0.1, True, True, False),
+        ((12, 0), 256, 0.1, True, True, False),
+        ((12, 0), 256, 0.0, True, True, True),
+        ((12, 0), 256, 0.1, True, False, True),
+        ((12, 0), 256, 0.1, False, True, True),
+        ((12, 1), 192, 0.1, True, True, True),
+        ((12, 1), 256, 0.1, True, True, False),
+        ((8, 0), 256, 0.1, True, True, True),
+        ((9, 0), 256, 0.1, True, True, True),
+        ((10, 0), 256, 0.1, True, True, True),
+    ],
+)
+def test_fa2_sm12x_large_head_dropout_selection(
+    monkeypatch, capability, head_dim, dropout, training, backward, expected
+):
+    monkeypatch.setenv("NVTE_FLASH_ATTN_V2", "1")
+    monkeypatch.setenv("NVTE_FLASH_ATTN_V4", "0")
+    monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
+    monkeypatch.setattr(dpa_utils, "get_device_compute_capability", lambda device: capability)
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "is_installed", True)
+    params = dpa_utils.AttentionParams(
+        device=torch.device("cuda:0"),
+        qkv_dtype=torch.bfloat16,
+        qkv_layout="bshd_bshd_bshd",
+        head_dim_qk=head_dim,
+        head_dim_v=head_dim,
+        attn_mask_type="causal",
+        attention_dropout=dropout,
+        is_training=training,
+        requires_backward=backward,
+        deterministic=False,
+    )
+    flash, _, fused, _, unfused, available = dpa_utils.get_attention_backend(params)
+    assert bool(flash) is expected
+    assert not fused
+    assert bool(unfused) is (not expected)
+    assert bool(available[0]) is expected
+
+
+@pytest.mark.parametrize("head_dim", [224, 256])
+def test_sm12x_large_head_dropout_uses_correct_fallback(monkeypatch, head_dim):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("Requires an SM12x GPU")
+    if not dpa_utils.FlashAttentionUtils.is_installed:
+        pytest.skip("Requires FlashAttention 2")
+    monkeypatch.setenv("NVTE_FLASH_ATTN_V2", "1")
+    monkeypatch.setenv("NVTE_FLASH_ATTN_V4", "0")
+    monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
+    inputs = [
+        torch.randn(1, 128, 4, head_dim, device="cuda", dtype=torch.bfloat16) for _ in range(3)
+    ]
+    upstream = torch.randn(1, 128, 4 * head_dim, device="cuda", dtype=torch.bfloat16)
+    results = []
+    for allow_flash in (False, True):
+        monkeypatch.setenv("NVTE_FLASH_ATTN", str(int(allow_flash)))
+        dpa_module._attention_backends["backend_selection_requires_update"] = True
+        qkv = [x.detach().clone().requires_grad_() for x in inputs]
+        attention = DotProductAttention(
+            num_attention_heads=4,
+            kv_channels=head_dim,
+            qkv_format="bshd",
+            attn_mask_type="causal",
+            attention_dropout=0.1,
+        ).cuda()
+        torch.cuda.manual_seed(1234)
+        output = attention(*qkv)
+        output.backward(upstream)
+        assert dpa_module._attention_backends["use_unfused_attention"]
+        results.append((output.detach(), *(x.grad for x in qkv)))
+    for observed, reference in zip(results[1], results[0]):
+        assert torch.isfinite(observed).all()
+        torch.testing.assert_close(observed, reference, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
     "version,backward,expect_flash",
     [
         pytest.param("4.0.0b30", False, False, id="b30-forward"),
