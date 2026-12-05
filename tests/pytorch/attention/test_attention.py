@@ -416,6 +416,7 @@ def test_fused_attn_query_matches_runtime_graph(layout, backward, dropout):
         cu_seqlens_q_padded=cu,
         cu_seqlens_kv_padded=cu,
         qkv_layout=layout,
+        o_format=fmt,
         max_seqlen_q=seqlen,
         max_seqlen_kv=seqlen,
         attn_mask_type="padding" if fmt == "thd" else "no_mask",
@@ -450,7 +451,9 @@ def test_fused_attn_query_matches_runtime_graph(layout, backward, dropout):
     runtime = implementation._AttentionGraph(params, backward)
     implementation._prepare_inputs(runtime)
     out = torch.empty(base_shape, device="cuda", dtype=torch.bfloat16)
-    runtime.tensor("o", out, fmt, heads, runtime.sq, cu, output=not backward)
+    runtime.tensor(
+        "o", out, fmt, heads, runtime.sq, params["cu_seqlens_q_padded"], output=not backward
+    )
     stats_shape = (batch * seqlen, heads, 1) if runtime.ragged_stats else (batch, heads, seqlen, 1)
     runtime.stats("stats", torch.empty(stats_shape, device="cuda"), output=not backward)
     if not backward:
@@ -463,7 +466,7 @@ def test_fused_attn_query_matches_runtime_graph(layout, backward, dropout):
         runtime.add("dsink", torch.empty_like(params["softmax_offset"]), output=True)
     assert query.description() == runtime.description()
 
-    if fmt == "thd" and query.ragged_graph and not query.use_cu_seqlens:
+    if fmt == "thd" and query.ragged_graph:
         other_query = implementation._query_graph(replace(config, batch_size=batch + 1), backward)
         assert other_query.description() == query.description()
     runtime.scalar("attn_scale", torch.tensor([0.25]), by_value=True)
@@ -561,9 +564,10 @@ def test_fused_attn_bias_graph_cache(dtype, qkv_format, bias_layout, monkeypatch
     "backward,dropout,version,fp8,layout,capability,expected_batch,direct",
     (
         (False, 0.0, 92300, False, "thd_thd_thd", (10, 0), 64, False),
-        (False, 0.0, 92400, False, "thd_thd_thd", (10, 0), 33, True),
+        (False, 0.0, 92400, False, "thd_thd_thd", (10, 0), 64, True),
         (False, 0.0, 92400, True, "thd_thd_thd", (10, 0), 64, False),
-        (False, 0.0, 92500, True, "thd_thd_thd", (10, 0), 33, True),
+        (False, 0.0, 92500, True, "thd_thd_thd", (10, 0), 64, True),
+        (False, 0.0, 92400, False, "thd_sbhd_sbhd", (10, 0), 33, True),
         (False, 0.125, 92700, False, "thd_thd_thd", (10, 0), 64, False),
         (True, 0.0, 92700, False, "thd_thd_thd", (10, 0), 64, False),
         (True, 0.0, 92700, True, "thd_thd_thd", (10, 0), 64, False),
@@ -577,7 +581,7 @@ def test_fused_attn_bias_graph_cache(dtype, qkv_format, bias_layout, monkeypatch
 def test_fused_attn_ragged_batch_capacity(
     backward, dropout, version, fp8, layout, capability, expected_batch, direct, monkeypatch
 ):
-    """Match common forward/backward batch capacities and cumulative-length inputs."""
+    """Check forward/backward graph batch capacities and cumulative-length inputs."""
     import cudnn
     from transformer_engine.pytorch.cpp_extensions import fused_attn as implementation
 
@@ -1693,6 +1697,14 @@ def test_fused_attn_graph_cache():
             "more than one new cache key",
             actual=len(miss_keys["reshape"][pass_name]),
         )
+        if pass_name == "fwd" and "[CACHE-TEST] phase=thd_warm" in result.stderr:
+            expect("thd_warm", "MISS", 1, "expected one packed graph")
+            assert "use_cu_seqlens=True" in next(iter(miss_keys["thd_warm"]["fwd"])), context
+            expect("thd_warm", "BUILD_PLANS", 1, "expected one packed plan")
+            expect("thd_warm", "EXECUTE", 1, "packed warmup did not execute")
+            expect("thd_vary", "EXECUTE", 2, "packed batches did not execute")
+            for event in ("MISS", "CREATE_GRAPH", "BUILD_PLANS"):
+                expect("thd_vary", event, 0, "sequence count changed the packed graph or plan")
 
 
 @pytest.mark.parametrize("dtype", param_types)
