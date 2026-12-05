@@ -11,6 +11,10 @@
 #ifndef TRANSFORMER_ENGINE_SWIZZLE_H_
 #define TRANSFORMER_ENGINE_SWIZZLE_H_
 
+#include <cuda_runtime_api.h>
+#include <stddef.h>
+#include <stdint.h>
+
 #include "transformer_engine.h"
 
 #ifdef __cplusplus

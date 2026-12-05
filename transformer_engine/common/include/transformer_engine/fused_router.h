@@ -7,6 +7,9 @@
 #ifndef TRANSFORMER_ENGINE_FUSED_ROUTER_H_
 #define TRANSFORMER_ENGINE_FUSED_ROUTER_H_
 
+#include <cuda_runtime_api.h>
+#include <stdbool.h>
+
 #include "transformer_engine.h"
 
 #ifdef __cplusplus
@@ -39,34 +42,6 @@ typedef enum {
   NVTE_QB_HISTOGRAM_FUSED_ATOMIC = 1,
 } NVTEQBHistogramMode;
 
-/*! \brief Apply topk + softmax/sigmoid to the input tensor. Grouped topk is supported (deprecated).
- *
- *  \deprecated This function has been deprecated in favor of
- *              nvte_fused_topk_with_score_function_forward_v2, which adds support
- *              for the NVTE_ROUTING_MAP_FORMAT_BITMAP_U8 routing_map layout. This
- *              entry point assumes NVTE_ROUTING_MAP_FORMAT_BYTEMAP.
- *
- *  \param[in]     logits          Logits from the gating GEMM.
- *  \param[in]     num_tokens      Number of tokens.
- *  \param[in]     num_experts     Number of experts.
- *  \param[in]     topk            Topk value.
- *  \param[in]     use_pre_softmax Whether to use softmax before topk.
- *  \param[in]     num_groups      Number of groups in grouped topk.
- *  \param[in]     group_topk      Grouped topk value.
- *  \param[in]     scaling_factor  Scaling factor.
- *  \param[in]     score_function  Score function, 0: sigmoid, 1: softmax, 2: sqrtsoftplus.
- *  \param[in]     expert_bias     Expert bias. (Used at the sigmoid/sqrtsoftplus cases)
- *  \param[out]    probs           Output tensor for probabilities.
- *  \param[out]    routing_map     Output tensor for routing map (BYTEMAP layout).
- *  \param[out]    intermediate_output  Output tensor for intermediate output. (Softmax/sigmoid output)
- *  \param[in]     stream          CUDA stream used for the operation.
- */
-void nvte_fused_topk_with_score_function_forward(
-    const NVTETensor logits, int num_tokens, int num_experts, int topk, int use_pre_softmax,
-    int num_groups, int group_topk, float scaling_factor, int score_function,
-    const NVTETensor expert_bias, NVTETensor probs, NVTETensor routing_map,
-    NVTETensor intermediate_output, cudaStream_t stream);
-
 /*! \brief Apply topk + softmax/sigmoid to the input tensor. Grouped topk is supported.
  *
  *  \param[in]     logits          Logits from the gating GEMM.
@@ -88,8 +63,18 @@ void nvte_fused_topk_with_score_function_forward(
  *  \param[out]    intermediate_output  Output tensor for intermediate output. (Softmax/sigmoid output)
  *  \param[in]     stream          CUDA stream used for the operation.
  */
+void nvte_fused_topk_with_score_function_forward(
+    const NVTETensor logits, int num_tokens, int num_experts, int topk, bool use_pre_softmax,
+    int num_groups, int group_topk, float scaling_factor, int score_function,
+    const NVTETensor expert_bias, NVTETensor probs, NVTETensor routing_map,
+    NVTERoutingMapFormat routing_map_format, NVTETensor intermediate_output, cudaStream_t stream);
+
+/*! \brief Deprecated alias for nvte_fused_topk_with_score_function_forward.
+ *
+ *  \deprecated Use nvte_fused_topk_with_score_function_forward instead.
+ */
 void nvte_fused_topk_with_score_function_forward_v2(
-    const NVTETensor logits, int num_tokens, int num_experts, int topk, int use_pre_softmax,
+    const NVTETensor logits, int num_tokens, int num_experts, int topk, bool use_pre_softmax,
     int num_groups, int group_topk, float scaling_factor, int score_function,
     const NVTETensor expert_bias, NVTETensor probs, NVTETensor routing_map,
     NVTERoutingMapFormat routing_map_format, NVTETensor intermediate_output, cudaStream_t stream);
@@ -100,7 +85,7 @@ void nvte_fused_topk_with_score_function_forward_v2(
  *  selected expert ids to topk_indices with shape [num_tokens, topk].
  */
 void nvte_fused_topk_with_score_function_forward_with_indices(
-    const NVTETensor logits, int num_tokens, int num_experts, int topk, int use_pre_softmax,
+    const NVTETensor logits, int num_tokens, int num_experts, int topk, bool use_pre_softmax,
     int num_groups, int group_topk, float scaling_factor, int score_function,
     const NVTETensor expert_bias, NVTETensor probs, NVTETensor topk_indices,
     NVTETensor intermediate_output, cudaStream_t stream);
@@ -115,20 +100,18 @@ void nvte_fused_topk_with_score_function_forward_with_indices(
  *  incorrect histogram; bin indices are clamped to [0, num_bins), so they never cause an
  *  out-of-bounds access.
  */
-void nvte_fused_topk_with_score_function_forward_qb_v2(
+void nvte_fused_topk_with_score_function_forward_qb(
     const NVTETensor logits, int num_tokens, int num_experts, int topk, float scaling_factor,
     const NVTETensor expert_bias, NVTETensor probs, NVTETensor routing_map,
     NVTERoutingMapFormat routing_map_format, NVTETensor intermediate_output, NVTETensor cutoff,
     NVTETensor histogram, NVTETensor bin_bounds, NVTEQBHistogramMode histogram_mode,
     cudaStream_t stream);
 
-/*! \brief Same as nvte_fused_topk_with_score_function_forward_qb_v2 (deprecated).
+/*! \brief Deprecated alias for nvte_fused_topk_with_score_function_forward_qb.
  *
- *  \deprecated nvte_fused_topk_with_score_function_forward_qb_v2 no longer validates bin_bounds
- *              values, so this variant is identical to it and will be removed in a future
- *              release.
+ *  \deprecated Use nvte_fused_topk_with_score_function_forward_qb instead.
  */
-void nvte_fused_topk_with_score_function_forward_qb_v2_unchecked(
+void nvte_fused_topk_with_score_function_forward_qb_v2(
     const NVTETensor logits, int num_tokens, int num_experts, int topk, float scaling_factor,
     const NVTETensor expert_bias, NVTETensor probs, NVTETensor routing_map,
     NVTERoutingMapFormat routing_map_format, NVTETensor intermediate_output, NVTETensor cutoff,
@@ -137,7 +120,7 @@ void nvte_fused_topk_with_score_function_forward_qb_v2_unchecked(
 
 /*! \brief Kimi K3 Quantile Balancing fused-router forward with dense Top-k indices.
  *
- *  bin_bounds follows the same contract as in nvte_fused_topk_with_score_function_forward_qb_v2.
+ *  bin_bounds follows the same contract as in nvte_fused_topk_with_score_function_forward_qb.
  */
 void nvte_fused_topk_with_score_function_forward_qb_with_indices(
     const NVTETensor logits, int num_tokens, int num_experts, int topk, float scaling_factor,
@@ -145,59 +128,13 @@ void nvte_fused_topk_with_score_function_forward_qb_with_indices(
     NVTETensor intermediate_output, NVTETensor cutoff, NVTETensor histogram, NVTETensor bin_bounds,
     NVTEQBHistogramMode histogram_mode, cudaStream_t stream);
 
-/*! \brief Same as nvte_fused_topk_with_score_function_forward_qb_with_indices (deprecated).
- *
- *  \deprecated nvte_fused_topk_with_score_function_forward_qb_with_indices no longer validates
- *              bin_bounds values, so this variant is identical to it and will be removed in a
- *              future release.
- */
-void nvte_fused_topk_with_score_function_forward_qb_with_indices_unchecked(
-    const NVTETensor logits, int num_tokens, int num_experts, int topk, float scaling_factor,
-    const NVTETensor expert_bias, NVTETensor probs, NVTETensor topk_indices,
-    NVTETensor intermediate_output, NVTETensor cutoff, NVTETensor histogram, NVTETensor bin_bounds,
-    NVTEQBHistogramMode histogram_mode, cudaStream_t stream);
-
 /*! \brief Accumulate a QB histogram from raw sigmoid scores and Top-(k+1) cutoffs.
  *
- *  bin_bounds follows the same contract as in nvte_fused_topk_with_score_function_forward_qb_v2.
+ *  bin_bounds follows the same contract as in nvte_fused_topk_with_score_function_forward_qb.
  */
 void nvte_qb_histogram_accumulate(const NVTETensor raw_scores, const NVTETensor cutoff,
                                   const NVTETensor bin_bounds, NVTETensor histogram,
                                   cudaStream_t stream);
-
-/*! \brief Same as nvte_qb_histogram_accumulate (deprecated).
- *
- *  \deprecated nvte_qb_histogram_accumulate no longer validates bin_bounds values, so this variant
- *              is identical to it and will be removed in a future release.
- */
-void nvte_qb_histogram_accumulate_unchecked(const NVTETensor raw_scores, const NVTETensor cutoff,
-                                            const NVTETensor bin_bounds, NVTETensor histogram,
-                                            cudaStream_t stream);
-
-/*! \brief Backward pass for fused topk + softmax/sigmoid (deprecated).
- *
- *  \deprecated This function has been deprecated in favor of
- *              nvte_fused_topk_with_score_function_backward_v2. This entry point
- *              assumes NVTE_ROUTING_MAP_FORMAT_BYTEMAP.
- *
- *  \param[in]     routing_map     Routing map (BYTEMAP layout).
- *  \param[in]     intermediate_output  Intermediate output from the forward pass. (Softmax/sigmoid output)
- *  \param[in]     grad_probs      Gradient of probs.
- *  \param[in]     num_tokens      Number of tokens.
- *  \param[in]     num_experts     Number of experts.
- *  \param[in]     topk            Topk value.
- *  \param[in]     use_pre_softmax Whether to use softmax before topk.
- *  \param[in]     scaling_factor  Scaling factor.
- *  \param[in]     score_function  Score function, 0: sigmoid, 1: softmax, 2: sqrtsoftplus.
- *  \param[out]    grad_logits     Gradient of logits.
- *  \param[in]     stream          CUDA stream used for the operation.
- */
-void nvte_fused_topk_with_score_function_backward(const NVTETensor routing_map,
-                                                  const NVTETensor intermediate_output,
-                                                  const NVTETensor grad_probs, int num_tokens,
-                                                  int num_experts, int topk, int use_pre_softmax,
-                                                  float scaling_factor, int score_function,
-                                                  NVTETensor grad_logits, cudaStream_t stream);
 
 /*! \brief Backward pass for fused topk + softmax/sigmoid.
  *
@@ -214,13 +151,23 @@ void nvte_fused_topk_with_score_function_backward(const NVTETensor routing_map,
  *  \param[out]    grad_logits     Gradient of logits.
  *  \param[in]     stream          CUDA stream used for the operation.
  */
-void nvte_fused_topk_with_score_function_backward_v2(const NVTETensor routing_map,
-                                                     NVTERoutingMapFormat routing_map_format,
-                                                     const NVTETensor intermediate_output,
-                                                     const NVTETensor grad_probs, int num_tokens,
-                                                     int num_experts, int topk, int use_pre_softmax,
-                                                     float scaling_factor, int score_function,
-                                                     NVTETensor grad_logits, cudaStream_t stream);
+void nvte_fused_topk_with_score_function_backward(const NVTETensor routing_map,
+                                                  NVTERoutingMapFormat routing_map_format,
+                                                  const NVTETensor intermediate_output,
+                                                  const NVTETensor grad_probs, int num_tokens,
+                                                  int num_experts, int topk, bool use_pre_softmax,
+                                                  float scaling_factor, int score_function,
+                                                  NVTETensor grad_logits, cudaStream_t stream);
+
+/*! \brief Deprecated alias for nvte_fused_topk_with_score_function_backward.
+ *
+ *  \deprecated Use nvte_fused_topk_with_score_function_backward instead.
+ */
+void nvte_fused_topk_with_score_function_backward_v2(
+    const NVTETensor routing_map, NVTERoutingMapFormat routing_map_format,
+    const NVTETensor intermediate_output, const NVTETensor grad_probs, int num_tokens,
+    int num_experts, int topk, bool use_pre_softmax, float scaling_factor, int score_function,
+    NVTETensor grad_logits, cudaStream_t stream);
 
 /*! \brief Backward pass for fused topk + score function with dense top-k indices.
  *
@@ -228,7 +175,7 @@ void nvte_fused_topk_with_score_function_backward_v2(const NVTETensor routing_ma
  */
 void nvte_fused_topk_with_score_function_backward_with_indices(
     const NVTETensor topk_indices, const NVTETensor intermediate_output,
-    const NVTETensor grad_probs, int num_tokens, int num_experts, int topk, int use_pre_softmax,
+    const NVTETensor grad_probs, int num_tokens, int num_experts, int topk, bool use_pre_softmax,
     float scaling_factor, int score_function, NVTETensor grad_logits, cudaStream_t stream);
 
 /*! \brief Whether nvte_fused_topk_with_aux_loss_scores_forward/_backward support a router
@@ -239,10 +186,10 @@ void nvte_fused_topk_with_score_function_backward_with_indices(
  *  (default 16), i.e. the separate top-k kernels use their naive selection, whose tie-breaking
  *  this kernel reproduces.
  *
- *  \return 1 if supported, 0 otherwise.
+ *  \return Whether the configuration is supported.
  */
-int nvte_fused_topk_with_aux_loss_scores_is_supported(int num_experts, int topk, int num_groups,
-                                                      int group_topk, int score_function);
+bool nvte_fused_topk_with_aux_loss_scores_is_supported(int num_experts, int topk, int num_groups,
+                                                       int group_topk, int score_function);
 
 /*! \brief Single-pass router forward: top-k routing plus the auxiliary-loss scores and counts.
  *
@@ -307,28 +254,6 @@ void nvte_fused_topk_with_aux_loss_scores_backward(
     const NVTETensor grad_aux_scores, int num_tokens, int num_experts, int topk,
     float scaling_factor, int score_function, NVTETensor grad_logits, cudaStream_t stream);
 
-/*! \brief Forward pass for computing scores/routing map for auxiliary loss (deprecated).
- *
- *  \deprecated This function has been deprecated in favor of
- *              nvte_fused_score_for_moe_aux_loss_forward_v2. This entry point
- *              assumes NVTE_ROUTING_MAP_FORMAT_BYTEMAP.
- *
- *  \param[in]     logits          Logits from the gating GEMM.
- *  \param[in]     num_tokens      Number of tokens.
- *  \param[in]     num_experts     Number of experts.
- *  \param[in]     topk            Topk value.
- *  \param[in]     score_function  Score function, 0: sigmoid, 1: softmax, 2: sqrtsoftplus.
- *  \param[out]    scores          Output tensor for scores.
- *  \param[out]    routing_map     Output tensor for routing map (BYTEMAP layout).
- *  \param[in]     intermediate_output  Intermediate output from the forward pass. (Softmax/sigmoid output)
- *  \param[in]     stream          CUDA stream used for the operation.
- */
-void nvte_fused_score_for_moe_aux_loss_forward(const NVTETensor logits, int num_tokens,
-                                               int num_experts, int topk, int score_function,
-                                               NVTETensor scores, NVTETensor routing_map,
-                                               const NVTETensor intermediate_output,
-                                               cudaStream_t stream);
-
 /*! \brief Forward pass for computing scores/routing map for auxiliary loss.
  *
  *  \param[in]     logits          Logits from the gating GEMM.
@@ -343,6 +268,17 @@ void nvte_fused_score_for_moe_aux_loss_forward(const NVTETensor logits, int num_
  *                                    output layout.
  *  \param[in]     intermediate_output  Intermediate output from the forward pass. (Softmax/sigmoid output)
  *  \param[in]     stream          CUDA stream used for the operation.
+ */
+void nvte_fused_score_for_moe_aux_loss_forward(const NVTETensor logits, int num_tokens,
+                                               int num_experts, int topk, int score_function,
+                                               NVTETensor scores, NVTETensor routing_map,
+                                               NVTERoutingMapFormat routing_map_format,
+                                               const NVTETensor intermediate_output,
+                                               cudaStream_t stream);
+
+/*! \brief Deprecated alias for nvte_fused_score_for_moe_aux_loss_forward.
+ *
+ *  \deprecated Use nvte_fused_score_for_moe_aux_loss_forward instead.
  */
 void nvte_fused_score_for_moe_aux_loss_forward_v2(const NVTETensor logits, int num_tokens,
                                                   int num_experts, int topk, int score_function,
@@ -367,44 +303,7 @@ void nvte_fused_score_for_moe_aux_loss_backward(const NVTETensor intermediate_ou
                                                 int num_experts, int topk, int score_function,
                                                 NVTETensor grad_logits, cudaStream_t stream);
 
-/*! \brief Forward pass for auxiliary loss. Host-int total_num_tokens path:
- *  the coefficient is folded on the host and passed as a kernel argument.
- *  This legacy entrypoint uses an atomic reduction and is not deterministic.
- *  Prefer :c:func:`nvte_fused_moe_aux_loss_forward_v2` for new callers.
- *
- *  \param[in]     probs              Probabilities from the forward pass.
- *  \param[in]     tokens_per_expert  Number of tokens per expert.
- *  \param[in]     total_num_tokens   Number of total tokens. Used in seq/global aux loss.
- *  \param[in]     num_experts        Number of experts.
- *  \param[in]     num_rows           Number of rows of probs.
- *  \param[in]     num_cols           Number of columns of probs.
- *  \param[in]     topk               Topk value.
- *  \param[in]     coeff              Coefficient.
- *  \param[out]    aux_loss           Output GPU scalar for auxiliary loss.
- *  \param[out]    Const_buf          Two FP32 elements: backward coefficient and forward sum.
- *  \param[in]     stream             CUDA stream used for the operation.
- */
-void nvte_fused_moe_aux_loss_forward(const NVTETensor probs, const NVTETensor tokens_per_expert,
-                                     int total_num_tokens, int num_experts, int num_rows,
-                                     int num_cols, int topk, float coeff, NVTETensor aux_loss,
-                                     NVTETensor Const_buf, cudaStream_t stream);
-
-/*! \brief Forward pass for auxiliary loss. Device-tensor total_num_tokens path:
- *  the coefficient is computed on device from a 0-dim int64 GPU tensor so its
- *  value stays dynamic across CUDA Graph replays. This legacy entrypoint uses
- *  an atomic reduction. Prefer :c:func:`nvte_fused_moe_aux_loss_forward_graph_safe_v2`.
- *
- *  \param[in]     total_num_tokens   0-dim int64 GPU tensor with the total token count.
- *  Other parameters as in :c:func:`nvte_fused_moe_aux_loss_forward`.
- */
-void nvte_fused_moe_aux_loss_forward_graph_safe(const NVTETensor probs,
-                                                const NVTETensor tokens_per_expert,
-                                                const NVTETensor total_num_tokens, int num_experts,
-                                                int num_rows, int num_cols, int topk, float coeff,
-                                                NVTETensor aux_loss, NVTETensor Const_buf,
-                                                cudaStream_t stream);
-
-/*! \brief Deterministic forward pass for auxiliary loss, with a host token count.
+/*! \brief Forward pass for auxiliary loss, with a host token count.
  *
  *  Each CTA writes an FP32 partial sum into workspace, then a second kernel
  *  reduces these values in a fixed order. Repeated execution with identical
@@ -419,8 +318,28 @@ void nvte_fused_moe_aux_loss_forward_graph_safe(const NVTETensor probs,
  *  Workspace contents are overwritten and need no initialization. Storage must
  *  remain valid through the queued forward kernels, but is not saved for backward.
  *
- *  \param[in,out] workspace  Temporary buffer, or an empty tensor to query its metadata.
- *  Other parameters as in :c:func:`nvte_fused_moe_aux_loss_forward`.
+ *  \param[in]     probs              Probabilities from the forward pass.
+ *  \param[in]     tokens_per_expert  Number of tokens per expert.
+ *  \param[in]     total_num_tokens   Number of total tokens. Used in seq/global aux loss.
+ *  \param[in]     num_experts        Number of experts.
+ *  \param[in]     num_rows           Number of rows of probs.
+ *  \param[in]     num_cols           Number of columns of probs.
+ *  \param[in]     topk               Topk value.
+ *  \param[in]     coeff              Coefficient.
+ *  \param[out]    aux_loss           Output GPU scalar for auxiliary loss.
+ *  \param[out]    Const_buf          Two FP32 elements: backward coefficient and forward sum.
+ *  \param[in,out] workspace          Temporary buffer, or an empty tensor to query its metadata.
+ *  \param[in]     stream             CUDA stream used for the operation.
+ */
+void nvte_fused_moe_aux_loss_forward(const NVTETensor probs, const NVTETensor tokens_per_expert,
+                                     int total_num_tokens, int num_experts, int num_rows,
+                                     int num_cols, int topk, float coeff, NVTETensor aux_loss,
+                                     NVTETensor Const_buf, NVTETensor workspace,
+                                     cudaStream_t stream);
+
+/*! \brief Deprecated alias for nvte_fused_moe_aux_loss_forward.
+ *
+ *  \deprecated Use nvte_fused_moe_aux_loss_forward instead.
  */
 void nvte_fused_moe_aux_loss_forward_v2(const NVTETensor probs, const NVTETensor tokens_per_expert,
                                         int total_num_tokens, int num_experts, int num_rows,
@@ -428,13 +347,27 @@ void nvte_fused_moe_aux_loss_forward_v2(const NVTETensor probs, const NVTETensor
                                         NVTETensor Const_buf, NVTETensor workspace,
                                         cudaStream_t stream);
 
-/*! \brief Deterministic forward with a device-tensor token count.
+/*! \brief Forward pass for auxiliary loss, with a device-tensor token count.
  *
  *  total_num_tokens is a 0-dim int64 GPU tensor and may change between CUDA
  *  Graph replays. Its value is never read on the host or used to size workspace.
  *  Both the loss and saved backward coefficient are refreshed on each replay.
- *  Workspace requirements and lifetime follow :c:func:`nvte_fused_moe_aux_loss_forward_v2`.
- *  Other parameters as in :c:func:`nvte_fused_moe_aux_loss_forward_graph_safe`.
+ *  The reduction and workspace requirements follow
+ *  :c:func:`nvte_fused_moe_aux_loss_forward`.
+ *
+ *  \param[in]     total_num_tokens   0-dim int64 GPU tensor with the total token count.
+ *  Other parameters as in :c:func:`nvte_fused_moe_aux_loss_forward`.
+ */
+void nvte_fused_moe_aux_loss_forward_graph_safe(const NVTETensor probs,
+                                                const NVTETensor tokens_per_expert,
+                                                const NVTETensor total_num_tokens, int num_experts,
+                                                int num_rows, int num_cols, int topk, float coeff,
+                                                NVTETensor aux_loss, NVTETensor Const_buf,
+                                                NVTETensor workspace, cudaStream_t stream);
+
+/*! \brief Deprecated alias for nvte_fused_moe_aux_loss_forward_graph_safe.
+ *
+ *  \deprecated Use nvte_fused_moe_aux_loss_forward_graph_safe instead.
  */
 void nvte_fused_moe_aux_loss_forward_graph_safe_v2(
     const NVTETensor probs, const NVTETensor tokens_per_expert, const NVTETensor total_num_tokens,

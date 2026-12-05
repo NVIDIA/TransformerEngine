@@ -915,12 +915,11 @@ class FusedAuxLoss(torch.autograd.Function):
         num_experts: int,
         topk: int,
         coeff: float,
-        deterministic: bool,
     ):
         # pylint: disable=missing-function-docstring
         num_rows = probs.size(0)
         num_cols = probs.size(1)
-        workspace = _get_moe_aux_loss_workspace(probs.device) if deterministic else None
+        workspace = _get_moe_aux_loss_workspace(probs.device)
         if isinstance(total_num_tokens, torch.Tensor):
             aux_loss, Const_buf = tex.fused_moe_aux_loss_fwd_graph_safe(
                 probs=probs,
@@ -931,7 +930,6 @@ class FusedAuxLoss(torch.autograd.Function):
                 num_cols=num_cols,
                 topk=topk,
                 coeff=coeff,
-                deterministic=deterministic,
                 workspace=workspace,
             )
         else:
@@ -944,7 +942,6 @@ class FusedAuxLoss(torch.autograd.Function):
                 num_cols=num_cols,
                 topk=topk,
                 coeff=coeff,
-                deterministic=deterministic,
                 workspace=workspace,
             )
         ctx.save_for_backward(Const_buf, tokens_per_expert)
@@ -963,7 +960,7 @@ class FusedAuxLoss(torch.autograd.Function):
             num_cols=ctx.num_cols,
             grad_aux_loss=grad_aux_loss,
         )
-        return grad_probs, None, None, None, None, None, None
+        return grad_probs, None, None, None, None, None
 
 
 def fused_moe_aux_loss(
@@ -973,10 +970,9 @@ def fused_moe_aux_loss(
     num_experts: int,
     topk: int,
     coeff: float,
-    deterministic: bool = False,
+    deterministic: Optional[bool] = None,
 ) -> torch.Tensor:
-    """
-    Fused MoE aux loss.
+    """Fused MoE aux loss.
     Supports ``torch.compile(fullgraph=True)`` with either form of ``total_num_tokens``.
 
     Parameters
@@ -994,8 +990,9 @@ def fused_moe_aux_loss(
     topk : int
     coeff : float
         the coefficient of the aux loss.
-    deterministic : bool, default = False
-        Use a fixed-order two-stage FP32 reduction instead of atomic accumulation.
+    deterministic : bool, optional
+        Deprecated and has no effect.
+        The loss is computed with a fixed-order two-stage FP32 reduction.
         Repeated calls with identical inputs on the same hardware and software
         are bitwise reproducible. Results may differ from other reduction orders.
         Eager calls reuse scratch per device and stream; CUDA Graph capture uses
@@ -1006,16 +1003,22 @@ def fused_moe_aux_loss(
     aux_loss : torch.Tensor.
         A scalar tensor in the same dtype as the "probs".
     """
+    if deterministic is not None:
+        warnings.warn(
+            "The deterministic argument of fused_moe_aux_loss is deprecated and has no effect "
+            "because the aux loss is always computed deterministically. It will be removed in a "
+            "future release.",
+            category=DeprecationWarning,
+            stacklevel=2,
+        )
     if torch.compiler.is_compiling():
         token_count = total_num_tokens if isinstance(total_num_tokens, torch.Tensor) else None
         count = 0 if token_count is not None else total_num_tokens
         aux_loss, _ = _aux_loss_forward(
-            probs, tokens_per_expert, count, token_count, num_experts, topk, coeff, deterministic
+            probs, tokens_per_expert, count, token_count, num_experts, topk, coeff
         )
         return aux_loss
-    return FusedAuxLoss.apply(
-        probs, tokens_per_expert, total_num_tokens, num_experts, topk, coeff, deterministic
-    )
+    return FusedAuxLoss.apply(probs, tokens_per_expert, total_num_tokens, num_experts, topk, coeff)
 
 
 def _routing_map_fake(logits, routing_map_format):
@@ -1417,12 +1420,9 @@ def _aux_loss_forward(
     num_experts: int,
     topk: int,
     coeff: float,
-    deterministic: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     with torch.cuda.device(probs.device):
-        workspace = (
-            _get_moe_aux_loss_workspace(probs.device, cache=False) if deterministic else None
-        )
+        workspace = _get_moe_aux_loss_workspace(probs.device, cache=False)
         if token_count is not None:
             return tex.fused_moe_aux_loss_fwd_graph_safe(
                 probs,
@@ -1433,7 +1433,6 @@ def _aux_loss_forward(
                 probs.shape[1],
                 topk,
                 coeff,
-                deterministic,
                 workspace,
             )
         return tex.fused_moe_aux_loss_fwd(
@@ -1445,7 +1444,6 @@ def _aux_loss_forward(
             probs.shape[1],
             topk,
             coeff,
-            deterministic,
             workspace,
         )
 
@@ -1459,9 +1457,8 @@ def _aux_loss_forward_fake(
     num_experts,
     topk,
     coeff,
-    deterministic,
 ):
-    del tokens_per_expert, total_num_tokens, token_count, num_experts, topk, coeff, deterministic
+    del tokens_per_expert, total_num_tokens, token_count, num_experts, topk, coeff
     return probs.new_empty(()), probs.new_empty((2,), dtype=torch.float32)
 
 
@@ -1486,7 +1483,7 @@ def _aux_loss_backward_fake(const_buf, tokens_per_expert, num_rows, num_cols, gr
 
 
 def _aux_loss_setup_context(ctx, inputs, output):
-    probs, tokens_per_expert, _, _, _, _, _, _ = inputs
+    probs, tokens_per_expert, _, _, _, _, _ = inputs
     _, const_buf = output
     ctx.num_rows, ctx.num_cols = probs.shape
     ctx.mark_non_differentiable(const_buf)
@@ -1498,7 +1495,7 @@ def _aux_loss_autograd(ctx, grad_aux_loss, _grad_const):
     grad_probs = _aux_loss_backward(
         const_buf, tokens_per_expert, ctx.num_rows, ctx.num_cols, grad_aux_loss
     )
-    return grad_probs, None, None, None, None, None, None, None
+    return grad_probs, None, None, None, None, None, None
 
 
 _aux_loss_forward.register_autograd(_aux_loss_autograd, setup_context=_aux_loss_setup_context)

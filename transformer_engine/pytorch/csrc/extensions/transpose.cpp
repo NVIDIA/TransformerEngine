@@ -141,11 +141,11 @@ void nvfp4_expand_scale_to_fp8(at::Tensor input, at::Tensor output, int64_t tile
   auto output_cu = makeTransformerEngineTensor(
       output.data_ptr(), std::vector<size_t>{out_shape[0], out_shape[1]}, DType::kByte);
 
-  nvte_nvfp4_expand_scale_to_fp8_v2(
-      input_cu.data(), output_cu.data(), static_cast<size_t>(tile_rows),
-      static_cast<size_t>(tile_cols), static_cast<size_t>(rows_padded),
-      static_cast<size_t>(block_len), static_cast<NVTEDType>(scale_dtype),
-      at::cuda::getCurrentCUDAStream());
+  nvte_nvfp4_expand_scale_to_fp8(input_cu.data(), output_cu.data(), static_cast<size_t>(tile_rows),
+                                 static_cast<size_t>(tile_cols), static_cast<size_t>(rows_padded),
+                                 static_cast<size_t>(block_len),
+                                 static_cast<NVTEDType>(scale_dtype),
+                                 at::cuda::getCurrentCUDAStream());
 }
 
 void nvfp4_compute_per_block_scale(at::Tensor block_amax, at::Tensor scale, at::Tensor global_amax,
@@ -163,9 +163,9 @@ void nvfp4_compute_per_block_scale(at::Tensor block_amax, at::Tensor scale, at::
   auto scale_cu = makeTransformerEngineTensor(scale);
   auto global_amax_cu = makeTransformerEngineTensor(global_amax);
 
-  nvte_nvfp4_compute_per_block_scale_v2(block_amax_cu.data(), scale_cu.data(),
-                                        global_amax_cu.data(), static_cast<NVTEDType>(scale_dtype),
-                                        at::cuda::getCurrentCUDAStream());
+  nvte_nvfp4_compute_per_block_scale(block_amax_cu.data(), scale_cu.data(), global_amax_cu.data(),
+                                     static_cast<NVTEDType>(scale_dtype),
+                                     at::cuda::getCurrentCUDAStream());
 }
 
 void nvfp4_fused_scale(at::Tensor block_amax, at::Tensor global_amax, at::Tensor per_block_scale,
@@ -193,11 +193,11 @@ void nvfp4_fused_scale(at::Tensor block_amax, at::Tensor global_amax, at::Tensor
   auto target_scale_cu = makeTransformerEngineTensor(target_scale);
   auto target_amax_cu = makeTransformerEngineTensor(target_amax);
 
-  nvte_nvfp4_fused_scale_v2(block_amax_cu.data(), global_amax_cu.data(), per_block_scale_cu.data(),
-                            target_scale_cu.data(), target_amax_cu.data(),
-                            static_cast<size_t>(tile_rows), static_cast<size_t>(tile_cols),
-                            static_cast<size_t>(rows_padded), static_cast<size_t>(block_len),
-                            static_cast<NVTEDType>(scale_dtype), at::cuda::getCurrentCUDAStream());
+  nvte_nvfp4_fused_scale(block_amax_cu.data(), global_amax_cu.data(), per_block_scale_cu.data(),
+                         target_scale_cu.data(), target_amax_cu.data(),
+                         static_cast<size_t>(tile_rows), static_cast<size_t>(tile_cols),
+                         static_cast<size_t>(rows_padded), static_cast<size_t>(block_len),
+                         static_cast<NVTEDType>(scale_dtype), at::cuda::getCurrentCUDAStream());
 }
 
 void nvfp4_multi_tensor_fused_scale(
@@ -248,10 +248,10 @@ void nvfp4_multi_tensor_fused_scale(
     auto target_scale_cu = makeTransformerEngineTensor(target_scale);
     auto target_amax_cu = makeTransformerEngineTensor(target_amax);
 
-    nvte_nvfp4_fused_scale_v2(
-        block_amax_cu.data(), global_amax_cu.data(), per_block_scale_cu.data(),
-        target_scale_cu.data(), target_amax_cu.data(), tile_rows, tile_cols, rows_padded,
-        static_cast<size_t>(block_len), static_cast<NVTEDType>(scale_dtype), stream);
+    nvte_nvfp4_fused_scale(block_amax_cu.data(), global_amax_cu.data(), per_block_scale_cu.data(),
+                           target_scale_cu.data(), target_amax_cu.data(), tile_rows, tile_cols,
+                           rows_padded, static_cast<size_t>(block_len),
+                           static_cast<NVTEDType>(scale_dtype), stream);
   }
 }
 
@@ -266,9 +266,9 @@ void nvfp4_compute_global_scale(at::Tensor global_amax, at::Tensor global_scale,
   auto global_amax_cu = makeTransformerEngineTensor(global_amax);
   auto global_scale_cu = makeTransformerEngineTensor(global_scale);
 
-  nvte_nvfp4_compute_global_scale_v2(global_amax_cu.data(), global_scale_cu.data(),
-                                     static_cast<NVTEDType>(scale_dtype),
-                                     at::cuda::getCurrentCUDAStream());
+  nvte_nvfp4_compute_global_scale(global_amax_cu.data(), global_scale_cu.data(),
+                                  static_cast<NVTEDType>(scale_dtype),
+                                  at::cuda::getCurrentCUDAStream());
 }
 
 at::Tensor swap_first_dims(at::Tensor tensor, std::optional<at::Tensor> out) {

@@ -165,8 +165,8 @@ void run_gemm_test(const GemmTestParams &params, bool with_C) {
   // Launch GEMM
   MatmulConfigWrapper config;
   config.set_use_split_accumulator(true);
-  nvte_cublas_gemm_v2(transa, transb, &alpha, A.data(), B.data(), &beta,
-                      with_C ? C.data() : nullptr, D.data(), workspace.data(), config, 0);
+  nvte_cublas_gemm(transa, transb, &alpha, A.data(), B.data(), &beta,
+                   with_C ? C.data() : nullptr, D.data(), workspace.data(), config, 0);
   NVTE_CHECK_CUDA(cudaDeviceSynchronize());
 
   // Check output
@@ -267,8 +267,8 @@ void run_mxfp4_mxfp8_gemm_test(const MXFP4GemmTestParams &params, Accumulation a
   Tensor B("B", B_shape, DType::kFloat8E4M3, true, false, NVTE_MXFP8_1D_SCALING);
   A.set_with_gemm_swizzled_scales(true);
   B.set_with_gemm_swizzled_scales(true);
-  nvte_quantize(A_fp32.data(), A.data(), 0);
-  nvte_quantize(B_fp32.data(), B.data(), 0);
+  nvte_quantize(A_fp32.data(), A.data(), nullptr, 0);
+  nvte_quantize(B_fp32.data(), B.data(), nullptr, 0);
 
   // Output and accumulation input
   Tensor C("C", std::vector<size_t>{n, m}, output_dtype);
@@ -288,8 +288,8 @@ void run_mxfp4_mxfp8_gemm_test(const MXFP4GemmTestParams &params, Accumulation a
   const float alpha = 2.f;
   const float beta = 0.5f;
   MatmulConfigWrapper config;
-  nvte_cublas_gemm_v2(transa, false, &alpha, A.data(), B.data(), &beta, C_arg, D.data(),
-                      workspace.data(), config, 0);
+  nvte_cublas_gemm(transa, false, &alpha, A.data(), B.data(), &beta, C_arg, D.data(),
+                   workspace.data(), config, 0);
   NVTE_CHECK_CUDA(cudaDeviceSynchronize());
 
   // Check output
@@ -365,11 +365,11 @@ TEST(GemmTest, InvalidAccumulationInput) {
   Tensor workspace("workspace", std::vector<size_t>{kWorkspaceBytes}, DType::kByte);
   const float alpha = 1.f;
   const float beta = 1.f;
-  EXPECT_THROW(nvte_cublas_gemm_v2(true, false, &alpha, A.data(), B.data(), &beta,
-                                   C_wrong_dtype.data(), D.data(), workspace.data(), nullptr, 0),
+  EXPECT_THROW(nvte_cublas_gemm(true, false, &alpha, A.data(), B.data(), &beta,
+                                C_wrong_dtype.data(), D.data(), workspace.data(), nullptr, 0),
                std::runtime_error);
-  EXPECT_THROW(nvte_cublas_gemm_v2(true, false, &alpha, A.data(), B.data(), &beta,
-                                   C_wrong_shape.data(), D.data(), workspace.data(), nullptr, 0),
+  EXPECT_THROW(nvte_cublas_gemm(true, false, &alpha, A.data(), B.data(), &beta,
+                                C_wrong_shape.data(), D.data(), workspace.data(), nullptr, 0),
                std::runtime_error);
 }
 
@@ -389,15 +389,15 @@ TEST(GemmTest, InvalidAccumulationInputWithFP8Output) {
   const float beta = 1.f;
 
   // FP8 output cannot be accumulated in-place, even if beta is zero
-  EXPECT_THROW(nvte_cublas_gemm_v2(true, false, &alpha, A.data(), B.data(), &zero, D.data(),
-                                   D.data(), workspace.data(), nullptr, 0),
+  EXPECT_THROW(nvte_cublas_gemm(true, false, &alpha, A.data(), B.data(), &zero, D.data(),
+                                D.data(), workspace.data(), nullptr, 0),
                std::runtime_error);
-  EXPECT_THROW(nvte_cublas_gemm_v2(true, false, &alpha, A.data(), B.data(), &beta, D.data(),
-                                   D.data(), workspace.data(), nullptr, 0),
+  EXPECT_THROW(nvte_cublas_gemm(true, false, &alpha, A.data(), B.data(), &beta, D.data(),
+                                D.data(), workspace.data(), nullptr, 0),
                std::runtime_error);
 
   // FP8 output requires FP16 or BF16 C
-  EXPECT_THROW(nvte_cublas_gemm_v2(true, false, &alpha, A.data(), B.data(), &beta,
-                                   C_fp32.data(), D.data(), workspace.data(), nullptr, 0),
+  EXPECT_THROW(nvte_cublas_gemm(true, false, &alpha, A.data(), B.data(), &beta,
+                                C_fp32.data(), D.data(), workspace.data(), nullptr, 0),
                std::runtime_error);
 }

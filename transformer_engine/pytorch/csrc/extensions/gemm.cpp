@@ -411,9 +411,9 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
     } else {
       // Launch GEMM, accumulating in-place if needed
       NVTE_SCOPED_GIL_RELEASE({
-        nvte_cublas_gemm_v2(transa, transb, &alpha, A_tensor.data(), B_tensor.data(), &beta.value(),
-                            accumulate ? out_tensor.data() : nullptr, out_tensor.data(),
-                            te_workspace.data(), config, main_stream);
+        nvte_cublas_gemm(transa, transb, &alpha, A_tensor.data(), B_tensor.data(), &beta.value(),
+                         accumulate ? out_tensor.data() : nullptr, out_tensor.data(),
+                         te_workspace.data(), config, main_stream);
       });
     }
   } else {

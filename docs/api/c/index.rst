@@ -14,7 +14,6 @@ directly from C/C++, without Python.
 
    transformer_engine.h <transformer_engine>
    activation.h <activation>
-   cast_transpose_noop.h <cast_transpose_noop>
    cast.h <cast>
    cudnn.h <cudnn>
    fused_attn.h <fused_attn>

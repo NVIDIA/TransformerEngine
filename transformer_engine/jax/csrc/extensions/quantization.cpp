@@ -181,7 +181,7 @@ Error_Type DBiasQuantizeFFI(cudaStream_t stream, Buffer_Type input_buf, Buffer_T
     if (is_nvfp4 && use_rht) {
       if (is_quantize_2x2x(quantize_layout)) {
         // Do regular rowwise quantization without RHT
-        nvte_quantize_v2(input_tensor.data(), output_tensor.data(), quant_config, stream);
+        nvte_quantize(input_tensor.data(), output_tensor.data(), quant_config, stream);
       }
 
       TensorWrapper out_transpose(get_nvte_scaling_mode(scaling_mode));
@@ -255,7 +255,7 @@ Error_Type DBiasQuantizeFFI(cudaStream_t stream, Buffer_Type input_buf, Buffer_T
     nvte_quantize_dbias(input_tensor.data(), output_tensor.data(), dbias_tensor.data(),
                         workspace_tensor.data(), stream);
   } else {
-    nvte_quantize_v2(input_tensor.data(), output_tensor.data(), quant_config, stream);
+    nvte_quantize(input_tensor.data(), output_tensor.data(), quant_config, stream);
   }
   return ffi_with_cuda_error_check();
 }

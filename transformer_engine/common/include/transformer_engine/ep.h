@@ -23,7 +23,6 @@
 
 #include <cuda_runtime_api.h>
 #include <stddef.h>
-#include <stdint.h>
 #include <transformer_engine/comm_window.h>
 #include <transformer_engine/transformer_engine.h>
 

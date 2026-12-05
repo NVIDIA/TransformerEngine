@@ -108,7 +108,7 @@ void nvte_multi_tensor_compute_scale_and_scale_inv_cuda(int chunk_size, NVTETens
                                                         NVTETensor **tensor_lists,
                                                         const size_t num_tensor_lists,
                                                         const size_t num_tensors_per_list,
-                                                        float max_fp8, int force_pow_2_scales,
+                                                        float max_fp8, bool force_pow_2_scales,
                                                         float epsilon, cudaStream_t stream) {
   NVTE_API_CALL(nvte_multi_tensor_compute_scale_and_scale_inv_cuda);
   using namespace transformer_engine;
