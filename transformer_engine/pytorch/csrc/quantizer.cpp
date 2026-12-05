@@ -3036,9 +3036,8 @@ void MXFP4Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
   if (noop_flag) {
     quant_config.set_noop_tensor(noop_flag->data());
   }
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
-  });
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
 }
 
 std::vector<size_t> MXFP4Quantizer::get_scale_shape(const std::vector<size_t>& shape,
