@@ -11,6 +11,7 @@
 
 #include <array>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -22,6 +23,9 @@
 namespace {
 using namespace transformer_engine;
 using test::Tensor;
+
+using ForwardActivation = std::function<decltype(nvte_group_gelu)>;
+using BackwardActivation = std::function<decltype(nvte_group_dgelu)>;
 
 std::vector<unsigned char> read_bytes(void *data, size_t bytes) {
   std::vector<unsigned char> result(bytes);
@@ -122,15 +126,10 @@ TEST_P(GroupedWorkspaceConcurrency, ConcurrentStreamsMatchSerialResults) {
   if (test::getDeviceComputeCapability() < test::blackwellComputeCapability) GTEST_SKIP();
   const int operation = std::get<0>(GetParam());
   const bool capture = std::get<1>(GetParam());
-  using Forward = void (*)(NVTEGroupedTensor, NVTEGroupedTensor, NVTETensor, cudaStream_t);
-  using Backward =
-      void (*)(NVTEGroupedTensor, NVTEGroupedTensor, NVTEGroupedTensor, NVTETensor, cudaStream_t);
-  const std::array<Forward, 5> forward = {nvte_group_gelu_v2, nvte_group_silu_v2,
-                                          nvte_group_relu_v2, nvte_group_qgelu_v2,
-                                          nvte_group_srelu_v2};
-  const std::array<Backward, 5> backward = {nvte_group_dgelu_v2, nvte_group_dsilu_v2,
-                                            nvte_group_drelu_v2, nvte_group_dqgelu_v2,
-                                            nvte_group_dsrelu_v2};
+  const std::array<ForwardActivation, 5> forward = {
+      nvte_group_gelu, nvte_group_silu, nvte_group_relu, nvte_group_qgelu, nvte_group_srelu};
+  const std::array<BackwardActivation, 5> backward = {
+      nvte_group_dgelu, nvte_group_dsilu, nvte_group_drelu, nvte_group_dqgelu, nvte_group_dsrelu};
   std::array<std::unique_ptr<GroupData>, kStreams> data;
   std::array<cudaStream_t, kStreams> streams{};
   std::array<cudaGraph_t, kStreams> graphs{};
@@ -246,18 +245,15 @@ INSTANTIATE_TEST_SUITE_P(OperatorTest, GroupedWorkspaceConcurrency,
 TEST(GroupedWorkspaceValidation, BackwardRejectsMissingWorkspace) {
   if (test::getDeviceComputeCapability() < test::blackwellComputeCapability) GTEST_SKIP();
   GroupData data(0);
-  using Backward = void (*)(NVTEGroupedTensor, NVTEGroupedTensor, NVTEGroupedTensor, cudaStream_t);
-  const std::array<Backward, 5> backward = {nvte_group_dgelu, nvte_group_dsilu, nvte_group_drelu,
-                                          nvte_group_dqgelu, nvte_group_dsrelu};
+  const std::array<BackwardActivation, 5> backward = {
+      nvte_group_dgelu, nvte_group_dsilu, nvte_group_drelu, nvte_group_dqgelu, nvte_group_dsrelu};
   for (size_t i = 0; i < backward.size(); ++i) {
     SCOPED_TRACE(i);
     try {
-      backward[i](data.input.data(), data.input.data(), data.output.data(), 0);
+      backward[i](data.input.data(), data.input.data(), data.output.data(), nullptr, 0);
       FAIL() << "Expected an error for missing workspace.";
     } catch (const std::runtime_error &error) {
-      EXPECT_NE(std::string(error.what()).find("byte workspace, but no workspace was provided."),
-                std::string::npos)
-          << error.what();
+      EXPECT_NE(std::string(error.what()).find("Invalid tensor."), std::string::npos) << error.what();
     }
   }
 }
@@ -333,12 +329,11 @@ TEST_P(GroupedWorkspaceQuery, RejectsUnsupportedActivationOnExecution) {
   }
   QueryData data(GetParam());
   Tensor storage("query_workspace", std::vector<size_t>{1}, DType::kByte);
-  const std::array<void (*)(NVTEGroupedTensor, NVTEGroupedTensor, NVTETensor, cudaStream_t), 5>
-      forward{nvte_group_gelu_v2, nvte_group_silu_v2, nvte_group_relu_v2, nvte_group_qgelu_v2,
-              nvte_group_srelu_v2};
+  const std::array<ForwardActivation, 5> forward = {
+      nvte_group_gelu, nvte_group_silu, nvte_group_relu, nvte_group_qgelu, nvte_group_srelu};
   for (size_t i = 0; i < forward.size(); ++i) {
     SCOPED_TRACE(i);
-    const auto operation = forward[i];
+    const auto &operation = forward[i];
     TensorWrapper execution(storage.rowwise_dptr(), std::vector<size_t>{1}, DType::kByte);
     EXPECT_THROW(operation(data.input.data(), data.output.data(), execution.data(), 0),
                  std::runtime_error);
