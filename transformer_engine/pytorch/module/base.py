@@ -3,6 +3,7 @@
 # See LICENSE for license information.
 
 """Base modules and utilities for TransformerEngine PyTorch API"""
+
 import functools
 import io
 import math
@@ -63,6 +64,7 @@ from ..tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
 from ..tensor.storage.mxfp4_tensor_storage import MXFP4TensorStorage
 from ..tensor.storage.nvfp4_tensor_storage import NVFP4TensorStorage
 from ..tensor.storage.hybrid_tensor_storage import HybridQuantizedTensorStorage
+from ..tensor.storage.grouped_tensor_storage import GroupedTensorStorage
 from ..utils import (
     is_non_tn_fp8_gemm_supported,
     torch_get_autocast_gpu_dtype,
@@ -1132,7 +1134,7 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         snapshots = {
             name: (param, dict(param.__dict__))
             for name, param in self._parameters.items()
-            if isinstance(param, QuantizedTensorStorage)
+            if isinstance(param, (QuantizedTensorStorage, GroupedTensorStorage))
         }
         out = super()._apply(*args, **kwargs)
         for name, (old_param, attrs) in snapshots.items():
