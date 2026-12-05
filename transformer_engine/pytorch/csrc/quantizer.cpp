@@ -3037,7 +3037,7 @@ void MXFP4Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
     quant_config.set_noop_tensor(noop_flag->data());
   }
   NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize_v2(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
+    nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
   });
 }
 

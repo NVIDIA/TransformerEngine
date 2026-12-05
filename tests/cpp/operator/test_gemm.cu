@@ -267,8 +267,8 @@ void run_mxfp4_mxfp8_gemm_test(const MXFP4GemmTestParams &params, Accumulation a
   Tensor B("B", B_shape, DType::kFloat8E4M3, true, false, NVTE_MXFP8_1D_SCALING);
   A.set_with_gemm_swizzled_scales(true);
   B.set_with_gemm_swizzled_scales(true);
-  nvte_quantize(A_fp32.data(), A.data(), 0);
-  nvte_quantize(B_fp32.data(), B.data(), 0);
+  nvte_quantize(A_fp32.data(), A.data(), nullptr, 0);
+  nvte_quantize(B_fp32.data(), B.data(), nullptr, 0);
 
   // Output and accumulation input
   Tensor C("C", std::vector<size_t>{n, m}, output_dtype);
@@ -288,8 +288,8 @@ void run_mxfp4_mxfp8_gemm_test(const MXFP4GemmTestParams &params, Accumulation a
   const float alpha = 2.f;
   const float beta = 0.5f;
   MatmulConfigWrapper config;
-  nvte_cublas_gemm_v2(transa, false, &alpha, A.data(), B.data(), &beta, C_arg, D.data(),
-                      workspace.data(), config, 0);
+  nvte_cublas_gemm(transa, false, &alpha, A.data(), B.data(), &beta, C_arg, D.data(),
+                   workspace.data(), config, 0);
   NVTE_CHECK_CUDA(cudaDeviceSynchronize());
 
   // Check output

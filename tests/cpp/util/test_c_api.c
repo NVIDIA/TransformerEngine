@@ -140,16 +140,16 @@ void call_every_c_api_function(void) {
   nvte_ep_shutdown();
   nvte_ep_handle_mem_size(NULL);
   nvte_ep_prepare(NULL, NULL, NULL, NULL, NULL, NULL);
-  nvte_ep_dispatch(NULL, NULL, NULL, window, NULL, window, NULL, window, NULL, window, NULL);
+  nvte_ep_dispatch(NULL, NULL, NULL, window, NULL, window, NULL, window, NULL, window, NULL, NULL);
   nvte_ep_dispatch_v2(NULL, NULL, NULL, window, NULL, window, NULL, window, NULL, window, NULL,
                       NULL);
   nvte_ep_prepare_and_dispatch(NULL, NULL, NULL, window, NULL, window, NULL, window, NULL, window,
                                NULL, NULL, NULL, NULL);
-  nvte_ep_combine(NULL, NULL, window, NULL, NULL);
+  nvte_ep_combine(NULL, NULL, window, NULL, NULL, NULL);
   nvte_ep_combine_v2(NULL, NULL, window, NULL, NULL, NULL);
-  nvte_ep_dispatch_bwd(NULL, NULL, window, NULL, window, NULL, NULL, NULL);
+  nvte_ep_dispatch_bwd(NULL, NULL, window, NULL, window, NULL, NULL, NULL, NULL);
   nvte_ep_dispatch_bwd_v2(NULL, NULL, window, NULL, window, NULL, NULL, NULL, NULL);
-  nvte_ep_combine_bwd(NULL, NULL, window, NULL, window, NULL);
+  nvte_ep_combine_bwd(NULL, NULL, window, NULL, window, NULL, NULL);
   nvte_ep_combine_bwd_v2(NULL, NULL, window, NULL, window, NULL, NULL);
 
   /* fused_attn.h */
@@ -157,24 +157,6 @@ void call_every_c_api_function(void) {
   nvte_get_qkv_format(0);
   nvte_get_q_format(0);
   nvte_get_kv_format(0);
-  nvte_create_fused_attn_config();
-  nvte_destroy_fused_attn_config(NULL);
-  nvte_get_fused_attn_config_attribute(NULL, 0, NULL, 0, NULL);
-  nvte_set_fused_attn_config_attribute(NULL, 0, NULL, 0);
-  nvte_create_fused_attn_fwd_params();
-  nvte_destroy_fused_attn_fwd_params(NULL);
-  nvte_get_fused_attn_fwd_params_attribute(NULL, 0, NULL, 0, NULL);
-  nvte_set_fused_attn_fwd_params_attribute(NULL, 0, NULL, 0);
-  nvte_create_fused_attn_bwd_params();
-  nvte_destroy_fused_attn_bwd_params(NULL);
-  nvte_get_fused_attn_bwd_params_attribute(NULL, 0, NULL, 0, NULL);
-  nvte_set_fused_attn_bwd_params_attribute(NULL, 0, NULL, 0);
-  nvte_get_fused_attn_backend(NULL, NULL);
-  nvte_get_fused_attn_backend_v2(NULL, NULL);
-  nvte_fused_attn_fwd(NULL);
-  nvte_fused_attn_fwd_v2(NULL);
-  nvte_fused_attn_bwd(NULL);
-  nvte_fused_attn_bwd_v2(NULL);
   nvte_populate_rng_state_async(NULL, NULL, 0, 0, 0, NULL);
   nvte_get_runtime_num_segments(NULL, NULL, 0, NULL);
   nvte_cu_seqlens_to_actual_seqlens(NULL, NULL, NULL, NULL, NULL);
