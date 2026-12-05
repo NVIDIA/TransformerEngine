@@ -21,6 +21,8 @@ import transformer_engine_torch as tex
 nvfp4_available, reason_for_no_nvfp4 = te.is_nvfp4_available(return_reason=True)
 
 # The NVFP4 partial-cast API is only compiled with CUDA 12.8+ and only runs on Blackwell.
+if torch.version.cuda is None or tuple(map(int, torch.version.cuda.split(".")[:2])) < (12, 8):
+    nvfp4_available, reason_for_no_nvfp4 = False, "NVFP4 partial cast requires a CUDA 12.8+ build."
 pytestmark = pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
 
 BLOCK_LEN = 16
