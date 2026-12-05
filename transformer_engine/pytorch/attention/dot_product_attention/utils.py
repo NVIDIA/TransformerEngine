@@ -573,6 +573,7 @@ def get_attention_backend(
     cp_size_a2a = attention_params.cp_size_a2a
     deterministic = attention_params.deterministic
     is_training = attention_params.is_training
+    requires_backward = attention_params.requires_backward
     fp8 = attention_params.fp8
     fp8_meta = attention_params.fp8_meta
     inference_params = attention_params.inference_params
@@ -1243,6 +1244,22 @@ def get_attention_backend(
 
     # Filter: Dropout
     if attention_dropout != 0.0:
+        if (
+            use_flash_attention_2
+            and device_compute_capability[0] == 12
+            and head_dim_qk > 192
+            and is_training
+            and requires_backward
+        ):
+            # FA2's large-head dropout backward exceeds SM12x shared memory
+            # and can return without writing gradients (flash-attention #3053).
+            logger.debug(
+                "Disabling FlashAttention 2 dropout backward for head dimension %d. "
+                "The kernel exceeds the SM12x shared-memory limit and can leave gradients "
+                "unwritten.",
+                head_dim_qk,
+            )
+            use_flash_attention_2 = False
         if use_flash_attention_3 and FlashAttentionUtils.v3_is_installed:
             logger.debug("Disabling FlashAttention 3 for dropout")
             use_flash_attention_3 = False
