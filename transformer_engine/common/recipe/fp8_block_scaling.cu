@@ -10,6 +10,7 @@
 
 #include "../common.h"
 #include "../utils.cuh"
+#include "partial_cast.h"
 
 namespace transformer_engine {
 namespace fp8_block_scaling_recipe {
@@ -186,11 +187,18 @@ void fp8_block_scaling_compute_partial_amax(const Tensor inp, Tensor amax, size_
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
-void fp8_block_scaling_partial_cast(const Tensor inp, Tensor out, const Tensor scale, size_t h,
-                                    size_t w, size_t scale_stride_h, size_t scale_stride_w,
-                                    size_t start_offset, size_t block_len, const DType out_dtype,
-                                    cudaStream_t stream) {
-  NVTE_CHECK(block_len == 128, "Currently only block_len = 128 is supported");
+void partial_cast(const Tensor &inp, Tensor &out, size_t h, size_t w, size_t start_offset,
+                  cudaStream_t stream) {
+  const auto &scale = out.scale;
+  NVTE_CHECK(out.dtype() == DType::kFloat8E4M3 || out.dtype() == DType::kFloat8E5M2,
+             "Block FP8 output must be E4M3 or E5M2");
+  NVTE_CHECK(scale.dptr != nullptr && scale.dtype == DType::kFloat32,
+             "Block FP8 encoding scales must be float32");
+  NVTE_CHECK(scale.shape.size() == 2 && scale.shape[0] >= DIVUP<size_t>(h, kTileDim) &&
+                 scale.shape[1] >= DIVUP<size_t>(w, kTileDim),
+             "Invalid block FP8 scale shape");
+  const size_t scale_stride_h = scale.shape[1];
+  constexpr size_t scale_stride_w = 1;
 
   size_t len = inp.numel();
 
@@ -207,15 +215,15 @@ void fp8_block_scaling_partial_cast(const Tensor inp, Tensor out, const Tensor s
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       inp.dtype(), inp_dtype,
       TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
-          out_dtype, fp8_type,
+          out.dtype(), fp8_type,
           TRANSFORMER_ENGINE_SWITCH_CONDITION(
               w % kTileDim == 0, kWidthAligned,
               fp8_block_scaling_partial_cast_kernel<inp_dtype, fp8_type, kWidthAligned>
               <<<grid, kThreadsPerBlock, 0, stream>>>(
                   reinterpret_cast<const inp_dtype *>(inp.data.dptr),
                   reinterpret_cast<fp8_type *>(out.data.dptr),
-                  reinterpret_cast<const float *>(scale.data.dptr), scale_stride_h, scale_stride_w,
-                  h, w, start_offset, len);)))
+                  reinterpret_cast<const float *>(scale.dptr), scale_stride_h, scale_stride_w, h, w,
+                  start_offset, len);)))
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
@@ -231,17 +239,4 @@ void nvte_fp8_block_scaling_compute_partial_amax(const NVTETensor inp, NVTETenso
   fp8_block_scaling_recipe::fp8_block_scaling_compute_partial_amax(
       *convertNVTETensorCheck(inp), *convertNVTETensorCheck(amax), h, w, amax_stride_h,
       amax_stride_w, start_offset, block_len, stream);
-}
-
-void nvte_fp8_block_scaling_partial_cast(const NVTETensor inp, NVTETensor out,
-                                         const NVTETensor scale, size_t h, size_t w,
-                                         size_t scale_stride_h, size_t scale_stride_w,
-                                         size_t start_offset, size_t block_len,
-                                         const NVTEDType out_dtype, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_fp8_block_scaling_partial_cast);
-  using namespace transformer_engine;
-  fp8_block_scaling_recipe::fp8_block_scaling_partial_cast(
-      *convertNVTETensorCheck(inp), *convertNVTETensorCheck(out), *convertNVTETensorCheck(scale), h,
-      w, scale_stride_h, scale_stride_w, start_offset, block_len, static_cast<DType>(out_dtype),
-      stream);
 }
