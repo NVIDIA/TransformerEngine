@@ -57,7 +57,7 @@ from ..fuser import register_forward_backward_fusion
 from ..op import FusedOperation, FusibleOperation, OperationContext
 from .._common import (
     get_accumulate_flag_in_param,
-    get_dummy_wgrads_for_params,
+    mark_wgrads_accumulated,
     get_main_grad_from_param,
     is_quantized_tensor,
     maybe_autocast_dtype,
@@ -963,14 +963,14 @@ def _compute_grad_params(
         else:
             gemm_fn(grouped_x, grouped_dy, wgrad_output)
             # Distributed weight: reduce-scatter the wgrads into main_grad.
-            # Return discarded (see finalize_weight_grads); dummy wgrads returned below.
+            # The returned grads are discarded after finalization writes main_grad.
             if is_dist_weight:
                 finalize_weight_grads(weights, w_list)
 
-        # Need to return dummy wgrads for Megatron-LM wgrad fusion if grad is already added
-        # (wgrad fusion, or the distributed-weight reduce-scatter above) so it doesn't double-add.
+        # Return None after wgrad fusion or distributed-weight reduce-scatter has
+        # written main_grad, so autograd does not accumulate a second grad.
         if fc_op._accumulate_into_main_grad or is_dist_weight:
-            w_list = get_dummy_wgrads_for_params(weights)
+            w_list = mark_wgrads_accumulated(weights)
         elif delay_wgrad:
             w_list = [None] if fc_op.single_grouped_weight else [None] * num_groups
 
@@ -1085,8 +1085,12 @@ def fuse_grouped_mlp_ops(
         if recipe.disable_rht:
             # Graph-safe grouped quantize is only supported with RHT
             return ops
-        if recipe.row_scaled_activation or recipe.nvfp4_4over6 != "none":
-            # 4over6 doesn't used fused kernels
+        if (
+            recipe.row_scaled_activation
+            or recipe.row_scaled_weight
+            or recipe.nvfp4_4over6 != "none"
+        ):
+            # Row-scaled NVFP4 and 4over6 don't use fused kernels
             return ops
         if recipe.fp8_format == RecipeFormat.UE5M3:
             # cuDNN has no SReLU support for UE5M3 for now
@@ -2708,6 +2712,8 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 fc2_dactivation_kwargs["b_major"] = "k" if use_nvfp4 else "n"
 
         fc2_dgrad_kernel_out = dactivation_kernel(**fc2_dactivation_kwargs)
+        del fc2_dactivation_kwargs, fc2_dy_data, fc2_dy_scales
+        clear_tensor_data(activation_in, activation_in._base)
 
         if use_nvfp4:
             fc1_dy_bf16 = fc2_dgrad_kernel_out["d_row_tensor"]
@@ -2886,18 +2892,28 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             use_dense_single_group=use_dense_single_group,
         )
 
-        # Clear FC2 input tensor if possible
-        if grouped_fc2_x is not None and not (
+        # Clear FC2 input and grad output tensors if possible
+        if not (
             fc2_ctx.weight_requires_grad
             and fc2_op.wgrad_store is not None
             and fc2_op.wgrad_store.delay_wgrad_compute()
         ):
-            clear_tensor_data(
-                grouped_fc2_x.rowwise_data,
-                grouped_fc2_x.columnwise_data,
-                grouped_fc2_x.scale_inv,
-                grouped_fc2_x.columnwise_scale_inv,
-            )
+            if grouped_fc2_x is not None:
+                clear_tensor_data(
+                    grouped_fc2_x.rowwise_data,
+                    grouped_fc2_x.columnwise_data,
+                    grouped_fc2_x.scale_inv,
+                    grouped_fc2_x.columnwise_scale_inv,
+                )
+            if isinstance(grad_output, GroupedTensor):
+                clear_tensor_data(grouped_fc2_dy)
+            else:
+                clear_tensor_data(
+                    grouped_fc2_dy.rowwise_data,
+                    grouped_fc2_dy.columnwise_data,
+                    grouped_fc2_dy.scale_inv,
+                    grouped_fc2_dy.columnwise_scale_inv,
+                )
 
         # FC1 dgrad GEMM
         grad_input = None
