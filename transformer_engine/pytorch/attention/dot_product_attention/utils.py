@@ -971,12 +971,14 @@ def get_attention_backend(
     # Flash v4 | FP16/BF16      | TODO            | sm80+        | bshd,sbhd,thd | TODO
     # Unfused  | FP32/FP16/BF16 | non-paged/paged | all          | bshd,sbhd,thd | >= 1
     if inference_params is not None:
-        # Temporarily disabling fused attention for kv caching for sm89/sm12x irrespective of
-        # cuDNN version until the cuDNN bug is resolved.
-        if device_compute_capability == (8, 9) or is_sm12x:
-            logger.debug("Disabling FusedAttention for KV caching for sm89/sm12x")
+        # SM120 is qualified on cuDNN 9.28+. Keep older stacks, Ada, and
+        # unqualified SM12x devices on their existing fallback paths.
+        if device_compute_capability == (8, 9) or (
+            is_sm12x and (device_compute_capability != (12, 0) or cudnn_version < (9, 28, 0))
+        ):
+            logger.debug("Disabling FusedAttention for KV caching on this device/cuDNN stack")
             use_fused_attention = False
-        # Temporarily disable FlashAttention for KV caching on sm12x
+        # Flash KV-cache remains unqualified on the SM12x family.
         if is_sm12x:
             logger.debug("Disabling FlashAttention for KV caching for sm12x")
             use_flash_attention = False
