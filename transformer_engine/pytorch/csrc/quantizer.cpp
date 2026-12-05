@@ -2749,9 +2749,8 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
     // Compute amax of input tensor. When both the row-wise and the column-wise amax are
     // allocated, the amax kernel updates both (identical values)
     kernel_out.set_amax(amax_ptr, DType::kFloat32, std::vector<size_t>{1});
-    NVTE_SCOPED_GIL_RELEASE({
-      nvte_compute_amax_with_config(input.data(), kernel_out.data(), quant_config, stream);
-    });
+    NVTE_SCOPED_GIL_RELEASE(
+        { nvte_compute_amax_with_config(input.data(), kernel_out.data(), quant_config, stream); });
     kernel_out.set_amax(rowwise_amax_ptr, DType::kFloat32, std::vector<size_t>{1});
   }
   reduce_amaxes();
