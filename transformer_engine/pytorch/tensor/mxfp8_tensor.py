@@ -356,6 +356,18 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
             return self
         raise ValueError("MXFP8Tensor does not support different memory formats!")
 
+    @staticmethod
+    def _can_copy_unswizzled_scale_rows(
+        dst_scale: torch.Tensor, src_scale: torch.Tensor, active_rows: int
+    ) -> bool:
+        """Return whether both scales contain a compatible active row prefix."""
+        return (
+            dst_scale.ndim == src_scale.ndim == 2
+            and dst_scale.shape[1] == src_scale.shape[1]
+            and dst_scale.shape[0] >= active_rows
+            and src_scale.shape[0] >= active_rows
+        )
+
     @classmethod
     def __torch_dispatch__(cls, func, types, args, kwargs=None):
         if func == aten.view.default:
@@ -395,20 +407,74 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
                     pass
                 elif src._with_gemm_swizzled_scales != dst._with_gemm_swizzled_scales:
                     pass
+                elif src._fp8_dtype != dst._fp8_dtype or src.shape != dst.shape:
+                    src_hp = src.dequantize()
+                    if src_hp.shape != dst.shape:
+                        src_hp = src_hp.expand_as(dst)
+                    return dst.quantize_(src_hp)
                 else:
-                    # src and dst match, so we can directly copy data
+                    copy_args = args[2:]
+                    copy_kwargs = kwargs or {}
+                    rowwise_rows = math.prod(dst.shape[:-1]) if dst.ndim >= 2 else None
+                    columnwise_rows = (
+                        ceil_div(rowwise_rows, MXFP8_BLOCK_SCALING_SIZE)
+                        if rowwise_rows is not None
+                        else None
+                    )
+
+                    # Validate both scale pairs before copying any buffers.
+                    scale_copies = []
+                    for dst_data, dst_scale, src_scale, active_rows in (
+                        (
+                            dst._rowwise_data,
+                            dst._rowwise_scale_inv,
+                            src._rowwise_scale_inv,
+                            rowwise_rows,
+                        ),
+                        (
+                            dst._columnwise_data,
+                            dst._columnwise_scale_inv,
+                            src._columnwise_scale_inv,
+                            columnwise_rows,
+                        ),
+                    ):
+                        if dst_data is None:
+                            continue
+                        if dst_scale.shape == src_scale.shape:
+                            scale_copies.append((dst_scale, src_scale, None))
+                        elif (
+                            not dst._with_gemm_swizzled_scales
+                            and active_rows is not None
+                            and cls._can_copy_unswizzled_scale_rows(
+                                dst_scale, src_scale, active_rows
+                            )
+                        ):
+                            scale_copies.append((dst_scale, src_scale, active_rows))
+                        else:
+                            raise RuntimeError(
+                                "Incompatible MXFP8 scale_inv shapes in copy_: "
+                                f"dst {tuple(dst_scale.shape)} vs src {tuple(src_scale.shape)} "
+                                f"for tensor shape {tuple(dst.shape)}"
+                            )
+
                     if dst._rowwise_data is not None:
-                        dst._rowwise_data.copy_(src._rowwise_data.detach(), *args[2:], **kwargs)
-                        dst._rowwise_scale_inv.copy_(
-                            src._rowwise_scale_inv.detach(), *args[2:], **kwargs
+                        dst._rowwise_data.copy_(
+                            src._rowwise_data.detach(), *copy_args, **copy_kwargs
                         )
                     if dst._columnwise_data is not None:
                         dst._columnwise_data.copy_(
-                            src._columnwise_data.detach(), *args[2:], **kwargs
+                            src._columnwise_data.detach(), *copy_args, **copy_kwargs
                         )
-                        dst._columnwise_scale_inv.copy_(
-                            src._columnwise_scale_inv.detach(), *args[2:], **kwargs
-                        )
+                    for dst_scale, src_scale, active_rows in scale_copies:
+                        src_scale = src_scale.detach()
+                        if active_rows is None:
+                            dst_scale.copy_(src_scale, *copy_args, **copy_kwargs)
+                        else:
+                            dst_scale[:active_rows].copy_(
+                                src_scale[:active_rows], *copy_args, **copy_kwargs
+                            )
+                            if dst_scale.shape[0] > active_rows:
+                                dst_scale[active_rows:].zero_()
                     return dst
 
         if func == aten.split.Tensor:
@@ -545,11 +611,11 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
             if last_dim % 16 != 0:
                 return super().__torch_dispatch__(func, types, args, kwargs)
             rowwise_scale_inv_shape = [
-                round_up_to_nearest_multiple(first_dim, 128),
+                first_dim,
                 round_up_to_nearest_multiple(ceil_div(last_dim, MXFP8_BLOCK_SCALING_SIZE), 4),
             ]
             columnwise_scale_inv_shape = [
-                round_up_to_nearest_multiple(ceil_div(first_dim, MXFP8_BLOCK_SCALING_SIZE), 4),
+                ceil_div(first_dim, MXFP8_BLOCK_SCALING_SIZE),
                 round_up_to_nearest_multiple(last_dim, 128),
             ]
             if tensor._rowwise_data is not None:
