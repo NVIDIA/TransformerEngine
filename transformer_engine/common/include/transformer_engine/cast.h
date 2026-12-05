@@ -432,11 +432,13 @@ void nvte_group_quantize_dbias_dsrelu(const NVTEGroupedTensor input,
  */
 void nvte_dequantize(const NVTETensor input, NVTETensor output, cudaStream_t stream);
 
-/*! \brief Casts input grouped tensor from reduced to higher precision.
+/*! \brief Casts an MXFP8, blockwise FP8, or NVFP4 grouped tensor to higher precision.
  *         In case of the MXFP8 dequantization, the dequantized values are stored to the rowwise
  *         data of the output tensor, regardless of whether the row- or columnwise scaling is used.
+ *         NVFP4 dequantization requires rowwise input and output data and the full maximum of
+ *         the scale dtype. The reduced 4over6 scale maximum is unsupported.
  *
- *  \param[in]     input     Input grouped FP8/MXFP8 tensor to be cast.
+ *  \param[in]     input     Input quantized grouped tensor to be cast.
  *  \param[in,out] output    Output grouped tensor.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
