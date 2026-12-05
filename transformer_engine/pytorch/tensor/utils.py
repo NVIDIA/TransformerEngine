@@ -790,10 +790,8 @@ def _cast_master_weights_to_nvfp4_2d(
         cu_amax_sizes.append(cu_amax_sizes[-1] + num_amaxes)
 
     packed_amaxes = torch.zeros(cu_amax_sizes[-1], dtype=torch.float32, device=device)
-    packed_scales = torch.zeros(cu_amax_sizes[-1], dtype=torch.float32, device=device)
 
     amaxes: List[torch.Tensor] = []
-    scales: List[torch.Tensor] = []
     global_amaxes = torch.zeros(len(params), dtype=torch.float32, device=device)
     global_amax_views: List[torch.Tensor] = [global_amaxes[i : i + 1] for i in range(len(params))]
 
@@ -808,14 +806,12 @@ def _cast_master_weights_to_nvfp4_2d(
     for i, (model_weight, master_weight, start_offset, _) in enumerate(params):
         scale_shape = tile_shapes[i]
         amax = packed_amaxes[cu_amax_sizes[i] : cu_amax_sizes[i + 1]].reshape(scale_shape)
-        scale = packed_scales[cu_amax_sizes[i] : cu_amax_sizes[i + 1]].reshape(scale_shape)
         global_amax_view = global_amax_views[i]
 
         if model_weight._rowwise_scale_inv is None:
             raise RuntimeError("model_weight._rowwise_scale_inv must not be None")
 
         amaxes.append(amax)
-        scales.append(scale)
 
         if master_weight is not None and master_weight.numel() > 0:
             if len(model_weight.shape) != 2:
@@ -867,7 +863,6 @@ def _cast_master_weights_to_nvfp4_2d(
     # Collect tensors for batched fused scale kernel
     fused_scale_block_amax_list: List[torch.Tensor] = []
     fused_scale_global_amax_list: List[torch.Tensor] = []
-    fused_scale_per_block_scale_list: List[torch.Tensor] = []
     fused_scale_target_scale_list: List[torch.Tensor] = []
     fused_scale_target_amax_list: List[torch.Tensor] = []
     fused_scale_tile_rows_list: List[int] = []
@@ -891,7 +886,6 @@ def _cast_master_weights_to_nvfp4_2d(
         amax_targets,
         params,
         amaxes,
-        scales,
         global_scale_views,
     )
     for idx, (
@@ -901,7 +895,6 @@ def _cast_master_weights_to_nvfp4_2d(
         target_amax,
         (model_weight, master_weight, start_offset, model_weight_fragment),
         block_amax,
-        per_block_decode_scale,
         global_scale,
     ) in enumerate(zipped_meta):
 
@@ -920,7 +913,6 @@ def _cast_master_weights_to_nvfp4_2d(
         if target_amax is not None:
             fused_scale_block_amax_list.append(block_amax)
             fused_scale_global_amax_list.append(global_amax_view)
-            fused_scale_per_block_scale_list.append(per_block_decode_scale)
             fused_scale_target_scale_list.append(target_scale)
             fused_scale_target_amax_list.append(target_amax)
             fused_scale_tile_rows_list.append(tile_rows)
@@ -941,7 +933,7 @@ def _cast_master_weights_to_nvfp4_2d(
 
             partial_cast_inp_list.append(master_weight)
             partial_cast_out_list.append(model_weight_fragment)
-            partial_cast_scale_list.append(per_block_decode_scale)
+            partial_cast_scale_list.append(target_scale)
             partial_cast_global_scale_list.append(global_scale)
             partial_cast_h_list.append(h)
             partial_cast_w_list.append(w)
@@ -952,7 +944,6 @@ def _cast_master_weights_to_nvfp4_2d(
         tex.nvfp4_multi_tensor_fused_scale(
             fused_scale_block_amax_list,
             fused_scale_global_amax_list,
-            fused_scale_per_block_scale_list,
             fused_scale_target_scale_list,
             fused_scale_target_amax_list,
             fused_scale_tile_rows_list,

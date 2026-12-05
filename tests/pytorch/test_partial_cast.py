@@ -9,6 +9,7 @@ import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
 from transformer_engine_torch import multi_tensor_compute_scale_inv_e8m0
 from transformer_engine.pytorch import is_mxfp8_available
+from transformer_engine.pytorch.custom_recipes.reference_nvfp4 import cast_to_fp4x2
 from transformer_engine.pytorch.optimizers.multi_tensor_apply import multi_tensor_applier
 
 
@@ -208,6 +209,47 @@ def test_mxfp8_partial_kernels_sharded(h, w, bounds, with_columnwise):
             assert (out_col == 0x5A).all()
         for out_full in (out_row_full, out_col_full):
             assert (out_full[:start] == 0x5A).all() and (out_full[end:] == 0x5A).all()
+
+
+def test_block_scaling_partial_cast():
+    """The adapter supplies typed output and encoding scales to the common API."""
+    h, w, start_offset, n = 132, 130, 126, 395
+    inp = torch.linspace(-3, 3, n, device="cuda", dtype=torch.bfloat16)
+    # Exercise the adapter's handling of the strided scale matrices supported by its API.
+    scale = torch.arange(1, 5, device="cuda", dtype=torch.float32).reshape(2, 2).T
+    # Block FP8 stores can cover an overlapping tile outside the local shard.
+    storage = torch.empty(h * w, device="cuda", dtype=torch.uint8)
+    output = storage[start_offset : start_offset + n]
+    tex.fp8_block_scaling_partial_cast(
+        inp, output, scale, h, w, start_offset, 128, tex.DType.kFloat8E5M2
+    )
+    indices = torch.arange(start_offset, start_offset + n, device="cuda")
+    multipliers = scale[(indices // w) // 128, (indices % w) // 128]
+    expected = (inp.float() * multipliers).to(torch.float8_e5m2).view(torch.uint8)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not te.is_nvfp4_available(), reason="NVFP4 requires supported GPU and toolkit")
+@pytest.mark.parametrize("batched", [False, True])
+def test_nvfp4_partial_cast_encoded_scales(batched):
+    """Both adapters pass expanded encoded scales and the global scale to the common API."""
+    h, w, start_offset, n = 32, 64, 32, 1024
+    inp = torch.linspace(-5, 5, n, device="cuda", dtype=torch.bfloat16)
+    tile_scales = torch.tensor([[1, 2, 4, 1], [2, 4, 1, 2]], device="cuda", dtype=torch.float32)
+    scales = tile_scales.repeat_interleave(16, dim=0).to(torch.float8_e4m3fn).view(torch.uint8)
+    global_scale = torch.tensor([2.0], device="cuda")
+    output = torch.empty(n // 2, device="cuda", dtype=torch.uint8)
+    if batched:
+        tex.nvfp4_multi_tensor_2d_partial_cast(
+            [inp], [output], [scales], [global_scale], [h], [w], [start_offset], 16
+        )
+    else:
+        tex.nvfp4_2d_partial_cast(inp, output, scales, global_scale, h, w, start_offset, 16)
+    indices = torch.arange(start_offset, start_offset + n, device="cuda")
+    inverse_scales = tile_scales[(indices // w) // 16, (indices % w) // 16]
+    scaled = inp.float() * 2.0 / inverse_scales
+    expected = cast_to_fp4x2(scaled.view(1, -1)).flatten()
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
