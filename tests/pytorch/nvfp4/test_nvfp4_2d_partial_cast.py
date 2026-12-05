@@ -20,6 +20,9 @@ import transformer_engine_torch as tex
 
 nvfp4_available, reason_for_no_nvfp4 = te.is_nvfp4_available(return_reason=True)
 
+# The NVFP4 partial-cast API is only compiled with CUDA 12.8+ and only runs on Blackwell.
+pytestmark = pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
+
 BLOCK_LEN = 16
 
 
@@ -59,7 +62,6 @@ def _partial_cast(
     )
 
 
-@pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
 @pytest.mark.parametrize(
     "shape, boundaries",
     [
@@ -89,7 +91,6 @@ def test_sharded_partial_cast_matches_full(shape: Tuple[int, int], boundaries: L
     torch.testing.assert_close(sharded, reference, atol=0, rtol=0)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize(
     "shape, start, end, match",
     [
