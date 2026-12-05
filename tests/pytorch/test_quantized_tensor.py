@@ -526,6 +526,58 @@ class TestFloat8Tensor:
         assert tensor.view(16, 32)._transpose is None
         assert tensor.reshape(16, 32)._transpose is None
 
+    @pytest.mark.parametrize("slice_kind", ["row", "column"])
+    @pytest.mark.parametrize("gemm", ["fprop", "dgrad"])
+    def test_gemm_on_slice(self, slice_kind: str, gemm: str) -> None:
+        """A GEMM on a slice of a Float8Tensor is either right or raises
+
+        Slicing keeps views of the parent's FP8 buffers. A column slice's
+        data and a row slice's transpose are strided, and cuBLAS reads FP8
+        data as dense from its data pointer.
+
+        """
+        quantizer = Float8CurrentScalingQuantizer(
+            te.DType.kFloat8E4M3, device="cuda", rowwise=True, columnwise=True
+        )
+        weight = quantizer(torch.randn(512, 512, device="cuda"))
+        w = weight[:, 128:384] if slice_kind == "column" else weight[128:256]
+        if gemm == "fprop":
+            # y = x w^T reads the weight's data
+            layout, other_dims = "TN", (64, w.size(1))
+        else:
+            # dx = dy w reads the weight's transpose, or its data if any FP8
+            # layout is supported (then there is no transpose)
+            layout, other_dims = "NN", (64, w.size(0))
+        other = quantizer(torch.randn(other_dims, device="cuda"))
+
+        if is_non_tn_fp8_gemm_supported():
+            reads_strided = slice_kind == "column"
+        else:
+            reads_strided = (slice_kind == "column") == (gemm == "fprop")
+        if reads_strided:
+            with pytest.raises(RuntimeError, match="not contiguous"):
+                general_gemm(w, other, out_dtype=torch.float32, layout=layout)
+        else:
+            out, *_ = general_gemm(w, other, out_dtype=torch.float32, layout=layout)
+            ref, *_ = general_gemm(w.contiguous(), other, out_dtype=torch.float32, layout=layout)
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+        # Dense copies of the same FP8 values work either way
+        general_gemm(w.contiguous(), other, out_dtype=torch.float32, layout=layout)
+
+    @pytest.mark.parametrize("layout", ["TN", "NN"])
+    def test_gemm_on_slice_strided_in_both_dims(self, layout: str) -> None:
+        """A GEMM raises on a slice whose data and transpose are both strided"""
+        quantizer = Float8CurrentScalingQuantizer(
+            te.DType.kFloat8E4M3, device="cuda", rowwise=True, columnwise=True
+        )
+        weight = quantizer(torch.randn(512, 512, device="cuda"))
+        w = weight[128:256, 128:384]
+        other_dims = (64, w.size(1)) if layout == "TN" else (64, w.size(0))
+        other = quantizer(torch.randn(other_dims, device="cuda"))
+        with pytest.raises(RuntimeError, match="not contiguous"):
+            general_gemm(w, other, out_dtype=torch.float32, layout=layout)
+
 
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
 class TestCurrentScalingFloat8Tensor:
