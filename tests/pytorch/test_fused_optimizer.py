@@ -1323,6 +1323,129 @@ class TestFusedSGD(TestFusedOptimizer):
         torch.testing.assert_close(ref_param, tst_param)
 
 
+def _make_fused_optimizer(name, params, **kwargs):
+    if name == "sgd":
+        return te.optimizers.FusedSGD(params, lr=0.1, momentum=0.9, **kwargs)
+    return te.optimizers.FusedAdam(params, lr=0.1, **kwargs)
+
+
+class TestFusedOptimizerMemoryLayout:
+
+    @pytest.mark.parametrize("optimizer", ["adam", "sgd"])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+    def test_non_contiguous_param(self, optimizer, dtype):
+        fused = torch.ones(16, 48, device="cuda", dtype=dtype)
+        param = nn.Parameter(fused[:, :16])
+        param.grad = torch.ones_like(param)
+        # A valid parameter of the same group must not be updated either
+        other = nn.Parameter(torch.ones(16, 16, device="cuda", dtype=dtype))
+        other.grad = torch.ones_like(other)
+
+        with pytest.raises(ValueError, match="non-contiguous"):
+            _make_fused_optimizer(optimizer, [other, param]).step()
+
+        torch.testing.assert_close(fused, torch.ones_like(fused), rtol=0, atol=0)
+        torch.testing.assert_close(other, torch.ones_like(other), rtol=0, atol=0)
+
+    @pytest.mark.parametrize("optimizer", ["adam", "sgd"])
+    def test_non_contiguous_grad(self, optimizer):
+        param = nn.Parameter(torch.ones(16, 16, device="cuda"))
+        param.grad = torch.ones(16, 48, device="cuda")[:, :16]
+
+        with pytest.raises(ValueError, match="non-contiguous"):
+            _make_fused_optimizer(optimizer, [param]).step()
+
+        torch.testing.assert_close(param, torch.ones_like(param), rtol=0, atol=0)
+
+    @pytest.mark.parametrize(
+        "optimizer, state_name",
+        [("adam", "exp_avg"), ("adam", "exp_avg_sq"), ("sgd", "momentum_buffer")],
+    )
+    def test_non_contiguous_state(self, optimizer, state_name):
+        param = nn.Parameter(torch.ones(16, 16, device="cuda"))
+        param.grad = torch.ones_like(param)
+        optim = _make_fused_optimizer(optimizer, [param])
+        optim.step()
+
+        fused = torch.zeros(16, 48, device="cuda")
+        optim.state[param][state_name] = fused[:, :16]
+        with pytest.raises(ValueError, match="non-contiguous"):
+            optim.step()
+
+        torch.testing.assert_close(fused, torch.zeros_like(fused), rtol=0, atol=0)
+
+    def test_non_contiguous_master_param(self):
+        param = nn.Parameter(torch.ones(16, 16, device="cuda", dtype=torch.bfloat16))
+        param.grad = torch.ones_like(param)
+        optim = _make_fused_optimizer("adam", [param], master_weights=True)
+        optim.step()
+
+        fused = torch.ones(16, 48, device="cuda")
+        optim.state[param]["master_param"] = fused[:, :16]
+        with pytest.raises(ValueError, match="non-contiguous"):
+            optim.step()
+
+        torch.testing.assert_close(fused, torch.ones_like(fused), rtol=0, atol=0)
+
+    @pytest.mark.parametrize("optimizer", ["adam", "sgd"])
+    def test_shared_dense_layout(self, optimizer):
+        """Non-contiguous tensors that share a dense layout are updated correctly."""
+        torch.manual_seed(1234)
+        init = torch.rand(2, 3, 4, 5, device="cuda").to(memory_format=torch.channels_last)
+        ref_param = nn.Parameter(init.contiguous())
+        tst_param = nn.Parameter(init.clone(memory_format=torch.preserve_format))
+        assert not tst_param.is_contiguous()
+
+        if optimizer == "sgd":
+            ref_optim = torch.optim.SGD([ref_param], lr=0.1, momentum=0.9)
+        else:
+            ref_optim = torch.optim.AdamW([ref_param], lr=0.1, weight_decay=0.0)
+        tst_optim = _make_fused_optimizer(optimizer, [tst_param])
+
+        for _ in range(3):
+            grad = torch.rand_like(init)
+            ref_param.grad = grad.contiguous()
+            tst_param.grad = grad
+            ref_optim.step()
+            tst_optim.step()
+
+        torch.testing.assert_close(tst_param.contiguous(), ref_param)
+
+    @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+    def test_shared_dense_layout_fp8_states(self):
+        """FP8 states are stored contiguously, which a channels_last parameter must accept."""
+        torch.manual_seed(1234)
+        init = torch.rand(2, 3, 4, 5, device="cuda")
+        ref_param = nn.Parameter(init.clone())
+        tst_param = nn.Parameter(init.to(memory_format=torch.channels_last))
+        state_dtypes = {"exp_avg_dtype": torch.uint8, "exp_avg_sq_dtype": torch.uint8}
+        ref_optim = _make_fused_optimizer("adam", [ref_param], **state_dtypes)
+        tst_optim = _make_fused_optimizer("adam", [tst_param], **state_dtypes)
+
+        for _ in range(3):
+            grad = torch.rand_like(init)
+            ref_param.grad = grad
+            tst_param.grad = grad.to(memory_format=torch.channels_last)
+            ref_optim.step()
+            tst_optim.step()
+
+        torch.testing.assert_close(tst_param.contiguous(), ref_param)
+        for name in ("exp_avg", "exp_avg_sq"):
+            torch.testing.assert_close(
+                tst_optim.get_unscaled_state(tst_param, name),
+                ref_optim.get_unscaled_state(ref_param, name),
+            )
+
+    @pytest.mark.parametrize("optimizer", ["adam", "sgd"])
+    def test_mismatched_dense_layout(self, optimizer):
+        init = torch.ones(2, 3, 4, 5, device="cuda")
+        param = nn.Parameter(init.to(memory_format=torch.channels_last))
+        param.grad = torch.ones_like(init)
+
+        with pytest.raises(ValueError, match="non-contiguous"):
+            _make_fused_optimizer(optimizer, [param]).step()
+
+
 class Model(torch.nn.Module):
     def __init__(self):
         super(Model, self).__init__()
