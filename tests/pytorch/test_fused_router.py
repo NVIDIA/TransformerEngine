@@ -2597,6 +2597,62 @@ def test_fused_topk_with_aux_loss_scores_radix_threshold(threshold, expected):
     assert out.stdout.strip().splitlines()[-1] == expected
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("score_function", ["softmax", "sigmoid"])
+def test_topk_non_contiguous_inputs(dtype, score_function):
+    """Non-contiguous logits and expert_bias views must match contiguous inputs."""
+    num_tokens, num_experts, topk = 16, 8, 2
+    full_logits = torch.randn(
+        num_tokens, 2 * num_experts, device="cuda", dtype=dtype, requires_grad=True
+    )
+    logits_nc = full_logits[:, :num_experts]
+    assert not logits_nc.is_contiguous()
+    logits_c = logits_nc.detach().clone().contiguous().requires_grad_(True)
+
+    expert_bias_nc = None
+    expert_bias_c = None
+    if score_function == "sigmoid":
+        full_bias = torch.randn(2 * num_experts, device="cuda", dtype=torch.float32)
+        expert_bias_nc = full_bias[::2]
+        assert not expert_bias_nc.is_contiguous()
+        expert_bias_c = expert_bias_nc.contiguous()
+
+    probs_nc, map_nc = fused_topk_with_score_function(
+        logits_nc,
+        topk=topk,
+        use_pre_softmax=False,
+        num_groups=None,
+        group_topk=None,
+        scaling_factor=None,
+        score_function=score_function,
+        expert_bias=expert_bias_nc,
+    )
+    probs_c, map_c = fused_topk_with_score_function(
+        logits_c,
+        topk=topk,
+        use_pre_softmax=False,
+        num_groups=None,
+        group_topk=None,
+        scaling_factor=None,
+        score_function=score_function,
+        expert_bias=expert_bias_c,
+    )
+
+    torch.testing.assert_close(probs_nc, probs_c, atol=0, rtol=0)
+    torch.testing.assert_close(map_nc, map_c, atol=0, rtol=0)
+
+    grad_out = torch.randn_like(probs_c)
+    probs_nc.backward(grad_out)
+    probs_c.backward(grad_out)
+    torch.testing.assert_close(full_logits.grad[:, :num_experts], logits_c.grad, atol=0, rtol=0)
+    torch.testing.assert_close(
+        full_logits.grad[:, num_experts:],
+        torch.zeros_like(full_logits.grad[:, num_experts:]),
+        atol=0,
+        rtol=0,
+    )
+
+
 def profile_topk_softmax(
     dtype,
     num_tokens,
