@@ -6,6 +6,8 @@ import pytest
 import torch
 
 import transformer_engine.pytorch as te
+from transformer_engine.pytorch.custom_recipes import reference_utils
+from transformer_engine.pytorch.custom_recipes.reference_nvfp4 import NVFP4QuantizerRef
 from transformer_engine.pytorch.tensor.mxfp4_tensor import MXFP4Quantizer, MXFP4Tensor
 from transformer_engine.pytorch.tensor.storage.mxfp4_tensor_storage import MXFP4TensorStorage
 
@@ -74,6 +76,76 @@ def test_mxfp4_quantize_matches_reference(shape, dtype, swizzled):
     qx_col = col_quantizer(x)
     assert qx_col._rowwise_data is None
     torch.testing.assert_close(qx_col.dequantize(dtype=torch.float32), ref_col, rtol=0, atol=0)
+
+
+def _e8m0_from_power_of_two(scale: torch.Tensor) -> torch.Tensor:
+    """Biased E8M0 exponent of an FP32 power of two."""
+    return (torch.log2(scale).to(torch.int32) + 127).to(torch.uint8)
+
+
+def _assert_matches_custom_recipe_reference(x: torch.Tensor) -> None:
+    """Native MXFP4 quantization of `x` is bitwise identical to the custom-recipe reference.
+
+    The reference stores the columnwise data and scales transposed, (K, M/2) and (K, M/32),
+    while the native tensor keeps them untransposed, (M, K/2) and (M/32, K).
+    """
+    quantizer = MXFP4Quantizer(rowwise=True, columnwise=True)
+    quantizer.optimize_for_gemm = False
+    qx = quantizer(x)
+
+    ref_quantizer = NVFP4QuantizerRef(
+        dtype=reference_utils.Fp4Formats.E2M1,
+        rowwise=True,
+        columnwise=True,
+        pow_2_scales=True,
+        quant_tile_shape=(1, BLOCK_SIZE),
+    )
+    qx_ref = ref_quantizer.quantize(x)
+
+    rows, cols = x.shape
+    row_codes = _normalize_negative_zero(unpack_e2m1(qx._rowwise_data))
+    row_codes_ref = _normalize_negative_zero(unpack_e2m1(qx_ref.data))
+    torch.testing.assert_close(row_codes, row_codes_ref, rtol=0, atol=0)
+    row_scales = qx._rowwise_scale_inv[:rows, : cols // BLOCK_SIZE]
+    torch.testing.assert_close(row_scales, _e8m0_from_power_of_two(qx_ref.scale), rtol=0, atol=0)
+
+    col_codes = _normalize_negative_zero(unpack_e2m1(qx._columnwise_data))
+    col_codes_ref = _normalize_negative_zero(unpack_e2m1(qx_ref.data_t)).t()
+    torch.testing.assert_close(col_codes, col_codes_ref, rtol=0, atol=0)
+    col_scales = qx._columnwise_scale_inv[: rows // BLOCK_SIZE, :cols]
+    col_scales_ref = _e8m0_from_power_of_two(qx_ref.scale_t).t()
+    torch.testing.assert_close(col_scales, col_scales_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("shape", [(32, 32), (128, 256), (96, 160), (256, 1024), (1024, 4096)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float16])
+def test_mxfp4_quantize_matches_custom_recipe_reference(shape, dtype):
+    """Native MXFP4 quantization is bitwise identical to the custom-recipe reference quantizer."""
+    _assert_matches_custom_recipe_reference(_make_input(shape, dtype))
+
+
+def test_mxfp4_quantize_matches_custom_recipe_reference_at_scale_boundaries():
+    """Blocks whose FP32 amax is at, one ulp below, or one ulp above 6 * 2^k.
+
+    One ulp above 6 * 2^k the E8M0 scale must round up to 2^(k+1). Random inputs essentially
+    never land there, and an FP32 ceil(log2(.)) rounds them down for |k| >= 4. Column 0 holds
+    the boundary amaxes, so the columnwise blocks reach the same boundaries.
+    """
+    torch.manual_seed(0)
+    amax = []
+    for k in range(-20, 21):
+        boundary = torch.tensor(6.0 * 2.0**k, dtype=torch.float32)
+        amax += [
+            torch.nextafter(boundary, torch.tensor(0.0)),
+            boundary,
+            torch.nextafter(boundary, torch.tensor(float("inf"))),
+        ]
+    amax.append(torch.tensor(0.0))
+    rows = -(-len(amax) // BLOCK_SIZE) * BLOCK_SIZE
+    amax = torch.stack(amax + [torch.tensor(1.0)] * (rows - len(amax))).cuda()
+    x = (torch.rand(rows, BLOCK_SIZE, device="cuda") - 0.5) * amax[:, None]
+    x[:, 0] = amax
+    _assert_matches_custom_recipe_reference(x)
 
 
 @pytest.mark.parametrize("shape", [(64, 96), (8, 4, 128)])

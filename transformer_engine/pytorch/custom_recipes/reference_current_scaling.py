@@ -6,7 +6,7 @@
 
 import dataclasses
 import math
-from typing import Optional, Tuple, Iterable
+from typing import Dict, Optional, Tuple, Iterable
 
 import torch
 
@@ -107,6 +107,10 @@ class CurrentScalingTensorRef(QuantizedTensorStorage):
             f"original_shape={self.original_shape}"
             ")"
         )
+
+    def get_usages(self) -> Dict[str, bool]:
+        """Which directions of quantized data this tensor currently holds."""
+        return {"rowwise": self.data is not None, "columnwise": self.data_t is not None}
 
     def update_usage(
         self,
