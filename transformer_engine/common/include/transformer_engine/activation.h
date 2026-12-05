@@ -65,8 +65,8 @@ void nvte_gelu(const NVTETensor input, NVTETensor output, cudaStream_t stream);
  *  \param[in,out] workspace Valid workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
-void nvte_group_gelu(const NVTEGroupedTensor input, NVTEGroupedTensor output,
-                     NVTETensor workspace, cudaStream_t stream);
+void nvte_group_gelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
+                     cudaStream_t stream);
 
 /*! \brief Computes the SiLU activation of the input.
  *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,
@@ -90,8 +90,8 @@ void nvte_silu(const NVTETensor input, NVTETensor output, cudaStream_t stream);
  *  \param[in,out] workspace Valid workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
-void nvte_group_silu(const NVTEGroupedTensor input, NVTEGroupedTensor output,
-                     NVTETensor workspace, cudaStream_t stream);
+void nvte_group_silu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
+                     cudaStream_t stream);
 
 /*! \brief Grouped scaled SwiGLU "recompute" fused with MXFP8 columnwise quantization.
  *
@@ -160,8 +160,8 @@ void nvte_relu(const NVTETensor input, NVTETensor output, cudaStream_t stream);
  *  \param[in,out] workspace Valid workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
-void nvte_group_relu(const NVTEGroupedTensor input, NVTEGroupedTensor output,
-                     NVTETensor workspace, cudaStream_t stream);
+void nvte_group_relu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
+                     cudaStream_t stream);
 
 /*! \brief Computes the Quick GeLU activation of the input.
  *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,
@@ -185,8 +185,8 @@ void nvte_qgelu(const NVTETensor input, NVTETensor output, cudaStream_t stream);
  *  \param[in,out] workspace Valid workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
-void nvte_group_qgelu(const NVTEGroupedTensor input, NVTEGroupedTensor output,
-                      NVTETensor workspace, cudaStream_t stream);
+void nvte_group_qgelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
+                      cudaStream_t stream);
 
 /*! \brief Computes the Squared ReLU activation of the input.
  *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,
@@ -210,8 +210,8 @@ void nvte_srelu(const NVTETensor input, NVTETensor output, cudaStream_t stream);
  *  \param[in,out] workspace Valid workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
-void nvte_group_srelu(const NVTEGroupedTensor input, NVTEGroupedTensor output,
-                      NVTETensor workspace, cudaStream_t stream);
+void nvte_group_srelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
+                      cudaStream_t stream);
 
 /*! \brief Computes the GeLU activation gradient.
  *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,

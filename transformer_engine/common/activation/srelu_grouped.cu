@@ -7,8 +7,8 @@
 #include "../util/math.h"
 #include "./activation_template.h"
 
-void nvte_group_srelu(const NVTEGroupedTensor input, NVTEGroupedTensor output,
-                      NVTETensor workspace, cudaStream_t stream) {
+void nvte_group_srelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
+                      cudaStream_t stream) {
   NVTE_API_CALL(nvte_group_srelu);
   using namespace transformer_engine;
   convertNVTETensorCheck(workspace);

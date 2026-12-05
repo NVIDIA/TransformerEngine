@@ -26,7 +26,7 @@ void nvte_group_quantize(const NVTEGroupedTensor input, NVTEGroupedTensor output
 
   constexpr bool IS_ACT = false;
   dispatch::group_quantize_fwd_helper<IS_ACT, Empty, nullptr>(input, output, quant_config, stream,
-                                                             workspace);
+                                                              workspace);
 }
 
 void nvte_group_dequantize(const NVTEGroupedTensor input, NVTEGroupedTensor output,
@@ -34,7 +34,7 @@ void nvte_group_dequantize(const NVTEGroupedTensor input, NVTEGroupedTensor outp
   NVTE_API_CALL(nvte_group_dequantize);
   using namespace transformer_engine;
   dispatch::group_dequantize_helper(*convertNVTEGroupedTensorCheck(input),
-                                   convertNVTEGroupedTensorCheck(output), stream, workspace);
+                                    convertNVTEGroupedTensorCheck(output), stream, workspace);
 }
 
 void nvte_group_compute_scale_from_amax(NVTEGroupedTensor output,

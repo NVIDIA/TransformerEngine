@@ -919,8 +919,7 @@ void group_requantize(const GroupedTensor &input, GroupedTensor *output, Tensor 
 
 void nvte_group_requantize(const NVTEGroupedTensor input, NVTEGroupedTensor output,
                            NVTETensor dequantized, NVTETensor workspace,
-                           const NVTEQuantizationConfig /*quant_config*/,
-                           cudaStream_t stream) {
+                           const NVTEQuantizationConfig /*quant_config*/, cudaStream_t stream) {
   NVTE_API_CALL(nvte_group_requantize);
   using namespace transformer_engine;
   const GroupedTensor *const input_cu = convertNVTEGroupedTensorCheck(input);
