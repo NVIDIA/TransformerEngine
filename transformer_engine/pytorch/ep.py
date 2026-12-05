@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 __all__ = [
     "EpConfig",
     "EpBuffer",
+    "EpSmConfig",
     "ep_bootstrap",
     "get_ep_drop_on_overflow",
     "get_ep_group",
@@ -140,6 +141,19 @@ def _atexit_finalize() -> None:
             _BOOTSTRAP_SETTINGS = None
 
 
+@dataclass
+class EpSmConfig:
+    """Per-kernel SM budgets for an EP group; 0 leaves the choice to NCCL EP.
+
+    Mutually exclusive with ``max_num_sms`` of ``ep_bootstrap``.
+    """
+
+    dispatch_num_sms: int = 0
+    combine_num_sms: int = 0
+    shuffle_num_sms: int = 0
+    preprocess_num_sms: int = 0
+
+
 def ep_bootstrap(
     ep_group: dist.ProcessGroup,
     num_experts: int,
@@ -151,6 +165,7 @@ def ep_bootstrap(
     zero_copy: bool = False,
     drop_on_overflow: bool = False,
     max_token_dtype: torch.dtype = torch.bfloat16,
+    sm_config: Optional[EpSmConfig] = None,
 ) -> None:
     """Initialize EP by borrowing ep_group's NCCL comm. Call once per process.
 
@@ -172,8 +187,17 @@ def ep_bootstrap(
 
     ``drop_on_overflow`` drops tokens exceeding ``recv_capacity_per_rank`` instead
     of trapping. Requires ``recv_capacity_per_rank``.
+
+    ``max_num_sms`` caps the SMs of the dispatch and combine kernels; ``sm_config``
+    (an ``EpSmConfig``) caps the SMs for each EP kernel class. Zero budgets are left
+    to NCCL EP. Set at most one of the two.
     """
     global _BOOTSTRAPPED, _ATEXIT_REGISTERED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS
+    if max_num_sms and sm_config is not None:
+        raise ValueError("max_num_sms and sm_config are mutually exclusive; set only one")
+    if max_num_sms:
+        sm_config = EpSmConfig(dispatch_num_sms=max_num_sms, combine_num_sms=max_num_sms)
+    sm_config = sm_config or EpSmConfig()
     eager = recv_capacity_per_rank is None
     if _BOOTSTRAPPED:
         raise RuntimeError("ep_bootstrap was already called in this process")
@@ -211,11 +235,14 @@ def ep_bootstrap(
         # so the group uses the library-derived bound (0 = NCCL_EP_AUTO).
         int(recv_capacity_per_rank or 0),
         int(hidden_dim),
-        int(max_num_sms),
         max_token_dtype,
         bool(zero_copy),
         int(num_topk),
         bool(drop_on_overflow),
+        int(sm_config.dispatch_num_sms),
+        int(sm_config.combine_num_sms),
+        int(sm_config.shuffle_num_sms),
+        int(sm_config.preprocess_num_sms),
     )
     _BOOTSTRAPPED = True
     _EP_GROUP = ep_group
