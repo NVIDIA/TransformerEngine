@@ -2,7 +2,7 @@
 
 ## Key Features and Enhancements
 
-- 
+-
 
 ## Fixed Issues
 
@@ -11,7 +11,12 @@
 
 ## Breaking Changes in This Release
 
-- For TE 3.0, remove the legacy split-accumulator option from GEMM APIs and
+- The C fused-attention APIs declared in `transformer_engine/common/include/transformer_engine/fused_attn.h`,
+  deprecated in v2.22, have been removed. This covers the execution and support-query entry points
+  and their `_v2` variants, the configuration and parameter attribute accessors, and the C++
+  parameter wrappers. Use `transformer_engine.pytorch.DotProductAttention` or
+  `transformer_engine.jax.attention.fused_attn` instead.
+- Remove the legacy split-accumulator option from GEMM APIs and
   enable accurate FP8 accumulation automatically on Hopper. Remove
   `use_split_accumulator` arguments, `transformer_engine.common.recipe.MMParams`,
   and the recipe fields `fp8_gemm_fprop`, `fp8_gemm_dgrad`, and `fp8_gemm_wgrad`

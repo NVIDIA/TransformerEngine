@@ -19,10 +19,10 @@ from transformer_engine.common.recipe import Recipe
 from transformer_engine.pytorch.tensor.utils import clear_columnwise_cache, is_custom
 from transformer_engine.pytorch.device import te_device_type
 from .base import (
+    dequantize_unusable_grad_output,
     fill_userbuffers_buffer_for_all_gather,
     get_cublasmp_all_gather_output,
     _ub_communicators,
-    get_dummy_wgrad,
     check_ub_name_initialized,
     get_ub,
     get_ub_is_fp8,
@@ -1303,7 +1303,14 @@ def _layernorm_mlp_backward_impl(
         fc2_bias = args.fc2_bias
         mu = args.mu
         rsigma = args.rsigma
-        grad_output_arg = args.grad_output
+        # Grad output tensor before communication, which the FC2 wgrad path
+        # reuses. A quantized one this backward cannot use is dequantized.
+        grad_output_arg = dequantize_unusable_grad_output(
+            args,
+            args.grad_output,
+            args.fc2_grad_output_quantizer,
+            requires_wgrad=args.fc2_weight_requires_grad,
+        )
 
         # Restore origin weights from weakrefs
         # Only needed when fuse_wgrad_accumulation is enabled.
@@ -1978,12 +1985,7 @@ def _layernorm_mlp_backward_impl(
             fc1_weight_python_object, "grad_added_to_main_grad"
         ):
             fc1_weight_python_object.grad_added_to_main_grad = True
-            fc1_wgrad = get_dummy_wgrad(
-                list(fc1_weight_main_grad.shape),
-                fc1_weight_python_object.dtype,
-                zero=getattr(fc1_weight_python_object, "zero_out_wgrad", False),
-                zero_tensor=getattr(fc1_weight_python_object, "zero_tensor_dummy_wgrad", False),
-            )
+            fc1_wgrad = None
         elif args.fuse_wgrad_accumulation:
             fc1_wgrad = None
     else:
@@ -1995,12 +1997,7 @@ def _layernorm_mlp_backward_impl(
             fc2_weight_python_object, "grad_added_to_main_grad"
         ):
             fc2_weight_python_object.grad_added_to_main_grad = True
-            fc2_wgrad = get_dummy_wgrad(
-                list(fc2_weight_main_grad.shape),
-                fc2_weight_python_object.dtype,
-                zero=getattr(fc2_weight_python_object, "zero_out_wgrad", False),
-                zero_tensor=getattr(fc2_weight_python_object, "zero_tensor_dummy_wgrad", False),
-            )
+            fc2_wgrad = None
         elif args.fuse_wgrad_accumulation:
             fc2_wgrad = None
     else:

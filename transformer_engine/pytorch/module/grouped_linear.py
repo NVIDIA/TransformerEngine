@@ -23,7 +23,6 @@ from transformer_engine.pytorch.tensor.grouped_tensor import (
     GroupedTensorStorage,
 )
 from .base import (
-    get_dummy_wgrad,
     quantize_weight,
     TransformerEngineBaseModule,
     _attach_high_precision_init_val,
@@ -112,9 +111,9 @@ def is_module_grouped_tensor_path_supported(
       13.5+ required for FP8 per-tensor current scaling on Hopper, and 13.6+
       required for FP8 block scaling on Hopper.
     * FP32 is unsupported by the cuBLASLt grouped GEMM.
-    * With MXFP8 or FP8 block scaling, every split size must be a multiple of
-      128. This is checked only on the device, so other split sizes can produce
-      incorrect results.
+    * With MXFP8, FP8 block scaling, or NVFP4, every split size must be a
+      multiple of 128. This is checked only on the device, so other split sizes
+      can produce incorrect results.
 
     Runtime-only restrictions such as debug mode, CPU offloading, calibration,
     output quantization, and backend selection are checked separately by
@@ -132,7 +131,9 @@ def is_module_grouped_tensor_path_supported(
         getattr(recipe, "backward_override", None),
         getattr(recipe, "disable_rht", None),
         getattr(recipe, "row_scaled_activation", None),
+        getattr(recipe, "row_scaled_weight", None),
         getattr(recipe, "fp8_format", None),
+        getattr(recipe, "nvfp4_4over6", None),
         dtype,
         device_index,
     )
@@ -144,7 +145,9 @@ def _is_module_grouped_tensor_path_supported(
     backward_override: Optional[str],
     disable_rht: Optional[bool],
     row_scaled_activation: Optional[bool],
+    row_scaled_weight: Optional[bool],
     fp8_format: Optional[RecipeFormat],
+    nvfp4_4over6: Optional[str],
     dtype: torch.dtype,
     device_index: int,
 ) -> bool:
@@ -180,11 +183,18 @@ def _is_module_grouped_tensor_path_supported(
     if recipe_type.mxfp8():
         return device_capability >= (10, 0)
     if recipe_type.nvfp4():
+        if row_scaled_activation:
+            return (
+                device_capability >= (10, 0)
+                and cublaslt_version >= 130400
+                and fp8_format == RecipeFormat.E4M3
+                and nvfp4_4over6 == "none"
+            )
         return (
             device_capability >= (10, 0)
             and not disable_rht
-            and not row_scaled_activation
             and fp8_format == RecipeFormat.E4M3
+            and (not row_scaled_weight or cublaslt_version >= 130400)
         )
     return False
 
@@ -532,7 +542,7 @@ def _grouped_linear_setup_ctx(
         bwd_args.grad_output_quantizers = [None] * num_gemms
 
 
-def _finish_wgrad(weight, main_grad, wgrad, fuse_wgrad_accumulation, delayed=False):
+def _finish_wgrad(weight, wgrad, fuse_wgrad_accumulation, delayed=False):
     """Return the gradient expected by autograd or MCore's main-grad hooks."""
     if not fuse_wgrad_accumulation:
         # A delayed wgrad is written later by backward_dw(), which accumulates into
@@ -541,12 +551,7 @@ def _finish_wgrad(weight, main_grad, wgrad, fuse_wgrad_accumulation, delayed=Fal
     if not hasattr(weight, "grad_added_to_main_grad"):
         return None
     weight.grad_added_to_main_grad = True
-    return get_dummy_wgrad(
-        list(main_grad.shape),
-        weight.dtype,
-        zero=getattr(weight, "zero_out_wgrad", False),
-        zero_tensor=getattr(weight, "zero_tensor_dummy_wgrad", False),
-    )
+    return None
 
 
 def _grouped_linear_backward_impl(
@@ -760,8 +765,8 @@ def _grouped_linear_backward_impl(
         else:
             delayed = args.wgrad_store is not None and args.wgrad_store.delay_wgrad_compute()
             wgrad_list = [
-                _finish_wgrad(weight, main_grad, wgrad, args.fuse_wgrad_accumulation, delayed)
-                for weight, main_grad, wgrad in zip(origin_weights, main_grads, wgrad_list)
+                _finish_wgrad(weight, wgrad, args.fuse_wgrad_accumulation, delayed)
+                for weight, wgrad in zip(origin_weights, wgrad_list)
             ]
     else:
         wgrad_list = [None] * num_gemms
@@ -1268,8 +1273,8 @@ def _grouped_linear_graph_safe_backward(
         else:
             delayed = args.wgrad_store is not None and args.wgrad_store.delay_wgrad_compute()
             wgrad_list = [
-                _finish_wgrad(weight, main_grad, wgrad, args.fuse_wgrad_accumulation, delayed)
-                for weight, main_grad, wgrad in zip(origin_weights, main_grads, wgrad_list)
+                _finish_wgrad(weight, wgrad, args.fuse_wgrad_accumulation, delayed)
+                for weight, wgrad in zip(origin_weights, wgrad_list)
             ]
     else:
         wgrad_list = [None] * num_weight_args
@@ -1721,7 +1726,7 @@ class GroupedLinear(TransformerEngineBaseModule):
                        The native path requires CUDA ``m_splits``. ``None`` preserves the deprecated
                        ``NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM`` environment-variable
                        selection for compatibility. New callers should pass a boolean explicitly.
-                       With MXFP8 or FP8 block scaling, the native path requires every
+                       With MXFP8, FP8 block scaling, or NVFP4, the native path requires every
                        ``m_splits`` entry to be a multiple of 128. This is checked only on the
                        device, so other split sizes can produce incorrect results.
 
@@ -2466,12 +2471,11 @@ class GroupedLinear(TransformerEngineBaseModule):
                         )
                         save_original_input = False
 
-            if use_grouped_tensor_path:
-                if m_splits.device.type != te_device_type():
-                    raise ValueError(
-                        "The native grouped_tensor path requires CUDA m_splits. Pass a CUDA int64 "
-                        "tensor, or set use_grouped_tensor=False."
-                    )
+            if use_grouped_tensor_path and m_splits.device.type != te_device_type():
+                raise ValueError(
+                    "The native grouped_tensor path requires CUDA m_splits. Pass a CUDA int64 "
+                    "tensor, or set use_grouped_tensor=False."
+                )
             fwd_args = GroupedLinearFwdArgs(
                 # tensors
                 inp=inp,

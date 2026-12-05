@@ -17,9 +17,9 @@ from transformer_engine.common.recipe import Recipe
 
 from transformer_engine.pytorch.device import te_device_type
 from .base import (
+    dequantize_unusable_grad_output,
     fill_userbuffers_buffer_for_all_gather,
     get_cublasmp_all_gather_output,
-    get_dummy_wgrad,
     check_ub_name_initialized,
     get_ub,
     get_ub_is_fp8,
@@ -1199,7 +1199,14 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
         # Note: Cast to expected dtype and perform tensor-parallel communication
         # --------------------------------------------------
 
-        # Unmodified grad output tensor
+        # Grad output tensor before communication, which the wgrad path
+        # reuses. A quantized one this backward cannot use is dequantized.
+        grad_output = dequantize_unusable_grad_output(
+            bwd_args,
+            grad_output,
+            grad_output_quantizer,
+            requires_wgrad=bwd_args.requires_wgrad,
+        )
         grad_output_arg = grad_output
 
         # Configure quantizer for grad output tensor
@@ -1684,24 +1691,7 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
             origin_weight_python_object, "grad_added_to_main_grad"
         ):
             origin_weight_python_object.grad_added_to_main_grad = True
-            # Use the param's local shape (sharded under GTP) so the dummy wgrad
-            # matches the saved weight shape; main_grad_func() under GTP returns
-            # an unsharded scratch and would otherwise mismatch.
-            wgrad_shape = list(origin_weight_python_object.shape)
-            if getattr(origin_weight_python_object, "zero_out_wgrad", False):
-                wgrad = get_dummy_wgrad(
-                    wgrad_shape,
-                    origin_weight_python_object.dtype,
-                    zero=True,
-                )
-            else:
-                wgrad = get_dummy_wgrad(
-                    wgrad_shape,
-                    origin_weight_python_object.dtype,
-                    zero_tensor=getattr(
-                        origin_weight_python_object, "zero_tensor_dummy_wgrad", False
-                    ),
-                )
+            wgrad = None
         elif bwd_args.fuse_wgrad_accumulation:
             wgrad = None
     else:
