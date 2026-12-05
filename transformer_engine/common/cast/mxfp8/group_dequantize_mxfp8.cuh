@@ -428,8 +428,7 @@ inline void group_dequantize(const GroupedTensor *input, GroupedTensor *output, 
     blocks = blocks_Y * blocks_X;
   } else {
     NVTE_CHECK(workspace != nullptr,
-               "Grouped MXFP8 with varying last dimensions requires workspace. "
-               "Use nvte_group_dequantize_v2.");
+               "Grouped MXFP8 with varying last dimensions requires workspace.");
     NVTE_CHECK(last_logical_dim % CHUNK_DIM_X == 0,
                "Last dimension of a grouped tensor should be divisible by 128.");
     if (shape_rep == ShapeRepresentation::VARYING_LAST_DIM) {

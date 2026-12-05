@@ -538,7 +538,7 @@ void performTest(const ProcessingMethod processing_method,
         case ProcessingMethod::CAST_ONLY: {
             if (use_workspace) {
                 auto quantize = [&](NVTETensor ws, cudaStream_t stream) {
-                    nvte_group_quantize_v2(in_group_tensor, out_group_tensor, ws, quant_config,
+                    nvte_group_quantize(in_group_tensor, out_group_tensor, ws, quant_config,
                                            stream);
                 };
                 quantize(workspace.data(), 0);
@@ -574,8 +574,6 @@ void performTest(const ProcessingMethod processing_method,
                         static_cast<char *>(workspace.rowwise_dptr()) + 1, DType::kByte,
                         std::vector<size_t>{workspace.rowwise_shape().data[0]});
                     EXPECT_THROW(quantize(opaque_workspace.data(), 0), std::runtime_error);
-                    EXPECT_THROW(nvte_group_quantize(in_group_tensor, out_group_tensor,
-                                                       quant_config, 0), std::runtime_error);
                 }
                 if (capture_with_workspace) {
                     cudaStream_t stream;
@@ -605,14 +603,14 @@ void performTest(const ProcessingMethod processing_method,
                 }
             } else {
                 if (shape_rep == SAME_BOTH_DIMS || shape_rep == VARYING_FIRST_DIM) {
-                    nvte_group_quantize(in_group_tensor, out_group_tensor, quant_config, 0);
+                    nvte_group_quantize(in_group_tensor, out_group_tensor, nullptr, quant_config, 0);
                 } else {
-                    EXPECT_THROW(nvte_group_quantize(in_group_tensor, out_group_tensor,
+                    EXPECT_THROW(nvte_group_quantize(in_group_tensor, out_group_tensor, nullptr,
                                                      quant_config, 0), std::runtime_error);
-                    nvte_group_quantize_v2(in_group_tensor, out_group_tensor, workspace.data(),
+                    nvte_group_quantize(in_group_tensor, out_group_tensor, workspace.data(),
                                            quant_config, 0);
                     workspace = Tensor("workspace", workspace.rowwise_shape(), workspace.dtype());
-                    nvte_group_quantize_v2(in_group_tensor, out_group_tensor, workspace.data(),
+                    nvte_group_quantize(in_group_tensor, out_group_tensor, workspace.data(),
                                            quant_config, 0);
                 }
             }

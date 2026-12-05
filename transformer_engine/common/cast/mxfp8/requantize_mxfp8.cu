@@ -918,23 +918,11 @@ void group_requantize(const GroupedTensor &input, GroupedTensor *output, Tensor 
 }  // namespace transformer_engine
 
 void nvte_group_requantize(const NVTEGroupedTensor input, NVTEGroupedTensor output,
-                           NVTETensor dequantized, const NVTEQuantizationConfig /*quant_config*/,
+                           NVTETensor dequantized, NVTETensor workspace,
+                           const NVTEQuantizationConfig /*quant_config*/,
                            cudaStream_t stream) {
   NVTE_API_CALL(nvte_group_requantize);
   using namespace transformer_engine;
-  const GroupedTensor *const input_cu = convertNVTEGroupedTensorCheck(input);
-  GroupedTensor *const output_cu = convertNVTEGroupedTensorCheck(output);
-  dispatch::mxfp8::group_requantize(
-      *input_cu, output_cu, dequantized != nullptr ? convertNVTETensorCheck(dequantized) : nullptr,
-      nullptr, stream);
-}
-
-void nvte_group_requantize_v2(const NVTEGroupedTensor input, NVTEGroupedTensor output,
-                              NVTETensor dequantized, NVTETensor workspace,
-                              const NVTEQuantizationConfig /*quant_config*/, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_group_requantize_v2);
-  using namespace transformer_engine;
-  convertNVTETensorCheck(workspace);
   const GroupedTensor *const input_cu = convertNVTEGroupedTensorCheck(input);
   GroupedTensor *const output_cu = convertNVTEGroupedTensorCheck(output);
   dispatch::mxfp8::group_requantize(
