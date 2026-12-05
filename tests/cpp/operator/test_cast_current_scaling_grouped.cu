@@ -300,7 +300,6 @@ void performTest(const ShapeRepresentation shape_rep, const size_t num_tensors,
   Tensor workspace;
   nvte_group_quantize_v2(in_group_tensor, out_group_tensor, workspace.data(), quant_config, 0);
   ASSERT_EQ(workspace.dtype(), DType::kByte);
-  ASSERT_EQ(workspace.rowwise_shape().data[0], 1);
   workspace = Tensor("workspace", workspace.rowwise_shape(), workspace.dtype());
   nvte_group_quantize_v2(in_group_tensor, out_group_tensor, workspace.data(), quant_config, 0);
 

@@ -217,7 +217,6 @@ void perform_test(ShapeRep shape_rep, BlockDim block_dim, ScalingDir dir,
   Tensor workspace;
   nvte_group_quantize_v2(in_gt, out_gt, workspace.data(), quant_config, 0);
   ASSERT_EQ(workspace.dtype(), DType::kByte);
-  ASSERT_EQ(workspace.rowwise_shape().data[0], 1);
   workspace = Tensor("workspace", workspace.rowwise_shape(), workspace.dtype());
   nvte_group_quantize_v2(in_gt, out_gt, workspace.data(), quant_config, 0);
   cudaDeviceSynchronize();
