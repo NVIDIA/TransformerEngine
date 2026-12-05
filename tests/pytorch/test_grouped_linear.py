@@ -4,6 +4,7 @@
 
 import os
 import random
+from dataclasses import replace
 from unittest.mock import Mock
 from typing import Dict, List, Optional, Sequence
 
@@ -13,6 +14,7 @@ import torch.nn as nn
 from torch.nn import Parameter
 
 import transformer_engine.pytorch as te
+import transformer_engine.pytorch.module.grouped_linear as grouped_linear_module
 from transformer_engine.common import recipe
 from transformer_engine.pytorch import (
     Float8BlockQuantizer,
@@ -42,7 +44,8 @@ from transformer_engine.pytorch.quantization import (
     FP8GlobalStateManager,
     get_align_size_for_quantization,
 )
-from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor, GroupedTensorStorage
+from transformer_engine.pytorch.tensor.storage.nvfp4_tensor_storage import NVFP4TensorStorage
 import transformer_engine_torch as tex
 from utils import (
     ModelConfig,
@@ -2897,6 +2900,25 @@ def _run_grouped_linear_path(
     return _clone_outputs(outputs)
 
 
+_nvfp4_dequantized_recipes = [
+    recipe.NVFP4BlockScaling(
+        disable_stochastic_rounding=True,
+        row_scaled_activation=True,
+        backward_override="dequantized",
+    ),
+    recipe.NVFP4BlockScaling(
+        disable_stochastic_rounding=True,
+        disable_2d_quantization=True,
+        row_scaled_activation=True,
+        row_scaled_weight=True,
+        backward_override="dequantized",
+    ),
+]
+_nvfp4_dequantized_recipe_ids = [
+    "nvfp4_row_scaled_activation_dequantized",
+    "nvfp4_row_scaled_dequantized",
+]
+
 _grouped_tensor_path_recipes = [
     None,
     pytest.param(
@@ -2930,6 +2952,10 @@ _grouped_tensor_path_recipes = [
             not _fp8_block_scaling_available, reason=_reason_for_no_fp8_block_scaling
         ),
     ),
+    *(
+        pytest.param(r, marks=pytest.mark.skipif(not _nvfp4_available, reason=_reason_for_no_nvfp4))
+        for r in _nvfp4_dequantized_recipes
+    ),
 ]
 _grouped_tensor_path_recipe_ids = [
     "bf16",
@@ -2939,7 +2965,69 @@ _grouped_tensor_path_recipe_ids = [
     "nvfp4",
     "nvfp4_row_scaled",
     "fp8_block_scaling",
+    *_nvfp4_dequantized_recipe_ids,
 ]
+
+
+def test_single_grouped_weight_nvfp4_dequantized_backward_matches_discrete():
+    """Compare grouped and discrete NVFP4 primary weights with row-scaled dequantized backward."""
+    if not _nvfp4_available:
+        pytest.skip(_reason_for_no_nvfp4)
+
+    fp8_recipe = _nvfp4_dequantized_recipes[1]
+    dtype = torch.bfloat16
+    if not is_module_grouped_tensor_path_supported(fp8_recipe, dtype):
+        pytest.skip("Recipe is not supported by the module GroupedTensor path on this system.")
+
+    in_features, out_features = 128, 256
+    split_sizes = [128, 256]
+    m_splits = torch.tensor(split_sizes, dtype=torch.int64, device="cuda")
+    torch.manual_seed(1234)
+    x_base = (0.1 * torch.randn(sum(split_sizes), in_features, device="cuda")).to(dtype)
+    dy = (0.1 * torch.randn(sum(split_sizes), out_features, device="cuda")).to(dtype)
+
+    def run(single_grouped_weight):
+        FP8GlobalStateManager.reset()
+        # Initialize the same expert weights before the constructor packs them.
+        torch.manual_seed(4321)
+        with quantized_model_init(enabled=True, recipe=fp8_recipe):
+            module = GroupedLinear(
+                len(split_sizes),
+                in_features,
+                out_features,
+                bias=False,
+                params_dtype=dtype,
+                device="cuda",
+                single_grouped_weight=single_grouped_weight,
+                use_grouped_tensor=True,
+            )
+
+        x = x_base.detach().clone().requires_grad_(True)
+        with autocast(enabled=True, recipe=fp8_recipe):
+            y = module(x, m_splits)
+        assert y.grad_fn.use_grouped_tensor_path
+        y.backward(dy)
+
+        if single_grouped_weight:
+            assert isinstance(module.weight, GroupedTensor)
+            assert module.weight.quantizer is not None
+            wgrad = module.weight.grad
+        else:
+            weights = _grouped_linear_weight_params(module)
+            assert all(isinstance(weight, NVFP4TensorStorage) for weight in weights)
+            wgrad = torch.stack([weight.grad for weight in weights])
+        return {"output": y, "dgrad": x.grad, "wgrad": wgrad}
+
+    discrete = run(single_grouped_weight=False)
+    single = run(single_grouped_weight=True)
+    for name in ("output", "dgrad", "wgrad"):
+        torch.testing.assert_close(
+            single[name].float(),
+            discrete[name].float(),
+            rtol=1e-2,
+            atol=5e-3,
+            msg=f"Mismatch for {name}",
+        )
 
 
 @pytest.mark.parametrize(
@@ -3576,6 +3664,220 @@ def test_grouped_linear_delay_wgrad_rejects_implicit_fallback(monkeypatch, backw
         grouped_linear.backward_dw()
 
 
+def test_is_module_grouped_tensor_path_supported_nvfp4_dequantized_backward(monkeypatch):
+    """Only supported NVFP4 recipes may use the grouped dequantized backward path."""
+    monkeypatch.setattr(
+        grouped_linear_module, "get_device_compute_capability", lambda device: (10, 0)
+    )
+    monkeypatch.setattr(tex, "get_cublasLt_build_version", lambda: 130400)
+    cublaslt_version = Mock(return_value=130400)
+    monkeypatch.setattr(tex, "get_cublasLt_version", cublaslt_version)
+
+    standard_nvfp4 = recipe.NVFP4BlockScaling(
+        disable_rht=False,
+        row_scaled_activation=False,
+        row_scaled_weight=False,
+        nvfp4_4over6="none",
+        backward_override="dequantized",
+    )
+    unsupported_recipes = [
+        replace(standard_nvfp4, disable_rht=True),
+        replace(standard_nvfp4, fp8_format=recipe.Format.UE5M3),
+        recipe.NVFP4BlockScaling(row_scaled_activation=True, backward_override="high_precision"),
+        recipe.NVFP4BlockScaling(
+            disable_rht=False,
+            row_scaled_activation=False,
+            row_scaled_weight=False,
+            nvfp4_4over6="all",
+            backward_override="dequantized",
+        ),
+        recipe.MXFP8BlockScaling(backward_override="dequantized"),
+    ]
+    dtype = torch.bfloat16
+    device = torch.device("cuda:0")
+    support_cache = grouped_linear_module._is_module_grouped_tensor_path_supported
+    support_cache.cache_clear()
+    try:
+        for fp8_recipe in [standard_nvfp4, *_nvfp4_dequantized_recipes]:
+            assert is_module_grouped_tensor_path_supported(fp8_recipe, dtype, device)
+            assert not is_module_grouped_tensor_path_supported(fp8_recipe, torch.float16, device)
+        for fp8_recipe in unsupported_recipes:
+            assert not is_module_grouped_tensor_path_supported(fp8_recipe, dtype, device)
+
+        cublaslt_version.return_value = 130300
+        support_cache.cache_clear()
+        assert is_module_grouped_tensor_path_supported(standard_nvfp4, dtype, device)
+        for fp8_recipe in _nvfp4_dequantized_recipes:
+            assert not is_module_grouped_tensor_path_supported(fp8_recipe, dtype, device)
+    finally:
+        support_cache.cache_clear()
+
+
+@pytest.mark.parametrize("single_grouped_weight", _ALL_BOOLEAN)
+def test_grouped_linear_graph_safe_nvfp4_dequantized_backward_plumbing(
+    monkeypatch, single_grouped_weight
+):
+    """Save rowwise NVFP4 operands and use dequantized operands for dgrad and delayed wgrad."""
+    fp8_recipe = _nvfp4_dequantized_recipes[int(single_grouped_weight)]
+    dtype = torch.bfloat16
+    num_gemms, in_features, out_features = 2, 8, 4
+    inp = torch.zeros(6, in_features, dtype=dtype, requires_grad=True)
+    split_sizes = torch.tensor([2, 4], dtype=torch.int64)
+    base_offsets = torch.tensor([0, 2, 6], dtype=torch.int64)
+    offsets = (base_offsets, base_offsets * in_features, base_offsets * out_features)
+    monkeypatch.setattr(tex, "splits_to_offsets_multi", Mock(return_value=(split_sizes, offsets)))
+    gemm = Mock()
+    monkeypatch.setattr(grouped_linear_module, "general_grouped_gemm_for_grouped_tensor", gemm)
+    monkeypatch.setattr(FP8GlobalStateManager, "is_first_fp8_module", Mock(return_value=True))
+    reduce = Mock()
+    monkeypatch.setattr(FP8GlobalStateManager, "reduce_and_update_fp8_tensors", reduce)
+
+    quantized = {}
+
+    def group_quantize(input_tensor, quantizer, num_tensors, first_dims, *, tensor_offsets=None):
+        tensor = GroupedTensorStorage(
+            shape=(input_tensor.numel() // input_tensor.size(-1), input_tensor.size(-1)),
+            dtype=dtype,
+            num_tensors=num_tensors,
+            quantizer=quantizer,
+            data=torch.zeros(input_tensor.numel() // 2, dtype=torch.uint8),
+            scale_inv=torch.ones(num_tensors, dtype=torch.uint8),
+            first_dims=first_dims,
+            tensor_offsets=tensor_offsets,
+        )
+        quantized[quantizer] = tensor
+        return tensor
+
+    dequantized = {}
+
+    def group_dequantize(input_tensor, otype):
+        assert input_tensor.rowwise_data is not None
+        assert input_tensor.scale_inv is not None
+        assert otype == TE_DType[dtype]
+        output = GroupedTensorStorage(
+            shape=input_tensor.logical_shape,
+            dtype=dtype,
+            num_tensors=input_tensor.num_tensors,
+            data=torch.zeros(input_tensor.logical_shape, dtype=dtype),
+            first_dims=input_tensor.first_dims,
+            tensor_offsets=input_tensor.tensor_offsets,
+        )
+        dequantized[input_tensor] = output
+        return output
+
+    monkeypatch.setattr(tex, "group_quantize", group_quantize)
+    group_dequantize_mock = Mock(side_effect=group_dequantize)
+    monkeypatch.setattr(tex, "group_dequantize", group_dequantize_mock)
+
+    weight_data = torch.zeros(num_gemms, out_features, in_features, dtype=dtype)
+    quantized_weights = []
+    if single_grouped_weight:
+        weights = [
+            GroupedTensor.make_grouped_tensor_from_rowwise_data(
+                num_tensors=num_gemms,
+                tensor_shape=(out_features, in_features),
+                rowwise_data=weight_data.view(-1),
+            ).requires_grad_()
+        ]
+    else:
+        weights = [weight.requires_grad_() for weight in weight_data.unbind()]
+        for weight in weights:
+            fp4_weight = NVFP4TensorStorage(
+                rowwise_data=torch.zeros(out_features, in_features // 2, dtype=torch.uint8),
+                rowwise_scale_inv=torch.ones(out_features, 1, dtype=torch.uint8),
+                columnwise_data=None,
+                columnwise_scale_inv=None,
+                amax_rowwise=torch.ones(1),
+                amax_columnwise=None,
+                fp4_dtype=tex.DType.kFloat4E2M1,
+                scale_dtype=tex.DType.kFloat8E4M3,
+                quantizer=None,
+                with_gemm_swizzled_scales=False,
+                fake_dtype=dtype,
+            )
+            fp4_weight.dequantize = Mock(return_value=weight.detach())
+            fp4_weight.update_usage = Mock()
+            quantized_weights.append(fp4_weight)
+        monkeypatch.setattr(
+            grouped_linear_module,
+            "quantize_weight",
+            Mock(side_effect=[(weight, None) for weight in quantized_weights]),
+        )
+
+    input_quantizer = Mock()
+    weight_quantizers = [Mock() for _ in weights]
+    grad_output_quantizer = Mock()
+    wgrad_store = grouped_linear_module.WeightGradStore(delay_wgrad_compute=True)
+    fwd_args = grouped_linear_module.GroupedLinearFwdArgs(
+        inp=inp,
+        weights=weights,
+        biases=[],
+        weight_workspaces=[],
+        out=torch.zeros(inp.size(0), out_features, dtype=dtype),
+        dgrad_out=torch.zeros_like(inp),
+        skip_fp8_weight_update=None,
+        m_splits_tensor=split_sizes,
+        input_requires_grad=True,
+        weights_requires_grad=True,
+        input_quantizers=[input_quantizer],
+        weight_quantizers=weight_quantizers,
+        output_quantizers=[],
+        grad_input_quantizers=[],
+        grad_weight_quantizers=[],
+        grad_output_quantizers=[grad_output_quantizer],
+        m_splits=None,
+        num_gemms=num_gemms,
+        activation_dtype=dtype,
+        fp8=True,
+        fp8_calibration=False,
+        save_original_input=False,
+        backward_override=fp8_recipe.backward_override,
+        fp8_recipe=fp8_recipe,
+        debug=False,
+        is_first_microbatch=None,
+        cache_weight=False,
+        use_grouped_tensor_path=True,
+        single_grouped_weight=single_grouped_weight,
+        single_grouped_bias=False,
+        use_bias=False,
+        fuse_wgrad_accumulation=False,
+        wgrad_store=wgrad_store,
+        cpu_offloading=False,
+        is_grad_enabled=True,
+    )
+
+    out, _ = _GroupedLinear.apply(inp, fwd_args, *weights)
+    assert out.grad_fn.use_grouped_tensor_path
+    assert not out.grad_fn.backward_objects.fp8
+    assert not out.grad_fn.backward_objects.reduce_and_update_bwd_fp8_tensors
+    input_quantizer.set_usage.assert_called_once_with(rowwise=True, columnwise=False)
+    for quantizer in weight_quantizers:
+        quantizer.set_usage.assert_called_once_with(rowwise=True, columnwise=False)
+
+    out.backward(torch.ones_like(out))
+    grad_output_quantizer.set_usage.assert_not_called()
+    reduce.assert_not_called()
+    for weight in quantized_weights:
+        weight.dequantize.assert_called_once_with(dtype=dtype)
+        weight.update_usage.assert_not_called()
+
+    assert [call.kwargs["layout"] for call in gemm.call_args_list] == ["TN", "NN"]
+    assert all(weight.grad is None for weight in weights)
+    wgrad_store.pop()
+    assert gemm.call_args.kwargs["layout"] == "NT"
+    assert gemm.call_args.args[0] is dequantized[quantized[input_quantizer]]
+    assert gemm.call_args.args[1] is gemm.call_args_list[1].args[1]
+    assert set(dequantized) == set(quantized.values())
+    assert group_dequantize_mock.call_count == 1 + int(single_grouped_weight)
+    if single_grouped_weight:
+        assert gemm.call_args_list[1].args[0] is dequantized[quantized[weight_quantizers[0]]]
+    else:
+        for dequantized_weight, quantized_weight in zip(
+            gemm.call_args_list[1].args[0], quantized_weights
+        ):
+            assert dequantized_weight is quantized_weight.dequantize.return_value
+
+
 @pytest.mark.parametrize(
     "fp8_recipe",
     [
@@ -3598,8 +3900,21 @@ def test_grouped_linear_delay_wgrad_rejects_implicit_fallback(monkeypatch, backw
                 not _fp8_block_scaling_available, reason=_reason_for_no_fp8_block_scaling
             ),
         ),
+        *(
+            pytest.param(
+                r, marks=pytest.mark.skipif(not _nvfp4_available, reason=_reason_for_no_nvfp4)
+            )
+            for r in _nvfp4_dequantized_recipes
+        ),
     ],
-    ids=["bf16", "fp8_current_scaling", "mxfp8", "nvfp4", "fp8_block_scaling"],
+    ids=[
+        "bf16",
+        "fp8_current_scaling",
+        "mxfp8",
+        "nvfp4",
+        "fp8_block_scaling",
+        *_nvfp4_dequantized_recipe_ids,
+    ],
 )
 @pytest.mark.parametrize("bias", _ALL_BOOLEAN)
 def test_grouped_linear_fused_path_cuda_graph_safe(fp8_recipe, bias, monkeypatch):

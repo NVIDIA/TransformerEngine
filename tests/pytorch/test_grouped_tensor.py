@@ -1742,6 +1742,32 @@ class TestGroupedTensor:
             expected_dbias = torch.stack([t.sum(dim=0) for t in input_tensors])
             torch.testing.assert_close(dbias, expected_dbias, rtol=1e-5, atol=4e-3)
 
+    def test_group_dequantize_rejects_empty_unquantized_input(self) -> None:
+        """Require a quantizer even when the grouped tensor has no elements."""
+        grouped = GroupedTensor.make_grouped_tensor_with_shapes(
+            num_tensors=2, shapes=[(0, 128), (0, 128)], device="cpu", dtype=torch.bfloat16
+        )
+
+        with pytest.raises(RuntimeError, match="Grouped dequantization requires a quantizer"):
+            tex.group_dequantize(grouped, te.DType.kBFloat16)
+
+    def test_group_dequantize_empty_quantized_input(self) -> None:
+        """Return only rowwise storage for an empty grouped tensor."""
+        grouped = GroupedTensor.make_grouped_tensor_with_shapes(
+            num_tensors=2,
+            shapes=[(0, 128), (0, 128)],
+            quantizer=MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3),
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+
+        dequantized = tex.group_dequantize(grouped, te.DType.kBFloat16)
+
+        assert dequantized.num_tensors == 2
+        assert dequantized.logical_shape == (0, 128)
+        assert dequantized.rowwise_data.numel() == 0
+        assert dequantized.columnwise_data is None
+
     @pytest.mark.parametrize(
         "shape",
         [[(512, 1024), (512, 1024)], [(256, 512), (512, 512), (768, 512)]],
@@ -2072,6 +2098,97 @@ class TestGroupedTensor:
         assert len(dequantized_tensors) == num_tensors
         for orig, deq in zip(input_tensors, dequantized_tensors):
             torch.testing.assert_close(deq, orig, atol=0.125, rtol=0.1)
+
+    @staticmethod
+    def _make_grouped_nvfp4(
+        shapes: List[Tuple[int, int]], row_scaled_nvfp4: bool, optimize_for_gemm: bool
+    ) -> GroupedTensor:
+        if not nvfp4_available:
+            pytest.skip(reason_for_no_nvfp4)
+
+        quantizer = NVFP4Quantizer(
+            rowwise=True, columnwise=False, row_scaled_nvfp4=row_scaled_nvfp4
+        )
+        quantizer.optimize_for_gemm = optimize_for_gemm
+        return GroupedTensor.make_grouped_tensor_with_shapes(
+            num_tensors=len(shapes),
+            shapes=shapes,
+            quantizer=quantizer,
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+
+    @pytest.mark.parametrize("row_scaled_nvfp4", [False, True], ids=["tensor_scaled", "row_scaled"])
+    @pytest.mark.parametrize("optimize_for_gemm", [False, True], ids=["compact", "swizzled"])
+    @pytest.mark.parametrize(
+        "shapes",
+        [
+            [(128, 256), (128, 256)],
+            [(128, 256), (0, 256), (256, 256)],
+            [(160, 176), (160, 176)],
+            [(64, 176), (0, 176), (160, 176)],
+        ],
+        ids=["uniform", "varying_with_empty", "uniform_unaligned", "varying_unaligned_with_empty"],
+    )
+    def test_group_dequantize_nvfp4(
+        self, shapes: List[Tuple[int, int]], row_scaled_nvfp4: bool, optimize_for_gemm: bool
+    ) -> None:
+        """Compare grouped dequantization with dequantization of each packed NVFP4 tensor."""
+        quantized = self._make_grouped_nvfp4(shapes, row_scaled_nvfp4, optimize_for_gemm)
+        # Give each expert a different value range to expose incorrect amax offsets.
+        inputs = [
+            i * torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+            for i, shape in enumerate(shapes, start=1)
+        ]
+        quantized_tensors = quantized.quantize(inputs)
+
+        dequantized = tex.group_dequantize(quantized, te.DType.kBFloat16)
+
+        assert dequantized.num_tensors == len(shapes)
+        assert dequantized.logical_shape == quantized.logical_shape
+        assert dequantized.columnwise_data is None
+        if quantized.first_dims is None:
+            assert dequantized.first_dims is None
+            assert dequantized.tensor_offsets is None
+        else:
+            assert torch.equal(dequantized.first_dims, quantized.first_dims)
+            assert torch.equal(dequantized.tensor_offsets, quantized.tensor_offsets)
+
+        for actual, reference in zip(
+            dequantized.split_into_quantized_tensors(), quantized_tensors, strict=True
+        ):
+            torch.testing.assert_close(actual, reference.dequantize(), rtol=0, atol=0)
+
+    @pytest.mark.parametrize("row_scaled_nvfp4", [False, True], ids=["tensor_scaled", "row_scaled"])
+    @pytest.mark.parametrize("optimize_for_gemm", [False, True], ids=["compact", "swizzled"])
+    def test_group_dequantize_nvfp4_cudagraph_capturable(
+        self, row_scaled_nvfp4: bool, optimize_for_gemm: bool
+    ) -> None:
+        """Replay grouped NVFP4 dequantization after updating the captured storage."""
+        shapes = [(128, 256), (0, 256), (256, 256)]
+        quantized = self._make_grouped_nvfp4(shapes, row_scaled_nvfp4, optimize_for_gemm)
+        inputs = [torch.randn(shape, dtype=torch.bfloat16, device="cuda") for shape in shapes]
+        quantized.quantize(inputs)
+
+        torch.cuda.synchronize()
+        _ = tex.group_dequantize(quantized, te.DType.kBFloat16)
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_output = tex.group_dequantize(quantized, te.DType.kBFloat16)
+
+        assert static_output.columnwise_data is None
+        quantized_tensors = quantized.quantize(
+            [i * torch.randn_like(t) for i, t in enumerate(inputs, start=2)]
+        )
+        graph.replay()
+        torch.cuda.synchronize()
+
+        for actual, reference in zip(
+            static_output.split_into_quantized_tensors(), quantized_tensors, strict=True
+        ):
+            torch.testing.assert_close(actual, reference.dequantize(), rtol=0, atol=0)
 
     def test_clear(self) -> None:
         """Test clear method"""
