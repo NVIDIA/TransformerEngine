@@ -747,8 +747,8 @@ void launch_group_requantize(const GroupedTensor &input, GroupedTensor *output, 
   const LaunchConfig launch_config =
       get_launch_config<Traits>(first_logical_dim, last_logical_dim, total_elements, num_tensors);
 
-  alignas(64) CUtensorMap tensor_map_input{};
-  alignas(64) CUtensorMap tensor_map_output{};
+  alignas(128) CUtensorMap tensor_map_input{};
+  alignas(128) CUtensorMap tensor_map_output{};
   create_2D_tensor_map(tensor_map_input, input.data, first_logical_dim, last_logical_dim,
                        Traits::BUFF_DIM_Y, Traits::BUFF_DIM_X, last_logical_dim, 0,
                        TypeInfo<IType>::size, tma_swizzle);
@@ -760,7 +760,7 @@ void launch_group_requantize(const GroupedTensor &input, GroupedTensor *output, 
       Traits::SHAPE_REPRESENTATION == ShapeRepresentation::SAME_BOTH_DIMS ||
       Traits::SHAPE_REPRESENTATION == ShapeRepresentation::VARYING_FIRST_DIM;
   if constexpr (!single_tma_tensor) {
-    alignas(64) CUtensorMap empty_tensor_map{};
+    alignas(128) CUtensorMap empty_tensor_map{};
     update_tma_descriptors<IType, OType><<<num_tensors, THREADS_PER_WARP, 0, stream>>>(
         tensor_map_input, empty_tensor_map, empty_tensor_map, tensor_map_output,
         reinterpret_cast<const IType *>(input.data.dptr), nullptr, nullptr,
