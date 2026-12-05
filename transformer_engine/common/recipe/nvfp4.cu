@@ -295,6 +295,13 @@ void nvfp4_2d_partial_cast(const Tensor inp, Tensor out, const Tensor scale,
                            DType scale_dtype, cudaStream_t stream) {
   NVTE_CHECK(block_len == 16, "NVFP4 2D supports 16x16 tiles only (block_len = 16).");
   NVTE_CHECK(out.dtype() == DType::kByte, "NVFP4 rowwise data must be uint8.");
+  // The kernel writes each pair of adjacent elements as one whole byte, so every byte must hold
+  // two elements of the same row and of the same shard.
+  NVTE_CHECK(w % 2 == 0, "NVFP4 2D partial cast requires an even number of columns, got w = ", w,
+             ".");
+  NVTE_CHECK(start_offset % 2 == 0,
+             "NVFP4 2D partial cast requires an even start offset, got start_offset = ",
+             start_offset, ".");
 
   size_t len = inp.numel();
 
