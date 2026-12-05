@@ -41,6 +41,7 @@ from ...utils import (
     clear_tensor_data,
     devices_match,
     get_device_compute_capability,
+    is_meta_device,
     round_up_to_nearest_multiple,
     warn_if_single_grouped_parameters,
 )
@@ -217,7 +218,8 @@ class GroupedLinear(BasicOperation):
     bias : bool, default = ``True``
         Apply additive bias.
     device : torch.device, default = default CUDA device
-        Tensor device.
+        Tensor device. If ``None`` and PyTorch's default device is meta,
+        parameters are created on the meta device.
     dtype : torch.dtype, default = default dtype
         Tensor datatype.
     rng_state_tracker_function : callable
@@ -315,7 +317,7 @@ class GroupedLinear(BasicOperation):
             raise ValueError(f"Invalid output size ({self.out_features})")
 
         # Weight tensor attributes
-        device = canonicalize_device(device)
+        device = torch.device("meta") if is_meta_device(device) else canonicalize_device(device)
         dtype = canonicalize_dtype(dtype)
         if dtype not in (torch.float32, torch.float16, torch.bfloat16):
             raise ValueError(f"Supported dtypes are float32, float16, bfloat16 (got {dtype})")

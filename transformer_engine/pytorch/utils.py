@@ -770,6 +770,19 @@ def canonicalize_device(device: Optional[torch.device | str]) -> torch.device:
     return device
 
 
+def is_meta_device(device: Optional[torch.device | str]) -> bool:
+    """Whether a module's `device` argument requests deferred initialization
+
+    `None` refers to PyTorch's default device, which is the meta device
+    inside `with torch.device("meta")` or after
+    `torch.set_default_device("meta")`.
+
+    """
+    if device is None:
+        device = torch.get_default_device()
+    return torch.device(device).type == "meta"
+
+
 def canonicalize_dtype(dtype: Optional[torch.dtype]) -> torch.dtype:
     """Canonicalize PyTorch datatype
 

@@ -41,6 +41,7 @@ from ..utils import (
     clear_tensor_data,
     get_device_compute_capability,
     init_method_constant,
+    is_meta_device,
     mark_grouped_tensor,
     requires_grad,
     warn_if_single_grouped_parameters,
@@ -1922,8 +1923,7 @@ class GroupedLinear(TransformerEngineBaseModule):
         if self.primary_weights_in_fp8:
             self.init_fp8_metadata(num_gemms=self.num_gemms)
 
-        is_meta = torch.device(device).type == "meta"
-        self.reset_parameters(defer_init=is_meta)
+        self.reset_parameters(defer_init=is_meta_device(device))
 
         if self.wgrad_store.delay_wgrad_compute():
             # Only weights are deferred. Biases use normal autograd accumulation hooks.
