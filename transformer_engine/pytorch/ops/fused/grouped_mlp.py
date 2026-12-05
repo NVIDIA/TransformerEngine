@@ -319,7 +319,8 @@ def _quantize_unquantized_weights(
     a later forward under a different (or no) recipe replaces or clears the op's quantizers
     before an earlier backward runs.
     """
-    weights = list(weights)
+    if not isinstance(weights, (list, tuple)):
+        weights = list(weights)
     if len(weights) != len(quantizers):
         raise RuntimeError(
             f"Grouped MLP materialized {len(weights)} weights, but expected {len(quantizers)}."
@@ -1780,12 +1781,13 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         if unit_activation_scale and kernel_impl != "gemm_act":
             # The specialized RHT wrappers require an explicit probability tensor.
             fc1_prob_tensor = get_cached_ones_tensor(in_shape[0], torch.float32, device)
+            if not use_natural_layouts:
+                fc1_prob_tensor = fc1_prob_tensor.view(-1, 1, 1)
         elif not unit_activation_scale:
             fc1_prob_tensor = scales.detach()
             if use_nvfp4:
                 # The cuDNN NVFP4 kernel only accepts FP32 router probability scales.
                 fc1_prob_tensor = fc1_prob_tensor.to(dtype=torch.float32)
-        if fc1_prob_tensor is not None:
             fc1_prob_tensor = fc1_prob_tensor.reshape((-1,) if use_natural_layouts else (-1, 1, 1))
         if use_nvfp4:
             # cuDNN receives NVFP4 block-scaled inputs without TE's per-group
@@ -2782,11 +2784,16 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 fc2_weight_single = grouped_fc2_weight[0]
                 fc2_w_data = fc2_weight_single._columnwise_data.view(dtype=data_dtype)
                 if use_nvfp4:
+                    # Columnwise FP4 is physically transposed and packed along GEMM K.
                     fc2_w_data = fc2_w_data.view(1, fc2_weight_shape[1], fc2_weight_shape[0] // 2)
-                    fc2_w_data = fc2_w_data.permute(1, 2, 0)
+                    if not use_natural_layouts:
+                        fc2_w_data = fc2_w_data.permute(1, 2, 0)
                 else:
                     fc2_w_data = fc2_w_data.view(1, fc2_weight_shape[0], fc2_weight_shape[1])
-                    fc2_w_data = fc2_w_data.permute(2, 1, 0)
+                    if use_natural_layouts:
+                        fc2_dactivation_kwargs["b_major"] = "n"
+                    else:
+                        fc2_w_data = fc2_w_data.permute(2, 1, 0)
 
                 # Swizzle scales for GEMM
                 original_rowwise_data = fc2_weight_single._rowwise_data
@@ -2802,19 +2809,8 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 fc2_weight_single._columnwise_scale_inv = original_columnwise_scale
                 fc2_weight_single._with_gemm_swizzled_scales = original_swizzled
 
-                if use_natural_layouts:
-                    fc2_w_data = fc2_weight_single._columnwise_data.view(dtype=data_dtype)
-                    if use_nvfp4:
-                        # NVFP4 stores the physical transpose, packed along GEMM K.
-                        fc2_w_data = fc2_w_data.view(
-                            1, fc2_weight_shape[1], fc2_weight_shape[0] // 2
-                        )
-                    else:
-                        fc2_w_data = fc2_w_data.view(1, *fc2_weight_shape)
-                        fc2_dactivation_kwargs["b_major"] = "n"
-                    fc2_w_scales = fc2_w_scales.view(dtype=scale_view_dtype)
-                else:
-                    fc2_w_scales = fc2_w_scales.view(dtype=scale_view_dtype)
+                fc2_w_scales = fc2_w_scales.view(dtype=scale_view_dtype)
+                if not use_natural_layouts:
                     fc2_w_scales = fc2_w_scales.view(
                         1,
                         ceil_div(fc2_weight_shape[1], 128),
