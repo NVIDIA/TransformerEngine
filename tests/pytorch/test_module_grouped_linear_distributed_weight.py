@@ -110,7 +110,7 @@ def _init_grad_state(module, num_gemms):
             w.wgrad_scratch = torch.zeros_like(w.main_grad)
 
 
-def _make_fake_dist_leader(module, num_gemms, **attrs):
+def _make_fake_dist_leader(module, num_gemms, cls=_FakeDistWeight, **attrs):
     """Replace every ``weightN`` with a fake distributed weight and return the leader.
 
     Every member is an implementer, not just the leader: this path reads ``grad_buffer``
@@ -118,7 +118,7 @@ def _make_fake_dist_leader(module, num_gemms, **attrs):
     """
     fakes = []
     for i in range(num_gemms):
-        fake = _FakeDistWeight(getattr(module, f"weight{i}").data)
+        fake = cls(getattr(module, f"weight{i}").data)
         fake.calls = {"fwd": 0, "bwd": 0, "finalize": 0}
         for name, value in attrs.items():
             setattr(fake, name, value)
@@ -185,6 +185,66 @@ def test_module_grouped_linear_distributed_weight_dispatch(
         torch.testing.assert_close(w.main_grad, ref_w.main_grad, **tols)
         assert w.grad_added_to_main_grad is True
         assert w.grad is None
+
+
+class _FakeDistWeightRowwiseMXFP8(_FakeDistWeight):
+    """Materializes MXFP8 weights holding only the usage each pass needs.
+
+    This is what all-gathers of natively MXFP8 weight shards produce: forward gathers the rowwise
+    form for the GEMM, and backward re-gathers the columnwise form for dgrad.
+    """
+
+    @staticmethod
+    def _quantized(group, scale, rowwise):
+        quantizer = te.MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=rowwise, columnwise=not rowwise)
+        return [quantizer(w.detach() * scale) for w in group]
+
+    def materialize_group_for_forward(self):
+        self.calls["fwd"] += 1
+        return self._quantized(self._group, FWD_SCALE, rowwise=True)
+
+    def materialize_group_for_backward(self, **kwargs):
+        self.calls["bwd"] += 1
+        return self._quantized(self._group, BWD_SCALE, rowwise=False)
+
+
+@PATHS
+def test_module_grouped_linear_distributed_rowwise_mxfp8_weight(use_grouped_tensor):
+    """A distributed weight materialized in single-usage MXFP8 must run forward and backward.
+
+    Forward must not ask the gathered weight for columnwise data, and dgrad must not ask the
+    re-gathered weight for rowwise data: neither has it.
+    """
+    available, reason = is_mxfp8_available(return_reason=True)
+    if not available:
+        pytest.skip(f"MXFP8 unavailable: {reason}")
+
+    torch.manual_seed(0)
+    num_gemms = 2
+    module, reference = (_build(num_gemms, use_grouped_tensor) for _ in range(2))
+    reference.load_state_dict(module.state_dict())
+    leader = _make_fake_dist_leader(module, num_gemms, cls=_FakeDistWeightRowwiseMXFP8)
+    _init_grad_state(reference, num_gemms)
+
+    m_splits, x = _inputs(num_gemms)
+    ref_x = x.detach().clone().requires_grad_(True)
+
+    def run(m, inp):
+        with te.autocast(enabled=True, recipe=MXFP8BlockScaling()):
+            out = m(inp, m_splits)
+        out.sum().backward()
+        return out
+
+    out, ref_out = run(module, x), run(reference, ref_x)
+
+    assert leader.calls["fwd"] > 0 and leader.calls["bwd"] > 0 and leader.calls["finalize"] > 0
+    # Power-of-two scales commute exactly with MXFP8 block scaling, so the scaled weights
+    # quantize to the scaled values of the reference's quantized weights.
+    torch.testing.assert_close(out.float(), FWD_SCALE * ref_out.float())
+    torch.testing.assert_close(x.grad.float(), BWD_SCALE * ref_x.grad.float())
+    for i in range(num_gemms):
+        w, ref_w = getattr(module, f"weight{i}"), getattr(reference, f"weight{i}")
+        torch.testing.assert_close(w.main_grad, ref_w.main_grad)
 
 
 @PATHS

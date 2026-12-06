@@ -509,9 +509,15 @@ def _layernorm_linear_forward_impl(
             # FSDP2: Skip columnwise/transpose creation during forward
             # to avoid accumulating caches across layers. Backward's
             # FSDP2 all-gather will recreate them. (Issue #2681)
+            # Distributed weight: backward re-materializes the weight for dgrad.
             weight_quantizer.set_usage(
                 rowwise=True,
-                columnwise=is_grad_enabled and not is_fsdp2 and backward_override is None,
+                columnwise=(
+                    is_grad_enabled
+                    and not is_fsdp2
+                    and not is_dist_weight
+                    and backward_override is None
+                ),
             )
 
         # Get quantized weight
