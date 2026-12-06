@@ -322,10 +322,14 @@ def _grouped_linear_configure_split_quantizers(args: GroupedLinearFwdArgs, weigh
                     and args.backward_override is None
                 ),
             )
-        columnwise_usage = args.is_grad_enabled and args.input_requires_grad
+        # A distributed weight is re-materialized for backward, so the forward copy is never
+        # used for dgrad. It may arrive already quantized with rowwise data only, and must not
+        # be asked for columnwise data.
+        is_dist_weight = is_distributed_weight(args.weights[0])
+        columnwise_usage = args.is_grad_enabled and args.input_requires_grad and not is_dist_weight
         if args.backward_override is not None:
             columnwise_usage = False
-        if not columnwise_usage:
+        if not columnwise_usage and not is_dist_weight:
             columnwise_usage = (
                 is_fp8_activation_recompute_enabled() and not in_fp8_activation_recompute_phase()
             )
@@ -922,8 +926,11 @@ def _grouped_linear_graph_safe_forward(args: GroupedLinearFwdArgs) -> Tuple[Any,
             dtype=activation_dtype,
         )
 
-    columnwise_usage = (is_grad_enabled and args.input_requires_grad) or (
-        is_fp8_activation_recompute_enabled() and not in_fp8_activation_recompute_phase()
+    # A distributed weight is re-materialized for backward; see
+    # _grouped_linear_configure_split_quantizers.
+    columnwise_usage = not is_dist_weight and (
+        (is_grad_enabled and args.input_requires_grad)
+        or (is_fp8_activation_recompute_enabled() and not in_fp8_activation_recompute_phase())
     )
     weights_for_gemm, new_workspaces = _GroupedLinear._prepare_weights_for_grouped_tensor_gemm(
         weights,
@@ -1111,6 +1118,9 @@ def _grouped_linear_graph_safe_backward(
                 num_gemms=N,
                 single_grouped_weight=args.single_grouped_weight,
                 with_quantized_compute=args.fp8,
+                # dgrad reads columnwise data only, and a re-materialized weight that arrives
+                # already quantized may carry nothing else.
+                rowwise_usage=False,
                 columnwise_usage=True,
                 activation_dtype=args.activation_dtype,
                 is_first_microbatch=None,
@@ -1399,11 +1409,16 @@ class _GroupedLinear(torch.autograd.Function):
         is_first_microbatch: Optional[bool],
         skip_fp8_weight_update: Optional[torch.Tensor],
         cache_weight: bool,
+        rowwise_usage: bool = True,
     ) -> Tuple[
         Union[GroupedTensorStorage, List[torch.Tensor]],
         List[Optional[QuantizedTensorStorage]],
     ]:
-        """Prepare a grouped parameter or discrete weights for GroupedTensor GEMM."""
+        """Prepare a grouped parameter or discrete weights for GroupedTensor GEMM.
+
+        ``rowwise_usage`` and ``columnwise_usage`` are the usages the GEMM needs. Usages
+        already present on a quantized weight are kept, never dropped.
+        """
         if single_grouped_weight:
             weight = weights[0]
             if not isinstance(weight, GroupedTensorStorage):
@@ -1419,7 +1434,7 @@ class _GroupedLinear(torch.autograd.Function):
                     )
                 # Preserve usages already enabled on the parameter quantizer.
                 weight.quantizer.set_usage(
-                    rowwise=True,
+                    rowwise=True if rowwise_usage else None,
                     columnwise=True if columnwise_usage else None,
                 )
                 return weight, new_workspaces
@@ -1445,7 +1460,7 @@ class _GroupedLinear(torch.autograd.Function):
             weight_quantizer = weight_quantizers[0]
             if weight_quantizer is None:
                 raise RuntimeError("Quantized grouped compute requires a weight quantizer.")
-            weight_quantizer.set_usage(rowwise=True, columnwise=columnwise_usage)
+            weight_quantizer.set_usage(rowwise=rowwise_usage, columnwise=columnwise_usage)
             # forward() already applied _enable_weight_preswizzle(); preserve that decision
             # because not every quantizer and weight shape supports fused quantize-swizzle.
 
@@ -1504,12 +1519,12 @@ class _GroupedLinear(torch.autograd.Function):
             if isinstance(weight, QuantizedTensorStorage):
                 weight_quantizer = weight._quantizer
                 weight_quantizer.set_usage(
-                    rowwise=True,
+                    rowwise=True if rowwise_usage else None,
                     columnwise=True if columnwise_usage else None,
                 )
             else:
                 weight_quantizer = weight_quantizers[idx]
-                weight_quantizer.set_usage(rowwise=True, columnwise=columnwise_usage)
+                weight_quantizer.set_usage(rowwise=rowwise_usage, columnwise=columnwise_usage)
             weight_fp8, new_workspaces[idx] = quantize_weight(
                 tensor=weight,
                 quantizer=weight_quantizer,

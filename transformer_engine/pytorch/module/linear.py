@@ -546,10 +546,14 @@ def _linear_forward_impl(
         # No need to set the quantizer states if weight is already quantized
         # for debug mode we create quantizer every iteration, thus we need to set the quantizer states
         if weight_quantizer is not None and (not isinstance(weight, QuantizedTensor) or debug):
-            columnwise_usage = is_grad_enabled and args.input_requires_grad and not is_fsdp2
+            # FSDP2 and distributed weights re-materialize the weight for backward, so the
+            # forward copy is never used for dgrad and needs no columnwise data.
+            columnwise_usage = (
+                is_grad_enabled and args.input_requires_grad and not is_fsdp2 and not is_dist_weight
+            )
             if backward_override is not None:
                 columnwise_usage = False
-            if not columnwise_usage:
+            if not columnwise_usage and not is_dist_weight:
                 columnwise_usage = (
                     is_fp8_activation_recompute_enabled()
                     and not in_fp8_activation_recompute_phase()
