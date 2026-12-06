@@ -1095,6 +1095,16 @@ def _layernorm_linear_backward_impl(
             elif args.weight_quantizer is not None:
                 args.weight_quantizer.set_usage(rowwise=True, columnwise=True)
                 weight = args.weight_quantizer(saved_weight)
+        elif (
+            is_dist_weight
+            and args.fp8
+            and args.weight_quantizer is not None
+            and not isinstance(weight, QuantizedTensorStorage)
+        ):
+            # Distributed weight re-gathered a BF16 weight: quantize with the layer quantizer
+            # so the dgrad GEMM gets operands with matching scaling modes.
+            args.weight_quantizer.set_usage(rowwise=True, columnwise=True)
+            weight = args.weight_quantizer(weight)
 
         # Make sure required data is available
         if isinstance(grad_output, QuantizedTensorStorage):
