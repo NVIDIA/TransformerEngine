@@ -2471,18 +2471,33 @@ class DotProductAttention(TransformerEngineBaseModule):
                     cu_seqlens_q.dtype == torch.int32 and cu_seqlens_kv.dtype == torch.int32
                 ), "cu_seqlens_q and cu_seqlens_q must both be in dtype torch.int32!"
                 batch_size = len(cu_seqlens_q) - 1
-                if max_seqlen_q is None:
-                    if cu_seqlens_q_padded is not None:
-                        seqlens_q = cu_seqlens_q_padded[1:] - cu_seqlens_q_padded[:-1]
-                    else:
-                        seqlens_q = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
-                    max_seqlen_q = int((seqlens_q.max().item() + 63) // 64 * 64)
-                if max_seqlen_kv is None:
-                    if cu_seqlens_kv_padded is not None:
-                        seqlens_kv = cu_seqlens_kv_padded[1:] - cu_seqlens_kv_padded[:-1]
-                    else:
-                        seqlens_kv = cu_seqlens_kv[1:] - cu_seqlens_kv[:-1]
-                    max_seqlen_kv = int((seqlens_kv.max().item() + 63) // 64 * 64)
+                if max_seqlen_q is None and max_seqlen_kv is None:
+                    seqlens_q = (
+                        cu_seqlens_q_padded[1:] - cu_seqlens_q_padded[:-1]
+                        if cu_seqlens_q_padded is not None
+                        else cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+                    )
+                    seqlens_kv = (
+                        cu_seqlens_kv_padded[1:] - cu_seqlens_kv_padded[:-1]
+                        if cu_seqlens_kv_padded is not None
+                        else cu_seqlens_kv[1:] - cu_seqlens_kv[:-1]
+                    )
+                    max_q, max_kv = torch.stack((seqlens_q.max(), seqlens_kv.max())).tolist()
+                    max_seqlen_q = int((max_q + 63) // 64 * 64)
+                    max_seqlen_kv = int((max_kv + 63) // 64 * 64)
+                else:
+                    if max_seqlen_q is None:
+                        if cu_seqlens_q_padded is not None:
+                            seqlens_q = cu_seqlens_q_padded[1:] - cu_seqlens_q_padded[:-1]
+                        else:
+                            seqlens_q = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+                        max_seqlen_q = int((seqlens_q.max().item() + 63) // 64 * 64)
+                    if max_seqlen_kv is None:
+                        if cu_seqlens_kv_padded is not None:
+                            seqlens_kv = cu_seqlens_kv_padded[1:] - cu_seqlens_kv_padded[:-1]
+                        else:
+                            seqlens_kv = cu_seqlens_kv[1:] - cu_seqlens_kv[:-1]
+                        max_seqlen_kv = int((seqlens_kv.max().item() + 63) // 64 * 64)
 
             if thd_mask_policies is not None:
                 # Validate the shared call contract before dispatching each policy
