@@ -263,7 +263,6 @@ list(APPEND transformer_engine_cpp_sources
      transformer_engine.cpp
      fused_attn/fused_attn.cpp
      cast/nvfp4/rtc_dispatch.cpp
-     fused_attn/config_and_params.cpp
      gemm/config.cpp
      normalization/common.cpp
      normalization/rtc_dispatch.cpp
@@ -300,9 +299,8 @@ list(APPEND transformer_engine_cuda_sources
      transpose/swap_first_dims.cu
      dropout/dropout.cu
      fused_attn/context_parallel.cu
+     linear_attention/affine_prefix.cu
      fused_attn/kv_cache.cu
-     fused_attn/fused_attn_f16_arbitrary_seqlen.cu
-     fused_attn/fused_attn_fp8.cu
      fused_attn/utils.cu
      gemm/cublaslt_batched_gemm.cu
      gemm/cublaslt_gemm.cu
@@ -324,6 +322,7 @@ list(APPEND transformer_engine_cuda_sources
      fused_rope/fused_rope.cu
      fused_router/fused_moe_aux_loss.cu
      fused_router/fused_score_for_moe_aux_loss.cu
+     fused_router/fused_topk_with_aux_loss_scores.cu
      fused_router/fused_topk_with_score_function.cu
      recipe/current_scaling.cu
      recipe/delayed_scaling.cu
@@ -332,6 +331,7 @@ list(APPEND transformer_engine_cuda_sources
 
 list(APPEND transformer_engine_cuda_arch_specific_sources
      fused_attn/flash_attn.cu
+     activation/activation_table.cu
      activation/gelu.cu
      activation/gelu_dbias.cu
      activation/gelu_grouped.cu
@@ -366,6 +366,7 @@ list(APPEND transformer_engine_cuda_arch_specific_sources
      cast/mxfp8/requantize_mxfp8.cu
      fused_rope/fused_mla_kv_rope_mxfp8.cu
      gemm/cutlass_grouped_gemm.cu
+     gemm/cutlass_mxfp4_mxfp8_gemm.cu
      hadamard_transform/group_hadamard_transform.cu
      hadamard_transform/graph_safe_group_hadamard_transform.cu
      hadamard_transform/hadamard_transform.cu
@@ -378,6 +379,7 @@ list(APPEND transformer_engine_cuda_arch_specific_sources
      normalization/rmsnorm/rmsnorm_fwd_mxfp8.cu
      recipe/mxfp8_scaling.cu
      recipe/nvfp4.cu
+     recipe/nvfp4_multi_tensor.cu
      transpose/quantize_transpose_square_blockwise.cu
      transpose/quantize_transpose_vector_blockwise_fp4.cu)
 
@@ -471,6 +473,7 @@ set_property(
 # CUTLASS kernels could cause hang in debug build
 set(CUTLASS_KERNEL_SOURCES
     gemm/cutlass_grouped_gemm.cu
+    gemm/cutlass_mxfp4_mxfp8_gemm.cu
     hadamard_transform/group_hadamard_transform_cast_fusion.cu
     hadamard_transform/group_row_cast_col_hadamard_transform_cast_fusion.cu
     hadamard_transform/hadamard_transform_cast_fusion.cu)
@@ -772,7 +775,9 @@ list(APPEND nvte_sources_with_fast_math fused_softmax/scaled_masked_softmax.cu
 
 option(NVTE_BUILD_ACTIVATION_WITH_FAST_MATH "Compile activation kernels with --use_fast_math option" OFF)
 if (NVTE_BUILD_ACTIVATION_WITH_FAST_MATH)
-  list(APPEND nvte_sources_with_fast_math activation/gelu.cu
+  # activation_table.cu builds the tables from util/math.h, so it takes the kernels' flags.
+  list(APPEND nvte_sources_with_fast_math activation/activation_table.cu
+                                          activation/gelu.cu
                                           activation/gelu_dbias.cu
                                           activation/gelu_grouped.cu
                                           activation/gelu_grouped_bwd.cu
