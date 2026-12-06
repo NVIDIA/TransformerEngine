@@ -863,9 +863,6 @@ class GroupedLinear(BasicOperation):
             )
             weight_requires_grad = requires_grad and weight_requires_grad
 
-            # Configure the first group's input and grad output
-            # quantizers since they are exposed externally and may be
-            # used by other ops for early quantization
             input_quantizer = self.get_quantizer("forward", 0)
             grad_output_quantizer = self.get_quantizer("backward", 0)
             input_quantizer.set_usage(rowwise=True, columnwise=weight_requires_grad)

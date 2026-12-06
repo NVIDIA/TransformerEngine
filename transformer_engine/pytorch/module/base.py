@@ -868,6 +868,75 @@ def get_cublasmp_all_gather_output(
     )
 
 
+def _quantized_grad_output_matches(
+    grad_output: QuantizedTensorStorage,
+    quantizer: Optional[Quantizer],
+    *,
+    requires_wgrad: bool,
+) -> bool:
+    """Whether a gradient that arrives quantized can be used as is by a backward that would
+    quantize it with ``quantizer``.
+
+    Only MXFP8 and per-tensor FP8 gradients are used as is, since their data and scales
+    describe the values completely. Other formats depend on quantizer settings that the
+    tensor does not record, such as NVFP4's random Hadamard transform, which wgrad needs on
+    both of its operands. The gradient needs the quantizer's format and FP8 dtype, row-wise
+    data, column-wise data if wgrad is computed, and compact scales if the quantizer keeps
+    compact ones (for example to all-gather the gradient)."""
+
+    if quantizer is None or is_custom(quantizer):
+        return False
+    if isinstance(quantizer, MXFP8Quantizer):
+        if not isinstance(grad_output, MXFP8TensorStorage):
+            return False
+        # The GEMM swizzles compact scales itself, but other consumers of compact scales,
+        # such as the all-gather, would misread swizzled ones.
+        if grad_output._with_gemm_swizzled_scales and not quantizer.optimize_for_gemm:
+            return False
+        has_rowwise = grad_output._rowwise_data is not None
+        has_columnwise = grad_output._columnwise_data is not None
+    elif isinstance(quantizer, (Float8Quantizer, Float8CurrentScalingQuantizer)):
+        if not isinstance(grad_output, Float8TensorStorage):
+            return False
+        # Per-tensor FP8 makes the transpose for column-wise usage from its data.
+        has_rowwise = has_columnwise = grad_output._data is not None
+    else:
+        return False
+    if grad_output._fp8_dtype != quantizer.dtype:
+        return False
+    return has_rowwise and (has_columnwise or not requires_wgrad)
+
+
+def dequantize_unusable_grad_output(
+    ctx: Any,
+    grad_output: torch.Tensor,
+    quantizer: Optional[Quantizer],
+    *,
+    requires_wgrad: bool,
+) -> torch.Tensor:
+    """Dequantize an output gradient that arrives quantized (for example from
+    ``parallel_cross_entropy``) unless the layer's backward can use it as is.
+
+    Call it before the gradient is used: some all-gathers of the wgrad path read the
+    gradient as it arrived rather than the one ``grad_output_preprocess`` returns. ``ctx``
+    provides ``fp8``, ``backward_override``, ``debug`` and ``activation_dtype``."""
+
+    if not isinstance(grad_output, QuantizedTensorStorage) or ctx.debug:
+        return grad_output
+    use_fp8_bwd = ctx.fp8 and ctx.backward_override is None
+    if use_fp8_bwd and _quantized_grad_output_matches(
+        grad_output, quantizer, requires_wgrad=requires_wgrad
+    ):
+        return grad_output
+    warnings.warn(
+        f"Received a quantized gradient ({type(grad_output).__name__}) that this backward "
+        "cannot use as is, since it is not quantized or needs the gradient in another format, "
+        "scale layout or usage; dequantizing it.",
+        stacklevel=2,
+    )
+    return grad_output.dequantize(dtype=ctx.activation_dtype)
+
+
 def _is_weight_workspace_valid(
     workspace: QuantizedTensorStorage,
     quantizer: Quantizer,
