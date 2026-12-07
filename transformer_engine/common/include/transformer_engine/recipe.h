@@ -549,10 +549,10 @@ void nvte_nvfp4_2d_multi_tensor_partial_amax(const NVTETensor* inp, NVTETensor* 
 void nvte_nvfp4_2d_multi_tensor_global_amax(const NVTETensor* block_amax, NVTETensor* global_amax,
                                             size_t num_tensors, cudaStream_t stream);
 
-/*! \brief Multi-tensor version of nvte_nvfp4_fused_scale_v2.
+/*! \brief Multi-tensor version of nvte_nvfp4_fused_scale.
  *
  *  Computes the same per-block decode scales, row-expanded target scales and target amaxes as
- *  nvte_nvfp4_fused_scale_v2 for every tensor. The tile counts are the shape of `block_amax`,
+ *  nvte_nvfp4_fused_scale for every tensor. The tile counts are the shape of `block_amax`,
  *  and the padded rows and row stride are the shape of `target_scale`. All buffers are
  *  contiguous.
  *
@@ -575,8 +575,8 @@ void nvte_nvfp4_2d_multi_tensor_fused_scale(const NVTETensor* block_amax,
 
 /*! \brief Cast the partial shards of several 2D tensors to NVFP4 with 16x16 tile scales.
  *
- *  Multi-tensor version of nvte_nvfp4_2d_partial_cast_v2 for contiguous scale buffers. Gives
- *  the same bytes as nvte_nvfp4_2d_partial_cast_v2 applied to the shards converted to
+ *  Multi-tensor version of nvte_nvfp4_2d_partial_cast for contiguous scale buffers. Gives
+ *  the same bytes as nvte_nvfp4_2d_partial_cast applied to the shards converted to
  *  `cast_dtype`. The shards of one call share one dtype (FP32, BF16 or FP16).
  *
  *  \param[in]     inp            Input shards, one per tensor (may be empty).

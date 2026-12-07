@@ -342,6 +342,11 @@ void call_every_c_api_function(void) {
   nvte_nvfp4_fused_scale_v2(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL);
   nvte_nvfp4_compute_global_scale(NULL, NULL, 0, NULL);
   nvte_nvfp4_compute_global_scale_v2(NULL, NULL, 0, NULL);
+  nvte_nvfp4_2d_multi_tensor_partial_amax(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, NULL);
+  nvte_nvfp4_2d_multi_tensor_global_amax(NULL, NULL, 0, NULL);
+  nvte_nvfp4_2d_multi_tensor_fused_scale(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, NULL);
+  nvte_nvfp4_2d_multi_tensor_partial_cast(NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0,
+                                          NULL);
 
   /* softmax.h */
   nvte_scaled_softmax_forward(NULL, NULL, 0, NULL);
