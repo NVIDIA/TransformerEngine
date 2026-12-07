@@ -95,8 +95,8 @@ def _check_block_scaling_fp8_support(gpu_arch) -> Tuple[bool, str]:
     Returns:
         A tuple of (bool, str) indicating support and any error message
     """
-    if gpu_arch < 100:  # pre-blackwell
-        return False, "Device compute capability 10.0 or higher required for MXFP8 execution."
+    if gpu_arch < 99:  # pre-blackwell
+        return False, "Device compute capability 9.9 or higher required for MXFP8 execution."
     if get_cublasLt_version() < 120800:
         return False, "CublasLt version 12.8.0 or higher required for MXFP8 execution."
     if get_cuda_version() < 12080:

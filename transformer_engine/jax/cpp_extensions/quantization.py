@@ -48,7 +48,6 @@ from ..quantize import (
     GroupedNoScaleTensor,
     get_rht_matrix,
     QuantizeLayout,
-    is_scaling_mode_supported,
 )
 
 __all__ = [
@@ -58,14 +57,6 @@ __all__ = [
     "grouped_requantize",
     "grouped_dbias",
 ]
-
-
-def _check_mxfp8_support(scaling_mode):
-    """Reject unsupported MXFP8 before dispatching a kernel or reference fallback."""
-    if scaling_mode.is_mxfp8_scaling:
-        supported, reason = is_scaling_mode_supported(scaling_mode)
-        if not supported:
-            raise ValueError(reason)
 
 
 class BaseDBiasQuantizePrimitive(BasePrimitive):
@@ -822,8 +813,6 @@ def _quantize_dbias_impl(
             dbias = _jax_dbias(x.data, dtype=dq_dtype, flatten_axis=flatten_axis)
         return x, dbias
 
-    _check_mxfp8_support(quantizer.scaling_mode)
-
     # If TE/common custom quantize op is disabled, or if quantizer layout is COLWISE,
     # fall back on the native-JAX quantize implementation
     PrimitiveClass = DBiasQuantizePrimitive if is_dbias else QuantizePrimitive
@@ -1100,14 +1089,15 @@ class GroupedQuantizePrimitive(BasePrimitive):
              divisible by 128, matching the V2 grouped GEMM constraint so that the
              two always agree on V1 vs V2.
 
-        Falls back to V1 when constraints are not met. V1 supports arbitrary shapes
-        but performs a D2H copy of group_sizes (not CUDA-graph safe).
+        MXFP8 requires SM100+ for both V1 and V2. On supported devices, shapes that
+        do not meet the V2 constraints fall back to V1, which performs a D2H copy of
+        group_sizes (not CUDA-graph safe).
         """
         if ScalingMode(scaling_mode) != ScalingMode.MXFP8_1D_SCALING:
             return False
-        # Require SM100+ so V2 quantize (fused swizzle) is only used alongside V2 GEMM.
+        # V1 also uses Blackwell-only MXFP8 kernels; it is not a Hopper fallback.
         if get_min_device_compute_capability() < 100:
-            return False
+            raise ValueError("MXFP8 grouped quantization requires SM100+ (Blackwell or newer).")
         ndim = len(x_shape)
         eff = flatten_axis if flatten_axis >= 0 else flatten_axis + ndim
         total_first_dim = math.prod(x_shape[:eff])
@@ -1348,8 +1338,6 @@ def grouped_quantize(
             last_dims=None,
             original_shape=x.shape,
         )
-
-    _check_mxfp8_support(quantizer.scaling_mode)
 
     # TODO(Phuong): add support for flatten_axis = -2
     assert flatten_axis in (
