@@ -1341,12 +1341,11 @@ def test_fp8_non_tn_gemm_storage_layouts(layout, a_usage, b_usage):
     if not is_non_tn_fp8_gemm_supported():
         pytest.skip("Non-TN per-tensor FP8 GEMM is unsupported")
 
-    generator = torch.Generator(device="cuda").manual_seed(87)
     m, n, k = 32, 48, 64
     a_shape = (n, k) if layout[0] == "T" else (k, n)
     b_shape = (k, m) if layout[1] == "T" else (m, k)
-    a = torch.randn(a_shape, device="cuda", dtype=torch.bfloat16, generator=generator)
-    b = torch.randn(b_shape, device="cuda", dtype=torch.bfloat16, generator=generator)
+    a = torch.randn(a_shape, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(b_shape, device="cuda", dtype=torch.bfloat16)
 
     def quantize(x, usage):
         quantizer = Float8CurrentScalingQuantizer(
