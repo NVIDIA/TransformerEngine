@@ -3274,7 +3274,7 @@ class LayerNormMLP(TransformerEngineBaseModule):
             )
 
             if use_compiled_op:
-                check_gemm_dims(inp, fc1_weight)
+                check_gemm_dims(inp.shape, fc1_weight.shape)
                 out, ln_out, new_fc1_ws, new_fc2_ws = _layernorm_mlp_op(fwd_args)
             else:
                 out, ln_out, new_fc1_ws, new_fc2_ws = _layernorm_mlp_eager(

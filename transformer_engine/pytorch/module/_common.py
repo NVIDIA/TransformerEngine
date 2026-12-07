@@ -13,10 +13,10 @@ import torch
 from .. import cpp_extensions as tex
 from ..constants import TE_DType
 from ..distributed import in_fp8_activation_recompute_phase
-from ..dynamo import TensorSpec, is_value_opaque_quantizer
+from ..dynamo import TensorOrQuantized, TensorSpec, is_value_opaque_quantizer
 from ..export import is_in_onnx_export_mode
+from ..quantized_tensor import QuantizedTensor, QuantizedTensorStorage, Quantizer
 from ..quantization import FP8GlobalStateManager
-from ..quantized_tensor import Quantizer
 from ..tensor.float8_blockwise_tensor import Float8BlockQuantizer
 from ..tensor.hybrid_tensor import HybridQuantizer
 from ..utils import get_default_init_method
@@ -251,6 +251,27 @@ def noop_cat(
     if is_in_onnx_export_mode():
         return torch.cat(tensors, dim=dim)
     return _NoopCatFunc.apply(dim, *tensors)
+
+
+def prepare_parameter(
+    tensors: Sequence[TensorOrQuantized], *, defer: bool = False
+) -> Tuple[Optional[TensorOrQuantized], Optional[List[torch.Tensor]]]:
+    """Return a parameter operand or its deferred parts."""
+    if len(tensors) == 1:
+        return tensors[0], None
+    if (
+        defer
+        and tensors
+        and all(
+            isinstance(t, torch.Tensor)
+            and not isinstance(t, (QuantizedTensor, QuantizedTensorStorage))
+            for t in tensors
+        )
+    ):
+        return None, list(tensors)
+    if torch.compiler.is_compiling():
+        return torch.cat(tensors), None
+    return noop_cat(tensors), None
 
 
 @dataclasses.dataclass
