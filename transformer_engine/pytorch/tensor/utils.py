@@ -24,7 +24,7 @@ from .identity_tensor import IdentityQuantizer
 from .storage.identity_tensor_storage import IdentityTensorStorage
 from ..optimizers.multi_tensor_apply import multi_tensor_applier
 from ..utils import is_non_tn_fp8_gemm_supported
-from ..constants import NVFP4_BLOCK_SCALING_SIZE, DType
+from ..constants import NVFP4_BLOCK_SCALING_SIZE, DType, TE_DType
 
 
 def replace_raw_data(tensor: QuantizedTensor, new_raw_data: torch.Tensor):
@@ -283,14 +283,15 @@ def quantize_master_weights(
         if hasattr(model_weight, "clear_high_precision_init_val"):
             model_weight.clear_high_precision_init_val()
 
-        if master_weight is not None:
+        quantizer = model_weight._get_quantizer()
+
+        if master_weight is not None and not isinstance(quantizer, NVFP4Quantizer):
             # When not using fp8/fp4_primary_weights, the master_weight (fp32) is first cast to
             # bf16/fp16, and then cast to fp8 during forward. Although it's not necessary when
             # fp8/fp4_primary_weights is enabled, we still keep this logic to keep numerical
             # consistency. So here we cast the master_weight to model_weight.dtype.
+            # The NVFP4 kernels do this conversion in registers instead.
             master_weight = master_weight.to(model_weight.dtype)
-
-        quantizer = model_weight._get_quantizer()
 
         if isinstance(quantizer, NVFP4Quantizer):
             nvfp4_params.append(
@@ -754,10 +755,22 @@ def _cast_master_weights_to_nvfp4_2d(
 ):
     r"""Helper function to cast master weights to NVFP4 2D quantized weights.
 
+    The master weights keep their own dtype (typically FP32). The kernels convert each value to
+    the model weight's dtype in registers, which gives the FP4 data and scales of the master
+    weights cast with ``master_weight.to(model_weight.dtype)`` without materializing that copy.
+    Each step is a few multi-tensor launches for all tensors:
+
+    1. tile amaxes of this rank's master shards;
+    2. max all-reduce of the tile amaxes;
+    3. per-tensor global amaxes as the maximum of the reduced tile amaxes, which is the amax of
+       the whole tensor;
+    4. global encode scales, per-tile scales and the partial cast of this rank's shards.
+
     Parameters
     ----------
-    params : List of tuple, each tuple contains a model weight, a master weight, and an offset
-             indicating the starting index of the master weight in the model weight.
+    params : List of tuple, each tuple contains a model weight, a master weight, an offset
+             indicating the starting index of the master weight in the model weight, and the
+             FSDP shard of the model weight (None if the model weights are not sharded).
     group  : The distributed group to do amax reduction. Typically it's the data parallel
              group.
     use_fsdp_shard_model_weights : bool, if True, it means that the model weights are sharded.
@@ -766,12 +779,8 @@ def _cast_master_weights_to_nvfp4_2d(
     device = params[0][0].device
     block_len = NVFP4_BLOCK_SCALING_SIZE
 
-    cu_amax_sizes = [0]
-    tile_shapes: List[tuple[int, int]] = []
-    tile_widths: List[int] = []
-    scale_targets: List[torch.Tensor] = []
-    amax_targets: List[Optional[torch.Tensor]] = []
-    for model_weight, _, _, _ in params:
+    scale_dtypes = set()
+    for model_weight, master_weight, start_offset, _ in params:
         quantizer = model_weight._get_quantizer()
         if not isinstance(quantizer, NVFP4Quantizer):
             raise TypeError(f"Expected NVFP4Quantizer, got {type(quantizer).__name__}")
@@ -779,80 +788,17 @@ def _cast_master_weights_to_nvfp4_2d(
             raise ValueError("NVFP4 2D quantization must be enabled.")
         if len(model_weight.shape) != 2:
             raise ValueError(f"Expected 2D model weight, got {len(model_weight.shape)}D")
-        h, w = model_weight.shape
-        tile_h = (h + block_len - 1) // block_len
-        tile_w = (w + block_len - 1) // block_len
-        tile_shapes.append((tile_h, tile_w))
-        tile_widths.append(tile_w)
-        scale_targets.append(model_weight._rowwise_scale_inv)
-        amax_targets.append(model_weight._amax_rowwise)
-        num_amaxes = tile_h * tile_w
-        cu_amax_sizes.append(cu_amax_sizes[-1] + num_amaxes)
-
-    packed_amaxes = torch.zeros(cu_amax_sizes[-1], dtype=torch.float32, device=device)
-    packed_scales = torch.zeros(cu_amax_sizes[-1], dtype=torch.float32, device=device)
-
-    amaxes: List[torch.Tensor] = []
-    scales: List[torch.Tensor] = []
-    global_amaxes = torch.zeros(len(params), dtype=torch.float32, device=device)
-    global_amax_views: List[torch.Tensor] = [global_amaxes[i : i + 1] for i in range(len(params))]
-
-    # Collect tensors for batched multi-tensor amax computation
-    master_weight_list: List[torch.Tensor] = []
-    partial_amax_list: List[torch.Tensor] = []
-    global_amax_list: List[torch.Tensor] = []
-    h_list: List[int] = []
-    w_list: List[int] = []
-    start_offset_list: List[int] = []
-
-    for i, (model_weight, master_weight, start_offset, _) in enumerate(params):
-        scale_shape = tile_shapes[i]
-        amax = packed_amaxes[cu_amax_sizes[i] : cu_amax_sizes[i + 1]].reshape(scale_shape)
-        scale = packed_scales[cu_amax_sizes[i] : cu_amax_sizes[i + 1]].reshape(scale_shape)
-        global_amax_view = global_amax_views[i]
-
         if model_weight._rowwise_scale_inv is None:
             raise RuntimeError("model_weight._rowwise_scale_inv must not be None")
-
-        amaxes.append(amax)
-        scales.append(scale)
-
-        if master_weight is not None and master_weight.numel() > 0:
-            if len(model_weight.shape) != 2:
-                raise ValueError(f"Expected 2D model weight, got {len(model_weight.shape)}D")
-            h, w = model_weight.shape
-            # Collect for batched processing
-            master_weight_list.append(master_weight)
-            partial_amax_list.append(amax)
-            global_amax_list.append(global_amax_view)
-            h_list.append(h)
-            w_list.append(w)
-            start_offset_list.append(start_offset)
-
-    # Batched multi-tensor call for partial and global amax computation
-    if master_weight_list:
-        tex.nvfp4_multi_tensor_compute_partial_amax(
-            master_weight_list,
-            partial_amax_list,
-            global_amax_list,
-            h_list,
-            w_list,
-            start_offset_list,
-            block_len,
-        )
-
-    if packed_amaxes.numel() > 0:
-        torch.distributed.all_reduce(packed_amaxes, op=torch.distributed.ReduceOp.MAX, group=group)
-
-    if global_amaxes.numel() > 0:
-        torch.distributed.all_reduce(global_amaxes, op=torch.distributed.ReduceOp.MAX, group=group)
-
-    # Use GPU kernel to compute global encode scales from global amaxes
-    # This replaces multiple Python tensor operations with a single kernel
-    global_scale_tensor = torch.empty_like(global_amaxes)
-
-    # There should only be one scale dtype for all quantizers in the params list if using the same NVFP4 recipe.
-    scale_dtypes = {p[0]._get_quantizer().scale_dtype for p in params}
+        scale_dtypes.add(quantizer.scale_dtype)
+        if master_weight is not None and master_weight.numel() > 0 and start_offset % 2 != 0:
+            raise ValueError(
+                "NVFP4 master weight shards must start at an even element offset, since two FP4 "
+                f"values share a byte. Got start offset {start_offset} for a model weight of "
+                f"shape {tuple(model_weight.shape)}."
+            )
+    # There should only be one scale dtype for all quantizers in the params list if using the
+    # same NVFP4 recipe.
     if len(scale_dtypes) != 1:
         raise ValueError(
             "quantize_master_weights requires a single NVFP4 scale dtype per call, "
@@ -861,118 +807,110 @@ def _cast_master_weights_to_nvfp4_2d(
     # NVFP4Quantizer.scale_dtype is the pure-python constants.DType; the pybind
     # entry points want tex.DType. The enum values are shared, so map by value.
     scale_dtype = tex.DType(int(scale_dtypes.pop()))
-    tex.nvfp4_compute_global_scale(global_amaxes, global_scale_tensor, scale_dtype=scale_dtype)
-    global_scale_views = [global_scale_tensor[i : i + 1] for i in range(len(params))]
 
-    # Collect tensors for batched fused scale kernel
-    fused_scale_block_amax_list: List[torch.Tensor] = []
-    fused_scale_global_amax_list: List[torch.Tensor] = []
-    fused_scale_per_block_scale_list: List[torch.Tensor] = []
-    fused_scale_target_scale_list: List[torch.Tensor] = []
-    fused_scale_target_amax_list: List[torch.Tensor] = []
-    fused_scale_tile_rows_list: List[int] = []
-    fused_scale_tile_cols_list: List[int] = []
-    fused_scale_rows_padded_list: List[int] = []
+    tile_shapes: List[tuple[int, int]] = []
+    cu_tiles = [0]
+    for model_weight, _, _, _ in params:
+        h, w = model_weight.shape
+        tile_shapes.append(((h + block_len - 1) // block_len, (w + block_len - 1) // block_len))
+        cu_tiles.append(cu_tiles[-1] + tile_shapes[-1][0] * tile_shapes[-1][1])
+    # Tiles outside this rank's shards keep a zero amax for the max all-reduce.
+    packed_amaxes = torch.zeros(cu_tiles[-1], dtype=torch.float32, device=device)
+    packed_scales = torch.empty(cu_tiles[-1], dtype=torch.float32, device=device)
+    amaxes = [
+        packed_amaxes[cu_tiles[i] : cu_tiles[i + 1]].view(tile_shapes[i])
+        for i in range(len(params))
+    ]
+    scales = [
+        packed_scales[cu_tiles[i] : cu_tiles[i + 1]].view(tile_shapes[i])
+        for i in range(len(params))
+    ]
+    global_amaxes = torch.empty(len(params), dtype=torch.float32, device=device)
+    global_scales = torch.empty(len(params), dtype=torch.float32, device=device)
+    global_amax_views = [global_amaxes[i : i + 1] for i in range(len(params))]
+    global_scale_views = [global_scales[i : i + 1] for i in range(len(params))]
 
-    # Collect tensors for batched partial cast kernel
-    partial_cast_inp_list: List[torch.Tensor] = []
-    partial_cast_out_list: List[torch.Tensor] = []
-    partial_cast_scale_list: List[torch.Tensor] = []
-    partial_cast_global_scale_list: List[torch.Tensor] = []
-    partial_cast_h_list: List[int] = []
-    partial_cast_w_list: List[int] = []
-    partial_cast_start_offset_list: List[int] = []
-
-    # First pass: collect all tensors and update usage
-    zipped_meta = zip(
-        tile_shapes,
-        tile_widths,
-        scale_targets,
-        amax_targets,
-        params,
-        amaxes,
-        scales,
-        global_scale_views,
-    )
-    for idx, (
-        tile_shape,
-        tile_col_cnt,
-        target_scale,
-        target_amax,
-        (model_weight, master_weight, start_offset, model_weight_fragment),
-        block_amax,
-        per_block_decode_scale,
-        global_scale,
-    ) in enumerate(zipped_meta):
-
-        if not manual_post_all_gather_processing:
-            # Reset transpose cache for all model weights.
-            # We cannot create transpose cache here because users (like megatron) may want to
-            # overlap the all-gather of model weights and forward process, so the model weight is
-            # not updated currently.
-            model_weight.update_usage(rowwise_usage=True, columnwise_usage=False)
-
-        tile_rows = tile_shape[0]
-        rows_padded = target_scale.shape[0]
-        global_amax_view = global_amaxes[idx : idx + 1]
-
-        # Collect for fused scale kernel (only if target_amax is not None)
-        if target_amax is not None:
-            fused_scale_block_amax_list.append(block_amax)
-            fused_scale_global_amax_list.append(global_amax_view)
-            fused_scale_per_block_scale_list.append(per_block_decode_scale)
-            fused_scale_target_scale_list.append(target_scale)
-            fused_scale_target_amax_list.append(target_amax)
-            fused_scale_tile_rows_list.append(tile_rows)
-            fused_scale_tile_cols_list.append(tile_col_cnt)
-            fused_scale_rows_padded_list.append(rows_padded)
-
-        # Collect for partial cast kernel (only for layers owned by this rank)
-        if master_weight is not None and master_weight.numel() > 0:
+    # This rank's shards, grouped by (master dtype, model dtype): each launch takes one of each.
+    shard_groups = {}
+    for i, (model_weight, master_weight, start_offset, fsdp_fragment) in enumerate(params):
+        if master_weight is None or master_weight.numel() == 0:
+            continue
+        if master_weight.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+            master_weight = master_weight.to(model_weight.dtype)
+        master_weight = master_weight.contiguous()
+        if use_fsdp_shard_model_weights:
+            output = fsdp_fragment
+        else:
             end_offset = start_offset + master_weight.numel()
-            if not use_fsdp_shard_model_weights:
-                rowwise_bytes = model_weight._rowwise_data.view(-1)
-                byte_start = start_offset // 2
-                byte_end = (end_offset + 1) // 2
-                model_weight_fragment = rowwise_bytes[byte_start:byte_end]
-            if len(model_weight.shape) != 2:
-                raise ValueError(f"Expected 2D model weight, got {len(model_weight.shape)}D")
-            h, w = model_weight.shape
+            output = model_weight._rowwise_data.view(-1)[start_offset // 2 : (end_offset + 1) // 2]
+        key = (master_weight.dtype, model_weight.dtype)
+        shard_groups.setdefault(key, []).append((i, master_weight, output))
 
-            partial_cast_inp_list.append(master_weight)
-            partial_cast_out_list.append(model_weight_fragment)
-            partial_cast_scale_list.append(per_block_decode_scale)
-            partial_cast_global_scale_list.append(global_scale)
-            partial_cast_h_list.append(h)
-            partial_cast_w_list.append(w)
-            partial_cast_start_offset_list.append(start_offset)
-
-    # Batched multi-tensor call for fused scale
-    if fused_scale_block_amax_list:
-        tex.nvfp4_multi_tensor_fused_scale(
-            fused_scale_block_amax_list,
-            fused_scale_global_amax_list,
-            fused_scale_per_block_scale_list,
-            fused_scale_target_scale_list,
-            fused_scale_target_amax_list,
-            fused_scale_tile_rows_list,
-            fused_scale_tile_cols_list,
-            fused_scale_rows_padded_list,
-            block_len,
-            scale_dtype=scale_dtype,
+    def shard_args(shards):
+        model_weights = [params[i][0] for i, _, _ in shards]
+        return (
+            [master_weight for _, master_weight, _ in shards],
+            [model_weight.shape[0] for model_weight in model_weights],
+            [model_weight.shape[1] for model_weight in model_weights],
+            [params[i][2] for i, _, _ in shards],
         )
 
-    # Batched multi-tensor call for partial cast
-    if partial_cast_inp_list:
-        tex.nvfp4_multi_tensor_2d_partial_cast(
-            partial_cast_inp_list,
-            partial_cast_out_list,
-            partial_cast_scale_list,
-            partial_cast_global_scale_list,
-            partial_cast_h_list,
-            partial_cast_w_list,
-            partial_cast_start_offset_list,
+    for (_, model_dtype), shards in shard_groups.items():
+        inputs, h_list, w_list, start_offsets = shard_args(shards)
+        tex.nvfp4_2d_multi_tensor_partial_amax(
+            inputs,
+            [amaxes[i] for i, _, _ in shards],
+            h_list,
+            w_list,
+            start_offsets,
             block_len,
+            cast_dtype=tex.DType(int(TE_DType[model_dtype])),
+        )
+
+    if packed_amaxes.numel() > 0:
+        torch.distributed.all_reduce(packed_amaxes, op=torch.distributed.ReduceOp.MAX, group=group)
+    tex.nvfp4_2d_multi_tensor_global_amax(amaxes, global_amax_views)
+    tex.nvfp4_compute_global_scale(global_amaxes, global_scales, scale_dtype=scale_dtype)
+
+    if not manual_post_all_gather_processing:
+        # Reset transpose cache for all model weights.
+        # We cannot create transpose cache here because users (like megatron) may want to
+        # overlap the all-gather of model weights and forward process, so the model weight is
+        # not updated currently.
+        for model_weight, _, _, _ in params:
+            model_weight.update_usage(rowwise_usage=True, columnwise_usage=False)
+
+    # A model weight without a rowwise amax buffer still gets its scales.
+    target_amaxes = [
+        (
+            model_weight._amax_rowwise
+            if model_weight._amax_rowwise is not None
+            else torch.empty(1, dtype=torch.float32, device=device)
+        )
+        for model_weight, _, _, _ in params
+    ]
+    tex.nvfp4_2d_multi_tensor_fused_scale(
+        amaxes,
+        global_amax_views,
+        scales,
+        [model_weight._rowwise_scale_inv for model_weight, _, _, _ in params],
+        target_amaxes,
+        block_len,
+        scale_dtype=scale_dtype,
+    )
+
+    for (_, model_dtype), shards in shard_groups.items():
+        inputs, h_list, w_list, start_offsets = shard_args(shards)
+        tex.nvfp4_2d_multi_tensor_partial_cast(
+            inputs,
+            [output for _, _, output in shards],
+            [scales[i] for i, _, _ in shards],
+            [global_scale_views[i] for i, _, _ in shards],
+            h_list,
+            w_list,
+            start_offsets,
+            block_len,
+            cast_dtype=tex.DType(int(TE_DType[model_dtype])),
             scale_dtype=scale_dtype,
         )
 
@@ -1043,8 +981,8 @@ def _cast_master_weights_to_fp8_mxfp8_scaling(
     # Parameter attributes
     device = params[0][0].device
     # Every shard can be empty on a rank. Master weights are cast to the model dtype in
-    # quantize_master_weights, so use that as the fallback: the amax buffer below is
-    # all-reduced and its dtype has to agree with the ranks that do own a shard.
+    # quantize_master_weights, so use that as the fallback dtype of the amax buffer below on
+    # ranks that own no shard.
     master_weight_dtype = params[0][0].dtype
     for _, master_weight, _, _ in params:
         if master_weight is not None:
@@ -1078,21 +1016,22 @@ def _cast_master_weights_to_fp8_mxfp8_scaling(
             cu_colwise_amax_sizes[-1] + colwise_shape[0] * colwise_shape[1]
         )
 
-    # Create a contiguous buffer to store amaxes temporarily, so we can perform all all-reduce
-    # NCCL kernels at once.
+    # Create contiguous buffers for the local amaxes and the scales computed from them, so a
+    # single all-reduce covers every weight.
     packed_amaxes = torch.zeros(
         cu_rowwise_amax_sizes[-1] + cu_colwise_amax_sizes[-1],
         dtype=master_weight_dtype,
         device=device,
     )
+    packed_scale_invs = torch.empty(packed_amaxes.numel(), dtype=torch.uint8, device=device)
 
     # ---------------------------------------------------------------------------------------------
     # Step 1: Iterate through all the none empty master weights and compute amax of them. Store the
     #         amaxes in a contiguous buffer. If a block of a master weight is empty, the
     #         corresponding amax will be set to 0.
     # ---------------------------------------------------------------------------------------------
-    amaxes_rowwise, scale_invs_rowwise = [], []
-    amaxes_colwise, scale_invs_colwise = [], []
+    amaxes_rowwise, scale_invs_rowwise, packed_scale_invs_rowwise = [], [], []
+    amaxes_colwise, scale_invs_colwise, packed_scale_invs_colwise = [], [], []
     for i, (model_weight, master_weight, start_offset, _) in enumerate(params):
         rowwise_shape = model_weight._rowwise_scale_inv.shape
         colwise_shape = (
@@ -1108,6 +1047,12 @@ def _cast_master_weights_to_fp8_mxfp8_scaling(
         amax_colwise = packed_amaxes[colwise_start:colwise_end].reshape(colwise_shape)
         amaxes_rowwise.append(amax_rowwise)
         amaxes_colwise.append(amax_colwise)
+        packed_scale_invs_rowwise.append(
+            packed_scale_invs[rowwise_start:rowwise_end].reshape(rowwise_shape)
+        )
+        packed_scale_invs_colwise.append(
+            packed_scale_invs[colwise_start:colwise_end].reshape(colwise_shape)
+        )
         scale_invs_rowwise.append(model_weight._rowwise_scale_inv)
         # Empty tensors mark an omitted direction without allocating a GPU payload.
         scale_invs_colwise.append(
@@ -1129,20 +1074,27 @@ def _cast_master_weights_to_fp8_mxfp8_scaling(
             )
 
     # ---------------------------------------------------------------------------------------------
-    # Step 2: Perform all-reduce on packed_amaxes to get the global amax.
-    # ---------------------------------------------------------------------------------------------
-    torch.distributed.all_reduce(packed_amaxes, op=torch.distributed.ReduceOp.MAX, group=group)
-
-    # ---------------------------------------------------------------------------------------------
-    # Step 3: Update scales and scale_invs.
+    # Step 2: Compute the E8M0 scale_invs of the local amaxes and all-reduce them with MAX. The
+    #         E8M0 encoding is non-decreasing in the amax, with 0 for an amax of 0, so the max of
+    #         the local scale_invs is the scale_inv of the global amax, at one byte per block.
     # ---------------------------------------------------------------------------------------------
     multi_tensor_applier(
         multi_tensor_compute_scale_inv_e8m0,
         None,  # dummy_overflow_buf
         [
             amaxes_rowwise + [amax for amax in amaxes_colwise if amax.numel()],
-            scale_invs_rowwise + [scale for scale in scale_invs_colwise if scale.numel()],
+            packed_scale_invs_rowwise
+            + [scale for scale in packed_scale_invs_colwise if scale.numel()],
         ],
+    )
+    torch.distributed.all_reduce(packed_scale_invs, op=torch.distributed.ReduceOp.MAX, group=group)
+
+    # ---------------------------------------------------------------------------------------------
+    # Step 3: Copy the reduced scale_invs into the model weights.
+    # ---------------------------------------------------------------------------------------------
+    torch._foreach_copy_(
+        scale_invs_rowwise + [scale for scale in scale_invs_colwise if scale.numel()],
+        packed_scale_invs_rowwise + [scale for scale in packed_scale_invs_colwise if scale.numel()],
     )
 
     # ---------------------------------------------------------------------------------------------
