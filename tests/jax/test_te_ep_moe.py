@@ -1238,6 +1238,32 @@ class TestTeEpMoeDispatchMxfp8:
         rel = np.linalg.norm(dx - dx_ref) / np.linalg.norm(dx_ref)
         assert rel < 0.1, f"d_x relative L2 error {rel:.3%} >= 10%"
 
+    def test_mxfp8_combine_bwd_uses_dispatch_and_requantize(self, mesh, make_block):
+        """Verify early-weighted bias-free MXFP8 dispatch lowers combine_bwd via MXFP8 dispatch."""
+        recipe = MXFP8BlockScaling()
+        block = make_block(
+            apply_topk_weights_early=True,
+            has_bias=False,
+            quantization_recipe=recipe,
+            dispatch_quantization_recipe=recipe,
+        )
+        x = _make_inputs(jax.random.PRNGKey(6))
+        variables, _, _, _ = _init_apply(block, mesh, x, jax.random.PRNGKey(7))
+
+        def loss_fn(params, inp):
+            out, _, _, _ = block.apply(
+                {"params": params},
+                inp,
+                mesh_resource=MeshResource(ep_resource=EP_AXIS),
+            )
+            return jnp.mean(out.astype(jnp.float32) ** 2)
+
+        with mesh:
+            lowered = jax.jit(jax.grad(loss_fn, argnums=(0, 1))).lower(variables["params"], x)
+            hlo = lowered.as_text()
+        assert "te_ep_combine_bwd_ffi" not in hlo, "Expected MXFP8 combine_bwd to bypass BF16 ep_combine_bwd"
+        assert "te_grouped_requantize" in hlo or "grouped_requantize" in hlo
+
 
 class TestTeEpMoeBackward:
     """Per-config backward correctness in a single run: per-tensor
