@@ -195,9 +195,11 @@ Then it applies a performance-based preference order among the remaining eligibl
 In PyTorch, the broad preference order is ``FlashAttention > FusedAttention >
 UnfusedDotProductAttention`` on supported pre-Hopper GPUs such as Ampere/Ada, and
 ``FusedAttention > FlashAttention > UnfusedDotProductAttention`` on Hopper and newer GPUs,
-including Blackwell. In JAX, Transformer Engine uses cuDNN fused attention when
-``NVTE_FUSED_ATTN=1`` and an eligible cuDNN kernel is available; otherwise it falls back to the
-JAX-native implementation. See :doc:`examples/attention/attention` for a longer
+including Blackwell. PyTorch falls back to unfused attention when it is enabled and supports
+the configuration. In JAX, Transformer Engine uses cuDNN fused attention when
+``NVTE_FUSED_ATTN=1`` and an eligible cuDNN kernel is available. The JAX-native implementation
+is available for configurations that support unfused attention. Features such as FP8 dot-product
+attention require an eligible cuDNN kernel. See :doc:`examples/attention/attention` for a longer
 backend-selection overview.
 
 .. envvar:: NVTE_FLASH_ATTN
