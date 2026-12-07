@@ -213,9 +213,7 @@ void nvte_fp8_block_scaling_compute_partial_amax(const NVTETensor inp, NVTETenso
  *
  *  The output tensor supplies the buffers and their datatypes:
  *  - Block FP8: rowwise data (E4M3 or E5M2) and float32 encoding scales in
- *    kNVTEScale, shaped [ceil(h/128), ceil(w/128)]. The data pointer points at
- *    the shard within a full-matrix allocation: stores may touch other elements
- *    of overlapping 128x128 blocks, as required by the in-place all-gather path.
+ *    kNVTEScale, shaped [ceil(h/128), ceil(w/128)].
  *  - MXFP8: rowwise and columnwise E4M3 data, with E8M0 inverse scales in
  *    kNVTERowwiseScaleInv and kNVTEColumnwiseScaleInv, using the usual padded
  *    MXFP8 layouts. Both data buffers use the same flattened shard order.

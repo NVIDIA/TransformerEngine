@@ -20,8 +20,6 @@ using namespace transformer_engine;
 
 namespace {
 
-// Use full backing allocations for block FP8, whose in-place all-gather
-// contract permits writes to other elements in an overlapping quantization tile.
 void check_partial_cast(NVTEScalingMode mode, DType dtype, size_t h, size_t w, size_t offset,
                         size_t length, DType input_dtype,
                         DType inverse_scale_dtype = DType::kFloat8E4M3, bool batched = false,
@@ -163,6 +161,12 @@ void check_partial_cast(NVTEScalingMode mode, DType dtype, size_t h, size_t w, s
   test::compareResults("row_output",
                        row_storage.rowwise_cpu_dptr<uint8_t>() + (fp4 ? offset / 2 : offset),
                        row_reference.data(), row_reference.size());
+  if (mode == NVTE_BLOCK_SCALING_2D) {
+    const auto *storage = row_storage.rowwise_cpu_dptr<uint8_t>();
+    EXPECT_TRUE(std::all_of(storage, storage + offset, [](uint8_t x) { return x == 0xa5; }));
+    EXPECT_TRUE(std::all_of(storage + offset + length, storage + h * w,
+                            [](uint8_t x) { return x == 0xa5; }));
+  }
   if (mode == NVTE_MXFP8_1D_SCALING) {
     test::compareResults("col_output", col_storage.rowwise_cpu_dptr<uint8_t>() + offset,
                          col_reference.data(), col_reference.size());
@@ -174,6 +178,8 @@ TEST(PartialCast, BlockFp8) {
     for (auto input_dtype : {DType::kFloat32, DType::kBFloat16, DType::kFloat16}) {
       for (auto dtype : {DType::kFloat8E4M3, DType::kFloat8E5M2}) {
         check_partial_cast(NVTE_BLOCK_SCALING_2D, dtype, 132, 130, 126, 395, input_dtype,
+                           DType::kFloat8E4M3, batched);
+        check_partial_cast(NVTE_BLOCK_SCALING_2D, dtype, 132, 132, 124, 395, input_dtype,
                            DType::kFloat8E4M3, batched);
         check_partial_cast(NVTE_BLOCK_SCALING_2D, dtype, 128, 128, 0, 128 * 128, input_dtype,
                            DType::kFloat8E4M3, batched);

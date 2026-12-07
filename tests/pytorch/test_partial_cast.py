@@ -211,15 +211,14 @@ def test_mxfp8_partial_kernels_sharded(h, w, bounds, with_columnwise):
             assert (out_full[:start] == 0x5A).all() and (out_full[end:] == 0x5A).all()
 
 
-def test_block_scaling_partial_cast():
-    """The adapter supplies typed output and encoding scales to the common API."""
-    h, w, start_offset, n = 132, 130, 126, 395
+@pytest.mark.parametrize("w,start_offset,n", [(130, 126, 395), (256, 127, 395), (256, 127, 1)])
+def test_block_scaling_partial_cast(w, start_offset, n):
+    """The adapter casts into a standalone output shard using strided scales."""
+    h = 132
     inp = torch.linspace(-3, 3, n, device="cuda", dtype=torch.bfloat16)
     # Exercise the adapter's handling of the strided scale matrices supported by its API.
     scale = torch.arange(1, 5, device="cuda", dtype=torch.float32).reshape(2, 2).T
-    # Block FP8 stores can cover an overlapping tile outside the local shard.
-    storage = torch.empty(h * w, device="cuda", dtype=torch.uint8)
-    output = storage[start_offset : start_offset + n]
+    output = torch.empty(n, device="cuda", dtype=torch.uint8)
     tex.fp8_block_scaling_partial_cast(
         inp, output, scale, h, w, start_offset, 128, tex.DType.kFloat8E5M2
     )
