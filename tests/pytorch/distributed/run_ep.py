@@ -1651,7 +1651,7 @@ class TestMoeEpSequential(_EpTestCase):
                     **tolerances,
                 )
                 self.assertTrue(op.weight.grad_added_to_main_grad)
-                self.assertIsNotNone(op.weight.grad)
+                self.assertIsNone(op.weight.grad)
                 continue
             seq_grad = op.weight.grad
             self.assertEqual(seq_grad.dtype, torch.bfloat16)
