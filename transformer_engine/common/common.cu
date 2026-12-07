@@ -7,6 +7,7 @@
 #include <transformer_engine/transformer_engine.h>
 
 #include <bit>
+#include <cstring>
 
 #include "./common.h"
 #include "./utils.cuh"
@@ -124,6 +125,17 @@ void checkCuDriverContext(CUstream stream) {
   // Ensure the thread's "current" CUDA context is set.
   cuda_driver::ensure_context_exists();
 
+#if defined(__HGGC__)
+  // The PPU driver rejects cuStreamGetCtx while the stream is capturing. The
+  // current context is already set and cannot change mid-capture, so skip the
+  // query there.
+  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+  NVTE_CHECK_CUDA(cudaStreamIsCapturing(stream, &capture_status));
+  if (capture_status != cudaStreamCaptureStatusNone) {
+    return;
+  }
+#endif  // defined(__HGGC__)
+
   CUcontext ctx;
   const CUresult driver_status = cuda_driver::call("cuStreamGetCtx", stream, &ctx);
   switch (driver_status) {
@@ -232,6 +244,17 @@ bool is_supported_by_CC_100() {
   int deviceComputeCapability = cuda::sm_arch(cuda::current_device());
 
   return deviceComputeCapability >= 100;
+}
+
+bool is_ppu_device() {
+  cudaDeviceProp prop{};
+  NVTE_CHECK_CUDA(cudaGetDeviceProperties(&prop, cuda::current_device()));
+  return std::strstr(prop.name, "PPU") != nullptr || std::strstr(prop.name, "ZW-") != nullptr;
+}
+
+bool is_supported_by_mxfp8() {
+  // PPU exposes Blackwell-class MXFP8 support while reporting CC 9.0.
+  return is_supported_by_CC_100() || (is_ppu_device() && cuda::sm_arch() >= 90);
 }
 
 std::vector<std::vector<Tensor *>> convert_tensor_array(NVTETensor **nvte_tensors,

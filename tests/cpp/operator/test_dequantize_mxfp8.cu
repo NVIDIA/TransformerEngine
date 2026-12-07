@@ -490,7 +490,7 @@ class DequantizeMXFP8TestSuite : public ::testing::TestWithParam
 TEST_P(DequantizeMXFP8TestSuite, TestDequantizeMXFP8)
 {
     // Skip tests for pre-Blackwell architectures
-    if (getDeviceComputeCapability() < blackwellComputeCapability) {
+    if (!isMxfp8SupportedByTestDevice()) {
         GTEST_SKIP();
     }
 
@@ -572,7 +572,7 @@ class DequantizeMXFP8SwizzledTestSuite : public ::testing::TestWithParam
 
 TEST_P(DequantizeMXFP8SwizzledTestSuite, TestDequantizeMXFP8Swizzled)
 {
-    if (getDeviceComputeCapability() < blackwellComputeCapability) {
+    if (!isMxfp8SupportedByTestDevice()) {
         GTEST_SKIP();
     }
 

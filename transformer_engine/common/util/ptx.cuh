@@ -23,6 +23,14 @@
 
 #include "common/utils.cuh"
 
+// PPU's device compiler (__HGGC__) implements MXFP8 (TMA, mbarrier, E8M0 cvt)
+// at its sm90 target, so the MXFP8 device-side gate drops to SM90 for PPU.
+#if defined(__HGGC__)
+#define NVTE_MXFP8_MIN_DEVICE_ARCH 900
+#else
+#define NVTE_MXFP8_MIN_DEVICE_ARCH 1000
+#endif
+
 namespace transformer_engine {
 
 namespace ptx {
@@ -126,6 +134,14 @@ constexpr bool is_supported_arch() {
 #define ARCH_HAS_STOCHASTIC_ROUNDING \
   NVTE_CUDA_ARCH_MATCHES(ptx::ArchSpecific<100>, ptx::ArchSpecific<103>)
 
+// tensormap.replace is a Blackwell ISA in CUDA, but PPU's __HGGC__ toolchain
+// implements it at its sm90 target (verified by probe tm_probe6 on ZW-V900P).
+#if defined(__HGGC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+#define NVTE_HAS_TENSORMAP_REPLACE 1
+#else
+#define NVTE_HAS_TENSORMAP_REPLACE ARCH_BLACKWELL_FAMILY
+#endif
+
 // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-mbarrier-init
 __device__ __forceinline__ void mbarrier_init(uint64_t *mbar, const uint32_t count) {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -148,12 +164,12 @@ __device__ __forceinline__ void mbarrier_invalid(uint64_t *mbar) {
 
 // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-mbarrier-arrive
 __device__ __forceinline__ void mbarrier_arrive(uint64_t *mbar) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   uint32_t mbar_ptr = __cvta_generic_to_shared(mbar);
   asm volatile("mbarrier.arrive.shared.b64 _, [%0];" ::"r"(mbar_ptr) : "memory");
 #else
   NVTE_DEVICE_ERROR("mbarrier_arrive is only supported on SM 10.0+.");
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }
 
 // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-mbarrier-arrive
@@ -169,29 +185,29 @@ __device__ __forceinline__ void mbarrier_arrive_expect_tx(uint64_t *mbar, const 
 
 __device__ __forceinline__ void mbarrier_arrive_expect_tx_cta_relaxed_shared_cta(
     uint64_t *mbar, const uint32_t tx_count) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   uint32_t mbar_ptr = __cvta_generic_to_shared(mbar);
   asm volatile("mbarrier.arrive.expect_tx.relaxed.cta.shared::cta.b64 _, [%0], %1;" ::"r"(mbar_ptr),
                "r"(tx_count));
 #else
   NVTE_DEVICE_ERROR(
       "mbarrier_arrive_expect_tx_cta_relaxed_shared_cta is only supported on SM 10.0+.");
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }
 
 __device__ __forceinline__ void fence_mbarrier_init_release_cluster() {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   asm volatile("fence.mbarrier_init.release.cluster;");
 #else
   NVTE_DEVICE_ERROR("fence_mbarrier_init_release_cluster is only supported on SM 10.0+.");
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }
 
 // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-cp-async-bulk-tensor
 // global -> shared::cluster
 __device__ __forceinline__ void cp_async_bulk_tensor_1d_global_to_shared(
     uint64_t *dst_shmem, const uint64_t *src_global_ptr, const uint32_t size, uint64_t *mbar) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   uint32_t dst_shmem_ptr = __cvta_generic_to_shared(dst_shmem);
   uint32_t mbar_ptr = __cvta_generic_to_shared(mbar);
   // triggers async copy, i.e. the thread continues until wait() on mbarrier
@@ -205,7 +221,7 @@ __device__ __forceinline__ void cp_async_bulk_tensor_1d_global_to_shared(
       : "memory");
 #else
   NVTE_DEVICE_ERROR("cp_async_bulk_tensor_1d_global_to_shared is only supported on SM 10.0+.");
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }
 
 // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-cp-async-bulk-tensor
@@ -213,7 +229,7 @@ __device__ __forceinline__ void cp_async_bulk_tensor_1d_global_to_shared(
 __device__ __forceinline__ void cp_async_bulk_tensor_2d_global_to_shared(
     uint64_t *dst_shmem, const uint64_t *tensor_map_ptr, const uint32_t offset_x,
     const uint32_t offset_y, uint64_t *mbar) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   uint32_t dst_shmem_ptr = __cvta_generic_to_shared(dst_shmem);
   uint32_t mbar_ptr = __cvta_generic_to_shared(mbar);
   // triggers async copy, i.e. the thread continues until wait() on mbarrier
@@ -227,7 +243,7 @@ __device__ __forceinline__ void cp_async_bulk_tensor_2d_global_to_shared(
       : "memory");
 #else
   NVTE_DEVICE_ERROR("cp_async_bulk_tensor_2d_global_to_shared is only supported on SM 10.0+.");
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }
 
 // global -> shared::cta (no cluster; valid on Hopper sm_90+ and Blackwell with
@@ -278,7 +294,7 @@ __device__ __forceinline__ void mbarrier_wait_parity(uint64_t *mbar, const uint3
 
 __device__ __forceinline__ void mbarrier_wait_parity_acquire_cta_shared_cta(uint64_t *mbar,
                                                                             uint32_t phase_parity) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   uint32_t mbar_ptr = __cvta_generic_to_shared(mbar);
   asm volatile(
       "{\n\t"
@@ -295,7 +311,7 @@ __device__ __forceinline__ void mbarrier_wait_parity_acquire_cta_shared_cta(uint
       : "memory");
 #else
   NVTE_DEVICE_ERROR("mbarrier_wait_parity_acquire_cta_shared_cta is only supported on SM 10.0+.");
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }
 
 __device__ __forceinline__ void try_cancel_cta(uint64_t *mbar, __uint128_t *response_data_ptr) {
@@ -384,8 +400,13 @@ __device__ __forceinline__ float exp2f(e8m0_t biased_exp) {
 }
 
 __device__ __forceinline__ e8m0_t float_to_e8m0(float val) {
-  constexpr bool is_blackwell = ARCH_BLACKWELL_FAMILY;
-  if constexpr (is_blackwell) {
+#if defined(__HGGC__)
+  // The PPU sm90 target implements the Blackwell ue8m0 conversion instruction.
+  constexpr bool has_ue8m0_cvt = true;
+#else
+  constexpr bool has_ue8m0_cvt = ARCH_BLACKWELL_FAMILY;
+#endif
+  if constexpr (has_ue8m0_cvt) {
     uint16_t out;
     asm volatile(
         "{\n"
@@ -962,7 +983,7 @@ __device__ __forceinline__ uint32_t mul_cvt_bf16_to_fp4_8x_stochastic_rounding(
 // SIMD like "Fused" cast + multiplication (x2)
 __device__ __forceinline__ void mul_cvt_2x(fp8e4m3x2 &out, const floatx2 &in,
                                            const floatx2 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   asm volatile(
       "{\n"
       ".reg.b64 val_pair; \n\t"
@@ -982,7 +1003,7 @@ __device__ __forceinline__ void mul_cvt_2x(fp8e4m3x2 &out, const floatx2 &in,
 
 __device__ __forceinline__ void mul_cvt_2x(fp8e5m2x2 &out, const floatx2 &in,
                                            const floatx2 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   asm volatile(
       "{\n"
       ".reg.b64 val_pair; \n\t"
@@ -1001,7 +1022,7 @@ __device__ __forceinline__ void mul_cvt_2x(fp8e5m2x2 &out, const floatx2 &in,
 }
 
 __device__ __forceinline__ void mul_cvt_2x(fp8e4m3x2 &out, const bf16x2 &in, const floatx2 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   asm volatile(
       "{\n"
       ".reg.b64 val_pair_before; \n\t"
@@ -1027,7 +1048,7 @@ __device__ __forceinline__ void mul_cvt_2x(fp8e4m3x2 &out, const bf16x2 &in, con
 }
 
 __device__ __forceinline__ void mul_cvt_2x(fp8e5m2x2 &out, const bf16x2 &in, const floatx2 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   asm volatile(
       "{\n"
       ".reg.b64 val_pair_before; \n\t"
@@ -1053,7 +1074,7 @@ __device__ __forceinline__ void mul_cvt_2x(fp8e5m2x2 &out, const bf16x2 &in, con
 }
 
 __device__ __forceinline__ void mul_cvt_2x(fp8e4m3x2 &out, const fp16x2 &in, const floatx2 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   asm volatile(
       "{\n"
       ".reg.b64 val_pair_before; \n\t"
@@ -1079,7 +1100,7 @@ __device__ __forceinline__ void mul_cvt_2x(fp8e4m3x2 &out, const fp16x2 &in, con
 }
 
 __device__ __forceinline__ void mul_cvt_2x(fp8e5m2x2 &out, const fp16x2 &in, const floatx2 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   asm volatile(
       "{\n"
       ".reg.b64 val_pair_before; \n\t"
@@ -1127,7 +1148,7 @@ __device__ __forceinline__ void abs_max_2x(fp16x2 &dst, const fp16x2 &p1, const 
 }
 
 __device__ __forceinline__ int32_t elect_one_sync(uint32_t mask = 0xFFFFFFFFu) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   int32_t pred = 0;
   asm volatile(
       "{\n\t"
@@ -1151,7 +1172,7 @@ __device__ __forceinline__ void numbered_barrier_sync(uint32_t num_threads,
 
 __device__ __forceinline__ void fma_f32_f16(float &out, uint16_t const &a, uint16_t const &b,
                                             float const &c = 0.0f) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   asm volatile("fma.rn.f32.f16 %0, %1, %2, %3;" : "=f"(out) : "h"(a), "h"(b), "f"(c) : "memory");
 #else
   NVTE_DEVICE_ERROR("fma_f32_f16 is only supported on SM 10.0+.");
@@ -1160,7 +1181,7 @@ __device__ __forceinline__ void fma_f32_f16(float &out, uint16_t const &a, uint1
 
 __device__ __forceinline__ void fma_f32_bf16(float &out, uint16_t const &a, uint16_t const &b,
                                              float const &c = 0.0f) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   asm volatile("fma.rn.f32.bf16 %0, %1, %2, %3;" : "=f"(out) : "h"(a), "h"(b), "f"(c) : "memory");
 #else
   NVTE_DEVICE_ERROR("fma_f32_bf16 is only supported on SM 10.0+.");
@@ -1168,7 +1189,13 @@ __device__ __forceinline__ void fma_f32_bf16(float &out, uint16_t const &a, uint
 }
 
 __device__ __forceinline__ void reduce_sync_max_abs_f32(float &out, float const &in) {
+#if defined(__HGGC__)
+  // PPU implements the packed abs+redux reduction at its sm90 target (verified
+  // bit-exact against abs.f32 + redux.sync.max.u32).
+  constexpr bool is_sm_100f = true;
+#else
   constexpr bool is_sm_100f = NVTE_CUDA_ARCH_MATCHES(ptx::FamilySpecific<100>);
+#endif
   if constexpr (is_sm_100f) {
     asm volatile("redux.sync.max.abs.f32 %0, %1, 0xFFFFFFFF;" : "=f"(out) : "f"(in));
   } else {
@@ -1184,7 +1211,7 @@ __device__ __forceinline__ void reduce_sync_max_abs_f32(float &out, float const 
 }
 
 __device__ __forceinline__ bf16 get_amax(bf16 a, bf16 b) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   bf16 r;
   asm volatile("max.xorsign.abs.bf16 %0, %1, %2;"
                : "=h"(*reinterpret_cast<int16_t *>(&r))
@@ -1197,7 +1224,7 @@ __device__ __forceinline__ bf16 get_amax(bf16 a, bf16 b) {
 }
 
 __device__ __forceinline__ fp16 get_amax(fp16 a, fp16 b) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   fp16 r;
   asm volatile("max.xorsign.abs.f16 %0, %1, %2;"
                : "=h"(*reinterpret_cast<int16_t *>(&r))
@@ -1210,7 +1237,7 @@ __device__ __forceinline__ fp16 get_amax(fp16 a, fp16 b) {
 }
 
 __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, const bf16x4 &in, const bf16x2 scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 #if (defined CUDA_VERSION) && (CUDA_VERSION >= 13010)
   asm volatile(
       "{\n\t"
@@ -1254,7 +1281,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, const bf16x4 &in, con
 }
 
 __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, const bf16x4 &in, const bf16x2 scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 #if (defined CUDA_VERSION) && (CUDA_VERSION >= 13010)
   asm volatile(
       "{\n\t"
@@ -1298,7 +1325,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, const bf16x4 &in, con
 }
 
 __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, const fp16x4 &in, const fp16 scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   asm volatile(
       "{\n\t"
       ".reg.b16 x0,x1,x2,x3; \n\t"
@@ -1322,7 +1349,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, const fp16x4 &in, con
 }
 
 __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, const fp16x4 &in, const fp16 scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   asm volatile(
       "{\n\t"
       ".reg.b16 x0,x1,x2,x3; \n\t"
@@ -1347,7 +1374,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, const fp16x4 &in, con
 
 __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, const bf16x4 &in,
                                            const ptx::floatx2 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   ptx::bf16x2 const *in2 = reinterpret_cast<ptx::bf16x2 const *>(&in);
   asm volatile(
       "{\n\t"
@@ -1389,7 +1416,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, const bf16x4 &in,
 }
 
 __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, const bf16x4 &in, const floatx4 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   ptx::bf16x2 const *in2 = reinterpret_cast<ptx::bf16x2 const *>(&in);
   ptx::floatx2 const *scale2 = reinterpret_cast<ptx::floatx2 const *>(&scale);
   asm volatile(
@@ -1434,7 +1461,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, const bf16x4 &in, con
 
 __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, const bf16x4 &in,
                                            const ptx::floatx2 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   ptx::bf16x2 const *in2 = reinterpret_cast<ptx::bf16x2 const *>(&in);
   asm volatile(
       "{\n\t"
@@ -1476,7 +1503,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, const bf16x4 &in,
 }
 
 __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, const bf16x4 &in, const floatx4 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   ptx::bf16x2 const *in2 = reinterpret_cast<ptx::bf16x2 const *>(&in);
   ptx::floatx2 const *scale2 = reinterpret_cast<ptx::floatx2 const *>(&scale);
   asm volatile(
@@ -1521,7 +1548,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, const bf16x4 &in, con
 
 __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, const fp16x4 &in,
                                            const ptx::floatx2 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   ptx::fp16x2 const *in2 = reinterpret_cast<ptx::fp16x2 const *>(&in);
   asm volatile(
       "{\n\t"
@@ -1569,7 +1596,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, const fp16x4 &in,
 }
 
 __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, const fp16x4 &in, const floatx4 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   ptx::fp16x2 const *in2 = reinterpret_cast<ptx::fp16x2 const *>(&in);
   ptx::floatx2 const *scale2 = reinterpret_cast<ptx::floatx2 const *>(&scale);
   asm volatile(
@@ -1620,7 +1647,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, const fp16x4 &in, con
 
 __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, const fp16x4 &in,
                                            const ptx::floatx2 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   ptx::fp16x2 const *in2 = reinterpret_cast<ptx::fp16x2 const *>(&in);
   asm volatile(
       "{\n\t"
@@ -1668,7 +1695,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, const fp16x4 &in,
 }
 
 __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, const fp16x4 &in, const floatx4 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   ptx::fp16x2 const *in2 = reinterpret_cast<ptx::fp16x2 const *>(&in);
   ptx::floatx2 const *scale2 = reinterpret_cast<ptx::floatx2 const *>(&scale);
   asm volatile(
@@ -1719,7 +1746,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, const fp16x4 &in, con
 
 __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, floatx4 const &in,
                                            const ptx::floatx2 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   ptx::floatx2 const *in2 = reinterpret_cast<ptx::floatx2 const *>(&in);
   asm volatile(
       "{\n\t"
@@ -1756,7 +1783,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, floatx4 const &in,
 
 __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, floatx4 const &in,
                                            const floatx4 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   ptx::floatx2 const *in2 = reinterpret_cast<ptx::floatx2 const *>(&in);
   ptx::floatx2 const *scale2 = reinterpret_cast<ptx::floatx2 const *>(&scale);
   asm volatile(
@@ -1795,7 +1822,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, floatx4 const &in,
 
 __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, floatx4 const &in,
                                            const ptx::floatx2 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   ptx::floatx2 const *in2 = reinterpret_cast<ptx::floatx2 const *>(&in);
   asm volatile(
       "{\n\t"
@@ -1832,7 +1859,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, floatx4 const &in,
 
 __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, floatx4 const &in,
                                            const floatx4 &scale) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   ptx::floatx2 const *in2 = reinterpret_cast<ptx::floatx2 const *>(&in);
   ptx::floatx2 const *scale2 = reinterpret_cast<ptx::floatx2 const *>(&scale);
   asm volatile(
@@ -2002,7 +2029,7 @@ namespace {
 
 template <int num_barriers, int THREADS_PER_BLOCK>
 __forceinline__ __device__ void initialize_barriers(uint64_t *mbar, const bool is_master_thread) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   if (is_master_thread) {
     // Initialize barrier. All `blockDim.x * blockDim.y` threads in block participate.
 #pragma unroll
@@ -2015,12 +2042,12 @@ __forceinline__ __device__ void initialize_barriers(uint64_t *mbar, const bool i
   __syncthreads();
 #else
   NVTE_DEVICE_ERROR("initialize_barriers is only supported on SM 10.0+.");
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }
 
 template <int num_barriers>
 __forceinline__ __device__ void destroy_barriers(uint64_t *mbar, const bool is_master_thread) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   // Destroy barrier. This invalidates the memory region of the barrier. If
   // further computations were to take place in the kernel, this allows the
   // memory location of the shared memory barrier to be reused.
@@ -2032,13 +2059,13 @@ __forceinline__ __device__ void destroy_barriers(uint64_t *mbar, const bool is_m
   }
 #else
   NVTE_DEVICE_ERROR("destroy_barriers is only supported on SM 10.0+.");
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }
 
 __forceinline__ __device__ void copy_1d_to_shared(void *dst, const void *src,
                                                   const size_t num_bytes, uint64_t *barrier,
                                                   const bool is_master_thread) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   if (is_master_thread) {
     // Initiate bulk tensor copy
     ptx::cp_async_bulk_tensor_1d_global_to_shared(reinterpret_cast<uint64_t *>(dst),
@@ -2053,13 +2080,13 @@ __forceinline__ __device__ void copy_1d_to_shared(void *dst, const void *src,
   }
 #else
   NVTE_DEVICE_ERROR("copy_1d_to_shared is only supported on SM 10.0+.");
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }
 
 __forceinline__ __device__ void copy_2d_to_shared(void *dst, const void *src, const size_t chunk_X,
                                                   const size_t chunk_Y, const size_t num_bytes,
                                                   uint64_t *barrier, const bool is_master_thread) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   if (is_master_thread) {
     // Initiate bulk tensor copy
     ptx::cp_async_bulk_tensor_2d_global_to_shared(reinterpret_cast<uint64_t *>(dst),
@@ -2074,7 +2101,7 @@ __forceinline__ __device__ void copy_2d_to_shared(void *dst, const void *src, co
   }
 #else
   NVTE_DEVICE_ERROR("copy_2d_to_shared is only supported on SM 10.0+.");
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }
 
 __forceinline__ __device__ void copy_2d_to_sharedx2(void *dst, const void *src,
@@ -2083,7 +2110,7 @@ __forceinline__ __device__ void copy_2d_to_sharedx2(void *dst, const void *src,
                                                     const size_t chunk_X2, const size_t chunk_Y2,
                                                     const size_t num_bytes, uint64_t *barrier,
                                                     const bool is_master_thread) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   if (is_master_thread) {
     // Initiate bulk tensor copy
     ptx::cp_async_bulk_tensor_2d_global_to_shared(reinterpret_cast<uint64_t *>(dst),
@@ -2102,7 +2129,7 @@ __forceinline__ __device__ void copy_2d_to_sharedx2(void *dst, const void *src,
   }
 #else
   NVTE_DEVICE_ERROR("copy_2d_to_sharedx2 is only supported on SM 10.0+.");
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }
 
 __forceinline__ __device__ void copy_2d_to_sharedx3(
@@ -2110,7 +2137,7 @@ __forceinline__ __device__ void copy_2d_to_sharedx3(
     const void *src2, const size_t chunk_X2, const size_t chunk_Y2, void *dst3, const void *src3,
     const size_t chunk_X3, const size_t chunk_Y3, const size_t num_bytes, uint64_t *barrier,
     const bool is_master_thread) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   if (is_master_thread) {
     // Initiate bulk tensor copy
     ptx::cp_async_bulk_tensor_2d_global_to_shared(reinterpret_cast<uint64_t *>(dst),
@@ -2133,7 +2160,7 @@ __forceinline__ __device__ void copy_2d_to_sharedx3(
   }
 #else
   NVTE_DEVICE_ERROR("copy_2d_to_sharedx3 is only supported on SM 10.0+.");
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }
 
 }  // namespace

@@ -688,7 +688,7 @@ class GroupedFusedCastMXFP8TestSuite : public ::testing::TestWithParam
 
 TEST_P(GroupedFusedCastMXFP8TestSuite, Test) {
     // Skip tests for pre-Blackwell architectures
-    if (getDeviceComputeCapability() < blackwellComputeCapability) {
+    if (!isMxfp8SupportedByTestDevice()) {
         GTEST_SKIP();
     }
 

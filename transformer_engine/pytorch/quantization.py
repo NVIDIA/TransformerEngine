@@ -28,7 +28,7 @@ from transformer_engine.common.recipe import (
 )
 from .constants import dist_group_type, DType
 
-from .utils import get_device_compute_capability
+from .utils import get_device_compute_capability, is_ppu_device
 from .jit import jit_fuser
 
 
@@ -164,6 +164,8 @@ def _compute_mxfp8_support() -> Tuple[bool, str]:
     if get_device_compute_capability() >= (12, 0):
         return False, "MXFP8 (for all gemm layouts) is not supported on 12.0+ architectures yet."
     if get_device_compute_capability() >= (10, 0):  # blackwell and above
+        return True, ""
+    if get_device_compute_capability() >= (9, 0) and is_ppu_device():
         return True, ""
     return False, "Device compute capability 10.0 or higher required for MXFP8 execution."
 

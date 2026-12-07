@@ -367,7 +367,7 @@ class GroupedDequantizeMXFP8TestSuite
 
 TEST_P(GroupedDequantizeMXFP8TestSuite, TestGroupedDequantizeMXFP8) {
   // Skip tests for pre-Blackwell architectures
-  if (getDeviceComputeCapability() < blackwellComputeCapability) {
+  if (!isMxfp8SupportedByTestDevice()) {
     GTEST_SKIP();
   }
 

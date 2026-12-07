@@ -65,8 +65,8 @@ __device__ __forceinline__ void modify_base_tensor_map(const CUtensorMap base_te
                                                        const size_t data_type_size_bytes) {
   __shared__ CUtensorMap shared_tensor_map;
   shared_tensor_map = base_tensor_map;  // Copy the base tensor map into shmem
-  constexpr bool is_blackwell = ARCH_BLACKWELL_FAMILY;
-  if constexpr (is_blackwell) {
+  constexpr bool has_tensormap_replace = NVTE_HAS_TENSORMAP_REPLACE;
+  if constexpr (has_tensormap_replace) {
     const size_t global_stride_bytes = global_dim_X * data_type_size_bytes;
     if (global_stride_bytes % TMA_GMEM_ALIGNMENT != 0) {
       NVTE_DEVICE_ERROR("Shape not supported. Data stride must be 16B aligned.");

@@ -578,6 +578,10 @@ int32_t getDeviceComputeCapability();
 constexpr int32_t hopperComputeCapability = 90;
 constexpr int32_t blackwellComputeCapability = 100;
 
+// PPU hardware reports CC 9.0 but implements MXFP8, so MXFP8 tests must
+// not be skipped from the reported compute capability alone.
+bool isMxfp8SupportedByTestDevice();
+
 // Custom deleter for RAII
 struct GroupedTensorDeleter {
   void operator()(NVTEGroupedTensor h) const { if (h) nvte_destroy_grouped_tensor(h); }

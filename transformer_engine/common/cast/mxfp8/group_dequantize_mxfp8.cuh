@@ -129,7 +129,7 @@ __global__ void __launch_bounds__(128)
                                   const int64_t *const __restrict__ first_dims_ptr,
                                   const int64_t *const __restrict__ last_dims_ptr,
                                   const e8m0_t *const __restrict__ scales_ptr) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   constexpr size_t CHUNK_DIM_Y = DequantizeConfig::CHUNK_DIM_Y;
   constexpr size_t CHUNK_DIM_X = DequantizeConfig::CHUNK_DIM_X;
   constexpr size_t THREADS_PER_CHUNK = DequantizeConfig::THREADS_PER_CHUNK;
@@ -367,7 +367,7 @@ __global__ void __launch_bounds__(128)
   __syncthreads();
 
   destroy_barriers<ITERATIONS>(mbar, is_master_thread);
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }
 }  // namespace group_dequantize_kernel
 

@@ -52,6 +52,7 @@ from transformer_engine.pytorch.constants import TE_DType, MXFP8_BLOCK_SCALING_S
 from transformer_engine.pytorch.utils import (
     get_device_compute_capability,
     get_cudnn_version,
+    is_ppu_device,
     SplitAlongDim,
     combine_tensors,
 )
@@ -628,7 +629,9 @@ def get_attention_backend(
                         )
                         use_fused_attention = False
         if use_fused_attention and fp8_recipe.mxfp8():
-            if device_compute_capability < (10, 0):
+            if device_compute_capability < (10, 0) and not (
+                device_compute_capability >= (9, 0) and is_ppu_device()
+            ):
                 logger.debug("Disabling FusedAttention for MXFP8 on arch < sm100")
                 use_fused_attention = False
             elif fp8_recipe.fp8_mha:

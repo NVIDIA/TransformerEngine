@@ -66,7 +66,7 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
                                 const size_t rows, const size_t cols,
                                 const size_t scale_stride_rowwise,
                                 const size_t scale_stride_colwise, const ParamOP p) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   using IType2 = typename ptx::FPx2<IType>;
   using OType2 = typename ptx::FPx2<OType>;
 
@@ -693,7 +693,7 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
 
   parity ^= 1;
   destroy_barriers<STAGES>(mbar, is_master_thread);
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }  // NOLINT(readability/fn_size)
 
 }  // namespace gated_kernel

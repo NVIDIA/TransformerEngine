@@ -83,8 +83,8 @@ void quantize_gated_fwd_helper(const NVTETensor nvte_input, NVTETensor nvte_outp
         NVTE_CHECK(is_fp8_dtype(output->columnwise_data.dtype),
                    "The type of the columnwise output tensor should be FP8.");
       }
-      NVTE_CHECK(is_supported_by_CC_100(),
-                 "Gated FWD NVTE_MXFP8_1D_SCALING is only supported on SM 10.0+");
+      NVTE_CHECK(is_supported_by_mxfp8(),
+                 "Gated FWD NVTE_MXFP8_1D_SCALING is only supported on SM 10.0+ or PPU devices");
       Tensor dummy_grad_tensor;
       mxfp8::quantize_gated</*IS_BWD=*/false, ParamOP, ActOP, nullptr>(input, dummy_grad_tensor,
                                                                        output, p, stream);
@@ -173,8 +173,8 @@ void quantize_gated_bwd_helper(const NVTETensor nvte_grad, const NVTETensor nvte
         NVTE_CHECK(is_fp8_dtype(output->columnwise_data.dtype),
                    "The type of the columnwise output tensor should be FP8.");
       }
-      NVTE_CHECK(is_supported_by_CC_100(),
-                 "Gated BWD NVTE_MXFP8_1D_SCALING is only supported on SM 10.0+");
+      NVTE_CHECK(is_supported_by_mxfp8(),
+                 "Gated BWD NVTE_MXFP8_1D_SCALING is only supported on SM 10.0+ or PPU devices");
 
       mxfp8::quantize_gated</*IS_BWD=*/true, ParamOP, ActOP, DActOP>(gated_input, grad, output, p,
                                                                      stream);

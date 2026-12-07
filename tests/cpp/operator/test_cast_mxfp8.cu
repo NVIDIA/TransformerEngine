@@ -575,7 +575,7 @@ class FusedCastMXFP8TestSuite : public ::testing::TestWithParam
 
 TEST_P(FusedCastMXFP8TestSuite, TestFusedCastMXFP8) {
     // Skip tests for pre-Blackwell architectures
-    if (getDeviceComputeCapability() < blackwellComputeCapability) {
+    if (!isMxfp8SupportedByTestDevice()) {
         GTEST_SKIP();
     }
 

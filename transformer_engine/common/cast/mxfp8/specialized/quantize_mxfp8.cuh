@@ -25,7 +25,7 @@ namespace specialized {
 
 namespace ptx = transformer_engine::ptx;
 namespace {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 
 #if defined(_ENABLE_MXFMA)
 template <typename IType, typename OType>
@@ -64,7 +64,7 @@ struct _Quantized_Limits<bf16, fp8e4m3> {
 
 template <typename OType, typename IType>
 __device__ __forceinline__ e8m0_t to_e8m0(IType amax) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (defined _ENABLE_MXFMA)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH) && (defined _ENABLE_MXFMA)
   constexpr uint16_t max_norm_rcp = _Quantized_Limits<IType, OType>::max_norm_rcp;
 
   float amax_fp32;
@@ -88,7 +88,7 @@ __device__ __forceinline__ e8m0_t to_e8m0(IType amax) {
 #endif
 }
 
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }  // anonymous namespace
 
 template <bool IS_DBIAS, bool IS_DACT, bool IS_ACT, typename IType, typename OType>
@@ -173,7 +173,7 @@ __global__ void quantize_mxfp8_kernel_cast_only(typename CastTraits::IType *__re
                                                 e8m0_t *__restrict__ scales_rowwise, int32_t rows,
                                                 int32_t cols, int32_t scale_stride_rowwise,
                                                 int32_t scale_stride_colwise) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   using IType = typename CastTraits::IType;
   using OType = typename CastTraits::OType;
   using inputUnitType = typename CastTraits::inputUnitType;
@@ -551,7 +551,7 @@ __global__ void quantize_mxfp8_kernel_cast_only(typename CastTraits::IType *__re
     }
   }
 
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }
 
 enum class ColwiseReduceMax : int32_t {
@@ -681,7 +681,7 @@ __global__ void quantize_mxfp8_kernel_cast_only(
     const __grid_constant__ CUtensorMap tensor_map_colwise_output,
     e8m0_t *__restrict__ scales_rowwise, e8m0_t *__restrict__ scales_colwise, int32_t rows,
     int32_t cols, int32_t scale_stride_rowwise, int32_t scale_stride_colwise) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   using IType = typename CastTraits::IType;
   using OType = typename CastTraits::OType;
   using inputUnitType = typename CastTraits::inputUnitType;
@@ -1140,7 +1140,7 @@ __global__ void quantize_mxfp8_kernel_cast_only(
       }
     }
   }
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }
 
 template <typename CastTraits,
@@ -1152,7 +1152,7 @@ __global__ void quantize_mxfp8_kernel_cast_only(
     const __grid_constant__ CUtensorMap tensor_map_colwise_output, e8m0_t *scales_rowwise,
     e8m0_t *scales_colwise, int32_t rows, int32_t cols, int32_t scale_stride_rowwise,
     int32_t scale_stride_colwise) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
   using IType = typename CastTraits::IType;
   using OType = typename CastTraits::OType;
   using inputUnitType = typename CastTraits::inputUnitType;
@@ -1594,7 +1594,7 @@ __global__ void quantize_mxfp8_kernel_cast_only(
 
   ptx::cp_async_bulk_wait_group_read<0>();
 
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= NVTE_MXFP8_MIN_DEVICE_ARCH)
 }
 
 }  // namespace specialized

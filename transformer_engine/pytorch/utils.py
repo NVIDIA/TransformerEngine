@@ -88,6 +88,14 @@ def get_device_compute_capability() -> Tuple[int, int]:
     return _get_device_compute_capability(torch.cuda.current_device())
 
 
+def is_ppu_device() -> bool:
+    """Whether the current device is a PPU, which reports CC 9.0 but supports MXFP8."""
+    if not torch.cuda.is_available():
+        return False
+    name = torch.cuda.get_device_properties(torch.cuda.current_device()).name
+    return "PPU" in name or name.startswith("ZW-")
+
+
 def deinterleave_glu_tensor(tensor: torch.Tensor, interleave_size: int) -> torch.Tensor:
     """Convert a block-interleaved GLU fc1 tensor to contiguous gate/linear layout.
 

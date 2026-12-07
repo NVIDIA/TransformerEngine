@@ -448,7 +448,7 @@ class CastMXFP8_GatedActTestSuite : public ::testing::TestWithParam
 
 TEST_P(CastMXFP8_GatedActTestSuite, TestCastMXFP8Swiglu) {
     // Skip tests for pre-Blackwell architectures
-    if (getDeviceComputeCapability() < blackwellComputeCapability) {
+    if (!isMxfp8SupportedByTestDevice()) {
         GTEST_SKIP();
     }
 
