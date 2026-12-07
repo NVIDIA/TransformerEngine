@@ -9,6 +9,7 @@
 #include <cassert>
 
 #include "../common.h"
+#include "../util/cuda_runtime.h"
 #include "../utils.cuh"
 #include "partial_cast.h"
 
@@ -181,13 +182,20 @@ void partial_cast(const Tensor &inp, const Tensor &out, const Tensor &full, size
   const size_t last_row = (start_offset + len - 1) / w;
   const size_t blocks_x = DIVUP<size_t>(w, kTileDim);
   // Smaller row blocks expose more parallelism when there are few column tiles.
-  constexpr size_t kNarrowMatrixRowsPerBlock = 32;
+  // Hopper also benefits from smaller blocks at nine column tiles.
+  constexpr size_t kNarrowRowsPerBlock = 32;
+  constexpr size_t kHopperNineTileRowsPerBlock = 16;
   constexpr size_t kMaxGridDimY = 65535;
-  static_assert(kTileDim % kNarrowMatrixRowsPerBlock == 0);
-  const size_t narrow_blocks_y =
-      last_row / kNarrowMatrixRowsPerBlock - first_row / kNarrowMatrixRowsPerBlock + 1;
-  const size_t rows_per_block =
-      blocks_x <= 8 && narrow_blocks_y <= kMaxGridDimY ? kNarrowMatrixRowsPerBlock : kTileDim;
+  static_assert(kTileDim % kNarrowRowsPerBlock == 0 && kTileDim % kHopperNineTileRowsPerBlock == 0);
+  size_t rows_per_block = kTileDim;
+  if (blocks_x <= 8) {
+    rows_per_block = kNarrowRowsPerBlock;
+  } else if (blocks_x == 9 && cuda::sm_arch() == 90) {
+    rows_per_block = kHopperNineTileRowsPerBlock;
+  }
+  if (last_row / rows_per_block - first_row / rows_per_block + 1 > kMaxGridDimY) {
+    rows_per_block = kTileDim;
+  }
   const size_t first_block_row = (first_row / rows_per_block) * rows_per_block;
   const size_t blocks_y = (last_row - first_block_row) / rows_per_block + 1;
   assert(blocks_x <= std::numeric_limits<unsigned int>::max());

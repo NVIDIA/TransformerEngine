@@ -183,6 +183,8 @@ TEST(PartialCast, BlockFp8) {
                            DType::kFloat8E4M3, batched);
         check_partial_cast(NVTE_BLOCK_SCALING_2D, dtype, 132, 132, 132 * 126 + 124, 395,
                            input_dtype, DType::kFloat8E4M3, batched);
+        check_partial_cast(NVTE_BLOCK_SCALING_2D, dtype, 132, 1025, 15 * 1025 + 1023, 2051,
+                           input_dtype, DType::kFloat8E4M3, batched);
         check_partial_cast(NVTE_BLOCK_SCALING_2D, dtype, 128, 128, 0, 128 * 128, input_dtype,
                            DType::kFloat8E4M3, batched);
       }
