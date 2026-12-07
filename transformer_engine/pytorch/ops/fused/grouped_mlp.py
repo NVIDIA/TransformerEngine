@@ -537,9 +537,12 @@ def _can_quantize_with_dglu_amax(
     dglu_amax: Optional[torch.Tensor], quantizer: Quantizer, num_groups: int
 ) -> bool:
     """Whether the dGLU epilogue amax can provide the NVFP4 amaxes of its output."""
+    # The amax is laid out as (num_groups, 2, ...): one per group and GLU half. Any other
+    # layout with the same element count would mix amaxes across groups.
     return (
         dglu_amax is not None
         and dglu_amax.dtype == torch.float32
+        and dglu_amax.shape[:2] == (num_groups, 2)
         and dglu_amax.numel() == 2 * num_groups
         and isinstance(quantizer, NVFP4Quantizer)
         and not quantizer.row_scaled_nvfp4

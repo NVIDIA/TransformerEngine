@@ -34,10 +34,10 @@ def nvfp4_amax_from_dglu_amax(
         amax is the upper bound ``NVFP4_RHT_AMAX_BOUND * rowwise_amax`` on the post-RHT
         amax instead of its exact value; without RHT it equals the rowwise amax.
     """
-    if dglu_amax.numel() != 2 * num_groups:
+    if dglu_amax.shape[:2] != (num_groups, 2) or dglu_amax.numel() != 2 * num_groups:
         raise ValueError(
-            f"Expected {2 * num_groups} dGLU amaxes for {num_groups} groups, "
-            f"got {dglu_amax.numel()}."
+            f"Expected dGLU amaxes of shape ({num_groups}, 2, ...) with {2 * num_groups} "
+            f"elements for {num_groups} groups, got shape {tuple(dglu_amax.shape)}."
         )
     if dglu_amax.dtype != torch.float32:
         raise ValueError(f"Expected an FP32 dGLU amax, got {dglu_amax.dtype}.")

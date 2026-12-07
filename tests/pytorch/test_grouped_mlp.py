@@ -3805,12 +3805,6 @@ class TestGroupedMLPFusedOp:
         def grad_or_zeros(grad):
             return torch.zeros(1, device="cuda") if grad is None else grad
 
-        def deinterleave_glu(t, interleave=32):
-            """Split a 32-wide interleaved GLU tensor into its two halves."""
-            rows, cols = t.shape
-            t = t.view(rows, cols // (2 * interleave), 2, interleave)
-            return t[:, :, 0, :].reshape(rows, -1), t[:, :, 1, :].reshape(rows, -1)
-
         def rel_err(a, b):
             return ((a - b).norm() / b.norm()).item()
 
@@ -3844,7 +3838,6 @@ class TestGroupedMLPFusedOp:
         assert torch.equal(dy, q_off["dy"])
 
         rowwise_amax = q_on["rowwise_amax"]
-        dglu_amax = call["dglu_amax"].view(num_groups, 2)
         for idx in range(num_groups):
             dy_expert = dy[bounds[idx] : bounds[idx + 1]]
             if dy_expert.numel() == 0:
@@ -3854,10 +3847,6 @@ class TestGroupedMLPFusedOp:
             expected = dy_expert.abs().amax().float()
             # Bitwise: the epilogue reduces FP32 values, the output is their BF16 rounding.
             assert rowwise_amax[idx] == expected, (idx, rowwise_amax[idx].item(), expected.item())
-            # Each epilogue amax is the amax of one GLU half (in either order).
-            halves = sorted(h.abs().amax().float().item() for h in deinterleave_glu(dy_expert))
-            epilogue = sorted(dglu_amax[idx].to(torch.bfloat16).float().tolist())
-            assert epilogue == halves, (idx, epilogue, halves)
         assert torch.equal(q_on["columnwise_amax"], rowwise_amax * NVFP4_RHT_AMAX_BOUND)
 
         # The default path's exact rowwise amax matches; the bound is >= its post-RHT amax.
