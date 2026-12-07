@@ -89,6 +89,7 @@ Modules
 
 .. autoapifunction:: transformer_engine.jax.flax.extend_logical_axis_rules
 
+.. autoapifunction:: transformer_engine.jax.attention.fused_attn
 
 Mixture of Experts
 ------------------
