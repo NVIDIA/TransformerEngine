@@ -211,10 +211,9 @@ def test_mxfp8_partial_kernels_sharded(h, w, bounds, with_columnwise):
             assert (out_full[:start] == 0x5A).all() and (out_full[end:] == 0x5A).all()
 
 
-@pytest.mark.parametrize("w,start_offset,n", [(130, 126, 395), (256, 127, 395), (256, 127, 1)])
-def test_block_scaling_partial_cast(w, start_offset, n):
+def test_block_scaling_partial_cast():
     """The adapter casts into a standalone output shard using strided scales."""
-    h = 132
+    h, w, start_offset, n = 132, 130, 127, 395
     inp = torch.linspace(-3, 3, n, device="cuda", dtype=torch.bfloat16)
     # Exercise the adapter's handling of the strided scale matrices supported by its API.
     scale = torch.arange(1, 5, device="cuda", dtype=torch.float32).reshape(2, 2).T

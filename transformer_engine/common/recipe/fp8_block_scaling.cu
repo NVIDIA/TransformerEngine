@@ -17,6 +17,7 @@ namespace fp8_block_scaling_recipe {
 
 constexpr int kTileDim = 128;
 constexpr int kThreadsPerBlock = 256;
+constexpr int kCastVectorSize = 4;
 
 template <typename IType>
 __global__ void __launch_bounds__(kThreadsPerBlock)
@@ -81,16 +82,19 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     fp8_block_scaling_partial_cast_kernel(const IType *input, OType *output, const float *scale_ptr,
                                           const size_t scale_stride_h, const size_t w,
                                           const size_t first_row, const size_t last_row,
-                                          const size_t start_offset, const size_t len) {
+                                          const size_t start_offset, const size_t len,
+                                          const size_t first_block_row,
+                                          const size_t rows_per_block) {
   static_assert(sizeof(OType) == 1);
-  constexpr int kElementsPerThread = kVectorized ? 4 : 1;
+  constexpr int kElementsPerThread = kVectorized ? kCastVectorSize : 1;
   constexpr int kThreadsPerRow = kTileDim / kElementsPerThread;
   constexpr int kRowsPerIteration = kThreadsPerBlock / kThreadsPerRow;
 
-  const size_t tile_row = first_row / kTileDim + blockIdx.y;
+  const size_t block_row = first_block_row + blockIdx.y * rows_per_block;
+  const size_t tile_row = block_row / kTileDim;
   const size_t tile_col = blockIdx.x;
-  const size_t row_start = max(first_row, tile_row * kTileDim);
-  const size_t row_end = min(last_row + 1, (tile_row + 1) * kTileDim);
+  const size_t row_start = max(first_row, block_row);
+  const size_t row_end = min(last_row + 1, block_row + rows_per_block);
   const size_t col = tile_col * kTileDim + (threadIdx.x % kThreadsPerRow) * kElementsPerThread;
   if (col >= w) {
     return;
@@ -99,6 +103,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   const float scale = scale_ptr[tile_row * scale_stride_h + tile_col];
   for (size_t row = row_start + threadIdx.x / kThreadsPerRow; row < row_end;
        row += kRowsPerIteration) {
+    // Unsigned subtraction makes positions before the shard fail the length check.
     const size_t offset = row * w + col - start_offset;
     if constexpr (kVectorized) {
       // The launch guarantees row and vector alignment. Scalar stores cover the shard ends.
@@ -108,7 +113,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
         input_vec.load_from(input + offset);
 #pragma unroll
         for (int i = 0; i < kElementsPerThread; ++i) {
-          output_vec.data.elt[i] = static_cast<OType>(static_cast<float>(input_vec.data.elt[i]) * scale);
+          output_vec.data.elt[i] =
+              static_cast<OType>(static_cast<float>(input_vec.data.elt[i]) * scale);
         }
         output_vec.store_to(output + offset);
       } else {
@@ -174,7 +180,16 @@ void partial_cast(const Tensor &inp, Tensor &out, size_t h, size_t w, size_t sta
   const size_t first_row = start_offset / w;
   const size_t last_row = (start_offset + len - 1) / w;
   const size_t blocks_x = DIVUP<size_t>(w, kTileDim);
-  const size_t blocks_y = last_row / kTileDim - first_row / kTileDim + 1;
+  // Smaller row blocks expose more parallelism when there are few column tiles.
+  constexpr size_t kNarrowMatrixRowsPerBlock = 32;
+  constexpr size_t kMaxGridDimY = 65535;
+  static_assert(kTileDim % kNarrowMatrixRowsPerBlock == 0);
+  const size_t narrow_blocks_y =
+      last_row / kNarrowMatrixRowsPerBlock - first_row / kNarrowMatrixRowsPerBlock + 1;
+  const size_t rows_per_block =
+      blocks_x <= 8 && narrow_blocks_y <= kMaxGridDimY ? kNarrowMatrixRowsPerBlock : kTileDim;
+  const size_t first_block_row = (first_row / rows_per_block) * rows_per_block;
+  const size_t blocks_y = (last_row - first_block_row) / rows_per_block + 1;
   assert(blocks_x <= std::numeric_limits<unsigned int>::max());
   assert(blocks_y <= std::numeric_limits<unsigned int>::max());
   const dim3 grid(blocks_x, blocks_y);
@@ -182,11 +197,13 @@ void partial_cast(const Tensor &inp, Tensor &out, size_t h, size_t w, size_t sta
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       inp.dtype(), inp_dtype,
       const auto *input = reinterpret_cast<const inp_dtype *>(inp.data.dptr);
-      const auto input_alignment = reinterpret_cast<uintptr_t>(input) / sizeof(inp_dtype) % 4;
-      const auto output_alignment = reinterpret_cast<uintptr_t>(out.data.dptr) % 4;
-      const bool vectorized =
-          w % 4 == 0 && len >= 4 && input_alignment == start_offset % 4 &&
-          output_alignment == start_offset % 4;
+      const auto input_alignment =
+          reinterpret_cast<uintptr_t>(input) / sizeof(inp_dtype) % kCastVectorSize;
+      const auto output_alignment = reinterpret_cast<uintptr_t>(out.data.dptr) % kCastVectorSize;
+      const auto shard_alignment = start_offset % kCastVectorSize;
+      const bool vectorized = w % kCastVectorSize == 0 && len >= kCastVectorSize &&
+                              input_alignment == shard_alignment &&
+                              output_alignment == shard_alignment;
       TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
           out.dtype(), fp8_type,
           TRANSFORMER_ENGINE_SWITCH_CONDITION(
@@ -195,7 +212,7 @@ void partial_cast(const Tensor &inp, Tensor &out, size_t h, size_t w, size_t sta
               <<<grid, kThreadsPerBlock, 0, stream>>>(
                   input, reinterpret_cast<fp8_type *>(out.data.dptr),
                   reinterpret_cast<const float *>(scale.dptr), scale_stride_h, w, first_row,
-                  last_row, start_offset, len);)))
+                  last_row, start_offset, len, first_block_row, rows_per_block);)))
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
