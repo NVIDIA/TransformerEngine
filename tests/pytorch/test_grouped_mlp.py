@@ -44,6 +44,7 @@ from transformer_engine.pytorch import (
     is_bf16_available,
 )
 from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+from transformer_engine.pytorch.triton.nvfp4_dglu_amax import NVFP4_RHT_AMAX_BOUND
 from transformer_engine.pytorch.utils import get_device_compute_capability
 import transformer_engine_torch as tex
 
@@ -3633,6 +3634,260 @@ class TestGroupedMLPFusedOp:
         assert x.grad is not None and torch.isfinite(x.grad).all()
         for p in module.parameters():
             assert p.grad is not None and torch.isfinite(p.grad).all()
+
+    def _run_fc1_dy_amax_from_dglu_case(
+        self,
+        split_sizes: list[int],
+        expert_scales: list[float],
+        *,
+        fc1_dy_amax_from_dglu: bool,
+        stochastic_rounding: bool,
+        hidden_size: int,
+        device: str = "cuda",
+    ) -> tuple[dict[str, Optional[torch.Tensor]], list[dict], list[dict], torch.Tensor]:
+        """Forward and backward of the fused NVFP4 grouped SwiGLU MLP.
+
+        Sets ``NVTE_NVFP4_FC1_DY_AMAX_FROM_DGLU`` for the run. Returns the gradients, the
+        calls to ``nvfp4_amax_from_dglu_amax`` and the FC1 grad output quantizations recorded
+        by spies on the grouped MLP module, and the input. Each recorded quantization holds
+        the BF16 dy, the quantized grouped dy and, on the dGLU-amax path, the amaxes used.
+        """
+        from transformer_engine.common.recipe import NVFP4BlockScaling
+
+        num_groups = len(split_sizes)
+        num_tokens = sum(split_sizes)
+        fc1_out_features = 2 * hidden_size
+        recipe = NVFP4BlockScaling(
+            disable_rht=False,
+            disable_stochastic_rounding=not stochastic_rounding,
+            disable_2d_quantization=True,
+        )
+
+        torch.manual_seed(1234)
+        x = (torch.rand(num_tokens, hidden_size, device=device) - 0.5) * 0.5
+        x = x.to(torch.bfloat16).requires_grad_()
+        probs = torch.rand(num_tokens, device=device).to(torch.bfloat16).requires_grad_()
+        # Very different per-expert gradient magnitudes, so that a misplaced per-expert amax
+        # would show up.
+        dy = (torch.rand(num_tokens, hidden_size, device=device) - 0.5) * 0.5
+        dy *= torch.repeat_interleave(
+            torch.tensor(expert_scales, device=device), torch.tensor(split_sizes, device=device)
+        )[:, None]
+        dy = dy.to(torch.bfloat16)
+        fc1_ws = [
+            ((torch.rand(fc1_out_features, hidden_size, device=device) - 0.5) * 0.5)
+            for _ in range(num_groups)
+        ]
+        fc2_ws = [
+            ((torch.rand(hidden_size, hidden_size, device=device) - 0.5) * 0.5)
+            for _ in range(num_groups)
+        ]
+
+        fc_kwargs = dict(bias=False, device=device, dtype=torch.bfloat16, split_alignment=256)
+        fc1 = te.ops.GroupedLinear(num_groups, hidden_size, fc1_out_features, **fc_kwargs)
+        fc2 = te.ops.GroupedLinear(num_groups, hidden_size, hidden_size, **fc_kwargs)
+        with torch.no_grad():
+            for idx in range(num_groups):
+                getattr(fc1, f"weight{idx}").copy_(fc1_ws[idx])
+                getattr(fc2, f"weight{idx}").copy_(fc2_ws[idx])
+        module = te.ops.Sequential(fc1, te.ops.ScaledSwiGLU(glu_interleave_size=32), fc2)
+
+        calls = []
+        fc1_dy_quantizations = []
+        orig_amax = grouped_mlp_module.nvfp4_amax_from_dglu_amax
+        orig_quantize = grouped_mlp_module._group_quantize_for_grouped_mlp
+        orig_quantize_with_amax = grouped_mlp_module._group_quantize_with_amax_for_grouped_mlp
+
+        def spy_amax(dglu_amax, num_groups, with_rht):
+            rowwise, columnwise = orig_amax(dglu_amax, num_groups, with_rht)
+            calls.append(
+                {
+                    "dglu_amax": dglu_amax.detach().clone(),
+                    "num_groups": num_groups,
+                    "with_rht": with_rht,
+                    "rowwise_amax": rowwise,
+                    "columnwise_amax": columnwise,
+                }
+            )
+            return rowwise, columnwise
+
+        def snapshot(out):
+            return {
+                name: None if getattr(out, name) is None else getattr(out, name).detach().clone()
+                for name in ("rowwise_data", "scale_inv", "amax", "columnwise_amax")
+            }
+
+        def is_fc1_dy(tensor):
+            return tensor.dim() == 2 and tensor.shape == (num_tokens, fc1_out_features)
+
+        def spy_quantize(tensor, *args, **kwargs):
+            out = orig_quantize(tensor, *args, **kwargs)
+            if is_fc1_dy(tensor):
+                fc1_dy_quantizations.append(
+                    {"dy": tensor.detach().clone(), "out": snapshot(out), "path": "default"}
+                )
+            return out
+
+        def spy_quantize_with_amax(
+            tensor, quantizer, num_groups, split_sizes, rowwise, columnwise, **kw
+        ):
+            out = orig_quantize_with_amax(
+                tensor, quantizer, num_groups, split_sizes, rowwise, columnwise, **kw
+            )
+            if calls and rowwise is calls[-1]["rowwise_amax"]:
+                assert columnwise is calls[-1]["columnwise_amax"]
+                fc1_dy_quantizations.append(
+                    {
+                        "dy": tensor.detach().clone(),
+                        "out": snapshot(out),
+                        "path": "dglu_amax",
+                        "rowwise_amax": rowwise.clone(),
+                        "columnwise_amax": columnwise.clone(),
+                    }
+                )
+            return out
+
+        split_sizes_t = torch.tensor(split_sizes, dtype=torch.int, device=device)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("NVTE_NVFP4_FC1_DY_AMAX_FROM_DGLU", "1" if fc1_dy_amax_from_dglu else "0")
+            patch.setattr(grouped_mlp_module, "nvfp4_amax_from_dglu_amax", spy_amax)
+            patch.setattr(grouped_mlp_module, "_group_quantize_for_grouped_mlp", spy_quantize)
+            patch.setattr(
+                grouped_mlp_module,
+                "_group_quantize_with_amax_for_grouped_mlp",
+                spy_quantize_with_amax,
+            )
+            grouped_mlp_module._use_fc1_dy_amax_from_dglu.cache_clear()
+            try:
+                with te.autocast(enabled=True, recipe=recipe):
+                    y = module(x, split_sizes_t, probs, split_sizes_t)
+                y.backward(dy)
+            finally:
+                grouped_mlp_module._use_fc1_dy_amax_from_dglu.cache_clear()
+        torch.cuda.synchronize()
+
+        backward_ops = module._module_groups[0]._backward_ops
+        assert len(backward_ops) == 1
+        assert isinstance(backward_ops[0][0], te.ops.fused.GroupedMLP_CuTeGEMMGLU)
+
+        grads = {"x": x.grad, "probs": probs.grad}
+        for idx in range(num_groups):
+            grads[f"fc1_w{idx}"] = getattr(fc1, f"weight{idx}").grad
+            grads[f"fc2_w{idx}"] = getattr(fc2, f"weight{idx}").grad
+        return grads, calls, fc1_dy_quantizations, x.detach()
+
+    @pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
+    @pytest.mark.parametrize("stochastic_rounding", (False, True), ids=("rn", "sr"))
+    def test_nvfp4_fc1_dy_amax_from_dglu(
+        self,
+        stochastic_rounding: bool,
+        *,
+        hidden_size: int = 256,
+    ) -> None:
+        """``NVTE_NVFP4_FC1_DY_AMAX_FROM_DGLU`` in the fused NVFP4 backward, with empty experts.
+
+        Checks that the dGLU-amax branch runs only with the flag, that the amaxes it uses are
+        the exact amaxes of the BF16 FC1 grad output per expert (and four times that for the
+        post-RHT columnwise amax), and compares the gradients against the default path.
+        """
+        if not te.ops.fused.GroupedMLP_CuTeGEMMGLU.is_supported():
+            pytest.skip("Fused grouped MLP is not supported on this system")
+        split_sizes = [512, 0, 256, 768, 0, 256]
+        expert_scales = [1.0, 1.0, 64.0, 1.0 / 32.0, 1.0, 4.0]
+        num_groups = len(split_sizes)
+        bounds = [0]
+        for size in split_sizes:
+            bounds.append(bounds[-1] + size)
+
+        def grad_or_zeros(grad):
+            return torch.zeros(1, device="cuda") if grad is None else grad
+
+        def deinterleave_glu(t, interleave=32):
+            """Split a 32-wide interleaved GLU tensor into its two halves."""
+            rows, cols = t.shape
+            t = t.view(rows, cols // (2 * interleave), 2, interleave)
+            return t[:, :, 0, :].reshape(rows, -1), t[:, :, 1, :].reshape(rows, -1)
+
+        def rel_err(a, b):
+            return ((a - b).norm() / b.norm()).item()
+
+        grads_off, calls_off, quant_off, x = self._run_fc1_dy_amax_from_dglu_case(
+            split_sizes,
+            expert_scales,
+            fc1_dy_amax_from_dglu=False,
+            stochastic_rounding=stochastic_rounding,
+            hidden_size=hidden_size,
+        )
+        grads_on, calls_on, quant_on, _ = self._run_fc1_dy_amax_from_dglu_case(
+            split_sizes,
+            expert_scales,
+            fc1_dy_amax_from_dglu=True,
+            stochastic_rounding=stochastic_rounding,
+            hidden_size=hidden_size,
+        )
+
+        # The new branch runs only with the flag.
+        assert not calls_off
+        assert [q["path"] for q in quant_off] == ["default"]
+        assert len(calls_on) == 1
+        assert [q["path"] for q in quant_on] == ["dglu_amax"]
+        call, q_on, q_off = calls_on[0], quant_on[0], quant_off[0]
+        assert call["num_groups"] == num_groups
+        assert call["with_rht"]
+        assert call["dglu_amax"].numel() == 2 * num_groups
+
+        # The BF16 dy is the same in both runs (the FC2 dgrad does not depend on the flag).
+        dy = q_on["dy"]
+        assert torch.equal(dy, q_off["dy"])
+
+        rowwise_amax = q_on["rowwise_amax"]
+        dglu_amax = call["dglu_amax"].view(num_groups, 2)
+        for idx in range(num_groups):
+            dy_expert = dy[bounds[idx] : bounds[idx + 1]]
+            if dy_expert.numel() == 0:
+                # Empty expert: no amax from the epilogue, clamped to zero.
+                assert rowwise_amax[idx].item() == 0.0
+                continue
+            expected = dy_expert.abs().amax().float()
+            # Bitwise: the epilogue reduces FP32 values, the output is their BF16 rounding.
+            assert rowwise_amax[idx] == expected, (idx, rowwise_amax[idx].item(), expected.item())
+            # Each epilogue amax is the amax of one GLU half (in either order).
+            halves = sorted(h.abs().amax().float().item() for h in deinterleave_glu(dy_expert))
+            epilogue = sorted(dglu_amax[idx].to(torch.bfloat16).float().tolist())
+            assert epilogue == halves, (idx, epilogue, halves)
+        assert torch.equal(q_on["columnwise_amax"], rowwise_amax * NVFP4_RHT_AMAX_BOUND)
+
+        # The default path's exact rowwise amax matches; the bound is >= its post-RHT amax.
+        out_on, out_off = q_on["out"], q_off["out"]
+        assert torch.equal(out_on["amax"].view(-1), out_off["amax"].view(-1))
+        assert torch.equal(out_on["amax"].view(-1), rowwise_amax)
+        assert torch.all(out_on["columnwise_amax"].view(-1) >= out_off["columnwise_amax"].view(-1))
+        if not stochastic_rounding:
+            # Row-wise (dgrad) operand is bit-identical to the default path.
+            assert torch.equal(out_on["rowwise_data"], out_off["rowwise_data"])
+            assert torch.equal(out_on["scale_inv"], out_off["scale_inv"])
+
+        # Gradients that do not depend on the FC1 dy columnwise operand are unchanged.
+        names = ["probs"] + [f"fc2_w{idx}" for idx in range(num_groups)]
+        if not stochastic_rounding:
+            names.append("x")
+        for name in names:
+            assert torch.equal(grad_or_zeros(grads_on[name]), grad_or_zeros(grads_off[name])), name
+        if stochastic_rounding:
+            torch.testing.assert_close(grads_on["x"], grads_off["x"], rtol=0.25, atol=0.5)
+
+        # FC1 wgrad: against the BF16 reference dy^T x per expert, the error with the looser
+        # columnwise amax stays within 5% of the error with the exact amax.
+        for idx in range(num_groups):
+            lo, hi = bounds[idx], bounds[idx + 1]
+            if lo == hi:
+                assert not torch.any(grad_or_zeros(grads_on[f"fc1_w{idx}"]))
+                assert not torch.any(grad_or_zeros(grads_off[f"fc1_w{idx}"]))
+                continue
+            ref = dy[lo:hi].float().t() @ x[lo:hi].float()
+            err_on = rel_err(grads_on[f"fc1_w{idx}"].float(), ref)
+            err_off = rel_err(grads_off[f"fc1_w{idx}"].float(), ref)
+            assert err_on <= err_off * 1.05 + 1e-3, (idx, err_on, err_off)
 
 
 # ---------------------------------------------------------------------------------------------
