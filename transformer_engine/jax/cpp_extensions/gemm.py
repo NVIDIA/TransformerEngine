@@ -28,6 +28,7 @@ from transformer_engine_jax import (
     is_collective_gemm_with_cublasmp,
     get_cgemm_num_max_streams,
     get_grouped_gemm_setup_workspace_size,
+    get_cublasLt_version,
 )
 
 from .base import BasePrimitive, register_primitive
@@ -52,10 +53,10 @@ from ..quantize import (
 from .misc import get_padded_spec, is_all_reduce_in_float32, get_min_device_compute_capability
 from ..sharding import (
     global_mesh_resource,
+    _mesh_resource_snapshot,
     tpsp_axis_size,
     dp_or_fsdp_axis_size,
 )
-
 
 __all__ = [
     "CollectiveOp",
@@ -208,6 +209,14 @@ def _quantize_gemm_operands(lhs, rhs, lhs_quantizer, rhs_quantizer, contracting_
 
 
 def _get_nvfp4_tensor_scale_inv(amax):
+    # NOTE: SCALE_DTYPE_MAX is hardcoded to the E4M3 block-scale bound (448). JAX sets
+    # kNVTEMatmulConfigAlphaBetaOnDevice for NVFP4, so the C++ GEMM skips
+    # nvte_nvfp4_compute_per_tensor_scale entirely and consumes this alpha as-is -- meaning
+    # this is the only place the block-scale bound is applied. The C++ equivalent,
+    # Tensor::get_nvfp4_scale_max() in common/common.h, instead deduces the bound from the
+    # scale-inverse dtype and returns 114688 for kFloat8UE5M3. So once UE5M3 block scales are
+    # wired into the JAX path, this must deduce SCALE_DTYPE_MAX from the scale dtype to match;
+    # leaving it at 448 would scale alpha wrong by 256x per operand.
     DATA_DTYPE_MAX = jnp.finfo(jnp.float4_e2m1fn.dtype).max.astype(jnp.float32)
     SCALE_DTYPE_MAX = jnp.finfo(jnp.float8_e4m3fn.dtype).max.astype(jnp.float32)
     return amax / (DATA_DTYPE_MAX * SCALE_DTYPE_MAX)
@@ -442,42 +451,42 @@ def assert_cublas_requirements(scaling_mode, contracting_size, tensor_name):
             )
 
 
-def _reorder_tpsp_leading(tensor, original_shape):
+def _reorder_tpsp_leading(tensor, original_shape, mesh_resource=None):
     """Reorder tensor so the tpsp axis is leading: reshape (dp, n, tpsp, m, ...), transpose (2, 0, 1, 3, ...)."""
-    assert original_shape[0] % dp_or_fsdp_axis_size() == 0 or original_shape[0] == 1, (
-        f"Original_shape[0]={original_shape[0]} is not divisible by"
-        f" dp_or_fsdp_axis_size()={dp_or_fsdp_axis_size()}"
-    )
-    assert original_shape[1] % tpsp_axis_size() == 0 or original_shape[1] == 1, (
-        f"Original_shape[1]={original_shape[1]} is not divisible by"
-        f" tpsp_axis_size()={tpsp_axis_size()}"
-    )
+    dp_size = dp_or_fsdp_axis_size(mesh_resource)
+    sp_size = tpsp_axis_size(mesh_resource)
+    assert (
+        original_shape[0] % dp_size == 0 or original_shape[0] == 1
+    ), f"Original_shape[0]={original_shape[0]} is not divisible by dp_or_fsdp_axis_size()={dp_size}"
+    assert (
+        original_shape[1] % sp_size == 0 or original_shape[1] == 1
+    ), f"Original_shape[1]={original_shape[1]} is not divisible by tpsp_axis_size()={sp_size}"
     reshaped = tensor.reshape(
-        dp_or_fsdp_axis_size(),
-        int(original_shape[0] / dp_or_fsdp_axis_size()),
-        tpsp_axis_size(),
-        int(original_shape[1] / tpsp_axis_size()),
+        dp_size,
+        int(original_shape[0] / dp_size),
+        sp_size,
+        int(original_shape[1] / sp_size),
         *original_shape[2:],
     )
     reordered = reshaped.transpose(2, 0, 1, 3, *range(4, reshaped.ndim))
     return reordered.reshape(original_shape)
 
 
-def _reorder_dp_leading(tensor, original_shape):
+def _reorder_dp_leading(tensor, original_shape, mesh_resource=None):
     """Reorder tensor so the dp axis is leading: reshape (tpsp, dp, n, m, ...), transpose (1, 2, 0, 3, ...)."""
-    assert original_shape[0] % dp_or_fsdp_axis_size() == 0 or original_shape[0] == 1, (
-        f"Original_shape[0]={original_shape[0]} is not divisible by"
-        f" dp_or_fsdp_axis_size()={dp_or_fsdp_axis_size()}"
-    )
-    assert original_shape[1] % tpsp_axis_size() == 0 or original_shape[1] == 1, (
-        f"Original_shape[1]={original_shape[1]} is not divisible by"
-        f" tpsp_axis_size()={tpsp_axis_size()}"
-    )
+    dp_size = dp_or_fsdp_axis_size(mesh_resource)
+    sp_size = tpsp_axis_size(mesh_resource)
+    assert (
+        original_shape[0] % dp_size == 0 or original_shape[0] == 1
+    ), f"Original_shape[0]={original_shape[0]} is not divisible by dp_or_fsdp_axis_size()={dp_size}"
+    assert (
+        original_shape[1] % sp_size == 0 or original_shape[1] == 1
+    ), f"Original_shape[1]={original_shape[1]} is not divisible by tpsp_axis_size()={sp_size}"
     reshaped = tensor.reshape(
-        tpsp_axis_size(),
-        dp_or_fsdp_axis_size(),
-        int(original_shape[0] / dp_or_fsdp_axis_size()),
-        int(original_shape[1] / tpsp_axis_size()),
+        sp_size,
+        dp_size,
+        int(original_shape[0] / dp_size),
+        int(original_shape[1] / sp_size),
         *original_shape[2:],
     )
     reordered = reshaped.transpose(1, 2, 0, 3, *range(4, reshaped.ndim))
@@ -491,7 +500,7 @@ class GemmPrimitive(BasePrimitive):
 
     name = "te_gemm_v2_ffi"
     multiple_results = True
-    impl_static_args = (7, 8, 9, 10, 11, 12, 13, 14)
+    impl_static_args = (7, 8, 9, 10, 11, 12, 13, 14, 15)
     inner_primitive = None
     outer_primitive = None
 
@@ -512,8 +521,9 @@ class GemmPrimitive(BasePrimitive):
         sequence_dim,
         is_outer,
         collective_op,
+        mesh_resource=None,
     ):
-        del use_split_accumulator, transpose_batch_sequence
+        del use_split_accumulator, transpose_batch_sequence, mesh_resource
 
         def _dims_are_consecutive(dims):
             if len(dims) <= 1:
@@ -672,8 +682,9 @@ class GemmPrimitive(BasePrimitive):
         sequence_dim,
         is_outer,
         collective_op,
+        mesh_resource=None,
     ):
-        del out_dtype, transpose_batch_sequence, sequence_dim, is_outer
+        del out_dtype, transpose_batch_sequence, sequence_dim, is_outer, mesh_resource
 
         lhs_aval, _, rhs_aval, *_ = ctx.avals_in
         lhs_cdims, rhs_cdims = map(sanitize_dims, (lhs_aval.ndim, rhs_aval.ndim), contracting_dims)
@@ -711,6 +722,7 @@ class GemmPrimitive(BasePrimitive):
         sequence_dim,
         is_outer,
         collective_op,
+        mesh_resource=None,
     ):
         if scaling_mode.is_1d_block_scaling():
             lhs_cdims, rhs_cdims = map(sanitize_dims, (lhs.ndim, rhs.ndim), contracting_dims)
@@ -740,10 +752,10 @@ class GemmPrimitive(BasePrimitive):
                     f" rhs_flatten_axis={rhs_flatten_axis}"
                 )
                 # The scale needs to be in good shape for reordering
-                assert lhs_scale_inv.shape[sequence_dim] % tpsp_axis_size() == 0, (
+                assert lhs_scale_inv.shape[sequence_dim] % tpsp_axis_size(mesh_resource) == 0, (
                     "MXFP8 + Collective AG/RS requires RHS scale inv sequence dimension to be"
                     f" multiples of tpsp_axis_size. Got lhs_scale_inv.shape={lhs_scale_inv.shape},"
-                    f" tpsp_axis_size={tpsp_axis_size()}, sequence_dim={sequence_dim}"
+                    f" tpsp_axis_size={tpsp_axis_size(mesh_resource)}, sequence_dim={sequence_dim}"
                 )
             else:
                 lhs_scale_inv = apply_padding_to_scale_inv(
@@ -768,7 +780,7 @@ class GemmPrimitive(BasePrimitive):
         # Alter lhs blocks so that CGEMM RS outputs correctly
         if need_reorder and collective_op.is_reduce_scatter and lhs.shape[0] != 1:
             assert sequence_dim == 1, f"Invalid sequence_dim. Got sequence_dim={sequence_dim}"
-            lhs = _reorder_tpsp_leading(lhs, lhs.shape)
+            lhs = _reorder_tpsp_leading(lhs, lhs.shape, mesh_resource)
 
         if (
             need_reorder
@@ -777,9 +789,9 @@ class GemmPrimitive(BasePrimitive):
             and scaling_mode.is_1d_block_scaling()
         ):
             assert sequence_dim == 1, f"Invalid sequence_dim. Got sequence_dim={sequence_dim}"
-            lhs_scale_inv = _reorder_tpsp_leading(lhs_scale_inv, lhs_scale_inv.shape)
+            lhs_scale_inv = _reorder_tpsp_leading(lhs_scale_inv, lhs_scale_inv.shape, mesh_resource)
 
-        (output, _) = GemmPrimitive.inner_primitive.bind(
+        output, _ = GemmPrimitive.inner_primitive.bind(
             lhs,
             lhs_scale_inv,
             rhs,
@@ -795,11 +807,12 @@ class GemmPrimitive(BasePrimitive):
             sequence_dim=sequence_dim,
             is_outer=is_outer,
             collective_op=collective_op,
+            mesh_resource=mesh_resource,
         )
         # Alter output blocks for CGEMM AG
         if need_reorder and collective_op.is_all_gather and output.shape[0] != 1:
             assert sequence_dim == 1, f"Invalid sequence_dim. Got sequence_dim={sequence_dim}"
-            output = _reorder_dp_leading(output, output.shape)
+            output = _reorder_dp_leading(output, output.shape, mesh_resource)
 
         return (output,)
 
@@ -820,6 +833,7 @@ class GemmPrimitive(BasePrimitive):
         sequence_dim,
         is_outer,
         collective_op,
+        mesh_resource=None,
     ):
         return GemmPrimitive.impl(
             lhs,
@@ -837,6 +851,7 @@ class GemmPrimitive(BasePrimitive):
             sequence_dim,
             is_outer,
             collective_op,
+            mesh_resource,
         )
 
     @staticmethod
@@ -851,6 +866,7 @@ class GemmPrimitive(BasePrimitive):
         sequence_dim,
         is_outer,
         collective_op,
+        mesh_resource=None,
     ):
         del transpose_batch_sequence, sequence_dim, is_outer
         if GemmPrimitive.outer_primitive is None:
@@ -872,6 +888,7 @@ class GemmPrimitive(BasePrimitive):
                 scaling_mode=scaling_mode,
                 use_split_accumulator=use_split_accumulator,
                 collective_op=collective_op,
+                mesh_resource=mesh_resource,
                 transpose_batch_sequence=transpose_batch_sequence,
                 sequence_dim=sequence_dim,
                 is_outer=is_outer,
@@ -886,17 +903,18 @@ class GemmPrimitive(BasePrimitive):
         transpose_batch_sequence,
         collective_op,
         scaling_mode,
+        mesh_resource=None,
     ):
         lhs_specs, _, rhs_specs, *_ = map(get_padded_spec, arg_infos)
 
-        gsr = global_mesh_resource()
+        gsr = global_mesh_resource() if mesh_resource is None else mesh_resource
 
         # Ensure that tensor sequence parallelism is not used via setting tp_resource
         if gsr.tp_resource is not None:
             if gsr.tp_resource in lhs_specs:
                 warnings.warn(
-                    "Tensor sequence parallelism is detected as tp_resource='{gsr.tp_resource}'"
-                    " appears in lhs_specs: {lhs_specs}. Please setting MeshResource.tpsp_resource"
+                    f"Tensor sequence parallelism is detected as tp_resource='{gsr.tp_resource}'"
+                    f" appears in lhs_specs: {lhs_specs}. Please setting MeshResource.tpsp_resource"
                     " for tensor sequence parallelism to avoid potential issues."
                 )
 
@@ -913,13 +931,31 @@ class GemmPrimitive(BasePrimitive):
             (lhs_non_cdims, lhs_cdims, rhs_non_cdims, rhs_cdims),
         )
 
+        # A contracting-dim spec element can be a single mesh axis or a nested tuple of axes
+        # (e.g. ("fsdp", "tp", "expert")). Convert to a list so we can reason per mesh axis.
+        def _convert_axis_spec_to_list(spec):
+            if spec is None:
+                return []
+            return list(spec) if isinstance(spec, tuple) else [spec]
+
+        def _retain_axes(spec, keep):
+            axes = tuple(a for a in _convert_axis_spec_to_list(spec) if a in keep)
+            if len(axes) == 0:
+                return None
+            return axes[0] if len(axes) == 1 else axes
+
+        # The GEMM reduces over the mesh axes that shard the contracting dims of both operands.
+        # Axes sharding the contracting dim of only one operand must be gathered before the GEMM.
+        lhs_c_axes = [a for s in lhs_cspecs for a in _convert_axis_spec_to_list(s)]
+        rhs_c_axes = [a for s in rhs_cspecs for a in _convert_axis_spec_to_list(s)]
+        reduce_axes = tuple(a for a in lhs_c_axes if a in rhs_c_axes)
+        if len(set(reduce_axes)) != len(reduce_axes):
+            raise RuntimeError("Multiple reduce dimension is detected!")
         reduce_spec = None
-        for l in lhs_cspecs:
-            for r in rhs_cspecs:
-                if l is not None and l == r:
-                    if reduce_spec is not None:
-                        raise RuntimeError("Multiple reduce dimension is detected!")
-                    reduce_spec = l
+        if len(reduce_axes) == 1:
+            reduce_spec = reduce_axes[0]
+        elif len(reduce_axes) > 1:
+            reduce_spec = reduce_axes
 
         sequence_dim = None
 
@@ -950,22 +986,29 @@ class GemmPrimitive(BasePrimitive):
                 )
             sequence_dim = int(not transpose_batch_sequence)
 
+        # Explicit resources and tuple FSDP resources match non-contracting specs per mesh axis.
+        per_axis = mesh_resource is not None or isinstance(gsr.fsdp_resource, tuple)
+
         if reduce_spec is not None:
-            # Other non-reduce cdims (if exists) need to be unsharded
-            lhs_cspecs = tuple(s if s == reduce_spec else None for s in lhs_cspecs)
+            # Non-reduce contracting axes (if any) need to be gathered, i.e. set to unsharded.
+            lhs_cspecs = tuple(_retain_axes(s, reduce_axes) for s in lhs_cspecs)
             # Only do AG Sequence dim if not Overlap
             if collective_op.is_all_gather:
-                rhs_cspecs = tuple(
-                    s if s in (reduce_spec, gsr.tpsp_resource) else None for s in rhs_cspecs
-                )
+                keep = set(reduce_axes) | {gsr.tpsp_resource}
+                rhs_cspecs = tuple(_retain_axes(s, keep) for s in rhs_cspecs)
             else:
-                rhs_cspecs = tuple(s if s == reduce_spec else None for s in rhs_cspecs)
+                rhs_cspecs = tuple(_retain_axes(s, reduce_axes) for s in rhs_cspecs)
 
             # Non-contracting dims of RHS always needs to be gathered, i.e. for TP + activation_hidden
             # No batch-dim check needed as `rhs_non_cspecs` never contains batch-dim.
             # In `rhs_specs`, the batch dim appears only in Wgrad GEMM under `rhs_cspecs`.
+            # Flatten cspecs since a single element can be a tuple of mesh axes (e.g. ("data", "fsdp")).
+            flattened_lhs_non_cspecs = []
+            for spec in lhs_non_cspecs:
+                flattened_lhs_non_cspecs.extend(spec if isinstance(spec, tuple) else [spec])
             rhs_non_cspecs = tuple(
-                None if spec in lhs_non_cspecs else spec for spec in rhs_non_cspecs
+                None if spec in flattened_lhs_non_cspecs or spec in lhs_non_cspecs else spec
+                for spec in rhs_non_cspecs
             )
 
         else:
@@ -974,27 +1017,61 @@ class GemmPrimitive(BasePrimitive):
             rhs_cspecs = (None,) * len(rhs_cspecs)
 
             # Non-contracting dims of RHS always needs to be gathered along the FSDP axis
-            rhs_non_cspecs = tuple(
-                (
-                    None
-                    if spec is not None
-                    and (
-                        spec == gsr.fsdp_resource
-                        or (isinstance(spec, tuple) and gsr.fsdp_resource in spec)
+            # Explicit resources and tuple FSDP resources gather each FSDP axis individually.
+            if not per_axis:
+                rhs_non_cspecs = tuple(
+                    (
+                        None
+                        if spec is not None
+                        and (
+                            spec == gsr.fsdp_resource
+                            or (isinstance(spec, tuple) and gsr.fsdp_resource in spec)
+                        )
+                        else spec
                     )
-                    else spec
+                    for spec in rhs_non_cspecs
                 )
-                for spec in rhs_non_cspecs
-            )
+            else:
+                fsdp_axes = _convert_axis_spec_to_list(gsr.fsdp_resource)
+                rhs_non_cspecs = tuple(
+                    _retain_axes(
+                        spec,
+                        [
+                            axis
+                            for axis in _convert_axis_spec_to_list(spec)
+                            if axis not in fsdp_axes
+                        ],
+                    )
+                    for spec in rhs_non_cspecs
+                )
 
         # Only do AG Sequence dim if not Overlap
         if not collective_op.is_all_gather:
             # Non-contracting dims of LHS to be gathered along the SP axis.
             # Minor note: This causes MaxText TP (= Megatron TP + activation_hidden sharding) gathering x for
             # dW1 = x^T * dY1 which is unexpected. This is a known issue and no solution has found yet.
-            lhs_non_cspecs = tuple(
-                None if spec in rhs_non_cspecs else spec for spec in lhs_non_cspecs
-            )
+            # Flatten cspecs since a single element can be a tuple of mesh axes (e.g. ("data", "fsdp")).
+            flattened_rhs_non_cspecs = []
+            for spec in rhs_non_cspecs:
+                flattened_rhs_non_cspecs.extend(spec if isinstance(spec, tuple) else [spec])
+            if not per_axis:
+                lhs_non_cspecs = tuple(
+                    None if spec in flattened_rhs_non_cspecs or spec in rhs_non_cspecs else spec
+                    for spec in lhs_non_cspecs
+                )
+            else:
+                # Gather only the mesh axes that RHS keeps, so no axis shards two output dims.
+                lhs_non_cspecs = tuple(
+                    _retain_axes(
+                        spec,
+                        [
+                            axis
+                            for axis in _convert_axis_spec_to_list(spec)
+                            if axis not in flattened_rhs_non_cspecs
+                        ],
+                    )
+                    for spec in lhs_non_cspecs
+                )
 
         out_specs = lhs_non_cspecs + rhs_non_cspecs
 
@@ -1063,6 +1140,7 @@ class GemmPrimitive(BasePrimitive):
         sequence_dim,
         is_outer,
         collective_op,
+        mesh_resource,
         mesh,
         arg_infos,
         result_infos,
@@ -1075,12 +1153,13 @@ class GemmPrimitive(BasePrimitive):
             sequence_dim,
         )
 
-        (_, out_specs, *_) = GemmPrimitive._parse_operand_output_specs(
+        _, out_specs, *_ = GemmPrimitive._parse_operand_output_specs(
             arg_infos,
             contracting_dims,
             transpose_batch_sequence,
             collective_op,
             scaling_mode,
+            mesh_resource,
         )
         out_sharding = NamedSharding(mesh, PartitionSpec(*out_specs))
 
@@ -1096,6 +1175,7 @@ class GemmPrimitive(BasePrimitive):
         sequence_dim,
         is_outer,
         collective_op,
+        mesh_resource,
         mesh,
         arg_infos,
         result_infos,
@@ -1113,6 +1193,7 @@ class GemmPrimitive(BasePrimitive):
             transpose_batch_sequence,
             collective_op,
             scaling_mode,
+            mesh_resource,
         )
 
         # Block scale inverses match their operands, but tensor scale inverses are unsharded.
@@ -1159,6 +1240,7 @@ class GemmPrimitive(BasePrimitive):
                 sequence_dim=inferred_sequence_dim,
                 is_outer=False,
                 collective_op=collective_op,
+                mesh_resource=mesh_resource,
             )
 
             if reduce_spec is not None:
@@ -1187,12 +1269,13 @@ class GemmPrimitive(BasePrimitive):
         sequence_dim,
         is_outer,
         collective_op,
+        mesh_resource,
         mesh,
         operand_types,
         result_types,
     ):
         del out_dtype, use_split_accumulator
-        del mesh, result_types, transpose_batch_sequence, sequence_dim, is_outer
+        del mesh, result_types, transpose_batch_sequence, sequence_dim, is_outer, mesh_resource
 
         if not collective_op.is_none:
             warnings.warn(
@@ -1225,7 +1308,7 @@ class GemmPrimitive(BasePrimitive):
 
         lhs, _, rhs, *_ = operand_types
         operand_ndims = (len(lhs.shape), len(rhs.shape))
-        (lhs_cdims, rhs_cdims) = map(sanitize_dims, operand_ndims, contracting_dims)
+        lhs_cdims, rhs_cdims = map(sanitize_dims, operand_ndims, contracting_dims)
         lhs_specs, rhs_specs = map(
             _generate_operand_rules,
             ("lhs", "rhs"),
@@ -1275,6 +1358,7 @@ def _te_gemm(
     use_split_accumulator: bool = False,
     transpose_batch_sequence: bool = False,
     collective_op: CollectiveOp = CollectiveOp.NONE,
+    mesh_resource=None,
 ) -> Tuple[jax.Array, ...]:
 
     # Prepare non-quantized GEMM operands
@@ -1367,6 +1451,7 @@ def _te_gemm(
         sequence_dim=-1,  #  Dummy value and will be set in the primitive
         is_outer=True,
         collective_op=collective_op,
+        mesh_resource=_mesh_resource_snapshot(mesh_resource),
     )
     return output
 
@@ -1519,8 +1604,8 @@ class GroupedGemmPrimitive(BasePrimitive):
             additional_args: Either
                 * group_offsets: 1D array containing offsets for each group (not yet implemented)
                 OR
-                * alpha: 1D array of shape (G,) containing alpha values for each group
-                * beta: 1D array of shape (G,) containing beta values for each group
+                * alpha: 1D array of shape (G,) or (1,) containing alpha values
+                * beta: 1D array of shape (G,) or (1,) containing beta values
             lhs_is_trans: Boolean indicating if the left-hand side matrix is transposed
             rhs_is_trans: Boolean indicating if the right-hand side matrix is transposed
             scaling_mode: Scaling mode for the GEMM operations
@@ -1606,12 +1691,17 @@ class GroupedGemmPrimitive(BasePrimitive):
                     f" GEMM primitive, but got {len(additional_args)} arguments."
                 )
             alpha_aval, beta_aval = additional_args
-            if alpha_aval.shape != (num_groups,):
-                raise ValueError(f"Expected alpha shape {(num_groups,)}, got {alpha_aval.shape}")
+            valid_alpha_beta_shapes = ((num_groups,), (1,))
+            if alpha_aval.shape not in valid_alpha_beta_shapes:
+                raise ValueError(
+                    f"Expected alpha shape {(num_groups,)} or (1,), got {alpha_aval.shape}"
+                )
             if alpha_aval.dtype != jnp.float32:
                 raise ValueError(f"Expected alpha dtype float32, got {alpha_aval.dtype}")
-            if beta_aval.shape != (num_groups,):
-                raise ValueError(f"Expected beta shape {(num_groups,)}, got {beta_aval.shape}")
+            if beta_aval.shape not in valid_alpha_beta_shapes:
+                raise ValueError(
+                    f"Expected beta shape {(num_groups,)} or (1,), got {beta_aval.shape}"
+                )
             if beta_aval.dtype != jnp.float32:
                 raise ValueError(f"Expected beta dtype float32, got {beta_aval.dtype}")
 
@@ -1652,7 +1742,7 @@ class GroupedGemmPrimitive(BasePrimitive):
 
     @staticmethod
     def outer_abstract(*args, **kwargs):
-        (out, *_) = GroupedGemmPrimitive.abstract(*args, **kwargs)
+        out, *_ = GroupedGemmPrimitive.abstract(*args, **kwargs)
         return (out,)
 
     @staticmethod
@@ -1743,7 +1833,7 @@ class GroupedGemmPrimitive(BasePrimitive):
             additional_args = (additional_arg_0, additional_arg_1)
         else:
             additional_args = (additional_arg_0,)
-        (out, *_) = GroupedGemmPrimitive.inner_primitive.bind(
+        out, *_ = GroupedGemmPrimitive.inner_primitive.bind(
             lhs_data,
             lhs_scale_inv,
             rhs_data,
@@ -1970,6 +2060,7 @@ def gemm(
     rhs_quantizer: Quantizer = None,
     transpose_batch_sequence: bool = False,
     collective_op: CollectiveOp = CollectiveOp.NONE,
+    mesh_resource=None,
     **kwargs,
 ) -> Tuple[jnp.ndarray, ...]:
     r"""General matrix multiplication with optional quantization.
@@ -2014,6 +2105,10 @@ def gemm(
             ``collective_op`` is ``CollectiveOp.NONE`` or when using the Userbuffers
             backend instead of cuBLASMp.
 
+    mesh_resource: MeshResource, default = None
+        Override the mesh roles for this GEMM's partitioning. None uses the
+        global mesh resource context. Explicit resources are snapshotted before tracing.
+
     Returns
     -------
     jax.Array:
@@ -2056,6 +2151,7 @@ def gemm(
         use_split_accumulator=use_split_accumulator,
         transpose_batch_sequence=transpose_batch_sequence,
         collective_op=collective_op,
+        mesh_resource=mesh_resource,
     )
 
     return output
@@ -2091,6 +2187,12 @@ def _should_enforce_v2_grouped_gemm() -> bool:
         ) from e
 
 
+@cache
+def _v2_grouped_gemm_supports_per_group_alpha_beta() -> bool:
+    """Whether nvte_grouped_gemm accepts per-group alpha/beta on all visible devices."""
+    return get_min_device_compute_capability() >= 100
+
+
 def _is_v2_grouped_gemm_supported(
     scaling_mode: ScalingMode,
     dtype: jnp.dtype,
@@ -2111,14 +2213,23 @@ def _is_v2_grouped_gemm_supported(
             ),
         )
 
-    # nvte_grouped_gemm (the v2 kernel) requires SM100+ (Blackwell or newer).
-    # Fall back to the v1 path on SM90 (Hopper) and older architectures.
-    if get_min_device_compute_capability() < 100:
+    # nvte_grouped_gemm (the v2 kernel) supports BF16 on SM90+ (Hopper or newer), with
+    # cuBLAS 13.4+ on Hopper. MXFP8 remains gated to SM100+.
+    if get_min_device_compute_capability() < 90:
         return (
             False,
             (
-                "The TE V2 grouped GEMM requires SM100+ (Blackwell or newer) but current min device"
+                "The TE V2 grouped GEMM requires SM90+ (Hopper or newer) but current min device"
                 f" compute capability is {get_min_device_compute_capability()}."
+            ),
+        )
+
+    if get_min_device_compute_capability() < 100 and get_cublasLt_version() < 130400:
+        return (
+            False,
+            (
+                "The TE V2 grouped GEMM on Hopper (SM90) requires cuBLAS 13.4+ but the run-time"
+                f" cuBLAS version is {get_cublasLt_version()}."
             ),
         )
 
@@ -2129,6 +2240,16 @@ def _is_v2_grouped_gemm_supported(
         return True, ""
 
     if scaling_mode == ScalingMode.MXFP8_1D_SCALING:
+        if get_min_device_compute_capability() < 100:
+            return (
+                False,
+                (
+                    "The TE V2 grouped GEMM for MXFP8 requires SM100+ (Blackwell or newer) but"
+                    " current min device compute capability is"
+                    f" {get_min_device_compute_capability()}."
+                ),
+            )
+
         # V2 MXFP8 requires that the total first dimension of both operands (up to
         # axis_boundary) is divisible by 128, matching the quantize V2 kernel requirement.
         # Individual group sizes must also be 128-aligned (dynamic constraint).
@@ -2188,9 +2309,9 @@ def _is_v2_grouped_gemm_supported(
     return (
         False,
         (
-            "The TE V2 grouped GEMM currently only supports non-quantized BF16 and MXFP8 with 1D"
-            " block scaling, but NVTE_JAX_ENFORCE_V2_GROUPED_GEMM is enabled and the input"
-            f" parameters do not meet these requirements (scaling_mode= {scaling_mode},"
+            "The TE V2 grouped GEMM currently only supports non-quantized BF16 on SM90+, and MXFP8"
+            " with 1D block scaling on SM100+, but NVTE_JAX_ENFORCE_V2_GROUPED_GEMM is enabled and"
+            f" the input parameters do not meet these requirements (scaling_mode= {scaling_mode},"
             f" dtype={dtype}, has_bias={has_bias}, lhs_shape={lhs_shape}, rhs_shape={rhs_shape},"
             f" lhs_axis_boundary={lhs_axis_boundary}, rhs_axis_boundary={rhs_axis_boundary})."
         ),
@@ -2538,8 +2659,9 @@ def grouped_gemm(
             raise ValueError("rhs must be pre-swizzled for MXFP8 1D scaling")
 
     if use_v2_ffi:
-        additional_arg_0 = jnp.ones((num_gemms,), jnp.float32)  # alpha
-        additional_arg_1 = jnp.zeros((num_gemms,), jnp.float32)  # beta
+        alpha_beta_numel = num_gemms if _v2_grouped_gemm_supports_per_group_alpha_beta() else 1
+        additional_arg_0 = jnp.ones((alpha_beta_numel,), jnp.float32)  # alpha
+        additional_arg_1 = jnp.zeros((alpha_beta_numel,), jnp.float32)  # beta
     else:
         additional_arg_0 = jnp.zeros((1,), jnp.int32)  # group_offset
         additional_arg_1 = jnp.zeros((0,), jnp.int32)  # unused placeholder

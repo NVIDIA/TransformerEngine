@@ -11,7 +11,6 @@
 #include <ATen/Dispatch.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAGeneratorImpl.h>
-#include <ATen/cudnn/Handle.h>
 #include <ATen/native/DispatchStub.h>
 #include <c10/macros/Macros.h>
 #include <c10/util/Float8_e4m3fn.h>
@@ -50,6 +49,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 #include <vector>
 
@@ -312,6 +312,8 @@ class Float8BlockQuantizer : public Quantizer {
 
 class MXFP8Quantizer : public Quantizer {
  public:
+  bool with_2d_quantization = false;
+
   explicit MXFP8Quantizer(const py::handle& quantizer);
 
   NVTEScalingMode get_scaling_mode() const override { return NVTE_MXFP8_1D_SCALING; }
@@ -339,6 +341,8 @@ class MXFP8Quantizer : public Quantizer {
 
 class NVFP4Quantizer : public Quantizer {
  public:
+  using ShapeAlignment = std::optional<std::pair<size_t, size_t>>;
+
   // amax reduction for low precision FP4 AG
   bool with_amax_reduction;
   c10::intrusive_ptr<dist_group_type> amax_reduction_group;
@@ -350,10 +354,14 @@ class NVFP4Quantizer : public Quantizer {
   bool stochastic_rounding;
   // 4over6 candidate-selection mode used when quantizing emitted NVFP4 tensors.
   NVTENVFP44Over6Mode nvfp4_4over6_mode;
-  // Global E4M3 scale bound used by emitted NVFP4 tensors.
-  int nvfp4_e4m3_max;
+  // Global E4M3 scale bound used by emitted NVFP4 tensors (0 when inactive).
+  int nvfp4_e4m3_max = 0;
+  // Dtype of scale_inv tensors (kFloat8E4M3 or kFloat8UE5M3).
+  DType scale_dtype;
   // Whether tensors emitted by this quantizer use row-scaled NVFP4 metadata.
   bool row_scaled_nvfp4;
+  // Whether to use only block scaling by fixing the global encode scale to one.
+  bool disable_second_level_scale;
 
   int rht_matrix_random_sign_mask_t;
   at::Tensor rht_matrix;
@@ -406,12 +414,68 @@ class NVFP4Quantizer : public Quantizer {
   static bool is_eligible_for_rht_cast_fusion(const std::vector<size_t>& shape,
                                               bool for_grouped_kernel = false);
 
+  /*! @brief Whether a tensor of the given shape can have GEMM-swizzled scale
+   *  factors written directly by the (non-RHT) 2D NVFP4 quantize kernel.
+   *
+   *  The swizzled scale layout is tiled 128x4; requiring both flattened dims to
+   *  be multiples of 128 guarantees no padded scale tiles are needed for either
+   *  the rowwise or columnwise operand, so the standalone swizzle pass can be
+   *  skipped entirely.
+   */
+  static bool is_eligible_for_2d_swizzle_fusion(const std::vector<size_t>& shape);
+  bool emits_gemm_swizzled_scales(const std::vector<size_t>& shape) const;
+
+  // Flattened row/column alignment for directly emitted GEMM-swizzled scales, or no such path.
+  static ShapeAlignment gemm_swizzled_scales_alignment(bool optimize_for_gemm, bool with_rht,
+                                                       bool with_2d_quantization,
+                                                       bool row_scaled_nvfp4, bool nvfp4_use_4over6,
+                                                       int sm_arch,
+                                                       std::optional<bool> disable_rht_cast_fusion);
+
  private:
+  static ShapeAlignment rht_cast_fusion_alignment(int sm_arch,
+                                                  std::optional<bool> disable_rht_cast_fusion,
+                                                  bool for_grouped_kernel = false);
+  static ShapeAlignment get_2d_swizzle_fusion_alignment(int sm_arch);
+  static bool meets_alignment(const std::vector<size_t>& shape, const ShapeAlignment& alignment);
+
   void quantize_with_rht_unfused_helper(const TensorWrapper& input, TensorWrapper& out,
                                         TensorWrapper& rht_output_t_cpp,
                                         QuantizationConfigWrapper& quant_config,
                                         QuantizationConfigWrapper& quant_config_columnwise,
                                         cudaStream_t stream);
+};
+
+/*! @brief Quantizer for FP4 E2M1 data with MX (E8M0, block-32) scaling.
+ *
+ *  Supports compact and GEMM-swizzled MXFP4 scale layouts. Both directions store
+ *  packed [..., K/2] data in the logical (untransposed) orientation.
+ */
+class MXFP4Quantizer : public Quantizer {
+ public:
+  explicit MXFP4Quantizer(const py::handle& quantizer);
+
+  NVTEScalingMode get_scaling_mode() const override { return NVTE_MXFP4_1D_SCALING; }
+
+  void set_quantization_params(TensorWrapper* tensor) const override {}
+
+  std::pair<TensorWrapper, py::object> create_tensor(
+      const std::vector<size_t>& shape, DType dtype,
+      std::optional<at::Device> device = std::nullopt, bool pin_memory = false) const override;
+
+  std::pair<GroupedTensorWrapper, py::object> create_grouped_tensor(
+      size_t num_tensors, const std::vector<size_t>& logical_shape, DType dtype,
+      py::object quantizer, const std::optional<at::Tensor>& first_dims,
+      const std::optional<at::Tensor>& last_dims,
+      const std::optional<at::Tensor>& precomputed_tensor_offsets, size_t logical_first_dim,
+      size_t logical_last_dim) const override;
+
+  std::pair<TensorWrapper, py::object> convert_and_update_tensor(py::object tensor) const override;
+
+  void quantize(const TensorWrapper& input, TensorWrapper& out,
+                const std::optional<TensorWrapper>& noop_flag = std::nullopt) override;
+
+  std::vector<size_t> get_scale_shape(const std::vector<size_t>& shape, bool columnwise) const;
 };
 
 std::unique_ptr<Quantizer> convert_quantizer(py::handle quantizer);
@@ -445,6 +509,7 @@ inline size_t typeToNumBits(transformer_engine::DType t) {
     case transformer_engine::DType::kFloat8E4M3:
     case transformer_engine::DType::kFloat8E5M2:
     case transformer_engine::DType::kFloat8E8M0:
+    case transformer_engine::DType::kFloat8UE5M3:
       return 8;
     case transformer_engine::DType::kFloat4E2M1:
       return 4;
@@ -475,6 +540,8 @@ inline at::ScalarType GetATenDType(transformer_engine::DType t) {
       return at::kFloat8_e5m2;
     case transformer_engine::DType::kFloat8E8M0:
       return at::kByte;  // e8m0 dtype requires PyTorch 2.7.0+
+    case transformer_engine::DType::kFloat8UE5M3:
+      return at::kByte;
     default:
       NVTE_ERROR("Invalid type (", static_cast<int>(t), ").");
   }

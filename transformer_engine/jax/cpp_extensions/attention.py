@@ -2,6 +2,8 @@
 #
 # See LICENSE for license information.
 """JAX/TE custom ops for attention"""
+
+import logging
 import operator
 import os
 import warnings
@@ -11,13 +13,14 @@ from typing import Optional, Tuple
 
 import jax
 import jax.numpy as jnp
-from jax import dtypes, lax, ffi
+from jax import dtypes, lax
+from jax.interpreters import mlir
 from jax.sharding import PartitionSpec, NamedSharding
 from jax.experimental.custom_partitioning import SdyShardingRule
 
-import transformer_engine_jax
-from transformer_engine_jax import NVTE_Fused_Attn_Backend
+from transformer_engine.common.cudnn.graph import uses_ragged_attention_graph
 from transformer_engine.jax.attention import (
+    FusedAttnBackend,
     AttnBiasType,
     AttnMaskType,
     AttnSoftmaxType,
@@ -29,13 +32,10 @@ from transformer_engine.jax.attention import (
 from ..sharding import with_sharding_constraint_by_logical_axes, HEAD_AXES, is_mesh_available
 
 from .base import BasePrimitive, register_primitive
+from . import cudnn_attention
 from .misc import (
     check_valid_batch_dims,
-    jax_dtype_to_te_dtype,
-    te_dtype_to_jax_dtype,
     get_padded_spec,
-    get_cudnn_version,
-    get_all_device_compute_capability,
 )
 from ..sharding import (
     global_mesh_resource,
@@ -49,12 +49,42 @@ from ..sharding import (
     with_sharding_constraint,
 )
 
-
 __all__ = [
     "FusedAttnHelper",
     "fused_attn_fwd",
     "fused_attn_bwd",
 ]
+
+
+# NVTE_DEBUG = 0/1 # disables/enables debug mode, default = 0
+_NVTE_DEBUG = int(os.getenv("NVTE_DEBUG", "0"))
+# NVTE_DEBUG_LEVEL = 0/1/2 # enables increasingly verbose debug messages, default = 0
+_NVTE_DEBUG_LEVEL = int(os.getenv("NVTE_DEBUG_LEVEL", "0"))
+
+
+class AttentionLogging:
+    """Logging for the JAX attention module"""
+
+    _log_level = _NVTE_DEBUG * _NVTE_DEBUG_LEVEL
+    _formatter = logging.Formatter("[%(levelname)-8s | %(name)-19s]: %(message)s")
+    _stream_handler = logging.StreamHandler()
+    logger = logging.getLogger(__name__)
+    _is_logging_setup = False
+
+    @staticmethod
+    def setup_logging():
+        """Set up log levels, logger and handlers (idempotent)."""
+        if AttentionLogging._is_logging_setup:
+            return
+        _log_levels = {0: logging.WARNING, 1: logging.INFO, 2: logging.DEBUG}
+        AttentionLogging._log_level = _log_levels[
+            AttentionLogging._log_level if AttentionLogging._log_level in [0, 1, 2] else 2
+        ]
+        AttentionLogging._stream_handler.setFormatter(AttentionLogging._formatter)
+        AttentionLogging.logger.setLevel(AttentionLogging._log_level)
+        if not AttentionLogging.logger.hasHandlers():
+            AttentionLogging.logger.addHandler(AttentionLogging._stream_handler)
+        AttentionLogging._is_logging_setup = True
 
 
 @partial(
@@ -75,6 +105,9 @@ __all__ = [
         "cp_axis",
         "cp_striped_window_size",
         "stripe_size",
+        "return_max_logit",
+        "allow_fast_causal_path",
+        "fp8",
     ],
 )
 @dataclass(frozen=True)
@@ -99,15 +132,26 @@ class _FusedAttnConfig:
     stripe_size: (
         int | None
     )  # Only for CP + Striped. For Ring P2P, stripe_size=1 only.For AG, stripe_size>=1.
+    return_max_logit: bool = False
+    allow_fast_causal_path: bool = True
+    fp8: bool | str = False
+
+    @property
+    def effective_window_size(self) -> Tuple[int, int]:
+        """Derive the effective window size that the kernel runs in CP + Ring + THD + SWA case."""
+        if self.cp_striped_window_size is not None:
+            return self.cp_striped_window_size
+        return self.window_size
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class FusedAttnHelper:
     """
     Helper for the fused attention backend
     """
 
     is_training: bool
+    batch_size: int
     q_dtype: jnp.dtype
     kv_dtype: jnp.dtype
     qkv_layout: QKVLayout
@@ -122,32 +166,111 @@ class FusedAttnHelper:
     head_dim_qk: int
     head_dim_v: int
     window_size: Tuple[int, int]
+    return_max_logit: bool = False
+    bottom_right_diagonal: bool = True
+    attn_scale: float = 1.0
+    bias_batch: Optional[int] = None
+    bias_heads: Optional[int] = None
+    bias_seqlen_q: Optional[int] = None
+    bias_seqlen_kv: Optional[int] = None
+    max_segments_per_seq: int = 1
+    fp8: bool | str = False
 
     def is_fused_attn_kernel_available(self):
         """Check if there is available fused attention kernel"""
-        return self.get_fused_attn_backend() != NVTE_Fused_Attn_Backend.NVTE_No_Backend
+        backend, _ = self.get_fused_attn_backend()
+        return backend != FusedAttnBackend.No_Backend
 
     def get_fused_attn_backend(self):
-        """Get the fused attention kernel backend"""
-        return transformer_engine_jax.get_fused_attn_backend(
-            self.is_training,
-            jax_dtype_to_te_dtype(self.q_dtype),
-            jax_dtype_to_te_dtype(self.kv_dtype),
-            self.qkv_layout.value,
-            self.attn_bias_type.value,
-            self.attn_mask_type.value,
-            self.softmax_type.value,
-            self.dropout_probability,
-            self.q_num_heads,
-            self.kv_num_heads,
-            self.q_max_seqlen,
-            self.kv_max_seqlen,
-            self.head_dim_qk,
-            self.head_dim_v,
-            self.window_size[0],
-            self.window_size[1],
-            not self.is_non_deterministic_allowed(),
-        )
+        """Get the fused attention kernel backend.
+
+        Returns a ``(backend, message)`` tuple. ``message`` is empty on success, otherwise a
+        diagnostic string explaining why the configuration was rejected.
+
+        When ``NVTE_DEBUG=1``, ``NVTE_DEBUG_LEVEL=1`` logs the outcome (the selected backend, or
+        that no fused backend is available), and ``NVTE_DEBUG_LEVEL=2`` additionally logs the
+        resolved config and the reason fused attention was rejected.
+        """
+        if self.fp8 not in (False, "mxfp8"):
+            raise ValueError(
+                'fp8 must be False or "mxfp8". JAX attention does not support current or delayed'
+                " tensor scaling."
+            )
+        if self.q_dtype != self.kv_dtype:
+            raise ValueError("Q and KV must have the same data type.")
+        backend = FusedAttnBackend.No_Backend
+        message = ""
+        if self.attn_bias_type == AttnBiasType.PRE_SCALE_BIAS:
+            message = "Fused attention does not support pre-scale bias."
+        elif self.q_dtype not in (jnp.float16, jnp.bfloat16):
+            message = "Fused attention requires FP16/BF16 inputs."
+        else:
+            config = _FusedAttnConfig(
+                attn_bias_type=self.attn_bias_type,
+                attn_mask_type=self.attn_mask_type,
+                softmax_type=self.softmax_type,
+                qkv_layout=self.qkv_layout,
+                scaling_factor=self.attn_scale,
+                dropout_probability=self.dropout_probability,
+                is_training=self.is_training,
+                max_segments_per_seq=self.max_segments_per_seq,
+                window_size=self.window_size,
+                bottom_right_diagonal=self.bottom_right_diagonal,
+                return_max_logit=self.return_max_logit,
+                fp8=self.fp8,
+                context_parallel_load_balanced=False,
+                cp_axis="",
+                cp_striped_window_size=None,
+                stripe_size=None,
+            )
+            qshape = (self.batch_size, self.q_max_seqlen, self.q_num_heads, self.head_dim_qk)
+            kshape = (self.batch_size, self.kv_max_seqlen, self.kv_num_heads, self.head_dim_qk)
+            vshape = (self.batch_size, self.kv_max_seqlen, self.kv_num_heads, self.head_dim_v)
+            if self.qkv_layout.is_qkvpacked():
+                qshape = (*qshape[:-2], 3, *qshape[-2:])
+                kshape = vshape = (0,)
+            elif self.qkv_layout.is_kvpacked():
+                kshape = (*kshape[:-2], 2, *kshape[-2:])
+                vshape = (0,)
+            bias_shape = (
+                (
+                    self.bias_batch or 1,
+                    self.bias_heads or self.q_num_heads,
+                    self.bias_seqlen_q or self.q_max_seqlen,
+                    self.bias_seqlen_kv or self.kv_max_seqlen,
+                )
+                if self.attn_bias_type == AttnBiasType.POST_SCALE_BIAS
+                else (0,)
+            )
+            avals = tuple(
+                jax.ShapeDtypeStruct(shape, self.q_dtype)
+                for shape in (qshape, kshape, vshape, bias_shape)
+            )
+            avals += (jax.ShapeDtypeStruct((1, self.q_num_heads, 1, 1), jnp.float32),)
+            try:
+                cudnn_attention.check_attention_support("fwd", avals, config)
+                if self.is_training:
+                    cudnn_attention.check_attention_support("bwd", avals, config)
+                backend = (
+                    FusedAttnBackend.FP8 if self.fp8 else FusedAttnBackend.F16_arbitrary_seqlen
+                )
+            except ValueError as exc:
+                message = str(exc)
+
+        AttentionLogging.setup_logging()
+        logger = AttentionLogging.logger
+        logger.debug("Running fused attention backend selection with config=%s", self)
+        if backend == FusedAttnBackend.No_Backend:
+            logger.info("No fused attention backend available; falling back to unfused attention.")
+            logger.debug(
+                "Reason fused attention was rejected: %s",
+                message or "(no diagnostic message available)",
+            )
+        else:
+            logger.info("Selected fused attention backend: %s", backend.name)
+            if message:
+                logger.debug("Fused attention backend diagnostic message: %s", message)
+        return backend, message
 
     @staticmethod
     def is_non_deterministic_allowed():
@@ -228,7 +351,8 @@ class _FusedAttnRNGStateChecker:
     The fused attention backend requires a 64 bits seed and a 64 bits offset.
     However, JAX doesn't enable 64 bits by default,
     so we have to emulate seed as two 32 bits array.
-    The offset calculation is maintained in the backend.
+    The explicit JAX key supplies the seed; the saved zero offset makes
+    dropout replayable when a forward pass is recomputed.
     """
 
     rng_state_dtype: jnp.dtype = jnp.uint32
@@ -335,42 +459,62 @@ class FusedAttnFwdPrimitive(BasePrimitive):
         out_aval = q_aval.update(shape=output_shape, dtype=q_dtype)
 
         # backend determines the softmax buffer shape/dtype
-        backend = FusedAttnHelper(
-            config.is_training,
-            q_dtype,
-            k_dtype,
-            config.qkv_layout,
-            config.attn_bias_type,
-            config.attn_mask_type,
-            config.softmax_type,
-            config.dropout_probability,
-            attn_heads,
-            num_gqa_groups,
-            q_max_seqlen,
-            kv_max_seqlen,
-            q_head_dim,
-            v_head_dim,
-            config.window_size,
+        input_batch = reduce(operator.mul, batch_shape)
+        bias_batch = bias_heads = bias_seqlen_q = bias_seqlen_kv = None
+        if config.attn_bias_type == AttnBiasType.POST_SCALE_BIAS:
+            *bias_batch_shape, bias_heads, bias_seqlen_q, bias_seqlen_kv = bias_aval.shape
+            bias_batch = reduce(operator.mul, bias_batch_shape)
+        backend, message = FusedAttnHelper(
+            is_training=config.is_training,
+            batch_size=input_batch,
+            q_dtype=q_dtype,
+            kv_dtype=k_dtype,
+            qkv_layout=config.qkv_layout,
+            attn_bias_type=config.attn_bias_type,
+            attn_mask_type=config.attn_mask_type,
+            softmax_type=config.softmax_type,
+            dropout_probability=config.dropout_probability,
+            q_num_heads=attn_heads,
+            kv_num_heads=num_gqa_groups,
+            q_max_seqlen=q_max_seqlen,
+            kv_max_seqlen=kv_max_seqlen,
+            head_dim_qk=q_head_dim,
+            head_dim_v=v_head_dim,
+            window_size=config.effective_window_size,
+            return_max_logit=config.return_max_logit,
+            bottom_right_diagonal=config.bottom_right_diagonal,
+            attn_scale=float(config.scaling_factor),
+            bias_batch=bias_batch,
+            bias_heads=bias_heads,
+            bias_seqlen_q=bias_seqlen_q,
+            bias_seqlen_kv=bias_seqlen_kv,
+            max_segments_per_seq=config.max_segments_per_seq,
+            fp8=config.fp8,
         ).get_fused_attn_backend()
 
-        if backend == NVTE_Fused_Attn_Backend.NVTE_F16_arbitrary_seqlen:
-            # cuDNN 9.6 reduces the required softmax shape
-            if get_cudnn_version() >= (9, 6, 0):
-                if config.qkv_layout.is_thd():
-                    softmax_shape = (*batch_shape, q_max_seqlen, attn_heads, 1)
-                else:
-                    softmax_shape = (*batch_shape, attn_heads, q_max_seqlen, 1)
+        if backend in (
+            FusedAttnBackend.F16_arbitrary_seqlen,
+            FusedAttnBackend.FP8,
+        ):
+            if config.qkv_layout.is_thd():
+                softmax_shape = (*batch_shape, q_max_seqlen, attn_heads, 1)
             else:
-                softmax_shape = (
-                    *batch_shape,
-                    attn_heads,
-                    q_max_seqlen,
-                    config.max_segments_per_seq,
-                )
+                softmax_shape = (*batch_shape, attn_heads, q_max_seqlen, 1)
             softmax_dtype = dtypes.canonicalize_dtype(jnp.float32)
         else:
-            raise ValueError(f"Unsupported {backend=}")
+            raise ValueError(f"Unsupported backend: {message}")
         softmax_aux_aval = q_aval.update(shape=softmax_shape, dtype=softmax_dtype)
+        if config.return_max_logit:
+            # cuDNN Max is row-wise over S_kv. Dense and SM12x THD use
+            # [..., H, S_q, 1]; other THD layouts use [..., S_q, H, 1].
+            # Both raw layouts are reduced to the public per-head [H] result below.
+            if FusedAttnFwdPrimitive._uses_thd_ragged_max_tensor(config):
+                max_tensor_shape = (*batch_shape, q_max_seqlen, attn_heads, 1)
+            else:
+                max_tensor_shape = (*batch_shape, attn_heads, q_max_seqlen, 1)
+        else:
+            max_tensor_shape = (0,)
+        max_tensor_aval = q_aval.update(shape=max_tensor_shape, dtype=softmax_dtype)
 
         # JAX does not enable 64-bit int by default so we get XLA to allocate x8 memory with
         # 32-bit unsigned int to get the buffer size we need in the C++ kernel
@@ -382,46 +526,10 @@ class FusedAttnFwdPrimitive(BasePrimitive):
         rng_state_shape = (seed_aval.shape[0], checker.rng_state_size)
         rng_state_aval = seed_aval.update(shape=rng_state_shape, dtype=checker.rng_state_dtype)
 
-        if config.attn_bias_type == AttnBiasType.NO_BIAS:
-            bias_batch = bias_heads = 0
-        else:
-            *bias_batch_shape, bias_heads, _, _ = bias_aval.shape
-            bias_batch = reduce(operator.mul, bias_batch_shape)
-
-        bottom_right_diagonal = config.attn_mask_type in [
-            AttnMaskType.CAUSAL_BOTTOM_RIGHT_MASK,
-            AttnMaskType.PADDING_CAUSAL_BOTTOM_RIGHT_MASK,
-        ]
-
-        # do a dummy kernel call here to get workspace buffer shapes/dtypes that XLA needs to
-        # prepare for the active fused-attn backend
-        input_batch = reduce(operator.mul, batch_shape)
-        wkspace_info = transformer_engine_jax.get_fused_attn_fwd_workspace_sizes(
-            input_batch,
-            bias_batch,
-            q_max_seqlen,
-            kv_max_seqlen,
-            attn_heads,
-            num_gqa_groups,
-            bias_heads,
-            q_head_dim,
-            v_head_dim,
-            config.scaling_factor,
-            config.dropout_probability,
-            config.attn_bias_type.value,
-            config.attn_mask_type.value,
-            config.softmax_type.value,
-            config.qkv_layout.value,
-            jax_dtype_to_te_dtype(q_aval.dtype),
-            config.is_training,
-            config.max_segments_per_seq,
-            config.window_size[0],
-            config.window_size[1],
-            bottom_right_diagonal,
+        graph = cudnn_attention.get_graph(
+            "fwd", (q_aval, k_aval, v_aval, bias_aval, softmax_offset_aval), config
         )
-        wkspace_aval = q_aval.update(
-            shape=wkspace_info[0], dtype=te_dtype_to_jax_dtype(wkspace_info[1])
-        )
+        wkspace_aval = q_aval.update(shape=(graph.graph.workspace_size,), dtype=jnp.uint8)
 
         assert (
             softmax_offset_aval.dtype == jnp.float32
@@ -437,17 +545,19 @@ class FusedAttnFwdPrimitive(BasePrimitive):
                 f" {softmax_offset_aval.shape}"
             )
 
-        return out_aval, softmax_aux_aval, rng_state_aval, wkspace_aval
+        return out_aval, softmax_aux_aval, max_tensor_aval, rng_state_aval, wkspace_aval
 
     @staticmethod
     def outer_abstract(*args, **kwargs):
         """
         Fused attention fwd outer primitive abstract
         """
-        out_aval, softmax_aux_aval, rng_state_aval, _ = FusedAttnFwdPrimitive.abstract(
+        out_aval, softmax_aux_aval, _, rng_state_aval, _ = FusedAttnFwdPrimitive.abstract(
             *args, **kwargs
         )
-        return out_aval, softmax_aux_aval, rng_state_aval
+        max_logit_shape = (out_aval.shape[-2],) if kwargs["config"].return_max_logit else (0,)
+        max_logit_aval = out_aval.update(shape=max_logit_shape, dtype=out_aval.dtype)
+        return out_aval, softmax_aux_aval, rng_state_aval, max_logit_aval
 
     @staticmethod
     def lowering(
@@ -469,37 +579,12 @@ class FusedAttnFwdPrimitive(BasePrimitive):
         *,
         config: _FusedAttnConfig,
     ):
-        """
-        Fused attention fwd lowering rules
-        """
-        q_aval, k_aval, v_aval, bias_aval, *_ = ctx.avals_in
+        """Lower Python-built cuDNN attention through the JAX-owned graph executor."""
 
-        (
-            batch_shape,
-            q_max_seqlen,
-            kv_max_seqlen,
-            attn_heads,
-            num_gqa_groups,
-            q_head_dim,
-            v_head_dim,
-        ) = FusedAttnHelper.parse_qkv_aval(q_aval, k_aval, v_aval, config.qkv_layout)
+        def execute(*args):
+            return cudnn_attention.execute("fwd", args, config, ctx.avals_out)
 
-        input_batch = reduce(operator.mul, batch_shape)
-
-        if config.attn_bias_type == AttnBiasType.NO_BIAS:
-            bias_batch = bias_heads = 0
-        else:
-            *bias_batch_shape, bias_heads, _, _ = bias_aval.shape
-            bias_batch = reduce(operator.mul, bias_batch_shape)
-
-        if config.cp_striped_window_size is not None:
-            window_size_left = config.cp_striped_window_size[0]
-            window_size_right = config.cp_striped_window_size[1]
-        else:
-            window_size_left = config.window_size[0]
-            window_size_right = config.window_size[1]
-
-        return ffi.ffi_lowering(FusedAttnFwdPrimitive.name)(
+        return mlir.lower_fun(execute, multiple_results=True)(
             ctx,
             q,
             k,
@@ -514,28 +599,7 @@ class FusedAttnFwdPrimitive(BasePrimitive):
             _q_segment_ids,
             _kv_segment_ids,
             _q_segment_pos,
-            _kv_segment_pos,  # ffi_lowering needs number of parameters meets primitive.lowering
-            input_batch=input_batch,
-            bias_batch=bias_batch,
-            q_max_seqlen=q_max_seqlen,
-            kv_max_seqlen=kv_max_seqlen,
-            attn_heads=attn_heads,
-            num_gqa_groups=num_gqa_groups,
-            bias_heads=bias_heads,
-            qk_head_dim=q_head_dim,
-            v_head_dim=v_head_dim,
-            max_segments_per_seq=config.max_segments_per_seq,
-            scaling_factor=float(config.scaling_factor),
-            dropout_probability=float(config.dropout_probability),
-            bias_type=int(config.attn_bias_type.value),
-            mask_type=int(config.attn_mask_type.value),
-            qkv_layout=int(config.qkv_layout.value),
-            is_training=config.is_training,
-            deterministic=not FusedAttnHelper.is_non_deterministic_allowed(),
-            window_size_left=window_size_left,
-            window_size_right=window_size_right,
-            bottom_right_diagonal=config.bottom_right_diagonal,
-            softmax_type=int(config.softmax_type.value),
+            _kv_segment_pos,
         )
 
     @staticmethod
@@ -566,14 +630,20 @@ class FusedAttnFwdPrimitive(BasePrimitive):
             segment_ids=(_q_segment_ids, _kv_segment_ids),
             segment_pos=(_q_segment_pos, _kv_segment_pos),
         )
+        # Rotated THD ring steps can have different inter-segment padding at the
+        # local Q and KV boundaries, which violates the causal fast-path assumption.
         (q_seqlen, kv_seqlen), (q_seq_offsets, k_seq_offsets) = (
-            sequence_descriptor.get_seqlens_and_offsets(
+            sequence_descriptor._get_seqlens_and_offsets(
                 config.attn_mask_type,
                 config.qkv_layout,
                 config.window_size,
                 config.max_segments_per_seq,
+                allow_fast_causal_path=config.allow_fast_causal_path,
             )
         )
+        raw_q_seqlen = q_seqlen
+        raw_q_seq_offsets = q_seq_offsets
+
         if config.qkv_layout.is_thd():
 
             def _fix_len_take(x, condition, fill_value=-1):
@@ -598,18 +668,11 @@ class FusedAttnFwdPrimitive(BasePrimitive):
             assert len(batch) == 1, f"Expected len(batch) == 1, but got {len(batch)=}"
             kv_batch = q_batch = batch[0]
 
-            # Gather valid q_seqlen, which is greater than 0
-            # cuDNN version < 9.3.0:
-            # [[3, 5, 7, -1, -1], [2, 4, 6, -1, -1]] -> [[3, 5, 7, 2, 4], [6, -1, -1, -1, -1]]
-            # cuDNN version >= 9.3.0, which supports act_seqlen = 0
+            # Gather valid q_seqlen, which is greater than 0. cuDNN supports
+            # act_seqlen = 0, so padded slots are filled with 0:
             # [[3, 5, 7, -1, -1], [2, 4, 6, -1, -1]] -> [[3, 5, 7, 2, 4], [6, 0, 0, 0, 0]]
-            if get_cudnn_version() >= (9, 3, 0):
-                fill_value = 0
-            else:
-                fill_value = -1
-
-            q_seqlen = _fix_len_take(q_seqlen, q_seqlen > 0, fill_value=fill_value)
-            kv_seqlen = _fix_len_take(kv_seqlen, kv_seqlen > 0, fill_value=fill_value)
+            q_seqlen = _fix_len_take(q_seqlen, q_seqlen > 0, fill_value=0)
+            kv_seqlen = _fix_len_take(kv_seqlen, kv_seqlen > 0, fill_value=0)
 
             # Flatten the offset calculation
             # max_seqlen = 8, [[0, 3, 5, -1], [0, 2, 4, -1]] -> [[0, 3, 5, -1], [8, 11, 13, -1]]
@@ -630,7 +693,7 @@ class FusedAttnFwdPrimitive(BasePrimitive):
         q_cu_seqlen = generate_cu_seqlen(q_seqlen.flatten())
         kv_cu_seqlen = generate_cu_seqlen(kv_seqlen.flatten())
 
-        output, softmax_aux, rng_state, _ = FusedAttnFwdPrimitive.inner_primitive.bind(
+        output, softmax_aux, max_tensor, rng_state, _ = FusedAttnFwdPrimitive.inner_primitive.bind(
             q,
             k,
             v,
@@ -647,7 +710,89 @@ class FusedAttnFwdPrimitive(BasePrimitive):
             _kv_segment_pos,
             config=config,
         )
-        return output, softmax_aux, rng_state
+        # Reduce cuDNN's raw Max tensor to TE's public per-head [H] max_logit.
+        max_logit = FusedAttnFwdPrimitive._reduce_max_logit(
+            max_tensor, output, raw_q_seqlen, raw_q_seq_offsets, config
+        )
+        return output, softmax_aux, rng_state, max_logit
+
+    @staticmethod
+    def _reduce_max_logit(max_tensor, output, q_seqlen, q_seq_offsets, config):
+        """Reduce cuDNN's row-wise Max tensor to the public per-head max_logit.
+
+        Dense and SM12x THD use ``[..., H, S_q, 1]``; THD with packed statistics
+        uses ``[..., S_q, H, 1]``. A rank-3 THD result is ``[T_q, H, 1]``.
+        All layouts reduce to ``[H]``. Static THD buffers can contain invalid query
+        rows, so those rows are masked before reduction.
+        """
+        if not config.return_max_logit:
+            return jnp.zeros((0,), dtype=output.dtype)
+
+        uses_thd_ragged_max_tensor = FusedAttnFwdPrimitive._uses_thd_ragged_max_tensor(config)
+        if config.qkv_layout.is_thd() and max_tensor.ndim == 4:
+            # Dense BSHD Max rows are expected to be masked by cuDNN before TE reduces them.
+            # THD Max can include static holes/unwritten rows, so mask valid query rows here.
+            q_seqlen = jnp.where(q_seqlen > 0, q_seqlen, 0)
+            q_seq_offsets = jnp.where(q_seq_offsets >= 0, q_seq_offsets, -1)
+            num_segments = min(q_seqlen.shape[-1], q_seq_offsets.shape[-1])
+            q_seqlen = q_seqlen[..., :num_segments]
+            q_seq_offsets = q_seq_offsets[..., :num_segments]
+            token_idx = jnp.arange(output.shape[-3], dtype=q_seq_offsets.dtype)
+            valid = jnp.any(
+                (q_seq_offsets[..., None] >= 0)
+                & (token_idx >= q_seq_offsets[..., None])
+                & (token_idx < (q_seq_offsets[..., None] + q_seqlen[..., None])),
+                axis=-2,
+            )
+            if uses_thd_ragged_max_tensor:
+                max_tensor = jnp.where(valid[:, :, None, None], max_tensor, -jnp.inf)
+            else:
+                max_tensor = jnp.where(valid[:, None, :, None], max_tensor, -jnp.inf)
+
+        if max_tensor.ndim == 3:
+            amax_dims = (0, 2)
+        elif uses_thd_ragged_max_tensor:
+            amax_dims = (0, 1, 3)
+        else:
+            amax_dims = (0, 2, 3)
+        return jnp.max(max_tensor, axis=amax_dims).astype(output.dtype)
+
+    @staticmethod
+    def _uses_thd_ragged_max_tensor(config):
+        """Return whether cuDNN writes THD Max with BSH-like ragged-stats layout."""
+        return config.qkv_layout.is_thd() and uses_ragged_attention_graph(
+            cudnn_attention.device_capabilities()[0]
+        )
+
+    @staticmethod
+    def _empty_or_neg_inf_max_logit(head, dtype, config):
+        """Return the neutral value for per-head max_logit accumulation."""
+        if config.return_max_logit:
+            return jnp.full((head,), -jnp.inf, dtype=dtype)
+        return jnp.zeros((0,), dtype=dtype)
+
+    @staticmethod
+    def _max_logit_reduce_axes(mesh, max_logit_sharding):
+        """Return mesh axes to reduce while preserving max_logit's head sharding."""
+        # max_logit is [H], so axes that shard H (typically TP) are preserved.
+        # Axes for collapsed dimensions such as batch/sequence (DP/CP) must pmax.
+        head_axes = set()
+        for axis in max_logit_sharding.spec:
+            if axis is None:
+                continue
+            if isinstance(axis, tuple):
+                head_axes.update(axis)
+            else:
+                head_axes.add(axis)
+        return tuple(axis for axis in mesh.axis_names if axis not in head_axes)
+
+    @staticmethod
+    def _reduce_max_logit_across_mesh(max_logit, mesh, reduce_axes, config):
+        """Reduce max_logit across mesh axes absent from the [H] result."""
+        if config.return_max_logit:
+            for axis in reduce_axes:
+                max_logit = lax_paral_op(max_logit, lax.pmax, axis, mesh=mesh)
+        return max_logit
 
     @staticmethod
     def batcher(batched_args, batch_dims, *, config):
@@ -659,7 +804,8 @@ class FusedAttnFwdPrimitive(BasePrimitive):
         q_bdim, _, _, _, _, seed_bdim, *_ = batch_dims
         # Pass through; segment_ids/segment_pos may have different batch dims (e.g. vmapped ids,
         # replicated pos). get_seqlens_and_offsets() in attention.py handles conversion without expanding.
-        out_bdims = q_bdim, q_bdim, seed_bdim
+        max_logit_bdim = q_bdim if config.return_max_logit else None
+        out_bdims = q_bdim, q_bdim, seed_bdim, max_logit_bdim
         return (
             FusedAttnFwdPrimitive.outer_primitive.bind(*batched_args, config=config),
             out_bdims,
@@ -670,9 +816,8 @@ class FusedAttnFwdPrimitive(BasePrimitive):
         del result_infos
         q_spec = get_padded_spec(arg_infos[0])
 
-        # when supported softmax_aux shape is (b, s, h, 1) for thd on cudnn 9.6+
-        # otherwise softmax_aux shape is (b, h, s, 1) or (b, h, s, max_segments)
-        is_packed_softmax = get_cudnn_version() >= (9, 6, 0) and config.qkv_layout.is_thd()
+        # softmax_aux shape is (b, s, h, 1) for thd, otherwise (b, h, s, 1)
+        is_packed_softmax = config.qkv_layout.is_thd()
 
         if config.qkv_layout.is_qkvpacked():
             # q_spec = (...batch, q_seqlen, 3, head, hidden)
@@ -713,12 +858,16 @@ class FusedAttnFwdPrimitive(BasePrimitive):
             raise ValueError(f"Unsupported {config.qkv_layout=}")
 
         rng_state_sharding = NamedSharding(mesh, PartitionSpec(get_all_mesh_axes(), None))
-        return (out_sharding, softmax_aux_sharding, rng_state_sharding)
+        max_logit_sharding = NamedSharding(
+            mesh, PartitionSpec(q_spec[-2] if config.return_max_logit else None)
+        )
+        return (out_sharding, softmax_aux_sharding, rng_state_sharding, max_logit_sharding)
 
     @staticmethod
     def partition(config, mesh, arg_infos, result_infos):
         out_sharding = result_infos[0].sharding
         softmax_aux_sharding = result_infos[1].sharding
+        max_logit_sharding = result_infos[3].sharding
         rng_state_sharding = seed_sharding = NamedSharding(
             mesh, PartitionSpec(get_all_mesh_axes(), None)
         )
@@ -727,8 +876,23 @@ class FusedAttnFwdPrimitive(BasePrimitive):
         arg_shardings[-1] = arg_shardings[-3]
         arg_shardings[-2] = arg_shardings[-4]
         arg_shardings = tuple(arg_shardings)
-        out_shardings = (out_sharding, softmax_aux_sharding, rng_state_sharding)
-        impl = partial(FusedAttnFwdPrimitive.impl, config=config)
+        out_shardings = (out_sharding, softmax_aux_sharding, rng_state_sharding, max_logit_sharding)
+        max_logit_reduce_axes = (
+            FusedAttnFwdPrimitive._max_logit_reduce_axes(mesh, max_logit_sharding)
+            if config.return_max_logit
+            else ()
+        )
+
+        def impl(*args):
+            output, softmax_aux, rng_state, max_logit = FusedAttnFwdPrimitive.impl(
+                *args, config=config
+            )
+            # Globalize the rank-local [H] max across DP/CP while preserving TP head sharding.
+            max_logit = FusedAttnFwdPrimitive._reduce_max_logit_across_mesh(
+                max_logit, mesh, max_logit_reduce_axes, config
+            )
+            return output, softmax_aux, rng_state, max_logit
+
         return mesh, impl, out_shardings, arg_shardings
 
     @staticmethod
@@ -749,19 +913,35 @@ class FusedAttnFwdPrimitive(BasePrimitive):
         else:
             raise ValueError(f"Unsupported {config.qkv_layout=}")
 
-        is_packed_softmax = get_cudnn_version() >= (9, 6, 0) and config.qkv_layout.is_thd()
+        is_packed_softmax = config.qkv_layout.is_thd()
         out_sharding = ("…0", "seqlen", "head", "hidden")
         if is_packed_softmax:
             softmax_aux_sharding = ("…0", "seqlen", "head", "i")
         else:
             softmax_aux_sharding = ("…0", "head", "seqlen", "i")
 
+        max_logit_sharding = ("head",) if config.return_max_logit else ("max_logit",)
         return SdyShardingRule(
-            tuple(input_spec), (out_sharding, softmax_aux_sharding, rng_sharding)
+            tuple(input_spec),
+            (out_sharding, softmax_aux_sharding, rng_sharding, max_logit_sharding),
         )
 
 
 register_primitive(FusedAttnFwdPrimitive)
+
+
+def _get_fused_attn_bwd_arg_shardings(arg_infos):
+    """Apply the common sharding constraints between backward operands."""
+    arg_shardings = [arg_i.sharding for arg_i in arg_infos]
+    # The fused backward kernel consumes output and doutput elementwise. Use the
+    # saved output rather than q: QKV-packed q has an additional packing axis.
+    output_idx = 7
+    doutput_idx = 8
+    arg_shardings[doutput_idx] = arg_shardings[output_idx]
+    # Each segment position tensor describes the tokens in its matching ID tensor.
+    arg_shardings[-1] = arg_shardings[-3]
+    arg_shardings[-2] = arg_shardings[-4]
+    return tuple(arg_shardings)
 
 
 class FusedAttnBwdPrimitive(BasePrimitive):
@@ -817,57 +997,13 @@ class FusedAttnBwdPrimitive(BasePrimitive):
             f" kv_seqlen_or_cu_seqlen_aval.dtype={kv_seqlen_or_cu_seqlen_aval.dtype}"
         )
 
-        (
-            batch_shape,
-            q_max_seqlen,
-            kv_max_seqlen,
-            attn_heads,
-            num_gqa_groups,
-            qk_head_dim,
-            v_head_dim,
-        ) = FusedAttnHelper.parse_qkv_aval(q_aval, k_aval, v_aval, config.qkv_layout)
+        attn_heads = FusedAttnHelper.parse_qkv_aval(q_aval, k_aval, v_aval, config.qkv_layout)[3]
 
-        if config.attn_bias_type == AttnBiasType.NO_BIAS:
-            bias_batch = bias_heads = 0
-        else:
-            *bias_batch_shape, bias_heads, _, _ = bias_aval.shape
-            bias_batch = reduce(operator.mul, bias_batch_shape)
-
-        deterministic = not FusedAttnHelper.is_non_deterministic_allowed()
-
-        input_batch = reduce(operator.mul, batch_shape)
-        wkspace_shape, wkspace_dtype = transformer_engine_jax.get_fused_attn_bwd_workspace_sizes(
-            input_batch,
-            bias_batch,
-            q_max_seqlen,
-            kv_max_seqlen,
-            attn_heads,
-            num_gqa_groups,
-            bias_heads,
-            qk_head_dim,
-            v_head_dim,
-            config.scaling_factor,
-            config.dropout_probability,
-            config.attn_bias_type.value,
-            config.attn_mask_type.value,
-            config.softmax_type.value,
-            config.qkv_layout.value,
-            jax_dtype_to_te_dtype(q_aval.dtype),
-            config.is_training,
-            deterministic,
-            config.max_segments_per_seq,
-            config.window_size[0],
-            config.window_size[1],
-            config.bottom_right_diagonal,
+        graph = cudnn_attention.get_graph(
+            "bwd", (q_aval, k_aval, v_aval, bias_aval, softmax_offset_aval), config
         )
-
-        dq_aval = q_aval.update(shape=q_aval.shape, dtype=q_dtype)
-        dk_aval = k_aval.update(shape=k_aval.shape, dtype=k_dtype)
-        dv_aval = v_aval.update(shape=v_aval.shape, dtype=v_dtype)
-        dbias_aval = bias_aval.update(shape=bias_aval.shape, dtype=bias_dtype)
-        wkspace_aval = q_aval.update(
-            shape=wkspace_shape, dtype=te_dtype_to_jax_dtype(wkspace_dtype)
-        )
+        dq_aval, dk_aval, dv_aval, dbias_aval = q_aval, k_aval, v_aval, bias_aval
+        wkspace_aval = q_aval.update(shape=(graph.graph.workspace_size,), dtype=jnp.uint8)
 
         # Validate incoming softmax_offset shape and dtype
         assert (
@@ -926,37 +1062,12 @@ class FusedAttnBwdPrimitive(BasePrimitive):
         *,
         config,
     ):
-        """
-        Fused attention bwd lowering rules
-        """
-        q_aval, k_aval, v_aval, bias_aval, *_ = ctx.avals_in
+        """Lower Python-built cuDNN attention through the JAX-owned graph executor."""
 
-        (
-            batch_shape,
-            q_max_seqlen,
-            kv_max_seqlen,
-            attn_heads,
-            num_gqa_groups,
-            qk_head_dim,
-            v_head_dim,
-        ) = FusedAttnHelper.parse_qkv_aval(q_aval, k_aval, v_aval, config.qkv_layout)
+        def execute(*args):
+            return cudnn_attention.execute("bwd", args, config, ctx.avals_out)
 
-        input_batch = reduce(operator.mul, batch_shape)
-
-        if config.attn_bias_type == AttnBiasType.NO_BIAS:
-            bias_batch = bias_heads = 0
-        else:
-            *bias_batch_shape, bias_heads, _, _ = bias_aval.shape
-            bias_batch = reduce(operator.mul, bias_batch_shape)
-
-        if config.cp_striped_window_size is not None:
-            window_size_left = config.cp_striped_window_size[0]
-            window_size_right = config.cp_striped_window_size[1]
-        else:
-            window_size_left = config.window_size[0]
-            window_size_right = config.window_size[1]
-
-        return ffi.ffi_lowering(FusedAttnBwdPrimitive.name)(
+        return mlir.lower_fun(execute, multiple_results=True)(
             ctx,
             q,
             k,
@@ -974,28 +1085,7 @@ class FusedAttnBwdPrimitive(BasePrimitive):
             q_segment_ids,
             kv_segment_ids,
             q_segment_pos,
-            kv_segment_pos,  # ffi_lowering needs number of parameters meets primitive.lowering
-            input_batch=input_batch,
-            bias_batch=bias_batch,
-            q_max_seqlen=q_max_seqlen,
-            kv_max_seqlen=kv_max_seqlen,
-            attn_heads=attn_heads,
-            num_gqa_groups=num_gqa_groups,
-            bias_heads=bias_heads,
-            qk_head_dim=qk_head_dim,
-            v_head_dim=v_head_dim,
-            max_segments_per_seq=config.max_segments_per_seq,
-            scaling_factor=float(config.scaling_factor),
-            dropout_probability=float(config.dropout_probability),
-            bias_type=int(config.attn_bias_type.value),
-            mask_type=int(config.attn_mask_type.value),
-            qkv_layout=int(config.qkv_layout.value),
-            is_training=config.is_training,
-            deterministic=not FusedAttnHelper.is_non_deterministic_allowed(),
-            window_size_left=window_size_left,
-            window_size_right=window_size_right,
-            bottom_right_diagonal=config.bottom_right_diagonal,
-            softmax_type=int(config.softmax_type.value),
+            kv_segment_pos,
         )
 
     @staticmethod
@@ -1030,12 +1120,14 @@ class FusedAttnBwdPrimitive(BasePrimitive):
             segment_pos=(_q_segment_pos, _kv_segment_pos),
         )
 
+        # Keep backward metadata identical to forward for rotated THD ring steps.
         (q_seqlen, kv_seqlen), (q_seq_offsets, k_seq_offsets) = (
-            sequence_descriptor.get_seqlens_and_offsets(
+            sequence_descriptor._get_seqlens_and_offsets(
                 config.attn_mask_type,
                 config.qkv_layout,
                 config.window_size,
                 config.max_segments_per_seq,
+                allow_fast_causal_path=config.allow_fast_causal_path,
             )
         )
 
@@ -1066,17 +1158,11 @@ class FusedAttnBwdPrimitive(BasePrimitive):
             ), f"Expected len(batch) == 1, but got len(batch)={len(batch)}, batch={batch}"
             kv_batch = q_batch = batch[0]
 
-            # Gather valid q_seqlen, which is greater than 0
-            # cuDNN version < 9.3.0:
-            # [[3, 5, 7, -1, -1], [2, 4, 6, -1, -1]] -> [[3, 5, 7, 2, 4], [6, -1, -1, -1, -1]]
-            # cuDNN version >= 9.3.0, which supports act_seqlen = 0
+            # Gather valid q_seqlen, which is greater than 0. cuDNN supports
+            # act_seqlen = 0, so padded slots are filled with 0:
             # [[3, 5, 7, -1, -1], [2, 4, 6, -1, -1]] -> [[3, 5, 7, 2, 4], [6, 0, 0, 0, 0]]
-            if get_cudnn_version() >= (9, 3, 0):
-                fill_value = 0
-            else:
-                fill_value = -1
-            q_seqlen = _fix_len_take(q_seqlen, q_seqlen > 0, fill_value=fill_value)
-            kv_seqlen = _fix_len_take(kv_seqlen, kv_seqlen > 0, fill_value=fill_value)
+            q_seqlen = _fix_len_take(q_seqlen, q_seqlen > 0, fill_value=0)
+            kv_seqlen = _fix_len_take(kv_seqlen, kv_seqlen > 0, fill_value=0)
 
             # Flatten the offset calculation
             # max_seqlen = 8, [[0, 3, 5, -1], [0, 2, 4, -1]] -> [[0, 3, 5, -1], [8, 11, 13, -1]]
@@ -1161,10 +1247,7 @@ class FusedAttnBwdPrimitive(BasePrimitive):
         dv_sharding = NamedSharding(mesh, PartitionSpec(*v_spec))
         dbias_sharding = NamedSharding(mesh, PartitionSpec(*bias_spec))
         dsoftmax_offset_sharding = NamedSharding(mesh, PartitionSpec(*softmax_offset_spec))
-        arg_shardings = [arg_i.sharding for arg_i in arg_infos]
-        arg_shardings[-1] = arg_shardings[-3]
-        arg_shardings[-2] = arg_shardings[-4]
-        arg_shardings = tuple(arg_shardings)
+        arg_shardings = _get_fused_attn_bwd_arg_shardings(arg_infos)
         out_shardings = (
             dq_sharding,
             dk_sharding,
@@ -1229,10 +1312,12 @@ class FusedAttnBwdPrimitive(BasePrimitive):
     @staticmethod
     def shardy_sharding_rule(config, mesh, value_types, result_types):
         del config, mesh
-        # Keep in sync with `infer_sharding_from_operands`.
-        input_spec = tuple((f"…{x}",) for x in range(len(value_types)))
+        # Keep doutput aligned with the saved output. Fused attention forward in turn
+        # aligns output with q, which is required by the local backward kernel.
+        input_spec = [(f"…{x}",) for x in range(len(value_types))]
+        input_spec[8] = input_spec[7]
         output_spec = tuple((f"…{x}",) for x in range(len(result_types)))
-        return SdyShardingRule(input_spec, output_spec)
+        return SdyShardingRule(tuple(input_spec), output_spec)
 
 
 register_primitive(FusedAttnBwdPrimitive)
@@ -1426,6 +1511,8 @@ class _FusedAttnCPWithAllGatherHelper:
             cp_axis=self.config.cp_axis,
             cp_striped_window_size=None,
             stripe_size=self.config.stripe_size,
+            return_max_logit=self.config.return_max_logit,
+            fp8=self.config.fp8,
         )
 
     def get_step_config_for_striped(self, max_seqlen, cp_size) -> _FusedAttnConfig:
@@ -1446,6 +1533,8 @@ class _FusedAttnCPWithAllGatherHelper:
             cp_axis=self.config.cp_axis,
             cp_striped_window_size=None,
             stripe_size=self.config.stripe_size,
+            return_max_logit=self.config.return_max_logit,
+            fp8=self.config.fp8,
         )
 
     def all_gather_kv(self, k, v):
@@ -1816,13 +1905,19 @@ class FusedAttnCPWithAllGatherFwdPrimitive(FusedAttnFwdPrimitive):
 
         out_sharding = result_infos[0].sharding
         softmax_aux_sharding = result_infos[1].sharding
+        max_logit_sharding = result_infos[3].sharding
         rng_state_sharding = seed_sharding = NamedSharding(
             mesh, PartitionSpec(get_all_mesh_axes(), None)
         )
         arg_shardings = [arg_i.sharding for arg_i in arg_infos]
         arg_shardings[5] = seed_sharding
         arg_shardings = tuple(arg_shardings)
-        out_shardings = (out_sharding, softmax_aux_sharding, rng_state_sharding)
+        out_shardings = (out_sharding, softmax_aux_sharding, rng_state_sharding, max_logit_sharding)
+        max_logit_reduce_axes = (
+            FusedAttnFwdPrimitive._max_logit_reduce_axes(mesh, max_logit_sharding)
+            if config.return_max_logit
+            else ()
+        )
 
         def impl(
             q,
@@ -1870,7 +1965,8 @@ class FusedAttnCPWithAllGatherFwdPrimitive(FusedAttnFwdPrimitive):
                     q_seqlen_for_step = q_seqlen / (cp_size * 2)
                     num_kv_chunks = kv_max_seqlen // kv_seqlens_for_rank[sub_idx]
                     kv_seqlen_for_step = (kv_seqlen / (cp_size * 2)) * num_kv_chunks
-                    output, softmax_aux, rng_state = FusedAttnFwdPrimitive.impl(
+                    # max_logit returned here is already reduced to shape [H]
+                    output, softmax_aux, rng_state, max_logit = FusedAttnFwdPrimitive.impl(
                         q_split[sub_idx],
                         k_unmasked,
                         v_unmasked,
@@ -1887,13 +1983,15 @@ class FusedAttnCPWithAllGatherFwdPrimitive(FusedAttnFwdPrimitive):
                         _kv_segment_pos,
                         config=helper.get_step_config(),
                     )
-                    results.append((output, softmax_aux, rng_state))
+                    results.append((output, softmax_aux, rng_state, max_logit))
 
                 output = jnp.concatenate((results[0][0], results[1][0]), axis=1)
                 softmax_aux = jnp.concatenate((results[0][1], results[1][1]), axis=2)
                 rng_state = results[1][2]  # Use the final RNG state
+                # Rank-local [H] max across both local dual-chunk query pieces.
+                max_logit = jnp.maximum(results[0][3], results[1][3])
 
-                return output, softmax_aux, rng_state
+                return output, softmax_aux, rng_state, max_logit
 
             k_ag, v_ag = helper.all_gather_kv(k, v)
 
@@ -1904,7 +2002,12 @@ class FusedAttnCPWithAllGatherFwdPrimitive(FusedAttnFwdPrimitive):
                 for idx in range(cp_size)
             ]
 
-            return lax.switch(cp_rank, functions)
+            output, softmax_aux, rng_state, max_logit = lax.switch(cp_rank, functions)
+            # Globalize the rank-local [H] max across DP/CP while preserving TP head sharding.
+            max_logit = FusedAttnFwdPrimitive._reduce_max_logit_across_mesh(
+                max_logit, mesh, max_logit_reduce_axes, config
+            )
+            return output, softmax_aux, rng_state, max_logit
 
         return mesh, impl, out_shardings, arg_shardings
 
@@ -1945,7 +2048,7 @@ class FusedAttnCPWithAllGatherBwdPrimitive(FusedAttnBwdPrimitive):
         dv_sharding = NamedSharding(mesh, PartitionSpec(*v_spec))
         dbias_sharding = NamedSharding(mesh, PartitionSpec(*bias_spec))
         dsoftmax_offset_sharding = NamedSharding(mesh, PartitionSpec(*softmax_offset_spec))
-        arg_shardings = tuple(arg_i.sharding for arg_i in arg_infos)
+        arg_shardings = _get_fused_attn_bwd_arg_shardings(arg_infos)
         out_shardings = (
             dq_sharding,
             dk_sharding,
@@ -2109,13 +2212,19 @@ class FusedAttnCPStripedWithAllGatherFwdPrimitive(FusedAttnFwdPrimitive):
 
         out_sharding = result_infos[0].sharding
         softmax_aux_sharding = result_infos[1].sharding
+        max_logit_sharding = result_infos[3].sharding
         rng_state_sharding = seed_sharding = NamedSharding(
             mesh, PartitionSpec(get_all_mesh_axes(), None)
         )
         arg_shardings = [arg_i.sharding for arg_i in arg_infos]
         arg_shardings[5] = seed_sharding
         arg_shardings = tuple(arg_shardings)
-        out_shardings = (out_sharding, softmax_aux_sharding, rng_state_sharding)
+        out_shardings = (out_sharding, softmax_aux_sharding, rng_state_sharding, max_logit_sharding)
+        max_logit_reduce_axes = (
+            FusedAttnFwdPrimitive._max_logit_reduce_axes(mesh, max_logit_sharding)
+            if config.return_max_logit
+            else ()
+        )
 
         def impl(
             q,
@@ -2179,7 +2288,7 @@ class FusedAttnCPStripedWithAllGatherFwdPrimitive(FusedAttnFwdPrimitive):
                     max_segments_per_seq=adjusted_max_segments_per_seq,
                 )
 
-                output, softmax_aux, rng_state = FusedAttnFwdPrimitive.impl(
+                output, softmax_aux, rng_state, max_logit = FusedAttnFwdPrimitive.impl(
                     q,  # sharded for rank
                     k,  # ag
                     v,  # ag
@@ -2198,7 +2307,7 @@ class FusedAttnCPStripedWithAllGatherFwdPrimitive(FusedAttnFwdPrimitive):
                         max_seqlen=kv_max_seqlen, cp_size=cp_size
                     ),
                 )
-                return output, softmax_aux, rng_state
+                return output, softmax_aux, rng_state, max_logit
 
             # AG the k, v, kv_segment_ids and kv_segment_pos
             k_ag, v_ag = helper.all_gather_kv(k, v)
@@ -2219,7 +2328,12 @@ class FusedAttnCPStripedWithAllGatherFwdPrimitive(FusedAttnFwdPrimitive):
                 )
                 for _ in range(cp_size)
             ]
-            return lax.switch(cp_rank, functions)
+            output, softmax_aux, rng_state, max_logit = lax.switch(cp_rank, functions)
+            # Globalize the rank-local [H] max across DP/CP while preserving TP head sharding.
+            max_logit = FusedAttnFwdPrimitive._reduce_max_logit_across_mesh(
+                max_logit, mesh, max_logit_reduce_axes, config
+            )
+            return output, softmax_aux, rng_state, max_logit
 
         return mesh, impl, out_shardings, arg_shardings
 
@@ -2257,7 +2371,7 @@ class FusedAttnCPStripedWithAllGatherBwdPrimitive(FusedAttnBwdPrimitive):
         dv_sharding = NamedSharding(mesh, PartitionSpec(*v_spec))
         dbias_sharding = NamedSharding(mesh, PartitionSpec(*bias_spec))
         dsoftmax_offset_sharding = NamedSharding(mesh, PartitionSpec(*softmax_offset_spec))
-        arg_shardings = tuple(arg_i.sharding for arg_i in arg_infos)
+        arg_shardings = _get_fused_attn_bwd_arg_shardings(arg_infos)
         out_shardings = (
             dq_sharding,
             dk_sharding,
@@ -2492,6 +2606,20 @@ class _FusedAttnCPWithP2PHelper:
             cp_axis=self.config.cp_axis,
             cp_striped_window_size=None,
             stripe_size=self.config.stripe_size,
+            return_max_logit=self.config.return_max_logit,
+            fp8=self.config.fp8,
+        )
+
+    def get_striped_thd_step_config(self) -> _FusedAttnConfig:
+        """Return the config for a rotated THD ring-attention step."""
+        assert self.config.qkv_layout.is_thd()
+        qkv_layout = self.config.qkv_layout
+        if not qkv_layout.is_qkvpacked():
+            qkv_layout = qkv_layout.to_kvpacked()
+        return replace(
+            self.config,
+            qkv_layout=qkv_layout,
+            allow_fast_causal_path=False,
         )
 
     def stack_kv(self, k, v):
@@ -2559,6 +2687,7 @@ class FusedRingAttnFwdPrimitive(FusedAttnFwdPrimitive):
 
         out_sharding = result_infos[0].sharding
         softmax_aux_sharding = result_infos[1].sharding
+        max_logit_sharding = result_infos[3].sharding
         rng_state_sharding = seed_sharding = NamedSharding(
             mesh, PartitionSpec(get_all_mesh_axes(), None)
         )
@@ -2568,7 +2697,12 @@ class FusedRingAttnFwdPrimitive(FusedAttnFwdPrimitive):
         arg_shardings[-1] = arg_shardings[-3]
         arg_shardings[-2] = arg_shardings[-4]
         arg_shardings = tuple(arg_shardings)
-        out_shardings = (out_sharding, softmax_aux_sharding, rng_state_sharding)
+        out_shardings = (out_sharding, softmax_aux_sharding, rng_state_sharding, max_logit_sharding)
+        max_logit_reduce_axes = (
+            FusedAttnFwdPrimitive._max_logit_reduce_axes(mesh, max_logit_sharding)
+            if config.return_max_logit
+            else ()
+        )
 
         def ring_attn_fwd_impl(
             q,
@@ -2606,9 +2740,10 @@ class FusedRingAttnFwdPrimitive(FusedAttnFwdPrimitive):
             # support dropout currently.
             rng_state_shape = (seed.shape[0], *result_infos[2].shape[1:])
             rng_state = jnp.zeros(rng_state_shape).astype(result_infos[2].dtype)
+            max_logit = FusedAttnFwdPrimitive._empty_or_neg_inf_max_logit(head, q.dtype, config)
 
             def scan_kv_block(idx, carry):
-                kv, output, softmax_aux = carry
+                kv, output, softmax_aux, max_logit = carry
 
                 # Send KV block to next step so we can overlap compute.
                 kv_next = helper.permute_kv(kv, cp_perm)
@@ -2616,24 +2751,26 @@ class FusedRingAttnFwdPrimitive(FusedAttnFwdPrimitive):
                 def mask_compute(attn_mask_type):
                     q_seqlen_per_step = helper.adjust_seqlen(q_seqlen, q_max_seqlen, idx)
                     kv_seqlen_per_step = helper.adjust_seqlen(kv_seqlen, kv_max_seqlen, idx)
-                    output_per_step, softmax_aux_per_step, _ = FusedAttnFwdPrimitive.impl(
-                        q,
-                        kv,
-                        _not_used,
-                        bias,
-                        _softmax_offset,
-                        seed,
-                        q_seqlen_per_step,
-                        kv_seqlen_per_step,
-                        q_seq_offsets,
-                        k_seq_offsets,
-                        _q_segment_ids,
-                        _kv_segment_ids,
-                        _q_segment_pos,
-                        _kv_segment_pos,
-                        config=helper.get_step_config(attn_mask_type),
+                    output_per_step, softmax_aux_per_step, _, max_logit_per_step = (
+                        FusedAttnFwdPrimitive.impl(
+                            q,
+                            kv,
+                            _not_used,
+                            bias,
+                            _softmax_offset,
+                            seed,
+                            q_seqlen_per_step,
+                            kv_seqlen_per_step,
+                            q_seq_offsets,
+                            k_seq_offsets,
+                            _q_segment_ids,
+                            _kv_segment_ids,
+                            _q_segment_pos,
+                            _kv_segment_pos,
+                            config=helper.get_step_config(attn_mask_type),
+                        )
                     )
-                    return output_per_step, softmax_aux_per_step
+                    return output_per_step, softmax_aux_per_step, max_logit_per_step
 
                 causal_mask_compute = partial(mask_compute, AttnMaskType.CAUSAL_MASK)
                 no_mask_compute = partial(mask_compute, AttnMaskType.NO_MASK)
@@ -2642,45 +2779,49 @@ class FusedRingAttnFwdPrimitive(FusedAttnFwdPrimitive):
                     q_seqlen_per_step = helper.adjust_seqlen(q_seqlen, q_max_seqlen, idx)
                     kv_seqlen_per_step = helper.adjust_seqlen(kv_seqlen, kv_max_seqlen, idx) // 2
                     kv_part = lax.slice_in_dim(kv, 0, kv.shape[1] // 2, axis=1)
-                    output_per_step, softmax_aux_per_step, _ = FusedAttnFwdPrimitive.impl(
-                        q,
-                        kv_part,
-                        _not_used,
-                        bias,
-                        _softmax_offset,
-                        seed,
-                        q_seqlen_per_step,
-                        kv_seqlen_per_step,
-                        q_seq_offsets,
-                        k_seq_offsets,
-                        _q_segment_ids,
-                        _kv_segment_ids,
-                        _q_segment_pos,
-                        _kv_segment_pos,
-                        config=helper.get_step_config(AttnMaskType.NO_MASK),
+                    output_per_step, softmax_aux_per_step, _, max_logit_per_step = (
+                        FusedAttnFwdPrimitive.impl(
+                            q,
+                            kv_part,
+                            _not_used,
+                            bias,
+                            _softmax_offset,
+                            seed,
+                            q_seqlen_per_step,
+                            kv_seqlen_per_step,
+                            q_seq_offsets,
+                            k_seq_offsets,
+                            _q_segment_ids,
+                            _kv_segment_ids,
+                            _q_segment_pos,
+                            _kv_segment_pos,
+                            config=helper.get_step_config(AttnMaskType.NO_MASK),
+                        )
                     )
-                    return output_per_step, softmax_aux_per_step
+                    return output_per_step, softmax_aux_per_step, max_logit_per_step
 
                 def half_q_no_mask_compute():
                     q_seqlen_per_step = helper.adjust_seqlen(q_seqlen, q_max_seqlen, idx) // 2
                     kv_seqlen_per_step = helper.adjust_seqlen(kv_seqlen, kv_max_seqlen, idx)
                     q_part = lax.slice_in_dim(q, q_max_seqlen // 2, q_max_seqlen, axis=1)
-                    output_per_step, softmax_aux_per_step, _ = FusedAttnFwdPrimitive.impl(
-                        q_part,
-                        kv,
-                        _not_used,
-                        bias,
-                        _softmax_offset,
-                        seed,
-                        q_seqlen_per_step,
-                        kv_seqlen_per_step,
-                        q_seq_offsets,
-                        k_seq_offsets,
-                        _q_segment_ids,
-                        _kv_segment_ids,
-                        _q_segment_pos,
-                        _kv_segment_pos,
-                        config=helper.get_step_config(AttnMaskType.NO_MASK),
+                    output_per_step, softmax_aux_per_step, _, max_logit_per_step = (
+                        FusedAttnFwdPrimitive.impl(
+                            q_part,
+                            kv,
+                            _not_used,
+                            bias,
+                            _softmax_offset,
+                            seed,
+                            q_seqlen_per_step,
+                            kv_seqlen_per_step,
+                            q_seq_offsets,
+                            k_seq_offsets,
+                            _q_segment_ids,
+                            _kv_segment_ids,
+                            _q_segment_pos,
+                            _kv_segment_pos,
+                            config=helper.get_step_config(AttnMaskType.NO_MASK),
+                        )
                     )
                     output_per_step = jnp.concat([jnp.zeros_like(q_part), output_per_step], axis=1)
                     softmax_aux_per_step = jnp.concat(
@@ -2690,14 +2831,17 @@ class FusedRingAttnFwdPrimitive(FusedAttnFwdPrimitive):
                         ],
                         axis=2,
                     )
-                    return output_per_step, softmax_aux_per_step
+                    return output_per_step, softmax_aux_per_step, max_logit_per_step
 
                 def skip_compute():
                     output_per_step = jnp.zeros_like(q)
                     softmax_aux_per_step = jnp.full(
                         (batch, head, q.shape[1], 1), -jnp.inf, dtype=jnp.float32
                     )
-                    return output_per_step, softmax_aux_per_step
+                    max_logit_per_step = FusedAttnFwdPrimitive._empty_or_neg_inf_max_logit(
+                        head, q.dtype, config
+                    )
+                    return output_per_step, softmax_aux_per_step, max_logit_per_step
 
                 if config.attn_mask_type == AttnMaskType.CAUSAL_MASK:
                     # This is for nested jax.lax.cond
@@ -2708,11 +2852,11 @@ class FusedRingAttnFwdPrimitive(FusedAttnFwdPrimitive):
                             )
                         return lax.cond((idx <= cp_rank), no_mask_compute, skip_compute)
 
-                    output_per_step, softmax_aux_per_step = lax.cond(
+                    output_per_step, softmax_aux_per_step, max_logit_per_step = lax.cond(
                         idx == 0, causal_mask_compute, jax_cond_wrap
                     )
                 else:
-                    output_per_step, softmax_aux_per_step = no_mask_compute()
+                    output_per_step, softmax_aux_per_step, max_logit_per_step = no_mask_compute()
 
                 def skip_correction(output, softmax_aux, output_per_step, softmax_aux_per_step):
                     # No correction done here but we cast outputs to float32 and perform reduction
@@ -2735,19 +2879,25 @@ class FusedRingAttnFwdPrimitive(FusedAttnFwdPrimitive):
                     output_per_step,
                     softmax_aux_per_step,
                 )
+                # Running per-head max over all ring steps for this rank.
+                max_logit = jnp.maximum(max_logit, max_logit_per_step)
 
-                return (kv_next, output, softmax_aux)
+                return (kv_next, output, softmax_aux, max_logit)
 
-            carry = (kv, output, softmax_aux)
+            carry = (kv, output, softmax_aux, max_logit)
             if helper.use_scanloop():
                 carry = lax.fori_loop(0, cp_size, scan_kv_block, carry)
             else:
                 for i in range(0, cp_size):
                     carry = scan_kv_block(i, carry)
-            (kv, output, softmax_aux) = carry
+            kv, output, softmax_aux, max_logit = carry
 
             output = output.astype(q.dtype)
-            return output, softmax_aux, rng_state
+            # Globalize the rank-local running [H] max across DP/CP.
+            max_logit = FusedAttnFwdPrimitive._reduce_max_logit_across_mesh(
+                max_logit, mesh, max_logit_reduce_axes, config
+            )
+            return output, softmax_aux, rng_state, max_logit
 
         return mesh, ring_attn_fwd_impl, out_shardings, arg_shardings
 
@@ -2781,10 +2931,7 @@ class FusedRingAttnBwdPrimitive(FusedAttnBwdPrimitive):
         dbias_sharding = NamedSharding(mesh, PartitionSpec(*bias_spec))
         # Ring attention doesn't use dsoftmax_offset, but we need to return it for arity matching
         dsoftmax_offset_sharding = NamedSharding(mesh, PartitionSpec(*softmax_offset_spec))
-        arg_shardings = [arg_i.sharding for arg_i in arg_infos]
-        arg_shardings[-1] = arg_shardings[-3]
-        arg_shardings[-2] = arg_shardings[-4]
-        arg_shardings = tuple(arg_shardings)
+        arg_shardings = _get_fused_attn_bwd_arg_shardings(arg_infos)
         out_shardings = (
             dq_sharding,
             dk_sharding,
@@ -2968,7 +3115,7 @@ class FusedRingAttnBwdPrimitive(FusedAttnBwdPrimitive):
             else:
                 for i in range(0, cp_size):
                     carry = scan_kv_block(i, carry)
-            (kv, dq, dk_dv, dbias) = carry
+            kv, dq, dk_dv, dbias = carry
 
             # Final permute to put gradients back to their final resting place.
             dk_dv = helper.permute_kv(dk_dv, cp_perm)
@@ -3065,6 +3212,7 @@ class FusedRingAttnStripedFwdPrimitive(FusedAttnFwdPrimitive):
 
         out_sharding = result_infos[0].sharding
         softmax_aux_sharding = result_infos[1].sharding
+        max_logit_sharding = result_infos[3].sharding
         rng_state_sharding = seed_sharding = NamedSharding(
             mesh, PartitionSpec(get_all_mesh_axes(), None)
         )
@@ -3074,7 +3222,12 @@ class FusedRingAttnStripedFwdPrimitive(FusedAttnFwdPrimitive):
         arg_shardings[-1] = arg_shardings[-3]
         arg_shardings[-2] = arg_shardings[-4]
         arg_shardings = tuple(arg_shardings)
-        out_shardings = (out_sharding, softmax_aux_sharding, rng_state_sharding)
+        out_shardings = (out_sharding, softmax_aux_sharding, rng_state_sharding, max_logit_sharding)
+        max_logit_reduce_axes = (
+            FusedAttnFwdPrimitive._max_logit_reduce_axes(mesh, max_logit_sharding)
+            if config.return_max_logit
+            else ()
+        )
 
         def fwd_impl(
             q,
@@ -3100,10 +3253,7 @@ class FusedRingAttnStripedFwdPrimitive(FusedAttnFwdPrimitive):
             # Combine KV tensors if separate for better permute scheduling and performance.
             # Eventually XLA should perform this automatically.
             kv = helper.stack_kv(k, v)
-            if not config.qkv_layout.is_qkvpacked():
-                subblock_config = replace(config, qkv_layout=config.qkv_layout.to_kvpacked())
-            else:
-                subblock_config = config
+            subblock_config = helper.get_striped_thd_step_config()
 
             cp_size = get_mesh_axis_size(config.cp_axis, mesh)
             cp_rank = get_mesh_axis_rank_host(config.cp_axis, mesh)
@@ -3117,9 +3267,10 @@ class FusedRingAttnStripedFwdPrimitive(FusedAttnFwdPrimitive):
             # support dropout currently.
             rng_state_shape = (seed.shape[0], *result_infos[2].shape[1:])
             rng_state = jnp.zeros(rng_state_shape).astype(result_infos[2].dtype)
+            max_logit = FusedAttnFwdPrimitive._empty_or_neg_inf_max_logit(head, q.dtype, config)
 
             def scan_kv_block(idx, carry):
-                kv, kv_segment_ids, kv_segment_pos, output, softmax_aux = carry
+                kv, kv_segment_ids, kv_segment_pos, output, softmax_aux, max_logit = carry
 
                 # TODO(rewang): To check whether we need special handle for the last idx
                 # Send KV block to next step so we can overlap compute.
@@ -3157,7 +3308,9 @@ class FusedRingAttnStripedFwdPrimitive(FusedAttnFwdPrimitive):
                     )
                 else:
                     current_config = subblock_config
-                output_per_step, softmax_aux_per_step, _ = compute(current_config)
+                output_per_step, softmax_aux_per_step, _, max_logit_per_step = compute(
+                    current_config
+                )
 
                 softmax_aux_per_step = softmax_aux_per_step.reshape((batch, q_max_seqlen, head, 1))
 
@@ -3183,18 +3336,32 @@ class FusedRingAttnStripedFwdPrimitive(FusedAttnFwdPrimitive):
                     output_per_step,
                     softmax_aux_per_step,
                 )
+                # Running per-head max over all ring steps for this rank.
+                max_logit = jnp.maximum(max_logit, max_logit_per_step)
 
-                return (kv_next, kv_segment_ids_next, kv_segment_pos_next, output, softmax_aux)
+                return (
+                    kv_next,
+                    kv_segment_ids_next,
+                    kv_segment_pos_next,
+                    output,
+                    softmax_aux,
+                    max_logit,
+                )
 
-            carry = (kv, kv_segment_ids, kv_segment_pos, output, softmax_aux)
+            carry = (kv, kv_segment_ids, kv_segment_pos, output, softmax_aux, max_logit)
             if helper.use_scanloop():
                 carry = lax.fori_loop(0, cp_size, scan_kv_block, carry)
             else:
                 for i in range(0, cp_size):
                     carry = scan_kv_block(i, carry)
-            (_, _, _, output, softmax_aux) = carry
+            _, _, _, output, softmax_aux, max_logit = carry
 
-            return output.astype(q.dtype), softmax_aux, rng_state
+            output = output.astype(q.dtype)
+            # Globalize the rank-local running [H] max across DP/CP.
+            max_logit = FusedAttnFwdPrimitive._reduce_max_logit_across_mesh(
+                max_logit, mesh, max_logit_reduce_axes, config
+            )
+            return output, softmax_aux, rng_state, max_logit
 
         return mesh, fwd_impl, out_shardings, arg_shardings
 
@@ -3213,11 +3380,7 @@ class FusedRingAttnStripedBwdPrimitive(FusedAttnBwdPrimitive):
         if not is_context_parallel:
             return FusedAttnBwdPrimitive.partition(config, mesh, arg_infos, result_infos)
 
-        arg_shardings = [arg_i.sharding for arg_i in arg_infos]
-        # Ensure segment_pos gets same sharding as ID.
-        arg_shardings[-1] = arg_shardings[-3]
-        arg_shardings[-2] = arg_shardings[-4]
-        arg_shardings = tuple(arg_shardings)
+        arg_shardings = _get_fused_attn_bwd_arg_shardings(arg_infos)
         # dq, dk, dv, dbias, dsoftmax_offset sharding = q, k, v, bias, softmax_offset sharding
         out_shardings = tuple(arg.sharding for arg in arg_infos[:5])
 
@@ -3252,10 +3415,7 @@ class FusedRingAttnStripedBwdPrimitive(FusedAttnBwdPrimitive):
             # Combine KV tensors if separate for better permute scheduling and performance.
             # Eventually XLA should perform this automatically.
             kv = helper.stack_kv(k, v)
-            if not config.qkv_layout.is_qkvpacked():
-                subblock_config = replace(config, qkv_layout=config.qkv_layout.to_kvpacked())
-            else:
-                subblock_config = config
+            subblock_config = helper.get_striped_thd_step_config()
 
             cp_size = get_mesh_axis_size(config.cp_axis, mesh)
             # We need cp_rank to be a host value for adjust_cp_striped_window_size()
@@ -3326,7 +3486,7 @@ class FusedRingAttnStripedBwdPrimitive(FusedAttnBwdPrimitive):
             else:
                 for idx in range(cp_size):
                     carry = scan_kv_block(idx, carry)
-            (_, _, _, dq, dkv, dbias) = carry
+            _, _, _, dq, dkv, dbias = carry
 
             # Final permute to put gradients back to their final resting place.
             dkv = helper.permute_kv(dkv, cp_perm)
@@ -3375,6 +3535,9 @@ def fused_attn_fwd(
     context_parallel_causal_load_balanced: bool = False,
     context_parallel_axis: str = "",
     stripe_size: int | None = None,
+    return_max_logit: bool = False,
+    fp8: bool | str = False,
+    quantized_qkv=None,
 ) -> jnp.ndarray:
     """
     Perform the forward pass of with cuDNN fused attention implementations.
@@ -3414,6 +3577,7 @@ def fused_attn_fwd(
             Indicates the sequences are ordered for causal mask load balancing when running context parallelism.
         context_parallel_axis (str): The name of the context parallel axis.
         stripe_size (int | None): Indicates the striping height to be used for ReorderStrategy.Striped Load Balancing
+        return_max_logit (bool): Whether to return the per-head maximum attention logit.
     Returns:
         (jnp.ndarray): The output tensor from the fused attention.
     """
@@ -3437,7 +3601,7 @@ def fused_attn_fwd(
     else:
         raise ValueError(f"Unknown {qkv_layout=}")
 
-    if attn_bias_type == AttnBiasType.NO_BIAS:
+    if attn_bias_type in (AttnBiasType.NO_BIAS, AttnBiasType.ALIBI):
         assert (
             bias is None
         ), f"bias must be None when attn_bias_type is NO_BIAS, but got bias={bias}"
@@ -3489,6 +3653,8 @@ def fused_attn_fwd(
         cp_axis=_maybe_context_parallel_axis(context_parallel_axis),
         cp_striped_window_size=None,
         stripe_size=stripe_size,
+        return_max_logit=return_max_logit,
+        fp8=fp8,
     )
 
     primitive = None
@@ -3506,16 +3672,23 @@ def fused_attn_fwd(
                 primitive = FusedRingAttnFwdPrimitive.outer_primitive
 
     seq_desc_flatten, _ = jax.tree.flatten(sequence_descriptor)
-    output, softmax_aux, rng_state = primitive.bind(
+    operands = (
         *qkv_for_primitive,
         bias,
         softmax_offset,
         seed,
         *seq_desc_flatten,
-        config=fused_config,
     )
+    if quantized_qkv is None:
+        output, softmax_aux, rng_state, max_logit = primitive.bind(*operands, config=fused_config)
+    else:
+        from .mxfp8_attention import execute_prequantized
+
+        output, softmax_aux, rng_state, max_logit = execute_prequantized(
+            operands, quantized_qkv, fused_config, False
+        )
     rng_state = with_sharding_constraint(rng_state, PartitionSpec(get_all_mesh_axes(), None))
-    return (output, softmax_aux, rng_state)
+    return (output, softmax_aux, rng_state, max_logit)
 
 
 def fused_attn_bwd(
@@ -3540,6 +3713,8 @@ def fused_attn_bwd(
     context_parallel_causal_load_balanced: bool = False,
     context_parallel_axis: str = "",
     stripe_size: int | None = None,
+    fp8: bool | str = False,
+    quantized_qkv=None,
 ):
     """
     Perform the backward pass of the cuDNN fused attention implementations.
@@ -3605,7 +3780,7 @@ def fused_attn_bwd(
     else:
         raise ValueError(f"Unknown {qkv_layout=}")
 
-    if attn_bias_type == AttnBiasType.NO_BIAS:
+    if attn_bias_type in (AttnBiasType.NO_BIAS, AttnBiasType.ALIBI):
         assert (
             bias is None
         ), f"bias must be None when attn_bias_type is NO_BIAS, but got bias with type={type(bias)}"
@@ -3633,24 +3808,26 @@ def fused_attn_bwd(
                 softmax_offset, (None, HEAD_AXES, None, None)
             )
 
-    compute_capabilities = get_all_device_compute_capability()
+    compute_capabilities = cudnn_attention.device_capabilities()
     if any(x >= 100 for x in compute_capabilities) and is_training:
         assert (
             FusedAttnHelper.is_non_deterministic_allowed()
-            and get_cudnn_version() >= (9, 7, 0)
-            and (attn_bias_type == AttnBiasType.NO_BIAS or dropout_probability == 0.0)
+            and (
+                attn_bias_type in (AttnBiasType.NO_BIAS, AttnBiasType.ALIBI)
+                or dropout_probability == 0.0
+            )
         ) or (
             not FusedAttnHelper.is_non_deterministic_allowed()
-            and get_cudnn_version() >= (9, 18, 1)
-            and attn_bias_type == AttnBiasType.NO_BIAS
+            and attn_bias_type in (AttnBiasType.NO_BIAS, AttnBiasType.ALIBI)
             and dropout_probability == 0.0
         ), (
-            "For sm100+, non-deterministic bprop (cuDNN 9.7+) does not support bias with dropout,"
-            " and deterministic bprop (cuDNN 9.18.1+) does not support bias or dropout"
+            "For sm100+, non-deterministic bprop does not support bias with dropout,"
+            " and deterministic bprop does not support bias or dropout"
         )
 
     fused_config = _FusedAttnConfig(
         attn_bias_type=attn_bias_type,
+        fp8=fp8,
         attn_mask_type=attn_mask_type,
         qkv_layout=qkv_layout,
         softmax_type=softmax_type,
@@ -3680,7 +3857,7 @@ def fused_attn_bwd(
                 primitive = FusedRingAttnBwdPrimitive.outer_primitive
 
     seq_desc_flatten, _ = jax.tree.flatten(sequence_descriptor)
-    *qkv_grads, bias_grad, softmax_offset_grad = primitive.bind(
+    operands = (
         *qkv_for_primitive,
         bias,
         softmax_offset,
@@ -3689,6 +3866,12 @@ def fused_attn_bwd(
         output,
         doutput,
         *seq_desc_flatten,
-        config=fused_config,
     )
+    if quantized_qkv is None:
+        results = primitive.bind(*operands, config=fused_config)
+    else:
+        from .mxfp8_attention import execute_prequantized
+
+        results = execute_prequantized(operands, quantized_qkv, fused_config, True)
+    *qkv_grads, bias_grad, softmax_offset_grad = results
     return tuple(qkv_grads[: len(qkv)]), bias_grad, softmax_offset_grad

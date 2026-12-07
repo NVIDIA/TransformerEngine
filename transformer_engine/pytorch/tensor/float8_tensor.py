@@ -4,21 +4,31 @@
 
 """Tensor class with FP8 data"""
 from __future__ import annotations
-from typing import Any, Optional, Tuple, Iterable, Union
+from typing import Any, Dict, Optional, Tuple, Iterable, Union
 import warnings
 import torch
 from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 import transformer_engine_torch as tex
 
+from transformer_engine.pytorch.device import te_device_type
 from transformer_engine.common.recipe import (
     DelayedScaling,
     Float8CurrentScaling,
     Recipe,
 )
-from ..utils import canonicalize_process_group, devices_match
-from .storage.float8_tensor_storage import Float8TensorStorage, _FromFloat8Func
+from ..utils import canonicalize_process_group, devices_match, is_non_tn_fp8_gemm_supported
+from .storage.float8_tensor_storage import (
+    Float8TensorStorage,
+    _FromFloat8Func,
+    _columnwise_shape_for,
+)
 from ..quantized_tensor import QuantizedTensor, Quantizer
-from ._quantization_helpers import _IdentityFunc, safe_quantized_repr
+from ..dynamo import register_value_opaque_quantizer
+from ._quantization_helpers import (
+    _IdentityFunc,
+    _resolve_view_shape,
+    safe_quantized_repr,
+)
 from ..constants import dist_group_type, DType
 
 aten = torch.ops.aten
@@ -33,7 +43,6 @@ _ops_to_preserve_subclass_in_fsdp2 = {
     torch.ops.aten._to_copy.default,
     torch.ops.aten._pin_memory.default,
     torch.ops.aten.split.Tensor,
-    torch.ops.aten.clone.default,
 }
 
 
@@ -207,7 +216,6 @@ class Float8CurrentScalingQuantizer(Quantizer):
     dtype: DType
     """amax reduction options"""
     with_amax_reduction: bool
-    amax_reduction_group: Optional[dist_group_type]
     """Options about how to quantize the tensor"""
     force_pow_2_scales: bool
     amax_epsilon: float
@@ -257,7 +265,8 @@ class Float8CurrentScalingQuantizer(Quantizer):
             rowwise=self.rowwise_usage,
             columnwise=self.columnwise_usage,
             with_amax_reduction=self.with_amax_reduction,
-            amax_reduction_group=self.amax_reduction_group,
+            # Absent on quantizers rebuilt from a value key (deprecated field).
+            amax_reduction_group=getattr(self, "amax_reduction_group", None),
             force_pow_2_scales=self.force_pow_2_scales,
             amax_epsilon=self.amax_epsilon,
         )
@@ -386,6 +395,43 @@ class Float8CurrentScalingQuantizer(Quantizer):
         """
         return True
 
+    # ----- TensorSpec / pure-Python allocation -----
+
+    def storage_metadata(self, fake_dtype: torch.dtype) -> Dict[str, Any]:
+        return {
+            "cls": Float8TensorStorage if self.internal else Float8Tensor,
+            "nontensor_kwargs": {
+                "fp8_dtype": self.dtype,
+                "quantizer": self,
+                "fake_dtype": fake_dtype,
+            },
+        }
+
+    def inner_tensor_specs(
+        self, shape: Tuple[int, ...]
+    ) -> Dict[str, Tuple[Tuple[int, ...], torch.dtype]]:
+        shape = tuple(shape)
+        specs: Dict[str, Tuple[Tuple[int, ...], torch.dtype]] = {}
+        # Mirror the C++ quantizer allocation (csrc/quantizer.cpp): on non-TN-capable
+        # archs (Blackwell+) a single ``_data`` buffer backs both row- and column-wise
+        # usage and no separate transpose is materialized. This must match what the
+        # real kernel produces so the torch.compile fake layout lines up slot-for-slot.
+        non_tn = is_non_tn_fp8_gemm_supported()
+        if self.rowwise_usage or non_tn:
+            specs["_data"] = (shape, torch.uint8)
+        if self.columnwise_usage and not non_tn:
+            specs["_transpose"] = ((shape[-1], *shape[:-1]), torch.uint8)
+        # Per-tensor scale-inv is always present for current scaling.
+        specs["_scale_inv"] = ((1,), torch.float32)
+        return specs
+
+    def is_requantization_safe(self) -> bool:
+        """Current scaling is derived deterministically from each input."""
+        return True
+
+
+register_value_opaque_quantizer(Float8CurrentScalingQuantizer)
+
 
 class Float8Tensor(Float8TensorStorage, QuantizedTensor):
     """Experimental tensor class with FP8 data
@@ -423,6 +469,11 @@ class Float8Tensor(Float8TensorStorage, QuantizedTensor):
     amax_reduction_group: Optional[dist_group_type] = None
 
     def __repr__(self, *, tensor_contents=None):
+        # Data-free repr for a fake/meta scale_inv (exact class check: fake /
+        # functional tensors subclass Tensor); materializing it under tracing
+        # would leak an unbacked symbol into the ShapeEnv.
+        if self._scale_inv.__class__ is not torch.Tensor or self._scale_inv.is_meta:
+            return safe_quantized_repr(self, "Float8Tensor")
         try:
             return (
                 "Float8Tensor("
@@ -469,25 +520,6 @@ class Float8Tensor(Float8TensorStorage, QuantizedTensor):
             return self.quantize_(tensor.dequantize(), noop_flag=noop_flag)
         return super().quantize_(tensor, noop_flag=noop_flag)
 
-    def detach(self) -> Float8Tensor:
-        # pylint: disable=missing-function-docstring
-        return Float8Tensor.make_like(self)
-
-    def clone(self) -> Float8Tensor:
-        # pylint: disable=missing-function-docstring
-        assert self._data is not None
-        data = self._data.detach().clone()
-        data_transpose = None
-        if self._transpose is not None:
-            data_transpose = self._transpose.detach().clone()
-        return _IdentityFunc.apply(
-            self,
-            {
-                "data": data,
-                "data_transpose": data_transpose,
-            },
-        )
-
     def view(self, *shape: Tuple[int]) -> Float8Tensor:
         # pylint: disable=missing-function-docstring
         return _ViewFunc.apply(self, shape)
@@ -533,6 +565,12 @@ class Float8Tensor(Float8TensorStorage, QuantizedTensor):
         Set transpose cache as invalid.
         Should be called after any in-place operation.
         """
+        if self._data is None and self._transpose is not None:
+            # Columnwise-only Float8 tensors on Hopper / L40 store their only
+            # live FP8 payload in _transpose. Treat it as primary storage, not
+            # as a derived cache that can be invalidated.
+            self._transpose_invalid = False
+            return
         self._transpose_invalid = True
 
     def remove_caches(self) -> None:
@@ -577,24 +615,18 @@ class Float8Tensor(Float8TensorStorage, QuantizedTensor):
         if func == aten.view.default:
             tensor = args[0]
             data = tensor._data
-            out_data = data.__torch_dispatch__(
-                func,
-                types,
-                [data] + list(args[1:]),
-                kwargs,
-            )
-            out_shape = out_data.size()
-            out_transpose = None if tensor._transpose_invalid else tensor._transpose
-            if out_transpose is not None:
-                out_transpose_shape = out_transpose.size()
-                if (
-                    out_transpose_shape[0] != out_shape[-1]
-                    or out_transpose_shape[1:] != out_shape[:-1]
-                ):
-                    out_transpose = None
-                else:
-                    view_shape_for_transpose = [out_shape[-1]] + list(out_shape[:-1])
-                    out_transpose = out_transpose.view(*view_shape_for_transpose)
+            out_data = None
+            if data is not None:
+                out_data = data.__torch_dispatch__(
+                    func,
+                    types,
+                    [data] + list(args[1:]),
+                    kwargs,
+                )
+                out_shape = out_data.size()
+            else:
+                out_shape = _resolve_view_shape(tensor.shape, args[1:])
+
             return Float8Tensor(
                 shape=out_shape,
                 dtype=tensor.dtype,
@@ -602,7 +634,7 @@ class Float8Tensor(Float8TensorStorage, QuantizedTensor):
                 data=out_data,
                 fp8_scale_inv=tensor._scale_inv,
                 fp8_dtype=tensor._fp8_dtype,
-                data_transpose=out_transpose,
+                data_transpose=tensor._view_transpose(out_shape),
                 quantizer=tensor._quantizer,
                 device=tensor.device,
             )
@@ -610,17 +642,22 @@ class Float8Tensor(Float8TensorStorage, QuantizedTensor):
         if func in (aten.slice.Tensor, aten.select.int):
             tensor = args[0]
             data = tensor._data
-            data_slice = data.__torch_dispatch__(
-                func,
-                types,
-                [data] + list(args[1:]),
-                kwargs,
-            )
+            data_slice = None
+            if data is not None:
+                data_slice = data.__torch_dispatch__(
+                    func,
+                    types,
+                    [data] + list(args[1:]),
+                    kwargs,
+                )
             transpose_slice = None
             if tensor._transpose is not None and not tensor._transpose_invalid:
                 transpose = tensor._transpose
-                ndim = data.dim()
+                ndim = tensor.dim()
+                if ndim == 0:
+                    return super().__torch_dispatch__(func, types, args, kwargs)
                 dim = args[1] if len(args) > 1 else 0
+                dim %= ndim
                 t_dim = 0 if dim == ndim - 1 else dim + 1
                 transpose_slice = transpose.__torch_dispatch__(
                     func,
@@ -628,34 +665,55 @@ class Float8Tensor(Float8TensorStorage, QuantizedTensor):
                     [transpose, t_dim] + list(args[2:]),
                     kwargs,
                 )
+                if func == aten.select.int and dim == ndim - 1 and transpose_slice.dim() > 1:
+                    transpose_slice = transpose_slice.movedim(-1, 0).contiguous()
+
+            if data_slice is not None:
+                out_shape = data_slice.shape
+            else:
+                logical = torch.empty(tensor.shape, device="meta")
+                out_shape = func(logical, *args[1:], **(kwargs or {})).shape
+                if transpose_slice is None:
+                    raise RuntimeError(
+                        "Float8Tensor slice/select requires rowwise or columnwise data"
+                    )
+                expected_transpose_shape = _columnwise_shape_for(out_shape)
+                if transpose_slice.shape != expected_transpose_shape:
+                    raise RuntimeError(
+                        "Float8Tensor slice/select produced incompatible columnwise storage: "
+                        f"expected {tuple(expected_transpose_shape)}, got "
+                        f"{tuple(transpose_slice.shape)}"
+                    )
             return Float8Tensor.make_like(
                 tensor,
                 data=data_slice,
                 data_transpose=transpose_slice,
-                shape=data_slice.shape,
+                shape=out_shape,
             )
 
         # Related to FSDP2
         if func == aten.split.Tensor:
             tensor = args[0]
             data = tensor._data
-            func_out = data.__torch_dispatch__(
-                func,
-                types,
-                [data] + list(args[1:]),
-                kwargs,
-            )
-            t_func_out = [None] * len(func_out)
-            # Compute corresponding split of the transpose cache if available
+            # _data may be None for columnwise-only sub-storages (hybrid quantization)
+            if data is not None:
+                func_out = data.__torch_dispatch__(
+                    func,
+                    types,
+                    [data] + list(args[1:]),
+                    kwargs,
+                )
+            else:
+                func_out = None
+
+            t_func_out = None
             if tensor._transpose is not None and not tensor._transpose_invalid:
                 transpose = tensor._transpose
-                ndim = data.dim()
-                # Figure out the original split dim
+                ndim = tensor.dim()
                 if "dim" in kwargs:
                     dim_to_split = kwargs["dim"]
                 else:
                     dim_to_split = args[2] if len(args) > 2 else 0
-                # Dimension along which transpose needs to be split
                 t_dim = 0 if dim_to_split == ndim - 1 else dim_to_split + 1
                 t_func_out = transpose.__torch_dispatch__(
                     func,
@@ -663,12 +721,30 @@ class Float8Tensor(Float8TensorStorage, QuantizedTensor):
                     [transpose, args[1], t_dim],
                     kwargs,
                 )
+
+            ref_out = func_out if func_out is not None else t_func_out
+            if ref_out is None:
+                return super().__torch_dispatch__(func, types, args, kwargs)
+
+            num_splits = len(ref_out)
+            if func_out is None:
+                func_out = [None] * num_splits
+            if t_func_out is None:
+                t_func_out = [None] * num_splits
+
             outs = [
                 Float8Tensor.make_like(
                     tensor,
                     data=split_tensor,
                     data_transpose=split_transpose_tensor,
-                    shape=split_tensor.shape,
+                    shape=(
+                        split_tensor.shape
+                        if split_tensor is not None
+                        else (
+                            *split_transpose_tensor.shape[1:],
+                            split_transpose_tensor.shape[0],
+                        )
+                    ),
                 )
                 for split_tensor, split_transpose_tensor in zip(func_out, t_func_out)
             ]
@@ -678,12 +754,18 @@ class Float8Tensor(Float8TensorStorage, QuantizedTensor):
             # create fresh new tensor with zeros.
             tensor = args[0]
             data = tensor._data
-            func_out = data.__torch_dispatch__(
-                func,
-                types,
-                [data] + list(args[1:]),
-                kwargs,
-            )
+            storage_kwargs = dict(kwargs or {})
+            output_dtype = storage_kwargs.pop("dtype", None) or tensor.dtype
+            storage_kwargs.pop("layout", None)
+            storage_kwargs.pop("requires_grad", None)
+            func_out = None
+            if data is not None:
+                func_out = data.__torch_dispatch__(
+                    func,
+                    types,
+                    [data] + list(args[1:]),
+                    storage_kwargs,
+                )
             func_transposed_out = None
             if tensor._transpose is not None and not tensor._transpose_invalid:
                 transpose = tensor._transpose
@@ -693,25 +775,69 @@ class Float8Tensor(Float8TensorStorage, QuantizedTensor):
                     func,
                     types,
                     [transpose, t_shape] + list(args[2:]),
-                    kwargs,
+                    storage_kwargs,
                 )
+            if func_out is None and func_transposed_out is None:
+                raise RuntimeError("Float8Tensor.new_zeros requires rowwise or columnwise data")
             scale_inv = tensor._scale_inv.detach().clone()
+            reference = func_out if func_out is not None else func_transposed_out
+            if scale_inv.device != reference.device:
+                scale_inv = scale_inv.to(reference.device)
             quantizer = tensor._quantizer  # Deep-copied in constructor
             out_tensor = Float8Tensor(
                 data=func_out,
-                shape=func_out.shape,
-                dtype=tensor.dtype,
+                shape=torch.Size(args[1]),
+                dtype=output_dtype,
                 fp8_dtype=tensor._fp8_dtype,
                 fp8_scale_inv=scale_inv,
                 data_transpose=func_transposed_out,
                 quantizer=quantizer,
-                device=tensor.device,
+                device=reference.device,
             )
             return out_tensor
 
         if func == torch.ops.aten.as_strided.default:
             tensor = args[0]
             data = tensor._data
+            if data is None:
+                size = torch.Size(args[1])
+                stride = tuple(args[2])
+                storage_offset = (kwargs or {}).get(
+                    "storage_offset",
+                    args[3] if len(args) > 3 else tensor.storage_offset(),
+                )
+                # A contiguous 2D row shard maps to a column slice in the
+                # persistent transpose and can remain a Float8Tensor.
+                has_valid_transpose = (
+                    tensor._transpose is not None and not tensor._transpose_invalid
+                )
+                is_contiguous_row_shard = (
+                    tensor.dim() == 2  # pylint: disable=chained-comparison
+                    and tensor.shape[1] > 0
+                    and len(size) == 2
+                    and size[1] == tensor.shape[1]
+                    and stride == tuple(tensor.stride())
+                )
+                if (
+                    has_valid_transpose
+                    and is_contiguous_row_shard
+                    and storage_offset % tensor.shape[1] == 0
+                ):
+                    row_start = storage_offset // tensor.shape[1]
+                    row_end = row_start + size[0]
+                    if 0 <= row_start and row_end <= tensor.shape[0]:
+                        transpose_out = tensor._transpose[:, row_start:row_end]
+                        return Float8Tensor.make_like(
+                            tensor,
+                            data=None,
+                            data_transpose=transpose_out,
+                            shape=size,
+                        )
+
+                # Arbitrary logical strides are not generally affine views of
+                # transposed storage. Fall back explicitly to high precision.
+                return func(tensor.dequantize(), *args[1:], **(kwargs or {}))
+
             # Apply as_strided to the primary uint8 data
             func_out = data.__torch_dispatch__(
                 func,
@@ -746,8 +872,6 @@ class Float8Tensor(Float8TensorStorage, QuantizedTensor):
 
         if func == torch.ops.aten.detach.default:
             return cls.detach(args[0])
-        if func == torch.ops.aten.clone.default:
-            return cls.clone(args[0])
 
         if func == torch.ops.aten.copy_.default:
             dst, src = args[0], args[1]
@@ -893,7 +1017,7 @@ class Float8Tensor(Float8TensorStorage, QuantizedTensor):
             return self._data.shape
         if self._transpose is not None:
             transpose_shape = self._transpose.shape
-            return torch.Size(tuple(transpose_shape[1:]) + (transpose_shape[0],))
+            return torch.Size(transpose_shape[1:] + transpose_shape[:1])
         return torch.Tensor.size(self)
 
     @property
@@ -923,9 +1047,19 @@ class Float8Tensor(Float8TensorStorage, QuantizedTensor):
         with ``torch.serialization.add_safe_globals`` to keep
         ``torch.load(weights_only=True)`` compatibility.
         """
+        data_transpose = None
+        if self._data is None and self._transpose is not None and not self._transpose_invalid:
+            data_transpose = self._transpose
         return (
             _make_float8_tensor_in_reduce_ex,
-            (self._data, self._fp8_dtype, self._scale_inv, self.dtype, self.shape),
+            (
+                self._data,
+                self._fp8_dtype,
+                self._scale_inv,
+                self.dtype,
+                self.shape,
+                data_transpose,
+            ),
         )
 
     @classmethod
@@ -964,7 +1098,7 @@ class Float8Tensor(Float8TensorStorage, QuantizedTensor):
         """
 
         # Tensor device
-        new_device = tensor.device if tensor.is_cuda else self.device
+        new_device = tensor.device if tensor.device.type == te_device_type() else self.device
         if not devices_match(new_device, tensor.device):
             tensor = tensor.to(device=new_device)
 
@@ -1021,11 +1155,12 @@ class Float8Tensor(Float8TensorStorage, QuantizedTensor):
 
 
 def _make_float8_tensor_in_reduce_ex(
-    data: torch.Tensor,
+    data: Optional[torch.Tensor],
     fp8_dtype: DType,
     fp8_scale_inv: torch.Tensor,
     dtype: torch.dtype,
     shape: torch.Size,
+    data_transpose: Optional[torch.Tensor] = None,
 ) -> Float8Tensor:
     """Reconstruct a ``Float8Tensor`` from its ``__reduce_ex__`` payload."""
     return Float8Tensor(
@@ -1034,7 +1169,12 @@ def _make_float8_tensor_in_reduce_ex(
         fp8_scale_inv=fp8_scale_inv,
         dtype=dtype,
         shape=shape,
-        device=data.device if data is not None else None,
+        data_transpose=data_transpose,
+        device=(
+            data.device
+            if data is not None
+            else data_transpose.device if data_transpose is not None else None
+        ),
     )
 
 
@@ -1055,16 +1195,10 @@ class _ViewFunc(torch.autograd.Function):
         ctx.shape = tensor.shape
         if shape is None:
             return tensor.detach()
-        out_data = tensor._data.view(*shape)
-        out_shape = out_data.size()
-        out_transpose = None if tensor._transpose_invalid else tensor._transpose
-        if out_transpose is not None:
-            out_transpose_shape = out_transpose.size()
-            if out_transpose_shape[0] != out_shape[-1] or out_transpose_shape[1:] != out_shape[:-1]:
-                out_transpose = None
-            else:
-                view_shape_for_transpose = [shape[-1]] + list(shape[:-1])
-                out_transpose = out_transpose.view(*view_shape_for_transpose)
+        out_data = tensor._data.view(*shape) if tensor._data is not None else None
+        out_shape = (
+            out_data.size() if out_data is not None else _resolve_view_shape(tensor.shape, shape)
+        )
         return Float8Tensor(
             shape=out_shape,
             dtype=tensor.dtype,
@@ -1072,7 +1206,7 @@ class _ViewFunc(torch.autograd.Function):
             data=out_data,
             fp8_scale_inv=tensor._scale_inv,
             fp8_dtype=tensor._fp8_dtype,
-            data_transpose=out_transpose,
+            data_transpose=tensor._view_transpose(out_shape),
             quantizer=tensor._quantizer,
             device=tensor.device,
         )
@@ -1105,14 +1239,6 @@ class _ReshapeFunc(torch.autograd.Function):
             return tensor.detach()
         out_data = tensor._data.reshape(*shape)
         out_shape = out_data.size()
-        out_transpose = None if tensor._transpose_invalid else tensor._transpose
-        if out_transpose is not None:
-            out_transpose_shape = out_transpose.size()
-            if out_transpose_shape[0] != out_shape[-1] or out_transpose_shape[1:] != out_shape[:-1]:
-                out_transpose = None
-            else:
-                reshape_shape_for_transpose = [shape[-1]] + list(shape[:-1])
-                out_transpose = out_transpose.reshape(*reshape_shape_for_transpose)
         return Float8Tensor(
             shape=out_shape,
             dtype=tensor.dtype,
@@ -1120,7 +1246,7 @@ class _ReshapeFunc(torch.autograd.Function):
             data=out_data,
             fp8_scale_inv=tensor._scale_inv,
             fp8_dtype=tensor._fp8_dtype,
-            data_transpose=out_transpose,
+            data_transpose=tensor._view_transpose(out_shape, allow_copy=True),
             quantizer=tensor._quantizer,
             device=tensor.device,
         )

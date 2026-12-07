@@ -14,8 +14,6 @@ from utils import run_distributed
 import pytest
 import torch
 
-import transformer_engine.pytorch as te
-
 NUM_PROCS: int = torch.cuda.device_count()
 _FSDP2_DIR = Path(__file__).parent.resolve() / "fsdp2_tests"
 
@@ -27,7 +25,6 @@ sys.path.pop(0)
 
 
 @pytest.mark.skipif(NUM_PROCS % 2 != 0, reason="Requires even number of GPUs")
-@pytest.mark.skipif(not te.torch_version() >= (2, 4, 0), reason="Requires PyTorch 2.4.0+")
 def test_fsdp2_model_tests():
     """All FSDP2 model tests (parametrized internally by recipe, fp8_init, sharding, layer)."""
     test_path = _FSDP2_DIR / "run_fsdp2_model.py"
@@ -42,6 +39,8 @@ def test_fsdp2_model_tests():
             "-v",
             "-s",
             "--tb=short",
+            "-k",
+            "not hybrid",
         ],
         valid_returncodes=(0, 5),
         env=os.environ,
@@ -50,7 +49,6 @@ def test_fsdp2_model_tests():
 
 
 @pytest.mark.skipif(NUM_PROCS < 2, reason="Requires 2+ GPUs")
-@pytest.mark.skipif(not te.torch_version() >= (2, 4, 0), reason="Requires PyTorch 2.4.0+")
 def test_fsdp2_fused_adam_tests():
     """All FSDP2 FusedAdam tests (parametrized internally by recipe, test variant)."""
     test_path = _FSDP2_DIR / "run_fsdp2_fused_adam.py"
@@ -69,7 +67,7 @@ def test_fsdp2_fused_adam_tests():
             # The following 2 tests need to be run in sequence,
             # as they depend on each other.
             "-k",
-            "not dcp_resharding_save and not dcp_resharding_load",
+            "not hybrid and not dcp_resharding_save and not dcp_resharding_load",
         ],
         valid_returncodes=(0, 5),
         env=os.environ,
@@ -78,7 +76,6 @@ def test_fsdp2_fused_adam_tests():
 
 
 @pytest.mark.skipif(NUM_PROCS < 2, reason="Requires 2+ GPUs")
-@pytest.mark.skipif(not te.torch_version() >= (2, 4, 0), reason="Requires PyTorch 2.4.0+")
 def test_fsdp2_mem_leak_tests():
     """FSDP2 memory leak detection tests (parametrized internally by recipe, quantized_model_init)."""
     test_path = _FSDP2_DIR / "run_fsdp2_mem_leak.py"
@@ -102,7 +99,6 @@ def test_fsdp2_mem_leak_tests():
 
 
 @pytest.mark.skipif(NUM_PROCS < 4, reason="Requires 4+ GPUs for DP4→DP2 resharding test")
-@pytest.mark.skipif(not te.torch_version() >= (2, 4, 0), reason="Requires PyTorch 2.4.0+")
 @pytest.mark.parametrize("recipe", _parametrize_recipes())
 def test_fsdp2_fused_adam_dcp_resharding(recipe):
     """DCP checkpoint saved with DP4 loads correctly into DP2 (cross-topology resharding).
@@ -163,6 +159,55 @@ def test_fsdp2_fused_adam_dcp_resharding(recipe):
         timeout=300,
     )
     assert result.returncode == 0, f"DCP resharding load phase failed: {result.returncode}"
+
+
+@pytest.mark.skipif(NUM_PROCS < 2, reason="Requires 2+ GPUs")
+def test_fsdp2_hybrid_fused_adam_tests():
+    """FSDP2 FusedAdam tests with hybrid quantized params (parametrized by hybrid recipe)."""
+    test_path = _FSDP2_DIR / "run_fsdp2_fused_adam.py"
+    nproc = min(NUM_PROCS, 2)
+    run_distributed(
+        [
+            "torchrun",
+            f"--nproc_per_node={nproc}",
+            "--local-ranks-filter=0",
+            "-m",
+            "pytest",
+            str(test_path),
+            "-v",
+            "-s",
+            "--tb=short",
+            "-k",
+            "hybrid",
+        ],
+        valid_returncodes=(0, 5),
+        env=os.environ,
+        timeout=600,
+    )
+
+
+@pytest.mark.skipif(NUM_PROCS % 2 != 0, reason="Requires even number of GPUs")
+def test_fsdp2_hybrid_model_tests():
+    """FSDP2 model tests with hybrid quantized params (parametrized by hybrid recipe)."""
+    test_path = _FSDP2_DIR / "run_fsdp2_model.py"
+    run_distributed(
+        [
+            "torchrun",
+            f"--nproc_per_node={NUM_PROCS}",
+            "--local-ranks-filter=0",
+            "-m",
+            "pytest",
+            str(test_path),
+            "-v",
+            "-s",
+            "--tb=short",
+            "-k",
+            "hybrid",
+        ],
+        valid_returncodes=(0, 5),
+        env=os.environ,
+        timeout=600,
+    )
 
 
 def test_dummy() -> None:

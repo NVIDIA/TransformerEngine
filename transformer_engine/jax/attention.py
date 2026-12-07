@@ -3,8 +3,9 @@
 # See LICENSE for license information.
 """JAX multi-head attention modules"""
 from __future__ import annotations
-from enum import Enum
+from enum import Enum, IntEnum
 from functools import partial
+import math
 from typing import Any, Callable, Mapping, Optional, Tuple, Union
 import warnings
 
@@ -16,10 +17,17 @@ from transformer_engine_jax import NVTE_Bias_Type
 from transformer_engine_jax import NVTE_Mask_Type
 from transformer_engine_jax import NVTE_QKV_Layout
 from transformer_engine_jax import NVTE_QKV_Format
-from transformer_engine_jax import nvte_get_qkv_format
 from transformer_engine_jax import NVTE_Softmax_Type
 
 from . import cpp_extensions as tex
+
+
+class FusedAttnBackend(IntEnum):
+    """Fused attention support results, with values matching the common C API."""
+
+    No_Backend = -1
+    F16_arbitrary_seqlen = 1
+    FP8 = 2
 
 
 class AttnBiasType(Enum):
@@ -32,6 +40,7 @@ class AttnBiasType(Enum):
     NO_BIAS = NVTE_Bias_Type.NVTE_NO_BIAS
     PRE_SCALE_BIAS = NVTE_Bias_Type.NVTE_PRE_SCALE_BIAS
     POST_SCALE_BIAS = NVTE_Bias_Type.NVTE_POST_SCALE_BIAS
+    ALIBI = NVTE_Bias_Type.NVTE_ALIBI
 
 
 class AttnMaskType(Enum):
@@ -138,7 +147,7 @@ class QKVLayout(Enum):
         """
         Return the corresponding qkv_format (BSHD, SBHD, THD)
         """
-        return QKVFormat(nvte_get_qkv_format(self.value))
+        return QKVFormat.THD if self.is_thd() else QKVFormat.BSHD
 
     def is_qkvpacked(self):
         """
@@ -325,6 +334,7 @@ def canonicalize_attn_mask_type(attn_mask_type: str):
 
 def is_fused_attn_kernel_available(
     is_training,
+    batch_size,
     q_dtype,
     kv_dtype,
     qkv_layout,
@@ -339,32 +349,55 @@ def is_fused_attn_kernel_available(
     head_dim_qk,
     head_dim_v,
     window_size: Optional[Tuple[int, int]] = None,
+    return_max_logit: bool = False,
+    bottom_right_diagonal: Optional[bool] = None,
+    bias_batch: Optional[int] = None,
+    bias_heads: Optional[int] = None,
+    bias_seqlen_q: Optional[int] = None,
+    bias_seqlen_kv: Optional[int] = None,
+    max_segments_per_seq: int = 1,
+    fp8: bool | str = False,
 ):
     """
-    To check whether the fused attention kernel is supported
+    To check whether the fused attention kernel is supported.
     """
     window_size_tuple = (-1, -1) if window_size is None else window_size
 
     def make_helper(attn_mask_type):
+        bottom_right = (
+            attn_mask_type.is_bottom_right()
+            if bottom_right_diagonal is None
+            else bottom_right_diagonal
+        )
         return tex.FusedAttnHelper(
-            is_training,
-            q_dtype,
-            kv_dtype,
-            qkv_layout,
-            attn_bias_type,
-            attn_mask_type,
-            softmax_type,
-            dropout_probability,
-            q_num_heads,
-            kv_num_heads,
-            q_max_seqlen,
-            kv_max_seqlen,
-            head_dim_qk,
-            head_dim_v,
-            window_size_tuple,
+            is_training=is_training,
+            batch_size=batch_size,
+            q_dtype=q_dtype,
+            kv_dtype=kv_dtype,
+            qkv_layout=qkv_layout,
+            attn_bias_type=attn_bias_type,
+            attn_mask_type=attn_mask_type,
+            softmax_type=softmax_type,
+            dropout_probability=dropout_probability,
+            q_num_heads=q_num_heads,
+            kv_num_heads=kv_num_heads,
+            q_max_seqlen=q_max_seqlen,
+            kv_max_seqlen=kv_max_seqlen,
+            head_dim_qk=head_dim_qk,
+            head_dim_v=head_dim_v,
+            window_size=window_size_tuple,
+            return_max_logit=return_max_logit,
+            bottom_right_diagonal=bottom_right,
+            bias_batch=bias_batch,
+            bias_heads=bias_heads,
+            bias_seqlen_q=bias_seqlen_q,
+            bias_seqlen_kv=bias_seqlen_kv,
+            max_segments_per_seq=max_segments_per_seq,
+            fp8=fp8,
         )
 
-    return make_helper(attn_mask_type).is_fused_attn_kernel_available()
+    helper = make_helper(attn_mask_type)
+    return helper.is_fused_attn_kernel_available()
 
 
 def _obtain_batch_and_max_seqlen(qkv, qkv_layout):
@@ -691,6 +724,7 @@ def _segment_ids_pos_to_seqlens_offsets(
     attn_mask_type,
     window_size,
     max_segments_per_seq,
+    allow_fast_causal_path=True,
 ):
     """Compute per-segment seqlens and start offsets(currently only used for THD)
     Given segment-id and segment-position tensors for Q and KV,
@@ -712,17 +746,20 @@ def _segment_ids_pos_to_seqlens_offsets(
                         Used here only as a fast-path eligibility hint
         max_segments_per_seq: maximum number of segments expected per row
                               Used to size the bincount / argwhere outputs
+        allow_fast_causal_path: whether the caller permits the boundary-only fast path.
+                                Ring attention disables it because rotated Q and KV subsets can
+                                have inter-segment padding at different local boundaries.
 
     Routing (only invoked for THD qkv_layout):
         1. Fast path -- ``_segment_ids_pos_to_seqlens_offsets_fast_causal_path``.
            O(T) per row. Counts all segment tokens via bincount on
            segment_ids and trims at most one token per segment at the
-           boundary. Used for:
+           boundary. Used only when Q and KV have identical segment metadata,
+           and ``allow_fast_causal_path`` is true for:
              - top-left CAUSAL / PADDING_CAUSAL with ``window_size is None``
              - SWA with ``window_size == (-1, -1)`` and not bottom-right
-           Bottom-right causal cross-attention is excluded: the boundary
-           trim leaves kv_seqlen short by one per active segment, which
-           shifts the BRCM bottom-right alignment by one KV per Q row.
+           Independent Q and KV metadata is routed through the general path,
+           even when the maximum sequence lengths happen to be equal.
 
         2. Slow path -- ``_get_seqlens_offsets_thd``.
            O(T * max_segments_per_seq) per row. Per-segment min/max
@@ -755,11 +792,41 @@ def _segment_ids_pos_to_seqlens_offsets(
     # must route bottom-right masks to the slow path.
 
     # Fast path: O(T) per row.
-    if (
-        attn_mask_type.is_causal() and not attn_mask_type.is_bottom_right() and window_size is None
-    ) or (window_size == (-1, -1) and not attn_mask_type.is_bottom_right()):
-        return _segment_ids_pos_to_seqlens_offsets_fast_causal_path(
-            segment_ids_q, segment_ids_kv, segment_pos_q, segment_pos_kv, max_segments_per_seq
+    fast_path_requested = allow_fast_causal_path and (
+        (
+            attn_mask_type.is_causal()
+            and not attn_mask_type.is_bottom_right()
+            and window_size is None
+        )
+        or (window_size == (-1, -1) and not attn_mask_type.is_bottom_right())
+    )
+    if fast_path_requested and (
+        segment_ids_q.shape == segment_ids_kv.shape and segment_pos_q.shape == segment_pos_kv.shape
+    ):
+        # The boundary-only algorithm is correct when Q and KV describe the same
+        # tokens. Cross-attention can have independent metadata even when its static
+        # shapes match, so select the fast path using the runtime metadata values.
+        metadata_matches = jnp.logical_and(
+            jnp.array_equal(segment_ids_q, segment_ids_kv),
+            jnp.array_equal(segment_pos_q, segment_pos_kv),
+        )
+        return jax.lax.cond(
+            metadata_matches,
+            lambda: _segment_ids_pos_to_seqlens_offsets_fast_causal_path(
+                segment_ids_q,
+                segment_ids_kv,
+                segment_pos_q,
+                segment_pos_kv,
+                max_segments_per_seq,
+            ),
+            lambda: _get_seqlens_offsets_thd(
+                segment_ids_q,
+                segment_ids_kv,
+                segment_pos_q,
+                segment_pos_kv,
+                attn_mask_type,
+                max_segments_per_seq,
+            ),
         )
     # Slow path: O(T * max_segments_per_seq) per row.
     return _get_seqlens_offsets_thd(
@@ -825,10 +892,39 @@ class SequenceDescriptor:
         return cls(*children)
 
     def get_seqlens_and_offsets(
-        self, attn_mask_type, qkv_layout, window_size, max_segments_per_seq
+        self,
+        attn_mask_type,
+        qkv_layout,
+        window_size,
+        max_segments_per_seq,
     ):
         """
         Acquire the seqlens/offsets for cuDNN backend.
+
+        The implementation automatically selects the fastest correct metadata path.
+        """
+        return self._get_seqlens_and_offsets(
+            attn_mask_type,
+            qkv_layout,
+            window_size,
+            max_segments_per_seq,
+            allow_fast_causal_path=True,
+        )
+
+    def _get_seqlens_and_offsets(
+        self,
+        attn_mask_type,
+        qkv_layout,
+        window_size,
+        max_segments_per_seq,
+        *,
+        allow_fast_causal_path,
+    ):
+        """Internal variant that lets CP primitives disable the causal fast path.
+
+        Rotated THD ring steps may have different local Q and KV boundaries even
+        when their metadata matched before rotation. Only those internal callers
+        should override automatic fast-path selection.
         """
         q_segment_ids, kv_segment_ids = self.segment_ids
         q_segment_pos, kv_segment_pos = self.segment_pos
@@ -869,8 +965,8 @@ class SequenceDescriptor:
                 n_extra_batch_dims_kv = kv_segment_ids.ndim - kv_segment_pos.ndim
                 extra_batch_shape_q = q_segment_ids.shape[:n_extra_batch_dims_q]
                 extra_batch_shape_kv = kv_segment_ids.shape[:n_extra_batch_dims_kv]
-                extra_flat_batch_size_q = jnp.prod(extra_batch_shape_q)
-                extra_flat_batch_size_kv = jnp.prod(extra_batch_shape_kv)
+                extra_flat_batch_size_q = math.prod(extra_batch_shape_q)
+                extra_flat_batch_size_kv = math.prod(extra_batch_shape_kv)
                 # vmap below requires same batch size on axis 0 for q_flat and kv_flat; JAX will raise if they differ.
                 q_flat = q_segment_ids.reshape(
                     extra_flat_batch_size_q, *q_segment_ids.shape[n_extra_batch_dims_q:]
@@ -884,6 +980,7 @@ class SequenceDescriptor:
                     attn_mask_type=attn_mask_type,
                     window_size=window_size,
                     max_segments_per_seq=max_segments_per_seq,
+                    allow_fast_causal_path=allow_fast_causal_path,
                 )
 
                 q_sl, kv_sl, q_off, kv_off = jax.vmap(
@@ -903,6 +1000,7 @@ class SequenceDescriptor:
                     attn_mask_type,
                     window_size,
                     max_segments_per_seq,
+                    allow_fast_causal_path,
                 )
         # BSHD: compute seqlens/offsets.
         else:
@@ -1053,6 +1151,8 @@ def _legacy_fused_attn(
     context_parallel_causal_load_balanced: bool = False,
     context_parallel_axis: str = "",
     softmax_offset: Optional[jnp.ndarray] = None,
+    return_max_logit: bool = False,
+    fp8: bool | str = False,
 ):
     """
     Perform non-THD (non-packed) cuDNN fused attention.
@@ -1084,8 +1184,15 @@ def _legacy_fused_attn(
         context_parallel_causal_load_balanced (bool):
             Indicates the sequences are ordered for causal mask load balancing when running context parallelism.
         context_parallel_axis (str): The name of the context parallel axis.
+        softmax_offset (Optional[jnp.ndarray]): An optional learnable softmax offset tensor with shape
+            [1, num_heads, 1, 1]. Used when softmax_type is AttnSoftmaxType.LEARNABLE_SOFTMAX.
+        return_max_logit (bool): If True, also return per-head maximum attention logits
+            with shape ``[h]``.
     Returns:
-        (jnp.ndarray): The output tensor from the fused attention.
+        jnp.ndarray:
+            Attention output when ``return_max_logit`` is False.
+        tuple[jnp.ndarray, jnp.ndarray]:
+            ``(output, max_logit)`` when ``return_max_logit`` is True.
     """
     assert (
         not qkv_layout.is_thd()
@@ -1139,6 +1246,8 @@ def _legacy_fused_attn(
         context_parallel_strategy=context_parallel_strategy,
         context_parallel_causal_load_balanced=context_parallel_causal_load_balanced,
         context_parallel_axis=context_parallel_axis,
+        return_max_logit=return_max_logit,
+        fp8=fp8,
     )
 
     return output
@@ -1164,6 +1273,8 @@ def fused_attn_thd(
     context_parallel_causal_load_balanced: bool = False,
     context_parallel_axis: str = "",
     softmax_offset: Optional[jnp.ndarray] = None,
+    return_max_logit: bool = False,
+    fp8: bool | str = False,
 ):
     """
     Deprecated THD fused attn, please use fusd_attn with SequenceDescriptor
@@ -1218,12 +1329,17 @@ def fused_attn_thd(
         context_parallel_strategy=context_parallel_strategy,
         context_parallel_causal_load_balanced=context_parallel_causal_load_balanced,
         context_parallel_axis=context_parallel_axis,
+        return_max_logit=return_max_logit,
+        fp8=fp8,
     )
 
     return output
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18))
+@partial(
+    jax.custom_vjp,
+    nondiff_argnums=(5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20),
+)
 def _fused_attn(
     qkv: Tuple[jnp.ndarray, ...],
     bias: Optional[jnp.ndarray],
@@ -1244,6 +1360,9 @@ def _fused_attn(
     context_parallel_axis: str,
     context_checkpoint_name: str = "context",
     stripe_size: int | None = None,
+    return_max_logit: bool = False,
+    fp8: bool | str = False,
+    quantized_qkv=None,
 ):
     output, _ = _fused_attn_fwd_rule(
         qkv,
@@ -1265,6 +1384,9 @@ def _fused_attn(
         context_parallel_axis,
         context_checkpoint_name=context_checkpoint_name,
         stripe_size=stripe_size,
+        return_max_logit=return_max_logit,
+        fp8=fp8,
+        quantized_qkv=quantized_qkv,
     )
     return output
 
@@ -1289,8 +1411,11 @@ def _fused_attn_fwd_rule(
     context_parallel_axis,
     context_checkpoint_name,
     stripe_size,
+    return_max_logit,
+    fp8,
+    quantized_qkv=None,
 ):
-    output, softmax_aux, rng_state = tex.fused_attn_fwd(
+    output, softmax_aux, rng_state, max_logit = tex.fused_attn_fwd(
         qkv,
         bias,
         softmax_offset,
@@ -1309,11 +1434,16 @@ def _fused_attn_fwd_rule(
         context_parallel_causal_load_balanced=context_parallel_causal_load_balanced,
         context_parallel_axis=context_parallel_axis,
         stripe_size=stripe_size,
+        return_max_logit=return_max_logit,
+        fp8=fp8,
+        quantized_qkv=quantized_qkv,
     )
     output = checkpoint_name(output, context_checkpoint_name)
     softmax_aux = checkpoint_name(softmax_aux, context_checkpoint_name)
     rng_state = checkpoint_name(rng_state, context_checkpoint_name)
-    return output, (
+    max_logit = checkpoint_name(max_logit, context_checkpoint_name)
+    attn_output = (output, max_logit) if return_max_logit else output
+    return attn_output, (
         qkv,
         bias,
         sequence_descriptor,
@@ -1321,6 +1451,7 @@ def _fused_attn_fwd_rule(
         rng_state,
         softmax_offset,
         output,
+        quantized_qkv,
     )
 
 
@@ -1339,10 +1470,14 @@ def _fused_attn_bwd_rule(
     context_parallel_axis,
     context_checkpoint_name,
     stripe_size,
+    return_max_logit,
+    fp8,
     ctx,
     dz,
 ):
     del context_checkpoint_name
+    if return_max_logit:
+        dz, _ = dz
     (
         qkv,
         bias,
@@ -1351,6 +1486,7 @@ def _fused_attn_bwd_rule(
         rng_state,
         softmax_offset,
         output,
+        quantized_qkv,
     ) = ctx
     grad_qkv, grad_bias, grad_softmax_offset = tex.fused_attn_bwd(
         qkv,
@@ -1374,8 +1510,10 @@ def _fused_attn_bwd_rule(
         context_parallel_causal_load_balanced=context_parallel_causal_load_balanced,
         context_parallel_axis=context_parallel_axis,
         stripe_size=stripe_size,
+        fp8=fp8,
+        quantized_qkv=quantized_qkv,
     )
-    if attn_bias_type == AttnBiasType.NO_BIAS:
+    if attn_bias_type in (AttnBiasType.NO_BIAS, AttnBiasType.ALIBI):
         grad_bias = None
     if softmax_type != AttnSoftmaxType.LEARNABLE_SOFTMAX:
         grad_softmax_offset = None
@@ -1383,6 +1521,7 @@ def _fused_attn_bwd_rule(
         grad_qkv,
         grad_bias,
         grad_softmax_offset,
+        None,
         None,
         None,
     )
@@ -1444,6 +1583,23 @@ def _fused_attn_score_mod_bwd_rule(config, context_checkpoint_name, ctx, dz):
 _fused_attn_score_mod.defvjp(_fused_attn_score_mod_fwd_rule, _fused_attn_score_mod_bwd_rule)
 
 
+def quantize_attention_qkv(qkv):
+    """Quantize separate BSHD Q/K/V into attention-ready BHSD MXFP8 tensor pairs.
+
+    The returned ``ScaledTensor2x`` operands can be passed as ``quantized_qkv``
+    to :func:`fused_attn`. Both directions are quantized independently from the
+    original operands. Quantized buffers are non-differentiable auxiliary data;
+    attention gradients flow to the original ``qkv`` arrays.
+    """
+    from .cpp_extensions.mxfp8_attention import quantize_qkv
+
+    if len(qkv) != 3 or any(x.ndim != 4 for x in qkv):
+        raise ValueError("quantize_attention_qkv requires three separate BSHD arrays.")
+    if any(x.dtype not in (jnp.float16, jnp.bfloat16) for x in qkv):
+        raise ValueError("quantize_attention_qkv requires FP16/BF16 operands.")
+    return quantize_qkv(qkv)
+
+
 def fused_attn(
     qkv: Tuple[jnp.ndarray, ...],
     bias: Optional[jnp.ndarray],
@@ -1468,15 +1624,22 @@ def fused_attn(
     score_mod_bprop: Optional[Callable] = None,
     score_mod_tensors: Optional[Mapping[str, Any]] = None,
     score_mod_bprop_tensors: Optional[Mapping[str, Any]] = None,
+    return_max_logit: bool = False,
+    fp8: bool | str = False,
+    quantized_qkv=None,
 ):
     """
     Perform cuDNN fused attention.
 
-    This function implements the following formula:
+    This function implements the following formula::
+
         BMM1 -> (PreBias) -> ScaleMaskSoftmax -> (PostBias) -> (Dropout) -> BMM2
+
     Args:
         qkv (Tuple[jnp.ndarray, ...]): A tuple containing query, key, and value tensors.
-        It supports three formats:
+
+            It supports three formats:
+
             - `(qkv_packed,)`: For interleaved QKV packed format, typically used when query, key,
               and value have the same shape (e.g., self-attention).
             - `(query, kv_packed)`: For separate query and KV packed format, typically used when
@@ -1524,8 +1687,22 @@ def fused_attn(
             non-differentiable auxiliary inputs.
         score_mod_bprop_tensors (Optional[Mapping[str, Any]]): Additional tensors or
             Python/NumPy scalars made available to `score_mod_bprop`.
+        fp8 (bool | str): False disables FP8 attention; "mxfp8" enables block-scaled
+            MXFP8 attention. Current and delayed tensor scaling are not supported
+            for JAX attention; fp8=True is invalid.
+            This option is independent of the GEMM quantization recipe.
+            Outputs and gradients retain the input FP16/BF16 dtype.
+        quantized_qkv (Optional[Tuple[ScaledTensor2x, ...]]): Prequantized MXFP8
+            Q/K/V, each with independent unswizzled BHSD rowwise/columnwise data
+            and E8M0 scales. Requires ``fp8="mxfp8"``. The original ``qkv``
+            supplies shapes, model dtype, gradient targets and FP16/BF16 backward
+            operands. See :func:`quantize_attention_qkv`.
+        return_max_logit (bool): If True, also return per-head maximum attention logits
+            with shape ``[h]``.
     Returns:
-        (jnp.ndarray): The output tensor from the fused attention.
+        jnp.ndarray or tuple[jnp.ndarray, jnp.ndarray]:
+            Attention output when ``return_max_logit`` is False, or
+            ``(output, max_logit)`` when ``return_max_logit`` is True.
 
     Examples (non-THD, also known as non-packed):
         >>> #  q_segment_ids = [[1, 1, 1, 0], [1, 1, 0, 0]], 0 means padded tokens
@@ -1556,6 +1733,35 @@ def fused_attn(
                              AttnBiasType.NO_BIAS, AttnMaskType.PADDING_CAUSAL_MASK,
                              QKVLayout.T3HD, 0.125, 0, True, 3)
     """
+    if fp8 not in (False, "mxfp8"):
+        raise ValueError(
+            'fp8 must be False or "mxfp8". JAX attention does not support current or delayed'
+            " tensor scaling."
+        )
+    if quantized_qkv is not None:
+        if fp8 != "mxfp8":
+            raise ValueError('quantized_qkv requires fp8="mxfp8".')
+        if not isinstance(sequence_descriptor, SequenceDescriptor):
+            raise ValueError("quantized_qkv requires a SequenceDescriptor.")
+        from .cpp_extensions.mxfp8_attention import prequantized_buffers
+
+        # Keep auxiliary buffers as plain arrays across the custom VJP. The
+        # quantized tensor constructors validate real arrays, whereas JAX may
+        # reconstruct cotangent pytrees with opaque sentinel leaves.
+        quantized_qkv = prequantized_buffers(qkv, quantized_qkv, qkv_layout)
+    if fp8 == "mxfp8":
+        if qkv_layout.is_thd():
+            raise ValueError("MXFP8 attention does not support THD format.")
+        from .sharding import is_mesh_available, global_mesh_resource, get_mesh_axis_size
+
+        if is_mesh_available():
+            cp_axis = context_parallel_axis or global_mesh_resource().cp_resource
+            if get_mesh_axis_size(cp_axis) > 1:
+                from .cpp_extensions.mxfp8_attention import context_parallel_qkv
+
+                qkv = context_parallel_qkv(qkv, quantized_qkv, qkv_layout)
+                qkv_layout = QKVLayout.BSHD_BSHD_BSHD
+                quantized_qkv = None
     if score_mod is None:
         score_mod_only_args = [
             name
@@ -1569,6 +1775,10 @@ def fused_attn(
         if score_mod_only_args:
             raise ValueError(f"{', '.join(score_mod_only_args)} require score_mod to be provided.")
     else:
+        if fp8:
+            raise ValueError("FP8 is not supported with score_mod fused_attn.")
+        if return_max_logit:
+            raise ValueError("return_max_logit is not supported with score_mod fused_attn.")
         tex.validate_fused_attn_score_mod(
             qkv,
             bias,
@@ -1628,6 +1838,8 @@ def fused_attn(
             context_parallel_causal_load_balanced=context_parallel_causal_load_balanced,
             context_parallel_axis=context_parallel_axis,
             softmax_offset=softmax_offset,
+            return_max_logit=return_max_logit,
+            fp8=fp8,
         )
     if max_segments_per_seq > 1 and not qkv_layout.is_thd():
         warnings.warn(
@@ -1658,5 +1870,8 @@ def fused_attn(
         context_parallel_axis=context_parallel_axis,
         context_checkpoint_name=context_checkpoint_name,
         stripe_size=stripe_size,
+        return_max_logit=return_max_logit,
+        fp8=fp8,
+        quantized_qkv=quantized_qkv,
     )
     return output

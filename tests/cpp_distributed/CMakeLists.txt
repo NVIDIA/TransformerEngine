@@ -101,7 +101,7 @@ gtest_discover_tests(test_comm_gemm DISCOVERY_TIMEOUT 600)
 # Launched via mpirun; ncclUniqueId exchange uses MPI_Bcast (see test_ep_common.h).
 # The test binary only uses NCCL core symbols (ncclMemAlloc, ncclCommWindow*);
 # all ncclEp* calls live behind TE's public <transformer_engine/ep.h>, which is
-# statically linked into libtransformer_engine.so.
+# backed by the runtime-loaded libnccl_ep.so library.
 message(STATUS "EP test: NCCL headers: ${NCCL_INCLUDE_DIR}")
 set(EP_TEST_COMMON_INCLUDES
     ${NCCL_INCLUDE_DIR}
@@ -127,6 +127,27 @@ add_executable(test_ep test_ep.cu ../cpp/test_common.cu)
 target_include_directories(test_ep PRIVATE ${EP_TEST_COMMON_INCLUDES})
 target_link_libraries(test_ep PUBLIC ${EP_TEST_COMMON_LIBS})
 
+# libtransformer_engine.so calls into CPython for its CuTeDSL backend, so test executables must
+# link libpython. Check the library's undefined symbols rather than assuming this, since the tests
+# may be built against an installed library that was built without the CuTeDSL backend.
+execute_process(COMMAND ${CMAKE_NM} --dynamic --undefined-only "${TE_LIB}"
+                OUTPUT_VARIABLE TE_LIB_UNDEFINED_SYMBOLS
+                RESULT_VARIABLE TE_LIB_NM_RESULT)
+if(NOT TE_LIB_NM_RESULT EQUAL 0)
+  message(FATAL_ERROR "Failed to list the undefined symbols of ${TE_LIB} with '${CMAKE_NM}'")
+endif()
+if(TE_LIB_UNDEFINED_SYMBOLS MATCHES "[ \t]U _?Py[A-Za-z_]")
+  message(STATUS "${TE_LIB} requires CPython symbols, linking the tests against libpython")
+  # Find the interpreter too so older CMake versions use its version to locate libpython.
+  find_package(Python COMPONENTS Interpreter Development.Embed REQUIRED)
+  foreach(test_target test_comm_gemm test_ep)
+    target_link_libraries(${test_target} PRIVATE
+                          "-Wl,--no-as-needed"
+                          Python::Python
+                          "-Wl,--as-needed")
+  endforeach()
+endif()
+
 # Do NOT use gtest_discover_tests - these binaries require multi-process
 # launch via run_test_ep.sh, not direct single-process execution.
-message(STATUS "EP distributed tests enabled (NCCL EP statically linked into libtransformer_engine.so)")
+message(STATUS "EP distributed tests enabled (NCCL EP loaded from libnccl_ep.so at runtime)")

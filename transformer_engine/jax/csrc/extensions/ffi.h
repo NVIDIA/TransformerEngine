@@ -8,6 +8,8 @@
 #include <xla/ffi/api/ffi.h>
 
 #include <numeric>
+#include <string>
+#include <unordered_map>
 
 #include "common/util/logging.h"
 
@@ -19,6 +21,8 @@ using Result_Type = xla::ffi::Result<xla::ffi::AnyBuffer>;
 using Variadic_Buffer_Type = xla::ffi::RemainingArgs;
 using Variadic_Result_Type = xla::ffi::RemainingRets;
 using Error_Type = xla::ffi::Error;
+template <typename T>
+using Span_Type = xla::ffi::Span<const T>;
 using FFI = xla::ffi::Ffi;
 using FFI_Stream_Type = xla::ffi::PlatformStream<cudaStream_t>;
 using Dictionary = xla::ffi::Dictionary;
@@ -30,6 +34,21 @@ constexpr auto FFI_CudaGraph_Traits = {xla::ffi::Traits::kCmdBufferCompatible};
 DType convert_ffi_datatype_to_te_dtype(const xla::ffi::DataType& type);
 
 Error_Type ffi_with_cuda_error_check();
+
+// Wraps a caught std::exception as an Error_Type, prefixed with `context`.
+Error_Type ffi_internal_error(const std::string& context, const std::exception& e);
+
+// Runs `f`, returning an internal error prefixed with `context` if it throws, else the CUDA error
+// status. Exceptions must not propagate into XLA.
+template <typename F>
+Error_Type ffi_guard(const std::string& context, F&& f) {
+  try {
+    f();
+  } catch (const std::exception& e) {
+    return ffi_internal_error(context, e);
+  }
+  return ffi_with_cuda_error_check();
+}
 
 // source_location is not available in C++17, so we implement it ourselves
 #if defined(__GNUC__) || defined(__clang__)
@@ -124,15 +143,43 @@ inline static size_t te_dtype_bytes(const DType& type) {
   }
 }
 
+// Captures on a TE-owned stream, never the one XLA passes: work other threads enqueue on XLA's
+// stream while the capture is open would otherwise be swallowed into the discarded graph.
+inline cudaStream_t captureStreamForCurrentDevice() {
+  // One stream per thread and device, destroyed when the thread exits.
+  struct Streams {
+    std::unordered_map<int, cudaStream_t> by_device;
+    ~Streams() {
+      int current = 0;
+      if (cudaGetDevice(&current) != cudaSuccess) return;  // the runtime is already torn down
+      for (auto& [device, stream] : by_device) {
+        if (stream != nullptr && cudaSetDevice(device) == cudaSuccess) cudaStreamDestroy(stream);
+      }
+      cudaSetDevice(current);
+    }
+  };
+  thread_local Streams streams;
+  int device = 0;
+  NVTE_CHECK_CUDA(cudaGetDevice(&device));
+  auto& stream = streams.by_device[device];
+  if (stream == nullptr) {
+    cudaStream_t created;
+    NVTE_CHECK_CUDA(cudaStreamCreateWithFlags(&created, cudaStreamNonBlocking));
+    stream = created;
+  }
+  return stream;
+}
+
 template <typename... Args>
 Error_Type wrapInStreamCapture(std::function<Error_Type(cudaStream_t, Args...)> func,
-                               cudaStream_t stream, Args... args) {
+                               cudaStream_t /*stream*/, Args... args) {
+  cudaStream_t capture = captureStreamForCurrentDevice();
   cudaGraph_t graph{};
-  NVTE_CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+  NVTE_CHECK_CUDA(cudaStreamBeginCapture(capture, cudaStreamCaptureModeRelaxed));
 
-  Error_Type error = func(stream, std::forward<Args>(args)...);
+  Error_Type error = func(capture, std::forward<Args>(args)...);
 
-  NVTE_CHECK_CUDA(cudaStreamEndCapture(stream, &graph));
+  NVTE_CHECK_CUDA(cudaStreamEndCapture(capture, &graph));
   NVTE_CHECK_CUDA(cudaGraphDestroy(graph));
 
   return error;

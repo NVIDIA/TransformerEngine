@@ -4,6 +4,7 @@
 
 import math
 import os
+from contextlib import contextmanager, nullcontext
 from typing import Dict, List, Tuple, Optional
 import pytest
 
@@ -13,6 +14,7 @@ from torch.nn import Parameter
 
 from transformer_engine.pytorch.quantization import (
     FP8GlobalStateManager,
+    RecipeState,
 )
 from transformer_engine.pytorch._extra_state import UNSAFE_PICKLE_EXTRA_STATE_ENV
 from transformer_engine.pytorch.utils import (
@@ -42,10 +44,13 @@ from transformer_engine.pytorch import (
     is_nvfp4_available,
 )
 from transformer_engine.pytorch import checkpoint as te_checkpoint
+from transformer_engine.pytorch.distributed import (
+    is_fp8_activation_recompute_enabled,
+    in_fp8_activation_recompute_phase,
+)
 from transformer_engine.pytorch.cpp_extensions import general_gemm
 from transformer_engine.common import recipe
 from transformer_engine.pytorch import DType
-import transformer_engine_torch as tex
 from utils import ModelConfig, recipe_id, reset_rng_states, skip_unsupported_backward_override
 
 # Only run FP8 tests on supported devices.
@@ -81,6 +86,9 @@ if is_bf16_available():  # bf16 requires sm_80 or higher
 batch_sizes = [1, 2]
 
 all_boolean = [True, False]
+
+# fp8_meta key written by FP8GlobalStateManager.copy_forward_fp8_meta_tensors_for_recompute
+_FP8_RECOMPUTE_KEY = "global_fp8_buffer_pos_fwd_recompute"
 
 all_activations = [
     "gelu",
@@ -130,17 +138,14 @@ def nvfp4_rht_and_2d_quantization():
 
 
 def nvfp4_row_scaled():
-    nvfp4_recipe = recipe.NVFP4BlockScaling(
-        disable_rht=True,
+    return recipe.NVFP4BlockScaling(
+        disable_rht=False,
         disable_stochastic_rounding=True,
         disable_2d_quantization=True,
         row_scaled_activation=True,
-        backward_override="high_precision",
+        row_scaled_weight=True,
+        backward_override=None,
     )
-    nvfp4_recipe.fp4_quant_fwd_inp = recipe.QParams()
-    nvfp4_recipe.fp4_quant_fwd_weight = recipe.QParams()
-    nvfp4_recipe.fp4_quant_bwd_grad = recipe.QParams()
-    return nvfp4_recipe
 
 
 def nvfp4_4over6():
@@ -245,6 +250,43 @@ def assert_allclose(
 def reset_global_fp8_state():
     yield
     FP8GlobalStateManager.reset()
+
+
+@contextmanager
+def _disable_bf16_reduced_precision_reduction():
+    """TE disables cuBLASLt heuristics that store partial GEMM results in BF16.
+    This is to ensure precision is kept. This affects older archs like L40.
+    PyTorch does not do this by default, so we need to adjust PyTorch's
+    settings here to match TE's increased precision here.
+    """
+    original_value = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = original_value
+
+
+@pytest.fixture(autouse=True)
+def disable_bf16_reduced_precision_reduction():
+    with _disable_bf16_reduced_precision_reduction():
+        yield
+
+
+@contextmanager
+def _enable_tf32_matmul():
+    original_value = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = original_value
+
+
+@pytest.fixture(autouse=True)
+def enable_tf32_matmul():
+    with _enable_tf32_matmul():
+        yield
 
 
 class TorchScaledMaskedSoftmax(nn.Module):
@@ -648,7 +690,15 @@ def test_gpt_selective_activation_recompute(dtype, bs, model, fp8, recipe, fp8_m
 
 
 def _test_e2e_full_recompute(
-    bs, dtype, config, fp8, recipe, fp8_model_params=False, recompute=False, use_reentrant=True
+    bs,
+    dtype,
+    config,
+    fp8,
+    recipe,
+    fp8_model_params=False,
+    recompute=False,
+    use_reentrant=True,
+    inner_autocast=False,
 ):
     reset_rng_states()
     FP8GlobalStateManager.reset()
@@ -685,10 +735,17 @@ def _test_e2e_full_recompute(
         te_inp_hidden_states.retain_grad()
     te_inp_attn_mask = get_causal_attn_mask(config.max_seqlen_q)
 
-    with autocast(enabled=fp8, recipe=recipe):
+    forward = block
+    if inner_autocast:
+
+        def forward(*args, **kwargs):
+            with autocast(enabled=fp8, recipe=recipe):
+                return block(*args, **kwargs)
+
+    with autocast(enabled=fp8 and not inner_autocast, recipe=recipe):
         if recompute:
             te_out = te_checkpoint(
-                block,
+                forward,
                 te_inp_hidden_states,
                 attention_mask=te_inp_attn_mask,
                 checkpoint_core_attention=False,
@@ -697,7 +754,7 @@ def _test_e2e_full_recompute(
                 use_reentrant=use_reentrant,
             )
         else:
-            te_out = block(
+            te_out = forward(
                 te_inp_hidden_states,
                 attention_mask=te_inp_attn_mask,
                 checkpoint_core_attention=False,
@@ -785,6 +842,336 @@ def test_gpt_full_activation_recompute(
             msg=f"Mismatch in tensor {i}",
             **tols,
         )
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize("use_reentrant", all_boolean)
+def test_gpt_full_activation_recompute_with_inner_autocast(use_reentrant, monkeypatch):
+    """Check recompute numerics when FP8 autocast starts inside the checkpointed callable."""
+    if not use_reentrant:
+        # Non-reentrant checkpoint becomes non-deterministic with bias+GELU fusion.
+        monkeypatch.setenv("NVTE_BIAS_GELU_NVFUSION", "0")
+
+    dtype = torch.bfloat16
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    config = model_configs["126m"]
+
+    # Reference also opens the autocast inside the callable, so the only difference
+    # between the two runs is activation recompute.
+    outputs, names = _test_e2e_full_recompute(
+        1,
+        dtype,
+        config,
+        True,
+        fp8_recipe,
+        recompute=False,
+        use_reentrant=use_reentrant,
+        inner_autocast=True,
+    )
+
+    # Before the fix, phase 1 skipped the stash while the recompute still restored it, which
+    # surfaced as a KeyError on the recompute buffer lookup. Count both sides to pin that down.
+    stash_counts, restore_counts = {}, {}
+    stash_fn = FP8GlobalStateManager.copy_forward_fp8_meta_tensors_for_recompute
+    restore_fn = FP8GlobalStateManager.get_old_fp8_meta_tensors_for_recompute
+
+    def record_stash(fp8_meta):
+        stash_fn(fp8_meta)
+        if _FP8_RECOMPUTE_KEY in fp8_meta:
+            stash_counts[id(fp8_meta)] = stash_counts.get(id(fp8_meta), 0) + 1
+
+    def record_restore(fp8_meta):
+        # The restore site is not gated on delayed scaling, but only delayed scaling stashes.
+        if not fp8_meta["recipe"].delayed():
+            restore_fn(fp8_meta)
+            return
+        key = id(fp8_meta)
+        assert key in stash_counts, "Recompute restored a scale that was never stashed"
+        restore_counts[key] = restore_counts.get(key, 0) + 1
+        restore_fn(fp8_meta)
+
+    monkeypatch.setattr(
+        FP8GlobalStateManager,
+        "copy_forward_fp8_meta_tensors_for_recompute",
+        staticmethod(record_stash),
+    )
+    monkeypatch.setattr(
+        FP8GlobalStateManager,
+        "get_old_fp8_meta_tensors_for_recompute",
+        staticmethod(record_restore),
+    )
+
+    outputs_recompute, _ = _test_e2e_full_recompute(
+        1,
+        dtype,
+        config,
+        True,
+        fp8_recipe,
+        recompute=True,
+        use_reentrant=use_reentrant,
+        inner_autocast=True,
+    )
+
+    assert stash_counts, "No FP8 module stashed a forward scale for the recompute phase"
+    assert restore_counts == stash_counts, "Stash and restore of forward scales are unbalanced"
+
+    for name, ref, test in zip(names, outputs, outputs_recompute):
+        torch.testing.assert_close(
+            test,
+            ref,
+            msg=f"Mismatch in tensor {name}",
+            rtol=0.125,
+            atol=0.0675,
+        )
+
+
+def _checkpointed_linear_backward(body, use_reentrant, *layers):
+    """Run a checkpointed callable end to end and check the gradients are finite."""
+    inp = torch.randn(16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        out = te_checkpoint(body, inp, use_reentrant=use_reentrant)
+        loss = out.float().sum()
+    loss.backward()
+    torch.cuda.synchronize()
+
+    assert torch.isfinite(loss)
+    assert inp.grad is not None and torch.isfinite(inp.grad).all()
+    for layer in layers:
+        assert layer.weight.grad is not None
+        assert torch.isfinite(layer.weight.grad).all()
+
+
+def _assert_fp8_recompute_state_drained(*layers):
+    """Check that each module consumed its stash and restored its live scale."""
+    recompute_buffer = FP8GlobalStateManager.quantization_state.fp8_tensors_recompute_buffer
+    assert len(recompute_buffer) == len(layers)
+    for layer in layers:
+        assert _FP8_RECOMPUTE_KEY in layer.fp8_meta
+        assert len(recompute_buffer[layer.fp8_meta[_FP8_RECOMPUTE_KEY]]) == 0
+        assert "updated_scale_fwd" in layer.fp8_meta
+        assert torch.equal(
+            layer.fp8_meta["scaling_fwd"].scale,
+            layer.fp8_meta["updated_scale_fwd"],
+        )
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize("use_reentrant", all_boolean)
+def test_checkpoint_inner_autocast_is_an_fp8_recompute_region(use_reentrant):
+    """An FP8 autocast opened inside a checkpointed callable is an FP8 recompute region."""
+    FP8GlobalStateManager.reset()
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    layer = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda()
+
+    observed = []
+
+    def body(value):
+        outside = is_fp8_activation_recompute_enabled()
+        with autocast(enabled=True, recipe=fp8_recipe):
+            observed.append(
+                (
+                    outside,
+                    is_fp8_activation_recompute_enabled(),
+                    in_fp8_activation_recompute_phase(),
+                )
+            )
+            return layer(value)
+
+    _checkpointed_linear_backward(body, use_reentrant, layer)
+
+    # One entry for the checkpointed forward, one for the recompute during backward. The
+    # query is only an FP8 recompute region inside the autocast, in both phases.
+    assert observed == [(False, True, False), (False, True, True)]
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize("use_reentrant", all_boolean)
+def test_checkpoint_with_mixed_fp8_regions_saves_only_fp8_recompute_state(use_reentrant):
+    """Only the inner FP8 region of a mixed checkpoint saves recompute metadata."""
+    FP8GlobalStateManager.reset()
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    non_fp8_layer = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda()
+    fp8_layer = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda()
+
+    def body(value):
+        value = non_fp8_layer(value)
+        with autocast(enabled=True, recipe=fp8_recipe):
+            return fp8_layer(value)
+
+    _checkpointed_linear_backward(body, use_reentrant, non_fp8_layer, fp8_layer)
+
+    assert _FP8_RECOMPUTE_KEY not in non_fp8_layer.fp8_meta
+    assert _FP8_RECOMPUTE_KEY in fp8_layer.fp8_meta
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize("use_reentrant", all_boolean)
+@pytest.mark.parametrize("recompute_training", all_boolean)
+def test_checkpoint_eval_module_balances_fp8_recompute_state(recompute_training, use_reentrant):
+    """An eval module must stash metadata for the recompute forward."""
+    FP8GlobalStateManager.reset()
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    layer = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda().eval()
+
+    def body(value):
+        with autocast(enabled=True, recipe=fp8_recipe):
+            # Exercise an intermediate input whose grad state differs between the
+            # reentrant and non-reentrant checkpoint forward implementations.
+            return layer(value * 2)
+
+    inp = torch.randn(16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        loss = te_checkpoint(body, inp, use_reentrant=use_reentrant).float().sum()
+
+    layer.train(recompute_training)
+    loss.backward()
+    torch.cuda.synchronize()
+
+    assert inp.grad is not None and torch.isfinite(inp.grad).all()
+    assert layer.weight.grad is not None and torch.isfinite(layer.weight.grad).all()
+    _assert_fp8_recompute_state_drained(layer)
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+def test_checkpoint_without_autograd_does_not_accumulate_recompute_stashes():
+    """Checkpoint calls without autograd must not leave unreachable metadata."""
+    FP8GlobalStateManager.reset()
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    layer = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda()
+    inp = torch.randn(16, 16, device="cuda", dtype=torch.bfloat16)
+    observed = []
+
+    def body(value):
+        with autocast(enabled=True, recipe=fp8_recipe):
+            observed.append(
+                (
+                    is_fp8_activation_recompute_enabled(),
+                    in_fp8_activation_recompute_phase(),
+                )
+            )
+            return layer(value)
+
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        for _ in range(3):
+            out = te_checkpoint(body, inp)
+            assert torch.isfinite(out).all()
+
+    recompute_buffer = FP8GlobalStateManager.quantization_state.fp8_tensors_recompute_buffer
+    assert _FP8_RECOMPUTE_KEY not in layer.fp8_meta
+    assert all(len(stashed) == 0 for stashed in recompute_buffer)
+    assert observed == [(False, False)] * 3
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+def test_reentrant_checkpoint_without_grad_input_does_not_stash_fp8_metadata():
+    """A reentrant checkpoint that cannot receive backward must not save recompute state."""
+    FP8GlobalStateManager.reset()
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    layer = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda()
+    observed = []
+
+    def body(value):
+        with autocast(enabled=True, recipe=fp8_recipe):
+            observed.append(
+                (
+                    is_fp8_activation_recompute_enabled(),
+                    in_fp8_activation_recompute_phase(),
+                )
+            )
+            return layer(value)
+
+    inp = torch.randn(16, 16, device="cuda", dtype=torch.bfloat16)
+    with torch.enable_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        for _ in range(3):
+            out = te_checkpoint(body, inp, use_reentrant=True)
+            assert torch.isfinite(out).all()
+            assert not out.requires_grad
+
+    assert _FP8_RECOMPUTE_KEY not in layer.fp8_meta
+    assert not FP8GlobalStateManager.quantization_state.fp8_tensors_recompute_buffer
+    assert observed == [(False, False)] * 3
+
+    valid_inp = torch.randn(
+        16,
+        16,
+        device="cuda",
+        dtype=torch.bfloat16,
+        requires_grad=True,
+    )
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        loss = te_checkpoint(body, valid_inp, use_reentrant=True).float().sum()
+    loss.backward()
+    torch.cuda.synchronize()
+
+    assert valid_inp.grad is not None and torch.isfinite(valid_inp.grad).all()
+    assert layer.weight.grad is not None and torch.isfinite(layer.weight.grad).all()
+    assert observed[-2:] == [(True, False), (True, True)]
+    _assert_fp8_recompute_state_drained(layer)
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+def test_ineligible_reentrant_checkpoint_preserves_outer_recompute_context():
+    """An inner checkpoint without grad inputs must inherit its outer recompute phase."""
+    FP8GlobalStateManager.reset()
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    inner = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda()
+    tail = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda()
+    observed = []
+
+    def inner_body(value):
+        observed.append(
+            (
+                is_fp8_activation_recompute_enabled(),
+                in_fp8_activation_recompute_phase(),
+            )
+        )
+        return inner(value)
+
+    def outer_body(value):
+        with autocast(enabled=True, recipe=fp8_recipe):
+            inner_out = te_checkpoint(inner_body, value.detach(), use_reentrant=True)
+            return tail(value + inner_out)
+
+    inp = torch.randn(16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        loss = te_checkpoint(outer_body, inp, use_reentrant=False).float().sum()
+    loss.backward()
+    torch.cuda.synchronize()
+
+    assert observed == [(True, False), (True, True)]
+    assert inp.grad is not None and torch.isfinite(inp.grad).all()
+    assert inner.weight.grad is None
+    assert tail.weight.grad is not None and torch.isfinite(tail.weight.grad).all()
+    _assert_fp8_recompute_state_drained(inner, tail)
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+def test_checkpoint_without_autograd_preserves_forward_context():
+    """The direct path must preserve a context that explicitly enables gradients."""
+    FP8GlobalStateManager.reset()
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    layer = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda().eval()
+    inp = torch.randn(16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+
+    def body(value):
+        with autocast(enabled=True, recipe=fp8_recipe):
+            return layer(value)
+
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        out = te_checkpoint(
+            body,
+            inp,
+            context_fn=lambda: (torch.enable_grad(), nullcontext()),
+        )
+
+    assert out.requires_grad
+    out.float().sum().backward()
+    torch.cuda.synchronize()
+    assert inp.grad is not None and torch.isfinite(inp.grad).all()
+    assert layer.weight.grad is not None and torch.isfinite(layer.weight.grad).all()
+    recompute_buffer = FP8GlobalStateManager.quantization_state.fp8_tensors_recompute_buffer
+    assert _FP8_RECOMPUTE_KEY not in layer.fp8_meta
+    assert all(len(stashed) == 0 for stashed in recompute_buffer)
 
 
 def _test_e2e_checkpointing_get_model(config, dtype):
@@ -1267,6 +1654,171 @@ def test_linear_accuracy(dtype, bs, model, return_bias, bias):
             assert_allclose(te_output, torch_output, tolerance, rtol[dtype])
 
 
+def _tight_linear_dims(recipe_obj) -> Tuple[int, int, int, int, int, int]:
+    """Return tightest (M, N, K) for inference and training for a recipe.
+
+    Constraints:
+    - cuBLAS needs 16B-aligned leading dims: 16 elts for FP8, 32 for FP4.
+    - Linear(K, N) fprop has lda=ldb=K, ldc=N (no M alignment needed).
+    - Training adds wgrad/dgrad with lda/ldb/ldc spanning M, N, K -> all must be aligned.
+    - Float8BlockScaling swizzle requires data_rows (first dim) % 4.
+    - NVFP4 RHT requires input first dim % 16 (subsumed by 32-elt alignment for training).
+    """
+    if recipe_obj.delayed() or recipe_obj.float8_current_scaling():
+        return (1, 16, 16, 16, 16, 16)
+    if recipe_obj.mxfp8():
+        # MXFP8 needs each scaling dim >= 32-element block size; K for fprop,
+        # and M/N as well for wgrad/dgrad in training.
+        return (1, 16, 32, 32, 32, 32)
+    if recipe_obj.float8_block_scaling():
+        # 1D block-scaled FP8 GEMM (native Hopper path) requires batch dim %8.
+        return (8, 128, 128, 16, 128, 128)
+    if recipe_obj.nvfp4():
+        return (16, 32, 32, 32, 32, 32)
+    raise ValueError(f"Unknown recipe: {recipe_obj.__class__.__name__}")
+
+
+@pytest.mark.parametrize("recipe", fp8_recipes)
+@pytest.mark.parametrize("inference", [True, False], ids=["inference", "training"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+def test_linear_tight_dims(recipe, inference, dtype):
+    """Compare te.Linear at each recipe's tightest supported dimensions with PyTorch.
+
+    The reference uses quantize-dequantize versions of the input and weight to
+    model the operands consumed by the low-precision GEMM.
+    """
+    if recipe.nvfp4():
+        if dtype not in get_nvfp4_inp_supported_dtypes(recipe, dtype):
+            pytest.skip(f"{dtype} not supported for this NVFP4 recipe")
+        if not inference and recipe.fp4_quant_bwd_grad.random_hadamard_transform:
+            # The reference baseline cannot express the Hadamard transform that
+            # TE's wgrad GEMM applies to grad_output and input; their product is
+            # grad^T · H^T · H · x which is only ≈ grad^T · x after quantization
+            # noise averages out.
+            pytest.skip("NVFP4 with RHT: backward comparison needs Hadamard-aware baseline")
+
+    # Seed deterministically so outputs don't depend on pytest parametrization order.
+    torch.manual_seed(0)
+
+    m_inf, n_inf, k_inf, m_tr, n_tr, k_tr = _tight_linear_dims(recipe)
+    M, N, K = (m_inf, n_inf, k_inf) if inference else (m_tr, n_tr, k_tr)
+
+    device = "cuda"
+
+    # For the fp32 path, the baseline must stay in full FP32 — the default TF32
+    # tensor cores would drop 13 mantissa bits and diverge far beyond the FP32
+    # tolerance we want to check.
+    prev_tf32_matmul = torch.backends.cuda.matmul.allow_tf32
+    prev_tf32_cudnn = torch.backends.cudnn.allow_tf32
+    if dtype == torch.float32:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    try:
+        te_linear = Linear(K, N, bias=False, params_dtype=dtype, device=device)
+        torch_linear = torch.nn.Linear(K, N, bias=False, device=device, dtype=dtype)
+
+        # Forward-path quantizers: [input, weight, output].
+        fwd_state = RecipeState.create(recipe, mode="forward", num_quantizers=3)
+        input_quantizer, weight_quantizer, _ = fwd_state.make_quantizers()
+
+        # Match the usages configured by Linear. In particular, a high-precision
+        # backward override does not need columnwise input/weight data.
+        use_columnwise = not inference and recipe.backward_override is None
+        input_quantizer.set_usage(rowwise=True, columnwise=use_columnwise)
+        weight_quantizer.set_usage(rowwise=True, columnwise=use_columnwise)
+
+        # TE quantizes W internally. Quantize W once for the reference to model
+        # the effective GEMM operand without quantizing TE's weight twice.
+        W = torch.randn(N, K, dtype=dtype, device=device)
+        with torch.no_grad():
+            te_linear.weight.copy_(W)
+            torch_linear.weight.copy_(weight_quantizer(W).dequantize())
+
+        # Quantize each TE operand exactly once. The reference sees the result of
+        # that quantization, while Linear performs the equivalent cast internally.
+        # Feeding x_qdq to Linear would quantize it a second time, which does not
+        # always produce exactly the same outputs (e.g. the 4 over 6 recipe).
+        x_raw = torch.randn(M, K, dtype=dtype, device=device)
+        x_qdq = input_quantizer(x_raw).dequantize()
+
+        requires_grad = not inference
+        x_te = x_raw.clone().detach().requires_grad_(requires_grad)
+        x_ref = x_qdq.clone().detach().requires_grad_(requires_grad)
+
+        if inference:
+            with autocast(enabled=True, recipe=recipe), torch.no_grad():
+                te_out = te_linear(x_te)
+        else:
+            with autocast(enabled=True, recipe=recipe):
+                te_out = te_linear(x_te)
+        ref_out = torch_linear(x_ref)
+        torch.cuda.synchronize()
+
+        # Tolerance sized for tensor-core accumulation differences between the
+        # FP8/FP4 path (TE) and the high-precision reference. Both sides
+        # multiply the same dequantized values, but the FP8 tensor-core tiles
+        # reduce in a different order than the bf16/fp32 tensor core. Empirical
+        # values measured across Hopper (H100) and Blackwell (B200):
+        #   - BF16 output: ~1 BF16 ULP per element (up to ~4 on cancelling sums).
+        #   - FP32 output w/ full FP32 accumulator: ~1e-3 absolute on Hopper
+        #     (fast-accumulator FP8 GEMM), ~1e-5 on Blackwell.
+        #   - FP32 output, Float8BlockScaling on Hopper: effectively BF16
+        #     precision — the native 1D block-scaled FP8 GEMM uses a
+        #     lower-precision block accumulator.
+        if recipe.nvfp4() and dtype == torch.bfloat16:
+            # FP4 Tensor Core reduction can differ by several BF16 ULPs on
+            # cancellation-heavy outputs even with identical dequantized inputs.
+            tols = dict(rtol=2e-2, atol=5e-2)
+        elif dtype == torch.bfloat16:
+            tols = dict(rtol=1.6e-2, atol=3e-2)
+        elif recipe.float8_block_scaling():
+            tols = dict(rtol=1.6e-2, atol=3e-2)
+        else:
+            tols = dict(rtol=1e-3, atol=5e-3)
+        torch.testing.assert_close(te_out, ref_out, **tols)
+
+        if not inference:
+            # Linear quantizes the raw gradient internally unless the recipe
+            # overrides backward. Give the reference its quantize-dequantize
+            # equivalent rather than requantizing it.
+            grad_raw = torch.randn_like(te_out)
+            if recipe.backward_override is None:
+                bwd_state = RecipeState.create(recipe, mode="backward", num_quantizers=2)
+                grad_output_quantizer = bwd_state.make_quantizers()[0]
+                grad_output_quantizer.set_usage(rowwise=True, columnwise=True)
+                grad_qdq = grad_output_quantizer(grad_raw).dequantize()
+            else:
+                grad_qdq = grad_raw
+
+            te_out.backward(grad_raw)
+            ref_out.backward(grad_qdq)
+            torch.cuda.synchronize()
+
+            if recipe.nvfp4():
+                # The NVFP4 wgrad path consumes independently quantized
+                # columnwise operands (and high-precision override deliberately
+                # uses the original operands). A plain PyTorch autograd graph
+                # over rowwise-dequantized operands is not an equivalent
+                # numerical reference. Checking just that we reached this point
+                # without getting a NOT_SUPPORTED error from cuBLAS during
+                # backward.
+                return
+            if recipe.backward_override == "high_precision":
+                # A high-precision override deliberately makes backward use the
+                # original (unquantized) fprop operands, so it is not the
+                # derivative of the quantized reference forward expression.
+                ref_x_grad = grad_raw @ W
+                ref_w_grad = grad_raw.T @ x_raw
+            else:
+                ref_x_grad = x_ref.grad
+                ref_w_grad = torch_linear.weight.grad
+            torch.testing.assert_close(x_te.grad, ref_x_grad, **tols)
+            torch.testing.assert_close(te_linear.weight.grad, ref_w_grad, **tols)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32_matmul
+        torch.backends.cudnn.allow_tf32 = prev_tf32_cudnn
+
+
 @pytest.mark.parametrize("dtype", param_types)
 @pytest.mark.parametrize("bs", batch_sizes)
 @pytest.mark.parametrize("model", ["small"])
@@ -1316,6 +1868,50 @@ def test_linear_accuracy_delay_wgrad_compute(dtype, bs, model, bias, fuse_wgrad_
     # Should be bit-wise match
     for _, (o, o_ref) in enumerate(zip(te_outputs, te_outputs_ref)):
         torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+def test_linear_delay_wgrad_compute_with_consumed_fp8_bias_grad():
+    if NVTE_TEST_NVINSPECT_ENABLED:
+        pytest.skip("Delayed wgrad compute is not supported in debug mode.")
+
+    FP8GlobalStateManager.reset()
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    linear = Linear(
+        16,
+        32,
+        bias=True,
+        params_dtype=torch.bfloat16,
+        device="cuda",
+        delay_wgrad_compute=True,
+    )
+    linear.bias.main_grad = torch.zeros_like(linear.bias, dtype=torch.float32)
+
+    # Emulate a framework hook that preserves the eager bias grad in a master buffer.
+    def consume_bias_grad(param):
+        param.main_grad.add_(param.grad.float())
+        param.grad = None
+
+    bias_grad_hook = linear.bias.register_post_accumulate_grad_hook(consume_bias_grad)
+
+    inp = torch.randn(16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    with autocast(enabled=True, recipe=fp8_recipe):
+        out = linear(inp)
+    out.sum().backward()
+    bias_grad_hook.remove()
+
+    expected_bias_grad = torch.full_like(linear.bias.main_grad, inp.shape[0])
+    torch.testing.assert_close(linear.bias.main_grad, expected_bias_grad, rtol=0, atol=0)
+    assert linear.bias.grad is None
+    bias_main_grad = linear.bias.main_grad.clone()
+
+    linear.backward_dw()
+    torch.cuda.synchronize()
+
+    assert linear.bias.grad is None
+    torch.testing.assert_close(linear.bias.main_grad, bias_main_grad, rtol=0, atol=0)
+    assert inp.grad is not None and torch.isfinite(inp.grad).all()
+    assert linear.weight.grad is not None and torch.isfinite(linear.weight.grad).all()
 
 
 @pytest.mark.parametrize("dtype", param_types)
@@ -2149,6 +2745,7 @@ def test_transformer_layer_hidden_states_format(dtype, bs, model):
             torch.ones(1).cuda().squeeze(),
             torch.ones(1).cuda().squeeze(),
             DType.kFloat8E4M3,
+            columnwise=False,
         ),
     ],
 )

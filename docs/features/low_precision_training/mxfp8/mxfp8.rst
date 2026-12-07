@@ -42,11 +42,16 @@ Pure E5M2 training is not supported.
 Block size is 32.
 Blocks are one-dimensional, containing 32 consecutive values. No 2D scaling is performed.
 
-There are some assumptions on the dimensions of the tensor:
-
-* the tensor must have at least 2 dimensions,
-* the last dimension must be divisible by 32,
-* the product of all dimensions except the last must be divisible by 32.
+There are some assumptions on the dimensions of the tensor.
+Partial blocks are supported. If a quantized dimension is not divisible by 32,
+the missing values in the final block are treated as zero and the scale tensor
+is padded to the layout required by cuBLAS. GEMM operands still have alignment
+requirements: an FP8 leading dimension must be divisible by 16 elements, and a
+contracting dimension must contain at least one 32-element scaling block. For a
+typical inference ``Linear(K, N)``, this permits an arbitrary batch dimension,
+with ``K >= 32`` divisible by 16 and ``N`` divisible by 16. Training also uses
+``M`` and ``N`` as contracting dimensions in the backward GEMMs, so they must
+each be at least 32 and divisible by 16.
 
 
 **Scaling factors**
@@ -107,7 +112,11 @@ unlike :doc:`FP8 Current <../fp8_current_scaling/fp8_current_scaling>`/:doc:`Del
 
 **Quantized all-gather**
 
-MXFP8 all-gather is supported.
+MXFP8 all-gather is supported when the local shard's last dimension is
+divisible by 16. If columnwise data is gathered, the product of the preceding
+dimensions must also be divisible by the 32-element block size, so a scaling
+block never spans two ranks. Transformer Engine falls back to a high-precision
+all-gather for other shapes.
 
 
 Examples
@@ -121,7 +130,7 @@ Here's how to use MXFP8 recipe in PyTorch and JAX:
 
       .. raw:: html
 
-         <div style="background: #f0f4f8; border-left: 3px solid #5c7cfa; padding: 6px 12px; font-size: 13px; color: #495057; margin-bottom: 0; border-radius: 4px 4px 0 0;">
+         <div class="code-block-header">
             Requires SM100 (Blackwell) or later
          </div>
 
@@ -134,7 +143,7 @@ Here's how to use MXFP8 recipe in PyTorch and JAX:
 
       .. raw:: html
 
-         <div style="background: #f0f4f8; border-left: 3px solid #5c7cfa; padding: 6px 12px; font-size: 13px; color: #495057; margin-bottom: 0; border-radius: 4px 4px 0 0;">
+         <div class="code-block-header">
             Requires SM100 (Blackwell) or later
          </div>
 
@@ -152,6 +161,57 @@ SM 10.0, SM 10.3
 
 ----
 
+
+Quantizer
+---------
+
+.. tabs::
+
+   .. tab:: PyTorch
+
+      MXFP8 uses :class:`~transformer_engine.pytorch.MXFP8Quantizer`. Every
+      32-element block shares one power-of-two (E8M0) scale, computed from the
+      block's amax at quantization time; no external state is needed.
+
+      .. code-block:: python
+
+         import torch
+         import transformer_engine.pytorch as te
+
+         tensor = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
+
+         quantizer = te.MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3)
+
+         qtensor = quantizer(tensor)
+         roundtrip = qtensor.dequantize()
+
+   .. tab:: JAX
+
+      MXFP8 uses ``BlockScaleQuantizer`` — the JAX quantizer for block-based
+      scaling, selected by ``ScalingMode.MXFP8_1D_SCALING``. Instead of one
+      scale per tensor, the tensor is split along the quantization axis into
+      32-element blocks and each block gets its own power-of-two (E8M0) scale,
+      computed from that block's amax at quantization time. Because the scale
+      is derived from the current data, no external state (scale buffers or
+      amax history) is needed.
+
+      .. code-block:: python
+
+         import jax.numpy as jnp
+         from transformer_engine.jax.quantize import (
+             QuantizerFactory, ScalingMode, QuantizeLayout,
+         )
+
+         x = jnp.ones((256, 256), dtype=jnp.bfloat16)
+
+         quantizer = QuantizerFactory.create(
+             scaling_mode=ScalingMode.MXFP8_1D_SCALING,
+             q_dtype=jnp.float8_e4m3fn,
+             q_layout=QuantizeLayout.ROWWISE,
+         )
+         qtensor = quantizer.quantize(x)
+         roundtrip = qtensor.dequantize()
+
 Developer Notes
 ---------------
 
@@ -163,7 +223,7 @@ Swizzling scaling factors
 
 Like :doc:`FP8 Blockwise Scaling <../fp8_blockwise_scaling/fp8_blockwise_scaling>`, MXFP8 uses different data layouts for communication and computation.
 MXFP8 GEMMs require scaling factors in a specific hardware layout
-(see `cuBLAS documentation <https://docs.nvidia.com/cuda/cublas/index.html#block-scaling-factors-layout>`__).
+(see `cuBLAS documentation <https://docs.nvidia.com/cuda/cublas/index.html#d-block-scaling-factors-layout>`__).
 The conversion to this GEMM-ready layout is called *swizzling*. When no communication is needed,
 swizzling can be fused with quantization. When communication is required, swizzled scaling factors
 cannot be communicated across devices, so Transformer Engine performs swizzling after communication,

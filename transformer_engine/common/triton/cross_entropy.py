@@ -9,254 +9,462 @@ import triton.language as tl
 
 
 @triton.jit
-def online_softmax_kernel(
-    X_ptr,
-    X_stride,
-    Y_ptr,
-    Y_stride,
-    m_d_X_y_ptr,
-    m_d_X_y_stride,
-    rank,
-    n_cols,
-    ignore_idx,
-    n_non_ignore,
-    BLOCK_SIZE: tl.constexpr,
-):
-    """
-    This kernel computes the m/d components on this TP rank for the online softmax.
-
-    Parameters:
-    X_ptr: Pointer to input tensor.
-    X_stride (int): The stride of the input tensor.
-    Y_ptr: Pointer to target tensor.
-    Y_stride (int): The stride of the target tensor.
-    m_d_X_y_ptr: Pointer to m/d/X_y tensor.
-    m_d_X_y_stride (int): The stride of the m/d/X_y tensor.
-    rank (int): The rank of this device in the TP group.
-    n_cols (int): The number of columns in the input tensor.
-    ignore_idx (int): The index to ignore for loss calculation.
-    n_non_ignore: The number of non-ignored elements in the batch.
-    BLOCK_SIZE (int): The block size for Triton operations.
-    """
-
-    program_id = tl.program_id(0).to(tl.int64)
-
-    # locate the start index
-    X_ptr += program_id * X_stride
-
-    # Load Y_ptr
-    Y_ptr += program_id * Y_stride
-    y = tl.load(Y_ptr)
-
-    if y != ignore_idx:
-        tl.atomic_add(n_non_ignore, 1)
-
-    vocab_start_idx = rank * n_cols
-    vocab_end_idx = (rank + 1) * n_cols
-    if y >= vocab_start_idx:
-        if y < vocab_end_idx:
-            X_y = tl.load(X_ptr + y - vocab_start_idx).to(tl.float32)
-        else:
-            X_y = float("-inf")
-    else:
-        X_y = float("-inf")
-
-    m_d_X_y_ptr += program_id * m_d_X_y_stride * 3
-
-    # 3. [Online softmax] first pass: find max + sum
-    m = float("-inf")  # m is the max value. use the notation from the paper
-    d = 0.0  # d is the sum. use the notation from the paper
-
-    for i in range(0, n_cols, BLOCK_SIZE):
-        X_offsets = i + tl.arange(0, BLOCK_SIZE)
-        X_block = tl.load(X_ptr + X_offsets, mask=X_offsets < n_cols, other=float("-inf")).to(
-            tl.float32
-        )
-        block_max = tl.max(X_block)
-        m_new = tl.maximum(m, block_max)
-        d = d * tl.exp(m - m_new) + tl.sum(tl.exp(X_block - m_new))
-        m = m_new
-
-    tl.store(m_d_X_y_ptr, m)
-    tl.store(m_d_X_y_ptr + m_d_X_y_stride, d)
-    tl.store(m_d_X_y_ptr + (2 * m_d_X_y_stride), X_y)
+def _is_nan(x):
+    """NaN test that works on Triton tensors and scalars: NaN is the only value unequal to itself."""
+    return x != x  # pylint: disable=comparison-with-itself
 
 
 @triton.jit
-def cross_entropy_kernel(
+def _fold_block_argmax(x, offsets, n_cols, run_max, run_idx, run_nan):
+    """Fold one block of a row into a running argmax with torch.argmax's semantics: NaN counts
+    as the maximum, and the first maximum (or the first NaN) wins.
+
+    The maximum is taken over the non-NaN values and its first index is found with one
+    min-reduction, which is cheaper than tl.max(..., return_indices=True) and, unlike it, safe
+    with NaN. The position of a NaN is only searched for in the first block that has one.
+    run_max is kept apart from the loss's running maximum, which is unchanged."""
+    is_nan = _is_nan(x)
+    x_no_nan = tl.where(is_nan, float("-inf"), x)
+    block_max = tl.max(x_no_nan)
+    if run_nan == 0:
+        block_has_nan = tl.max(is_nan.to(tl.int32)) > 0
+        if block_has_nan:
+            run_idx = tl.min(tl.where(is_nan, offsets, n_cols))
+            run_nan = 1
+        elif block_max > run_max:
+            # Only a strictly larger maximum replaces an earlier one: first index wins.
+            run_idx = tl.min(tl.where(x_no_nan == block_max, offsets, n_cols))
+            run_max = block_max
+    return run_max, run_idx, run_nan
+
+
+@triton.jit
+def _softmax_shift(maximum):
+    # With a -inf maximum, shifting by zero gives -inf logits zero mass and preserves NaNs.
+    return tl.where(maximum == float("-inf"), 0.0, maximum)
+
+
+@triton.jit
+def cross_entropy_forward_kernel(
     X_ptr,
-    X_stride,
+    X_stride_0,
+    X_stride_1,
+    X_stride_2,
+    saved_input_ptr,
     Y_ptr,
-    Y_stride,
     loss_ptr,
-    loss_stride,
-    m_d_X_y_ptr,
-    m_d_X_y_stride,
+    stats_ptr,
+    argmax_ptr,
+    n_non_ignore,
+    n_cols,
+    n_rows_1,
+    ignore_idx,
+    label_smoothing: tl.constexpr,
+    COUNT_NON_IGNORE: tl.constexpr,
+    COPY_INPUT: tl.constexpr,
+    COMPUTE_ARGMAX: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Compute single-rank loss/statistics and optionally preserve the input and find the
+    argmax of each row."""
+
+    row = tl.program_id(0).to(tl.int64)
+    row_0 = row // n_rows_1
+    row_1 = row - row_0 * n_rows_1
+    X_ptr += row_0 * X_stride_0 + row_1 * X_stride_1
+    saved_input_ptr += row * n_cols
+
+    y = tl.load(Y_ptr + row)
+    if COUNT_NON_IGNORE:
+        if y != ignore_idx:
+            tl.atomic_add(n_non_ignore, 1)
+
+    m = float("-inf")
+    d = 0.0
+    x_sum = 0.0
+    argmax = 0
+    argmax_max = float("-inf")
+    argmax_nan = 0
+    for i in range(0, n_cols, BLOCK_SIZE):
+        offsets = i + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_cols
+        x = tl.load(X_ptr + offsets * X_stride_2, mask=mask, other=float("-inf"))
+        if COPY_INPUT:
+            tl.store(saved_input_ptr + offsets, x, mask=mask)
+        x = x.to(tl.float32)
+        if COMPUTE_ARGMAX:
+            argmax_max, argmax, argmax_nan = _fold_block_argmax(
+                x, offsets, n_cols, argmax_max, argmax, argmax_nan
+            )
+        block_max = tl.max(x)
+        m_new = tl.maximum(m, block_max)
+        shift = _softmax_shift(m_new)
+        d = d * tl.exp(m - shift) + tl.sum(tl.exp(x - shift))
+        m = m_new
+        if label_smoothing > 0:
+            x_sum += tl.sum(tl.where(mask, x, 0.0))
+
+    tl.store(stats_ptr + row * 2, m)
+    tl.store(stats_ptr + row * 2 + 1, d)
+    if COMPUTE_ARGMAX:
+        tl.store(argmax_ptr + row, argmax.to(tl.int64))
+
+    if y == ignore_idx:
+        tl.store(loss_ptr + row, 0.0)
+        return
+
+    x_y = float("-inf")
+    if y >= 0:
+        if y < n_cols:
+            x_y = tl.load(X_ptr + y * X_stride_2).to(tl.float32)
+
+    loss = -(x_y - m - tl.log(d))
+    if label_smoothing > 0:
+        eps = label_smoothing / n_cols
+        smooth_loss = -eps * x_sum + label_smoothing * (m + tl.log(d))
+        loss = loss * (1 - label_smoothing) + smooth_loss
+    tl.store(loss_ptr + row, loss)
+
+
+@triton.jit
+def cross_entropy_tp_pre_kernel(
+    X_ptr,
+    X_stride_0,
+    X_stride_1,
+    X_stride_2,
+    saved_input_ptr,
+    Y_ptr,
+    local_data_ptr,
+    n_non_ignore,
+    rank,
+    n_cols,
+    n_rows_1,
+    ignore_idx,
+    COUNT_NON_IGNORE: tl.constexpr,
+    COMPUTE_X_SUM: tl.constexpr,
+    COPY_INPUT: tl.constexpr,
+    COMPUTE_ARGMAX: tl.constexpr,
+    LOCAL_DATA_SIZE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Compute the local statistics needed by tensor-parallel cross entropy."""
+
+    row = tl.program_id(0).to(tl.int64)
+    row_0 = row // n_rows_1
+    row_1 = row - row_0 * n_rows_1
+    X_ptr += row_0 * X_stride_0 + row_1 * X_stride_1
+    saved_input_ptr += row * n_cols
+
+    y = tl.load(Y_ptr + row)
+    if COUNT_NON_IGNORE:
+        if y != ignore_idx:
+            tl.atomic_add(n_non_ignore, 1)
+
+    vocab_start = rank * n_cols
+    x_y = float("-inf")
+    if y >= vocab_start:
+        if y < vocab_start + n_cols:
+            x_y = tl.load(X_ptr + (y - vocab_start) * X_stride_2).to(tl.float32)
+
+    m = float("-inf")
+    d = 0.0
+    x_sum = 0.0
+    argmax = 0
+    argmax_max = float("-inf")
+    argmax_nan = 0
+    for i in range(0, n_cols, BLOCK_SIZE):
+        offsets = i + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_cols
+        x = tl.load(X_ptr + offsets * X_stride_2, mask=mask, other=float("-inf"))
+        if COPY_INPUT:
+            tl.store(saved_input_ptr + offsets, x, mask=mask)
+        x = x.to(tl.float32)
+        if COMPUTE_ARGMAX:
+            argmax_max, argmax, argmax_nan = _fold_block_argmax(
+                x, offsets, n_cols, argmax_max, argmax, argmax_nan
+            )
+        block_max = tl.max(x)
+        m_new = tl.maximum(m, block_max)
+        shift = _softmax_shift(m_new)
+        d = d * tl.exp(m - shift) + tl.sum(tl.exp(x - shift))
+        m = m_new
+        if COMPUTE_X_SUM:
+            x_sum += tl.sum(tl.where(mask, x, 0.0))
+
+    local_data_ptr += row * LOCAL_DATA_SIZE
+    tl.store(local_data_ptr, m)
+    tl.store(local_data_ptr + 1, d)
+    tl.store(local_data_ptr + 2, x_y)
+    if COMPUTE_X_SUM:
+        tl.store(local_data_ptr + 3, x_sum)
+    if COMPUTE_ARGMAX:
+        # The local index travels with the FP32 statistics as raw bits, followed by the local
+        # maximum it belongs to, NaN if the shard holds a NaN.
+        tl.store(local_data_ptr + 4, argmax.to(tl.float32, bitcast=True))
+        tl.store(local_data_ptr + 5, tl.where(argmax_nan != 0, float("nan"), argmax_max))
+
+
+@triton.jit
+def cross_entropy_tp_post_kernel(
+    gathered_data_ptr,
+    Y_ptr,
+    loss_ptr,
+    stats_ptr,
+    argmax_ptr,
+    world_size,
+    n_rows,
+    n_cols,
+    ignore_idx,
+    label_smoothing: tl.constexpr,
+    COMPUTE_ARGMAX: tl.constexpr,
+    LOCAL_DATA_SIZE: tl.constexpr,
+):
+    """Combine tensor-parallel statistics and compute loss/global statistics."""
+
+    row = tl.program_id(0).to(tl.int64)
+    data_ptr = gathered_data_ptr + row * LOCAL_DATA_SIZE
+    m = tl.load(data_ptr)
+    d = tl.load(data_ptr + 1)
+    x_y = tl.load(data_ptr + 2)
+    x_sum = 0.0
+    if label_smoothing > 0:
+        x_sum = tl.load(data_ptr + 3)
+    argmax = 0
+    argmax_max = 0.0
+    if COMPUTE_ARGMAX:
+        argmax = tl.load(data_ptr + 4).to(tl.int32, bitcast=True).to(tl.int64)
+        argmax_max = tl.load(data_ptr + 5)
+
+    for rank_idx in range(1, world_size):
+        rank_data_ptr = data_ptr + rank_idx * n_rows * LOCAL_DATA_SIZE
+        m_new = tl.load(rank_data_ptr)
+        d_new = tl.load(rank_data_ptr + 1)
+        if COMPUTE_ARGMAX:
+            # Ranks hold consecutive vocabulary shards, so the first rank with the largest
+            # maximum (or with a NaN, which counts as the maximum) holds the global argmax.
+            rank_argmax_max = tl.load(rank_data_ptr + 5)
+            if not _is_nan(argmax_max):
+                if _is_nan(rank_argmax_max) or (rank_argmax_max > argmax_max):
+                    local_argmax = tl.load(rank_data_ptr + 4).to(tl.int32, bitcast=True)
+                    argmax = rank_idx.to(tl.int64) * n_cols + local_argmax.to(tl.int64)
+                    argmax_max = rank_argmax_max
+        global_m = tl.maximum(m, m_new)
+        shift = _softmax_shift(global_m)
+        d = d * tl.exp(m - shift) + d_new * tl.exp(m_new - shift)
+        m = global_m
+        x_y = tl.maximum(x_y, tl.load(rank_data_ptr + 2))
+        if label_smoothing > 0:
+            x_sum += tl.load(rank_data_ptr + 3)
+
+    tl.store(stats_ptr + row * 2, m)
+    tl.store(stats_ptr + row * 2 + 1, d)
+    if COMPUTE_ARGMAX:
+        tl.store(argmax_ptr + row, argmax)
+
+    y = tl.load(Y_ptr + row)
+    if y == ignore_idx:
+        tl.store(loss_ptr + row, 0.0)
+        return
+
+    loss = -(x_y - m - tl.log(d))
+    if label_smoothing > 0:
+        vocab_size = n_cols * world_size
+        eps = label_smoothing / vocab_size
+        smooth_loss = -eps * x_sum + label_smoothing * (m + tl.log(d))
+        loss = loss * (1 - label_smoothing) + smooth_loss
+    tl.store(loss_ptr + row, loss)
+
+
+@triton.jit
+def _cross_entropy_grad(x, m, d_rcp, eps, is_target, grad_output, label_smoothing: tl.constexpr):
+    """FP32 derivative of the loss with respect to the logits x, given the row's maximum m and
+    the correctly rounded reciprocal d_rcp of its sum of exponentials. Both backward kernels
+    call it. Keep the explicit FMA: the compiler could fuse a separate multiply and add in one
+    kernel but not the other, and the kernels would then round the derivative differently."""
+    grad = tl.fma(tl.exp(x - m), d_rcp, -eps)
+    grad -= tl.where(is_target, 1 - label_smoothing, 0.0)
+    return grad * grad_output
+
+
+@triton.jit
+def cross_entropy_backward_kernel(
+    saved_input_ptr,
+    Y_ptr,
+    stats_ptr,
+    n_non_ignore_ptr,
+    grad_output_ptr,
+    grad_output_stride,
     rank,
     world_size,
-    ignore_idx,
     n_cols,
-    n_rows,
-    n_non_ignore,
+    ignore_idx,
     reduce_loss: tl.constexpr,
     label_smoothing: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """
-    This kernel computes both cross entropy loss and the gradient of the input.
+    """Reconstruct the FP32 derivative and store it in the saved input buffer."""
 
-    Parameters:
-    X_ptr: Pointer to input tensor.
-    X_stride (int): The stride of the input tensor.
-    Y_ptr: Pointer to target tensor.
-    Y_stride (int): The stride of the target tensor.
-    loss_ptr: Pointer to tensor to store the loss.
-    loss_stride (int): The stride of the loss tensor.
-    m_d_X_y_ptr: Pointer to m/d/X_y tensor.
-    m_d_X_y_stride: The stride of m/d/X_y tensor.
-    rank (int): The rank of this device in the TP group.
-    world_size (int): The size of world involved in this distributed loss calculation.
-    ignore_idx (int): Tokens to be ignored for loss and gradient calculation.
-    n_cols (int): The number of columns in the input tensor.
-    n_rows (int): The number of rows in the batch (B * SQ), used for buffer indexing.
-    n_non_ignore: The number of non-ignored elements in the batch.
-    label_smoothing (float): The amount of smoothing when computing the loss, where 0.0 means no smoothing.
-    BLOCK_SIZE (int): The block size for Triton operations.
-    """
-
-    program_id = tl.program_id(0).to(tl.int64)
-    n_non_ignore = tl.load(n_non_ignore)
-
-    # locate the start index
-    X_ptr += program_id * X_stride
-
-    # Load Y_ptr
-    Y_ptr += program_id * Y_stride
-    y = tl.load(Y_ptr)
+    row = tl.program_id(0).to(tl.int64)
+    saved_input_ptr += row * n_cols
+    y = tl.load(Y_ptr + row)
 
     if y == ignore_idx:
-        # set all X_ptr as 0
         for i in range(0, n_cols, BLOCK_SIZE):
-            X_offsets = i + tl.arange(0, BLOCK_SIZE)
-            tl.store(X_ptr + X_offsets, 0.0, mask=X_offsets < n_cols)
+            offsets = i + tl.arange(0, BLOCK_SIZE)
+            tl.store(saved_input_ptr + offsets, 0.0, mask=offsets < n_cols)
         return
 
-    loss_ptr += program_id * loss_stride
-    m_d_X_y_ptr += program_id * 3 * m_d_X_y_stride
+    m = tl.load(stats_ptr + row * 2)
+    d_rcp = tl.math.div_rn(1.0, tl.load(stats_ptr + row * 2 + 1))
+    grad_output = tl.load(grad_output_ptr + row * grad_output_stride).to(tl.float32)
+    if reduce_loss:
+        grad_output /= tl.load(n_non_ignore_ptr)
 
-    # Need to reduce the m/d/X_y values from other TP ranks
-    m = tl.load(m_d_X_y_ptr)
-    d = tl.load(m_d_X_y_ptr + m_d_X_y_stride)
-    ori_X_y = tl.load(m_d_X_y_ptr + (2 * m_d_X_y_stride))
-
-    for i in range(1, world_size):
-        offset = i * 3 * n_rows * m_d_X_y_stride
-        access_ptr = m_d_X_y_ptr + offset
-        m_new = tl.load(access_ptr)
-        d_new = tl.load(access_ptr + m_d_X_y_stride)
-        X_y_new = tl.load(access_ptr + (2 * m_d_X_y_stride))
-
-        d = d * tl.exp(m - tl.maximum(m, m_new)) + d_new * tl.exp(m_new - tl.maximum(m, m_new))
-        m = tl.maximum(m, m_new)
-        ori_X_y = tl.maximum(ori_X_y, X_y_new)
-
-    # Label smoothing is a general case of normal cross entropy
-    scaled_x_sum = 0.0
     eps = label_smoothing / (n_cols * world_size)
+    vocab_start = rank * n_cols
+    target_col = y - vocab_start
+    target_is_local = (y >= vocab_start) & (y < vocab_start + n_cols)
 
-    # 4. [Online softmax] second pass: calculate the gradients
-    # dx_y = (softmax(x_y) - 1) / N
-    # dx_i = softmax(x_i) / N, i != y
-    # N is the number of non ignored elements in the batch
-    # For label smoothing:
-    # dx_i = (softmax(x_y) - label_smoothing / V) / N, V = n_cols, i != y
-    # dx_y = (softmax(x_y) - label_smoothing / V - (1 - label_smoothing)) / N
-    #      = dx_i - (1 - label_smoothing) / N
     for i in range(0, n_cols, BLOCK_SIZE):
-        X_offsets = i + tl.arange(0, BLOCK_SIZE)
-        X_block = tl.load(X_ptr + X_offsets, mask=X_offsets < n_cols, other=float("-inf"))
-        grad_dtype = X_block.dtype
-        X_block = X_block.to(tl.float32)
-        if label_smoothing > 0:
-            # scale X beforehand to avoid overflow
-            scaled_x_sum += tl.sum(tl.where(X_offsets < n_cols, -eps * X_block, 0.0))
-        # Scale gradients based on reduction mode
-        # For reduce_loss=True: PyTorch will scale by 1/n_rows, so we need to scale by n_rows/n_non_ignore
-        # For reduce_loss=False: No additional scaling from PyTorch, so we don't scale here
-        if reduce_loss:
-            X_block = (tl.exp(X_block - m) / d - eps) / (n_non_ignore)
-        else:
-            X_block = tl.exp(X_block - m) / d - eps
-        tl.store(X_ptr + X_offsets, X_block.to(grad_dtype), mask=X_offsets < n_cols)
-
-    # We need tl.debug_barrier() to ensure the new result of X_ptr is written
-    tl.debug_barrier()
-
-    # 5. Calculate the loss
-
-    # loss = log (softmax(X_y)) = log ((e ^ (X_y - max(X)) / sum(e ^ (X - max(X))))
-    #      = (X_y - max(X)) - log(sum(e ^ (X - max(X))))
-    loss = -(ori_X_y - m - tl.log(d))
-
-    # Orginal loss = H(q, p),  with label smoothing regularization = H(q', p) and (label_smoothing / V) = eps
-    # H(q', p) = (1 - label_smoothing) * H(q, p) + label_smoothing * H(u, p)
-    #          = (1 - label_smoothing) * H(q, p) + eps * sum(logsoftmax(x_i))
-    # By using m (global max of xi) and d (sum of e^(xi-m)), we can simplify as:
-    #          = (1 - label_smoothing) * H(q, p) + (-sum(x_i * eps) + label_smoothing * (m + logd))
-    # Refer to H(q', p) in section 7 of the paper: https://arxiv.org/pdf/1512.00567
-    if label_smoothing > 0:
-        smooth_loss = scaled_x_sum + label_smoothing * (m + tl.log(d))
-        loss = loss * (1 - label_smoothing) + smooth_loss
-
-    # 6. Specially handle the i==y case where `dx_y = (softmax(x_y) - (1 - label_smoothing) / N`
-    vocab_start_idx = rank * n_cols
-    vocab_end_idx = (rank + 1) * n_cols
-    if y >= vocab_start_idx:
-        if y < vocab_end_idx:
-            X_y = tl.load(X_ptr + y - vocab_start_idx)
-            # Apply the same conditional scaling logic for the target token
-            if reduce_loss:
-                X_y += -(1 - label_smoothing) / (n_non_ignore)
-            else:
-                X_y += -(1 - label_smoothing)
-            tl.store(X_ptr + y - vocab_start_idx, X_y)
-
-    tl.store(loss_ptr, loss)
+        offsets = i + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_cols
+        x = tl.load(saved_input_ptr + offsets, mask=mask, other=float("-inf")).to(tl.float32)
+        is_target = target_is_local & (offsets == target_col)
+        grad = _cross_entropy_grad(x, m, d_rcp, eps, is_target, grad_output, label_smoothing)
+        tl.store(saved_input_ptr + offsets, grad, mask=mask)
 
 
 @triton.jit
-def element_mul_kernel(
-    X_ptr,
-    X_stride,
+def _mxfp8_scale_exponent(amax, MAX_NORM_RCP: tl.constexpr):
+    """E8M0 block scale of TE's MXFP8 cast: amax * (1 / max_norm) in FP32, rounded up to a power
+    of two. Finite gradients give the bytes of TE's cast; non-finite ones are not special-cased."""
+    val = amax * MAX_NORM_RCP
+    bits = val.to(tl.int32, bitcast=True)
+    exponent = (bits >> 23) & 0xFF
+    mantissa = bits & 0x7FFFFF
+    round_up = (mantissa > 0) & (exponent != 0xFE) & ~((exponent == 0) & (mantissa <= 0x400000))
+    return tl.where(round_up, exponent + 1, exponent)
+
+
+@triton.jit
+def _mxfp8_scale_reciprocal(exponent):
+    """2^-(exponent - 127) as FP32, as TE's exp2f_rcp<float> for finite scales."""
+    bits = tl.where(exponent == 254, 0x00400000, (254 - exponent) << 23)
+    return bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _scale_offset(row, col, n_cols, SWIZZLED: tl.constexpr):
+    """Offset of the scale at (row, col) of a scale matrix with n_cols columns: row-major, or
+    swizzled for the GEMM into 128x4 tiles. Swizzled tiles are ordered row-major, and row i,
+    column j of a tile is at byte (i % 32) * 16 + (i // 32) * 4 + j of its 512 bytes."""
+    if SWIZZLED:
+        tile = (row // 128) * (n_cols // 4) + col // 4
+        offset = tile * 512 + (row % 32) * 16 + (row % 128) // 32 * 4 + col % 4
+    else:
+        offset = row * n_cols + col
+    return offset
+
+
+@triton.jit
+def cross_entropy_backward_mxfp8_kernel(
+    saved_input_ptr,
+    Y_ptr,
+    stats_ptr,
+    n_non_ignore_ptr,
     grad_output_ptr,
     grad_output_stride,
+    rowwise_data_ptr,
+    rowwise_scale_ptr,
+    rowwise_scale_cols,
+    columnwise_data_ptr,
+    columnwise_scale_ptr,
+    columnwise_scale_rows,
+    columnwise_scale_cols,
+    rank,
+    world_size,
     n_cols,
-    BLOCK_SIZE: tl.constexpr,
+    ignore_idx,
+    reduce_loss: tl.constexpr,
+    label_smoothing: tl.constexpr,
+    ROWWISE: tl.constexpr,
+    COLUMNWISE: tl.constexpr,
+    FP8_E5M2: tl.constexpr,
+    SWIZZLED_SCALES: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
 ):
-    """
-    This function multiplies each element of the tensor pointed by X_ptr with the value pointed by grad_output_ptr.
-    The multiplication is performed in-place on the tensor pointed by X_ptr.
+    """Derivative of a 32-row x BLOCK_COLS tile of this rank's vocabulary shard, written as
+    MXFP8.
 
-    Parameters:
-    X_ptr: Pointer to the input tensor.
-    X_stride (int): The stride of the input tensor.
-    grad_output_ptr: Pointer to the gradient output value.
-    n_cols (int): The number of columns in the input tensor.
-    BLOCK_SIZE (int): The block size for Triton operations.
-    """
+    The derivative is computed by _cross_entropy_grad, as in cross_entropy_backward_kernel, and
+    rounded to the input dtype (BF16), then quantized as TE's MXFP8 cast quantizes it: row-wise
+    with 1x32 blocks along the vocabulary and column-wise with 32x1 blocks along the tokens. With
+    SWIZZLED_SCALES, the scales are written in the GEMM-swizzled layout, where column-wise
+    scales are swizzled as their transpose."""
+    pid_r = tl.program_id(0)
+    pid_c = tl.program_id(1)
+    rows = (pid_r * 32 + tl.arange(0, 32)).to(tl.int64)
+    cols = pid_c * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
+    offsets = rows[:, None] * n_cols + cols[None, :]
 
-    # Get the program ID and convert it to int64 to avoid overflow
-    program_id = tl.program_id(0).to(tl.int64)
+    y = tl.load(Y_ptr + rows)
+    m = tl.load(stats_ptr + rows * 2)
+    d_rcp = tl.math.div_rn(1.0, tl.load(stats_ptr + rows * 2 + 1))
+    grad_output = tl.load(grad_output_ptr + rows * grad_output_stride).to(tl.float32)
+    if reduce_loss:
+        grad_output = grad_output / tl.load(n_non_ignore_ptr)
 
-    # Locate the start index
-    X_ptr += program_id * X_stride
+    eps = label_smoothing / (n_cols * world_size)
+    # Local column of the target; outside [0, n_cols) if another rank holds it.
+    target_col = y - rank * n_cols
+    x = tl.load(saved_input_ptr + offsets).to(tl.float32)
+    is_target = cols[None, :] == target_col[:, None]
+    grad = _cross_entropy_grad(
+        x, m[:, None], d_rcp[:, None], eps, is_target, grad_output[:, None], label_smoothing
+    )
+    grad = tl.where((y == ignore_idx)[:, None], 0.0, grad)
+    grad = grad.to(saved_input_ptr.dtype.element_ty).to(tl.float32)
+    grad_abs = tl.abs(grad)
 
-    # Load the gradient output value
-    grad_output_ptr += program_id * grad_output_stride
-    grad_output = tl.load(grad_output_ptr)
+    if FP8_E5M2:
+        MAX_NORM_RCP: tl.constexpr = 1.0 / 57344.0
+    else:
+        MAX_NORM_RCP: tl.constexpr = 1.0 / 448.0
 
-    # Perform the element-wise multiplication
-    for i in range(0, n_cols, BLOCK_SIZE):
-        X_offsets = i + tl.arange(0, BLOCK_SIZE)
-        X_block = tl.load(X_ptr + X_offsets, mask=X_offsets < n_cols)
-        tl.store(X_ptr + X_offsets, X_block * grad_output, mask=X_offsets < n_cols)
+    if ROWWISE:
+        N_BLOCKS: tl.constexpr = BLOCK_COLS // 32
+        amax = tl.max(tl.reshape(grad_abs, (32, N_BLOCKS, 32)), axis=2)
+        exponent = _mxfp8_scale_exponent(amax, MAX_NORM_RCP)
+        scaled = tl.reshape(
+            tl.reshape(grad, (32, N_BLOCKS, 32)) * _mxfp8_scale_reciprocal(exponent)[:, :, None],
+            (32, BLOCK_COLS),
+        )
+        if FP8_E5M2:
+            data = scaled.to(tl.float8e5)
+        else:
+            data = scaled.to(tl.float8e4nv)
+        tl.store(rowwise_data_ptr + offsets, data.to(tl.uint8, bitcast=True))
+        scale_cols = pid_c * N_BLOCKS + tl.arange(0, N_BLOCKS)
+        scale_offsets = _scale_offset(
+            rows[:, None], scale_cols[None, :], rowwise_scale_cols, SWIZZLED_SCALES
+        )
+        tl.store(rowwise_scale_ptr + scale_offsets, exponent.to(tl.uint8))
+
+    if COLUMNWISE:
+        exponent = _mxfp8_scale_exponent(tl.max(grad_abs, axis=0), MAX_NORM_RCP)
+        scaled = grad * _mxfp8_scale_reciprocal(exponent)[None, :]
+        if FP8_E5M2:
+            data = scaled.to(tl.float8e5)
+        else:
+            data = scaled.to(tl.float8e4nv)
+        tl.store(columnwise_data_ptr + offsets, data.to(tl.uint8, bitcast=True))
+        # Scale row pid_r (one 32-token block), one scale per column
+        if SWIZZLED_SCALES:
+            scale_offsets = _scale_offset(
+                cols.to(tl.int64), pid_r.to(tl.int64), columnwise_scale_rows, True
+            )
+        else:
+            scale_offsets = _scale_offset(
+                pid_r.to(tl.int64), cols.to(tl.int64), columnwise_scale_cols, False
+            )
+        tl.store(columnwise_scale_ptr + scale_offsets, exponent.to(tl.uint8))

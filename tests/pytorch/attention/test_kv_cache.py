@@ -4,6 +4,7 @@
 
 from collections import OrderedDict
 from typing import List
+import copy
 import os
 import sys
 import pathlib
@@ -24,8 +25,20 @@ from transformer_engine.pytorch import (
     is_bf16_available,
 )
 from transformer_engine.common import recipe
+from transformer_engine.pytorch.constants import (
+    DType,
+    FusedAttnBackend,
+    QKVLayout,
+    QKVFormat,
+    AttnMaskType,
+)
+from transformer_engine.pytorch.cpp_extensions.fused_attn import (
+    fused_attn_fwd,
+    get_fused_attn_backend,
+)
 from transformer_engine.pytorch.attention.dot_product_attention.utils import (
     FlashAttentionUtils as fa_utils,
+    FusedAttentionParams,
 )
 from transformer_engine.pytorch.utils import (
     init_method_normal,
@@ -33,7 +46,8 @@ from transformer_engine.pytorch.utils import (
 )
 
 _current_file = pathlib.Path(__file__).resolve()
-sys.path.append(str(_current_file.parent.parent))
+# Prepend so installed packages with a top-level utils module cannot shadow the test helpers.
+sys.path = [str(_current_file.parent.parent)] + sys.path
 from utils import (
     ModelConfig,
     reset_rng_states,
@@ -54,6 +68,96 @@ model_configs_infer = {
 }
 
 qkv_formats = ["bshd", "sbhd", "thd"]
+
+
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+@pytest.mark.parametrize("q_format", ("bshd", "sbhd", "thd"))
+@pytest.mark.parametrize("kv_format", ("bshd", "sbhd"))
+def test_fused_attn_paged_cache_layout(dtype, q_format, kv_format):
+    """Paged cache dimensions must match support queries and independent FP32 SDPA."""
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    batch, seqlen, heads, groups, dim = 2, 4, 4, 2, 64
+    num_pages, page_size = 6, 128
+    lengths = (203, 137)
+    q_dense = torch.randn(batch, seqlen, heads, dim, device="cuda", dtype=dtype)
+    q = q_dense.transpose(0, 1).contiguous() if q_format == "sbhd" else q_dense
+    if q_format == "thd":
+        q = q.reshape(batch * seqlen, heads, dim)
+    pages = [
+        torch.randn(num_pages, page_size, groups, dim, device="cuda", dtype=dtype) for _ in range(2)
+    ]
+    k, v = [
+        tensor.transpose(0, 1).contiguous() if kv_format == "sbhd" else tensor for tensor in pages
+    ]
+    # Nonconsecutive, distinct K/V mappings also exercise page-table addressing.
+    table_ids = ((3, 0), (5, 2)), ((4, 1), (0, 3))
+    tables = [torch.tensor(ids, device="cuda", dtype=torch.int32) for ids in table_ids]
+    cu_q = torch.tensor((0, seqlen, batch * seqlen), device="cuda", dtype=torch.int32)
+    cu_kv = torch.tensor((0, lengths[0], sum(lengths)), device="cuda", dtype=torch.int32)
+    layout = f"paged_kv_{q_format}_{kv_format}_{kv_format}"
+    te_dtype = DType.kFloat16 if dtype == torch.float16 else DType.kBFloat16
+    config = FusedAttentionParams(
+        is_training=False,
+        qkv_layout=QKVLayout[layout],
+        o_format=QKVFormat[q_format],
+        qkv_dtype=te_dtype,
+        o_dtype=te_dtype,
+        batch_size=batch,
+        num_attn_heads=heads,
+        num_gqa_groups=groups,
+        head_dim_qk=dim,
+        head_dim_v=dim,
+        max_seqlen_q=seqlen,
+        max_seqlen_kv=2 * page_size,
+        num_tokens_q=batch * seqlen if q_format == "thd" else 0,
+        num_pages_k=num_pages,
+        num_pages_v=num_pages,
+        page_size_k=page_size,
+        page_size_v=page_size,
+        max_pages_per_seq_k=2,
+        max_pages_per_seq_v=2,
+        attn_mask_type=AttnMaskType["padding"],
+    )
+    backend, message = get_fused_attn_backend(config)
+    if backend == FusedAttnBackend.No_Backend:
+        pytest.skip(f"Paged fused attention is unsupported for {layout}: {message}")
+    out, _ = fused_attn_fwd(
+        is_training=False,
+        max_seqlen_q=seqlen,
+        max_seqlen_kv=2 * page_size,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_kv=cu_kv,
+        q=q,
+        k=k,
+        v=v,
+        fake_dtype=dtype,
+        fused_attention_backend=backend,
+        page_table_k=tables[0],
+        page_table_v=tables[1],
+        qkv_layout=layout,
+        o_format=q_format,
+        attn_mask_type="padding",
+    )
+    expected = []
+    with sdpa_kernel(SDPBackend.MATH):
+        for index, length in enumerate(lengths):
+            kr, vr = [
+                tensor[list(ids[index])]
+                .reshape(-1, groups, dim)[:length]
+                .float()
+                .transpose(0, 1)
+                .repeat_interleave(heads // groups, dim=0)
+                for tensor, ids in zip(pages, table_ids)
+            ]
+            expected.append(
+                torch.nn.functional.scaled_dot_product_attention(
+                    q_dense[index].float().transpose(0, 1), kr, vr
+                ).transpose(0, 1)
+            )
+    actual = out.transpose(0, 1) if q_format == "sbhd" else out.reshape(q_dense.shape)
+    rtol, atol = (2e-2, 1e-2) if dtype == torch.bfloat16 else (3e-3, 2e-3)
+    torch.testing.assert_close(actual.float(), torch.stack(expected), rtol=rtol, atol=atol)
 
 
 def to_pretty_string(x: torch.Tensor):
@@ -407,6 +511,7 @@ def get_tols(config, module, backend, dtype):
 @pytest.mark.parametrize("module", ["TransformerLayer", "DotProductAttention"])
 @pytest.mark.parametrize("is_cuda_graph", [False, True])
 @pytest.mark.parametrize("is_fp8", [False, True])
+@torch.no_grad()
 def test_kv_cache(dtype, model, qkv_format, is_paged, backend, module, is_cuda_graph, is_fp8):
     reset_rng_states()
     logger = logging.getLogger("test_kv_cache")
@@ -467,13 +572,15 @@ def test_kv_cache(dtype, model, qkv_format, is_paged, backend, module, is_cuda_g
         for layer_number in range(1, num_layers + 1):
             inference_params.allocate_memory(layer_number)
 
-    # figure out supported backends
+    # figure out supported backends for both reference and inference models
     inference_params_qkv_format = "bshd"
     qkv_layout = qkv_format + "_" + "_".join([inference_params_qkv_format] * 2)
     if is_paged:
         qkv_layout = "paged_kv_" + qkv_layout
-    available_backends, _, fused_attn_backends = get_available_attention_backends(
-        config,
+    inference_config = copy.deepcopy(config)
+    inference_config.attn_mask_type = "padding_causal"
+    inference_backends, _, _ = get_available_attention_backends(
+        inference_config,
         qkv_dtype=dtype,
         qkv_layout=qkv_layout,
         pad_between_seqs=False,
@@ -482,13 +589,24 @@ def test_kv_cache(dtype, model, qkv_format, is_paged, backend, module, is_cuda_g
         fp8_meta=fp8_meta,
         inference_params=inference_params,
     )
-    flash_attn_supported, fused_attn_supported, unfused_attn_supported = available_backends
-    if backend == "FlashAttention" and not flash_attn_supported:
-        pytest.skip("FlashAttention backend is not supported")
-    if backend == "FusedAttention" and not fused_attn_supported:
-        pytest.skip("FusedAttention backend is not supported")
-    if backend == "UnfusedAttention" and not unfused_attn_supported:
-        pytest.skip("UnfusedAttention backend is not supported")
+    reference_config = copy.deepcopy(config)
+    reference_config.attn_mask_type = "causal"
+    reference_config.batch_size = config.total_requests
+    reference_config.max_seqlen_q = config.max_seqlen_kv
+    reference_backends, _, _ = get_available_attention_backends(
+        reference_config,
+        qkv_dtype=dtype,
+        qkv_layout="bshd_bshd_bshd",
+        pad_between_seqs=False,
+        is_training=False,
+    )
+    backend_index = ("FlashAttention", "FusedAttention", "UnfusedAttention").index(backend)
+    for probe, supported in (
+        ("inference", inference_backends),
+        ("reference", reference_backends),
+    ):
+        if not supported[backend_index]:
+            pytest.skip(f"{backend} backend is not supported for the {probe} config")
     os.environ["NVTE_FLASH_ATTN"] = str(int(backend == "FlashAttention"))
     os.environ["NVTE_FUSED_ATTN"] = str(int(backend == "FusedAttention"))
     os.environ["NVTE_UNFUSED_ATTN"] = str(int(backend == "UnfusedAttention"))

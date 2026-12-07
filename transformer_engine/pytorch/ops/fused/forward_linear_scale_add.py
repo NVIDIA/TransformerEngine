@@ -5,7 +5,7 @@
 """Fused operation for forward GEMM + scale + add."""
 
 from __future__ import annotations
-from collections.abc import Iterable
+from collections.abc import Sequence
 from typing import Any, Optional
 
 import torch
@@ -13,6 +13,7 @@ import torch
 from ...cpu_offload import is_cpu_offload_enabled, mark_activation_offload
 from ...quantization import FP8GlobalStateManager
 from ...tensor import Quantizer
+from .._common import maybe_autocast_dtype
 from ..basic import AddExtraInput, BasicLinear, ConstantScale
 from ..op import (
     FusedOperation,
@@ -47,7 +48,7 @@ class ForwardLinearScaleAdd(FusedOperation):
         prev_op_grad_output_quantizer: Optional[Quantizer],
         next_op_input_quantizer: Optional[Quantizer],
         basic_op_kwargs: list[dict[str, Any]],
-    ) -> tuple[torch.Tensor, Iterable[Iterable[torch.Tensor]]]:
+    ) -> tuple[torch.Tensor, Sequence[Sequence[torch.Tensor]]]:
 
         # Get basic operations
         linear_op = self.basic_ops[0]
@@ -74,10 +75,7 @@ class ForwardLinearScaleAdd(FusedOperation):
         extra_input = basic_op_extra_inputs[2][0]
 
         # Get autocast dtype if needed
-        if torch.is_autocast_enabled():
-            dtype = torch.get_autocast_dtype("cuda")
-        else:
-            dtype = linear_op.weight.dtype
+        dtype = maybe_autocast_dtype(default_dtype=linear_op.weight.dtype)
 
         # Linear forward
         output, x_local, w = BasicLinear._functional_forward(
@@ -127,7 +125,7 @@ class ForwardLinearScaleAdd(FusedOperation):
     @staticmethod
     def fuse_forward_ops(
         ops: list[FusibleOperation],
-        **unused,  # pylint: disable=unused-argument
+        **_unused,
     ) -> list[FusibleOperation]:
         """Apply operation fusion for forward pass.
 

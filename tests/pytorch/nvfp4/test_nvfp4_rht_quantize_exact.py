@@ -9,11 +9,13 @@
 # Due to the structure of NVFP4Quantizer, we need to test the RHT functionality
 # together with the quantization functionality.
 
+import os
+
 import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
 from transformer_engine.pytorch import NVFP4Quantizer
-from transformer_engine.pytorch.custom_recipes.quantization_ref_nvfp4 import NVFP4QuantizerRef
-from transformer_engine.pytorch.custom_recipes import utils
+from transformer_engine.pytorch.custom_recipes.reference_nvfp4 import NVFP4QuantizerRef
+from transformer_engine.pytorch.custom_recipes import reference_utils
 from transformer_engine.common.recipe import NVFP4BlockScaling
 
 import pytest
@@ -42,6 +44,7 @@ def check_quantization_nvfp4_versus_reference(
     with_rht: bool = True,
     with_post_rht_amax: bool = True,
     with_random_sign_mask: bool = True,
+    row_scaled: bool = False,
 ) -> None:
     assert with_rht and with_post_rht_amax, "RHT and post-RHT amax reduction must be enabled."
 
@@ -68,6 +71,7 @@ def check_quantization_nvfp4_versus_reference(
         with_rht=with_rht,
         with_post_rht_amax=with_post_rht_amax,
         with_random_sign_mask=with_random_sign_mask,
+        row_scaled_nvfp4=row_scaled,
     )
     if use_cpp_allocator:
         x_nvfp4_sut = nvfp4_quantizer(x)
@@ -98,7 +102,7 @@ def check_quantization_nvfp4_versus_reference(
 
     # Reference quantization using NVFP4QuantizerRef with built-in RHT
     ref_quantizer = NVFP4QuantizerRef(
-        dtype=utils.Fp4Formats.E2M1,
+        dtype=reference_utils.Fp4Formats.E2M1,
         rowwise=return_rowwise,
         columnwise=return_transpose,
         pow_2_scales=False,
@@ -106,6 +110,7 @@ def check_quantization_nvfp4_versus_reference(
         quant_tile_shape=(1, 16),
         with_rht=with_rht,
         with_random_sign_mask=with_random_sign_mask,
+        row_scaled_nvfp4=row_scaled,
     )
     x_nvfp4_ref = ref_quantizer.quantize(x)
     # Extract data from RefNVFP4Tensor
@@ -127,13 +132,47 @@ def check_quantization_nvfp4_versus_reference(
             ref_quantizer._apply_rht(x.t().contiguous()) if with_rht else x.t().contiguous()
         )
         ref_amax_colwise_t = torch.max(torch.abs(x_t_for_amax)).to(torch.float32).view(1)
+        if row_scaled:
+            ref_amax_colwise_t = x_nvfp4_ref.global_amax_col
+
+        # SM120/121 uses TE's native single-K=16 MMA Hadamard arithmetic. cuBLAS may
+        # choose a different reduction order (and applies the random-sign matrix in
+        # the ATen reference orientation), so use the unfused TE kernel as the exact
+        # reference for the fused TE kernel on these architectures.
+        if not row_scaled and torch.cuda.get_device_capability() in ((12, 0), (12, 1)):
+            env_name = "NVTE_NVFP4_DISABLE_RHT_CAST_FUSION"
+            old_value = os.environ.get(env_name)
+            os.environ[env_name] = "1"
+            try:
+                native_quantizer = NVFP4Quantizer(
+                    fp4_dtype=te_dtype,
+                    rowwise=False,
+                    columnwise=True,
+                    with_amax_reduction=False,
+                    with_rht=True,
+                    with_post_rht_amax=True,
+                    with_random_sign_mask=with_random_sign_mask,
+                )
+                native = native_quantizer(x)
+            finally:
+                if old_value is None:
+                    os.environ.pop(env_name)
+                else:
+                    os.environ[env_name] = old_value
+            qx_t_ref = unpack_fp4(native._columnwise_data.view(dtype=torch.uint8))
+            sx_t_ref = native._columnwise_scale_inv.view(dtype=torch.uint8)[
+                : sx_t_ref.shape[0], : sx_t_ref.shape[1]
+            ]
+            ref_amax_colwise_t = native._amax_columnwise
     else:
         qx_t_ref = None
         sx_t_ref = None
         ref_amax_colwise_t = None
 
     if return_rowwise:
-        torch.testing.assert_close(amax_rowwise, ref_amax_rowwise, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(
+            amax_rowwise.reshape(-1), ref_amax_rowwise.reshape(-1), atol=0.0, rtol=0.0
+        )
 
         torch.testing.assert_close(qx, qx_ref, atol=0.0, rtol=0.0)
         # Compare only the valid portion of scale tensors (reference may not have padding)
@@ -142,7 +181,9 @@ def check_quantization_nvfp4_versus_reference(
         torch.testing.assert_close(sx_valid, sx_ref, atol=0.0, rtol=0.0)
 
     if return_transpose:
-        torch.testing.assert_close(amax_colwise, ref_amax_colwise_t, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(
+            amax_colwise.reshape(-1), ref_amax_colwise_t.reshape(-1), atol=0.0, rtol=0.0
+        )
 
         torch.testing.assert_close(qx_t, qx_t_ref, atol=0.0, rtol=0.0)
 
@@ -194,6 +235,7 @@ def check_quantization_nvfp4_versus_reference(
 @pytest.mark.parametrize(
     "with_random_sign_mask", [True, False], ids=["with_random_sign_mask", "no_random_sign_mask"]
 )
+@pytest.mark.parametrize("row_scaled", [False, True], ids=["tensor_scaled", "row_scaled"])
 def test_rht_with_quantization_block_tiling_versus_reference(
     x_dtype: torch.dtype,
     M: int,
@@ -201,6 +243,7 @@ def test_rht_with_quantization_block_tiling_versus_reference(
     quantize_mode: str,
     use_cpp_allocator: bool,
     with_random_sign_mask: bool,
+    row_scaled: bool,
 ) -> None:
 
     if quantize_mode == "rowwise_only":
@@ -224,6 +267,7 @@ def test_rht_with_quantization_block_tiling_versus_reference(
         return_transpose=return_transpose,
         use_cpp_allocator=use_cpp_allocator,
         with_random_sign_mask=with_random_sign_mask,
+        row_scaled=row_scaled,
     )
 
 

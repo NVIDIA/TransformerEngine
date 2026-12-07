@@ -3,16 +3,297 @@
 # See LICENSE for license information.
 
 """Fused scaled masked softmax functions"""
+
+# pylint: disable=unidiomatic-typecheck
+
 import os
-from typing import Callable, Tuple, Union, Optional
+from typing import Callable, Optional
 import torch
 from torch import nn
+from torch.nn.modules import module as nn_module
 import transformer_engine_torch as tex
 from transformer_engine.pytorch.export import is_in_onnx_export_mode
-
+from transformer_engine.pytorch.device import te_device_type
 
 THREADS_PER_WARP = 32
 THREADS_PER_BLOCK = 128
+
+
+def _softmax_backward(
+    output_grads: torch.Tensor,
+    softmax_results: torch.Tensor,
+    scale: float,
+    native_op: Callable,
+    functional_op: Callable,
+    *,
+    overwrite_output_grads: bool = False,
+) -> torch.Tensor:
+    """Run functional backward unless private output gradients may be overwritten."""
+    if (
+        overwrite_output_grads
+        and not torch.compiler.is_compiling()
+        and not torch.is_grad_enabled()
+        and type(output_grads) is torch.Tensor
+        and type(softmax_results) is torch.Tensor
+    ):
+        return native_op(output_grads, softmax_results, scale, overwrite_output_grads=True)
+    return functional_op(output_grads, softmax_results, scale)
+
+
+# ----------------------------- ScaledSoftmax -------------------------------
+
+
+@torch.library.custom_op("te_softmax::scaled_softmax_fwd", mutates_args=())
+def scaled_softmax_forward(
+    inputs: torch.Tensor, scale: float, overwrite_output_grads: bool = False
+) -> torch.Tensor:
+    """Forward pass for ScaledSoftmax."""
+    del overwrite_output_grads
+    return tex.scaled_softmax_forward(inputs, scale)
+
+
+@scaled_softmax_forward.register_fake
+def _scaled_softmax_forward_fake(
+    inputs: torch.Tensor, scale: float, overwrite_output_grads: bool = False
+) -> torch.Tensor:
+    del scale, overwrite_output_grads
+    return torch.empty_like(inputs)
+
+
+@torch.library.custom_op("te_softmax::scaled_softmax_bwd", mutates_args=())
+def scaled_softmax_backward(
+    output_grads: torch.Tensor, softmax_results: torch.Tensor, scale: float
+) -> torch.Tensor:
+    """Backward pass for ScaledSoftmax."""
+    return tex.scaled_softmax_backward(
+        output_grads, softmax_results, scale, overwrite_output_grads=False
+    )
+
+
+@scaled_softmax_backward.register_fake
+def _scaled_softmax_backward_fake(
+    output_grads: torch.Tensor, softmax_results: torch.Tensor, scale: float
+) -> torch.Tensor:
+    del softmax_results, scale
+    return torch.empty_like(output_grads, memory_format=torch.contiguous_format)
+
+
+def _scaled_softmax_setup_context(ctx, inputs, output):
+    _inp, scale, overwrite_output_grads = inputs
+    ctx.scale = scale
+    ctx.overwrite_output_grads = overwrite_output_grads
+    ctx.save_for_backward(output)
+
+
+def _scaled_softmax_backward_wrapper(ctx, grad_output):
+    (softmax_results,) = ctx.saved_tensors
+    grad_inputs = _softmax_backward(
+        grad_output,
+        softmax_results,
+        ctx.scale,
+        tex.scaled_softmax_backward,
+        torch.ops.te_softmax.scaled_softmax_bwd,
+        overwrite_output_grads=ctx.overwrite_output_grads,
+    )
+    return grad_inputs, None, None
+
+
+scaled_softmax_forward.register_autograd(
+    _scaled_softmax_backward_wrapper,
+    setup_context=_scaled_softmax_setup_context,
+)
+
+
+# --------------------------- ScaledMaskedSoftmax ---------------------------
+
+
+@torch.library.custom_op("te_softmax::scaled_masked_softmax_fwd", mutates_args=())
+def scaled_masked_softmax_forward(
+    inputs: torch.Tensor, mask: torch.Tensor, scale: float, overwrite_output_grads: bool = False
+) -> torch.Tensor:
+    """Forward pass for ScaledMaskedSoftmax."""
+    del overwrite_output_grads
+    return tex.scaled_masked_softmax_forward(inputs, mask, scale)
+
+
+@scaled_masked_softmax_forward.register_fake
+def _scaled_masked_softmax_forward_fake(
+    inputs: torch.Tensor, mask: torch.Tensor, scale: float, overwrite_output_grads: bool = False
+) -> torch.Tensor:
+    del mask, scale, overwrite_output_grads
+    return torch.empty_like(inputs)
+
+
+@torch.library.custom_op("te_softmax::scaled_masked_softmax_bwd", mutates_args=())
+def scaled_masked_softmax_backward(
+    output_grads: torch.Tensor, softmax_results: torch.Tensor, scale: float
+) -> torch.Tensor:
+    """Backward pass for ScaledMaskedSoftmax."""
+    return tex.scaled_masked_softmax_backward(
+        output_grads, softmax_results, scale, overwrite_output_grads=False
+    )
+
+
+@scaled_masked_softmax_backward.register_fake
+def _scaled_masked_softmax_backward_fake(
+    output_grads: torch.Tensor, softmax_results: torch.Tensor, scale: float
+) -> torch.Tensor:
+    del softmax_results, scale
+    return torch.empty_like(output_grads, memory_format=torch.contiguous_format)
+
+
+def _scaled_masked_softmax_setup_context(ctx, inputs, output):
+    _inp, _mask, scale, overwrite_output_grads = inputs
+    ctx.scale = scale
+    ctx.overwrite_output_grads = overwrite_output_grads
+    ctx.save_for_backward(output)
+
+
+def _scaled_masked_softmax_backward_wrapper(ctx, grad_output):
+    (softmax_results,) = ctx.saved_tensors
+    grad_inputs = _softmax_backward(
+        grad_output,
+        softmax_results,
+        ctx.scale,
+        tex.scaled_masked_softmax_backward,
+        torch.ops.te_softmax.scaled_masked_softmax_bwd,
+        overwrite_output_grads=ctx.overwrite_output_grads,
+    )
+    return grad_inputs, None, None, None
+
+
+scaled_masked_softmax_forward.register_autograd(
+    _scaled_masked_softmax_backward_wrapper,
+    setup_context=_scaled_masked_softmax_setup_context,
+)
+
+
+# ---------------------- ScaledUpperTriangMaskedSoftmax ----------------------
+
+
+@torch.library.custom_op("te_softmax::scaled_upper_triang_masked_softmax_fwd", mutates_args=())
+def scaled_upper_triang_masked_softmax_forward(
+    inputs: torch.Tensor, scale: float, overwrite_output_grads: bool = False
+) -> torch.Tensor:
+    """Forward pass for ScaledUpperTriangMaskedSoftmax."""
+    del overwrite_output_grads
+    return tex.scaled_upper_triang_masked_softmax_forward(inputs, scale)
+
+
+@scaled_upper_triang_masked_softmax_forward.register_fake
+def _scaled_upper_triang_masked_softmax_forward_fake(
+    inputs: torch.Tensor, scale: float, overwrite_output_grads: bool = False
+) -> torch.Tensor:
+    del scale, overwrite_output_grads
+    return torch.empty_like(inputs)
+
+
+@torch.library.custom_op("te_softmax::scaled_upper_triang_masked_softmax_bwd", mutates_args=())
+def scaled_upper_triang_masked_softmax_backward(
+    output_grads: torch.Tensor, softmax_results: torch.Tensor, scale: float
+) -> torch.Tensor:
+    """Backward pass for ScaledUpperTriangMaskedSoftmax."""
+    return tex.scaled_upper_triang_masked_softmax_backward(
+        output_grads, softmax_results, scale, overwrite_output_grads=False
+    )
+
+
+@scaled_upper_triang_masked_softmax_backward.register_fake
+def _scaled_upper_triang_masked_softmax_backward_fake(
+    output_grads: torch.Tensor, softmax_results: torch.Tensor, scale: float
+) -> torch.Tensor:
+    del softmax_results, scale
+    return torch.empty_like(output_grads, memory_format=torch.contiguous_format)
+
+
+def _scaled_upper_triang_masked_softmax_setup_context(ctx, inputs, output):
+    _inp, scale, overwrite_output_grads = inputs
+    ctx.scale = scale
+    ctx.overwrite_output_grads = overwrite_output_grads
+    ctx.save_for_backward(output)
+
+
+def _scaled_upper_triang_masked_softmax_backward_wrapper(ctx, grad_output):
+    (softmax_results,) = ctx.saved_tensors
+    grad_inputs = _softmax_backward(
+        grad_output,
+        softmax_results,
+        ctx.scale,
+        tex.scaled_upper_triang_masked_softmax_backward,
+        torch.ops.te_softmax.scaled_upper_triang_masked_softmax_bwd,
+        overwrite_output_grads=ctx.overwrite_output_grads,
+    )
+    return grad_inputs, None, None
+
+
+scaled_upper_triang_masked_softmax_forward.register_autograd(
+    _scaled_upper_triang_masked_softmax_backward_wrapper,
+    setup_context=_scaled_upper_triang_masked_softmax_setup_context,
+)
+
+
+# -------------------- ScaledAlignedCausalMaskedSoftmax ---------------------
+
+
+@torch.library.custom_op("te_softmax::scaled_aligned_causal_masked_softmax_fwd", mutates_args=())
+def scaled_aligned_causal_masked_softmax_forward(
+    inputs: torch.Tensor, scale: float, overwrite_output_grads: bool = False
+) -> torch.Tensor:
+    """Forward pass for ScaledAlignedCausalMaskedSoftmax."""
+    del overwrite_output_grads
+    return tex.scaled_aligned_causal_masked_softmax_forward(inputs, scale)
+
+
+@scaled_aligned_causal_masked_softmax_forward.register_fake
+def _scaled_aligned_causal_masked_softmax_forward_fake(
+    inputs: torch.Tensor, scale: float, overwrite_output_grads: bool = False
+) -> torch.Tensor:
+    del scale, overwrite_output_grads
+    return torch.empty_like(inputs)
+
+
+@torch.library.custom_op("te_softmax::scaled_aligned_causal_masked_softmax_bwd", mutates_args=())
+def scaled_aligned_causal_masked_softmax_backward(
+    output_grads: torch.Tensor, softmax_results: torch.Tensor, scale: float
+) -> torch.Tensor:
+    """Backward pass for ScaledAlignedCausalMaskedSoftmax."""
+    return tex.scaled_aligned_causal_masked_softmax_backward(
+        output_grads, softmax_results, scale, overwrite_output_grads=False
+    )
+
+
+@scaled_aligned_causal_masked_softmax_backward.register_fake
+def _scaled_aligned_causal_masked_softmax_backward_fake(
+    output_grads: torch.Tensor, softmax_results: torch.Tensor, scale: float
+) -> torch.Tensor:
+    del softmax_results, scale
+    return torch.empty_like(output_grads, memory_format=torch.contiguous_format)
+
+
+def _scaled_aligned_causal_masked_softmax_setup_context(ctx, inputs, output):
+    _inp, scale, overwrite_output_grads = inputs
+    ctx.scale = scale
+    ctx.overwrite_output_grads = overwrite_output_grads
+    ctx.save_for_backward(output)
+
+
+def _scaled_aligned_causal_masked_softmax_backward_wrapper(ctx, grad_output):
+    (softmax_results,) = ctx.saved_tensors
+    grad_inputs = _softmax_backward(
+        grad_output,
+        softmax_results,
+        ctx.scale,
+        tex.scaled_aligned_causal_masked_softmax_backward,
+        torch.ops.te_softmax.scaled_aligned_causal_masked_softmax_bwd,
+        overwrite_output_grads=ctx.overwrite_output_grads,
+    )
+    return grad_inputs, None, None
+
+
+scaled_aligned_causal_masked_softmax_forward.register_autograd(
+    _scaled_aligned_causal_masked_softmax_backward_wrapper,
+    setup_context=_scaled_aligned_causal_masked_softmax_setup_context,
+)
 
 
 _default_causal_mask = {}
@@ -24,7 +305,7 @@ def _get_default_causal_mask(mask_type: str, sq: int, sk: int) -> torch.Tensor:
     def _get_mask():
         diagonal_offset = sk - sq + 1 if "bottom_right" in mask_type else 1
         return torch.triu(
-            torch.ones(sq, sk, dtype=torch.bool, device="cuda"), diagonal=diagonal_offset
+            torch.ones(sq, sk, dtype=torch.bool, device=te_device_type()), diagonal=diagonal_offset
         )
 
     if is_in_onnx_export_mode():
@@ -35,115 +316,15 @@ def _get_default_causal_mask(mask_type: str, sq: int, sk: int) -> torch.Tensor:
     return _default_causal_mask[matrix_identifiers]
 
 
-class ScaledUpperTriangMaskedSoftmax(torch.autograd.Function):
-    """
-    Fused operation which performs following three operations in sequence
-    1. Scale the tensor.
-    2. Apply upper triangular mask (typically used in gpt models).
-    3. Perform softmax.
-    """
-
-    @staticmethod
-    def forward(ctx, inputs: torch.Tensor, scale: float) -> torch.Tensor:
-        """ScaledUpperTriangMaskedSoftmax fwd"""
-        scale_t = torch.tensor([scale])
-        softmax_results = tex.scaled_upper_triang_masked_softmax_forward(inputs, scale_t[0])
-
-        ctx.save_for_backward(softmax_results, scale_t)
-        return softmax_results
-
-    @staticmethod
-    def backward(ctx, output_grads: torch.Tensor) -> Tuple[Union[torch.Tensor, None], ...]:
-        """ScaledUpperTriangMaskedSoftmax bwd"""
-        softmax_results, scale_t = ctx.saved_tensors
-        input_grads = tex.scaled_upper_triang_masked_softmax_backward(
-            output_grads, softmax_results, scale_t[0]
-        )
-
-        return input_grads, None
-
-
-class ScaledAlignedCausalMaskedSoftmax(torch.autograd.Function):
-    """
-    Fused operation which performs following three operations in sequence
-    1. Scale the tensor.
-    2. Apply causal mask aligned to the bottom right corner of the input matrix
-    3. Perform softmax.
-    """
-
-    @staticmethod
-    def forward(ctx, inputs: torch.Tensor, scale: float) -> torch.Tensor:
-        """ScaledAlignedCausalMaskedSoftmax fwd"""
-        scale_t = torch.tensor([scale])
-        softmax_results = tex.scaled_aligned_causal_masked_softmax_forward(inputs, scale_t[0])
-        ctx.save_for_backward(softmax_results, scale_t)
-        return softmax_results
-
-    @staticmethod
-    def backward(ctx, output_grads: torch.Tensor) -> Tuple[Union[torch.Tensor, None], ...]:
-        """ScaledAlignedCausalMaskedSoftmax bwd"""
-        softmax_results, scale_t = ctx.saved_tensors
-        input_grads = tex.scaled_aligned_causal_masked_softmax_backward(
-            output_grads, softmax_results, scale_t[0]
-        )
-
-        return input_grads, None
-
-
-class ScaledMaskedSoftmax(torch.autograd.Function):
-    """
-    Fused operation which performs following three operations in sequence
-    1. Scale the tensor.
-    2. Apply the mask.
-    3. Perform softmax.
-    """
-
-    @staticmethod
-    def forward(ctx, inputs: torch.Tensor, mask: torch.Tensor, scale: float) -> torch.Tensor:
-        """ScaledMaskedSoftmax fwd"""
-        scale_t = torch.tensor([scale])
-
-        softmax_results = tex.scaled_masked_softmax_forward(inputs, mask, scale_t[0])
-        ctx.save_for_backward(softmax_results, scale_t)
-        return softmax_results
-
-    @staticmethod
-    def backward(ctx, output_grads: torch.Tensor) -> Tuple[Union[torch.Tensor, None], ...]:
-        """ScaledMaskedSoftmax bwd"""
-        softmax_results, scale_t = ctx.saved_tensors
-
-        input_grads = tex.scaled_masked_softmax_backward(output_grads, softmax_results, scale_t[0])
-        return input_grads, None, None
-
-
-class ScaledSoftmax(torch.autograd.Function):
-    """
-    Fused operation which performs following two operations in sequence
-    1. Scale the tensor.
-    2. Perform softmax.
-    """
-
-    @staticmethod
-    def forward(ctx, inputs: torch.Tensor, scale: float) -> torch.Tensor:
-        """ScaledSoftmax fwd"""
-        scale_t = torch.tensor([scale])
-
-        softmax_results = tex.scaled_softmax_forward(inputs, scale_t[0])
-        ctx.save_for_backward(softmax_results, scale_t)
-        return softmax_results
-
-    @staticmethod
-    def backward(ctx, output_grads: torch.Tensor) -> Tuple[Union[torch.Tensor, None], ...]:
-        """ScaledSoftmax bwd"""
-        softmax_results, scale_t = ctx.saved_tensors
-
-        input_grads = tex.scaled_softmax_backward(output_grads, softmax_results, scale_t[0])
-        return input_grads, None, None
-
-
 class FusedScaleMaskSoftmax(nn.Module):
     """
     fused operation: scaling + mask + softmax
+
+    Softmax backward produces a separate gradient buffer by default. The unfused
+    attention backend sets ``overwrite_output_grads=True`` to reuse its private gradient
+    in eager training to reduce peak memory. Softmax or dropout module hooks,
+    ``torch.compile``, tensor subclasses, and backward with grad mode enabled retain
+    the functional path without overwriting the incoming gradient.
 
     Arguments:
         mask_func: mask function to be applied.
@@ -168,8 +349,9 @@ class FusedScaleMaskSoftmax(nn.Module):
         mask: torch.Tensor,
         attn_mask_type: str,
         scale: Optional[float] = None,
+        overwrite_output_grads: bool = False,
     ) -> torch.Tensor:
-        """FusedScaleMaskSoftmax fprop"""
+        """Fprop; overwrite_output_grads permits reusing a private gradient during eager backward."""
         # [b, np, sq, sk]
         assert inp.dim() == 4
         self.input_in_fp16 = inp.dtype == torch.float16
@@ -184,7 +366,26 @@ class FusedScaleMaskSoftmax(nn.Module):
         # We do not want to connect this if with previous if,
         # because we want to avoid calling is_kernel_available() in ONNX mode.
         if self.is_kernel_available(mask, *inp.size()):
-            return self.forward_fused_softmax(inp, mask, scale)
+            # Hooks can retain the incoming gradient beyond softmax backward.
+            overwrite_output_grads = (
+                overwrite_output_grads
+                and not torch.compiler.is_compiling()
+                and not any(
+                    (
+                        self._forward_hooks,
+                        self._forward_pre_hooks,
+                        self._backward_hooks,
+                        self._backward_pre_hooks,
+                        nn_module._global_forward_hooks,
+                        nn_module._global_forward_pre_hooks,
+                        nn_module._global_backward_hooks,
+                        nn_module._global_backward_pre_hooks,
+                    )
+                )
+            )
+            return self.forward_fused_softmax(
+                inp, mask, scale, overwrite_output_grads=overwrite_output_grads
+            )
         return self.forward_torch_softmax(inp, mask, scale)
 
     def is_kernel_available(self, mask: torch.Tensor, b: int, np: int, sq: int, sk: int) -> bool:
@@ -223,7 +424,11 @@ class FusedScaleMaskSoftmax(nn.Module):
         return False
 
     def forward_fused_softmax(
-        self, inp: torch.Tensor, mask: torch.Tensor, scale: Optional[float] = None
+        self,
+        inp: torch.Tensor,
+        mask: torch.Tensor,
+        scale: Optional[float] = None,
+        overwrite_output_grads: bool = False,
     ) -> torch.Tensor:
         """
         Fused masked softmax path.
@@ -234,16 +439,18 @@ class FusedScaleMaskSoftmax(nn.Module):
           padding, padding_causal, padding_causal_bottom_right | ScaledMaskedSoftmax
           arbitrary ([1, 1, sq, sk] or [b, 1, sq, sk])         | ScaledMaskedSoftmax
         """
-        scale = 1.0 if scale is None else scale
+        scale = 1.0 if scale is None else float(scale)
 
         # Disable for now until unalignment bug is fixed.
         # if self.attn_mask_type in ["causal", "causal_bottom_right"]:
-        #    return ScaledAlignedCausalMaskedSoftmax.apply(inp, scale)
+        #    return torch.ops.te_softmax.scaled_aligned_causal_masked_softmax_fwd(inp, scale)
 
         # input is 4D tensor (1, 1, sq, sk) or (b, 1, sq, sk)
         if mask is not None and self.attn_mask_type != "no_mask":
-            return ScaledMaskedSoftmax.apply(inp, mask, scale)
-        return ScaledSoftmax.apply(inp, scale)
+            return torch.ops.te_softmax.scaled_masked_softmax_fwd(
+                inp, mask, scale, overwrite_output_grads
+            )
+        return torch.ops.te_softmax.scaled_softmax_fwd(inp, scale, overwrite_output_grads)
 
     def forward_torch_softmax(
         self, inp: torch.Tensor, mask: torch.Tensor, scale: Optional[float] = None

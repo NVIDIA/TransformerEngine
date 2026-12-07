@@ -41,7 +41,28 @@ include_directories(../../transformer_engine)
 include_directories(${CMAKE_SOURCE_DIR})
 
 find_package(CUDAToolkit REQUIRED)
-include(${CMAKE_SOURCE_DIR}/../../3rdparty/cudnn-frontend/cmake/cuDNN.cmake)
+include(${CMAKE_SOURCE_DIR}/../../transformer_engine/common/cmake/cuDNN.cmake)
 
 add_subdirectory(operator)
 add_subdirectory(util)
+
+# libtransformer_engine.so calls into CPython for its CuTeDSL backend, so test executables must
+# link libpython. Check the library's undefined symbols rather than assuming this, since the tests
+# may be built against an installed library that was built without the CuTeDSL backend.
+execute_process(COMMAND ${CMAKE_NM} --dynamic --undefined-only "${TE_LIB}"
+                OUTPUT_VARIABLE TE_LIB_UNDEFINED_SYMBOLS
+                RESULT_VARIABLE TE_LIB_NM_RESULT)
+if(NOT TE_LIB_NM_RESULT EQUAL 0)
+  message(FATAL_ERROR "Failed to list the undefined symbols of ${TE_LIB} with '${CMAKE_NM}'")
+endif()
+if(TE_LIB_UNDEFINED_SYMBOLS MATCHES "[ \t]U _?Py[A-Za-z_]")
+  message(STATUS "${TE_LIB} requires CPython symbols, linking the tests against libpython")
+  # Find the interpreter too so older CMake versions use its version to locate libpython.
+  find_package(Python COMPONENTS Interpreter Development.Embed REQUIRED)
+  foreach(test_target test_operator test_util)
+    target_link_libraries(${test_target} PRIVATE
+                          "-Wl,--no-as-needed"
+                          Python::Python
+                          "-Wl,--as-needed")
+  endforeach()
+endif()

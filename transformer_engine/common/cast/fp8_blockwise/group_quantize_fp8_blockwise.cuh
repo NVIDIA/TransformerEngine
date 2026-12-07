@@ -284,9 +284,12 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 4) group_block_scaled_2d_tma
     CType* __restrict__ scale_inv_t_base, const int64_t* __restrict__ tensor_offsets_ptr,
     const size_t num_tensors, const size_t common_first_dim_blocks, const size_t K,
     const size_t total_row_blocks, const size_t blocks_X, const size_t scale_stride_y,
-    const float epsilon, const float* __restrict__ noop_ptr, float* __restrict__ dbias_workspace) {
-#if __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
-  if (noop_ptr != nullptr && noop_ptr[0] == 1.0f) return;
+    const float epsilon, const bool pow_2_scales, const float* __restrict__ noop_ptr,
+    float* __restrict__ dbias_workspace) {
+#if __CUDA_ARCH__ >= 900
+  // Skipping is only safe without dbias: the grouped_reduce_dbias launch is unconditional, so an
+  // early return would leave it reducing a workspace this kernel never wrote.
+  if (dbias_workspace == nullptr && noop_ptr != nullptr && noop_ptr[0] == 1.0f) return;
 
   const size_t tile_x = blockIdx.x;
   const size_t tile_y_global = blockIdx.y;
@@ -311,9 +314,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 4) group_block_scaled_2d_tma
 
   // Dynamic smem holds the IType input tile (TMA dest, must be 128 B aligned).
   // warp_amaxes and tma_mbar are static smem.
-  extern __shared__ unsigned char smem_raw_2d_tma[];
-  IType(*smem_in)[kTileDim] = reinterpret_cast<IType(*)[kTileDim]>(
-      common::align_smem_ptr_per_TMA_requirements(smem_raw_2d_tma));
+  extern __shared__ char smem_raw_2d_tma[];
+  IType(*smem_in)[kTileDim] =
+      reinterpret_cast<IType(*)[kTileDim]>(align_up(smem_raw_2d_tma, TMA_SHMEM_ALIGNMENT));
 
   __shared__ CType warp_amaxes[kNumWarps];
   __shared__ size_t warp_offset_partials[kNumWarps];
@@ -338,8 +341,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 4) group_block_scaled_2d_tma
         static_cast<uint32_t>(global_col_base), static_cast<uint32_t>(global_row_base), &tma_mbar);
   }
   ptx::mbarrier_wait_parity(&tma_mbar, 0);
-  if (leading_thread) ptx::mbarrier_invalid(&tma_mbar);
+  // Every thread must finish waiting before the leader invalidates the barrier.
   __syncthreads();
+  if (leading_thread) ptx::mbarrier_invalid(&tma_mbar);
 
   // ---- Optional dbias: per-tile column sum of the high-precision input (smem-resident) ----
   if (dbias_workspace != nullptr) {
@@ -378,8 +382,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 4) group_block_scaled_2d_tma
   for (int w = 1; w < kNumWarps; ++w) {
     block_amax = fmaxf(block_amax, warp_amaxes[w]);
   }
-  const CType scale =
-      compute_scale_from_types<IType, OType>(block_amax, epsilon, /*pow_2_scaling=*/false);
+  const CType scale = compute_scale_from_types<IType, OType>(block_amax, epsilon, pow_2_scales);
 
   // The 2D colwise per-expert scale offset requires a CTA-cooperative prefix
   // sum in the VARYING_FIRST_DIM case, so compute it across all threads before
@@ -459,7 +462,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 4) group_block_scaled_2d_tma
       }
     }
   }
-#endif  // __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
+#endif  // __CUDA_ARCH__ >= 900
 }
 
 // ----- 1D block scaling rowwise-only kernel ----------------------------------------------------
@@ -475,8 +478,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
                                     const size_t num_tensors, const size_t common_first_dim_blocks,
                                     const size_t K, const size_t total_row_blocks,
                                     const size_t R_total, const float epsilon,
-                                    const float* __restrict__ noop_ptr) {
-#if __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
+                                    const bool pow_2_scales, const float* __restrict__ noop_ptr) {
+#if __CUDA_ARCH__ >= 900
   if (noop_ptr != nullptr && noop_ptr[0] == 1.0f) return;
 
   const size_t tile_x = blockIdx.x;
@@ -530,8 +533,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     CType amax = compute_row_amax<IType, CType, kVec>(in_vec[it]);
     amax = subwarp_reduce_max_broadcast<kThreadsPerRow>(amax);
 
-    const CType scale =
-        compute_scale_from_types<IType, OType>(amax, epsilon, /*pow_2_scaling=*/false);
+    const CType scale = compute_scale_from_types<IType, OType>(amax, epsilon, pow_2_scales);
     const CType scale_inv = 1.f / scale;
     if (thr_col == 0 && r_global < R_total) {
       // Per-expert layout: (blocks_X, roundup(M_t, 4)). Compute expert base
@@ -556,7 +558,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
       }
     }
   }
-#endif  // __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
+#endif  // __CUDA_ARCH__ >= 900
 }
 
 // ----- 1D block scaling kernel with TMA input ------------------------------------------------
@@ -572,10 +574,12 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
     CType* __restrict__ scale_inv_t_base, const int64_t* __restrict__ tensor_offsets_ptr,
     const size_t num_tensors, const size_t common_first_dim_blocks, const size_t K,
     const size_t total_row_blocks, const size_t blocks_X, const size_t scale_t_stride_aligned_K,
-    const size_t R_total, const float epsilon, const float* __restrict__ noop_ptr,
-    float* __restrict__ dbias_workspace) {
-#if __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
-  if (noop_ptr != nullptr && noop_ptr[0] == 1.0f) return;
+    const size_t R_total, const float epsilon, const bool pow_2_scales,
+    const float* __restrict__ noop_ptr, float* __restrict__ dbias_workspace) {
+#if __CUDA_ARCH__ >= 900
+  // Skipping is only safe without dbias: the grouped_reduce_dbias launch is unconditional, so an
+  // early return would leave it reducing a workspace this kernel never wrote.
+  if (dbias_workspace == nullptr && noop_ptr != nullptr && noop_ptr[0] == 1.0f) return;
 
   const size_t tile_x = blockIdx.x;
   const size_t tile_y_global = blockIdx.y;
@@ -600,8 +604,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
 
   // Dynamic smem: IType[kTileDim][kTileDim], 128 B aligned for TMA. Static smem
   // (smem_T when CW, tma_mbar) lives outside the dynamic region.
-  extern __shared__ unsigned char smem_raw_1d_tma[];
-  unsigned char* smem_base = common::align_smem_ptr_per_TMA_requirements(smem_raw_1d_tma);
+  extern __shared__ char smem_raw_1d_tma[];
+  char* smem_base = align_up(smem_raw_1d_tma, TMA_SHMEM_ALIGNMENT);
   IType(*smem)[kTileDim] = reinterpret_cast<IType(*)[kTileDim]>(smem_base);
 
   __shared__ uint64_t tma_mbar;
@@ -625,8 +629,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
         static_cast<uint32_t>(global_col_base), static_cast<uint32_t>(global_row_base), &tma_mbar);
   }
   ptx::mbarrier_wait_parity(&tma_mbar, 0);
-  if (leading_thread) ptx::mbarrier_invalid(&tma_mbar);
+  // Every thread must finish waiting before the leader invalidates the barrier.
   __syncthreads();
+  if (leading_thread) ptx::mbarrier_invalid(&tma_mbar);
 
   // ---- Optional dbias: per-tile column sum of the high-precision input (smem-resident) ----
   if (dbias_workspace != nullptr) {
@@ -656,8 +661,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
       CType amax = compute_row_amax<IType, CType, kVec>(in_vec);
       amax = subwarp_reduce_max_broadcast<kThreadsPerRowRW>(amax);
 
-      const CType scale =
-          compute_scale_from_types<IType, OType>(amax, epsilon, /*pow_2_scaling=*/false);
+      const CType scale = compute_scale_from_types<IType, OType>(amax, epsilon, pow_2_scales);
       const CType scale_inv = 1.f / scale;
 
       const size_t r_global = global_row_base + row_local;
@@ -733,8 +737,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
       }
       amax = subwarp_reduce_max_broadcast<kThreadsPerColCW>(amax);
 
-      const CType scale =
-          compute_scale_from_types<IType, OType>(amax, epsilon, /*pow_2_scaling=*/false);
+      const CType scale = compute_scale_from_types<IType, OType>(amax, epsilon, pow_2_scales);
       const CType scale_inv = 1.f / scale;
 
       const size_t c_global = global_col_base + col_local;
@@ -758,7 +761,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock) group_block_scaled_1d_tma_ke
     drain_smem_t_to_gmem<false, OType, kSMemTRowStride>(
         smem_T, output_t_base, global_col_base, global_row_base, tensor_row_base, tensor_M, K, tid);
   }
-#endif  // __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
+#endif  // __CUDA_ARCH__ >= 900
 }
 
 // ----- Host-side dispatchers --------------------------------------------------------------------
@@ -814,13 +817,16 @@ inline GroupedBlockwiseLaunchInfo prepare_grouped_blockwise_launch(const Grouped
 // reports the [total_row_blocks, K] fp32 shape and returns without launching.
 inline void group_quantize_blockwise_2d(const GroupedTensor* input, GroupedTensor* output,
                                         const Tensor* noop, const float epsilon,
-                                        cudaStream_t stream, GroupedTensor* dbias = nullptr,
+                                        const bool pow_2_scales, cudaStream_t stream,
+                                        GroupedTensor* dbias = nullptr,
                                         Tensor* workspace = nullptr) {
   const int sm = transformer_engine::cuda::sm_arch();
-  NVTE_CHECK(sm >= 90 && sm < 100,
-             "Grouped FP8 block-scaling quantize is only supported on Hopper (SM90-SM99); "
-             "use MXFP8 on Blackwell (SM100) or newer. Got SM",
-             sm, ".");
+  NVTE_CHECK(sm >= 90, "Grouped FP8 block-scaling quantize requires SM90 or newer. Got SM", sm,
+             ".");
+  if (sm >= 100) {
+    NVTE_CHECK(pow_2_scales, "On Blackwell and newer, the FP8 block scaling recipe is emulated ",
+               "with MXFP8, which requires using power of two scaling factors.");
+  }
   const bool use_rowwise = output->has_data();
   const bool use_colwise = output->has_columnwise_data();
   NVTE_CHECK(use_rowwise || use_colwise,
@@ -883,7 +889,7 @@ inline void group_quantize_blockwise_2d(const GroupedTensor* input, GroupedTenso
                                      : nullptr,
                             info.tensor_offsets_d, info.num_tensors, info.common_first_dim_blocks,
                             info.K, info.total_row_blocks, info.blocks_X, scale_stride_y, epsilon,
-                            noop_ptr, dbias_workspace);
+                            pow_2_scales, noop_ptr, dbias_workspace);
                         if (dbias_workspace != nullptr) {
                           const ShapeRepresentation shape_rep =
                               info.same_both_dims ? ShapeRepresentation::SAME_BOTH_DIMS
@@ -907,13 +913,16 @@ inline void group_quantize_blockwise_2d(const GroupedTensor* input, GroupedTenso
 // per-tile column partial can be computed.
 inline void group_quantize_blockwise_1d(const GroupedTensor* input, GroupedTensor* output,
                                         const Tensor* noop, const float epsilon,
-                                        cudaStream_t stream, GroupedTensor* dbias = nullptr,
+                                        const bool pow_2_scales, cudaStream_t stream,
+                                        GroupedTensor* dbias = nullptr,
                                         Tensor* workspace = nullptr) {
   const int sm = transformer_engine::cuda::sm_arch();
-  NVTE_CHECK(sm >= 90 && sm < 100,
-             "Grouped FP8 block-scaling quantize is only supported on Hopper (SM90-SM99); "
-             "use MXFP8 on Blackwell (SM100) or newer. Got SM",
-             sm, ".");
+  NVTE_CHECK(sm >= 90, "Grouped FP8 block-scaling quantize requires SM90 or newer. Got SM", sm,
+             ".");
+  if (sm >= 100) {
+    NVTE_CHECK(pow_2_scales, "On Blackwell and newer, the FP8 block scaling recipe is emulated ",
+               "with MXFP8, which requires using power of two scaling factors.");
+  }
   const bool use_rowwise = output->has_data();
   const bool use_colwise = output->has_columnwise_data();
   NVTE_CHECK(use_rowwise || use_colwise,
@@ -967,7 +976,7 @@ inline void group_quantize_blockwise_1d(const GroupedTensor* input, GroupedTenso
                                   reinterpret_cast<CType*>(output->scale_inv.dptr),
                                   info.tensor_offsets_d, info.num_tensors,
                                   info.common_first_dim_blocks, info.K, info.total_row_blocks,
-                                  info.R_total, epsilon, noop_ptr);
+                                  info.R_total, epsilon, pow_2_scales, noop_ptr);
                         }
                       } else if constexpr (kRowwise || kColwise) {
                         // CW-only, BOTH, or RW-only WITH dbias: smem-cached TMA kernel.
@@ -998,7 +1007,7 @@ inline void group_quantize_blockwise_1d(const GroupedTensor* input, GroupedTenso
                                      : nullptr,
                             info.tensor_offsets_d, info.num_tensors, info.common_first_dim_blocks,
                             info.K, info.total_row_blocks, info.blocks_X, scale_t_stride_aligned_K,
-                            info.R_total, epsilon, noop_ptr, dbias_workspace);
+                            info.R_total, epsilon, pow_2_scales, noop_ptr, dbias_workspace);
                         if (dbias_workspace != nullptr) {
                           const ShapeRepresentation shape_rep =
                               info.same_both_dims ? ShapeRepresentation::SAME_BOTH_DIMS

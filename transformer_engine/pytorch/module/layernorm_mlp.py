@@ -5,10 +5,9 @@
 """LayerNormMLP API"""
 import os
 import warnings
+from dataclasses import dataclass, replace as dataclass_replace
 import weakref
-from typing import Callable, Optional, Tuple, Union, List
-from functools import reduce
-from operator import mul as multiply_op
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Union, List
 
 import torch
 from torch.nn.parameter import Parameter
@@ -17,11 +16,14 @@ from torch.nn import init
 import transformer_engine_torch as tex
 
 from transformer_engine.common.recipe import Recipe
-from transformer_engine.pytorch.torch_version import torch_version
 from transformer_engine.pytorch.tensor.utils import clear_columnwise_cache, is_custom
+from transformer_engine.pytorch.device import te_device_type
 from .base import (
+    dequantize_unusable_grad_output,
     fill_userbuffers_buffer_for_all_gather,
+    get_cublasmp_all_gather_output,
     _ub_communicators,
+    check_ub_name_initialized,
     get_ub,
     get_ub_is_fp8,
     is_ub_initialized,
@@ -36,7 +38,6 @@ from ..quantization import FP8GlobalStateManager, QuantizerRole
 from ..jit import (
     bias_gelu_fused,
     bgrad_dgelu_fused,
-    set_jit_fusion_options,
     warmup_jit_bias_gelu_all_dtypes,
 )
 from ..utils import (
@@ -44,11 +45,12 @@ from ..utils import (
     get_default_init_method,
     init_method_constant,
     cast_if_needed,
-    assert_dim_for_fp8_exec,
+    check_gemm_dims,
     clear_tensor_data,
-    requires_grad,
     needs_quantized_gemm,
     get_nvtx_range_context,
+    warn_compile_eager_fallback,
+    warn_if_compile_disabled,
 )
 from ..distributed import (
     set_tensor_model_parallel_attributes,
@@ -58,7 +60,6 @@ from ..distributed import (
     reduce_scatter_along_first_dim,
     gather_along_first_dim,
     use_reentrant_activation_recompute,
-    in_fp8_activation_recompute_phase,
     _fsdp_scatter_tensors,
     _get_cuda_rng_state,
     _set_cuda_rng_state,
@@ -66,15 +67,22 @@ from ..distributed import (
 from ..constants import FP8BwdTensorIdx, FP8FwdTensorIdx, dist_group_type
 from ..jit import no_torch_dynamo
 from ..graph import is_graph_capturing
-from ..tensor.float8_tensor import (
-    Float8CurrentScalingQuantizer,
-    Float8Quantizer,
-    Float8Tensor,
-)
+from ..tensor.float8_tensor import Float8Tensor
 from ..tensor.mxfp8_tensor import MXFP8Quantizer
 from ..tensor.nvfp4_tensor import NVFP4Quantizer
 from ..tensor.float8_blockwise_tensor import Float8BlockQuantizer
-from ._common import apply_normalization, set_quantizer_amax_reduction_group, WeightGradStore
+from ..tensor.hybrid_tensor import HybridQuantizer
+from ..tensor.identity_tensor import IdentityQuantizer
+from ._common import (
+    compile_unsupported_quantizer_reason,
+    sum_bias_grad,
+    apply_normalization,
+    check_fp8_reduce_and_update,
+    fake_quantized_weight,
+    set_quantizer_amax_reduction_group,
+    set_quantizer_usage_for_wgrad_all_gather,
+    WeightGradStore,
+)
 from ..cpu_offload import (
     is_cpu_offload_enabled,
     start_offload,
@@ -82,10 +90,17 @@ from ..cpu_offload import (
     mark_activation_offload,
 )
 from ..quantized_tensor import (
+    QuantizedTensor,
     QuantizedTensorStorage,
     Quantizer,
     prepare_for_saving,
     restore_from_func_ctx,
+)
+from ..dynamo.fake import fake_activation, fake_norm
+from ..dynamo import (
+    TensorSpec,
+    TensorOrQuantized,
+    register_custom_op_with_autograd,
 )
 from ..cpp_extensions import (
     general_gemm,
@@ -96,76 +111,2345 @@ from ...debug.pytorch.debug_state import TEDebugState
 __all__ = ["LayerNormMLP"]
 
 
-def _get_act_func_supported_list(recipe: Optional[Recipe] = None):
+_ACT_FUNCS = {
+    "gelu": (tex.gelu, tex.dgelu, tex.dbias_dgelu),
+    "geglu": (tex.geglu, tex.dgeglu, None),
+    "glu": (tex.glu, tex.dglu, None),
+    "qgelu": (tex.qgelu, tex.dqgelu, tex.dbias_dqgelu),
+    "qgeglu": (tex.qgeglu, tex.dqgeglu, None),
+    "relu": (tex.relu, tex.drelu, tex.dbias_drelu),
+    "reglu": (tex.reglu, tex.dreglu, None),
+    "srelu": (tex.srelu, tex.dsrelu, tex.dbias_dsrelu),
+    "sreglu": (tex.sreglu, tex.dsreglu, None),
+    "silu": (tex.silu, tex.dsilu, tex.dbias_dsilu),
+    "swiglu": (tex.swiglu, tex.dswiglu, None),
+    "clamped_swiglu": (tex.clamped_swiglu, tex.clamped_dswiglu, None),
+}
+
+
+def _recipe_supports_dbias_dact_fusion(recipe: Optional[Recipe]) -> bool:
     if recipe is None:
-        # bf16 (recipe is None):
-        return {
-            "gelu": (tex.gelu, tex.dgelu, None),
-            "geglu": (tex.geglu, tex.dgeglu, None),
-            "glu": (tex.glu, tex.dglu, None),
-            "qgelu": (tex.qgelu, tex.dqgelu, None),
-            "qgeglu": (tex.qgeglu, tex.dqgeglu, None),
-            "relu": (tex.relu, tex.drelu, None),
-            "reglu": (tex.reglu, tex.dreglu, None),
-            "srelu": (tex.srelu, tex.dsrelu, None),
-            "sreglu": (tex.sreglu, tex.dsreglu, None),
-            "silu": (tex.silu, tex.dsilu, None),
-            "swiglu": (tex.swiglu, tex.dswiglu, None),
-            "clamped_swiglu": (tex.clamped_swiglu, tex.clamped_dswiglu, None),
-        }
+        return False
     if recipe.delayed() or recipe.mxfp8():
-        # Delayed scaling, fusion supported list: [tex.dbias_dgelu, tex.dbias_drelu, tex.dbias_dqgelu, tex.dbias_dsrelu]
-        # MXFP8: [tex.dbias_dgelu, tex.dbias_drelu, tex.dbias_dqgelu, tex.dbias_dsrelu]
-        return {
-            "gelu": (tex.gelu, tex.dgelu, tex.dbias_dgelu),
-            "geglu": (tex.geglu, tex.dgeglu, None),
-            "glu": (tex.glu, tex.dglu, None),
-            "qgelu": (tex.qgelu, tex.dqgelu, tex.dbias_dqgelu),
-            "qgeglu": (tex.qgeglu, tex.dqgeglu, None),
-            "relu": (tex.relu, tex.drelu, tex.dbias_drelu),
-            "reglu": (tex.reglu, tex.dreglu, None),
-            "srelu": (tex.srelu, tex.dsrelu, tex.dbias_dsrelu),
-            "sreglu": (tex.sreglu, tex.dsreglu, None),
-            "silu": (tex.silu, tex.dsilu, tex.dbias_dsilu),
-            "swiglu": (tex.swiglu, tex.dswiglu, None),
-            "clamped_swiglu": (tex.clamped_swiglu, tex.clamped_dswiglu, None),
-        }
-    # no activation fusion written yet
-    # Per-tensor current scaling or fp8 blockwise scaling or custom quantization: []
-    # TODO(ksivaman): Fuse nvfp4 act once kernel is available.
+        return True
     if (
         recipe.float8_current_scaling()
         or recipe.float8_block_scaling()
         or recipe.nvfp4()
         or recipe.custom()
     ):
-        return {
-            "gelu": (tex.gelu, tex.dgelu, None),
-            "geglu": (tex.geglu, tex.dgeglu, None),
-            "glu": (tex.glu, tex.dglu, None),
-            "qgelu": (tex.qgelu, tex.dqgelu, None),
-            "qgeglu": (tex.qgeglu, tex.dqgeglu, None),
-            "relu": (tex.relu, tex.drelu, None),
-            "reglu": (tex.reglu, tex.dreglu, None),
-            "srelu": (tex.srelu, tex.dsrelu, None),
-            "sreglu": (tex.sreglu, tex.dsreglu, None),
-            "silu": (tex.silu, tex.dsilu, None),
-            "swiglu": (tex.swiglu, tex.dswiglu, None),
-            "clamped_swiglu": (tex.clamped_swiglu, tex.clamped_dswiglu, None),
-        }
+        return False
     raise NotImplementedError(f"Unhandled recipe type {recipe}")
 
 
-def _act_func(activation: str, recipe: Optional[Recipe] = None):
-    # based on each quantization mode, we have different kernel fusion supported:
-    # bf16 (recipe is None): [tex.dbias_dgelu, tex.dbias_drelu, tex.dbias_dqgelu, tex.dbias_dsrelu]
-    # Delayed scaling, fusion supported list: [tex.dbias_dgelu, tex.dbias_drelu, tex.dbias_dqgelu, tex.dbias_dsrelu]
-    # MXFP8: [tex.dbias_dgelu, tex.dbias_drelu, tex.dbias_dqgelu, tex.dbias_dsrelu]
-    # Per-tensor current scaling or fp8 blockwise scaling: []
-    funcs = _get_act_func_supported_list(recipe)
-    if activation not in funcs:
+def _act_func(activation: str):
+    if activation not in _ACT_FUNCS:
         raise NotImplementedError("Activation type " + activation + " is not supported!")
-    return funcs[activation]
+    return _ACT_FUNCS[activation]
+
+
+# Activations whose output halves the last dim (gated linear units).
+_GATED_ACTIVATIONS = frozenset(
+    {"geglu", "glu", "qgeglu", "reglu", "sreglu", "swiglu", "clamped_swiglu"}
+)
+
+
+@dataclass(slots=True)
+class LayerNormMLPFwdArgs:
+    """Single-argument bag for the forward path of :class:`_LayerNormMLP`."""
+
+    # --- Differentiable tensors (also passed positionally to autograd) ---
+    inp: torch.Tensor
+    ln_weight: torch.Tensor
+    ln_bias: Optional[torch.Tensor]
+    fc1_weight: TensorOrQuantized
+    fc1_bias: Optional[torch.Tensor]
+    fc2_weight: TensorOrQuantized
+    fc2_bias: Optional[torch.Tensor]
+
+    # --- Non-differentiable cached tensors ---
+    fc1_weight_workspace: Optional[TensorOrQuantized]
+    fc2_weight_workspace: Optional[TensorOrQuantized]
+
+    # --- requires_grad flags (cached so backward does not re-query) ---
+    input_requires_grad: bool
+    ln_weight_requires_grad: bool
+    ln_bias_requires_grad: bool
+    fc1_weight_requires_grad: bool
+    fc1_bias_requires_grad: bool
+    fc2_weight_requires_grad: bool
+    fc2_bias_requires_grad: bool
+
+    # --- Quantizers ---
+    fc1_input_quantizer: Optional[Quantizer]
+    fc1_weight_quantizer: Optional[Quantizer]
+    fc1_output_quantizer: Optional[Quantizer]
+    fc1_grad_input_quantizer: Optional[Quantizer]
+    fc1_grad_weight_quantizer: Optional[Quantizer]
+    fc1_grad_output_quantizer: Optional[Quantizer]
+    fc2_input_quantizer: Optional[Quantizer]
+    fc2_weight_quantizer: Optional[Quantizer]
+    fc2_output_quantizer: Optional[Quantizer]
+    fc2_grad_input_quantizer: Optional[Quantizer]
+    fc2_grad_weight_quantizer: Optional[Quantizer]
+    fc2_grad_output_quantizer: Optional[Quantizer]
+
+    # --- Normalization ---
+    eps: float
+    normalization: str
+    zero_centered_gamma: bool
+    fwd_ln_sm_margin: int
+    bwd_ln_sm_margin: int
+    return_layernorm_output: bool
+    return_layernorm_output_gathered: bool
+
+    # --- Activation ---
+    activation: str
+    activation_params: Optional[Dict[str, Any]]
+    bias_gelu_fusion: bool
+    gemm_gelu_fusion: bool
+
+    # --- Numerical / dtype config ---
+    activation_dtype: torch.dtype
+    fp8: bool
+    fp8_calibration: bool
+    backward_override: Optional[str]
+    fprop_use_split_accumulator: bool
+    dgrad_use_split_accumulator: bool
+    wgrad_use_split_accumulator: bool
+    # The recipe itself can't cross the op boundary.
+    recipe_float8_block_scaling: bool
+    recipe_custom: bool
+    recipe_dbias_dact_fusion: bool
+    debug: bool
+
+    # --- Weight-workspace caching ---
+    is_first_microbatch: Optional[bool]
+    cache_weight: bool
+    skip_fp8_weight_update: Optional[torch.Tensor]
+
+    # --- Tensor / sequence parallelism ---
+    set_parallel_mode: bool
+    tp_group: Optional[dist_group_type]
+    tp_size: int
+    tensor_parallel: bool
+    sequence_parallel: bool
+    symmetric_ar_type: Optional[str]
+
+    # --- Userbuffers (comm + GEMM overlap) ---
+    ub_overlap_ag: bool
+    ub_overlap_rs: bool
+    ub_overlap_rs_dgrad: bool
+    ub_bulk_dgrad: bool
+    ub_bulk_wgrad: bool
+
+    # --- FSDP ---
+    fsdp_group: Optional[Any]
+    is_fsdp2: bool
+
+    # --- Weight-grad scheduling ---
+    fuse_wgrad_accumulation: bool
+    wgrad_store: Optional[Any]
+
+    # --- Activation checkpointing (recompute in backward) ---
+    checkpoint: bool
+    fp8_meta: Optional[Any]
+    recompute_for_bwd: bool
+
+    # --- Misc ---
+    cpu_offloading: bool
+    is_grad_enabled: bool
+
+    def any_requires_grad(self) -> bool:
+        """Whether any differentiable input requires a gradient."""
+        return any(
+            (
+                self.input_requires_grad,
+                self.ln_weight_requires_grad,
+                self.ln_bias_requires_grad,
+                self.fc1_weight_requires_grad,
+                self.fc1_bias_requires_grad,
+                self.fc2_weight_requires_grad,
+                self.fc2_bias_requires_grad,
+            )
+        )
+
+
+@dataclass(slots=True)
+class LayerNormMLPBwdArgs:
+    """Single-argument bag for the backward path of :class:`_LayerNormMLP`."""
+
+    # --- Incoming gradients (populated at backward entry) ---
+    grad_output: Optional[torch.Tensor] = None
+    grad_ln_out: Optional[torch.Tensor] = None
+
+    # --- Saved / restored tensors (populated at backward entry) ---
+    inputmat: Optional[torch.Tensor] = None
+    ln_weight: Optional[torch.Tensor] = None
+    ln_out: Optional[TensorOrQuantized] = None
+    fc1_weight_fp8: Optional[TensorOrQuantized] = None
+    fc1_weight: Optional[TensorOrQuantized] = None
+    fc1_bias: Optional[torch.Tensor] = None
+    fc1_out: Optional[TensorOrQuantized] = None
+    fc1_out_without_bias: Optional[torch.Tensor] = None
+    act_out: Optional[TensorOrQuantized] = None
+    fc2_weight_fp8: Optional[TensorOrQuantized] = None
+    fc2_weight: Optional[TensorOrQuantized] = None
+    fc2_bias: Optional[torch.Tensor] = None
+    mu: Optional[torch.Tensor] = None
+    rsigma: Optional[torch.Tensor] = None
+
+    # --- Activation checkpointing (forward inputs saved, recomputed in backward) ---
+    checkpoint: bool = False
+    checkpoint_fwd_args: Optional[Any] = None
+    autocast_state: Optional[Any] = None
+    cpu_rng_state: Optional[Any] = None
+    cuda_rng_state: Optional[Any] = None
+
+    # --- Quantizers ---
+    fc1_input_quantizer: Optional[Quantizer] = None
+    fc1_weight_quantizer: Optional[Quantizer] = None
+    fc1_grad_input_quantizer: Optional[Quantizer] = None
+    fc1_grad_weight_quantizer: Optional[Quantizer] = None
+    fc1_grad_output_quantizer: Optional[Quantizer] = None
+    fc2_input_quantizer: Optional[Quantizer] = None
+    fc2_weight_quantizer: Optional[Quantizer] = None
+    fc2_grad_input_quantizer: Optional[Quantizer] = None
+    fc2_grad_weight_quantizer: Optional[Quantizer] = None
+    fc2_grad_output_quantizer: Optional[Quantizer] = None
+
+    # --- Differentiability summary ---
+    use_bias: bool = False
+    requires_dgrad: bool = False
+    fc1_weight_requires_grad: bool = False
+    fc1_bias_requires_grad: bool = False
+    fc2_weight_requires_grad: bool = False
+
+    # --- Normalization ---
+    normalization: str = "LayerNorm"
+    zero_centered_gamma: bool = False
+    bwd_ln_sm_margin: int = 0
+    return_layernorm_output: bool = False
+    return_layernorm_output_gathered: bool = False
+
+    # --- Activation ---
+    activation: str = "gelu"
+    activation_params: Optional[Dict[str, Any]] = None
+    bias_gelu_fusion: bool = False
+
+    # --- Numerical / dtype config ---
+    activation_dtype: Optional[torch.dtype] = None
+    fp8: bool = False
+    recipe_float8_block_scaling: bool = False
+    recipe_custom: bool = False
+    recipe_dbias_dact_fusion: bool = False
+    dgrad_use_split_accumulator: bool = _2X_ACC_DGRAD
+    wgrad_use_split_accumulator: bool = _2X_ACC_WGRAD
+    backward_override: Optional[str] = None
+    debug: bool = False
+
+    # --- Tensor / sequence parallelism ---
+    set_parallel_mode: bool = False
+    tp_group: Optional[dist_group_type] = None
+    tp_size: int = 1
+    tensor_parallel: bool = False
+    sequence_parallel: bool = False
+
+    # --- Userbuffers (comm + GEMM overlap) ---
+    ub_overlap_ag: bool = False
+    ub_overlap_rs_dgrad: bool = False
+    ub_bulk_dgrad: bool = False
+    ub_bulk_wgrad: bool = False
+
+    # --- FSDP ---
+    fsdp_group: Optional[Any] = None
+    fsdp_shapes: Any = None
+    is_fsdp2: bool = False
+
+    # --- Weight-grad scheduling / accumulation ---
+    is_first_microbatch: Optional[bool] = None
+    fuse_wgrad_accumulation: bool = False
+    wgrad_store: Optional[Any] = None
+    fc1_weight_ref: Optional[Any] = None
+    fc2_weight_ref: Optional[Any] = None
+    fc1_weight_overwrites_main_grad: bool = False
+    fc2_weight_overwrites_main_grad: bool = False
+    fc1_main_grad_func: Optional[Callable[[], torch.Tensor]] = None
+    fc2_main_grad_func: Optional[Callable[[], torch.Tensor]] = None
+
+    # --- FP8 reduce-and-update bookkeeping ---
+    reduce_and_update_bwd_fp8_tensors: bool = False
+
+    # --- Misc ---
+    cpu_offloading: bool = False
+
+    # --- Per-backward scratch state (populated inside the backward impl) ---
+    ub_obj_gradout: Optional[Any] = None
+
+    def setup_grad_outputs(self, grads: Sequence[Any]) -> None:
+        """Unpack gradients in forward-output order, ignoring weight workspaces."""
+        self.grad_output, self.grad_ln_out, _, _ = grads
+
+    def setup_saved_tensors(self, ctx: torch.autograd.function.FunctionCtx) -> None:
+        """Pull saved tensors from ``ctx`` into the fields backward consumes."""
+        self.set_saved_tensors(restore_from_func_ctx(ctx))
+
+    def set_saved_tensors(self, tensors: Sequence[Any]) -> None:
+        """Bind the (restored or recomputed) saved tensors to their fields."""
+        (
+            self.inputmat,
+            self.ln_weight,
+            self.ln_out,
+            self.fc1_weight_fp8,
+            self.fc1_weight,
+            self.fc1_bias,
+            self.fc1_out,
+            self.fc1_out_without_bias,
+            self.act_out,
+            self.fc2_weight_fp8,
+            self.fc2_weight,
+            self.fc2_bias,
+            self.mu,
+            self.rsigma,
+        ) = tensors
+
+
+_CHECKPOINT_SAVED_ALIASES = (
+    "inp",
+    "ln_weight",
+    "ln_bias",
+    "fc1_weight",
+    "fc1_bias",
+    "fc2_weight",
+    "fc2_bias",
+)
+
+
+def _layernorm_mlp_forward_impl(
+    args: LayerNormMLPFwdArgs,
+) -> Tuple[
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[Tuple],
+    Optional[Dict],
+]:
+    """Forward implementation for the layernorm-MLP layer.
+
+    Returns ``(fc2_out, ln_out_return, new_fc1_weight_workspace,
+    new_fc2_weight_workspace, tensors_to_save_from_forward, ctx_attrs)``. The
+    new workspaces are the freshly produced FP8 weight workspaces (returned so
+    the caller can refresh its cache). The last two are ``None`` when
+    gradients are disabled.
+
+    With ``args.checkpoint`` the forward saves only its inputs and the
+    backward recomputes the activations by calling this again with
+    ``args.recompute_for_bwd``; that call returns ``None`` user outputs and
+    the recomputed saved tensors.
+    """
+    inp = args.inp
+    ln_weight = args.ln_weight
+    ln_bias = args.ln_bias
+    fc1_weight = args.fc1_weight
+    fc1_bias = args.fc1_bias
+    fc2_weight = args.fc2_weight
+    fc2_bias = args.fc2_bias
+    fc1_input_quantizer = args.fc1_input_quantizer
+    fc1_weight_quantizer = args.fc1_weight_quantizer
+    fc1_output_quantizer = args.fc1_output_quantizer
+    fc2_input_quantizer = args.fc2_input_quantizer
+    fc2_weight_quantizer = args.fc2_weight_quantizer
+    fc2_output_quantizer = args.fc2_output_quantizer
+    is_first_microbatch = args.is_first_microbatch
+    fp8 = args.fp8
+    fp8_calibration = args.fp8_calibration
+    debug = args.debug
+    cpu_offloading = args.cpu_offloading
+    tp_group = args.tp_group
+    sequence_parallel = args.sequence_parallel
+    tensor_parallel = args.tensor_parallel
+    set_parallel_mode = args.set_parallel_mode
+    activation_dtype = args.activation_dtype
+    is_grad_enabled = args.is_grad_enabled
+    return_layernorm_output = args.return_layernorm_output
+    return_layernorm_output_gathered = args.return_layernorm_output_gathered
+    activation = args.activation
+    bias_gelu_fusion = args.bias_gelu_fusion
+    gemm_gelu_fusion = args.gemm_gelu_fusion
+    ub_overlap_ag = args.ub_overlap_ag
+    ub_overlap_rs = args.ub_overlap_rs
+    fsdp_group = args.fsdp_group
+    is_fsdp2 = args.is_fsdp2
+    checkpoint = args.checkpoint
+    recompute_for_bwd = args.recompute_for_bwd
+    fc1_weight_requires_grad = args.fc1_weight_requires_grad
+    fc2_weight_requires_grad = args.fc2_weight_requires_grad
+
+    assert args.backward_override is None, (
+        "NVTE_BACKWARD_OVERRIDE=high_precision/dequantized is not implemented in LayerNormMLP."
+        " Replace LayerNormMLP with LayerNormLinear + Linear to enable"
+        " high_precision/dequantized backward."
+    )
+
+    ctx_attrs = None
+    # if grad is enabled and this is not the bwd stage, we must save this so bwd knows which path to take
+    if is_grad_enabled and not recompute_for_bwd:
+        ctx_attrs = {"checkpoint": checkpoint}
+        if checkpoint:
+            # save the state of autocast and quantizers for recomputation
+            ctx_attrs["autocast_state"] = FP8GlobalStateManager.get_autocast_state()
+            if (
+                fp8
+                and FP8GlobalStateManager.get_fp8_recipe().__class__.__name__ == "DelayedScaling"
+            ):  # only applicable for delayed scaling
+                FP8GlobalStateManager.copy_forward_fp8_meta_tensors_for_recompute(
+                    args.fp8_meta
+                )  # to restore quantizers during recomputation
+            # save the rng states
+            ctx_attrs["cpu_rng_state"] = torch.get_rng_state()
+            ctx_attrs["cuda_rng_state"] = _get_cuda_rng_state()
+
+    # whether to save activations regularly, or save inputs for recomputation in bwd
+    save_for_checkpoint = checkpoint and is_grad_enabled and not recompute_for_bwd
+
+    # whether we are in the forward stage, or recomputing in the bwd stage (false if not checkpointing)
+    is_recomputation = checkpoint and is_grad_enabled and recompute_for_bwd
+
+    tensors_to_save_from_forward = None
+    # save the initial state for recomputation by bwd
+    if save_for_checkpoint:
+        tensors_to_save_from_forward = (None,) * len(_CHECKPOINT_SAVED_ALIASES)
+        ctx_attrs["saved_tensor_aliases"] = _CHECKPOINT_SAVED_ALIASES
+
+    # Make sure input dimensions are compatible
+    in_features, inp_shape = ln_weight.numel(), inp.shape
+    assert inp_shape[-1] == in_features, "GEMM not possible"
+    inputmat = inp
+
+    activation_func = _act_func(activation)[0]
+
+    # Cast for native AMP
+    inputmat = cast_if_needed(inputmat, activation_dtype)
+    ln_weight_cast = cast_if_needed(ln_weight, activation_dtype)
+    if ln_bias is not None:
+        ln_bias = cast_if_needed(ln_bias, activation_dtype)
+    if cpu_offloading:
+        start_offload(inputmat)
+
+    tp_world_size = get_distributed_world_size(tp_group)
+
+    # bwd needs fc1 input when grad is enabled, fc1 needs grad, and either
+    # 1) no checkpointing
+    # or 2) doing the recomputation with checkpointing
+    backwards_needs_fc1_input = fc1_weight_requires_grad and (
+        (is_grad_enabled and not checkpoint) or is_recomputation
+    )
+
+    device = inp.device
+
+    # Configure Userbuffers communication (comm+GEMM overlap)
+    ub_overlap_ag = ub_overlap_ag and is_grad_enabled and not return_layernorm_output_gathered
+    ub_overlap_rs = ub_overlap_rs and is_grad_enabled
+
+    # Choose whether to use GEMM kernel with split accumulator
+    use_split_accumulator = args.fprop_use_split_accumulator
+
+    # Configure quantizer for norm output
+    if fp8:
+        if fc1_input_quantizer is None:
+            raise ValueError("Missing quantizer for FC1 input tensor")
+        fc1_input_quantizer.set_usage(rowwise=True, columnwise=backwards_needs_fc1_input)
+        if sequence_parallel and fc1_input_quantizer.supports_only_rowwise_all_gather():
+            # All-gather is not supported with FP8 column-wise data
+            fc1_input_quantizer.set_usage(columnwise=False)
+        # Amax reduction group for the FC1 input quantizer (column-parallel sequence parallel)
+        set_quantizer_amax_reduction_group(
+            fc1_input_quantizer,
+            tp_group if (sequence_parallel and set_parallel_mode) else None,
+        )
+
+    # for fp8 DelayedScaling: layernorm output = FP8
+    #                   only output of the linear is returned
+    # for return_layernorm_output: layernorm output = High precision, then cast to FP8
+    #                              high precision layernorm output and output of the linear are returned
+    # for debug: : layernorm output = High precision to enable processing of this norm
+
+    custom = is_custom(fc1_input_quantizer)
+    hybrid = isinstance(fc1_input_quantizer, HybridQuantizer)
+    identity = isinstance(fc1_input_quantizer, IdentityQuantizer)
+    with_quantized_norm = (
+        fp8
+        and not debug
+        and not return_layernorm_output
+        and not return_layernorm_output_gathered
+        and not custom
+        and not hybrid
+        and not identity
+    )
+
+    # Apply normalization
+    ln_out, mu, rsigma = apply_normalization(
+        inputmat,
+        None,  # ln_out
+        ln_weight_cast,
+        ln_bias,
+        args.eps,
+        fc1_input_quantizer if with_quantized_norm else None,
+        inputmat.dtype,
+        args.normalization,
+        args.fwd_ln_sm_margin,
+        args.zero_centered_gamma,
+    )
+    ln_out_return = None
+
+    # do not return layernorm output unless 1) no checkpointing or 2) checkpointing but not recomputing
+    if (return_layernorm_output or return_layernorm_output_gathered) and not is_recomputation:
+        ln_out_return = ln_out
+
+    # Prepare GEMM input
+    # Note: Cast to expected dtype and perform tensor-parallel communication
+    ln_out_total = None
+    ub_obj_lnout = None
+    if sequence_parallel:
+
+        # do not return ln output if checkpointing and in recomputation, not necessary
+        if return_layernorm_output_gathered and not is_recomputation:
+            # Perform all-gather in high precision if gathered
+            # norm output will be returned
+            ln_out_total, _ = gather_along_first_dim(ln_out, tp_group)
+            ln_out_return = ln_out_total
+            if fp8 or debug:
+                ln_out = fc1_input_quantizer(ln_out)
+                fc1_input_quantizer.set_usage(rowwise=True, columnwise=False)
+                ln_out_total = fc1_input_quantizer(ln_out_total)
+        else:
+            quantizer = None
+            if fp8 or debug:
+                quantizer = fc1_input_quantizer
+                # custom recipe doesn't need to support quantized AG
+                if not with_quantized_norm and not custom:
+                    ln_out = fc1_input_quantizer(ln_out)
+                fc1_input_quantizer.set_usage(rowwise=True, columnwise=False)
+            if ub_overlap_ag:
+                # Copy into Userbuffers buffer
+                ub_obj_lnout = get_ub("fc1_fprop", fp8)
+                ln_out_total, _ = fill_userbuffers_buffer_for_all_gather(
+                    ub_obj_lnout,
+                    ln_out,
+                    quantizer,
+                    tp_group,
+                )
+            else:
+                # All-gather with NCCL
+                ln_out_total, _ = gather_along_first_dim(
+                    ln_out,
+                    tp_group,
+                    quantizer=quantizer,
+                )
+    else:
+        if (fp8 or debug) and not with_quantized_norm:
+            ln_out = fc1_input_quantizer(ln_out)
+        ln_out_total = ln_out
+
+    # Cast weights to expected dtype
+    new_fc1_weight_workspace = None
+    new_fc2_weight_workspace = None
+    fc1_weight_final = fc1_weight
+    fc2_weight_final = fc2_weight
+    # FSDP2: Skip columnwise/transpose creation during forward (not
+    # recompute) to avoid accumulating FP8 caches across layers.
+    # Backward's FSDP2 all-gather will recreate them. (Issue #2681)
+    fsdp2_skip_columnwise = is_fsdp2 and not is_recomputation
+    if fp8 or debug:
+        update_ws = is_first_microbatch is None or is_first_microbatch
+        # If weight is already quantized, weight._quantizer is its true quantizer.
+        # for debug mode we create quantizer every iteration, thus we need to set the quantizer states
+        if isinstance(fc1_weight, QuantizedTensorStorage) and not debug:
+            fc1_weight_quantizer = fc1_weight._quantizer
+        elif fc1_weight_quantizer is not None:
+            fc1_weight_quantizer.set_usage(
+                rowwise=True,
+                columnwise=is_grad_enabled and not fsdp2_skip_columnwise,
+            )
+
+        if isinstance(fc2_weight, QuantizedTensorStorage) and not debug:
+            fc2_weight_quantizer = fc2_weight._quantizer
+        elif fc2_weight_quantizer is not None:
+            fc2_weight_quantizer.set_usage(
+                rowwise=True,
+                columnwise=is_grad_enabled and not fsdp2_skip_columnwise,
+            )
+
+        fc1_weight_final, new_fc1_weight_workspace = quantize_weight(
+            tensor=fc1_weight,
+            quantizer=fc1_weight_quantizer,
+            workspace=args.fc1_weight_workspace,
+            update_workspace=update_ws,
+            skip_update_flag=args.skip_fp8_weight_update,
+            fsdp_group=fsdp_group,
+            workspace_dtype=activation_dtype,
+            cache=args.cache_weight,
+        )
+        fc2_weight_final, new_fc2_weight_workspace = quantize_weight(
+            tensor=fc2_weight,
+            quantizer=fc2_weight_quantizer,
+            workspace=args.fc2_weight_workspace,
+            update_workspace=update_ws,
+            skip_update_flag=args.skip_fp8_weight_update,
+            fsdp_group=fsdp_group,
+            workspace_dtype=activation_dtype,
+            cache=args.cache_weight,
+        )
+        fc1_weight_final.update_usage(rowwise_usage=True)
+        fc2_weight_final.update_usage(rowwise_usage=True)
+    else:
+        fc1_weight_final = cast_if_needed(fc1_weight_final, activation_dtype)
+        fc2_weight_final = cast_if_needed(fc2_weight_final, activation_dtype)
+
+    # Cast biases to expected dtype
+    bias_dtype = activation_dtype
+    if needs_quantized_gemm(ln_out_total) and activation_dtype == torch.float32:
+        # cuBLAS does not support FP8 GEMM with FP32 bias, so we cast to BF16
+        bias_dtype = torch.bfloat16
+    fc1_bias_cast = fc1_bias
+    fc2_bias_cast = fc2_bias
+    if fc1_bias is not None:
+        fc1_bias_cast = cast_if_needed(fc1_bias, bias_dtype)
+    if fc2_bias is not None:
+        fc2_bias_cast = cast_if_needed(fc2_bias, bias_dtype)
+
+    # Calibrate quantizers if needed
+    if not fp8 and fp8_calibration:
+        if fc1_input_quantizer is not None:
+            fc1_input_quantizer.calibrate(ln_out_total)
+        if fc1_weight_quantizer is not None:
+            fc1_weight_quantizer.calibrate(fc1_weight)
+
+    # ------------------------------------------------------
+    # FC1 GEMM
+    # ------------------------------------------------------
+
+    # There are 2 fusions possible:
+    # - gemm_gelu_fusion - default for full precision, optional for fp8 - need to turn on gemm_gelu_fusion,
+    # - bias_gelu_fusion - only for full precision.
+    # If both gemm_gelu_fusion and bias_gelu_fusion are enabled, only bias_gelu_fusion will be performer
+    if activation != "gelu":
+        # blockwise scaled gemms don't support gemm_gelu_fusion in fwd.
+        gemm_gelu_fusion = bias_gelu_fusion = False
+    else:
+        if fp8:
+            assert not bias_gelu_fusion, "Bias gelu fusion is supported only for full precision"
+        else:
+            gemm_gelu_fusion = True
+        if gemm_gelu_fusion and bias_gelu_fusion:
+            gemm_gelu_fusion = False
+    if debug:
+        gemm_gelu_fusion = False
+    fc1_outputs = general_gemm(
+        fc1_weight_final,
+        ln_out_total,
+        quantization_params=(
+            fc2_input_quantizer
+            if gemm_gelu_fusion
+            else fc1_output_quantizer  # fused gelu output is in fp8
+        ),
+        out_dtype=activation_dtype,
+        bias=(
+            fc1_bias_cast if not bias_gelu_fusion else None
+        ),  # otherwise bias is added later (fused with gelu)
+        gelu=gemm_gelu_fusion,
+        use_split_accumulator=use_split_accumulator,
+        ub=ub_obj_lnout,
+        ub_type=tex.CommOverlapType.AG if ub_overlap_ag else None,
+    )
+
+    # ------------------------------------------------------
+    # Finished FC1 GEMM...
+    # ------------------------------------------------------
+
+    # Deallocate FC1 GEMM input tensor if no longer needed
+    # first part of if statement means that we only clear ln_out_total if
+    # 1) checkpointing and not recomputing (in the forward stage, not bwd recompute stage)
+    # 2) not checkpointing and grad disabled
+    # The `is not ln_out` guard avoids clearing the bwd-saved tensor when
+    # ln_out_total aliases ln_out (cuBLASMp AG-fprop path).
+    if (
+        ((checkpoint and not is_recomputation) or not is_grad_enabled)
+        and ln_out_total is not ln_out_return
+        and ln_out_total is not ln_out
+    ):
+        clear_tensor_data(ln_out_total)
+
+    # ACTIVATION - sometimes activation is fused with the GEMM above.
+
+    fc1_out_without_bias = None
+    act_params = args.activation_params or {}
+
+    if bias_gelu_fusion:
+        fc1_out = None
+        fc1_out_without_bias, *_ = fc1_outputs
+        act_out = bias_gelu_fused(fc1_out_without_bias, fc1_bias_cast)
+    elif gemm_gelu_fusion:
+        act_out, _, fc1_out, _ = fc1_outputs
+    elif debug:
+        fc1_out, *_ = fc1_outputs
+        act_out = activation_func(fc1_out, None, **act_params)
+        act_out = fc2_input_quantizer(act_out)
+    else:
+        fc1_out, *_ = fc1_outputs
+        if fp8:
+            if args.recipe_float8_block_scaling:
+                # tex.quantize does not support GELU fusion for blockwise
+                act_out = activation_func(fc1_out, None, **act_params)
+                act_out = tex.quantize(act_out, fc2_input_quantizer)
+            elif args.recipe_custom:
+                # tex.quantize does not support custom quantizers
+                act_out = activation_func(fc1_out, None, **act_params)
+                act_out = fc2_input_quantizer(act_out)
+            else:
+                act_out = activation_func(fc1_out, fc2_input_quantizer, **act_params)
+        else:
+            if fp8_calibration:
+                act_out = activation_func(fc1_out, None, **act_params)
+            else:
+                act_out = activation_func(fc1_out, fc2_input_quantizer, **act_params)
+
+    if not fp8 and fp8_calibration:
+        if fc2_input_quantizer is not None:
+            fc2_input_quantizer.calibrate(act_out)
+
+    # we want to skip fc2 computation if we are checkpointing and recomputing,
+    # otherwise we compute fc2
+    fc2_out = None
+    if not (is_recomputation and checkpoint):
+
+        # if we get to this point, we know this is not bwd recomputation
+        # so we must be in the fwd
+        # now is_grad_enabled can be true or false
+        # if false, can safely delete
+        # if true, we can only delete if checkpoint is true, since we will recompute anyways,
+        # otherwise, checkpoint is false, so cant delete
+        if checkpoint or not is_grad_enabled:  # we can safely get rid of these if this is the case
+            clear_tensor_data(fc1_out)
+
+        if not fp8 and fp8_calibration:
+
+            if fc2_weight_quantizer is not None:
+                fc2_weight_quantizer.calibrate(fc2_weight)
+
+        # Configure Userbuffers reduce-scatter if needed
+        ub_obj_fc2out = None
+        reduce_scatter_out = None
+        if ub_overlap_rs:
+            ub_obj_fc2out = get_ub("fc2_fprop", fp8)
+            dim_size = list(act_out.size())
+            dim_size[0] //= tp_world_size
+            dim_size[-1] = fc2_weight.size(0)
+            reduce_scatter_out = torch.empty(dim_size, dtype=activation_dtype, device=device)
+
+        # ------------------------------------------------------
+        # FC2 GEMM
+        # ------------------------------------------------------
+        gemm_out, *_, reduce_scatter_out = general_gemm(
+            fc2_weight_final,
+            act_out,
+            out_dtype=activation_dtype,
+            bias=fc2_bias_cast,
+            quantization_params=fc2_output_quantizer,
+            use_split_accumulator=use_split_accumulator,
+            ub=ub_obj_fc2out,
+            ub_type=tex.CommOverlapType.RS if ub_overlap_rs else None,
+            extra_output=reduce_scatter_out,
+        )
+        # ------------------------------------------------------
+        # Finished FC2 GEMM...
+        # ------------------------------------------------------
+
+        # Deallocate tensors if no longer needed, again, can safely deallocate
+        if checkpoint or not is_grad_enabled:  # same logic as last clear_tensor_data block
+            clear_tensor_data(act_out, fc1_out_without_bias, fc1_out)
+
+        # Prepare output tensor
+        # Note: Perform tensor-parallel communication if needed
+        if ub_overlap_rs:
+            # cuBLASMp writes the reduce-scattered output directly into the
+            # GEMM output tensor; Userbuffers writes it into the extra-output buffer.
+            fc2_out = (
+                gemm_out
+                if ub_obj_fc2out is not None and ub_obj_fc2out.with_cublasmp()
+                else reduce_scatter_out
+            )
+        elif set_parallel_mode and sequence_parallel:
+            fc2_out, _ = reduce_scatter_along_first_dim(gemm_out, tp_group)
+        elif set_parallel_mode and tensor_parallel:
+            if args.symmetric_ar_type is not None:
+                fc2_out, _ = symmetric_all_reduce(
+                    gemm_out, tp_group, all_reduce_type=args.symmetric_ar_type
+                )
+            else:
+                fc2_out, _ = allreduce(gemm_out, tp_group)
+        else:
+            fc2_out = gemm_out
+
+    # now saving stuff for bwd:
+    # if we are using checkpointing, this information will be saved in the bwd recomputation stage, so can skip it in fwd
+    # if we are not checkpointing, then we must save this if grad is enabled
+    if is_grad_enabled and not save_for_checkpoint:
+        if ctx_attrs is None:
+            ctx_attrs = {}
+
+        if not fc1_weight_requires_grad:
+            if not return_layernorm_output:
+                clear_tensor_data(ln_out)
+            ln_out = None
+        if not fc2_weight_requires_grad:
+            clear_tensor_data(act_out)
+            act_out = None
+
+        fsdp_shapes = None
+        if not checkpoint:  # regular path, no selective activation checkpointing
+
+            if cpu_offloading:
+                mark_activation_offload(
+                    inputmat, mu, rsigma, ln_out, fc1_out, fc1_out_without_bias, act_out
+                )
+
+            # Scatter intermediate/activation tensors saved for the backward pass
+            # NOTE: weight_fp8 = weight when fp8 == False and torch.disttributed.FSDP already
+            #       shards/unshards the base weights so we don't do it ourselves
+            fsdp_shapes = (
+                _fsdp_scatter_tensors(  # again, ony relevant if we have activations to save
+                    fsdp_group,
+                    mu,
+                    rsigma,
+                    ln_out,
+                    fc1_out_without_bias if bias_gelu_fusion else fc1_out,
+                    act_out,
+                    (
+                        fc1_weight_final
+                        if fp8 and not isinstance(fc1_weight, Float8Tensor)
+                        else None
+                    ),
+                    (
+                        fc2_weight_final
+                        if fp8 and not isinstance(fc2_weight, Float8Tensor)
+                        else None
+                    ),
+                )
+            )
+
+            if cpu_offloading:
+                mark_not_offload(
+                    ln_weight_cast,
+                    ln_bias,
+                    fc1_weight_final,
+                    fc1_weight,
+                    fc1_bias_cast,
+                    fc2_weight_final,
+                    fc2_weight,
+                    fc2_bias_cast,
+                )
+
+        # FSDP2: Don't save FP8 workspace copies for non-quantized
+        # weights. Backward will re-quantize from the FSDP2
+        # all-gathered weight parameter. (Issue #2681)
+        fc1_wt_save = fc1_weight_final
+        fc2_wt_save = fc2_weight_final
+        if fsdp2_skip_columnwise:
+            if fc1_weight_final is not fc1_weight:
+                fc1_wt_save = None
+            if fc2_weight_final is not fc2_weight:
+                fc2_wt_save = None
+
+        # Dedup save slots that alias forward inputs or other outputs;
+        # ``_layernorm_mlp_setup_ctx`` rebuilds the refs.
+        def _wt_alias(wt_save, weight, new_workspace, workspace, prefix):
+            if wt_save is None:
+                return None
+            if wt_save is weight:
+                return prefix + "_weight"
+            if new_workspace is not None and wt_save is new_workspace:
+                return "new_" + prefix + "_weight_workspace"
+            if workspace is not None and wt_save is workspace:
+                return prefix + "_weight_workspace"
+            return None
+
+        saved_tensor_aliases = (
+            "inp" if inputmat is inp else None,
+            "ln_weight" if ln_weight_cast is ln_weight else None,
+            (
+                "ln_out"
+                if return_layernorm_output
+                and ln_out is not None
+                and ln_out_return is not None
+                and ln_out is ln_out_return
+                else None
+            ),
+            _wt_alias(
+                fc1_wt_save,
+                fc1_weight,
+                new_fc1_weight_workspace,
+                args.fc1_weight_workspace,
+                "fc1",
+            ),
+            "fc1_weight",
+            "fc1_bias" if fc1_bias_cast is not None and fc1_bias_cast is fc1_bias else None,
+            None,
+            None,
+            None,
+            _wt_alias(
+                fc2_wt_save,
+                fc2_weight,
+                new_fc2_weight_workspace,
+                args.fc2_weight_workspace,
+                "fc2",
+            ),
+            "fc2_weight",
+            "fc2_bias" if fc2_bias_cast is not None and fc2_bias_cast is fc2_bias else None,
+            None,
+            None,
+        )
+        saved = (
+            inputmat,
+            ln_weight_cast,
+            ln_out,
+            fc1_wt_save,
+            fc1_weight,
+            fc1_bias_cast,
+            fc1_out,
+            fc1_out_without_bias,
+            act_out,
+            fc2_wt_save,
+            fc2_weight,
+            fc2_bias_cast,
+            mu,
+            rsigma,
+        )
+        tensors_to_save_from_forward = tuple(
+            None if alias is not None else tensor
+            for alias, tensor in zip(saved_tensor_aliases, saved)
+        )
+        ctx_attrs["saved_tensor_aliases"] = saved_tensor_aliases
+        ctx_attrs["fsdp_shapes"] = fsdp_shapes
+        ctx_attrs["is_recomputation"] = is_recomputation
+
+        if is_recomputation:  # return the recomputed tensors
+            return None, None, None, None, tensors_to_save_from_forward, ctx_attrs
+
+    # we only get to this point if we are not recomputing for bwd, since that would have returned in the block above
+    ln_out_for_return = ln_out_return if return_layernorm_output else None
+    return (
+        fc2_out,
+        ln_out_for_return,
+        new_fc1_weight_workspace,
+        new_fc2_weight_workspace,
+        tensors_to_save_from_forward,
+        ctx_attrs,
+    )
+
+
+def _layernorm_mlp_setup_ctx(
+    bwd_args: LayerNormMLPBwdArgs,
+    fwd_args: LayerNormMLPFwdArgs,
+    fwd_outputs: Tuple[Any, ...],
+    ctx_attrs: Dict,
+    tensors_to_save_from_forward: Tuple[Any, ...],
+) -> Tuple[Any, ...]:
+    """Populate ``bwd_args`` from forward state.
+
+    Returns the tensors that should be passed through ``prepare_for_saving``
+    by the caller. ``fwd_outputs`` is ``(fc2_out, ln_out_return,
+    new_fc1_weight_workspace, new_fc2_weight_workspace)``; the last three
+    rebuild the deduped save slots.
+
+    With ``ctx_attrs["checkpoint"]`` and no recomputation yet, only the
+    forward inputs are saved; the rest of ``bwd_args`` is filled when the
+    backward recomputes the forward.
+    """
+    checkpoint = ctx_attrs.get("checkpoint", False)
+    is_recomputation = ctx_attrs.get("is_recomputation", False)
+    if checkpoint and not is_recomputation:
+        bwd_args.checkpoint = True
+        bwd_args.autocast_state = ctx_attrs["autocast_state"]
+        bwd_args.cpu_rng_state = ctx_attrs["cpu_rng_state"]
+        bwd_args.cuda_rng_state = ctx_attrs["cuda_rng_state"]
+        # The saved inputs are re-bound to the args when the backward recomputes.
+        bwd_args.checkpoint_fwd_args = dataclass_replace(
+            fwd_args,
+            inp=None,
+            ln_weight=None,
+            ln_bias=None,
+            fc1_weight=None,
+            fc1_bias=None,
+            fc2_weight=None,
+            fc2_bias=None,
+            fc1_weight_workspace=None,
+            fc2_weight_workspace=None,
+            cache_weight=False,
+            recompute_for_bwd=True,
+        )
+        return tuple(getattr(fwd_args, name) for name in ctx_attrs["saved_tensor_aliases"])
+
+    inp = fwd_args.inp
+    fc1_weight = fwd_args.fc1_weight
+    fc2_weight = fwd_args.fc2_weight
+    fp8 = fwd_args.fp8
+    debug = fwd_args.debug
+    fuse_wgrad_accumulation = fwd_args.fuse_wgrad_accumulation
+    fc1_weight_requires_grad = fwd_args.fc1_weight_requires_grad
+    fc2_weight_requires_grad = fwd_args.fc2_weight_requires_grad
+
+    # Quantizers
+    bwd_args.fc1_input_quantizer = fwd_args.fc1_input_quantizer
+    bwd_args.fc2_input_quantizer = fwd_args.fc2_input_quantizer
+    bwd_args.fc1_weight_quantizer = (
+        fc1_weight._quantizer
+        if (fp8 or debug) and isinstance(fc1_weight, QuantizedTensorStorage) and not debug
+        else fwd_args.fc1_weight_quantizer
+    )
+    bwd_args.fc2_weight_quantizer = (
+        fc2_weight._quantizer
+        if (fp8 or debug) and isinstance(fc2_weight, QuantizedTensorStorage) and not debug
+        else fwd_args.fc2_weight_quantizer
+    )
+    bwd_args.fc1_grad_input_quantizer = fwd_args.fc1_grad_input_quantizer
+    bwd_args.fc1_grad_weight_quantizer = fwd_args.fc1_grad_weight_quantizer
+    bwd_args.fc1_grad_output_quantizer = fwd_args.fc1_grad_output_quantizer
+    bwd_args.fc2_grad_input_quantizer = fwd_args.fc2_grad_input_quantizer
+    bwd_args.fc2_grad_weight_quantizer = fwd_args.fc2_grad_weight_quantizer
+    bwd_args.fc2_grad_output_quantizer = fwd_args.fc2_grad_output_quantizer
+
+    # Differentiability summary
+    bwd_args.use_bias = fwd_args.fc2_bias is not None
+    bwd_args.requires_dgrad = (
+        fwd_args.input_requires_grad
+        or fwd_args.ln_weight_requires_grad
+        or fwd_args.ln_bias_requires_grad
+    )
+    bwd_args.fc1_weight_requires_grad = fc1_weight_requires_grad
+    bwd_args.fc1_bias_requires_grad = fwd_args.fc1_bias_requires_grad
+    bwd_args.fc2_weight_requires_grad = fc2_weight_requires_grad
+
+    # Normalization
+    bwd_args.normalization = fwd_args.normalization
+    bwd_args.zero_centered_gamma = fwd_args.zero_centered_gamma
+    bwd_args.bwd_ln_sm_margin = fwd_args.bwd_ln_sm_margin
+    bwd_args.return_layernorm_output = fwd_args.return_layernorm_output
+    bwd_args.return_layernorm_output_gathered = (
+        fwd_args.return_layernorm_output_gathered and fwd_args.sequence_parallel
+    )
+
+    # Activation
+    bwd_args.activation = fwd_args.activation
+    bwd_args.activation_params = fwd_args.activation_params
+    bwd_args.bias_gelu_fusion = fwd_args.bias_gelu_fusion
+
+    # Numerical / dtype config
+    bwd_args.activation_dtype = fwd_args.activation_dtype
+    bwd_args.fp8 = fp8
+    bwd_args.recipe_float8_block_scaling = fwd_args.recipe_float8_block_scaling
+    bwd_args.recipe_custom = fwd_args.recipe_custom
+    bwd_args.recipe_dbias_dact_fusion = fwd_args.recipe_dbias_dact_fusion
+    bwd_args.dgrad_use_split_accumulator = fwd_args.dgrad_use_split_accumulator
+    bwd_args.wgrad_use_split_accumulator = fwd_args.wgrad_use_split_accumulator
+    bwd_args.backward_override = fwd_args.backward_override
+    bwd_args.debug = debug
+
+    # Tensor / sequence parallelism
+    bwd_args.set_parallel_mode = fwd_args.set_parallel_mode
+    bwd_args.tp_group = fwd_args.tp_group
+    bwd_args.tp_size = fwd_args.tp_size
+    bwd_args.tensor_parallel = fwd_args.tensor_parallel
+    bwd_args.sequence_parallel = fwd_args.sequence_parallel
+
+    # Userbuffers
+    bwd_args.ub_overlap_ag = (
+        fwd_args.ub_overlap_ag
+        and fwd_args.is_grad_enabled
+        and not fwd_args.return_layernorm_output_gathered
+    )
+    bwd_args.ub_overlap_rs_dgrad = fwd_args.ub_overlap_rs_dgrad
+    bwd_args.ub_bulk_dgrad = fwd_args.ub_bulk_dgrad
+    bwd_args.ub_bulk_wgrad = fwd_args.ub_bulk_wgrad
+
+    # FSDP
+    bwd_args.fsdp_group = fwd_args.fsdp_group
+    bwd_args.fsdp_shapes = ctx_attrs["fsdp_shapes"]
+    bwd_args.is_fsdp2 = fwd_args.is_fsdp2
+
+    # Weight-grad scheduling / accumulation
+    bwd_args.is_first_microbatch = fwd_args.is_first_microbatch
+    bwd_args.fuse_wgrad_accumulation = fuse_wgrad_accumulation
+    bwd_args.wgrad_store = fwd_args.wgrad_store
+    if fuse_wgrad_accumulation:
+        # Keep weakrefs to weights to preserve attributes like main_grad
+        # when we need to modify the weight python objects
+        bwd_args.fc1_weight_ref = weakref.ref(fc1_weight) if fc1_weight_requires_grad else None
+        bwd_args.fc2_weight_ref = weakref.ref(fc2_weight) if fc2_weight_requires_grad else None
+        bwd_args.fc1_weight_overwrites_main_grad = getattr(fc1_weight, "overwrite_main_grad", False)
+        bwd_args.fc2_weight_overwrites_main_grad = getattr(fc2_weight, "overwrite_main_grad", False)
+        # MCore FSDP creates main_grad lazily before backward, so don't touch it here
+        if hasattr(fc1_weight, "__fsdp_param__") and hasattr(fc2_weight, "__fsdp_param__"):
+            bwd_args.fc1_main_grad_func = (
+                fc1_weight.get_main_grad if fc1_weight_requires_grad else lambda: None
+            )
+            bwd_args.fc2_main_grad_func = (
+                fc2_weight.get_main_grad if fc2_weight_requires_grad else lambda: None
+            )
+        else:
+            bwd_args.fc1_main_grad_func = lambda: fc1_weight.main_grad
+            bwd_args.fc2_main_grad_func = lambda: fc2_weight.main_grad
+
+    # Misc
+    bwd_args.cpu_offloading = fwd_args.cpu_offloading
+
+    saved = list(tensors_to_save_from_forward)
+    aliases = ctx_attrs["saved_tensor_aliases"]
+    for i, alias in enumerate(aliases):
+        if alias is None:
+            continue
+        if alias == "inp":
+            saved[i] = inp
+        elif alias == "ln_out":
+            saved[i] = fwd_outputs[1]
+        elif alias == "new_fc1_weight_workspace":
+            saved[i] = fwd_outputs[2]
+        elif alias == "new_fc2_weight_workspace":
+            saved[i] = fwd_outputs[3]
+        else:
+            saved[i] = getattr(fwd_args, alias)
+    if fwd_args.cpu_offloading:
+        # Rebuilt views don't carry the offload marks set on the forward tensors
+        mark_activation_offload(
+            *(saved[i] for i, alias in enumerate(aliases) if alias in ("inp", "ln_out"))
+        )
+    return tuple(saved)
+
+
+def _layernorm_mlp_recompute(
+    bwd_args: LayerNormMLPBwdArgs, ctx: torch.autograd.function.FunctionCtx
+) -> None:
+    """Bind the saved tensors to ``bwd_args``, recomputing the forward when
+    the module ran with activation checkpointing."""
+    tensors = restore_from_func_ctx(ctx)
+    if not bwd_args.checkpoint:
+        bwd_args.set_saved_tensors(tensors)
+        return
+
+    # backward is not in autocast context, so we set the state here
+    # we also have to set the quantizer states to what they were before the forward pass (only relevant for DelayedScaling recipe)
+    fwd_args: LayerNormMLPFwdArgs = bwd_args.checkpoint_fwd_args
+    bwd_args.checkpoint_fwd_args = None
+    final_autocast_state = FP8GlobalStateManager.get_autocast_state()
+    FP8GlobalStateManager.set_autocast_state(bwd_args.autocast_state)
+    if (
+        fwd_args.fp8
+        and FP8GlobalStateManager.get_fp8_recipe().__class__.__name__ == "DelayedScaling"
+    ):  # only applicable for delayed scaling
+        FP8GlobalStateManager.get_old_fp8_meta_tensors_for_recompute(
+            fwd_args.fp8_meta
+        )  # set old quantizer state
+
+    # get current rng state
+    final_cpu_rng_state = torch.get_rng_state()
+    final_cuda_rng_state = _get_cuda_rng_state()
+
+    # set rng state for fwd
+    torch.set_rng_state(bwd_args.cpu_rng_state)
+    _set_cuda_rng_state(bwd_args.cuda_rng_state)
+
+    for name, tensor in zip(_CHECKPOINT_SAVED_ALIASES, tensors):
+        setattr(fwd_args, name, tensor)
+    (
+        _,
+        _,
+        new_fc1_weight_workspace,
+        new_fc2_weight_workspace,
+        tensors_to_save_from_forward,
+        ctx_attrs,
+    ) = _layernorm_mlp_forward_impl(fwd_args)
+    recomputed = _layernorm_mlp_setup_ctx(
+        bwd_args,
+        fwd_args,
+        (None, None, new_fc1_weight_workspace, new_fc2_weight_workspace),
+        ctx_attrs,
+        tensors_to_save_from_forward,
+    )
+    bwd_args.set_saved_tensors(recomputed)
+    if fwd_args.fp8 and fwd_args.any_requires_grad():
+        bwd_args.reduce_and_update_bwd_fp8_tensors = check_fp8_reduce_and_update(
+            restore_first_module=True
+        )
+
+    FP8GlobalStateManager.set_autocast_state(final_autocast_state)
+    if (
+        fwd_args.fp8
+        and FP8GlobalStateManager.get_fp8_recipe().__class__.__name__ == "DelayedScaling"
+    ):
+        FP8GlobalStateManager.restore_fp8_meta_tensors(fwd_args.fp8_meta)  # restore quantizers
+
+    # set rng state for fwd
+    torch.set_rng_state(final_cpu_rng_state)
+    _set_cuda_rng_state(final_cuda_rng_state)
+
+
+def _layernorm_mlp_backward_impl(
+    args: LayerNormMLPBwdArgs,
+) -> Tuple[Union[torch.Tensor, None], ...]:
+    """Backward implementation for the layernorm-MLP layer.
+
+    Caller must have populated ``args.grad_output`` / ``args.grad_ln_out`` and
+    the saved-tensor fields before invocation. Returns ``(dgrad, dgamma,
+    dbeta, fc1_wgrad, fc1_bias_grad, fc2_wgrad, fc2_bias_grad)``.
+    """
+    with get_nvtx_range_context("_LayerNormMLP_backward"):
+        inputmat = args.inputmat
+        ln_weight = args.ln_weight
+        ln_out = args.ln_out
+        fc1_weight = args.fc1_weight_fp8
+        origin_fc1_weight = args.fc1_weight
+        fc1_bias = args.fc1_bias
+        fc1_out = args.fc1_out
+        fc1_out_without_bias = args.fc1_out_without_bias
+        act_out = args.act_out
+        fc2_weight = args.fc2_weight_fp8
+        origin_fc2_weight = args.fc2_weight
+        fc2_bias = args.fc2_bias
+        mu = args.mu
+        rsigma = args.rsigma
+        # Grad output tensor before communication, which the FC2 wgrad path
+        # reuses. A quantized one this backward cannot use is dequantized.
+        grad_output_arg = dequantize_unusable_grad_output(
+            args,
+            args.grad_output,
+            args.fc2_grad_output_quantizer,
+            requires_wgrad=args.fc2_weight_requires_grad,
+        )
+
+        # Restore origin weights from weakrefs
+        # Only needed when fuse_wgrad_accumulation is enabled.
+        fc1_weight_python_object = None
+        fc2_weight_python_object = None
+        fc1_weight_main_grad = None
+        fc2_weight_main_grad = None
+        if args.fuse_wgrad_accumulation:
+            fc1_weight_ref = args.fc1_weight_ref
+            fc2_weight_ref = args.fc2_weight_ref
+            args.fc1_weight_ref = None
+            args.fc2_weight_ref = None
+            fc1_weight_python_object = fc1_weight_ref() if fc1_weight_ref is not None else None
+            fc2_weight_python_object = fc2_weight_ref() if fc2_weight_ref is not None else None
+            if args.fc1_weight_requires_grad:
+                assert (
+                    fc1_weight_python_object is not None
+                ), "fc1_weight was removed while fuse_wgrad_accumulation=True"
+                fc1_weight_main_grad = args.fc1_main_grad_func()
+                fc1_weight_python_object.main_grad = fc1_weight_main_grad
+            if args.fc2_weight_requires_grad:
+                assert (
+                    fc2_weight_python_object is not None
+                ), "fc2_weight was removed while fuse_wgrad_accumulation=True"
+                fc2_weight_main_grad = args.fc2_main_grad_func()
+                fc2_weight_python_object.main_grad = fc2_weight_main_grad
+
+        # TODO: Fix this  # pylint: disable=fixme
+        # Gather saved autograd context tensors when running with FSDP
+        # NOTE: weight_fp8 = weight when fp8 == False and torch.disttributed.FSDP already
+        #       shards/unshards the base weights so we don't do it ourselves
+        # _fsdp_gather_tensors(
+        #    args.fsdp_group,
+        #    args.fsdp_shapes,
+        #    mu,
+        #    rsigma,
+        #    ln_out,
+        #    fc1_out_without_bias if bias_gelu_nvfusion else fc1_out,,
+        #    gelu_out,
+        #    fc1_weight_fp8 if args.fp8 and not isinstance(fc1_weight, Float8Tensor) else None,
+        #    fc2_weight_fp8 if args.fp8 and not isinstance(fc2_weight, Float8Tensor) else None,
+        # )
+
+        # Choose whether to use GEMM kernel with split accumulator
+        dgrad_use_split_accumulator = args.dgrad_use_split_accumulator
+        wgrad_use_split_accumulator = args.wgrad_use_split_accumulator
+
+        # No need to do bulk DGRAD/WGRAD overlap if WGRAD is not required
+        ub_bulk_dgrad = args.fc1_weight_requires_grad and args.ub_bulk_dgrad
+        ub_bulk_wgrad = args.fc1_weight_requires_grad and args.ub_bulk_wgrad
+
+        # Configure quantizer for FC2 grad output tensor
+        # Note: dgrad GEMM requires row-wise usage, wgrad GEMM
+        # requires column-wise usage
+        if args.fc2_grad_output_quantizer is not None:
+            quantizer = args.fc2_grad_output_quantizer
+            quantizer.set_usage(rowwise=True, columnwise=True)
+            if args.ub_overlap_ag and not (
+                using_cublasmp_backend() and isinstance(quantizer, NVFP4Quantizer)
+            ):
+                # Userbuffers only supports communication for one
+                # tensor usage at a time. Configure quantizer with
+                # usage for only dgrad GEMM. cuBLASMp all-gathers only
+                # the row-wise data, so NVFP4 keeps its column-wise
+                # data for wgrad.
+                quantizer.set_usage(columnwise=False)
+            # Amax reduction group for FC2 grad output (row-parallel sequence parallel)
+            set_quantizer_amax_reduction_group(
+                quantizer,
+                args.tp_group if (args.sequence_parallel and args.set_parallel_mode) else None,
+            )
+
+        # Prepare FC2 grad output tensor
+        # Note: Cast to expected dtype and perform tensor-parallel communication
+        ub_obj_fc2_dgrad = None
+        if args.ub_overlap_ag:
+            ub_obj_fc2_dgrad = get_ub("fc2_dgrad", args.fp8)
+        args.ub_obj_gradout = ub_obj_fc2_dgrad
+        (
+            grad_output,
+            fc2_bias_grad,
+        ) = TransformerEngineBaseModule.grad_output_preprocess(
+            args, grad_output_arg, True, args.fc2_grad_output_quantizer
+        )
+
+        # Launch tensor-parallel communication for FC1 GEMM input
+        ln_out_total = None
+        ln_out_total_work = None
+        ub_obj_fc1_dgrad = None
+        if args.fc1_weight_requires_grad and args.tensor_parallel and args.sequence_parallel:
+            quantizer = None
+            if args.fp8 or args.debug:
+                quantizer = args.fc1_input_quantizer
+                set_quantizer_usage_for_wgrad_all_gather(quantizer)
+            if ub_bulk_dgrad:
+                ub_obj_fc1_dgrad = get_ub("fc1_dgrad", args.fp8)
+                ln_out_total, _ = fill_userbuffers_buffer_for_all_gather(
+                    ub_obj_fc1_dgrad,
+                    ln_out,
+                    quantizer,
+                    args.tp_group,
+                )
+            else:
+                ln_out_total, ln_out_total_work = gather_along_first_dim(
+                    ln_out,
+                    args.tp_group,
+                    async_op=True,
+                    quantizer=quantizer,
+                )
+        else:
+            ln_out_total = ln_out
+
+        # Check whether to output wgrad GEMM directly into main grad
+        if args.is_first_microbatch is not None:
+            accumulate_wgrad_into_param_main_grad = (
+                args.fuse_wgrad_accumulation and not args.is_first_microbatch
+            )
+        else:
+            accumulate_wgrad_into_param_main_grad = args.fuse_wgrad_accumulation
+
+        # --------------------------------------------------
+        # FC2 DGRAD
+        # --------------------------------------------------
+
+        # There are 6 possible fusion paths
+        # 1 high-precision bias_gelu_fusion: gemm, FC1_bias + gelu,
+        # 2 high-precision fc2_dgrad_gemm_gelu_fusion: gemm + gelu, FC1_bias + quantize
+        # 3 fp8 activation+bias+quantize fusion: gemm, activation + FC1_bias + quantize
+        # 4 fp8 bias+quantize fusion: gemm, activation, FC1_bias + quantize
+        # 5 high-precision unfused: gemm, activation, FC1_bias + FC1_gemm
+        # 6 fp8 unfused: gemm, activation, FC1_bias + FC1_gemm
+        fc2_dgrad_gemm_gelu_fusion = (
+            not args.fp8
+            and (args.activation == "gelu")
+            and (not args.bias_gelu_fusion)
+            and (not args.debug)
+        )
+
+        # FSDP2: Re-create workspace from all-gathered weight when
+        # workspace was not saved to avoid forward memory
+        # accumulation. (Issue #2681)
+        if fc2_weight is None:
+            if isinstance(origin_fc2_weight, QuantizedTensorStorage):
+                fc2_weight = origin_fc2_weight
+            elif args.fc2_weight_quantizer is not None:
+                args.fc2_weight_quantizer.set_usage(rowwise=True, columnwise=True)
+                fc2_weight = args.fc2_weight_quantizer(origin_fc2_weight)
+
+        # Make sure required data is available
+        if isinstance(grad_output, QuantizedTensorStorage):
+            grad_output.update_usage(rowwise_usage=True)
+        if args.fc2_weight_quantizer is not None and isinstance(fc2_weight, QuantizedTensorStorage):
+            fc2_weight.update_usage(columnwise_usage=True)
+
+        # Perform GEMM
+        gemm_output, *_ = general_gemm(
+            fc2_weight,
+            grad_output,
+            layout="NN",
+            grad=True,
+            quantization_params=(
+                args.fc1_grad_input_quantizer if fc2_dgrad_gemm_gelu_fusion or args.debug else None
+            ),  # high precision to activation
+            out_dtype=args.activation_dtype,
+            gelu=fc2_dgrad_gemm_gelu_fusion,
+            gelu_in=fc1_out if fc2_dgrad_gemm_gelu_fusion else None,
+            use_split_accumulator=dgrad_use_split_accumulator,
+            ub=ub_obj_fc2_dgrad,
+            ub_type=tex.CommOverlapType.AG if args.ub_overlap_ag else None,
+        )
+
+        # FSDP2: Clear columnwise/transpose caches after FC2 dgrad GEMM
+        # to prevent them from persisting on the all-gathered buffer.
+        # Uses is_fsdp2 (not fsdp2_skip_columnwise) so cleanup runs
+        # even when backward follows gradient-checkpoint recomputation.
+        # (Issues #2681, #2717)
+        if args.is_fsdp2 and isinstance(fc2_weight, QuantizedTensorStorage):
+            clear_columnwise_cache(fc2_weight)
+
+        # Prepare input grad tensor
+        dact = None
+        fc2_dgrad = None
+        if fc2_dgrad_gemm_gelu_fusion:
+            dact = gemm_output
+        else:
+            fc2_dgrad = gemm_output
+
+        # --------------------------------------------------
+        # Finished FC2 DGRAD...
+        # --------------------------------------------------
+
+        # cuBLASMp's AG+GEMM leaves the gathered grad_output at the start of
+        # its workspace, as Userbuffers leaves it in its persistent buffer,
+        # so fc2_wgrad reuses it for unquantized and per-tensor FP8 data. A
+        # delayed wgrad runs after the workspace is reused, and other formats
+        # need data the dgrad GEMM did not gather, so those gather here.
+        # Route through the same FP8-aware all-gather as the non-overlap path
+        # in ``TransformerEngineBaseModule.grad_output_preprocess`` by passing
+        # the grad_output quantizer. Per-tensor FP8 can reconstruct columnwise
+        # data from the gathered rowwise data; MXFP8 must instead quantize
+        # the original gradient columnwise to avoid double quantization.
+        # NVFP4 gathers the columnwise data quantized with the rowwise data.
+        if (
+            args.fc2_weight_requires_grad
+            and args.ub_overlap_ag
+            and args.ub_obj_gradout is not None
+            and args.ub_obj_gradout.with_cublasmp()
+        ):
+            grad_output_total = None
+            if not (args.wgrad_store is not None and args.wgrad_store.delay_wgrad_compute()):
+                grad_output_total = get_cublasmp_all_gather_output(
+                    args.ub_obj_gradout,
+                    grad_output,
+                    args.fc2_grad_output_quantizer,
+                    args.tp_group,
+                )
+            if grad_output_total is None:
+                if args.fc2_grad_output_quantizer is not None:
+                    set_quantizer_usage_for_wgrad_all_gather(args.fc2_grad_output_quantizer)
+                if isinstance(args.fc2_grad_output_quantizer, MXFP8Quantizer):
+                    grad_output = grad_output_arg.reshape(
+                        -1, grad_output_arg.shape[-1]
+                    ).contiguous()
+                grad_output_total, _ = gather_along_first_dim(
+                    grad_output,
+                    args.tp_group,
+                    quantizer=args.fc2_grad_output_quantizer,
+                )
+            grad_output = grad_output_total
+
+        # --------------------------------------------------
+        # FC2 WGRAD
+        # --------------------------------------------------
+
+        fc2_wgrad = None
+        if args.fc2_weight_requires_grad:
+            # Prepare grad output tensor
+            # Note: Synchronize tensor-parallel communication and
+            # make sure required data is available
+            if (
+                args.ub_overlap_ag
+                and isinstance(args.fc2_grad_output_quantizer, MXFP8Quantizer)
+                and not ub_obj_fc2_dgrad.with_cublasmp()
+            ):
+                # UB does not support pipelined overlapping grad output
+                # all-gather with wgrad GEMM. Also, we can't
+                # convert row-scaled MXFP8 to column-scaled, so we
+                # can't reuse the grad output that was gathered
+                # for the dgrad GEMM. We work around by explicitly
+                # overlapping the AG operation with the dgrad GEMM.
+
+                # Get the communication stream from the dgrad GEMM to use for the AG
+                dgrad_send_stream, dgrad_recv_stream = ub_obj_fc2_dgrad.get_communication_stream()
+
+                ub_obj_fc2_wgrad = get_ub("fc2_wgrad", args.fp8)
+
+                args.fc2_grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
+
+                # We use the send stream to copy into the userbuffers.
+                # This is the same stream that we will use to access the data in the AG,
+                # so we dont need to add any syncs yet.
+                with torch.cuda.stream(dgrad_send_stream):
+                    grad_output, _ = fill_userbuffers_buffer_for_all_gather(
+                        ub_obj_fc2_wgrad,
+                        grad_output_arg,
+                        args.fc2_grad_output_quantizer,
+                        args.tp_group,
+                    )
+
+                # Allgather grad_outputs[0] using the dgrad streams so we can overlap with the fc2_dgrad gemm
+                tex.bulk_overlap_ag_with_external_gemm(
+                    ub_obj_fc2_wgrad, dgrad_send_stream, dgrad_recv_stream
+                )
+
+            # Prepare input tensor
+            # Note: Synchronize tensor-parallel communication and
+            # make sure required data is available
+            if args.fp8 or args.debug:
+                if isinstance(act_out, QuantizedTensorStorage):
+                    act_out.update_usage(columnwise_usage=True)
+                else:
+                    args.fc2_input_quantizer.set_usage(rowwise=False, columnwise=True)
+                    act_out = args.fc2_input_quantizer(act_out)
+
+            if args.fp8 or args.debug:
+                if isinstance(grad_output, QuantizedTensorStorage):
+                    grad_output.update_usage(columnwise_usage=True)
+                else:
+                    args.fc2_grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
+                    grad_output = args.fc2_grad_output_quantizer(grad_output)
+
+            # Whether to set grad arg in general_gemm
+            grad_arg = True
+            if args.fp8 and args.recipe_float8_block_scaling:
+                grad_arg = False
+
+            # Arguments to include in wgrad GEMM closure
+            fc2_wgrad_gemm_kwargs = {
+                "out_dtype": (
+                    fc2_weight_main_grad.dtype
+                    if args.fuse_wgrad_accumulation
+                    else args.activation_dtype
+                ),
+                "quantization_params": args.fc2_grad_weight_quantizer,  # wgrad in high precision
+                "accumulate": (
+                    accumulate_wgrad_into_param_main_grad
+                    if not args.fc2_weight_overwrites_main_grad
+                    else False
+                ),
+                "layout": "NT",
+                "out": fc2_weight_main_grad if args.fuse_wgrad_accumulation else None,
+                "bias": fc2_bias if fc2_bias is not None and fc2_bias_grad is None else None,
+                "use_split_accumulator": wgrad_use_split_accumulator,
+                "grad": grad_arg,
+            }
+
+            def fc2_wgrad_gemm(
+                x: torch.Tensor,
+                dy: torch.Tensor,
+            ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                """Perform FC2 WGRAD GEMM
+
+                May be called outside of this function to enable
+                some advanced communication/compute overlapping.
+
+                """
+                dw, db, *_ = general_gemm(x, dy, **fc2_wgrad_gemm_kwargs)
+                return dw, db
+
+            # Choose whether to call wgrad GEMM now or delay
+            if args.wgrad_store is not None and args.wgrad_store.delay_wgrad_compute():
+                args.wgrad_store.put([act_out, grad_output], fc2_wgrad_gemm)
+            else:
+
+                # Call wgrad GEMM now
+                fc2_wgrad, fc2_bias_grad_ = fc2_wgrad_gemm(act_out, grad_output)
+
+                # Update grad bias if needed
+                if fc2_bias_grad is None:
+                    if args.fp8 and args.recipe_float8_block_scaling and fc2_bias is not None:
+                        # BGRAD not fused with GEMM for float8 blockwise gemm.
+                        fc2_bias_grad_ = sum_bias_grad(act_out)
+                    fc2_bias_grad = fc2_bias_grad_
+                del fc2_bias_grad_
+
+        # Deallocate input tensor if permitted
+        if args.wgrad_store is not None and not args.wgrad_store.delay_wgrad_compute():
+            clear_tensor_data(act_out)
+
+        # --------------------------------------------------
+        # Finished FC2 WGRAD...
+        # --------------------------------------------------
+
+        # bias computation
+        act_params = args.activation_params or {}
+        fc1_bias_grad = None
+        fuse_gemm_and_bias_fc1_wgrad = False
+        if args.fc1_grad_output_quantizer is not None:
+            args.fc1_grad_output_quantizer.set_usage(rowwise=True, columnwise=True)
+        if args.bias_gelu_fusion:
+            # Fusion: gemm, bias + gelu
+            assert args.activation == "gelu"
+            assert not args.fp8
+            fc1_bias_grad, dact = bgrad_dgelu_fused(fc2_dgrad, fc1_out_without_bias, fc1_bias)
+            if args.fc1_grad_output_quantizer is not None:
+                dact = args.fc1_grad_output_quantizer(dact)
+        elif args.debug:
+            dact_func = _act_func(args.activation)[1]
+            dact = dact_func(fc2_dgrad, fc1_out.to(args.activation_dtype), None, **act_params)
+            fc1_bias_grad = sum_bias_grad(dact)
+            dact = args.fc1_grad_output_quantizer(dact)
+        elif (
+            args.fp8 and args.recipe_dbias_dact_fusion and _act_func(args.activation)[2] is not None
+        ):
+            # Fusion: gemm, bias + gelu + quantize
+            dbias_dact_quantize_func = _act_func(args.activation)[2]
+            fc1_bias_grad, dact = dbias_dact_quantize_func(
+                fc2_dgrad,
+                fc1_out.to(args.activation_dtype),
+                args.fc1_grad_output_quantizer,
+                **act_params,
+            )  # quantize bgrad gelu fused
+        else:
+            # Fusion: gemm + gelu,
+            if not fc2_dgrad_gemm_gelu_fusion:
+                activation_func_bwd = _act_func(args.activation)[1]
+                dact = activation_func_bwd(
+                    fc2_dgrad, fc1_out.to(args.activation_dtype), None, **act_params
+                )  # activation in high precision
+
+            if args.fp8:
+                # TODO float8 blockwise current scaling (as well as custom quantizers) has no bgrad fusion for now
+                if (
+                    isinstance(
+                        args.fc1_grad_output_quantizer,
+                        (Float8BlockQuantizer, IdentityQuantizer),
+                    )
+                    or args.recipe_custom
+                ):
+                    fc1_bias_grad = sum_bias_grad(dact)
+                    dact = args.fc1_grad_output_quantizer(dact)
+                else:
+                    fc1_bias_grad, dact = tex.bgrad_quantize(dact, args.fc1_grad_output_quantizer)
+            else:
+                fuse_gemm_and_bias_fc1_wgrad = (
+                    True  # fc1_bias_grad is computed later, fused with wgrad gemm for the FC1
+                )
+                # it may  not be calculated in case wgrad is not required.
+                if fc1_bias is not None:
+                    if not args.fc1_weight_requires_grad and args.fc1_bias_requires_grad:
+                        fc1_bias_grad = sum_bias_grad(dact)
+
+        # Overwrite data. Deleting the tensor does not release underlying memory.
+        clear_tensor_data(fc1_out, fc1_out_without_bias)
+
+        # Set UB algo and UB obj for fc1_dgrad/wgrad bulk/pipelined overlap
+        ub_obj_fc1_dgrad = None
+        ub_obj_fc1_wgrad = None
+        ub_type_fc1_dgrad = None
+        ub_type_fc1_wgrad = None
+        fc1_dgrad_shape = inputmat.shape
+        if args.ub_overlap_rs_dgrad:
+            # Overlap DGRAD+RS
+            ub_obj_fc1_dgrad = get_ub("fc1_dgrad", args.fp8)
+            ub_type_fc1_dgrad = tex.CommOverlapType.RS
+        else:
+            if ub_bulk_dgrad:
+                # Overlap ln_out all-gather with DGRAD compute
+                ub_obj_fc1_dgrad = get_ub("fc1_dgrad", args.fp8)
+                ub_type_fc1_dgrad = tex.CommOverlapType.AG
+            if ub_bulk_wgrad:
+                # Overlap FC1 DGRAD reduce-scatter with WGRAD compute
+                ub_obj_fc1_wgrad = get_ub("fc1_wgrad", args.fp8)
+                ub_type_fc1_wgrad = tex.CommOverlapType.RS
+
+        # --------------------------------------------------
+        # FC1 DGRAD
+        # --------------------------------------------------
+
+        # FSDP2: Re-create workspace from all-gathered weight when
+        # workspace was not saved. (Issue #2681)
+        if fc1_weight is None:
+            if isinstance(origin_fc1_weight, QuantizedTensorStorage):
+                fc1_weight = origin_fc1_weight
+            elif args.fc1_weight_quantizer is not None:
+                args.fc1_weight_quantizer.set_usage(rowwise=True, columnwise=True)
+                fc1_weight = args.fc1_weight_quantizer(origin_fc1_weight)
+
+        # Make sure required data is available
+        if args.fc1_weight_quantizer is not None and isinstance(fc1_weight, QuantizedTensorStorage):
+            fc1_weight.update_usage(columnwise_usage=True)
+
+        # Output buffers for Userbuffers reduce-scatter
+        gemm_out = None
+        reduce_scatter_out = None
+        if args.ub_overlap_rs_dgrad:
+            reduce_scatter_out = torch.empty(
+                fc1_dgrad_shape, dtype=args.activation_dtype, device=te_device_type()
+            )
+        if ub_bulk_wgrad:
+            gemm_out = ub_obj_fc1_wgrad.get_buffer(
+                local_chunk=False, shape=(*dact.shape[:-1], fc1_dgrad_shape[-1])
+            )
+
+        # dgrad GEMM
+        gemm_out, *_, reduce_scatter_out = general_gemm(
+            fc1_weight,
+            dact,
+            out=gemm_out,
+            out_dtype=args.activation_dtype,
+            quantization_params=args.fc1_grad_input_quantizer,
+            layout="NN",
+            grad=True,
+            use_split_accumulator=dgrad_use_split_accumulator,
+            ub=ub_obj_fc1_dgrad,
+            ub_type=ub_type_fc1_dgrad,
+            extra_output=reduce_scatter_out,
+            bulk_overlap=ub_bulk_dgrad,
+        )
+
+        # FSDP2: Clear columnwise/transpose caches after FC1 dgrad GEMM
+        # to prevent them from persisting on the all-gathered buffer.
+        # Uses is_fsdp2 (not fsdp2_skip_columnwise) so cleanup runs
+        # even when backward follows gradient-checkpoint recomputation.
+        # (Issues #2681, #2717)
+        if args.is_fsdp2 and isinstance(fc1_weight, QuantizedTensorStorage):
+            clear_columnwise_cache(fc1_weight)
+
+        # Prepare grad input tensor
+        # Note: Perform tensor-parallel communication
+        fc1_dgrad = None
+        fc1_dgrad_work = None
+        if args.ub_overlap_rs_dgrad:
+            # cuBLASMp writes the reduce-scattered dgrad directly into the
+            # GEMM output tensor; Userbuffers uses the extra-output buffer.
+            fc1_dgrad = (
+                gemm_out
+                if ub_obj_fc1_dgrad is not None and ub_obj_fc1_dgrad.with_cublasmp()
+                else reduce_scatter_out
+            )
+        elif ub_bulk_wgrad:
+            fc1_dgrad = ub_obj_fc1_wgrad.get_buffer(local_chunk=True, shape=fc1_dgrad_shape)
+        elif args.set_parallel_mode and not ub_bulk_wgrad:
+            fc1_dgrad = gemm_out
+            if args.sequence_parallel:
+                if args.return_layernorm_output and args.return_layernorm_output_gathered:
+                    fc1_dgrad = fc1_dgrad + args.grad_ln_out
+                fc1_dgrad, fc1_dgrad_work = reduce_scatter_along_first_dim(
+                    fc1_dgrad,
+                    args.tp_group,
+                    async_op=True,
+                )
+            elif args.tensor_parallel:
+                fc1_dgrad, fc1_dgrad_work = allreduce(fc1_dgrad, args.tp_group, async_op=True)
+        else:
+            fc1_dgrad = gemm_out
+
+        # --------------------------------------------------
+        # Finished FC1 DGRAD...
+        # --------------------------------------------------
+
+        # --------------------------------------------------
+        # FC1 WGRAD
+        # --------------------------------------------------
+        fc1_wgrad = None
+        if args.fc1_weight_requires_grad:
+
+            # Prepare input tensor
+            # Note: Synchronize tensor-parallel communication and
+            # make sure required data is available
+            if ln_out_total_work is not None:
+                ln_out_total_work.wait()
+                ln_out_total_work = None
+            if args.fp8 or args.debug:
+                if isinstance(ln_out_total, QuantizedTensorStorage):
+                    ln_out_total.update_usage(columnwise_usage=True)
+                else:
+                    args.fc1_input_quantizer.set_usage(rowwise=False, columnwise=True)
+                    ln_out_total = args.fc1_input_quantizer(ln_out_total)
+
+            # Prepare grad output tensor
+            # Note: Synchronize tensor-parallel communication and
+            # make sure required data is available
+            if args.fp8 or args.debug:
+                if isinstance(dact, QuantizedTensorStorage):
+                    dact.update_usage(columnwise_usage=True)
+                else:
+                    args.fc1_grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
+                    dact = args.fc1_grad_output_quantizer(dact)
+
+            # Output buffer for overlapping grad input
+            # reduce-scatter with wgrad GEMM
+            reduce_scatter_out = None
+            if ub_bulk_wgrad and ub_obj_fc1_wgrad.is_fp8_ubuf():
+                reduce_scatter_out = torch.empty(
+                    fc1_dgrad_shape, dtype=args.activation_dtype, device=te_device_type()
+                )
+
+            # Arguments to include in wgrad GEMM closure
+            fc1_wgrad_gemm_kwargs = {
+                "out_dtype": (
+                    fc1_weight_main_grad.dtype
+                    if args.fuse_wgrad_accumulation
+                    else args.activation_dtype
+                ),
+                "quantization_params": args.fc1_grad_weight_quantizer,
+                "accumulate": (
+                    accumulate_wgrad_into_param_main_grad
+                    if not args.fc1_weight_overwrites_main_grad
+                    else False
+                ),
+                "layout": "NT",
+                "out": fc1_weight_main_grad if args.fuse_wgrad_accumulation else None,
+                "bias": fc1_bias if fuse_gemm_and_bias_fc1_wgrad else None,
+                "use_split_accumulator": wgrad_use_split_accumulator,
+                "grad": fuse_gemm_and_bias_fc1_wgrad,
+                "ub": ub_obj_fc1_wgrad,
+                "ub_type": ub_type_fc1_wgrad,
+                "extra_output": reduce_scatter_out,
+                "bulk_overlap": ub_bulk_wgrad,
+            }
+
+            def fc1_wgrad_gemm(
+                x: torch.Tensor,
+                dy: torch.Tensor,
+                _is_delayed: bool = True,
+            ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                """Perform FC1 WGRAD GEMM
+
+                May be called outside of this function to enable
+                some advanced communication/compute overlapping.
+
+                """
+                dw, db, *_ = general_gemm(x, dy, **fc1_wgrad_gemm_kwargs)
+                return dw, db
+
+            # Choose whether to call wgrad GEMM now or delay
+            if args.wgrad_store is not None and args.wgrad_store.delay_wgrad_compute():
+                if (
+                    fc1_wgrad_gemm_kwargs["ub"] is not None
+                    or fc1_wgrad_gemm_kwargs["ub_type"] is not None
+                    or fc1_wgrad_gemm_kwargs["extra_output"] is not None
+                    or fc1_wgrad_gemm_kwargs["bulk_overlap"]
+                ):
+                    raise NotImplementedError(
+                        "Delayed weight grad computation is not supported "
+                        "with Userbuffers (tensor-parallel communication overlapping)"
+                    )
+                args.wgrad_store.put([ln_out_total, dact], fc1_wgrad_gemm)
+                if fuse_gemm_and_bias_fc1_wgrad:
+                    fc1_bias_grad = None
+            else:
+
+                # Call wgrad GEMM now
+                fc1_wgrad_outputs = fc1_wgrad_gemm(ln_out_total, dact)
+                if fuse_gemm_and_bias_fc1_wgrad:
+                    fc1_wgrad, fc1_bias_grad = fc1_wgrad_outputs
+                else:
+                    fc1_wgrad, _ = fc1_wgrad_outputs
+
+                # Deallocate tensors if permitted
+                clear_tensor_data(dact)
+                if not args.return_layernorm_output_gathered:
+                    clear_tensor_data(ln_out_total)
+
+            # Update grad input if overlapping reduce-scatter with wgrad GEMM
+            if ub_bulk_wgrad:
+                if ub_obj_fc1_wgrad.is_fp8_ubuf():
+                    fc1_dgrad = reduce_scatter_out
+                else:
+                    fc1_dgrad = ub_obj_fc1_wgrad.get_buffer(
+                        local_chunk=True, shape=fc1_dgrad_shape
+                    ).clone()
+
+        # --------------------------------------------------
+        # Finished FC1 WGRAD...
+        # --------------------------------------------------
+
+        # Make sure all tensor-parallel communication is finished
+        if ln_out_total_work is not None:
+            ln_out_total_work.wait()
+            ln_out_total_work = None
+        if fc1_dgrad_work is not None:
+            fc1_dgrad_work.wait()
+            fc1_dgrad_work = None
+
+        # Residual gradient
+        dgrad = fc1_dgrad
+        if args.return_layernorm_output and not args.return_layernorm_output_gathered:
+            dgrad = dgrad + args.grad_ln_out
+
+        # Norm gradient
+        dgamma = None
+        dbeta = None
+        if args.normalization == "LayerNorm":
+            dgrad, dgamma, dbeta = tex.layernorm_bwd(
+                dgrad,
+                inputmat,
+                mu,
+                rsigma,
+                ln_weight,
+                args.bwd_ln_sm_margin,
+                args.zero_centered_gamma,
+            )
+        elif args.normalization == "RMSNorm":
+            dgrad, dgamma = tex.rmsnorm_bwd(
+                dgrad,
+                inputmat,
+                rsigma,
+                ln_weight,
+                args.bwd_ln_sm_margin,
+                args.zero_centered_gamma,
+            )
+            dbeta = None
+    clear_tensor_data(mu, rsigma)
+
+    if args.fc1_weight_requires_grad:
+        # Handle custom DDP from mcore.
+        if args.fuse_wgrad_accumulation and hasattr(
+            fc1_weight_python_object, "grad_added_to_main_grad"
+        ):
+            fc1_weight_python_object.grad_added_to_main_grad = True
+            fc1_wgrad = None
+        elif args.fuse_wgrad_accumulation:
+            fc1_wgrad = None
+    else:
+        fc1_wgrad = None
+
+    if args.fc2_weight_requires_grad:
+        # Handle custom DDP from mcore.
+        if args.fuse_wgrad_accumulation and hasattr(
+            fc2_weight_python_object, "grad_added_to_main_grad"
+        ):
+            fc2_weight_python_object.grad_added_to_main_grad = True
+            fc2_wgrad = None
+        elif args.fuse_wgrad_accumulation:
+            fc2_wgrad = None
+    else:
+        fc2_wgrad = None
+
+    # FIX THIS
+    # Scatter Fp8 tranposed-weight buffers
+    # if args.fp8:
+    #    _fsdp_scatter_tensors(
+    #        args.fsdp_group,
+    #        fc1_weight_fp8 if not isinstance(fc1_weight, Float8Tensor) else None,
+    #        fc2_weight_fp8 if not isinstance(fc2_weight, Float8Tensor) else None,
+    #    )
+    return (
+        dgrad if args.requires_dgrad else None,
+        dgamma,
+        dbeta,
+        fc1_wgrad,
+        fc1_bias_grad if fc1_bias is not None else None,
+        fc2_wgrad,  # pylint: disable=possibly-used-before-assignment
+        fc2_bias_grad,
+    )
+
+
+def _layernorm_mlp_forward_fake(
+    args: LayerNormMLPFwdArgs,
+) -> Tuple[
+    TensorSpec,
+    Optional[TensorSpec],
+    Optional[TensorSpec],
+    Optional[TensorSpec],
+    Optional[Tuple[Any, ...]],
+    Optional[Dict],
+]:
+    """Shape/metadata-only twin of :func:`_layernorm_mlp_forward_impl` for
+    torch.compile (no activation checkpointing: that path falls back to eager)."""
+    assert args.backward_override is None, (
+        "NVTE_BACKWARD_OVERRIDE=high_precision/dequantized is not implemented in LayerNormMLP."
+        " Replace LayerNormMLP with LayerNormLinear + Linear to enable"
+        " high_precision/dequantized backward."
+    )
+    if args.fsdp_group is not None and args.is_grad_enabled:
+        raise NotImplementedError(
+            "Compile-time LayerNormMLP forward does not support manual TE FSDP "
+            "(fsdp_group is not None); use FSDP2 or MCore FSDP."
+        )
+    if args.checkpoint and args.is_grad_enabled:
+        raise NotImplementedError(
+            "Compile-time LayerNormMLP forward does not support activation checkpointing"
+        )
+
+    fc1_weight_quantizer = args.fc1_weight_quantizer
+    fc2_weight_quantizer = args.fc2_weight_quantizer
+    fp8_or_debug = args.fp8 or args.debug
+    bias_gelu_fusion = args.bias_gelu_fusion
+    gemm_gelu_fusion = args.gemm_gelu_fusion
+    device = args.inp.device
+
+    in_features = args.ln_weight.shape[0]
+    fc1_out_features = args.fc1_weight.shape[0]
+    fc2_out_features = args.fc2_weight.shape[0]
+    inp_leading = args.inp.shape[0] if len(args.inp.shape) > 1 else 1
+    gemm_leading_shape = (
+        (inp_leading * args.tp_size, *args.inp.shape[1:-1])
+        if args.sequence_parallel
+        else tuple(args.inp.shape[:-1])
+    )
+    inputmat_aliases_inp = args.inp.dtype == args.activation_dtype
+    ln_weight_aliases = args.ln_weight.dtype == args.activation_dtype
+
+    backwards_needs_fc1_input = args.fc1_weight_requires_grad and args.is_grad_enabled
+
+    # Norm output quantizer usage -- mirrors the impl; the ln_out spec must be
+    # taken now, before the later rowwise-only usage for the all-gather.
+    if args.fp8:
+        if args.fc1_input_quantizer is None:
+            raise ValueError("Missing quantizer for FC1 input tensor")
+        args.fc1_input_quantizer.set_usage(rowwise=True, columnwise=backwards_needs_fc1_input)
+        if args.sequence_parallel and args.fc1_input_quantizer.supports_only_rowwise_all_gather():
+            args.fc1_input_quantizer.set_usage(columnwise=False)
+    custom = is_custom(args.fc1_input_quantizer)
+    hybrid = isinstance(args.fc1_input_quantizer, HybridQuantizer)
+    identity = isinstance(args.fc1_input_quantizer, IdentityQuantizer)
+    with_quantized_norm = (
+        args.fp8
+        and not args.debug
+        and not args.return_layernorm_output
+        and not args.return_layernorm_output_gathered
+        and not custom
+        and not hybrid
+        and not identity
+    )
+    # A custom quantizer's ln_out stays in high precision on the plain
+    # all-gather path (only the gathered copy is quantized).
+    ln_out_quantized = fp8_or_debug and not (
+        args.sequence_parallel and not args.return_layernorm_output_gathered and custom
+    )
+    ln_out, mu, rsigma = fake_norm(
+        args.inp,
+        args.fc1_input_quantizer if with_quantized_norm else None,
+        normalization=args.normalization,
+        dtype=args.activation_dtype,
+    )
+    if ln_out_quantized and not with_quantized_norm:
+        ln_out = TensorSpec(
+            shape=ln_out.shape,
+            dtype=args.activation_dtype,
+            quantizer=args.fc1_input_quantizer,
+            device=device,
+        )
+    if args.sequence_parallel and fp8_or_debug:
+        args.fc1_input_quantizer.set_usage(rowwise=True, columnwise=False)
+    ln_out_return_is_total = args.sequence_parallel and args.return_layernorm_output_gathered
+    ln_out_rebound = ln_out_quantized and not with_quantized_norm
+
+    # ------------------------------------------------------
+    # Weights -- mirror ``quantize_weight`` / ``cast_if_needed``.
+    # ------------------------------------------------------
+    new_fc1_weight_workspace = None
+    new_fc2_weight_workspace = None
+    if fp8_or_debug:
+        if args.fc1_weight.is_quantized and not args.debug:
+            fc1_weight_quantizer = args.fc1_weight.quantizer
+        elif fc1_weight_quantizer is not None:
+            fc1_weight_quantizer.set_usage(
+                rowwise=True, columnwise=args.is_grad_enabled and not args.is_fsdp2
+            )
+        if args.fc2_weight.is_quantized and not args.debug:
+            fc2_weight_quantizer = args.fc2_weight.quantizer
+        elif fc2_weight_quantizer is not None:
+            fc2_weight_quantizer.set_usage(
+                rowwise=True, columnwise=args.is_grad_enabled and not args.is_fsdp2
+            )
+        fc1_weight_final, new_fc1_weight_workspace, fc1_wt_alias = fake_quantized_weight(
+            args.fc1_weight,
+            fc1_weight_quantizer,
+            args.fc1_weight_workspace,
+            activation_dtype=args.activation_dtype,
+            cache_weight=args.cache_weight,
+        )
+        fc2_weight_final, new_fc2_weight_workspace, fc2_wt_alias = fake_quantized_weight(
+            args.fc2_weight,
+            fc2_weight_quantizer,
+            args.fc2_weight_workspace,
+            activation_dtype=args.activation_dtype,
+            cache_weight=args.cache_weight,
+        )
+        fc1_wt_alias = (
+            None if fc1_wt_alias is None else fc1_wt_alias.replace("weight", "fc1_weight")
+        )
+        fc2_wt_alias = (
+            None if fc2_wt_alias is None else fc2_wt_alias.replace("weight", "fc2_weight")
+        )
+    else:
+        fc1_weight_final = TensorSpec(
+            shape=tuple(args.fc1_weight.shape),
+            dtype=args.activation_dtype,
+            device=args.fc1_weight.device,
+        )
+        fc2_weight_final = TensorSpec(
+            shape=tuple(args.fc2_weight.shape),
+            dtype=args.activation_dtype,
+            device=args.fc2_weight.device,
+        )
+        fc1_wt_alias = "fc1_weight" if args.fc1_weight.dtype == args.activation_dtype else None
+        fc2_wt_alias = "fc2_weight" if args.fc2_weight.dtype == args.activation_dtype else None
+
+    # Bias cast: cuBLAS has no FP8 GEMM with FP32 bias.
+    bias_dtype = args.activation_dtype
+    if fp8_or_debug and args.activation_dtype == torch.float32:
+        bias_dtype = torch.bfloat16
+    fc1_bias_aliases = args.fc1_bias is not None and args.fc1_bias.dtype == bias_dtype
+    fc2_bias_aliases = args.fc2_bias is not None and args.fc2_bias.dtype == bias_dtype
+
+    # ------------------------------------------------------
+    # FC1 GEMM + activation (see the impl for the fusion rules).
+    # ------------------------------------------------------
+    if args.activation != "gelu":
+        gemm_gelu_fusion = bias_gelu_fusion = False
+    else:
+        if args.fp8:
+            assert not bias_gelu_fusion, "Bias gelu fusion is supported only for full precision"
+        else:
+            gemm_gelu_fusion = True
+        if gemm_gelu_fusion and bias_gelu_fusion:
+            gemm_gelu_fusion = False
+    if args.debug:
+        gemm_gelu_fusion = False
+    fc1_out = None
+    fc1_out_without_bias = None
+    if bias_gelu_fusion:
+        fc1_out_without_bias = TensorSpec(
+            shape=(*gemm_leading_shape, fc1_out_features),
+            dtype=args.activation_dtype,
+            device=device,
+        )
+    else:
+        # generic_gemm stores the pre-GELU auxiliary output in the bias dtype
+        # for low-precision inputs, defaulting to BF16 when there is no bias.
+        fc1_out_dtype = args.activation_dtype
+        if gemm_gelu_fusion and args.fp8:
+            fc1_out_dtype = bias_dtype if args.fc1_bias is not None else torch.bfloat16
+        fc1_out = TensorSpec(
+            shape=(*gemm_leading_shape, fc1_out_features),
+            dtype=fc1_out_dtype,
+            device=device,
+        )
+    act_out = fake_activation(
+        fc1_out_without_bias if bias_gelu_fusion else fc1_out,
+        args.fc2_input_quantizer if fp8_or_debug else None,
+        gated=args.activation in _GATED_ACTIVATIONS,
+        dtype=args.activation_dtype,
+    )
+    if args.fc2_output_quantizer is not None:
+        args.fc2_output_quantizer.set_usage(rowwise=True, columnwise=False)
+
+    # ------------------------------------------------------
+    # Outputs.
+    # ------------------------------------------------------
+    requires_grad = args.is_grad_enabled and args.any_requires_grad()
+    out_leading = inp_leading
+    if args.sequence_parallel and not args.set_parallel_mode:
+        out_leading = inp_leading * args.tp_size
+    fc2_out = TensorSpec(
+        shape=(
+            (fc2_out_features,)
+            if len(args.inp.shape) == 1
+            else (out_leading, *tuple(args.inp.shape[1:-1]), fc2_out_features)
+        ),
+        dtype=args.activation_dtype,
+        quantizer=args.fc2_output_quantizer,
+        requires_grad=requires_grad,
+        device=device,
+    )
+    ln_out_for_return = None
+    if args.return_layernorm_output:
+        ln_leading = inp_leading
+        if ln_out_return_is_total:
+            ln_leading = inp_leading * args.tp_size
+        ln_out_for_return = TensorSpec(
+            shape=(
+                (ln_leading, *tuple(args.inp.shape[1:]))
+                if len(args.inp.shape) > 1
+                else (in_features,)
+            ),
+            dtype=args.activation_dtype,
+            requires_grad=requires_grad,
+            device=device,
+        )
+
+    # ------------------------------------------------------
+    # Backward state -- saved-tensor layout (see the impl).
+    # ------------------------------------------------------
+    tensors_to_save_from_forward = None
+    ctx_attrs = None
+    if args.is_grad_enabled:
+        if not args.fc1_weight_requires_grad:
+            ln_out = None
+        if not args.fc2_weight_requires_grad:
+            act_out = None
+        fc1_wt_save = fc1_weight_final
+        fc2_wt_save = fc2_weight_final
+        if args.is_fsdp2:
+            if fc1_wt_alias != "fc1_weight":
+                fc1_wt_save, fc1_wt_alias = None, None
+            if fc2_wt_alias != "fc2_weight":
+                fc2_wt_save, fc2_wt_alias = None, None
+        ln_out_alias = (
+            "ln_out"
+            if args.return_layernorm_output
+            and ln_out is not None
+            and not ln_out_return_is_total
+            and not ln_out_rebound
+            else None
+        )
+        saved_tensor_aliases = (
+            "inp" if inputmat_aliases_inp else None,
+            "ln_weight" if ln_weight_aliases else None,
+            ln_out_alias,
+            fc1_wt_alias,
+            "fc1_weight",
+            "fc1_bias" if fc1_bias_aliases else None,
+            None,
+            None,
+            None,
+            fc2_wt_alias,
+            "fc2_weight",
+            "fc2_bias" if fc2_bias_aliases else None,
+            None,
+            None,
+        )
+        saved = (
+            TensorSpec(shape=tuple(args.inp.shape), dtype=args.activation_dtype, device=device),
+            TensorSpec(
+                shape=tuple(args.ln_weight.shape), dtype=args.activation_dtype, device=device
+            ),
+            ln_out,
+            fc1_wt_save,
+            None,
+            (
+                None
+                if args.fc1_bias is None
+                else TensorSpec(shape=tuple(args.fc1_bias.shape), dtype=bias_dtype, device=device)
+            ),
+            fc1_out,
+            fc1_out_without_bias,
+            act_out,
+            fc2_wt_save,
+            None,
+            (
+                None
+                if args.fc2_bias is None
+                else TensorSpec(shape=tuple(args.fc2_bias.shape), dtype=bias_dtype, device=device)
+            ),
+            mu,
+            rsigma,
+        )
+        tensors_to_save_from_forward = tuple(
+            None if alias is not None else spec for alias, spec in zip(saved_tensor_aliases, saved)
+        )
+        ctx_attrs = {
+            "saved_tensor_aliases": saved_tensor_aliases,
+            "fsdp_shapes": None,
+            "is_recomputation": False,
+        }
+
+    return (
+        fc2_out,
+        ln_out_for_return,
+        new_fc1_weight_workspace,
+        new_fc2_weight_workspace,
+        tensors_to_save_from_forward,
+        ctx_attrs,
+    )
+
+
+def _layernorm_mlp_backward_fake(
+    args: LayerNormMLPBwdArgs,
+) -> Tuple[Optional[TensorSpec], ...]:
+    """Allocation-free fake of :func:`_layernorm_mlp_backward_impl` on
+    ``TensorSpec``. Returns ``(dgrad, dgamma, dbeta, fc1_wgrad, fc1_bias_grad,
+    fc2_wgrad, fc2_bias_grad)`` specs with rank-local shapes."""
+    if args.fsdp_group is not None:
+        raise NotImplementedError(
+            "Fake LayerNormMLP backward does not support manual TE FSDP "
+            "(fsdp_group is not None); use FSDP2 or MCore FSDP."
+        )
+    out_dtype = args.activation_dtype
+    device = args.grad_output.device
+    in_features = args.ln_weight.shape[-1]
+    fc1_out_features = args.fc1_weight.shape[0]
+    fc2_out_features, act_features = args.fc2_weight.shape
+
+    if args.fc1_grad_output_quantizer is not None:
+        args.fc1_grad_output_quantizer.set_usage(rowwise=True, columnwise=True)
+
+    dgrad = None
+    if args.requires_dgrad:
+        dgrad = TensorSpec(
+            shape=args.inputmat.shape,
+            dtype=out_dtype,
+            device=device,
+        )
+
+    # The norm backward always runs; its grads take the saved (cast) ln_weight dtype.
+    dgamma = TensorSpec(shape=(in_features,), dtype=args.ln_weight.dtype, device=device)
+    dbeta = None
+    if args.normalization == "LayerNorm":
+        dbeta = TensorSpec(shape=(in_features,), dtype=args.ln_weight.dtype, device=device)
+
+    fc1_wgrad = None
+    if args.fc1_weight_requires_grad and not args.fuse_wgrad_accumulation:
+        fc1_wgrad = TensorSpec(
+            shape=(fc1_out_features, in_features),
+            dtype=out_dtype,
+            quantizer=args.fc1_grad_weight_quantizer,
+            device=device,
+        )
+    fc1_bias_grad = None
+    # FP8, debug and the fused bias-gelu path always produce it; in high
+    # precision it is fused into the FC1 wgrad GEMM or summed when only the
+    # bias needs a grad.
+    if args.fc1_bias is not None and any(
+        (
+            args.fp8,
+            args.debug,
+            args.bias_gelu_fusion,
+            args.fc1_weight_requires_grad,
+            args.fc1_bias_requires_grad,
+        )
+    ):
+        fc1_bias_grad = TensorSpec(shape=(fc1_out_features,), dtype=out_dtype, device=device)
+
+    fc2_wgrad = None
+    if args.fc2_weight_requires_grad and not args.fuse_wgrad_accumulation:
+        fc2_wgrad = TensorSpec(
+            shape=(fc2_out_features, act_features),
+            dtype=out_dtype,
+            quantizer=args.fc2_grad_weight_quantizer,
+            device=device,
+        )
+    fc2_bias_grad = None
+    fp8_bwd = args.fp8 and args.backward_override is None
+    if args.use_bias and (args.fc2_weight_requires_grad or fp8_bwd):
+        fc2_bias_grad = TensorSpec(shape=(fc2_out_features,), dtype=out_dtype, device=device)
+
+    return dgrad, dgamma, dbeta, fc1_wgrad, fc1_bias_grad, fc2_wgrad, fc2_bias_grad
+
+
+# Custom op used under ``torch.compile``.
+_layernorm_mlp_op = register_custom_op_with_autograd(
+    op_name="layernorm_mlp",
+    input_tensors_for_grad=[
+        "inp",
+        "ln_weight",
+        "ln_bias",
+        "fc1_weight",
+        "fc1_bias",
+        "fc2_weight",
+        "fc2_bias",
+    ],
+    fwd_arg_type=LayerNormMLPFwdArgs,
+    fwd_impl=_layernorm_mlp_forward_impl,
+    fwd_fake_impl=_layernorm_mlp_forward_fake,
+    setup_context=_layernorm_mlp_setup_ctx,
+    bwd_arg_type=LayerNormMLPBwdArgs,
+    bwd_impl=_layernorm_mlp_backward_impl,
+    bwd_fake_impl=_layernorm_mlp_backward_fake,
+)
 
 
 class _LayerNormMLP(torch.autograd.Function):
@@ -174,1656 +2458,113 @@ class _LayerNormMLP(torch.autograd.Function):
     """
 
     @staticmethod
-    def _forward(
-        ctx,
-        inp: torch.Tensor,
-        ln_weight: torch.Tensor,
-        ln_bias: torch.Tensor,
-        fc1_weight: torch.Tensor,
-        fc1_weight_workspace: Optional[torch.Tensor],
-        fc1_bias: torch.Tensor,
-        fc2_weight: torch.Tensor,
-        fc2_weight_workspace: Optional[torch.Tensor],
-        fc2_bias: torch.Tensor,
-        non_tensor_args: Tuple,
-    ) -> Union[Tuple[torch.Tensor, ...], torch.Tensor]:
-        # pylint: disable=missing-function-docstring
-
-        # Reduce number of arguments to autograd function in order
-        # to reduce CPU overhead due to pytorch arg checking.
-        (
-            eps,
-            is_first_microbatch,
-            fp8,
-            fp8_calibration,
-            wgrad_store,
-            fuse_wgrad_accumulation,
-            fc1_input_quantizer,
-            fc1_weight_quantizer,
-            fc1_output_quantizer,
-            fc1_grad_input_quantizer,
-            fc1_grad_weight_quantizer,
-            fc1_grad_output_quantizer,
-            fc2_input_quantizer,
-            fc2_weight_quantizer,
-            fc2_output_quantizer,
-            fc2_grad_input_quantizer,
-            fc2_grad_weight_quantizer,
-            fc2_grad_output_quantizer,
-            cpu_offloading,
-            tp_group,
-            tp_size,
-            sequence_parallel,
-            tensor_parallel,
-            activation_dtype,
-            return_layernorm_output,
-            return_layernorm_output_gathered,
-            bias_gelu_fusion,
-            set_parallel_mode,
-            is_grad_enabled,
-            fwd_ln_sm_margin,
-            bwd_ln_sm_margin,
-            zero_centered_gamma,
-            activation,
-            activation_params,
-            normalization,
-            ub_overlap_ag,
-            ub_overlap_rs,
-            ub_overlap_rs_dgrad,
-            ub_bulk_wgrad,
-            ub_bulk_dgrad,
-            gemm_gelu_fusion,
-            fsdp_group,
-            fp8_meta,
-            cache_weight,
-            skip_fp8_weight_update,
-            symmetric_ar_type,
-            checkpoint,
-            debug,
-            is_fsdp2,
-            recompute_for_bwd,
-        ) = non_tensor_args
-        if fp8:
-            backward_override = FP8GlobalStateManager.get_fp8_recipe().backward_override
-        else:
-            backward_override = None
-        assert backward_override is None, (
-            "NVTE_BACKWARD_OVERRIDE=high_precision/dequantized is not implemented in LayerNormMLP."
-            " Replace LayerNormMLP with LayerNormLinear + Linear to enable"
-            " high_precision/dequantized backward."
-        )
-
-        # if grad is enabled and this is not the bwd stage, we must save this so bwd knows which path to take
-        if is_grad_enabled and not recompute_for_bwd:
-            ctx.checkpoint = checkpoint
-            if checkpoint:
-                # save the state of autocast and quantizers for recomputation
-                ctx.autocast_state = FP8GlobalStateManager.get_autocast_state()
-                if (
-                    fp8
-                    and FP8GlobalStateManager.get_fp8_recipe().__class__.__name__
-                    == "DelayedScaling"
-                ):  # only applicable for delayed scaling
-                    FP8GlobalStateManager.copy_forward_fp8_meta_tensors_for_recompute(
-                        fp8_meta
-                    )  # to restore quantizers during recomputation
-                # save the rng states
-                ctx.cpu_rng_state = torch.get_rng_state()
-                ctx.cuda_rng_state = _get_cuda_rng_state()
-
-        # whether to save activations regularly, or save inputs for recomputation in bwd
-        save_for_checkpoint = checkpoint and is_grad_enabled and not recompute_for_bwd
-
-        # whether we are in the forward stage, or recomputing in the bwd stage (false if not checkpointing)
-        is_recomputation = checkpoint and is_grad_enabled and recompute_for_bwd
-
-        # save the initial state for recomputation by bwd
-        if save_for_checkpoint:
-
-            # save tensors
-            tensors_to_save, tensor_objects = prepare_for_saving(
-                inp,
-                ln_weight,
-                ln_bias,
-                fc1_weight,
-                fc1_bias,
-                fc2_weight,
-                fc2_bias,
-            )
-            ctx.save_for_backward(*tensors_to_save)
-            ctx.tensor_objects = tensor_objects
-
-            ctx.other_args = {
-                "eps": eps,
-                "is_first_microbatch": is_first_microbatch,
-                "fp8": fp8,
-                "fp8_calibration": fp8_calibration,
-                "wgrad_store": wgrad_store,
-                "fuse_wgrad_accumulation": fuse_wgrad_accumulation,
-                "fc1_input_quantizer": fc1_input_quantizer,
-                "fc1_weight_quantizer": fc1_weight_quantizer,
-                "fc1_output_quantizer": fc1_output_quantizer,
-                "fc1_grad_input_quantizer": fc1_grad_input_quantizer,
-                "fc1_grad_weight_quantizer": fc1_grad_weight_quantizer,
-                "fc1_grad_output_quantizer": fc1_grad_output_quantizer,
-                "fc2_input_quantizer": fc2_input_quantizer,
-                "fc2_weight_quantizer": fc2_weight_quantizer,
-                "fc2_output_quantizer": fc2_output_quantizer,
-                "fc2_grad_input_quantizer": fc2_grad_input_quantizer,
-                "fc2_grad_weight_quantizer": fc2_grad_weight_quantizer,
-                "fc2_grad_output_quantizer": fc2_grad_output_quantizer,
-                "cpu_offloading": cpu_offloading,
-                "tp_group": tp_group,
-                "tp_size": tp_size,
-                "sequence_parallel": sequence_parallel,
-                "tensor_parallel": tensor_parallel,
-                "activation_dtype": activation_dtype,
-                "return_layernorm_output": return_layernorm_output,
-                "return_layernorm_output_gathered": return_layernorm_output_gathered,
-                "bias_gelu_fusion": bias_gelu_fusion,
-                "set_parallel_mode": set_parallel_mode,
-                "is_grad_enabled": is_grad_enabled,
-                "fwd_ln_sm_margin": fwd_ln_sm_margin,
-                "bwd_ln_sm_margin": bwd_ln_sm_margin,
-                "zero_centered_gamma": zero_centered_gamma,
-                "activation": activation,
-                "activation_params": activation_params,
-                "normalization": normalization,
-                "ub_overlap_ag": ub_overlap_ag,
-                "ub_overlap_rs": ub_overlap_rs,
-                "ub_overlap_rs_dgrad": ub_overlap_rs_dgrad,
-                "ub_bulk_wgrad": ub_bulk_wgrad,
-                "ub_bulk_dgrad": ub_bulk_dgrad,
-                "gemm_gelu_fusion": gemm_gelu_fusion,
-                "fsdp_group": fsdp_group,
-                "fp8_meta": fp8_meta,
-                "cache_weight": False,
-                "skip_fp8_weight_update": skip_fp8_weight_update,
-                "symmetric_ar_type": symmetric_ar_type,
-                "checkpoint": checkpoint,
-                "debug": debug,
-                "is_fsdp2": is_fsdp2,
-                "recompute_for_bwd": True,  # set this to true for recomputation phase
-            }
-        # Make sure input dimensions are compatible
-        in_features, inp_shape = ln_weight.numel(), inp.shape
-        assert inp_shape[-1] == in_features, "GEMM not possible"
-        inputmat = inp.view((-1, in_features))
-        if fp8:
-            assert_dim_for_fp8_exec(inputmat, fc1_weight, fc2_weight)
-
-        activation_func = _act_func(
-            activation, FP8GlobalStateManager.get_fp8_recipe() if fp8 else None
-        )[0]
-
-        # Cast for native AMP
-        inputmat = cast_if_needed(inputmat, activation_dtype)
-        ln_weight = cast_if_needed(ln_weight, activation_dtype)
-        if ln_bias is not None:
-            ln_bias = cast_if_needed(ln_bias, activation_dtype)
-        if is_cpu_offload_enabled():
-            start_offload(inputmat)
-
-        tp_world_size = get_distributed_world_size(tp_group)
-
-        # bwd needs fc1 input when grad is enabled, fc1 needs grad, and either
-        # 1) no checkpointing
-        # or 2) doing the recomputation with checkpointing
-        backwards_needs_fc1_input = fc1_weight.requires_grad and (
-            (is_grad_enabled and not checkpoint) or is_recomputation
-        )
-
-        device = inp.device
-
-        # Configure Userbuffers communication (comm+GEMM overlap)
-        if debug:  # turn off userbuffers in debug mode
-            ub_overlap_ag = False
-            ub_overlap_rs = False
-            ub_overlap_rs_dgrad = False
-            ub_bulk_wgrad = False
-            ub_bulk_dgrad = False
-        ub_overlap_ag = ub_overlap_ag and is_grad_enabled and not return_layernorm_output_gathered
-        ub_overlap_rs = ub_overlap_rs and is_grad_enabled
-
-        # Choose whether to use GEMM kernel with split accumulator
-        use_split_accumulator = _2X_ACC_FPROP
-        if fp8:
-            recipe = FP8GlobalStateManager.get_fp8_recipe()
-            if hasattr(recipe, "fp8_gemm_fprop"):
-                use_split_accumulator = recipe.fp8_gemm_fprop.use_split_accumulator
-
-        # Configure quantizer for norm output
-        if fp8:
-            if fc1_input_quantizer is None:
-                raise ValueError("Missing quantizer for FC1 input tensor")
-            fc1_input_quantizer.set_usage(rowwise=True, columnwise=backwards_needs_fc1_input)
-            if sequence_parallel and fc1_input_quantizer.supports_only_rowwise_all_gather():
-                # All-gather is not supported with FP8 column-wise data
-                fc1_input_quantizer.set_usage(columnwise=False)
-            # Amax reduction group for the FC1 input quantizer (column-parallel sequence parallel)
-            set_quantizer_amax_reduction_group(
-                fc1_input_quantizer,
-                tp_group if (sequence_parallel and set_parallel_mode) else None,
-            )
-
-        # for fp8 DelayedScaling: layernorm output = FP8
-        #                   only output of the linear is returned
-        # for return_layernorm_output: layernorm output = High precision, then cast to FP8
-        #                              high precision layernorm output and output of the linear are returned
-        # for debug: : layernorm output = High precision to enable processing of this norm
-
-        custom = is_custom(fc1_input_quantizer)
-        with_quantized_norm = (
-            fp8
-            and not debug
-            and not return_layernorm_output
-            and not return_layernorm_output_gathered
-            and not custom
-        )
-
-        # Apply normalization
-        ln_out, mu, rsigma = apply_normalization(
-            inputmat,
-            None,  # ln_out
-            ln_weight,
-            ln_bias,
-            eps,
-            fc1_input_quantizer if with_quantized_norm else None,
-            inputmat.dtype,
-            normalization,
-            fwd_ln_sm_margin,
-            zero_centered_gamma,
-        )
-        ln_out_return = None
-
-        # do not return layernorm output unless 1) no checkpointing or 2) checkpointing but not recomputing
-        if (return_layernorm_output or return_layernorm_output_gathered) and not is_recomputation:
-            ln_out_return = ln_out
-
-        # Prepare GEMM input
-        # Note: Cast to expected dtype and perform tensor-parallel communication
-        ln_out_total = None
-        ub_obj_lnout = None
-        if sequence_parallel:
-
-            # do not return ln output if checkpointing and in recomputation, not necessary
-            if return_layernorm_output_gathered and not is_recomputation:
-                # Perform all-gather in high precision if gathered
-                # norm output will be returned
-                ln_out_total, _ = gather_along_first_dim(ln_out, tp_group)
-                ln_out_return = ln_out_total
-                if fp8 or debug:
-                    ln_out = fc1_input_quantizer(ln_out)
-                    fc1_input_quantizer.set_usage(rowwise=True, columnwise=False)
-                    ln_out_total = fc1_input_quantizer(ln_out_total)
-            else:
-                quantizer = None
-                if fp8 or debug:
-                    quantizer = fc1_input_quantizer
-                    # custom recipe doesn't need to support quantized AG
-                    if not with_quantized_norm and not custom:
-                        ln_out = fc1_input_quantizer(ln_out)
-                    fc1_input_quantizer.set_usage(rowwise=True, columnwise=False)
-                if ub_overlap_ag:
-                    # Copy into Userbuffers buffer
-                    ub_obj_lnout = get_ub("fc1_fprop", fp8)
-                    ln_out_total, _ = fill_userbuffers_buffer_for_all_gather(
-                        ub_obj_lnout,
-                        ln_out,
-                        quantizer,
-                        tp_group,
-                    )
-                else:
-                    # All-gather with NCCL
-                    ln_out_total, _ = gather_along_first_dim(
-                        ln_out,
-                        tp_group,
-                        quantizer=quantizer,
-                    )
-        else:
-            if (fp8 or debug) and not with_quantized_norm:
-                ln_out = fc1_input_quantizer(ln_out)
-            ln_out_total = ln_out
-
-        # Cast weights to expected dtype
-        new_fc1_weight_workspace = None
-        new_fc2_weight_workspace = None
-        fc1_weight_final = fc1_weight
-        fc2_weight_final = fc2_weight
-        # FSDP2: Skip columnwise/transpose creation during forward (not
-        # recompute) to avoid accumulating FP8 caches across layers.
-        # Backward's FSDP2 all-gather will recreate them. (Issue #2681)
-        fsdp2_skip_columnwise = is_fsdp2 and not is_recomputation
-        if fp8 or debug:
-            update_ws = is_first_microbatch is None or is_first_microbatch
-            # If weight is already quantized, weight._quantizer is its true quantizer.
-            # for debug mode we create quantizer every iteration, thus we need to set the quantizer states
-            if isinstance(fc1_weight, QuantizedTensorStorage) and not debug:
-                fc1_weight_quantizer = fc1_weight._quantizer
-            elif fc1_weight_quantizer is not None:
-                fc1_weight_quantizer.set_usage(
-                    rowwise=True,
-                    columnwise=is_grad_enabled and not fsdp2_skip_columnwise,
-                )
-
-            if isinstance(fc2_weight, QuantizedTensorStorage) and not debug:
-                fc2_weight_quantizer = fc2_weight._quantizer
-            elif fc2_weight_quantizer is not None:
-                fc2_weight_quantizer.set_usage(
-                    rowwise=True,
-                    columnwise=is_grad_enabled and not fsdp2_skip_columnwise,
-                )
-
-            fc1_weight_final, new_fc1_weight_workspace = quantize_weight(
-                tensor=fc1_weight,
-                quantizer=fc1_weight_quantizer,
-                workspace=fc1_weight_workspace,
-                update_workspace=update_ws,
-                skip_update_flag=skip_fp8_weight_update,
-                fsdp_group=fsdp_group,
-                workspace_dtype=activation_dtype,
-                cache=cache_weight,
-            )
-            fc2_weight_final, new_fc2_weight_workspace = quantize_weight(
-                tensor=fc2_weight,
-                quantizer=fc2_weight_quantizer,
-                workspace=fc2_weight_workspace,
-                update_workspace=update_ws,
-                skip_update_flag=skip_fp8_weight_update,
-                fsdp_group=fsdp_group,
-                workspace_dtype=activation_dtype,
-                cache=cache_weight,
-            )
-            fc1_weight_final.update_usage(rowwise_usage=True)
-            fc2_weight_final.update_usage(rowwise_usage=True)
-        else:
-            fc1_weight_final = cast_if_needed(fc1_weight_final, activation_dtype)
-            fc2_weight_final = cast_if_needed(fc2_weight_final, activation_dtype)
-
-        # Cast biases to expected dtype
-        bias_dtype = activation_dtype
-        if needs_quantized_gemm(ln_out_total) and activation_dtype == torch.float32:
-            # cuBLAS does not support FP8 GEMM with FP32 bias, so we cast to BF16
-            bias_dtype = torch.bfloat16
-        if fc1_bias is not None:
-            fc1_bias = cast_if_needed(fc1_bias, bias_dtype)
-        if fc2_bias is not None:
-            fc2_bias = cast_if_needed(fc2_bias, bias_dtype)
-
-        # Calibrate quantizers if needed
-        if not fp8 and fp8_calibration:
-            if fc1_input_quantizer is not None:
-                fc1_input_quantizer.calibrate(ln_out_total)
-            if fc1_weight_quantizer is not None:
-                fc1_weight_quantizer.calibrate(fc1_weight)
-
-        # ------------------------------------------------------
-        # FC1 GEMM
-        # ------------------------------------------------------
-
-        # There are 2 fusions possible:
-        # - gemm_gelu_fusion - default for full precision, optional for fp8 - need to turn on gemm_gelu_fusion,
-        # - bias_gelu_fusion - only for full precision.
-        # If both gemm_gelu_fusion and bias_gelu_fusion are enabled, only bias_gelu_fusion will be performer
-        if activation != "gelu":
-            # blockwise scaled gemms don't support gemm_gelu_fusion in fwd.
-            gemm_gelu_fusion = bias_gelu_fusion = False
-        else:
-            if fp8:
-                assert not bias_gelu_fusion, "Bias gelu fusion is supported only for full precision"
-            else:
-                gemm_gelu_fusion = True
-            if gemm_gelu_fusion and bias_gelu_fusion:
-                gemm_gelu_fusion = False
-        if debug:
-            gemm_gelu_fusion = False
-        fc1_outputs = general_gemm(
-            fc1_weight_final,
-            ln_out_total,
-            quantization_params=(
-                fc2_input_quantizer
-                if gemm_gelu_fusion
-                else fc1_output_quantizer  # fused gelu output is in fp8
-            ),
-            out_dtype=activation_dtype,
-            bias=(
-                fc1_bias if not bias_gelu_fusion else None
-            ),  # otherwise bias is added later (fused with gelu)
-            gelu=gemm_gelu_fusion,
-            use_split_accumulator=use_split_accumulator,
-            ub=ub_obj_lnout,
-            ub_type=tex.CommOverlapType.AG if ub_overlap_ag else None,
-        )
-
-        # ------------------------------------------------------
-        # Finished FC1 GEMM...
-        # ------------------------------------------------------
-
-        # Deallocate FC1 GEMM input tensor if no longer needed
-        # first part of if statement means that we only clear ln_out_total if
-        # 1) checkpointing and not recomputing (in the forward stage, not bwd recompute stage)
-        # 2) not checkpointing and grad disabled
-        # The `is not ln_out` guard avoids clearing the bwd-saved tensor when
-        # ln_out_total aliases ln_out (cuBLASMp AG-fprop path).
-        if (
-            ((checkpoint and not is_recomputation) or not is_grad_enabled)
-            and ln_out_total is not ln_out_return
-            and ln_out_total is not ln_out
-        ):
-            clear_tensor_data(ln_out_total)
-
-        # ACTIVATION - sometimes activation is fused with the GEMM above.
-
-        fc1_out_without_bias = None
-        act_params = activation_params or {}
-
-        if bias_gelu_fusion:
-            fc1_out = None
-            fc1_out_without_bias, *_ = fc1_outputs
-            act_out = bias_gelu_fused(fc1_out_without_bias, fc1_bias)
-        elif gemm_gelu_fusion:
-            act_out, _, fc1_out, _ = fc1_outputs
-        elif debug:
-            fc1_out, *_ = fc1_outputs
-            act_out = activation_func(fc1_out, None, **act_params)
-            act_out = fc2_input_quantizer(act_out)
-        else:
-            fc1_out, *_ = fc1_outputs
-            if fp8:
-                recipe = FP8GlobalStateManager.get_fp8_recipe()
-                if recipe.float8_block_scaling():
-                    # tex.quantize does not support GELU fusion for blockwise
-                    act_out = activation_func(fc1_out, None, **act_params)
-                    act_out = tex.quantize(act_out, fc2_input_quantizer)
-                elif recipe.custom():
-                    # tex.quantize does not support custom quantizers
-                    act_out = activation_func(fc1_out, None, **act_params)
-                    act_out = fc2_input_quantizer(act_out)
-                else:
-                    act_out = activation_func(fc1_out, fc2_input_quantizer, **act_params)
-            else:
-                if fp8_calibration:
-                    act_out = activation_func(fc1_out, None, **act_params)
-                else:
-                    act_out = activation_func(fc1_out, fc2_input_quantizer, **act_params)
-
-        if not fp8 and fp8_calibration:
-            if fc2_input_quantizer is not None:
-                fc2_input_quantizer.calibrate(act_out)
-
-        # we want to skip fc2 computation if we are checkpointing and recomputing,
-        # otherwise we compute fc2
-        if not (is_recomputation and checkpoint):
-
-            # if we get to this point, we know this is not bwd recomputation
-            # so we must be in the fwd
-            # now is_grad_enabled can be true or false
-            # if false, can safely delete
-            # if true, we can only delete if checkpoint is true, since we will recompute anyways,
-            # otherwise, checkpoint is false, so cant delete
-            if (
-                checkpoint or not is_grad_enabled
-            ):  # we can safely get rid of these if this is the case
-                clear_tensor_data(fc1_out)
-
-            if not fp8 and fp8_calibration:
-
-                if fc2_weight_quantizer is not None:
-                    fc2_weight_quantizer.calibrate(fc2_weight)
-
-            # Configure Userbuffers reduce-scatter if needed
-            ub_obj_fc2out = None
-            reduce_scatter_out = None
-            if ub_overlap_rs:
-                ub_obj_fc2out = get_ub("fc2_fprop", fp8)
-                dim_size = list(act_out.size())
-                dim_size[0] //= tp_world_size
-                dim_size[-1] = fc2_weight.size(0)
-                reduce_scatter_out = torch.empty(dim_size, dtype=activation_dtype, device=device)
-
-            # ------------------------------------------------------
-            # FC2 GEMM
-            # ------------------------------------------------------
-            gemm_out, *_, reduce_scatter_out = general_gemm(
-                fc2_weight_final,
-                act_out,
-                out_dtype=activation_dtype,
-                bias=fc2_bias,
-                quantization_params=fc2_output_quantizer,
-                use_split_accumulator=use_split_accumulator,
-                ub=ub_obj_fc2out,
-                ub_type=tex.CommOverlapType.RS if ub_overlap_rs else None,
-                extra_output=reduce_scatter_out,
-            )
-            # ------------------------------------------------------
-            # Finished FC2 GEMM...
-            # ------------------------------------------------------
-
-            # Deallocate tensors if no longer needed, again, can safely deallocate
-            if checkpoint or not is_grad_enabled:  # same logic as last clear_tensor_data block
-                clear_tensor_data(act_out, fc1_out_without_bias, fc1_out)
-
-            # Prepare output tensor
-            # Note: Perform tensor-parallel communication if needed
-            fc2_out = None
-            if ub_overlap_rs:
-                # cuBLASMp writes the reduce-scattered output directly into the
-                # GEMM output tensor; Userbuffers writes it into the extra-output buffer.
-                fc2_out = (
-                    gemm_out
-                    if ub_obj_fc2out is not None and ub_obj_fc2out.with_cublasmp()
-                    else reduce_scatter_out
-                )
-            elif set_parallel_mode and sequence_parallel:
-                fc2_out, _ = reduce_scatter_along_first_dim(gemm_out, tp_group)
-            elif set_parallel_mode and tensor_parallel:
-                if symmetric_ar_type is not None:
-                    fc2_out, _ = symmetric_all_reduce(
-                        gemm_out, tp_group, all_reduce_type=symmetric_ar_type
-                    )
-                else:
-                    fc2_out, _ = allreduce(gemm_out, tp_group)
-            else:
-                fc2_out = gemm_out
-            fc2_out = fc2_out.view(-1, *inp_shape[1:-1], fc2_out.shape[-1])
-
-        # now saving stuff for bwd:
-        # if we are using checkpointing, this information will be saved in the bwd recomputation stage, so can skip it in fwd
-        # if we are not checkpointing, then we must save this if grad is enabled
-        if is_grad_enabled and not save_for_checkpoint:
-
-            ctx.fc1_weight_quantizer = fc1_weight_quantizer
-            ctx.fc2_weight_quantizer = fc2_weight_quantizer
-
-            if not fc1_weight.requires_grad:
-                if not return_layernorm_output:
-                    clear_tensor_data(ln_out)
-                ln_out = None
-            if not fc2_weight.requires_grad:
-                clear_tensor_data(act_out)
-                act_out = None
-
-            if not checkpoint:  # regular path, no selective activation checkpointing
-
-                if cpu_offloading:
-                    mark_activation_offload(
-                        inputmat, mu, rsigma, ln_out, fc1_out, fc1_out_without_bias, act_out
-                    )
-
-                # Scatter intermediate/activation tensors saved for the backward pass
-                # NOTE: weight_fp8 = weight when ctx.fp8 == False and torch.disttributed.FSDP already
-                #       shards/unshards the base weights so we don't do it ourselves
-                ctx.fsdp_group = fsdp_group
-
-                ctx.fsdp_shapes = (
-                    _fsdp_scatter_tensors(  # again, ony relevant if we have activations to save
-                        fsdp_group,
-                        mu,
-                        rsigma,
-                        ln_out,
-                        fc1_out_without_bias if bias_gelu_fusion else fc1_out,
-                        act_out,
-                        (
-                            fc1_weight_final
-                            if fp8 and not isinstance(fc1_weight, Float8Tensor)
-                            else None
-                        ),
-                        (
-                            fc2_weight_final
-                            if fp8 and not isinstance(fc2_weight, Float8Tensor)
-                            else None
-                        ),
-                    )
-                )
-
-                if cpu_offloading:
-                    mark_not_offload(
-                        ln_weight,
-                        ln_bias,
-                        fc1_weight_final,
-                        fc1_weight,
-                        fc1_bias,
-                        fc2_weight_final,
-                        fc2_weight,
-                        fc2_bias,
-                    )
-                # FSDP2: Don't save FP8 workspace copies for non-quantized
-                # weights. Backward will re-quantize from the FSDP2
-                # all-gathered weight parameter. (Issue #2681)
-                fc1_wt_save = fc1_weight_final
-                fc2_wt_save = fc2_weight_final
-                if fsdp2_skip_columnwise:
-                    if fc1_weight_final is not fc1_weight:
-                        fc1_wt_save = None
-                    if fc2_weight_final is not fc2_weight:
-                        fc2_wt_save = None
-                tensors_to_save, tensor_objects = prepare_for_saving(
-                    inputmat,
-                    ln_weight,
-                    ln_out,
-                    fc1_wt_save,
-                    fc1_weight,
-                    fc1_bias,
-                    fc1_out,
-                    fc1_out_without_bias,
-                    act_out,
-                    fc2_wt_save,
-                    fc2_weight,
-                    fc2_bias,
-                    mu,
-                    rsigma,
-                )
-
-                ctx.save_for_backward(*tensors_to_save)
-                ctx.tensor_objects = tensor_objects
-
-            if fuse_wgrad_accumulation:
-                # Keep weakrefs to weights to preserve attributes like main_grad
-                # when we need to modify the weight python objects
-                ctx.fc1_weight_python_object_ref = (
-                    weakref.ref(fc1_weight) if fc1_weight.requires_grad else None
-                )
-                ctx.fc2_weight_python_object_ref = (
-                    weakref.ref(fc2_weight) if fc2_weight.requires_grad else None
-                )
-                ctx.fc1_weight_overwrites_main_grad = getattr(
-                    fc1_weight, "overwrite_main_grad", False
-                )
-                ctx.fc2_weight_overwrites_main_grad = getattr(
-                    fc2_weight, "overwrite_main_grad", False
-                )
-                # This check is needed to ensure that main_grad is not created
-                # during the forward pass when using MCore FSDP as it creates
-                # the main_grad buffer lazily before backprop
-                if hasattr(fc1_weight, "__fsdp_param__") and hasattr(fc2_weight, "__fsdp_param__"):
-                    # MCore FSDP creates main_grad lazily before backward
-                    ctx.fc1_main_grad_func = (
-                        fc1_weight.get_main_grad if fc1_weight.requires_grad else lambda: None
-                    )
-                    ctx.fc2_main_grad_func = (
-                        fc2_weight.get_main_grad if fc2_weight.requires_grad else lambda: None
-                    )
-                else:
-                    ctx.fc1_main_grad_func = lambda: fc1_weight.main_grad
-                    ctx.fc2_main_grad_func = lambda: fc2_weight.main_grad
-
-            ctx.fp8_recipe = FP8GlobalStateManager.get_fp8_recipe() if fp8 else None
-            ctx.backward_override = backward_override
-            ctx.fc1_grad_input_quantizer = fc1_grad_input_quantizer
-            ctx.fc1_grad_weight_quantizer = fc1_grad_weight_quantizer
-            ctx.fc1_grad_output_quantizer = fc1_grad_output_quantizer
-            ctx.fc2_grad_input_quantizer = fc2_grad_input_quantizer
-            ctx.fc2_grad_weight_quantizer = fc2_grad_weight_quantizer
-            ctx.fc2_grad_output_quantizer = fc2_grad_output_quantizer
-            ctx.fc1_input_quantizer = fc1_input_quantizer
-            ctx.fc2_input_quantizer = fc2_input_quantizer
-
-            ctx.fc1_weight_requires_grad = fc1_weight.requires_grad
-            ctx.fc2_weight_requires_grad = fc2_weight.requires_grad
-            ctx.fc1_weight = fc1_weight
-            ctx.fc2_weight = fc2_weight
-            ctx.fsdp2_skip_columnwise = fsdp2_skip_columnwise
-            # Store raw is_fsdp2 flag for backward cleanup — must not be
-            # gated on is_recomputation since backward cleanup runs after
-            # the real backward, not the recomputation forward.
-            ctx.is_fsdp2 = is_fsdp2
-
-            ctx.device = device
-            ctx.activation_dtype = activation_dtype
-            ctx.activation = activation
-            ctx.activation_params = activation_params
-            ctx.fp8 = fp8
-            ctx.fp8_recipe = FP8GlobalStateManager.get_fp8_recipe() if fp8 else None
-            ctx.fuse_wgrad_accumulation = fuse_wgrad_accumulation
-            ctx.cpu_offloading = cpu_offloading
-            ctx.is_first_microbatch = is_first_microbatch
-            ctx.use_bias = fc2_bias is not None
-            ctx.sequence_parallel = sequence_parallel
-            ctx.tensor_parallel = tensor_parallel
-            ctx.inp_shape = inp_shape
-            ctx.tp_group = tp_group
-            ctx.tp_size = tp_size
-            ctx.bias_gelu_fusion = bias_gelu_fusion
-            ctx.return_layernorm_output = return_layernorm_output
-            ctx.return_layernorm_output_gathered = (
-                return_layernorm_output_gathered and sequence_parallel
-            )
-            ctx.set_parallel_mode = set_parallel_mode
-            ctx.bwd_ln_sm_margin = bwd_ln_sm_margin
-            ctx.zero_centered_gamma = zero_centered_gamma
-            ctx.ub_bulk_wgrad = ub_bulk_wgrad
-            ctx.ub_bulk_dgrad = ub_bulk_dgrad
-            ctx.ub_overlap_rs_dgrad = ub_overlap_rs_dgrad
-            ctx.ub_overlap_ag = ub_overlap_ag
-            ctx.debug = debug
-
-            ctx.requires_dgrad = (
-                inp.requires_grad or ln_weight.requires_grad or ln_bias.requires_grad
-            )
-            ctx.normalization = normalization
-            ctx.reduce_and_update_bwd_fp8_tensors = False
-            if ctx.fp8 and requires_grad(
-                inp, ln_weight, ln_bias, fc1_weight, fc2_weight, fc1_bias, fc2_bias
-            ):
-                qstate = FP8GlobalStateManager.quantization_state
-                _first_fp8_module = qstate.is_first_fp8_module
-                ctx.reduce_and_update_bwd_fp8_tensors = FP8GlobalStateManager.is_first_fp8_module()
-                if in_fp8_activation_recompute_phase() or is_recomputation:
-                    qstate.is_first_fp8_module = _first_fp8_module
-
-            ctx.wgrad_store = wgrad_store
-            if is_recomputation:  # return the recomputed tensors
-                return (
-                    ctx,
-                    inputmat,
-                    ln_weight,
-                    ln_out,
-                    fc1_weight_final,
-                    fc1_weight,
-                    fc1_bias,
-                    fc1_out,
-                    fc1_out_without_bias,
-                    act_out,
-                    fc2_weight_final,
-                    fc2_weight,
-                    fc2_bias,
-                    mu,
-                    rsigma,
-                )
-
-        # we only get to this point if we are not recomputing for bwd, since that would have returned in the block above
-        ln_out_for_return = None
-        if return_layernorm_output:
-            if return_layernorm_output_gathered:
-                shape = list(inp_shape)
-                shape[0] *= tp_size if (sequence_parallel and set_parallel_mode) else 1
-                ln_out_for_return = ln_out_return.view(shape)
-            else:
-                ln_out_for_return = ln_out_return.view(inp_shape)
-        return fc2_out, ln_out_for_return, new_fc1_weight_workspace, new_fc2_weight_workspace
-
-    @staticmethod
     def forward(
         ctx,
         inp: torch.Tensor,
         ln_weight: torch.Tensor,
-        ln_bias: torch.Tensor,
+        ln_bias: Optional[torch.Tensor],
         fc1_weight: torch.Tensor,
-        fc1_weight_workspace: Optional[torch.Tensor],
-        fc1_bias: torch.Tensor,
+        fc1_bias: Optional[torch.Tensor],
         fc2_weight: torch.Tensor,
-        fc2_weight_workspace: Optional[torch.Tensor],
-        fc2_bias: torch.Tensor,
-        non_tensor_args: Tuple,
-    ) -> Tuple[torch.Tensor, ...]:
-        # pylint: disable=missing-function-docstring
+        fc2_bias: Optional[torch.Tensor],
+        fwd_args: LayerNormMLPFwdArgs,
+    ) -> Tuple[
+        torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]
+    ]:
+        """Forward pass: compute the output and set up the autograd context.
 
-        # add recompute_for_bwd
-        non_tensor_args += (False,)
-
-        return _LayerNormMLP._forward(
-            ctx,
-            inp,
-            ln_weight,
-            ln_bias,
-            fc1_weight,
-            fc1_weight_workspace,
-            fc1_bias,
-            fc2_weight,
-            fc2_weight_workspace,
-            fc2_bias,
-            non_tensor_args,
-        )
-
-    @staticmethod
-    def _recompute(ctx):
-        # pylint: disable=missing-function-docstring
-
-        tensors = restore_from_func_ctx(ctx)
-
-        if ctx.checkpoint:  # do recomputation from the original args
-
-            # backward is not in autocast context, so we set the state here
-            # we also have to set the quantizer states to what they were before the forward pass (only relevant for DelayedScaling recipe)
-            final_autocast_state = FP8GlobalStateManager.get_autocast_state()
-            FP8GlobalStateManager.set_autocast_state(ctx.autocast_state)
-            if (
-                ctx.other_args["fp8"]
-                and FP8GlobalStateManager.get_fp8_recipe().__class__.__name__ == "DelayedScaling"
-            ):  # only applicable for delayed scaling
-                FP8GlobalStateManager.get_old_fp8_meta_tensors_for_recompute(
-                    ctx.other_args["fp8_meta"]
-                )  # set old quantizer state
-
-            # get current rng state
-            final_cpu_rng_state = torch.get_rng_state()
-            final_cuda_rng_state = _get_cuda_rng_state()
-
-            # set rng state for fwd
-            torch.set_rng_state(ctx.cpu_rng_state)
-            _set_cuda_rng_state(ctx.cuda_rng_state)
-
-            # Unpack saved tensors and pass None for weight workspaces (recomputed from scratch)
-            (
-                inp_r,
-                ln_weight_r,
-                ln_bias_r,
-                fc1_weight_r,
-                fc1_bias_r,
-                fc2_weight_r,
-                fc2_bias_r,
-            ) = tensors
-            out = _LayerNormMLP._forward(  # recompute
-                ctx,
-                inp_r,
-                ln_weight_r,
-                ln_bias_r,
-                fc1_weight_r,
-                None,
-                fc1_bias_r,
-                fc2_weight_r,
-                None,
-                fc2_bias_r,
-                tuple(ctx.other_args.values()),
+        The tensors are positional so autograd tracks them; they are
+        re-attached to ``fwd_args`` so every downstream helper takes a single
+        argument. The weight workspaces are non-differentiable cached tensors
+        passed in via ``fwd_args`` and the freshly produced workspaces are
+        returned as separate outputs so the module can refresh its cache.
+        """
+        fwd_args.inp = inp
+        fwd_args.ln_weight = ln_weight
+        fwd_args.ln_bias = ln_bias
+        fwd_args.fc1_weight = fc1_weight
+        fwd_args.fc1_bias = fc1_bias
+        fwd_args.fc2_weight = fc2_weight
+        fwd_args.fc2_bias = fc2_bias
+        (
+            out,
+            ln_out_return,
+            new_fc1_weight_workspace,
+            new_fc2_weight_workspace,
+            tensors_to_save_from_forward,
+            ctx_attrs,
+        ) = _layernorm_mlp_forward_impl(fwd_args)
+        if ctx is not None:
+            bwd_args = LayerNormMLPBwdArgs()
+            tensors_to_save_from_setup = _layernorm_mlp_setup_ctx(
+                bwd_args,
+                fwd_args,
+                (out, ln_out_return, new_fc1_weight_workspace, new_fc2_weight_workspace),
+                ctx_attrs,
+                tensors_to_save_from_forward,
             )
+            tensors_to_save, tensor_objects = prepare_for_saving(*tensors_to_save_from_setup)
+            ctx.save_for_backward(*tensors_to_save)
+            ctx.tensor_objects = tensor_objects
+            ctx.backward_objects = bwd_args
+            if not bwd_args.checkpoint and fwd_args.fp8 and fwd_args.any_requires_grad():
+                bwd_args.reduce_and_update_bwd_fp8_tensors = check_fp8_reduce_and_update()
 
-            FP8GlobalStateManager.set_autocast_state(final_autocast_state)
-            if (
-                ctx.other_args["fp8"]
-                and FP8GlobalStateManager.get_fp8_recipe().__class__.__name__ == "DelayedScaling"
-            ):
-                FP8GlobalStateManager.restore_fp8_meta_tensors(
-                    ctx.other_args["fp8_meta"]
-                )  # restore quantizers
-
-            # set rng state for fwd
-            torch.set_rng_state(final_cpu_rng_state)
-            _set_cuda_rng_state(final_cuda_rng_state)
-
-            return out
-
-        # load from saved (return ctx is just because the other branch does too)
-        return tuple([ctx] + tensors)
+        return out, ln_out_return, new_fc1_weight_workspace, new_fc2_weight_workspace
 
     @staticmethod
     def backward(
-        ctx, *grad_outputs: Tuple[torch.Tensor, ...]
+        ctx,
+        grad_output: torch.Tensor,
+        grad_ln_out: Optional[torch.Tensor],
+        _grad_fc1_weight_workspace,
+        _grad_fc2_weight_workspace,
     ) -> Tuple[Union[torch.Tensor, None], ...]:
-        # pylint: disable=missing-function-docstring
+        """Backward pass: compute gradients and reduce FP8 scaling factors."""
+        bwd_args: LayerNormMLPBwdArgs = ctx.backward_objects
+        bwd_args.setup_grad_outputs(
+            (grad_output, grad_ln_out, _grad_fc1_weight_workspace, _grad_fc2_weight_workspace)
+        )
         with get_nvtx_range_context("_LayerNormMLP_backward"):
-            (  # pylint: disable=unbalanced-tuple-unpacking
-                ctx,
-                inputmat,
-                ln_weight,
-                ln_out,
-                fc1_weight,
-                origin_fc1_weight,
-                fc1_bias,
-                fc1_out,
-                fc1_out_without_bias,
-                act_out,
-                fc2_weight,
-                origin_fc2_weight,
-                fc2_bias,
-                mu,
-                rsigma,
-            ) = _LayerNormMLP._recompute(ctx)
-
-            # Restore origin weights from weakrefs
-            # Only needed when fuse_wgrad_accumulation is enabled.
-            fc1_weight_python_object = None
-            fc2_weight_python_object = None
-            fc1_weight_main_grad = None
-            fc2_weight_main_grad = None
-            if ctx.fuse_wgrad_accumulation:
-                fc1_weight_python_object_ref = getattr(ctx, "fc1_weight_python_object_ref", None)
-                fc2_weight_python_object_ref = getattr(ctx, "fc2_weight_python_object_ref", None)
-                ctx.fc1_weight_python_object_ref = None
-                ctx.fc2_weight_python_object_ref = None
-                fc1_weight_python_object = (
-                    fc1_weight_python_object_ref()
-                    if fc1_weight_python_object_ref is not None
-                    else None
-                )
-                fc2_weight_python_object = (
-                    fc2_weight_python_object_ref()
-                    if fc2_weight_python_object_ref is not None
-                    else None
-                )
-                if ctx.fc1_weight_requires_grad:
-                    assert (
-                        fc1_weight_python_object is not None
-                    ), "fc1_weight was removed while fuse_wgrad_accumulation=True"
-                    fc1_weight_main_grad = ctx.fc1_main_grad_func()
-                    fc1_weight_python_object.main_grad = fc1_weight_main_grad
-                if ctx.fc2_weight_requires_grad:
-                    assert (
-                        fc2_weight_python_object is not None
-                    ), "fc2_weight was removed while fuse_wgrad_accumulation=True"
-                    fc2_weight_main_grad = ctx.fc2_main_grad_func()
-                    fc2_weight_python_object.main_grad = fc2_weight_main_grad
-
-            # TODO: Fix this  # pylint: disable=fixme
-            # Gather saved autograd context tensors when running with FSDP
-            # NOTE: weight_fp8 = weight when ctx.fp8 == False and torch.disttributed.FSDP already
-            #       shards/unshards the base weights so we don't do it ourselves
-            # _fsdp_gather_tensors(
-            #    ctx.fsdp_group,
-            #    ctx.fsdp_shapes,
-            #    mu,
-            #    rsigma,
-            #    ln_out,
-            #    fc1_out_without_bias if bias_gelu_nvfusion else fc1_out,,
-            #    gelu_out,
-            #    fc1_weight_fp8 if ctx.fp8 and not isinstance(fc1_weight, Float8Tensor) else None,
-            #    fc2_weight_fp8 if ctx.fp8 and not isinstance(fc2_weight, Float8Tensor) else None,
-            # )
-
-            # Choose whether to use GEMM kernel with split accumulator
-            dgrad_use_split_accumulator = _2X_ACC_DGRAD
-            wgrad_use_split_accumulator = _2X_ACC_WGRAD
-            if ctx.fp8:
-                recipe = ctx.fp8_recipe
-                if hasattr(recipe, "fp8_gemm_dgrad"):
-                    dgrad_use_split_accumulator = recipe.fp8_gemm_dgrad.use_split_accumulator
-                if hasattr(recipe, "fp8_gemm_wgrad"):
-                    wgrad_use_split_accumulator = recipe.fp8_gemm_wgrad.use_split_accumulator
-
-            # No need to do bulk DGRAD/WGRAD overlap if WGRAD is not required
-            ctx.ub_bulk_dgrad = ctx.fc1_weight_requires_grad and ctx.ub_bulk_dgrad
-            ctx.ub_bulk_wgrad = ctx.fc1_weight_requires_grad and ctx.ub_bulk_wgrad
-
-            # Configure quantizer for FC2 grad output tensor
-            # Note: dgrad GEMM requires row-wise usage, wgrad GEMM
-            # requires column-wise usage
-            if ctx.fc2_grad_output_quantizer is not None:
-                quantizer = ctx.fc2_grad_output_quantizer
-                quantizer.set_usage(rowwise=True, columnwise=True)
-                if ctx.ub_overlap_ag:
-                    # Userbuffers only supports communication for one
-                    # tensor usage at a time. Configure quantizer with
-                    # usage for only dgrad GEMM.
-                    quantizer.set_usage(columnwise=False)
-                # Amax reduction group for FC2 grad output (row-parallel sequence parallel)
-                set_quantizer_amax_reduction_group(
-                    quantizer,
-                    ctx.tp_group if (ctx.sequence_parallel and ctx.set_parallel_mode) else None,
-                )
-
-            # Prepare FC2 grad output tensor
-            # Note: Cast to expected dtype and perform tensor-parallel communication
-            ub_obj_fc2_dgrad = None
-            if ctx.ub_overlap_ag:
-                ub_obj_fc2_dgrad = get_ub("fc2_dgrad", ctx.fp8)
-            ctx.ub_obj_gradout = ub_obj_fc2_dgrad
-            (
-                grad_output,
-                fc2_bias_grad,
-            ) = TransformerEngineBaseModule.grad_output_preprocess(
-                ctx, grad_outputs[0], True, ctx.fc2_grad_output_quantizer
-            )
-
-            # Launch tensor-parallel communication for FC1 GEMM input
-            ln_out_total = None
-            ln_out_total_work = None
-            ub_obj_fc1_dgrad = None
-            if ctx.fc1_weight_requires_grad and ctx.tensor_parallel and ctx.sequence_parallel:
-                quantizer = None
-                if ctx.fp8 or ctx.debug:
-                    quantizer = ctx.fc1_input_quantizer
-                    if isinstance(quantizer, (Float8Quantizer, Float8CurrentScalingQuantizer)):
-                        # If data is in FP8, we compute FP8 transposes manually
-                        quantizer.set_usage(rowwise=True, columnwise=False)
-                    else:
-                        # wgrad GEMM requires input with column-wise usage
-                        quantizer.set_usage(rowwise=False, columnwise=True)
-                if ctx.ub_bulk_dgrad:
-                    ub_obj_fc1_dgrad = get_ub("fc1_dgrad", ctx.fp8)
-                    ln_out_total, _ = fill_userbuffers_buffer_for_all_gather(
-                        ub_obj_fc1_dgrad,
-                        ln_out,
-                        quantizer,
-                        ctx.tp_group,
-                    )
-                else:
-                    ln_out_total, ln_out_total_work = gather_along_first_dim(
-                        ln_out,
-                        ctx.tp_group,
-                        async_op=True,
-                        quantizer=quantizer,
-                    )
-            else:
-                ln_out_total = ln_out
-
-            # Check whether to output wgrad GEMM directly into main grad
-            if ctx.is_first_microbatch is not None:
-                accumulate_wgrad_into_param_main_grad = (
-                    ctx.fuse_wgrad_accumulation and not ctx.is_first_microbatch
-                )
-            else:
-                accumulate_wgrad_into_param_main_grad = ctx.fuse_wgrad_accumulation
-
-            # --------------------------------------------------
-            # FC2 DGRAD
-            # --------------------------------------------------
-
-            # There are 6 possible fusion paths
-            # 1 high-precision bias_gelu_fusion: gemm, FC1_bias + gelu,
-            # 2 high-precision fc2_dgrad_gemm_gelu_fusion: gemm + gelu, FC1_bias + quantize
-            # 3 fp8 activation+bias+quantize fusion: gemm, activation + FC1_bias + quantize
-            # 4 fp8 bias+quantize fusion: gemm, activation, FC1_bias + quantize
-            # 5 high-precision unfused: gemm, activation, FC1_bias + FC1_gemm
-            # 6 fp8 unfused: gemm, activation, FC1_bias + FC1_gemm
-            fc2_dgrad_gemm_gelu_fusion = (
-                not ctx.fp8
-                and (ctx.activation == "gelu")
-                and (not ctx.bias_gelu_fusion)
-                and (not ctx.debug)
-            )
-
-            # FSDP2: Re-create workspace from all-gathered weight when
-            # workspace was not saved to avoid forward memory
-            # accumulation. (Issue #2681)
-            if fc2_weight is None:
-                if isinstance(origin_fc2_weight, QuantizedTensorStorage):
-                    fc2_weight = origin_fc2_weight
-                elif ctx.fc2_weight_quantizer is not None:
-                    ctx.fc2_weight_quantizer.set_usage(rowwise=True, columnwise=True)
-                    fc2_weight = ctx.fc2_weight_quantizer(origin_fc2_weight)
-
-            # Make sure required data is available
-            if isinstance(grad_output, QuantizedTensorStorage):
-                grad_output.update_usage(rowwise_usage=True)
-            if ctx.fc2_weight_quantizer is not None and isinstance(
-                fc2_weight, QuantizedTensorStorage
-            ):
-                fc2_weight.update_usage(columnwise_usage=True)
-
-            # Perform GEMM
-            gemm_output, *_ = general_gemm(
-                fc2_weight,
-                grad_output,
-                layout="NN",
-                grad=True,
-                quantization_params=(
-                    ctx.fc1_grad_input_quantizer
-                    if fc2_dgrad_gemm_gelu_fusion or ctx.debug
-                    else None
-                ),  # high precision to activation
-                out_dtype=ctx.activation_dtype,
-                gelu=fc2_dgrad_gemm_gelu_fusion,
-                gelu_in=fc1_out if fc2_dgrad_gemm_gelu_fusion else None,
-                use_split_accumulator=dgrad_use_split_accumulator,
-                ub=ub_obj_fc2_dgrad,
-                ub_type=tex.CommOverlapType.AG if ctx.ub_overlap_ag else None,
-            )
-
-            # FSDP2: Clear columnwise/transpose caches after FC2 dgrad GEMM
-            # to prevent them from persisting on the all-gathered buffer.
-            # Uses is_fsdp2 (not fsdp2_skip_columnwise) so cleanup runs
-            # even when backward follows gradient-checkpoint recomputation.
-            # (Issues #2681, #2717)
-            if getattr(ctx, "is_fsdp2", False) and isinstance(fc2_weight, QuantizedTensorStorage):
-                clear_columnwise_cache(fc2_weight)
-
-            # Prepare input grad tensor
-            dact = None
-            fc2_dgrad = None
-            if fc2_dgrad_gemm_gelu_fusion:
-                dact = gemm_output
-            else:
-                fc2_dgrad = gemm_output
-
-            # --------------------------------------------------
-            # Finished FC2 DGRAD...
-            # --------------------------------------------------
-
-            # cuBLASMp's AG+GEMM consumes the gathered grad_output inline and
-            # does not preserve it for fc2_wgrad. Userbuffers leaves the
-            # gathered tensor in its persistent buffer; cuBLASMp does not, so
-            # we gather here. Route through the same FP8-aware all-gather as
-            # the non-overlap path in
-            # ``TransformerEngineBaseModule.grad_output_preprocess`` by passing
-            # the grad_output quantizer. Columnwise data needed for fc2_wgrad
-            # is produced by ``update_usage(columnwise_usage=True)`` further
-            # below.
-            if (
-                ctx.fc2_weight_requires_grad
-                and ctx.ub_overlap_ag
-                and ctx.ub_obj_gradout is not None
-                and ctx.ub_obj_gradout.with_cublasmp()
-            ):
-                if ctx.fc2_grad_output_quantizer is not None:
-                    ctx.fc2_grad_output_quantizer.set_usage(rowwise=True, columnwise=False)
-                grad_output, _ = gather_along_first_dim(
-                    grad_output,
-                    ctx.tp_group,
-                    quantizer=ctx.fc2_grad_output_quantizer,
-                )
-
-            # --------------------------------------------------
-            # FC2 WGRAD
-            # --------------------------------------------------
-
-            fc2_wgrad = None
-            if ctx.fc2_weight_requires_grad:
-                # Prepare grad output tensor
-                # Note: Synchronize tensor-parallel communication and
-                # make sure required data is available
-                if ctx.ub_overlap_ag and isinstance(ctx.fc2_grad_output_quantizer, MXFP8Quantizer):
-                    # UB does not support pipelined overlapping grad output
-                    # all-gather with wgrad GEMM. Also, we can't
-                    # convert row-scaled MXFP8 to column-scaled, so we
-                    # can't reuse the grad output that was gathered
-                    # for the dgrad GEMM. We work around by explicitly
-                    # overlapping the AG operation with the dgrad GEMM.
-
-                    # Get the communication stream from the dgrad GEMM to use for the AG
-                    dgrad_send_stream, dgrad_recv_stream = (
-                        ub_obj_fc2_dgrad.get_communication_stream()
-                    )
-
-                    ub_obj_fc2_wgrad = get_ub("fc2_wgrad", ctx.fp8)
-
-                    ctx.fc2_grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
-
-                    # We use the send stream to copy into the userbuffers.
-                    # This is the same stream that we will use to access the data in the AG,
-                    # so we dont need to add any syncs yet.
-                    with torch.cuda.stream(dgrad_send_stream):
-                        grad_output, _ = fill_userbuffers_buffer_for_all_gather(
-                            ub_obj_fc2_wgrad,
-                            grad_outputs[0],
-                            ctx.fc2_grad_output_quantizer,
-                            ctx.tp_group,
-                        )
-
-                    # Allgather grad_outputs[0] using the dgrad streams so we can overlap with the fc2_dgrad gemm
-                    tex.bulk_overlap_ag_with_external_gemm(
-                        ub_obj_fc2_wgrad, dgrad_send_stream, dgrad_recv_stream
-                    )
-
-                # Prepare input tensor
-                # Note: Synchronize tensor-parallel communication and
-                # make sure required data is available
-                if ctx.fp8 or ctx.debug:
-                    if isinstance(act_out, QuantizedTensorStorage):
-                        act_out.update_usage(columnwise_usage=True)
-                    else:
-                        ctx.fc2_input_quantizer.set_usage(rowwise=False, columnwise=True)
-                        act_out = ctx.fc2_input_quantizer(act_out)
-
-                if ctx.fp8 or ctx.debug:
-                    if isinstance(grad_output, QuantizedTensorStorage):
-                        grad_output.update_usage(columnwise_usage=True)
-                    else:
-                        ctx.fc2_grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
-                        grad_output = ctx.fc2_grad_output_quantizer(grad_output)
-
-                # Whether to set grad arg in general_gemm
-                grad_arg = True
-                if ctx.fp8 and ctx.fp8_recipe.float8_block_scaling():
-                    grad_arg = False
-
-                # Arguments to include in wgrad GEMM closure
-                fc2_wgrad_gemm_kwargs = {
-                    "out_dtype": (
-                        fc2_weight_main_grad.dtype
-                        if ctx.fuse_wgrad_accumulation
-                        else ctx.activation_dtype
-                    ),
-                    "quantization_params": ctx.fc2_grad_weight_quantizer,  # wgrad in high precision
-                    "accumulate": (
-                        accumulate_wgrad_into_param_main_grad
-                        if not getattr(ctx, "fc2_weight_overwrites_main_grad", False)
-                        else False
-                    ),
-                    "layout": "NT",
-                    "out": fc2_weight_main_grad if ctx.fuse_wgrad_accumulation else None,
-                    "bias": fc2_bias if fc2_bias is not None and fc2_bias_grad is None else None,
-                    "use_split_accumulator": wgrad_use_split_accumulator,
-                    "grad": grad_arg,
-                }
-
-                def fc2_wgrad_gemm(
-                    x: torch.Tensor,
-                    dy: torch.Tensor,
-                ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-                    """Perform FC2 WGRAD GEMM
-
-                    May be called outside of this function to enable
-                    some advanced communication/compute overlapping.
-
-                    """
-                    dw, db, *_ = general_gemm(x, dy, **fc2_wgrad_gemm_kwargs)
-                    return dw, db
-
-                # Choose whether to call wgrad GEMM now or delay
-                if ctx.wgrad_store is not None and ctx.wgrad_store.delay_wgrad_compute():
-                    ctx.wgrad_store.put([act_out, grad_output], fc2_wgrad_gemm)
-                else:
-
-                    # Call wgrad GEMM now
-                    fc2_wgrad, fc2_bias_grad_ = fc2_wgrad_gemm(act_out, grad_output)
-
-                    # Update grad bias if needed
-                    if fc2_bias_grad is None:
-                        if (
-                            ctx.fp8
-                            and ctx.fp8_recipe.float8_block_scaling()
-                            and fc2_bias is not None
-                        ):
-                            # BGRAD not fused with GEMM for float8 blockwise gemm.
-                            fc2_bias_grad_ = act_out.view(-1, act_out.shape[-1]).sum(dim=0)
-                        fc2_bias_grad = fc2_bias_grad_
-                    del fc2_bias_grad_
-
-            # Deallocate input tensor if permitted
-            if ctx.wgrad_store is not None and not ctx.wgrad_store.delay_wgrad_compute():
-                clear_tensor_data(act_out)
-
-            # --------------------------------------------------
-            # Finished FC2 WGRAD...
-            # --------------------------------------------------
-
-            # bias computation
-            act_params = ctx.activation_params or {}
-            fc1_bias_grad = None
-            fuse_gemm_and_bias_fc1_wgrad = False
-            if ctx.fc1_grad_output_quantizer is not None:
-                ctx.fc1_grad_output_quantizer.set_usage(rowwise=True, columnwise=True)
-            if ctx.bias_gelu_fusion:
-                # Fusion: gemm, bias + gelu
-                assert ctx.activation == "gelu"
-                assert not ctx.fp8
-                fc1_bias_grad, dact = bgrad_dgelu_fused(fc2_dgrad, fc1_out_without_bias, fc1_bias)
-                if ctx.fc1_grad_output_quantizer is not None:
-                    dact = ctx.fc1_grad_output_quantizer(dact)
-            elif ctx.debug:
-                dact_func = _act_func(ctx.activation)[1]
-                dact = dact_func(fc2_dgrad, fc1_out.to(ctx.activation_dtype), None, **act_params)
-                fc1_bias_grad = dact.sum(dim=0)
-                dact = ctx.fc1_grad_output_quantizer(dact)
-            elif (
-                _act_func(ctx.activation, ctx.fp8_recipe if ctx.fp8 else None)[2] is not None
-                and ctx.fp8
-            ):
-                # Fusion: gemm, bias + gelu + quantize
-                dbias_dact_quantize_func = _act_func(
-                    ctx.activation, ctx.fp8_recipe if ctx.fp8 else None
-                )[2]
-                fc1_bias_grad, dact = dbias_dact_quantize_func(
-                    fc2_dgrad,
-                    fc1_out.to(ctx.activation_dtype),
-                    ctx.fc1_grad_output_quantizer,
-                    **act_params,
-                )  # quantize bgrad gelu fused
-            else:
-                # Fusion: gemm + gelu,
-                if not fc2_dgrad_gemm_gelu_fusion:
-                    activation_func_bwd = _act_func(
-                        ctx.activation, ctx.fp8_recipe if ctx.fp8 else None
-                    )[1]
-                    dact = activation_func_bwd(
-                        fc2_dgrad, fc1_out.to(ctx.activation_dtype), None, **act_params
-                    )  # activation in high precision
-
-                if ctx.fp8:
-                    # TODO float8 blockwise current scaling (as well as custom quantizers) has no bgrad fusion for now
-                    if (
-                        isinstance(ctx.fc1_grad_output_quantizer, Float8BlockQuantizer)
-                        or ctx.fp8_recipe.custom()
-                    ):
-                        fc1_bias_grad = dact.view(-1, dact.shape[-1]).sum(dim=0)
-                        dact = ctx.fc1_grad_output_quantizer(dact)
-                    else:
-                        fc1_bias_grad, dact = tex.bgrad_quantize(
-                            dact, ctx.fc1_grad_output_quantizer
-                        )
-                else:
-                    fuse_gemm_and_bias_fc1_wgrad = (
-                        True  # fc1_bias_grad is computed later, fused with wgrad gemm for the FC1
-                    )
-                    # it may  not be calculated in case wgrad is not required.
-                    if fc1_bias is not None:
-                        if not ctx.fc1_weight_requires_grad and fc1_bias.requires_grad:
-                            fc1_bias_grad = dact.sum(dim=0)
-
-            # Overwrite data. Deleting the tensor does not release underlying memory.
-            clear_tensor_data(fc1_out, fc1_out_without_bias)
-
-            # Set UB algo and UB obj for fc1_dgrad/wgrad bulk/pipelined overlap
-            ub_obj_fc1_dgrad = None
-            ub_obj_fc1_wgrad = None
-            ub_type_fc1_dgrad = None
-            ub_type_fc1_wgrad = None
-            fc1_dgrad_shape = [reduce(multiply_op, inputmat.shape[:-1]), inputmat.shape[-1]]
-            if ctx.ub_overlap_rs_dgrad:
-                # Overlap DGRAD+RS
-                ub_obj_fc1_dgrad = get_ub("fc1_dgrad", ctx.fp8)
-                ub_type_fc1_dgrad = tex.CommOverlapType.RS
-            else:
-                if ctx.ub_bulk_dgrad:
-                    # Overlap ln_out all-gather with DGRAD compute
-                    ub_obj_fc1_dgrad = get_ub("fc1_dgrad", ctx.fp8)
-                    ub_type_fc1_dgrad = tex.CommOverlapType.AG
-                if ctx.ub_bulk_wgrad:
-                    # Overlap FC1 DGRAD reduce-scatter with WGRAD compute
-                    ub_obj_fc1_wgrad = get_ub("fc1_wgrad", ctx.fp8)
-                    ub_type_fc1_wgrad = tex.CommOverlapType.RS
-
-            # --------------------------------------------------
-            # FC1 DGRAD
-            # --------------------------------------------------
-
-            # FSDP2: Re-create workspace from all-gathered weight when
-            # workspace was not saved. (Issue #2681)
-            if fc1_weight is None:
-                if isinstance(origin_fc1_weight, QuantizedTensorStorage):
-                    fc1_weight = origin_fc1_weight
-                elif ctx.fc1_weight_quantizer is not None:
-                    ctx.fc1_weight_quantizer.set_usage(rowwise=True, columnwise=True)
-                    fc1_weight = ctx.fc1_weight_quantizer(origin_fc1_weight)
-
-            # Make sure required data is available
-            if ctx.fc1_weight_quantizer is not None and isinstance(
-                fc1_weight, QuantizedTensorStorage
-            ):
-                fc1_weight.update_usage(columnwise_usage=True)
-
-            # Output buffers for Userbuffers reduce-scatter
-            gemm_out = None
-            reduce_scatter_out = None
-            if ctx.ub_overlap_rs_dgrad:
-                reduce_scatter_out = torch.empty(
-                    fc1_dgrad_shape, dtype=ctx.activation_dtype, device="cuda"
-                )
-            if ctx.ub_bulk_wgrad:
-                gemm_out = ub_obj_fc1_wgrad.get_buffer(local_chunk=False)
-
-            # dgrad GEMM
-            gemm_out, *_, reduce_scatter_out = general_gemm(
-                fc1_weight,
-                dact,
-                out=gemm_out,
-                out_dtype=ctx.activation_dtype,
-                quantization_params=ctx.fc1_grad_input_quantizer,
-                layout="NN",
-                grad=True,
-                use_split_accumulator=dgrad_use_split_accumulator,
-                ub=ub_obj_fc1_dgrad,
-                ub_type=ub_type_fc1_dgrad,
-                extra_output=reduce_scatter_out,
-                bulk_overlap=ctx.ub_bulk_dgrad,
-            )
-
-            # FSDP2: Clear columnwise/transpose caches after FC1 dgrad GEMM
-            # to prevent them from persisting on the all-gathered buffer.
-            # Uses is_fsdp2 (not fsdp2_skip_columnwise) so cleanup runs
-            # even when backward follows gradient-checkpoint recomputation.
-            # (Issues #2681, #2717)
-            if getattr(ctx, "is_fsdp2", False) and isinstance(fc1_weight, QuantizedTensorStorage):
-                clear_columnwise_cache(fc1_weight)
-
-            # Prepare grad input tensor
-            # Note: Perform tensor-parallel communication
-            fc1_dgrad = None
-            fc1_dgrad_work = None
-            if ctx.ub_overlap_rs_dgrad:
-                # cuBLASMp writes the reduce-scattered dgrad directly into the
-                # GEMM output tensor; Userbuffers uses the extra-output buffer.
-                fc1_dgrad = (
-                    gemm_out
-                    if ub_obj_fc1_dgrad is not None and ub_obj_fc1_dgrad.with_cublasmp()
-                    else reduce_scatter_out
-                )
-            elif ctx.ub_bulk_wgrad:
-                fc1_dgrad = ub_obj_fc1_wgrad.get_buffer(local_chunk=True)
-            elif ctx.set_parallel_mode and not ctx.ub_bulk_wgrad:
-                fc1_dgrad = gemm_out
-                if ctx.sequence_parallel:
-                    if ctx.return_layernorm_output and ctx.return_layernorm_output_gathered:
-                        fc1_dgrad = fc1_dgrad + grad_outputs[1].view_as(fc1_dgrad)
-                    fc1_dgrad, fc1_dgrad_work = reduce_scatter_along_first_dim(
-                        fc1_dgrad,
-                        ctx.tp_group,
-                        async_op=True,
-                    )
-                elif ctx.tensor_parallel:
-                    fc1_dgrad, fc1_dgrad_work = allreduce(fc1_dgrad, ctx.tp_group, async_op=True)
-            else:
-                fc1_dgrad = gemm_out
-
-            # --------------------------------------------------
-            # Finished FC1 DGRAD...
-            # --------------------------------------------------
-
-            # --------------------------------------------------
-            # FC1 WGRAD
-            # --------------------------------------------------
-            fc1_wgrad = None
-            if ctx.fc1_weight_requires_grad:
-
-                # Prepare input tensor
-                # Note: Synchronize tensor-parallel communication and
-                # make sure required data is available
-                if ln_out_total_work is not None:
-                    ln_out_total_work.wait()
-                    ln_out_total_work = None
-                if ctx.fp8 or ctx.debug:
-                    if isinstance(ln_out_total, QuantizedTensorStorage):
-                        ln_out_total.update_usage(columnwise_usage=True)
-                    else:
-                        ctx.fc1_input_quantizer.set_usage(rowwise=False, columnwise=True)
-                        ln_out_total = ctx.fc1_input_quantizer(ln_out_total)
-
-                # Prepare grad output tensor
-                # Note: Synchronize tensor-parallel communication and
-                # make sure required data is available
-                if ctx.fp8 or ctx.debug:
-                    if isinstance(dact, QuantizedTensorStorage):
-                        dact.update_usage(columnwise_usage=True)
-                    else:
-                        ctx.fc1_grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
-                        dact = ctx.fc1_grad_output_quantizer(dact)
-
-                # Output buffer for overlapping grad input
-                # reduce-scatter with wgrad GEMM
-                reduce_scatter_out = None
-                if ctx.ub_bulk_wgrad and ub_obj_fc1_wgrad.is_fp8_ubuf():
-                    reduce_scatter_out = torch.empty(
-                        fc1_dgrad_shape, dtype=ctx.activation_dtype, device="cuda"
-                    )
-
-                # Arguments to include in wgrad GEMM closure
-                fc1_wgrad_gemm_kwargs = {
-                    "out_dtype": (
-                        fc1_weight_main_grad.dtype
-                        if ctx.fuse_wgrad_accumulation
-                        else ctx.activation_dtype
-                    ),
-                    "quantization_params": ctx.fc1_grad_weight_quantizer,
-                    "accumulate": (
-                        accumulate_wgrad_into_param_main_grad
-                        if not getattr(ctx, "fc1_weight_overwrites_main_grad", False)
-                        else False
-                    ),
-                    "layout": "NT",
-                    "out": fc1_weight_main_grad if ctx.fuse_wgrad_accumulation else None,
-                    "bias": fc1_bias if fuse_gemm_and_bias_fc1_wgrad else None,
-                    "use_split_accumulator": wgrad_use_split_accumulator,
-                    "grad": fuse_gemm_and_bias_fc1_wgrad,
-                    "ub": ub_obj_fc1_wgrad,
-                    "ub_type": ub_type_fc1_wgrad,
-                    "extra_output": reduce_scatter_out,
-                    "bulk_overlap": ctx.ub_bulk_wgrad,
-                }
-
-                def fc1_wgrad_gemm(
-                    x: torch.Tensor,
-                    dy: torch.Tensor,
-                    _is_delayed: bool = True,
-                ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-                    """Perform FC1 WGRAD GEMM
-
-                    May be called outside of this function to enable
-                    some advanced communication/compute overlapping.
-
-                    """
-                    dw, db, *_ = general_gemm(x, dy, **fc1_wgrad_gemm_kwargs)
-                    return dw, db
-
-                # Choose whether to call wgrad GEMM now or delay
-                if ctx.wgrad_store is not None and ctx.wgrad_store.delay_wgrad_compute():
-                    if (
-                        fc1_wgrad_gemm_kwargs["ub"] is not None
-                        or fc1_wgrad_gemm_kwargs["ub_type"] is not None
-                        or fc1_wgrad_gemm_kwargs["extra_output"] is not None
-                        or fc1_wgrad_gemm_kwargs["bulk_overlap"]
-                    ):
-                        raise NotImplementedError(
-                            "Delayed weight grad computation is not supported "
-                            "with Userbuffers (tensor-parallel communication overlapping)"
-                        )
-                    ctx.wgrad_store.put([ln_out_total, dact], fc1_wgrad_gemm)
-                    if fuse_gemm_and_bias_fc1_wgrad:
-                        fc1_bias_grad = None
-                else:
-
-                    # Call wgrad GEMM now
-                    fc1_wgrad_outputs = fc1_wgrad_gemm(ln_out_total, dact)
-                    if fuse_gemm_and_bias_fc1_wgrad:
-                        fc1_wgrad, fc1_bias_grad = fc1_wgrad_outputs
-                    else:
-                        fc1_wgrad, _ = fc1_wgrad_outputs
-
-                    # Deallocate tensors if permitted
-                    clear_tensor_data(dact)
-                    if not ctx.return_layernorm_output_gathered:
-                        clear_tensor_data(ln_out_total)
-
-                # Update grad input if overlapping reduce-scatter with wgrad GEMM
-                if ctx.ub_bulk_wgrad:
-                    if ub_obj_fc1_wgrad.is_fp8_ubuf():
-                        fc1_dgrad = reduce_scatter_out
-                    else:
-                        fc1_dgrad = ub_obj_fc1_wgrad.get_buffer(local_chunk=True).clone()
-
-            # --------------------------------------------------
-            # Finished FC1 WGRAD...
-            # --------------------------------------------------
-
-            # Make sure all tensor-parallel communication is finished
-            if ln_out_total_work is not None:
-                ln_out_total_work.wait()
-                ln_out_total_work = None
-            if fc1_dgrad_work is not None:
-                fc1_dgrad_work.wait()
-                fc1_dgrad_work = None
-
-            # Residual gradient
-            dgrad = fc1_dgrad.view(inputmat.shape)
-            if ctx.return_layernorm_output and not ctx.return_layernorm_output_gathered:
-                dgrad = dgrad + grad_outputs[1].view_as(dgrad)
-
-            # Norm gradient
-            dgamma = None
-            dbeta = None
-            if ctx.normalization == "LayerNorm":
-                dgrad, dgamma, dbeta = tex.layernorm_bwd(
-                    dgrad,
-                    inputmat,
-                    mu,
-                    rsigma,
-                    ln_weight,
-                    ctx.bwd_ln_sm_margin,
-                    ctx.zero_centered_gamma,
-                )
-            elif ctx.normalization == "RMSNorm":
-                dgrad, dgamma = tex.rmsnorm_bwd(
-                    dgrad,
-                    inputmat,
-                    rsigma,
-                    ln_weight,
-                    ctx.bwd_ln_sm_margin,
-                    ctx.zero_centered_gamma,
-                )
-                dbeta = None
-        clear_tensor_data(mu, rsigma)
-
-        if ctx.fc1_weight_requires_grad:
-            # Handle custom DDP from mcore.
-            if ctx.fuse_wgrad_accumulation and hasattr(
-                fc1_weight_python_object, "grad_added_to_main_grad"
-            ):
-                fc1_weight_python_object.grad_added_to_main_grad = True
-                if getattr(fc1_weight_python_object, "zero_out_wgrad", False):
-                    fc1_wgrad = torch.zeros(
-                        fc1_weight_main_grad.shape,
-                        dtype=fc1_weight_python_object.dtype,
-                        device=torch.cuda.current_device(),
-                        requires_grad=False,
-                    )
-                else:
-                    fc1_wgrad = torch.empty(
-                        fc1_weight_main_grad.shape,
-                        dtype=fc1_weight_python_object.dtype,
-                        device=torch.cuda.current_device(),
-                        requires_grad=False,
-                    )
-            elif ctx.fuse_wgrad_accumulation:
-                fc1_wgrad = None
-        else:
-            fc1_wgrad = None
-
-        if ctx.fc2_weight_requires_grad:
-            # Handle custom DDP from mcore.
-            if ctx.fuse_wgrad_accumulation and hasattr(
-                fc2_weight_python_object, "grad_added_to_main_grad"
-            ):
-                fc2_weight_python_object.grad_added_to_main_grad = True
-                if getattr(fc2_weight_python_object, "zero_out_wgrad", False):
-                    fc2_wgrad = torch.zeros(
-                        fc2_weight_main_grad.shape,
-                        dtype=fc2_weight_python_object.dtype,
-                        device=torch.cuda.current_device(),
-                        requires_grad=False,
-                    )
-                else:
-                    fc2_wgrad = torch.empty(
-                        fc2_weight_main_grad.shape,
-                        dtype=fc2_weight_python_object.dtype,
-                        device=torch.cuda.current_device(),
-                        requires_grad=False,
-                    )
-            elif ctx.fuse_wgrad_accumulation:
-                fc2_wgrad = None
-        else:
-            fc2_wgrad = None
-
-        if ctx.reduce_and_update_bwd_fp8_tensors and not is_graph_capturing():
-            FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)
-
-        # FIX THIS
-        # Scatter Fp8 tranposed-weight buffers
-        # if ctx.fp8:
-        #    _fsdp_scatter_tensors(
-        #        ctx.fsdp_group,
-        #        fc1_weight_fp8 if not isinstance(fc1_weight, Float8Tensor) else None,
-        #        fc2_weight_fp8 if not isinstance(fc2_weight, Float8Tensor) else None,
-        #    )
-        return (
-            dgrad.view(ctx.inp_shape) if ctx.requires_dgrad else None,
+            _layernorm_mlp_recompute(bwd_args, ctx)
+        (
+            dgrad,
             dgamma,
             dbeta,
             fc1_wgrad,
-            None,  # fc1_weight_workspace
-            fc1_bias_grad if fc1_bias is not None else None,
-            fc2_wgrad,  # pylint: disable=possibly-used-before-assignment
-            None,  # fc2_weight_workspace
+            fc1_bias_grad,
+            fc2_wgrad,
             fc2_bias_grad,
-            None,
+        ) = _layernorm_mlp_backward_impl(bwd_args)
+        reduce_and_update_bwd_fp8_tensors = bwd_args.reduce_and_update_bwd_fp8_tensors
+        # Drop all references held by bwd_args (saved tensors, quantizers, weakrefs,
+        # main_grad closures) so they don't outlive backward via ctx under retain_graph.
+        ctx.backward_objects = None
+        del bwd_args
+        if reduce_and_update_bwd_fp8_tensors and not is_graph_capturing():
+            FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)
+        return (
+            dgrad,
+            dgamma,
+            dbeta,
+            fc1_wgrad,
+            fc1_bias_grad,
+            fc2_wgrad,
+            fc2_bias_grad,
+            None,  # fwd_args
         )
+
+
+@no_torch_dynamo()
+def _layernorm_mlp_eager(
+    tensors: Tuple[Optional[torch.Tensor], ...],
+    fwd_args: LayerNormMLPFwdArgs,
+    is_grad_enabled: bool,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Run ``_LayerNormMLP`` eagerly, bypassing Dynamo."""
+    if is_grad_enabled:
+        return _LayerNormMLP.apply(*tensors, fwd_args)
+    return _LayerNormMLP.forward(None, *tensors, fwd_args)
 
 
 class LayerNormMLP(TransformerEngineBaseModule):
@@ -1876,7 +2617,7 @@ class LayerNormMLP(TransformerEngineBaseModule):
                          .. math::
                             y = \frac{x - \mathrm{E}[x]}{ \sqrt{\mathrm{Var}[x] + \varepsilon}} *
                             (1 + \gamma) + \beta
-    device : Union[torch.device, str], default = "cuda"
+    device : Union[torch.device, str], default=te_device_type()
           The device on which the parameters of the model will be allocated. It is the user's
           responsibility to ensure all parameters are moved to the GPU before running the
           forward pass.
@@ -1933,8 +2674,7 @@ class LayerNormMLP(TransformerEngineBaseModule):
     symmetric_ar_type : {None, 'multimem_all_reduce', 'two_shot', 'one_shot'}, default = None
                    Type of symmetric memory all-reduce to use during the forward pass.
                    This can help in latency bound communication situations.
-                   Requires PyTorch version 2.7.0 or higher. When set to ``None``, standard all-reduce
-                   is used.
+                   When set to ``None``, standard all-reduce is used.
     checkpoint : bool, default = False
                 whether to use selective activation checkpointing, where activations are not saved for bwd,
                 and instead are recomputed (skipping fc2, as it is not needed for backward). Trades compute
@@ -1965,7 +2705,7 @@ class LayerNormMLP(TransformerEngineBaseModule):
         micro_batch_size: Optional[int] = None,
         set_parallel_mode: bool = False,
         zero_centered_gamma: bool = False,
-        device: Union[torch.device, str] = "cuda",
+        device: Union[torch.device, str] = te_device_type(),
         ub_overlap_ag: bool = False,
         name: Optional[str] = None,
         ub_overlap_rs: bool = False,
@@ -2047,6 +2787,17 @@ class LayerNormMLP(TransformerEngineBaseModule):
             ]
         ):
             assert is_ub_initialized(), "initialize_ub() must be called before layer construction."
+            if any(
+                [
+                    self.ub_overlap_ag,
+                    self.ub_overlap_rs_dgrad,
+                    self.ub_bulk_dgrad,
+                    self.ub_bulk_wgrad,
+                ]
+            ):
+                check_ub_name_initialized("fc1")
+            if self.ub_overlap_ag or self.ub_overlap_rs:
+                check_ub_name_initialized("fc2")
 
         if using_cublasmp_backend():
             if self.ub_bulk_dgrad:
@@ -2059,13 +2810,6 @@ class LayerNormMLP(TransformerEngineBaseModule):
             self.ub_overlap_rs_dgrad = self.ub_overlap_rs_dgrad or self.ub_bulk_dgrad
             self.ub_bulk_dgrad = False
             self.ub_bulk_wgrad = False
-
-        if self.symmetric_ar_type is not None:
-            assert torch_version() >= (
-                2,
-                7,
-                0,
-            ), "Torch version must be at least 2.7 to use symmetric memory"
 
         # Initialize params in FP8
         with_fp8_params = FP8GlobalStateManager.with_fp8_parameters()
@@ -2149,12 +2893,8 @@ class LayerNormMLP(TransformerEngineBaseModule):
         else:
             self.gemm_bias_unfused_add = False
 
-        if self.bias_gelu_nvfusion:
-            set_jit_fusion_options()
-            if seq_length and micro_batch_size:
-                warmup_jit_bias_gelu_all_dtypes(
-                    self.size_per_partition, seq_length, micro_batch_size
-                )
+        if self.bias_gelu_nvfusion and seq_length and micro_batch_size:
+            warmup_jit_bias_gelu_all_dtypes(self.size_per_partition, seq_length, micro_batch_size)
         if self.wgrad_store.delay_wgrad_compute():
             for name, param in self.named_parameters():
                 if name in ["fc1_weight", "fc2_weight", "fc1_bias", "fc2_bias"]:
@@ -2256,7 +2996,6 @@ class LayerNormMLP(TransformerEngineBaseModule):
                 if self.set_parallel_mode:
                     setattr(self.fc2_bias, "sequence_parallel", self.sequence_parallel)
 
-    @no_torch_dynamo()
     def forward(
         self,
         inp: torch.Tensor,
@@ -2282,6 +3021,12 @@ class LayerNormMLP(TransformerEngineBaseModule):
                              * it also allows skipping gradient accumulation during the
                                first microbatch (since it is the first gradient being
                                produced)
+
+                             With ``torch.compile`` and ``mode="reduce-overhead"``, call
+                             ``torch.compiler.cudagraph_mark_step_begin()`` once before
+                             each minibatch to keep the cached FP8 weights valid across
+                             microbatches. Under ``torch.compile``,
+                             ``fuse_wgrad_accumulation=True`` falls back to eager execution.
         """
         is_grad_enabled = torch.is_grad_enabled()
 
@@ -2337,6 +3082,15 @@ class LayerNormMLP(TransformerEngineBaseModule):
             fc1_weight, fc2_weight = self._get_weight_tensors()
             fc1_bias = self.fc1_bias if self.use_bias else None
             fc2_bias = self.fc2_bias if self.use_bias else None
+            if not debug:
+                if fc1_weight_quantizer is not None:
+                    fc1_weight_quantizer.optimize_for_gemm = self._enable_weight_preswizzle(
+                        fc1_weight_quantizer, fc1_weight
+                    )
+                if fc2_weight_quantizer is not None:
+                    fc2_weight_quantizer.optimize_for_gemm = self._enable_weight_preswizzle(
+                        fc2_weight_quantizer, fc2_weight
+                    )
             if not self.fp8:
                 if isinstance(fc1_weight, Float8Tensor):
                     fc1_weight = fc1_weight.dequantize()
@@ -2347,12 +3101,29 @@ class LayerNormMLP(TransformerEngineBaseModule):
             if self.bias_gelu_nvfusion and not use_reentrant_activation_recompute():
                 self.fast_setattr("bias_gelu_nvfusion", False)
 
-            if is_grad_enabled:
-                fwd_fn = _LayerNormMLP.apply
-                autograd_ctx = []
-            else:
-                fwd_fn = _LayerNormMLP.forward
-                autograd_ctx = [None]
+            use_compiled_op = torch.compiler.is_compiling() and _layernorm_mlp_op is not None
+            if _layernorm_mlp_op is None and torch.compiler.is_compiling():
+                warn_if_compile_disabled()
+            if use_compiled_op:
+                fallback_reason = self._compile_eager_fallback_reason(
+                    inp,
+                    skip_fp8_weight_update,
+                    fp8_output,
+                    is_grad_enabled,
+                    debug,
+                    quantizers,
+                )
+                if fallback_reason is not None:
+                    warn_compile_eager_fallback(fallback_reason)
+                    torch._dynamo.graph_break(
+                        msg=f"te.LayerNormMLP falling back to eager: {fallback_reason}"
+                    )
+                    use_compiled_op = False
+            if use_compiled_op:
+                # Process groups cross the op boundary separately from quantizers.
+                for quantizer in (fc1_input_quantizer, fc2_grad_output_quantizer):
+                    if getattr(quantizer, "amax_reduction_group", None) is not None:
+                        set_quantizer_amax_reduction_group(quantizer, None)
 
             cache_name_fc1 = (
                 None if (is_first_microbatch is None or self.is_fsdp2) else "fc1_weight"
@@ -2360,77 +3131,165 @@ class LayerNormMLP(TransformerEngineBaseModule):
             cache_name_fc2 = (
                 None if (is_first_microbatch is None or self.is_fsdp2) else "fc2_weight"
             )
-            fc1_weight_workspace = (
-                self._fp8_workspaces.get(cache_name_fc1) if cache_name_fc1 is not None else None
+            fc1_weight_workspace = None
+            fc2_weight_workspace = None
+            if cache_name_fc1 is not None and not (use_compiled_op and is_first_microbatch):
+                fc1_weight_workspace = self._fp8_workspaces.get(cache_name_fc1)
+                fc2_weight_workspace = self._fp8_workspaces.get(cache_name_fc2)
+
+            fprop_use_split_accumulator = _2X_ACC_FPROP
+            dgrad_use_split_accumulator = _2X_ACC_DGRAD
+            wgrad_use_split_accumulator = _2X_ACC_WGRAD
+            recipe_float8_block_scaling = False
+            recipe_custom = False
+            recipe_dbias_dact_fusion = False
+            if self.fp8:
+                _recipe = FP8GlobalStateManager.get_fp8_recipe()
+                backward_override = _recipe.backward_override
+                if hasattr(_recipe, "fp8_gemm_fprop"):
+                    fprop_use_split_accumulator = _recipe.fp8_gemm_fprop.use_split_accumulator
+                if hasattr(_recipe, "fp8_gemm_dgrad"):
+                    dgrad_use_split_accumulator = _recipe.fp8_gemm_dgrad.use_split_accumulator
+                if hasattr(_recipe, "fp8_gemm_wgrad"):
+                    wgrad_use_split_accumulator = _recipe.fp8_gemm_wgrad.use_split_accumulator
+                recipe_float8_block_scaling = _recipe.float8_block_scaling()
+                recipe_custom = _recipe.custom()
+                recipe_dbias_dact_fusion = _recipe_supports_dbias_dact_fusion(_recipe)
+            else:
+                backward_override = None
+
+            if debug:  # turn off userbuffers in debug mode
+                ub_overlap_ag = False
+                ub_overlap_rs = False
+                ub_overlap_rs_dgrad = False
+                ub_bulk_wgrad = False
+                ub_bulk_dgrad = False
+            else:
+                ub_overlap_ag = self.ub_overlap_ag
+                ub_overlap_rs = self.ub_overlap_rs
+                ub_overlap_rs_dgrad = self.ub_overlap_rs_dgrad
+                ub_bulk_wgrad = self.ub_bulk_wgrad
+                ub_bulk_dgrad = self.ub_bulk_dgrad
+
+            fc2_bias_tensor = (
+                fc2_bias if self.apply_bias and not self.gemm_bias_unfused_add else None
             )
-            fc2_weight_workspace = (
-                self._fp8_workspaces.get(cache_name_fc2) if cache_name_fc2 is not None else None
+            wgrad_store = None if use_compiled_op else self.wgrad_store
+
+            fwd_args = LayerNormMLPFwdArgs(
+                # tensors
+                inp=inp,
+                ln_weight=self.layer_norm_weight,
+                ln_bias=self.layer_norm_bias,
+                fc1_weight=fc1_weight,
+                fc1_bias=fc1_bias,
+                fc2_weight=fc2_weight,
+                fc2_bias=fc2_bias_tensor,
+                fc1_weight_workspace=fc1_weight_workspace,
+                fc2_weight_workspace=fc2_weight_workspace,
+                # requires_grad flags
+                input_requires_grad=inp.requires_grad,
+                ln_weight_requires_grad=self.layer_norm_weight.requires_grad,
+                ln_bias_requires_grad=(
+                    self.layer_norm_bias.requires_grad
+                    if self.layer_norm_bias is not None
+                    else False
+                ),
+                fc1_weight_requires_grad=fc1_weight.requires_grad,
+                fc1_bias_requires_grad=fc1_bias.requires_grad if fc1_bias is not None else False,
+                fc2_weight_requires_grad=fc2_weight.requires_grad,
+                fc2_bias_requires_grad=(
+                    fc2_bias_tensor.requires_grad if fc2_bias_tensor is not None else False
+                ),
+                # quantizers
+                fc1_input_quantizer=fc1_input_quantizer,
+                fc1_weight_quantizer=fc1_weight_quantizer,
+                fc1_output_quantizer=fc1_output_quantizer,
+                fc1_grad_input_quantizer=fc1_grad_input_quantizer,
+                fc1_grad_weight_quantizer=fc1_grad_weight_quantizer,
+                fc1_grad_output_quantizer=fc1_grad_output_quantizer,
+                fc2_input_quantizer=fc2_input_quantizer,
+                fc2_weight_quantizer=fc2_weight_quantizer,
+                fc2_output_quantizer=fc2_output_quantizer,
+                fc2_grad_input_quantizer=fc2_grad_input_quantizer,
+                fc2_grad_weight_quantizer=fc2_grad_weight_quantizer,
+                fc2_grad_output_quantizer=fc2_grad_output_quantizer,
+                # normalization
+                eps=self.eps,
+                normalization=self.normalization,
+                zero_centered_gamma=self.zero_centered_gamma,
+                fwd_ln_sm_margin=(
+                    self.fwd_ln_sm_margin if is_grad_enabled else self.inf_ln_sm_margin
+                ),
+                bwd_ln_sm_margin=self.bwd_ln_sm_margin,
+                return_layernorm_output=self.return_layernorm_output,
+                return_layernorm_output_gathered=self.return_layernorm_output_gathered,
+                # activation
+                activation=self.activation,
+                activation_params=self.activation_params,
+                bias_gelu_fusion=self.bias_gelu_nvfusion and not self.fp8 and not debug,
+                gemm_gelu_fusion=self.gemm_gelu_fusion and not debug,
+                # numerical / dtype config
+                activation_dtype=self.activation_dtype,
+                fp8=self.fp8,
+                fp8_calibration=self.fp8_calibration,
+                backward_override=backward_override,
+                fprop_use_split_accumulator=fprop_use_split_accumulator,
+                dgrad_use_split_accumulator=dgrad_use_split_accumulator,
+                wgrad_use_split_accumulator=wgrad_use_split_accumulator,
+                recipe_float8_block_scaling=recipe_float8_block_scaling,
+                recipe_custom=recipe_custom,
+                recipe_dbias_dact_fusion=recipe_dbias_dact_fusion,
+                debug=debug,
+                # weight-workspace caching
+                is_first_microbatch=is_first_microbatch,
+                cache_weight=cache_name_fc1 is not None,
+                skip_fp8_weight_update=skip_fp8_weight_update,
+                # tensor / sequence parallelism
+                set_parallel_mode=self.set_parallel_mode,
+                tp_group=self.tp_group,
+                tp_size=self.tp_size,
+                tensor_parallel=self.tp_size > 1,
+                sequence_parallel=self.sequence_parallel,
+                symmetric_ar_type=self.symmetric_ar_type,
+                # userbuffers
+                ub_overlap_ag=ub_overlap_ag,
+                ub_overlap_rs=ub_overlap_rs,
+                ub_overlap_rs_dgrad=ub_overlap_rs_dgrad,
+                ub_bulk_dgrad=ub_bulk_dgrad,
+                ub_bulk_wgrad=ub_bulk_wgrad,
+                # FSDP
+                fsdp_group=self.fsdp_group,
+                is_fsdp2=self.is_fsdp2,
+                # weight-grad scheduling
+                fuse_wgrad_accumulation=self.fuse_wgrad_accumulation,
+                wgrad_store=wgrad_store,
+                # activation checkpointing
+                checkpoint=self.checkpoint,
+                fp8_meta=self.fp8_meta if self.checkpoint else None,
+                recompute_for_bwd=False,
+                # misc
+                cpu_offloading=is_cpu_offload_enabled(),
+                is_grad_enabled=is_grad_enabled,
             )
 
-            non_tensor_args = (
-                self.eps,
-                is_first_microbatch,
-                self.fp8,
-                self.fp8_calibration,
-                self.wgrad_store,
-                self.fuse_wgrad_accumulation,
-                fc1_input_quantizer,
-                fc1_weight_quantizer,
-                fc1_output_quantizer,
-                fc1_grad_input_quantizer,
-                fc1_grad_weight_quantizer,
-                fc1_grad_output_quantizer,
-                fc2_input_quantizer,
-                fc2_weight_quantizer,
-                fc2_output_quantizer,
-                fc2_grad_input_quantizer,
-                fc2_grad_weight_quantizer,
-                fc2_grad_output_quantizer,
-                is_cpu_offload_enabled(),
-                self.tp_group,
-                self.tp_size,
-                self.sequence_parallel,
-                self.tp_size > 1,
-                self.activation_dtype,
-                self.return_layernorm_output,
-                self.return_layernorm_output_gathered,
-                self.bias_gelu_nvfusion and not self.fp8 and not debug,
-                self.set_parallel_mode,
-                is_grad_enabled,
-                self.fwd_ln_sm_margin if is_grad_enabled else self.inf_ln_sm_margin,
-                self.bwd_ln_sm_margin,
-                self.zero_centered_gamma,
-                self.activation,
-                self.activation_params,
-                self.normalization,
-                self.ub_overlap_ag,
-                self.ub_overlap_rs,
-                self.ub_overlap_rs_dgrad,
-                self.ub_bulk_dgrad,
-                self.ub_bulk_wgrad,
-                self.gemm_gelu_fusion and not debug,
-                self.fsdp_group,
-                self.fp8_meta,
-                cache_name_fc1 is not None,
-                skip_fp8_weight_update,
-                self.symmetric_ar_type,
-                self.checkpoint,
-                debug,
-                self.is_fsdp2,
-            )
-            out, ln_out, new_fc1_ws, new_fc2_ws = fwd_fn(
-                *autograd_ctx,
-                inp,
-                self.layer_norm_weight,
-                self.layer_norm_bias,
-                fc1_weight,
-                fc1_weight_workspace,
-                fc1_bias,
-                fc2_weight,
-                fc2_weight_workspace,
-                fc2_bias if self.apply_bias and not self.gemm_bias_unfused_add else None,
-                non_tensor_args,
-            )
+            if use_compiled_op:
+                check_gemm_dims(inp, fc1_weight)
+                out, ln_out, new_fc1_ws, new_fc2_ws = _layernorm_mlp_op(fwd_args)
+            else:
+                out, ln_out, new_fc1_ws, new_fc2_ws = _layernorm_mlp_eager(
+                    (
+                        inp,
+                        self.layer_norm_weight,
+                        self.layer_norm_bias,
+                        fc1_weight,
+                        fc1_bias,
+                        fc2_weight,
+                        fc2_bias_tensor,
+                    ),
+                    fwd_args,
+                    is_grad_enabled,
+                )
 
             if new_fc1_ws is not None and cache_name_fc1 is not None:
                 if isinstance(new_fc1_ws, torch.Tensor):
@@ -2454,6 +3313,44 @@ class LayerNormMLP(TransformerEngineBaseModule):
         if self.return_layernorm_output:
             return out, ln_out
         return out
+
+    def _compile_eager_fallback_reason(
+        self,
+        inp: torch.Tensor,
+        skip_fp8_weight_update: Optional[torch.Tensor],
+        fp8_output: bool,
+        is_grad_enabled: bool,
+        debug: bool,
+        quantizers: Sequence[Optional[Quantizer]],
+    ) -> Optional[str]:
+        """Return a fallback reason after preparing the forward quantizers."""
+        if debug:
+            return "debug instrumentation (nvidia-dlfw-inspect)"
+        if self.checkpoint and is_grad_enabled:
+            return "activation checkpointing (checkpoint=True)"
+        if isinstance(inp, (QuantizedTensor, QuantizedTensorStorage)):
+            return "a quantized input tensor"
+        if self.fsdp_group is not None:
+            return "manual TE FSDP (fsdp_group); use FSDP2 or MCore FSDP"
+        if (
+            fp8_output
+            and is_grad_enabled
+            and (inp.requires_grad or any(p.requires_grad for p in self.parameters()))
+        ):
+            return "differentiable fp8_output=True"
+        if is_cpu_offload_enabled():
+            return "CPU activation offloading"
+        # A queued store can be enabled between forward and backward.
+        if self.wgrad_store is not None and (
+            self.wgrad_store.context is not None or self.wgrad_store.delay_wgrad_compute()
+        ):
+            return "delayed wgrad compute (wgrad_store)"
+        if self.fuse_wgrad_accumulation:
+            return "fuse_wgrad_accumulation (main_grad)"
+        fp8 = FP8GlobalStateManager.is_fp8_enabled()
+        if fp8 and skip_fp8_weight_update is not None:
+            return "GPU-controlled FP8 weight cache updates"
+        return compile_unsupported_quantizer_reason(quantizers)
 
     def _get_quantizers(self, fp8_output, is_grad_enabled):
         if self.fp8:
@@ -2482,7 +3379,7 @@ class LayerNormMLP(TransformerEngineBaseModule):
                 rowwise=True,
                 columnwise=isinstance(
                     fc2_input_quantizer,
-                    (MXFP8Quantizer, Float8BlockQuantizer, NVFP4Quantizer),
+                    (MXFP8Quantizer, Float8BlockQuantizer, NVFP4Quantizer, HybridQuantizer),
                 ),
             )
             fc2_input_quantizer.internal = True
@@ -2713,50 +3610,34 @@ class LayerNormMLP(TransformerEngineBaseModule):
         fc1_weight_quantizer.internal = True
         fc2_weight_quantizer = self.quantizers["scaling_fwd"][FP8FwdTensorIdx.GEMM2_WEIGHT]
         fc2_weight_quantizer.internal = True
-        # Weight scale factors must be GEMM-swizzled before cuBLAS/CUTLASS can
-        # consume them. Pre-swizzle once at quantize time (persisted on the cached
-        # workspace when the weight is cached) instead of lazily inside every GEMM.
-        # No-op for recipes whose scales don't need swizzling (e.g. per-tensor FP8).
-        # The exception is quantized_model_init, where the weight parameter is
-        # itself quantized and gets all-gathered (FSDP2) and optimizer-updated in
-        # its unswizzled layout; swizzling would break the all-gather and the
-        # dequantize-on-update, so leave the quantizer state untouched.
-        if not self.primary_weights_in_fp8:
-            fc1_weight_quantizer.optimize_for_gemm = True
-            fc2_weight_quantizer.optimize_for_gemm = True
         return [fc1_weight_quantizer, fc2_weight_quantizer]
 
     def backward_dw(self):
-        """
-        Execute the delayed weight gradient computation.
-        This method is called after the main backward pass to compute weight gradients.
-        """
+        """Execute delayed weight-gradient GEMMs and accumulate their contributions."""
         if not self.need_backward_dw():
             return
         with get_nvtx_range_context("_LayerNormMLP_wgrad"):
-            (fc2_wgrad, fc2_bias_grad_, *_), tensor_list_fc2 = self.wgrad_store.pop()
-            if self.use_bias and self.fc1_bias.grad is None:
-                (fc1_wgrad, fc1_bias_grad, *_), _ = self.wgrad_store.pop()
-            else:
-                (fc1_wgrad, *_), _ = self.wgrad_store.pop()
-                fc1_bias_grad = None
+            (fc2_wgrad, fc2_bias_grad_, *_), _ = self.wgrad_store.pop()
+            (fc1_wgrad, fc1_bias_grad, *_), _ = self.wgrad_store.pop()
             if self.use_bias:
-                if self.fc2_bias.grad is None:
-                    if (
-                        self.fp8
-                        and FP8GlobalStateManager.get_fp8_recipe().float8_block_scaling()
-                        and self.apply_bias
-                        and not self.gemm_bias_unfused_add
-                    ):
-                        act_out = tensor_list_fc2[0]
-                        # BGRAD not fused with GEMM for float8 blockwise gemm.
-                        fc2_bias_grad_ = act_out.view(-1, act_out.shape[-1]).sum(dim=0)
-                    self.fc2_bias.grad = fc2_bias_grad_.to(self.fc2_bias.dtype)
-                if self.fc1_bias.grad is None:
-                    self.fc1_bias.grad = fc1_bias_grad.to(self.fc1_bias.dtype)
+                # Unfused bias gradients are already returned by the main backward.
+                for bias, bgrad in (
+                    (self.fc2_bias, fc2_bias_grad_),
+                    (self.fc1_bias, fc1_bias_grad),
+                ):
+                    if bgrad is not None and bgrad.numel() != 0:
+                        bgrad = bgrad.to(bias.dtype)
+                        if bias.grad is None:
+                            bias.grad = bgrad
+                        else:
+                            bias.grad.add_(bgrad)
             if not self.fuse_wgrad_accumulation:
-                self.fc2_weight.grad = fc2_wgrad.to(self.fc2_weight.dtype)
-                self.fc1_weight.grad = fc1_wgrad.to(self.fc1_weight.dtype)
+                for weight, wgrad in ((self.fc2_weight, fc2_wgrad), (self.fc1_weight, fc1_wgrad)):
+                    wgrad = wgrad.to(weight.dtype)
+                    if weight.grad is None:
+                        weight.grad = wgrad
+                    else:
+                        weight.grad.add_(wgrad)
             del fc2_bias_grad_
             del fc2_wgrad
             del fc1_wgrad

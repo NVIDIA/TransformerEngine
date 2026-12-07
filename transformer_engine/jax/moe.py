@@ -1,1992 +1,2141 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
-"""Functional Mixture-of-Experts (MoE) entry point with a single fused VJP.
+"""Mixture-of-Experts (MoE) layer for TransformerEngine JAX.
 
-This module exposes :func:`moe`, the framework-agnostic flat function that
-implements an entire MoE block (gate -> top-k routing -> token dispatch ->
-per-expert FFN -> token combine, plus optional expert parallelism via a
-shard_map / ragged_all_to_all collective) under a *single*
-``jax.custom_vjp``. It is the moral analog of
-:func:`transformer_engine.jax.layernorm_mlp.layernorm_mlp` for MoE: one
-custom_vjp boundary covers the whole block so future fusions (FP8 over the
-EP wire, fused ``ragged_all_to_all + grouped_gemm``, gate+route+dispatch
-fusion) can land without re-architecting the call site.
+This module exposes :func:`moe`, a fused MoE forward + backward path built on
+top of TE's NCCL-backed Expert Parallelism primitives
+(``tex.ep_dispatch`` / ``tex.ep_combine``). The ``router_info`` argument
+selects how tokens are routed:
 
-Design rationale
-----------------
+* :class:`RouterComputationInfo` -- TE computes the router::
 
-The earlier MoE block (:class:`transformer_engine.jax.flax.moe._MoEBlock`)
-composed many narrower custom_vjps -- one per :func:`grouped_dense`, one
-per :func:`token_dispatch`, etc. Every nested custom_vjp is a place where
-a quantized :class:`ScaledTensor` cannot survive (JAX requires custom_vjp
-inputs / outputs to be plain ``jnp.ndarray`` ish pytrees). To enable
-end-to-end FP8 flow -- in particular FP8 carried over the EP
-ragged_all_to_all -- the dispatch's quantize, the a2a, the per-expert
-FFN, the inverse a2a, and the combine all have to live inside the same
-VJP. This file collapses them into one.
+      gate  ->  topk  ->  ep_dispatch  ->  per-expert FFN (grouped GEMMs)
+            ->  ep_combine  ->  output
 
-Implementation conventions
---------------------------
+* :class:`RoutingMapInfo` -- the caller supplies expert indices and routing
+  weights (e.g. hash routing), and the ``gate -> topk`` stage is skipped::
 
-* No nested ``custom_vjp``. Every primitive's ``_fwd`` and ``_bwd`` is
-  called directly (e.g. :func:`tex.fused_topk_with_score_function_fwd` /
-  ``_bwd``, :func:`unpermute_with_mask_map`,
-  :func:`unpermute_bwd_with_merging_probs`,
-  :func:`sort_chunks_by_map(is_forward=False)`,
-  forward + reverse :func:`jax.lax.ragged_all_to_all`) so the outer
-  ``_moe_bwd_rule`` controls the bwd graph end-to-end without invoking
-  ``jax.vjp`` for re-linearization.
-* The fwd/bwd context (``ctx``) is a plain ``dict`` whose keys depend on
-  the static configuration (permutation backend, EP active or not,
-  presence of biases, aux loss enabled). The ``_moe_fwd_rule`` builds a
-  matching ``ctx_specs`` dict in lockstep when opening the EP shard_map
-  so ``out_specs`` structurally matches the body's return.
-* :func:`_dispatch` is the helper that wraps
-  ``permute -> a2a -> local_permute`` (forward); :func:`_combine` is its
-  inverse. Their ``_bwd`` siblings drive the inverse collectives in the
-  bwd rule. None of these helpers form a custom_vjp boundary.
+      external routing  ->  ep_dispatch  ->  per-expert FFN (grouped GEMMs)
+                        ->  ep_combine  ->  output
+
+Both paths run under a single ``jax.custom_vjp`` so the routing, dispatch, FFN and
+combine steps fuse cleanly under XLA without leaking intermediate
+residuals into the user-facing autograd graph.
+
+Sharding model
+--------------
+* Inbound activations are 2D ``[T, H]`` or 3D ``[B, S, H]`` sharded
+  ``((outer_dp_axes..., ep_axes...), None, None)``. The public
+  :func:`moe` soft-repins this on entry and warns when a reshard is
+  inserted.
+* The EP, grouped-quantize, and grouped-GEMM primitives operate at global
+  view. Their custom partitioning rules handle per-shard execution,
+  including EP placement and DP/FSDP gathers and reductions.
+
+FC1 and FC2 use independent quantizer sets. The sets are differentiable
+``custom_vjp`` arguments and are returned by the backward rule so
+stateful recipes follow the same update semantics as the other TE MLPs.
+``aux_loss_coeff`` and ``expert_bias`` are also supported.
 """
 
 import math
-from dataclasses import dataclass
-from enum import Enum
+import warnings
+from dataclasses import replace
 from functools import partial
-from typing import Any, NewType, Optional, Tuple, Union
+from collections.abc import Mapping
+from typing import Any, Optional, Tuple, Union
 
+import flax.struct
+import flax.linen as nn
 import jax
 import jax.numpy as jnp
-from flax import struct as flax_struct
-from jax.sharding import PartitionSpec as P
+from jax.ad_checkpoint import checkpoint_name
+from jax.sharding import NamedSharding, PartitionSpec as P
 
 from . import cpp_extensions as tex
-from .permutation import (
-    PureJaxPermState,
-    compute_ragged_all_to_all_params,
-    compute_reverse_ragged_all_to_all_params,
-    pure_jax_token_combine,
-    pure_jax_token_dispatch,
-    routing_map_to_selected_experts,
-)
+from .cpp_extensions.activation import ActivationParams
+from .cpp_extensions.misc import jax_dtype_to_te_dtype
 from .quantize import (
+    GroupedScaledTensor1x,
+    GroupedQuantizer,
+    Quantizer,
     QuantizerSet,
-    ScaledTensor,
+    ScaledTensorFactory,
+    ScalingMode,
+    QuantizeLayout,
+    QuantizerFactory,
+    ScaledTensor2x,
     TensorUsage,
     noop_quantizer_set,
     with_sharding_constraint_by_logical_axes,
 )
+from .quantize.dequantizer import _unswizzle_mxfp8_grouped_scale
+from .cpp_extensions.gemm import swizzled_scale
 from .flax.module import _convert_to_activation_function
 from .router import ScoreFunction, _validate_score_function
-from .sharding import _get_mesh
+from .sharding import MeshResource, _get_mesh, global_mesh_resource, global_shard_guard
 
-# Triton-backed primitives are imported lazily: callers on the PURE_JAX
-# permutation backend should not need ``triton`` installed. The TRITON
-# branches in this module call ``_require_triton()`` first to raise a
-# clear error if the import failed.
-try:
-    from .triton_extensions.permutation import (
-        make_chunk_sort_map,
-        make_row_id_map,
-        permute_with_mask_map,
-        permute_with_mask_map_and_pad,
-        sort_chunks_by_map,
-        unpermute_bwd_with_merging_probs,
-        unpermute_bwd_with_merging_probs_and_unpad,
-        unpermute_with_mask_map,
-        unpermute_with_mask_map_and_unpad,
+__all__ = [
+    "RouterComputationInfo",
+    "RoutingMapInfo",
+    "get_moe_recv_capacity_per_rank",
+    "moe",
+]
+
+
+def _resolve_moe_activation_params(activation_type, activation_params):
+    if activation_params is None:
+        activation_params = {}
+    if not isinstance(activation_params, Mapping):
+        raise TypeError("activation_params must be a mapping or None")
+    if activation_type != "situglu":
+        if activation_params:
+            raise ValueError("activation_params are only supported for activation_type='situglu'")
+        return ActivationParams()
+    unknown = activation_params.keys() - {"gate_beta", "up_beta"}
+    if unknown:
+        raise ValueError(f"Unsupported SiTU activation_params: {sorted(unknown, key=str)}")
+    return ActivationParams.create("situglu", **activation_params)
+
+
+def _fused_glu_activation_kwargs(activation_type, act_params, *, backward=False):
+    act_func = "situglu" if activation_type == "situglu" else "swiglu"
+    return {"act_func": ("d" if backward else "") + act_func, "act_params": act_params}
+
+
+@flax.struct.dataclass
+class RouterComputationInfo:
+    """Router parameters and settings for :func:`moe` to compute routing itself.
+
+    Array fields are pytree leaves; the remaining fields are static.
+
+    Parameters
+    ----------
+    gate_kernel : jnp.ndarray
+        ``[hidden, num_experts]`` router projection.
+    num_experts_per_tok : int
+        Top-k value for routing.
+    expert_bias : Optional[jnp.ndarray]
+        ``[num_experts]`` learnable router bias added before the top-k
+        when ``score_function='sigmoid'`` or ``'sqrtsoftplus'``. ``None``
+        disables it. The bias has no gradient through the top-k primitive
+        itself (it only steers expert selection); a zero cotangent is
+        returned for it.
+    score_function : Union[str, ScoreFunction]
+        ``"softmax"`` (default), ``"sigmoid"``, or ``"sqrtsoftplus"``.
+    use_pre_softmax : bool
+        Apply softmax before top-k (vs. after).
+    num_groups, group_topk : Optional[int]
+        Grouped top-k knobs (DeepSeek-style). ``None`` disables grouping.
+    scaling_factor : float
+        Multiplier on the routing weights.
+    aux_loss_coeff : float
+        Per-step expert-load-balance loss coefficient. ``0.0`` (default)
+        disables the aux loss entirely. When non-zero, the loss is computed
+        over the global batch from token-sharded routing scores; only the
+        ``[E]`` per-expert token counts and summed scores are all-reduced
+        across ``(*data_parallelism_axes, ep_axis)``.
+    gate_kernel_axes : Tuple[Optional[str], ...]
+        Logical sharding axes of ``gate_kernel``.
+    """
+
+    gate_kernel: jnp.ndarray
+    num_experts_per_tok: int = flax.struct.field(pytree_node=False)
+    expert_bias: Optional[jnp.ndarray] = None
+    score_function: Union[str, ScoreFunction] = flax.struct.field(
+        pytree_node=False, default="softmax"
+    )
+    use_pre_softmax: bool = flax.struct.field(pytree_node=False, default=False)
+    num_groups: Optional[int] = flax.struct.field(pytree_node=False, default=None)
+    group_topk: Optional[int] = flax.struct.field(pytree_node=False, default=None)
+    scaling_factor: float = flax.struct.field(pytree_node=False, default=1.0)
+    aux_loss_coeff: float = flax.struct.field(pytree_node=False, default=0.0)
+    gate_kernel_axes: Tuple[Optional[str], ...] = flax.struct.field(pytree_node=False, default=())
+
+
+@flax.struct.dataclass
+class RoutingMapInfo:
+    """Caller-computed routing for :func:`moe`, bypassing TE's router.
+
+    Note: the shape of ``routing_indices`` provides the number of experts per token.
+
+    Parameters
+    ----------
+    routing_indices : jnp.ndarray
+        Integer expert indices with shape ``[batch, sequence, top_k]``, or
+        ``[tokens, top_k]`` for a ``[tokens, hidden]`` input.
+        Non-differentiable. Each token's ``top_k`` indices must be distinct,
+        otherwise the default receive-capacity bound is invalid.
+    routing_weights : jnp.ndarray
+        Routing weights with the same shape as ``routing_indices``.
+        Gradients are returned through the custom VJP, so caller-side
+        routers remain fully differentiable.
+    """
+
+    routing_indices: jnp.ndarray
+    routing_weights: jnp.ndarray
+
+
+def _num_experts_per_tok(router_info: Union[RouterComputationInfo, RoutingMapInfo]) -> int:
+    if isinstance(router_info, RouterComputationInfo):
+        return router_info.num_experts_per_tok
+    return router_info.routing_indices.shape[-1]
+
+
+def _moe_mesh_axes(resource: MeshResource):
+    """Resolve physical MoE axes, keeping EP innermost in the batch shard."""
+    if resource.ep_resource is None:
+        raise ValueError("TE MoE requires MeshResource.ep_resource to name physical mesh axes.")
+    ep_axes = tex.ep._normalize_ep_axes(resource.ep_resource)
+    if not ep_axes:
+        raise ValueError("TE MoE requires MeshResource.ep_resource to name a physical mesh axis.")
+    outer_axes = tuple(
+        dict.fromkeys(
+            axis for axis in (resource.dp_resource, resource.fsdp_resource) if axis is not None
+        )
+    )
+    if any(not isinstance(axis, str) or not axis for axis in outer_axes):
+        raise ValueError("TE MoE DP and FSDP resources must name physical mesh axes.")
+    if any(axis in outer_axes for axis in ep_axes):
+        raise ValueError("TE MoE EP and outer data-parallel axes must be distinct.")
+    return resource.ep_resource, outer_axes
+
+
+def _resolve_moe_mesh_resource(
+    mesh_resource=None,
+    quant_before_fsdp_ag=False,
+):
+    """Resolve and snapshot the explicit or active mesh resource."""
+    if not isinstance(quant_before_fsdp_ag, bool):
+        raise TypeError("quant_before_fsdp_ag must be a bool.")
+    if mesh_resource is not None and not isinstance(mesh_resource, MeshResource):
+        raise TypeError("mesh_resource must be a MeshResource or None.")
+    if mesh_resource is None:
+        try:
+            mesh_resource = global_mesh_resource()
+        except AssertionError:
+            mesh_resource = None
+
+    if mesh_resource is None:
+        raise ValueError(
+            "TE MoE requires mesh_resource=MeshResource(...) or an active global_shard_guard"
+            " context."
+        )
+    # Snapshot the mutable resource so the custom VJP retains its forward-time axes.
+    mesh_resource = replace(mesh_resource)
+    _moe_mesh_axes(mesh_resource)
+    if quant_before_fsdp_ag and not mesh_resource.fsdp_resource:
+        raise ValueError("quant_before_fsdp_ag=True requires MeshResource.fsdp_resource.")
+    return mesh_resource, quant_before_fsdp_ag
+
+
+# Per-expert dispatch-slot alignment fed to ``tex.ep_prepare`` as
+# ``dispatch_output_per_expert_alignment``. NCCL EP HT requires the
+# per-expert recv block to be at least 128-token aligned, and all current
+# TE grouped-GEMM recipes (bf16/fp16/fp8/mxfp8) are satisfied by the
+# same 128-token tile, so a single constant covers every supported path.
+_ALIGN_SIZE = 128
+_CUDNN_JAX_ALIGN_SIZE = 256
+
+
+def _select_cudnn_jax_fusion(rejection_reasons: list[str], *, activation_type="silu") -> bool:
+    """Select shared cuDNN GLU/dGLU fusion or the unfused TE path."""
+    from transformer_engine_jax import get_device_compute_capability
+
+    reasons = list(rejection_reasons)
+    try:
+        capability = get_device_compute_capability(0)
+    except RuntimeError as exc:
+        reasons.append(f"could not query GPU compute capability: {exc}")
+    else:
+        if capability < 100:
+            reasons.append(f"fused kernels require SM100+, got SM{capability}")
+        is_situ = activation_type == "situglu"
+        if is_situ and capability not in (100, 103):
+            reasons.append(f"SiTU fusion requires SM100/SM103, got SM{capability}")
+        if not reasons:
+            available, error = tex.grouped_gemm_glu_dependencies_available(
+                act_func="situglu" if is_situ else "swiglu"
+            )
+            if available:
+                return True
+            reasons.append(f"shared fused API is incompatible: {error}")
+    if activation_type == "situglu":
+        raise ValueError("SiTU requires cuDNN MXFP8 fusion: " + "; ".join(reasons))
+    warnings.warn(
+        "use_cudnn_fusion=True: falling back to the unfused TE grouped-GEMM path: "
+        + "; ".join(reasons)
+        + ". Install cuDNN Frontend with shared grouped_gemm_glu/grouped_gemm_dglu "
+        "JAX APIs for dense MXFP8 and CuTeDSL JAX support; use supported GPU hardware.",
+        UserWarning,
+        stacklevel=2,
+    )
+    return False
+
+
+def _cudnn_jax_fusion_rejection_reasons(
+    x,
+    wi,
+    wi_0_bias,
+    wi_1_bias,
+    quantizer_sets,
+    *,
+    num_experts,
+    activation_type,
+    ep_axis,
+) -> list[str]:
+    """Return reasons this call cannot use cuDNN's shared grouped GLU/dGLU JAX APIs."""
+    errors = []
+    if activation_type != "situglu" and str(activation_type).lower() != "silu":
+        errors.append("requires activation_type='silu' or 'situglu'")
+    if wi_0_bias is not None or wi_1_bias is not None:
+        errors.append("does not support FC1 gate/up bias")
+    hidden = x.shape[-1]
+    standard_layout = wi.ndim == 3 and wi.shape[-2] == hidden and wi.shape[-1] % 64 == 0
+    native_layout = wi.ndim == 3 and wi.shape[-1] == hidden and wi.shape[-2] % 64 == 0
+    if not standard_layout and not native_layout:
+        errors.append(
+            "requires rank-3 wi in standard [E,K,2N] or cuDNN-native [E,2N,K] "
+            f"layout with a 64-aligned gated dimension and K={hidden}, got {wi.shape}"
+        )
+    if x.dtype not in (jnp.bfloat16, jnp.float16):
+        errors.append(f"requires BF16 or FP16 activations, got {x.dtype}")
+
+    fc1_quantizer_set, fc2_quantizer_set = quantizer_sets
+    required_quantizers = {
+        "fc1.x": fc1_quantizer_set.x,
+        "fc1.kernel": fc1_quantizer_set.kernel,
+        "fc1.dgrad": fc1_quantizer_set.dgrad,
+        "fc2.x": fc2_quantizer_set.x,
+        "fc2.kernel": fc2_quantizer_set.kernel,
+        "fc2.dgrad": fc2_quantizer_set.dgrad,
+    }
+    for name, quantizer in required_quantizers.items():
+        if not isinstance(quantizer, GroupedQuantizer):
+            errors.append(f"requires a grouped MXFP8 quantizer for {name}")
+        elif quantizer.scaling_mode != ScalingMode.MXFP8_1D_SCALING:
+            errors.append(f"requires MXFP8_1D_SCALING for {name}")
+        elif not quantizer.q_layout.is_rowwise_colwise:
+            errors.append(f"requires rowwise+colwise quantization for {name}")
+
+    if all(isinstance(q, GroupedQuantizer) for q in required_quantizers.values()):
+        if fc1_quantizer_set.x.q_dtype != fc1_quantizer_set.kernel.q_dtype:
+            errors.append("requires identical FC1 activation and weight MXFP8 payload dtypes")
+        if fc1_quantizer_set.dgrad.q_dtype != jnp.float8_e4m3fn:
+            errors.append("requires FC1 dgrad MXFP8 payload dtype float8_e4m3fn")
+        if fc2_quantizer_set.dgrad.q_dtype != fc2_quantizer_set.kernel.q_dtype:
+            errors.append("requires identical FC2 dgrad and weight MXFP8 payload dtypes")
+        supported = (jnp.float8_e4m3fn, jnp.float8_e5m2)
+        for name, quantizer in required_quantizers.items():
+            if quantizer.q_dtype not in supported:
+                errors.append(f"unsupported MXFP8 payload dtype {quantizer.q_dtype} for {name}")
+
+    mesh = _get_mesh()
+    if (
+        mesh is not None
+        and not mesh.empty
+        and all(a in mesh.shape for a in tex.ep._normalize_ep_axes(ep_axis))
+    ):
+        num_local_experts = num_experts // math.prod(
+            mesh.shape[a] for a in tex.ep._normalize_ep_axes(ep_axis)
+        )
+        if num_local_experts > 1024:
+            errors.append(f"requires at most 1024 local experts, got {num_local_experts}")
+
+    return errors
+
+
+def get_moe_recv_capacity_per_rank(
+    *,
+    num_experts: int,
+    num_experts_per_tok: int,
+    max_tokens_per_rank: int,
+    ep_size: int,
+    recv_capacity_factor: Optional[float] = None,
+    alignment: Optional[int] = None,
+    use_cudnn_fusion: bool = True,
+) -> int:
+    """Return the aligned receive capacity for one EP rank.
+
+    ``recv_capacity_factor=None`` reserves the dropless worst case. A finite
+    factor >= 1 scales the capacity needed by perfectly balanced routing and
+    is capped at the worst case. The balanced baseline includes the independent
+    per-local-expert alignment required by NCCL EP. When ``alignment`` is not
+    supplied, ``use_cudnn_fusion=True`` (default) reserves 256-token alignment,
+    including fallbacks; ``False`` reserves 128 for regular TE grouped GEMM. This keeps
+    eager bootstrap callers in sync with the later compiled ``moe()`` call.
+    The bound assumes each token's top-k expert indices are distinct.
+    """
+    if not isinstance(use_cudnn_fusion, bool):
+        raise TypeError("use_cudnn_fusion must be a bool")
+    if alignment is None:
+        alignment = _CUDNN_JAX_ALIGN_SIZE if use_cudnn_fusion else _ALIGN_SIZE
+    if num_experts <= 0 or num_experts_per_tok <= 0 or max_tokens_per_rank <= 0:
+        raise ValueError(
+            "num_experts, num_experts_per_tok, and max_tokens_per_rank must be positive"
+        )
+    if ep_size <= 0 or num_experts % ep_size != 0:
+        raise ValueError(f"num_experts={num_experts} must be divisible by ep_size={ep_size}")
+    if alignment <= 0:
+        raise ValueError(f"alignment must be positive, got {alignment}")
+    if recv_capacity_factor is not None:
+        recv_capacity_factor = float(recv_capacity_factor)
+        if not math.isfinite(recv_capacity_factor) or recv_capacity_factor < 1.0:
+            raise ValueError(
+                "recv_capacity_factor must be finite and >= 1.0, or None for worst-case capacity; "
+                f"got {recv_capacity_factor}"
+            )
+
+    num_local_experts = num_experts // ep_size
+    tokens_per_ep_group = ep_size * max_tokens_per_rank
+    max_local_assignments = tokens_per_ep_group * min(num_experts_per_tok, num_local_experts)
+    max_nonempty_experts = min(num_local_experts, max_local_assignments)
+    padded_total_bound = max_local_assignments + (alignment - 1) * max_nonempty_experts
+    aligned_total_bound = ((padded_total_bound + alignment - 1) // alignment) * alignment
+    per_expert_bound = (
+        num_local_experts * ((tokens_per_ep_group + alignment - 1) // alignment) * alignment
+    )
+    worst_case = min(per_expert_bound, aligned_total_bound)
+    if recv_capacity_factor is None:
+        return worst_case
+
+    balanced_per_expert = (
+        max_tokens_per_rank * num_experts_per_tok + num_local_experts - 1
+    ) // num_local_experts
+    balanced_aligned = (
+        num_local_experts * ((balanced_per_expert + alignment - 1) // alignment) * alignment
+    )
+    requested = math.ceil(balanced_aligned * recv_capacity_factor)
+    requested = ((requested + alignment - 1) // alignment) * alignment
+    return min(requested, worst_case)
+
+
+def _with_sharding_constraint_cast_bwd(x: jnp.ndarray, sharding) -> jnp.ndarray:
+    """Sharding constraint that keeps bwd cotangents in the primal dtype.
+
+    Plain ``jax.lax.with_sharding_constraint`` is identity on the fwd
+    but does not constrain the dtype of the cotangent that flows back
+    through it. In this MoE bwd, ``d_x`` is built from two paths:
+
+      * ``d_x_from_dispatch`` from ``ep_dispatch_bwd`` -- primal dtype
+        (bf16 in mixed precision).
+      * ``d_x_from_gate = d_logits_2d @ gate_kernel.T`` where
+        ``d_logits_2d`` is produced by
+        ``fused_topk_with_score_function_bwd``. That primitive runs at
+        fp32 because the fwd promoted ``logits_2d`` to fp32 (the fused
+        topk/softmax/sigmoid/sqrtsoftplus kernels are only validated at fp32).
+
+    JAX's type promotion then makes ``d_x_from_gate + d_x_from_dispatch``
+    fp32, so the user-visible ``d_x`` ends up wider than ``x``. That
+    doubles activation-grad bandwidth and breaks any downstream kernel
+    that pins a bf16 input layout. This wrapper inserts an explicit
+    cast back to the primal dtype on the bwd side and re-asserts the
+    same sharding there as well.
+    """
+
+    @jax.custom_vjp
+    def _constraint(y):
+        return jax.lax.with_sharding_constraint(y, sharding)
+
+    def _constraint_fwd(y):
+        return jax.lax.with_sharding_constraint(y, sharding), jnp.zeros((), dtype=y.dtype)
+
+    def _constraint_bwd(dtype_ref, grad):
+        return (jax.lax.with_sharding_constraint(grad.astype(dtype_ref.dtype), sharding),)
+
+    _constraint.defvjp(_constraint_fwd, _constraint_bwd)
+    return _constraint(x)
+
+
+def _prepare_moe_input(
+    x: jnp.ndarray,
+    ep_axis: Union[str, Tuple[str, ...]],
+    data_parallelism_axes: Tuple[str, ...],
+    *,
+    caller: str,
+) -> jnp.ndarray:
+    """Validate and constrain an MoE input to the EP communication layout.
+
+    NCCL EP forms communication groups from consecutive global ranks, with
+    the EP axes as the innermost components of the compound leading mesh axis.
+    The expected activation layout is therefore
+    ``P((*data_parallelism_axes, *ep_axes), None, None)``. If ``x`` has an
+    incompatible known sharding, this function warns before inserting the
+    reshard. The custom constraint also keeps the backward cotangent in the
+    input activation dtype.
+
+    Parameters
+    ----------
+    x : jnp.ndarray
+        Rank-3 MoE input activation.
+    ep_axis : Union[str, Tuple[str, ...]]
+        Physical mesh axis, or ordered tuple of axes, used for expert parallelism.
+    data_parallelism_axes : Tuple[str, ...]
+        Physical outer data-parallel mesh axes.
+    caller : str
+        Public API name used in diagnostics.
+
+    Returns
+    -------
+    jnp.ndarray
+        ``x`` constrained to the EP-compatible input sharding.
+    """
+    mesh = _get_mesh()
+    if mesh is None or mesh.empty:
+        raise ValueError(f"{caller}(...) requires an active jax.sharding.Mesh.")
+    ep_axes = tex.ep._normalize_ep_axes(ep_axis)
+    for axis in (*ep_axes, *data_parallelism_axes):
+        if axis not in mesh.shape:
+            raise ValueError(f"TE MoE resource axis {axis!r} is not in the active mesh.")
+
+    expected_leading: Any = (*data_parallelism_axes, *ep_axes) if data_parallelism_axes else ep_axis
+    expected_spec = P(expected_leading, None, None)
+    actual_spec = getattr(getattr(x, "sharding", None), "spec", None)
+    if actual_spec is not None and tuple(actual_spec) != tuple(expected_spec):
+        warnings.warn(
+            f"{caller}(...): inbound x sharding {actual_spec} does not match expected "
+            f"{expected_spec}; inserting a reshard. Apply "
+            "jax.lax.with_sharding_constraint upstream to avoid this overhead.",
+            UserWarning,
+            stacklevel=3,
+        )
+    return _with_sharding_constraint_cast_bwd(x, NamedSharding(mesh, expected_spec))
+
+
+# =============================================================================
+# Process-level NCCL EP bootstrap (must run eagerly, outside jax.jit)
+# =============================================================================
+#
+# ``tex.ep_bootstrap`` does a NCCL UID allgather over the JAX runtime, which
+# cannot run from inside a jit-traced function. The caller must bootstrap
+# eagerly once per process before any jitted MoE call, then record the
+# bootstrap signature via ``record_ep_bootstrap_signature_for_moe``. The
+# per-call check below verifies the recorded signature matches the current
+# MoE invocation. NCCL EP permits a smaller token count than the bootstrap
+# maximum, but the dispatch receive capacity itself must match exactly.
+
+_te_ep_bootstrap_signature: Optional[Tuple[int, int, int, int, int]] = None
+
+
+def record_ep_bootstrap_signature_for_moe(
+    num_experts: int,
+    max_tokens_per_rank: int,
+    recv_capacity_per_rank: int,
+    hidden_dim: int,
+    ep_size: int,
+) -> None:
+    """Record the params passed to ``ep_bootstrap`` so the per-call check
+    in ``_moe_fwd_rule`` can verify compatibility. Call this once per
+    process immediately after ``ep_bootstrap``.
+    """
+    global _te_ep_bootstrap_signature
+    _te_ep_bootstrap_signature = (
+        num_experts,
+        max_tokens_per_rank,
+        recv_capacity_per_rank,
+        hidden_dim,
+        ep_size,
     )
 
-    _TRITON_AVAILABLE = True
-except ImportError:
-    _TRITON_AVAILABLE = False
-    make_chunk_sort_map = None
-    make_row_id_map = None
-    permute_with_mask_map = None
-    permute_with_mask_map_and_pad = None
-    sort_chunks_by_map = None
-    unpermute_bwd_with_merging_probs = None
-    unpermute_bwd_with_merging_probs_and_unpad = None
-    unpermute_with_mask_map = None
-    unpermute_with_mask_map_and_unpad = None
 
-
-def _require_triton():
-    """Raise a clear error if Triton permutation kernels are unavailable."""
-    if not _TRITON_AVAILABLE:
-        raise ImportError(
-            "PermutationBackend.TRITON requires"
-            " ``transformer_engine.jax.triton_extensions`` (and ``triton``)."
-            " Install Triton or pass PermutationBackend.PURE_JAX."
+def _te_ep_assert_compatible_bootstrap(
+    num_experts: int,
+    max_tokens_per_rank: int,
+    recv_capacity_per_rank: int,
+    hidden_dim: int,
+    ep_size: int,
+) -> None:
+    """Verify a prior eager ``ep_bootstrap`` is compatible with this call."""
+    if _te_ep_bootstrap_signature is None:
+        raise RuntimeError(
+            "TE EP was not bootstrapped. Call"
+            " transformer_engine.jax.ep.ep_bootstrap(...) eagerly (outside"
+            " any jax.jit) once per process, then"
+            " transformer_engine.jax.moe.record_ep_bootstrap_signature_for_moe(...)"
+            " with the same params, before invoking moe()."
+        )
+    b_num_experts, b_max_tpr, b_recv_pr, b_hidden, b_ep_size = _te_ep_bootstrap_signature
+    # EP=1 sizes its own receive buffer, so the bootstrap capacity does not apply.
+    capacity_fits = ep_size == 1 or recv_capacity_per_rank <= b_recv_pr
+    if (
+        num_experts != b_num_experts
+        or hidden_dim != b_hidden
+        or ep_size != b_ep_size
+        or max_tokens_per_rank > b_max_tpr
+        or not capacity_fits
+    ):
+        raise ValueError(
+            "TE EP was already bootstrapped with signature"
+            f" (num_experts={b_num_experts}, max_tokens_per_rank={b_max_tpr},"
+            f" recv_capacity_per_rank={b_recv_pr}, hidden_dim={b_hidden},"
+            f" ep_size={b_ep_size}); this moe() call needs"
+            f" (num_experts={num_experts}, max_tokens_per_rank={max_tokens_per_rank},"
+            f" recv_capacity_per_rank={recv_capacity_per_rank}, hidden_dim={hidden_dim},"
+            f" ep_size={ep_size}). Re-bootstrap with wider params (or matching exact"
+            " sizes) is required. NCCL EP dispatch capacity must exactly match bootstrap."
         )
 
 
-PRNGKey = Any
-Shape = Tuple[int, ...]
-DType = NewType("DType", jnp.dtype)
-Array = NewType("Array", jnp.ndarray)
-
-
-__all__ = ["moe", "PermutationBackend"]
-
-
 # =============================================================================
-# Enums
+# Residual container threaded fwd -> bwd
 # =============================================================================
 
 
-class PermutationBackend(Enum):
-    """Token-dispatch / combine backend used by :func:`moe`.
+@flax.struct.dataclass
+class _Ctx:
+    """Residuals carried from the fwd rule into the bwd rule.
 
-    * ``TRITON``: TE's fused Triton kernels. Faster than ``PURE_JAX``
-      on current hardware and the recommended default.
-    * ``PURE_JAX``: ``jnp.argsort`` + gather paths compiled as plain
-      XLA; useful as a numerical reference and on builds without
-      Triton available.
+    Flattened automatically by jax.custom_vjp; ``cfg`` and
+    ``routing_weights_dtype`` are static fields (the rest are jnp.ndarray,
+    GroupedNoScaleTensor, or None when aux_loss_coeff == 0). ``router`` and the router-side
+    residuals (``logits_2d``, ``saved_scores``, ``routing_map``) are None
+    when routing is caller-supplied via :class:`RoutingMapInfo`.
     """
 
-    PURE_JAX = "pure_jax"
-    TRITON = "triton"
-
-
-# =============================================================================
-# Dispatch-state records (carried _dispatch -> _combine / *_bwd)
-# =============================================================================
-#
-# Two NamedTuples (one per permutation backend) so we get type
-# discrimination at the consumer side via ``isinstance``. The backend-
-# specific residuals are required fields; the EP-only residuals are
-# Optional and are populated only when the run is EP-active. Each field
-# is either an ``ndarray`` or ``None`` -- nothing static, since these
-# values cross the shard_map pytree boundary and would otherwise be
-# coerced into JitTracers.
-
-
-@flax_struct.dataclass
-class _PureJaxDispatchState:
-    """Residuals saved by :func:`_dispatch` on the PURE_JAX path.
-
-    Registered as a JAX pytree via ``flax.struct.dataclass``: each
-    annotated field is a leaf, ``None`` is a non-leaf sentinel. The
-    matching spec built by :func:`_build_dispatch_specs` mirrors this
-    layout so shard_map's value and spec trees line up.
-    """
-
-    group_sizes: jnp.ndarray
-    sorted_indices: jnp.ndarray
-    routing_weights: jnp.ndarray
-    # EP-only:
-    all_shards_tokens_per_expert: Optional[jnp.ndarray] = None
-    local_perm_row_id_map: Optional[jnp.ndarray] = None
-
-
-@flax_struct.dataclass
-class _TritonDispatchState:
-    """Residuals saved by :func:`_dispatch` on the TRITON path."""
-
-    group_sizes: jnp.ndarray
-    row_id_map: jnp.ndarray
-    pad_offsets: Optional[jnp.ndarray]  # populated only when align_size > 0
-    merging_probs: jnp.ndarray
-    # EP-only:
-    all_shards_tokens_per_expert: Optional[jnp.ndarray] = None
-    local_perm_row_id_map: Optional[jnp.ndarray] = None
-
-
-_DispatchState = Union[_PureJaxDispatchState, _TritonDispatchState]
-
-
-@flax_struct.dataclass
-class _BodyCtx:
-    """Residuals carried fwd_rule -> bwd_rule by :func:`_body_fwd`.
-
-    Optional fields (``expert_bias``, ``aux_*``) are ``None`` when the
-    matching feature is disabled. :func:`_build_ctx_specs` mirrors that
-    layout so the shard_map spec and value trees match leaf-for-leaf.
-    """
-
-    # Always present.
-    x: Any
-    gate_kernel: Any
-    logits_2d: Any
-    saved_scores: Any
-    routing_map: Any
-    dispatch: Any  # _DispatchState
+    x: jnp.ndarray
+    router: Optional[RouterComputationInfo]
+    logits_2d: Optional[jnp.ndarray]
+    saved_scores: Optional[jnp.ndarray]
+    routing_map: Optional[jnp.ndarray]
+    selected_experts: jnp.ndarray
+    cfg: Any = flax.struct.field(pytree_node=False)
+    handle_mem: jnp.ndarray
+    recv_topk_weights: jnp.ndarray
     casted_sorted_x_lhs_trans: Any
-    casted_wi_rhs_trans: Any  # combined [E, H, 2M] residual for fused wi_0|wi_1 bwd
-    gate_proj_out: Any
-    up_proj_out: Any
+    casted_wi_rhs_trans: Any
+    gate_proj_out: jnp.ndarray
+    up_proj_out: jnp.ndarray
     casted_intermediate_lhs_trans: Any
     casted_wo_rhs_trans: Any
-    expert_outputs: Any
-    local_group_sizes: Any
-    # Feature-gated.
-    expert_bias: Any = None
-    aux_const_buf: Any = None
+    expert_outputs: jnp.ndarray
+    local_group_sizes: jnp.ndarray
+    quantizer_sets: Any
     aux_tokens_per_expert: Any = None
-    aux_logits_for_score: Any = None
     aux_saved_scores: Any = None
+    # Caller-supplied routing only: dtype of the routing_weights cotangent.
+    routing_weights_dtype: Any = flax.struct.field(pytree_node=False, default=None)
 
 
 # =============================================================================
-# ctx / dispatch-state key conventions
+# Per-shard FFN body
 # =============================================================================
-#
-# Both ``ctx`` (carried fwd_rule -> bwd_rule) and the dispatch state
-# (carried _dispatch -> _combine / _dispatch_bwd / _combine_bwd) are plain
-# python dicts. Using a dict (rather than a flax_struct.dataclass) lets us
-# vary the populated keys with the static config without breaking
-# ``shard_map``'s ``out_specs`` structural match: the spec dict and the
-# value dict are built with the SAME keys via :func:`_build_ctx_specs`.
-#
-# Below is the key glossary so the rest of the file reads cleanly.
-#
-# DispatchState (dict): values are jnp.ndarray unless noted
-#   Always present:
-#     "group_sizes"             [n_groups]   per-expert token counts
-#                                            (n_groups = E for no-EP,
-#                                             E_local for EP)
-#     "ep_active"               bool         (carried as a Python flag,
-#                                             not in the dict; passed
-#                                             alongside)
-#   PURE_JAX backend:
-#     "sorted_indices"          [num_real + padding] argsort indices
-#     "routing_weights"         [num_tokens, topk]   per-token-per-expert weights
-#   TRITON backend:
-#     "row_id_map"              [num_tokens, 2*E + 1]
-#     "pad_offsets"             [E] or None
-#     "merging_probs"           [num_tokens, E]
-#   EP-only:
-#     "all_shards_tokens_per_expert" [num_ep, E]
-#     "local_perm_row_id_map"   [recv_buffer_rows]
-#     "local_perm_inv_row_id_map" [recv_buffer_rows]
-#
-# NOTE: per-shard compile-time-constant shapes (num_real_tokens,
-# padding_size, pre/post_a2a_buffer_shape) are NOT stored in this
-# dict; they are recomputed in _body_fwd/_body_bwd via
-# _compute_static_shape_info and passed as Python ints / int tuples to
-# the dispatch/combine helpers. Storing them in the dict would cause
-# JAX's pytree-flatten across the shard_map boundary to coerce them
-# into JitTracer 0-d arrays, which breaks Python-level control flow
-# (e.g. ``if padding > 0``) and ``jnp.zeros(shape)`` in the bwd.
-#
-# See :class:`_BodyCtx` (NamedTuple) for the ctx layout and field
-# documentation. :func:`_build_ctx_specs` returns a matching ``_BodyCtx``
-# of ``P(...)`` specs so shard_map's value/spec trees line up
-# leaf-for-leaf.
 
 
-# =============================================================================
-# Static shape helper
-# =============================================================================
-#
-# A set of per-shard shape/size values that the dispatch and combine
-# helpers (both fwd and bwd) need. They're all derivable from existing
-# static args, so we recompute them in both ``_body_fwd`` and
-# ``_body_bwd`` and pass them as Python ints / int-tuples through
-# explicit kwargs. We MUST NOT stash them inside the dynamic
-# ``state`` / ``ctx`` dict: when the dict crosses the EP shard_map's
-# out_specs/in_specs boundary, JAX's pytree-flatten coerces any Python
-# int leaves into traced 0-d arrays, which then breaks dependent Python
-# code in the bwd (e.g. ``if padding > 0`` and ``jnp.zeros(shape)``).
-
-
-@dataclass(frozen=True)
-class _StaticShapeInfo:
-    """Per-shard compile-time-constant shape info used by dispatch /
-    combine fwd and bwd. Fields are Python ints / int tuples (NOT jnp
-    arrays) so they can be passed as ordinary static keyword args.
-
-    Attributes
-    ----------
-    num_real_tokens : int
-        Per-shard count of real (non-padding) permuted tokens,
-        i.e. ``per_shard_num_tokens * num_experts_per_tok``.
-    padding_size : int
-        Per-shard number of alignment-padding tokens appended to the
-        sort buffer (``num_experts * (align_size - 1)`` when
-        ``align_size > 0``, else ``0``).
-    pre_a2a_buffer_shape : tuple[int, int]
-        ``(num_real_tokens + padding_size, hidden)`` -- the per-shard
-        shape of the sorted-inputs buffer sent over the EP
-        ragged_all_to_all in the fwd direction.
-    post_a2a_buffer_shape : Optional[tuple[int, int]]
-        ``(recv_buffer_rows, hidden)`` when EP is active, ``None``
-        otherwise.
-    """
-
-    num_real_tokens: int
-    padding_size: int
-    pre_a2a_buffer_shape: Tuple[int, int]
-    post_a2a_buffer_shape: Optional[Tuple[int, int]]
-
-
-def _compute_static_shape_info(
+def _validate_moe_quantizer_sets(
+    quantizer_sets: Tuple[QuantizerSet, QuantizerSet],
     *,
-    batch_size: int,
-    sequence_length: int,
-    hidden: int,
-    num_experts: int,
-    num_experts_per_tok: int,
-    align_size: int,
-    ep_active: bool,
-    num_ep: int = 1,
-    fsdp_sizes: Tuple[int, ...] = (),
-    recv_buffer_rows: int = 0,
-    batch_is_per_shard: bool = True,
-) -> _StaticShapeInfo:
-    """Build a :class:`_StaticShapeInfo` for the current rank.
+    num_token_groups: int,
+    num_expert_groups: int,
+) -> None:
+    """Validate the current global-view MoE quantizer contract.
 
-    ``batch_is_per_shard`` controls whether ``batch_size`` is already
-    sharded (True -- e.g. when this is called from inside a shard_map
-    body, where ``x.shape[0]`` reports the per-shard batch size) or
-    global (False -- e.g. when computing from x.shape outside the
-    shard_map body).
+    Quantizers passed to the public MoE API always describe the global logical
+    operation. The shard-mapped FFN consumes only its local group count, but it
+    must not rewrite that public metadata into a shard-local representation.
+
+    Stateful grouped recipes will eventually require sharded leading group
+    dimensions on their internal state. Until that representation exists, MoE
+    supports only no-op quantizers and stateless MXFP8 grouped quantizers.
     """
-    if ep_active and not batch_is_per_shard:
-        dp_size = math.prod(fsdp_sizes) if fsdp_sizes else 1
-        per_shard_batch = batch_size // (num_ep * dp_size)
-    else:
-        per_shard_batch = batch_size
-    per_shard_num_tokens = per_shard_batch * sequence_length
-    num_real_tokens = per_shard_num_tokens * num_experts_per_tok
-    padding_size = num_experts * (align_size - 1) if align_size > 0 else 0
-    pre_a2a_buffer_shape = (num_real_tokens + padding_size, hidden)
-    post_a2a_buffer_shape = (recv_buffer_rows, hidden) if ep_active else None
-    return _StaticShapeInfo(
-        num_real_tokens=num_real_tokens,
-        padding_size=padding_size,
-        pre_a2a_buffer_shape=pre_a2a_buffer_shape,
-        post_a2a_buffer_shape=post_a2a_buffer_shape,
-    )
+    if not isinstance(quantizer_sets, tuple) or len(quantizer_sets) != 2:
+        raise TypeError("MoE quantizer_sets must be a tuple of FC1 and FC2 QuantizerSet objects.")
 
-
-# =============================================================================
-# Dispatch / combine helpers (no VJP boundary -- pure Python)
-# =============================================================================
-
-
-def _dispatch(
-    inputs_2d: jnp.ndarray,
-    sparse_probs: jnp.ndarray,
-    routing_map: jnp.ndarray,
-    *,
-    backend: PermutationBackend,
-    num_experts: int,
-    num_experts_per_tok: int,
-    align_size: int,
-    # EP-only:
-    ep_active: bool,
-    ep_axis: Optional[str],
-    num_ep: int,
-    recv_buffer_rows: int,
-    shard_id: Optional[jnp.ndarray] = None,
-) -> Tuple[jnp.ndarray, dict]:
-    """``permute -> (a2a -> local_permute) iff ep_active``.
-
-    Returns ``(sorted_x, state)`` where ``sorted_x`` has shape
-    ``[buffer_rows, hidden]`` -- ``E`` groups (no-EP) or ``E_local`` groups
-    (EP) -- and ``state`` is a dict carrying everything :func:`_combine`
-    and the bwd helpers need to reverse the operation.
-
-    Bypasses the ``custom_vjp``-wrapped public ``token_dispatch`` /
-    ``pure_jax_token_dispatch`` wrappers (well, mostly: PURE_JAX still
-    composes through ``pure_jax_token_dispatch`` because that helper has
-    no ``custom_vjp`` itself -- only its inner ``_sort_activations`` does,
-    which is fine since we never auto-diff through it from this layer).
-    For TRITON we call the underlying ``permute_with_mask_map`` /
-    ``permute_with_mask_map_and_pad`` primitives directly.
-    """
-    num_tokens, hidden = inputs_2d.shape
-    topk = num_experts_per_tok
-
-    # Backend-specific residuals collected here, then packaged into the
-    # appropriate _*DispatchState below.
-    sorted_indices = None
-    routing_weights_kept = None
-    row_id_map = None
-    pad_offsets = None
-    merging_probs = None
-
-    # ------------------------------------------------------------------
-    # Step 1: global permute (every shard routes its own tokens over the
-    # full expert axis). Backend-specific.
-    # ------------------------------------------------------------------
-    if backend is PermutationBackend.PURE_JAX:
-        selected_experts, routing_weights = routing_map_to_selected_experts(
-            sparse_probs, routing_map, topk
-        )
-        sorted_inputs, perm_state, group_sizes = pure_jax_token_dispatch(
-            inputs_2d,
-            selected_experts,
-            num_experts=num_experts,
-            num_experts_per_tok=topk,
-            align_size=align_size,
-        )
-        # NOTE: ``perm_state.num_real_tokens`` and ``perm_state.padding_size``
-        # are compile-time Python ints; intentionally NOT stored in the
-        # returned state (would be coerced to JitTracer 0-d arrays under
-        # the EP shard_map's pytree flatten). Recompute via
-        # ``_compute_static_shape_info`` in the bwd / EP-combine
-        # call sites that need them.
-        sorted_indices = perm_state.sorted_indices
-        routing_weights_kept = routing_weights
-    else:
-        # TRITON backend -- inline the underlying primitive sequence
-        # (mirrors ``_token_dispatch_fwd_rule`` but exposes the residuals
-        # to our ctx instead of saving them inside another custom_vjp).
-        num_out_tokens = num_tokens * topk
-        row_id_map = make_row_id_map(routing_map, num_tokens, num_experts)
-        tokens_per_expert = jnp.sum(routing_map, axis=0).astype(jnp.int32)
-        if align_size > 0:
-            target_tokens_per_expert = (
-                jnp.ceil(tokens_per_expert / align_size) * align_size
-            ).astype(jnp.int32)
-            pad_lengths = target_tokens_per_expert - tokens_per_expert
-            cum_pad = jnp.cumsum(pad_lengths)
-            pad_offsets = jnp.concatenate([jnp.array([0], dtype=cum_pad.dtype), cum_pad[:-1]])
-            worst_case_out_tokens = (
-                (num_out_tokens + num_experts * (align_size - 1)) // align_size
-            ) * align_size
-            sorted_inputs, _ = permute_with_mask_map_and_pad(
-                inputs_2d,
-                row_id_map,
-                None,
-                pad_offsets,
-                num_tokens,
-                num_experts,
-                worst_case_out_tokens,
-                hidden,
-                align_size=align_size,
+    expected_groups = {
+        "x": num_token_groups,
+        "kernel": num_expert_groups,
+        "dgrad": num_token_groups,
+    }
+    for set_name, quantizer_set in zip(("FC1", "FC2"), quantizer_sets):
+        if not isinstance(quantizer_set, QuantizerSet):
+            raise TypeError(f"MoE {set_name} quantizer must be a QuantizerSet.")
+        quantizers = {
+            "x": quantizer_set.x,
+            "kernel": quantizer_set.kernel,
+            "dgrad": quantizer_set.dgrad,
+        }
+        if all(quantizer is None for quantizer in quantizers.values()):
+            continue
+        if any(quantizer is None for quantizer in quantizers.values()):
+            raise TypeError(
+                f"MoE {set_name} must use either all no-op quantizers or all grouped MXFP8 "
+                "quantizers."
             )
-            group_sizes = target_tokens_per_expert
-        else:
-            sorted_inputs, _ = permute_with_mask_map(
-                inputs_2d,
-                row_id_map,
-                None,
-                num_tokens,
-                num_experts,
-                num_out_tokens,
-                hidden,
-            )
-            pad_offsets = None
-            group_sizes = tokens_per_expert
-        merging_probs = sparse_probs
 
-    def _build_state(group_sizes_val, ep_all=None, ep_local=None):
-        if backend is PermutationBackend.PURE_JAX:
-            return _PureJaxDispatchState(
-                group_sizes=group_sizes_val,
-                sorted_indices=sorted_indices,
-                routing_weights=routing_weights_kept,
-                all_shards_tokens_per_expert=ep_all,
-                local_perm_row_id_map=ep_local,
-            )
-        return _TritonDispatchState(
-            group_sizes=group_sizes_val,
-            row_id_map=row_id_map,
-            pad_offsets=pad_offsets,
-            merging_probs=merging_probs,
-            all_shards_tokens_per_expert=ep_all,
-            local_perm_row_id_map=ep_local,
-        )
-
-    if not ep_active:
-        return sorted_inputs, _build_state(group_sizes)
-
-    # ------------------------------------------------------------------
-    # Step 2 (EP only): all_gather per-expert counts so every shard knows
-    # the [num_ep, num_experts] token-count matrix.
-    # ------------------------------------------------------------------
-    all_shards_tokens_per_expert = jax.lax.all_gather(
-        group_sizes[None, :],
-        axis_name=ep_axis,
-        axis=0,
-        tiled=True,
-    )
-
-    # ------------------------------------------------------------------
-    # Step 3 (EP only): forward ragged_all_to_all over the EP axis.
-    # ------------------------------------------------------------------
-    in_off, send_sz, out_off, recv_sz = compute_ragged_all_to_all_params(
-        all_shards_tokens_per_expert, shard_id, num_ep
-    )
-    post_a2a_buffer_shape = (recv_buffer_rows, hidden)
-    recv_buf = jnp.zeros(post_a2a_buffer_shape, dtype=sorted_inputs.dtype)
-    x_recv = jax.lax.ragged_all_to_all(
-        sorted_inputs, recv_buf, in_off, send_sz, out_off, recv_sz, axis_name=ep_axis
-    )
-
-    # ------------------------------------------------------------------
-    # Step 4 (EP only): local permute -- (source_shard, expert) ->
-    # (expert, shard). Inlined ``local_permute_after_a2a`` so we control
-    # both the row_id_map and its inverse for the bwd.
-    # ------------------------------------------------------------------
-    num_experts_local = num_experts // num_ep
-    local_expert_start = shard_id * num_experts_local
-    local_expert_columns = jax.lax.dynamic_slice(
-        all_shards_tokens_per_expert,
-        start_indices=(0, local_expert_start),
-        slice_sizes=(num_ep, num_experts_local),
-    )
-    split_sizes = local_expert_columns.reshape(-1)  # source-major
-    indices_matrix = jnp.arange(num_ep * num_experts_local, dtype=jnp.int32).reshape(
-        num_ep, num_experts_local
-    )
-    sorted_chunk_indices = indices_matrix.T.reshape(-1)  # source-major -> expert-major
-    num_chunks = num_ep * num_experts_local
-    # Build a SINGLE row_id_map. ``is_forward=True`` permutes
-    # source-major -> expert-major; ``is_forward=False`` is the exact
-    # inverse (this is exactly what ``_sort_chunks_by_index_bwd_rule``
-    # uses on the saved residual). _MoEBlock builds two row_id_maps
-    # only because it calls ``sort_chunks_by_index`` twice -- once in
-    # ``local_permute_after_a2a`` and again in ``local_unpermute_before_a2a``;
-    # each of those wrappers calls ``make_chunk_sort_map`` internally.
-    # Here we share one map across (fwd permute, fwd inverse-permute,
-    # bwd permute, bwd inverse-permute).
-    local_perm_row_id_map = make_chunk_sort_map(
-        split_sizes, sorted_chunk_indices, recv_buffer_rows, num_chunks
-    )
-    sorted_x, _ = sort_chunks_by_map(
-        x_recv, local_perm_row_id_map, None, recv_buffer_rows, hidden, is_forward=True
-    )
-    local_group_sizes = jnp.sum(local_expert_columns, axis=0)
-
-    # NOTE: pre_a2a_buffer_shape and post_a2a_buffer_shape are compile-
-    # time int tuples; intentionally NOT stored in the returned state
-    # (would be coerced to JitTracer 0-d arrays under the EP shard_map's
-    # pytree flatten). Recompute via ``_compute_static_shape_info`` in
-    # the bwd call sites that need them. For EP, ``group_sizes`` here is
-    # the per-local-expert count (the FFN runs over E_local groups, not
-    # E). The global ``group_sizes`` lives inside
-    # ``all_shards_tokens_per_expert`` if anyone needs it for
-    # diagnostics.
-    return sorted_x, _build_state(
-        local_group_sizes,
-        ep_all=all_shards_tokens_per_expert,
-        ep_local=local_perm_row_id_map,
-    )
+        for source, quantizer in quantizers.items():
+            if not isinstance(quantizer, GroupedQuantizer):
+                raise TypeError(
+                    f"MoE {set_name} {source} quantizer must be a GroupedQuantizer; "
+                    f"got {type(quantizer).__name__}."
+                )
+            if not quantizer.scaling_mode.is_mxfp8_scaling:
+                raise NotImplementedError(
+                    "TE MoE currently supports only BF16/no-op and stateless MXFP8 grouped "
+                    f"quantizers; {set_name} {source} uses {quantizer.scaling_mode}."
+                )
+            if jax.tree_util.tree_leaves(quantizer):
+                raise NotImplementedError(
+                    "TE MoE does not yet support stateful grouped quantizers. Quantizer state "
+                    "must first be represented with a sharded global group dimension."
+                )
+            expected = expected_groups[source]
+            if quantizer.n_groups != expected or len(quantizer.quantizers) != expected:
+                raise ValueError(
+                    f"MoE {set_name} {source} quantizer must describe the global logical "
+                    f"group count {expected}; got n_groups={quantizer.n_groups} and "
+                    f"{len(quantizer.quantizers)} child quantizers."
+                )
 
 
-def _combine(
-    expert_outputs: jnp.ndarray,
-    state: _DispatchState,
-    *,
-    backend: PermutationBackend,
-    ep_active: bool,
-    batch_size: int,
-    sequence_length: int,
-    dtype: jnp.dtype,
-    num_experts_per_tok: int,
-    # Per-shard compile-time-constant shape info (Python ints / int tuples).
-    # Computed by _compute_static_shape_info in the caller, passed here
-    # rather than stored in ``state`` to survive shard_map crossings.
-    num_real_tokens: int,
-    padding_size: int,
-    pre_a2a_buffer_shape: Tuple[int, int],
-    # EP-only:
-    ep_axis: Optional[str],
-    shard_id: Optional[jnp.ndarray] = None,
-    num_ep: int = 1,
-) -> Tuple[jnp.ndarray, jnp.ndarray]:
-    """Inverse of :func:`_dispatch`.
-
-    Returns ``(output, expert_outputs_post_ep)``. ``output`` is the
-    ``[B, S, H]`` combined activations. ``expert_outputs_post_ep`` is
-    the FFN-output tensor in the shape that Step 3 of the combine
-    actually consumed (i.e. after the reverse ragged_all_to_all on EP
-    runs, or the original input on non-EP). The caller stashes this as
-    the bwd residual so that ``_combine_bwd``'s Step-3 inverse sees
-    the same tensor the forward Step 3 used.
-    """
-    if ep_active:
-        # Step 1 (EP): inverse local permute. Reuse the SAME row_id_map
-        # built in _dispatch by setting is_forward=False (this is the
-        # exact inverse, identical to what
-        # ``_sort_chunks_by_index_bwd_rule`` does with the saved residual).
-        recv_buffer_rows, hidden = expert_outputs.shape
-        x_send_back, _ = sort_chunks_by_map(
-            expert_outputs,
-            state.local_perm_row_id_map,
-            None,
-            recv_buffer_rows,
-            hidden,
-            is_forward=False,
-        )
-        # Step 2 (EP): reverse ragged_all_to_all.
-        in_off_r, send_sz_r, out_off_r, recv_sz_r = compute_reverse_ragged_all_to_all_params(
-            state.all_shards_tokens_per_expert, shard_id, num_ep
-        )
-        send_back_buf = jnp.zeros(pre_a2a_buffer_shape, dtype=expert_outputs.dtype)
-        expert_outputs = jax.lax.ragged_all_to_all(
-            x_send_back,
-            send_back_buf,
-            in_off_r,
-            send_sz_r,
-            out_off_r,
-            recv_sz_r,
-            axis_name=ep_axis,
-        )
-
-    # Step 3: global combine. ``expert_outputs`` here is the post-A2A
-    # tensor under EP, or the original input under non-EP -- whichever
-    # value Step 3 actually consumes. Returned as the second tuple
-    # element so the caller can stash it as the bwd residual.
-    if backend is PermutationBackend.PURE_JAX:
-        # Reuse the reference pure-jax implementation; it has no
-        # custom_vjp on its outer surface so we can call it freely.
-        perm_state = PureJaxPermState(
-            sorted_indices=state.sorted_indices,
-            num_real_tokens=num_real_tokens,
-            padding_size=padding_size,
-        )
-        output = pure_jax_token_combine(
-            expert_outputs,
-            perm_state,
-            state.routing_weights,
-            num_experts_per_tok=num_experts_per_tok,
-            batch_size=batch_size,
-            sequence_length=sequence_length,
-        )
-        return output, expert_outputs
-    # TRITON
-    num_tokens = state.row_id_map.shape[0]
-    num_experts = (state.row_id_map.shape[1] - 1) // 2
-    hidden = expert_outputs.shape[-1]
-    if state.pad_offsets is not None:
-        out_2d, _ = unpermute_with_mask_map_and_unpad(
-            expert_outputs,
-            state.row_id_map,
-            state.merging_probs,
-            None,
-            state.pad_offsets,
-            num_tokens,
-            num_experts,
-            hidden,
-        )
-    else:
-        out_2d, _ = unpermute_with_mask_map(
-            expert_outputs,
-            state.row_id_map,
-            state.merging_probs,
-            None,
-            num_tokens,
-            num_experts,
-            hidden,
-        )
-    return out_2d.reshape(batch_size, sequence_length, hidden).astype(dtype), expert_outputs
-
-
-def _combine_bwd(  # pylint: disable=unused-argument
-    d_output: jnp.ndarray,
-    state: _DispatchState,
-    expert_outputs: jnp.ndarray,
-    *,
-    backend: PermutationBackend,
-    ep_active: bool,
-    batch_size: int,
-    sequence_length: int,
-    dtype: jnp.dtype,
-    num_experts: int,
-    num_experts_per_tok: int,
-    # Per-shard compile-time-constant shape info (Python ints / int tuples).
-    # See ``_compute_static_shape_info`` and the note in ``_dispatch``
-    # for why these are kwargs rather than state-dict entries.
-    num_real_tokens: int,
-    padding_size: int,
-    post_a2a_buffer_shape: Optional[Tuple[int, int]],
-    # EP-only:
-    ep_axis: Optional[str],
-    shard_id: Optional[jnp.ndarray] = None,
-    num_ep: int = 1,
-) -> Tuple[jnp.ndarray, Optional[jnp.ndarray]]:
-    """Inverse of :func:`_combine` on the cotangent.
-
-    Returns ``(d_expert_outputs, d_routing_weights_or_merging_probs)``.
-
-    ``expert_outputs`` is the *forward* output of the FFN (same value the
-    fwd handed to :func:`_combine`). It's required by the TRITON
-    combine_bwd kernel; for PURE_JAX we don't need it but accept it for
-    a symmetric signature.
-    """
-    # Step 3 inverse: global combine bwd.
-    d_output_2d = d_output.reshape(-1, d_output.shape[-1])
-    if backend is PermutationBackend.PURE_JAX:
-        # The pure-jax combine is:
-        #   unsort = _sort_activations(expert_outputs, argsort(sorted_indices))
-        #   if pad: unsort = unsort[:num_real]
-        #   reshape -> einsum BKE,BK -> BE -> reshape to BSE
-        # Hand-derive the bwd in plain JAX (no custom_vjp involved):
-        unsort_indices = jnp.argsort(state.sorted_indices)
-        topk = num_experts_per_tok
-        num_real = num_real_tokens
-        padding = padding_size
-        # Recover the unsorted intermediate that the fwd produced (we
-        # need it for the d_routing_weights pullback). Apply the same
-        # gather the fwd did.
-        unsort_intermediate = expert_outputs[unsort_indices]
-        if padding > 0:
-            unsort_intermediate = unsort_intermediate[:num_real]
-        # Bwd of einsum/reshape:
-        # output[B, E] = sum_K intermediate[B, K, E] * weights[B, K]
-        # d_intermediate[B, K, E] = d_output[B, E] * weights[B, K]
-        # d_weights[B, K]         = sum_E d_output[B, E] * intermediate[B, K, E]
-        rw = state.routing_weights.reshape(-1, topk)
-        intermediate_3d = unsort_intermediate.reshape(rw.shape[0], topk, -1)
-        rw_cast = rw.astype(intermediate_3d.dtype)
-        d_intermediate_3d = jnp.einsum("BE,BK -> BKE", d_output_2d, rw_cast)
-        d_routing_weights = jnp.einsum("BE,BKE -> BK", d_output_2d, intermediate_3d).astype(
-            state.routing_weights.dtype
-        )
-        d_routing_weights = d_routing_weights.reshape(state.routing_weights.shape)
-        d_unsort_intermediate = d_intermediate_3d.reshape(num_real, -1)
-        # Pad back with zeros if the fwd stripped padding.
-        if padding > 0:
-            d_unsort_intermediate = jnp.concatenate(
-                [
-                    d_unsort_intermediate,
-                    jnp.zeros(
-                        (padding, d_unsort_intermediate.shape[-1]),
-                        dtype=d_unsort_intermediate.dtype,
-                    ),
-                ],
-                axis=0,
-            )
-        # Bwd of the gather is gather-by-original-indices:
-        #   sorted = unsort[argsort(sorted_indices)]
-        #   d_sorted = scatter d_unsort via argsort(sorted_indices)
-        #            = d_unsort[sorted_indices]  (gather by original sorted_indices,
-        #              which is the inverse of argsort(sorted_indices)).
-        d_expert_outputs_global = d_unsort_intermediate[state.sorted_indices]
-    else:
-        # TRITON combine bwd: requires fwd_input (expert_outputs).
-        num_tokens = state.row_id_map.shape[0]
-        n_experts = (state.row_id_map.shape[1] - 1) // 2
-        hidden = d_output_2d.shape[-1]
-        num_out_tokens = expert_outputs.shape[0]
-        if state.pad_offsets is not None:
-            d_expert_outputs_global, d_merging_probs = unpermute_bwd_with_merging_probs_and_unpad(
-                d_output_2d,
-                state.row_id_map,
-                expert_outputs,
-                state.merging_probs,
-                state.pad_offsets,
-                num_tokens,
-                n_experts,
-                num_out_tokens,
-                hidden,
-            )
-            # The kernel only writes positions tokens map to; padded
-            # positions may contain NaN. Replace with zeros (matches
-            # ``_token_combine_bwd_rule``).
-            d_expert_outputs_global = jnp.where(
-                jnp.isnan(d_expert_outputs_global), 0.0, d_expert_outputs_global
-            )
-        else:
-            d_expert_outputs_global, d_merging_probs = unpermute_bwd_with_merging_probs(
-                d_output_2d,
-                state.row_id_map,
-                expert_outputs,
-                state.merging_probs,
-                num_tokens,
-                n_experts,
-                num_out_tokens,
-                hidden,
-            )
-        d_routing_weights = d_merging_probs
-
-    if not ep_active:
-        return d_expert_outputs_global, d_routing_weights
-
-    # Step 2 (EP) inverse: bwd of reverse ragged_all_to_all is a forward
-    # ragged_all_to_all using the SAME forward parameters (sender /
-    # receiver roles swap from the reverse direction back to forward).
-    in_off_f, send_sz_f, out_off_f, recv_sz_f = compute_ragged_all_to_all_params(
-        state.all_shards_tokens_per_expert, shard_id, num_ep
-    )
-    recv_buf_for_bwd = jnp.zeros(post_a2a_buffer_shape, dtype=d_expert_outputs_global.dtype)
-    d_x_send_back = jax.lax.ragged_all_to_all(
-        d_expert_outputs_global,
-        recv_buf_for_bwd,
-        in_off_f,
-        send_sz_f,
-        out_off_f,
-        recv_sz_f,
-        axis_name=ep_axis,
-    )
-    # Step 1 (EP) inverse: combine fwd applied is_forward=False; the
-    # bwd is is_forward=True with the SAME row_id_map.
-    recv_buffer_rows, hidden = d_x_send_back.shape
-    d_expert_outputs, _ = sort_chunks_by_map(
-        d_x_send_back,
-        state.local_perm_row_id_map,
-        None,
-        recv_buffer_rows,
-        hidden,
-        is_forward=True,
-    )
-    return d_expert_outputs, d_routing_weights
-
-
-def _dispatch_bwd(
-    d_sorted_x: jnp.ndarray,
-    state: _DispatchState,
-    inputs_2d_shape: Tuple[int, ...],
-    *,
-    backend: PermutationBackend,
-    ep_active: bool,
-    num_experts: int,
-    num_experts_per_tok: int,
-    # Per-shard compile-time-constant shape info (Python ints / int tuples).
-    # See ``_compute_static_shape_info`` and the note in ``_dispatch``
-    # for why these are kwargs rather than state-dict entries.
-    num_real_tokens: int,
-    padding_size: int,
-    pre_a2a_buffer_shape: Tuple[int, int],
-    # EP-only:
-    ep_axis: Optional[str],
-    shard_id: Optional[jnp.ndarray] = None,
-    num_ep: int = 1,
-) -> jnp.ndarray:
-    """Inverse of :func:`_dispatch` on the cotangent. Returns ``d_inputs_2d``.
-
-    The probs path through dispatch is always discarded (PURE_JAX never
-    threads probs through dispatch; TRITON technically does but the
-    caller drops ``permuted_probs``, so its cotangent is structurally
-    zero). The probs gradient instead flows back through
-    :func:`_combine_bwd`.
-    """
-    if ep_active:
-        # Step 4 inverse: dispatch fwd applied is_forward=True; bwd is
-        # is_forward=False with the SAME row_id_map.
-        recv_buffer_rows, hidden = d_sorted_x.shape
-        d_x_recv, _ = sort_chunks_by_map(
-            d_sorted_x,
-            state.local_perm_row_id_map,
-            None,
-            recv_buffer_rows,
-            hidden,
-            is_forward=False,
-        )
-        # Step 3 inverse: bwd of forward ragged_a2a is the reverse-direction
-        # ragged_a2a using the SAME params with sender/receiver swapped.
-        in_off_r, send_sz_r, out_off_r, recv_sz_r = compute_reverse_ragged_all_to_all_params(
-            state.all_shards_tokens_per_expert, shard_id, num_ep
-        )
-        recv_buf_pre = jnp.zeros(pre_a2a_buffer_shape, dtype=d_x_recv.dtype)
-        d_sorted_x = jax.lax.ragged_all_to_all(
-            d_x_recv,
-            recv_buf_pre,
-            in_off_r,
-            send_sz_r,
-            out_off_r,
-            recv_sz_r,
-            axis_name=ep_axis,
-        )
-
-    # Step 1 inverse: global permute bwd.
-    if backend is PermutationBackend.PURE_JAX:
-        # Fwd was: replicated = repeat(inputs_2d, topk, axis=0)
-        #          padded = pad(replicated, (0, padding_size))
-        #          sorted = padded[sorted_indices]
-        # Bwd:     d_padded = scatter via sorted_indices
-        #                   = d_sorted[argsort(sorted_indices)]
-        #          d_replicated = d_padded[:num_real]
-        #          d_inputs_2d  = d_replicated.reshape(T, topk, H).sum(axis=1)
-        sorted_indices = state.sorted_indices
-        num_real = num_real_tokens
-        padding = padding_size
-        topk = num_experts_per_tok
-        unsort_indices = jnp.argsort(sorted_indices)
-        d_padded = d_sorted_x[unsort_indices]
-        if padding > 0:
-            d_replicated = d_padded[:num_real]
-        else:
-            d_replicated = d_padded
-        num_tokens = inputs_2d_shape[0]
-        hidden = inputs_2d_shape[-1]
-        d_inputs_2d = d_replicated.reshape(num_tokens, topk, hidden).sum(axis=1)
-        return d_inputs_2d
-
-    # TRITON: bwd is unpermute_with_mask_map[_and_unpad].
-    num_tokens = inputs_2d_shape[0]
-    hidden = inputs_2d_shape[-1]
-    if state.pad_offsets is not None:
-        d_inputs_2d, _ = unpermute_with_mask_map_and_unpad(
-            d_sorted_x,
-            state.row_id_map,
-            None,
-            None,
-            state.pad_offsets,
-            num_tokens,
-            num_experts,
-            hidden,
-        )
-    else:
-        d_inputs_2d, _ = unpermute_with_mask_map(
-            d_sorted_x,
-            state.row_id_map,
-            None,
-            None,
-            num_tokens,
-            num_experts,
-            hidden,
-        )
-    return d_inputs_2d
-
-
-# =============================================================================
-# Per-shard body
-# =============================================================================
-
-
-def _body_fwd(  # pylint: disable=unused-argument
-    captured: dict,
-    *,
-    # Statics
-    num_experts: int,
-    num_experts_per_tok: int,
-    activation_type: str,
-    score_function: ScoreFunction,
-    use_pre_softmax: bool,
-    num_groups: Optional[int],
-    group_topk: Optional[int],
-    scaling_factor: float,
-    aux_loss_coeff: float,
-    permutation_backend: PermutationBackend,
-    align_size: int,
-    gate_inside_vjp: bool,
-    quantizer_sets: Tuple[QuantizerSet, QuantizerSet, QuantizerSet],
-    dtype: jnp.dtype,
-    # EP-only statics
-    ep_active: bool,
-    ep_axis: Optional[str],
-    data_parallelism_axes: Tuple[str, ...],
-    fsdp_sizes: Tuple[int, ...],
-    num_ep: int,
-    num_experts_local: int,
-    recv_buffer_rows: int,
-) -> Tuple[jnp.ndarray, jnp.ndarray, dict]:
-    """Per-shard forward body. Returns ``(output, aux_loss, ctx_dict)``.
-
-    ``aux_loss`` is always materialized (zeros scalar when disabled) so
-    the ``shard_map``'s ``out_specs`` has a static structure.
-    """
-    if not gate_inside_vjp:
+def _validate_dispatch_quantizer(dispatch_quantizer, fc1_x_quantizer, hidden):
+    """Check that tokens can be dispatched with ``dispatch_quantizer`` and requantized for FC1."""
+    if dispatch_quantizer.scaling_mode != ScalingMode.MXFP8_1D_SCALING:
         raise NotImplementedError(
-            "gate_inside_vjp=False is deferred to a follow-up PR; for now"
-            " the gate GEMM lives inside the MoE VJP."
+            "dispatch_quantizer supports only MXFP8_1D_SCALING, got"
+            f" {dispatch_quantizer.scaling_mode}."
+        )
+    if dispatch_quantizer.q_dtype != jnp.float8_e4m3fn:
+        raise ValueError(
+            f"dispatch_quantizer supports only E4M3 payloads, got {dispatch_quantizer.q_dtype}."
+        )
+    if not isinstance(fc1_x_quantizer, GroupedQuantizer):
+        raise ValueError(
+            "dispatch_quantizer requires an MXFP8 grouped quantizer for the FC1 input."
+        )
+    if hidden % 512 != 0:
+        raise ValueError(
+            f"dispatch_quantizer requires the hidden size to be a multiple of 512, got {hidden}."
         )
 
-    x = captured["inputs"]
-    gate_kernel = captured["gate_kernel"]
-    wi_0 = captured["wi_0"]
-    wi_1 = captured["wi_1"]
-    wo = captured["wo"]
-    wi_0_bias = captured.get("wi_0_bias")
-    wi_1_bias = captured.get("wi_1_bias")
-    wo_bias = captured.get("wo_bias")
-    expert_bias = captured.get("expert_bias")
 
-    batch_size, sequence_length, hidden = x.shape
-
-    # ---------------- Stage 1: gate ----------------
-    gate_kernel_cast = gate_kernel.astype(x.dtype)
-    gate_logits = jnp.einsum("bsh,he->bse", x, gate_kernel_cast)
-    logits_2d = gate_logits.reshape(-1, num_experts)
-    inputs_2d = x.reshape(-1, hidden)
-
-    # ---------------- Stage 2: routing ----------------
-    # Under EP, expert_bias is sharded P(ep_axis); the router needs the
-    # full E-dim view, so all_gather it.
-    if ep_active and expert_bias is not None:
-        full_expert_bias = jax.lax.all_gather(expert_bias, axis_name=ep_axis, tiled=True)
-    else:
-        full_expert_bias = expert_bias
-    # Pass an empty array sentinel when expert_bias is unused (the
-    # underlying primitive expects a real ndarray, not None).
-    eb_arg = (
-        full_expert_bias if full_expert_bias is not None else jnp.zeros((0,), dtype=jnp.float32)
+def _with_grouped_weight_buffers(tensor, data, scale_inv, original_shape):
+    """Rebuild a dense grouped weight while preserving its quantization metadata."""
+    return GroupedScaledTensor1x(
+        data=data,
+        scale_inv=scale_inv,
+        amax=tensor.amax,
+        first_dims=None,
+        last_dims=None,
+        scaling_mode=tensor.scaling_mode,
+        dq_dtype=tensor.dq_dtype,
+        _dq_func=tensor._dq_func,
+        is_colwise=tensor.is_colwise,
+        data_layout=tensor.data_layout,
+        flatten_axis=tensor.flatten_axis,
+        original_shape=original_shape,
+        pre_swizzled=True,
     )
-    sparse_probs, routing_map, saved_scores = tex.fused_topk_with_score_function_fwd(
-        logits_2d,
-        topk=num_experts_per_tok,
-        use_pre_softmax=use_pre_softmax,
-        num_groups=-1 if num_groups is None else num_groups,
-        group_topk=-1 if group_topk is None else group_topk,
-        scaling_factor=scaling_factor,
-        score_function=score_function,
-        expert_bias=eb_arg,
-        compute_aux_scores=False,
-    )
-    sparse_probs = sparse_probs.astype(dtype)
 
-    # ---------------- Stage 2b: aux loss ----------------
-    if aux_loss_coeff > 0.0:
-        if ep_active:
-            collective_axes: Any = (
-                ep_axis if not data_parallelism_axes else (ep_axis, *data_parallelism_axes)
-            )
-            global_logits_2d = jax.lax.all_gather(
-                logits_2d, axis_name=collective_axes, axis=0, tiled=True
-            )
-            _, global_routing_map, _ = tex.fused_topk_with_score_function_fwd(
-                global_logits_2d,
-                topk=num_experts_per_tok,
-                use_pre_softmax=use_pre_softmax,
-                num_groups=-1 if num_groups is None else num_groups,
-                group_topk=-1 if group_topk is None else group_topk,
-                scaling_factor=scaling_factor,
-                score_function=score_function,
-                expert_bias=eb_arg,
-                compute_aux_scores=False,
-            )
-            aux_tokens_per_expert = jnp.sum(global_routing_map.astype(jnp.int32), axis=0)
-            aux_logits_for_score = global_logits_2d
-        else:
-            aux_tokens_per_expert = jnp.sum(routing_map.astype(jnp.int32), axis=0)
-            aux_logits_for_score = logits_2d
-        # Aux-side scores: clean per-expert scores (no grouped routing,
-        # no bias). compute_aux_scores=True takes a separate path that
-        # ignores the grouping knobs.
-        aux_probs, _aux_routing_map, aux_saved_scores = tex.fused_topk_with_score_function_fwd(
-            aux_logits_for_score.astype(jnp.float32),
-            topk=num_experts_per_tok,
-            use_pre_softmax=False,
-            num_groups=-1,
-            group_topk=-1,
-            scaling_factor=1.0,
-            score_function=score_function,
-            expert_bias=jnp.zeros((0,), dtype=jnp.float32),
-            compute_aux_scores=True,
+
+def _gather_quantized_weight(tensor, fsdp_axis: str, fsdp_size: int, sharded_axis: int):
+    """Gather an MXFP8 grouped weight without gathering its BF16 source.
+
+    Grouped tensor data and scales are flat, with scales independently padded
+    and swizzled for each expert. Reassemble each expert in logical order,
+    then pad and swizzle its gathered scales for grouped GEMM. Whole-expert
+    shards can instead concatenate their already-swizzled scale blocks.
+    """
+    if isinstance(tensor, ScaledTensor2x):
+        return ScaledTensor2x(
+            _gather_quantized_weight(tensor.rowwise_tensor, fsdp_axis, fsdp_size, sharded_axis),
+            _gather_quantized_weight(tensor.colwise_tensor, fsdp_axis, fsdp_size, sharded_axis),
         )
-        aux_loss, aux_const_buf = tex.fused_moe_aux_loss_fwd(
-            aux_probs.astype(jnp.float32),
-            aux_tokens_per_expert.astype(jnp.int32),
-            topk=num_experts_per_tok,
-            coeff=aux_loss_coeff,
+    if not isinstance(tensor, GroupedScaledTensor1x):
+        raise TypeError("Quantized FSDP gather requires grouped MXFP8 weight tensors.")
+
+    local_shape = tensor.original_shape
+    num_experts = local_shape[0]
+    # The T layout swaps the two matrix dimensions within each expert.
+    data_axis = (
+        3 - sharded_axis if tensor.data_layout == "T" and sharded_axis != 0 else sharded_axis
+    )
+    global_shape = list(local_shape)
+    global_shape[data_axis] *= fsdp_size
+    global_shape = tuple(global_shape)
+    data = jax.lax.all_gather(
+        tensor.data.reshape(local_shape), fsdp_axis, axis=data_axis, tiled=True
+    ).reshape(-1)
+
+    local_matrix = local_shape[1:]
+    global_matrix = global_shape[1:]
+    # Scales use a block-wise 2D view. The local shape can include padding
+    # that differs from the padding required after the gather.
+    local_scale_shape = tensor.scaling_mode.get_scale_shape(
+        local_matrix,
+        data_layout=tensor.data_layout,
+        is_colwise=tensor.is_colwise,
+        is_padded=True,
+        flatten_axis=tensor.flatten_axis - 1,
+    )
+    if sharded_axis == 0:
+        # The grouped allocation includes a worst-case padding tail. Gather
+        # only actual expert scale blocks, then allocate the gathered tail.
+        local_scale_size = math.prod(local_scale_shape)
+        scale_inv = jax.lax.all_gather(
+            tensor.scale_inv[: num_experts * local_scale_size],
+            fsdp_axis,
+            axis=0,
+            tiled=True,
         )
     else:
-        aux_loss = jnp.zeros((), dtype=dtype)
-        aux_const_buf = None
-        aux_tokens_per_expert = None
-        aux_logits_for_score = None
-        aux_saved_scores = None
+        scale_inv = _gather_quantized_matrix_scales(
+            tensor, fsdp_axis, data_axis, local_scale_shape, global_matrix
+        )
+    expected_scale_size = tensor.scaling_mode.get_grouped_scale_shape(
+        global_shape,
+        global_shape[0],
+        tensor.is_colwise,
+        is_padded=True,
+        flatten_axis=tensor.flatten_axis,
+    )[0]
+    scale_inv = jnp.pad(scale_inv, (0, expected_scale_size - scale_inv.size))
+    return _with_grouped_weight_buffers(tensor, data, scale_inv, global_shape)
 
-    # ---------------- Stage 3: dispatch ----------------
-    shard_id = jax.lax.axis_index(ep_axis) if ep_active else None
-    sorted_x, dispatch_state = _dispatch(
-        inputs_2d,
-        sparse_probs,
-        routing_map,
-        backend=permutation_backend,
-        num_experts=num_experts,
-        num_experts_per_tok=num_experts_per_tok,
-        align_size=align_size,
-        ep_active=ep_active,
-        ep_axis=ep_axis,
-        num_ep=num_ep,
-        recv_buffer_rows=recv_buffer_rows,
-        shard_id=shard_id,
+
+def _weight_scale_shapes(tensor, matrix_shape):
+    """Return padded and active per-expert MXFP8 scale shapes."""
+    kwargs = {
+        "data_layout": tensor.data_layout,
+        "is_colwise": tensor.is_colwise,
+        "flatten_axis": tensor.flatten_axis - 1,
+    }
+    return (
+        tensor.scaling_mode.get_scale_shape(matrix_shape, is_padded=True, **kwargs),
+        tensor.scaling_mode.get_scale_shape(matrix_shape, is_padded=False, **kwargs),
     )
-    local_group_sizes = dispatch_state.group_sizes
 
-    # ---------------- Stage 4: per-expert FFN (inlined) ----------------
-    q_set_w0, q_set_w1, q_set_wo = quantizer_sets
-    if q_set_w0 == noop_quantizer_set:
-        wi_0 = wi_0.astype(sorted_x.dtype)
-    if q_set_w1 == noop_quantizer_set:
-        wi_1 = wi_1.astype(sorted_x.dtype)
-    if q_set_wo == noop_quantizer_set:
-        wo = wo.astype(sorted_x.dtype)
 
-    # GEMM 1+2 (fused): up_proj_combined = sorted_x @ wi  where
-    #   wi := concat([wi_0, wi_1], axis=-1)  -> shape [E, H, 2M]
-    #   combined_out := sorted_x @ wi        -> shape [T, 2M]
-    # Splitting the output back into ``gate_proj_out`` / ``up_proj_out``
-    # is free (it's a slicing reshape). This collapses two grouped
-    # GEMMs and two grouped quantizes of ``sorted_x`` (one per kernel)
-    # into one of each. Bias is concatenated the same way.
-    #
-    # FP8/MXFP8 caveat: per-expert amax is now computed over [H, 2M]
-    # rather than [H, M] for each of wi_0 / wi_1 separately, so the
-    # representable range for one of the two halves may shift slightly
-    # vs. the pre-fusion code. Numerics tests cover this.
-    inter_M = wi_0.shape[-1]
-    wi_combined = jnp.concatenate([wi_0, wi_1], axis=-1)
+def _read_weight_scale(tensor, expert, padded_shape, plain_shape):
+    """Read one expert's active scales in matrix order."""
+    scale_size = math.prod(padded_shape)
+    swizzled = jax.lax.dynamic_slice_in_dim(tensor.scale_inv, expert * scale_size, scale_size)
+    plain = _unswizzle_mxfp8_grouped_scale(swizzled, padded_shape, tensor.is_colwise)
+    return plain[: plain_shape[0], : plain_shape[1]]
+
+
+def _swizzle_weight_scale(plain, padded_shape, is_colwise):
+    """Pad and swizzle one expert's scale matrix for grouped GEMM."""
+    padded = jnp.pad(
+        plain, ((0, padded_shape[0] - plain.shape[0]), (0, padded_shape[1] - plain.shape[1]))
+    )
+    return swizzled_scale(padded, 1, is_colwise).reshape(-1)
+
+
+def _gather_quantized_matrix_scales(tensor, fsdp_axis, data_axis, local_scale_shape, global_matrix):
+    """Reassemble scales when FSDP splits each expert's matrix dimension."""
+    _, local_unpadded_shape = _weight_scale_shapes(tensor, tensor.original_shape[1:])
+    global_padded_shape, global_unpadded_shape = _weight_scale_shapes(tensor, global_matrix)
+    scale_axis = data_axis - 1
+    gathered_scales = []
+    for expert in range(tensor.original_shape[0]):
+        local_plain = _read_weight_scale(tensor, expert, local_scale_shape, local_unpadded_shape)
+        full_plain = jax.lax.all_gather(local_plain, fsdp_axis, axis=scale_axis, tiled=True)
+        assert full_plain.shape == global_unpadded_shape
+        gathered_scales.append(
+            _swizzle_weight_scale(full_plain, global_padded_shape, tensor.is_colwise)
+        )
+    return jnp.concatenate(gathered_scales)
+
+
+def _resolve_cudnn_native_weight_layout(wi, hidden, layout=None):
+    """Resolve FC1 parameter storage using its global shape or an explicit flag."""
+    if layout is not None and not isinstance(layout, bool):
+        raise TypeError("cudnn_native_weight_layout must be a bool or None")
+    standard = wi.ndim == 3 and wi.shape[1] == hidden and wi.shape[2] % 2 == 0
+    native = wi.ndim == 3 and wi.shape[2] == hidden and wi.shape[1] % 64 == 0
+    if layout is None:
+        if standard and native:
+            raise ValueError(
+                "Ambiguous square FC1 weight layout; pass cudnn_native_weight_layout="
+                "False for standard [E,K,2N] or True for native [E,2N,K] storage."
+            )
+        if standard or native:
+            return native
+    elif native if layout else standard:
+        return layout
+    raise ValueError(f"Invalid FC1 weight shape {wi.shape} for K={hidden} and layout={layout}")
+
+
+def _weight_fsdp_axis(spec, fsdp_axis):
+    """Find the tensor dimension partitioned by the physical FSDP resource."""
+    return next(
+        (
+            i
+            for i, axes in enumerate(spec)
+            if fsdp_axis in (axes if isinstance(axes, tuple) else (axes,))
+        ),
+        None,
+    )
+
+
+def _swiglu_column_indices(width, interleave):
+    """Map contiguous gate/up halves to 32-column pairs, or undo that mapping."""
+    if width % 64:
+        raise ValueError("The global gated dimension must be divisible by 64")
+    blocks = jnp.arange(width // 32)
+    blocks = (
+        blocks.reshape(2, -1).T.reshape(-1) if interleave else blocks.reshape(-1, 2).T.reshape(-1)
+    )
+    columns = (blocks[:, None] * 32 + jnp.arange(32)[None, :]).reshape(-1)
+    return blocks, columns
+
+
+def _reorder_quantized_swiglu_weight(tensor, *, interleave):
+    """Permute gathered MXFP8 columns and their scales without requantization.
+
+    Input logical storage is [E,K,2N]. Both rowwise and colwise copies may use
+    physical N or T layout. Gate/up boundaries and permutations are 32-aligned,
+    so each quantization block keeps its original data and inverse scale.
+    """
+    if isinstance(tensor, ScaledTensor2x):
+        return ScaledTensor2x(
+            _reorder_quantized_swiglu_weight(tensor.rowwise_tensor, interleave=interleave),
+            _reorder_quantized_swiglu_weight(tensor.colwise_tensor, interleave=interleave),
+        )
+    if not isinstance(tensor, GroupedScaledTensor1x):
+        raise TypeError("SwiGLU weight reordering requires grouped MXFP8 tensors")
+    if tensor.scaling_mode != ScalingMode.MXFP8_1D_SCALING or not tensor.pre_swizzled:
+        raise ValueError("SwiGLU weight reordering requires pre-swizzled MXFP8 scales")
+
+    shape = tensor.original_shape
+    data_axis = 1 if tensor.data_layout == "T" else 2
+    block_indices, column_indices = _swiglu_column_indices(shape[data_axis], interleave)
+    data = jnp.take(tensor.data.reshape(shape), column_indices, axis=data_axis).reshape(-1)
+    padded_shape, plain_shape = _weight_scale_shapes(tensor, shape[1:])
+    scale_axis = data_axis - 1
+    # Rowwise scales cover 32 columns; colwise scales have one entry per column.
+    scale_indices = (
+        block_indices if plain_shape[scale_axis] == shape[data_axis] // 32 else column_indices
+    )
+    reordered_scales = []
+    for expert in range(shape[0]):
+        plain = _read_weight_scale(tensor, expert, padded_shape, plain_shape)
+        reordered = jnp.take(plain, scale_indices, axis=scale_axis)
+        reordered_scales.append(_swizzle_weight_scale(reordered, padded_shape, tensor.is_colwise))
+    scale_inv = jnp.concatenate(reordered_scales)
+    scale_inv = jnp.pad(scale_inv, (0, tensor.scale_inv.size - scale_inv.size))
+    return _with_grouped_weight_buffers(tensor, data, scale_inv, shape)
+
+
+def _prepare_fc1_weight(
+    wi, quantizer, *, fused, native_layout, quant_before_fsdp_ag, fsdp_axis, fsdp_size, sharded_axis
+):
+    """Convert FC1 storage and gather quantized shards in the correct logical order."""
+    gated_axis = 1 if native_layout else 2
+    convert_layout = bool(fused) != native_layout
+    convert_after_gather = convert_layout and quant_before_fsdp_ag and sharded_axis == gated_axis
+    if native_layout and not fused:
+        wi = wi.transpose(0, 2, 1)
+        if sharded_axis in (1, 2):
+            sharded_axis = 3 - sharded_axis
+        if not convert_after_gather:
+            gate, up = tex.unpack_gated_activation_pair(wi)
+            wi = jnp.concatenate((gate, up), axis=-1)
+    elif fused and not native_layout and not convert_after_gather:
+        # pylint cannot infer the number of arrays returned by jnp.split.
+        # pylint: disable-next=unbalanced-tuple-unpacking
+        gate, up = jnp.split(wi, 2, axis=-1)
+        wi = tex.pack_gated_activation_pair(gate, up)
+
+    casted = tex.grouped_quantize(wi, quantizer, flatten_axis=-1)
+    if quant_before_fsdp_ag and sharded_axis is not None:
+        casted = _gather_quantized_weight(casted, fsdp_axis, fsdp_size, sharded_axis)
+    if convert_after_gather:
+        casted = _reorder_quantized_swiglu_weight(casted, interleave=bool(fused))
+    return casted
+
+
+def _ffn_fwd_per_shard(
+    recv_tokens_local: jnp.ndarray,
+    recv_topk_weights_local: jnp.ndarray,
+    token_counts_local: jnp.ndarray,
+    wi: jnp.ndarray,
+    wo: jnp.ndarray,
+    recv_scale_inv_local: Optional[jnp.ndarray],
+    wi_0_bias: Optional[jnp.ndarray],
+    wi_1_bias: Optional[jnp.ndarray],
+    wo_bias: Optional[jnp.ndarray],
+    quantizer_sets: Tuple[QuantizerSet, QuantizerSet],
+    *,
+    compute_dtype,
+    num_local_experts: int,
+    activation_type: str,
+    apply_topk_weights_early: bool,
+    use_cudnn_jax_fusion: bool,
+    wi_0_checkpoint_name: Optional[str],
+    wi_1_checkpoint_name: Optional[str],
+    wo_checkpoint_name: Optional[str],
+    cudnn_native_weight_layout: bool,
+    quant_before_fsdp_ag: bool,
+    fsdp_axis: Optional[str],
+    fsdp_size: int,
+    wi_fsdp_axis: Optional[int],
+    wo_fsdp_axis: Optional[int],
+    act_params: ActivationParams = ActivationParams(),
+):
+    """Run the grouped FFN on one shard's EP receive buffer.
+
+    ``recv_scale_inv_local`` is set when ``recv_tokens_local`` holds dispatched MXFP8 data. The
+    dispatched data is consumed by the forward FC1 GEMM directly, and only the FC1 operands for
+    the backward pass are requantized from it.
+    """
+    hidden = recv_tokens_local.shape[-1]
+    sorted_x = recv_tokens_local.reshape(-1, hidden)
+    recv_w_flat = recv_topk_weights_local.reshape(-1)
+    group_sizes = token_counts_local.reshape(-1).astype(jnp.int32)
+
+    wi = wi.astype(compute_dtype)
+    wo = wo.astype(compute_dtype)
+
     wi_combined_bias = (
         jnp.concatenate([wi_0_bias, wi_1_bias], axis=-1) if wi_0_bias is not None else None
     )
-    casted_sorted_x = tex.grouped_quantize(sorted_x, q_set_w0.x, local_group_sizes, flatten_axis=-1)
-    casted_wi = tex.grouped_quantize(wi_combined, q_set_w0.kernel, flatten_axis=-1)
-    combined_out = tex.grouped_gemm(
-        casted_sorted_x.get_tensor(usage=TensorUsage.LHS),
-        casted_wi.get_tensor(usage=TensorUsage.RHS),
-        contracting_dims=((1,), (1,)),
-        bias=wi_combined_bias,
-    )
-    gate_proj_out = combined_out[..., :inter_M]
-    up_proj_out = combined_out[..., inter_M:]
-    casted_sorted_x_lhs_trans = casted_sorted_x.get_tensor(usage=TensorUsage.LHS_TRANS)
-    casted_wi_rhs_trans = casted_wi.get_tensor(usage=TensorUsage.RHS_TRANS)
-    if isinstance(casted_sorted_x_lhs_trans, ScaledTensor):
-        casted_sorted_x_lhs_trans = casted_sorted_x_lhs_trans.checkpoint(q_set_w0.x)
-    if isinstance(casted_wi_rhs_trans, ScaledTensor):
-        casted_wi_rhs_trans = casted_wi_rhs_trans.checkpoint(q_set_w0.kernel)
 
-    # Activation: intermediate = act(gate_proj_out) * up_proj_out
-    act_fn = _convert_to_activation_function(activation_type)
-    intermediate = act_fn(gate_proj_out) * up_proj_out
-
-    # GEMM 3: expert_outputs = intermediate @ wo
-    casted_intermediate = tex.grouped_quantize(
-        intermediate, q_set_wo.x, local_group_sizes, flatten_axis=-1
+    fc1_quantizer_set, fc2_quantizer_set = quantizer_sets
+    if recv_scale_inv_local is None:
+        casted_sorted_x = tex.grouped_quantize(
+            sorted_x,
+            fc1_quantizer_set.x,
+            group_sizes,
+            flatten_axis=-1,
+        )
+    else:
+        casted_sorted_x = tex.grouped_requantize(
+            sorted_x,
+            recv_scale_inv_local.reshape(sorted_x.shape[0], -1),
+            group_sizes,
+            fc1_quantizer_set.x,
+            compute_dtype,
+        )
+    casted_wi = _prepare_fc1_weight(
+        wi,
+        fc1_quantizer_set.kernel,
+        fused=use_cudnn_jax_fusion,
+        native_layout=cudnn_native_weight_layout,
+        quant_before_fsdp_ag=quant_before_fsdp_ag,
+        fsdp_axis=fsdp_axis,
+        fsdp_size=fsdp_size,
+        sharded_axis=wi_fsdp_axis,
     )
-    casted_wo = tex.grouped_quantize(wo, q_set_wo.kernel, flatten_axis=-1)
+    casted_intermediate = None
+    if use_cudnn_jax_fusion:
+        casted_sorted_x_lhs = casted_sorted_x.get_tensor(usage=TensorUsage.LHS)
+        casted_wi_rhs = casted_wi.get_tensor(
+            usage=TensorUsage.LHS if cudnn_native_weight_layout else TensorUsage.RHS
+        )
+        # Quantized gathering may have expanded the gated dimension since packing.
+        combined = casted_wi_rhs.data.size // (num_local_experts * hidden)
+        padded_offsets = jnp.cumsum(group_sizes, dtype=jnp.int32)
+        prob = (
+            recv_w_flat[:, None, None]
+            if apply_topk_weights_early
+            else jnp.ones((sorted_x.shape[0], 1, 1), dtype=jnp.float32)
+        )
+        (
+            combined_out_3d,
+            intermediate_row,
+            intermediate_col,
+            intermediate_scale_row,
+            intermediate_scale_col,
+        ) = tex.grouped_gemm_glu(
+            casted_sorted_x_lhs.data.reshape(sorted_x.shape[0], hidden, 1),
+            (
+                casted_wi_rhs.data.reshape(num_local_experts, combined, hidden)
+                if cudnn_native_weight_layout
+                else casted_wi_rhs.data.reshape(num_local_experts, hidden, combined).transpose(
+                    0, 2, 1
+                )
+            ),
+            casted_sorted_x_lhs.scale_inv,
+            casted_wi_rhs.scale_inv,
+            padded_offsets,
+            prob,
+            compute_dtype=compute_dtype,
+            output_dtype=fc2_quantizer_set.x.q_dtype,
+            **_fused_glu_activation_kwargs(activation_type, act_params),
+        )
+        combined_out = combined_out_3d.reshape(sorted_x.shape[0], combined)
+        if wi_0_checkpoint_name is not None:
+            combined_out = checkpoint_name(combined_out, wi_0_checkpoint_name)
+        if wi_1_checkpoint_name is not None:
+            combined_out = checkpoint_name(combined_out, wi_1_checkpoint_name)
+        # The fused backward consumes interleaved C directly. Keep both residual
+        # slots as aliases instead of materializing an otherwise-unused unpack.
+        gate_proj_out = up_proj_out = combined_out
+
+        intermediate_shape = (sorted_x.shape[0], combined // 2)
+        scaling_mode = fc2_quantizer_set.x.scaling_mode
+        row_scale_size = scaling_mode.get_grouped_scale_shape(
+            intermediate_shape,
+            num_local_experts,
+            False,
+            is_padded=True,
+            flatten_axis=1,
+        )[0]
+        col_scale_size = scaling_mode.get_grouped_scale_shape(
+            intermediate_shape,
+            num_local_experts,
+            True,
+            is_padded=True,
+            flatten_axis=1,
+        )[0]
+        intermediate_scale_row = jnp.pad(
+            intermediate_scale_row,
+            (0, row_scale_size - intermediate_scale_row.size),
+        )
+        intermediate_scale_col = jnp.pad(
+            intermediate_scale_col,
+            (0, col_scale_size - intermediate_scale_col.size),
+        )
+        for checkpoint_label in (wi_0_checkpoint_name, wi_1_checkpoint_name):
+            if checkpoint_label is not None:
+                intermediate_row = checkpoint_name(intermediate_row, checkpoint_label)
+                intermediate_col = checkpoint_name(intermediate_col, checkpoint_label)
+                intermediate_scale_row = checkpoint_name(intermediate_scale_row, checkpoint_label)
+                intermediate_scale_col = checkpoint_name(intermediate_scale_col, checkpoint_label)
+        casted_intermediate = ScaledTensorFactory.create(
+            data=intermediate_row.reshape(-1),
+            scale_inv=intermediate_scale_row,
+            colwise_data=intermediate_col.reshape(-1),
+            colwise_scale_inv=intermediate_scale_col,
+            scaling_mode=scaling_mode,
+            dq_dtype=compute_dtype,
+            data_layout=fc2_quantizer_set.x.data_layout,
+            q_layout=fc2_quantizer_set.x.q_layout,
+            flatten_axis=1,
+            first_dims=group_sizes,
+            original_shape=intermediate_shape,
+            pre_swizzled=True,
+        )
+    else:
+        combined_out = tex.grouped_gemm(
+            casted_sorted_x.get_tensor(usage=TensorUsage.LHS),
+            casted_wi.get_tensor(usage=TensorUsage.RHS),
+            contracting_dims=((1,), (1,)),
+            bias=wi_combined_bias,
+        )
+        # pylint: disable-next=unbalanced-tuple-unpacking
+        gate_proj_out, up_proj_out = jnp.split(combined_out, 2, axis=-1)
+    if not use_cudnn_jax_fusion:
+        if wi_0_checkpoint_name is not None:
+            gate_proj_out = checkpoint_name(gate_proj_out, wi_0_checkpoint_name)
+        if wi_1_checkpoint_name is not None:
+            up_proj_out = checkpoint_name(up_proj_out, wi_1_checkpoint_name)
+
+    # Activation inputs (gate_proj_out, up_proj_out) stay in the wi GEMM
+    # output dtype; the activation output (`intermediate`) stays in the
+    # dtype the wo GEMM / wo's quantized input consumes. For bf16 compute
+    # that's all bf16; for FP8/FP4 the downstream grouped_quantize is what
+    # transitions to the target precision.
+    if not use_cudnn_jax_fusion:
+        act_fn = _convert_to_activation_function(activation_type)
+        intermediate = act_fn(gate_proj_out) * up_proj_out
+    if apply_topk_weights_early and not use_cudnn_jax_fusion:
+        # Fold the per-token combine weights into the FFN intermediate;
+        # the downstream wo GEMM is linear so this is equivalent to the
+        # late-weighting path. Grouped GEMM skips overallocation tail padding automatically.
+        # Padding between groups is padded with zeros by NCCL EP.
+        intermediate = intermediate * recv_w_flat[:, None].astype(intermediate.dtype)
+
+    if not use_cudnn_jax_fusion:
+        casted_intermediate = tex.grouped_quantize(
+            intermediate,
+            fc2_quantizer_set.x,
+            group_sizes,
+            flatten_axis=-1,
+        )
+    casted_wo = tex.grouped_quantize(wo, fc2_quantizer_set.kernel, flatten_axis=-1)
+    if quant_before_fsdp_ag and wo_fsdp_axis is not None:
+        casted_wo = _gather_quantized_weight(casted_wo, fsdp_axis, fsdp_size, wo_fsdp_axis)
     expert_outputs = tex.grouped_gemm(
         casted_intermediate.get_tensor(usage=TensorUsage.LHS),
         casted_wo.get_tensor(usage=TensorUsage.RHS),
         contracting_dims=((1,), (1,)),
         bias=wo_bias,
     )
-    casted_intermediate_lhs_trans = casted_intermediate.get_tensor(usage=TensorUsage.LHS_TRANS)
-    casted_wo_rhs_trans = casted_wo.get_tensor(usage=TensorUsage.RHS_TRANS)
-    if isinstance(casted_intermediate_lhs_trans, ScaledTensor):
-        casted_intermediate_lhs_trans = casted_intermediate_lhs_trans.checkpoint(q_set_wo.x)
-    if isinstance(casted_wo_rhs_trans, ScaledTensor):
-        casted_wo_rhs_trans = casted_wo_rhs_trans.checkpoint(q_set_wo.kernel)
-
-    # ---------------- Stage 5: combine ----------------
-    # Compute per-shard static shape info once and pass through both
-    # _combine and (later) the bwd helpers via kwargs -- never via the
-    # state dict, which gets pytree-flattened across shard_map and would
-    # coerce Python ints into JitTracer 0-d arrays.
-    _static_shape = _compute_static_shape_info(
-        batch_size=batch_size,
-        sequence_length=sequence_length,
-        hidden=hidden,
-        num_experts=num_experts,
-        num_experts_per_tok=num_experts_per_tok,
-        align_size=align_size,
-        ep_active=ep_active,
-        num_ep=num_ep,
-        fsdp_sizes=fsdp_sizes,
-        recv_buffer_rows=recv_buffer_rows,
+    if wo_checkpoint_name is not None:
+        expert_outputs = checkpoint_name(expert_outputs, wo_checkpoint_name)
+    expert_outputs_3d = expert_outputs.reshape(1, expert_outputs.shape[0], expert_outputs.shape[1])
+    group_sizes_2d = group_sizes.reshape(1, num_local_experts)
+    ffn_activation_residual = combined_out if use_cudnn_jax_fusion else gate_proj_out
+    residuals = (
+        casted_sorted_x.get_tensor(usage=TensorUsage.LHS_TRANS).checkpoint(fc1_quantizer_set.x),
+        casted_wi.get_tensor(
+            usage=(
+                TensorUsage.RHS
+                if use_cudnn_jax_fusion and cudnn_native_weight_layout
+                else TensorUsage.RHS_TRANS
+            )
+        ).checkpoint(fc1_quantizer_set.kernel),
+        ffn_activation_residual,
+        up_proj_out,
+        casted_intermediate.get_tensor(usage=TensorUsage.LHS_TRANS).checkpoint(fc2_quantizer_set.x),
+        casted_wo.get_tensor(usage=TensorUsage.RHS_TRANS).checkpoint(fc2_quantizer_set.kernel),
+        group_sizes_2d,
     )
-    # ``expert_outputs_residual`` is the post-A2A FFN-output tensor that
-    # Step 3 of the combine actually consumed. Saving this (rather than
-    # the pre-A2A shard-local FFN output) is what makes
-    # ``_combine_bwd``'s Step-3 inverse see the same value the forward
-    # Step 3 saw -- otherwise EP + TRITON yields wrong d_expert_outputs.
-    output, expert_outputs_residual = _combine(
-        expert_outputs,
-        dispatch_state,
-        backend=permutation_backend,
-        ep_active=ep_active,
-        batch_size=batch_size,
-        sequence_length=sequence_length,
-        dtype=dtype,
-        num_experts_per_tok=num_experts_per_tok,
-        num_real_tokens=_static_shape.num_real_tokens,
-        padding_size=_static_shape.padding_size,
-        pre_a2a_buffer_shape=_static_shape.pre_a2a_buffer_shape,
-        ep_axis=ep_axis,
-        shard_id=shard_id,
-        num_ep=num_ep,
-    )
-
-    # ---------------- Build ctx ----------------
-    aux_enabled = aux_loss_coeff > 0.0
-    ctx = _BodyCtx(
-        x=x,
-        gate_kernel=gate_kernel,
-        logits_2d=logits_2d,
-        saved_scores=saved_scores,
-        routing_map=routing_map,
-        dispatch=dispatch_state,
-        casted_sorted_x_lhs_trans=casted_sorted_x_lhs_trans,
-        casted_wi_rhs_trans=casted_wi_rhs_trans,
-        gate_proj_out=gate_proj_out,
-        up_proj_out=up_proj_out,
-        casted_intermediate_lhs_trans=casted_intermediate_lhs_trans,
-        casted_wo_rhs_trans=casted_wo_rhs_trans,
-        expert_outputs=expert_outputs_residual,
-        local_group_sizes=local_group_sizes,
-        expert_bias=expert_bias if expert_bias is not None else None,
-        aux_const_buf=aux_const_buf if aux_enabled else None,
-        aux_tokens_per_expert=aux_tokens_per_expert if aux_enabled else None,
-        aux_logits_for_score=aux_logits_for_score if aux_enabled else None,
-        aux_saved_scores=aux_saved_scores if aux_enabled else None,
-    )
-
-    return output, aux_loss, ctx
+    return expert_outputs_3d, residuals
 
 
-def _body_bwd(  # pylint: disable=unused-argument
-    ctx: _BodyCtx,
-    dy_pair: Tuple[jnp.ndarray, jnp.ndarray],
+def _ffn_bwd_per_shard(
+    d_expert_outputs_local: jnp.ndarray,
+    casted_sorted_x_lhs_trans,
+    casted_wi_rhs_trans,
+    gate_proj_out: jnp.ndarray,
+    up_proj_out: jnp.ndarray,
+    casted_intermediate_lhs_trans,
+    casted_wo_rhs_trans,
+    local_group_sizes: jnp.ndarray,
+    recv_topk_weights_local: jnp.ndarray,
+    quantizer_sets: Tuple[QuantizerSet, QuantizerSet],
     *,
-    num_experts: int,
-    num_experts_per_tok: int,
     activation_type: str,
-    score_function: ScoreFunction,
-    use_pre_softmax: bool,
-    num_groups: Optional[int],
-    group_topk: Optional[int],
-    scaling_factor: float,
-    aux_loss_coeff: float,
-    permutation_backend: PermutationBackend,
-    align_size: int,
-    gate_inside_vjp: bool,
-    quantizer_sets: Tuple[QuantizerSet, QuantizerSet, QuantizerSet],
-    dtype: jnp.dtype,
-    ep_active: bool,
-    ep_axis: Optional[str],
-    data_parallelism_axes: Tuple[str, ...],
-    fsdp_sizes: Tuple[int, ...],
-    num_ep: int,
-    num_experts_local: int,
-    recv_buffer_rows: int,
-    # Static side info (kept here rather than inside ctx because they're
-    # python flags / shapes, not array leaves):
-    has_wi_bias: bool,
-    has_wo_bias: bool,
-    has_expert_bias: bool,
-    x_shape: Tuple[int, ...],
-) -> dict:
-    """Per-shard backward body. Returns a dict of grads keyed identically
-    to the ``captured`` dict consumed by :func:`_body_fwd`."""
-    if not gate_inside_vjp:
-        raise NotImplementedError("gate_inside_vjp=False is deferred to a follow-up PR.")
+    apply_topk_weights_early: bool,
+    has_bias: bool,
+    use_cudnn_jax_fusion: bool,
+    cudnn_native_weight_layout: bool,
+    act_params: ActivationParams = ActivationParams(),
+):
+    """Backward mirror of :func:`_ffn_fwd_per_shard`."""
+    group_sizes = local_group_sizes.reshape(-1).astype(jnp.int32)
+    d_eo_2d = d_expert_outputs_local.reshape(-1, d_expert_outputs_local.shape[-1])
+    recv_w_flat = recv_topk_weights_local.reshape(-1)
+    fc1_quantizer_set, fc2_quantizer_set = quantizer_sets
 
-    d_output, d_aux_loss = dy_pair
-    # The fused FFN bwd quantizes via ``q_set_w0`` only (one quantize for
-    # the [E, H, 2M] fused wi tensor and one for the [T, 2M] fused dgrad),
-    # so ``q_set_w1`` is intentionally unused here.
-    q_set_w0, _q_set_w1, q_set_wo = quantizer_sets
-    batch_size, sequence_length, hidden = x_shape
-    shard_id = jax.lax.axis_index(ep_axis) if ep_active else None
-
-    # Recompute per-shard static shape info from existing statics
-    # (Python ints / int tuples). Plumbed via kwargs to _combine_bwd
-    # and _dispatch_bwd -- NOT through the ctx dict, because the
-    # dict gets pytree-flattened across the bwd shard_map's in_specs
-    # and Python ints would be coerced into JitTracer 0-d arrays
-    # (breaking ``if padding > 0`` and ``jnp.zeros(shape)`` callsites).
-    # ``batch_size`` here is the GLOBAL batch size (captured in
-    # ``x_shape`` by the outer fwd rule), hence ``batch_is_per_shard=False``.
-    _static_shape = _compute_static_shape_info(
-        batch_size=batch_size,
-        sequence_length=sequence_length,
-        hidden=hidden,
-        num_experts=num_experts,
-        num_experts_per_tok=num_experts_per_tok,
-        align_size=align_size,
-        ep_active=ep_active,
-        num_ep=num_ep,
-        fsdp_sizes=fsdp_sizes,
-        recv_buffer_rows=recv_buffer_rows,
-        batch_is_per_shard=False,
-    )
-
-    # Compute per-shard input shape: under the EP shard_map body, the
-    # gradient tensors live at per-shard shape, so the dispatch_bwd
-    # reshape target and ``d_x_from_dispatch.reshape(x_shape)`` below
-    # must use the per-shard shape rather than the captured global
-    # ``x_shape``.
-    if ep_active:
-        dp_size = math.prod(fsdp_sizes) if fsdp_sizes else 1
-        per_shard_batch = batch_size // (num_ep * dp_size)
-        per_shard_x_shape: Tuple[int, ...] = (per_shard_batch, sequence_length, hidden)
-    else:
-        per_shard_x_shape = x_shape
-
-    # ---------------- Combine bwd ----------------
-    d_expert_outputs, d_routing_weights = _combine_bwd(
-        d_output,
-        ctx.dispatch,
-        ctx.expert_outputs,
-        backend=permutation_backend,
-        ep_active=ep_active,
-        batch_size=batch_size,
-        sequence_length=sequence_length,
-        dtype=dtype,
-        num_experts=num_experts,
-        num_experts_per_tok=num_experts_per_tok,
-        num_real_tokens=_static_shape.num_real_tokens,
-        padding_size=_static_shape.padding_size,
-        post_a2a_buffer_shape=_static_shape.post_a2a_buffer_shape,
-        ep_axis=ep_axis,
-        shard_id=shard_id,
-        num_ep=num_ep,
-    )
-
-    # ---------------- FFN bwd: GEMM 3 (wo) ----------------
+    # wo bwd
     casted_d_eo = tex.grouped_quantize(
-        d_expert_outputs, q_set_wo.dgrad, ctx.local_group_sizes, flatten_axis=-1
+        d_eo_2d,
+        fc2_quantizer_set.dgrad,
+        group_sizes,
+        flatten_axis=-1,
     )
-    d_intermediate = tex.grouped_gemm(
-        casted_d_eo.get_tensor(usage=TensorUsage.LHS),
-        ctx.casted_wo_rhs_trans,
-        contracting_dims=((1,), (2,)),
-    )
+    _casted_d_eo_lhs = casted_d_eo.get_tensor(usage=TensorUsage.LHS)
+    _casted_d_eo_rhs = casted_d_eo.get_tensor(usage=TensorUsage.RHS)
     d_wo = tex.grouped_gemm(
-        ctx.casted_intermediate_lhs_trans,
-        casted_d_eo.get_tensor(usage=TensorUsage.RHS),
+        casted_intermediate_lhs_trans,
+        _casted_d_eo_rhs,
         contracting_dims=((0,), (0,)),
     )
-    d_wo_bias = tex.grouped_dbias(d_expert_outputs, ctx.local_group_sizes) if has_wo_bias else None
+    d_wo_bias = tex.grouped_dbias(d_eo_2d, group_sizes) if has_bias else None
 
-    # ---------------- Activation bwd ----------------
-    # intermediate = act(gate_proj_out) * up_proj_out
-    # d(gate_proj_out) = vjp(act, gate_proj_out)(d_intermediate * up_proj_out)
-    # d(up_proj_out) = d_intermediate * act(gate_proj_out)
-    act_fn = _convert_to_activation_function(activation_type)
-    act_gate_proj_out, dact_gate_proj_pullback = jax.vjp(act_fn, ctx.gate_proj_out)
-    d_up_proj_out = d_intermediate * act_gate_proj_out
-    (d_gate_proj_out,) = dact_gate_proj_pullback(d_intermediate * ctx.up_proj_out)
+    if use_cudnn_jax_fusion:
+        # The forward residual uses this slot for cuDNN's interleaved pre-activation C.
+        combined_out = gate_proj_out
+        rows, combined = combined_out.shape
+        intermediate = combined // 2
+        hidden = d_eo_2d.shape[-1]
+        num_local_experts = group_sizes.size
+        padded_offsets = jnp.cumsum(group_sizes, dtype=jnp.int32)
+        prob = recv_w_flat if apply_topk_weights_early else jnp.ones((rows,), dtype=jnp.float32)
+        (
+            d_combined_row,
+            d_combined_col,
+            dprob,
+            d_combined_scale_row,
+            d_combined_scale_col,
+        ) = tex.grouped_gemm_dglu(
+            _casted_d_eo_lhs.data.reshape(rows, hidden),
+            casted_wo_rhs_trans.data.reshape(num_local_experts, intermediate, hidden),
+            combined_out,
+            _casted_d_eo_lhs.scale_inv,
+            casted_wo_rhs_trans.scale_inv,
+            padded_offsets,
+            prob,
+            output_dtype=fc1_quantizer_set.dgrad.q_dtype,
+            **_fused_glu_activation_kwargs(activation_type, act_params, backward=True),
+        )
+        d_recv_w_from_intermediate = (
+            dprob.astype(recv_w_flat.dtype)
+            if apply_topk_weights_early
+            else jnp.zeros_like(recv_w_flat)
+        )
 
-    # ---------------- FFN bwd: GEMM 1+2 fused (wi_0 | wi_1) ----------------
-    # Concat the two upstream grads along the output (M) axis, do one
-    # grouped quantize + one dgrad GEMM + one wgrad GEMM, then split.
-    # ``ctx.casted_wi_rhs_trans`` has shape [E, H, 2M] from the fwd
-    # fused quantize, so the dgrad math is:
-    #   d_sorted_x = [d_gate | d_up] @ wi_rhs_trans
-    #              = d_gate @ wi_0^T + d_up @ wi_1^T
-    inter_M = d_gate_proj_out.shape[-1]
-    d_combined = jnp.concatenate([d_gate_proj_out, d_up_proj_out], axis=-1)
-    casted_d_combined = tex.grouped_quantize(
-        d_combined, q_set_w0.dgrad, ctx.local_group_sizes, flatten_axis=-1
-    )
+        combined_shape = (rows, combined)
+        scaling_mode = fc1_quantizer_set.dgrad.scaling_mode
+        row_scale_size = scaling_mode.get_grouped_scale_shape(
+            combined_shape,
+            num_local_experts,
+            False,
+            is_padded=True,
+            flatten_axis=1,
+        )[0]
+        col_scale_size = scaling_mode.get_grouped_scale_shape(
+            combined_shape,
+            num_local_experts,
+            True,
+            is_padded=True,
+            flatten_axis=1,
+        )[0]
+        d_combined_scale_row = jnp.pad(
+            d_combined_scale_row,
+            (0, row_scale_size - d_combined_scale_row.size),
+        )
+        d_combined_scale_col = jnp.pad(
+            d_combined_scale_col,
+            (0, col_scale_size - d_combined_scale_col.size),
+        )
+        casted_d_combined = ScaledTensorFactory.create(
+            data=d_combined_row.reshape(-1),
+            scale_inv=d_combined_scale_row,
+            colwise_data=d_combined_col.reshape(-1),
+            colwise_scale_inv=d_combined_scale_col,
+            scaling_mode=scaling_mode,
+            dq_dtype=d_eo_2d.dtype,
+            data_layout=fc1_quantizer_set.dgrad.data_layout,
+            q_layout=fc1_quantizer_set.dgrad.q_layout,
+            flatten_axis=1,
+            first_dims=group_sizes,
+            original_shape=combined_shape,
+            pre_swizzled=True,
+        )
+        d_combined_for_bias = None
+    else:
+        d_intermediate = tex.grouped_gemm(
+            _casted_d_eo_lhs,
+            casted_wo_rhs_trans,
+            contracting_dims=((1,), (2,)),
+        )
+        act_fn = _convert_to_activation_function(activation_type)
+        if apply_topk_weights_early:
+            # intermediate' = intermediate * w.
+            # Masking is not required as grouped GEMMs consume only group-size rows.
+            w_b = recv_w_flat[:, None].astype(d_intermediate.dtype)
+            intermediate_unweighted = act_fn(gate_proj_out) * up_proj_out
+            d_recv_w_from_intermediate = jnp.sum(
+                d_intermediate * intermediate_unweighted,
+                axis=-1,
+            ).astype(recv_w_flat.dtype)
+            d_intermediate = d_intermediate * w_b
+        else:
+            d_recv_w_from_intermediate = jnp.zeros_like(recv_w_flat)
+
+        # Activation bwd stays in the GEMM dtype, matching the forward path.
+        act_gp, dact_pullback = jax.vjp(act_fn, gate_proj_out)
+        d_up_proj_out = d_intermediate * act_gp
+        (d_gate_proj_out,) = dact_pullback(d_intermediate * up_proj_out)
+        d_combined_for_bias = jnp.concatenate([d_gate_proj_out, d_up_proj_out], axis=-1)
+        casted_d_combined = tex.grouped_quantize(
+            d_combined_for_bias,
+            fc1_quantizer_set.dgrad,
+            group_sizes,
+            flatten_axis=-1,
+        )
     d_sorted_x = tex.grouped_gemm(
         casted_d_combined.get_tensor(usage=TensorUsage.LHS),
-        ctx.casted_wi_rhs_trans,
-        contracting_dims=((1,), (2,)),
+        casted_wi_rhs_trans,
+        contracting_dims=(
+            (1,),
+            (1 if use_cudnn_jax_fusion and cudnn_native_weight_layout else 2,),
+        ),
     )
-    d_wi_combined = tex.grouped_gemm(
-        ctx.casted_sorted_x_lhs_trans,
-        casted_d_combined.get_tensor(usage=TensorUsage.RHS),
-        contracting_dims=((0,), (0,)),
-    )
-    d_wi_0 = d_wi_combined[..., :inter_M]
-    d_wi_1 = d_wi_combined[..., inter_M:]
-    if has_wi_bias:
-        d_wi_combined_bias = tex.grouped_dbias(d_combined, ctx.local_group_sizes)
-        d_wi_0_bias = d_wi_combined_bias[..., :inter_M]
-        d_wi_1_bias = d_wi_combined_bias[..., inter_M:]
+    if use_cudnn_jax_fusion and cudnn_native_weight_layout:
+        # dY^T @ X directly produces [E,2N,K], matching the persistent native
+        # parameter, without a post-GEMM transpose or de-interleave/repack.
+        d_wi_combined = tex.grouped_gemm(
+            casted_d_combined.get_tensor(usage=TensorUsage.LHS_TRANS),
+            casted_sorted_x_lhs_trans,
+            contracting_dims=((0,), (0,)),
+        )
+    else:
+        d_wi_combined = tex.grouped_gemm(
+            casted_sorted_x_lhs_trans,
+            casted_d_combined.get_tensor(usage=TensorUsage.RHS),
+            contracting_dims=((0,), (0,)),
+        )
+    if use_cudnn_jax_fusion and not cudnn_native_weight_layout:
+        d_wi_gate, d_wi_up = tex.unpack_gated_activation_pair(d_wi_combined)
+        d_wi_combined = jnp.concatenate([d_wi_gate, d_wi_up], axis=-1)
+    elif not use_cudnn_jax_fusion and cudnn_native_weight_layout:
+        # pylint: disable-next=unbalanced-tuple-unpacking
+        d_wi_gate, d_wi_up = jnp.split(d_wi_combined, 2, axis=-1)
+        d_wi_combined = tex.pack_gated_activation_pair(d_wi_gate, d_wi_up).transpose(0, 2, 1)
+    if has_bias:
+        d_wi_combined_bias = tex.grouped_dbias(d_combined_for_bias, group_sizes)
+        # pylint: disable-next=unbalanced-tuple-unpacking
+        d_wi_0_bias, d_wi_1_bias = jnp.split(d_wi_combined_bias, 2, axis=-1)
     else:
         d_wi_0_bias = None
         d_wi_1_bias = None
 
-    # ---------------- Dispatch bwd ----------------
-    inputs_2d_shape = (per_shard_x_shape[0] * per_shard_x_shape[1], hidden)
-    d_inputs_2d = _dispatch_bwd(
-        d_sorted_x,
-        ctx.dispatch,
-        inputs_2d_shape=inputs_2d_shape,
-        backend=permutation_backend,
-        ep_active=ep_active,
-        num_experts=num_experts,
-        num_experts_per_tok=num_experts_per_tok,
-        num_real_tokens=_static_shape.num_real_tokens,
-        padding_size=_static_shape.padding_size,
-        pre_a2a_buffer_shape=_static_shape.pre_a2a_buffer_shape,
-        ep_axis=ep_axis,
-        shard_id=shard_id,
-        num_ep=num_ep,
-    )
-    d_x_from_dispatch = d_inputs_2d.reshape(per_shard_x_shape)
-
-    # ---------------- Routing bwd ----------------
-    # The probs cotangent comes from _combine_bwd. For PURE_JAX it's the
-    # cotangent of routing_weights (post-routing_map_to_selected_experts);
-    # we need to bridge back to sparse_probs. For TRITON it's already the
-    # cotangent of merging_probs == sparse_probs.
-    if d_routing_weights is not None:
-        if permutation_backend is PermutationBackend.PURE_JAX:
-            # routing_map_to_selected_experts:
-            #   selected_experts = argsort(routing_map)[..., -topk:]
-            #   weights = take_along_axis(sparse_probs, selected_experts, axis=-1)
-            # routing_map is bool (non-diff); the gradient of weights
-            # w.r.t. sparse_probs is a scatter-into-zero along the
-            # selected_experts indices.
-            selected_experts = jnp.argsort(ctx.routing_map, axis=-1)[..., -num_experts_per_tok:]
-            d_sparse_probs = jnp.zeros_like(ctx.saved_scores).astype(d_routing_weights.dtype)
-            d_sparse_probs = jnp.take_along_axis(d_sparse_probs, selected_experts, axis=-1)
-            # Actually scatter: build via jnp.zeros + .at[].set
-            d_sparse_probs = jnp.zeros(ctx.routing_map.shape, dtype=d_routing_weights.dtype)
-            d_sparse_probs = d_sparse_probs.at[
-                jnp.arange(ctx.routing_map.shape[0])[:, None], selected_experts
-            ].set(d_routing_weights)
-        else:
-            d_sparse_probs = d_routing_weights.astype(jnp.float32)
-    else:
-        d_sparse_probs = jnp.zeros(ctx.routing_map.shape, dtype=jnp.float32)
-
-    # Topk bwd primitive: returns d_logits (no d_expert_bias).
-    d_logits_2d_main = tex.fused_topk_with_score_function_bwd(
-        ctx.routing_map,
-        ctx.saved_scores,
-        d_sparse_probs.astype(ctx.saved_scores.dtype),
-        topk=num_experts_per_tok,
-        use_pre_softmax=use_pre_softmax,
-        scaling_factor=scaling_factor,
-        score_function=score_function,
-        compute_aux_scores=False,
-    )
-
-    # ---------------- Aux loss bwd ----------------
-    if aux_loss_coeff > 0.0:
-        # Step 1: aux_loss bwd -> d_aux_probs
-        aux_num_tokens = ctx.aux_logits_for_score.shape[0]
-        d_aux_probs = tex.fused_moe_aux_loss_bwd(
-            ctx.aux_const_buf,
-            ctx.aux_tokens_per_expert.astype(jnp.int32),
-            d_aux_loss.reshape(()),
-            num_tokens=aux_num_tokens,
-        )
-        # Step 2: aux-side topk bwd (compute_aux_scores=True path).
-        # The routing_map argument is ignored in this branch (the kernel
-        # uses saved_scores); pass any shape-correct integer tensor.
-        d_aux_logits = tex.fused_topk_with_score_function_bwd(
-            jnp.zeros(ctx.aux_logits_for_score.shape, dtype=jnp.bool_),
-            ctx.aux_saved_scores,
-            d_aux_probs.astype(ctx.aux_saved_scores.dtype),
-            topk=num_experts_per_tok,
-            use_pre_softmax=False,
-            scaling_factor=1.0,
-            score_function=score_function,
-            compute_aux_scores=True,
-        )
-        # Step 3: under EP the aux logits were all_gathered along
-        # ``(ep_axis, *data_parallelism_axes)`` (the latter being FSDP
-        # axes that shard the batch). The bwd is the inverse of that
-        # multi-axis tiled all_gather: ``dynamic_slice`` to pick out
-        # this shard's local rows from the global cotangent.
-        #
-        # JAX's convention for tiled ``all_gather(axis_name=(a, b, ...))``
-        # is row-major over the tuple: the shard at mesh position
-        # ``(i_a, i_b, ...)`` writes to rows
-        # ``[(i_a * size_b * ... + i_b * ... + ...) * local_T :
-        #    + local_T)``. We invert that by computing the same flat
-        # index here and slicing.
-        if ep_active:
-            local_T_aux = ctx.logits_2d.shape[0]
-            flat_shard = shard_id  # ep is the outermost axis in the gather tuple
-            for ax, sz in zip(data_parallelism_axes, fsdp_sizes):
-                flat_shard = flat_shard * sz + jax.lax.axis_index(ax)
-            d_aux_logits_local = jax.lax.dynamic_slice(
-                d_aux_logits.astype(ctx.logits_2d.dtype),
-                start_indices=(flat_shard * local_T_aux, 0),
-                slice_sizes=(local_T_aux, num_experts),
-            )
-        else:
-            d_aux_logits_local = d_aux_logits.astype(d_logits_2d_main.dtype)
-        d_logits_2d = d_logits_2d_main + d_aux_logits_local.astype(d_logits_2d_main.dtype)
-    else:
-        d_logits_2d = d_logits_2d_main
-
-    # ---------------- Gate bwd ----------------
-    d_gate_logits = d_logits_2d.reshape(per_shard_x_shape[0], per_shard_x_shape[1], num_experts)
-    gate_kernel_cast = ctx.gate_kernel.astype(ctx.x.dtype)
-    d_x_from_gate = jnp.einsum("bse,he->bsh", d_gate_logits, gate_kernel_cast)
-    d_gate_kernel = jnp.einsum("bsh,bse->he", ctx.x, d_gate_logits).astype(ctx.gate_kernel.dtype)
-    d_x = d_x_from_gate + d_x_from_dispatch
-
-    # Reduce per-rank partial contributions to match the out_specs
-    # declared by _build_grads_specs:
-    #   gate_kernel  : P()              -> psum across (ep, *fsdp)
-    #   wi_0/wi_1/wo : P(ep_axis, ...)  -> psum across (*fsdp) only
-    #   inputs       : P((ep, fsdp), ...) -> already shard-local, no reduction
-    if ep_active:
-        replicate_all = (ep_axis,) + tuple(data_parallelism_axes)
-        d_gate_kernel = jax.lax.psum(d_gate_kernel, axis_name=replicate_all)
-        if data_parallelism_axes:
-            replicate_fsdp = tuple(data_parallelism_axes)
-            d_wi_0 = jax.lax.psum(d_wi_0, axis_name=replicate_fsdp)
-            d_wi_1 = jax.lax.psum(d_wi_1, axis_name=replicate_fsdp)
-            d_wo = jax.lax.psum(d_wo, axis_name=replicate_fsdp)
-            if has_wi_bias:
-                d_wi_0_bias = jax.lax.psum(d_wi_0_bias, axis_name=replicate_fsdp)
-                d_wi_1_bias = jax.lax.psum(d_wi_1_bias, axis_name=replicate_fsdp)
-            if has_wo_bias:
-                d_wo_bias = jax.lax.psum(d_wo_bias, axis_name=replicate_fsdp)
-
-    grads: dict = {
-        "inputs": d_x,
-        "gate_kernel": d_gate_kernel,
-        "wi_0": d_wi_0,
-        "wi_1": d_wi_1,
-        "wo": d_wo,
-    }
-    if has_wi_bias:
-        grads["wi_0_bias"] = d_wi_0_bias
-        grads["wi_1_bias"] = d_wi_1_bias
-    if has_wo_bias:
-        grads["wo_bias"] = d_wo_bias
-    if has_expert_bias:
-        # expert_bias has no gradient through topk (the topk bwd returns
-        # None for it). Emit a structural zero so the outer rule has
-        # something to package.
-        grads["expert_bias"] = jnp.zeros_like(ctx.expert_bias)
-    return grads
-
-
-# =============================================================================
-# Spec builders for shard_map (lockstep with ctx_dict / captured_dict)
-# =============================================================================
-
-
-def _build_in_specs(
-    ep_axis: str,
-    batch_pspec_axis: Any,
-    *,
-    has_bias: bool,
-    has_expert_bias: bool,
-) -> dict:
-    """Build the ``in_specs`` dict for the EP fwd shard_map."""
-    specs: dict = {
-        "inputs": P(batch_pspec_axis, None, None),
-        "gate_kernel": P(),
-        "wi_0": P(ep_axis, None, None),
-        "wi_1": P(ep_axis, None, None),
-        "wo": P(ep_axis, None, None),
-    }
-    if has_bias:
-        for name in ("wi_0_bias", "wi_1_bias", "wo_bias"):
-            specs[name] = P(ep_axis, None)
-    if has_expert_bias:
-        specs["expert_bias"] = P(ep_axis)
-    return specs
-
-
-def _build_dispatch_specs(  # pylint: disable=unused-argument
-    ep_axis: str,
-    *,
-    backend: PermutationBackend,
-    ep_active: bool,
-    align_size: int,
-) -> _DispatchState:
-    """Build the shard_map ``out_specs`` for the dispatch state.
-
-    Returns a :data:`_DispatchState` (either :class:`_PureJaxDispatchState`
-    or :class:`_TritonDispatchState`) whose fields are
-    :class:`PartitionSpec` placeholders. Optional fields are set to
-    ``P()`` when populated by :func:`_dispatch` and to ``None`` when
-    intentionally omitted, so the spec's pytree structure mirrors the
-    value's structure leaf-for-leaf.
-    """
-    ep_all = P() if ep_active else None
-    ep_local = P() if ep_active else None
-    if backend is PermutationBackend.PURE_JAX:
-        return _PureJaxDispatchState(
-            group_sizes=P(),
-            sorted_indices=P(),
-            routing_weights=P(),
-            all_shards_tokens_per_expert=ep_all,
-            local_perm_row_id_map=ep_local,
-        )
-    return _TritonDispatchState(
-        group_sizes=P(),
-        row_id_map=P(),
-        pad_offsets=P() if align_size > 0 else None,
-        merging_probs=P(),
-        all_shards_tokens_per_expert=ep_all,
-        local_perm_row_id_map=ep_local,
-    )
-
-
-def _build_ctx_specs(  # pylint: disable=unused-argument
-    ep_axis: str,
-    batch_pspec_axis: Any,
-    *,
-    backend: PermutationBackend,
-    ep_active: bool,
-    has_bias: bool,
-    has_expert_bias: bool,
-    aux_loss_enabled: bool,
-    align_size: int,
-) -> _BodyCtx:
-    """Build the spec :class:`_BodyCtx` mirroring :func:`_body_fwd`'s ctx.
-
-    Fields gated off by the static config (``expert_bias``, ``aux_*``)
-    are ``None`` here so the spec pytree matches the value pytree
-    leaf-for-leaf.
-    """
-    return _BodyCtx(
-        # Per-shard local activations along the batch axis.
-        x=P(batch_pspec_axis, None, None),
-        gate_kernel=P(),
-        logits_2d=P(batch_pspec_axis, None),
-        saved_scores=P(batch_pspec_axis, None),
-        routing_map=P(batch_pspec_axis, None),
-        dispatch=_build_dispatch_specs(
-            ep_axis, backend=backend, ep_active=ep_active, align_size=align_size
-        ),
-        # FFN residuals: the LHS_TRANS / RHS_TRANS variants of
-        # grouped_quantize have leading "rows"/"experts" dims that are
-        # already shard-local (post-dispatch). Use P(ep_axis,...) on
-        # leading dim; that works whether the leaf is a plain ndarray
-        # or a ScaledTensor (shard_map applies the spec leaf-wise to
-        # the registered ScaledTensor pytree).
-        casted_sorted_x_lhs_trans=P(),
-        casted_wi_rhs_trans=P(ep_axis, None, None),
-        gate_proj_out=P(),
-        up_proj_out=P(),
-        casted_intermediate_lhs_trans=P(),
-        casted_wo_rhs_trans=P(ep_axis, None, None),
-        expert_outputs=P(),
-        local_group_sizes=P(),
-        expert_bias=P(ep_axis) if has_expert_bias else None,
-        aux_const_buf=P() if aux_loss_enabled else None,
-        aux_tokens_per_expert=P() if aux_loss_enabled else None,
-        aux_logits_for_score=P() if aux_loss_enabled else None,
-        aux_saved_scores=P() if aux_loss_enabled else None,
-    )
-
-
-def _build_grads_specs(
-    ep_axis: str,
-    batch_pspec_axis: Any,
-    *,
-    has_bias: bool,
-    has_expert_bias: bool,
-) -> dict:
-    """Spec dict for the grads dict returned by :func:`_body_bwd`."""
-    return _build_in_specs(
-        ep_axis,
-        batch_pspec_axis,
-        has_bias=has_bias,
-        has_expert_bias=has_expert_bias,
+    d_sorted_x_3d = d_sorted_x.reshape(1, d_sorted_x.shape[0], d_sorted_x.shape[1])
+    d_recv_w_3d = d_recv_w_from_intermediate.reshape(1, -1)
+    return (
+        d_sorted_x_3d,
+        d_recv_w_3d,
+        d_wi_combined,
+        d_wo,
+        d_wi_0_bias,
+        d_wi_1_bias,
+        d_wo_bias,
     )
 
 
 # =============================================================================
-# Top-level VJP rules
+# Full fwd / bwd rules (custom_vjp halves)
 # =============================================================================
 
 
-def _moe_fwd_rule(  # pylint: disable=unused-argument
-    # Args MUST match the positional order of ``_moe`` (diff first,
-    # then nondiff). See ``_moe_bwd_rule`` for the opposite convention.
+def _aux_loss_scale(num_experts, topk, num_tokens, aux_loss_coeff):
+    """Coefficient of ``sum_e P_e * N_e`` in ``fused_moe_aux_loss``."""
+    return num_experts * aux_loss_coeff / (topk * num_tokens * num_tokens)
+
+
+def _moe_fwd_rule(
     x,
-    gate_kernel,
-    wi_0,
-    wi_1,
+    router_info,
+    wi,
     wo,
     wi_0_bias,
     wi_1_bias,
     wo_bias,
-    expert_bias,
+    quantizer_sets,
+    dispatch_quantizer,
     num_experts,
-    num_experts_per_tok,
     activation_type,
-    score_function,
-    use_pre_softmax,
-    num_groups,
-    group_topk,
-    scaling_factor,
-    aux_loss_coeff,
-    permutation_backend,
-    align_size,
-    gate_inside_vjp,
-    ep_axis,
-    data_parallelism_axes,
+    mesh_resource,
     input_axes,
-    gate_kernel_axes,
     wi_kernel_axes,
     wo_kernel_axes,
-    quantizer_sets,
     dtype,
+    apply_topk_weights_early,
+    recv_capacity_per_rank,
+    collect_expert_counts,
+    use_cudnn_jax_fusion,
+    wi_0_checkpoint_name,
+    wi_1_checkpoint_name,
+    wo_checkpoint_name,
+    dispatch_checkpoint_name,
+    quant_before_fsdp_ag,
+    use_cudnn_fusion: bool = True,
+    cudnn_native_weight_layout: Optional[bool] = None,
+    act_params: ActivationParams = ActivationParams(),
 ):
-    x = with_sharding_constraint_by_logical_axes(x, input_axes)
-    ep_active = ep_axis is not None
-    body_kwargs = {
-        "num_experts": num_experts,
-        "num_experts_per_tok": num_experts_per_tok,
-        "activation_type": activation_type,
-        "score_function": score_function,
-        "use_pre_softmax": use_pre_softmax,
-        "num_groups": num_groups,
-        "group_topk": group_topk,
-        "scaling_factor": scaling_factor,
-        "aux_loss_coeff": aux_loss_coeff,
-        "permutation_backend": permutation_backend,
-        "align_size": align_size,
-        "gate_inside_vjp": gate_inside_vjp,
-        "quantizer_sets": quantizer_sets,
-        "dtype": dtype,
-        "ep_axis": ep_axis,
-        "data_parallelism_axes": data_parallelism_axes,
-    }
-    captured: dict = {
-        "inputs": x,
-        "gate_kernel": gate_kernel,
-        "wi_0": wi_0,
-        "wi_1": wi_1,
-        "wo": wo,
-    }
-    has_bias = wi_0_bias is not None
-    has_expert_bias = expert_bias is not None
-    if has_bias:
-        captured["wi_0_bias"] = wi_0_bias
-        captured["wi_1_bias"] = wi_1_bias
-        captured["wo_bias"] = wo_bias
-    if has_expert_bias:
-        captured["expert_bias"] = expert_bias
+    """Forward: [gate -> route ->] ep_dispatch -> FFN -> ep_combine.
 
-    if not ep_active:
-        output, aux_loss, ctx = _body_fwd(
-            captured,
-            **body_kwargs,
-            ep_active=False,
-            fsdp_sizes=(),
-            num_ep=1,
-            num_experts_local=num_experts,
-            recv_buffer_rows=0,
+    Returns ``(output, aux_loss, total_recv_tokens, expert_counts)``.
+    ``aux_loss`` is a zero scalar unless the router computes it and ``aux_loss_coeff`` > 0.
+    """
+    with global_shard_guard(mesh_resource):
+        ep_axis, data_parallelism_axes = _moe_mesh_axes(mesh_resource)
+        from jax.experimental.shard_map import shard_map
+
+        router = router_info if isinstance(router_info, RouterComputationInfo) else None
+        compute_aux_loss = router is not None and router.aux_loss_coeff > 0.0
+
+        x = with_sharding_constraint_by_logical_axes(x, input_axes)
+
+        mesh = _get_mesh()
+        if mesh is None or mesh.empty:
+            raise ValueError("moe(...) requires an active jax.sharding.Mesh.")
+        if ep_axis is None:
+            raise ValueError("moe(...) requires ep_axis to be set (TE EP backend).")
+        num_ep = math.prod(mesh.shape[a] for a in tex.ep._normalize_ep_axes(ep_axis))
+        if num_experts % num_ep != 0:
+            raise ValueError(f"num_experts={num_experts} must be divisible by EP size={num_ep}")
+        num_local_experts = num_experts // num_ep
+
+        dp_size = 1
+        for ax in data_parallelism_axes:
+            dp_size *= mesh.shape[ax]
+        num_procs = num_ep * dp_size
+        _validate_moe_quantizer_sets(
+            quantizer_sets,
+            num_token_groups=dp_size * num_experts,
+            num_expert_groups=num_experts,
         )
-        # Carry static side info to the bwd rule alongside ctx. These
-        # are Python ints/bools/tuples (NOT pytree leaves), so we
-        # bundle them as a plain dict rather than putting them on the
-        # ``_BodyCtx`` NamedTuple where shard_map would try to flatten
-        # them into JitTracers.
+        B, S, H = x.shape
+        K = _num_experts_per_tok(router_info)
+        if dispatch_quantizer is not None:
+            _validate_dispatch_quantizer(dispatch_quantizer, quantizer_sets[0].x, H)
+        cudnn_native_weight_layout = _resolve_cudnn_native_weight_layout(
+            wi, H, cudnn_native_weight_layout
+        )
+        kernel_spec = P(ep_axis, None, None)
+        wi_input_spec = wo_input_spec = kernel_spec
+        wi_fsdp_axis = wo_fsdp_axis = None
+        if quant_before_fsdp_ag:
+            # Logical axes describe parameter storage even under Auto mode,
+            # where tracer types do not expose the physical input sharding.
+            if nn.get_logical_axis_rules():
+                wi_input_spec = nn.logical_to_mesh_axes(wi_kernel_axes)
+                wo_input_spec = nn.logical_to_mesh_axes(wo_kernel_axes)
+            else:
+                # Preserve the existing no-Flax-rules convention.
+                wi_input_spec = (
+                    P(ep_axis, None, mesh_resource.fsdp_resource)
+                    if cudnn_native_weight_layout
+                    else P(ep_axis, mesh_resource.fsdp_resource, None)
+                )
+                wo_input_spec = P(ep_axis, None, mesh_resource.fsdp_resource)
+            wi_fsdp_axis = _weight_fsdp_axis(wi_input_spec, mesh_resource.fsdp_resource)
+            wo_fsdp_axis = _weight_fsdp_axis(wo_input_spec, mesh_resource.fsdp_resource)
+            if mesh_resource.fsdp_resource not in data_parallelism_axes:
+                raise ValueError(
+                    "Quantized weight all-gather requires its FSDP axis among the outer batch axes."
+                )
+            if any(quantizer_set.kernel is None for quantizer_set in quantizer_sets):
+                raise ValueError("Quantized weight all-gather requires MXFP8 kernel quantizers.")
+            if any(
+                axis is not None
+                and axis != 0
+                and weight.shape[axis] % (mesh.shape[mesh_resource.fsdp_resource] * 32)
+                for weight, axis in ((wi, wi_fsdp_axis), (wo, wo_fsdp_axis))
+            ):
+                raise ValueError("FSDP weight shards must be divisible by the MXFP8 block size 32.")
+
+        if B % num_procs != 0:
+            raise ValueError(f"batch={B} not divisible by ep*dp={num_procs}")
+
+        # Per-rank send capacity: B/num_procs rows x S tokens per rank.
+        max_tokens_per_rank = (B // num_procs) * S
+        # Keep capacity and alignment consistent with an EP bootstrap sized
+        # for requested fusion, even when API/hardware checks choose unfused.
+        dispatch_alignment = _CUDNN_JAX_ALIGN_SIZE if use_cudnn_fusion else _ALIGN_SIZE
+        worst_case_recv_pr = get_moe_recv_capacity_per_rank(
+            num_experts=num_experts,
+            num_experts_per_tok=K,
+            max_tokens_per_rank=max_tokens_per_rank,
+            ep_size=num_ep,
+            alignment=dispatch_alignment,
+        )
+        if recv_capacity_per_rank is None:
+            recv_pr = worst_case_recv_pr
+        else:
+            recv_pr = int(recv_capacity_per_rank)
+            if recv_pr <= 0 or recv_pr % dispatch_alignment != 0:
+                raise ValueError(
+                    "recv_capacity_per_rank must be a positive multiple of "
+                    f"{dispatch_alignment}, got"
+                    f" {recv_pr}"
+                )
+
+        _te_ep_assert_compatible_bootstrap(
+            num_experts=num_experts,
+            max_tokens_per_rank=max_tokens_per_rank,
+            recv_capacity_per_rank=recv_pr,
+            hidden_dim=H,
+            ep_size=num_ep,
+        )
+
+        if not data_parallelism_axes:
+            batch_pspec_axis: Any = ep_axis
+        else:
+            # ep must be innermost: ep_bootstrap forms NCCL EP comms from
+            # consecutive global ranks (dp_color = rank // ep_size), so the
+            # comm only stays within one model replica under (outer_dp, ep).
+            batch_pspec_axis = (*data_parallelism_axes, *tex.ep._normalize_ep_axes(ep_axis))
+        ep3_spec = P(batch_pspec_axis, None, None)
+        ep2_spec = P(batch_pspec_axis, None)
+        x = jax.lax.with_sharding_constraint(x, NamedSharding(mesh, ep3_spec))
+
+        # ------------------------ Routing ------------------------
+
+        if router is None:
+            # ---------------- Caller-supplied routing ----------------
+            routing_indices = jax.lax.with_sharding_constraint(
+                router_info.routing_indices, NamedSharding(mesh, ep3_spec)
+            )
+            external_weights = jax.lax.with_sharding_constraint(
+                router_info.routing_weights, NamedSharding(mesh, ep3_spec)
+            )
+            selected_experts = routing_indices.reshape(-1, K).astype(jnp.int32)
+            routing_weights = external_weights.reshape(-1, K).astype(dtype)
+            logits_2d = routing_map = saved_scores = None
+        else:
+            # ---------------- Gate (global view) ----------------
+            # tex.fused_topk_with_score_function is only validated against its
+            # pytorch reference at fp32 (see tests/pytorch/test_fused_router.py:
+            # parametrize gates dtype on torch.float32 only; the tolerance helper
+            # raises NotImplementedError for any other dtype). Keeping logits in
+            # the activation dtype (e.g. bf16) lets sigmoid / softmax / topk
+            # accumulate at low precision and silently produce NaNs on tokens
+            # whose normalised weights underflow. Cast to fp32 here to stay in
+            # the validated regime.
+            gate_kernel_cast = router.gate_kernel.astype(x.dtype)
+            gate_logits = jnp.einsum("bsh,he->bse", x, gate_kernel_cast)
+            logits_2d = gate_logits.reshape(-1, num_experts).astype(jnp.float32)
+
+            # ---------------- Routing (global view) ----------------
+            # The fused top-k primitive takes an empty shape-(0,) tensor as "no bias".
+            if router.expert_bias is None:
+                eb_arg = jnp.zeros((0,), dtype=jnp.float32)
+            else:
+                eb_arg = router.expert_bias.astype(jnp.float32)
+            topk_kwargs = {
+                "topk": K,
+                "use_pre_softmax": router.use_pre_softmax,
+                "num_groups": -1 if router.num_groups is None else router.num_groups,
+                "group_topk": -1 if router.group_topk is None else router.group_topk,
+                "scaling_factor": router.scaling_factor,
+                "score_function": router.score_function,
+                "expert_bias": eb_arg,
+                "compute_aux_scores": False,
+            }
+            sparse_probs, routing_map, saved_scores = tex.fused_topk_with_score_function_fwd(
+                logits_2d, **topk_kwargs
+            )
+            sparse_probs = sparse_probs.astype(dtype)
+            # argsort on a bool tensor places True last (False=0 < True=1), so the
+            # last K indices are the selected expert IDs.
+            selected_experts = jnp.argsort(routing_map, axis=-1)[..., -K:]
+            routing_weights = jnp.take_along_axis(sparse_probs, selected_experts, axis=-1)
+
+        if collect_expert_counts:
+            if router is None:
+                expert_counts = jnp.sum(
+                    jax.nn.one_hot(selected_experts, num_experts, dtype=jnp.int32),
+                    axis=(0, 1),
+                )
+            else:
+                expert_counts = jnp.sum(routing_map.astype(jnp.int32), axis=0)
+            # The token dimension is sharded over the compound data/EP axis.
+            # Replicating the reduced result emits the required all-reduce.
+            expert_counts = jax.lax.with_sharding_constraint(
+                expert_counts, NamedSharding(mesh, P())
+            )
+        else:
+            # Keep the custom-VJP output structure stable without paying for an
+            # otherwise-unused per-layer all-reduce.
+            expert_counts = jnp.zeros((num_experts,), dtype=jnp.int32)
+
+        # ---------------- Aux loss (token-sharded) ----------------
+        # aux_loss = coeff * E / (K * T^2) * sum_e P_e * N_e, where P_e (summed
+        # aux probs) and N_e (tokens routed to e) are both sums over tokens, so
+        # only these [E] partial sums are all-reduced across (*dp, ep). The topk
+        # kernels are row-wise, so the token-sharded routing_map equals the one a
+        # replicated recompute would produce. ``fused_moe_aux_loss_fwd`` is not
+        # used because its partition rule runs the kernel on the local shard only.
+        if compute_aux_loss:
+            aux_logits_2d = jax.lax.with_sharding_constraint(
+                logits_2d, NamedSharding(mesh, ep2_spec)
+            )
+            aux_tokens_per_expert = jnp.sum(routing_map.astype(jnp.int32), axis=0)
+            # compute_aux_scores=True takes a separate kernel path: clean
+            # per-expert softmax, no grouping / bias / scaling.
+            aux_probs, _aux_rm, aux_saved_scores = tex.fused_topk_with_score_function_fwd(
+                aux_logits_2d,
+                topk=K,
+                use_pre_softmax=False,
+                num_groups=-1,
+                group_topk=-1,
+                scaling_factor=1.0,
+                score_function=router.score_function,
+                expert_bias=jnp.zeros((0,), dtype=jnp.float32),
+                compute_aux_scores=True,
+            )
+            aux_probs_per_expert = jnp.sum(aux_probs.astype(jnp.float32), axis=0)
+            aux_loss = _aux_loss_scale(
+                num_experts, K, logits_2d.shape[0], router.aux_loss_coeff
+            ) * jnp.sum(aux_probs_per_expert * aux_tokens_per_expert.astype(jnp.float32))
+            aux_loss = aux_loss.astype(dtype)
+        else:
+            aux_loss = jnp.zeros((), dtype=dtype)
+            aux_tokens_per_expert = None
+            aux_saved_scores = None
+
+        # ---------------- Routing -> (topk_idx, topk_w) at 3D ----------------
+        topk_idx_3d = selected_experts.reshape(B, S, K).astype(jnp.int32)
+        topk_w_3d = routing_weights.reshape(B, S, K).astype(jnp.float32)
+        # tex.ep_prepare/dispatch's partition only folds ep_axis into a replicated
+        # leading dim, not the outer dp/fsdp axes, so a replicated topk_idx makes
+        # each rank see B/ep rows (not B/num_procs) and overrun the bootstrap-sized
+        # send buffer. Pin both routing tensors to the (outer, ep) leading sharding
+        # so per-rank token counts match max_tokens_per_rank.
+        topk_idx_3d = jax.lax.with_sharding_constraint(topk_idx_3d, NamedSharding(mesh, ep3_spec))
+        topk_w_3d = jax.lax.with_sharding_constraint(topk_w_3d, NamedSharding(mesh, ep3_spec))
+
+        # ---------------- TE EP dispatch (global view) ----------------
+        cfg = tex.EpLayerConfig(
+            top_k=K,
+            dispatch_output_per_expert_alignment=dispatch_alignment,
+            topk_idx_dtype=int(jax_dtype_to_te_dtype(topk_idx_3d.dtype)),
+        )
+        dispatch_x = x
+        if dispatch_quantizer is not None:
+            dispatch_x = tex.quantize(
+                x,
+                QuantizerFactory.create(
+                    scaling_mode=dispatch_quantizer.scaling_mode,
+                    q_dtype=dispatch_quantizer.q_dtype,
+                    q_layout=QuantizeLayout.ROWWISE,
+                ),
+            )
+        (
+            recv_tokens,
+            recv_topk_weights,
+            token_counts,
+            total_recv_tokens,
+            handle_mem,
+        ) = tex.ep_prepare_and_dispatch_fwd(cfg, topk_idx_3d, dispatch_x, topk_w_3d, recv_pr)
+        recv_scale_inv = None
+        if dispatch_quantizer is not None:
+            recv_tokens, recv_scale_inv = recv_tokens.data, recv_tokens.scale_inv
+        token_counts = jax.lax.with_sharding_constraint(token_counts, NamedSharding(mesh, ep2_spec))
+        if dispatch_checkpoint_name is not None:
+            recv_tokens = checkpoint_name(recv_tokens, dispatch_checkpoint_name)
+            recv_topk_weights = checkpoint_name(recv_topk_weights, dispatch_checkpoint_name)
+            if dispatch_quantizer is not None:
+                recv_scale_inv = checkpoint_name(recv_scale_inv, dispatch_checkpoint_name)
+        recv_tokens = jax.lax.with_sharding_constraint(recv_tokens, NamedSharding(mesh, ep3_spec))
+        if dispatch_quantizer is not None:
+            recv_scale_inv = jax.lax.with_sharding_constraint(
+                recv_scale_inv, NamedSharding(mesh, ep3_spec)
+            )
+        recv_topk_weights = jax.lax.with_sharding_constraint(
+            recv_topk_weights, NamedSharding(mesh, ep2_spec)
+        )
+
+        # ---------------- FFN (per-shard via shard_map) ----------------
+        has_bias = wi_0_bias is not None
+        bias_spec = P(ep_axis, None)
+        ffn_in_specs = (ep3_spec, ep2_spec, ep2_spec, wi_input_spec, wo_input_spec)
+        ffn_in_args = [recv_tokens, recv_topk_weights, token_counts, wi, wo]
+        if dispatch_quantizer is not None:
+            ffn_in_specs += (ep3_spec,)
+            ffn_in_args.append(recv_scale_inv)
+        if has_bias:
+            ffn_in_specs += (bias_spec, bias_spec, bias_spec)
+            ffn_in_args.extend([wi_0_bias, wi_1_bias, wo_bias])
+
+        # Quantized grouped tensors store their data, scales, and group metadata
+        # as physical buffers rather than in the source tensor's logical shape.
+        # A PartitionSpec used as a pytree prefix applies the same ownership to
+        # every array leaf of the grouped tensor: dispatched-token buffers belong
+        # to the compound batch shard, while expert-weight buffers belong to EP.
+        token_buffer_spec = P(batch_pspec_axis)
+        token_matrix_spec = P(batch_pspec_axis, None)
+        expert_buffer_spec = P(ep_axis)
+        residuals_spec = (
+            token_buffer_spec,
+            expert_buffer_spec,
+            token_matrix_spec,
+            token_matrix_spec,
+            token_buffer_spec,
+            expert_buffer_spec,
+            ep2_spec,
+        )
+
+        def _ffn_fwd_body(*args):
+            r_tok, r_w, tc, local_wi, local_wo, *rest = args
+            r_scale_inv = rest.pop(0) if dispatch_quantizer is not None else None
+            w0b, w1b, wob = rest if has_bias else (None, None, None)
+            return _ffn_fwd_per_shard(
+                r_tok,
+                r_w,
+                tc,
+                local_wi,
+                local_wo,
+                r_scale_inv,
+                w0b,
+                w1b,
+                wob,
+                quantizer_sets,
+                compute_dtype=x.dtype,
+                num_local_experts=num_local_experts,
+                activation_type=activation_type,
+                act_params=act_params,
+                apply_topk_weights_early=apply_topk_weights_early,
+                use_cudnn_jax_fusion=use_cudnn_jax_fusion,
+                wi_0_checkpoint_name=wi_0_checkpoint_name,
+                wi_1_checkpoint_name=wi_1_checkpoint_name,
+                wo_checkpoint_name=wo_checkpoint_name,
+                cudnn_native_weight_layout=cudnn_native_weight_layout,
+                quant_before_fsdp_ag=quant_before_fsdp_ag,
+                fsdp_axis=mesh_resource.fsdp_resource,
+                fsdp_size=(
+                    mesh.shape[mesh_resource.fsdp_resource]
+                    if mesh_resource.fsdp_resource is not None
+                    else 1
+                ),
+                wi_fsdp_axis=wi_fsdp_axis,
+                wo_fsdp_axis=wo_fsdp_axis,
+            )
+
+        expert_outputs, ffn_residuals = shard_map(
+            _ffn_fwd_body,
+            mesh=mesh,
+            in_specs=ffn_in_specs,
+            out_specs=(ep3_spec, residuals_spec),
+            check_rep=False,
+        )(*ffn_in_args)
+        expert_outputs = jax.lax.with_sharding_constraint(
+            expert_outputs, NamedSharding(mesh, ep3_spec)
+        )
+
+        # ---------------- TE EP combine (global view) ----------------
+        out_partition_spec = (batch_pspec_axis, None, None)
+        if apply_topk_weights_early:
+            # expert_outputs is already weighted upstream.
+            output = tex.ep_combine_fwd(
+                cfg,
+                handle_mem,
+                expert_outputs,
+                num_local_tokens=(B, S),
+                out_partition_spec=out_partition_spec,
+            )
+        else:
+            # HT combine is unweighted; apply routing weights before calling it.
+            # Padded recv slots are ignored by combine via handle_mem metadata.
+            w = recv_topk_weights[..., None].astype(expert_outputs.dtype)
+            weighted = expert_outputs * w
+            output = tex.ep_combine_fwd(
+                cfg,
+                handle_mem,
+                weighted,
+                num_local_tokens=(B, S),
+                out_partition_spec=out_partition_spec,
+            )
+        # output of MLP should be sharded the same way as the activation input
+        output = with_sharding_constraint_by_logical_axes(output, input_axes)
+
+        (
+            casted_sorted_x_lhs_trans,
+            casted_wi_rhs_trans,
+            gate_proj_out,
+            up_proj_out,
+            casted_intermediate_lhs_trans,
+            casted_wo_rhs_trans,
+            local_group_sizes,
+        ) = ffn_residuals
+
+        ctx = _Ctx(
+            x=x,
+            router=router,
+            logits_2d=logits_2d,
+            saved_scores=saved_scores,
+            routing_map=routing_map,
+            selected_experts=selected_experts,
+            cfg=cfg,
+            handle_mem=handle_mem,
+            recv_topk_weights=recv_topk_weights,
+            casted_sorted_x_lhs_trans=casted_sorted_x_lhs_trans,
+            casted_wi_rhs_trans=casted_wi_rhs_trans,
+            gate_proj_out=gate_proj_out,
+            up_proj_out=up_proj_out,
+            casted_intermediate_lhs_trans=casted_intermediate_lhs_trans,
+            casted_wo_rhs_trans=casted_wo_rhs_trans,
+            expert_outputs=expert_outputs,
+            local_group_sizes=local_group_sizes,
+            quantizer_sets=quantizer_sets,
+            aux_tokens_per_expert=aux_tokens_per_expert,
+            aux_saved_scores=aux_saved_scores,
+            routing_weights_dtype=(
+                None if router is not None else router_info.routing_weights.dtype
+            ),
+        )
         static = {
-            "has_wi_bias": has_bias,
-            "has_wo_bias": has_bias,
-            "has_expert_bias": has_expert_bias,
+            "has_bias": has_bias,
             "x_shape": x.shape,
-            "num_experts_local": num_experts,
-            "recv_buffer_rows": 0,
+            # The dispatched buffer size; EP=1 sizes it from the local token count.
+            "recv_pr": recv_tokens.shape[-2],
+            "cudnn_native_weight_layout": cudnn_native_weight_layout,
         }
-        return (output, aux_loss), (ctx, static)
-
-    # ---------------- EP path ----------------
-    from jax.experimental.shard_map import shard_map
-
-    mesh = _get_mesh()
-    if mesh is None or mesh.empty:
-        raise ValueError("moe(...) requires an active jax.sharding.Mesh when ep_axis is set.")
-    num_ep = mesh.shape[ep_axis]
-    if num_experts % num_ep != 0:
-        raise ValueError(f"num_experts={num_experts} must be divisible by EP size={num_ep}")
-    num_experts_local = num_experts // num_ep
-
-    # Reject overlapping EP / FSDP axes. Listing ep_axis in
-    # data_parallelism_axes would produce a duplicate-axis PartitionSpec
-    # ((ep, ep, ...)) which JAX rejects, and would also double-count
-    # num_ep in dp_size (under-sizing recv_buffer_rows by a factor of
-    # num_ep). Catch it up front with a clear error.
-    for ax in data_parallelism_axes:
-        if ax not in mesh.shape:
-            raise ValueError(
-                f"data_parallelism_axes contains {ax!r} but mesh has"
-                f" axes {tuple(mesh.shape.keys())}"
-            )
-        if ax == ep_axis:
-            raise ValueError(
-                f"data_parallelism_axes={data_parallelism_axes!r} contains the EP"
-                f" axis {ep_axis!r}; EP is implicit in the batch sharding and must"
-                " not also be listed as a data-parallel axis."
-            )
-
-    if not data_parallelism_axes:
-        batch_pspec_axis: Any = ep_axis
-    else:
-        batch_pspec_axis = (ep_axis, *data_parallelism_axes)
-    dp_size = 1
-    for ax in data_parallelism_axes:
-        dp_size *= mesh.shape[ax]
-
-    global_batch_size, sequence_length, _hidden = x.shape
-    topk = num_experts_per_tok
-    if global_batch_size % (num_ep * dp_size) != 0:
-        raise ValueError(f"batch={global_batch_size} not divisible by ep*dp={num_ep * dp_size}")
-    recv_buffer_rows = (global_batch_size // dp_size) * sequence_length * topk
-    if align_size > 0:
-        recv_buffer_rows += num_experts * (align_size - 1)
-
-    in_specs = _build_in_specs(
-        ep_axis,
-        batch_pspec_axis,
-        has_bias=has_bias,
-        has_expert_bias=has_expert_bias,
-    )
-    output_spec = P(batch_pspec_axis, None, None)
-    aux_spec = P()
-    ctx_spec = _build_ctx_specs(
-        ep_axis,
-        batch_pspec_axis,
-        backend=permutation_backend,
-        ep_active=True,
-        has_bias=has_bias,
-        has_expert_bias=has_expert_bias,
-        aux_loss_enabled=(aux_loss_coeff > 0.0),
-        align_size=align_size,
-    )
-
-    _fsdp_sizes: Tuple[int, ...] = tuple(mesh.shape[ax] for ax in data_parallelism_axes)
-
-    def _shardmap_body(captured_local):
-        return _body_fwd(
-            captured_local,
-            **body_kwargs,
-            ep_active=True,
-            fsdp_sizes=_fsdp_sizes,
-            num_ep=num_ep,
-            num_experts_local=num_experts_local,
-            recv_buffer_rows=recv_buffer_rows,
-        )
-
-    output, aux_loss, ctx = shard_map(
-        _shardmap_body,
-        mesh=mesh,
-        in_specs=(in_specs,),
-        out_specs=(output_spec, aux_spec, ctx_spec),
-        check_rep=False,
-    )(captured)
-    static = {
-        "has_wi_bias": has_bias,
-        "has_wo_bias": has_bias,
-        "has_expert_bias": has_expert_bias,
-        "x_shape": x.shape,
-        "num_experts_local": num_experts_local,
-        "recv_buffer_rows": recv_buffer_rows,
-    }
-    return (output, aux_loss), (ctx, static)
+        # The integer metadata outputs are non-differentiable (see moe()).
+        return (output, aux_loss, total_recv_tokens, expert_counts), (ctx, static)
 
 
 def _moe_bwd_rule(
     num_experts,
-    num_experts_per_tok,
     activation_type,
-    score_function,
-    use_pre_softmax,
-    num_groups,
-    group_topk,
-    scaling_factor,
-    aux_loss_coeff,
-    permutation_backend,
-    align_size,
-    gate_inside_vjp,
-    ep_axis,
-    data_parallelism_axes,
+    mesh_resource,
     input_axes,
-    gate_kernel_axes,
     wi_kernel_axes,
     wo_kernel_axes,
-    quantizer_sets,
     dtype,
-    ctx,
-    dy_pair,
+    apply_topk_weights_early,
+    recv_capacity_per_rank,
+    collect_expert_counts,
+    use_cudnn_jax_fusion,
+    wi_0_checkpoint_name,
+    wi_1_checkpoint_name,
+    wo_checkpoint_name,
+    dispatch_checkpoint_name,
+    quant_before_fsdp_ag,
+    use_cudnn_fusion,
+    cudnn_native_weight_layout,
+    act_params,
+    residuals,
+    cotangents,
 ):
-    ctx, static = ctx  # split tensor residuals from static side info
-    has_wi_bias = static["has_wi_bias"]
-    has_wo_bias = static["has_wo_bias"]
-    has_expert_bias = static["has_expert_bias"]
-    x_shape = static["x_shape"]
-    num_experts_local = static["num_experts_local"]
-    recv_buffer_rows = static["recv_buffer_rows"]
+    """Backward mirror of :func:`_moe_fwd_rule`."""
+    with global_shard_guard(mesh_resource):
+        ep_axis, data_parallelism_axes = _moe_mesh_axes(mesh_resource)
+        del (
+            dtype,
+            recv_capacity_per_rank,
+            collect_expert_counts,
+            wi_0_checkpoint_name,
+            wi_1_checkpoint_name,
+            wo_checkpoint_name,
+            dispatch_checkpoint_name,
+            quant_before_fsdp_ag,
+            use_cudnn_fusion,
+            cudnn_native_weight_layout,
+        )  # captured / unused in bwd
+        from jax.experimental.shard_map import shard_map
 
-    ep_active = ep_axis is not None
-    mesh = _get_mesh() if ep_active else None
-    fsdp_sizes: Tuple[int, ...] = (
-        tuple(mesh.shape[ax] for ax in data_parallelism_axes) if ep_active else ()
-    )
-    body_kwargs = {
-        "num_experts": num_experts,
-        "num_experts_per_tok": num_experts_per_tok,
-        "activation_type": activation_type,
-        "score_function": score_function,
-        "use_pre_softmax": use_pre_softmax,
-        "num_groups": num_groups,
-        "group_topk": group_topk,
-        "scaling_factor": scaling_factor,
-        "aux_loss_coeff": aux_loss_coeff,
-        "permutation_backend": permutation_backend,
-        "align_size": align_size,
-        "gate_inside_vjp": gate_inside_vjp,
-        "quantizer_sets": quantizer_sets,
-        "dtype": dtype,
-        "ep_axis": ep_axis,
-        "data_parallelism_axes": data_parallelism_axes,
-        "fsdp_sizes": fsdp_sizes,
-        "num_ep": 1 if not ep_active else mesh.shape[ep_axis],
-        "num_experts_local": num_experts_local,
-        "recv_buffer_rows": recv_buffer_rows,
-        "has_wi_bias": has_wi_bias,
-        "has_wo_bias": has_wo_bias,
-        "has_expert_bias": has_expert_bias,
-        "x_shape": x_shape,
-    }
+        # The integer metadata outputs are non-differentiable; their cotangents are unused.
+        d_output, d_aux_loss, _d_total_recv_tokens, _d_expert_counts = cotangents
 
-    if not ep_active:
-        grads = _body_bwd(ctx, dy_pair, ep_active=False, **body_kwargs)
-        # Apply sharding constraints on grads.
-        grads["gate_kernel"] = with_sharding_constraint_by_logical_axes(
-            grads["gate_kernel"], gate_kernel_axes
+        ctx, static = residuals
+        router = ctx.router
+        has_bias = static["has_bias"]
+        x_shape = static["x_shape"]
+        recv_pr = static["recv_pr"]
+
+        mesh = _get_mesh()
+        if mesh is None or mesh.empty:
+            raise ValueError("moe(...) requires an active jax.sharding.Mesh.")
+        B, S, _ = x_shape
+        K = ctx.selected_experts.shape[-1]
+        if not data_parallelism_axes:
+            batch_pspec_axis: Any = ep_axis
+        else:
+            batch_pspec_axis = (*data_parallelism_axes, *tex.ep._normalize_ep_axes(ep_axis))
+        ep3_spec = P(batch_pspec_axis, None, None)
+        ep2_spec = P(batch_pspec_axis, None)
+        out_partition_spec = (batch_pspec_axis, None, None)
+
+        # ---------------- Combine bwd (global view) ----------------
+        d_output = jax.lax.with_sharding_constraint(d_output, NamedSharding(mesh, ep3_spec))
+        grad_pre_combine = tex.ep_combine_bwd(ctx.cfg, ctx.handle_mem, d_output, recv_pr)
+        grad_pre_combine = jax.lax.with_sharding_constraint(
+            grad_pre_combine, NamedSharding(mesh, ep3_spec)
         )
-        grads["wi_0"] = with_sharding_constraint_by_logical_axes(grads["wi_0"], wi_kernel_axes)
-        grads["wi_1"] = with_sharding_constraint_by_logical_axes(grads["wi_1"], wi_kernel_axes)
-        grads["wo"] = with_sharding_constraint_by_logical_axes(grads["wo"], wo_kernel_axes)
-        grads["inputs"] = with_sharding_constraint_by_logical_axes(grads["inputs"], input_axes)
-        return _grads_dict_to_tuple(grads, has_wi_bias, has_wo_bias, has_expert_bias)
+        if apply_topk_weights_early:
+            # combine_fwd consumed already-weighted expert_outputs; the recv_w
+            # cotangent flows through the early-weighting step inside the FFN bwd.
+            d_expert_outputs = grad_pre_combine
+            d_recv_w_from_combine = jnp.zeros_like(ctx.recv_topk_weights)
+        else:
+            w = ctx.recv_topk_weights[..., None].astype(grad_pre_combine.dtype)
+            d_expert_outputs = grad_pre_combine * w
+            d_recv_w_from_combine = (grad_pre_combine * ctx.expert_outputs).sum(axis=-1)
+            d_recv_w_from_combine = d_recv_w_from_combine.astype(ctx.recv_topk_weights.dtype)
 
-    from jax.experimental.shard_map import shard_map
+        # ---------------- FFN bwd (per-shard via shard_map) ----------------
+        kernel_spec = P(ep_axis, None, None)
+        bias_spec = P(ep_axis, None)
+        token_buffer_spec = P(batch_pspec_axis)
+        token_matrix_spec = P(batch_pspec_axis, None)
+        expert_buffer_spec = P(ep_axis)
+        residuals_specs = (
+            token_buffer_spec,
+            expert_buffer_spec,
+            token_matrix_spec,
+            token_matrix_spec,
+            token_buffer_spec,
+            expert_buffer_spec,
+            ep2_spec,
+        )
+        bwd_in_specs = (ep3_spec, *residuals_specs, ep2_spec)
+        bwd_in_args = [
+            d_expert_outputs,
+            ctx.casted_sorted_x_lhs_trans,
+            ctx.casted_wi_rhs_trans,
+            ctx.gate_proj_out,
+            ctx.up_proj_out,
+            ctx.casted_intermediate_lhs_trans,
+            ctx.casted_wo_rhs_trans,
+            ctx.local_group_sizes,
+            ctx.recv_topk_weights,
+        ]
 
-    if not data_parallelism_axes:
-        batch_pspec_axis: Any = ep_axis
-    else:
-        batch_pspec_axis = (ep_axis, *data_parallelism_axes)
-    ctx_spec = _build_ctx_specs(
-        ep_axis,
-        batch_pspec_axis,
-        backend=permutation_backend,
-        ep_active=True,
-        has_bias=has_wi_bias,
-        has_expert_bias=has_expert_bias,
-        aux_loss_enabled=(aux_loss_coeff > 0.0),
-        align_size=align_size,
+        def _ffn_bwd_body(*args):
+            grads = _ffn_bwd_per_shard(
+                *args,
+                ctx.quantizer_sets,
+                activation_type=activation_type,
+                act_params=act_params,
+                apply_topk_weights_early=apply_topk_weights_early,
+                has_bias=has_bias,
+                use_cudnn_jax_fusion=use_cudnn_jax_fusion,
+                cudnn_native_weight_layout=static["cudnn_native_weight_layout"],
+            )
+            (
+                d_sorted_x_local,
+                d_recv_w_local,
+                d_wi_local,
+                d_wo_local,
+                d_wi_0_bias_local,
+                d_wi_1_bias_local,
+                d_wo_bias_local,
+            ) = grads
+            if data_parallelism_axes:
+                dp_axes = tuple(data_parallelism_axes)
+                d_wi_local = jax.lax.psum(d_wi_local, axis_name=dp_axes)
+                d_wo_local = jax.lax.psum(d_wo_local, axis_name=dp_axes)
+                if has_bias:
+                    d_wi_0_bias_local = jax.lax.psum(d_wi_0_bias_local, axis_name=dp_axes)
+                    d_wi_1_bias_local = jax.lax.psum(d_wi_1_bias_local, axis_name=dp_axes)
+                    d_wo_bias_local = jax.lax.psum(d_wo_bias_local, axis_name=dp_axes)
+            return (
+                d_sorted_x_local,
+                d_recv_w_local,
+                d_wi_local,
+                d_wo_local,
+                d_wi_0_bias_local,
+                d_wi_1_bias_local,
+                d_wo_bias_local,
+            )
+
+        if has_bias:
+            bwd_out_specs = (
+                ep3_spec,
+                ep2_spec,
+                kernel_spec,
+                kernel_spec,
+                bias_spec,
+                bias_spec,
+                bias_spec,
+            )
+        else:
+            bwd_out_specs = (
+                ep3_spec,
+                ep2_spec,
+                kernel_spec,
+                kernel_spec,
+                None,
+                None,
+                None,
+            )
+
+        (
+            d_sorted_x,
+            d_recv_w_from_intermediate,
+            d_wi,
+            d_wo,
+            d_wi_0_bias,
+            d_wi_1_bias,
+            d_wo_bias,
+        ) = shard_map(
+            _ffn_bwd_body,
+            mesh=mesh,
+            in_specs=bwd_in_specs,
+            out_specs=bwd_out_specs,
+            check_rep=False,
+        )(
+            *bwd_in_args
+        )
+
+        d_recv_w_total = d_recv_w_from_combine + d_recv_w_from_intermediate
+
+        # ---------------- Dispatch bwd (global view) ----------------
+        d_sorted_x = jax.lax.with_sharding_constraint(d_sorted_x, NamedSharding(mesh, ep3_spec))
+        d_recv_w_total = jax.lax.with_sharding_constraint(
+            d_recv_w_total, NamedSharding(mesh, ep2_spec)
+        )
+        d_x_from_dispatch, d_topk_w = tex.ep_dispatch_bwd(
+            ctx.cfg,
+            ctx.handle_mem,
+            d_sorted_x,
+            d_recv_w_total,
+            num_local_tokens=(B, S),
+            out_partition_spec=out_partition_spec,
+        )
+
+        if router is None:
+            # Caller-supplied routing: d_topk_w is the routing-weights cotangent, and
+            # the integer routing indices get a zero (None) cotangent.
+            d_router_info = RoutingMapInfo(
+                routing_indices=None,
+                routing_weights=d_topk_w.astype(ctx.routing_weights_dtype),
+            )
+            d_x = d_x_from_dispatch
+        else:
+            # ---------------- Routing bwd (global view) ----------------
+            # The cotangent on routing_weights is a sparse scatter into sparse_probs
+            # at the selected_experts indices.
+            d_topk_w_flat = d_topk_w.reshape(-1, K)
+            d_sparse_probs = jnp.zeros(ctx.routing_map.shape, dtype=d_topk_w_flat.dtype)
+            d_sparse_probs = d_sparse_probs.at[
+                jnp.arange(ctx.routing_map.shape[0])[:, None], ctx.selected_experts
+            ].set(d_topk_w_flat)
+
+            d_logits_2d = tex.fused_topk_with_score_function_bwd(
+                ctx.routing_map,
+                ctx.saved_scores,
+                d_sparse_probs.astype(ctx.saved_scores.dtype),
+                topk=K,
+                use_pre_softmax=router.use_pre_softmax,
+                scaling_factor=router.scaling_factor,
+                score_function=router.score_function,
+                compute_aux_scores=False,
+            )
+            # ---------------- Aux loss bwd (token-sharded) ----------------
+            if router.aux_loss_coeff > 0.0:
+                d_logits_2d = d_logits_2d + _moe_aux_loss_bwd(
+                    ctx, d_aux_loss, K, num_experts, mesh, ep2_spec
+                ).astype(d_logits_2d.dtype)
+
+            # ---------------- Gate bwd (global view) ----------------
+            d_gate_logits = d_logits_2d.reshape(B, S, num_experts)
+            gate_kernel_cast = router.gate_kernel.astype(ctx.x.dtype)
+            d_x_from_gate = jnp.einsum("bse,he->bsh", d_gate_logits, gate_kernel_cast)
+            d_gate_kernel = jnp.einsum("bsh,bse->he", ctx.x, d_gate_logits).astype(
+                router.gate_kernel.dtype
+            )
+            d_gate_kernel = with_sharding_constraint_by_logical_axes(
+                d_gate_kernel, router.gate_kernel_axes
+            )
+            d_x = d_x_from_gate + d_x_from_dispatch
+            # expert_bias has no learnable bwd path through fused_topk: the
+            # primitive's bwd returns None for the bias slot, so its cotangent is zero.
+            d_router_info = router.replace(
+                gate_kernel=d_gate_kernel,
+                expert_bias=(
+                    None if router.expert_bias is None else jnp.zeros_like(router.expert_bias)
+                ),
+            )
+
+        # Pin output grads to the declared logical axes so downstream
+        # optimizers see consistent shardings.
+        d_x = with_sharding_constraint_by_logical_axes(d_x, input_axes)
+        d_wi = with_sharding_constraint_by_logical_axes(d_wi, wi_kernel_axes)
+        d_wo = with_sharding_constraint_by_logical_axes(d_wo, wo_kernel_axes)
+        if has_bias:
+            wi_bias_axes = (wi_kernel_axes[0], *wi_kernel_axes[2:])
+            wo_bias_axes = (wo_kernel_axes[0], *wo_kernel_axes[2:])
+            d_wi_0_bias = with_sharding_constraint_by_logical_axes(d_wi_0_bias, wi_bias_axes)
+            d_wi_1_bias = with_sharding_constraint_by_logical_axes(d_wi_1_bias, wi_bias_axes)
+            d_wo_bias = with_sharding_constraint_by_logical_axes(d_wo_bias, wo_bias_axes)
+
+        return (
+            d_x,
+            d_router_info,
+            d_wi,
+            d_wo,
+            d_wi_0_bias if has_bias else None,
+            d_wi_1_bias if has_bias else None,
+            d_wo_bias if has_bias else None,
+            ctx.quantizer_sets,
+            None,
+        )
+
+
+def _moe_aux_loss_bwd(ctx, d_aux_loss, K, num_experts, mesh, ep2_spec):
+    """Aux-loss contribution using token-sharded scores and per-expert counts."""
+    aux_sharding = NamedSharding(mesh, ep2_spec)
+    T_global = ctx.logits_2d.shape[0]
+    d_aux_per_expert = (
+        _aux_loss_scale(num_experts, K, T_global, ctx.router.aux_loss_coeff)
+        * d_aux_loss.reshape(()).astype(jnp.float32)
+        * ctx.aux_tokens_per_expert.astype(jnp.float32)
     )
-    dy_specs = (P(batch_pspec_axis, None, None), P())
-    grads_spec = _build_grads_specs(
-        ep_axis, batch_pspec_axis, has_bias=has_wi_bias, has_expert_bias=has_expert_bias
+    d_aux_probs = jax.lax.with_sharding_constraint(
+        jnp.broadcast_to(d_aux_per_expert[None, :], ctx.aux_saved_scores.shape),
+        aux_sharding,
     )
-
-    def _bwd_body(ctx_local, dy_local):
-        return _body_bwd(ctx_local, dy_local, ep_active=True, **body_kwargs)
-
-    grads = shard_map(
-        _bwd_body,
-        mesh=mesh,
-        in_specs=(ctx_spec, dy_specs),
-        out_specs=grads_spec,
-        check_rep=False,
-    )(ctx, dy_pair)
-
-    grads["gate_kernel"] = with_sharding_constraint_by_logical_axes(
-        grads["gate_kernel"], gate_kernel_axes
-    )
-    grads["wi_0"] = with_sharding_constraint_by_logical_axes(grads["wi_0"], wi_kernel_axes)
-    grads["wi_1"] = with_sharding_constraint_by_logical_axes(grads["wi_1"], wi_kernel_axes)
-    grads["wo"] = with_sharding_constraint_by_logical_axes(grads["wo"], wo_kernel_axes)
-    grads["inputs"] = with_sharding_constraint_by_logical_axes(grads["inputs"], input_axes)
-    return _grads_dict_to_tuple(grads, has_wi_bias, has_wo_bias, has_expert_bias)
-
-
-def _grads_dict_to_tuple(
-    grads: dict, has_wi_bias: bool, has_wo_bias: bool, has_expert_bias: bool
-) -> Tuple:
-    """Pack the body_bwd's grads dict into the positional tuple JAX expects."""
-    return (
-        grads["inputs"],
-        grads["gate_kernel"],
-        grads["wi_0"],
-        grads["wi_1"],
-        grads["wo"],
-        grads.get("wi_0_bias") if has_wi_bias else None,
-        grads.get("wi_1_bias") if has_wi_bias else None,
-        grads.get("wo_bias") if has_wo_bias else None,
-        grads.get("expert_bias") if has_expert_bias else None,
+    # routing_map is ignored by the kernel when compute_aux_scores=True;
+    # the token-sharded routing-side map is passed for its shape/dtype.
+    return tex.fused_topk_with_score_function_bwd(
+        jax.lax.with_sharding_constraint(ctx.routing_map, aux_sharding),
+        ctx.aux_saved_scores,
+        d_aux_probs.astype(ctx.aux_saved_scores.dtype),
+        topk=K,
+        use_pre_softmax=False,
+        scaling_factor=1.0,
+        score_function=ctx.router.score_function,
+        compute_aux_scores=True,
     )
 
 
@@ -1995,74 +2144,68 @@ def _grads_dict_to_tuple(
 # =============================================================================
 
 
-@partial(jax.custom_vjp, nondiff_argnums=tuple(range(9, 29)))
+@partial(jax.custom_vjp, nondiff_argnums=tuple(range(9, 28)))
 def _moe(
     x,
-    gate_kernel,
-    wi_0,
-    wi_1,
+    router_info,
+    wi,
     wo,
     wi_0_bias,
     wi_1_bias,
     wo_bias,
-    expert_bias,
+    quantizer_sets,
+    dispatch_quantizer,
     num_experts,
-    num_experts_per_tok,
     activation_type,
-    score_function,
-    use_pre_softmax,
-    num_groups,
-    group_topk,
-    scaling_factor,
-    aux_loss_coeff,
-    permutation_backend,
-    align_size,
-    gate_inside_vjp,
-    ep_axis,
-    data_parallelism_axes,
+    mesh_resource,
     input_axes,
-    gate_kernel_axes,
     wi_kernel_axes,
     wo_kernel_axes,
-    quantizer_sets,
     dtype,
+    apply_topk_weights_early,
+    recv_capacity_per_rank,
+    collect_expert_counts,
+    use_cudnn_jax_fusion,
+    wi_0_checkpoint_name,
+    wi_1_checkpoint_name,
+    wo_checkpoint_name,
+    dispatch_checkpoint_name,
+    quant_before_fsdp_ag,
+    use_cudnn_fusion: bool = True,
+    cudnn_native_weight_layout: Optional[bool] = None,
+    act_params: ActivationParams = ActivationParams(),
 ):
-    # Call in `_moe`'s own signature order to match what JAX will pass
-    # the fwd rule via ``_argnums_partial``. See the comment block at
-    # the top of ``_moe_fwd_rule`` for why this differs from
-    # ``_moe_bwd_rule``'s convention.
-    output_pair, _ = _moe_fwd_rule(
+    primal, _ = _moe_fwd_rule(
         x,
-        gate_kernel,
-        wi_0,
-        wi_1,
+        router_info,
+        wi,
         wo,
         wi_0_bias,
         wi_1_bias,
         wo_bias,
-        expert_bias,
+        quantizer_sets,
+        dispatch_quantizer,
         num_experts,
-        num_experts_per_tok,
         activation_type,
-        score_function,
-        use_pre_softmax,
-        num_groups,
-        group_topk,
-        scaling_factor,
-        aux_loss_coeff,
-        permutation_backend,
-        align_size,
-        gate_inside_vjp,
-        ep_axis,
-        data_parallelism_axes,
+        mesh_resource,
         input_axes,
-        gate_kernel_axes,
         wi_kernel_axes,
         wo_kernel_axes,
-        quantizer_sets,
         dtype,
+        apply_topk_weights_early,
+        recv_capacity_per_rank,
+        collect_expert_counts,
+        use_cudnn_jax_fusion,
+        wi_0_checkpoint_name,
+        wi_1_checkpoint_name,
+        wo_checkpoint_name,
+        dispatch_checkpoint_name,
+        quant_before_fsdp_ag,
+        use_cudnn_fusion,
+        cudnn_native_weight_layout,
+        act_params,
     )
-    return output_pair
+    return primal
 
 
 _moe.defvjp(_moe_fwd_rule, _moe_bwd_rule)
@@ -2070,96 +2213,264 @@ _moe.defvjp(_moe_fwd_rule, _moe_bwd_rule)
 
 def moe(
     x: jnp.ndarray,
-    gate_kernel: jnp.ndarray,
-    wi_0: jnp.ndarray,
-    wi_1: jnp.ndarray,
+    router_info: Union[RouterComputationInfo, RoutingMapInfo],
+    wi: jnp.ndarray,
     wo: jnp.ndarray,
     wi_0_bias: Optional[jnp.ndarray] = None,
     wi_1_bias: Optional[jnp.ndarray] = None,
     wo_bias: Optional[jnp.ndarray] = None,
-    expert_bias: Optional[jnp.ndarray] = None,
     *,
-    # Architecture
     num_experts: int,
-    num_experts_per_tok: int,
     activation_type: str = "silu",
-    # Routing
-    score_function: Union[str, ScoreFunction] = "softmax",
-    use_pre_softmax: bool = False,
-    num_groups: Optional[int] = None,
-    group_topk: Optional[int] = None,
-    scaling_factor: float = 1.0,
-    aux_loss_coeff: float = 0.0,
-    # Permutation
-    permutation_backend: PermutationBackend = PermutationBackend.PURE_JAX,
-    align_size: int = 0,
-    # Gate placement (Phuong: "perhaps as an option")
-    gate_inside_vjp: bool = True,
-    # Parallelism (resolved by caller from MeshResource)
-    ep_axis: Optional[str] = None,
-    data_parallelism_axes: Tuple[str, ...] = (),
-    # Logical axes for sharding constraints
-    input_axes: Tuple[Optional[str], ...] = (),
-    gate_kernel_axes: Tuple[Optional[str], ...] = (),
-    wi_kernel_axes: Tuple[Optional[str], ...] = ("exp", "embed", "mlp"),
-    wo_kernel_axes: Tuple[Optional[str], ...] = ("exp", "mlp", "embed"),
-    # Quantization
-    quantizer_sets: Tuple[QuantizerSet, QuantizerSet, QuantizerSet] = (
-        noop_quantizer_set,
+    apply_topk_weights_early: bool = False,
+    quantizer_sets: Tuple[QuantizerSet, QuantizerSet] = (
         noop_quantizer_set,
         noop_quantizer_set,
     ),
+    mesh_resource: Optional[MeshResource] = None,
+    quant_before_fsdp_ag: bool = False,
+    input_axes: Tuple[Optional[str], ...] = (),
+    wi_kernel_axes: Tuple[Optional[str], ...] = ("exp", "embed", "mlp"),
+    wo_kernel_axes: Tuple[Optional[str], ...] = ("exp", "mlp", "embed"),
     dtype: jnp.dtype = jnp.float32,
-) -> Tuple[jnp.ndarray, Optional[jnp.ndarray]]:
-    """Run a full MoE block under a single fused custom_vjp.
+    recv_capacity_per_rank: Optional[int] = None,
+    collect_expert_counts: bool = True,
+    wi_0_checkpoint_name: Optional[str] = None,
+    wi_1_checkpoint_name: Optional[str] = None,
+    wo_checkpoint_name: Optional[str] = None,
+    dispatch_checkpoint_name: Optional[str] = None,
+    use_cudnn_fusion: bool = True,
+    cudnn_native_weight_layout: Optional[bool] = None,
+    dispatch_quantizer: Optional[Quantizer] = None,
+    activation_params: Optional[dict] = None,
+) -> Tuple[jnp.ndarray, Optional[jnp.ndarray], jnp.ndarray, jnp.ndarray]:
+    """Run a full MoE block under a single fused custom_vjp on the TE EP path.
 
-    Parameters and return are documented at the call site of
-    ``_MoEBlock.__call__``. See module docstring for design rationale.
+    Returns ``(output, aux_loss, total_recv_tokens, expert_counts)``. ``aux_loss``
+    is ``None`` when routing is caller-supplied or ``aux_loss_coeff == 0``, else
+    a 0-d scalar. ``total_recv_tokens`` is a non-differentiable pre-drop
+    recv-slot total; see ``ep_dispatch`` for using it to detect overflow.
+    ``expert_counts`` is a non-differentiable int32 array of shape
+    ``[num_experts]`` containing global top-k assignment counts (or zeros when
+    ``collect_expert_counts=False``).
+
+    Parameters
+    ----------
+    activation_type : str
+        Gate activation (default ``"silu"``), or ``"situglu"`` for fused MXFP8
+        SiTU-GLU on SM100/SM103. Unsupported SiTU configurations raise ``ValueError``.
+    activation_params : Optional[dict]
+        Static SiTU soft caps: ``gate_beta`` (default 4.0) and ``up_beta``
+        (default 25.0). Values must be finite and positive. Other activations
+        do not accept parameters.
+    router_info : Union[RouterComputationInfo, RoutingMapInfo]
+        :class:`RouterComputationInfo` makes TE compute the gate and top-k
+        from the given router parameters. :class:`RoutingMapInfo` supplies
+        precomputed expert indices and routing weights (e.g. hash routing)
+        and skips TE's router.
+    quantizer_sets : Tuple[QuantizerSet, QuantizerSet]
+        Independent FC1 and FC2 quantizer sets describing the global logical
+        operation. Token quantizers have ``dp_size * num_experts`` groups and
+        kernel quantizers have ``num_experts`` groups; shard-local FFN calls use
+        this global descriptor unchanged. Currently only no-op (BF16) and
+        stateless grouped MXFP8 quantizers are supported. They are differentiable
+        custom-VJP arguments so recipe state is threaded through backward.
+    recv_capacity_per_rank : Optional[int]
+        Exact aligned receive-buffer capacity for each EP rank. ``None``
+        (default) reserves the dropless aligned worst case. The value must match
+        the capacity used by ``ep_bootstrap``. Overflow is reported through
+        ``total_recv_tokens`` when bootstrap used ``drop_on_overflow=True``.
+        At EP=1 the receive buffer is sized from the local token count, so
+        neither this value nor the bootstrap capacity sizes it, and
+        ``drop_on_overflow`` does not apply.
+    collect_expert_counts : bool
+        Whether to compute global per-expert assignment counts. Disable this
+        when the returned counts are unused to avoid an extra all-reduce.
+    wi_0_checkpoint_name : Optional[str]
+        JAX rematerialization checkpoint name for the gate projection output.
+        With cuDNN fusion, also names the shared fused outputs, including its quantized output.
+        ``None`` leaves the value unnamed.
+    wi_1_checkpoint_name : Optional[str]
+        JAX rematerialization checkpoint name for the up projection output.
+        With cuDNN fusion, also names the same fused outputs, including its quantized output.
+        ``None`` leaves the value unnamed.
+    wo_checkpoint_name : Optional[str]
+        JAX rematerialization checkpoint name for the per-expert down projection output.
+        ``None`` leaves the value unnamed.
+    dispatch_checkpoint_name : Optional[str]
+        JAX rematerialization checkpoint name for the EP dispatch outputs.
+        ``None`` leaves these values unnamed; the opaque prepare handle is never named.
+    mesh_resource : Optional[MeshResource]
+        Physical parallelism resources. ``None`` uses the active
+        ``global_shard_guard`` context; an explicit resource takes precedence.
+        One of these is required. Batch sharding combines ``dp_resource`` then
+        ``fsdp_resource`` (omitting unset/duplicate axes), with ``ep_resource``
+        innermost. EP must be set and distinct from the outer axes; it may be
+        an ordered tuple of axes that together form one EP domain.
+    quant_before_fsdp_ag : bool
+        Quantize expert-weight shards before gathering their MXFP8 data and
+        scales on ``mesh_resource.fsdp_resource``. Default ``False`` gathers
+        full-precision weights first. ``True`` requires an FSDP resource and
+        MXFP8 kernel quantizers. With active Flax logical-axis rules, the weight
+        input specs follow ``wi_kernel_axes`` and ``wo_kernel_axes``; FSDP may
+        shard whole experts or a matrix dimension within each expert. When
+        FSDP shards the gated dimension, layout conversion permutes gathered
+        FP8 data and inverse scales, preserving global gate/up pairing without
+        gathering or requantizing full-precision weights.
+    use_cudnn_fusion : bool
+        Defaults to ``True``: try cuDNN's shared JAX grouped MXFP8 GLU/dGLU APIs
+        on SM100+ GPUs; cuDNN selects the architecture-specific kernels. ``False`` uses unfused TE grouped GEMM.
+        Requires cuDNN Frontend >= 1.32.0 with compatible JAX APIs.
+        SiTU additionally requires SM100/SM103 and JAX GLU/dGLU APIs exposing
+        ``situ_beta1`` and ``situ_beta2`` with Frontend >= 1.33.0.
+        Ineligible SiTU calls raise
+        ``ValueError``; there is no unfused SiTU path.
+        Frontends whose JAX GLU/dGLU entry points only support BF16 discrete
+        weights fall back to unfused TE grouped GEMM.
+        Except for SiTU, ineligible calls warn and fall back to TE's regular
+        grouped-GEMM implementation. API signatures and GPU capability determine support.
+    cudnn_native_weight_layout : Optional[bool]
+        ``False`` selects standard contiguous gate/up [E,K,2N] storage;
+        ``True`` selects native [E,2N,K] storage with alternating 32-column
+        gate/up blocks. Defaults to ``None``, inferring storage from the global
+        shape. Ambiguous square shapes require an explicit flag. This option
+        describes parameter storage independently of the selected execution path.
+    dispatch_quantizer : Optional[Quantizer]
+        Quantizer used to quantize tokens before EP dispatch so that the dispatch moves
+        quantized data and compact scales instead of high-precision activations. Only MXFP8
+        E4M3 quantizers are supported, and the hidden size must be a multiple of 512. The
+        quantizer's layout is ignored; tokens are always quantized rowwise. Defaults to
+        ``None`` (no dispatch quantization).
+
+    Notes
+    -----
+    Per-expert dispatch-slot alignment is 128 tokens (``_ALIGN_SIZE``) with
+    ``use_cudnn_fusion=False``. Requesting cuDNN fusion (the default) reserves
+    256 tokens, also when falling back, to preserve compatibility with EP
+    bootstrap buffer sizing.
+
+    MeshResource fields name physical mesh axes, not Flax logical axes.
+    ``input_axes``, ``wi_kernel_axes``, ``wo_kernel_axes`` and
+    ``RouterComputationInfo.gate_kernel_axes`` remain logical-axis tuples
+    resolved through the active Flax rules. The selected MeshResource is also used by internal TE sharding
+    in both forward and backward, independently of an enclosing global context.
+
+    See module docstring for the rest of the parameter semantics and the
+    surrounding design rationale.
     """
-    if not isinstance(permutation_backend, PermutationBackend):
-        raise TypeError(
-            f"permutation_backend must be a PermutationBackend, got {permutation_backend!r}"
-        )
-    if permutation_backend is PermutationBackend.TRITON:
-        _require_triton()
-    # Normalize string score_function ("softmax" / "sigmoid") to the
-    # ScoreFunction enum once here. The underlying primitive
-    # ``tex.fused_topk_with_score_function_fwd`` expects an int-coercible
-    # value (the enum has integer .value), and the public router wrapper
-    # we bypass also normalizes here.
-    score_function = _validate_score_function(score_function)
-
-    output, aux_loss = _moe(
-        x,
-        gate_kernel,
-        wi_0,
-        wi_1,
-        wo,
-        wi_0_bias,
-        wi_1_bias,
-        wo_bias,
-        expert_bias,
-        num_experts=num_experts,
-        num_experts_per_tok=num_experts_per_tok,
-        activation_type=activation_type,
-        score_function=score_function,
-        use_pre_softmax=use_pre_softmax,
-        num_groups=num_groups,
-        group_topk=group_topk,
-        scaling_factor=scaling_factor,
-        aux_loss_coeff=aux_loss_coeff,
-        permutation_backend=permutation_backend,
-        align_size=align_size,
-        gate_inside_vjp=gate_inside_vjp,
-        ep_axis=ep_axis,
-        data_parallelism_axes=data_parallelism_axes,
-        input_axes=input_axes,
-        gate_kernel_axes=gate_kernel_axes,
-        wi_kernel_axes=wi_kernel_axes,
-        wo_kernel_axes=wo_kernel_axes,
-        quantizer_sets=quantizer_sets,
-        dtype=dtype,
+    if not isinstance(use_cudnn_fusion, bool):
+        raise TypeError("use_cudnn_fusion must be a bool")
+    if dispatch_quantizer is not None and not isinstance(dispatch_quantizer, Quantizer):
+        raise TypeError("dispatch_quantizer must be a Quantizer or None")
+    act_params = _resolve_moe_activation_params(activation_type, activation_params)
+    if activation_type == "situglu" and not use_cudnn_fusion:
+        raise ValueError("SiTU requires use_cudnn_fusion=True")
+    mesh_resource, quant_before_fsdp_ag = _resolve_moe_mesh_resource(
+        mesh_resource, quant_before_fsdp_ag
     )
-    if aux_loss_coeff <= 0.0:
-        aux_loss = None
-    return output, aux_loss
+    original_shape = x.shape
+    if x.ndim not in (2, 3):
+        raise ValueError(f"moe expects rank-2 or rank-3 input, got {x.shape}")
+    if x.ndim == 2:
+        x = x.reshape(x.shape[0], 1, x.shape[1])
+        if input_axes:
+            input_axes = (input_axes[0], None, input_axes[1])
+        if isinstance(router_info, RoutingMapInfo):
+            router_info = router_info.replace(
+                routing_indices=router_info.routing_indices[:, None],
+                routing_weights=router_info.routing_weights[:, None],
+            )
+    ep_axis, data_parallelism_axes = _moe_mesh_axes(mesh_resource)
+
+    if isinstance(router_info, RouterComputationInfo):
+        router_info = router_info.replace(
+            score_function=_validate_score_function(router_info.score_function),
+            aux_loss_coeff=float(router_info.aux_loss_coeff),
+        )
+        has_aux_loss = router_info.aux_loss_coeff > 0.0
+    elif isinstance(router_info, RoutingMapInfo):
+        routing_indices = router_info.routing_indices
+        routing_weights = router_info.routing_weights
+        if routing_indices.ndim != 3 or routing_indices.shape[:2] != x.shape[:2]:
+            raise ValueError(
+                "routing_indices must have shape [batch, sequence, top_k] matching x, "
+                f"got x={x.shape}, routing_indices={routing_indices.shape}."
+            )
+        if routing_weights.shape != routing_indices.shape:
+            raise ValueError(
+                "routing_weights must have the same shape as routing_indices, got "
+                f"{routing_weights.shape} and {routing_indices.shape}."
+            )
+        if routing_indices.shape[-1] <= 0:
+            raise ValueError("routing_indices must select at least one expert per token.")
+        router_info = router_info.replace(routing_indices=routing_indices.astype(jnp.int32))
+        has_aux_loss = False
+    else:
+        raise TypeError(
+            "router_info must be a RouterComputationInfo or RoutingMapInfo, got "
+            f"{type(router_info).__name__}."
+        )
+
+    with global_shard_guard(mesh_resource):
+        # Enforce ((outer_dp..., ep), None, None) on inbound activations. The
+        # EP comm groups consecutive global ranks (dp_color = rank // ep_size),
+        # so ep MUST be innermost in the partition spec. Soft re-pin: free if
+        # upstream already matches, single reshard otherwise.
+        x = _prepare_moe_input(x, ep_axis, data_parallelism_axes, caller="moe")
+
+        cudnn_native_weight_layout = _resolve_cudnn_native_weight_layout(
+            wi, x.shape[-1], cudnn_native_weight_layout
+        )
+
+        use_cudnn_jax_fusion = False
+        if use_cudnn_fusion:
+            rejection_reasons = _cudnn_jax_fusion_rejection_reasons(
+                x,
+                wi,
+                wi_0_bias,
+                wi_1_bias,
+                quantizer_sets,
+                num_experts=num_experts,
+                activation_type=activation_type,
+                ep_axis=ep_axis,
+            )
+            use_cudnn_jax_fusion = _select_cudnn_jax_fusion(
+                rejection_reasons, activation_type=activation_type
+            )
+
+        output, aux_loss, total_recv_tokens, expert_counts = _moe(
+            x,
+            router_info,
+            wi,
+            wo,
+            wi_0_bias,
+            wi_1_bias,
+            wo_bias,
+            quantizer_sets,
+            dispatch_quantizer,
+            num_experts,
+            activation_type,
+            mesh_resource,
+            input_axes,
+            wi_kernel_axes,
+            wo_kernel_axes,
+            dtype,
+            apply_topk_weights_early,
+            recv_capacity_per_rank,
+            collect_expert_counts,
+            use_cudnn_jax_fusion,
+            wi_0_checkpoint_name,
+            wi_1_checkpoint_name,
+            wo_checkpoint_name,
+            dispatch_checkpoint_name,
+            quant_before_fsdp_ag,
+            use_cudnn_fusion,
+            cudnn_native_weight_layout,
+            act_params,
+        )
+        if not has_aux_loss:
+            aux_loss = None
+        assert (
+            output.dtype == x.dtype
+        ), f"moe() output dtype {output.dtype} != input dtype {x.dtype}"
+        return output.reshape(original_shape), aux_loss, total_recv_tokens, expert_counts

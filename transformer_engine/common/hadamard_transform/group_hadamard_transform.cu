@@ -12,8 +12,10 @@
 #include <transformer_engine/hadamard_transform.h>
 #include <transformer_engine/multi_tensor.h>
 
+#include <algorithm>
 #include <cuda/barrier>
 
+#include "common/cast/nvfp4/group_quantize_transpose_nvfp4.cuh"
 #include "common/common.h"
 #include "common/util/ptx.cuh"
 #include "common/utils.cuh"
@@ -561,11 +563,11 @@ void group_hadamard_transform_amax(const Tensor& input_, std::vector<Tensor*>& o
 // in dimension 0, we can treat the entire input as a single tensor.
 // Although mathmatically 16 multple is enough for this function to be correct,
 // for this kernel, we required 64 multiple of 16 in dimension 0 for better performance.
-void nvte_group_hadamard_transform_amax(const NVTETensor input, NVTETensor* outputs,
-                                        const size_t* split_sections, size_t num_tensors,
-                                        int random_sign_mask, int random_sign_mask_t,
-                                        cudaStream_t stream) {
-  NVTE_API_CALL(nvte_group_hadamard_transform_amax);
+void nvte_group_hadamard_transform_amax_host_split(const NVTETensor input, NVTETensor* outputs,
+                                                   const size_t* split_sections, size_t num_tensors,
+                                                   int random_sign_mask, int random_sign_mask_t,
+                                                   cudaStream_t stream) {
+  NVTE_API_CALL(nvte_group_hadamard_transform_amax_host_split);
   using namespace transformer_engine;
   if (num_tensors == 0) {
     return;
@@ -582,10 +584,11 @@ void nvte_group_hadamard_transform_amax(const NVTETensor input, NVTETensor* outp
                                 static_cast<uint16_t>(random_sign_mask_t), false, stream);
 }
 
-// Grouped-tensor amax without doing hadamard transform
-void nvte_group_amax(const NVTETensor input, NVTETensor* outputs, const size_t* split_sections,
-                     size_t num_tensors, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_group_amax);
+// Grouped-tensor amax
+void nvte_group_amax_host_split(const NVTETensor input, NVTETensor* outputs,
+                                const size_t* split_sections, size_t num_tensors,
+                                cudaStream_t stream) {
+  NVTE_API_CALL(nvte_group_amax_host_split);
   using namespace transformer_engine;
   if (num_tensors == 0) {
     return;
@@ -597,6 +600,43 @@ void nvte_group_amax(const NVTETensor input, NVTETensor* outputs, const size_t* 
     output_list[i] = convertNVTETensorCheck(outputs[i]);
   }
 
+  // Check that tensors have uniform scaling modes
+  const auto scaling_mode = output_list[0]->scaling_mode;
+  for (const auto* t : output_list) {
+    NVTE_CHECK(t->scaling_mode == scaling_mode, "Tensors have inconsistent scaling modes (found ",
+               to_string(scaling_mode), " and ", to_string(t->scaling_mode), ").");
+  }
+
+  // Compute per-row amax if outputs are row-scaled NVFP4 tensors
+  if (scaling_mode == NVTE_NVFP4_1D_SCALING) {
+    auto is_row_scaled_nvfp4 = [](const Tensor* t) -> bool { return t->row_scaled_nvfp4; };
+    const bool all_row_scaled_nvfp4 =
+        std::all_of(output_list.begin(), output_list.end(), is_row_scaled_nvfp4);
+    const bool any_row_scaled_nvfp4 =
+        std::any_of(output_list.begin(), output_list.end(), is_row_scaled_nvfp4);
+    NVTE_CHECK(all_row_scaled_nvfp4 == any_row_scaled_nvfp4,
+               "Output tensors are not consistent between row-scaling and tensor-scaling.");
+    if (all_row_scaled_nvfp4) {
+      dispatch::nvfp4::group_row_amax(*input_tensor, /*noop=*/nullptr, output_list, split_sections,
+                                      num_tensors, stream);
+      return;
+    }
+  }
+
+  // Per-tensor amax
   group_hadamard_transform_amax(*input_tensor, output_list, split_sections, num_tensors, 0, 0, true,
                                 stream);
+}
+
+void nvte_group_amax(const NVTETensor input, NVTETensor* outputs, const size_t* split_sections,
+                     size_t num_tensors, cudaStream_t stream) {
+  nvte_group_amax_host_split(input, outputs, split_sections, num_tensors, stream);
+}
+
+void nvte_group_hadamard_transform_amax(const NVTETensor input, NVTETensor* outputs,
+                                        const size_t* split_sections, size_t num_tensors,
+                                        int random_sign_mask, int random_sign_mask_t,
+                                        cudaStream_t stream) {
+  nvte_group_hadamard_transform_amax_host_split(input, outputs, split_sections, num_tensors,
+                                                random_sign_mask, random_sign_mask_t, stream);
 }

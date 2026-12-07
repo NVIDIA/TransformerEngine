@@ -5,8 +5,9 @@
 """Pure Python base classes for quantization."""
 
 from __future__ import annotations
-from typing import Optional, Tuple, Iterable, Any, Dict, Union
+from typing import NamedTuple, Optional, Tuple, Iterable, Any, Dict, Union, get_type_hints
 import abc
+import enum
 import warnings
 import math
 
@@ -16,17 +17,62 @@ from torch.utils._pytree import tree_map
 import transformer_engine_torch as tex
 
 from transformer_engine.common.recipe import Recipe
+from transformer_engine.pytorch.constants import dist_group_type
+
+from transformer_engine.pytorch.device import te_device_type
 from transformer_engine.pytorch.tensor._quantization_helpers import (
     _QuantizeFunc,
     _IdentityFunc,
     _stride_from_shape,
 )
 
-
 # Custom ops that should pass through __torch_dispatch__ without unwrapping
 # QuantizedTensor subclasses (e.g. Float8Tensor). Register ops here that
 # handle quantized tensors internally.
 _quantized_tensor_passthrough_ops: set = set()
+
+# Ops that copy a tensor to another device and/or dtype. The ``aten.to.*``
+# overloads are CompositeImplicitAutograd, so they normally decompose into
+# ``aten._to_copy`` before reaching __torch_dispatch__. That decomposition is
+# skipped when they are called from within another __torch_dispatch__ (for
+# example when the dequantizing fallback moves a CPU tensor to the GPU),
+# because autograd keys are excluded there. Both forms therefore need handling.
+_device_conversion_ops: set = {
+    torch.ops.aten._to_copy.default,
+    torch.ops.aten.to.device,
+    torch.ops.aten.to.dtype,
+    torch.ops.aten.to.dtype_layout,
+    torch.ops.aten.to.other,
+}
+
+
+def _bind_op_args(func, args, kwargs) -> Dict[str, Any]:
+    """Map an op's arguments to the argument names in its schema"""
+    bound_args = dict(zip((arg.name for arg in func._schema.arguments), args))
+    if kwargs:
+        bound_args.update(kwargs)
+    return bound_args
+
+
+class InnerTensor(NamedTuple):
+    """Marks a storage field as a flat inner tensor.
+
+    Annotate the field with it -- ``_scale_inv: Annotated[torch.Tensor,
+    InnerTensor("fp8_scale_inv")]`` -- and ``__init_subclass__`` collects the
+    declarations into ``_INNER_TENSORS``, in field order.
+    """
+
+    ctor_kwarg: str
+
+
+def _collect_inner_tensor_fields(cls: type) -> Tuple[Tuple[str, str], ...]:
+    """Buffers a storage class declares, as ``(attribute, constructor kwarg)``."""
+    fields = []
+    for attr, hint in get_type_hints(cls, include_extras=True).items():
+        for meta in getattr(hint, "__metadata__", ()):
+            if isinstance(meta, InnerTensor):
+                fields.append((attr, meta.ctor_kwarg))
+    return tuple(fields)
 
 
 class QuantizedTensorStorage:
@@ -47,6 +93,20 @@ class QuantizedTensorStorage:
 
     _dtype: torch.dtype
     _quantizer: Optional[Quantizer]
+
+    @property
+    def shape(self) -> torch.Size:
+        """Logical tensor shape, valid on bare storages and wrapper tensors alike.
+
+        Wrapper subclasses (also ``torch.Tensor``) defer to the native tensor
+        shape (``size()`` on a bare storage may reconstruct the shape from the
+        columnwise buffer, which is not necessarily the outer shape); bare
+        storages derive it from ``size()``.
+        """
+        if isinstance(self, torch.Tensor):
+            # pylint: disable=unnecessary-dunder-call
+            return torch._C.TensorBase.shape.__get__(self, type(self))
+        return torch.Size(self.size())
 
     def update_usage(
         self,
@@ -132,22 +192,170 @@ class QuantizedTensorStorage:
             f"{self.__class__.__name__} class does not implement copy_from_storage function"
         )
 
+    # ── FSDP2 buffer protocol ───────────────────────────────────────
+    #
+    # These three methods decouple FSDP2 all-gather buffer extraction from
+    # format-specific padding/layout tricks. `HybridQuantizedTensor` uses them
+    # to aggregate buffers from its two sub-storages without knowing each
+    # sub-storage's internal field layout.
+    #
+    # Contract:
+    #   * ``fsdp_buffer_fields`` returns an ordered tuple of attribute names
+    #     on *self* that hold the tensor buffers that must be all-gathered.
+    #     Scalars/metadata that only need broadcasting (e.g. per-tensor FP8
+    #     ``_scale_inv``) are NOT listed here — they travel via the hook's
+    #     metadata tuple instead.
+    #   * ``fsdp_extract_buffers`` returns ``(buffers, reassembly_meta)``.
+    #     The default implementation reads the fields as-is. Sub-storages with
+    #     gather-time padding (MXFP8 block scales) override this to strip the
+    #     padding before gather.
+    #   * ``fsdp_assign_gathered`` writes the gathered buffers back into the
+    #     storage's fields. Sub-storages with gather-time padding override
+    #     this to re-apply the padding before assignment.
+
+    def fsdp_buffer_fields(self) -> Tuple[str, ...]:
+        """Ordered attribute names holding tensor buffers gathered by FSDP2."""
+        raise NotImplementedError(
+            f"{self.__class__.__name__} class does not implement fsdp_buffer_fields"
+        )
+
+    def fsdp_extract_buffers(
+        self,
+    ) -> Tuple[Tuple[Optional[torch.Tensor], ...], Dict[str, Any]]:
+        """Return ``(buffers, reassembly_meta)`` for FSDP2 all-gather.
+
+        Default implementation reads the fields named by ``fsdp_buffer_fields``
+        verbatim. Override when the on-disk layout differs from the
+        gather-ready layout (e.g. MXFP8 block scales carry alignment padding).
+        """
+        names = self.fsdp_buffer_fields()
+        buffers = tuple(getattr(self, name) for name in names)
+        return buffers, {"field_names": names}
+
+    def fsdp_assign_gathered(
+        self,
+        gathered: Tuple[Optional[torch.Tensor], ...],
+        meta: Dict[str, Any],
+    ) -> None:
+        """Write gathered buffers into the fields named in ``meta``.
+
+        Override when the gather-ready layout needs a format-specific transform
+        (e.g. MXFP8 scales must be padded back to ``[128, 4]`` / ``[4, 128]``).
+        """
+        names = meta["field_names"]
+        if len(names) != len(gathered):
+            raise RuntimeError(
+                f"{type(self).__name__}.fsdp_assign_gathered got "
+                f"{len(gathered)} buffers for {len(names)} fields"
+            )
+        for name, buf in zip(names, gathered):
+            setattr(self, name, buf)
+
+    # ----- PyTorch subclass flatten protocol (torch.compile / TensorSpec) -----
+
+    # Collected from the subclasses' :class:`InnerTensor` field annotations; everything
+    # else returned by :meth:`get_metadata` is treated as non-tensor context.
+    _INNER_TENSORS: Tuple[Tuple[str, str], ...] = ()
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        cls._INNER_TENSORS = _collect_inner_tensor_fields(cls)
+
+    def _flatten_nontensor_kwargs(self) -> Dict[str, Any]:
+        """Non-tensor constructor kwargs (scalars, dtype, quantizer)."""
+        tensor_kwargs = {kwarg for _, kwarg in self._INNER_TENSORS}
+        return {k: v for k, v in self.get_metadata().items() if k not in tensor_kwargs}
+
+    def __tensor_flatten__(self) -> Tuple[list, Dict[str, Any]]:
+        """Return ``(inner_tensor_attr_names, context)``; see class comment."""
+        present = [attr for attr, _ in self._INNER_TENSORS if getattr(self, attr) is not None]
+        ctx = {
+            "cls": type(self),
+            "is_tensor": isinstance(self, QuantizedTensor),
+            "requires_grad": (
+                bool(self.requires_grad) if isinstance(self, QuantizedTensor) else False
+            ),
+            "nontensor_kwargs": self._flatten_nontensor_kwargs(),
+        }
+        return present, ctx
+
+    @staticmethod
+    def __tensor_unflatten__(
+        inner_tensors: Dict[str, torch.Tensor],
+        ctx: Dict[str, Any],
+        outer_size: Iterable[int],
+        outer_stride: Optional[Iterable[int]],
+    ) -> QuantizedTensorStorage:
+        """Rebuild a storage / wrapper from flat tensors + context."""
+        cls = ctx["cls"]
+        kwargs: Dict[str, Any] = dict(ctx["nontensor_kwargs"])
+        # Map each declared inner tensor back to its constructor kwarg (absent -> None).
+        for attr, kwarg in cls._INNER_TENSORS:
+            kwargs[kwarg] = inner_tensors.get(attr)
+        if not ctx["is_tensor"]:
+            return cls(**kwargs)
+        # Wrapper subclass: it also needs outer shape / dtype / device / stride.
+        fake_dtype = kwargs.get("fake_dtype")
+        device = next((t.device for t in inner_tensors.values() if t is not None), None)
+        return cls(
+            shape=tuple(outer_size),
+            dtype=fake_dtype,
+            requires_grad=ctx["requires_grad"],
+            device=device,
+            stride=tuple(outer_stride) if outer_stride is not None else None,
+            **kwargs,
+        )
+
+
+class _SavedQuantizedTensor(NamedTuple):
+    inner_names: tuple[str, ...]
+    metadata: Dict[str, Any]
+
+
+class _SavedTensorRef(NamedTuple):
+    """A DistributedWeight's original object, restored in place of its saved tensor."""
+
+    weight: torch.Tensor
+
 
 def prepare_for_saving(
     *tensors: Union[torch.Tensor, QuantizedTensorStorage],
 ) -> Tuple[
     list[Optional[Union[torch.Tensor, torch.nn.Parameter]]],
-    list[Optional[QuantizedTensorStorage]],
+    list[Optional[Union[QuantizedTensorStorage, _SavedQuantizedTensor, _SavedTensorRef]]],
 ]:
     """Prepare tensors for saving. Needed because save_for_backward accepts only
     torch.Tensor/torch.nn.Parameter types, while we want to be able to save
-    the internal TensorStorage types too."""
+    the internal TensorStorage types too.
+
+    A DistributedWeight is still saved through autograd (which keeps autograd's
+    in-place modification check), but its original object is also kept by
+    reference and restored in place of the saved tensor: saved-tensor hooks
+    (e.g. activation offloading) unpack saved tensors as plain tensors, which
+    drops the subclass and its distributed-weight hooks."""
 
     tensor_list, tensor_objects_list = [], []
     for tensor in tensors:
-        if tensor is None or isinstance(tensor, torch.Tensor):
-            tensor_list.append(tensor)
+        if tensor is None:
+            tensor_list.append(None)
             tensor_objects_list.append(None)
+        elif isinstance(tensor, torch.Tensor):
+            # Inline is_distributed_weight(): this runs for every saved tensor.
+            if getattr(tensor, "is_distributed_weight", False):
+                if torch.compiler.is_compiling():
+                    raise RuntimeError(
+                        "Saving a DistributedWeight for backward is not supported under "
+                        "torch.compile."
+                    )
+                tensor_list.append(tensor)
+                tensor_objects_list.append(_SavedTensorRef(tensor))
+            else:
+                tensor_list.append(tensor)
+                tensor_objects_list.append(None)
+        elif torch.compiler.is_compiling():
+            inner_names, metadata = tensor.__tensor_flatten__()
+            tensor_list.extend(getattr(tensor, name) for name in inner_names)
+            tensor_objects_list.append(_SavedQuantizedTensor(tuple(inner_names), metadata))
         else:
             t, t_obj = tensor.prepare_for_saving()
             tensor_list.extend(t)
@@ -157,7 +365,11 @@ def prepare_for_saving(
 
 
 def restore_from_saved(
-    tensors: list[Optional[Union[torch.Tensor, QuantizedTensorStorage]]],
+    tensors: list[
+        Optional[
+            Union[torch.Tensor, QuantizedTensorStorage, _SavedQuantizedTensor, _SavedTensorRef]
+        ]
+    ],
     saved_tensors: list[Optional[Union[torch.Tensor, torch.nn.Parameter]]],
     return_saved_tensors: bool = False,
 ) -> (
@@ -171,16 +383,34 @@ def restore_from_saved(
     Note: please use `restore_from_func_ctx` instead if you are restoring tensors from a function context to make sure tensor_objects is detached and its memory can be freed
     """
     tensor_objects = []
+    offset = 0
     for tensor in tensors:
         if tensor is None or isinstance(tensor, torch.Tensor):
-            tensor_objects.append(saved_tensors[0])
-            saved_tensors = saved_tensors[1:]
+            tensor_objects.append(saved_tensors[offset])
+            offset += 1
+        elif isinstance(tensor, _SavedTensorRef):
+            # The saved tensor was unpacked (running autograd's version check), but
+            # may have lost its subclass under hooks; use the original object.
+            tensor_objects.append(tensor.weight)
+            offset += 1
+        elif isinstance(tensor, _SavedQuantizedTensor):
+            count = len(tensor.inner_names)
+            inner = dict(zip(tensor.inner_names, saved_tensors[offset : offset + count]))
+            tensor_objects.append(
+                QuantizedTensorStorage.__tensor_unflatten__(inner, tensor.metadata, None, None)
+            )
+            offset += count
         else:
+            # Storage restorers receive the full remaining list/tuple and own the
+            # returned remainder. Preserve that protocol for custom implementations.
+            if offset:
+                saved_tensors = saved_tensors[offset:]
             saved_tensors = tensor.restore_from_saved(saved_tensors)
+            offset = 0
             tensor_objects.append(tensor)
 
     if return_saved_tensors:
-        return tensor_objects, saved_tensors
+        return tensor_objects, saved_tensors[offset:] if offset else saved_tensors
     return tensor_objects
 
 
@@ -335,7 +565,7 @@ class Quantizer(abc.ABC):
             )
 
         if device is None:
-            device = torch.device("cuda")
+            device = torch.device(te_device_type())
         # Handle the device passed as string
         device = torch.device(device)
         result = tex.create_empty_quantized_tensor(
@@ -348,6 +578,72 @@ class Quantizer(abc.ABC):
         if requires_grad:
             result.requires_grad_(True)
         return result
+
+    # ----- Data-free inner-tensor/metadata primitives backing TensorSpec -----
+
+    def inner_tensor_specs(
+        self, shape: Tuple[int, ...]
+    ) -> Dict[str, Tuple[Tuple[int, ...], torch.dtype]]:
+        """Return ``{attr_name: (shape, dtype)}`` for the inner tensors
+        this quantizer would allocate for a logical tensor of ``shape``.
+
+        Keys must match the inner-tensor attribute names declared in the storage's
+        ``_INNER_TENSORS``, be emitted in that same order, and respect the
+        quantizer's usage flags.
+        """
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not implement inner_tensor_specs; "
+            "it cannot be used with TensorSpec / pure-Python allocation"
+        )
+
+    def storage_metadata(self, fake_dtype: torch.dtype) -> Dict[str, Any]:
+        """Non-tensor context for the produced storage.
+
+        Returns ``{"cls": <type>, "nontensor_kwargs": {...}}`` where ``cls`` is
+        the concrete class to instantiate (wrapper subclass for user-visible
+        tensors, bare storage class for ``internal`` quantizers) and
+        ``nontensor_kwargs`` are its non-tensor constructor kwargs (e.g.
+        ``fp8_dtype``, ``quantizer``, ``fake_dtype``).
+        """
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not implement storage_metadata; "
+            "it cannot be used with TensorSpec / pure-Python allocation"
+        )
+
+    def alloc_tensors(
+        self,
+        shape: Iterable[int],
+        *,
+        device: Optional[Union[torch.device, str]] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Allocate (uninitialized) the flat inner tensors for ``shape``.
+
+        Returns ``{attr_name: torch.Tensor}`` suitable as the ``inner_tensors``
+        argument of the storage's ``__tensor_unflatten__``.
+        """
+        device = torch.device(device if device is not None else te_device_type())
+        return {
+            attr: torch.empty(buf_shape, dtype=buf_dtype, device=device)
+            for attr, (buf_shape, buf_dtype) in self.inner_tensor_specs(tuple(shape)).items()
+        }
+
+    def create_metadata(
+        self,
+        _shape: Iterable[int],
+        *,
+        dtype: torch.dtype,
+        requires_grad: bool = False,
+    ) -> Dict[str, Any]:
+        """Build the data-free ``__tensor_unflatten__`` context describing the
+        quantized tensor this quantizer would produce for ``shape`` / ``dtype``.
+        """
+        meta = self.storage_metadata(dtype)
+        return {
+            "cls": meta["cls"],
+            "is_tensor": not self.internal,
+            "requires_grad": requires_grad,
+            "nontensor_kwargs": meta["nontensor_kwargs"],
+        }
 
     def calibrate(self, tensor: torch.Tensor) -> None:
         """Calibrate quantizer state
@@ -393,13 +689,23 @@ class Quantizer(abc.ABC):
         """Returns True if the quantizer supports only rowwise all-gather"""
         return False
 
-    def is_quantizable(self, inp: torch.Tensor) -> bool:  # pylint: disable=unused-argument
-        """Whether tensor supports quantized all-gather
+    def is_requantization_safe(self) -> bool:
+        """Whether repeated quantization of the same input reproduces the same value.
 
-        Consider a less misleading function name.
-
+        Stateful or stochastic quantizers should return ``False``. This lets callers
+        decide whether a quantized value may be discarded and reconstructed later.
         """
-        return True
+        return False
+
+    # pylint: disable-next=unused-argument
+    def supports_quantized_allgather(self, inp: torch.Tensor) -> bool:
+        """Whether tensor shape supports quantized all-gather.
+
+        When False, the distributed all-gather falls back to gathering
+        in high precision and quantizing afterward. This is needed when
+        the quantizer does not support gathering its packed data directly.
+        """
+        return False
 
     def get_usages(self) -> Dict[str, bool]:
         """Get the usage of the quantizer"""
@@ -407,6 +713,78 @@ class Quantizer(abc.ABC):
             "rowwise": self.rowwise_usage,
             "columnwise": self.columnwise_usage,
         }
+
+    @classmethod
+    def _annotated_fields(cls) -> Dict[str, Any]:
+        """Annotated fields (name -> annotation) across the ``Quantizer`` MRO,
+        base first. The class annotations are the single source of truth for
+        what defines a quantizer's value."""
+        fields: Dict[str, Any] = {}
+        for klass in reversed(cls.__mro__):
+            if issubclass(klass, Quantizer):
+                fields.update(klass.__dict__.get("__annotations__", {}))
+        return fields
+
+    def _value_fields(self) -> Optional[Tuple[str, ...]]:
+        """Value-defining attribute names, or ``None``.
+
+        Computed from the class annotations and stored on the class by
+        ``register_value_opaque_quantizer``, which also checks that no
+        annotated field is a derived tensor or a process group. Looked up in
+        the class's own ``__dict__`` so a subclass of a registered quantizer
+        does not silently inherit value semantics without registering itself.
+        ``None`` (any class not registered) keeps identity-based
+        equality/hashing and graph-breaks under torch.compile when passed to a
+        custom op, since such a quantizer cannot be baked into the FX graph as
+        a constant.
+        """
+        return type(self).__dict__.get("_value_field_names")
+
+    def _check_value_has_no_process_group(self) -> None:
+        # A value quantizer cannot carry live distributed state into the FX
+        # graph; reject a stored ``amax_reduction_group`` and pass it per
+        # quantize call instead.
+        if isinstance(getattr(self, "amax_reduction_group", None), dist_group_type):
+            raise TypeError(
+                f"{type(self).__name__} cannot be used as a torch.compile value "
+                "object: 'amax_reduction_group' holds a torch.distributed.ProcessGroup, "
+                "which is live distributed state and must not be baked into an FX "
+                "graph. Pass the amax reduction group per quantize call instead of "
+                "storing it on the quantizer."
+            )
+
+    def _value_key(self) -> Tuple[Any, ...]:
+        """Hashable, reproducible key identifying this quantizer's value.
+
+        Only valid for value quantizers (``_value_fields()`` is not ``None``).
+        """
+        fields = self._value_fields()  # pylint: disable=assignment-from-none
+        assert fields is not None, f"{type(self).__name__} is not a value quantizer"
+        self._check_value_has_no_process_group()
+        items = []
+        for name in fields:
+            value = getattr(self, name)
+            if isinstance(value, enum.IntEnum):
+                # Store IntEnum values (like DType) as int so that the key stays
+                # plain: hashable and ``repr``-reproducible for FX codegen.
+                value = int(value)
+            items.append((name, value))
+        return (type(self).__qualname__, tuple(items))
+
+    def __eq__(self, other: object) -> Any:
+        # Value quantizers compare by configuration; everything else keeps the
+        # default identity semantics (returning ``NotImplemented`` makes Python
+        # fall back to identity). ``_value_key`` rejects a stored ProcessGroup.
+        if self is other:
+            return True
+        if type(self) is not type(other) or self._value_fields() is None:
+            return NotImplemented
+        return self._value_key() == other._value_key()
+
+    def __hash__(self) -> int:
+        if self._value_fields() is None:
+            return object.__hash__(self)
+        return hash(self._value_key())
 
 
 class QuantizedTensor(torch.Tensor):
@@ -428,6 +806,7 @@ class QuantizedTensor(torch.Tensor):
         requires_grad: bool = False,
         device: Optional[torch.device] = None,
         stride: Optional[Iterable[int]] = None,
+        storage_offset: int = 0,
     ):
         if fake_dtype is not None and fake_dtype != dtype:
             raise ValueError(f"fake_dtype ({fake_dtype}) does not match dtype ({dtype})")
@@ -440,7 +819,7 @@ class QuantizedTensor(torch.Tensor):
             cls,
             shape,
             strides=stride,
-            storage_offset=0,
+            storage_offset=storage_offset,
             dtype=dtype,
             layout=torch.strided,
             requires_grad=requires_grad,
@@ -468,35 +847,6 @@ class QuantizedTensor(torch.Tensor):
     def dtype(self, value: torch.dtype) -> None:
         """Set dtype property"""
         self._dtype = value
-
-    @property
-    def requires_grad(self) -> bool:
-        """
-        Return whether or not the tensor requires gradient.
-        Attribute access of custom tensors goes through an
-        expensive Pyobject lookup. Since requires_grad is set during
-        initialization and may be updated, we cache it in a member variable.
-        """
-        # Fallback to parent if not cached yet
-        if not hasattr(self, "_requires_grad"):
-            # pylint: disable=unnecessary-dunder-call
-            self._requires_grad = torch._C.TensorBase.requires_grad.__get__(self, type(self))
-        return self._requires_grad
-
-    @requires_grad.setter
-    def requires_grad(self, value: bool) -> None:
-        """Set requires_grad property so that autograd engine is aware of the change"""
-        # Update the cached value and call parent class method to ensure autograd engine is aware
-        self.requires_grad_(value)
-
-    def requires_grad_(self, requires_grad: bool = True) -> QuantizedTensor:
-        """Cache requires_grad property and call parent class method"""
-        # pylint: disable=missing-function-docstring
-        # Update the cached value
-        self._requires_grad = requires_grad
-        # Call parent class method to ensure autograd engine is aware
-        super().requires_grad_(requires_grad)
-        return self
 
     def _get_data(self) -> torch.Tensor:
         """Get tensor data property"""
@@ -530,13 +880,26 @@ class QuantizedTensor(torch.Tensor):
     def detach(self) -> QuantizedTensor:
         """Create new quantized tensor with same data
 
-        Output tensor must be detached from the current autograd
-        graph.
+        Output tensor must be detached from the current autograd graph.
 
         """
-        raise NotImplementedError(
-            f"{self.__class__.__name__} class does not implement detach function"
-        )
+        return type(self).make_like(self)
+
+    def clone(self) -> QuantizedTensor:
+        # pylint: disable=missing-function-docstring
+        def _clone_value(value: Any) -> Any:
+            if isinstance(value, torch.Tensor):
+                return value.detach().clone()
+            if isinstance(value, QuantizedTensorStorage):
+                return type(value)(**{k: _clone_value(v) for k, v in value.get_metadata().items()})
+            return value
+
+        init_kwargs = {
+            name: _clone_value(value)
+            for name, value in self.get_metadata().items()
+            if isinstance(value, (torch.Tensor, QuantizedTensorStorage))
+        }
+        return _IdentityFunc.apply(self, init_kwargs)
 
     def clear(self):
         """Deallocate this tensor's memory. Typically not needed and must be used carefully"""
@@ -597,6 +960,10 @@ class QuantizedTensor(torch.Tensor):
         if func == torch.ops.aten.detach.default:
             return args[0].detach()
 
+        # Clone op
+        if func == torch.ops.aten.clone.default:
+            return args[0].clone()
+
         # In-place copy op
         if func == torch.ops.aten.copy_.default:
             dst = args[0]
@@ -605,11 +972,9 @@ class QuantizedTensor(torch.Tensor):
                 isinstance(dst, QuantizedTensor)
                 and isinstance(src, QuantizedTensor)
                 and type(dst._quantizer) is type(src._quantizer)
-                and set(src.get_usages().keys()) == set(dst.get_usages().keys())
-                and all(
-                    src.get_usages()[usage] == dst.get_usages()[usage]
-                    for usage in src.get_usages().keys()
-                )
+                and getattr(dst, "_with_gemm_swizzled_scales", False)
+                == getattr(src, "_with_gemm_swizzled_scales", False)
+                and src.get_usages() == dst.get_usages()
             ):
 
                 dst_tensors, dst_tensor_obj = dst.prepare_for_saving()
@@ -632,18 +997,20 @@ class QuantizedTensor(torch.Tensor):
                 dst.copy_(src)
             return None
 
-        # _to_copy op (used by .to(device=...), .cpu(), DCP staging).
+        # Device conversion ops (used by .to(device=...), .cpu(), DCP staging).
         # Preserve the QuantizedTensor subclass and move all internal
         # buffers (data, scales, etc.) to the requested device.
-        if func == torch.ops.aten._to_copy.default:
+        if func in _device_conversion_ops and isinstance(args[0], QuantizedTensor):
             tensor = args[0]
-            kw = dict(kwargs) if kwargs else {}
-            dtype = kw.get("dtype", None)
+            bound_args = _bind_op_args(func, args, kwargs)
+            # ``aten.to.other`` takes the target dtype and device from a tensor
+            other = bound_args.get("other", None)
+            dtype = other.dtype if other is not None else bound_args.get("dtype", None)
+            device = other.device if other is not None else bound_args.get("device", None)
             if dtype is None or dtype == tensor.dtype:
-                target_device = kw.get("device", tensor.device) or tensor.device
-                target_device = torch.device(target_device)
-                pin_memory = bool(kw.get("pin_memory", False))
-                non_blocking = bool(kw.get("non_blocking", False))
+                target_device = torch.device(device) if device is not None else tensor.device
+                pin_memory = bool(bound_args.get("pin_memory", False))
+                non_blocking = bool(bound_args.get("non_blocking", False))
                 new_metadata = {"device": target_device}
                 # Update tensor storage metadata
                 for key, value in tensor.get_metadata().items():
@@ -664,7 +1031,7 @@ class QuantizedTensor(torch.Tensor):
 
         # View op
         if func == torch.ops.aten.view.default:
-            raise NotImplementedError("{cls.__name__} class does not support tensor views")
+            raise NotImplementedError(f"{cls.__name__} class does not support tensor views")
 
         # New empty op (used by DCP async staging to create CPU copies)
         if func == torch.ops.aten.new_empty.default:
@@ -763,13 +1130,7 @@ class QuantizedTensor(torch.Tensor):
         out = super().__torch_dispatch__(func, types, args, kwargs)
         return out
 
-    @classmethod
-    def __torch_function__(cls, func, types, args=(), kwargs=None):
-        if kwargs is None:
-            kwargs = {}
-
-        # Do not force the QuantizedTensor type on the returned tensor
-        return torch._C._disabled_torch_function_impl(func, types, args, kwargs)
+    __torch_function__ = torch._C._disabled_torch_function_impl
 
     def contiguous(
         self, memory_format: torch.memory_format = torch.contiguous_format

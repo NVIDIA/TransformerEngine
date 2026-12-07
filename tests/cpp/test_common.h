@@ -7,6 +7,7 @@
 #pragma once
 
 #include <array>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <random>
@@ -67,6 +68,9 @@ using bf16 = nv_bfloat16;
 using fp8e4m3 = __nv_fp8_e4m3;
 using fp8e5m2 = __nv_fp8_e5m2;
 using fp8e8m0 = uint8_t;
+#if CUDA_VERSION >= 13040
+using fp8ue5m3 = __nv_fp8_ue5m3;
+#endif
 #if FP4_TYPE_SUPPORTED
 using fp4e2m1 = __nv_fp4_e2m1;
 using fp4e2m1x2 = __nv_fp4x2_e2m1;
@@ -91,7 +95,12 @@ struct BitsNumber {
 template <typename T>
 struct TypeInfo {
 #if FP4_TYPE_SUPPORTED
-    using types = std::tuple<byte, int16, int32, int64, fp32, fp16, bf16, fp8e4m3, fp8e5m2, fp8e8m0, fp4e2m1>;
+    using types = std::tuple<byte, int16, int32, int64, fp32, fp16, bf16, fp8e4m3,
+                             fp8e5m2, fp8e8m0, fp4e2m1
+#if CUDA_VERSION >= 13040
+                             , fp8ue5m3
+#endif
+                             >;
 #else
     using types = std::tuple<byte, int16, int32, int64, fp32, fp16, bf16, fp8e4m3, fp8e5m2, fp8e8m0>;
 #endif
@@ -100,11 +109,12 @@ struct TypeInfo {
     struct Helper {
         constexpr static DType getType() {
             constexpr int i = static_cast<int>(current);
-            if (std::is_same<U, typename std::tuple_element<i, types>::type>::value) {
-                return current;
-            } else {
-                return Helper<U, static_cast<DType>(i + 1)>::getType();
+            if constexpr (i < static_cast<int>(std::tuple_size<types>::value)) {
+                if (std::is_same<U, typename std::tuple_element<i, types>::type>::value) {
+                    return current;
+                }
             }
+            return Helper<U, static_cast<DType>(i + 1)>::getType();
         }
     };
 
@@ -117,6 +127,8 @@ struct TypeInfo {
 
     template <typename U>
     constexpr static DType getType() {
+        static_assert(Helper<U, DType::kByte>::getType() != DType::kNumTypes,
+                      "Type is not registered");
         return Helper<U, DType::kByte>::getType();
     }
 
@@ -151,15 +163,18 @@ class Tensor {
          const NVTEShape &shape, const DType type,
          const bool rowwise = true,
          const bool columnwise = false,
-         const NVTEScalingMode &mode = NVTE_DELAYED_TENSOR_SCALING);
+         const NVTEScalingMode &mode = NVTE_DELAYED_TENSOR_SCALING,
+         const std::optional<DType> scale_dtype = std::nullopt);
 
   Tensor(const std::string& name,
          const std::vector<size_t> &shape,
          const DType type,
          const bool rowwise = true,
          const bool columnwise = false,
-         const NVTEScalingMode &mode = NVTE_DELAYED_TENSOR_SCALING) :
-    Tensor(name, nvte_make_shape(shape.data(), shape.size()), type, rowwise, columnwise, mode) {}
+         const NVTEScalingMode &mode = NVTE_DELAYED_TENSOR_SCALING,
+         const std::optional<DType> scale_type = std::nullopt) :
+    Tensor(name, nvte_make_shape(shape.data(), shape.size()), type, rowwise, columnwise, mode,
+           scale_type) {}
 
   Tensor() = default;
 
@@ -439,6 +454,30 @@ struct Numeric_Traits<fp8e5m2> {
 };
 
 template <>
+struct Numeric_Traits<fp16> {
+    static constexpr double minSubnorm = 0x1p-24;
+    static constexpr double maxSubnorm = 0x1p-14 - minSubnorm;
+    static constexpr double minNorm    = 0x1p-14;
+    static constexpr double maxNorm    = 0x1.ffcp15;
+    static constexpr double artifInf   = std::numeric_limits<fp32>::infinity();
+    static constexpr int maxBiasedExponentAsFP32 = 15 + FP32_EXPONENT_BIAS;
+    static constexpr int maxUnbiasedExponentAsFP32 = 15;
+    static constexpr int maxExpNorm = 1 << maxUnbiasedExponentAsFP32;
+};
+
+template <>
+struct Numeric_Traits<bf16> {
+    static constexpr double minSubnorm = 0x1p-133;
+    static constexpr double maxSubnorm = 0x1p-126 - minSubnorm;
+    static constexpr double minNorm    = 0x1p-126;
+    static constexpr double maxNorm    = 0x1.fep127;
+    static constexpr double artifInf   = std::numeric_limits<fp32>::infinity();
+    static constexpr int maxBiasedExponentAsFP32 = 127 + FP32_EXPONENT_BIAS;
+    static constexpr int maxUnbiasedExponentAsFP32 = 127;
+    static constexpr double maxExpNorm = 0x1p127;
+};
+
+template <>
 struct Numeric_Traits<fp32> {
     static constexpr double minSubnorm = std::numeric_limits<fp32>::denorm_min();   // std::pow(2.0, -149.0);
     static constexpr double maxSubnorm = std::numeric_limits<fp32>::min()
@@ -635,6 +674,16 @@ GroupedBuffers build_grouped_tensor(const std::vector<Tensor*>& tensors,
 #define SWITCH_FP4_TYPE_HANDLE(type, ...) // do nothing
 #endif
 
+#if CUDA_VERSION >= 13040
+#define SWITCH_UE5M3_TYPE_HANDLE(type, ...)     \
+  case DType::kFloat8UE5M3: {                   \
+    using type = fp8ue5m3;                      \
+    { __VA_ARGS__ }                             \
+  } break;
+#else
+#define SWITCH_UE5M3_TYPE_HANDLE(type, ...) // do nothing
+#endif
+
 #define TRANSFORMER_ENGINE_TYPE_SWITCH_ALL(dtype, type, ...) \
     switch (dtype) { \
         using namespace transformer_engine; \
@@ -693,7 +742,8 @@ GroupedBuffers build_grouped_tensor(const std::vector<Tensor*>& tensors,
             } \
         break; \
         SWITCH_FP4_TYPE_HANDLE(type, __VA_ARGS__) \
-        default: \
+        SWITCH_UE5M3_TYPE_HANDLE(type, __VA_ARGS__) \
+        default:                                            \
             printf("dtype: %d\n", static_cast<int>(dtype)); \
             NVTE_ERROR("Invalid type."); \
     }

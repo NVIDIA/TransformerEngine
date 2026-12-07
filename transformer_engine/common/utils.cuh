@@ -24,11 +24,48 @@ using uint8_t = unsigned char;
 using uint16_t = unsigned short int;  // NOLINT(*)
 using uint32_t = unsigned int;
 using uint64_t = unsigned long long int;  // NOLINT(*)
+using int16_t = short int;                // NOLINT(*)
+using int32_t = int;
+using int64_t = long long int;  // NOLINT(*)
 static_assert(sizeof(uint8_t) == 1);
 static_assert(sizeof(uint16_t) == 2);
 static_assert(sizeof(uint32_t) == 4);
 static_assert(sizeof(uint64_t) == 8);
+static_assert(sizeof(int16_t) == 2);
+static_assert(sizeof(int32_t) == 4);
+static_assert(sizeof(int64_t) == 8);
 #endif
+
+// Minimal subset of <type_traits> used by RTC kernel headers. Keep these in a
+// project-owned namespace because adding primary templates to std is undefined.
+namespace transformer_engine {
+namespace detail {
+
+template <class T, class U>
+struct is_same {
+  static constexpr bool value = false;
+};
+template <class T>
+struct is_same<T, T> {
+  static constexpr bool value = true;
+};
+
+template <class T, class U>
+inline constexpr bool is_same_v = is_same<T, U>::value;
+
+template <bool B, class T, class F>
+struct conditional {
+  using type = T;
+};
+template <class T, class F>
+struct conditional<false, T, F> {
+  using type = F;
+};
+template <bool B, class T, class F>
+using conditional_t = typename conditional<B, T, F>::type;
+
+}  // namespace detail
+}  // namespace transformer_engine
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -849,8 +886,9 @@ __forceinline__ __device__ float warp_reduce_max_broadcast(const float val) {
 #pragma unroll
   for (int offset = THREADS_PER_WARP / 2; offset > 0; offset /= 2) {
     const float val_other = __shfl_down_sync(0xFFFFFFFF, val_tmp, offset);
-    __builtin_assume(val_tmp >= 0);
-    __builtin_assume(val_other >= 0);
+    // val_tmp and val_other could be NaN, which loses all comparison with non-NaN values and returns false
+    __builtin_assume(!(val_tmp < 0));
+    __builtin_assume(!(val_other < 0));
     val_tmp = fmaxf(val_tmp, val_other);
   }
   // Broadcast the amax to other threads of the subwarp from the zero subwarp lane_id
@@ -940,13 +978,13 @@ __device__ __forceinline__ float ordered_uint_to_float(unsigned int u) {
 
 template <typename T>
 __device__ __forceinline__ T abs_val(T val) {
-  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+  if constexpr (detail::is_same_v<T, __nv_bfloat16>) {
 #if __CUDA_ARCH__ >= 800
     return __habs(val);
 #else
     return static_cast<__nv_bfloat16>(fabsf(static_cast<float>(val)));
 #endif
-  } else if constexpr (std::is_same_v<T, __half>) {
+  } else if constexpr (detail::is_same_v<T, __half>) {
     return __habs(val);
   } else {
     return fabsf(val);
@@ -955,13 +993,13 @@ __device__ __forceinline__ T abs_val(T val) {
 
 template <typename T>
 __device__ __forceinline__ T max_val(T a, T b) {
-  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+  if constexpr (detail::is_same_v<T, __nv_bfloat16>) {
 #if __CUDA_ARCH__ >= 800
     return __hmax(a, b);
 #else
     return static_cast<__nv_bfloat16>(fmaxf(static_cast<float>(a), static_cast<float>(b)));
 #endif
-  } else if constexpr (std::is_same_v<T, __half>) {
+  } else if constexpr (detail::is_same_v<T, __half>) {
     return __hmax(a, b);
   } else {
     return fmaxf(a, b);
@@ -981,6 +1019,9 @@ __device__ __forceinline__ T warp_allreduce_sum(T x) {
 using fp8e4m3 = __nv_fp8_e4m3;
 using fp8e5m2 = __nv_fp8_e5m2;
 using e8m0_t = uint8_t;
+#if CUDA_VERSION >= 13040
+using fp8ue5m3 = __nv_fp8_ue5m3;
+#endif
 
 enum ScalingType { ROWWISE = 0, COLWISE = 1, BIDIMENSIONAL = 2 };
 
@@ -988,7 +1029,8 @@ enum ShapeRepresentation {
   SAME_BOTH_DIMS = 0,
   VARYING_FIRST_DIM = 1,
   VARYING_LAST_DIM = 2,
-  VARYING_BOTH_DIMS = 3
+  VARYING_BOTH_DIMS = 3,
+  kNumShapeRepresentations
 };
 
 template <typename T>

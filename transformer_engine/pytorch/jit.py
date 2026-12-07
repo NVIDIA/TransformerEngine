@@ -2,13 +2,16 @@
 #
 # See LICENSE for license information.
 
-"""NVFuser functions and JIT utilities"""
+"""Fused functions and JIT utilities"""
+import inspect
 import os
+import warnings
 from functools import wraps
 from typing import Callable, Optional, Tuple
 import torch
+import torch._dynamo
 
-from .torch_version import torch_version
+from .device import te_device_type
 from .export import is_in_onnx_export_mode
 from .utils import gpu_autocast_ctx
 
@@ -26,6 +29,8 @@ def lazy_compile(func):
     @wraps(func)
     def wrapper(*args, **kwargs):
         nonlocal compiled_func
+        if torch.compiler.is_compiling():
+            return func(*args, **kwargs)
         if compiled_func is None:
             compiled_func = torch.compile(func)
         return compiled_func(*args, **kwargs)
@@ -34,31 +39,26 @@ def lazy_compile(func):
 
 
 jit_fuser = lambda func: func
-if torch_version() >= (2, 0, 0) and bool(int(os.getenv("NVTE_TORCH_COMPILE", "1"))):
+if bool(int(os.getenv("NVTE_TORCH_COMPILE", "1"))):
     jit_fuser = lazy_compile
-
-
-# See: https://github.com/NVIDIA/TransformerEngine/issues/597
-dropout_fuser = torch.jit.script
-if torch_version() >= (2, 2, 0) and bool(int(os.getenv("NVTE_TORCH_COMPILE", "1"))):
-    dropout_fuser = lazy_compile
 
 
 # Decorator to disable Torch Dynamo
 # See: https://github.com/NVIDIA/TransformerEngine/issues/308
-if torch.__version__ >= "2":
-    import torch._dynamo
+def no_torch_dynamo(recursive=True, when=None):
+    """Decorator to disable Torch Dynamo, except during ONNX export.
 
-    def no_torch_dynamo(recursive=True):
-        """Decorator to disable Torch Dynamo, except during ONNX export."""
+    `when` makes it conditional: it is called with the arguments of the call
+    keyed by parameter name -- an argument the call left out is absent, so
+    reading it with .get() yields its default as long as that default is
+    None -- and returns the reason this particular call cannot be traced, or
+    None to have it traced as usual. The reason is reported once per
+    distinct message.
+    """
 
-        def decorator(f):
-            # no "recursive" option in pyTorch 2.0 - it acts as if recursive was True
-            disabled_f = (
-                torch._dynamo.disable(f, recursive=recursive)
-                if torch.__version__ >= "2.1"
-                else torch._dynamo.disable(f)
-            )
+    def decorator(f):
+        disabled_f = torch._dynamo.disable(f, recursive=recursive)
+        if when is None:
 
             @wraps(f)
             def wrapper(*args, **kwargs):
@@ -66,37 +66,41 @@ if torch.__version__ >= "2":
                     return f(*args, **kwargs)
                 return disabled_f(*args, **kwargs)
 
-            return wrapper
+        else:
+            parameters = inspect.signature(f).parameters
+            # Arguments are matched to names by position, which only holds
+            # without a *args in between.
+            assert not any(
+                p.kind is inspect.Parameter.VAR_POSITIONAL for p in parameters.values()
+            ), f"no_torch_dynamo(when=...) does not support *args, which {f.__name__} takes"
+            parameter_names = list(parameters)
 
-        return decorator
+            # The warning belongs inside the disabled function: warnings.warn
+            # graph-breaks on its own, which would mask the break that matters.
+            def report_and_run(reason, *args, **kwargs):
+                warnings.warn(
+                    f"Falling back to eager execution under torch.compile: {reason} is"
+                    " unsupported on the compiled path (graph-breaks under fullgraph=True).",
+                    stacklevel=3,
+                )
+                return f(*args, **kwargs)
 
-else:
-    # Fallback for PyTorch < 2.0: no-op decorator
-    def no_torch_dynamo(recursive=True):  # pylint: disable=unused-argument
-        """No-op decorator for PyTorch < 2.0."""
-        return lambda func: func
+            disabled_report_and_run = torch._dynamo.disable(report_and_run, recursive=recursive)
 
+            @wraps(f)
+            def wrapper(*args, **kwargs):  # pylint: disable=function-redefined
+                if is_in_onnx_export_mode() or not torch.compiler.is_compiling():
+                    return f(*args, **kwargs)
+                call = dict(zip(parameter_names, args))
+                call.update(kwargs)
+                reason = when(call)
+                if reason is None:
+                    return f(*args, **kwargs)
+                return disabled_report_and_run(reason, *args, **kwargs)
 
-def set_jit_fusion_options() -> None:
-    """Set PyTorch JIT layer fusion options."""
-    # flags required to enable jit fusion kernels
-    if torch_version() >= (2, 2, 0):
-        pass
-    elif torch_version() >= (1, 10, 0):
-        # nvfuser
-        torch._C._jit_set_profiling_executor(True)
-        torch._C._jit_set_profiling_mode(True)
-        torch._C._jit_override_can_fuse_on_cpu(False)
-        torch._C._jit_override_can_fuse_on_gpu(False)
-        torch._C._jit_set_texpr_fuser_enabled(False)
-        torch._C._jit_set_nvfuser_enabled(True)
-        torch._C._debug_set_autodiff_subgraph_inlining(False)
-    else:
-        # legacy pytorch fuser
-        torch._C._jit_set_profiling_mode(False)
-        torch._C._jit_set_profiling_executor(False)
-        torch._C._jit_override_can_fuse_on_cpu(True)
-        torch._C._jit_override_can_fuse_on_gpu(True)
+        return wrapper
+
+    return decorator
 
 
 @jit_fuser
@@ -130,7 +134,7 @@ def bgrad_dgelu_fused_(
         1 + tanh_out
     )
     dgelu = ff * grad_output
-    bgrad = dgelu.sum(dim=0)
+    bgrad = dgelu.clone() if dgelu.dim() == 1 else dgelu.sum(dim=list(range(dgelu.dim() - 1)))
     return bgrad, dgelu
 
 
@@ -254,7 +258,7 @@ def get_bias_dropout_add(training: bool) -> Callable:
     return _bias_dropout_add
 
 
-@dropout_fuser
+@jit_fuser
 def bias_dropout_add_fused_train_(
     x: torch.Tensor, bias: torch.Tensor, residual: torch.Tensor, prob: float
 ) -> torch.Tensor:
@@ -271,7 +275,7 @@ def bias_dropout_add_fused_train(
             return bias_dropout_add_fused_train_(x, bias, residual, prob)
 
 
-@dropout_fuser
+@jit_fuser
 def bias_dropout_add_fused_inference_(
     x: torch.Tensor, bias: torch.Tensor, residual: torch.Tensor, prob: float
 ) -> torch.Tensor:
@@ -295,9 +299,17 @@ def warmup_jit_bias_dropout_add(
     # Save cuda RNG state to ensure warmup does not affect reproducibility.
     rng_state = torch.cuda.get_rng_state()
 
-    inp = torch.rand((seq_length, micro_batch_size, hidden_size), dtype=dtype, device="cuda")
-    residual = torch.rand((seq_length, micro_batch_size, hidden_size), dtype=dtype, device="cuda")
-    bias = torch.rand((hidden_size), dtype=dtype, device="cuda")
+    inp = torch.rand(
+        (seq_length, micro_batch_size, hidden_size),
+        dtype=dtype,
+        device=te_device_type(),
+    )
+    residual = torch.rand(
+        (seq_length, micro_batch_size, hidden_size),
+        dtype=dtype,
+        device=te_device_type(),
+    )
+    bias = torch.rand((hidden_size), dtype=dtype, device=te_device_type())
     dropout_rate = 0.1
     # Warmup JIT fusions with the input grad_enable state of both forward
     # prop and recomputation
@@ -332,11 +344,11 @@ def warmup_jit_bias_gelu(
     # Save cuda RNG state to ensure warmup does not affect reproducibility.
     rng_state = torch.cuda.get_rng_state()
 
-    bias = torch.rand(ffn_hidden_size_per_partition, dtype=dtype, device="cuda")
+    bias = torch.rand(ffn_hidden_size_per_partition, dtype=dtype, device=te_device_type())
     inp = torch.rand(
         (seq_length * micro_batch_size, ffn_hidden_size_per_partition),
         dtype=dtype,
-        device="cuda",
+        device=te_device_type(),
     )
     # Warmup JIT fusions with the input grad_enable state of both forward
     # prop and recomputation
@@ -370,7 +382,7 @@ def warmup_jit_l2normalization(
     inp = torch.rand(
         (seq_length * micro_batch_size, hidden_size),
         dtype=dtype,
-        device="cuda",
+        device=te_device_type(),
     )
     eps = 1e-6
     # Warmup JIT fusions with the input grad_enable state of both forward

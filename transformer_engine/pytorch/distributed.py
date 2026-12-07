@@ -3,10 +3,11 @@
 # See LICENSE for license information.
 
 """Methods needed for distributed training (DP/TP)."""
+
 from __future__ import annotations
 
 from collections.abc import Iterable
-from contextlib import contextmanager, AbstractContextManager, ContextDecorator
+from contextlib import contextmanager, AbstractContextManager, ContextDecorator, nullcontext
 from functools import lru_cache
 from dataclasses import dataclass
 import math
@@ -30,7 +31,7 @@ except ImportError:
 import transformer_engine_torch as tex
 
 from transformer_engine.pytorch.triton.pad import pad_columnwise_scale_inv
-from .torch_version import torch_version
+from transformer_engine.pytorch.device import te_device_type
 from .utils import (
     is_non_tn_fp8_gemm_supported,
     safely_set_viewless_tensor_data,
@@ -50,7 +51,6 @@ from .tensor.storage.nvfp4_tensor_storage import NVFP4TensorStorage
 from .tensor.storage.float8_blockwise_tensor_storage import Float8BlockwiseQTensorStorage
 from ..debug.pytorch.debug_quantization import DebugQuantizedTensor
 
-
 __all__ = ["checkpoint", "CudaRNGStatesTracker"]
 
 
@@ -62,8 +62,8 @@ _MODEL_PARALLEL_ATTRIBUTE_DEFAULTS = {
 
 _USE_REENTRANT_ACTIVATION_RECOMPUTE = True
 
-_FP8_ACTIVATION_RECOMPUTE_ENABLED = False
-_FP8_ACTIVATION_RECOMPUTE_PHASE = False
+_IN_ACTIVATION_RECOMPUTE_REGION = False
+_ACTIVATION_RECOMPUTE_PHASE = False
 
 
 _ALL_ACTIVE_RNG_STATES = {}
@@ -81,22 +81,25 @@ def set_all_rng_states(states: List) -> None:
 
 
 def graph_safe_rng_available() -> bool:
-    """Returns whether cuda graph safe RNG state manipulation is supported."""
-    return (
-        hasattr(torch.cuda.CUDAGraph, "register_generator_state")
-        and hasattr(torch.Generator, "graphsafe_set_state")
-        and hasattr(torch.Generator, "graphsafe_get_state")
-        and hasattr(torch.Generator, "clone_state")
+    """Returns whether cuda graph safe RNG state manipulation is supported.
+
+    Deprecated: always True, since all supported PyTorch versions provide the graph-safe RNG APIs.
+    """
+    warnings.warn(
+        "graph_safe_rng_available() is deprecated and always returns True.",
+        DeprecationWarning,
+        stacklevel=2,
     )
+    return True
 
 
 def is_graph_safe_rng_state(state: Union[torch.Tensor, torch.Generator]) -> bool:
     """Returns whether the rng state is a graph safe version."""
-    return graph_safe_rng_available() and isinstance(state, torch.Generator)
+    return isinstance(state, torch.Generator)
 
 
 def _get_cuda_rng_state(
-    device: Union[int, str, torch.device] = "cuda",
+    device: Union[int, str, torch.device] = te_device_type(),
     clone: bool = False,
     graph_safe: bool = True,
 ) -> torch.Tensor:
@@ -106,12 +109,12 @@ def _get_cuda_rng_state(
     if isinstance(device, str):
         device = torch.device(device)
     elif isinstance(device, int):
-        device = torch.device("cuda", device)
+        device = torch.device(te_device_type(), device)
     idx = device.index
     if idx is None:
         idx = torch.cuda.current_device()
     default_generator = torch.cuda.default_generators[idx]
-    if graph_safe_rng_available() and graph_safe:
+    if graph_safe:
         if clone:
             # Reference to the cloned generator state
             return default_generator.clone_state()
@@ -128,18 +131,18 @@ def _set_cuda_rng_state(
     """Sets the random number generator state of the current GPU."""
 
     if device == -1:
-        device = torch.device("cuda")
+        device = torch.device(te_device_type())
     elif isinstance(device, str):
         device = torch.device(device)
     elif isinstance(device, int):
-        device = torch.device("cuda", device)
+        device = torch.device(te_device_type(), device)
 
     def cb() -> None:
         idx = device.index
         if idx is None:
             idx = torch.cuda.current_device()
         default_generator = torch.cuda.default_generators[idx]
-        if graph_safe_rng_available() and graph_safe:
+        if graph_safe:
             default_generator.graphsafe_set_state(new_state)
             return
         default_generator.set_state(new_state)
@@ -255,11 +258,14 @@ class activation_recompute_forward(AbstractContextManager, ContextDecorator):
         self.recompute_phase = recompute_phase
 
     def __enter__(self):
-        global _FP8_ACTIVATION_RECOMPUTE_ENABLED, _FP8_ACTIVATION_RECOMPUTE_PHASE
-        _FP8_ACTIVATION_RECOMPUTE_ENABLED = (
-            self.activation_recompute and FP8GlobalStateManager.is_fp8_enabled()
-        )
-        _FP8_ACTIVATION_RECOMPUTE_PHASE = self.recompute_phase
+        global _IN_ACTIVATION_RECOMPUTE_REGION, _ACTIVATION_RECOMPUTE_PHASE
+        # Track the checkpoint region independently of the FP8 state at entry.
+        # A checkpointed callable may open its own FP8 autocast context (for
+        # example, to select precision per layer). Delayed-scaling modules in
+        # that inner context must still save their scale and amax metadata for
+        # the recompute forward.
+        _IN_ACTIVATION_RECOMPUTE_REGION = self.activation_recompute
+        _ACTIVATION_RECOMPUTE_PHASE = self.recompute_phase
 
         qstate = FP8GlobalStateManager.quantization_state
         if self.activation_recompute and not self.recompute_phase:
@@ -268,19 +274,19 @@ class activation_recompute_forward(AbstractContextManager, ContextDecorator):
             qstate.is_first_fp8_module = activation_recompute_forward._is_first_fp8_module.pop(0)
 
     def __exit__(self, *exc_details):
-        global _FP8_ACTIVATION_RECOMPUTE_ENABLED, _FP8_ACTIVATION_RECOMPUTE_PHASE
-        _FP8_ACTIVATION_RECOMPUTE_ENABLED = False
-        _FP8_ACTIVATION_RECOMPUTE_PHASE = False
+        global _IN_ACTIVATION_RECOMPUTE_REGION, _ACTIVATION_RECOMPUTE_PHASE
+        _IN_ACTIVATION_RECOMPUTE_REGION = False
+        _ACTIVATION_RECOMPUTE_PHASE = False
 
 
 def is_fp8_activation_recompute_enabled() -> bool:
-    """Return global boolean"""
-    return _FP8_ACTIVATION_RECOMPUTE_ENABLED
+    """Whether we are in an activation recompute region with FP8 currently enabled"""
+    return _IN_ACTIVATION_RECOMPUTE_REGION and FP8GlobalStateManager.is_fp8_enabled()
 
 
 def in_fp8_activation_recompute_phase() -> bool:
     """Return global boolean"""
-    return _FP8_ACTIVATION_RECOMPUTE_PHASE
+    return _ACTIVATION_RECOMPUTE_PHASE
 
 
 def _get_active_autocast_contexts():
@@ -290,36 +296,23 @@ def _get_active_autocast_contexts():
     """
     autocast_cached = torch.is_autocast_cache_enabled()
 
-    if torch_version() >= (2, 4, 0):
-        gpu_autocast_enabled = torch.is_autocast_enabled("cuda")
-        gpu_autocast_dtype = torch.get_autocast_dtype("cuda")
-        gpu_autocast_ctx = torch.amp.autocast(
-            "cuda",
-            enabled=gpu_autocast_enabled,
-            dtype=gpu_autocast_dtype,
-            cache_enabled=autocast_cached,
-        )
+    gpu_autocast_enabled = torch.is_autocast_enabled(te_device_type())
+    gpu_autocast_dtype = torch.get_autocast_dtype(te_device_type())
+    gpu_autocast_ctx = torch.amp.autocast(
+        te_device_type(),
+        enabled=gpu_autocast_enabled,
+        dtype=gpu_autocast_dtype,
+        cache_enabled=autocast_cached,
+    )
 
-        cpu_autocast_enabled = torch.is_autocast_enabled("cpu")
-        cpu_autocast_dtype = torch.get_autocast_dtype("cpu")
-        cpu_autocast_ctx = torch.amp.autocast(
-            "cpu",
-            enabled=cpu_autocast_enabled,
-            dtype=cpu_autocast_dtype,
-            cache_enabled=autocast_cached,
-        )
-    else:
-        gpu_autocast_enabled = torch.is_autocast_enabled()
-        gpu_autocast_dtype = torch.get_autocast_gpu_dtype()
-        gpu_autocast_ctx = torch.cuda.amp.autocast(
-            gpu_autocast_enabled, gpu_autocast_dtype, autocast_cached
-        )
-
-        cpu_autocast_enabled = torch.is_autocast_cpu_enabled()
-        cpu_autocast_dtype = torch.get_autocast_cpu_dtype()
-        cpu_autocast_ctx = torch.cpu.amp.autocast(
-            cpu_autocast_enabled, cpu_autocast_dtype, autocast_cached
-        )
+    cpu_autocast_enabled = torch.is_autocast_enabled("cpu")
+    cpu_autocast_dtype = torch.get_autocast_dtype("cpu")
+    cpu_autocast_ctx = torch.amp.autocast(
+        "cpu",
+        enabled=cpu_autocast_enabled,
+        dtype=cpu_autocast_dtype,
+        cache_enabled=autocast_cached,
+    )
 
     return gpu_autocast_ctx, cpu_autocast_ctx
 
@@ -369,9 +362,14 @@ class _CheckpointFunction(torch.autograd.Function):
         # Preserve torch autocast context for the backward pass
         torch_gpu_amp_ctx, torch_cpu_amp_ctx = _get_active_autocast_contexts()
 
-        with torch.no_grad(), forward_ctx:
-            with activation_recompute_forward(activation_recompute=True, recompute_phase=False):
-                outputs = run_function(*args, **kwargs)
+        # An ineligible nested checkpoint must inherit an enclosing recompute phase.
+        activation_recompute_ctx = (
+            activation_recompute_forward(activation_recompute=True, recompute_phase=False)
+            if any(ctx.needs_input_grad)
+            else nullcontext()
+        )
+        with torch.no_grad(), forward_ctx, activation_recompute_ctx:
+            outputs = run_function(*args, **kwargs)
 
         # Divide hidden states across model parallel group and only keep
         # the chunk corresponding to the current rank.
@@ -624,6 +622,7 @@ def get_te_classes():
         DotProductAttention,
     )
     from .attention.dot_product_attention.backends import UnfusedDotProductAttention
+    from .attention.linear_attention.base import LinearAttentionBase
     from .attention.multi_head_attention import MultiheadAttention
     from .transformer import TransformerLayer
 
@@ -631,6 +630,7 @@ def get_te_classes():
         LayerNorm,
         RMSNorm,
         TransformerEngineBaseModule,
+        LinearAttentionBase,
         UnfusedDotProductAttention,
         DotProductAttention,
         MultiheadAttention,
@@ -736,6 +736,13 @@ def checkpoint(
             debug=debug,
             **kwargs,
         )
+
+    # When checkpoint is entered with autograd disabled, run the forward directly
+    # to avoid unreachable FP8 recompute state. Preserve the forward context.
+    if not torch.is_grad_enabled():
+        forward_ctx, _ = context_fn()
+        with forward_ctx:
+            return function(*args, **kwargs)
 
     from .module.base import TransformerEngineBaseModule
 
@@ -879,22 +886,11 @@ class CudaRNGStatesTracker:
         if name in self.states_:
             raise RuntimeError(f"cuda rng state {name} already exists")
 
-        if graph_safe_rng_available():
-            new_state = _get_cuda_rng_state(clone=True)
-            new_state.manual_seed(seed)
-            self.states_[name] = new_state
-            # Update global states.
-            set_all_rng_states(self.states_)
-        else:
-            # Get the current rng state.
-            orig_rng_state = _get_cuda_rng_state()
-            # Set the new state and store it.
-            torch.cuda.manual_seed(seed)
-            self.states_[name] = _get_cuda_rng_state(clone=True)
-            # Reset rng state to what it was.
-            _set_cuda_rng_state(orig_rng_state)
-            # Update global states.
-            set_all_rng_states(self.states_)
+        new_state = _get_cuda_rng_state(clone=True)
+        new_state.manual_seed(seed)
+        self.states_[name] = new_state
+        # Update global states.
+        set_all_rng_states(self.states_)
 
     @contextmanager
     def fork(self, name: str = "model-parallel-rng"):
@@ -918,15 +914,17 @@ class CudaRNGStatesTracker:
         try:
             yield
         finally:
-            # this is redundant with graph-safe API
-            if not graph_safe_rng_available():
-                self.states_[name] = _get_cuda_rng_state()
-            # And set the state to the original state we started with.
+            # The default generator shared its state with `self.states_[name]`,
+            # so that state already reflects any RNG consumed in this region.
+            # Set the state to the original state we started with.
             _set_cuda_rng_state(orig_cuda_rng_state)
 
 
 def reduce_scatter_along_first_dim(
-    inp: torch.Tensor, tp_group: dist_group_type, async_op: bool = False
+    inp: torch.Tensor,
+    tp_group: dist_group_type,
+    async_op: bool = False,
+    output: torch.Tensor = None,
 ) -> Tuple[torch.Tensor, Optional[torch.distributed.Work]]:
     """Reduce-scatter the input tensor across model parallel group."""
     world_size = get_distributed_world_size(tp_group)
@@ -944,7 +942,8 @@ def reduce_scatter_along_first_dim(
 
     dim_size[0] = dim_size[0] // world_size
 
-    output = torch.empty(dim_size, dtype=inp.dtype, device=torch.cuda.current_device())
+    if output is None:
+        output = torch.empty(dim_size, dtype=inp.dtype, device=torch.cuda.current_device())
     handle = torch.distributed.reduce_scatter_tensor(
         output, inp.contiguous(), group=tp_group, async_op=async_op
     )
@@ -1026,7 +1025,7 @@ def _all_gather_fp8(
     out: Float8TensorStorage
     if quantizer is not None:
         dtype = torch.float32
-        device = "cuda"
+        device = te_device_type()
         if isinstance(inp, Float8Tensor):
             dtype = inp.dtype
             device = inp.device
@@ -1124,7 +1123,7 @@ def _start_all_gather_fp8_blockwise(
         raise ValueError(f"Got non-FP8 blockwise quantizer ({quantizer.__class__.__name__})")
 
     # Fall back to high-precision all-gather if FP8 is not supported
-    if not quantizer.is_quantizable(inp) or quantizer.block_scaling_dim != 1:
+    if not quantizer.supports_quantized_allgather(inp) or quantizer.block_scaling_dim != 1:
         warnings.warn("Cannot quantize input tensor. Performing all-gather in high precision.")
         if isinstance(inp, QuantizedTensorStorage):
             inp = inp.dequantize(dtype=dtype)  # Dequantize if needed
@@ -1311,7 +1310,8 @@ class _NVFP4AllGatherAsyncHandle:
         """Wait for the async operation to complete and post-process the tensor."""
         if self._synchronized:
             return
-        self.async_handle.wait()
+        if self.async_handle is not None:
+            self.async_handle.wait()
         _post_process_nvfp4_gather(
             self.output,
             self.columnwise_data_interleaved,
@@ -1328,6 +1328,8 @@ def _all_gather_nvfp4(
     async_op: bool = False,
     quantizer: NVFP4Quantizer,
     out_shape: Optional[list[int]] = None,
+    output_tensor=None,
+    external_coalescing=False,
 ) -> tuple[NVFP4TensorStorage, Optional[torch.distributed.Work]]:
     """All-gather NVFP4 tensor along first dimension."""
 
@@ -1341,9 +1343,10 @@ def _all_gather_nvfp4(
     if isinstance(inp, torch.Tensor) and not isinstance(inp, NVFP4TensorStorage):
         # High-precision tensor.
         in_shape = NVFP4Quantizer.convert_shape_for_fp4(inp.size())
-        in_shape_t = NVFP4Quantizer.convert_shape_for_fp4(
-            NVFP4Quantizer.get_columnwise_shape(inp.size())
-        )
+        if quantizer.columnwise_usage:
+            in_shape_t = NVFP4Quantizer.convert_shape_for_fp4(
+                NVFP4Quantizer.get_columnwise_shape(inp.size())
+            )
         device = inp.device
         dtype = inp.dtype
     elif isinstance(inp, NVFP4TensorStorage):
@@ -1376,7 +1379,7 @@ def _all_gather_nvfp4(
     if (
         not isinstance(inp, NVFP4TensorStorage)
         and quantizer is not None
-        and not quantizer.is_quantizable(inp)
+        and not quantizer.supports_quantized_allgather(inp)
     ):
         warnings.warn("Cannot quantize input tensor. Performing all-gather in high precision.")
         if isinstance(inp, QuantizedTensorStorage):
@@ -1404,15 +1407,23 @@ def _all_gather_nvfp4(
         inp = quantizer(inp.dequantize(dtype=dtype))
 
     # Construct NVFP4 output tensor
-    out = quantizer.make_empty(out_shape, dtype=dtype, device=device)
+    if output_tensor is not None:
+        out = output_tensor
+    else:
+        out = quantizer.make_empty(out_shape, dtype=dtype, device=device)
 
     # Coalesce NCCL collectives for gathering data and scale inverses.
-    with torch.distributed._coalescing_manager(
-        group=process_group,
-        device=device,
-        async_ops=async_op,
-    ) as gather_coalescing_manager:
+    if not external_coalescing:
+        gather_coalescing_manager = torch.distributed._coalescing_manager(
+            group=process_group,
+            device=device,
+            async_ops=async_op,
+        )
+    else:
+        # Caller owns an outer coalescing manager (managers cannot nest); step aside.
+        gather_coalescing_manager = nullcontext()
 
+    with gather_coalescing_manager as coalesced_handle:
         # Gather NVFP4 data for row-wise usage
         if quantizer.rowwise_usage:
 
@@ -1493,10 +1504,10 @@ def _all_gather_nvfp4(
             # Transfer amax to output.
             out._amax_columnwise = inp._amax_columnwise
 
-    handle = gather_coalescing_manager if async_op else None
+    handle = coalesced_handle if async_op else None
 
     # Fixes interleaved data for transposed tensor/scale inv and pads scale inv if needed.
-    if async_op and quantizer.columnwise_usage:
+    if (async_op or external_coalescing) and quantizer.columnwise_usage:
         handle = _NVFP4AllGatherAsyncHandle(
             out, out_columnwise_data, out_scale_inv, world_size, handle
         )
@@ -1513,6 +1524,8 @@ def _all_gather_mxfp8(
     async_op: bool = False,
     quantizer: MXFP8Quantizer,
     out_shape: Optional[list[int]] = None,
+    output_tensor: torch.Tensor = None,
+    external_coalescing: bool = False,
 ) -> tuple[MXFP8TensorStorage, Optional[torch.distributed.Work]]:
     """All-gather MXFP8 tensor along first dimension."""
 
@@ -1545,13 +1558,9 @@ def _all_gather_mxfp8(
     if out_shape is None:
         out_shape = [in_shape[0] * world_size] + in_shape[1:]
 
-    # For cases where inp has dimensions that cannot be quantized,
-    # we gather in high precision followed by a cast to FP8.
-    if (
-        not isinstance(inp, MXFP8TensorStorage)
-        and quantizer is not None
-        and not quantizer.is_quantizable(inp)
-    ):
+    # For shapes that cannot be gathered in MXFP8, gather in high precision
+    # followed by a cast to FP8.
+    if quantizer is not None and not quantizer.supports_quantized_allgather(inp):
         warnings.warn("Cannot quantize input tensor. Performing all-gather in high precision.")
         if isinstance(inp, QuantizedTensorStorage):
             inp = inp.dequantize(dtype=dtype)  # Dequantize if needed
@@ -1578,15 +1587,23 @@ def _all_gather_mxfp8(
         inp = quantizer(inp.dequantize(dtype=dtype))
 
     # Construct MXFP8 output tensor
-    out = quantizer.make_empty(out_shape, dtype=dtype, device=device)
+    if output_tensor is not None:
+        out = output_tensor
+    else:
+        out = quantizer.make_empty(out_shape, dtype=dtype, device=device)
 
-    # Coalesce NCCL collectives
-    with torch.distributed._coalescing_manager(
-        group=process_group,
-        device=device,
-        async_ops=async_op,
-    ) as coalescing_manager:
+    if not external_coalescing:
+        # Coalesce NCCL collectives for gathering data and scale inverses.
+        gather_coalescing_manager = torch.distributed._coalescing_manager(
+            group=process_group,
+            device=device,
+            async_ops=async_op,
+        )
+    else:
+        # Caller owns an outer coalescing manager (managers cannot nest); step aside.
+        gather_coalescing_manager = nullcontext()
 
+    with gather_coalescing_manager as coalesced_handle:
         # Gather MXFP8 data for row-wise usage
         if quantizer.rowwise_usage:
 
@@ -1633,7 +1650,7 @@ def _all_gather_mxfp8(
                 group=process_group,
             )
 
-    handle = coalescing_manager if async_op else None
+    handle = coalesced_handle if async_op else None
     return out, handle
 
 
@@ -1642,9 +1659,17 @@ def gather_along_first_dim(
     process_group: dist_group_type,
     async_op: bool = False,
     quantizer: Optional[Quantizer] = None,
+    output_tensor: torch.Tensor = None,
+    external_coalescing: bool = False,
 ) -> tuple[torch.Tensor, Optional[torch.distributed.Work]]:
     """
     All-gather tensors and concatenate along first dimension.
+
+    ``external_coalescing``: composability flag for callers that batch several gathers into
+    one outer ``torch.distributed._coalescing_manager``. Coalescing managers cannot nest, so
+    when set this call skips opening its own manager and defers any post-gather fixup
+    (e.g. NVFP4 columnwise de-interleave) into the returned handle; ``handle.wait()`` completes
+    it once the outer manager has closed. Leave ``False`` for standalone gathers.
     """
 
     # Return immediately if no communication is required
@@ -1732,6 +1757,8 @@ def gather_along_first_dim(
             async_op=async_op,
             quantizer=quantizer,
             out_shape=out_shape,
+            output_tensor=output_tensor,
+            external_coalescing=external_coalescing,
         )
 
     # NVFP4 case
@@ -1746,6 +1773,8 @@ def gather_along_first_dim(
             async_op=async_op,
             quantizer=quantizer,
             out_shape=out_shape,
+            output_tensor=output_tensor,
+            external_coalescing=external_coalescing,
         )
 
     # High-precision communication for quantized tensors
@@ -1775,19 +1804,20 @@ def gather_along_first_dim(
         inp = inp.dequantize()
 
     # Communication for plain PyTorch tensors
-    out = torch.empty(
-        out_shape,
-        dtype=inp.dtype,
-        device=inp.device,
-        memory_format=torch.contiguous_format,
-    )
+    if output_tensor is None:
+        output_tensor = torch.empty(
+            out_shape,
+            dtype=inp.dtype,
+            device=inp.device,
+            memory_format=torch.contiguous_format,
+        )
     handle = torch.distributed.all_gather_into_tensor(
-        out,
+        output_tensor,
         inp.contiguous(),
         group=process_group,
         async_op=async_op,
     )
-    return out, handle
+    return output_tensor, handle
 
 
 # Global cache to store symmetric memory tensors
@@ -1842,24 +1872,111 @@ def get_symmetric_memory_tensor(tensor_numel, tensor_dtype, tensor_device, tp_gr
     return msg
 
 
+_SYMM_MEM_POOL = None
+_SYMM_MEM_POOL_BACKEND = None
+# Device the pool was created for; the torch symm_mem._symm_mem_pools cache is keyed by it.
+_SYMM_MEM_POOL_DEVICE = None
+# True when the pool was created via torch's get_mem_pool, which caches it in the private
+# symm_mem._symm_mem_pools dict; release then has to drop that cached reference.
+_SYMM_MEM_POOL_TORCH_CACHED = False
+
+
+def _get_symm_mem_pool(device: torch.device, backend: str = "NCCL"):
+    """Process-wide torch MemPool backed by the symmetric-memory allocator, created once (each rank
+    drives one device). The pool/allocator captures the backend at creation and there is no per-pool
+    backend arg, so the (process-global) backend is always set before the pool is created. The
+    collective rendezvous cost is amortized across allocations (paid per new segment, not per buffer).
+    """
+    global _SYMM_MEM_POOL, _SYMM_MEM_POOL_BACKEND, _SYMM_MEM_POOL_DEVICE, _SYMM_MEM_POOL_TORCH_CACHED
+    if _SYMM_MEM_POOL is None:
+        symm_mem.set_backend(backend)
+        _SYMM_MEM_POOL_BACKEND = backend
+        _SYMM_MEM_POOL_DEVICE = device
+        if hasattr(symm_mem, "get_mem_pool"):
+            _SYMM_MEM_POOL = symm_mem.get_mem_pool(device)
+            _SYMM_MEM_POOL_TORCH_CACHED = True
+        elif hasattr(torch.cuda, "MemPool") and hasattr(symm_mem, "get_mempool_allocator"):
+            _SYMM_MEM_POOL = torch.cuda.MemPool(symm_mem.get_mempool_allocator(device))
+        else:
+            raise RuntimeError(
+                "No symmetric-memory MemPool API available (need torch symm-mem get_mem_pool, or "
+                "torch.cuda.MemPool + get_mempool_allocator)."
+            )
+    elif backend != _SYMM_MEM_POOL_BACKEND:
+        raise RuntimeError(
+            f"symm-mem pool already created with backend {_SYMM_MEM_POOL_BACKEND!r}; "
+            f"cannot switch to {backend!r}"
+        )
+    return _SYMM_MEM_POOL
+
+
+def release_symm_mem_pool() -> None:
+    """Free the process-wide symm-mem pool's segments, deregistering their NCCL windows.
+
+    Call before ``dist.destroy_process_group()``: the pool's windows are registered on
+    the group's NCCL comm, which becomes invalid once the group is destroyed. No-op if
+    no pool was created.
+    """
+    global _SYMM_MEM_POOL, _SYMM_MEM_POOL_BACKEND, _SYMM_MEM_POOL_DEVICE, _SYMM_MEM_POOL_TORCH_CACHED
+    if _SYMM_MEM_POOL is None:
+        return
+    # The torch symm_mem._symm_mem_pools cache is keyed by the pool's creation device.
+    device = _SYMM_MEM_POOL_DEVICE
+    _SYMM_MEM_POOL = None
+    _SYMM_MEM_POOL_BACKEND = None
+    _SYMM_MEM_POOL_DEVICE = None
+    torch_cached = _SYMM_MEM_POOL_TORCH_CACHED
+    _SYMM_MEM_POOL_TORCH_CACHED = False
+    # A pool from torch's get_mem_pool is also cached in the private module dict
+    # symm_mem._symm_mem_pools; drop that reference so the segments' refcount reaches zero
+    # and their NCCL windows deregister. Fail loudly if this internal has changed shape,
+    # otherwise the windows would silently leak past destroy_process_group().
+    if torch_cached:
+        pools = getattr(symm_mem, "_symm_mem_pools", None)
+        if not isinstance(pools, dict) or device not in pools:
+            raise RuntimeError(
+                "torch symmetric-memory pool cache (symm_mem._symm_mem_pools) is missing or "
+                "has changed layout; cannot release the pooled segments and their NCCL windows "
+                "would leak past destroy_process_group(). This torch version needs an updated "
+                "release_symm_mem_pool()."
+            )
+        pools.pop(device, None)
+    torch.cuda.empty_cache()
+
+
 def symm_mem_alloc(
     shape,
     dtype: torch.dtype,
     ep_group: dist_group_type,
     device: Optional[torch.device] = None,
+    use_pool: bool = False,
+    backend: str = "NCCL",
 ) -> torch.Tensor:
-    """Allocate and rendezvous a symm-mem buffer on ep_group. Collective on ep_group."""
+    """Allocate a symm-mem buffer on ep_group.
+
+    ``use_pool=False`` (default): freshly allocate and do one explicit collective ``rendezvous`` per
+    buffer, for caller-owned static buffers (fp8 zero-copy). ``use_pool=True``: allocate from a
+    process-wide symm-mem MemPool whose segments are auto-registered (implicit mempool), so no explicit
+    rendezvous is needed and torch manages the tensor lifecycle (freed back to the pool) — for
+    lifecycle-managed zero-copy, e.g. bf16, where the recv buffer is saved for backward and so cannot
+    be a shared static buffer. ``backend`` selects the symm-mem backend (default NCCL; for the pool it
+    is captured at pool creation)."""
     if device is None:
-        device = torch.device("cuda", torch.cuda.current_device())
+        device = torch.device(te_device_type(), torch.cuda.current_device())
     if not HAS_TORCH_SYMMETRIC:
         raise RuntimeError(
             "torch.distributed._symmetric_memory is unavailable; symm_mem_alloc "
             "requires PyTorch built with NCCL symm-mem support."
         )
-    if symm_mem.get_backend(device) != "NCCL":
-        symm_mem.set_backend("NCCL")
-    t = symm_mem.empty(*shape, dtype=dtype, device=device)
-    symm_mem.rendezvous(t, group=ep_group)
+    if use_pool:
+        pool = _get_symm_mem_pool(device, backend)
+        with torch.cuda.use_mem_pool(pool):
+            t = torch.empty(*shape, dtype=dtype, device=device)
+    else:
+        if symm_mem.get_backend(device) != backend:
+            symm_mem.set_backend(backend)
+        t = symm_mem.empty(*shape, dtype=dtype, device=device)
+        symm_mem.rendezvous(t, group=ep_group)
     return t
 
 
@@ -1875,6 +1992,9 @@ def symmetric_all_reduce(
     overheads by just directly using the input tensor for all reduce.  Externally
     created symmetric memory tensors not in the cache currently will not be able to
     avoid the extra copies.
+
+    Note: Scratch buffers for uncached inputs are rounded up to a bucketed capacity, so
+    each one may use up to 25% more symmetric memory than the input tensor.
 
     Parameters
     ----------
@@ -1947,8 +2067,14 @@ def symmetric_all_reduce(
             group_name,
         )
     else:
-        # Get symmetric memory tensor. Build or retrieve from cache.
-        msg = get_symmetric_memory_tensor(tensor_numel, tensor_dtype, tensor_device, tp_group)
+        # Round up to one of four capacities per power of two. This bounds retained
+        # scratch space by the largest request while padding each buffer by at most 25%.
+        # Keep older capacities alive because captured graphs still reference them.
+        numel = max(1, tensor_numel)
+        step = 1 << max(0, numel.bit_length() - 3)
+        capacity = -(-numel // step) * step
+        msg = get_symmetric_memory_tensor(capacity, tensor_dtype, tensor_device, tp_group)
+        msg = msg[:tensor_numel]
 
         msg.copy_(inp.reshape(-1))
 

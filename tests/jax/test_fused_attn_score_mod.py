@@ -2,25 +2,43 @@
 #
 # See LICENSE for license information.
 """Tests for cuDNN frontend score_mod fused attention."""
+
+import os
 from math import sqrt
+from collections import Counter
+from pathlib import Path
+from types import FunctionType, SimpleNamespace
+from unittest.mock import Mock, call
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental import serialize_executable
 
+from transformer_engine.common.cudnn.graph import UnsupportedGraph
 import transformer_engine.jax.cpp_extensions.flex_attention as tex_attention
+import transformer_engine.jax.cpp_extensions.cudnn_attention as tex_cudnn_attention
+import transformer_engine.jax.cpp_extensions.cudnn_graph as tex_cudnn_graph
 from transformer_engine.jax.attention import (
+    FusedAttnBackend,
     AttnBiasType,
     AttnMaskType,
     AttnSoftmaxType,
     QKVLayout,
+    fused_attn,
 )
 from transformer_engine.jax.cpp_extensions import make_fused_attn_score_mod_config
 from transformer_engine.jax.flax import transformer as flax_transformer
 from transformer_engine_jax import get_device_compute_capability
-from test_fused_attn import FusedAttnRunner, SeqDescFormat
-
+from test_fused_attn import (
+    FusedAttnRunner,
+    SeqDescFormat,
+    _assert_stablehlo_is_process_independent,
+    _cudnn_attention_stablehlo_digest,
+    _initialize_cuda_for_lowering,
+    _run_fused_attn_subprocess,
+)
 
 _CONFIG_TEST_HEAD_DIM = 128
 _CONFIG_TEST_SCALING_FACTOR = 1.0 / sqrt(_CONFIG_TEST_HEAD_DIM)
@@ -193,7 +211,7 @@ class ScoreModFusedAttnRunner(FusedAttnRunner):
     WINDOW_SIZE = None
     SEQ_DESC_FORMAT = SeqDescFormat.Mask
     CP_LOAD_BALANCED = False
-    DOUTPUT_SEED = None
+    DOUTPUT_SEED = 2026
     RTOL = 5e-2
     ATOL = 5e-2
 
@@ -397,9 +415,17 @@ def _identity_score_mod(_graph, score, _tensors):
 def _install_fake_flax_fused_attn(monkeypatch, *, kernel_available=True):
     captured = {}
 
-    def fake_fused_attn_kernel_check(*args, **kwargs):
-        captured.setdefault("kernel_checks", []).append((args, kwargs))
-        return kernel_available
+    class FakeFusedAttnHelper:
+        def __init__(self, *args, **kwargs):
+            captured.setdefault("kernel_checks", []).append((args, kwargs))
+
+        def get_fused_attn_backend(self):
+            if kernel_available:
+                return FusedAttnBackend.F16_arbitrary_seqlen, ""
+            return (
+                FusedAttnBackend.No_Backend,
+                "fake FusedAttnHelper: no fused attention backend available for this configuration",
+            )
 
     def fake_fused_attn(
         qkv,
@@ -426,6 +452,7 @@ def _install_fake_flax_fused_attn(monkeypatch, *, kernel_available=True):
         score_mod_bprop=None,
         score_mod_tensors=None,
         score_mod_bprop_tensors=None,
+        return_max_logit=False,
     ):
         captured.update(
             qkv=qkv,
@@ -454,11 +481,7 @@ def _install_fake_flax_fused_attn(monkeypatch, *, kernel_available=True):
         )
         return qkv[0]
 
-    monkeypatch.setattr(
-        flax_transformer,
-        "is_fused_attn_kernel_available",
-        fake_fused_attn_kernel_check,
-    )
+    monkeypatch.setattr(flax_transformer, "FusedAttnHelper", FakeFusedAttnHelper)
     monkeypatch.setattr(flax_transformer, "fused_attn", fake_fused_attn)
     return captured
 
@@ -533,7 +556,7 @@ def test_dot_product_attention_plumbs_score_mod_to_fused_attn(monkeypatch):
     assert captured["attn_bias_type"] is AttnBiasType.NO_BIAS
     assert captured["qkv_layout"] is QKVLayout.BSHD_BSHD_BSHD
     assert captured["softmax_type"] is AttnSoftmaxType.VANILLA_SOFTMAX
-    assert captured["kernel_checks"][0][0][3] is QKVLayout.BSHD_BSHD_BSHD
+    assert captured["kernel_checks"][0][1]["qkv_layout"] is QKVLayout.BSHD_BSHD_BSHD
 
 
 def test_dot_product_attention_unpacks_packed_score_mod_to_separate_layout(monkeypatch):
@@ -557,7 +580,7 @@ def test_dot_product_attention_unpacks_packed_score_mod_to_separate_layout(monke
     assert captured["qkv"][0].shape == (1, 8, 1, 16)
     assert captured["qkv_layout"] is QKVLayout.BSHD_BSHD_BSHD
     assert captured["score_mod"] is _identity_score_mod
-    assert captured["kernel_checks"][0][0][3] is QKVLayout.BSHD_BSHD_BSHD
+    assert captured["kernel_checks"][0][1]["qkv_layout"] is QKVLayout.BSHD_BSHD_BSHD
 
 
 def test_multi_head_attention_plumbs_score_mod_to_dot_product_attention(monkeypatch):
@@ -647,6 +670,153 @@ def test_fused_attn_score_mod_config_splits_tensors_and_pass_by_value_scalars():
     assert len(config.score_mod_scalars[0].value) == np.dtype(np.float32).itemsize
 
 
+@pytest.mark.parametrize("selected_engine", (None, "sdpa_fwd", "sdpa_bwd"))
+def test_fused_attn_score_mod_backend_guard(monkeypatch, selected_engine):
+    """Score-mod graphs must use cuDNN while retaining JAX's serialization exclusions."""
+    cudnn = Mock(__version__="1.31.0", cudnnGraphNotSupportedError=NotImplementedError)
+    graph = Mock(selected_engine=selected_engine)
+    graph.get_execution_plan_count.return_value = 2
+    graph.get_plan_name_at_index.side_effect = lambda index: ("sdpa_fwd_frost", "cudnn_plan")[index]
+    graph.get_workspace_size.return_value = 0
+    graph.serialize.return_value = b"graph"
+    monkeypatch.setattr(tex_cudnn_graph, "check_frontend_version", lambda _cudnn: 13100)
+
+    if selected_engine is not None:
+        with pytest.raises(RuntimeError, match="Only the cuDNN backend implements score_mod"):
+            tex_attention._finalize_score_mod_graph(cudnn, graph, has_score_mod=True)
+        graph.serialize.assert_not_called()
+    else:
+        assert tex_attention._finalize_score_mod_graph(cudnn, graph, has_score_mod=True) == (
+            1,
+            b"graph",
+            13100,
+        )
+
+    assert graph.deselect_engines.call_args_list == [
+        call(["sdpa_fwd", "sdpa_bwd"]),
+        call(["sdpa_fwd_", "sdpa_bwd_"]),
+    ]
+
+
+@pytest.mark.parametrize("has_score_mod", (False, True))
+@pytest.mark.parametrize(
+    "plans,backend_supported",
+    (
+        (("sdpa_fwd_frost",), True),
+        (("sdpa_bwd_frost", "cudnn_plan"), True),
+        (("sdpa_fwd_frost", "cudnn_plan"), False),
+        (("cudnn_plan", "sdpa_bwd_frost"), False),
+        (("cudnn_plan",), True),
+    ),
+)
+def test_cudnn_graph_support_requires_serializable_plan(plans, backend_supported, has_score_mod):
+    """Excluded Python plans must not hide missing or unsupported backend plans."""
+    from transformer_engine.common.cudnn.graph import UnsupportedGraph
+
+    cudnn = Mock(cudnnGraphNotSupportedError=NotImplementedError)
+    graph = Mock()
+    graph.get_execution_plan_count.return_value = len(plans)
+    graph.get_plan_name_at_index.side_effect = lambda index: plans[index]
+    selected = []
+    graph.select_plan.side_effect = lambda index: selected.append(index)
+
+    def check_support():
+        # Match the frontend's behavior: an unpinned query may accept a Python
+        # plan even when the backend cannot execute the graph.
+        if not selected or plans[selected[-1]].startswith("sdpa_"):
+            return
+        if not backend_supported:
+            raise NotImplementedError("Backend rejected graph")
+
+    graph.check_support.side_effect = check_support
+    if backend_supported and "cudnn_plan" in plans:
+        tex_cudnn_graph.check_graph_support(cudnn, graph, has_score_mod=has_score_mod)
+        assert plans[selected[-1]] == "cudnn_plan"
+    else:
+        with pytest.raises(UnsupportedGraph):
+            tex_cudnn_graph.check_graph_support(cudnn, graph, has_score_mod=has_score_mod)
+    graph.build_plans.assert_not_called()
+    graph.serialize.assert_not_called()
+
+
+def test_cudnn_graph_compilation_retains_backend_fallback():
+    """Pinning support to the backend must not discard its later execution plans."""
+    cudnn = Mock(cudnnGraphNotSupportedError=NotImplementedError)
+    graph = Mock()
+    plans = ("sdpa_fwd_frost", "cudnn_first", "cudnn_fallback")
+    graph.get_execution_plan_count.return_value = len(plans)
+    graph.get_plan_name_at_index.side_effect = lambda index: plans[index]
+    graph.build_plans.side_effect = [NotImplementedError("First plan failed"), None]
+    graph.get_workspace_size.return_value = 64
+
+    assert tex_cudnn_graph.compile_graph(cudnn, graph) == 64
+    assert graph.select_plan.call_args_list == [call(1), call(2)]
+
+
+@pytest.mark.parametrize("level", (0, 1, 2))
+@pytest.mark.parametrize("cacheable", (False, True))
+def test_fused_attn_score_mod_cache_diagnostics(monkeypatch, capsys, level, cacheable):
+    """Tracing reports real graph/cache stages, never executions of the FFI call."""
+    diagnostics = tex_cudnn_graph._diagnostics
+    assert diagnostics is tex_attention._diagnostics
+    monkeypatch.setattr(diagnostics, "_level", level)
+    monkeypatch.setattr(diagnostics, "events", Counter())
+    monkeypatch.setattr(diagnostics, "times", Counter())
+    monkeypatch.setattr(tex_cudnn_graph._graph_cache, "entries", {})
+    devices = Mock(return_value=[SimpleNamespace(compute_capability="10.0")])
+    monkeypatch.setattr(jax, "local_devices", devices)
+
+    cudnn = Mock(__version__="1.31.0", cudnnGraphNotSupportedError=NotImplementedError)
+    cudnn.data_type = SimpleNamespace(
+        HALF=SimpleNamespace(name="HALF"), FLOAT=SimpleNamespace(name="FLOAT")
+    )
+    graph = Mock(selected_engine=None)
+    graph.sdpa.return_value = (Mock(), Mock())
+    graph.sdpa_backward.return_value = (Mock(), Mock(), Mock())
+    graph.get_execution_plan_count.return_value = 1
+    graph.get_plan_name_at_index.return_value = "cudnn_plan"
+    graph.get_workspace_size.return_value = 64
+    graph.serialize.return_value = b"graph"
+    monkeypatch.setattr(tex_attention, "_import_cudnn_for_score_mod", lambda: cudnn)
+    monkeypatch.setattr(tex_attention, "create_graph", lambda *_args: graph)
+    monkeypatch.setattr(tex_cudnn_graph, "check_frontend_version", lambda _cudnn: 13100)
+    monkeypatch.setattr(
+        tex_attention.ffi, "ffi_call", lambda _target, outputs: lambda *_args, **_kwargs: outputs
+    )
+
+    class UnkeyedScoreMod:
+        def forward(self, _graph, score, _tensors):
+            return score
+
+    callback = _identity_score_mod if cacheable else UnkeyedScoreMod().forward
+    config, _, _ = make_fused_attn_score_mod_config(callback, callback, None, None, 0.125, True)
+    qkv = (jax.ShapeDtypeStruct((2, 16, 4, 64), jnp.float16),) * 3
+    for _ in range(2):
+        out, stats = tex_attention.fused_attn_score_mod_fwd(qkv, (), config)
+        tex_attention.fused_attn_score_mod_bwd(qkv, out, out, stats, (), (), config)
+
+    assert len(tex_cudnn_graph._graph_cache.entries) == (2 if cacheable else 0)
+    for direction in ("fwd", "bwd"):
+        expected = {"CREATE_GRAPH": 1 if cacheable else 2, "BUILD_PLANS": 1 if cacheable else 2}
+        if cacheable:
+            expected.update(MISS=1, HIT=1, CACHE_GRAPH=1)
+        assert {
+            event: count
+            for (backend, event_direction, event), count in diagnostics.events.items()
+            if backend == "f16" and event_direction == direction
+        } == (expected if level else {})
+        assert diagnostics.times[("f16", direction, "build_plans", "calls")] == (
+            expected["BUILD_PLANS"] if level else 0
+        )
+    if not level:
+        devices.assert_not_called()
+    diagnostics.summary()
+    stderr = capsys.readouterr().err
+    assert ("JAX Python frontend summary" in stderr) == bool(level)
+    assert (" f16 fwd CREATE_GRAPH\n" in stderr) == (level == 2)
+    assert "EXECUTE" not in stderr
+
+
 def test_fused_attn_score_mod_cudnn_frontend_version_check(monkeypatch):
     """cuDNN frontend Python and C++ versions must match."""
 
@@ -654,19 +824,58 @@ def test_fused_attn_score_mod_cudnn_frontend_version_check(monkeypatch):
         __version__ = "1.22.0"
 
     monkeypatch.setattr(
-        tex_attention.transformer_engine_jax,
+        tex_cudnn_graph.transformer_engine_jax,
         "get_cudnn_frontend_version",
         lambda: 12200,
     )
     assert tex_attention._check_cudnn_frontend_version_match(FakeCudnn) == 12200
 
     monkeypatch.setattr(
-        tex_attention.transformer_engine_jax,
+        tex_cudnn_graph.transformer_engine_jax,
         "get_cudnn_frontend_version",
         lambda: 12100,
     )
     with pytest.raises(RuntimeError, match="Python/C\\+\\+ version mismatch"):
         tex_attention._check_cudnn_frontend_version_match(FakeCudnn)
+
+
+def test_fused_attn_score_mod_module_lambda_keys_do_not_collide():
+    """Different anonymous functions cannot share a serialized attention graph."""
+    first = lambda graph, score, tensors: score  # noqa: E731
+    second = lambda graph, score, tensors: graph.tanh(score)  # noqa: E731
+    first.__qualname__ = second.__qualname__ = "<lambda>"
+    assert first.__qualname__ == second.__qualname__ == "<lambda>"
+    assert tex_attention._score_mod_callback_cache_key(first) != (
+        tex_attention._score_mod_callback_cache_key(second)
+    )
+
+
+@pytest.mark.parametrize("keyword", (False, True))
+def test_fused_attn_score_mod_config_separates_function_defaults(keyword):
+    """Defaults must participate in both the static config and serialized-graph cache key."""
+    first = FunctionType(_default_mode_score_mod.__code__, globals(), argdefs=(False,))
+    second = FunctionType(_default_mode_score_mod.__code__, globals(), argdefs=(False,))
+    first.__kwdefaults__ = second.__kwdefaults__ = {"keyword_mode": False}
+    if keyword:
+        second.__kwdefaults__ = {"keyword_mode": True}
+    else:
+        first.__defaults__ = (False,)
+        second.__defaults__ = (True,)
+    configs = [
+        make_fused_attn_score_mod_config(
+            callback, None, None, None, _CONFIG_TEST_SCALING_FACTOR, True
+        )[0]
+        for callback in (first, first, second)
+    ]
+    assert configs[0] == configs[1]
+    assert configs[0] != configs[2]
+    assert tex_attention._graph_cache_key("fwd", configs[0], ()) != (
+        tex_attention._graph_cache_key("fwd", configs[2], ())
+    )
+
+
+def _default_mode_score_mod(graph, score, _tensors, mode=False, *, keyword_mode=False):
+    return graph.tanh(input=score) if mode or keyword_mode else score
 
 
 def test_fused_attn_score_mod_config_stabilizes_bound_method_cache_keys():
@@ -728,6 +937,138 @@ def test_fused_attn_score_mod_config_leaves_unkeyed_bound_methods_uncached():
 
     assert config_1 != config_2
     assert tex_attention._graph_cache_key("fwd", config_1, ()) is None
+
+
+_SCORE_MOD_TEST_SHAPES = {"causal": (1, 64, 2, 128), "softcap": (1, 16, 2, 64)}
+_SCORE_MOD_TEST_MODIFIERS = (
+    "causal",
+    pytest.param(
+        "softcap",
+        marks=pytest.mark.skipif(
+            get_device_compute_capability(0) < 90, reason="Softcap score_mod tests require sm90+"
+        ),
+    ),
+)
+
+
+def _lower_score_mod(cuda_ordinal, modifier):
+    _initialize_cuda_for_lowering(cuda_ordinal)
+    cudnn = tex_attention._import_cudnn_for_score_mod()
+    shape = _SCORE_MOD_TEST_SHAPES[modifier]
+    qkv = jax.ShapeDtypeStruct(shape, jnp.float16)
+    if modifier == "causal":
+        score_mod, score_mod_bprop = _score_mod_causal, _score_mod_causal_bprop
+        tensors, bprop_tensors = {"neg_inf": -1e9}, {"zero": 0.0}
+    else:
+        softcap = _ScoreModSoftcap()
+        score_mod, score_mod_bprop = softcap.forward, softcap.backward
+        tensors = bprop_tensors = {"softcap": 0.8}
+
+    def loss(q, k, v):
+        output = fused_attn(
+            (q, k, v),
+            None,
+            None,
+            None,
+            attn_bias_type=AttnBiasType.NO_BIAS,
+            attn_mask_type=AttnMaskType.NO_MASK,
+            qkv_layout=QKVLayout.BSHD_BSHD_BSHD,
+            softmax_type=AttnSoftmaxType.VANILLA_SOFTMAX,
+            scaling_factor=shape[-1] ** -0.5,
+            dropout_probability=0.0,
+            is_training=True,
+            score_mod=score_mod,
+            score_mod_bprop=score_mod_bprop,
+            score_mod_tensors=tensors,
+            score_mod_bprop_tensors=bprop_tensors,
+        )
+        return output.astype(jnp.float32).sum(), output
+
+    try:
+        grad = jax.value_and_grad(loss, argnums=(0, 1, 2), has_aux=True)
+        return jax.jit(grad).lower(qkv, qkv, qkv), None
+    except (UnsupportedGraph, cudnn.cudnnGraphNotSupportedError) as exc:
+        return None, str(exc)
+
+
+def _score_mod_stablehlo_digest(cuda_ordinal, modifier):
+    lowered, error = _lower_score_mod(cuda_ordinal, modifier)
+    if lowered is None:
+        return {"unsupported": error}
+    assert lowered.as_text().count("graph_description =") == 2
+    return {"digest": _cudnn_attention_stablehlo_digest(lowered)}
+
+
+@pytest.mark.parametrize("modifier", _SCORE_MOD_TEST_MODIFIERS)
+@pytest.mark.parametrize("different_gpus", (False, True), ids=("same_gpu", "different_gpus"))
+def test_fused_attn_score_mod_stablehlo_is_process_independent(different_gpus, modifier):
+    """FlexAttention forward and backward must lower identically for PGLE profile matching."""
+    ScoreModFusedAttnRunner.require_cudnn_frontend()
+    _assert_stablehlo_is_process_independent(_score_mod_stablehlo_digest, different_gpus, modifier)
+
+
+def _save_score_mod_executable(path, modifier):
+    cuda_ordinal = jax.local_devices(backend="cuda")[0].local_hardware_id
+    lowered, error = _lower_score_mod(cuda_ordinal, modifier)
+    if lowered is None:
+        return {"unsupported": error}
+    serialized, _, _ = serialize_executable.serialize(lowered.compile())
+    Path(path).write_bytes(serialized)
+    return {}
+
+
+def _run_saved_score_mod_executable(path, modifier):
+    device = jax.local_devices(backend="cuda")[0]
+    input_tree = jax.tree_util.tree_structure(((0, 0, 0), {}))
+    output_tree = jax.tree_util.tree_structure(((0, 0), (0, 0, 0)))
+    rng = np.random.default_rng(2026)
+    inputs = [
+        jax.device_put(
+            rng.normal(0, 0.5, _SCORE_MOD_TEST_SHAPES[modifier]).astype(np.float16), device
+        )
+        for _ in range(3)
+    ]
+
+    def reference(q, k, v):
+        q, k, v = (array.astype(jnp.float32) for array in (q, k, v))
+        scores = jnp.einsum("bqhd,bkhd->bhqk", q, k) * (q.shape[-1] ** -0.5)
+        modify = (
+            _reference_score_mod_causal
+            if modifier == "causal"
+            else _reference_score_mod_softcap(0.8)
+        )
+        output = jnp.einsum("bhqk,bkhd->bqhd", jax.nn.softmax(modify(scores)), v)
+        return output.sum(), output
+
+    expected = jax.value_and_grad(reference, argnums=(0, 1, 2), has_aux=True)(*inputs)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        rebuild = Mock(wraps=tex_cudnn_attention._rebuild_attention_plan)
+        monkeypatch.setattr(tex_cudnn_attention, "_rebuild_attention_plan", rebuild)
+        compiled = serialize_executable.deserialize_and_load(
+            Path(path).read_bytes(), input_tree, output_tree, backend=device.client
+        )
+        for _ in range(2):
+            actual = compiled(*inputs)
+            jax.tree_util.tree_map(
+                lambda a, b: np.testing.assert_allclose(a, b, rtol=0.05, atol=0.02),
+                actual,
+                expected,
+            )
+        return {"rebuilds": rebuild.call_count}
+
+
+@pytest.mark.parametrize("modifier", _SCORE_MOD_TEST_MODIFIERS)
+def test_fused_attn_score_mod_rebuilds_cached_executable(tmp_path, modifier):
+    """Reload in a fresh process and verify that both rebuilt plans are reused."""
+    ScoreModFusedAttnRunner.require_cudnn_frontend()
+    path = str(tmp_path / "attention.bin")
+    cuda_ordinal = jax.local_devices(backend="cuda")[0].local_hardware_id
+    visible = os.getenv("CUDA_VISIBLE_DEVICES")
+    device = visible.split(",")[cuda_ordinal] if visible else str(cuda_ordinal)
+    env = {"CUDA_VISIBLE_DEVICES": device, "JAX_CUDA_VISIBLE_DEVICES": "all"}
+    _run_fused_attn_subprocess(_save_score_mod_executable, path, modifier, env=env)
+    result = _run_fused_attn_subprocess(_run_saved_score_mod_executable, path, modifier, env=env)
+    assert result["rebuilds"] == 2
 
 
 @pytest.mark.skipif(not _has_cudnn_frontend_python(), reason="cuDNN Python frontend is required")

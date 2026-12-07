@@ -177,7 +177,12 @@ NVFP4 stores columnwise data and scaling factors in a **transposed layout**:
 - **Columnwise**: data ``[B, A]`` (transposed) with 1×16 horizontal blocks, ``scales`` shape ``[B, A/16]``
 
 Scale tensors are padded for hardware alignment: first dimension to a multiple of 128,
-second dimension to a multiple of 4 (e.g. rowwise: ``[roundup(A, 128), roundup(B/16, 4)]``).
+second dimension to a multiple of 4 (e.g. rowwise:
+``[roundup(A, 128), roundup(ceil(B/16), 4)]``).
+
+The leading dimension of the NVFP4 tensor needs to be divisible by 32 (16-byte aligned).
+For training, since the backward pass uses transposes of the forward pass inputs,
+this requirement is expanded to both leading and outer dimensions of the tensors.
 
 .. raw:: html
    :file: img/nvfp4_row_col.svg
@@ -200,7 +205,10 @@ If before synchronization there was ``amax_1`` on node 1,
 
 **Quantized all-gather**
 
-NVFP4 all-gather is supported.
+NVFP4 all-gather is supported when the local shard's last dimension is
+divisible by 32. If columnwise data is gathered, the product of the preceding
+dimensions must also be divisible by 16. Row-scaled NVFP4 uses the
+high-precision all-gather path.
 
 .. raw:: html
    :file: img/nvfp4_all_gather.svg
@@ -218,7 +226,7 @@ Here's how to use NVFP4 recipe in PyTorch and JAX. The examples show how to conf
 
       .. raw:: html
 
-         <div style="background: #f0f4f8; border-left: 3px solid #5c7cfa; padding: 6px 12px; font-size: 13px; color: #495057; margin-bottom: 0; border-radius: 4px 4px 0 0;">
+         <div class="code-block-header">
             Requires SM100 (Blackwell) or later
          </div>
 
@@ -231,7 +239,7 @@ Here's how to use NVFP4 recipe in PyTorch and JAX. The examples show how to conf
 
       .. raw:: html
 
-         <div style="background: #f0f4f8; border-left: 3px solid #5c7cfa; padding: 6px 12px; font-size: 13px; color: #495057; margin-bottom: 0; border-radius: 4px 4px 0 0;">
+         <div class="code-block-header">
             Requires SM100 (Blackwell) or later
          </div>
 
@@ -249,6 +257,60 @@ Supported devices
 
 
 ----
+
+
+Quantizer
+---------
+
+.. tabs::
+
+   .. tab:: PyTorch
+
+      NVFP4 uses :class:`~transformer_engine.pytorch.NVFP4Quantizer`. It
+      implements the two-level scaling described above: an FP8 (E4M3) scale
+      per 16-element block plus one FP32 scale per tensor. Further keyword
+      options select the recipe variations from this page (random Hadamard
+      transforms, stochastic rounding, 2D weight scaling); they are internal
+      knobs and may change without notice.
+
+      .. code-block:: python
+
+         import torch
+         import transformer_engine.pytorch as te
+
+         tensor = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
+
+         quantizer = te.NVFP4Quantizer(
+             fp4_dtype=te.DType.kFloat4E2M1,
+             rowwise=True,
+             columnwise=True,
+         )
+
+         qtensor = quantizer(tensor)
+         roundtrip = qtensor.dequantize()
+
+   .. tab:: JAX
+
+      NVFP4 uses its own ``NVFP4Quantizer``, with the same two-level scaling.
+      ``ScalingMode.NVFP4_1D_SCALING`` selects per-block scaling only,
+      ``ScalingMode.NVFP4_2D_SCALING`` adds 2D weight scaling.
+
+      .. code-block:: python
+
+         import jax.numpy as jnp
+         from transformer_engine.jax.quantize import (
+             QuantizerFactory, ScalingMode, QuantizeLayout,
+         )
+
+         x = jnp.ones((256, 256), dtype=jnp.bfloat16)
+
+         quantizer = QuantizerFactory.create(
+             scaling_mode=ScalingMode.NVFP4_1D_SCALING,
+             q_dtype=jnp.float4_e2m1fn,
+             q_layout=QuantizeLayout.ROWWISE,
+         )
+         qtensor = quantizer.quantize(x)
+         roundtrip = qtensor.dequantize()
 
 Developer Notes
 ---------------

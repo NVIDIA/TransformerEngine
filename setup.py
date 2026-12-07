@@ -19,11 +19,16 @@ from build_tools.build_ext import CMakeExtension, get_build_ext
 from build_tools.te_version import te_version
 from build_tools.utils import (
     cuda_archs,
+    cuda_home_path,
     cuda_version,
+    cudnn_frontend_include_path,
+    get_bolt_build_flags,
     get_frameworks,
     remove_dups,
     min_python_version_str,
     nccl_ep_enabled,
+    get_max_jobs_for_parallel_build,
+    nvcc_path,
 )
 
 frameworks = get_frameworks()
@@ -56,7 +61,20 @@ class TimedBdist(bdist_wheel):
 
 def setup_common_extension() -> CMakeExtension:
     """Setup CMake extension for common library"""
-    cmake_flags = ["-DCMAKE_CUDA_ARCHITECTURES={}".format(archs)]
+    cmake_flags = [
+        "-DCMAKE_CUDA_ARCHITECTURES={}".format(archs),
+        f"-DCUDNN_FRONTEND_INCLUDE_DIR={cudnn_frontend_include_path()}",
+    ]
+
+    try:
+        tvm_ffi = metadata.distribution("apache-tvm-ffi")
+    except metadata.PackageNotFoundError as e:
+        raise RuntimeError(
+            "apache-tvm-ffi is required to build Transformer Engine. "
+            "Install it with `pip install apache-tvm-ffi`."
+        ) from e
+    cmake_flags.append(f"-DTVM_FFI_INCLUDE_DIR={tvm_ffi.locate_file('tvm_ffi/include')}")
+
     if bool(int(os.getenv("NVTE_UB_WITH_MPI", "0"))):
         assert (
             os.getenv("MPI_HOME") is not None
@@ -118,6 +136,8 @@ def setup_requirements() -> Tuple[List[str], List[str]]:
         "pydantic",
         "importlib-metadata>=1.0",
         "packaging",
+        "apache-tvm-ffi>=0.1.12",
+        "nvidia-cutlass-dsl>=4.8.0",
     ]
     test_reqs: List[str] = ["pytest>=8.2.1"]
 
@@ -203,16 +223,16 @@ def _discover_nccl_home() -> str:
 
 
 def build_nccl_ep_submodule() -> str:
-    """Build libnccl_ep.a from the 3rdparty/nccl submodule and return NCCL_HOME."""
-    nccl_root = current_file_path / "3rdparty" / "nccl"
-    if not (nccl_root / "Makefile").exists():
+    """Build NCCL EP libraries from 3rdparty/nccl-extensions and return NCCL_HOME."""
+    nccl_root = current_file_path / "3rdparty" / "nccl-extensions"
+    if not (nccl_root / "nccl_ep" / "Makefile").exists():
         raise RuntimeError(
-            f"NCCL submodule not found at {nccl_root}. "
+            f"NCCL EP submodule not found at {nccl_root}. "
             "Run `git submodule update --init --recursive`."
         )
 
     build_dir = nccl_root / "build"
-    nccl_ep_lib = build_dir / "lib" / "libnccl_ep.a"
+    nccl_ep_shared_lib = build_dir / "lib" / "libnccl_ep.so"
     gencode_stamp = build_dir / "lib" / "libnccl_ep.gencode"
 
     # Caller gates on arch >= 90 or "native"; expand "native" to the host's
@@ -246,8 +266,15 @@ def build_nccl_ep_submodule() -> str:
         )
     gencode = " ".join(f"-gencode=arch=compute_{a},code=sm_{a}" for a in arch_list)
 
-    nproc = os.cpu_count() or 8
+    nproc = get_max_jobs_for_parallel_build()
     env = os.environ.copy()
+    # get_bolt_build_flags() defaults to `c++` when CXX is unset. Export the
+    # same default so Make does not independently select its `g++` default.
+    env.setdefault("CXX", "c++")
+    if (cuda_home := cuda_home_path()) is not None:
+        env.setdefault("CUDA_HOME", str(cuda_home))
+    if (nvcc_bin := nvcc_path()) is not None:
+        env.setdefault("NVCC", str(nvcc_bin))
     env["NVCC_GENCODE"] = gencode
     # NCCL EP needs the core NCCL headers + libnccl.so; write NCCL EP build
     # outputs to the submodule's local build/ tree.
@@ -255,26 +282,48 @@ def build_nccl_ep_submodule() -> str:
     env["NCCL_HOME"] = nccl_home
     env["NCCL_EP_BUILDDIR"] = str(build_dir)
 
-    prev_gencode = gencode_stamp.read_text().strip() if gencode_stamp.exists() else None
-    if not nccl_ep_lib.exists() or prev_gencode != gencode:
-        if nccl_ep_lib.exists() and prev_gencode != gencode:
-            print(
-                f"[NCCL EP] gencode changed ('{prev_gencode}' -> '{gencode}'); "
-                "rebuilding libnccl_ep.a"
-            )
+    bolt_cxx_flags, bolt_linker_flags = get_bolt_build_flags()
+    nvcc_host_flags = [f"-Xcompiler={flag}" for flag in bolt_cxx_flags]
+    nvcc_linker_flags = []
+    if bolt_linker_flags:
+        nvcc_linker_flags.extend(["-Xlinker=--emit-relocs", "-Xlinker=-z", "-Xlinker=now"])
+        if "-mno-fix-cortex-a53-843419" in bolt_linker_flags:
+            nvcc_linker_flags.append("-Xcompiler=-mno-fix-cortex-a53-843419")
+
+    def append_env_flags(name: str, flags: List[str]) -> None:
+        if flags:
+            env[name] = " ".join([env.get(name, ""), *flags]).strip()
+
+    append_env_flags("CXXFLAGS", bolt_cxx_flags)
+    append_env_flags("NVCC_PREPEND_FLAGS", nvcc_host_flags)
+    append_env_flags("LDFLAGS", nvcc_linker_flags)
+
+    build_signature = "\n".join(
+        (
+            f"gencode={gencode}",
+            f"cxx={env['CXX']}",
+            f"bolt_cxx_flags={' '.join(bolt_cxx_flags)}",
+            f"bolt_linker_flags={' '.join(nvcc_linker_flags)}",
+        )
+    )
+    previous_signature = gencode_stamp.read_text().strip() if gencode_stamp.exists() else None
+    if not nccl_ep_shared_lib.exists() or previous_signature != build_signature:
+        if nccl_ep_shared_lib.exists() and previous_signature != build_signature:
+            print("[NCCL EP] build configuration changed; rebuilding NCCL EP libraries")
             subprocess.check_call(
-                ["make", "-C", "contrib/nccl_ep", "clean"],
+                ["make", "-C", "nccl_ep", "clean"],
                 cwd=str(nccl_root),
                 env=env,
             )
-        print(f"[NCCL EP] Building libnccl_ep.a (gencode='{gencode}')")
+        print(f"[NCCL EP] Building static and shared libraries (gencode='{gencode}')")
+        make_jobs = f"-j{nproc}" if nproc else "-j"
         subprocess.check_call(
-            ["make", "-j", str(nproc), "-C", "contrib/nccl_ep", "lib"],
+            ["make", make_jobs, "-C", "nccl_ep", "lib"],
             cwd=str(nccl_root),
             env=env,
         )
         gencode_stamp.parent.mkdir(parents=True, exist_ok=True)
-        gencode_stamp.write_text(gencode)
+        gencode_stamp.write_text(build_signature)
 
     return nccl_home
 

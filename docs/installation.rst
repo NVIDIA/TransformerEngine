@@ -14,11 +14,29 @@ Prerequisites
 1. Linux x86_64
 2. `CUDA 12.1+ (12.8+ for Blackwell support) <https://developer.nvidia.com/cuda-downloads>`__
 3. |driver link|_ supporting CUDA 12.1 or later.
-4. `cuDNN 9.3 <https://developer.nvidia.com/cudnn>`__ or later.
+4. `cuDNN 9.18.1 <https://developer.nvidia.com/cudnn>`__ or later.
+5. `cuDNN Frontend 1.31.0 <https://pypi.org/project/nvidia-cudnn-frontend/>`__ or later.
+6. `apache-tvm-ffi 0.1.12 <https://pypi.org/project/apache-tvm-ffi/>`__ or later.
+
+``libtransformer_engine.so`` uses the CPython 3.10+ Stable ABI to compile CuTeDSL kernels from C++ at
+runtime, so a standalone C++ executable that links it must also link ``libpython``. See
+``tests/cpp/CMakeLists.txt`` for an example.
+
+PyTorch and JAX cuDNN attention require ``nvidia-cudnn-frontend`` version
+1.31.0 or later. JAX builds pin the runtime dependency to the frontend version
+used for the build headers. The JAX extension and frontend Python package must
+use matching versions; rebuild the extension after upgrading that package.
 
 If the CUDA Toolkit headers are not available at runtime in a standard
 installation path, e.g. within `CUDA_HOME`, set
-`NVTE_CUDA_INCLUDE_PATH` in the environment.
+:envvar:`NVTE_CUDA_INCLUDE_DIR` in the environment.
+
+At import time, Transformer Engine searches for cuDNN, NVRTC, and cuRAND in
+explicitly configured paths first. For each library, its own ``*_HOME`` and
+``*_PATH`` variables (for example, ``CUDNN_HOME`` and ``CUDNN_PATH``) take
+precedence over ``CUDA_HOME`` and ``CUDA_PATH``. The loader then searches NVIDIA
+packages installed in the active Python environment, followed by
+``/usr/local/cuda`` and the dynamic linker's search paths.
 
 Transformer Engine in NGC Containers
 ------------------------------------
@@ -52,8 +70,8 @@ pip - from GitHub
 Additional Prerequisites
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
-1. [For PyTorch support] `PyTorch <https://pytorch.org/>`__ with GPU support.
-2. [For JAX support] `JAX <https://github.com/google/jax/>`__ with GPU support, version >= 0.4.7.
+1. [For PyTorch support] `PyTorch <https://pytorch.org/>`__ with GPU support, version >= 2.8.
+2. [For JAX support] `JAX <https://github.com/google/jax/>`__ with GPU support, version >= 0.5.3.
 
 Installation (stable release)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -122,6 +140,4 @@ To build the C++ extensions with debug symbols, e.g. with the `-g` flag:
 
   NVTE_BUILD_DEBUG=1 pip3 install --no-build-isolation .
 
-.. include:: ../README.rst
-   :start-after: troubleshooting-begin-marker-do-not-remove
-   :end-before: troubleshooting-end-marker-do-not-remove
+.. include:: troubleshooting.rst

@@ -9,6 +9,7 @@ import tempfile
 import subprocess
 import sys
 import pathlib
+from unittest.mock import patch
 
 sys.path.append(str(pathlib.Path(__file__).resolve().parent.parent))
 from utils import run_distributed
@@ -37,6 +38,7 @@ from transformer_engine.pytorch import (
     Float8BlockwiseQTensor,
     NVFP4Tensor,
     is_mxfp8_available,
+    MXFP8Quantizer,
     MXFP8Tensor,
 )
 from transformer_engine.pytorch.tensor.utils import (
@@ -914,6 +916,176 @@ def _test_cast_master_weights_to_nvfp4(dp_group, manual_post_all_gather_processi
         torch.testing.assert_close(loss_nvfp4, loss, atol=0, rtol=0)
 
 
+def _test_mxfp8_empty_master_shard(dp_group):
+    """One rank owns the whole master shard, every other rank passes None.
+
+    Wide FSDP sharding pads the parameter bucket, so a tail rank can own an empty shard of
+    every weight in it. Those ranks still join the amax all-reduce, so the packed amax
+    buffer they allocate has to match the dtype used by the ranks that do own data. This
+    used to raise UnboundLocalError before reaching the all-reduce.
+    """
+    rank = dist.get_rank(dp_group)
+    world_size = dist.get_world_size(dp_group)
+
+    for owner_rank in range(world_size):
+        # Same seed on every rank, so the model weight is identical to start with.
+        torch.manual_seed(1234)
+        torch.cuda.manual_seed(1234)
+        high_precision = torch.randn(128, 128, dtype=torch.bfloat16, device="cuda")
+        quantizer = MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+        model_weight = quantizer.make_empty((128, 128), dtype=torch.bfloat16, device="cuda")
+        quantizer.update_quantized(high_precision, model_weight)
+
+        if rank == owner_rank:
+            # Optimizers hold fp32 master weights; the cast to the model dtype happens inside.
+            master_weight = high_precision.to(torch.float32).reshape(-1)
+            start_offset = 0
+        else:
+            master_weight = None
+            start_offset = None
+
+        quantize_master_weights([model_weight], [master_weight], [start_offset], dp_group)
+
+        # The amax is reduced with MAX over the group and every rank computes its scales from
+        # the result, so the scales must agree even on the ranks that contributed nothing. A
+        # dtype disagreement in that collective shows up here (or hangs the reduction).
+        for scale_inv in (model_weight._rowwise_scale_inv, model_weight._columnwise_scale_inv):
+            gathered = [torch.empty_like(scale_inv) for _ in range(world_size)]
+            dist.all_gather(gathered, scale_inv, group=dp_group)
+            for other_rank, other in enumerate(gathered):
+                assert torch.equal(gathered[owner_rank], other), (
+                    f"MXFP8 scale_inv mismatch between rank {owner_rank} (owns the shard) and "
+                    f"rank {other_rank} (empty shard)"
+                )
+
+
+def _test_rowwise_master_cast(group, mixed, fragments):
+    rank = torch.distributed.get_rank(group)
+    world = torch.distributed.get_world_size(group)
+    shape = (160, 96)  # Both scale padding and non-tile-aligned logical shapes.
+    full = torch.linspace(-4, 7, 160 * 96, device="cuda").reshape(shape)
+    quantizers = [te.MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=True, columnwise=False)]
+    if mixed:
+        quantizers.append(te.MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=True, columnwise=True))
+    weights = [q(full.to(torch.bfloat16)) for q in quantizers]
+    pointers = [(w._rowwise_data.data_ptr(), w._rowwise_scale_inv.data_ptr()) for w in weights]
+    if world == 1:
+        lo, hi = 0, full.numel()
+    elif rank == 0:
+        lo, hi = 0, 17  # Split inside a 32-value block.
+    elif rank == 1:
+        lo, hi = 17, full.numel()
+    else:
+        lo, hi = 0, 0  # No master shard on tail ranks.
+    real_reduce = torch.distributed.all_reduce
+    reductions = []
+
+    def record_reduce(tensor, *args, **kwargs):
+        reductions.append((tensor.numel(), tensor.dtype))
+        return real_reduce(tensor, *args, **kwargs)
+
+    for step in range(2):
+        # Also exercise empty ranks in the existing two-rank CI launch.
+        if step == 1 and world > 1:
+            lo, hi = (0, full.numel()) if rank == 0 else (0, 0)
+        master = full + step * 0.25
+        shard = master.flatten()[lo:hi] if lo < hi else None
+        outputs = [
+            (
+                torch.empty(hi - lo, dtype=torch.uint8, device="cuda"),
+                torch.empty(hi - lo, dtype=torch.uint8, device="cuda") if i else None,
+            )
+            for i in range(len(weights))
+        ]
+        reductions.clear()
+        cast = quantize_master_weights if step == 0 else cast_master_weights_to_fp8
+        with patch("torch.distributed.all_reduce", side_effect=record_reduce):
+            cast(
+                weights,
+                [shard] * len(weights),
+                [lo if shard is not None else None] * len(weights),
+                group,
+                fsdp_shard_model_weights=outputs if fragments else None,
+            )
+        expected_amax = sum(w._rowwise_scale_inv.numel() for w in weights)
+        if mixed:
+            expected_amax += weights[1]._columnwise_scale_inv.numel()
+        # One all-reduce of one-byte E8M0 scales for all weights.
+        assert reductions == [(expected_amax, torch.uint8)]
+        for idx, (weight, quantizer) in enumerate(zip(weights, quantizers)):
+            expected = quantizer(master.to(torch.bfloat16))
+            for direction in ["rowwise", "columnwise"] if idx else ["rowwise"]:
+                data = getattr(weight, f"_{direction}_data")
+                actual = torch.zeros_like(data).flatten()
+                if lo < hi:
+                    src = (
+                        outputs[idx][direction == "columnwise"]
+                        if fragments
+                        else data.flatten()[lo:hi]
+                    )
+                    actual[lo:hi].copy_(src)
+                real_reduce(actual, op=torch.distributed.ReduceOp.MAX, group=group)
+                torch.testing.assert_close(
+                    actual.view(shape), getattr(expected, f"_{direction}_data"), rtol=0, atol=0
+                )
+                scale = getattr(weight, f"_{direction}_scale_inv")
+                ref = getattr(expected, f"_{direction}_scale_inv")
+                rows, cols = (160, 3) if direction == "rowwise" else (5, 96)
+                torch.testing.assert_close(scale[:rows, :cols], ref[:rows, :cols], rtol=0, atol=0)
+            assert pointers[idx] == (
+                weight._rowwise_data.data_ptr(),
+                weight._rowwise_scale_inv.data_ptr(),
+            )
+        assert weights[0]._columnwise_data is None
+        assert weights[0]._columnwise_scale_inv is None
+
+
+def _test_mxfp8_scale_reduce_exact(group):
+    """The scales reduced across ranks match quantizing the full weight, bit for bit.
+
+    Block amaxes span most of the E8M0 range, some blocks are all zeros, and the shards split
+    blocks so that a block's maximum is on either side of a rank boundary.
+    """
+    rank = dist.get_rank(group)
+    world_size = dist.get_world_size(group)
+    h, w = 256, 192
+    generator = torch.Generator(device="cuda").manual_seed(4321)
+    # Below about 2^-110, amax / 448 is an fp32 subnormal, which the one-shot quantize and the
+    # master-weight path do not encode the same way.
+    exponents = torch.randint(-100, 120, (h, w // 32), device="cuda", generator=generator)
+    full = torch.randn(h, w, device="cuda", generator=generator)
+    full = full * torch.exp2(exponents.float()).repeat_interleave(32, dim=1)
+    full[5] = 0  # All-zero rowwise blocks.
+    full[64:96, 32:64] = 0  # An all-zero columnwise tile.
+    cuts = [0] + [k * h * w // world_size + 13 * k for k in range(1, world_size)] + [h * w]
+    lo, hi = cuts[rank], cuts[rank + 1]
+    if world_size > 1:
+        # Blocks split by the first cut take their maximum from the lower rank (the element
+        # just below the cut) and, one row further down the same column tile, the upper rank.
+        cut_row, cut_col = divmod(cuts[1], w)
+        assert cut_col > 0 and cut_row % 32 != 31
+        full[cut_row, cut_col - 1] = 1e30
+        full[cut_row + 1, 0] = 1e30
+
+    quantizer = MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    model_weight = quantizer.make_empty((h, w), dtype=torch.bfloat16, device="cuda")
+    quantizer.update_quantized(torch.zeros(h, w, dtype=torch.bfloat16, device="cuda"), model_weight)
+    shard = full.flatten()[lo:hi]
+    quantize_master_weights([model_weight], [shard], [lo], group)
+
+    expected = quantizer(full.to(torch.bfloat16))
+    for direction, (rows, cols) in (("rowwise", (h, w // 32)), ("columnwise", (h // 32, w))):
+        scale = getattr(model_weight, f"_{direction}_scale_inv")
+        ref = getattr(expected, f"_{direction}_scale_inv")
+        torch.testing.assert_close(scale[:rows, :cols], ref[:rows, :cols], rtol=0, atol=0)
+        data = torch.zeros(h * w, dtype=torch.uint8, device="cuda")
+        data[lo:hi] = getattr(model_weight, f"_{direction}_data").flatten()[lo:hi]
+        dist.all_reduce(data, op=dist.ReduceOp.MAX, group=group)
+        torch.testing.assert_close(
+            data.view(h, w), getattr(expected, f"_{direction}_data"), rtol=0, atol=0
+        )
+
+
 def run_parallel_tests() -> None:
     """Run parallel tests"""
 
@@ -953,6 +1125,13 @@ def run_parallel_tests() -> None:
         for post_ag_processing in manual_post_all_gather_processings:
             _test_cast_master_weights_to_fp8(quantization, dp_group, post_ag_processing)
             _test_fsdp_cast_master_weights_to_fp8(quantization, dp_group, post_ag_processing)
+    if is_mxfp8_available():
+        print("starting mxfp8 empty master shard test")
+        _test_mxfp8_empty_master_shard(dp_group)
+        _test_mxfp8_scale_reduce_exact(dp_group)
+        for mixed in (False, True):
+            for fragments in (False, True):
+                _test_rowwise_master_cast(dp_group, mixed, fragments)
     nvfp4_available, _ = is_nvfp4_available(return_reason=True)
     if nvfp4_available:
         print("starting cast master weights to nvfp4 test")

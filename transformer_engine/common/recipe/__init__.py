@@ -3,6 +3,7 @@
 # See LICENSE for license information.
 
 """This module provides predefined FP8 recipes."""
+
 from __future__ import annotations
 import abc
 import os
@@ -10,7 +11,6 @@ from enum import Enum
 from typing import Any, Literal, Optional, Union, Callable, NamedTuple
 from dataclasses import field
 from pydantic.dataclasses import dataclass
-
 
 _BACKWARD_OVERRIDES = (None, "high_precision", "dequantized")
 _NVFP4_4OVER6_SCOPES = ("none", "weights", "activations", "all")
@@ -28,26 +28,29 @@ class _FormatHelper(NamedTuple):
 
 class Format(Enum):
     """
-    Supported FP8 formats.
-    Supported FP4 formats.
+    Low precision data formats.
 
     Values
     ------
     E2M1 :
-          All FP4 tensors are in e2m1 format
+          FP4 type with e2m1 format
     E4M3 :
-          All FP8 tensors are in e4m3 format
+          FP8 type with e4m3 format
     E5M2 :
-          All FP8 tensors are in e5m2 format
+          FP8 type with e5m2 format
     HYBRID :
             FP8 tensors in the forward pass are in e4m3 format,
             FP8 tensors in the backward pass are in e5m2 format
+    UE5M3 :
+          FP8 type with ue5m3 format
+
     """
 
     E2M1 = _FormatHelper(max_fwd=6, max_bwd=6)
     E4M3 = _FormatHelper(max_fwd=448, max_bwd=448)
     E5M2 = _FormatHelper(max_fwd=57344, max_bwd=57344)
     HYBRID = _FormatHelper(max_fwd=E4M3.max_fwd, max_bwd=E5M2.max_bwd)
+    UE5M3 = _FormatHelper(max_fwd=114688, max_bwd=114688)
 
 
 @dataclass(frozen=True)
@@ -115,10 +118,27 @@ class Recipe:
     _cached_repr: Optional[str] = None
 
     def __setattr__(self, name: str, value: Any) -> None:
-        # Invalidate the cached repr on any attribute mutation.
+        # Invalidate the cached repr on any attribute mutation. Track public
+        # attributes added outside the recipe's declared dataclass fields.
         if name != "_cached_repr":
             object.__setattr__(self, "_cached_repr", None)
+            if not name.startswith("_") and name not in getattr(
+                type(self), "__dataclass_fields__", {}
+            ):
+                extra_attrs = self.__dict__.get("_extra_attrs")
+                if extra_attrs is None:
+                    extra_attrs = set()
+                    object.__setattr__(self, "_extra_attrs", extra_attrs)
+                extra_attrs.add(name)
         object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        object.__delattr__(self, name)
+        if name != "_cached_repr":
+            object.__setattr__(self, "_cached_repr", None)
+            extra_attrs = self.__dict__.get("_extra_attrs")
+            if extra_attrs is not None:
+                extra_attrs.discard(name)
 
     @abc.abstractmethod
     def _make_repr(self) -> str:
@@ -130,7 +150,15 @@ class Recipe:
 
     def __repr__(self) -> str:
         if self._cached_repr is None:
-            self._cached_repr = self._make_repr()
+            recipe_repr = self._make_repr()
+            extra_attrs = self.__dict__.get("_extra_attrs")
+            if extra_attrs:
+                extras = ", ".join(
+                    f"{name}={getattr(self, name)!r}" for name in sorted(extra_attrs)
+                )
+                separator = "" if recipe_repr.endswith(", ") else ", "
+                recipe_repr += f"{separator}{extras}"
+            self._cached_repr = recipe_repr
         return self._cached_repr
 
     @classmethod
@@ -261,7 +289,7 @@ class DelayedScaling(Recipe):
     backward_override: Optional[str] = os.getenv("NVTE_BACKWARD_OVERRIDE", None)
 
     def __post_init__(self) -> None:
-        assert self.fp8_format != Format.E5M2, "Pure E5M2 training is not supported."
+        assert self.fp8_format in (Format.E4M3, Format.HYBRID), "Unsupported FP8 format."
         assert (
             self.backward_override in _BACKWARD_OVERRIDES
         ), "NVTE_BACKWARD_OVERRIDE must be unset or one of: 'high_precision', 'dequantized'."
@@ -301,21 +329,29 @@ class Float8CurrentScaling(Recipe):
 
     use_power_2_scales: bool = os.getenv("NVTE_FP8_CURRENT_SCALING_POWER_2_SCALES", "0") == "1"
     fp8_format: Format = Format.HYBRID
-    fp8_quant_fwd_inp = QParams(power_2_scale=use_power_2_scales, amax_epsilon=0.0)
-    fp8_quant_fwd_weight = QParams(power_2_scale=use_power_2_scales, amax_epsilon=0.0)
-    fp8_quant_bwd_grad = QParams(power_2_scale=use_power_2_scales, amax_epsilon=0.0)
     fp8_gemm_fprop: MMParams = MMParams(use_split_accumulator=False)
     fp8_gemm_dgrad: MMParams = MMParams(use_split_accumulator=True)
     fp8_gemm_wgrad: MMParams = MMParams(use_split_accumulator=True)
     fp8_dpa: bool = False
     fp8_mha: bool = False
     backward_override: Optional[str] = os.getenv("NVTE_BACKWARD_OVERRIDE", None)
+    fp8_quant_fwd_inp: QParams = field(init=False, repr=False, compare=False)
+    fp8_quant_fwd_weight: QParams = field(init=False, repr=False, compare=False)
+    fp8_quant_bwd_grad: QParams = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        assert self.fp8_format != Format.E5M2, "Pure E5M2 training is not supported."
+        assert self.fp8_format in (Format.E4M3, Format.HYBRID), "Unsupported FP8 format."
         assert (
             self.backward_override in _BACKWARD_OVERRIDES
         ), "NVTE_BACKWARD_OVERRIDE must be unset or one of: 'high_precision', 'dequantized'."
+        self.fp8_quant_fwd_inp = QParams(power_2_scale=self.use_power_2_scales, amax_epsilon=0.0)
+        self.fp8_quant_fwd_weight = QParams(power_2_scale=self.use_power_2_scales, amax_epsilon=0.0)
+        self.fp8_quant_bwd_grad = QParams(power_2_scale=self.use_power_2_scales, amax_epsilon=0.0)
+
+    def __setstate__(self, state) -> None:
+        self.__dict__.update(state)
+        if "fp8_quant_fwd_inp" not in state:
+            self.__post_init__()
 
     def _make_repr(self) -> str:
         return (
@@ -361,6 +397,8 @@ class MXFP8BlockScaling(Recipe):
             `high_precision` keeps original high-precision operands for backward,
             and `dequantized` dequantizes saved operands to the active high-precision
             compute dtype (e.g. BF16/FP16/FP32) for backward.
+    enable_2d_quantization : bool, default = False
+                If set to `True`, 2D block scaling is used for weight tensors.
     """
 
     margin: int = 0
@@ -368,9 +406,10 @@ class MXFP8BlockScaling(Recipe):
     fp8_dpa: bool = False
     fp8_mha: bool = False
     backward_override: Optional[str] = os.getenv("NVTE_BACKWARD_OVERRIDE", None)
+    enable_2d_quantization: bool = False
 
     def __post_init__(self) -> None:
-        assert self.fp8_format != Format.E5M2, "Pure E5M2 training is not supported."
+        assert self.fp8_format in (Format.E4M3, Format.HYBRID), "Unsupported FP8 format."
         assert (
             self.backward_override in _BACKWARD_OVERRIDES
         ), "NVTE_BACKWARD_OVERRIDE must be unset or one of: 'high_precision', 'dequantized'."
@@ -380,7 +419,8 @@ class MXFP8BlockScaling(Recipe):
             f"recipe_type={self.__class__.__name__}, "
             f"margin={self.margin}, "
             f"format={str(self.fp8_format).split('.')[1]}, "
-            f"backward_override={self.backward_override}"
+            f"backward_override={self.backward_override}, "
+            f"enable_2d_quantization={self.enable_2d_quantization}"
         )
 
 
@@ -403,6 +443,13 @@ class Float8BlockScaling(Recipe):
 
     NOTE: To relax the default constraint that scales be powers of 2, set env variable
     NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1 to override it for the recipe defaults.
+    This is only supported on Hopper; Blackwell and newer require power-of-2 scales.
+
+    NOTE: FP8 block scaling requires split accumulation for numerical accuracy, so
+    ``fp8_gemm_fprop``/``fp8_gemm_dgrad``/``fp8_gemm_wgrad`` all fix
+    ``use_split_accumulator=True`` (enforced in ``__post_init__``). The fused grouped
+    GEMM path (GroupedLinear) always uses split accumulation for FP8 block scaling and
+    ignores any caller- or recipe-supplied ``use_split_accumulator`` value.
 
     Parameters
     ----------
@@ -419,9 +466,6 @@ class Float8BlockScaling(Recipe):
     use_f32_scales: bool = os.getenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", "0") == "1"
 
     fp8_format: Format = Format.E4M3
-    fp8_quant_fwd_inp = QParams(power_2_scale=not use_f32_scales, amax_epsilon=0.0)
-    fp8_quant_fwd_weight = QParams(power_2_scale=not use_f32_scales, amax_epsilon=0.0)
-    fp8_quant_bwd_grad = QParams(power_2_scale=not use_f32_scales, amax_epsilon=0.0)
     x_block_scaling_dim: int = 1
     w_block_scaling_dim: int = 2
     grad_block_scaling_dim: int = 1
@@ -431,6 +475,9 @@ class Float8BlockScaling(Recipe):
     fp8_dpa: bool = False
     fp8_mha: bool = False
     backward_override: Optional[str] = os.getenv("NVTE_BACKWARD_OVERRIDE", None)
+    fp8_quant_fwd_inp: QParams = field(init=False, repr=False, compare=False)
+    fp8_quant_fwd_weight: QParams = field(init=False, repr=False, compare=False)
+    fp8_quant_bwd_grad: QParams = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         assert self.x_block_scaling_dim in [1, 2], "Only 1D or 2D blocks supported for x"
@@ -451,10 +498,18 @@ class Float8BlockScaling(Recipe):
         assert (
             not self.fp8_dpa and not self.fp8_mha
         ), "FP8 attention is not supported for Float8BlockScaling."
-        assert self.fp8_format != Format.E5M2, "Pure E5M2 training is not supported."
+        assert self.fp8_format in (Format.E4M3, Format.HYBRID), "Unsupported FP8 format."
         assert (
             self.backward_override in _BACKWARD_OVERRIDES
         ), "NVTE_BACKWARD_OVERRIDE must be unset or one of: 'high_precision', 'dequantized'."
+        self.fp8_quant_fwd_inp = QParams(power_2_scale=not self.use_f32_scales, amax_epsilon=0.0)
+        self.fp8_quant_fwd_weight = QParams(power_2_scale=not self.use_f32_scales, amax_epsilon=0.0)
+        self.fp8_quant_bwd_grad = QParams(power_2_scale=not self.use_f32_scales, amax_epsilon=0.0)
+
+    def __setstate__(self, state) -> None:
+        self.__dict__.update(state)
+        if "fp8_quant_fwd_inp" not in state:
+            self.__post_init__()
 
     def _make_repr(self) -> str:
         return (
@@ -521,9 +576,17 @@ class NVFP4BlockScaling(Recipe):
     disable_2d_quantization : bool, default = False
              If set to `True`, 1D block scaling with block size 16 is used for all tensors.
     row_scaled_activation : bool, default = False
-             If set to `True`, forward activation quantizers emit row-scaled
-             NVFP4 tensors. In this mode, rowwise ``amax`` metadata is stored
-             as a vector with one FP32 value per tensor row.
+             If set to `True`, activations and gradients are quantized to
+             row-scaled NVFP4, where the per-tensor ``amax`` is replaced by one
+             ``amax`` per tensor row (rowwise) and per tensor column
+             (columnwise). Sequence parallelism, Userbuffers communication
+             overlap, and ``te.ops.GroupedLinear`` are not supported.
+    row_scaled_weight : bool, default = False
+             If set to `True`, weights are quantized to row-scaled NVFP4.
+             Requires ``disable_2d_quantization=True`` and BF16 weights with
+             both dimensions divisible by 32. The restrictions of
+             ``row_scaled_activation`` apply. 4over6 on weights and casting
+             master weights with ``quantize_master_weights`` are not supported.
     nvfp4_4over6 : {'none', 'weights', 'activations', 'all'}, default = 'none'
              Enable 4over6 adaptive NVFP4 block scaling for selected tensor
              scopes. For each selected FP4 block, quantization compares
@@ -551,6 +614,7 @@ class NVFP4BlockScaling(Recipe):
     )
     disable_2d_quantization: bool = os.getenv("NVTE_NVFP4_DISABLE_2D_QUANTIZATION", "0") == "1"
     row_scaled_activation: bool = os.getenv("NVTE_NVFP4_ROW_SCALED_ACTIVATION", "0") == "1"
+    row_scaled_weight: bool = os.getenv("NVTE_NVFP4_ROW_SCALED_WEIGHT", "0") == "1"
     nvfp4_4over6: str = os.getenv("NVTE_NVFP4_4OVER6", "none")
     nvfp4_4over6_e4m3_use_256: str = os.getenv("NVTE_NVFP4_4OVER6_E4M3_USE_256", "all")
     nvfp4_4over6_err_mode: str = os.getenv("NVTE_NVFP4_4OVER6_ERR_MODE", "MAE").upper()
@@ -562,10 +626,16 @@ class NVFP4BlockScaling(Recipe):
     fp8_dpa: bool = False
     fp8_mha: bool = False
     backward_override: Optional[str] = os.getenv("NVTE_BACKWARD_OVERRIDE", None)
+    fp4_quant_fwd_inp: QParams = field(init=False, repr=False, compare=False)
+    fp4_quant_fwd_weight: QParams = field(init=False, repr=False, compare=False)
+    fp4_quant_bwd_grad: QParams = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         assert self.fp4_format == Format.E2M1, "Only E2M1 is supported for NVFP4 scaling"
-        assert self.fp8_format == Format.E4M3, "Only E4M3 is supported for NVFP4 scaling"
+        assert self.fp8_format in (
+            Format.E4M3,
+            Format.UE5M3,
+        ), "Unsupported format for NVFP4 scaling."
         assert (
             self.backward_override in _BACKWARD_OVERRIDES
         ), "NVTE_BACKWARD_OVERRIDE must be unset or one of: 'high_precision', 'dequantized'."
@@ -578,6 +648,13 @@ class NVFP4BlockScaling(Recipe):
         assert (
             self.nvfp4_4over6_err_mode in _NVFP4_4OVER6_ERR_MODES
         ), "NVTE_NVFP4_4OVER6_ERR_MODE must be one of: 'MAE', 'MSE'."
+        assert not (
+            self.row_scaled_weight and self.nvfp4_4over6 in ("weights", "all")
+        ), "Row-scaled NVFP4 weights (row_scaled_weight=True) do not support 4over6."
+        assert not (self.row_scaled_weight and not self.disable_2d_quantization), (
+            "Row-scaled NVFP4 weights (row_scaled_weight=True) do not support 2D quantization. "
+            "Set disable_2d_quantization=True."
+        )
 
         # Quantization params
         # Note: RHT is currently only applied to column-wise usage so that
@@ -606,7 +683,9 @@ class NVFP4BlockScaling(Recipe):
             f"fp8_dpa={self.fp8_dpa}, "
             f"fp8_mha={self.fp8_mha}, "
             f"backward_override={self.backward_override}, "
+            f"disable_rht={self.disable_rht}, "
             f"row_scaled_activation={self.row_scaled_activation}, "
+            f"row_scaled_weight={self.row_scaled_weight}, "
             f"nvfp4_4over6={self.nvfp4_4over6}, "
             f"nvfp4_4over6_e4m3_use_256={self.nvfp4_4over6_e4m3_use_256}, "
             f"nvfp4_4over6_err_mode={self.nvfp4_4over6_err_mode}, "
@@ -629,12 +708,17 @@ class CustomRecipe(Recipe):
     ----------
     qfactory : Callable
         Factory callable that returns a quantizer instance *or* a
-        ``QuantizerRequest`` subclass for a given ``QuantizerRole``.
+        ``QuantizerRequest`` subclass for a given optional ``QuantizerRole``.
         The callable is invoked as::
 
             qfactory(
-                role: QuantizerRole,
+                role: Optional[QuantizerRole],
             ) -> Union[Quantizer, QuantizerRequest]
+
+        Boundary slots may provide ``None`` or a role with empty fields. The
+        factory must return a valid object for every call. Return an
+        ``IdentityQuantizer`` for an intentional high-precision slot instead
+        of returning ``None``.
 
         ``QuantizerRole`` is a frozen dataclass with the following fields:
 
@@ -653,13 +737,22 @@ class CustomRecipe(Recipe):
 
         See ``transformer_engine.pytorch.quantization.QuantizerRole``
         and ``transformer_engine.pytorch.quantization.DelayedScalingRequest``
-        for full documentation.
+        for API details. See :ref:`heterogeneous-quantization-recipes` for
+        construction rules and direction mapping.
 
     backward_override : {None, 'high_precision', 'dequantized'}, default = None
         Backward precision mode. None does not modify backward behavior,
         `high_precision` keeps original high-precision operands for backward,
         and `dequantized` dequantizes saved operands to the active high-precision
         compute dtype (e.g. BF16/FP16/FP32) for backward.
+    quantization_alignment : int, default = 128
+        Conservative recipe-wide fallback used by automatic padding for grouped operations.
+        This must be at least the largest alignment required by any quantizer
+        that ``qfactory`` may return for a grouped operation, across all roles
+        and module names. The default of 128 safely supports all current TE
+        formats. It can be lowered when the factory's full output space is known;
+        for example, a factory restricted to MXFP8 may use 32.
+        Automatic padding reads this value without invoking ``qfactory``.
     """
 
     qfactory: Callable[..., Any]
@@ -672,15 +765,19 @@ class CustomRecipe(Recipe):
     fp8_dpa: bool = False
     fp8_mha: bool = False
     backward_override: Optional[str] = os.getenv("NVTE_BACKWARD_OVERRIDE", None)
+    quantization_alignment: int = 128
 
     def __post_init__(self) -> None:
         assert (
             self.backward_override in _BACKWARD_OVERRIDES
         ), "NVTE_BACKWARD_OVERRIDE must be unset or one of: 'high_precision', 'dequantized'."
+        if self.quantization_alignment <= 0:
+            raise ValueError("CustomRecipe quantization_alignment must be positive.")
 
     def _make_repr(self) -> str:
         return (
             f"recipe_type={self.__class__.__name__}, "
             f"qfactory={self.qfactory}, "
-            f"backward_override={self.backward_override}"
+            f"backward_override={self.backward_override}, "
+            f"quantization_alignment={self.quantization_alignment}"
         )

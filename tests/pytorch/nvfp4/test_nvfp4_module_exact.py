@@ -6,8 +6,8 @@ import pytest
 import torch
 import transformer_engine.pytorch as te
 from transformer_engine.common import recipe
-from transformer_engine.pytorch.custom_recipes import quantization_ref_nvfp4
-from transformer_engine.pytorch.custom_recipes import utils
+from transformer_engine.pytorch.custom_recipes import reference_nvfp4
+from transformer_engine.pytorch.custom_recipes import reference_utils
 
 
 recipe_available, reason_for_no_recipe = te.is_nvfp4_available(return_reason=True)
@@ -53,7 +53,31 @@ class GetRecipes:
         return nvfp4_recipe
 
     @staticmethod
-    def nvfp4_recipe_to_test(with_rht: bool = False, with_2d_quantization: bool = False):
+    def nvfp4_row_scaled(
+        with_rht: bool = False,
+        with_2d_quantization: bool = False,
+        row_scaled_weight: bool = False,
+    ):
+        nvfp4_recipe = recipe.NVFP4BlockScaling()
+        nvfp4_recipe.fp4_quant_fwd_inp = recipe.QParams(random_hadamard_transform=with_rht)
+        nvfp4_recipe.fp4_quant_fwd_weight = recipe.QParams(fp4_2d_quantization=with_2d_quantization)
+        nvfp4_recipe.fp4_quant_bwd_grad = recipe.QParams(random_hadamard_transform=with_rht)
+        # Emit row-scaled (per-token) NVFP4 for the forward activation. In a
+        # training Linear this also drives the row-scaled columnwise (transpose)
+        # of the activation that the wgrad GEMM consumes in the backward pass.
+        nvfp4_recipe.row_scaled_activation = True
+        nvfp4_recipe.row_scaled_weight = row_scaled_weight
+        return nvfp4_recipe
+
+    @staticmethod
+    def nvfp4_recipe_to_test(
+        with_rht: bool = False,
+        with_2d_quantization: bool = False,
+        row_scaled: bool = False,
+        row_scaled_weight: bool = False,
+    ):
+        if row_scaled:
+            return GetRecipes.nvfp4_row_scaled(with_rht, with_2d_quantization, row_scaled_weight)
         if with_rht and with_2d_quantization:
             return GetRecipes.nvfp4_rht_and_2d_quantization()
         elif with_rht:
@@ -64,7 +88,12 @@ class GetRecipes:
             return GetRecipes.nvfp4_vanilla()
 
 
-def get_nvfp4_quantizer_factory(with_rht: bool = False, with_2d_quantization: bool = False):
+def get_nvfp4_quantizer_factory(
+    with_rht: bool = False,
+    with_2d_quantization: bool = False,
+    row_scaled: bool = False,
+    row_scaled_weight: bool = False,
+):
     """
     Create a quantizer factory for NVFP4 reference implementation.
 
@@ -85,8 +114,8 @@ def get_nvfp4_quantizer_factory(with_rht: bool = False, with_2d_quantization: bo
     # qfactory, so we return a valid quantizer for those slots; it is harmless because
     # the GEMM outputs in the high-precision activation dtype, not in NVFP4.
     def _default_quantizer():
-        return quantization_ref_nvfp4.NVFP4QuantizerRef(
-            dtype=utils.Fp4Formats.E2M1,
+        return reference_nvfp4.NVFP4QuantizerRef(
+            dtype=reference_utils.Fp4Formats.E2M1,
             quant_tile_shape=(1, 16),
             pow_2_scales=False,
             with_rht=with_rht,
@@ -96,16 +125,29 @@ def get_nvfp4_quantizer_factory(with_rht: bool = False, with_2d_quantization: bo
         if role is None:
             return _default_quantizer()
         if role.tensor_type == "input":
-            return _default_quantizer()
+            return reference_nvfp4.NVFP4QuantizerRef(
+                dtype=reference_utils.Fp4Formats.E2M1,
+                quant_tile_shape=(1, 16),
+                pow_2_scales=False,
+                with_rht=with_rht,
+                row_scaled_nvfp4=row_scaled,
+            )
         if role.tensor_type == "weight":
-            return quantization_ref_nvfp4.NVFP4QuantizerRef(
-                dtype=utils.Fp4Formats.E2M1,
+            return reference_nvfp4.NVFP4QuantizerRef(
+                dtype=reference_utils.Fp4Formats.E2M1,
                 quant_tile_shape=(16, 16) if with_2d_quantization else (1, 16),
                 pow_2_scales=False,
                 with_rht=False,
+                row_scaled_nvfp4=row_scaled_weight,
             )
         if role.tensor_type == "grad_output":
-            return _default_quantizer()
+            return reference_nvfp4.NVFP4QuantizerRef(
+                dtype=reference_utils.Fp4Formats.E2M1,
+                quant_tile_shape=(1, 16),
+                pow_2_scales=False,
+                with_rht=with_rht,
+                row_scaled_nvfp4=row_scaled,
+            )
         return _default_quantizer()
 
     return factory
@@ -117,6 +159,23 @@ def reset_rng_states():
     torch.cuda.manual_seed(seed)
 
 
+def assert_close_relative(name: str, native, ref, step: int, rel_tol: float) -> None:
+    """Compare two tensors by relative Frobenius-norm error.
+
+    Used for the row-scaled NVFP4 path, where native (cuBLAS + post-scale) and the
+    dequantized reference (torch matmul) share the same 4-bit quantization error but
+    differ at the kernel/impl level (accumulation order, post-scaling). The relative
+    error therefore stays small even though the absolute NVFP4 error is large.
+    """
+    if native is None or ref is None:
+        return
+    ref_f = ref.detach().float()
+    diff = (native.detach().float() - ref_f).norm().item()
+    denom = ref_f.norm().item()
+    rel = diff / denom if denom > 0 else diff
+    assert rel <= rel_tol, f"{name} relative error {rel:.5f} > {rel_tol} at step {step}"
+
+
 def check_nvfp4_module_versus_reference(
     module_class,
     in_features: int,
@@ -126,6 +185,9 @@ def check_nvfp4_module_versus_reference(
     num_steps: int = 1,
     with_rht: bool = False,
     with_2d_quantization: bool = False,
+    row_scaled: bool = False,
+    row_scaled_weight: bool = False,
+    rel_tol: float = None,
 ):
     """
     Compare native NVFP4 module against reference implementation.
@@ -137,6 +199,11 @@ def check_nvfp4_module_versus_reference(
         bias: Whether to use bias
         x_dtype: Input tensor dtype
         num_steps: Number of forward/backward steps to test
+        row_scaled: Enable row-scaled (per-token) NVFP4 activation quantization,
+            exercising the row-scaled columnwise (transpose) path consumed by wgrad.
+        row_scaled_weight: Enable row-scaled NVFP4 weight quantization (requires row_scaled).
+        rel_tol: If set, compare tensors by relative Frobenius-norm error instead of
+            the default bitwise-tight ``assert_close`` (used for the row-scaled path).
     """
     device = "cuda"
     batch_size = 32
@@ -203,8 +270,12 @@ def check_nvfp4_module_versus_reference(
             ref_module.layer_norm_bias.copy_(native_module.layer_norm_bias)
 
     # Create recipes for native and reference implementations
-    nvfp4_recipe = GetRecipes.nvfp4_recipe_to_test(with_rht, with_2d_quantization)
-    nvfp4_ref_factory = get_nvfp4_quantizer_factory(with_rht, with_2d_quantization)
+    nvfp4_recipe = GetRecipes.nvfp4_recipe_to_test(
+        with_rht, with_2d_quantization, row_scaled, row_scaled_weight
+    )
+    nvfp4_ref_factory = get_nvfp4_quantizer_factory(
+        with_rht, with_2d_quantization, row_scaled, row_scaled_weight
+    )
     nvfp4_ref_recipe = recipe.CustomRecipe(qfactory=nvfp4_ref_factory)
 
     # Training loop comparison
@@ -278,6 +349,22 @@ def check_nvfp4_module_versus_reference(
     for step in range(num_steps):
         native_out = native_outputs[step]
         ref_out = ref_outputs[step]
+
+        if rel_tol is not None:
+            # Row-scaled path: native cuBLAS + post-scale vs dequantized torch
+            # reference share the same 4-bit error, so compare by relative norm.
+            assert_close_relative("Output", native_out["output"], ref_out["output"], step, rel_tol)
+            assert_close_relative(
+                "Input gradient", native_out["input_grad"], ref_out["input_grad"], step, rel_tol
+            )
+            assert_close_relative(
+                "Weight gradient", native_out["weight_grad"], ref_out["weight_grad"], step, rel_tol
+            )
+            if bias:
+                assert_close_relative(
+                    "Bias gradient", native_out["bias_grad"], ref_out["bias_grad"], step, rel_tol
+                )
+            continue
 
         # Compare outputs
         torch.testing.assert_close(
@@ -365,6 +452,90 @@ def test_nvfp4_linear_versus_reference(
         with_rht=with_rht,
         with_2d_quantization=with_2d_quantization,
     )
+
+
+@pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
+@pytest.mark.parametrize(
+    "in_features, out_features",
+    [
+        (128, 256),
+        (256, 128),
+        (512, 512),
+        (768, 3072),
+    ],
+)
+@pytest.mark.parametrize("num_steps", [1, 3], ids=["single_step", "multi_step"])
+@pytest.mark.parametrize("with_rht", [False, True], ids=["no_rht", "with_rht"])
+@pytest.mark.parametrize(
+    "weight_scaling", ["per_tensor_1d", "per_tensor_2d", "row_scaled_1d"], ids=lambda s: f"w_{s}"
+)
+@pytest.mark.parametrize(
+    "module_class", [te.Linear, te.LayerNormLinear], ids=["Linear", "LayerNormLinear"]
+)
+def test_nvfp4_linear_row_scaled_versus_reference(
+    in_features: int,
+    out_features: int,
+    num_steps: int,
+    with_rht: bool,
+    weight_scaling: str,
+    module_class,
+):
+    """End-to-end row-scaled (per-token) NVFP4 Linear forward + backward.
+
+    Exercises the row-scaled columnwise (transpose) activation quantization that
+    this PR unblocks: the forward activation is quantized row-scaled with both
+    rowwise (fprop) and columnwise (wgrad) directions, so ``backward()`` drives the
+    new transpose path through the wgrad GEMM. Compared against the dequantized
+    reference quantizer by relative norm (both share the same 4-bit error).
+    """
+    check_nvfp4_module_versus_reference(
+        module_class=module_class,
+        in_features=in_features,
+        out_features=out_features,
+        bias=False,
+        x_dtype=torch.bfloat16,
+        num_steps=num_steps,
+        with_rht=with_rht,
+        with_2d_quantization=weight_scaling == "per_tensor_2d",
+        row_scaled=True,
+        row_scaled_weight=weight_scaling == "row_scaled_1d",
+        rel_tol=2e-2,
+    )
+
+
+@pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
+@pytest.mark.parametrize("name", ["Linear", "GroupedLinear"])
+def test_nvfp4_row_scaled_save_original_input(name: str):
+    """Row-scaled NVFP4 falls back to saving the quantized input for wgrad."""
+    reset_rng_states()
+    kwargs = dict(params_dtype=torch.bfloat16, device="cuda")
+
+    def make(save_original_input):
+        if name == "Linear":
+            return te.Linear(512, 1024, save_original_input=save_original_input, **kwargs)
+        return te.GroupedLinear(4, 512, 1024, save_original_input=save_original_input, **kwargs)
+
+    state = make(False).state_dict()
+    x = torch.randn(2048, 512, device="cuda", dtype=torch.bfloat16)
+    dy = torch.randn(2048, 1024, device="cuda", dtype=torch.bfloat16)
+    args = ([512, 256, 0, 1280],) if name == "GroupedLinear" else ()
+    nvfp4_recipe = recipe.NVFP4BlockScaling(
+        row_scaled_activation=True, disable_stochastic_rounding=True
+    )
+
+    results = []
+    for save_original_input in (False, True):
+        module = make(save_original_input)
+        module.load_state_dict(state)
+        inp = x.clone().requires_grad_(True)
+        with te.autocast(enabled=True, recipe=nvfp4_recipe):
+            y = module(inp, *args)
+        y.backward(dy)
+        results.append([y, inp.grad] + [p.grad for p in module.parameters()])
+
+    for native, ref in zip(*results):
+        assert torch.isfinite(native).all()
+        torch.testing.assert_close(native, ref, atol=0, rtol=0)
 
 
 def check_nvfp4_layernorm_linear_versus_reference(
