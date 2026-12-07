@@ -48,6 +48,7 @@ from ..quantize import (
     GroupedNoScaleTensor,
     get_rht_matrix,
     QuantizeLayout,
+    is_scaling_mode_supported,
 )
 
 __all__ = [
@@ -57,6 +58,14 @@ __all__ = [
     "grouped_requantize",
     "grouped_dbias",
 ]
+
+
+def _check_mxfp8_support(scaling_mode):
+    """Reject unsupported MXFP8 before dispatching a kernel or reference fallback."""
+    if scaling_mode.is_mxfp8_scaling:
+        supported, reason = is_scaling_mode_supported(scaling_mode)
+        if not supported:
+            raise ValueError(reason)
 
 
 class BaseDBiasQuantizePrimitive(BasePrimitive):
@@ -813,6 +822,8 @@ def _quantize_dbias_impl(
             dbias = _jax_dbias(x.data, dtype=dq_dtype, flatten_axis=flatten_axis)
         return x, dbias
 
+    _check_mxfp8_support(quantizer.scaling_mode)
+
     # If TE/common custom quantize op is disabled, or if quantizer layout is COLWISE,
     # fall back on the native-JAX quantize implementation
     PrimitiveClass = DBiasQuantizePrimitive if is_dbias else QuantizePrimitive
@@ -1337,6 +1348,8 @@ def grouped_quantize(
             last_dims=None,
             original_shape=x.shape,
         )
+
+    _check_mxfp8_support(quantizer.scaling_mode)
 
     # TODO(Phuong): add support for flatten_axis = -2
     assert flatten_axis in (
