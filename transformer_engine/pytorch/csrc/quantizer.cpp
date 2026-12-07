@@ -2714,7 +2714,9 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
   }
 
   // Compute amax.
-  if (this->with_rht) {
+  if (!compute_amax || this->disable_second_level_scale || row_scaled_nvfp4) {
+    // Amax compute isn't needed
+  } else if (this->with_rht) {
     if (input.dtype() != DType::kBFloat16) {
       NVTE_ERROR("RHT is only supported for bfloat16 input, got dtype enum value ",
                  static_cast<int>(input.dtype()));
@@ -2723,12 +2725,10 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
       // We need:
       // 1. Rowwise amax = amax for input
       // 2. Columnwise amax = amax for RHT(input.t)
-      if (compute_amax && !row_scaled_nvfp4 && !this->disable_second_level_scale) {
-        NVTE_SCOPED_GIL_RELEASE({
-          nvte_hadamard_transform_amax(input.data(), kernel_out.data(), 0,
-                                       this->rht_matrix_random_sign_mask_t, stream);
-        });
-      }
+      NVTE_SCOPED_GIL_RELEASE({
+        nvte_hadamard_transform_amax(input.data(), kernel_out.data(), 0,
+                                     this->rht_matrix_random_sign_mask_t, stream);
+      });
     } else {
       // raise error since it's not supported yet
       NVTE_ERROR(
@@ -2736,23 +2736,19 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
           "Use with_post_rht_amax=true instead.");
     }
   } else {  // Without RHT
-    if (compute_amax && !row_scaled_nvfp4 && !this->disable_second_level_scale) {
-      // Amax pointers
-      auto rowwise_amax_ptr = kernel_out.get_amax().data_ptr;
-      auto columnwise_amax_ptr = kernel_out.get_columnwise_amax().data_ptr;
-      void* amax_ptr = rowwise_amax_ptr != nullptr ? rowwise_amax_ptr : columnwise_amax_ptr;
-      NVTE_CHECK(amax_ptr != nullptr, "Could not find amax pointer");
+    // Amax pointers
+    auto rowwise_amax_ptr = kernel_out.get_amax().data_ptr;
+    auto columnwise_amax_ptr = kernel_out.get_columnwise_amax().data_ptr;
+    void* amax_ptr = rowwise_amax_ptr != nullptr ? rowwise_amax_ptr : columnwise_amax_ptr;
+    NVTE_CHECK(amax_ptr != nullptr, "Could not find amax pointer");
 
-      // Compute amax of input tensor. When both the row-wise and the column-wise amax are
-      // allocated, the amax kernel updates both (identical values)
-      kernel_out.set_amax(amax_ptr, DType::kFloat32, std::vector<size_t>{1});
-      NVTE_SCOPED_GIL_RELEASE({
-        nvte_compute_amax_with_config(input.data(), kernel_out.data(), quant_config, stream);
-      });
-      kernel_out.set_amax(rowwise_amax_ptr, DType::kFloat32, std::vector<size_t>{1});
-    }
+    // Compute amax of input tensor. When both the row-wise and the column-wise amax are
+    // allocated, the amax kernel updates both (identical values)
+    kernel_out.set_amax(amax_ptr, DType::kFloat32, std::vector<size_t>{1});
+    NVTE_SCOPED_GIL_RELEASE(
+        { nvte_compute_amax_with_config(input.data(), kernel_out.data(), quant_config, stream); });
+    kernel_out.set_amax(rowwise_amax_ptr, DType::kFloat32, std::vector<size_t>{1});
   }
-
   reduce_amaxes();
 
   // Fast math toggle: RHT transform can be accelerated
