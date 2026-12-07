@@ -116,8 +116,8 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
             and mO_row.iterator.toint() % 8 == 0
         )
         if cutlass.const_expr(cfg.USE_STOCHASTIC_ROUNDING):
-            # SR addresses rows with 32-bit strides (see kernel), so every element offset must
-            # fit in an Int32; larger inputs go to the g2s kernel.
+            # SR with compact scales addresses rows with 32-bit strides (see kernel), so every
+            # element offset must fit in an Int32; larger SR inputs go to the g2s kernel.
             eligible = eligible and Int64(M) * K < 2**31
         return eligible
 
@@ -214,14 +214,14 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
         ROWS = self._VAL[0]  # a thread's rows in a tile, one 32-byte load each
         tidx, _, _ = cute.arch.thread_idx()
         bidx, bidy, _ = cute.arch.block_idx()
-        if cutlass.const_expr(STOCHASTIC):
+        if cutlass.const_expr(STOCHASTIC and not SWIZZLED):
             # SR is issue-bound, and 32-bit row strides address rows in fewer instructions than
             # CuTe's 64-bit layout math; they need the size limit in eligible_to_dispatch. Rows
-            # start on a whole block. The GEMM-swizzled scale layout has 32-bit strides already.
+            # start on a whole block.
+            # GEMM-swizzled scales skip the views, which can spill next to the quad transpose.
             mX = with_int32_row_stride(mX, BLOCK)
             mO_row = with_int32_row_stride(mO_row, BLOCK)
-            if cutlass.const_expr(not SWIZZLED):
-                mS_row = with_int32_row_stride(mS_row)
+            mS_row = with_int32_row_stride(mS_row)
         K = mX.shape[1]
 
         # TV layouts. The block layout maps the same threads onto the tile's 16-element blocks,
