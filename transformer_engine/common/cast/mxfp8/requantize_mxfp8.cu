@@ -21,12 +21,9 @@
 #include "../../util/ptx_arch_spec.cuh"
 #include "../../utils.cuh"
 #include "../core/grouped_tma.cuh"
+#include "requantize_mxfp8_cutedsl.cuh"
 #include "specialized/swizzle.cuh"
 #include "swizzle.cuh"
-
-#ifdef NVTE_WITH_CUTEDSL
-#include "requantize_mxfp8_cutedsl.cuh"
-#endif
 
 namespace transformer_engine {
 namespace dispatch {
@@ -888,12 +885,10 @@ void group_requantize(const GroupedTensor &input, GroupedTensor *output, Tensor 
   const int64_t *const first_dims_ptr = reinterpret_cast<const int64_t *>(input.first_dims.dptr);
   const int64_t *const last_dims_ptr = reinterpret_cast<const int64_t *>(input.last_dims.dptr);
 
-#ifdef NVTE_WITH_CUTEDSL
   if (cutedsl_backend::mxfp8_requantize_cutedsl(input, output, dequantized, stream)) {
     NVTE_CHECK_CUDA(cudaGetLastError());
     return;
   }
-#endif
 
   TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
       input.data.dtype, IType,
