@@ -1634,6 +1634,9 @@ def test_fused_attn_graph_cache():
     if "[CACHE-TEST] fused=1" not in result.stdout:
         pytest.skip("No FusedAttention backend for the graph cache test config.")
 
+    context = f"\n--- stderr ---\n{result.stderr[-8000:]}"
+    assert not re.search(r'leaked instance .* of type "cudnn\.', result.stderr), context
+
     # Group the cache diagnostics:
     # events[phase][(pass, event)] = count of events
     # miss_keys[phase][pass] = set of distinct cache keys that missed
@@ -1652,8 +1655,6 @@ def test_fused_attn_graph_cache():
         events[phase][(event_pass, event)] += 1
         if event == "MISS":
             miss_keys[phase][event_pass].add(event_match.group("rest").split("|")[-1].strip())
-
-    context = f"\n--- stderr ---\n{result.stderr[-8000:]}"
 
     for pass_name in ("fwd", "bwd"):
 
