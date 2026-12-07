@@ -12,7 +12,6 @@ import torch.distributed as dist
 from transformer_engine.pytorch.distributed_weight import is_distributed_weight
 from transformer_engine.pytorch.module import TELayernormLinearMegaUp, TELinearMegaUp
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
-from transformer_engine.pytorch.quantized_tensor import QuantizedTensorStorage
 from transformer_engine.pytorch.cpu_offload import is_cpu_offload_enabled
 from transformer_engine.pytorch.constants import CPLoadBalancingStrategy
 from transformer_engine.debug.pytorch.debug_state import TEDebugState
@@ -471,7 +470,7 @@ def prepare_megaup(
         and attn_mask_type in (("padding_causal", "padding") if thd else ("causal", "no_mask"))
         and _linear_supported(qkv)
         and _linear_supported(mha.proj)
-        and not isinstance(x, QuantizedTensorStorage)
+        and type(x) in (torch.Tensor, torch.nn.Parameter)
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.ndim == (2 if thd else 3)

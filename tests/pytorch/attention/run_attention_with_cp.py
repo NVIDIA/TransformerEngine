@@ -1192,6 +1192,12 @@ def _check_megaup_planning(mha, arguments, x, ranks, group):
             torch.testing.assert_close(mha(x), expected, atol=0, rtol=0)
 
     with patch.dict(os.environ, NVTE_MHA_MEGAUP_TRUSTED="0"):
+
+        class TensorSubclass(torch.Tensor):
+            pass
+
+        rank_input = x.as_subclass(TensorSubclass) if dist.get_rank(group) == 0 else x
+        assert prepare_megaup(mha, rank_input, **plan_args) is None
         assert prepare_megaup(mha, x, **plan_args) is not None
         with patch.object(dist, "all_gather_object", wraps=dist.all_gather_object) as gathers:
             assert prepare_megaup(mha, x, **plan_args) is not None

@@ -927,6 +927,7 @@ class MultiheadAttention(torch.nn.Module):
                 hidden_states,
                 eligible_call=(
                     not checkpoint_core_attention
+                    and thd_attention_policies is None
                     and not pad_between_seqs
                     and softcap == 0.0
                     and core_attention_bias_type == "no_bias"
@@ -941,7 +942,6 @@ class MultiheadAttention(torch.nn.Module):
                             inference_params,
                             core_attention_bias,
                             alibi_slopes,
-                            thd_attention_policies,
                         )
                     )
                 ),
