@@ -530,7 +530,7 @@ def _pack_grouped_linear_bias_for_cudnn(linear_op: GroupedLinear) -> Optional[to
 @functools.lru_cache(maxsize=1)
 def _use_fc1_dy_amax_from_dglu() -> bool:
     """Whether FC1 grad output NVFP4 amaxes come from the FC2 dGLU epilogue amax."""
-    return os.environ.get("NVTE_NVFP4_FC1_DY_AMAX_FROM_DGLU", "0") == "1"
+    return os.environ.get("NVTE_NVFP4_RECIPE_FC1_DY_AMAX_FROM_DGLU", "0") == "1"
 
 
 def _can_quantize_with_dglu_amax(

@@ -3647,10 +3647,10 @@ class TestGroupedMLPFusedOp:
     ) -> tuple[dict[str, Optional[torch.Tensor]], list[dict], list[dict], torch.Tensor]:
         """Forward and backward of the fused NVFP4 grouped SwiGLU MLP.
 
-        Sets ``NVTE_NVFP4_FC1_DY_AMAX_FROM_DGLU`` for the run. Returns the gradients, the
-        calls to ``nvfp4_amax_from_dglu_amax`` and the FC1 grad output quantizations recorded
-        by spies on the grouped MLP module, and the input. Each recorded quantization holds
-        the BF16 dy, the quantized grouped dy and, on the dGLU-amax path, the amaxes used.
+        Sets ``NVTE_NVFP4_RECIPE_FC1_DY_AMAX_FROM_DGLU`` for the run. Returns the gradients,
+        the calls to ``nvfp4_amax_from_dglu_amax`` and the FC1 grad output quantizations
+        recorded by spies on the grouped MLP module, and the input. Each recorded quantization
+        holds the BF16 dy, the quantized grouped dy and, on the dGLU-amax path, the amaxes used.
         """
         from transformer_engine.common.recipe import NVFP4BlockScaling
 
@@ -3749,7 +3749,9 @@ class TestGroupedMLPFusedOp:
 
         split_sizes_t = torch.tensor(split_sizes, dtype=torch.int, device=device)
         with pytest.MonkeyPatch.context() as patch:
-            patch.setenv("NVTE_NVFP4_FC1_DY_AMAX_FROM_DGLU", "1" if fc1_dy_amax_from_dglu else "0")
+            patch.setenv(
+                "NVTE_NVFP4_RECIPE_FC1_DY_AMAX_FROM_DGLU", "1" if fc1_dy_amax_from_dglu else "0"
+            )
             patch.setattr(grouped_mlp_module, "nvfp4_amax_from_dglu_amax", spy_amax)
             patch.setattr(grouped_mlp_module, "_group_quantize_for_grouped_mlp", spy_quantize)
             patch.setattr(
@@ -3784,11 +3786,12 @@ class TestGroupedMLPFusedOp:
         *,
         hidden_size: int = 256,
     ) -> None:
-        """``NVTE_NVFP4_FC1_DY_AMAX_FROM_DGLU`` in the fused NVFP4 backward, with empty experts.
+        """``NVTE_NVFP4_RECIPE_FC1_DY_AMAX_FROM_DGLU`` in the fused NVFP4 backward.
 
-        Checks that the dGLU-amax branch runs only with the flag, that the amaxes it uses are
-        the exact amaxes of the BF16 FC1 grad output per expert (and four times that for the
-        post-RHT columnwise amax), and compares the gradients against the default path.
+        Runs with empty experts. Checks that the dGLU-amax branch runs only with the flag,
+        that the amaxes it uses are the exact amaxes of the BF16 FC1 grad output per expert
+        (and four times that for the post-RHT columnwise amax), and compares the gradients
+        against the default path.
         """
         if not te.ops.fused.GroupedMLP_CuTeGEMMGLU.is_supported():
             pytest.skip("Fused grouped MLP is not supported on this system")
