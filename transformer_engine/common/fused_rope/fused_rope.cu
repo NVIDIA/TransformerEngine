@@ -150,19 +150,35 @@ __device__ void fused_rope_block_backward(const scalar_t *src, const float *freq
   }
 }
 
+// Writes zeros to a THD token row that no sequence owns.
 template <typename scalar_t>
-__global__ void fused_rope_forward_kernel(const scalar_t *src, const int *cu_seqlens,
-                                          const float *freqs, const int *start_positions,
-                                          scalar_t *dst, const bool interleaved, const int cp_size,
-                                          const int cp_rank, const int s, const int h, const int d,
-                                          const int d2, const int stride_s_or_t, const int stride_b,
-                                          const int stride_h, const int stride_d,
-                                          const int o_stride_s_or_t, const int o_stride_b,
-                                          const int o_stride_h, const int o_stride_d) {
+__device__ void fused_rope_zero_row(scalar_t *dst, const int offset_block_dst, const int h,
+                                    const int d, const int o_stride_h, const int o_stride_d) {
+  for (int h_id = threadIdx.y; h_id < h; h_id += blockDim.y) {
+    for (int d_id = threadIdx.x; d_id < d; d_id += blockDim.x) {
+      dst[offset_block_dst + h_id * o_stride_h + d_id * o_stride_d] = static_cast<scalar_t>(0.0f);
+    }
+  }
+}
+
+template <typename scalar_t>
+__global__ void fused_rope_forward_kernel(
+    const scalar_t *src, const int *cu_seqlens, const float *freqs, const int *start_positions,
+    scalar_t *dst, const bool interleaved, const int cp_size, const int cp_rank, const int s,
+    const int h, const int d, const int d2, const int stride_s_or_t, const int stride_b,
+    const int stride_h, const int stride_d, const int o_stride_s_or_t, const int o_stride_b,
+    const int o_stride_h, const int o_stride_d, const int64_t total_tokens) {
   int s_id = blockIdx.x, b_id = blockIdx.y;
   int offset_block, offset_block_dst;
   int cur_seqlens;
   if (cu_seqlens != nullptr) {  // THD
+    if (b_id == static_cast<int>(gridDim.y) - 1) {
+      // The launcher adds this grid row for the tokens past the last sequence: they get zeros.
+      for (int t_id = cu_seqlens[b_id] / cp_size + s_id; t_id < total_tokens; t_id += gridDim.x) {
+        fused_rope_zero_row(dst, t_id * o_stride_s_or_t, h, d, o_stride_h, o_stride_d);
+      }
+      return;
+    }
     int start = cu_seqlens[b_id] / cp_size;
     int end = cu_seqlens[b_id + 1] / cp_size;
     int t_id = s_id + start;
@@ -200,11 +216,18 @@ __global__ void fused_rope_backward_kernel(
     scalar_t *dst, const bool interleaved, const int cp_size, const int cp_rank, const int s,
     const int h, const int d, const int d2, const int stride_s_or_t, const int stride_b,
     const int stride_h, const int stride_d, const int o_stride_s_or_t, const int o_stride_b,
-    const int o_stride_h, const int o_stride_d) {
+    const int o_stride_h, const int o_stride_d, const int64_t total_tokens) {
   int s_id = blockIdx.x, b_id = blockIdx.y;
   int offset_block, offset_block_dst;
   int cur_seqlens;
   if (cu_seqlens != nullptr) {  // THD
+    if (b_id == static_cast<int>(gridDim.y) - 1) {
+      // The launcher adds this grid row for the tokens past the last sequence: they get zeros.
+      for (int t_id = cu_seqlens[b_id] / cp_size + s_id; t_id < total_tokens; t_id += gridDim.x) {
+        fused_rope_zero_row(dst, t_id * o_stride_s_or_t, h, d, o_stride_h, o_stride_d);
+      }
+      return;
+    }
     int start = cu_seqlens[b_id] / cp_size;
     int end = cu_seqlens[b_id + 1] / cp_size;
     int t_id = s_id + start;
@@ -254,7 +277,10 @@ __global__ void fused_rope_thd_linear_grid_forward_kernel(
     seq_id = valid_token ? fused_rope_thd_find_seq_id(cu_seqlens, nseq, t_id, cp_size) : 0;
   }
   __syncthreads();
-  if (!valid_token) return;
+  if (!valid_token) {  // Past the last sequence
+    fused_rope_zero_row(dst, t_id * o_stride_t, h, d, o_stride_h, o_stride_d);
+    return;
+  }
 
   int b_id = seq_id;
   int start = cu_seqlens[b_id] / cp_size;
@@ -297,7 +323,10 @@ __global__ void fused_rope_thd_linear_grid_backward_kernel(
     seq_id = valid_token ? fused_rope_thd_find_seq_id(cu_seqlens, nseq, t_id, cp_size) : 0;
   }
   __syncthreads();
-  if (!valid_token) return;
+  if (!valid_token) {  // Past the last sequence
+    fused_rope_zero_row(dst, t_id * o_stride_t, h, d, o_stride_h, o_stride_d);
+    return;
+  }
 
   int b_id = seq_id;
   int start = cu_seqlens[b_id] / cp_size;
@@ -632,11 +661,12 @@ void fused_rope_forward_launcher(const scalar_t *input, const int *cu_seqlens, c
     return;
   }
 
-  dim3 blocks(s, b);
+  // For THD, one more grid row covers the tokens past the last sequence.
+  dim3 blocks(s, qkv_format == NVTE_QKV_Format::NVTE_THD ? b + 1 : b);
   fused_rope_forward_kernel<<<blocks, threads, shared_mem_size, stream>>>(
       input, cu_seqlens, freqs, start_positions, output, interleaved, cp_size, cp_rank, s, h, d, d2,
       stride_s_or_t, stride_b, stride_h, stride_d, o_stride_s_or_t, o_stride_b, o_stride_h,
-      o_stride_d);
+      o_stride_d, total_tokens_in_input);
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
@@ -680,11 +710,12 @@ void fused_rope_backward_launcher(const scalar_t *output_grads, const int *cu_se
     return;
   }
 
-  dim3 blocks(s, b);
+  // For THD, one more grid row covers the tokens past the last sequence.
+  dim3 blocks(s, qkv_format == NVTE_QKV_Format::NVTE_THD ? b + 1 : b);
   fused_rope_backward_kernel<<<blocks, threads, shared_mem_size, stream>>>(
       output_grads, cu_seqlens, freqs, start_positions, input_grads, interleaved, cp_size, cp_rank,
       s, h, d, d2, stride_s_or_t, stride_b, stride_h, stride_d, o_stride_s_or_t, o_stride_b,
-      o_stride_h, o_stride_d);
+      o_stride_h, o_stride_d, total_tokens_in_input);
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
