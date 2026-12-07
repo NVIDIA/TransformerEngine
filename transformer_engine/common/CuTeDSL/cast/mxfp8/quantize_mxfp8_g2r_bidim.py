@@ -803,8 +803,9 @@ def thread_tile_layout(
     CTA_THREADS_Y: int, CTA_THREADS_X: int, ELEMENTS_Y_PER_THREAD: int, ELEMENTS_X_PER_THREAD: int
 ):
     """The (thread, value) layout of a register-resident (CTA_THREADS_Y * ELEMENTS_Y_PER_THREAD,
-    CTA_THREADS_X * ELEMENTS_X_PER_THREAD) tile: each warp owns ELEMENTS_Y_PER_THREAD consecutive
-    rows, and each lane ELEMENTS_X_PER_THREAD adjacent columns."""
+    CTA_THREADS_X * ELEMENTS_X_PER_THREAD) tile: each row of CTA_THREADS_X threads owns
+    ELEMENTS_Y_PER_THREAD consecutive rows, and each thread ELEMENTS_X_PER_THREAD adjacent
+    columns."""
     thread_layout = cute.make_layout((CTA_THREADS_Y, CTA_THREADS_X), stride=(CTA_THREADS_X, 1))
     _, tv_layout = cute.make_layout_tv(
         thr_layout=thread_layout,
