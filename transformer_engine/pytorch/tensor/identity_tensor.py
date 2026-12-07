@@ -146,6 +146,10 @@ class IdentityQuantizer(Quantizer):
                 f"IdentityQuantizer can only update IdentityTensorStorage, got {type(dst).__name__}"
             )
         data = self._maybe_cast(src)
+        # An in-place update keeps the destination's dtype, e.g. when FP32 optimizer
+        # master weights are written into a BF16 parameter.
+        if dst._hp_data is not None and data.dtype != dst._hp_data.dtype:
+            data = data.to(dst._hp_data.dtype)
         if (
             dst._hp_data is not None
             and dst._hp_data.shape == data.shape
