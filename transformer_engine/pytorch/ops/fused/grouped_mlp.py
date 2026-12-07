@@ -37,6 +37,7 @@ from ...tensor.mxfp8_tensor import MXFP8Quantizer, MXFP8Tensor
 from ...tensor.storage.grouped_tensor_storage import GroupedTensorStorage
 from ...triton.grouped_dbias_dscales import compute_grouped_dbias, compute_grouped_dbias_dscales
 from ...triton.nvfp4_dglu_amax import nvfp4_amax_from_dglu_amax
+from ...triton.nvfp4_global_scale import nvfp4_global_scale_pair
 from ...utils import (
     ceil_div,
     clear_tensor_data,
@@ -57,7 +58,7 @@ from ..fuser import register_forward_backward_fusion
 from ..op import FusedOperation, FusibleOperation, OperationContext
 from .._common import (
     get_accumulate_flag_in_param,
-    get_dummy_wgrads_for_params,
+    mark_wgrads_accumulated,
     get_main_grad_from_param,
     is_quantized_tensor,
     maybe_autocast_dtype,
@@ -399,6 +400,50 @@ def _nvfp4_global_scale(
     return _nvfp4_amax(tensors, columnwise=columnwise).to(torch.float32) / denom
 
 
+def _nvfp4_global_scale_pair(
+    tensors_a: GroupedTensor | Iterable[NVFP4TensorStorage],
+    quantizer_a: Quantizer,
+    columnwise_a: bool,
+    tensors_b: GroupedTensor | Iterable[NVFP4TensorStorage],
+    quantizer_b: Quantizer,
+    columnwise_b: bool,
+    *,
+    num_groups: int,
+    device: torch.device,
+    combine: Optional[Literal["product", "sqrt_product"]] = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Per-group NVFP4 global scales of a GEMM operand pair.
+
+    Returns both scales, or with ``combine`` their product (the GEMM alpha) or its square
+    root. When both operands have a second-level scale, a single Triton kernel computes the
+    result instead of several small eager kernels; its output is bit-identical to
+    ``_nvfp4_global_scale`` and the eager combination.
+    """
+    if not getattr(quantizer_a, "disable_second_level_scale", False) and not getattr(
+        quantizer_b, "disable_second_level_scale", False
+    ):
+        fused = nvfp4_global_scale_pair(
+            _nvfp4_amax(tensors_a, columnwise=columnwise_a),
+            _nvfp4_amax(tensors_b, columnwise=columnwise_b),
+            6.0 * _nvfp4_scale_max(quantizer_a),
+            6.0 * _nvfp4_scale_max(quantizer_b),
+            combine=combine,
+        )
+        if fused is not None:
+            return fused
+    scale_a = _nvfp4_global_scale(
+        tensors_a, quantizer_a, columnwise=columnwise_a, num_groups=num_groups, device=device
+    )
+    scale_b = _nvfp4_global_scale(
+        tensors_b, quantizer_b, columnwise=columnwise_b, num_groups=num_groups, device=device
+    )
+    if combine is None:
+        return scale_a, scale_b
+    if combine == "sqrt_product":
+        return torch.sqrt(scale_a * scale_b)
+    return (scale_a * scale_b).to(torch.float32)
+
+
 def _single_quantized_tensor_from_grouped(
     grouped: GroupedTensor,
     quantizer: Optional[MXFP8Quantizer | NVFP4Quantizer] = None,
@@ -505,6 +550,52 @@ def _can_quantize_with_dglu_amax(
 def _use_tmem_post_rht_amax() -> bool:
     """Whether the FC1 GLU+RHT+amax kernel should use TMEM post-RHT amax."""
     return os.environ.get("NVTE_CUTEDSL_FUSED_GROUPED_MLP_FC1_GLU_RHT_AMAX_TMEM", "0") == "1"
+
+
+@functools.lru_cache(maxsize=1)
+def _cudnn_unfused_gemm_disabled() -> bool:
+    """Whether the unfused GEMMs run on cuBLAS instead of the cuDNN CuTe DSL kernels.
+
+    Applies to the GEMMs without a fused activation: FC2 fprop, FC1 dgrad and wgrad. Set by
+    the environment variable ``NVTE_DISABLE_CUDNN_UNFUSED_GEMM_IN_GROUPED_MLP``.
+
+    ``NVTE_DISABLE_CUTEDSL_WGRAD_FUSED_GROUPED_MLP``, which used to cover wgrad only, is
+    still honored as a deprecated alias when the new variable is unset.
+    """
+    value = os.environ.get("NVTE_DISABLE_CUDNN_UNFUSED_GEMM_IN_GROUPED_MLP")
+    if value is None:
+        value = os.environ.get("NVTE_DISABLE_CUTEDSL_WGRAD_FUSED_GROUPED_MLP")
+        if value is not None:
+            warnings.warn(
+                "NVTE_DISABLE_CUTEDSL_WGRAD_FUSED_GROUPED_MLP is deprecated, use "
+                "NVTE_DISABLE_CUDNN_UNFUSED_GEMM_IN_GROUPED_MLP instead. Note that it also moves "
+                "the FC2 forward and FC1 input-gradient GEMMs to cuBLAS.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+    return int(value or "0") >= 1
+
+
+def _use_cutedsl_fprop_dgrad_gemm(
+    kernel: Callable,
+    grouped_input: GroupedTensorStorage,
+    *,
+    use_nvfp4: bool,
+) -> bool:
+    """Whether an FC2 fprop or FC1 dgrad GEMM runs on its CuTe DSL kernel instead of cuBLAS.
+
+    NVFP4 operands are passed in cuDNN's canonical layouts, so the kernel has to accept
+    them and the input scales must be swizzled for GEMM. Otherwise the NVFP4 GEMM runs
+    on cuBLAS, even when the cuDNN unfused GEMMs are not disabled.
+    """
+    if _cudnn_unfused_gemm_disabled():
+        return False
+    if not use_nvfp4:
+        return True
+    return (
+        getattr(kernel, "supports_canonical_layouts", False)
+        and grouped_input._with_gemm_swizzled_scales
+    )
 
 
 def _single_group_wgrad_gemm(
@@ -718,17 +809,16 @@ def _cudnn_compute_wgrad(
                 device=device,
             )
         else:
-            common_wgrad_kwargs["global_scale_a"] = _nvfp4_global_scale(
+            (
+                common_wgrad_kwargs["global_scale_a"],
+                common_wgrad_kwargs["global_scale_b"],
+            ) = _nvfp4_global_scale_pair(
                 grouped_dy,
                 dy_quantizer,
-                columnwise=True,
-                num_groups=num_groups,
-                device=device,
-            )
-            common_wgrad_kwargs["global_scale_b"] = _nvfp4_global_scale(
+                True,
                 grouped_x,
                 x_quantizer,
-                columnwise=True,
+                True,
                 num_groups=num_groups,
                 device=device,
             )
@@ -893,14 +983,14 @@ def _compute_grad_params(
         else:
             gemm_fn(grouped_x, grouped_dy, wgrad_output)
             # Distributed weight: reduce-scatter the wgrads into main_grad.
-            # Return discarded (see finalize_weight_grads); dummy wgrads returned below.
+            # The returned grads are discarded after finalization writes main_grad.
             if is_dist_weight:
                 finalize_weight_grads(weights, w_list)
 
-        # Need to return dummy wgrads for Megatron-LM wgrad fusion if grad is already added
-        # (wgrad fusion, or the distributed-weight reduce-scatter above) so it doesn't double-add.
+        # Return None after wgrad fusion or distributed-weight reduce-scatter has
+        # written main_grad, so autograd does not accumulate a second grad.
         if fc_op._accumulate_into_main_grad or is_dist_weight:
-            w_list = get_dummy_wgrads_for_params(weights)
+            w_list = mark_wgrads_accumulated(weights)
         elif delay_wgrad:
             w_list = [None] if fc_op.single_grouped_weight else [None] * num_groups
 
@@ -1015,8 +1105,12 @@ def fuse_grouped_mlp_ops(
         if recipe.disable_rht:
             # Graph-safe grouped quantize is only supported with RHT
             return ops
-        if recipe.row_scaled_activation or recipe.nvfp4_4over6 != "none":
-            # 4over6 doesn't used fused kernels
+        if (
+            recipe.row_scaled_activation
+            or recipe.row_scaled_weight
+            or recipe.nvfp4_4over6 != "none"
+        ):
+            # Row-scaled NVFP4 and 4over6 don't use fused kernels
             return ops
         if recipe.fp8_format == RecipeFormat.UE5M3:
             # cuDNN has no SReLU support for UE5M3 for now
@@ -1102,8 +1196,8 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
     @classmethod
     @functools.lru_cache(maxsize=None)
     def grouped_gemm_dactivation_is_deterministic(cls) -> bool:
-        """Whether this op's dactivation wrapper accepts ``deterministic``."""
-        return True
+        """Whether this op's dactivation kernel supports deterministic dprob on this device."""
+        return get_device_compute_capability() in ((10, 0), (10, 3))
 
     @classmethod
     @functools.lru_cache(maxsize=None)
@@ -1115,14 +1209,8 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
 
     @classmethod
     @functools.lru_cache(maxsize=None)
-    def grouped_gemm_wgrad_kernel(cls) -> Optional[Callable]:
-        """CuTe DSL kernel for grouped GEMM wgrad on SM100+.
-
-        Returns ``None`` when the environment variable
-        ``NVTE_DISABLE_CUTEDSL_WGRAD_FUSED_GROUPED_MLP`` is set to ``1``.
-        """
-        if int(os.environ.get("NVTE_DISABLE_CUTEDSL_WGRAD_FUSED_GROUPED_MLP", "0")) >= 1:
-            return None
+    def grouped_gemm_wgrad_kernel(cls) -> Callable:
+        """CuTe DSL kernel for grouped GEMM wgrad on SM100+."""
         from cudnn import grouped_gemm_wgrad_wrapper_sm100  # pylint: disable=no-name-in-module
 
         return grouped_gemm_wgrad_wrapper_sm100
@@ -1486,6 +1574,10 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         use_nvfp4 = isinstance(fc1_input_quantizer, NVFP4Quantizer) or isinstance(
             fc1_weight_param, NVFP4Tensor
         )
+        if use_nvfp4 and (fc1_op.single_grouped_weight or fc2_op.single_grouped_weight):
+            raise NotImplementedError(
+                "The fused grouped MLP does not support NVFP4 with single_grouped_weight=True."
+            )
         data_dtype = torch.float4_e2m1fn_x2 if use_nvfp4 else torch.float8_e4m3fn
         scale_view_dtype = torch.float8_e4m3fn if use_nvfp4 else torch.float8_e8m0fnu
         sf_vec_size = NVFP4_BLOCK_SCALING_SIZE if use_nvfp4 else MXFP8_BLOCK_SCALING_SIZE
@@ -1609,31 +1701,26 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
 
         fc1_prob_tensor = None
         if not unit_activation_scale:
-            fc1_prob_tensor = (
-                scales.detach()
-                .to(dtype=torch.float32 if use_nvfp4 else dtype)
-                .reshape((-1,) if canonical else (-1, 1, 1))
-            )
+            fc1_prob_tensor = scales.detach()
+            if use_nvfp4:
+                # The cuDNN NVFP4 kernel only accepts FP32 router probability scales.
+                fc1_prob_tensor = fc1_prob_tensor.to(dtype=torch.float32)
+            fc1_prob_tensor = fc1_prob_tensor.reshape((-1,) if canonical else (-1, 1, 1))
         if use_nvfp4:
             # cuDNN receives NVFP4 block-scaled inputs without TE's per-group
             # global scale factors, so alpha supplies the product of the two
             # operand global scales.
-            fc1_alpha_tensor = (
-                _nvfp4_global_scale(
-                    grouped_fc1_x,
-                    fc1_input_quantizer,
-                    columnwise=False,
-                    num_groups=num_groups,
-                    device=device,
-                )
-                * _nvfp4_global_scale(
-                    grouped_fc1_weight,
-                    fc1_weight_quantizer,
-                    columnwise=False,
-                    num_groups=num_groups,
-                    device=device,
-                )
-            ).to(torch.float32)
+            fc1_alpha_tensor = _nvfp4_global_scale_pair(
+                grouped_fc1_x,
+                fc1_input_quantizer,
+                False,
+                grouped_fc1_weight,
+                fc1_weight_quantizer,
+                False,
+                num_groups=num_groups,
+                device=device,
+                combine="product",
+            )
         else:
             fc1_alpha_tensor = alpha_tensor
 
@@ -1941,7 +2028,11 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         # FC2 GEMM
         fc2_out_shape = in_shape[:-1] + [fc2_weight_shape[0]]
         fc2_scales = basic_op_extra_inputs[2][1] if fc2_op._scale_bias else None
-        if use_nvfp4:
+        # A single dense group keeps its dense GEMM.
+        use_cutedsl_fc2_gemm = not use_dense_single_group and _use_cutedsl_fprop_dgrad_gemm(
+            self.grouped_gemm_quant_kernel(), grouped_fc2_x, use_nvfp4=use_nvfp4
+        )
+        if not use_cutedsl_fc2_gemm:
             fc2_bias_for_gemm = None
             fc2_bias_scale = None
             if fc2_bias_packed is not None:
@@ -1988,106 +2079,150 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                     bias_scale=fc2_bias_scale,
                 )
             fc2_out = fc2_out_buf
+        elif use_nvfp4:
+            # Canonical layouts: A is (sum(m), k) and its scales are the packed buffer as-is.
+            fc2_x_data = grouped_fc2_x.rowwise_data.view(dtype=data_dtype)
+            fc2_x_data = fc2_x_data.view(in_shape[0], fc2_weight_shape[1] // 2)
+            fc2_x_scales = grouped_fc2_x.scale_inv.view(dtype=scale_view_dtype)
+
+            fc2_fwd_alpha_tensor = _nvfp4_global_scale_pair(
+                grouped_fc2_x,
+                fc2_input_quantizer,
+                False,
+                grouped_fc2_weight,
+                fc2_weight_quantizer,
+                False,
+                num_groups=num_groups,
+                device=device,
+                combine="product",
+            )
+
+            fc2_scales_tensor = (
+                fc2_scales.detach().to(dtype=torch.float32).reshape(-1)
+                if fc2_scales is not None
+                else torch.ones(in_shape[0], dtype=torch.float32, device=device)
+            )
+            fc2_quant_kwargs = {
+                "a_tensor": fc2_x_data,
+                "sfa_tensor": fc2_x_scales,
+                "padded_offsets": split_points,
+                "alpha_tensor": fc2_fwd_alpha_tensor,
+                "bias_tensor": fc2_bias_packed,
+                "norm_const_tensor": None,
+                "prob_tensor": fc2_scales_tensor,
+                "acc_dtype": torch.float32,
+                "d_dtype": dtype,
+                "cd_major": "n",
+                "sf_vec_size": sf_vec_size,
+                "sf_fp8_dtype_override": _nvfp4_sf_dtype_override(fc2_input_quantizer),
+                "current_stream": current_stream,
+                "use_dynamic_sched": True,
+            }
+
+            fc2_b_ptrs, fc2_sfb_ptrs, _fc2_sfb_buffer = (
+                tex.grouped_mlp_experimental.swizzle_scales_and_pack_ptrs_for_discrete_weights(
+                    [w._rowwise_data for w in grouped_fc2_weight],
+                    [w._rowwise_scale_inv for w in grouped_fc2_weight],
+                    "nvfp4",
+                    device,
+                )
+            )
+            fc2_quant_kwargs["b_ptrs"] = fc2_b_ptrs
+            fc2_quant_kwargs["sfb_ptrs"] = fc2_sfb_ptrs
+            fc2_quant_kwargs["n"] = fc2_weight_shape[0]
+            fc2_quant_kwargs["b_dtype"] = data_dtype
+            fc2_quant_kwargs["b_major"] = "k"
+
+            fc2_out = validate_or_alloc_output(output_buffer, fc2_out_shape, dtype, device)
+            fc2_quant_kwargs["d_tensor"] = fc2_out
+            self.grouped_gemm_quant_kernel()(**fc2_quant_kwargs)
         else:
-            use_single_group_dense_fc2 = use_dense_single_group
             fc2_out_buf = validate_or_alloc_output(output_buffer, fc2_out_shape, dtype, device)
-            if use_single_group_dense_fc2:
-                fc2_out = _single_group_fc2_gemm(
-                    grouped_fc2_x,
-                    grouped_fc2_weight,
-                    fc2_input_quantizer,
-                    fc2_out_buf,
-                    single_grouped_weight=fc2_op.single_grouped_weight,
-                    bias=fc2_bias_packed,
-                    bias_scale=fc2_scales,
-                    dtype=dtype,
+            fc2_scales_tensor = None
+            if fc2_scales is not None:
+                fc2_scales_tensor = (
+                    fc2_scales.detach()
+                    .to(dtype=torch.float32)
+                    .reshape((-1,) if canonical else (-1, 1, 1))
                 )
-            else:
-                fc2_scales_tensor = None
-                if fc2_scales is not None:
-                    fc2_scales_tensor = (
-                        fc2_scales.detach()
-                        .to(dtype=torch.float32)
-                        .reshape((-1,) if canonical else (-1, 1, 1))
-                    )
-                fc2_quant_kwargs = {
-                    "a_tensor": fc1_kernel_out["d_tensor"],
-                    "sfa_tensor": fc1_kernel_out["sfd_row_tensor"],
-                    "padded_offsets": split_points,
-                    "alpha_tensor": alpha_tensor,
-                    "bias_tensor": fc2_bias_packed,
-                    "norm_const_tensor": None,
-                    "prob_tensor": fc2_scales_tensor,
-                    "acc_dtype": torch.float32,
-                    "d_dtype": dtype,
-                    "cd_major": "n",
-                    "sf_vec_size": MXFP8_BLOCK_SCALING_SIZE,
-                    "current_stream": current_stream,
-                    "use_dynamic_sched": True,
-                }
-                fc2_quant_kernel = self.grouped_gemm_quant_kernel()
-                if getattr(fc2_quant_kernel, "supports_optional_amax", False):
-                    # The FC2 output amax is not used.
-                    fc2_quant_kwargs["generate_amax"] = False
-                if supports_single_group_runtime_offsets:
-                    fc2_quant_kwargs["use_single_group_runtime_offsets"] = use_dense_single_group
+            fc2_quant_kwargs = {
+                "a_tensor": fc1_kernel_out["d_tensor"],
+                "sfa_tensor": fc1_kernel_out["sfd_row_tensor"],
+                "padded_offsets": split_points,
+                "alpha_tensor": alpha_tensor,
+                "bias_tensor": fc2_bias_packed,
+                "norm_const_tensor": None,
+                "prob_tensor": fc2_scales_tensor,
+                "acc_dtype": torch.float32,
+                "d_dtype": dtype,
+                "cd_major": "n",
+                "sf_vec_size": MXFP8_BLOCK_SCALING_SIZE,
+                "current_stream": current_stream,
+                "use_dynamic_sched": True,
+            }
+            fc2_quant_kernel = self.grouped_gemm_quant_kernel()
+            if getattr(fc2_quant_kernel, "supports_optional_amax", False):
+                # The FC2 output amax is not used.
+                fc2_quant_kwargs["generate_amax"] = False
+            if supports_single_group_runtime_offsets:
+                fc2_quant_kwargs["use_single_group_runtime_offsets"] = use_dense_single_group
 
-                if fc2_op.single_grouped_weight:
-                    # Clone and swizzle scales for GEMM
-                    # (original stays unmodified for save_for_backward).
-                    fc2_weight_for_gemm = grouped_fc2_weight.copy()
-                    tex.grouped_swizzle_for_gemm(
-                        fc2_weight_for_gemm,
-                        rowwise=True,
-                        columnwise=False,
-                    )
+            if fc2_op.single_grouped_weight:
+                # Clone and swizzle scales for GEMM
+                # (original stays unmodified for save_for_backward).
+                fc2_weight_for_gemm = grouped_fc2_weight.copy()
+                tex.grouped_swizzle_for_gemm(
+                    fc2_weight_for_gemm,
+                    rowwise=True,
+                    columnwise=False,
+                )
 
-                    fc2_w_data = fc2_weight_for_gemm.rowwise_data
-                    fc2_w_data = fc2_w_data.view(dtype=torch.float8_e4m3fn)
-                    fc2_w_data = fc2_w_data.view(
+                fc2_w_data = fc2_weight_for_gemm.rowwise_data
+                fc2_w_data = fc2_w_data.view(dtype=torch.float8_e4m3fn)
+                fc2_w_data = fc2_w_data.view(
+                    num_groups,
+                    fc2_weight_shape[0],
+                    fc2_weight_shape[1],
+                )
+                fc2_w_scales = fc2_weight_for_gemm.scale_inv.view(dtype=torch.float8_e8m0fnu)
+                if not canonical:
+                    fc2_w_data = fc2_w_data.permute(1, 2, 0)
+                    fc2_w_scales = fc2_w_scales.view(
                         num_groups,
-                        fc2_weight_shape[0],
-                        fc2_weight_shape[1],
+                        ceil_div(fc2_weight_shape[0], 128),
+                        ceil_div(fc2_weight_shape[1], 128),
+                        MXFP8_BLOCK_SCALING_SIZE,
+                        4,
+                        4,
                     )
-                    fc2_w_scales = fc2_weight_for_gemm.scale_inv.view(dtype=torch.float8_e8m0fnu)
-                    if not canonical:
-                        fc2_w_data = fc2_w_data.permute(1, 2, 0)
-                        fc2_w_scales = fc2_w_scales.view(
-                            num_groups,
-                            ceil_div(fc2_weight_shape[0], 128),
-                            ceil_div(fc2_weight_shape[1], 128),
-                            MXFP8_BLOCK_SCALING_SIZE,
-                            4,
-                            4,
-                        )
-                        fc2_w_scales = fc2_w_scales.permute(3, 4, 1, 5, 2, 0)
-                    fc2_quant_kwargs["b_tensor"] = fc2_w_data
-                    fc2_quant_kwargs["sfb_tensor"] = fc2_w_scales
-                else:
-                    fc2_b_ptrs, fc2_sfb_ptrs, _fc2_sfb_buffer = (
-                        tex.grouped_mlp_experimental.swizzle_scales_and_pack_ptrs_for_discrete_weights(
-                            [w._rowwise_data for w in grouped_fc2_weight],
-                            [w._rowwise_scale_inv for w in grouped_fc2_weight],
-                            "mxfp8_rowwise",
-                            device,
-                        )
-                    )
-                    fc2_quant_kwargs["b_ptrs"] = fc2_b_ptrs
-                    fc2_quant_kwargs["sfb_ptrs"] = fc2_sfb_ptrs
-                    fc2_quant_kwargs["n"] = fc2_weight_shape[0]
-                    fc2_quant_kwargs["b_dtype"] = torch.float8_e4m3fn
-                    fc2_quant_kwargs["b_major"] = "k"
-
-                fc2_quant_kwargs["d_tensor"] = (
-                    fc2_out_buf
-                    if canonical
-                    else fc2_out_buf.as_strided(
-                        (in_shape[0], fc2_weight_shape[0], 1),
-                        (fc2_weight_shape[0], 1, in_shape[0] * fc2_weight_shape[0]),
+                    fc2_w_scales = fc2_w_scales.permute(3, 4, 1, 5, 2, 0)
+                fc2_quant_kwargs["b_tensor"] = fc2_w_data
+                fc2_quant_kwargs["sfb_tensor"] = fc2_w_scales
+            else:
+                fc2_b_ptrs, fc2_sfb_ptrs, _fc2_sfb_buffer = (
+                    tex.grouped_mlp_experimental.swizzle_scales_and_pack_ptrs_for_discrete_weights(
+                        [w._rowwise_data for w in grouped_fc2_weight],
+                        [w._rowwise_scale_inv for w in grouped_fc2_weight],
+                        "mxfp8_rowwise",
+                        device,
                     )
                 )
-                fc2_quant_kernel(**fc2_quant_kwargs)
-                fc2_out = fc2_out_buf
+                fc2_quant_kwargs["b_ptrs"] = fc2_b_ptrs
+                fc2_quant_kwargs["sfb_ptrs"] = fc2_sfb_ptrs
+                fc2_quant_kwargs["n"] = fc2_weight_shape[0]
+                fc2_quant_kwargs["b_dtype"] = torch.float8_e4m3fn
+                fc2_quant_kwargs["b_major"] = "k"
+
+            fc2_quant_kwargs["d_tensor"] = (
+                fc2_out_buf
+                if canonical
+                else fc2_out_buf.as_strided(
+                    (in_shape[0], fc2_weight_shape[0], 1),
+                    (fc2_weight_shape[0], 1, in_shape[0] * fc2_weight_shape[0]),
+                )
+            )
+            fc2_quant_kernel(**fc2_quant_kwargs)
+            fc2_out = fc2_out_buf
 
         # Save state for backward pass
         if requires_grad:
@@ -2170,7 +2305,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         self,
         basic_op_ctxs: list[OperationContext],
         grad_output: torch.Tensor,
-        **unused,  # pylint: disable=unused-argument
+        **_unused,
     ) -> tuple[
         torch.Tensor,
         list[tuple[Optional[torch.Tensor], ...]],
@@ -2440,34 +2575,20 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
 
         fc2_d_dtype = torch.bfloat16 if use_nvfp4 else torch.float8_e4m3fn
         if use_nvfp4:
-            fc2_dy_global_scale = _nvfp4_global_scale(
+            # DSReLU applies alpha once, so it takes the full product of the two
+            # operand global scales. DGLU applies alpha to both gate branches, so
+            # the wrapper expects sqrt(product) to recover the same factor.
+            fc2_alpha_tensor = _nvfp4_global_scale_pair(
                 grouped_fc2_dy,
                 fc2_grad_output_quantizer,
-                columnwise=False,
-                num_groups=num_groups,
-                device=device,
-            )
-            fc2_weight_col_global_scale = _nvfp4_global_scale(
+                False,
                 grouped_fc2_weight,
                 fc2_weight_quantizer,
-                columnwise=True,
+                True,
                 num_groups=num_groups,
                 device=device,
-            )
-            if activation_is_srelu:
-                # DSReLU applies alpha once, so pass the full product of the
-                # two operand global scales.
-                fc2_alpha_tensor = (
-                    (fc2_dy_global_scale * fc2_weight_col_global_scale)
-                    .to(torch.float32)
-                    .expand(num_groups)
-                )
-            else:
-                # DGLU applies alpha to both gate branches, so the wrapper
-                # expects sqrt(product) to recover the same global-scale factor.
-                fc2_alpha_tensor = torch.sqrt(
-                    fc2_dy_global_scale * fc2_weight_col_global_scale
-                ).expand(num_groups)
+                combine="product" if activation_is_srelu else "sqrt_product",
+            ).expand(num_groups)
             fc2_beta_tensor = get_cached_ones_tensor(num_groups, torch.float32, device)
             fc2_norm_const_tensor = None
         else:
@@ -2611,6 +2732,8 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 fc2_dactivation_kwargs["b_major"] = "k" if use_nvfp4 else "n"
 
         fc2_dgrad_kernel_out = dactivation_kernel(**fc2_dactivation_kwargs)
+        del fc2_dactivation_kwargs, fc2_dy_data, fc2_dy_scales
+        clear_tensor_data(activation_in, activation_in._base)
 
         if use_nvfp4:
             fc1_dy_bf16 = fc2_dgrad_kernel_out["d_row_tensor"]
@@ -2721,9 +2844,6 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             else:
                 fc2_bias_grads = [fc2_dbias_packed[idx] for idx in range(num_groups)]
 
-        if grad_scales is not None:
-            grad_scales = grad_scales.to(dtype=dtype)
-
         fc1_bias_grads: Optional[list[Optional[torch.Tensor]]] = None
         fc1_bias_grad_packed: Optional[torch.Tensor] = None
         if fc1_op.has_bias:
@@ -2789,7 +2909,9 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             )
 
         # FC2 wgrad GEMM
-        wgrad_kernel_fn = self.grouped_gemm_wgrad_kernel()
+        wgrad_kernel_fn = (
+            None if _cudnn_unfused_gemm_disabled() else self.grouped_gemm_wgrad_kernel()
+        )
         fc2_grad_params = _compute_grad_params(
             fc_op=fc2_op,
             ctx=fc2_ctx,
@@ -2811,18 +2933,28 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             use_dense_single_group=use_dense_single_group,
         )
 
-        # Clear FC2 input tensor if possible
-        if grouped_fc2_x is not None and not (
+        # Clear FC2 input and grad output tensors if possible
+        if not (
             fc2_ctx.weight_requires_grad
             and fc2_op.wgrad_store is not None
             and fc2_op.wgrad_store.delay_wgrad_compute()
         ):
-            clear_tensor_data(
-                grouped_fc2_x.rowwise_data,
-                grouped_fc2_x.columnwise_data,
-                grouped_fc2_x.scale_inv,
-                grouped_fc2_x.columnwise_scale_inv,
-            )
+            if grouped_fc2_x is not None:
+                clear_tensor_data(
+                    grouped_fc2_x.rowwise_data,
+                    grouped_fc2_x.columnwise_data,
+                    grouped_fc2_x.scale_inv,
+                    grouped_fc2_x.columnwise_scale_inv,
+                )
+            if isinstance(grad_output, GroupedTensor):
+                clear_tensor_data(grouped_fc2_dy)
+            else:
+                clear_tensor_data(
+                    grouped_fc2_dy.rowwise_data,
+                    grouped_fc2_dy.columnwise_data,
+                    grouped_fc2_dy.scale_inv,
+                    grouped_fc2_dy.columnwise_scale_inv,
+                )
 
         # FC1 dgrad GEMM
         grad_input = None
@@ -2851,7 +2983,9 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                     single_grouped_weight=fc1_op.single_grouped_weight,
                     dtype=dtype,
                 )
-            elif use_nvfp4:
+            elif not _use_cutedsl_fprop_dgrad_gemm(
+                self.grouped_gemm_quant_kernel(), grouped_fc1_dy, use_nvfp4=use_nvfp4
+            ):
                 grad_input = validate_or_alloc_output(grad_input_buffer, in_shape, dtype, device)
                 grouped_grad_input = GroupedTensor(
                     shape=(out_shape[0], fc1_weight_shape[1]),
@@ -2868,6 +3002,59 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                     grouped_grad_input,
                     layout="NN",
                 )
+            elif use_nvfp4:
+                # Canonical layouts: A is (sum(m), k) and its scales are the packed buffer as-is.
+                fc1_dgrad_a_data = grouped_fc1_dy.rowwise_data.view(dtype=data_dtype)
+                fc1_dgrad_a_data = fc1_dgrad_a_data.view(out_shape[0], fc1_weight_shape[0] // 2)
+                fc1_dgrad_a_scales = grouped_fc1_dy.scale_inv.view(dtype=scale_view_dtype)
+
+                fc1_dgrad_alpha = _nvfp4_global_scale_pair(
+                    grouped_fc1_dy,
+                    fc1_grad_output_quantizer,
+                    False,
+                    grouped_fc1_weight,
+                    fc1_ctx.weight_quantizers[0],
+                    True,
+                    num_groups=num_groups,
+                    device=device,
+                    combine="product",
+                )
+
+                fc1_dgrad_kwargs = {
+                    "a_tensor": fc1_dgrad_a_data,
+                    "sfa_tensor": fc1_dgrad_a_scales,
+                    "padded_offsets": split_points,
+                    "alpha_tensor": fc1_dgrad_alpha,
+                    "norm_const_tensor": None,  # must be None for FP4 inputs
+                    "acc_dtype": torch.float32,
+                    "d_dtype": dtype,  # high precision -> no output quantization
+                    "cd_major": "n",
+                    "sf_vec_size": sf_vec_size,
+                    "sf_fp8_dtype_override": _nvfp4_sf_dtype_override(fc1_grad_output_quantizer),
+                    "current_stream": current_stream,
+                    "discrete_col_sfd": False,
+                    "use_dynamic_sched": True,
+                }
+
+                fc1_b_ptrs, fc1_sfb_ptrs, _fc1_sfb_buffer = (
+                    tex.grouped_mlp_experimental.swizzle_scales_and_pack_ptrs_for_discrete_weights(
+                        [w._columnwise_data for w in grouped_fc1_weight],
+                        [w._columnwise_scale_inv for w in grouped_fc1_weight],
+                        "nvfp4",
+                        device,
+                    )
+                )
+                fc1_dgrad_kwargs["b_ptrs"] = fc1_b_ptrs
+                fc1_dgrad_kwargs["sfb_ptrs"] = fc1_sfb_ptrs
+                fc1_dgrad_kwargs["n"] = fc1_weight_shape[1]
+                fc1_dgrad_kwargs["b_dtype"] = torch.float4_e2m1fn_x2
+                # FP4 has no N-major operand support, and the column-wise buffer is
+                # already transposed, so it is K-major.
+                fc1_dgrad_kwargs["b_major"] = "k"
+
+                grad_input = validate_or_alloc_output(grad_input_buffer, in_shape, dtype, device)
+                fc1_dgrad_kwargs["d_tensor"] = grad_input
+                self.grouped_gemm_quant_kernel()(**fc1_dgrad_kwargs)
             else:
                 fc1_dgrad_a_data = fc2_dgrad_kernel_out["d_row_tensor"]
                 fc1_dgrad_a_scales = fc2_dgrad_kernel_out["sfd_row_tensor"]
@@ -3076,7 +3263,7 @@ def fuse_glu_ops(
     ops: list[FusibleOperation],
     *,
     recipe: Optional[Recipe] = None,
-    **unused,  # pylint: disable=unused-argument
+    **_unused,
 ) -> list[FusibleOperation]:
     """Apply joint GroupedLinear + scaled GLU + GroupedLinear fusion."""
 
@@ -3109,7 +3296,7 @@ def fuse_unary_activation_ops(
     ops: list[FusibleOperation],
     *,
     recipe: Optional[Recipe] = None,
-    **unused,  # pylint: disable=unused-argument
+    **_unused,
 ) -> list[FusibleOperation]:
     """Apply joint GroupedLinear + scaled unary activation + GroupedLinear fusion."""
 
@@ -3817,7 +4004,7 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
         self,
         basic_op_ctxs: list[OperationContext],
         grad_output: torch.Tensor,
-        **unused,  # pylint: disable=unused-argument
+        **_unused,
     ) -> tuple[
         torch.Tensor,
         list[tuple[Optional[torch.Tensor], ...]],
@@ -4078,7 +4265,7 @@ def fuse_bf16_ops(
     ops: list[FusibleOperation],
     *,
     recipe: Optional[Recipe] = None,
-    **unused,  # pylint: disable=unused-argument
+    **_unused,
 ) -> list[FusibleOperation]:
     """Apply joint BF16 GroupedLinear + scaled GLU + GroupedLinear fusion."""
 
