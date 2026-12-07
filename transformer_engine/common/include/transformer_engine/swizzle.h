@@ -24,12 +24,13 @@ extern "C" {
  *  \param[in]     stream       CUDA stream used for the operation.
  *
  *  Requirements:
- *  - scale_inv is stored in row-major.
- *  - Output scale_inv size is padded to 128x4 for row-scale and 4x128 for col-scale.
- *  - MXFP8 and NVFP4 input scale_inv may omit padding on the outer dimension, while retaining
- *    contiguous-dimension padding so each scale row is 4-byte aligned. Missing outer-dimension
- *    padding is filled with zeros during swizzling.
- *  - Input and output scale_inv buffer pointers used by this operation must be 16-byte aligned.
+ *  - Input scale_inv is 2D row-major; output scale_inv is 2D GEMM-swizzled.
+ *  - MXFP8/MXFP4 output shapes use 128x4 padding rowwise and 4x128 padding columnwise.
+ *  - NVFP4 output shapes use 128x4 padding in both directions.
+ *  - Input scales have the output shape, except MXFP8/NVFP4 may omit outer-dimension padding.
+ *    Inner-dimension padding must remain; missing outer padding is filled with zeros.
+ *  - Input and output must have matching scaling modes and logical matrix dimensions.
+ *  - Input and output scale_inv pointers must be 16-byte aligned.
  *  - data is quantized along K-dimension, i.e. 1D-scaling block lies along the K-dimension.
  */
 void nvte_swizzle_scaling_factors(const NVTETensor input, NVTETensor output, cudaStream_t stream);
@@ -75,19 +76,21 @@ void nvte_pack_mxfp8_columnwise_scales_for_batched_gemm(const NVTETensor input, 
  *  \param[in]     stream                  CUDA stream used for the operation.
  *
  *  Requirements:
- *  - scale_inv is stored in row-major.
- *  - Output scale_inv size is padded to 128x4 for row-scale and 4x128 for col-scale.
- *  - MXFP8 and NVFP4 input scale_inv may omit padding on the outer dimension, while retaining
- *    contiguous-dimension padding so each scale row is 4-byte aligned. Missing outer-dimension
- *    padding is filled with zeros during swizzling.
- *  - Input and output scale_inv buffer pointers used by this operation must be 16-byte aligned.
+ *  - Input scale_inv is 2D row-major; output scale_inv is 2D GEMM-swizzled.
+ *  - MXFP8/MXFP4 output shapes use 128x4 padding rowwise and 4x128 padding columnwise.
+ *  - NVFP4 output shapes use 128x4 padding in both directions.
+ *  - Input scales have the output shape, except MXFP8/NVFP4 may omit outer-dimension padding.
+ *    Inner-dimension padding must remain; missing outer padding is filled with zeros.
+ *  - Input and output must have matching scaling modes and logical matrix dimensions.
+ *  - Input and output scale_inv pointers must be 16-byte aligned.
  *  - data is quantized along K-dimension, i.e. 1D-scaling block lies along the K-dimension.
+ *  - All tensors must use the same swizzle direction and must be nonempty.
  */
 void nvte_multi_tensor_swizzle_scaling_factors(const NVTETensor* inputs, NVTETensor* outputs,
                                                const size_t num_tensors, cudaStream_t stream);
 
 /*! \brief Same as nvte_multi_tensor_swizzle_scaling_factors, but skips
- *         scale_inv shape/padding validation.
+ *         validation of padded scale_inv shapes against logical data shapes.
  *
  *  Use this variant when the data and scale_inv tensors intentionally have
  *  different shapes, e.g. when scale_invs have been transposed for attention.
@@ -106,7 +109,8 @@ void nvte_multi_tensor_swizzle_scaling_factors_unchecked(const NVTETensor* input
  *
  *  Requirements:
  *  - scale_inv is stored in row-major in output.
- *  - scale_inv size is padded to 128x4 for row-scale and 4x128 for col-scale.
+ *  - MXFP8/MXFP4 scale_inv is padded to 128x4 for row-scale and 4x128 for col-scale.
+ *    NVFP4 scale_inv is padded to 128x4 in both directions.
  *  - data is quantized along K-dimension, i.e. 1D-scaling block lies along the K-dimension.
  */
 void nvte_unswizzle_scaling_factors(const NVTETensor input, NVTETensor output, cudaStream_t stream);
@@ -120,7 +124,8 @@ void nvte_unswizzle_scaling_factors(const NVTETensor input, NVTETensor output, c
  *
  *  Requirements:
  *  - scale_inv is stored in row-major in output.
- *  - scale_inv size is padded to 128x4 for row-scale and 4x128 for col-scale.
+ *  - MXFP8/MXFP4 scale_inv is padded to 128x4 for row-scale and 4x128 for col-scale.
+ *    NVFP4 scale_inv is padded to 128x4 in both directions.
  *  - data is quantized along K-dimension, i.e. 1D-scaling block lies along the K-dimension.
  */
 void nvte_multi_tensor_unswizzle_scaling_factors(const NVTETensor* inputs, NVTETensor* outputs,

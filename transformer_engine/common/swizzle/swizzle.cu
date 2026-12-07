@@ -814,6 +814,28 @@ bool has_unpadded_outer_scale_dim(const Tensor& input, bool rowwise) {
          outer_dim != DIVUP_TO_MULTIPLE(outer_dim, outer_alignment);
 }
 
+void check_swizzle_scale_layout(const Tensor& input, const Tensor& output, bool rowwise,
+                                bool input_has_unpadded_outer_dim) {
+  const auto& in_scales = rowwise ? input.scale_inv : input.columnwise_scale_inv;
+  const auto& out_scales = rowwise ? output.scale_inv : output.columnwise_scale_inv;
+  NVTE_CHECK(in_scales.shape.size() == 2 && out_scales.shape.size() == 2,
+             "Expected two-dimensional input and output scaling factors.");
+  NVTE_CHECK(input.numel() == 0 || (in_scales.shape[0] > 0 && in_scales.shape[1] > 0),
+             "Nonempty input tensors must have nonempty scaling factors.");
+  const bool row_major_scales = rowwise || is_nvfp4_scaling(input.scaling_mode);
+  const size_t outer_alignment = row_major_scales ? kSwizzleTileDimM : kScalesPerWord;
+  const size_t inner_alignment = row_major_scales ? kScalesPerWord : kSwizzleTileDimM;
+  NVTE_CHECK(in_scales.shape[1] % inner_alignment == 0 &&
+                 (in_scales.shape[0] % outer_alignment == 0 || input_has_unpadded_outer_dim),
+             "Input scaling factors must either use the padded GEMM layout or omit only "
+             "outer-dimension padding, got shape=",
+             in_scales.shape, ".");
+  const size_t padded_outer = DIVUP_TO_MULTIPLE(in_scales.shape[0], outer_alignment);
+  NVTE_CHECK(out_scales.shape[0] == padded_outer && out_scales.shape[1] == in_scales.shape[1],
+             "Output scaling factors must use the padded input layout (", padded_outer, ", ",
+             in_scales.shape[1], "), got shape=", out_scales.shape, ".");
+}
+
 // Optimized scale swizzle for narrow scale widths. "Rowwise full width" means that a block stages
 // the entire padded K dimension for one or more 128-row tiles. "Columnwise chunk" means that a
 // block stages only 32 (or 128 for large grids) K rows for one 128-column M tile. Both paths use
@@ -1220,6 +1242,8 @@ void swizzle_scaling_factors(const Tensor* input, Tensor* output, cudaStream_t s
   if (!has_rowwise_scale_inv && !has_columnwise_scale_inv) {
     return;
   }
+
+  check_swizzle_scale_layout(*input, *output, has_rowwise_scale_inv, input_has_unpadded_outer_dim);
 
   // Deduce padded swizzle dimensions from the output. A compact input may omit outer-dimension
   // padding, while the output always has the full GEMM layout.
@@ -1693,14 +1717,13 @@ void multi_tensor_swizzle_scaling_factors(const std::vector<Tensor*>& input,
     CheckInputTensor(*input[i], "scaling_factor_input",
                      check_scale_inv_shapes && !input_has_unpadded_outer_dim);
     CheckInputTensor(*output[i], "scaling_factor_output", check_scale_inv_shapes);
-    const auto& in_scales = selected_rowwise ? input[i]->scale_inv : input[i]->columnwise_scale_inv;
+    check_swizzle_scale_layout(*input[i], *output[i], selected_rowwise,
+                               input_has_unpadded_outer_dim);
     const auto& out_scales =
         selected_rowwise ? output[i]->scale_inv : output[i]->columnwise_scale_inv;
     check_scale_inv_alignment(input[i], "Input", selected_rowwise);
     check_scale_inv_alignment(output[i], "Output", selected_rowwise);
     if (rowwise_swizzle) {
-      NVTE_CHECK(in_scales.shape.size() == 2 && out_scales.shape.size() == 2,
-                 "Expected two-dimensional scaling factors.");
       max_rowwise_padded_k = std::max(max_rowwise_padded_k, static_cast<int>(out_scales.shape[1]));
       total_rowwise_tiles += static_cast<int64_t>(out_scales.shape[0]) / kSwizzleTileDimM;
     }
@@ -1725,8 +1748,6 @@ void multi_tensor_swizzle_scaling_factors(const std::vector<Tensor*>& input,
     for (size_t i = 0; i < num_tensors; i++) {
       //Launch kernel if argument struct is full
       if (kernel_args.num_tensors == kMaxTensorsPerKernel) {
-        // There is no int3 and misaligned if using int4/int2.
-        if (vec_load_size == 3) vec_load_size = 1;
         launch_multi_tensor_row_scaling_swizzle<SF_TILE_DIM_M, SF_TILE_DIM_K>(
             kernel_args, vec_load_size, stream);
         // Reset the argument struct and vec_load_size
@@ -1764,14 +1785,13 @@ void multi_tensor_swizzle_scaling_factors(const std::vector<Tensor*>& input,
                    output[i]->columnwise_scale_inv.shape, ".");
       }
 
-      int num_tiles_k = k / SF_TILE_DIM_K;
-      int vec_load_size_i = (num_tiles_k - 1) % 4 + 1;
-      // We use the minimum vec_load_size across all tensors.
+      const int num_tiles_k = k / SF_TILE_DIM_K;
       // TODO(zhongbo): fix vec_load_size for NVFP4
-      // Current unit test won't capture this issue, but in E2E
-      // using vec_load_size = 1 other than 1 will lead to mis-aligned
-      // address error in MOE training
-      vec_load_size = all_nvfp4 ? 1 : std::min(vec_load_size, vec_load_size_i);
+      // Larger loads caused misaligned-address errors in MoE training.
+      if (all_nvfp4) vec_load_size = 1;
+      while (num_tiles_k % vec_load_size != 0) {
+        vec_load_size /= 2;
+      }
 
       const int pos = kernel_args.num_tensors;
       kernel_args.m_list[pos] = m;
@@ -1792,8 +1812,6 @@ void multi_tensor_swizzle_scaling_factors(const std::vector<Tensor*>& input,
       kernel_args.num_tensors++;
     }
     // Launch the remaining tensors
-    // There is no int3 and misaligned if using int4/int2.
-    if (vec_load_size == 3) vec_load_size = 1;
     launch_multi_tensor_row_scaling_swizzle<SF_TILE_DIM_M, SF_TILE_DIM_K>(kernel_args,
                                                                           vec_load_size, stream);
   }
