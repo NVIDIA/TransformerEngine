@@ -244,6 +244,8 @@ def test_nvfp4_partial_cast_encoded_scales(batched):
             [inp], [output], [scales], [global_scale], [h], [w], [start_offset], 16
         )
     else:
+        with pytest.raises(RuntimeError, match="even element offset"):
+            tex.nvfp4_2d_partial_cast(inp, output, scales, global_scale, h, w, start_offset + 1, 16)
         tex.nvfp4_2d_partial_cast(inp, output, scales, global_scale, h, w, start_offset, 16)
     indices = torch.arange(start_offset, start_offset + n, device="cuda")
     inverse_scales = tile_scales[(indices // w) // 16, (indices % w) // 16]

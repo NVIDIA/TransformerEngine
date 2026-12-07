@@ -297,6 +297,8 @@ void partial_cast(const Tensor &inp, Tensor &out, size_t h, size_t w, size_t sta
   const auto &global_scale = out.scale;
   NVTE_CHECK(out.dtype() == DType::kFloat4E2M1, "NVFP4 output must be E2M1");
   NVTE_CHECK(!out.row_scaled_nvfp4, "Partial cast does not support row-scaled NVFP4");
+  NVTE_CHECK(start_offset % 2 == 0, "NVFP4 2D shards must start at an even element offset, got ",
+             start_offset, ".");
   NVTE_CHECK(scale.dptr != nullptr && scale.shape.size() == 2 && scale.shape[0] >= h &&
                  scale.shape[1] >= DIVUP<size_t>(w, kTileDim),
              "Invalid NVFP4 inverse scale buffer");

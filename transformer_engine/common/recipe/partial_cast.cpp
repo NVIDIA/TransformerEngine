@@ -8,7 +8,6 @@
 
 #include <transformer_engine/recipe.h>
 
-#include <limits>
 #include <vector>
 
 namespace {
@@ -16,8 +15,7 @@ using namespace transformer_engine;
 
 void check_partial_cast(const Tensor &input, const Tensor &output, size_t h, size_t w,
                         size_t start_offset) {
-  NVTE_CHECK(h > 0 && w > 0 && h <= std::numeric_limits<size_t>::max() / w,
-             "Invalid logical matrix dimensions");
+  NVTE_CHECK(h > 0 && w > 0, "Invalid logical matrix dimensions");
   NVTE_CHECK(start_offset <= h * w && input.numel() <= h * w - start_offset,
              "Input shard exceeds the logical matrix");
   NVTE_CHECK(is_high_precision_dtype(input.dtype()),
