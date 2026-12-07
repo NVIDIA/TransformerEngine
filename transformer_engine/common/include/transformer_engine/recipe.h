@@ -203,22 +203,24 @@ void nvte_fp8_block_scaling_compute_partial_amax(const NVTETensor inp, NVTETenso
                                                  size_t amax_stride_w, size_t start_offset,
                                                  size_t block_len, cudaStream_t stream);
 
-/*! \brief Cast a contiguous shard using the output tensor's scaling mode and metadata.
+/*! \brief Cast a contiguous shard using the full output tensor's scaling metadata.
  *
  *  Supports NVTE_BLOCK_SCALING_2D (128x128 blocks), NVTE_MXFP8_1D_SCALING
  *  (1x32 and 32x1 blocks), and NVTE_NVFP4_1D_SCALING with 16x16 quantization.
- *  The input and output data describe only the local shard. h and w describe
- *  the full logical matrix, and start_offset is measured in logical elements.
- *  Scale buffers describe the full matrix and must be contiguous and unswizzled.
+ *  The shard tensors supply the local data buffers and their dtypes. The full
+ *  output tensor supplies the scaling mode, full logical shape [h, w] in
+ *  kNVTERowwiseData, and the scale buffers. Its data pointers are unused and
+ *  may be null. Scale buffers must be contiguous and unswizzled.
+ *  start_offset is measured in logical elements in the full matrix.
  *
- *  The output tensor supplies the buffers and their datatypes:
+ *  Supported data and scale formats:
  *  - Block FP8: rowwise data (E4M3 or E5M2) and float32 encoding scales in
  *    kNVTEScale, shaped [ceil(h/128), ceil(w/128)].
  *  - MXFP8: rowwise and columnwise E4M3 data, with E8M0 inverse scales in
  *    kNVTERowwiseScaleInv and kNVTEColumnwiseScaleInv, using the usual padded
  *    MXFP8 layouts. Both data buffers use the same flattened shard order.
- *    Columnwise casting is selected solely by the presence of columnwise data;
- *    columnwise scale metadata is ignored when that data field is absent.
+ *    Columnwise casting is selected solely by the presence of columnwise data
+ *    on the output shard.
  *  - NVFP4: rowwise E2M1 data (two logical values per byte), a scalar float32
  *    global encoding scale in kNVTEScale, and E4M3 or UE5M3 inverse scales in
  *    kNVTERowwiseScaleInv. The inverse scales use the usual rowwise layout
@@ -227,14 +229,13 @@ void nvte_fp8_block_scaling_compute_partial_amax(const NVTETensor inp, NVTETenso
  *
  *  Scale metadata is read only. This operation does not compute scales or amax.
  *
- *  \param[in]  inp          Contiguous high-precision input shard.
- *  \param[out] out          Quantized output shard with precomputed scale metadata.
- *  \param[in]  h            Number of rows in the full logical matrix.
- *  \param[in]  w            Number of columns in the full logical matrix.
+ *  \param[in]  inp_shard    Contiguous high-precision input shard.
+ *  \param[out] out_shard    Quantized output shard with the same logical size as inp_shard.
+ *  \param[in]  out_full     Full shape, scaling mode, and precomputed scales.
  *  \param[in]  start_offset Starting logical element offset in the full matrix.
  *  \param[in]  stream       CUDA stream used for the operation.
  */
-void nvte_partial_cast(const NVTETensor inp, NVTETensor out, size_t h, size_t w,
+void nvte_partial_cast(const NVTETensor inp_shard, NVTETensor out_shard, const NVTETensor out_full,
                        size_t start_offset, cudaStream_t stream);
 
 /*! \brief Cast multiple shards using each output tensor's scaling metadata.
@@ -243,10 +244,9 @@ void nvte_partial_cast(const NVTETensor inp, NVTETensor out, size_t h, size_t w,
  *  input and scale dtypes share multi-tensor kernel launches. Other recipes use
  *  their scalar dispatch paths. Empty shards are skipped.
  *
- *  \param[in]     inp           Input shards, one per tensor.
- *  \param[in,out] out           Outputs with data, scales and scaling modes populated.
- *  \param[in]     h             Full logical matrix heights.
- *  \param[in]     w             Full logical matrix widths.
+ *  \param[in]     inp_shards    Input shards, one per tensor.
+ *  \param[out]    out_shards    Local output shards, one per tensor.
+ *  \param[in]     out_full      Full shapes, scaling modes, and precomputed scales.
  *  \param[in]     start_offset  Logical element offsets (even for NVFP4).
  *  \param[in]     num_tensors   Number of tensors.
  *  \param[in]     cast_dtype    kNVTENumTypes retains each input dtype. For NVFP4,
@@ -255,9 +255,9 @@ void nvte_partial_cast(const NVTETensor inp, NVTETensor out, size_t h, size_t w,
  *                               Other recipes require the input dtype or kNVTENumTypes.
  *  \param[in]     stream        CUDA stream.
  */
-void nvte_multi_tensor_partial_cast(const NVTETensor* inp, NVTETensor* out, const size_t* h,
-                                    const size_t* w, const size_t* start_offset, size_t num_tensors,
-                                    NVTEDType cast_dtype, cudaStream_t stream);
+void nvte_multi_tensor_partial_cast(const NVTETensor* inp_shards, NVTETensor* out_shards,
+                                    const NVTETensor* out_full, const size_t* start_offset,
+                                    size_t num_tensors, NVTEDType cast_dtype, cudaStream_t stream);
 
 /*! \brief Compute partial amax for MXFP8 scaling.
  *

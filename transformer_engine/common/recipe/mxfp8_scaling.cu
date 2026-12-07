@@ -217,8 +217,8 @@ void mxfp8_scaling_compute_partial_amax(const Tensor input, Tensor amax_rowwise,
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
-void partial_cast(const Tensor &input, Tensor &output, size_t h, size_t w, size_t start_offset,
-                  cudaStream_t stream) {
+void partial_cast(const Tensor &input, const Tensor &output, const Tensor &full, size_t h, size_t w,
+                  size_t start_offset, cudaStream_t stream) {
   NVTE_CHECK(h <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
                  w <= static_cast<size_t>(std::numeric_limits<int>::max()),
              "MXFP8 matrix dimensions exceed int range");
@@ -226,8 +226,8 @@ void partial_cast(const Tensor &input, Tensor &output, size_t h, size_t w, size_
   const int cols = static_cast<int>(w);
   const auto &output_rowwise = output.data;
   const auto &output_colwise = output.columnwise_data;
-  const auto &scale_inv_rowwise = output.scale_inv;
-  const auto &scale_inv_colwise = output.columnwise_scale_inv;
+  const auto &scale_inv_rowwise = full.scale_inv;
+  const auto &scale_inv_colwise = full.columnwise_scale_inv;
   const bool with_columnwise = output_colwise.has_data();
   NVTE_CHECK(scale_inv_rowwise.dptr != nullptr, "MXFP8 requires rowwise inverse scales");
   NVTE_CHECK(rows % 32 == 0, "rows must be divisible by 32");

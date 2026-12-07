@@ -159,10 +159,10 @@ void fp8_block_scaling_compute_partial_amax(const Tensor inp, Tensor amax, size_
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
-void partial_cast(const Tensor &inp, Tensor &out, size_t h, size_t w, size_t start_offset,
-                  cudaStream_t stream) {
-  const auto &scale = out.scale;
-  NVTE_CHECK(out.dtype() == DType::kFloat8E4M3 || out.dtype() == DType::kFloat8E5M2,
+void partial_cast(const Tensor &inp, const Tensor &out, const Tensor &full, size_t h, size_t w,
+                  size_t start_offset, cudaStream_t stream) {
+  const auto &scale = full.scale;
+  NVTE_CHECK(out.data.dtype == DType::kFloat8E4M3 || out.data.dtype == DType::kFloat8E5M2,
              "Block FP8 output must be E4M3 or E5M2");
   NVTE_CHECK(scale.dptr != nullptr && scale.dtype == DType::kFloat32,
              "Block FP8 encoding scales must be float32");
@@ -205,7 +205,7 @@ void partial_cast(const Tensor &inp, Tensor &out, size_t h, size_t w, size_t sta
                               input_alignment == shard_alignment &&
                               output_alignment == shard_alignment;
       TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
-          out.dtype(), fp8_type,
+          out.data.dtype, fp8_type,
           TRANSFORMER_ENGINE_SWITCH_CONDITION(
               vectorized, kVectorized,
               fp8_block_scaling_partial_cast_kernel<inp_dtype, fp8_type, kVectorized>

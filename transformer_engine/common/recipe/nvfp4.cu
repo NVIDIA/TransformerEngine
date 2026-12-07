@@ -291,12 +291,12 @@ void nvfp4_2d_compute_partial_amax(const Tensor inp, Tensor amax, size_t h, size
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
-void partial_cast(const Tensor &inp, Tensor &out, size_t h, size_t w, size_t start_offset,
-                  cudaStream_t stream) {
-  const auto &scale = out.scale_inv;
-  const auto &global_scale = out.scale;
-  NVTE_CHECK(out.dtype() == DType::kFloat4E2M1, "NVFP4 output must be E2M1");
-  NVTE_CHECK(!out.row_scaled_nvfp4, "Partial cast does not support row-scaled NVFP4");
+void partial_cast(const Tensor &inp, const Tensor &out, const Tensor &full, size_t h, size_t w,
+                  size_t start_offset, cudaStream_t stream) {
+  const auto &scale = full.scale_inv;
+  const auto &global_scale = full.scale;
+  NVTE_CHECK(out.data.dtype == DType::kFloat4E2M1, "NVFP4 output must be E2M1");
+  NVTE_CHECK(!full.row_scaled_nvfp4, "Partial cast does not support row-scaled NVFP4");
   NVTE_CHECK(start_offset % 2 == 0, "NVFP4 2D shards must start at an even element offset, got ",
              start_offset, ".");
   NVTE_CHECK(scale.dptr != nullptr && scale.shape.size() == 2 && scale.shape[0] >= h &&
@@ -839,8 +839,8 @@ void nvfp4_fused_scale(const Tensor block_amax, const Tensor global_amax, Tensor
 }
 
 #else
-void partial_cast(const Tensor &inp, Tensor &out, size_t h, size_t w, size_t start_offset,
-                  cudaStream_t stream) {
+void partial_cast(const Tensor &inp, const Tensor &out, const Tensor &full, size_t h, size_t w,
+                  size_t start_offset, cudaStream_t stream) {
   NVTE_ERROR("FP4 support requires CUDA 12.8+, but compile-time CUDA version is ", CUDA_VERSION);
 }
 #endif  // FP4_TYPE_SUPPORTED

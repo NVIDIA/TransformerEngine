@@ -43,14 +43,15 @@ void nvfp4_2d_partial_cast(const at::Tensor& inp, py::handle out, const at::Tens
   const auto contiguous_inp = inp.contiguous();
   const TensorWrapper inp_cu = makeTransformerEngineTensor(contiguous_inp);
   const TensorWrapper output_storage = makeTransformerEngineTensor(out, py::none());
-  TensorWrapper out_cu(NVTE_NVFP4_1D_SCALING);
-  out_cu
-      .set_rowwise_data(output_storage.dptr(), DType::kFloat4E2M1,
-                        std::vector<size_t>{static_cast<size_t>(inp.numel())})
+  TensorWrapper out_shard;
+  out_shard.set_rowwise_data(output_storage.dptr(), DType::kFloat4E2M1,
+                             std::vector<size_t>{static_cast<size_t>(inp.numel())});
+  TensorWrapper out_full(NVTE_NVFP4_1D_SCALING);
+  out_full.set_rowwise_data(nullptr, DType::kFloat4E2M1, std::vector<size_t>{h, w})
       .set_rowwise_scale_inv(scale.data_ptr(), scale_dtype, getTensorShape(scale))
       .set_scale(global_scale.data_ptr(), DType::kFloat32, std::vector<size_t>{1});
 
-  nvte_partial_cast(inp_cu.data(), out_cu.data(), h, w, start_offset,
+  nvte_partial_cast(inp_cu.data(), out_shard.data(), out_full.data(), start_offset,
                     at::cuda::getCurrentCUDAStream());
 }
 
@@ -156,10 +157,11 @@ void nvfp4_2d_multi_tensor_partial_cast(
   const auto start = to_size_vector(start_offset_list, n, "start_offset_list");
   TORCH_CHECK(block_len == 16, "Currently only block_len = 16 is supported for NVFP4 2D");
   std::vector<TensorWrapper> wrappers;
-  wrappers.reserve(2 * n);
+  wrappers.reserve(3 * n);
   auto inp = make_te_tensors(inp_list, &wrappers, "inp_list");
-  std::vector<NVTETensor> out;
-  out.reserve(n);
+  std::vector<NVTETensor> out_shards, out_full;
+  out_shards.reserve(n);
+  out_full.reserve(n);
   for (size_t i = 0; i < n; ++i) {
     TORCH_CHECK(out_list[i].scalar_type() == at::kByte && out_list[i].is_contiguous(),
                 "Output must be contiguous uint8 storage");
@@ -170,15 +172,18 @@ void nvfp4_2d_multi_tensor_partial_cast(
     TORCH_CHECK(
         global_scale_list[i].scalar_type() == at::kFloat && global_scale_list[i].numel() == 1,
         "Global encoding scale must be a float32 scalar");
+    wrappers.emplace_back();
+    wrappers.back().set_rowwise_data(out_list[i].data_ptr(), DType::kFloat4E2M1,
+                                     std::vector<size_t>{static_cast<size_t>(inp_list[i].numel())});
+    out_shards.push_back(wrappers.back().data());
     wrappers.emplace_back(NVTE_NVFP4_1D_SCALING);
     wrappers.back()
-        .set_rowwise_data(out_list[i].data_ptr(), DType::kFloat4E2M1,
-                          std::vector<size_t>{static_cast<size_t>(inp_list[i].numel())})
+        .set_rowwise_data(nullptr, DType::kFloat4E2M1, std::vector<size_t>{h[i], w[i]})
         .set_rowwise_scale_inv(scale_list[i].data_ptr(), scale_dtype, getTensorShape(scale_list[i]))
         .set_scale(global_scale_list[i].data_ptr(), DType::kFloat32, std::vector<size_t>{1});
-    out.push_back(wrappers.back().data());
+    out_full.push_back(wrappers.back().data());
   }
-  nvte_multi_tensor_partial_cast(inp.data(), out.data(), h.data(), w.data(), start.data(), n,
+  nvte_multi_tensor_partial_cast(inp.data(), out_shards.data(), out_full.data(), start.data(), n,
                                  static_cast<NVTEDType>(cast_dtype),
                                  at::cuda::getCurrentCUDAStream());
 }

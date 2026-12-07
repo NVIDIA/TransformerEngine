@@ -89,22 +89,23 @@ void check_partial_cast(NVTEScalingMode mode, DType dtype, size_t h, size_t w, s
   std::fill_n(col_storage.rowwise_cpu_dptr<uint8_t>(), h * w, 0xa5);
   row_storage.from_cpu();
   col_storage.from_cpu();
-  TensorWrapper output(mode);
+  TensorWrapper output;
+  TensorWrapper full(mode);
+  full.set_rowwise_data(nullptr, dtype, std::vector<size_t>{h, w});
   output.set_rowwise_data(
       static_cast<uint8_t *>(row_storage.rowwise_dptr()) + (fp4 ? offset / 2 : offset), dtype,
       std::vector<size_t>{length});
   if (mode == NVTE_BLOCK_SCALING_2D) {
-    output.set_scale(scales.rowwise_dptr(), DType::kFloat32,
-                     std::vector<size_t>{encoded_rows, scale_cols});
+    full.set_scale(scales.rowwise_dptr(), DType::kFloat32,
+                   std::vector<size_t>{encoded_rows, scale_cols});
   } else if (fp4) {
-    output.set_scale(global.rowwise_dptr(), DType::kFloat32, std::vector<size_t>{1})
+    full.set_scale(global.rowwise_dptr(), DType::kFloat32, std::vector<size_t>{1})
         .set_rowwise_scale_inv(scales.rowwise_dptr(), inverse_scale_dtype,
                                std::vector<size_t>{encoded_rows, scale_cols});
   } else {
-    output
-        .set_columnwise_data(static_cast<uint8_t *>(col_storage.rowwise_dptr()) + offset, dtype,
-                             std::vector<size_t>{length})
-        .set_rowwise_scale_inv(scales.rowwise_dptr(), DType::kFloat8E8M0,
+    output.set_columnwise_data(static_cast<uint8_t *>(col_storage.rowwise_dptr()) + offset, dtype,
+                               std::vector<size_t>{length});
+    full.set_rowwise_scale_inv(scales.rowwise_dptr(), DType::kFloat8E8M0,
                                std::vector<size_t>{encoded_rows, scale_cols})
         .set_columnwise_scale_inv(col_scales.rowwise_dptr(), DType::kFloat8E8M0,
                                   std::vector<size_t>{col_rows, col_cols});
@@ -112,10 +113,11 @@ void check_partial_cast(NVTEScalingMode mode, DType dtype, size_t h, size_t w, s
   if (batched) {
     const NVTETensor inputs[] = {input.data()};
     NVTETensor outputs[] = {output.data()};
-    nvte_multi_tensor_partial_cast(inputs, outputs, &h, &w, &offset, 1,
+    const NVTETensor full_outputs[] = {full.data()};
+    nvte_multi_tensor_partial_cast(inputs, outputs, full_outputs, &offset, 1,
                                    static_cast<NVTEDType>(cast_dtype), nullptr);
   } else {
-    nvte_partial_cast(input.data(), output.data(), h, w, offset, nullptr);
+    nvte_partial_cast(input.data(), output.data(), full.data(), offset, nullptr);
   }
   NVTE_CHECK_CUDA(cudaDeviceSynchronize());
   row_storage.to_cpu();
@@ -179,8 +181,8 @@ TEST(PartialCast, BlockFp8) {
       for (auto dtype : {DType::kFloat8E4M3, DType::kFloat8E5M2}) {
         check_partial_cast(NVTE_BLOCK_SCALING_2D, dtype, 132, 130, 126, 395, input_dtype,
                            DType::kFloat8E4M3, batched);
-        check_partial_cast(NVTE_BLOCK_SCALING_2D, dtype, 132, 132, 132 * 126 + 124, 395, input_dtype,
-                           DType::kFloat8E4M3, batched);
+        check_partial_cast(NVTE_BLOCK_SCALING_2D, dtype, 132, 132, 132 * 126 + 124, 395,
+                           input_dtype, DType::kFloat8E4M3, batched);
         check_partial_cast(NVTE_BLOCK_SCALING_2D, dtype, 128, 128, 0, 128 * 128, input_dtype,
                            DType::kFloat8E4M3, batched);
       }
@@ -282,19 +284,23 @@ TEST(PartialCast, Nvfp4FusedScalePaddedWidth) {
       nvte_nvfp4_fused_scale(block_amax.data(), global_amax.data(), scales.data(),
                              output_amax.data(), tile_rows, tile_cols, h, block, nullptr);
     }
-    TensorWrapper output_cu(NVTE_NVFP4_1D_SCALING);
-    output_cu
-        .set_rowwise_data(output.rowwise_dptr(), DType::kFloat4E2M1, std::vector<size_t>{h * w})
+    TensorWrapper output_cu;
+    output_cu.set_rowwise_data(output.rowwise_dptr(), DType::kFloat4E2M1,
+                               std::vector<size_t>{h * w});
+    TensorWrapper full(NVTE_NVFP4_1D_SCALING);
+    full.set_rowwise_data(nullptr, DType::kFloat4E2M1, std::vector<size_t>{h, w})
         .set_rowwise_scale_inv(scales.rowwise_dptr(), DType::kFloat8E4M3,
                                std::vector<size_t>{h, scale_cols})
         .set_scale(global_scale.rowwise_dptr(), DType::kFloat32, std::vector<size_t>{1});
     if (batched) {
       const NVTETensor inputs[] = {input.data()};
       NVTETensor outputs[] = {output_cu.data()};
+      const NVTETensor full_outputs[] = {full.data()};
       const size_t offset = 0;
-      nvte_multi_tensor_partial_cast(inputs, outputs, &h, &w, &offset, 1, kNVTENumTypes, nullptr);
+      nvte_multi_tensor_partial_cast(inputs, outputs, full_outputs, &offset, 1, kNVTENumTypes,
+                                     nullptr);
     } else {
-      nvte_partial_cast(input.data(), output_cu.data(), h, w, 0, nullptr);
+      nvte_partial_cast(input.data(), output_cu.data(), full.data(), 0, nullptr);
     }
     NVTE_CHECK_CUDA(cudaDeviceSynchronize());
     output.to_cpu();
