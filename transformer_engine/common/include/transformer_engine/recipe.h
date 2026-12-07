@@ -205,29 +205,18 @@ void nvte_fp8_block_scaling_compute_partial_amax(const NVTETensor inp, NVTETenso
 
 /*! \brief Cast a contiguous shard using the full output tensor's scaling metadata.
  *
- *  Supports NVTE_BLOCK_SCALING_2D (128x128 blocks), NVTE_MXFP8_1D_SCALING
- *  (1x32 and 32x1 blocks), and NVTE_NVFP4_1D_SCALING with 16x16 quantization.
- *  The shard tensors supply the local data buffers and their dtypes. The full
- *  output tensor supplies the scaling mode, full logical shape [h, w] in
- *  kNVTERowwiseData, and the scale buffers. Its data pointers are unused and
- *  may be null. Scale buffers must be contiguous and unswizzled.
- *  start_offset is measured in logical elements in the full matrix.
+ *  The shard tensors supply contiguous local data buffers and their dtypes.
+ *  The full output tensor supplies the scaling mode, logical shape [h, w] in
+ *  kNVTERowwiseData, and precomputed scales. Its data pointers may be null.
+ *  The cast reads contiguous, unswizzled scale buffers.
  *
- *  Supported data and scale formats:
- *  - Block FP8: rowwise data (E4M3 or E5M2) and float32 encoding scales in
- *    kNVTEScale, shaped [ceil(h/128), ceil(w/128)].
- *  - MXFP8: rowwise and columnwise E4M3 data, with E8M0 inverse scales in
- *    kNVTERowwiseScaleInv and kNVTEColumnwiseScaleInv, using the usual padded
- *    MXFP8 layouts. Both data buffers use the same flattened shard order.
- *    Columnwise casting is selected solely by the presence of columnwise data
- *    on the output shard.
- *  - NVFP4: rowwise E2M1 data (two logical values per byte), a scalar float32
- *    global encoding scale in kNVTEScale, and E4M3 or UE5M3 inverse scales in
- *    kNVTERowwiseScaleInv. The inverse scales use the usual rowwise layout
- *    [rows_padded, cols_padded/16], with each 16x16 tile's scale repeated for
- *    its 16 rows. Shards must start at an even logical offset.
- *
- *  Scale metadata is read only. This operation does not compute scales or amax.
+ *  - For NVTE_BLOCK_SCALING_2D, put the float32 encoding scales in kNVTEScale.
+ *  - For NVTE_MXFP8_1D_SCALING, both full dimensions must be multiples of 32.
+ *    Use 1D shard buffers in flattened matrix order. To request columnwise
+ *    casting, supply columnwise data on out_shard and its scales on out_full.
+ *  - For NVTE_NVFP4_1D_SCALING, use 16x16 quantization and an even start_offset.
+ *    Put the scalar float32 global encoding scale in kNVTEScale and repeat each
+ *    tile's inverse scale for its rows in kNVTERowwiseScaleInv.
  *
  *  \param[in]  inp_shard    Contiguous high-precision input shard.
  *  \param[out] out_shard    Quantized output shard with the same logical size as inp_shard.
