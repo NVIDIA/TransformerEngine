@@ -112,36 +112,11 @@ std::tuple<at::Tensor, at::Tensor> moe_unpermute_bwd(at::Tensor input_bwd, at::T
  * Attention
  **************************************************************************************************/
 
-std::tuple<NVTE_Fused_Attn_Backend, std::string> get_fused_attn_backend(
-    const py::object &fused_attn_params);
+at::Tensor fused_attn_rng_state(const std::optional<at::Generator> rng_gen, size_t elts_per_thread);
 
-std::vector<py::object> fused_attn_fwd(
-    size_t max_seqlen_q, size_t max_seqlen_kv, bool is_training, float attn_scale, float p_dropout,
-    bool set_zero, NVTE_QKV_Layout qkv_layout, NVTE_QKV_Format o_format,
-    NVTE_QKV_Format qkv_scale_inv_format, NVTE_Bias_Type bias_type, NVTE_Mask_Type attn_mask_type,
-    NVTE_Softmax_Type softmax_type, const std::vector<int64_t> window_size,
-    bool bottom_right_diagonal, const at::Tensor cu_seqlens_q, const at::Tensor cu_seqlens_kv,
-    const py::handle Q, const py::handle K, const py::handle V, const at::ScalarType fake_dtype,
-    const std::optional<at::Tensor> cu_seqlens_q_padded,
-    const std::optional<at::Tensor> cu_seqlens_kv_padded,
-    const std::optional<at::Tensor> page_table_k, const std::optional<at::Tensor> page_table_v,
-    py::handle s_quantizer, py::handle o_quantizer, const std::optional<at::Tensor> Bias,
-    const std::optional<at::Tensor> SoftmaxOffset, const std::optional<at::Generator> rng_gen,
-    size_t rng_elts_per_thread, bool return_max_logit, bool cuda_graph);
-
-std::vector<py::object> fused_attn_bwd(
-    size_t max_seqlen_q, size_t max_seqlen_kv, float attn_scale, float p_dropout, bool set_zero,
-    NVTE_QKV_Layout qkv_layout, NVTE_QKV_Format o_format, NVTE_QKV_Format do_format,
-    NVTE_QKV_Layout dqkv_layout, NVTE_QKV_Format qkv_scale_inv_format,
-    NVTE_QKV_Format do_scale_inv_format, NVTE_Bias_Type bias_type, NVTE_Mask_Type attn_mask_type,
-    NVTE_Softmax_Type softmax_type, const std::vector<int64_t> window_size,
-    bool bottom_right_diagonal, bool deterministic, const at::Tensor cu_seqlens_q,
-    const at::Tensor cu_seqlens_kv, const py::handle Q, const py::handle K, const py::handle V,
-    const py::handle O, const py::handle dO, const at::ScalarType fake_dtype,
-    const std::vector<at::Tensor> Aux_CTX_Tensors,
-    const std::optional<at::Tensor> cu_seqlens_q_padded,
-    const std::optional<at::Tensor> cu_seqlens_kv_padded, py::handle s_quantizer,
-    py::handle dp_quantizer, py::handle dqkv_quantizer, bool cuda_graph);
+std::tuple<at::Tensor, at::Tensor> cu_seqlens_to_actual_seqlens(const at::Tensor &cu_seqlens_q,
+                                                                const at::Tensor &cu_seqlens_kv,
+                                                                int64_t max_batch);
 
 at::Tensor fa_prepare_fwd(at::Tensor qkvi);
 at::Tensor fa_prepare_bwd(at::Tensor q, at::Tensor k, at::Tensor v);
@@ -159,6 +134,10 @@ void copy_to_kv_cache(at::Tensor new_k, at::Tensor new_v, at::Tensor k_cache, at
                       at::Tensor page_table, at::Tensor cu_new_lens, at::Tensor cu_cached_lens,
                       NVTE_QKV_Format kv_format, int b, int max_ctx_len, int max_seq_len,
                       int max_pages_per_seq, bool is_non_paged);
+
+at::Tensor linear_attention_affine_prefix(const at::Tensor &initial_states,
+                                          const at::Tensor &additive, const at::Tensor &transitions,
+                                          const at::Tensor &descriptors);
 
 /***************************************************************************************************
  * GEMM
@@ -237,11 +216,6 @@ void nvfp4_2d_multi_tensor_transpose(std::vector<at::Tensor> rowwise_data_list,
                                      std::vector<at::Tensor> columnwise_scale_inv_list,
                                      std::vector<int64_t> M_list, std::vector<int64_t> K_list);
 
-void nvfp4_multi_tensor_compute_partial_amax(
-    std::vector<at::Tensor> master_weight_list, std::vector<at::Tensor> partial_amax_list,
-    std::vector<at::Tensor> global_amax_list, std::vector<int64_t> h_list,
-    std::vector<int64_t> w_list, std::vector<int64_t> start_offset_list, int64_t block_len);
-
 void nvfp4_expand_scale_to_fp8(at::Tensor input, at::Tensor output, int64_t tile_rows,
                                int64_t tile_cols, int64_t rows_padded, int64_t block_len,
                                DType scale_dtype = DType::kFloat8E4M3);
@@ -253,13 +227,6 @@ void nvfp4_fused_scale(at::Tensor block_amax, at::Tensor global_amax, at::Tensor
                        at::Tensor target_scale, at::Tensor target_amax, int64_t tile_rows,
                        int64_t tile_cols, int64_t rows_padded, int64_t block_len,
                        const DType scale_dtype = DType::kFloat8E4M3);
-
-void nvfp4_multi_tensor_fused_scale(
-    std::vector<at::Tensor> block_amax_list, std::vector<at::Tensor> global_amax_list,
-    std::vector<at::Tensor> per_block_scale_list, std::vector<at::Tensor> target_scale_list,
-    std::vector<at::Tensor> target_amax_list, std::vector<int64_t> tile_rows_list,
-    std::vector<int64_t> tile_cols_list, std::vector<int64_t> rows_padded_list, int64_t block_len,
-    const DType scale_dtype = DType::kFloat8E4M3);
 
 void nvfp4_compute_global_scale(at::Tensor global_amax, at::Tensor global_scale,
                                 const DType scale_dtype = DType::kFloat8E4M3);
@@ -564,13 +531,30 @@ void nvfp4_2d_partial_cast(const at::Tensor &inp, py::handle out, const at::Tens
                            const at::Tensor &global_scale, size_t h, size_t w, size_t start_offset,
                            size_t block_len, const DType scale_dtype = DType::kFloat8E4M3);
 
-void nvfp4_multi_tensor_2d_partial_cast(std::vector<at::Tensor> inp_list,
-                                        std::vector<at::Tensor> out_list,
-                                        std::vector<at::Tensor> scale_list,
-                                        std::vector<at::Tensor> global_scale_list,
-                                        std::vector<int64_t> h_list, std::vector<int64_t> w_list,
-                                        std::vector<int64_t> start_offset_list, int64_t block_len,
-                                        const DType scale_dtype = DType::kFloat8E4M3);
+void nvfp4_2d_multi_tensor_partial_amax(const std::vector<at::Tensor> &inp_list,
+                                        const std::vector<at::Tensor> &amax_list,
+                                        const std::vector<int64_t> &h_list,
+                                        const std::vector<int64_t> &w_list,
+                                        const std::vector<int64_t> &start_offset_list,
+                                        int64_t block_len, const DType cast_dtype);
+
+void nvfp4_2d_multi_tensor_global_amax(const std::vector<at::Tensor> &block_amax_list,
+                                       const std::vector<at::Tensor> &global_amax_list);
+
+void nvfp4_2d_multi_tensor_fused_scale(const std::vector<at::Tensor> &block_amax_list,
+                                       const std::vector<at::Tensor> &global_amax_list,
+                                       const std::vector<at::Tensor> &per_block_scale_list,
+                                       const std::vector<at::Tensor> &target_scale_list,
+                                       const std::vector<at::Tensor> &target_amax_list,
+                                       int64_t block_len, const DType scale_dtype);
+
+void nvfp4_2d_multi_tensor_partial_cast(
+    const std::vector<at::Tensor> &inp_list, const std::vector<at::Tensor> &out_list,
+    const std::vector<at::Tensor> &scale_list, const std::vector<at::Tensor> &global_scale_list,
+    const std::vector<int64_t> &h_list, const std::vector<int64_t> &w_list,
+    const std::vector<int64_t> &start_offset_list, int64_t block_len, const DType cast_dtype,
+    const DType scale_dtype);
+
 void mxfp8_scaling_compute_partial_amax(const at::Tensor &input, at::Tensor amax_rowwise,
                                         at::Tensor amax_colwise, int rows, int cols,
                                         size_t start_offset);

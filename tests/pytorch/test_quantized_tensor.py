@@ -19,6 +19,7 @@ from transformer_engine.pytorch import (
     MXFP8Quantizer,
     NVFP4Quantizer,
     Float8Tensor,
+    Float8TensorStorage,
     Float8BlockwiseQTensor,
     MXFP8Tensor,
     MXFP8TensorStorage,
@@ -28,6 +29,7 @@ from transformer_engine.pytorch import (
 
 from transformer_engine.pytorch.cpp_extensions import general_gemm
 from transformer_engine.pytorch.quantized_tensor import prepare_for_saving, restore_from_saved
+from transformer_engine.pytorch.tensor.mxfp4_tensor import MXFP4Quantizer
 from transformer_engine.pytorch.utils import is_non_tn_fp8_gemm_supported
 
 from references.ref_per_tensor_cs import ref_per_tensor_cs_cast
@@ -62,6 +64,7 @@ fp8_block_scaling_available, reason_for_no_fp8_block_scaling = te.is_fp8_block_s
     return_reason=True
 )
 mxfp8_available, reason_for_no_mxfp8 = te.is_mxfp8_available(return_reason=True)
+mxfp4_available, reason_for_no_mxfp4 = te.is_mxfp4_available(return_reason=True)
 nvfp4_available, reason_for_no_nvfp4 = te.is_nvfp4_available(return_reason=True)
 _quantization_list: List[str] = []
 if fp8_available:
@@ -133,6 +136,8 @@ def make_quantizer(quantization: str, device: torch.device = "cuda"):
             amax_epsilon=0.0,
             block_scaling_dim=1,
         )
+    if quantization == "mxfp4":
+        return MXFP4Quantizer()
     if quantization == "mxfp8":
         return MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3)
     if quantization in ("nvfp4", "nvfp4_row_scaled", "nvfp4_4over6"):
@@ -488,6 +493,38 @@ class TestFloat8Tensor:
         assert x.size() == y.size()
         assert x.dtype == y.dtype
         assert x.device == y.device
+
+    def test_view_and_reshape_transpose(self):
+        data = torch.randint(0, 256, (32, 16), device="cuda", dtype=torch.uint8)
+        transpose = data.T.contiguous()
+        tensor = Float8Tensor(
+            (32, 16),
+            torch.bfloat16,
+            data=data,
+            data_transpose=transpose,
+            fp8_scale_inv=torch.ones(1, dtype=torch.float32, device="cuda"),
+            fp8_dtype=te.DType.kFloat8E4M3,
+            device="cuda",
+        )
+
+        expected_t = data.view(2, 16, 16).movedim(-1, 0).contiguous()
+        for out in (
+            tensor.view(2, -1, 16),
+            torch.ops.aten.view.default(tensor, [2, -1, 16]),
+            tensor.reshape(2, -1, 16),
+            Float8TensorStorage.view(tensor, (2, -1, 16)),
+        ):
+            assert not out._transpose_invalid
+            assert out._transpose.data_ptr() == transpose.data_ptr()
+            assert torch.equal(out._transpose, expected_t)
+
+        back = tensor.view(2, 16, 16).reshape(32, -1)
+        assert not back._transpose_invalid
+        assert back._transpose.data_ptr() == transpose.data_ptr()
+        assert torch.equal(back._transpose, transpose)
+
+        assert tensor.view(16, 32)._transpose is None
+        assert tensor.reshape(16, 32)._transpose is None
 
 
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
@@ -956,10 +993,6 @@ class TestQuantizedTensor:
         and from the shape the tensor was allocated with.
         """
         quantizer = make_quantizer(quantization, device=device)
-        # Row-scaled NVFP4 accepts set_usage(rowwise=False) but rejects the
-        # allocation itself, so it has to be filtered out up front.
-        if getattr(quantizer, "row_scaled_nvfp4", False) and not rowwise:
-            pytest.skip(f"{quantization} requires rowwise usage")
         quantizer.set_usage(rowwise=rowwise, columnwise=columnwise)
         if (quantizer.rowwise_usage, quantizer.columnwise_usage) != (rowwise, columnwise):
             pytest.skip(f"{quantization} does not support this usage combination")
@@ -1071,6 +1104,98 @@ class TestQuantizedTensor:
         assert (
             x.grad is not None and x.grad.norm().item() > 0
         ), "Gradient did not flow back to the input through quantize -> dequantize"
+
+    @pytest.mark.parametrize(
+        "kind", ["float8", "mxfp8", "nvfp4", "blockwise", "hybrid", "hybrid_internal"]
+    )
+    @pytest.mark.parametrize("use_torch_clone", [False, True], ids=["method", "torch_clone"])
+    def test_clone_isolates_buffers(self, kind: str, use_torch_clone: bool) -> None:
+        """Cloning copies data, scale, and amax buffers independently."""
+        device = torch.device("cuda", torch.cuda.current_device())
+        shape = (128, 128)
+        clone_fn = torch.clone if use_torch_clone else lambda t: t.clone()
+
+        def owned_buffers(tensor: QuantizedTensor) -> Dict[str, torch.Tensor]:
+            storages = (
+                {"row": tensor.rowwise_sub_storage, "col": tensor.columnwise_sub_storage}
+                if isinstance(tensor, te.HybridQuantizedTensor)
+                else {"": tensor}
+            )
+            return {
+                f"{prefix}{name}": val
+                for prefix, storage in storages.items()
+                for name, val in storage.get_metadata().items()
+                if isinstance(val, torch.Tensor)
+            }
+
+        def make(value: int) -> QuantizedTensor:
+            if kind in ("hybrid", "hybrid_internal"):
+                row_q = Float8BlockQuantizer(te.DType.kFloat8E4M3, rowwise=True, columnwise=False)
+                col_q = NVFP4Quantizer(with_random_sign_mask=False, rowwise=False, columnwise=True)
+                row_q.internal = col_q.internal = kind == "hybrid_internal"
+                tensor = te.HybridQuantizer(
+                    rowwise_quantizer=row_q, columnwise_quantizer=col_q
+                ).make_empty(shape, dtype=torch.float32, device=device)
+            else:
+                quantizers = {
+                    "float8": lambda: Float8Quantizer(
+                        torch.ones(1, device=device),
+                        torch.zeros(1, device=device),
+                        te.DType.kFloat8E4M3,
+                    ),
+                    "mxfp8": lambda: MXFP8Quantizer(te.DType.kFloat8E4M3),
+                    "nvfp4": lambda: NVFP4Quantizer(with_random_sign_mask=False),
+                    "blockwise": lambda: Float8BlockQuantizer(
+                        te.DType.kFloat8E4M3, rowwise=True, columnwise=True
+                    ),
+                }
+                tensor = quantizers[kind]().make_empty(shape, dtype=torch.float32, device=device)
+            with torch.no_grad():
+                for buf in owned_buffers(tensor).values():
+                    buf.fill_(value)
+            return tensor
+
+        original = make(1)
+        before = {name: buf.clone() for name, buf in owned_buffers(original).items()}
+        copied = clone_fn(original)
+        assert type(copied) is type(original)
+
+        other = make(2)
+        if kind == "hybrid_internal":
+            assert copied.rowwise_sub_storage is not original.rowwise_sub_storage
+            assert copied.columnwise_sub_storage is not original.columnwise_sub_storage
+            copied.rowwise_sub_storage.copy_from_storage(other.rowwise_sub_storage)
+            copied.columnwise_sub_storage.copy_from_storage(other.columnwise_sub_storage)
+        else:
+            copied.copy_(other)
+        orig_bufs = owned_buffers(original)
+        copied_bufs = owned_buffers(copied)
+        for name, orig_buf in orig_bufs.items():
+            assert orig_buf.data_ptr() != copied_bufs[name].data_ptr(), name
+            assert torch.equal(orig_buf, before[name]), name
+
+        if kind == "float8":
+            stale = Float8Tensor(
+                shape=shape,
+                dtype=torch.float32,
+                data=torch.ones(shape, dtype=torch.uint8, device=device),
+                fp8_scale_inv=torch.ones(1, dtype=torch.float32, device=device),
+                fp8_dtype=te.DType.kFloat8E4M3,
+                data_transpose=torch.ones(shape, dtype=torch.uint8, device=device),
+                device=device,
+            )
+            stale._reset_caches()
+            assert clone_fn(stale)._transpose_invalid
+
+            if fp8_available:
+                q = Float8CurrentScalingQuantizer(te.DType.kFloat8E4M3, device=device)
+                ones = torch.ones(shape, device=device)
+                twos = torch.full(shape, 2.0, device=device)
+                fp8 = q(ones)
+                fp8_copy = clone_fn(fp8)
+                fp8_copy.copy_(q(twos))
+                assert torch.equal(fp8.dequantize(), ones)
+                assert torch.equal(fp8_copy.dequantize(), twos)
 
 
 @pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
@@ -1192,6 +1317,67 @@ class TestMXFP8Tensor:
 
 
 @pytest.mark.parametrize(
+    "quantization",
+    [
+        pytest.param(
+            "mxfp4",
+            marks=pytest.mark.skipif(not mxfp4_available, reason=reason_for_no_mxfp4),
+        ),
+        pytest.param(
+            "mxfp8",
+            marks=pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8),
+        ),
+        pytest.param(
+            "nvfp4",
+            marks=pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4),
+        ),
+    ],
+)
+@pytest.mark.parametrize("src_swizzled", [False, True])
+@pytest.mark.parametrize("dst_swizzled", [False, True])
+@pytest.mark.parametrize("usage", ["rowwise", "columnwise", "both"])
+def test_copy_scale_layouts(quantization, src_swizzled, dst_swizzled, usage):
+    """Copy matching layouts verbatim and requantize mismatched layouts."""
+    torch.manual_seed(1234)
+    src_quantizer = make_quantizer(quantization)
+    src_quantizer.set_usage(
+        rowwise=usage in ("rowwise", "both"),
+        columnwise=usage in ("columnwise", "both"),
+    )
+    src_quantizer.optimize_for_gemm = src_swizzled
+    dst_quantizer = src_quantizer.copy()
+    dst_quantizer.optimize_for_gemm = dst_swizzled
+    src = src_quantizer(torch.randn(128, 128, dtype=torch.float32, device="cuda"))
+    dst = dst_quantizer(torch.randn(128, 128, dtype=torch.float32, device="cuda"))
+    assert src._with_gemm_swizzled_scales == src_swizzled
+    assert dst._with_gemm_swizzled_scales == dst_swizzled
+
+    if quantization == "nvfp4" and usage == "columnwise" and src_swizzled != dst_swizzled:
+        original_buffers = {
+            name: buffer.clone()
+            for name, buffer in dst.get_metadata().items()
+            if isinstance(buffer, torch.Tensor)
+        }
+        with pytest.raises(NotImplementedError, match="Dequantizing column-wise NVFP4 data"):
+            dst.copy_(src)
+        assert dst._with_gemm_swizzled_scales == dst_swizzled
+        for name, original in original_buffers.items():
+            torch.testing.assert_close(getattr(dst, f"_{name}"), original, rtol=0, atol=0)
+        return
+
+    expected = src if src_swizzled == dst_swizzled else dst_quantizer(src.dequantize())
+    dst.copy_(src, non_blocking=True)
+
+    assert src._with_gemm_swizzled_scales == src_swizzled
+    assert dst._with_gemm_swizzled_scales == dst_swizzled
+    for name, buffer in expected.get_metadata().items():
+        if isinstance(buffer, torch.Tensor):
+            torch.testing.assert_close(getattr(dst, f"_{name}"), buffer, rtol=0, atol=0)
+    if quantization != "nvfp4" or usage != "columnwise":
+        torch.testing.assert_close(dst.dequantize(), expected.dequantize(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
     "quantization,optimize_for_gemm",
     [
         (quantization, optimize_for_gemm)
@@ -1211,8 +1397,6 @@ def test_skip_quantization_with_noop_flag(
     """
     if usage == "columnwise" and quantization in ("fp8", "fp8_delayed_scaling"):
         pytest.skip("Delayed scaling does not support columnwise-only quantization")
-    if usage != "rowwise" and quantization == "nvfp4_row_scaled":
-        pytest.skip("Row-scaled NVFP4 does not produce columnwise output")
 
     quantizer = make_quantizer(quantization)
     quantizer.optimize_for_gemm = optimize_for_gemm
