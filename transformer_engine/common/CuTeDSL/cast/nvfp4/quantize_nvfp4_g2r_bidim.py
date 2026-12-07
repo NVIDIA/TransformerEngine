@@ -457,8 +457,20 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             # columnwise half on the base of its four columns, with the column's offset in the quad
             # folded into the high word. Holding the folds across the tile loop can spill.
             state = None
+            held_fold_row = None
+            held_fold_col = None
             if cutlass.const_expr(STOCHASTIC):
                 state = make_block_philox(rng_seed, rng_offset)
+                # GEMM-swizzled scales hold the folds instead: there, per-tile folds can spill more.
+                if cutlass.const_expr(SWIZZLED):
+                    _, first_col = first
+                    held_fold_row = make_block_philox_fold(
+                        state, rowwise_sub_lo(Uint32(first_col // BLOCK))
+                    )
+                    _, first_quad_col = cX_col_thread[0, tile0]
+                    held_fold_col = make_block_philox_fold(
+                        state, columnwise_sub_lo(Uint32(first_quad_col))
+                    )
 
             # Equal encode scales share one set of divides.
             S_dec_row = rcp_rn_f32(S_enc_row)
@@ -476,8 +488,8 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
                     row_tile = tile * ctas_per_row_tile + row_band
                     cX_row = cX_row_thread[None, row_tile]
                     row, col = cX_row[0]
-                    fold_row = None
-                    if cutlass.const_expr(STOCHASTIC):
+                    fold_row = held_fold_row
+                    if cutlass.const_expr(STOCHASTIC and not SWIZZLED):
                         fold_row = make_block_philox_fold(
                             state, rowwise_sub_lo(Uint32(col // BLOCK))
                         )
@@ -501,8 +513,8 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
                         STOCHASTIC,
                     )
                     cX_col = cX_col_thread[None, tile]
-                    fold_col = None
-                    if cutlass.const_expr(STOCHASTIC):
+                    fold_col = held_fold_col
+                    if cutlass.const_expr(STOCHASTIC and not SWIZZLED):
                         _, quad_col = cX_col[0]
                         fold_col = make_block_philox_fold(
                             state, columnwise_sub_lo(Uint32(quad_col))
