@@ -167,17 +167,11 @@ set(CUTLASS_TOOLS_INCLUDE_DIR
 # Python
 find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
 
-option(NVTE_WITH_CUTEDSL
-       "Build the CuTeDSL quantize backend bridge (requires the apache-tvm-ffi Python package)" OFF)
-if(NVTE_WITH_CUTEDSL)
-  # Building libtransformer_engine.so with CuTeDSL support requires the TVM-FFI headers.
-  if(NOT EXISTS "${TVM_FFI_INCLUDE_DIR}/tvm/ffi/any.h")
-    message(FATAL_ERROR
-            "Could not find the TVM-FFI headers in '${TVM_FFI_INCLUDE_DIR}'. "
-            "Install apache-tvm-ffi and set TVM_FFI_INCLUDE_DIR to its include directory, "
-            "or configure with "
-            "-DNVTE_WITH_CUTEDSL=OFF to build the C++ library without the backend.")
-  endif()
+# The CuTeDSL backend bridge requires the TVM-FFI headers.
+if(NOT EXISTS "${TVM_FFI_INCLUDE_DIR}/tvm/ffi/any.h")
+  message(FATAL_ERROR
+          "Could not find the TVM-FFI headers in '${TVM_FFI_INCLUDE_DIR}'. "
+          "Install apache-tvm-ffi and set TVM_FFI_INCLUDE_DIR to its include directory.")
 endif()
 
 find_path(NCCL_INCLUDE_DIR
@@ -263,7 +257,6 @@ list(APPEND transformer_engine_cpp_sources
      transformer_engine.cpp
      fused_attn/fused_attn.cpp
      cast/nvfp4/rtc_dispatch.cpp
-     fused_attn/config_and_params.cpp
      gemm/config.cpp
      normalization/common.cpp
      normalization/rtc_dispatch.cpp
@@ -279,11 +272,8 @@ list(APPEND transformer_engine_cpp_sources
      comm_gemm_overlap/userbuffers/userbuffers-host.cpp
      comm_gemm_overlap/comm_gemm_overlap.cpp
      newton_schulz/newton_schulz.cpp
+     init_python.cpp
      )
-
-if(NVTE_WITH_CUTEDSL)
-  list(APPEND transformer_engine_cpp_sources init_python.cpp)
-endif()
 
 list(APPEND transformer_engine_cuda_sources
      common.cu
@@ -300,9 +290,8 @@ list(APPEND transformer_engine_cuda_sources
      transpose/swap_first_dims.cu
      dropout/dropout.cu
      fused_attn/context_parallel.cu
+     linear_attention/affine_prefix.cu
      fused_attn/kv_cache.cu
-     fused_attn/fused_attn_f16_arbitrary_seqlen.cu
-     fused_attn/fused_attn_fp8.cu
      fused_attn/utils.cu
      gemm/cublaslt_batched_gemm.cu
      gemm/cublaslt_gemm.cu
@@ -324,6 +313,7 @@ list(APPEND transformer_engine_cuda_sources
      fused_rope/fused_rope.cu
      fused_router/fused_moe_aux_loss.cu
      fused_router/fused_score_for_moe_aux_loss.cu
+     fused_router/fused_topk_with_aux_loss_scores.cu
      fused_router/fused_topk_with_score_function.cu
      recipe/current_scaling.cu
      recipe/delayed_scaling.cu
@@ -332,6 +322,7 @@ list(APPEND transformer_engine_cuda_sources
 
 list(APPEND transformer_engine_cuda_arch_specific_sources
      fused_attn/flash_attn.cu
+     activation/activation_table.cu
      activation/gelu.cu
      activation/gelu_dbias.cu
      activation/gelu_grouped.cu
@@ -366,6 +357,7 @@ list(APPEND transformer_engine_cuda_arch_specific_sources
      cast/mxfp8/requantize_mxfp8.cu
      fused_rope/fused_mla_kv_rope_mxfp8.cu
      gemm/cutlass_grouped_gemm.cu
+     gemm/cutlass_mxfp4_mxfp8_gemm.cu
      hadamard_transform/group_hadamard_transform.cu
      hadamard_transform/graph_safe_group_hadamard_transform.cu
      hadamard_transform/hadamard_transform.cu
@@ -378,6 +370,7 @@ list(APPEND transformer_engine_cuda_arch_specific_sources
      normalization/rmsnorm/rmsnorm_fwd_mxfp8.cu
      recipe/mxfp8_scaling.cu
      recipe/nvfp4.cu
+     recipe/nvfp4_multi_tensor.cu
      transpose/quantize_transpose_square_blockwise.cu
      transpose/quantize_transpose_vector_blockwise_fp4.cu)
 
@@ -471,6 +464,7 @@ set_property(
 # CUTLASS kernels could cause hang in debug build
 set(CUTLASS_KERNEL_SOURCES
     gemm/cutlass_grouped_gemm.cu
+    gemm/cutlass_mxfp4_mxfp8_gemm.cu
     hadamard_transform/group_hadamard_transform_cast_fusion.cu
     hadamard_transform/group_row_cast_col_hadamard_transform_cast_fusion.cu
     hadamard_transform/hadamard_transform_cast_fusion.cu)
@@ -487,14 +481,9 @@ target_link_libraries(transformer_engine PUBLIC
                       CUDNN::cudnn_all)
 target_link_libraries(transformer_engine PRIVATE ${CMAKE_DL_LIBS})
 
-if(NVTE_WITH_CUTEDSL)
-  target_include_directories(transformer_engine PRIVATE ${TVM_FFI_INCLUDE_DIR})
-  target_compile_definitions(
-    transformer_engine PRIVATE
-    NVTE_WITH_CUTEDSL
-    Py_LIMITED_API=0x030A0000)
-  target_link_libraries(transformer_engine PRIVATE Python::Module)
-endif()
+target_include_directories(transformer_engine PRIVATE ${TVM_FFI_INCLUDE_DIR})
+target_compile_definitions(transformer_engine PRIVATE Py_LIMITED_API=0x030A0000)
+target_link_libraries(transformer_engine PRIVATE Python::Module)
 
 target_include_directories(transformer_engine PRIVATE
                            ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
@@ -772,7 +761,9 @@ list(APPEND nvte_sources_with_fast_math fused_softmax/scaled_masked_softmax.cu
 
 option(NVTE_BUILD_ACTIVATION_WITH_FAST_MATH "Compile activation kernels with --use_fast_math option" OFF)
 if (NVTE_BUILD_ACTIVATION_WITH_FAST_MATH)
-  list(APPEND nvte_sources_with_fast_math activation/gelu.cu
+  # activation_table.cu builds the tables from util/math.h, so it takes the kernels' flags.
+  list(APPEND nvte_sources_with_fast_math activation/activation_table.cu
+                                          activation/gelu.cu
                                           activation/gelu_dbias.cu
                                           activation/gelu_grouped.cu
                                           activation/gelu_grouped_bwd.cu

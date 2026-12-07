@@ -184,8 +184,15 @@ void CommOverlapHelper::ub_barrier(ExtComm group) {
 #ifndef NVTE_UB_WITH_MPI
   NVTE_CHECK(initialized, "Internal TE error: tex.CommOverlapHelper() is not initialized ",
              "with valid process groups!");
-  auto work = torch_pgs[group]->barrier();
-  work->wait();
+  // Userbuffers needs a host barrier. Waiting on an asynchronous barrier is only guaranteed
+  // to be stream-ordered, so request a synchronous one. Backends that block inside
+  // barrier() return no work handle.
+  c10d::BarrierOptions opts;
+  opts.asyncOp = false;
+  auto work = torch_pgs[group]->barrier(opts);
+  if (work) {
+    work->wait();
+  }
 #else
   NVTE_ERROR("Internal TE error: CommOverlapHelper::ub_barrier is a no-op when TE is compiled ",
              "with NVTE_UB_WITH_MPI=1!");

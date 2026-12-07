@@ -700,13 +700,6 @@ def test_cp_with_fused_attention(
 
     if config.softmax_type != "vanilla" and cp_comm_type != "a2a":
         pytest.skip(f"No support for non-vanilla softmax with cp_comm_type={cp_comm_type}!")
-    if (
-        config.softmax_type != "vanilla"
-        and qkv_format == "thd"
-        and get_cudnn_version() < (9, 18, 0)
-    ):
-        pytest.skip("No support for non-vanilla softmax with THD format and cuDNN < 9.18.0!")
-
     if dtype == "fp8" and scaling_mode is None:
         pytest.skip("dtype=fp8 requires scaling_mode != None!")
     if dtype != "fp8" and scaling_mode is not None:

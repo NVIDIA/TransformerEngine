@@ -25,9 +25,7 @@
 #include "common.h"
 #include "common/util/cuda_runtime.h"
 #include "common/util/logging.h"
-#ifdef NVTE_WITH_CUTEDSL
 #include "tvm_ffi_bridge.h"
-#endif
 
 namespace transformer_engine {
 
@@ -52,6 +50,8 @@ std::string to_string(const NVTEScalingMode &mode) {
       return "NVTE_DELAYED_TENSOR_SCALING";
     case NVTE_MXFP8_1D_SCALING:
       return "NVTE_MXFP8_1D_SCALING";
+    case NVTE_MXFP4_1D_SCALING:
+      return "NVTE_MXFP4_1D_SCALING";
     case NVTE_BLOCK_SCALING_1D:
       return "NVTE_BLOCK_SCALING_1D";
     case NVTE_BLOCK_SCALING_2D:
@@ -102,7 +102,7 @@ void CheckScaleTensorShape(const Tensor &t, std::string_view name) {
       }
     }
   } else {
-    if (t.scaling_mode == NVTE_MXFP8_1D_SCALING) {
+    if (is_mxfp_scaling(t.scaling_mode)) {
       // Need (4, 128) alignment even for e8 scaling factor
       constexpr std::array<size_t, 2> block_alignment{128ul, 4ul};
       const auto [first_dim, last_dim] = t.flat_2d_dims();
@@ -175,6 +175,21 @@ void CheckInputTensor(const Tensor &t, std::string_view name, bool check_scale_i
                  "(expected Float32 or Byte, got ",
                  to_string(t.columnwise_scale_inv.dtype), ")");
     }
+  } else if (is_fp4_dtype(type) && is_mxfp4_scaling(t.scaling_mode)) {
+    if (t.has_data()) {
+      NVTE_CHECK(t.scale_inv.has_data(), "MXFP4 scaling factor input ", name,
+                 "_scale_inverse must be allocated");
+      NVTE_CHECK(t.scale_inv.dtype == DType::kFloat8E8M0, "MXFP4 scaling factor input ", name,
+                 "_scale_inverse has invalid dtype (expected Float8E8M0, got ",
+                 to_string(t.scale_inv.dtype), ")");
+    }
+    if (t.has_columnwise_data()) {
+      NVTE_CHECK(t.columnwise_scale_inv.has_data(), "MXFP4 scaling factor input ", name,
+                 "_columnwise_scale_inverse must be allocated");
+      NVTE_CHECK(t.columnwise_scale_inv.dtype == DType::kFloat8E8M0, "MXFP4 scaling factor input ",
+                 name, "_columnwise_scale_inverse has invalid dtype (expected Float8E8M0, got ",
+                 to_string(t.columnwise_scale_inv.dtype), ")");
+    }
   } else if (is_fp4_dtype(type)) {
     // TODO(ksivaman): Fix this to check for amaxes and other details.
     // For now only needed for swizzle.
@@ -238,6 +253,21 @@ void CheckOutputTensor(const Tensor &t, std::string_view name, bool allow_empty)
                  "FP8 scaling factor output ", name,
                  "_columnwise_scale_inverse has invalid dtype "
                  "(expected Float32 or Float8E8M0, got ",
+                 to_string(t.columnwise_scale_inv.dtype), ")");
+    }
+  } else if (is_fp4_dtype(type) && is_mxfp4_scaling(t.scaling_mode)) {
+    if (t.has_data()) {
+      NVTE_CHECK(t.scale_inv.has_data(), "MXFP4 scaling factor output ", name,
+                 "_scale_inverse must be allocated");
+      NVTE_CHECK(t.scale_inv.dtype == DType::kFloat8E8M0, "MXFP4 scaling factor output ", name,
+                 "_scale_inverse has invalid dtype (expected Float8E8M0, got ",
+                 to_string(t.scale_inv.dtype), ")");
+    }
+    if (t.has_columnwise_data()) {
+      NVTE_CHECK(t.columnwise_scale_inv.has_data(), "MXFP4 scaling factor output ", name,
+                 "_columnwise_scale_inverse must be allocated");
+      NVTE_CHECK(t.columnwise_scale_inv.dtype == DType::kFloat8E8M0, "MXFP4 scaling factor output ",
+                 name, "_columnwise_scale_inverse has invalid dtype (expected Float8E8M0, got ",
                  to_string(t.columnwise_scale_inv.dtype), ")");
     }
   } else if (is_fp4_dtype(type)) {
@@ -1468,19 +1498,6 @@ extern "C" __attribute__((visibility("default"))) void nvte_set_cutedsl_backend(
   // Runtime toggle of the CuTeDSL quantize backend, overriding the
   // NVTE_ENABLE_CUTEDSL_BACKEND env default.
   // Used for tests to compare the result of CuTeDSL and the original CUDA implementation.
-#ifdef NVTE_WITH_CUTEDSL
   transformer_engine::tvm_ffi_bridge::TVMFFICentral::getInstance().set_cutedsl_backend_enabled(
       enabled != 0);
-#else
-  (void)enabled;
-#endif
-}
-
-extern "C" __attribute__((visibility("default"))) int nvte_is_cutedsl_backend_built() {
-  // Used to check if the CuTeDSL backend is built into the library.
-#ifdef NVTE_WITH_CUTEDSL
-  return 1;
-#else
-  return 0;
-#endif
 }

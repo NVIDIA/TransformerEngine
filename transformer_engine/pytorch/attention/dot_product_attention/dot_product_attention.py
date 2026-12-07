@@ -89,14 +89,7 @@ _attention_backends = {
 # configurations. Cache their full backend-selection results to avoid re-running the
 # selector for every policy in every layer and forward pass.
 _THD_POLICY_BACKEND_CACHE_LIMIT = 64
-_THD_POLICY_BACKEND_ENV_VARS = (
-    "NVTE_FLASH_ATTN",
-    "NVTE_FLASH_ATTN_V2",
-    "NVTE_FLASH_ATTN_V3",
-    "NVTE_FLASH_ATTN_V4",
-    "NVTE_FUSED_ATTN",
-    "NVTE_UNFUSED_ATTN",
-)
+_THD_POLICY_BACKEND_ENV_VARS = dpa_utils.BACKEND_SELECTION_ENV_VARS
 _thd_policy_backend_cache = []
 
 _alibi_cache = {
@@ -427,7 +420,7 @@ __all__ = ["DotProductAttention"]
 
 
 def _pad_qkv_head_dim(query_layer, key_layer, value_layer):
-    """Pad Q/K/V to the same head dimension for FlashAttention 2 MLA."""
+    """Pad Q/K/V to the same head dimension for better backend selection result."""
     orig_head_dim_qk = query_layer.shape[-1]
     orig_head_dim_v = value_layer.shape[-1]
     padded_head_dim = max(orig_head_dim_qk, orig_head_dim_v)
@@ -625,7 +618,7 @@ class DotProductAttention(TransformerEngineBaseModule):
 
         Transformer Engine stores the FP8 metadata under a ``._extra_state`` key when checkpointing.
         As the FP8 attention support expands from one backend to multiple backends, the location
-        of that key has also shifted (see `FP8 checkpoint compatibility <https://docs.nvidia.com/deeplearning/transformer-engine/user-guide/faq.html#fp8-checkpoint-compatibility>`_).
+        of that key has also shifted (see `FP8 checkpoint compatibility <https://docs.nvidia.com/deeplearning/transformer-engine/faq.html#fp8-checkpoint-compatibility>`_).
 
     .. rubric:: Fine-grained Linear and attention recipes
 
@@ -1039,7 +1032,7 @@ class DotProductAttention(TransformerEngineBaseModule):
         This function helps to load Transformer Engine 1.6 and 1.7 checkpoints, where FP8 attention
         metadata is stored under the ``core_attention.fused_attention._extra_state`` key and not the
         ``core_attention._extra_state`` key. Please see `FP8 checkpoint compatibility
-        <https://docs.nvidia.com/deeplearning/transformer-engine/user-guide/faq.html#fp8-checkpoint-compatibility>`_ for more details.
+        <https://docs.nvidia.com/deeplearning/transformer-engine/faq.html#fp8-checkpoint-compatibility>`_ for more details.
         """
         fused_attn_key = False
         dot_product_attn_key = False
@@ -1984,7 +1977,7 @@ class DotProductAttention(TransformerEngineBaseModule):
         thd_attention_policies: Optional[List[Dict[str, Any]]] = None,
         thd_attention_policy_dispatch: str = "auto",
         cp_external_exchange=None,
-    ) -> torch.Tensor:
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor], None]:
         r"""
         Dot Product Attention Layer.
 
@@ -1999,7 +1992,7 @@ class DotProductAttention(TransformerEngineBaseModule):
             HazyResearch/Dao-AILab's `flash-attn <https://arxiv.org/pdf/2305.13245.pdf>`_
             PyTorch API, 2) FusedAttention which has multiple fused attention implementations
             based on `cuDNN Graph API
-            <https://docs.nvidia.com/deeplearning/cudnn/developer-guide/index.html#op-fusion>`_
+            <https://docs.nvidia.com/deeplearning/cudnn/latest/developer/graph-api.html>`_
             (see :attr:`FusedAttention` for more details on FusedAttention backends), and 3)
             UnfusedDotProductAttention which is the native PyTorch implementation
             with fused scaled masked softmax.
@@ -2190,6 +2183,10 @@ class DotProductAttention(TransformerEngineBaseModule):
             and is mutually exclusive with masks, bias, ALiBi, sink attention, dropout, FP8,
             context parallelism, THD format, KV caching, and return_max_logit. The callback
             signature is ``score_mod(graph, score, tensors) -> score``.
+            For stateful callbacks, provide ``score_mod_graph_cache_key`` on the callable
+            or bound-method owner to enable graph caching. The key must describe the graph
+            structure and change when that structure changes; it must not contain tensors.
+            Pass runtime data through ``score_mod_tensors`` and ``score_mod_bprop_tensors``.
         score_mod_bprop: Optional[Callable], default = None
             Optional cuDNN frontend callback for the backward pass of score_mod. The callback
             signature is ``score_mod_bprop(graph, dP, tensors) -> dP``.
@@ -2799,6 +2796,11 @@ class DotProductAttention(TransformerEngineBaseModule):
                 ),
                 "core_attention_bias_type": core_attention_bias_type,
                 "core_attention_bias_shape": core_attention_bias_shape,
+                "core_attention_bias_stride": (
+                    tuple(core_attention_bias.stride())
+                    if core_attention_bias_type != "no_bias" and core_attention_bias is not None
+                    else None
+                ),
                 "core_attention_bias_requires_grad": (
                     core_attention_bias.requires_grad
                     if core_attention_bias_type != "no_bias" and core_attention_bias is not None
@@ -2815,7 +2817,16 @@ class DotProductAttention(TransformerEngineBaseModule):
                 "is_training": self.training,
                 "device": query_layer.device,
                 "requires_backward": torch.is_grad_enabled()
-                and any(t.requires_grad for t in (query_layer, key_layer, value_layer)),
+                and any(
+                    t is not None and t.requires_grad
+                    for t in (
+                        query_layer,
+                        key_layer,
+                        value_layer,
+                        core_attention_bias,
+                        self.softmax_offset,
+                    )
+                ),
                 "fp8": self.fp8,
                 "fp8_meta": self.fp8_meta,
                 "inference_params": inference_params,
@@ -2860,6 +2871,32 @@ class DotProductAttention(TransformerEngineBaseModule):
                 bottom_right_diagonal=bottom_right_diagonal,
                 pad_between_seqs=pad_between_seqs,
             )
+
+            # Optionally pad inputs to `max(head_dim_qk, head_dim_v)` when it's required by the
+            # kernel or when it leads to faster kernel selection. Note that the padded tensors could
+            # still be unsupported input shapes by `{Flash,Fused}Attention`.
+            can_pad_qkv_head_dim = (
+                value_layer is not None
+                and not isinstance(value_layer, Float8TensorStorage)
+                and not is_in_onnx_export_mode()
+            )
+            has_packed_qkv = qkv_layer is not None or kv_layer is not None
+            is_qkv_head_dim_padded = False
+            orig_head_dim_v = head_dim_v
+            if can_pad_qkv_head_dim and dpa_utils.should_pad_qkv_head_dim(
+                attention_params,
+                has_packed_qkv,
+                invalidate_cache=_attention_backends["backend_selection_requires_update"],
+            ):
+                query_layer, key_layer, value_layer, _, _ = _pad_qkv_head_dim(
+                    query_layer, key_layer, value_layer
+                )
+                padded_head_dim = max(head_dim_qk, head_dim_v)
+                head_dim_qk = head_dim_v = padded_head_dim
+                attention_params.head_dim_qk = padded_head_dim
+                attention_params.head_dim_v = padded_head_dim
+                is_qkv_head_dim_padded = True
+
             if is_in_onnx_export_mode():
                 # We do not want to call get_attention_backend() in ONNX mode
                 # and we want to avoid using any global variables like _attention_backends.
@@ -2955,21 +2992,6 @@ class DotProductAttention(TransformerEngineBaseModule):
                         "Quack release containing the fix in 0.6.4: "
                         "https://github.com/Dao-AILab/quack/pull/181"
                     )
-                orig_qk_dim = None
-                orig_v_dim = None
-                if (
-                    flash_attention_backend == FlashAttentionUtils.version
-                    and not isinstance(value_layer, Float8TensorStorage)
-                    and head_dim_qk != head_dim_v
-                ):
-                    (
-                        query_layer,
-                        key_layer,
-                        value_layer,
-                        orig_qk_dim,
-                        orig_v_dim,
-                    ) = _pad_qkv_head_dim(query_layer, key_layer, value_layer)
-
                 if core_attention_bias_type == "alibi":
                     alibi_slopes, _ = dpa_utils.get_alibi(
                         _alibi_cache,
@@ -3009,11 +3031,8 @@ class DotProductAttention(TransformerEngineBaseModule):
                     cu_seqlens_q_padded=cu_seqlens_q_padded,
                     cu_seqlens_kv_padded=cu_seqlens_kv_padded,
                 )
-                if orig_qk_dim is not None and orig_qk_dim > orig_v_dim:
-                    return _trim_output(attn_out, num_attention_heads, orig_qk_dim, orig_v_dim)
-                return attn_out
 
-            if use_fused_attention:
+            elif use_fused_attention:
                 fu_core_attention_bias_type = core_attention_bias_type
                 fu_core_attention_bias = core_attention_bias
                 if core_attention_bias_type == "alibi" and (alibi_slopes is not None):
@@ -3028,7 +3047,7 @@ class DotProductAttention(TransformerEngineBaseModule):
                         bottom_right_alignment=bottom_right_diagonal,
                     )
                 if checkpoint_core_attention:
-                    return self._checkpointed_attention_forward(
+                    attn_out = self._checkpointed_attention_forward(
                         self.fused_attention,
                         query_layer,
                         key_layer,
@@ -3065,53 +3084,54 @@ class DotProductAttention(TransformerEngineBaseModule):
                         packed_kv=kv_layer,
                         bf16_backward=bf16_backward,
                     )
-                return self.fused_attention(
-                    query_layer,
-                    key_layer,
-                    value_layer,
-                    qkv_layout=qkv_layout,
-                    cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_kv=cu_seqlens_kv,
-                    cu_seqlens_q_padded=cu_seqlens_q_padded,
-                    cu_seqlens_kv_padded=cu_seqlens_kv_padded,
-                    max_seqlen_q=max_seqlen_q,
-                    max_seqlen_kv=max_seqlen_kv,
-                    attn_mask_type=attn_mask_type,
-                    attention_mask=attention_mask,
-                    window_size=window_size,
-                    bottom_right_diagonal=bottom_right_diagonal,
-                    fused_attention_backend=fused_attention_backend,
-                    core_attention_bias_type=fu_core_attention_bias_type,
-                    core_attention_bias=fu_core_attention_bias,
-                    fast_zero_fill=fast_zero_fill,
-                    cp_group=self.cp_group,
-                    cp_global_ranks=self.cp_global_ranks,
-                    cp_stream=self.cp_stream,
-                    cp_comm_type=self.cp_comm_type,
-                    load_balancing_strategy=self.load_balancing_strategy,
-                    cp_external_exchange=cp_external_exchange,
-                    fp8=self.fp8 and self.fp8_meta["recipe"].fp8_dpa,
-                    fp8_meta=self.fp8_meta,
-                    quantizers=self.quantizers,
-                    pad_between_seqs=pad_between_seqs,
-                    inference_params=inference_params,
-                    softmax_offset=softmax_offset,
-                    fp8_output=fp8_output,
-                    score_mod=score_mod,
-                    score_mod_bprop=score_mod_bprop,
-                    score_mod_tensors=score_mod_tensors,
-                    score_mod_bprop_tensors=score_mod_bprop_tensors,
-                    packed_qkv=qkv_layer,
-                    packed_kv=kv_layer,
-                    bf16_backward=bf16_backward,
-                )
+                else:
+                    attn_out = self.fused_attention(
+                        query_layer,
+                        key_layer,
+                        value_layer,
+                        qkv_layout=qkv_layout,
+                        cu_seqlens_q=cu_seqlens_q,
+                        cu_seqlens_kv=cu_seqlens_kv,
+                        cu_seqlens_q_padded=cu_seqlens_q_padded,
+                        cu_seqlens_kv_padded=cu_seqlens_kv_padded,
+                        max_seqlen_q=max_seqlen_q,
+                        max_seqlen_kv=max_seqlen_kv,
+                        attn_mask_type=attn_mask_type,
+                        attention_mask=attention_mask,
+                        window_size=window_size,
+                        bottom_right_diagonal=bottom_right_diagonal,
+                        fused_attention_backend=fused_attention_backend,
+                        core_attention_bias_type=fu_core_attention_bias_type,
+                        core_attention_bias=fu_core_attention_bias,
+                        fast_zero_fill=fast_zero_fill,
+                        cp_group=self.cp_group,
+                        cp_global_ranks=self.cp_global_ranks,
+                        cp_stream=self.cp_stream,
+                        cp_comm_type=self.cp_comm_type,
+                        load_balancing_strategy=self.load_balancing_strategy,
+                        cp_external_exchange=cp_external_exchange,
+                        fp8=self.fp8 and self.fp8_meta["recipe"].fp8_dpa,
+                        fp8_meta=self.fp8_meta,
+                        quantizers=self.quantizers,
+                        pad_between_seqs=pad_between_seqs,
+                        inference_params=inference_params,
+                        softmax_offset=softmax_offset,
+                        fp8_output=fp8_output,
+                        score_mod=score_mod,
+                        score_mod_bprop=score_mod_bprop,
+                        score_mod_tensors=score_mod_tensors,
+                        score_mod_bprop_tensors=score_mod_bprop_tensors,
+                        packed_qkv=qkv_layer,
+                        packed_kv=kv_layer,
+                        bf16_backward=bf16_backward,
+                    )
 
-            if use_unfused_attention:
+            elif use_unfused_attention:
                 allow_emulation = (
                     os.getenv("NVTE_UnfusedDPA_Emulate_FP8", "0") == "1" or is_in_onnx_export_mode()
                 )
                 if checkpoint_core_attention:
-                    return self._checkpointed_attention_forward(
+                    attn_out = self._checkpointed_attention_forward(
                         self.unfused_attention,
                         _alibi_cache,
                         query_layer,
@@ -3137,29 +3157,39 @@ class DotProductAttention(TransformerEngineBaseModule):
                         quantizers=self.quantizers,
                         fp8_output=fp8_output,
                     )
-                return self.unfused_attention(
-                    _alibi_cache,
-                    query_layer,
-                    key_layer,
-                    value_layer,
-                    qkv_layout=qkv_layout,
-                    cu_seqlens_q=cu_seqlens_q,
-                    cu_seqlens_kv=cu_seqlens_kv,
-                    max_seqlen_q=max_seqlen_q,
-                    max_seqlen_kv=max_seqlen_kv,
-                    attn_mask_type=attn_mask_type,
-                    attention_mask=attention_mask,
-                    window_size=window_size,
-                    bottom_right_diagonal=bottom_right_diagonal,
-                    softcap=softcap,
-                    core_attention_bias_type=core_attention_bias_type,
-                    core_attention_bias=core_attention_bias,
-                    alibi_slopes=alibi_slopes,
-                    inference_params=inference_params,
-                    softmax_offset=softmax_offset,
-                    fp8=self.fp8 and self.fp8_meta["recipe"].fp8_dpa and allow_emulation,
-                    fp8_meta=self.fp8_meta,
-                    quantizers=self.quantizers,
-                    fp8_output=fp8_output,
-                )
-            return None
+                else:
+                    attn_out = self.unfused_attention(
+                        _alibi_cache,
+                        query_layer,
+                        key_layer,
+                        value_layer,
+                        qkv_layout=qkv_layout,
+                        cu_seqlens_q=cu_seqlens_q,
+                        cu_seqlens_kv=cu_seqlens_kv,
+                        max_seqlen_q=max_seqlen_q,
+                        max_seqlen_kv=max_seqlen_kv,
+                        attn_mask_type=attn_mask_type,
+                        attention_mask=attention_mask,
+                        window_size=window_size,
+                        bottom_right_diagonal=bottom_right_diagonal,
+                        softcap=softcap,
+                        core_attention_bias_type=core_attention_bias_type,
+                        core_attention_bias=core_attention_bias,
+                        alibi_slopes=alibi_slopes,
+                        inference_params=inference_params,
+                        softmax_offset=softmax_offset,
+                        fp8=self.fp8 and self.fp8_meta["recipe"].fp8_dpa and allow_emulation,
+                        fp8_meta=self.fp8_meta,
+                        quantizers=self.quantizers,
+                        fp8_output=fp8_output,
+                    )
+            else:
+                return None
+
+            if is_qkv_head_dim_padded:
+                trim_args = (num_attention_heads, head_dim_v, orig_head_dim_v)
+                if self.return_max_logit:
+                    attn_out = (_trim_output(attn_out[0], *trim_args), *attn_out[1:])
+                else:
+                    attn_out = _trim_output(attn_out, *trim_args)
+            return attn_out
