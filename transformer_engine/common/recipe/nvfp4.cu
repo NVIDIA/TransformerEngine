@@ -295,6 +295,10 @@ void nvfp4_2d_partial_cast(const Tensor inp, Tensor out, const Tensor scale,
                            DType scale_dtype, cudaStream_t stream) {
   NVTE_CHECK(block_len == 16, "NVFP4 2D supports 16x16 tiles only (block_len = 16).");
   NVTE_CHECK(out.dtype() == DType::kByte, "NVFP4 rowwise data must be uint8.");
+  // `out` starts at the byte that holds element start_offset, so an odd offset would put every
+  // later element pair in the previous byte.
+  NVTE_CHECK(start_offset % 2 == 0, "NVFP4 2D shards must start at an even element offset, got ",
+             start_offset, ".");
 
   size_t len = inp.numel();
 
@@ -752,10 +756,10 @@ __global__ void nvfp4_fused_scale_kernel(
     const float *__restrict__ block_amax,   // [tile_rows, tile_cols]
     const float *__restrict__ global_amax,  // [1]
     float *__restrict__ per_block_scale,    // [tile_rows, tile_cols] - for partial_cast
-    ScaleType *__restrict__ target_scale,   // [rows_padded, tile_cols]
+    ScaleType *__restrict__ target_scale,   // [rows_padded, target_scale_stride]
     float *__restrict__ target_amax,        // [1]
     const size_t tile_rows, const size_t tile_cols, const size_t rows_padded,
-    const size_t block_len) {
+    const size_t target_scale_stride, const size_t block_len) {
   const size_t out_row = blockIdx.y * blockDim.y + threadIdx.y;
   const size_t out_col = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -796,7 +800,7 @@ __global__ void nvfp4_fused_scale_kernel(
     }
   }
 
-  target_scale[out_row * tile_cols + out_col] = static_cast<ScaleType>(scale_val);
+  target_scale[out_row * target_scale_stride + out_col] = static_cast<ScaleType>(scale_val);
 }
 
 void nvfp4_fused_scale(const Tensor block_amax, const Tensor global_amax, Tensor per_block_scale,
@@ -814,6 +818,14 @@ void nvfp4_fused_scale(const Tensor block_amax, const Tensor global_amax, Tensor
 
   if (tile_rows == 0 || tile_cols == 0 || rows_padded == 0) return;
 
+  // The scale-inverse of an NVFP4 tensor has round_up(tile_cols, 4) columns.
+  const size_t target_scale_stride =
+      target_scale.data.shape.size() == 2 ? target_scale.data.shape[1] : tile_cols;
+  NVTE_CHECK(target_scale_stride >= tile_cols, "Target scale has ", target_scale_stride,
+             " columns, fewer than the ", tile_cols, " tile columns.");
+  NVTE_CHECK(target_scale.data.numel() >= rows_padded * target_scale_stride,
+             "Target scale has fewer than rows_padded rows.");
+
   constexpr int kBlockDim = 16;
   dim3 block(kBlockDim, kBlockDim);
   dim3 grid((tile_cols + kBlockDim - 1) / kBlockDim, (rows_padded + kBlockDim - 1) / kBlockDim);
@@ -826,7 +838,7 @@ void nvfp4_fused_scale(const Tensor block_amax, const Tensor global_amax, Tensor
                                    reinterpret_cast<float *>(per_block_scale.data.dptr),
                                    reinterpret_cast<ScaleType *>(target_scale.data.dptr),
                                    reinterpret_cast<float *>(target_amax.data.dptr), tile_rows,
-                                   tile_cols, rows_padded, block_len);)
+                                   tile_cols, rows_padded, target_scale_stride, block_len);)
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
