@@ -26,17 +26,14 @@
 #include "../fp8_blockwise/group_quantize_fp8_blockwise.cuh"
 #include "../mxfp4/quantize_mxfp4.cuh"
 #include "../mxfp8/group_quantize_mxfp8.cuh"
+#include "../mxfp8/group_quantize_mxfp8_cutedsl.cuh"
 #include "../mxfp8/group_scaled_swiglu_mxfp8.cuh"
 #include "../mxfp8/quantize_mxfp8.cuh"
+#include "../mxfp8/quantize_mxfp8_cutedsl.cuh"
 #include "../nvfp4/group_quantize_transpose_nvfp4.cuh"
 #include "../nvfp4/quantize_4over6_nvfp4.cuh"
 #include "../nvfp4/quantize_transpose_nvfp4.cuh"
-
-#ifdef NVTE_WITH_CUTEDSL
-#include "../mxfp8/group_quantize_mxfp8_cutedsl.cuh"
-#include "../mxfp8/quantize_mxfp8_cutedsl.cuh"
 #include "../nvfp4/quantize_transpose_nvfp4_cutedsl.cuh"
-#endif
 
 namespace transformer_engine {
 namespace dispatch {
@@ -120,15 +117,12 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
       const activation_table::TableRef activation_lut =
           IS_ACT ? activation_lut_for<ParamOP, OP>(input_tensor->dtype())
                  : activation_table::TableRef{};
-      bool quantized_with_cutedsl = false;
-#ifdef NVTE_WITH_CUTEDSL
-      quantized_with_cutedsl =
+      const bool quantized_with_cutedsl =
           cutedsl_backend::mxfp8_quantize_cutedsl</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT,
                                                   ParamOP, OP>(
               input_tensor, dummy_input_tensor, noop_tensor, output_tensor, dummy_dbias_tensor,
               dummy_workspace_tensor, quant_config_cpp.mxfp8_2d_quantization, activation_lut,
               stream);
-#endif
       if (!quantized_with_cutedsl) {
         mxfp8::quantize</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT, ParamOP, OP>(
             *input_tensor, dummy_input_tensor, noop_tensor, output_tensor, dummy_dbias_tensor,
@@ -197,23 +191,17 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
         }
       } else if (use_optimized_kernel) {
         if (quant_config_cpp.nvfp4_2d_quantization) {
-          bool quantized_with_cutedsl = false;
-#ifdef NVTE_WITH_CUTEDSL
-          quantized_with_cutedsl =
+          const bool quantized_with_cutedsl =
               cutedsl_backend::nvfp4_quantize_transpose_cutedsl</*use_2d_quantization=*/true>(
                   *input_tensor, noop_tensor, output_tensor, &quant_config_cpp, stream);
-#endif
           if (!quantized_with_cutedsl) {
             nvfp4::quantize_transpose</*use_2d_quantization=*/true>(
                 *input_tensor, noop_tensor, output_tensor, &quant_config_cpp, stream);
           }
         } else {
-          bool quantized_with_cutedsl = false;
-#ifdef NVTE_WITH_CUTEDSL
-          quantized_with_cutedsl =
+          const bool quantized_with_cutedsl =
               cutedsl_backend::nvfp4_quantize_transpose_cutedsl</*use_2d_quantization=*/false>(
                   *input_tensor, noop_tensor, output_tensor, &quant_config_cpp, stream);
-#endif
           if (!quantized_with_cutedsl) {
             nvfp4::quantize_transpose</*use_2d_quantization*/ false>(
                 *input_tensor, noop_tensor, output_tensor, &quant_config_cpp, stream);
@@ -334,13 +322,10 @@ void quantize_bwd_helper(const NVTETensor grad, const NVTETensor input, NVTETens
       if constexpr (IS_DACT) {
         activation_lut = activation_lut_for<ParamOP, OP>(input_tensor->dtype());
       }
-      bool quantized_with_cutedsl = false;
-#ifdef NVTE_WITH_CUTEDSL
-      quantized_with_cutedsl =
+      const bool quantized_with_cutedsl =
           cutedsl_backend::mxfp8_quantize_cutedsl<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
               grad_tensor, input_tensor, noop_tensor, output_tensor, dbias_tensor, workspace_tensor,
               quant_config_cpp.mxfp8_2d_quantization, activation_lut, stream);
-#endif
       if (!quantized_with_cutedsl) {
         mxfp8::quantize<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
             *grad_tensor, input_tensor, noop_tensor, output_tensor, dbias_tensor, workspace_tensor,
@@ -410,23 +395,17 @@ void quantize_bwd_helper(const NVTETensor grad, const NVTETensor input, NVTETens
         }
       } else if (use_optimized_kernel) {
         if (quant_config_cpp.nvfp4_2d_quantization) {
-          bool quantized_with_cutedsl = false;
-#ifdef NVTE_WITH_CUTEDSL
-          quantized_with_cutedsl =
+          const bool quantized_with_cutedsl =
               cutedsl_backend::nvfp4_quantize_transpose_cutedsl</*use_2d_quantization=*/true>(
                   *grad_tensor, noop_tensor, output_tensor, &quant_config_cpp, stream);
-#endif
           if (!quantized_with_cutedsl) {
             nvfp4::quantize_transpose</*use_2d_quantization=*/true>(
                 *grad_tensor, noop_tensor, output_tensor, &quant_config_cpp, stream);
           }
         } else {
-          bool quantized_with_cutedsl = false;
-#ifdef NVTE_WITH_CUTEDSL
-          quantized_with_cutedsl =
+          const bool quantized_with_cutedsl =
               cutedsl_backend::nvfp4_quantize_transpose_cutedsl</*use_2d_quantization=*/false>(
                   *grad_tensor, noop_tensor, output_tensor, &quant_config_cpp, stream);
-#endif
           if (!quantized_with_cutedsl) {
             nvfp4::quantize_transpose</*use_2d_quantization*/ false>(
                 *grad_tensor, noop_tensor, output_tensor, &quant_config_cpp, stream);
@@ -611,14 +590,11 @@ void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor 
       break;
     }
     case NVTE_MXFP8_1D_SCALING: {
-      bool quantized_with_cutedsl = false;
-#ifdef NVTE_WITH_CUTEDSL
-      quantized_with_cutedsl =
+      const bool quantized_with_cutedsl =
           cutedsl_backend::mxfp8_group_quantize_cutedsl</*IS_DBIAS=*/false, /*IS_DACT=*/false,
                                                         IS_ACT, ParamOP, OP>(
               input_tensor, activations_tensor, noop_tensor, output_tensor, dbias_tensor,
               workspace_tensor, &quant_config_cpp, stream);
-#endif
       if (!quantized_with_cutedsl) {
         mxfp8::group_quantize</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT, ParamOP, OP>(
             input_tensor, activations_tensor, noop_tensor, output_tensor, dbias_tensor,
@@ -737,14 +713,11 @@ void group_quantize_bwd_helper(const NVTEGroupedTensor grad, const NVTEGroupedTe
   // Dispatch to quantization kernel depending on data format
   switch (scaling_mode) {
     case NVTE_MXFP8_1D_SCALING: {
-      bool quantized_with_cutedsl = false;
-#ifdef NVTE_WITH_CUTEDSL
-      quantized_with_cutedsl =
+      const bool quantized_with_cutedsl =
           cutedsl_backend::mxfp8_group_quantize_cutedsl<IS_DBIAS, IS_DACT, /*IS_ACT=*/false,
                                                         ParamOP, OP>(
               grad_tensor, input_tensor, noop_tensor, output_tensor, dbias_tensor, workspace_tensor,
               &quant_config_cpp, stream);
-#endif
       if (!quantized_with_cutedsl) {
         mxfp8::group_quantize<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
             grad_tensor, input_tensor, noop_tensor, output_tensor, dbias_tensor, workspace_tensor,

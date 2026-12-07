@@ -33,18 +33,13 @@ from transformer_engine.pytorch import NVFP4Quantizer
 recipe_available, reason_for_no_recipe = te.is_nvfp4_available(return_reason=True)
 
 CORE_LIB = ctypes.CDLL(str(_get_shared_object_file("core")))
-cutedsl_built = hasattr(CORE_LIB, "nvte_is_cutedsl_backend_built") and bool(
-    CORE_LIB.nvte_is_cutedsl_backend_built()
-)
-cutedsl_enabled = os.environ.get("NVTE_ENABLE_CUTEDSL_BACKEND", "0") != "0"
-if not cutedsl_built:
-    skip_reason = "Transformer Engine was built without NVTE_WITH_CUTEDSL=1"
-elif not cutedsl_enabled:
-    skip_reason = "NVTE_ENABLE_CUTEDSL_BACKEND is not set"
+cutedsl_enabled = os.environ.get("NVTE_ENABLE_CUTEDSL_BACKEND", "1") != "0"
+if not cutedsl_enabled:
+    skip_reason = "NVTE_ENABLE_CUTEDSL_BACKEND=0 disables the CuTeDSL backend"
 else:
     skip_reason = reason_for_no_recipe
 pytestmark = pytest.mark.skipif(
-    not (recipe_available and cutedsl_built and cutedsl_enabled),
+    not (recipe_available and cutedsl_enabled),
     reason=skip_reason,
 )
 
@@ -79,8 +74,7 @@ def set_cutedsl_backend(enabled):
 def _restore_backend_choice_from_env():
     """Restore the flag that decides the CuTeDSL / CUDA backend choice when this pytest module is done."""
     yield
-    flag = os.getenv("NVTE_ENABLE_CUTEDSL_BACKEND")
-    set_cutedsl_backend(flag is not None and not flag.startswith("0"))
+    set_cutedsl_backend(cutedsl_enabled)
 
 
 def flat_dims(shape):
