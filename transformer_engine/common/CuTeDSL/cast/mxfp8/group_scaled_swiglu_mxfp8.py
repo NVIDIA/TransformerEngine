@@ -186,15 +186,17 @@ def scaled_swiglu_quantize_mxfp8_gmem_tile_colwise(
                         half_alpha,
                         glu_linear_offset,
                     )
-                    rY[j, row_idx] = y
+                    rY[pair_idx, row_idx] = y
                     if cutlass.const_expr(IS_FP32):
                         y_lo, y_hi = unpack_i64_to_i32x2(y)
-                        amax[2 * j] = cute.arch.fmax(amax[2 * j], fabs_f32(y_lo.bitcast(Float32)))
-                        amax[2 * j + 1] = cute.arch.fmax(
-                            amax[2 * j + 1], fabs_f32(y_hi.bitcast(Float32))
+                        amax[2 * pair_idx] = cute.arch.fmax(
+                            amax[2 * pair_idx], fabs_f32(y_lo.bitcast(Float32))
+                        )
+                        amax[2 * pair_idx + 1] = cute.arch.fmax(
+                            amax[2 * pair_idx + 1], fabs_f32(y_hi.bitcast(Float32))
                         )
                     else:
-                        amax[j] = amax_x2(amax[j], y)
+                        amax[pair_idx] = amax_x2(amax[pair_idx], y)
 
         # Combine the amaxes of the lanes holding the other rows of the scaling block
         for i in cutlass.range_constexpr(len(amax)):
