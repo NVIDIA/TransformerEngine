@@ -229,6 +229,38 @@ def test_fused_rope_thd(
         assert output_fused.is_contiguous()
 
 
+@pytest.mark.parametrize("tensor_format", ["sbhd", "bshd", "thd"])
+def test_fused_rope_strided_freqs(tensor_format: str) -> None:
+    device = torch.device("cuda:0")
+    seq_length, batch_size, head_num, hidden_size = 64, 2, 4, 128
+    # Every other row of a longer table: a non-contiguous view.
+    freqs = torch.rand(2 * seq_length, 1, 1, hidden_size, device=device)[::2]
+    assert not freqs.is_contiguous()
+
+    cu_seqlens = None
+    if tensor_format == "thd":
+        cu_seqlens = torch.tensor([0, 24, seq_length], dtype=torch.int32, device=device)
+        shape = (seq_length, head_num, hidden_size)
+    elif tensor_format == "sbhd":
+        shape = (seq_length, batch_size, head_num, hidden_size)
+    else:
+        shape = (batch_size, seq_length, head_num, hidden_size)
+    t = torch.rand(shape, device=device, requires_grad=True)
+
+    results = []
+    for fused in (False, True):
+        output = apply_rotary_pos_emb(
+            t, freqs, tensor_format=tensor_format, fused=fused, cu_seqlens=cu_seqlens
+        )
+        _non_overlapping_grad(output).backward()
+        results.append((output, t.grad.detach().clone()))
+        t.grad = None
+
+    (output_unfused, grad_unfused), (output_fused, grad_fused) = results
+    torch.testing.assert_close(output_fused, output_unfused)
+    torch.testing.assert_close(grad_fused, grad_unfused)
+
+
 @pytest.mark.parametrize("start_positions", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("hidden_size", [128, 256])

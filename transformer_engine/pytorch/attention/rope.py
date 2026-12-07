@@ -145,6 +145,8 @@ class FusedRoPEFunc(torch.autograd.Function):
 
         if freqs.dtype != torch.float32:
             freqs = freqs.float()
+        # The kernel indexes freqs rows from its data pointer and ignores strides.
+        freqs = freqs.contiguous()
         assert tensor_format in (
             "sbhd",
             "bshd",
