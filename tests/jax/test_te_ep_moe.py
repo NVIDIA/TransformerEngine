@@ -1261,7 +1261,9 @@ class TestTeEpMoeDispatchMxfp8:
         with mesh:
             lowered = jax.jit(jax.grad(loss_fn, argnums=(0, 1))).lower(variables["params"], x)
             hlo = lowered.as_text()
-        assert "te_ep_combine_bwd_ffi" not in hlo, "Expected MXFP8 combine_bwd to bypass BF16 ep_combine_bwd"
+        assert (
+            "te_ep_combine_bwd_ffi" not in hlo
+        ), "Expected MXFP8 combine_bwd to bypass BF16 ep_combine_bwd"
         assert "te_grouped_requantize" in hlo or "grouped_requantize" in hlo
 
 
