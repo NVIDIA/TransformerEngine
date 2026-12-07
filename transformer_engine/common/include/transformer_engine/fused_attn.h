@@ -217,16 +217,16 @@ void nvte_populate_rng_state_async(NVTETensor rng_state_dst, const NVTETensor se
 
 /*!  \brief Count the non-empty segments in a batch of cumulative sequence lengths.
  *
+ *  \deprecated Transformer Engine no longer calls this function. It worked around cuDNN versions
+ *              before 9.3, which could not handle an actual sequence length of 0, and is
+ *              scheduled for removal in a future release.
+ *
  * \warning   This API is **experimental** and subject to change.
  *
  *  \param[in]     cu_seqlens               Cumulative sequence lengths, [batch_size + 1].
  *  \param[in]     workspace                Workspace tensor.
  *  \param[in]     len                      batch_size x sequence_length.
  *  \param[in]     stream                   CUDA stream used for this operation.
- *
- *  \deprecated Transformer Engine no longer calls this function. It worked around cuDNN versions
- *              before 9.3, which could not handle an actual sequence length of 0, and is
- *              scheduled for removal in a future release.
  */
 uint32_t nvte_get_runtime_num_segments(NVTETensor cu_seqlens, NVTETensor workspace, size_t len,
                                        cudaStream_t stream);

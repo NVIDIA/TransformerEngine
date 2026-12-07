@@ -185,7 +185,10 @@ void nvte_ep_dispatch(NVTETensor handle_mem, NVTETensor topk_idx, NVTETensor tok
                       NVTECommWindow recv_topk_weights_win, const NVTEEpLayerConfig* layer_cfg,
                       cudaStream_t stream);
 
-/*! \brief Deprecated alias for nvte_ep_dispatch. */
+/*! \brief Deprecated alias for nvte_ep_dispatch.
+ *
+ *  \deprecated Use nvte_ep_dispatch instead.
+ */
 void nvte_ep_dispatch_v2(NVTETensor handle_mem, NVTETensor topk_idx, NVTETensor tokens,
                          NVTECommWindow tokens_win, NVTETensor topk_weights,
                          NVTECommWindow topk_weights_win, NVTETensor recv_tokens,
@@ -243,7 +246,10 @@ void nvte_ep_prepare_and_dispatch(NVTETensor handle_mem, NVTETensor topk_idx, NV
 void nvte_ep_combine(NVTETensor handle_mem, NVTETensor expert_out, NVTECommWindow expert_out_win,
                      NVTETensor result, const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
 
-/*! \brief Deprecated alias for nvte_ep_combine. */
+/*! \brief Deprecated alias for nvte_ep_combine.
+ *
+ *  \deprecated Use nvte_ep_combine instead.
+ */
 void nvte_ep_combine_v2(NVTETensor handle_mem, NVTETensor expert_out, NVTECommWindow expert_out_win,
                         NVTETensor result, const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
 
@@ -268,7 +274,10 @@ void nvte_ep_dispatch_bwd(NVTETensor handle_mem, NVTETensor grad, NVTECommWindow
                           NVTETensor grad_tokens, NVTETensor grad_topk_weights,
                           const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
 
-/*! \brief Deprecated alias for nvte_ep_dispatch_bwd. */
+/*! \brief Deprecated alias for nvte_ep_dispatch_bwd.
+ *
+ *  \deprecated Use nvte_ep_dispatch_bwd instead.
+ */
 void nvte_ep_dispatch_bwd_v2(NVTETensor handle_mem, NVTETensor grad, NVTECommWindow grad_win,
                              NVTETensor g_recv_topk_weights, NVTECommWindow g_recv_topk_weights_win,
                              NVTETensor grad_tokens, NVTETensor grad_topk_weights,
@@ -292,7 +301,10 @@ void nvte_ep_combine_bwd(NVTETensor handle_mem, NVTETensor grad, NVTECommWindow 
                          NVTETensor grad_expert_out, NVTECommWindow grad_expert_out_win,
                          const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
 
-/*! \brief Deprecated alias for nvte_ep_combine_bwd. */
+/*! \brief Deprecated alias for nvte_ep_combine_bwd.
+ *
+ *  \deprecated Use nvte_ep_combine_bwd instead.
+ */
 void nvte_ep_combine_bwd_v2(NVTETensor handle_mem, NVTETensor grad, NVTECommWindow grad_win,
                             NVTETensor grad_expert_out, NVTECommWindow grad_expert_out_win,
                             const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);

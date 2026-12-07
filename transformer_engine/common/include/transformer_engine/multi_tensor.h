@@ -320,14 +320,17 @@ void nvte_group_amax_host_split(const NVTETensor input, NVTETensor *outputs,
                                 const size_t *split_sections, size_t num_tensors,
                                 cudaStream_t stream);
 
-/*! \deprecated Use nvte_group_amax_host_split. The signature and behavior are unchanged. */
+/*! \brief Deprecated alias for nvte_group_amax_host_split.
+ *
+ *  \deprecated Use nvte_group_amax_host_split instead.
+ */
 void nvte_group_amax(const NVTETensor input, NVTETensor *outputs, const size_t *split_sections,
                      size_t num_tensors, cudaStream_t stream);
 
-/*! \brief Graph-safe variant of nvte_group_amax for grouped tensors.
+/*! \brief Graph-safe variant of nvte_group_amax_host_split for grouped tensors.
  *
- *  \deprecated Standalone grouped amax entry. Existing behavior is retained for compatibility;
- *              quantization paths should use nvte_group_quantize when supported.
+ *  \deprecated Standalone grouped amax entry. Use nvte_group_quantize instead where
+ *              supported.
  *
  *  This function is experimental and the API is not stable.
  *

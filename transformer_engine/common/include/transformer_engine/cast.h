@@ -470,9 +470,9 @@ void nvte_multi_tensor_quantize(const NVTETensor *inputs, NVTETensor *outputs,
 
 /*! \brief Casts grouped input tensor to quantized output tensors.
  *
- *  \deprecated Legacy host-split rowwise-only NVFP4 quantization with supplied amax.
- *              Retained for compatibility. Use single-tensor nvte_quantize_v2 for ordinary
- *              1D quantization; ordinary grouped 2D quantization is not a replacement.
+ *  \deprecated Legacy host-split rowwise-only NVFP4 quantization with supplied amax. Use
+ *              nvte_quantize on each tensor instead for ordinary 1D quantization; ordinary
+ *              grouped 2D quantization is not a replacement.
  *
  *  \param[in]      input           Input tensor to be cast.
  *  \param[in,out]  outputs         Output quantized tensors.

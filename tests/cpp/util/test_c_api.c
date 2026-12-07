@@ -260,9 +260,11 @@ void call_every_c_api_function(void) {
   nvte_hadamard_transform_amax(NULL, NULL, 0, 0, NULL);
   nvte_hadamard_transform_cast_fusion_columnwise(NULL, NULL, NULL, NULL, NULL);
   nvte_quantize_with_hadamard_transform(NULL, NULL, NULL, NULL, NULL);
+  nvte_group_hadamard_transform_amax_host_split(NULL, NULL, NULL, 0, 0, 0, NULL);
   nvte_group_hadamard_transform_amax(NULL, NULL, NULL, 0, 0, 0, NULL);
   nvte_group_hadamard_transform_amax_graph_safe(NULL, NULL, 0, 0, NULL);
   nvte_group_hadamard_transform_cast_fusion_columnwise(NULL, NULL, NULL, NULL, 0, NULL, NULL);
+  nvte_group_hadamard_transform_cast_fusion_host_split(NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL);
   nvte_group_hadamard_transform_cast_fusion(NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL);
   nvte_group_hadamard_transform_cast_fusion_graph_safe(NULL, NULL, NULL, NULL, NULL, NULL);
 
@@ -290,6 +292,7 @@ void call_every_c_api_function(void) {
   nvte_multi_tensor_scale_tensor_cuda(0, NULL, NULL, 0, 0, NULL, NULL);
   nvte_multi_tensor_compute_scale_and_scale_inv_cuda(0, NULL, NULL, 0, 0, 0, 0, 0, NULL);
   nvte_multi_tensor_compute_scale_inv_e8m0_cuda(0, NULL, 0, 0, NULL);
+  nvte_group_amax_host_split(NULL, NULL, NULL, 0, NULL);
   nvte_group_amax(NULL, NULL, NULL, 0, NULL);
   nvte_group_amax_graph_safe(NULL, NULL, NULL);
 
