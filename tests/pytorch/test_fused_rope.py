@@ -670,3 +670,98 @@ def test_mla_rope_kv(monkeypatch):
     ref_grads = torch.autograd.grad((ref_key, ref_value), (ref_kv, ref_pos), gradients)
     for actual, expected in zip((key, value, *actual_grads), (ref_key, ref_value, *ref_grads)):
         torch.testing.assert_close(actual, expected, atol=0.03125, rtol=0.02)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("tensor_format", ["sbhd", "bshd"])
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_fused_rope_non_contiguous_freqs_and_start_positions(
+    dtype: torch.dtype,
+    tensor_format: str,
+    interleaved: bool,
+) -> None:
+    """Verify fused RoPE matches unfused reference for non-contiguous freqs and start_positions."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(0)
+    seq_length, batch_size, head_num, hidden_size = 16, 2, 4, 64
+    rotary_dim = 32  # partial RoPE (d2 < d)
+
+    t = torch.randn((seq_length, batch_size, head_num, hidden_size), dtype=dtype, device=device)
+    if tensor_format == "bshd":
+        t = t.transpose(0, 1).contiguous()
+    t.requires_grad = True
+
+    rotary_pos_emb = RotaryPositionEmbedding(hidden_size, 0.5, interleaved=interleaved)
+    valid_emb = rotary_pos_emb(seq_length + 16).to(device)
+    # Place valid FP32 frequencies in the leading slice of a wider buffer so freqs is non-contiguous
+    holder = torch.randn((seq_length + 16, 1, 1, hidden_size), dtype=torch.float32, device=device)
+    holder[..., :rotary_dim] = valid_emb
+    freqs_strided = holder[..., :rotary_dim]
+    assert freqs_strided.dtype == torch.float32
+    assert not freqs_strided.is_contiguous()
+
+    sp_table = torch.tensor([[1, 11], [3, 13]], dtype=torch.int32, device=device)
+    start_positions_strided = sp_table[:, 0]
+    assert not start_positions_strided.is_contiguous()
+
+    output_unfused = apply_rotary_pos_emb(
+        t.float(),
+        freqs_strided,
+        tensor_format=tensor_format,
+        start_positions=start_positions_strided,
+        interleaved=interleaved,
+        fused=False,
+    ).to(dtype)
+    grad_out = torch.randn_like(output_unfused)
+    output_unfused.backward(grad_out)
+    grad_unfused = t.grad.detach().clone()
+    t.grad = None
+
+    output_fused = apply_rotary_pos_emb(
+        t,
+        freqs_strided,
+        tensor_format=tensor_format,
+        start_positions=start_positions_strided,
+        interleaved=interleaved,
+        fused=True,
+    )
+    output_fused.backward(grad_out)
+    grad_fused = t.grad.detach().clone()
+
+    torch.testing.assert_close(output_fused, output_unfused)
+    torch.testing.assert_close(grad_fused, grad_unfused)
+    torch.testing.assert_close(output_fused[..., rotary_dim:], t.detach()[..., rotary_dim:])
+
+
+def test_fused_rope_thd_non_contiguous_cu_seqlens() -> None:
+    """Verify fused RoPE THD matches contiguous cu_seqlens when cu_seqlens is non-contiguous."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(0)
+    total_tokens, head_num, hidden_size = 16, 4, 64
+    t_ref = torch.randn(
+        (total_tokens, head_num, hidden_size),
+        dtype=torch.bfloat16,
+        device=device,
+        requires_grad=True,
+    )
+    t_nc = t_ref.detach().clone().requires_grad_(True)
+
+    rotary_pos_emb = RotaryPositionEmbedding(hidden_size, 0.5, interleaved=False)
+    emb = rotary_pos_emb(32).to(device)
+
+    cu_table = torch.tensor([[0, 99], [7, 88], [16, 77]], dtype=torch.int32, device=device)
+    cu_seqlens_strided = cu_table[:, 0]
+    assert not cu_seqlens_strided.is_contiguous()
+
+    out_ref = apply_rotary_pos_emb(
+        t_ref, emb, tensor_format="thd", cu_seqlens=cu_seqlens_strided.contiguous(), fused=True
+    )
+    out_nc = apply_rotary_pos_emb(
+        t_nc, emb, tensor_format="thd", cu_seqlens=cu_seqlens_strided, fused=True
+    )
+    grad_out = torch.randn_like(out_ref)
+    out_ref.backward(grad_out)
+    out_nc.backward(grad_out)
+
+    torch.testing.assert_close(out_nc, out_ref)
+    torch.testing.assert_close(t_nc.grad, t_ref.grad)

@@ -145,6 +145,12 @@ class FusedRoPEFunc(torch.autograd.Function):
 
         if freqs.dtype != torch.float32:
             freqs = freqs.float()
+        if not freqs.is_contiguous():
+            freqs = freqs.contiguous()
+        if cu_seqlens is not None and not cu_seqlens.is_contiguous():
+            cu_seqlens = cu_seqlens.contiguous()
+        if start_positions is not None and not start_positions.is_contiguous():
+            start_positions = start_positions.contiguous()
         assert tensor_format in (
             "sbhd",
             "bshd",
