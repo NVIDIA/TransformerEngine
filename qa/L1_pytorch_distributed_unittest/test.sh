@@ -22,7 +22,7 @@ FAILED_CASES=""
 export NVTE_FLASH_ATTN_V4=0
 mkdir -p "$XML_LOG_DIR"
 
-pip3 install pytest==8.2.1 || error_exit "Failed to install pytest"
+pip3 install pytest==8.4.2 || error_exit "Failed to install pytest"
 
 # Run CP tests (deterministic + non-deterministic) first so they can be parallelized.
 # Each needs 4 GPUs, so >=8 GPUs allows them to run concurrently on disjoint GPU sets.
@@ -43,8 +43,19 @@ else
     NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 python3 -m pytest -v -s --junitxml=$XML_LOG_DIR/pytest_test_attention_deterministic_with_cp.xml $TE_PATH/tests/pytorch/attention/test_attention_with_cp.py || test_fail "NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 test_attention_with_cp.py"
 fi
 
+# Run once after both CP variants so CP8 can use all visible GPUs without contention.
+python3 -m pytest -v -s --junitxml="$XML_LOG_DIR/pytest_cp_uniform.xml" \
+    "$TE_PATH/tests/pytorch/attention/benchmark_cp.py::test_cp_benchmark_configs["{2,4,8}"-FusedAttention-"{p2p,all_gather,a2a}"-thd-uniform_256x2k]" \
+    || test_fail "CP uniform correctness"
+
+NVTE_GDN_TEST_REQUIRED=1 NVTE_GDN_CP_TEST_REQUIRED=1 python3 -m pytest -v -s --junitxml=$XML_LOG_DIR/pytest_test_gdn_attention_with_cp.xml $TE_PATH/tests/pytorch/attention/test_gdn_attention_with_cp.py || test_fail "test_gdn_attention_with_cp.py"
+for QKV_FORMAT in bshd thd; do
+    python3 -m torch.distributed.run --standalone --nproc-per-node=2 "$TE_PATH/docs/examples/attention/example_linear_attention.py" --cp --qkv-format "$QKV_FORMAT" || test_fail "example_linear_attention.py CP ($QKV_FORMAT)"
+done
+
 python3 -m pytest -v -s --junitxml=$XML_LOG_DIR/pytest_test_sanity.xml $TE_PATH/tests/pytorch/distributed/test_sanity.py || test_fail "test_sanity.py"
 python3 -m pytest -v -s --junitxml=$XML_LOG_DIR/pytest_test_parallel_cross_entropy.xml $TE_PATH/tests/pytorch/distributed/test_parallel_cross_entropy.py || test_fail "test_parallel_cross_entropy.py"
+python3 -m pytest -v -s --junitxml=$XML_LOG_DIR/pytest_test_symmetric_memory.xml $TE_PATH/tests/pytorch/distributed/test_symmetric_memory.py || test_fail "test_symmetric_memory.py"
 python3 -m pytest -v -s --junitxml=$XML_LOG_DIR/pytest_test_numerics.xml $TE_PATH/tests/pytorch/distributed/test_numerics.py || test_fail "test_numerics.py"
 python3 -m pytest -v -s --junitxml=$XML_LOG_DIR/pytest_test_numerics_exact.xml $TE_PATH/tests/pytorch/distributed/test_numerics_exact.py || test_fail "test_numerics_exact.py"
 python3 -m pytest -v -s --junitxml=$XML_LOG_DIR/pytest_test_fusible_ops.xml $TE_PATH/tests/pytorch/distributed/test_fusible_ops.py || test_fail "test_fusible_ops.py"
@@ -54,6 +65,7 @@ python3 -m pytest -v -s --junitxml=$XML_LOG_DIR/pytest_test_fusible_ops_with_use
 python3 -m pytest -v -s --junitxml=$XML_LOG_DIR/pytest_test_cp_utils.xml $TE_PATH/tests/pytorch/attention/test_cp_utils.py || test_fail "test_cp_utils.py"
 python3 -m pytest -v -s --junitxml=$XML_LOG_DIR/pytest_test_cu_seqlens_cache.xml $TE_PATH/tests/pytorch/attention/test_cu_seqlens_cache.py || test_fail "test_cu_seqlens_cache.py"
 python3 -m pytest -v -s --junitxml=$XML_LOG_DIR/pytest_test_cast_master_weights_to_fp8.xml $TE_PATH/tests/pytorch/distributed/test_cast_master_weights_to_fp8.py || test_fail "test_cast_master_weights_to_fp8.py"
+python3 -m pytest -v -s --junitxml=$XML_LOG_DIR/pytest_test_nvfp4_master_weight_cast.xml $TE_PATH/tests/pytorch/distributed/test_nvfp4_master_weight_cast.py || test_fail "test_nvfp4_master_weight_cast.py"
 python3 -m pytest -v -s --junitxml=$XML_LOG_DIR/pytest_test_newton_schulz.xml $TE_PATH/tests/pytorch/distributed/test_newton_schulz.py || test_fail "test_newton_schulz.py"
 python3 -m pytest -v -s --junitxml=$XML_LOG_DIR/pytest_test_ep.xml $TE_PATH/tests/pytorch/distributed/test_ep.py || test_fail "test_ep.py"
 

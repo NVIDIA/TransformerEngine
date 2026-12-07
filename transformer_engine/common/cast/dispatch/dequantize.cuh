@@ -16,9 +16,14 @@
 #include "../../common.h"
 #include "../fp8/dequantize_fp8.cuh"
 #include "../fp8_blockwise/group_dequantize_fp8_blockwise.cuh"
+#include "../mxfp4/dequantize_mxfp4.cuh"
 #include "../mxfp8/dequantize_mxfp8.cuh"
 #include "../mxfp8/group_dequantize_mxfp8.cuh"
 #include "../nvfp4/dequantize_nvfp4.cuh"
+
+#ifdef NVTE_WITH_CUTEDSL
+#include "../mxfp8/dequantize_mxfp8_cutedsl.cuh"
+#endif
 
 namespace transformer_engine {
 namespace dispatch {
@@ -39,9 +44,19 @@ inline void dequantize_helper(const Tensor &input, Tensor *output, cudaStream_t 
       fp8::dequantize(input, output, stream);
       break;
     }
+    case NVTE_MXFP4_1D_SCALING: {
+      mxfp4::dequantize(input, output, stream);
+      break;
+    }
     case NVTE_MXFP8_1D_SCALING: {
       if (is_supported_by_CC_100()) {
-        mxfp8::dequantize(input, output, stream);
+        bool dequantized_with_cutedsl = false;
+#ifdef NVTE_WITH_CUTEDSL
+        dequantized_with_cutedsl = cutedsl_backend::mxfp8_dequantize_cutedsl(input, output, stream);
+#endif
+        if (!dequantized_with_cutedsl) {
+          mxfp8::dequantize(input, output, stream);
+        }
       } else {
         NVTE_ERROR("MXFP8 Dequantization is NOT supported by architectures < 10.0");
       }

@@ -101,17 +101,14 @@ def nvfp4_vanilla():
 
 
 def nvfp4_row_scaled():
-    nvfp4_recipe = recipe.NVFP4BlockScaling(
-        disable_rht=True,
+    return recipe.NVFP4BlockScaling(
+        disable_rht=False,
         disable_stochastic_rounding=True,
         disable_2d_quantization=True,
         row_scaled_activation=True,
-        backward_override="dequantized",
+        row_scaled_weight=True,
+        backward_override=None,
     )
-    nvfp4_recipe.fp4_quant_fwd_inp = recipe.QParams()
-    nvfp4_recipe.fp4_quant_fwd_weight = recipe.QParams()
-    nvfp4_recipe.fp4_quant_bwd_grad = recipe.QParams()
-    return nvfp4_recipe
 
 
 def nvfp4_4over6():
@@ -472,6 +469,8 @@ def test_sanity_layernorm_linear(
             pytest.skip("Model config does not support FP8")
         if fp8_recipe.nvfp4() and dtype == torch.float16:
             pytest.skip("FP16 output for NVFP4 not supported")
+        if fp8_recipe.nvfp4() and not fp8_recipe.disable_rht and dtype != torch.bfloat16:
+            pytest.skip("NVFP4 RHT requires BF16 input")
 
     sigma = 0.023
     init_method = init_method_normal(sigma)
@@ -514,6 +513,8 @@ def test_sanity_linear(
             pytest.skip("Model config does not support FP8")
         if fp8_recipe.nvfp4() and dtype == torch.float16:
             pytest.skip("FP16 output for NVFP4 not supported")
+        if fp8_recipe.nvfp4() and not fp8_recipe.disable_rht and dtype != torch.bfloat16:
+            pytest.skip("NVFP4 RHT requires BF16 input")
 
     sigma = 0.023
     output_layer_init_method = scaled_init_method_normal(sigma, config.num_layers)
@@ -556,6 +557,8 @@ def test_sanity_linear_with_zero_tokens(
             pytest.skip("Model config does not support FP8")
         if fp8_recipe.nvfp4() and dtype == torch.float16:
             pytest.skip("FP16 output for NVFP4 not supported")
+        if fp8_recipe.nvfp4() and not fp8_recipe.disable_rht and dtype != torch.bfloat16:
+            pytest.skip("NVFP4 RHT requires BF16 input")
 
     use_fp8 = fp8_recipe is not None
     with quantized_model_init(enabled=use_fp8 and fp8_model_params, recipe=fp8_recipe):
@@ -605,8 +608,6 @@ def test_sanity_grouped_linear(
     # Small batch size used to catch bug from https://github.com/NVIDIA/TransformerEngine/pull/1527.
     bs = bs * 16
     num_tokens = bs * config.max_seqlen_q * (num_gemms - 1)
-    if os.environ.get("NVTE_GROUPED_LINEAR_SINGLE_PARAM", "0") == "0" and single_param:
-        pytest.skip("single parameter grouped linear requires NVTE_GROUPED_LINEAR_SINGLE_PARAM=1")
     skip_unsupported_backward_override("grouped_linear", fp8_recipe, backward_override)
     if fp8_recipe is not None:
         fp8_recipe = copy.deepcopy(fp8_recipe)
@@ -624,7 +625,7 @@ def test_sanity_grouped_linear(
         tokens_per_nonempty_expert = bs * config.max_seqlen_q
         if tokens_per_nonempty_expert % 128 != 0:
             pytest.skip("Single grouped parameters require each nonempty m_split to be 128-aligned")
-        k_alignment = 64
+        k_alignment = 128 if getattr(fp8_recipe, "row_scaled_activation", False) else 64
         if config.hidden_size % k_alignment != 0:
             pytest.skip(f"Single grouped parameters require GEMM K to be {k_alignment}-aligned")
 
@@ -1186,6 +1187,81 @@ def test_sanity_gradient_accumulation_fusion(dtype, fp8_recipe, model, skip_wgra
     _test_sanity_e2e_gradient_accumulation_fusion(block, dtype, config, fp8_recipe, skip_wgrad)
 
 
+def _wgrad_fusion_module(module: str, hidden: int, dtype: torch.dtype):
+    """A module that accumulates its weight gradients into ``main_grad``, and its forward."""
+    kwargs = dict(params_dtype=dtype, device="cuda", fuse_wgrad_accumulation=True)
+    if module == "Linear":
+        block = Linear(hidden, hidden, bias=False, **kwargs)
+    elif module == "LayerNormLinear":
+        block = LayerNormLinear(hidden, hidden, bias=False, **kwargs)
+    elif module == "LayerNormMLP":
+        block = LayerNormMLP(hidden, 2 * hidden, bias=False, **kwargs)
+    elif module == "GroupedLinear":
+        block = GroupedLinear(2, hidden, hidden, bias=False, **kwargs)
+        return block, lambda x: block(x, [x.shape[0] // 2, x.shape[0] - x.shape[0] // 2])
+    else:
+        block = te.ops.Linear(
+            hidden, hidden, bias=False, device="cuda", dtype=dtype, accumulate_into_main_grad=True
+        )
+    return block, block
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Needs two GPUs.")
+# GroupedLinear is left out: its multi-stream cuBLAS GEMM keeps the streams of the first device
+# it runs on, so its forward pass fails on a second device before any weight gradient.
+@pytest.mark.parametrize("module", ["Linear", "LayerNormLinear", "LayerNormMLP", "ops.Linear"])
+@pytest.mark.parametrize("zero_out_wgrad", all_boolean)
+def test_sanity_fused_wgrad_none_on_multiple_devices(module, zero_out_wgrad):
+    """Fused wgrad writes main_grad and returns None on each device."""
+    dtype, hidden, tokens = torch.bfloat16, 128, 64
+    for device in (0, 1):
+        with torch.cuda.device(device):
+            block, forward = _wgrad_fusion_module(module, hidden, dtype)
+            weights = [
+                p
+                for name, p in block.named_parameters()
+                if "weight" in name and "layer_norm" not in name
+            ]
+            for p in weights:
+                p.main_grad = torch.zeros(p.shape, dtype=torch.float32, device="cuda")
+                p.grad_added_to_main_grad = False
+                p.zero_out_wgrad = zero_out_wgrad
+            x = torch.randn(tokens, hidden, dtype=dtype, device="cuda")
+            forward(x).backward(torch.randn(tokens, hidden, dtype=dtype, device="cuda"))
+            for p in weights:
+                assert p.grad is None
+                assert p.grad_added_to_main_grad
+                assert torch.count_nonzero(p.main_grad) > 0
+
+
+@pytest.mark.parametrize(
+    "module", ["Linear", "LayerNormLinear", "LayerNormMLP", "GroupedLinear", "ops.Linear"]
+)
+@pytest.mark.parametrize("zero_out_wgrad", all_boolean)
+def test_fused_wgrad_after_multiple_forwards_returns_none(module, zero_out_wgrad):
+    """Two uses of a weight accumulate in main_grad without a tensor .grad."""
+    dtype, hidden, tokens = torch.bfloat16, 128, 64
+    torch.manual_seed(seed)
+    block, forward = _wgrad_fusion_module(module, hidden, dtype)
+    weights = [
+        p for name, p in block.named_parameters() if "weight" in name and "layer_norm" not in name
+    ]
+    inputs = [torch.randn(tokens, hidden, dtype=dtype, device="cuda") for _ in range(2)]
+    grad_outputs = [torch.randn(tokens, hidden, dtype=dtype, device="cuda") for _ in range(2)]
+
+    for p in weights:
+        p.main_grad = torch.zeros(p.shape, dtype=torch.float32, device="cuda")
+        p.grad_added_to_main_grad = False
+        p.zero_out_wgrad = zero_out_wgrad
+        p.grad = None
+    outputs = [forward(x) for x in inputs]
+    torch.autograd.backward(outputs, grad_outputs)
+    for p in weights:
+        assert p.grad_added_to_main_grad
+        assert p.grad is None
+        assert torch.count_nonzero(p.main_grad) > 0
+
+
 def test_model_multiple_cast():
     a = torch.zeros((16, 16), device="cuda")
     m = Linear(16, 32)
@@ -1210,6 +1286,16 @@ def test_sanity_gemm_with_unalignment(N, offset, datatype):
 
     _ = general_gemm(A=weight, B=inp)
     torch.cuda.synchronize()
+
+
+def test_sanity_general_gemm_non_fp8_bias_dtype_must_match_out():
+    """BF16 bias + FP32 out must raise on the non-FP8/FP4 path (issue 3562)."""
+    E, H, T = 128, 256, 64
+    weight = torch.randn(E, H, dtype=torch.bfloat16, device="cuda")
+    inp = torch.randn(T, H, dtype=torch.bfloat16, device="cuda")
+    bias = torch.randn(E, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match="bias dtype must match output dtype"):
+        general_gemm(weight, inp, torch.float32, layout="TN", bias=bias)
 
 
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
@@ -1348,9 +1434,8 @@ def test_quantized_param_attrs_survive_apply(move):
 
 
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
-def test_grouped_linear_single_param_preserves_high_precision_init(monkeypatch):
+def test_grouped_linear_single_param_preserves_high_precision_init():
     """Grouped MXFP8 and discrete weights produce identical FP32 master initialization."""
-    monkeypatch.setenv("NVTE_GROUPED_LINEAR_SINGLE_PARAM", "1")
     num_gemms = 3
 
     def make_module(single_grouped_weight):
@@ -1401,9 +1486,8 @@ def test_grouped_linear_single_param_preserves_high_precision_init(monkeypatch):
 
 
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
-def test_grouped_linear_rejects_partial_high_precision_init(monkeypatch):
+def test_grouped_linear_rejects_partial_high_precision_init():
     """Packing fails rather than mixing preserved and dequantized initialization."""
-    monkeypatch.setenv("NVTE_GROUPED_LINEAR_SINGLE_PARAM", "1")
     with quantized_model_init(
         enabled=True,
         recipe=recipe.MXFP8BlockScaling(),

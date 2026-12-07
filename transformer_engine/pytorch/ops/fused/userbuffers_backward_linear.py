@@ -11,12 +11,14 @@ import warnings
 import torch
 
 from transformer_engine_torch import CommOverlapType, bulk_overlap_ag_with_external_gemm
+from transformer_engine.pytorch.device import te_device_type
 from ...cpp_extensions import general_gemm
 from ...distributed import gather_along_first_dim, get_distributed_world_size
 from ...module.base import (
     _2X_ACC_DGRAD,
     _2X_ACC_WGRAD,
     fill_userbuffers_buffer_for_all_gather,
+    get_cublasmp_all_gather_output,
     get_ub,
     using_cublasmp_backend,
 )
@@ -26,7 +28,7 @@ from ...utils import canonicalize_device, canonicalize_dtype, clear_tensor_data
 from ..basic import BasicLinear, Bias, ReduceScatter
 from .._common import (
     get_accumulate_flag_in_param,
-    get_dummy_wgrads_for_params,
+    mark_wgrads_accumulated,
     get_main_grad_from_param,
     is_quantized_tensor,
     maybe_dequantize,
@@ -181,7 +183,7 @@ class UserbuffersBackwardLinear(FusedOperation):
             else:
                 device = grad_output.device
         device = canonicalize_device(device)
-        if device.type != "cuda":
+        if device.type != te_device_type():
             raise ValueError(f"Only CUDA devices are supported (got {device})")
 
         # Check datatype
@@ -445,22 +447,32 @@ class UserbuffersBackwardLinear(FusedOperation):
 
             # Initialize grad output
             if is_cublasmp and tensor_parallel_mode == "row":
-                # cuBLASMp's AG+GEMM DGRAD does not preserve the gathered dy ensor. Re-gather
-                # dy_local for wgrad with the appropriate quantization direction for each recipe.
-                if grad_output_quantizer is not None:
-                    if isinstance(grad_output_quantizer, MXFP8Quantizer):
-                        # MXFP8 can't convert rowwise to columnwise, so gather
-                        # columnwise data directly.
-                        grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
-                    else:
-                        # FP8 per-tensor: gather rowwise + create the columnwise
-                        # transpose during the gather.
-                        grad_output_quantizer.set_usage(rowwise=True, columnwise=True)
-                dy, _ = gather_along_first_dim(
-                    dy_local,
+                # cuBLASMp's AG+GEMM DGRAD leaves the gathered dy at the start of its
+                # workspace, so wgrad reuses it for unquantized and per-tensor FP8 data.
+                # Otherwise, re-gather dy_local for wgrad with the appropriate quantization
+                # direction for each recipe.
+                dy_total = get_cublasmp_all_gather_output(
+                    ub_comm_dgrad,
+                    dy,
+                    grad_output_quantizer,
                     tensor_parallel_group,
-                    quantizer=grad_output_quantizer,
                 )
+                if dy_total is None:
+                    if grad_output_quantizer is not None:
+                        if isinstance(grad_output_quantizer, MXFP8Quantizer):
+                            # MXFP8 can't convert rowwise to columnwise, so gather
+                            # columnwise data directly.
+                            grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
+                        else:
+                            # FP8 per-tensor: gather rowwise + create the columnwise
+                            # transpose during the gather.
+                            grad_output_quantizer.set_usage(rowwise=True, columnwise=True)
+                    dy_total, _ = gather_along_first_dim(
+                        dy_local,
+                        tensor_parallel_group,
+                        quantizer=grad_output_quantizer,
+                    )
+                dy = dy_total
             elif tensor_parallel_mode == "row" and isinstance(
                 grad_output_quantizer, MXFP8Quantizer
             ):
@@ -626,9 +638,9 @@ class UserbuffersBackwardLinear(FusedOperation):
         clear_tensor_data(x_local)
 
         # Megatron-LM wgrad fusion
-        # Note: Return dummy tensor for grad weight if needed.
+        # Return None for the weight grad once main_grad is updated.
         if accumulate_into_main_grad:
-            grad_weight = get_dummy_wgrads_for_params([linear_op.weight])[0]
+            grad_weight = mark_wgrads_accumulated([linear_op.weight])[0]
 
         # Return gradients
         grad_params = [() for _ in range(len(self.basic_ops))]
@@ -641,7 +653,7 @@ class UserbuffersBackwardLinear(FusedOperation):
     @staticmethod
     def fuse_backward_ops(
         ops: list[FusibleOperation],
-        **unused,  # pylint: disable=unused-argument
+        **_unused,
     ) -> list[FusibleOperation]:
         """Apply operation fusion for backward pass.
 

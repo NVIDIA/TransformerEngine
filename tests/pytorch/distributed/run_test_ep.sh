@@ -71,11 +71,31 @@ run_pass() {
   if [ -z "${KEEP_EP_LOGS:-}" ]; then rm -f "${log}"; fi
 }
 
+# Opt-in via NVTE_TEST_EP_CLASSIC_PG=1: cover only the classic ProcessGroupNCCL
+# comm-borrow branch. Recent torch defaults the "nccl" backend to ProcessGroupNCCL2,
+# which the passes below exercise; forcing the classic backend covers the other
+# get_nccl_comm_ptr branch. Torch builds without the classic backend (pytorch#205374)
+# ignore TORCH_DIST_USE_NCCL2=0, so this pass would only repeat the NCCL2 coverage.
+if [ "${NVTE_TEST_EP_CLASSIC_PG:-0}" = "1" ]; then
+  # Exit 3 means the header is missing; any other failure is a real error, not a skip.
+  python3 -c 'import torch, pathlib, sys; sys.exit(0 if (pathlib.Path(torch.__file__).parent / "include/torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp").exists() else 3)'
+  probe=$?
+  if [ "$probe" -eq 3 ]; then
+    echo "SKIP classic_pg: this torch build has no classic ProcessGroupNCCL"
+    exit 0
+  elif [ "$probe" -ne 0 ]; then
+    echo "classic_pg: probing torch for the classic ProcessGroupNCCL failed (exit $probe)"
+    exit 1
+  fi
+  TORCH_DIST_USE_NCCL2=0 run_pass "classic_pg" 0
+  exit $RET
+fi
+
 run_pass "default" 0
 run_pass "zero_copy" 1
 run_pass "eager" 0 1
 run_pass "overflow" 0 0 1
-# MXFP8 grouped dispatch pins the per-expert alignment to 128, which the backend caches
+# The MXFP8 pass uses per-expert alignment 256 for grouped MLP fusion. The backend caches it
 # process-wide, so its tests get their own passes (normal + zero-copy + eager IO). mxfp8 is the
 # 5th arg; eager is the 3rd.
 run_pass "mxfp8" 0 0 0 1

@@ -3,8 +3,10 @@
 # See LICENSE for license information.
 
 import copy
+import json
 import os
 import sys
+import time
 import logging
 from contextlib import nullcontext
 import torch
@@ -13,7 +15,10 @@ from transformer_engine.pytorch.attention.dot_product_attention.context_parallel
     get_cu_seqlens_on_cp_rank,
     get_thd_partitioned_indices,
 )
-from transformer_engine.pytorch.attention.dot_product_attention.utils import combine_and_quantize
+from transformer_engine.pytorch.attention.dot_product_attention.utils import (
+    combine_and_quantize,
+    get_thd_padding_mask,
+)
 from transformer_engine.pytorch import DType
 from test_attention_with_cp import (
     model_configs_flash_attn,
@@ -35,6 +40,16 @@ from transformer_engine.common.recipe import (
 )
 from utils import ModelConfig, compare_and_assert
 
+# Keep benchmark-only workload aliases out of the core correctness suite.
+try:
+    from benchmark_cp import model_configs_fused_attn as _bench_cfgs_fused_attn
+
+    for _key, _config in _bench_cfgs_fused_attn.items():
+        model_configs_fused_attn.setdefault(_key, _config)
+        model_configs_flash_attn.setdefault(_key, _config)
+except ImportError:
+    pass
+
 # Pool mode (NVTE_CP_POOL_PG=1) only: shared CP collective groups, created once
 # per pool by run_attention_with_cp_pool.main() and reused across every case in
 # that pool. world_size and the rank set don't change per case, so re-creating
@@ -54,6 +69,7 @@ def generate_input_shapes(
     kernel_backend: str,
     fa_pad_between_seqs: str = "False",
     load_balancing_strategy=CPLoadBalancingStrategy.DUAL_CHUNK_SWAP,
+    thd_seqlen_pattern: str = "random",
 ):
     if qkv_format == "bshd":
         q_input_shape = (
@@ -133,9 +149,38 @@ def generate_input_shapes(
                     dtype=torch.int32,
                 )
         else:
-            seqlens_q = torch.randint(0, config.max_seqlen_q + 1, [config.batch_size]).to(
-                torch.int32
-            )
+            batch_size = config.batch_size
+            max_seqlen = config.max_seqlen_q
+            if "," in thd_seqlen_pattern:
+                explicit_seqlens = [int(length) for length in thd_seqlen_pattern.split(",")]
+                if not explicit_seqlens or any(length <= 0 for length in explicit_seqlens):
+                    raise ValueError("Explicit THD sequence lengths must all be positive")
+                if max(explicit_seqlens) > max_seqlen:
+                    raise ValueError(
+                        "Explicit THD sequence lengths must not exceed the configured maximum"
+                    )
+                seqlens_q = torch.tensor(
+                    explicit_seqlens,
+                    dtype=torch.int32,
+                )
+                config.batch_size = len(seqlens_q)
+                config.max_seqlen_q = int(seqlens_q.max())
+                config.max_seqlen_kv = config.max_seqlen_q
+            elif thd_seqlen_pattern == "max":
+                seqlens_q = torch.full([batch_size], max_seqlen, dtype=torch.int32)
+            elif thd_seqlen_pattern == "half":
+                seqlens_q = torch.full([batch_size], max_seqlen // 2, dtype=torch.int32)
+            elif thd_seqlen_pattern == "linear":
+                seqlens_q = torch.linspace(1, max_seqlen, batch_size).to(torch.int32)
+            elif thd_seqlen_pattern == "alternating":
+                seqlens_q = torch.tensor(
+                    [max_seqlen if i % 2 == 0 else max_seqlen // 4 for i in range(batch_size)],
+                    dtype=torch.int32,
+                )
+            elif thd_seqlen_pattern == "random":
+                seqlens_q = torch.randint(0, max_seqlen + 1, [batch_size], dtype=torch.int32)
+            else:
+                raise ValueError(f"Unsupported THD sequence-length pattern: {thd_seqlen_pattern}")
             seqlens_q_padded = (
                 (seqlens_q + 2 * world_size - 1) // (world_size * 2) * (world_size * 2)
             )
@@ -219,6 +264,91 @@ def get_tols(config, dtype):
     return atol, rtol, rmse_tol
 
 
+def assert_matches_independent_reference(out, q, k, v, config, qkv_format, dtype, softmax_scale):
+    """Check the non-CP output against a float64 reference instead of against another run.
+
+    The CP suite compares a context-parallel run with a non-CP run *of the same backend*
+    (``tensors_no_cp`` vs ``tensors_cp``). That validates the context-parallel plumbing and nothing
+    about the kernel beneath it: any error affecting both sides equally cancels and the comparison
+    passes. It is not a theoretical gap -- a backend was found returning an all-zero output while
+    two of three ``cp_comm_type`` values reported PASS, because zeros matched zeros. The same
+    structure then reported a partial *fix* as a regression, since correcting one side made the two
+    disagree.
+
+    This anchors one (batch, head) slice of the non-CP output to an independently computed
+    reference, so a systematically wrong kernel cannot cancel itself out. It is a sanity bound, not
+    a precision test -- the CP/no-CP comparison already covers precision. It is meant to catch
+    catastrophic wrongness: zeros, NaNs, a mask applied in the wrong place.
+
+    float64 rather than float32: torch computes fp32 matmuls in TF32 on Ampere and newer, whose
+    significand is 11 bits -- the same as fp16 -- so an fp32 reference cannot judge a bf16 kernel.
+
+    Configurations the reference does not model (fp8, bias, non-vanilla softmax, thd/ragged,
+    padding masks) are skipped rather than approximated, so this never fails for a reason it cannot
+    explain.
+    """
+    if qkv_format not in ("bshd", "sbhd"):
+        return
+    if dtype == "fp8" or config.attn_bias_type != "no_bias" or config.softmax_type != "vanilla":
+        return
+    # Softcap rescales the scores through tanh before the softmax. Modelling it here would mean
+    # duplicating that formula in the reference, which is how a reference starts reimplementing the
+    # thing it is supposed to check independently. Skipped instead.
+    if getattr(config, "softcap", 0.0):
+        return
+    if "padding" in config.attn_mask_type:
+        return
+    if out is None or q is None:
+        return
+    # DotProductAttention returns [..., h * d_v], i.e. 3D. Restore the head axis from q and v --
+    # without this the guard below would return early and the whole check would silently do
+    # nothing, which is the failure mode this function exists to catch in the first place.
+    if out.dim() == 3:
+        out = out.view(*out.shape[:2], q.shape[2], v.shape[-1])
+    if out.dim() != 4:
+        return
+
+    seq_dim = 1 if qkv_format == "bshd" else 0
+    # One (batch, head) slice: the full float64 score matrix would be gigabytes.
+    take = (
+        lambda t, head: (t[0, :, head] if qkv_format == "bshd" else t[:, 0, head]).detach().double()
+    )
+    qhead, kvhead = 0, 0  # GQA groups are contiguous, so q head 0 belongs to kv group 0
+    qs, ks, vs = take(q, qhead), take(k, kvhead), take(v, kvhead)
+    got = take(out, qhead)
+    sq, skv = qs.shape[0], ks.shape[0]
+
+    scores = (qs @ ks.transpose(-1, -2)) * softmax_scale
+    window = getattr(config, "window_size", None)
+    left, right = window if window is not None else (-1, -1)
+    if "causal" in config.attn_mask_type:
+        right = 0
+    # Bottom-right alignment when the lengths differ; identical to top-left when they do not.
+    offset = (skv - sq) if "bottom_right" in config.attn_mask_type else 0
+    blocked = torch.zeros(sq, skv, dtype=torch.bool, device=qs.device)
+    if right != -1:
+        blocked |= torch.ones(sq, skv, dtype=torch.bool, device=qs.device).triu(offset + right + 1)
+    if left != -1:
+        blocked |= torch.ones(sq, skv, dtype=torch.bool, device=qs.device).tril(offset - left - 1)
+    scores = scores.masked_fill(blocked, float("-inf"))
+    reference = torch.softmax(scores, dim=-1) @ vs
+
+    # Reported separately from the tolerance: an all-zero or non-finite output is the specific
+    # failure this exists to catch, and it should be named rather than shown as a large error.
+    assert torch.isfinite(out).all(), "non-CP output is not finite"
+    assert out.abs().max() > 0, (
+        "non-CP output is all zeros -- the backend computed nothing. The CP/no-CP comparison"
+        " cannot see this, because both sides are equally zero."
+    )
+    denom = reference.abs().max().clamp_min(1e-12)
+    error = float((got - reference).abs().max() / denom)
+    assert error < 5e-2, (
+        "non-CP output disagrees with an independent float64 reference: relative error"
+        f" {error:.3e}. This is a loose sanity bound, so exceeding it points at a wrong mask or a"
+        " wrong kernel rather than a precision issue."
+    )
+
+
 def run_dpa_with_cp(
     dtype="bf16",
     model=None,
@@ -235,10 +365,19 @@ def run_dpa_with_cp(
     deterministic="False",
     load_balancing_strategy="DUAL_CHUNK_SWAP",
     softcap="0.0",
+    benchmark="0",
+    thd_seqlen_pattern="random",
     log_level=logging.WARNING,
 ):
     """Test DotProductAttention module with context parallelism"""
+    torch.manual_seed(1234)
     logging.root.setLevel(log_level)
+    benchmark_iters = int(benchmark)
+    cp_bench_only = os.getenv("NVTE_CP_BENCH_ONLY", "0") == "1"
+    if cp_bench_only and benchmark_iters <= 0:
+        raise ValueError("NVTE_CP_BENCH_ONLY requires benchmark > 0")
+    if cp_bench_only and int(os.getenv("RANK", "0")) == 0:
+        print("CP_BENCH_ONLY correctness_paths=skipped inputs=rank_local", flush=True)
     load_balancing_strategy = CPLoadBalancingStrategy[load_balancing_strategy]
     # When is_training is False, gradient outputs are None.
     is_training = is_training == "True"
@@ -257,6 +396,8 @@ def run_dpa_with_cp(
     os.environ["NVTE_FP8_DPA_BWD"] = "1" if fp8_bwd else "0"
     fp8_dpa = fp8_dpa == "True" and dtype == "fp8"
     fp8_mha = fp8_mha == "True" and dtype == "fp8" and scaling_mode != "mxfp8"
+    if benchmark_iters > 0 and dtype == "fp8":
+        raise ValueError("CP benchmark mode currently supports fp16 and bf16 only")
     f16_O = dtype == "fp8" and scaling_mode in ["current", "mxfp8"] and f16_O == "True"
     os.environ["NVTE_DPA_FP8CS_O_in_F16"] = "1" if f16_O else "0"
     os.environ["NVTE_FLASH_ATTN"] = "0"
@@ -297,6 +438,8 @@ def run_dpa_with_cp(
         device_count = torch.cuda.device_count()
         device = rank % device_count
         torch.cuda.set_device(device)
+    # Seed after selecting the rank-local device so every process seeds the GPU it uses.
+    torch.cuda.manual_seed(1234)
     logging.info(f"[Rank {rank}] Setup: world_size {world_size}")
     if not _pool_managed_pg:
         dist.init_process_group(backend="nccl", world_size=world_size, rank=rank)
@@ -370,13 +513,51 @@ def run_dpa_with_cp(
         kernel_backend,
         fa_pad_between_seqs,
         load_balancing_strategy,
+        thd_seqlen_pattern,
     )
-    q_orig = torch.clamp(torch.randn(q_input_shape, dtype=dtypes[dtype]), min=-1, max=1).cuda()
-    k_orig = torch.clamp(torch.randn(k_input_shape, dtype=dtypes[dtype]), min=-1, max=1).cuda()
-    v_orig = torch.clamp(torch.randn(v_input_shape, dtype=dtypes[dtype]), min=-1, max=1).cuda()
-    dout_orig = torch.clamp(
-        torch.randn(attn_output_shape, dtype=dtypes[dtype]), min=-1, max=1
-    ).cuda()
+    input_shapes = [q_input_shape, k_input_shape, v_input_shape, attn_output_shape]
+    if qkv_format in ("bshd", "sbhd"):
+        # Dense inputs and bias use the same two chunks in both execution modes.
+        seq_idx = torch.tensor([rank, 2 * world_size - rank - 1], device="cuda")
+    if cp_bench_only:
+        if qkv_format in ("bshd", "sbhd"):
+            seq_dim = qkv_format.index("s")
+            input_shapes = [list(shape) for shape in input_shapes]
+            for shape in input_shapes:
+                shape[seq_dim] //= world_size
+        elif qkv_format == "thd":
+            seq_idx_q = get_thd_partitioned_indices(
+                cu_seqlens_q_padded,
+                int(q_input_shape[0]),
+                world_size,
+                rank,
+                device="cuda",
+                load_balancing_strategy=load_balancing_strategy,
+            )
+            seq_idx_kv = get_thd_partitioned_indices(
+                cu_seqlens_kv_padded,
+                int(k_input_shape[0]),
+                world_size,
+                rank,
+                device="cuda",
+                load_balancing_strategy=load_balancing_strategy,
+            )
+            input_shapes = [
+                (seq_idx_q.numel(), *q_input_shape[1:]),
+                (seq_idx_kv.numel(), *k_input_shape[1:]),
+                (seq_idx_kv.numel(), *v_input_shape[1:]),
+                (seq_idx_q.numel(), *attn_output_shape[1:]),
+            ]
+        q_, k_, v_, dout_ = [
+            torch.clamp(torch.randn(shape, dtype=dtypes[dtype]), min=-1, max=1).cuda()
+            for shape in input_shapes
+        ]
+    else:
+        q_orig, k_orig, v_orig, dout_orig = [
+            torch.clamp(torch.randn(shape, dtype=dtypes[dtype]), min=-1, max=1).cuda()
+            for shape in input_shapes
+        ]
+
     if scaling_mode == "delayed":
         qkv_quantizer = Float8Quantizer(
             fp8_dtype=DType.kFloat8E4M3,
@@ -413,11 +594,12 @@ def run_dpa_with_cp(
         dout_quantizer.optimize_for_gemm = True
         dout_quantizer.internal = False
     qkv_layout = "_".join([qkv_format] * 3)
-    q, k, v, dout = [x.clone().detach() for x in [q_orig, k_orig, v_orig, dout_orig]]
-    if fp8_mha:
-        q, k, v, qkv_layout, _ = combine_and_quantize(qkv_layout, q, k, v, qkv_quantizer)
-    for x in [q, k, v]:
-        x.requires_grad = True
+    if not cp_bench_only:
+        q, k, v, dout = [x.clone().detach() for x in [q_orig, k_orig, v_orig, dout_orig]]
+        if fp8_mha:
+            q, k, v, qkv_layout, _ = combine_and_quantize(qkv_layout, q, k, v, qkv_quantizer)
+        for x in [q, k, v]:
+            x.requires_grad = True
 
     if config.attn_bias_type not in ["no_bias", "alibi"]:
         bias_shape_map = {
@@ -442,92 +624,101 @@ def run_dpa_with_cp(
     else:
         bias = None
 
-    ############ run without CP ############
-    logging.info(f"[Rank {rank}] Run without context parallelism")
     if dtype == "fp8":
         fp8_context = autocast(enabled=True, recipe=fp8_recipe, amax_reduction_group=cp_comm_group)
     else:
         fp8_context = nullcontext()
-    max_logit = None
-    with fp8_context:
-        # q, k, v, out in FP8; dout in F16
-        out = core_attn(
-            q,
-            k,
-            v,
-            core_attention_bias_type=config.attn_bias_type,
-            core_attention_bias=bias,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_kv=cu_seqlens_kv,
-            cu_seqlens_q_padded=cu_seqlens_q_padded,
-            cu_seqlens_kv_padded=cu_seqlens_kv_padded,
-            pad_between_seqs=pad_between_seqs,
-            fp8_output=fp8_mha,
-        )
-        if config.return_max_logit:
-            out, max_logit = out
+    if not cp_bench_only:
+        ############ run without CP ############
+        logging.info(f"[Rank {rank}] Run without context parallelism")
+        max_logit = None
+        with fp8_context:
+            # q, k, v, out in FP8; dout in F16
+            out = core_attn(
+                q,
+                k,
+                v,
+                core_attention_bias_type=config.attn_bias_type,
+                core_attention_bias=bias,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_kv=cu_seqlens_kv,
+                cu_seqlens_q_padded=cu_seqlens_q_padded,
+                cu_seqlens_kv_padded=cu_seqlens_kv_padded,
+                pad_between_seqs=pad_between_seqs,
+                fp8_output=fp8_mha,
+            )
+            if config.return_max_logit:
+                out, max_logit = out
+            # Preserve the independent reference for correctness runs, while benchmark-only
+            # execution continues to skip the full non-CP reference path.
+            assert_matches_independent_reference(
+                out, q, k, v, config, qkv_format, dtype, core_attn.softmax_scale
+            )
+            if is_training:
+                if fp8_bwd and fp8_mha:
+                    dout_fp8 = dout_quantizer(dout)
+                    out.backward(dout_fp8)
+                else:
+                    out.backward(dout)
         if is_training:
-            if fp8_bwd and fp8_mha:
-                dout_fp8 = dout_quantizer(dout)
-                out.backward(dout_fp8)
-            else:
-                out.backward(dout)
-    if is_training:
-        dq, dk, dv, dbias = q.grad, k.grad, v.grad, bias.grad if bias is not None else None
-        d_softmax_offset = (
-            core_attn.softmax_offset.grad if config.softmax_type != "vanilla" else None
-        )
-    else:
-        dq, dk, dv, dbias = None, None, None, None
-        d_softmax_offset = None
+            dq, dk, dv, dbias = q.grad, k.grad, v.grad, bias.grad if bias is not None else None
+            d_softmax_offset = (
+                core_attn.softmax_offset.grad if config.softmax_type != "vanilla" else None
+            )
+        else:
+            dq, dk, dv, dbias = None, None, None, None
+            d_softmax_offset = None
 
     ############ run with CP ############
     logging.info(f"[Rank {rank}] Run with context parallelism")
 
     # set up inputs
-    q_, k_, v_, dout_, *rest = [
-        x.clone().detach()
-        for x in [q_orig, k_orig, v_orig, dout_orig] + ([] if bias is None else [bias])
-    ]
-    bias_ = rest[0] if len(rest) else None
-    if qkv_format in ("bshd", "sbhd"):
-        seq_dim = qkv_format.index("s")
-        q_, k_, v_, dout_ = [
-            x.view(
-                *x.shape[:seq_dim],
-                2 * world_size,
-                x.shape[seq_dim] // (2 * world_size),
-                *x.shape[(seq_dim + 1) :],
+    bias_ = bias.clone().detach() if bias is not None else None
+    if not cp_bench_only:
+        q_, k_, v_, dout_ = [x.clone().detach() for x in [q_orig, k_orig, v_orig, dout_orig]]
+        if qkv_format in ("bshd", "sbhd"):
+            seq_dim = qkv_format.index("s")
+            q_, k_, v_, dout_ = [
+                x.view(
+                    *x.shape[:seq_dim],
+                    2 * world_size,
+                    x.shape[seq_dim] // (2 * world_size),
+                    *x.shape[(seq_dim + 1) :],
+                )
+                for x in [q_, k_, v_, dout_]
+            ]
+            q_, k_, v_, dout_ = [x.index_select(seq_dim, seq_idx) for x in [q_, k_, v_, dout_]]
+            q_, k_, v_, dout_ = [
+                x.view(*x.shape[:seq_dim], -1, *x.shape[(seq_dim + 2) :])
+                for x in [q_, k_, v_, dout_]
+            ]
+        elif qkv_format == "thd":
+            seq_idx_q = get_thd_partitioned_indices(
+                cu_seqlens_q_padded,
+                q_.shape[0],
+                world_size,
+                rank,
+                device=q_.device,
+                load_balancing_strategy=load_balancing_strategy,
             )
-            for x in [q_, k_, v_, dout_]
-        ]
-        seq_idx = torch.tensor([rank, 2 * world_size - rank - 1], device=q_.device)
-        q_, k_, v_, dout_ = [x.index_select(seq_dim, seq_idx) for x in [q_, k_, v_, dout_]]
-        q_, k_, v_, dout_ = [
-            x.view(*x.shape[:seq_dim], -1, *x.shape[(seq_dim + 2) :]) for x in [q_, k_, v_, dout_]
-        ]
-    elif qkv_format == "thd":
-        seq_idx_q = get_thd_partitioned_indices(
-            cu_seqlens_q_padded,
-            q_.shape[0],
-            world_size,
-            rank,
-            device=q_.device,
-            load_balancing_strategy=load_balancing_strategy,
-        )
-        seq_idx_kv = get_thd_partitioned_indices(
-            cu_seqlens_kv_padded,
-            k_.shape[0],
-            world_size,
-            rank,
-            device=k_.device,
-            load_balancing_strategy=load_balancing_strategy,
-        )
-        q_, dout_ = [x.index_select(0, seq_idx_q) for x in [q_, dout_]]
-        k_, v_ = [x.index_select(0, seq_idx_kv) for x in [k_, v_]]
-    else:
-        assert False, f"{qkv_format} is an unsupported qkv_format!"
+            seq_idx_kv = get_thd_partitioned_indices(
+                cu_seqlens_kv_padded,
+                k_.shape[0],
+                world_size,
+                rank,
+                device=k_.device,
+                load_balancing_strategy=load_balancing_strategy,
+            )
+            q_, dout_ = [x.index_select(0, seq_idx_q) for x in [q_, dout_]]
+            k_, v_ = [x.index_select(0, seq_idx_kv) for x in [k_, v_]]
+        else:
+            assert False, f"{qkv_format} is an unsupported qkv_format!"
     q_, k_, v_, dout_ = [x.contiguous() for x in [q_, k_, v_, dout_]]
+    if not cp_bench_only:
+        out = out.detach()
+        if max_logit is not None:
+            max_logit = max_logit.detach()
+        del q, k, v, dout, q_orig, k_orig, v_orig, dout_orig
     if scaling_mode == "delayed":
         qkv_quantizer.scale.fill_(1.0)
         qkv_quantizer.amax.fill_(0.0)
@@ -540,10 +731,6 @@ def run_dpa_with_cp(
     if bias_ is not None:
         ndim = bias_.ndim
         seq_q_dim = ndim - 2
-        if qkv_format == "thd":
-            bias_seq_idx = seq_idx_q
-        else:
-            bias_seq_idx = seq_idx
         shape_before_seq = bias_.shape[:seq_q_dim]
         seq_q_size = bias_.shape[seq_q_dim]
         seq_kv_size = bias_.shape[-1]
@@ -553,6 +740,7 @@ def run_dpa_with_cp(
             # Bias is broadcast, no need to partition along sequence dimension
             pass
         else:
+            bias_seq_idx = seq_idx_q if qkv_format == "thd" else seq_idx
             bias_ = bias_.view(
                 *shape_before_seq, 2 * world_size, seq_q_size // (2 * world_size), seq_kv_size
             )
@@ -567,7 +755,11 @@ def run_dpa_with_cp(
         cp_comm_type,
         load_balancing_strategy,
     )
-    if is_training and config.softmax_type != "vanilla":
+    if (
+        is_training
+        and config.softmax_type != "vanilla"
+        and core_attn.softmax_offset.grad is not None
+    ):
         core_attn.softmax_offset.grad.zero_()
     if dtype == "fp8":
         core_attn.fp8_initialized = False
@@ -576,44 +768,117 @@ def run_dpa_with_cp(
     else:
         fp8_context = nullcontext()
 
-    # run attention
-    max_logit_ = None
-    with fp8_context:
-        # q, k, v, out in FP8; dout in F16
-        out_ = core_attn(
-            q_,
-            k_,
-            v_,
-            core_attention_bias_type=config.attn_bias_type,
-            core_attention_bias=bias_,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_kv=cu_seqlens_kv,
-            cu_seqlens_q_padded=cu_seqlens_q_padded,
-            cu_seqlens_kv_padded=cu_seqlens_kv_padded,
-            pad_between_seqs=pad_between_seqs,
-            fp8_output=fp8_mha,
-        )
-        if config.return_max_logit:
-            out_, max_logit_ = out_
+    if not cp_bench_only:
+        # This pass is for correctness; benchmark-only mode enters warmup directly.
+        max_logit_ = None
+        with fp8_context:
+            # q, k, v, out in FP8; dout in F16
+            out_ = core_attn(
+                q_,
+                k_,
+                v_,
+                core_attention_bias_type=config.attn_bias_type,
+                core_attention_bias=bias_,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_kv=cu_seqlens_kv,
+                cu_seqlens_q_padded=cu_seqlens_q_padded,
+                cu_seqlens_kv_padded=cu_seqlens_kv_padded,
+                pad_between_seqs=pad_between_seqs,
+                fp8_output=fp8_mha,
+            )
+            if config.return_max_logit:
+                out_, max_logit_ = out_
+            if is_training:
+                if fp8_bwd and fp8_mha:
+                    dout_fp8_ = dout_quantizer(dout_)
+                    out_.backward(dout_fp8_)
+                else:
+                    out_.backward(dout_)
         if is_training:
-            if fp8_bwd and fp8_mha:
-                dout_fp8_ = dout_quantizer(dout_)
-                out_.backward(dout_fp8_)
-            else:
-                out_.backward(dout_)
-    if is_training:
-        dq_, dk_, dv_, dbias_ = (
-            q_.grad,
-            k_.grad,
-            v_.grad,
-            bias_.grad if bias_ is not None else None,
-        )
-        d_softmax_offset_ = (
-            core_attn.softmax_offset.grad.clone() if config.softmax_type != "vanilla" else None
-        )
-    else:
-        dq_, dk_, dv_, dbias_ = None, None, None, None
-        d_softmax_offset_ = None
+            dq_, dk_, dv_, dbias_ = (
+                q_.grad,
+                k_.grad,
+                v_.grad,
+                bias_.grad if bias_ is not None else None,
+            )
+            d_softmax_offset_ = (
+                core_attn.softmax_offset.grad.clone() if config.softmax_type != "vanilla" else None
+            )
+        else:
+            dq_, dk_, dv_, dbias_ = None, None, None, None
+            d_softmax_offset_ = None
+
+    # Input leaves are recreated outside the timed window. Rank-local durations
+    # are reduced after profiling so the endpoint metric is the mean of the
+    # per-iteration rank maxima, which represents distributed completion time.
+    if benchmark_iters > 0:
+        warmup = 10
+        local_latencies_ms = []
+        for iteration in range(warmup + benchmark_iters):
+            q_b, k_b, v_b = [x.clone().detach().requires_grad_(is_training) for x in (q_, k_, v_)]
+            if bias_ is not None:
+                bias_.grad = None
+            if config.softmax_type != "vanilla":
+                core_attn.softmax_offset.grad = None
+            dist.barrier(group=cp_comm_group)
+            torch.cuda.synchronize()
+            if iteration == warmup:
+                torch.cuda.cudart().cudaProfilerStart()
+            start = time.perf_counter()
+            with fp8_context:
+                out_b = core_attn(
+                    q_b,
+                    k_b,
+                    v_b,
+                    core_attention_bias_type=config.attn_bias_type,
+                    core_attention_bias=bias_,
+                    cu_seqlens_q=cu_seqlens_q,
+                    cu_seqlens_kv=cu_seqlens_kv,
+                    cu_seqlens_q_padded=cu_seqlens_q_padded,
+                    cu_seqlens_kv_padded=cu_seqlens_kv_padded,
+                    pad_between_seqs=pad_between_seqs,
+                    fp8_output=fp8_mha,
+                )
+                if isinstance(out_b, tuple):
+                    out_b = out_b[0]
+                if is_training:
+                    out_b.backward(dout_)
+            torch.cuda.synchronize()
+            if iteration >= warmup:
+                local_latencies_ms.append((time.perf_counter() - start) * 1000)
+            del out_b, q_b, k_b, v_b
+        torch.cuda.cudart().cudaProfilerStop()
+        local_samples = torch.tensor(local_latencies_ms, dtype=torch.float64, device="cuda")
+        gathered_samples = [torch.empty_like(local_samples) for _ in range(world_size)]
+        dist.all_gather(gathered_samples, local_samples, group=cp_comm_group)
+        if rank == 0:
+            iteration_rank_max_ms = torch.stack(gathered_samples).max(dim=0).values.cpu().tolist()
+            result = {
+                "model": model,
+                "backend": kernel_backend,
+                "communication_type": cp_comm_type,
+                "qkv_format": qkv_format,
+                "dtype": dtype,
+                "cp_size": world_size,
+                "is_training": is_training,
+                "thd_seqlen_pattern": thd_seqlen_pattern,
+                "warmup_iterations": warmup,
+                "timed_iterations": benchmark_iters,
+                "statistic": "mean_of_iteration_rank_max_ms",
+                "latency_ms": sum(iteration_rank_max_ms) / benchmark_iters,
+                "iteration_rank_max_ms": iteration_rank_max_ms,
+            }
+            print(f"CP_BENCH_RESULT {json.dumps(result, sort_keys=True)}", flush=True)
+
+    if cp_bench_only:
+        if not _reusing_pool_groups:
+            if cp_comm_group is not None:
+                dist.destroy_process_group(cp_comm_group)
+            for group in cp_comm_sub_groups:
+                dist.destroy_process_group(group)
+        if not _pool_managed_pg:
+            dist.destroy_process_group()
+        return
 
     # get outputs
     tensors = [out, dq, dk, dv, dbias, out_, dq_, dk_, dv_, dbias_]
@@ -699,11 +964,18 @@ def run_dpa_with_cp(
             num_pads_kv = (cu_seqlens_kv_padded - cu_seqlens_kv)[1:] - (
                 cu_seqlens_kv_padded - cu_seqlens_kv
             )[:-1]
-            # FA3 leaves garbage at padding positions despite seqused_q/k (tile spillover).
-            # Forward out_ can't be pre-zeroed because FA3's custom op returns out_ as an
-            # output rather than mutating it in-place, triggering PyTorch's aliasing constraint.
-            # Backward dq/dk/dv CAN be pre-zeroed because FA3 marks them as mutated inputs.
+            # FA3/FA4 kernels may leave physically padded rows unwritten. The CP
+            # implementation must clean them after partial-output/gradient merges.
             if fa_pad_between_seqs == "True":
+                out_padding_mask = get_thd_padding_mask(
+                    out_.shape[0], cu_seqlens_q, cu_seqlens_q_padded
+                )
+                nnz = torch.count_nonzero(out_[out_padding_mask]).item()
+                assert nnz == 0, (
+                    f"out_ has {nnz} nonzero values in THD padding — "
+                    "context_parallel.py should zero padding positions"
+                )
+
                 # out_ is a view inside the CP custom autograd Function, so in-place
                 # zeroing is blocked by PyTorch. Clone to break the view relationship.
                 out_ = out_.clone()

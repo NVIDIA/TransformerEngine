@@ -166,6 +166,14 @@ class Linear(FusedOperation):
         elif name == "bias" and self._bias_idx is not None:
             self.basic_ops[self._bias_idx].bias = param
 
+    def reset_parameters(self) -> None:
+        super().reset_parameters()
+
+        # Basic ops may replace their params
+        self.register_parameter("weight", self.basic_ops[self._linear_idx].weight)
+        if self._bias_idx is not None:
+            self.register_parameter("bias", self.basic_ops[self._bias_idx].bias)
+
     def state_dict(self, *, prefix: str = "", **kwargs) -> dict[str, Any]:
         """Save state"""
         state_dict = super().state_dict(prefix=prefix, **kwargs)
@@ -201,11 +209,8 @@ class Linear(FusedOperation):
             state_dict[f"{prefix}weight"] = state_dict[
                 f"{prefix}basic_ops.{self._linear_idx}.weight"
             ]
-        if f"{prefix}bias" not in state_dict:
-            if self._bias_idx is None:
-                state_dict[f"{prefix}bias"] = None
-            else:
-                state_dict[f"{prefix}bias"] = state_dict[f"{prefix}basic_ops.{self._bias_idx}.bias"]
+        if self._bias_idx is not None and f"{prefix}bias" not in state_dict:
+            state_dict[f"{prefix}bias"] = state_dict[f"{prefix}basic_ops.{self._bias_idx}.bias"]
 
         # Load state dict
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
