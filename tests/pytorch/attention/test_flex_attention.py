@@ -9,6 +9,7 @@ from collections import Counter
 from types import FunctionType, SimpleNamespace
 from unittest.mock import Mock, call
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 import time
 import weakref
 
@@ -101,10 +102,33 @@ def test_cudnn_graph_cache_compiles_once_across_threads(serialize):
     assert graph.serialize.call_count == int(serialize)
 
 
-def test_cudnn_graph_cache_shutdown_skips_locked_cache():
-    """Shutdown skips a cache in use by another thread and clears an idle cache."""
+def test_cudnn_graph_cache_shutdown_waits_for_lock():
+    """Shutdown clears the cache if the lock becomes available during the wait."""
     cache = GraphCache()
-    entry = cache.get("graph", object)
+    cache.entries["graph"] = object()
+    lock = cache.lock
+    acquiring = Event()
+
+    def acquire(**kwargs):
+        acquiring.set()
+        assert kwargs.get("timeout", 0) > 0
+        return lock.acquire(**kwargs)
+
+    cache.lock = SimpleNamespace(acquire=acquire, release=lock.release)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with lock:
+            cleanup = pool.submit(GraphCache._clear_at_exit, weakref.ref(cache))
+            assert acquiring.wait(timeout=5)
+        cleanup.result(timeout=5)
+
+    assert not cache.entries
+
+
+def test_cudnn_graph_cache_shutdown_skips_cache_when_lock_times_out():
+    """Shutdown returns if the lock stays held and clears the cache when idle."""
+    cache = GraphCache()
+    entry = object()
+    cache.entries["graph"] = entry
     cache_ref = weakref.ref(cache)
 
     with ThreadPoolExecutor(max_workers=1) as pool:

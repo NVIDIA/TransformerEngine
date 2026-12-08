@@ -58,8 +58,8 @@ class GraphCache:
     @staticmethod
     def _clear_at_exit(cache_ref):
         cache = cache_ref()
-        # Skip a busy cache because its owner thread may never release the lock at exit.
-        if cache is None or not cache.lock.acquire(blocking=False):
+        # Give active cache operations time to finish while bounding the wait at exit.
+        if cache is None or not cache.lock.acquire(timeout=1.0):
             return
         try:
             cache.entries.clear()
