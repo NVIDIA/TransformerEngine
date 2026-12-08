@@ -888,8 +888,7 @@ void group_requantize(const GroupedTensor &input, GroupedTensor *output, Tensor 
 
   const size_t bytes = common::grouped_tma_workspace_bytes(input);
   const bool launched = query_workspace_or_launch_kernel(
-      convertNVTETensor(workspace),
-      bytes, bytes == 0 ? 1 : common::kGroupedTmaWorkspaceAlignment,
+      convertNVTETensor(workspace), bytes, bytes == 0 ? 1 : common::kGroupedTmaWorkspaceAlignment,
       [&](Tensor *workspace_cu) {
         if (cutedsl_backend::mxfp8_requantize_cutedsl(input, output, dequantized, stream)) {
           return;

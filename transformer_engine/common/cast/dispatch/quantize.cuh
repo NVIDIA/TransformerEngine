@@ -583,8 +583,7 @@ void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor 
                            ? common::grouped_tma_workspace_bytes(*output_tensor)
                            : 0;
   query_workspace_or_launch_kernel(
-      convertNVTETensor(workspace),
-      bytes, bytes == 0 ? 1 : common::kGroupedTmaWorkspaceAlignment,
+      convertNVTETensor(workspace), bytes, bytes == 0 ? 1 : common::kGroupedTmaWorkspaceAlignment,
       [&](Tensor *scratch) {
         switch (scaling_mode) {
           case NVTE_DELAYED_TENSOR_SCALING: {
