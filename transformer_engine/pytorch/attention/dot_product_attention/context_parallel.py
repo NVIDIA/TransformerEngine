@@ -20,8 +20,9 @@ from transformer_engine.pytorch.cpp_extensions.fused_attn import (
     fused_attn_fwd,
     fused_attn_bwd,
 )
+from transformer_engine.pytorch.module._common import check_fp8_reduce_and_update
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
-from transformer_engine.pytorch.tensor.float8_tensor import Float8Tensor
+from transformer_engine.pytorch.tensor.float8_tensor import Float8Quantizer, Float8Tensor
 from transformer_engine.pytorch.tensor.storage.float8_tensor_storage import Float8TensorStorage
 from transformer_engine.pytorch.quantized_tensor import QuantizedTensorStorage
 from transformer_engine.pytorch.jit import jit_fuser
@@ -1622,12 +1623,19 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
         use_flash_attn_4,
         fp8_output,
         layer_number,
+        is_grad_enabled=True,
     ):
         # pylint: disable=missing-function-docstring
 
         # add NVTX range
         nvtx_label = "transformer_engine.AttnFuncWithCPAndKVP2P.forward"
         nvtx_range_push(f"{nvtx_label}")
+        ctx.reduce_and_update_bwd_fp8_tensors = bool(
+            fp8
+            and is_grad_enabled
+            and any(t is not None and t.requires_grad for t in (q, k, v, attn_bias))
+            and check_fp8_reduce_and_update()
+        )
 
         # set up CP groups for cp_comm_type = {'p2p', 'a2a+p2p'}
         cp_group_a2a = None
@@ -2624,8 +2632,9 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                     ctx.dP_quantizer.copy() if ctx.dP_quantizer is not None else None
                 )
                 dQKV_quantizer_per_step[i] = ctx.dQKV_quantizer.copy()
-                if ctx.fp8_recipe.delayed():
+                if isinstance(ctx.dP_quantizer, Float8Quantizer):
                     dP_quantizer_per_step[i].amax = amax_per_step[0][i].reshape((1,))
+                if isinstance(ctx.dQKV_quantizer, Float8Quantizer):
                     dQKV_quantizer_per_step[i].amax = amax_per_step[1][i].reshape((1,))
         else:
             if isinstance(dout, QuantizedTensorStorage):
@@ -3056,10 +3065,14 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
 
         # sum up all cp_size for dq, dk, dv
         if ctx.fp8 and ctx.use_fused_attention:
-            if ctx.fp8_recipe.delayed():
+            if isinstance(ctx.dP_quantizer, Float8Quantizer) or isinstance(
+                ctx.dQKV_quantizer, Float8Quantizer
+            ):
                 amax_cp_bwd = amax_per_step.amax(dim=1)
-                ctx.dP_quantizer.amax.copy_(amax_cp_bwd[0])
-                ctx.dQKV_quantizer.amax.copy_(amax_cp_bwd[1])
+                if isinstance(ctx.dP_quantizer, Float8Quantizer):
+                    ctx.dP_quantizer.amax.copy_(amax_cp_bwd[0])
+                if isinstance(ctx.dQKV_quantizer, Float8Quantizer):
+                    ctx.dQKV_quantizer.amax.copy_(amax_cp_bwd[1])
 
             dq = dq_buffer
             if ctx.fp8_recipe.delayed():
@@ -3172,6 +3185,9 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
             # [b, h, sq, 2*cp, sk//(2*cp)] -> [b, h, sq, sk]
             attn_dbias = attn_dbias.view(*attn_dbias.shape[:-2], -1)
 
+        if ctx.reduce_and_update_bwd_fp8_tensors and not is_graph_capturing():
+            FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)
+
         nvtx_range_pop(f"{nvtx_label}")
 
         return (
@@ -3191,6 +3207,7 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
             None,
             None,
             attn_dbias,
+            None,
             None,
             None,
             None,
@@ -3295,9 +3312,16 @@ class AttnFuncWithCPAndKVAllGather(torch.autograd.Function):
         quantizers,
         fp8_output,
         load_balancing_strategy,
+        is_grad_enabled=True,
     ):
         # pylint: disable=missing-function-docstring
         nvtx_range_push("transformer_engine.AttnFuncWithCPAndKVAllGather.forward")
+        ctx.reduce_and_update_bwd_fp8_tensors = bool(
+            fp8
+            and is_grad_enabled
+            and any(t is not None and t.requires_grad for t in (q, k, v, attn_bias))
+            and check_fp8_reduce_and_update()
+        )
 
         cp_size = get_distributed_world_size(cp_group)
         rank = get_distributed_rank(cp_group)
@@ -4535,12 +4559,16 @@ class AttnFuncWithCPAndKVAllGather(torch.autograd.Function):
         if ctx.fp8 and ctx.is_input_fp8:
             dq, dk, dv, _, _ = combine_and_quantize(ctx.dqkv_layout, dq, dk, dv, ctx.dQKV_quantizer)
 
+        if ctx.reduce_and_update_bwd_fp8_tensors and not is_graph_capturing():
+            FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)
+
         nvtx_range_pop("transformer_engine.AttnFuncWithCPAndKVAllGather.backward")
         return (
             None,
             dq,
             dk,
             dv,
+            None,
             None,
             None,
             None,
@@ -4612,9 +4640,16 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
         softmax_type,
         softmax_offset,
         fp8_output,
+        is_grad_enabled=True,
     ):
         # pylint: disable=missing-function-docstring
         nvtx_range_push("transformer_engine.AttnFuncWithCPAndQKVOA2A.forward")
+        ctx.reduce_and_update_bwd_fp8_tensors = bool(
+            fp8
+            and is_grad_enabled
+            and any(t is not None and t.requires_grad for t in (q, k, v, attn_bias, softmax_offset))
+            and check_fp8_reduce_and_update()
+        )
 
         cp_size = get_distributed_world_size(cp_group)
         qkv_layout = qkv_format + "_" + qkv_format + "_" + qkv_format
@@ -5383,6 +5418,9 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
                         src_nominal_dtype=bwd_nominal_dtype,
                     )
 
+        if ctx.reduce_and_update_bwd_fp8_tensors and not is_graph_capturing():
+            FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)
+
         nvtx_range_pop("transformer_engine.AttnFuncWithCPAndQKVOA2A.backward")
         return (
             None,
@@ -5416,6 +5454,7 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
             None,
             None,
             d_softmax_offset,
+            None,
             None,
         )
 
@@ -5741,6 +5780,7 @@ def attn_forward_func_with_cp(
         softcap,
     ]
 
+    is_grad_enabled = torch.is_grad_enabled()
     if cp_comm_type in ["p2p", "a2a+p2p"]:
         args += [
             fp8,
@@ -5754,6 +5794,7 @@ def attn_forward_func_with_cp(
             use_flash_attn_4,
             fp8_output,
             layer_number,
+            is_grad_enabled,
         ]
         out = AttnFuncWithCPAndKVP2P.apply(*args)
     elif cp_comm_type == "all_gather":
@@ -5769,6 +5810,7 @@ def attn_forward_func_with_cp(
             quantizers,
             fp8_output,
             load_balancing_strategy,
+            is_grad_enabled,
         ]
         out = AttnFuncWithCPAndKVAllGather.apply(*args)
     elif cp_comm_type == "a2a":
@@ -5785,6 +5827,7 @@ def attn_forward_func_with_cp(
             softmax_type,
             softmax_offset,
             fp8_output,
+            is_grad_enabled,
         ]
         out = AttnFuncWithCPAndQKVOA2A.apply(*args)
     else:
