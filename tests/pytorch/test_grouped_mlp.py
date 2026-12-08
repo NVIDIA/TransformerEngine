@@ -1128,7 +1128,7 @@ class TestGroupedLinearOp:
         [None]
         + (["fp8_current_scaling"] if fp8_available else [])
         + (["mxfp8"] if mxfp8_available else [])
-        + (["nvfp4_rht"] if nvfp4_available else []),
+        + (["nvfp4_rht", "nvfp4_row_scaled"] if nvfp4_available else []),
     )
     @pytest.mark.parametrize("quantized_weight", (False, True))
     @pytest.mark.parametrize("bias", (False, True))
@@ -1161,16 +1161,17 @@ class TestGroupedLinearOp:
             pytest.skip("quantized_weight requires a quantization recipe")
         if quantization in nvfp4_variant_names and dtype != torch.bfloat16:
             pytest.skip("NVFP4 grouped GEMM only supports BF16 output")
-        if single_grouped_weight and quantization in nvfp4_variant_names:
-            # Currently, split_quantization is used which is not cuda graph safe.
-            # We should either support grouped weight quantization without rht or need to do
-            # inplace per tensor weight quantization to make this use-case cuda graphable if needed.
-            pytest.skip(
-                "NVFP4 grouped GEMM with single_grouped_weight is not supported yet; "
-                "only discrete weights (single_grouped_weight=False) are supported."
-            )
-
         recipe = make_recipe(quantization)
+        if (
+            single_grouped_weight
+            and recipe is not None
+            and recipe.nvfp4()
+            and not recipe.row_scaled_weight
+        ):
+            pytest.skip(
+                "Graph-safe grouped NVFP4 quantization of tensor-scaled weights is not "
+                "implemented; single_grouped_weight needs it."
+            )
         if not is_op_fuser_grouped_tensor_path_supported(
             recipe,
             dtype,
@@ -1213,6 +1214,15 @@ class TestGroupedLinearOp:
                 single_grouped_bias=single_grouped_bias,
             )
         reference_op.load_state_dict(op.state_dict())
+        if quantized_weight and single_grouped_weight:
+            # Copying into a quantized GroupedTensor requantizes from the dequantized
+            # row-wise values, which is not exact for 1D column-wise quantization.
+            with torch.no_grad():
+                for dst, src in zip(
+                    reference_op.weight.get_data_tensors(), op.weight.get_data_tensors()
+                ):
+                    if dst is not None:
+                        dst.copy_(src)
 
         def _weight_params(module: torch.nn.Module) -> list[torch.nn.Parameter]:
             if single_grouped_weight:
@@ -2197,12 +2207,16 @@ class TestGroupedMLPFusedOp:
 
     @pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
     @pytest.mark.parametrize("bias", (False, True))
-    @pytest.mark.parametrize("activation", ("scaled_swiglu", "scaled_srelu"))
+    @pytest.mark.parametrize(
+        "activation", ("scaled_swiglu", "scaled_clamped_qgeglu", "scaled_srelu")
+    )
+    @pytest.mark.parametrize("accumulate_into_main_grad", (False, True))
     def test_grouped_mlp_row_scaled_nvfp4(
         self,
         *,
         bias: bool,
         activation: str,
+        accumulate_into_main_grad: bool,
     ) -> None:
         """GroupedLinear + scaled activation + GroupedLinear with row-scaled NVFP4"""
         self.test_grouped_mlp(
@@ -2212,6 +2226,7 @@ class TestGroupedMLPFusedOp:
             quantization="nvfp4_row_scaled",
             single_grouped_weight=False,
             activation=activation,
+            accumulate_into_main_grad=accumulate_into_main_grad,
         )
 
     @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
