@@ -20,11 +20,11 @@ Features used
 * :class:`~transformer_engine.pytorch.DotProductAttention` with asymmetric
   head sizes (``kv_channels=(192, 128)``), which selects the cuDNN fused
   attention backend for the MLA shapes.
-* Fused MLA RoPE kernels (:func:`~transformer_engine.pytorch.attention.mla_rope.apply_mla_rope_q`,
-  :func:`~transformer_engine.pytorch.attention.mla_rope.apply_mla_rope_kv`)
+* Fused MLA RoPE kernels (:func:`~transformer_engine.pytorch.attention.rope.apply_mla_rope_q`,
+  :func:`~transformer_engine.pytorch.attention.rope.apply_mla_rope_kv`)
   that rotate the rope slice and assemble the key and value tensors in one
   pass, with optional YaRN context extension
-  (:func:`~transformer_engine.pytorch.attention.mla_rope.build_rope_tables`).
+  (:func:`~transformer_engine.pytorch.attention.rope.build_mla_rope_tables`).
 * :class:`~transformer_engine.pytorch.LayerNormLinear` with RMSNorm, so the
   latent normalizations are fused into the up-projections, and
   :class:`~transformer_engine.pytorch.Linear` for the query and key-value
@@ -39,18 +39,16 @@ Features used
   one kernel; :ref:`load balancing <moe-load-balancing>` through
   ``update_expert_bias()``.
 * :ref:`Token permutation <moe-token-permutation>`
-  (:func:`~transformer_engine.pytorch.moe_permute_with_probs`,
-  :func:`~transformer_engine.pytorch.moe_permute_and_pad_with_probs`,
+  (:func:`~transformer_engine.pytorch.moe_permute_and_pad_with_probs`,
   :func:`~transformer_engine.pytorch.moe_unpermute`), padding each expert's
-  rows to the alignment the active quantization recipe needs.
+  rows to a multiple of 256.
 * Experts as an :doc:`operation fuser </examples/op_fuser/op_fuser>` sequence
   :class:`~transformer_engine.pytorch.ops.GroupedLinear` ->
   :class:`~transformer_engine.pytorch.ops.ScaledSwiGLU` ->
   :class:`~transformer_engine.pytorch.ops.GroupedLinear`, with the routing
-  probabilities applied inside the activation. On Blackwell GPUs with BF16,
-  MXFP8 or NVFP4 the fuser replaces the three operations by the
-  :ref:`fused grouped MLP <moe-grouped-mlp>` kernel
-  (``NVTE_CUTEDSL_FUSED_GROUPED_MLP=1``).
+  probabilities applied inside the activation and ``split_alignment=256``.
+  On Blackwell GPUs with BF16, MXFP8 or NVFP4 the fuser replaces the three
+  operations by the :ref:`fused grouped MLP <moe-grouped-mlp>` kernel.
 * :ref:`Expert parallelism <moe-expert-parallelism>` over NCCL
   (:class:`~transformer_engine.pytorch.ops.MoeDispatch`,
   :class:`~transformer_engine.pytorch.ops.MoeCombine`,
@@ -90,6 +88,7 @@ and launch one process per GPU with ``torchrun``.
               shared_expert_ffn_hidden_size=2048,
               params_dtype=torch.bfloat16,
           )
+          optimizer = torch.optim.AdamW(layer.parameters(), lr=1e-4)
 
           x = torch.randn(1024, 4, 7168, dtype=torch.bfloat16, device="cuda")
           with te.autocast(recipe=MXFP8BlockScaling()):
@@ -134,7 +133,7 @@ and launch one process per GPU with ``torchrun``.
               ),
           )
 
-          # 2. Layer and reusable EP buffer
+          # 2. Layer, synced replicated weights, and reusable EP buffer
           layer = DeepSeekV3Layer(
               hidden_size=hidden,
               num_attention_heads=128,
@@ -148,18 +147,27 @@ and launch one process per GPU with ``torchrun``.
               ep_group=ep_group,
               ep_max_tokens_per_rank=tokens_per_rank,
           )
+          replicated = [
+              p for name, p in layer.named_parameters() if not name.startswith("mlp.experts.")
+          ]
+          for p in replicated:
+              dist.broadcast(p.detach(), src=0, group=ep_group)
+          optimizer = torch.optim.AdamW(layer.parameters(), lr=1e-4)
           ep_buffer = layer.mlp.make_ep_buffer()
 
           # 3. Training loop with aux-loss-free load balancing
+          num_steps = 10
           x = torch.randn(tokens_per_rank // 4, 4, hidden, dtype=torch.bfloat16, device="cuda")
           for step in range(num_steps):
               with te.autocast(recipe=MXFP8BlockScaling()):
                   y = layer(x, ep_buffer=ep_buffer)
               y.sum().backward()
+              for p in replicated:
+                  if p.grad is not None:
+                      dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, group=ep_group)
               optimizer.step()
               optimizer.zero_grad()
-              dist.all_reduce(layer.mlp._last_tokens_per_expert, group=ep_group)
-              layer.mlp.update_expert_bias()
+              layer.mlp.update_expert_bias(process_group=ep_group)
 
           ep_finalize()
           dist.destroy_process_group()
@@ -177,96 +185,3 @@ Notes:
   run; reuse one buffer per layer, or let the layer create one per call.
 * Tensor parallelism of the attention is independent: pass ``tp_group`` /
   ``tp_size`` and the MLA up- and output projections are column- / row-sharded.
-
-Example profile
----------------
-
-Single MoE layer on **1 GB200 NVL4 node** (4 x GB200, SM clock locked to
-1110 MHz, EP=4, 16,384 tokens/rank; hidden 7168, 128 heads, MoE ffn 2048,
-32 experts / 8 local, top-k 8, shared ffn 2048), averaged over 10 timed
-iterations after 10 warm-up iterations.
-
-.. list-table::
-   :header-rows: 1
-
-   * - Precision
-     - ms / iter
-     - Mtok / s
-     - Speedup
-   * - BF16 (fused grouped MLP)
-     - 69.2
-     - 0.95
-     - 1.00x
-   * - FP8 current scaling
-     - 58.6
-     - 1.12
-     - 1.18x
-   * - MXFP8 (fused grouped MLP)
-     - 52.9
-     - 1.24
-     - 1.31x
-   * - NVFP4 (fused grouped MLP)
-     - 48.2
-     - 1.36
-     - 1.44x
-
-Table timings come from runs without the profiler. Each tab below shows a
-single ``nsys`` iteration on rank 0 with forward and backward side-by-side on
-the same time scale; hover any block for its group, kernel name and duration.
-
-.. tabs::
-
-   .. tab:: BF16
-
-      No quantization; the experts run through the BF16 cuDNN fused grouped
-      MLP (**69.2 ms/iter** unprofiled).
-
-      .. raw:: html
-         :file: profile_dsv3_bf16.svg
-
-   .. tab:: FP8 current scaling
-
-      ``te.autocast(recipe=Float8CurrentScaling())``: per-tensor FP8 with an
-      amax reduction before every cast, unfused grouped GEMMs
-      (**58.6 ms/iter** unprofiled).
-
-      .. raw:: html
-         :file: profile_dsv3_fp8_cs.svg
-
-   .. tab:: MXFP8
-
-      ``te.autocast(recipe=MXFP8BlockScaling())`` with the cuDNN fused grouped
-      MLP (**52.9 ms/iter** unprofiled).
-
-      .. raw:: html
-         :file: profile_dsv3_mxfp8.svg
-
-   .. tab:: NVFP4
-
-      ``te.autocast(recipe=NVFP4BlockScaling())`` with the cuDNN fused grouped
-      MLP; inputs and gradients are quantized by the random Hadamard transform
-      kernel (**48.2 ms/iter** unprofiled).
-
-      .. raw:: html
-         :file: profile_dsv3_nvfp4.svg
-
-Reproduce and environment
-~~~~~~~~~~~~~~~~~~~~~~~~~
-
-* **Setup:** 4-rank ``torchrun`` (EP=4), input ``(4096, 4, 7168)`` BF16
-  (16,384 tokens/rank, 65,536 global tokens), ``DeepSeekV3Layer`` with
-  ``hidden_size=7168``, ``num_attention_heads=128``, ``q_lora_rank=1536``,
-  ``kv_lora_rank=512``, ``qk_nope_head_dim=128``, ``qk_rope_head_dim=64``,
-  ``v_head_dim=128``, ``num_experts=32`` (8 local/rank),
-  ``moe_ffn_hidden_size=2048``, ``shared_expert_ffn_hidden_size=2048``,
-  ``topk=8``, reused ``EpBuffer``, 10 warm-up + 10 timed forward+backward
-  iterations, ``NVTE_CUTEDSL_FUSED_GROUPED_MLP=1`` (0 for FP8 current scaling).
-* **Hardware:** 1 GB200 NVL4 node — 4 x NVIDIA GB200 (Blackwell, SM 10.0)
-  with NVLink, GPUs locked to 1110 MHz
-  (``sudo nvidia-smi -lgc 1110,1110 --mode 1``), Grace CPU (aarch64), one
-  process per GPU.
-* **Software:** Transformer Engine built with ``NVTE_CUDA_ARCHS=100a``,
-  PyTorch 2.15.0a0 (NVIDIA container 26.10), CUDA 13.4,
-  ``nvidia-cudnn-frontend`` 1.33.0 (fused grouped MLP requires >= 1.31),
-  container ``nvidia-cutlass-dsl`` 4.8.0, cuDNN fused attention
-  (FlashAttention not used).

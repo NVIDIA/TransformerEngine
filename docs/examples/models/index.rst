@@ -14,7 +14,7 @@ parallelism, low-precision recipes) without assembling it by hand, and they
 serve as reference compositions for frameworks that build their own.
 
 Each page starts with the Transformer Engine features the layer is built
-from, then shows how to use the layer and where its time goes.
+from, then shows how to use the layer.
 
 .. toctree::
    :maxdepth: 1
