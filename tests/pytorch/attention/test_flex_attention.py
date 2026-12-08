@@ -10,6 +10,7 @@ from types import FunctionType, SimpleNamespace
 from unittest.mock import Mock, call
 from concurrent.futures import ThreadPoolExecutor
 import time
+import weakref
 
 import pytest
 import torch
@@ -98,6 +99,21 @@ def test_cudnn_graph_cache_compiles_once_across_threads(serialize):
     assert all(entry is entries[0] for entry in entries)
     assert build.call_count == compile_plan.call_count == 1
     assert graph.serialize.call_count == int(serialize)
+
+
+def test_cudnn_graph_cache_shutdown_skips_locked_cache():
+    """Shutdown skips a cache in use by another thread and clears an idle cache."""
+    cache = GraphCache()
+    entry = cache.get("graph", object)
+    cache_ref = weakref.ref(cache)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with cache.lock:
+            pool.submit(GraphCache._clear_at_exit, cache_ref).result(timeout=5)
+            assert cache.entries["graph"] is entry
+
+    GraphCache._clear_at_exit(cache_ref)
+    assert not cache.entries
 
 
 @pytest.mark.parametrize("failure", ("support", "compile", "serialize"))

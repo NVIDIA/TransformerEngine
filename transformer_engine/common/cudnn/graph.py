@@ -58,8 +58,13 @@ class GraphCache:
     @staticmethod
     def _clear_at_exit(cache_ref):
         cache = cache_ref()
-        if cache is not None:
+        # Skip a busy cache because its owner thread may never release the lock at exit.
+        if cache is None or not cache.lock.acquire(blocking=False):
+            return
+        try:
             cache.entries.clear()
+        finally:
+            cache.lock.release()
 
     def compile(self, entry, compile_plan, *, serialize=False, event=None):
         """Publish compilation state only after all requested stages succeed."""

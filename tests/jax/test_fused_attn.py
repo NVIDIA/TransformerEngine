@@ -549,6 +549,7 @@ def _run_fused_attn_subprocess(function, *args, env=None):
     data = json.loads(result.stdout.splitlines()[-1])
     if "unsupported" in data:
         pytest.skip(f"Fused attention is unsupported: {data['unsupported']}")
+    data["stderr"] = result.stderr
     return data
 
 
@@ -588,7 +589,9 @@ def _execute_fused_attn_with_empty_plan_cache(cache_report_path):
     from transformer_engine.jax.cpp_extensions import cudnn_attention
 
     cache = cudnn_attention._graph_cache
-    # Register between cuDNN import and graph construction so the cache cleanup runs first.
+    # Exit handlers run in reverse registration order. Import cuDNN before
+    # registering the observer, then build the graphs so the observer runs
+    # after cache cleanup and before cuDNN tears down its default handles.
     import_cudnn()
 
     @atexit.register
@@ -627,8 +630,15 @@ def test_fused_attn_rebuilds_and_caches_missing_plans(tmp_path):
     )
     assert result["rebuilds"] == 2
     assert result["graphs_before_exit"] > 0
-    remaining_graphs = int(cache_report_path.read_text(encoding="utf-8"))
-    assert remaining_graphs == 0, f"{remaining_graphs} cuDNN graphs remained cached at shutdown"
+    context = f"\n--- subprocess stderr ---\n{result['stderr']}"
+    try:
+        remaining_graphs = int(cache_report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        pytest.fail(f"Could not read the cache shutdown report: {exc}{context}")
+    assert remaining_graphs == 0, (
+        "Expected cache cleanup to run before the exit observer, which registered first. "
+        f"The observer found {remaining_graphs} cached cuDNN graphs.{context}"
+    )
 
 
 @pytest.mark.parametrize("setup_error", (None, RuntimeError("frontend version mismatch")))

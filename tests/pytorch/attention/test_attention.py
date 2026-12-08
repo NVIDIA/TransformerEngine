@@ -1635,7 +1635,7 @@ def test_fused_attn_graph_cache():
         pytest.skip("No FusedAttention backend for the graph cache test config.")
 
     context = f"\n--- stderr ---\n{result.stderr[-8000:]}"
-    assert not re.search(r'leaked instance .* of type "cudnn\.', result.stderr), context
+    assert "nanobind: leaked" not in result.stderr, context
 
     # Group the cache diagnostics:
     # events[phase][(pass, event)] = count of events
