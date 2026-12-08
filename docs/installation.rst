@@ -27,6 +27,10 @@ PyTorch and JAX cuDNN attention require ``nvidia-cudnn-frontend`` version
 used for the build headers. The JAX extension and frontend Python package must
 use matching versions; rebuild the extension after upgrading that package.
 
+Flex Attention with a custom ``score_mod`` callback can report nanobind reference
+leaks at interpreter exit on cuDNN Frontend 1.32.0. Use cuDNN Frontend 1.33.0 or
+later for the callback lifetime fix.
+
 If the CUDA Toolkit headers are not available at runtime in a standard
 installation path, e.g. within `CUDA_HOME`, set
 :envvar:`NVTE_CUDA_INCLUDE_DIR` in the environment.
