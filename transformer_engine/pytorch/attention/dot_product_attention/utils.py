@@ -1297,6 +1297,21 @@ def get_attention_backend(
                     softmax_type,
                 )
                 use_unfused_attention = False
+        if use_fused_attention and q_format == "thd" and requires_backward and is_sm12x:
+            if context_parallel:
+                logger.debug("Disabling FusedAttention for unqualified THD sink backward with CP")
+                use_fused_attention = False
+            # cuDNN 9.26.0 regressed dSink with ragged Q/O and padded Stats.
+            # A nonzero first ragged offset can also affect batch size 1.
+            # pylint: disable-next=fixme
+            # TODO(KshitijLakhani): Qualify the cuDNN fix and cap the affected version range.
+            elif cudnn_version >= (9, 26, 0):
+                logger.debug(
+                    "Disabling FusedAttention for THD sink backward on SM12x with cuDNN %s "
+                    "due to incorrect sink gradients with padded Stats",
+                    cudnn_version,
+                )
+                use_fused_attention = False
         if context_parallel and cp_comm_type != "a2a":
             logger.debug(
                 "Disabling FusedAttention for context parallelism with softmax_type = %s and"

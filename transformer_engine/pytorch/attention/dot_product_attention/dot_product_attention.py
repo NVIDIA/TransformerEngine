@@ -813,6 +813,9 @@ class DotProductAttention(TransformerEngineBaseModule):
                  ``'off-by-one'`` and ``'learnable'`` softmax types are also called sink attention
                  (``'zero sink'`` and ``'learnable sink'``).
 
+                 On SM12x with affected cuDNN versions, backward with a sink in THD format
+                 can use unfused attention for compact sequences without CP.
+
     return_max_logit : Optional[bool], default = False
                      If true, returns the maximum attention score that can be used in a Muon optimizer to
                      rescale the Q and K projection weights (see `Muon is Scalable for LLM Training
