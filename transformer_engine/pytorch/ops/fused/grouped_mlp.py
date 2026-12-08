@@ -36,6 +36,7 @@ from ...tensor.grouped_tensor import GroupedTensor
 from ...tensor.mxfp8_tensor import MXFP8Quantizer, MXFP8Tensor
 from ...tensor.storage.grouped_tensor_storage import GroupedTensorStorage
 from ...triton.grouped_dbias_dscales import compute_grouped_dbias, compute_grouped_dbias_dscales
+from ...triton.nvfp4_dglu_amax import nvfp4_amax_from_dglu_amax
 from ...triton.nvfp4_global_scale import nvfp4_global_scale_pair
 from ...utils import (
     ceil_div,
@@ -306,6 +307,7 @@ def _quantize_unquantized_weights(
     *,
     rowwise: bool,
     columnwise: bool,
+    expected_shape: Optional[tuple[int, int]] = None,
 ) -> list:
     """Quantize plain weights with the given per-expert weight quantizers.
 
@@ -318,6 +320,17 @@ def _quantize_unquantized_weights(
     a later forward under a different (or no) recipe replaces or clears the op's quantizers
     before an earlier backward runs.
     """
+    if not isinstance(weights, (list, tuple)):
+        weights = list(weights)
+    if len(weights) != len(quantizers):
+        raise RuntimeError(
+            f"Grouped MLP materialized {len(weights)} weights, but expected {len(quantizers)}."
+        )
+    if expected_shape is not None and any(tuple(w.shape) != expected_shape for w in weights):
+        raise RuntimeError(
+            f"Grouped MLP materialized weights of shapes {[tuple(w.shape) for w in weights]}, "
+            f"but expected full weights of shape {expected_shape}."
+        )
     out = []
     for weight, quantizer in zip(weights, quantizers):
         if is_quantized_tensor(weight):
@@ -527,6 +540,28 @@ def _pack_grouped_linear_bias_for_cudnn(linear_op: GroupedLinear) -> Optional[to
 
 
 @functools.lru_cache(maxsize=1)
+def _use_fc1_dy_amax_from_dglu() -> bool:
+    """Whether FC1 grad output NVFP4 amaxes come from the FC2 dGLU epilogue amax."""
+    return os.environ.get("NVTE_NVFP4_RECIPE_FC1_DY_AMAX_FROM_DGLU", "0") == "1"
+
+
+def _can_quantize_with_dglu_amax(
+    dglu_amax: Optional[torch.Tensor], quantizer: Quantizer, num_groups: int
+) -> bool:
+    """Whether the dGLU epilogue amax can provide the NVFP4 amaxes of its output."""
+    # The amax is laid out as (num_groups, 2, ...): one per group and GLU half. Any other
+    # layout with the same element count would mix amaxes across groups.
+    return (
+        dglu_amax is not None
+        and dglu_amax.dtype == torch.float32
+        and dglu_amax.shape[:2] == (num_groups, 2)
+        and dglu_amax.numel() == 2 * num_groups
+        and isinstance(quantizer, NVFP4Quantizer)
+        and not quantizer.row_scaled_nvfp4
+    )
+
+
+@functools.lru_cache(maxsize=1)
 def _use_tmem_post_rht_amax() -> bool:
     """Whether the FC1 GLU+RHT+amax kernel should use TMEM post-RHT amax."""
     return os.environ.get("NVTE_CUTEDSL_FUSED_GROUPED_MLP_FC1_GLU_RHT_AMAX_TMEM", "0") == "1"
@@ -716,7 +751,7 @@ def _cudnn_compute_wgrad(
         )
         b_tensor = torch.empty_strided(
             (0, in_features),
-            (in_features, 1),
+            (1, 16) if use_nvfp4 else (in_features, 1),
             dtype=data_dtype,
             device=device,
         )
@@ -992,7 +1027,54 @@ def is_glu_activation(activation_op) -> bool:
     return isinstance(activation_op, (ScaledSwiGLU, ScaledSiTUGLU, ScaledClampedQGeGLU))
 
 
-def validate_grouped_mlp_dims(fc1, activation_op, fc2) -> None:
+def _cudnn_kernel_supports_gate_then_up(kernel, precision: str, sf_fp8_dtype_override=None) -> bool:
+    """Require natural tensor layouts and explicit gate/up channel-order support."""
+    tensor_layout_capability = (
+        "supports_bf16_canonical_layouts" if precision == "bf16" else "supports_canonical_layouts"
+    )
+    return (
+        getattr(kernel, tensor_layout_capability, False)
+        and "gate_then_up" in getattr(kernel, "supports_glu_layouts", ())
+        and precision in getattr(kernel, "supports_gate_then_up_precisions", ())
+        and get_device_compute_capability()
+        in getattr(kernel, "supports_gate_then_up_archs", ((10, 0), (10, 3)))
+        and (
+            sf_fp8_dtype_override is None
+            or (
+                precision == "nvfp4"
+                and get_device_compute_capability() == (10, 7)
+                and sf_fp8_dtype_override
+                in getattr(kernel, "supports_gate_then_up_sf_fp8_dtype_overrides", ())
+            )
+        )
+    )
+
+
+def _cudnn_frontend_supports_gate_then_up(
+    precision: str = "mxfp8", sf_fp8_dtype_override=None
+) -> bool:
+    """Whether both GLU kernels accept canonical gate/up storage in a precision.
+
+    ``supports_canonical_layouts`` describes tensor ranks and strides, not GLU
+    channel order. New gate/up fusion requires both capabilities; legacy
+    interleave32 callers retain their existing tensor-layout compatibility.
+    """
+    if get_device_compute_capability() not in ((10, 0), (10, 3), (10, 7)):
+        return False
+    try:
+        from cudnn import (  # pylint: disable=import-outside-toplevel,no-name-in-module
+            grouped_gemm_glu_wrapper_sm100,
+            grouped_gemm_dglu_wrapper_sm100,
+        )
+    except ImportError:
+        return False
+    return all(
+        _cudnn_kernel_supports_gate_then_up(kernel, precision, sf_fp8_dtype_override)
+        for kernel in (grouped_gemm_glu_wrapper_sm100, grouped_gemm_dglu_wrapper_sm100)
+    )
+
+
+def validate_grouped_mlp_dims(fc1, activation_op, fc2, *, allow_gate_then_up=False) -> None:
     """Validate FC1 / activation / FC2 dimensions for fused grouped MLP."""
     if fc1.in_features % 64 != 0 or fc1.out_features % 64 != 0:
         raise ValueError(
@@ -1018,11 +1100,25 @@ def validate_grouped_mlp_dims(fc1, activation_op, fc2) -> None:
             f"and FC2 (num_groups={fc2.num_groups}, in_features={fc2.in_features}, "
             f"out_features={fc2.out_features}) do not match."
         )
-    if is_glu_activation(activation_op) and activation_op.glu_interleave_size != 32:
+    if (
+        is_glu_activation(activation_op)
+        and activation_op.glu_interleave_size != 32
+        and not (
+            allow_gate_then_up
+            and isinstance(activation_op, ScaledSwiGLU)
+            and activation_op.glu_interleave_size is None
+        )
+    ):
         raise ValueError(
-            "Fused kernel requires 32-wide GLU interleaving, "
+            "Fused kernel requires 32-wide GLU interleaving or supported canonical SwiGLU storage, "
             f"but got glu_interleave_size={activation_op.glu_interleave_size}."
         )
+    if (
+        is_glu_activation(activation_op)
+        and activation_op.glu_interleave_size is None
+        and fc2.in_features % 128 != 0
+    ):
+        raise ValueError("Canonical fused GLU requires the FFN dimension to be divisible by 128.")
 
 
 def _is_grouped_mlp_fusion_candidate(
@@ -1114,7 +1210,22 @@ def fuse_grouped_mlp_ops(
             matches_pattern = False
         else:
             try:
-                validate_grouped_mlp_dims(window[0], window[1], window[2])
+                allow_gate_then_up = (
+                    isinstance(window[1], ScaledSwiGLU) and window[1].glu_interleave_size is None
+                )
+                if allow_gate_then_up and recipe.nvfp4():
+                    sf_override = "e5m3" if recipe.fp8_format == RecipeFormat.UE5M3 else None
+                    allow_gate_then_up = _cudnn_frontend_supports_gate_then_up("nvfp4", sf_override)
+                elif allow_gate_then_up and recipe.mxfp8():
+                    allow_gate_then_up = _cudnn_frontend_supports_gate_then_up("mxfp8")
+                elif allow_gate_then_up and recipe.custom():
+                    # Opt-in trusts the quantizers, not the backend's layout support.
+                    allow_gate_then_up = any(
+                        _cudnn_frontend_supports_gate_then_up(p) for p in ("mxfp8", "nvfp4")
+                    )
+                validate_grouped_mlp_dims(
+                    window[0], window[1], window[2], allow_gate_then_up=allow_gate_then_up
+                )
             except (TypeError, ValueError):
                 matches_pattern = False
 
@@ -1154,13 +1265,8 @@ def fuse_grouped_mlp_ops(
 class _GroupedMLP_CuTeGEMMBase(FusedOperation):
     """Joint fused op for block-scaled GroupedLinear + activation + GroupedLinear.
 
-    MXFP8 uses CuTe DSL grouped-GEMM kernels via the cuDNN front-end. When
-    caller output/grad_input buffers are provided, the GEMMs write into them
-    directly. When the front-end wrappers advertise ``supports_canonical_layouts``,
-    MXFP8 operands are passed in their natural layouts instead of kernel-facing
-    views, in the forward and, with a supporting dGLU wrapper, the backward.
-    NVFP4 does the same for its cuDNN GEMMs when the scales are swizzled.
-
+    Supports MXFP8 and NVFP4 compute using fused grouped-GEMM CuTe DSL kernels
+    from the cuDNN Frontend.
     """
 
     @classmethod
@@ -1225,7 +1331,16 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         super().__init__((fc1, activation, fc2))
         if not self.is_supported():
             raise RuntimeError(f"{self.__class__.__name__} is not supported on this system.")
-        validate_grouped_mlp_dims(fc1, activation, fc2)
+        self._gate_then_up = (
+            is_glu_activation(activation) and activation.glu_interleave_size is None
+        )
+        validate_grouped_mlp_dims(
+            fc1,
+            activation,
+            fc2,
+            allow_gate_then_up=self._gate_then_up
+            and any(_cudnn_frontend_supports_gate_then_up(p) for p in ("mxfp8", "nvfp4")),
+        )
         if not is_glu_activation(activation):
             # grouped_gemm_srelu_wrapper_sm100 and grouped_gemm_dsrelu_wrapper_sm100 are
             # SReLU-specific and do not take GLU ``act_func`` selectors.
@@ -1317,13 +1432,14 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         # read the full shape, so all-gather the full weight first. A plain weight is a no-op.
         fc1_is_dist = is_distributed_weight(fc1_weight_param)
         fc2_is_dist = is_distributed_weight(fc2_weight_param)
-        assert fc1_is_dist == fc2_is_dist, "FC1/FC2 must share one distributed-weight group."
-        if fc1_is_dist:
-            assert (
-                not fc1_op.single_grouped_weight and not fc2_op.single_grouped_weight
-            ), "distributed-weight fused grouped-MLP requires single_grouped_weight=False."
-            assert fc1_op.weight0.is_routed_expert and fc1_op.weight0.weight_list is not None
-            assert fc2_op.weight0.is_routed_expert and fc2_op.weight0.weight_list is not None
+        if fc1_is_dist != fc2_is_dist:
+            raise RuntimeError(
+                "FC1/FC2 must both use distributed weights or both use plain weights."
+            )
+        if fc1_is_dist and (fc1_op.single_grouped_weight or fc2_op.single_grouped_weight):
+            raise RuntimeError(
+                "Distributed-weight fused grouped-MLP requires single_grouped_weight=False."
+            )
 
         device = fc1_weight_param.device
         dtype = maybe_autocast_dtype(default_dtype=fc1_weight_param.dtype)
@@ -1476,6 +1592,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 fc1_weight_quantizers,
                 rowwise=True,
                 columnwise=input_requires_grad and not fc1_is_dist,
+                expected_shape=fc1_weight_shape if fc1_is_dist else None,
             )
 
         # Prepare FC2 grouped weight tensor for fused kernels.
@@ -1568,54 +1685,54 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         fc1_bias_packed = _pack_grouped_linear_bias_for_cudnn(fc1_op)
         fc2_bias_packed = _pack_grouped_linear_bias_for_cudnn(fc2_op)
 
-        # Choose kernel implementation for FC1 + act
+        # Select FC1 fusion without changing the quantization recipe.
         kernel_impl = "gemm_act"
+        fc1_kernel = self.grouped_gemm_activation_kernel()
+        sf_override = _nvfp4_sf_dtype_override(fc1_input_quantizer) if use_nvfp4 else None
+        if self._gate_then_up and not _cudnn_kernel_supports_gate_then_up(
+            fc1_kernel, "nvfp4" if use_nvfp4 else "mxfp8", sf_override
+        ):
+            raise RuntimeError("cuDNN FE does not support gate_then_up with these scale factors.")
         if (
             use_nvfp4
             and isinstance(fc2_input_quantizer, NVFP4Quantizer)
             and fc2_input_quantizer.with_rht
         ):
             if fc2_input_quantizer.disable_second_level_scale:
-                # Use GEMM + act + RHT + quant kernel if available
-                if self.grouped_gemm_act_hadamard_quant_kernel() is None:
-                    # Kernel is not available
-                    pass
-                elif fc2_input_quantizer.rht_matrix_random_sign_mask_t != 0:
-                    # Kernel does not apply sign mask in RHT
-                    pass
-                elif fc1_bias_packed is not None:
-                    # Kernel has large numerical error with bias
-                    pass
-                elif self._cudnn_act_func == "swiglu":
-                    kernel_impl = "gemm_act_rht_quant"
-            elif fc2_input_quantizer.with_post_rht_amax:
-                # Use GEMM + act + RHT + amax kernel if available
-                if self.grouped_gemm_act_hadamard_kernel() is None:
-                    # Kernel is not available
-                    pass
-                elif (
-                    fc2_input_quantizer.rht_matrix_random_sign_mask_t != 0
-                    and not _cudnn_frontend_supports_grouped_gemm_hadamard_sign_mask()
+                rht_kernel = self.grouped_gemm_act_hadamard_quant_kernel()
+                supports_weight_layout = rht_kernel is not None and (
+                    not self._gate_then_up
+                    or _cudnn_kernel_supports_gate_then_up(rht_kernel, "nvfp4", sf_override)
+                )
+                if (
+                    supports_weight_layout
+                    and fc2_input_quantizer.rht_matrix_random_sign_mask_t == 0
+                    and fc1_bias_packed is None
+                    and self._cudnn_act_func == "swiglu"
+                    and sf_override == _nvfp4_sf_dtype_override(fc2_input_quantizer)
                 ):
-                    # Kernel only supports plain Hadamard transform, not randomized one
-                    pass
-                elif self._cudnn_act_func in ("swiglu", "situglu"):
-                    kernel_impl = "gemm_act_rht_amax"
-                elif isinstance(activation_op, ScaledSReLU):
-                    kernel_impl = "gemm_act_rht_amax"
-                elif (
-                    isinstance(activation_op, ScaledTanhSReLU)
-                    and _cudnn_frontend_supports_grouped_gemm_srelu_tanh_hadamard()
-                ):
-                    kernel_impl = "gemm_act_rht_amax"
-        if kernel_impl == "gemm_act":
-            fc1_kernel = self.grouped_gemm_activation_kernel()
-        elif kernel_impl == "gemm_act_rht_amax":
-            fc1_kernel = self.grouped_gemm_act_hadamard_kernel()
-        elif kernel_impl == "gemm_act_rht_quant":
-            fc1_kernel = self.grouped_gemm_act_hadamard_quant_kernel()
-        else:
-            raise RuntimeError(f"Unrecognized kernel variant ({kernel_impl})")
+                    kernel_impl, fc1_kernel = "gemm_act_rht_quant", rht_kernel
+            elif fc2_input_quantizer.with_post_rht_amax and sf_override is None:
+                # This wrapper has no scale-format override; UE5M3 uses separate RHT/quant.
+                rht_kernel = self.grouped_gemm_act_hadamard_kernel()
+                supports_weight_layout = rht_kernel is not None and (
+                    not self._gate_then_up
+                    or _cudnn_kernel_supports_gate_then_up(rht_kernel, "nvfp4")
+                )
+                supports_sign_mask = (
+                    fc2_input_quantizer.rht_matrix_random_sign_mask_t == 0
+                    or _cudnn_frontend_supports_grouped_gemm_hadamard_sign_mask()
+                )
+                supports_activation = (
+                    self._cudnn_act_func in ("swiglu", "situglu")
+                    or isinstance(activation_op, ScaledSReLU)
+                    or (
+                        isinstance(activation_op, ScaledTanhSReLU)
+                        and _cudnn_frontend_supports_grouped_gemm_srelu_tanh_hadamard()
+                    )
+                )
+                if supports_weight_layout and supports_sign_mask and supports_activation:
+                    kernel_impl, fc1_kernel = "gemm_act_rht_amax", rht_kernel
 
         # Choose operand layouts
         # With canonical layouts, cuDNN takes A as (sum(m), k), B as
@@ -1623,18 +1740,22 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         # The kernel has to accept them, and NVFP4 scales are packed
         # that way only when swizzled for GEMM.
         with_gemm_swizzled_scales = grouped_fc1_x._with_gemm_swizzled_scales
-        canonical = (
+        use_natural_layouts = (
             is_glu_activation(activation_op)
             and getattr(fc1_kernel, "supports_canonical_layouts", False)
             and (not use_nvfp4 or with_gemm_swizzled_scales)
         )
+        if self._gate_then_up and not use_natural_layouts:
+            raise RuntimeError(
+                "Gate/up SwiGLU requires natural tensor layouts and GEMM-packed scales."
+            )
 
         # Pack data tensors
         fc1_x_data = grouped_fc1_x.rowwise_data.view(dtype=data_dtype)
         fc1_x_data = fc1_x_data.view(in_shape[0], data_in_k)
         fc1_x_scales = grouped_fc1_x.scale_inv
         fc1_x_scales = fc1_x_scales.view(dtype=scale_view_dtype)
-        if not canonical:
+        if not use_natural_layouts:
             # Note: Fused kernel expects tensor with non-contiguous
             # logical dims.
             # Data actual shape: (1, sum(m), k)
@@ -1680,12 +1801,17 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         current_stream = torch.cuda.current_stream(device.index).cuda_stream
 
         fc1_prob_tensor = None
-        if not unit_activation_scale:
+        if unit_activation_scale and kernel_impl != "gemm_act":
+            # The specialized RHT wrappers require an explicit probability tensor.
+            fc1_prob_tensor = get_cached_ones_tensor(in_shape[0], torch.float32, device)
+            if not use_natural_layouts:
+                fc1_prob_tensor = fc1_prob_tensor.view(-1, 1, 1)
+        elif not unit_activation_scale:
             fc1_prob_tensor = scales.detach()
             if use_nvfp4:
                 # The cuDNN NVFP4 kernel only accepts FP32 router probability scales.
                 fc1_prob_tensor = fc1_prob_tensor.to(dtype=torch.float32)
-            fc1_prob_tensor = fc1_prob_tensor.reshape((-1,) if canonical else (-1, 1, 1))
+            fc1_prob_tensor = fc1_prob_tensor.reshape((-1,) if use_natural_layouts else (-1, 1, 1))
         if use_nvfp4:
             # cuDNN receives NVFP4 block-scaled inputs without TE's per-group
             # global scale factors, so alpha supplies the product of the two
@@ -1751,6 +1877,8 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 fc1_activation_kwargs["act_func"] = "srelu"
         elif self._cudnn_act_func is not None:
             fc1_activation_kwargs["act_func"] = self._cudnn_act_func
+        if self._gate_then_up:
+            fc1_activation_kwargs["glu_layout"] = "gate_then_up"
         if self._cudnn_act_func == "geglu" and self._pass_geglu_runtime_params:
             if kernel_impl == "gemm_act_rht_quant":
                 fc1_activation_kwargs["glu_alpha"] = self._cudnn_geglu_alpha
@@ -1796,7 +1924,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             fc1_w_data = fc1_w_data.view(dtype=data_dtype)
             fc1_w_data = fc1_w_data.view(num_groups, fc1_weight_shape[0], fc1_weight_k)
             fc1_w_scales = fc1_w_scales.view(dtype=scale_view_dtype)
-            if not canonical:
+            if not use_natural_layouts:
                 fc1_w_data = fc1_w_data.permute(1, 2, 0)
                 fc1_w_scales = fc1_w_scales.view(
                     num_groups,
@@ -1834,7 +1962,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                     fc1_weight_k,
                 )
                 fc1_w_scales = swizzled_rowwise_scale.view(dtype=scale_view_dtype)
-                if not canonical:
+                if not use_natural_layouts:
                     fc1_w_data = fc1_w_data.permute(1, 2, 0)
                     fc1_w_scales = fc1_w_scales.view(
                         1,
@@ -1868,7 +1996,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         fc1_kernel_out = fc1_kernel(**fc1_activation_kwargs)
 
         activation_in = fc1_kernel_out["c_tensor"]
-        if not canonical:
+        if not use_natural_layouts:
             activation_in = activation_in.view(in_shape[0], fc1_weight_shape[0])
 
         if fc2_is_dist:
@@ -1878,6 +2006,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 fc2_weight_quantizers,
                 rowwise=True,
                 columnwise=False,
+                expected_shape=fc2_weight_shape,
             )
         if isinstance(grouped_fc2_weight, GroupedTensor) and not hasattr(
             grouped_fc2_weight, "_with_gemm_swizzled_scales"
@@ -1962,7 +2091,8 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 fc2_in_row_data = fc1_kernel_out["d_tensor"]
                 fc2_in_row_data = fc2_in_row_data.view(in_shape[0], fc2_weight_shape[1] // 2)
                 fc2_in_row_scale = fc1_kernel_out["sfd_tensor"]
-                fc2_in_row_scale = fc2_in_row_scale.permute(5, 2, 4, 0, 1, 3)
+                if not use_natural_layouts:
+                    fc2_in_row_scale = fc2_in_row_scale.permute(5, 2, 4, 0, 1, 3)
                 fc2_in_col_data = fc1_kernel_out["rht_colwise_tensor"]
                 fc2_in_col_scale = fc1_kernel_out["sfrht_colwise_tensor"]
                 grouped_fc2_x = GroupedTensorStorage(
@@ -1986,7 +2116,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             fc2_in_row_scale = fc1_kernel_out["sfd_row_tensor"]
             fc2_in_col_data = fc1_kernel_out["d_col_tensor"]
             fc2_in_col_scale = fc1_kernel_out["sfd_col_tensor"]
-            if not canonical:
+            if not use_natural_layouts:
                 fc2_in_row_data = fc2_in_row_data.view(in_shape[0], fc2_weight_shape[1])
                 fc2_in_row_scale = fc2_in_row_scale.permute(5, 2, 4, 0, 1, 3)
                 fc2_in_col_data = fc2_in_col_data.view(in_shape[0], fc2_weight_shape[1])
@@ -2123,7 +2253,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 fc2_scales_tensor = (
                     fc2_scales.detach()
                     .to(dtype=torch.float32)
-                    .reshape((-1,) if canonical else (-1, 1, 1))
+                    .reshape((-1,) if use_natural_layouts else (-1, 1, 1))
                 )
             fc2_quant_kwargs = {
                 "a_tensor": fc1_kernel_out["d_tensor"],
@@ -2165,7 +2295,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                     fc2_weight_shape[1],
                 )
                 fc2_w_scales = fc2_weight_for_gemm.scale_inv.view(dtype=torch.float8_e8m0fnu)
-                if not canonical:
+                if not use_natural_layouts:
                     fc2_w_data = fc2_w_data.permute(1, 2, 0)
                     fc2_w_scales = fc2_w_scales.view(
                         num_groups,
@@ -2195,7 +2325,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
 
             fc2_quant_kwargs["d_tensor"] = (
                 fc2_out_buf
-                if canonical
+                if use_natural_layouts
                 else fc2_out_buf.as_strided(
                     (in_shape[0], fc2_weight_shape[0], 1),
                     (fc2_weight_shape[0], 1, in_shape[0] * fc2_weight_shape[0]),
@@ -2457,16 +2587,20 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         # GEMM.
         dactivation_kernel = self.grouped_gemm_dactivation_kernel()
         with_gemm_swizzled_scales = grouped_fc2_dy._with_gemm_swizzled_scales
-        canonical = getattr(dactivation_kernel, "supports_canonical_layouts", False) and (
+        use_natural_layouts = getattr(dactivation_kernel, "supports_canonical_layouts", False) and (
             not use_nvfp4 or with_gemm_swizzled_scales
         )
+        if self._gate_then_up and not use_natural_layouts:
+            raise RuntimeError(
+                "Gate/up SwiGLU requires natural tensor layouts and GEMM-packed scales."
+            )
 
         # Pack data tensors
         fc2_dy_data = grouped_fc2_dy.rowwise_data.view(dtype=data_dtype)
         fc2_dy_data = fc2_dy_data.view(out_shape[0], data_k)
         fc2_dy_scales = grouped_fc2_dy.scale_inv
         fc2_dy_scales = fc2_dy_scales.view(dtype=scale_view_dtype)
-        if not canonical:
+        if not use_natural_layouts:
             # Note: Fused kernel expects tensor with non-contiguous
             # logical dims.
             # Data actual shape: (1, sum(m), k)
@@ -2538,7 +2672,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         dscales_tensor = None
         if not unit_activation_scale:
             scales_f32 = scales.detach().to(dtype=torch.float32)
-            scales_tensor = scales_f32.reshape((-1,) if canonical else (-1, 1, 1))
+            scales_tensor = scales_f32.reshape((-1,) if use_natural_layouts else (-1, 1, 1))
             dscales_tensor = torch.zeros_like(scales_tensor)
 
         # Distributed weight (e.g. GTP): re-gather before any use (the NVFP4 global scale below
@@ -2551,6 +2685,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 fc2_ctx.weight_quantizers,
                 rowwise=False,
                 columnwise=True,
+                expected_shape=fc2_weight_shape,
             )
 
         fc2_d_dtype = torch.bfloat16 if use_nvfp4 else torch.float8_e4m3fn
@@ -2578,7 +2713,11 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
 
         fc2_dactivation_kwargs = {
             "a_tensor": fc2_dy_data,
-            "c_tensor": activation_in if canonical else activation_in.unsqueeze(0).permute(1, 2, 0),
+            "c_tensor": (
+                activation_in
+                if use_natural_layouts
+                else activation_in.unsqueeze(0).permute(1, 2, 0)
+            ),
             "sfa_tensor": fc2_dy_scales,
             "padded_offsets": split_points,
             "alpha_tensor": fc2_alpha_tensor,
@@ -2599,11 +2738,17 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         if _cudnn_frontend_supports_single_group_runtime_offsets(type(activation_op)):
             fc2_dactivation_kwargs["use_single_group_runtime_offsets"] = use_dense_single_group
         fc2_sf_dtype_override = _nvfp4_sf_dtype_override(fc2_grad_output_quantizer)
+        if self._gate_then_up and not _cudnn_kernel_supports_gate_then_up(
+            dactivation_kernel, "nvfp4" if use_nvfp4 else "mxfp8", fc2_sf_dtype_override
+        ):
+            raise RuntimeError("cuDNN FE does not support gate_then_up with these gradient scales.")
         if fc2_sf_dtype_override is not None:
             fc2_dactivation_kwargs["sf_fp8_dtype_override"] = fc2_sf_dtype_override
         if self._cudnn_dact_func is not None:
             fc2_dactivation_kwargs["beta_tensor"] = fc2_beta_tensor
             fc2_dactivation_kwargs["act_func"] = self._cudnn_dact_func
+            if self._gate_then_up:
+                fc2_dactivation_kwargs["glu_layout"] = "gate_then_up"
         else:
             fc2_dactivation_kwargs["use_dsrelu_reuse"] = recompute_fc2_x_from_dsrelu
         if self._pass_geglu_runtime_params:
@@ -2632,7 +2777,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             fc2_w_data = fc2_w_data.view(dtype=data_dtype)
             fc2_w_data = fc2_w_data.view(num_groups, fc2_weight_shape[0], fc2_weight_k)
             fc2_w_scales = fc2_weight_for_gemm.columnwise_scale_inv.view(dtype=scale_view_dtype)
-            if canonical and not use_nvfp4:
+            if use_natural_layouts and not use_nvfp4:
                 # The column-wise weight is (num_groups, k, n): an n-major B for this GEMM.
                 fc2_dactivation_kwargs["b_major"] = "n"
             else:
@@ -2662,11 +2807,16 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 fc2_weight_single = grouped_fc2_weight[0]
                 fc2_w_data = fc2_weight_single._columnwise_data.view(dtype=data_dtype)
                 if use_nvfp4:
+                    # Columnwise FP4 is physically transposed and packed along GEMM K.
                     fc2_w_data = fc2_w_data.view(1, fc2_weight_shape[1], fc2_weight_shape[0] // 2)
-                    fc2_w_data = fc2_w_data.permute(1, 2, 0)
+                    if not use_natural_layouts:
+                        fc2_w_data = fc2_w_data.permute(1, 2, 0)
                 else:
                     fc2_w_data = fc2_w_data.view(1, fc2_weight_shape[0], fc2_weight_shape[1])
-                    fc2_w_data = fc2_w_data.permute(2, 1, 0)
+                    if use_natural_layouts:
+                        fc2_dactivation_kwargs["b_major"] = "n"
+                    else:
+                        fc2_w_data = fc2_w_data.permute(2, 1, 0)
 
                 # Swizzle scales for GEMM
                 original_rowwise_data = fc2_weight_single._rowwise_data
@@ -2682,18 +2832,17 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 fc2_weight_single._columnwise_scale_inv = original_columnwise_scale
                 fc2_weight_single._with_gemm_swizzled_scales = original_swizzled
 
-                # Convert scale tensor to format expected by tensor
                 fc2_w_scales = fc2_w_scales.view(dtype=scale_view_dtype)
-                fc2_w_scales = fc2_w_scales.view(
-                    1,
-                    ceil_div(fc2_weight_shape[1], 128),
-                    ceil_div(fc2_weight_shape[0], 4 * sf_vec_size),
-                    32,
-                    4,
-                    4,
-                )
-                fc2_w_scales = fc2_w_scales.permute(3, 4, 1, 5, 2, 0)
-
+                if not use_natural_layouts:
+                    fc2_w_scales = fc2_w_scales.view(
+                        1,
+                        ceil_div(fc2_weight_shape[1], 128),
+                        ceil_div(fc2_weight_shape[0], 4 * sf_vec_size),
+                        32,
+                        4,
+                        4,
+                    )
+                    fc2_w_scales = fc2_w_scales.permute(3, 4, 1, 5, 2, 0)
                 fc2_dactivation_kwargs["b_tensor"] = fc2_w_data
                 fc2_dactivation_kwargs["sfb_tensor"] = fc2_w_scales
             else:
@@ -2728,7 +2877,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             fc1_dy_row_scale = fc2_dgrad_kernel_out["sfd_row_tensor"]
             fc1_dy_col_data = fc2_dgrad_kernel_out["d_col_tensor"]
             fc1_dy_col_scale = fc2_dgrad_kernel_out["sfd_col_tensor"]
-            if not canonical:
+            if not use_natural_layouts:
                 fc1_dy_row_data = fc1_dy_row_data.view(out_shape[0], fc1_weight_shape[0])
                 # View scale in their actual swizzled shape
                 fc1_dy_row_scale = fc1_dy_row_scale.permute(5, 2, 4, 0, 1, 3)
@@ -2844,14 +2993,35 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 columnwise=fc1_ctx.weight_requires_grad,
             )
             fc1_grad_output_quantizer.optimize_for_gemm = True
-            grouped_fc1_dy = _group_quantize_for_grouped_mlp(
-                fc1_dy_bf16,
-                fc1_grad_output_quantizer,
-                num_groups,
-                split_sizes,
-                tensor_offsets=fc1_dy_tensor_offsets,
-                use_dense_single_group=use_dense_single_group,
-            )
+            dglu_amax = fc2_dgrad_kernel_out.get("amax_tensor")
+            if _use_fc1_dy_amax_from_dglu() and _can_quantize_with_dglu_amax(
+                dglu_amax, fc1_grad_output_quantizer, num_groups
+            ):
+                # The dGLU epilogue already reduced |dy| per expert. Reuse it as the exact
+                # rowwise amax and bound the post-RHT columnwise amax by it, skipping the
+                # separate grouped amax pass over dy.
+                fc1_dy_rowwise_amax, fc1_dy_columnwise_amax = nvfp4_amax_from_dglu_amax(
+                    dglu_amax, num_groups, fc1_grad_output_quantizer.with_rht
+                )
+                grouped_fc1_dy = _group_quantize_with_amax_for_grouped_mlp(
+                    fc1_dy_bf16,
+                    fc1_grad_output_quantizer,
+                    num_groups,
+                    split_sizes,
+                    fc1_dy_rowwise_amax,
+                    fc1_dy_columnwise_amax,
+                    tensor_offsets=fc1_dy_tensor_offsets,
+                    use_dense_single_group=use_dense_single_group,
+                )
+            else:
+                grouped_fc1_dy = _group_quantize_for_grouped_mlp(
+                    fc1_dy_bf16,
+                    fc1_grad_output_quantizer,
+                    num_groups,
+                    split_sizes,
+                    tensor_offsets=fc1_dy_tensor_offsets,
+                    use_dense_single_group=use_dense_single_group,
+                )
         else:
             grouped_fc1_dy = GroupedTensor(
                 shape=(out_shape[0], fc1_weight_shape[0]),
@@ -2930,6 +3100,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                     fc1_ctx.weight_quantizers,
                     rowwise=False,
                     columnwise=True,
+                    expected_shape=fc1_weight_shape,
                 )
 
             use_single_group_dense_dgrad = use_dense_single_group
@@ -3052,7 +3223,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                     fc1_w_scales = fc1_weight_for_gemm.columnwise_scale_inv.view(
                         dtype=torch.float8_e8m0fnu
                     )
-                    if canonical:
+                    if use_natural_layouts:
                         # The column-wise weight is (num_groups, k, n): an n-major B for this GEMM.
                         fc1_dgrad_kwargs["b_major"] = "n"
                     else:
@@ -3092,7 +3263,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 )
                 fc1_dgrad_kwargs["d_tensor"] = (
                     grad_input_buffer
-                    if canonical
+                    if use_natural_layouts
                     else grad_input_buffer.as_strided(
                         (out_shape[0], fc1_weight_shape[1], 1),
                         (fc1_weight_shape[1], 1, out_shape[0] * fc1_weight_shape[1]),
@@ -3173,6 +3344,10 @@ class GroupedMLP_CuTeGEMMGLU(_GroupedMLP_CuTeGEMMBase):
     @functools.lru_cache(maxsize=None)
     def grouped_gemm_act_hadamard_quant_kernel(cls) -> Optional[Callable]:
         """Fused grouped GEMM activation kernel that also NVFP4 with RHT."""
+        # Older FE packs columnwise RHT scales incorrectly, corrupting wgrad in either layout.
+        # Remove this guard when the overall minimum FE version reaches 1.33.0.
+        if not _cudnn_frontend_version_at_least("1.33.0"):
+            return None
         from cudnn import (  # pylint: disable=no-name-in-module,import-outside-toplevel
             grouped_gemm_glu_hadamard_quant_wrapper_sm100,
         )
@@ -3622,7 +3797,14 @@ def _bf16_window_matches(window) -> bool:
         return False
     # Same check as the constructor, so an accepted window always builds.
     try:
-        validate_grouped_mlp_dims(fc1, activation, fc2)
+        validate_grouped_mlp_dims(
+            fc1,
+            activation,
+            fc2,
+            allow_gate_then_up=isinstance(activation, ScaledSwiGLU)
+            and activation.glu_interleave_size is None
+            and _cudnn_frontend_supports_gate_then_up("bf16"),
+        )
     except (TypeError, ValueError):
         return False
     # BF16 weights only.
@@ -3685,9 +3867,8 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
     @functools.lru_cache(maxsize=None)
     def is_supported(cls) -> bool:
         """Whether this fused operation is supported on the current system."""
-        # Blackwell only: the BF16 kernels have no Rubin (SM 10.7) variant.
         device_arch = get_device_compute_capability()
-        if not (device_arch[0] == 10 and device_arch[1] < 7):
+        if device_arch not in ((10, 0), (10, 3), (10, 7)):
             return False
         # Canonical layouts and device-only offsets need cuDNN frontend PR #1602.
         if not _cudnn_frontend_version_at_least(_BF16_MIN_CUDNN_FRONTEND_VERSION):
@@ -3700,6 +3881,10 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
                 cls.grouped_gemm_wgrad_kernel(),
             )
         except ImportError:
+            return False
+        if device_arch == (10, 7) and not all(
+            _cudnn_kernel_supports_gate_then_up(kernel, "bf16") for kernel in kernels[1:3]
+        ):
             return False
         return all(getattr(k, "supports_bf16_canonical_layouts", False) for k in kernels)
 
@@ -3722,7 +3907,16 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
             self.grouped_gemm_activation_kernel()  # Try triggering the import error
             self.grouped_gemm_dactivation_kernel()
             raise RuntimeError(f"{self.__class__.__name__} is not supported on this system.")
-        validate_grouped_mlp_dims(fc1, activation, fc2)
+        self._gate_then_up = (
+            is_glu_activation(activation) and activation.glu_interleave_size is None
+        )
+        validate_grouped_mlp_dims(
+            fc1,
+            activation,
+            fc2,
+            allow_gate_then_up=self._gate_then_up and _cudnn_frontend_supports_gate_then_up("bf16"),
+        )
+        self._glu_layout_kwargs = {"glu_layout": "gate_then_up"} if self._gate_then_up else {}
         act_funcs = _bf16_glu_act_funcs(activation)
         if act_funcs is None:
             raise RuntimeError(
@@ -3888,6 +4082,7 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
                 use_dynamic_sched=True,
                 current_stream=current_stream,
                 **_bf16_fprop_weight_kwargs(fc1_op, num_groups, device, fc1_weights),
+                **self._glu_layout_kwargs,
             )
             activation_in = fc1_kernel_out["c_tensor"] if requires_grad else None
             if requires_grad and activation_in is None:
@@ -4084,6 +4279,7 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
                 use_dynamic_sched=True,
                 current_stream=current_stream,
                 **_bf16_dgrad_weight_kwargs(fc2_op, num_groups, device, fc2_weights),
+                **self._glu_layout_kwargs,
             )
             fc1_dy = fc2_dgrad_kernel_out["d_row_tensor"]
             grad_scales = None
