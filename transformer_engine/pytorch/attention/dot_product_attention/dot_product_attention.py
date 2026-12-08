@@ -2177,9 +2177,9 @@ class DotProductAttention(TransformerEngineBaseModule):
         fp8_output: Optional[bool], default = False
             Whether to enforce output to be in FP8 or not.
         num_splits: Optional[int], default = 1
-            Optional split control for FlashAttention-3 only. When set, this value is forwarded
-            to the FA3 backend to control internal kernel splitting behavior for non-context-parallel
-            cases. It is ignored for other backends and when context parallelism is enabled.
+            Split control for FlashAttention 3 and 4 without CP.
+            On SM12x, FlashAttention 4 uses one split. FA4 beta 35 and later also accept
+            automatic split requests (values below 1), which resolve to one split.
         score_mod: Optional[Callable], default = None
             Experimental cuDNN frontend score modification callback. This is a cuDNN-only path
             and is mutually exclusive with masks, bias, ALiBi, sink attention, dropout, FP8,
