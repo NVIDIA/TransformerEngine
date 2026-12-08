@@ -8,10 +8,12 @@
 
 #include <atomic>
 #include <exception>
+#include <functional>
 #include <stdexcept>
 #include <thread>
 #include <vector>
 
+#include "util/cuda_driver.h"
 #include "util/rtc.h"
 
 using namespace transformer_engine;
@@ -187,5 +189,72 @@ __global__ void my_kernel(int *data) {
             cudaSuccess);
   EXPECT_EQ(host_buffer[0], 314);
   EXPECT_EQ(host_buffer[1], 159);
+  EXPECT_EQ(cudaFree(device_buffer), cudaSuccess);
+}
+
+TEST(UtilTest, NVRTCThreadWithoutContext) {
+  if (!rtc::is_enabled()) {
+    GTEST_SKIP() << "NVRTC not enabled, skipping tests";
+  }
+
+  int device_id = 0;
+  ASSERT_EQ(cudaGetDevice(&device_id), cudaSuccess);
+  if (device_id != 0) {
+    GTEST_SKIP() << "A new thread starts on device 0";
+  }
+
+  // Compile and load the kernel on this thread
+  constexpr char kernel_label[] = "my context gtest kernel";
+  const char code[] = R"code(
+__global__ void my_kernel(int *data) {
+  data[0] = 271;
+  data[1] = 828;
+}
+)code";
+  auto& nvrtc_manager = rtc::KernelManager::instance();
+  ASSERT_NO_THROW(
+      nvrtc_manager.compile(kernel_label, "my_kernel", code, "test_nvrtc_context_kernel.cu"));
+  int* device_buffer = nullptr;
+  ASSERT_EQ(cudaMalloc(reinterpret_cast<void**>(&device_buffer), 2 * sizeof(int)), cudaSuccess);
+
+  // Each driver call on the loaded function runs on a new thread, which has no
+  // current CUDA context
+  int ctas_per_sm = 0;
+  const std::vector<std::function<void()>> driver_calls = {
+      [&] { ctas_per_sm = nvrtc_manager.occupancy_max_active_blocks_per_sm(kernel_label, 32, 0); },
+      [&] {
+        nvrtc_manager.set_function_attribute(kernel_label,
+                                             CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 0);
+      },
+      [&] { nvrtc_manager.set_cache_config(kernel_label, CU_FUNC_CACHE_PREFER_NONE); },
+      [&] { nvrtc_manager.launch(kernel_label, 1, 1, 0, 0, device_buffer); },
+  };
+  for (const auto& driver_call : driver_calls) {
+    CUcontext context = nullptr;
+    std::exception_ptr error;
+    std::thread([&] {
+      try {
+        NVTE_CALL_CHECK_CUDA_DRIVER(cuCtxGetCurrent, &context);
+        driver_call();
+      } catch (...) {
+        error = std::current_exception();
+      }
+    }).join();
+    EXPECT_EQ(context, nullptr);
+    if (error != nullptr) {
+      try {
+        std::rethrow_exception(error);
+      } catch (const std::exception& e) {
+        ADD_FAILURE() << e.what();
+      }
+    }
+  }
+
+  EXPECT_GT(ctas_per_sm, 0);
+  std::vector<int> host_buffer(2);
+  ASSERT_EQ(cudaMemcpy(host_buffer.data(), device_buffer, 2 * sizeof(int), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_EQ(host_buffer[0], 271);
+  EXPECT_EQ(host_buffer[1], 828);
   EXPECT_EQ(cudaFree(device_buffer), cudaSuccess);
 }
