@@ -108,7 +108,6 @@ void nvte_quantize(const NVTETensor input, NVTETensor output, cudaStream_t strea
  *         For grouped tensors with a varying last dimension, the last dimension must be a multiple of 128.
  *         NVFP4 output requires row scaling, BF16 input, and dimensions that are multiples of 128.
  *
- *  Pass NULL as workspace to execute an operation that requires no temporary storage.
  *  To query workspace requirements, pass a tensor with a NULL data pointer. The query sets
  *  the required shape and dtype without executing the operation. Allocate the reported
  *  one-dimensional byte buffer and call again to execute. A query reports at least one
@@ -116,11 +115,6 @@ void nvte_quantize(const NVTETensor input, NVTETensor output, cudaStream_t strea
  *
  *  For MXFP8 groups with varying last dimensions, the workspace data pointer must be
  *  128-byte aligned.
- *  No workspace initialization is required. Serialize host calls that share a workspace,
- *  even on the same stream. Order GPU work when reusing a workspace across streams or
- *  CUDA Graphs. Use separate buffers for executions that can overlap. Keep each buffer
- *  allocated through its last use on the GPU, including the final replay of any graph
- *  that captured it.
  *
  *  \param[in]     input            Input grouped tensor to be cast.
  *  \param[in,out] output           Output grouped tensor.
