@@ -15,7 +15,7 @@ Prerequisites
 2. `CUDA 12.1+ (12.8+ for Blackwell support) <https://developer.nvidia.com/cuda-downloads>`__
 3. |driver link|_ supporting CUDA 12.1 or later.
 4. `cuDNN 9.18.1 <https://developer.nvidia.com/cudnn>`__ or later.
-5. `cuDNN Frontend 1.31.0 <https://pypi.org/project/nvidia-cudnn-frontend/>`__ or later.
+5. `cuDNN Frontend 1.33.0 <https://pypi.org/project/nvidia-cudnn-frontend/>`__ or later.
 6. `apache-tvm-ffi 0.1.12 <https://pypi.org/project/apache-tvm-ffi/>`__ or later.
 
 ``libtransformer_engine.so`` uses the CPython 3.10+ Stable ABI to compile CuTeDSL kernels from C++ at
@@ -23,13 +23,9 @@ runtime, so a standalone C++ executable that links it must also link ``libpython
 ``tests/cpp/CMakeLists.txt`` for an example.
 
 PyTorch and JAX cuDNN attention require ``nvidia-cudnn-frontend`` version
-1.31.0 or later. JAX builds pin the runtime dependency to the frontend version
+1.33.0 or later. JAX builds pin the runtime dependency to the frontend version
 used for the build headers. The JAX extension and frontend Python package must
 use matching versions; rebuild the extension after upgrading that package.
-
-Flex Attention with a custom ``score_mod`` callback can report nanobind reference
-leaks at interpreter exit on cuDNN Frontend 1.32.0. Use cuDNN Frontend 1.33.0 or
-later for the callback lifetime fix.
 
 If the CUDA Toolkit headers are not available at runtime in a standard
 installation path, e.g. within `CUDA_HOME`, set
