@@ -42,7 +42,9 @@ void quantize_grouped_with_workspace(NVTEGroupedTensor input, NVTEGroupedTensor 
   nvte_group_quantize(input, output, requirement.data(), config, stream);
   auto storage = allocateSpace(requirement.shape(), requirement.dtype());
   requirement.set_rowwise_data(storage.data_ptr(), requirement.dtype(), requirement.shape());
-  nvte_group_quantize(input, output, requirement.data(), config, stream);
+  NVTE_SCOPED_GIL_RELEASE({
+    nvte_group_quantize(input, output, requirement.data(), config, stream);
+  });
 }
 
 std::vector<size_t> get_tensor_shape(const TensorWrapper &tensor) {
@@ -327,10 +329,8 @@ void group_quantize_nvfp4_row_scaled_impl(const GroupedTensorWrapper &grouped_in
     });
     return;
   }
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_group_quantize(grouped_input_tensor.data(), grouped_output_tensor.data(), nullptr,
-                        quant_config_cpp, stream);
-  });
+  quantize_grouped_with_workspace(grouped_input_tensor.data(), grouped_output_tensor.data(),
+                                  quant_config_cpp, stream);
 }
 
 float fp8_max_for_dtype(const DType dtype) {
@@ -537,10 +537,9 @@ py::object group_quantize(const at::Tensor &input, py::handle quantizer, const s
       if (noop_flag_cpp.has_value()) {
         quant_config_cpp.set_noop_tensor(noop_flag_cpp->data());
       }
-      NVTE_SCOPED_GIL_RELEASE({
-        nvte_group_quantize(grouped_input_tensor.data(), grouped_output_tensor_cpp.data(), nullptr,
-                            quant_config_cpp, at::cuda::getCurrentCUDAStream());
-      });
+      const auto stream = at::cuda::getCurrentCUDAStream();
+      quantize_grouped_with_workspace(grouped_input_tensor.data(),
+                                      grouped_output_tensor_cpp.data(), quant_config_cpp, stream);
       break;
     }
     case GroupedQuantizationMode::MXFP8_GROUPED_QUANTIZE: {
@@ -550,11 +549,9 @@ py::object group_quantize(const at::Tensor &input, py::handle quantizer, const s
         quant_config_cpp.set_noop_tensor(noop_flag_cpp->data());
       }
       quant_config_cpp.set_mxfp8_2d_quantization(mxfp8_quantizer_cpp->with_2d_quantization);
-      NVTE_SCOPED_GIL_RELEASE({
-        const auto stream = at::cuda::getCurrentCUDAStream();
-        quantize_grouped_with_workspace(grouped_input_tensor.data(),
-                                        grouped_output_tensor_cpp.data(), quant_config_cpp, stream);
-      });
+      const auto stream = at::cuda::getCurrentCUDAStream();
+      quantize_grouped_with_workspace(grouped_input_tensor.data(),
+                                      grouped_output_tensor_cpp.data(), quant_config_cpp, stream);
       break;
     }
     case GroupedQuantizationMode::FP8_BLOCKWISE_GROUPED_QUANTIZE: {
@@ -566,10 +563,9 @@ py::object group_quantize(const at::Tensor &input, py::handle quantizer, const s
       if (noop_flag_cpp.has_value()) {
         quant_config_cpp.set_noop_tensor(noop_flag_cpp->data());
       }
-      NVTE_SCOPED_GIL_RELEASE({
-        nvte_group_quantize(grouped_input_tensor.data(), grouped_output_tensor_cpp.data(), nullptr,
-                            quant_config_cpp, at::cuda::getCurrentCUDAStream());
-      });
+      const auto stream = at::cuda::getCurrentCUDAStream();
+      quantize_grouped_with_workspace(grouped_input_tensor.data(),
+                                      grouped_output_tensor_cpp.data(), quant_config_cpp, stream);
       break;
     }
     case GroupedQuantizationMode::INVALID_FOR_GROUPED_QUANTIZE:

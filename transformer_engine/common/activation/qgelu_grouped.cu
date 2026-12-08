@@ -11,7 +11,6 @@ void nvte_group_qgelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, N
                       cudaStream_t stream) {
   NVTE_API_CALL(nvte_group_qgelu);
   using namespace transformer_engine;
-  convertNVTETensorCheck(workspace);
   dispatch::group_quantize_fwd_helper<true, Empty, qgelu<fp32, fp32>>(input, output, nullptr,
                                                                       stream, workspace);
 }

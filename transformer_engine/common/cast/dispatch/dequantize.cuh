@@ -78,7 +78,8 @@ inline void group_dequantize_helper(const GroupedTensor &input, GroupedTensor *o
       if (is_supported_by_CC_100()) {
         const size_t bytes = common::grouped_tma_workspace_bytes(input);
         query_workspace_or_launch_kernel(
-            workspace, bytes, bytes == 0 ? 1 : common::kGroupedTmaWorkspaceAlignment,
+            convertNVTETensor(workspace), bytes,
+            bytes == 0 ? 1 : common::kGroupedTmaWorkspaceAlignment,
             [&](Tensor *scratch) { mxfp8::group_dequantize(&input, output, stream, scratch); });
       } else {
         NVTE_ERROR("MXFP8 Grouped Dequantization is NOT supported by architectures < 10.0");
@@ -87,7 +88,8 @@ inline void group_dequantize_helper(const GroupedTensor &input, GroupedTensor *o
     }
     case NVTE_BLOCK_SCALING_1D:
     case NVTE_BLOCK_SCALING_2D: {
-      query_workspace_or_launch_kernel(workspace, 0, 1, [&](Tensor *) {
+      query_workspace_or_launch_kernel(
+        convertNVTETensor(workspace), 0, 1, [&](Tensor *) {
         fp8_blockwise::group_dequantize(&input, output, stream);
       });
       break;

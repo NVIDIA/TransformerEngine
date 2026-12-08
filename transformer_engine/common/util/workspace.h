@@ -33,22 +33,21 @@ inline void validate_workspace(const Tensor *workspace, size_t required_workspac
 
 // Returns false for a size query and true after invoking launch.
 template <typename Launch>
-bool query_workspace_or_launch_kernel(NVTETensor workspace, size_t required_workspace_size,
+bool query_workspace_or_launch_kernel(Tensor *workspace, size_t required_workspace_size,
                                       size_t required_workspace_alignment, Launch &&launch) {
-  auto *tensor = workspace != nullptr ? convertNVTETensorCheck(workspace) : nullptr;
-  validate_workspace(tensor, required_workspace_size, required_workspace_alignment);
-  if (tensor == nullptr) {
+  validate_workspace(workspace, required_workspace_size, required_workspace_alignment);
+  if (workspace == nullptr) {
     launch(nullptr);
     return true;
   }
   // Execution needs a non-null pointer even when no temporary storage is used.
   const size_t required_bytes = std::max(size_t{1}, required_workspace_size);
-  if (tensor->data.dptr == nullptr) {
-    tensor->data.dtype = DType::kByte;
-    tensor->data.shape = {required_bytes};
+  if (workspace->data.dptr == nullptr) {
+    workspace->data.dtype = DType::kByte;
+    workspace->data.shape = {required_bytes};
     return false;
   }
-  launch(tensor);
+  launch(workspace);
   return true;
 }
 

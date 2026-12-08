@@ -62,7 +62,7 @@ void nvte_gelu(const NVTETensor input, NVTETensor output, cudaStream_t stream);
  *
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
- *  \param[in,out] workspace Valid workspace tensor. Pass an empty tensor to query requirements.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_gelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
@@ -87,7 +87,7 @@ void nvte_silu(const NVTETensor input, NVTETensor output, cudaStream_t stream);
  *
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
- *  \param[in,out] workspace Valid workspace tensor. Pass an empty tensor to query requirements.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_silu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
@@ -157,7 +157,7 @@ void nvte_relu(const NVTETensor input, NVTETensor output, cudaStream_t stream);
  *
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
- *  \param[in,out] workspace Valid workspace tensor. Pass an empty tensor to query requirements.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_relu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
@@ -182,7 +182,7 @@ void nvte_qgelu(const NVTETensor input, NVTETensor output, cudaStream_t stream);
  *
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
- *  \param[in,out] workspace Valid workspace tensor. Pass an empty tensor to query requirements.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_qgelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
@@ -207,7 +207,7 @@ void nvte_srelu(const NVTETensor input, NVTETensor output, cudaStream_t stream);
  *
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
- *  \param[in,out] workspace Valid workspace tensor. Pass an empty tensor to query requirements.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_srelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
@@ -235,7 +235,7 @@ void nvte_dgelu(const NVTETensor grad, const NVTETensor input, NVTETensor output
  *  \param[in]     grad      Incoming grouped gradient.
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
- *  \param[in,out] workspace Valid workspace tensor. Pass an empty tensor to query requirements.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_dgelu(const NVTEGroupedTensor grad, const NVTEGroupedTensor input,
@@ -263,7 +263,7 @@ void nvte_dsilu(const NVTETensor grad, const NVTETensor input, NVTETensor output
  *  \param[in]     grad      Incoming grouped gradient.
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
- *  \param[in,out] workspace Valid workspace tensor. Pass an empty tensor to query requirements.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_dsilu(const NVTEGroupedTensor grad, const NVTEGroupedTensor input,
@@ -291,7 +291,7 @@ void nvte_drelu(const NVTETensor grad, const NVTETensor input, NVTETensor output
  *  \param[in]     grad      Incoming grouped gradient.
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
- *  \param[in,out] workspace Valid workspace tensor. Pass an empty tensor to query requirements.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_drelu(const NVTEGroupedTensor grad, const NVTEGroupedTensor input,
@@ -319,7 +319,7 @@ void nvte_dqgelu(const NVTETensor grad, const NVTETensor input, NVTETensor outpu
  *  \param[in]     grad      Incoming grouped gradient.
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
- *  \param[in,out] workspace Valid workspace tensor. Pass an empty tensor to query requirements.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_dqgelu(const NVTEGroupedTensor grad, const NVTEGroupedTensor input,
@@ -347,7 +347,7 @@ void nvte_dsrelu(const NVTETensor grad, const NVTETensor input, NVTETensor outpu
  *  \param[in]     grad      Incoming grouped gradient.
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
- *  \param[in,out] workspace Valid workspace tensor. Pass an empty tensor to query requirements.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_dsrelu(const NVTEGroupedTensor grad, const NVTEGroupedTensor input,

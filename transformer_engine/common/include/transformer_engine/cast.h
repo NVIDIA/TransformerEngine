@@ -116,12 +116,11 @@ void nvte_quantize(const NVTETensor input, NVTETensor output, cudaStream_t strea
  *  For MXFP8 groups with varying last dimensions, the workspace data pointer must be
  *  128-byte aligned.
  *
- *  \param[in]     input            Input grouped tensor to be cast.
- *  \param[in,out] output           Output grouped tensor.
- *  \param[in,out] workspace        Workspace tensor, an empty tensor to query requirements, or
- *                                NULL when the operation requires no temporary storage.
- *  \param[in]     quant_config     Quantization configuration.
- *  \param[in]     stream           CUDA stream used for the operation.
+ *  \param[in]     input        Input grouped tensor to be cast.
+ *  \param[in,out] output       Output grouped tensor.
+ *  \param[in,out] workspace    Workspace tensor. Pass an empty tensor to query requirements.
+ *  \param[in]     quant_config Quantization configuration.
+ *  \param[in]     stream       CUDA stream used for the operation.
  */
 void nvte_group_quantize(const NVTEGroupedTensor input, NVTEGroupedTensor output,
                          NVTETensor workspace, const NVTEQuantizationConfig quant_config,
@@ -164,7 +163,7 @@ void nvte_quantize_v2(const NVTETensor input, NVTETensor output,
  *  \param[in]     input            Input tensor to be cast.
  *  \param[in,out] output           Output FP8/MXFP8 tensor.
  *  \param[out]    dbias            Result of the reduction of the input along columns.
- *  \param[out]    workspace        Workspace tensor.
+ *  \param[in,out] workspace        Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream           CUDA stream used for the operation.
  */
 void nvte_quantize_dbias(const NVTETensor input, NVTETensor output, NVTETensor dbias,
@@ -185,7 +184,7 @@ void nvte_quantize_dbias(const NVTETensor input, NVTETensor output, NVTETensor d
  *  \param[in]     input            Input grouped tensor to be cast.
  *  \param[in,out] output           Output grouped FP8/MXFP8 tensor.
  *  \param[out]    dbias            Result of the reduction of the input along columns.
- *  \param[out]    workspace        Workspace tensor.
+ *  \param[in,out] workspace        Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     quant_config     Quantization configuration.
  *  \param[in]     stream           CUDA stream used for the operation.
  */
@@ -209,7 +208,7 @@ void nvte_group_quantize_dbias(const NVTEGroupedTensor input, NVTEGroupedTensor 
  *  \param[in]     act_input        Activation input tensor.
  *  \param[in,out] output           Output FP8/MXFP8 tensor.
  *  \param[out]    dbias            Result of the reduction of the input along columns.
- *  \param[out]    workspace        Workspace tensor.
+ *  \param[in,out] workspace        Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream           CUDA stream used for the operation.
  */
 void nvte_quantize_dbias_dgelu(const NVTETensor input, const NVTETensor act_input,
@@ -233,7 +232,7 @@ void nvte_quantize_dbias_dgelu(const NVTETensor input, const NVTETensor act_inpu
  *  \param[in]     act_input        Activation input grouped tensor.
  *  \param[in,out] output           Output grouped FP8/MXFP8 tensor.
  *  \param[out]    dbias            Result of the reduction of the input along columns.
- *  \param[out]    workspace        Workspace tensor.
+ *  \param[in,out] workspace        Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream           CUDA stream used for the operation.
  */
 void nvte_group_quantize_dbias_dgelu(const NVTEGroupedTensor input,
@@ -257,7 +256,7 @@ void nvte_group_quantize_dbias_dgelu(const NVTEGroupedTensor input,
  *  \param[in]     act_input        Activation input tensor.
  *  \param[in,out] output           Output FP8/MXFP8 tensor.
  *  \param[out]    dbias            Result of the reduction of the input along columns.
- *  \param[out]    workspace        Workspace tensor.
+ *  \param[in,out] workspace        Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream           CUDA stream used for the operation.
  */
 void nvte_quantize_dbias_dsilu(const NVTETensor input, const NVTETensor act_input,
@@ -281,7 +280,7 @@ void nvte_quantize_dbias_dsilu(const NVTETensor input, const NVTETensor act_inpu
  *  \param[in]     act_input        Activation input grouped tensor.
  *  \param[in,out] output           Output grouped FP8/MXFP8 tensor.
  *  \param[out]    dbias            Result of the reduction of the input along columns.
- *  \param[out]    workspace        Workspace tensor.
+ *  \param[in,out] workspace        Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream           CUDA stream used for the operation.
  */
 void nvte_group_quantize_dbias_dsilu(const NVTEGroupedTensor input,
@@ -305,7 +304,7 @@ void nvte_group_quantize_dbias_dsilu(const NVTEGroupedTensor input,
  *  \param[in]     act_input        Activation input tensor.
  *  \param[in,out] output           Output FP8/MXFP8 tensor.
  *  \param[out]    dbias            Result of the reduction of the input along columns.
- *  \param[out]    workspace        Workspace tensor.
+ *  \param[in,out] workspace        Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream           CUDA stream used for the operation.
  */
 void nvte_quantize_dbias_drelu(const NVTETensor input, const NVTETensor act_input,
@@ -329,7 +328,7 @@ void nvte_quantize_dbias_drelu(const NVTETensor input, const NVTETensor act_inpu
  *  \param[in]     act_input        Activation input grouped tensor.
  *  \param[in,out] output           Output grouped FP8/MXFP8 tensor.
  *  \param[out]    dbias            Result of the reduction of the input along columns.
- *  \param[out]    workspace        Workspace tensor.
+ *  \param[in,out] workspace        Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream           CUDA stream used for the operation.
  */
 void nvte_group_quantize_dbias_drelu(const NVTEGroupedTensor input,
@@ -353,7 +352,7 @@ void nvte_group_quantize_dbias_drelu(const NVTEGroupedTensor input,
  *  \param[in]     act_input        Activation input tensor.
  *  \param[in,out] output           Output FP8/MXFP8 tensor.
  *  \param[out]    dbias            Result of the reduction of the input along columns.
- *  \param[out]    workspace        Workspace tensor.
+ *  \param[in,out] workspace        Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream           CUDA stream used for the operation.
  */
 void nvte_quantize_dbias_dqgelu(const NVTETensor input, const NVTETensor act_input,
@@ -377,7 +376,7 @@ void nvte_quantize_dbias_dqgelu(const NVTETensor input, const NVTETensor act_inp
  *  \param[in]     act_input        Activation input grouped tensor.
  *  \param[in,out] output           Output grouped FP8/MXFP8 tensor.
  *  \param[out]    dbias            Result of the reduction of the input along columns.
- *  \param[out]    workspace        Workspace tensor.
+ *  \param[in,out] workspace        Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream           CUDA stream used for the operation.
  */
 void nvte_group_quantize_dbias_dqgelu(const NVTEGroupedTensor input,
@@ -401,7 +400,7 @@ void nvte_group_quantize_dbias_dqgelu(const NVTEGroupedTensor input,
  *  \param[in]     act_input        Activation input tensor.
  *  \param[in,out] output           Output FP8/MXFP8 tensor.
  *  \param[out]    dbias            Result of the reduction of the input along columns.
- *  \param[out]    workspace        Workspace tensor.
+ *  \param[in,out] workspace        Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream           CUDA stream used for the operation.
  */
 void nvte_quantize_dbias_dsrelu(const NVTETensor input, const NVTETensor act_input,
@@ -425,7 +424,7 @@ void nvte_quantize_dbias_dsrelu(const NVTETensor input, const NVTETensor act_inp
  *  \param[in]     act_input        Activation input grouped tensor.
  *  \param[in,out] output           Output grouped FP8/MXFP8 tensor.
  *  \param[out]    dbias            Result of the reduction of the input along columns.
- *  \param[out]    workspace        Workspace tensor.
+ *  \param[in,out] workspace        Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream           CUDA stream used for the operation.
  */
 void nvte_group_quantize_dbias_dsrelu(const NVTEGroupedTensor input,
@@ -451,8 +450,7 @@ void nvte_dequantize(const NVTETensor input, NVTETensor output, cudaStream_t str
  *
  *  \param[in]     input     Input grouped FP8/MXFP8 tensor to be cast.
  *  \param[in,out] output    Output grouped tensor.
- *  \param[in,out] workspace Workspace tensor, an empty tensor to query requirements, or
- *                           NULL when the operation requires no temporary storage.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_dequantize(const NVTEGroupedTensor input, NVTEGroupedTensor output,
@@ -477,8 +475,7 @@ void nvte_group_dequantize(const NVTEGroupedTensor input, NVTEGroupedTensor outp
  *                                optional rowwise data and scales.
  *  \param[out]    dequantized    Optional BF16 tensor with the input logical shape;
  *                                pass NULL or an unallocated tensor to skip it.
- *  \param[in,out] workspace      Workspace tensor, an empty tensor to query requirements, or
- *                                NULL when the operation requires no temporary storage.
+ *  \param[in,out] workspace      Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     quant_config   Unused; may be NULL.
  *  \param[in]     stream         CUDA stream used for the operation.
  */
