@@ -140,6 +140,70 @@ at::Tensor linear_attention_affine_prefix(const at::Tensor &initial_states,
                                           const at::Tensor &descriptors);
 
 /***************************************************************************************************
+ * Comm+GEMM overlap
+ **************************************************************************************************/
+
+// Comm+GEMM context on a TP NCCL communicator.
+class CommGemmOverlap {
+ public:
+  // config sets context attributes by name: num_splits, num_max_streams, cga_size, set_sm_margin,
+  // use_ce, aggregate, gemm_priority, comm_priority and rs_overlap_first_gemm. Unset attributes keep
+  // the backend defaults. A negative max_n leaves the largest n unset.
+  CommGemmOverlap(int64_t comm, int nranks, int rank, bool with_cublasmp, NVTECommGemmAlgoType algo,
+                  int comm_sm_count, const std::map<std::string, int> &config, int64_t max_n);
+  ~CommGemmOverlap();
+
+  CommGemmOverlap(const CommGemmOverlap &) = delete;
+  CommGemmOverlap &operator=(const CommGemmOverlap &) = delete;
+
+  // Synchronizes the device and destroys the context. Further calls do nothing.
+  void destroy();
+
+  // GEMM on local operands, overlapped with the all-gather or reduce-scatter of comm_type, or with
+  // a bulk one of comm_input. comm_output is the output of the bulk reduce-scatter.
+  void execute(const TensorWrapper &A, bool transa, const TensorWrapper &B, bool transb,
+               const TensorWrapper &D, const TensorWrapper &bias, const TensorWrapper &pre_gelu_out,
+               bool grad, bool accumulate, CommOverlapType comm_type, bool bulk_overlap,
+               const TensorWrapper &comm_input, const TensorWrapper &comm_output,
+               cudaStream_t stream);
+
+  // Non-owning view of the operand gathered by the last all-gather, of the class of local, the
+  // local shard. It is valid until the next operation on the context on any rank. None when the
+  // last operation was not an all-gather, after an all-gather GEMM with transb=true or with a B
+  // that is neither unquantized nor FP8 tensor-scaled, and for an empty gathered shape.
+  py::object gathered_input(py::handle local) const;
+
+  // Address and size in bytes of the context's device workspace, (0, 0) before its first operation.
+  std::pair<uintptr_t, size_t> workspace() const;
+
+  NVTECommGemmCtx *ctx() const;
+  bool with_cublasmp() const { return with_cublasmp_; }
+  int get_tp_size() const { return nranks_; }
+
+ private:
+  friend py::object comm_gemm_external_all_gather(CommGemmOverlap &ag, py::handle ag_input,
+                                                  const CommGemmOverlap &gemm);
+
+  NVTECommGemmCtx *ctx_ = nullptr;
+  int nranks_;
+  bool with_cublasmp_;
+  NVTECommGemmAlgoType algo_;
+  int comm_sm_count_;
+  bool has_gathered_input_ = false;
+};
+
+py::bytes nccl_unique_id();
+
+int64_t create_nccl_comm(const std::string &unique_id, int nranks, int rank);
+
+void destroy_nccl_comm(int64_t comm);
+
+// All-gathers ag_input on ag, overlapped with the all-gather GEMM just launched on gemm. Returns the
+// gathered view.
+py::object comm_gemm_external_all_gather(CommGemmOverlap &ag, py::handle ag_input,
+                                         const CommGemmOverlap &gemm);
+
+/***************************************************************************************************
  * GEMM
  **************************************************************************************************/
 
@@ -149,9 +213,11 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
                              py::handle quantizer, std::optional<DType> out_dtype, MaybeTensor bias,
                              DType bias_type, bool gelu, MaybeTensor gelu_in, bool grad,
                              at::Tensor workspace, size_t workspaceSize, bool accumulate,
-                             CommOverlapCore *comm_overlap = nullptr,
+                             CommGemmOverlap *comm_overlap = nullptr,
                              std::optional<CommOverlapType> comm_type = std::nullopt,
                              MaybeTensor extra_output = std::nullopt, bool bulk_overlap = false,
+                             py::handle comm_input = py::none(), CommOverlapCore *ub = nullptr,
+                             std::optional<CommOverlapType> ub_type = std::nullopt,
                              float alpha = 1.0f, std::optional<float> beta = std::nullopt);
 
 at::Tensor strided_batched_gemm(py::handle A, bool transa, int64_t batch_dim_a, py::handle B,

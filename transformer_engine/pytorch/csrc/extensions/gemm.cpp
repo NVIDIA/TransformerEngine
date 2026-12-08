@@ -176,9 +176,11 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
                              py::handle quantizer, std::optional<DType> out_dtype, MaybeTensor bias,
                              DType bias_type, bool gelu, MaybeTensor gelu_in, bool grad,
                              at::Tensor workspace, size_t workspaceSize, bool accumulate,
-                             CommOverlapCore* comm_overlap,
+                             CommGemmOverlap* comm_overlap,
                              std::optional<CommOverlapType> comm_type, MaybeTensor extra_output,
-                             bool bulk_overlap, float alpha, std::optional<float> beta) {
+                             bool bulk_overlap, py::handle comm_input, CommOverlapCore* ub,
+                             std::optional<CommOverlapType> ub_type, float alpha,
+                             std::optional<float> beta) {
   using namespace transformer_engine::pytorch::detail;
 
   // Ensure that cublasLt handle is created on the correct device,
@@ -199,13 +201,20 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
                                  A_tensor.scaling_mode() == NVTE_BLOCK_SCALING_2D ||
                                  B_tensor.scaling_mode() == NVTE_BLOCK_SCALING_1D ||
                                  B_tensor.scaling_mode() == NVTE_BLOCK_SCALING_2D;
+  NVTE_CHECK(!(comm_overlap && ub), "Pass either comm_overlap or ub, not both");
+
   // Get TP info for comm+GEMM overlap
   size_t tp_size = 1;
   size_t tp_dim = 0;
-  if (comm_overlap && !bulk_overlap && comm_overlap->with_cublasmp()) {
+  if (comm_overlap && !bulk_overlap) {
     NVTE_CHECK(comm_type.has_value(), "Comm+GEMM overlap requires a communication type");
     tp_size = comm_overlap->get_tp_size();
     tp_dim = (comm_type.value() == CommOverlapType::AG) ? 0 : 1;
+  }
+  if (ub && !bulk_overlap && ub->with_cublasmp()) {
+    NVTE_CHECK(ub_type.has_value(), "Comm+GEMM overlap requires a communication type");
+    tp_size = ub->get_tp_size();
+    tp_dim = (ub_type.value() == CommOverlapType::AG) ? 0 : 1;
   }
   // Check tensor dimensions
   const auto& A_shape = A_tensor.shape();
@@ -213,12 +222,16 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
   NVTE_CHECK(A_shape.ndim >= 1, "Tensor A needs to have at least 1 dimension");
   NVTE_CHECK(B_shape.ndim >= 1, "Tensor B needs to have at least 1 dimension");
   if (comm_overlap && !bulk_overlap) {
-    NVTE_CHECK(comm_type.has_value(), "Comm+GEMM overlap requires a communication type");
     NVTE_CHECK(A_shape.ndim >= 2 && B_shape.ndim >= 2,
                "Comm+GEMM overlap does not support 1-dimensional operands");
-    if (comm_type.value() == CommOverlapType::RS) {
+  }
+  if (ub && !bulk_overlap) {
+    NVTE_CHECK(ub_type.has_value(), "Comm+GEMM overlap requires a communication type");
+    NVTE_CHECK(A_shape.ndim >= 2 && B_shape.ndim >= 2,
+               "Comm+GEMM overlap does not support 1-dimensional operands");
+    if (ub_type.value() == CommOverlapType::RS) {
       const auto unsharded_shape = detail::getGemmOutputShape(A_shape, transa, B_shape, transb);
-      const auto overlap_tp_size = comm_overlap->get_tp_size();
+      const auto overlap_tp_size = ub->get_tp_size();
       NVTE_CHECK(unsharded_shape[0] % overlap_tp_size == 0, "First output dimension (",
                  unsharded_shape[0], ") must be divisible by tensor parallel size (",
                  overlap_tp_size, ") for reduce-scatter overlap");
@@ -380,39 +393,61 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
             makeTransformerEngineTensor(nullptr, std::vector<size_t>{0}, DType::kByte);
       }
 
+      // Input of the bulk overlaps
+      TensorWrapper comm_input_tensor;
+      if (!comm_input.is_none()) {
+        comm_input_tensor = makeTransformerEngineTensor(comm_input, none);
+      }
+
+      // Direct GEMM call to the correct overlap
+      NVTE_SCOPED_GIL_RELEASE({
+        comm_overlap->execute(A_tensor, transa, B_tensor, transb, out_tensor, bias_tensor,
+                              te_pre_gelu_out, grad, accumulate, comm_type.value(), bulk_overlap,
+                              comm_input_tensor, extra_output_tensor, main_stream);
+      });
+    } else if (ub) {
+      // Prepare extra output tensor
+      TensorWrapper extra_output_tensor;
+      if (extra_output.has_value()) {
+        extra_output_tensor = makeTransformerEngineTensor(*extra_output);
+      } else {
+        extra_output_tensor =
+            makeTransformerEngineTensor(nullptr, std::vector<size_t>{0}, DType::kByte);
+      }
+
       // Direct GEMM call to the correct overlap
       if (bulk_overlap) {
         NVTE_SCOPED_GIL_RELEASE({
-          comm_overlap->bulk_overlap(A_tensor, transa, B_tensor, transb, out_tensor, bias_tensor,
-                                     te_pre_gelu_out, te_workspace, grad, accumulate,
-                                     comm_type.value(), extra_output_tensor, main_stream);
+          ub->bulk_overlap(A_tensor, transa, B_tensor, transb, out_tensor, bias_tensor,
+                           te_pre_gelu_out, te_workspace, grad, accumulate, ub_type.value(),
+                           extra_output_tensor, main_stream);
         });
-      } else if (comm_type.value() == CommOverlapType::AG) {
-        if (comm_overlap->is_atomic_gemm()) {
+      } else if (ub_type.value() == CommOverlapType::AG) {
+        if (ub->is_atomic_gemm()) {
           NVTE_SCOPED_GIL_RELEASE({
-            comm_overlap->atomic_gemm_overlap_ag(A_tensor, transa, B_tensor, transb, out_tensor,
-                                                 bias_tensor, te_pre_gelu_out, te_workspace, grad,
-                                                 accumulate, extra_output_tensor, main_stream);
+            ub->atomic_gemm_overlap_ag(A_tensor, transa, B_tensor, transb, out_tensor, bias_tensor,
+                                       te_pre_gelu_out, te_workspace, grad, accumulate,
+                                       extra_output_tensor, main_stream);
           });
         } else {
           NVTE_SCOPED_GIL_RELEASE({
-            comm_overlap->split_overlap_ag(A_tensor, transa, B_tensor, transb, out_tensor,
-                                           bias_tensor, te_pre_gelu_out, te_workspace, grad,
-                                           accumulate, extra_output_tensor, main_stream);
+            ub->split_overlap_ag(A_tensor, transa, B_tensor, transb, out_tensor, bias_tensor,
+                                 te_pre_gelu_out, te_workspace, grad, accumulate,
+                                 extra_output_tensor, main_stream);
           });
         }
       } else {
-        if (comm_overlap->is_atomic_gemm()) {
+        if (ub->is_atomic_gemm()) {
           NVTE_SCOPED_GIL_RELEASE({
-            comm_overlap->atomic_gemm_overlap_rs(A_tensor, transa, B_tensor, transb, out_tensor,
-                                                 bias_tensor, te_pre_gelu_out, te_workspace, grad,
-                                                 accumulate, extra_output_tensor, main_stream);
+            ub->atomic_gemm_overlap_rs(A_tensor, transa, B_tensor, transb, out_tensor, bias_tensor,
+                                       te_pre_gelu_out, te_workspace, grad, accumulate,
+                                       extra_output_tensor, main_stream);
           });
         } else {
           NVTE_SCOPED_GIL_RELEASE({
-            comm_overlap->split_overlap_rs(A_tensor, transa, B_tensor, transb, out_tensor,
-                                           bias_tensor, te_pre_gelu_out, te_workspace, grad,
-                                           accumulate, extra_output_tensor, main_stream);
+            ub->split_overlap_rs(A_tensor, transa, B_tensor, transb, out_tensor, bias_tensor,
+                                 te_pre_gelu_out, te_workspace, grad, accumulate,
+                                 extra_output_tensor, main_stream);
           });
         }
       }

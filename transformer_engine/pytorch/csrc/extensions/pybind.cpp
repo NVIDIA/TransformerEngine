@@ -224,6 +224,38 @@ void bind_quantize_with_amax_extensions(py::module_ &m) {
         "Per-group (pre-RHT, post-RHT) NVFP4 amax of a grouped tensor without quantizing it");
 }
 
+void init_comm_gemm_overlap_bindings(py::module_ &m) {
+  py::enum_<NVTECommGemmAlgoType>(m, "CommGemmAlgo", py::module_local())
+      .value("DEFAULT", kNVTECommGemmAlgoDefault)
+      .value("SPLIT_P2P", kNVTECommGemmAlgoSplitP2P)
+      .value("SPLIT_MULTICAST", kNVTECommGemmAlgoSplitMulticast);
+  py::class_<CommGemmOverlap>(m, "CommGemmOverlap")
+      .def(py::init([](int64_t comm, int nranks, int rank, bool with_cublasmp,
+                       NVTECommGemmAlgoType algo, int comm_sm_count,
+                       const std::map<std::string, int> &config, int64_t max_n) {
+             // Release the GIL only around the native construction to avoid tripping pybind11's
+             // inc_ref/dec_ref GIL assertions.
+             py::gil_scoped_release nogil;
+             return std::make_unique<CommGemmOverlap>(comm, nranks, rank, with_cublasmp, algo,
+                                                      comm_sm_count, config, max_n);
+           }),
+           py::arg("comm"), py::arg("nranks"), py::arg("rank"), py::arg("with_cublasmp"),
+           py::arg("algo"), py::arg("comm_sm_count") = 0,
+           py::arg("config") = std::map<std::string, int>{}, py::arg("max_n") = -1)
+      .def("with_cublasmp", &CommGemmOverlap::with_cublasmp)
+      .def("gathered_input", &CommGemmOverlap::gathered_input, py::arg("local"))
+      .def("workspace", &CommGemmOverlap::workspace)
+      .def("destroy", &CommGemmOverlap::destroy, py::call_guard<py::gil_scoped_release>());
+  m.def("nccl_unique_id", &nccl_unique_id, "Create an NCCL unique ID");
+  m.def("create_nccl_comm", &create_nccl_comm, "Create an NCCL communicator", py::arg("unique_id"),
+        py::arg("nranks"), py::arg("rank"));
+  m.def("destroy_nccl_comm", &destroy_nccl_comm, "Destroy an NCCL communicator", py::arg("comm"),
+        py::call_guard<py::gil_scoped_release>());
+  m.def("comm_gemm_external_all_gather", &comm_gemm_external_all_gather,
+        "All-gather overlapped with the all-gather GEMM just launched on another context",
+        py::arg("ag"), py::arg("ag_input"), py::arg("gemm"));
+}
+
 }  // namespace transformer_engine::pytorch
 
 #include "common/util/pybind_helper.h"
@@ -287,7 +319,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("gelu"), py::arg("gelu_in"), py::arg("grad"), py::arg("workspace"),
         py::arg("workspace_size"), py::arg("accumulate"), py::arg("comm_overlap") = nullptr,
         py::arg("comm_type") = std::nullopt, py::arg("extra_output") = std::nullopt,
-        py::arg("bulk_overlap") = false, py::arg("alpha") = 1.0f, py::arg("beta") = std::nullopt);
+        py::arg("bulk_overlap") = false, py::arg("comm_input") = py::none(),
+        py::arg("ub") = nullptr, py::arg("ub_type") = std::nullopt, py::arg("alpha") = 1.0f,
+        py::arg("beta") = std::nullopt);
   m.def("strided_batched_gemm", transformer_engine::pytorch::strided_batched_gemm,
         "Compute experimental strided batched GEMM", py::arg("A"), py::arg("transA"),
         py::arg("batch_dim_A"), py::arg("B"), py::arg("transB"), py::arg("batch_dim_B"),
@@ -797,6 +831,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::call_guard<py::gil_scoped_release>());
 
   // Comm+GEMM Overlap
+  transformer_engine::pytorch::init_comm_gemm_overlap_bindings(m);
   m.def("bulk_overlap_ag_with_external_gemm",
         &transformer_engine::pytorch::bulk_overlap_ag_with_external_gemm,
         "Bulk overlap All-Gather with a GEMM operation launched by another communicator",

@@ -19,10 +19,8 @@ from transformer_engine.pytorch.device import te_device_type
 from .base import (
     dequantize_unusable_grad_output,
     fill_userbuffers_buffer_for_all_gather,
-    get_cublasmp_all_gather_output,
     check_ub_name_initialized,
     get_ub,
-    get_ub_is_fp8,
     is_ub_initialized,
     using_cublasmp_backend,
     quantize_weight,
@@ -416,11 +414,10 @@ def _linear_forward_impl(
         nvtx_label = f"{nvtx_label}.{ub_name}"
 
     # Make sure input dimensions are compatible
-    out_features, in_features = weight.shape
+    _, in_features = weight.shape
     assert inp.shape[-1] == in_features, "GEMM not possible"
 
     # Configure tensor-parallel communication
-    tp_world_size = get_distributed_world_size(tp_group)
     with_input_all_gather_nccl = (
         parallel_mode == "column" and sequence_parallel and not ub_overlap_ag_fprop
     )
@@ -529,8 +526,6 @@ def _linear_forward_impl(
     # finalize. No-op for a plain weight.
     if is_dist_weight:
         weight = materialize_weight_for_forward(args.weight)[0]
-        # Refresh out_features from the gathered weight (captured sharded above, pre-gather).
-        out_features = weight.shape[0]
 
     new_weight_workspace = None
     weightmat = weight
@@ -587,29 +582,24 @@ def _linear_forward_impl(
     # Configure output quantizer
     if output_quantizer is not None:
         output_quantizer.set_usage(rowwise=True, columnwise=False)
-
-    # Output buffer for Userbuffers reduce-scatter
-    reduce_scatter_out = None
-    if ub_overlap_rs_fprop:
-        out_shape = list(inp.shape)
-        out_shape[0] //= tp_world_size
-        out_shape[-1] = out_features
-        reduce_scatter_out = torch.empty(out_shape, dtype=activation_dtype, device=inp.device)
+    gemm_output_quantizer = output_quantizer
+    if ub_overlap_rs_fprop and not ub_obj.with_cublasmp():
+        # Userbuffers reduce-scatters a BF16 GEMM output
+        gemm_output_quantizer = None
 
     # ------------------------------------------------------
     # Forward GEMM
     # Note: y = x * w^T
     # ------------------------------------------------------
     nvtx_range_push(f"{nvtx_label}.gemm")
-    gemm_out, *_, reduce_scatter_out = general_gemm(
+    gemm_out, *_ = general_gemm(
         weightmat,
         inputmat_total,
-        quantization_params=output_quantizer,
+        quantization_params=gemm_output_quantizer,
         out_dtype=activation_dtype,
         bias=bias,
         ub=ub_obj,
         ub_type=ub_type,
-        extra_output=reduce_scatter_out,
     )
     nvtx_range_pop(f"{nvtx_label}.gemm")
     # ------------------------------------------------------
@@ -629,9 +619,7 @@ def _linear_forward_impl(
     # ------------------------------------------------------
     out = None
     if ub_overlap_rs_fprop:
-        # cuBLASMp writes the reduce-scattered output directly into the GEMM
-        # output tensor; Userbuffers writes it into the extra-output buffer.
-        out = gemm_out if ub_obj is not None and ub_obj.with_cublasmp() else reduce_scatter_out
+        out = gemm_out
     elif parallel_mode == "row" and args.tp_size > 1:
         nvtx_range_push(f"{nvtx_label}.row_parallel_comm")
         out = gemm_out
@@ -1184,12 +1172,17 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
             ub_obj_dgrad = bwd_args.ub_obj_gradout
             ub_type_dgrad = tex.CommOverlapType.RS
         else:
-            if bwd_args.ub_bulk_dgrad:
+            # Bulk overlaps need both GEMMs. Without them, NCCL communicates instead.
+            if (
+                bwd_args.ub_bulk_dgrad
+                and bwd_args.backward_input_needs_gather
+                and bwd_args.requires_dgrad
+            ):
                 # Overlap inputmat all-gather with dgrad compute
                 bwd_args.ub_obj_gradout = get_ub(bwd_args.ub_name + "_dgrad", bwd_args.fp8)
                 ub_obj_dgrad = bwd_args.ub_obj_gradout
                 ub_type_dgrad = tex.CommOverlapType.AG
-            if bwd_args.ub_bulk_wgrad:
+            if bwd_args.ub_bulk_wgrad and bwd_args.requires_dgrad and bwd_args.requires_wgrad:
                 # Overlap dgrad reduce-scatter with wgrad compute
                 ub_obj_wgrad = get_ub(bwd_args.ub_name + "_wgrad", bwd_args.fp8)
                 ub_type_wgrad = tex.CommOverlapType.RS
@@ -1267,6 +1260,7 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
         # --------------------------------------------------
         inputmat_total = None
         inputmat_total_work = None
+        bulk_dgrad_input = None
         if bwd_args.requires_wgrad:
             if bwd_args.fp8 or bwd_args.debug:
                 if isinstance(inputmat, QuantizedTensorStorage):
@@ -1297,8 +1291,8 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
             if bwd_args.fp8 or bwd_args.debug:
                 quantizer = input_quantizer
                 set_quantizer_usage_for_wgrad_all_gather(quantizer)
-            if bwd_args.ub_bulk_dgrad:
-                inputmat_total, _ = fill_userbuffers_buffer_for_all_gather(
+            if bwd_args.ub_bulk_dgrad and ub_obj_dgrad is not None:
+                bulk_dgrad_input, _ = fill_userbuffers_buffer_for_all_gather(
                     ub_obj_dgrad,
                     inputmat,
                     quantizer,
@@ -1325,6 +1319,7 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
 
         dgrad = None
         dgrad_work = None
+        grad_output_for_external_all_gather = None
 
         # Distributed weight (e.g. GTP): re-gather the sharded weight; runs even when
         # requires_dgrad=False so the prev_w prefetch is issued for the next layer's bwd.
@@ -1369,19 +1364,32 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
             # Update grad input quantizer
             if grad_input_quantizer is not None:
                 grad_input_quantizer.set_usage(rowwise=True, columnwise=False)
+            dgrad_gemm_quantizer = grad_input_quantizer
+            if bwd_args.ub_bulk_wgrad or (
+                bwd_args.ub_overlap_rs_dgrad and not ub_obj_dgrad.with_cublasmp()
+            ):
+                # Userbuffers reduce-scatters a BF16 GEMM output
+                dgrad_gemm_quantizer = None
 
-            # Output buffers for Userbuffers reduce-scatter
-            gemm_out = None
-            reduce_scatter_out = None
-            if bwd_args.ub_overlap_rs_dgrad:
-                reduce_scatter_out = torch.empty(
-                    dgrad_shape,
-                    dtype=bwd_args.activation_dtype,
-                    device=grad_output_arg.device,
-                )
-            elif bwd_args.ub_bulk_wgrad:
-                gemm_out = ub_obj_wgrad.get_buffer(
-                    local_chunk=False, shape=(*grad_output.shape[:-1], dgrad_shape[-1])
+            if (
+                bwd_args.requires_wgrad
+                and bwd_args.ub_overlap_ag
+                and isinstance(grad_output_quantizer, MXFP8Quantizer)
+                and not ub_obj_dgrad.with_cublasmp()
+            ):
+                # UB does not support pipelined overlapping grad output
+                # all-gather with wgrad GEMM. Also, we can't
+                # convert row-scaled MXFP8 to column-scaled, so we
+                # can't reuse the grad output that was gathered
+                # for the dgrad GEMM. We work around by explicitly
+                # overlapping the AG operation with the dgrad GEMM.
+                # The AG input must be ready when the dgrad GEMM launches.
+                grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
+                grad_output_for_external_all_gather, _ = fill_userbuffers_buffer_for_all_gather(
+                    get_ub(bwd_args.ub_name + "_wgrad", bwd_args.fp8),
+                    grad_output_arg,
+                    grad_output_quantizer,
+                    bwd_args.tp_group,
                 )
 
             # dgrad GEMM
@@ -1398,20 +1406,21 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
                 weight_for_dgrad = saved_weight
                 if isinstance(weight_for_dgrad, QuantizedTensorStorage):
                     weight_for_dgrad = weight_for_dgrad.dequantize(dtype=bwd_args.activation_dtype)
-            gemm_out, *_, reduce_scatter_out = general_gemm(
+            gemm_out, *_ = general_gemm(
                 weight_for_dgrad,
                 grad_output,
                 layout="NN",
                 grad=True,
-                quantization_params=grad_input_quantizer,
-                out=gemm_out,
+                quantization_params=dgrad_gemm_quantizer,
                 out_dtype=bwd_args.activation_dtype,
                 ub=ub_obj_dgrad,
                 ub_type=ub_type_dgrad,
-                extra_output=reduce_scatter_out,
                 bulk_overlap=bwd_args.ub_bulk_dgrad,
+                comm_input=bulk_dgrad_input,
             )
             nvtx_range_pop(f"{nvtx_label}.dgrad_gemm")
+            if bulk_dgrad_input is not None:
+                inputmat_total = ub_obj_dgrad.gathered_input(bulk_dgrad_input)
 
             # FSDP2 only handles deallocation all-gathered weights that it allocates.
             # Columnwise data is derived from rowwise data after allgather for fp8
@@ -1424,15 +1433,10 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
             # Prepare grad input tensor
             # Note: Perform tensor-parallel communication
             if bwd_args.ub_overlap_rs_dgrad:
-                # cuBLASMp writes the reduce-scattered dgrad directly into the
-                # GEMM output tensor; Userbuffers uses the extra-output buffer.
-                dgrad = (
-                    gemm_out
-                    if ub_obj_dgrad is not None and ub_obj_dgrad.with_cublasmp()
-                    else reduce_scatter_out
-                )
-            elif bwd_args.ub_bulk_wgrad:
-                dgrad = ub_obj_wgrad.get_buffer(local_chunk=True, shape=dgrad_shape)
+                dgrad = gemm_out
+            elif ub_obj_wgrad is not None:
+                # Reduce-scattered alongside the wgrad GEMM
+                dgrad = gemm_out
             elif bwd_args.parallel_mode == "column" and bwd_args.tp_size > 1:
                 nvtx_range_push(f"{nvtx_label}.column_parallel_comm_dgrad")
                 dgrad = gemm_out
@@ -1456,7 +1460,8 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
         # its workspace, as Userbuffers leaves it in its persistent buffer, so
         # wgrad reuses it for unquantized and per-tensor FP8 data. A delayed
         # wgrad runs after the workspace is reused, and other formats need
-        # data the dgrad GEMM did not gather, so those gather here. Route
+        # data the dgrad GEMM did not gather, so those gather here, except
+        # MXFP8 data that Userbuffers gathers alongside the dgrad GEMM. Route
         # through the same FP8-aware all-gather as the non-overlap path in
         # ``TransformerEngineBaseModule.grad_output_preprocess`` by passing the
         # grad_output quantizer. Per-tensor FP8 can reconstruct columnwise
@@ -1467,18 +1472,18 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
             bwd_args.requires_wgrad
             and bwd_args.ub_overlap_ag
             and bwd_args.ub_obj_gradout is not None
-            and bwd_args.ub_obj_gradout.with_cublasmp()
         ):
             grad_output_total = None
-            if bwd_args.requires_dgrad and not (
+            if grad_output_for_external_all_gather is not None:
+                grad_output_total = tex.comm_gemm_external_all_gather(
+                    get_ub(bwd_args.ub_name + "_wgrad", bwd_args.fp8),
+                    grad_output_for_external_all_gather,
+                    ub_obj_dgrad,
+                )
+            elif bwd_args.requires_dgrad and not (
                 bwd_args.wgrad_store is not None and bwd_args.wgrad_store.delay_wgrad_compute()
             ):
-                grad_output_total = get_cublasmp_all_gather_output(
-                    bwd_args.ub_obj_gradout,
-                    grad_output,
-                    grad_output_quantizer,
-                    bwd_args.tp_group,
-                )
+                grad_output_total = bwd_args.ub_obj_gradout.gathered_input(grad_output)
             if grad_output_total is None:
                 if grad_output_quantizer is not None:
                     set_quantizer_usage_for_wgrad_all_gather(grad_output_quantizer)
@@ -1514,44 +1519,7 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
                     inputmat_total = input_quantizer(inputmat_total)
 
             # Prepare grad output tensor
-            # Note: Synchronize tensor-parallel communication and
-            # make sure required data is available
-            if (
-                bwd_args.ub_overlap_ag
-                and isinstance(grad_output_quantizer, MXFP8Quantizer)
-                and not ub_obj_dgrad.with_cublasmp()
-            ):
-                # UB does not support pipelined overlapping grad output
-                # all-gather with wgrad GEMM. Also, we can't
-                # convert row-scaled MXFP8 to column-scaled, so we
-                # can't reuse the grad output that was gathered
-                # for the dgrad GEMM. We work around by explicitly
-                # overlapping the AG operation with the dgrad GEMM.
-
-                # Get the communication stream from the dgrad GEMM to use for the AG
-                dgrad_send_stream, dgrad_recv_stream = ub_obj_dgrad.get_communication_stream()
-
-                # This object is separate from the ub_obj_wgrad object which is passed to the GEMM
-                ub_obj_overlap_wgrad = get_ub(bwd_args.ub_name + "_wgrad", bwd_args.fp8)
-
-                grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
-
-                # We use the send stream to copy into the userbuffers.
-                # This is the same stream that we will use to access the data in the AG,
-                # so we dont need to add any syncs yet.
-                with torch.cuda.stream(dgrad_send_stream):
-                    grad_output, _ = fill_userbuffers_buffer_for_all_gather(
-                        ub_obj_overlap_wgrad,
-                        grad_output_arg,
-                        grad_output_quantizer,
-                        bwd_args.tp_group,
-                    )
-
-                # Allgather grad_outputs[0] using the dgrad streams so we can overlap with the fc2_dgrad gemm
-                tex.bulk_overlap_ag_with_external_gemm(
-                    ub_obj_overlap_wgrad, dgrad_send_stream, dgrad_recv_stream
-                )
-
+            # Note: Make sure required data is available
             if bwd_args.fp8 or bwd_args.debug:
                 if isinstance(grad_output, QuantizedTensorStorage):
                     grad_output.update_usage(columnwise_usage=True)
@@ -1570,10 +1538,10 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
             else:
                 accumulate_wgrad_into_param_main_grad = bwd_args.fuse_wgrad_accumulation
 
-            # Output buffer for overlapping FP8 grad input
+            # Output buffer for overlapping grad input
             # reduce-scatter with wgrad GEMM
             reduce_scatter_out = None
-            if bwd_args.ub_bulk_wgrad and ub_obj_wgrad.is_fp8_ubuf():
+            if ub_obj_wgrad is not None:
                 reduce_scatter_out = torch.empty(
                     dgrad_shape,
                     dtype=bwd_args.activation_dtype,
@@ -1601,6 +1569,7 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
                 "ub_type": ub_type_wgrad,
                 "extra_output": reduce_scatter_out,
                 "bulk_overlap": bwd_args.ub_bulk_wgrad,
+                "comm_input": dgrad if ub_obj_wgrad is not None else None,
             }
 
             def wgrad_gemm(
@@ -1663,11 +1632,8 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
                     clear_tensor_data(grad_output)
 
             # Update grad input if overlapping reduce-scatter with wgrad GEMM
-            if bwd_args.ub_bulk_wgrad:
-                if ub_obj_wgrad.is_fp8_ubuf():
-                    dgrad = reduce_scatter_out
-                else:
-                    dgrad = ub_obj_wgrad.get_buffer(local_chunk=True, shape=dgrad_shape).clone()
+            if ub_obj_wgrad is not None:
+                dgrad = reduce_scatter_out
 
         # --------------------------------------------------
         # Grad weight has been computed...
@@ -2303,17 +2269,6 @@ class Linear(TransformerEngineBaseModule):
         if is_fake(weight) or detect_fake_mode():
             return
         get_cublas_workspace(weight.device.index, False, False)
-        if self.ub_name is not None and any(
-            (
-                self.ub_overlap_rs_fprop,
-                self.ub_overlap_ag_dgrad,
-                self.ub_overlap_ag_fprop,
-                self.ub_overlap_rs_dgrad,
-                self.ub_bulk_dgrad,
-                self.ub_bulk_wgrad,
-            )
-        ):
-            get_cublas_workspace(weight.device.index, True, False)
 
     def forward(
         self,
@@ -2365,13 +2320,6 @@ class Linear(TransformerEngineBaseModule):
             skip_fp8_weight_update = None
         if skip_fp8_weight_update is not None:
             is_first_microbatch = False
-
-        if self.ub_overlap_rs_fprop:
-            if get_ub_is_fp8(self.ub_name + "_fprop", FP8GlobalStateManager.is_fp8_enabled()):
-                fp8_output = True
-        if self.ub_overlap_rs_dgrad:
-            if get_ub_is_fp8(self.ub_name + "_dgrad", FP8GlobalStateManager.is_fp8_enabled()):
-                fp8_grad = True
 
         if torch.compiler.is_compiling() and _linear_op is not None:
             reason = self._compile_eager_fallback_reason(

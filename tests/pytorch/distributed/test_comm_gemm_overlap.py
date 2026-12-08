@@ -98,9 +98,7 @@ os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"
 torch._dynamo.reset()
 
 
-def _run_gemm_with_overlap(
-    comm_type, bulk, p2p, atomic, aggregate, quantization, use_cublasmp=False
-):
+def _run_gemm_with_overlap(comm_type, bulk, p2p, aggregate, quantization, use_cublasmp=False):
     test_path = TEST_ROOT / "run_gemm_with_overlap.py"
     test_cmd = LAUNCH_CMD + [
         str(test_path),
@@ -125,10 +123,6 @@ def _run_gemm_with_overlap(
         test_cmd.append(f"--quantization={quantization}")
         if p2p:
             test_cmd.append("--p2p")
-        if atomic:
-            if torch.cuda.get_device_properties(0).major != 9:
-                pytest.skip("Atomic GEMM is requires device compute capability 9.x (Hopper).")
-            test_cmd.append("--atomic")
         if aggregate:
             test_cmd.append("--aggregate")
         if use_cublasmp:
@@ -224,7 +218,7 @@ def test_split_all_gather_overlaps(quantization, aggregate, use_cublasmp):
     Test (split GEMM -> all-gather) overlaps with direct calls to te.cpp_extensions.gemm or
     te.cpp_extensions.fp8_gemm.
     """
-    _run_gemm_with_overlap("AG", False, True, False, aggregate, quantization, use_cublasmp)
+    _run_gemm_with_overlap("AG", False, True, aggregate, quantization, use_cublasmp)
 
 
 @pytest.mark.parametrize("use_cublasmp,quantization", COMM_GEMM_QUANTIZATION_PARAMS)
@@ -234,7 +228,7 @@ def test_split_reduce_scatter_overlaps(quantization, p2p, use_cublasmp):
     Test (reduce-scatter -> split GEMM) overlaps with direct calls to te.cpp_extensions.gemm or
     te.cpp_extensions.fp8_gemm.
     """
-    _run_gemm_with_overlap("RS", False, p2p, False, False, quantization, use_cublasmp)
+    _run_gemm_with_overlap("RS", False, p2p, False, quantization, use_cublasmp)
 
 
 @pytest.mark.parametrize(
@@ -267,10 +261,10 @@ def test_bulk_overlaps(comm_type, quantization, connections):
                 " 9.0 (HOPPER ARCH)."
             )
         os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
-        _run_gemm_with_overlap(comm_type, True, False, False, False, quantization)
+        _run_gemm_with_overlap(comm_type, True, False, False, quantization)
         os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"
     else:
-        _run_gemm_with_overlap(comm_type, True, False, False, False, quantization)
+        _run_gemm_with_overlap(comm_type, True, False, False, quantization)
 
 
 @pytest.mark.parametrize("use_cublasmp", (False, True))
@@ -347,10 +341,6 @@ def test_linear_with_overlap_compile(
 ):
     """te.Linear comm+GEMM overlap (Userbuffers) under torch.compile,
     checked numerically against the eager, non-overlap reference."""
-    if quantization is not None and linear_parallel_mode == "row":
-        pytest.skip(
-            "FP8 row-parallel UB forces differentiable fp8_output, unsupported under compile."
-        )
     _run_layer_with_overlap(
         te.Linear.__name__,
         linear_parallel_mode,
