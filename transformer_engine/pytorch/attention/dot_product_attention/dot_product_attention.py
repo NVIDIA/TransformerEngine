@@ -2002,12 +2002,12 @@ class DotProductAttention(TransformerEngineBaseModule):
             and :attr:`NVTE_UNFUSED_ATTN` to control which DotProductAttention backend to use.
             Transformer Engine first filters backends by support for the runtime environment
             and input configuration, then applies a performance-based preference order.
-            On supported pre-Hopper GPUs, Transformer Engine generally prefers FlashAttention
-            over FusedAttention. On Hopper and newer GPUs, it generally prefers FusedAttention
-            over FlashAttention. On SM100 and SM103, it prefers FlashAttention 2 when both it and
-            FusedAttention are eligible for training with the ``thd`` layout and nonzero dropout.
-            If neither optimized backend is eligible, Transformer Engine uses
-            UnfusedDotProductAttention when enabled and supported by the configuration.
+            On supported pre-Hopper GPUs, FlashAttention is preferred over FusedAttention and
+            UnfusedDotProductAttention when both optimized backends are eligible. On Hopper and
+            newer GPUs, including Blackwell, FusedAttention is generally preferred over
+            FlashAttention and UnfusedDotProductAttention when both optimized backends are eligible.
+            On SM100 and SM103, FlashAttention 2 is preferred over FusedAttention when both are
+            eligible for ``thd`` training with nonzero dropout.
             If FusedAttention is being used, users can also choose to switch to flash-attn's
             implementation for backward by setting :attr:`NVTE_FUSED_ATTN_USE_FAv2_BWD=1`
             (default: 0), because of the performance differences between various versions of
