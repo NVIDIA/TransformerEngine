@@ -3,6 +3,7 @@
 # See LICENSE for license information.
 
 import os
+import subprocess
 import sys
 import pathlib
 from collections import Counter
@@ -667,6 +668,65 @@ def _pytorch_softcap_attention(q, k, v, qkv_format, softmax_scale, softcap):
     probs = torch.softmax(scores, dim=-1)
     out = _from_bhsd(torch.matmul(probs, v_bhsd), qkv_format).to(v.dtype)
     return out.reshape(*out.shape[:-2], out.shape[-2] * out.shape[-1])
+
+
+def _run_uncached_score_mod():
+    """Run uncached cuDNN score_mod forward and backward in a fresh process."""
+    config = ModelConfig(2, 64, 4, 64)
+    available_backends, _, fused_attn_backends = get_available_attention_backends(
+        config,
+        qkv_dtype=torch.float16,
+        qkv_layout="bshd_bshd_bshd",
+        score_mod=True,
+        score_mod_bprop=True,
+    )
+    if not available_backends[1] or not fused_attn_backends:
+        return "score_mod unsupported"
+
+    os.environ["NVTE_FLASH_ATTN"] = "0"
+    os.environ["NVTE_FUSED_ATTN"] = "1"
+    os.environ["NVTE_UNFUSED_ATTN"] = "0"
+    _attention_backends["backend_selection_requires_update"] = True
+
+    # A local callback bypasses graph caching, exercising the cuDNN callback lifetime.
+    def score_mod(graph, scores, tensors):
+        return _score_mod_post_scale_bias(graph, scores, tensors)
+
+    shape = (config.batch_size, config.max_seqlen_q, config.num_heads, config.head_dim_qk)
+    q, k, v = [
+        torch.randn(shape, device="cuda", dtype=torch.float16, requires_grad=True) for _ in range(3)
+    ]
+    attention = DotProductAttention(
+        config.num_heads, config.head_dim_qk, qkv_format="bshd", attn_mask_type="no_mask"
+    ).cuda()
+    out = attention(q, k, v, score_mod=score_mod, score_mod_bprop=_score_mod_identity_bprop)
+    out.sum().backward()
+    torch.cuda.synchronize()
+    assert not any(key[0] == "score_mod" for key in cudnn_graph._graph_cache.entries)
+    return "score_mod executed"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required.")
+def test_uncached_score_mod_does_not_leak_at_exit():
+    """Check for nanobind leak reports after the worker interpreter shuts down."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import runpy, sys; print(runpy.run_path(sys.argv[1])['_run_uncached_score_mod']())",
+            str(_current_file),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    context = f"\n--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}"
+    assert result.returncode == 0, context
+    if "score_mod unsupported" in result.stdout.splitlines():
+        pytest.skip("FusedAttention is not available for this score_mod configuration.")
+    assert "score_mod executed" in result.stdout.splitlines(), context
+    assert "nanobind: leaked" not in result.stderr, context
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required.")
