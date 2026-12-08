@@ -127,6 +127,7 @@ if mxfp8_available:
     _quantization_list.append("mxfp8")
 if nvfp4_available:
     _quantization_list.append("nvfp4")
+    _quantization_list.append("nvfp4_row_scaled")
     _quantization_list.append("nvfp4_4over6")
 
 # Quantization recipes supported by grouped MLP fused op
@@ -871,6 +872,72 @@ class TestGroupedLinearOp:
                         torch.testing.assert_close(db_test, bs_ref[group_idx].grad, **tols)
                     else:
                         assert b_test.grad is None
+
+    @pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
+    @pytest.mark.parametrize("bias", (False, True))
+    @pytest.mark.parametrize("input_requires_grad", (False, True))
+    def test_grouped_linear_row_scaled_nvfp4_split_quantize_path(
+        self,
+        monkeypatch,
+        *,
+        bias: bool,
+        input_requires_grad: bool,
+        group_size: int = 4,
+        in_features: int = 128,
+        out_features: int = 256,
+        dtype: torch.dtype = torch.bfloat16,
+        device: torch.device = "cuda",
+    ) -> None:
+        """Row-scaled NVFP4 split-quantize fallback matches the grouped-tensor path"""
+        recipe = make_recipe("nvfp4_row_scaled")
+        if not is_op_fuser_grouped_tensor_path_supported(recipe, dtype):
+            pytest.skip("Row-scaled NVFP4 requires the native grouped-tensor path as reference")
+
+        split_quantize_calls = []
+        split_quantize_forward = te.ops.GroupedLinear._fuser_forward_split_quantize
+
+        def track_split_quantize(op, *args, **kwargs):
+            split_quantize_calls.append(op)
+            return split_quantize_forward(op, *args, **kwargs)
+
+        monkeypatch.setattr(
+            te.ops.GroupedLinear, "_fuser_forward_split_quantize", track_split_quantize
+        )
+
+        split_sizes = torch.tensor([256, 0, 128, 384], dtype=torch.int64, device=device)
+        num_tokens = int(split_sizes.sum().item())
+        x = torch.randn((num_tokens, in_features), dtype=dtype, device=device)
+        dy = torch.randn((num_tokens, out_features), dtype=dtype, device=device)
+
+        ops, results = [], []
+        for split_alignment in (128, 64):
+            op = te.ops.GroupedLinear(
+                group_size,
+                in_features,
+                out_features,
+                bias=bias,
+                device=device,
+                dtype=dtype,
+                split_alignment=split_alignment,
+            )
+            if ops:
+                with torch.no_grad():
+                    for param, ref_param in zip(op.parameters(), ops[0].parameters()):
+                        param.copy_(ref_param)
+            x_test = x.clone().requires_grad_(input_requires_grad)
+            with te.autocast(enabled=True, recipe=recipe):
+                y = op(x_test, split_sizes)
+            y.backward(dy)
+            ops.append(op)
+            results.append([y, x_test.grad, *(param.grad for param in op.parameters())])
+
+        assert split_quantize_calls == [ops[1]]
+        tols = dict(rtol=0.05, atol=0.05)
+        for grouped_tensor_result, split_quantize_result in zip(*results):
+            if grouped_tensor_result is None:
+                assert split_quantize_result is None
+                continue
+            torch.testing.assert_close(split_quantize_result, grouped_tensor_result, **tols)
 
     @staticmethod
     def _make_rowwise_mxfp8_wire_input(
@@ -2127,6 +2194,25 @@ class TestGroupedMLPFusedOp:
                         fc.bias.grad[idx] if single_grouped_bias else getattr(fc, f"bias{idx}").grad
                     )
                     assert_close_rms(grad.cpu(), biases_ref[idx].grad.cpu(), rtol=tolerance)
+
+    @pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
+    @pytest.mark.parametrize("bias", (False, True))
+    @pytest.mark.parametrize("activation", ("scaled_swiglu", "scaled_srelu"))
+    def test_grouped_mlp_row_scaled_nvfp4(
+        self,
+        *,
+        bias: bool,
+        activation: str,
+    ) -> None:
+        """GroupedLinear + scaled activation + GroupedLinear with row-scaled NVFP4"""
+        self.test_grouped_mlp(
+            enable_fusion=True,
+            bias=bias,
+            hidden_size=256,
+            quantization="nvfp4_row_scaled",
+            single_grouped_weight=False,
+            activation=activation,
+        )
 
     @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
     @pytest.mark.parametrize("situ_betas", ((4.0, 25.0), (2.0, 8.0)))
