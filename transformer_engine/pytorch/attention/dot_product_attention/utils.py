@@ -187,6 +187,7 @@ class FlashAttentionUtils:
     v4_version_required = PkgVersion("4.0.0b26")
     v4_0_0_beta31 = PkgVersion("4.0.0b31")
     v4_0_0_beta33 = PkgVersion("4.0.0b33")
+    v4_0_0_beta35 = PkgVersion("4.0.0b35")
     quack_version: Optional[PkgVersion] = None
     cutlass_dsl_version: Optional[PkgVersion] = None
     use_v4 = False
@@ -842,10 +843,21 @@ def get_attention_backend(
         if use_flash_attention_2 and FlashAttentionUtils.is_installed:
             logger.debug("Disabling FlashAttention 2 for num_splits")
             use_flash_attention_2 = False
-        # FA4 SplitKV is only supported on SM100+
-        if use_flash_attention_4 and device_compute_capability < (10, 0):
+        # SM12x FA4 uses one split. Beta 35+ also resolves auto requests to one split.
+        fa4_sm12x_unsupported_splits = is_sm12x and (
+            num_splits is None
+            or num_splits > 1
+            or FlashAttentionUtils.fa4_version < FlashAttentionUtils.v4_0_0_beta35
+        )
+        if use_flash_attention_4 and (
+            device_compute_capability < (10, 0) or fa4_sm12x_unsupported_splits
+        ):
             if FlashAttentionUtils.v4_is_installed:
-                logger.debug("Disabling FlashAttention 4 for num_splits on SM < 100")
+                logger.debug(
+                    "Disabling FlashAttention 4 for num_splits=%s on SM%d%d",
+                    num_splits,
+                    *device_compute_capability,
+                )
             use_flash_attention_4 = False
         if use_fused_attention:
             logger.debug("Disabling FusedAttention for num_splits")

@@ -609,3 +609,46 @@ def _fa4_normalized_kwargs(kwargs):
 def test_fa4_window_sentinel_normalization(sent, expected):
     """Convert only TE's -1 sentinel for both FA4 window argument forms."""
     assert _fa4_normalized_kwargs(sent) == expected
+
+
+@pytest.mark.parametrize(
+    "capability, num_splits, version, expected",
+    [
+        ((9, 0), 2, "4.0.0b33", False),
+        ((10, 0), 2, "4.0.0b33", True),
+        ((10, 3), 2, "4.0.0b33", True),
+        ((11, 0), 2, "4.0.0b33", True),
+        ((12, 0), 1, "4.0.0b33", True),
+        ((12, 0), 2, "4.0.0b33", False),
+        ((12, 1), 2, "4.0.0b35", False),
+        ((12, 0), 0, "4.0.0b33", False),
+        ((12, 0), 0, "4.0.0b35", True),
+        ((12, 0), 2, "4.0.0b35", False),
+    ],
+)
+def test_fa4_split_kv_backend_selection(monkeypatch, capability, num_splits, version, expected):
+    """Check explicit and automatic splits across FA4 capabilities."""
+    monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
+    monkeypatch.setattr(dpa_utils, "get_device_compute_capability", lambda device: capability)
+    monkeypatch.setattr(dpa_utils, "get_cudnn_version", lambda: (9, 28, 0))
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "v4_is_installed", True)
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "fa4_version", PkgVersion(version))
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "v4_validate_head_dims", None)
+    params = dpa_utils.AttentionParams(
+        device=torch.device("cuda:0"),
+        qkv_dtype=torch.bfloat16,
+        qkv_layout="bshd_bshd_bshd",
+        head_dim_qk=128,
+        head_dim_v=128,
+        attn_mask_type="causal",
+        window_size=(-1, 0),
+        num_splits=num_splits,
+        deterministic=False,
+        is_training=False,
+        requires_backward=False,
+    )
+    flash, _, fused, _, unfused, available = dpa_utils.get_attention_backend(params)
+    assert bool(flash) is expected
+    assert not fused
+    assert not unfused
+    assert available == [expected, False, num_splits == 1]
