@@ -1174,7 +1174,6 @@ void group_quantize(const GroupedTensor *input, const Tensor *noop, GroupedTenso
                   if constexpr (SHAPE_REP == ShapeRepresentation::VARYING_FIRST_DIM) {
                     if constexpr (SCALING_TYPE == ScalingType::ROWWISE) {
                       const size_t total_elements = first_logical_dim * last_logical_dim;
-                      constexpr size_t flat_nvec = ROWWISE_FLAT_LOAD_SIZE_BYTES / sizeof(IType);
                       const dim3 flat_block(ROWWISE_FLAT_THREADS);
                       const int num_sms = ::transformer_engine::cuda::sm_count();
                       // Target ~8 blocks per SM of *active* work. The actual
