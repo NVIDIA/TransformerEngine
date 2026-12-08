@@ -1095,7 +1095,9 @@ class GroupedQuantizePrimitive(BasePrimitive):
         """
         if ScalingMode(scaling_mode) != ScalingMode.MXFP8_1D_SCALING:
             return False
-        # V1 also uses Blackwell-only MXFP8 kernels; it is not a Hopper fallback.
+        # If MXFP8 is requested and not supported by the compute arch, raise an error.
+        # In this case where the hardware does not support the MXFP8 recipe, neither V1 or V2
+        # FFIs are applicable.
         if get_min_device_compute_capability() < 100:
             raise ValueError("MXFP8 grouped quantization requires SM100+ (Blackwell or newer).")
         ndim = len(x_shape)
