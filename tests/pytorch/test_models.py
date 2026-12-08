@@ -14,7 +14,7 @@ from transformer_engine.pytorch.ops.fused.grouped_mlp import (
 )
 from transformer_engine.pytorch.ops.fuser import OperationFuser
 from transformer_engine.pytorch.utils import deinterleave_glu_tensor
-from transformer_engine.pytorch.models import DeepSeekV3MoE, MultiLatentAttention
+from transformer_engine.pytorch.models import DeepSeekV3Layer, DeepSeekV3MoE, MultiLatentAttention
 from utils import make_recipe, quantization_tols
 
 SEQ_LEN = 128
@@ -53,6 +53,20 @@ def test_mla_yarn_softmax_scale(mscale_all_dim):
     m = 0.1 * mscale_all_dim * math.log(40.0) + 1.0
     qk_head_dim = MLA_KWARGS["qk_nope_head_dim"] + MLA_KWARGS["qk_rope_head_dim"]
     assert mla.softmax_scale == pytest.approx(m * m / math.sqrt(qk_head_dim))
+
+
+def test_mla_inference_mode_then_training():
+    mla = MultiLatentAttention(HIDDEN, HEADS, params_dtype=DTYPE, **MLA_KWARGS)
+    with torch.inference_mode():
+        mla(_input(requires_grad=False))
+    x = _input(requires_grad=True)
+    mla(x).sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+
+
+def test_dense_layer_rejects_moe_kwargs():
+    with pytest.raises(TypeError, match="topk"):
+        DeepSeekV3Layer(HIDDEN, HEADS, ffn_hidden_size=128, topk=2, **MLA_KWARGS)
 
 
 @pytest.mark.parametrize("shared", [False, True], ids=["no_shared", "shared"])

@@ -40,6 +40,12 @@ class DeepSeekV3Layer(torch.nn.Module):
                          ffn size of each routed expert (required with MoE).
     hidden_dropout : float, default = 0.0
                     dropout probability on the residual branches.
+    layernorm_epsilon : float, default = 1e-5
+                       epsilon of the layer's RMSNorms.
+    params_dtype : torch.dtype, optional
+                  dtype of module parameters.
+    device : Union[torch.device, str], default = "cuda"
+            device on which module parameters are allocated.
     **kwargs
              kwargs common to the submodules (``q_lora_rank``, ``kv_lora_rank``,
              ``qk_nope_head_dim``, ``qk_rope_head_dim``, ``v_head_dim``,
@@ -120,7 +126,12 @@ class DeepSeekV3Layer(torch.nn.Module):
         )
 
         if num_experts is None:
-            assert ffn_hidden_size is not None, "Dense layers require ffn_hidden_size."
+            if moe_kwargs:
+                raise TypeError(
+                    f"MoE arguments {sorted(moe_kwargs)} are only valid when num_experts is set."
+                )
+            if ffn_hidden_size is None:
+                raise ValueError("Dense layers require ffn_hidden_size.")
             self.pre_mlp_layernorm = None
             self.mlp = LayerNormMLP(
                 hidden_size,
@@ -133,7 +144,8 @@ class DeepSeekV3Layer(torch.nn.Module):
                 device=device,
             )
         else:
-            assert moe_ffn_hidden_size is not None, "MoE layers require moe_ffn_hidden_size."
+            if moe_ffn_hidden_size is None:
+                raise ValueError("MoE layers require moe_ffn_hidden_size.")
             self.pre_mlp_layernorm = RMSNorm(
                 hidden_size, eps=layernorm_epsilon, device=device, dtype=params_dtype
             )
@@ -147,7 +159,8 @@ class DeepSeekV3Layer(torch.nn.Module):
             )
 
     def _residual_add(self, out: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
-        out = torch.nn.functional.dropout(out, p=self.hidden_dropout, training=self.training)
+        if self.hidden_dropout > 0.0:
+            out = torch.nn.functional.dropout(out, p=self.hidden_dropout, training=self.training)
         return residual + out
 
     def forward(

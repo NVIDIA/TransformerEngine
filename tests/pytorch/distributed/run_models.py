@@ -138,8 +138,7 @@ def test_layer_ep_matches_local(
     expected_bias += ep_layer.mlp.expert_bias_update_rate * torch.sign(
         counts.float().mean() - counts.float()
     )
-    ep_layer.mlp._last_tokens_per_expert = counts
-    ep_layer.mlp.update_expert_bias()
+    ep_layer.mlp.update_expert_bias(process_group=ep_group)
     torch.testing.assert_close(ep_layer.mlp.expert_bias, expected_bias, rtol=0, atol=0)
     biases = [torch.empty_like(expected_bias) for _ in range(ep_size)]
     dist.all_gather(biases, ep_layer.mlp.expert_bias, group=ep_group)

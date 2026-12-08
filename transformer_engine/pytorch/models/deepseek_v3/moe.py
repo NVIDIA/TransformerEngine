@@ -13,7 +13,6 @@ import transformer_engine.pytorch.ops as te_ops
 from transformer_engine.pytorch.router import fused_topk_with_score_function
 from transformer_engine.pytorch.permutation import (
     moe_permute_and_pad_with_probs,
-    moe_permute_with_probs,
     moe_unpermute,
 )
 from transformer_engine.pytorch.quantization import (
@@ -41,9 +40,21 @@ def _make_swiglu_mlp(hidden_size, ffn_hidden_size, dtype, device, num_experts=No
             te_ops.Linear(ffn_hidden_size, hidden_size, **common),
         )
     return te_ops.Sequential(
-        te_ops.GroupedLinear(num_experts, hidden_size, 2 * ffn_hidden_size, **common),
+        te_ops.GroupedLinear(
+            num_experts,
+            hidden_size,
+            2 * ffn_hidden_size,
+            split_alignment=_FUSED_MLP_ROWS,
+            **common,
+        ),
         te_ops.ScaledSwiGLU(glu_interleave_size=32),
-        te_ops.GroupedLinear(num_experts, ffn_hidden_size, hidden_size, **common),
+        te_ops.GroupedLinear(
+            num_experts,
+            ffn_hidden_size,
+            hidden_size,
+            split_alignment=_FUSED_MLP_ROWS,
+            **common,
+        ),
     )
 
 
@@ -58,10 +69,9 @@ class DeepSeekV3MoE(torch.nn.Module):
     and the final ``topk`` experts are chosen only from those groups. Selected
     tokens run through the routed experts, a SwiGLU MLP shared across experts
     as a grouped GEMM, with the routing probability applied inside the MLP. An
-    optional shared expert (dense SwiGLU MLP) is added to every token. On
-    hardware that supports it the expert MLP runs as a single fused
-    grouped-GEMM kernel. MXFP8 and NVFP4 pad each expert's token count to a
-    multiple of 256, including unfused execution; FP8 block scaling uses 128.
+    optional shared expert (dense SwiGLU MLP) is added to every token. Each
+    expert's token count is padded to a multiple of 256 so the expert MLP can
+    fuse into a single grouped-GEMM kernel on supported hardware.
 
     Without ``ep_group`` all experts live on the local device. With
     ``ep_group`` the experts are split across the group and tokens are
@@ -92,6 +102,8 @@ class DeepSeekV3MoE(torch.nn.Module):
                              (see :meth:`update_expert_bias`).
     params_dtype : torch.dtype, optional
                   dtype of module parameters.
+    device : Union[torch.device, str], default = "cuda"
+            device on which module parameters are allocated.
     ep_group : ProcessGroup, optional
               expert-parallel process group; enables the NCCL EP path.
     ep_max_tokens_per_rank : int, optional
@@ -151,7 +163,8 @@ class DeepSeekV3MoE(torch.nn.Module):
 
         self.ep_group = ep_group
         self.ep_size = 1 if ep_group is None else torch.distributed.get_world_size(ep_group)
-        assert num_experts % self.ep_size == 0
+        if num_experts % self.ep_size != 0:
+            raise ValueError("num_experts must be divisible by ep_size.")
         num_local_experts = num_experts // self.ep_size
 
         expert_mlp = _make_swiglu_mlp(
@@ -162,7 +175,8 @@ class DeepSeekV3MoE(torch.nn.Module):
         if ep_group is not None:
             from transformer_engine.pytorch.ep import EpConfig, get_ep_drop_on_overflow
 
-            assert ep_max_tokens_per_rank is not None, "EP requires ep_max_tokens_per_rank."
+            if ep_max_tokens_per_rank is None:
+                raise ValueError("EP requires ep_max_tokens_per_rank.")
             drop_on_overflow = get_ep_drop_on_overflow()
             if drop_on_overflow is None:
                 raise RuntimeError("EP requires ep_bootstrap before constructing DeepSeekV3MoE.")
@@ -229,39 +243,18 @@ class DeepSeekV3MoE(torch.nn.Module):
         tokens_per_expert = routing_map.sum(dim=0)
         self._last_tokens_per_expert = tokens_per_expert.detach()
 
-        # Quantized grouped GEMMs need every expert's row count aligned.
-        align = 1
+        align = _FUSED_MLP_ROWS
         if FP8GlobalStateManager.is_fp8_enabled():
             recipe = FP8GlobalStateManager.get_fp8_recipe()
-            align = get_align_size_for_quantization(recipe)
-            if recipe.mxfp8() or recipe.nvfp4():
-                align = max(align, _FUSED_MLP_ROWS)
-            elif recipe.float8_block_scaling():
-                align = max(align, 128)
-        if align > 1:
-            permuted, permuted_probs, row_id_map, pad_offsets, tokens_per_expert = (
-                moe_permute_and_pad_with_probs(tokens, probs, routing_map, tokens_per_expert, align)
-            )
-        else:
-            permuted, permuted_probs, row_id_map = moe_permute_with_probs(
-                tokens, probs, routing_map, num_out_tokens=tokens.shape[0] * self.topk
-            )
-            pad_offsets = None
-
-        # The fused grouped MLP requires the total row count to be a multiple
-        # of 128; rows beyond sum(tokens_per_expert) fall outside every group.
-        num_rows = permuted.shape[0]
-        pad = (-num_rows) % 128
-        if pad:
-            permuted = torch.nn.functional.pad(permuted, (0, 0, 0, pad))
-            permuted_probs = torch.nn.functional.pad(permuted_probs, (0, pad))
+            align = max(align, get_align_size_for_quantization(recipe))
+        permuted, permuted_probs, row_id_map, pad_offsets, tokens_per_expert = (
+            moe_permute_and_pad_with_probs(tokens, probs, routing_map, tokens_per_expert, align)
+        )
 
         out = self.experts(
             permuted, tokens_per_expert, permuted_probs.to(tokens.dtype), tokens_per_expert
         )
-        return moe_unpermute(
-            out[:num_rows], row_id_map, restore_shape=tokens.shape, pad_offsets=pad_offsets
-        )
+        return moe_unpermute(out, row_id_map, restore_shape=tokens.shape, pad_offsets=pad_offsets)
 
     def make_ep_buffer(self, device: Optional[torch.device] = None):
         """EP buffer for this module's routing config. ``forward`` creates one per call unless
@@ -269,13 +262,15 @@ class DeepSeekV3MoE(torch.nn.Module):
         it only across calls whose backward has completed."""
         from transformer_engine.pytorch.ep import EpBuffer
 
-        assert self._ep_buffer_kwargs is not None, "make_ep_buffer requires ep_group."
+        if self._ep_buffer_kwargs is None:
+            raise ValueError("make_ep_buffer requires ep_group.")
         if device is None:
             device = torch.device("cuda", torch.cuda.current_device())
         return EpBuffer(**self._ep_buffer_kwargs, device=device)
 
     def _forward_ep(self, tokens: torch.Tensor, ep_buffer=None) -> torch.Tensor:
-        assert tokens.dtype == torch.bfloat16, "The EP path requires bfloat16 inputs."
+        if tokens.dtype != torch.bfloat16:
+            raise ValueError("The EP path requires bfloat16 inputs.")
         buffer = ep_buffer if ep_buffer is not None else self.make_ep_buffer(tokens.device)
         topk_idx = torch.empty(
             (tokens.shape[0], self.topk), dtype=torch.int64, device=tokens.device
@@ -315,14 +310,19 @@ class DeepSeekV3MoE(torch.nn.Module):
         return out.view_as(hidden_states)
 
     @torch.no_grad()
-    def update_expert_bias(self) -> None:
+    def update_expert_bias(
+        self, process_group: Optional[torch.distributed.ProcessGroup] = None
+    ) -> None:
         """Aux-loss-free bias update from the last forward's routing counts.
 
-        With data/expert parallelism, all-reduce ``_last_tokens_per_expert``
-        across ranks before calling (or call on identically-routed ranks).
+        Pass ``process_group`` (for example, the data- or expert-parallel group)
+        to all-reduce counts across ranks before updating ``expert_bias``.
         """
         counts = self._last_tokens_per_expert
         if counts is None:
             return
+        if process_group is not None:
+            counts = counts.clone()
+            torch.distributed.all_reduce(counts, group=process_group)
         err = counts.float().mean() - counts.float()
         self.expert_bias += self.expert_bias_update_rate * torch.sign(err)
