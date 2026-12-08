@@ -159,8 +159,8 @@ class _AttentionGraph:
             and _import_cudnn_frontend().backend_version() >= (92500 if self.fp8 else 92400)
         )
         ragged = self.q_format == "thd" or self.kv_format == "thd"
-        # Only packed data and batch-independent auxiliaries can keep their storage
-        # when the graph sees additional empty sequences.
+        # Empty sequences need no extra space in the packed Q, K, V, or output tensors.
+        # Any tensor bias must be shared across sequences.
         packed_direct = (
             self.use_cu_seqlens
             and self.q_format == self.kv_format == params["o_format"] == "thd"
@@ -348,8 +348,8 @@ def _prepare_inputs(attn):
             prefix = p[name][: attn.b + 1]
             pieces.extend((prefix, prefix[-1:].expand(pitch - prefix.numel())))
         rows = torch.cat(pieces).view(len(names), pitch)
-        for name, row in zip(names, rows.unbind()):
-            p[name] = row[: attn.graph_b + 1]
+        for name, row in zip(names, rows.narrow(1, 0, attn.graph_b + 1).unbind(0)):
+            p[name] = row
     for name, fmt, h, s in (
         ("q", attn.q_format, attn.h, attn.sq),
         ("k", attn.kv_format, attn.hg, attn.skv),
@@ -846,6 +846,7 @@ def fused_attn_fwd(
         d = q.size(-1)
         attn_scale = 1.0 / math.sqrt(d)
 
+    bias_batch_size = 0
     if attn_bias_type not in ["no_bias", "alibi"]:
         if attn_bias is None:
             raise ValueError(
@@ -856,6 +857,7 @@ def fused_attn_fwd(
                 "attn_bias tensor must have the same dtype as q and kv: "
                 f"attn_bias.dtype={attn_bias.dtype} but q.dtype={q.dtype}."
             )
+        bias_batch_size = attn_bias.shape[0]
 
     # Accept the pybind enum for backward compatibility.
     fused_attention_backend = FusedAttnBackend.cast(fused_attention_backend)
@@ -889,9 +891,7 @@ def fused_attn_fwd(
             "fake_dtype": fake_dtype,
             "fused_attention_backend": fused_attention_backend,
             "attn_bias": attn_bias,
-            "bias_batch_size": (
-                attn_bias.shape[0] if attn_bias_type not in ("no_bias", "alibi") else 0
-            ),
+            "bias_batch_size": bias_batch_size,
             "cu_seqlens_q_padded": cu_seqlens_q_padded,
             "cu_seqlens_kv_padded": cu_seqlens_kv_padded,
             "page_table_k": page_table_k,
