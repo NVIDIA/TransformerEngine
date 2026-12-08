@@ -639,6 +639,7 @@ def test_fused_attn_rebuilds_and_caches_missing_plans(tmp_path):
         "Expected cache cleanup to run before the exit observer, which registered first. "
         f"The observer found {remaining_graphs} cached cuDNN graphs.{context}"
     )
+    assert "nanobind: leaked" not in result["stderr"], context
 
 
 @pytest.mark.parametrize("setup_error", (None, RuntimeError("frontend version mismatch")))
