@@ -14,14 +14,12 @@ jax = pytest.importorskip("jax")
 import jax.numpy as jnp
 from jax.sharding import Mesh
 
-from transformer_engine.jax.deepseek_v4 import (
+from transformer_engine.jax.deepseek import (
     csa_compressor,
-    csa_compressor_batched,
     dsa_indexer,
-    dsa_indexer_batched,
     dsa_sparse_attention,
-    dsa_sparse_attention_batched,
 )
+from transformer_engine.jax.sharding import MeshResource, global_shard_guard
 
 
 def _require_sm100(*required_ops):
@@ -253,9 +251,7 @@ def test_dsa_sparse_attention_batched_matches_separate():
     cotangent = jax.random.normal(jax.random.fold_in(key, 2), q.shape, jnp.float32)
 
     def batched(x, y, sink):
-        return dsa_sparse_attention_batched(
-            x, y, indices, lengths, sink, indexer_topk=0, softmax_scale=1.0
-        )
+        return dsa_sparse_attention(x, y, indices, lengths, sink, indexer_topk=0, softmax_scale=1.0)
 
     def separate(x, y, sink):
         return jnp.stack(
@@ -295,7 +291,7 @@ def test_batched_csa_kernels_compound_fsdp_ep_batch_sharding():
     if len(jax.devices()) < 4:
         pytest.skip("requires four local CUDA devices")
     mesh = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("fsdp", "expert"))
-    batch_axes = ("fsdp", "expert")
+    mesh_resource = MeshResource(fsdp_resource="fsdp", ep_resource="expert")
     key = jax.random.key(7)
     kv = jax.random.normal(key, (4, 16, 256), jnp.bfloat16)
     score = jax.random.normal(jax.random.fold_in(key, 1), kv.shape, jnp.bfloat16)
@@ -303,13 +299,11 @@ def test_batched_csa_kernels_compound_fsdp_ep_batch_sharding():
     cu = jnp.arange(5, dtype=jnp.int32) * 16
     cu_comp = jnp.arange(5, dtype=jnp.int32) * 4
 
-    with jax.set_mesh(mesh):
+    with jax.set_mesh(mesh), global_shard_guard(mesh_resource):
         got_compressor = jax.jit(
-            lambda x, s, a: csa_compressor_batched(x, s, a, batch_axes=batch_axes)
+            lambda x, s, a: csa_compressor(x, s, a, mesh_resource=mesh_resource)
         )(kv, score, ape)
-        got_indexer = jax.jit(
-            lambda q, k, w: dsa_indexer_batched(q, k, w, batch_axes=batch_axes, ratio=4)
-        )(
+        got_indexer = jax.jit(lambda q, k, w: dsa_indexer(q, k, w, ratio=4))(
             jax.random.normal(jax.random.fold_in(key, 3), (4, 16, 64, 128), jnp.bfloat16),
             jax.random.normal(jax.random.fold_in(key, 4), (4, 4, 1, 128), jnp.bfloat16),
             jax.random.normal(jax.random.fold_in(key, 5), (4, 16, 64), jnp.bfloat16),
@@ -339,7 +333,7 @@ def test_batched_csa_kernels_compound_fsdp_ep_batch_sharding():
     ],
 )
 def test_dsa_indexer_sparse_kl_loss_native_gradients(qkv_format, case):
-    from transformer_engine.jax.deepseek_v4 import dsa_indexer_sparse_kl_loss
+    from transformer_engine.jax.deepseek import dsa_indexer_sparse_kl_loss
 
     dsa = _require_sm100("indexer_backward_jax")
     if "clip_log" not in signature(dsa.indexer_backward_jax).parameters:

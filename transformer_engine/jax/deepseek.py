@@ -24,7 +24,36 @@ from jax.sharding import PartitionSpec as P
 
 from .attention import AttnMaskType, QKVLayout, SequenceDescriptor
 from .cpp_extensions.attention import generate_cu_seqlen
-from .sharding import _get_mesh
+from .sharding import MeshResource, _get_mesh, _mesh_resource_snapshot, global_mesh_resource
+
+
+def _batch_axes_from_resource(mesh_resource, *, use_global=True):
+    """Resolve supported batch roles from an explicit or global mesh resource."""
+    resource = _mesh_resource_snapshot(mesh_resource)
+    if resource is None and not use_global:
+        return ()
+    mesh = _get_mesh()
+    if mesh is None or mesh.empty or not any(size > 1 for size in mesh.shape.values()):
+        return ()
+    if resource is None:
+        resource = _mesh_resource_snapshot(global_mesh_resource())
+
+    def active_axes(axes):
+        if axes is None:
+            return ()
+        axes = (axes,) if isinstance(axes, str) else axes
+        return tuple(axis for axis in axes if axis in mesh.axis_names and mesh.shape[axis] > 1)
+
+    for role in ("tp_resource", "tpsp_resource", "cp_resource"):
+        if active_axes(getattr(resource, role)):
+            raise ValueError(f"DeepSeek operations do not support active {role}")
+    return tuple(
+        dict.fromkeys(
+            axis
+            for role in ("dp_resource", "fsdp_resource", "ep_resource")
+            for axis in active_axes(getattr(resource, role))
+        )
+    )
 
 
 def _batch_axes_spec(batch_axes: tuple[str, ...], rank: int) -> P:
@@ -134,10 +163,11 @@ def csa_compressor(
     kv: jnp.ndarray,
     score: jnp.ndarray,
     ape: jnp.ndarray,
-    cu_seqlens: jnp.ndarray,
-    cu_seqlens_comp: jnp.ndarray,
+    cu_seqlens: jnp.ndarray | None = None,
+    cu_seqlens_comp: jnp.ndarray | None = None,
     *,
-    total_comp: int,
+    total_comp: int | None = None,
+    mesh_resource: MeshResource | None = None,
     ratio: int = 4,
     coff: int = 2,
 ) -> jnp.ndarray:
@@ -158,11 +188,32 @@ def csa_compressor(
 
     Gradients are returned for ``kv``, ``score``, and ``ape``; metadata and
     configuration are not differentiated.
+
+    Dense inputs instead have shape ``[B,S,coff*D]`` and return ``[B,S//ratio,D]``.
+    Each batch row is one sequence; omit prefixes and ``total_comp``, which are
+    inferred from the row dimensions. ``mesh_resource`` overrides the global
+    mesh resource context. Its active DP, FSDP and EP axes shard the leading
+    batch dimension in that order; other dimensions and position bias are
+    replicated. With no active mesh the call is local. Active TP, TPSP and CP
+    roles are unsupported. Flat inputs do not support batch sharding and,
+    with ``mesh_resource=None``, retain caller-managed placement without
+    consulting the global resource context.
     """
+    batch_axes = _batch_axes_from_resource(mesh_resource, use_global=kv.ndim == 3)
+    if kv.ndim == 3:
+        if any(x is not None for x in (cu_seqlens, cu_seqlens_comp, total_comp)):
+            raise ValueError("dense compressor infers prefixes and total_comp")
+        return _csa_compressor_batched(
+            kv, score, ape, batch_axes=batch_axes, ratio=ratio, coff=coff
+        )
+    if batch_axes:
+        raise ValueError("flat compressor does not support batch sharding axes")
+    if any(x is None for x in (cu_seqlens, cu_seqlens_comp, total_comp)):
+        raise ValueError("flat compressor requires prefixes and total_comp")
     return _csa_compressor(kv, score, ape, cu_seqlens, cu_seqlens_comp, total_comp, ratio, coff)
 
 
-def csa_compressor_batched(
+def _csa_compressor_batched(
     kv: jnp.ndarray,
     score: jnp.ndarray,
     ape: jnp.ndarray,
@@ -171,20 +222,7 @@ def csa_compressor_batched(
     ratio: int = 4,
     coff: int = 2,
 ) -> jnp.ndarray:
-    """Run the differentiable compressor independently on local batch shards.
-
-    Batched form of :func:`csa_compressor`: BF16 ``kv``/``score`` have shape
-    ``[B,S,coff*D]``, FP32 ``ape`` is shared with shape ``[ratio,coff*D]``,
-    and the result is BF16 ``[B,S//ratio,D]``. Token/block prefixes are built
-    internally for the equal-length batch elements.
-
-    ``batch_axes`` names mesh axes that shard the leading batch dimension;
-    inactive axes are ignored and ``()`` adds no batch sharding. Position bias
-    is replicated. This batches independent sequences, not context parallelism.
-
-    Each sequence yields ``sequence // ratio`` blocks; a trailing partial block
-    is dropped (and receives zero gradient), matching the DSv4 reference.
-    """
+    """Run dense compressor rows on local batch shards."""
     if kv.ndim != 3 or score.shape != kv.shape:
         raise ValueError("kv and score must have shape [batch, sequence, width]")
     if kv.shape[2] % coff:
@@ -198,7 +236,7 @@ def csa_compressor_batched(
         blocks = sequence // ratio
         cu_seqlens = jnp.arange(batch + 1, dtype=jnp.int32) * sequence
         cu_seqlens_comp = jnp.arange(batch + 1, dtype=jnp.int32) * blocks
-        out = csa_compressor(
+        out = _csa_compressor(
             local_kv.reshape(batch * sequence, width),
             local_score.reshape(batch * sequence, width),
             local_ape,
@@ -218,22 +256,24 @@ def csa_compressor_batched(
     )(kv, score, ape)
 
 
-def hca_compressor_batched(
+def hca_compressor(
     kv: jnp.ndarray,
     score: jnp.ndarray,
     ape: jnp.ndarray,
     *,
-    batch_axes: tuple[str, ...] = (),
+    mesh_resource: MeshResource | None = None,
     ratio: int = 128,
 ) -> jnp.ndarray:
     """DSv4 HCA compressor: non-overlapping softmax pooling over ``ratio`` tokens.
 
     ``kv``/``score`` are ``[batch, sequence, head_dim]`` and ``ape`` is
     ``[ratio, head_dim]``; returns ``[batch, sequence // ratio, head_dim]``.
-    This is :func:`csa_compressor_batched` with ``coff=1``: the same dtypes,
+    This is the dense :func:`csa_compressor` with ``coff=1``: the same dtypes,
     batch sharding, trailing-block behavior, and gradient contract apply.
     """
-    return csa_compressor_batched(kv, score, ape, batch_axes=batch_axes, ratio=ratio, coff=1)
+    return _csa_compressor_batched(
+        kv, score, ape, batch_axes=_batch_axes_from_resource(mesh_resource), ratio=ratio, coff=1
+    )
 
 
 def _cudnn_indexer_forward(
@@ -304,6 +344,7 @@ def dsa_indexer(
     k: jnp.ndarray,
     weights: jnp.ndarray,
     *,
+    mesh_resource: MeshResource | None = None,
     ratio: int = 4,
     sm_scale: float = 1.0,
     sequence_descriptor: SequenceDescriptor | None = None,
@@ -318,6 +359,10 @@ def dsa_indexer(
     per-head ReLU of Q/K dot products, scaled by ``sm_scale`` (default 1.0).
     Only completed compressed blocks are causally visible; invalid scores
     are ``-inf``.
+
+    Dense inputs can shard the leading batch dimension using ``mesh_resource``,
+    following :func:`csa_compressor`. Packed inputs do not accept these axes;
+    ``None`` preserves caller-managed placement without global resource lookup.
 
     Packed BF16 inputs use Q [Tq,64,128], K [Tk,1,128], weights [Tq,64],
     and a caller-created SequenceDescriptor
@@ -337,7 +382,14 @@ def dsa_indexer(
     with :func:`dsa_indexer_sparse_kl_loss`; generic losses on scores have no
     backward implementation.
     """
+    batch_axes = _batch_axes_from_resource(mesh_resource, use_global=q.ndim == 4)
     cu_q, cu_k = _indexer_prefixes(q, sequence_descriptor, max_seqlen_q, max_seqlen_k)
+    if q.ndim == 4:
+        return _dsa_indexer_batched(
+            q, k, weights, batch_axes=batch_axes, ratio=ratio, sm_scale=sm_scale
+        )
+    if batch_axes:
+        raise ValueError("THD indexer does not support batch sharding axes")
     return _cudnn_indexer_forward(
         q,
         k,
@@ -351,7 +403,7 @@ def dsa_indexer(
     )
 
 
-def dsa_indexer_batched(
+def _dsa_indexer_batched(
     q: jnp.ndarray,
     k: jnp.ndarray,
     weights: jnp.ndarray,
@@ -360,17 +412,12 @@ def dsa_indexer_batched(
     ratio: int = 4,
     sm_scale: float = 1.0,
 ) -> jnp.ndarray:
-    """Run the dense :func:`dsa_indexer` locally on each batch shard.
-
-    Input/output shapes, dtypes, scales, and forward-only behavior follow its dense
-    contract. ``batch_axes`` follows :func:`csa_compressor_batched`; this
-    wrapper does not accept packed sequence metadata.
-    """
+    """Run dense indexer inputs on local batch shards."""
     batch_spec_q = _batch_axes_spec(batch_axes, q.ndim)
     batch_spec_k = _batch_axes_spec(batch_axes, k.ndim)
     batch_spec_w = _batch_axes_spec(batch_axes, weights.ndim)
     return _batched_shard_map(
-        lambda local_q, local_k, local_weights: dsa_indexer(
+        lambda local_q, local_k, local_weights: _cudnn_indexer_forward(
             local_q, local_k, local_weights, ratio=ratio, sm_scale=sm_scale
         ),
         (batch_spec_q, batch_spec_k, batch_spec_w),
@@ -482,7 +529,7 @@ def dsa_indexer_sparse_kl_loss(
     *,
     sm_scale: float = 1.0,
     eps: float = 1e-8,
-    batch_axes: tuple[str, ...] = (),
+    mesh_resource: MeshResource | None = None,
     sequence_descriptor: SequenceDescriptor | None = None,
     max_seqlen_q: int | None = None,
     max_seqlen_k: int | None = None,
@@ -495,6 +542,7 @@ def dsa_indexer_sparse_kl_loss(
     inactive slots. Targets retain their mass. Empty rows contribute zero.
     The scalar is a global sum over batch shards, without loss coefficient
     or token normalization. Scores, indices and teacher receive no gradients.
+    ``mesh_resource`` follows :func:`csa_compressor` for dense batch sharding.
 
     Packed THD uses Q [Tq,64,128], K [Tk,1,128], weights [Tq,64], scores
     [Tq,ceil4(maxK)] and indices/target [Tq,512]. The explicit contiguous-pack
@@ -502,9 +550,11 @@ def dsa_indexer_sparse_kl_loss(
     indices are segment-local compressed-key columns. Empty segments, invalid
     slots and unused capacity contribute zero gradients, even with poisoned
     unused storage. Active operands must be finite. THD does not accept batch
-    sharding axes. Requires FE ``indexer_backward_jax(..., clip_log=False)``
+    sharding axes; ``mesh_resource=None`` retains caller-managed placement
+    without global resource lookup. Requires FE ``indexer_backward_jax(..., clip_log=False)``
     with packed metadata support for THD.
     """
+    batch_axes = _batch_axes_from_resource(mesh_resource, use_global=q.ndim == 4)
     cu_q, cu_k = _indexer_prefixes(q, sequence_descriptor, max_seqlen_q, max_seqlen_k)
     if q.shape[-2:] != (64, 128):
         raise ValueError("sparse KL requires indexer H64/D128")
@@ -636,6 +686,7 @@ def dsa_sparse_attention(
     topk_length: jnp.ndarray,
     attn_sink: jnp.ndarray,
     *,
+    mesh_resource: MeshResource | None = None,
     indexer_topk: int = 512,
     softmax_scale: float = 1.0,
 ) -> jnp.ndarray:
@@ -658,7 +709,30 @@ def dsa_sparse_attention(
 
     Gradients are returned for Q, KV, and the attention sink. Sparse indices,
     lengths, and configuration are not differentiated.
+
+    Dense inputs instead use Q ``[B,S,64,512]``, KV ``[B,K,512]``, indices
+    ``[B,S,N]`` and lengths ``[B,S]``; output matches Q. Nonnegative indices
+    address KV rows within each batch element, not the flattened array.
+    The batch offsets are added internally and ``-1`` padding is preserved.
+    Callers still enforce causal and document boundaries through the indices.
+    ``mesh_resource`` follows :func:`csa_compressor`; the sink is replicated.
+    Flat inputs do not accept batch sharding axes; ``mesh_resource=None``
+    retains caller-managed placement without global resource lookup.
     """
+    batch_axes = _batch_axes_from_resource(mesh_resource, use_global=q.ndim == 4)
+    if q.ndim == 4:
+        return _dsa_sparse_attention_batched(
+            q,
+            kv,
+            topk_indices,
+            topk_length,
+            attn_sink,
+            batch_axes=batch_axes,
+            indexer_topk=indexer_topk,
+            softmax_scale=softmax_scale,
+        )
+    if batch_axes:
+        raise ValueError("flat sparse attention does not support batch sharding axes")
     return _dsa_sparse_attention(
         q,
         kv,
@@ -670,7 +744,7 @@ def dsa_sparse_attention(
     )
 
 
-def dsa_sparse_attention_batched(
+def _dsa_sparse_attention_batched(
     q: jnp.ndarray,
     kv: jnp.ndarray,
     topk_indices: jnp.ndarray,
@@ -681,17 +755,7 @@ def dsa_sparse_attention_batched(
     indexer_topk: int = 512,
     softmax_scale: float = 1.0,
 ) -> jnp.ndarray:
-    """Run sparse attention on local batch shards using local KV indices.
-
-    Batched form of :func:`dsa_sparse_attention`: Q is ``[B,S,64,512]``, KV
-    is ``[B,K,512]``, indices are ``[B,S,N]``, lengths are ``[B,S]``, and the
-    output matches Q. Dtypes, scales, and gradients follow the raw function;
-    the FP32 ``[64]`` sink is shared across the batch.
-
-    Nonnegative indices are relative to each example's KV rows ``[0,K)``;
-    this wrapper offsets them into the local flattened KV array and preserves
-    ``-1`` padding. ``batch_axes`` follows :func:`csa_compressor_batched`.
-    """
+    """Run dense sparse attention with batch-local KV indices on local shards."""
     if q.ndim != 4 or kv.ndim != 3 or topk_indices.ndim != 3:
         raise ValueError("expected q=[B,S,H,D], kv=[B,K,D], and indices=[B,S,N]")
     if topk_length.shape != q.shape[:2]:
@@ -708,7 +772,7 @@ def dsa_sparse_attention_batched(
         # row's valid (non-negative) indices into its batch element's KV rows.
         row_offset = (jnp.arange(batch, dtype=jnp.int32) * kv_length)[:, None, None]
         global_indices = jnp.where(local_indices >= 0, local_indices + row_offset, local_indices)
-        out = dsa_sparse_attention(
+        out = _dsa_sparse_attention(
             local_q.reshape(batch * query_length, heads, head_dim),
             local_kv.reshape(batch * kv_length, head_dim),
             global_indices.reshape(batch * query_length, local_indices.shape[-1]),
@@ -729,11 +793,8 @@ def dsa_sparse_attention_batched(
 
 __all__ = [
     "csa_compressor",
-    "csa_compressor_batched",
     "dsa_indexer",
-    "dsa_indexer_batched",
     "dsa_indexer_sparse_kl_loss",
     "dsa_sparse_attention",
-    "dsa_sparse_attention_batched",
-    "hca_compressor_batched",
+    "hca_compressor",
 ]
