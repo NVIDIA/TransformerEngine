@@ -41,11 +41,10 @@ void multi_tensor_adam_fp8_cuda(int chunk_size, at::Tensor noop_flag, py::handle
   auto noop_flag_cu = makeTransformerEngineTensor(noop_flag);
   auto tl = makeTransformerEngineTensorList(tensor_lists);
 
-  nvte_multi_tensor_adam_fp8_cuda(chunk_size, noop_flag_cu.data(), tl.list_ptrs.data(),
-                                  tl.num_lists, tl.num_tensors, lr, beta1, beta2, epsilon, step,
-                                  mode, bias_correction, weight_decay,
-                                  static_cast<NVTEDType>(fp8_dtype),
-                                  at::cuda::getCurrentCUDAStream());
+  nvte_multi_tensor_adam_fp8_cuda(
+      chunk_size, noop_flag_cu.data(), tl.list_ptrs.data(), tl.num_lists, tl.num_tensors, lr, beta1,
+      beta2, epsilon, step, mode, bias_correction, weight_decay, static_cast<NVTEDType>(fp8_dtype),
+      at::cuda::getCurrentCUDAStream());
 }
 
 void multi_tensor_adam_capturable_cuda(int chunk_size, at::Tensor noop_flag,

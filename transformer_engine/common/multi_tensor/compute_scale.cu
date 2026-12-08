@@ -57,8 +57,8 @@ struct ComputeScaleAndScaleInvFunctor {
 
 struct ComputeScaleInvE8M0Functor {
   template <typename Metadata>
-  __device__ __forceinline__ void operator()(int64_t chunk_size, volatile int *unused,
-                                             Metadata &tl, int tensor_loc, int64_t chunk_idx) {
+  __device__ __forceinline__ void operator()(int64_t chunk_size, volatile int *unused, Metadata &tl,
+                                             int tensor_loc, int64_t chunk_idx) {
     int64_t n = tl.sizes[tensor_loc];
 
     bf16 *amax = reinterpret_cast<bf16 *>(tl.addresses[0][tensor_loc]);

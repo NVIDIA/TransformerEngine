@@ -110,10 +110,11 @@ __global__ void multi_tensor_apply_kernel(int64_t chunk_size, volatile int *noop
 }
 
 template <int depth, int MAX_TENSORS, bool USE_FP8, typename T, typename... ArgTypes>
-void multi_tensor_apply_impl(int64_t block_size, int64_t chunk_size, int64_t max_grid_size,
-                             const transformer_engine::Tensor &noop_flag,
-                             const std::vector<std::vector<transformer_engine::Tensor *>> &tensor_lists,
-                             T callable, cudaStream_t stream, ArgTypes... args) {
+void multi_tensor_apply_impl(
+    int64_t block_size, int64_t chunk_size, int64_t max_grid_size,
+    const transformer_engine::Tensor &noop_flag,
+    const std::vector<std::vector<transformer_engine::Tensor *>> &tensor_lists, T callable,
+    cudaStream_t stream, ArgTypes... args) {
   static_assert(sizeof(TensorListMetadata<depth, MAX_TENSORS, USE_FP8>) <= 28672,
                 "TensorListMetadata exceeds safe CUDA kernel parameter budget");
 
@@ -186,7 +187,7 @@ void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
                         const transformer_engine::Tensor &noop_flag,
                         std::vector<std::vector<transformer_engine::Tensor *>> tensor_lists,
                         T callable, cudaStream_t stream, ArgTypes... args) {
-  multi_tensor_apply_grid<depth, USE_FP8>(
-      block_size, chunk_size, std::numeric_limits<int>::max(), noop_flag, std::move(tensor_lists),
-      callable, stream, args...);
+  multi_tensor_apply_grid<depth, USE_FP8>(block_size, chunk_size, std::numeric_limits<int>::max(),
+                                          noop_flag, std::move(tensor_lists), callable, stream,
+                                          args...);
 }

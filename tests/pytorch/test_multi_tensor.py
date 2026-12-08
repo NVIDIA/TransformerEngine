@@ -566,4 +566,3 @@ def test_multi_tensor_cuda_graph_capture():
         assert torch.equal(pg, pe)
         assert torch.equal(mg, me)
         assert torch.equal(vg, ve)
-

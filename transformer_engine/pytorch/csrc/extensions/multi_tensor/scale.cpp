@@ -17,8 +17,8 @@ void multi_tensor_scale_cuda(int chunk_size, at::Tensor is_infinite, py::handle 
                                tl.num_tensors, scale, at::cuda::getCurrentCUDAStream());
 }
 
-void multi_tensor_scale_tensor_cuda(int chunk_size, at::Tensor is_infinite,
-                                    py::handle tensor_lists, at::Tensor scale) {
+void multi_tensor_scale_tensor_cuda(int chunk_size, at::Tensor is_infinite, py::handle tensor_lists,
+                                    at::Tensor scale) {
   auto is_infinite_cu = makeTransformerEngineTensor(is_infinite);
   auto scale_cu = makeTransformerEngineTensor(scale);
   auto tl = makeTransformerEngineTensorList(tensor_lists);

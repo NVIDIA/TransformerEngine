@@ -675,8 +675,8 @@ void thd_copy_valid_tokens_from_per_split_to_rank_local(at::Tensor out, const at
 void multi_tensor_scale_cuda(int chunk_size, at::Tensor noop_flag, py::handle tensor_lists,
                              float scale);
 
-void multi_tensor_scale_tensor_cuda(int chunk_size, at::Tensor is_infinite,
-                                    py::handle tensor_lists, at::Tensor scale);
+void multi_tensor_scale_tensor_cuda(int chunk_size, at::Tensor is_infinite, py::handle tensor_lists,
+                                    at::Tensor scale);
 
 std::tuple<at::Tensor, at::Tensor> multi_tensor_l2norm_cuda(int chunk_size, at::Tensor noop_flag,
                                                             py::handle tensor_lists,

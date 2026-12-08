@@ -166,7 +166,8 @@ transformer_engine::TensorWrapper makeTransformerEngineTensor(at::Tensor tensor)
 }
 
 NVTETensorListGuard makeTransformerEngineTensorList(py::handle tensor_lists) {
-  PyObject* outer_fast = PySequence_Fast(tensor_lists.ptr(), "Expected a sequence of tensor lists.");
+  PyObject* outer_fast =
+      PySequence_Fast(tensor_lists.ptr(), "Expected a sequence of tensor lists.");
   if (outer_fast == nullptr) {
     throw py::error_already_set();
   }
@@ -222,9 +223,9 @@ NVTETensorListGuard makeTransformerEngineTensorList(py::handle tensor_lists) {
       NVTEShape shape;
       shape.ndim = 1;
       shape.data[0] = static_cast<size_t>(numel);
-      NVTEBasicTensor data = {at_tensor.data_ptr(),
-                              static_cast<NVTEDType>(GetTransformerEngineDType(at_tensor.scalar_type())),
-                              shape};
+      NVTEBasicTensor data = {
+          at_tensor.data_ptr(),
+          static_cast<NVTEDType>(GetTransformerEngineDType(at_tensor.scalar_type())), shape};
       nvte_set_tensor_param_v2(dst[t], kNVTERowwiseData, &data, sizeof(data));
     }
   }
