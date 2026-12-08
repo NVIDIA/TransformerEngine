@@ -20,7 +20,7 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 from jax.experimental.shard_map import shard_map
-from jax.sharding import PartitionSpec as P
+from jax.sharding import PartitionSpec as P, get_abstract_mesh
 
 from .attention import AttnMaskType, QKVLayout, SequenceDescriptor
 from .cpp_extensions.attention import generate_cu_seqlen
@@ -35,7 +35,10 @@ def _batch_axes_from_resource(mesh_resource, *, use_global=True):
     mesh = _get_mesh()
     if mesh is None or mesh.empty or not any(size > 1 for size in mesh.shape.values()):
         return ()
+    manual_axes = get_abstract_mesh().manual_axes
     if resource is None:
+        if set(mesh.axis_names).issubset(manual_axes):
+            return ()
         resource = _mesh_resource_snapshot(global_mesh_resource())
 
     def active_axes(axes):
@@ -47,13 +50,21 @@ def _batch_axes_from_resource(mesh_resource, *, use_global=True):
     for role in ("tp_resource", "tpsp_resource", "cp_resource"):
         if active_axes(getattr(resource, role)):
             raise ValueError(f"DeepSeek operations do not support active {role}")
-    return tuple(
+    batch_axes = tuple(
         dict.fromkeys(
             axis
             for role in ("dp_resource", "fsdp_resource", "ep_resource")
             for axis in active_axes(getattr(resource, role))
         )
     )
+    if use_global and manual_axes:
+        if any(axis not in manual_axes for axis in batch_axes):
+            raise ValueError(
+                "DeepSeek batch axes must all be owned by the enclosing shard_map;"
+                " mixed manual and automatic batch placement is unsupported"
+            )
+        return ()
+    return batch_axes
 
 
 def _batch_axes_spec(batch_axes: tuple[str, ...], rank: int) -> P:
@@ -195,7 +206,11 @@ def csa_compressor(
     mesh resource context. Its active DP, FSDP and EP axes shard the leading
     batch dimension in that order; other dimensions and position bias are
     replicated. With no active mesh the call is local. Active TP, TPSP and CP
-    roles are unsupported. Flat inputs do not support batch sharding and,
+    roles are unsupported. Inside an enclosing ``shard_map``, all requested
+    batch axes must already be manual; the kernel then runs on the local batch.
+    A fully manual mesh needs no global resource context when ``mesh_resource``
+    is None. Mixed manual and automatic batch placement is unsupported.
+    Flat inputs do not support batch sharding and,
     with ``mesh_resource=None``, retain caller-managed placement without
     consulting the global resource context.
     """
@@ -540,8 +555,11 @@ def dsa_indexer_sparse_kl_loss(
     FP32 [B,S,K] from these operands and ``sm_scale``. Unique local INT32
     indices and detached FP32 target have shape [B,S,512]; use -1/zero for
     inactive slots. Targets retain their mass. Empty rows contribute zero.
-    The scalar is a global sum over batch shards, without loss coefficient
-    or token normalization. Scores, indices and teacher receive no gradients.
+    The scalar sums the batch visible to this call, including shards mapped
+    internally, without loss coefficient or token normalization. Inside an
+    enclosing manual ``shard_map``, the caller must combine partition totals
+    (e.g. with ``jax.lax.psum``) if a global sum is needed. Scores, indices and
+    teacher receive no gradients.
     ``mesh_resource`` follows :func:`csa_compressor` for dense batch sharding.
 
     Packed THD uses Q [Tq,64,128], K [Tk,1,128], weights [Tq,64], scores

@@ -6,13 +6,15 @@
 from importlib import import_module
 from importlib.util import find_spec
 from inspect import signature
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 jax = pytest.importorskip("jax")
 import jax.numpy as jnp
-from jax.sharding import Mesh
+from jax.experimental.shard_map import shard_map
+from jax.sharding import Mesh, PartitionSpec as P
 
 from transformer_engine.jax.deepseek import (
     csa_compressor,
@@ -235,7 +237,8 @@ def test_dsa_sparse_attention_vjp():
 
 
 @pytest.mark.L0
-def test_dsa_sparse_attention_batched_matches_separate():
+@pytest.mark.parametrize("placement", ["local", "outer-shard-map"])
+def test_dsa_sparse_attention_batched_matches_separate(placement):
     _require_sm100("sparse_attention_forward_jax", "sparse_attention_backward_jax")
     key = jax.random.key(59)
     q = jax.random.normal(key, (2, 1, 64, 512), jnp.bfloat16) / jnp.sqrt(512)
@@ -266,7 +269,25 @@ def test_dsa_sparse_attention_batched_matches_separate():
     def loss(fn, x, y, sink):
         return jnp.sum(fn(x, y, sink).astype(jnp.float32) * cotangent)
 
-    with Mesh(np.array(jax.devices()[:1]), ("data",)):
+    count = 2 if placement == "outer-shard-map" else 1
+    if len(jax.devices()) < count:
+        pytest.skip("outer-shard-map case requires two local CUDA devices")
+    mesh = Mesh(np.array(jax.devices()[:count]), ("data",))
+    if placement == "outer-shard-map":
+        mapped = shard_map(
+            lambda x, y, sink, ids, lens: dsa_sparse_attention(
+                x, y, ids, lens, sink, indexer_topk=0, softmax_scale=1.0
+            ),
+            mesh=mesh,
+            in_specs=(P("data"), P("data"), P(), P("data"), P("data")),
+            out_specs=P("data"),
+            check_rep=False,
+        )
+
+        def batched(x, y, sink):
+            return mapped(x, y, sink, indices, lengths)
+
+    with mesh:
         got = jax.jit(batched)(q, kv, sinks)
         expected = jax.jit(separate)(q, kv, sinks)
         actual_grads = jax.jit(jax.grad(lambda *xs: loss(batched, *xs), argnums=(0, 1, 2)))(
@@ -285,6 +306,93 @@ def test_dsa_sparse_attention_batched_matches_separate():
 
 
 @pytest.mark.L0
+def test_dense_manual_batch_ownership(monkeypatch):
+    """Check wrapper placement and caller-owned loss reduction without cuDNN."""
+    from transformer_engine.jax import deepseek
+
+    if len(jax.devices()) < 4:
+        pytest.skip("requires four devices (CPU devices are sufficient)")
+    mesh = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("fsdp", "expert"))
+    resource = MeshResource(fsdp_resource="fsdp", ep_resource="expert")
+    axes = ("fsdp", "expert")
+    spec = P(axes)
+
+    def native_scores(q, k, weights, **kwargs):
+        del kwargs
+        assert q.shape == (1, 4, 64, 128)
+        assert k.shape == (1, 4, 1, 128)
+        assert weights.shape == (1, 4, 64)
+        return q.sum((-1, -2))[..., None] + k.sum((-1, -2))[:, None] + weights.sum(-1)[..., None]
+
+    def native_loss(q, k, weights, *unused):
+        del unused
+        assert q.shape[0] == k.shape[0] == weights.shape[0] == 1
+        return reference_loss(q, k, weights)
+
+    def reference_loss(q, k, weights):
+        return sum(
+            factor * jnp.sum(x.astype(jnp.float32) ** 2)
+            for factor, x in enumerate((q, k, weights), 1)
+        )
+
+    monkeypatch.setattr(deepseek, "_cudnn_indexer_forward", native_scores)
+    monkeypatch.setattr(deepseek, "_indexer_sparse_kl", native_loss)
+    q = (jnp.arange(4 * 4 * 64 * 128).reshape(4, 4, 64, 128) % 7 / 8).astype(jnp.bfloat16)
+    k = q[:, :, :1, :]
+    weights = q[..., 0]
+
+    def loss(q, k, weights, mesh_resource=None):
+        scores = jnp.zeros((q.shape[0], 4, 4), jnp.float32)
+        indices = jnp.full((q.shape[0], 4, 512), -1, jnp.int32)
+        target = jnp.zeros(indices.shape, jnp.float32)
+        return deepseek.dsa_indexer_sparse_kl_loss(
+            q, k, weights, scores, indices, target, mesh_resource=mesh_resource
+        )
+
+    expected = jax.value_and_grad(reference_loss, argnums=(0, 1, 2))(q, k, weights)
+    with mesh, global_shard_guard(resource):
+        scores = jax.jit(deepseek.dsa_indexer)(q, k, weights)
+        actual = jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2)))(q, k, weights)
+    for got, ref in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        np.testing.assert_array_equal(got, ref)
+
+    # No global_shard_guard: the fully manual caller already owns placement.
+    with mesh:
+        for explicit_resource in (resource, None):
+            mapped_scores = shard_map(
+                lambda q, k, w: deepseek.dsa_indexer(q, k, w, mesh_resource=explicit_resource),
+                mesh=mesh,
+                in_specs=(spec, spec, spec),
+                out_specs=spec,
+                check_rep=False,
+            )
+            mapped_loss = shard_map(
+                lambda q, k, w: jax.lax.psum(loss(q, k, w, explicit_resource), axes),
+                mesh=mesh,
+                in_specs=(spec, spec, spec),
+                out_specs=P(),
+                check_rep=False,
+            )
+            np.testing.assert_array_equal(jax.jit(mapped_scores)(q, k, weights), scores)
+            actual = jax.jit(jax.value_and_grad(mapped_loss, argnums=(0, 1, 2)))(q, k, weights)
+            for got, ref in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+                np.testing.assert_array_equal(got, ref)
+
+        # Exercise the ownership guard directly without version-specific partial-map APIs.
+        monkeypatch.setattr(
+            deepseek, "get_abstract_mesh", lambda: SimpleNamespace(manual_axes={"fsdp"})
+        )
+        for requested in (resource, MeshResource(ep_resource="expert")):
+            with pytest.raises(ValueError, match="batch axes must all be owned"):
+                deepseek._batch_axes_from_resource(requested)
+        assert deepseek._batch_axes_from_resource(MeshResource(fsdp_resource="fsdp")) == ()
+        with pytest.raises(ValueError, match="active tp_resource"):
+            deepseek._batch_axes_from_resource(MeshResource(tp_resource="fsdp"))
+        assert deepseek._batch_axes_from_resource(None, use_global=False) == ()
+        assert deepseek._batch_axes_from_resource(resource, use_global=False) == axes
+
+
+@pytest.mark.L0
 def test_batched_csa_kernels_compound_fsdp_ep_batch_sharding():
     """FSDP and EP together form the local CSA batch dimension."""
     _require_sm100("compressor_forward_jax", "compressor_backward_jax", "indexer_forward_jax")
@@ -298,16 +406,17 @@ def test_batched_csa_kernels_compound_fsdp_ep_batch_sharding():
     ape = jax.random.normal(jax.random.fold_in(key, 2), (4, 256), jnp.float32)
     cu = jnp.arange(5, dtype=jnp.int32) * 16
     cu_comp = jnp.arange(5, dtype=jnp.int32) * 4
+    indexer_inputs = (
+        jax.random.normal(jax.random.fold_in(key, 3), (4, 16, 64, 128), jnp.bfloat16),
+        jax.random.normal(jax.random.fold_in(key, 4), (4, 4, 1, 128), jnp.bfloat16),
+        jax.random.normal(jax.random.fold_in(key, 5), (4, 16, 64), jnp.bfloat16),
+    )
 
     with jax.set_mesh(mesh), global_shard_guard(mesh_resource):
         got_compressor = jax.jit(
             lambda x, s, a: csa_compressor(x, s, a, mesh_resource=mesh_resource)
         )(kv, score, ape)
-        got_indexer = jax.jit(lambda q, k, w: dsa_indexer(q, k, w, ratio=4))(
-            jax.random.normal(jax.random.fold_in(key, 3), (4, 16, 64, 128), jnp.bfloat16),
-            jax.random.normal(jax.random.fold_in(key, 4), (4, 4, 1, 128), jnp.bfloat16),
-            jax.random.normal(jax.random.fold_in(key, 5), (4, 16, 64), jnp.bfloat16),
-        )
+        got_indexer = jax.jit(lambda q, k, w: dsa_indexer(q, k, w, ratio=4))(*indexer_inputs)
 
     expected_compressor = csa_compressor(
         kv.reshape(64, 256), score.reshape(64, 256), ape, cu, cu_comp, total_comp=16
@@ -320,6 +429,53 @@ def test_batched_csa_kernels_compound_fsdp_ep_batch_sharding():
     )
     assert got_compressor.sharding.spec[0] == ("fsdp", "expert")
     assert got_indexer.sharding.spec[0] == ("fsdp", "expert")
+
+    def reference_loss(x, s, a):
+        return (
+            csa_compressor(x.reshape(64, 256), s.reshape(64, 256), a, cu, cu_comp, total_comp=16)
+            .astype(jnp.float32)
+            .sum()
+        )
+
+    expected_grads = jax.jit(jax.grad(reference_loss, argnums=(0, 1, 2)))(kv, score, ape)
+    batch_spec = P(("fsdp", "expert"))
+    with mesh:  # No global resource guard is needed inside the outer map.
+        mapped_compressor = shard_map(
+            csa_compressor,
+            mesh=mesh,
+            in_specs=(batch_spec, batch_spec, P()),
+            out_specs=batch_spec,
+            check_rep=False,
+        )
+        mapped_indexer = shard_map(
+            lambda q, k, w: dsa_indexer(q, k, w, mesh_resource=mesh_resource),
+            mesh=mesh,
+            in_specs=(batch_spec, batch_spec, batch_spec),
+            out_specs=batch_spec,
+            check_rep=False,
+        )
+        nested_compressor = jax.jit(mapped_compressor)(kv, score, ape)
+        nested_indexer = jax.jit(mapped_indexer)(*indexer_inputs)
+        actual_grads = jax.jit(
+            jax.grad(
+                lambda x, s, a: mapped_compressor(x, s, a).astype(jnp.float32).sum(),
+                argnums=(0, 1, 2),
+            )
+        )(kv, score, ape)
+    np.testing.assert_allclose(
+        np.asarray(nested_compressor, np.float32),
+        np.asarray(expected_compressor, np.float32),
+        atol=8e-3,
+        rtol=8e-3,
+    )
+    np.testing.assert_allclose(nested_indexer, got_indexer, atol=8e-3, rtol=8e-3)
+    for actual, expected in zip(actual_grads, expected_grads, strict=True):
+        np.testing.assert_allclose(
+            np.asarray(actual, np.float32),
+            np.asarray(expected, np.float32),
+            atol=8e-3,
+            rtol=8e-3,
+        )
 
 
 @pytest.mark.L0
