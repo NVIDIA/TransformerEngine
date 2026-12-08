@@ -563,7 +563,6 @@ def general_grouped_gemm(
                 grad=grad,
                 accumulate=accumulate,
                 bias=bias if use_bias else None,
-                use_split_accumulator=use_split_accumulator,
                 single_output=single_output,
             )
             return out, grad_bias if grad else bias, gelu_input
@@ -638,7 +637,6 @@ def _general_grouped_gemm_row_scaled_nvfp4(
     grad: bool,
     accumulate: bool,
     bias: Optional[List[torch.Tensor]],
-    use_split_accumulator: bool,
     single_output: bool,
 ) -> Union[torch.Tensor, List[torch.Tensor]]:
     """Grouped GEMM with row-scaled NVFP4 operands.
@@ -679,7 +677,6 @@ def _general_grouped_gemm_row_scaled_nvfp4(
         layout=layout,
         m_splits=m_splits,
         grad=grad,
-        use_split_accumulator=use_split_accumulator,
         single_output=single_output,
     )
 
