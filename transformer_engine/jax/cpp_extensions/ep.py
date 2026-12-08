@@ -18,6 +18,7 @@ import functools
 import os
 import warnings
 from dataclasses import dataclass
+from typing import NamedTuple, Tuple, Union
 
 import jax
 import jax.numpy as jnp
@@ -28,8 +29,12 @@ from jax.sharding import NamedSharding, PartitionSpec
 import transformer_engine_jax
 from .base import BasePrimitive, register_primitive
 from .misc import TEDType, jax_dtype_to_te_dtype
+from ..quantize.tensor import ScaledTensor1x, ScaledTensorFactory
 from ..sharding import global_mesh_resource, get_mesh_axis_size
-from ..version_utils import is_collective_stream_supported, is_xla_ffi_collectives_supported
+from ..version_utils import (
+    is_collective_stream_supported,
+    is_xla_ffi_collectives_supported,
+)
 
 
 def _on_collective_stream(func):
@@ -201,18 +206,90 @@ def ep_handle_mem_size(cfg: EpLayerConfig) -> int:
     )
 
 
-def _capture_ep_resource_axes():
+# MXFP8 scale-block size along the hidden dim; matches the dispatch kernel (kEpMxfp8BlockSize).
+_MXFP8_BLOCK = 32
+
+
+def _is_mxfp8_tokens(tokens_aval):
+    """True when dispatch tokens are MXFP8 data (E4M3 payload with E8M0 scales)."""
+    return dtypes.canonicalize_dtype(tokens_aval.dtype) == jnp.float8_e4m3fn
+
+
+def _recv_scale_aval(tokens_aval, leading, recv_pr):
+    """Aval of the dispatched compact scales; zero columns when tokens are not MXFP8."""
+    cols = tokens_aval.shape[-1] // _MXFP8_BLOCK if _is_mxfp8_tokens(tokens_aval) else 0
+    return jax.core.ShapedArray(leading + (recv_pr, cols), jnp.float8_e8m0fnu)
+
+
+def _check_token_scale_aval(tokens_aval, scale_aval):
+    """Validate the send-side scale operand against the tokens operand."""
+    if _is_mxfp8_tokens(tokens_aval):
+        expected = tokens_aval.shape[:-1] + (tokens_aval.shape[-1] // _MXFP8_BLOCK,)
+        assert tokens_aval.shape[-1] % _MXFP8_BLOCK == 0, (
+            f"MXFP8 dispatch requires hidden dim divisible by {_MXFP8_BLOCK},"
+            f" got {tokens_aval.shape}"
+        )
+        assert scale_aval.dtype == jnp.float8_e8m0fnu and scale_aval.shape == expected, (
+            f"tokens_scale_inv must be float8_e8m0fnu {expected}, got"
+            f" {scale_aval.dtype} {scale_aval.shape}"
+        )
+
+
+def empty_token_scale(tokens):
+    """Placeholder ``tokens_scale_inv`` for non-MXFP8 dispatch."""
+    return jnp.zeros(tokens.shape[:-1] + (0,), jnp.float8_e8m0fnu)
+
+
+def _normalize_ep_axes(ep_axis: Union[str, Tuple[str, ...]]) -> Tuple[str, ...]:
+    """Normalize a physical EP mesh axis or axis tuple."""
+    axes = (ep_axis,) if isinstance(ep_axis, str) else ep_axis
+    if not isinstance(axes, tuple):
+        raise ValueError(f"ep_axis must be a mesh axis name or tuple of names, got {ep_axis!r}")
+    if not axes or any(not isinstance(axis, str) or not axis for axis in axes):
+        raise ValueError(
+            f"ep_axis must be a mesh axis name or non-empty tuple of names, got {ep_axis!r}"
+        )
+    if len(set(axes)) != len(axes):
+        raise ValueError(f"ep_axis must not contain duplicate mesh axes, got {ep_axis!r}")
+    return axes
+
+
+def _ep_axis_entry(ep_axes: Tuple[str, ...]):
+    """Return the PartitionSpec entry for normalized EP axes."""
+    return ep_axes[0] if len(ep_axes) == 1 else ep_axes
+
+
+def _resolve_ep_axes(resource=None) -> Tuple[str, ...]:
+    """Resolve the EP axes of ``resource``, falling back to the active MeshResource."""
+    resource = global_mesh_resource() if resource is None else resource
+    if resource.ep_resource is None:
+        raise ValueError("EP mesh axes must be set as MeshResource.ep_resource.")
+    return _normalize_ep_axes(resource.ep_resource)
+
+
+def _fsdp_outer_axes(resource):
+    """FSDP axes of ``resource`` that count as EP outer axes, as a tuple."""
+    fsdp_resource = resource.fsdp_resource
+    ep_axes = _resolve_ep_axes(resource)
+    if isinstance(fsdp_resource, tuple):
+        # A dense FSDP tuple may include EP axes, which never count as outer axes.
+        return tuple(axis for axis in fsdp_resource if axis not in ep_axes)
+    return () if fsdp_resource is None or fsdp_resource in ep_axes else (fsdp_resource,)
+
+
+def _capture_ep_resource_axes(resource=None):
     """Capture physical axes at bind time for asynchronous SPMD partitioning."""
-    resource = global_mesh_resource()
+    resource = global_mesh_resource() if resource is None else resource
+    ep_axes = _resolve_ep_axes(resource)
     outer_axes = tuple(
         dict.fromkeys(
-            axis for axis in (resource.dp_resource, resource.fsdp_resource) if axis is not None
+            axis for axis in (resource.dp_resource, *_fsdp_outer_axes(resource)) if axis is not None
         )
     )
-    return resource.ep_resource, outer_axes
+    return _ep_axis_entry(ep_axes), tuple(a for a in outer_axes if a not in ep_axes)
 
 
-def _leading_axis_ok(spec, resource_axes=None):
+def _leading_axis_ok(spec, resource_axes=None, mesh=None):
     """Validate replicated trailing dimensions and EP plus optional outer axes."""
     ep_axis, outer_axes = (
         resource_axes if resource_axes is not None else _capture_ep_resource_axes()
@@ -223,20 +300,15 @@ def _leading_axis_ok(spec, resource_axes=None):
         return False, ep_axis, outer_axes
     leading = spec[0]
     elts = leading if isinstance(leading, tuple) else (leading,)
-    if ep_axis not in elts:
+    elts = tuple(axis for axis in elts if axis is not None)
+    # JAX canonicalizes size-one mesh axes out of partition specs.
+    if not all(
+        axis in elts or (mesh is not None and mesh.shape.get(axis) == 1)
+        for axis in _normalize_ep_axes(ep_axis)
+    ):
         return False, ep_axis, outer_axes
-    allowed = set(outer_axes) | {ep_axis}
+    allowed = set(outer_axes) | set(_normalize_ep_axes(ep_axis))
     return all(a in allowed for a in elts), ep_axis, outer_axes
-
-
-def _ep_outer_axis():
-    """Legacy single outer axis used by the standalone EP custom VJP wrapper."""
-    resource = global_mesh_resource()
-    if resource.dp_resource is not None and get_mesh_axis_size(resource.dp_resource) > 1:
-        return resource.dp_resource
-    if resource.fsdp_resource is not None and get_mesh_axis_size(resource.fsdp_resource) > 1:
-        return resource.fsdp_resource
-    return resource.dp_resource or resource.fsdp_resource
 
 
 def _ep_leading_dims(is_outer):
@@ -253,7 +325,7 @@ def _ep_output_spec(*trailing, resource_axes=None):
     ep_axis, outer_axes = (
         resource_axes if resource_axes is not None else _capture_ep_resource_axes()
     )
-    leading = (*outer_axes, ep_axis) if outer_axes else ep_axis
+    leading = (*outer_axes, *_normalize_ep_axes(ep_axis)) if outer_axes else ep_axis
     return PartitionSpec(leading, *trailing)
 
 
@@ -269,7 +341,7 @@ def _ep_spec_ok(spec, trailing_count, resource_axes=None):
     leading = spec[0]
     elts = leading if isinstance(leading, tuple) else (leading,)
     actual = frozenset(a for a in elts if a is not None)
-    return actual <= set((*outer_axes, ep_axis))
+    return actual <= set((*outer_axes, *_normalize_ep_axes(ep_axis)))
 
 
 # ── ep_prepare ──────────────────────────────────────────────────────────────
@@ -387,7 +459,7 @@ class EpPreparePrimitive(BasePrimitive):
     ):
         del is_outer, result_infos
         idx_spec = arg_infos[0].sharding.spec
-        ok, ep_axis, outer_axes = _leading_axis_ok(idx_spec, resource_axes)
+        ok, ep_axis, outer_axes = _leading_axis_ok(idx_spec, resource_axes, mesh)
         if not ok:
             raise NotImplementedError(
                 "EpPrepare: topk_idx leading dim must include ep_resource"
@@ -412,7 +484,12 @@ class EpPreparePrimitive(BasePrimitive):
                 resource_axes=resource_axes,
             )
 
-        return mesh, sharded_impl, (tc_sharding, trt_sharding, hm_sharding), arg_shardings
+        return (
+            mesh,
+            sharded_impl,
+            (tc_sharding, trt_sharding, hm_sharding),
+            arg_shardings,
+        )
 
     @staticmethod
     def shardy_sharding_rule(*args):
@@ -435,7 +512,7 @@ class EpDispatchPrimitive(BasePrimitive):
 
     name = "te_ep_dispatch_ffi"
     multiple_results = True
-    impl_static_args = (4, 5, 6, 7, 8, 9)  # top_k, dispatch_output_per_expert_alignment,
+    impl_static_args = (5, 6, 7, 8, 9, 10)  # top_k, dispatch_output_per_expert_alignment,
     #                                     topk_idx_dtype, recv_capacity_per_rank, is_outer, resource_axes
     inner_primitive = None
     outer_primitive = None
@@ -445,6 +522,7 @@ class EpDispatchPrimitive(BasePrimitive):
         handle_mem_aval,
         topk_idx_aval,
         tokens_aval,
+        tokens_scale_inv_aval,
         topk_weights_aval,
         *,
         top_k,
@@ -457,18 +535,25 @@ class EpDispatchPrimitive(BasePrimitive):
         # is_outer=True: global leading dim = (dp*ep,) (or (ep,) with no DP);
         # False: per-shard = (1,).
         del resource_axes
-        del topk_idx_aval, topk_weights_aval, top_k, dispatch_output_per_expert_alignment
+        del (
+            topk_idx_aval,
+            topk_weights_aval,
+            top_k,
+            dispatch_output_per_expert_alignment,
+        )
         del topk_idx_dtype
         assert (
             len(tokens_aval.shape) >= 2
         ), f"tokens must be at least 2D [..., H], got shape {tokens_aval.shape}"
+        _check_token_scale_aval(tokens_aval, tokens_scale_inv_aval)
         recv_pr = recv_capacity_per_rank
         tok_dtype = dtypes.canonicalize_dtype(tokens_aval.dtype)
         hidden_dim = tokens_aval.shape[-1]
         leading = _ep_leading_dims(is_outer)
         recv_tokens_aval = jax.core.ShapedArray(leading + (recv_pr, hidden_dim), tok_dtype)
+        recv_scale_inv_aval = _recv_scale_aval(tokens_aval, leading, recv_pr)
         recv_topk_weights_aval = jax.core.ShapedArray(leading + (recv_pr,), jnp.float32)
-        return (recv_tokens_aval, recv_topk_weights_aval, handle_mem_aval)
+        return (recv_tokens_aval, recv_scale_inv_aval, recv_topk_weights_aval, handle_mem_aval)
 
     @staticmethod
     def outer_abstract(*args, **kwargs):
@@ -481,6 +566,7 @@ class EpDispatchPrimitive(BasePrimitive):
         handle_mem,
         topk_idx,
         tokens,
+        tokens_scale_inv,
         topk_weights,
         *,
         top_k,
@@ -494,12 +580,13 @@ class EpDispatchPrimitive(BasePrimitive):
         del recv_capacity_per_rank, is_outer
         return ffi.ffi_lowering(
             EpDispatchPrimitive.name,
-            operand_output_aliases={0: 2},  # handle_mem aliased to out_handle_mem
+            operand_output_aliases={0: 3},  # handle_mem aliased to out_handle_mem
         )(
             ctx,
             handle_mem,
             topk_idx,
             tokens,
+            tokens_scale_inv,
             topk_weights,
             top_k=int(top_k),
             dispatch_output_per_expert_alignment=int(dispatch_output_per_expert_alignment),
@@ -511,6 +598,7 @@ class EpDispatchPrimitive(BasePrimitive):
         handle_mem,
         topk_idx,
         tokens,
+        tokens_scale_inv,
         topk_weights,
         top_k,
         dispatch_output_per_expert_alignment,
@@ -520,10 +608,16 @@ class EpDispatchPrimitive(BasePrimitive):
         resource_axes,
     ):
         assert EpDispatchPrimitive.inner_primitive is not None
-        recv_tokens, recv_topk_weights, handle_mem_out = EpDispatchPrimitive.inner_primitive.bind(
+        (
+            recv_tokens,
+            recv_scale_inv,
+            recv_topk_weights,
+            handle_mem_out,
+        ) = EpDispatchPrimitive.inner_primitive.bind(
             handle_mem,
             topk_idx,
             tokens,
+            tokens_scale_inv,
             topk_weights,
             top_k=top_k,
             dispatch_output_per_expert_alignment=dispatch_output_per_expert_alignment,
@@ -532,7 +626,7 @@ class EpDispatchPrimitive(BasePrimitive):
             is_outer=is_outer,
             resource_axes=resource_axes,
         )
-        return recv_tokens, recv_topk_weights, handle_mem_out
+        return recv_tokens, recv_scale_inv, recv_topk_weights, handle_mem_out
 
     @staticmethod
     def batcher(
@@ -562,7 +656,7 @@ class EpDispatchPrimitive(BasePrimitive):
     ):
         del is_outer, result_infos
         tokens_spec = arg_infos[2].sharding.spec
-        ok, ep_axis, outer_axes = _leading_axis_ok(tokens_spec, resource_axes)
+        ok, ep_axis, outer_axes = _leading_axis_ok(tokens_spec, resource_axes, mesh)
         if not ok:
             raise NotImplementedError(
                 "EpDispatch: tokens leading dim must include ep_resource"
@@ -570,7 +664,7 @@ class EpDispatchPrimitive(BasePrimitive):
                 f" hidden dim replicated; got spec={tokens_spec}."
             )
         idx_spec = arg_infos[1].sharding.spec
-        tw_spec = arg_infos[3].sharding.spec
+        tw_spec = arg_infos[4].sharding.spec
         if idx_spec[0] != tokens_spec[0] or tw_spec[0] != tokens_spec[0]:
             raise NotImplementedError(
                 "EpDispatch: topk_idx, tokens, topk_weights must share the leading"
@@ -578,18 +672,22 @@ class EpDispatchPrimitive(BasePrimitive):
             )
         # Recv outputs share the tokens leading-only spec (trailing dims auto-pad to None).
         leading_spec = PartitionSpec(tokens_spec[0])
-        arg_shardings = tuple(a.sharding for a in arg_infos)
+        arg_shardings = list(a.sharding for a in arg_infos)
+        arg_shardings[3] = NamedSharding(mesh, leading_spec)  # tokens_scale_inv follows tokens
+        arg_shardings = tuple(arg_shardings)
         out_shardings = (
+            NamedSharding(mesh, leading_spec),
             NamedSharding(mesh, leading_spec),
             NamedSharding(mesh, leading_spec),
             arg_infos[0].sharding,  # out_handle_mem: same sharding as input handle_mem
         )
 
-        def sharded_impl(handle_mem, topk_idx, tokens, topk_weights):
+        def sharded_impl(handle_mem, topk_idx, tokens, tokens_scale_inv, topk_weights):
             return EpDispatchPrimitive.impl(
                 handle_mem,
                 topk_idx,
                 tokens,
+                tokens_scale_inv,
                 topk_weights,
                 top_k,
                 dispatch_output_per_expert_alignment,
@@ -607,14 +705,18 @@ class EpDispatchPrimitive(BasePrimitive):
         # for this primitive are (top_k, dispatch_alignment, topk_idx_dtype,
         # recv_capacity_per_rank, is_outer).
         value_types = args[-2]
-        # Inputs: handle_mem, topk_idx, tokens, topk_weights.
+        # Inputs: handle_mem, topk_idx, tokens, tokens_scale_inv, topk_weights.
         idx_rank = len(value_types[1].shape)
         tok_rank = len(value_types[2].shape)
-        tw_rank = len(value_types[3].shape)
+        tw_rank = len(value_types[4].shape)
         idx_axes = " ".join(f"I{i}" for i in range(idx_rank - 1)) + " topk_in"
         tok_axes = " ".join(f"T{i}" for i in range(tok_rank - 1)) + " H"
+        sc_axes = " ".join(f"T{i}" for i in range(tok_rank - 1)) + " Hs"
         tw_axes = " ".join(f"W{i}" for i in range(tw_rank - 1)) + " topk"
-        return f"EPL hm, {idx_axes}, {tok_axes}, {tw_axes} -> EPL recv_pr H, EPL recv_pr, EPL hm"
+        return (
+            f"EPL hm, {idx_axes}, {tok_axes}, {sc_axes}, {tw_axes} -> EPL recv_pr H, EPL recv_pr"
+            " Hs, EPL recv_pr, EPL hm"
+        )
 
 
 register_primitive(EpDispatchPrimitive)
@@ -628,7 +730,7 @@ class EpPrepareAndDispatchPrimitive(BasePrimitive):
 
     name = "te_ep_prepare_and_dispatch_ffi"
     multiple_results = True
-    impl_static_args = (3, 4, 5, 6, 7, 8)  # top_k, dispatch_output_per_expert_alignment,
+    impl_static_args = (4, 5, 6, 7, 8, 9)  # top_k, dispatch_output_per_expert_alignment,
     #                                     topk_idx_dtype, recv_capacity_per_rank, is_outer,
     #                                     resource_axes
     inner_primitive = None
@@ -638,6 +740,7 @@ class EpPrepareAndDispatchPrimitive(BasePrimitive):
     def abstract(
         topk_idx_aval,
         tokens_aval,
+        tokens_scale_inv_aval,
         topk_weights_aval,
         *,
         top_k,
@@ -652,6 +755,7 @@ class EpPrepareAndDispatchPrimitive(BasePrimitive):
         assert (
             len(tokens_aval.shape) >= 2
         ), f"tokens must be at least 2D [..., H], got shape {tokens_aval.shape}"
+        _check_token_scale_aval(tokens_aval, tokens_scale_inv_aval)
         cfg = get_ep_config()
         handle_mem_size = int(
             transformer_engine_jax.ep_handle_mem_size(
@@ -663,6 +767,7 @@ class EpPrepareAndDispatchPrimitive(BasePrimitive):
         recv_tokens_aval = jax.core.ShapedArray(
             leading + (recv_capacity_per_rank, tokens_aval.shape[-1]), tok_dtype
         )
+        recv_scale_inv_aval = _recv_scale_aval(tokens_aval, leading, recv_capacity_per_rank)
         recv_topk_weights_aval = jax.core.ShapedArray(
             leading + (recv_capacity_per_rank,), jnp.float32
         )
@@ -671,6 +776,7 @@ class EpPrepareAndDispatchPrimitive(BasePrimitive):
         handle_mem_aval = jax.core.ShapedArray(leading + (handle_mem_size,), jnp.uint8)
         return (
             recv_tokens_aval,
+            recv_scale_inv_aval,
             recv_topk_weights_aval,
             token_counts_aval,
             total_recv_tokens_aval,
@@ -689,6 +795,7 @@ class EpPrepareAndDispatchPrimitive(BasePrimitive):
         ctx,
         topk_idx,
         tokens,
+        tokens_scale_inv,
         topk_weights,
         *,
         top_k,
@@ -704,6 +811,7 @@ class EpPrepareAndDispatchPrimitive(BasePrimitive):
             ctx,
             topk_idx,
             tokens,
+            tokens_scale_inv,
             topk_weights,
             top_k=int(top_k),
             dispatch_output_per_expert_alignment=int(dispatch_output_per_expert_alignment),
@@ -714,6 +822,7 @@ class EpPrepareAndDispatchPrimitive(BasePrimitive):
     def impl(
         topk_idx,
         tokens,
+        tokens_scale_inv,
         topk_weights,
         top_k,
         dispatch_output_per_expert_alignment,
@@ -727,6 +836,7 @@ class EpPrepareAndDispatchPrimitive(BasePrimitive):
             EpPrepareAndDispatchPrimitive.inner_primitive.bind(
                 topk_idx,
                 tokens,
+                tokens_scale_inv,
                 topk_weights,
                 top_k=top_k,
                 dispatch_output_per_expert_alignment=dispatch_output_per_expert_alignment,
@@ -765,7 +875,7 @@ class EpPrepareAndDispatchPrimitive(BasePrimitive):
     ):
         del is_outer, result_infos
         tokens_spec = arg_infos[1].sharding.spec
-        ok, ep_axis, outer_axes = _leading_axis_ok(tokens_spec, resource_axes)
+        ok, ep_axis, outer_axes = _leading_axis_ok(tokens_spec, resource_axes, mesh)
         if not ok:
             raise NotImplementedError(
                 "EpPrepareAndDispatch: tokens leading dim must include ep_resource"
@@ -773,20 +883,23 @@ class EpPrepareAndDispatchPrimitive(BasePrimitive):
                 f" hidden dim replicated; got spec={tokens_spec}."
             )
         idx_spec = arg_infos[0].sharding.spec
-        tw_spec = arg_infos[2].sharding.spec
+        tw_spec = arg_infos[3].sharding.spec
         if idx_spec[0] != tokens_spec[0] or tw_spec[0] != tokens_spec[0]:
             raise NotImplementedError(
                 "EpPrepareAndDispatch: topk_idx, tokens, topk_weights must share the leading"
                 f" axis; got topk_idx={idx_spec}, tokens={tokens_spec}, topk_weights={tw_spec}."
             )
         leading_sharding = NamedSharding(mesh, PartitionSpec(tokens_spec[0]))
-        arg_shardings = tuple(a.sharding for a in arg_infos)
-        out_shardings = (leading_sharding,) * 5
+        arg_shardings = list(a.sharding for a in arg_infos)
+        arg_shardings[2] = leading_sharding  # tokens_scale_inv follows tokens
+        arg_shardings = tuple(arg_shardings)
+        out_shardings = (leading_sharding,) * 6
 
-        def sharded_impl(topk_idx, tokens, topk_weights):
+        def sharded_impl(topk_idx, tokens, tokens_scale_inv, topk_weights):
             return EpPrepareAndDispatchPrimitive.impl(
                 topk_idx,
                 tokens,
+                tokens_scale_inv,
                 topk_weights,
                 top_k,
                 dispatch_output_per_expert_alignment,
@@ -805,13 +918,14 @@ class EpPrepareAndDispatchPrimitive(BasePrimitive):
         value_types = args[-2]
         idx_rank = len(value_types[0].shape)
         tok_rank = len(value_types[1].shape)
-        tw_rank = len(value_types[2].shape)
+        tw_rank = len(value_types[3].shape)
         idx_axes = " ".join(f"I{i}" for i in range(idx_rank - 1)) + " topk_in"
         tok_axes = " ".join(f"T{i}" for i in range(tok_rank - 1)) + " H"
+        sc_axes = " ".join(f"T{i}" for i in range(tok_rank - 1)) + " Hs"
         tw_axes = " ".join(f"W{i}" for i in range(tw_rank - 1)) + " topk"
         return (
-            f"{idx_axes}, {tok_axes}, {tw_axes} -> EPL recv_pr H, EPL recv_pr, EPL nle, EPL trt,"
-            " EPL hm"
+            f"{idx_axes}, {tok_axes}, {sc_axes}, {tw_axes} -> EPL recv_pr H, EPL recv_pr Hs,"
+            " EPL recv_pr, EPL nle, EPL trt, EPL hm"
         )
 
 
@@ -851,7 +965,14 @@ class EpCombinePrimitive(BasePrimitive):
 
     name = "te_ep_combine_ffi"
     multiple_results = False
-    impl_static_args = (2, 3, 4, 5, 6, 7)  # top_k, dispatch_output_per_expert_alignment,
+    impl_static_args = (
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+    )  # top_k, dispatch_output_per_expert_alignment,
     #                                     topk_idx_dtype, out_leading_shape, out_partition_spec, resource_axes
     inner_primitive = None
     outer_primitive = None
@@ -1003,7 +1124,14 @@ class EpDispatchBwdPrimitive(BasePrimitive):
 
     name = "te_ep_dispatch_bwd_ffi"
     multiple_results = True
-    impl_static_args = (3, 4, 5, 6, 7, 8)  # top_k, dispatch_output_per_expert_alignment,
+    impl_static_args = (
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+    )  # top_k, dispatch_output_per_expert_alignment,
     #                                     topk_idx_dtype, out_leading_shape, out_partition_spec, resource_axes
     inner_primitive = None
     outer_primitive = None
@@ -1177,7 +1305,14 @@ class EpCombineBwdPrimitive(BasePrimitive):
 
     name = "te_ep_combine_bwd_ffi"
     multiple_results = False
-    impl_static_args = (2, 3, 4, 5, 6, 7)  # top_k, dispatch_output_per_expert_alignment,
+    impl_static_args = (
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+    )  # top_k, dispatch_output_per_expert_alignment,
     #                                     topk_idx_dtype, recv_capacity_per_rank, is_outer, resource_axes
     inner_primitive = None
     outer_primitive = None
@@ -1339,14 +1474,21 @@ def _ep_prepare(cfg: EpLayerConfig, topk_idx):
 
 @_on_collective_stream
 def _ep_dispatch_fwd(
-    cfg: EpLayerConfig, handle_mem, topk_idx, tokens, topk_weights, recv_capacity_per_rank
+    cfg: EpLayerConfig,
+    handle_mem,
+    topk_idx,
+    tokens,
+    tokens_scale_inv,
+    topk_weights,
+    recv_capacity_per_rank,
 ):
     """Scatter tokens and weights to expert ranks; returns
-    ``(recv_tokens, recv_topk_weights, handle_mem)``."""
+    ``(recv_tokens, recv_scale_inv, recv_topk_weights, handle_mem)``."""
     return EpDispatchPrimitive.outer_primitive.bind(
         handle_mem,
         topk_idx,
         tokens,
+        tokens_scale_inv,
         topk_weights,
         top_k=int(cfg.top_k),
         dispatch_output_per_expert_alignment=int(cfg.dispatch_output_per_expert_alignment),
@@ -1369,7 +1511,12 @@ def ep_prepare(cfg: EpLayerConfig, topk_idx):
 
 
 def ep_dispatch_fwd(
-    cfg: EpLayerConfig, handle_mem, topk_idx, tokens, topk_weights, recv_capacity_per_rank
+    cfg: EpLayerConfig,
+    handle_mem,
+    topk_idx,
+    tokens,
+    topk_weights,
+    recv_capacity_per_rank,
 ):
     """Deprecated: use ``ep_prepare_and_dispatch_fwd``. Planned for removal in January 2027."""
     warnings.warn(
@@ -1378,7 +1525,210 @@ def ep_dispatch_fwd(
         DeprecationWarning,
         stacklevel=2,
     )
-    return _ep_dispatch_fwd(cfg, handle_mem, topk_idx, tokens, topk_weights, recv_capacity_per_rank)
+    recv_tokens, _, recv_topk_weights, handle_mem = _ep_dispatch_fwd(
+        cfg,
+        handle_mem,
+        topk_idx,
+        tokens,
+        empty_token_scale(tokens),
+        topk_weights,
+        recv_capacity_per_rank,
+    )
+    return recv_tokens, recv_topk_weights, handle_mem
+
+
+class _EpLocalPermuteHandle(NamedTuple):
+    """JAX-array state carried between the EP=1 dispatch/combine calls."""
+
+    sorted_indices: jax.Array
+    selected_experts: jax.Array
+    padded_positions: jax.Array
+
+
+def _ep1_local_dispatch(cfg, topk_idx, tokens, tokens_scale_inv, topk_weights):
+    """Dispatch independently within every outer DP/FSDP shard for EP=1.
+
+    Each group's receive buffer holds the dropless bound for its own token
+    count, so the bootstrap's ``recv_capacity_per_rank`` does not apply.
+    """
+    # Import lazily: permutation.py and moe.py depend on cpp_extensions and importing
+    # them at module initialization would create a cycle.
+    from ..moe import get_moe_recv_capacity_per_rank
+    from ..permutation import pure_jax_token_dispatch
+
+    ep_cfg = get_ep_config()
+    # One group per DP x FSDP shard; combine and the backward ops read the count from the handle.
+    num_groups = get_mesh_axis_size(_capture_ep_resource_axes()[1])
+    hidden_size = tokens.shape[-1]
+    grouped_tokens = tokens.reshape(num_groups, -1, hidden_size)
+    # Explicit shape: the non-MXFP8 placeholder has zero scale columns.
+    grouped_scales = tokens_scale_inv.reshape(
+        grouped_tokens.shape[:-1] + tokens_scale_inv.shape[-1:]
+    )
+    grouped_experts = topk_idx.reshape(num_groups, -1, cfg.top_k)
+    grouped_weights = topk_weights.reshape(num_groups, -1, cfg.top_k)
+    alignment = max(cfg.dispatch_output_per_expert_alignment, 1)
+    recv_capacity = get_moe_recv_capacity_per_rank(
+        num_experts=ep_cfg.num_experts,
+        num_experts_per_tok=cfg.top_k,
+        max_tokens_per_rank=grouped_tokens.shape[1],
+        ep_size=1,
+        alignment=alignment,
+    )
+
+    def dispatch_one(local_tokens, local_scales, local_experts, local_weights):
+        permuted, state, group_sizes = pure_jax_token_dispatch(
+            local_tokens,
+            local_experts,
+            num_experts=ep_cfg.num_experts,
+            num_experts_per_tok=cfg.top_k,
+            align_size=0,
+        )
+        aligned_group_sizes = ((group_sizes + alignment - 1) // alignment) * alignment
+        source_offsets = jnp.concatenate(
+            [jnp.zeros((1,), dtype=group_sizes.dtype), jnp.cumsum(group_sizes)[:-1]]
+        )
+        target_offsets = jnp.concatenate(
+            [
+                jnp.zeros((1,), dtype=aligned_group_sizes.dtype),
+                jnp.cumsum(aligned_group_sizes)[:-1],
+            ]
+        )
+        flat_experts = local_experts.reshape(-1)
+        sorted_experts = flat_experts[state.sorted_indices]
+        padded_positions = (
+            target_offsets[sorted_experts]
+            + jnp.arange(state.num_real_tokens, dtype=target_offsets.dtype)
+            - source_offsets[sorted_experts]
+        )
+        recv_tokens = (
+            jnp.zeros(
+                (recv_capacity, local_tokens.shape[-1]),
+                dtype=local_tokens.dtype,
+            )
+            .at[padded_positions]
+            .set(permuted)
+        )
+        # Each scale row follows its token's top_k copies. E8M0 has no zero, so padding rows,
+        # whose data is zero, get a unit scale.
+        recv_scale_inv = (
+            jnp.ones((recv_capacity, local_scales.shape[-1]), dtype=local_scales.dtype)
+            .at[padded_positions]
+            .set(local_scales[state.sorted_indices // cfg.top_k])
+        )
+        permuted_weights = local_weights.reshape(-1)[state.sorted_indices]
+        recv_weights = (
+            jnp.zeros((recv_capacity,), dtype=local_weights.dtype)
+            .at[padded_positions]
+            .set(permuted_weights)
+        )
+        return (
+            recv_tokens,
+            recv_scale_inv,
+            recv_weights,
+            aligned_group_sizes,
+            jnp.sum(aligned_group_sizes, keepdims=True).astype(jnp.int32),
+            state.sorted_indices,
+            padded_positions,
+        )
+
+    (
+        recv_tokens,
+        recv_scale_inv,
+        recv_weights,
+        token_counts,
+        total_recv_tokens,
+        sorted_indices,
+        padded_positions,
+    ) = jax.vmap(dispatch_one)(grouped_tokens, grouped_scales, grouped_experts, grouped_weights)
+    handle = _EpLocalPermuteHandle(sorted_indices, grouped_experts, padded_positions)
+    return recv_tokens, recv_scale_inv, recv_weights, token_counts, total_recv_tokens, handle
+
+
+def _ep1_local_combine(cfg, handle, expert_out, num_local_tokens):
+    """Undo an EP=1 local dispatch and sum the already-weighted top-k rows."""
+    from ..permutation import PureJaxPermState, pure_jax_token_combine
+
+    num_groups = handle.sorted_indices.shape[0]
+    output_leading = _normalize_leading_shape(num_local_tokens)
+    local_tokens = int(np.prod(output_leading)) // num_groups
+    num_real_tokens = local_tokens * cfg.top_k
+    grouped_output = expert_out.reshape(num_groups, expert_out.shape[-2], expert_out.shape[-1])
+    weights = jnp.ones((local_tokens, cfg.top_k), dtype=expert_out.dtype)
+
+    def combine_one(local_output, sorted_indices, padded_positions):
+        state = PureJaxPermState(sorted_indices, num_real_tokens, 0)
+        return pure_jax_token_combine(
+            local_output[padded_positions],
+            state,
+            weights,
+            num_experts_per_tok=cfg.top_k,
+            batch_size=local_tokens,
+            sequence_length=1,
+        ).reshape(local_tokens, expert_out.shape[-1])
+
+    output = jax.vmap(combine_one)(grouped_output, handle.sorted_indices, handle.padded_positions)
+    return output.reshape(*output_leading, expert_out.shape[-1])
+
+
+def _ep1_local_combine_bwd(cfg, handle, grad, recv_capacity_per_rank):
+    """The combine transpose is the same local permutation as dispatch."""
+    from ..permutation import pure_jax_token_dispatch
+
+    num_groups = handle.sorted_indices.shape[0]
+    grouped_grad = grad.reshape(num_groups, -1, grad.shape[-1])
+
+    def dispatch_one(local_grad, local_experts):
+        permuted, _state, _group_sizes = pure_jax_token_dispatch(
+            local_grad,
+            local_experts,
+            num_experts=get_ep_config().num_experts,
+            num_experts_per_tok=cfg.top_k,
+            align_size=0,
+        )
+        return permuted
+
+    compact = jax.vmap(dispatch_one)(grouped_grad, handle.selected_experts)
+    output = jnp.zeros((num_groups, recv_capacity_per_rank, grad.shape[-1]), dtype=grad.dtype)
+    return output.at[jnp.arange(num_groups)[:, None], handle.padded_positions].set(compact)
+
+
+def _ep1_local_dispatch_bwd(cfg, handle, grad, grad_weights, num_local_tokens):
+    """Undo the two local dispatch permutations."""
+    from ..permutation import PureJaxPermState, pure_jax_token_combine
+
+    num_groups = handle.sorted_indices.shape[0]
+    output_leading = _normalize_leading_shape(num_local_tokens)
+    local_tokens = int(np.prod(output_leading)) // num_groups
+    num_real_tokens = local_tokens * cfg.top_k
+    grouped_grad = grad.reshape(num_groups, grad.shape[-2], grad.shape[-1])
+    grouped_weight_grad = grad_weights.reshape(num_groups, grad_weights.shape[-1])
+    weights = jnp.ones((local_tokens, cfg.top_k), dtype=grad.dtype)
+
+    def combine_one(local_grad, local_weight_grad, sorted_indices, padded_positions):
+        state = PureJaxPermState(sorted_indices, num_real_tokens, 0)
+        grad_tokens = pure_jax_token_combine(
+            local_grad[padded_positions],
+            state,
+            weights,
+            num_experts_per_tok=cfg.top_k,
+            batch_size=local_tokens,
+            sequence_length=1,
+        ).reshape(local_tokens, grad.shape[-1])
+        inverse = jnp.argsort(sorted_indices)
+        grad_topk = local_weight_grad[padded_positions][inverse]
+        return grad_tokens, grad_topk.reshape(local_tokens, cfg.top_k)
+
+    grad_tokens, grad_topk = jax.vmap(combine_one)(
+        grouped_grad,
+        grouped_weight_grad,
+        handle.sorted_indices,
+        handle.padded_positions,
+    )
+    return (
+        grad_tokens.reshape(*output_leading, grad.shape[-1]),
+        grad_topk.reshape(*output_leading, cfg.top_k),
+    )
 
 
 _fused_prepare_dispatch = None
@@ -1398,13 +1748,15 @@ def _fused_prepare_dispatch_enabled():
 
 @_on_collective_stream
 def _ep_fused_prepare_and_dispatch_fwd(
-    cfg: EpLayerConfig, topk_idx, tokens, topk_weights, recv_capacity_per_rank
+    cfg: EpLayerConfig, topk_idx, tokens, tokens_scale_inv, topk_weights, recv_capacity_per_rank
 ):
     """Fused prepare + dispatch; returns
-    ``(recv_tokens, recv_topk_weights, token_counts, total_recv_tokens, handle_mem)``."""
+    ``(recv_tokens, recv_scale_inv, recv_topk_weights, token_counts, total_recv_tokens,
+    handle_mem)``."""
     return EpPrepareAndDispatchPrimitive.outer_primitive.bind(
         topk_idx,
         tokens,
+        tokens_scale_inv,
         topk_weights,
         top_k=int(cfg.top_k),
         dispatch_output_per_expert_alignment=int(cfg.dispatch_output_per_expert_alignment),
@@ -1416,29 +1768,98 @@ def _ep_fused_prepare_and_dispatch_fwd(
 
 
 def ep_prepare_and_dispatch_fwd(
-    cfg: EpLayerConfig, topk_idx, tokens, topk_weights, recv_capacity_per_rank
+    cfg: EpLayerConfig,
+    topk_idx,
+    tokens: Union[jnp.ndarray, ScaledTensor1x],
+    topk_weights,
+    recv_capacity_per_rank,
 ):
     """Prepare + dispatch; returns
     ``(recv_tokens, recv_topk_weights, token_counts, total_recv_tokens, handle_mem)``.
 
+    ``tokens`` is a high-precision array or a rowwise MXFP8 ``ScaledTensor1x`` with compact
+    (unswizzled) scales; ``recv_tokens`` has the same kind as ``tokens``.
+
     Fused or unfused per NVTE_EP_FUSED_PREPARE_DISPATCH.
     """
+    tokens_in = tokens
+    if isinstance(tokens, ScaledTensor1x):
+        tokens, tokens_scale_inv = tokens.data, tokens.scale_inv
+    else:
+        tokens_scale_inv = empty_token_scale(tokens)
+    outputs = _ep_prepare_and_dispatch_fwd(
+        cfg, topk_idx, tokens, tokens_scale_inv, topk_weights, recv_capacity_per_rank
+    )
+    recv_tokens, recv_scale_inv, *rest = outputs
+    if isinstance(tokens_in, ScaledTensor1x):
+        # Dispatch output is always rank-3, so the scale boundary is the last axis.
+        recv_tokens = ScaledTensorFactory.create_1x(
+            recv_tokens,
+            recv_scale_inv,
+            scaling_mode=tokens_in.scaling_mode,
+            dq_dtype=tokens_in.dq_dtype,
+            data_layout=tokens_in.data_layout,
+            flatten_axis=-1,
+        )
+    return (recv_tokens, *rest)
+
+
+def _ep_prepare_and_dispatch_fwd(
+    cfg: EpLayerConfig, topk_idx, tokens, tokens_scale_inv, topk_weights, recv_capacity_per_rank
+):
+    """Prepare + dispatch on raw arrays; returns
+    ``(recv_tokens, recv_scale_inv, recv_topk_weights, token_counts, total_recv_tokens,
+    handle_mem)``.
+
+    Fused or unfused per NVTE_EP_FUSED_PREPARE_DISPATCH.
+    """
+    if get_ep_config().ep_size == 1:
+        return _ep1_local_dispatch(cfg, topk_idx, tokens, tokens_scale_inv, topk_weights)
     if _fused_prepare_dispatch_enabled():
         return _ep_fused_prepare_and_dispatch_fwd(
-            cfg, topk_idx, tokens, topk_weights, recv_capacity_per_rank
+            cfg, topk_idx, tokens, tokens_scale_inv, topk_weights, recv_capacity_per_rank
         )
     token_counts, total_recv_tokens, handle_mem = _ep_prepare(cfg, topk_idx)
-    recv_tokens, recv_topk_weights, handle_mem = _ep_dispatch_fwd(
-        cfg, handle_mem, topk_idx, tokens, topk_weights, recv_capacity_per_rank
+    recv_tokens, recv_scale_inv, recv_topk_weights, handle_mem = _ep_dispatch_fwd(
+        cfg,
+        handle_mem,
+        topk_idx,
+        tokens,
+        tokens_scale_inv,
+        topk_weights,
+        recv_capacity_per_rank,
     )
-    return recv_tokens, recv_topk_weights, token_counts, total_recv_tokens, handle_mem
+    return (
+        recv_tokens,
+        recv_scale_inv,
+        recv_topk_weights,
+        token_counts,
+        total_recv_tokens,
+        handle_mem,
+    )
+
+
+def ep_combine_fwd(
+    cfg: EpLayerConfig,
+    handle_mem,
+    expert_out,
+    num_local_tokens,
+    out_partition_spec=None,
+):
+    """Gather expert outputs back to home ranks. expert_out is pre-weighted."""
+    if get_ep_config().ep_size == 1:
+        return _ep1_local_combine(cfg, handle_mem, expert_out, num_local_tokens)
+    return _ep_combine_fwd_nccl(cfg, handle_mem, expert_out, num_local_tokens, out_partition_spec)
 
 
 @_on_collective_stream
-def ep_combine_fwd(
-    cfg: EpLayerConfig, handle_mem, expert_out, num_local_tokens, out_partition_spec=None
+def _ep_combine_fwd_nccl(
+    cfg: EpLayerConfig,
+    handle_mem,
+    expert_out,
+    num_local_tokens,
+    out_partition_spec=None,
 ):
-    """Gather expert outputs back to home ranks. expert_out is pre-weighted."""
     out_leading = _normalize_leading_shape(num_local_tokens)
     return EpCombinePrimitive.outer_primitive.bind(
         handle_mem,
@@ -1452,7 +1873,6 @@ def ep_combine_fwd(
     )
 
 
-@_on_collective_stream
 def ep_dispatch_bwd(
     cfg: EpLayerConfig,
     handle_mem,
@@ -1462,6 +1882,27 @@ def ep_dispatch_bwd(
     out_partition_spec=None,
 ):
     """Backward of dispatch; returns (grad_tokens, grad_topk_weights)."""
+    if get_ep_config().ep_size == 1:
+        return _ep1_local_dispatch_bwd(cfg, handle_mem, grad, g_recv_topk_weights, num_local_tokens)
+    return _ep_dispatch_bwd_nccl(
+        cfg,
+        handle_mem,
+        grad,
+        g_recv_topk_weights,
+        num_local_tokens,
+        out_partition_spec,
+    )
+
+
+@_on_collective_stream
+def _ep_dispatch_bwd_nccl(
+    cfg,
+    handle_mem,
+    grad,
+    g_recv_topk_weights,
+    num_local_tokens,
+    out_partition_spec=None,
+):
     out_leading = _normalize_leading_shape(num_local_tokens)
     return EpDispatchBwdPrimitive.outer_primitive.bind(
         handle_mem,
@@ -1476,9 +1917,19 @@ def ep_dispatch_bwd(
     )
 
 
-@_on_collective_stream
 def ep_combine_bwd(cfg: EpLayerConfig, handle_mem, grad, recv_capacity_per_rank):
-    """Backward of combine; returns grad_expert_out [num_procs, recv_capacity_per_rank, H]."""
+    """Backward of combine; returns grad_expert_out [num_procs, recv_capacity_per_rank, H].
+
+    Pass the dispatch output's row count (``recv_tokens.shape[-2]``), which at EP=1 is
+    the local dropless bound rather than the bootstrap capacity.
+    """
+    if get_ep_config().ep_size == 1:
+        return _ep1_local_combine_bwd(cfg, handle_mem, grad, recv_capacity_per_rank)
+    return _ep_combine_bwd_nccl(cfg, handle_mem, grad, recv_capacity_per_rank)
+
+
+@_on_collective_stream
+def _ep_combine_bwd_nccl(cfg, handle_mem, grad, recv_capacity_per_rank):
     return EpCombineBwdPrimitive.outer_primitive.bind(
         handle_mem,
         grad,

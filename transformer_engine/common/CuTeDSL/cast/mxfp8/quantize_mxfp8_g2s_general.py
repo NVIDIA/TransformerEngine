@@ -29,7 +29,7 @@ from typing import Optional, Type
 import cutlass
 from cutlass import cute
 from cutlass import pipeline
-from cutlass import Boolean, Float32, Int32, Int64, Uint16, Uint32, Uint8
+from cutlass import Boolean, Float32, Float8E8M0FNU, Int32, Int64, Uint16, Uint32, Uint8
 from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 
 from transformer_engine.common.CuTeDSL.utils import (
@@ -61,18 +61,65 @@ from transformer_engine.common.CuTeDSL.utils_fp8 import (
     mul_f32x2_cvt_f32x4_to_fp8x4,
     mul_f32x2_cvt_packed16x4_to_fp8x4,
 )
+
 from .quantize_mxfp8_common import (
     CUTEDSL_DEBUG_LOGGING,
     MXFP8QuantizeConfig,
     MXFP8QuantizeKernelBase,
     MXFP8_BLOCK_SCALING_SIZE,
-    SUPPORTED_ACTIVATIONS,
-    SUPPORTED_DACTIVATIONS,
+    activation_op,
+    dactivation_op,
     SYM_N_DIVISIBILITY,
     THREADS_PER_WARP,
     derive_swizzled_scale_layout,
     noop_flag_is_set,
 )
+
+
+@cute.jit
+def reduce_rowwise_dbias(
+    sDbias: cute.Tensor,
+    tidx: Int32,
+    rowwise_dbias_acc: cute.Tensor,
+    TILE_ROWS: cutlass.Constexpr[int],
+    TILE_COLS: cutlass.Constexpr[int],
+):
+    """Reduce per-thread rowwise partial sums to one sum per column using shared memory."""
+    # rowwise_dbias_acc is in _quantize_rowwise_mxfp8's rotated wave order; these must match its
+    # constants.
+    PACK_SIZE = 4
+    THREADS_PER_BANK = 32 * 4 // MXFP8_BLOCK_SCALING_SIZE
+    _, tv_layout_dbias_write = cute.make_layout_tv(
+        thr_layout=cute.make_layout(
+            (TILE_ROWS, TILE_COLS // MXFP8_BLOCK_SCALING_SIZE),
+            stride=(TILE_COLS // MXFP8_BLOCK_SCALING_SIZE, 1),
+        ),
+        val_layout=cute.make_layout(
+            (1, MXFP8_BLOCK_SCALING_SIZE), stride=(MXFP8_BLOCK_SCALING_SIZE, 1)
+        ),
+    )
+    sDbias_write = cute.composition(sDbias, tv_layout_dbias_write)
+    # Undo the bank-conflict rotation used when accumulating the per-thread sums.
+    bank_group = (tidx % THREADS_PER_WARP) // THREADS_PER_BANK
+    offset = bank_group * PACK_SIZE
+    for w in cutlass.range_constexpr(MXFP8_BLOCK_SCALING_SIZE // PACK_SIZE):
+        start = (w * PACK_SIZE + offset) % MXFP8_BLOCK_SCALING_SIZE
+        for i in cutlass.range_constexpr(PACK_SIZE):
+            # All threads write their per-thread partial sum results to the shared buffer.
+            sDbias_write[(tidx, start + i)] = rowwise_dbias_acc[w * PACK_SIZE + i]
+    cute.arch.sync_threads()
+    # All threads reduce the cross-thread partial sums to the per-block partial sum.
+    _, tv_layout_dbias_reduce = cute.make_layout_tv(
+        thr_layout=cute.make_layout((1, TILE_COLS), stride=(TILE_COLS, 1)),
+        val_layout=cute.make_layout((TILE_ROWS, 1), stride=(1, 1)),
+    )
+    sDbias_reduce = cute.composition(sDbias, tv_layout_dbias_reduce)
+    # make_layout_tv yields a (thread, value) layout: thread=tidx -> column tidx,
+    # value=i -> row i. So index [tidx, i] (thread first), summing the column's rows.
+    block_dbias = Float32(0.0)
+    for i in cutlass.range_constexpr(TILE_ROWS):
+        block_dbias += sDbias_reduce[tidx, i]
+    return block_dbias
 
 
 @cute.jit
@@ -82,11 +129,12 @@ def _quantize_rowwise_mxfp8(
     sO_row_tile: cute.Tensor,  # (TILE_Y, TILE_X) fp8 smem view (rowwise FP8 output)
     mS_row_stage: cute.Tensor,  # rowwise scale tensor (1D swizzled, or 2D linear)
     MAX_NORM_RCP: cutlass.Constexpr[float],
-    tile_row_start: Int32,  # global row index of this stage's row 0
-    tile_col_start: Int32,  # global col index of this CTA's col 0
-    M: Int32,
-    N: Int32,
+    tile_row_start: Int32 | Int64,  # global row index of this stage's row 0
+    tile_col_start: Int32 | Int64,  # global col index of this CTA's col 0
+    M: Int32 | Int64,
+    N: Int32 | Int64,
     ACTIVATION: cutlass.Constexpr[str | None],
+    ACTIVATION_TABLE: cutlass.Constexpr[str],
     DTYPE: cutlass.Constexpr[Type[cutlass.Numeric]],
     FP8_DTYPE: cutlass.Constexpr[Type[cutlass.Numeric]],
     TILE_X: cutlass.Constexpr[int],
@@ -97,6 +145,9 @@ def _quantize_rowwise_mxfp8(
     WITH_DACT: cutlass.Constexpr[bool] = False,
     WITH_DBIAS: cutlass.Constexpr[bool] = False,
     dbias_acc: Optional[cute.Tensor] = None,  #  only needed when WITH_DBIAS is True
+    # Write 0 to the scales of col-blocks past N instead of skipping them, so the padding of the
+    # scale row is zeroed (mirrors group_quantize_mxfp8.cuh).
+    ZERO_OOB_SCALES: cutlass.Constexpr[bool] = False,
 ):
     """Quantize one SMEM tile rowwise to MXFP8 (per-row 32-elt block scales); returns the tile amax."""
     tidx, _, _ = cute.arch.thread_idx()
@@ -210,14 +261,14 @@ def _quantize_rowwise_mxfp8(
 
         if cutlass.const_expr(WITH_DACT):
             # Backward: out = grad · act'(act_input). sX is grad, sA is act_input.
-            dop = SUPPORTED_DACTIVATIONS[ACTIVATION]
+            dop = dactivation_op(ACTIVATION, ACTIVATION_TABLE)
             sA_thread = cute.composition(sActInput_tile, tv_layout)[tidx, None]
             sA_thread_rw = cute.make_tensor(
                 sA_thread.iterator,
                 cute.make_layout((1, MXFP8_BLOCK_SCALING_SIZE), stride=(0, 1)),
             )
         elif cutlass.const_expr(WITH_ACT):
-            op = SUPPORTED_ACTIVATIONS[ACTIVATION]
+            op = activation_op(ACTIVATION, ACTIVATION_TABLE)
 
         if cutlass.const_expr(is_packed16(DTYPE) and ACTIVATION is not None):
             truncate_f32 = truncate_f32_f16 if DTYPE is cutlass.Float16 else truncate_f32_bf16
@@ -306,6 +357,11 @@ def _quantize_rowwise_mxfp8(
         scale_col_first_elt = tile_col_start + (tidx % CTA_THREADS_X) * MXFP8_BLOCK_SCALING_SIZE
         if scale_row < M and scale_col_first_elt < N:
             mS_row_stage[(tidx // CTA_THREADS_X, tidx % CTA_THREADS_X)] = biased_exp_r
+        if cutlass.const_expr(ZERO_OOB_SCALES):
+            if scale_row < M and scale_col_first_elt >= N:
+                mS_row_stage[(tidx // CTA_THREADS_X, tidx % CTA_THREADS_X)] = Uint8(0).bitcast(
+                    Float8E8M0FNU
+                )
 
     inv_scale_r = exp2f_rcp(biased_exp_r)  # f32 reciprocal of the scale
     scale_2x = pack_f32x2(inv_scale_r, inv_scale_r)
@@ -336,14 +392,14 @@ def _quantize_colwise_mxfp8(
     sO_col_tile: cute.Tensor,  # (TILE_Y, TILE_X) fp8 smem view (colwise FP8 output)
     mS_col_stage: cute.Tensor,  # colwise scale tensor (1D swizzled, or 2D linear)
     MAX_NORM_RCP: cutlass.Constexpr[float],
-    tile_row_start: Int32,  # global row index of this stage's row 0
-    tile_col_start: Int32,  # global col index of this CTA's col 0
-    M: Int32,
-    N: Int32,
+    tile_row_start: Int32 | Int64,  # global row index of this stage's row 0
+    tile_col_start: Int32 | Int64,  # global col index of this CTA's col 0
+    M: Int32 | Int64,
+    N: Int32 | Int64,
     ACTIVATION: cutlass.Constexpr[str | None],
+    ACTIVATION_TABLE: cutlass.Constexpr[str],
     DTYPE: cutlass.Constexpr[Type[cutlass.Numeric]],
     FP8_DTYPE: cutlass.Constexpr[Type[cutlass.Numeric]],
-    SWIZZLE: cutlass.Constexpr[bool],
     TILE_X: cutlass.Constexpr[int],
     TILE_Y: cutlass.Constexpr[int],  # pylint: disable=unused-argument  # kept for API consistency
     SKIP_INPUT_MASKING: cutlass.Constexpr[bool] = False,
@@ -352,8 +408,13 @@ def _quantize_colwise_mxfp8(
     WITH_DACT: cutlass.Constexpr[bool] = False,
     WITH_DBIAS: cutlass.Constexpr[bool] = False,
     CACHE_ACTIVATION: cutlass.Constexpr[bool] = False,  # cache post-activation values to sX_tile
+    # Write 0 to the scales of columns past N instead of skipping them, so the padding of the
+    # scale row is zeroed (mirrors group_quantize_mxfp8.cuh).
+    ZERO_OOB_SCALES: cutlass.Constexpr[bool] = False,
+    dbias_running: Float32 = 0.0,  # the column's dbias sum over the CTA's earlier stages
 ):
-    """Quantize one SMEM tile colwise to MXFP8 (per-column 32-elt block scales); returns (amax, dbias_partial)."""
+    """Quantize one SMEM tile colwise to MXFP8 (per-column 32-elt block scales); returns (amax, dbias),
+    dbias being dbias_running plus this stage's rows, added in row order."""
     tidx, _, _ = cute.arch.thread_idx()
 
     _, tv_layout = cute.make_layout_tv(
@@ -372,7 +433,8 @@ def _quantize_colwise_mxfp8(
     FUSE_RELU = cutlass.const_expr(ACTIVATION == "relu") and not WITH_DBIAS
     # Keep input in half precision format if possible
     USE_HALF_PRECISION = is_packed16(DTYPE) and (ACTIVATION is None or FUSE_RELU)
-    dbias_partial = Float32(0.0)
+    # One running sum down the column across the stages, as the CUDA kernels add the chunk's rows.
+    dbias_partial = Float32(dbias_running)
 
     if cutlass.const_expr(USE_HALF_PRECISION):
         max_scalar = max_scalar_f16 if DTYPE is cutlass.Float16 else max_scalar_bf16
@@ -412,12 +474,12 @@ def _quantize_colwise_mxfp8(
             rX_thread_f32[i] = Float32(sX_thread[i])
         # Apply activation (fwd) or grad·act'(act_input) (bwd dact) in f32.
         if cutlass.const_expr(WITH_DACT):
-            dop = SUPPORTED_DACTIVATIONS[ACTIVATION]
+            dop = dactivation_op(ACTIVATION, ACTIVATION_TABLE)
             sA_thread = cute.composition(sActInput_tile, tv_layout)[tidx, None]
             for i in cutlass.range_constexpr(MXFP8_BLOCK_SCALING_SIZE):
                 rX_thread_f32[i] = rX_thread_f32[i] * dop(Float32(sA_thread[i]))
         elif cutlass.const_expr(WITH_ACT):
-            op = SUPPORTED_ACTIVATIONS[ACTIVATION]
+            op = activation_op(ACTIVATION, ACTIVATION_TABLE)
             # Don't repeat these OOB masking computation in the loop
             thread_col_start = tile_col_start + tidx
             thread_col_oob = thread_col_start >= N
@@ -466,17 +528,14 @@ def _quantize_colwise_mxfp8(
     biased_exp_c = cvt_f32_to_fp8e8m0fnu(amax_c * MAX_NORM_RCP)
     # If the input shape is divisible by the tile size * tile num, then we won't access OOB regions for sure
     if cutlass.const_expr(SKIP_SCALE_BOUNDS):
-        if cutlass.const_expr(SWIZZLE):
-            mS_col_stage[(0, tidx % 32, tidx // 32)] = biased_exp_c
-        else:
-            mS_col_stage[(0, tidx)] = biased_exp_c
+        mS_col_stage[(0, tidx)] = biased_exp_c
     else:
         scale_col = tile_col_start + tidx
         if tile_row_start < M and scale_col < N:
-            if cutlass.const_expr(SWIZZLE):
-                mS_col_stage[(0, tidx % 32, tidx // 32)] = biased_exp_c
-            else:
-                mS_col_stage[(0, tidx)] = biased_exp_c
+            mS_col_stage[(0, tidx)] = biased_exp_c
+        if cutlass.const_expr(ZERO_OOB_SCALES):
+            if tile_row_start < M and scale_col >= N:
+                mS_col_stage[(0, tidx)] = Uint8(0).bitcast(Float8E8M0FNU)
 
     inv_scale_c = exp2f_rcp(biased_exp_c)
     # cvt.rn.satfinite can be vectorized to convert 2 f32 to 2 fp8 in one instruction
@@ -505,8 +564,7 @@ def _quantize_colwise_mxfp8(
             sO_thread_fp8[lo] = Uint8(pair & Uint16(0xFF)).bitcast(FP8_DTYPE)
             sO_thread_fp8[hi] = Uint8(pair >> Uint16(8)).bitcast(FP8_DTYPE)
 
-    # Return this stage's per-column partial alongside amax; the caller accumulates
-    # it across stages (a scalar can't be updated in-place through the arg).
+    # Return the running dbias with amax (a scalar can't be updated in place through the arg).
     return amax_c, dbias_partial
 
 
@@ -515,12 +573,15 @@ def _dbias_reduction_colwise(
     sX_tile: cute.Tensor,  # (TILE_Y, TILE_X) bf16/fp16/fp32 smem view, post-TMA
     sA_tile: Optional[cute.Tensor],  # (TILE_Y, TILE_X) activation-input smem tile (dact only)
     ACTIVATION: cutlass.Constexpr[str | None],
+    ACTIVATION_TABLE: cutlass.Constexpr[str],
     DTYPE: cutlass.Constexpr[Type[cutlass.Numeric]],
     TILE_X: cutlass.Constexpr[int],
     WITH_DACT: cutlass.Constexpr[bool] = False,
     CACHE_ACTIVATION: cutlass.Constexpr[bool] = False,  # cache post-activation values to sX_tile
+    dbias_running: Float32 = 0.0,  # the column's dbias sum over the CTA's earlier stages
 ):
-    """Reduce one SMEM tile along rows (the dbias direction) and possibly cache dact values, with no quantization."""
+    """Reduce one SMEM tile along rows (the dbias direction) and possibly cache dact values, with no quantization.
+    Returns dbias_running plus this stage's rows, added in row order."""
     tidx, _, _ = cute.arch.thread_idx()
 
     # Same TV layout as _quantize_colwise_mxfp8: thread tidx owns column tidx, all TILE_Y rows.
@@ -530,9 +591,9 @@ def _dbias_reduction_colwise(
     )
     sX_thread = cute.composition(sX_tile, tv_layout)[tidx, None]
 
-    dbias_partial = Float32(0.0)
+    dbias_partial = Float32(dbias_running)
     if cutlass.const_expr(WITH_DACT):
-        dop = SUPPORTED_DACTIVATIONS[ACTIVATION]
+        dop = dactivation_op(ACTIVATION, ACTIVATION_TABLE)
         sA_thread = cute.composition(sA_tile, tv_layout)[tidx, None]
         for i in cutlass.range_constexpr(MXFP8_BLOCK_SCALING_SIZE):
             x = Float32(sX_thread[i]) * dop(Float32(sA_thread[i]))
@@ -567,7 +628,6 @@ def quantize_mxfp8_smem_tile_general(
     MAX_NORM_RCP: cutlass.Constexpr[float],
     DTYPE: cutlass.Constexpr[Type[cutlass.Numeric]],
     FP8_DTYPE: cutlass.Constexpr[Type[cutlass.Numeric]],
-    WITH_GEMM_SWIZZLED_SCALES: cutlass.Constexpr[bool],
     TILE_X: cutlass.Constexpr[int],
     TILE_Y: cutlass.Constexpr[int],
     SKIP_INPUT_MASKING: cutlass.Constexpr[bool],
@@ -577,11 +637,14 @@ def quantize_mxfp8_smem_tile_general(
     COLWISE_DBIAS_REDUCTION_ONLY: cutlass.Constexpr[bool],
     DBIAS_REDUCTION_IN_ROWWISE: cutlass.Constexpr[bool],
     smem: Optional[cutlass.memory.SmemAllocator] = None,  # pylint: disable=unused-argument
+    ACTIVATION_TABLE: cutlass.Constexpr[str] = "none",
+    dbias_running: Float32 = 0.0,
 ):
     """Quantize one SMEM tile in the directions enabled by ROWWISE / COLWISE; returns (amax, dbias).
 
     amax is this thread's amax over the tile (None unless WITH_AMAX). dbias is this thread's
-    column partial sum (None unless DBIAS_REDUCTION_IN_COLWISE or COLWISE_DBIAS_REDUCTION_ONLY);
+    column sum so far, dbias_running plus this tile's rows (None unless DBIAS_REDUCTION_IN_COLWISE
+    or COLWISE_DBIAS_REDUCTION_ONLY);
     with DBIAS_REDUCTION_IN_ROWWISE the partial sums are accumulated into rowwise_dbias_acc instead.
     """
     amax = None
@@ -598,9 +661,9 @@ def quantize_mxfp8_smem_tile_general(
             M,
             N,
             ACTIVATION=ACTIVATION,
+            ACTIVATION_TABLE=ACTIVATION_TABLE,
             DTYPE=DTYPE,
             FP8_DTYPE=FP8_DTYPE,
-            SWIZZLE=WITH_GEMM_SWIZZLED_SCALES,
             TILE_X=TILE_X,
             TILE_Y=TILE_Y,
             SKIP_INPUT_MASKING=SKIP_INPUT_MASKING,
@@ -609,6 +672,7 @@ def quantize_mxfp8_smem_tile_general(
             WITH_DACT=WITH_DACT,
             WITH_DBIAS=DBIAS_REDUCTION_IN_COLWISE,
             CACHE_ACTIVATION=CACHE_ACTIVATION,
+            dbias_running=dbias_running,
         )
         # Either direction's amax already spans every element of the tile, so favor colwise
         # and skip the redundant comparison in the rowwise pass.
@@ -622,10 +686,12 @@ def quantize_mxfp8_smem_tile_general(
             sX_tile,
             sActInput_tile,
             ACTIVATION=ACTIVATION,
+            ACTIVATION_TABLE=ACTIVATION_TABLE,
             DTYPE=DTYPE,
             TILE_X=TILE_X,
             WITH_DACT=WITH_DACT,
             CACHE_ACTIVATION=CACHE_ACTIVATION,
+            dbias_running=dbias_running,
         )
     # If we cache the activation in shared memory, we need to ensure that all threads have finished writing to the shared memory
     # from the columnwise pass before any thread reads from it in the rowwise pass.
@@ -643,6 +709,7 @@ def quantize_mxfp8_smem_tile_general(
             M,
             N,
             ACTIVATION=None if CACHE_ACTIVATION else ACTIVATION,
+            ACTIVATION_TABLE=ACTIVATION_TABLE,
             DTYPE=DTYPE,
             FP8_DTYPE=FP8_DTYPE,
             TILE_X=TILE_X,
@@ -778,6 +845,7 @@ class MXFP8QuantizeGeneralG2SKernel(MXFP8QuantizeKernelBase):
         mWorkspace: Optional[
             cute.Tensor
         ],  # Workspace for the dbias reduction, only used when WITH_DBIAS is True
+        mActTable: cute.Pointer,  # activation table; null without one
         stream: CUstream,
     ):
         if cutlass.const_expr(CUTEDSL_DEBUG_LOGGING):
@@ -1208,11 +1276,11 @@ class MXFP8QuantizeGeneralG2SKernel(MXFP8QuantizeKernelBase):
                 rowwise_dbias_acc[c] = Float32(0.0)
             block_dbias = Float32(0.0)
         # Prepare thread-level register for columnwise dbias reduction.
-        # Each thread will process two (MXFP8_BLOCK_SCALING_SIZE, 1) columns in two stages, and in each stage the thread will reduce the
-        # (after dact applied) column to (1,) and add to this register.
-        # Then this partial sum scalar will be written to the GMEM workspace buffer directly.
-        if cutlass.const_expr(self.DBIAS_REDUCTION_IN_COLWISE or self.COLWISE_DBIAS_REDUCTION_ONLY):
-            block_dbias = Float32(0.0)
+        # Each thread will process two (MXFP8_BLOCK_SCALING_SIZE, 1) columns in two stages; each
+        # stage continues this running sum with its (after dact applied) column, in row order, as
+        # the CUDA kernels' columnwise reduction does. Then this sum will be written to the GMEM
+        # workspace buffer directly.
+        block_dbias = Float32(0.0)
 
         # Consumer: all warps fetch from the pipeline, process its tile, and issue a new load to the tile buffer it just consumed
         for tile_idx in cutlass.range(num_tiles, unroll=1):
@@ -1246,12 +1314,12 @@ class MXFP8QuantizeGeneralG2SKernel(MXFP8QuantizeKernelBase):
                 # onto GRID's hierarchical row modes — which is the
                 # (i_hi, tile_Y) tile-major order for swizzled, and the plain
                 # row-tile order for compact. Same source, both layouts correct.
-                mS_row_stage = cute.flatten(mS_row[(None, (tile_idx_y, tile_idx_x))])
+                mS_row_stage = mS_row[((None, None), (tile_idx_y, tile_idx_x))]
             sO_col_tile = None
             mS_col_stage = None
             if cutlass.const_expr(cfg.COLWISE):
                 sO_col_tile = sO_col[(None, stage_idx)]
-                mS_col_stage = cute.flatten(mS_col[(None, (tile_idx_y, tile_idx_x))])
+                mS_col_stage = mS_col[((None, None), (tile_idx_y, tile_idx_x))]
 
             amax, dbias = self._quantize_smem_tile(
                 sX_tile,
@@ -1271,10 +1339,10 @@ class MXFP8QuantizeGeneralG2SKernel(MXFP8QuantizeKernelBase):
                 WITH_ACT=self.cfg.WITH_ACT,
                 WITH_DACT=self.cfg.WITH_DACT,
                 ACTIVATION=self.cfg.ACTIVATION,
+                ACTIVATION_TABLE=self.cfg.ACTIVATION_TABLE,
                 MAX_NORM_RCP=self.cfg.MAX_NORM_RCP,
                 DTYPE=self.cfg.DTYPE,
                 FP8_DTYPE=self.cfg.FP8_DTYPE,
-                WITH_GEMM_SWIZZLED_SCALES=self.cfg.WITH_GEMM_SWIZZLED_SCALES,
                 TILE_X=self._TILE_COLS,
                 TILE_Y=self._TILE_ROWS,
                 SKIP_INPUT_MASKING=self.SKIP_INPUT_MASKING,
@@ -1284,13 +1352,14 @@ class MXFP8QuantizeGeneralG2SKernel(MXFP8QuantizeKernelBase):
                 COLWISE_DBIAS_REDUCTION_ONLY=self.COLWISE_DBIAS_REDUCTION_ONLY,
                 DBIAS_REDUCTION_IN_ROWWISE=self.DBIAS_REDUCTION_IN_ROWWISE,
                 smem=smem,
+                dbias_running=block_dbias,
             )
             if cutlass.const_expr(cfg.WITH_AMAX):
                 per_thread_amax = cute.arch.fmax(per_thread_amax, amax)
             if cutlass.const_expr(
                 self.DBIAS_REDUCTION_IN_COLWISE or self.COLWISE_DBIAS_REDUCTION_ONLY
             ):
-                block_dbias += dbias
+                block_dbias = dbias
 
             # Make the shared-memory writes visible to the TMA's async proxy before the TMA reads them.
             cute.arch.fence_proxy(
@@ -1384,45 +1453,13 @@ class MXFP8QuantizeGeneralG2SKernel(MXFP8QuantizeKernelBase):
         sDbias = dbias_storage.sDbias.get_tensor(
             cute.make_layout((self._TILE_ROWS, self._TILE_COLS), stride=(DBIAS_BUFF_WIDTH, 1)),
         )
-        _, tv_layout_dbias_write = cute.make_layout_tv(
-            thr_layout=cute.make_layout(
-                (self._TILE_ROWS, self._TILE_COLS // MXFP8_BLOCK_SCALING_SIZE),
-                stride=(self._TILE_COLS // MXFP8_BLOCK_SCALING_SIZE, 1),
-            ),
-            val_layout=cute.make_layout(
-                (1, MXFP8_BLOCK_SCALING_SIZE), stride=(MXFP8_BLOCK_SCALING_SIZE, 1)
-            ),
+        return reduce_rowwise_dbias(
+            sDbias,
+            tidx,
+            rowwise_dbias_acc,
+            self._TILE_ROWS,
+            self._TILE_COLS,
         )
-        sDbias_write = cute.composition(sDbias, tv_layout_dbias_write)
-        # rowwise_dbias_acc is in _quantize_rowwise_mxfp8's rotated wave order; these must match its constants.
-        PACK_SIZE = 4
-        WAVES = MXFP8_BLOCK_SCALING_SIZE // PACK_SIZE
-        THREADS_PER_BANK = 32 * 4 // MXFP8_BLOCK_SCALING_SIZE
-        # Each thread start reading from the specfic bank based on its thread ID so they can do their best to access different banks
-        # to avoid bank conflict.
-        bank_group = (tidx % THREADS_PER_WARP) // THREADS_PER_BANK
-        # The offset this thread should start reading from based on what's its first bank to access.
-        offset = bank_group * PACK_SIZE
-        for w in cutlass.range_constexpr(
-            WAVES
-        ):  # Each thread starts from this offset when writing into SMEM to avoid bank conflict
-            start = (w * PACK_SIZE + offset) % MXFP8_BLOCK_SCALING_SIZE
-            for i in cutlass.range_constexpr(PACK_SIZE):
-                # All threads write their per-thread partial sum results to the shared buffer.
-                sDbias_write[(tidx, start + i)] = rowwise_dbias_acc[w * PACK_SIZE + i]
-        cute.arch.sync_threads()
-        # All threads reduce the cross-thread partial sums to the per-block partial sum.
-        _, tv_layout_dbias_reduce = cute.make_layout_tv(
-            thr_layout=cute.make_layout((1, self._TILE_COLS), stride=(self._TILE_COLS, 1)),
-            val_layout=cute.make_layout((self._TILE_ROWS, 1), stride=(1, 1)),
-        )
-        sDbias_reduce = cute.composition(sDbias, tv_layout_dbias_reduce)
-        # make_layout_tv yields a (thread, value) layout: thread=tidx -> column tidx,
-        # value=i -> row i. So index [tidx, i] (thread first), summing the column's rows.
-        block_dbias = Float32(0.0)
-        for i in cutlass.range_constexpr(self._TILE_ROWS):
-            block_dbias += sDbias_reduce[tidx, i]
-        return block_dbias
 
     @cute.jit
     def _amax_epilogue(

@@ -12,7 +12,6 @@ BUILD_JAX=${5:-true}
 CUDA_MAJOR=${6:-12}
 
 export NVTE_RELEASE_BUILD=1
-export NVTE_WITH_CUTEDSL=${NVTE_WITH_CUTEDSL:-0}
 export PIP_CONSTRAINT=""
 export TARGET_BRANCH=${TARGET_BRANCH:-}
 mkdir -p /wheelhouse/logs
@@ -33,16 +32,12 @@ if $BUILD_METAPACKAGE ; then
 fi
 
 if $BUILD_COMMON ; then
-        VERSION=`cat build_tools/VERSION.txt`
+        VERSION=$(/opt/python/cp310-cp310/bin/python -c "from build_tools.te_version import te_version; print(te_version())")
         WHL_BASE="transformer_engine-${VERSION}"
 
-        if [[ "$NVTE_WITH_CUTEDSL" != "0" ]]; then
-                WHEEL_PYTHON_TAG=cp310
-                WHEEL_ABI_TAG=abi3
-        else
-                WHEEL_PYTHON_TAG=py3
-                WHEEL_ABI_TAG=none
-        fi
+        # libtransformer_engine.so uses the CPython 3.10+ Stable ABI for the CuTeDSL backend.
+        WHEEL_PYTHON_TAG=cp310
+        WHEEL_ABI_TAG=abi3
 
         # Create the wheel.
         /opt/python/cp310-cp310/bin/python setup.py bdist_wheel --verbose --python-tag=$WHEEL_PYTHON_TAG --plat-name=$PLATFORM 2>&1 | tee /wheelhouse/logs/common.txt
@@ -53,13 +48,7 @@ if $BUILD_COMMON ; then
         sed -i "s/Name: transformer-engine/Name: transformer-engine-cu${CUDA_MAJOR}/g" "transformer_engine-${VERSION}/transformer_engine-${VERSION}.dist-info/METADATA"
         sed -i "s/Name: transformer_engine/Name: transformer_engine_cu${CUDA_MAJOR}/g" "transformer_engine-${VERSION}/transformer_engine-${VERSION}.dist-info/METADATA"
         mv "${WHL_BASE}/${WHL_BASE}.dist-info" "${WHL_BASE}/transformer_engine_cu${CUDA_MAJOR}-${VERSION}.dist-info"
-        if [[ "$NVTE_WITH_CUTEDSL" != "0" ]]; then
-                # Build with CuTeDSL support: uses the CPython 3.10+ Stable ABI.
-                sed -i "s/Tag: cp310-cp310/Tag: cp310-abi3/g" "${WHL_BASE}/transformer_engine_cu${CUDA_MAJOR}-${VERSION}.dist-info/WHEEL"
-        else
-                # Build without CuTeDSL support: remain python version agnostic.
-                sed -i "s/Tag: cp310-cp310/Tag: py3-none/g" "${WHL_BASE}/transformer_engine_cu${CUDA_MAJOR}-${VERSION}.dist-info/WHEEL"
-        fi
+        sed -i "s/Tag: cp310-cp310/Tag: cp310-abi3/g" "${WHL_BASE}/transformer_engine_cu${CUDA_MAJOR}-${VERSION}.dist-info/WHEEL"
         /opt/python/cp310-cp310/bin/wheel pack ${WHL_BASE}
 
         # Rename the wheel to match the tag written above.

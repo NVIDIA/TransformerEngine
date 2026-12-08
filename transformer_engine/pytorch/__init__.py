@@ -37,6 +37,13 @@ from transformer_engine.pytorch.module import initialize_ub
 from transformer_engine.pytorch.module import destroy_ub
 from transformer_engine.pytorch.module import UserBufferQuantizationMode
 from transformer_engine.pytorch.attention import DotProductAttention
+from transformer_engine.pytorch.attention import (
+    DSv4Attention,
+    Compressor,
+    Indexer,
+    dense_indexer_loss_scores,
+    dense_indexer_loss_backward,
+)
 from transformer_engine.pytorch.attention import GatedDeltaNetAttention
 from transformer_engine.pytorch.attention import GatedDeltaNet2Attention
 from transformer_engine.pytorch.attention import GatedDeltaProductAttention
@@ -61,6 +68,7 @@ from transformer_engine.pytorch.quantization import autocast
 from transformer_engine.pytorch.quantization import quantized_model_init
 from transformer_engine.pytorch.quantization import is_fp8_available
 from transformer_engine.pytorch.quantization import is_mxfp8_available
+from transformer_engine.pytorch.quantization import is_mxfp4_available
 from transformer_engine.pytorch.quantization import is_fp8_block_scaling_available
 from transformer_engine.pytorch.quantization import is_nvfp4_available
 from transformer_engine.pytorch.quantization import is_fp8_ue5m3_available
@@ -85,6 +93,7 @@ from transformer_engine.pytorch import ops
 from transformer_engine.pytorch import optimizers
 from transformer_engine.pytorch.export import onnx_export
 from transformer_engine.pytorch.cross_entropy import parallel_cross_entropy
+from transformer_engine.pytorch.cross_entropy import get_cross_entropy_grad_quantizer
 from transformer_engine.pytorch.optimizers.newton_schulz import (
     CusolverMpCtx,
     newton_schulz,

@@ -12,10 +12,10 @@ import torch
 from transformer_engine.pytorch.module import Linear, LayerNormLinear
 from transformer_engine.pytorch.attention import DotProductAttention
 from transformer_engine.pytorch.distributed import allreduce, get_distributed_world_size
-from transformer_engine.pytorch.attention.mla_rope import (
+from transformer_engine.pytorch.attention.rope import (
     apply_mla_rope_kv,
     apply_mla_rope_q,
-    build_rope_tables,
+    build_mla_rope_tables,
     yarn_mscale,
 )
 
@@ -54,7 +54,7 @@ class MultiLatentAttention(torch.nn.Module):
     supports the cuDNN fused attention backend.
 
     RoPE uses the fused MLA kernels from
-    :mod:`transformer_engine.pytorch.attention.mla_rope` (single-pass key/value
+    :mod:`transformer_engine.pytorch.attention.rope` (single-pass key/value
     assembly); the rope slice follows
     the DeepSeekV3 checkpoint convention (interleaved weights, NeoX output).
 
@@ -106,6 +106,8 @@ class MultiLatentAttention(torch.nn.Module):
               tensor-parallel process group for the up/output projections.
     tp_size : int, default = 1
              tensor-parallel world size.
+    device : Union[torch.device, str], default = "cuda"
+            device on which module parameters are allocated.
     """
 
     def __init__(
@@ -138,8 +140,12 @@ class MultiLatentAttention(torch.nn.Module):
 
         if tp_group is not None:
             tp_size = get_distributed_world_size(tp_group)
-        assert qkv_format in ("sbhd", "bshd"), "MultiLatentAttention supports sbhd/bshd formats."
-        assert num_attention_heads % tp_size == 0
+        if qkv_format not in ("sbhd", "bshd"):
+            raise ValueError("MultiLatentAttention supports sbhd/bshd formats.")
+        if num_attention_heads % tp_size != 0:
+            raise ValueError("num_attention_heads must be divisible by tp_size.")
+        if qk_rope_head_dim <= 0 or qk_rope_head_dim % 2 != 0:
+            raise ValueError("qk_rope_head_dim must be a positive even integer.")
 
         self.qkv_format = qkv_format
         self.num_attention_heads = num_attention_heads
@@ -214,13 +220,14 @@ class MultiLatentAttention(torch.nn.Module):
             or self._rope_tables[0].shape[0] < seq_len
             or self._rope_tables[0].device != device
         ):
-            self._rope_tables = build_rope_tables(
-                seq_len,
-                self.qk_rope_head_dim,
-                base=self.rotary_base,
-                device=device,
-                **self._yarn_kwargs,
-            )
+            with torch.inference_mode(False), torch.no_grad():
+                self._rope_tables = build_mla_rope_tables(
+                    seq_len,
+                    self.qk_rope_head_dim,
+                    base=self.rotary_base,
+                    device=device,
+                    **self._yarn_kwargs,
+                )
         cos, sin = self._rope_tables
         return cos[:seq_len], sin[:seq_len]
 
@@ -257,17 +264,22 @@ class MultiLatentAttention(torch.nn.Module):
 
         cos, sin = self._rope_tables_for(seq_len, hidden_states.device)
         q = apply_mla_rope_q(
-            q, cos, sin, self.qk_nope_head_dim, self.qk_rope_head_dim, self.qkv_format
+            q,
+            head_dim_nope=self.qk_nope_head_dim,
+            head_dim_rope=self.qk_rope_head_dim,
+            cos_table=cos,
+            sin_table=sin,
+            tensor_format=self.qkv_format,
         )
         k, v = apply_mla_rope_kv(
             kv,
             k_pos.unsqueeze(-2),
-            cos,
-            sin,
-            self.qk_nope_head_dim,
-            self.qk_rope_head_dim,
-            self.v_head_dim,
-            self.qkv_format,
+            head_dim_nope=self.qk_nope_head_dim,
+            head_dim_rope=self.qk_rope_head_dim,
+            head_dim_v=self.v_head_dim,
+            cos_table=cos,
+            sin_table=sin,
+            tensor_format=self.qkv_format,
         )
 
         context = self.core_attention(
