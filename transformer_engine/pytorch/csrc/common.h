@@ -601,9 +601,49 @@ transformer_engine::TensorWrapper makeTransformerEngineTensor(void* data_ptr,
 
 transformer_engine::TensorWrapper makeTransformerEngineTensor(at::Tensor tensor);
 
-std::tuple<std::vector<transformer_engine::TensorWrapper>, std::vector<std::vector<NVTETensor>>,
-           std::vector<NVTETensor*>, size_t, size_t>
-makeTransformerEngineTensorList(std::vector<std::vector<at::Tensor>> at_tensor_lists);
+struct NVTETensorListGuard {
+  std::vector<NVTETensor> flat_tensors;
+  std::vector<NVTETensor*> list_ptrs;
+  size_t num_lists = 0;
+  size_t num_tensors = 0;
+  int64_t max_numel = 0;
+  at::TensorOptions first_options;
+
+  NVTETensorListGuard() = default;
+  ~NVTETensorListGuard() {
+    if (!flat_tensors.empty()) {
+      nvte_destroy_tensors(flat_tensors.data(), flat_tensors.size());
+    }
+  }
+  NVTETensorListGuard(const NVTETensorListGuard&) = delete;
+  NVTETensorListGuard& operator=(const NVTETensorListGuard&) = delete;
+  NVTETensorListGuard(NVTETensorListGuard&& other) noexcept
+      : flat_tensors(std::move(other.flat_tensors)),
+        list_ptrs(std::move(other.list_ptrs)),
+        num_lists(other.num_lists),
+        num_tensors(other.num_tensors),
+        max_numel(other.max_numel),
+        first_options(other.first_options) {
+    other.flat_tensors.clear();
+  }
+  NVTETensorListGuard& operator=(NVTETensorListGuard&& other) noexcept {
+    if (this != &other) {
+      if (!flat_tensors.empty()) {
+        nvte_destroy_tensors(flat_tensors.data(), flat_tensors.size());
+      }
+      flat_tensors = std::move(other.flat_tensors);
+      list_ptrs = std::move(other.list_ptrs);
+      num_lists = other.num_lists;
+      num_tensors = other.num_tensors;
+      max_numel = other.max_numel;
+      first_options = other.first_options;
+      other.flat_tensors.clear();
+    }
+    return *this;
+  }
+};
+
+NVTETensorListGuard makeTransformerEngineTensorList(py::handle tensor_lists);
 
 TensorWrapper makeTransformerEngineTensor(py::handle tensor, py::handle quantizer);
 

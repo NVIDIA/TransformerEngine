@@ -404,3 +404,166 @@ def test_multi_tensor_compute_scale_inv_e8m0(input_size_pair, applier, repeat):
             ((mantissa > 0) & (exponent != 0xFE)) & ~((exponent == 0) & (mantissa <= 0x400000))
         ).to(torch.int)
         torch.testing.assert_close(exponent.to(torch.uint8), scale_inv)
+
+
+@pytest.mark.parametrize("num_tensors", [1, 100, 600])
+@pytest.mark.parametrize("mode", [0, 1])  # 0: L2, 1: AdamW
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_multi_tensor_adam_large_lists_and_chunks(num_tensors, mode, dtype):
+    """Cover >320 chunks in one tensor, large tier (>76), and multi-launch (>512)."""
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    chunk_size = 65536
+    applier = MultiTensorApply(chunk_size)
+    overflow_buf = torch.zeros(1, dtype=torch.int32, device=device)
+
+    # First case tests >320 chunks in a single tensor; multi-tensor cases vary sizes.
+    if num_tensors == 1:
+        sizes = [350 * chunk_size + 17]
+    else:
+        sizes = [1024 + (i % 7) * 513 for i in range(num_tensors)]
+        sizes[0] = 35 * chunk_size + 13
+
+    g_list = [torch.randn(s, dtype=dtype, device=device) * 0.1 for s in sizes]
+    p_list = [torch.randn(s, dtype=dtype, device=device) for s in sizes]
+    m_list = [torch.randn(s, dtype=dtype, device=device) * 0.01 for s in sizes]
+    v_list = [torch.rand(s, dtype=dtype, device=device) * 0.01 for s in sizes]
+
+    p_ref = [t.float().clone() for t in p_list]
+    m_ref = [t.float().clone() for t in m_list]
+    v_ref = [t.float().clone() for t in v_list]
+
+    lr, beta1, beta2, eps, step, wd = 1e-3, 0.9, 0.999, 1e-8, 3, 0.01
+    applier(
+        tex.multi_tensor_adam,
+        overflow_buf,
+        [g_list, p_list, m_list, v_list],
+        lr,
+        beta1,
+        beta2,
+        eps,
+        step,
+        mode,
+        1,
+        wd,
+    )
+
+    bc1 = 1.0 - beta1**step
+    bc2 = 1.0 - beta2**step
+    tol = dict(rtol=1e-5, atol=1e-6) if dtype == torch.float32 else dict(rtol=2e-2, atol=2e-2)
+    for g, p, m, v, pr, mr, vr in zip(g_list, p_list, m_list, v_list, p_ref, m_ref, v_ref):
+        gf = g.float()
+        if mode == 0:
+            gf = gf + wd * pr
+        mr_new = beta1 * mr + (1.0 - beta1) * gf
+        vr_new = beta2 * vr + (1.0 - beta2) * gf * gf
+        update = (mr_new / bc1) / (torch.sqrt(vr_new / bc2) + eps)
+        if mode == 1:
+            update = update + wd * pr
+        pr_new = pr - lr * update
+        torch.testing.assert_close(p.float(), pr_new, **tol)
+        torch.testing.assert_close(m.float(), mr_new, **tol)
+        torch.testing.assert_close(v.float(), vr_new, **tol)
+
+
+@pytest.mark.parametrize("num_tensors", [1, 200, 1100])
+@pytest.mark.parametrize("per_tensor", [False, True])
+def test_multi_tensor_l2norm_large_and_deterministic(num_tensors, per_tensor):
+    """Cover >320 chunks, >1024 tensors, per_tensor, and bitwise determinism."""
+    device = torch.device("cuda")
+    torch.manual_seed(1)
+    chunk_size = 65536
+    applier = MultiTensorApply(chunk_size)
+    overflow_buf = torch.zeros(1, dtype=torch.int32, device=device)
+
+    if num_tensors == 1:
+        sizes = [350 * chunk_size + 19]
+    else:
+        sizes = [512 + (i % 5) * 333 for i in range(num_tensors)]
+        sizes[0] = 20 * chunk_size + 7
+
+    in_list = [torch.randn(s, dtype=torch.float32, device=device) * 0.1 for s in sizes]
+
+    norm1, pt1 = applier(tex.multi_tensor_l2norm, overflow_buf, [in_list], per_tensor)
+    norm2, pt2 = applier(tex.multi_tensor_l2norm, overflow_buf, [in_list], per_tensor)
+    assert torch.equal(norm1, norm2)
+    if per_tensor:
+        assert torch.equal(pt1, pt2)
+
+    ref_per_tensor = torch.stack([t.double().norm().float() for t in in_list])
+    ref_total = torch.sqrt(sum((t.double().pow(2).sum() for t in in_list))).float().view(1)
+    torch.testing.assert_close(norm1, ref_total, rtol=1e-4, atol=1e-5)
+    if per_tensor:
+        torch.testing.assert_close(pt1, ref_per_tensor, rtol=1e-4, atol=1e-5)
+    assert overflow_buf.item() == 0
+
+
+def test_multi_tensor_cuda_graph_capture():
+    """Verify large-tier multi_tensor_adam_capturable and l2norm work under CUDA graph capture."""
+    device = torch.device("cuda")
+    torch.manual_seed(2)
+    chunk_size = 65536
+    applier = MultiTensorApply(chunk_size)
+    overflow_buf = torch.zeros(1, dtype=torch.int32, device=device)
+
+    sizes = [2048 + (i % 5) * 257 for i in range(100)]
+    g_list = [torch.randn(s, dtype=torch.float32, device=device) * 0.1 for s in sizes]
+    p_eager = [torch.randn(s, dtype=torch.float32, device=device) for s in sizes]
+    m_eager = [torch.zeros(s, dtype=torch.float32, device=device) for s in sizes]
+    v_eager = [torch.zeros(s, dtype=torch.float32, device=device) for s in sizes]
+
+    p_graph = [t.clone() for t in p_eager]
+    m_graph = [t.clone() for t in m_eager]
+    v_graph = [t.clone() for t in v_eager]
+
+    lr = torch.tensor(1e-3, dtype=torch.float32, device=device)
+    step = torch.tensor(1, dtype=torch.int32, device=device)
+    inv_scale = torch.tensor(1.0, dtype=torch.float32, device=device)
+
+    # Warmup on side stream
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        norm_eager, _ = applier(tex.multi_tensor_l2norm, overflow_buf, [g_list], False)
+        applier(
+            tex.multi_tensor_adam_capturable,
+            overflow_buf,
+            [g_list, p_eager, m_eager, v_eager],
+            lr,
+            0.9,
+            0.999,
+            1e-8,
+            step,
+            1,
+            1,
+            0.01,
+            inv_scale,
+        )
+    torch.cuda.current_stream().wait_stream(s)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        norm_graph, _ = applier(tex.multi_tensor_l2norm, overflow_buf, [g_list], False)
+        applier(
+            tex.multi_tensor_adam_capturable,
+            overflow_buf,
+            [g_list, p_graph, m_graph, v_graph],
+            lr,
+            0.9,
+            0.999,
+            1e-8,
+            step,
+            1,
+            1,
+            0.01,
+            inv_scale,
+        )
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert torch.equal(norm_graph, norm_eager)
+    for pg, pe, mg, me, vg, ve in zip(p_graph, p_eager, m_graph, m_eager, v_graph, v_eager):
+        assert torch.equal(pg, pe)
+        assert torch.equal(mg, me)
+        assert torch.equal(vg, ve)
+
