@@ -20,12 +20,10 @@ from cutlass import cute
 from cutlass import Boolean, Float32, Int32, Int64
 from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 
-from transformer_engine.common.CuTeDSL.activations import SIGMOID_FAST_RCP_MIN
 from transformer_engine.common.CuTeDSL.utils import (
     create_l2_policy,
     cvt_f32x2_to_bf16x2,
     max_num_bits_per_copy_ld_global,
-    min_nan_bf16x2,
     x2_hi_to_f32_bf16,
     x2_lo_to_f32_bf16,
 )
@@ -35,7 +33,9 @@ from .quantize_mxfp8_common import (
     derive_swizzled_scale_layout,
 )
 from .quantize_mxfp8_g2r_bidim import (
+    load_thread_rows,
     quantize_mxfp8_rmem_tile_bidimensional,
+    row_takes_fast_rcp,
     thread_tile_bounds,
     thread_tile_layout,
 )
@@ -43,7 +43,7 @@ from .quantize_mxfp8_gated_g2s import gated_elementwise_op
 
 
 @cute.jit
-def _row_tile(
+def _data_tile(
     mT: cute.Tensor,
     row_tile: Int32,
     cta_col: Int32,
@@ -71,7 +71,8 @@ class MXFP8GatedQuantizeG2RKernel:
     _CTA_THREADS_X = 32
     _ELEMENTS_Y_PER_THREAD = 4  # 8 warps x 4 rows = one 32-row band
     _ELEMENTS_X_PER_THREAD = 8  # 32 lanes x 8 columns = 256 columns
-    _ROWS_IN_FLIGHT = 4  # input rows loaded at a time
+    _TILE_ROWS = _CTA_THREADS_Y * _ELEMENTS_Y_PER_THREAD
+    _TILE_COLS = _CTA_THREADS_X * _ELEMENTS_X_PER_THREAD
 
     @staticmethod
     def supports(cfg: MXFP8GatedQuantizeConfig) -> bool:
@@ -123,8 +124,6 @@ class MXFP8GatedQuantizeG2RKernel:
             )
         M = mGatedInput.shape[0]
         N = mO_col.shape[1] if not self.cfg.IS_BWD else mGrad.shape[1]
-        TILE_ROWS = self._CTA_THREADS_Y * self._ELEMENTS_Y_PER_THREAD
-        TILE_COLS = self._CTA_THREADS_X * self._ELEMENTS_X_PER_THREAD
 
         # eligible_to_dispatch checks this alignment.
         mS_col = cute.make_tensor(mS_col.iterator.align(8), mS_col.layout)
@@ -161,11 +160,11 @@ class MXFP8GatedQuantizeG2RKernel:
 
         # One band per CTA: the kernel has no per-CTA setup to amortize over a walk (no table,
         # unlike the bidimensional kernel).
-        grid_cols = (N + TILE_COLS - 1) // TILE_COLS
-        bands = (M + TILE_ROWS - 1) // TILE_ROWS
+        grid_cols = (N + self._TILE_COLS - 1) // self._TILE_COLS
+        bands = (M + self._TILE_ROWS - 1) // self._TILE_ROWS
 
         # A tensor with a row or column tail takes the kernel whose tiles are predicated.
-        if M % TILE_ROWS != 0 or N % TILE_COLS != 0:
+        if M % self._TILE_ROWS != 0 or N % self._TILE_COLS != 0:
             self.kernel(
                 mAct,
                 mGate,
@@ -240,81 +239,36 @@ class MXFP8GatedQuantizeG2RKernel:
         """Quantize the CTA's 256 columns (blockIdx.x) of row band blockIdx.y."""
         cta_col, row_tile, _ = cute.arch.block_idx()
         cache_policy = create_l2_policy(True)
-        TILE_ROWS = self._CTA_THREADS_Y * self._ELEMENTS_Y_PER_THREAD
-        TILE_COLS = self._CTA_THREADS_X * self._ELEMENTS_X_PER_THREAD
+        band = (
+            mAct,
+            mGate,
+            mGrad,
+            mO_row0,
+            mS_row0,
+            mO_col0,
+            mS_col0,
+            mO_row1,
+            mS_row1,
+            mO_col1,
+            mS_col1,
+            limit,
+            alpha,
+            glu_linear_offset,
+            beta1,
+            beta2,
+            row_tile,
+            cta_col,
+            cache_policy,
+        )
         # With TAILS, only the bands that cross the tensor's edge take the predicated body.
         if cutlass.const_expr(TAILS):
-            if (row_tile + 1) * TILE_ROWS > mAct.shape[0] or (cta_col + 1) * TILE_COLS > mAct.shape[
-                1
-            ]:
-                self._gated_row_tile(
-                    mAct,
-                    mGate,
-                    mGrad,
-                    mO_row0,
-                    mS_row0,
-                    mO_col0,
-                    mS_col0,
-                    mO_row1,
-                    mS_row1,
-                    mO_col1,
-                    mS_col1,
-                    limit,
-                    alpha,
-                    glu_linear_offset,
-                    beta1,
-                    beta2,
-                    row_tile,
-                    cta_col,
-                    cache_policy,
-                    TAILS=True,
-                )
+            M, N = mAct.shape
+            if (row_tile + 1) * self._TILE_ROWS > M or (cta_col + 1) * self._TILE_COLS > N:
+                self._gated_row_tile(*band, TAILS=True)
             else:
-                self._gated_row_tile(
-                    mAct,
-                    mGate,
-                    mGrad,
-                    mO_row0,
-                    mS_row0,
-                    mO_col0,
-                    mS_col0,
-                    mO_row1,
-                    mS_row1,
-                    mO_col1,
-                    mS_col1,
-                    limit,
-                    alpha,
-                    glu_linear_offset,
-                    beta1,
-                    beta2,
-                    row_tile,
-                    cta_col,
-                    cache_policy,
-                    TAILS=False,
-                )
+                self._gated_row_tile(*band, TAILS=False)
         else:
-            self._gated_row_tile(
-                mAct,
-                mGate,
-                mGrad,
-                mO_row0,
-                mS_row0,
-                mO_col0,
-                mS_col0,
-                mO_row1,
-                mS_row1,
-                mO_col1,
-                mS_col1,
-                limit,
-                alpha,
-                glu_linear_offset,
-                beta1,
-                beta2,
-                row_tile,
-                cta_col,
-                cache_policy,
-                TAILS=False,
-            )
+            self._gated_row_tile(*band, TAILS=False)
 
     @cute.jit
     def _quantize_part(
@@ -332,16 +286,16 @@ class MXFP8GatedQuantizeG2RKernel:
         TAILS: cutlass.Constexpr[bool],
     ):
         """Quantize one output part of the band from its register tile."""
-        TILE_ROWS = self._CTA_THREADS_Y * self._ELEMENTS_Y_PER_THREAD
-        TILE_COLS = self._CTA_THREADS_X * self._ELEMENTS_X_PER_THREAD
-        TILER = (TILE_ROWS, TILE_COLS)
+        TILER = (self._TILE_ROWS, self._TILE_COLS)
+        ROW_SCALE_TILER = (self._TILE_ROWS, self._TILE_COLS // 32)
+        COL_SCALE_TILER = (self._TILE_ROWS // 32, self._TILE_COLS)
         cta_coord = (row_tile, cta_col)
         gO_row_tile = gS_row_tile = None
         if cutlass.const_expr(self.cfg.ROWWISE):
-            gO_row_tile = _row_tile(mO_row, row_tile, cta_col, TILER, 16)
-            gS_row_tile = cute.local_tile(mS_row, (TILE_ROWS, TILE_COLS // 32), cta_coord)
-        gO_col_tile = _row_tile(mO_col, row_tile, cta_col, TILER, 16)
-        gS_col_tile = cute.local_tile(mS_col, (TILE_ROWS // 32, TILE_COLS), cta_coord)
+            gO_row_tile = _data_tile(mO_row, row_tile, cta_col, TILER, 16)
+            gS_row_tile = cute.local_tile(mS_row, ROW_SCALE_TILER, cta_coord)
+        gO_col_tile = _data_tile(mO_col, row_tile, cta_col, TILER, 16)
+        gS_col_tile = cute.local_tile(mS_col, COL_SCALE_TILER, cta_coord)
         quantize_mxfp8_rmem_tile_bidimensional(
             rX,
             gO_row_tile,
@@ -355,7 +309,7 @@ class MXFP8GatedQuantizeG2RKernel:
             EDGE=TAILS,
             rows_left=rows_left,
             cols_ok=cols_ok,
-            cols_valid=mO_col.shape[1] - cta_col * TILE_COLS,
+            cols_valid=mO_col.shape[1] - cta_col * self._TILE_COLS,
             DTYPE=self.cfg.DTYPE,
             FP8_DTYPE=self.cfg.FP8_DTYPE,
             MAX_NORM_RCP=self.cfg.MAX_NORM_RCP,
@@ -373,55 +327,12 @@ class MXFP8GatedQuantizeG2RKernel:
         (row_tile, cta_col) band of mT, in global memory."""
         ELEMENTS_Y = self._ELEMENTS_Y_PER_THREAD
         ELEMENTS_X = self._ELEMENTS_X_PER_THREAD
-        TILER = (self._CTA_THREADS_Y * ELEMENTS_Y, self._CTA_THREADS_X * ELEMENTS_X)
+        TILER = (self._TILE_ROWS, self._TILE_COLS)
         tidx, _, _ = cute.arch.thread_idx()
         tv_layout = thread_tile_layout(
             self._CTA_THREADS_Y, self._CTA_THREADS_X, ELEMENTS_Y, ELEMENTS_X
         )
-        return cute.composition(_row_tile(mT, row_tile, cta_col, TILER, 16), tv_layout)[tidx, None]
-
-    @cute.jit
-    def _load_rows(
-        self,
-        gT_thread: cute.Tensor,
-        first_row: cutlass.Constexpr[int],
-        rows_left: Int32,
-        cache_policy: Int64,
-        TAILS: cutlass.Constexpr[bool],
-    ) -> cute.Tensor:
-        """Rows first_row .. first_row + _ROWS_IN_FLIGHT - 1 of the thread's values, in
-        registers; with TAILS, rows from rows_left on load as zeros."""
-        DTYPE = self.cfg.DTYPE
-        ELEMENTS_X = self._ELEMENTS_X_PER_THREAD
-        load_atom = cute.make_copy_atom(
-            cute.nvgpu.CopyG2ROp(),
-            DTYPE,
-            num_bits_per_copy=min(ELEMENTS_X * DTYPE.width, max_num_bits_per_copy_ld_global()),
-            invariant=False,
-        )
-        rT = cute.make_rmem_tensor((ELEMENTS_X, self._ROWS_IN_FLIGHT), DTYPE)
-        for t in cutlass.range_constexpr(self._ROWS_IN_FLIGHT):
-            if cutlass.const_expr(TAILS):
-                rT[None, t].fill(0)
-                row_pred = cute.make_rmem_tensor(
-                    cute.make_layout((ELEMENTS_X, (1,)), stride=(0, (0,))), Boolean
-                )
-                row_pred[0] = first_row + t < rows_left
-                cute.copy(
-                    load_atom,
-                    gT_thread[(None, first_row + t),],
-                    rT[None, t],
-                    pred=row_pred,
-                    cache_policy=cache_policy,
-                )
-            else:
-                cute.copy(
-                    load_atom,
-                    gT_thread[(None, first_row + t),],
-                    rT[None, t],
-                    cache_policy=cache_policy,
-                )
-        return rT
+        return cute.composition(_data_tile(mT, row_tile, cta_col, TILER, 16), tv_layout)[tidx, None]
 
     @cute.jit
     def _gated_row(
@@ -482,18 +393,6 @@ class MXFP8GatedQuantizeG2RKernel:
                 rX1_i32[i] = cvt_f32x2_to_bf16x2(gate_out_lo, gate_out_hi)
 
     @cute.jit
-    def _row_takes_fast_rcp(self, rAct_row: cute.Tensor) -> Int32:
-        """1 if every act value of the row is at least SIGMOID_FAST_RCP_MIN (so none is NaN),
-        else 0."""
-        rA_i32 = cute.recast_tensor(rAct_row, Int32)
-        act_min = rA_i32[0]
-        for i in cutlass.range_constexpr(1, self._ELEMENTS_X_PER_THREAD // 2):
-            act_min = min_nan_bf16x2(act_min, rA_i32[i])
-        return Int32(x2_lo_to_f32_bf16(act_min) >= Float32(SIGMOID_FAST_RCP_MIN)) & Int32(
-            x2_hi_to_f32_bf16(act_min) >= Float32(SIGMOID_FAST_RCP_MIN)
-        )
-
-    @cute.jit
     def _gated_row_tile(
         self,
         mAct: cute.Tensor,
@@ -522,9 +421,7 @@ class MXFP8GatedQuantizeG2RKernel:
         DTYPE = self.cfg.DTYPE
         ELEMENTS_Y = self._ELEMENTS_Y_PER_THREAD
         ELEMENTS_X = self._ELEMENTS_X_PER_THREAD
-        TILE_ROWS = self._CTA_THREADS_Y * ELEMENTS_Y
-        TILE_COLS = self._CTA_THREADS_X * ELEMENTS_X
-        TILER = (TILE_ROWS, TILE_COLS)
+        TILER = (self._TILE_ROWS, self._TILE_COLS)
         tv_layout = thread_tile_layout(
             self._CTA_THREADS_Y, self._CTA_THREADS_X, ELEMENTS_Y, ELEMENTS_X
         )
@@ -537,8 +434,8 @@ class MXFP8GatedQuantizeG2RKernel:
             rows_left, cols_ok = thread_tile_bounds(
                 TILER,
                 tv_layout,
-                mAct.shape[0] - row_tile * TILE_ROWS,
-                mAct.shape[1] - cta_col * TILE_COLS,
+                mAct.shape[0] - row_tile * self._TILE_ROWS,
+                mAct.shape[1] - cta_col * self._TILE_COLS,
             )
 
         gAct = self._thread_view(mAct, row_tile, cta_col)
@@ -547,47 +444,66 @@ class MXFP8GatedQuantizeG2RKernel:
         if cutlass.const_expr(IS_BWD):
             gGrad = self._thread_view(mGrad, row_tile, cta_col)
 
+        load_atom = cute.make_copy_atom(
+            cute.nvgpu.CopyG2ROp(),
+            DTYPE,
+            num_bits_per_copy=min(ELEMENTS_X * DTYPE.width, max_num_bits_per_copy_ld_global()),
+            # TODO(kainingz): due to https://github.com/NVIDIA/cutlass/issues/3726 using
+            # invariant=True here will drop the cache policy
+            invariant=False,
+        )
+        rAct = cute.make_rmem_tensor((ELEMENTS_X, ELEMENTS_Y), DTYPE)
+        rGate = cute.make_rmem_tensor((ELEMENTS_X, ELEMENTS_Y), DTYPE)
+        rGrad = None
+        if cutlass.const_expr(IS_BWD):
+            rGrad = cute.make_rmem_tensor((ELEMENTS_X, ELEMENTS_Y), DTYPE)
+        for gT_thread, rT in ((gAct, rAct), (gGate, rGate), (gGrad, rGrad)):
+            if cutlass.const_expr(rT is not None):
+                load_thread_rows(
+                    gT_thread,
+                    rT,
+                    load_atom,
+                    cache_policy,
+                    ELEMENTS_Y_PER_THREAD=ELEMENTS_Y,
+                    ELEMENTS_X_PER_THREAD=ELEMENTS_X,
+                    EDGE=TAILS,
+                    rows_left=rows_left,
+                )
+
         # The gated op in FP32, rounded to BF16 as gated_mxfp8.cuh does before taking amaxes:
         # rX0 is the forward output or the act half's gradient, rX1 the gate half's gradient.
-        # Inputs are loaded _ROWS_IN_FLIGHT rows at a time.
         rX0 = cute.make_rmem_tensor((ELEMENTS_X, ELEMENTS_Y), DTYPE)
         rX1 = None
         if cutlass.const_expr(IS_BWD):
             rX1 = cute.make_rmem_tensor((ELEMENTS_X, ELEMENTS_Y), DTYPE)
-        for first_row in cutlass.range_constexpr(0, ELEMENTS_Y, self._ROWS_IN_FLIGHT):
-            rAct = self._load_rows(gAct, first_row, rows_left, cache_policy, TAILS=TAILS)
-            rGate = self._load_rows(gGate, first_row, rows_left, cache_policy, TAILS=TAILS)
-            rGrad = None
+        for row_idx in cutlass.range_constexpr(ELEMENTS_Y):
+            rGrad_row = rX1_row = None
             if cutlass.const_expr(IS_BWD):
-                rGrad = self._load_rows(gGrad, first_row, rows_left, cache_policy, TAILS=TAILS)
-            for t in cutlass.range_constexpr(self._ROWS_IN_FLIGHT):
-                rGrad_row = rX1_row = None
-                if cutlass.const_expr(IS_BWD):
-                    rGrad_row = rGrad[None, t]
-                    rX1_row = rX1[None, first_row + t]
-                row = (
-                    rAct[None, t],
-                    rGate[None, t],
-                    rGrad_row,
-                    rX0[None, first_row + t],
-                    rX1_row,
-                    limit,
-                    alpha,
-                    glu_linear_offset,
-                    beta1,
-                    beta2,
-                )
-                # SwiGLU's sigmoid takes its fast reciprocal on rows whose act values allow it.
-                # Each path is a loop of one trip or none, so a warp whose rows all take one path
-                # skips the other.
-                if cutlass.const_expr(self.cfg.GATED_ACTIVATION == "swiglu"):
-                    fast = self._row_takes_fast_rcp(rAct[None, t])
-                    for _ in cutlass.range(fast, unroll=1):
-                        self._gated_row(*row, FAST_RCP=True)
-                    for _ in cutlass.range(Int32(1) - fast, unroll=1):
-                        self._gated_row(*row, FAST_RCP=False)
-                else:
+                rGrad_row = rGrad[None, row_idx]
+                rX1_row = rX1[None, row_idx]
+            row = (
+                rAct[None, row_idx],
+                rGate[None, row_idx],
+                rGrad_row,
+                rX0[None, row_idx],
+                rX1_row,
+                limit,
+                alpha,
+                glu_linear_offset,
+                beta1,
+                beta2,
+            )
+            # SwiGLU's sigmoid takes its fast reciprocal on rows whose act values allow it.
+            # Each path is a loop of one trip or none, so a warp whose rows all take one path
+            # skips the other.
+            if cutlass.const_expr(self.cfg.GATED_ACTIVATION == "swiglu"):
+                fast = row_takes_fast_rcp(rAct[None, row_idx])
+                for _ in cutlass.range(fast, unroll=1):
+                    self._gated_row(*row, FAST_RCP=True)
+                for _ in cutlass.range(Int32(1) - fast, unroll=1):
                     self._gated_row(*row, FAST_RCP=False)
+            else:
+                self._gated_row(*row, FAST_RCP=False)
 
         self._quantize_part(
             rX0,

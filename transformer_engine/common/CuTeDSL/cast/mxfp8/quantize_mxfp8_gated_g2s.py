@@ -23,7 +23,7 @@ from typing import Optional
 import cutlass
 from cutlass import cute
 from cutlass import pipeline
-from cutlass import Float32, Int32, Uint8, Uint16, Uint32
+from cutlass import Boolean, Float32, Int32, Uint8, Uint16, Uint32
 from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 
 from transformer_engine.common.CuTeDSL.utils import (
@@ -595,6 +595,23 @@ class MXFP8GatedQuantizeG2SKernel(MXFP8QuantizeGeneralG2SKernel):
         assert (
             self._NUM_STAGES <= self._NUM_TILES
         ), f"{self._NUM_STAGES} pipeline stages for {self._NUM_TILES} tiles per CTA"
+
+    @cute.jit
+    def eligible_to_dispatch(  # pylint: disable=arguments-differ,unused-argument
+        self,
+        mGatedInput: cute.Tensor,
+        mS_col: Optional[cute.Tensor],
+    ) -> Boolean:
+        """Runtime check: dropping the scale bounds checks is only safe when the CTAs tile the
+        input exactly."""
+        eligible = True
+        if cutlass.const_expr(self.SKIP_SCALE_BOUNDS):
+            M = mGatedInput.shape[0]
+            N = mGatedInput.shape[1] // 2
+            # Each CTA always processes _NUM_TILES tiles, including OOB ones, so M must divide
+            # them all
+            eligible = M % (self._TILE_ROWS * self._NUM_TILES) == 0 and N % self._TILE_COLS == 0
+        return eligible
 
     @cute.jit
     def __call__(
@@ -1193,11 +1210,15 @@ class MXFP8GatedQuantizeEntry:
         # pylint: disable-next=import-outside-toplevel
         from .quantize_mxfp8_gated_g2r_bidim import MXFP8GatedQuantizeG2RKernel
 
-        self.g2r_kernel = (
-            MXFP8GatedQuantizeG2RKernel(cfg) if MXFP8GatedQuantizeG2RKernel.supports(cfg) else None
+        # Candidate kernels in dispatch priority order; the first one whose runtime
+        # eligible_to_dispatch check passes is launched. The last one is always eligible.
+        self.preferred_kernels = (
+            [MXFP8GatedQuantizeG2RKernel(cfg)] if MXFP8GatedQuantizeG2RKernel.supports(cfg) else []
         )
-        self.kernel = MXFP8GatedQuantizeG2SKernel(cfg)
-        self.kernel_skip_scale_bounds = MXFP8GatedQuantizeG2SKernel(cfg, SKIP_SCALE_BOUNDS=True)
+        self.preferred_kernels += [
+            MXFP8GatedQuantizeG2SKernel(cfg, SKIP_SCALE_BOUNDS=True),
+            MXFP8GatedQuantizeG2SKernel(cfg),
+        ]
 
     @cute.jit
     def __call__(
@@ -1230,18 +1251,8 @@ class MXFP8GatedQuantizeEntry:
             stream,
         )
         dispatched = False
-        if cutlass.const_expr(self.g2r_kernel is not None):
-            if self.g2r_kernel.eligible_to_dispatch(mGatedInput, mS_col):
-                dispatched = True
-                self.g2r_kernel(*args)
-        if not dispatched:
-            M = mGatedInput.shape[0]
-            N = mGatedInput.shape[1] // 2
-            k = self.kernel
-            # Each CTA always processes _NUM_TILES tiles, including OOB ones, so M must divide them
-            # all
-            shape_is_divisible = M % (k._TILE_ROWS * k._NUM_TILES) == 0 and N % k._TILE_COLS == 0
-            if shape_is_divisible:
-                self.kernel_skip_scale_bounds(*args)
-            else:
-                self.kernel(*args)
+        for kernel in self.preferred_kernels:
+            if not dispatched:
+                if kernel.eligible_to_dispatch(mGatedInput, mS_col):
+                    dispatched = True
+                    kernel(*args)

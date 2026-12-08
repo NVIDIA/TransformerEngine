@@ -71,23 +71,6 @@ def _bf16_nan_magnitudes_to_zero(pair: Uint32) -> Uint32:
 
 
 @cute.jit
-def _bf16_mx_scale_reciprocal_fused(
-    magnitude: Uint32, MAX_EXPONENT: cutlass.Constexpr[int]
-) -> Uint32:
-    """bf16_mx_scale_reciprocal with a gated activation: a NaN block amax gives the reciprocal of
-    amax 0 (see _bf16_nan_magnitudes_to_zero). Same instructions, so it costs nothing extra."""
-    rounded = (magnitude + Uint32(31)) & Uint32(0x7F80)
-    if rounded < Uint32(MAX_EXPONENT << 7):  # pylint: disable=consider-using-max-builtin
-        rounded = Uint32(MAX_EXPONENT << 7)
-    reciprocal = Uint32((254 + MAX_EXPONENT) << 7) - rounded
-    if magnitude >= Uint32(0x7F80):
-        reciprocal = Uint32(0x0040)
-        if magnitude != Uint32(0x7F80):
-            reciprocal = Uint32(254 << 7)
-    return reciprocal
-
-
-@cute.jit
 def _quantize_rowwise(
     rX: cute.Tensor,
     gO_row_thread: cute.Tensor,
@@ -131,12 +114,9 @@ def _quantize_rowwise(
     is_writer_thread = tidx % THREADS_X_PER_MX_BLOCK == 0
     for row_idx in cutlass.range_constexpr(ELEMENTS_Y_PER_THREAD):
         rX_row_i32 = cute.recast_tensor(rX[None, row_idx], Int32)
-        if cutlass.const_expr(GATED):
-            reciprocal = _bf16_mx_scale_reciprocal_fused(
-                extract_mx_block_amax(rX_row_i32), MAX_EXPONENT
-            )
-        else:
-            reciprocal = bf16_mx_scale_reciprocal(extract_mx_block_amax(rX_row_i32), MAX_EXPONENT)
+        reciprocal = bf16_mx_scale_reciprocal(
+            extract_mx_block_amax(rX_row_i32), MAX_EXPONENT, NAN_TO_ZERO=GATED
+        )
         reciprocal_pair = reciprocal | (reciprocal << Uint32(16))
         for pack_idx in cutlass.range_constexpr(
             cute.size(rO_row_u32)
@@ -900,6 +880,7 @@ def quantize_mxfp8_rmem_tile_bidimensional(
     GATED: the values come from a gated activation (see _bf16_nan_magnitudes_to_zero). With EDGE,
     rows_left and cols_ok come from thread_tile_bounds, and the tile's columns from cols_valid on
     are past the tensor."""
+    assert not GATED or DTYPE is cutlass.BFloat16, "GATED takes BF16 values only"
     TILE_ROWS = CTA_THREADS_Y * ELEMENTS_Y_PER_THREAD
     THREADS_X_PER_MX_BLOCK = MXFP8_BLOCK_SCALING_SIZE // ELEMENTS_X_PER_THREAD
     THREADS_Y_PER_MX_BLOCK = MXFP8_BLOCK_SCALING_SIZE // ELEMENTS_Y_PER_THREAD
@@ -1046,7 +1027,7 @@ def quantize_mxfp8_rmem_tile_bidimensional(
 
 
 @cute.jit
-def _row_takes_fast_rcp(rX_row: cute.Tensor) -> Int32:
+def row_takes_fast_rcp(rX_row: cute.Tensor) -> Int32:
     """1 if every BF16 value of the thread row is at least SIGMOID_FAST_RCP_MIN (so none is NaN),
     else 0."""
     rX_i32 = cute.recast_tensor(rX_row, Int32)
@@ -1061,7 +1042,7 @@ def _row_takes_fast_rcp(rX_row: cute.Tensor) -> Int32:
 @cute.jit
 def _silu_row(rX_row: cute.Tensor, FAST_RCP: cutlass.Constexpr[bool]):
     """act_silu of the thread row's BF16 values, in place. FAST_RCP: the sigmoid takes its fast
-    reciprocal (sigmoid's fast_rcp), for a row where _row_takes_fast_rcp holds."""
+    reciprocal (sigmoid's fast_rcp), for a row where row_takes_fast_rcp holds."""
     rX_i32 = cute.recast_tensor(rX_row, Int32)
     for i in cutlass.range_constexpr(cute.size(rX_i32)):
         lo = x2_lo_to_f32_bf16(rX_i32[i])
@@ -1205,7 +1186,7 @@ def quantize_mxfp8_gmem_tile_bidimensional(
             # The sigmoid takes its fast reciprocal on rows whose values allow it. Each path is a
             # loop of one trip or none, so a warp whose rows all take one path skips the other.
             for row_idx in cutlass.range_constexpr(ELEMENTS_Y_PER_THREAD):
-                fast = _row_takes_fast_rcp(rX[None, row_idx])
+                fast = row_takes_fast_rcp(rX[None, row_idx])
                 for _ in cutlass.range(fast, unroll=1):
                     _silu_row(rX[None, row_idx], FAST_RCP=True)
                 for _ in cutlass.range(Int32(1) - fast, unroll=1):
