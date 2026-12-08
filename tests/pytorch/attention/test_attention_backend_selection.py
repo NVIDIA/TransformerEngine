@@ -458,6 +458,71 @@ def test_thd_backend_cache_tracks_execution_context(monkeypatch, changed_field):
     assert selector.call_count == 2
 
 
+@pytest.mark.parametrize(
+    "capability, version, overrides, expected",
+    [
+        pytest.param((12, 0), (9, 26, 0), {}, "unfused", id="sm120-compact-learnable"),
+        pytest.param(
+            (12, 0),
+            (9, 29, 0),
+            {"softmax_type": "off-by-one"},
+            "unfused",
+            id="sm120-compact-off-by-one",
+        ),
+        pytest.param((12, 0), (9, 29, 0), {"batch_size": 1}, "unfused", id="sm120-compact-batch-1"),
+        pytest.param(
+            (12, 0),
+            (9, 29, 0),
+            {"batch_size": 1, "pad_between_seqs": True},
+            None,
+            id="sm120-padded-batch-1",
+        ),
+        pytest.param(
+            (12, 0), (9, 29, 0), {"requires_backward": False}, "fused", id="sm120-forward-only"
+        ),
+        pytest.param((12, 0), (9, 29, 0), {"softmax_type": "vanilla"}, "fused", id="sm120-vanilla"),
+        pytest.param((12, 0), (9, 25, 1), {}, "fused", id="sm120-before-regression"),
+        pytest.param((12, 1), (9, 29, 0), {}, "unfused", id="sm121-single-device"),
+        pytest.param(
+            (12, 1),
+            (9, 25, 1),
+            dict(batch_size=1, context_parallel=True, cp_comm_type="a2a", cp_size=2, cp_size_a2a=2),
+            None,
+            id="sm121-cp",
+        ),
+    ],
+)
+def test_sm12x_thd_sink_backend_selection(monkeypatch, capability, version, overrides, expected):
+    monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
+    monkeypatch.setattr(dpa_utils, "get_device_compute_capability", lambda device: capability)
+    monkeypatch.setattr(dpa_utils, "get_cudnn_version", lambda: version)
+    monkeypatch.setattr(
+        dpa_utils,
+        "_get_fused_attn_backend",
+        lambda **kwargs: (dpa_utils.FusedAttnBackend.F16.value, ""),
+    )
+    options = dict(
+        device=torch.device("cuda:0"),
+        qkv_layout="thd_thd_thd",
+        attn_mask_type="padding_causal",
+        num_heads=8,
+        num_gqa_groups=8,
+        batch_size=2,
+        softmax_type="learnable",
+        requires_backward=True,
+        is_training=False,
+    )
+    options.update(overrides)
+    flash, _, fused, _, unfused, _ = dpa_utils.get_attention_backend(
+        dpa_utils.AttentionParams(**options)
+    )
+    assert not flash
+    assert bool(fused) is (expected == "fused")
+    assert bool(unfused) is (expected == "unfused")
+
+
 def _sm12x_attention():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
         pytest.skip("Requires an SM12x GPU")
