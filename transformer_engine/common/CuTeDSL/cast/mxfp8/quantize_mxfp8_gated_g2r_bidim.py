@@ -7,10 +7,10 @@
 A CTA covers 256 output columns of one 32-row band. Each thread loads its rows of the act and
 gate halves (and of the incoming gradient, in backward) into registers, computes the gated op
 there with the elementwise math of the shared-memory port (quantize_mxfp8_gated_g2s.py, which
-mirrors gated_mxfp8.cuh), rounds it to BF16 as the CUDA kernels do, and quantizes the band in
-both directions from registers with the bidimensional register-tile quantizer
+mirrors gated_mxfp8.cuh), rounds it to BF16 as the CUDA kernels do, and quantizes the band from
+registers, columnwise and optionally rowwise, with the bidimensional register-tile quantizer
 (quantize_mxfp8_g2r_bidim.py). The backward quantizes its two output halves one after the other
-from the same band. Both write the bytes gated_mxfp8.cuh writes.
+from the same band. Forward and backward write the bytes gated_mxfp8.cuh writes.
 """
 
 from typing import Optional
@@ -52,7 +52,8 @@ def _row_tile(
 ) -> cute.Tensor:
     """The (row_tile, cta_col) tile of a row-major mT, which may be a column slice of a wider
     tensor (row stride 2N): the tile's base takes the 64-bit product once and offsets within the
-    tile are 32-bit. Every row stride is N or 2N, and the C++ dispatcher requires N % 32 == 0."""
+    tile are 32-bit: the full 64-bit layout costs registers and instructions on every access.
+    Every row stride is N or 2N, and the C++ dispatcher requires N % 32 == 0."""
     row_stride = cute.assume(Int32(mT.layout.stride[0]), divby=32)
     base = Int64(row_tile) * Int64(TILER[0]) * Int64(row_stride) + Int64(cta_col) * Int64(TILER[1])
     return cute.make_tensor(
@@ -74,7 +75,9 @@ class MXFP8GatedQuantizeG2RKernel:
 
     @staticmethod
     def supports(cfg: MXFP8GatedQuantizeConfig) -> bool:
-        """BF16 with columnwise output (rowwise optional)."""
+        """BF16 with columnwise output (rowwise optional): the gated op unpacks and repacks BF16
+        pairs, and the register-tile quantizer takes GATED for BF16 only. FP16, FP32 and
+        rowwise-only output take the shared-memory kernel."""
         return cfg.DTYPE is cutlass.BFloat16 and cfg.COLWISE
 
     @cute.jit
@@ -234,7 +237,7 @@ class MXFP8GatedQuantizeG2RKernel:
         beta2: Optional[Float32],
         TAILS: cutlass.Constexpr[bool],
     ):
-        """Quantize the CTA's row band, blockIdx.y."""
+        """Quantize the CTA's 256 columns (blockIdx.x) of row band blockIdx.y."""
         cta_col, row_tile, _ = cute.arch.block_idx()
         cache_policy = create_l2_policy(True)
         TILE_ROWS = self._CTA_THREADS_Y * self._ELEMENTS_Y_PER_THREAD
@@ -526,8 +529,8 @@ class MXFP8GatedQuantizeG2RKernel:
             self._CTA_THREADS_Y, self._CTA_THREADS_X, ELEMENTS_Y, ELEMENTS_X
         )
 
-        # With TAILS every band is predicated: rows and columns past the tensor load as zeros,
-        # which every gated op maps to zero, and are not stored.
+        # With TAILS (a band that crosses the tensor's edge), rows and columns past the tensor
+        # load as zeros, which every gated op maps to zero, and are not stored.
         rows_left = Int32(ELEMENTS_Y)
         cols_ok = Boolean(True)
         if cutlass.const_expr(TAILS):

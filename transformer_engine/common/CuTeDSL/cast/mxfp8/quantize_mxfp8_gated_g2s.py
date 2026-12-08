@@ -1215,7 +1215,6 @@ class MXFP8GatedQuantizeEntry:
         beta2: Optional[Float32],
         stream: CUstream,
     ):
-        """Dispatch to the appropriate kernel based on the shape divisibility to skip unnecessary scale bounds checks."""
         args = (
             mGatedInput,
             mYGrad,

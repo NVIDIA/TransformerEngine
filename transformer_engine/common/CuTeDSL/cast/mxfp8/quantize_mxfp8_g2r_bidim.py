@@ -825,7 +825,8 @@ def thread_tile_bounds(
 ):
     """(rows_left, cols_ok) of the calling thread in a tile that ends at rows_valid rows and
     cols_valid columns: its rows from rows_left on are past the tensor, and all of them when its
-    columns are (a thread's columns lie all inside or all past the tensor)."""
+    columns are (a thread's columns lie all inside or all past the tensor, as N is a multiple of
+    its column count)."""
     tidx, _, _ = cute.arch.thread_idx()
     tile_coords = cute.make_identity_tensor(tile_shape)
     thread_origin = cute.composition(tile_coords, tv_layout)[tidx, 0]
@@ -1107,9 +1108,8 @@ def quantize_mxfp8_gmem_tile_bidimensional(
     given.
 
     TILE_ROWS = CTA_THREADS_Y * ELEMENTS_Y_PER_THREAD = 32, so every columnwise
-    MXFP8 block is contained in the tile. Each warp owns ELEMENTS_Y_PER_THREAD
-    consecutive rows, and each lane owns ELEMENTS_X_PER_THREAD adjacent columns.
-    Load the tile once, then reuse its registers for each enabled quantization pass.
+    MXFP8 block is contained in the tile. The CTA's threads hold the tile as thread_tile_layout
+    lays it out. Load the tile once, then reuse its registers for each enabled quantization pass.
     The tensors of a disabled direction are unused and may be None.
     """
     tidx, _, _ = cute.arch.thread_idx()
@@ -1134,10 +1134,8 @@ def quantize_mxfp8_gmem_tile_bidimensional(
         # invariant=True here will drop the cache policy
         invariant=False,
     )
-    # With EDGE the tile ends at rows_valid rows and cols_valid columns: the thread's rows from
-    # rows_left on are past the tensor, and all of them when its columns are (a thread's columns
-    # lie all inside or all past the tensor, as N % 16 == 0). They load as zeros, which leave
-    # the column amaxes and dbias unchanged, and are not stored.
+    # With EDGE, the thread's rows and columns past the tensor (thread_tile_bounds) load as zeros,
+    # which leave the column amaxes and dbias unchanged, and are not stored.
     rows_left = Int32(ELEMENTS_Y_PER_THREAD)
     cols_ok = Boolean(True)
     if cutlass.const_expr(EDGE):
