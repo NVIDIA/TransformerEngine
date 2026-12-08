@@ -2004,10 +2004,8 @@ class DotProductAttention(TransformerEngineBaseModule):
             and input configuration, then applies a performance-based preference order.
             On supported pre-Hopper GPUs, FlashAttention is preferred over FusedAttention and
             UnfusedDotProductAttention when both optimized backends are eligible. On Hopper and
-            newer GPUs, including Blackwell, FusedAttention is generally preferred over
-            FlashAttention and UnfusedDotProductAttention when both optimized backends are eligible.
-            On SM100 and SM103, FlashAttention 2 is preferred over FusedAttention when both are
-            eligible for ``thd`` training with nonzero dropout.
+            newer GPUs, including Blackwell, FusedAttention is generally preferred over FlashAttention and
+            UnfusedDotProductAttention when both optimized backends are eligible.
             If FusedAttention is being used, users can also choose to switch to flash-attn's
             implementation for backward by setting :attr:`NVTE_FUSED_ATTN_USE_FAv2_BWD=1`
             (default: 0), because of the performance differences between various versions of
