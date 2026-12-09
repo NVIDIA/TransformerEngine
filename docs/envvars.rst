@@ -93,15 +93,6 @@ Optional Dependencies
    :Default: ``0``
    :Description: Enable NVSHMEM support. When set to ``1``, requires ``NVSHMEM_HOME`` to be set to the NVSHMEM installation directory.
 
-.. envvar:: NVTE_WITH_CUTEDSL
-
-   :Type: ``int`` (0 or 1)
-   :Default: ``0``
-   :Description: Enable CuTeDSL support when building ``libtransformer_engine.so``. When set to ``1``, requires
-                 CPython Stable ABIs from Python 3.10 and above, and ``apache-tvm-ffi`` installed.
-                 Note: when linking ``libtransformer_engine.so`` built with ``NVTE_WITH_CUTEDSL=1`` to a standalone C++ executable,
-                 you must provide the definition of these CPython symbols. See ``tests/cpp/CMakeLists.txt`` for an example.
-
 .. envvar:: NVTE_BUILD_ACTIVATION_WITH_FAST_MATH
 
    :Type: CMake option
@@ -148,10 +139,11 @@ General
 .. envvar:: NVTE_ENABLE_CUTEDSL_BACKEND
 
    :Type: ``int`` (0 or 1)
-   :Default: ``0``
-   :Description: Use CuTeDSL kernel implementations when available. This requires that Transformer Engine was built with ``NVTE_WITH_CUTEDSL=1``.
-                 It also requires ``apache-tvm-ffi`` and ``nvidia-cutlass-dsl>=4.8.0`` to be installed and you are using CPython 3.10 or later.
+   :Default: ``1``
+   :Description: Use CuTeDSL kernel implementations when available.
+                 This requires ``apache-tvm-ffi`` and ``nvidia-cutlass-dsl>=4.8.0`` to be installed and you are using CPython 3.10 or later.
                  If these requirements are not met, Transformer Engine will fall back to using CUDA C++ kernels if possible.
+                 Set to ``0`` to always use the CUDA C++ kernels.
 
 .. envvar:: NVTE_REPORT_IF_CUTEDSL_BACKEND_NOT_CHOSEN
 
@@ -254,7 +246,7 @@ backend-selection overview.
 
    :Type: ``int`` (0, 1 or 2), optionally followed by ``:<ranks>``
    :Default: ``0``
-   :Description: Log FusedAttention graph cache activity to stderr, prefixed with ``[FUSED-ATTN-CACHE]``. ``1`` prints an end-of-run summary of the cache counters and the mean time of each cuDNN build stage. ``2`` additionally traces every event as it happens: each graph built, each graph cuDNN accepts and the cache keeps, each lookup and whether it hit or missed, each first execution that compiles kernels, and each execution. When the launcher exports a rank, only rank 0 logs; append ``:<ranks>`` to override, as in ``1:all`` for level 1 on every rank or ``2:0,3`` for level 2 on ranks 0 and 3.
+   :Description: Log FusedAttention graph cache activity to stderr, prefixed with ``[FUSED-ATTN-CACHE]``. ``1`` prints a summary of cache counters and build timings at process exit. ``2`` also prints individual events. Ordinary SDPA and Flex Attention contribute to the same per-framework summary; Flex Attention uses the ``f16`` forward/backward counters. Uncacheable callbacks report graph construction and compilation without cache hits, misses, or insertions. At both levels, JAX diagnostics describe graph construction and caching during tracing, rather than each execution of a compiled function. When the launcher exports a rank, only rank 0 logs; append ``:<ranks>`` to override, as in ``1:all`` for level 1 on every rank or ``2:0,3`` for level 2 on ranks 0 and 3.
 
 .. envvar:: NVTE_ALLOW_NONDETERMINISTIC_ALGO
 
@@ -296,13 +288,17 @@ FP8 Configuration
 
    :Type: ``int`` (0 or 1)
    :Default: ``1``
-   :Description: Enable FP8 in the backward pass of DotProductAttention. ``1`` = FP8 forward and backward, ``0`` = FP8 forward and FP16/BF16 backward.
+   :Description: When FP8 attention is enabled in PyTorch or JAX, control whether the backward pass also uses FP8. ``1`` = FP8 forward and backward, ``0`` = FP8 forward and FP16/BF16 backward.
 
 .. envvar:: NVTE_DPA_FP8CS_O_in_F16
 
    :Type: ``int`` (0 or 1)
    :Default: ``1``
-   :Description: For Float8CurrentScaling in DotProductAttention, use FP16/BF16 for the output tensor in the backward pass. ``1`` = use F16/BF16 output in backward, ``0`` = use FP8 output in backward.
+   :Description: For current-scaled FP8 attention in PyTorch, control the precision
+      of the forward output tensor consumed by the backward pass. ``1`` = use FP16/BF16
+      output in backward, ``0`` = quantize it to FP8. This option does not affect MXFP8
+      attention or FP16/BF16 backward selected with ``NVTE_FP8_DPA_BWD=0``. JAX attention
+      does not support current tensor scaling and ignores this option.
 
 .. envvar:: NVTE_DPA_FP8_RECIPE
 
@@ -395,7 +391,19 @@ Kernel Configuration
 
    :Type: ``int`` (0 or 1)
    :Default: ``0``
-   :Description: Enable row-scaled NVFP4 tensors for forward activation quantizers in the ``NVFP4BlockScaling`` recipe. When set to ``1`` (or when ``NVFP4BlockScaling(row_scaled_activation=True)`` is used), rowwise ``amax`` metadata is stored as one FP32 value per tensor row instead of a single scalar.
+   :Description: Quantize activations and gradients to row-scaled NVFP4 in the ``NVFP4BlockScaling`` recipe (equivalent to ``NVFP4BlockScaling(row_scaled_activation=True)``). The per-tensor ``amax`` is replaced by one ``amax`` per tensor row (rowwise) and per tensor column (columnwise). Sequence parallelism, Userbuffers communication overlap, and ``transformer_engine.pytorch.ops.GroupedLinear`` are not supported.
+
+.. envvar:: NVTE_NVFP4_ROW_SCALED_WEIGHT
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Quantize weights to row-scaled NVFP4 in the ``NVFP4BlockScaling`` recipe (equivalent to ``NVFP4BlockScaling(row_scaled_weight=True)``). Requires ``NVTE_NVFP4_DISABLE_2D_QUANTIZATION=1`` and BF16 weights with both dimensions divisible by 32. The restrictions of :envvar:`NVTE_NVFP4_ROW_SCALED_ACTIVATION` apply. 4over6 on weights and casting master weights with ``quantize_master_weights`` are not supported.
+
+.. envvar:: NVTE_NVFP4_RECIPE_FC1_DY_AMAX_FROM_DGLU
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: **Experimental** and subject to change without notice. In the fused grouped MLP backward with NVFP4 and a GLU activation, derive the per-expert amaxes for quantizing the FC1 grad output from the amax that the FC2 dGLU epilogue already computes, instead of a separate amax pass over the FC1 grad output. The rowwise amax is exact. With RHT, the columnwise (wgrad) amax is replaced by the upper bound ``4 * rowwise amax`` on the post-RHT amax (the 16-point RHT is normalized by 1/4), which is looser than the exact post-RHT amax (8-13x on DeepSeek-V3 gradients, i.e. up to about 3.7 binades of FP8 scale range left unused in the wgrad operand). The bound can never overflow; it only reduces the precision headroom of the columnwise quantization.
 
 .. envvar:: NVTE_NVFP4_4OVER6
 

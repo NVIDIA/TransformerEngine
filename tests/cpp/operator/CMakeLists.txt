@@ -11,6 +11,7 @@ add_executable(test_operator
                test_cast_gated_swiglu.cu
                test_cast_mxfp8_gated_swiglu.cu
                test_qdq.cu
+               test_cast_mxfp4.cu
                test_cast_mxfp8.cu
                test_cast_mxfp8_act_exact.cu
                test_cast_mxfp8_grouped.cu
@@ -49,6 +50,7 @@ add_executable(test_operator
                test_swap_first_dims.cu
                test_gemm.cu
                test_grouped_gemm.cu
+               test_linear_attention.cu
                ../test_common.cu)
 
 # Find required packages
