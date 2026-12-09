@@ -56,3 +56,5 @@ __all__ = [
     "flax",
     "quantize",
 ]
+
+assert False
