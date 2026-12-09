@@ -816,13 +816,8 @@ def _cast_master_weights_to_nvfp4_2d(
         cu_tiles.append(cu_tiles[-1] + tile_shapes[-1][0] * tile_shapes[-1][1])
     # Tiles outside this rank's shards keep a zero amax for the max all-reduce.
     packed_amaxes = torch.zeros(cu_tiles[-1], dtype=torch.float32, device=device)
-    packed_scales = torch.empty(cu_tiles[-1], dtype=torch.float32, device=device)
     amaxes = [
         packed_amaxes[cu_tiles[i] : cu_tiles[i + 1]].view(tile_shapes[i])
-        for i in range(len(params))
-    ]
-    scales = [
-        packed_scales[cu_tiles[i] : cu_tiles[i + 1]].view(tile_shapes[i])
         for i in range(len(params))
     ]
     global_amaxes = torch.empty(len(params), dtype=torch.float32, device=device)
@@ -889,11 +884,11 @@ def _cast_master_weights_to_nvfp4_2d(
         )
         for model_weight, _, _, _ in params
     ]
+    target_scales = [model_weight._rowwise_scale_inv for model_weight, _, _, _ in params]
     tex.nvfp4_2d_multi_tensor_fused_scale(
         amaxes,
         global_amax_views,
-        scales,
-        [model_weight._rowwise_scale_inv for model_weight, _, _, _ in params],
+        target_scales,
         target_amaxes,
         block_len,
         scale_dtype=scale_dtype,
@@ -904,7 +899,7 @@ def _cast_master_weights_to_nvfp4_2d(
         tex.nvfp4_2d_multi_tensor_partial_cast(
             inputs,
             [output for _, _, output in shards],
-            [scales[i] for i, _, _ in shards],
+            [target_scales[i] for i, _, _ in shards],
             [global_scale_views[i] for i, _, _ in shards],
             h_list,
             w_list,

@@ -9,13 +9,16 @@
 #include <cassert>
 
 #include "../common.h"
+#include "../util/cuda_runtime.h"
 #include "../utils.cuh"
+#include "partial_cast.h"
 
 namespace transformer_engine {
 namespace fp8_block_scaling_recipe {
 
 constexpr int kTileDim = 128;
 constexpr int kThreadsPerBlock = 256;
+constexpr int kCastVectorSize = 4;
 
 template <typename IType>
 __global__ void __launch_bounds__(kThreadsPerBlock)
@@ -75,85 +78,56 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   }
 }
 
-template <typename IType, typename OType, bool kWidthAligned>
+template <typename IType, typename OType, bool kVectorized>
 __global__ void __launch_bounds__(kThreadsPerBlock)
     fp8_block_scaling_partial_cast_kernel(const IType *input, OType *output, const float *scale_ptr,
-                                          const size_t scale_stride_h, const size_t scale_stride_w,
-                                          const size_t h, const size_t w, const size_t start_offset,
-                                          const size_t len) {
-  using transformer_engine::Vec;
-
+                                          const size_t scale_stride_h, const size_t w,
+                                          const size_t first_row, const size_t last_row,
+                                          const size_t start_offset, const size_t len,
+                                          const size_t first_block_row,
+                                          const size_t rows_per_block) {
   static_assert(sizeof(OType) == 1);
-  constexpr int kNumOutputElemsPerBank = 4 / sizeof(OType);
-  constexpr int kThreadsPerWarp = 32;
-  constexpr int kLoopsPerRow = kTileDim / kThreadsPerWarp;
-  constexpr int kNumWarps = kThreadsPerBlock / kThreadsPerWarp;
-  constexpr int kRowsPerWarp = kTileDim / kNumWarps;
+  constexpr int kElementsPerThread = kVectorized ? kCastVectorSize : 1;
+  constexpr int kThreadsPerRow = kTileDim / kElementsPerThread;
+  constexpr int kRowsPerIteration = kThreadsPerBlock / kThreadsPerRow;
 
-  __shared__ OType smem[kTileDim][kTileDim + kNumOutputElemsPerBank];
-
-  const int tile_w = blockIdx.x;
-  const int tile_h = blockIdx.y;
-  const size_t end_offset = start_offset + len;
-  const IType *input_minus_offset = input - start_offset;
-  OType *output_minus_offset = output - start_offset;
-
-  const float scale = scale_ptr[tile_h * scale_stride_h + tile_w * scale_stride_w];
-
-  // Load input data into shared memory
-  bool skip_store = true;
-  for (int i = 0; i < kRowsPerWarp; ++i) {
-    for (int j = 0; j < kLoopsPerRow; ++j) {
-      const int h_in_smem = threadIdx.x / kThreadsPerWarp * kRowsPerWarp + i;
-      const int w_in_smem = threadIdx.x % kThreadsPerWarp + kThreadsPerWarp * j;
-      const int h_in_input = tile_h * kTileDim + h_in_smem;
-      const int w_in_input = tile_w * kTileDim + w_in_smem;
-      const size_t idx_in_input = static_cast<size_t>(h_in_input) * w + w_in_input;
-      if (h_in_input < h && w_in_input < w && idx_in_input >= start_offset &&
-          idx_in_input < end_offset) {
-        float inp = static_cast<float>(input_minus_offset[idx_in_input]) * scale;
-        smem[h_in_smem][w_in_smem] = static_cast<OType>(inp);
-        skip_store = false;
-      }
-    }
-  }
-
-  for (int delta = kThreadsPerWarp / 2; delta > 0; delta /= 2) {
-    bool other_skip_store = __shfl_down_sync(0xFFFFFFFF, skip_store, delta);
-    skip_store = skip_store && other_skip_store;
-  }
-  skip_store = __shfl_sync(0xFFFFFFFF, skip_store, 0);
-  if (skip_store) {
+  const size_t block_row = first_block_row + blockIdx.y * rows_per_block;
+  const size_t tile_row = block_row / kTileDim;
+  const size_t tile_col = blockIdx.x;
+  const size_t row_start = max(first_row, block_row);
+  const size_t row_end = min(last_row + 1, block_row + rows_per_block);
+  const size_t col = tile_col * kTileDim + (threadIdx.x % kThreadsPerRow) * kElementsPerThread;
+  if (col >= w) {
     return;
   }
 
-  // Store the casted data into the output.
-  // Note that this store operation might write "out-of-bounds", but it is intentional:
-  //   1. The "out-of-bounds" here only crosses the boundary of the "local shard" (i.e., the region
-  //      from start_offset to end_offset), not the boundary of the entire output memory. Therefore,
-  //      this out-of-bounds write will not cause illegal memory access.
-  //   2. We assume that the subsequent all-gather operation happens in-place, so any parts that
-  //      should not be updated here will be overwritten by the all-gather.
-  // This tricky approach allows us to avoid checking whether each output index falls within
-  // [start, end), resulting in a significant performance improvement.
-  Vec<OType, kNumOutputElemsPerBank> vec_output;
-  for (int i = 0; i < kRowsPerWarp; ++i) {
-    const int row_in_smem = threadIdx.x / kThreadsPerWarp * kRowsPerWarp + i;
-    const int col_in_smem = threadIdx.x % kThreadsPerWarp * kNumOutputElemsPerBank;
-    for (int j = 0; j < kNumOutputElemsPerBank; ++j) {
-      vec_output.data.elt[j] = smem[row_in_smem][col_in_smem + j];
-    }
-    const int row_in_output = tile_h * kTileDim + row_in_smem;
-    const int col_in_output = tile_w * kTileDim + col_in_smem;
-    const size_t idx_in_output = static_cast<size_t>(row_in_output) * w + col_in_output;
-    if (row_in_output < h) {
-      if constexpr (kWidthAligned) {
-        vec_output.store_to(output_minus_offset + idx_in_output);
+  const float scale = scale_ptr[tile_row * scale_stride_h + tile_col];
+  for (size_t row = row_start + threadIdx.x / kThreadsPerRow; row < row_end;
+       row += kRowsPerIteration) {
+    // Unsigned subtraction makes positions before the shard fail the length check.
+    const size_t offset = row * w + col - start_offset;
+    if constexpr (kVectorized) {
+      // The launch guarantees row and vector alignment. Scalar stores cover the shard ends.
+      if (offset <= len - kElementsPerThread) {
+        Vec<IType, kElementsPerThread> input_vec;
+        Vec<OType, kElementsPerThread> output_vec;
+        input_vec.load_from(input + offset);
+#pragma unroll
+        for (int i = 0; i < kElementsPerThread; ++i) {
+          output_vec.data.elt[i] =
+              static_cast<OType>(static_cast<float>(input_vec.data.elt[i]) * scale);
+        }
+        output_vec.store_to(output + offset);
       } else {
-        int num = min(static_cast<size_t>(kNumOutputElemsPerBank),
-                      static_cast<size_t>(col_in_output < w ? w - col_in_output : 0));
-        vec_output.store_to_elts(output_minus_offset, idx_in_output, num);
+#pragma unroll
+        for (int i = 0; i < kElementsPerThread; ++i) {
+          if (offset + i < len) {
+            output[offset + i] = static_cast<OType>(static_cast<float>(input[offset + i]) * scale);
+          }
+        }
       }
+    } else if (offset < len) {
+      output[offset] = static_cast<OType>(static_cast<float>(input[offset]) * scale);
     }
   }
 }
@@ -186,11 +160,17 @@ void fp8_block_scaling_compute_partial_amax(const Tensor inp, Tensor amax, size_
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
-void fp8_block_scaling_partial_cast(const Tensor inp, Tensor out, const Tensor scale, size_t h,
-                                    size_t w, size_t scale_stride_h, size_t scale_stride_w,
-                                    size_t start_offset, size_t block_len, const DType out_dtype,
-                                    cudaStream_t stream) {
-  NVTE_CHECK(block_len == 128, "Currently only block_len = 128 is supported");
+void partial_cast(const Tensor &inp, const Tensor &out, const Tensor &full, size_t h, size_t w,
+                  size_t start_offset, cudaStream_t stream) {
+  const auto &scale = full.scale;
+  NVTE_CHECK(out.data.dtype == DType::kFloat8E4M3 || out.data.dtype == DType::kFloat8E5M2,
+             "Block FP8 output must be E4M3 or E5M2");
+  NVTE_CHECK(scale.dptr != nullptr && scale.dtype == DType::kFloat32,
+             "Block FP8 encoding scales must be float32");
+  NVTE_CHECK(scale.shape.size() == 2 && scale.shape[0] >= DIVUP<size_t>(h, kTileDim) &&
+                 scale.shape[1] >= DIVUP<size_t>(w, kTileDim),
+             "Invalid block FP8 scale shape");
+  const size_t scale_stride_h = scale.shape[1];
 
   size_t len = inp.numel();
 
@@ -198,24 +178,49 @@ void fp8_block_scaling_partial_cast(const Tensor inp, Tensor out, const Tensor s
   assert(start_offset < h * w);
   assert(start_offset + len <= h * w);
 
-  size_t blocks_x = (w + kTileDim - 1) / kTileDim;
-  size_t blocks_y = (h + kTileDim - 1) / kTileDim;
+  const size_t first_row = start_offset / w;
+  const size_t last_row = (start_offset + len - 1) / w;
+  const size_t blocks_x = DIVUP<size_t>(w, kTileDim);
+  // Smaller row blocks expose more parallelism when there are few column tiles.
+  // Hopper also benefits from smaller blocks at nine column tiles.
+  constexpr size_t kNarrowRowsPerBlock = 32;
+  constexpr size_t kHopperNineTileRowsPerBlock = 16;
+  constexpr size_t kMaxGridDimY = 65535;
+  static_assert(kTileDim % kNarrowRowsPerBlock == 0 && kTileDim % kHopperNineTileRowsPerBlock == 0);
+  size_t rows_per_block = kTileDim;
+  if (blocks_x <= 8) {
+    rows_per_block = kNarrowRowsPerBlock;
+  } else if (blocks_x == 9 && cuda::sm_arch() == 90) {
+    rows_per_block = kHopperNineTileRowsPerBlock;
+  }
+  if (last_row / rows_per_block - first_row / rows_per_block + 1 > kMaxGridDimY) {
+    rows_per_block = kTileDim;
+  }
+  const size_t first_block_row = (first_row / rows_per_block) * rows_per_block;
+  const size_t blocks_y = (last_row - first_block_row) / rows_per_block + 1;
   assert(blocks_x <= std::numeric_limits<unsigned int>::max());
   assert(blocks_y <= std::numeric_limits<unsigned int>::max());
-  dim3 grid(blocks_x, blocks_y);
+  const dim3 grid(blocks_x, blocks_y);
 
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       inp.dtype(), inp_dtype,
+      const auto *input = reinterpret_cast<const inp_dtype *>(inp.data.dptr);
+      const auto input_alignment =
+          reinterpret_cast<uintptr_t>(input) / sizeof(inp_dtype) % kCastVectorSize;
+      const auto output_alignment = reinterpret_cast<uintptr_t>(out.data.dptr) % kCastVectorSize;
+      const auto shard_alignment = start_offset % kCastVectorSize;
+      const bool vectorized = w % kCastVectorSize == 0 && len >= kCastVectorSize &&
+                              input_alignment == shard_alignment &&
+                              output_alignment == shard_alignment;
       TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
-          out_dtype, fp8_type,
+          out.data.dtype, fp8_type,
           TRANSFORMER_ENGINE_SWITCH_CONDITION(
-              w % kTileDim == 0, kWidthAligned,
-              fp8_block_scaling_partial_cast_kernel<inp_dtype, fp8_type, kWidthAligned>
+              vectorized, kVectorized,
+              fp8_block_scaling_partial_cast_kernel<inp_dtype, fp8_type, kVectorized>
               <<<grid, kThreadsPerBlock, 0, stream>>>(
-                  reinterpret_cast<const inp_dtype *>(inp.data.dptr),
-                  reinterpret_cast<fp8_type *>(out.data.dptr),
-                  reinterpret_cast<const float *>(scale.data.dptr), scale_stride_h, scale_stride_w,
-                  h, w, start_offset, len);)))
+                  input, reinterpret_cast<fp8_type *>(out.data.dptr),
+                  reinterpret_cast<const float *>(scale.dptr), scale_stride_h, w, first_row,
+                  last_row, start_offset, len, first_block_row, rows_per_block);)))
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
@@ -231,17 +236,4 @@ void nvte_fp8_block_scaling_compute_partial_amax(const NVTETensor inp, NVTETenso
   fp8_block_scaling_recipe::fp8_block_scaling_compute_partial_amax(
       *convertNVTETensorCheck(inp), *convertNVTETensorCheck(amax), h, w, amax_stride_h,
       amax_stride_w, start_offset, block_len, stream);
-}
-
-void nvte_fp8_block_scaling_partial_cast(const NVTETensor inp, NVTETensor out,
-                                         const NVTETensor scale, size_t h, size_t w,
-                                         size_t scale_stride_h, size_t scale_stride_w,
-                                         size_t start_offset, size_t block_len,
-                                         const NVTEDType out_dtype, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_fp8_block_scaling_partial_cast);
-  using namespace transformer_engine;
-  fp8_block_scaling_recipe::fp8_block_scaling_partial_cast(
-      *convertNVTETensorCheck(inp), *convertNVTETensorCheck(out), *convertNVTETensorCheck(scale), h,
-      w, scale_stride_h, scale_stride_w, start_offset, block_len, static_cast<DType>(out_dtype),
-      stream);
 }
