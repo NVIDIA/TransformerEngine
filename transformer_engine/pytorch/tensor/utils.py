@@ -301,7 +301,9 @@ def quantize_master_weights(
 
         quantizer = model_weight._get_quantizer()
 
-        if master_weight is not None and not isinstance(quantizer, (NVFP4Quantizer, MXFP8Quantizer)):
+        if master_weight is not None and not isinstance(
+            quantizer, (NVFP4Quantizer, MXFP8Quantizer)
+        ):
             # When not using fp8/fp4_primary_weights, the master_weight (fp32) is first cast to
             # bf16/fp16, and then cast to fp8 during forward. Although it's not necessary when
             # fp8/fp4_primary_weights is enabled, we still keep this logic to keep numerical
