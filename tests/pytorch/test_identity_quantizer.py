@@ -266,6 +266,19 @@ class TestIdentityQuantizerUnit:
         assert isinstance(out, IdentityTensorStorage)
         assert not isinstance(out, IdentityTensor)
 
+    def test_quantize_inplace_keeps_destination_dtype(self):
+        """Writing FP32 master weights into a BF16 Identity tensor keeps it BF16."""
+        out = IdentityQuantizer()(torch.randn(8, 16, device="cuda", dtype=torch.bfloat16))
+        data_ptr = out._hp_data.data_ptr()
+        master = torch.randn(8, 16, device="cuda", dtype=torch.float32)
+
+        out.quantize_(master)
+
+        assert out._hp_data.dtype == torch.bfloat16
+        assert out._hp_data.data_ptr() == data_ptr
+        assert out.dequantize().dtype == torch.bfloat16
+        torch.testing.assert_close(out.dequantize(), master.to(torch.bfloat16), rtol=0.0, atol=0.0)
+
     def test_make_empty_internal_returns_storage(self):
         q = IdentityQuantizer()
         q.internal = True
@@ -629,7 +642,7 @@ class TestIdentityQuantizerUnit:
 
     def test_fp8_dpa_rejects_identity_quantizer_with_type_error(self):
         from transformer_engine.pytorch.attention.dot_product_attention import utils as dpa_utils
-        from transformer_engine.pytorch.cpp_extensions.fused_attn import (
+        from transformer_engine.pytorch.constants import (
             META_DO,
             META_DP,
             META_DQKV,

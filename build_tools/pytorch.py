@@ -32,7 +32,7 @@ def install_requirements() -> List[str]:
         "packaging",
         "pydantic",
         "nvdlfw-inspect",
-        "nvidia-cudnn-frontend>=1.31.0",
+        "nvidia-cudnn-frontend>=1.33.0",
     ]
 
 
@@ -44,7 +44,6 @@ def test_requirements() -> List[str]:
         "transformers",
         "torchao==0.13",
         "onnxruntime",
-        "onnxruntime_extensions",
     ]
 
 

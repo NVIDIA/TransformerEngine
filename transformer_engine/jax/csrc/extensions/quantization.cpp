@@ -614,7 +614,7 @@ Error_Type GroupedQuantizeV2FFI(cudaStream_t stream, Buffer_Type inputs, Buffer_
   out_grouped.set_with_gemm_swizzled_scales(true);
 
   QuantizationConfigWrapper quant_config{};
-  nvte_group_quantize(in_grouped.data(), out_grouped.data(), quant_config, stream);
+  nvte_group_quantize(in_grouped.data(), out_grouped.data(), nullptr, quant_config, stream);
 
   return ffi_with_cuda_error_check();
 }
@@ -716,7 +716,7 @@ Error_Type GroupedRequantizeFFI(cudaStream_t stream, Buffer_Type rowwise_data,
       .set_tensor_offsets(offsets_ptr, DType::kInt64, offsets_shape);
   out_grouped.set_with_gemm_swizzled_scales(true);
 
-  nvte_group_requantize(in_grouped.data(), out_grouped.data(), nullptr, nullptr, stream);
+  nvte_group_requantize(in_grouped.data(), out_grouped.data(), nullptr, nullptr, nullptr, stream);
 
   return ffi_with_cuda_error_check();
 }

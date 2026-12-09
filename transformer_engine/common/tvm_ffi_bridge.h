@@ -98,6 +98,12 @@ inline DLDataType convert_to_dltype(NVTEDType type) {
   }
 }
 
+inline NVTEBasicTensor make_basic_tensor(void *dptr, DType dtype,
+                                         const std::vector<size_t> &shape) {
+  return NVTEBasicTensor{dptr, static_cast<NVTEDType>(dtype),
+                         nvte_make_shape(shape.data(), shape.size())};
+}
+
 class DLTensorWrapper : public DLTensor {
  public:
   static constexpr int kMaxNDim = sizeof(NVTEShape::data) / sizeof(NVTEShape::data[0]);
@@ -401,8 +407,8 @@ class TVMFFICentral {
   TVMFFICentral &operator=(TVMFFICentral &&) = delete;
 
   static bool is_cutedsl_backend_enabled() {
-    // Off by default; set NVTE_ENABLE_CUTEDSL_BACKEND=1 to enable.
-    return transformer_engine::getenv<bool>("NVTE_ENABLE_CUTEDSL_BACKEND");
+    // On by default; set NVTE_ENABLE_CUTEDSL_BACKEND=0 to disable.
+    return transformer_engine::getenv<bool>("NVTE_ENABLE_CUTEDSL_BACKEND", true);
   }
 
   static ReportNotChosenLevel read_report_not_chosen_level() {

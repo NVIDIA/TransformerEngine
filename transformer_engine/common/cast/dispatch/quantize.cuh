@@ -20,23 +20,36 @@
 #include "../../transpose/cast_transpose.h"
 #include "../../util/cuda_runtime.h"
 #include "../../util/vectorized_pointwise.h"
+#include "../../util/workspace.h"
 #include "../core/common.cuh"
+#include "../core/grouped_tma_workspace.h"
 #include "../fp8/group_quantize_fp8.cuh"
 #include "../fp8/quantize_fp8.cuh"
 #include "../fp8_blockwise/group_quantize_fp8_blockwise.cuh"
+#include "../mxfp4/quantize_mxfp4.cuh"
 #include "../mxfp8/group_quantize_mxfp8.cuh"
+#include "../mxfp8/group_quantize_mxfp8_cutedsl.cuh"
 #include "../mxfp8/group_scaled_swiglu_mxfp8.cuh"
 #include "../mxfp8/quantize_mxfp8.cuh"
+#include "../mxfp8/quantize_mxfp8_cutedsl.cuh"
 #include "../nvfp4/group_quantize_transpose_nvfp4.cuh"
 #include "../nvfp4/quantize_4over6_nvfp4.cuh"
 #include "../nvfp4/quantize_transpose_nvfp4.cuh"
 
-#ifdef NVTE_WITH_CUTEDSL
-#include "../mxfp8/quantize_mxfp8_cutedsl.cuh"
-#endif
-
 namespace transformer_engine {
 namespace dispatch {
+
+// The activation table to read for OP, if any. Tables apply to BF16 inputs of the activations
+// that have one, when NVTE_ACTIVATION_TABLE=1. The first call per device builds the table.
+template <typename ParamOP, float (*OP)(float, const ParamOP &)>
+activation_table::TableRef activation_lut_for(const DType input_dtype) {
+  if constexpr (activation_table::kHasTable<ParamOP, OP>) {
+    if (input_dtype == DType::kBFloat16 && activation_table::tables_enabled()) {
+      return activation_table::device_table(activation_table::kKindOf<ParamOP, OP>);
+    }
+  }
+  return {};
+}
 
 template <bool IS_ACT, typename ParamOP, float (*OP)(float, const ParamOP &)>
 void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
@@ -91,22 +104,30 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
       }
       break;
     }
+    case NVTE_MXFP4_1D_SCALING: {
+      NVTE_CHECK(!IS_ACT, "Fused activation is not supported for MXFP4 quantization.");
+      NVTE_CHECK(!quant_config_cpp.mxfp8_2d_quantization,
+                 "2D quantization is not supported for MXFP4.");
+      mxfp4::quantize(*input_tensor, noop_tensor, output_tensor, stream);
+      break;
+    }
     case NVTE_MXFP8_1D_SCALING: {
       const Tensor *dummy_input_tensor = nullptr;
       Tensor *dummy_dbias_tensor = nullptr;
       Tensor *dummy_workspace_tensor = nullptr;
-      bool quantized_with_cutedsl = false;
-#ifdef NVTE_WITH_CUTEDSL
-      quantized_with_cutedsl =
+      const activation_table::TableRef activation_lut =
+          IS_ACT ? activation_lut_for<ParamOP, OP>(input_tensor->dtype())
+                 : activation_table::TableRef{};
+      const bool quantized_with_cutedsl =
           cutedsl_backend::mxfp8_quantize_cutedsl</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT,
                                                   ParamOP, OP>(
               input_tensor, dummy_input_tensor, noop_tensor, output_tensor, dummy_dbias_tensor,
-              dummy_workspace_tensor, quant_config_cpp.mxfp8_2d_quantization, stream);
-#endif
+              dummy_workspace_tensor, quant_config_cpp.mxfp8_2d_quantization, activation_lut,
+              stream);
       if (!quantized_with_cutedsl) {
         mxfp8::quantize</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT, ParamOP, OP>(
             *input_tensor, dummy_input_tensor, noop_tensor, output_tensor, dummy_dbias_tensor,
-            dummy_workspace_tensor, quant_config_cpp.mxfp8_2d_quantization, stream);
+            dummy_workspace_tensor, quant_config_cpp.mxfp8_2d_quantization, activation_lut, stream);
       }
       break;
     }
@@ -134,8 +155,11 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
       if (row_scaled_nvfp4) {
         NVTE_CHECK(!quant_config_cpp.nvfp4_2d_quantization,
                    "Row-scaled NVFP4 quantization does not support 2D quantization.");
-        NVTE_CHECK(output_tensor->amax.dptr != nullptr,
+        NVTE_CHECK(!output_tensor->has_data() || output_tensor->amax.dptr != nullptr,
                    "Row-scaled NVFP4 does not support disabling second-level scaling.");
+        NVTE_CHECK(
+            !output_tensor->has_columnwise_data() || output_tensor->columnwise_amax.dptr != nullptr,
+            "Row-scaled NVFP4 does not support disabling second-level scaling.");
         NVTE_CHECK(
             !(nvfp4_use_4over6 && output_tensor->has_columnwise_data()),
             "Row-scaled NVFP4 transpose quantization is not supported with 4over6 mode. The 4over6 "
@@ -148,13 +172,14 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
             "multiples of 32.");
         nvfp4::row_scaled::compute_amaxes(*input_tensor, noop_tensor, output_tensor, stream);
       }
-      // Columnwise-only is supported on the optimized path only for 2D scaling; rowwise-only and
-      // both-directions keep their existing routing. Columnwise-only 1D and non-bf16 fall back to
-      // quantize_transpose_vector_blockwise_fp4.
-      bool use_optimized_kernel =
-          (dtype == DType::kBFloat16) && (rows % 32 == 0) && (cols % 32 == 0) &&
-          (output_tensor->has_data() ||
-           (output_tensor->has_columnwise_data() && quant_config_cpp.nvfp4_2d_quantization));
+      // Columnwise-only is supported on the optimized path only for 2D scaling and row-scaled 1D;
+      // rowwise-only and both-directions keep their existing routing. Other columnwise-only 1D
+      // and non-bf16 fall back to quantize_transpose_vector_blockwise_fp4.
+      bool use_optimized_kernel = (dtype == DType::kBFloat16) && (rows % 32 == 0) &&
+                                  (cols % 32 == 0) &&
+                                  (output_tensor->has_data() ||
+                                   (output_tensor->has_columnwise_data() &&
+                                    (quant_config_cpp.nvfp4_2d_quantization || row_scaled_nvfp4)));
 
       // Launch NVFP4 quantize kernel
       if (nvfp4_use_4over6) {
@@ -284,17 +309,18 @@ void quantize_bwd_helper(const NVTETensor grad, const NVTETensor input, NVTETens
       break;
     }
     case NVTE_MXFP8_1D_SCALING: {
-      bool quantized_with_cutedsl = false;
-#ifdef NVTE_WITH_CUTEDSL
-      quantized_with_cutedsl =
+      activation_table::TableRef activation_lut;
+      if constexpr (IS_DACT) {
+        activation_lut = activation_lut_for<ParamOP, OP>(input_tensor->dtype());
+      }
+      const bool quantized_with_cutedsl =
           cutedsl_backend::mxfp8_quantize_cutedsl<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
               grad_tensor, input_tensor, noop_tensor, output_tensor, dbias_tensor, workspace_tensor,
-              quant_config_cpp.mxfp8_2d_quantization, stream);
-#endif
+              quant_config_cpp.mxfp8_2d_quantization, activation_lut, stream);
       if (!quantized_with_cutedsl) {
         mxfp8::quantize<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
             *grad_tensor, input_tensor, noop_tensor, output_tensor, dbias_tensor, workspace_tensor,
-            quant_config_cpp.mxfp8_2d_quantization, stream);
+            quant_config_cpp.mxfp8_2d_quantization, activation_lut, stream);
       }
       break;
     }
@@ -323,8 +349,11 @@ void quantize_bwd_helper(const NVTETensor grad, const NVTETensor input, NVTETens
       if (row_scaled_nvfp4) {
         NVTE_CHECK(!quant_config_cpp.nvfp4_2d_quantization,
                    "Row-scaled NVFP4 quantization does not support 2D quantization.");
-        NVTE_CHECK(output_tensor->amax.dptr != nullptr,
+        NVTE_CHECK(!output_tensor->has_data() || output_tensor->amax.dptr != nullptr,
                    "Row-scaled NVFP4 does not support disabling second-level scaling.");
+        NVTE_CHECK(
+            !output_tensor->has_columnwise_data() || output_tensor->columnwise_amax.dptr != nullptr,
+            "Row-scaled NVFP4 does not support disabling second-level scaling.");
         NVTE_CHECK(
             !(nvfp4_use_4over6 && output_tensor->has_columnwise_data()),
             "Row-scaled NVFP4 transpose quantization is not supported with 4over6 mode. The 4over6 "
@@ -337,13 +366,14 @@ void quantize_bwd_helper(const NVTETensor grad, const NVTETensor input, NVTETens
             "multiples of 32.");
         nvfp4::row_scaled::compute_amaxes(*grad_tensor, noop_tensor, output_tensor, stream);
       }
-      // Columnwise-only is supported on the optimized path only for 2D scaling; rowwise-only and
-      // both-directions keep their existing routing. Columnwise-only 1D and non-bf16 fall back to
-      // quantize_transpose_vector_blockwise_fp4.
-      bool use_optimized_kernel =
-          (dtype == DType::kBFloat16) && (rows % 32 == 0) && (cols % 32 == 0) &&
-          (output_tensor->has_data() ||
-           (output_tensor->has_columnwise_data() && quant_config_cpp.nvfp4_2d_quantization));
+      // Columnwise-only is supported on the optimized path only for 2D scaling and row-scaled 1D;
+      // rowwise-only and both-directions keep their existing routing. Other columnwise-only 1D
+      // and non-bf16 fall back to quantize_transpose_vector_blockwise_fp4.
+      bool use_optimized_kernel = (dtype == DType::kBFloat16) && (rows % 32 == 0) &&
+                                  (cols % 32 == 0) &&
+                                  (output_tensor->has_data() ||
+                                   (output_tensor->has_columnwise_data() &&
+                                    (quant_config_cpp.nvfp4_2d_quantization || row_scaled_nvfp4)));
 
       // Launch NVFP4 quantize kernel
       if (nvfp4_use_4over6) {
@@ -503,22 +533,38 @@ void group_quantize_fwd_host_aware_helper(const NVTETensor input, NVTETensor *ou
   }
 }
 
+template <bool IS_DBIAS, bool IS_DACT, bool IS_ACT, typename ParamOP,
+          float (*OP)(float, const ParamOP &)>
+void dispatch_group_quantize_mxfp8(const GroupedTensor *input, const GroupedTensor *activations,
+                                   const Tensor *noop, GroupedTensor *output, GroupedTensor *dbias,
+                                   Tensor *workspace, const QuantizationConfig *quant_config,
+                                   cudaStream_t stream) {
+  // For an empty workspace, the CUDA path validates tensor maps and reports the size
+  // without JIT compilation or kernel launches.
+  if ((workspace == nullptr || workspace->data.dptr != nullptr) &&
+      cutedsl_backend::mxfp8_group_quantize_cutedsl<IS_DBIAS, IS_DACT, IS_ACT, ParamOP, OP>(
+          input, activations, noop, output, dbias, workspace, quant_config, stream)) {
+    return;
+  }
+  mxfp8::group_quantize<IS_DBIAS, IS_DACT, IS_ACT, ParamOP, OP>(
+      input, activations, noop, output, dbias, workspace, quant_config, stream);
+}
+
 template <bool IS_ACT, typename ParamOP, float (*OP)(float, const ParamOP &)>
 void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor output,
-                               const NVTEQuantizationConfig quant_config, cudaStream_t stream) {
+                               const NVTEQuantizationConfig quant_config, cudaStream_t stream,
+                               NVTETensor workspace = nullptr) {
   using namespace detail;
 
   NVTEScalingMode scaling_mode = nvte_grouped_tensor_scaling_mode(output);
 
   const NVTEGroupedTensor activation = nullptr;
   NVTEGroupedTensor dbias = nullptr;
-  NVTETensor workspace = nullptr;
 
   const GroupedTensor *input_tensor = convertNVTEGroupedTensorCheck(input);
   GroupedTensor *output_tensor = convertNVTEGroupedTensorCheck(output);
   const GroupedTensor *activations_tensor = convertNVTEGroupedTensor(activation);
   GroupedTensor *dbias_tensor = convertNVTEGroupedTensor(dbias);
-  Tensor *workspace_tensor = convertNVTETensor(workspace);
 
   // Quantization config
   QuantizationConfig quant_config_cpp;
@@ -533,59 +579,62 @@ void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor 
     noop_tensor = convertNVTETensorCheck(quant_config_cpp.noop_tensor);
   }
 
-  // Dispatch to quantization kernel depending on data format
-  switch (scaling_mode) {
-    case NVTE_DELAYED_TENSOR_SCALING: {
-      fp8::group_quantize<IS_ACT, ParamOP, OP>(input_tensor, noop_tensor, output_tensor,
-                                               &quant_config_cpp, stream);
-      break;
-    }
-    case NVTE_MXFP8_1D_SCALING: {
-      mxfp8::group_quantize</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT, ParamOP, OP>(
-          input_tensor, activations_tensor, noop_tensor, output_tensor, dbias_tensor,
-          workspace_tensor, &quant_config_cpp, stream);
-      break;
-    }
-    case NVTE_BLOCK_SCALING_1D: {
-      NVTE_CHECK(!IS_ACT, "IS_ACT is not implemented for grouped NVTE_BLOCK_SCALING_1D.");
-      fp8_blockwise::group_quantize_blockwise_1d(input_tensor, output_tensor, noop_tensor,
-                                                 quant_config_cpp.amax_epsilon,
-                                                 quant_config_cpp.force_pow_2_scales, stream);
-      break;
-    }
-    case NVTE_BLOCK_SCALING_2D: {
-      NVTE_CHECK(!IS_ACT, "IS_ACT is not implemented for grouped NVTE_BLOCK_SCALING_2D.");
-      fp8_blockwise::group_quantize_blockwise_2d(input_tensor, output_tensor, noop_tensor,
-                                                 quant_config_cpp.amax_epsilon,
-                                                 quant_config_cpp.force_pow_2_scales, stream);
-      break;
-    }
-    case NVTE_NVFP4_1D_SCALING: {
-      NVTE_CHECK(!IS_ACT, "IS_ACT is not implemented for grouped NVTE_NVFP4_1D_SCALING.");
-      NVTE_CHECK(output_tensor->row_scaled_nvfp4,
-                 "Grouped NVFP4 quantization is only implemented for row-scaled NVFP4.");
-      NVTE_CHECK(!quant_config_cpp.stochastic_rounding,
-                 "Grouped row-scaled NVFP4 quantization does not support stochastic rounding.");
-      NVTE_CHECK(!quant_config_cpp.nvfp4_2d_quantization,
-                 "Grouped row-scaled NVFP4 quantization does not support 2D quantization.");
-      NVTE_CHECK(quant_config_cpp.nvfp4_4over6_mode == kNVTENVFP44Over6Disabled,
-                 "Grouped row-scaled NVFP4 quantization does not support 4over6.");
-      if (input_tensor->num_tensors == 0) {
-        break;
-      }
-      nvfp4::group_row_amax_graph_safe(input_tensor, noop_tensor, output_tensor, stream);
-      const DType scale_dtype = output_tensor->scale_inv.has_data()
-                                    ? output_tensor->scale_inv.dtype
-                                    : output_tensor->columnwise_scale_inv.dtype;
-      TRANSFORMER_ENGINE_NVFP4_SCALE_TYPE_SWITCH(
-          scale_dtype, ScaleType,
-          nvfp4::group_row_scaled_cast_graph_safe<ScaleType>(
-              input_tensor, noop_tensor, output_tensor, &quant_config_cpp, stream););
-      break;
-    }
-    default:
-      NVTE_ERROR("Not implemented scaling mode: " + to_string(scaling_mode) + ".");
-  }
+  const size_t bytes = scaling_mode == NVTE_MXFP8_1D_SCALING
+                           ? common::grouped_tma_workspace_bytes(*output_tensor)
+                           : 0;
+  query_workspace_or_launch_kernel(
+      convertNVTETensor(workspace), bytes, bytes == 0 ? 1 : common::kGroupedTmaWorkspaceAlignment,
+      [&](Tensor *scratch) {
+        switch (scaling_mode) {
+          case NVTE_DELAYED_TENSOR_SCALING: {
+            fp8::group_quantize<IS_ACT, ParamOP, OP>(input_tensor, noop_tensor, output_tensor,
+                                                     &quant_config_cpp, stream);
+            break;
+          }
+          case NVTE_MXFP8_1D_SCALING: {
+            dispatch_group_quantize_mxfp8</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT, ParamOP,
+                                          OP>(input_tensor, activations_tensor, noop_tensor,
+                                              output_tensor, dbias_tensor, scratch,
+                                              &quant_config_cpp, stream);
+            break;
+          }
+          case NVTE_BLOCK_SCALING_1D: {
+            NVTE_CHECK(!IS_ACT, "IS_ACT is not implemented for grouped NVTE_BLOCK_SCALING_1D.");
+            fp8_blockwise::group_quantize_blockwise_1d(input_tensor, output_tensor, noop_tensor,
+                                                       quant_config_cpp.amax_epsilon,
+                                                       quant_config_cpp.force_pow_2_scales, stream);
+            break;
+          }
+          case NVTE_BLOCK_SCALING_2D: {
+            NVTE_CHECK(!IS_ACT, "IS_ACT is not implemented for grouped NVTE_BLOCK_SCALING_2D.");
+            fp8_blockwise::group_quantize_blockwise_2d(input_tensor, output_tensor, noop_tensor,
+                                                       quant_config_cpp.amax_epsilon,
+                                                       quant_config_cpp.force_pow_2_scales, stream);
+            break;
+          }
+          case NVTE_NVFP4_1D_SCALING: {
+            NVTE_CHECK(!IS_ACT, "IS_ACT is not implemented for grouped NVTE_NVFP4_1D_SCALING.");
+            NVTE_CHECK(output_tensor->row_scaled_nvfp4,
+                       "Grouped NVFP4 quantization is only implemented for row-scaled NVFP4.");
+            NVTE_CHECK(!quant_config_cpp.nvfp4_2d_quantization,
+                       "Grouped row-scaled NVFP4 quantization does not support 2D quantization.");
+            NVTE_CHECK(quant_config_cpp.nvfp4_4over6_mode == kNVTENVFP44Over6Disabled,
+                       "Grouped row-scaled NVFP4 quantization does not support 4over6.");
+            if (input_tensor->num_tensors == 0) break;
+            nvfp4::group_row_amax_graph_safe(input_tensor, noop_tensor, output_tensor, stream);
+            const DType scale_dtype = output_tensor->scale_inv.has_data()
+                                          ? output_tensor->scale_inv.dtype
+                                          : output_tensor->columnwise_scale_inv.dtype;
+            TRANSFORMER_ENGINE_NVFP4_SCALE_TYPE_SWITCH(
+                scale_dtype, ScaleType,
+                nvfp4::group_row_scaled_cast_graph_safe<ScaleType>(
+                    input_tensor, noop_tensor, output_tensor, &quant_config_cpp, stream););
+            break;
+          }
+          default:
+            NVTE_ERROR("Not implemented scaling mode: " + to_string(scaling_mode) + ".");
+        }
+      });
 }
 
 // Grouped scaled SwiGLU recompute: input [N, 2H] ([act|gate]) + prob [N]
@@ -659,7 +708,12 @@ void group_quantize_bwd_helper(const NVTEGroupedTensor grad, const NVTEGroupedTe
   // Dispatch to quantization kernel depending on data format
   switch (scaling_mode) {
     case NVTE_MXFP8_1D_SCALING: {
-      mxfp8::group_quantize<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
+      if constexpr (!IS_DBIAS) {
+        const size_t bytes = common::grouped_tma_workspace_bytes(*output_tensor);
+        validate_workspace(workspace_tensor, bytes,
+                           bytes == 0 ? 1 : common::kGroupedTmaWorkspaceAlignment);
+      }
+      dispatch_group_quantize_mxfp8<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
           grad_tensor, input_tensor, noop_tensor, output_tensor, dbias_tensor, workspace_tensor,
           &quant_config_cpp, stream);
       break;

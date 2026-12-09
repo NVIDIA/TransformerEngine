@@ -35,7 +35,8 @@ struct Block128Contract {
   }
 
   void run() {
-    nvte_group_requantize(input.data(), output.data(), dequantized.data(), nullptr, nullptr);
+    nvte_group_requantize(input.data(), output.data(), dequantized.data(), nullptr, nullptr,
+                          nullptr);
   }
 };
 
