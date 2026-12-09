@@ -970,7 +970,7 @@ def fused_moe_aux_loss(
     num_experts: int,
     topk: int,
     coeff: float,
-    deterministic: Optional[bool] = None,
+    deterministic: Optional[bool] = None,  # pylint: disable=unused-argument
 ) -> torch.Tensor:
     """Fused MoE aux loss.
     Supports ``torch.compile(fullgraph=True)`` with either form of ``total_num_tokens``.
