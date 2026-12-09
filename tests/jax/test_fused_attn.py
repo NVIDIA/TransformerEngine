@@ -2,7 +2,13 @@
 #
 # See LICENSE for license information.
 """Tests for fused attention"""
+import ctypes
+import ctypes.util
+import hashlib
+import json
 import os
+import subprocess
+import sys
 from enum import Enum, auto
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -453,6 +459,161 @@ def test_fused_attn_backend_message():
     assert message != ""
 
 
+def _initialize_cuda_for_lowering(cuda_ordinal):
+    jax.local_devices(backend="cuda")
+    if cuda_ordinal is not None:
+        # cuDNN builds plans on the calling thread's current CUDA device.
+        cudart = ctypes.CDLL(ctypes.util.find_library("cudart") or "libcudart.so")
+        status = cudart.cudaSetDevice(cuda_ordinal)
+        if status != 0:
+            raise RuntimeError(f"cudaSetDevice({cuda_ordinal}) failed with status {status}")
+
+
+def _lower_causal_gqa(cuda_ordinal, dimensions):
+    _initialize_cuda_for_lowering(cuda_ordinal)
+    batch, seqlen, q_heads, kv_heads, head_dim = dimensions
+    dtype = jnp.bfloat16
+    scale = head_dim**-0.5
+    options = dict(
+        attn_bias_type=AttnBiasType.NO_BIAS,
+        attn_mask_type=AttnMaskType.CAUSAL_MASK,
+        qkv_layout=QKVLayout.BSHD_BSHD_BSHD,
+        softmax_type=AttnSoftmaxType.VANILLA_SOFTMAX,
+        dropout_probability=0.0,
+        is_training=True,
+    )
+    backend, message = FusedAttnHelper(
+        batch_size=batch,
+        q_dtype=dtype,
+        kv_dtype=dtype,
+        q_num_heads=q_heads,
+        kv_num_heads=kv_heads,
+        q_max_seqlen=seqlen,
+        kv_max_seqlen=seqlen,
+        head_dim_qk=head_dim,
+        head_dim_v=head_dim,
+        window_size=(-1, -1),
+        attn_scale=scale,
+        **options,
+    ).get_fused_attn_backend()
+    if backend == FusedAttnBackend.No_Backend:
+        return None, message
+
+    def loss(q, k, v):
+        output = fused_attn(
+            (q, k, v), None, SequenceDescriptor(), None, scaling_factor=scale, **options
+        )
+        return output.astype(jnp.float32).sum()
+
+    q = jax.ShapeDtypeStruct((batch, seqlen, q_heads, head_dim), dtype)
+    kv = jax.ShapeDtypeStruct((batch, seqlen, kv_heads, head_dim), dtype)
+    return jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2))).lower(q, kv, kv), None
+
+
+def _fused_attn_stablehlo_digest(cuda_ordinal):
+    lowered, message = _lower_causal_gqa(cuda_ordinal, (2, 2048, 16, 8, 128))
+    if lowered is None:
+        return {"unsupported": message}
+    return {"digest": _cudnn_attention_stablehlo_digest(lowered)}
+
+
+def _cudnn_attention_stablehlo_digest(lowered):
+    stablehlo = lowered.as_text()
+    assert stablehlo.count("stablehlo.custom_call @te_cudnn_graph_ffi") == 2
+    return hashlib.sha256(stablehlo.encode()).hexdigest()
+
+
+def _run_fused_attn_subprocess(function, *args, env=None):
+    command = [
+        sys.executable,
+        "-c",
+        (
+            "import importlib, json, sys; sys.path.insert(0, sys.argv[1]); "
+            "module = importlib.import_module(sys.argv[2]); "
+            "print(json.dumps(getattr(module, sys.argv[3])(*json.loads(sys.argv[4]))))"
+        ),
+        os.path.dirname(os.path.abspath(__file__)),
+        function.__module__,
+        function.__name__,
+        json.dumps(args),
+    ]
+    subprocess_env = dict(os.environ, XLA_PYTHON_CLIENT_PREALLOCATE="false")
+    if env is not None:
+        subprocess_env.update(env)
+    result = subprocess.run(
+        command, env=subprocess_env, capture_output=True, text=True, timeout=120
+    )
+    assert result.returncode == 0, result.stderr
+    data = json.loads(result.stdout.splitlines()[-1])
+    if "unsupported" in data:
+        pytest.skip(f"Fused attention is unsupported: {data['unsupported']}")
+    return data
+
+
+def _assert_stablehlo_is_process_independent(stablehlo_digest, different_gpus, *args):
+    ordinals = (None, None)
+    device_description = "the default CUDA device"
+    if different_gpus:
+        first, *other_devices = jax.local_devices(backend="cuda")
+        second = next(
+            (device for device in other_devices if device.device_kind == first.device_kind), None
+        )
+        if second is None:
+            pytest.skip("Different CUDA ordinals require two GPUs of the same model")
+        ordinals = (first.local_hardware_id, second.local_hardware_id)
+        device_description = f"CUDA ordinals {ordinals}"
+
+    # Keep visibility fixed so CUDA preserves the ordinals in both fresh interpreters.
+    first, second = (
+        _run_fused_attn_subprocess(stablehlo_digest, ordinal, *args)["digest"]
+        for ordinal in ordinals
+    )
+    assert (
+        first == second
+    ), f"cuDNN attention lowered differently in fresh processes using {device_description}"
+
+
+@pytest.mark.parametrize("different_gpus", (False, True), ids=("same_gpu", "different_gpus"))
+def test_fused_attn_stablehlo_is_process_independent(different_gpus):
+    """Identical attention must lower identically across processes for PGLE profile matching."""
+    _assert_stablehlo_is_process_independent(_fused_attn_stablehlo_digest, different_gpus)
+
+
+def _execute_fused_attn_with_empty_plan_cache():
+    from unittest.mock import Mock
+    import transformer_engine_jax
+    from transformer_engine.jax.cpp_extensions import cudnn_attention
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        # Simulate loading a cached executable in a process that never lowered its attention.
+        monkeypatch.setattr(transformer_engine_jax, "register_cudnn_graph", lambda *_args: None)
+        lowered, message = _lower_causal_gqa(None, (2, 128, 4, 2, 64))
+        if lowered is None:
+            return {"unsupported": message}
+        cudnn_attention._graph_cache.entries.clear()
+        rebuild = Mock(wraps=cudnn_attention._rebuild_attention_plan)
+        monkeypatch.setattr(cudnn_attention, "_rebuild_attention_plan", rebuild)
+
+        compiled = lowered.compile()
+        q_spec, kv_spec, _ = lowered.in_avals[0]
+        q = jnp.zeros(q_spec.shape, q_spec.dtype)
+        k = jnp.zeros(kv_spec.shape, kv_spec.dtype)
+        v = jnp.ones(kv_spec.shape, kv_spec.dtype)
+        for _ in range(2):
+            loss, (dq, dk, dv) = compiled(q, k, v)
+            np.testing.assert_equal(float(loss), q.size)
+            np.testing.assert_array_equal(dq, 0)
+            np.testing.assert_array_equal(dk, 0)
+            np.testing.assert_allclose(float(dv.astype(jnp.float32).sum()), q.size, rtol=0.01)
+        return {"rebuilds": rebuild.call_count}
+
+
+def test_fused_attn_rebuilds_and_caches_missing_plans():
+    """An executable can restore its forward and backward plans once per process."""
+    result = _run_fused_attn_subprocess(_execute_fused_attn_with_empty_plan_cache)
+    assert result["rebuilds"] == 2
+
+
 @pytest.mark.parametrize("setup_error", (None, RuntimeError("frontend version mismatch")))
 def test_fused_attn_support_query_defers_compilation(setup_error, monkeypatch):
     """Support queries must avoid compilation and propagate unexpected setup failures."""
@@ -832,14 +993,9 @@ class FusedAttnRunner:
                     "For sm100+, non-deterministic bprop does not support bias with dropout"
                 )
             if not FusedAttnHelper.is_non_deterministic_allowed() and (
-                self.dropout_prob != 0.0
-                or self.attn_bias_type != AttnBiasType.NO_BIAS
-                or cudnn_version < 91801
+                self.dropout_prob != 0.0 or self.attn_bias_type != AttnBiasType.NO_BIAS
             ):
-                pytest.skip(
-                    "For sm100+, deterministic bprop (cuDNN 9.18.1+) does not support bias or"
-                    " dropout"
-                )
+                pytest.skip("For sm100+, deterministic bprop does not support bias or dropout")
         # Test the MLA case where head dims for qk differ from head dims for v, only if the tensors
         # are provided in BSHD_BSHD_BSHD or THD_THD_THD formats
         if self.head_dim_qk != self.head_dim_v and not self.qkv_layout.is_separate():

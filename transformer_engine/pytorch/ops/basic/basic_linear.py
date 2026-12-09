@@ -348,6 +348,12 @@ class BasicLinear(BasicOperation):
             return 1
         return 0
 
+    def get_input_quantizer(self) -> Optional[Quantizer]:
+        return self.get_quantizer("forward", 0)
+
+    def get_grad_output_quantizer(self) -> Optional[Quantizer]:
+        return self.get_quantizer("backward", 0)
+
     def get_quantizer_roles(self, mode: str) -> Optional[list[QuantizerRole]]:
         name = getattr(self, "name", "") or ""
         if mode == "forward":
