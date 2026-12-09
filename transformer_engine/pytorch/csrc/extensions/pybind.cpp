@@ -502,10 +502,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::call_guard<py::gil_scoped_release>());
   m.def("nvfp4_fused_scale", &transformer_engine::pytorch::nvfp4_fused_scale,
         "Fused kernel: compute per-block decode scale, copy global amax, expand to row-level FP8",
-        py::arg("block_amax"), py::arg("global_amax"), py::arg("per_block_scale"),
-        py::arg("target_scale"), py::arg("target_amax"), py::arg("tile_rows"), py::arg("tile_cols"),
-        py::arg("rows_padded"), py::arg("block_len"),
-        py::arg("scale_dtype") = transformer_engine::DType::kFloat8E4M3,
+        py::arg("block_amax"), py::arg("global_amax"), py::arg("target_scale"),
+        py::arg("target_amax"), py::arg("tile_rows"), py::arg("tile_cols"), py::arg("rows_padded"),
+        py::arg("block_len"), py::arg("scale_dtype") = transformer_engine::DType::kFloat8E4M3,
         py::call_guard<py::gil_scoped_release>());
   m.def("nvfp4_2d_multi_tensor_transpose",
         &transformer_engine::pytorch::nvfp4_2d_multi_tensor_transpose,
@@ -561,8 +560,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("nvfp4_2d_multi_tensor_fused_scale",
         &transformer_engine::pytorch::nvfp4_2d_multi_tensor_fused_scale,
         "Multi-tensor nvfp4_fused_scale, with the shapes taken from the tensors",
-        py::arg("block_amax_list"), py::arg("global_amax_list"), py::arg("per_block_scale_list"),
-        py::arg("target_scale_list"), py::arg("target_amax_list"), py::arg("block_len") = 16,
+        py::arg("block_amax_list"), py::arg("global_amax_list"), py::arg("target_scale_list"),
+        py::arg("target_amax_list"), py::arg("block_len") = 16,
         py::arg("scale_dtype") = transformer_engine::DType::kFloat8E4M3,
         py::call_guard<py::gil_scoped_release>());
   m.def("nvfp4_2d_multi_tensor_partial_cast",

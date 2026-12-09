@@ -256,7 +256,7 @@ struct GroupedBuffersNVFP4 {
 
   void quantize(cudaStream_t stream) {
     QuantizationConfigWrapper quant_config;
-    nvte_group_quantize(input->data(), output->data(), quant_config, stream);
+    nvte_group_quantize(input->data(), output->data(), nullptr, quant_config, stream);
   }
 };
 

@@ -63,11 +63,15 @@ void nvte_gelu(const NVTETensor input, NVTETensor output, cudaStream_t stream);
  *         the block quantization (MXFP8) of the specified shape of the block will be used.
  *         For grouped tensors with a varying last dimension, the last dimension must be a multiple of 128.
  *
+ *  See \ref nvte_group_quantize for workspace query and execution.
+ *
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
-void nvte_group_gelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, cudaStream_t stream);
+void nvte_group_gelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
+                     cudaStream_t stream);
 
 /*! \brief Computes the SiLU activation of the input.
  *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,
@@ -84,11 +88,15 @@ void nvte_silu(const NVTETensor input, NVTETensor output, cudaStream_t stream);
  *         the block quantization (MXFP8) of the specified shape of the block will be used.
  *         For grouped tensors with a varying last dimension, the last dimension must be a multiple of 128.
  *
+ *  See \ref nvte_group_quantize for workspace query and execution.
+ *
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
-void nvte_group_silu(const NVTEGroupedTensor input, NVTEGroupedTensor output, cudaStream_t stream);
+void nvte_group_silu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
+                     cudaStream_t stream);
 
 /*! \brief Grouped scaled SwiGLU "recompute" fused with MXFP8 columnwise quantization.
  *
@@ -150,11 +158,15 @@ void nvte_relu(const NVTETensor input, NVTETensor output, cudaStream_t stream);
  *         the block quantization (MXFP8) of the specified shape of the block will be used.
  *         For grouped tensors with a varying last dimension, the last dimension must be a multiple of 128.
  *
+ *  See \ref nvte_group_quantize for workspace query and execution.
+ *
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
-void nvte_group_relu(const NVTEGroupedTensor input, NVTEGroupedTensor output, cudaStream_t stream);
+void nvte_group_relu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
+                     cudaStream_t stream);
 
 /*! \brief Computes the Quick GeLU activation of the input.
  *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,
@@ -171,11 +183,15 @@ void nvte_qgelu(const NVTETensor input, NVTETensor output, cudaStream_t stream);
  *         the block quantization (MXFP8) of the specified shape of the block will be used.
  *         For grouped tensors with a varying last dimension, the last dimension must be a multiple of 128.
  *
+ *  See \ref nvte_group_quantize for workspace query and execution.
+ *
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
-void nvte_group_qgelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, cudaStream_t stream);
+void nvte_group_qgelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
+                      cudaStream_t stream);
 
 /*! \brief Computes the Squared ReLU activation of the input.
  *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,
@@ -192,11 +208,15 @@ void nvte_srelu(const NVTETensor input, NVTETensor output, cudaStream_t stream);
  *         the block quantization (MXFP8) of the specified shape of the block will be used.
  *         For grouped tensors with a varying last dimension, the last dimension must be a multiple of 128.
  *
+ *  See \ref nvte_group_quantize for workspace query and execution.
+ *
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
-void nvte_group_srelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, cudaStream_t stream);
+void nvte_group_srelu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
+                      cudaStream_t stream);
 
 /*! \brief Computes the GeLU activation gradient.
  *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,
@@ -215,13 +235,16 @@ void nvte_dgelu(const NVTETensor grad, const NVTETensor input, NVTETensor output
  *         the block quantization (MXFP8) of the specified shape of the block will be used.
  *         For grouped tensors with a varying last dimension, the last dimension must be a multiple of 128.
  *
+ *  See \ref nvte_group_quantize for workspace query and execution.
+ *
  *  \param[in]     grad      Incoming grouped gradient.
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_dgelu(const NVTEGroupedTensor grad, const NVTEGroupedTensor input,
-                      NVTETensor output, cudaStream_t stream);
+                      NVTEGroupedTensor output, NVTETensor workspace, cudaStream_t stream);
 
 /*! \brief Computes the SiLU activation gradient.
  *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,
@@ -240,13 +263,16 @@ void nvte_dsilu(const NVTETensor grad, const NVTETensor input, NVTETensor output
  *         the block quantization (MXFP8) of the specified shape of the block will be used.
  *         For grouped tensors with a varying last dimension, the last dimension must be a multiple of 128.
  *
+ *  See \ref nvte_group_quantize for workspace query and execution.
+ *
  *  \param[in]     grad      Incoming grouped gradient.
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_dsilu(const NVTEGroupedTensor grad, const NVTEGroupedTensor input,
-                      NVTETensor output, cudaStream_t stream);
+                      NVTEGroupedTensor output, NVTETensor workspace, cudaStream_t stream);
 
 /*! \brief Computes the ReLU activation gradient.
  *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,
@@ -265,13 +291,16 @@ void nvte_drelu(const NVTETensor grad, const NVTETensor input, NVTETensor output
  *         the block quantization (MXFP8) of the specified shape of the block will be used.
  *         For grouped tensors with a varying last dimension, the last dimension must be a multiple of 128.
  *
+ *  See \ref nvte_group_quantize for workspace query and execution.
+ *
  *  \param[in]     grad      Incoming grouped gradient.
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_drelu(const NVTEGroupedTensor grad, const NVTEGroupedTensor input,
-                      NVTETensor output, cudaStream_t stream);
+                      NVTEGroupedTensor output, NVTETensor workspace, cudaStream_t stream);
 
 /*! \brief Computes the Quick GeLU activation gradient.
  *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,
@@ -290,13 +319,16 @@ void nvte_dqgelu(const NVTETensor grad, const NVTETensor input, NVTETensor outpu
  *         the block quantization (MXFP8) of the specified shape of the block will be used.
  *         For grouped tensors with a varying last dimension, the last dimension must be a multiple of 128.
  *
+ *  See \ref nvte_group_quantize for workspace query and execution.
+ *
  *  \param[in]     grad      Incoming grouped gradient.
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_dqgelu(const NVTEGroupedTensor grad, const NVTEGroupedTensor input,
-                       NVTETensor output, cudaStream_t stream);
+                       NVTEGroupedTensor output, NVTETensor workspace, cudaStream_t stream);
 
 /*! \brief Computes the Squared ReLU activation gradient.
  *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,
@@ -315,13 +347,16 @@ void nvte_dsrelu(const NVTETensor grad, const NVTETensor input, NVTETensor outpu
  *         the block quantization (MXFP8) of the specified shape of the block will be used.
  *         For grouped tensors with a varying last dimension, the last dimension must be a multiple of 128.
  *
+ *  See \ref nvte_group_quantize for workspace query and execution.
+ *
  *  \param[in]     grad      Incoming grouped gradient.
  *  \param[in]     input     Input grouped tensor for activation.
  *  \param[in,out] output    Output grouped tensor.
+ *  \param[in,out] workspace Workspace tensor. Pass an empty tensor to query requirements.
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_dsrelu(const NVTEGroupedTensor grad, const NVTEGroupedTensor input,
-                       NVTETensor output, cudaStream_t stream);
+                       NVTEGroupedTensor output, NVTETensor workspace, cudaStream_t stream);
 
 /*! \brief Computes the GLU (Gated Linear Unit) activation of the input.
  *         GLU(a,b) = sigmoid(a) * b
