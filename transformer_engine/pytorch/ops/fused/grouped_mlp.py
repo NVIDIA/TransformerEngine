@@ -3508,6 +3508,15 @@ def _bf16_glu_act_funcs(activation_op) -> Optional[tuple[str, str, float]]:
     return None
 
 
+def _bf16_aligned_contiguous(tensor: torch.Tensor) -> torch.Tensor:
+    """Prepare a contiguous, 16-byte-aligned operand for cuDNN BF16 grouped GEMM."""
+    tensor = tensor.contiguous()
+    # A contiguous view can still start at a misaligned storage offset.
+    if tensor.data_ptr() % 16 != 0:
+        tensor = tensor.clone()
+    return tensor
+
+
 def _bf16_ones_prob(total_tokens: int, device: torch.device) -> torch.Tensor:
     """Unit float32 ``prob``, cached so its pointer is stable across CUDA graph replays."""
     return get_cached_ones_tensor(total_tokens, torch.float32, device)
@@ -3772,17 +3781,17 @@ def fuse_bf16_grouped_mlp_ops(ops, *, recipe, fused_op_cls=None):
     window, ops = ops[:3], ops[3:]
     while len(window) == 3:
         matches_pattern = _bf16_window_matches(window, fused_op_cls=fused_op_cls)
-        if matches_pattern and (
-            window[0].split_alignment % _BF16_M_ALIGNMENT != 0
-            or window[2].split_alignment % _BF16_M_ALIGNMENT != 0
-        ):
-            warnings.warn(
-                "BF16 grouped MLP fusion was skipped because both GroupedLinear operations "
-                f"require split_alignment to be divisible by {_BF16_M_ALIGNMENT} "
-                f"(got {window[0].split_alignment} and {window[2].split_alignment}).",
-                stacklevel=2,
-            )
-            matches_pattern = False
+        if matches_pattern:
+            fc1_alignment = window[0]._resolve_split_alignment(recipe)
+            fc2_alignment = window[2]._resolve_split_alignment(recipe)
+            if fc1_alignment % _BF16_M_ALIGNMENT != 0 or fc2_alignment % _BF16_M_ALIGNMENT != 0:
+                warnings.warn(
+                    "BF16 grouped MLP fusion was skipped because both GroupedLinear operations "
+                    f"require split_alignment to be divisible by {_BF16_M_ALIGNMENT} "
+                    f"(got {fc1_alignment} and {fc2_alignment}).",
+                    stacklevel=2,
+                )
+                matches_pattern = False
         if matches_pattern:
             out.append(fused_op_cls(fc1=window[0], activation=window[1], fc2=window[2]))
             window = ops[:3]
@@ -4052,12 +4061,13 @@ class _GroupedMLPBf16Base(FusedOperation):
         if unit_activation_scale:
             prob_tensor = _bf16_ones_prob(total_tokens, device)
         else:
-            # cuDNN needs a contiguous canonical prob; FP32 inputs are not copied by .to().
-            prob_tensor = scales.detach().reshape(total_tokens).to(dtype=torch.float32).contiguous()
+            prob_tensor = _bf16_aligned_contiguous(
+                scales.detach().reshape(total_tokens).to(dtype=torch.float32)
+            )
 
         alpha_tensor = get_cached_ones_tensor(num_groups, torch.float32, device)
         current_stream = torch.cuda.current_stream(device.index).cuda_stream
-        fc1_x = maybe_dequantize(input_, dtype).contiguous()
+        fc1_x = _bf16_aligned_contiguous(maybe_dequantize(input_, dtype))
         fc1_weights = _bf16_materialize_distributed(fc1_op, for_backward=False)
 
         # An empty batch (e.g. an expert-parallel rank that received no tokens) skips the
@@ -4092,8 +4102,8 @@ class _GroupedMLPBf16Base(FusedOperation):
         )
         # The kernel adds prob * bias, so FC2's scales as prob implement scale_bias.
         if fc2_op._scale_bias:
-            fc2_prob = (
-                basic_op_extra_inputs[2][1].detach().reshape(total_tokens).float().contiguous()
+            fc2_prob = _bf16_aligned_contiguous(
+                basic_op_extra_inputs[2][1].detach().reshape(total_tokens).float()
             )
         else:
             fc2_prob = _bf16_ones_prob(total_tokens, device)
@@ -4192,7 +4202,7 @@ class _GroupedMLPBf16Base(FusedOperation):
 
         current_stream = torch.cuda.current_stream(device.index).cuda_stream
         alpha_tensor = get_cached_ones_tensor(num_groups, torch.float32, device)
-        fc2_dy = maybe_dequantize(grad_output, dtype).contiguous()
+        fc2_dy = _bf16_aligned_contiguous(maybe_dequantize(grad_output, dtype))
 
         # An empty batch skips the kernels but still gathers distributed weights and runs
         # the shared wgrad code, so collectives and gradient finalization stay in step.

@@ -5572,12 +5572,25 @@ class TestGroupedMLPBf16FusedOp:
         fused, fused_cls = self._fuse(monkeypatch, ops, None)
         self._assert_declined(fused, ops, fused_cls)
 
-    def test_declines_split_alignment_below_256(self, monkeypatch) -> None:
-        """Both GroupedLinear ops must declare 256-aligned splits."""
-        ops = _bf16_mlp_ops()
-        ops[0].split_alignment = 128
+    @pytest.mark.parametrize("activation", ("scaled_swiglu", "scaled_srelu", "scaled_tanh_srelu"))
+    @pytest.mark.parametrize("fc_idx", (0, 2))
+    @pytest.mark.parametrize("split_alignment", (None, 1, 128))
+    def test_declines_split_alignment_below_256(
+        self, monkeypatch, activation, fc_idx, split_alignment
+    ) -> None:
+        """Default and explicit sub-256 alignments decline for either linear op."""
+        ops = _bf16_mlp_ops(activation=_make_scaled_activation(activation, glu_interleave_size=32))
+        ops[fc_idx].split_alignment = split_alignment
+        fused_cls = (
+            grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+            if is_glu_activation(ops[1])
+            else grouped_mlp_module.GroupedMLP_CuTeGEMMUnaryBf16
+        )
+        monkeypatch.setattr(fused_cls, "is_supported", classmethod(lambda cls: True))
         with pytest.warns(UserWarning, match="split_alignment.*divisible by 256"):
-            fused, fused_cls = self._fuse(monkeypatch, ops, None)
+            fused = grouped_mlp_module.fuse_bf16_grouped_mlp_ops(
+                ops, recipe=None, fused_op_cls=fused_cls
+            )
         self._assert_declined(fused, ops, fused_cls)
 
     def test_forward_rejects_unaligned_token_count(self, monkeypatch) -> None:
@@ -6317,6 +6330,55 @@ class TestGroupedMLPBf16SReLU:
             assert_close_rms(actual[-1], torch.stack(expected_dw2), rtol=0.01)
         finally:
             torch.use_deterministic_algorithms(old_deterministic, warn_only=old_warn_only)
+
+    @pytest.mark.parametrize("activation", ("scaled_srelu", "scaled_tanh_srelu"))
+    @pytest.mark.parametrize("recompute", (False, True))
+    def test_unaligned_contiguous_inputs(self, monkeypatch, activation, recompute):
+        """Offset views preserve output and all gradients after operand alignment."""
+        cls = self._require_backend()
+        monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")
+        ops = _bf16_mlp_ops(
+            num_groups=2,
+            activation=_make_scaled_activation(activation, activation_recompute_in_mlp=recompute),
+        )
+        model = te.ops.Sequential(*ops)
+        splits, x0, prob0 = _bf16_mlp_inputs(ops, 2)
+        prob0 = prob0.float()
+        dy0 = torch.randn_like(x0)
+
+        def run(with_offset):
+            model.zero_grad(set_to_none=True)
+            inputs = []
+            for source in (x0, prob0, dy0):
+                if with_offset:
+                    storage = source.new_empty(source.numel() + 1)
+                    tensor = storage[1:].view_as(source)
+                    tensor.copy_(source)
+                    assert tensor.is_contiguous() and tensor.data_ptr() % 16 != 0
+                else:
+                    tensor = source.clone()
+                inputs.append(tensor)
+            x, prob, dy = inputs
+            x.requires_grad_()
+            prob.requires_grad_()
+            out = model(x, splits, prob, splits)
+            assert isinstance(model._module_groups[0]._forward_ops[0][0], cls)
+            out.backward(dy)
+            return tuple(
+                tensor.detach().clone()
+                for tensor in (
+                    out,
+                    x.grad,
+                    prob.grad,
+                    _bf16_srelu_weight(ops[0], grad=True),
+                    _bf16_srelu_weight(ops[2], grad=True),
+                )
+            )
+
+        expected = run(with_offset=False)
+        actual = run(with_offset=True)
+        for got, want in zip(actual, expected):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
 
     def test_determinism_policy_changes_in_process(self, monkeypatch):
         """Either TE or PyTorch can require determinism, without rebuilding the fuser."""
