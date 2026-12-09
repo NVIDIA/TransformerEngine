@@ -196,7 +196,7 @@ void KernelManager::compile(const std::string& kernel_label, const std::string& 
 #if NDEBUG == 0
       "-G",
 #endif
-      "--std=c++17"};
+      "--std=c++20"};
   if (compile_ptx) {
     opts.push_back(concat_strings("--gpu-architecture=compute_", compile_sm_arch, arch_suffix));
   } else {

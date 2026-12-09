@@ -23,6 +23,6 @@ target_include_directories(nvshmemapi PUBLIC
                            "${CMAKE_CURRENT_SOURCE_DIR}")
 
 set_target_properties(nvshmemapi PROPERTIES
-                      CUDA_STANDARD 17
+                      CUDA_STANDARD 20
                       POSITION_INDEPENDENT_CODE ON
                       CUDA_SEPARABLE_COMPILATION ON)
