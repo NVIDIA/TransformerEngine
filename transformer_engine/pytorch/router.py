@@ -1003,14 +1003,6 @@ def fused_moe_aux_loss(
     aux_loss : torch.Tensor.
         A scalar tensor in the same dtype as the "probs".
     """
-    if deterministic is not None:
-        warnings.warn(
-            "The deterministic argument of fused_moe_aux_loss is deprecated and has no effect "
-            "because the aux loss is always computed deterministically. It will be removed in a "
-            "future release.",
-            category=DeprecationWarning,
-            stacklevel=2,
-        )
     if torch.compiler.is_compiling():
         token_count = total_num_tokens if isinstance(total_num_tokens, torch.Tensor) else None
         count = 0 if token_count is not None else total_num_tokens
