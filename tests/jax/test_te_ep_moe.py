@@ -1384,9 +1384,7 @@ def test_saved_wo_removes_recombine(mesh, make_block, use_cudnn_fusion, apply_to
     with _ctx(mesh):
         x_sh = _shard_inputs(x, mesh)
         reference = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1)))
-        saved_exe = (
-            jax.jit(jax.value_and_grad(saved, argnums=(0, 1))).lower(params, x_sh).compile()
-        )
+        saved_exe = jax.jit(jax.value_and_grad(saved, argnums=(0, 1))).lower(params, x_sh).compile()
         recomputed_exe = (
             jax.jit(jax.value_and_grad(recomputed, argnums=(0, 1))).lower(params, x_sh).compile()
         )
