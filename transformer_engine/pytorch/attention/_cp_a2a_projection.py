@@ -9,10 +9,10 @@ import transformer_engine_torch as tex
 
 from ..cpp_extensions import general_gemm
 from ..distributed_weight import is_distributed_weight
-from ._common import apply_normalization
-from .base import _2X_ACC_WGRAD
-from .layernorm_linear import LayerNormLinear
-from .linear import Linear
+from ..module._common import apply_normalization
+from ..module.base import _2X_ACC_WGRAD
+from ..module.layernorm_linear import LayerNormLinear
+from ..module.linear import Linear
 
 
 class _Projection(torch.autograd.Function):
@@ -91,66 +91,43 @@ class _LocalNorm(torch.autograd.Function):
         return dx.view_as(dz), dg, db, None, None
 
 
-class TELinearMegaUp(Linear):
-    """TE Linear with an optional MHA-negotiated MegaUP projection descriptor."""
+def _norm_supported(module, inp):
+    if module.normalization == "RMSNorm" and module.layer_norm_bias is None:
+        params = (module.layer_norm_weight,)
+    elif module.normalization == "LayerNorm":
+        params = (module.layer_norm_weight, module.layer_norm_bias)
+    else:
+        return False
+    return all(
+        type(p) is torch.nn.Parameter
+        and not is_distributed_weight(p)
+        and p.dtype == inp.dtype == torch.bfloat16
+        and p.device == inp.device
+        and p.shape == (module.in_features,)
+        and p.is_contiguous()
+        for p in params
+    )
 
-    def forward(
-        self,
-        inp,
-        is_first_microbatch=None,
-        fp8_output=False,
-        fp8_grad=False,
-        *,
-        _cp_projection=None,
+
+def cp_a2a_linear(module, inp, projection):
+    """Project using the parameters of a native, bias-free Linear."""
+    if type(module) is not Linear:
+        raise ValueError("CP projection requires a native Linear")
+    projection.validate(module, inp)
+    return _Projection.apply(inp, module.weight, projection)
+
+
+def cp_a2a_layernorm_linear(module, inp, projection):
+    """Return projected and normalized activations in their respective layouts."""
+    if (
+        type(module) is not LayerNormLinear
+        or not projection.peer
+        or not _norm_supported(module, inp)
     ):
-        if _cp_projection is None:
-            return super().forward(inp, is_first_microbatch, fp8_output, fp8_grad)
-        _cp_projection.validate(self, inp, fp8_output, fp8_grad)
-        out = _Projection.apply(inp, self.weight, _cp_projection)
-        return (out, None) if self.return_bias else out
-
-
-class TELayernormLinearMegaUp(LayerNormLinear):
-    """TE LayerNormLinear with an optional context-parallel QKV projection."""
-
-    def _megaup_norm_supported(self, inp):
-        """Check the affine operands before ranks commit to the fused CP geometry."""
-        if self.normalization == "RMSNorm" and self.layer_norm_bias is None:
-            params = (self.layer_norm_weight,)
-        elif self.normalization == "LayerNorm":
-            params = (self.layer_norm_weight, self.layer_norm_bias)
-        else:
-            return False
-        return all(
-            type(p) is torch.nn.Parameter
-            and not is_distributed_weight(p)
-            and p.dtype == inp.dtype == torch.bfloat16
-            and p.device == inp.device
-            and p.shape == (self.in_features,)
-            and p.is_contiguous()
-            for p in params
+        raise ValueError(
+            "Normalized CP projection requires native QKV and local BF16 norm parameters"
         )
-
-    def forward(
-        self,
-        inp,
-        is_first_microbatch=None,
-        fp8_output=False,
-        fp8_grad=False,
-        *,
-        _cp_projection=None,
-    ):
-        if _cp_projection is None:
-            return super().forward(inp, is_first_microbatch, fp8_output, fp8_grad)
-        _cp_projection.validate(self, inp, fp8_output, fp8_grad)
-        if not _cp_projection.peer or not self._megaup_norm_supported(inp):
-            raise ValueError("Normalized CP projection requires QKV and local BF16 norm parameters")
-
-        margin = self.fwd_ln_sm_margin if torch.is_grad_enabled() else self.inf_ln_sm_margin
-        z = _LocalNorm.apply(inp, self.layer_norm_weight, self.layer_norm_bias, self, margin)
-        out = _Projection.apply(z, self.weight, _cp_projection)
-        if self.return_bias:
-            # The descriptor accepts bias-free projections; TE exposes the empty bias here.
-            bias = getattr(self, self.bias_names[0]).to(z)
-            return (out, bias, z) if self.return_layernorm_output else (out, bias)
-        return (out, z) if self.return_layernorm_output else out
+    projection.validate(module, inp)
+    margin = module.fwd_ln_sm_margin if torch.is_grad_enabled() else module.inf_ln_sm_margin
+    z = _LocalNorm.apply(inp, module.layer_norm_weight, module.layer_norm_bias, module, margin)
+    return _Projection.apply(z, module.weight, projection), z

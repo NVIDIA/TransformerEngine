@@ -5,12 +5,16 @@
 """Opt-in PyTorch composition of MegaUP projections with TE context-parallel attention."""
 
 import os
+from enum import IntFlag
 
 import torch
 import torch.distributed as dist
 
 from transformer_engine.pytorch.distributed_weight import is_distributed_weight
-from transformer_engine.pytorch.module import TELayernormLinearMegaUp, TELinearMegaUp
+from transformer_engine.pytorch.module import LayerNormLinear, Linear
+from transformer_engine.pytorch.module.base import _2X_ACC_FPROP, _2X_ACC_DGRAD
+from transformer_engine.pytorch.cpp_extensions import general_gemm
+from ._cp_a2a_projection import _norm_supported
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 from transformer_engine.pytorch.cpu_offload import is_cpu_offload_enabled
 from transformer_engine.pytorch.constants import CPLoadBalancingStrategy
@@ -24,6 +28,14 @@ from .dot_product_attention.context_parallel import (
 
 # Keep both fixed-width arenas per group so incompatible shapes can fall back.
 _RUNTIMES = {}
+
+
+class _FusionSites(IntFlag):
+    QKV_FWD = 1
+    PROJ_FWD = 2
+    PROJ_DGRAD = 4
+    QKV_DGRAD = 8
+    ALL = QKV_FWD | PROJ_FWD | PROJ_DGRAD | QKV_DGRAD
 
 
 class _THDReorder(torch.autograd.Function):
@@ -60,7 +72,7 @@ def _linear_supported(linear):
 
     weight = getattr(linear, "weight", None)
     return (
-        linear is not None
+        type(linear) in (Linear, LayerNormLinear)
         and type(weight) in (torch.Tensor, torch.nn.Parameter)
         and not is_distributed_weight(weight)
         and not torch.compiler.is_compiling()
@@ -104,6 +116,9 @@ class _CPProjection:
         validate_group=True,
         validation_state=None,
         peer_cache=None,
+        *,
+        fuse_forward=True,
+        fuse_dgrad=True,
     ):
         if head_dim <= 0 or (interleave_heads is not None and interleave_heads <= 0):
             raise ValueError("CP projection head dimensions must be positive")
@@ -111,8 +126,9 @@ class _CPProjection:
         self.interleave_heads = interleave_heads
         self.validate_group, self.validation_state = validate_group, validation_state
         self.peer_cache = peer_cache
+        self.fuse_forward, self.fuse_dgrad = fuse_forward, fuse_dgrad
 
-    def validate(self, linear, x, fp8_output, fp8_grad):
+    def validate(self, linear, x):
         weight = getattr(linear, "weight", None)
         if not (
             _linear_supported(linear)
@@ -122,8 +138,6 @@ class _CPProjection:
             and x.dtype == weight.dtype == torch.bfloat16
             and x.device == weight.device
             and x.ndim == 2
-            and not fp8_output
-            and not fp8_grad
         ):
             raise ValueError(
                 "CP projections require eager BF16 TP1 plain weights without auxiliary features"
@@ -159,11 +173,42 @@ class _CPProjection:
         )
         return y.reshape(-1, n), pull.materialized_input
 
+    def _exchange(self, x, to_heads):
+        # Send one head shard to each rank, or return its tokens with all head shards.
+        rows, width = x.shape
+        p = self.runtime.up
+        if to_heads:
+            send = x.reshape(rows, p, width // p).transpose(0, 1).contiguous()
+        else:
+            send = x.contiguous().view(p, rows // p, width)
+        recv = torch.empty_like(send)
+        dist.all_to_all_single(recv, send, group=self.runtime.group)
+        return (
+            recv.flatten(0, 1) if to_heads else recv.transpose(0, 1).reshape(rows // p, p * width)
+        )
+
+    def _split(self, weight, x, *, to_heads, grad):
+        operand = x.contiguous() if to_heads else self._exchange(x, False)
+        y, *_ = general_gemm(
+            weight,
+            operand,
+            out_dtype=x.dtype,
+            layout="NN" if grad else "TN",
+            grad=grad,
+            use_split_accumulator=_2X_ACC_DGRAD if grad else _2X_ACC_FPROP,
+        )
+        return (self._exchange(y, True) if to_heads else y), operand
+
     def forward(self, weight, x):
         from mega_up import peer_write_gemm_thd, prepare_peer_write_gemm_thd
 
         n, k = weight.shape
         d, p = self.head_dim, self.runtime.up
+        if self.interleave_heads is not None:
+            weight = weight.view(3, self.interleave_heads, d, k).transpose(0, 1).reshape(n, k)
+        if not self.fuse_forward:
+            y, operand = self._split(weight.contiguous(), x, to_heads=self.peer, grad=False)
+            return y, operand, weight
         if self.peer:
             cache = (
                 self.peer_cache
@@ -174,8 +219,6 @@ class _CPProjection:
                 )
                 else None
             )
-            if self.interleave_heads is not None:
-                weight = weight.view(3, self.interleave_heads, d, k).transpose(0, 1).reshape(n, k)
             weight = weight.contiguous()
             source = x.detach().contiguous().view(-1, k // d, d)
             if cache is None:
@@ -218,29 +261,33 @@ class _CPProjection:
         return y.detach(), materialized_input, weight
 
     def dgrad(self, weight, dy, need_dx):
+        if self.peer and not need_dx:
+            # Wgrad-only needs the inverse exchange, not an otherwise unused GEMM.
+            return None, self._exchange(dy, False)
+        if not self.fuse_dgrad:
+            dx, materialized_dy = self._split(
+                weight.contiguous(), dy, to_heads=not self.peer, grad=True
+            )
+        elif self.peer:
+            dx, materialized_dy = self._pull(weight.detach().t().contiguous(), dy)
+        else:
+            return self._peer_dgrad(weight, dy), dy
+        if self.peer and self.validate_group and self.validation_state is not None:
+            self.validation_state["ready"] = True
+        return dx, materialized_dy
+
+    def _peer_dgrad(self, weight, dy):
         from mega_up import peer_write_gemm_thd
 
         n, k = weight.shape
         d, p = self.head_dim, self.runtime.up
-        if self.peer and not need_dx:
-            # Wgrad-only needs the inverse exchange, not an otherwise unused GEMM.
-            send = dy.detach().contiguous().view(p, -1, n // p)
-            recv = torch.empty_like(send)
-            dist.all_to_all_single(recv, send, group=self.runtime.group)
-            return None, recv.movedim(0, 1).reshape(-1, n)
-        wt = weight.detach().t().contiguous()
-        if self.peer:
-            dx, materialized_dy = self._pull(wt, dy)
-            if self.validate_group and self.validation_state is not None:
-                self.validation_state["ready"] = True
-            return dx, materialized_dy
         dx = peer_write_gemm_thd(
             dy.detach().contiguous().view(-1, n // d, d),
-            wt,
+            weight.detach().t().contiguous(),
             self.runtime,
             validate_group=self.validate_group,
         )
-        return dx.reshape(-1, k // p), dy
+        return dx.reshape(-1, k // p)
 
     def restore_weight_rows(self, dw):
         if dw is not None and self.interleave_heads is not None:
@@ -251,7 +298,7 @@ class _CPProjection:
 class _CPAttention:
     """Layout adapters around the existing MHA forward, with no model parameters."""
 
-    def __init__(self, mha, x, runtimes, cu, batch, sequence, validate, contract):
+    def __init__(self, mha, x, runtimes, cu, batch, sequence, validate, contract, sites):
         self.format, self.cu = mha.qkv_format, cu
         self.batch, self.sequence, self.cp = batch, sequence, runtimes[0].up
         self.heads, self.d = mha.num_attention_heads, mha.hidden_size_per_attention_head
@@ -269,8 +316,17 @@ class _CPAttention:
             validate,
             contract,
             peer_cache,
+            fuse_forward=bool(sites & _FusionSites.QKV_FWD),
+            fuse_dgrad=bool(sites & _FusionSites.QKV_DGRAD),
         )
-        self.pull = _CPProjection(runtimes[1], False, self.d, validate_group=validate)
+        self.pull = _CPProjection(
+            runtimes[1],
+            False,
+            self.d,
+            validate_group=validate,
+            fuse_forward=bool(sites & _FusionSites.PROJ_FWD),
+            fuse_dgrad=bool(sites & _FusionSites.PROJ_DGRAD),
+        )
         self.to_sequence = self.to_rank = None
         if self.format != "thd":
             key = (self.cp, batch, sequence, self.format, x.device)
@@ -440,20 +496,27 @@ def prepare_megaup(
         metadata_valid = all(value is None for value in (*metadata, max_seqlen_q, max_seqlen_kv))
     qkv = getattr(mha, "layernorm_qkv" if mha.input_layernorm else "qkv", None)
     norm_params = ()
-    if isinstance(qkv, TELayernormLinearMegaUp):
+    if type(qkv) is LayerNormLinear:
         norm_params = tuple(
             p for p in (qkv.layer_norm_weight, qkv.layer_norm_bias) if p is not None
         )
     weight = getattr(qkv, "weight", None)
     out_weight = getattr(mha.proj, "weight", None)
-    qkv_type = TELayernormLinearMegaUp if mha.input_layernorm else TELinearMegaUp
+    qkv_type = LayerNormLinear if mha.input_layernorm else Linear
+    sites = getattr(mha, "_gemm_cp_fusion_sites", _FusionSites.ALL)
+    sites = (
+        int(sites)
+        if type(sites) in (int, _FusionSites) and 0 <= sites <= _FusionSites.ALL
+        else None
+    )
     valid = (
         eligible_call
         and metadata_valid
         and mha.attention_type == "self"
-        and isinstance(qkv, qkv_type)
-        and isinstance(mha.proj, TELinearMegaUp)
-        and (not mha.input_layernorm or qkv._megaup_norm_supported(x))
+        and sites is not None
+        and type(qkv) is qkv_type
+        and type(mha.proj) is Linear
+        and (not mha.input_layernorm or _norm_supported(qkv, x))
         and mha.tp_size == 1
         and not mha.sequence_parallel
         # Interleaved GQA stores each group's queries, K and V contiguously,
@@ -532,6 +595,7 @@ def prepare_megaup(
         rotary_pos_emb is not None,
         bounds,
         maxima,
+        sites,
         None if runtimes is None else tuple((r.hidden, r.max_rows) for r in runtimes),
     )
     if contract is not None:
@@ -573,6 +637,8 @@ def prepare_megaup(
                 "ready": False,
             }
             object.__setattr__(mha, "_megaup_validated_contract", contract)
-    plan = _CPAttention(mha, x, runtimes, cu_seqlens, batch, sequence, validate_group, contract)
+    plan = _CPAttention(
+        mha, x, runtimes, cu_seqlens, batch, sequence, validate_group, contract, sites
+    )
     plan.maxima = maxima
     return plan

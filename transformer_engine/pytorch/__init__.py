@@ -28,7 +28,6 @@ from transformer_engine.pytorch import constants
 from transformer_engine.pytorch.constants import CPLoadBalancingStrategy, DType
 from transformer_engine.pytorch.module import LayerNormLinear
 from transformer_engine.pytorch.module import Linear
-from transformer_engine.pytorch.module import TELinearMegaUp, TELayernormLinearMegaUp
 from transformer_engine.pytorch.module import LayerNormMLP
 from transformer_engine.pytorch.module import LayerNorm
 from transformer_engine.pytorch.module import RMSNorm

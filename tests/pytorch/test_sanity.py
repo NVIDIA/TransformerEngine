@@ -1641,35 +1641,54 @@ def test_inference_mode(
     check_weights()
 
 
-@pytest.mark.parametrize("normalization,bias", [("LayerNorm", True), ("RMSNorm", False)])
-def test_megaup_norm_native_api(normalization, bias):
-    """Flat native checkpoints and public return tuples work without the optional runtime."""
-    from inspect import signature
-    from transformer_engine.pytorch import (
-        LayerNormLinear,
-        Linear,
-        TELayernormLinearMegaUp,
-        TELinearMegaUp,
+def test_mha_cp_projection_constructor_gate():
+    """Check lazy imports in a fresh interpreter, before any explicit backend import."""
+    import subprocess
+    import sys
+    from textwrap import dedent
+
+    script = dedent(
+        """
+        import os, sys, torch
+        import transformer_engine.pytorch as te
+
+        opts = dict(fuse_qkv_params=True, bias=False, params_dtype=torch.bfloat16, device="meta")
+        for enabled in ("0", "1"):
+            os.environ["NVTE_MHA_MEGAUP"] = enabled
+            plain = te.MultiheadAttention(256, 4, **opts)
+            norm = te.MultiheadAttention(256, 4, input_layernorm=True, **opts)
+            assert plain._gemm_cp_fusion_enabled == (enabled == "1")
+            assert type(plain.qkv) is type(plain.proj) is type(norm.proj) is te.Linear
+            assert type(norm.layernorm_qkv) is te.LayerNormLinear
+            assert "transformer_engine.pytorch.attention._cp_a2a_projection" not in sys.modules
+            assert "transformer_engine.pytorch.attention._megaup" not in sys.modules
+        """
     )
+    subprocess.run([sys.executable, "-c", script], check=True)
 
-    def parameters(cls):
-        return [(p.name, p.kind, p.default) for p in signature(cls).parameters.values()]
 
-    assert issubclass(TELinearMegaUp, Linear)
-    assert issubclass(TELayernormLinearMegaUp, LayerNormLinear)
-    assert parameters(TELinearMegaUp) == parameters(Linear)
-    assert parameters(TELayernormLinearMegaUp) == parameters(LayerNormLinear)
+@pytest.mark.parametrize("normalization,bias", [("LayerNorm", True), ("RMSNorm", False)])
+def test_megaup_norm_native_api(normalization, bias, monkeypatch):
+    """Opted-in and ordinary MHA own identical checkpoint and optimizer state."""
+    from transformer_engine.pytorch import MultiheadAttention
+
     options = dict(
         bias=bias,
         normalization=normalization,
         params_dtype=torch.bfloat16,
         return_bias=True,
+        input_layernorm=True,
+        fuse_qkv_params=True,
         return_layernorm_output=True,
-        return_layernorm_output_gathered=True,
         zero_centered_gamma=True,
     )
-    native = LayerNormLinear(32, 64, 2e-4, **options)
-    candidate = TELayernormLinearMegaUp(32, 64, 2e-4, **options)
+    monkeypatch.setenv("NVTE_MHA_MEGAUP", "0")
+    native_mha = MultiheadAttention(32, 4, **options)
+    monkeypatch.setenv("NVTE_MHA_MEGAUP", "1")
+    candidate_mha = MultiheadAttention(32, 4, **options)
+    candidate_mha.load_state_dict(native_mha.state_dict(), strict=True)
+    assert list(dict(candidate_mha.named_parameters())) == list(dict(native_mha.named_parameters()))
+    native, candidate = native_mha.layernorm_qkv, candidate_mha.layernorm_qkv
     assert torch.count_nonzero(candidate.layer_norm_weight) == 0
     native_params = dict(native.named_parameters())
     candidate_params = dict(candidate.named_parameters())

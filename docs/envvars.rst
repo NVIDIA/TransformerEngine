@@ -194,7 +194,7 @@ Attention Backend Selection
    :Description: Enable an experimental PyTorch MultiheadAttention path using the
                  optional external ``mega_up`` package with rectangular
                  projection support. Set the same value on every
-                 context-parallel rank. This prototype composes one packed QKV
+                 context-parallel rank before constructing MHA. This prototype composes one packed QKV
                  peer-write projection, existing TE CP attention, and an output pull
                  projection. Backward uses
                  the complementary kernels and ordinary weight-gradient GEMMs;
@@ -233,21 +233,17 @@ Attention Backend Selection
    cuDNN attention, and ``NVTE_FLASH_ATTN=0``. Follow the external package's
    installation requirements, including a compatible ``apache-tvm-ffi``.
 
-   ``TELinearMegaUp`` inherits the TE Linear constructor. Without an MHA projection
-   descriptor its forward calls native Linear. ``TELayernormLinearMegaUp``
-   inherits LayerNormLinear's constructor, parameter registration order and
-   optional return values. Without a descriptor it calls native LayerNormLinear
-   with all forward arguments. Set this variable before constructing a BF16,
-   bias-free, fused-QKV model to enable its local input LayerNorm or RMSNorm.
-   Ordinary construction retains the native LayerNormLinear module.
+   MHA always owns ordinary TE Linear or LayerNormLinear projections. An eligible
+   opted-in call uses their parameters directly and bypasses projection module
+   forward and backward hooks. Native fallback calls the modules normally.
+   Disabled instances skip fusion planning. Changing this variable after
+   construction does not change the instance.
 
    The dedicated projections use existing CP attention, global-position RoPE and
    the original dense or THD token reorders. Each autograd graph owns its Pull
    materialized input. Local weight gradients use the TE GEMM with normalized
    input for QKV when the model requested normalization. The CP ranks must agree
    on gradient requirements. Set up a new trusted contract after changing them.
-   Native Linear and its autograd implementation are unchanged; projection
-   descriptors are accepted only by the dedicated MegaUP modules.
 
 Transformer Engine attention selects a backend in two stages. First, it filters the available
 backends by environment variables, GPU architecture, installed ``flash-attn`` and cuDNN versions,

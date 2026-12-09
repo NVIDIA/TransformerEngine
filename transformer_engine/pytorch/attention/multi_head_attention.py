@@ -13,7 +13,6 @@ from transformer_engine.pytorch.quantized_tensor import QuantizedTensorStorage
 from transformer_engine.pytorch.tensor.float8_tensor import Float8Tensor
 from transformer_engine.pytorch.module.base import TransformerEngineBaseModule
 from transformer_engine.pytorch.module import LayerNormLinear, Linear, RMSNorm, LayerNorm
-from transformer_engine.pytorch.module import TELinearMegaUp, TELayernormLinearMegaUp
 from transformer_engine.pytorch.ops.basic.l2normalization import L2Normalization
 from transformer_engine.pytorch.device import te_device_type
 from transformer_engine.pytorch.utils import (
@@ -369,6 +368,8 @@ class MultiheadAttention(torch.nn.Module):
             qk_norm_type, qk_norm_eps, device, seq_length, micro_batch_size, params_dtype
         )
 
+        self._gemm_cp_fusion_enabled = os.getenv("NVTE_MHA_MEGAUP", "0") == "1"
+
         qkv_parallel_mode = "column" if set_parallel_mode else None
 
         if self.attention_type == "self":
@@ -382,20 +383,7 @@ class MultiheadAttention(torch.nn.Module):
                     ]
                 )
             if self.input_layernorm:
-                # Keep the ordinary native normalized module for default and advanced
-                # configurations. An opted-in TP1 BF16 model keeps one parameter owner.
-                norm_linear = (
-                    TELayernormLinearMegaUp
-                    if os.getenv("NVTE_MHA_MEGAUP", "0") == "1"
-                    and self.params_dtype == torch.bfloat16
-                    and tp_size == 1
-                    and not bias
-                    and fuse_qkv_params
-                    and not fuse_wgrad_accumulation
-                    and not FP8GlobalStateManager.with_fp8_parameters()
-                    else LayerNormLinear
-                )
-                self.layernorm_qkv = norm_linear(
+                self.layernorm_qkv = LayerNormLinear(
                     hidden_size,
                     self.hidden_size_q + 2 * self.hidden_size_kv,
                     eps=layernorm_epsilon,
@@ -416,7 +404,7 @@ class MultiheadAttention(torch.nn.Module):
                     **common_gemm_kwargs,
                 )
             else:
-                self.qkv = TELinearMegaUp(
+                self.qkv = Linear(
                     hidden_size,
                     self.hidden_size_q + 2 * self.hidden_size_kv,
                     init_method=init_method,
@@ -489,7 +477,7 @@ class MultiheadAttention(torch.nn.Module):
         )
 
         # Linear
-        self.proj = TELinearMegaUp(
+        self.proj = Linear(
             self.hidden_size_q,
             hidden_size,
             init_method=output_layer_init_method,
@@ -916,13 +904,15 @@ class MultiheadAttention(torch.nn.Module):
             core_attention_bias_type in AttnBiasTypes
         ), f"core_attention_bias_type {core_attention_bias_type} is not supported!"
 
-        cp_plan = None
-        if os.getenv("NVTE_MHA_MEGAUP", "0") == "1":
+        gemm_cp_fusion_plan = None
+        # All opted-in CP ranks enter planning, including ranks with native projections.
+        if self._gemm_cp_fusion_enabled:
+            from ._cp_a2a_projection import cp_a2a_layernorm_linear, cp_a2a_linear
             from ._megaup import prepare_megaup
 
             # Keep the ordinary MHA flow; only projection boundaries and local
             # attention dimensions change for the supported CP contract.
-            cp_plan = prepare_megaup(
+            gemm_cp_fusion_plan = prepare_megaup(
                 self,
                 hidden_states,
                 eligible_call=(
@@ -954,8 +944,8 @@ class MultiheadAttention(torch.nn.Module):
                 max_seqlen_q=max_seqlen_q,
                 max_seqlen_kv=max_seqlen_kv,
             )
-            if cp_plan is not None:
-                max_seqlen_q, max_seqlen_kv = cp_plan.maxima
+            if gemm_cp_fusion_plan is not None:
+                max_seqlen_q, max_seqlen_kv = gemm_cp_fusion_plan.maxima
                 pad_between_seqs = False
 
         # =================================================
@@ -1049,25 +1039,31 @@ class MultiheadAttention(torch.nn.Module):
         if self.attention_type == "self":
             # Attention heads [sq, b, h] --> [sq, b, ng * (np/ng + 2) * hn]
             qkv = self.layernorm_qkv if self.input_layernorm else self.qkv
-            projection_args = {"_cp_projection": cp_plan.peer} if cp_plan is not None else {}
-            mixed_x_layer = qkv(
-                cp_plan.local_rows(hidden_states) if cp_plan is not None else hidden_states,
-                is_first_microbatch=is_first_microbatch,
-                fp8_output=qkv_fp8_output,
-                **projection_args,
-            )
-            if self.input_layernorm and self.return_layernorm_output:
-                mixed_x_layer, layernorm_output = mixed_x_layer
-                if cp_plan is not None:
-                    layernorm_output = cp_plan.restore_output(layernorm_output)
-            if cp_plan is not None:
-                mixed_x_layer = cp_plan.global_order(mixed_x_layer)
+            if gemm_cp_fusion_plan is not None:
+                rows = gemm_cp_fusion_plan.local_rows(hidden_states)
+                if self.input_layernorm:
+                    mixed_x_layer, normalized = cp_a2a_layernorm_linear(
+                        qkv, rows, gemm_cp_fusion_plan.peer
+                    )
+                    if self.return_layernorm_output:
+                        layernorm_output = gemm_cp_fusion_plan.restore_output(normalized)
+                else:
+                    mixed_x_layer = cp_a2a_linear(qkv, rows, gemm_cp_fusion_plan.peer)
+                mixed_x_layer = gemm_cp_fusion_plan.global_order(mixed_x_layer)
+            else:
+                mixed_x_layer = qkv(
+                    hidden_states,
+                    is_first_microbatch=is_first_microbatch,
+                    fp8_output=qkv_fp8_output,
+                )
+                if self.input_layernorm and self.return_layernorm_output:
+                    mixed_x_layer, layernorm_output = mixed_x_layer
 
             # MegaUP emits complete KV groups (queries, K, V) for this rank.
             local_gqa_groups = self.num_gqa_groups_per_partition // (
-                cp_plan.cp if cp_plan is not None else 1
+                gemm_cp_fusion_plan.cp if gemm_cp_fusion_plan is not None else 1
             )
-            effective_interleaved = cp_plan is not None or self.qkv_weight_interleaved
+            effective_interleaved = gemm_cp_fusion_plan is not None or self.qkv_weight_interleaved
             num_queries_per_key_value = (
                 self.num_attention_heads_per_partition // self.num_gqa_groups_per_partition
             )
@@ -1272,8 +1268,8 @@ class MultiheadAttention(torch.nn.Module):
                 self.qkv_format,
                 fused=True,
                 cu_seqlens=rotary_pos_cu_seq_lens_q,
-                cp_size=1 if cp_plan is not None else self.cp_size,
-                cp_rank=0 if cp_plan is not None else self.cp_rank,
+                cp_size=1 if gemm_cp_fusion_plan is not None else self.cp_size,
+                cp_rank=0 if gemm_cp_fusion_plan is not None else self.cp_rank,
                 start_positions=sequence_start_positions,
                 interleaved=self.rotary_pos_interleaved,
             )
@@ -1283,8 +1279,8 @@ class MultiheadAttention(torch.nn.Module):
                 self.qkv_format,
                 fused=True,
                 cu_seqlens=rotary_pos_cu_seq_lens_kv,
-                cp_size=1 if cp_plan is not None else self.cp_size,
-                cp_rank=0 if cp_plan is not None else self.cp_rank,
+                cp_size=1 if gemm_cp_fusion_plan is not None else self.cp_size,
+                cp_rank=0 if gemm_cp_fusion_plan is not None else self.cp_rank,
                 start_positions=sequence_start_positions,
                 interleaved=self.rotary_pos_interleaved,
             )
@@ -1332,27 +1328,27 @@ class MultiheadAttention(torch.nn.Module):
             kv_layer=packed_kv_layer,
             qkv_interleave_dim=packed_interleave_dim,
             cp_external_exchange=(
-                (cp_plan.to_sequence, cp_plan.to_rank) if cp_plan is not None else None
+                (gemm_cp_fusion_plan.to_sequence, gemm_cp_fusion_plan.to_rank)
+                if gemm_cp_fusion_plan is not None
+                else None
             ),
         )
 
         # ===================
         # Output. [sq, b, h]
         # ===================
-        projection_output = self.proj(
-            context_layer,
-            is_first_microbatch=is_first_microbatch,
-            fp8_grad=proj_fp8_grad,
-            **({"_cp_projection": cp_plan.pull} if cp_plan is not None else {}),
-        )
-
-        if self.return_bias:
-            attention_output, attention_bias = projection_output
+        if gemm_cp_fusion_plan is not None:
+            attention_output = cp_a2a_linear(self.proj, context_layer, gemm_cp_fusion_plan.pull)
+            attention_output = gemm_cp_fusion_plan.restore_output(attention_output)
+            attention_bias = None
         else:
-            attention_output, attention_bias = projection_output, None
-
-        if cp_plan is not None:
-            attention_output = cp_plan.restore_output(attention_output)
+            projection_output = self.proj(
+                context_layer, is_first_microbatch=is_first_microbatch, fp8_grad=proj_fp8_grad
+            )
+            if self.return_bias:
+                attention_output, attention_bias = projection_output
+            else:
+                attention_output, attention_bias = projection_output, None
         outputs = (attention_output,)
         if self.return_bias:
             outputs += (attention_bias,)

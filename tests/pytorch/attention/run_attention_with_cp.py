@@ -1203,10 +1203,9 @@ def _check_megaup_trusted_state(candidate, reference, x, dy, rope, metadata, com
         reference.zero_grad(set_to_none=True)
         candidate.zero_grad(set_to_none=True)
         kwargs = arguments(bounds, max_length)
-        with patch.dict(os.environ, NVTE_MHA_MEGAUP="0"):
-            yr = reference(xr, rotary_pos_emb=rope, **kwargs)
-            yr.backward(gradient)
-        with patch.dict(os.environ, NVTE_MHA_MEGAUP="1", NVTE_MHA_MEGAUP_TRUSTED="1"), patch.object(
+        yr = reference(xr, rotary_pos_emb=rope, **kwargs)
+        yr.backward(gradient)
+        with patch.dict(os.environ, NVTE_MHA_MEGAUP_TRUSTED="1"), patch.object(
             dist, "all_gather_object", wraps=dist.all_gather_object
         ) as gathers, patch.object(
             ops, "_collective_validate", wraps=ops._collective_validate
@@ -1308,7 +1307,7 @@ def _check_megaup_trusted_state(candidate, reference, x, dy, rope, metadata, com
     a = torch.tensor([0, 32 * cp, 80 * cp], device="cuda", dtype=torch.int32)
     reset()
     candidate.zero_grad(set_to_none=True)
-    with patch.dict(os.environ, NVTE_MHA_MEGAUP="1", NVTE_MHA_MEGAUP_TRUSTED="1"):
+    with patch.dict(os.environ, NVTE_MHA_MEGAUP_TRUSTED="1"):
         ya = candidate(x.clone().requires_grad_(), rotary_pos_emb=rope, **arguments(a))
         state_a = candidate._megaup_validated_contract
         with patch.object(dist, "all_gather_object", wraps=dist.all_gather_object) as gathers:
@@ -1340,34 +1339,49 @@ def _check_megaup_planning(mha, arguments, x, ranks, group):
 
     plan_args = dict(eligible_call=True, rotary_pos_emb=None, attn_mask_type="causal")
     # The GEMM tile widths fit CP2, but the model width cannot be viewed as D96 heads.
-    rectangular = MultiheadAttention(
-        **{
-            **arguments,
-            "num_attention_heads": 16,
-            "num_gqa_groups": 16,
-            "kv_channels": 96,
-            "input_layernorm": False,
-            "return_layernorm_output": False,
-        }
-    ).cuda()
+    with patch.dict(os.environ, NVTE_MHA_MEGAUP="1"):
+        rectangular = MultiheadAttention(
+            **{
+                **arguments,
+                "num_attention_heads": 16,
+                "num_gqa_groups": 16,
+                "kv_channels": 96,
+                "input_layernorm": False,
+                "return_layernorm_output": False,
+            }
+        ).cuda()
     rectangular.set_context_parallel_group(group, ranks, mha.core_attention.cp_stream, "a2a")
     assert prepare_megaup(rectangular, x, **plan_args) is None
 
-    # One native replacement must keep all ranks on the ordinary MHA path.
+    # A custom projection on one rank must preserve native forward on every rank.
+    class CustomLinear(Linear):
+        pass
+
     proj = mha.proj
     if dist.get_rank(group) == 0:
-        proj = Linear(proj.in_features, proj.out_features, bias=False, params_dtype=x.dtype).cuda()
-    with patch.object(mha, "proj", proj), torch.no_grad():
-        with patch.dict(os.environ, NVTE_MHA_MEGAUP="0"):
+        proj = CustomLinear(
+            proj.in_features,
+            proj.out_features,
+            bias=False,
+            return_bias=proj.return_bias,
+            params_dtype=x.dtype,
+        ).cuda()
+    calls = []
+    with proj.register_forward_hook(lambda *_: calls.append(True)), patch.object(
+        mha, "proj", proj
+    ), torch.no_grad():
+        with patch.object(mha, "_gemm_cp_fusion_enabled", False):
             expected = mha(x)
-        with patch.dict(os.environ, NVTE_MHA_MEGAUP="1"):
-            torch.testing.assert_close(mha(x), expected, atol=0, rtol=0)
+        torch.testing.assert_close(mha(x), expected, atol=0, rtol=0)
+        assert len(calls) == 2
 
     with patch.dict(os.environ, NVTE_MHA_MEGAUP_TRUSTED="0"):
 
         class TensorSubclass(torch.Tensor):
             pass
 
+        with patch.object(mha, "_gemm_cp_fusion_sites", dist.get_rank(group), create=True):
+            assert prepare_megaup(mha, x, **plan_args) is None
         rank_input = x.as_subclass(TensorSubclass) if dist.get_rank(group) == 0 else x
         assert prepare_megaup(mha, rank_input, **plan_args) is None
         assert prepare_megaup(mha, x, **plan_args) is not None
@@ -1376,7 +1390,7 @@ def _check_megaup_planning(mha, arguments, x, ranks, group):
             assert gathers.call_count == 1  # Only the rank signature on a warm safe call.
 
 
-def run_mha_with_megaup(gqa_only=False, norm_only=False):
+def run_mha_with_megaup(gqa_only=False, norm_only=False, test_sites=False):
     """Check packed rectangular MHA against native CP, including outstanding forward graphs."""
     from datetime import timedelta
     from inspect import signature
@@ -1385,6 +1399,8 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
 
     from mega_up.ops import PreparedHeadShardPullGemmTHD, PreparedPeerWriteGemmTHD
 
+    from transformer_engine.pytorch.attention._cp_a2a_projection import cp_a2a_linear
+    from transformer_engine.pytorch.attention._megaup import _FusionSites
     from transformer_engine.pytorch import MultiheadAttention
     from transformer_engine.pytorch.attention import RotaryPositionEmbedding
     from transformer_engine.pytorch.attention.dot_product_attention import (
@@ -1574,6 +1590,7 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
                 if norm_only:
                     arguments.update(
                         input_layernorm=True,
+                        return_bias=test_sites,
                         return_layernorm_output=True,
                         normalization="RMSNorm" if thd else "LayerNorm",
                         zero_centered_gamma=thd,
@@ -1630,7 +1647,7 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
                     with torch.no_grad():
                         parameter.zero_()
                         parameter[:, 0].copy_(head_ids.repeat_interleave(128))
-                        actual = candidate.qkv(plan.local_rows(probe), _cp_projection=plan.peer)
+                        actual = cp_a2a_linear(candidate.qkv, plan.local_rows(probe), plan.peer)
                         parameter.copy_(original)
                     del original
                     shard = head_ids.chunk(len(ranks))[dist.get_rank(group)].repeat_interleave(128)
@@ -1640,7 +1657,7 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
                     expected = (factors[:, None] * shard).to(torch.bfloat16)
                     uniform(torch.equal(actual, expected), "GQA head-group routing")
                     # Rectangular packed weights retain original Parameter version checks.
-                    result = candidate.qkv(plan.local_rows(probe), _cp_projection=plan.peer)
+                    result = cp_a2a_linear(candidate.qkv, plan.local_rows(probe), plan.peer)
                     with torch.no_grad():
                         parameter.add_(0)
                     version_rejected = False
@@ -1653,16 +1670,21 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
                     # The training inputs below have a different gradient route.
                     object.__setattr__(candidate, "_megaup_validated_contract", None)
                 if norm_only:
-                    from transformer_engine.pytorch import LayerNormLinear, TELayernormLinearMegaUp
+                    from transformer_engine.pytorch import LayerNormLinear
 
                     assert type(reference.layernorm_qkv) is LayerNormLinear
-                    assert type(candidate.layernorm_qkv) is TELayernormLinearMegaUp
+                    assert type(candidate.layernorm_qkv) is LayerNormLinear
                     reference.load_state_dict(candidate.state_dict(), strict=True)
-                    # Compare two outstanding graphs against native backward. Frozen x
+                    # Compare outstanding graphs against native backward. Frozen x
                     # still needs dz for gamma/beta. The returned norm gets its own dy.
-                    before, cp_before = (peer_calls, pull_calls), tuple(cp_calls)
+                    cp_before = tuple(cp_calls)
+                    masks = (
+                        [_FusionSites.ALL, 0, *(_FusionSites.ALL ^ site for site in _FusionSites)]
+                        if test_sites
+                        else [_FusionSites.ALL] * 2
+                    )
                     graphs = []
-                    for microbatch in range(2):
+                    for microbatch, mask in enumerate(masks):
                         torch.manual_seed(1000 + rank * 100 + microbatch)
                         x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
                         if microbatch == 1 and not thd:
@@ -1677,28 +1699,52 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
                                 )
                         xr, xc = (x.clone().requires_grad_(not thd) for _ in range(2))
                         dy, dz = (torch.randn_like(x) * 0.1 for _ in range(2))
-                        with patch.dict(os.environ, NVTE_MHA_MEGAUP="0"):
-                            yr, zr = reference(xr, rotary_pos_emb=rope, **metadata)
-                        with patch.dict(os.environ, NVTE_MHA_MEGAUP="1"):
-                            yc, zc = candidate(xc, rotary_pos_emb=rope, **metadata)
+                        before = peer_calls, pull_calls
+                        if test_sites:
+                            candidate._gemm_cp_fusion_sites = mask
+                        ref_out = reference(xr, rotary_pos_emb=rope, **metadata)
+                        out = candidate(xc, rotary_pos_emb=rope, **metadata)
+                        if test_sites:
+                            assert out[1] is ref_out[1] is None
+                        (yr, zr), (yc, zc) = (ref_out[0], ref_out[-1]), (out[0], out[-1])
+                        uniform(
+                            (peer_calls - before[0], pull_calls - before[1])
+                            == (
+                                bool(mask & _FusionSites.QKV_FWD),
+                                bool(mask & _FusionSites.PROJ_FWD),
+                            ),
+                            f"forward fusion sites {int(mask)}",
+                        )
                         compare(yc, yr, "normalized MHA output")
                         compare(zc, zr, "local returned norm")
-                        graphs.append((xr, xc, (yr, zr), (yc, zc), (dy, dz)))
+                        graphs.append((mask, xr, xc, (yr, zr), (yc, zc), (dy, dz)))
                     ref_parameters = dict(reference.named_parameters())
-                    for xr, xc, ref_out, candidate_out, grads in reversed(graphs):
+                    for mask, xr, xc, ref_out, candidate_out, grads in reversed(graphs):
+                        before = peer_calls, pull_calls
                         torch.autograd.backward(ref_out, grads)
                         torch.autograd.backward(candidate_out, grads)
+                        uniform(
+                            (peer_calls - before[0], pull_calls - before[1])
+                            == (
+                                bool(mask & _FusionSites.PROJ_DGRAD),
+                                bool(mask & _FusionSites.QKV_DGRAD),
+                            ),
+                            f"backward fusion sites {int(mask)}",
+                        )
                         if xr.requires_grad:
                             compare(xc.grad, xr.grad, "normalized input gradient")
-                        # The second backward accumulates into all shared Parameters.
+                        # Each backward accumulates into the shared Parameters.
                         for name, param in candidate.named_parameters():
                             compare(param.grad, ref_parameters[name].grad, name)
                     if not thd:
                         compare(old_gammas[1].grad, old_gammas[0].grad, "original gamma gradient")
-                    assert (peer_calls - before[0], pull_calls - before[1]) == (4, 4)
-                    assert tuple(i - j for i, j in zip(cp_calls, cp_before)) == (2, 2)
+                    assert tuple(i - j for i, j in zip(cp_calls, cp_before)) == (
+                        len(masks),
+                        len(masks),
+                    )
                     print(
-                        f"MegaUP normalized MHA passed: {arguments['normalization']}, {qkv_format}",
+                        f"MegaUP normalized MHA passed: {arguments['normalization']}, {qkv_format},"
+                        f" masks={[int(mask) for mask in masks]}",
                         flush=True,
                     )
                     continue
@@ -1715,10 +1761,8 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
                         xr = x.clone().requires_grad_()
                         xc = x.clone().requires_grad_()
                         dy = torch.randn_like(x) * 0.1
-                        with patch.dict(os.environ, NVTE_MHA_MEGAUP="0"):
-                            yr = reference(xr, rotary_pos_emb=rope, **metadata)
-                        with patch.dict(os.environ, NVTE_MHA_MEGAUP="1"):
-                            yc = candidate(xc, rotary_pos_emb=rope, **metadata)
+                        yr = reference(xr, rotary_pos_emb=rope, **metadata)
+                        yc = candidate(xc, rotary_pos_emb=rope, **metadata)
                         assert not hasattr(candidate, "_megaup_local_attention")
                         assert candidate.core_attention.num_attention_heads == heads
                         selected = _attention_backends["attention_params"]
@@ -1835,16 +1879,17 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
                     } == original_parameters
                 if thd and len(set(lengths)) == 1:
                     # Same local dual-chunk rows, weights and dy: format alone changes.
-                    dense = MultiheadAttention(
-                        **{
-                            **arguments,
-                            "qkv_format": "bshd",
-                            "attn_mask_type": "causal" if use_rope else "no_mask",
-                        }
-                    ).cuda()
+                    with patch.dict(os.environ, NVTE_MHA_MEGAUP="1"):
+                        dense = MultiheadAttention(
+                            **{
+                                **arguments,
+                                "qkv_format": "bshd",
+                                "attn_mask_type": "causal" if use_rope else "no_mask",
+                            }
+                        ).cuda()
                     dense.load_state_dict(candidate.state_dict())
                     dense.set_context_parallel_group(group, ranks, torch.cuda.Stream(), "a2a")
-                    for enabled in ("0", "1"):
+                    for enabled in (False, True):
                         results = []
                         for module, value, kwargs in (
                             (candidate, x, metadata),
@@ -1852,7 +1897,7 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
                         ):
                             module.zero_grad(set_to_none=True)
                             leaf = value.detach().clone().requires_grad_()
-                            with patch.dict(os.environ, NVTE_MHA_MEGAUP=enabled):
+                            with patch.object(module, "_gemm_cp_fusion_enabled", enabled):
                                 result = module(leaf, rotary_pos_emb=rope, **kwargs)
                             result.backward(dy.view_as(leaf))
                             results.append(
@@ -1902,11 +1947,11 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
                         2 * len(ranks)
                     )
                     padded = {**metadata, "cu_seqlens_q": logical, "cu_seqlens_kv": logical}
-                    with torch.no_grad(), patch.dict(os.environ, NVTE_MHA_MEGAUP="0"):
-                        expected = candidate(
-                            x, rotary_pos_emb=rope, pad_between_seqs=True, **padded
-                        )
-                    with torch.no_grad(), patch.dict(os.environ, NVTE_MHA_MEGAUP="1"):
+                    with torch.no_grad():
+                        with patch.object(candidate, "_gemm_cp_fusion_enabled", False):
+                            expected = candidate(
+                                x, rotary_pos_emb=rope, pad_between_seqs=True, **padded
+                            )
                         actual = candidate(x, rotary_pos_emb=rope, pad_between_seqs=True, **padded)
                     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
                     assert (peer_calls, pull_calls) == before_guard
@@ -1915,12 +1960,13 @@ def run_mha_with_megaup(gqa_only=False, norm_only=False):
                 if groups != heads:
                     fallback_options.append({"qkv_weight_interleaved": False})
                 for options in fallback_options:
-                    fallback = MultiheadAttention(**{**arguments, **options}).cuda()
+                    with patch.dict(os.environ, NVTE_MHA_MEGAUP="1"):
+                        fallback = MultiheadAttention(**{**arguments, **options}).cuda()
                     fallback.set_context_parallel_group(group, ranks, torch.cuda.Stream(), "a2a")
                     before = (peer_calls, pull_calls)
-                    with torch.no_grad(), patch.dict(os.environ, NVTE_MHA_MEGAUP="0"):
-                        expected = fallback(x, rotary_pos_emb=rope, **metadata)
-                    with torch.no_grad(), patch.dict(os.environ, NVTE_MHA_MEGAUP="1"):
+                    with torch.no_grad():
+                        with patch.object(fallback, "_gemm_cp_fusion_enabled", False):
+                            expected = fallback(x, rotary_pos_emb=rope, **metadata)
                         actual = fallback(x, rotary_pos_emb=rope, **metadata)
                     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
                     assert (peer_calls, pull_calls) == before
@@ -1939,7 +1985,8 @@ def run_megaup_projections():
     from unittest.mock import patch
     import pytest
     import mega_up
-    from transformer_engine.pytorch import TELinearMegaUp
+    from transformer_engine.pytorch import Linear
+    from transformer_engine.pytorch.attention._cp_a2a_projection import cp_a2a_linear
     from transformer_engine.pytorch.attention._megaup import _CPProjection
 
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
@@ -1967,7 +2014,7 @@ def run_megaup_projections():
             group, hidden=n if peer else k, max_rows=m, device=torch.device("cuda")
         )
         projection = _CPProjection(runtime, peer, d, k // d if interleave else None)
-        linear = TELinearMegaUp(k, n, bias=False, params_dtype=torch.bfloat16).cuda()
+        linear = Linear(k, n, bias=False, params_dtype=torch.bfloat16).cuda()
         torch.manual_seed(941)
         with torch.no_grad():
             linear.weight.copy_(torch.randn_like(linear.weight) * 0.02)
@@ -2007,7 +2054,7 @@ def run_megaup_projections():
                 "prepare_headshard_pull_gemm_thd",
                 wraps=mega_up.prepare_headshard_pull_gemm_thd,
             ) as pulls:
-                y = linear(x, _cp_projection=projection)
+                y = cp_a2a_linear(linear, x, projection)
                 saved = weakref.ref(y.grad_fn.saved_tensors[0]) if not peer and need_dw else None
                 y.add_(0.125)
                 compare(y, expected_y + 0.125)
@@ -2032,7 +2079,7 @@ def run_megaup_projections():
 
             def cached_forward(rows=m):
                 source = all_x[rank, :rows].clone().requires_grad_()
-                result = linear(source, _cp_projection=cached_projection)
+                result = cp_a2a_linear(linear, source, cached_projection)
                 expected = (all_x[:, :rows] @ linear.weight.detach().t())[
                     :, :, rank * (n // cp) : (rank + 1) * (n // cp)
                 ].reshape(cp * rows, n // cp)
@@ -2072,11 +2119,11 @@ def run_megaup_projections():
                 del resized
                 # Requested validation and derived storage retain the uncached path.
                 checked = _CPProjection(runtime, True, d, peer_cache=cache)
-                linear(all_x[rank], _cp_projection=checked)
+                cp_a2a_linear(linear, all_x[rank], checked)
                 assert bindings.call_count == 5
                 linear.weight = torch.nn.Parameter(linear.weight.detach().t().contiguous().t())
-                linear(all_x[rank], _cp_projection=cached_projection)
-                linear(all_x[rank], _cp_projection=cached_projection)
+                cp_a2a_linear(linear, all_x[rank], cached_projection)
+                cp_a2a_linear(linear, all_x[rank], cached_projection)
                 assert bindings.call_count == 7
 
             # Inference has no autograd tensor owner: eviction must protect an
@@ -2090,7 +2137,7 @@ def run_megaup_projections():
                 ].reshape(cp * m, n // cp)
                 first_stream.wait_stream(current)
                 with torch.cuda.stream(first_stream):
-                    old_output = linear(all_x[rank], _cp_projection=cached_projection)
+                    old_output = cp_a2a_linear(linear, all_x[rank], cached_projection)
                 old_identity = id(cache["binding"][0])
                 torch.manual_seed(812)
                 linear.weight = torch.nn.Parameter(torch.randn_like(linear.weight) * 0.02)
@@ -2099,7 +2146,7 @@ def run_megaup_projections():
                 ].reshape(cp * m, n // cp)
                 second_stream.wait_stream(current)
                 with torch.cuda.stream(second_stream):
-                    new_output = linear(all_x[rank], _cp_projection=cached_projection)
+                    new_output = cp_a2a_linear(linear, all_x[rank], cached_projection)
                 assert id(cache["binding"][0]) != old_identity
                 current.wait_stream(first_stream)
                 current.wait_stream(second_stream)
@@ -2109,19 +2156,21 @@ def run_megaup_projections():
         linear.weight.requires_grad_(True)
         x = x.detach().requires_grad_()
         with torch.autocast("cuda", dtype=torch.float16), pytest.raises(ValueError, match="BF16"):
-            linear(x, _cp_projection=projection)
+            cp_a2a_linear(linear, x, projection)
         with pytest.raises((ValueError, torch._dynamo.exc.Unsupported)):
             torch.compile(
-                lambda z: linear(z, _cp_projection=projection), backend="eager", fullgraph=True
+                lambda z: cp_a2a_linear(linear, z, projection),
+                backend="eager",
+                fullgraph=True,
             )(x)
         # Packing must not hide an in-place update of the original Parameter.
-        y = linear(x, _cp_projection=projection)
+        y = cp_a2a_linear(linear, x, projection)
         with torch.no_grad():
             linear.weight.add_(0.001)
         with pytest.raises(RuntimeError, match="modified by an inplace operation"):
             y.backward(torch.ones_like(y))
         if interleave:
-            y = linear(x, _cp_projection=projection)
+            y = cp_a2a_linear(linear, x, projection)
             with torch.no_grad():
                 y.grad_fn.saved_tensors[1].add_(0.001)
             with pytest.raises(RuntimeError, match="modified by an inplace operation"):
@@ -2144,6 +2193,8 @@ if __name__ == "__main__":
         run_mha_with_megaup()
     elif sys.argv[1:2] == ["megaup-gqa"]:
         run_mha_with_megaup(gqa_only=True)
+    elif sys.argv[1:2] == ["megaup-sites"]:
+        run_mha_with_megaup(norm_only=True, test_sites=True)
     elif sys.argv[1:2] == ["megaup-norm"]:
         run_mha_with_megaup(norm_only=True)
     elif sys.argv[1:2] == ["megaup-linear"]:
