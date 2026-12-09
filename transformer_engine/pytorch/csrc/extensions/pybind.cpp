@@ -225,6 +225,9 @@ void bind_quantize_with_amax_extensions(py::module_ &m) {
 }
 
 void init_comm_gemm_overlap_bindings(py::module_ &m) {
+  py::enum_<CommOverlapType>(m, "CommOverlapType", py::module_local())
+      .value("RS", CommOverlapType::RS)
+      .value("AG", CommOverlapType::AG);
   py::enum_<NVTECommGemmAlgoType>(m, "CommGemmAlgo", py::module_local())
       .value("DEFAULT", kNVTECommGemmAlgoDefault)
       .value("SPLIT_P2P", kNVTECommGemmAlgoSplitP2P)
@@ -320,8 +323,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("workspace_size"), py::arg("accumulate"), py::arg("comm_overlap") = nullptr,
         py::arg("comm_type") = std::nullopt, py::arg("extra_output") = std::nullopt,
         py::arg("bulk_overlap") = false, py::arg("comm_input") = py::none(),
-        py::arg("ub") = nullptr, py::arg("ub_type") = std::nullopt, py::arg("alpha") = 1.0f,
-        py::arg("beta") = std::nullopt);
+        py::arg("alpha") = 1.0f, py::arg("beta") = std::nullopt);
   m.def("strided_batched_gemm", transformer_engine::pytorch::strided_batched_gemm,
         "Compute experimental strided batched GEMM", py::arg("A"), py::arg("transA"),
         py::arg("batch_dim_A"), py::arg("B"), py::arg("transB"), py::arg("batch_dim_B"),
@@ -832,11 +834,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
   // Comm+GEMM Overlap
   transformer_engine::pytorch::init_comm_gemm_overlap_bindings(m);
-  m.def("bulk_overlap_ag_with_external_gemm",
-        &transformer_engine::pytorch::bulk_overlap_ag_with_external_gemm,
-        "Bulk overlap All-Gather with a GEMM operation launched by another communicator",
-        py::call_guard<py::gil_scoped_release>(), py::arg("allgather_communicator"),
-        py::arg("send_stream"), py::arg("recv_stream"));
 
   // Experimental fused grouped MLP
   auto grouped_mlp_experimental = m.def_submodule(
@@ -874,82 +871,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .value("GRAD_INPUT2", transformer_engine::pytorch::FP8BwdTensors::GRAD_INPUT2)
       .value("GRAD_OUTPUT3", transformer_engine::pytorch::FP8BwdTensors::GRAD_OUTPUT3)
       .value("GRAD_INPUT3", transformer_engine::pytorch::FP8BwdTensors::GRAD_INPUT3);
-
-  py::class_<CommOverlapHelper>(m, "CommOverlapHelper")
-      .def(py::init<>(), py::call_guard<py::gil_scoped_release>())
-      .def(py::init<c10d::ProcessGroup *, std::optional<c10d::ProcessGroup *>>(),
-           py::call_guard<py::gil_scoped_release>(), py::arg("world_group"),
-           py::arg("intra_node_group") = py::none());
-
-  py::class_<CommOverlap, std::shared_ptr<CommOverlap>, transformer_engine::CommOverlapBase,
-             transformer_engine::CommOverlapCore>(m, "CommOverlap")
-      .def(py::init([](const std::vector<size_t> &buffer_shape, at::ScalarType buffer_dtype,
-                       CommOverlapHelper *helper, int tp_size, bool use_cublasmp,
-                       transformer_engine::CommOverlapType comm_type, int num_splits,
-                       int num_max_streams, int comm_cga_size, int gemm_priority, int comm_priority,
-                       int num_comm_sm, bool set_sm_margin, bool atomic_gemm,
-                       bool rs_overlap_first_gemm) {
-             // Release the GIL only around the native construction (blocking collectives) to avoid
-             // tripping pybind11's inc_ref/dec_ref GIL assertions.
-             py::gil_scoped_release nogil;
-             if (use_cublasmp) {
-               return std::make_shared<CommOverlap>(helper, helper->mylocal, tp_size, comm_type,
-                                                    buffer_shape, buffer_dtype, num_comm_sm,
-                                                    atomic_gemm);
-             }
-             return std::make_shared<CommOverlap>(
-                 buffer_shape, buffer_dtype, helper, tp_size, num_splits, num_max_streams,
-                 comm_cga_size, gemm_priority, comm_priority, num_comm_sm, set_sm_margin,
-                 atomic_gemm, rs_overlap_first_gemm);
-           }),
-           py::arg("buffer_shape"), py::arg("buffer_dtype"), py::arg("helper"), py::arg("tp_size"),
-           py::arg("use_cublasmp") = false,
-           py::arg("comm_type") = transformer_engine::CommOverlapType::RS,
-           py::arg("num_splits") = 4, py::arg("num_max_streams") = NVTE_COMM_OVERLAP_MAX_STREAMS,
-           py::arg("comm_cga_size") = 2, py::arg("gemm_priority") = 0, py::arg("comm_priority") = 0,
-           py::arg("num_comm_sm") = 16, py::arg("set_sm_margin") = true,
-           py::arg("atomic_gemm") = false, py::arg("rs_overlap_first_gemm") = false)
-      .def("copy_into_buffer",
-           static_cast<void (CommOverlap::*)(const at::Tensor &, bool)>(
-               &CommOverlap::copy_into_buffer),
-           py::arg("input"), py::arg("local_chunk") = false)
-      .def("get_buffer", &CommOverlap::get_buffer, py::arg("local_chunk") = false,
-           py::arg("shape") = std::nullopt)
-      .def("get_communication_stream", &CommOverlap::get_communication_stream);
-
-  py::class_<CommOverlapP2P, std::shared_ptr<CommOverlapP2P>,
-             transformer_engine::CommOverlapP2PBase, transformer_engine::CommOverlapCore>(
-      m, "CommOverlapP2P")
-      .def(py::init([](const std::vector<size_t> &buffer_shape, at::ScalarType buffer_dtype,
-                       CommOverlapHelper *helper, int tp_size,
-                       transformer_engine::CommOverlapType comm_type, int num_max_streams,
-                       int comm_cga_size, int gemm_priority, int comm_priority, int num_comm_sm,
-                       bool set_sm_margin, bool atomic_gemm, bool use_ce, bool aggregate,
-                       bool use_cublasmp) {
-             // Release the GIL only around the native construction (blocking collectives) to avoid
-             // tripping pybind11's inc_ref/dec_ref GIL assertions.
-             py::gil_scoped_release nogil;
-             if (use_cublasmp) {
-               return std::make_shared<CommOverlapP2P>(helper, helper->mylocal, tp_size, comm_type,
-                                                       buffer_shape, buffer_dtype, num_comm_sm,
-                                                       atomic_gemm);
-             }
-             return std::make_shared<CommOverlapP2P>(buffer_shape, buffer_dtype, helper, tp_size,
-                                                     comm_type, num_max_streams, comm_cga_size,
-                                                     gemm_priority, comm_priority, num_comm_sm,
-                                                     set_sm_margin, atomic_gemm, use_ce, aggregate);
-           }),
-           py::arg("buffer_shape"), py::arg("buffer_dtype"), py::arg("helper"), py::arg("tp_size"),
-           py::arg("comm_type"), py::arg("num_max_streams") = NVTE_COMM_OVERLAP_MAX_STREAMS,
-           py::arg("comm_cga_size") = 1, py::arg("gemm_priority") = 0, py::arg("comm_priority") = 0,
-           py::arg("num_comm_sm") = 1, py::arg("set_sm_margin") = false,
-           py::arg("atomic_gemm") = false, py::arg("use_ce") = true, py::arg("aggregate") = false,
-           py::arg("use_cublasmp") = false)
-      .def("copy_into_buffer",
-           static_cast<void (CommOverlapP2P::*)(const at::Tensor &, bool)>(
-               &CommOverlapP2P::copy_into_buffer),
-           py::arg("input"), py::arg("local_chunk") = false)
-      .def("get_buffer", &CommOverlapP2P::get_buffer, py::arg("local_chunk") = false,
-           py::arg("shape") = std::nullopt)
-      .def("get_communication_stream", &CommOverlapP2P::get_communication_stream);
 }  // NOLINT(readability/fn_size)

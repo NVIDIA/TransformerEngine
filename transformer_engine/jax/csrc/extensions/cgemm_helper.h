@@ -68,9 +68,6 @@ class CgemmConfig {
   bool _initialized = false;
 };
 
-// Forward declaration
-class CollectiveGemmPlanRegistry;
-
 // NCCL communicator handler for collective GEMM operations
 // Support both single process single device AND single process multi device
 // Two scenarios:
@@ -84,18 +81,12 @@ class CommunicatorHandler {
   int num_processes = -1;
 
   int tp_size = -1;
-  int tp_num_domains = -1;
   std::vector<int> local_device_ids_within_tp_domain;
   std::vector<int> tp_domain_ids;
   std::vector<ncclComm_t> tp_comms;
 
   std::vector<int> local_device_ids_within_process;
   std::vector<int> global_device_ids;
-
-  int get_global_rank() const {
-    int device_idx = get_local_device_idx_for_current_device();
-    return global_device_ids[device_idx];
-  }
 
   void nccl_device_barrier_impl();
 
@@ -125,8 +116,6 @@ class CommunicatorHandler {
     int device_idx = get_local_device_idx_for_current_device();
     return tp_domain_ids[device_idx];
   }
-
-  int get_tp_num_domains() const { return tp_num_domains; }
 
   static void init(int num_total_devices, int num_devices_per_process, int process_id, int tp_size);
 

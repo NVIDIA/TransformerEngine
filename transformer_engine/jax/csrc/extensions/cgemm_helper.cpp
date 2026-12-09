@@ -84,7 +84,6 @@ void CommunicatorHandler::init(int num_total_devices, int num_devices_per_proces
   handler.process_id = process_id;
   handler.num_processes = num_total_devices / num_devices_per_process;
   handler.tp_size = tp_size;
-  handler.tp_num_domains = num_total_devices / tp_size;
 
   // Initialize vectors with the correct size
   handler.local_device_ids_within_process.resize(num_devices_per_process);

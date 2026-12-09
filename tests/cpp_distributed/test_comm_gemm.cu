@@ -11,13 +11,13 @@
 #include <nccl.h>
 #include <transformer_engine/cast.h>
 #include <transformer_engine/comm_gemm.h>
-#include <transformer_engine/comm_gemm_overlap.h>
 #include <transformer_engine/gemm.h>
 #include <transformer_engine/transformer_engine.h>
 
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -84,24 +84,21 @@ void ReferenceGemm(NVTETensor a, NVTETensor b, NVTETensor d, NVTETensor bias,
     }                                                           \
   } while (false)
 
-class CublasMpEnvironment final : public ::testing::Environment {
- public:
-  void SetUp() override {
-    if (!nvte_built_with_cublasmp()) {
-      GTEST_SKIP() << "test_comm_gemm requires TE/Common to be built with "
-                      "NVTE_WITH_CUBLASMP=1.";
-    }
-  }
-};
-
 int main(int argc, char* argv[]) {
   ::testing::InitGoogleTest(&argc, argv);
   CHECK_MPI(MPI_Init(&argc, &argv));
-  ::testing::AddGlobalTestEnvironment(new CublasMpEnvironment);
   auto ret = RUN_ALL_TESTS();
   CHECK_MPI(MPI_Finalize());
   return ret;
 }
+
+// Whether TE/Common was built with `backend`.
+bool IsBackendAvailable(NVTECommGemmBackend backend) {
+  return backend != kNVTECommGemmBackendCublasMp || nvte_cublasmp_version() != 0;
+}
+
+constexpr const char* kCublasMpUnavailable =
+    "The cuBLASMp backend requires TE/Common to be built with NVTE_WITH_CUBLASMP=1.";
 
 int GetDeviceComputeCapability(int device_id) {
   int major{};
@@ -320,7 +317,8 @@ class CommGemmFixure : public ::testing::TestWithParam<Params> {
     kNone,  // A bulk overlap: the GEMM is local, and the communication is independent of it.
   };
 
-  CommGemmFixure() {
+  void SetUp() override {
+    if (!IsBackendAvailable(GetParam().backend)) GTEST_SKIP() << kCublasMpUnavailable;
     CHECK_MPI(MPI_Comm_size(MPI_COMM_WORLD, &nranks_));
     CHECK_MPI(MPI_Comm_rank(MPI_COMM_WORLD, &rank_));
     NVTE_CHECK_CUDA(cudaSetDevice(rank_));
@@ -1063,72 +1061,77 @@ TEST(UbAlgo, UnsupportedAlgosRaise) {
 
 class LazySetup : public ::testing::TestWithParam<NVTECommGemmBackend> {
  protected:
-  WorldCommGemm world_{GetParam()};
+  void SetUp() override {
+    if (!IsBackendAvailable(GetParam())) GTEST_SKIP() << kCublasMpUnavailable;
+    world_.emplace(GetParam());
+  }
+
+  std::optional<WorldCommGemm> world_;
 };
 
 TEST_P(LazySetup, FirstExecuteUnderCaptureRaises) {
-  AgGemmProblem problem(256, 128 * world_.nranks, 128);
+  AgGemmProblem problem(256, 128 * world_->nranks, 128);
   cudaGraph_t graph{};
 
-  NVTE_CHECK_CUDA(cudaStreamBeginCapture(world_.stream, cudaStreamCaptureModeRelaxed));
+  NVTE_CHECK_CUDA(cudaStreamBeginCapture(world_->stream, cudaStreamCaptureModeRelaxed));
   try {
-    problem.Launch(world_.ctx, world_.stream);
+    problem.Launch(world_->ctx, world_->stream);
     ADD_FAILURE() << "The first use of a context under capture did not raise";
   } catch (const std::runtime_error& e) {
     EXPECT_NE(std::string(e.what()).find("outside CUDA graph capture"), std::string::npos)
         << e.what();
   }
-  NVTE_CHECK_CUDA(cudaStreamEndCapture(world_.stream, &graph));
+  NVTE_CHECK_CUDA(cudaStreamEndCapture(world_->stream, &graph));
   NVTE_CHECK_CUDA(cudaGraphDestroy(graph));
 
-  problem.Launch(world_.ctx, world_.stream);
-  problem.ExpectMatchesReference(world_.stream);
+  problem.Launch(world_->ctx, world_->stream);
+  problem.ExpectMatchesReference(world_->stream);
 
-  problem.ClearOutput(world_.stream);
-  NVTE_CHECK_CUDA(cudaStreamBeginCapture(world_.stream, cudaStreamCaptureModeRelaxed));
+  problem.ClearOutput(world_->stream);
+  NVTE_CHECK_CUDA(cudaStreamBeginCapture(world_->stream, cudaStreamCaptureModeRelaxed));
   try {
-    problem.Launch(world_.ctx, world_.stream);
+    problem.Launch(world_->ctx, world_->stream);
   } catch (...) {
     // NCCL waits for the operations of an open capture when it destroys its communicators, so a
     // failed launch ends the capture, or the teardown would hang. The capture's error is cleared,
     // so that the next CUDA error check does not report it.
     cudaGraph_t failed_graph{};
-    cudaStreamEndCapture(world_.stream, &failed_graph);
+    cudaStreamEndCapture(world_->stream, &failed_graph);
     if (failed_graph != nullptr) cudaGraphDestroy(failed_graph);
     static_cast<void>(cudaGetLastError());
     throw;
   }
-  NVTE_CHECK_CUDA(cudaStreamEndCapture(world_.stream, &graph));
+  NVTE_CHECK_CUDA(cudaStreamEndCapture(world_->stream, &graph));
   cudaGraphExec_t graph_exec{};
   NVTE_CHECK_CUDA(cudaGraphInstantiate(&graph_exec, graph, 0));
-  NVTE_CHECK_CUDA(cudaGraphLaunch(graph_exec, world_.stream));
-  problem.ExpectMatchesReference(world_.stream);
+  NVTE_CHECK_CUDA(cudaGraphLaunch(graph_exec, world_->stream));
+  problem.ExpectMatchesReference(world_->stream);
   NVTE_CHECK_CUDA(cudaGraphExecDestroy(graph_exec));
   NVTE_CHECK_CUDA(cudaGraphDestroy(graph));
 }
 
 TEST_P(LazySetup, MaxNReusesBuffer) {
-  const int64_t max_n = 128 * world_.nranks * 2;
-  nvte_comm_gemm_ctx_set_attribute(world_.ctx, kNVTECommGemmAttrMaxN, &max_n, sizeof max_n);
+  const int64_t max_n = 128 * world_->nranks * 2;
+  nvte_comm_gemm_ctx_set_attribute(world_->ctx, kNVTECommGemmAttrMaxN, &max_n, sizeof max_n);
 
-  AgGemmProblem below_cap(256, 128 * world_.nranks, 128);
-  below_cap.Launch(world_.ctx, world_.stream);
-  below_cap.ExpectMatchesReference(world_.stream);
+  AgGemmProblem below_cap(256, 128 * world_->nranks, 128);
+  below_cap.Launch(world_->ctx, world_->stream);
+  below_cap.ExpectMatchesReference(world_->stream);
   size_t size_below_cap{};
-  void* workspace_below_cap = nvte_comm_gemm_workspace(world_.ctx, &size_below_cap);
+  void* workspace_below_cap = nvte_comm_gemm_workspace(world_->ctx, &size_below_cap);
 
-  AgGemmProblem at_cap(256, 128 * world_.nranks * 2, 128);
-  at_cap.Launch(world_.ctx, world_.stream);
-  at_cap.ExpectMatchesReference(world_.stream);
+  AgGemmProblem at_cap(256, 128 * world_->nranks * 2, 128);
+  at_cap.Launch(world_->ctx, world_->stream);
+  at_cap.ExpectMatchesReference(world_->stream);
   size_t size_at_cap{};
-  void* workspace_at_cap = nvte_comm_gemm_workspace(world_.ctx, &size_at_cap);
+  void* workspace_at_cap = nvte_comm_gemm_workspace(world_->ctx, &size_at_cap);
 
   EXPECT_NE(workspace_below_cap, nullptr);
   EXPECT_EQ(workspace_below_cap, workspace_at_cap);
   EXPECT_EQ(size_below_cap, size_at_cap);
 
-  AgGemmProblem above_cap(256, 128 * world_.nranks * 3, 128);
-  EXPECT_THROW(above_cap.Launch(world_.ctx, world_.stream), std::runtime_error);
+  AgGemmProblem above_cap(256, 128 * world_->nranks * 3, 128);
+  EXPECT_THROW(above_cap.Launch(world_->ctx, world_->stream), std::runtime_error);
 }
 
 INSTANTIATE_TEST_SUITE_P(LazySetup, LazySetup,
@@ -1191,6 +1194,7 @@ TEST_P(GatheredInput, MatchesAllGatherOfLocalShard) {
   if (mxfp8 && test::getDeviceComputeCapability() < test::blackwellComputeCapability) {
     GTEST_SKIP() << "MXFP8 requires compute capability 10.0+";
   }
+  if (!IsBackendAvailable(backend)) GTEST_SKIP() << kCublasMpUnavailable;
   WorldCommGemm world(backend);
   const size_t m_local = 128;
   const size_t n_local = 128;
@@ -1467,7 +1471,9 @@ INSTANTIATE_TEST_SUITE_P(BulkRsGemm, BulkRsGemm,
 // An external all-gather on a second UB context, on the streams of the ring-exchange all-gather
 // GEMM on ctx_ that it overlaps.
 struct ExternalAg : public AgGemm {
-  ExternalAg() {
+  void SetUp() override {
+    AgGemm::SetUp();
+    if (IsSkipped()) return;
     ag_ctx_ = nvte_comm_gemm_ctx_create_v2(comm_, nranks_, rank_, kNVTECommGemmBackendUserbuffers);
   }
   ~ExternalAg() { nvte_comm_gemm_ctx_destroy(ag_ctx_); }

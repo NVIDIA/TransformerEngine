@@ -11,13 +11,9 @@
 			transformer_engine::cuda::cublas_version*;
 			transformer_engine::cuda_driver::get_symbol*;
 			transformer_engine::cuda_driver::ensure_context_exists*;
-			transformer_engine::ubuf_built_with_mpi*;
 			*transformer_engine::rtc*;
 			transformer_engine::typeToSize*;
 			transformer_engine::is_fp8_dtype*;
-			*transformer_engine::CommOverlapBase*;
-			*transformer_engine::CommOverlapP2PBase*;
-			*transformer_engine::CommOverlapCore*;
 			*nvshmem_wait_on_stream*;
 			*nvshmemi_init_thread*
 		};

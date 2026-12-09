@@ -17,12 +17,7 @@
 
 #include "common/util/logging.h"
 
-#ifdef NVTE_UB_WITH_MPI
-#include <mpi.h>
-#define ExtComm MPI_Comm
-#else
 #define ExtComm const char *
-#endif
 
 using ExtAllgatherOp = std::function<void(void *, size_t, void *, size_t, ExtComm)>;
 using ExtBarrierOp = std::function<void(ExtComm)>;
@@ -61,7 +56,6 @@ using ExtBarrierOp = std::function<void(ExtComm)>;
 #define NVTE_GF_IBSHARPDONE 0
 #define NVTE_HF_NVRSDONE (userbuffers_op_types + 1)
 #define NVTE_HF_NVREDUCEDONE (userbuffers_op_types + 3)
-#define NVTE_MAX_SHARP 16
 
 typedef struct ub_request {
   int optype;
@@ -136,9 +130,6 @@ struct communicator {
 
   ExtComm comm_world;
   ExtComm comm_intra;  // full intranode (all ndev GPUS)
-#ifdef NVTE_UB_WITH_MPI
-  MPI_Request mpihndl[NVTE_MAX_SHARP];
-#endif
 
   int *send_id, *recv_id;
   int mydev;
@@ -149,36 +140,13 @@ struct communicator {
 };
 typedef struct communicator communicator;
 
-void producer(void *atomic_ptr, int chunk_i, cudaStream_t stream);
-void consumer(void *atomic_ptr, int chunk_i, cudaStream_t stream);
-void consumer_batch(void *atomic_ptr, int first_chunk_i, int num_chunks, cudaStream_t stream);
-void reset_counters(void *atomic_ptr, int num_chunks, bool allgather, cudaStream_t stream);
-
 /*  creates communicator, allocates all internal buffers if necessary */
 int create_communicator_grouped2(communicator **comm, int myrank, int numranks, int mylocal,
                                  int numlocal, int mynode, int numnodes,
                                  ExtAllgatherOp ext_allgather, ExtBarrierOp ext_barrier,
                                  int pipegpus, int pipenodes, int tensorgpus, int tensornodes);
 
-int create_communicator_grouped(communicator **comm, int myrank, int numranks, int mylocal,
-                                int numlocal, int mynode, int numnodes,
-                                ExtAllgatherOp ext_allgather, ExtBarrierOp ext_barrier,
-                                int pipegpus, int pipenodes);
-
-int create_communicator(communicator **comm, int myrank, int numranks, int mylocal, int numlocal,
-                        int mynode, int numnodes, ExtAllgatherOp ext_allgather,
-                        ExtBarrierOp ext_barrier);
-
-int create_communicator_grouped2_mpi(communicator **comm, int pipegpus, int pipenodes,
-                                     int tensorgpus, int tensornodes);
-
-int create_communicator_grouped_mpi(communicator **comm, int pipegpus, int pipenodes);
-
-int create_communicator_mpi(communicator **comm);
-
 void destroy_communicator(communicator *comm);
-
-void destroy_communicator_mpi(communicator *comm);
 
 // int check_user_buffer_registration(void* gpubuff, int bytes, communicator* comm, size_t* offset);
 /*
@@ -201,19 +169,7 @@ void allgather2_userbuff_inplace(const int handler, const int offset, const int 
 /*
 each Rank input is
 allgather2_userbuff_inplace: offset+myrank*elements
-allgather2_userbuff_inplace_sliced: offset+myrank*elements*nslices+slice_id*elements
-
-equivalent codes would be:
-for(int slice=0;slice<ncslices;slice++)
- allgather2_userbuff_inplace_sliced(hndl,offset, elements,comm,slice,nslices,stream);
-
- and
-
- allgather2_userbuff_inplace(hndl,offset, elements*nslices,comm,stream);
 */
-void reducescatter2_userbuff_inplace(const int handler, const int offset, const int elements,
-                                     communicator *comm, cudaStream_t stream = 0,
-                                     cudaEvent_t comm_launch_event = 0);
 void reducescatter2_userbuff(void *output, const int handler, const int offset, const int elements,
                              communicator *comm, cudaStream_t stream = 0,
                              cudaEvent_t comm_launch_event = 0);
@@ -222,42 +178,6 @@ void reducescatter2_userbuff_stridedoutput(void *output, const int handler, cons
                                            const int strideelements, communicator *comm,
                                            cudaStream_t stream = 0,
                                            cudaEvent_t comm_launch_event = 0);
-template <typename fp8type>
-void reducescatter2_userbuff_stridedoutput_fp8(void *output, float *scale, const int handler,
-                                               const int offset, const int rowelements,
-                                               const int colelements, const int strideelements,
-                                               communicator *comm, cudaStream_t stream = 0,
-                                               cudaEvent_t comm_launch_event = 0);
-template <typename fp8type>
-void reducescatter2_userbuff_fp8(void *output, float *scale, const int handler, const int offset,
-                                 const int elements, communicator *comm, cudaStream_t stream = 0,
-                                 cudaEvent_t comm_launch_event = 0);
-template <typename fp8type>
-void reducescatter2_userbuff_strided_atomic_fp8(void *output, float *scale, const int handler,
-                                                const int offset, const int rowelements,
-                                                const int colelements, const int strideelements_out,
-                                                const int strideelements_in, const int numchunks,
-                                                void *counters, communicator *comm,
-                                                cudaStream_t stream = 0);
-template <typename fp8type>
-void reducescatter2_userbuff_strided_multiatomic_fp8(
-    void *output, float *scale, const int handler, const int offset, const int rowelements,
-    const int colelements, const int strideelements_out, const int strideelements_in,
-    const int numchunks, void *counters, communicator *comm, cudaStream_t stream = 0);
-void reducescatter2_userbuff_strided(void *output, const int handler, const int offset,
-                                     const int rowelements, const int colelements,
-                                     const int strideelements, communicator *comm,
-                                     cudaStream_t stream = 0);
-void reducescatter2_userbuff_strided_atomic(void *output, const int handler, const int offset,
-                                            const int rowelements, const int colelements,
-                                            const int strideelements, const int numchunks,
-                                            void *counters, communicator *comm,
-                                            cudaStream_t stream = 0);
-void reducescatter2_userbuff_strided_multiatomic(void *output, const int handler, const int offset,
-                                                 const int rowelements, const int colelements,
-                                                 const int strideelements, const int numchunks,
-                                                 void *counters, communicator *comm,
-                                                 cudaStream_t stream = 0);
 /* everything should be 16byte aligned = 8 elts aligned
 output is strided: row starts separated by stride elements*/
 
@@ -276,44 +196,11 @@ void userbuffers_send(const int srchandler, const size_t srcoffset, const int ds
 void userbuffers_recv(const int srchandler, const size_t srcoffset, const int dsthandler,
                       const size_t dstoffset, const size_t bytes, communicator *comm,
                       const int peer, cudaStream_t stream = 0);
-void userbuffers_sendrecv(const int srchandler, const int dsthandler, const size_t send_offset,
-                          const size_t recv_offset, const size_t bytes, communicator *comm,
-                          const int send_peer, const int recv_peer, cudaStream_t stream = 0);
-void userbuffers_sendrecv_atomic(const int srchandler, const int dsthandler,
-                                 const size_t send_offset, const size_t recv_offset,
-                                 const size_t bytes, communicator *comm, const int send_peer,
-                                 const int recv_peer, void *counters, cudaStream_t stream = 0);
-void userbuffers_sendrecv_multiatomic(const int srchandler, const int dsthandler,
-                                      const size_t send_offset, const size_t recv_offset,
-                                      const size_t bytes, communicator *comm, const int send_peer,
-                                      const int recv_peer, const int nchunks, void *counters,
-                                      bool shuffle, cudaStream_t stream = 0);
-
-// alltoall split send and recv to allow for overlap
-// send kicks in sending data to the destination - invoke on same stream as data generation
-// recv returns once data has received
-// send and recv can be on different streams
-void userbuffers_alltoall_send(const int srchandler, const size_t srcoffset, const int dsthandler,
-                               const size_t dstoffset, const size_t bytes, communicator *comm,
-                               cudaStream_t stream = 0);
-void userbuffers_alltoall_recv(communicator *comm, cudaStream_t stream = 0);
 
 // void unregister_user_buffer(int handler);
 
 void destroy_communicator(communicator *comm);
 
-template <typename fp8type>
-void reduce_fp8_in_bf16_out(void *input, void *output, float *scale, int num_inputs, int input_size,
-                            cudaStream_t stream);
-
 void reduce_bf16(void *input, void *output, int num_inputs, int input_size, cudaStream_t stream);
-
-void userbuffers_send_all(const int srchandler, const size_t srcoffset, const int dsthandler,
-                          const size_t dstoffset, const size_t bytes_per_slice, int tp_rank,
-                          int tp_size, int world_rank, communicator *comm, cudaStream_t stream);
-
-void userbuffers_recv_all(const int srchandler, const size_t srcoffset, const int dsthandler,
-                          const size_t dstoffset, const size_t bytes_per_slice, int tp_rank,
-                          int tp_size, int world_rank, communicator *comm, cudaStream_t stream);
 
 #endif  // TRANSFORMER_ENGINE_USERBUFFERS_H_

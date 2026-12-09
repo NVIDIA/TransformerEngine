@@ -874,3 +874,11 @@ void* cublasmp_workspace(NVTECommGemmCtx* ctx, size_t* size) { NVTE_CUBLASMP_UNA
 int nvte_cublasmp_version() { return 0; }
 
 #endif  // NVTE_WITH_CUBLASMP
+
+bool nvte_built_with_cublasmp(void) {
+#ifdef NVTE_WITH_CUBLASMP
+  return true;
+#else
+  return false;
+#endif
+}
