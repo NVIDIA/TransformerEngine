@@ -27,12 +27,12 @@ if [ "${MIN_GPU_MEM_MIB:-0}" -ge 80000 ] 2>/dev/null; then
     NUM_PARALLEL_JOBS=$NUM_TEST_SHARDS
 fi
 
-# If NVTE_ENABLE_CUTEDSL_BACKEND is not set to 1, we assume this also applies to qa/L0_cppunittest,
+# If NVTE_ENABLE_CUTEDSL_BACKEND is set to 0, we assume this also applies to qa/L0_cppunittest,
 # in which case we don't need to run this test since L0_cppunittest already covers the CUDA path.
 # Otherwise, we override NVTE_ENABLE_CUTEDSL_BACKEND to 0 to force the test to take the CUDA implementation path,
 # so we can cover both CUDA and CuteDSL paths on CI.
-if [ "${NVTE_ENABLE_CUTEDSL_BACKEND:-0}" != "1" ]; then
-    echo "NVTE_ENABLE_CUTEDSL_BACKEND is not 1; L0_cppunittest should have validated the CUDA path already."
+if [ "${NVTE_ENABLE_CUTEDSL_BACKEND:-1}" == "0" ]; then
+    echo "NVTE_ENABLE_CUTEDSL_BACKEND is 0; L0_cppunittest should have validated the CUDA path already."
     exit 0
 fi
 

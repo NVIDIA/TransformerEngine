@@ -180,25 +180,42 @@ void performTest(DType output_type, FirstDimMode first_dim_mode, AmaxMode amax_m
                                  std::vector<size_t>{num_tensors + 1});
     }
   }
-  nvte_group_dequantize(grouped_input.data(), grouped_output.data(), 0);
-
   std::vector<uint8_t> output(output_bytes);
-  std::vector<uint8_t> reference(live_elements * output_element_bytes);
-  NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+  TensorWrapper workspace;
+  nvte_group_dequantize(grouped_input.data(), grouped_output.data(), workspace.data(), 0);
   NVTE_CHECK_CUDA(cudaMemcpy(output.data(), output_d.get(), output.size(), cudaMemcpyDeviceToHost));
+  EXPECT_TRUE(std::all_of(output.begin(), output.end(), [](uint8_t value) {
+    return value == padding_byte;
+  })) << "Workspace query modified the output buffer.";
+  ASSERT_EQ(workspace.dtype(), DType::kByte);
+  ASSERT_EQ(workspace.shape().ndim, 1);
+  ASSERT_EQ(workspace.shape().data[0], 1);
+
+  auto workspace_d = cuda_alloc<uint8_t>(workspace.shape().data[0]);
+  workspace.set_rowwise_data(workspace_d.get(), workspace.dtype(), workspace.shape());
+
+  std::vector<uint8_t> reference(live_elements * output_element_bytes);
   NVTE_CHECK_CUDA(
       cudaMemcpy(reference.data(), reference_d.get(), reference.size(), cudaMemcpyDeviceToHost));
-  for (size_t t = 0; t < num_tensors; ++t) {
-    if (first_dims[t] == 0) continue;
-    const size_t byte_offset = offsets[t] * output_element_bytes;
-    const size_t byte_count = first_dims[t] * cols * output_element_bytes;
-    EXPECT_EQ(std::memcmp(output.data() + byte_offset, reference.data() + byte_offset, byte_count),
-              0)
-        << "Tensor " << t;
+  for (NVTETensor launch_workspace : {workspace.data(), static_cast<NVTETensor>(nullptr)}) {
+    SCOPED_TRACE(launch_workspace == nullptr ? "Null workspace" : "Allocated workspace");
+    NVTE_CHECK_CUDA(cudaMemset(output_d.get(), padding_byte, output_bytes));
+    nvte_group_dequantize(grouped_input.data(), grouped_output.data(), launch_workspace, 0);
+    NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+    NVTE_CHECK_CUDA(
+        cudaMemcpy(output.data(), output_d.get(), output.size(), cudaMemcpyDeviceToHost));
+    for (size_t t = 0; t < num_tensors; ++t) {
+      if (first_dims[t] == 0) continue;
+      const size_t byte_offset = offsets[t] * output_element_bytes;
+      const size_t byte_count = first_dims[t] * cols * output_element_bytes;
+      EXPECT_EQ(
+          std::memcmp(output.data() + byte_offset, reference.data() + byte_offset, byte_count), 0)
+          << "Tensor " << t;
+    }
+    EXPECT_TRUE(std::all_of(output.begin() + reference.size(), output.end(), [](uint8_t value) {
+      return value == padding_byte;
+    })) << "Grouped dequantize modified spare capacity.";
   }
-  EXPECT_TRUE(std::all_of(output.begin() + reference.size(), output.end(), [](uint8_t value) {
-    return value == padding_byte;
-  })) << "Grouped dequantize modified spare capacity.";
 }
 
 class GroupedDequantizeNVFP4TestSuite
@@ -213,6 +230,16 @@ TEST_P(GroupedDequantizeNVFP4TestSuite, MatchesPerTensorDequantize) {
   performTest(output_type, first_dim_mode, amax_mode, swizzled);
 }
 
+std::string testCaseName(
+    const testing::TestParamInfo<GroupedDequantizeNVFP4TestSuite::ParamType>& info) {
+  const auto [output_type, first_dim_mode, amax_mode, swizzled] = info.param;
+  constexpr const char* amax_names[] = {"NoAmax", "SharedAmax", "PerTensorAmax", "RowScaledAmax"};
+  constexpr const char* first_dim_names[] = {"_SameBothDims_", "_VaryingFirstDim_",
+                                             "_VaryingUnalignedFirstDim_"};
+  return typeName(output_type) + first_dim_names[static_cast<size_t>(first_dim_mode)] +
+         amax_names[static_cast<size_t>(amax_mode)] + (swizzled ? "_Swizzled" : "_Compact");
+}
+
 INSTANTIATE_TEST_SUITE_P(
     OperatorTest, GroupedDequantizeNVFP4TestSuite,
     ::testing::Combine(::testing::Values(DType::kBFloat16, DType::kFloat16, DType::kFloat32),
@@ -221,15 +248,7 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(AmaxMode::NO_AMAX, AmaxMode::SHARED_AMAX,
                                          AmaxMode::PER_TENSOR_AMAX, AmaxMode::ROW_SCALED_AMAX),
                        ::testing::Bool()),
-    [](const testing::TestParamInfo<GroupedDequantizeNVFP4TestSuite::ParamType>& info) {
-      const auto [output_type, first_dim_mode, amax_mode, swizzled] = info.param;
-      constexpr const char* amax_names[] = {"NoAmax", "SharedAmax", "PerTensorAmax",
-                                            "RowScaledAmax"};
-      constexpr const char* first_dim_names[] = {"_SameBothDims_", "_VaryingFirstDim_",
-                                                 "_VaryingUnalignedFirstDim_"};
-      return typeName(output_type) + first_dim_names[static_cast<size_t>(first_dim_mode)] +
-             amax_names[static_cast<size_t>(amax_mode)] + (swizzled ? "_Swizzled" : "_Compact");
-    });
+    testCaseName);
 
 }  // namespace
 
