@@ -232,18 +232,22 @@ void rmsnorm_bwd_add(const Tensor &dz, const Tensor &x, const Tensor &add, const
     CheckOutputTensor(*dgamma, "dgamma");
   }
 
+  // cuDNN fuses the add from version 9.21. Otherwise use the TE kernel, which, like the TE
+  // kernels for the other RMSNorm stages, computes zero-centered gamma in compute precision.
   NVTE_Norm_Backend norm_backend;
   bool is_aligned = true;
   bool gamma_in_weight_dtype = false;
-  if (use_cudnn_norm_bwd()) {
+  if (use_cudnn_norm_bwd() && cudnnGetVersion() >= 92100) {
     norm_backend = NVTE_Norm_Backend::Cudnn;
     gamma_in_weight_dtype = use_zero_centered_gamma_in_weight_dtype();
   } else {
+    // The TE kernel cannot match cuDNN's zero-centered gamma in weight dtype
+    NVTE_CHECK(!(use_cudnn_norm_bwd() && zero_centered_gamma &&
+                 use_zero_centered_gamma_in_weight_dtype()),
+               "rmsnorm_bwd_add with zero-centered gamma in weight dtype requires cuDNN >= 9.21.0, "
+               "but found ",
+               cudnnGetVersion());
     norm_backend = NVTE_Norm_Backend::Te;
-    // TE backend does not currently support zero_centered_gamma_in_weight_dtype
-    NVTE_CHECK(!use_zero_centered_gamma_in_weight_dtype(),
-               "zero_centered_gamma_in_weight_dtype is currently not supported "
-               "for rmsnorm_bwd_add with TE backend");
     is_aligned = is_ptr_aligned(x.data.dptr, gamma.data.dptr, rsigma.data.dptr, dx->data.dptr,
                                 dz.data.dptr, dgamma->data.dptr, add.data.dptr);
   }

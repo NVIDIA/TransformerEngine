@@ -161,7 +161,8 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
                              at::Tensor workspace, size_t workspaceSize, bool accumulate,
                              CommOverlapCore* comm_overlap,
                              std::optional<CommOverlapType> comm_type, MaybeTensor extra_output,
-                             bool bulk_overlap, float alpha, std::optional<float> beta) {
+                             bool bulk_overlap, float alpha, std::optional<float> beta,
+                             MaybeTensor C) {
   using namespace transformer_engine::pytorch::detail;
 
   // Ensure that cublasLt handle is created on the correct device,
@@ -265,6 +266,18 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
     std::tie(unquantized_D_tensor, unquantized_out) = q.create_tensor(D_shape, output_dtype);
   }
   TensorWrapper& out_tensor = unfused_quantization_needed ? unquantized_D_tensor : D_tensor;
+
+  // Accumulation input that is read instead of D's contents: D = alpha * op(A) op(B) + beta * C
+  TensorWrapper C_tensor;
+  if (C.has_value()) {
+    NVTE_CHECK(accumulate, "GEMM input C requires accumulation.");
+    NVTE_CHECK(quantizer.is_none(), "GEMM input C requires an unquantized output.");
+    NVTE_CHECK(comm_overlap == nullptr, "GEMM input C is not supported with comm+GEMM overlap.");
+    if (!C->is_contiguous()) {
+      C = C->contiguous();
+    }
+    C_tensor = makeTransformerEngineTensor(*C);
+  }
 
   // Bias tensor
   TensorWrapper bias_tensor;
@@ -400,15 +413,28 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
         }
       }
     } else {
-      // Launch GEMM, accumulating in-place if needed
+      // Launch GEMM, accumulating C or, in-place, D if needed
+      NVTETensor accumulation_input = nullptr;
+      if (C.has_value()) {
+        accumulation_input = C_tensor.data();
+      } else if (accumulate) {
+        accumulation_input = out_tensor.data();
+      }
       NVTE_SCOPED_GIL_RELEASE({
         nvte_cublas_gemm_v2(transa, transb, &alpha, A_tensor.data(), B_tensor.data(), &beta.value(),
-                            accumulate ? out_tensor.data() : nullptr, out_tensor.data(),
-                            te_workspace.data(), config, main_stream);
+                            accumulation_input, out_tensor.data(), te_workspace.data(), config,
+                            main_stream);
       });
     }
   } else {
-    if (out_tensor.numel() != 0 && !accumulate) {
+    if (out_tensor.numel() != 0 && C.has_value()) {
+      // The product is empty, so D = beta * C
+      at::Tensor D_data = D.cast<at::Tensor>();
+      D_data.copy_(C->reshape(D_data.sizes()));
+      if (*beta != 1.0f) {
+        D_data.mul_(*beta);
+      }
+    } else if (out_tensor.numel() != 0 && !accumulate) {
       out_tensor.zero_(main_stream);
     }
     if (bias.has_value()) {

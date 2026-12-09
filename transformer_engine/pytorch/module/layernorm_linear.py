@@ -187,6 +187,7 @@ class LayerNormLinearFwdArgs:
     # --- Misc ---
     cpu_offloading: bool
     is_grad_enabled: bool
+    return_input: bool
 
     def any_requires_grad(self) -> bool:
         """Whether any differentiable input requires a gradient."""
@@ -208,6 +209,8 @@ class LayerNormLinearBwdArgs:
     # --- Incoming gradients (populated at backward entry) ---
     grad_output: Optional[torch.Tensor] = None
     grad_ln_out: Optional[torch.Tensor] = None
+    # Gradient w.r.t. the input returned by forward (``return_input=True``)
+    grad_returned_input: Optional[torch.Tensor] = None
 
     # --- Saved / restored tensors (populated at backward entry) ---
     inputmat: Optional[torch.Tensor] = None
@@ -1405,7 +1408,14 @@ def _layernorm_linear_backward_impl(
         if args.return_layernorm_output and not args.return_layernorm_output_gathered:
             dgrad = dgrad + args.grad_ln_out
 
-        # Norm gradient
+        # Norm gradient, plus the gradient w.r.t. the returned input. The RMSNorm
+        # backward kernel can add the latter if it has the norm weight's dtype.
+        grad_returned_input = args.grad_returned_input
+        norm_bwd_adds_returned_input = (
+            grad_returned_input is not None
+            and args.normalization == "RMSNorm"
+            and grad_returned_input.dtype == ln_weight.dtype
+        )
         dgamma = None
         dbeta = None
         nvtx_range_push(f"{nvtx_label}.norm")
@@ -1414,6 +1424,16 @@ def _layernorm_linear_backward_impl(
                 dgrad,
                 inputmat,
                 mu,
+                rsigma,
+                ln_weight,
+                args.bwd_ln_sm_margin,
+                args.zero_centered_gamma,
+            )
+        elif norm_bwd_adds_returned_input:
+            dgrad, dgamma = tex.rmsnorm_bwd_add(
+                dgrad,
+                inputmat,
+                grad_returned_input.reshape(inputmat.shape),
                 rsigma,
                 ln_weight,
                 args.bwd_ln_sm_margin,
@@ -1432,6 +1452,8 @@ def _layernorm_linear_backward_impl(
         nvtx_range_pop(f"{nvtx_label}.norm")
         clear_tensor_data(mu)
         clear_tensor_data(rsigma)
+        if grad_returned_input is not None and not norm_bwd_adds_returned_input:
+            dgrad = dgrad + grad_returned_input
 
     if args.requires_wgrad:
         # Handle custom DDP from mcore.
@@ -1775,7 +1797,9 @@ class _LayerNormLinear(torch.autograd.Function):
         weight: torch.Tensor,
         bias: Optional[torch.Tensor],
         fwd_args: LayerNormLinearFwdArgs,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    ) -> Tuple[
+        torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]
+    ]:
         """Forward pass: compute the output and set up the autograd context.
 
         The tensors are positional so autograd tracks them; they are
@@ -1783,6 +1807,10 @@ class _LayerNormLinear(torch.autograd.Function):
         argument. ``weight_workspace`` is a non-differentiable cached tensor
         passed in via ``fwd_args`` and the freshly produced workspace is
         returned as a separate output so the module can refresh its cache.
+
+        With ``fwd_args.return_input``, ``inp`` is also returned. Autograd
+        makes it a view owned by this function, so its gradient is passed to
+        backward and added to the input gradient there.
         """
         fwd_args.inp = inp
         fwd_args.ln_weight = ln_weight
@@ -1814,7 +1842,8 @@ class _LayerNormLinear(torch.autograd.Function):
             if fwd_args.backward_override is not None:
                 bwd_args.reduce_and_update_bwd_fp8_tensors = False
 
-        return out, ln_out_return, new_weight_workspace
+        returned_input = inp if fwd_args.return_input else None
+        return out, ln_out_return, new_weight_workspace, returned_input
 
     @staticmethod
     def backward(
@@ -1822,10 +1851,12 @@ class _LayerNormLinear(torch.autograd.Function):
         grad_output: torch.Tensor,
         grad_ln_out: Optional[torch.Tensor],
         _grad_weight_workspace,
+        grad_returned_input: Optional[torch.Tensor],
     ) -> Tuple[Union[torch.Tensor, None], ...]:
         """Backward pass: compute gradients and reduce FP8 scaling factors."""
         bwd_args: LayerNormLinearBwdArgs = ctx.backward_objects
         bwd_args.setup_grad_outputs((grad_output, grad_ln_out, _grad_weight_workspace))
+        bwd_args.grad_returned_input = grad_returned_input
         bwd_args.setup_saved_tensors(ctx)
         nvtx_label = "transformer_engine._LayerNormLinear.backward"
         if bwd_args.ub_name is not None:
@@ -1859,7 +1890,7 @@ def _layernorm_linear_eager(
     bias: Optional[torch.Tensor],
     fwd_args: LayerNormLinearFwdArgs,
     is_grad_enabled: bool,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Run ``_LayerNormLinear`` eagerly, bypassing Dynamo."""
     if is_grad_enabled:
         return _LayerNormLinear.apply(inp, ln_weight, ln_bias, weight, bias, fwd_args)
@@ -1896,6 +1927,15 @@ class LayerNormLinear(TransformerEngineBaseModule):
                              Example use case: with sequence parallel, input to residual connection
                              for transformer module (e.g. LoRA) will need to be gathered.
                              Returning layernorm output gathered will prevent a redundant gather.
+    return_input : bool, default = False
+                  when set to ``True``, the forward pass also returns its input, as the last
+                  output. Gradients w.r.t. the returned tensor are added to the input gradient
+                  in this module's backward pass, by the normalization backward kernel when
+                  ``normalization='RMSNorm'`` and the gradient has the dtype of the
+                  normalization weight. Use the returned tensor instead of the input for its
+                  other consumers to save a separate gradient addition.
+                  Example use case: residual connection for transformer module is taken
+                  before layernorm.
     parameters_split : Optional[Union[Tuple[str, ...], Dict[str, int]]], default = None
                       Configuration for splitting the weight and bias tensors along dim 0 into
                       multiple PyTorch parameters. If a list or tuple of strings is provided,
@@ -1994,6 +2034,7 @@ class LayerNormLinear(TransformerEngineBaseModule):
         delay_wgrad_compute: bool = False,
         symmetric_ar_type: Optional[str] = None,
         name: Optional[str] = None,
+        return_input: bool = False,
     ) -> None:
         super().__init__(name)
 
@@ -2010,6 +2051,7 @@ class LayerNormLinear(TransformerEngineBaseModule):
         self.return_layernorm_output_gathered = (
             return_layernorm_output_gathered if return_layernorm_output else False
         )
+        self.return_input = return_input
         self.zero_centered_gamma = zero_centered_gamma
         self.symmetric_ar_type = symmetric_ar_type
 
@@ -2541,13 +2583,16 @@ class LayerNormLinear(TransformerEngineBaseModule):
                 # misc
                 cpu_offloading=is_cpu_offload_enabled(),
                 is_grad_enabled=is_grad_enabled,
+                return_input=self.return_input,
             )
 
             if use_compiled_op:
+                # The returned input needs no gradient here (see _compile_eager_fallback_reason)
                 check_gemm_dims(inp, weight_tensor)
                 out, ln_out, new_weight_workspace = _layernorm_linear_op(fwd_args)
+                returned_input = inp
             else:
-                out, ln_out, new_weight_workspace = _layernorm_linear_eager(
+                out, ln_out, new_weight_workspace, returned_input = _layernorm_linear_eager(
                     inp,
                     self.layer_norm_weight,
                     self.layer_norm_bias,
@@ -2568,13 +2613,14 @@ class LayerNormLinear(TransformerEngineBaseModule):
         if self.gemm_bias_unfused_add:
             out = out + cast_if_needed(bias_tensor, self.activation_dtype)
 
+        outputs = [out]
         if self.return_bias:
-            if self.return_layernorm_output:
-                return out, cast_if_needed(bias_tensor, self.activation_dtype), ln_out
-            return out, cast_if_needed(bias_tensor, self.activation_dtype)
+            outputs.append(cast_if_needed(bias_tensor, self.activation_dtype))
         if self.return_layernorm_output:
-            return out, ln_out
-        return out
+            outputs.append(ln_out)
+        if self.return_input:
+            outputs.append(returned_input)
+        return tuple(outputs) if len(outputs) > 1 else out
 
     def _get_quantizers(self, fp8_output, fp8_grad, is_grad_enabled):
         if not self.fp8:
@@ -2661,6 +2707,8 @@ class LayerNormLinear(TransformerEngineBaseModule):
             return "fuse_wgrad_accumulation (main_grad)"
         fp8 = FP8GlobalStateManager.is_fp8_enabled()
         needs_dgrad = is_grad_enabled and inp.requires_grad
+        if self.return_input and needs_dgrad:
+            return "differentiable return_input=True"
         if (
             fp8
             and fp8_grad
@@ -2731,13 +2779,14 @@ class LayerNormLinear(TransformerEngineBaseModule):
 
         if output_quantizer is not None:
             raise NotImplementedError("ONNX export of quantized output is not supported")
-        if self.return_layernorm_output and self.return_bias:
-            return output, bias_tensor.to(inp_dtype), ln_out_return
-        if self.return_layernorm_output:
-            return output, ln_out_return
+        outputs = [output]
         if self.return_bias:
-            return output, bias_tensor.to(inp_dtype)
-        return output
+            outputs.append(bias_tensor.to(inp_dtype))
+        if self.return_layernorm_output:
+            outputs.append(ln_out_return)
+        if self.return_input:
+            outputs.append(inp)
+        return tuple(outputs) if len(outputs) > 1 else output
 
     def _customize_quantizers_float8_current_scaling(self, fwd: bool, recipe: Recipe) -> None:
         """Customize quantizers based on current scaling recipe + layernorm_linear."""
