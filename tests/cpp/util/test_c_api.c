@@ -239,9 +239,8 @@ void call_every_c_api_function(void) {
                                    NULL);
   nvte_cublas_gemm_strided_batched_mxfp8(0, 0, NULL, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL, NULL,
                                          0, NULL, NULL, NULL);
-  nvte_cublas_atomic_gemm(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, NULL, 0, 0, 0, 0, 0, 0, NULL,
-                          NULL);
-  nvte_multi_tensor_gemm(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, NULL, 0, 0, 0, NULL);
+  nvte_cublas_atomic_gemm(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, NULL, 0, 0, 0, 0, 0, NULL, NULL);
+  nvte_multi_tensor_gemm(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, NULL, 0, 0, NULL);
   nvte_get_grouped_gemm_setup_workspace_size(0);
   nvte_convert_int32_to_int64(NULL, NULL, 0, NULL);
   nvte_convert_int32_to_int64_with_multiplier(NULL, NULL, 0, 0, NULL);
