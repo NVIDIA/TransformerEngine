@@ -78,11 +78,10 @@ static inline void nvte_fused_topk_with_score_function_forward_v2(
     int num_groups, int group_topk, float scaling_factor, int score_function,
     const NVTETensor expert_bias, NVTETensor probs, NVTETensor routing_map,
     NVTERoutingMapFormat routing_map_format, NVTETensor intermediate_output, cudaStream_t stream) {
-  nvte_fused_topk_with_score_function_forward(logits, num_tokens, num_experts, topk,
-                                              use_pre_softmax, num_groups, group_topk,
-                                              scaling_factor, score_function, expert_bias, probs,
-                                              routing_map, routing_map_format, intermediate_output,
-                                              stream);
+  nvte_fused_topk_with_score_function_forward(
+      logits, num_tokens, num_experts, topk, use_pre_softmax, num_groups, group_topk,
+      scaling_factor, score_function, expert_bias, probs, routing_map, routing_map_format,
+      intermediate_output, stream);
 }
 
 /*! \brief Apply topk + softmax/sigmoid and output dense top-k indices.
@@ -179,10 +178,9 @@ static inline void nvte_fused_topk_with_score_function_backward_v2(
     const NVTETensor intermediate_output, const NVTETensor grad_probs, int num_tokens,
     int num_experts, int topk, bool use_pre_softmax, float scaling_factor, int score_function,
     NVTETensor grad_logits, cudaStream_t stream) {
-  nvte_fused_topk_with_score_function_backward(routing_map, routing_map_format, intermediate_output,
-                                               grad_probs, num_tokens, num_experts, topk,
-                                               use_pre_softmax, scaling_factor, score_function,
-                                               grad_logits, stream);
+  nvte_fused_topk_with_score_function_backward(
+      routing_map, routing_map_format, intermediate_output, grad_probs, num_tokens, num_experts,
+      topk, use_pre_softmax, scaling_factor, score_function, grad_logits, stream);
 }
 
 /*! \brief Backward pass for fused topk + score function with dense top-k indices.
@@ -359,13 +357,10 @@ void nvte_fused_moe_aux_loss_forward(const NVTETensor probs, const NVTETensor to
  *
  *  \deprecated Use nvte_fused_moe_aux_loss_forward instead.
  */
-static inline void nvte_fused_moe_aux_loss_forward_v2(const NVTETensor probs,
-                                                      const NVTETensor tokens_per_expert,
-                                                      int total_num_tokens, int num_experts,
-                                                      int num_rows, int num_cols, int topk,
-                                                      float coeff, NVTETensor aux_loss,
-                                                      NVTETensor Const_buf, NVTETensor workspace,
-                                                      cudaStream_t stream) {
+static inline void nvte_fused_moe_aux_loss_forward_v2(
+    const NVTETensor probs, const NVTETensor tokens_per_expert, int total_num_tokens,
+    int num_experts, int num_rows, int num_cols, int topk, float coeff, NVTETensor aux_loss,
+    NVTETensor Const_buf, NVTETensor workspace, cudaStream_t stream) {
   nvte_fused_moe_aux_loss_forward(probs, tokens_per_expert, total_num_tokens, num_experts, num_rows,
                                   num_cols, topk, coeff, aux_loss, Const_buf, workspace, stream);
 }
