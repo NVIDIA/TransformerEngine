@@ -1659,7 +1659,7 @@ class TestTeEpMoeCudnnCutedslFusion:
         for label in ("moe_mlpwi_0", "moe_mlpwi_1"):
             assert len(named_values[label]) == 5 * len(selected_calls)
             assert all(hasattr(value, "shape") for value in named_values[label])
-        assert len(named_values["moe_mlpwo"]) == len(selected_calls)
+        assert len(named_values["moe_mlpwo"]) == 2 * len(selected_calls)
         assert all(hasattr(value, "shape") for value in named_values["moe_mlpwo"])
         assert len(named_values["saved_dispatch"]) >= 2 * len(selected_calls)
         assert np.all(np.isfinite(_to_global_numpy(output, mesh)))

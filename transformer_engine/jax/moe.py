@@ -1786,6 +1786,8 @@ def _moe_fwd_rule(
             )
         # output of MLP should be sharded the same way as the activation input
         output = with_sharding_constraint_by_logical_axes(output, input_axes)
+        if wo_checkpoint_name is not None:
+            output = checkpoint_name(output, wo_checkpoint_name)
 
         (
             casted_sorted_x_lhs_trans,
@@ -2295,8 +2297,8 @@ def moe(
         With cuDNN fusion, also names the same fused outputs, including its quantized output.
         ``None`` leaves the value unnamed.
     wo_checkpoint_name : Optional[str]
-        JAX rematerialization checkpoint name for the per-expert down projection output.
-        ``None`` leaves the value unnamed.
+        JAX rematerialization checkpoint name for the per-expert down projection output
+        and the post-combine MoE output. ``None`` leaves these values unnamed.
     dispatch_checkpoint_name : Optional[str]
         JAX rematerialization checkpoint name for the EP dispatch outputs.
         ``None`` leaves these values unnamed; the opaque prepare handle is never named.
