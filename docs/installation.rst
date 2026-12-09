@@ -65,6 +65,8 @@ Additional Prerequisites
 
 1. [For PyTorch support] `PyTorch <https://pytorch.org/>`__ with GPU support, version >= 2.8.
 2. [For JAX support] `JAX <https://github.com/google/jax/>`__ with GPU support, version >= 0.5.3.
+3. Python development headers (``Python.h``), e.g. ``python3-dev`` on Debian/Ubuntu or
+   ``python3-devel`` on RHEL-based systems.
 
 Installation (stable release)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
