@@ -665,6 +665,39 @@ def test_parallel_cross_entropy_fully_masked_row(vocab, dtype):
             torch.testing.assert_close(argmax, torch.argmax(values, dim=-1), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("vocab", [1, 2, 3, 5, 7, 4096, 4099, 70001])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_parallel_cross_entropy_return_argmax_ties_and_infinities(vocab, dtype):
+    """The argmax is the first maximum with ties inside a lane, across lanes and across blocks,
+    with -inf / +inf logits and all -inf rows, as torch.argmax returns it, and return_argmax
+    does not change the loss."""
+
+    inf = float("inf")
+    rows = []
+    generator = torch.Generator(device="cuda").manual_seed(vocab)
+    for _ in range(4):
+        # Few distinct values: many ties.
+        rows.append(torch.randint(-3, 4, (vocab,), device="cuda", generator=generator).float())
+    rows.append(torch.full((vocab,), 2.5, device="cuda"))  # all equal
+    rows.append(torch.full((vocab,), -inf, device="cuda"))  # all -inf
+    row = torch.randn(vocab, device="cuda", generator=generator)
+    row[::3] = -inf
+    rows.append(row)  # some -inf
+    row = torch.randn(vocab, device="cuda", generator=generator)
+    row[vocab // 2] = inf
+    row[-1] = inf
+    rows.append(row)  # +inf twice
+    row = torch.randn(vocab, device="cuda", generator=generator)
+    row[-1] = 1e30
+    rows.append(row)  # maximum in the last position
+    logits = torch.stack(rows).to(dtype).unsqueeze(1)
+    target = torch.zeros(logits.shape[:-1], dtype=torch.long, device="cuda")
+    loss, argmax = parallel_cross_entropy(logits, target, reduce_loss=False, return_argmax=True)
+    torch.testing.assert_close(argmax, torch.argmax(logits, dim=-1), rtol=0, atol=0)
+    loss_only = parallel_cross_entropy(logits, target, reduce_loss=False)
+    torch.testing.assert_close(loss, loss_only, rtol=0, atol=0, equal_nan=True)
+
+
 mxfp8_available, reason_for_no_mxfp8 = is_mxfp8_available(return_reason=True)
 _MXFP8_DTYPES = {"e4m3": tex.DType.kFloat8E4M3, "e5m2": tex.DType.kFloat8E5M2}
 _MXFP8_BUFFERS = (
