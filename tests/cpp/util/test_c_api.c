@@ -47,27 +47,27 @@ void call_every_c_api_function(void) {
 
   /* activation.h */
   nvte_gelu(NULL, NULL, NULL);
-  nvte_group_gelu(NULL, NULL, NULL);
+  nvte_group_gelu(NULL, NULL, NULL, NULL);
   nvte_silu(NULL, NULL, NULL);
-  nvte_group_silu(NULL, NULL, NULL);
+  nvte_group_silu(NULL, NULL, NULL, NULL);
   nvte_group_scaled_swiglu(NULL, NULL, NULL, NULL);
   nvte_group_scaled_clamped_swiglu(NULL, NULL, NULL, 0, 0, 0, NULL);
   nvte_relu(NULL, NULL, NULL);
-  nvte_group_relu(NULL, NULL, NULL);
+  nvte_group_relu(NULL, NULL, NULL, NULL);
   nvte_qgelu(NULL, NULL, NULL);
-  nvte_group_qgelu(NULL, NULL, NULL);
+  nvte_group_qgelu(NULL, NULL, NULL, NULL);
   nvte_srelu(NULL, NULL, NULL);
-  nvte_group_srelu(NULL, NULL, NULL);
+  nvte_group_srelu(NULL, NULL, NULL, NULL);
   nvte_dgelu(NULL, NULL, NULL, NULL);
-  nvte_group_dgelu(NULL, NULL, NULL, NULL);
+  nvte_group_dgelu(NULL, NULL, NULL, NULL, NULL);
   nvte_dsilu(NULL, NULL, NULL, NULL);
-  nvte_group_dsilu(NULL, NULL, NULL, NULL);
+  nvte_group_dsilu(NULL, NULL, NULL, NULL, NULL);
   nvte_drelu(NULL, NULL, NULL, NULL);
-  nvte_group_drelu(NULL, NULL, NULL, NULL);
+  nvte_group_drelu(NULL, NULL, NULL, NULL, NULL);
   nvte_dqgelu(NULL, NULL, NULL, NULL);
-  nvte_group_dqgelu(NULL, NULL, NULL, NULL);
+  nvte_group_dqgelu(NULL, NULL, NULL, NULL, NULL);
   nvte_dsrelu(NULL, NULL, NULL, NULL);
-  nvte_group_dsrelu(NULL, NULL, NULL, NULL);
+  nvte_group_dsrelu(NULL, NULL, NULL, NULL, NULL);
   nvte_glu(NULL, NULL, NULL);
   nvte_dglu(NULL, NULL, NULL, NULL);
   nvte_geglu(NULL, NULL, NULL);
@@ -98,7 +98,7 @@ void call_every_c_api_function(void) {
   /* cast.h */
   nvte_quantize(NULL, NULL, NULL, NULL);
   nvte_quantize_v2(NULL, NULL, NULL, NULL);
-  nvte_group_quantize(NULL, NULL, NULL, NULL);
+  nvte_group_quantize(NULL, NULL, NULL, NULL, NULL);
   nvte_quantize_dbias(NULL, NULL, NULL, NULL, NULL);
   nvte_group_quantize_dbias(NULL, NULL, NULL, NULL, NULL, NULL);
   nvte_quantize_dbias_dgelu(NULL, NULL, NULL, NULL, NULL, NULL);
@@ -112,8 +112,8 @@ void call_every_c_api_function(void) {
   nvte_quantize_dbias_dsrelu(NULL, NULL, NULL, NULL, NULL, NULL);
   nvte_group_quantize_dbias_dsrelu(NULL, NULL, NULL, NULL, NULL, NULL);
   nvte_dequantize(NULL, NULL, NULL);
-  nvte_group_dequantize(NULL, NULL, NULL);
-  nvte_group_requantize(NULL, NULL, NULL, NULL, NULL);
+  nvte_group_dequantize(NULL, NULL, NULL, NULL);
+  nvte_group_requantize(NULL, NULL, NULL, NULL, NULL, NULL);
   nvte_multi_tensor_quantize(NULL, NULL, NULL, 0, NULL);
   nvte_group_nvfp4_quantize_with_amax(NULL, NULL, NULL, 0, NULL, NULL);
 
@@ -330,26 +330,21 @@ void call_every_c_api_function(void) {
   nvte_compute_scale_from_amax(NULL, NULL, NULL);
   nvte_group_compute_scale_from_amax(NULL, NULL, NULL);
   nvte_fp8_block_scaling_compute_partial_amax(NULL, NULL, 0, 0, 0, 0, 0, 0, NULL);
-  nvte_fp8_block_scaling_partial_cast(NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, NULL);
+  nvte_partial_cast(NULL, NULL, NULL, 0, NULL);
+  nvte_multi_tensor_partial_cast(NULL, NULL, NULL, NULL, 0, kNVTENumTypes, NULL);
   nvte_mxfp8_scaling_compute_partial_amax(NULL, NULL, NULL, 0, 0, 0, NULL);
-  nvte_mxfp8_scaling_partial_cast(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, NULL);
   nvte_nvfp4_compute_per_tensor_scale(NULL, 0, NULL, 0, 0, NULL, NULL);
   nvte_nvfp4_2d_compute_partial_amax(NULL, NULL, 0, 0, 0, 0, 0, 0, NULL);
-  nvte_nvfp4_2d_partial_cast(NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, NULL);
-  nvte_nvfp4_2d_partial_cast_v2(NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, NULL);
   nvte_nvfp4_expand_scale_to_fp8(NULL, NULL, 0, 0, 0, 0, 0, NULL);
   nvte_nvfp4_expand_scale_to_fp8_v2(NULL, NULL, 0, 0, 0, 0, 0, NULL);
   nvte_nvfp4_compute_per_block_scale(NULL, NULL, NULL, 0, NULL);
   nvte_nvfp4_compute_per_block_scale_v2(NULL, NULL, NULL, 0, NULL);
-  nvte_nvfp4_fused_scale(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL);
-  nvte_nvfp4_fused_scale_v2(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL);
+  nvte_nvfp4_fused_scale(NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL);
   nvte_nvfp4_compute_global_scale(NULL, NULL, 0, NULL);
   nvte_nvfp4_compute_global_scale_v2(NULL, NULL, 0, NULL);
   nvte_nvfp4_2d_multi_tensor_partial_amax(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, NULL);
   nvte_nvfp4_2d_multi_tensor_global_amax(NULL, NULL, 0, NULL);
-  nvte_nvfp4_2d_multi_tensor_fused_scale(NULL, NULL, NULL, NULL, NULL, 0, 0, 0, NULL);
-  nvte_nvfp4_2d_multi_tensor_partial_cast(NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0,
-                                          NULL);
+  nvte_nvfp4_2d_multi_tensor_fused_scale(NULL, NULL, NULL, NULL, 0, 0, 0, NULL);
 
   /* softmax.h */
   nvte_scaled_softmax_forward(NULL, NULL, 0, NULL);
