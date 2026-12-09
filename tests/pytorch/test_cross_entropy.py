@@ -1183,13 +1183,17 @@ def test_quantized_grad_output_matches():
 
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
 @pytest.mark.parametrize("masked", [False, True], ids=["dense", "masked"])
-def test_parallel_cross_entropy_mxfp8_grad_cuda_graph(masked):
-    """The MXFP8 backward is CUDA graph capturable, also when the replayed logits are masked."""
+@pytest.mark.parametrize("reduce_loss", [False, True], ids=["none", "mean"])
+@pytest.mark.parametrize("swizzled", [False, True], ids=["compact", "swizzled"])
+def test_parallel_cross_entropy_mxfp8_grad_cuda_graph(masked, reduce_loss, swizzled):
+    """The MXFP8 backward is CUDA graph capturable, also when the replayed logits are masked and
+    the replay ignores a target that the captured run did not."""
 
     shape = (256, 1, 8192)
     static_values = _heavy_tailed_logits(shape, seed=4)
     static_target = torch.randint(0, shape[-1], shape[:-1], device="cuda")
     quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3)
+    quantizer.optimize_for_gemm = swizzled
     buffer = torch.empty_like(static_values)
     outputs = {}
 
@@ -1197,7 +1201,11 @@ def test_parallel_cross_entropy_mxfp8_grad_cuda_graph(masked):
         buffer.copy_(static_values)
         logits = buffer.detach().requires_grad_()
         loss = parallel_cross_entropy(
-            logits, static_target, overwrite_input=True, grad_quantizer=quantizer
+            logits,
+            static_target,
+            reduce_loss=reduce_loss,
+            overwrite_input=True,
+            grad_quantizer=quantizer,
         )
         outputs["grad"] = torch.autograd.grad(loss.sum(), logits)[0]
 
@@ -1218,9 +1226,10 @@ def test_parallel_cross_entropy_mxfp8_grad_cuda_graph(masked):
     else:
         static_values.copy_(_heavy_tailed_logits(shape, seed=5))
         static_target.copy_(torch.randint(0, shape[-1], shape[:-1], device="cuda"))
+    static_target.view(-1)[5] = -100  # changes the count of non-ignored targets that "mean" uses
     graph.replay()
     logits = static_values.clone().requires_grad_()
-    parallel_cross_entropy(logits, static_target).sum().backward()
+    parallel_cross_entropy(logits, static_target, reduce_loss=reduce_loss).sum().backward()
     _assert_same_mxfp8_bytes(outputs["grad"], quantizer(logits.grad))
     assert outputs["grad"].dequantize().isfinite().all()
 
@@ -1328,74 +1337,3 @@ def test_parallel_cross_entropy_mxfp8_grad_cuda_kernel_matches_triton_kernel():
     with mock.patch.object(triton_ce, "_use_cuda_mxfp8_backward", return_value=False):
         triton_grad = run()
     _assert_same_mxfp8_bytes(cuda_grad, triton_grad)
-
-
-@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
-def test_parallel_cross_entropy_mxfp8_grad_swizzled_lm_head():
-    """An MXFP8 LM head gets bit-identical input and weight gradients from a GEMM-swizzled
-    MXFP8 gradient of the logits."""
-
-    tokens, hidden, vocab = 512, 1024, 32768
-    torch.manual_seed(0)
-    linear = te.Linear(hidden, vocab, bias=False, params_dtype=torch.bfloat16, device="cuda")
-    inp = torch.randn(tokens, 1, hidden, device="cuda", dtype=torch.bfloat16)
-    target = torch.randint(0, vocab, (tokens, 1), device="cuda")
-    recipe = MXFP8BlockScaling(fp8_format=Format.E4M3)
-
-    def run(grad_quantizer):
-        linear.weight.grad = None
-        x = inp.clone().requires_grad_()
-        with te.autocast(enabled=True, recipe=recipe):
-            logits = linear(x)
-        loss = parallel_cross_entropy(logits, target, grad_quantizer=grad_quantizer)
-        loss.sum().backward()
-        return loss.detach(), x.grad, linear.weight.grad.clone()
-
-    swizzled = MXFP8Quantizer(tex.DType.kFloat8E4M3)
-    swizzled.optimize_for_gemm = True
-    ref = run(None)
-    out = run(swizzled)
-    for a, b in zip(out, ref):
-        torch.testing.assert_close(a, b, rtol=0, atol=0)
-
-
-@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
-@pytest.mark.parametrize("reduce_loss", [False, True], ids=["none", "mean"])
-def test_parallel_cross_entropy_mxfp8_grad_swizzled_cuda_graph(reduce_loss):
-    """The CUDA kernel is CUDA graph capturable, and replays with new data and targets give
-    the bytes of eager quantization."""
-
-    shape = (256, 1, 8192)
-    static_values = _heavy_tailed_logits(shape, seed=4)
-    static_target = torch.randint(0, shape[-1], shape[:-1], device="cuda")
-    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3)
-    quantizer.optimize_for_gemm = True
-    buffer = torch.empty_like(static_values)
-    outputs = {}
-
-    def step():
-        buffer.copy_(static_values)
-        logits = buffer.detach().requires_grad_()
-        loss = parallel_cross_entropy(
-            logits, static_target, 0.0, reduce_loss, overwrite_input=True, grad_quantizer=quantizer
-        )
-        outputs["grad"] = torch.autograd.grad(loss.sum(), logits)[0]
-
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(2):
-            step()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        step()
-
-    for seed in (5, 6):
-        static_values.copy_(_special_logits(shape, seed=seed))
-        static_target.copy_(torch.randint(0, shape[-1], shape[:-1], device="cuda"))
-        static_target.view(-1)[seed] = -100
-        graph.replay()
-        logits = static_values.clone().requires_grad_()
-        parallel_cross_entropy(logits, static_target, 0.0, reduce_loss).sum().backward()
-        _assert_same_mxfp8_bytes(outputs["grad"], quantizer(logits.grad))

@@ -44,6 +44,7 @@ def _softmax_shift(maximum):
     return tl.where(maximum == float("-inf"), 0.0, maximum)
 
 
+@triton.jit
 def _chain_argmax_update(x, block_start, lane_max, lane_idx, LANES: tl.constexpr):
     """Fold one block into per-lane running maxima: lane c takes positions 4c .. 4c + 3 of the
     block, in-thread for the default layout, and keeps the first of its maxima with a
