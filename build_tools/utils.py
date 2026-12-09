@@ -149,7 +149,7 @@ def remove_dups(_list: List):
 def found_cmake() -> bool:
     """ "Check if valid CMake is available
 
-    CMake 3.18 or newer is required.
+    CMake 3.25.2 or newer is required.
 
     """
 

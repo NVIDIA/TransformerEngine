@@ -3,7 +3,7 @@
 #
 # See LICENSE for license information.
 ##########################################################################
-cmake_minimum_required (VERSION 3.18)
+cmake_minimum_required (VERSION 3.25.2)
 project(nvshmemapi LANGUAGES CXX CUDA)
 
 # Configure dependencies
