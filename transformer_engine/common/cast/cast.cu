@@ -27,11 +27,6 @@ void nvte_quantize(const NVTETensor input, NVTETensor output,
   dispatch::quantize_fwd_helper<IS_ACT, Empty, nullptr>(input, output, quant_config, stream);
 }
 
-void nvte_quantize_v2(const NVTETensor input, NVTETensor output,
-                      const NVTEQuantizationConfig quant_config, cudaStream_t stream) {
-  nvte_quantize(input, output, quant_config, stream);
-}
-
 void nvte_dequantize(const NVTETensor input, NVTETensor output, cudaStream_t stream) {
   NVTE_API_CALL(nvte_dequantize);
   using namespace transformer_engine;

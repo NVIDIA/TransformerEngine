@@ -13,6 +13,7 @@
 #include <numeric>
 
 #include "common/common.h"
+#include "common/gemm/config.h"
 #include "common/util/cuda_driver.h"
 #include "common/util/cuda_runtime.h"
 #include "common/util/logging.h"
@@ -49,21 +50,21 @@ void launch_gemm(const TensorWrapper &A, const TensorWrapper &B, const TensorWra
   NVTE_CHECK(!is_nvfp_scaling(A.scaling_mode()) && !is_nvfp_scaling(B.scaling_mode()),
              "Comm+GEMM overlap does not support NVFP4 data.");
   const bool with_gelu = pre_gelu_out.dptr() != nullptr;
-  MatmulConfigWrapper config;
+  MatmulConfig config;
   if (grad) {
-    config.set_dbias_tensor(bias.data());
-    config.set_with_dgelu_epilogue(with_gelu);
+    config.dbias_tensor = bias.data();
+    config.with_dgelu_epilogue = with_gelu;
   } else {
-    config.set_bias_tensor(bias.data());
-    config.set_with_gelu_epilogue(with_gelu);
+    config.bias_tensor = bias.data();
+    config.with_gelu_epilogue = with_gelu;
   }
-  config.set_epilogue_aux_tensor(pre_gelu_out.data());
-  config.set_use_split_accumulator(use_split_accumulator);
-  config.set_sm_count(sm_count);
+  config.epilogue_aux_tensor = pre_gelu_out.data();
+  config.use_split_accumulator = use_split_accumulator;
+  config.sm_count = sm_count;
   const float alpha = 1.0f;
   const float beta = accumulate ? 1.0f : 0.0f;
   nvte_cublas_gemm(transa, transb, &alpha, A.data(), B.data(), &beta,
-                   accumulate ? D.data() : nullptr, D.data(), workspace.data(), config, stream);
+                   accumulate ? D.data() : nullptr, D.data(), workspace.data(), &config, stream);
 }
 
 }  // namespace

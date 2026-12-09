@@ -108,10 +108,13 @@ void nvte_group_hadamard_transform_amax_host_split(const NVTETensor input, NVTET
  *
  *  \deprecated Use nvte_group_hadamard_transform_amax_host_split instead.
  */
-void nvte_group_hadamard_transform_amax(const NVTETensor input, NVTETensor* outputs,
-                                        const size_t* split_sections, size_t num_tensors,
-                                        int random_sign_mask, int random_sign_mask_t,
-                                        cudaStream_t stream);
+static inline void nvte_group_hadamard_transform_amax(const NVTETensor input, NVTETensor* outputs,
+                                                      const size_t* split_sections,
+                                                      size_t num_tensors, int random_sign_mask,
+                                                      int random_sign_mask_t, cudaStream_t stream) {
+  nvte_group_hadamard_transform_amax_host_split(input, outputs, split_sections, num_tensors,
+                                                random_sign_mask, random_sign_mask_t, stream);
+}
 
 /*! \brief Grouped-tensor amax with Hadamard transform (graph safe, device-managed grouping).
  *
@@ -177,11 +180,14 @@ void nvte_group_hadamard_transform_cast_fusion_host_split(
  *
  *  \deprecated Use nvte_group_hadamard_transform_cast_fusion_host_split instead.
  */
-void nvte_group_hadamard_transform_cast_fusion(const NVTETensor input, NVTETensor* outputs,
-                                               const NVTETensor hadamard_matrix,
-                                               const size_t* split_sections, size_t num_tensors,
-                                               const NVTEQuantizationConfig quant_config,
-                                               NVTETensor quant_workspace, cudaStream_t stream);
+static inline void nvte_group_hadamard_transform_cast_fusion(
+    const NVTETensor input, NVTETensor* outputs, const NVTETensor hadamard_matrix,
+    const size_t* split_sections, size_t num_tensors, const NVTEQuantizationConfig quant_config,
+    NVTETensor quant_workspace, cudaStream_t stream) {
+  nvte_group_hadamard_transform_cast_fusion_host_split(input, outputs, hadamard_matrix,
+                                                       split_sections, num_tensors, quant_config,
+                                                       quant_workspace, stream);
+}
 
 /*!
  * \brief Perform the grouped-tensor Hadamard transform cast fusion operation in graph-safe mode.

@@ -861,13 +861,6 @@ void nvte_nvfp4_expand_scale_to_fp8(const NVTETensor input, NVTETensor output, s
 #endif  // FP4_TYPE_SUPPORTED
 }
 
-void nvte_nvfp4_expand_scale_to_fp8_v2(const NVTETensor input, NVTETensor output, size_t tile_rows,
-                                       size_t tile_cols, size_t rows_padded, size_t block_len,
-                                       NVTEDType scale_dtype, cudaStream_t stream) {
-  nvte_nvfp4_expand_scale_to_fp8(input, output, tile_rows, tile_cols, rows_padded, block_len,
-                                 scale_dtype, stream);
-}
-
 void nvte_nvfp4_compute_per_block_scale(const NVTETensor block_amax, NVTETensor scale,
                                         const NVTETensor global_amax, NVTEDType scale_dtype,
                                         cudaStream_t stream) {
@@ -882,12 +875,6 @@ void nvte_nvfp4_compute_per_block_scale(const NVTETensor block_amax, NVTETensor 
 #endif  // FP4_TYPE_SUPPORTED
 }
 
-void nvte_nvfp4_compute_per_block_scale_v2(const NVTETensor block_amax, NVTETensor scale,
-                                           const NVTETensor global_amax, NVTEDType scale_dtype,
-                                           cudaStream_t stream) {
-  nvte_nvfp4_compute_per_block_scale(block_amax, scale, global_amax, scale_dtype, stream);
-}
-
 void nvte_nvfp4_compute_global_scale(const NVTETensor global_amax, NVTETensor global_scale,
                                      NVTEDType scale_dtype, cudaStream_t stream) {
 #if FP4_TYPE_SUPPORTED
@@ -899,11 +886,6 @@ void nvte_nvfp4_compute_global_scale(const NVTETensor global_amax, NVTETensor gl
 #else
   NVTE_ERROR("FP4 support requires CUDA 12.8+, but compile-time CUDA version is ", CUDA_VERSION);
 #endif  // FP4_TYPE_SUPPORTED
-}
-
-void nvte_nvfp4_compute_global_scale_v2(const NVTETensor global_amax, NVTETensor global_scale,
-                                        NVTEDType scale_dtype, cudaStream_t stream) {
-  nvte_nvfp4_compute_global_scale(global_amax, global_scale, scale_dtype, stream);
 }
 
 void nvte_nvfp4_scale_transpose(const NVTETensor input, NVTETensor output, size_t M_tiles,

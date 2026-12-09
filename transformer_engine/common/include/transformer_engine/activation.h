@@ -20,34 +20,6 @@
 extern "C" {
 #endif
 
-/* Supported activations: GeLU, SiLU, ReLU, QuickGeLU, SquaredReLU */
-
-/*! \brief Computes activation of the input.
- *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,
- *         the block quantization (MXFP8) of the specified shape of the block will be used.
- *
- *  \param[in]     input     Input tensor for activation.
- *  \param[in,out] output    Output tensor.
- *  \param[in]     stream    CUDA stream used for the operation.
- */
-
-#ifdef __cplusplus
-enum class NVTE_Activation_Type {
-  GELU,
-  GEGLU,
-  GLU,
-  SILU,
-  SWIGLU,
-  RELU,
-  REGLU,
-  QGELU,
-  QGEGLU,
-  SRELU,
-  SREGLU,
-  CLAMPED_SWIGLU
-};
-#endif
-
 /*! \brief Computes the GeLU activation of the input.
  *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,
  *         the block quantization (MXFP8) of the specified shape of the block will be used.
@@ -447,8 +419,11 @@ void nvte_clamped_swiglu(const NVTETensor input, NVTETensor output, float limit,
  *
  *  \deprecated Use nvte_clamped_swiglu instead.
  */
-void nvte_clamped_swiglu_v2(const NVTETensor input, NVTETensor output, float limit, float alpha,
-                            float glu_linear_offset, cudaStream_t stream);
+static inline void nvte_clamped_swiglu_v2(const NVTETensor input, NVTETensor output, float limit,
+                                          float alpha, float glu_linear_offset,
+                                          cudaStream_t stream) {
+  nvte_clamped_swiglu(input, output, limit, alpha, glu_linear_offset, stream);
+}
 
 /*! \brief Computes ScaledSwiGLU without materializing GLU deinterleave.
  *
@@ -597,9 +572,11 @@ void nvte_clamped_dswiglu(const NVTETensor grad, const NVTETensor input, NVTETen
  *
  *  \deprecated Use nvte_clamped_dswiglu instead.
  */
-void nvte_clamped_dswiglu_v2(const NVTETensor grad, const NVTETensor input, NVTETensor output,
-                             float limit, float alpha, float glu_linear_offset,
-                             cudaStream_t stream);
+static inline void nvte_clamped_dswiglu_v2(const NVTETensor grad, const NVTETensor input,
+                                           NVTETensor output, float limit, float alpha,
+                                           float glu_linear_offset, cudaStream_t stream) {
+  nvte_clamped_dswiglu(grad, input, output, limit, alpha, glu_linear_offset, stream);
+}
 
 /*! \brief Computes ScaledSwiGLU backward without materializing GLU deinterleave.
  *

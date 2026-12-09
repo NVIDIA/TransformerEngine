@@ -38,6 +38,21 @@
 namespace transformer_engine {
 namespace jax {
 
+enum class NVTE_Activation_Type {
+  GELU,
+  GEGLU,
+  GLU,
+  SILU,
+  SWIGLU,
+  RELU,
+  REGLU,
+  QGELU,
+  QGEGLU,
+  SRELU,
+  SREGLU,
+  CLAMPED_SWIGLU
+};
+
 struct ClampedSwigluConfig {
   float limit;
   float alpha;

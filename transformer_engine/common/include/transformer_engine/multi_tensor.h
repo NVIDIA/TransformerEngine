@@ -324,8 +324,11 @@ void nvte_group_amax_host_split(const NVTETensor input, NVTETensor *outputs,
  *
  *  \deprecated Use nvte_group_amax_host_split instead.
  */
-void nvte_group_amax(const NVTETensor input, NVTETensor *outputs, const size_t *split_sections,
-                     size_t num_tensors, cudaStream_t stream);
+static inline void nvte_group_amax(const NVTETensor input, NVTETensor *outputs,
+                                   const size_t *split_sections, size_t num_tensors,
+                                   cudaStream_t stream) {
+  nvte_group_amax_host_split(input, outputs, split_sections, num_tensors, stream);
+}
 
 /*! \brief Graph-safe variant of nvte_group_amax_host_split for grouped tensors.
  *

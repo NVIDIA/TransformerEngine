@@ -351,15 +351,6 @@ void nvte_fused_moe_aux_loss_forward(const NVTETensor probs, const NVTETensor to
       stream, reinterpret_cast<float*>(scratch.data.dptr));
 }
 
-void nvte_fused_moe_aux_loss_forward_v2(const NVTETensor probs, const NVTETensor tokens_per_expert,
-                                        int total_num_tokens, int num_experts, int num_rows,
-                                        int num_cols, int topk, float coeff, NVTETensor aux_loss,
-                                        NVTETensor Const_buf, NVTETensor workspace,
-                                        cudaStream_t stream) {
-  nvte_fused_moe_aux_loss_forward(probs, tokens_per_expert, total_num_tokens, num_experts, num_rows,
-                                  num_cols, topk, coeff, aux_loss, Const_buf, workspace, stream);
-}
-
 void nvte_fused_moe_aux_loss_forward_graph_safe(const NVTETensor probs,
                                                 const NVTETensor tokens_per_expert,
                                                 const NVTETensor total_num_tokens, int num_experts,
@@ -378,15 +369,6 @@ void nvte_fused_moe_aux_loss_forward_graph_safe(const NVTETensor probs,
       *convertNVTETensorCheck(total_num_tokens), num_experts, num_rows, num_cols, topk, coeff,
       *convertNVTETensorCheck(aux_loss), constants, stream,
       reinterpret_cast<float*>(scratch.data.dptr));
-}
-
-void nvte_fused_moe_aux_loss_forward_graph_safe_v2(
-    const NVTETensor probs, const NVTETensor tokens_per_expert, const NVTETensor total_num_tokens,
-    int num_experts, int num_rows, int num_cols, int topk, float coeff, NVTETensor aux_loss,
-    NVTETensor Const_buf, NVTETensor workspace, cudaStream_t stream) {
-  nvte_fused_moe_aux_loss_forward_graph_safe(probs, tokens_per_expert, total_num_tokens,
-                                             num_experts, num_rows, num_cols, topk, coeff, aux_loss,
-                                             Const_buf, workspace, stream);
 }
 
 void nvte_fused_moe_aux_loss_backward(const NVTETensor Const_buf,

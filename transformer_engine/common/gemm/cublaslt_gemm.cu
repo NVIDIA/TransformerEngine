@@ -1048,12 +1048,6 @@ void nvte_cublas_gemm(bool transa, bool transb, const float *alpha, const NVTETe
               false, nullptr, stream);
 }
 
-void nvte_cublas_gemm_v2(bool transa, bool transb, const float *alpha, const NVTETensor A,
-                         const NVTETensor B, const float *beta, const NVTETensor C, NVTETensor D,
-                         NVTETensor workspace, NVTEMatmulConfig config, cudaStream_t stream) {
-  nvte_cublas_gemm(transa, transb, alpha, A, B, beta, C, D, workspace, config, stream);
-}
-
 void nvte_cublas_atomic_gemm(const NVTETensor A, const NVTETensor B, NVTETensor D,
                              const NVTETensor bias, NVTETensor pre_gelu_out, bool transa,
                              bool transb, bool grad, NVTETensor workspace, bool accumulate,

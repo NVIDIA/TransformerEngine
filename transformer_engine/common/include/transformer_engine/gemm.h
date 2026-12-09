@@ -196,9 +196,12 @@ void nvte_cublas_gemm(bool transa, bool transb, const float *alpha, const NVTETe
  *
  *  \deprecated Use nvte_cublas_gemm instead.
  */
-void nvte_cublas_gemm_v2(bool transa, bool transb, const float *alpha, const NVTETensor A,
-                         const NVTETensor B, const float *beta, const NVTETensor C, NVTETensor D,
-                         NVTETensor workspace, NVTEMatmulConfig config, cudaStream_t stream);
+static inline void nvte_cublas_gemm_v2(bool transa, bool transb, const float *alpha,
+                                       const NVTETensor A, const NVTETensor B, const float *beta,
+                                       const NVTETensor C, NVTETensor D, NVTETensor workspace,
+                                       NVTEMatmulConfig config, cudaStream_t stream) {
+  nvte_cublas_gemm(transa, transb, alpha, A, B, beta, C, D, workspace, config, stream);
+}
 
 /*! \brief Compute a strided batched matrix multiplication.
  *

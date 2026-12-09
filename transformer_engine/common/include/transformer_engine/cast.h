@@ -111,8 +111,11 @@ void nvte_quantize(const NVTETensor input, NVTETensor output,
  *
  *  \deprecated Use nvte_quantize instead.
  */
-void nvte_quantize_v2(const NVTETensor input, NVTETensor output,
-                      const NVTEQuantizationConfig quant_config, cudaStream_t stream);
+static inline void nvte_quantize_v2(const NVTETensor input, NVTETensor output,
+                                    const NVTEQuantizationConfig quant_config,
+                                    cudaStream_t stream) {
+  nvte_quantize(input, output, quant_config, stream);
+}
 
 /*! \brief Casts an input grouped tensor.
  *         The type of quantized tensor in the output depends on the scaling mode of the output

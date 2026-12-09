@@ -912,11 +912,6 @@ void nvte_set_tensor_param(NVTETensor tensor, NVTETensorParam param, const void 
   }
 }
 
-void nvte_set_tensor_param_v2(NVTETensor tensor, NVTETensorParam param, const void *buf,
-                              size_t size_in_bytes) {
-  nvte_set_tensor_param(tensor, param, buf, size_in_bytes);
-}
-
 void nvte_get_tensor_param(const NVTETensor tensor, NVTETensorParam param, void *buf,
                            size_t size_in_bytes, size_t *size_written) {
   using namespace transformer_engine;
@@ -1002,11 +997,6 @@ void nvte_get_tensor_param(const NVTETensor tensor, NVTETensorParam param, void 
     default:
       NVTE_ERROR("Unsupported tensor parameter (", static_cast<int>(param), ")");
   }
-}
-
-void nvte_get_tensor_param_v2(const NVTETensor tensor, NVTETensorParam param, void *buf,
-                              size_t size_in_bytes, size_t *size_written) {
-  nvte_get_tensor_param(tensor, param, buf, size_in_bytes, size_written);
 }
 
 NVTEScalingMode nvte_tensor_scaling_mode(const NVTETensor tensor) {

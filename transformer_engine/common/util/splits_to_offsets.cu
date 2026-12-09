@@ -321,11 +321,3 @@ void nvte_splits_to_offsets_multi(NVTETensor split_sizes, size_t split_alignment
     NVTE_CHECK_CUDA(cudaGetLastError());
   }
 }
-
-void nvte_splits_to_offsets_multi_v2(NVTETensor split_sizes, size_t split_alignment,
-                                     NVTETensor *outputs, const int64_t *strides,
-                                     const int *include_leading_zero, size_t num_outputs,
-                                     cudaStream_t stream) {
-  nvte_splits_to_offsets_multi(split_sizes, split_alignment, outputs, strides, include_leading_zero,
-                               num_outputs, stream);
-}

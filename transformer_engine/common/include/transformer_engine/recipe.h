@@ -388,9 +388,13 @@ void nvte_nvfp4_expand_scale_to_fp8(const NVTETensor input, NVTETensor output, s
  *
  *  \deprecated Use nvte_nvfp4_expand_scale_to_fp8 instead.
  */
-void nvte_nvfp4_expand_scale_to_fp8_v2(const NVTETensor input, NVTETensor output, size_t tile_rows,
-                                       size_t tile_cols, size_t rows_padded, size_t block_len,
-                                       NVTEDType scale_dtype, cudaStream_t stream);
+static inline void nvte_nvfp4_expand_scale_to_fp8_v2(const NVTETensor input, NVTETensor output,
+                                                     size_t tile_rows, size_t tile_cols,
+                                                     size_t rows_padded, size_t block_len,
+                                                     NVTEDType scale_dtype, cudaStream_t stream) {
+  nvte_nvfp4_expand_scale_to_fp8(input, output, tile_rows, tile_cols, rows_padded, block_len,
+                                 scale_dtype, stream);
+}
 
 /*! \brief Compute per-block decode scale from block amax and global amax.
  *
@@ -415,9 +419,13 @@ void nvte_nvfp4_compute_per_block_scale(const NVTETensor block_amax, NVTETensor 
  *
  *  \deprecated Use nvte_nvfp4_compute_per_block_scale instead.
  */
-void nvte_nvfp4_compute_per_block_scale_v2(const NVTETensor block_amax, NVTETensor scale,
-                                           const NVTETensor global_amax, NVTEDType scale_dtype,
-                                           cudaStream_t stream);
+static inline void nvte_nvfp4_compute_per_block_scale_v2(const NVTETensor block_amax,
+                                                         NVTETensor scale,
+                                                         const NVTETensor global_amax,
+                                                         NVTEDType scale_dtype,
+                                                         cudaStream_t stream) {
+  nvte_nvfp4_compute_per_block_scale(block_amax, scale, global_amax, scale_dtype, stream);
+}
 
 /*! \brief Fused kernel for NVFP4 scale computation.
  *
@@ -463,8 +471,11 @@ void nvte_nvfp4_compute_global_scale(const NVTETensor global_amax, NVTETensor gl
  *
  *  \deprecated Use nvte_nvfp4_compute_global_scale instead.
  */
-void nvte_nvfp4_compute_global_scale_v2(const NVTETensor global_amax, NVTETensor global_scale,
-                                        NVTEDType scale_dtype, cudaStream_t stream);
+static inline void nvte_nvfp4_compute_global_scale_v2(const NVTETensor global_amax,
+                                                      NVTETensor global_scale,
+                                                      NVTEDType scale_dtype, cudaStream_t stream) {
+  nvte_nvfp4_compute_global_scale(global_amax, global_scale, scale_dtype, stream);
+}
 
 /*! \brief Compute the 16x16 tile amaxes of the partial shards of several 2D tensors.
  *

@@ -334,8 +334,10 @@ void nvte_set_tensor_param(NVTETensor tensor, NVTETensorParam param, const void 
  *
  *  \deprecated Use nvte_set_tensor_param instead.
  */
-void nvte_set_tensor_param_v2(NVTETensor tensor, NVTETensorParam param, const void *buf,
-                              size_t size_in_bytes);
+static inline void nvte_set_tensor_param_v2(NVTETensor tensor, NVTETensorParam param,
+                                            const void *buf, size_t size_in_bytes) {
+  nvte_set_tensor_param(tensor, param, buf, size_in_bytes);
+}
 
 /*! \brief Query a tensor parameter.
  *
@@ -355,8 +357,10 @@ void nvte_get_tensor_param(const NVTETensor tensor, NVTETensorParam param, void 
  *
  *  \deprecated Use nvte_get_tensor_param instead.
  */
-void nvte_get_tensor_param_v2(const NVTETensor tensor, NVTETensorParam param, void *buf,
-                              size_t size_in_bytes, size_t *size_written);
+static inline void nvte_get_tensor_param_v2(const NVTETensor tensor, NVTETensorParam param,
+                                            void *buf, size_t size_in_bytes, size_t *size_written) {
+  nvte_get_tensor_param(tensor, param, buf, size_in_bytes, size_written);
+}
 
 /*! \brief Get the granularity of scaling of this tensor.
  *
@@ -553,10 +557,13 @@ void nvte_splits_to_offsets_multi(NVTETensor split_sizes, size_t split_alignment
  *
  *  \deprecated Use nvte_splits_to_offsets_multi instead.
  */
-void nvte_splits_to_offsets_multi_v2(NVTETensor split_sizes, size_t split_alignment,
-                                     NVTETensor *outputs, const int64_t *strides,
-                                     const int *include_leading_zero, size_t num_outputs,
-                                     cudaStream_t stream);
+static inline void nvte_splits_to_offsets_multi_v2(NVTETensor split_sizes, size_t split_alignment,
+                                                   NVTETensor *outputs, const int64_t *strides,
+                                                   const int *include_leading_zero,
+                                                   size_t num_outputs, cudaStream_t stream) {
+  nvte_splits_to_offsets_multi(split_sizes, split_alignment, outputs, strides, include_leading_zero,
+                               num_outputs, stream);
+}
 
 /*! \brief TE Grouped Tensor type
  *
