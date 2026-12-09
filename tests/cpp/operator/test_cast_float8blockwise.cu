@@ -11,6 +11,10 @@
 #include <transformer_engine/activation.h>
 #include <transformer_engine/cast.h>
 
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
 #include "../test_common.h"
 #include "transformer_engine/transformer_engine.h"
 
@@ -47,27 +51,30 @@ enum ActivationType {
 template <typename InputType, typename OutputType>
 void scales_from_amax(float amax, const QuantizationOptions& opts, float* qscale_out,
                       float* qscale_inv_out) {
-  float input_type_max_val = Quantized_Limits<InputType>::max();
   float quant_type_max_val = Quantized_Limits<OutputType>::max();
   float eps = opts.amax_epsilon;
-  amax = std::max(amax, eps);
-  float qscale = quant_type_max_val / amax;
-  if (std::isinf(qscale)) {
-    qscale = input_type_max_val;
+  if (amax < eps) {
+    amax = eps;
   }
-  if (std::isnan(qscale) || amax == 0) {
-    qscale = 1.0;
-  }
-
-  if (opts.force_pow_2_scales && qscale != 0.0) {
-    uint32_t scale_bits = *reinterpret_cast<uint32_t*>(&qscale);
-    // Scale must be positive, shift it
-    uint8_t exp = scale_bits >> 23;
-    ASSERT_FALSE(exp == 0) << "Subnormals in this path is a logic error.";
-    qscale = ldexpf(1.0f, static_cast<int32_t>(exp) - 127);
+  if (std::isinf(amax) || amax == 0.0f || std::isnan(amax)) {
+    *qscale_out = 1.0f;
+    *qscale_inv_out = 1.0f;
+    return;
   }
 
-  float qscale_inv = 1.0 / qscale;
+  constexpr float kMinNormalFp32 = 1.17549435082228750797e-38f;
+  float qscale_inv = std::max(amax / quant_type_max_val, kMinNormalFp32);
+
+  if (opts.force_pow_2_scales) {
+    uint32_t scale_inv_bits = 0;
+    std::memcpy(&scale_inv_bits, &qscale_inv, sizeof(scale_inv_bits));
+    constexpr uint32_t kMaxPow2Bits = 0x7F000000u;  // 2^127
+    scale_inv_bits = (std::min(scale_inv_bits, kMaxPow2Bits) + 0x7FFFFFu) & 0xFF800000u;
+    ASSERT_NE(scale_inv_bits & 0x7F800000u, 0u) << "Subnormals in this path is a logic error.";
+    std::memcpy(&qscale_inv, &scale_inv_bits, sizeof(qscale_inv));
+  }
+
+  float qscale = 1.0f / qscale_inv;
   *qscale_out = qscale;
   *qscale_inv_out = qscale_inv;
 }
@@ -411,9 +418,8 @@ void runTestCaseOneDimensionalBlocks(const ProcessingMethod processing_method,
 }
 
 std::vector<std::vector<size_t>> matrix_sizes = {
-    {1, 16}, {65, 96}, {256, 256}, {993, 512},
-    {256, 65536}, {4096, 1632}, {1024, 1},
-    {16, 512}, {1024}, {8, 32, 1024}, {16, 8, 4, 512},
+    {1, 16},   {65, 96},  {256, 256}, {993, 512},    {256, 65536},    {4096, 1632},
+    {1024, 1}, {16, 512}, {1024},     {8, 32, 1024}, {16, 8, 4, 512},
 };
 
 std::vector<InputsFillCase> input_scenarios = {
@@ -438,10 +444,9 @@ std::vector<ActivationType> Activation_types = {
     // ActivationType::SReLU,
 };
 
-
 std::vector<float> amax_epsilons = {
     0.0f,
-    1.0f, // Make large to be observable.
+    1.0f,  // Make large to be observable.
 
 };
 
@@ -461,9 +466,7 @@ class FusedCastFloat8VectorwiseTestSuite
   switch (OP_FUNC_TYPE) {                       \
     case ActivationType::Identity: {            \
       constexpr auto OP = &identity;            \
-      {                                         \
-        __VA_ARGS__                             \
-      }                                         \
+      { __VA_ARGS__ }                           \
     } break;                                    \
   }
 
@@ -471,9 +474,7 @@ class FusedCastFloat8VectorwiseTestSuite
   switch (OP_FUNC_TYPE) {                      \
     case ActivationType::Identity: {           \
       constexpr auto OP = &identity;           \
-      {                                        \
-        __VA_ARGS__                            \
-      }                                        \
+      { __VA_ARGS__ }                          \
     } break;                                   \
   }
 
