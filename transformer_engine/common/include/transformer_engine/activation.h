@@ -95,11 +95,11 @@ void nvte_group_silu(const NVTEGroupedTensor input, NVTEGroupedTensor output, cu
  *
  *  With an NVTE_MXFP8_1D_SCALING output, the SwiGLU "recompute" is fused with MXFP8
  *  columnwise quantization: only the columnwise output is produced (it feeds the MoE
- *  FC2 weight-gradient GEMM), and the SiLU is approximate. Restrictions: uniform H across experts (SAME_BOTH_DIMS /
- *  VARYING_FIRST_DIM), per-expert token counts divisible by 128, and \p prob in the
- *  dtype of \p input. Scales may be compact or in the cuBLAS GEMM-swizzled layout; the
- *  swizzled layout additionally requires H divisible by 128 and, for multiple experts,
- *  VARYING_FIRST_DIM.
+ *  FC2 weight-gradient GEMM), and the SiLU is approximate. Restrictions: uniform H
+ *  across experts (SAME_BOTH_DIMS / VARYING_FIRST_DIM), per-expert token counts
+ *  divisible by 128, and \p prob in the dtype of \p input. Scales may be compact or in
+ *  the cuBLAS GEMM-swizzled layout; the swizzled layout additionally requires H
+ *  divisible by 128 and, for multiple experts, VARYING_FIRST_DIM.
  *
  *  With an unquantized output, the rowwise output has the same values as
  *  nvte_scaled_swiglu with a contiguous [act | gate] layout. With varying first dims,
