@@ -4975,7 +4975,7 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
             out_ = out_.view(orig_o_shape)
 
         else:
-            # MegaUP receives [rank,batch,half,token,head,dim], whereas the
+            # The output projection receives [rank,batch,half,token,head,dim], whereas the
             # native send buffer orders [rank,half,batch,token,head,dim].
             # The cached row map combines that adaptation with chunk reorder.
             out_ = _external_a2a_reorder(
@@ -5120,6 +5120,7 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
         # Plain external tensors remain owned by autograd, including retained
         # graphs; do not consume restoration metadata on the first backward.
         saved = ctx.saved_tensors if ctx.cp_exchanges_external else restore_from_func_ctx(ctx)
+        to_sequence = None
         if ctx.cp_exchanges_external:
             to_sequence, _to_rank = saved[-2:]
             saved = saved[:-2]

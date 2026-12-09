@@ -1640,7 +1640,7 @@ def test_inference_mode(
     check_weights()
 
 
-def test_mha_cp_projection_constructor_gate():
+def test_projection_cp_fusion_constructor_gate():
     """Check lazy imports in a fresh interpreter, before any explicit backend import."""
     import subprocess
     import sys
@@ -1653,21 +1653,26 @@ def test_mha_cp_projection_constructor_gate():
 
         opts = dict(fuse_qkv_params=True, bias=False, params_dtype=torch.bfloat16, device="meta")
         for enabled in ("0", "1"):
-            os.environ["NVTE_MHA_MEGAUP"] = enabled
+            os.environ["NVTE_MHA_PROJECTION_CP_FUSION"] = enabled
             plain = te.MultiheadAttention(256, 4, **opts)
             norm = te.MultiheadAttention(256, 4, input_layernorm=True, **opts)
-            assert plain._gemm_cp_fusion_enabled == (enabled == "1")
+            sites = dict(qkv_fprop=False, proj_dgrad=False)
+            for layer in (plain, norm):
+                layer.set_projection_cp_fusion_sites(**sites)
+                assert layer._projection_cp_fusion_sites == 10
+            plain.set_projection_cp_fusion_sites()
+            assert plain._projection_cp_fusion_sites == 15 and norm._projection_cp_fusion_sites == 10
+            assert plain._projection_cp_fusion_enabled == (enabled == "1")
             assert type(plain.qkv) is type(plain.proj) is type(norm.proj) is te.Linear
             assert type(norm.layernorm_qkv) is te.LayerNormLinear
-            assert "transformer_engine.pytorch.attention._cp_a2a_projection" not in sys.modules
-            assert "transformer_engine.pytorch.attention._megaup" not in sys.modules
+            assert "transformer_engine.pytorch.attention.fused_projection_cp" not in sys.modules
         """
     )
     subprocess.run([sys.executable, "-c", script], check=True)
 
 
 @pytest.mark.parametrize("normalization,bias", [("LayerNorm", True), ("RMSNorm", False)])
-def test_megaup_norm_native_api(normalization, bias, monkeypatch):
+def test_projection_cp_fusion_norm_native_api(normalization, bias, monkeypatch):
     """Opted-in and ordinary MHA own identical checkpoint and optimizer state."""
     from transformer_engine.pytorch import MultiheadAttention
 
@@ -1681,9 +1686,9 @@ def test_megaup_norm_native_api(normalization, bias, monkeypatch):
         return_layernorm_output=True,
         zero_centered_gamma=True,
     )
-    monkeypatch.setenv("NVTE_MHA_MEGAUP", "0")
+    monkeypatch.setenv("NVTE_MHA_PROJECTION_CP_FUSION", "0")
     native_mha = MultiheadAttention(32, 4, **options)
-    monkeypatch.setenv("NVTE_MHA_MEGAUP", "1")
+    monkeypatch.setenv("NVTE_MHA_PROJECTION_CP_FUSION", "1")
     candidate_mha = MultiheadAttention(32, 4, **options)
     candidate_mha.load_state_dict(native_mha.state_dict(), strict=True)
     assert list(dict(candidate_mha.named_parameters())) == list(dict(native_mha.named_parameters()))

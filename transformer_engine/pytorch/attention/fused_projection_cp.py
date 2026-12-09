@@ -5,20 +5,19 @@
 """Opt-in PyTorch composition of MegaUP projections with TE context-parallel attention."""
 
 import os
-from enum import IntFlag
 
 import torch
 import torch.distributed as dist
+import transformer_engine_torch as tex
 
 from transformer_engine.pytorch.distributed_weight import is_distributed_weight
 from transformer_engine.pytorch.module import LayerNormLinear, Linear
-from transformer_engine.pytorch.module.base import _2X_ACC_FPROP, _2X_ACC_DGRAD
 from transformer_engine.pytorch.cpp_extensions import general_gemm
-from ._cp_a2a_projection import _norm_supported
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 from transformer_engine.pytorch.cpu_offload import is_cpu_offload_enabled
-from transformer_engine.pytorch.constants import CPLoadBalancingStrategy
+from transformer_engine.pytorch.constants import CPLoadBalancingStrategy, _FusionSites
 from transformer_engine.debug.pytorch.debug_state import TEDebugState
+from ..module._common import apply_normalization
 from .dot_product_attention.context_parallel import (
     get_seq_chunk_ids_for_reordering_before_attn,
     thd_cp_rank_order_to_sequence_order,
@@ -30,19 +29,12 @@ from .dot_product_attention.context_parallel import (
 _RUNTIMES = {}
 
 
-class _FusionSites(IntFlag):
-    QKV_FWD = 1
-    PROJ_FWD = 2
-    PROJ_DGRAD = 4
-    QKV_DGRAD = 8
-    ALL = QKV_FWD | PROJ_FWD | PROJ_DGRAD | QKV_DGRAD
-
-
 class _THDReorder(torch.autograd.Function):
     """Reuse TE's THD permutation with its explicit inverse in autograd."""
 
     @staticmethod
     def forward(ctx, x, cu_seqlens, cp, to_sequence):
+        """Permute packed token rows into the requested order."""
         ctx.save_for_backward(cu_seqlens)
         ctx.cp, ctx.to_sequence = cp, to_sequence
         reorder = (
@@ -54,6 +46,7 @@ class _THDReorder(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
+        """Restore the incoming gradient to the original token order."""
         (cu_seqlens,) = ctx.saved_tensors
         reorder = (
             thd_sequence_order_to_cp_rank_order
@@ -129,6 +122,7 @@ class _CPProjection:
         self.fuse_forward, self.fuse_dgrad = fuse_forward, fuse_dgrad
 
     def validate(self, linear, x):
+        """Check the local GEMM operands against this descriptor."""
         weight = getattr(linear, "weight", None)
         if not (
             _linear_supported(linear)
@@ -195,20 +189,25 @@ class _CPProjection:
             out_dtype=x.dtype,
             layout="NN" if grad else "TN",
             grad=grad,
-            use_split_accumulator=_2X_ACC_DGRAD if grad else _2X_ACC_FPROP,
         )
         return (self._exchange(y, True) if to_heads else y), operand
 
+    def _pack_qkv_rows(self, weight):
+        if self.interleave_heads is None:
+            return weight
+        n, k = weight.shape
+        return weight.view(3, self.interleave_heads, self.head_dim, k).transpose(0, 1).reshape(n, k)
+
     def forward(self, weight, x):
+        """Project and exchange rows, retaining the local weight-gradient operand."""
         from mega_up import peer_write_gemm_thd, prepare_peer_write_gemm_thd
 
         n, k = weight.shape
         d, p = self.head_dim, self.runtime.up
-        if self.interleave_heads is not None:
-            weight = weight.view(3, self.interleave_heads, d, k).transpose(0, 1).reshape(n, k)
+        weight = self._pack_qkv_rows(weight)
         if not self.fuse_forward:
             y, operand = self._split(weight.contiguous(), x, to_heads=self.peer, grad=False)
-            return y, operand, weight
+            return y, operand
         if self.peer:
             cache = (
                 self.peer_cache
@@ -255,15 +254,17 @@ class _CPProjection:
                 # Prepared Peer still allocates an owned output and leases/copies
                 # the arena on every call; no activation storage is cached here.
                 y = entry[2](source, validate_group=False)
-            return y.reshape(-1, n // p).detach(), x, weight
+            return y.reshape(-1, n // p).detach(), x
         weight = weight.contiguous()
         y, materialized_input = self._pull(weight, x)
-        return y.detach(), materialized_input, weight
+        return y.detach(), materialized_input
 
     def dgrad(self, weight, dy, need_dx):
+        """Return the input gradient and the rows needed for the weight gradient."""
         if self.peer and not need_dx:
             # Wgrad-only needs the inverse exchange, not an otherwise unused GEMM.
             return None, self._exchange(dy, False)
+        weight = self._pack_qkv_rows(weight)
         if not self.fuse_dgrad:
             dx, materialized_dy = self._split(
                 weight.contiguous(), dy, to_heads=not self.peer, grad=True
@@ -290,6 +291,7 @@ class _CPProjection:
         return dx.reshape(-1, k // p)
 
     def restore_weight_rows(self, dw):
+        """Restore QKV weight gradients to the parameter's row order."""
         if dw is not None and self.interleave_heads is not None:
             dw = dw.view(self.interleave_heads, 3, self.head_dim, -1).transpose(0, 1).reshape_as(dw)
         return dw
@@ -346,11 +348,13 @@ class _CPAttention:
             self.to_sequence, self.to_rank = cached[1:]
 
     def local_rows(self, x):
+        """Flatten this rank's tokens in the projection's input order."""
         if self.format == "sbhd":
             x = x.transpose(0, 1)
         return x.contiguous().view(-1, self.hidden)
 
     def global_order(self, raw):
+        """Order the exchanged QKV rows for attention and rotary embeddings."""
         width = self.qkv_width // self.cp
         if self.format == "thd":
             return _THDReorder.apply(
@@ -362,6 +366,7 @@ class _CPAttention:
         return raw.index_select(0, self.to_sequence).view(*shape, width)
 
     def restore_output(self, x):
+        """Restore local output rows to the model layout."""
         if self.format == "thd":
             return x
         out = x.view(self.batch, self.sequence, self.hidden)
@@ -399,6 +404,7 @@ def _thd_metadata(x, cp, cu_seqlens, max_seqlens):
         raise ValueError("THD requires positive, dual-chunk-aligned global lengths")
     maximum = max(lengths)
     maxima = tuple(maximum if value is None else value for value in max_seqlens)
+    # pylint: disable-next=unidiomatic-typecheck
     if any(type(value) is not int or value < maximum for value in maxima):
         raise ValueError("THD maximum sequence lengths must cover every sequence")
     return first, bounds, maxima
@@ -407,7 +413,9 @@ def _thd_metadata(x, cp, cu_seqlens, max_seqlens):
 def _cached_thd_metadata(mha, x, cp, metadata, max_seqlens):
     """One-entry cache for trusted, normally version-tracked boundary tensors."""
     if not all(isinstance(cu, torch.Tensor) for cu in metadata) or any(
-        maximum is not None and type(maximum) is not int for maximum in max_seqlens
+        # pylint: disable-next=unidiomatic-typecheck
+        maximum is not None and type(maximum) is not int
+        for maximum in max_seqlens
     ):
         return _thd_metadata(x, cp, metadata, max_seqlens)
     try:
@@ -445,7 +453,7 @@ def _cached_thd_metadata(mha, x, cp, metadata, max_seqlens):
     return result
 
 
-def prepare_megaup(
+def prepare_projection_cp_fusion(
     mha,
     x,
     *,
@@ -460,15 +468,15 @@ def prepare_megaup(
     max_seqlen_kv=None,
 ):
     """Prepare dedicated projections and external CP exchanges, or choose rank-uniform fallback."""
-    trusted = os.getenv("NVTE_MHA_MEGAUP_TRUSTED", "0") == "1"
+    trusted = os.getenv("NVTE_MHA_PROJECTION_CP_FUSION_TRUSTED", "0") == "1"
     contract = getattr(mha, "_megaup_validated_contract", None) if trusted else None
     group = mha.core_attention.cp_group
     if contract is not None and contract["group"] is not group:
-        raise RuntimeError("Trusted MegaUP requires the initialized CP group")
+        raise RuntimeError("Trusted projection/CP fusion requires the initialized CP group")
     if not isinstance(group, dist.ProcessGroup) or dist.get_world_size(group) == 1:
         return None
     if x.is_cuda and torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("NVTE_MHA_MEGAUP does not support CUDA graph capture")
+        raise RuntimeError("NVTE_MHA_PROJECTION_CP_FUSION does not support CUDA graph capture")
 
     cp = dist.get_world_size(group)
     heads, head_dim = mha.num_attention_heads, mha.hidden_size_per_attention_head
@@ -496,26 +504,20 @@ def prepare_megaup(
         metadata_valid = all(value is None for value in (*metadata, max_seqlen_q, max_seqlen_kv))
     qkv = getattr(mha, "layernorm_qkv" if mha.input_layernorm else "qkv", None)
     norm_params = ()
-    if type(qkv) is LayerNormLinear:
+    if type(qkv) is LayerNormLinear:  # pylint: disable=unidiomatic-typecheck
         norm_params = tuple(
             p for p in (qkv.layer_norm_weight, qkv.layer_norm_bias) if p is not None
         )
     weight = getattr(qkv, "weight", None)
     out_weight = getattr(mha.proj, "weight", None)
     qkv_type = LayerNormLinear if mha.input_layernorm else Linear
-    sites = getattr(mha, "_gemm_cp_fusion_sites", _FusionSites.ALL)
-    sites = (
-        int(sites)
-        if type(sites) in (int, _FusionSites) and 0 <= sites <= _FusionSites.ALL
-        else None
-    )
+    sites = mha._projection_cp_fusion_sites
     valid = (
         eligible_call
         and metadata_valid
         and mha.attention_type == "self"
-        and sites is not None
-        and type(qkv) is qkv_type
-        and type(mha.proj) is Linear
+        and type(qkv) is qkv_type  # pylint: disable=unidiomatic-typecheck
+        and type(mha.proj) is Linear  # pylint: disable=unidiomatic-typecheck
         and (not mha.input_layernorm or _norm_supported(qkv, x))
         and mha.tp_size == 1
         and not mha.sequence_parallel
@@ -602,7 +604,9 @@ def prepare_megaup(
         # Trusted callers keep all ranks on one fixed contract. A local change
         # cannot safely reenter initialization collectives while peers launch payloads.
         if not valid or contract["signature"] != signature:
-            raise RuntimeError("Trusted MegaUP contract changed; reset on all CP ranks first")
+            raise RuntimeError(
+                "Trusted projection/CP fusion contract changed; reset on all CP ranks first"
+            )
         validate_group = not contract["ready"]
     else:
         records = [None] * cp
@@ -620,7 +624,8 @@ def prepare_megaup(
             dist.all_gather_object(records, import_error, group=group)
             if any(error is not None for error in records):
                 raise ImportError(
-                    f"NVTE_MHA_MEGAUP requires the optional mega_up package: {records}"
+                    "NVTE_MHA_PROJECTION_CP_FUSION requires the optional mega_up package:"
+                    f" {records}"
                 )
             runtimes = tuple(
                 initialize_runtime(
@@ -642,3 +647,114 @@ def prepare_megaup(
     )
     plan.maxima = maxima
     return plan
+
+
+class _Projection(torch.autograd.Function):
+    """The descriptor supplies rank-local GEMM operands after each exchange."""
+
+    @staticmethod
+    def forward(ctx, x, weight, projection):
+        """Save this graph's original weight, local operands and exchange policy."""
+        out, wgrad_input = projection.forward(weight, x)
+        # Saving the original Parameter checks its version before dgrad repacks QKV rows.
+        ctx.save_for_backward(wgrad_input if ctx.needs_input_grad[1] else None, weight)
+        ctx.projection = projection
+        return out
+
+    @staticmethod
+    def backward(ctx, dy):
+        """Compute local parameter gradients and return input rows to their owner."""
+        wgrad_input, weight = ctx.saved_tensors
+        projection = ctx.projection
+        need_dx, need_dw, _ = ctx.needs_input_grad
+        dx = dw = None
+        dy = dy.contiguous()
+        if need_dx or projection.peer:
+            # Frozen QKV input still needs the inverse exchange to form local dW.
+            dx, dy = projection.dgrad(weight, dy, need_dx)
+        if need_dw:
+            dw, *_ = general_gemm(
+                wgrad_input,
+                dy,
+                out_dtype=weight.dtype,
+                layout="NT",
+                grad=True,
+            )
+            dw = projection.restore_weight_rows(dw)
+        return dx, dw, None
+
+
+class _LocalNorm(torch.autograd.Function):
+    """Keep the input, affine weight and statistics that produced each graph's projection."""
+
+    @staticmethod
+    def forward(ctx, x, gamma, beta, module, sm_margin):
+        """Normalize the local tokens and save their statistics."""
+        matrix = x.contiguous().view(-1, x.shape[-1])
+        out, mean, rsigma = apply_normalization(
+            matrix,
+            None,
+            gamma,
+            beta,
+            module.eps,
+            None,
+            x.dtype,
+            module.normalization,
+            sm_margin,
+            module.zero_centered_gamma,
+        )
+        ctx.save_for_backward(matrix, gamma, mean, rsigma)
+        ctx.zero_centered_gamma = module.zero_centered_gamma
+        ctx.sm_margin = module.bwd_ln_sm_margin
+        return out.view_as(x)
+
+    @staticmethod
+    def backward(ctx, dz):
+        """Differentiate the local normalization using its forward statistics."""
+        x, gamma, mean, rsigma = ctx.saved_tensors
+        grad = dz.contiguous().view_as(x)
+        if mean is None:
+            dx, dg = tex.rmsnorm_bwd(grad, x, rsigma, gamma, ctx.sm_margin, ctx.zero_centered_gamma)
+            db = None
+        else:
+            dx, dg, db = tex.layernorm_bwd(
+                grad, x, mean, rsigma, gamma, ctx.sm_margin, ctx.zero_centered_gamma
+            )
+        return dx.view_as(dz), dg, db, None, None
+
+
+def _norm_supported(module, inp):
+    if module.normalization == "RMSNorm" and module.layer_norm_bias is None:
+        params = (module.layer_norm_weight,)
+    elif module.normalization == "LayerNorm":
+        params = (module.layer_norm_weight, module.layer_norm_bias)
+    else:
+        return False
+    return all(
+        type(p) is torch.nn.Parameter  # pylint: disable=unidiomatic-typecheck
+        and not is_distributed_weight(p)
+        and p.dtype == inp.dtype == torch.bfloat16
+        and p.device == inp.device
+        and p.shape == (module.in_features,)
+        and p.is_contiguous()
+        for p in params
+    )
+
+
+def linear_with_cp_a2a(module, inp, projection):
+    """Project using the parameters of a native, bias-free Linear."""
+    if type(module) is not Linear:  # pylint: disable=unidiomatic-typecheck
+        raise ValueError("CP projection requires a native Linear")
+    projection.validate(module, inp)
+    return _Projection.apply(inp, module.weight, projection)
+
+
+def layernorm_linear_with_cp_a2a(module, inp, projection):
+    """Return projected and normalized activations in their respective layouts."""
+    # pylint: disable-next=unidiomatic-typecheck
+    if type(module) is not LayerNormLinear or not projection.peer:
+        raise ValueError("Normalized CP projection requires LayerNormLinear and a QKV descriptor")
+    projection.validate(module, inp)
+    margin = module.fwd_ln_sm_margin if torch.is_grad_enabled() else module.inf_ln_sm_margin
+    z = _LocalNorm.apply(inp, module.layer_norm_weight, module.layer_norm_bias, module, margin)
+    return _Projection.apply(z, module.weight, projection), z

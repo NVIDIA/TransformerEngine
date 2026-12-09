@@ -48,11 +48,20 @@ torch.cuda.manual_seed(seed)
 
 
 @pytest.mark.parametrize(
-    "world_size,gqa", [(2, False), (4, False), (8, False), (2, True), (8, True)]
+    "world_size,worker,trusted",
+    [
+        (world_size, worker, trusted)
+        for trusted in (False, True)
+        for worker, sizes in (
+            ("projection_cp_fusion", (2, 4, 8)),
+            ("projection_cp_fusion_gqa", (2, 8)),
+        )
+        for world_size in sizes
+    ]
+    + [(2, "projection_cp_fusion_linear", False), (2, "projection_cp_fusion_sites", False)],
 )
-@pytest.mark.parametrize("trusted", [False, True])
-def test_mha_with_megaup(world_size, trusted, gqa):
-    """Validate packed rectangular projection fusion with the real optional kernels."""
+def test_mha_with_projection_cp_fusion(world_size, worker, trusted):
+    """Validate context-parallel projection fusion with the optional kernels."""
     if importlib.util.find_spec("mega_up") is None:
         pytest.skip("Optional mega_up package is not installed")
     if torch.cuda.device_count() < world_size or torch.cuda.get_device_capability()[0] != 10:
@@ -64,15 +73,18 @@ def test_mha_with_megaup(world_size, trusted, gqa):
         "--standalone",
         f"--nproc-per-node={world_size}",
         str(_current_file.with_name("run_attention_with_cp.py")),
-        "megaup-gqa" if gqa else "megaup",
+        worker,
     ]
+    env = {**os.environ, "NVTE_MHA_PROJECTION_CP_FUSION_TRUSTED": str(int(trusted))}
+    if worker == "projection_cp_fusion_sites":
+        env.update(NVTE_FLASH_ATTN="0", NVTE_FUSED_ATTN="1", NVTE_UNFUSED_ATTN="0")
     result = subprocess.run(
         command,
         capture_output=True,
         text=True,
         timeout=900,
         check=False,
-        env={**os.environ, "NVTE_MHA_MEGAUP_TRUSTED": str(int(trusted))},
+        env=env,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 

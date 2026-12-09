@@ -21,6 +21,7 @@ from transformer_engine.pytorch.utils import (
     get_default_init_method,
 )
 from transformer_engine.pytorch.constants import (
+    _FusionSites,
     AttnTypes,
     AttnBiasTypes,
     CPLoadBalancingStrategy,
@@ -368,7 +369,8 @@ class MultiheadAttention(torch.nn.Module):
             qk_norm_type, qk_norm_eps, device, seq_length, micro_batch_size, params_dtype
         )
 
-        self._gemm_cp_fusion_enabled = os.getenv("NVTE_MHA_MEGAUP", "0") == "1"
+        self._projection_cp_fusion_sites = _FusionSites.ALL
+        self._projection_cp_fusion_enabled = os.getenv("NVTE_MHA_PROJECTION_CP_FUSION", "0") == "1"
 
         qkv_parallel_mode = "column" if set_parallel_mode else None
 
@@ -652,6 +654,31 @@ class MultiheadAttention(torch.nn.Module):
             "Supported types: ['L2Normalization', 'RMSNorm', 'LayerNorm']"
         )
 
+    def set_projection_cp_fusion_sites(
+        self,
+        *,
+        qkv_fprop: bool = True,
+        proj_fprop: bool = True,
+        proj_dgrad: bool = True,
+        qkv_dgrad: bool = True,
+    ) -> None:
+        """Choose fused forward and input-gradient sites for the QKV and output projections.
+
+        Set the same choices on every CP rank before a batch. They persist until changed.
+        False uses separate GEMM and all-to-all at that site. Each backward uses its
+        forward's choices. Trusted mode requires fixed choices for its contract.
+        """
+        if not all(
+            isinstance(flag, bool) for flag in (qkv_fprop, proj_fprop, proj_dgrad, qkv_dgrad)
+        ):
+            raise TypeError("Projection CP fusion switches must be booleans")
+        self._projection_cp_fusion_sites = (
+            (_FusionSites.QKV_FWD if qkv_fprop else 0)
+            | (_FusionSites.PROJ_FWD if proj_fprop else 0)
+            | (_FusionSites.PROJ_DGRAD if proj_dgrad else 0)
+            | (_FusionSites.QKV_DGRAD if qkv_dgrad else 0)
+        )
+
     def set_tensor_parallel_group(self, tp_group: Union[dist_group_type, None]) -> None:
         """
         Set the tensor parallel group for the given
@@ -904,15 +931,15 @@ class MultiheadAttention(torch.nn.Module):
             core_attention_bias_type in AttnBiasTypes
         ), f"core_attention_bias_type {core_attention_bias_type} is not supported!"
 
-        gemm_cp_fusion_plan = None
+        projection_ops = None
+        projection_cp_fusion_plan = None
         # All opted-in CP ranks enter planning, including ranks with native projections.
-        if self._gemm_cp_fusion_enabled:
-            from ._cp_a2a_projection import cp_a2a_layernorm_linear, cp_a2a_linear
-            from ._megaup import prepare_megaup
+        if self._projection_cp_fusion_enabled:
+            from . import fused_projection_cp as projection_ops
 
             # Keep the ordinary MHA flow; only projection boundaries and local
             # attention dimensions change for the supported CP contract.
-            gemm_cp_fusion_plan = prepare_megaup(
+            projection_cp_fusion_plan = projection_ops.prepare_projection_cp_fusion(
                 self,
                 hidden_states,
                 eligible_call=(
@@ -944,8 +971,8 @@ class MultiheadAttention(torch.nn.Module):
                 max_seqlen_q=max_seqlen_q,
                 max_seqlen_kv=max_seqlen_kv,
             )
-            if gemm_cp_fusion_plan is not None:
-                max_seqlen_q, max_seqlen_kv = gemm_cp_fusion_plan.maxima
+            if projection_cp_fusion_plan is not None:
+                max_seqlen_q, max_seqlen_kv = projection_cp_fusion_plan.maxima
                 pad_between_seqs = False
 
         # =================================================
@@ -1039,17 +1066,19 @@ class MultiheadAttention(torch.nn.Module):
         if self.attention_type == "self":
             # Attention heads [sq, b, h] --> [sq, b, ng * (np/ng + 2) * hn]
             qkv = self.layernorm_qkv if self.input_layernorm else self.qkv
-            if gemm_cp_fusion_plan is not None:
-                rows = gemm_cp_fusion_plan.local_rows(hidden_states)
+            if projection_cp_fusion_plan is not None:
+                rows = projection_cp_fusion_plan.local_rows(hidden_states)
                 if self.input_layernorm:
-                    mixed_x_layer, normalized = cp_a2a_layernorm_linear(
-                        qkv, rows, gemm_cp_fusion_plan.peer
+                    mixed_x_layer, normalized = projection_ops.layernorm_linear_with_cp_a2a(
+                        qkv, rows, projection_cp_fusion_plan.peer
                     )
                     if self.return_layernorm_output:
-                        layernorm_output = gemm_cp_fusion_plan.restore_output(normalized)
+                        layernorm_output = projection_cp_fusion_plan.restore_output(normalized)
                 else:
-                    mixed_x_layer = cp_a2a_linear(qkv, rows, gemm_cp_fusion_plan.peer)
-                mixed_x_layer = gemm_cp_fusion_plan.global_order(mixed_x_layer)
+                    mixed_x_layer = projection_ops.linear_with_cp_a2a(
+                        qkv, rows, projection_cp_fusion_plan.peer
+                    )
+                mixed_x_layer = projection_cp_fusion_plan.global_order(mixed_x_layer)
             else:
                 mixed_x_layer = qkv(
                     hidden_states,
@@ -1059,11 +1088,13 @@ class MultiheadAttention(torch.nn.Module):
                 if self.input_layernorm and self.return_layernorm_output:
                     mixed_x_layer, layernorm_output = mixed_x_layer
 
-            # MegaUP emits complete KV groups (queries, K, V) for this rank.
+            # The exchanged projection contains complete KV groups (queries, K, V) for this rank.
             local_gqa_groups = self.num_gqa_groups_per_partition // (
-                gemm_cp_fusion_plan.cp if gemm_cp_fusion_plan is not None else 1
+                projection_cp_fusion_plan.cp if projection_cp_fusion_plan is not None else 1
             )
-            effective_interleaved = gemm_cp_fusion_plan is not None or self.qkv_weight_interleaved
+            effective_interleaved = (
+                projection_cp_fusion_plan is not None or self.qkv_weight_interleaved
+            )
             num_queries_per_key_value = (
                 self.num_attention_heads_per_partition // self.num_gqa_groups_per_partition
             )
@@ -1268,8 +1299,8 @@ class MultiheadAttention(torch.nn.Module):
                 self.qkv_format,
                 fused=True,
                 cu_seqlens=rotary_pos_cu_seq_lens_q,
-                cp_size=1 if gemm_cp_fusion_plan is not None else self.cp_size,
-                cp_rank=0 if gemm_cp_fusion_plan is not None else self.cp_rank,
+                cp_size=1 if projection_cp_fusion_plan is not None else self.cp_size,
+                cp_rank=0 if projection_cp_fusion_plan is not None else self.cp_rank,
                 start_positions=sequence_start_positions,
                 interleaved=self.rotary_pos_interleaved,
             )
@@ -1279,8 +1310,8 @@ class MultiheadAttention(torch.nn.Module):
                 self.qkv_format,
                 fused=True,
                 cu_seqlens=rotary_pos_cu_seq_lens_kv,
-                cp_size=1 if gemm_cp_fusion_plan is not None else self.cp_size,
-                cp_rank=0 if gemm_cp_fusion_plan is not None else self.cp_rank,
+                cp_size=1 if projection_cp_fusion_plan is not None else self.cp_size,
+                cp_rank=0 if projection_cp_fusion_plan is not None else self.cp_rank,
                 start_positions=sequence_start_positions,
                 interleaved=self.rotary_pos_interleaved,
             )
@@ -1328,8 +1359,8 @@ class MultiheadAttention(torch.nn.Module):
             kv_layer=packed_kv_layer,
             qkv_interleave_dim=packed_interleave_dim,
             cp_external_exchange=(
-                (gemm_cp_fusion_plan.to_sequence, gemm_cp_fusion_plan.to_rank)
-                if gemm_cp_fusion_plan is not None
+                (projection_cp_fusion_plan.to_sequence, projection_cp_fusion_plan.to_rank)
+                if projection_cp_fusion_plan is not None
                 else None
             ),
         )
@@ -1337,9 +1368,11 @@ class MultiheadAttention(torch.nn.Module):
         # ===================
         # Output. [sq, b, h]
         # ===================
-        if gemm_cp_fusion_plan is not None:
-            attention_output = cp_a2a_linear(self.proj, context_layer, gemm_cp_fusion_plan.pull)
-            attention_output = gemm_cp_fusion_plan.restore_output(attention_output)
+        if projection_cp_fusion_plan is not None:
+            attention_output = projection_ops.linear_with_cp_a2a(
+                self.proj, context_layer, projection_cp_fusion_plan.pull
+            )
+            attention_output = projection_cp_fusion_plan.restore_output(attention_output)
             attention_bias = None
         else:
             projection_output = self.proj(

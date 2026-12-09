@@ -12,6 +12,16 @@ import torch.distributed
 import transformer_engine_torch as tex
 
 
+class _FusionSites(enum.IntFlag):
+    """Internal route bits for CP projection forward and input gradients."""
+
+    QKV_FWD = 1
+    PROJ_FWD = 2
+    PROJ_DGRAD = 4
+    QKV_DGRAD = 8
+    ALL = QKV_FWD | PROJ_FWD | PROJ_DGRAD | QKV_DGRAD
+
+
 class CPLoadBalancingStrategy(enum.Enum):
     """Token partition strategy for context-parallel attention.
 
