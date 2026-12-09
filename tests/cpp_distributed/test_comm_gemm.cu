@@ -44,7 +44,6 @@ void ReferenceGemm(NVTETensor a, NVTETensor b, NVTETensor d, NVTETensor bias,
     config.set_with_gelu_epilogue(with_gelu);
   }
   config.set_epilogue_aux_tensor(pre_gelu_out);
-  config.set_use_split_accumulator(true);
   const float alpha = 1.0f;
   const float beta = accumulate ? 1.0f : 0.0f;
   nvte_cublas_gemm(transa, transb, &alpha, a, b, &beta, accumulate ? d : nullptr, d, workspace,
