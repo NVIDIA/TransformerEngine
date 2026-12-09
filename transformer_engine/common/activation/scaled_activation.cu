@@ -19,6 +19,7 @@
 #include <type_traits>
 
 #include "../common.h"
+#include "../util/cuda_runtime.h"
 #include "../util/math.h"
 #include "./scaled_activation.h"
 
@@ -119,11 +120,19 @@ struct ActiveRows {
   const int64_t *active_elements = nullptr;
   size_t row_size = 1;
 
+  // The number of rows covered, out of `rows`.
   __device__ __forceinline__ size_t bound(const size_t rows) const {
     if (active_elements == nullptr) {
       return rows;
     }
     return min(rows, static_cast<size_t>(__ldg(active_elements)) / row_size);
+  }
+
+  // Whether `row` is covered. Unlike bound, this takes no 64-bit division, which a CTA that
+  // handles a single row would otherwise pay before it touches any data.
+  __device__ __forceinline__ bool contains(const size_t row) const {
+    return active_elements == nullptr ||
+           (row + 1) * row_size <= static_cast<size_t>(__ldg(active_elements));
   }
 };
 
@@ -131,8 +140,10 @@ struct ActiveRows {
 // Gated kernels
 // ---------------------------------------------------------------------------
 
-template <int nvec, typename InputT, typename ScaleT, typename OutputT, typename ParamOP,
-          float (*ActOP)(float, const ParamOP &)>
+// With kBoundedRows, a kernel covers only the rows of active_rows. Dense launches instantiate
+// kBoundedRows = false and never read the bound.
+template <int nvec, bool kBoundedRows, typename InputT, typename ScaleT, typename OutputT,
+          typename ParamOP, float (*ActOP)(float, const ParamOP &)>
 __global__ void __launch_bounds__(kThreads, 4)
     scaled_gated_forward_kernel(const InputT *__restrict__ input,
                                 const ScaleT *__restrict__ act_scales, OutputT *__restrict__ output,
@@ -140,7 +151,8 @@ __global__ void __launch_bounds__(kThreads, 4)
                                 const size_t hidden, const size_t segment_size,
                                 const size_t num_segments, const size_t num_vectors_per_segment,
                                 const ParamOP param) {
-  const size_t total_vectors = active_rows.bound(rows) * num_segments * num_vectors_per_segment;
+  const size_t total_vectors =
+      (kBoundedRows ? active_rows.bound(rows) : rows) * num_segments * num_vectors_per_segment;
   for (size_t tid = blockIdx.x * blockDim.x + threadIdx.x; tid < total_vectors;
        tid += gridDim.x * blockDim.x) {
     const size_t vector_idx = tid % num_vectors_per_segment;
@@ -168,8 +180,8 @@ __global__ void __launch_bounds__(kThreads, 4)
   }
 }
 
-template <int nvec, bool ComputeScaleGrad, typename GradT, typename InputT, typename ScaleT,
-          typename OutputT, typename GradScaleT, typename ParamOP,
+template <int nvec, bool ComputeScaleGrad, bool kBoundedRows, typename GradT, typename InputT,
+          typename ScaleT, typename OutputT, typename GradScaleT, typename ParamOP,
           float (*ActOP)(float, const ParamOP &), float (*DActOP)(float, const ParamOP &)>
 __global__ void __launch_bounds__(kReductionThreads, 4)
     scaled_gated_backward_kernel(const GradT *__restrict__ grad_output,
@@ -182,8 +194,11 @@ __global__ void __launch_bounds__(kReductionThreads, 4)
                                  const size_t num_vectors_per_segment, const ParamOP param) {
   __shared__ float smem[kReductionWarps];
   const size_t row = blockIdx.x;
-  if (row >= active_rows.bound(rows)) {
-    return;
+  (void)rows;
+  if constexpr (kBoundedRows) {
+    if (!active_rows.contains(row)) {
+      return;
+    }
   }
   float scale_grad = 0.0f;
   const float scale = static_cast<float>(act_scales[row]);
@@ -426,7 +441,23 @@ ActiveRows grouped_active_rows(const GroupedTensor *groups, const char *api_name
           groups->logical_shape.data[1]};
 }
 
-template <typename ParamOP, float (*ActOP)(float, const ParamOP &)>
+// Grid of a launch: a full grid, or for rows bounded on the device, one wave of CTAs that loop
+// over the rows. Each of those CTAs reads the bound once, where the full grid's short CTAs would
+// each wait for it before touching any data.
+template <typename Kernel>
+int launch_grid(const ActiveRows &active_rows, const Kernel kernel, const int threads,
+                const size_t full_grid) {
+  if (active_rows.active_elements == nullptr) {
+    return static_cast<int>(full_grid);
+  }
+  int blocks_per_sm = 0;
+  NVTE_CHECK_CUDA(
+      cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, threads, 0));
+  const size_t wave = static_cast<size_t>(std::max(blocks_per_sm, 1)) * cuda::sm_count();
+  return static_cast<int>(std::min(full_grid, wave));
+}
+
+template <bool kBoundedRows, typename ParamOP, float (*ActOP)(float, const ParamOP &)>
 void scaled_gated_forward(const SimpleTensor &input, const SimpleTensor &act_scales,
                           const SimpleTensor &output, const size_t rows, const size_t hidden,
                           const ActiveRows active_rows, const ParamOP &param,
@@ -449,18 +480,20 @@ void scaled_gated_forward(const SimpleTensor &input, const SimpleTensor &act_sca
         const size_t num_vectors =
             use_vector ? get_num_aligned_elements(input_ptr, segment_size, nvec, sizeof(InputT))
                        : segment_size;
-        const int blocks = static_cast<int>(std::min<size_t>(
-            DIVUP(rows * num_segments * num_vectors, static_cast<size_t>(kThreads)), 65535));
+        const size_t full_grid = std::min<size_t>(
+            DIVUP(rows * num_segments * num_vectors, static_cast<size_t>(kThreads)), 65535);
         if (use_vector) {
-          scaled_gated_forward_kernel<nvec, InputT, ScaleT, OutputT, ParamOP, ActOP>
-              <<<blocks, kThreads, 0, stream>>>(input_ptr, scale_ptr, output_ptr, rows, active_rows,
-                                                hidden, segment_size, num_segments, num_vectors,
-                                                param);
+          auto kernel = scaled_gated_forward_kernel<nvec, kBoundedRows, InputT, ScaleT, OutputT,
+                                                    ParamOP, ActOP>;
+          kernel<<<launch_grid(active_rows, kernel, kThreads, full_grid), kThreads, 0, stream>>>(
+              input_ptr, scale_ptr, output_ptr, rows, active_rows, hidden, segment_size,
+              num_segments, num_vectors, param);
         } else {
-          scaled_gated_forward_kernel<1, InputT, ScaleT, OutputT, ParamOP, ActOP>
-              <<<blocks, kThreads, 0, stream>>>(input_ptr, scale_ptr, output_ptr, rows, active_rows,
-                                                hidden, segment_size, num_segments, segment_size,
-                                                param);
+          auto kernel =
+              scaled_gated_forward_kernel<1, kBoundedRows, InputT, ScaleT, OutputT, ParamOP, ActOP>;
+          kernel<<<launch_grid(active_rows, kernel, kThreads, full_grid), kThreads, 0, stream>>>(
+              input_ptr, scale_ptr, output_ptr, rows, active_rows, hidden, segment_size,
+              num_segments, segment_size, param);
         }
       });
     });
@@ -468,7 +501,7 @@ void scaled_gated_forward(const SimpleTensor &input, const SimpleTensor &act_sca
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
-template <typename ParamOP, float (*ActOP)(float, const ParamOP &),
+template <bool kBoundedRows, typename ParamOP, float (*ActOP)(float, const ParamOP &),
           float (*DActOP)(float, const ParamOP &)>
 void scaled_gated_backward(const SimpleTensor &grad_output, const SimpleTensor &input,
                            const SimpleTensor &act_scales, const SimpleTensor &grad_input,
@@ -500,14 +533,14 @@ void scaled_gated_backward(const SimpleTensor &grad_output, const SimpleTensor &
           const int reduction_threads = choose_reduction_threads(num_segments * num_vectors);
           if (grad_act_scales == nullptr) {
             if (use_vector) {
-              scaled_gated_backward_kernel<nvec, false, GradT, InputT, ScaleT, OutputT, OutputT,
-                                           ParamOP, ActOP, DActOP>
+              scaled_gated_backward_kernel<nvec, false, kBoundedRows, GradT, InputT, ScaleT,
+                                           OutputT, OutputT, ParamOP, ActOP, DActOP>
                   <<<static_cast<int>(rows), reduction_threads, 0, stream>>>(
                       grad_ptr, input_ptr, scale_ptr, grad_input_ptr, nullptr, rows, active_rows,
                       hidden, segment_size, num_segments, num_vectors, param);
             } else {
-              scaled_gated_backward_kernel<1, false, GradT, InputT, ScaleT, OutputT, OutputT,
-                                           ParamOP, ActOP, DActOP>
+              scaled_gated_backward_kernel<1, false, kBoundedRows, GradT, InputT, ScaleT, OutputT,
+                                           OutputT, ParamOP, ActOP, DActOP>
                   <<<static_cast<int>(rows), reduction_threads, 0, stream>>>(
                       grad_ptr, input_ptr, scale_ptr, grad_input_ptr, nullptr, rows, active_rows,
                       hidden, segment_size, num_segments, segment_size, param);
@@ -516,14 +549,14 @@ void scaled_gated_backward(const SimpleTensor &grad_output, const SimpleTensor &
             TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(grad_act_scales->dtype, GradScaleT, {
               auto grad_act_scales_ptr = reinterpret_cast<GradScaleT *>(grad_act_scales->dptr);
               if (use_vector) {
-                scaled_gated_backward_kernel<nvec, true, GradT, InputT, ScaleT, OutputT, GradScaleT,
-                                             ParamOP, ActOP, DActOP>
+                scaled_gated_backward_kernel<nvec, true, kBoundedRows, GradT, InputT, ScaleT,
+                                             OutputT, GradScaleT, ParamOP, ActOP, DActOP>
                     <<<static_cast<int>(rows), reduction_threads, 0, stream>>>(
                         grad_ptr, input_ptr, scale_ptr, grad_input_ptr, grad_act_scales_ptr, rows,
                         active_rows, hidden, segment_size, num_segments, num_vectors, param);
               } else {
-                scaled_gated_backward_kernel<1, true, GradT, InputT, ScaleT, OutputT, GradScaleT,
-                                             ParamOP, ActOP, DActOP>
+                scaled_gated_backward_kernel<1, true, kBoundedRows, GradT, InputT, ScaleT, OutputT,
+                                             GradScaleT, ParamOP, ActOP, DActOP>
                     <<<static_cast<int>(rows), reduction_threads, 0, stream>>>(
                         grad_ptr, input_ptr, scale_ptr, grad_input_ptr, grad_act_scales_ptr, rows,
                         active_rows, hidden, segment_size, num_segments, segment_size, param);
@@ -556,8 +589,9 @@ void launch_scaled_gated_forward(const NVTETensor nvte_input, const NVTETensor n
   size_t hidden = 0;
   check_gated_forward_tensors(input, act_scales, output, glu_interleave_size, api_name, &rows,
                               &hidden);
-  scaled_gated_forward<ParamOP, ActOP>(input->data, act_scales->data, output->data, rows, hidden,
-                                       ActiveRows{}, param, glu_interleave_size, stream);
+  scaled_gated_forward<false, ParamOP, ActOP>(input->data, act_scales->data, output->data, rows,
+                                              hidden, ActiveRows{}, param, glu_interleave_size,
+                                              stream);
 }
 
 template <typename ParamOP, float (*ActOP)(float, const ParamOP &),
@@ -577,7 +611,7 @@ void launch_scaled_gated_backward(const NVTETensor nvte_grad_output, const NVTET
   size_t hidden = 0;
   check_gated_backward_tensors(grad_output, input, act_scales, grad_input, grad_act_scales,
                                glu_interleave_size, api_name, &rows, &hidden);
-  scaled_gated_backward<ParamOP, ActOP, DActOP>(
+  scaled_gated_backward<false, ParamOP, ActOP, DActOP>(
       grad_output->data, input->data, act_scales->data, grad_input->data,
       grad_act_scales == nullptr ? nullptr : &grad_act_scales->data, rows, hidden, ActiveRows{},
       param, glu_interleave_size, stream);
@@ -597,9 +631,9 @@ void launch_group_scaled_gated_forward(const NVTEGroupedTensor nvte_input,
   NVTE_CHECK(output_rows == rows && input_cols == 2 * hidden, api_name,
              ": input must be [N, 2H] and output [N, H].");
   NVTE_CHECK(act_scales->numel() == rows, api_name, ": act_scales must have one value per row.");
-  scaled_gated_forward<ParamOP, ActOP>(input->data, act_scales->data, output->data, rows, hidden,
-                                       grouped_active_rows(output, api_name), param,
-                                       /*glu_interleave_size=*/0, stream);
+  scaled_gated_forward<true, ParamOP, ActOP>(input->data, act_scales->data, output->data, rows,
+                                             hidden, grouped_active_rows(output, api_name), param,
+                                             /*glu_interleave_size=*/0, stream);
 }
 
 template <typename ParamOP, float (*ActOP)(float, const ParamOP &),
@@ -630,7 +664,7 @@ void launch_group_scaled_gated_backward(const NVTEGroupedTensor nvte_grad_output
     NVTE_CHECK(grad_act_scales->numel() == rows, api_name,
                ": grad_act_scales must have one value per row.");
   }
-  scaled_gated_backward<ParamOP, ActOP, DActOP>(
+  scaled_gated_backward<true, ParamOP, ActOP, DActOP>(
       grad_output->data, input->data, act_scales->data, grad_input->data,
       grad_act_scales == nullptr ? nullptr : &grad_act_scales->data, rows, hidden,
       grouped_active_rows(grad_input, api_name), param, /*glu_interleave_size=*/0, stream);
