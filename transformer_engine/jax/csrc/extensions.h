@@ -23,6 +23,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -54,7 +55,6 @@ struct GemmConfig {
   int64_t rhs_axis_boundary;
   bool lhs_transposed;
   bool rhs_transposed;
-  bool use_split_accumulator;
 };
 
 struct GroupedGemmV2Config {
@@ -152,6 +152,8 @@ XLA_FFI_DECLARE_HANDLER_SYMBOL(ScaledUpperTriangMaskedSoftmaxBackwardHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(ScaledUpperTriangMaskedSoftmaxBackwardInitializeHandler);
 
 // Attention
+std::string RebuildCudnnAttentionPlan(std::string_view description);
+void RegisterCudnnGraph(int64_t hash0, int64_t hash1, std::string serialized_graph);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(CudnnGraphHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(CudnnGraphInitializeHandler);
 
@@ -240,8 +242,7 @@ XLA_FFI_REGISTER_STRUCT_ATTR_DECODING(
     ::xla::ffi::StructMember<int64_t>("lhs_axis_boundary"),
     ::xla::ffi::StructMember<int64_t>("rhs_axis_boundary"),
     ::xla::ffi::StructMember<bool>("lhs_transposed"),
-    ::xla::ffi::StructMember<bool>("rhs_transposed"),
-    ::xla::ffi::StructMember<bool>("use_split_accumulator"));
+    ::xla::ffi::StructMember<bool>("rhs_transposed"));
 
 XLA_FFI_REGISTER_STRUCT_ATTR_DECODING(
     transformer_engine::jax::GroupedGemmV2Config, ::xla::ffi::StructMember<bool>("lhs_is_trans"),
