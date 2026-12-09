@@ -9,8 +9,15 @@ import os
 import time
 
 from .case import Case, CaseSkip, axis_value
-from .device import synchronize
+from .device import profiler_start, profiler_stop, synchronize
 from .distributed import launch
+from .profiling import (
+    KernelCapture,
+    external_profiler_attached,
+    kernel_stats,
+    trace_filename,
+    write_trace,
+)
 from .timing import TIMING_METHOD, WallClockSampler, timing_stats
 
 
@@ -64,8 +71,9 @@ def _verify_once(case, state) -> None:
     case.verify(actual, expected)
 
 
-def run_benchmark_point(case, settings, pyfuncitem) -> list[dict]:
-    """Gate once on correctness, then time evaluate and optionally reference."""
+def run_benchmark_point(case, settings, pyfuncitem, profile_now) -> list[dict]:
+    """Gate once on correctness, then time evaluate and optionally reference, and profile
+    them right after if ``profile_now``."""
     current = launch()
     state = (
         case.dist_init(
@@ -114,6 +122,8 @@ def run_benchmark_point(case, settings, pyfuncitem) -> list[dict]:
                 state,
             )
             records.append(record)
+        if profile_now:
+            state = profile_point(case, settings, records, state)
         return records
     finally:
         if case.dist_clean is not None:
@@ -141,6 +151,9 @@ def _time_variant(
             case.reset(state)
     synchronize()
 
+    # The range lets an external profiler (nsys --capture-range=cudaProfilerApi) capture
+    # exactly the timed iterations; with none attached it does nothing.
+    profiler_start()
     sampler = WallClockSampler(inner)
     samples_ms = []
     start = time.perf_counter()
@@ -157,6 +170,7 @@ def _time_variant(
             # Finish any device work reset enqueued before the next sample starts its clock.
             synchronize()
     synchronize()
+    profiler_stop()
 
     stats = timing_stats(samples_ms)
     record.update(
@@ -175,6 +189,58 @@ def _time_variant(
         }
     )
     return record, state
+
+
+def profile_point(case, settings, records, state=None):
+    """Profile each timed variant of a point in a pass of its own, adding its kernels to its
+    record, and return the state."""
+    if external_profiler_attached():
+        # In-process CUPTI cannot run under nsys or ncu; they capture the timed loop's
+        # profiler range instead.
+        for record in records:
+            record.update(profiler="external", kernels=None, kernel_trace=None)
+        return state
+    functions = {"evaluation": case.evaluate, "reference": case.reference}
+    for record in records:
+        state = case.setup(state)
+        record.update(_kernel_fields(case, settings, record, functions[record["variant"]], state))
+    return state
+
+
+def _kernel_fields(case, settings, record, function, state) -> dict:
+    """Profile ``function`` and describe the kernels it launched for ``record``."""
+    inner = record["inner_iterations"]
+    launches = _profile_variant(case, settings, function, inner, state)
+    if not launches:
+        raise RuntimeError(
+            f"{record['node_id']}: profiling the {record['variant']} variant captured no GPU"
+            " kernel launched by it."
+        )
+    trace = f"profiles/{trace_filename(record['case_id'], record['variant'], record['rank'])}"
+    write_trace(settings["report_dir"] / trace, launches)
+    return {
+        "profiler": "cupti",
+        "kernels": kernel_stats(launches, settings["iterations"] * inner),
+        "kernel_trace": trace,
+    }
+
+
+def _profile_variant(case, settings, function, inner, state) -> list:
+    """Repeat the timed loop under CUPTI, attributing to each call the kernels it launched."""
+    with KernelCapture() as capture:
+        for _ in range(settings["iterations"]):
+            if case.barrier is not None:
+                case.barrier(state)
+                synchronize()
+            with capture.window():
+                output = None
+                for _ in range(inner):
+                    output = function(state)
+                synchronize(output)
+            if case.reset is not None:
+                case.reset(state)
+                synchronize()
+        return capture.finish()
 
 
 def _metrics(case, median_ms):
@@ -215,6 +281,10 @@ def _base_record(pyfuncitem, variant, precondition_verified):
         "rank": None if current is None else current.rank,
         "world_size": world,
         "precondition_verified": precondition_verified,
+        # Filled by profile_point once the point's process has finished all its timing.
+        "profiler": None,
+        "kernels": None,
+        "kernel_trace": None,
         "tags": [],
         "unit_test": pyfuncitem.nodeid,
         "source": pyfuncitem.module.__name__,

@@ -12,6 +12,7 @@ from typing import Any
 import warnings
 
 import pytest
+from _pytest.runner import runtestprotocol
 
 from .artifacts import record_key, write_run_artifacts
 from .case import Case, CaseSkip
@@ -26,7 +27,8 @@ from .decorator import (
 )
 from .device import build_architectures, cuda_available, device_architecture
 from .distributed import LAUNCH_ENV, launch, run_across_ranks
-from .runner import run_benchmark_point, run_correctness
+from .profiling import cupti_available, external_profiler_attached
+from .runner import profile_point, run_benchmark_point, run_correctness
 from .timing import TIMING_METHOD
 
 
@@ -181,6 +183,12 @@ def _guard_benchmark_collection(config, kept, suppressed, unmatched) -> None:
         raise pytest.UsageError(
             "--nvte-benchmark requires a CUDA device reachable through cuda-python; none is "
             "available. Install cuda-python (the 'test' extra) or drop --nvte-benchmark."
+        )
+
+    if not cupti_available():
+        raise pytest.UsageError(
+            "--nvte-benchmark requires cupti-python to profile kernels; it is not installed."
+            " Install the 'test' extra or drop --nvte-benchmark."
         )
 
     _guard_build_architecture()
@@ -350,6 +358,12 @@ def pytest_pyfunc_call(pyfuncitem):
     if not isinstance(case, Case):
         return _dispose_of_non_case(pyfuncitem, case)
 
+    if getattr(pyfuncitem.config, "_benchmarkable_profiling", False):
+        profile_point(
+            case, benchmark_settings(pyfuncitem.config), _pending(pyfuncitem.config)[pyfuncitem]
+        )
+        return True
+
     _check_rank_is_running_its_own_test(pyfuncitem)
     # Launch on dist_init, not on num_gpus: a one-rank distributed Case is a legitimate
     # way to debug, and running it in-process would call dist_init with no rank
@@ -367,12 +381,48 @@ def pytest_pyfunc_call(pyfuncitem):
         return True
 
     settings = benchmark_settings(pyfuncitem.config)
+    # CUPTI perturbs every timed sample taken after it in the same process. A spawned rank
+    # times only this point, and under an external profiler nothing is captured here, so
+    # both profile it right away; this process profiles it once all its timing is done.
+    profile_now = launch() is not None or external_profiler_attached()
     try:
-        records = run_benchmark_point(case, settings, pyfuncitem)
+        records = run_benchmark_point(case, settings, pyfuncitem, profile_now)
     except CaseSkip as exc:
         pytest.skip(str(exc))
     _store_records(pyfuncitem, records)
+    if not profile_now:
+        _pending(pyfuncitem.config)[pyfuncitem] = records
     return True
+
+
+def _pending(config) -> dict:
+    """Timed points awaiting the profiling pass, mapped to their records."""
+    pending = getattr(config, "_benchmarkable_pending", None)
+    if pending is None:
+        pending = {}
+        config._benchmarkable_pending = pending  # pylint: disable=protected-access
+    return pending
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtestloop(session):
+    """Profile the session's timed points once all of them have been timed."""
+    result = yield
+    items = list(_pending(session.config))
+    session.config._benchmarkable_profiling = True  # pylint: disable=protected-access
+    for item, nextitem in zip(items, items[1:] + [None]):
+        if session.shouldfail or session.shouldstop:
+            break
+        # Reports already went out for the timing pass; only a failure here adds one.
+        reports = runtestprotocol(item, log=False, nextitem=nextitem)
+        if any(report.failed for report in reports):
+            for report in reports:
+                item.ihook.pytest_runtest_logreport(report=report)
+            # A failed point keeps no records, wherever it failed.
+            failed = {id(record) for record in _pending(session.config)[item]}
+            store = _record_store(session.config)
+            store[:] = [record for record in store if id(record) not in failed]
+    return result
 
 
 def _check_rank_is_running_its_own_test(pyfuncitem) -> None:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import socket
 import subprocess
 import sys
@@ -229,15 +230,19 @@ def _rank_skip_reason(work, world) -> str | None:
     return None
 
 
-def _collect_records(report_root, world) -> list:
-    """Read every rank's benchmark records, requiring a report from each."""
+def _collect_records(report_root, world, report_dir) -> list:
+    """Read every rank's benchmark records, requiring a report from each, and copy each
+    rank's kernel traces into ``report_dir``, where its records' paths point."""
     records = []
     for index in range(world):
-        report = report_root / f"rank{index}" / "benchmark_report.json"
+        rank_dir = report_root / f"rank{index}"
+        report = rank_dir / "benchmark_report.json"
         if not report.exists():
             raise AssertionError(f"rank {index} ran this test but wrote no benchmark report.")
         with report.open("r", encoding="utf-8") as handle:
             records.extend(json.load(handle).get("records", []))
+        if (rank_dir / "profiles").is_dir():
+            shutil.copytree(rank_dir / "profiles", report_dir / "profiles", dirs_exist_ok=True)
     return records
 
 
@@ -288,4 +293,4 @@ def run_across_ranks(pyfuncitem, case, settings) -> LaunchResult:
             return LaunchResult([], skip_reason)
         if settings["mode"] != MODE_BENCHMARK:
             return LaunchResult([], None)
-        return LaunchResult(_collect_records(reports, case.num_gpus), None)
+        return LaunchResult(_collect_records(reports, case.num_gpus, settings["report_dir"]), None)

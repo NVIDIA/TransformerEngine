@@ -188,3 +188,20 @@ Options, with defaults:
 * ``--nvte-benchmark-no-reference`` (off) -- skip timing the reference variant.
 * ``--nvte-benchmark-report-dir`` -- where to write the JSON, JSONL and CSV reports.
   Required, so a timed run cannot end with its numbers discarded.
+
+Each timed variant then runs the same loop again with CUPTI kernel tracing. Tracing leaves
+lasting host launch overhead and changes the GPU's power state, so a process takes all of its timed
+samples before it traces anything: pytest profiles every timed point in a pass after the session's
+timing, and a spawned rank profiles its one point after timing it. A point that fails profiling
+fails its test. Each kernel is attributed to the call that launched it,
+from any host thread (autograd backward included); kernels launched by ``reset`` or ``barrier``
+are excluded. The record gains ``kernels`` -- per demangled kernel name, the geometric-mean
+duration, the launch count and launches per call -- and ``kernel_trace``, a Chrome trace under
+``profiles/`` in the report directory that Perfetto opens. A point fails if CUPTI dropped records
+or no kernel was captured. Benchmark mode therefore requires ``cupti-python``.
+
+The timed loop is bracketed with ``cudaProfilerStart`` and ``cudaProfilerStop``. In-process
+CUPTI cannot run under an external profiler, so under nsys or ncu the harness skips its own
+capture and records ``profiler: "external"`` with no kernel data. ``nsys profile
+--capture-range=cudaProfilerApi --capture-range-end=repeat`` then captures exactly the timed
+iterations, one report per timed loop.
