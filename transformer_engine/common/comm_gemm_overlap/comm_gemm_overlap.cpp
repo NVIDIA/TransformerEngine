@@ -516,8 +516,8 @@ void CommOverlapBase::bulk_overlap(const TensorWrapper &A, bool transa, const Te
   // When the kernel launch order is defined, enforce the GEMM kernel launch to wait for the communication kernel launch
   if (_comm_launch_event)
     NVTE_CHECK_CUDA(cudaStreamWaitEvent((cudaStream_t)_stream_compute[0], _comm_launch_event, 0));
-  launch_gemm(A, B, D, bias, pre_gelu_out, transa, transb, grad, workspace, accumulate,
-              _math_sms, _stream_compute[0]);
+  launch_gemm(A, B, D, bias, pre_gelu_out, transa, transb, grad, workspace, accumulate, _math_sms,
+              _stream_compute[0]);
 
   _ub_comm->sms = ori_sms;
   NVTE_CHECK_CUDA(cudaEventRecord(_stop_comm, _stream_comm));
