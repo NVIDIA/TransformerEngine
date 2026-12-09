@@ -242,10 +242,20 @@ def general_gemm(
     ub_type: tex.CommOverlapType = None,
     extra_output: Optional[torch.Tensor] = None,
     bulk_overlap: bool = False,
+    C: Optional[torch.Tensor] = None,
 ) -> Iterable[Optional[torch.Tensor]]:
-    """GEMM supporting fp8 inputs."""
+    """GEMM supporting fp8 inputs.
+
+    With ``accumulate=True`` the product is added to the contents of
+    ``out``. Alternatively, ``C`` is a tensor with the output's shape
+    that is added to the product without being modified
+    (``out = alpha * A @ B + beta * C``).
+
+    """
 
     assert layout in ("TN", "NN", "NT"), f"GEMM layout {layout} not supported."
+    if accumulate and C is not None:
+        raise ValueError("Pass either accumulate=True or C, not both.")
     transa = layout[0] == "T"
     transb = layout[1] == "T"
 
@@ -258,7 +268,7 @@ def general_gemm(
     B = _unwrap_tensor(B, "columnwise" if transb else "rowwise")
 
     alpha = validate_gemm_scale(alpha, True)
-    beta = validate_gemm_scale(beta, accumulate)
+    beta = validate_gemm_scale(beta, accumulate or C is not None)
     workspace = get_cublas_workspace(A.device.index, ub is not None, False)
 
     if ub_type is not None:
@@ -279,7 +289,7 @@ def general_gemm(
 
     # If A or B are custom tensors -> dispatch to quantizers's qgemm implementation
     if is_custom(A) or is_custom(B):
-        return custom_gemm(
+        out, *other_outputs = custom_gemm(
             A,
             B,
             workspace,
@@ -293,6 +303,9 @@ def general_gemm(
             bias,
             grad,
         )
+        if C is not None:
+            out = torch.add(out, C.reshape(out.shape), alpha=beta)
+        return out, *other_outputs
 
     _validate_native_gemm_output_quantizer(quantization_params)
 
@@ -314,7 +327,7 @@ def general_gemm(
         grad,  # grad
         workspace,
         workspace.shape[0],
-        accumulate,
+        accumulate or C is not None,
     )
     kwargs = {
         "comm_overlap": ub,
@@ -323,6 +336,7 @@ def general_gemm(
         "bulk_overlap": bulk_overlap,
         "alpha": alpha,
         "beta": beta,
+        "C": C,
     }
 
     if not _is_nvfp4_row_scaled_tensor(A) and not _is_nvfp4_row_scaled_tensor(B):
@@ -368,6 +382,7 @@ def general_gemm(
         gemm_args[14] = False  # accumulate after applying the outer scales
         gemm_kwargs = dict(kwargs)
         gemm_kwargs["beta"] = 0.0
+        gemm_kwargs["C"] = None  # added after applying the outer scales
         out, bias_grad, gelu_input, extra_output = tex.generic_gemm(*gemm_args, **gemm_kwargs)
         out_2d = out.reshape(-1, out.shape[-1])
 
@@ -389,6 +404,8 @@ def general_gemm(
         if bias is not None:
             assert not grad, "Row-scaled NVFP4 backward does not support fused bias gradient."
             out_2d.add_(bias.to(dtype=torch.float32))
+        if C is not None:
+            out_2d.add_(C.reshape(out_2d.shape), alpha=beta)
 
         if requested_out is not None:
             if accumulate:

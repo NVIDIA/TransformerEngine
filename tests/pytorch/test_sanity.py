@@ -1298,6 +1298,29 @@ def test_sanity_general_gemm_non_fp8_bias_dtype_must_match_out():
         general_gemm(weight, inp, torch.float32, layout="TN", bias=bias)
 
 
+@pytest.mark.parametrize("datatype", param_types)
+def test_sanity_general_gemm_accumulation_input(datatype):
+    """general_gemm adds C to the product without modifying C"""
+    weight = torch.randn(64, 32, dtype=datatype, device="cuda")
+    inp = torch.randn(16, 32, dtype=datatype, device="cuda")
+    c = torch.randn(16, 64, dtype=datatype, device="cuda")
+    c_copy = c.clone()
+
+    out, *_ = general_gemm(weight, inp, beta=0.5, C=c)
+    expected, *_ = general_gemm(weight, inp, beta=0.5, accumulate=True, out=c_copy.clone())
+    torch.testing.assert_close(out, expected)
+    torch.testing.assert_close(c, c_copy, rtol=0, atol=0)
+
+    # Empty product
+    empty_weight = torch.empty(64, 0, dtype=datatype, device="cuda")
+    empty_inp = torch.empty(16, 0, dtype=datatype, device="cuda")
+    out, *_ = general_gemm(empty_weight, empty_inp, beta=0.5, C=c)
+    torch.testing.assert_close(out, 0.5 * c_copy, rtol=0, atol=0)
+
+    with pytest.raises(ValueError, match="either accumulate=True or C"):
+        general_gemm(weight, inp, accumulate=True, out=c_copy.clone(), C=c)
+
+
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
 @pytest.mark.parametrize("N", [32])
 @pytest.mark.parametrize("datatype", [torch.float16, torch.bfloat16])
