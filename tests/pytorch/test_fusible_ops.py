@@ -33,7 +33,6 @@ from transformer_engine.pytorch.ops.fused import (
     BackwardAddRMSNorm,
     BackwardLinearAdd,
     BackwardLinearScale,
-    ForwardGroupedLinearScaledGLU,
     ForwardLinearBiasActivation,
     ForwardLinearBiasAdd,
     ForwardLinearScaleAdd,
@@ -5017,6 +5016,7 @@ class TestSequentialModules:
     @pytest.mark.parametrize("bias", (False, True))
     @pytest.mark.parametrize("dtype", _dtypes)
     @pytest.mark.parametrize("quantization", _quantization_list)
+    @pytest.mark.parametrize("unused_rows", (0, 256))
     def test_grouped_mlp(
         self,
         *,
@@ -5025,11 +5025,18 @@ class TestSequentialModules:
         hidden_size: int = 128,
         dtype: torch.dtype,
         quantization: Optional[str],
+        unused_rows: int,
         device: torch.device = "cuda",
         split_alignment: int = 256,
         activation: str = "scaled_swiglu",
     ) -> None:
-        """GroupedLinear + scaled activation + GroupedLinear"""
+        """GroupedLinear + scaled activation + GroupedLinear
+
+        With unused_rows, the buffer ends with that many rows past the last group, as an
+        expert-parallel receive buffer sized for the worst case does. They hold NaN, which
+        must not reach the groups' rows.
+
+        """
 
         # Split sizes
         split_sizes = [split_alignment * (i) for i in range(group_size)]
@@ -5037,7 +5044,8 @@ class TestSequentialModules:
         split_sizes = torch.tensor(split_sizes, dtype=torch.int, device=device)
 
         # Make input shape
-        in_shape = (split_sizes.sum().item(), hidden_size)
+        rows = split_sizes.sum().item()
+        in_shape = (rows + unused_rows, hidden_size)
         out_shape = in_shape
         if activation == "scaled_swiglu":
             fc1_out_features = 2 * hidden_size
@@ -5058,6 +5066,10 @@ class TestSequentialModules:
             pytest.skip("Quantized group GEMM is only supported with BF16/FP16")
         if activation == "scaled_srelu" and quantization == "nvfp4_rht" and bias:
             pytest.skip("NVFP4 RHT SReLU grouped MLP coverage is limited to no-bias")
+        if unused_rows and not is_op_fuser_grouped_tensor_path_supported(
+            make_recipe(quantization), dtype, split_alignment
+        ):
+            pytest.skip("Rows past the last group need GroupedLinear's grouped-tensor path")
 
         # Random data
         x_ref, x_test = make_reference_and_test_tensors(
@@ -5084,6 +5096,9 @@ class TestSequentialModules:
             test_dtype=dtype,
             test_device=device,
         )
+        with torch.no_grad():
+            for tensor in (x_test, dy_test, probs_test):
+                tensor[rows:] = float("nan")
         fc1_ws_ref, fc1_ws_test = [], []
         fc1_bs_ref, fc1_bs_test = [], []
         fc2_ws_ref, fc2_ws_test = [], []
@@ -5134,8 +5149,8 @@ class TestSequentialModules:
             fc2_bs_test.append(fc2_b_test)
 
         # Reference implementation
-        xs = torch.split(x_ref, split_sizes.tolist())
-        probs = torch.split(probs_ref, split_sizes.tolist())
+        xs = torch.split(x_ref[:rows], split_sizes.tolist())
+        probs = torch.split(probs_ref[:rows], split_sizes.tolist())
         ys = []
         for group_idx in range(group_size):
             x = xs[group_idx]
@@ -5155,7 +5170,7 @@ class TestSequentialModules:
                 y = y + fc2_bs_ref[group_idx] * probs[group_idx].unsqueeze(-1)
             ys.append(y)
         y_ref = torch.cat(ys)
-        y_ref.backward(dy_ref)
+        y_ref.backward(dy_ref[:rows])
 
         # Construct operations
         recipe = make_recipe(quantization)
@@ -5202,136 +5217,24 @@ class TestSequentialModules:
             fc2_extra = (split_sizes, probs_test) if bias else (split_sizes,)
             y_test = module(x_test, split_sizes, probs_test, *fc2_extra)
         y_test.backward(dy_test)
+        if unused_rows and activation == "scaled_swiglu":
+            # The activation is fused with FC1, so it can skip the rows past the groups
+            forward_ops = module._module_groups[0]._forward_ops
+            assert not any(isinstance(op, te_ops.ScaledSwiGLU) for op, _ in forward_ops)
 
         # Loose tols for sanity checking
         tols = {"rtol": 0.125, "atol": 0.25}
 
         # Check values
-        assert_close(y_test, y_ref, **tols)
-        assert_close_grads(x_test, x_ref, **tols)
-        assert_close_grads(probs_test, probs_ref, **tols)
+        assert_close(y_test[:rows], y_ref, **tols)
+        assert_close(x_test.grad[:rows], x_ref.grad[:rows], **tols)
+        assert_close(probs_test.grad[:rows], probs_ref.grad[:rows], **tols)
         for group_idx in range(group_size):
             assert_close_grads(getattr(fc2, f"weight{group_idx}"), fc2_ws_ref[group_idx], **tols)
             assert_close_grads(getattr(fc1, f"weight{group_idx}"), fc1_ws_ref[group_idx], **tols)
             if bias:
                 assert_close_grads(getattr(fc2, f"bias{group_idx}"), fc2_bs_ref[group_idx], **tols)
                 assert_close_grads(getattr(fc1, f"bias{group_idx}"), fc1_bs_ref[group_idx], **tols)
-
-    @pytest.mark.parametrize(
-        "quantization",
-        # NVFP4 rounds gradients stochastically, so two runs are not bitwise comparable
-        [q for q in _quantization_list if q is None or not q.startswith("nvfp4")],
-    )
-    def test_grouped_mlp_unused_rows(
-        self,
-        *,
-        quantization: Optional[str],
-        dtype: torch.dtype = torch.bfloat16,
-        device: torch.device = "cuda",
-        hidden_size: int = 128,
-        split_alignment: int = 128,  # below 256, so the cuDNN fused grouped MLP does not apply
-        unused_rows: int = 3 * 128,
-    ) -> None:
-        """GroupedLinear + ScaledSwiGLU + GroupedLinear on a buffer with rows past its groups
-
-        An expert-parallel receive buffer sized for the worst case ends with rows that
-        belong to no group (as many as a multiple of the split alignment). They hold NaN
-        here. The sequence must take the grouped activation, and every output and gradient
-        of the groups' rows must match the unfused activation bit for bit, free of NaN.
-        (tests/cpp/operator/test_scaled_activation.cu checks that the rows past the groups
-        are not written.)
-
-        """
-
-        # Split sizes and buffer size
-        split_sizes = [split_alignment * i for i in (2, 0, 3, 1)]
-        rows = sum(split_sizes)
-        total_rows = rows + unused_rows
-        split_sizes = torch.tensor(split_sizes, dtype=torch.int64, device=device)
-        group_size = split_sizes.numel()
-
-        # Skip invalid configurations
-        maybe_skip_quantization(
-            quantization, dims=(total_rows, hidden_size), device=device, dtype=dtype
-        )
-        recipe = make_recipe(quantization)
-        if not is_op_fuser_grouped_tensor_path_supported(recipe, dtype, split_alignment):
-            pytest.skip("Rows past the last group need GroupedLinear's grouped-tensor path")
-
-        # Random data, NaN past the last group
-        x = torch.empty(total_rows, hidden_size, dtype=dtype, device=device).uniform_(-0.25, 0.25)
-        probs = torch.rand(total_rows, dtype=torch.float32, device=device)
-        dy = torch.empty(total_rows, hidden_size, dtype=dtype, device=device).uniform_(-0.25, 0.25)
-        for tensor in (x, probs, dy):
-            tensor[rows:] = float("nan")
-
-        # Two copies of the operations with the same weights
-        fc1s, acts, fc2s = [], [], []
-        for _ in range(2):
-            fc1s.append(
-                te_ops.GroupedLinear(
-                    group_size,
-                    hidden_size,
-                    2 * hidden_size,
-                    bias=False,
-                    device=device,
-                    dtype=dtype,
-                    split_alignment=split_alignment,
-                )
-            )
-            acts.append(te_ops.ScaledSwiGLU())
-            fc2s.append(
-                te_ops.GroupedLinear(
-                    group_size,
-                    hidden_size,
-                    hidden_size,
-                    bias=False,
-                    device=device,
-                    dtype=dtype,
-                    split_alignment=split_alignment,
-                )
-            )
-        with torch.no_grad():
-            for group_idx in range(group_size):
-                for fcs in (fc1s, fc2s):
-                    getattr(fcs[1], f"weight{group_idx}").copy_(
-                        getattr(fcs[0], f"weight{group_idx}")
-                    )
-
-        # One sequence, which passes the groups to the activation
-        module = te_ops.Sequential(fc1s[0], acts[0], fc2s[0])
-        x_test = x.clone().requires_grad_()
-        probs_test = probs.clone().requires_grad_()
-        with te.autocast(enabled=quantization is not None, recipe=recipe):
-            y_test = module(x_test, split_sizes, probs_test, split_sizes)
-        y_test.backward(dy)
-        forward_ops = module._module_groups[0]._forward_ops
-        assert isinstance(forward_ops[0][0], ForwardGroupedLinearScaledGLU)
-
-        # Separate sequences, in which the activation covers every row
-        x_ref = x.clone().requires_grad_()
-        probs_ref = probs.clone().requires_grad_()
-        with te.autocast(enabled=quantization is not None, recipe=recipe):
-            h = te_ops.Sequential(fc1s[1])(x_ref, split_sizes)
-            h = te_ops.Sequential(acts[1])(h, probs_ref)
-            y_ref = te_ops.Sequential(fc2s[1])(h, split_sizes)
-        y_ref.backward(dy)
-
-        # The groups' rows are bitwise identical and free of NaN
-        exact = {"rtol": 0, "atol": 0}
-        for test, ref in (
-            (y_test, y_ref),
-            (x_test.grad, x_ref.grad),
-            (probs_test.grad, probs_ref.grad),
-        ):
-            assert torch.isfinite(test[:rows]).all()
-            torch.testing.assert_close(test[:rows], ref[:rows], **exact)
-        for group_idx in range(group_size):
-            for fcs in (fc1s, fc2s):
-                test = getattr(fcs[0], f"weight{group_idx}").grad
-                ref = getattr(fcs[1], f"weight{group_idx}").grad
-                assert torch.isfinite(test).all()
-                torch.testing.assert_close(test, ref, **exact)
 
     def test_grouped_mlp_nvfp4_rht_srelu(
         self,
@@ -5344,6 +5247,7 @@ class TestSequentialModules:
             bias=False,
             dtype=torch.bfloat16,
             quantization="nvfp4_rht",
+            unused_rows=0,
             device=device,
             activation="scaled_srelu",
         )

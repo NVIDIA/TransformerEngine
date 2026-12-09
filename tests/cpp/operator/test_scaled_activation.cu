@@ -12,7 +12,6 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
-#include <numeric>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -25,6 +24,7 @@ namespace {
 
 enum class ScaledActivationCase {
   kSwiGLU,
+  kGroupedSwiGLU,  // SwiGLU, also through the grouped kernels on rows past the last group
   kSiTUGLU,
   kClampedSwiGLU,
   kSReLU,
@@ -40,6 +40,8 @@ const char *activation_name(ScaledActivationCase activation) {
   switch (activation) {
     case ScaledActivationCase::kSwiGLU:
       return "scaled_swiglu";
+    case ScaledActivationCase::kGroupedSwiGLU:
+      return "group_scaled_swiglu";
     case ScaledActivationCase::kSiTUGLU:
       return "scaled_situglu";
     case ScaledActivationCase::kClampedSwiGLU:
@@ -68,7 +70,8 @@ inline void glu_indices(const size_t row, const size_t col, const size_t hidden,
 inline void gated_grads(const ScaledActivationCase activation, const float act_in,
                         const float linear_in, float *dact, float *dlinear, float *unscaled) {
   switch (activation) {
-    case ScaledActivationCase::kSwiGLU: {
+    case ScaledActivationCase::kSwiGLU:
+    case ScaledActivationCase::kGroupedSwiGLU: {
       const float act = test::silu(act_in);
       *unscaled = act * linear_in;
       *dact = test::dsilu(act_in) * linear_in;
@@ -152,6 +155,98 @@ void compute_reference(ScaledActivationCase activation, const DataT *input, cons
   }
 }
 
+// Runs nvte_group_scaled_swiglu / nvte_group_scaled_dswiglu on the buffers the dense kernels
+// ran on, with a quarter of the rows past the last group. The groups' rows must match the dense
+// kernels bit for bit. The rows past the groups hold NaN in every input and output, and the
+// outputs' must stay as they were.
+template <typename DataT, typename ScaleT>
+void check_grouped_scaled_swiglu(test::Tensor &input, test::Tensor &scales,
+                                 test::Tensor &grad_output, test::Tensor &output,
+                                 test::Tensor &grad_input, test::Tensor *grad_scales,
+                                 const size_t rows, const size_t hidden) {
+  using namespace test;
+  const size_t used = rows - rows / 4;
+  // First dims, then the int64 element offsets of the output and of grad_input.
+  std::vector<int64_t> meta = {static_cast<int64_t>(used / 3), 0,
+                               static_cast<int64_t>(used - used / 3)};
+  const size_t num_tensors = meta.size();
+  for (const size_t cols : {hidden, 2 * hidden}) {
+    meta.push_back(0);
+    for (size_t i = 0; i < num_tensors; ++i) {
+      meta.push_back(meta.back() + meta[i] * static_cast<int64_t>(cols));
+    }
+  }
+  auto meta_d = cuda_alloc<int64_t>(meta.size() * sizeof(int64_t));
+  NVTE_CHECK_CUDA(
+      cudaMemcpy(meta_d.get(), meta.data(), meta.size() * sizeof(int64_t), cudaMemcpyHostToDevice));
+
+  Tensor group_output("group_output", std::vector<size_t>{rows, hidden}, output.dtype());
+  Tensor group_grad_input("group_grad_input", std::vector<size_t>{rows, 2 * hidden},
+                          output.dtype());
+  Tensor group_grad_scales("group_grad_scales", std::vector<size_t>{rows}, scales.dtype());
+  auto fill_nan = [&](Tensor &t, const size_t first_row, const size_t cols) {
+    const size_t row_bytes = cols * typeToNumBits(t.dtype()) / 8;
+    NVTE_CHECK_CUDA(cudaMemset(static_cast<char *>(t.rowwise_dptr()) + first_row * row_bytes, 0xFF,
+                               (rows - first_row) * row_bytes));
+  };
+  fill_nan(input, used, 2 * hidden);
+  fill_nan(grad_output, used, hidden);
+  fill_nan(scales, used, 1);
+  fill_nan(group_output, 0, hidden);
+  fill_nan(group_grad_input, 0, 2 * hidden);
+  fill_nan(group_grad_scales, 0, 1);
+
+  auto grouped = [&](Tensor &t, const size_t cols, int64_t *offsets) {
+    const size_t shape[2] = {rows, cols};
+    const size_t numel = rows * cols;
+    NVTEGroupedTensor g = nvte_create_grouped_tensor(NVTE_DELAYED_TENSOR_SCALING, num_tensors,
+                                                     nvte_make_shape(shape, 2));
+    NVTEBasicTensor data = {t.rowwise_dptr(), static_cast<NVTEDType>(t.dtype()),
+                            nvte_make_shape(&numel, 1)};
+    nvte_set_grouped_tensor_param(g, kNVTEGroupedRowwiseData, &data, sizeof(data));
+    if (offsets != nullptr) {
+      const size_t num_offsets = num_tensors + 1;
+      NVTEBasicTensor dims = {meta_d.get(), kNVTEInt64, nvte_make_shape(&num_tensors, 1)};
+      NVTEBasicTensor offs = {offsets, kNVTEInt64, nvte_make_shape(&num_offsets, 1)};
+      nvte_set_grouped_tensor_param(g, kNVTEGroupedFirstDims, &dims, sizeof(dims));
+      nvte_set_grouped_tensor_param(g, kNVTEGroupedTensorOffsets, &offs, sizeof(offs));
+    }
+    return g;
+  };
+  NVTEGroupedTensor g_input = grouped(input, 2 * hidden, nullptr);
+  NVTEGroupedTensor g_grad = grouped(grad_output, hidden, nullptr);
+  NVTEGroupedTensor g_output = grouped(group_output, hidden, meta_d.get() + num_tensors);
+  NVTEGroupedTensor g_grad_input =
+      grouped(group_grad_input, 2 * hidden, meta_d.get() + 2 * num_tensors + 1);
+  nvte_group_scaled_swiglu(g_input, scales.data(), g_output, 0);
+  nvte_group_scaled_dswiglu(g_grad, g_input, scales.data(), g_grad_input,
+                            grad_scales != nullptr ? group_grad_scales.data() : nullptr, 0);
+  NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+  for (NVTEGroupedTensor g : {g_input, g_grad, g_output, g_grad_input}) {
+    nvte_destroy_grouped_tensor(g);
+  }
+
+  auto expect = [&](const char *name, Tensor &group, Tensor &dense, const size_t cols,
+                    auto type_tag) {
+    using T = decltype(type_tag);
+    group.to_cpu();
+    dense.to_cpu();
+    const auto *g = reinterpret_cast<const unsigned char *>(group.rowwise_cpu_dptr<T>());
+    const auto *d = reinterpret_cast<const unsigned char *>(dense.rowwise_cpu_dptr<T>());
+    const size_t row_bytes = cols * sizeof(T);
+    EXPECT_EQ(memcmp(g, d, used * row_bytes), 0)
+        << name << ": the groups' rows differ from the dense kernel";
+    EXPECT_TRUE(std::all_of(g + used * row_bytes, g + rows * row_bytes,
+                            [](const unsigned char b) { return b == 0xFF; }))
+        << name << ": a row past the groups was written";
+  };
+  expect("output", group_output, output, hidden, DataT{});
+  expect("grad_input", group_grad_input, grad_input, 2 * hidden, DataT{});
+  if (grad_scales != nullptr) {
+    expect("grad_scales", group_grad_scales, *grad_scales, 1, ScaleT{});
+  }
+}
+
 template <typename DataT, typename ScaleT>
 void run_scaled_activation_test(ScaledActivationCase activation, const size_t rows,
                                 const size_t hidden, const int64_t interleave,
@@ -183,6 +278,7 @@ void run_scaled_activation_test(ScaledActivationCase activation, const size_t ro
 
   switch (activation) {
     case ScaledActivationCase::kSwiGLU:
+    case ScaledActivationCase::kGroupedSwiGLU:
       nvte_scaled_swiglu(input.data(), scales.data(), output.data(), interleave, 0);
       nvte_scaled_dswiglu(grad_output.data(), input.data(), scales.data(), grad_input.data(),
                           compute_grad_scales ? grad_scales.data() : nullptr, interleave, 0);
@@ -228,6 +324,11 @@ void run_scaled_activation_test(ScaledActivationCase activation, const size_t ro
     compareResults("scaled_activation_grad_scales", grad_scales, ref_grad_scales.get(), true,
                    std::max(atol, kGradScaleAtol), rtol);
   }
+  if (activation == ScaledActivationCase::kGroupedSwiGLU) {
+    check_grouped_scaled_swiglu<DataT, ScaleT>(input, scales, grad_output, output, grad_input,
+                                               compute_grad_scales ? &grad_scales : nullptr, rows,
+                                               hidden);
+  }
 }
 
 class ScaledActivationTest
@@ -248,143 +349,6 @@ std::string test_name_generator(
          (compute_grad_scales ? "_with_scale_grad" : "_no_scale_grad");
 }
 
-// A [rows, cols] device buffer as an unquantized grouped tensor. With group metadata,
-// tensor_offsets[num_tensors] marks where the groups end.
-NVTEGroupedTensor make_grouped_tensor(void *dptr, const DType dtype, const size_t rows,
-                                      const size_t cols, const size_t num_tensors,
-                                      int64_t *first_dims, int64_t *tensor_offsets) {
-  std::vector<size_t> shape_vec = {rows, cols};
-  const NVTEShape shape = nvte_make_shape(shape_vec.data(), shape_vec.size());
-  NVTEGroupedTensor tensor =
-      nvte_create_grouped_tensor(NVTE_DELAYED_TENSOR_SCALING, num_tensors, shape);
-  std::vector<size_t> data_shape_vec = {rows * cols};
-  NVTEBasicTensor data = {dptr, static_cast<NVTEDType>(dtype),
-                          nvte_make_shape(data_shape_vec.data(), 1)};
-  nvte_set_grouped_tensor_param(tensor, kNVTEGroupedRowwiseData, &data, sizeof(data));
-  if (first_dims != nullptr) {
-    std::vector<size_t> dims_shape_vec = {num_tensors};
-    std::vector<size_t> offsets_shape_vec = {num_tensors + 1};
-    NVTEBasicTensor dims = {first_dims, kNVTEInt64, nvte_make_shape(dims_shape_vec.data(), 1)};
-    NVTEBasicTensor offsets = {tensor_offsets, kNVTEInt64,
-                               nvte_make_shape(offsets_shape_vec.data(), 1)};
-    nvte_set_grouped_tensor_param(tensor, kNVTEGroupedFirstDims, &dims, sizeof(dims));
-    nvte_set_grouped_tensor_param(tensor, kNVTEGroupedTensorOffsets, &offsets, sizeof(offsets));
-  }
-  return tensor;
-}
-
-// Grouped scaled SwiGLU over a buffer with unused_rows past its groups: the groups' rows match
-// nvte_scaled_swiglu / nvte_scaled_dswiglu bit for bit, and the rows past them are not written.
-template <typename DataT, typename ScaleT>
-void run_grouped_scaled_swiglu_test(const std::vector<int64_t> &split_sizes,
-                                    const size_t unused_rows, const size_t hidden,
-                                    const bool compute_grad_scales) {
-  using namespace test;
-  const DType data_type = TypeInfo<DataT>::dtype;
-  const DType scale_type = TypeInfo<ScaleT>::dtype;
-  const size_t num_tensors = split_sizes.size();
-  const size_t rows = std::accumulate(split_sizes.begin(), split_sizes.end(), size_t{0});
-  const size_t total_rows = rows + unused_rows;
-
-  Tensor input("input", std::vector<size_t>{total_rows, 2 * hidden}, data_type);
-  Tensor scales("act_scales", std::vector<size_t>{total_rows}, scale_type);
-  Tensor grad_output("grad_output", std::vector<size_t>{total_rows, hidden}, data_type);
-  Tensor ref_output("ref_output", std::vector<size_t>{total_rows, hidden}, data_type);
-  Tensor ref_grad_input("ref_grad_input", std::vector<size_t>{total_rows, 2 * hidden}, data_type);
-  Tensor ref_grad_scales("ref_grad_scales", std::vector<size_t>{total_rows}, scale_type);
-  Tensor output("output", std::vector<size_t>{total_rows, hidden}, data_type);
-  Tensor grad_input("grad_input", std::vector<size_t>{total_rows, 2 * hidden}, data_type);
-  Tensor grad_scales("grad_scales", std::vector<size_t>{total_rows}, scale_type);
-  fillUniform(&input);
-  fillUniform(&scales);
-  fillUniform(&grad_output);
-
-  // Dense kernels over every row give the expected values of the groups' rows.
-  nvte_scaled_swiglu(input.data(), scales.data(), ref_output.data(), 0, 0);
-  nvte_scaled_dswiglu(grad_output.data(), input.data(), scales.data(), ref_grad_input.data(),
-                      compute_grad_scales ? ref_grad_scales.data() : nullptr, 0, 0);
-
-  // Sentinel bytes in the grouped outputs show which rows were written.
-  constexpr int kSentinel = 0x5A;
-  const size_t data_size = typeToNumBits(data_type) / 8;
-  const size_t scale_size = typeToNumBits(scale_type) / 8;
-  NVTE_CHECK_CUDA(cudaMemset(output.rowwise_dptr(), kSentinel, total_rows * hidden * data_size));
-  NVTE_CHECK_CUDA(
-      cudaMemset(grad_input.rowwise_dptr(), kSentinel, total_rows * 2 * hidden * data_size));
-  NVTE_CHECK_CUDA(cudaMemset(grad_scales.rowwise_dptr(), kSentinel, total_rows * scale_size));
-
-  std::vector<int64_t> output_offsets(num_tensors + 1, 0);
-  std::vector<int64_t> grad_input_offsets(num_tensors + 1, 0);
-  for (size_t i = 0; i < num_tensors; ++i) {
-    output_offsets[i + 1] = output_offsets[i] + split_sizes[i] * static_cast<int64_t>(hidden);
-    grad_input_offsets[i + 1] =
-        grad_input_offsets[i] + split_sizes[i] * static_cast<int64_t>(2 * hidden);
-  }
-  auto first_dims_d = cuda_alloc<int64_t>(num_tensors * sizeof(int64_t));
-  auto output_offsets_d = cuda_alloc<int64_t>((num_tensors + 1) * sizeof(int64_t));
-  auto grad_input_offsets_d = cuda_alloc<int64_t>((num_tensors + 1) * sizeof(int64_t));
-  NVTE_CHECK_CUDA(cudaMemcpy(first_dims_d.get(), split_sizes.data(),
-                             num_tensors * sizeof(int64_t), cudaMemcpyHostToDevice));
-  NVTE_CHECK_CUDA(cudaMemcpy(output_offsets_d.get(), output_offsets.data(),
-                             (num_tensors + 1) * sizeof(int64_t), cudaMemcpyHostToDevice));
-  NVTE_CHECK_CUDA(cudaMemcpy(grad_input_offsets_d.get(), grad_input_offsets.data(),
-                             (num_tensors + 1) * sizeof(int64_t), cudaMemcpyHostToDevice));
-
-  NVTEGroupedTensor grouped_input = make_grouped_tensor(
-      input.rowwise_dptr(), data_type, total_rows, 2 * hidden, num_tensors, nullptr, nullptr);
-  NVTEGroupedTensor grouped_grad_output = make_grouped_tensor(
-      grad_output.rowwise_dptr(), data_type, total_rows, hidden, num_tensors, nullptr, nullptr);
-  NVTEGroupedTensor grouped_output =
-      make_grouped_tensor(output.rowwise_dptr(), data_type, total_rows, hidden, num_tensors,
-                          first_dims_d.get(), output_offsets_d.get());
-  NVTEGroupedTensor grouped_grad_input =
-      make_grouped_tensor(grad_input.rowwise_dptr(), data_type, total_rows, 2 * hidden,
-                          num_tensors, first_dims_d.get(), grad_input_offsets_d.get());
-  nvte_group_scaled_swiglu(grouped_input, scales.data(), grouped_output, 0);
-  nvte_group_scaled_dswiglu(grouped_grad_output, grouped_input, scales.data(), grouped_grad_input,
-                            compute_grad_scales ? grad_scales.data() : nullptr, 0);
-  NVTE_CHECK_CUDA(cudaDeviceSynchronize());
-  auto err = cudaGetLastError();
-  ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
-  for (NVTEGroupedTensor t :
-       {grouped_input, grouped_grad_output, grouped_output, grouped_grad_input}) {
-    nvte_destroy_grouped_tensor(t);
-  }
-
-  auto check = [&](Tensor &actual, Tensor &expected, const size_t row_bytes, const char *name) {
-    actual.to_cpu();
-    expected.to_cpu();
-    const auto *actual_bytes =
-        reinterpret_cast<const unsigned char *>(actual.rowwise_cpu_dptr<DataT>());
-    const auto *expected_bytes =
-        reinterpret_cast<const unsigned char *>(expected.rowwise_cpu_dptr<DataT>());
-    ASSERT_EQ(std::memcmp(actual_bytes, expected_bytes, rows * row_bytes), 0)
-        << name << ": the groups' rows differ from the dense kernel";
-    for (size_t i = rows * row_bytes; i < total_rows * row_bytes; ++i) {
-      ASSERT_EQ(actual_bytes[i], kSentinel) << name << ": byte " << i << " past the groups";
-    }
-  };
-  check(output, ref_output, hidden * data_size, "output");
-  check(grad_input, ref_grad_input, 2 * hidden * data_size, "grad_input");
-  if (compute_grad_scales) {
-    grad_scales.to_cpu();
-    ref_grad_scales.to_cpu();
-    const auto *actual =
-        reinterpret_cast<const unsigned char *>(grad_scales.rowwise_cpu_dptr<ScaleT>());
-    const auto *expected =
-        reinterpret_cast<const unsigned char *>(ref_grad_scales.rowwise_cpu_dptr<ScaleT>());
-    ASSERT_EQ(std::memcmp(actual, expected, rows * scale_size), 0)
-        << "grad_scales: the groups' rows differ from the dense kernel";
-    for (size_t i = rows * scale_size; i < total_rows * scale_size; ++i) {
-      ASSERT_EQ(actual[i], kSentinel) << "grad_scales: byte " << i << " past the groups";
-    }
-  }
-}
-
-class GroupedScaledSwiGLUTest
-    : public ::testing::TestWithParam<std::tuple<DType, DType, std::vector<int64_t>, size_t,
-                                                 size_t, bool>> {};
-
 }  // namespace
 
 TEST_P(ScaledActivationTest, ForwardBackward) {
@@ -397,6 +361,9 @@ TEST_P(ScaledActivationTest, ForwardBackward) {
 
   if (activation == ScaledActivationCase::kSReLU && interleave != 0) {
     GTEST_SKIP() << "Interleave has no meaning for SReLU.";
+  }
+  if (activation == ScaledActivationCase::kGroupedSwiGLU && interleave != 0) {
+    GTEST_SKIP() << "The grouped kernels take the contiguous GLU layout.";
   }
   if (activation != ScaledActivationCase::kSReLU && interleave > 0 &&
       shape.second % static_cast<size_t>(interleave) != 0) {
@@ -414,7 +381,9 @@ TEST_P(ScaledActivationTest, ForwardBackward) {
 
 // Test axes (the six tuple elements consumed by ScaledActivationTest):
 //   1. Activation         : SwiGLU and ClampedSwiGLU are gated (input is [M, 2H]);
-//                           SReLU is unary (input is [M, H], no gate split).
+//                           SReLU is unary (input is [M, H], no gate split). GroupedSwiGLU
+//                           also runs the grouped kernels with rows past the last group.
+//                           Contiguous only.
 //   2. Data dtype         : dtype of the activation input/output tensors.
 //   3. Scale dtype        : dtype of act_scales / grad_act_scales.
 //   4. Shape {rows, hidden}: rows = M (tokens), hidden = H (output width; gated input is 2H).
@@ -428,8 +397,9 @@ TEST_P(ScaledActivationTest, ForwardBackward) {
 INSTANTIATE_TEST_SUITE_P(
     OperatorTest_ScaledActivation, ScaledActivationTest,
     ::testing::Combine(
-        ::testing::Values(ScaledActivationCase::kSwiGLU, ScaledActivationCase::kSiTUGLU,
-                          ScaledActivationCase::kClampedSwiGLU, ScaledActivationCase::kSReLU),
+        ::testing::Values(ScaledActivationCase::kSwiGLU, ScaledActivationCase::kGroupedSwiGLU,
+                          ScaledActivationCase::kSiTUGLU, ScaledActivationCase::kClampedSwiGLU,
+                          ScaledActivationCase::kSReLU),
         ::testing::Values(DType::kFloat32, DType::kBFloat16),      // data dtype
         ::testing::Values(DType::kFloat32, DType::kBFloat16),      // scale dtype
         ::testing::Values(std::pair<size_t, size_t>{17, 64},       // aligned + interleaved
@@ -444,6 +414,7 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
     OperatorTest_ScaledActivation_FP16, ScaledActivationTest,
     ::testing::Combine(::testing::Values(ScaledActivationCase::kSwiGLU,
+                                         ScaledActivationCase::kGroupedSwiGLU,
                                          ScaledActivationCase::kSiTUGLU,
                                          ScaledActivationCase::kClampedSwiGLU,
                                          ScaledActivationCase::kSReLU),
@@ -455,47 +426,13 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(false, true)),  // grad_act_scales off / on
     test_name_generator);
 
-TEST_P(GroupedScaledSwiGLUTest, UnusedRows) {
-  const auto data_type = std::get<0>(GetParam());
-  const auto scale_type = std::get<1>(GetParam());
-  const auto split_sizes = std::get<2>(GetParam());
-  const auto unused_rows = std::get<3>(GetParam());
-  const auto hidden = std::get<4>(GetParam());
-  const auto compute_grad_scales = std::get<5>(GetParam());
-
-  if (std::accumulate(split_sizes.begin(), split_sizes.end(), size_t{0}) + unused_rows == 0) {
-    GTEST_SKIP() << "Empty buffer.";
-  }
-
-  using namespace test;
-  TRANSFORMER_ENGINE_TYPE_SWITCH_ALL(data_type, DataT, {
-    TRANSFORMER_ENGINE_TYPE_SWITCH_ALL(scale_type, ScaleT, {
-      run_grouped_scaled_swiglu_test<DataT, ScaleT>(split_sizes, unused_rows, hidden,
-                                                    compute_grad_scales);
-    });
-  });
-}
-
-// Test axes: data dtype, scale dtype, group sizes, rows past the last group, hidden (64 is
-// vectorized, 100 takes the scalar fallback), and whether the backward reduces grad_act_scales.
+// Enough rows that each thread of the grouped forward's single wave of CTAs takes several vectors.
 INSTANTIATE_TEST_SUITE_P(
-    OperatorTest_GroupedScaledSwiGLU, GroupedScaledSwiGLUTest,
-    ::testing::Combine(::testing::Values(DType::kFloat32, DType::kBFloat16),
-                       ::testing::Values(DType::kFloat32, DType::kBFloat16),
-                       ::testing::Values(std::vector<int64_t>{64, 0, 37, 128},
-                                         std::vector<int64_t>{16, 16},
-                                         std::vector<int64_t>{0, 0}),
-                       ::testing::Values(size_t{0}, size_t{51}),
-                       ::testing::Values(size_t{64}, size_t{100}),
-                       ::testing::Values(false, true)),
-    [](const testing::TestParamInfo<GroupedScaledSwiGLUTest::ParamType> &info) {
-      std::string groups;
-      for (const auto size : std::get<2>(info.param)) {
-        groups += "_" + std::to_string(size);
-      }
-      return std::string("data_") + test::typeName(std::get<0>(info.param)) + "_scale_" +
-             test::typeName(std::get<1>(info.param)) + "_groups" + groups + "_unused_" +
-             std::to_string(std::get<3>(info.param)) + "_h_" +
-             std::to_string(std::get<4>(info.param)) +
-             (std::get<5>(info.param) ? "_with_scale_grad" : "_no_scale_grad");
-    });
+    OperatorTest_ScaledActivation_GroupedRows, ScaledActivationTest,
+    ::testing::Combine(::testing::Values(ScaledActivationCase::kGroupedSwiGLU),
+                       ::testing::Values(DType::kBFloat16),  // data dtype
+                       ::testing::Values(DType::kFloat32),   // scale dtype
+                       ::testing::Values(std::pair<size_t, size_t>{65536, 256}),
+                       ::testing::Values(0),             // contiguous
+                       ::testing::Values(false, true)),  // grad_act_scales off / on
+    test_name_generator);
