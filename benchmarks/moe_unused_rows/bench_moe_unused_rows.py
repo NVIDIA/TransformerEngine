@@ -610,6 +610,7 @@ def run_kernels(a, fh, dev):
                 fns = {
                     "fwd_dense": lambda: tex.scaled_swiglu(x, s, None, 0),
                     "bwd_dense": lambda: tex.scaled_dswiglu(dy, x, s, None, 0, True),
+                    "bwd_noprobsgrad_dense": lambda: tex.scaled_dswiglu(dy, x, s, None, 0, False),
                 }
                 if hasattr(tex, "group_scaled_dswiglu"):
                     fns["fwd_grouped"] = lambda: tex.group_scaled_swiglu(
@@ -617,6 +618,9 @@ def run_kernels(a, fh, dev):
                     )
                     fns["bwd_grouped"] = lambda: tex.group_scaled_dswiglu(
                         dy, x, s, E, first_dims=splits, tensor_offsets=go
+                    )
+                    fns["bwd_noprobsgrad_grouped"] = lambda: tex.group_scaled_dswiglu(
+                        dy, x, s, E, first_dims=splits, tensor_offsets=go, compute_prob_grad=False
                     )
                     a1 = fns["fwd_dense"]()
                     b1 = fns["fwd_grouped"]()
