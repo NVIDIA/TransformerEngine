@@ -242,11 +242,11 @@ void rmsnorm_bwd_add(const Tensor &dz, const Tensor &x, const Tensor &add, const
     gamma_in_weight_dtype = use_zero_centered_gamma_in_weight_dtype();
   } else {
     // The TE kernel cannot match cuDNN's zero-centered gamma in weight dtype
-    NVTE_CHECK(!(use_cudnn_norm_bwd() && zero_centered_gamma &&
-                 use_zero_centered_gamma_in_weight_dtype()),
-               "rmsnorm_bwd_add with zero-centered gamma in weight dtype requires cuDNN >= 9.21.0, "
-               "but found ",
-               cudnnGetVersion());
+    NVTE_CHECK(
+        !(use_cudnn_norm_bwd() && zero_centered_gamma && use_zero_centered_gamma_in_weight_dtype()),
+        "rmsnorm_bwd_add with zero-centered gamma in weight dtype requires cuDNN >= 9.21.0, "
+        "but found ",
+        cudnnGetVersion());
     norm_backend = NVTE_Norm_Backend::Te;
     is_aligned = is_ptr_aligned(x.data.dptr, gamma.data.dptr, rsigma.data.dptr, dx->data.dptr,
                                 dz.data.dptr, dgamma->data.dptr, add.data.dptr);
