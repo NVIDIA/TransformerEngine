@@ -2550,7 +2550,6 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
         buffer_dtype = torch.uint8
         dq_buffer = None
         dout_fp8 = None
-        dkv_buffer = None
         if ctx.fp8:
             assert ctx.use_fused_attention, "FP8 is only supported with FusedAttention backend!"
             fused_attn_backend = FusedAttnBackend["FP8"]
@@ -2600,19 +2599,13 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                     device=q.device,
                 )
             kv_recv_buffer = torch.empty_like(kv)
-            dkv_send_buffer = torch.empty(
+            dkv_send_buffer = torch.zeros(
                 (cp_size, *kv.shape),
-                dtype=buffer_dtype,
+                dtype=buffer_dtype if ctx.fp8_recipe.delayed() else torch.float32,
                 device=kv.device,
             )
             dkv_recv_buffer = torch.empty_like(dkv_send_buffer)
             p2p_comm_buffers = [[kv, dkv_send_buffer], [kv_recv_buffer, dkv_recv_buffer]]
-            if ctx.fp8_recipe.float8_current_scaling() or ctx.fp8_recipe.mxfp8():
-                dkv_buffer = torch.zeros(
-                    kv.shape,
-                    dtype=torch.float32,
-                    device=kv.device,
-                )
 
             # amax_per_step[0]: amax_dp x cp_size
             # amax_per_step[1]: amax_dqkv x cp_size
@@ -2721,8 +2714,8 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                     )
                 else:
                     dkv_a2a_req = torch.distributed.all_to_all_single(
-                        dkv_send_buffer,
                         dkv_recv_buffer,
+                        dkv_send_buffer,
                         group=ctx.cp_group,
                         async_op=True,
                     )
@@ -2964,10 +2957,11 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                 req.wait()
 
             # dkv correction
-            if ctx.fp8 and ctx.fp8_recipe.delayed():
-                dkv = dkv_recv_buffer[(rank + i + 1) % cp_size]
-            elif ctx.fp8 and (ctx.fp8_recipe.float8_current_scaling() or ctx.fp8_recipe.mxfp8()):
-                dkv = dkv_buffer
+            if ctx.fp8:
+                if i < cp_size - 1:
+                    dkv = dkv_send_buffer[(rank + i + 1) % cp_size]
+                else:
+                    dkv = dkv_recv_buffer[rank]
             else:
                 dkv = p2p_comm_buffers[(i + 1) % 2][1]
 
@@ -2979,7 +2973,7 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                 dk_ = dk_.view(*ctx.k_shape)
                 dv_ = dv_.view(*ctx.v_shape)
 
-            if ctx.fp8 and ctx.fp8_recipe.delayed():
+            if ctx.fp8:
                 # fp8
                 if causal and i >= (cp_size - rank - 1) and i != (cp_size - 1):
                     if ctx.qkv_format == "bshd":
@@ -3083,8 +3077,8 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                 dq, dk, dv = [x.sum(dim=0).to(bwd_nominal_dtype) for x in [dq, dk, dv]]
 
             if ctx.fp8_recipe.float8_current_scaling() or ctx.fp8_recipe.mxfp8():
-                dk = dkv[: ctx.k_numel].view(ctx.k_shape)
-                dv = dkv[ctx.k_numel :].view(ctx.v_shape)
+                dk = dkv_recv_buffer[:, : ctx.k_numel].view(cp_size, *ctx.k_shape).sum(dim=0)
+                dv = dkv_recv_buffer[:, ctx.k_numel :].view(cp_size, *ctx.v_shape).sum(dim=0)
 
         if causal and ctx.qkv_format in ["bshd", "sbhd"]:
             # [b, 2, s//2, h, d] -> [b, s, h, d]
