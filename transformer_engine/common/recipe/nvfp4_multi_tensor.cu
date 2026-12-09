@@ -37,6 +37,7 @@
 #include "../common.h"
 #include "../util/ptx_arch_spec.cuh"
 #include "../utils.cuh"
+#include "partial_cast.h"
 
 namespace transformer_engine {
 namespace nvfp4_recipe {
@@ -54,13 +55,14 @@ struct ShardMeta {
   const void *input;          // shard of the flattened [h, w] tensor, `len` elements
   uint8_t *output;            // packed FP4 bytes; element idx is in output[(idx - start) / 2]
   float *block_amax;          // [tile_rows, tile_cols], contiguous
-  const float *decode_scale;  // [tile_rows, tile_cols], contiguous
+  const void *decode_scale;   // encoded [rows_padded, scale_stride]
   const float *global_scale;  // [1]
   int64_t len;
   int64_t start;
   int64_t h;
   int64_t w;
   int64_t tile_cols;
+  int64_t scale_stride;
   int64_t first_tile_row;  // first tile row the shard touches
   int32_t vec_load;        // whole-tile rows can be read with vector loads
   int32_t vec_store;       // whole-tile rows can be written with 8-byte stores
@@ -81,7 +83,6 @@ struct GlobalAmaxArgs {
 struct ScaleMeta {
   const float *block_amax;   // [tile_rows, tile_cols]
   const float *global_amax;  // [1]
-  float *per_block_scale;    // [tile_rows, tile_cols]
   uint8_t *target_scale;     // [rows_padded, scale_stride]
   float *target_amax;        // [1]
   int64_t tile_rows;
@@ -92,7 +93,7 @@ struct ScaleMeta {
 
 struct ScaleArgs {
   ScaleMeta meta[kMaxTensorsPerLaunch];
-  // Prefix sum of (row groups of 16 rows of target_scale) x tile_cols.
+  // Prefix sum of (row groups of 16 rows of target_scale) x scale_stride.
   int64_t work_offset[kMaxTensorsPerLaunch + 1];
   int num_tensors;
 };
@@ -221,8 +222,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   const int ti = find_tensor(args.work_offset, args.num_tensors, t);
   const ScaleMeta &m = args.meta[ti];
   const int64_t local = t - args.work_offset[ti];
-  const int64_t tile_row = local / m.tile_cols;
-  const int64_t col = local % m.tile_cols;
+  const int64_t tile_row = local / m.scale_stride;
+  const int64_t col = local % m.scale_stride;
 
   const float g_amax = *m.global_amax;
   if (local == 0) *m.target_amax = g_amax;
@@ -233,7 +234,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   constexpr float tiny = 1.17549435e-38f;
 
   float scale_val = 0.0f;
-  if (tile_row < m.tile_rows) {
+  if (tile_row < m.tile_rows && col < m.tile_cols) {
     const float safe_global_amax = fmaxf(g_amax, tiny);
     const float global_scale =
         (g_amax > 0.0f) ? fminf((scale_max * fp4_max) / safe_global_amax, flt_max) : 1.0f;
@@ -241,7 +242,6 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     const float global_scale_multiplier = global_scale * fp4_max_inv;
     const float amax_val = m.block_amax[tile_row * m.tile_cols + col];
     scale_val = fminf(amax_val * global_scale_multiplier, flt_max);
-    m.per_block_scale[tile_row * m.tile_cols + col] = scale_val;
   }
   const ScaleType q = static_cast<ScaleType>(scale_val);
   const uint8_t q_bits = reinterpret_cast<const uint8_t &>(q);
@@ -281,8 +281,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     global_encode_scale = 1.f;
   }
   const float global_decode_scale = 1.0f / global_encode_scale;
-  float tile_decode_scale = m.decode_scale[(r0 / kTileDim) * m.tile_cols + c0 / kTileDim];
-  tile_decode_scale = static_cast<float>(static_cast<ScaleType>(tile_decode_scale));
+  const float tile_decode_scale = static_cast<float>(
+      reinterpret_cast<const ScaleType *>(m.decode_scale)[r0 * m.scale_stride + c0 / kTileDim]);
   constexpr float kFp32Max = 3.402823466e+38F;
   float s = (tile_decode_scale > 0.f) ? 1.0f / (tile_decode_scale * global_decode_scale) : kFp32Max;
   s = fminf(s, kFp32Max);
@@ -375,10 +375,10 @@ void check_input_dtypes(const Tensor *const *inp, size_t num_tensors, DType cast
 }
 
 // Fills one launch's ShardArgs from tensors [begin, end); returns the number of tiles.
-int64_t make_shard_args(ShardArgs *args, const Tensor *const *inp, Tensor *const *out,
-                        Tensor *const *amax, const Tensor *const *scale,
-                        const Tensor *const *global_scale, const size_t *h, const size_t *w,
-                        const size_t *start_offset, size_t begin, size_t end, size_t elem_size) {
+int64_t make_shard_args(ShardArgs *args, const Tensor *const *inp, const Tensor *const *out,
+                        const Tensor *const *full, Tensor *const *amax, const size_t *h,
+                        const size_t *w, const size_t *start_offset, size_t begin, size_t end,
+                        size_t elem_size) {
   int64_t tiles = 0;
   args->num_tensors = static_cast<int>(end - begin);
   for (size_t i = begin; i < end; ++i) {
@@ -387,15 +387,14 @@ int64_t make_shard_args(ShardArgs *args, const Tensor *const *inp, Tensor *const
     m.input = input.data.dptr;
     m.output = out != nullptr ? reinterpret_cast<uint8_t *>(out[i]->data.dptr) : nullptr;
     m.block_amax = amax != nullptr ? reinterpret_cast<float *>(amax[i]->data.dptr) : nullptr;
-    m.decode_scale =
-        scale != nullptr ? reinterpret_cast<const float *>(scale[i]->data.dptr) : nullptr;
-    m.global_scale = global_scale != nullptr
-                         ? reinterpret_cast<const float *>(global_scale[i]->data.dptr)
-                         : nullptr;
+    m.decode_scale = full != nullptr ? full[i]->scale_inv.dptr : nullptr;
+    m.scale_stride = full != nullptr ? static_cast<int64_t>(full[i]->scale_inv.shape[1]) : 0;
+    m.global_scale =
+        full != nullptr ? reinterpret_cast<const float *>(full[i]->scale.dptr) : nullptr;
     m.len = static_cast<int64_t>(input.numel());
     m.start = static_cast<int64_t>(start_offset[i]);
-    m.h = static_cast<int64_t>(h[i]);
-    m.w = static_cast<int64_t>(w[i]);
+    m.h = static_cast<int64_t>(full != nullptr ? full[i]->data.shape[0] : h[i]);
+    m.w = static_cast<int64_t>(full != nullptr ? full[i]->data.shape[1] : w[i]);
     NVTE_CHECK(m.h > 0 && m.w > 0, "NVFP4 2D tensors must not be empty.");
     NVTE_CHECK(m.start % 2 == 0, "NVFP4 2D shards must start at an even element offset, got ",
                m.start, ".");
@@ -435,8 +434,8 @@ void partial_amax(const Tensor *const *inp, Tensor *const *amax, const size_t *h
   for (size_t begin = 0; begin < num_tensors; begin += kMaxTensorsPerLaunch) {
     const size_t end = std::min(num_tensors, begin + kMaxTensorsPerLaunch);
     ShardArgs args;
-    const int64_t tiles = make_shard_args(&args, inp, nullptr, amax, nullptr, nullptr, h, w,
-                                          start_offset, begin, end, typeToSize(input_dtype));
+    const int64_t tiles = make_shard_args(&args, inp, nullptr, nullptr, amax, h, w, start_offset,
+                                          begin, end, typeToSize(input_dtype));
     if (tiles == 0) continue;
     const dim3 grid(static_cast<unsigned>((tiles + kThreadsPerBlock - 1) / kThreadsPerBlock));
     TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
@@ -468,9 +467,8 @@ void global_amax_from_block_amax(const Tensor *const *block_amax, Tensor *const 
 }
 
 void fused_scale(const Tensor *const *block_amax, const Tensor *const *global_amax,
-                 Tensor *const *per_block_scale, Tensor *const *target_scale,
-                 Tensor *const *target_amax, size_t num_tensors, size_t block_len,
-                 DType scale_dtype, cudaStream_t stream) {
+                 Tensor *const *target_scale, Tensor *const *target_amax, size_t num_tensors,
+                 size_t block_len, DType scale_dtype, cudaStream_t stream) {
   NVTE_CHECK(block_len == kTileDim, "NVFP4 2D supports 16x16 tiles only (block_len = 16).");
   for (size_t begin = 0; begin < num_tensors; begin += kMaxTensorsPerLaunch) {
     const size_t end = std::min(num_tensors, begin + kMaxTensorsPerLaunch);
@@ -483,10 +481,6 @@ void fused_scale(const Tensor *const *block_amax, const Tensor *const *global_am
       NVTE_CHECK(amax.dtype() == DType::kFloat32, "Block amax must be float32.");
       NVTE_CHECK(amax.data.shape.size() == 2, "Block amax must be [tile_rows, tile_cols].");
       NVTE_CHECK(global_amax[i]->dtype() == DType::kFloat32, "Global amax must be float32.");
-      NVTE_CHECK(per_block_scale[i]->dtype() == DType::kFloat32,
-                 "Per-block scale must be float32.");
-      NVTE_CHECK(per_block_scale[i]->numel() == amax.numel(),
-                 "Per-block scale must have the shape of the block amax.");
       NVTE_CHECK(scale.dtype() == DType::kByte || scale.dtype() == scale_dtype,
                  "Target scale must be byte storage or have the selected NVFP4 scale dtype.");
       NVTE_CHECK(scale.data.shape.size() == 2, "Target scale must be [rows_padded, columns].");
@@ -496,7 +490,6 @@ void fused_scale(const Tensor *const *block_amax, const Tensor *const *global_am
       ScaleMeta &m = args.meta[i - begin];
       m.block_amax = reinterpret_cast<const float *>(amax.data.dptr);
       m.global_amax = reinterpret_cast<const float *>(global_amax[i]->data.dptr);
-      m.per_block_scale = reinterpret_cast<float *>(per_block_scale[i]->data.dptr);
       m.target_scale = reinterpret_cast<uint8_t *>(scale.data.dptr);
       m.target_amax = reinterpret_cast<float *>(target_amax[i]->data.dptr);
       m.tile_rows = static_cast<int64_t>(amax.data.shape[0]);
@@ -510,7 +503,7 @@ void fused_scale(const Tensor *const *block_amax, const Tensor *const *global_am
       NVTE_CHECK((m.rows_padded + kTileDim - 1) / kTileDim >= m.tile_rows, "Target scale has ",
                  m.rows_padded, " rows, too few for ", m.tile_rows, " tile rows.");
       args.work_offset[i - begin] = work;
-      work += ((m.rows_padded + kTileDim - 1) / kTileDim) * m.tile_cols;
+      work += ((m.rows_padded + kTileDim - 1) / kTileDim) * m.scale_stride;
     }
     args.work_offset[end - begin] = work;
     if (work == 0) continue;
@@ -522,26 +515,31 @@ void fused_scale(const Tensor *const *block_amax, const Tensor *const *global_am
   }
 }
 
-void partial_cast(const Tensor *const *inp, Tensor *const *out, const Tensor *const *scale,
-                  const Tensor *const *global_scale, const size_t *h, const size_t *w,
-                  const size_t *start_offset, size_t num_tensors, size_t block_len,
-                  DType cast_dtype, DType scale_dtype, cudaStream_t stream) {
-  NVTE_CHECK(block_len == kTileDim, "NVFP4 2D supports 16x16 tiles only (block_len = 16).");
+void partial_cast(const Tensor *const *inp, const Tensor *const *out, const Tensor *const *full,
+                  const size_t *start_offset, size_t num_tensors, DType cast_dtype,
+                  cudaStream_t stream) {
   if (num_tensors == 0) return;
   check_input_dtypes(inp, num_tensors, cast_dtype);
   const DType input_dtype = inp[0]->dtype();
+  const DType scale_dtype = full[0]->scale_inv.dtype;
   for (size_t i = 0; i < num_tensors; ++i) {
-    NVTE_CHECK(out[i]->dtype() == DType::kByte, "NVFP4 rowwise data must be uint8.");
-    NVTE_CHECK(out[i]->numel() >= (inp[i]->numel() + 1) / 2,
-               "NVFP4 output is smaller than the packed shard.");
-    check_tile_buffer(*scale[i], h[i], w[i], "Scale");
-    NVTE_CHECK(global_scale[i]->dtype() == DType::kFloat32 && global_scale[i]->numel() == 1,
-               "Global scale must be a single float32 element.");
+    const auto &metadata = *full[i];
+    const auto &scale = metadata.scale_inv;
+    const auto &shape = metadata.data.shape;
+    NVTE_CHECK(out[i]->data.dtype == DType::kFloat4E2M1 && !metadata.row_scaled_nvfp4,
+               "Partial cast requires NVFP4 2D output");
+    NVTE_CHECK(scale.dptr != nullptr && scale.shape.size() == 2 && scale.shape[0] >= shape[0] &&
+                   scale.shape[1] >= (shape[1] + kTileDim - 1) / kTileDim,
+               "Invalid NVFP4 inverse scale buffer");
+    NVTE_CHECK(scale.dtype == scale_dtype, "NVFP4 scale dtypes must match within a launch");
+    NVTE_CHECK(metadata.scale.dptr != nullptr && metadata.scale.dtype == DType::kFloat32 &&
+                   metadata.scale.numel() == 1,
+               "NVFP4 requires a scalar float32 global encoding scale");
   }
   for (size_t begin = 0; begin < num_tensors; begin += kMaxTensorsPerLaunch) {
     const size_t end = std::min(num_tensors, begin + kMaxTensorsPerLaunch);
     ShardArgs args;
-    const int64_t tiles = make_shard_args(&args, inp, out, nullptr, scale, global_scale, h, w,
+    const int64_t tiles = make_shard_args(&args, inp, out, full, nullptr, nullptr, nullptr,
                                           start_offset, begin, end, typeToSize(input_dtype));
     if (tiles == 0) continue;
     const dim3 grid(static_cast<unsigned>((tiles + kThreadsPerBlock - 1) / kThreadsPerBlock));
@@ -557,6 +555,11 @@ void partial_cast(const Tensor *const *inp, Tensor *const *out, const Tensor *co
   }
 }
 
+#else
+void partial_cast(const Tensor *const *, const Tensor *const *, const Tensor *const *,
+                  const size_t *, size_t, DType, cudaStream_t) {
+  NVTE_ERROR("FP4 support requires CUDA 12.8+, but compile-time CUDA version is ", CUDA_VERSION);
+}
 #endif  // FP4_TYPE_SUPPORTED
 
 }  // namespace multi_tensor
@@ -606,8 +609,7 @@ void nvte_nvfp4_2d_multi_tensor_global_amax(const NVTETensor *block_amax, NVTETe
 }
 
 void nvte_nvfp4_2d_multi_tensor_fused_scale(const NVTETensor *block_amax,
-                                            const NVTETensor *global_amax,
-                                            NVTETensor *per_block_scale, NVTETensor *target_scale,
+                                            const NVTETensor *global_amax, NVTETensor *target_scale,
                                             NVTETensor *target_amax, size_t num_tensors,
                                             size_t block_len, NVTEDType scale_dtype,
                                             cudaStream_t stream) {
@@ -616,32 +618,11 @@ void nvte_nvfp4_2d_multi_tensor_fused_scale(const NVTETensor *block_amax,
   using namespace transformer_engine;
   const auto block_amax_t = convert_list(block_amax, num_tensors);
   const auto global_amax_t = convert_list(global_amax, num_tensors);
-  const auto per_block_scale_t = convert_list(per_block_scale, num_tensors);
   const auto target_scale_t = convert_list(target_scale, num_tensors);
   const auto target_amax_t = convert_list(target_amax, num_tensors);
-  nvfp4_recipe::multi_tensor::fused_scale(
-      block_amax_t.data(), global_amax_t.data(), per_block_scale_t.data(), target_scale_t.data(),
-      target_amax_t.data(), num_tensors, block_len, static_cast<DType>(scale_dtype), stream);
-#else
-  NVTE_ERROR("FP4 support requires CUDA 12.8+, but compile-time CUDA version is ", CUDA_VERSION);
-#endif  // FP4_TYPE_SUPPORTED
-}
-
-void nvte_nvfp4_2d_multi_tensor_partial_cast(
-    const NVTETensor *inp, NVTETensor *out, const NVTETensor *scale, const NVTETensor *global_scale,
-    const size_t *h, const size_t *w, const size_t *start_offset, size_t num_tensors,
-    size_t block_len, NVTEDType cast_dtype, NVTEDType scale_dtype, cudaStream_t stream) {
-#if FP4_TYPE_SUPPORTED
-  NVTE_API_CALL(nvte_nvfp4_2d_multi_tensor_partial_cast);
-  using namespace transformer_engine;
-  const auto inp_t = convert_list(inp, num_tensors);
-  const auto out_t = convert_list(out, num_tensors);
-  const auto scale_t = convert_list(scale, num_tensors);
-  const auto global_scale_t = convert_list(global_scale, num_tensors);
-  nvfp4_recipe::multi_tensor::partial_cast(inp_t.data(), out_t.data(), scale_t.data(),
-                                           global_scale_t.data(), h, w, start_offset, num_tensors,
-                                           block_len, static_cast<DType>(cast_dtype),
-                                           static_cast<DType>(scale_dtype), stream);
+  nvfp4_recipe::multi_tensor::fused_scale(block_amax_t.data(), global_amax_t.data(),
+                                          target_scale_t.data(), target_amax_t.data(), num_tensors,
+                                          block_len, static_cast<DType>(scale_dtype), stream);
 #else
   NVTE_ERROR("FP4 support requires CUDA 12.8+, but compile-time CUDA version is ", CUDA_VERSION);
 #endif  // FP4_TYPE_SUPPORTED
