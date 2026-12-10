@@ -13,7 +13,7 @@ import warnings
 import logging
 import functools
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 import numpy as np
 from packaging.version import Version as PkgVersion
 
@@ -23,7 +23,7 @@ import torch.nn.functional as F
 import transformer_engine_torch as tex
 import transformer_engine as te
 from transformer_engine.pytorch.device import te_device_type
-from transformer_engine.pytorch.cpp_extensions.fused_attn import (
+from transformer_engine.pytorch.constants import (
     QKVLayout,
     QKVFormat,
     AttnBiasType,
@@ -36,6 +36,15 @@ from transformer_engine.pytorch.cpp_extensions.fused_attn import (
     META_DO,
     META_S,
     META_DP,
+    TE_DType,
+    DType,
+    MXFP8_BLOCK_SCALING_SIZE,
+)
+from transformer_engine.common.cudnn.mxfp8_utils import (
+    quantization_direction as mxfp8_quantization_direction,
+    scale_reordering as mxfp8_scale_reordering,
+    shape_error as mxfp8_shape_error,
+    support_error as mxfp8_support_error,
 )
 from transformer_engine.pytorch.attention.inference import InferenceParams
 from transformer_engine.pytorch.cpu_offload import is_cpu_offload_enabled
@@ -51,7 +60,6 @@ from transformer_engine.pytorch.tensor.storage.mxfp8_tensor_storage import MXFP8
 import transformer_engine.pytorch.triton.mxfp8_bhsd_swizzle as triton_mxfp8_bhsd_swizzle
 
 from transformer_engine.pytorch.quantization import get_fp8_te_dtype
-from transformer_engine.pytorch.constants import TE_DType, DType, MXFP8_BLOCK_SCALING_SIZE
 
 
 from transformer_engine.pytorch.utils import (
@@ -74,6 +82,31 @@ _print_layer = int(os.getenv("NVTE_PRINT_LAYER_NUMBER", "1"))
 _print_rank = int(os.getenv("NVTE_PRINT_RANK", "0"))
 
 _cu_seqlens_cache = {}
+
+# `get_attention_backend` reads these at call time, so they belong in the key of any cache
+# that memoizes a backend selection or a decision derived from one.
+BACKEND_SELECTION_ENV_VARS = (
+    "NVTE_FLASH_ATTN",
+    "NVTE_FLASH_ATTN_V2",
+    "NVTE_FLASH_ATTN_V3",
+    "NVTE_FLASH_ATTN_V4",
+    "NVTE_FUSED_ATTN",
+    "NVTE_UNFUSED_ATTN",
+)
+
+# Global var for MLA padding cache.
+_should_pad_qkv_head_dim_cache: Dict[str, Any] = {
+    "attention_params": None,
+    "has_packed_qkv": None,
+    "environment": None,
+    "should_pad": None,
+}
+
+
+def clear_should_pad_qkv_head_dim_cache() -> None:
+    """Drop the memoized padding decision when backend selection is invalidated."""
+    for key in _should_pad_qkv_head_dim_cache:
+        _should_pad_qkv_head_dim_cache[key] = None
 
 
 class AttentionLogging:
@@ -256,6 +289,8 @@ class AttentionParams:
         Attention bias type, {`no_bias`, `pre_scale_bias`, `post_scale_bias`, `alibi`}.
     core_attention_bias_shape : Optional[Tuple[int, int, int, int]], default = None
         Attention bias shape, (b, h, sq, skv).
+    core_attention_bias_stride : Optional[Tuple[int, int, int, int]], default = None
+        Attention bias strides. None describes contiguous storage.
     core_attention_bias_requires_grad : bool, default = True
         Whether attention bias requires gradient.
     pad_between_seqs : bool, default = False
@@ -349,6 +384,7 @@ class AttentionParams:
     has_score_mod_bprop: bool = False
     device: Optional[torch.device] = None
     requires_backward: bool = True
+    core_attention_bias_stride: Optional[Tuple[int, int, int, int]] = None
 
     def __eq__(self, other):
         """
@@ -395,6 +431,8 @@ class FusedAttentionParams:
     o_dtype: DType = DType.kBFloat16
     do_dtype: DType = DType.kBFloat16
     dqkv_dtype: DType = DType.kBFloat16
+    # Model precision for backward when NVTE_FP8_DPA_BWD=0.
+    nominal_dtype: Optional[DType] = None
 
     # tensor layouts
     qkv_layout: tex.NVTE_QKV_Layout = tex.NVTE_QKV_Layout.NVTE_QKV_Layout_NOT_SET
@@ -429,6 +467,10 @@ class FusedAttentionParams:
     bias_seqlen_q: int = 0
     bias_seqlen_kv: int = 0
 
+    # None preserves the training-mode default for direct support queries.
+    requires_backward: Optional[bool] = None
+    bias_stride: Optional[Tuple[int, int, int, int]] = None
+
 
 class _NoOpLogger:
     """
@@ -455,7 +497,7 @@ no_op_logger = _NoOpLogger()
 
 @torch.compiler.assume_constant_result
 def _get_fused_attn_backend(**fused_attn_kwargs):
-    """Constant-foldable tex.get_fused_attn_backend: the result depends only on
+    """Constant-foldable cuDNN Python support query: the result depends only on
     the attention config.
 
     Returns a plain int rather than a FusedAttnBackend member: dynamo
@@ -464,7 +506,9 @@ def _get_fused_attn_backend(**fused_attn_kwargs):
     graph break because it is baked into the graph as a literal, while an enum
     member comes out of the reconstruction corrupted (see the cast at the call
     site, which restores the enum)."""
-    fused_attention_backend, reject_message = tex.get_fused_attn_backend(
+    from transformer_engine.pytorch.cpp_extensions.fused_attn import get_fused_attn_backend
+
+    fused_attention_backend, reject_message = get_fused_attn_backend(
         FusedAttentionParams(**fused_attn_kwargs)
     )
     return int(fused_attention_backend), reject_message
@@ -559,6 +603,7 @@ def get_attention_backend(
         if not logger.hasHandlers():
             logger.addHandler(AttentionLogging._stream_handler)
     device_compute_capability = get_device_compute_capability(attention_params.device)
+    is_sm12x = device_compute_capability[0] == 12
     cudnn_version = get_cudnn_version()
     run_config = {
         "transformer_engine_version": te.__version__,
@@ -758,66 +803,35 @@ def get_attention_backend(
             if not allow_emulation:
                 logger.debug("Disabling UnfusedDotProductAttention for FP8 attention")
                 use_unfused_attention = False
-        if use_fused_attention and fp8_recipe.delayed():
-            if (
-                device_compute_capability >= (10, 0)
-                and deterministic
-                and cudnn_version < (9, 18, 0)
-            ):
-                logger.debug(
-                    "Disabling FusedAttention for FP8 delayed scaling on arch >= sm100 with"
-                    " determinism for cuDNN < 9.18.0"
-                )
-                use_fused_attention = False
         if use_fused_attention and fp8_recipe.float8_current_scaling():
             if device_compute_capability < (10, 0):
                 logger.debug("Disabling FusedAttention for FP8 current scaling on arch < sm100")
                 use_fused_attention = False
-            else:
-                if cudnn_version < (9, 14, 0):
-                    logger.debug(
-                        "Disabling FusedAttention for FP8 current scaling with cuDNN < 9.14.0"
-                    )
-                    use_fused_attention = False
-                else:
-                    if deterministic and cudnn_version < (9, 18, 0):
-                        logger.debug(
-                            "Disabling FusedAttention for FP8 current scaling with determinism"
-                            " for cuDNN < 9.18.0"
-                        )
-                        use_fused_attention = False
         if use_fused_attention and fp8_recipe.mxfp8():
-            if device_compute_capability < (10, 0):
-                logger.debug("Disabling FusedAttention for MXFP8 on arch < sm100")
+            reason = mxfp8_support_error(
+                10 * device_compute_capability[0] + device_compute_capability[1],
+                10000 * cudnn_version[0] + 100 * cudnn_version[1] + cudnn_version[2],
+                qkv_format,
+            )
+            if fp8_recipe.fp8_mha:
+                reason = "MXFP8 attention does not support fp8_mha=True."
+            if reason:
+                logger.debug("Disabling FusedAttention: %s", reason)
                 use_fused_attention = False
-            elif fp8_recipe.fp8_mha:
-                logger.debug("Disabling FusedAttention for MXFP8 with fp8_mha=True")
-                use_fused_attention = False
-            else:
-                if cudnn_version < (9, 21, 0):
-                    logger.debug("Disabling FusedAttention for MXFP8 with cuDNN < 9.21.0")
-                    use_fused_attention = False
-                elif cudnn_version in ((9, 23, 0), (9, 23, 1)):
-                    # 9.23.0/9.23.1: known bugs with MXFP8 SDPA
-                    logger.debug("Disabling FusedAttention for MXFP8 with cuDNN 9.23.0/9.23.1")
-                    use_fused_attention = False
-                elif qkv_format == "thd":
-                    logger.debug("Disabling FusedAttention for MXFP8 with qkv_format = thd")
-                    use_fused_attention = False
         if use_fused_attention and (fp8_recipe.float8_block_scaling() or fp8_recipe.nvfp4()):
             logger.debug("Disabling FusedAttention for %s", fp8_recipe.__class__.__name__)
             use_fused_attention = False
 
-        if device_compute_capability == (12, 0):
+        if is_sm12x:
             if use_flash_attention:
                 logger.debug(
                     "Disabling FlashAttention as FP8 is not supported"
-                    " for compute capability = sm120"
+                    " for compute capability = sm12x"
                 )
             if use_fused_attention:
                 logger.debug(
                     "Disabling FusedAttention as FP8 is not supported"
-                    " for compute capability = sm120"
+                    " for compute capability = sm12x"
                 )
             use_flash_attention = False
             use_fused_attention = False
@@ -956,14 +970,14 @@ def get_attention_backend(
     # Flash v4 | FP16/BF16      | TODO            | sm80+        | bshd,sbhd,thd | TODO
     # Unfused  | FP32/FP16/BF16 | non-paged/paged | all          | bshd,sbhd,thd | >= 1
     if inference_params is not None:
-        # Temporarily disabling fused attention for kv caching for sm89/sm120 irrespective of
+        # Temporarily disabling fused attention for kv caching for sm89/sm12x irrespective of
         # cuDNN version until the cuDNN bug is resolved.
-        if device_compute_capability in ((8, 9), (12, 0)):
-            logger.debug("Disabling FusedAttention for KV caching for sm89/sm120")
+        if device_compute_capability == (8, 9) or is_sm12x:
+            logger.debug("Disabling FusedAttention for KV caching for sm89/sm12x")
             use_fused_attention = False
-        # Temporarily disable FlashAttention for KV caching on sm120
-        if device_compute_capability == (12, 0):
-            logger.debug("Disabling FlashAttention for KV caching for sm120")
+        # Temporarily disable FlashAttention for KV caching on sm12x
+        if is_sm12x:
+            logger.debug("Disabling FlashAttention for KV caching for sm12x")
             use_flash_attention = False
         if context_parallel:
             logger.debug("Disabling all backends for KV caching with context parallelism")
@@ -1018,6 +1032,14 @@ def get_attention_backend(
 
     # Filter: Head dimension
     if head_dim_qk != head_dim_v:
+        if use_flash_attention_2 and FlashAttentionUtils.is_installed:
+            logger.debug(
+                "Disabling FlashAttention 2 as it does not support head_dim_qk != head_dim_v. "
+                "Found: head_dim_qk = %s, head_dim_v = %s.",
+                head_dim_qk,
+                head_dim_v,
+            )
+            use_flash_attention_2 = False
         qkv_layout_group = qkv_layout.replace("b", "").replace("s", "").replace("t", "")
         if use_fused_attention and qkv_layout_group != "hd_hd_hd":
             logger.debug(
@@ -1025,41 +1047,35 @@ def get_attention_backend(
                 qkv_layout,
             )
             use_fused_attention = False
-        if (
-            device_compute_capability == (12, 0)
-            and (head_dim_qk > 128 or head_dim_qk % 8 != 0)
-            and is_training
-        ):
+        if is_sm12x and (head_dim_qk > 128 or head_dim_qk % 8 != 0) and is_training:
             if use_fused_attention:
                 logger.debug(
                     "Disabling FusedAttention as MLA for backward pass is not supported for compute"
-                    " capability = sm120 for a head_dim_qk > 128 or head_dim_qk %%8 != 0. Found:"
+                    " capability = sm12x for a head_dim_qk > 128 or head_dim_qk %%8 != 0. Found:"
                     " head_dim_qk = %s",
                     head_dim_qk,
                 )
             use_fused_attention = False
 
-    fa2_padded_head_dim = max(head_dim_qk, head_dim_v)
     if (  # pylint: disable=too-many-boolean-expressions
         use_flash_attention_2
         and FlashAttentionUtils.is_installed
         and (
-            fa2_padded_head_dim > 256
-            or fa2_padded_head_dim % 8 != 0
+            max(head_dim_qk, head_dim_v) > 256
+            or head_dim_qk % 8 != 0
+            or head_dim_v % 8 != 0
             or (
-                fa2_padded_head_dim > 192
+                max(head_dim_qk, head_dim_v) > 192
                 and device_compute_capability not in ((8, 0), (9, 0), (10, 0), (12, 0))
             )
         )
     ):
         logger.debug(
             "Disabling FlashAttention 2 due to unsupported head_dim_qk and head_dim_v. "
-            "Supported after padding: padded head_dim %%8 = 0, padded head_dim <= 256 "
-            "(>192 requires sm80/90/100+). "
-            "Found: head_dim_qk = %s, head_dim_v = %s, padded head_dim = %s, on sm%s.",
+            "Supported: head_dim %%8 = 0, head_dim <= 256 (>192 requires sm80/90/100+). "
+            "Found: head_dim_qk = %s, head_dim_v = %s, on sm%s.",
             head_dim_qk,
             head_dim_v,
-            fa2_padded_head_dim,
             ".".join([str(i) for i in device_compute_capability]),
         )
         use_flash_attention_2 = False
@@ -1199,22 +1215,14 @@ def get_attention_backend(
             if use_unfused_attention:
                 logger.debug("Disabling UnfusedDotProductAttention for pad_between_seqs = True")
             use_unfused_attention = False
-        if device_compute_capability == (12, 0):
-            if cudnn_version < (9, 18, 1):
-                if use_fused_attention:
-                    logger.debug(
-                        "Disabling FusedAttention when Q or KV uses THD because it is"
-                        " not supported for compute capability = sm120 and cuDNN version < 9.18.1"
-                    )
-                use_fused_attention = False
-            elif qkv_layout in {"t3hd", "th3d"}:
-                if use_fused_attention:
-                    logger.debug(
-                        "Disabling FusedAttention as qkv_layout = %s is not supported for"
-                        " compute capability = sm120",
-                        qkv_layout,
-                    )
-                use_fused_attention = False
+        if is_sm12x and qkv_layout in {"t3hd", "th3d"}:
+            if use_fused_attention:
+                logger.debug(
+                    "Disabling FusedAttention as qkv_layout = %s is not supported for"
+                    " compute capability = sm12x",
+                    qkv_layout,
+                )
+            use_fused_attention = False
 
     # Filter: Dropout
     if attention_dropout != 0.0:
@@ -1253,13 +1261,6 @@ def get_attention_backend(
                     softmax_type,
                 )
                 use_unfused_attention = False
-        if qkv_format == "thd" and cudnn_version < (9, 18, 0):
-            logger.debug(
-                "Disabling FusedAttention for softmax_type = %s, qkv_format = thd and cuDNN"
-                " version < 9.18",
-                softmax_type,
-            )
-            use_fused_attention = False
         if context_parallel and cp_comm_type != "a2a":
             logger.debug(
                 "Disabling FusedAttention for context parallelism with softmax_type = %s and"
@@ -1648,8 +1649,12 @@ def get_attention_backend(
             bias_batch_size, bias_num_heads, bias_seqlen_q, bias_seqlen_kv = (
                 fu_core_attention_bias_shape
             )
+        model_dtype = qkv_dtype
+        if model_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            model_dtype = nominal_dtype if nominal_dtype is not None else torch.bfloat16
         base_fused_attn_kwargs = {
             "is_training": is_training,
+            "requires_backward": attention_params.requires_backward,
             "deterministic": deterministic,
             "cuda_graph": cuda_graph,
             "return_max_logit": return_max_logit,
@@ -1666,6 +1671,7 @@ def get_attention_backend(
             "o_dtype": o_type,
             "do_dtype": do_type,
             "dqkv_dtype": dqkv_type,
+            "nominal_dtype": TE_DType[model_dtype],
             "qkv_layout": QKVLayout[spec.qkv_layout],
             "o_format": QKVFormat[o_format],
             "do_format": QKVFormat[do_format],
@@ -1691,6 +1697,12 @@ def get_attention_backend(
             "bias_num_heads": bias_num_heads,
             "bias_seqlen_q": bias_seqlen_q,
             "bias_seqlen_kv": bias_seqlen_kv,
+            # CP steps materialize contiguous bias slices; ALiBi conversion does too.
+            "bias_stride": (
+                attention_params.core_attention_bias_stride
+                if not context_parallel and fu_core_attention_bias_type == core_attention_bias_type
+                else None
+            ),
         }
         # Context-parallel per-step configs
         if context_parallel:
@@ -1758,7 +1770,7 @@ def get_attention_backend(
         if (
             use_fused_attention
             and has_score_mod
-            and fused_attention_backend != FusedAttnBackend.F16_arbitrary_seqlen.value
+            and fused_attention_backend != FusedAttnBackend.F16.value
         ):
             logger.debug(
                 "Disabling FusedAttention for score_mod because sub-backend %s is not "
@@ -1822,7 +1834,7 @@ def get_attention_backend(
             fused_attention_backend = None
         if (
             fused_attention_backend == FusedAttnBackend.FP8.value
-            and is_training
+            and attention_params.requires_backward
             and (device_compute_capability < (9, 0) or cudnn_version < (9, 19, 0))
         ):
             logger.debug(
@@ -1832,8 +1844,8 @@ def get_attention_backend(
             use_fused_attention = False
             fused_attention_backend = None
         if (
-            fused_attention_backend == FusedAttnBackend.F16_arbitrary_seqlen.value
-            and is_training
+            fused_attention_backend == FusedAttnBackend.F16.value
+            and attention_params.requires_backward
             and (device_compute_capability < (9, 0) or core_attention_bias_requires_grad)
         ):
             logger.debug("Disabling FusedAttention for determinism reasons with post_scale_bias")
@@ -1845,15 +1857,15 @@ def get_attention_backend(
         # was observed to grow super-linearly (B=4 took ~4x the B=2 amount, not 2x) —
         # revisit if a config uses B>2.
         SM90_DET_FUSED_THD_BWD_MAX_BHSS = 1 << 30
-        is_sm90_f16_thd_training = (
-            fused_attention_backend == FusedAttnBackend.F16_arbitrary_seqlen.value
-            and is_training
+        is_sm90_f16_thd_backward = (
+            fused_attention_backend == FusedAttnBackend.F16.value
+            and attention_params.requires_backward
             and qkv_format == "thd"
             and device_compute_capability == (9, 0)
         )
         if (
             use_fused_attention
-            and is_sm90_f16_thd_training
+            and is_sm90_f16_thd_backward
             and batch_size * num_heads * max_seqlen_q * max_seqlen_kv
             >= SM90_DET_FUSED_THD_BWD_MAX_BHSS
         ):
@@ -1988,6 +2000,99 @@ def get_attention_backend(
         use_unfused_attention,
         available_backends,
     )
+
+
+@torch.no_grad()
+def should_pad_qkv_head_dim(
+    attention_params: AttentionParams,
+    has_packed_qkv: bool,
+    invalidate_cache: bool = False,
+) -> bool:
+    """Decide whether to pad Q/K/V to a common head dim.
+
+    This returns `True` in two cases:
+    1. when neither `FlashAttention` nor `FusedAttention` runs the native head dims, so padding
+       may enable one of them.
+    2. when only one of them runs the native head dims, and padding reaches the other one, which
+       backend selection ranks higher for this configuration.
+
+    The decision is memoized on `attention_params`, `has_packed_qkv` and the backend-selection
+    environment. Callers that invalidate backend selection for any other reason must pass
+    `invalidate_cache=True`.
+
+    Parameters
+    ----------
+    attention_params : AttentionParams
+        Attention parameters for the native (unpadded) QK and V head dimensions.
+    has_packed_qkv : bool
+        Whether the caller passed a packed `qkv_layer` or `kv_layer` buffer.
+    invalidate_cache : bool
+        Whether to invalidate the cache prior to checking it.
+
+    Returns
+    -------
+    bool
+        Whether Q/K/V should be padded to a common (the wider) head dim.
+    """
+    if invalidate_cache:
+        clear_should_pad_qkv_head_dim_cache()
+    if attention_params.head_dim_qk == attention_params.head_dim_v:
+        return False
+
+    environment = tuple(os.environ.get(name) for name in BACKEND_SELECTION_ENV_VARS)
+    if (
+        _should_pad_qkv_head_dim_cache["attention_params"] == attention_params
+        and _should_pad_qkv_head_dim_cache["has_packed_qkv"] is has_packed_qkv
+        and _should_pad_qkv_head_dim_cache["environment"] == environment
+    ):
+        return _should_pad_qkv_head_dim_cache["should_pad"]
+
+    # Check whether padding must be skipped because FP8 DPA is active and the caller passed packed
+    # QKV/KV buffers.
+    recipe = (attention_params.fp8_meta or {}).get("recipe", None)
+    should_pad = not (
+        attention_params.fp8 and recipe is not None and getattr(recipe, "fp8_dpa", False)
+    )
+    # `should_pad=False` indicates that FP8 DPA is active.
+    if not should_pad:
+        should_pad = not has_packed_qkv
+
+    if should_pad:
+        native_backend = get_attention_backend(attention_params)
+        native_use_flash_attention = native_backend[0]
+        native_use_fused_attention = native_backend[2]
+        native_available_backends = native_backend[5]
+        if native_available_backends[0] and native_available_backends[1]:
+            # Both FlashAttention and FusedAttention run the native head dims, so backend
+            # selection has already picked the better of the two and padding cannot improve on it.
+            should_pad = False
+        else:
+            padded_head_dim = max(attention_params.head_dim_qk, attention_params.head_dim_v)
+            padded_params = replace(
+                attention_params,
+                head_dim_qk=padded_head_dim,
+                head_dim_v=padded_head_dim,
+            )
+            padded_backend = get_attention_backend(padded_params)
+            padded_use_flash_attention = padded_backend[0]
+            padded_use_fused_attention = padded_backend[2]
+            if not (native_use_flash_attention or native_use_fused_attention):
+                # Neither FlashAttention nor FusedAttention runs the native head dims, so pad if
+                # either runs the padded ones.
+                should_pad = padded_use_flash_attention or padded_use_fused_attention
+            else:
+                # Exactly one of FlashAttention and FusedAttention runs the native head dims. Pad
+                # only if padding reaches the other one, which backend selection ranks higher.
+                should_pad = (
+                    padded_use_flash_attention or padded_use_fused_attention
+                ) and padded_use_flash_attention != native_use_flash_attention
+    # Store a shallow copy as the key to avoid later `attention_params` in-place modifications
+    # resulting in subsequent cache misses.
+    _should_pad_qkv_head_dim_cache["attention_params"] = replace(attention_params)
+    _should_pad_qkv_head_dim_cache["has_packed_qkv"] = has_packed_qkv
+    _should_pad_qkv_head_dim_cache["environment"] = environment
+    _should_pad_qkv_head_dim_cache["should_pad"] = should_pad
+    return should_pad
 
 
 @torch.no_grad()
@@ -3477,25 +3582,21 @@ def _mxfp8_transpose_swizzle_unfused(fp8_tensors, src_format):
     rs_list = [t._rowwise_scale_inv for t in fp8_tensors]
     cs_list = [t._columnwise_scale_inv for t in fp8_tensors]
 
-    def _align_up(x, a):
-        return ((x + a - 1) // a) * a
-
-    def _bhsd_shape(src_4d, d_pad):
+    def _bhsd_shape(src_4d):
         if src_format == "sbhd":
             S, B, H, _ = src_4d.shape
         else:
             B, S, H, _ = src_4d.shape
-        return (B, H, S, d_pad)
+        return (B, H, S, src_4d.shape[-1])
 
-    def _build_outputs(scale_list, alignment):
+    def _build_outputs(scale_list, columnwise):
         entries = []
         total = 0
         for s in scale_list:
             if s is None:
                 entries.append(None)
                 continue
-            d_pad = _align_up(s.shape[-1], alignment)
-            shape = _bhsd_shape(s, d_pad)
+            shape, _, _ = mxfp8_scale_reordering(_bhsd_shape(s), columnwise)
             numel = 1
             for dim in shape:
                 numel *= dim
@@ -3507,8 +3608,8 @@ def _mxfp8_transpose_swizzle_unfused(fp8_tensors, src_format):
         buf = torch.empty(total, dtype=torch.uint8, device=device)
         return [buf[e[0] : e[0] + e[1]].view(e[2]) if e is not None else None for e in entries]
 
-    rs_outs = _build_outputs(rs_list, 4)
-    cs_outs = _build_outputs(cs_list, 128)
+    rs_outs = _build_outputs(rs_list, False)
+    cs_outs = _build_outputs(cs_list, True)
 
     rs_permuted = tex.multi_tensor_transpose_to_bhsd(
         rs_list, original_format=src_format, outputs=rs_outs
@@ -3561,10 +3662,8 @@ def combine_and_quantize(
         d_v = v.shape[_d_dim[qkv_format]]
         s_q = q.shape[_s_dim[q_format]]
         s_kv = v.shape[_s_dim[kv_format]]
-        assert s_q % 128 == 0 and s_kv % 128 == 0 and d_qk % 32 == 0 and d_v % 32 == 0, (
-            "MXFP8 quantization requires s_q % 128 == 0, s_kv % 128 == 0, d_qk % 32 == 0, d_v % 32"
-            f" == 0. Found {s_q=}, {s_kv=}, {d_qk=}, {d_v=}."
-        )
+        alignment_error = mxfp8_shape_error(s_q, s_kv, d_qk, d_v)
+        assert not alignment_error, alignment_error
 
         if qkv_layout not in ("bshd_bshd_bshd", "sbhd_sbhd_sbhd"):
             keep_same_data_and_scale_inv_format = True
@@ -3572,20 +3671,13 @@ def combine_and_quantize(
         # ---- Fast path: quantize in original layout, permute scale_inv to BHSD, then swizzle ----
         if not keep_same_data_and_scale_inv_format:
             q_quantizer, k_quantizer, v_quantizer = [qkv_quantizer.copy() for _ in range(3)]
-            if used_in_forward and not used_in_backward:
-                q_quantizer.rowwise_usage = True
-                q_quantizer.columnwise_usage = False
-                k_quantizer.rowwise_usage = True
-                k_quantizer.columnwise_usage = False
-                v_quantizer.rowwise_usage = False
-                v_quantizer.columnwise_usage = True
-            elif (not used_in_forward) and used_in_backward:
-                q_quantizer.rowwise_usage = True
-                q_quantizer.columnwise_usage = True
-                k_quantizer.rowwise_usage = True
-                k_quantizer.columnwise_usage = True
-                v_quantizer.rowwise_usage = True
-                v_quantizer.columnwise_usage = False
+            if used_in_forward != used_in_backward:
+                for quantizer, (rowwise, columnwise) in zip(
+                    (q_quantizer, k_quantizer, v_quantizer),
+                    mxfp8_quantization_direction(backward=used_in_backward),
+                ):
+                    quantizer.rowwise_usage = rowwise
+                    quantizer.columnwise_usage = columnwise
             (q_fp8, k_fp8, v_fp8), qkv_scale_inv_format = mxfp8_quantize_fast_path(
                 [(q, q_quantizer), (k, k_quantizer), (v, v_quantizer)], qkv_format
             )
@@ -3608,20 +3700,13 @@ def combine_and_quantize(
         q, k, v = [x.view(-1, x.shape[-1]) for x in [q, k, v]]
 
         q_quantizer, k_quantizer, v_quantizer = [qkv_quantizer.copy() for _ in range(3)]
-        if used_in_forward and not used_in_backward:
-            q_quantizer.rowwise_usage = True
-            q_quantizer.columnwise_usage = False
-            k_quantizer.rowwise_usage = True
-            k_quantizer.columnwise_usage = False
-            v_quantizer.rowwise_usage = False
-            v_quantizer.columnwise_usage = True
-        elif (not used_in_forward) and used_in_backward:
-            q_quantizer.rowwise_usage = True
-            q_quantizer.columnwise_usage = True
-            k_quantizer.rowwise_usage = True
-            k_quantizer.columnwise_usage = True
-            v_quantizer.rowwise_usage = True
-            v_quantizer.columnwise_usage = False
+        if used_in_forward != used_in_backward:
+            for quantizer, (rowwise, columnwise) in zip(
+                (q_quantizer, k_quantizer, v_quantizer),
+                mxfp8_quantization_direction(backward=used_in_backward),
+            ):
+                quantizer.rowwise_usage = rowwise
+                quantizer.columnwise_usage = columnwise
         q_fp8, k_fp8, v_fp8 = [
             quant(x) for quant, x in zip([q_quantizer, k_quantizer, v_quantizer], [q, k, v])
         ]

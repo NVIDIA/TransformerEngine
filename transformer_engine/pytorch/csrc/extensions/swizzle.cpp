@@ -85,6 +85,7 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> swizzle_scales_
   const auto scaling_mode = tensor.scaling_mode();
   switch (scaling_mode) {
     case NVTE_MXFP8_1D_SCALING:
+    case NVTE_MXFP4_1D_SCALING:
     case NVTE_NVFP4_1D_SCALING:
       // Tensor format requires scale swizzling
       break;
@@ -198,6 +199,7 @@ std::optional<at::Tensor> multi_tensor_swizzle_scales_for_gemm_impl(
   // Return early if scale swizzling is not required
   switch (scaling_mode) {
     case NVTE_MXFP8_1D_SCALING:
+    case NVTE_MXFP4_1D_SCALING:
     case NVTE_NVFP4_1D_SCALING:
       // Tensor format requires scale swizzling
       break;
@@ -254,7 +256,7 @@ std::optional<at::Tensor> multi_tensor_swizzle_scales_for_gemm_impl(
   auto set_param = [](NVTETensor t, NVTETensorParam param, void *dptr,
                       transformer_engine::DType dtype, const NVTEShape &shape) {
     NVTEBasicTensor data{dptr, static_cast<NVTEDType>(dtype), shape};
-    nvte_set_tensor_param_v2(t, param, &data, sizeof(data));
+    nvte_set_tensor_param(t, param, &data, sizeof(data));
   };
 
   // Cache output scale dtype/shape per tensor so we can update the
@@ -263,8 +265,8 @@ std::optional<at::Tensor> multi_tensor_swizzle_scales_for_gemm_impl(
   for (size_t i = 0; i < n_swizzle; ++i) {
     auto &tensor = *tensors_needing_swizzle[i];
     const uint8_t swizzled_flag = 1;
-    nvte_set_tensor_param_v2(outputs_nvte[i], kNVTEWithGEMMSwizzledScales, &swizzled_flag,
-                             sizeof(swizzled_flag));
+    nvte_set_tensor_param(outputs_nvte[i], kNVTEWithGEMMSwizzledScales, &swizzled_flag,
+                          sizeof(swizzled_flag));
     if (rowwise_usage) {
       const auto data_nvte = tensor.get_rowwise_data();
       const auto scales_nvte = tensor.get_rowwise_scale_inv();
@@ -690,6 +692,7 @@ void inplace_multi_tensor_swizzle_scales_for_gemm_impl(std::vector<py::object> &
     if (i == 0) {
       switch (tw.scaling_mode()) {
         case NVTE_MXFP8_1D_SCALING:
+        case NVTE_MXFP4_1D_SCALING:
         case NVTE_NVFP4_1D_SCALING:
           break;
         case NVTE_INVALID_SCALING:
@@ -776,6 +779,7 @@ void inplace_swizzle_scale_for_gemm(py::handle &tensor) {
   const auto scaling_mode = tensor_nvte.scaling_mode();
   switch (scaling_mode) {
     case NVTE_MXFP8_1D_SCALING:
+    case NVTE_MXFP4_1D_SCALING:
     case NVTE_NVFP4_1D_SCALING:
       // Tensor format requires scale swizzling
       break;
@@ -805,6 +809,7 @@ void inplace_swizzle_scale_for_gemm(py::handle &tensor) {
   // Update Python tensor with swizzled scales
   switch (scaling_mode) {
     case NVTE_MXFP8_1D_SCALING:
+    case NVTE_MXFP4_1D_SCALING:
       if (has_rowwise_scales) {
         tensor.attr("_rowwise_scale_inv") = rowwise_scales;
       }

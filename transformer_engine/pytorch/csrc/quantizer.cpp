@@ -356,7 +356,7 @@ std::pair<TensorWrapper, py::object> Float8Quantizer::create_tensor(
     std::optional<at::Device> device_opt, bool pin_memory) const {
   const auto device = resolve_device(device_opt, data);
   using namespace pybind11::literals;
-  int is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
+  const bool is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
   // Initialize data tensor
   const bool with_data = rowwise_usage || is_non_tn_fp8_gemm_supported;
   if (with_data && !data) {
@@ -539,7 +539,7 @@ std::pair<GroupedTensorWrapper, py::object> Float8Quantizer::create_grouped_tens
 std::pair<TensorWrapper, py::object> Float8Quantizer::convert_and_update_tensor(
     py::object tensor) const {
   NVTE_CHECK(detail::IsFloat8Tensor(tensor.ptr()), "Float8Quantizer must output to Float8Tensor.");
-  int is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
+  const bool is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
   // Expected buffers
   const bool need_data = rowwise_usage || is_non_tn_fp8_gemm_supported;
   const bool need_transpose = columnwise_usage && !is_non_tn_fp8_gemm_supported;
@@ -637,9 +637,8 @@ void Float8Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
   if (noop_flag) {
     quant_config.set_noop_tensor(noop_flag->data());
   }
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize_v2(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
-  });
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
 }
 
 Float8CurrentScalingQuantizer::Float8CurrentScalingQuantizer(const py::handle& quantizer)
@@ -673,7 +672,7 @@ std::pair<TensorWrapper, py::object> Float8CurrentScalingQuantizer::create_tenso
 
   // Initialize data tensor
   at::Tensor data_tensor;
-  int is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
+  const bool is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
   const bool with_data = rowwise_usage || is_non_tn_fp8_gemm_supported;
   if (with_data) {
     const std::vector<int64_t> shape_int64(shape.begin(), shape.end());
@@ -887,7 +886,7 @@ std::pair<TensorWrapper, py::object> Float8CurrentScalingQuantizer::convert_and_
     py::object tensor) const {
   NVTE_CHECK(detail::IsFloat8Tensor(tensor.ptr()),
              "Float8CurrentScalingQuantizer must output to Float8Tensor.");
-  int is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
+  const bool is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
   // Expected buffers
   const bool need_data = rowwise_usage || is_non_tn_fp8_gemm_supported;
   const bool need_transpose = columnwise_usage && !is_non_tn_fp8_gemm_supported;
@@ -1023,7 +1022,7 @@ void Float8CurrentScalingQuantizer::quantize_impl(const TensorWrapper& input, Te
 
   // Cast to FP8
   out.set_amax(nullptr, DType::kFloat32, out.defaultShape);  // Avoid atomic amax updates
-  NVTE_SCOPED_GIL_RELEASE({ nvte_quantize_v2(input.data(), out.data(), quant_config, stream); });
+  NVTE_SCOPED_GIL_RELEASE({ nvte_quantize(input.data(), out.data(), quant_config, stream); });
 
   // Clear scale pointer defensively: amax_buf/scale_buf are caller-owned locals
   // that may be released right after this call, leaving a dangling raw pointer in `out`.
@@ -1431,9 +1430,8 @@ void Float8BlockQuantizer::quantize(const TensorWrapper& input, TensorWrapper& o
   }
   quant_config.set_force_pow_2_scales(force_pow_2_scales);
   quant_config.set_amax_epsilon(amax_epsilon);
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize_v2(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
-  });
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
 }
 
 std::vector<size_t> Float8BlockQuantizer::get_scale_shape(const std::vector<size_t>& shape,
@@ -1840,9 +1838,8 @@ void MXFP8Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
   if (this->with_2d_quantization) {
     quant_config.set_mxfp8_2d_quantization(true);
   }
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize_v2(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
-  });
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
 }
 
 std::vector<size_t> MXFP8Quantizer::get_scale_shape(const std::vector<size_t>& shape,
@@ -1958,7 +1955,7 @@ bool NVFP4Quantizer::meets_alignment(const std::vector<size_t>& shape,
 NVFP4Quantizer::ShapeAlignment NVFP4Quantizer::gemm_swizzled_scales_alignment(
     bool optimize_for_gemm, bool with_rht, bool with_2d_quantization, bool row_scaled_nvfp4,
     bool nvfp4_use_4over6, int sm_arch, std::optional<bool> disable_rht_cast_fusion) {
-  if (!optimize_for_gemm) {
+  if (!optimize_for_gemm || row_scaled_nvfp4) {
     return std::nullopt;
   }
   if (with_rht) {
@@ -2005,9 +2002,6 @@ std::pair<TensorWrapper, py::object> NVFP4Quantizer::create_tensor(
   const bool row_scaled_nvfp4 = this->row_scaled_nvfp4;
   const bool disable_second_level_scale = this->disable_second_level_scale;
   const bool nvfp4_use_4over6 = this->nvfp4_4over6_mode != kNVTENVFP44Over6Disabled;
-  if (row_scaled_nvfp4) {
-    NVTE_CHECK(rowwise_usage, "Row-scaled NVFP4 quantization requires rowwise usage.");
-  }
   NVTE_CHECK(flat_last_dim % 2 == 0,
              "NVFP4 requires the last tensor dimension to be divisible by 2,"
              " got tensor with shape ",
@@ -2056,7 +2050,11 @@ std::pair<TensorWrapper, py::object> NVFP4Quantizer::create_tensor(
     // nvte_compute_amax_with_config will zero out the pointer if needed
     const int64_t amax_cols = row_scaled_nvfp4 ? static_cast<int64_t>(flat_last_dim) : 1;
     if (!disable_second_level_scale) {
-      amax_columnwise = at::empty({amax_cols}, bit32_tensor_opts);
+      // No kernel writes the per-column amaxes of an empty row-scaled tensor, but the GEMM
+      // output scaling still reads them.
+      amax_columnwise = (row_scaled_nvfp4 && flat_first_dim == 0)
+                            ? at::zeros({amax_cols}, bit32_tensor_opts)
+                            : at::empty({amax_cols}, bit32_tensor_opts);
     }
   }
 
@@ -2196,9 +2194,6 @@ std::pair<GroupedTensorWrapper, py::object> NVFP4Quantizer::create_grouped_tenso
   const bool row_scaled_nvfp4 = this->row_scaled_nvfp4;
   const bool disable_second_level_scale = this->disable_second_level_scale;
   const bool nvfp4_use_4over6 = this->nvfp4_4over6_mode != kNVTENVFP44Over6Disabled;
-  if (row_scaled_nvfp4) {
-    NVTE_CHECK(rowwise_usage, "Row-scaled NVFP4 grouped quantization requires rowwise usage.");
-  }
 
   const int64_t total_data_elements = total_elements / 2;
 
@@ -2362,9 +2357,6 @@ std::pair<TensorWrapper, py::object> NVFP4Quantizer::convert_and_update_tensor(
   const bool row_scaled_nvfp4 = this->row_scaled_nvfp4;
   const bool disable_second_level_scale = this->disable_second_level_scale;
   const bool nvfp4_use_4over6 = this->nvfp4_4over6_mode != kNVTENVFP44Over6Disabled;
-  if (row_scaled_nvfp4) {
-    NVTE_CHECK(rowwise_usage, "Row-scaled NVFP4 quantization requires rowwise usage.");
-  }
   tensor.attr("_row_scaled_nvfp4") = row_scaled_nvfp4;
   tensor.attr("_with_gemm_swizzled_scales") = this->optimize_for_gemm;
   tensor.attr("_nvfp4_use_4over6") = py::cast(nvfp4_use_4over6);
@@ -2519,9 +2511,10 @@ void NVFP4Quantizer::quantize_with_rht_unfused_helper(
                                        out_identity_scale_inv.shape);
     out_identity.set_amax(out_identity_amax.data_ptr, static_cast<DType>(out_identity_amax.dtype),
                           out_identity_amax.shape);
+    out_identity.set_row_scaled_nvfp4(out.get_row_scaled_nvfp4());
 
     NVTE_SCOPED_GIL_RELEASE(
-        { nvte_quantize_v2(input.data(), out_identity.data(), quant_config, stream); });
+        { nvte_quantize(input.data(), out_identity.data(), quant_config, stream); });
   }
 
   if (columnwise_usage) {
@@ -2550,6 +2543,7 @@ void NVFP4Quantizer::quantize_with_rht_unfused_helper(
     out_transpose.set_amax(out_columnwise_amax.data_ptr,
                            static_cast<DType>(out_columnwise_amax.dtype),
                            out_columnwise_amax.shape);
+    out_transpose.set_row_scaled_nvfp4(out.get_row_scaled_nvfp4());
 
     // Invoking fallback RHT kernel unfused.
     NVTE_SCOPED_GIL_RELEASE({
@@ -2561,8 +2555,7 @@ void NVFP4Quantizer::quantize_with_rht_unfused_helper(
     // Quantize kernel will treat everything as rowwise input/output, which is
     // intended.
     NVTE_SCOPED_GIL_RELEASE({
-      nvte_quantize_v2(rht_output_t_cpp.data(), out_transpose.data(), quant_config_columnwise,
-                       stream);
+      nvte_quantize(rht_output_t_cpp.data(), out_transpose.data(), quant_config_columnwise, stream);
     });
   }
 }
@@ -2664,11 +2657,8 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
 
   const bool row_scaled_nvfp4 = kernel_out.get_row_scaled_nvfp4();
   if (row_scaled_nvfp4) {
-    NVTE_CHECK(!this->with_rht, "Row-scaled NVFP4 quantization does not support RHT.");
     NVTE_CHECK(!this->with_2d_quantization,
                "Row-scaled NVFP4 quantization does not support 2D quantization.");
-    NVTE_CHECK(!this->stochastic_rounding,
-               "Row-scaled NVFP4 quantization does not support stochastic rounding.");
     NVTE_CHECK(!this->with_amax_reduction,
                "Row-scaled NVFP4 quantization does not support amax reduction.");
     NVTE_CHECK(cols % 16 == 0, "Row-scaled NVFP4 quantization requires last dim divisible by 16.");
@@ -2676,7 +2666,7 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
 
   // Restriction for the RHT cast fusion kernel because we are using MMA hardware for computing RHT
   const bool eligible_for_rht_cast_fusion =
-      input.dtype() == DType::kBFloat16 &&
+      !row_scaled_nvfp4 && input.dtype() == DType::kBFloat16 &&
       NVFP4Quantizer::is_eligible_for_rht_cast_fusion(convertShape(input.shape()));
 
   // Stochastic rounding
@@ -2724,7 +2714,9 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
   }
 
   // Compute amax.
-  if (this->with_rht) {
+  if (!compute_amax || this->disable_second_level_scale || row_scaled_nvfp4) {
+    // Amax compute isn't needed
+  } else if (this->with_rht) {
     if (input.dtype() != DType::kBFloat16) {
       NVTE_ERROR("RHT is only supported for bfloat16 input, got dtype enum value ",
                  static_cast<int>(input.dtype()));
@@ -2733,12 +2725,10 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
       // We need:
       // 1. Rowwise amax = amax for input
       // 2. Columnwise amax = amax for RHT(input.t)
-      if (compute_amax && !this->disable_second_level_scale) {
-        NVTE_SCOPED_GIL_RELEASE({
-          nvte_hadamard_transform_amax(input.data(), kernel_out.data(), 0,
-                                       this->rht_matrix_random_sign_mask_t, stream);
-        });
-      }
+      NVTE_SCOPED_GIL_RELEASE({
+        nvte_hadamard_transform_amax(input.data(), kernel_out.data(), 0,
+                                     this->rht_matrix_random_sign_mask_t, stream);
+      });
     } else {
       // raise error since it's not supported yet
       NVTE_ERROR(
@@ -2746,23 +2736,19 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
           "Use with_post_rht_amax=true instead.");
     }
   } else {  // Without RHT
-    if (compute_amax && !row_scaled_nvfp4 && !this->disable_second_level_scale) {
-      // Amax pointers
-      auto rowwise_amax_ptr = kernel_out.get_amax().data_ptr;
-      auto columnwise_amax_ptr = kernel_out.get_columnwise_amax().data_ptr;
-      void* amax_ptr = rowwise_amax_ptr != nullptr ? rowwise_amax_ptr : columnwise_amax_ptr;
-      NVTE_CHECK(amax_ptr != nullptr, "Could not find amax pointer");
+    // Amax pointers
+    auto rowwise_amax_ptr = kernel_out.get_amax().data_ptr;
+    auto columnwise_amax_ptr = kernel_out.get_columnwise_amax().data_ptr;
+    void* amax_ptr = rowwise_amax_ptr != nullptr ? rowwise_amax_ptr : columnwise_amax_ptr;
+    NVTE_CHECK(amax_ptr != nullptr, "Could not find amax pointer");
 
-      // Compute amax of input tensor. When both the row-wise and the column-wise amax are
-      // allocated, the amax kernel updates both (identical values)
-      kernel_out.set_amax(amax_ptr, DType::kFloat32, std::vector<size_t>{1});
-      NVTE_SCOPED_GIL_RELEASE({
-        nvte_compute_amax_with_config(input.data(), kernel_out.data(), quant_config, stream);
-      });
-      kernel_out.set_amax(rowwise_amax_ptr, DType::kFloat32, std::vector<size_t>{1});
-    }
+    // Compute amax of input tensor. When both the row-wise and the column-wise amax are
+    // allocated, the amax kernel updates both (identical values)
+    kernel_out.set_amax(amax_ptr, DType::kFloat32, std::vector<size_t>{1});
+    NVTE_SCOPED_GIL_RELEASE(
+        { nvte_compute_amax_with_config(input.data(), kernel_out.data(), quant_config, stream); });
+    kernel_out.set_amax(rowwise_amax_ptr, DType::kFloat32, std::vector<size_t>{1});
   }
-
   reduce_amaxes();
 
   // Fast math toggle: RHT transform can be accelerated
@@ -2819,7 +2805,7 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
     }
   } else {
     NVTE_SCOPED_GIL_RELEASE(
-        { nvte_quantize_v2(input.data(), kernel_out.data(), quant_config, stream); });
+        { nvte_quantize(input.data(), kernel_out.data(), quant_config, stream); });
   }
   for (auto& scale_view : scale_inputs) {
     NVTE_SCOPED_GIL_RELEASE(
@@ -2878,6 +2864,188 @@ std::vector<size_t> NVFP4Quantizer::get_scale_shape(const std::vector<size_t>& s
     scale_shape = {sinv0, sinv1};
   }
   return scale_shape;
+}
+
+MXFP4Quantizer::MXFP4Quantizer(const py::handle& quantizer) : Quantizer(quantizer) {
+  this->dtype = DType::kFloat4E2M1;
+}
+
+std::pair<TensorWrapper, py::object> MXFP4Quantizer::create_tensor(
+    const std::vector<size_t>& shape, DType dtype, std::optional<at::Device> device_opt,
+    bool pin_memory) const {
+  const auto device = resolve_device(device_opt);
+
+  const bool with_gemm_swizzled_scales = this->optimize_for_gemm;
+  const std::vector<int64_t> shape_int64(shape.begin(), shape.end());
+  const std::vector<int64_t> data_shape_int64 = convert_shape_for_fp4(shape_int64);
+  const auto rowwise_scale_inv_shape = get_scale_shape(shape, false);
+  const auto columnwise_scale_inv_shape = get_scale_shape(shape, true);
+
+  at::Tensor rowwise_data_tensor, rowwise_scale_inv_tensor;
+  at::Tensor columnwise_data_tensor, columnwise_scale_inv_tensor;
+  const auto uint8_tensor_opts =
+      at::TensorOptions().dtype(torch::kUInt8).device(device).pinned_memory(pin_memory);
+  if (rowwise_usage) {
+    const std::vector<int64_t> scale_inv_shape_int64(rowwise_scale_inv_shape.begin(),
+                                                     rowwise_scale_inv_shape.end());
+    rowwise_data_tensor = at::empty(data_shape_int64, uint8_tensor_opts);
+    rowwise_scale_inv_tensor = at::empty(scale_inv_shape_int64, uint8_tensor_opts);
+  }
+  if (columnwise_usage) {
+    const std::vector<int64_t> scale_inv_shape_int64(columnwise_scale_inv_shape.begin(),
+                                                     columnwise_scale_inv_shape.end());
+    columnwise_data_tensor = at::empty(data_shape_int64, uint8_tensor_opts);
+    columnwise_scale_inv_tensor = at::empty(scale_inv_shape_int64, uint8_tensor_opts);
+  }
+
+  auto py_cast = [](at::Tensor& tensor, bool need_cast) -> py::object {
+    return need_cast ? py::cast(tensor) : py::none();
+  };
+  py::dict kwargs;
+  kwargs["rowwise_data"] = py_cast(rowwise_data_tensor, rowwise_usage);
+  kwargs["rowwise_scale_inv"] = py_cast(rowwise_scale_inv_tensor, rowwise_usage);
+  kwargs["columnwise_data"] = py_cast(columnwise_data_tensor, columnwise_usage);
+  kwargs["columnwise_scale_inv"] = py_cast(columnwise_scale_inv_tensor, columnwise_usage);
+  kwargs["quantizer"] = this->quantizer;
+  kwargs["with_gemm_swizzled_scales"] = py::cast(with_gemm_swizzled_scales);
+  PyTypeObject* py_class = MXFP4TensorStoragePythonClass;
+  if (internal) {
+    kwargs["fake_dtype"] = GetATenDType(dtype);
+  } else {
+    kwargs["shape"] = py::cast(shape_int64);
+    kwargs["stride"] = py::cast(stride_from_shape(shape_int64));
+    kwargs["dtype"] = py::cast(GetATenDType(dtype));
+    kwargs["device"] = py::cast(device);
+    py_class = MXFP4TensorPythonClass;
+  }
+  py::tuple args(0);
+  PyObject* result = PyObject_Call(reinterpret_cast<PyObject*>(py_class), args.ptr(), kwargs.ptr());
+  if (result == nullptr) {
+    PyErr_Print();
+  }
+  NVTE_CHECK(result != nullptr, "Failed to create MXFP4 tensor instance");
+  py::object out_py = py::reinterpret_steal<py::object>(result);
+
+  TensorWrapper out_cpp(NVTE_MXFP4_1D_SCALING);
+  if (rowwise_usage) {
+    out_cpp.set_rowwise_data(rowwise_data_tensor.data_ptr(), DType::kFloat4E2M1, shape);
+    out_cpp.set_rowwise_scale_inv(rowwise_scale_inv_tensor.data_ptr(), DType::kFloat8E8M0,
+                                  rowwise_scale_inv_shape);
+  }
+  if (columnwise_usage) {
+    out_cpp.set_columnwise_data(columnwise_data_tensor.data_ptr(), DType::kFloat4E2M1, shape);
+    out_cpp.set_columnwise_scale_inv(columnwise_scale_inv_tensor.data_ptr(), DType::kFloat8E8M0,
+                                     columnwise_scale_inv_shape);
+  }
+  out_cpp.set_with_gemm_swizzled_scales(with_gemm_swizzled_scales);
+
+  return {std::move(out_cpp), std::move(out_py)};
+}
+
+std::pair<GroupedTensorWrapper, py::object> MXFP4Quantizer::create_grouped_tensor(
+    size_t num_tensors, const std::vector<size_t>& logical_shape, DType dtype, py::object quantizer,
+    const std::optional<at::Tensor>& first_dims, const std::optional<at::Tensor>& last_dims,
+    const std::optional<at::Tensor>& precomputed_tensor_offsets, size_t logical_first_dim,
+    size_t logical_last_dim) const {
+  NVTE_ERROR("Grouped tensors are not supported for MXFP4.");
+}
+
+std::pair<TensorWrapper, py::object> MXFP4Quantizer::convert_and_update_tensor(
+    py::object tensor) const {
+  NVTE_CHECK(detail::IsMXFP4Tensor(tensor.ptr()), "MXFP4Quantizer must output to MXFP4Tensor.");
+
+  const bool with_gemm_swizzled_scales = this->optimize_for_gemm;
+
+  auto get_tensor = [&tensor](const char* name) -> std::optional<at::Tensor> {
+    auto attr_py = tensor.attr(name);
+    if (attr_py.is_none()) {
+      return std::nullopt;
+    }
+    return attr_py.cast<at::Tensor>();
+  };
+  auto rowwise_data = get_tensor("_rowwise_data");
+  auto rowwise_scale_inv = get_tensor("_rowwise_scale_inv");
+  auto columnwise_data = get_tensor("_columnwise_data");
+  auto columnwise_scale_inv = get_tensor("_columnwise_scale_inv");
+  NVTE_CHECK(rowwise_data || columnwise_data, "MXFP4Tensor has no data.");
+
+  const at::Tensor& reference_data = rowwise_data ? *rowwise_data : *columnwise_data;
+  const auto data_shape = getTensorShape(reference_data);
+  if (rowwise_data && columnwise_data) {
+    NVTE_CHECK(
+        getTensorShape(*columnwise_data) == data_shape, "MXFP4 row-wise data (shape=", data_shape,
+        ") and column-wise data (shape=", getTensorShape(*columnwise_data), ") do not match");
+  }
+  const std::vector<int64_t> data_shape_int64(data_shape.begin(), data_shape.end());
+  const auto shape = convert_shape_back_from_fp4(data_shape, false);
+  const auto opts = at::TensorOptions().dtype(torch::kUInt8).device(reference_data.device());
+
+  auto coerce = [&](bool usage, std::optional<at::Tensor>& data,
+                    std::optional<at::Tensor>& scale_inv, const char* data_name,
+                    const char* scale_inv_name, bool columnwise) {
+    if (usage) {
+      if (!data) {
+        data = at::empty(data_shape_int64, opts);
+        tensor.attr(data_name) = *data;
+      }
+      if (!scale_inv) {
+        const auto scale_inv_shape = get_scale_shape(shape, columnwise);
+        scale_inv =
+            at::empty(std::vector<int64_t>(scale_inv_shape.begin(), scale_inv_shape.end()), opts);
+        tensor.attr(scale_inv_name) = *scale_inv;
+      }
+    } else {
+      data.reset();
+      scale_inv.reset();
+      tensor.attr(data_name) = py::none();
+      tensor.attr(scale_inv_name) = py::none();
+    }
+  };
+  coerce(rowwise_usage, rowwise_data, rowwise_scale_inv, "_rowwise_data", "_rowwise_scale_inv",
+         false);
+  coerce(columnwise_usage, columnwise_data, columnwise_scale_inv, "_columnwise_data",
+         "_columnwise_scale_inv", true);
+  tensor.attr("_with_gemm_swizzled_scales") = with_gemm_swizzled_scales;
+
+  TensorWrapper out_cpp(NVTE_MXFP4_1D_SCALING);
+  if (rowwise_usage) {
+    out_cpp.set_rowwise_data(rowwise_data->data_ptr(), DType::kFloat4E2M1, shape);
+    out_cpp.set_rowwise_scale_inv(rowwise_scale_inv->data_ptr(), DType::kFloat8E8M0,
+                                  getTensorShape(*rowwise_scale_inv));
+  }
+  if (columnwise_usage) {
+    out_cpp.set_columnwise_data(columnwise_data->data_ptr(), DType::kFloat4E2M1, shape);
+    out_cpp.set_columnwise_scale_inv(columnwise_scale_inv->data_ptr(), DType::kFloat8E8M0,
+                                     getTensorShape(*columnwise_scale_inv));
+  }
+  out_cpp.set_with_gemm_swizzled_scales(with_gemm_swizzled_scales);
+
+  return {std::move(out_cpp), std::move(tensor)};
+}
+
+void MXFP4Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
+                              const std::optional<TensorWrapper>& noop_flag) {
+  if (input.numel() == 0) {
+    return;
+  }
+  QuantizationConfigWrapper quant_config;
+  if (noop_flag) {
+    quant_config.set_noop_tensor(noop_flag->data());
+  }
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
+}
+
+std::vector<size_t> MXFP4Quantizer::get_scale_shape(const std::vector<size_t>& shape,
+                                                    bool columnwise) const {
+  const auto [flat_first_dim, last_dim] = get_2d_dims(shape);
+  NVTE_CHECK(last_dim % MXFP8_BLOCK_SIZE == 0 && flat_first_dim % MXFP8_BLOCK_SIZE == 0,
+             "MXFP4 requires tensor dims that are divisible by ", MXFP8_BLOCK_SIZE,
+             " (got shape=", shape, ")");
+  if (columnwise) {
+    return {roundup(flat_first_dim / MXFP8_BLOCK_SIZE, 4), roundup(last_dim, 128)};
+  }
+  return {roundup(flat_first_dim, 128), roundup(last_dim / MXFP8_BLOCK_SIZE, 4)};
 }
 
 }  // namespace transformer_engine::pytorch

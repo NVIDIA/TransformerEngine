@@ -181,7 +181,7 @@ Error_Type DBiasQuantizeFFI(cudaStream_t stream, Buffer_Type input_buf, Buffer_T
     if (is_nvfp4 && use_rht) {
       if (is_quantize_2x2x(quantize_layout)) {
         // Do regular rowwise quantization without RHT
-        nvte_quantize_v2(input_tensor.data(), output_tensor.data(), quant_config, stream);
+        nvte_quantize(input_tensor.data(), output_tensor.data(), quant_config, stream);
       }
 
       TensorWrapper out_transpose(get_nvte_scaling_mode(scaling_mode));
@@ -255,7 +255,7 @@ Error_Type DBiasQuantizeFFI(cudaStream_t stream, Buffer_Type input_buf, Buffer_T
     nvte_quantize_dbias(input_tensor.data(), output_tensor.data(), dbias_tensor.data(),
                         workspace_tensor.data(), stream);
   } else {
-    nvte_quantize_v2(input_tensor.data(), output_tensor.data(), quant_config, stream);
+    nvte_quantize(input_tensor.data(), output_tensor.data(), quant_config, stream);
   }
   return ffi_with_cuda_error_check();
 }
@@ -614,7 +614,7 @@ Error_Type GroupedQuantizeV2FFI(cudaStream_t stream, Buffer_Type inputs, Buffer_
   out_grouped.set_with_gemm_swizzled_scales(true);
 
   QuantizationConfigWrapper quant_config{};
-  nvte_group_quantize(in_grouped.data(), out_grouped.data(), quant_config, stream);
+  nvte_group_quantize(in_grouped.data(), out_grouped.data(), nullptr, quant_config, stream);
 
   return ffi_with_cuda_error_check();
 }
@@ -716,7 +716,7 @@ Error_Type GroupedRequantizeFFI(cudaStream_t stream, Buffer_Type rowwise_data,
       .set_tensor_offsets(offsets_ptr, DType::kInt64, offsets_shape);
   out_grouped.set_with_gemm_swizzled_scales(true);
 
-  nvte_group_requantize(in_grouped.data(), out_grouped.data(), nullptr, nullptr, stream);
+  nvte_group_requantize(in_grouped.data(), out_grouped.data(), nullptr, nullptr, nullptr, stream);
 
   return ffi_with_cuda_error_check();
 }

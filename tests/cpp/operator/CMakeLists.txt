@@ -4,6 +4,7 @@
 
 add_executable(test_operator
                test_cast.cu
+               test_partial_cast.cu
                test_cast_current_scaling.cu
                test_cast_current_scaling_grouped.cu
                test_cast_dbias.cu
@@ -11,9 +12,11 @@ add_executable(test_operator
                test_cast_gated_swiglu.cu
                test_cast_mxfp8_gated_swiglu.cu
                test_qdq.cu
+               test_cast_mxfp4.cu
                test_cast_mxfp8.cu
                test_cast_mxfp8_act_exact.cu
                test_cast_mxfp8_grouped.cu
+               test_grouped_workspace.cu
                test_cast_mxfp8_grouped_scaled_swiglu.cu
                test_cast_nvfp4_transpose.cu
                test_row_scaled_nvfp4_grouped_amax.cu
@@ -49,6 +52,7 @@ add_executable(test_operator
                test_swap_first_dims.cu
                test_gemm.cu
                test_grouped_gemm.cu
+               test_linear_attention.cu
                ../test_common.cu)
 
 # Find required packages

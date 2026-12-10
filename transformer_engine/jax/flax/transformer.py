@@ -21,11 +21,11 @@ from jax import nn as jax_nn
 from jax import random as jax_random
 from jax import lax, vmap
 from jax.ad_checkpoint import checkpoint_name
-from transformer_engine_jax import NVTE_Fused_Attn_Backend
 
 from .module import DenseGeneral, LayerNormDenseGeneral, LayerNormMLP
 from .module import LayerNorm, Softmax
 from ..attention import (
+    FusedAttnBackend,
     AttnBiasType,
     AttnMaskType,
     AttnSoftmaxType,
@@ -310,6 +310,7 @@ class _FusedDotProductAttention(nn.Module):  # pylint: disable=too-few-public-me
     softmax_type: AttnSoftmaxType = AttnSoftmaxType.VANILLA_SOFTMAX
     score_mod: Optional[Callable] = None
     score_mod_bprop: Optional[Callable] = None
+    fp8: bool | str = False
     score_mod_requested: bool = False
     return_max_logit: bool = False
 
@@ -326,6 +327,7 @@ class _FusedDotProductAttention(nn.Module):  # pylint: disable=too-few-public-me
         deterministic: bool = False,
         score_mod_tensors: Optional[Mapping[str, Any]] = None,
         score_mod_bprop_tensors: Optional[Mapping[str, Any]] = None,
+        quantized_qkv=None,
     ) -> Array:
 
         seed = None
@@ -369,6 +371,10 @@ class _FusedDotProductAttention(nn.Module):  # pylint: disable=too-few-public-me
             "score_mod_bprop_tensors": score_mod_bprop_tensors,
             "return_max_logit": self.return_max_logit,
         }
+        if self.fp8:
+            fused_attn_kwargs["fp8"] = self.fp8
+        if quantized_qkv is not None:
+            fused_attn_kwargs["quantized_qkv"] = quantized_qkv
 
         if self.qkv_layout.is_qkvpacked():
             """qkvpacked format, treat
@@ -380,6 +386,8 @@ class _FusedDotProductAttention(nn.Module):  # pylint: disable=too-few-public-me
             if self.transpose_batch_sequence:
                 qkv_packed = qkv_packed.transpose([1, 0, 2, 3, 4])
             if self.score_mod_requested:
+                # pylint cannot infer the number of arrays returned by jnp.split.
+                # pylint: disable-next=unbalanced-tuple-unpacking
                 query, key, value = jnp.split(qkv_packed, [1, 2], axis=-3)
                 query, key, value = map(
                     functools.partial(jnp.squeeze, axis=-3), [query, key, value]
@@ -408,6 +416,7 @@ class _FusedDotProductAttention(nn.Module):  # pylint: disable=too-few-public-me
                 query = query.transpose([1, 0, 2, 3])
                 kv_packed = kv_packed.transpose([1, 0, 2, 3, 4])
             if self.score_mod_requested:
+                # pylint: disable-next=unbalanced-tuple-unpacking
                 key, value = jnp.split(kv_packed, [1], axis=-3)
                 key, value = map(functools.partial(jnp.squeeze, axis=-3), [key, value])
                 qkv_layout = self.qkv_layout.to_separate()
@@ -622,6 +631,10 @@ class DotProductAttention(nn.Module):  # pylint: disable=too-few-public-methods
     score_mod: Optional[Callable], default = None
         Experimental cuDNN frontend score modification callback. When set, fused attention is
         required and the same score_mod limitations as :func:`fused_attn` apply.
+        For stateful callbacks, provide ``score_mod_graph_cache_key`` on the callable
+        or bound-method owner to enable graph caching. The key must describe the graph
+        structure and change when that structure changes; it must not contain tensors.
+        Pass runtime data through ``score_mod_tensors`` and ``score_mod_bprop_tensors``.
     score_mod_bprop: Optional[Callable], default = None
         Optional score modification backward callback.
     score_mod_tensors: Optional[Mapping[str, Any]], default = None
@@ -632,6 +645,11 @@ class DotProductAttention(nn.Module):  # pylint: disable=too-few-public-methods
     return_max_logit: bool, default = False
         If True, return ``(output, max_logit)`` where ``max_logit`` contains the per-head
         maximum attention logits with shape ``[h]``. This path requires fused attention.
+    fp8: bool | str, default = False
+        Set to ``"mxfp8"`` for cuDNN block-scaled MXFP8 attention, or ``False`` to
+        disable FP8 attention. Inputs, outputs and input gradients remain FP16/BF16.
+        Fused attention is required, and this option is independent of the GEMM
+        quantization recipe. Current and delayed tensor scaling are not supported.
 
     Optimization parameters
     -----------------------
@@ -661,6 +679,7 @@ class DotProductAttention(nn.Module):  # pylint: disable=too-few-public-methods
     score_mod: Optional[Callable] = None
     score_mod_bprop: Optional[Callable] = None
     return_max_logit: bool = False
+    fp8: bool | str = False
 
     def __post_init__(self):
         # TODO(KshitijLakhani): Remove warning in TransformerEngine v2.12
@@ -704,6 +723,7 @@ class DotProductAttention(nn.Module):  # pylint: disable=too-few-public-methods
         mask: Optional[Union[SequenceDescriptor, Array]] = None,
         score_mod_tensors: Optional[Mapping[str, Any]] = None,
         score_mod_bprop_tensors: Optional[Mapping[str, Any]] = None,
+        quantized_qkv=None,
     ) -> Array:
         """
         Parameters
@@ -728,6 +748,10 @@ class DotProductAttention(nn.Module):  # pylint: disable=too-few-public-methods
             Additional tensor/scalar operands passed to ``score_mod``.
         score_mod_bprop_tensors: Optional[Mapping[str, Any]], default = None
             Additional tensor/scalar operands passed to ``score_mod_bprop``.
+        quantized_qkv: Optional[Tuple[ScaledTensor2x, ...]], default = None
+            Separate prequantized MXFP8 Q/K/V in BHSD order, independent of the
+            model input layout. Requires ``fp8="mxfp8"`` and a SequenceDescriptor.
+            See :func:`transformer_engine.jax.attention.quantize_attention_qkv`.
 
         Returns
         -------
@@ -735,6 +759,13 @@ class DotProductAttention(nn.Module):  # pylint: disable=too-few-public-methods
             Output tensor, or ``(output, max_logit)`` when ``return_max_logit`` is enabled.
         """
         input_dtype = query.dtype
+        if self.fp8 not in (False, "mxfp8"):
+            raise ValueError(
+                'fp8 must be False or "mxfp8". JAX attention does not support current or delayed'
+                " tensor scaling."
+            )
+        if quantized_qkv is not None and self.fp8 != "mxfp8":
+            raise ValueError('quantized_qkv requires fp8="mxfp8".')
 
         if mask is not None:
             if sequence_descriptor is not None:
@@ -761,7 +792,7 @@ class DotProductAttention(nn.Module):  # pylint: disable=too-few-public-methods
             or score_mod_bprop_tensors is not None
         )
 
-        if attn_bias_type == AttnBiasType.NO_BIAS:
+        if attn_bias_type in (AttnBiasType.NO_BIAS, AttnBiasType.ALIBI):
             assert (
                 bias is None
             ), f"bias must be None when attn_bias_type is NO_BIAS, but got bias={bias}"
@@ -791,6 +822,8 @@ class DotProductAttention(nn.Module):  # pylint: disable=too-few-public-methods
 
         # Use fused attn (if kernel check below passes) by default
         enable_fused_attn = int(os.getenv("NVTE_FUSED_ATTN", "1"))
+        if self.fp8 and not enable_fused_attn:
+            raise ValueError("FP8 attention requires fused attention, but NVTE_FUSED_ATTN=0.")
         if self.return_max_logit and not enable_fused_attn:
             raise ValueError("return_max_logit requires fused attention, but NVTE_FUSED_ATTN=0.")
 
@@ -832,7 +865,7 @@ class DotProductAttention(nn.Module):  # pylint: disable=too-few-public-methods
             softmax_type=softmax_type,
             dropout_probability=self.attention_dropout,
             q_num_heads=self.num_attention_heads,
-            kv_num_heads=self.num_gqa_groups,
+            kv_num_heads=self.num_gqa_groups or self.num_attention_heads,
             q_max_seqlen=seqlen_q,
             kv_max_seqlen=seqlen_kv,
             head_dim_qk=head_dim_qk,
@@ -845,9 +878,16 @@ class DotProductAttention(nn.Module):  # pylint: disable=too-few-public-methods
             bias_seqlen_q=bias_seqlen_q,
             bias_seqlen_kv=bias_seqlen_kv,
             max_segments_per_seq=self.max_segments_per_seq,
+            fp8=self.fp8,
         )
         fused_attn_backend, _ = fused_attn_helper.get_fused_attn_backend()
-        has_fused_attn_kernel = fused_attn_backend != NVTE_Fused_Attn_Backend.NVTE_No_Backend
+        has_fused_attn_kernel = fused_attn_backend != FusedAttnBackend.No_Backend
+        if attn_bias_type == AttnBiasType.ALIBI and (
+            not enable_fused_attn or not has_fused_attn_kernel
+        ):
+            raise ValueError("ALiBi requires an available cuDNN fused attention kernel.")
+        if self.fp8 and not has_fused_attn_kernel:
+            raise ValueError("No cuDNN FP8 attention kernel supports this configuration.")
         if score_mod_requested and not has_fused_attn_kernel:
             raise ValueError(
                 "score_mod requires fused attention, but no fused attention kernel is available."
@@ -898,11 +938,13 @@ class DotProductAttention(nn.Module):  # pylint: disable=too-few-public-methods
         if not use_fused_attn:
             # unfused attention only supports splitted query, key, value
             if qkv_layout.is_qkvpacked():
+                # pylint: disable-next=unbalanced-tuple-unpacking
                 query, key, value = jnp.split(query, [1, 2], axis=-3)
                 query, key, value = map(
                     functools.partial(jnp.squeeze, axis=-3), [query, key, value]
                 )
             elif qkv_layout.is_kvpacked():
+                # pylint: disable-next=unbalanced-tuple-unpacking
                 key, value = jnp.split(key, [1], axis=-3)
                 key, value = map(functools.partial(jnp.squeeze, axis=-3), [key, value])
             else:
@@ -949,6 +991,7 @@ class DotProductAttention(nn.Module):  # pylint: disable=too-few-public-methods
                 softmax_type=softmax_type,
                 score_mod=self.score_mod,
                 score_mod_bprop=self.score_mod_bprop,
+                fp8=self.fp8,
                 score_mod_requested=score_mod_requested,
                 return_max_logit=self.return_max_logit,
             )(
@@ -961,6 +1004,7 @@ class DotProductAttention(nn.Module):  # pylint: disable=too-few-public-methods
                 deterministic=deterministic,
                 score_mod_tensors=score_mod_tensors,
                 score_mod_bprop_tensors=score_mod_bprop_tensors,
+                quantized_qkv=quantized_qkv,
             )
         output = x[0] if self.return_max_logit else x
         assert (
@@ -1005,6 +1049,7 @@ def rotary_pos_emb(
     def alternate_impl():
         sin, cos = generate_sin_cos(time_scales)
 
+        # pylint: disable-next=unbalanced-tuple-unpacking
         x1, x2 = jnp.split(x, 2, axis=-1)
         part_1 = (x1 * cos - x2 * sin).astype(dtype=x.dtype)
         part_2 = (x2 * cos + x1 * sin).astype(dtype=x.dtype)
@@ -1272,6 +1317,11 @@ class MultiHeadAttention(nn.Module):  # pylint: disable=too-few-public-methods
         argument to keep tensor operands as normal JAX inputs.
     score_mod_bprop_tensors: Optional[Mapping[str, Any]], default = None
         Additional tensors or pass-by-value scalars for ``score_mod_bprop``.
+    fp8: bool | str, default = False
+        Set to ``"mxfp8"`` for cuDNN block-scaled MXFP8 dot product attention, or
+        ``False`` to disable FP8 attention. Inputs and outputs retain their FP16/BF16
+        dtype; the GEMM quantization recipe is independent. Current and delayed
+        tensor scaling are not supported.
     """
 
     head_dim: int
@@ -1313,6 +1363,8 @@ class MultiHeadAttention(nn.Module):  # pylint: disable=too-few-public-methods
     output_layernorm: Optional[bool] = None
     apply_residual_connection_post_layernorm: Optional[bool] = None
     fuse_qkv: Optional[bool] = None
+
+    fp8: bool | str = False
 
     def __post_init__(self):
         # Deal with changed defaults in API
@@ -1604,8 +1656,10 @@ class MultiHeadAttention(nn.Module):  # pylint: disable=too-few-public-methods
 
         if self.enable_rotary_pos_emb:
             if qkv_layout == QKVLayout.BS3HD:
+                # pylint: disable-next=unbalanced-tuple-unpacking
                 query, key, value = jnp.split(qkv_proj, [1, 2], axis=-2)
             elif qkv_layout == QKVLayout.BSHD_BS2HD:
+                # pylint: disable-next=unbalanced-tuple-unpacking
                 key, value = jnp.split(kv_proj, [1], axis=-2)
             else:
                 assert (
@@ -1735,6 +1789,7 @@ class MultiHeadAttention(nn.Module):  # pylint: disable=too-few-public-methods
             softmax_type=self.softmax_type,
             score_mod=self.score_mod,
             score_mod_bprop=self.score_mod_bprop,
+            fp8=self.fp8,
         )(
             *dpa_args,
             mask,
@@ -2061,6 +2116,11 @@ class TransformerLayer(nn.Module):  # pylint: disable=too-few-public-methods
         argument to keep tensor operands as normal JAX inputs.
     score_mod_bprop_tensors: Optional[Mapping[str, Any]], default = None
         Additional tensors or pass-by-value scalars for ``score_mod_bprop``.
+    fp8: bool | str, default = False
+        Set to ``"mxfp8"`` for cuDNN block-scaled MXFP8 attention in the self-attention
+        and encoder-decoder blocks, or ``False`` to disable FP8 attention. Attention
+        retains FP16/BF16 inputs and outputs, independently of the GEMM quantization
+        recipe. Current and delayed tensor scaling are not supported.
 
     Optimization parameters
     -----------------------
@@ -2129,6 +2189,7 @@ class TransformerLayer(nn.Module):  # pylint: disable=too-few-public-methods
     softmax_type: str = "vanilla"
     score_mod: Optional[Callable] = None
     score_mod_bprop: Optional[Callable] = None
+    fp8: bool | str = False
 
     def __post_init__(self):
         if self.mha_kernel_init is None:
@@ -2300,6 +2361,7 @@ class TransformerLayer(nn.Module):  # pylint: disable=too-few-public-methods
             softmax_type=self.softmax_type,
             score_mod=self.score_mod,
             score_mod_bprop=self.score_mod_bprop,
+            fp8=self.fp8,
         )(
             inputs,
             inputs,
@@ -2395,6 +2457,7 @@ class TransformerLayer(nn.Module):  # pylint: disable=too-few-public-methods
                 name="encoder_decoder_attention",
                 window_size=self.window_size,
                 softmax_type=self.softmax_type,
+                fp8=self.fp8,
             )(x, encoded, encoder_decoder_mask, deterministic=deterministic)
 
             y = with_sharding_constraint_by_logical_axes(

@@ -53,6 +53,8 @@ from transformer_engine.jax.cpp_extensions.ep import (
     ep_dispatch_fwd,
     ep_combine_fwd,
     get_ep_config,
+    _leading_axis_ok,
+    _ep_spec_ok,
     is_ep_borrowed_comm_built,
     use_nccl_comm_from_xla,
 )
@@ -61,7 +63,6 @@ from transformer_engine.jax.version_utils import (
     is_collective_stream_supported,
     is_xla_ffi_collectives_supported,
 )
-
 
 # ── Test config ─────────────────────────────────────────────────────────────
 # NCCL EP requires NUM_LOCAL_EXPERTS*ep % 4 == 0 (TMA alignment in
@@ -1418,6 +1419,32 @@ class TestEpDomainGrouping(unittest.TestCase):
 
         self.assertEqual(domains, {0: [0, 2, 4, 6], 1: [1, 3, 5, 7]})
 
+    def test_compound_ep_axis(self):
+        if not is_devices_enough(4):
+            self.skipTest("requires 4 devices")
+        mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("expert", "tensor"))
+        order = {int(device.id): i for i, device in enumerate(mesh.devices.reshape(-1))}
+
+        domains = {}
+        for rank in range(4):
+            root, col, num_domains = _ep_domain_for_rank(
+                mesh,
+                ("expert", "tensor"),
+                rank,
+                device_to_rank=lambda device: order[int(device.id)],
+            )
+            self.assertEqual(num_domains, 1)
+            domains.setdefault(root, {})[col] = rank
+        self.assertEqual([domains[0][i] for i in range(4)], [0, 1, 2, 3])
+
+        ep_axes = ("expert", "tensor")
+        with mesh, global_shard_guard(MeshResource(ep_resource=ep_axes)):
+            ok, ep_axis, outer_axes = _leading_axis_ok(PartitionSpec(ep_axes, None, None))
+            self.assertTrue(ok)
+            self.assertEqual(ep_axis, ("expert", "tensor"))
+            self.assertEqual(outer_axes, ())
+            self.assertTrue(_ep_spec_ok(PartitionSpec(ep_axes, None, None), 2))
+
     def test_ep_flattened_replica_groups_multi_domain(self):
         """Verify flattened replica IDs are grouped by DP coordinate."""
         if not is_devices_enough(4):
@@ -1478,13 +1505,21 @@ class TestEpCommSelection(unittest.TestCase):
 
 
 class TestEpBootstrapMultiDeviceGuard(unittest.TestCase):
-    """Require borrowed XLA communicators for multiple local devices."""
+    """Require borrowed XLA communicators for multiple local devices at EP>1."""
 
     def test_raises_when_borrowed_comm_unavailable(self):
+        from types import SimpleNamespace
+        from transformer_engine.jax import sharding
         import transformer_engine.jax.ep as ep_mod
 
+        # An EP=2 mesh without devices: bootstrap reaches the guard before any NCCL setup.
+        mesh = SimpleNamespace(empty=False, shape={"ep": 2})
         with mock.patch.object(ep_mod.jax, "local_device_count", return_value=2), mock.patch.object(
             ep_mod.tex.ep, "use_nccl_comm_from_xla", return_value=False
+        ), mock.patch.object(ep_mod, "_get_mesh", return_value=mesh), mock.patch.object(
+            sharding, "_get_mesh", return_value=mesh
+        ), global_shard_guard(
+            MeshResource(ep_resource="ep")
         ):
             with self.assertRaisesRegex(RuntimeError, "XLA-borrowed-comm"):
                 ep_mod.ep_bootstrap(
@@ -1495,6 +1530,29 @@ class TestEpBootstrapMultiDeviceGuard(unittest.TestCase):
                     recv_capacity_per_rank=8,
                     hidden_dim=HIDDEN_DIM,
                 )
+
+    def test_ep1_does_not_require_borrowed_comm(self):
+        import transformer_engine.jax.ep as ep_mod
+
+        # EP=1 is local, so a mesh of several local devices needs no EP communicator.
+        devices = np.asarray(jax.local_devices()).reshape(-1, 1)
+        with mock.patch.object(ep_mod.jax, "local_device_count", return_value=2), mock.patch.object(
+            ep_mod.tex.ep, "use_nccl_comm_from_xla", return_value=False
+        ), Mesh(devices, ("fsdp", "ep")), global_shard_guard(
+            MeshResource(fsdp_resource="fsdp", ep_resource="ep")
+        ):
+            try:
+                ep_mod.ep_bootstrap(
+                    world_size=devices.size,
+                    rank=0,
+                    num_experts=2,
+                    max_tokens_per_rank=4,
+                    recv_capacity_per_rank=8,
+                    hidden_dim=HIDDEN_DIM,
+                )
+                self.assertEqual(get_ep_config().ep_size, 1)
+            finally:
+                ep_mod.ep_finalize()
 
 
 @unittest.skipUnless(
