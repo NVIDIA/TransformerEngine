@@ -406,16 +406,11 @@ class _SlotSpec:
 
 @dataclasses.dataclass(frozen=True)
 class _FieldPlan:
-    """Parsed record for one dataclass field.
-
-    ``slots`` are the schema slots the field occupies (empty for the kinds that
-    ride in the shared simple bundle, or cross nothing).
-    """
+    """Parsed record for one dataclass field (its kind and schema slot indices)."""
 
     name: str
     kind: _FieldKind
-    slots: Tuple[_SlotSpec, ...]
-    slot_indices: Tuple[int, ...] = ()
+    slot_indices: Tuple[int, ...]
 
 
 def _is_tensor_storage_union(annot: Any) -> bool:
@@ -457,19 +452,19 @@ def _is_simple_annot(annot: Any) -> bool:
     return False
 
 
-def _parse_field(name: str, annot: Any) -> _FieldPlan:
-    """Parse one field's annotation into its :class:`_FieldPlan`."""
+def _parse_field(name: str, annot: Any) -> Tuple[_FieldKind, Tuple[_SlotSpec, ...]]:
+    """Parse one field's annotation into its kind and schema slots."""
     if _is_tensor_storage_union(annot):
         slots = (
             _SlotSpec(name, "Tensor?"),
             _SlotSpec(name + "__tensors", "Tensor[]"),
             _SlotSpec(name + "__meta", _OPAQUE_VALUE_BUNDLE_TYPE_NAME),
         )
-        return _FieldPlan(name, _FieldKind.TENSOR_OR_QUANTIZED, slots)
+        return _FieldKind.TENSOR_OR_QUANTIZED, slots
     stripped, is_optional = _strip_optional(annot)
     if stripped is torch.Tensor:
         slot = _SlotSpec(name, "Tensor?" if is_optional else "Tensor")
-        return _FieldPlan(name, _FieldKind.TENSOR, (slot,))
+        return _FieldKind.TENSOR, (slot,)
     # A union mixing tensor types with anything else is a malformed signature
     # (e.g. a bare quantized-storage Optional, or Tensor | int): reject it at
     # registration instead of silently degrading to an unsupported field.
@@ -484,10 +479,10 @@ def _parse_field(name: str, annot: Any) -> _FieldPlan:
                 "signature; use Tensor, Optional[Tensor], or TensorOrQuantized."
             )
     if _is_process_group_annot(annot):
-        return _FieldPlan(name, _FieldKind.PROCESS_GROUP, ())
+        return _FieldKind.PROCESS_GROUP, ()
     if _is_simple_annot(annot):
-        return _FieldPlan(name, _FieldKind.SIMPLE, ())
-    return _FieldPlan(name, _FieldKind.UNSUPPORTED, ())
+        return _FieldKind.SIMPLE, ()
+    return _FieldKind.UNSUPPORTED, ()
 
 
 def _is_trivial(value: Any) -> bool:
@@ -553,14 +548,10 @@ class _ArgPlan:
 
     arg_type: type
     fields: Tuple[_FieldPlan, ...]
-    slot_names: Tuple[str, ...]
+    num_slots: int
     schema_str: str
     simple_meta_index: Optional[int]
-    _tensor_field_names: Tuple[str, ...]
-
-    def tensor_field_names(self) -> Tuple[str, ...]:
-        """Names of the tensor-valued fields (the ones :func:`_spec_view` converts)."""
-        return self._tensor_field_names
+    tensor_field_names: Tuple[str, ...]
 
     def tensor_or_quantized_offsets(self) -> List[int]:
         """Start offset of each tensor-or-quantized slot group.
@@ -598,7 +589,7 @@ class _ArgPlan:
 
         Inverse of :meth:`unpack`.
         """
-        slots: List[Any] = [None] * len(self.slot_names)
+        slots: List[Any] = [None] * self.num_slots
         simple: Dict[str, Any] = {}
         for field in self.fields:
             value = getattr(obj, field.name, None)
@@ -639,12 +630,8 @@ class _ArgPlan:
             elif kind is _FieldKind.TENSOR_OR_QUANTIZED:
                 val = _unpack_tensor_or_quantized(field, flat)
             elif kind is _FieldKind.SIMPLE:
-                if bundle is None:
-                    continue
                 val = bundle[field.name]
             elif kind is _FieldKind.PROCESS_GROUP:
-                if bundle is None:
-                    continue
                 name = bundle[field.name]
                 val = None if name is None else _resolve_process_group(name)
             else:
@@ -677,16 +664,13 @@ def _parse_arg_type(cls: type) -> _ArgPlan:
             "is not registered as a torch._library value-opaque type (PyTorch build "
             "without opaque-object support)."
         )
-    raw_fields = [_parse_field(name, annot) for name, annot in _resolved_field_annotations(cls)]
-
     slot_specs: List[_SlotSpec] = []
     fields_with_indices: List[_FieldPlan] = []
-    for field in raw_fields:
+    for name, annot in _resolved_field_annotations(cls):
+        kind, field_slots = _parse_field(name, annot)
         start = len(slot_specs)
-        slot_specs.extend(field.slots)
-        fields_with_indices.append(
-            dataclasses.replace(field, slot_indices=tuple(range(start, len(slot_specs))))
-        )
+        slot_specs.extend(field_slots)
+        fields_with_indices.append(_FieldPlan(name, kind, tuple(range(start, len(slot_specs)))))
     fields = tuple(fields_with_indices)
 
     simple_meta_index: Optional[int] = None
@@ -694,13 +678,14 @@ def _parse_arg_type(cls: type) -> _ArgPlan:
         simple_meta_index = len(slot_specs)
         slot_specs.append(_SlotSpec(_SIMPLE_META_SLOT, _OPAQUE_VALUE_BUNDLE_TYPE_NAME))
 
-    slot_names = tuple(s.name for s in slot_specs)
+    slot_names = [s.name for s in slot_specs]
     if len(set(slot_names)) != len(slot_names):
         dupes = sorted(n for n in set(slot_names) if slot_names.count(n) > 1)
         raise ValueError(f"{cls.__name__}: duplicate schema slot names: {dupes}")
     if _EXPECTED_SLOTS_SLOT in slot_names:
         raise ValueError(f"{cls.__name__}: reserved schema slot name {_EXPECTED_SLOTS_SLOT!r}")
-    schema_str = "(" + ", ".join(f"{s.type_str} {s.name}" for s in slot_specs) + ")"
+    schema_slots = (*slot_specs, _SlotSpec(_EXPECTED_SLOTS_SLOT, "int"))
+    schema_str = "(" + ", ".join(f"{s.type_str} {s.name}" for s in schema_slots) + ") -> Tensor[]"
     tensor_field_names = tuple(
         f.name for f in fields if f.kind in (_FieldKind.TENSOR, _FieldKind.TENSOR_OR_QUANTIZED)
     )
@@ -708,10 +693,10 @@ def _parse_arg_type(cls: type) -> _ArgPlan:
     return _ArgPlan(
         arg_type=cls,
         fields=fields,
-        slot_names=slot_names,
+        num_slots=len(slot_specs),
         schema_str=schema_str,
         simple_meta_index=simple_meta_index,
-        _tensor_field_names=tensor_field_names,
+        tensor_field_names=tensor_field_names,
     )
 
 
@@ -808,6 +793,16 @@ def _check_fwd_result(result: Any) -> None:
         raise TypeError("fwd impl 'ctx_attrs' slot must be a dict or None")
 
 
+def _extend_flat(flat: List[torch.Tensor], values: Sequence[Any]) -> None:
+    for value in values:
+        if value is None:
+            continue
+        if type(value) is torch.Tensor:  # pylint: disable=unidiomatic-typecheck
+            flat.append(value)
+        else:
+            flat.extend(_flatten_value(value))
+
+
 def _pack_fwd_result(result: Any) -> List[torch.Tensor]:
     """Pack a fwd-impl return tuple into the op's ``Tensor[]`` payload.
 
@@ -815,40 +810,22 @@ def _pack_fwd_result(result: Any) -> List[torch.Tensor]:
     """
     num_outputs = len(result) - _FWD_TRAILING_SLOTS
     flat: List[torch.Tensor] = []
-    for value in result[:num_outputs]:
-        if value is None:
-            continue
-        if type(value) is torch.Tensor:  # pylint: disable=unidiomatic-typecheck
-            flat.append(value)
-        else:
-            flat.extend(_flatten_value(value))
+    _extend_flat(flat, result[:num_outputs])
     saved = result[num_outputs]
     if saved is not None:
-        for value in saved:
-            if value is None:
-                continue
-            if type(value) is torch.Tensor:  # pylint: disable=unidiomatic-typecheck
-                flat.append(value)
-            else:
-                flat.extend(_flatten_value(value))
+        _extend_flat(flat, saved)
     return flat
 
 
-def _pack_bwd_result(
-    grads: Any, num_grad_inputs: Optional[int], op_qualname: str
-) -> List[torch.Tensor]:
+def _pack_bwd_result(grads: Any, num_grad_inputs: int, op_qualname: str) -> List[torch.Tensor]:
     """Pack a backward-impl return tuple into a flat ``Tensor[]`` of non-None grads."""
     grads = list(grads)
-    if num_grad_inputs is not None and len(grads) != num_grad_inputs:
+    if len(grads) != num_grad_inputs:
         raise RuntimeError(
             f"{op_qualname} expected bwd_impl to return {num_grad_inputs} grads "
             f"(one per input_tensors_for_grad entry), got {len(grads)}"
         )
-    flat: List[torch.Tensor] = []
-    for g in grads:
-        if g is not None:
-            flat.append(g.create_tensor() if isinstance(g, TensorSpec) else g)
-    return flat
+    return [g.create_tensor() if isinstance(g, TensorSpec) else g for g in grads if g is not None]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1003,18 +980,17 @@ def _register_base_op(
     def _impl(*flat: Any) -> List[torch.Tensor]:
         result = pack_result(impl(plan.unpack(flat)))
         expected = flat[-1]
-        if expected >= 0 and len(result) != expected:
+        if len(result) != expected:
             raise RuntimeError(
                 f"{qualname} returned {len(result)} flat tensors, expected {expected}"
             )
         return result
 
     def _fake(*flat: Any) -> List[torch.Tensor]:
-        obj = plan.unpack(flat)
-        spec_obj = _spec_view(obj, plan.tensor_field_names())
+        spec_obj = _spec_view(plan.unpack(flat), plan.tensor_field_names)
         result = pack_result(fake_impl(spec_obj))
         expected = flat[-1]
-        if expected >= 0 and len(result) != expected:
+        if len(result) != expected:
             raise RuntimeError(
                 f"{qualname} fake returned {len(result)} flat tensors, expected {expected}"
             )
@@ -1051,7 +1027,7 @@ def _register_autograd_for_op(
             i: len(value) for i, value in enumerate(inputs) if isinstance(value, list)
         }
         fwd_obj = fwd_plan.unpack(inputs)
-        spec_obj = _spec_view(fwd_obj, fwd_plan.tensor_field_names())
+        spec_obj = _spec_view(fwd_obj, fwd_plan.tensor_field_names)
 
         out_plan = _OutputPlan.parse(fwd_fake_impl(spec_obj))
         user_outputs = out_plan.user_outputs(output)
@@ -1088,7 +1064,7 @@ def _register_autograd_for_op(
             bwd_obj.grad_outputs = tuple(user_grads)
         else:
             bwd_obj.grad_output = user_grads[0]
-        expected_grads = list(bwd_fake_impl(_spec_view(bwd_obj, bwd_plan.tensor_field_names())))
+        expected_grads = list(bwd_fake_impl(_spec_view(bwd_obj, bwd_plan.tensor_field_names)))
         if len(expected_grads) != len(grad_targets):
             raise RuntimeError(
                 f"expected bwd_fake_impl to return {len(grad_targets)} grads "
@@ -1097,18 +1073,12 @@ def _register_autograd_for_op(
         expected_non_none = sum(exp is not None for exp in expected_grads)
         bwd_args_flat = bwd_plan.pack(bwd_obj)
         raw_grads = bwd_op(*bwd_args_flat, expected_non_none)
-        grads: List[Any] = []
-        raw_pos = 0
-        for expected in expected_grads:
-            if expected is None:
-                grads.append(None)
-            else:
-                grads.append(raw_grads[raw_pos])
-                raw_pos += 1
+        raw_iter = iter(raw_grads)
+        grads = [None if expected is None else next(raw_iter) for expected in expected_grads]
         ctx.backward_objects = None
         # One grad per input schema slot (plus trailing _te_expected_slots): default None,
         # but a ``Tensor[]`` slot in ``fwd_tensor_list_lengths`` needs a list-shaped no-grad.
-        out: List[Any] = [None] * (len(fwd_plan.slot_names) + 1)
+        out: List[Any] = [None] * (fwd_plan.num_slots + 1)
         for pos, length in ctx.fwd_tensor_list_lengths.items():
             out[pos] = [None] * length
         for pos, g in zip(grad_targets, grads):
@@ -1180,15 +1150,10 @@ def _register_wrapper_op(
     *,
     wrapper_op_name: str,
     schema_str: str,
-    base_op: Any,
-    slot_offsets: Sequence[int] = (),
-    subclasses: Sequence[type] = (),
+    forward: Callable[[Sequence[Any]], List[torch.Tensor]],
     tags: Sequence[torch.Tag] = (),
 ) -> Any:
-    """Define the wrapper op via ``torch.library.custom_op``: forward to the base
-    op through :func:`_make_slot_forwarder`. Returns the ``CustomOpDef``.
-    """
-    forward = _make_slot_forwarder(base_op, slot_offsets, subclasses)
+    """Define the wrapper op via ``torch.library.custom_op`` forwarding through ``forward``."""
 
     def _forward(*flat: Any) -> List[torch.Tensor]:
         return forward(flat)
@@ -1229,7 +1194,7 @@ class _RegisteredOp:
     wrapper_def: Any
     wrapper_op: Any
 
-    def __call__(self, args: Any, expected_slots: int = -1) -> List[torch.Tensor]:
+    def __call__(self, args: Any, expected_slots: int) -> List[torch.Tensor]:
         """Pack the args dataclass into slots and call the wrapper op."""
         return self.wrapper_op(*self.plan.pack(args), expected_slots)
 
@@ -1247,10 +1212,6 @@ def _register_op(
     ``QuantizedTensor`` subclasses be inputs, and the passthrough registrations.
     """
     plan = _parse_arg_type(arg_type)
-    inner = plan.schema_str[1:-1]
-    expected_arg = f"int {_EXPECTED_SLOTS_SLOT}"
-    params = f"{inner}, {expected_arg}" if inner else expected_arg
-    schema = f"({params}) -> Tensor[]"
     subclasses = _all_quantized_tensor_subclasses()
     slot_offsets = plan.tensor_or_quantized_offsets()
     namespace = getattr(torch.ops, _TE_OP_NAMESPACE)
@@ -1261,7 +1222,7 @@ def _register_op(
 
     base_def = _register_base_op(
         op_name=f"{name}_base",
-        schema_str=schema,
+        schema_str=plan.schema_str,
         plan=plan,
         impl=impl,
         fake_impl=fake_impl,
@@ -1269,17 +1230,16 @@ def _register_op(
         tags=tags,
     )
     base_op = getattr(namespace, f"{name}_base")
+    forward = _make_slot_forwarder(base_op, slot_offsets, subclasses)
     wrapper_def = _register_wrapper_op(
         wrapper_op_name=name,
-        schema_str=schema,
-        base_op=base_op,
-        slot_offsets=slot_offsets,
-        subclasses=subclasses,
+        schema_str=plan.schema_str,
+        forward=forward,
         tags=tags,
     )
     wrapper_op = getattr(namespace, name)
 
-    rule = _make_dispatch_rule(_make_slot_forwarder(base_op, slot_offsets, subclasses))
+    rule = _make_dispatch_rule(forward)
     for sub in subclasses:
         wrapper_def.register_torch_dispatch(sub, rule)
     _quantized_tensor_passthrough_ops.update((base_op.default, wrapper_op.default))
@@ -1317,13 +1277,7 @@ def register_custom_op(
     def pack_result(result):
         values, _ = tree_flatten(result)
         flat: List[torch.Tensor] = []
-        for value in values:
-            if value is None:
-                continue
-            if type(value) is torch.Tensor:  # pylint: disable=unidiomatic-typecheck
-                flat.append(value)
-            else:
-                flat.extend(_flatten_value(value))
+        _extend_flat(flat, values)
         return flat
 
     try:
@@ -1341,7 +1295,7 @@ def register_custom_op(
         return None
 
     def call(args):
-        spec_args = _spec_view(args, op.plan.tensor_field_names())
+        spec_args = _spec_view(args, op.plan.tensor_field_names)
         specs, structure = tree_flatten(fake_impl(spec_args))
         out_plan = _OutputPlan.parse((*specs, (), None))
         return tree_unflatten(out_plan.user_outputs(op(args, out_plan.total_slots)), structure)
@@ -1491,7 +1445,7 @@ def _register_custom_op_with_autograd_impl(
     )
 
     def forward_fn(fwd_args):
-        spec_args = _spec_view(fwd_args, fwd_op.plan.tensor_field_names())
+        spec_args = _spec_view(fwd_args, fwd_op.plan.tensor_field_names)
         out_plan = _OutputPlan.parse(fwd_fake_impl(spec_args))
         outputs = out_plan.user_outputs(fwd_op(fwd_args, out_plan.total_slots))
         if len(outputs) == 1:
