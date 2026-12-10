@@ -971,6 +971,53 @@ def test_make_graphed_callables_with_delayed_wgrad(with_order, set_to_none, bias
         graphed.reset()
 
 
+@pytest.mark.parametrize("bias", (False, True))
+def test_make_graphed_callables_with_delayed_wgrad_frozen_layer(bias):
+    """A delayed-wgrad layer with a frozen weight does not break capture or replay."""
+    reset_rng_states()
+    hidden_size, batch_size = 16, 8
+
+    def make_block():
+        return torch.nn.Sequential(
+            *(
+                Linear(
+                    hidden_size,
+                    hidden_size,
+                    bias=bias,
+                    params_dtype=torch.float32,
+                    delay_wgrad_compute=True,
+                )
+                for _ in range(2)
+            )
+        )
+
+    block = make_block()
+    reference = make_block()
+    reference.load_state_dict(block.state_dict())
+    for model in (block, reference):
+        model[0].weight.requires_grad_(False)
+    graphed = make_graphed_callables(
+        block,
+        (torch.ones(batch_size, hidden_size, device="cuda", requires_grad=True),),
+    )
+    try:
+        for _ in range(2):
+            for model in (block, reference):
+                model.zero_grad(set_to_none=True)
+            input_ = torch.randint(-2, 3, (batch_size, hidden_size), device="cuda").float() / 4
+            grad_output = torch.randint(-2, 3, (batch_size, hidden_size), device="cuda").float() / 8
+            graphed(input_.clone().requires_grad_(True)).backward(grad_output)
+            graphed.backward_dw()
+            reference(input_.clone().requires_grad_(True)).backward(grad_output)
+            for layer in reference:
+                layer.backward_dw()
+            for param, reference_param in zip(block.parameters(), reference.parameters()):
+                torch.testing.assert_close(param.grad, reference_param.grad, rtol=0, atol=0)
+            assert block[1].weight.grad is not None
+    finally:
+        graphed.reset()
+
+
 @pytest.mark.parametrize("with_order", (False, True))
 @pytest.mark.parametrize("set_to_none", (False, True))
 @pytest.mark.parametrize("tied", (False, True))
