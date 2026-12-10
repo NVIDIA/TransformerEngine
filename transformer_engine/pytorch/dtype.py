@@ -16,11 +16,6 @@ class DType(IntEnum):
     Use ``DType(value)`` to explicitly convert a serialized integer tag.
     Dtype arguments to C++ bindings require a member of this enum.
 
-    Checkpoints from before Transformer Engine 2.17 may contain the legacy
-    ``transformer_engine_torch.DType`` enum, which is no longer supported.
-    Use a compatible Transformer Engine version to load these checkpoints and
-    resave them with Python ``DType`` members before upgrading. Checkpoints
-    containing the Python enum remain supported.
     """
 
     kByte = 0
@@ -35,3 +30,28 @@ class DType(IntEnum):
     kFloat8E8M0 = 9
     kFloat4E2M1 = 10
     kFloat8UE5M3 = 11
+
+    @classmethod
+    def _missing_(cls, value):
+        if isinstance(value, _LegacyDType):
+            return value._dtype
+        return None
+
+
+class _LegacyDType:
+    """Deserialize the integer BUILD state of the former pybind11 enum.
+
+    Registered only under its old pickle name, not as a runtime enum API.
+    New saves reduce to the public Python enum instead of this compatibility
+    object.
+    """
+
+    __slots__ = ("_dtype",)
+
+    def __setstate__(self, state):
+        if not isinstance(state, int) or isinstance(state, bool):
+            raise TypeError("Legacy Transformer Engine dtype state must be an integer")
+        self._dtype = DType(state)
+
+    def __reduce__(self):
+        return DType, (int(self._dtype),)

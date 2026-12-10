@@ -18,6 +18,7 @@ import transformer_engine_torch as tex
 
 from transformer_engine.common.recipe import Recipe
 from transformer_engine.pytorch.constants import dist_group_type
+from transformer_engine.pytorch.dtype import DType, _LegacyDType
 
 from transformer_engine.pytorch.device import te_device_type
 from transformer_engine.pytorch.tensor._quantization_helpers import (
@@ -485,6 +486,20 @@ class Quantizer(abc.ABC):
         self.columnwise_usage = columnwise
         self.internal = False
         self.optimize_for_gemm = False
+
+    def __setstate__(self, state):
+        """Restore pickled attributes, upgrading legacy Transformer Engine dtypes."""
+        slot_state = None
+        if isinstance(state, tuple) and len(state) == 2:
+            state, slot_state = state
+        if state is not None:
+            self.__dict__.update(
+                (name, DType(value) if isinstance(value, _LegacyDType) else value)
+                for name, value in state.items()
+            )
+        if slot_state is not None:
+            for name, value in slot_state.items():
+                setattr(self, name, DType(value) if isinstance(value, _LegacyDType) else value)
 
     def __repr__(self):
         return (

@@ -7,17 +7,20 @@
 # pylint: disable=wrong-import-position
 
 import functools
+import sys
 
 import torch
 import transformer_engine
 
 from transformer_engine.common import load_framework_extension
-from transformer_engine.pytorch.dtype import DType
+from transformer_engine.pytorch.dtype import DType, _LegacyDType
 from transformer_engine.pytorch.torch_version import torch_version
 
 assert torch_version() >= (2, 8), f"Minimum torch version 2.8 required. Found {torch_version()}."
 
 load_framework_extension("torch")
+
+sys.modules["transformer_engine_torch"].DType = _LegacyDType
 
 # Defined in a standalone module so that internal modules can import them without
 # going through this package's __init__.
