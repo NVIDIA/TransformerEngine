@@ -337,29 +337,23 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   cfg.rdma_buffer_size = NCCL_EP_AUTO;
   cfg.num_qp_per_rank = NCCL_EP_AUTO;
   cfg.num_channels = NCCL_EP_AUTO;
-  // Resolve the per-call counts here, so that NCCL EP and later users of group_config() see the
-  // same ones: backward inherits the forward count of its kind; 0 is left to NCCL EP.
-  const auto inherit = [](int num_sms, int fallback) { return num_sms > 0 ? num_sms : fallback; };
+  // SM budgets; 0 is left to NCCL EP, which also resolves an unset backward budget to the
+  // forward one.
   const int device_sms = cuda::sm_count();
-  const int dispatch_fwd = group_config.dispatch_fwd_num_sms;
-  const int combine_fwd = group_config.combine_fwd_num_sms;
-  const int dispatch_bwd = inherit(group_config.dispatch_bwd_num_sms, dispatch_fwd);
-  const int combine_bwd = inherit(group_config.combine_bwd_num_sms, combine_fwd);
-  for (const int num_sms : {dispatch_fwd, combine_fwd, dispatch_bwd, combine_bwd,
+  for (const int num_sms : {group_config.dispatch_fwd_num_sms, group_config.combine_fwd_num_sms,
+                            group_config.dispatch_bwd_num_sms, group_config.combine_bwd_num_sms,
                             group_config.shuffle_num_sms, group_config.preprocess_num_sms}) {
     NVTE_CHECK(num_sms <= device_sms, "EP num_sms must be <= the device SM count (", device_sms,
                "), got ", num_sms);
   }
-  group_config_.dispatch_bwd_num_sms = dispatch_bwd;
-  group_config_.combine_bwd_num_sms = combine_bwd;
   const auto to_nccl_ep = [](int num_sms) {
     return num_sms > 0 ? static_cast<unsigned int>(num_sms) : NCCL_EP_AUTO;
   };
   cfg.max_num_sms = NCCL_EP_AUTO;
-  cfg.dispatch_num_sms = to_nccl_ep(dispatch_fwd);
-  cfg.combine_num_sms = to_nccl_ep(combine_fwd);
-  cfg.dispatch_bwd_num_sms = to_nccl_ep(dispatch_bwd);
-  cfg.combine_bwd_num_sms = to_nccl_ep(combine_bwd);
+  cfg.dispatch_num_sms = to_nccl_ep(group_config.dispatch_fwd_num_sms);
+  cfg.combine_num_sms = to_nccl_ep(group_config.combine_fwd_num_sms);
+  cfg.dispatch_bwd_num_sms = to_nccl_ep(group_config.dispatch_bwd_num_sms);
+  cfg.combine_bwd_num_sms = to_nccl_ep(group_config.combine_bwd_num_sms);
   // 0 = NCCL_EP_AUTO, which enables eager mode (recv buffers sized per routing).
   cfg.max_recv_tokens_per_rank = static_cast<unsigned int>(group_config.max_recv_tokens_per_rank);
   cfg.zero_copy = group_config.zero_copy ? NCCL_EP_ZERO_COPY_ON : NCCL_EP_ZERO_COPY_OFF;
