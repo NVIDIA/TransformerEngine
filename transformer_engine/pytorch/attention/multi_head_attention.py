@@ -669,6 +669,9 @@ class MultiheadAttention(torch.nn.Module):
         projection's forward (fprop) or input gradient (dgrad). Omitted or None values
         keep their settings. Use identical choices for this layer on all CP ranks and
         during recomputation. Each backward uses the choices saved by its forward.
+        Enable NVTE_MHA_PROJECTION_CP_FUSION=1 at construction for these settings to
+        take effect. With every site disabled, an eligible plan still exchanges tokens
+        at the projections.
         """
         sites = self._projection_cp_fusion_sites
         for value, site in (
@@ -937,12 +940,10 @@ class MultiheadAttention(torch.nn.Module):
 
         projection_ops = None
         projection_cp_fusion_plan = None
-        # All opted-in CP ranks enter planning, including ranks with native projections.
+        # Planning can enter a collective. Every opted-in rank must call it, even on fallback.
         if self._projection_cp_fusion_enabled:
             from . import fused_projection_cp as projection_ops
 
-            # Keep the ordinary MHA flow; only projection boundaries and local
-            # attention dimensions change for the supported CP contract.
             projection_cp_fusion_plan = projection_ops.prepare_projection_cp_fusion(
                 self,
                 hidden_states,
@@ -1074,15 +1075,15 @@ class MultiheadAttention(torch.nn.Module):
                 rows = projection_cp_fusion_plan.local_rows(hidden_states)
                 if self.input_layernorm:
                     mixed_x_layer, normalized = projection_ops.layernorm_linear_with_cp_a2a(
-                        qkv, rows, projection_cp_fusion_plan.peer
+                        qkv, rows, projection_cp_fusion_plan.qkv_proj
                     )
                     if self.return_layernorm_output:
                         layernorm_output = projection_cp_fusion_plan.restore_output(normalized)
                 else:
                     mixed_x_layer = projection_ops.linear_with_cp_a2a(
-                        qkv, rows, projection_cp_fusion_plan.peer
+                        qkv, rows, projection_cp_fusion_plan.qkv_proj
                     )
-                mixed_x_layer = projection_cp_fusion_plan.global_order(mixed_x_layer)
+                mixed_x_layer = projection_cp_fusion_plan.to_attention_order(mixed_x_layer)
             else:
                 mixed_x_layer = qkv(
                     hidden_states,
@@ -1374,7 +1375,7 @@ class MultiheadAttention(torch.nn.Module):
         # ===================
         if projection_cp_fusion_plan is not None:
             attention_output = projection_ops.linear_with_cp_a2a(
-                self.proj, context_layer, projection_cp_fusion_plan.pull
+                self.proj, context_layer, projection_cp_fusion_plan.out_proj
             )
             attention_output = projection_cp_fusion_plan.restore_output(attention_output)
             attention_bias = None

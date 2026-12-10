@@ -2,7 +2,24 @@
 #
 # See LICENSE for license information.
 
-"""Opt-in PyTorch composition of MegaUP projections with TE context-parallel attention."""
+"""Context-parallel all-to-all fused into MHA's QKV and output projections.
+
+Callers choose fusion sites per MHA layer and may reserve workspace for a CP group
+before its first allocation. With NVTE_MHA_PROJECTION_CP_FUSION=1 at construction,
+MHA calls prepare_projection_cp_fusion on every forward. None selects the native
+projections and attention's configured CP communication. All CP ranks must agree.
+
+A _ProjectionCPFusionPlan holds one forward's qkv_proj and out_proj runners,
+token-order maps and THD boundaries. MHA reorders exchanged QKV into sequence order
+for RoPE and attention. CP attention returns its output in rank order for out_proj.
+An enabled site fuses GEMM and all-to-all. A disabled site runs them separately
+at the same projection.
+
+Each rank allocates the group's QKV and output workspaces as needed and reuses them
+across compatible layers. Each _Projection call saves its runner and operands for
+that graph's backward. Per-layer caches stay on the MHA. With LayerNorm or RMSNorm
+on QKV, _LocalNorm saves the local input, gamma and statistics for its backward.
+"""
 
 import os
 
@@ -25,17 +42,19 @@ from .dot_product_attention.context_parallel import (
 )
 
 
-# Optional QKV and output arenas, allocated collectively on first fused use.
+# CP group -> [QKV, output]. Each workspace is allocated collectively on first use.
 _RUNTIMES = {}
+# Pending hints for the capacity shared by both workspaces after the first allocation.
 _WORKSPACE_HINTS = {}
 
 
 def reserve_projection_cp_workspace(cp_group: dist.ProcessGroup, *, max_local_tokens: int) -> None:
-    """Hint the minimum local token capacity for this CP group's first arena allocation.
+    """Set the minimum local token capacity for this CP group's first workspace allocation.
 
-    Call on every group rank with the same positive integer. By default the first
-    fused call sizes the arena from its local token count. A hint does not allocate
-    memory and has no effect once the group has allocated an arena.
+    Pass the same positive integer on every rank before allocation. The first workspace
+    uses the larger of the hint and the local token count. Larger calls use native
+    attention. The hint allocates no memory and has no effect after the first allocation.
+    If ranks compare different effective capacities, they all fall back.
     """
     # pylint: disable-next=unidiomatic-typecheck
     if type(max_local_tokens) is not int or max_local_tokens <= 0:
@@ -74,7 +93,7 @@ class _THDReorder(torch.autograd.Function):
 
 
 def _linear_supported(linear):
-    """The same local eligibility test is used before MHA's collective decision."""
+    """Check this native module's eligibility on the calling rank."""
     from transformer_engine.pytorch.utils import (
         torch_is_autocast_gpu_enabled,
         torch_get_autocast_gpu_dtype,
@@ -114,13 +133,18 @@ def _linear_supported(linear):
     )
 
 
-class _CPProjection:
-    """Per-call GEMM/exchange policy for the dedicated projection autograd."""
+class _ProjectionCPFusionRunner:
+    """Run one projection using the choices captured by its forward graph.
+
+    Peer runs GEMM then A2A for QKV forward and output input gradient.
+    Pull runs A2A then GEMM for output forward and QKV input gradient.
+    Disabled sites run TE GEMM and all-to-all separately.
+    """
 
     def __init__(
         self,
         runtime,
-        peer,
+        is_qkv,
         head_dim=128,
         interleave_heads=None,
         validate_group=True,
@@ -135,14 +159,14 @@ class _CPProjection:
         if head_dim <= 0 or (interleave_heads is not None and interleave_heads <= 0):
             raise ValueError("CP projection head dimensions must be positive")
         self.group, self.cp = group, cp
-        self.runtime, self.peer, self.head_dim = runtime, peer, head_dim
+        self.runtime, self.is_qkv, self.head_dim = runtime, is_qkv, head_dim
         self.interleave_heads = interleave_heads
         self.validate_group, self.validation_state = validate_group, validation_state
         self.peer_cache = peer_cache
         self.fuse_forward, self.fuse_dgrad = fuse_forward, fuse_dgrad
 
     def validate(self, linear, x):
-        """Check the local GEMM operands against this descriptor."""
+        """Raise ValueError if the module or its 2-D input cannot use this runner."""
         weight = getattr(linear, "weight", None)
         if not (
             _linear_supported(linear)
@@ -158,13 +182,13 @@ class _CPProjection:
             )
         n, k = weight.shape
         p, d = self.cp, self.head_dim
-        if k % d or n % d or (n if self.peer else k) % (p * d):
+        if k % d or n % d or (n if self.is_qkv else k) % (p * d):
             raise ValueError("CP projection weights must contain whole heads per rank")
         if self.interleave_heads is not None and n != 3 * self.interleave_heads * d:
             raise ValueError("CP QKV packing does not match the weight rows")
-        if x.shape[1] != (k if self.peer else k // self.cp):
+        if x.shape[1] != (k if self.is_qkv else k // self.cp):
             raise ValueError("CP projection input width does not match the weight")
-        if not self.peer and x.shape[0] % self.cp:
+        if not self.is_qkv and x.shape[0] % self.cp:
             raise ValueError("CP projection input rows must be divisible by CP size")
 
     def _pull(self, weight, x):
@@ -188,7 +212,8 @@ class _CPProjection:
         return y.reshape(-1, n), pull.materialized_input
 
     def _exchange(self, x, to_heads):
-        # Send one head shard to each rank, or return its tokens with all head shards.
+        # to_heads exchanges local tokens with all features for global tokens with local heads.
+        # The opposite direction restores local tokens.
         rows, width = x.shape
         p = self.cp
         if to_heads:
@@ -224,9 +249,9 @@ class _CPProjection:
         d, p = self.head_dim, self.cp
         weight = self._pack_qkv_rows(weight)
         if not self.fuse_forward:
-            y, operand = self._split(weight.contiguous(), x, to_heads=self.peer, grad=False)
+            y, operand = self._split(weight.contiguous(), x, to_heads=self.is_qkv, grad=False)
             return y, operand
-        if self.peer:
+        if self.is_qkv:
             from mega_up import peer_write_gemm_thd, prepare_peer_write_gemm_thd
 
             cache = (
@@ -245,8 +270,8 @@ class _CPProjection:
                     source, weight.detach(), self.runtime, validate_group=self.validate_group
                 )
             else:
-                # Bind only stable storage, not derived packed weights. In-place
-                # updates remain live; replacement/storage/geometry changes rebind.
+                # Once validated, bind the layer's contiguous weight storage. Peer reads live
+                # values, so an in-place update keeps the binding. Repacking bypasses it.
                 key = (
                     weight.data_ptr(),
                     tuple(weight.shape),
@@ -268,11 +293,10 @@ class _CPProjection:
                         validate_group=False,
                     )
                     entry = (weight, key, prepared)
-                    # Replacing the cached binding can release the old weight.
-                    # Callers must keep it alive until launches on other streams finish.
+                    # Replacing the binding drops its reference to the old weight. The caller
+                    # must keep that weight alive until other streams finish using it.
                     cache["binding"] = entry
-                # Prepared Peer still allocates an owned output and leases/copies
-                # the arena on every call; no activation storage is cached here.
+                # Each call stages through the group workspace and returns a fresh output.
                 y = entry[2](source, validate_group=False)
             return y.reshape(-1, n // p).detach(), x
         weight = weight.contiguous()
@@ -281,19 +305,21 @@ class _CPProjection:
 
     def dgrad(self, weight, dy, need_dx):
         """Return the input gradient and the rows needed for the weight gradient."""
-        if self.peer and not need_dx:
+        if self.is_qkv and not need_dx:
             # Wgrad-only needs the inverse exchange, not an otherwise unused GEMM.
             return None, self._exchange(dy, False)
         weight = self._pack_qkv_rows(weight)
         if not self.fuse_dgrad:
             dx, materialized_dy = self._split(
-                weight.contiguous(), dy, to_heads=not self.peer, grad=True
+                weight.contiguous(), dy, to_heads=not self.is_qkv, grad=True
             )
-        elif self.peer:
+        elif self.is_qkv:
             dx, materialized_dy = self._pull(weight.detach().t().contiguous(), dy)
         else:
             return self._peer_dgrad(weight, dy), dy
-        if self.peer and self.validate_group and self.validation_state is not None:
+        if self.is_qkv and self.validate_group and self.validation_state is not None:
+            # QKV dgrad finishes an ordinary full backward, including when this site is split.
+            # A frozen input skips this point. A partial backward may reach it after fewer sites.
             self.validation_state["ready"] = True
         return dx, materialized_dy
 
@@ -317,8 +343,8 @@ class _CPProjection:
         return dw
 
 
-class _CPAttention:
-    """Layout adapters around the existing MHA forward, with no model parameters."""
+class _ProjectionCPFusionPlan:
+    """Hold one forward's QKV and output runners and maps between rank and attention order."""
 
     def __init__(self, mha, x, runtimes, cp, cu, batch, sequence, validate, contract, sites):
         self.format, self.cu = mha.qkv_format, cu
@@ -332,7 +358,7 @@ class _CPAttention:
             if peer_cache is None:
                 peer_cache = {}
                 object.__setattr__(mha, "_megaup_peer_binding", peer_cache)
-        self.peer = _CPProjection(
+        self.qkv_proj = _ProjectionCPFusionRunner(
             runtimes[0],
             True,
             self.d,
@@ -345,7 +371,7 @@ class _CPAttention:
             fuse_forward=bool(sites & _FusionSites.QKV_FWD),
             fuse_dgrad=bool(sites & _FusionSites.QKV_DGRAD),
         )
-        self.pull = _CPProjection(
+        self.out_proj = _ProjectionCPFusionRunner(
             runtimes[1],
             False,
             self.d,
@@ -379,7 +405,7 @@ class _CPAttention:
             x = x.transpose(0, 1)
         return x.contiguous().view(-1, self.hidden)
 
-    def global_order(self, raw):
+    def to_attention_order(self, raw):
         """Order the exchanged QKV rows for attention and rotary embeddings."""
         width = self.qkv_width // self.cp
         if self.format == "thd":
@@ -400,12 +426,16 @@ class _CPAttention:
 
 
 def _thd_values(cu):
-    """Read boundary values; keep this host synchronization explicit."""
+    """Copy packed boundaries to the host, synchronizing with their device."""
     return tuple(cu.tolist())
 
 
 def _thd_metadata(x, cp, cu_seqlens, max_seqlens):
-    """Validate the no-padding-gap subset before any rank enters MegaUP barriers."""
+    """Check packed boundaries before the projection collectives.
+
+    Logical and padded Q/KV boundaries must agree, span all CP rows from zero,
+    and give each document a positive length divisible by twice the CP size.
+    """
     first, *others = cu_seqlens
     for cu in cu_seqlens:
         if not (
@@ -437,7 +467,7 @@ def _thd_metadata(x, cp, cu_seqlens, max_seqlens):
 
 
 def _cached_thd_metadata(mha, x, cp, metadata, max_seqlens):
-    """One-entry cache for version-tracked boundary tensors."""
+    """Reuse this layer's last result for matching geometry and unchanged boundary tensors."""
     if not all(isinstance(cu, torch.Tensor) for cu in metadata) or any(
         # pylint: disable-next=unidiomatic-typecheck
         maximum is not None and type(maximum) is not int
@@ -493,7 +523,12 @@ def prepare_projection_cp_fusion(
     max_seqlen_q=None,
     max_seqlen_kv=None,
 ):
-    """Prepare dedicated projections and external CP exchanges, or choose rank-uniform fallback."""
+    """Return a projection plan for this call, or None for native attention.
+
+    Ranks compare settings and eligibility in debug mode, while the group has no runtime
+    entry, or when a required workspace is missing. Otherwise each rank decides locally.
+    Call geometry, gradient requirements and fusion choices must agree or a collective can hang.
+    """
     debug = os.getenv("NVTE_MHA_PROJECTION_CP_FUSION_DEBUG", "0") == "1"
     contract = None if debug else getattr(mha, "_megaup_validated_contract", None)
     group = mha.core_attention.cp_group
@@ -669,13 +704,13 @@ def prepare_projection_cp_fusion(
             and contract["signature"] == signature
         )
         if not same_input or sites != contract["sites"]:
-            # Old graphs retain their own readiness. Newly enabled kernels need preflight.
+            # Older graphs keep their contract. New inputs or newly enabled sites need validation.
             ready = same_input and contract["ready"] and not (sites & ~contract["sites"])
             contract = {"group": group, "signature": signature, "sites": sites, "ready": ready}
             object.__setattr__(mha, "_megaup_validated_contract", contract)
     validate_group = contract is None or not contract["ready"]
     active = tuple(runtime if enabled else None for runtime, enabled in zip(runtimes, required))
-    plan = _CPAttention(
+    plan = _ProjectionCPFusionPlan(
         mha, x, active, cp, cu_seqlens, batch, sequence, validate_group, contract, sites
     )
     plan.maxima = maxima
@@ -683,13 +718,13 @@ def prepare_projection_cp_fusion(
 
 
 class _Projection(torch.autograd.Function):
-    """The descriptor supplies rank-local GEMM operands after each exchange."""
+    """Use the runner for forward and input gradients, and TE GEMM for weight gradients."""
 
     @staticmethod
     def forward(ctx, x, weight, projection):
         """Save this graph's original weight, local operands and exchange policy."""
         out, wgrad_input = projection.forward(weight, x)
-        # Saving the original Parameter checks its version before dgrad repacks QKV rows.
+        # Saving the original Parameter lets autograd reject in-place changes before backward.
         ctx.save_for_backward(wgrad_input if ctx.needs_input_grad[1] else None, weight)
         ctx.projection = projection
         return out
@@ -702,7 +737,7 @@ class _Projection(torch.autograd.Function):
         need_dx, need_dw, _ = ctx.needs_input_grad
         dx = dw = None
         dy = dy.contiguous()
-        if need_dx or projection.peer:
+        if need_dx or projection.is_qkv:
             # Frozen QKV input still needs the inverse exchange to form local dW.
             dx, dy = projection.dgrad(weight, dy, need_dx)
         if need_dw:
@@ -718,7 +753,7 @@ class _Projection(torch.autograd.Function):
 
 
 class _LocalNorm(torch.autograd.Function):
-    """Keep the input, affine weight and statistics that produced each graph's projection."""
+    """Use this forward's input, gamma and statistics in backward even if gamma is replaced."""
 
     @staticmethod
     def forward(ctx, x, gamma, beta, module, sm_margin):
@@ -783,9 +818,9 @@ def linear_with_cp_a2a(module, inp, projection):
 
 
 def layernorm_linear_with_cp_a2a(module, inp, projection):
-    """Return projected and normalized activations in their respective layouts."""
+    """Return the exchanged QKV output and the normalized local rows."""
     # pylint: disable-next=unidiomatic-typecheck
-    if type(module) is not LayerNormLinear or not projection.peer:
+    if type(module) is not LayerNormLinear or not projection.is_qkv:
         raise ValueError("Normalized CP projection requires LayerNormLinear and a QKV descriptor")
     projection.validate(module, inp)
     margin = module.fwd_ln_sm_margin if torch.is_grad_enabled() else module.inf_ln_sm_margin

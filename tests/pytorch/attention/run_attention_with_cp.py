@@ -1376,7 +1376,7 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
         )
         with patch.dict(sys.modules, mega_up=None):
             split = prepare_projection_cp_fusion(mha, x[:2], **plan_args)
-        assert split.peer.runtime is split.pull.runtime is None
+        assert split.qkv_proj.runtime is split.out_proj.runtime is None
         assert implementation._RUNTIMES[group] == [None, None]
 
     capacity = x.numel() // x.shape[-1] + 2
@@ -1386,23 +1386,26 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
             implementation.reserve_projection_cp_workspace(group, max_local_tokens=True)
         mha.configure_projection_cp_fusion(proj_fprop=True)
         first = prepare_projection_cp_fusion(mha, x, **plan_args)
-        assert first.peer.runtime is None and first.pull.runtime.max_rows == capacity
-        assert implementation._RUNTIMES[group] == [None, first.pull.runtime]
+        assert first.qkv_proj.runtime is None and first.out_proj.runtime.max_rows == capacity
+        assert implementation._RUNTIMES[group] == [None, first.out_proj.runtime]
         # Enabling QKV later must use the group's established row capacity.
         implementation.reserve_projection_cp_workspace(group, max_local_tokens=capacity + 2)
         mha.configure_projection_cp_fusion(qkv_fprop=True, qkv_dgrad=True, proj_dgrad=True)
         both = prepare_projection_cp_fusion(mha, x, **plan_args)
-        assert both.peer.runtime.max_rows == capacity and both.pull.runtime is first.pull.runtime
+        assert (
+            both.qkv_proj.runtime.max_rows == capacity
+            and both.out_proj.runtime is first.out_proj.runtime
+        )
         other_mha.configure_projection_cp_fusion(qkv_fprop=False)
         with patch.object(dist, "all_gather_object", wraps=dist.all_gather_object) as gathers:
             other = prepare_projection_cp_fusion(other_mha, x, **plan_args)
-            assert other.peer.validate_group and not other.peer.fuse_forward
-            assert both.peer.fuse_forward and gathers.call_count == 0
+            assert other.qkv_proj.validate_group and not other.qkv_proj.fuse_forward
+            assert both.qkv_proj.fuse_forward and gathers.call_count == 0
 
     with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION_DEBUG="1"), patch.object(
         dist, "all_gather_object", wraps=dist.all_gather_object
     ) as gathers:
-        assert prepare_projection_cp_fusion(mha, x, **plan_args).peer.validate_group
+        assert prepare_projection_cp_fusion(mha, x, **plan_args).qkv_proj.validate_group
         assert gathers.call_count == 1
 
 
@@ -1667,7 +1670,7 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         parameter.zero_()
                         parameter[:, 0].copy_(head_ids.repeat_interleave(128))
                         actual = linear_with_cp_a2a(
-                            candidate.qkv, plan.local_rows(probe), plan.peer
+                            candidate.qkv, plan.local_rows(probe), plan.qkv_proj
                         )
                         parameter.copy_(original)
                     del original
@@ -1678,7 +1681,9 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                     expected = (factors[:, None] * shard).to(torch.bfloat16)
                     uniform(torch.equal(actual, expected), "GQA head-group routing")
                     # Rectangular packed weights retain original Parameter version checks.
-                    result = linear_with_cp_a2a(candidate.qkv, plan.local_rows(probe), plan.peer)
+                    result = linear_with_cp_a2a(
+                        candidate.qkv, plan.local_rows(probe), plan.qkv_proj
+                    )
                     with torch.no_grad():
                         parameter.add_(0)
                     version_rejected = False
@@ -2020,7 +2025,7 @@ def run_projection_cp_fusion_linear():
     import mega_up
     from transformer_engine.pytorch import Linear
     from transformer_engine.pytorch.attention.fused_projection_cp import (
-        _CPProjection,
+        _ProjectionCPFusionRunner,
         linear_with_cp_a2a,
     )
 
@@ -2043,13 +2048,13 @@ def run_projection_cp_fusion_linear():
         assert passed.item(), error or "Projection comparison failed on another rank"
 
     m, k, d = 128, 1024, 128
-    for peer, interleave in ((True, False), (True, True), (False, False)):
-        n = 3 * k if peer else k
+    for is_qkv, interleave in ((True, False), (True, True), (False, False)):
+        n = 3 * k if is_qkv else k
         runtime = mega_up.initialize_runtime(
-            group, hidden=n if peer else k, max_rows=m, device=torch.device("cuda")
+            group, hidden=n if is_qkv else k, max_rows=m, device=torch.device("cuda")
         )
-        projection = _CPProjection(
-            runtime, peer, d, k // d if interleave else None, group=group, cp=cp
+        projection = _ProjectionCPFusionRunner(
+            runtime, is_qkv, d, k // d if interleave else None, group=group, cp=cp
         )
         linear = Linear(k, n, bias=False, params_dtype=torch.bfloat16).cuda()
         torch.manual_seed(941)
@@ -2060,7 +2065,7 @@ def run_projection_cp_fusion_linear():
             torch.manual_seed(713)
             linear.weight.requires_grad_(need_dw)
             linear.weight.grad = None
-            if peer:
+            if is_qkv:
                 all_x = torch.randn(cp, m, k, device="cuda", dtype=torch.bfloat16) * 0.1
                 all_dy = torch.randn(cp, cp * m, n // cp, device="cuda", dtype=torch.bfloat16) * 0.1
                 all_y = all_x @ w.t()
@@ -2092,7 +2097,7 @@ def run_projection_cp_fusion_linear():
                 wraps=mega_up.prepare_headshard_pull_gemm_thd,
             ) as pulls:
                 y = linear_with_cp_a2a(linear, x, projection)
-                saved = weakref.ref(y.grad_fn.saved_tensors[0]) if not peer and need_dw else None
+                saved = weakref.ref(y.grad_fn.saved_tensors[0]) if not is_qkv and need_dw else None
                 y.add_(0.125)
                 compare(y, expected_y + 0.125)
                 y.backward(all_dy[rank])
@@ -2102,15 +2107,15 @@ def run_projection_cp_fusion_linear():
                     compare(linear.weight.grad, expected_dw)
                 if saved is not None:
                     assert saved() is None
-                expected_calls = (1, int(need_dx)) if peer else (int(need_dx), 1)
+                expected_calls = (1, int(need_dx)) if is_qkv else (int(need_dx), 1)
                 assert (peers.call_count, pulls.call_count) == expected_calls
 
-        if peer and not interleave:
+        if is_qkv and not interleave:
             from mega_up import ops
 
             linear.weight.requires_grad_(True)
             cache = {}
-            cached_projection = _CPProjection(
+            cached_projection = _ProjectionCPFusionRunner(
                 runtime, True, d, validate_group=False, peer_cache=cache, group=group, cp=cp
             )
 
@@ -2155,7 +2160,9 @@ def run_projection_cp_fusion_linear():
                 assert bindings.call_count == 4
                 del resized
                 # Requested validation and derived storage retain the uncached path.
-                checked = _CPProjection(runtime, True, d, peer_cache=cache, group=group, cp=cp)
+                checked = _ProjectionCPFusionRunner(
+                    runtime, True, d, peer_cache=cache, group=group, cp=cp
+                )
                 linear_with_cp_a2a(linear, all_x[rank], checked)
                 assert bindings.call_count == 5
                 weight = linear.weight
