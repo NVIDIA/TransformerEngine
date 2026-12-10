@@ -288,10 +288,13 @@ def _culprit(nodeids, progress, stop, stop_message) -> tuple[str | None, str]:
             return nodeid, f"This point failed ({_outcomes(nodeid, progress)}).{details}"
     for nodeid in nodeids:
         if _disagrees(nodeid, progress):
-            return nodeid, (
-                f"The ranks disagreed on this point ({_outcomes(nodeid, progress)}). A collective"
-                " test must reach the same outcome on every rank, so a CaseSkip must fire on every"
-                " rank or none."
+            return (
+                nodeid,
+                (
+                    f"The ranks disagreed on this point ({_outcomes(nodeid, progress)}). A"
+                    " collective test must reach the same outcome on every rank, so a CaseSkip"
+                    " must fire on every rank or none."
+                ),
             )
     if stop in ("exit", "timeout"):
         stuck = {rank.current for rank in progress if rank.current is not None}
