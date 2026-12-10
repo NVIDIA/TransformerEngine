@@ -150,6 +150,7 @@ class TestEP(unittest.TestCase):
     # Selects the EP comm path for this class. False forces the self-hosted NCCL
     # comm; the TestEPBorrowedComm subclass flips it to exercise the borrowed path.
     USE_BORROWED_COMM = False
+    DETERMINISTIC = True
 
     @classmethod
     def _bootstrap(cls, num_procs, rank):
@@ -177,6 +178,7 @@ class TestEP(unittest.TestCase):
                 max_tokens_per_rank=TOKENS_PER_DP_SHARD,
                 recv_capacity_per_rank=cls.recv_capacity_per_rank,
                 hidden_dim=HIDDEN_DIM,
+                deterministic=cls.DETERMINISTIC,
             )
         # Bootstrap must snapshot ep_size and num_ep_groups onto EpConfig so
         # abstract-eval never needs the active mesh.
@@ -1351,9 +1353,8 @@ class TestEpScanHandleRelocation(TestEP):
             x = x * coef[:, None]
         return x, np.prod(coefs, axis=0)
 
-    def test_scan_no_remat_matches_reference(self):
-        """lax.scan (no jax.checkpoint, so handle_mem is a saved residual) forward and
-        token gradients match an independent routing-aware numpy reference."""
+    def _check_scan_matches_reference(self, remat_policy=None):
+        """lax.scan forward and token gradients match a routing-aware numpy reference."""
         T_global, topk_idx_stack, tokens, _ = self._make_layered_inputs()
         w_stack = self._make_routed_weights(T_global)
 
@@ -1362,6 +1363,9 @@ class TestEpScanHandleRelocation(TestEP):
             def step(carry, xs):
                 idx_layer, w_layer = xs
                 return self._routed_layer_step(T_global, carry, idx_layer, w_layer), None
+
+            if remat_policy is not None:
+                step = jax.checkpoint(step, policy=remat_policy)
 
             def fwd(toks, idx_stack, w_stk):
                 final, _ = jax.lax.scan(step, toks, (idx_stack, w_stk))
@@ -1388,6 +1392,27 @@ class TestEpScanHandleRelocation(TestEP):
             np.testing.assert_allclose(
                 np.asarray(grad_g.astype(jnp.float32)), ref_grad, atol=2e-3, rtol=5e-2
             )
+
+    def test_scan_no_remat_matches_reference(self):
+        """Without remat, handle_mem is a saved residual of each scan step."""
+        self._check_scan_matches_reference()
+
+    def test_scan_full_remat_matches_reference(self):
+        """With full remat, backward recomputes each step's dispatch and handle_mem together."""
+        self._check_scan_matches_reference(jax.checkpoint_policies.nothing_saveable)
+
+
+class TestEpNonDeterministic(TestEpScanHandleRelocation):
+    """Bootstraps with deterministic=False, which stays correct without remat and with full remat."""
+
+    DETERMINISTIC = False
+    _TESTS = frozenset(
+        {"test_scan_no_remat_matches_reference", "test_scan_full_remat_matches_reference"}
+    )
+
+    def setUp(self):
+        if self._testMethodName not in self._TESTS:
+            self.skipTest("covered by the deterministic classes")
 
 
 # ── EP domain grouping (single-process; runs under plain pytest) ─────────────
@@ -1597,6 +1622,7 @@ def _ep_test_cases():
             TestEPBorrowedComm,
             TestEPOverflowDrop,
             TestEpScanHandleRelocation,
+            TestEpNonDeterministic,
             TestEpDomainGrouping,
             TestEpSingleProcessMultiDomain,
         )
@@ -1612,7 +1638,13 @@ def _ep_test_cases():
             )
         test_cases = tuple(all_test_cases[name] for name in requested)
     else:
-        test_cases = (TestEP, TestEPOverflowDrop, TestEpScanHandleRelocation, TestEpDomainGrouping)
+        test_cases = (
+            TestEP,
+            TestEPOverflowDrop,
+            TestEpScanHandleRelocation,
+            TestEpNonDeterministic,
+            TestEpDomainGrouping,
+        )
     if len({c.USE_BORROWED_COMM for c in test_cases if hasattr(c, "USE_BORROWED_COMM")}) > 1:
         raise ValueError("Run borrowed-comm and self-hosted EP tests in separate processes.")
     return test_cases
@@ -1646,6 +1678,7 @@ if __name__ == "__main__":
                 TestEPBorrowedComm,
                 TestEPOverflowDrop,
                 TestEpScanHandleRelocation,
+                TestEpNonDeterministic,
                 TestEpDomainGrouping,
                 TestEpSingleProcessMultiDomain,
             )
