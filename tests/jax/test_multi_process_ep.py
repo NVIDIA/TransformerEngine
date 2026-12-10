@@ -177,7 +177,6 @@ class TestEP(unittest.TestCase):
                 max_tokens_per_rank=TOKENS_PER_DP_SHARD,
                 recv_capacity_per_rank=cls.recv_capacity_per_rank,
                 hidden_dim=HIDDEN_DIM,
-                deterministic=True,
             )
         # Bootstrap must snapshot ep_size and num_ep_groups onto EpConfig so
         # abstract-eval never needs the active mesh.
@@ -226,7 +225,6 @@ class TestEP(unittest.TestCase):
                     max_tokens_per_rank=TOKENS_PER_DP_SHARD,
                     recv_capacity_per_rank=self.recv_capacity_per_rank,
                     hidden_dim=HIDDEN_DIM,
-                    deterministic=True,
                 )
 
     def test_finalize_restores_current_cuda_device(self):
@@ -253,7 +251,6 @@ class TestEP(unittest.TestCase):
                     max_tokens_per_rank=TOKENS_PER_DP_SHARD,
                     recv_capacity_per_rank=self.recv_capacity_per_rank,
                     hidden_dim=HIDDEN_DIM,
-                    deterministic=True,
                 )
         self.assertEqual(current, other)
 
@@ -1074,7 +1071,6 @@ class TestEPOverflowDrop(unittest.TestCase):
                 recv_capacity_per_rank=cls.recv_capacity_per_rank,
                 hidden_dim=HIDDEN_DIM,
                 drop_on_overflow=True,
-                deterministic=True,
             )
         cls.hk = EpLayerConfig(
             top_k=TOP_K,

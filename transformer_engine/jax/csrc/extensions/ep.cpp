@@ -42,7 +42,7 @@ struct EpBootstrapParams {
   int max_num_sms = 0;
   NVTEDType max_token_dtype = kNVTEBFloat16;
   bool drop_on_overflow = false;
-  bool deterministic = false;
+  bool deterministic = true;
   // When set, EP borrows XLA's comm (see below): no ncclCommInitRank at
   // bootstrap; nvte_ep_initialize is deferred to the first executable that
   // fetches the borrowed communicator.

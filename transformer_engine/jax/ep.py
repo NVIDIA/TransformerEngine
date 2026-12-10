@@ -131,7 +131,7 @@ def ep_bootstrap(
     max_num_sms=0,
     drop_on_overflow=False,
     mesh_resource=None,
-    deterministic=False,
+    deterministic=True,
 ):
     """Initialize the EP communicator. Call once per process before any EP op.
 
@@ -163,7 +163,10 @@ def ep_bootstrap(
             at EP=1.
         mesh_resource: MeshResource naming the EP and outer DP/FSDP mesh axes.
             ``None`` uses the active global_shard_guard.
-        deterministic: Make EP dispatch/combine outputs deterministic. Unused at EP=1.
+        deterministic: Make EP dispatch/combine outputs deterministic. Required
+            when dispatch can be recomputed in backward, as under a selective
+            remat policy. Set False for up to ~4% faster dispatch when running
+            without remat or with full remat. Unused at EP=1.
     """
     if mesh_resource is not None and not isinstance(mesh_resource, MeshResource):
         raise TypeError("mesh_resource must be a MeshResource or None.")

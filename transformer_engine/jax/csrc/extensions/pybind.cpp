@@ -188,7 +188,7 @@ PYBIND11_MODULE(transformer_engine_jax, m) {
         pybind11::arg("max_tokens_per_rank"), pybind11::arg("max_recv_tokens_per_rank"),
         pybind11::arg("hidden_dim"), pybind11::arg("max_num_sms"), pybind11::arg("max_token_dtype"),
         pybind11::arg("drop_on_overflow"), pybind11::arg("borrowed_comm") = false,
-        pybind11::arg("deterministic") = false);
+        pybind11::arg("deterministic") = true);
   m.def("release_ep_resources", &ReleaseEpResources);
   m.def("release_ep_resources_at_exit", &ReleaseEpResourcesAtExit);
   m.def("ep_handle_mem_size", &EpHandleMemSize, pybind11::arg("top_k"),
