@@ -16,6 +16,7 @@ from transformer_engine.common.CuTeDSL.utils import (
     abs_max_x2_bf16,
     exp2f_rcp,
     fabs_f32,
+    warp_max_f32,
     bf16_pair_magnitude,
     bf16_mx_scale_reciprocal,
     bf16_mx_scale_reciprocal_pair,
@@ -1813,7 +1814,7 @@ class MXFP8QuantizeBidimensionalG2RKernel(MXFP8QuantizeKernelBase):
             # The CTA's amax, then an atomic max on the float's bits (amaxes are not negative),
             # as the general kernel does.
             tidx, _, _ = cute.arch.thread_idx()
-            warp_amax = cute.arch.warp_redux_sync(thread_amax, kind="fmax")
+            warp_amax = warp_max_f32(thread_amax)
             NUM_WARPS = self._CTA_THREADS_Y * self._CTA_THREADS_X // 32
             sAmax = cutlass.memory.SmemAllocator().allocate_tensor(
                 Float32, cute.make_layout((NUM_WARPS,)), byte_alignment=4

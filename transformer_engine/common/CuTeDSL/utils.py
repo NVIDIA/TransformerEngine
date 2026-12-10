@@ -10,6 +10,7 @@ from typing import Optional
 import cutlass
 from cutlass import cute
 from cutlass import Boolean, Float32, Int64, Int32, Uint16, Uint32
+from cutlass.cutlass_dsl import BaseDSL
 
 # This must match `inline std::string to_string(const DType type)`` in transformer_engine/common/common.h exactly
 # which is how we encode types to strings in C++
@@ -89,6 +90,18 @@ def select_f32(pred: Boolean, if_true: Float32, if_false: Float32) -> Float32:
     result = if_false
     if pred:
         result = if_true
+    return result
+
+
+@cute.jit
+def warp_max_f32(value: Float32) -> Float32:
+    """Use native FP32 warp reduction on the SM100 family."""
+    arch = BaseDSL._get_dsl().get_arch_enum()
+    result = Float32(0.0)
+    if cutlass.const_expr(arch.major == 10 and arch.suffix in ("a", "f")):
+        result = cute.arch.warp_redux_sync(value, kind="fmax")
+    else:
+        result = cute.arch.warp_reduction_max(value)
     return result
 
 
