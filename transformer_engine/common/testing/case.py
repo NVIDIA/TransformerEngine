@@ -65,8 +65,8 @@ def _require_plugin() -> None:
     )
 
 
-#: Default budget for a whole multi-rank launch: child startup, import, rendezvous,
-#: every iteration and teardown.
+#: Default budget per point of a multi-rank launch: how long the harness waits for every
+#: rank to move on. The first point's also covers child startup, import and rendezvous.
 DEFAULT_TIMEOUT_S = 1800.0
 
 

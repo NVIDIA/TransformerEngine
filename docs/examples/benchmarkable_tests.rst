@@ -145,9 +145,14 @@ prefers ``env://`` can ignore the arguments entirely: ``MASTER_ADDR``, ``MASTER_
 so the rendezvous matches what the test would see under ``torchrun``. A test that prefers
 ``file://`` is free to choose its own path.
 
-``dist_init`` and ``dist_clean`` run once per point, so the process group survives every
-timed sample; ``setup`` and ``teardown`` touch only the test data.
-``dist_clean`` runs whether the body succeeded or failed.
+One launch runs every parameter value of a test function that shares its ``num_gpus``: each
+rank runs them back to back in one pytest session, calling ``dist_init`` before the first and
+``dist_clean`` after the last, whether they succeeded or failed. ``dist_init`` must therefore
+build the same state for every parameter value. A per-parameter subgroup, or process-global
+state such as a library setting, belongs in ``setup`` and ``teardown``, which touch only the
+test data. Ranks inherit the parent's environment, and a result stands only for the
+environment it ran in: a point whose fixtures give it another ``os.environ`` starts a new launch,
+which also runs the later points that have no result in that environment yet.
 
 ``barrier`` is required whenever ``num_gpus`` is greater than one, and must block the host
 rather than only ordering the stream. The harness calls it before each timed sample and
@@ -156,12 +161,17 @@ this operation's cost on every rank that arrived on time.
 
 ``num_gpus`` comes from the test, which is what lets the harness stay framework-agnostic.
 Guard the test so it skips when the box has too few GPUs. ``timeout`` (default 1800s)
-budgets the whole launch, including interpreter startup and rendezvous on every rank.
+budgets each point of a launch, and the first point's budget also covers interpreter startup
+and rendezvous on every rank. A launch applies the ``timeout`` of the point that started it to
+all of its points.
 
-Every rank must reach the same verdict: the harness requires each one to report that it ran
-the test, and a ``CaseSkip`` must therefore fire on every rank or none. A launch where some
-ranks skipped and others ran fails, as does one where a rank exited without running the test
-at all -- including when something outside the harness, such as the OOM killer, stopped it.
+Every rank must reach the same verdict on each point, so a ``CaseSkip`` must fire on every
+rank or none. A point fails when it fails on any rank, when the ranks disagree on it, when it
+runs past its budget, or when a rank exits while running it -- including when something
+outside the harness, such as the OOM killer, stopped it. The harness then stops every rank and
+runs the points the launch had not finished in fresh processes, where a hung collective or a
+broken CUDA context cannot reach them. pytest's ``--durations`` charges each launch to the
+point that started it; the points that ran inside it report almost no time.
 
 Every rank records its own timings, and the report keeps them separate: ``world_size`` is
 part of a record's identity, so a four-rank run never compares against an eight-rank one,
@@ -195,7 +205,7 @@ Options, with defaults:
 Each timed variant then runs the same loop again with CUPTI kernel tracing. Tracing leaves
 lasting host launch overhead and changes the GPU's power state, so a process takes all of its timed
 samples before it traces anything: pytest profiles every timed point in a pass after the session's
-timing, and a spawned rank profiles its one point after timing it. A point that fails profiling
+timing, in each spawned rank as in the main process. A point that fails profiling
 fails its test. Each kernel is attributed to the call that launched it,
 from any host thread (autograd backward included); kernels launched by ``setup``, ``teardown``
 or ``barrier`` are excluded. The record gains ``kernels`` -- per demangled kernel name, the geometric-mean

@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
-import contextlib
+import gc
 import inspect
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -27,7 +28,7 @@ from .decorator import (
     SUPPRESS_MARKER,
 )
 from .device import build_architectures, cuda_available, device_architecture
-from .distributed import LAUNCH_ENV, launch, run_across_ranks
+from .distributed import LAUNCH_ENV, function_key, launch, run_across_ranks, write_progress
 from .profiling import cupti_available, external_profiler_attached
 from .runner import profile_point, run_benchmark_point, run_correctness
 from .timing import TIMING_METHOD
@@ -359,9 +360,13 @@ def pytest_pyfunc_call(pyfuncitem):
     if not isinstance(case, Case):
         return _dispose_of_non_case(pyfuncitem, case)
 
+    rank = _rank_session(pyfuncitem.config)
     if getattr(pyfuncitem.config, "_benchmarkable_profiling", False):
         profile_point(
-            case, benchmark_settings(pyfuncitem.config), _pending(pyfuncitem.config)[pyfuncitem]
+            case,
+            benchmark_settings(pyfuncitem.config),
+            _pending(pyfuncitem.config)[pyfuncitem],
+            None if rank is None else rank.dist_state(case),
         )
         return True
 
@@ -369,51 +374,165 @@ def pytest_pyfunc_call(pyfuncitem):
     # Launch on dist_init, not on num_gpus: a one-rank distributed Case is a legitimate
     # way to debug, and running it in-process would call dist_init with no rank
     # environment set.
-    if case.dist_init is not None and launch() is None:
+    if case.dist_init is not None and rank is None:
         return _launch_ranks(pyfuncitem, case)
+    if rank is not None and (case.dist_init is None or case.num_gpus != rank.launch.world_size):
+        # The parent runs this point in a launch of its own size, or in its own process.
+        rank.elsewhere.add(pyfuncitem.nodeid)
+        return True
 
-    # CaseSkip from setup() is a coverage skip, not a failure; the runner rejects one
-    # raised anywhere else.
+    # CaseSkip from setup() or dist_init() is a coverage skip, not a failure; the runner
+    # rejects one raised anywhere else.
     if _resolve_mode(pyfuncitem.config) == MODE_CORRECTNESS:
         try:
-            with _point_dist_state(case) as dist_state:
-                run_correctness(case, dist_state)
+            run_correctness(case, None if rank is None else rank.dist_state(case))
         except CaseSkip as exc:
             pytest.skip(str(exc))
         return True
 
     settings = benchmark_settings(pyfuncitem.config)
-    # CUPTI perturbs every timed sample taken after it in the same process. A spawned rank
-    # times only this point, and under an external profiler nothing is captured here, so
-    # both profile it right away; this process profiles it once all its timing is done.
-    profile_now = launch() is not None or external_profiler_attached()
+    # CUPTI perturbs every timed sample taken after it in the same process, so a process
+    # profiles its points once all its timing is done. Under an external profiler nothing
+    # is captured here, so the point is recorded as such right away.
+    profile_now = external_profiler_attached()
     try:
-        with _point_dist_state(case) as dist_state:
-            records = run_benchmark_point(case, settings, pyfuncitem, profile_now, dist_state)
+        records = run_benchmark_point(
+            case,
+            settings,
+            pyfuncitem,
+            profile_now,
+            None if rank is None else rank.dist_state(case),
+        )
     except CaseSkip as exc:
         pytest.skip(str(exc))
-    _store_records(pyfuncitem, records)
+    if rank is None:
+        _store_records(pyfuncitem, records)
+    else:
+        # The parent stores them, with every other rank's, once the point has finished.
+        rank.records[pyfuncitem.nodeid] = records
     if not profile_now:
         _pending(pyfuncitem.config)[pyfuncitem] = records
     return True
 
 
-@contextlib.contextmanager
-def _point_dist_state(case):
-    """Yield this rank's ``dist_init`` state for one point and clean it up after; ``None``
-    outside a spawned rank."""
+class _RankSession:
+    """What a spawned rank keeps across the points of its launch."""
+
+    def __init__(self, current):
+        self.launch = current
+        #: Each point's test reports so far, which decide the outcome it reports.
+        self.reports = {}
+        #: Each point's benchmark records, sent to the parent when the point finishes.
+        self.records = {}
+        #: Points whose Case belongs to a launch of another size, or to none.
+        self.elsewhere = set()
+        self._dist = None
+        self._dist_skip = None
+
+    def dist_state(self, case):
+        """The launch's ``dist_init`` state, created by the first point that needs it."""
+        if self._dist_skip is not None:
+            raise CaseSkip(str(self._dist_skip))
+        if self._dist is None:
+            current = self.launch
+            try:
+                state = case.dist_init(
+                    current.rank,
+                    current.world_size,
+                    current.coordinator_addr,
+                    current.coordinator_port,
+                )
+            except CaseSkip as exc:
+                # dist_init may have set up part of its state before skipping, so calling it
+                # again in this process could fail where it skipped.
+                self._dist_skip = exc
+                raise
+            self._dist = (state, case.dist_clean)
+        return self._dist[0]
+
+    def close(self) -> None:
+        """Release the ``dist_init`` state with the ``dist_clean`` of the Case that made it."""
+        if self._dist is None:
+            return
+        (state, clean), self._dist = self._dist, None
+        if clean is not None:
+            clean(state)
+
+    def start(self, nodeid) -> None:
+        """Tell the parent this rank is starting work on a point."""
+        write_progress(self.launch.progress_path, nodeid, "start")
+
+    def finish(self, nodeid) -> None:
+        """Tell the parent how a point ended on this rank, once nothing more will run for it."""
+        reports = self.reports.pop(nodeid, [])
+        records = self.records.pop(nodeid, [])
+        outcome, reason = _point_outcome(reports)
+        if outcome == "passed" and nodeid in self.elsewhere:
+            outcome = "elsewhere"
+        write_progress(
+            self.launch.progress_path,
+            nodeid,
+            "finish",
+            outcome,
+            reason,
+            records if outcome == "passed" else None,
+        )
+
+
+def _point_outcome(reports) -> tuple[str, str]:
+    """A point's outcome on this rank, and its reason, from its test reports."""
+    for report in reports:
+        if report.failed:
+            return "failed", report.longreprtext
+    for report in reports:
+        if report.skipped:
+            return "skipped", str(report.longrepr[2]).removeprefix("Skipped: ")
+    return "passed", ""
+
+
+def _rank_session(config) -> _RankSession | None:
+    """This rank's session, or ``None`` in a process the harness did not spawn."""
     current = launch()
-    if current is None or case.dist_init is None:
-        yield None
-        return
-    dist_state = case.dist_init(
-        current.rank, current.world_size, current.coordinator_addr, current.coordinator_port
-    )
-    try:
-        yield dist_state
-    finally:
-        if case.dist_clean is not None:
-            case.dist_clean(dist_state)
+    if current is None:
+        return None
+    session = getattr(config, "_benchmarkable_rank_session", None)
+    if session is None:
+        session = _RankSession(current)
+        config._benchmarkable_rank_session = session  # pylint: disable=protected-access
+        # The collections between points would otherwise scan every object in the
+        # interpreter, about 0.2 s each with torch imported; objects made before the first
+        # point are left out of them.
+        gc.collect()
+        gc.freeze()
+    return session
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):  # pylint: disable=unused-argument
+    """Keep a spawned rank's reports for the point they belong to."""
+    report = yield
+    rank = _rank_session(item.config)
+    if rank is not None:
+        rank.reports.setdefault(item.nodeid, []).append(report)
+    return report
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_protocol(item, nextitem):  # pylint: disable=unused-argument
+    """Report a spawned rank's progress on each point to the parent."""
+    rank = _rank_session(item.config)
+    if rank is None:
+        return (yield)
+    rank.start(item.nodeid)
+    result = yield
+    failed = any(report.failed for report in rank.reports.get(item.nodeid, []))
+    # A timed point finishes once profiled; a point that failed will not be profiled.
+    if item not in _pending(item.config) or failed:
+        _pending(item.config).pop(item, None)
+        rank.finish(item.nodeid)
+    # A point's reference cycles must not outlive it into the next point of the launch.
+    gc.collect()
+    return result
 
 
 def _pending(config) -> dict:
@@ -427,37 +546,57 @@ def _pending(config) -> dict:
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtestloop(session):
-    """Profile the session's timed points once all of them have been timed."""
-    result = yield
-    items = list(_pending(session.config))
-    session.config._benchmarkable_profiling = True  # pylint: disable=protected-access
-    for item, nextitem in zip(items, items[1:] + [None]):
-        if session.shouldfail or session.shouldstop:
-            break
-        # Reports already went out for the timing pass; only a failure here adds one.
-        reports = runtestprotocol(item, log=False, nextitem=nextitem)
-        if any(report.failed for report in reports):
-            for report in reports:
-                item.ihook.pytest_runtest_logreport(report=report)
-            # A failed point keeps no records, wherever it failed.
-            failed = {id(record) for record in _pending(session.config)[item]}
-            store = _record_store(session.config)
-            store[:] = [record for record in store if id(record) not in failed]
-    return result
+    """Profile the session's timed points once all of them have been timed, then release a
+    spawned rank's ``dist_init`` state."""
+    rank = _rank_session(session.config)
+    if rank is not None:
+        # Ranks pair up their collectives point by point, so they must all run the points in
+        # the order the parent listed them, whatever a plugin did to the order in this process.
+        order = {nodeid: index for index, nodeid in enumerate(session.config.args)}
+        session.items.sort(key=lambda item: order.get(item.nodeid, len(order)))
+    try:
+        result = yield
+        items = list(_pending(session.config))
+        session.config._benchmarkable_profiling = True  # pylint: disable=protected-access
+        for item, nextitem in zip(items, items[1:] + [None]):
+            if session.shouldfail or session.shouldstop:
+                break
+            if rank is not None:
+                rank.start(item.nodeid)
+            # Reports already went out for the timing pass; only a failure here adds one.
+            reports = runtestprotocol(item, log=False, nextitem=nextitem)
+            if any(report.failed for report in reports):
+                for report in reports:
+                    item.ihook.pytest_runtest_logreport(report=report)
+                # A failed point keeps no records, wherever it failed.
+                failed = {id(record) for record in _pending(session.config)[item]}
+                store = _record_store(session.config)
+                store[:] = [record for record in store if id(record) not in failed]
+            if rank is not None:
+                rank.finish(item.nodeid)
+                gc.collect()
+        return result
+    finally:
+        if rank is not None:
+            rank.close()
 
 
 def _check_rank_is_running_its_own_test(pyfuncitem) -> None:
     """Fail when a rank's launch environment does not belong to the test it is running."""
     current = launch()
-    if current is not None and current.node_id != pyfuncitem.nodeid:
+    if current is not None and current.function_key != function_key(pyfuncitem):
         raise pytest.UsageError(
-            f"{pyfuncitem.nodeid} ran with {LAUNCH_ENV} set for {current.node_id}. The harness"
-            " sets it on the ranks it spawns; unset it to run this test directly."
+            f"{pyfuncitem.nodeid} ran with {LAUNCH_ENV} set for {current.function_key}. The"
+            " harness sets it on the ranks it spawns; unset it to run this test directly."
         )
 
 
 def _launch_ranks(pyfuncitem, case):
-    """Run this test across its ranks and keep whatever records they produced."""
+    """Report this point's result from the launch that ran it, launching one if needed.
+
+    A launch runs this point and every later point of its test function that has no result
+    from a launch with the same environment yet.
+    """
     settings = benchmark_settings(pyfuncitem.config)
     benchmarking = settings["mode"] == MODE_BENCHMARK
     if benchmarking and settings["min_run_time"] > 0 and case.num_gpus > 1:
@@ -466,11 +605,53 @@ def _launch_ranks(pyfuncitem, case):
             " would leave the sampling loop after different numbers of iterations, and"
             " their barrier counts would diverge until the launch deadlocked."
         )
-    result = run_across_ranks(pyfuncitem, case, settings)
-    if result.skip_reason is not None:
-        pytest.skip(result.skip_reason)
+    # Ranks inherit this environment, and some of it is only read when a rank imports or
+    # creates its CUDA context, so a result only stands for a point with the same one.
+    env = tuple(
+        sorted((name, value) for name, value in os.environ.items() if name != "PYTEST_CURRENT_TEST")
+    )
+    results = _launch_results(pyfuncitem.config)
+
+    def known(item):
+        result = results.get((item.nodeid, env))
+        return result is not None and result.outcome in _FINAL_OUTCOMES
+
+    candidates = [pyfuncitem] + _later_siblings(pyfuncitem)
+    while not known(pyfuncitem):
+        batch = [item for item in candidates if item is pyfuncitem or not known(item)]
+        outcome = run_across_ranks(batch, case, settings)
+        results.update(((nodeid, env), result) for nodeid, result in outcome.items())
+        if not any(result.outcome in _FINAL_OUTCOMES for result in outcome.values()):
+            # Nothing ran: rather than let one point the ranks cannot run sink the rest,
+            # this point is launched by itself.
+            candidates = [pyfuncitem]
+    result = results.pop((pyfuncitem.nodeid, env))
+    if result.outcome == "skipped":
+        pytest.skip(result.reason)
+    if result.outcome == "failed":
+        raise AssertionError(result.reason)
     _store_records(pyfuncitem, result.records)
     return True
+
+
+#: Outcomes that settle a point; any other sends it to a new launch.
+_FINAL_OUTCOMES = ("passed", "skipped", "failed")
+
+
+def _launch_results(config) -> dict:
+    """Launched points awaiting their report, by node ID and the environment they ran in."""
+    results = getattr(config, "_benchmarkable_launch_results", None)
+    if results is None:
+        results = {}
+        config._benchmarkable_launch_results = results  # pylint: disable=protected-access
+    return results
+
+
+def _later_siblings(item) -> list:
+    """The points of ``item``'s test function that the session runs after it."""
+    items = item.session.items
+    key = function_key(item)
+    return [other for other in items[items.index(item) + 1 :] if function_key(other) == key]
 
 
 def _record_store(config) -> list:
