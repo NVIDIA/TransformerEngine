@@ -52,7 +52,8 @@ class _LegacyDType:
         self.__setstate__(value)
 
     def __setstate__(self, state):
-        if type(state) is not int:
+        state_type = type(state)
+        if state_type is not int:
             raise TypeError("Legacy Transformer Engine dtype tag must be a plain integer")
         self._dtype = DType(state)
 
