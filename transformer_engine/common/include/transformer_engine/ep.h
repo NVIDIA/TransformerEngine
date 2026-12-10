@@ -68,6 +68,9 @@ typedef struct {
   /*! Recv overflow policy. Nonzero drops tokens past max_recv_tokens_per_rank
    *  and continues; 0 (default) traps. Not supported in eager mode. */
   int drop_on_overflow;
+  /*! Nonzero makes EP dispatch/combine outputs deterministic; 0 (default) allows faster
+   *  nondeterministic ordering. */
+  int deterministic;
 } NVTEEpGroupConfig;
 
 /*! \brief Per-layer configuration consumed by nvte_ep_handle_mem_size,

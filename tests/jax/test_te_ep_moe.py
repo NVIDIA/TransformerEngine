@@ -285,6 +285,7 @@ def mesh(use_cudnn_fusion):
             hidden_dim=HIDDEN,
             max_token_dtype=DTYPE,
             mesh_resource=EXPLICIT_MESH_RESOURCE,
+            num_topk=TOPK,
         )
     record_ep_bootstrap_signature_for_moe(
         num_experts=NUM_EXPERTS,
@@ -1339,6 +1340,123 @@ def test_ep_checkpoint_names(mesh, monkeypatch, make_block):
     assert np.all(np.isfinite(_to_global_numpy(grad_inputs, mesh)))
     for name in ("gate_kernel", "wi", "wo"):
         assert np.all(np.isfinite(_to_global_numpy(_unwrap(grads["params"][name]), mesh)))
+
+
+def _output_and_grads(block, variables, mesh, x, remat_policy=None):
+    """Return the global output, weight grads and input grad of mean(out^2)."""
+    with _ctx(mesh):
+        x_sh = _shard_inputs(x, mesh)
+        apply = block.apply
+        if remat_policy is not None:
+            apply = jax.checkpoint(apply, policy=remat_policy)
+
+        def loss_fn(variables, x):
+            output = apply(variables, x)[0]
+            return jnp.mean(output.astype(jnp.float32) ** 2), output
+
+        (_, output), (grads_v, grad_x) = jax.jit(
+            jax.value_and_grad(loss_fn, argnums=(0, 1), has_aux=True)
+        )(variables, x_sh)
+    grads = {
+        name: _to_global_numpy(_unwrap(grads_v["params"][name]), mesh)
+        for name in ("gate_kernel", "wi", "wo")
+    }
+    return _to_global_numpy(output, mesh), grads, _to_global_numpy(grad_x, mesh)
+
+
+def test_selective_remat_matches_no_remat(mesh, monkeypatch, make_block):
+    """Dispatch recomputed in backward under a selective remat policy matches no remat."""
+    flax_moe_module = importlib.import_module("transformer_engine.jax.flax.moe")
+    original_moe = flax_moe_module.moe
+
+    def checkpointed_moe(*args, **kwargs):
+        kwargs.update(wi_0_checkpoint_name="moe_wi_0", wi_1_checkpoint_name="moe_wi_1")
+        return original_moe(*args, **kwargs)
+
+    monkeypatch.setattr(flax_moe_module, "moe", checkpointed_moe)
+    block = make_block(dispatch_checkpoint_name="saved_dispatch")
+    inputs = _make_inputs(jax.random.PRNGKey(36))
+    variables, _, _, _ = _init_apply(block, mesh, inputs, jax.random.PRNGKey(37))
+    out_ref, grads_ref, grad_x_ref = _output_and_grads(block, variables, mesh, inputs)
+
+    policies = {
+        "fc1": jax.checkpoint_policies.save_only_these_names("moe_wi_0", "moe_wi_1"),
+        "dispatch": jax.checkpoint_policies.save_only_these_names("saved_dispatch"),
+    }
+    for label, policy in policies.items():
+        out, grads, grad_x = _output_and_grads(block, variables, mesh, inputs, policy)
+        np.testing.assert_allclose(
+            out.astype(np.float32),
+            out_ref.astype(np.float32),
+            **FWD_TOLERANCE["bf16"],
+            err_msg=f"output mismatch [remat={label}]",
+        )
+        for name, g_ref in grads_ref.items():
+            tolerances = GRAD_GATE_TOLERANCE if name == "gate_kernel" else GRAD_FFN_TOLERANCE
+            np.testing.assert_allclose(
+                grads[name].astype(np.float32),
+                g_ref.astype(np.float32),
+                **tolerances["bf16"],
+                err_msg=f"{name} grad mismatch [remat={label}]",
+            )
+        np.testing.assert_allclose(
+            grad_x.astype(np.float32),
+            grad_x_ref.astype(np.float32),
+            **GRAD_FFN_TOLERANCE["bf16"],
+            err_msg=f"d_x mismatch [remat={label}]",
+        )
+
+
+def test_dispatch_and_grads_reproducible(mesh, make_block):
+    """Repeated runs give bitwise-equal dispatch outputs, MoE outputs and gradients."""
+    num_tokens = get_ep_config().max_tokens_per_rank * NUM_DEVICES_REQUIRED
+    key_x, key_idx = jax.random.split(jax.random.PRNGKey(62))
+    tokens = jax.random.normal(key_x, (num_tokens, HIDDEN), DTYPE)
+    # Random distinct experts per token, so each expert receives rows from every source rank.
+    topk_idx = jnp.argsort(jax.random.uniform(key_idx, (num_tokens, NUM_EXPERTS)), axis=-1)[
+        :, :TOPK
+    ].astype(jnp.int32)
+    topk_weights = jnp.full((num_tokens, TOPK), 1.0 / TOPK, jnp.float32)
+    align = 128
+    cfg = EpLayerConfig(top_k=TOPK, dispatch_output_per_expert_alignment=align)
+    recv_capacity_per_rank = get_ep_config().recv_capacity_per_rank
+
+    def dispatch(x, idx, w):
+        recv_x, recv_w, _, token_counts, _ = ep_dispatch(cfg, idx, x, w, recv_capacity_per_rank)
+        return tuple(_shard_inputs(a, mesh) for a in (recv_x, recv_w, token_counts))
+
+    def filled_rows(token_counts):
+        # Rows past each expert's count are padding and stay unwritten.
+        mask = np.zeros((token_counts.shape[0], recv_capacity_per_rank), dtype=bool)
+        padded = (token_counts + align - 1) // align * align
+        starts = np.cumsum(padded, axis=-1) - padded
+        for rank, expert in np.ndindex(token_counts.shape):
+            start = starts[rank, expert]
+            mask[rank, start : start + token_counts[rank, expert]] = True
+        return mask
+
+    resource = MeshResource(dp_resource=DP_RESOURCE, ep_resource=EP_AXIS, fsdp_resource=FSDP_AXIS)
+    runs = []
+    for _ in range(2):
+        with mesh, global_shard_guard(resource):
+            args = [_shard_inputs(a, mesh) for a in (tokens, topk_idx, topk_weights)]
+            recv_x, recv_w, token_counts = (
+                _to_global_numpy(a, mesh) for a in jax.jit(dispatch)(*args)
+            )
+        mask = filled_rows(token_counts)
+        runs.append((token_counts, recv_x[mask], recv_w[mask]))
+    for first, second in zip(*runs):
+        np.testing.assert_array_equal(first, second)
+
+    block = make_block()
+    inputs = _make_inputs(jax.random.PRNGKey(38))
+    variables, _, _, _ = _init_apply(block, mesh, inputs, jax.random.PRNGKey(39))
+    out_a, grads_a, grad_x_a = _output_and_grads(block, variables, mesh, inputs)
+    out_b, grads_b, grad_x_b = _output_and_grads(block, variables, mesh, inputs)
+    np.testing.assert_array_equal(out_a, out_b)
+    np.testing.assert_array_equal(grad_x_a, grad_x_b)
+    for name, grad in grads_a.items():
+        np.testing.assert_array_equal(grad, grads_b[name], err_msg=f"{name} grad differs")
 
 
 @pytest.mark.skipif(not is_mxfp8_supported, reason=mxfp8_reason)

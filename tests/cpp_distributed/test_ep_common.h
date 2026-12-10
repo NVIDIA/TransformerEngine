@@ -154,6 +154,7 @@ static bool ep_bootstrap(int argc, char* argv[]) {
   group_config.max_recv_tokens_per_rank = g_ep_size * g_max_tokens_per_rank * 2;
   group_config.hidden_dim               = g_hidden_dim;
   group_config.max_token_dtype          = g_max_token_dtype;
+  group_config.deterministic            = 1;
 
   NVTE_CHECK_NCCL(ncclCommInitRank(&g_ep_comm, g_num_processes, uid, g_process_id));
   nvte_ep_initialize(static_cast<void*>(g_ep_comm), &group_config);
@@ -180,6 +181,7 @@ static void ep_reinitialize(int zero_copy) {
   group_config.max_recv_tokens_per_rank = g_ep_size * g_max_tokens_per_rank * 2;
   group_config.hidden_dim               = g_hidden_dim;
   group_config.max_token_dtype          = g_max_token_dtype;
+  group_config.deterministic            = 1;
   group_config.zero_copy                = zero_copy;
   nvte_ep_initialize(static_cast<void*>(g_ep_comm), &group_config);
 }
