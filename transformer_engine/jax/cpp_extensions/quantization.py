@@ -1089,14 +1089,17 @@ class GroupedQuantizePrimitive(BasePrimitive):
              divisible by 128, matching the V2 grouped GEMM constraint so that the
              two always agree on V1 vs V2.
 
-        Falls back to V1 when constraints are not met. V1 supports arbitrary shapes
-        but performs a D2H copy of group_sizes (not CUDA-graph safe).
+        MXFP8 requires SM100+ for both V1 and V2. On supported devices, shapes that
+        do not meet the V2 constraints fall back to V1, which performs a D2H copy of
+        group_sizes (not CUDA-graph safe).
         """
         if ScalingMode(scaling_mode) != ScalingMode.MXFP8_1D_SCALING:
             return False
-        # Require SM100+ so V2 quantize (fused swizzle) is only used alongside V2 GEMM.
+        # If MXFP8 is requested and not supported by the compute arch, raise an error.
+        # In this case where the hardware does not support the MXFP8 recipe, neither V1 or V2
+        # FFIs are applicable.
         if get_min_device_compute_capability() < 100:
-            return False
+            raise ValueError("MXFP8 grouped quantization requires SM100+ (Blackwell or newer).")
         ndim = len(x_shape)
         eff = flatten_axis if flatten_axis >= 0 else flatten_axis + ndim
         total_first_dim = math.prod(x_shape[:eff])
