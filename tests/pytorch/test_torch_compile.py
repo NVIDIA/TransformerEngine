@@ -3397,7 +3397,8 @@ def test_te_ops_linear_bias_cold_cudagraphs(training, initial_device, quantizati
             else None
         )
         in_features, out_features = (128, 128) if is_nvfp4 else (32, 64)
-        batch_size = 32
+        # Exercise a second capture and then replay the original shape.
+        batch_sizes = (32, 64, 32) if training and initial_device == "cuda" and not is_nvfp4 else (32,)
         eager_tols = {"rtol": 0, "atol": 0} if is_nvfp4 else {}
         linear = te.ops.BasicLinear(
             in_features, out_features, device=initial_device, dtype=torch.bfloat16
@@ -3409,12 +3410,6 @@ def test_te_ops_linear_bias_cold_cudagraphs(training, initial_device, quantizati
             linear.reset_parameters()
         model = te.ops.Sequential(linear, te.ops.Bias(out_features, dtype=torch.bfloat16))
         reference_model = copy.deepcopy(model)
-        x = torch.randn(
-            batch_size, in_features, device="cuda", dtype=torch.bfloat16, requires_grad=training
-        )
-        targets = (x, *model.parameters())
-        reference_targets = (x, *reference_model.parameters())
-        dy = torch.randn(batch_size, out_features, device="cuda", dtype=torch.bfloat16)
 
         def forward(x, module):
             if quant_recipe is None:
@@ -3422,27 +3417,39 @@ def test_te_ops_linear_bias_cold_cudagraphs(training, initial_device, quantizati
             with te.autocast(recipe=quant_recipe):
                 return module(x)
 
-        compiled = torch.compile(forward, fullgraph=True, mode="reduce-overhead")
+        compiled = torch.compile(forward, fullgraph=True, mode="reduce-overhead", dynamic=False)
         counters.clear()
+        seen_batch_sizes = set()
         with contextlib.nullcontext() if training else torch.no_grad():
-            for _ in range(5):
-                torch.compiler.cudagraph_mark_step_begin()
-                actual = compiled(x, model)
-                if training:
-                    grads = torch.autograd.grad(actual, targets, dy)
-                # Eager reference runs only after the first compiled invocation.
-                expected = forward(x, reference_model)
-                torch.testing.assert_close(actual, expected, **eager_tols)
-                if training:
-                    expected_grads = torch.autograd.grad(expected, reference_targets, dy)
-                    torch.testing.assert_close(grads, expected_grads, **eager_tols)
-                    del grads, expected_grads
-                del actual, expected
+            for batch_size in batch_sizes:
+                x = torch.randn(
+                    batch_size, in_features, device="cuda", dtype=torch.bfloat16,
+                    requires_grad=training,
+                )
+                targets = (x, *model.parameters())
+                reference_targets = (x, *reference_model.parameters())
+                dy = torch.randn(batch_size, out_features, device="cuda", dtype=torch.bfloat16)
+                records = counters["inductor"]["cudagraph_recorded_non_static_inputs"]
+                for _ in range(5):
+                    torch.compiler.cudagraph_mark_step_begin()
+                    actual = compiled(x, model)
+                    if training:
+                        grads = torch.autograd.grad(actual, targets, dy)
+                    # Eager reference runs only after the first compiled invocation.
+                    expected = forward(x, reference_model)
+                    torch.testing.assert_close(actual, expected, **eager_tols)
+                    if training:
+                        expected_grads = torch.autograd.grad(expected, reference_targets, dy)
+                        torch.testing.assert_close(grads, expected_grads, **eager_tols)
+                        del grads, expected_grads
+                    del actual, expected
+                if batch_size not in seen_batch_sizes:
+                    assert counters["inductor"]["cudagraph_recorded_non_static_inputs"] > records, (
+                        batch_size, dict(counters["inductor"])
+                    )
+                    seen_batch_sizes.add(batch_size)
         torch.cuda.synchronize()
         assert not counters["inductor"]["cudagraph_skips"], counters["inductor"]
-        assert counters["inductor"]["cudagraph_recorded_non_static_inputs"] > 0, dict(
-            counters["inductor"]
-        )
         """
     )
     result = subprocess.run(

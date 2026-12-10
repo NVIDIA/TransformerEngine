@@ -2844,9 +2844,9 @@ def test_noncontiguous():
 
 @pytest.mark.parametrize("capture", [False, True])
 @pytest.mark.parametrize("layout", ["NT", "NN"])
-def test_concurrent_gemms(capture, layout):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_concurrent_gemms(capture, layout, dtype):
     """Check independent caller streams, including two graphs captured on one stream."""
-    dtype = torch.bfloat16
     hidden, experts = 4096, 128
     tokens = 16384 if layout == "NT" else 8192
     input_shape = (tokens, hidden) if layout == "NT" else (experts, hidden)
