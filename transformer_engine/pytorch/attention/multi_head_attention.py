@@ -25,6 +25,7 @@ from transformer_engine.pytorch.constants import (
     AttnBiasTypes,
     CPLoadBalancingStrategy,
     dist_group_type,
+    _FusionSites,
 )
 from transformer_engine.pytorch.distributed import (
     get_distributed_world_size,
@@ -248,6 +249,8 @@ class MultiheadAttention(torch.nn.Module):
                     fused functions are warmed up before training to ensure same kernels are
                     used for forward propagation and activation recompute phase.
     """
+
+    _projection_cp_fusion_sites = _FusionSites.ALL
 
     def __init__(
         self,
@@ -651,6 +654,34 @@ class MultiheadAttention(torch.nn.Module):
             f"Unsupported QK norm type: {qk_norm_type}. "
             "Supported types: ['L2Normalization', 'RMSNorm', 'LayerNorm']"
         )
+
+    def configure_projection_cp_fusion(
+        self,
+        *,
+        qkv_fprop: bool | None = None,
+        proj_fprop: bool | None = None,
+        qkv_dgrad: bool | None = None,
+        proj_dgrad: bool | None = None,
+    ) -> None:
+        """Choose projection/all-to-all fusion sites for this layer's future forwards.
+
+        All sites start enabled. False selects separate GEMM and all-to-all for the
+        projection's forward (fprop) or input gradient (dgrad). Omitted or None values
+        keep their settings. Use identical choices for this layer on all CP ranks and
+        during recomputation. Each backward uses the choices saved by its forward.
+        """
+        sites = self._projection_cp_fusion_sites
+        for value, site in (
+            (qkv_fprop, _FusionSites.QKV_FWD),
+            (proj_fprop, _FusionSites.PROJ_FWD),
+            (qkv_dgrad, _FusionSites.QKV_DGRAD),
+            (proj_dgrad, _FusionSites.PROJ_DGRAD),
+        ):
+            if value is not None:
+                if not isinstance(value, bool):
+                    raise TypeError("Projection CP fusion switches must be booleans")
+                sites = sites | site if value else sites & ~site
+        self._projection_cp_fusion_sites = sites
 
     def set_tensor_parallel_group(self, tp_group: Union[dist_group_type, None]) -> None:
         """

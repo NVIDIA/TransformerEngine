@@ -1661,24 +1661,22 @@ def test_projection_cp_fusion_constructor_gate():
             assert type(norm.layernorm_qkv) is te.LayerNormLinear
             assert "transformer_engine.pytorch.attention.fused_projection_cp" not in sys.modules
 
-        from transformer_engine.pytorch.attention import fused_projection_cp as fusion
+        from transformer_engine.pytorch.constants import _FusionSites
 
-        setup = fusion.setup_projection_cp_fusion
-        assert fusion._fusion_settings == (fusion._FusionSites.ALL, None)
-        setup(qkv_fprop=False)
-        setup(max_local_tokens=8192)
-        setup(proj_dgrad=False)
-        setup(qkv_fprop=None)
-        expected = (fusion._FusionSites.PROJ_FWD | fusion._FusionSites.QKV_DGRAD, 8192)
-        assert fusion._fusion_settings == expected
-        for invalid in (dict(qkv_fprop=True, max_local_tokens=True), dict(max_local_tokens=0),
-                        dict(qkv_fprop=True, proj_dgrad=1)):
-            try:
-                setup(**invalid)
-            except (ValueError, TypeError):
-                assert fusion._fusion_settings == expected
-            else:
-                raise AssertionError(invalid)
+        assert plain._projection_cp_fusion_sites == norm._projection_cp_fusion_sites == _FusionSites.ALL
+        plain.configure_projection_cp_fusion(qkv_fprop=False)
+        plain.configure_projection_cp_fusion(qkv_fprop=None, proj_dgrad=False)
+        expected = _FusionSites.PROJ_FWD | _FusionSites.QKV_DGRAD
+        try:
+            plain.configure_projection_cp_fusion(qkv_fprop=True, proj_dgrad=1)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("Invalid site switch accepted")
+        assert plain._projection_cp_fusion_sites == expected
+        assert norm._projection_cp_fusion_sites == _FusionSites.ALL
+        assert "transformer_engine.pytorch.attention.fused_projection_cp" not in sys.modules
+        from transformer_engine.pytorch.attention.fused_projection_cp import reserve_projection_cp_workspace
         assert "mega_up" not in sys.modules
         """
     )

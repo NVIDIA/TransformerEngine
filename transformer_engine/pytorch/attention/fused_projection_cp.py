@@ -27,46 +27,23 @@ from .dot_product_attention.context_parallel import (
 
 # Optional QKV and output arenas, allocated collectively on first fused use.
 _RUNTIMES = {}
-_fusion_settings = (_FusionSites.ALL, None)
+_WORKSPACE_HINTS = {}
 
 
-def setup_projection_cp_fusion(
-    *,
-    qkv_fprop: bool | None = None,
-    proj_fprop: bool | None = None,
-    qkv_dgrad: bool | None = None,
-    proj_dgrad: bool | None = None,
-    max_local_tokens: int | None = None,
-) -> None:
-    """Configure projection fusion for future forwards across all layers in this process.
+def reserve_projection_cp_workspace(cp_group: dist.ProcessGroup, *, max_local_tokens: int) -> None:
+    """Hint the minimum local token capacity for this CP group's first arena allocation.
 
-    All four sites start enabled. False selects separate GEMM and all-to-all for that
-    projection's forward (fprop) or input gradient (dgrad). Omitted or None options
-    keep their previous settings. A positive max_local_tokens reserves at least that
-    many local rows when a group first allocates an arena. Existing arenas keep their
-    capacity. Oversized inputs use native attention.
-
-    Use identical settings on all CP ranks between steps and through recomputation.
-    Each backward uses its forward's choices.
+    Call on every group rank with the same positive integer. By default the first
+    fused call sizes the arena from its local token count. A hint does not allocate
+    memory and has no effect once the group has allocated an arena.
     """
-    global _fusion_settings
-    sites, capacity = _fusion_settings
-    for value, site in (
-        (qkv_fprop, _FusionSites.QKV_FWD),
-        (proj_fprop, _FusionSites.PROJ_FWD),
-        (qkv_dgrad, _FusionSites.QKV_DGRAD),
-        (proj_dgrad, _FusionSites.PROJ_DGRAD),
-    ):
-        if value is not None:
-            if not isinstance(value, bool):
-                raise TypeError("Projection CP fusion switches must be booleans")
-            sites = sites | site if value else sites & ~site
-    if max_local_tokens is not None:
-        # pylint: disable-next=unidiomatic-typecheck
-        if type(max_local_tokens) is not int or max_local_tokens <= 0:
-            raise ValueError("max_local_tokens must be a positive integer")
-        capacity = max_local_tokens
-    _fusion_settings = (sites, capacity)
+    # pylint: disable-next=unidiomatic-typecheck
+    if type(max_local_tokens) is not int or max_local_tokens <= 0:
+        raise ValueError("max_local_tokens must be a positive integer")
+    if not isinstance(cp_group, dist.ProcessGroup):
+        raise TypeError("cp_group must be a process group")
+    if not any(_RUNTIMES.get(cp_group, ())):
+        _WORKSPACE_HINTS[cp_group] = max_local_tokens
 
 
 class _THDReorder(torch.autograd.Function):
@@ -558,7 +535,7 @@ def prepare_projection_cp_fusion(
     weight = getattr(qkv, "weight", None)
     out_weight = getattr(mha.proj, "weight", None)
     qkv_type = LayerNormLinear if mha.input_layernorm else Linear
-    sites, max_local_tokens = _fusion_settings
+    sites = mha._projection_cp_fusion_sites
     valid = (
         eligible_call
         and metadata_valid
@@ -623,7 +600,9 @@ def prepare_projection_cp_fusion(
     missing = [i for i in range(2) if required[i] and runtimes[i] is None]
     existing = runtimes[0] or runtimes[1]
     rows = batch * sequence
-    capacity = existing.max_rows if existing is not None else max(rows, max_local_tokens or 0)
+    capacity = (
+        existing.max_rows if existing is not None else max(rows, _WORKSPACE_HINTS.get(group, 0))
+    )
     valid = valid and sequence > 0 and (thd or sequence % 2 == 0) and batch > 0
     valid = (
         valid
@@ -681,6 +660,7 @@ def prepare_projection_cp_fusion(
             runtimes[i] = initialize_runtime(
                 group, hidden=widths[i], max_rows=capacity, device=x.device
             )
+        _WORKSPACE_HINTS.pop(group, None)
 
     if not debug:
         same_input = (

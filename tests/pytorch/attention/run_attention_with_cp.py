@@ -1226,9 +1226,9 @@ def _check_projection_cp_fusion_reuse(candidate, reference, x, dy, rope, metadat
 
     step(cu, (14, 14, 1))
     step(cu, (0, 0, 0))
-    implementation.setup_projection_cp_fusion(proj_dgrad=False)
+    candidate.configure_projection_cp_fusion(proj_dgrad=False)
     step(cu, (0, 0, 0))
-    implementation.setup_projection_cp_fusion(proj_dgrad=True)
+    candidate.configure_projection_cp_fusion(proj_dgrad=True)
     step(cu, (14, 14, 0))  # Re-enable backend preflight without repeating the TE agreement.
     cu = cu.clone()
     step(cu, (0, 0, 1))  # Equivalent new identity rereads without changing the contract.
@@ -1285,7 +1285,7 @@ def _check_projection_cp_fusion_reuse(candidate, reference, x, dy, rope, metadat
     # A backward from an older mask must not certify a newly enabled kernel.
     a = torch.tensor([0, 32 * cp, 80 * cp], device="cuda", dtype=torch.int32)
     candidate.zero_grad(set_to_none=True)
-    implementation.setup_projection_cp_fusion(proj_dgrad=False)
+    candidate.configure_projection_cp_fusion(proj_dgrad=False)
     with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION_DEBUG="0"):
         ya = candidate(x.clone().requires_grad_(), rotary_pos_emb=rope, **arguments(a))
         state_a = candidate._megaup_validated_contract
@@ -1293,7 +1293,7 @@ def _check_projection_cp_fusion_reuse(candidate, reference, x, dy, rope, metadat
             yb = candidate(x.clone().requires_grad_(), rotary_pos_emb=rope, **arguments(a))
             assert gathers.call_count == 7  # Nested forward checks only, no TE checks.
         assert candidate._megaup_validated_contract is state_a and not state_a["ready"]
-        implementation.setup_projection_cp_fusion(proj_dgrad=True)
+        candidate.configure_projection_cp_fusion(proj_dgrad=True)
         yc = candidate(
             x.clone().requires_grad_(), rotary_pos_emb=rope, **arguments(a, maximum + 2 * cp)
         )
@@ -1315,11 +1315,12 @@ def _check_projection_cp_fusion_reuse(candidate, reference, x, dy, rope, metadat
 def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, group):
     from unittest.mock import patch
 
+    import pytest
+
     from transformer_engine.pytorch import Linear, MultiheadAttention
     from transformer_engine.pytorch.attention import fused_projection_cp as implementation
     from transformer_engine.pytorch.attention.fused_projection_cp import (
         prepare_projection_cp_fusion,
-        setup_projection_cp_fusion,
     )
 
     plan_args = dict(eligible_call=True, rotary_pos_emb=None, attn_mask_type="causal")
@@ -1365,12 +1366,12 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
         class TensorSubclass(torch.Tensor):
             pass
 
-        setup_projection_cp_fusion(qkv_fprop=dist.get_rank(group) == 0)
+        mha.configure_projection_cp_fusion(qkv_fprop=dist.get_rank(group) == 0)
         assert prepare_projection_cp_fusion(mha, x, **plan_args) is None
-        setup_projection_cp_fusion(qkv_fprop=False)
+        mha.configure_projection_cp_fusion(qkv_fprop=False)
         rank_input = x.as_subclass(TensorSubclass) if dist.get_rank(group) == 0 else x
         assert prepare_projection_cp_fusion(mha, rank_input, **plan_args) is None
-        setup_projection_cp_fusion(
+        mha.configure_projection_cp_fusion(
             qkv_fprop=False, qkv_dgrad=False, proj_fprop=False, proj_dgrad=False
         )
         with patch.dict(sys.modules, mega_up=None):
@@ -1380,19 +1381,23 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
 
     capacity = x.numel() // x.shape[-1] + 2
     with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION_DEBUG="0"):
-        setup_projection_cp_fusion(proj_fprop=True, max_local_tokens=capacity)
+        implementation.reserve_projection_cp_workspace(group, max_local_tokens=capacity)
+        with pytest.raises(ValueError):
+            implementation.reserve_projection_cp_workspace(group, max_local_tokens=True)
+        mha.configure_projection_cp_fusion(proj_fprop=True)
         first = prepare_projection_cp_fusion(mha, x, **plan_args)
         assert first.peer.runtime is None and first.pull.runtime.max_rows == capacity
         assert implementation._RUNTIMES[group] == [None, first.pull.runtime]
         # Enabling QKV later must use the group's established row capacity.
-        setup_projection_cp_fusion(
-            qkv_fprop=True, qkv_dgrad=True, proj_dgrad=True, max_local_tokens=capacity + 2
-        )
+        implementation.reserve_projection_cp_workspace(group, max_local_tokens=capacity + 2)
+        mha.configure_projection_cp_fusion(qkv_fprop=True, qkv_dgrad=True, proj_dgrad=True)
         both = prepare_projection_cp_fusion(mha, x, **plan_args)
         assert both.peer.runtime.max_rows == capacity and both.pull.runtime is first.pull.runtime
+        other_mha.configure_projection_cp_fusion(qkv_fprop=False)
         with patch.object(dist, "all_gather_object", wraps=dist.all_gather_object) as gathers:
-            assert prepare_projection_cp_fusion(other_mha, x, **plan_args).peer.validate_group
-            assert gathers.call_count == 0  # New layer, initialized CP group.
+            other = prepare_projection_cp_fusion(other_mha, x, **plan_args)
+            assert other.peer.validate_group and not other.peer.fuse_forward
+            assert both.peer.fuse_forward and gathers.call_count == 0
 
     with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION_DEBUG="1"), patch.object(
         dist, "all_gather_object", wraps=dist.all_gather_object
@@ -1411,10 +1416,7 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
     from mega_up.ops import PreparedHeadShardPullGemmTHD, PreparedPeerWriteGemmTHD
 
     from transformer_engine.pytorch.constants import _FusionSites
-    from transformer_engine.pytorch.attention.fused_projection_cp import (
-        linear_with_cp_a2a,
-        setup_projection_cp_fusion,
-    )
+    from transformer_engine.pytorch.attention.fused_projection_cp import linear_with_cp_a2a
     from transformer_engine.pytorch import MultiheadAttention
     from transformer_engine.pytorch.attention import RotaryPositionEmbedding
     from transformer_engine.pytorch.attention.dot_product_attention import (
@@ -1718,7 +1720,7 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         dy, dz = (torch.randn_like(x) * 0.1 for _ in range(2))
                         before = peer_calls, pull_calls
                         if test_sites:
-                            setup_projection_cp_fusion(
+                            candidate.configure_projection_cp_fusion(
                                 qkv_fprop=bool(mask & _FusionSites.QKV_FWD),
                                 proj_fprop=bool(mask & _FusionSites.PROJ_FWD),
                                 proj_dgrad=bool(mask & _FusionSites.PROJ_DGRAD),
@@ -1761,7 +1763,7 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         for name, param in candidate.named_parameters():
                             compare(param.grad, ref_parameters[name].grad, name)
                     if test_sites:
-                        setup_projection_cp_fusion(
+                        candidate.configure_projection_cp_fusion(
                             qkv_fprop=True, proj_fprop=True, qkv_dgrad=True, proj_dgrad=True
                         )
                     if not thd:
