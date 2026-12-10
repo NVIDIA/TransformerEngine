@@ -339,6 +339,42 @@ def test_fa4_d256_seqused_backend_selection(monkeypatch, version, backward, expe
 
 
 @pytest.mark.parametrize(
+    "version,head_dim_qk,head_dim_v,expected",
+    [
+        pytest.param("4.0.0b33", 64, 64, True, id="fits"),
+        pytest.param("4.0.0b33", 256, 256, False, id="oversized"),
+        pytest.param("4.0.0b33", 192, 216, False, id="padding-overflow"),
+        pytest.param("4.0.0b41", 256, 256, False, id="last-legacy-release"),
+        pytest.param("4.0.0b42", 256, 256, True, id="planner-fits"),
+    ],
+)
+def test_fa4_sm12x_forward_shared_memory(monkeypatch, version, head_dim_qk, head_dim_v, expected):
+    monkeypatch.setattr(dpa_utils, "get_device_compute_capability", lambda device: (12, 0))
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "v4_is_installed", True)
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "fa4_version", PkgVersion(version))
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "v4_validate_head_dims", None)
+    params = dpa_utils.AttentionParams(
+        device=torch.device("cuda:0"),
+        qkv_dtype=torch.bfloat16,
+        qkv_layout="bshd_bshd_bshd",
+        batch_size=2,
+        num_heads=8,
+        num_gqa_groups=8,
+        head_dim_qk=head_dim_qk,
+        head_dim_v=head_dim_v,
+        max_seqlen_q=32,
+        max_seqlen_kv=32,
+        attn_mask_type="no_mask",
+        is_training=False,
+        requires_backward=False,
+    )
+    flash, _, _, _, unfused, available = dpa_utils.get_attention_backend(params)
+    assert bool(flash) is expected
+    assert bool(available[0]) is expected
+    assert bool(unfused) is (not expected)
+
+
+@pytest.mark.parametrize(
     "capability,layout,mask,padded,backward,kv_heads,cp,expected",
     [
         pytest.param((12, 0), "thd", "padding", False, True, 4, False, False, id="compact-gqa"),

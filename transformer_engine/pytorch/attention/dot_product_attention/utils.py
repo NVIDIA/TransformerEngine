@@ -188,6 +188,7 @@ class FlashAttentionUtils:
     v4_0_0_beta31 = PkgVersion("4.0.0b31")
     v4_0_0_beta33 = PkgVersion("4.0.0b33")
     v4_0_0_beta35 = PkgVersion("4.0.0b35")
+    v4_0_0_beta42 = PkgVersion("4.0.0b42")
     quack_version: Optional[PkgVersion] = None
     cutlass_dsl_version: Optional[PkgVersion] = None
     use_v4 = False
@@ -1129,6 +1130,30 @@ def get_attention_backend(
                 qkv_dtype,
             )
             use_flash_attention_3 = False
+
+    if (
+        use_flash_attention_4
+        and is_sm12x
+        and FlashAttentionUtils.v4_is_installed
+        and FlashAttentionUtils.fa4_version < FlashAttentionUtils.v4_0_0_beta42
+    ):
+        # Before b42, FA4 exposes no supported query for whether its default forward
+        # tile fits. TE mirrors the old sizing on SM12x (128 query rows, 128 or 64
+        # key/value rows, and head dimensions padded to multiples of 16).
+        # The check below avoids launches above the 99 KiB per-block limit.
+        # From b42 onward, TE relies on FA4's tile planner to choose a tile that fits.
+        # SM12x fix https://github.com/Dao-AILab/flash-attention/pull/2998
+        tile_n = 128 if head_dim_qk <= 64 else 64
+        padded_qk = ((head_dim_qk + 15) // 16) * 16
+        padded_v = ((head_dim_v + 15) // 16) * 16
+        shared_bytes = 2 * ((128 + tile_n) * padded_qk + tile_n * padded_v)
+        if shared_bytes > 99 * 1024:
+            logger.debug(
+                "Disabling FlashAttention 4 on SM12x. Forward tiles need %s bytes of"
+                " shared memory, exceeding the 99 KiB limit.",
+                shared_bytes,
+            )
+            use_flash_attention_4 = False
 
     if (
         use_flash_attention_4
