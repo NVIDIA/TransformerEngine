@@ -235,18 +235,12 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
       NVTE_CHECK(!IS_ACT, "IS_ACT is not implemented for FWD NVTE_BLOCK_SCALING_1D");
       bool force_pow_2_scales = quant_config_cpp.force_pow_2_scales;
       float epsilon = quant_config_cpp.amax_epsilon;
-      FP8BlockwiseRowwiseOption rowwise_option = FP8BlockwiseRowwiseOption::NONE;
-      FP8BlockwiseColumnwiseOption columnwise_option = FP8BlockwiseColumnwiseOption::NONE;
-      if (output_tensor->has_data()) {
-        rowwise_option = FP8BlockwiseRowwiseOption::ROWWISE_GEMM_READY;
-      }
-      if (output_tensor->has_columnwise_data()) {
-        columnwise_option = FP8BlockwiseColumnwiseOption::COLUMNWISE_GEMM_READY;
-      }
       quantize_transpose_vector_blockwise(
           input_tensor->data, output_tensor->scale_inv, output_tensor->columnwise_scale_inv,
-          output_tensor->data, output_tensor->columnwise_data, epsilon, rowwise_option,
-          columnwise_option, force_pow_2_scales, noop_tensor->data, stream);
+          output_tensor->data, output_tensor->columnwise_data, epsilon,
+          /*return_rowwise=*/output_tensor->has_data(),
+          /*return_columnwise=*/output_tensor->has_columnwise_data(), force_pow_2_scales,
+          noop_tensor->data, stream);
       break;
     }
     default:
@@ -431,18 +425,12 @@ void quantize_bwd_helper(const NVTETensor grad, const NVTETensor input, NVTETens
                  "IS_DBIAS and IS_DACT are not implemented for BWD NVTE_BLOCK_SCALING_1D");
       bool force_pow_2_scales = quant_config_cpp.force_pow_2_scales;
       float epsilon = quant_config_cpp.amax_epsilon;
-      FP8BlockwiseRowwiseOption rowwise_option = FP8BlockwiseRowwiseOption::NONE;
-      FP8BlockwiseColumnwiseOption columnwise_option = FP8BlockwiseColumnwiseOption::NONE;
-      if (output_tensor->has_data()) {
-        rowwise_option = FP8BlockwiseRowwiseOption::ROWWISE_GEMM_READY;
-      }
-      if (output_tensor->has_columnwise_data()) {
-        columnwise_option = FP8BlockwiseColumnwiseOption::COLUMNWISE_GEMM_READY;
-      }
       quantize_transpose_vector_blockwise(
           grad_tensor->data, output_tensor->scale_inv, output_tensor->columnwise_scale_inv,
-          output_tensor->data, output_tensor->columnwise_data, epsilon, rowwise_option,
-          columnwise_option, force_pow_2_scales, noop_tensor->data, stream);
+          output_tensor->data, output_tensor->columnwise_data, epsilon,
+          /*return_rowwise=*/output_tensor->has_data(),
+          /*return_columnwise=*/output_tensor->has_columnwise_data(), force_pow_2_scales,
+          noop_tensor->data, stream);
       break;
     }
     default:
