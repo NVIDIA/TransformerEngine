@@ -144,6 +144,7 @@ General
                  This requires ``apache-tvm-ffi`` and ``nvidia-cutlass-dsl>=4.8.0`` to be installed and you are using CPython 3.10 or later.
                  If these requirements are not met, Transformer Engine will fall back to using CUDA C++ kernels if possible.
                  Set to ``0`` to always use the CUDA C++ kernels.
+                 NVFP4 stochastic rounding in the CuTeDSL kernels is experimental: it draws different random bits than the CUDA C++ kernels for the same seed. Set to ``0`` to keep the CUDA C++ results.
 
 .. envvar:: NVTE_REPORT_IF_CUTEDSL_BACKEND_NOT_CHOSEN
 
