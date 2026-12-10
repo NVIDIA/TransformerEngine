@@ -414,7 +414,7 @@ __device__ void swizzle_row_scaling_kernel_impl(const void* input, void* output,
     // shuffle regs
     regs_shuffle<LType>(regs_vec);
 
-// store, regs -> shared
+    // store, regs -> shared
     constexpr int SF_TILE_V4 = SF_TILE_SIZE_I32 / 4;
     constexpr bool kSwizzleSlm = (SF_TILE_V4 % 8 == 0);
 #pragma unroll
