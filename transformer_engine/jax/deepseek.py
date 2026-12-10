@@ -131,13 +131,11 @@ def _cudnn_compressor_backward(
 
 
 @partial(jax.custom_vjp, nondiff_argnums=(5, 6, 7))
-def _csa_compressor(kv, score, ape, cu_seqlens, cu_seqlens_comp, total_comp, ratio, coff):
-    return _csa_compressor_fwd(
-        kv, score, ape, cu_seqlens, cu_seqlens_comp, total_comp, ratio, coff
-    )[0]
+def _compressor(kv, score, ape, cu_seqlens, cu_seqlens_comp, total_comp, ratio, coff):
+    return _compressor_fwd(kv, score, ape, cu_seqlens, cu_seqlens_comp, total_comp, ratio, coff)[0]
 
 
-def _csa_compressor_fwd(kv, score, ape, cu_seqlens, cu_seqlens_comp, total_comp, ratio, coff):
+def _compressor_fwd(kv, score, ape, cu_seqlens, cu_seqlens_comp, total_comp, ratio, coff):
     out = _cudnn_compressor_forward(
         kv,
         score,
@@ -151,7 +149,7 @@ def _csa_compressor_fwd(kv, score, ape, cu_seqlens, cu_seqlens_comp, total_comp,
     return out, (kv, score, ape, cu_seqlens, cu_seqlens_comp)
 
 
-def _csa_compressor_bwd(total_comp, ratio, coff, residual, grad_out):
+def _compressor_bwd(total_comp, ratio, coff, residual, grad_out):
     del total_comp
     kv, score, ape, cu_seqlens, cu_seqlens_comp = residual
     grad_kv, grad_score, grad_ape = _cudnn_compressor_backward(
@@ -167,7 +165,7 @@ def _csa_compressor_bwd(total_comp, ratio, coff, residual, grad_out):
     return grad_kv, grad_score, grad_ape, None, None
 
 
-_csa_compressor.defvjp(_csa_compressor_fwd, _csa_compressor_bwd)
+_compressor.defvjp(_compressor_fwd, _compressor_bwd)
 
 
 def compressor(
@@ -218,17 +216,15 @@ def compressor(
     if kv.ndim == 3:
         if any(x is not None for x in (cu_seqlens, cu_seqlens_comp, total_comp)):
             raise ValueError("dense compressor infers prefixes and total_comp")
-        return _csa_compressor_batched(
-            kv, score, ape, batch_axes=batch_axes, ratio=ratio, coff=coff
-        )
+        return _compressor_batched(kv, score, ape, batch_axes=batch_axes, ratio=ratio, coff=coff)
     if batch_axes:
         raise ValueError("flat compressor does not support batch sharding axes")
     if any(x is None for x in (cu_seqlens, cu_seqlens_comp, total_comp)):
         raise ValueError("flat compressor requires prefixes and total_comp")
-    return _csa_compressor(kv, score, ape, cu_seqlens, cu_seqlens_comp, total_comp, ratio, coff)
+    return _compressor(kv, score, ape, cu_seqlens, cu_seqlens_comp, total_comp, ratio, coff)
 
 
-def _csa_compressor_batched(
+def _compressor_batched(
     kv: jnp.ndarray,
     score: jnp.ndarray,
     ape: jnp.ndarray,
@@ -251,7 +247,7 @@ def _csa_compressor_batched(
         blocks = sequence // ratio
         cu_seqlens = jnp.arange(batch + 1, dtype=jnp.int32) * sequence
         cu_seqlens_comp = jnp.arange(batch + 1, dtype=jnp.int32) * blocks
-        out = _csa_compressor(
+        out = _compressor(
             local_kv.reshape(batch * sequence, width),
             local_score.reshape(batch * sequence, width),
             local_ape,
