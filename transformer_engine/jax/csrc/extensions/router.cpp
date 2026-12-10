@@ -60,7 +60,7 @@ Error_Type FusedTopkWithScoreFunctionForwardFFI(
   auto intermediate_tensor = TensorWrapper(intermediate, flat_shape, DType::kFloat32);
 
   if (compute_aux_scores) {
-    nvte_fused_score_for_moe_aux_loss_forward_v2(
+    nvte_fused_score_for_moe_aux_loss_forward(
         logits_tensor.data(), num_tokens, num_experts, static_cast<int>(topk),
         static_cast<int>(score_function), probs_tensor.data(), routing_map_tensor.data(),
         routing_map_format_nvte, intermediate_tensor.data(), stream);
@@ -72,7 +72,7 @@ Error_Type FusedTopkWithScoreFunctionForwardFFI(
                             convert_ffi_datatype_to_te_dtype(expert_bias_buf.element_type()))
             : TensorWrapper();
 
-    nvte_fused_topk_with_score_function_forward_v2(
+    nvte_fused_topk_with_score_function_forward(
         logits_tensor.data(), num_tokens, num_experts, static_cast<int>(topk),
         static_cast<int>(use_pre_softmax), static_cast<int>(num_groups),
         static_cast<int>(group_topk), static_cast<float>(scaling_factor),
@@ -150,7 +150,7 @@ Error_Type FusedTopkWithScoreFunctionBackwardFFI(
     auto routing_map_tensor =
         TensorWrapper(routing_map_buf.untyped_data(), routing_map_shape, DType::kByte);
 
-    nvte_fused_topk_with_score_function_backward_v2(
+    nvte_fused_topk_with_score_function_backward(
         routing_map_tensor.data(), routing_map_format_nvte, intermediate_tensor.data(),
         grad_probs_tensor.data(), num_tokens, num_experts, static_cast<int>(topk),
         static_cast<int>(use_pre_softmax), static_cast<float>(scaling_factor),
@@ -184,7 +184,8 @@ Error_Type FusedMoEAuxLossForwardFFI(cudaStream_t stream,
                                      Buffer_Type probs_buf,  // [num_tokens, num_experts]
                                      Buffer_Type tokens_per_expert_buf,  // [num_experts]
                                      Result_Type aux_loss_buf,           // scalar
-                                     Result_Type const_buf,              // scalar
+                                     Result_Type const_buf,              // [2]
+                                     Result_Type workspace_buf,          // scratch
                                      int64_t topk, double coeff) {
   auto dtype = convert_ffi_datatype_to_te_dtype(probs_buf.element_type());
   auto probs_dims = probs_buf.dimensions();
@@ -201,11 +202,16 @@ Error_Type FusedMoEAuxLossForwardFFI(cudaStream_t stream,
   auto aux_loss_tensor = TensorWrapper(aux_loss_buf->untyped_data(), std::vector<size_t>{1}, dtype);
   auto const_buf_tensor =
       TensorWrapper(const_buf->untyped_data(), std::vector<size_t>{2}, DType::kFloat32);
+  auto workspace_dims = workspace_buf->dimensions();
+  auto workspace_tensor =
+      TensorWrapper(workspace_buf->untyped_data(),
+                    std::vector<size_t>(workspace_dims.begin(), workspace_dims.end()),
+                    convert_ffi_datatype_to_te_dtype(workspace_buf->element_type()));
 
   nvte_fused_moe_aux_loss_forward(probs_tensor.data(), tpe_tensor.data(), num_tokens, num_experts,
                                   num_tokens, num_experts, static_cast<int>(topk),
                                   static_cast<float>(coeff), aux_loss_tensor.data(),
-                                  const_buf_tensor.data(), stream);
+                                  const_buf_tensor.data(), workspace_tensor.data(), stream);
 
   return ffi_with_cuda_error_check();
 }
@@ -217,9 +223,19 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(FusedMoEAuxLossForwardHandler, FusedMoEAuxLossForw
                                   .Arg<Buffer_Type>()      // tokens_per_expert
                                   .Ret<Buffer_Type>()      // aux_loss
                                   .Ret<Buffer_Type>()      // const_buf
+                                  .Ret<Buffer_Type>()      // workspace
                                   .Attr<int64_t>("topk")
                                   .Attr<double>("coeff"),
                               FFI_CudaGraph_Traits);
+
+pybind11::tuple GetFusedMoEAuxLossWorkspaceSizes() {
+  // Query with an empty workspace; the operation reports a fixed capacity for all input shapes.
+  TensorWrapper workspace_tensor;
+  nvte_fused_moe_aux_loss_forward(nullptr, nullptr, 0, 0, 0, 0, 0, 0.0f, nullptr, nullptr,
+                                  workspace_tensor.data(), nullptr);
+  auto work_shape = MakeShapeVector(workspace_tensor.shape());
+  return pybind11::make_tuple(std::make_pair(work_shape, workspace_tensor.dtype()));
+}
 
 // ============================================================================
 // Fused MoE Aux Loss - Backward

@@ -355,7 +355,7 @@ void strided_batched_gemm(const BatchedMatrix &A, cublasOperation_t transa, cons
 
 }  // namespace
 
-void nvte_cublas_gemm_strided_batched(int transa, int transb, const float *alpha,
+void nvte_cublas_gemm_strided_batched(bool transa, bool transb, const float *alpha,
                                       const NVTETensor A, int batch_dim_a, const NVTETensor B,
                                       int batch_dim_b, const float *beta, const NVTETensor C,
                                       NVTETensor D, int batch_dim_d, NVTETensor workspace,
@@ -376,7 +376,7 @@ void nvte_cublas_gemm_strided_batched(int transa, int transb, const float *alpha
       MakeBatchedMatrix(D_tensor->data, batch_dim_d, "D"), alpha, beta, workspace, config, stream);
 }
 
-void nvte_cublas_gemm_strided_batched_mxfp8(int transa, int transb, const float *alpha,
+void nvte_cublas_gemm_strided_batched_mxfp8(bool transa, bool transb, const float *alpha,
                                             const NVTETensor A_data, const NVTETensor A_scale_inv,
                                             int batch_dim_a, const NVTETensor B_data,
                                             const NVTETensor B_scale_inv, int batch_dim_b,

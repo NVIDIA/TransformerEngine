@@ -3,15 +3,17 @@
 # See LICENSE for license information.
 """JAX/TE custom ops for fused MoE router"""
 
+import functools
 from enum import IntEnum
 
+import jax
 import jax.numpy as jnp
 from jax import dtypes, ffi
 from jax.sharding import NamedSharding, PartitionSpec
 from transformer_engine_jax import JAXX_Routing_Map_Format, JAXX_Score_Function
 
 from .base import BasePrimitive, register_primitive
-from .misc import get_padded_spec
+from .misc import get_padded_spec, te_dtype_to_jax_dtype
 
 __all__ = [
     "ScoreFunction",
@@ -467,6 +469,18 @@ register_primitive(FusedTopkWithScoreFunctionBwdPrimitive)
 # =============================================================================
 
 
+@functools.cache
+def get_fused_moe_aux_loss_workspace_sizes():
+    """Query the workspace shape and dtype required for the aux-loss forward.
+
+    The capacity is the same for all input shapes, so it is queried once.
+    """
+    import transformer_engine_jax as _te_jax
+
+    (wkspace_info,) = _te_jax.get_fused_moe_aux_loss_workspace_sizes()
+    return wkspace_info
+
+
 class FusedMoEAuxLossFwdPrimitive(BasePrimitive):
     """
     Fused MoE Aux Loss Forward Primitive.
@@ -484,6 +498,17 @@ class FusedMoEAuxLossFwdPrimitive(BasePrimitive):
         i_dtype = dtypes.canonicalize_dtype(probs_aval.dtype)
         aux_loss_aval = probs_aval.update(shape=(), dtype=i_dtype)
         const_buf_aval = probs_aval.update(shape=(2,), dtype=jnp.float32)
+        wkspace_info = get_fused_moe_aux_loss_workspace_sizes()
+        workspace_aval = jax.core.ShapedArray(
+            shape=wkspace_info[0], dtype=te_dtype_to_jax_dtype(wkspace_info[1])
+        )
+        return aux_loss_aval, const_buf_aval, workspace_aval
+
+    @staticmethod
+    def outer_abstract(*args, **kwargs):
+        aux_loss_aval, const_buf_aval, _workspace_aval = FusedMoEAuxLossFwdPrimitive.abstract(
+            *args, **kwargs
+        )
         return aux_loss_aval, const_buf_aval
 
     @staticmethod
@@ -502,12 +527,13 @@ class FusedMoEAuxLossFwdPrimitive(BasePrimitive):
             raise RuntimeError(
                 "FusedMoEAuxLossFwdPrimitive.inner_primitive has not been registered"
             )
-        return FusedMoEAuxLossFwdPrimitive.inner_primitive.bind(
+        aux_loss, const_buf, _workspace = FusedMoEAuxLossFwdPrimitive.inner_primitive.bind(
             probs,
             tokens_per_expert,
             topk=topk,
             coeff=coeff,
         )
+        return aux_loss, const_buf
 
     @staticmethod
     def batcher(batched_args, batch_dims, *, topk, coeff):

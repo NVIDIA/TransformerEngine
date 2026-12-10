@@ -2038,7 +2038,7 @@ void split_quantize_nvfp4_impl_helper(const TensorWrapper &input,
     if (input_list[i].numel() == 0) {
       continue;
     }
-    nvte_quantize_v2(input_list[i].data(), output_list[i].data(), quant_config_list[i], stream);
+    nvte_quantize(input_list[i].data(), output_list[i].data(), quant_config_list[i], stream);
   }
 }
 
