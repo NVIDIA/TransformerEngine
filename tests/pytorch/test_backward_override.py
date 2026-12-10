@@ -28,6 +28,7 @@ from transformer_engine.pytorch.quantized_tensor import restore_from_saved
 
 from utils import (
     assert_close,
+    dtype_tols,
     make_recipe,
     reset_rng_states,
     skip_unsupported_backward_override,
@@ -1245,6 +1246,33 @@ def test_linear_like_backward_override_matches_reference(
         assert db_bwd_mode is not None
         assert db_ref is not None
         assert_close(db_bwd_mode, db_ref, rtol=0, atol=0, check_dtype=True)
+
+
+@pytest.mark.parametrize("recipe_name", _quantized_numerics_recipe_list)
+@pytest.mark.parametrize("module_type", ("linear", "layernorm_linear"))
+@pytest.mark.parametrize("dtype", _core_dtypes, ids=str)
+def test_linear_like_backward_override_frozen_weight_bias_grad(
+    recipe_name: str,
+    module_type: str,
+    dtype: torch.dtype,
+    backward_override: str,
+) -> None:
+    """A trainable bias gets its gradient when the weight is frozen."""
+    reset_rng_states()
+    _maybe_skip_recipe_dtype(recipe_name, dtype, module_type)
+    mode_recipe = make_recipe(recipe_name, backward_override=backward_override)
+    skip_unsupported_backward_override(module_type, mode_recipe, backward_override)
+
+    module = _make_linear_like_module(module_type, 64, 64, dtype, bias=True)
+    module.weight.requires_grad_(False)
+    x = torch.randn(32, 64, dtype=dtype, device="cuda", requires_grad=True)
+    dy = torch.randn(32, 64, dtype=dtype, device="cuda")
+    with te.autocast(enabled=True, recipe=mode_recipe):
+        y = module(x)
+    y.backward(dy)
+
+    assert module.bias.grad is not None
+    assert_close(module.bias.grad, dy.float().sum(dim=0), **dtype_tols(dtype))
 
 
 @pytest.mark.parametrize("recipe_name", _quantized_numerics_recipe_list)

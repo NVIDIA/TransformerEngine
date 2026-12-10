@@ -2803,6 +2803,24 @@ def test_te_layernorm_mlp_compile_no_bias_or_frozen(bias):
         _run_module_compile_test(model, recipe.Float8CurrentScaling(), "default", 64)
 
 
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+@pytest.mark.parametrize("module", _LINEAR_MODULES)
+def test_te_modules_compile_frozen_weight_trainable_bias(module):
+    """Frozen GEMM weights with trainable biases: the compiled bias grads match
+    eager, where high precision computes them without a wgrad GEMM."""
+    model = _make_module(module, bias=True)
+    biases = []
+    for name, param in model.named_parameters():
+        if name.startswith("layer_norm"):
+            continue
+        if name.endswith("weight"):
+            param.requires_grad_(False)
+        else:
+            biases.append(param)
+    _run_module_compile_test(model, None, "default", 64)
+    assert biases and all(bias.grad is not None for bias in biases)
+
+
 # --------------------------------------------------------------------------- #
 # transformer_engine.pytorch.ops under torch.compile
 # --------------------------------------------------------------------------- #

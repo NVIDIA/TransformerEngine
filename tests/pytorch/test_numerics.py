@@ -2341,6 +2341,47 @@ def test_return_input_accuracy(
 
 
 @pytest.mark.parametrize("dtype", param_types)
+@pytest.mark.parametrize("module_type", ["linear", "layernorm_linear", "layernorm_mlp"])
+@pytest.mark.parametrize("recipe", fp8_recipes + [None], ids=recipe_id)
+def test_frozen_weight_bias_grad(dtype, module_type, recipe):
+    """A trainable bias gets its gradient when the weight is frozen."""
+    skip_unsupported_backward_override(
+        module_type, recipe, getattr(recipe, "backward_override", None)
+    )
+    if recipe is not None and recipe.nvfp4():
+        if dtype not in get_nvfp4_inp_supported_dtypes(recipe, dtype):
+            pytest.skip(f"Input dtype {dtype} not supported for NVFP4 Recipe")
+
+    hidden_size, ffn_hidden_size, num_tokens = 128, 256, 128
+    kwargs = dict(bias=True, params_dtype=dtype, device="cuda")
+    if module_type == "linear":
+        module = Linear(hidden_size, hidden_size, **kwargs)
+        weights, biases = [module.weight], [module.bias]
+    elif module_type == "layernorm_linear":
+        module = LayerNormLinear(hidden_size, hidden_size, **kwargs)
+        weights, biases = [module.weight], [module.bias]
+    else:
+        module = LayerNormMLP(hidden_size, ffn_hidden_size, **kwargs)
+        weights = [module.fc1_weight, module.fc2_weight]
+        biases = [module.fc1_bias, module.fc2_bias]
+    for weight in weights:
+        weight.requires_grad_(False)
+
+    inp = torch.randn(num_tokens, hidden_size, dtype=dtype, device="cuda", requires_grad=True)
+    grad_output = torch.randn(num_tokens, hidden_size, dtype=dtype, device="cuda")
+    with autocast(enabled=recipe is not None, recipe=recipe):
+        out = module(inp)
+    out.backward(grad_output)
+
+    for bias in biases:
+        assert bias.grad is not None
+    # The output bias gradient is the output gradient summed over tokens.
+    torch.testing.assert_close(
+        biases[-1].grad, grad_output.float().sum(dim=0).to(dtype), **dtype_tols(dtype)
+    )
+
+
+@pytest.mark.parametrize("dtype", param_types)
 @pytest.mark.parametrize("bs", batch_sizes)
 @pytest.mark.parametrize("model", ["small"])
 @pytest.mark.parametrize("activation", all_activations)

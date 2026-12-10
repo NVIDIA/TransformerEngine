@@ -318,6 +318,7 @@ class LayerNormMLPBwdArgs:
     fc1_weight_requires_grad: bool = False
     fc1_bias_requires_grad: bool = False
     fc2_weight_requires_grad: bool = False
+    fc2_bias_requires_grad: bool = False
 
     # --- Normalization ---
     normalization: str = "LayerNorm"
@@ -1117,6 +1118,7 @@ def _layernorm_mlp_setup_ctx(
     bwd_args.fc1_weight_requires_grad = fc1_weight_requires_grad
     bwd_args.fc1_bias_requires_grad = fwd_args.fc1_bias_requires_grad
     bwd_args.fc2_weight_requires_grad = fc2_weight_requires_grad
+    bwd_args.fc2_bias_requires_grad = fwd_args.fc2_bias_requires_grad
 
     # Normalization
     bwd_args.normalization = fwd_args.normalization
@@ -1391,6 +1393,18 @@ def _layernorm_mlp_backward_impl(
         ) = TransformerEngineBaseModule.grad_output_preprocess(
             args, grad_output_arg, True, args.fc2_grad_output_quantizer
         )
+        # In high precision the FC2 bias grad is fused into the FC2 wgrad GEMM,
+        # which does not run when the FC2 weight is frozen. Sum it directly when
+        # only the bias needs a grad and grad_output is complete here (with
+        # Userbuffers, the FC2 dgrad GEMM all-gathers it later).
+        if (
+            fc2_bias_grad is None
+            and args.use_bias
+            and args.fc2_bias_requires_grad
+            and not args.fc2_weight_requires_grad
+            and not args.ub_overlap_ag
+        ):
+            fc2_bias_grad = sum_bias_grad(grad_output)
 
         # Launch tensor-parallel communication for FC1 GEMM input
         ln_out_total = None
@@ -2412,7 +2426,11 @@ def _layernorm_mlp_backward_fake(
         )
     fc2_bias_grad = None
     fp8_bwd = args.fp8 and args.backward_override is None
-    if args.use_bias and (args.fc2_weight_requires_grad or fp8_bwd):
+    if args.use_bias and (
+        args.fc2_weight_requires_grad
+        or fp8_bwd
+        or (args.fc2_bias_requires_grad and not args.ub_overlap_ag)
+    ):
         fc2_bias_grad = TensorSpec(shape=(fc2_out_features,), dtype=out_dtype, device=device)
 
     return dgrad, dgamma, dbeta, fc1_wgrad, fc1_bias_grad, fc2_wgrad, fc2_bias_grad

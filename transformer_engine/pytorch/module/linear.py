@@ -34,6 +34,7 @@ from ._common import (
     noop_cat,
     set_quantizer_amax_reduction_group,
     set_quantizer_usage_for_wgrad_all_gather,
+    sum_bias_grad,
     WeightGradStore,
 )
 from ..quantization import FP8GlobalStateManager, QuantizerRole
@@ -250,6 +251,7 @@ class LinearBwdArgs:
     use_bias: bool = False
     requires_dgrad: bool = False
     requires_wgrad: bool = False
+    bias_requires_grad: bool = False
     inp_shape: Optional[torch.Size] = None
 
     # --- Numerical / dtype config ---
@@ -1024,6 +1026,7 @@ def _linear_setup_ctx(
     bwd_args.use_bias = bias is not None
     bwd_args.requires_dgrad = fwd_args.input_requires_grad
     bwd_args.requires_wgrad = fwd_args.weight_requires_grad
+    bwd_args.bias_requires_grad = fwd_args.bias_requires_grad
     # Don't store inp_shape in the value bundle: under torch.compile(dynamic=True)
     # inp.shape contains SymInt dims which are not hashable in OpaqueValueBundle.
     # The backward reconstructs inp_shape from grad_output + weight + SP config.
@@ -1275,6 +1278,16 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
             grad_output_quantizer,
         )
         nvtx_range_pop(f"{nvtx_label}.grad_output_preprocess")
+        # In high precision the bias grad is fused into the wgrad GEMM, which
+        # does not run when the weight is frozen. Compute it directly when only
+        # the bias needs a grad.
+        if (
+            grad_bias is None
+            and bwd_args.use_bias
+            and bwd_args.bias_requires_grad
+            and not bwd_args.requires_wgrad
+        ):
+            grad_bias = sum_bias_grad(grad_output)
 
         # --------------------------------------------------
         # Grad output tensor is ready for computing grad input...
@@ -1807,10 +1820,10 @@ def _linear_backward_fake(
 
     grad_bias = None
     # FP8 backward computes bgrad in grad_output_preprocess whenever bias is
-    # used; in high precision it is fused into the wgrad GEMM, so it only
-    # exists when wgrad runs.
+    # used; in high precision it is fused into the wgrad GEMM, or summed
+    # directly when only the bias needs a grad.
     fp8_bwd = args.fp8 and args.backward_override is None
-    if args.use_bias and (args.requires_wgrad or fp8_bwd):
+    if args.use_bias and (args.requires_wgrad or fp8_bwd or args.bias_requires_grad):
         grad_bias = TensorSpec(
             shape=(out_features,), dtype=out_dtype, device=args.grad_output.device
         )
