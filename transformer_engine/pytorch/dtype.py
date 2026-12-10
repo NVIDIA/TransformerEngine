@@ -39,7 +39,7 @@ class DType(IntEnum):
 
 
 class _LegacyDType:
-    """Deserialize the integer BUILD state of the former pybind11 enum.
+    """Deserialize constructor arguments or BUILD state of the former pybind11 enum.
 
     Registered only under its old pickle name, not as a runtime enum API.
     New saves reduce to the public Python enum instead of this compatibility
@@ -48,9 +48,12 @@ class _LegacyDType:
 
     __slots__ = ("_dtype",)
 
+    def __init__(self, value):
+        self.__setstate__(value)
+
     def __setstate__(self, state):
-        if not isinstance(state, int) or isinstance(state, bool):
-            raise TypeError("Legacy Transformer Engine dtype state must be an integer")
+        if type(state) is not int:
+            raise TypeError("Legacy Transformer Engine dtype tag must be a plain integer")
         self._dtype = DType(state)
 
     def __reduce__(self):
