@@ -157,7 +157,7 @@ void performTest_dequantize_nvfp4(const size_t rows, const size_t cols,
     if (rows > 0 && cols > 0) {
         QuantizationConfigWrapper quant_config;
         quant_config.set_nvfp4_4over6_mode(mode);
-        nvte_quantize_v2(input.data(), quantized.data(), quant_config, 0);
+        nvte_quantize(input.data(), quantized.data(), quant_config, 0);
         cudaDeviceSynchronize();
         auto err = cudaGetLastError();
         ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
@@ -224,7 +224,7 @@ void performTest_dequantize_nvfp4_swizzled(const size_t rows, const size_t cols,
     if (rows > 0 && cols > 0) {
         QuantizationConfigWrapper quant_config;
         quant_config.set_nvfp4_4over6_mode(mode);
-        nvte_quantize_v2(input.data(), quantized_compact.data(), quant_config, 0);
+        nvte_quantize(input.data(), quantized_compact.data(), quant_config, 0);
         cudaDeviceSynchronize();
     }
 
@@ -312,11 +312,7 @@ std::vector<std::pair<size_t, size_t>> nvfp4_tensor_dims = {
 
 }  // namespace
 
-TEST(DequantizeNVFP4Test, PackedInputOnHopper) {
-  if (getDeviceComputeCapability() != hopperComputeCapability) {
-    GTEST_SKIP() << "Requires the Hopper FP4 decoder.";
-  }
-
+TEST(DequantizeNVFP4Test, PackedInput) {
   // Pack all 16 E2M1 codes in one block, with the first value in each byte's low nibble.
   constexpr std::array<uint8_t, 8> kPacked = {0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe};
   constexpr std::array<float, 16> kExpected = {

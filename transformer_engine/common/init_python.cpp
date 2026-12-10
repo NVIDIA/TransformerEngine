@@ -78,8 +78,7 @@ PythonGCPause::~PythonGCPause() {
   PyGILState_Release(gil);
 }
 
-// Initialize the Python interpreter and import the CuTeDSL backend module. This is only compiled
-// with NVTE_WITH_CUTEDSL=ON in CMake and will be ignored otherwise
+// Initialize the Python interpreter and import the CuTeDSL backend module.
 bool initialize_python_cutedsl_backend() {
   const bool embedding_python = !Py_IsInitialized();
 

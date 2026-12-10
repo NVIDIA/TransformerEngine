@@ -1044,7 +1044,7 @@ void nvte_multi_tensor_adam_cuda(int chunk_size, NVTETensor noop_flag, NVTETenso
                                  const size_t num_tensor_lists, const size_t num_tensors_per_list,
                                  const float lr, const float beta1, const float beta2,
                                  const float epsilon, const int step, const int mode,
-                                 const int bias_correction, const float weight_decay,
+                                 const bool bias_correction, const float weight_decay,
                                  cudaStream_t stream) {
   NVTE_API_CALL(nvte_multi_tensor_adam_cuda);
   using namespace transformer_engine;
@@ -1058,7 +1058,7 @@ void nvte_multi_tensor_adam_cuda(int chunk_size, NVTETensor noop_flag, NVTETenso
 void nvte_multi_tensor_adam_param_remainder_cuda(
     int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists, const size_t num_tensor_lists,
     const size_t num_tensors_per_list, const float lr, const float beta1, const float beta2,
-    const float epsilon, const int step, const int mode, const int bias_correction,
+    const float epsilon, const int step, const int mode, const bool bias_correction,
     const float weight_decay, cudaStream_t stream) {
   NVTE_API_CALL(nvte_multi_tensor_adam_param_remainder_cuda);
   using namespace transformer_engine;
@@ -1073,7 +1073,7 @@ void nvte_multi_tensor_adam_fp8_cuda(int chunk_size, NVTETensor noop_flag,
                                      NVTETensor **tensor_lists, const size_t num_tensor_lists,
                                      const size_t num_tensors_per_list, const float lr,
                                      const float beta1, const float beta2, const float epsilon,
-                                     const int step, const int mode, const int bias_correction,
+                                     const int step, const int mode, const bool bias_correction,
                                      const float weight_decay, const NVTEDType fp8_dtype,
                                      cudaStream_t stream) {
   NVTE_API_CALL(nvte_multi_tensor_adam_fp8_cuda);
@@ -1088,7 +1088,7 @@ void nvte_multi_tensor_adam_fp8_cuda(int chunk_size, NVTETensor noop_flag,
 void nvte_multi_tensor_adam_capturable_cuda(
     int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists, const size_t num_tensor_lists,
     const size_t num_tensors_per_list, NVTETensor lr, const float beta1, const float beta2,
-    const float epsilon, NVTETensor step, const int mode, const int bias_correction,
+    const float epsilon, NVTETensor step, const int mode, const bool bias_correction,
     const float weight_decay, NVTETensor inv_scale, cudaStream_t stream) {
   NVTE_API_CALL(nvte_multi_tensor_adam_capturable_cuda);
   using namespace transformer_engine;
@@ -1103,7 +1103,7 @@ void nvte_multi_tensor_adam_capturable_cuda(
 void nvte_multi_tensor_adam_capturable_master_cuda(
     int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists, const size_t num_tensor_lists,
     const size_t num_tensors_per_list, NVTETensor lr, const float beta1, const float beta2,
-    const float epsilon, NVTETensor step, const int mode, const int bias_correction,
+    const float epsilon, NVTETensor step, const int mode, const bool bias_correction,
     const float weight_decay, NVTETensor inv_scale, cudaStream_t stream) {
   NVTE_API_CALL(nvte_multi_tensor_adam_capturable_master_cuda);
   using namespace transformer_engine;

@@ -555,7 +555,7 @@ void nvte_cu_seqlens_to_actual_seqlens(const NVTETensor cu_seqlens_q,
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
-void nvte_extract_seed_and_offset(int64_t *rng_state_ptr, int captured, int64_t *seed_ptr,
+void nvte_extract_seed_and_offset(int64_t *rng_state_ptr, bool captured, int64_t *seed_ptr,
                                   uint64_t seed_val, int64_t *offset_ptr, uint64_t offset_val,
                                   uint32_t offset_intragraph, cudaStream_t stream) {
   NVTE_API_CALL(nvte_extract_seed_and_offset);

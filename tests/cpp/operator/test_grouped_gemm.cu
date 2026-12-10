@@ -115,7 +115,7 @@ Tensor make_fp8_operand(const std::string& name, const std::vector<size_t>& shap
   nvte_compute_amax(input_fp32.data(), fp8.data(), 0);
   QuantizationConfigWrapper config;
   nvte_compute_scale_from_amax(fp8.data(), config, 0);
-  nvte_quantize(input_fp32.data(), fp8.data(), 0);
+  nvte_quantize(input_fp32.data(), fp8.data(), nullptr, 0);
   return fp8;
 }
 
@@ -136,7 +136,7 @@ Tensor make_mxfp8_operand(const std::string& name, const std::vector<size_t>& sh
 
   Tensor mxfp8(name, shape, TypeInfo<fp8e4m3>::dtype, use_rowwise, !use_rowwise,
                NVTE_MXFP8_1D_SCALING);
-  nvte_quantize(input_bf16.data(), mxfp8.data(), 0);
+  nvte_quantize(input_bf16.data(), mxfp8.data(), nullptr, 0);
 
   Tensor mxfp8_swizzled(name + "_swizzled", shape, TypeInfo<fp8e4m3>::dtype,
                         use_rowwise, !use_rowwise, NVTE_MXFP8_1D_SCALING);
@@ -162,7 +162,7 @@ Tensor make_nvfp4_operand(const std::string& name, const std::vector<size_t>& sh
   Tensor nvfp4(name, shape, DType::kFloat4E2M1, use_rowwise, !use_rowwise,
                NVTE_NVFP4_1D_SCALING);
   QuantizationConfigWrapper quant_config;
-  nvte_quantize_v2(input_bf16.data(), nvfp4.data(), quant_config, 0);
+  nvte_quantize(input_bf16.data(), nvfp4.data(), quant_config, 0);
 
   Tensor nvfp4_sw(name + "_sw", shape, DType::kFloat4E2M1, use_rowwise, !use_rowwise,
                   NVTE_NVFP4_1D_SCALING);
@@ -170,8 +170,8 @@ Tensor make_nvfp4_operand(const std::string& name, const std::vector<size_t>& sh
 
   // Copy quantized data + amax to swizzled tensor (swizzle only rewrites scale_inv).
   const auto amax_kind = use_rowwise ? kNVTEAmax : kNVTEColumnwiseAmax;
-  const NVTEBasicTensor src_amax = nvte_get_tensor_param(nvfp4.data(), amax_kind);
-  const NVTEBasicTensor dst_amax = nvte_get_tensor_param(nvfp4_sw.data(), amax_kind);
+  const NVTEBasicTensor src_amax = get_tensor_param(nvfp4.data(), amax_kind);
+  const NVTEBasicTensor dst_amax = get_tensor_param(nvfp4_sw.data(), amax_kind);
   NVTE_CHECK_CUDA(cudaMemcpy(dst_amax.data_ptr, src_amax.data_ptr, sizeof(float),
                              cudaMemcpyDeviceToDevice));
   const size_t data_bytes = test::bytes(
@@ -196,7 +196,7 @@ Tensor make_fp8_block_scaling_operand(const std::string& name, const std::vector
                 scaling_mode);
   QuantizationConfigWrapper quant_config;
   quant_config.set_force_pow_2_scales(true);
-  nvte_quantize_v2(input_bf16.data(), fp8_bs.data(), quant_config, 0);
+  nvte_quantize(input_bf16.data(), fp8_bs.data(), quant_config, 0);
   NVTE_CHECK_CUDA(cudaDeviceSynchronize());
   return fp8_bs;
 }
@@ -291,7 +291,6 @@ struct GroupedGemmRefSetup {
   std::vector<Tensor> B_tensors;
   std::vector<Tensor> D_multi;
   std::vector<Tensor> workspaces;
-  bool use_split_accum = false;
 };
 
 inline GroupedGemmRefSetup make_grouped_gemm_ref(const TestParams& params) {
@@ -350,8 +349,6 @@ inline GroupedGemmRefSetup make_grouped_gemm_ref(const TestParams& params) {
                                   std::vector<size_t>{M, N}, params.output_dtype));
   }
 
-  // FP8 block scaling requires split accumulator (no fast accumulation).
-  s.use_split_accum = is_fp8_block_recipe(params.recipe);
 
   std::vector<NVTETensor> A_ptrs(s.num_gemms), B_ptrs(s.num_gemms), D_ptrs(s.num_gemms);
   std::vector<NVTETensor> workspace_ptrs(s.num_gemms, nullptr);
@@ -368,7 +365,7 @@ inline GroupedGemmRefSetup make_grouped_gemm_ref(const TestParams& params) {
   nvte_multi_tensor_gemm(A_ptrs.data(), B_ptrs.data(), D_ptrs.data(), bias_ptrs.data(),
                          gelu_ptrs.data(), static_cast<int>(s.num_gemms),
                          params.transa, params.transb, false, workspace_ptrs.data(),
-                         false, s.use_split_accum, 0, 0);
+                         false, 0, 0);
   NVTE_CHECK_CUDA(cudaDeviceSynchronize());
   return s;
 }
@@ -518,9 +515,6 @@ void run_grouped_gemm_case(const TestParams& params) {
   Tensor cublas_ws("cublas_ws", std::vector<size_t>{kCublasWorkspaceBytes}, DType::kByte);
 
   GroupedMatmulConfigWrapper grouped_config;
-  if (ref.use_split_accum) {
-    grouped_config.set_use_split_accumulator(true);
-  }
 
   nvte_grouped_gemm(grouped_A.get_handle(), params.transa, grouped_B.get_handle(), params.transb,
                     params.use_null_c ? nullptr : grouped_C->get_handle(), grouped_D.get_handle(),
@@ -588,9 +582,6 @@ void run_grouped_gemm_discrete_out_case(const TestParams& params) {
   Tensor cublas_ws("cublas_ws", std::vector<size_t>{kCublasWorkspaceBytes}, DType::kByte);
 
   GroupedMatmulConfigWrapper grouped_config;
-  if (ref.use_split_accum) {
-    grouped_config.set_use_split_accumulator(true);
-  }
 
   nvte_grouped_gemm_with_discrete_out(
       grouped_A.get_handle(), params.transa, grouped_B.get_handle(), params.transb,
@@ -677,9 +668,6 @@ void run_grouped_gemm_discrete_in_case(const TestParams& params) {
   for (size_t i = 0; i < num_gemms; ++i) A_list_ptrs.push_back(ref.A_tensors[i].data());
 
   GroupedMatmulConfigWrapper grouped_config;
-  if (ref.use_split_accum) {
-    grouped_config.set_use_split_accumulator(true);
-  }
 
   nvte_grouped_gemm_with_discrete_inputA(
       A_list_ptrs.data(), num_gemms, params.transa, grouped_B.get_handle(), params.transb,
@@ -743,7 +731,6 @@ void run_grouped_gemm_graph_case(const TestParams& params) {
   Tensor setup_ws("setup_ws", std::vector<size_t>{setup_ws_bytes}, DType::kByte);
   Tensor cublas_ws("cublas_ws", std::vector<size_t>{kCublasWorkspaceBytes}, DType::kByte);
   GroupedMatmulConfigWrapper grouped_config;
-  if (ref.use_split_accum) grouped_config.set_use_split_accumulator(true);
 
   cudaStream_t stream;
   NVTE_CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -816,7 +803,6 @@ void run_grouped_gemm_discrete_out_graph_case(const TestParams& params) {
   Tensor setup_ws("setup_ws", std::vector<size_t>{setup_ws_bytes}, DType::kByte);
   Tensor cublas_ws("cublas_ws", std::vector<size_t>{kCublasWorkspaceBytes}, DType::kByte);
   GroupedMatmulConfigWrapper grouped_config;
-  if (ref.use_split_accum) grouped_config.set_use_split_accumulator(true);
 
   cudaStream_t stream;
   NVTE_CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -913,7 +899,6 @@ void run_grouped_gemm_discrete_in_graph_case(const TestParams& params) {
   for (size_t i = 0; i < num_gemms; ++i) A_list_ptrs.push_back(ref.A_tensors[i].data());
 
   GroupedMatmulConfigWrapper grouped_config;
-  if (ref.use_split_accum) grouped_config.set_use_split_accumulator(true);
 
   cudaStream_t stream;
   NVTE_CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
