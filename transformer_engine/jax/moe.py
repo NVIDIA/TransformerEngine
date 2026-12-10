@@ -539,6 +539,27 @@ def record_ep_bootstrap_signature_for_moe(
     )
 
 
+_nondeterministic_remat_warned = False
+
+
+def _warn_if_nondeterministic_remat(*checkpoint_names) -> None:
+    """Warn once per process when checkpoint names are set on a non-deterministic EP group."""
+    global _nondeterministic_remat_warned
+    if _nondeterministic_remat_warned or all(name is None for name in checkpoint_names):
+        return
+    cfg = tex.ep._ep_config
+    if cfg is None or cfg.ep_size == 1 or cfg.deterministic:
+        return
+    _nondeterministic_remat_warned = True
+    warnings.warn(
+        "EP dispatch is non-deterministic (ep_bootstrap(deterministic=False)). Under a"
+        " selective remat policy, the recomputed dispatch rows may not match saved tensors,"
+        " giving wrong gradients. Use deterministic=True with selective remat.",
+        UserWarning,
+        stacklevel=3,
+    )
+
+
 def _te_ep_assert_compatible_bootstrap(
     num_experts: int,
     max_tokens_per_rank: int,
@@ -2367,6 +2388,9 @@ def moe(
         raise ValueError("SiTU requires use_cudnn_fusion=True")
     mesh_resource, quant_before_fsdp_ag = _resolve_moe_mesh_resource(
         mesh_resource, quant_before_fsdp_ag
+    )
+    _warn_if_nondeterministic_remat(
+        wi_0_checkpoint_name, wi_1_checkpoint_name, wo_checkpoint_name, dispatch_checkpoint_name
     )
     original_shape = x.shape
     if x.ndim not in (2, 3):

@@ -218,6 +218,7 @@ def ep_bootstrap(
         "max_tokens_per_rank": max_tokens_per_rank,
         "recv_capacity_per_rank": recv_capacity_per_rank,
         "hidden_dim": hidden_dim,
+        "deterministic": bool(deterministic),
     }
 
     # EP=1 is entirely local. Keep the same bootstrap contract and config so

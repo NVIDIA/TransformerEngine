@@ -23,10 +23,12 @@ Launch via tests/jax/multi_process_launch_ep.sh (one process per GPU).
 
 import ctypes
 import ctypes.util
+import importlib
 import os
 import re
 import sys
 import unittest
+import warnings
 from unittest import mock
 
 import jax
@@ -1407,12 +1409,29 @@ class TestEpNonDeterministic(TestEpScanHandleRelocation):
 
     DETERMINISTIC = False
     _TESTS = frozenset(
-        {"test_scan_no_remat_matches_reference", "test_scan_full_remat_matches_reference"}
+        {
+            "test_scan_no_remat_matches_reference",
+            "test_scan_full_remat_matches_reference",
+            "test_checkpoint_names_warn",
+        }
     )
 
     def setUp(self):
         if self._testMethodName not in self._TESTS:
             self.skipTest("covered by the deterministic classes")
+
+    def test_checkpoint_names_warn(self):
+        """moe() checkpoint names warn once on a non-deterministic group; no names stay silent."""
+        moe_module = importlib.import_module("transformer_engine.jax.moe")
+        with mock.patch.object(moe_module, "_nondeterministic_remat_warned", False):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                moe_module._warn_if_nondeterministic_remat(None, None, None, None)
+                self.assertEqual(caught, [])
+                moe_module._warn_if_nondeterministic_remat(None, None, None, "saved_dispatch")
+                moe_module._warn_if_nondeterministic_remat("wi_0", None, None, None)
+            self.assertEqual(len(caught), 1)
+            self.assertIn("non-deterministic", str(caught[0].message))
 
 
 # ── EP domain grouping (single-process; runs under plain pytest) ─────────────
