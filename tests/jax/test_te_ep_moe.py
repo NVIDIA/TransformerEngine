@@ -43,9 +43,10 @@ then tears down EP and runs all cuDNN cases in the same processes:
   main+aux grads stay finite) in two consolidated tests.
 """
 
-import math
 import importlib
+import math
 import os
+import re
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.5")
@@ -1341,6 +1342,82 @@ def test_ep_checkpoint_names(mesh, monkeypatch, make_block):
         assert np.all(np.isfinite(_to_global_numpy(_unwrap(grads["params"][name]), mesh)))
 
 
+def _forward_combine_count(executable):
+    return len(re.findall(r'custom_call_target="te_ep_combine_ffi"', executable.as_text()))
+
+
+@pytest.mark.parametrize(
+    "apply_topk_weights_early", [False, True], ids=["late_weighting", "early_weighting"]
+)
+def test_saved_wo_removes_recombine(mesh, make_block, use_cudnn_fusion, apply_topk_weights_early):
+    """Checkpointing wo_checkpoint_name saves post-combine output and avoids recombine in bwd."""
+    block = make_block(apply_topk_weights_early=apply_topk_weights_early)
+    x = _make_inputs(jax.random.PRNGKey(44))
+    variables, _, _, _ = _init_apply(block, mesh, x, jax.random.PRNGKey(45))
+    params = {name: _unwrap(variables["params"][name]) for name in ("gate_kernel", "wi", "wo")}
+
+    def loss_fn(params_arg, inputs):
+        router_info = RouterComputationInfo(
+            gate_kernel=params_arg["gate_kernel"],
+            num_experts_per_tok=TOPK,
+        )
+        output, _, _, _ = moe(
+            inputs,
+            router_info,
+            params_arg["wi"],
+            params_arg["wo"],
+            num_experts=NUM_EXPERTS,
+            apply_topk_weights_early=apply_topk_weights_early,
+            mesh_resource=EXPLICIT_MESH_RESOURCE,
+            input_axes=("batch", *([None] * (INPUT_RANK - 1))),
+            dtype=DTYPE,
+            wo_checkpoint_name="moe_mlpwo",
+            use_cudnn_fusion=use_cudnn_fusion,
+        )
+        return jnp.mean(output.astype(jnp.float32) ** 2)
+
+    saved = jax.checkpoint(
+        loss_fn, policy=jax.checkpoint_policies.save_only_these_names("moe_mlpwo")
+    )
+    recomputed = jax.checkpoint(loss_fn, policy=jax.checkpoint_policies.nothing_saveable)
+
+    with _ctx(mesh):
+        x_sh = _shard_inputs(x, mesh)
+        reference = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1)))
+        saved_exe = jax.jit(jax.value_and_grad(saved, argnums=(0, 1))).lower(params, x_sh).compile()
+        recomputed_exe = (
+            jax.jit(jax.value_and_grad(recomputed, argnums=(0, 1))).lower(params, x_sh).compile()
+        )
+        expected = reference(params, x_sh)
+        actual = saved_exe(params, x_sh)
+        control = recomputed_exe(params, x_sh)
+        jax.block_until_ready((expected, actual, control))
+
+    assert _forward_combine_count(saved_exe) == 1
+    assert _forward_combine_count(recomputed_exe) == 2
+
+    expected_leaves, expected_tree = jax.tree_util.tree_flatten(expected)
+    for result in (actual, control):
+        result_leaves, result_tree = jax.tree_util.tree_flatten(result)
+        assert result_tree == expected_tree
+        for actual_leaf, expected_leaf in zip(result_leaves, expected_leaves):
+            actual_np = _to_global_numpy(actual_leaf, mesh)
+            expected_np = _to_global_numpy(expected_leaf, mesh)
+            assert np.all(np.isfinite(actual_np))
+            np.testing.assert_allclose(
+                actual_np.astype(np.float32),
+                expected_np.astype(np.float32),
+                atol=1e-7,
+                rtol=1e-3,
+            )
+            actual_f64 = actual_np.astype(np.float64)
+            expected_f64 = expected_np.astype(np.float64)
+            ref_norm = np.linalg.norm(expected_f64.reshape(-1))
+            if ref_norm > 0:
+                err_norm = np.linalg.norm((actual_f64 - expected_f64).reshape(-1))
+                assert err_norm <= 1e-3 * ref_norm
+
+
 @pytest.mark.skipif(not is_mxfp8_supported, reason=mxfp8_reason)
 def test_explicitly_disabled_fusion_with_native_weights(
     mesh, monkeypatch, make_block, use_cudnn_fusion
@@ -1659,7 +1736,7 @@ class TestTeEpMoeCudnnCutedslFusion:
         for label in ("moe_mlpwi_0", "moe_mlpwi_1"):
             assert len(named_values[label]) == 5 * len(selected_calls)
             assert all(hasattr(value, "shape") for value in named_values[label])
-        assert len(named_values["moe_mlpwo"]) == len(selected_calls)
+        assert len(named_values["moe_mlpwo"]) == 2 * len(selected_calls)
         assert all(hasattr(value, "shape") for value in named_values["moe_mlpwo"])
         assert len(named_values["saved_dispatch"]) >= 2 * len(selected_calls)
         assert np.all(np.isfinite(_to_global_numpy(output, mesh)))
