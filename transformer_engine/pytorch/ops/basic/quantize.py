@@ -46,6 +46,16 @@ class Quantize(BasicOperation):
             return 1
         return 0
 
+    def get_input_quantizer(self) -> Optional[Quantizer]:
+        if self._quantize_forward:
+            return self.get_quantizer("forward", 0)
+        return None
+
+    def get_grad_output_quantizer(self) -> Optional[Quantizer]:
+        if self._quantize_backward:
+            return self.get_quantizer("backward", 0)
+        return None
+
     def op_forward(
         self,
         ctx: OperationContext,

@@ -18,6 +18,7 @@ from transformer_engine.common.recipe import Recipe
 from transformer_engine.pytorch.tensor.utils import clear_columnwise_cache, is_custom
 from transformer_engine.pytorch.device import te_device_type
 from .base import (
+    dequantize_unusable_grad_output,
     fill_userbuffers_buffer_for_all_gather,
     get_cublasmp_all_gather_output,
     check_ub_name_initialized,
@@ -27,10 +28,6 @@ from .base import (
     using_cublasmp_backend,
     quantize_weight,
     TransformerEngineBaseModule,
-    get_dummy_wgrad,
-    _2X_ACC_FPROP,
-    _2X_ACC_DGRAD,
-    _2X_ACC_WGRAD,
 )
 from ..quantization import FP8GlobalStateManager, QuantizerRole
 from ..utils import (
@@ -155,9 +152,6 @@ class LayerNormLinearFwdArgs:
     fp8: bool
     fp8_calibration: bool
     backward_override: Optional[str]
-    fprop_use_split_accumulator: bool
-    dgrad_use_split_accumulator: bool
-    wgrad_use_split_accumulator: bool
     debug: bool
 
     # --- Weight-workspace caching ---
@@ -248,8 +242,6 @@ class LayerNormLinearBwdArgs:
     # --- Numerical / dtype config ---
     activation_dtype: Optional[torch.dtype] = None
     fp8: bool = False
-    dgrad_use_split_accumulator: bool = _2X_ACC_DGRAD
-    wgrad_use_split_accumulator: bool = _2X_ACC_WGRAD
     backward_override: Optional[str] = None
     is_weight_param_quantized: bool = False
     debug: bool = False
@@ -557,9 +549,6 @@ def _layernorm_linear_forward_impl(
         if weight_quantizer is not None:
             weight_quantizer.calibrate(weight)
 
-    # Choose whether to use GEMM kernel with split accumulator
-    use_split_accumulator = args.fprop_use_split_accumulator
-
     # Configure output quantizer
     if output_quantizer is not None:
         output_quantizer.set_usage(rowwise=True, columnwise=False)
@@ -583,7 +572,6 @@ def _layernorm_linear_forward_impl(
         quantization_params=output_quantizer,
         out_dtype=activation_dtype,
         bias=bias_cast,
-        use_split_accumulator=use_split_accumulator,
         ub=ub_obj,
         ub_type=ub_type,
         extra_output=reduce_scatter_out,
@@ -791,8 +779,6 @@ def _layernorm_linear_setup_ctx(
     # Numerical / dtype config
     bwd_args.activation_dtype = fwd_args.activation_dtype
     bwd_args.fp8 = fp8
-    bwd_args.dgrad_use_split_accumulator = fwd_args.dgrad_use_split_accumulator
-    bwd_args.wgrad_use_split_accumulator = fwd_args.wgrad_use_split_accumulator
     bwd_args.backward_override = backward_override
     bwd_args.is_weight_param_quantized = is_weight_param_quantized
     bwd_args.debug = debug
@@ -996,6 +982,17 @@ def _layernorm_linear_backward_impl(
         # Note: Cast to expected dtype and perform tensor-parallel communication
         # --------------------------------------------------
 
+        # The wgrad path reuses args.grad_output, the grad output tensor
+        # before communication. A quantized one this backward cannot use is
+        # dequantized.
+        grad_output = dequantize_unusable_grad_output(
+            args,
+            grad_output,
+            args.grad_output_quantizer,
+            requires_wgrad=args.requires_wgrad,
+        )
+        args.grad_output = grad_output
+
         # Configure quantizer for grad output tensor
         # Note: dgrad GEMM requires row-wise usage, wgrad GEMM
         # requires column-wise usage
@@ -1103,9 +1100,6 @@ def _layernorm_linear_backward_impl(
         ):
             weight.update_usage(columnwise_usage=True)
 
-        # Choose whether to use GEMM kernel with split accumulator
-        use_split_accumulator = args.dgrad_use_split_accumulator
-
         # Update grad input quantizer
         if args.grad_input_quantizer is not None:
             args.grad_input_quantizer.set_usage(rowwise=True, columnwise=False)
@@ -1143,7 +1137,6 @@ def _layernorm_linear_backward_impl(
             quantization_params=args.grad_input_quantizer,
             out=gemm_out,
             out_dtype=args.activation_dtype,
-            use_split_accumulator=use_split_accumulator,
             ub=ub_obj_dgrad,
             ub_type=ub_type_dgrad,
             extra_output=reduce_scatter_out,
@@ -1286,9 +1279,6 @@ def _layernorm_linear_backward_impl(
                     args.grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
                     grad_output = args.grad_output_quantizer(grad_output)
 
-            # Figure out whether to use split accumulator
-            use_split_accumulator = args.wgrad_use_split_accumulator
-
             # Figure out whether to output wgrad GEMM directly into main grad
             if is_dist_weight:
                 # Distributed weight (e.g. GTP): accumulation happens downstream in finalize.
@@ -1322,7 +1312,6 @@ def _layernorm_linear_backward_impl(
                 "layout": "NT",
                 "out": main_grad if args.fuse_wgrad_accumulation else None,
                 "bias": (bias if (grad_bias is None and not args.fp8) else None),
-                "use_split_accumulator": use_split_accumulator,
                 "grad": True,
                 "ub": ub_obj_wgrad,
                 "ub_type": ub_type_wgrad,
@@ -1448,19 +1437,7 @@ def _layernorm_linear_backward_impl(
         # Handle custom DDP from mcore.
         if args.fuse_wgrad_accumulation and hasattr(origin_weight, "grad_added_to_main_grad"):
             origin_weight.grad_added_to_main_grad = True
-            # The dummy gradient must match the original autograd input.
-            if getattr(origin_weight, "zero_out_wgrad", False):
-                wgrad = get_dummy_wgrad(
-                    list(origin_weight.shape),
-                    origin_weight.dtype,
-                    zero=True,
-                )
-            else:
-                wgrad = get_dummy_wgrad(
-                    list(origin_weight.shape),
-                    origin_weight.dtype,
-                    zero_tensor=getattr(origin_weight, "zero_tensor_dummy_wgrad", False),
-                )
+            wgrad = None
         elif args.fuse_wgrad_accumulation:
             wgrad = None
     else:
@@ -2467,18 +2444,9 @@ class LayerNormLinear(TransformerEngineBaseModule):
             if cache_name is not None and not (use_compiled_op and is_first_microbatch):
                 weight_workspace = self._fp8_workspaces.get(cache_name)
 
-            fprop_use_split_accumulator = _2X_ACC_FPROP
-            dgrad_use_split_accumulator = _2X_ACC_DGRAD
-            wgrad_use_split_accumulator = _2X_ACC_WGRAD
             if self.fp8:
                 _recipe = FP8GlobalStateManager.get_fp8_recipe()
                 backward_override = _recipe.backward_override
-                if hasattr(_recipe, "fp8_gemm_fprop"):
-                    fprop_use_split_accumulator = _recipe.fp8_gemm_fprop.use_split_accumulator
-                if hasattr(_recipe, "fp8_gemm_dgrad"):
-                    dgrad_use_split_accumulator = _recipe.fp8_gemm_dgrad.use_split_accumulator
-                if hasattr(_recipe, "fp8_gemm_wgrad"):
-                    wgrad_use_split_accumulator = _recipe.fp8_gemm_wgrad.use_split_accumulator
             else:
                 backward_override = None
 
@@ -2544,9 +2512,6 @@ class LayerNormLinear(TransformerEngineBaseModule):
                 fp8=self.fp8,
                 fp8_calibration=self.fp8_calibration,
                 backward_override=backward_override,
-                fprop_use_split_accumulator=fprop_use_split_accumulator,
-                dgrad_use_split_accumulator=dgrad_use_split_accumulator,
-                wgrad_use_split_accumulator=wgrad_use_split_accumulator,
                 debug=debug,
                 # weight-workspace caching
                 is_first_microbatch=is_first_microbatch,

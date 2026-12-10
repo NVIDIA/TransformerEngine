@@ -35,6 +35,9 @@ PyTypeObject *Float8BlockwiseQuantizerClass = nullptr;
 PyTypeObject *NVFP4TensorPythonClass = nullptr;
 PyTypeObject *NVFP4TensorStoragePythonClass = nullptr;
 PyTypeObject *NVFP4QuantizerClass = nullptr;
+PyTypeObject *MXFP4TensorPythonClass = nullptr;
+PyTypeObject *MXFP4TensorStoragePythonClass = nullptr;
+PyTypeObject *MXFP4QuantizerClass = nullptr;
 PyTypeObject *GroupedTensorPythonClass = nullptr;
 PyTypeObject *GroupedTensorStoragePythonClass = nullptr;
 std::once_flag extension_init_flag;
@@ -103,6 +106,20 @@ void init_nvfp4_extensions() {
              "Internal error: could not initialize pyTorch NVFP4 extension.");
 }
 
+void init_mxfp4_extension() {
+  auto mxfp4_module = py::module_::import("transformer_engine.pytorch.tensor.mxfp4_tensor");
+  MXFP4QuantizerClass = reinterpret_cast<PyTypeObject *>(
+      PyObject_GetAttrString(mxfp4_module.ptr(), "MXFP4Quantizer"));
+  MXFP4TensorPythonClass =
+      reinterpret_cast<PyTypeObject *>(PyObject_GetAttrString(mxfp4_module.ptr(), "MXFP4Tensor"));
+  auto mxfp4_base_module =
+      py::module_::import("transformer_engine.pytorch.tensor.storage.mxfp4_tensor_storage");
+  MXFP4TensorStoragePythonClass = reinterpret_cast<PyTypeObject *>(
+      PyObject_GetAttrString(mxfp4_base_module.ptr(), "MXFP4TensorStorage"));
+  NVTE_CHECK(MXFP4TensorPythonClass != nullptr,
+             "Internal error: could not initialize pyTorch MXFP4 extension.");
+}
+
 void init_grouped_tensor_extension() {
   if (GroupedTensorPythonClass && GroupedTensorStoragePythonClass) return;
   auto grouped_tensor_module =
@@ -126,6 +143,7 @@ void init_extension() {
     init_mxfp8_extension();
     init_float8blockwise_extension();
     init_nvfp4_extensions();
+    init_mxfp4_extension();
     init_grouped_tensor_extension();
   });
 }
@@ -267,16 +285,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("A"), py::arg("transA"), py::arg("B"), py::arg("transB"), py::arg("D"),
         py::arg("quantizer"), py::arg("output_dtype"), py::arg("bias"), py::arg("bias_type"),
         py::arg("gelu"), py::arg("gelu_in"), py::arg("grad"), py::arg("workspace"),
-        py::arg("workspace_size"), py::arg("accumulate"), py::arg("use_split_accumulator"),
-        py::arg("comm_overlap") = nullptr, py::arg("comm_type") = std::nullopt,
-        py::arg("extra_output") = std::nullopt, py::arg("bulk_overlap") = false,
-        py::arg("alpha") = 1.0f, py::arg("beta") = std::nullopt);
+        py::arg("workspace_size"), py::arg("accumulate"), py::arg("comm_overlap") = nullptr,
+        py::arg("comm_type") = std::nullopt, py::arg("extra_output") = std::nullopt,
+        py::arg("bulk_overlap") = false, py::arg("alpha") = 1.0f, py::arg("beta") = std::nullopt);
   m.def("strided_batched_gemm", transformer_engine::pytorch::strided_batched_gemm,
         "Compute experimental strided batched GEMM", py::arg("A"), py::arg("transA"),
         py::arg("batch_dim_A"), py::arg("B"), py::arg("transB"), py::arg("batch_dim_B"),
         py::arg("D"), py::arg("batch_dim_D"), py::arg("workspace"), py::arg("accumulate"),
-        py::arg("use_split_accumulator"), py::arg("math_sm_count"), py::arg("alpha") = 1.0f,
-        py::arg("beta") = std::nullopt);
+        py::arg("math_sm_count"), py::arg("alpha") = 1.0f, py::arg("beta") = std::nullopt);
   /* GLU (sigmoid gate) */
   m.def("glu", transformer_engine::pytorch::glu, "GLU activation", py::arg("input"),
         py::arg("quantizer"));
@@ -484,19 +500,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::call_guard<py::gil_scoped_release>());
   m.def("nvfp4_fused_scale", &transformer_engine::pytorch::nvfp4_fused_scale,
         "Fused kernel: compute per-block decode scale, copy global amax, expand to row-level FP8",
-        py::arg("block_amax"), py::arg("global_amax"), py::arg("per_block_scale"),
-        py::arg("target_scale"), py::arg("target_amax"), py::arg("tile_rows"), py::arg("tile_cols"),
-        py::arg("rows_padded"), py::arg("block_len"),
-        py::arg("scale_dtype") = transformer_engine::DType::kFloat8E4M3,
-        py::call_guard<py::gil_scoped_release>());
-  m.def("nvfp4_multi_tensor_fused_scale",
-        &transformer_engine::pytorch::nvfp4_multi_tensor_fused_scale,
-        "Batched fused scale: compute per-block decode scale, copy global amax, expand to FP8 for "
-        "multiple tensors",
-        py::arg("block_amax_list"), py::arg("global_amax_list"), py::arg("per_block_scale_list"),
-        py::arg("target_scale_list"), py::arg("target_amax_list"), py::arg("tile_rows_list"),
-        py::arg("tile_cols_list"), py::arg("rows_padded_list"), py::arg("block_len"),
-        py::arg("scale_dtype") = transformer_engine::DType::kFloat8E4M3,
+        py::arg("block_amax"), py::arg("global_amax"), py::arg("target_scale"),
+        py::arg("target_amax"), py::arg("tile_rows"), py::arg("tile_cols"), py::arg("rows_padded"),
+        py::arg("block_len"), py::arg("scale_dtype") = transformer_engine::DType::kFloat8E4M3,
         py::call_guard<py::gil_scoped_release>());
   m.def("nvfp4_2d_multi_tensor_transpose",
         &transformer_engine::pytorch::nvfp4_2d_multi_tensor_transpose,
@@ -531,23 +537,38 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Compute partial amax from master weights for NVFP4 2D", py::arg("tensor"), py::arg("amax"),
         py::arg("h"), py::arg("w"), py::arg("start_offset"), py::arg("block_len") = 16,
         py::call_guard<py::gil_scoped_release>());
-  m.def("nvfp4_multi_tensor_compute_partial_amax",
-        &transformer_engine::pytorch::nvfp4_multi_tensor_compute_partial_amax,
-        "Batched compute partial and global amax from master weights for NVFP4 2D",
-        py::arg("master_weight_list"), py::arg("partial_amax_list"), py::arg("global_amax_list"),
-        py::arg("h_list"), py::arg("w_list"), py::arg("start_offset_list"),
-        py::arg("block_len") = 16, py::call_guard<py::gil_scoped_release>());
   m.def("nvfp4_2d_partial_cast", &transformer_engine::pytorch::nvfp4_2d_partial_cast,
         "Partial cast from master weights for NVFP4 2D", py::arg("inp"), py::arg("out"),
         py::arg("scale"), py::arg("global_scale"), py::arg("h"), py::arg("w"),
         py::arg("start_offset"), py::arg("block_len") = 16,
         py::arg("scale_dtype") = transformer_engine::DType::kFloat8E4M3,
         py::call_guard<py::gil_scoped_release>());
-  m.def("nvfp4_multi_tensor_2d_partial_cast",
-        &transformer_engine::pytorch::nvfp4_multi_tensor_2d_partial_cast,
-        "Batched partial cast from master weights for NVFP4 2D", py::arg("inp_list"),
-        py::arg("out_list"), py::arg("scale_list"), py::arg("global_scale_list"), py::arg("h_list"),
-        py::arg("w_list"), py::arg("start_offset_list"), py::arg("block_len") = 16,
+  m.def("nvfp4_2d_multi_tensor_partial_amax",
+        &transformer_engine::pytorch::nvfp4_2d_multi_tensor_partial_amax,
+        "NVFP4 2D tile amaxes of several partial shards, of the shards converted to cast_dtype",
+        py::arg("inp_list"), py::arg("amax_list"), py::arg("h_list"), py::arg("w_list"),
+        py::arg("start_offset_list"), py::arg("block_len") = 16,
+        py::arg("cast_dtype") = transformer_engine::DType::kFloat32,
+        py::call_guard<py::gil_scoped_release>());
+  m.def("nvfp4_2d_multi_tensor_global_amax",
+        &transformer_engine::pytorch::nvfp4_2d_multi_tensor_global_amax,
+        "Per-tensor global amax as the maximum of the (reduced) NVFP4 2D tile amaxes",
+        py::arg("block_amax_list"), py::arg("global_amax_list"),
+        py::call_guard<py::gil_scoped_release>());
+  m.def("nvfp4_2d_multi_tensor_fused_scale",
+        &transformer_engine::pytorch::nvfp4_2d_multi_tensor_fused_scale,
+        "Multi-tensor nvfp4_fused_scale, with the shapes taken from the tensors",
+        py::arg("block_amax_list"), py::arg("global_amax_list"), py::arg("target_scale_list"),
+        py::arg("target_amax_list"), py::arg("block_len") = 16,
+        py::arg("scale_dtype") = transformer_engine::DType::kFloat8E4M3,
+        py::call_guard<py::gil_scoped_release>());
+  m.def("nvfp4_2d_multi_tensor_partial_cast",
+        &transformer_engine::pytorch::nvfp4_2d_multi_tensor_partial_cast,
+        "NVFP4 2D partial cast of several shards, of the shards converted to cast_dtype",
+        py::arg("inp_list"), py::arg("out_list"), py::arg("scale_list"),
+        py::arg("global_scale_list"), py::arg("h_list"), py::arg("w_list"),
+        py::arg("start_offset_list"), py::arg("block_len") = 16,
+        py::arg("cast_dtype") = transformer_engine::DType::kFloat32,
         py::arg("scale_dtype") = transformer_engine::DType::kFloat8E4M3,
         py::call_guard<py::gil_scoped_release>());
   m.def("mxfp8_scaling_compute_partial_amax",

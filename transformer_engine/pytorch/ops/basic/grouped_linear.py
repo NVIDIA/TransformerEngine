@@ -21,11 +21,6 @@ from ...constants import DType, TE_DType
 from ...cpp_extensions import general_grouped_gemm, general_grouped_gemm_for_grouped_tensor
 from ...distributed import CudaRNGStatesTracker
 from ...module._common import WeightGradStore
-from ...module.base import (
-    _2X_ACC_FPROP,
-    _2X_ACC_DGRAD,
-    _2X_ACC_WGRAD,
-)
 from ...cpu_offload import is_cpu_offload_enabled, mark_activation_offload, start_offload
 from ...quantization import FP8GlobalStateManager, QuantizerRole
 from ...quantized_tensor import QuantizedTensorStorage
@@ -46,7 +41,7 @@ from ...utils import (
 )
 from .._common import (
     get_accumulate_flag_in_param,
-    get_dummy_wgrads_for_params,
+    mark_wgrads_accumulated,
     get_main_grad_from_param,
     is_quantized_tensor,
     maybe_autocast_dtype,
@@ -863,9 +858,6 @@ class GroupedLinear(BasicOperation):
             )
             weight_requires_grad = requires_grad and weight_requires_grad
 
-            # Configure the first group's input and grad output
-            # quantizers since they are exposed externally and may be
-            # used by other ops for early quantization
             input_quantizer = self.get_quantizer("forward", 0)
             grad_output_quantizer = self.get_quantizer("backward", 0)
             input_quantizer.set_usage(rowwise=True, columnwise=weight_requires_grad)
@@ -1383,7 +1375,6 @@ class GroupedLinear(BasicOperation):
             m_splits=split_sizes_int,
             bias=bs if use_gemm_bias else None,
             use_bias=use_gemm_bias,
-            use_split_accumulator=_2X_ACC_FPROP,
             single_output=True,
         )
 
@@ -1564,7 +1555,6 @@ class GroupedLinear(BasicOperation):
             grouped_x,
             grouped_out,
             layout="TN",
-            use_split_accumulator=_2X_ACC_FPROP,
             bias=grouped_bias,
             bias_scale=bias_scale,
         )
@@ -1749,7 +1739,6 @@ class GroupedLinear(BasicOperation):
                 ctx.dtype,
                 layout="NN",
                 m_splits=split_sizes_int,
-                use_split_accumulator=_2X_ACC_DGRAD,
                 single_output=True,
             )
 
@@ -1767,7 +1756,6 @@ class GroupedLinear(BasicOperation):
                     out_dtype=ctx.dtype,
                     layout="NT",
                     m_splits=split_sizes_int,
-                    use_split_accumulator=_2X_ACC_WGRAD,
                     accumulate=accumulate_into_main_grad,
                 )
                 self.wgrad_store.put([xs, dys, grad_weights], grouped_gemm_wgrad)
@@ -1780,7 +1768,6 @@ class GroupedLinear(BasicOperation):
                     ctx.dtype,
                     layout="NT",
                     m_splits=split_sizes_int,
-                    use_split_accumulator=_2X_ACC_WGRAD,
                     accumulate=accumulate_into_main_grad,
                 )
 
@@ -1788,16 +1775,15 @@ class GroupedLinear(BasicOperation):
             clear_tensor_data(*xs)
 
         # Distributed weights: finalize (e.g. reduce-scatter) the freshly computed wgrads per shard.
-        # Return discarded (see finalize_weight_grads); the dummy is returned below instead.
+        # The fused path records the wgrad in main_grad and returns None to autograd.
         if ctx.weight_requires_grad and is_dist_weight:
             assert not delay_wgrad, "delayed wgrad unsupported with distributed weights."
             finalize_weight_grads(weights, grad_weights)
         # Megatron-LM wgrad fusion: regardless of overwrite vs. accumulate,
-        # signal that ``main_grad`` already carries the wgrad and replace
-        # ``.grad`` with a dummy so DDP/FSDP hooks won't add ``.grad`` into
-        # ``main_grad`` again.
+        # signal that ``main_grad`` already carries the wgrad and return None
+        # so DDP/FSDP hooks do not add a parameter grad again.
         if ctx.weight_requires_grad and (is_dist_weight or self._accumulate_into_main_grad):
-            final_weight_grads = get_dummy_wgrads_for_params(weights)
+            final_weight_grads = mark_wgrads_accumulated(weights)
         elif ctx.weight_requires_grad and delay_wgrad:
             final_weight_grads = [None] if self.single_grouped_weight else [None] * num_groups
 
@@ -1972,7 +1958,6 @@ class GroupedLinear(BasicOperation):
                 grouped_dy,
                 grouped_grad_input,
                 layout="NN",
-                use_split_accumulator=_2X_ACC_DGRAD,
             )
 
         # params init for wgrad GEMM
@@ -2040,7 +2025,6 @@ class GroupedLinear(BasicOperation):
                 general_grouped_gemm_for_grouped_tensor,
                 layout="NT",
                 accumulate=accumulate_into_main_grad,
-                use_split_accumulator=_2X_ACC_WGRAD,
             )
             if delay_wgrad:
                 self.wgrad_store.put([grouped_x, grouped_dy, wgrad_output], wgrad_gemm)
@@ -2048,16 +2032,15 @@ class GroupedLinear(BasicOperation):
                 wgrad_gemm(grouped_x, grouped_dy, wgrad_output)
 
         # Distributed weights: finalize (e.g. reduce-scatter) the freshly computed wgrads per shard.
-        # Return discarded (see finalize_weight_grads); the dummy is returned below instead.
+        # The fused path records the wgrad in main_grad and returns None to autograd.
         if ctx.weight_requires_grad and is_dist_weight:
             assert not delay_wgrad, "delayed wgrad unsupported with distributed weights."
             finalize_weight_grads(weights, final_weight_grads)
         # Megatron-LM wgrad fusion: regardless of overwrite vs. accumulate,
-        # signal that ``main_grad`` already carries the wgrad and replace
-        # ``.grad`` with a dummy so DDP/FSDP hooks won't add ``.grad`` into
-        # ``main_grad`` again.
+        # signal that ``main_grad`` already carries the wgrad and return None
+        # so DDP/FSDP hooks do not add a parameter grad again.
         if ctx.weight_requires_grad and (is_dist_weight or self._accumulate_into_main_grad):
-            final_weight_grads = get_dummy_wgrads_for_params(weights)
+            final_weight_grads = mark_wgrads_accumulated(weights)
         elif ctx.weight_requires_grad and delay_wgrad:
             final_weight_grads = [None] if self.single_grouped_weight else [None] * num_groups
 
