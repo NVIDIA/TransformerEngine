@@ -11,7 +11,7 @@ specialized kernel is eligible for to that kernel and falls back to this one oth
 from typing import Optional
 
 import cutlass
-from cutlass import cute
+from cutlass import cute, pipeline
 from cutlass import (
     BFloat16,
     Float8E4M3FN,
@@ -308,8 +308,8 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
 
     Each thread block processes a CHUNK_DIM_Y x CHUNK_DIM_X _chunk_ of the input tensor as a grid
     of TILE_DIM x TILE_DIM _tiles_, walked sequentially with PREFETCH_STAGES tiles in flight
-    beyond the current one: TMA loads a tile to SMEM, the CTA quantizes it into staged SMEM
-    output buffers, and TMA stores those while the next tile loads.
+    beyond the current one: TMA loads a tile to SMEM through a PipelineTmaAsync, the CTA
+    quantizes it into staged SMEM output buffers, and TMA stores those while the next tile loads.
 
     The thread arrangements are the CUDA kernel's. Rowwise, a thread owns one whole scaling
     block (16 row-adjacent elements) per iteration, making the block amax an intra-thread
@@ -495,7 +495,8 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
 
             @cute.struct
             class SharedStorage:  # pylint: disable=missing-class-docstring
-                mbar_storage: cute.struct.MemRange[cute.Int64, self.NUM_BUFFERS]
+                # Full and empty mbarriers of the input pipeline.
+                mbar_storage: cute.struct.MemRange[cute.Int64, 2 * self.NUM_BUFFERS]
                 sX: cute.struct.Align[
                     cute.struct.MemRange[BFloat16, TILE * TILE * self.NUM_BUFFERS], 128
                 ]
@@ -518,7 +519,8 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
 
             @cute.struct
             class SharedStorage:  # pylint: disable=missing-class-docstring
-                mbar_storage: cute.struct.MemRange[cute.Int64, self.NUM_BUFFERS]
+                # Full and empty mbarriers of the input pipeline.
+                mbar_storage: cute.struct.MemRange[cute.Int64, 2 * self.NUM_BUFFERS]
                 sX: cute.struct.Align[
                     cute.struct.MemRange[BFloat16, TILE * TILE * self.NUM_BUFFERS], 128
                 ]
@@ -593,31 +595,30 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         if warp_idx == 0:
             cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_in)
 
-        # Initialize mbarriers for TMA G2S input tensor copy
-        mbar = storage.mbar_storage.data_ptr()
-        if warp_idx == 0:
-            with cute.arch.elect_one():
-                for b in cutlass.range_constexpr(self.NUM_BUFFERS):
-                    cute.arch.mbarrier_init(mbar + b, 1)
-                # release mbarrier_init from elected thread to all threads in cluster (here: CTA)
-                cute.arch.mbarrier_init_fence()
-        cute.arch.sync_threads()  # acquire mbarrier_init by CTA (cluster)
+        # Input pipeline: warp 0 loads tiles by TMA into the NUM_BUFFERS input buffers and every
+        # warp reads them. Only its full barriers are used: the loop's syncthreads already orders
+        # every read of a buffer before its refill, so the producer skips the empty-barrier wait
+        # (see load_tile) and consumers never release. create() initializes the mbarriers and
+        # syncs the CTA.
+        input_pipeline = pipeline.PipelineTmaAsync.create(
+            barrier_storage=storage.mbar_storage.data_ptr(),
+            num_stages=self.NUM_BUFFERS,
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, self.THREADS),
+            tx_count=TILE * TILE * 2,  # each load is a TILE x TILE x bf16 (2 bytes) tile
+        )
+        producer_state = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Producer, self.NUM_BUFFERS
+        )
+        consumer_state = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Consumer, self.NUM_BUFFERS
+        )
 
-        # Prefetch NUM_BUFFERS=PREFETCH_STAGES tiles + the first tile to process
-        tx_count = TILE * TILE * 2  # each load is a TILE x TILE x bf16 (2 bytes) tile
+        # Fill the pipeline: the first tile to process plus PREFETCH_STAGES more.
         if warp_idx == 0:
             for s in cutlass.range_constexpr(self.NUM_BUFFERS):
-                tile_coord = (
-                    bidy * self.STAGES_Y + s // self.STAGES_X,
-                    bidx * self.STAGES_X + s % self.STAGES_X,
-                )
-                with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive_and_expect_tx(mbar + s, tx_count)
-                cute.copy(
-                    tma_atom_in,
-                    tXgX[(None, tile_coord)],
-                    tXsX[(None, s)],
-                    tma_bar_ptr=mbar + s,
+                producer_state = self.load_tile(
+                    input_pipeline, producer_state, tma_atom_in, tXgX, tXsX, bidx, bidy, s
                 )
 
         # Compute global encode scales from supplied amax
@@ -651,11 +652,10 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         for stage in cutlass.range_constexpr(self.STAGES):
             stage_y = stage // self.STAGES_X
             stage_x = stage % self.STAGES_X
-            parity = (stage // self.NUM_BUFFERS) % 2
-            buf = stage % self.NUM_BUFFERS
 
-            # Wait for TMA G2S tile load to complete
-            cute.arch.mbarrier_wait(mbar + buf, parity)
+            # Wait for this tile's load; its input buffer also indexes the staged outputs.
+            input_pipeline.consumer_wait(consumer_state)
+            buf = consumer_state.index
 
             # This stage's input tile, its staged outputs, and its tiles of the chunk's scales.
             sX_tile = sX[(None, None), buf]
@@ -728,22 +728,19 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
                     )
                 cute.arch.cp_async_bulk_commit_group()
 
-                # Refill the buffer this stage just consumed: every thread's reads of it
-                # finished before the syncthreads above.
+                # Refill the input buffer this stage just consumed.
                 if cutlass.const_expr(stage + self.NUM_BUFFERS < self.STAGES):
-                    next_stage = stage + self.NUM_BUFFERS
-                    tile_coord = (
-                        bidy * self.STAGES_Y + next_stage // self.STAGES_X,
-                        bidx * self.STAGES_X + next_stage % self.STAGES_X,
-                    )
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive_and_expect_tx(mbar + buf, tx_count)
-                    cute.copy(
+                    producer_state = self.load_tile(
+                        input_pipeline,
+                        producer_state,
                         tma_atom_in,
-                        tXgX[(None, tile_coord)],
-                        tXsX[(None, buf)],
-                        tma_bar_ptr=mbar + buf,
+                        tXgX,
+                        tXsX,
+                        bidx,
+                        bidy,
+                        stage + self.NUM_BUFFERS,
                     )
+            consumer_state.advance()
 
         ## Epilogue: flush the chunk's staged scales with predicated stores. The last stage's
         ## syncthreads ordered every thread's scale writes before this point. This is the one
@@ -771,6 +768,38 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
 
         # Wait for in-flight TMA stores before the kernel returns.
         cute.arch.cp_async_bulk_wait_group(0, read=False)
+
+    @cute.jit
+    def load_tile(
+        self,
+        input_pipeline: pipeline.PipelineTmaAsync,
+        producer_state: pipeline.PipelineState,
+        tma_atom_in: cute.CopyAtom,
+        tXgX: cute.Tensor,  # TMA-partitioned GMEM input tiles
+        tXsX: cute.Tensor,  # TMA-partitioned SMEM input buffers
+        bidx: Int32,
+        bidy: Int32,
+        stage: cutlass.Constexpr[int],  # chunk-relative tile index
+    ):
+        """Load one tile of this CTA's chunk into the next free input buffer (warp 0 only).
+        Returns the advanced producer state, which the caller rebinds so the DSL carries it out of
+        the warp-0 branch."""
+        # The buffer is known free: unused before the prologue, and every thread's reads of it
+        # finished before the main loop's syncthreads that precedes a refill.
+        input_pipeline.producer_acquire(producer_state, try_acquire_token=True)
+        tile_coord = (
+            bidy * self.STAGES_Y + stage // self.STAGES_X,
+            bidx * self.STAGES_X + stage % self.STAGES_X,
+        )
+        cute.copy(
+            tma_atom_in,
+            tXgX[(None, tile_coord)],
+            tXsX[(None, producer_state.index)],
+            tma_bar_ptr=input_pipeline.producer_get_barrier(producer_state),
+        )
+        input_pipeline.producer_commit(producer_state)
+        producer_state.advance()
+        return producer_state
 
     @cute.jit
     def flush_scales(
