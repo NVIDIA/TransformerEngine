@@ -658,6 +658,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("grad_input") = std::nullopt);
 
   // Misc
+  m.def(
+      "is_non_tn_fp8_gemm_supported", []() { return nvte_is_non_tn_fp8_gemm_supported() != 0; },
+      "Check ordinary per-tensor FP8 layout support for the current device and cuBLASLt",
+      py::call_guard<py::gil_scoped_release>());
   m.def("get_cublasLt_version", &transformer_engine::pytorch::get_cublasLt_version,
         "Get cublasLt version", py::call_guard<py::gil_scoped_release>());
   m.def("get_cublasLt_build_version", &nvte_get_cublaslt_build_version,

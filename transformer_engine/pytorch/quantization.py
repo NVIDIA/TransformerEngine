@@ -166,10 +166,22 @@ def _compute_fp8_support() -> Tuple[bool, str]:
 
 
 def _compute_mxfp8_support() -> Tuple[bool, str]:
-    """Return if fp8 support is available"""
-    if get_device_compute_capability() >= (12, 0):
-        return False, "MXFP8 (for all gemm layouts) is not supported on 12.0+ architectures yet."
-    if get_device_compute_capability() >= (10, 0):  # blackwell and above
+    """Check the device and runtime requirements for the MXFP8BlockScaling recipe."""
+    capability = get_device_compute_capability()
+    if capability in ((12, 0), (12, 1)):
+        version = tex.get_cublasLt_version()
+        if version >= 130600:
+            return True, ""
+        return (
+            False,
+            (
+                "MXFP8 TN/NN/NT GEMMs on SM120/SM121 require cuBLASLt 13.6 or newer "
+                f"(loaded version: {version}). Upgrade cuBLASLt or use Float8CurrentScaling."
+            ),
+        )
+    if capability >= (12, 0):
+        return False, "MXFP8 is not supported on this compute capability yet."
+    if capability >= (10, 0):  # blackwell and above
         return True, ""
     return False, "Device compute capability 10.0 or higher required for MXFP8 execution."
 
@@ -211,7 +223,7 @@ def check_fp8_support() -> Tuple[bool, str]:
 
 @torch.compiler.assume_constant_result
 def check_mxfp8_support() -> Tuple[bool, str]:
-    """Return if MXFP8 support is available."""
+    """Return MXFP8BlockScaling recipe availability and a reason if unavailable."""
     global _MXFP8_SUPPORT
     if _MXFP8_SUPPORT is None:
         _MXFP8_SUPPORT = _compute_mxfp8_support()
@@ -311,11 +323,14 @@ def get_default_fp8_recipe() -> Recipe:
         "their construction is not traceable. "
         "Pass an explicit recipe to te.autocast() instead."
     )
+    if get_device_compute_capability() >= (12, 0):
+        # Keep the established SM12x default separate from MXFP8 availability.
+        # pylint: disable-next=fixme
+        # TODO: Evaluate making MXFP8BlockScaling the default on supported SM12x
+        # systems, as on other MXFP8-capable architectures.
+        return Float8CurrentScaling()
     if check_mxfp8_support()[0]:
         return MXFP8BlockScaling()
-    if get_device_compute_capability() >= (12, 0):
-        # This is a temporary restriction until MXFP8 is supported for all gemm layouts.
-        return Float8CurrentScaling()
     return DelayedScaling()
 
 
@@ -398,7 +413,10 @@ def is_fp8_available(return_reason: bool = False) -> Union[bool, Tuple[bool, str
 
 def is_mxfp8_available(return_reason: bool = False) -> Union[bool, Tuple[bool, str]]:
     """
-    Determine if support is available for the MXFP8 recipe.
+    Determine whether the ``MXFP8BlockScaling`` recipe is available.
+
+    This check is based on support for the TN, NN, and NT GEMMs used in training.
+    Native GPU-offset grouped GEMM has separate requirements.
 
     Parameters
     ----------

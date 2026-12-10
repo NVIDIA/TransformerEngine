@@ -51,6 +51,7 @@ from transformer_engine.common.CuTeDSL.utils import (
     truncate_f32_bf16,
     truncate_f32_f16,
     fabs_f32,
+    warp_max_f32,
     exp2f_rcp,
     pack_f32x2,
     unpack_i64_to_i32x2,
@@ -1471,7 +1472,7 @@ class MXFP8QuantizeGeneralG2SKernel(MXFP8QuantizeKernelBase):
         per_thread_amax: Float32,
     ):
         # Reduce and get the per-warp amax.
-        warp_amax = cute.arch.warp_redux_sync(per_thread_amax, kind="fmax")
+        warp_amax = warp_max_f32(per_thread_amax)
         # Write the per-warp amax to shared memory
         lane_idx = tidx % 32
         if lane_idx == 0:

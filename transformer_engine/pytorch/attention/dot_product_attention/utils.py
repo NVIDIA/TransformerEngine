@@ -187,6 +187,7 @@ class FlashAttentionUtils:
     v4_version_required = PkgVersion("4.0.0b26")
     v4_0_0_beta31 = PkgVersion("4.0.0b31")
     v4_0_0_beta33 = PkgVersion("4.0.0b33")
+    v4_0_0_beta35 = PkgVersion("4.0.0b35")
     quack_version: Optional[PkgVersion] = None
     cutlass_dsl_version: Optional[PkgVersion] = None
     use_v4 = False
@@ -573,6 +574,7 @@ def get_attention_backend(
     cp_size_a2a = attention_params.cp_size_a2a
     deterministic = attention_params.deterministic
     is_training = attention_params.is_training
+    requires_backward = attention_params.requires_backward
     fp8 = attention_params.fp8
     fp8_meta = attention_params.fp8_meta
     inference_params = attention_params.inference_params
@@ -841,10 +843,21 @@ def get_attention_backend(
         if use_flash_attention_2 and FlashAttentionUtils.is_installed:
             logger.debug("Disabling FlashAttention 2 for num_splits")
             use_flash_attention_2 = False
-        # FA4 SplitKV is only supported on SM100+
-        if use_flash_attention_4 and device_compute_capability < (10, 0):
+        # SM12x FA4 uses one split. Beta 35+ also resolves auto requests to one split.
+        fa4_sm12x_unsupported_splits = is_sm12x and (
+            num_splits is None
+            or num_splits > 1
+            or FlashAttentionUtils.fa4_version < FlashAttentionUtils.v4_0_0_beta35
+        )
+        if use_flash_attention_4 and (
+            device_compute_capability < (10, 0) or fa4_sm12x_unsupported_splits
+        ):
             if FlashAttentionUtils.v4_is_installed:
-                logger.debug("Disabling FlashAttention 4 for num_splits on SM < 100")
+                logger.debug(
+                    "Disabling FlashAttention 4 for num_splits=%s on SM%d%d",
+                    num_splits,
+                    *device_compute_capability,
+                )
             use_flash_attention_4 = False
         if use_fused_attention:
             logger.debug("Disabling FusedAttention for num_splits")
@@ -970,12 +983,14 @@ def get_attention_backend(
     # Flash v4 | FP16/BF16      | TODO            | sm80+        | bshd,sbhd,thd | TODO
     # Unfused  | FP32/FP16/BF16 | non-paged/paged | all          | bshd,sbhd,thd | >= 1
     if inference_params is not None:
-        # Temporarily disabling fused attention for kv caching for sm89/sm12x irrespective of
-        # cuDNN version until the cuDNN bug is resolved.
-        if device_compute_capability == (8, 9) or is_sm12x:
-            logger.debug("Disabling FusedAttention for KV caching for sm89/sm12x")
+        # SM120 is qualified on cuDNN 9.28+. Keep older stacks, Ada, and
+        # unqualified SM12x devices on their existing fallback paths.
+        if device_compute_capability == (8, 9) or (
+            is_sm12x and (device_compute_capability != (12, 0) or cudnn_version < (9, 28, 0))
+        ):
+            logger.debug("Disabling FusedAttention for KV caching on this device/cuDNN stack")
             use_fused_attention = False
-        # Temporarily disable FlashAttention for KV caching on sm12x
+        # Flash KV-cache remains unqualified on the SM12x family.
         if is_sm12x:
             logger.debug("Disabling FlashAttention for KV caching for sm12x")
             use_flash_attention = False
@@ -1201,6 +1216,23 @@ def get_attention_backend(
                 use_flash_attention_4 = False
 
     # Filter: QKV layout
+    # FA4's SM12x varlen backward can write grouped K/V gradients at the wrong offsets.
+    # TODO(KshitijLakhani): Requalify FA4 with the fix in flash-attention PR #2814.
+    requires_grouped_query_backward = (
+        attention_params.requires_backward and num_heads != num_gqa_groups
+    )
+    if (
+        is_sm12x
+        and use_flash_attention_4
+        and FlashAttentionUtils.v4_is_installed
+        and requires_grouped_query_backward
+    ):
+        uses_varlen = "thd" in (q_format, kv_format) or (
+            "padding" in attn_mask_type and not context_parallel
+        )
+        if uses_varlen:
+            logger.debug("Disabling FlashAttention 4 varlen GQA/MQA backward on SM12x")
+            use_flash_attention_4 = False
     if "thd" in (q_format, kv_format):
         if pad_between_seqs:
             if (  # pylint: disable=too-many-boolean-expressions
@@ -1226,6 +1258,22 @@ def get_attention_backend(
 
     # Filter: Dropout
     if attention_dropout != 0.0:
+        if (
+            use_flash_attention_2
+            and device_compute_capability[0] == 12
+            and head_dim_qk > 192
+            and is_training
+            and requires_backward
+        ):
+            # FA2's large-head dropout backward exceeds SM12x shared memory
+            # and can return without writing gradients (flash-attention #3053).
+            logger.debug(
+                "Disabling FlashAttention 2 dropout backward for head dimension %d. "
+                "The kernel exceeds the SM12x shared-memory limit and can leave gradients "
+                "unwritten.",
+                head_dim_qk,
+            )
+            use_flash_attention_2 = False
         if use_flash_attention_3 and FlashAttentionUtils.v3_is_installed:
             logger.debug("Disabling FlashAttention 3 for dropout")
             use_flash_attention_3 = False
@@ -1261,6 +1309,21 @@ def get_attention_backend(
                     softmax_type,
                 )
                 use_unfused_attention = False
+        if use_fused_attention and q_format == "thd" and requires_backward and is_sm12x:
+            if context_parallel:
+                logger.debug("Disabling FusedAttention for unqualified THD sink backward with CP")
+                use_fused_attention = False
+            # cuDNN 9.26.0 regressed dSink with ragged Q/O and padded Stats.
+            # A nonzero first ragged offset can also affect batch size 1.
+            # pylint: disable-next=fixme
+            # TODO(KshitijLakhani): Qualify the cuDNN fix and cap the affected version range.
+            elif cudnn_version >= (9, 26, 0):
+                logger.debug(
+                    "Disabling FusedAttention for THD sink backward on SM12x with cuDNN %s "
+                    "due to incorrect sink gradients with padded Stats",
+                    cudnn_version,
+                )
+                use_fused_attention = False
         if context_parallel and cp_comm_type != "a2a":
             logger.debug(
                 "Disabling FusedAttention for context parallelism with softmax_type = %s and"

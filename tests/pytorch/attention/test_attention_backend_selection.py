@@ -223,6 +223,84 @@ def test_sm12x_fused_backend_restrictions(monkeypatch, capability, case):
 
 
 @pytest.mark.parametrize(
+    "capability,head_dim,dropout,training,backward,expected",
+    [
+        ((12, 0), 192, 0.1, True, True, True),
+        ((12, 0), 224, 0.1, True, True, False),
+        ((12, 0), 256, 0.1, True, True, False),
+        ((12, 0), 256, 0.0, True, True, True),
+        ((12, 0), 256, 0.1, True, False, True),
+        ((12, 0), 256, 0.1, False, True, True),
+        ((12, 1), 192, 0.1, True, True, True),
+        ((12, 1), 256, 0.1, True, True, False),
+        ((8, 0), 256, 0.1, True, True, True),
+        ((9, 0), 256, 0.1, True, True, True),
+        ((10, 0), 256, 0.1, True, True, True),
+    ],
+)
+def test_fa2_sm12x_large_head_dropout_selection(
+    monkeypatch, capability, head_dim, dropout, training, backward, expected
+):
+    monkeypatch.setenv("NVTE_FLASH_ATTN_V2", "1")
+    monkeypatch.setenv("NVTE_FLASH_ATTN_V4", "0")
+    monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
+    monkeypatch.setattr(dpa_utils, "get_device_compute_capability", lambda device: capability)
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "is_installed", True)
+    params = dpa_utils.AttentionParams(
+        device=torch.device("cuda:0"),
+        qkv_dtype=torch.bfloat16,
+        qkv_layout="bshd_bshd_bshd",
+        head_dim_qk=head_dim,
+        head_dim_v=head_dim,
+        attn_mask_type="causal",
+        attention_dropout=dropout,
+        is_training=training,
+        requires_backward=backward,
+        deterministic=False,
+    )
+    flash, _, fused, _, unfused, available = dpa_utils.get_attention_backend(params)
+    assert bool(flash) is expected
+    assert not fused
+    assert bool(unfused) is (not expected)
+    assert bool(available[0]) is expected
+
+
+@pytest.mark.parametrize("head_dim", [224, 256])
+def test_sm12x_large_head_dropout_uses_correct_fallback(monkeypatch, head_dim):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("Requires an SM12x GPU")
+    if not dpa_utils.FlashAttentionUtils.is_installed:
+        pytest.skip("Requires FlashAttention 2")
+    monkeypatch.setenv("NVTE_FLASH_ATTN_V2", "1")
+    monkeypatch.setenv("NVTE_FLASH_ATTN_V4", "0")
+    monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
+    inputs = [
+        torch.randn(1, 128, 4, head_dim, device="cuda", dtype=torch.bfloat16) for _ in range(3)
+    ]
+    upstream = torch.randn(1, 128, 4 * head_dim, device="cuda", dtype=torch.bfloat16)
+    results = []
+    for allow_flash in (False, True):
+        monkeypatch.setenv("NVTE_FLASH_ATTN", str(int(allow_flash)))
+        dpa_module._attention_backends["backend_selection_requires_update"] = True
+        qkv = [x.detach().clone().requires_grad_() for x in inputs]
+        attention = DotProductAttention(
+            num_attention_heads=4,
+            kv_channels=head_dim,
+            qkv_format="bshd",
+            attn_mask_type="causal",
+            attention_dropout=0.1,
+        ).cuda()
+        torch.cuda.manual_seed(1234)
+        output = attention(*qkv)
+        output.backward(upstream)
+        assert dpa_module._attention_backends["use_unfused_attention"]
+        results.append((output.detach(), *(x.grad for x in qkv)))
+    for observed, reference in zip(results[1], results[0]):
+        assert torch.isfinite(observed).all()
+        torch.testing.assert_close(observed, reference, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
     "version,backward,expect_flash",
     [
         pytest.param("4.0.0b30", False, False, id="b30-forward"),
@@ -260,6 +338,101 @@ def test_fa4_d256_seqused_backend_selection(monkeypatch, version, backward, expe
     assert bool(available[0]) is expected
 
 
+@pytest.mark.parametrize(
+    "capability,layout,mask,padded,backward,kv_heads,cp,expected",
+    [
+        pytest.param((12, 0), "thd", "padding", False, True, 4, False, False, id="compact-gqa"),
+        pytest.param((12, 0), "thd", "padding", True, True, 4, False, False, id="padded-gqa"),
+        pytest.param((12, 1), "thd", "padding", False, True, 1, False, False, id="sm121-mqa"),
+        pytest.param((12, 0), "bshd", "padding", False, True, 4, False, False, id="bshd-varlen"),
+        pytest.param((12, 0), "thd", "padding", True, False, 4, False, True, id="forward-only"),
+        pytest.param((12, 0), "thd", "padding", True, True, 8, False, True, id="mha"),
+        pytest.param((12, 0), "bshd", "causal", False, True, 4, False, True, id="fixed-length"),
+        pytest.param((12, 0), "bshd", "causal", False, True, 4, True, True, id="fixed-length-cp"),
+        pytest.param((10, 0), "thd", "padding", True, True, 4, False, True, id="sm100"),
+    ],
+)
+def test_fa4_sm12x_varlen_gqa_backend_selection(
+    monkeypatch, capability, layout, mask, padded, backward, kv_heads, cp, expected
+):
+    """Reject only FA4 varlen grouped-query backward on SM12x."""
+    monkeypatch.setattr(dpa_utils, "get_device_compute_capability", lambda device: capability)
+    monkeypatch.setattr(dpa_utils, "get_cudnn_version", lambda: (9, 29, 0))
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "v4_is_installed", True)
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "fa4_version", PkgVersion("4.0.0b33"))
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "v4_validate_head_dims", None)
+    params = dpa_utils.AttentionParams(
+        device=torch.device("cuda:0"),
+        qkv_dtype=torch.bfloat16,
+        qkv_layout="_".join([layout] * 3),
+        batch_size=2,
+        num_heads=8,
+        num_gqa_groups=kv_heads,
+        head_dim_qk=64,
+        head_dim_v=64,
+        max_seqlen_q=32,
+        max_seqlen_kv=32,
+        num_tokens_q=48,
+        num_tokens_kv=48,
+        attn_mask_type=mask,
+        pad_between_seqs=padded,
+        context_parallel=cp,
+        cp_size=2 if cp else 1,
+        deterministic=False,
+        is_training=False,
+        requires_backward=backward,
+    )
+    flash, _, _, _, _, available = dpa_utils.get_attention_backend(params)
+    assert bool(flash) is expected
+    assert bool(available[0]) is expected
+
+
+@pytest.mark.parametrize(
+    "capability, version, expected",
+    [
+        ((12, 0), (9, 27, 0), False),
+        ((12, 0), (9, 28, 0), True),
+        ((12, 1), (9, 28, 0), False),
+        ((8, 9), (9, 28, 0), False),
+    ],
+)
+def test_sm12x_fused_kv_cache_version_policy(monkeypatch, capability, version, expected):
+    from transformer_engine.pytorch.attention.inference import InferenceParams
+
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
+    monkeypatch.setattr(dpa_utils, "get_device_compute_capability", lambda device: capability)
+    monkeypatch.setattr(dpa_utils, "get_cudnn_version", lambda: version)
+    monkeypatch.setattr(
+        dpa_utils,
+        "_get_fused_attn_backend",
+        lambda **kwargs: (dpa_utils.FusedAttnBackend.F16.value, ""),
+    )
+    inference = InferenceParams(
+        max_batch_size=1,
+        max_sequence_length=128,
+        num_heads_kv=4,
+        head_dim_k=128,
+        dtype=torch.bfloat16,
+    )
+    params = dpa_utils.AttentionParams(
+        device=torch.device("cuda", 0),
+        qkv_dtype=torch.bfloat16,
+        qkv_layout="bshd_bshd_bshd",
+        num_heads=4,
+        num_gqa_groups=4,
+        head_dim_qk=128,
+        head_dim_v=128,
+        attn_mask_type="causal",
+        is_training=False,
+        requires_backward=False,
+        inference_params=inference,
+    )
+    flash, _, fused, _, _, _ = dpa_utils.get_attention_backend(params)
+    assert not flash
+    assert bool(fused) is expected
+
+
 @pytest.mark.parametrize("changed_field", ["device", "requires_backward"])
 def test_thd_backend_cache_tracks_execution_context(monkeypatch, changed_field):
     selector = Mock(return_value=(False, None, False, None, True, [False, False, True]))
@@ -283,6 +456,71 @@ def test_thd_backend_cache_tracks_execution_context(monkeypatch, changed_field):
     assert selector.call_count == 2
     select(policy, params, False)
     assert selector.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "capability, version, overrides, expected",
+    [
+        pytest.param((12, 0), (9, 26, 0), {}, "unfused", id="sm120-compact-learnable"),
+        pytest.param(
+            (12, 0),
+            (9, 29, 0),
+            {"softmax_type": "off-by-one"},
+            "unfused",
+            id="sm120-compact-off-by-one",
+        ),
+        pytest.param((12, 0), (9, 29, 0), {"batch_size": 1}, "unfused", id="sm120-compact-batch-1"),
+        pytest.param(
+            (12, 0),
+            (9, 29, 0),
+            {"batch_size": 1, "pad_between_seqs": True},
+            None,
+            id="sm120-padded-batch-1",
+        ),
+        pytest.param(
+            (12, 0), (9, 29, 0), {"requires_backward": False}, "fused", id="sm120-forward-only"
+        ),
+        pytest.param((12, 0), (9, 29, 0), {"softmax_type": "vanilla"}, "fused", id="sm120-vanilla"),
+        pytest.param((12, 0), (9, 25, 1), {}, "fused", id="sm120-before-regression"),
+        pytest.param((12, 1), (9, 29, 0), {}, "unfused", id="sm121-single-device"),
+        pytest.param(
+            (12, 1),
+            (9, 25, 1),
+            dict(batch_size=1, context_parallel=True, cp_comm_type="a2a", cp_size=2, cp_size_a2a=2),
+            None,
+            id="sm121-cp",
+        ),
+    ],
+)
+def test_sm12x_thd_sink_backend_selection(monkeypatch, capability, version, overrides, expected):
+    monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
+    monkeypatch.setattr(dpa_utils, "get_device_compute_capability", lambda device: capability)
+    monkeypatch.setattr(dpa_utils, "get_cudnn_version", lambda: version)
+    monkeypatch.setattr(
+        dpa_utils,
+        "_get_fused_attn_backend",
+        lambda **kwargs: (dpa_utils.FusedAttnBackend.F16.value, ""),
+    )
+    options = dict(
+        device=torch.device("cuda:0"),
+        qkv_layout="thd_thd_thd",
+        attn_mask_type="padding_causal",
+        num_heads=8,
+        num_gqa_groups=8,
+        batch_size=2,
+        softmax_type="learnable",
+        requires_backward=True,
+        is_training=False,
+    )
+    options.update(overrides)
+    flash, _, fused, _, unfused, _ = dpa_utils.get_attention_backend(
+        dpa_utils.AttentionParams(**options)
+    )
+    assert not flash
+    assert bool(fused) is (expected == "fused")
+    assert bool(unfused) is (expected == "unfused")
 
 
 def _sm12x_attention():
@@ -371,3 +609,46 @@ def _fa4_normalized_kwargs(kwargs):
 def test_fa4_window_sentinel_normalization(sent, expected):
     """Convert only TE's -1 sentinel for both FA4 window argument forms."""
     assert _fa4_normalized_kwargs(sent) == expected
+
+
+@pytest.mark.parametrize(
+    "capability, num_splits, version, expected",
+    [
+        ((9, 0), 2, "4.0.0b33", False),
+        ((10, 0), 2, "4.0.0b33", True),
+        ((10, 3), 2, "4.0.0b33", True),
+        ((11, 0), 2, "4.0.0b33", True),
+        ((12, 0), 1, "4.0.0b33", True),
+        ((12, 0), 2, "4.0.0b33", False),
+        ((12, 1), 2, "4.0.0b35", False),
+        ((12, 0), 0, "4.0.0b33", False),
+        ((12, 0), 0, "4.0.0b35", True),
+        ((12, 0), 2, "4.0.0b35", False),
+    ],
+)
+def test_fa4_split_kv_backend_selection(monkeypatch, capability, num_splits, version, expected):
+    """Check explicit and automatic splits across FA4 capabilities."""
+    monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
+    monkeypatch.setattr(dpa_utils, "get_device_compute_capability", lambda device: capability)
+    monkeypatch.setattr(dpa_utils, "get_cudnn_version", lambda: (9, 28, 0))
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "v4_is_installed", True)
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "fa4_version", PkgVersion(version))
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "v4_validate_head_dims", None)
+    params = dpa_utils.AttentionParams(
+        device=torch.device("cuda:0"),
+        qkv_dtype=torch.bfloat16,
+        qkv_layout="bshd_bshd_bshd",
+        head_dim_qk=128,
+        head_dim_v=128,
+        attn_mask_type="causal",
+        window_size=(-1, 0),
+        num_splits=num_splits,
+        deterministic=False,
+        is_training=False,
+        requires_backward=False,
+    )
+    flash, _, fused, _, unfused, available = dpa_utils.get_attention_backend(params)
+    assert bool(flash) is expected
+    assert not fused
+    assert not unfused
+    assert available == [expected, False, num_splits == 1]

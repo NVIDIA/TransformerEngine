@@ -14,6 +14,7 @@ import transformer_engine.pytorch as te
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 from transformer_engine.pytorch.utils import (
     init_method_normal,
+    is_non_tn_fp8_gemm_supported,
     scaled_init_method_normal,
 )
 from transformer_engine.pytorch import (
@@ -1322,6 +1323,50 @@ def test_sanity_fp8_gemm_with_unalignment(N, datatype):
         bias=None,
     )
     torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize(
+    "layout,a_usage,b_usage",
+    [
+        ("TN", "rowwise", "rowwise"),
+        ("NN", "rowwise", "rowwise"),
+        ("NT", "rowwise", "rowwise"),
+        ("NN", "columnwise", "rowwise"),
+        ("NT", "rowwise", "columnwise"),
+    ],
+)
+def test_fp8_non_tn_gemm_storage_layouts(layout, a_usage, b_usage):
+    if not is_non_tn_fp8_gemm_supported():
+        pytest.skip("Non-TN per-tensor FP8 GEMM is unsupported")
+
+    m, n, k = 32, 48, 64
+    a_shape = (n, k) if layout[0] == "T" else (k, n)
+    b_shape = (k, m) if layout[1] == "T" else (m, k)
+    a = torch.randn(a_shape, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(b_shape, device="cuda", dtype=torch.bfloat16)
+
+    def quantize(x, usage):
+        quantizer = Float8CurrentScalingQuantizer(
+            te.DType.kFloat8E4M3,
+            device="cuda",
+            rowwise=usage == "rowwise",
+            columnwise=usage == "columnwise",
+        )
+        return quantizer(x)
+
+    a_fp8 = quantize(a, a_usage)
+    b_fp8 = quantize(b, b_usage)
+    actual, *_ = general_gemm(a_fp8, b_fp8, torch.float32, layout=layout)
+    # Decode in FP32 and use FP64 matmul to avoid BF16 rounding and TF32.
+    a_ref = a_fp8.dequantize(dtype=torch.float32).double()
+    b_ref = b_fp8.dequantize(dtype=torch.float32).double()
+    if layout[0] == "T":
+        a_ref = a_ref.T
+    if layout[1] == "T":
+        b_ref = b_ref.T
+    # Match the existing per-tensor FP8 GEMM numerical tolerance.
+    torch.testing.assert_close(actual, (b_ref @ a_ref).float(), rtol=0.125, atol=0.0675)
 
 
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
