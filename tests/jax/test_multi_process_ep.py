@@ -1416,6 +1416,7 @@ class TestEpNonDeterministic(TestEpScanHandleRelocation):
             "test_scan_no_remat_matches_reference",
             "test_scan_full_remat_matches_reference",
             "test_checkpoint_names_warn",
+            "test_checkpoint_names_warn_env_override",
         }
     )
 
@@ -1435,6 +1436,22 @@ class TestEpNonDeterministic(TestEpScanHandleRelocation):
                 moe_module._warn_if_nondeterministic_remat("wi_0", None, None, None)
             self.assertEqual(len(caught), 1)
             self.assertIn("non-deterministic", str(caught[0].message))
+
+    def test_checkpoint_names_warn_env_override(self):
+        """A user-set NCCL_EP_DETERMINISTIC decides the warning over the bootstrap argument."""
+        moe_module = importlib.import_module("transformer_engine.jax.moe")
+        det_cfg = mock.Mock(ep_size=2, deterministic=True)
+        nondet_cfg = moe_module.tex.ep._ep_config
+        for env_value, cfg, expected in (("0", det_cfg, 1), ("1", nondet_cfg, 0)):
+            env = {"NCCL_EP_DETERMINISTIC": env_value}
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                moe_module.tex.ep, "_ep_config", cfg
+            ):
+                with mock.patch.object(moe_module, "_nondeterministic_remat_warned", False):
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        moe_module._warn_if_nondeterministic_remat("wi_0", None, None, None)
+            self.assertEqual(len(caught), expected, env_value)
 
 
 # ── EP domain grouping (single-process; runs under plain pytest) ─────────────

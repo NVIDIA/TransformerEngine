@@ -40,6 +40,7 @@ stateful recipes follow the same update semantics as the other TE MLPs.
 """
 
 import math
+import os
 import warnings
 from dataclasses import replace
 from functools import partial
@@ -542,19 +543,28 @@ def record_ep_bootstrap_signature_for_moe(
 _nondeterministic_remat_warned = False
 
 
+def _ep_dispatch_deterministic(cfg) -> bool:
+    """Effective EP dispatch mode: a user-set NCCL_EP_DETERMINISTIC overrides the bootstrap arg."""
+    env = os.environ.get("NCCL_EP_DETERMINISTIC")
+    if env is not None:
+        return env.strip().lower() in ("1", "on", "true")
+    return cfg.deterministic
+
+
 def _warn_if_nondeterministic_remat(*checkpoint_names) -> None:
     """Warn once per process when checkpoint names are set on a non-deterministic EP group."""
     global _nondeterministic_remat_warned
     if _nondeterministic_remat_warned or all(name is None for name in checkpoint_names):
         return
     cfg = tex.ep._ep_config
-    if cfg is None or cfg.ep_size == 1 or cfg.deterministic:
+    if cfg is None or cfg.ep_size == 1 or _ep_dispatch_deterministic(cfg):
         return
     _nondeterministic_remat_warned = True
     warnings.warn(
-        "EP dispatch is non-deterministic (ep_bootstrap(deterministic=False)). Under a"
-        " selective remat policy, the recomputed dispatch rows may not match saved tensors,"
-        " giving wrong gradients. Use deterministic=True with selective remat.",
+        "EP dispatch is non-deterministic (ep_bootstrap(deterministic=False) or"
+        " NCCL_EP_DETERMINISTIC=0). Under a selective remat policy, the recomputed dispatch rows"
+        " may not match saved tensors, giving wrong gradients. Use deterministic mode with"
+        " selective remat.",
         UserWarning,
         stacklevel=3,
     )
