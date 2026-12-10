@@ -173,6 +173,7 @@ torch.serialization.add_safe_globals(
         # Python IntEnum used as Quantizer.dtype.
         DType,
         (DType, "transformer_engine.pytorch.constants.DType"),
+        (_LegacyDType, "transformer_engine_torch.DType"),
         # __reduce_ex__ reconstructors (module-level functions).
         _make_float8_tensor_in_reduce_ex,
         _make_mxfp8_tensor_in_reduce_ex,
