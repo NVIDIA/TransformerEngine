@@ -12,7 +12,7 @@ import subprocess
 import sys
 import textwrap
 import warnings
-from typing import Literal, NamedTuple, Union
+from typing import Literal, NamedTuple, Optional, Union
 
 import pytest
 import torch
@@ -59,7 +59,12 @@ from transformer_engine.pytorch.quantized_tensor import (
     QuantizedTensorStorage,
     Quantizer,
 )
-from transformer_engine.pytorch.dynamo import TensorSpec, to_tensor_spec
+from transformer_engine.pytorch.dynamo import (
+    TensorSpec,
+    register_custom_op,
+    register_custom_op_with_autograd,
+    to_tensor_spec,
+)
 from transformer_engine.pytorch.dynamo.fake import fake_bgrad
 from transformer_engine.pytorch import (
     is_fp8_available,
@@ -1926,6 +1931,294 @@ def test_to_tensor_spec_quantized(factory, shape):
     assert _signature(spec.create_tensor(), spec.inner_names()) == _signature(
         tensor, spec.inner_names()
     )
+
+
+# ----- custom_op None handling & slot validation -----
+
+
+@dataclasses.dataclass
+class _NoneTestFwdArgs:
+    a: torch.Tensor
+    b: torch.Tensor
+    c: torch.Tensor
+    grad_mask: tuple[bool, bool, bool]
+    quantizer: Optional[Quantizer] = None
+
+
+@dataclasses.dataclass
+class _NoneTestBwdArgs:
+    grad_output: Optional[torch.Tensor] = None
+    saved_a: Optional[torch.Tensor] = None
+    grad_mask: tuple[bool, bool, bool] = (True, True, True)
+    quantizer: Optional[Quantizer] = None
+
+    def setup_saved_tensors(self, ctx) -> None:
+        (self.saved_a,) = ctx.saved_tensors
+
+
+def _none_test_fwd_impl(args: _NoneTestFwdArgs):
+    out = args.a * 2.0 + args.b * 3.0 + args.c * 5.0
+    return out, None, (None, args.a.detach().clone(), None), {"mask": args.grad_mask}
+
+
+def _none_test_fwd_fake(args: _NoneTestFwdArgs):
+    out = TensorSpec(shape=args.a.shape, dtype=args.a.dtype, device=args.a.device)
+    saved_a = TensorSpec(shape=args.a.shape, dtype=args.a.dtype, device=args.a.device)
+    return out, None, (None, saved_a, None), {"mask": args.grad_mask}
+
+
+def _none_test_setup_ctx(bwd_args, fwd_args, fwd_outputs, ctx_attrs, saved):
+    assert fwd_outputs[1] is None
+    assert saved[0] is None and saved[2] is None
+    bwd_args.grad_mask = ctx_attrs["mask"]
+    bwd_args.quantizer = fwd_args.quantizer
+    return (saved[1],)
+
+
+def _none_test_bwd_impl(args: _NoneTestBwdArgs):
+    dy = args.grad_output
+    return (
+        dy * 2.0 if args.grad_mask[0] else None,
+        dy * 3.0 if args.grad_mask[1] else None,
+        dy * 5.0 if args.grad_mask[2] else None,
+    )
+
+
+def _none_test_bwd_fake(args: _NoneTestBwdArgs):
+    if args.quantizer is not None:
+        args.quantizer.set_usage(rowwise=True, columnwise=False)
+    dy = args.grad_output
+    spec = TensorSpec(shape=dy.shape, dtype=dy.dtype, device=dy.device)
+    return tuple(spec if keep else None for keep in args.grad_mask)
+
+
+_NONE_TEST_OP = (
+    register_custom_op_with_autograd(
+        op_name="_test_none_outputs_and_grads",
+        input_tensors_for_grad=["a", "b", "c"],
+        fwd_arg_type=_NoneTestFwdArgs,
+        fwd_impl=_none_test_fwd_impl,
+        fwd_fake_impl=_none_test_fwd_fake,
+        setup_context=_none_test_setup_ctx,
+        bwd_arg_type=_NoneTestBwdArgs,
+        bwd_impl=_none_test_bwd_impl,
+        bwd_fake_impl=_none_test_bwd_fake,
+    )
+    if _opaque_available
+    else None
+)
+
+
+@pytest.mark.parametrize("compile_mode", [None, *_compile_modes], ids=["eager", *_compile_modes])
+@pytest.mark.parametrize(
+    "grad_mask",
+    [(True, False, True), (False, True, False), (False, False, False)],
+    ids=["mid_none", "outer_none", "all_none"],
+)
+def test_custom_op_none_outputs_and_grads(compile_mode, grad_mask):
+    assert _NONE_TEST_OP is not None
+
+    def fn(a, b, c, quantizer):
+        out, none_out = _NONE_TEST_OP(_NoneTestFwdArgs(a, b, c, grad_mask, quantizer))
+        assert none_out is None
+        return out
+
+    run = fn if compile_mode is None else torch.compile(fn, fullgraph=True, mode=compile_mode)
+    torch._dynamo.reset()
+    for _ in range(3 if compile_mode == "reduce-overhead" else 1):
+        torch.compiler.cudagraph_mark_step_begin()
+        quantizer = Float8CurrentScalingQuantizer(
+            fp8_dtype=tex.DType.kFloat8E4M3, device="cuda", rowwise=True, columnwise=True
+        )
+        a = torch.randn(8, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        b = torch.randn(8, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        c = torch.randn(8, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        dy = torch.randn(8, 16, device="cuda", dtype=torch.bfloat16)
+        out = run(a, b, c, quantizer)
+        torch.testing.assert_close(out, a * 2.0 + b * 3.0 + c * 5.0)
+        grads = torch.autograd.grad(out, (a, b, c), dy, allow_unused=True)
+        for keep, got, scale in zip(grad_mask, grads, (2.0, 3.0, 5.0)):
+            if keep:
+                torch.testing.assert_close(got, dy * scale)
+            else:
+                assert got is None
+
+
+@dataclasses.dataclass
+class _ZeroSlotArgs:
+    x: torch.Tensor
+    return_none: bool
+
+
+_ZERO_SLOT_OP = (
+    register_custom_op(
+        op_name="_test_zero_slot_return",
+        arg_type=_ZeroSlotArgs,
+        impl=lambda args: (None, [None]) if args.return_none else (args.x * 2.0, [None]),
+        fake_impl=lambda args: (
+            (None, [None])
+            if args.return_none
+            else (TensorSpec(shape=args.x.shape, dtype=args.x.dtype, device=args.x.device), [None])
+        ),
+    )
+    if _opaque_available
+    else None
+)
+
+
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.parametrize("return_none", [True, False], ids=["all_none", "mixed_none"])
+def test_custom_op_zero_slot_return(compiled, return_none):
+    assert _ZERO_SLOT_OP is not None
+
+    def fn(x):
+        out, nested = _ZERO_SLOT_OP(_ZeroSlotArgs(x, return_none))
+        assert nested == [None]
+        return x if out is None else out
+
+    run = torch.compile(fn, fullgraph=True) if compiled else fn
+    torch._dynamo.reset()
+    x = torch.randn(4, 8, device="cuda", dtype=torch.bfloat16)
+    got = run(x)
+    torch.testing.assert_close(got, x if return_none else x * 2.0)
+
+
+@dataclasses.dataclass
+class _MismatchArgs:
+    x: torch.Tensor
+    mismatch: bool
+
+
+@dataclasses.dataclass
+class _MismatchBwdArgs:
+    grad_output: Optional[torch.Tensor] = None
+    mismatch: bool = False
+
+
+_MISMATCH_SIMPLE_OP = (
+    register_custom_op(
+        op_name="_test_slot_mismatch_simple",
+        arg_type=_MismatchArgs,
+        impl=lambda args: (args.x + 1.0, args.x + 2.0) if args.mismatch else (args.x + 1.0, None),
+        fake_impl=lambda args: (
+            TensorSpec(shape=args.x.shape, dtype=args.x.dtype, device=args.x.device),
+            None,
+        ),
+    )
+    if _opaque_available
+    else None
+)
+
+
+def _mismatch_setup_ctx(bwd_args, fwd_args, _fwd_outputs, _ctx_attrs, _saved):
+    bwd_args.mismatch = fwd_args.mismatch
+    return ()
+
+
+_MISMATCH_FWD_OP = (
+    register_custom_op_with_autograd(
+        op_name="_test_slot_mismatch_fwd",
+        input_tensors_for_grad=["x"],
+        fwd_arg_type=_MismatchArgs,
+        fwd_impl=lambda args: (
+            args.x + 1.0,
+            args.x + 2.0 if args.mismatch else None,
+            (),
+            {},
+        ),
+        fwd_fake_impl=lambda args: (
+            TensorSpec(shape=args.x.shape, dtype=args.x.dtype, device=args.x.device),
+            None,
+            (),
+            {},
+        ),
+        setup_context=_mismatch_setup_ctx,
+        bwd_arg_type=_MismatchBwdArgs,
+        bwd_impl=lambda args: (args.grad_output.clone(),),
+        bwd_fake_impl=lambda args: (
+            TensorSpec(
+                shape=args.grad_output.shape,
+                dtype=args.grad_output.dtype,
+                device=args.grad_output.device,
+            ),
+        ),
+    )
+    if _opaque_available
+    else None
+)
+
+
+_MISMATCH_BWD_OP = (
+    register_custom_op_with_autograd(
+        op_name="_test_slot_mismatch_bwd",
+        input_tensors_for_grad=["x"],
+        fwd_arg_type=_MismatchArgs,
+        fwd_impl=lambda args: (args.x + 1.0, (), {}),
+        fwd_fake_impl=lambda args: (
+            TensorSpec(shape=args.x.shape, dtype=args.x.dtype, device=args.x.device),
+            (),
+            {},
+        ),
+        setup_context=_mismatch_setup_ctx,
+        bwd_arg_type=_MismatchBwdArgs,
+        bwd_impl=lambda args: (None,) if args.mismatch else (args.grad_output.clone(),),
+        bwd_fake_impl=lambda args: (
+            TensorSpec(
+                shape=args.grad_output.shape,
+                dtype=args.grad_output.dtype,
+                device=args.grad_output.device,
+            ),
+        ),
+    )
+    if _opaque_available
+    else None
+)
+
+
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.parametrize("kind", ["simple", "fwd", "bwd"])
+def test_custom_op_slot_count_mismatch(compiled, kind):
+    torch._dynamo.reset()
+    x = torch.randn(4, 8, device="cuda", dtype=torch.bfloat16, requires_grad=kind != "simple")
+    if kind == "simple":
+
+        def fn(t):
+            return _MISMATCH_SIMPLE_OP(_MismatchArgs(t, True))[0]
+
+        run = torch.compile(fn, fullgraph=True) if compiled else fn
+        with pytest.raises(RuntimeError, match="expected 1"):
+            run(x)
+    elif kind == "fwd":
+
+        def fn(t):
+            return _MISMATCH_FWD_OP(_MismatchArgs(t, True))[0]
+
+        run = torch.compile(fn, fullgraph=True) if compiled else fn
+        with pytest.raises(RuntimeError, match="expected 1"):
+            run(x)
+    else:
+
+        def fn(t):
+            return _MISMATCH_BWD_OP(_MismatchArgs(t, True))
+
+        run = torch.compile(fn, fullgraph=True) if compiled else fn
+        out = run(x)
+        with pytest.raises(RuntimeError, match="expected 1"):
+            out.sum().backward()
+
+
+def test_custom_op_reserved_expected_slots_field():
+    @dataclasses.dataclass
+    class _ReservedSlotArgs:
+        _te_expected_slots: torch.Tensor
+
+    with pytest.raises(ValueError, match="reserved schema slot name"):
+        register_custom_op(
+            op_name="_test_reserved_expected_slots",
+            arg_type=_ReservedSlotArgs,
+            impl=lambda args: args._te_expected_slots,
+            fake_impl=lambda args: args._te_expected_slots,
+        )
 
 
 # ---------------------------------------------------------------------------

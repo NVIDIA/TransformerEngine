@@ -386,6 +386,7 @@ class _TensorOrQuantizedKind(Enum):
 
 _TQ_KIND_KEY = "__kind__"
 _SIMPLE_META_SLOT = "_simple_meta"
+_EXPECTED_SLOTS_SLOT = "_te_expected_slots"
 
 _TQ_META_NONE = OpaqueValueBundle({_TQ_KIND_KEY: _TensorOrQuantizedKind.NONE})
 _TQ_META_TENSOR = OpaqueValueBundle({_TQ_KIND_KEY: _TensorOrQuantizedKind.TENSOR})
@@ -697,6 +698,8 @@ def _parse_arg_type(cls: type) -> _ArgPlan:
     if len(set(slot_names)) != len(slot_names):
         dupes = sorted(n for n in set(slot_names) if slot_names.count(n) > 1)
         raise ValueError(f"{cls.__name__}: duplicate schema slot names: {dupes}")
+    if _EXPECTED_SLOTS_SLOT in slot_names:
+        raise ValueError(f"{cls.__name__}: reserved schema slot name {_EXPECTED_SLOTS_SLOT!r}")
     schema_str = "(" + ", ".join(f"{s.type_str} {s.name}" for s in slot_specs) + ")"
     tensor_field_names = tuple(
         f.name for f in fields if f.kind in (_FieldKind.TENSOR, _FieldKind.TENSOR_OR_QUANTIZED)
@@ -1085,7 +1088,6 @@ def _register_autograd_for_op(
             bwd_obj.grad_outputs = tuple(user_grads)
         else:
             bwd_obj.grad_output = user_grads[0]
-        bwd_args_flat = bwd_plan.pack(bwd_obj)
         expected_grads = list(bwd_fake_impl(_spec_view(bwd_obj, bwd_plan.tensor_field_names())))
         if len(expected_grads) != len(grad_targets):
             raise RuntimeError(
@@ -1093,11 +1095,8 @@ def _register_autograd_for_op(
                 f"(one per input_tensors_for_grad entry), got {len(expected_grads)}"
             )
         expected_non_none = sum(exp is not None for exp in expected_grads)
+        bwd_args_flat = bwd_plan.pack(bwd_obj)
         raw_grads = bwd_op(*bwd_args_flat, expected_non_none)
-        if len(raw_grads) != expected_non_none:
-            raise RuntimeError(
-                f"backward returned {len(raw_grads)} non-None grads, expected {expected_non_none}"
-            )
         grads: List[Any] = []
         raw_pos = 0
         for expected in expected_grads:
@@ -1249,7 +1248,8 @@ def _register_op(
     """
     plan = _parse_arg_type(arg_type)
     inner = plan.schema_str[1:-1]
-    params = f"{inner}, int _te_expected_slots" if inner else "int _te_expected_slots"
+    expected_arg = f"int {_EXPECTED_SLOTS_SLOT}"
+    params = f"{inner}, {expected_arg}" if inner else expected_arg
     schema = f"({params}) -> Tensor[]"
     subclasses = _all_quantized_tensor_subclasses()
     slot_offsets = plan.tensor_or_quantized_offsets()
@@ -1396,7 +1396,7 @@ def register_custom_op_with_autograd(
       ``input_tensors_for_grad`` entry, in that order (``None`` for a
       non-differentiable input).
     * ``bwd_fake_impl(bwd_args)`` -- data-free twin of ``bwd_impl`` returning
-      :class:`TensorSpec` grads.
+      :class:`TensorSpec` grads (must match ``bwd_impl``'s ``None`` positions).
     * ``bwd_arg_type.setup_saved_tensors(ctx)`` -- optional hook; skipped if
       absent.
 
