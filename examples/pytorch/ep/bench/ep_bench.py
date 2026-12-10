@@ -199,8 +199,6 @@ def main():
         shuffle_num_sms=args.shuffle_sms,
         preprocess_num_sms=args.preprocess_sms,
     )
-    if args.max_num_sms:
-        assert sm_config == EpSmConfig(), "--max-num-sms is exclusive with per-kernel --*-sms flags"
     ep_group = dist.new_group(ranks=list(range(world_size)), backend="nccl")
     ep_bootstrap(
         ep_group,
@@ -210,7 +208,7 @@ def main():
         num_topk=K,
         recv_capacity_per_rank=recv_pr,
         max_num_sms=args.max_num_sms,
-        sm_config=None if args.max_num_sms else sm_config,
+        sm_config=None if sm_config == EpSmConfig() else sm_config,
     )
 
     topk_idx, tokens_hbm, topk_w_hbm = _make_inputs(rank, world_size, T, H, K, E, device)

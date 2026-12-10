@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import atexit
 import warnings
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Optional, TYPE_CHECKING
 
 import torch
@@ -246,12 +246,7 @@ def ep_bootstrap(
         int(num_topk),
         bool(drop_on_overflow),
         bool(deterministic),
-        int(sm_config.dispatch_fwd_num_sms),
-        int(sm_config.combine_fwd_num_sms),
-        int(sm_config.dispatch_bwd_num_sms),
-        int(sm_config.combine_bwd_num_sms),
-        int(sm_config.shuffle_num_sms),
-        int(sm_config.preprocess_num_sms),
+        **{name: int(value) for name, value in asdict(sm_config).items()},
     )
     _BOOTSTRAPPED = True
     _EP_GROUP = ep_group

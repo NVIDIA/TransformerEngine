@@ -106,6 +106,8 @@ Router, routing kernels, and grouped dense for MoE layers. See
 
 .. autoapifunction:: transformer_engine.jax.moe.moe
 
+.. autoapiclass:: transformer_engine.jax.ep.EpSmConfig
+
 .. autoapifunction:: transformer_engine.jax.ep.ep_bootstrap
 
 .. autoapifunction:: transformer_engine.jax.ep.ep_finalize

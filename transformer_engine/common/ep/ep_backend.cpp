@@ -186,14 +186,11 @@ void EPBackend::validate_config(const NVTEEpGroupConfig& config) {
              "hidden_dim * sizeof(max_token_dtype) exceeds 4 GiB; got ", row_bytes, " bytes");
   NVTE_CHECK(config.num_experts % config.ep_size == 0, "num_experts (", config.num_experts,
              ") must be divisible by ep_size (", config.ep_size, ")");
-  NVTE_CHECK(config.dispatch_fwd_num_sms >= 0 && config.combine_fwd_num_sms >= 0 &&
-                 config.dispatch_bwd_num_sms >= 0 && config.combine_bwd_num_sms >= 0,
-             "dispatch/combine fwd/bwd num_sms must be >= 0 (0 = unset), got ",
-             config.dispatch_fwd_num_sms, ", ", config.combine_fwd_num_sms, ", ",
-             config.dispatch_bwd_num_sms, ", ", config.combine_bwd_num_sms);
-  NVTE_CHECK(config.shuffle_num_sms >= 0 && config.preprocess_num_sms >= 0,
-             "shuffle/preprocess num_sms must be >= 0 (0 = auto), got ", config.shuffle_num_sms,
-             ", ", config.preprocess_num_sms);
+  for (const int num_sms :
+       {config.dispatch_fwd_num_sms, config.combine_fwd_num_sms, config.dispatch_bwd_num_sms,
+        config.combine_bwd_num_sms, config.shuffle_num_sms, config.preprocess_num_sms}) {
+    NVTE_CHECK(num_sms >= 0, "EP num_sms must be >= 0 (0 = auto), got ", num_sms);
+  }
 
   const int sm = cuda::sm_arch();
   NVTE_CHECK(sm >= 90, "NCCL EP requires SM_90+ (Hopper or later), but current device is SM_", sm);

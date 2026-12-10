@@ -157,6 +157,8 @@ routing weights through the sequence's extra-tensor channels.
 
 .. autoapiclass:: transformer_engine.pytorch.ep.EpConfig
 
+.. autoapiclass:: transformer_engine.pytorch.ep.EpSmConfig
+
 .. autoapifunction:: transformer_engine.pytorch.ep.ep_bootstrap
 
 .. autoapifunction:: transformer_engine.pytorch.ep.ep_finalize
