@@ -2,6 +2,7 @@
 #
 # See LICENSE for license information.
 """Tests for fused attention"""
+import atexit
 import ctypes
 import ctypes.util
 import hashlib
@@ -13,6 +14,7 @@ from enum import Enum, auto
 from dataclasses import dataclass, field, replace
 from functools import partial
 from math import sqrt
+from pathlib import Path
 from typing import Any, Callable, Mapping, Tuple, Optional, Dict
 import random
 
@@ -547,6 +549,7 @@ def _run_fused_attn_subprocess(function, *args, env=None):
     data = json.loads(result.stdout.splitlines()[-1])
     if "unsupported" in data:
         pytest.skip(f"Fused attention is unsupported: {data['unsupported']}")
+    data["stderr"] = result.stderr
     return data
 
 
@@ -579,10 +582,21 @@ def test_fused_attn_stablehlo_is_process_independent(different_gpus):
     _assert_stablehlo_is_process_independent(_fused_attn_stablehlo_digest, different_gpus)
 
 
-def _execute_fused_attn_with_empty_plan_cache():
+def _execute_fused_attn_with_empty_plan_cache(cache_report_path):
     from unittest.mock import Mock
     import transformer_engine_jax
+    from transformer_engine.common.cudnn.graph import import_cudnn
     from transformer_engine.jax.cpp_extensions import cudnn_attention
+
+    cache = cudnn_attention._graph_cache
+    # Exit handlers run in reverse registration order. Import cuDNN before
+    # registering the observer, then build the graphs so the observer runs
+    # after cache cleanup and before cuDNN tears down its default handles.
+    import_cudnn()
+
+    @atexit.register
+    def report_cache_size():
+        Path(cache_report_path).write_text(str(len(cache.entries)), encoding="utf-8")
 
     with pytest.MonkeyPatch.context() as monkeypatch:
         # Simulate loading a cached executable in a process that never lowered its attention.
@@ -590,7 +604,7 @@ def _execute_fused_attn_with_empty_plan_cache():
         lowered, message = _lower_causal_gqa(None, (2, 128, 4, 2, 64))
         if lowered is None:
             return {"unsupported": message}
-        cudnn_attention._graph_cache.entries.clear()
+        cache.entries.clear()
         rebuild = Mock(wraps=cudnn_attention._rebuild_attention_plan)
         monkeypatch.setattr(cudnn_attention, "_rebuild_attention_plan", rebuild)
 
@@ -605,13 +619,27 @@ def _execute_fused_attn_with_empty_plan_cache():
             np.testing.assert_array_equal(dq, 0)
             np.testing.assert_array_equal(dk, 0)
             np.testing.assert_allclose(float(dv.astype(jnp.float32).sum()), q.size, rtol=0.01)
-        return {"rebuilds": rebuild.call_count}
+        return {"rebuilds": rebuild.call_count, "graphs_before_exit": len(cache.entries)}
 
 
-def test_fused_attn_rebuilds_and_caches_missing_plans():
-    """An executable can restore its forward and backward plans once per process."""
-    result = _run_fused_attn_subprocess(_execute_fused_attn_with_empty_plan_cache)
+def test_fused_attn_rebuilds_and_caches_missing_plans(tmp_path):
+    """Restore both attention plans once per process and release their graphs at shutdown."""
+    cache_report_path = tmp_path / "cudnn_graph_cache_at_exit.txt"
+    result = _run_fused_attn_subprocess(
+        _execute_fused_attn_with_empty_plan_cache, str(cache_report_path)
+    )
     assert result["rebuilds"] == 2
+    assert result["graphs_before_exit"] > 0
+    context = f"\n--- subprocess stderr ---\n{result['stderr']}"
+    try:
+        remaining_graphs = int(cache_report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        pytest.fail(f"Could not read the cache shutdown report: {exc}{context}")
+    assert remaining_graphs == 0, (
+        "Expected cache cleanup to run before the exit observer, which registered first. "
+        f"The observer found {remaining_graphs} cached cuDNN graphs.{context}"
+    )
+    assert "nanobind: leaked" not in result["stderr"], context
 
 
 @pytest.mark.parametrize("setup_error", (None, RuntimeError("frontend version mismatch")))
@@ -993,14 +1021,9 @@ class FusedAttnRunner:
                     "For sm100+, non-deterministic bprop does not support bias with dropout"
                 )
             if not FusedAttnHelper.is_non_deterministic_allowed() and (
-                self.dropout_prob != 0.0
-                or self.attn_bias_type != AttnBiasType.NO_BIAS
-                or cudnn_version < 91801
+                self.dropout_prob != 0.0 or self.attn_bias_type != AttnBiasType.NO_BIAS
             ):
-                pytest.skip(
-                    "For sm100+, deterministic bprop (cuDNN 9.18.1+) does not support bias or"
-                    " dropout"
-                )
+                pytest.skip("For sm100+, deterministic bprop does not support bias or dropout")
         # Test the MLA case where head dims for qk differ from head dims for v, only if the tensors
         # are provided in BSHD_BSHD_BSHD or THD_THD_THD formats
         if self.head_dim_qk != self.head_dim_v and not self.qkv_layout.is_separate():

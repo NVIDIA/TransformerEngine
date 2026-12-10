@@ -797,12 +797,6 @@ def test_fused_attn_query_propagates_setup_errors(error, monkeypatch):
     (
         ({"qkv_dtype": DType.kFloat32}, 92700, (10, 0), "Unsupported QKV dtype"),
         (
-            {"cuda_graph": True, "max_seqlen_kv": 127},
-            91500,
-            (10, 0),
-            "Known cuDNN <= 9.15 issue with CUDA graph",
-        ),
-        (
             {"qkv_layout": QKVLayout["thd_thd_thd"], "num_tokens_q": 256, "num_tokens_kv": 256},
             92700,
             (10, 0),
@@ -1640,6 +1634,9 @@ def test_fused_attn_graph_cache():
     if "[CACHE-TEST] fused=1" not in result.stdout:
         pytest.skip("No FusedAttention backend for the graph cache test config.")
 
+    context = f"\n--- stderr ---\n{result.stderr[-8000:]}"
+    assert "nanobind: leaked" not in result.stderr, context
+
     # Group the cache diagnostics:
     # events[phase][(pass, event)] = count of events
     # miss_keys[phase][pass] = set of distinct cache keys that missed
@@ -1658,8 +1655,6 @@ def test_fused_attn_graph_cache():
         events[phase][(event_pass, event)] += 1
         if event == "MISS":
             miss_keys[phase][event_pass].add(event_match.group("rest").split("|")[-1].strip())
-
-    context = f"\n--- stderr ---\n{result.stderr[-8000:]}"
 
     for pass_name in ("fwd", "bwd"):
 
@@ -2036,7 +2031,6 @@ def test_dpa_softmax(dtype, model_configs, model):
     test_dot_product_attention(dtype, model_configs, model, True, "bshd_bshd_bshd", False, False)
 
 
-@pytest.mark.skipif(get_cudnn_version() < (9, 18, 0), reason="cuDNN 9.18.0+ is required.")
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("model_configs", [model_configs_softmax])
 @pytest.mark.parametrize("model", model_configs_softmax.keys())
@@ -4964,9 +4958,6 @@ def _run_ref_mha_f16(dtype, config, backend):
 
 
 _CUBLASLT_WORKSPACE_SIZE_BYTES = 33_554_432  # 32MiB
-_2X_ACC_FPROP = False
-_2X_ACC_DGRAD = False
-_2X_ACC_WGRAD = False
 
 META_QKV = FP8FwdTensorIdx.GEMM1_OUTPUT
 META_DQKV = FP8BwdTensorIdx.GRAD_OUTPUT1
@@ -5021,7 +5012,6 @@ class _custom_mha_fp8(torch.autograd.Function):
             bias=qkv_bias,
             out_dtype=qkv_weight_fp8.dtype,
             quantization_params=qkv_quantizer,
-            use_split_accumulator=_2X_ACC_FPROP,
         )
         qkv_layout = "bs3hd"
         o_format = "bshd"
@@ -5148,7 +5138,6 @@ class _custom_mha_fp8(torch.autograd.Function):
                 qkv_weight_fp8,
                 dqkv_c,
                 ctx.dtype,
-                use_split_accumulator=_2X_ACC_DGRAD,
                 layout="NN",
             )
 
@@ -5157,7 +5146,6 @@ class _custom_mha_fp8(torch.autograd.Function):
                 inp_fp8,
                 dqkv,
                 ctx.dtype,
-                use_split_accumulator=_2X_ACC_WGRAD,
                 layout="NT",
             )
 

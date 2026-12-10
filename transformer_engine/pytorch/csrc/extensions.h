@@ -77,15 +77,15 @@ void fused_score_for_moe_aux_loss_bwd(at::Tensor intermediate_output, at::Tensor
 
 std::pair<std::vector<size_t>, DType> get_moe_aux_loss_workspace_config();
 
-std::tuple<at::Tensor, at::Tensor> fused_moe_aux_loss_fwd(
-    at::Tensor probs, at::Tensor tokens_per_expert, int total_num_tokens, int num_experts,
-    int num_rows, int num_cols, int topk, float coeff, bool deterministic = false,
-    std::optional<at::Tensor> workspace = std::nullopt);
+std::tuple<at::Tensor, at::Tensor> fused_moe_aux_loss_fwd(at::Tensor probs,
+                                                          at::Tensor tokens_per_expert,
+                                                          int total_num_tokens, int num_experts,
+                                                          int num_rows, int num_cols, int topk,
+                                                          float coeff, at::Tensor workspace);
 
 std::tuple<at::Tensor, at::Tensor> fused_moe_aux_loss_fwd_graph_safe(
     at::Tensor probs, at::Tensor tokens_per_expert, at::Tensor total_num_tokens, int num_experts,
-    int num_rows, int num_cols, int topk, float coeff, bool deterministic = false,
-    std::optional<at::Tensor> workspace = std::nullopt);
+    int num_rows, int num_cols, int topk, float coeff, at::Tensor workspace);
 
 at::Tensor fused_moe_aux_loss_bwd(at::Tensor Const_buf, at::Tensor tokens_per_expert, int num_rows,
                                   int num_cols, at::Tensor grad_aux_loss);
@@ -149,25 +149,23 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
                              py::handle quantizer, std::optional<DType> out_dtype, MaybeTensor bias,
                              DType bias_type, bool gelu, MaybeTensor gelu_in, bool grad,
                              MaybeTensor workspace, size_t workspaceSize, bool accumulate,
-                             bool use_split_accumulator, CommOverlapCore *comm_overlap = nullptr,
+                             CommOverlapCore *comm_overlap = nullptr,
                              std::optional<CommOverlapType> comm_type = std::nullopt,
                              MaybeTensor extra_output = std::nullopt, bool bulk_overlap = false,
                              float alpha = 1.0f, std::optional<float> beta = std::nullopt);
 
 at::Tensor strided_batched_gemm(py::handle A, bool transa, int64_t batch_dim_a, py::handle B,
                                 bool transb, int64_t batch_dim_b, at::Tensor D, int64_t batch_dim_d,
-                                at::Tensor workspace, bool accumulate, bool use_split_accumulator,
-                                int math_sm_count, float alpha = 1.0f,
-                                std::optional<float> beta = std::nullopt);
+                                at::Tensor workspace, bool accumulate, int math_sm_count,
+                                float alpha = 1.0f, std::optional<float> beta = std::nullopt);
 
 void te_atomic_gemm(at::Tensor A, at::Tensor A_scale_inverse, DType A_type,
                     std::vector<int64_t> A_scaling_mode, bool transa, at::Tensor B,
                     at::Tensor B_scale_inverse, DType B_type, std::vector<int64_t> B_scaling_mode,
                     bool transb, at::Tensor D, at::Tensor D_scale, DType D_type, at::Tensor D_amax,
                     at::Tensor bias, DType bias_type, at::Tensor pre_gelu_out, bool grad,
-                    at::Tensor workspace, size_t workspaceSize, bool accumulate,
-                    bool use_split_accumulator, int math_sm_count, int m_split, int n_split,
-                    bool gemm_producer, at::Tensor counter);
+                    at::Tensor workspace, size_t workspaceSize, bool accumulate, int math_sm_count,
+                    int m_split, int n_split, bool gemm_producer, at::Tensor counter);
 
 std::optional<std::vector<at::Tensor>> te_general_grouped_gemm(
     std::vector<py::handle> A, bool transa, std::vector<py::handle> B, bool transb,
@@ -175,29 +173,26 @@ std::optional<std::vector<at::Tensor>> te_general_grouped_gemm(
     std::vector<at::Tensor> bias, DType bias_type, bool single_output,
     std::vector<at::Tensor> pre_gelu_out, bool grad,
     std::optional<std::vector<at::Tensor>> workspace, size_t workspaceSize, bool accumulate,
-    bool use_split_accumulator, int math_sm_count);
+    int math_sm_count);
 
 py::object te_general_grouped_gemm_for_grouped_tensor(
     py::handle A, bool transa, py::handle B, bool transb, py::handle D, py::object bias,
     std::optional<at::Tensor> bias_scale, at::Tensor alpha, at::Tensor beta,
-    at::Tensor workspace_setup, at::Tensor workspace_cublas, bool use_split_accumulator,
-    int math_sm_count);
+    at::Tensor workspace_setup, at::Tensor workspace_cublas, int math_sm_count);
 
 py::object te_general_grouped_gemm_for_discrete_in(py::handle A, bool transa, py::handle B,
                                                    bool transb, py::handle D, py::object bias,
                                                    std::optional<at::Tensor> bias_scale,
                                                    at::Tensor alpha, at::Tensor beta,
                                                    at::Tensor workspace_setup,
-                                                   at::Tensor workspace_cublas,
-                                                   bool use_split_accumulator, int math_sm_count);
+                                                   at::Tensor workspace_cublas, int math_sm_count);
 
 py::object te_general_grouped_gemm_for_discrete_out(py::handle A, bool transa, py::handle B,
                                                     bool transb, py::handle D, py::object bias,
                                                     std::optional<at::Tensor> bias_scale,
                                                     at::Tensor alpha, at::Tensor beta,
                                                     at::Tensor workspace_setup,
-                                                    at::Tensor workspace_cublas,
-                                                    bool use_split_accumulator, int math_sm_count);
+                                                    at::Tensor workspace_cublas, int math_sm_count);
 
 /***************************************************************************************************
  * Transpose
@@ -217,11 +212,6 @@ void nvfp4_2d_multi_tensor_transpose(std::vector<at::Tensor> rowwise_data_list,
                                      std::vector<at::Tensor> columnwise_scale_inv_list,
                                      std::vector<int64_t> M_list, std::vector<int64_t> K_list);
 
-void nvfp4_multi_tensor_compute_partial_amax(
-    std::vector<at::Tensor> master_weight_list, std::vector<at::Tensor> partial_amax_list,
-    std::vector<at::Tensor> global_amax_list, std::vector<int64_t> h_list,
-    std::vector<int64_t> w_list, std::vector<int64_t> start_offset_list, int64_t block_len);
-
 void nvfp4_expand_scale_to_fp8(at::Tensor input, at::Tensor output, int64_t tile_rows,
                                int64_t tile_cols, int64_t rows_padded, int64_t block_len,
                                DType scale_dtype = DType::kFloat8E4M3);
@@ -229,17 +219,10 @@ void nvfp4_expand_scale_to_fp8(at::Tensor input, at::Tensor output, int64_t tile
 void nvfp4_compute_per_block_scale(at::Tensor block_amax, at::Tensor scale, at::Tensor global_amax,
                                    const DType scale_dtype = DType::kFloat8E4M3);
 
-void nvfp4_fused_scale(at::Tensor block_amax, at::Tensor global_amax, at::Tensor per_block_scale,
-                       at::Tensor target_scale, at::Tensor target_amax, int64_t tile_rows,
-                       int64_t tile_cols, int64_t rows_padded, int64_t block_len,
+void nvfp4_fused_scale(at::Tensor block_amax, at::Tensor global_amax, at::Tensor target_scale,
+                       at::Tensor target_amax, int64_t tile_rows, int64_t tile_cols,
+                       int64_t rows_padded, int64_t block_len,
                        const DType scale_dtype = DType::kFloat8E4M3);
-
-void nvfp4_multi_tensor_fused_scale(
-    std::vector<at::Tensor> block_amax_list, std::vector<at::Tensor> global_amax_list,
-    std::vector<at::Tensor> per_block_scale_list, std::vector<at::Tensor> target_scale_list,
-    std::vector<at::Tensor> target_amax_list, std::vector<int64_t> tile_rows_list,
-    std::vector<int64_t> tile_cols_list, std::vector<int64_t> rows_padded_list, int64_t block_len,
-    const DType scale_dtype = DType::kFloat8E4M3);
 
 void nvfp4_compute_global_scale(at::Tensor global_amax, at::Tensor global_scale,
                                 const DType scale_dtype = DType::kFloat8E4M3);
@@ -544,13 +527,29 @@ void nvfp4_2d_partial_cast(const at::Tensor &inp, py::handle out, const at::Tens
                            const at::Tensor &global_scale, size_t h, size_t w, size_t start_offset,
                            size_t block_len, const DType scale_dtype = DType::kFloat8E4M3);
 
-void nvfp4_multi_tensor_2d_partial_cast(std::vector<at::Tensor> inp_list,
-                                        std::vector<at::Tensor> out_list,
-                                        std::vector<at::Tensor> scale_list,
-                                        std::vector<at::Tensor> global_scale_list,
-                                        std::vector<int64_t> h_list, std::vector<int64_t> w_list,
-                                        std::vector<int64_t> start_offset_list, int64_t block_len,
-                                        const DType scale_dtype = DType::kFloat8E4M3);
+void nvfp4_2d_multi_tensor_partial_amax(const std::vector<at::Tensor> &inp_list,
+                                        const std::vector<at::Tensor> &amax_list,
+                                        const std::vector<int64_t> &h_list,
+                                        const std::vector<int64_t> &w_list,
+                                        const std::vector<int64_t> &start_offset_list,
+                                        int64_t block_len, const DType cast_dtype);
+
+void nvfp4_2d_multi_tensor_global_amax(const std::vector<at::Tensor> &block_amax_list,
+                                       const std::vector<at::Tensor> &global_amax_list);
+
+void nvfp4_2d_multi_tensor_fused_scale(const std::vector<at::Tensor> &block_amax_list,
+                                       const std::vector<at::Tensor> &global_amax_list,
+                                       const std::vector<at::Tensor> &target_scale_list,
+                                       const std::vector<at::Tensor> &target_amax_list,
+                                       int64_t block_len, const DType scale_dtype);
+
+void nvfp4_2d_multi_tensor_partial_cast(
+    const std::vector<at::Tensor> &inp_list, const std::vector<at::Tensor> &out_list,
+    const std::vector<at::Tensor> &scale_list, const std::vector<at::Tensor> &global_scale_list,
+    const std::vector<int64_t> &h_list, const std::vector<int64_t> &w_list,
+    const std::vector<int64_t> &start_offset_list, int64_t block_len, const DType cast_dtype,
+    const DType scale_dtype);
+
 void mxfp8_scaling_compute_partial_amax(const at::Tensor &input, at::Tensor amax_rowwise,
                                         at::Tensor amax_colwise, int rows, int cols,
                                         size_t start_offset);

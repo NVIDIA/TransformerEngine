@@ -38,6 +38,21 @@
 namespace transformer_engine {
 namespace jax {
 
+enum class NVTE_Activation_Type {
+  GELU,
+  GEGLU,
+  GLU,
+  SILU,
+  SWIGLU,
+  RELU,
+  REGLU,
+  QGELU,
+  QGEGLU,
+  SRELU,
+  SREGLU,
+  CLAMPED_SWIGLU
+};
+
 struct ClampedSwigluConfig {
   float limit;
   float alpha;
@@ -55,7 +70,6 @@ struct GemmConfig {
   int64_t rhs_axis_boundary;
   bool lhs_transposed;
   bool rhs_transposed;
-  bool use_split_accumulator;
 };
 
 struct GroupedGemmV2Config {
@@ -186,6 +200,7 @@ XLA_FFI_DECLARE_HANDLER_SYMBOL(CublasHandleInitHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(FusedTopkWithScoreFunctionForwardHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(FusedTopkWithScoreFunctionBackwardHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(FusedMoEAuxLossForwardHandler);
+pybind11::tuple GetFusedMoEAuxLossWorkspaceSizes();
 XLA_FFI_DECLARE_HANDLER_SYMBOL(FusedMoEAuxLossBackwardHandler);
 
 // Bootstrap EP (eager NCCL comm init); anchor released by ReleaseEpResources.
@@ -243,8 +258,7 @@ XLA_FFI_REGISTER_STRUCT_ATTR_DECODING(
     ::xla::ffi::StructMember<int64_t>("lhs_axis_boundary"),
     ::xla::ffi::StructMember<int64_t>("rhs_axis_boundary"),
     ::xla::ffi::StructMember<bool>("lhs_transposed"),
-    ::xla::ffi::StructMember<bool>("rhs_transposed"),
-    ::xla::ffi::StructMember<bool>("use_split_accumulator"));
+    ::xla::ffi::StructMember<bool>("rhs_transposed"));
 
 XLA_FFI_REGISTER_STRUCT_ATTR_DECODING(
     transformer_engine::jax::GroupedGemmV2Config, ::xla::ffi::StructMember<bool>("lhs_is_trans"),
