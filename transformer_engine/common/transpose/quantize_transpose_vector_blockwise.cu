@@ -23,9 +23,6 @@
 namespace transformer_engine {
 namespace {
 
-using transformer_engine::detail::FP8BlockwiseColumnwiseOption;
-using transformer_engine::detail::FP8BlockwiseRowwiseOption;
-
 // clang-format off
 /*
 
@@ -100,7 +97,7 @@ Step 2: Cast and store to output_c
 |                                                              ...                                                              |
 +-------------------------------+-------------------------------+-------------------------------+-------------------------------+
 
-Step 3 (if columnwise transpose is True, GEMM_READY): Transpose, cast and store to output_t
+Step 3 (if columnwise output is requested): Transpose, cast and store to output_t
 * shard memory: 128x128 elements with type=InputType (below graph doesn't consider padding)
 * 8 warps
 * Loop 2 times
@@ -118,29 +115,6 @@ Step 3 (if columnwise transpose is True, GEMM_READY): Transpose, cast and store 
 | T6  | T14 | T22 | T30 |                       |                       |                       | T6  | T14 | T22 | T30 |                       |                       |                       |
 | T7  | T15 | T23 | T31 |                       |                       |                       | T7  | T15 | T23 | T31 |                       |                       |                       |
 +-----------------------+-----------------------+-----------------------+-----------------------+-----------------------+-----------------------+-----------------------+-----------------------+
-
-Step 3 (if columnwise transpose is False, COMPACT format): Skip Transpose, cast and store to output_t
-* shard memory: 128x128 elements with type=InputType (below graph doesn't consider padding)
-* 8 warps
-* Loop 1 times
-* What each thread does in each loop:
-    * 16 elements (in a row) are read from the shared memory, for a total of 4 rows,
-    * it needs 8 reads in smem to get 16 elements in a row, thread tile shape is 16x4
-    * Every 32 consecutive threads in a warp do reduction and calculate the amax of each column,
-    * so each thread will do warp shuffle 16 times to get the amax of each column
-    * 16 elements are quantized and write to output_t at a time, for a total of 4 times
-+------16 elements-------+------16 elements-------+-----80 elements-----+------16 elements------+
-|           T0          |                       |                       |                       |
-|           T1          |                       |                       |                       |
-|           T2          |                       |                       |                       |
-|           T3          |                       |                       |                       |
-|           T4          |                       |                       |                       |
-|           T5          |                       |                       |                       |
-|           T6          |                       |                       |                       |
-|           T7          |                       |                       |                       |
-|           ...         |                       |                       |                       |
-|           T31         |                       |                       |                       |
-+-----------------------+-----------------------+-----------------------+-----------------------+
 
 */
 // clang-format on
@@ -167,23 +141,20 @@ static_assert(kNumThreadsStore <= kThreadsPerWarp, "kNumThreadsStore must be <= 
 constexpr int kNumWarps = kThreadsPerBlock / kThreadsPerWarp;
 
 template <bool kAligned, typename CType, typename IType, typename OType>
-__global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpose_kernel(
-    const IType* const input, OType* const output_c, OType* const output_t,
-    CType* const tile_scales_inv_c, CType* const tile_scales_inv_t, const size_t row_length,
-    const size_t num_rows, const size_t scale_stride_x, const size_t scale_stride_y,
-    const size_t scale_t_stride_x, const size_t scale_t_stride_y, const float epsilon,
-    FP8BlockwiseRowwiseOption rowwise_option, FP8BlockwiseColumnwiseOption columnwise_option,
-    const bool pow_2_scaling, const float* noop_ptr) {
+__global__ void __launch_bounds__(kThreadsPerBlock)
+    block_scaled_1d_cast_transpose_kernel(const IType* const input, OType* const output_c,
+                                          OType* const output_t, CType* const tile_scales_inv_c,
+                                          CType* const tile_scales_inv_t, const size_t row_length,
+                                          const size_t num_rows, const size_t scale_stride_x,
+                                          const size_t scale_stride_y,
+                                          const size_t scale_t_stride_x,
+                                          const size_t scale_t_stride_y, const float epsilon,
+                                          const bool return_rowwise, const bool return_columnwise,
+                                          const bool pow_2_scaling, const float* noop_ptr) {
   // skip execution if noop
   if (noop_ptr != nullptr && noop_ptr[0] == 1.0f) {
     return;
   }
-
-  bool return_rowwise = rowwise_option != FP8BlockwiseRowwiseOption::NONE;
-  bool return_columnwise_gemm_ready =
-      columnwise_option == FP8BlockwiseColumnwiseOption::COLUMNWISE_GEMM_READY;
-  bool return_columnwise_compact =
-      columnwise_option == FP8BlockwiseColumnwiseOption::COLUMNWISE_COMPACT;
 
   using SMemVec = Vec<IType, kNVecSMem>;
   using OVec = Vec<OType, kNVecOut>;
@@ -331,8 +302,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpo
     }
   }
 
-  // Step 3 (return_columnwise_gemm_ready): Transpose, cast and store to output_t
-  if (return_columnwise_gemm_ready) {
+  // Step 3 (return_columnwise): Transpose, cast and store to output_t
+  if (return_columnwise) {
     constexpr int c_stride =
         kThreadsPerBlock / kNumThreadsStore;  // Stride in columns of shared memory
     constexpr int num_iterations = kTileDim / (c_stride * kNVecSMem);
@@ -417,103 +388,6 @@ __global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpo
       }
     }
   }
-
-  // Step 4 (return_columnwise_compact): cast in 128x1 style and store to output, skip transpose
-  if (return_columnwise_compact) {
-    // thread tile should be 4x16, 16 means 8 smem reads
-    constexpr int kThreadTileRow = kTileDim / kThreadsPerWarp;
-    constexpr int kThreadTileCol = kNVecOut;
-    using RegVec = Vec<IType, kThreadTileCol>;
-    using RegScaleVec = Vec<CType, kThreadTileCol>;
-    constexpr int num_smem_reads = kNVecOut / kNVecSMem;
-    // c_stride will not be used here because we only have one iteration
-    // constexpr int c_stride = kThreadTileCol * kNumWarps / kNVecSMem;
-    constexpr int num_iterations =
-        kTileDim / (kNumWarps * kThreadTileCol);  // should be only one iteration
-    static_assert(num_iterations == 1,
-                  "num_iterations should be 1 for columnwise non-transpose case");
-    const int thr_idx_in_warp = threadIdx.x % kThreadsPerWarp;
-    const int warp_idx = threadIdx.x / kThreadsPerWarp;
-    const int r_s = thr_idx_in_warp * kThreadTileRow;               // Row in shared memory
-    int c_s = warp_idx * num_smem_reads;                            // Column in shared memory
-    size_t r_g = static_cast<size_t>(blockIdx.y) * kTileDim + r_s;  // Row in global memory
-    const size_t c_g =
-        static_cast<size_t>(blockIdx.x) * kTileDim + c_s * kNVecSMem;  // Column in global memory
-    const size_t num_ele = c_g < row_length
-                               ? min(static_cast<size_t>(kThreadTileCol), row_length - c_g)
-                               : 0;  // For not aligned case
-#pragma unroll
-    for (int iter = 0; iter < num_iterations; ++iter) {
-      RegVec reg_vec[kThreadTileRow];
-      RegScaleVec thr_scale;
-
-      // Step 3.1: Load from shared memory to registers
-#pragma unroll
-      for (int i = 0; i < kThreadTileRow; ++i) {
-        int r = r_s + i;
-#pragma unroll
-        for (int j = 0; j < num_smem_reads; ++j) {
-          int c = c_s + j;
-          SMemVec smem_vec = smem[r * kSMemCol + c];
-          // copy smem_vec to reg vec with its elements
-#pragma unroll
-          for (int k = 0; k < kNVecSMem; ++k) {
-            reg_vec[i].data.elt[j * kNVecSMem + k] = smem_vec.data.elt[k];
-          }
-        }
-      }
-#pragma unroll
-      for (int reg_idx = 0; reg_idx < kThreadTileCol; ++reg_idx) {
-        // Step 3.2: Compute local amax
-        CType amax = 0;
-#pragma unroll
-        for (int i = 0; i < kThreadTileRow; ++i) {
-          amax = fmaxf(amax, fabsf(reg_vec[i].data.elt[reg_idx]));
-        }
-        // Step 3.3: Reduce amax
-        const bool is_src_lane = thr_idx_in_warp == 0;
-        amax = warp_reduce_max<kThreadsPerWarp>(amax);
-        constexpr int lane_zero = 0;
-        amax = __shfl_sync(0xFFFFFFFF, amax, lane_zero);
-        // Step 3.4: Compute scale
-        CType scale;
-        scale = compute_scale_from_types<IType, OType>(amax, epsilon, pow_2_scaling);
-        thr_scale.data.elt[reg_idx] = scale;
-        // Step 3.5: Write scale_inv_t
-        bool write_scale_inv = is_src_lane;
-        if constexpr (!kAligned) {
-          write_scale_inv &= (c_g + reg_idx < row_length);
-        }
-        if (write_scale_inv) {
-          CType scale_inv = 1.0 / scale;
-          size_t row_idx = static_cast<size_t>(blockIdx.y);
-          size_t col_idx = static_cast<size_t>(blockIdx.x) * kTileDim + c_s * kNVecSMem + reg_idx;
-          tile_scales_inv_t[row_idx * scale_t_stride_y + col_idx * scale_t_stride_x] = scale_inv;
-        }
-      }
-      // Step 3.6: Quantize
-      for (int row_idx = 0; row_idx < kThreadTileRow; ++row_idx) {
-        OType* output_g =
-            &output_t[(r_g + row_idx) * row_length + c_g];  // Output address in global memory
-        OVec output_vec;
-#pragma unroll
-        for (int i = 0; i < kThreadTileCol; ++i) {
-          output_vec.data.elt[i] = static_cast<OType>(
-              static_cast<CType>(reg_vec[row_idx].data.elt[i]) * thr_scale.data.elt[i]);
-        }
-        // Step 3.7: Store output_t
-        if constexpr (kAligned) {
-          output_vec.store_to(output_g);
-        } else {
-          if (r_g + row_idx < num_rows) {
-            output_vec.store_to_elts(output_g, 0, num_ele);
-          }
-        }
-      }
-      // Step 3.8: Update output address, column index of shared memory
-      // this section shouldn't matter since we only have one iteration
-    }
-  }
 }
 
 }  // namespace
@@ -524,8 +398,7 @@ namespace transformer_engine::detail {
 void quantize_transpose_vector_blockwise(const SimpleTensor& input, SimpleTensor& scale_inv,
                                          SimpleTensor& scale_inv_t, SimpleTensor& output,
                                          SimpleTensor& output_t, const float epsilon,
-                                         FP8BlockwiseRowwiseOption rowwise_option,
-                                         FP8BlockwiseColumnwiseOption columnwise_option,
+                                         const bool return_rowwise, const bool return_columnwise,
                                          const bool pow2_scale, const SimpleTensor& noop_tensor,
                                          cudaStream_t stream) {
   NVTE_API_CALL(quantize_transpose_vector_blockwise);
@@ -554,50 +427,32 @@ void quantize_transpose_vector_blockwise(const SimpleTensor& input, SimpleTensor
   size_t scale_t_stride_x = 0;
   size_t scale_t_stride_y = 0;
 
-  if (rowwise_option != FP8BlockwiseRowwiseOption::NONE) {
-    NVTE_CHECK(rowwise_option == FP8BlockwiseRowwiseOption::ROWWISE_GEMM_READY ||
-                   rowwise_option == FP8BlockwiseRowwiseOption::ROWWISE_COMPACT,
-               "Unexpected rowwise enum value");
+  if (return_rowwise) {
     NVTE_CHECK(input.shape == output.shape, "Input and output must have the same shape.");
     NVTE_CHECK(scale_inv.shape.size() == 2, "Scale dimension must be 2.");
-    size_t scale_k = scale_inv.shape[1];
-    bool rowwise_compact = rowwise_option == FP8BlockwiseRowwiseOption::ROWWISE_COMPACT;
-    scale_stride_x = rowwise_compact ? 1 : scale_k;
-    scale_stride_y = rowwise_compact ? scale_k : 1;
+    scale_stride_x = scale_inv.shape[1];
+    scale_stride_y = 1;
   }
 
-  if (columnwise_option != FP8BlockwiseColumnwiseOption::NONE) {
+  if (return_columnwise) {
     NVTE_CHECK(output_t.shape.size() == input.shape.size(),
                "output_t must have same number of dimensions as input.");
-
     if (output_t.shape.size() > 0) {
-      if (columnwise_option == FP8BlockwiseColumnwiseOption::COLUMNWISE_GEMM_READY) {
-        NVTE_CHECK(output_t.shape[0] == row_length, "Wrong dimension 0 of output_t.");
-        for (size_t i = 1; i < output_t.shape.size(); ++i) {
-          NVTE_CHECK(output_t.shape.at(i) == input.shape.at(i - 1), "Wrong dimension in output_t");
-        }
-      } else {
-        NVTE_CHECK(columnwise_option == FP8BlockwiseColumnwiseOption::COLUMNWISE_COMPACT,
-                   "Unexpected columnwise option enum value");
-        NVTE_CHECK(output_t.shape[0] == input.shape[0], "Wrong dimension 0 of output_t.");
-        NVTE_CHECK(
-            input.shape == output_t.shape,
-            "Input and output_t must have the same shape for columnwise non-transpose case.");
+      NVTE_CHECK(output_t.shape[0] == row_length, "Wrong dimension 0 of output_t.");
+      for (size_t i = 1; i < output_t.shape.size(); ++i) {
+        NVTE_CHECK(output_t.shape.at(i) == input.shape.at(i - 1), "Wrong dimension in output_t");
       }
     }
-    if (rowwise_option != FP8BlockwiseRowwiseOption::NONE) {
+    if (return_rowwise) {
       // output may not be defined if rowwise quantization is not needed.
       NVTE_CHECK(output.dtype == output_t.dtype,
                  "output and output_t need to have the same dtype.");
     }
     NVTE_CHECK(scale_inv_t.shape.size() == 2, "Scale_t dimension must be 2.");
-    bool columnwise_compact = columnwise_option == FP8BlockwiseColumnwiseOption::COLUMNWISE_COMPACT;
-    size_t scale_t_k = scale_inv_t.shape[1];
-    scale_t_stride_x = columnwise_compact ? 1 : scale_t_k;
-    scale_t_stride_y = columnwise_compact ? scale_t_k : 1;
+    scale_t_stride_x = scale_inv_t.shape[1];
+    scale_t_stride_y = 1;
   }
-  auto output_dtype =
-      rowwise_option != FP8BlockwiseRowwiseOption::NONE ? output.dtype : output_t.dtype;
+  auto output_dtype = return_rowwise ? output.dtype : output_t.dtype;
 
   const size_t num_blocks_x = DIVUP(row_length, (size_t)kTileDim);
   const size_t num_blocks_y = DIVUP(num_rows, (size_t)kTileDim);
@@ -631,8 +486,8 @@ void quantize_transpose_vector_blockwise(const SimpleTensor& input, SimpleTensor
                   reinterpret_cast<OutputType*>(output_t.dptr),
                   reinterpret_cast<float*>(scale_inv.dptr),
                   reinterpret_cast<float*>(scale_inv_t.dptr), row_length, num_rows, scale_stride_x,
-                  scale_stride_y, scale_t_stride_x, scale_t_stride_y, epsilon, rowwise_option,
-                  columnwise_option, pow2_scale, noop_ptr);)  // kAligned
+                  scale_stride_y, scale_t_stride_x, scale_t_stride_y, epsilon, return_rowwise,
+                  return_columnwise, pow2_scale, noop_ptr);)  // kAligned
           )                                                   // OutputType
       )                                                       // InputType
   NVTE_CHECK_CUDA(cudaGetLastError());

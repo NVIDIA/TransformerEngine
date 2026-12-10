@@ -13,6 +13,7 @@
 #include <numeric>
 
 #include "common/common.h"
+#include "common/gemm/config.h"
 #include "common/util/cuda_driver.h"
 #include "common/util/cuda_runtime.h"
 #include "common/util/logging.h"
@@ -24,7 +25,7 @@
 
 using namespace std::placeholders;
 
-bool nvte_built_with_cublasmp() {
+bool nvte_built_with_cublasmp(void) {
 #ifdef NVTE_WITH_CUBLASMP
   return true;
 #else
@@ -38,6 +39,31 @@ namespace {
 
 std::vector<size_t> shape_to_vector(const NVTEShape &shape) {
   return std::vector<size_t>(shape.data, shape.data + shape.ndim);
+}
+
+// GEMM with an optional bias and GELU epilogue, accumulating into D if requested. In the backward
+// pass (grad=true), bias receives the bias gradient and pre_gelu_out provides the GELU input.
+void launch_gemm(const TensorWrapper &A, const TensorWrapper &B, const TensorWrapper &D,
+                 const TensorWrapper &bias, const TensorWrapper &pre_gelu_out, bool transa,
+                 bool transb, bool grad, const TensorWrapper &workspace, bool accumulate,
+                 int sm_count, cudaStream_t stream) {
+  NVTE_CHECK(!is_nvfp_scaling(A.scaling_mode()) && !is_nvfp_scaling(B.scaling_mode()),
+             "Comm+GEMM overlap does not support NVFP4 data.");
+  const bool with_gelu = pre_gelu_out.dptr() != nullptr;
+  MatmulConfig config;
+  if (grad) {
+    config.dbias_tensor = bias.data();
+    config.with_dgelu_epilogue = with_gelu;
+  } else {
+    config.bias_tensor = bias.data();
+    config.with_gelu_epilogue = with_gelu;
+  }
+  config.epilogue_aux_tensor = pre_gelu_out.data();
+  config.sm_count = sm_count;
+  const float alpha = 1.0f;
+  const float beta = accumulate ? 1.0f : 0.0f;
+  nvte_cublas_gemm(transa, transb, &alpha, A.data(), B.data(), &beta,
+                   accumulate ? D.data() : nullptr, D.data(), workspace.data(), &config, stream);
 }
 
 }  // namespace
@@ -226,8 +252,8 @@ TensorWrapper CommOverlapCore::get_tensor_chunk(const TensorWrapper &source, siz
              "Unsupported tensor format (", to_string(scaling_mode), ").");
   if (scaling_mode == NVTE_MXFP8_1D_SCALING) {
     uint8_t has_swizzled_scales = false;
-    nvte_get_tensor_param_v2(source.data(), NVTETensorParam::kNVTEWithGEMMSwizzledScales,
-                             &has_swizzled_scales, sizeof(has_swizzled_scales), nullptr);
+    nvte_get_tensor_param(source.data(), NVTETensorParam::kNVTEWithGEMMSwizzledScales,
+                          &has_swizzled_scales, sizeof(has_swizzled_scales), nullptr);
     NVTE_CHECK(has_swizzled_scales,
                "Expected MXFP8 tensor to have scales in GEMM swizzled format.");
   }
@@ -490,8 +516,8 @@ void CommOverlapBase::bulk_overlap(const TensorWrapper &A, bool transa, const Te
   // When the kernel launch order is defined, enforce the GEMM kernel launch to wait for the communication kernel launch
   if (_comm_launch_event)
     NVTE_CHECK_CUDA(cudaStreamWaitEvent((cudaStream_t)_stream_compute[0], _comm_launch_event, 0));
-  nvte_cublas_gemm(A.data(), B.data(), D.data(), bias.data(), pre_gelu_out.data(), transa, transb,
-                   grad, workspace.data(), accumulate, _math_sms, _stream_compute[0]);
+  launch_gemm(A, B, D, bias, pre_gelu_out, transa, transb, grad, workspace, accumulate, _math_sms,
+              _stream_compute[0]);
 
   _ub_comm->sms = ori_sms;
   NVTE_CHECK_CUDA(cudaEventRecord(_stop_comm, _stream_comm));
@@ -665,9 +691,8 @@ void CommOverlapBase::split_overlap_rs(const TensorWrapper &A, bool transa, cons
     auto bias_chunk = maybe_get_bias_chunk(0);
     auto workspace_chunk = get_tensor_chunk(workspace, 0, {workspace_size_chunk});
 
-    nvte_cublas_gemm(input_a_chunk.data(), B.data(), output_chunk.data(), bias_chunk.data(),
-                     pre_gelu_out.data(), transa, transb, grad, workspace_chunk.data(), accumulate,
-                     _math_sms, _stream_compute[0]);
+    launch_gemm(input_a_chunk, B, output_chunk, bias_chunk, pre_gelu_out, transa, transb, grad,
+                workspace_chunk, accumulate, _math_sms, _stream_compute[0]);
 
     for (int i = 1; i < _num_splits; i++) {
       input_a_chunk = get_tensor_chunk(A, i * input_a_chunk_size, input_a_chunk_shape);
@@ -676,9 +701,9 @@ void CommOverlapBase::split_overlap_rs(const TensorWrapper &A, bool transa, cons
       workspace_chunk = get_tensor_chunk(
           workspace, (i % _stream_compute.size()) * workspace_size_chunk, {workspace_size_chunk});
 
-      nvte_cublas_gemm(input_a_chunk.data(), B.data(), output_chunk.data(), bias_chunk.data(),
-                       pre_gelu_out.data(), transa, transb, grad, workspace_chunk.data(),
-                       accumulate, _math_sms, _stream_compute[i % _stream_compute.size()]);
+      launch_gemm(input_a_chunk, B, output_chunk, bias_chunk, pre_gelu_out, transa, transb, grad,
+                  workspace_chunk, accumulate, _math_sms,
+                  _stream_compute[i % _stream_compute.size()]);
 
       NVTE_CHECK_CUDA(
           cudaEventRecord(_start_comm, _stream_compute[(i - 1) % _stream_compute.size()]));
@@ -724,9 +749,9 @@ void CommOverlapBase::split_overlap_rs(const TensorWrapper &A, bool transa, cons
       auto workspace_chunk = get_tensor_chunk(
           workspace, (i % _stream_compute.size()) * workspace_size_chunk, {workspace_size_chunk});
 
-      nvte_cublas_gemm(input_a_chunk.data(), B.data(), output_chunk.data(), bias_chunk.data(),
-                       pre_gelu_out.data(), transa, transb, grad, workspace_chunk.data(),
-                       accumulate, _math_sms, _stream_compute[i % _stream_compute.size()]);
+      launch_gemm(input_a_chunk, B, output_chunk, bias_chunk, pre_gelu_out, transa, transb, grad,
+                  workspace_chunk, accumulate, _math_sms,
+                  _stream_compute[i % _stream_compute.size()]);
 
       NVTE_CHECK_CUDA(cudaEventRecord(_start_comm, _stream_compute[i % _stream_compute.size()]));
       NVTE_CHECK_CUDA(cudaStreamWaitEvent(_stream_comm, _start_comm, 0));
@@ -1132,9 +1157,9 @@ void CommOverlapP2PBase::split_overlap_ag(const TensorWrapper &A, bool transa,
       auto workspace_chunk = get_tensor_chunk(
           workspace, (i % _stream_compute.size()) * workspace_size_chunk, {workspace_size_chunk});
 
-      nvte_cublas_gemm(A.data(), input_b_chunk.data(), output_chunk.data(), bias.data(),
-                       aux_chunk.data(), transa, transb, grad, workspace_chunk.data(), accumulate,
-                       _math_sms, _stream_compute[i % _stream_compute.size()]);
+      launch_gemm(A, input_b_chunk, output_chunk, bias, aux_chunk, transa, transb, grad,
+                  workspace_chunk, accumulate, _math_sms,
+                  _stream_compute[i % _stream_compute.size()]);
 
       if (i < num_steps - 1) {
         // P2P communication
@@ -1178,9 +1203,9 @@ void CommOverlapP2PBase::split_overlap_ag(const TensorWrapper &A, bool transa,
       auto workspace_chunk = get_tensor_chunk(
           workspace, (i % _stream_compute.size()) * workspace_size_chunk, {workspace_size_chunk});
 
-      nvte_cublas_gemm(A.data(), input_b_chunk.data(), output_chunk.data(), bias.data(),
-                       aux_chunk.data(), transa, transb, grad, workspace_chunk.data(), accumulate,
-                       _math_sms, _stream_compute[i % _stream_compute.size()]);
+      launch_gemm(A, input_b_chunk, output_chunk, bias, aux_chunk, transa, transb, grad,
+                  workspace_chunk, accumulate, _math_sms,
+                  _stream_compute[i % _stream_compute.size()]);
 
       if (i < _tp_size - 1) {
         // P2P communication
@@ -1352,9 +1377,8 @@ void CommOverlapP2PBase::split_overlap_rs(const TensorWrapper &A, bool transa,
           cudaEventRecord(_start_compute, _stream_compute[(i - 2) % _stream_compute.size()]));
       NVTE_CHECK_CUDA(cudaStreamWaitEvent(_stream_compute[stream_id], _start_compute));
     }
-    nvte_cublas_gemm(A.data(), input_b_chunk.data(), output_chunk.data(), bias.data(),
-                     pre_gelu_out.data(), transa, transb, grad, workspace_chunk.data(), accumulate,
-                     _math_sms, _stream_compute[stream_id]);
+    launch_gemm(A, input_b_chunk, output_chunk, bias, pre_gelu_out, transa, transb, grad,
+                workspace_chunk, accumulate, _math_sms, _stream_compute[stream_id]);
 
     if (i > 0) {
       // P2P communication chunk

@@ -11,37 +11,14 @@
 #ifndef TRANSFORMER_ENGINE_ACTIVATION_H_
 #define TRANSFORMER_ENGINE_ACTIVATION_H_
 
+#include <cuda_runtime_api.h>
+#include <stdint.h>
+
 #include "transformer_engine.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/* Supported activations: GeLU, SiLU, ReLU, QuickGeLU, SquaredReLU */
-
-/*! \brief Computes activation of the input.
- *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,
- *         the block quantization (MXFP8) of the specified shape of the block will be used.
- *
- *  \param[in]     input     Input tensor for activation.
- *  \param[in,out] output    Output tensor.
- *  \param[in]     stream    CUDA stream used for the operation.
- */
-
-enum class NVTE_Activation_Type {
-  GELU,
-  GEGLU,
-  GLU,
-  SILU,
-  SWIGLU,
-  RELU,
-  REGLU,
-  QGELU,
-  QGEGLU,
-  SRELU,
-  SREGLU,
-  CLAMPED_SWIGLU
-};
 
 /*! \brief Computes the GeLU activation of the input.
  *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,
@@ -416,31 +393,6 @@ void nvte_swiglu(const NVTETensor input, NVTETensor output, cudaStream_t stream)
 void nvte_situglu(const NVTETensor input, NVTETensor output, float beta1, float beta2,
                   cudaStream_t stream);
 
-/*! \brief Computes the gated Swish activation of the input used in GPT OSS.
- *
- *  \deprecated This function has been deprecated in favor of nvte_clamped_swiglu_v2,
- *              which exposes a configurable offset for the linear (gate) component.
- *              This API is preserved for backward compatibility and is equivalent to
- *              calling nvte_clamped_swiglu_v2 with glu_linear_offset = 1.0.
- *
- *        See https://github.com/openai/gpt-oss/blob/a0a84273e9e0c14a233cb9befdfd159c2bcfa6cd/gpt_oss/torch/model.py#L250
- *        This Gated activation has two differences compared to the original SwiGLU
- *           1. Both gate and pre-activations are clipped based on parameter limit.
- *           2. Activation uses sigmoid(alpha * x) instead of sigmoid(x) used in Swish activation inspired
- *           by original GELU paper https://arxiv.org/pdf/1606.08415
- *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,
- *         the block quantization (MXFP8) of the specified shape of the block will be used.
- *
- *  \param[in]     input     Input tensor of shape [N, H * 2].
- *  \param[in,out] output    Output tensor of shape [N, H].
- *                           It computes Act(input[N, :H]) x input[N, H:]
- *  \param[in]     limit     Clipping limits for gate and pre-activation.
- *  \param[in]     alpha     Scaling factor for the sigmoid function used in the activation.
- *  \param[in]     stream    CUDA stream used for the operation.
- */
-void nvte_clamped_swiglu(const NVTETensor input, NVTETensor output, float limit, float alpha,
-                         cudaStream_t stream);
-
 /*! \brief Computes the gated Swish activation of the input used in GPT OSS, with a configurable
  *         offset for the linear (gate) component after clamping.
  *
@@ -460,8 +412,18 @@ void nvte_clamped_swiglu(const NVTETensor input, NVTETensor output, float limit,
  *  \param[in]     glu_linear_offset  Offset added to the linear component after clamping (typically 1.0).
  *  \param[in]     stream             CUDA stream used for the operation.
  */
-void nvte_clamped_swiglu_v2(const NVTETensor input, NVTETensor output, float limit, float alpha,
-                            float glu_linear_offset, cudaStream_t stream);
+void nvte_clamped_swiglu(const NVTETensor input, NVTETensor output, float limit, float alpha,
+                         float glu_linear_offset, cudaStream_t stream);
+
+/*! \brief Deprecated alias for nvte_clamped_swiglu.
+ *
+ *  \deprecated Use nvte_clamped_swiglu instead.
+ */
+static inline void nvte_clamped_swiglu_v2(const NVTETensor input, NVTETensor output, float limit,
+                                          float alpha, float glu_linear_offset,
+                                          cudaStream_t stream) {
+  nvte_clamped_swiglu(input, output, limit, alpha, glu_linear_offset, stream);
+}
 
 /*! \brief Computes ScaledSwiGLU without materializing GLU deinterleave.
  *
@@ -498,7 +460,7 @@ void nvte_scaled_situglu(const NVTETensor input, const NVTETensor act_scales, NV
  *
  *  Computes output = ClampedSwiGLU(input) * act_scales[:, None].
  *  This uses the same clamping, alpha, and linear-offset semantics as
- *  nvte_clamped_swiglu_v2.
+ *  nvte_clamped_swiglu.
  *
  *  \param[in]     input                Input tensor of shape [N, H * 2].
  *  \param[in]     act_scales           Row-wise activation scales of shape [N].
@@ -584,31 +546,6 @@ void nvte_dswiglu(const NVTETensor grad, const NVTETensor input, NVTETensor outp
 void nvte_dsituglu(const NVTETensor grad, const NVTETensor input, NVTETensor output, float beta1,
                    float beta2, cudaStream_t stream);
 
-/*! \brief Computes the gradient of gated Swish activation of the input used in GPT OSS.
- *
- *  \deprecated This function has been deprecated in favor of nvte_clamped_dswiglu_v2,
- *              which exposes a configurable offset for the linear (gate) component.
- *              This API is preserved for backward compatibility and is equivalent to
- *              calling nvte_clamped_dswiglu_v2 with glu_linear_offset = 1.0.
- *
- *        https://github.com/openai/gpt-oss/blob/a0a84273e9e0c14a233cb9befdfd159c2bcfa6cd/gpt_oss/torch/model.py#L250
- *        This activation has two differences compared to the original SwiGLU
- *           1. Both gate and pre-activations are clipped based on parameter limit.
- *           2. Activation uses sigmoid(alpha * x) instead of sigmoid(x) used in Swish activation inspired
- *           by original GELU paper https://arxiv.org/pdf/1606.08415
- *         If the scaling mode of the output tensor is set to NVTE_MXFP8_1D_SCALING,
- *         the block quantization (MXFP8) of the specified shape of the block will be used.
- *
- *  \param[in]     grad      Incoming gradient of shape [N, H].
- *  \param[in]     input     Forward input tensor of shape [N, H * 2].
- *  \param[in,out] output    Outgoing gradient of shape [N, H * 2].
- *  \param[in]     limit     Clipping limits for gate and pre-activation.
- *  \param[in]     alpha     Scaling factor for the sigmoid function used in the activation.
- *  \param[in]     stream    CUDA stream used for the operation.
- */
-void nvte_clamped_dswiglu(const NVTETensor grad, const NVTETensor input, NVTETensor output,
-                          float limit, float alpha, cudaStream_t stream);
-
 /*! \brief Computes the gradient of gated Swish activation of the input used in GPT OSS, with a
  *         configurable offset for the linear (gate) component after clamping.
  *
@@ -628,9 +565,18 @@ void nvte_clamped_dswiglu(const NVTETensor grad, const NVTETensor input, NVTETen
  *  \param[in]     glu_linear_offset  Offset added to the linear component after clamping (typically 1.0).
  *  \param[in]     stream             CUDA stream used for the operation.
  */
-void nvte_clamped_dswiglu_v2(const NVTETensor grad, const NVTETensor input, NVTETensor output,
-                             float limit, float alpha, float glu_linear_offset,
-                             cudaStream_t stream);
+void nvte_clamped_dswiglu(const NVTETensor grad, const NVTETensor input, NVTETensor output,
+                          float limit, float alpha, float glu_linear_offset, cudaStream_t stream);
+
+/*! \brief Deprecated alias for nvte_clamped_dswiglu.
+ *
+ *  \deprecated Use nvte_clamped_dswiglu instead.
+ */
+static inline void nvte_clamped_dswiglu_v2(const NVTETensor grad, const NVTETensor input,
+                                           NVTETensor output, float limit, float alpha,
+                                           float glu_linear_offset, cudaStream_t stream) {
+  nvte_clamped_dswiglu(grad, input, output, limit, alpha, glu_linear_offset, stream);
+}
 
 /*! \brief Computes ScaledSwiGLU backward without materializing GLU deinterleave.
  *
