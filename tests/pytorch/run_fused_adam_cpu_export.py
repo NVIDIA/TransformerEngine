@@ -8,6 +8,7 @@ Run on one GPU with ``python tests/pytorch/run_fused_adam_cpu_export.py``.
 Use ``torchrun --standalone --nproc-per-node=2`` to also cover sharded DTensors.
 """
 
+import gc
 import io
 import os
 import tempfile
@@ -198,6 +199,9 @@ def check_export_memory():
             parameter.grad = torch.ones_like(parameter)
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
+        # Earlier round trips leave GPU buffers in unreachable reference cycles. Collect them
+        # now so they are not freed while the export is being measured.
+        gc.collect()
         torch.cuda.synchronize()
         before = torch.cuda.memory_allocated()
         torch.cuda.reset_peak_memory_stats()
