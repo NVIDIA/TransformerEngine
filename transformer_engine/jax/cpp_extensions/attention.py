@@ -3818,12 +3818,11 @@ def fused_attn_bwd(
             )
         ) or (
             not FusedAttnHelper.is_non_deterministic_allowed()
-            and cudnn_attention.cudnn_version() >= 91801
             and attn_bias_type in (AttnBiasType.NO_BIAS, AttnBiasType.ALIBI)
             and dropout_probability == 0.0
         ), (
             "For sm100+, non-deterministic bprop does not support bias with dropout,"
-            " and deterministic bprop (cuDNN 9.18.1+) does not support bias or dropout"
+            " and deterministic bprop does not support bias or dropout"
         )
 
     fused_config = _FusedAttnConfig(

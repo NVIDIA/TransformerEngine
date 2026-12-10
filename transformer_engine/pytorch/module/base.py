@@ -86,9 +86,6 @@ __all__ = [
     "UserBufferQuantizationMode",
 ]
 
-_2X_ACC_FPROP = False
-_2X_ACC_DGRAD = True
-_2X_ACC_WGRAD = True
 _ub_communicators = None
 _ub_initialized = False
 _ub_with_cublasmp = False

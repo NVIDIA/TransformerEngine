@@ -2,6 +2,8 @@
 #
 # See LICENSE for license information.
 import collections
+import functools
+import gc
 import logging
 import os
 import re
@@ -32,6 +34,7 @@ from transformer_engine.pytorch import (
 from transformer_engine.pytorch.attention.dot_product_attention import (
     _attention_backends,
 )
+import transformer_engine.pytorch.attention.dot_product_attention.utils as dpa_utils
 from transformer_engine.pytorch.attention.dot_product_attention.utils import (
     AttentionParams,
     FlashAttentionUtils,
@@ -41,6 +44,7 @@ from transformer_engine.pytorch.attention.dot_product_attention.utils import (
     get_attention_backend,
     get_fused_attn_spec,
     get_thd_padding_mask,
+    should_pad_qkv_head_dim,
 )
 from transformer_engine.pytorch.attention import RotaryPositionEmbedding
 import transformer_engine.pytorch.cpp_extensions as ext
@@ -108,11 +112,31 @@ seed = 1234
 reset_rng_states()
 
 
+# Python 3.14.0 through 3.14.4 collect the old generation incrementally, so cycles
+# holding attention activations survive hundreds of tests and exhaust the GPU. The
+# incremental collector was reverted in 3.14.5, so this whole block can go once CI
+# is past 3.14.4.
+# TODO(Charlene): Remove this workaround once the CI image uses Python 3.14.5 or newer.
+_NEEDS_GC_WORKAROUND = (3, 14, 0) <= sys.version_info[:3] < (3, 14, 5)
+
+# Memory left free for the next test to run in.
+_GC_HEADROOM_BYTES = 64 * 1024**3
+_GC_MIN_BUDGET_BYTES = 4 * 1024**3
+
+
+@functools.lru_cache(maxsize=None)
+def _gc_budget_bytes() -> int:
+    total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+    return max(total - _GC_HEADROOM_BYTES, _GC_MIN_BUDGET_BYTES)
+
+
 # Reset FP8 global state manager
 @pytest.fixture(autouse=True)
 def reset_global_fp8_state():
     yield
     FP8GlobalStateManager.reset()
+    if _NEEDS_GC_WORKAROUND and torch.cuda.memory_allocated() > _gc_budget_bytes():
+        gc.collect()
 
 
 @pytest.mark.parametrize(
@@ -772,12 +796,6 @@ def test_fused_attn_query_propagates_setup_errors(error, monkeypatch):
     "changes,version,capability,reason",
     (
         ({"qkv_dtype": DType.kFloat32}, 92700, (10, 0), "Unsupported QKV dtype"),
-        (
-            {"cuda_graph": True, "max_seqlen_kv": 127},
-            91500,
-            (10, 0),
-            "Known cuDNN <= 9.15 issue with CUDA graph",
-        ),
         (
             {"qkv_layout": QKVLayout["thd_thd_thd"], "num_tokens_q": 256, "num_tokens_kv": 256},
             92700,
@@ -1616,6 +1634,9 @@ def test_fused_attn_graph_cache():
     if "[CACHE-TEST] fused=1" not in result.stdout:
         pytest.skip("No FusedAttention backend for the graph cache test config.")
 
+    context = f"\n--- stderr ---\n{result.stderr[-8000:]}"
+    assert "nanobind: leaked" not in result.stderr, context
+
     # Group the cache diagnostics:
     # events[phase][(pass, event)] = count of events
     # miss_keys[phase][pass] = set of distinct cache keys that missed
@@ -1634,8 +1655,6 @@ def test_fused_attn_graph_cache():
         events[phase][(event_pass, event)] += 1
         if event == "MISS":
             miss_keys[phase][event_pass].add(event_match.group("rest").split("|")[-1].strip())
-
-    context = f"\n--- stderr ---\n{result.stderr[-8000:]}"
 
     for pass_name in ("fwd", "bwd"):
 
@@ -2012,7 +2031,6 @@ def test_dpa_softmax(dtype, model_configs, model):
     test_dot_product_attention(dtype, model_configs, model, True, "bshd_bshd_bshd", False, False)
 
 
-@pytest.mark.skipif(get_cudnn_version() < (9, 18, 0), reason="cuDNN 9.18.0+ is required.")
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("model_configs", [model_configs_softmax])
 @pytest.mark.parametrize("model", model_configs_softmax.keys())
@@ -2430,6 +2448,92 @@ model_configs_mla = {
 def test_dpa_mla(dtype, model_configs, model):
     """Test DotProductAttention module with Multi-Latent Attention (MLA)"""
     test_dot_product_attention(dtype, model_configs, model, True, None, False, False)
+
+
+def _make_mla_attn_params(dtype, config, head_dim_qk, head_dim_v):
+    """Build the attention params a THD MLA config would feed into backend selection."""
+    return dpa_utils.AttentionParams(
+        qkv_dtype=dtype,
+        qkv_layout="sbhd_sbhd_sbhd" if config.attn_type == "self" else "bshd_bshd_bshd",
+        batch_size=config.batch_size,
+        num_heads=config.num_heads,
+        num_gqa_groups=config.num_gqa_groups,
+        max_seqlen_q=config.max_seqlen_q,
+        max_seqlen_kv=config.max_seqlen_kv,
+        head_dim_qk=head_dim_qk,
+        head_dim_v=head_dim_v,
+        attn_mask_type=config.attn_mask_type,
+        is_training=True,
+    )
+
+
+@pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
+@pytest.mark.parametrize("dtype", param_types)
+@pytest.mark.parametrize("model_configs", [model_configs_mla])
+@pytest.mark.parametrize("model", model_configs_mla.keys())
+def test_dpa_mla_should_pad(dtype, model_configs, model):
+    """Test whether optional padding works correctly.
+
+    It either pads (1) in case it's required for a functioning kernel or (2) to select a faster
+    backend. Otherwise padding should be avoided since it becomes redundant.
+    """
+    config = model_configs[model]
+    native_params = _make_mla_attn_params(dtype, config, config.head_dim_qk, config.head_dim_v)
+    padded_head_dim = max(config.head_dim_qk, config.head_dim_v)
+    padded_params = _make_mla_attn_params(dtype, config, padded_head_dim, padded_head_dim)
+
+    # Equal head dims run on any backend as-is, so padding is never warranted.
+    assert not should_pad_qkv_head_dim(padded_params, False), "suggested padding equal-sized QK/V"
+
+    # Packed FP8 buffers must never be padded; the kernel would read the unpadded data.
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID, fp8_dpa=True)
+    fp8_params = replace(native_params, fp8=True, fp8_meta={"recipe": fp8_recipe})
+    assert not should_pad_qkv_head_dim(fp8_params, True), "suggested padding packed FP8 inputs"
+
+    native_backend = dpa_utils.get_attention_backend(native_params)
+    native_flash, native_fused = native_backend[0], native_backend[2]
+    padded_backend = dpa_utils.get_attention_backend(padded_params)
+    padded_flash, padded_fused = padded_backend[0], padded_backend[2]
+
+    if should_pad_qkv_head_dim(native_params, False):
+        assert padded_flash or padded_fused, "suggested padding onto no faster backend"
+        assert (padded_flash, padded_fused) != (
+            native_flash,
+            native_fused,
+        ), "suggested padding onto the same backend"
+    else:
+        assert (
+            native_flash or native_fused or not (padded_flash or padded_fused)
+        ), "did not suggest padding when it was the only way onto a faster backend"
+
+
+@pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
+@pytest.mark.parametrize("dtype", param_types)
+@pytest.mark.parametrize("model_configs", [model_configs_mla])
+@pytest.mark.parametrize("model", model_configs_mla.keys())
+def test_dpa_mla_should_pad_cache(dtype, model_configs, model):
+    """A memoized padding decision must match a freshly computed one.
+
+    `run_dot_product_attention` enables one backend at a time without changing the attention
+    params, so a decision cached for one backend must not leak into the next.
+    """
+    config = model_configs[model]
+    native_params = _make_mla_attn_params(dtype, config, config.head_dim_qk, config.head_dim_v)
+    saved = {name: os.environ.get(name) for name in dpa_utils.BACKEND_SELECTION_ENV_VARS}
+    try:
+        should_pad_qkv_head_dim(native_params, False)
+        os.environ["NVTE_FLASH_ATTN"] = "0"
+        os.environ["NVTE_FUSED_ATTN"] = "0"
+        cached = should_pad_qkv_head_dim(native_params, False)
+        fresh = should_pad_qkv_head_dim(native_params, False, invalidate_cache=True)
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        dpa_utils.clear_should_pad_qkv_head_dim_cache()
+    assert cached == fresh, "reused a stale padding decision after backend availability changed"
 
 
 model_configs_mask = {
@@ -4854,9 +4958,6 @@ def _run_ref_mha_f16(dtype, config, backend):
 
 
 _CUBLASLT_WORKSPACE_SIZE_BYTES = 33_554_432  # 32MiB
-_2X_ACC_FPROP = False
-_2X_ACC_DGRAD = False
-_2X_ACC_WGRAD = False
 
 META_QKV = FP8FwdTensorIdx.GEMM1_OUTPUT
 META_DQKV = FP8BwdTensorIdx.GRAD_OUTPUT1
@@ -4911,7 +5012,6 @@ class _custom_mha_fp8(torch.autograd.Function):
             bias=qkv_bias,
             out_dtype=qkv_weight_fp8.dtype,
             quantization_params=qkv_quantizer,
-            use_split_accumulator=_2X_ACC_FPROP,
         )
         qkv_layout = "bs3hd"
         o_format = "bshd"
@@ -5038,7 +5138,6 @@ class _custom_mha_fp8(torch.autograd.Function):
                 qkv_weight_fp8,
                 dqkv_c,
                 ctx.dtype,
-                use_split_accumulator=_2X_ACC_DGRAD,
                 layout="NN",
             )
 
@@ -5047,7 +5146,6 @@ class _custom_mha_fp8(torch.autograd.Function):
                 inp_fp8,
                 dqkv,
                 ctx.dtype,
-                use_split_accumulator=_2X_ACC_WGRAD,
                 layout="NT",
             )
 
