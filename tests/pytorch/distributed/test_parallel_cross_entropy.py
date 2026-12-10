@@ -12,8 +12,8 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-import transformer_engine_torch as tex
 import transformer_engine.pytorch as te
+import transformer_engine_torch as tex
 from transformer_engine.common.recipe import MXFP8BlockScaling
 from transformer_engine.pytorch import (
     get_cross_entropy_grad_quantizer,

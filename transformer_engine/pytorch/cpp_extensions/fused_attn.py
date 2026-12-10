@@ -685,15 +685,6 @@ def _support_reason(config, version, capability, backward=False):
     if not fp8:
         if q_format == kv_format == "thd" and capability < (9, 0):
             return "F16/BF16 fused attention with THD format requires sm90 or later."
-        affected_cuda_graph = version <= 91500 and config.cuda_graph and config.max_seqlen_kv % 128
-        if (
-            affected_cuda_graph
-            and config.is_training
-            and q_format == kv_format
-            and q_format in ("bshd", "sbhd")
-            and not padding
-        ):
-            return "Known cuDNN <= 9.15 issue with CUDA graph. Please upgrade cuDNN."
         if (
             backward
             and ragged_stats

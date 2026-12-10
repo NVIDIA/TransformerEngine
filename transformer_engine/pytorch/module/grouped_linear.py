@@ -25,9 +25,6 @@ from transformer_engine.pytorch.tensor.grouped_tensor import (
 from .base import (
     quantize_weight,
     TransformerEngineBaseModule,
-    _2X_ACC_FPROP,
-    _2X_ACC_DGRAD,
-    _2X_ACC_WGRAD,
     _attach_high_precision_init_val,
     _clear_high_precision_init_val,
     _get_high_precision_init_val,
@@ -439,9 +436,6 @@ def _grouped_linear_forward_impl(
     )
 
     # Perform GEMM
-    fprop_use_split_accumulator = _2X_ACC_FPROP
-    if fp8 and hasattr(args.fp8_recipe, "fp8_gemm_fprop"):
-        fprop_use_split_accumulator = args.fp8_recipe.fp8_gemm_fprop.use_split_accumulator
     general_grouped_gemm(
         weights_fp8,
         inputmats,
@@ -452,7 +446,6 @@ def _grouped_linear_forward_impl(
         m_splits=m_splits,
         bias=biases,
         use_bias=use_bias,
-        use_split_accumulator=fprop_use_split_accumulator,
     )
 
     if args.fp8_calibration:
@@ -494,9 +487,11 @@ def _grouped_linear_forward_impl(
             # GTP: gathered workspace is transient (re-gathered in backward), don't save it.
             weights_fp8 = [None] * num_gemms
             saved_weights = args.weights
-        if args.frozen_fp4:
+        elif not args.input_requires_grad:
+            weights_fp8 = [None] * num_gemms
+        elif args.frozen_fp4:
             # Save packed FP4 weights and dequantize them again for dgrad in backward.
-            weights_fp8 = weights if args.input_requires_grad else [None] * num_gemms
+            weights_fp8 = weights
         tensors_to_save = (*inputmats, *weights_fp8, *saved_weights, *biases)
 
     return out.view(-1, *inp.shape[1:-1], out.shape[-1]), new_workspaces, tensors_to_save
@@ -663,9 +658,6 @@ def _grouped_linear_backward_impl(
         weights = materialize_weight_for_backward(origin_weights)
 
     if args.requires_dgrad:
-        dgrad_use_split_accumulator = _2X_ACC_DGRAD
-        if (args.fp8 or args.debug) and hasattr(args.fp8_recipe, "fp8_gemm_dgrad"):
-            dgrad_use_split_accumulator = args.fp8_recipe.fp8_gemm_dgrad.use_split_accumulator
         dgrad = _GroupedLinear._validate_or_alloc_output(
             args.dgrad_out,
             sum(m_splits),
@@ -707,7 +699,6 @@ def _grouped_linear_backward_impl(
             layout="NN",
             m_splits=m_splits,
             grad=True,
-            use_split_accumulator=dgrad_use_split_accumulator,
         )
 
     if args.weights_requires_grad:
@@ -715,9 +706,6 @@ def _grouped_linear_backward_impl(
             raise RuntimeError(
                 "distributed-weight GroupedLinear requires delay_wgrad_compute=False."
             )
-        wgrad_use_split_accumulator = _2X_ACC_WGRAD
-        if args.fp8 and hasattr(args.fp8_recipe, "fp8_gemm_wgrad"):
-            wgrad_use_split_accumulator = args.fp8_recipe.fp8_gemm_wgrad.use_split_accumulator
         if args.fuse_wgrad_accumulation:
             wgrad_list = main_grads
         else:
@@ -769,7 +757,6 @@ def _grouped_linear_backward_impl(
             # including when delayed wgrad no longer owns bias accumulation.
             use_bias=args.use_bias and not (args.fp8 or args.debug),
             bias=biases,
-            use_split_accumulator=wgrad_use_split_accumulator,
             accumulate=(
                 accumulate_wgrad_into_param_main_grad
                 if not is_dist_weight and not args.origin_weights_overwrite_main_grad
@@ -978,16 +965,12 @@ def _grouped_linear_graph_safe_forward(args: GroupedLinearFwdArgs) -> Tuple[Any,
             dtype=activation_dtype,
         )
 
-    fprop_use_split_accumulator = _2X_ACC_FPROP
-    if fp8 and hasattr(args.fp8_recipe, "fp8_gemm_fprop"):
-        fprop_use_split_accumulator = args.fp8_recipe.fp8_gemm_fprop.use_split_accumulator
     general_grouped_gemm_for_grouped_tensor(
         weights_for_gemm,
         grouped_x,
         grouped_out,
         layout="TN",
         bias=grouped_bias,
-        use_split_accumulator=fprop_use_split_accumulator,
     )
 
     tensors_to_save = None
@@ -1201,9 +1184,6 @@ def _grouped_linear_graph_safe_backward(
 
     dgrad = None
     if args.requires_dgrad:
-        dgrad_use_split_accumulator = _2X_ACC_DGRAD
-        if args.fp8 and hasattr(args.fp8_recipe, "fp8_gemm_dgrad"):
-            dgrad_use_split_accumulator = args.fp8_recipe.fp8_gemm_dgrad.use_split_accumulator
         if args.frozen_fp4:
             weights_for_gemm = [
                 _GroupedLinear._maybe_dequantize(weight, args.activation_dtype)
@@ -1233,7 +1213,6 @@ def _grouped_linear_graph_safe_backward(
             grouped_dy,
             grouped_dgrad,
             layout="NN",
-            use_split_accumulator=dgrad_use_split_accumulator,
         )
 
     if is_dist_weight:
@@ -1254,9 +1233,6 @@ def _grouped_linear_graph_safe_backward(
             raise RuntimeError(
                 "distributed-weight GroupedLinear requires delay_wgrad_compute=False."
             )
-        wgrad_use_split_accumulator = _2X_ACC_WGRAD
-        if args.fp8 and hasattr(args.fp8_recipe, "fp8_gemm_wgrad"):
-            wgrad_use_split_accumulator = args.fp8_recipe.fp8_gemm_wgrad.use_split_accumulator
         if args.fuse_wgrad_accumulation:
             if args.single_grouped_weight:
                 main_grad = main_grads[0]
@@ -1308,7 +1284,6 @@ def _grouped_linear_graph_safe_backward(
                 grad_output_mats,
                 grad_weights,
                 layout="NT",
-                use_split_accumulator=wgrad_use_split_accumulator,
                 accumulate=accumulate,
             )
             return None, (), None

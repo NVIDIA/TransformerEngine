@@ -71,12 +71,3 @@ void nvte_copy_host_to_device_via_kernel(const void *host_ptr, void *device_ptr,
     NVTE_CHECK_CUDA(cudaGetLastError());
   }
 }
-
-void nvte_convert_pointers_to_tensor(const uint64_t *host_ptrs, NVTETensor output, int64_t count,
-                                     cudaStream_t stream) {
-  NVTE_API_CALL(nvte_convert_pointers_to_tensor);
-  using namespace transformer_engine;
-  Tensor *out_tensor = convertNVTETensorCheck(output);
-  nvte_copy_host_to_device_via_kernel(host_ptrs, out_tensor->data.dptr,
-                                      static_cast<size_t>(count) * sizeof(uint64_t), stream);
-}

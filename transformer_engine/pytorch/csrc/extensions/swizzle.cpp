@@ -256,7 +256,7 @@ std::optional<at::Tensor> multi_tensor_swizzle_scales_for_gemm_impl(
   auto set_param = [](NVTETensor t, NVTETensorParam param, void *dptr,
                       transformer_engine::DType dtype, const NVTEShape &shape) {
     NVTEBasicTensor data{dptr, static_cast<NVTEDType>(dtype), shape};
-    nvte_set_tensor_param_v2(t, param, &data, sizeof(data));
+    nvte_set_tensor_param(t, param, &data, sizeof(data));
   };
 
   // Cache output scale dtype/shape per tensor so we can update the
@@ -265,8 +265,8 @@ std::optional<at::Tensor> multi_tensor_swizzle_scales_for_gemm_impl(
   for (size_t i = 0; i < n_swizzle; ++i) {
     auto &tensor = *tensors_needing_swizzle[i];
     const uint8_t swizzled_flag = 1;
-    nvte_set_tensor_param_v2(outputs_nvte[i], kNVTEWithGEMMSwizzledScales, &swizzled_flag,
-                             sizeof(swizzled_flag));
+    nvte_set_tensor_param(outputs_nvte[i], kNVTEWithGEMMSwizzledScales, &swizzled_flag,
+                          sizeof(swizzled_flag));
     if (rowwise_usage) {
       const auto data_nvte = tensor.get_rowwise_data();
       const auto scales_nvte = tensor.get_rowwise_scale_inv();

@@ -34,10 +34,10 @@ def install_requirements() -> List[str]:
         frontend_version = distribution_version("nvidia-cudnn-frontend")
     except PackageNotFoundError as exc:
         raise RuntimeError(
-            "Building TE/JAX requires nvidia-cudnn-frontend>=1.31.0 to be installed."
+            "Building TE/JAX requires nvidia-cudnn-frontend>=1.33.0 to be installed."
         ) from exc
-    if version.parse(frontend_version) < version.parse("1.31.0"):
-        raise RuntimeError("Building TE/JAX requires nvidia-cudnn-frontend>=1.31.0.")
+    if version.parse(frontend_version) < version.parse("1.33.0"):
+        raise RuntimeError("Building TE/JAX requires nvidia-cudnn-frontend>=1.33.0.")
     return ["jax>=0.5.3", "flax>=0.7.1", f"nvidia-cudnn-frontend=={frontend_version}", "triton"]
 
 

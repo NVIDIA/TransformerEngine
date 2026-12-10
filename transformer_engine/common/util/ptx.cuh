@@ -555,8 +555,8 @@ __device__ __forceinline__ float decode_e2m1(uint32_t code) {
 }
 
 __device__ __forceinline__ float4 decode_fp4x4(uint16_t bits) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-  // Decode directly to avoid the software FP6 conversion used by CUDA on Hopper.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+  // Decode directly to avoid the software FP6 conversion on pre-Blackwell GPUs.
   return make_float4(decode_e2m1(bits), decode_e2m1(bits >> FP4_BITS_PER_ELEMENT),
                      decode_e2m1(bits >> (2 * FP4_BITS_PER_ELEMENT)),
                      decode_e2m1(bits >> (3 * FP4_BITS_PER_ELEMENT)));

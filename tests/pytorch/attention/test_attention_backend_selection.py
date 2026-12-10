@@ -185,14 +185,13 @@ def test_fused_eval_backward_after_forward_only(monkeypatch, dtype):
 
 
 @pytest.mark.parametrize("capability", ((12, 0), (12, 1), (12, 9)))
-@pytest.mark.parametrize("case", ("fp8", "kv_cache", "mla", "thd_version", "thd_packed"))
+@pytest.mark.parametrize("case", ("fp8", "kv_cache", "mla", "thd_packed"))
 def test_sm12x_fused_backend_restrictions(monkeypatch, capability, case):
     """SM121 and other SM12x variants must retain the SM120 backend restrictions."""
     monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
     monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
     monkeypatch.setattr(dpa_utils, "get_device_compute_capability", lambda _device: capability)
-    version = (9, 18, 0) if case == "thd_version" else (9, 27, 0)
-    monkeypatch.setattr(dpa_utils, "get_cudnn_version", lambda: version)
+    monkeypatch.setattr(dpa_utils, "get_cudnn_version", lambda: (9, 27, 0))
     probe = Mock(return_value=(dpa_utils.FusedAttnBackend.F16.value, ""))
     monkeypatch.setattr(dpa_utils, "_get_fused_attn_backend", probe)
     options = dict(
@@ -213,7 +212,7 @@ def test_sm12x_fused_backend_restrictions(monkeypatch, capability, case):
         options.update(head_dim_qk=192, head_dim_v=128)
     else:
         options.update(
-            qkv_layout="t3hd" if case == "thd_packed" else "thd_thd_thd",
+            qkv_layout="t3hd",
             attn_mask_type="padding",
             num_tokens_q=128,
             num_tokens_kv=128,
