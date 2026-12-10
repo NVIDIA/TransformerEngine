@@ -27,6 +27,7 @@
 #include "../common.h"
 #include "../util/cuda_runtime.h"
 #include "../util/logging.h"
+#include "../util/system.h"
 #include "nccl_ep_provider.h"
 
 namespace transformer_engine {
@@ -380,11 +381,12 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
     auto set_sm_env = [](const char* name, int value, std::string& applied) {
       if (value > 0) {
         applied = std::to_string(value);
-        setenv(name, applied.c_str(), /*overwrite=*/1);
+        transformer_engine::setenv(name, applied);
         return;
       }
-      const char* current = std::getenv(name);
-      if (current != nullptr && !applied.empty() && applied == current) unsetenv(name);
+      if (!applied.empty() && transformer_engine::getenv(name) == applied) {
+        transformer_engine::unsetenv(name);
+      }
       applied.clear();
     };
     set_sm_env("NCCL_EP_SHUFFLE_SMS", group_config.shuffle_num_sms, shuffle_sms_applied);
@@ -402,7 +404,7 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
     const char* current = std::getenv("NCCL_EP_DETERMINISTIC");
     if (current == nullptr || deterministic_env_applied == current) {
       deterministic_env_applied = group_config.deterministic ? "1" : "0";
-      setenv("NCCL_EP_DETERMINISTIC", deterministic_env_applied.c_str(), /*overwrite=*/1);
+      transformer_engine::setenv("NCCL_EP_DETERMINISTIC", deterministic_env_applied);
     }
   }
   NVTE_CHECK_NCCL(nccl_ep::create_group(&ep_group_, ep_comm, &cfg));
