@@ -74,23 +74,23 @@ DEFAULT_TIMEOUT_S = 1800.0
 class Case:
     """The callables a benchmarkable test hands the harness, and the metadata it records.
 
-    One opaque ``state`` threads through every callable: ``dist_init`` creates it for a
-    multi-rank Case, ``setup`` fills in the test data, and a serial Case's ``setup`` is
-    handed ``None``.
+    ``setup`` receives the state ``dist_init`` built for a multi-rank Case, or ``None`` for a
+    serial one, and returns a new state holding the test data, which the other callables receive.
     """
 
     setup: Callable[[Any], Any]
     evaluate: Callable[[Any], Any]
     reference: Callable[[Any], Any] | None = None
     verify: Callable[[Any, Any], None] | None = None
-    reset: Callable[[Any], None] | None = None
+    #: Undoes what ``setup`` created; the harness runs ``setup`` again before the next call.
+    teardown: Callable[[Any], None] | None = None
     dist_init: Callable[[int, int, str, int], Any] | None = None
     dist_clean: Callable[[Any], None] | None = None
     #: Must block the host, not merely order the stream.
     barrier: Callable[[Any], None] | None = None
     num_gpus: int = 1
     timeout: float = DEFAULT_TIMEOUT_S
-    #: Ignored when ``reset`` is set; those cases run one inner iteration.
+    #: Ignored when ``teardown`` is set; those cases run one inner iteration.
     batchable: bool = True
     time_reference: bool = True
     bytes_moved: int | None = None

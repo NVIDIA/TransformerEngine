@@ -35,16 +35,20 @@ Build a ``Case`` from four callables and return it:
 
        return Case(setup=setup, evaluate=evaluate, reference=reference, verify=verify)
 
-``setup`` receives the test's state and returns it; it is ``None`` for an ordinary
-single-GPU test. ``setup`` must be deterministic, because benchmark mode calls it again for each
-timed variant.
+``setup`` receives ``None`` for an ordinary single-GPU test and returns the state the other
+callables receive. ``setup`` must be deterministic, because the harness calls it again before
+evaluating, before running the reference, and for each timed variant.
 ``verify`` is required whenever ``reference`` is set; there is no default comparator, so build one
 on ``tests/pytorch/utils.py::dtype_tols`` or ``tests/jax/utils.py::assert_allclose``. Raise
 ``CaseSkip`` from ``setup`` when a backend or architecture is unavailable and the test is skipped.
 
-Optional fields: ``reset(state)`` runs between timed samples for cases that mutate their state,
-``time_reference=False`` records only the Transformer Engine path, and ``bytes_moved`` / ``flops``
-add ``bandwidth_GBps`` and ``tflops`` to the recorded numbers.
+Optional fields: ``teardown(state)`` undoes what ``setup`` created, such as communicators or
+buffers that outlive the state's own references; the harness then runs ``setup`` again before
+every call, so each timed sample starts from a fresh state. ``evaluate``'s output must stay valid
+after its ``teardown``: ``verify`` compares it with the reference's output before the reference's
+own ``teardown``. ``time_reference=False`` records only
+the Transformer Engine path, and ``bytes_moved`` / ``flops`` add ``bandwidth_GBps`` and
+``tflops`` to the recorded numbers.
 
 Marking it for benchmarking
 ---------------------------
@@ -99,9 +103,9 @@ The test says only how many ranks it wants and what each one does, so what gets 
 the compute rather than the process startup and rendezvous in front of it.
 
 Multi-rank Cases add three callables. ``dist_init`` receives this rank, the world size and
-the coordinator address and port, builds the process group, and returns it as the state;
-every other callable receives that state, and ``setup`` must keep the distributed part of it
-intact when it adds the test data:
+the coordinator address and port, builds the process group, and returns it as the state.
+``setup`` receives that state itself, never a copy, and returns a new object that references
+it alongside the test data; the harness fails a ``setup`` that returns the state it received:
 
 .. code-block:: python
 
@@ -124,8 +128,7 @@ intact when it adds the test data:
            dist.barrier(group=state["pg"])
 
        def setup(state):
-           state["x"] = make_input(hidden_size, state["rank"], dtype)
-           return state                      # keep what dist_init put there
+           return {**state, "x": make_input(hidden_size, state["rank"], dtype)}
 
        ...
        return Case(
@@ -143,7 +146,7 @@ so the rendezvous matches what the test would see under ``torchrun``. A test tha
 ``file://`` is free to choose its own path.
 
 ``dist_init`` and ``dist_clean`` run once per point, so the process group survives every
-timed sample; ``setup`` and ``reset`` run per variant and touch only the test data.
+timed sample; ``setup`` and ``teardown`` touch only the test data.
 ``dist_clean`` runs whether the body succeeded or failed.
 
 ``barrier`` is required whenever ``num_gpus`` is greater than one, and must block the host
@@ -194,8 +197,8 @@ lasting host launch overhead and changes the GPU's power state, so a process tak
 samples before it traces anything: pytest profiles every timed point in a pass after the session's
 timing, and a spawned rank profiles its one point after timing it. A point that fails profiling
 fails its test. Each kernel is attributed to the call that launched it,
-from any host thread (autograd backward included); kernels launched by ``reset`` or ``barrier``
-are excluded. The record gains ``kernels`` -- per demangled kernel name, the geometric-mean
+from any host thread (autograd backward included); kernels launched by ``setup``, ``teardown``
+or ``barrier`` are excluded. The record gains ``kernels`` -- per demangled kernel name, the geometric-mean
 duration, the launch count and launches per call -- and ``kernel_trace``, a Chrome trace under
 ``profiles/`` in the report directory that Perfetto opens. A point fails if CUPTI dropped records
 or no kernel was captured. Benchmark mode therefore requires ``cupti-python``.

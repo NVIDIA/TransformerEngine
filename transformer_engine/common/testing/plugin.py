@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 from pathlib import Path
 import sys
@@ -375,7 +376,8 @@ def pytest_pyfunc_call(pyfuncitem):
     # raised anywhere else.
     if _resolve_mode(pyfuncitem.config) == MODE_CORRECTNESS:
         try:
-            run_correctness(case)
+            with _point_dist_state(case) as dist_state:
+                run_correctness(case, dist_state)
         except CaseSkip as exc:
             pytest.skip(str(exc))
         return True
@@ -386,13 +388,32 @@ def pytest_pyfunc_call(pyfuncitem):
     # both profile it right away; this process profiles it once all its timing is done.
     profile_now = launch() is not None or external_profiler_attached()
     try:
-        records = run_benchmark_point(case, settings, pyfuncitem, profile_now)
+        with _point_dist_state(case) as dist_state:
+            records = run_benchmark_point(case, settings, pyfuncitem, profile_now, dist_state)
     except CaseSkip as exc:
         pytest.skip(str(exc))
     _store_records(pyfuncitem, records)
     if not profile_now:
         _pending(pyfuncitem.config)[pyfuncitem] = records
     return True
+
+
+@contextlib.contextmanager
+def _point_dist_state(case):
+    """Yield this rank's ``dist_init`` state for one point and clean it up after; ``None``
+    outside a spawned rank."""
+    current = launch()
+    if current is None or case.dist_init is None:
+        yield None
+        return
+    dist_state = case.dist_init(
+        current.rank, current.world_size, current.coordinator_addr, current.coordinator_port
+    )
+    try:
+        yield dist_state
+    finally:
+        if case.dist_clean is not None:
+            case.dist_clean(dist_state)
 
 
 def _pending(config) -> dict:

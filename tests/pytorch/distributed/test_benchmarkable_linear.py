@@ -80,15 +80,13 @@ def test_row_parallel_linear(hidden_size, dtype):
         with torch.no_grad():
             layer.weight.copy_(w_full[:, rank * shard : (rank + 1) * shard])
 
-        state.update(
-            {
-                "layer": layer,
-                "x_shard": x_full[:, rank * shard : (rank + 1) * shard].contiguous(),
-                "x_full": x_full,
-                "w_full": w_full,
-            }
-        )
-        return state
+        return {
+            **state,
+            "layer": layer,
+            "x_shard": x_full[:, rank * shard : (rank + 1) * shard].contiguous(),
+            "x_full": x_full,
+            "w_full": w_full,
+        }
 
     def evaluate(state):
         """Row-parallel forward: local matmul on this rank's shard, then all-reduce."""

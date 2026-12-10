@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import time
+from typing import Any
 
 from .case import Case, CaseSkip, axis_value
 from .device import profiler_start, profiler_stop, synchronize
@@ -29,105 +30,105 @@ def _framework_for(pyfuncitem) -> str:
     return "pytorch"
 
 
-def run_correctness(case: Case) -> None:
+def run_correctness(case: Case, dist_state: Any = None) -> None:
     """Run one setup/evaluate/reference/verify cycle with no timing."""
-    current = launch()
-    state = (
-        case.dist_init(
-            current.rank, current.world_size, current.coordinator_addr, current.coordinator_port
-        )
-        if case.dist_init is not None
-        else None
-    )
+    if case.reference is None:
+        # Still synchronized: this is the only place an async CUDA fault in
+        # ``evaluate`` becomes an error attributable to this test.
+        _with_state(case, dist_state, lambda state: synchronize(case.evaluate(state)))
+    else:
+        _verify_once(case, dist_state)
+
+
+SETUP_RETURNED_DIST_STATE = (
+    "setup returned the dist_init state itself. setup must return a new object that"
+    ' references it, e.g. `return {**state, "x": ...}`, so the harness can drop each'
+    " setup's state without dropping the process group."
+)
+
+
+def _with_state(case, dist_state, body):
+    """Run ``body`` on a state fresh from ``setup``, then tear that state down and drop it."""
+    state = case.setup(dist_state)
     try:
-        state = case.setup(state)
-        try:
-            if case.reference is None:
-                # Still synchronized: this is the only place an async CUDA fault in
-                # ``evaluate`` becomes an error attributable to this test.
-                synchronize(case.evaluate(state))
-            else:
-                _verify_once(case, state)
-        except CaseSkip as exc:
-            raise RuntimeError(
-                f"CaseSkip raised after setup() returned: {exc}. Only setup() may skip."
-            ) from exc
+        if dist_state is not None and state is dist_state:
+            raise RuntimeError(SETUP_RETURNED_DIST_STATE)
+        return body(state)
+    except CaseSkip as exc:
+        raise RuntimeError(
+            f"CaseSkip raised after setup() returned: {exc}. Only setup() may skip."
+        ) from exc
     finally:
-        if case.dist_clean is not None:
-            case.dist_clean(state)
+        if case.teardown is not None:
+            case.teardown(state)
+        del state
 
 
-def _verify_once(case, state) -> None:
-    """Evaluate once and check it against the reference."""
-    actual = case.evaluate(state)
-    # ``synchronize(actual)`` must precede ``reset(state)``: ``actual`` may alias
-    # ``state``, so an eager ``reset`` would race with in-flight ``evaluate`` work.
-    # ``reset`` must precede ``reference`` so it sees unmutated state.
-    synchronize(actual)
-    if case.reset is not None:
-        case.reset(state)
-    expected = case.reference(state)
-    synchronize(expected)
-    case.verify(actual, expected)
+def _synchronized(output):
+    """Wait for ``output`` and return it."""
+    synchronize(output)
+    return output
 
 
-def run_benchmark_point(case, settings, pyfuncitem, profile_now) -> list[dict]:
+def _verify_once(case, dist_state) -> None:
+    """Evaluate and run the reference, each on a state of its own, and compare them before
+    the reference's state is torn down."""
+    actual = _with_state(case, dist_state, lambda state: _synchronized(case.evaluate(state)))
+    _with_state(
+        case, dist_state, lambda state: case.verify(actual, _synchronized(case.reference(state)))
+    )
+
+
+def run_benchmark_point(case, settings, pyfuncitem, profile_now, dist_state=None) -> list[dict]:
     """Gate once on correctness, then time evaluate and optionally reference, and profile
     them right after if ``profile_now``."""
-    current = launch()
-    state = (
-        case.dist_init(
-            current.rank, current.world_size, current.coordinator_addr, current.coordinator_port
+    precondition_verified = False
+    if case.reference is not None:
+        _verify_once(case, dist_state)
+        precondition_verified = True
+
+    variants = [("evaluation", case.evaluate)]
+    if case.reference is not None and case.time_reference and not settings["no_reference"]:
+        variants.insert(0, ("reference", case.reference))
+
+    # A case with a teardown cannot be batched: inner iterations are submitted back to back,
+    # with no chance to set up a fresh state for each.
+    batchable = case.batchable and case.teardown is None
+    inner = settings["inner_iterations"] if batchable else 1
+    records = [
+        _time_variant(
+            case,
+            settings,
+            pyfuncitem,
+            name,
+            function,
+            inner,
+            batchable,
+            precondition_verified,
+            dist_state,
         )
-        if case.dist_init is not None
-        else None
-    )
-    try:
-        precondition_verified = False
-        if case.reference is not None:
-            # The gate owns this setup; _time_variant does its own. Without a reference
-            # there is nothing to gate, so no setup happens here at all.
-            state = case.setup(state)
-            try:
-                _verify_once(case, state)
-            except CaseSkip as exc:
-                raise RuntimeError(
-                    f"CaseSkip raised after setup() returned: {exc}. Only setup() may skip."
-                ) from exc
-            precondition_verified = True
-            # Release the gate's test data before _time_variant calls setup() again.
-            if case.reset is not None:
-                case.reset(state)
+        for name, function in variants
+    ]
+    if profile_now:
+        profile_point(case, settings, records, dist_state)
+    return records
 
-        variants = [("evaluation", case.evaluate)]
-        if case.reference is not None and case.time_reference and not settings["no_reference"]:
-            variants.insert(0, ("reference", case.reference))
 
-        # A case needing reset between calls cannot be batched: inner iterations are
-        # submitted back to back with no chance to reset, so timings would average over
-        # drifting state.
-        batchable = case.batchable and case.reset is None
-        inner = settings["inner_iterations"] if batchable else 1
-        records = []
-        for name, function in variants:
-            record, state = _time_variant(
-                case,
-                settings,
-                pyfuncitem,
-                name,
-                function,
-                inner,
-                batchable,
-                precondition_verified,
-                state,
-            )
-            records.append(record)
-        if profile_now:
-            state = profile_point(case, settings, records, state)
-        return records
-    finally:
-        if case.dist_clean is not None:
-            case.dist_clean(state)
+def _each_call(case, dist_state, body):
+    """Return ``body(run)``, where ``run(call)`` returns ``call(state)`` on a ready state.
+
+    Without a teardown, every call shares one state set up for the whole of ``body``. With
+    one, each call gets a state of its own, torn down after the call.
+    """
+    if case.teardown is None:
+        return _with_state(case, dist_state, lambda state: body(lambda call: call(state)))
+    return body(lambda call: _with_state(case, dist_state, lambda state: _ready(call, state)))
+
+
+def _ready(call, state):
+    """Run ``call`` once the device work of ``setup``, and of the last teardown, is done."""
+    synchronize()
+    return call(state)
 
 
 def _time_variant(
@@ -139,39 +140,13 @@ def _time_variant(
     inner,
     batchable,
     precondition_verified,
-    state,
+    dist_state,
 ):
-    """Warm up, then time ``function``, and return its record alongside the state."""
+    """Warm up, then time ``function``, and return its record."""
     record = _base_record(pyfuncitem, variant, precondition_verified)
-    state = case.setup(state)
-    for _ in range(settings["warmup"]):
-        output = function(state)
-        synchronize(output)
-        if case.reset is not None:
-            case.reset(state)
-    synchronize()
-
-    # The range lets an external profiler (nsys --capture-range=cudaProfilerApi) capture
-    # exactly the timed iterations; with none attached it does nothing.
-    profiler_start()
-    sampler = WallClockSampler(inner)
-    samples_ms = []
-    start = time.perf_counter()
-    while (
-        len(samples_ms) < settings["iterations"]
-        or time.perf_counter() - start < settings["min_run_time"]
-    ):
-        # Align ranks outside the measured interval.
-        if case.barrier is not None:
-            case.barrier(state)
-        samples_ms.append(sampler(function, state))
-        if case.reset is not None:
-            case.reset(state)
-            # Finish any device work reset enqueued before the next sample starts its clock.
-            synchronize()
-    synchronize()
-    profiler_stop()
-
+    samples_ms = _each_call(
+        case, dist_state, lambda run: _sample(case, settings, function, inner, run)
+    )
     stats = timing_stats(samples_ms)
     record.update(
         {
@@ -188,29 +163,57 @@ def _time_variant(
             "metrics": _metrics(case, stats["median_ms"]) if variant == "evaluation" else {},
         }
     )
-    return record, state
+    return record
 
 
-def profile_point(case, settings, records, state=None):
+def _sample(case, settings, function, inner, run) -> list[float]:
+    """Warm up, then take the timed samples, making each call through ``run``."""
+    for _ in range(settings["warmup"]):
+        run(lambda state: synchronize(function(state)))
+    synchronize()
+    sampler = WallClockSampler(inner)
+
+    def timed(state):
+        # Align ranks outside the measured interval.
+        if case.barrier is not None:
+            case.barrier(state)
+        return sampler(function, state)
+
+    # The range lets an external profiler (nsys --capture-range=cudaProfilerApi) capture
+    # exactly the timed iterations; with none attached it does nothing.
+    profiler_start()
+    samples_ms = []
+    start = time.perf_counter()
+    while (
+        len(samples_ms) < settings["iterations"]
+        or time.perf_counter() - start < settings["min_run_time"]
+    ):
+        samples_ms.append(run(timed))
+    synchronize()
+    profiler_stop()
+    return samples_ms
+
+
+def profile_point(case, settings, records, dist_state=None) -> None:
     """Profile each timed variant of a point in a pass of its own, adding its kernels to its
-    record, and return the state."""
+    record."""
     if external_profiler_attached():
         # In-process CUPTI cannot run under nsys or ncu; they capture the timed loop's
         # profiler range instead.
         for record in records:
             record.update(profiler="external", kernels=None, kernel_trace=None)
-        return state
+        return
     functions = {"evaluation": case.evaluate, "reference": case.reference}
     for record in records:
-        state = case.setup(state)
-        record.update(_kernel_fields(case, settings, record, functions[record["variant"]], state))
-    return state
+        record.update(
+            _kernel_fields(case, settings, record, functions[record["variant"]], dist_state)
+        )
 
 
-def _kernel_fields(case, settings, record, function, state) -> dict:
+def _kernel_fields(case, settings, record, function, dist_state) -> dict:
     """Profile ``function`` and describe the kernels it launched for ``record``."""
     inner = record["inner_iterations"]
-    launches = _profile_variant(case, settings, function, inner, state)
+    launches = _profile_variant(case, settings, function, inner, dist_state)
     if not launches:
         raise RuntimeError(
             f"{record['node_id']}: profiling the {record['variant']} variant captured no GPU"
@@ -225,10 +228,11 @@ def _kernel_fields(case, settings, record, function, state) -> dict:
     }
 
 
-def _profile_variant(case, settings, function, inner, state) -> list:
+def _profile_variant(case, settings, function, inner, dist_state) -> list:
     """Repeat the timed loop under CUPTI, attributing to each call the kernels it launched."""
     with KernelCapture() as capture:
-        for _ in range(settings["iterations"]):
+
+        def profiled(state):
             if case.barrier is not None:
                 case.barrier(state)
                 synchronize()
@@ -237,9 +241,10 @@ def _profile_variant(case, settings, function, inner, state) -> list:
                 for _ in range(inner):
                     output = function(state)
                 synchronize(output)
-            if case.reset is not None:
-                case.reset(state)
-                synchronize()
+
+        _each_call(
+            case, dist_state, lambda run: [run(profiled) for _ in range(settings["iterations"])]
+        )
         return capture.finish()
 
 
