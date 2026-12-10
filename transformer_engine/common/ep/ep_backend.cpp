@@ -371,16 +371,25 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
       group_config.drop_on_overflow ? NCCL_EP_OVERFLOW_DROP : NCCL_EP_OVERFLOW_AUTO;
 
   // The local shuffle/preprocess SM budgets are process-wide NCCL EP env vars; an unset (0)
-  // budget leaves them to NCCL EP. Set before NCCL EP group creation on every init.
+  // budget leaves them to NCCL EP. Set before NCCL EP group creation on every init. A value
+  // applied here is cleared when a later init leaves the budget unset; a user-set value is kept.
   static std::mutex sm_env_mutex;
+  static std::string shuffle_sms_applied, preprocess_sms_applied;
   {
     std::lock_guard<std::mutex> lock(sm_env_mutex);
-    auto set_sm_env = [](const char* name, int value) {
-      if (value <= 0) return;
-      setenv(name, std::to_string(value).c_str(), /*overwrite=*/1);
+    auto set_sm_env = [](const char* name, int value, std::string& applied) {
+      if (value > 0) {
+        applied = std::to_string(value);
+        setenv(name, applied.c_str(), /*overwrite=*/1);
+        return;
+      }
+      const char* current = std::getenv(name);
+      if (current != nullptr && !applied.empty() && applied == current) unsetenv(name);
+      applied.clear();
     };
-    set_sm_env("NCCL_EP_SHUFFLE_SMS", group_config.shuffle_num_sms);
-    set_sm_env("NCCL_EP_PREPROCESS_NUM_SMS", group_config.preprocess_num_sms);
+    set_sm_env("NCCL_EP_SHUFFLE_SMS", group_config.shuffle_num_sms, shuffle_sms_applied);
+    set_sm_env("NCCL_EP_PREPROCESS_NUM_SMS", group_config.preprocess_num_sms,
+               preprocess_sms_applied);
   }
 
   // NCCL EP reads NCCL_EP_DETERMINISTIC at group creation. A user-set value wins; otherwise apply
