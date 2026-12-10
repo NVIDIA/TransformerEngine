@@ -131,6 +131,7 @@ def ep_bootstrap(
     max_num_sms=0,
     drop_on_overflow=False,
     mesh_resource=None,
+    deterministic=False,
 ):
     """Initialize the EP communicator. Call once per process before any EP op.
 
@@ -162,6 +163,7 @@ def ep_bootstrap(
             at EP=1.
         mesh_resource: MeshResource naming the EP and outer DP/FSDP mesh axes.
             ``None`` uses the active global_shard_guard.
+        deterministic: Make EP dispatch/combine outputs deterministic. Unused at EP=1.
     """
     if mesh_resource is not None and not isinstance(mesh_resource, MeshResource):
         raise TypeError("mesh_resource must be a MeshResource or None.")
@@ -246,6 +248,7 @@ def ep_bootstrap(
             max_token_dtype=int(jax_dtype_to_te_dtype(max_token_dtype)),
             drop_on_overflow=bool(drop_on_overflow),
             borrowed_comm=True,
+            deterministic=bool(deterministic),
         )
         tex.ep.set_ep_config(tex.ep.EpConfig(**common_cfg))
         # Initialize EPBackend now so trace-time handle_mem_size finds it ready.
@@ -280,6 +283,7 @@ def ep_bootstrap(
         max_num_sms=int(max_num_sms),
         max_token_dtype=int(jax_dtype_to_te_dtype(max_token_dtype)),
         drop_on_overflow=bool(drop_on_overflow),
+        deterministic=bool(deterministic),
     )
 
     # Release the C++ anchor at interpreter shutdown so RAII can tear down NCCL.

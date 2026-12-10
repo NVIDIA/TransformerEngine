@@ -342,6 +342,7 @@ def test_ep1_local_dispatch_groups_every_outer_axis():
             max_tokens_per_rank=tokens_per_group,
             recv_capacity_per_rank=recv_capacity,
             hidden_dim=hidden,
+            deterministic=True,
         )
         try:
             sharding = NamedSharding(mesh, PartitionSpec(("dp", "fsdp", "ep"), None, None))
@@ -433,6 +434,7 @@ def test_ep1_moe_on_dp_fsdp_mesh_matches_dense_reference(bootstrap_capacity, moe
             max_tokens_per_rank=max_tokens_per_rank,
             recv_capacity_per_rank=recv_capacity,
             hidden_dim=hidden,
+            deterministic=True,
         )
         record_ep_bootstrap_signature_for_moe(
             num_experts=num_experts,

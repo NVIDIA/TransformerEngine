@@ -249,6 +249,7 @@ class _EpTestCase(unittest.TestCase):
             recv_capacity_per_rank=None if EAGER else cls.cfg.recv_capacity_per_rank,
             zero_copy=ZERO_COPY,
             drop_on_overflow=OVERFLOW,
+            deterministic=True,
         )
 
     def setUp(self):

@@ -42,6 +42,7 @@ struct EpBootstrapParams {
   int max_num_sms = 0;
   NVTEDType max_token_dtype = kNVTEBFloat16;
   bool drop_on_overflow = false;
+  bool deterministic = false;
   // When set, EP borrows XLA's comm (see below): no ncclCommInitRank at
   // bootstrap; nvte_ep_initialize is deferred to the first executable that
   // fetches the borrowed communicator.
@@ -58,7 +59,8 @@ static NVTEEpGroupConfig MakeEpGroupConfig(const EpBootstrapParams& p) {
                            .num_comm_sms = p.max_num_sms,
                            .max_token_dtype = p.max_token_dtype,
                            .zero_copy = 0,
-                           .drop_on_overflow = p.drop_on_overflow};
+                           .drop_on_overflow = p.drop_on_overflow,
+                           .deterministic = p.deterministic};
 }
 
 class EpResources {
@@ -191,7 +193,7 @@ struct EpConfig {
 void SetEpBootstrapParams(pybind11::bytes unique_id_bytes_obj, int ep_size, int rank_within_group,
                           int num_experts, int max_tokens_per_rank, int max_recv_tokens_per_rank,
                           int hidden_dim, int max_num_sms, int max_token_dtype,
-                          bool drop_on_overflow, bool borrowed_comm) {
+                          bool drop_on_overflow, bool borrowed_comm, bool deterministic) {
   std::string uid_str = unique_id_bytes_obj;
   NVTE_CHECK(static_cast<int>(uid_str.size()) >= 128,
              "unique_id_bytes must be at least 128 bytes (ncclUniqueId size).");
@@ -216,6 +218,7 @@ void SetEpBootstrapParams(pybind11::bytes unique_id_bytes_obj, int ep_size, int 
     g_ep_params.max_token_dtype = static_cast<NVTEDType>(max_token_dtype);
     g_ep_params.drop_on_overflow = drop_on_overflow;
     g_ep_params.borrowed_comm = borrowed_comm;
+    g_ep_params.deterministic = deterministic;
     g_ep_params_set = true;
   }
   // Borrowed-comm path defers NCCL init to the first executable; nothing eager.

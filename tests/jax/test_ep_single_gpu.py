@@ -108,6 +108,7 @@ def test_ep1_bootstrap_dispatch_combine_and_gradients():
             max_tokens_per_rank=num_tokens,
             recv_capacity_per_rank=recv_capacity,
             hidden_dim=hidden,
+            deterministic=True,
         )
         try:
 
@@ -226,6 +227,7 @@ def test_ep1_buffer_ignores_bootstrap_capacity(recv_capacity, drop_on_overflow):
             recv_capacity_per_rank=recv_capacity,
             hidden_dim=hidden,
             drop_on_overflow=drop_on_overflow,
+            deterministic=True,
         )
         try:
             output, recv, counts, total = jax.jit(run)(tokens, topk_weights)
@@ -301,6 +303,7 @@ def test_ep1_dispatch_moves_mxfp8_scales_with_tokens():
             max_tokens_per_rank=num_tokens,
             recv_capacity_per_rank=recv_capacity,
             hidden_dim=hidden,
+            deterministic=True,
         )
         try:
 

@@ -151,6 +151,7 @@ def ep_bootstrap(
     zero_copy: bool = False,
     drop_on_overflow: bool = False,
     max_token_dtype: torch.dtype = torch.bfloat16,
+    deterministic: bool = False,
 ) -> None:
     """Initialize EP by borrowing ep_group's NCCL comm. Call once per process.
 
@@ -172,6 +173,8 @@ def ep_bootstrap(
 
     ``drop_on_overflow`` drops tokens exceeding ``recv_capacity_per_rank`` instead
     of trapping. Requires ``recv_capacity_per_rank``.
+
+    ``deterministic`` makes EP dispatch/combine outputs deterministic.
     """
     global _BOOTSTRAPPED, _ATEXIT_REGISTERED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS
     eager = recv_capacity_per_rank is None
@@ -216,6 +219,7 @@ def ep_bootstrap(
         bool(zero_copy),
         int(num_topk),
         bool(drop_on_overflow),
+        bool(deterministic),
     )
     _BOOTSTRAPPED = True
     _EP_GROUP = ep_group
