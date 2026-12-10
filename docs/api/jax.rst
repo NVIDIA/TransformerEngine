@@ -22,8 +22,7 @@ Variables are available in `transformer_engine.jax.sharding`.
 DeepSeek-V4 operations
 ----------------------
 
-.. autoapifunction:: transformer_engine.jax.deepseek.csa_compressor
-.. autoapifunction:: transformer_engine.jax.deepseek.hca_compressor
+.. autoapifunction:: transformer_engine.jax.deepseek.compressor
 .. autoapifunction:: transformer_engine.jax.deepseek.dsa_indexer
 .. autoapifunction:: transformer_engine.jax.deepseek.dsa_indexer_sparse_kl_loss
 .. autoapifunction:: transformer_engine.jax.deepseek.dsa_sparse_attention

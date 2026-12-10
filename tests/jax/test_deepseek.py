@@ -17,7 +17,7 @@ from jax.experimental.shard_map import shard_map
 from jax.sharding import Mesh, PartitionSpec as P
 
 from transformer_engine.jax.deepseek import (
-    csa_compressor,
+    compressor,
     dsa_indexer,
     dsa_sparse_attention,
 )
@@ -84,9 +84,7 @@ def test_csa_compressor_vjp(head_dim):
             values * jax.nn.softmax(logits.astype(jnp.float32), axis=1).astype(values.dtype), axis=1
         )
 
-    got = jax.jit(lambda x, s, a: csa_compressor(x, s, a, cu, cu_comp, total_comp=4))(
-        kv, score, ape
-    )
+    got = jax.jit(lambda x, s, a: compressor(x, s, a, cu, cu_comp, total_comp=4))(kv, score, ape)
     np.testing.assert_allclose(
         np.asarray(got, np.float32),
         np.asarray(reference(kv, score, ape), np.float32),
@@ -95,9 +93,7 @@ def test_csa_compressor_vjp(head_dim):
     )
 
     grads = jax.grad(
-        lambda x, s, a: csa_compressor(x, s, a, cu, cu_comp, total_comp=4)
-        .astype(jnp.float32)
-        .sum(),
+        lambda x, s, a: compressor(x, s, a, cu, cu_comp, total_comp=4).astype(jnp.float32).sum(),
         argnums=(0, 1, 2),
     )(kv, score, ape)
     reference_grads = jax.grad(
@@ -413,12 +409,12 @@ def test_batched_csa_kernels_compound_fsdp_ep_batch_sharding():
     )
 
     with jax.set_mesh(mesh), global_shard_guard(mesh_resource):
-        got_compressor = jax.jit(
-            lambda x, s, a: csa_compressor(x, s, a, mesh_resource=mesh_resource)
-        )(kv, score, ape)
+        got_compressor = jax.jit(lambda x, s, a: compressor(x, s, a, mesh_resource=mesh_resource))(
+            kv, score, ape
+        )
         got_indexer = jax.jit(lambda q, k, w: dsa_indexer(q, k, w, ratio=4))(*indexer_inputs)
 
-    expected_compressor = csa_compressor(
+    expected_compressor = compressor(
         kv.reshape(64, 256), score.reshape(64, 256), ape, cu, cu_comp, total_comp=16
     ).reshape(4, 4, 128)
     np.testing.assert_allclose(
@@ -432,7 +428,7 @@ def test_batched_csa_kernels_compound_fsdp_ep_batch_sharding():
 
     def reference_loss(x, s, a):
         return (
-            csa_compressor(x.reshape(64, 256), s.reshape(64, 256), a, cu, cu_comp, total_comp=16)
+            compressor(x.reshape(64, 256), s.reshape(64, 256), a, cu, cu_comp, total_comp=16)
             .astype(jnp.float32)
             .sum()
         )
@@ -441,7 +437,7 @@ def test_batched_csa_kernels_compound_fsdp_ep_batch_sharding():
     batch_spec = P(("fsdp", "expert"))
     with mesh:  # No global resource guard is needed inside the outer map.
         mapped_compressor = shard_map(
-            csa_compressor,
+            compressor,
             mesh=mesh,
             in_specs=(batch_spec, batch_spec, P()),
             out_specs=batch_spec,

@@ -170,7 +170,7 @@ def _csa_compressor_bwd(total_comp, ratio, coff, residual, grad_out):
 _csa_compressor.defvjp(_csa_compressor_fwd, _csa_compressor_bwd)
 
 
-def csa_compressor(
+def compressor(
     kv: jnp.ndarray,
     score: jnp.ndarray,
     ape: jnp.ndarray,
@@ -271,26 +271,6 @@ def _csa_compressor_batched(
     )(kv, score, ape)
 
 
-def hca_compressor(
-    kv: jnp.ndarray,
-    score: jnp.ndarray,
-    ape: jnp.ndarray,
-    *,
-    mesh_resource: MeshResource | None = None,
-    ratio: int = 128,
-) -> jnp.ndarray:
-    """DSv4 HCA compressor: non-overlapping softmax pooling over ``ratio`` tokens.
-
-    ``kv``/``score`` are ``[batch, sequence, head_dim]`` and ``ape`` is
-    ``[ratio, head_dim]``; returns ``[batch, sequence // ratio, head_dim]``.
-    This is the dense :func:`csa_compressor` with ``coff=1``: the same dtypes,
-    batch sharding, trailing-block behavior, and gradient contract apply.
-    """
-    return _csa_compressor_batched(
-        kv, score, ape, batch_axes=_batch_axes_from_resource(mesh_resource), ratio=ratio, coff=1
-    )
-
-
 def _cudnn_indexer_forward(
     q,
     k,
@@ -376,7 +356,7 @@ def dsa_indexer(
     are ``-inf``.
 
     Dense inputs can shard the leading batch dimension using ``mesh_resource``,
-    following :func:`csa_compressor`. Packed inputs do not accept these axes;
+    following :func:`compressor`. Packed inputs do not accept these axes;
     ``None`` preserves caller-managed placement without global resource lookup.
 
     Packed BF16 inputs use Q [Tq,64,128], K [Tk,1,128], weights [Tq,64],
@@ -560,7 +540,7 @@ def dsa_indexer_sparse_kl_loss(
     enclosing manual ``shard_map``, the caller must combine partition totals
     (e.g. with ``jax.lax.psum``) if a global sum is needed. Scores, indices and
     teacher receive no gradients.
-    ``mesh_resource`` follows :func:`csa_compressor` for dense batch sharding.
+    ``mesh_resource`` follows :func:`compressor` for dense batch sharding.
 
     Packed THD uses Q [Tq,64,128], K [Tk,1,128], weights [Tq,64], scores
     [Tq,ceil4(maxK)] and indices/target [Tq,512]. The explicit contiguous-pack
@@ -733,7 +713,7 @@ def dsa_sparse_attention(
     address KV rows within each batch element, not the flattened array.
     The batch offsets are added internally and ``-1`` padding is preserved.
     Callers still enforce causal and document boundaries through the indices.
-    ``mesh_resource`` follows :func:`csa_compressor`; the sink is replicated.
+    ``mesh_resource`` follows :func:`compressor`; the sink is replicated.
     Flat inputs do not accept batch sharding axes; ``mesh_resource=None``
     retains caller-managed placement without global resource lookup.
     """
@@ -810,9 +790,8 @@ def _dsa_sparse_attention_batched(
 
 
 __all__ = [
-    "csa_compressor",
+    "compressor",
     "dsa_indexer",
     "dsa_indexer_sparse_kl_loss",
     "dsa_sparse_attention",
-    "hca_compressor",
 ]
