@@ -803,8 +803,8 @@ def get_gated_cfg_key(act, in_dtype, fp8_dtype, rowwise, colwise, swizzled, is_b
 
 def fold_nan_block_scales(output, fp8_dtype, swizzled):
     """Fold the E8M0 NaN scale (0xFF) of a rowwise block whose FP8 data is all NaN into 0. The
-    block dequantizes to NaN under either scale: the CUDA backend and the CuTeDSL gated G2R kernel
-    write 0, and the CuTeDSL gated G2S kernel writes NaN.
+    block dequantizes to NaN under either scale: CUDA's gated kernels write 0, and the CuTeDSL
+    kernels write NaN.
     """
     data = output["rowwise data"]
     fp8 = torch.float8_e4m3fn if fp8_dtype == tex.DType.kFloat8E4M3 else torch.float8_e5m2
@@ -823,8 +823,8 @@ def run_gated_test_case(
 ):
     """Assert the CuTeDSL and CUDA backends produce bit-identical gated activation outputs.
     shape is (M, N): the gated input is [M, 2N]. all_bf16_act fills the act half with every BF16
-    bit pattern in turn, specials included; a rowwise block whose data is then all NaN has scale 0,
-    or NaN from the CuTeDSL gated G2S kernel (fold_nan_block_scales).
+    bit pattern in turn, specials included; a rowwise block whose data is then all NaN has scale 0
+    from CUDA and NaN from CuTeDSL (fold_nan_block_scales).
     """
     M, N = shape
     rowwise = block_size[1] != 1
@@ -848,11 +848,8 @@ def run_gated_test_case(
     assert_cutedsl_kernel_registered(
         get_gated_cfg_key(act, in_dtype, fp8_dtype, rowwise, columnwise, swizzled, is_bwd)
     )
-    # The NaN act values form runs of 127, so some rowwise blocks hold no finite value. The
-    # CuTeDSL gated G2S kernel, which takes rowwise-only output and the swizzled backward with
-    # N % 128 != 0, writes a NaN scale for them where CUDA writes 0.
-    takes_g2s = not columnwise or (swizzled and is_bwd and N % 128 != 0)
-    if all_bf16_act and rowwise and takes_g2s:
+    # The NaN act values form runs of 127, so some rowwise blocks hold no finite value.
+    if all_bf16_act and rowwise:
         fold_nan_block_scales(cutedsl_output, fp8_dtype, swizzled)
 
     layout = "swizzled" if swizzled else "linear"

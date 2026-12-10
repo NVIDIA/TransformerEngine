@@ -53,24 +53,6 @@ from .quantize_mxfp8_common import (
 
 
 @cute.jit
-def _bf16_nan_magnitudes_to_zero(pair: Uint32) -> Uint32:
-    """A packed pair of BF16 block amaxes with each NaN half replaced by +0.
-
-    With a gated activation fused, a block of only NaNs gets amax 0 and so scale 0, as in CUDA's
-    gated kernels (0-seeded fmaxf); CUDA's generic and cast kernels, like the other requests here,
-    give it the NaN scale (cast_bidim.cuh's kNaNReciprocal).
-    """
-    magnitudes = pair & Uint32(0x7FFF7FFF)
-    lo = magnitudes & Uint32(0xFFFF)
-    hi = magnitudes >> Uint32(16)
-    if lo > Uint32(0x7F80):
-        lo = Uint32(0)
-    if hi > Uint32(0x7F80):
-        hi = Uint32(0)
-    return lo | (hi << Uint32(16))
-
-
-@cute.jit
 def _quantize_rowwise(
     rX: cute.Tensor,
     gO_row_thread: cute.Tensor,
@@ -89,10 +71,8 @@ def _quantize_rowwise(
     FP8_DTYPE: cutlass.Constexpr[Type[cutlass.Numeric]],
     EDGE: cutlass.Constexpr[bool] = False,
     rows_left: Int32 = 0,
-    GATED: cutlass.Constexpr[bool] = False,
 ):
-    """With EDGE, only the thread's first rows_left rows are stored. GATED: a gated activation is
-    fused (see _bf16_nan_magnitudes_to_zero)."""
+    """With EDGE, only the thread's first rows_left rows are stored."""
     tidx, _, _ = cute.arch.thread_idx()
     MAX_EXPONENT = 8 if FP8_DTYPE is cutlass.Float8E4M3FN else 15
 
@@ -114,9 +94,7 @@ def _quantize_rowwise(
     is_writer_thread = tidx % THREADS_X_PER_MX_BLOCK == 0
     for row_idx in cutlass.range_constexpr(ELEMENTS_Y_PER_THREAD):
         rX_row_i32 = cute.recast_tensor(rX[None, row_idx], Int32)
-        reciprocal = bf16_mx_scale_reciprocal(
-            extract_mx_block_amax(rX_row_i32), MAX_EXPONENT, NAN_TO_ZERO=GATED
-        )
+        reciprocal = bf16_mx_scale_reciprocal(extract_mx_block_amax(rX_row_i32), MAX_EXPONENT)
         reciprocal_pair = reciprocal | (reciprocal << Uint32(16))
         for pack_idx in cutlass.range_constexpr(
             cute.size(rO_row_u32)
@@ -232,7 +210,6 @@ def _reduce_column_pairs(
     CTA_THREADS_Y: cutlass.Constexpr[int],
     MAX_EXPONENT: cutlass.Constexpr[int],
     SCALE_DTYPE: cutlass.Constexpr[Type[cutlass.Numeric]],
-    GATED: cutlass.Constexpr[bool],
     EDGE: cutlass.Constexpr[bool],
 ):
     """The calling reducer's part of _reduce_partial_colwise_amaxes: the reciprocals of its column
@@ -261,8 +238,6 @@ def _reduce_column_pairs(
         for scratch_row_idx in cutlass.range_constexpr(1, CTA_THREADS_Y):
             amaxX2 = abs_max_x2_bf16(amaxX2, sAmaxs_col_frag_i32_rows[scratch_row_idx])
 
-        if cutlass.const_expr(GATED):
-            amaxX2 = Int32(_bf16_nan_magnitudes_to_zero(Uint32(amaxX2)))
         # Obtain the columnwise scale reciprocal for this column pair
         reciprocal = bf16_mx_scale_reciprocal_pair(amaxX2, MAX_EXPONENT)
         sS_col_i32[tidx, pair_idx] = reciprocal
@@ -295,13 +270,10 @@ def _reduce_partial_colwise_amaxes(
     SCALE_DTYPE: cutlass.Constexpr[Type[cutlass.Numeric]],
     DTYPE: cutlass.Constexpr[Type[cutlass.Numeric]],
     FP8_DTYPE: cutlass.Constexpr[Type[cutlass.Numeric]],
-    GATED: cutlass.Constexpr[bool] = False,
     EDGE: cutlass.Constexpr[bool] = False,
     cols_valid: Int32 = 0,
 ) -> cute.Tensor:
     """
-    GATED: a gated activation is fused (see _bf16_nan_magnitudes_to_zero).
-
     sAmaxs_col_scratch: the SMEM buffer of layout (ELEMENTS_X_PER_THREAD, (CTA_THREADS_Y, CTA_THREADS_X))
         that contains each threads' own columnwise amax of its ELEMENTS_X_PER_THREAD columns
     gS_col_tile: None, or the (1, TILE_COLS) columnwise scales of the tile in GMEM, which each
@@ -375,7 +347,6 @@ def _reduce_partial_colwise_amaxes(
                 CTA_THREADS_Y=CTA_THREADS_Y,
                 MAX_EXPONENT=MAX_EXPONENT,
                 SCALE_DTYPE=SCALE_DTYPE,
-                GATED=GATED,
                 EDGE=EDGE,
             )
     else:
@@ -399,7 +370,6 @@ def _reduce_partial_colwise_amaxes(
                 CTA_THREADS_Y=CTA_THREADS_Y,
                 MAX_EXPONENT=MAX_EXPONENT,
                 SCALE_DTYPE=SCALE_DTYPE,
-                GATED=GATED,
                 EDGE=EDGE,
             )
     cute.arch.sync_threads()
@@ -529,12 +499,10 @@ def _quantize_colwise(
     rows_left: Int32 = 0,
     cols_ok: Boolean = True,
     cols_valid: Int32 = 0,
-    GATED: cutlass.Constexpr[bool] = False,
 ):
     """Reduce columnwise amaxes across the CTA, write the columnwise scales, and quantize rX with them.
     The scales go to gS_col_thread (the thread's columns, written by the first warp row) or
-    gS_col_tile; with EDGE, the tile's columns from cols_valid on are past the tensor. GATED: a
-    gated activation is fused (see _bf16_nan_magnitudes_to_zero)."""
+    gS_col_tile; with EDGE, the tile's columns from cols_valid on are past the tensor."""
     tidx, _, _ = cute.arch.thread_idx()
 
     sAmaxs_col_scratch = _gather_partial_colwise_amaxes(
@@ -578,7 +546,6 @@ def _quantize_colwise(
         SCALE_DTYPE=SCALE_DTYPE,
         DTYPE=DTYPE,
         FP8_DTYPE=FP8_DTYPE,
-        GATED=GATED,
         EDGE=EDGE,
         cols_valid=cols_valid,
     )
@@ -860,7 +827,6 @@ def quantize_mxfp8_rmem_tile_bidimensional(
     gS_col_tile: Optional[cute.Tensor],
     ROWWISE: cutlass.Constexpr[bool],
     COLWISE: cutlass.Constexpr[bool],
-    GATED: cutlass.Constexpr[bool],
     EDGE: cutlass.Constexpr[bool],
     rows_left: Int32,
     cols_ok: Boolean,
@@ -877,10 +843,8 @@ def quantize_mxfp8_rmem_tile_bidimensional(
 ):
     """Quantize a register-resident 32-row tile, the CTA's rX fragments (see thread_tile_layout),
     to the (TILE_ROWS, TILE_COLS) output tiles of the directions enabled by ROWWISE / COLWISE.
-    GATED: the values come from a gated activation (see _bf16_nan_magnitudes_to_zero). With EDGE,
-    rows_left and cols_ok come from thread_tile_bounds, and the tile's columns from cols_valid on
-    are past the tensor."""
-    assert not GATED or DTYPE is cutlass.BFloat16, "GATED takes BF16 values only"
+    With EDGE, rows_left and cols_ok come from thread_tile_bounds, and the tile's columns from
+    cols_valid on are past the tensor."""
     TILE_ROWS = CTA_THREADS_Y * ELEMENTS_Y_PER_THREAD
     THREADS_X_PER_MX_BLOCK = MXFP8_BLOCK_SCALING_SIZE // ELEMENTS_X_PER_THREAD
     THREADS_Y_PER_MX_BLOCK = MXFP8_BLOCK_SCALING_SIZE // ELEMENTS_Y_PER_THREAD
@@ -950,7 +914,6 @@ def quantize_mxfp8_rmem_tile_bidimensional(
                 FP8_DTYPE=FP8_DTYPE,
                 EDGE=EDGE,
                 rows_left=rows_left,
-                GATED=GATED,
             )
 
     if cutlass.const_expr(COLWISE):
@@ -1022,7 +985,6 @@ def quantize_mxfp8_rmem_tile_bidimensional(
                 rows_left=rows_left,
                 cols_ok=cols_ok,
                 cols_valid=cols_valid,
-                GATED=GATED,
             )
 
 
@@ -1270,7 +1232,6 @@ def quantize_mxfp8_gmem_tile_bidimensional(
         gS_col_tile,
         ROWWISE=ROWWISE,
         COLWISE=COLWISE,
-        GATED=False,
         EDGE=EDGE,
         rows_left=rows_left,
         cols_ok=cols_ok,

@@ -10,7 +10,9 @@ there with the elementwise math of the shared-memory port (quantize_mxfp8_gated_
 mirrors gated_mxfp8.cuh), rounds it to BF16 as the CUDA kernels do, and quantizes the band from
 registers, columnwise and optionally rowwise, with the bidimensional register-tile quantizer
 (quantize_mxfp8_g2r_bidim.py). The backward quantizes its two output halves one after the other
-from the same band. Forward and backward write the bytes gated_mxfp8.cuh writes.
+from the same band. Forward and backward write the bytes gated_mxfp8.cuh writes, except that a
+block of only NaNs gets the NaN scale, as in the other CuTeDSL MXFP8 kernels (CUDA's gated kernels
+write 0).
 """
 
 from typing import Optional
@@ -77,8 +79,7 @@ class MXFP8GatedQuantizeG2RKernel:
     @staticmethod
     def supports(cfg: MXFP8GatedQuantizeConfig) -> bool:
         """BF16 with columnwise output (rowwise optional): the gated op unpacks and repacks BF16
-        pairs, and the register-tile quantizer takes GATED for BF16 only. FP16, FP32 and
-        rowwise-only output take the shared-memory kernel."""
+        pairs. FP16, FP32 and rowwise-only output take the shared-memory kernel."""
         return cfg.DTYPE is cutlass.BFloat16 and cfg.COLWISE
 
     @cute.jit
@@ -304,8 +305,6 @@ class MXFP8GatedQuantizeG2RKernel:
             gS_col_tile,
             ROWWISE=self.cfg.ROWWISE,
             COLWISE=True,
-            # The gated kernel's block amaxes ignore NaN like CUDA's gated kernels'.
-            GATED=True,
             EDGE=TAILS,
             rows_left=rows_left,
             cols_ok=cols_ok,
