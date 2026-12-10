@@ -137,7 +137,7 @@ class MXFP8GatedQuantizeG2RKernel:
             mS_row0, mS_col0 = mS_row, mS_col
             if cutlass.const_expr(self.cfg.WITH_GEMM_SWIZZLED_SCALES):
                 mS_row0, mS_col0 = derive_swizzled_scale_layout(
-                    M, 2 * N, self.cfg.ROWWISE, True, mS_row, mS_col
+                    M, 2 * N, self.cfg.ROWWISE, self.cfg.COLWISE, mS_row, mS_col
                 )
             # The gate half's scales start at its first column: a pointer offset, which keeps the
             # plain layouts the scale stores take. With swizzled scales the half must then start
@@ -156,7 +156,7 @@ class MXFP8GatedQuantizeG2RKernel:
             mS_row0, mS_col0 = mS_row, mS_col
             if cutlass.const_expr(self.cfg.WITH_GEMM_SWIZZLED_SCALES):
                 mS_row0, mS_col0 = derive_swizzled_scale_layout(
-                    M, N, self.cfg.ROWWISE, True, mS_row, mS_col
+                    M, N, self.cfg.ROWWISE, self.cfg.COLWISE, mS_row, mS_col
                 )
 
         # One band per CTA: the kernel has no per-CTA setup to amortize over a walk (no table,
@@ -304,7 +304,7 @@ class MXFP8GatedQuantizeG2RKernel:
             gO_col_tile,
             gS_col_tile,
             ROWWISE=self.cfg.ROWWISE,
-            COLWISE=True,
+            COLWISE=self.cfg.COLWISE,
             EDGE=TAILS,
             rows_left=rows_left,
             cols_ok=cols_ok,
