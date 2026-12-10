@@ -326,6 +326,7 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
 
     # Derived tiling constants (names follow the CUDA kernel).
     NUM_BUFFERS = PREFETCH_STAGES + 1  # 2
+    NUM_WARPS = THREADS // 32
     STAGES_Y = CHUNK_DIM_Y // TILE_DIM  # 2
     STAGES_X = CHUNK_DIM_X // TILE_DIM  # 2
     STAGES = STAGES_Y * STAGES_X  # 4
@@ -595,16 +596,13 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         if warp_idx == 0:
             cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_in)
 
-        # Input pipeline: warp 0 loads tiles by TMA into the NUM_BUFFERS input buffers and every
-        # warp reads them. Only its full barriers are used: the loop's syncthreads already orders
-        # every read of a buffer before its refill, so the producer skips the empty-barrier wait
-        # (see load_tile) and consumers never release. create() initializes the mbarriers and
-        # syncs the CTA.
+        # Input pipeline: warp 0 loads tiles by TMA into the NUM_BUFFERS input buffers, and every
+        # warp consumes them. create() initializes the mbarriers and syncs the CTA.
         input_pipeline = pipeline.PipelineTmaAsync.create(
             barrier_storage=storage.mbar_storage.data_ptr(),
             num_stages=self.NUM_BUFFERS,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, self.THREADS),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, self.NUM_WARPS),
             tx_count=TILE * TILE * 2,  # each load is a TILE x TILE x bf16 (2 bytes) tile
         )
         producer_state = pipeline.make_pipeline_state(
@@ -689,6 +687,11 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
                     USE_STOCHASTIC_ROUNDING=cfg.USE_STOCHASTIC_ROUNDING,
                 )
 
+            # This warp is done reading the input buffer. Released before the syncthreads
+            # below, so the refill's producer_acquire never waits.
+            input_pipeline.consumer_release(consumer_state)
+            consumer_state.advance()
+
             # Make the SMEM output writes visible to the TMA async proxy. The dedicated
             # fence.proxy.async.shared::cta, not the far costlier generic membar
             # cute.arch.fence_proxy would emit.
@@ -728,7 +731,7 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
                     )
                 cute.arch.cp_async_bulk_commit_group()
 
-                # Refill the input buffer this stage just consumed.
+                # Refill the input buffer this stage just released.
                 if cutlass.const_expr(stage + self.NUM_BUFFERS < self.STAGES):
                     producer_state = self.load_tile(
                         input_pipeline,
@@ -740,7 +743,6 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
                         bidy,
                         stage + self.NUM_BUFFERS,
                     )
-            consumer_state.advance()
 
         ## Epilogue: flush the chunk's staged scales with predicated stores. The last stage's
         ## syncthreads ordered every thread's scale writes before this point. This is the one
@@ -784,9 +786,7 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         """Load one tile of this CTA's chunk into the next free input buffer (warp 0 only).
         Returns the advanced producer state, which the caller rebinds so the DSL carries it out of
         the warp-0 branch."""
-        # The buffer is known free: unused before the prologue, and every thread's reads of it
-        # finished before the main loop's syncthreads that precedes a refill.
-        input_pipeline.producer_acquire(producer_state, try_acquire_token=True)
+        input_pipeline.producer_acquire(producer_state)
         tile_coord = (
             bidy * self.STAGES_Y + stage // self.STAGES_X,
             bidx * self.STAGES_X + stage % self.STAGES_X,
