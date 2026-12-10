@@ -52,8 +52,6 @@ typedef struct {
   int max_recv_tokens_per_rank;
   /*! Token hidden dimension. */
   int hidden_dim;
-  /*! Max SMs for NCCL EP dispatch/combine kernels. 0 = default (32, clamped to device SM count). */
-  int num_comm_sms;
   /*! Widest token dtype the group will dispatch; sizes staging buffers.
    *  Required (no default): must be set to a real token dtype. Per-dispatch
    *  tensors may use any dtype with element size <= this. */
@@ -71,6 +69,22 @@ typedef struct {
   /*! Nonzero makes EP dispatch/combine outputs deterministic; 0 (default) allows faster
    *  nondeterministic ordering. */
   int deterministic;
+  /*! SM budget of the forward dispatch NCCL EP kernels: nvte_ep_dispatch(_v2),
+   *  nvte_ep_prepare_and_dispatch. 0 (default) leaves it to NCCL EP. */
+  int dispatch_fwd_num_sms;
+  /*! SM budget of the forward combine NCCL EP kernels: nvte_ep_combine(_v2). 0 (default) leaves
+   *  it to NCCL EP. */
+  int combine_fwd_num_sms;
+  /*! SM budget of the backward dispatch NCCL EP kernels, which carry the combine's gradient:
+   *  nvte_ep_combine_bwd(_v2). 0 (default) inherits dispatch_fwd_num_sms. */
+  int dispatch_bwd_num_sms;
+  /*! SM budget of the backward combine NCCL EP kernels, which carry the dispatch's gradient:
+   *  nvte_ep_dispatch_bwd(_v2). 0 (default) inherits combine_fwd_num_sms. */
+  int combine_bwd_num_sms;
+  /*! SM budget of the local shuffle/permute kernels. 0 (default) leaves it to NCCL EP. */
+  int shuffle_num_sms;
+  /*! SM budget of the dispatch/combine preprocess kernels. 0 (default) leaves it to NCCL EP. */
+  int preprocess_num_sms;
 } NVTEEpGroupConfig;
 
 /*! \brief Per-layer configuration consumed by nvte_ep_handle_mem_size,

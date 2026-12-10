@@ -5,6 +5,7 @@
 
 import atexit
 import ctypes
+from dataclasses import asdict, dataclass
 from functools import partial
 
 import jax
@@ -31,6 +32,7 @@ ep_handle_mem_size = tex.ep_handle_mem_size
 
 __all__ = [
     "EpLayerConfig",
+    "EpSmConfig",
     "ep_bootstrap",
     "ep_finalize",
     "ep_handle_mem_size",
@@ -120,6 +122,22 @@ def _ep_flattened_replica_groups(mesh, ep_resource):
     return groups.reshape(-1), ep_size
 
 
+@dataclass
+class EpSmConfig:
+    """SM budgets of the NCCL EP kernels of an EP group.
+
+    0 leaves a forward, shuffle or preprocess budget to NCCL EP; a backward budget inherits the
+    forward one. Mutually exclusive with ``max_num_sms`` of ``ep_bootstrap``.
+    """
+
+    dispatch_fwd_num_sms: int = 0
+    combine_fwd_num_sms: int = 0
+    dispatch_bwd_num_sms: int = 0
+    combine_bwd_num_sms: int = 0
+    shuffle_num_sms: int = 0
+    preprocess_num_sms: int = 0
+
+
 def ep_bootstrap(
     world_size,
     rank,
@@ -133,6 +151,7 @@ def ep_bootstrap(
     mesh_resource=None,
     deterministic=True,
     num_topk=0,
+    sm_config=None,
 ):
     """Initialize the EP communicator. Call once per process before any EP op.
 
@@ -157,7 +176,8 @@ def ep_bootstrap(
             of its local token count and cannot overflow.
         hidden_dim: Feature dimension of token tensors passed to ep_dispatch.
         max_token_dtype: Widest dtype the group will dispatch (only bfloat16 supported).
-        max_num_sms: SM budget for the dispatch/combine kernels; 0 = default (32).
+        max_num_sms: SM budget for the forward dispatch/combine kernels, which the backward
+            ones inherit; 0 = left to NCCL EP. Mutually exclusive with sm_config.
         drop_on_overflow: Drop tokens exceeding recv_capacity_per_rank instead of
             trapping on overflow. Dropped tokens are still counted in
             total_recv_tokens, so callers can detect overflow from it. Unused
@@ -170,9 +190,17 @@ def ep_bootstrap(
             without remat or with full remat. Unused at EP=1.
         num_topk: Max per-token top-k the group will use; sizes NCCL EP internal
             buffers and lets NCCL EP pick its HT algorithm. 0 = unset.
+        sm_config: EpSmConfig setting the SM budgets of the NCCL EP kernels; zero budgets
+            are left to NCCL EP (see EpSmConfig).
     """
     if mesh_resource is not None and not isinstance(mesh_resource, MeshResource):
         raise TypeError("mesh_resource must be a MeshResource or None.")
+    if max_num_sms and sm_config is not None:
+        raise ValueError("max_num_sms and sm_config are mutually exclusive; set only one")
+    if max_num_sms:
+        sm_config = EpSmConfig(dispatch_fwd_num_sms=max_num_sms, combine_fwd_num_sms=max_num_sms)
+    sm_config = sm_config or EpSmConfig()
+    sm_kwargs = {name: int(value) for name, value in asdict(sm_config).items()}
     if rank is None:
         rank = jax.process_index()
     if jnp.dtype(max_token_dtype) != jnp.bfloat16:
@@ -251,12 +279,12 @@ def ep_bootstrap(
             max_tokens_per_rank,
             recv_capacity_per_rank,
             hidden_dim,
-            max_num_sms=int(max_num_sms),
             max_token_dtype=int(jax_dtype_to_te_dtype(max_token_dtype)),
             drop_on_overflow=bool(drop_on_overflow),
             borrowed_comm=True,
             deterministic=bool(deterministic),
             num_topk=int(num_topk),
+            **sm_kwargs,
         )
         tex.ep.set_ep_config(tex.ep.EpConfig(**common_cfg))
         # Initialize EPBackend now so trace-time handle_mem_size finds it ready.
@@ -288,11 +316,11 @@ def ep_bootstrap(
         max_tokens_per_rank,
         recv_capacity_per_rank,
         hidden_dim,
-        max_num_sms=int(max_num_sms),
         max_token_dtype=int(jax_dtype_to_te_dtype(max_token_dtype)),
         drop_on_overflow=bool(drop_on_overflow),
         deterministic=bool(deterministic),
         num_topk=int(num_topk),
+        **sm_kwargs,
     )
 
     # Release the C++ anchor at interpreter shutdown so RAII can tear down NCCL.

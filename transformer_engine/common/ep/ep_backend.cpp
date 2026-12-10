@@ -15,7 +15,6 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -186,8 +185,14 @@ void EPBackend::validate_config(const NVTEEpGroupConfig& config) {
              "hidden_dim * sizeof(max_token_dtype) exceeds 4 GiB; got ", row_bytes, " bytes");
   NVTE_CHECK(config.num_experts % config.ep_size == 0, "num_experts (", config.num_experts,
              ") must be divisible by ep_size (", config.ep_size, ")");
-  NVTE_CHECK(config.num_comm_sms >= 0, "num_comm_sms must be >= 0 (0 = auto), got ",
-             config.num_comm_sms);
+  NVTE_CHECK(config.dispatch_fwd_num_sms >= 0 && config.combine_fwd_num_sms >= 0 &&
+                 config.dispatch_bwd_num_sms >= 0 && config.combine_bwd_num_sms >= 0,
+             "dispatch/combine fwd/bwd num_sms must be >= 0 (0 = unset), got ",
+             config.dispatch_fwd_num_sms, ", ", config.combine_fwd_num_sms, ", ",
+             config.dispatch_bwd_num_sms, ", ", config.combine_bwd_num_sms);
+  NVTE_CHECK(config.shuffle_num_sms >= 0 && config.preprocess_num_sms >= 0,
+             "shuffle/preprocess num_sms must be >= 0 (0 = auto), got ", config.shuffle_num_sms,
+             ", ", config.preprocess_num_sms);
 
   const int sm = cuda::sm_arch();
   NVTE_CHECK(sm >= 90, "NCCL EP requires SM_90+ (Hopper or later), but current device is SM_", sm);
@@ -334,12 +339,29 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   cfg.rdma_buffer_size = NCCL_EP_AUTO;
   cfg.num_qp_per_rank = NCCL_EP_AUTO;
   cfg.num_channels = NCCL_EP_AUTO;
-  // Default the dispatch/combine (comm) kernels to 32 SMs, clamped to the device SM count.
-  constexpr int kDefaultCommSms = 32;
+  // Resolve the per-call counts here, so that NCCL EP and later users of group_config() see the
+  // same ones: backward inherits the forward count of its kind; 0 is left to NCCL EP.
+  const auto inherit = [](int num_sms, int fallback) { return num_sms > 0 ? num_sms : fallback; };
   const int device_sms = cuda::sm_count();
-  cfg.max_num_sms = group_config.num_comm_sms > 0
-                        ? static_cast<unsigned int>(group_config.num_comm_sms)
-                        : static_cast<unsigned int>(std::min(kDefaultCommSms, device_sms));
+  const int dispatch_fwd = group_config.dispatch_fwd_num_sms;
+  const int combine_fwd = group_config.combine_fwd_num_sms;
+  const int dispatch_bwd = inherit(group_config.dispatch_bwd_num_sms, dispatch_fwd);
+  const int combine_bwd = inherit(group_config.combine_bwd_num_sms, combine_fwd);
+  for (const int num_sms : {dispatch_fwd, combine_fwd, dispatch_bwd, combine_bwd,
+                            group_config.shuffle_num_sms, group_config.preprocess_num_sms}) {
+    NVTE_CHECK(num_sms <= device_sms, "EP num_sms must be <= the device SM count (", device_sms,
+               "), got ", num_sms);
+  }
+  group_config_.dispatch_bwd_num_sms = dispatch_bwd;
+  group_config_.combine_bwd_num_sms = combine_bwd;
+  const auto to_nccl_ep = [](int num_sms) {
+    return num_sms > 0 ? static_cast<unsigned int>(num_sms) : NCCL_EP_AUTO;
+  };
+  cfg.max_num_sms = NCCL_EP_AUTO;
+  cfg.dispatch_num_sms = to_nccl_ep(dispatch_fwd);
+  cfg.combine_num_sms = to_nccl_ep(combine_fwd);
+  cfg.dispatch_bwd_num_sms = to_nccl_ep(dispatch_bwd);
+  cfg.combine_bwd_num_sms = to_nccl_ep(combine_bwd);
   // 0 = NCCL_EP_AUTO, which enables eager mode (recv buffers sized per routing).
   cfg.max_recv_tokens_per_rank = static_cast<unsigned int>(group_config.max_recv_tokens_per_rank);
   cfg.zero_copy = group_config.zero_copy ? NCCL_EP_ZERO_COPY_ON : NCCL_EP_ZERO_COPY_OFF;
@@ -348,17 +370,18 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   cfg.overflow_policy =
       group_config.drop_on_overflow ? NCCL_EP_OVERFLOW_DROP : NCCL_EP_OVERFLOW_AUTO;
 
-  // Keep the local shuffle/preprocess kernels on all SMs by default (their cost scales inversely
-  // with SM count) so the comm-SM cap above does not throttle them. overwrite=0 respects a
-  // user-set value and only fills in the default when unset.
-  // Set process-wide defaults once before concurrent NCCL EP group creation.
-  static std::once_flag sm_env_once;
-  std::call_once(sm_env_once, [device_sms]() {
-    char sm_buf[16];
-    std::snprintf(sm_buf, sizeof(sm_buf), "%d", device_sms);
-    setenv("NCCL_EP_SHUFFLE_SMS", sm_buf, /*overwrite=*/0);
-    setenv("NCCL_EP_PREPROCESS_NUM_SMS", sm_buf, /*overwrite=*/0);
-  });
+  // The local shuffle/preprocess SM budgets are process-wide NCCL EP env vars; an unset (0)
+  // budget leaves them to NCCL EP. Set before NCCL EP group creation on every init.
+  static std::mutex sm_env_mutex;
+  {
+    std::lock_guard<std::mutex> lock(sm_env_mutex);
+    auto set_sm_env = [](const char* name, int value) {
+      if (value <= 0) return;
+      setenv(name, std::to_string(value).c_str(), /*overwrite=*/1);
+    };
+    set_sm_env("NCCL_EP_SHUFFLE_SMS", group_config.shuffle_num_sms);
+    set_sm_env("NCCL_EP_PREPROCESS_NUM_SMS", group_config.preprocess_num_sms);
+  }
 
   // NCCL EP reads NCCL_EP_DETERMINISTIC at group creation. A user-set value wins; otherwise apply
   // the bootstrap setting. The value last applied here is replaced on re-bootstrap; any other
