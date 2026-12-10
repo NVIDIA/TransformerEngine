@@ -21,7 +21,6 @@ from transformer_engine.pytorch.utils import (
     get_default_init_method,
 )
 from transformer_engine.pytorch.constants import (
-    _FusionSites,
     AttnTypes,
     AttnBiasTypes,
     CPLoadBalancingStrategy,
@@ -369,7 +368,6 @@ class MultiheadAttention(torch.nn.Module):
             qk_norm_type, qk_norm_eps, device, seq_length, micro_batch_size, params_dtype
         )
 
-        self._projection_cp_fusion_sites = _FusionSites.ALL
         self._projection_cp_fusion_enabled = os.getenv("NVTE_MHA_PROJECTION_CP_FUSION", "0") == "1"
 
         qkv_parallel_mode = "column" if set_parallel_mode else None
@@ -652,31 +650,6 @@ class MultiheadAttention(torch.nn.Module):
         raise ValueError(
             f"Unsupported QK norm type: {qk_norm_type}. "
             "Supported types: ['L2Normalization', 'RMSNorm', 'LayerNorm']"
-        )
-
-    def set_projection_cp_fusion_sites(
-        self,
-        *,
-        qkv_fprop: bool = True,
-        proj_fprop: bool = True,
-        proj_dgrad: bool = True,
-        qkv_dgrad: bool = True,
-    ) -> None:
-        """Choose fused forward and input-gradient sites for the QKV and output projections.
-
-        Set the same choices on every CP rank before a batch. They persist until changed.
-        False uses separate GEMM and all-to-all at that site. Each backward uses its
-        forward's choices. Trusted mode requires fixed choices for its contract.
-        """
-        if not all(
-            isinstance(flag, bool) for flag in (qkv_fprop, proj_fprop, proj_dgrad, qkv_dgrad)
-        ):
-            raise TypeError("Projection CP fusion switches must be booleans")
-        self._projection_cp_fusion_sites = (
-            (_FusionSites.QKV_FWD if qkv_fprop else 0)
-            | (_FusionSites.PROJ_FWD if proj_fprop else 0)
-            | (_FusionSites.PROJ_DGRAD if proj_dgrad else 0)
-            | (_FusionSites.QKV_DGRAD if qkv_dgrad else 0)
         )
 
     def set_tensor_parallel_group(self, tp_group: Union[dist_group_type, None]) -> None:

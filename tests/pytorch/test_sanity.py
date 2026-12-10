@@ -1656,16 +1656,30 @@ def test_projection_cp_fusion_constructor_gate():
             os.environ["NVTE_MHA_PROJECTION_CP_FUSION"] = enabled
             plain = te.MultiheadAttention(256, 4, **opts)
             norm = te.MultiheadAttention(256, 4, input_layernorm=True, **opts)
-            sites = dict(qkv_fprop=False, proj_dgrad=False)
-            for layer in (plain, norm):
-                layer.set_projection_cp_fusion_sites(**sites)
-                assert layer._projection_cp_fusion_sites == 10
-            plain.set_projection_cp_fusion_sites()
-            assert plain._projection_cp_fusion_sites == 15 and norm._projection_cp_fusion_sites == 10
             assert plain._projection_cp_fusion_enabled == (enabled == "1")
             assert type(plain.qkv) is type(plain.proj) is type(norm.proj) is te.Linear
             assert type(norm.layernorm_qkv) is te.LayerNormLinear
             assert "transformer_engine.pytorch.attention.fused_projection_cp" not in sys.modules
+
+        from transformer_engine.pytorch.attention import fused_projection_cp as fusion
+
+        setup = fusion.setup_projection_cp_fusion
+        assert fusion._fusion_settings == (fusion._FusionSites.ALL, None)
+        setup(qkv_fprop=False)
+        setup(max_local_tokens=8192)
+        setup(proj_dgrad=False)
+        setup(qkv_fprop=None)
+        expected = (fusion._FusionSites.PROJ_FWD | fusion._FusionSites.QKV_DGRAD, 8192)
+        assert fusion._fusion_settings == expected
+        for invalid in (dict(qkv_fprop=True, max_local_tokens=True), dict(max_local_tokens=0),
+                        dict(qkv_fprop=True, proj_dgrad=1)):
+            try:
+                setup(**invalid)
+            except (ValueError, TypeError):
+                assert fusion._fusion_settings == expected
+            else:
+                raise AssertionError(invalid)
+        assert "mega_up" not in sys.modules
         """
     )
     subprocess.run([sys.executable, "-c", script], check=True)

@@ -48,19 +48,19 @@ torch.cuda.manual_seed(seed)
 
 
 @pytest.mark.parametrize(
-    "world_size,worker,trusted",
+    "world_size,worker,debug",
     [
-        (world_size, worker, trusted)
-        for trusted in (False, True)
+        (world_size, worker, debug)
+        for debug in (False, True)
         for worker, sizes in (
             ("projection_cp_fusion", (2, 4, 8)),
             ("projection_cp_fusion_gqa", (2, 8)),
         )
         for world_size in sizes
     ]
-    + [(2, "projection_cp_fusion_linear", False), (2, "projection_cp_fusion_sites", False)],
+    + [(2, "projection_cp_fusion_linear", True), (2, "projection_cp_fusion_sites", True)],
 )
-def test_mha_with_projection_cp_fusion(world_size, worker, trusted):
+def test_mha_with_projection_cp_fusion(world_size, worker, debug):
     """Validate context-parallel projection fusion with the optional kernels."""
     if importlib.util.find_spec("mega_up") is None:
         pytest.skip("Optional mega_up package is not installed")
@@ -75,7 +75,7 @@ def test_mha_with_projection_cp_fusion(world_size, worker, trusted):
         str(_current_file.with_name("run_attention_with_cp.py")),
         worker,
     ]
-    env = {**os.environ, "NVTE_MHA_PROJECTION_CP_FUSION_TRUSTED": str(int(trusted))}
+    env = {**os.environ, "NVTE_MHA_PROJECTION_CP_FUSION_DEBUG": str(int(debug))}
     if worker == "projection_cp_fusion_sites":
         env.update(NVTE_FLASH_ATTN="0", NVTE_FUSED_ATTN="1", NVTE_UNFUSED_ATTN="0")
     result = subprocess.run(

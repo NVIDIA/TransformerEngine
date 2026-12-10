@@ -25,8 +25,48 @@ from .dot_product_attention.context_parallel import (
 )
 
 
-# Keep both fixed-width arenas per group so incompatible shapes can fall back.
+# Optional QKV and output arenas, allocated collectively on first fused use.
 _RUNTIMES = {}
+_fusion_settings = (_FusionSites.ALL, None)
+
+
+def setup_projection_cp_fusion(
+    *,
+    qkv_fprop: bool | None = None,
+    proj_fprop: bool | None = None,
+    qkv_dgrad: bool | None = None,
+    proj_dgrad: bool | None = None,
+    max_local_tokens: int | None = None,
+) -> None:
+    """Configure projection fusion for future forwards across all layers in this process.
+
+    All four sites start enabled. False selects separate GEMM and all-to-all for that
+    projection's forward (fprop) or input gradient (dgrad). Omitted or None options
+    keep their previous settings. A positive max_local_tokens reserves at least that
+    many local rows when a group first allocates an arena. Existing arenas keep their
+    capacity. Oversized inputs use native attention.
+
+    Use identical settings on all CP ranks between steps and through recomputation.
+    Each backward uses its forward's choices.
+    """
+    global _fusion_settings
+    sites, capacity = _fusion_settings
+    for value, site in (
+        (qkv_fprop, _FusionSites.QKV_FWD),
+        (proj_fprop, _FusionSites.PROJ_FWD),
+        (qkv_dgrad, _FusionSites.QKV_DGRAD),
+        (proj_dgrad, _FusionSites.PROJ_DGRAD),
+    ):
+        if value is not None:
+            if not isinstance(value, bool):
+                raise TypeError("Projection CP fusion switches must be booleans")
+            sites = sites | site if value else sites & ~site
+    if max_local_tokens is not None:
+        # pylint: disable-next=unidiomatic-typecheck
+        if type(max_local_tokens) is not int or max_local_tokens <= 0:
+            raise ValueError("max_local_tokens must be a positive integer")
+        capacity = max_local_tokens
+    _fusion_settings = (sites, capacity)
 
 
 class _THDReorder(torch.autograd.Function):
@@ -110,11 +150,14 @@ class _CPProjection:
         validation_state=None,
         peer_cache=None,
         *,
+        group,
+        cp,
         fuse_forward=True,
         fuse_dgrad=True,
     ):
         if head_dim <= 0 or (interleave_heads is not None and interleave_heads <= 0):
             raise ValueError("CP projection head dimensions must be positive")
+        self.group, self.cp = group, cp
         self.runtime, self.peer, self.head_dim = runtime, peer, head_dim
         self.interleave_heads = interleave_heads
         self.validate_group, self.validation_state = validate_group, validation_state
@@ -137,21 +180,21 @@ class _CPProjection:
                 "CP projections require eager BF16 TP1 plain weights without auxiliary features"
             )
         n, k = weight.shape
-        p, d = self.runtime.up, self.head_dim
+        p, d = self.cp, self.head_dim
         if k % d or n % d or (n if self.peer else k) % (p * d):
             raise ValueError("CP projection weights must contain whole heads per rank")
         if self.interleave_heads is not None and n != 3 * self.interleave_heads * d:
             raise ValueError("CP QKV packing does not match the weight rows")
-        if x.shape[1] != (k if self.peer else k // self.runtime.up):
+        if x.shape[1] != (k if self.peer else k // self.cp):
             raise ValueError("CP projection input width does not match the weight")
-        if not self.peer and x.shape[0] % self.runtime.up:
+        if not self.peer and x.shape[0] % self.cp:
             raise ValueError("CP projection input rows must be divisible by CP size")
 
     def _pull(self, weight, x):
         from mega_up import prepare_headshard_pull_gemm_thd
 
         n, k = weight.shape
-        d, p = self.head_dim, self.runtime.up
+        d, p = self.head_dim, self.cp
         # Each prepared Pull owns its output and materialized input for this graph.
         pull = prepare_headshard_pull_gemm_thd(
             weight.detach(),
@@ -170,13 +213,13 @@ class _CPProjection:
     def _exchange(self, x, to_heads):
         # Send one head shard to each rank, or return its tokens with all head shards.
         rows, width = x.shape
-        p = self.runtime.up
+        p = self.cp
         if to_heads:
             send = x.reshape(rows, p, width // p).transpose(0, 1).contiguous()
         else:
             send = x.contiguous().view(p, rows // p, width)
         recv = torch.empty_like(send)
-        dist.all_to_all_single(recv, send, group=self.runtime.group)
+        dist.all_to_all_single(recv, send, group=self.group)
         return (
             recv.flatten(0, 1) if to_heads else recv.transpose(0, 1).reshape(rows // p, p * width)
         )
@@ -200,15 +243,15 @@ class _CPProjection:
 
     def forward(self, weight, x):
         """Project and exchange rows, retaining the local weight-gradient operand."""
-        from mega_up import peer_write_gemm_thd, prepare_peer_write_gemm_thd
-
         n, k = weight.shape
-        d, p = self.head_dim, self.runtime.up
+        d, p = self.head_dim, self.cp
         weight = self._pack_qkv_rows(weight)
         if not self.fuse_forward:
             y, operand = self._split(weight.contiguous(), x, to_heads=self.peer, grad=False)
             return y, operand
         if self.peer:
+            from mega_up import peer_write_gemm_thd, prepare_peer_write_gemm_thd
+
             cache = (
                 self.peer_cache
                 if (
@@ -248,9 +291,9 @@ class _CPProjection:
                         validate_group=False,
                     )
                     entry = (weight, key, prepared)
+                    # Replacing the cached binding can release the old weight.
+                    # Callers must keep it alive until launches on other streams finish.
                     cache["binding"] = entry
-                # Cache eviction must not free storage used by an in-flight launch.
-                weight.record_stream(torch.cuda.current_stream(weight.device))
                 # Prepared Peer still allocates an owned output and leases/copies
                 # the arena on every call; no activation storage is cached here.
                 y = entry[2](source, validate_group=False)
@@ -281,7 +324,7 @@ class _CPProjection:
         from mega_up import peer_write_gemm_thd
 
         n, k = weight.shape
-        d, p = self.head_dim, self.runtime.up
+        d, p = self.head_dim, self.cp
         dx = peer_write_gemm_thd(
             dy.detach().contiguous().view(-1, n // d, d),
             weight.detach().t().contiguous(),
@@ -300,16 +343,18 @@ class _CPProjection:
 class _CPAttention:
     """Layout adapters around the existing MHA forward, with no model parameters."""
 
-    def __init__(self, mha, x, runtimes, cu, batch, sequence, validate, contract, sites):
+    def __init__(self, mha, x, runtimes, cp, cu, batch, sequence, validate, contract, sites):
         self.format, self.cu = mha.qkv_format, cu
-        self.batch, self.sequence, self.cp = batch, sequence, runtimes[0].up
+        self.batch, self.sequence, self.cp = batch, sequence, cp
         self.heads, self.d = mha.num_attention_heads, mha.hidden_size_per_attention_head
         self.hidden = mha.proj.out_features
         self.qkv_width = mha.hidden_size_q + 2 * mha.hidden_size_kv
-        peer_cache = getattr(mha, "_megaup_peer_binding", None)
-        if peer_cache is None:
-            peer_cache = {}
-            object.__setattr__(mha, "_megaup_peer_binding", peer_cache)
+        peer_cache = None
+        if sites & _FusionSites.QKV_FWD:
+            peer_cache = getattr(mha, "_megaup_peer_binding", None)
+            if peer_cache is None:
+                peer_cache = {}
+                object.__setattr__(mha, "_megaup_peer_binding", peer_cache)
         self.peer = _CPProjection(
             runtimes[0],
             True,
@@ -318,6 +363,8 @@ class _CPAttention:
             validate,
             contract,
             peer_cache,
+            group=mha.core_attention.cp_group,
+            cp=cp,
             fuse_forward=bool(sites & _FusionSites.QKV_FWD),
             fuse_dgrad=bool(sites & _FusionSites.QKV_DGRAD),
         )
@@ -326,6 +373,8 @@ class _CPAttention:
             False,
             self.d,
             validate_group=validate,
+            group=mha.core_attention.cp_group,
+            cp=cp,
             fuse_forward=bool(sites & _FusionSites.PROJ_FWD),
             fuse_dgrad=bool(sites & _FusionSites.PROJ_DGRAD),
         )
@@ -411,7 +460,7 @@ def _thd_metadata(x, cp, cu_seqlens, max_seqlens):
 
 
 def _cached_thd_metadata(mha, x, cp, metadata, max_seqlens):
-    """One-entry cache for trusted, normally version-tracked boundary tensors."""
+    """One-entry cache for version-tracked boundary tensors."""
     if not all(isinstance(cu, torch.Tensor) for cu in metadata) or any(
         # pylint: disable-next=unidiomatic-typecheck
         maximum is not None and type(maximum) is not int
@@ -468,11 +517,9 @@ def prepare_projection_cp_fusion(
     max_seqlen_kv=None,
 ):
     """Prepare dedicated projections and external CP exchanges, or choose rank-uniform fallback."""
-    trusted = os.getenv("NVTE_MHA_PROJECTION_CP_FUSION_TRUSTED", "0") == "1"
-    contract = getattr(mha, "_megaup_validated_contract", None) if trusted else None
+    debug = os.getenv("NVTE_MHA_PROJECTION_CP_FUSION_DEBUG", "0") == "1"
+    contract = None if debug else getattr(mha, "_megaup_validated_contract", None)
     group = mha.core_attention.cp_group
-    if contract is not None and contract["group"] is not group:
-        raise RuntimeError("Trusted projection/CP fusion requires the initialized CP group")
     if not isinstance(group, dist.ProcessGroup) or dist.get_world_size(group) == 1:
         return None
     if x.is_cuda and torch.cuda.is_current_stream_capturing():
@@ -490,13 +537,13 @@ def prepare_projection_cp_fusion(
     metadata = (cu_seqlens_q, cu_seqlens_kv, cu_seqlens_q_padded, cu_seqlens_kv_padded)
     if thd:
         try:
-            if trusted:
-                cu_seqlens, bounds, maxima = _cached_thd_metadata(
-                    mha, x, cp, metadata, (max_seqlen_q, max_seqlen_kv)
-                )
-            else:
+            if debug:
                 cu_seqlens, bounds, maxima = _thd_metadata(
                     x, cp, metadata, (max_seqlen_q, max_seqlen_kv)
+                )
+            else:
+                cu_seqlens, bounds, maxima = _cached_thd_metadata(
+                    mha, x, cp, metadata, (max_seqlen_q, max_seqlen_kv)
                 )
         except (ValueError, TypeError, RuntimeError, IndexError):
             metadata_valid = False
@@ -511,7 +558,7 @@ def prepare_projection_cp_fusion(
     weight = getattr(qkv, "weight", None)
     out_weight = getattr(mha.proj, "weight", None)
     qkv_type = LayerNormLinear if mha.input_layernorm else Linear
-    sites = mha._projection_cp_fusion_sites
+    sites, max_local_tokens = _fusion_settings
     valid = (
         eligible_call
         and metadata_valid
@@ -567,17 +614,26 @@ def prepare_projection_cp_fusion(
             (shape[:2] if mha.qkv_format == "bshd" else shape[1::-1]) if len(shape) == 3 else (0, 0)
         )
     )
-    runtimes = _RUNTIMES.get(group)
+    runtimes = _RUNTIMES.get(group, (None, None))
+    widths = (qkv_width, width)
+    required = (
+        sites & (_FusionSites.QKV_FWD | _FusionSites.QKV_DGRAD),
+        sites & (_FusionSites.PROJ_FWD | _FusionSites.PROJ_DGRAD),
+    )
+    missing = [i for i in range(2) if required[i] and runtimes[i] is None]
+    existing = runtimes[0] or runtimes[1]
+    rows = batch * sequence
+    capacity = existing.max_rows if existing is not None else max(rows, max_local_tokens or 0)
     valid = valid and sequence > 0 and (thd or sequence % 2 == 0) and batch > 0
-    if runtimes is not None:
-        valid = valid and all(
-            runtime.hidden == channels
-            and batch * sequence <= runtime.max_rows
-            and runtime.device == x.device
-            for runtime, channels in zip(runtimes, (qkv_width, width))
+    valid = (
+        valid
+        and rows <= capacity
+        and all(
+            runtime is None or (runtime.hidden == channels and runtime.device == x.device)
+            for runtime, channels in zip(runtimes, widths)
         )
+    )
 
-    # A local unsupported input must not leave peers entering symmetric barriers.
     signature = (
         bool(valid),
         torch.is_grad_enabled(),
@@ -597,53 +653,50 @@ def prepare_projection_cp_fusion(
         rotary_pos_emb is not None,
         bounds,
         maxima,
-        sites,
-        None if runtimes is None else tuple((r.hidden, r.max_rows) for r in runtimes),
     )
-    if contract is not None:
-        # Trusted callers keep all ranks on one fixed contract. A local change
-        # cannot safely reenter initialization collectives while peers launch payloads.
-        if not valid or contract["signature"] != signature:
-            raise RuntimeError(
-                "Trusted projection/CP fusion contract changed; reset on all CP ranks first"
-            )
-        validate_group = not contract["ready"]
-    else:
+    if debug or group not in _RUNTIMES or missing:
+        slots = tuple(None if r is None else r.hidden for r in runtimes)
+        record = (signature, sites, debug, slots, capacity)
         records = [None] * cp
-        dist.all_gather_object(records, (signature, trusted), group=group)
-        if not all(record == (signature, trusted) for record in records) or not valid:
+        dist.all_gather_object(records, record, group=group)
+        if not all(peer == record for peer in records):
             return None
-        validate_group = True
-        if runtimes is None:
-            # The signature already established whether every rank has its arenas.
-            import_error = None
-            try:
-                from mega_up import initialize_runtime
-            except ImportError as error:
-                import_error = str(error)
-            dist.all_gather_object(records, import_error, group=group)
-            if any(error is not None for error in records):
-                raise ImportError(
-                    "NVTE_MHA_PROJECTION_CP_FUSION requires the optional mega_up package:"
-                    f" {records}"
-                )
-            runtimes = tuple(
-                initialize_runtime(
-                    group, hidden=channels, max_rows=batch * sequence, device=x.device
-                )
-                for channels in (qkv_width, width)
+    if not valid:
+        return None
+    if group not in _RUNTIMES:
+        runtimes = _RUNTIMES[group] = [None, None]
+    if missing:
+        import_error = None
+        try:
+            from mega_up import initialize_runtime
+        except ImportError as error:
+            import_error = str(error)
+        errors = [None] * cp
+        dist.all_gather_object(errors, import_error, group=group)
+        if any(error is not None for error in errors):
+            raise ImportError(
+                f"Projection/CP fusion requires the optional mega_up package: {errors}"
             )
-            _RUNTIMES[group] = runtimes
-        if trusted:
-            # Publish only after setup succeeds; old graphs retain their own state.
-            contract = {
-                "signature": signature[:-1] + (tuple((r.hidden, r.max_rows) for r in runtimes),),
-                "group": group,
-                "ready": False,
-            }
+        for i in missing:
+            runtimes[i] = initialize_runtime(
+                group, hidden=widths[i], max_rows=capacity, device=x.device
+            )
+
+    if not debug:
+        same_input = (
+            contract is not None
+            and contract["group"] is group
+            and contract["signature"] == signature
+        )
+        if not same_input or sites != contract["sites"]:
+            # Old graphs retain their own readiness. Newly enabled kernels need preflight.
+            ready = same_input and contract["ready"] and not (sites & ~contract["sites"])
+            contract = {"group": group, "signature": signature, "sites": sites, "ready": ready}
             object.__setattr__(mha, "_megaup_validated_contract", contract)
+    validate_group = contract is None or not contract["ready"]
+    active = tuple(runtime if enabled else None for runtime, enabled in zip(runtimes, required))
     plan = _CPAttention(
-        mha, x, runtimes, cu_seqlens, batch, sequence, validate_group, contract, sites
+        mha, x, active, cp, cu_seqlens, batch, sequence, validate_group, contract, sites
     )
     plan.maxima = maxima
     return plan

@@ -191,17 +191,11 @@ Attention Backend Selection
 
    :Type: ``int`` (0 or 1)
    :Default: ``0``
-   :Description: Enable experimental projection and all-to-all fusion in PyTorch
-                 MultiheadAttention. Set identically on all CP ranks before construction.
-                 Requires the optional ``mega_up`` backend and peer-accessible SM100 GPUs.
-
-   Supports bias-free, packed BF16 self-attention with zero dropout, TP1 and dual-chunk
-   A2A at CP2/4/8. Layouts include BSHD, SBHD and packed THD with aligned sequence
-   lengths and no padding gaps. Eligible calls use native projection parameters
-   directly and bypass projection-module hooks. Ineligible calls use native attention.
-   Use ``MultiheadAttention.set_projection_cp_fusion_sites`` on each layer to select
-   QKV/output forward and input-gradient fusions before a batch. Each layer keeps
-   its settings until changed, and each backward uses its own forward's settings.
+   :Description: Enable experimental PyTorch MHA projection/all-to-all fusion on all CP ranks
+                 before construction. Requires ``mega_up``, peer-accessible SM100 GPUs, bias-free
+                 BF16 self-attention, zero dropout, TP1 and dual-chunk CP2/4/8. The module
+                 ``transformer_engine.pytorch.attention.fused_projection_cp`` provides
+                 ``setup_projection_cp_fusion`` for site choices and optional workspace capacity.
 
 Transformer Engine attention selects a backend in two stages. First, it filters the available
 backends by environment variables, GPU architecture, installed ``flash-attn`` and cuDNN versions,
@@ -216,16 +210,13 @@ including Blackwell. In JAX, Transformer Engine uses cuDNN fused attention when
 JAX-native implementation. See :doc:`examples/attention/attention` for a longer
 backend-selection overview.
 
-.. envvar:: NVTE_MHA_PROJECTION_CP_FUSION_TRUSTED
+.. envvar:: NVTE_MHA_PROJECTION_CP_FUSION_DEBUG
 
    :Type: ``int`` (0 or 1)
    :Default: ``0``
-   :Description: Reuse the initial rank agreement for a fixed projection-fusion
-                 configuration. All ranks must keep shapes, layout, fusion choices
-                 and gradient requirements consistent. Changed contracts raise locally
-                 and can leave peers waiting. To change configurations, use a new MHA
-                 on all ranks between completed steps. Forward-only and frozen-input
-                 runs can retain backend validation.
+   :Description: Check fusion agreement and backend inputs on every call. Set identically
+                 on all CP ranks. By default, after workspace setup, ranks must choose
+                 compatible routes, shapes and gradients themselves; a mismatch can hang.
 
 .. envvar:: NVTE_FLASH_ATTN
 
