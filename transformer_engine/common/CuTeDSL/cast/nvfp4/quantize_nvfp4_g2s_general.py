@@ -19,6 +19,7 @@ from cutlass import (
     Int32,
     Int64,
     Uint8,
+    Uint16,
     Uint32,
     Uint64,
 )
@@ -183,6 +184,17 @@ def rowwise_tile(
             sO_thread[pack] = out
 
 
+def aligned_pieces(nbytes: int):
+    """Split nbytes from a 4-byte aligned address into (offset, size) stores of 4, 2 and 1
+    bytes, each aligned to its size."""
+    pieces, offset = [], 0
+    for size in (4, 2, 1):
+        if nbytes - offset >= size:
+            pieces.append((offset, size))
+            offset += size
+    return pieces
+
+
 @cute.jit
 def colwise_tile(
     sX_tile: cute.Tensor,  # (TILE, TILE) bf16 SMEM input tile
@@ -225,9 +237,6 @@ def colwise_tile(
         cute.make_layout((2, 1)),
     )
     # The block row is staggered by warp, so consecutive lanes read different SMEM rows.
-    # TODO(kainingz): also start each thread at a different value (V0 or V8 of the output, and
-    # likewise for the scales) to remove the remaining bank conflicts, if the extra
-    # instructions pay off.
     tidx_remap = lane + pairs_per_row * ((lane // 2 + warp) % blocks)
     sX_thread = cute.composition(cute.recast_tensor(sX_tile, Uint32), tv_in)[tidx_remap, None]
     sO_thread = cute.composition(cute.recast_tensor(sO_tile, Int64), tv_out)[tidx_remap, None]
@@ -812,10 +821,9 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         """Write one chunk's staged scale bytes out, one row per thread, predicated against the
         input's real extents: the padding region of the scale tensors is left untouched and
         rows/columns past the input's edge are skipped, like the CUDA kernel's Vec-based scale
-        store. An interior chunk takes the vectorized path -- one 8-byte SMEM read and a
-        vectorized gmem store (the padded scale stride only guarantees 4-byte alignment) --
-        since the elementwise fallback's divergent byte stores are what an unoptimized epilogue
-        spends most of the kernel's stalls on."""
+        store. Each row is one 8-byte SMEM read and the widest gmem stores its alignment allows:
+        the padded scale stride only guarantees 4 bytes, and scattered narrow stores are what an
+        unoptimized epilogue spends most of the kernel's stalls on."""
         tidx, _, _ = cute.arch.thread_idx()
         frg = cute.make_rmem_tensor(cute.size(sS, mode=[1]), Float8E4M3FN)
         cute.autovec_copy(sS[tidx, None], frg)
@@ -824,14 +832,36 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         gS_row = cute.make_tensor(
             cute.domain_offset(cS_row[0], mS).iterator, cute.make_layout(cute.size(frg))
         )
-        row, _ = cS_row[0]
+        row, col = cS_row[0]
         if row < valid[0]:
-            if cute.elem_less(cS_row[cute.size(frg) - 1], valid):  # the whole row holds scales
-                # TODO(kainingz): store all 8 bytes at once where the padded scale stride allows
-                # it (CuTe needs that divisibility proven), and vectorize the partial chunk
-                # below, whose length is a runtime value.
-                cute.autovec_copy(frg, gS_row)
+            addr = gS_row.iterator.toint()
+            count = valid[1] - col  # scales in this row; the chunk's last column may be partial
+            if count >= cute.size(frg):
+                if addr % 8 == 0:
+                    self.store_scale_bytes(frg, addr, 0, 8)
+                else:
+                    self.store_scale_bytes(frg, addr, 0, 4)
+                    self.store_scale_bytes(frg, addr, 4, 4)
             else:
-                for c in cutlass.range_constexpr(cute.size(frg)):
-                    if cute.elem_less(cS_row[c], valid):
-                        gS_row[c] = frg[c]
+                # The row start is 4-byte aligned, so split the runtime count into aligned
+                # 4/2/1-byte pieces, one branch per possible count.
+                for k in cutlass.range_constexpr(1, cute.size(frg)):
+                    if count == k:
+                        for offset, size in aligned_pieces(k):
+                            self.store_scale_bytes(frg, addr, offset, size)
+
+    @cute.jit
+    def store_scale_bytes(
+        self,
+        frg: cute.Tensor,  # (8,) e4m3 register scales of one row
+        addr: Int64,  # gmem address of the row's first scale
+        offset: cutlass.Constexpr[int],  # first byte to store; a multiple of size
+        size: cutlass.Constexpr[int],  # bytes to store with one instruction: 1, 2, 4 or 8
+    ):
+        """Store frg[offset : offset + size] with a single size-byte gmem store."""
+        dtype = {1: Uint8, 2: Uint16, 4: Uint32, 8: Uint64}[size]
+        dst = cute.make_tensor(
+            cute.make_ptr(dtype, addr + offset, cute.AddressSpace.gmem, assumed_align=size),
+            cute.make_layout(1),
+        )
+        dst[0] = cute.recast_tensor(frg, dtype)[offset // size]
