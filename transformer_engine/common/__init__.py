@@ -21,7 +21,7 @@ import warnings
 
 # Minimum cuDNN version supported by Transformer Engine, as (major, minor, patch).
 # Keep in sync with kMinCudnnVersion in transformer_engine/common/cudnn_min_version.h.
-MIN_CUDNN_VERSION = (9, 12, 0)
+MIN_CUDNN_VERSION = (9, 18, 1)
 
 
 def decode_cudnn_version(encoded_version: int) -> Tuple[int, int, int]:
@@ -514,8 +514,8 @@ if "NVTE_PROJECT_BUILDING" not in os.environ or bool(int(os.getenv("NVTE_RELEASE
         _CUDART_LIB_CTYPES = _load_cuda_library_from_python("cudart", strict=True)
         _CUDNN_ALL_LIB_CTYPES = _load_cuda_library_from_python("cudnn", strict=True)
 
-    # Prepare CuTeDSL backend for on-demand compilation via TVM-FFI if user enables it.
-    if os.environ.get("NVTE_ENABLE_CUTEDSL_BACKEND", "0") != "0":
+    # Prepare CuTeDSL backend for on-demand compilation via TVM-FFI unless the user disables it.
+    if os.environ.get("NVTE_ENABLE_CUTEDSL_BACKEND", "1") != "0":
         _load_tvm_ffi_library()
         _register_cutedsl_backends()
 

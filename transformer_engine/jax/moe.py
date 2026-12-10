@@ -556,12 +556,14 @@ def _te_ep_assert_compatible_bootstrap(
             " with the same params, before invoking moe()."
         )
     b_num_experts, b_max_tpr, b_recv_pr, b_hidden, b_ep_size = _te_ep_bootstrap_signature
+    # EP=1 sizes its own receive buffer, so the bootstrap capacity does not apply.
+    capacity_fits = ep_size == 1 or recv_capacity_per_rank <= b_recv_pr
     if (
         num_experts != b_num_experts
         or hidden_dim != b_hidden
         or ep_size != b_ep_size
         or max_tokens_per_rank > b_max_tpr
-        or recv_capacity_per_rank > b_recv_pr
+        or not capacity_fits
     ):
         raise ValueError(
             "TE EP was already bootstrapped with signature"
@@ -930,6 +932,8 @@ def _prepare_fc1_weight(
             gate, up = tex.unpack_gated_activation_pair(wi)
             wi = jnp.concatenate((gate, up), axis=-1)
     elif fused and not native_layout and not convert_after_gather:
+        # pylint cannot infer the number of arrays returned by jnp.split.
+        # pylint: disable-next=unbalanced-tuple-unpacking
         gate, up = jnp.split(wi, 2, axis=-1)
         wi = tex.pack_gated_activation_pair(gate, up)
 
@@ -1110,6 +1114,7 @@ def _ffn_fwd_per_shard(
             contracting_dims=((1,), (1,)),
             bias=wi_combined_bias,
         )
+        # pylint: disable-next=unbalanced-tuple-unpacking
         gate_proj_out, up_proj_out = jnp.split(combined_out, 2, axis=-1)
     if not use_cudnn_jax_fusion:
         if wi_0_checkpoint_name is not None:
@@ -1340,10 +1345,12 @@ def _ffn_bwd_per_shard(
         d_wi_gate, d_wi_up = tex.unpack_gated_activation_pair(d_wi_combined)
         d_wi_combined = jnp.concatenate([d_wi_gate, d_wi_up], axis=-1)
     elif not use_cudnn_jax_fusion and cudnn_native_weight_layout:
+        # pylint: disable-next=unbalanced-tuple-unpacking
         d_wi_gate, d_wi_up = jnp.split(d_wi_combined, 2, axis=-1)
         d_wi_combined = tex.pack_gated_activation_pair(d_wi_gate, d_wi_up).transpose(0, 2, 1)
     if has_bias:
         d_wi_combined_bias = tex.grouped_dbias(d_combined_for_bias, group_sizes)
+        # pylint: disable-next=unbalanced-tuple-unpacking
         d_wi_0_bias, d_wi_1_bias = jnp.split(d_wi_combined_bias, 2, axis=-1)
     else:
         d_wi_0_bias = None
@@ -1818,7 +1825,8 @@ def _moe_fwd_rule(
         static = {
             "has_bias": has_bias,
             "x_shape": x.shape,
-            "recv_pr": recv_pr,
+            # The dispatched buffer size; EP=1 sizes it from the local token count.
+            "recv_pr": recv_tokens.shape[-2],
             "cudnn_native_weight_layout": cudnn_native_weight_layout,
         }
         # The integer metadata outputs are non-differentiable (see moe()).
@@ -2272,6 +2280,9 @@ def moe(
         (default) reserves the dropless aligned worst case. The value must match
         the capacity used by ``ep_bootstrap``. Overflow is reported through
         ``total_recv_tokens`` when bootstrap used ``drop_on_overflow=True``.
+        At EP=1 the receive buffer is sized from the local token count, so
+        neither this value nor the bootstrap capacity sizes it, and
+        ``drop_on_overflow`` does not apply.
     collect_expert_counts : bool
         Whether to compute global per-expert assignment counts. Disable this
         when the returned counts are unused to avoid an extra all-reduce.

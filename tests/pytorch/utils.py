@@ -34,7 +34,6 @@ from transformer_engine.pytorch.attention.dot_product_attention.utils import (
     check_set_window_size,
 )
 from transformer_engine.pytorch.constants import FusedAttnBackend
-from transformer_engine.pytorch.module.base import get_dummy_wgrad
 
 
 # NVFP4 recipe names
@@ -43,6 +42,7 @@ nvfp4_variant_names: Tuple[str, ...] = (
     "nvfp4_row_scaled",
     "nvfp4_4over6",
     "nvfp4_rht",
+    "nvfp4_rht_e4m3_input_unit_scale",
     "nvfp4_ue5m3",
     "nvfp4_rht_ue5m3",
 )
@@ -163,16 +163,21 @@ def make_recipe(name: Optional[str], **recipe_kwargs: Any) -> Optional[Recipe]:
         )
     if name == "fp8_block_scaling":
         return transformer_engine.common.recipe.Float8BlockScaling(**recipe_kwargs)
-    if name in ("nvfp4_ue5m3", "nvfp4_rht_ue5m3"):
+    if name in ("nvfp4_rht_e4m3_input_unit_scale", "nvfp4_ue5m3", "nvfp4_rht_ue5m3"):
 
-        def make_nvfp4_ue5m3_quantizer(role: QuantizerRole) -> NVFP4Quantizer:
-            """Quantizer factory for NVFP4-UE5M3 recipe."""
+        def make_nvfp4_quantizer(role: QuantizerRole) -> NVFP4Quantizer:
+            """NVFP4 with unit second-level scales for inputs, retaining gradient scaling."""
             tensor_type = role.tensor_type if role is not None else None
             if not tensor_type:
                 tensor_type = "input"
-            with_rht = name == "nvfp4_rht_ue5m3" and tensor_type != "weight"
+            with_rht = name != "nvfp4_ue5m3" and tensor_type != "weight"
+            scale_dtype = (
+                DType.kFloat8E4M3
+                if name == "nvfp4_rht_e4m3_input_unit_scale"
+                else DType.kFloat8UE5M3
+            )
             return NVFP4Quantizer(
-                scale_dtype=DType.kFloat8UE5M3,
+                scale_dtype=scale_dtype,
                 with_rht=with_rht,
                 with_post_rht_amax=with_rht,
                 with_2d_quantization=False,
@@ -182,7 +187,7 @@ def make_recipe(name: Optional[str], **recipe_kwargs: Any) -> Optional[Recipe]:
             )
 
         recipe = transformer_engine.common.recipe.CustomRecipe(
-            qfactory=make_nvfp4_ue5m3_quantizer,
+            qfactory=make_nvfp4_quantizer,
             **recipe_kwargs,
         )
         recipe.enable_cutedsl_fused_grouped_mlp = True
@@ -593,6 +598,27 @@ def assert_close_rms(
     ), f"RMS error {error_rms:.4g} exceeds {rtol} * RMS of expected ({expected_rms:.4g})"
 
 
+class KernelLaunchCounter:
+    """Stands in for a Triton kernel, counting its launches and forwarding them.
+
+    Replace the kernel in its module with an instance (for example with
+    ``monkeypatch.setattr``) to check whether a code path launches it.
+    """
+
+    def __init__(self, kernel):
+        self.kernel = kernel
+        self.launches = 0
+
+    def __getitem__(self, grid):
+        launch = self.kernel[grid]
+
+        def counted_launch(*args, **kwargs):
+            self.launches += 1
+            return launch(*args, **kwargs)
+
+        return counted_launch
+
+
 def run_distributed(
     args: Sequence[str],
     *,
@@ -661,13 +687,7 @@ class MegatronTrainingHelper:
         rtol: float = 0.0,
         atol: float = 0.0,
     ) -> None:
-        """Check that backward produced what the Megatron wrapper expects:
-        each ``main_grad`` matches ``expected_main_grads``,
-        ``grad_added_to_main_grad`` was flipped to ``True`` so the wrapper's
-        post-backward hooks won't double-accumulate, and ``param.grad`` was
-        replaced by the cached dummy tensor (so a wrapper hook that did
-        ``main_grad += grad`` would be a no-op rather than double-counting).
-        """
+        """Check fused wgrad accumulation writes main_grad without a tensor .grad."""
         for wp, expected in zip(weight_params, expected_main_grads):
             torch.testing.assert_close(wp.main_grad.to(expected), expected, rtol=rtol, atol=atol)
 
@@ -676,19 +696,4 @@ class MegatronTrainingHelper:
                 "the Megatron DDP/FSDP wrapper hook will double-accumulate."
             )
 
-            # ``.grad`` should be the cached dummy tensor returned by
-            # ``get_dummy_wgrad`` -- shared storage, not the real wgrad.
-            expected_dummy = get_dummy_wgrad(list(wp.size()), wp.dtype)
-            assert (
-                wp.grad is not None
-            ), "weight.grad is None; the Megatron protocol expects a dummy tensor stand-in here."
-            assert wp.grad.data_ptr() == expected_dummy.data_ptr(), (
-                "weight.grad does not share storage with the cached dummy "
-                "wgrad; downstream wrapper hooks risk double-accumulating."
-            )
-            if getattr(wp, "zero_out_wgrad", False):
-                assert torch.all(wp.grad == 0), (
-                    "weight.zero_out_wgrad=True but the dummy weight.grad "
-                    "was not zeroed; downstream hooks reading .grad would "
-                    "see stale bytes from the previous step."
-                )
+            assert wp.grad is None, "Fused wgrad must not materialize a parameter .grad"

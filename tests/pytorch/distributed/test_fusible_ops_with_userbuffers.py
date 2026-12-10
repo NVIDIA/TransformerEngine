@@ -379,7 +379,7 @@ def _test_linear(
         )
     if te.module.base.using_cublasmp_backend() and not quantized_compute:
         # cuBLASMp's GEMM+RS kernel runs a slightly different GEMM algo than Userbuffers
-        # (e.g. split-accumulator is always enabled) so it very narrowly violates the default
+        # so it very narrowly violates the default
         # bf16 rtol. This is not a regression, just a quirk of how the algorithms line up at the
         # precision floor. So we relax rtol only (atol stays same) to allow for this without
         # masking real regressions.
@@ -499,9 +499,11 @@ def main() -> None:
     parser.add_argument("--use-cublasmp", action="store_true")
     args = parser.parse_args()
 
-    # Run parallel tests if needed
-    if args.parallel:
+    # Exit early if no parallel tests are needed
+    if not args.parallel:
+        return
 
+    try:
         # Model config
         model_config = ModelConfig(
             sequence_length=args.sequence_length,
@@ -545,6 +547,13 @@ def main() -> None:
 
         # Clean up
         te.module.base.destroy_ub()
+        torch.distributed.barrier(group)
+        torch.cuda.synchronize()
+
+    finally:
+        # Stop NCCL background work before the CUDA runtime shuts down.
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
 
 
 if __name__ == "__main__":

@@ -19,10 +19,10 @@ from transformer_engine.common.recipe import Recipe
 from transformer_engine.pytorch.tensor.utils import clear_columnwise_cache, is_custom
 from transformer_engine.pytorch.device import te_device_type
 from .base import (
+    dequantize_unusable_grad_output,
     fill_userbuffers_buffer_for_all_gather,
     get_cublasmp_all_gather_output,
     _ub_communicators,
-    get_dummy_wgrad,
     check_ub_name_initialized,
     get_ub,
     get_ub_is_fp8,
@@ -30,9 +30,6 @@ from .base import (
     using_cublasmp_backend,
     quantize_weight,
     TransformerEngineBaseModule,
-    _2X_ACC_FPROP,
-    _2X_ACC_DGRAD,
-    _2X_ACC_WGRAD,
 )
 from ..quantization import FP8GlobalStateManager, QuantizerRole
 from ..jit import (
@@ -214,9 +211,6 @@ class LayerNormMLPFwdArgs:
     fp8: bool
     fp8_calibration: bool
     backward_override: Optional[str]
-    fprop_use_split_accumulator: bool
-    dgrad_use_split_accumulator: bool
-    wgrad_use_split_accumulator: bool
     # The recipe itself can't cross the op boundary.
     recipe_float8_block_scaling: bool
     recipe_custom: bool
@@ -343,8 +337,6 @@ class LayerNormMLPBwdArgs:
     recipe_float8_block_scaling: bool = False
     recipe_custom: bool = False
     recipe_dbias_dact_fusion: bool = False
-    dgrad_use_split_accumulator: bool = _2X_ACC_DGRAD
-    wgrad_use_split_accumulator: bool = _2X_ACC_WGRAD
     backward_override: Optional[str] = None
     debug: bool = False
 
@@ -552,9 +544,6 @@ def _layernorm_mlp_forward_impl(
     ub_overlap_ag = ub_overlap_ag and is_grad_enabled and not return_layernorm_output_gathered
     ub_overlap_rs = ub_overlap_rs and is_grad_enabled
 
-    # Choose whether to use GEMM kernel with split accumulator
-    use_split_accumulator = args.fprop_use_split_accumulator
-
     # Configure quantizer for norm output
     if fp8:
         if fc1_input_quantizer is None:
@@ -759,7 +748,6 @@ def _layernorm_mlp_forward_impl(
             fc1_bias_cast if not bias_gelu_fusion else None
         ),  # otherwise bias is added later (fused with gelu)
         gelu=gemm_gelu_fusion,
-        use_split_accumulator=use_split_accumulator,
         ub=ub_obj_lnout,
         ub_type=tex.CommOverlapType.AG if ub_overlap_ag else None,
     )
@@ -857,7 +845,6 @@ def _layernorm_mlp_forward_impl(
             out_dtype=activation_dtype,
             bias=fc2_bias_cast,
             quantization_params=fc2_output_quantizer,
-            use_split_accumulator=use_split_accumulator,
             ub=ub_obj_fc2out,
             ub_type=tex.CommOverlapType.RS if ub_overlap_rs else None,
             extra_output=reduce_scatter_out,
@@ -1151,8 +1138,6 @@ def _layernorm_mlp_setup_ctx(
     bwd_args.recipe_float8_block_scaling = fwd_args.recipe_float8_block_scaling
     bwd_args.recipe_custom = fwd_args.recipe_custom
     bwd_args.recipe_dbias_dact_fusion = fwd_args.recipe_dbias_dact_fusion
-    bwd_args.dgrad_use_split_accumulator = fwd_args.dgrad_use_split_accumulator
-    bwd_args.wgrad_use_split_accumulator = fwd_args.wgrad_use_split_accumulator
     bwd_args.backward_override = fwd_args.backward_override
     bwd_args.debug = debug
 
@@ -1318,7 +1303,14 @@ def _layernorm_mlp_backward_impl(
         fc2_bias = args.fc2_bias
         mu = args.mu
         rsigma = args.rsigma
-        grad_output_arg = args.grad_output
+        # Grad output tensor before communication, which the FC2 wgrad path
+        # reuses. A quantized one this backward cannot use is dequantized.
+        grad_output_arg = dequantize_unusable_grad_output(
+            args,
+            args.grad_output,
+            args.fc2_grad_output_quantizer,
+            requires_wgrad=args.fc2_weight_requires_grad,
+        )
 
         # Restore origin weights from weakrefs
         # Only needed when fuse_wgrad_accumulation is enabled.
@@ -1361,10 +1353,6 @@ def _layernorm_mlp_backward_impl(
         #    fc1_weight_fp8 if args.fp8 and not isinstance(fc1_weight, Float8Tensor) else None,
         #    fc2_weight_fp8 if args.fp8 and not isinstance(fc2_weight, Float8Tensor) else None,
         # )
-
-        # Choose whether to use GEMM kernel with split accumulator
-        dgrad_use_split_accumulator = args.dgrad_use_split_accumulator
-        wgrad_use_split_accumulator = args.wgrad_use_split_accumulator
 
         # No need to do bulk DGRAD/WGRAD overlap if WGRAD is not required
         ub_bulk_dgrad = args.fc1_weight_requires_grad and args.ub_bulk_dgrad
@@ -1485,7 +1473,6 @@ def _layernorm_mlp_backward_impl(
             out_dtype=args.activation_dtype,
             gelu=fc2_dgrad_gemm_gelu_fusion,
             gelu_in=fc1_out if fc2_dgrad_gemm_gelu_fusion else None,
-            use_split_accumulator=dgrad_use_split_accumulator,
             ub=ub_obj_fc2_dgrad,
             ub_type=tex.CommOverlapType.AG if args.ub_overlap_ag else None,
         )
@@ -1631,7 +1618,6 @@ def _layernorm_mlp_backward_impl(
                 "layout": "NT",
                 "out": fc2_weight_main_grad if args.fuse_wgrad_accumulation else None,
                 "bias": fc2_bias if fc2_bias is not None and fc2_bias_grad is None else None,
-                "use_split_accumulator": wgrad_use_split_accumulator,
                 "grad": grad_arg,
             }
 
@@ -1792,7 +1778,6 @@ def _layernorm_mlp_backward_impl(
             quantization_params=args.fc1_grad_input_quantizer,
             layout="NN",
             grad=True,
-            use_split_accumulator=dgrad_use_split_accumulator,
             ub=ub_obj_fc1_dgrad,
             ub_type=ub_type_fc1_dgrad,
             extra_output=reduce_scatter_out,
@@ -1893,7 +1878,6 @@ def _layernorm_mlp_backward_impl(
                 "layout": "NT",
                 "out": fc1_weight_main_grad if args.fuse_wgrad_accumulation else None,
                 "bias": fc1_bias if fuse_gemm_and_bias_fc1_wgrad else None,
-                "use_split_accumulator": wgrad_use_split_accumulator,
                 "grad": fuse_gemm_and_bias_fc1_wgrad,
                 "ub": ub_obj_fc1_wgrad,
                 "ub_type": ub_type_fc1_wgrad,
@@ -2001,12 +1985,7 @@ def _layernorm_mlp_backward_impl(
             fc1_weight_python_object, "grad_added_to_main_grad"
         ):
             fc1_weight_python_object.grad_added_to_main_grad = True
-            fc1_wgrad = get_dummy_wgrad(
-                list(fc1_weight_main_grad.shape),
-                fc1_weight_python_object.dtype,
-                zero=getattr(fc1_weight_python_object, "zero_out_wgrad", False),
-                zero_tensor=getattr(fc1_weight_python_object, "zero_tensor_dummy_wgrad", False),
-            )
+            fc1_wgrad = None
         elif args.fuse_wgrad_accumulation:
             fc1_wgrad = None
     else:
@@ -2018,12 +1997,7 @@ def _layernorm_mlp_backward_impl(
             fc2_weight_python_object, "grad_added_to_main_grad"
         ):
             fc2_weight_python_object.grad_added_to_main_grad = True
-            fc2_wgrad = get_dummy_wgrad(
-                list(fc2_weight_main_grad.shape),
-                fc2_weight_python_object.dtype,
-                zero=getattr(fc2_weight_python_object, "zero_out_wgrad", False),
-                zero_tensor=getattr(fc2_weight_python_object, "zero_tensor_dummy_wgrad", False),
-            )
+            fc2_wgrad = None
         elif args.fuse_wgrad_accumulation:
             fc2_wgrad = None
     else:
@@ -3140,21 +3114,12 @@ class LayerNormMLP(TransformerEngineBaseModule):
                 fc1_weight_workspace = self._fp8_workspaces.get(cache_name_fc1)
                 fc2_weight_workspace = self._fp8_workspaces.get(cache_name_fc2)
 
-            fprop_use_split_accumulator = _2X_ACC_FPROP
-            dgrad_use_split_accumulator = _2X_ACC_DGRAD
-            wgrad_use_split_accumulator = _2X_ACC_WGRAD
             recipe_float8_block_scaling = False
             recipe_custom = False
             recipe_dbias_dact_fusion = False
             if self.fp8:
                 _recipe = FP8GlobalStateManager.get_fp8_recipe()
                 backward_override = _recipe.backward_override
-                if hasattr(_recipe, "fp8_gemm_fprop"):
-                    fprop_use_split_accumulator = _recipe.fp8_gemm_fprop.use_split_accumulator
-                if hasattr(_recipe, "fp8_gemm_dgrad"):
-                    dgrad_use_split_accumulator = _recipe.fp8_gemm_dgrad.use_split_accumulator
-                if hasattr(_recipe, "fp8_gemm_wgrad"):
-                    wgrad_use_split_accumulator = _recipe.fp8_gemm_wgrad.use_split_accumulator
                 recipe_float8_block_scaling = _recipe.float8_block_scaling()
                 recipe_custom = _recipe.custom()
                 recipe_dbias_dact_fusion = _recipe_supports_dbias_dact_fusion(_recipe)
@@ -3237,9 +3202,6 @@ class LayerNormMLP(TransformerEngineBaseModule):
                 fp8=self.fp8,
                 fp8_calibration=self.fp8_calibration,
                 backward_override=backward_override,
-                fprop_use_split_accumulator=fprop_use_split_accumulator,
-                dgrad_use_split_accumulator=dgrad_use_split_accumulator,
-                wgrad_use_split_accumulator=wgrad_use_split_accumulator,
                 recipe_float8_block_scaling=recipe_float8_block_scaling,
                 recipe_custom=recipe_custom,
                 recipe_dbias_dact_fusion=recipe_dbias_dact_fusion,

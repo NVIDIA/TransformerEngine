@@ -23,6 +23,9 @@ else
   echo "NVLINK support detected"
 fi
 
+# TODO(jberchtold,adener): Remove this flag once XLA memory allocation outside of the pool for GPU 0 context issue is resolved
+export XLA_FLAGS="${XLA_FLAGS:+${XLA_FLAGS} }--xla_gpu_enable_nccl_comm_splitting=false"
+
 echo "*** Checking cuBLASMp support in TE build ***"
 CUBLASMP_SUPPORT=$(python3 - <<'PY'
 try:

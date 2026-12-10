@@ -46,9 +46,9 @@ include(${CMAKE_SOURCE_DIR}/../../transformer_engine/common/cmake/cuDNN.cmake)
 add_subdirectory(operator)
 add_subdirectory(util)
 
-# libtransformer_engine.so built with NVTE_WITH_CUTEDSL=ON leaves CPython symbols undefined, so
-# executables linking it must provide them. Detect this from the library itself rather than from
-# build flags, which are not available when the tests are built against an installed library.
+# libtransformer_engine.so calls into CPython for its CuTeDSL backend, so test executables must
+# link libpython. Check the library's undefined symbols rather than assuming this, since the tests
+# may be built against an installed library that was built without the CuTeDSL backend.
 execute_process(COMMAND ${CMAKE_NM} --dynamic --undefined-only "${TE_LIB}"
                 OUTPUT_VARIABLE TE_LIB_UNDEFINED_SYMBOLS
                 RESULT_VARIABLE TE_LIB_NM_RESULT)

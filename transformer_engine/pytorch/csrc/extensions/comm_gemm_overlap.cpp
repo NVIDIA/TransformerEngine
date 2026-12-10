@@ -184,8 +184,15 @@ void CommOverlapHelper::ub_barrier(ExtComm group) {
 #ifndef NVTE_UB_WITH_MPI
   NVTE_CHECK(initialized, "Internal TE error: tex.CommOverlapHelper() is not initialized ",
              "with valid process groups!");
-  auto work = torch_pgs[group]->barrier();
-  work->wait();
+  // Userbuffers needs a host barrier. Waiting on an asynchronous barrier is only guaranteed
+  // to be stream-ordered, so request a synchronous one. Backends that block inside
+  // barrier() return no work handle.
+  c10d::BarrierOptions opts;
+  opts.asyncOp = false;
+  auto work = torch_pgs[group]->barrier(opts);
+  if (work) {
+    work->wait();
+  }
 #else
   NVTE_ERROR("Internal TE error: CommOverlapHelper::ub_barrier is a no-op when TE is compiled ",
              "with NVTE_UB_WITH_MPI=1!");
@@ -282,23 +289,23 @@ void cublasmp_capture_warmup(te::CommOverlapCore *core, int tp_size, te::CommOve
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   if (comm_type == te::CommOverlapType::AG) {
     if (core->is_atomic_gemm()) {
-      core->atomic_gemm_overlap_ag(
-          A_tw, /*transa=*/true, B_tw, /*transb=*/false, D_tw, bias_tw, pre_gelu_tw, dummy,
-          /*grad=*/false, /*accumulate=*/false, /*use_split_accumulator=*/false, dummy, stream);
+      core->atomic_gemm_overlap_ag(A_tw, /*transa=*/true, B_tw, /*transb=*/false, D_tw, bias_tw,
+                                   pre_gelu_tw, dummy,
+                                   /*grad=*/false, /*accumulate=*/false, dummy, stream);
     } else {
-      core->split_overlap_ag(
-          A_tw, /*transa=*/true, B_tw, /*transb=*/false, D_tw, bias_tw, pre_gelu_tw, dummy,
-          /*grad=*/false, /*accumulate=*/false, /*use_split_accumulator=*/false, dummy, stream);
+      core->split_overlap_ag(A_tw, /*transa=*/true, B_tw, /*transb=*/false, D_tw, bias_tw,
+                             pre_gelu_tw, dummy,
+                             /*grad=*/false, /*accumulate=*/false, dummy, stream);
     }
   } else {
     if (core->is_atomic_gemm()) {
-      core->atomic_gemm_overlap_rs(
-          A_tw, /*transa=*/true, B_tw, /*transb=*/false, D_tw, bias_tw, pre_gelu_tw, dummy,
-          /*grad=*/false, /*accumulate=*/false, /*use_split_accumulator=*/false, dummy, stream);
+      core->atomic_gemm_overlap_rs(A_tw, /*transa=*/true, B_tw, /*transb=*/false, D_tw, bias_tw,
+                                   pre_gelu_tw, dummy,
+                                   /*grad=*/false, /*accumulate=*/false, dummy, stream);
     } else {
-      core->split_overlap_rs(
-          A_tw, /*transa=*/true, B_tw, /*transb=*/false, D_tw, bias_tw, pre_gelu_tw, dummy,
-          /*grad=*/false, /*accumulate=*/false, /*use_split_accumulator=*/false, dummy, stream);
+      core->split_overlap_rs(A_tw, /*transa=*/true, B_tw, /*transb=*/false, D_tw, bias_tw,
+                             pre_gelu_tw, dummy,
+                             /*grad=*/false, /*accumulate=*/false, dummy, stream);
     }
   }
   NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));

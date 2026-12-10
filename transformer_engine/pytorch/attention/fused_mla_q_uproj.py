@@ -75,7 +75,7 @@ class FusedMLAQUpProjRopeQuant:
             return False
         if not _cudnn_frontend_version_supported():
             return False
-        if get_device_compute_capability()[0] < 10:
+        if get_device_compute_capability()[0] != 10:
             return False
         if cls._kernel() is None:
             return False
@@ -180,8 +180,6 @@ class FusedMLAQUpProjRopeQuant:
         from ..module.linear import (
             LinearBwdArgs,
             _linear_backward_impl,
-            _2X_ACC_DGRAD,
-            _2X_ACC_WGRAD,
         )
 
         tp_size = get_distributed_world_size(tp_group) if tp_group is not None else 1
@@ -206,8 +204,6 @@ class FusedMLAQUpProjRopeQuant:
             # This temporary fused API always computes both projection gradients.
             requires_dgrad=True,
             requires_wgrad=True,
-            dgrad_use_split_accumulator=_2X_ACC_DGRAD,
-            wgrad_use_split_accumulator=_2X_ACC_WGRAD,
             is_weight_param_quantized=fp8,
             parallel_mode="column",
             tp_group=tp_group,
@@ -241,7 +237,7 @@ class FusedMLAQUpProjRopeQuant:
         blk = MXFP8_BLOCK_SCALING_SIZE
         # Both rowwise and columnwise Q are required:
         # - Forward QK^T uses rowwise
-        # - cuDNN backward (fused_attn_fp8_bwd_impl) requires columnwise for dK gradient
+        # - cuDNN FP8 backward requires columnwise for dK gradient
         quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
         return MXFP8Tensor(
             shape=(s, b, nh, d),
