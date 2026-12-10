@@ -20,6 +20,7 @@
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -360,14 +361,16 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   });
 
   // NCCL EP reads NCCL_EP_DETERMINISTIC at group creation. A user-set value wins; otherwise apply
-  // the bootstrap setting. A value applied here is replaced on re-bootstrap, a user's never is.
+  // the bootstrap setting. The value last applied here is replaced on re-bootstrap; any other
+  // value in the environment is the user's and is kept.
   static std::mutex deterministic_env_mutex;
-  static bool deterministic_env_from_bootstrap = false;
+  static std::string deterministic_env_applied;
   {
     std::lock_guard<std::mutex> lock(deterministic_env_mutex);
-    if (std::getenv("NCCL_EP_DETERMINISTIC") == nullptr || deterministic_env_from_bootstrap) {
-      setenv("NCCL_EP_DETERMINISTIC", group_config.deterministic ? "1" : "0", /*overwrite=*/1);
-      deterministic_env_from_bootstrap = true;
+    const char* current = std::getenv("NCCL_EP_DETERMINISTIC");
+    if (current == nullptr || deterministic_env_applied == current) {
+      deterministic_env_applied = group_config.deterministic ? "1" : "0";
+      setenv("NCCL_EP_DETERMINISTIC", deterministic_env_applied.c_str(), /*overwrite=*/1);
     }
   }
   NVTE_CHECK_NCCL(nccl_ep::create_group(&ep_group_, ep_comm, &cfg));
