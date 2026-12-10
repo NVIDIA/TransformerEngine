@@ -244,27 +244,28 @@ def _supported(params, use_fsdp_shard_model_weights) -> Optional[tuple]:
 
 def _build_state(params, use_fsdp_shard_model_weights, gemm_swizzled_scales, block_cols):
     device = params[0][0].device
-    seg_len, seg_dst, seg_kind, seg_rows, seg_cols = [], [], [], [], []
+    seg_src, seg_len, seg_dst, seg_kind, seg_rows, seg_cols = [], [], [], [], [], []
     srow_off, scol_off = [], []
     total = 0
-    for (model_weight, _, _, _), swizzle in zip(params, gemm_swizzled_scales):
-        for kind, si, offs in (
-            (1, model_weight._rowwise_scale_inv, srow_off),
-            (2, model_weight._columnwise_scale_inv, scol_off),
-        ):
+    # Same packed order as the reference path (all rowwise scales, then all columnwise), so
+    # ranks that fall back to it still reduce matching blocks.
+    for kind, attr, offs in (
+        (1, "_rowwise_scale_inv", srow_off),
+        (2, "_columnwise_scale_inv", scol_off),
+    ):
+        for (model_weight, _, _, _), swizzle in zip(params, gemm_swizzled_scales):
+            si = getattr(model_weight, attr)
             offs.append(total)
             if si is None:
                 continue
+            seg_src.append(total)
             total += si.numel()
             seg_len.append(si.numel())
             seg_dst.append(si.data_ptr())
             seg_kind.append(kind if swizzle else 0)
             seg_rows.append(si.shape[0])
             seg_cols.append(si.shape[1])
-    seg_src = [0]
-    for n in seg_len[:-1]:
-        seg_src.append(seg_src[-1] + n)
-    packed = torch.zeros(sum(seg_len), dtype=torch.uint8, device=device)
+    packed = torch.zeros(total, dtype=torch.uint8, device=device)
 
     prog_seg, prog_off = [], []
     for s, n in enumerate(seg_len):
@@ -293,7 +294,7 @@ def _build_state(params, use_fsdp_shard_model_weights, gemm_swizzled_scales, blo
     for i, (model_weight, master_weight, start_offset, fragment) in enumerate(params):
         if master_weight is None or master_weight.numel() == 0:
             continue
-        h, w = model_weight.shape
+        w = model_weight.shape[1]
         rf, cf = _fragments(model_weight, start_offset, fragment, use_fsdp_shard_model_weights)
         has_col = cf is not None
         t = len(cols["in_ptrs"])
@@ -419,8 +420,7 @@ def cast_master_weights_to_mxfp8(
 
     launch("inner", 1)
     launch("edge", 0)
-    if packed.numel() > 0:
-        torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.MAX, group=group)
+    torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.MAX, group=group)
     if st["nprogs"] > 0:
         _scale_kernel[(st["nprogs"],)](
             packed,

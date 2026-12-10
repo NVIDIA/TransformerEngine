@@ -87,13 +87,13 @@ def _fragments(weights, masters, offsets):
     return frags
 
 
-def _cast(weights, masters, offsets, group, fsdp, swizzle, triton):
+def _cast(weights, masters, offsets, group, fsdp, swizzle, triton, expect_fallback=False):
     os.environ["NVTE_MXFP8_TRITON_MASTER_CAST"] = "1" if triton else "0"
     frags = _fragments(weights, masters, offsets) if fsdp else None
     quantize_master_weights(weights, masters, offsets, group, frags, gemm_swizzled_scales=swizzle)
     if triton:
         # The Triton path ran (rather than fell back) and later steps reuse its tables.
-        assert len(mxfp8_master_weights._cache) == 1
+        assert len(mxfp8_master_weights._cache) == (0 if expect_fallback else 1)
 
 
 def _state(weight):
@@ -164,6 +164,29 @@ def _check_case(group, fsdp, master_dtype, swizzle, extreme):
                 )
 
 
+def _check_mixed_paths(group, fsdp, swizzle):
+    """Rank 0 falls back to the reference path (mixed master dtypes), the others use Triton."""
+    rank, world_size = dist.get_rank(group), dist.get_world_size(group)
+    ref_weights, fast_weights = _make_model_weights(), _make_model_weights()
+    mxfp8_master_weights._cache.clear()
+    full = _full_weights(4321, extreme=False)
+    masters, offsets = _shards(full, rank, world_size, torch.float32)
+    if rank == 0:
+        first = next(i for i, m in enumerate(masters) if m is not None)
+        masters[first] = masters[first].to(torch.bfloat16)
+    _cast(ref_weights, masters, offsets, group, fsdp, swizzle, triton=False)
+    _cast(
+        fast_weights, masters, offsets, group, fsdp, swizzle, triton=True, expect_fallback=rank == 0
+    )
+    for i, (ref, fast) in enumerate(zip(ref_weights, fast_weights)):
+        for (name, a), (_, b) in zip(_state(ref), _state(fast)):
+            where = f"mixed paths: weight {i} {_SHAPES[i]} {name}"
+            if isinstance(a, bool):
+                assert a == b, f"{where}: {a} vs {b}"
+            else:
+                assert torch.equal(a, b), f"{where}: {(a != b).sum().item()} mismatches"
+
+
 def _swizzle(scales):
     """GEMM-swizzled layout of padded [M, K] scales: 128 x 4 tiles stored as [32][4][4]."""
     m, k = scales.shape
@@ -187,6 +210,10 @@ def run_worker():
                             f"extreme={extreme}",
                             flush=True,
                         )
+        for swizzle in ([False] * len(_SHAPES), alternate):
+            _check_mixed_paths(group, fsdp, swizzle)
+            if rank == 0:
+                print(f"ok mixed paths fsdp={fsdp} swizzle={swizzle}", flush=True)
     dist.destroy_process_group()
 
 
