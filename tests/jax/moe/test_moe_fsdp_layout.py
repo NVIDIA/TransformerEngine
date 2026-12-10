@@ -19,8 +19,12 @@ from jax.experimental.shard_map import shard_map
 from jax.sharding import Mesh, PartitionSpec as P
 from transformer_engine.jax.quantize import QuantizerFactory, QuantizeLayout, ScalingMode
 from transformer_engine.jax.quantize.dequantizer import Dequantizer
+from transformer_engine.jax.quantize.helper import is_scaling_mode_supported
 
 moe = importlib.import_module("transformer_engine.jax.moe")
+is_mxfp8_supported, mxfp8_unsupported_reason = is_scaling_mode_supported(
+    ScalingMode.MXFP8_1D_SCALING
+)
 
 
 def fsdp_mesh():
@@ -29,6 +33,7 @@ def fsdp_mesh():
     return Mesh(np.asarray(jax.devices()[:2]), ("fsdp",))
 
 
+@pytest.mark.skipif(not is_mxfp8_supported, reason=mxfp8_unsupported_reason)
 def test_standard_gated_shards_match_unsharded_swiglu():
     mesh = fsdp_mesh()
     # Each rank receives 128 contiguous columns: rank 0 gets only gates (1),
@@ -202,6 +207,7 @@ def test_small_gated_shards_preserve_quantized_pairs(monkeypatch, native, width)
 @pytest.mark.parametrize("fused", [False, True])
 @pytest.mark.parametrize("shard_dimension", ["expert", "k", "gated"])
 @pytest.mark.parametrize("width", [256, 768])
+@pytest.mark.skipif(not is_mxfp8_supported, reason=mxfp8_unsupported_reason)
 def test_quantized_fc1_gather_matches_unsharded(monkeypatch, native, fused, shard_dimension, width):
     mesh = fsdp_mesh()
     # Distinct column-block magnitudes, row magnitudes, and expert magnitudes
