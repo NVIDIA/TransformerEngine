@@ -2163,7 +2163,7 @@ class TestMoeEpSequential(_EpTestCase):
     @_overlap_test
     def test_moe_overlap_under_deterministic(self):
         """FusedMoE runs and matches the unfused ops when PyTorch deterministic algorithms are
-        enabled; EP bootstrapped with deterministic=True delivers the tokens in a fixed order."""
+        enabled."""
         enabled = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
         torch.use_deterministic_algorithms(True, warn_only=True)

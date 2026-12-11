@@ -225,16 +225,13 @@ def ep_bootstrap(
     ``drop_on_overflow`` drops tokens exceeding ``recv_capacity_per_rank`` instead
     of trapping. Requires ``recv_capacity_per_rank``.
 
-    ``deterministic`` makes EP dispatch/combine outputs deterministic.
-
     ``max_num_sms`` caps the SMs of the forward dispatch and combine kernels, which the backward
     ones inherit; ``sm_config`` (an ``EpSmConfig``) sets the SM budgets of the NCCL EP kernels.
     Zero budgets are left to NCCL EP. Set at most one of the two.
 
     ``deterministic`` makes EP outputs and gradients reproducible by fixing the token delivery and
-    accumulation order (with a slight performance overhead). It defaults (``None``) to whether
-    deterministic execution is requested at bootstrap (``NVTE_ALLOW_NONDETERMINISTIC_ALGO=0`` or
-    ``torch.use_deterministic_algorithms``); pass a bool to override.
+    accumulation order (with a slight performance overhead). When ``None`` (default), it is enabled
+    if ``NVTE_ALLOW_NONDETERMINISTIC_ALGO=0`` or ``torch.are_deterministic_algorithms_enabled()``.
     """
     global _BOOTSTRAPPED, _ATEXIT_REGISTERED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS
     if deterministic is None:

@@ -186,8 +186,8 @@ def tail_fakes(rows, experts, ws_bytes):
 
 
 def register_function(fn_name, compile_fn, what) -> bool:
-    """Register the kernel on demand. Return False for an unsupported device or frontend; a failed
-    compile raises, and the next call retries it."""
+    """Register the kernel on demand. Return False on an unsupported device; a failed compile
+    raises, and the next call retries it."""
     if tvm_ffi.get_global_func(fn_name, allow_missing=True) is not None:
         return True
     if (reason := unsupported_device_reason(what)) is not None:

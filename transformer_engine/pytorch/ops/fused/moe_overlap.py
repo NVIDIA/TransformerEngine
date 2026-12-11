@@ -82,8 +82,8 @@ class FusedMoE(FusedOperation):
     Notes:
       - With the overlap enabled (``NVTE_MOE_OVERLAP=1``), a ``Sequential`` of these ops whose
         static settings do not meet the requirements warns once with the reason and runs unfused. A
-        noncontiguous input still raises when the op runs. Deterministic execution requested while
-        the EP group is not bootstrapped deterministic raises, or warns under warn-only.
+        noncontiguous input still raises when the op runs, as does deterministic mode on a
+        non-deterministic EP group (or warns when ``warn_only=True``).
       - The calls of an EP group must run on one CUDA stream.
       - With a fixed receive capacity the op can be captured in a CUDA graph after a warmup call;
         with eager receive sizing (no ``recv_capacity_per_rank``) it synchronizes the host and
@@ -557,9 +557,7 @@ class _MXFP8Operands:
 
 
 def _check_deterministic() -> None:
-    """Follow the deterministic-execution request: FusedMoE reduces its weight gradient over the
-    EP-delivered tokens, whose order is fixed only when EP is bootstrapped deterministic. Raise, or
-    warn under warn-only, when determinism is requested but the group is not deterministic."""
+    """Raise (or warn under warn-only) if deterministic mode is enabled on a non-deterministic EP group."""
     if not _deterministic_requested() or _group_deterministic():
         return
     message = (
