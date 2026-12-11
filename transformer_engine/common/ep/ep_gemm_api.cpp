@@ -205,6 +205,8 @@ bool dispatch_writes_layout(const EpGemmContext& ctx, size_t num_local_experts) 
 ep::EpCombineGemmConfig combine_fwd_config(const EpGemmContext& ctx, size_t rows, size_t k,
                                            size_t n, size_t num_experts,
                                            NVTEScalingMode scaling_mode) {
+  // With a reserve the extra first-chunk clusters would overlap the communication SMs.
+  const int grid_clusters = ctx.group.reserved_sms > 0 ? ctx.combine_clusters : ctx.all_clusters;
   return ep::EpCombineGemmConfig{rows,
                                  k,
                                  n,
@@ -214,7 +216,7 @@ ep::EpCombineGemmConfig combine_fwd_config(const EpGemmContext& ctx, size_t rows
                                  true,
                                  false,
                                  scaling_mode,
-                                 ctx.all_clusters};
+                                 grid_clusters};
 }
 
 // The forward dispatch_gemm GEMM of [rows, hidden] tokens and n output columns.
