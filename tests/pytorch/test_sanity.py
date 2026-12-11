@@ -761,8 +761,15 @@ def test_sanity_layernorm_mlp_checkpoint_fresh_process():
         torch.cuda.synchronize()
         """
     )
+    # Keep the norm on the NVRTC path
+    env = {**os.environ, "NVTE_NORM_FWD_USE_CUDNN": "0", "NVTE_DISABLE_NVRTC": "0"}
     result = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, check=False, timeout=300
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
