@@ -15,6 +15,7 @@ directly from C/C++, without Python.
    transformer_engine.h <transformer_engine>
    activation.h <activation>
    cast.h <cast>
+   cross_entropy.h <cross_entropy>
    cudnn.h <cudnn>
    fused_attn.h <fused_attn>
    fused_rope.h <fused_rope>

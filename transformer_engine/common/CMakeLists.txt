@@ -357,6 +357,7 @@ list(APPEND transformer_engine_cuda_arch_specific_sources
      cast/cast_grouped_dbias.cu
      cast/mxfp8/requantize_mxfp8.cu
      fused_rope/fused_mla_kv_rope_mxfp8.cu
+     cross_entropy/cross_entropy_mxfp8.cu
      gemm/cutlass_grouped_gemm.cu
      gemm/cutlass_mxfp4_mxfp8_gemm.cu
      hadamard_transform/group_hadamard_transform.cu
