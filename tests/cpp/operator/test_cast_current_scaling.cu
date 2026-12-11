@@ -128,7 +128,7 @@ void performTest(const std::vector<size_t>& shape) {
     amax_to_check = output_c.amax();
     output_c.set_tensor_amax_nullptr();
   }
-  nvte_quantize(input.data(), output_c.data(), 0);
+  nvte_quantize(input.data(), output_c.data(), nullptr, 0);
 
   float ref_amax;
   float ref_scale = 1.0;

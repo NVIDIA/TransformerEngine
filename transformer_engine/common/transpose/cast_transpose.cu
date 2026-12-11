@@ -5,7 +5,6 @@
  ************************************************************************/
 
 #include <cuda_runtime.h>
-#include <transformer_engine/cast_transpose_noop.h>
 #include <transformer_engine/transpose.h>
 
 #include <algorithm>
@@ -344,20 +343,3 @@ void cast_transpose(const Tensor &input, const Tensor &noop, Tensor *output_, cu
 }
 
 }  // namespace transformer_engine::detail
-
-void nvte_cast_transpose(const NVTETensor input, NVTETensor output, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_cast_transpose);
-  using namespace transformer_engine;
-  auto noop = Tensor();
-  transformer_engine::detail::cast_transpose(*convertNVTETensorCheck(input), noop,
-                                             convertNVTETensor(output), stream);
-}
-
-void nvte_cast_transpose_with_noop(const NVTETensor input, const NVTETensor noop, NVTETensor output,
-                                   cudaStream_t stream) {
-  NVTE_API_CALL(nvte_cast_transpose_with_noop);
-  using namespace transformer_engine;
-  transformer_engine::detail::cast_transpose(*convertNVTETensorCheck(input),
-                                             *convertNVTETensorCheck(noop),
-                                             convertNVTETensor(output), stream);
-}

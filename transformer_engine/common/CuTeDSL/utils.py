@@ -4,12 +4,15 @@
 
 """Low-level CuTeDSL helpers for bitcasts, math intrinsics, and packed FP16/BF16 ops."""
 
+import functools
 import logging
 from typing import Optional
 
 import cutlass
 from cutlass import cute
 from cutlass import Boolean, Float32, Int64, Int32, Uint16, Uint32
+from cutlass._mlir.dialects import arith as mlir_arith
+from cutlass.cutlass_dsl import dsl_user_op
 
 # This must match `inline std::string to_string(const DType type)`` in transformer_engine/common/common.h exactly
 # which is how we encode types to strings in C++
@@ -64,6 +67,14 @@ def device_compute_capability(device_id: Optional[int] = None) -> tuple:
         return (0, 0)
 
 
+@functools.lru_cache(maxsize=None)
+def device_sm_count() -> int:
+    """SM count of the current device, which kernels size their grids against. Read when a
+    kernel is compiled, so a compiled kernel assumes the SM count of the device it was compiled
+    on; the C++ side keys kernels by SM architecture."""
+    return cutlass.utils.HardwareInfo().get_device_multiprocessor_count()
+
+
 def str_to_cutlass_dtype(dtype_str: str):
     """Convert a string dtype to a cutlass dtype, or None if unknown."""
     return _CUTLASS_DTYPE_FROM_STR.get(dtype_str, None)
@@ -75,6 +86,10 @@ def cutlass_dtype_to_str(dtype):
 
 
 FP32_MANTISSA_BITS = 23
+# Largest finite values, which the scaling math clamps to as the CUDA kernels do with
+# TypeExtrema<T>::max. CuTeDSL's numeric types do not expose them.
+FLOAT32_MAX = float.fromhex("0x1.fffffep127")
+BFLOAT16_MAX = float.fromhex("0x1.fep127")
 
 
 @cute.jit
@@ -83,13 +98,18 @@ def fabs_f32(val: Float32) -> Float32:
     return (val.bitcast(Int32) & Int32(0x7FFFFFFF)).bitcast(Float32)
 
 
-@cute.jit
-def select_f32(pred: Boolean, if_true: Float32, if_false: Float32) -> Float32:
-    """Return if_true if the runtime predicate pred holds, else if_false."""
-    result = if_false
-    if pred:
-        result = if_true
-    return result
+@dsl_user_op
+def select_f32(pred: Boolean, if_true: Float32, if_false: Float32, *, loc=None, ip=None) -> Float32:
+    """`pred ? if_true : if_false` as one select, never a branch."""
+    return Float32(
+        mlir_arith.select(
+            pred.ir_value(loc=loc, ip=ip),
+            if_true.ir_value(loc=loc, ip=ip),
+            if_false.ir_value(loc=loc, ip=ip),
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @cute.jit
@@ -420,3 +440,62 @@ def create_l2_policy(evict_last: cutlass.Constexpr[bool], fraction: Float32 = 1.
         write_only_types=[Int64],
         read_only_args=[Float32(fraction)],
     )
+
+
+@cute.jit
+def pack_u32x2(lo: Uint32, hi: Uint32) -> Int64:
+    """Pack two u32 into one 64-bit register (register-pair move, no real instruction)."""
+    return cute.arch.inline_ptx(
+        "mov.b64 {$w0}, {{$r0}, {$r1}};",
+        write_only_types=[Int64],
+        read_only_args=[lo, hi],
+    )
+
+
+def make_prmt_u32(selector: int):
+    """A byte-permute op with the 16-bit selector baked in as an immediate.
+
+    prmt.b32 indexes the eight source bytes {a0..a3, b0..b7} and each selector nibble picks the
+    byte for one destination position, low nibble first. 0x5410 interleaves the low halves of a
+    and b (a0 a1 b0 b1), 0x7632 the high halves.
+    """
+
+    @cute.jit
+    def prmt_u32(a: Uint32, b: Uint32) -> Uint32:
+        return cute.arch.inline_ptx(
+            f"prmt.b32 {{$w0}}, {{$r0}}, {{$r1}}, {selector:#x};",
+            write_only_types=[Uint32],
+            read_only_args=[a, b],
+        )
+
+    return prmt_u32
+
+
+@cute.jit
+def swap_halves_b32(v: Uint32) -> Uint32:
+    """Exchange the two 16-bit halves of a word."""
+    return cute.arch.inline_ptx(
+        "prmt.b32 {$w0}, {$r0}, {$r0}, 0x1032;", write_only_types=[Uint32], read_only_args=[v]
+    )
+
+
+@cute.jit
+def rcp_rn_f32(x: Float32) -> Float32:
+    """Correctly rounded reciprocal, bit for bit the IEEE quotient 1 / x."""
+    return cute.arch.inline_ptx(
+        "rcp.rn.f32 {$w0}, {$r0};", write_only_types=[Float32], read_only_args=[x]
+    )
+
+
+def abs_max_tree_bf16x2(words):
+    """Packed abs-max over a power-of-two count of words (Uint32 registers, each two bf16
+    values), as a balanced tree: the magnitudes of both halves are the abs-maxes of the even and
+    odd elements (signs are unreliable, max.xorsign.abs leaves the XOR of the operands' signs)."""
+    level = list(words)
+    assert len(level) & (len(level) - 1) == 0, "expected a power-of-two count of words"
+    while len(level) > 1:
+        level = [
+            Uint32(abs_max_x2_bf16(Int32(level[2 * i]), Int32(level[2 * i + 1])))
+            for i in range(len(level) // 2)
+        ]
+    return level[0]

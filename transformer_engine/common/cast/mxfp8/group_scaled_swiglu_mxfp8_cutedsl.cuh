@@ -25,7 +25,7 @@
 #include "../../tvm_ffi_bridge.h"
 #include "../../util/cutedsl_utils.h"
 #include "../../utils.cuh"                   // ShapeRepresentation
-#include "group_quantize_mxfp8_cutedsl.cuh"  // shape_rep_to_str, kMaxGroupTensors
+#include "group_quantize_mxfp8_cutedsl.cuh"  // shape_rep_to_str
 #include "group_scaled_swiglu_mxfp8.cuh"     // check_group_scaled_swiglu_args
 
 namespace transformer_engine {
@@ -152,12 +152,6 @@ bool mxfp8_group_scaled_swiglu_cutedsl(const GroupedTensor *input, const Tensor 
                  "group_scaled_swiglu with per-expert first dims requires tensor_offsets.");
       NVTE_CHECK(output->first_dims.has_data(),
                  "group_scaled_swiglu with per-expert first dims requires first_dims.");
-      // The search over the offsets for a chunk's expert is sized for this many.
-      if (swizzled && num_tensors > kMaxGroupTensors) {
-        report_cutedsl_not_chosen("the group size ", num_tensors, " exceeds ", kMaxGroupTensors,
-                                  ".");
-        return false;
-      }
     }
 
     const MXFP8GroupScaledSwiGLUConfig config{/*dtype=*/input->dtype(),

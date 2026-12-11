@@ -144,6 +144,7 @@ General
                  This requires ``apache-tvm-ffi`` and ``nvidia-cutlass-dsl>=4.8.0`` to be installed and you are using CPython 3.10 or later.
                  If these requirements are not met, Transformer Engine will fall back to using CUDA C++ kernels if possible.
                  Set to ``0`` to always use the CUDA C++ kernels.
+                 NVFP4 stochastic rounding in the CuTeDSL kernels is experimental: it draws different random bits than the CUDA C++ kernels for the same seed. Set to ``0`` to keep the CUDA C++ results.
 
 .. envvar:: NVTE_REPORT_IF_CUTEDSL_BACKEND_NOT_CHOSEN
 
@@ -398,6 +399,12 @@ Kernel Configuration
    :Type: ``int`` (0 or 1)
    :Default: ``0``
    :Description: Quantize weights to row-scaled NVFP4 in the ``NVFP4BlockScaling`` recipe (equivalent to ``NVFP4BlockScaling(row_scaled_weight=True)``). Requires ``NVTE_NVFP4_DISABLE_2D_QUANTIZATION=1`` and BF16 weights with both dimensions divisible by 32. The restrictions of :envvar:`NVTE_NVFP4_ROW_SCALED_ACTIVATION` apply. 4over6 on weights and casting master weights with ``quantize_master_weights`` are not supported.
+
+.. envvar:: NVTE_NVFP4_RECIPE_FC1_DY_AMAX_FROM_DGLU
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: **Experimental** and subject to change without notice. In the fused grouped MLP backward with NVFP4 and a GLU activation, derive the per-expert amaxes for quantizing the FC1 grad output from the amax that the FC2 dGLU epilogue already computes, instead of a separate amax pass over the FC1 grad output. The rowwise amax is exact. With RHT, the columnwise (wgrad) amax is replaced by the upper bound ``4 * rowwise amax`` on the post-RHT amax (the 16-point RHT is normalized by 1/4), which is looser than the exact post-RHT amax (8-13x on DeepSeek-V3 gradients, i.e. up to about 3.7 binades of FP8 scale range left unused in the wgrad operand). The bound can never overflow; it only reduces the precision headroom of the columnwise quantization.
 
 .. envvar:: NVTE_NVFP4_4OVER6
 

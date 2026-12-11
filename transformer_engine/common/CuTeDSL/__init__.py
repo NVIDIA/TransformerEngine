@@ -26,6 +26,9 @@ from transformer_engine.common.CuTeDSL.cast.mxfp8.requantize_mxfp8 import (
 from transformer_engine.common.CuTeDSL.cast.mxfp8.group_scaled_swiglu_mxfp8 import (
     get_mxfp8_group_scaled_swiglu_function,
 )
+from transformer_engine.common.CuTeDSL.cast.nvfp4.quantize_nvfp4_common import (
+    get_nvfp4_quantization_function,
+)
 
 
 def register_cutedsl_backends():
@@ -39,5 +42,6 @@ def register_cutedsl_backends():
         get_mxfp8_dequantization_function,
         get_mxfp8_requantization_function,
         get_mxfp8_group_scaled_swiglu_function,
+        get_nvfp4_quantization_function,
     ):
         tvm_ffi.register_global_func(entrypoint.__name__, entrypoint, override=True)

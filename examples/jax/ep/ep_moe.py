@@ -404,6 +404,7 @@ def main():
             max_tokens_per_rank=args.num_tokens,
             recv_capacity_per_rank=args.recv_capacity_per_rank,
             hidden_dim=args.hidden,
+            num_topk=args.top_k,
         )
 
         (

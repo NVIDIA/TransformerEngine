@@ -31,6 +31,7 @@ from transformer_engine.common.cudnn.graph import (
     check_graph_support,
     compile_graph,
     bucket,
+    round_up,
     uses_ragged_attention_graph,
 )
 from transformer_engine.common.cudnn.mxfp8_utils import support_error as mxfp8_support_error
@@ -158,9 +159,19 @@ class _AttentionGraph:
             and _import_cudnn_frontend().backend_version() >= (92500 if self.fp8 else 92400)
         )
         ragged = self.q_format == "thd" or self.kv_format == "thd"
+        # Empty sequences need no extra space in the packed Q, K, V, or output tensors.
+        # Any tensor bias must be shared across sequences.
+        packed_direct = (
+            self.use_cu_seqlens
+            and self.q_format == self.kv_format == params["o_format"] == "thd"
+            and params.get("page_table_k") is None
+            and params.get("page_table_v") is None
+            and not self.mxfp8
+            and (params["attn_bias_type"] in ("no_bias", "alibi") or params["bias_batch_size"] == 1)
+        )
         self.graph_b = (
             bucket(self.b, 32, 512)
-            if ragged and self.ragged_graph and not self.use_cu_seqlens
+            if ragged and self.ragged_graph and (not self.use_cu_seqlens or packed_direct)
             else self.b
         )
         self.sq = bucket(self.tq, 1024, 32768) if self.ragged_stats else params["max_seqlen_q"]
@@ -328,6 +339,18 @@ class _AttentionGraph:
 
 def _prepare_inputs(attn):
     p = attn.params
+    if attn.use_cu_seqlens and attn.graph_b > attn.b:
+        # Repeat each prefix's own terminal value so the extra sequences have zero
+        # length. Keep all four INT32 rows 16-byte aligned in one device allocation.
+        names = ("cu_seqlens_q", "cu_seqlens_kv", "cu_seqlens_q_padded", "cu_seqlens_kv_padded")
+        pitch = round_up(attn.graph_b + 1, 4)
+        pieces = []
+        for name in names:
+            prefix = p[name][: attn.b + 1]
+            pieces.extend((prefix, prefix[-1:].expand(pitch - prefix.numel())))
+        rows = torch.cat(pieces).view(len(names), pitch)
+        for name, row in zip(names, rows.narrow(1, 0, attn.graph_b + 1).unbind(0)):
+            p[name] = row
     for name, fmt, h, s in (
         ("q", attn.q_format, attn.h, attn.sq),
         ("k", attn.kv_format, attn.hg, attn.skv),
@@ -431,7 +454,7 @@ def _normalize(params):
 
 def _backward_config(config):
     """Match the precision and layout saved by FusedAttnFunc for backward."""
-    if DType.cast(config.qkv_dtype) in (DType.kFloat8E4M3, DType.kFloat8E5M2) and not int(
+    if config.qkv_dtype in (DType.kFloat8E4M3, DType.kFloat8E5M2) and not int(
         os.getenv("NVTE_FP8_DPA_BWD", "1")
     ):
         # FusedAttnFunc saves model-precision Q/K/V and O for this backward.
@@ -482,9 +505,12 @@ def _query_graph(config, backward):
         DType.kFloat8E4M3: "FP8_E4M3",
         DType.kFloat8E5M2: "FP8_E5M2",
     }
-    fp8 = types[DType.cast(config.qkv_dtype)].startswith("FP8")
+    fp8 = types[config.qkv_dtype].startswith("FP8")
     mxfp8 = fp8 and config.scaling_mode == tex.NVTEScalingMode.NVTE_MXFP8_1D_SCALING
+    ofmt = name(QKVFormat, config.o_format) or _formats(layout)[0]
     params = {
+        "o_format": ofmt,
+        "bias_batch_size": config.bias_batch_size,
         "attn_mask_type": name(AttnMaskType, config.attn_mask_type),
         "attn_bias_type": name(AttnBiasType, config.bias_type),
         "softmax_type": name(SoftmaxType, config.softmax_type),
@@ -563,7 +589,7 @@ def _query_graph(config, backward):
         ("k", attn.kv_format, attn.hg, attn.skv, attn.dq, parts[1] if len(parts) > 1 else parts[0]),
         ("v", attn.kv_format, attn.hg, attn.skv, attn.dv, parts[-1]),
     ):
-        tensor(n, fmt, h, s, d, types[DType.cast(config.qkv_dtype)], part)
+        tensor(n, fmt, h, s, d, types[config.qkv_dtype], part)
         if attn.fp8:
             scale_fmt = name(QKVFormat, config.qkv_scale_inv_format) or fmt
             scale("descale_" + n, n, scale_fmt, attn.mxfp8 and n == "v" and not backward)
@@ -583,9 +609,9 @@ def _query_graph(config, backward):
         )
         b, h, sq, skv = dim
         stride = (h * sq * skv, sq * skv, skv, 1)
-        spec("bias", dim, config.bias_stride or stride, types[DType.cast(config.qkv_dtype)])
+        spec("bias", dim, config.bias_stride or stride, types[config.qkv_dtype])
         if backward and (b, h, sq) != (1, 1, 1):
-            spec("dbias", dim, stride, types[DType.cast(config.qkv_dtype)], output=True)
+            spec("dbias", dim, stride, types[config.qkv_dtype], output=True)
     if attn.params["softmax_type"] != "vanilla":
         spec("sink", (1, attn.h, 1, 1), (attn.h, 1, 1, 1))
         if backward:
@@ -594,16 +620,13 @@ def _query_graph(config, backward):
         for n in ("k", "v"):
             pages = getattr(config, "max_pages_per_seq_" + n)
             spec("page_table_" + n, (attn.b, 1, pages, 1), (pages, pages, 1, 1), "INT32")
-    ofmt = name(QKVFormat, config.o_format) or attn.q_format
-    tensor(
-        "o", ofmt, attn.h, attn.sq, attn.dv, types[DType.cast(config.o_dtype)], output=not backward
-    )
+    tensor("o", ofmt, attn.h, attn.sq, attn.dv, types[config.o_dtype], output=not backward)
     stats("stats", output=not backward)
     if not backward and config.return_max_logit:
         stats("max", output=True)
     if backward:
         dofmt = name(QKVFormat, config.do_format) or ofmt
-        tensor("do", dofmt, attn.h, attn.sq, attn.dv, types[DType.cast(config.do_dtype)])
+        tensor("do", dofmt, attn.h, attn.sq, attn.dv, types[config.do_dtype])
         qfmt, kvfmt = _formats(grad_layout)
         parts = grad_layout.split("_")
         for n, fmt, h, s, d, part in (
@@ -611,18 +634,18 @@ def _query_graph(config, backward):
             ("dk", kvfmt, attn.hg, attn.skv, attn.dq, parts[1] if len(parts) > 1 else parts[0]),
             ("dv", kvfmt, attn.hg, attn.skv, attn.dv, parts[-1]),
         ):
-            tensor(n, fmt, h, s, d, types[DType.cast(config.dqkv_dtype)], part, output=True)
+            tensor(n, fmt, h, s, d, types[config.dqkv_dtype], part, output=True)
         if attn.fp8:
             do_scale_fmt = name(QKVFormat, config.do_scale_inv_format) or dofmt
             scale("descale_do", "do", do_scale_fmt)
             if attn.mxfp8:
-                tensor("do_f16", dofmt, attn.h, attn.sq, attn.dv, types[DType.cast(config.o_dtype)])
+                tensor("do_f16", dofmt, attn.h, attn.sq, attn.dv, types[config.o_dtype])
                 for n, fmt, h, s, d, dtype in (
                     ("q_t", attn.q_format, attn.h, attn.sq, attn.dq, config.qkv_dtype),
                     ("k_t", attn.kv_format, attn.hg, attn.skv, attn.dq, config.qkv_dtype),
                     ("do_t", dofmt, attn.h, attn.sq, attn.dv, config.do_dtype),
                 ):
-                    tensor(n, fmt, h, s, d, types[DType.cast(dtype)])
+                    tensor(n, fmt, h, s, d, types[dtype])
                     sfmt = (
                         do_scale_fmt
                         if n == "do_t"
@@ -655,7 +678,7 @@ def _support_reason(config, version, capability, backward=False):
     """Check TE's hardware, recipe, and known cuDNN defect exclusions."""
     layout = next(k for k, v in QKVLayout.items() if v == config.qkv_layout)
     q_format, kv_format = _formats(layout)
-    fp8 = DType.cast(config.qkv_dtype) in (DType.kFloat8E4M3, DType.kFloat8E5M2)
+    fp8 = config.qkv_dtype in (DType.kFloat8E4M3, DType.kFloat8E5M2)
     mxfp8 = fp8 and config.scaling_mode == tex.NVTEScalingMode.NVTE_MXFP8_1D_SCALING
     sm_arch = 10 * capability[0] + capability[1]
     if mxfp8:
@@ -725,8 +748,8 @@ def _support_reason(config, version, capability, backward=False):
     tensor_scaling = config.scaling_mode == tex.NVTEScalingMode.NVTE_DELAYED_TENSOR_SCALING
     if (
         not (tensor_scaling or mxfp8)
-        or DType.cast(config.o_dtype) not in allowed_types
-        or (backward and DType.cast(config.dqkv_dtype) not in allowed_types)
+        or config.o_dtype not in allowed_types
+        or (backward and config.dqkv_dtype not in allowed_types)
     ):
         return (
             "FP8 fused attention only supports FP8DelayedScaling, FP8CurrentScaling, or MXFP8"
@@ -740,7 +763,7 @@ def get_fused_attn_backend(config):
     cudnn = _import_cudnn_frontend()
     if config.bias_type == tex.NVTE_Bias_Type.NVTE_PRE_SCALE_BIAS:
         return FusedAttnBackend.No_Backend, "Fused attention does not support pre-scale bias."
-    if DType.cast(config.qkv_dtype) not in (
+    if config.qkv_dtype not in (
         DType.kFloat16,
         DType.kBFloat16,
         DType.kFloat8E4M3,
@@ -762,7 +785,7 @@ def get_fused_attn_backend(config):
                 return FusedAttnBackend.No_Backend, reason
         for direction_config, backward in configs:
             _query_graph(direction_config, backward).entry()
-        fp8 = DType.cast(config.qkv_dtype) in (DType.kFloat8E4M3, DType.kFloat8E5M2)
+        fp8 = config.qkv_dtype in (DType.kFloat8E4M3, DType.kFloat8E5M2)
         return FusedAttnBackend.FP8 if fp8 else FusedAttnBackend.F16, ""
     except (cudnn.cudnnGraphNotSupportedError, ValueError) as exc:
         return FusedAttnBackend.No_Backend, str(exc)
@@ -813,6 +836,7 @@ def fused_attn_fwd(
         d = q.size(-1)
         attn_scale = 1.0 / math.sqrt(d)
 
+    bias_batch_size = 0
     if attn_bias_type not in ["no_bias", "alibi"]:
         if attn_bias is None:
             raise ValueError(
@@ -823,6 +847,7 @@ def fused_attn_fwd(
                 "attn_bias tensor must have the same dtype as q and kv: "
                 f"attn_bias.dtype={attn_bias.dtype} but q.dtype={q.dtype}."
             )
+        bias_batch_size = attn_bias.shape[0]
 
     # Accept the pybind enum for backward compatibility.
     fused_attention_backend = FusedAttnBackend.cast(fused_attention_backend)
@@ -856,6 +881,7 @@ def fused_attn_fwd(
             "fake_dtype": fake_dtype,
             "fused_attention_backend": fused_attention_backend,
             "attn_bias": attn_bias,
+            "bias_batch_size": bias_batch_size,
             "cu_seqlens_q_padded": cu_seqlens_q_padded,
             "cu_seqlens_kv_padded": cu_seqlens_kv_padded,
             "page_table_k": page_table_k,
