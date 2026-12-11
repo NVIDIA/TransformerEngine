@@ -557,6 +557,8 @@ model_configs_fused_attn = {
     ),  # GQA
     "cp_5_0": ModelConfig(2, 1024, 16, 256, attn_mask_type="causal"),
     "cp_5_1": ModelConfig(2, 1024, 16, 256, attn_mask_type="causal", window_size=(128, 0)),
+    "cp_6_0": ModelConfig(2, 4096, 8, 512, num_gqa_groups=4, attn_mask_type="causal"),  # GQA
+    "cp_6_1": ModelConfig(2, 4096, 8, 512, num_gqa_groups=4),  # GQA
 }
 
 
@@ -578,6 +580,7 @@ if test_essential:
         "cp_4_3",
         "cp_5_0",
         "cp_5_1",
+        "cp_6_0",
     ]
     essential_model_configs_fused_attn = {k: model_configs_fused_attn[k] for k in configs}
     dtypes = ["bf16", "fp8"]
@@ -626,6 +629,13 @@ def test_cp_with_fused_attention(
                 f"D=256 CP fused attention with {qkv_format.upper()} requires cuDNN"
                 f" {required_cudnn_version_label} or newer."
             )
+
+    if config.head_dim_qk > 256:
+        # D>256 runs on cuDNN frontend's FROST engines.
+        if get_device_compute_capability() not in ((10, 0), (10, 3)):
+            pytest.skip("D>256 CP fused attention is only enabled on Blackwell server GPUs.")
+        if dtype == "fp8":
+            pytest.skip("D>256 CP fused attention is covered for BF16/FP16 only.")
 
     num_gpus = 4 if cp_comm_type == "a2a+p2p" else 2
     pool = cp_pool(num_gpus)
