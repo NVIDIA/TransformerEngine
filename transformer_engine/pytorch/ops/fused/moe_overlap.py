@@ -679,6 +679,13 @@ def _moe_overlap_unsupported_reason(
             f"combine_chunk_hidden ({chunk}) must be 0 or a multiple of {_TILE} within hidden_dim"
             f" ({config.hidden_dim})"
         )
+    if chunk:
+        push_tile = min(4, -(-(config.hidden_dim // 8) // 32)) * 256
+        if chunk % push_tile != 0 and not (chunk < push_tile and push_tile % chunk == 0):
+            return (
+                f"combine_chunk_hidden ({chunk}) must be a multiple of the {push_tile}-column "
+                "combine push tile or a divisor of it"
+            )
     if config.zero_copy:
         return "zero-copy EP is not supported"
     if num_groups != config.num_local_experts:

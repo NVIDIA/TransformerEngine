@@ -60,8 +60,8 @@ typedef enum {
 typedef struct {
   /*! Struct size in bytes, or 0 for the current layout. Set to sizeof(NVTEEpOverlapConfig). */
   size_t struct_size;
-  /*! Hidden columns per combine flag. 0 takes one push tile (<= 1024); else a multiple of 256
-   *  within the hidden dimension. */
+  /*! Hidden columns per combine flag. 0 takes one push tile (<= 1024); else a multiple of the push
+   *  tile within the hidden dimension or a 256-multiple divisor of it. */
   int combine_chunk_hidden;
   /*! GLU channel order of the first GEMM's output, read by nvte_ep_dispatch_gemm_fwd and
    *  nvte_ep_combine_gemm_bwd. 0 (default) pairs gate and up in alternating 32-column blocks.

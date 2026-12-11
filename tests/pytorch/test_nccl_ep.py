@@ -255,6 +255,8 @@ _MXFP8_TRANSPORT = {
         ({"combine_chunk_hidden": 512}, {}, None),
         ({"combine_chunk_hidden": 257}, {}, "combine_chunk_hidden (257)"),
         ({"combine_chunk_hidden": 2048}, {}, "combine_chunk_hidden (2048)"),
+        ({"combine_chunk_hidden": 1024, "hidden_dim": 1536}, {}, None),
+        ({"combine_chunk_hidden": 768, "hidden_dim": 1536}, {}, "combine_chunk_hidden (768)"),
     ],
 )
 def test_moe_overlap_unsupported_reason(monkeypatch, config_overrides, reason_overrides, expected):

@@ -146,8 +146,8 @@ class EpConfig:
     dispatch_fwd_quant_recipe: Optional["Recipe"] = None
     combine_bwd_quant_recipe: Optional["Recipe"] = None
     # Hidden columns per combine flag of the signaled ``te.ops`` MoE overlap ops; the plain EP ops
-    # ignore it. 0 takes one push tile (<= 1024), else a multiple of 256 within the hidden
-    # dimension. Use the same value on every rank.
+    # ignore it. 0 takes one push tile (<= 1024), else a multiple of the push tile within the
+    # hidden dimension or a 256-multiple divisor of it. Use the same value on every rank.
     combine_chunk_hidden: int = 0
 
     def __post_init__(self):

@@ -164,7 +164,7 @@ else
   # skips without NCCL EP backward SM budgets). Two 256-column combine chunks per row, then a hidden
   # size with a shorter last chunk, split across SMs.
   NVTE_EP_OVERLAP_CONFIG=256 NVTE_EP_COMM_SMS=12,20,24,16 run_pass "overlap_split" 0 0 0 1 0 1
-  NVTE_EP_OVERLAP_CONFIG=512 NVTE_EP_HIDDEN_DIM=1536 run_pass "overlap_h1536" 0 0 0 1 0 1
+  NVTE_EP_OVERLAP_CONFIG=1024 NVTE_EP_HIDDEN_DIM=1536 run_pass "overlap_h1536" 0 0 0 1 0 1
   # The bitwise reproducibility test needs a deterministic group; only that test runs in it.
   NVTE_EP_DETERMINISTIC=1 NVTE_EP_TEST_FILTER=test_moe_overlap_op_bitwise \
     run_pass "overlap_deterministic" 0 0 0 1 0 1
