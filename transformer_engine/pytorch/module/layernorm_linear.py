@@ -1096,13 +1096,10 @@ def _layernorm_linear_backward_impl(
                 args.weight_quantizer.set_usage(rowwise=True, columnwise=True)
                 weight = args.weight_quantizer(saved_weight)
         elif (
-            is_dist_weight
-            and args.fp8
+            args.fp8
             and args.weight_quantizer is not None
             and not isinstance(weight, QuantizedTensorStorage)
         ):
-            # Distributed weight re-gathered a BF16 weight: quantize with the layer quantizer
-            # so the dgrad GEMM gets operands with matching scaling modes.
             args.weight_quantizer.set_usage(rowwise=True, columnwise=True)
             weight = args.weight_quantizer(weight)
 
@@ -2455,7 +2452,15 @@ class LayerNormLinear(TransformerEngineBaseModule):
                     if getattr(quantizer, "amax_reduction_group", None) is not None:
                         set_quantizer_amax_reduction_group(quantizer, None)
 
-            cache_name = None if (is_first_microbatch is None or self.is_fsdp2) else "weight"
+            cache_name = (
+                None
+                if (
+                    is_first_microbatch is None
+                    or self.is_fsdp2
+                    or is_distributed_weight(weight_tensor)
+                )
+                else "weight"
+            )
             weight_workspace = None
             if cache_name is not None and not (use_compiled_op and is_first_microbatch):
                 weight_workspace = self._fp8_workspaces.get(cache_name)

@@ -541,12 +541,16 @@ def test_grouped_linear_distributed_weight_under_saved_tensor_hooks(
 @pytest.mark.parametrize(
     "module_type", ["Linear", "LayerNormLinear", "GroupedLinear-split", "GroupedLinear-grouped"]
 )
-def test_forward_skips_columnwise_quantization_of_distributed_weight(monkeypatch, module_type):
-    """Forward must quantize a distributed BF16 weight rowwise only.
+@pytest.mark.parametrize("is_first_microbatch", [None, True], ids=["no-cache", "cache-weight"])
+def test_forward_skips_columnwise_quantization_of_distributed_weight(
+    monkeypatch, module_type, is_first_microbatch
+):
+    """Forward must quantize a distributed BF16 weight rowwise only and never cache it.
 
     As with FSDP2, the forward copy is never used for dgrad: backward re-materializes the weight
-    and quantizes it columnwise itself, so a forward columnwise copy is wasted work and memory.
-    A plain weight must still get both usages, so the forward copy can serve dgrad.
+    and quantizes it columnwise itself, so a forward columnwise copy is wasted work and memory,
+    and caching the gathered workspace would hold a transient copy across microbatches.
+    A plain weight must still get both usages and cache its workspace when requested.
     """
     _skip_without_cuda()
     available, reason = te.is_mxfp8_available(return_reason=True)
@@ -595,7 +599,7 @@ def test_forward_skips_columnwise_quantization_of_distributed_weight(monkeypatch
     def run(module, x):
         record[0] = True
         with te.autocast(enabled=True, recipe=recipe):
-            out = module(x, *extra_args)
+            out = module(x, *extra_args, is_first_microbatch=is_first_microbatch)
         record[0] = False
         out.sum().backward()
         return out
@@ -615,10 +619,12 @@ def test_forward_skips_columnwise_quantization_of_distributed_weight(monkeypatch
 
     ref_out = run(reference, ref_x)
     assert forward_columnwise and all(forward_columnwise), "plain weight lost columnwise usage"
+    assert bool(reference._fp8_workspaces) == (is_first_microbatch is not None)
     forward_columnwise.clear()
     out = run(module, x)
     assert forward_columnwise, "forward did not quantize the distributed weight"
     assert not any(forward_columnwise), "forward quantized the distributed weight columnwise"
+    assert not module._fp8_workspaces, "distributed weight cached its FP8 workspace"
 
     assert leader.calls["fwd"] > 0 and leader.calls["bwd"] > 0 and leader.calls["finalize"] > 0
     # Power-of-two scales commute exactly with MXFP8 block scaling.

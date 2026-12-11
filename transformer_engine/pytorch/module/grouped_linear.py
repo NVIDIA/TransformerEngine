@@ -319,17 +319,24 @@ def _grouped_linear_configure_split_quantizers(args: GroupedLinearFwdArgs, weigh
                     and args.backward_override is None
                 ),
             )
-        # A distributed weight is re-materialized for backward, so the forward copy is never
-        # used for dgrad. It may arrive already quantized with rowwise data only, and must not
-        # be asked for columnwise data.
-        is_dist_weight = is_distributed_weight(args.weights[0])
-        columnwise_usage = args.is_grad_enabled and args.input_requires_grad and not is_dist_weight
-        if args.backward_override is not None:
-            columnwise_usage = False
-        if not columnwise_usage and not is_dist_weight:
+        if args.is_grad_enabled:
+            columnwise_usage = args.input_requires_grad
+        else:
+            # If recompute is enabled, grads are disabled in the first forward pass
+            # (and intermediate inputs have requires_grad=False).
+            # Make sure cached weights have column-wise usage in this case.
             columnwise_usage = (
-                is_fp8_activation_recompute_enabled() and not in_fp8_activation_recompute_phase()
+                args.cache_weight
+                and is_fp8_activation_recompute_enabled()
+                and not in_fp8_activation_recompute_phase()
             )
+        if columnwise_usage and args.backward_override is not None:
+            columnwise_usage = False
+        is_dist_weight = is_distributed_weight(args.weights[0])
+        if columnwise_usage and is_dist_weight:
+            # GTP rematerializes weights in backward,
+            # so no need to precompute data for dgrad GEMM
+            columnwise_usage = False
         if args.weight_quantizers[0] is not None and (
             not isinstance(weights[0], QuantizedTensorStorage) or args.debug
         ):
@@ -911,12 +918,21 @@ def _grouped_linear_graph_safe_forward(args: GroupedLinearFwdArgs) -> Tuple[Any,
             dtype=activation_dtype,
         )
 
-    # A distributed weight is re-materialized for backward; see
-    # _grouped_linear_configure_split_quantizers.
-    columnwise_usage = not is_dist_weight and (
-        (is_grad_enabled and args.input_requires_grad)
-        or (is_fp8_activation_recompute_enabled() and not in_fp8_activation_recompute_phase())
-    )
+    if is_grad_enabled:
+        columnwise_usage = args.input_requires_grad
+    else:
+        # If recompute is enabled, grads are disabled in the first forward pass
+        # (and intermediate inputs have requires_grad=False).
+        # Make sure cached weights have column-wise usage in this case.
+        columnwise_usage = (
+            cache_weight
+            and is_fp8_activation_recompute_enabled()
+            and not in_fp8_activation_recompute_phase()
+        )
+    if columnwise_usage and is_dist_weight:
+        # GTP rematerializes weights in backward,
+        # so no need to precompute data for dgrad GEMM
+        columnwise_usage = False
     weights_for_gemm, new_workspaces = _GroupedLinear._prepare_weights_for_grouped_tensor_gemm(
         weights,
         weight_quantizers,
@@ -1377,21 +1393,17 @@ class _GroupedLinear(torch.autograd.Function):
         num_gemms: int,
         single_grouped_weight: bool,
         with_quantized_compute: bool,
+        rowwise_usage: bool = True,
         columnwise_usage: bool,
         activation_dtype: torch.dtype,
         is_first_microbatch: Optional[bool],
         skip_fp8_weight_update: Optional[torch.Tensor],
         cache_weight: bool,
-        rowwise_usage: bool = True,
     ) -> Tuple[
         Union[GroupedTensorStorage, List[torch.Tensor]],
         List[Optional[QuantizedTensorStorage]],
     ]:
-        """Prepare a grouped parameter or discrete weights for GroupedTensor GEMM.
-
-        ``rowwise_usage`` and ``columnwise_usage`` are the usages the GEMM needs. Usages
-        already present on a quantized weight are kept, never dropped.
-        """
+        """Prepare a grouped parameter or discrete weights for GroupedTensor GEMM."""
         if single_grouped_weight:
             weight = weights[0]
             if not isinstance(weight, GroupedTensorStorage):
@@ -2436,7 +2448,9 @@ class GroupedLinear(TransformerEngineBaseModule):
                 for q in weight_quantizers:
                     q.optimize_for_gemm = optimize_for_gemm
 
-            cache_weight = is_first_microbatch is not None
+            cache_weight = is_first_microbatch is not None and not is_distributed_weight(
+                weight_tensors[0]
+            )
             if self.single_grouped_weight:
                 weight_workspaces = [self._fp8_workspaces.get("weight")] if cache_weight else [None]
             else:
