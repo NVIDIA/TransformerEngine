@@ -14,9 +14,25 @@ from dataclasses import dataclass, field
 
 import tvm_ffi
 
+from ... import _cudnn_frontend_at_least
 from ..utils import MXFP8_1D_SCALING, device_compute_capability, tvm_ffi_function
 
 logger = logging.getLogger(__name__)
+
+# First nvidia-cudnn-frontend with the signal-aware kernels and the PDL controls they rely on.
+MIN_CUDNN_FRONTEND = "1.35.0"
+
+
+def require_cudnn_frontend():
+    """Raise ImportError unless nvidia-cudnn-frontend is at least ``MIN_CUDNN_FRONTEND``."""
+    if not _cudnn_frontend_at_least(MIN_CUDNN_FRONTEND):
+        raise ImportError(
+            f"The EP grouped GEMMs need nvidia-cudnn-frontend {MIN_CUDNN_FRONTEND} or newer, for"
+            " the signal-aware kernels with PDL."
+        )
+
+
+require_cudnn_frontend()
 
 
 @dataclass(frozen=True, kw_only=True)

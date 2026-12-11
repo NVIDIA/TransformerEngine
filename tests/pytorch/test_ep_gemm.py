@@ -401,3 +401,14 @@ def test_dispatch_gemm_pdl_primary_needs_cudnn_frontend_support(monkeypatch, sup
     monkeypatch.setattr(dispatch_gemm, "cudnn_frontend_supports_pdl_primary", lambda: supported)
     expected = {"producer_is_pdl_primary": True} if supported else {}
     assert dispatch_gemm._pdl_primary_kwargs() == expected
+
+
+@pytest.mark.parametrize("supported", [False, True])
+def test_ep_gemm_requires_cudnn_frontend(monkeypatch, supported):
+    common = pytest.importorskip("transformer_engine.common.CuTeDSL.ep_gemm._common")
+    monkeypatch.setattr(common, "_cudnn_frontend_at_least", lambda minimum: supported)
+    if supported:
+        common.require_cudnn_frontend()
+    else:
+        with pytest.raises(ImportError, match="nvidia-cudnn-frontend"):
+            common.require_cudnn_frontend()
