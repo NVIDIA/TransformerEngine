@@ -329,11 +329,6 @@ def _moe_overlap_enabled() -> bool:
     return os.environ.get("NVTE_MOE_OVERLAP", "0") == "1"
 
 
-def _moe_overlap_strict() -> bool:
-    """Whether ``NVTE_MOE_OVERLAP_STRICT`` asks for an error when a window cannot be fused."""
-    return os.environ.get("NVTE_MOE_OVERLAP_STRICT", "0") == "1"
-
-
 def _moe_overlap_available() -> bool:
     """Whether the overlapped MoE GEMMs can run: SM 10.0, 10.3 or 10.7 (tcgen05 kernels, no
     Hopper), cuDNN frontend 1.35.0 or newer, registered EP GEMM backends and ``NVTE_MOE_OVERLAP``

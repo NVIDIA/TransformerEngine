@@ -126,32 +126,25 @@ def test_ep_backend_registration_reports_import_failure(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "enabled,strict,outcome",
+    "enabled,outcome",
     [
-        ("0", None, "silent"),
-        ("1", None, "warns"),
-        ("1", "1", "raises"),
+        ("0", "silent"),
+        ("1", "warns"),
     ],
 )
-def test_fuse_moe_overlap_ops_unsupported_system(monkeypatch, enabled, strict, outcome):
+def test_fuse_moe_overlap_ops_unsupported_system(monkeypatch, enabled, outcome):
     from transformer_engine.pytorch.ops.fused import moe_overlap
 
     monkeypatch.setattr(moe_overlap, "_WINDOW", (object,) * 5)
+    monkeypatch.setattr(moe_overlap, "_warned_unsupported_reasons", set())
     monkeypatch.setattr(
         moe_overlap,
         "_window_unsupported_reason",
         lambda *args, **kwargs: "needs SM 10.0, 10.3 or 10.7",
     )
-    for name, value in (("NVTE_MOE_OVERLAP", enabled), ("NVTE_MOE_OVERLAP_STRICT", strict)):
-        if value is None:
-            monkeypatch.delenv(name, raising=False)
-        else:
-            monkeypatch.setenv(name, value)
+    monkeypatch.setenv("NVTE_MOE_OVERLAP", enabled)
     ops = [object() for _ in range(5)]
-    if outcome == "raises":
-        with pytest.raises(RuntimeError, match="FusedMoE is not supported"):
-            moe_overlap.fuse_moe_overlap_ops(ops)
-    elif outcome == "warns":
+    if outcome == "warns":
         with pytest.warns(UserWarning, match="FusedMoE is not supported"):
             assert moe_overlap.fuse_moe_overlap_ops(ops) == ops
     else:

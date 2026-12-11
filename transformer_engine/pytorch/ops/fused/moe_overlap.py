@@ -27,7 +27,6 @@ from ...ep import (
     _get_or_create_dispatch_window,
     _moe_overlap_available,
     _moe_overlap_enabled,
-    _moe_overlap_strict,
 )
 from ...distributed_weight import is_distributed_weight
 from ...quantization import Recipe
@@ -81,9 +80,8 @@ class FusedMoE(FusedOperation):
 
     Notes:
       - With the overlap enabled (``NVTE_MOE_OVERLAP=1``), a ``Sequential`` of these ops whose
-        static settings do not meet the requirements warns with the reason and runs unfused. With
-        ``NVTE_MOE_OVERLAP_STRICT=1`` it raises instead. A noncontiguous input or a process-wide
-        deterministic mode still raises when the op runs.
+        static settings do not meet the requirements warns with the reason and runs unfused. A
+        noncontiguous input or a process-wide deterministic mode still raises when the op runs.
       - The calls of an EP group must run on one CUDA stream.
       - With a fixed receive capacity the op can be captured in a CUDA graph after a warmup call;
         with eager receive sizing (no ``recv_capacity_per_rank``) it synchronizes the host and
@@ -775,6 +773,9 @@ _WINDOW = (
     MoeCombine,
 )
 
+# Reasons already warned about, so each unsupported reason warns at most once per program.
+_warned_unsupported_reasons: set[str] = set()
+
 
 def fuse_moe_overlap_ops(
     ops: list[FusibleOperation],
@@ -783,7 +784,7 @@ def fuse_moe_overlap_ops(
     **_unused,
 ) -> list[FusibleOperation]:
     """Fuse dispatch, grouped MLP and combine when ``NVTE_MOE_OVERLAP=1``. A window that cannot be
-    fused keeps the unfused ops with a warning, or raises under ``NVTE_MOE_OVERLAP_STRICT=1``."""
+    fused keeps the unfused ops with a warning."""
     if not _moe_overlap_enabled():
         return ops
     out = []
@@ -799,9 +800,9 @@ def fuse_moe_overlap_ops(
                 ))  # fmt: skip
                 idx += 5
                 continue
-            if _moe_overlap_strict():
-                raise RuntimeError(f"FusedMoE is not supported: {reason}.")
-            warnings.warn(f"FusedMoE is not supported, running unfused: {reason}.")
+            if reason not in _warned_unsupported_reasons:
+                _warned_unsupported_reasons.add(reason)
+                warnings.warn(f"FusedMoE is not supported, running unfused: {reason}.")
         out.append(ops[idx])
         idx += 1
     return out
