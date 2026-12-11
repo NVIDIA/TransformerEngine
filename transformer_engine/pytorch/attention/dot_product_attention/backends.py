@@ -1664,7 +1664,6 @@ class FusedAttnBwdArgs:
     layer_number: Optional[int] = None
     QKV_quantizer: Optional[Any] = None
     O_quantizer: Optional[Any] = None
-    S_quantizer: Optional[Any] = None
     dQKV_quantizer: Optional[Any] = None
     dO_quantizer: Optional[Any] = None
     dP_quantizer: Optional[Any] = None
@@ -1764,7 +1763,7 @@ def _fused_attn_forward_impl(
     is_bwd_fp8 = fp8 and int(os.getenv("NVTE_FP8_DPA_BWD", "1"))
 
     # get quantizers from DPA; all Nones if not fp8
-    QKV_quantizer, O_quantizer, S_quantizer, dQKV_quantizer, dO_quantizer, dP_quantizer = (
+    QKV_quantizer, O_quantizer, _, dQKV_quantizer, dO_quantizer, dP_quantizer = (
         dpa_utils.get_attention_quantizers(fp8, args.quantizers)
     )
 
@@ -1811,7 +1810,7 @@ def _fused_attn_forward_impl(
             args.layer_number,
             QKV_quantizer,
             O_quantizer,
-            S_quantizer,
+            None,  # s_quantizer
             dQKV_quantizer,
             dO_quantizer,
             dP_quantizer,
@@ -1838,7 +1837,7 @@ def _fused_attn_forward_impl(
             args.cu_seqlens_kv_padded,
             None,
             None,
-            S_quantizer,
+            None,  # s_quantizer
             O_quantizer,
             args.attn_scale,
             args.dropout_p,
@@ -1886,7 +1885,7 @@ def _fused_attn_forward_impl(
             args.layer_number,
             QKV_quantizer,
             O_quantizer,
-            S_quantizer,
+            None,  # s_quantizer
             dQKV_quantizer,
             dO_quantizer,
             dP_quantizer,
@@ -2001,10 +2000,6 @@ def _fused_attn_forward_impl(
         None if src else t for t, src in zip(tensors_to_save, saved_from, strict=True)
     )
 
-    if is_bwd_fp8 and isinstance(S_quantizer, Float8Quantizer):
-        S_quantizer = S_quantizer.copy()
-        S_quantizer.scale = S_quantizer.scale.clone()
-
     ctx_attrs = {
         "fp8": is_bwd_fp8,
         "is_input_fp8": is_input_fp8,
@@ -2018,7 +2013,6 @@ def _fused_attn_forward_impl(
         "qkv_scale_inv_format": qkv_scale_inv_format,
         "QKV_quantizer": QKV_quantizer,
         "O_quantizer": O_quantizer,
-        "S_quantizer": S_quantizer,
         "dQKV_quantizer": dQKV_quantizer,
         "dO_quantizer": dO_quantizer,
         "dP_quantizer": dP_quantizer,
@@ -2067,7 +2061,6 @@ def _fused_attn_setup_ctx(
     for name in (
         "QKV_quantizer",
         "O_quantizer",
-        "S_quantizer",
         "dQKV_quantizer",
         "dO_quantizer",
         "dP_quantizer",
@@ -2252,7 +2245,7 @@ def _fused_attn_backward_impl(
                     args.layer_number,
                     args.QKV_quantizer,
                     args.O_quantizer,
-                    args.S_quantizer,
+                    None,  # s_quantizer
                     args.dQKV_quantizer,
                     args.dO_quantizer,
                     args.dP_quantizer,
@@ -2298,7 +2291,7 @@ def _fused_attn_backward_impl(
                     args.fused_attention_backend,
                     cu_seqlens_q_padded,
                     cu_seqlens_kv_padded,
-                    args.S_quantizer,
+                    None,  # s_quantizer
                     args.dP_quantizer,
                     args.dQKV_quantizer,
                     args.attn_scale,
@@ -2343,7 +2336,7 @@ def _fused_attn_backward_impl(
                     args.layer_number,
                     args.QKV_quantizer,
                     args.O_quantizer,
-                    args.S_quantizer,
+                    None,  # s_quantizer
                     args.dQKV_quantizer,
                     args.dO_quantizer,
                     args.dP_quantizer,
@@ -2514,7 +2507,6 @@ def _fused_attn_forward_fake(
         "qkv_scale_inv_format": None,
         "QKV_quantizer": None,
         "O_quantizer": None,
-        "S_quantizer": None,
         "dQKV_quantizer": None,
         "dO_quantizer": None,
         "dP_quantizer": None,

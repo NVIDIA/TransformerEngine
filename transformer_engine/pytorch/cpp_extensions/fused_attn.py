@@ -35,6 +35,7 @@ from transformer_engine.common.cudnn.graph import (
     uses_ragged_attention_graph,
 )
 from transformer_engine.common.cudnn.mxfp8_utils import support_error as mxfp8_support_error
+from transformer_engine.common.recipe import Format
 
 from .cudnn_wrappers import (
     _import_cudnn_frontend,
@@ -197,6 +198,22 @@ class _AttentionGraph:
     def scalar(self, name, tensor, output=False, by_value=False):
         """Describe a scalar using cuDNN's four-dimensional convention."""
         return self.add(name, tensor, (1, 1, 1, 1), (1, 1, 1, 1), output=output, by_value=by_value)
+
+    def bind_softmax_scale(self):
+        """Bind the bounded S scale for per-tensor FP8 cuDNN attention."""
+        # Amax_S reports normalized probabilities. The fused kernel can cast
+        # exponentials before normalization, with magnitude up to 1/(1-dropout).
+        fp8_format = Format.E5M2 if self.specs["q"].dtype == "FP8_E5M2" else Format.E4M3
+        scale = fp8_format.value.max_fwd * (1.0 - self.params["dropout"])
+        # Keep backward scales on the device. On GB200 with cuDNN 9.28,
+        # passing them by value can corrupt dV for per-tensor FP8 GQA.
+        device = self.device if self.backward else "cpu"
+        for name, value in (("scale_s", scale), ("descale_s", 1.0 / scale)):
+            self.scalar(
+                name,
+                torch.full((1,), value, dtype=torch.float32, device=device),
+                by_value=not self.backward,
+            )
 
     def tensor(
         self, name, tensor, fmt, heads, seqlen, cu_padded=None, columnwise=False, output=False
@@ -594,6 +611,9 @@ def _query_graph(config, backward):
             scale_fmt = name(QKVFormat, config.qkv_scale_inv_format) or fmt
             scale("descale_" + n, n, scale_fmt, attn.mxfp8 and n == "v" and not backward)
     spec("attn_scale", by_value=True)
+    if attn.fp8 and not attn.mxfp8:
+        spec("scale_s", by_value=not backward)
+        spec("descale_s", by_value=not backward)
     if "padding" in attn.params["attn_mask_type"]:
         for n in ("seq_q", "seq_kv"):
             spec(n, (attn.graph_b + int(attn.use_cu_seqlens), 1, 1, 1), dtype="INT32")
@@ -657,9 +677,7 @@ def _query_graph(config, backward):
             else:
                 for n in (
                     "descale_o",
-                    "descale_s",
                     "descale_dp",
-                    "scale_s",
                     "scale_dp",
                     "scale_dq",
                     "scale_dk",
@@ -669,10 +687,8 @@ def _query_graph(config, backward):
                 for n in ("amax_dq", "amax_dk", "amax_dv", "amax_dp"):
                     spec(n, output=True)
     elif attn.fp8 and not attn.mxfp8:
-        for n in ("descale_s", "scale_s", "scale_o"):
-            spec(n)
-        for n in ("amax_s", "amax_o"):
-            spec(n, output=True)
+        spec("scale_o")
+        spec("amax_o", output=True)
     return attn
 
 
@@ -828,6 +844,7 @@ def fused_attn_fwd(
     cuda_graph: bool = False,
 ) -> Tuple[Union[torch.Tensor, None], ...]:
     """Execute forward, returning output, backward auxiliaries, and optional max logits."""
+    del s_quantizer  # Kept for compatibility with callers of the Python wrapper.
     if bottom_right_diagonal is None:
         bottom_right_diagonal = attn_mask_type in {
             "causal_bottom_right",
@@ -888,7 +905,6 @@ def fused_attn_fwd(
             "cu_seqlens_kv_padded": cu_seqlens_kv_padded,
             "page_table_k": page_table_k,
             "page_table_v": page_table_v,
-            "s_quantizer": s_quantizer,
             "o_quantizer": o_quantizer,
             "attn_scale": attn_scale,
             "dropout": dropout,
@@ -935,10 +951,7 @@ def fused_attn_fwd(
         if p["softmax_type"] != "vanilla":
             aux_ctx_tensors.append(p["softmax_offset"])
         if attn.fp8 and not attn.mxfp8:
-            sq = p["s_quantizer"]
-            attn.scalar("scale_s", sq.scale)
-            attn.scalar("descale_s", sq.scale.reciprocal())
-            attn.scalar("amax_s", sq.amax, output=True)
+            attn.bind_softmax_scale()
             if isinstance(p["o_quantizer"], Float8Quantizer):
                 scale_o, amax_o = p["o_quantizer"].scale, p["o_quantizer"].amax
             else:
@@ -1024,6 +1037,7 @@ def fused_attn_bwd(
     cuda_graph: bool = False,
 ) -> Tuple[Union[torch.Tensor, None], ...]:
     """Execute backward and return Q/K/V, bias, and softmax-offset gradients."""
+    del s_quantizer  # Kept for compatibility with callers of the Python wrapper.
     if bottom_right_diagonal is None:
         bottom_right_diagonal = attn_mask_type in {
             "causal_bottom_right",
@@ -1067,7 +1081,6 @@ def fused_attn_bwd(
             "fused_attention_backend": fused_attention_backend,
             "cu_seqlens_q_padded": cu_seqlens_q_padded,
             "cu_seqlens_kv_padded": cu_seqlens_kv_padded,
-            "s_quantizer": s_quantizer,
             "dp_quantizer": dp_quantizer,
             "dqkv_quantizer": dqkv_quantizer,
             "attn_scale": attn_scale,
@@ -1145,10 +1158,11 @@ def fused_attn_bwd(
                         else torch.ones(1, dtype=torch.float32, device=attn.device)
                     ),
                 )
-                for short, quantizer in (("s", p["s_quantizer"]), ("dp", p["dp_quantizer"])):
-                    attn.scalar("scale_" + short, quantizer.scale)
-                    attn.scalar("descale_" + short, quantizer.scale.reciprocal())
-                attn.scalar("amax_dp", p["dp_quantizer"].amax, output=True)
+                attn.bind_softmax_scale()
+                dp_quantizer = p["dp_quantizer"]
+                attn.scalar("scale_dp", dp_quantizer.scale)
+                attn.scalar("descale_dp", dp_quantizer.scale.reciprocal())
+                attn.scalar("amax_dp", dp_quantizer.amax, output=True)
                 amax_grads = []
                 for name in ("dq", "dk", "dv"):
                     quantizer = p["dqkv_quantizer"]
