@@ -17,6 +17,10 @@ pytestmark = [
     pytest.mark.skipif(not mxfp4_available, reason=reason_for_no_mxfp4),
     pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8),
 ]
+sm_major = torch.cuda.get_device_capability()[0]
+requires_mixed_gemm = pytest.mark.skipif(
+    sm_major not in (10, 11), reason="MXFP4 x MXFP8 GEMM requires SM10x or SM11x"
+)
 
 
 def _quantize(quantizer, x, swizzled):
@@ -38,6 +42,7 @@ SHAPES = [
 ]
 
 
+@requires_mixed_gemm
 @pytest.mark.parametrize("tokens,in_features,out_features", SHAPES)
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("swizzled", [True, False])
@@ -62,6 +67,7 @@ def test_mxfp4_mxfp8_fprop_gemm(tokens, in_features, out_features, out_dtype, sw
         torch.testing.assert_close(out, ref.to(out_dtype), rtol=1e-2, atol=1e-2)
 
 
+@requires_mixed_gemm
 @pytest.mark.parametrize("bias_dtype", [torch.float16, torch.float32])
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("layout", ["TN", "NN"])
@@ -83,6 +89,7 @@ def test_mxfp4_mxfp8_gemm_bias_precision(bias_dtype, out_dtype, layout, swizzled
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
+@requires_mixed_gemm
 @pytest.mark.parametrize("tokens,in_features,out_features", SHAPES)
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("swizzled", [True, False])
@@ -103,6 +110,7 @@ def test_mxfp4_mxfp8_dgrad_gemm(tokens, in_features, out_features, out_dtype, sw
         torch.testing.assert_close(dx, ref.to(out_dtype), rtol=1e-2, atol=1e-2)
 
 
+@requires_mixed_gemm
 def test_mxfp4_mxfp8_gemm_accumulate():
     torch.manual_seed(2)
     x = torch.randn((256, 512), dtype=torch.bfloat16, device="cuda")
@@ -127,3 +135,13 @@ def test_mxfp4_mxfp8_gemm_rejects_misaligned_dims(in_features, out_features, lay
     qw = _quantize(MXFP4Quantizer(), w, True)
     with pytest.raises(RuntimeError, match="multiple of 128"):
         general_gemm(qw, qx, out_dtype=torch.bfloat16, layout=layout)
+
+
+@pytest.mark.skipif(sm_major != 12, reason="Exercises the mixed GEMM guard on SM12x")
+@pytest.mark.parametrize("layout", ["TN", "NN"])
+def test_mxfp4_mxfp8_gemm_rejects_sm12x(layout):
+    x = torch.ones((128, 128), dtype=torch.bfloat16, device="cuda")
+    qx = _quantize(_mxfp8_quantizer(), x, True)
+    qw = _quantize(MXFP4Quantizer(rowwise=layout == "TN", columnwise=layout == "NN"), x, True)
+    with pytest.raises(RuntimeError, match="MXFP4 x MXFP8 GEMM requires SM10x or SM11x"):
+        general_gemm(qw, qx, out_dtype=torch.bfloat16, layout=layout, grad=layout == "NN")

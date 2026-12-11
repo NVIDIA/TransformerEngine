@@ -20,6 +20,10 @@ pytestmark = [
     pytest.mark.skipif(not mxfp4_available, reason=reason_for_no_mxfp4),
     pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8),
 ]
+requires_mixed_gemm = pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] not in (10, 11),
+    reason="MXFP4 x MXFP8 GEMM requires SM10x or SM11x",
+)
 
 RECIPE = CustomRecipe(qfactory=mxfp4_weight_mxfp8_activation_factory)
 
@@ -53,6 +57,7 @@ def _assert_close_bf16(actual, expected):
     torch.testing.assert_close(actual, expected.to(actual.dtype), rtol=1e-2, atol=1e-2)
 
 
+@requires_mixed_gemm
 @pytest.mark.parametrize("tokens,in_features,out_features", [(128, 128, 256), (512, 1024, 384)])
 @pytest.mark.parametrize("use_bias", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -76,6 +81,7 @@ def test_linear_mxfp4_weight_mxfp8_activation(tokens, in_features, out_features,
         _assert_close_bf16(layer.bias.grad, db_ref)
 
 
+@requires_mixed_gemm
 def test_linear_mxfp4_cached_weight_survives_param_overwrite():
     """With ``is_first_microbatch``, later microbatches only read the cached MXFP4 weight."""
     torch.manual_seed(1)
@@ -100,6 +106,7 @@ def test_linear_mxfp4_cached_weight_survives_param_overwrite():
     _assert_close_bf16(x.grad, dx_ref)
 
 
+@requires_mixed_gemm
 @pytest.mark.parametrize("m_splits", [[128, 0, 256, 64], [32, 32, 32, 32]])
 def test_grouped_linear_mxfp4_weight_mxfp8_activation(m_splits):
     torch.manual_seed(2)
@@ -132,6 +139,7 @@ def test_grouped_linear_mxfp4_weight_mxfp8_activation(m_splits):
         _assert_close_bf16(b.grad, db_ref)
 
 
+@requires_mixed_gemm
 def test_layernorm_linear_mxfp4_weight_mxfp8_activation():
     torch.manual_seed(3)
     in_features, out_features, tokens = 256, 256, 128
@@ -153,6 +161,7 @@ def test_layernorm_linear_mxfp4_weight_mxfp8_activation():
     assert rel_err < 1e-2
 
 
+@requires_mixed_gemm
 @pytest.mark.parametrize("backward_override", ["dequantized", "high_precision"])
 def test_linear_mxfp4_backward_override(backward_override):
     torch.manual_seed(4)
@@ -197,6 +206,7 @@ def _gemm_weights(layer, module_type, num_gemms):
     return [layer.weight]
 
 
+@requires_mixed_gemm
 @pytest.mark.parametrize("module_type", ["linear", "layernorm_linear", "grouped_linear"])
 @pytest.mark.parametrize("backward_override", [None, "dequantized"])
 def test_backward_does_not_read_bf16_weights(module_type, backward_override):

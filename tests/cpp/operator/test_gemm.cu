@@ -246,8 +246,9 @@ std::string mxfp4_gemm_test_name(const testing::TestParamInfo<MXFP4GemmTestParam
  * the result matches an FP32 reference on the original values.
  */
 void run_mxfp4_mxfp8_gemm_test(const MXFP4GemmTestParams &params, Accumulation accumulation) {
-  if (getDeviceComputeCapability() < blackwellComputeCapability) {
-    GTEST_SKIP() << "MXFP4 x MXFP8 GEMM requires compute capability 10.0+";
+  const int sm = getDeviceComputeCapability();
+  if (sm < 100 || sm >= 120) {
+    GTEST_SKIP() << "MXFP4 x MXFP8 GEMM requires SM10x or SM11x";
   }
   const DType output_dtype = std::get<0>(params);
   const bool transa = std::get<1>(params);
