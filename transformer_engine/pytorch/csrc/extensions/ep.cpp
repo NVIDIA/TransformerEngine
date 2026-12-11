@@ -363,7 +363,7 @@ void ep_initialize(uintptr_t comm_ptr, const std::string& group_name, int64_t nu
                    int64_t num_topk, bool drop_on_overflow, bool deterministic,
                    int64_t reserved_sms, int64_t dispatch_fwd_num_sms, int64_t combine_fwd_num_sms,
                    int64_t dispatch_bwd_num_sms, int64_t combine_bwd_num_sms,
-                   int64_t shuffle_num_sms, int64_t preprocess_num_sms) {
+                   int64_t shuffle_num_sms, int64_t preprocess_num_sms, bool overlap) {
   NVTE_CHECK(!group_name.empty(), "group_name must be non-empty (used for symm-mem lookup)");
   NVTE_CHECK(comm_ptr != 0, "comm_ptr must be non-null (torch NCCL host comm pointer)");
   NVTE_CHECK(!g_ep_initialized, "ep_initialize called twice without ep_finalize");
@@ -384,6 +384,7 @@ void ep_initialize(uintptr_t comm_ptr, const std::string& group_name, int64_t nu
       .num_topk = static_cast<int>(num_topk),
       .drop_on_overflow = drop_on_overflow ? 1 : 0,
       .deterministic = deterministic ? 1 : 0,
+      .overlap = overlap ? 1 : 0,
       .reserved_sms = static_cast<int>(reserved_sms),
       .dispatch_fwd_num_sms = static_cast<int>(dispatch_fwd_num_sms),
       .combine_fwd_num_sms = static_cast<int>(combine_fwd_num_sms),
@@ -1302,7 +1303,7 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("reserved_sms") = 0, py::arg("dispatch_fwd_num_sms") = 0,
         py::arg("combine_fwd_num_sms") = 0, py::arg("dispatch_bwd_num_sms") = 0,
         py::arg("combine_bwd_num_sms") = 0, py::arg("shuffle_num_sms") = 0,
-        py::arg("preprocess_num_sms") = 0);
+        py::arg("preprocess_num_sms") = 0, py::arg("overlap") = false);
   m.def("ep_finalize", &ep_finalize, "Tear down the EP backend. Idempotent.",
         py::call_guard<py::gil_scoped_release>());
   m.def("ep_get_zero_copy", &ep_get_zero_copy, "Return the current EP zero-copy toggle state.");

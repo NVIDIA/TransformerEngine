@@ -515,9 +515,10 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
     }
   }
 
-  // A deterministic group reduces the overlapped weight gradient over the received tokens, so it
-  // needs the scan metadata exchange, which fixes that delivery order.
-  const bool force_scan = group_config.deterministic != 0;
+  // Overlapped ops need the scan exchange for a fixed token order when deterministic; otherwise
+  // NCCL EP chooses.
+  // TODO(Phuong): drop once NCCL EP signaled dispatch supports deterministic row ordering.
+  const bool force_scan = group_config.deterministic != 0 && group_config.overlap != 0;
   if (force_scan) {
     cfg.meta_exchange_policy = NCCL_EP_META_EXCHANGE_FORCE_SCAN;
   }

@@ -767,7 +767,7 @@ void ep_initialize(uintptr_t comm_ptr, const std::string &group_name, int64_t nu
                    int64_t num_topk, bool drop_on_overflow, bool deterministic,
                    int64_t reserved_sms, int64_t dispatch_fwd_num_sms, int64_t combine_fwd_num_sms,
                    int64_t dispatch_bwd_num_sms, int64_t combine_bwd_num_sms,
-                   int64_t shuffle_num_sms, int64_t preprocess_num_sms);
+                   int64_t shuffle_num_sms, int64_t preprocess_num_sms, bool overlap);
 
 void ep_finalize();
 

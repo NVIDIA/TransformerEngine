@@ -238,7 +238,8 @@ def ep_bootstrap(
         deterministic = _deterministic_requested()
     eager = recv_capacity_per_rank is None
     # Default the forward dispatch/combine SMs for the te.ops MoE overlap when neither budget is set.
-    if max_num_sms == 0 and sm_config is None and _moe_overlap_available() and not zero_copy:
+    moe_overlap = _moe_overlap_available() and not zero_copy
+    if max_num_sms == 0 and sm_config is None and moe_overlap:
         max_num_sms = _OVERLAP_COMM_SMS
     if max_num_sms and sm_config is not None:
         raise ValueError("max_num_sms and sm_config are mutually exclusive; set only one")
@@ -293,6 +294,7 @@ def ep_bootstrap(
         bool(drop_on_overflow),
         bool(deterministic),
         **{name: int(value) for name, value in asdict(sm_config).items()},
+        overlap=moe_overlap,
     )
     _BOOTSTRAPPED = True
     _EP_GROUP = ep_group
