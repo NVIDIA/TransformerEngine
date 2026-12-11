@@ -60,7 +60,7 @@ from ..cpp_extensions import (
     general_grouped_gemm,
     general_grouped_gemm_for_grouped_tensor,
 )
-from ..constants import GemmParallelModes, dist_group_type
+from ..constants import GemmParallelModes, TE_DType, dist_group_type
 from ..jit import no_torch_dynamo
 from ..cpu_offload import is_cpu_offload_enabled, mark_not_offload, start_offload
 from ..triton.grouped_dbias_dscales import compute_grouped_dbias
@@ -107,6 +107,8 @@ def is_module_grouped_tensor_path_supported(
       currently supports only built-in recipes with known uniform layouts.
     * FP8 delayed scaling is unsupported because the required grouped
       quantization kernels are unavailable.
+    * The dequantized backward override supports NVFP4 with BF16 activations
+      and 4over6 disabled.
     * Grouped GEMM requires cuBLASLt 13.3+, with 13.4+ required on Hopper,
       13.5+ required for FP8 per-tensor current scaling on Hopper, and 13.6+
       required for FP8 block scaling on Hopper.
@@ -171,7 +173,12 @@ def _is_module_grouped_tensor_path_supported(
         return True
     if recipe_type.custom():
         return False
-    if backward_override is not None:
+    if backward_override is not None and not (
+        backward_override == "dequantized"
+        and recipe_type.nvfp4()
+        and nvfp4_4over6 == "none"
+        and dtype == torch.bfloat16
+    ):
         return False
     if recipe_type.float8_current_scaling():
         return device_capability >= (10, 0) or cublaslt_version >= 130500
@@ -817,6 +824,7 @@ class GroupedLinearGraphSafeBwdArgs:
     main_grad_funcs: Optional[Any] = None
     wgrad_store: Optional[WeightGradStore] = None
     reduce_and_update_bwd_fp8_tensors: bool = False
+    backward_override: Optional[str] = None
 
     def setup_saved_tensors(self, ctx: torch.autograd.function.FunctionCtx) -> None:
         """Restore the grouped operands and split metadata."""
@@ -887,7 +895,12 @@ def _grouped_linear_graph_safe_forward(args: GroupedLinearFwdArgs) -> Tuple[Any,
         input_quantizer = input_quantizers[0]
         input_quantizer.set_usage(
             rowwise=True,
-            columnwise=(is_grad_enabled and weight_requires_grad and not save_original_input),
+            columnwise=(
+                is_grad_enabled
+                and weight_requires_grad
+                and not save_original_input
+                and args.backward_override is None
+            ),
         )
         input_quantizer.optimize_for_gemm = True
         grouped_x = tex.group_quantize(
@@ -907,8 +920,9 @@ def _grouped_linear_graph_safe_forward(args: GroupedLinearFwdArgs) -> Tuple[Any,
             dtype=activation_dtype,
         )
 
-    columnwise_usage = (is_grad_enabled and args.input_requires_grad) or (
-        is_fp8_activation_recompute_enabled() and not in_fp8_activation_recompute_phase()
+    columnwise_usage = args.backward_override is None and (
+        (is_grad_enabled and args.input_requires_grad)
+        or (is_fp8_activation_recompute_enabled() and not in_fp8_activation_recompute_phase())
     )
     weights_for_gemm, new_workspaces = _GroupedLinear._prepare_weights_for_grouped_tensor_gemm(
         weights,
@@ -966,7 +980,7 @@ def _grouped_linear_graph_safe_forward(args: GroupedLinearFwdArgs) -> Tuple[Any,
                 # Save the high-precision input and reconstruct the grouped columnwise
                 # operand in backward instead of retaining a second quantized copy.
                 input_to_save = inp
-            elif fp8 and grouped_x.columnwise_data is not None:
+            elif fp8 and args.backward_override is None and grouped_x.columnwise_data is not None:
                 # Wgrad only consumes the columnwise representation.
                 grouped_x.rowwise_data = None
                 grouped_x.scale_inv = None
@@ -1023,6 +1037,10 @@ def _grouped_linear_graph_safe_setup(
     bwd_args.requires_dgrad = fwd_args.input_requires_grad
     bwd_args.weights_requires_grad = fwd_args.weights_requires_grad
     bwd_args.save_original_input = fwd_args.save_original_input and fwd_args.weights_requires_grad
+    bwd_args.backward_override = fwd_args.backward_override
+    if fwd_args.backward_override is not None:
+        bwd_args.fp8 = False
+        bwd_args.grad_output_quantizers = [None] * fwd_args.num_gemms
     if fwd_args.fuse_wgrad_accumulation and fwd_args.weights_requires_grad:
         weights = fwd_args.weights
         bwd_args.origin_weight_refs = [weakref.ref(w) for w in weights]
@@ -1052,6 +1070,7 @@ def _grouped_linear_graph_safe_backward(
     base_split_offsets = args.base_split_offsets
     input_tensor_offsets = args.input_tensor_offsets
     output_tensor_offsets = args.output_tensor_offsets
+    dequantized_backward = args.backward_override == "dequantized"
     if args.save_original_input:
         x = cast_if_needed(
             saved_input.reshape(-1, args.in_features),
@@ -1091,13 +1110,17 @@ def _grouped_linear_graph_safe_backward(
                 None,
                 num_gemms=N,
                 single_grouped_weight=args.single_grouped_weight,
-                with_quantized_compute=args.fp8,
-                columnwise_usage=True,
+                with_quantized_compute=args.fp8 or dequantized_backward,
+                columnwise_usage=not dequantized_backward,
                 activation_dtype=args.activation_dtype,
                 is_first_microbatch=None,
                 skip_fp8_weight_update=None,
                 cache_weight=False,
             )
+            if dequantized_backward:
+                weight_tensors = (
+                    [weights_for_gemm] if args.single_grouped_weight else weights_for_gemm
+                )
     elif args.fuse_wgrad_accumulation and args.weights_requires_grad:
         origin_weight_refs = args.origin_weight_refs
         args.origin_weight_refs = None
@@ -1165,9 +1188,24 @@ def _grouped_linear_graph_safe_backward(
 
     dgrad = None
     if args.requires_dgrad:
-        for weight in weight_tensors:
-            if isinstance(weight, QuantizedTensorStorage):
-                weight.update_usage(columnwise_usage=True)
+        if dequantized_backward:
+            if args.single_grouped_weight:
+                if (
+                    isinstance(weights_for_gemm, GroupedTensorStorage)
+                    and weights_for_gemm.quantizer is not None
+                ):
+                    weights_for_gemm = tex.group_dequantize(
+                        weights_for_gemm, TE_DType[args.activation_dtype]
+                    )
+            else:
+                weights_for_gemm = [
+                    _GroupedLinear._maybe_dequantize(weight, args.activation_dtype)
+                    for weight in weight_tensors
+                ]
+        else:
+            for weight in weight_tensors:
+                if isinstance(weight, QuantizedTensorStorage):
+                    weight.update_usage(columnwise_usage=True)
         dgrad = _GroupedLinear._validate_or_alloc_output(
             args.dgrad_out,
             dy_2d.size(0),
@@ -1252,8 +1290,15 @@ def _grouped_linear_graph_safe_backward(
             if not getattr(args, "origin_weights_overwrite_main_grad", False)
             else False
         )
+        activation_dtype = args.activation_dtype
 
         def grouped_gemm_wgrad(inputmats, grad_output_mats, grad_weights):
+            if (
+                dequantized_backward
+                and isinstance(inputmats, GroupedTensorStorage)
+                and inputmats.quantizer is not None
+            ):
+                inputmats = tex.group_dequantize(inputmats, TE_DType[activation_dtype])
             general_grouped_gemm_for_grouped_tensor(
                 inputmats,
                 grad_output_mats,
@@ -1577,8 +1622,14 @@ class _GroupedLinear(torch.autograd.Function):
             ctx.use_grouped_tensor_path = True
             ctx.inp_shape = fwd_args.inp.shape
             ctx.backward_objects = bwd_args
-            if fwd_args.fp8 and requires_grad(
-                fwd_args.inp, fwd_args.weights[0], fwd_args.biases[0] if fwd_args.biases else None
+            if (
+                fwd_args.fp8
+                and fwd_args.backward_override is None
+                and requires_grad(
+                    fwd_args.inp,
+                    fwd_args.weights[0],
+                    fwd_args.biases[0] if fwd_args.biases else None,
+                )
             ):
                 bwd_args.reduce_and_update_bwd_fp8_tensors = (
                     FP8GlobalStateManager.is_first_fp8_module()

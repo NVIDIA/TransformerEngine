@@ -956,8 +956,8 @@ py::object dequantize(const py::handle &input, transformer_engine::DType otype) 
 }
 
 py::object group_dequantize(const py::handle &input, transformer_engine::DType otype) {
-  using namespace pybind11::literals;
   init_extension();
+  NVTE_CHECK(!input.attr("quantizer").is_none(), "Grouped dequantization requires a quantizer.");
 
   // Extract fields from the Python GroupedTensor.
   const auto num_tensors = input.attr("num_tensors").cast<size_t>();
@@ -965,7 +965,6 @@ py::object group_dequantize(const py::handle &input, transformer_engine::DType o
   const auto logical_first_dim = logical_shape_py[0].cast<size_t>();
   const auto logical_last_dim = logical_shape_py[1].cast<size_t>();
   const std::vector<size_t> logical_shape = {logical_first_dim, logical_last_dim};
-  const auto &quantizer = convert_quantizer(input.attr("quantizer"));
 
   // Extract optional tensor attributes.
   auto get_optional_tensor = [&input](const char *name) -> std::optional<at::Tensor> {
@@ -973,10 +972,6 @@ py::object group_dequantize(const py::handle &input, transformer_engine::DType o
     if (attr.is_none()) return std::nullopt;
     return attr.cast<at::Tensor>();
   };
-  auto rowwise_data = get_optional_tensor("rowwise_data");
-  auto columnwise_data = get_optional_tensor("columnwise_data");
-  auto rowwise_scale_inv = get_optional_tensor("scale_inv");
-  auto columnwise_scale_inv = get_optional_tensor("columnwise_scale_inv");
   auto first_dims = get_optional_tensor("first_dims");
   auto last_dims = get_optional_tensor("last_dims");
   auto tensor_offsets = get_optional_tensor("tensor_offsets");
@@ -984,51 +979,54 @@ py::object group_dequantize(const py::handle &input, transformer_engine::DType o
   // Early-return for empty input.
   if (logical_first_dim == 0 || logical_last_dim == 0) {
     NoneQuantizer q{py::none()};
+    q.columnwise_usage = false;
     auto [out_cpp, out_py] =
         q.create_grouped_tensor(num_tensors, logical_shape, otype, py::none(), first_dims,
                                 last_dims, tensor_offsets, logical_first_dim, logical_last_dim);
     return py::reinterpret_borrow<py::object>(out_py);
   }
 
-  // Build input GroupedTensorWrapper.
-  // Data tensors are stored as flat 1D buffers; use the quantizer's dtype
-  // (e.g. kFloat8E4M3) rather than the raw tensor scalar_type (uint8).
-  const NVTEScalingMode scaling_mode = quantizer->get_scaling_mode();
-  py::object py_scale_dtype = input.attr("scale_inv_dtype");
-  const std::optional<DType> scale_dtype = py_scale_dtype.cast<std::optional<DType>>();
-  auto input_cpp = GroupedTensorWrapper(num_tensors, logical_shape, scaling_mode);
-  if (rowwise_data.has_value()) {
-    input_cpp.set_rowwise_data(rowwise_data->data_ptr(), quantizer->dtype,
-                               std::vector<size_t>{static_cast<size_t>(rowwise_data->numel())});
-    if (rowwise_scale_inv.has_value()) {
-      NVTE_CHECK(scale_dtype, "Could not deduce scale dtype");
-      input_cpp.set_rowwise_scale_inv(rowwise_scale_inv->data_ptr(), *scale_dtype,
-                                      getTensorShape(*rowwise_scale_inv));
+  auto input_cpp = detail::GroupedTensorFromPyTorchGroupedTensor(input);
+  if (input_cpp.scaling_mode() == NVTE_BLOCK_SCALING_1D ||
+      input_cpp.scaling_mode() == NVTE_BLOCK_SCALING_2D) {
+    input_cpp.set_with_gemm_swizzled_scales(false);
+  }
+  if (input_cpp.scaling_mode() == NVTE_NVFP4_1D_SCALING) {
+    NVTE_CHECK(!input.attr("nvfp4_use_4over6").cast<bool>(),
+               "Grouped NVFP4 dequantization does not support 4over6.");
+    const int nvfp4_e4m3_max = input.attr("nvfp4_e4m3_max").cast<int>();
+    if (nvfp4_e4m3_max != 0) {
+      const auto scale_dtype = input.attr("scale_inv_dtype").cast<std::optional<DType>>();
+      bool full_scale_max = scale_dtype == DType::kFloat8E4M3 &&
+                            nvfp4_e4m3_max == static_cast<int>(TypeInfo<fp8e4m3>::max_finite_value);
+#if CUDA_VERSION >= 13040
+      full_scale_max |= scale_dtype == DType::kFloat8UE5M3 &&
+                        nvfp4_e4m3_max == static_cast<int>(TypeInfo<fp8ue5m3>::max_finite_value);
+#endif
+      NVTE_CHECK(full_scale_max,
+                 "Grouped NVFP4 dequantization requires the full maximum of the scale dtype.");
     }
-  }
-  if (columnwise_data.has_value()) {
-    input_cpp.set_columnwise_data(
-        columnwise_data->data_ptr(), quantizer->dtype,
-        std::vector<size_t>{static_cast<size_t>(columnwise_data->numel())});
-    if (columnwise_scale_inv.has_value()) {
-      NVTE_CHECK(scale_dtype, "Could not deduce scale dtype");
-      input_cpp.set_columnwise_scale_inv(columnwise_scale_inv->data_ptr(), *scale_dtype,
-                                         getTensorShape(*columnwise_scale_inv));
+
+    // Common grouped dequantization validates logical element counts. Each storage byte
+    // contains two FP4 elements.
+    auto rowwise_data = input_cpp.get_rowwise_data();
+    if (rowwise_data.data_ptr != nullptr) {
+      rowwise_data.shape.data[0] *= 2;
+      input_cpp.set_rowwise_data(rowwise_data.data_ptr, static_cast<DType>(rowwise_data.dtype),
+                                 rowwise_data.shape);
     }
-  }
-  if (first_dims.has_value()) {
-    input_cpp.set_first_dims(first_dims->data_ptr(), DType::kInt64, getTensorShape(*first_dims));
-  }
-  if (last_dims.has_value()) {
-    input_cpp.set_last_dims(last_dims->data_ptr(), DType::kInt64, getTensorShape(*last_dims));
-  }
-  if (tensor_offsets.has_value()) {
-    input_cpp.set_tensor_offsets(tensor_offsets->data_ptr(), DType::kInt64,
-                                 getTensorShape(*tensor_offsets));
+    auto columnwise_data = input_cpp.get_columnwise_data();
+    if (columnwise_data.data_ptr != nullptr) {
+      columnwise_data.shape.data[0] *= 2;
+      input_cpp.set_columnwise_data(columnwise_data.data_ptr,
+                                    static_cast<DType>(columnwise_data.dtype),
+                                    columnwise_data.shape);
+    }
   }
 
   // Create output GroupedTensor using NoneQuantizer.
   NoneQuantizer q{py::none()};
+  q.columnwise_usage = false;
   auto [out_cpp, out_py] =
       q.create_grouped_tensor(num_tensors, logical_shape, otype, py::none(), first_dims, last_dims,
                               tensor_offsets, logical_first_dim, logical_last_dim);
