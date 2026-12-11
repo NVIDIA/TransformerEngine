@@ -2643,7 +2643,7 @@ def test_te_modules_fake_matches_real(monkeypatch, case, dtype, bias, fp8_recipe
         fake_impl = getattr(module, f"_{module_name}_{direction}_fake")
 
         def wrapper(args):
-            spec_args = _spec_view(args, _parse_arg_type(type(args)).tensor_field_names())
+            spec_args = _spec_view(args, _parse_arg_type(type(args)).tensor_field_names)
             # Fake execution may change quantizer usage; leave the real invocation untouched.
             spec_args = dataclasses.replace(
                 spec_args,
@@ -2717,7 +2717,7 @@ def test_te_layernorm_mlp_fake_gathered_output(
             tp_size=2,
             return_layernorm_output_gathered=gathered,
         )
-        spec_args = _spec_view(args, _parse_arg_type(type(args)).tensor_field_names())
+        spec_args = _spec_view(args, _parse_arg_type(type(args)).tensor_field_names)
         expected = module._layernorm_mlp_forward_fake(spec_args)
         actual = real_impl(args)
         for spec, tensor in zip(expected[:2], actual[:2]):
