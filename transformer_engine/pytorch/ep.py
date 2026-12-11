@@ -108,8 +108,9 @@ _OVERLAP_COMM_SMS = 24
 # recv-token total instead of a fixed recv_capacity_per_rank.
 _EAGER = False
 _BOOTSTRAP_SETTINGS: Optional[dict[str, object]] = None
-# Symm-mem data and scale buffers the overlapped MoE ops quantize their MXFP8 dispatch inputs into.
-_SYM_DISPATCH_BUFFERS: Optional[MXFP8TensorStorage] = None
+# Flat (1-D) uint8 symm-mem data and scale buffers the overlapped MoE ops quantize their MXFP8
+# dispatch inputs into. Allocated once; reshaped per input shape in _dispatch_window_view.
+_SYM_DISPATCH_BUFFERS: Optional[tuple[torch.Tensor, torch.Tensor]] = None
 # Input shape and dtype, and storage, of the last input quantized into _SYM_DISPATCH_BUFFERS.
 _SYM_DISPATCH_VIEW: Optional[tuple[tuple[torch.Size, torch.dtype], MXFP8TensorStorage]] = None
 
@@ -1195,9 +1196,11 @@ def _alloc_io(shape, dtype: torch.dtype, device, zero_copy: bool) -> torch.Tenso
     return torch.empty(*shape, dtype=dtype, device=device)
 
 
-def _get_or_create_dispatch_window(device, quantizer: "Quantizer") -> Optional[MXFP8TensorStorage]:
-    """Symm-mem rowwise storage of one dispatch input quantized by ``quantizer``, or None without
-    symm-mem support. Allocated collectively on first use and shared by every layer and
+def _get_or_create_dispatch_window(
+    device, quantizer: "Quantizer"
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """Flat symm-mem data and scale buffers for one dispatch input quantized by ``quantizer``, or
+    None without symm-mem support. Allocated collectively on first use and shared by every layer and
     direction, so the EP calls of the group must share one stream."""
     global _SYM_DISPATCH_BUFFERS
     from .tensor.mxfp8_tensor import MXFP8Quantizer
@@ -1222,9 +1225,8 @@ def _get_or_create_dispatch_window(device, quantizer: "Quantizer") -> Optional[M
             (data_bytes + math.prod(scale_shape),), torch.uint8, _EP_GROUP, device=device
         )
         mark_not_offload(window)
-        _SYM_DISPATCH_BUFFERS = _mxfp8_storage(
-            (window[:data_bytes], window[data_bytes:]), shape, quantizer
-        )
+        # The slices are 1-D and contiguous by construction; _dispatch_window_view reshapes them.
+        _SYM_DISPATCH_BUFFERS = (window[:data_bytes], window[data_bytes:])
     return _SYM_DISPATCH_BUFFERS
 
 
@@ -1234,7 +1236,7 @@ def _dispatch_window_view(shape, dtype, quantizer: "MXFP8Quantizer") -> MXFP8Ten
     global _SYM_DISPATCH_VIEW
     key = (shape, dtype)
     if _SYM_DISPATCH_VIEW is None or _SYM_DISPATCH_VIEW[0] != key:
-        storage = _mxfp8_storage(_buffers(_SYM_DISPATCH_BUFFERS), shape, quantizer, dtype)
+        storage = _mxfp8_storage(_SYM_DISPATCH_BUFFERS, shape, quantizer, dtype)
         _SYM_DISPATCH_VIEW = (key, storage)
     return _SYM_DISPATCH_VIEW[1]
 
@@ -1242,15 +1244,9 @@ def _dispatch_window_view(shape, dtype, quantizer: "MXFP8Quantizer") -> MXFP8Ten
 def _mxfp8_storage(
     buffers, shape, quantizer: "MXFP8Quantizer", fake_dtype=None
 ) -> MXFP8TensorStorage:
-    """Rowwise MXFP8 storage of ``shape`` at the start of ``buffers``, a pair of uint8 data and
-    scale buffers, in the layout of ``quantizer``. It holds no quantizer."""
+    """Rowwise MXFP8 storage of ``shape`` over the flat uint8 data and scale ``buffers``, in the
+    layout of ``quantizer``. It holds no quantizer."""
     data, scales = buffers
-    for name, buf in (("data", data), ("scale", scales)):
-        if buf.dtype != torch.uint8 or not buf.is_contiguous():
-            raise ValueError(f"MXFP8 {name} output buffer must be a contiguous uint8 tensor.")
-    if data.device != scales.device:
-        raise ValueError("MXFP8 data and scale output buffers must be on the same device.")
-    data, scales = data.view(-1), scales.view(-1)
     scale_shape = quantizer.get_scale_shape(shape, False)
     if data.numel() < math.prod(shape) or scales.numel() < math.prod(scale_shape):
         raise ValueError(f"MXFP8 output buffers too small for {tuple(shape)}.")
@@ -1264,11 +1260,6 @@ def _mxfp8_storage(
         False,
         fake_dtype=fake_dtype,
     )
-
-
-def _buffers(storage: MXFP8TensorStorage) -> tuple[torch.Tensor, torch.Tensor]:
-    """The rowwise data and scale buffers of a storage."""
-    return storage._rowwise_data, storage._rowwise_scale_inv
 
 
 def quantize_for_ep(
