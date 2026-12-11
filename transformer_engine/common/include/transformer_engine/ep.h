@@ -66,12 +66,8 @@ typedef struct {
   /*! Recv overflow policy. Nonzero drops tokens past max_recv_tokens_per_rank
    *  and continues; 0 (default) traps. Not supported in eager mode. */
   int drop_on_overflow;
-  /*! Nonzero makes EP outputs reproducible: group creation uses the scan metadata exchange,
-   *  which fixes the token delivery order, and nvte_ep_combine_gemm_bwd writes the routing-weight
-   *  gradient in a fixed summation order, at the cost of a scratch of one FP32 slot per row and
-   *  output tile and a reduce kernel. 0 (default) allows faster nondeterministic ordering and
-   *  adds the gradient atomically. The deterministic gradient errors on a GEMM kernel that has
-   *  no such mode; it never falls back. */
+  /*! Nonzero makes EP outputs and gradients reproducible (with a slight performance overhead);
+   *  0 (default) allows nondeterministic token delivery and accumulation order. */
   int deterministic;
   /*! SM budget of the forward dispatch NCCL EP kernels: nvte_ep_dispatch(_v2),
    *  nvte_ep_prepare_and_dispatch. 0 (default) leaves it to NCCL EP. */

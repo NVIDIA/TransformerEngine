@@ -11,26 +11,19 @@
  *  The backward calls also compute the stage's weight gradient when weight_grad is non-null.
  *  T = tokens this rank dispatches; row-sized tensors have recv_capacity rows.
  *
- *    entry                      GEMMs                          EP call       SMs of the EP call
- *    nvte_ep_dispatch_gemm_fwd  FC1 + SwiGLU                   dispatch      dispatch_fwd_num_sms
- *    nvte_ep_combine_gemm_fwd   FC2                            combine       combine_fwd_num_sms
- *    nvte_ep_combine_gemm_bwd   FC2 dgrad + SwiGLU bwd, wgrad  dispatch bwd  dispatch_bwd_num_sms
- *    nvte_ep_dispatch_gemm_bwd  FC1 dgrad, wgrad               combine bwd   combine_bwd_num_sms
- *
  *  Overlap (see each call's Schedule):
  *    - Dispatch side: the dispatch leads, signaling each row tile; the GEMM consumes tiles beside
- *      it (head), then runs its remaining tiles on all SMs once the dispatch frees its own (tail).
- *    - Combine side: the GEMM leads and publishes hidden-column chunks; the combine pushes each
- *      chunk as it is ready. With a weight gradient, the FC1 backward combine instead overlaps the
- *      weight gradient.
- *    - Each backward call overlaps the reverse of its forward's transfer (EP call column): the
- *      FC2 backward with a dispatch backward, the FC1 backward with a combine backward.
+ *      it (head), then a tail or weight gradient joins on the SMs the dispatch frees.
+ *    - Combine side: the GEMM leads and publishes hidden-column chunks; once chunk 0 is ready,
+ *      the combine pushes each chunk beside the remaining GEMM chunks. With a weight gradient,
+ *      the FC1 backward combine instead overlaps the weight gradient.
+ *    - Each backward call overlaps the reverse of its forward's transfer: the FC2 backward with a
+ *      dispatch backward, the FC1 backward with a combine backward.
  *
  *  Requirements (all calls):
  *    - SM 10.0, 10.3 or 10.7; EP within one NVLink domain; zero_copy off.
  *    - dispatch_output_per_expert_alignment is 256.
- *    - nvidia-cudnn-frontend 1.35.0 or newer with the EP grouped GEMM kernels, and the
- *      nvidia-cutlass-dsl backend.
+ *    - The CuTeDSL backend with the EP grouped GEMM kernels.
  *    - NCCL EP runtime 0.3.0 or newer, for signaling.
  *    - recv_tokens_per_expert, expert_token_offsets and total_recv_tokens are int64.
  *    - MXFP8: hidden_dim a multiple of 512, ffn_dim a multiple of 256.
@@ -83,18 +76,16 @@ typedef struct {
  *  Per expert slab e:
  *
  *      gemm_out = recv_tokens @ weight[e]^T
- *      act_out  = silu(gate) * up * recv_topk_weights   (BF16)
- *      act_out  = silu(gate) * up                       (MXFP8; nvte_ep_combine_gemm_fwd applies
- *                                                        the routing weights)
+ *      act_out  = swiglu(gemm_out) * recv_topk_weights   (BF16)
+ *      act_out  = swiglu(gemm_out)                       (MXFP8; nvte_ep_combine_gemm_fwd applies
+ *                                                         the routing weights)
  *
- *  gate and up are the halves of gemm_out, paired as overlap_cfg->glu_gate_then_up selects. With
- *  MXFP8, tokens, recv_tokens, weight and act_out are MXFP8.
+ *  With MXFP8, tokens, recv_tokens, weight and act_out are MXFP8.
  *
  *  Schedule (time --->; the dispatch runs on dispatch_fwd_num_sms SMs and signals each row tile):
  *      dispatch   |--- deliver tiles ---|
- *      FC1+SwiGLU |--- head ------------|--- tail ---|
- *  The head runs on the SMs the dispatch leaves free, as tiles arrive; the tail runs the rest on all
- *  SMs after the dispatch ends.
+ *      FC1+SwiGLU |--- head (other SMs) -------------------------|
+ *                 |                     |--- tail (freed SMs) ---|
  *
  *  \param[in,out] handle_mem            uint8 routing-state buffer.
  *  \param[in]     topk_idx               [T, top_k] int32 or int64 routing indices.
@@ -140,15 +131,14 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
  *
  *  Per expert slab e:
  *
- *      expert_out = (gemm_in @ weight[e]^T) * recv_topk_weights
+ *      expert_out = gemm_in @ weight[e]^T                       (BF16, recv_topk_weights == NULL)
+ *      expert_out = (gemm_in @ weight[e]^T) * recv_topk_weights (MXFP8, recv_topk_weights != NULL)
  *      result     = unweighted sum of each token's top_k expert_out rows
  *
- *  BF16 passes null recv_topk_weights: gemm_in already carries them.
- *
- *  Schedule (time --->; FC2 publishes hidden-column chunks; the combine pushes each on
- *  combine_fwd_num_sms SMs):
- *      FC2     |--- head ---------------|
- *      combine |--- push chunks -----------|
+ *  Schedule (time --->; FC2 runs chunk 0 on all SMs, then frees combine_fwd_num_sms SMs for the
+ *  combine to push ready chunks):
+ *      FC2     |--- chunk 0 (all SMs) ---|--- other SMs -------|
+ *      combine |                         |--- push chunks ---------|
  *
  *  \param[in,out] handle_mem            uint8 routing-state buffer.
  *  \param[in]     gemm_in                [recv_capacity, ffn_dim] act_out of
@@ -177,20 +167,26 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *         dispatch.
  *
  *  The backward dispatch scatters grad_result to the expert rows as grad_expert_out (dy). Over
- *  expert e's rows, with W2 its forward weight, gate and up the halves of gemm_out (paired as
- *  overlap_cfg->glu_gate_then_up selects) and wgrad_input the route-weighted activation:
+ *  expert e's rows, with W2 its forward weight and wgrad_input the route-weighted activation:
  *
  *      grad_gemm_out          = swiglu_bwd(gemm_out, (dy @ W2) * recv_topk_weights)
- *      grad_recv_topk_weights = sum((dy @ W2) * silu(gate) * up, over ffn)    one value per row
+ *      grad_recv_topk_weights = sum((dy @ W2) * swiglu(gemm_out), over ffn)   one value per row
  *      weight_grad[e]         = dy^T @ wgrad_input                            [hidden_dim, ffn_dim]
  *
- *  In a deterministic group grad_recv_topk_weights is summed in a fixed order (bitwise
- *  reproducible; extra workspace and a reduce kernel), else atomically.
+ *  Deterministic mode requires additional workspace.
  *
  *  Schedule (time --->; the backward dispatch runs on dispatch_bwd_num_sms SMs and signals each dY
  *  row tile):
- *      bwd dispatch |--- deliver tiles ---|
- *      dGLU         |--- head ------------|--- tail ---|
+ *      BF16:
+ *          bwd dispatch |--- deliver tiles ---|
+ *          dGLU         |--- other SMs ------------|
+ *          FC2 wgrad    |                     |--- freed SMs -> all SMs ---|
+ *      MXFP8:
+ *          bwd dispatch |--- deliver tiles ---|
+ *          dGLU         |--- head (other SMs) -------------------|
+ *                       |                     |--- tail (freed) -|
+ *          requant                                               |--- all SMs ---|
+ *          FC2 wgrad                                                             |--- all SMs ---|
  *
  *  \param[in,out] handle_mem             uint8 routing-state buffer.
  *  \param[in]     grad_result            [T, hidden_dim] gradient of result.
@@ -200,8 +196,9 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *  \param[in]     gemm_out               [recv_capacity, 2 * ffn_dim] gemm_out of
  *                                        nvte_ep_dispatch_gemm_fwd.
  *  \param[in]     recv_topk_weights      [recv_capacity] float32 per-row routing weights.
- *  \param[in]     expert_token_offsets   [num_local_experts + 1] expert layout of
- *                                        nvte_ep_dispatch_gemm_fwd.
+ *  \param[in]     expert_token_offsets   [num_local_experts + 1] int64 expert layout from
+ *                                        nvte_ep_dispatch_gemm_fwd; expert_token_offsets[1:]
+ *                                        must start 16-byte aligned.
  *  \param[in]     weight                 [num_local_experts, hidden_dim, ffn_dim] forward weights.
  *  \param[in]     wgrad_input            [recv_capacity, ffn_dim] bfloat16 act_out of
  *                                        nvte_ep_dispatch_gemm_fwd, or MXFP8 act_out of this
@@ -252,24 +249,25 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
  *  The backward combine returns grad_recv_tokens as grad_tokens and grad_recv_topk_weights as
  *  grad_topk_weights to the source ranks.
  *
- *  Schedule with weight_grad (time --->; the combine runs on combine_bwd_num_sms SMs after the FC1
- *  dgrad and overlaps the wgrad):
+ *  Schedule with weight_grad (time --->; MXFP8 requants wgrad_input first; the combine runs on
+ *  combine_bwd_num_sms SMs after FC1 dgrad and overlaps FC1 wgrad):
  *      FC1 dgrad |--- all SMs ---|
  *      combine   |               |--- grad_tokens, grad_topk_weights ---|
  *      FC1 wgrad |               |--- other SMs ------------------------|
  *
- *  Schedule without weight_grad (time --->; the FC1 dgrad publishes hidden-column chunks; the
- *  combine pushes each on combine_bwd_num_sms SMs):
- *      FC1 dgrad |--- other SMs ------------------------|
- *      combine   |--- grad_tokens, grad_topk_weights -----|
+ *  Schedule without weight_grad (time --->; FC1 dgrad publishes hidden-column chunks; the combine
+ *  pushes each on combine_bwd_num_sms SMs once ready):
+ *      FC1 dgrad |--- chunk 0 (other SMs) ---|--- other SMs -------------------|
+ *      combine   |                           |--- grad_tokens, grad_topk_weights ---|
  *
  *  \param[in,out] handle_mem            uint8 routing-state buffer.
  *  \param[in]     grad_gemm_out          [recv_capacity, 2 * ffn_dim] from
  *                                        nvte_ep_combine_gemm_bwd; MXFP8 with weight_grad: also
  *                                        columnwise.
  *  \param[in]     grad_recv_topk_weights [recv_capacity] float32 from nvte_ep_combine_gemm_bwd.
- *  \param[in]     expert_token_offsets   [num_local_experts + 1] expert layout of
- *                                        nvte_ep_dispatch_gemm_fwd.
+ *  \param[in]     expert_token_offsets   [num_local_experts + 1] int64 expert layout from
+ *                                        nvte_ep_dispatch_gemm_fwd; expert_token_offsets[1:]
+ *                                        must start 16-byte aligned.
  *  \param[in]     weight                 [num_local_experts, 2 * ffn_dim, hidden_dim] forward
  *                                        weights.
  *  \param[in,out] wgrad_input            [recv_capacity, hidden_dim] recv_tokens of
@@ -306,7 +304,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
  *  \param[in] hidden_dim        Hidden size.
  *  \param[in] ffn_dim           Expert FFN size.
  *  \param[in] num_local_experts Experts held by this rank.
- *  \param[in] recv_capacity     Rows of the receive buffers.
+ *  \param[in] recv_capacity     Receive capacity in tokens (rows of the receive buffers).
  *  \param[in] with_weight_grad  Nonzero to fit the backward weight-gradient workspace.
  *  \param[in] mxfp8             Nonzero for MXFP8 operands instead of bfloat16.
  *  \param[in] layer_cfg         Per-layer EP configuration.

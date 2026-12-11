@@ -8,13 +8,14 @@
 [rows,n] and ``weight_grad`` [experts,m,n] written or added to.
 
 Operands:
-- BF16: ``grad`` and ``x`` BF16.
+- BF16: ``grad`` and ``x`` BF16, plus ``signal`` [rows // signal_unit_tokens] int32 when
+  ``signal_unit_tokens > 0``.
 - MXFP8: ``grad`` and ``x`` columnwise E4M3 with GEMM-swizzled columnwise scales.
 - Both: ``weight_grad`` BF16 or FP32, ``expert_row_ends`` [experts] int64, ``workspace`` uint8,
-  stream.
+  ``counter`` [1] int32, stream.
 
-Schedule: each launch is a persistent grid that claims output tiles from an atomic counter in
-``workspace``, so launches sharing one workspace split the tiles across SMs. It lets the kernel
+Schedule: each launch is a persistent grid that claims output tiles from ``counter`` (in
+``workspace``), so launches sharing ``counter`` split the tiles across SMs. It lets the kernel
 behind it start early and is a programmatic dependent of the kernel before it, except a BF16
 launch that waits for that kernel, which starts once it completes.
 """

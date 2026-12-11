@@ -2,9 +2,9 @@
 #
 # See LICENSE for license information.
 
-"""Timing harness for the overlapped MoE op (FusedMoE), forward and backward, uncaptured (eager)
-and under CUDA-graph replay, both with the same fixed EP receive capacity. Launch with torchrun,
-one process per GPU:
+"""Timing harness for the overlapped MoE op (FusedMoE), forward and backward, in uncaptured
+PyTorch execution (``--mode eager``) and under CUDA-graph replay (``--mode graph``), both with a
+fixed ``recv_capacity_per_rank``. Launch with torchrun, one process per GPU:
 
     NVTE_MOE_OVERLAP=1 \\
         torchrun --standalone --nproc-per-node=4 bench_moe_overlap.py --precision bf16

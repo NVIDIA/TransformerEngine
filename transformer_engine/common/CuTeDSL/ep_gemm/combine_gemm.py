@@ -18,8 +18,7 @@ Operands:
 Signals:
 - ``signal[u] = u`` once columns ``[u * n_chunk, (u + 1) * n_chunk)`` of ``d`` are final; the
   caller sets ``signal[]`` to -1 before each launch.
-- With ``n_chunk`` 0 the GEMM publishes nothing and runs in the stock tile order; its workspace
-  ends in one flag word the caller sets.
+- With ``n_chunk`` 0 the GEMM publishes nothing and runs in the stock tile order.
 """
 
 import functools

@@ -72,14 +72,14 @@ class FusedMoE(FusedOperation):
         alternating blocks of 32) or of ``None`` (the gate rows then the up rows, which needs an
         FFN size multiple of 128).
       - Contiguous forward inputs.
-      - EP within one NVLink domain.
+      - EP within one NVLink domain, with ``zero_copy=False``.
       - The FC1 weight frozen on every rank of the EP group or on none.
       - ``EpConfig`` ``alignment`` of 256, with the receive capacity a multiple of 256.
       - Recipe of none or ``MXFP8BlockScaling``, with an EP transport of the same precision.
 
     Notes:
       - With the overlap enabled (``NVTE_MOE_OVERLAP=1``), a ``Sequential`` of these ops whose
-        static settings do not meet the requirements warns with the reason and runs unfused. A
+        static settings do not meet the requirements warns once with the reason and runs unfused. A
         noncontiguous input still raises when the op runs.
       - The calls of an EP group must run on one CUDA stream.
       - With a fixed receive capacity the op can be captured in a CUDA graph after a warmup call;
@@ -89,7 +89,8 @@ class FusedMoE(FusedOperation):
         ``MXFP8BlockScaling`` the GEMMs and the EP transport run in MXFP8 and the routing weights
         scale the second GEMM's output. Their gradient goes to the dispatch's ``topk_weights``
         either way.
-      - The weights are prepared for the GEMMs (quantized to MXFP8) at each forward.
+      - The weights are prepared for the GEMMs at each forward (under ``MXFP8BlockScaling``, BF16
+        weights are quantized and MXFP8 weight scales are swizzled).
     """
 
     @classmethod
@@ -365,7 +366,7 @@ class _BackwardInputs(NamedTuple):
 
 
 class _Bf16Operands:
-    """Operands of the forward GEMM calls with BF16 GEMMs and EP transport."""
+    """Forward and backward GEMM and EP transport operands for BF16."""
 
     # Positions in the saved row tensors: the inputs of the FC1 and FC2 weight gradients, which a
     # frozen weight does not need, and the activations CPU offload takes.
@@ -433,7 +434,7 @@ class _Bf16Operands:
 
 
 class _MXFP8Operands:
-    """Operands of the forward GEMM calls with MXFP8 GEMMs and EP transport."""
+    """Forward and backward GEMM and EP transport operands for MXFP8."""
 
     fc1_wgrad_inputs = (0, 1)
     fc2_wgrad_inputs = ()

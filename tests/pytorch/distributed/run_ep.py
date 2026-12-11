@@ -1814,9 +1814,9 @@ class TestMoeEpSequential(_EpTestCase):
     @_mxfp8_align_test
     @_overlap_test
     def test_moe_overlap_op(self):
-        """The fused MoE op matches the same ops run unfused in output and every gradient, also
-        when tokens overflow the capacity, in BF16 and under MXFP8 transport. Skipped where the
-        overlapped GEMMs cannot run."""
+        """The fused MoE op matches the same ops run unfused in output, every gradient, and
+        published receive counts, also when tokens overflow the capacity, in BF16 and under MXFP8
+        transport. Skipped where the overlapped GEMMs cannot run."""
         for recipe in _overlap_recipes():
             self._check_moe_overlap_op(recipe)
 
@@ -1968,7 +1968,7 @@ class TestMoeEpSequential(_EpTestCase):
     @staticmethod
     def _moe_fusion(fused):
         """Context in which the fuser may select FusedMoE, or runs with the overlap off so that
-        the MoE ops stay unfused instead of raising."""
+        the MoE ops stay unfused."""
         from transformer_engine.pytorch.ops.fused import moe_overlap
 
         if fused:

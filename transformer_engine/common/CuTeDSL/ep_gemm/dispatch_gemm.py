@@ -320,7 +320,8 @@ def _optional_rows_view(t, rows, cols):
 
 def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
     """MXFP8 FC2 data gradient with the columnwise forward weight [experts, k, n] read N-major,
-    SwiGLU backward in the epilogue, and the forward activation recomputed columnwise."""
+    SwiGLU backward in the epilogue, and the forward activation recomputed columnwise when
+    requested."""
     kernel, (rows, k, n, experts, num_clusters), tail = _prologue(cfg)
     n_slots = _dprob_slots_per_row(n) if cfg.deterministic else 1
 
