@@ -20,7 +20,7 @@ from typing import Optional
 
 import cutlass
 from cutlass import cute
-from cutlass import Boolean, Float32, Int32
+from cutlass import Boolean, Float32, Int32, Int64
 from cutlass.utils import HardwareInfo
 from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 import tvm_ffi
@@ -67,6 +67,20 @@ def grouped_tma_metadata_offsets(num_tensors: Int32):
     rows = NUM_TENSORMAPS * count * INT64_PER_TENSORMAP
     stride = cute.ceil_div(count, WORKSPACE_ALIGNMENT_INT64) * WORKSPACE_ALIGNMENT_INT64
     return rows, rows + stride, rows + 2 * stride
+
+
+@cute.jit
+def find_tensor_from_offsets(mOffsets: cute.Tensor, num_tensors: Int32, offset: Int64) -> Int32:
+    """Index of the tensor whose element range holds `offset` (find_tensor_from_offsets)."""
+    low = Int32(1)
+    hi = Int32(num_tensors)
+    while low < hi:
+        mid = low + (hi - low) // 2
+        if Int64(mOffsets[mid]) <= offset:
+            low = mid + 1
+        else:
+            hi = mid
+    return low - 1
 
 
 class MXFP8GroupQuantizeConfig:
