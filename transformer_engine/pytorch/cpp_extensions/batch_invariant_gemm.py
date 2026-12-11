@@ -35,12 +35,7 @@ def batch_invariant_mm(a, b, bias=None):
     """Compute BF16 [M,K] @ [K,N], with optional BF16 column bias."""
     if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[0]:
         raise ValueError("Expected [M,K] and [K,N] operands")
-    if (
-        not a.is_cuda
-        or b.device != a.device
-        or a.dtype != torch.bfloat16
-        or b.dtype != a.dtype
-    ):
+    if not a.is_cuda or b.device != a.device or a.dtype != torch.bfloat16 or b.dtype != a.dtype:
         raise ValueError("Expected BF16 operands on one CUDA device")
     m, k = a.shape
     n = b.shape[1]
