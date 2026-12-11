@@ -28,8 +28,10 @@ register_backward_fusion(BackwardLinearScale.fuse_backward_ops)
 register_backward_fusion(BackwardActivationBias.fuse_backward_ops)
 register_backward_fusion(BackwardAddRMSNorm.fuse_backward_ops)
 
-# Import experimental fusions
-# Note: Registration logic is non-trivial, so submodule handles it internally.
+# Experimental fusions. These modules self-register their joint forward-backward fusions at import
+# with prepend=True, so import order sets their priority: moe_overlap is imported last so FusedMoE
+# runs before the grouped-MLP fusions and claims the whole dispatch-to-combine window, which
+# otherwise the grouped-MLP fusion would split at its inner GEMM and activation.
 from .grouped_mlp import (  # pylint: disable=wrong-import-position
     GroupedMLP_CuTeGEMMGLU,
     GroupedMLP_CuTeGEMMUnary,
