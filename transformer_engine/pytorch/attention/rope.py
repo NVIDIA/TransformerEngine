@@ -6,6 +6,7 @@
 Rotary Position Embedding implementation of different types along with helper functions
 """
 from functools import lru_cache
+import math
 from typing import Optional, Tuple, Union, List
 import torch
 
@@ -23,6 +24,12 @@ __all__ = [
     "build_dsv4_rope_tables",
     "apply_dsa_rope",
     "apply_dsa_rope_eager",
+    "build_mla_rope_tables",
+    "apply_mla_rope_q",
+    "apply_mla_rope_kv",
+    "apply_mla_rope",
+    "yarn_mscale",
+    "yarn_concentration_factor",
 ]
 
 
@@ -824,8 +831,7 @@ def apply_dsa_rope(x, cos, sin, cu_seqlens=None, *, allow_inplace=False):
 
 
 # MLA adapters from Megatron-LM fused_mla_yarn_rope_apply.py.
-# The default tables use plain RoPE (base=10000), not YaRN scaling.
-# Unlike DSA, these SBHD adapters convert interleaved input to split-half output.
+# Unlike DSA, these adapters convert interleaved input to split-half output.
 
 
 _MLA_HEAD_DIM_ROPE = 64
@@ -834,17 +840,102 @@ _MLA_HEAD_DIM_V = 128
 _MLA_ROTARY_BASE = 10000
 
 
+def _is_power_of_two(value: int) -> bool:
+    return value > 0 and value & (value - 1) == 0
+
+
+def _yarn_correction_dim(num_rotations, dim, base, max_pos):
+    return (dim * math.log(max_pos / (num_rotations * 2 * math.pi))) / (2 * math.log(base))
+
+
+def _yarn_correction_range(beta_fast, beta_slow, dim, base, max_pos, round_to_int=True):
+    low = _yarn_correction_dim(beta_fast, dim, base, max_pos)
+    high = _yarn_correction_dim(beta_slow, dim, base, max_pos)
+    if round_to_int:
+        low, high = math.floor(low), math.ceil(high)
+    return max(low, 0), min(high, dim - 1)
+
+
+def _yarn_linear_ramp(low, high, dim, device):
+    if low == high:
+        high += 0.001
+    ramp = (torch.arange(dim, dtype=torch.float32, device=device) - low) / (high - low)
+    return torch.clamp(ramp, 0, 1)
+
+
+def yarn_mscale(scale: float, mscale: float = 1.0) -> float:
+    """YaRN attention temperature factor ``0.1 * mscale * ln(scale) + 1`` (1 for scale <= 1)."""
+    if scale <= 1:
+        return 1.0
+    return 0.1 * mscale * math.log(scale) + 1.0
+
+
+def yarn_concentration_factor(scaling_factor: float, mscale: float, mscale_all_dim: float) -> float:
+    """Factor multiplied into cos/sin tables."""
+    return yarn_mscale(scaling_factor, mscale) / yarn_mscale(scaling_factor, mscale_all_dim)
+
+
 def build_mla_rope_tables(
     seq_len: int,
     emb_dim: int = _MLA_HEAD_DIM_ROPE,
-    base: int = _MLA_ROTARY_BASE,
-    device: torch.device = None,
+    base: float = _MLA_ROTARY_BASE,
+    device: Optional[torch.device] = None,
+    scaling_factor: Optional[float] = None,
+    original_max_position_embeddings: int = 4096,
+    beta_fast: float = 32.0,
+    beta_slow: float = 1.0,
+    mscale: float = 1.0,
+    mscale_all_dim: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build FP32 duplicated-half MLA tables with plain RoPE frequencies."""
+    r"""Build cosine/sine tables for :func:`apply_mla_rope_q` and :func:`apply_mla_rope_kv`.
+
+    With :math:`d` = ``emb_dim``, row :math:`p` holds :math:`\cos\theta_{p,j}` and
+    :math:`\sin\theta_{p,j}` for :math:`j < d`, where
+    :math:`\theta_{p,j} = p\,\omega_{j \bmod d/2}` and :math:`\omega_i = \mathrm{base}^{-2i/d}`.
+    YaRN rescales :math:`\omega` and multiplies the tables by a magnitude factor.
+
+    Parameters
+    ----------
+    seq_len : int
+        Number of sequence positions.
+    emb_dim : int, default = 64
+        Positive, even number of rotary channels; excludes the non-rotary channels.
+    base : float, default = 10000
+        Base for the rotary frequencies.
+    device : torch.device, optional
+        Table device; ``None`` uses the default PyTorch device.
+    scaling_factor : float, optional
+        YaRN context-extension factor; ``None`` selects unscaled RoPE.
+    original_max_position_embeddings : int, default = 4096
+        Original context length used to determine the YaRN frequency ramp.
+    beta_fast, beta_slow : float, default = 32.0, 1.0
+        Rotation-count boundaries of the YaRN interpolation ramp.
+    mscale, mscale_all_dim : float, default = 1.0, 0.0
+        YaRN magnitude coefficients. Tables are multiplied by the ratio of
+        ``yarn_mscale(scaling_factor, mscale)`` to
+        ``yarn_mscale(scaling_factor, mscale_all_dim)``.
+
+    Returns
+    -------
+    tuple of torch.Tensor
+        Contiguous FP32 ``(cos_table, sin_table)``, each of shape
+        ``[seq_len, emb_dim]`` with duplicated halves for NeoX layout.
+    """
     inv_freq = 1.0 / (
         base ** (torch.arange(0, emb_dim, 2, dtype=torch.float32, device=device) / emb_dim)
     )
+    factor = 1.0
+    if scaling_factor is not None:
+        low, high = _yarn_correction_range(
+            beta_fast, beta_slow, emb_dim, base, original_max_position_embeddings
+        )
+        extra_mask = 1.0 - _yarn_linear_ramp(low, high, emb_dim // 2, device)
+        inv_freq = (inv_freq / scaling_factor) * (1 - extra_mask) + inv_freq * extra_mask
+        factor = yarn_concentration_factor(scaling_factor, mscale, mscale_all_dim)
     cos, sin = _build_rope_tables(seq_len, inv_freq, interleaved=False)
+    if factor != 1.0:
+        cos = cos * factor
+        sin = sin * factor
     return cos.contiguous(), sin.contiguous()
 
 
@@ -858,7 +949,13 @@ class _MLARoPEKVTriton(torch.autograd.Function):
     @staticmethod
     def forward(ctx, kv, k_pos_emb, cos, sin, head_dim_nope, head_dim_rope, head_dim_v):
         """Split SBHD KV and append shared rotated position channels to each key head."""
+        if not kv.is_contiguous():
+            kv = kv.contiguous()
         s, b, nheads, _ = kv.shape
+        if k_pos_emb.stride(-1) != 1 or (
+            k_pos_emb.dim() == 4 and k_pos_emb.stride(0) != b * k_pos_emb.stride(1)
+        ):
+            k_pos_emb = k_pos_emb.contiguous()
         total = s * b
         module = _triton_rope_module()
 
@@ -908,6 +1005,8 @@ class _MLARoPEKVTriton(torch.autograd.Function):
         cos, sin = ctx.saved_tensors
         s, b, nheads = ctx.s, ctx.b, ctx.nheads
         ndp, ndr, ndv = ctx.head_dim_nope, ctx.head_dim_rope, ctx.head_dim_v
+        dk_out = dk_out.contiguous()
+        dv_out = dv_out.contiguous()
         total = s * b
         module = _triton_rope_module()
 
@@ -944,14 +1043,35 @@ class _MLARoPEKVTriton(torch.autograd.Function):
         return d_kv, d_emb, None, None, None, None, None
 
 
+def _validate_mla_tensor_format(tensor_format: str) -> None:
+    if tensor_format not in ("sbhd", "bshd"):
+        raise ValueError(
+            f"Unsupported tensor_format: {tensor_format!r}. Expected 'sbhd' or 'bshd'."
+        )
+
+
 def _apply_mla_rope_q_with_tables(
     q: torch.Tensor,
     cos_table: torch.Tensor,
     sin_table: torch.Tensor,
     head_dim_nope: int = _MLA_HEAD_DIM_NOPE,
     head_dim_rope: int = _MLA_HEAD_DIM_ROPE,
+    tensor_format: str = "sbhd",
+    in_place: bool = False,
 ) -> torch.Tensor:
-    if _triton_rope_module() is not None:
+    _validate_mla_tensor_format(tensor_format)
+    use_triton = (
+        _triton_rope_module() is not None
+        and q.is_cuda
+        and tensor_format == "sbhd"
+        and head_dim_rope >= 2
+        and _is_power_of_two(head_dim_rope)
+    )
+    if in_place and (not use_triton or not q.is_contiguous()):
+        raise ValueError("in_place=True requires contiguous sbhd input and Triton RoPE support")
+    if in_place and torch.compiler.is_compiling():
+        raise RuntimeError("in_place=True is not supported under torch.compile")
+    if use_triton:
         return _RoPEQTriton.apply(
             q,
             cos_table,
@@ -960,9 +1080,29 @@ def _apply_mla_rope_q_with_tables(
             head_dim_rope,
             None,
             False,
-            "legacy_inplace",
+            "marked_inplace" if in_place else "copy",
         )
-    return _apply_mla_rope_q_eager(q, cos_table, sin_table, head_dim_nope, head_dim_rope)
+    return _apply_mla_rope_q_eager(
+        q, cos_table, sin_table, head_dim_nope, head_dim_rope, tensor_format
+    )
+
+
+def _can_use_mla_rope_kv_triton(
+    kv: torch.Tensor,
+    k_pos_emb: torch.Tensor,
+    head_dim_nope: int,
+    head_dim_rope: int,
+    head_dim_v: int,
+    tensor_format: str,
+) -> bool:
+    return (
+        _triton_rope_module() is not None
+        and kv.is_cuda
+        and k_pos_emb.is_cuda
+        and tensor_format == "sbhd"
+        and head_dim_rope >= 2
+        and all(_is_power_of_two(dim) for dim in (head_dim_nope, head_dim_rope, head_dim_v))
+    )
 
 
 def _apply_mla_rope_kv_with_tables(
@@ -973,8 +1113,12 @@ def _apply_mla_rope_kv_with_tables(
     head_dim_nope: int = _MLA_HEAD_DIM_NOPE,
     head_dim_rope: int = _MLA_HEAD_DIM_ROPE,
     head_dim_v: int = _MLA_HEAD_DIM_V,
+    tensor_format: str = "sbhd",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if _triton_rope_module() is not None:
+    _validate_mla_tensor_format(tensor_format)
+    if _can_use_mla_rope_kv_triton(
+        kv, k_pos_emb, head_dim_nope, head_dim_rope, head_dim_v, tensor_format
+    ):
         return _MLARoPEKVTriton.apply(
             kv,
             k_pos_emb,
@@ -992,6 +1136,7 @@ def _apply_mla_rope_kv_with_tables(
         head_dim_nope,
         head_dim_rope,
         head_dim_v,
+        tensor_format,
     )
 
 
@@ -999,13 +1144,52 @@ def apply_mla_rope_q(
     q: torch.Tensor,
     head_dim_nope: int = _MLA_HEAD_DIM_NOPE,
     head_dim_rope: int = _MLA_HEAD_DIM_ROPE,
-    base: int = _MLA_ROTARY_BASE,
+    base: float = _MLA_ROTARY_BASE,
     cos_table: torch.Tensor | None = None,
     sin_table: torch.Tensor | None = None,
+    tensor_format: str = "sbhd",
+    in_place: bool = False,
 ) -> torch.Tensor:
-    """Rotate trailing SBHD query channels from interleaved to split-half order."""
+    r"""Rotate the trailing query channels, preserving the non-rotary prefix.
+
+    With :math:`d` = ``head_dim_rope``, each interleaved pair :math:`(x_{2i}, x_{2i+1})` of
+    the rotary channels at position :math:`p` is rotated and written in half-split order:
+
+    .. math::
+
+       y_i = x_{2i}\cos\theta_{p,i} - x_{2i+1}\sin\theta_{p,i}, \qquad
+       y_{i+d/2} = x_{2i+1}\cos\theta_{p,i} + x_{2i}\sin\theta_{p,i}
+
+    where :math:`\cos\theta_{p,i}` and :math:`\sin\theta_{p,i}` are entry :math:`i` of
+    row :math:`p` of the tables.
+
+    Parameters
+    ----------
+    q : torch.Tensor
+        Query tensor of shape ``[s, b, h, head_dim_nope + head_dim_rope]``
+        for ``sbhd``, or ``[b, s, h, head_dim_nope + head_dim_rope]`` for ``bshd``.
+    head_dim_nope, head_dim_rope : int, default = 128, 64
+        Number of non-rotary and rotary channels per head.
+    base : float, default = 10000
+        RoPE frequency base used when ``cos_table`` / ``sin_table`` are omitted.
+    cos_table, sin_table : torch.Tensor, optional
+        Contiguous FP32 tables of shape ``[s, head_dim_rope]`` on the same device
+        as ``q``, as returned by :func:`build_mla_rope_tables`.
+    tensor_format : {"sbhd", "bshd"}, default = "sbhd"
+        Input and output layout.
+    in_place : bool, default = False
+        Rotate ``q`` in place instead of allocating an output. Requires a contiguous
+        CUDA ``sbhd`` input and a power-of-two rotary dimension of at least two.
+        Supported in eager mode only.
+
+    Returns
+    -------
+    torch.Tensor
+        Rotated queries with the same shape and dtype as ``q``.
+    """
+    _validate_mla_tensor_format(tensor_format)
     if cos_table is None or sin_table is None:
-        s = q.shape[0]
+        s = q.shape[0 if tensor_format == "sbhd" else 1]
         cos_table, sin_table = build_mla_rope_tables(
             s,
             emb_dim=head_dim_rope,
@@ -1018,6 +1202,8 @@ def apply_mla_rope_q(
         sin_table,
         head_dim_nope,
         head_dim_rope,
+        tensor_format=tensor_format,
+        in_place=in_place,
     )
 
 
@@ -1027,13 +1213,43 @@ def apply_mla_rope_kv(
     head_dim_nope: int = _MLA_HEAD_DIM_NOPE,
     head_dim_rope: int = _MLA_HEAD_DIM_ROPE,
     head_dim_v: int = _MLA_HEAD_DIM_V,
-    base: int = _MLA_ROTARY_BASE,
+    base: float = _MLA_ROTARY_BASE,
     cos_table: torch.Tensor | None = None,
     sin_table: torch.Tensor | None = None,
+    tensor_format: str = "sbhd",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Split SBHD KV and rotate shared positional keys into split-half order."""
+    """Assemble keys and values using a shared rotary key head.
+
+    ``k_pos_emb`` is rotated as the rotary channels in :func:`apply_mla_rope_q` and
+    appended to the non-rotary key channels of every head.
+
+    Parameters
+    ----------
+    kv : torch.Tensor
+        Tensor of shape ``[s, b, h, head_dim_nope + head_dim_v]`` for ``sbhd``,
+        or ``[b, s, h, head_dim_nope + head_dim_v]`` for ``bshd``.
+        Each head contains the non-rotary key channels followed by value channels.
+    k_pos_emb : torch.Tensor
+        Shared rotary key channels of shape ``[s, b, 1, head_dim_rope]`` for ``sbhd``,
+        or ``[b, s, 1, head_dim_rope]`` for ``bshd``, matching ``kv``'s device and dtype.
+    head_dim_nope, head_dim_rope, head_dim_v : int, default = 128, 64, 128
+        Number of non-rotary key, rotary key, and value channels per head.
+    base : float, default = 10000
+        RoPE frequency base used when ``cos_table`` / ``sin_table`` are omitted.
+    cos_table, sin_table : torch.Tensor, optional
+        Contiguous FP32 tables of shape ``[s, head_dim_rope]`` on the same device
+        as ``kv``, as returned by :func:`build_mla_rope_tables`.
+    tensor_format : {"sbhd", "bshd"}, default = "sbhd"
+        Input and output layout.
+
+    Returns
+    -------
+    tuple of torch.Tensor
+        Contiguous ``(k, v)`` in the selected layout and input dtype.
+    """
+    _validate_mla_tensor_format(tensor_format)
     if cos_table is None or sin_table is None:
-        s = kv.shape[0]
+        s = kv.shape[0 if tensor_format == "sbhd" else 1]
         cos_table, sin_table = build_mla_rope_tables(
             s,
             emb_dim=head_dim_rope,
@@ -1048,6 +1264,7 @@ def apply_mla_rope_kv(
         head_dim_nope,
         head_dim_rope,
         head_dim_v,
+        tensor_format=tensor_format,
     )
 
 
@@ -1058,20 +1275,31 @@ def apply_mla_rope(
     head_dim_nope: int = _MLA_HEAD_DIM_NOPE,
     head_dim_rope: int = _MLA_HEAD_DIM_ROPE,
     head_dim_v: int = _MLA_HEAD_DIM_V,
-    base: int = _MLA_ROTARY_BASE,
+    base: float = _MLA_ROTARY_BASE,
     cos_table: torch.Tensor | None = None,
     sin_table: torch.Tensor | None = None,
+    tensor_format: str = "sbhd",
+    in_place: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Apply the MLA query and shared-key rotations using the same tables."""
+    _validate_mla_tensor_format(tensor_format)
     if cos_table is None or sin_table is None:
-        s = q.shape[0]
+        s = q.shape[0 if tensor_format == "sbhd" else 1]
         cos_table, sin_table = build_mla_rope_tables(
             s,
             emb_dim=head_dim_rope,
             base=base,
             device=q.device,
         )
-    q = _apply_mla_rope_q_with_tables(q, cos_table, sin_table, head_dim_nope, head_dim_rope)
+    q = _apply_mla_rope_q_with_tables(
+        q,
+        cos_table,
+        sin_table,
+        head_dim_nope,
+        head_dim_rope,
+        tensor_format=tensor_format,
+        in_place=in_place,
+    )
     k, v = _apply_mla_rope_kv_with_tables(
         kv,
         k_pos_emb,
@@ -1080,15 +1308,21 @@ def apply_mla_rope(
         head_dim_nope,
         head_dim_rope,
         head_dim_v,
+        tensor_format=tensor_format,
     )
     return q, k, v
 
 
 def _rotate_mla_interleaved_to_neox(
-    x: torch.Tensor, cos_table: torch.Tensor, sin_table: torch.Tensor
+    x: torch.Tensor,
+    cos_table: torch.Tensor,
+    sin_table: torch.Tensor,
+    seq_dim: int = 0,
 ) -> torch.Tensor:
-    cos_ = cos_table[:, None, None, :].to(x.dtype)
-    sin_ = sin_table[:, None, None, :].to(x.dtype)
+    shape = [1, 1, 1, cos_table.shape[-1]]
+    shape[seq_dim] = cos_table.shape[0]
+    cos_ = cos_table.view(shape).to(x.dtype)
+    sin_ = sin_table.view(shape).to(x.dtype)
     half_dim = x.shape[-1] // 2
     x_1 = x[..., 0::2]
     x_2 = x[..., 1::2]
@@ -1097,10 +1331,13 @@ def _rotate_mla_interleaved_to_neox(
     return torch.cat((x_left, x_right), dim=-1)
 
 
-def _apply_mla_rope_q_eager(q, cos_table, sin_table, head_dim_nope, head_dim_rope):
+def _apply_mla_rope_q_eager(
+    q, cos_table, sin_table, head_dim_nope, head_dim_rope, tensor_format="sbhd"
+):
+    seq_dim = 0 if tensor_format == "sbhd" else 1
     q_nope = q[..., :head_dim_nope]
     q_rope = q[..., head_dim_nope : head_dim_nope + head_dim_rope]
-    q_rope = _rotate_mla_interleaved_to_neox(q_rope, cos_table, sin_table)
+    q_rope = _rotate_mla_interleaved_to_neox(q_rope, cos_table, sin_table, seq_dim)
     return torch.cat((q_nope, q_rope), dim=-1)
 
 
@@ -1112,10 +1349,12 @@ def _apply_mla_rope_kv_eager(
     head_dim_nope,
     head_dim_rope,  # pylint: disable=unused-argument
     head_dim_v,
+    tensor_format="sbhd",
 ):
+    seq_dim = 0 if tensor_format == "sbhd" else 1
     k_nope = kv[..., :head_dim_nope]
     v = kv[..., head_dim_nope : head_dim_nope + head_dim_v]
-    k_rope = _rotate_mla_interleaved_to_neox(k_pos_emb, cos_table, sin_table).expand(
-        -1, -1, kv.shape[2], -1
+    k_rope = _rotate_mla_interleaved_to_neox(k_pos_emb, cos_table, sin_table, seq_dim).expand(
+        *k_nope.shape[:-1], -1
     )
-    return torch.cat((k_nope, k_rope), dim=-1), v
+    return torch.cat((k_nope, k_rope), dim=-1), v.contiguous()
