@@ -1287,6 +1287,17 @@ def get_attention_backend(
             "Disabling UnfusedDotProductAttention as it does not support context parallelism"
         )
         use_unfused_attention = False
+    if (
+        use_flash_attention_2
+        and context_parallel
+        and cp_comm_type == "all_gather"
+        and qkv_format == "thd"
+    ):
+        logger.debug(
+            "Disabling FlashAttention 2 for THD CP all-gather, which requires separate "
+            "tensor offsets and visible token counts"
+        )
+        use_flash_attention_2 = False
     if context_parallel and use_flash_attention_4:
         fa4_cp_supported = cp_comm_type in ["p2p", "all_gather", "a2a"]
         if not fa4_cp_supported:
