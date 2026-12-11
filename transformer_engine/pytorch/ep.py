@@ -169,7 +169,7 @@ def ep_bootstrap(
     drop_on_overflow: bool = False,
     max_token_dtype: torch.dtype = torch.bfloat16,
     deterministic: bool = False,
-    sm_config: Optional[EpSmConfig] = None,
+    sm_config=None,
 ) -> None:
     """Initialize EP by borrowing ep_group's NCCL comm. Call once per process.
 
