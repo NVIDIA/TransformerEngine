@@ -15,11 +15,11 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -27,6 +27,7 @@
 #include "../common.h"
 #include "../util/cuda_runtime.h"
 #include "../util/logging.h"
+#include "../util/system.h"
 #include "nccl_ep_provider.h"
 
 namespace transformer_engine {
@@ -116,12 +117,12 @@ inline void* handle_mem_ptr(NVTETensor handle_mem) {
   return p;
 }
 
-// Destroys an owned handle on scope exit. No-op for cache-owned handles (owned=false).
+// Destroys the handle on scope exit.
 class ScopedHandle {
  public:
-  ScopedHandle(ncclEpHandle_t handle, bool owned) : handle_(handle), owned_(owned) {}
+  explicit ScopedHandle(ncclEpHandle_t handle) : handle_(handle) {}
   ~ScopedHandle() {
-    if (owned_ && handle_ != nullptr) nccl_ep::handle_destroy(handle_);
+    if (handle_ != nullptr) nccl_ep::handle_destroy(handle_);
   }
   ScopedHandle(const ScopedHandle&) = delete;
   ScopedHandle& operator=(const ScopedHandle&) = delete;
@@ -129,7 +130,6 @@ class ScopedHandle {
 
  private:
   ncclEpHandle_t handle_;
-  bool owned_;
 };
 
 }  // namespace
@@ -186,8 +186,11 @@ void EPBackend::validate_config(const NVTEEpGroupConfig& config) {
              "hidden_dim * sizeof(max_token_dtype) exceeds 4 GiB; got ", row_bytes, " bytes");
   NVTE_CHECK(config.num_experts % config.ep_size == 0, "num_experts (", config.num_experts,
              ") must be divisible by ep_size (", config.ep_size, ")");
-  NVTE_CHECK(config.num_comm_sms >= 0, "num_comm_sms must be >= 0 (0 = auto), got ",
-             config.num_comm_sms);
+  for (const int num_sms :
+       {config.dispatch_fwd_num_sms, config.combine_fwd_num_sms, config.dispatch_bwd_num_sms,
+        config.combine_bwd_num_sms, config.shuffle_num_sms, config.preprocess_num_sms}) {
+    NVTE_CHECK(num_sms >= 0, "EP num_sms must be >= 0 (0 = auto), got ", num_sms);
+  }
 
   const int sm = cuda::sm_arch();
   NVTE_CHECK(sm >= 90, "NCCL EP requires SM_90+ (Hopper or later), but current device is SM_", sm);
@@ -256,11 +259,6 @@ void EPBackend::shutdown() {
 
 void EPBackend::shutdown_locked() {
   if (!initialized_) return;
-  for (auto& e : handles_) {
-    if (e.handle != nullptr) nccl_ep::handle_destroy(e.handle);
-  }
-  handles_.clear();
-  index_.clear();
   // ncclEpGroupDestroy reads from ep_comm_; destroy group while comm is still alive.
   if (ep_group_ != nullptr) {
     nccl_ep::group_destroy(ep_group_);
@@ -311,21 +309,6 @@ ncclEpHandle_t EPBackend::import_handle_locked(void* handle_mem, size_t handle_m
   return handle;
 }
 
-ncclEpHandle_t EPBackend::acquire_step_handle_locked(void* handle_mem, size_t handle_mem_size,
-                                                     int num_tokens,
-                                                     const NVTEEpLayerConfig* layer_cfg,
-                                                     bool* owned) {
-  if (layer_cfg != nullptr) {
-    *owned = true;
-    return import_handle_locked(handle_mem, handle_mem_size, num_tokens, *layer_cfg);
-  }
-  NVTE_CHECK(cache_cap_locked() > 0,
-             "EP op without layer_cfg requires the handle cache; use the *_v2 ops when "
-             "NVTE_EP_HANDLE_CACHE_SIZE=0");
-  *owned = false;
-  return lookup_handle_locked(handle_mem, handle_mem_size);
-}
-
 // ---------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------
@@ -335,8 +318,6 @@ ncclEpHandle_t EPBackend::acquire_step_handle_locked(void* handle_mem, size_t ha
 EPBackend::~EPBackend() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!initialized_) return;
-  handles_.clear();
-  index_.clear();
   ep_group_ = nullptr;
   ep_comm_ = nullptr;
   initialized_ = false;
@@ -346,7 +327,6 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   NVTE_CHECK(!initialized_, "EPBackend already initialized");
 
   group_config_ = group_config;
-  handle_cache_cap_set_ = false;
 
   ncclEpGroupConfig_t cfg = NCCL_EP_GROUP_CONFIG_INIT;
   cfg.algorithm = NCCL_EP_ALGO_HIGH_THROUGHPUT;
@@ -357,12 +337,23 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   cfg.rdma_buffer_size = NCCL_EP_AUTO;
   cfg.num_qp_per_rank = NCCL_EP_AUTO;
   cfg.num_channels = NCCL_EP_AUTO;
-  // Default the dispatch/combine (comm) kernels to 32 SMs, clamped to the device SM count.
-  constexpr int kDefaultCommSms = 32;
+  // SM budgets; 0 is left to NCCL EP, which also resolves an unset backward budget to the
+  // forward one.
   const int device_sms = cuda::sm_count();
-  cfg.max_num_sms = group_config.num_comm_sms > 0
-                        ? static_cast<unsigned int>(group_config.num_comm_sms)
-                        : static_cast<unsigned int>(std::min(kDefaultCommSms, device_sms));
+  for (const int num_sms : {group_config.dispatch_fwd_num_sms, group_config.combine_fwd_num_sms,
+                            group_config.dispatch_bwd_num_sms, group_config.combine_bwd_num_sms,
+                            group_config.shuffle_num_sms, group_config.preprocess_num_sms}) {
+    NVTE_CHECK(num_sms <= device_sms, "EP num_sms must be <= the device SM count (", device_sms,
+               "), got ", num_sms);
+  }
+  const auto to_nccl_ep = [](int num_sms) {
+    return num_sms > 0 ? static_cast<unsigned int>(num_sms) : NCCL_EP_AUTO;
+  };
+  cfg.max_num_sms = NCCL_EP_AUTO;
+  cfg.dispatch_num_sms = to_nccl_ep(group_config.dispatch_fwd_num_sms);
+  cfg.combine_num_sms = to_nccl_ep(group_config.combine_fwd_num_sms);
+  cfg.dispatch_bwd_num_sms = to_nccl_ep(group_config.dispatch_bwd_num_sms);
+  cfg.combine_bwd_num_sms = to_nccl_ep(group_config.combine_bwd_num_sms);
   // 0 = NCCL_EP_AUTO, which enables eager mode (recv buffers sized per routing).
   cfg.max_recv_tokens_per_rank = static_cast<unsigned int>(group_config.max_recv_tokens_per_rank);
   cfg.zero_copy = group_config.zero_copy ? NCCL_EP_ZERO_COPY_ON : NCCL_EP_ZERO_COPY_OFF;
@@ -371,93 +362,47 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   cfg.overflow_policy =
       group_config.drop_on_overflow ? NCCL_EP_OVERFLOW_DROP : NCCL_EP_OVERFLOW_AUTO;
 
-  // Keep the local shuffle/preprocess kernels on all SMs by default (their cost scales inversely
-  // with SM count) so the comm-SM cap above does not throttle them. overwrite=0 respects a
-  // user-set value and only fills in the default when unset.
-  // Set process-wide defaults once before concurrent NCCL EP group creation.
-  static std::once_flag sm_env_once;
-  std::call_once(sm_env_once, [device_sms]() {
-    char sm_buf[16];
-    std::snprintf(sm_buf, sizeof(sm_buf), "%d", device_sms);
-    setenv("NCCL_EP_SHUFFLE_SMS", sm_buf, /*overwrite=*/0);
-    setenv("NCCL_EP_PREPROCESS_NUM_SMS", sm_buf, /*overwrite=*/0);
-  });
+  // The local shuffle/preprocess SM budgets are process-wide NCCL EP env vars; an unset (0)
+  // budget leaves them to NCCL EP. Set before NCCL EP group creation on every init. A value
+  // applied here is cleared when a later init leaves the budget unset; a user-set value is kept.
+  static std::mutex sm_env_mutex;
+  static std::string shuffle_sms_applied, preprocess_sms_applied;
+  {
+    std::lock_guard<std::mutex> lock(sm_env_mutex);
+    auto set_sm_env = [](const char* name, int value, std::string& applied) {
+      if (value > 0) {
+        applied = std::to_string(value);
+        transformer_engine::setenv(name, applied);
+        return;
+      }
+      if (!applied.empty() && transformer_engine::getenv(name) == applied) {
+        transformer_engine::unsetenv(name);
+      }
+      applied.clear();
+    };
+    set_sm_env("NCCL_EP_SHUFFLE_SMS", group_config.shuffle_num_sms, shuffle_sms_applied);
+    set_sm_env("NCCL_EP_PREPROCESS_NUM_SMS", group_config.preprocess_num_sms,
+               preprocess_sms_applied);
+  }
 
+  // NCCL EP reads NCCL_EP_DETERMINISTIC at group creation. A user-set value wins; otherwise apply
+  // the bootstrap setting. The value last applied here is replaced on re-bootstrap; any other
+  // value in the environment is the user's and is kept.
+  static std::mutex deterministic_env_mutex;
+  static std::string deterministic_env_applied;
+  {
+    std::lock_guard<std::mutex> lock(deterministic_env_mutex);
+    const char* current = std::getenv("NCCL_EP_DETERMINISTIC");
+    if (current == nullptr || deterministic_env_applied == current) {
+      deterministic_env_applied = group_config.deterministic ? "1" : "0";
+      transformer_engine::setenv("NCCL_EP_DETERMINISTIC", deterministic_env_applied);
+    }
+  }
   NVTE_CHECK_NCCL(nccl_ep::create_group(&ep_group_, ep_comm, &cfg));
 
   ep_comm_ = ep_comm;
 
   initialized_ = true;
-}
-
-// ---------------------------------------------------------------------------
-// Pointer-keyed handle cache
-// ---------------------------------------------------------------------------
-
-size_t EPBackend::cache_cap_locked() {
-  if (!handle_cache_cap_set_) {
-    handle_cache_cap_set_ = true;
-    const char* cap_env = std::getenv("NVTE_EP_HANDLE_CACHE_SIZE");
-    if (cap_env != nullptr) {
-      const int64_t v = static_cast<int64_t>(std::atol(cap_env));
-      if (v < 0) {
-        handle_cache_cap_ = SIZE_MAX;
-      } else {
-        handle_cache_cap_ = static_cast<size_t>(v);
-      }
-    } else {
-      handle_cache_cap_ = 0;
-    }
-  }
-  return handle_cache_cap_;
-}
-
-ncclEpHandle_t EPBackend::prepare_handle_locked(void* handle_mem, size_t handle_mem_size,
-                                                NVTEEpLayerConfig layer_cfg) {
-  auto it = index_.find(handle_mem);
-  if (it != index_.end()) {
-    const NVTEEpLayerConfig& cached = it->second->layer_cfg;
-    const bool same_cfg =
-        cached.top_k == layer_cfg.top_k && cached.dispatch_output_per_expert_alignment ==
-                                               layer_cfg.dispatch_output_per_expert_alignment;
-    if (same_cfg) {
-      NVTE_CHECK(handle_mem_size >= it->second->handle_mem_size,
-                 "handle_mem buffer is too small: ", handle_mem_size, " bytes, requires ",
-                 it->second->handle_mem_size);
-      return it->second->handle;
-    }
-    // Same address with a new config: replace the stale handle.
-    if (it->second->handle != nullptr) nccl_ep::handle_destroy(it->second->handle);
-    handles_.erase(it->second);
-    index_.erase(it);
-  }
-  NVTE_CHECK(handles_.size() < cache_cap_locked(), "EP: live handle limit (", cache_cap_locked(),
-             ") reached; raise NVTE_EP_HANDLE_CACHE_SIZE");
-  ncclEpHandleConfig_t hcfg = NCCL_EP_HANDLE_CONFIG_INIT;
-  hcfg.dispatch_output_per_expert_alignment = layer_cfg.dispatch_output_per_expert_alignment;
-  size_t hm_size = 0;
-  NVTE_CHECK_NCCL(nccl_ep::handle_mem_size(ep_group_, NCCL_EP_LAYOUT_EXPERT_MAJOR, &hcfg, &hm_size,
-                                           layer_cfg.top_k));
-  ncclEpHandle_t h = open_handle(handle_mem, handle_mem_size, layer_cfg.top_k,
-                                 layer_cfg.dispatch_output_per_expert_alignment);
-  handles_.push_front(HandleEntry{handle_mem, h, layer_cfg, hm_size});
-  index_.emplace(handle_mem, handles_.begin());
-  return h;
-}
-
-ncclEpHandle_t EPBackend::lookup_handle_locked(void* handle_mem, size_t handle_mem_size) {
-  auto it = index_.find(handle_mem);
-  if (it != index_.end()) {
-    NVTE_CHECK(handle_mem_size >= it->second->handle_mem_size,
-               "handle_mem buffer is too small: ", handle_mem_size, " bytes, requires ",
-               it->second->handle_mem_size);
-    return it->second->handle;
-  }
-  // Callers with unstable handle_mem addresses must use the *_v2 ops with the cache disabled.
-  const uintptr_t hm_addr = reinterpret_cast<uintptr_t>(handle_mem);
-  NVTE_ERROR("ep op on handle_mem=0x", hm_addr,
-             " with no cached entry; call nvte_ep_prepare first.");
-  return nullptr;  // unreachable
 }
 
 // ---------------------------------------------------------------------------
@@ -522,16 +467,10 @@ void EPBackend::prepare(NVTETensor handle_mem, const NVTETensor topk_idx,
 
   std::lock_guard<std::mutex> lock(mutex_);
   NVTE_CHECK(initialized_, "EPBackend not initialized");
-  if (cache_cap_locked() == 0) {
-    // Cache disabled: later ops rebind via ncclEpImportHandle.
-    ScopedHandle guard(open_handle(hm_ptr, nvte_tensor_size_bytes(handle_mem), layer_cfg.top_k,
-                                   layer_cfg.dispatch_output_per_expert_alignment),
-                       /*owned=*/true);
-    NVTE_CHECK_NCCL(nccl_ep::update_handle(guard.get(), &nccl_topk_idx, &layout_info, stream));
-    return;
-  }
-  ncclEpHandle_t h = prepare_handle_locked(hm_ptr, nvte_tensor_size_bytes(handle_mem), layer_cfg);
-  NVTE_CHECK_NCCL(nccl_ep::update_handle(h, &nccl_topk_idx, &layout_info, stream));
+  // Later per-step ops rebind handle_mem via ncclEpImportHandle.
+  ScopedHandle guard(open_handle(hm_ptr, nvte_tensor_size_bytes(handle_mem), layer_cfg.top_k,
+                                 layer_cfg.dispatch_output_per_expert_alignment));
+  NVTE_CHECK_NCCL(nccl_ep::update_handle(guard.get(), &nccl_topk_idx, &layout_info, stream));
 }
 
 void EPBackend::issue_dispatch_locked(ncclEpHandle_t handle, const NVTETensor topk_idx,
@@ -564,7 +503,7 @@ void EPBackend::issue_dispatch_locked(ncclEpHandle_t handle, const NVTETensor to
   ncclEpTensor_t nccl_tokens_out =
       make_nccl_ep_tensor(recv_tokens, recv_tokens_shape, recv_tokens_win);
 
-  // Routing is cached in handle_mem by ep_prepare; dispatch only needs
+  // Routing is stored in handle_mem by ep_prepare; dispatch only needs
   // topk_weights to reconstruct the sparse-to-dense prob map.
   const bool is_forward = (topk_weights != nullptr);
   NVTEShape topk_weights_shape, recv_topk_weights_shape;
@@ -649,15 +588,14 @@ void EPBackend::dispatch(NVTETensor handle_mem, const NVTETensor topk_idx, const
                          const NVTECommWindow& topk_weights_win, NVTETensor recv_tokens,
                          const NVTECommWindow& recv_tokens_win, NVTETensor recv_topk_weights,
                          const NVTECommWindow& recv_topk_weights_win,
-                         const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream) {
+                         const NVTEEpLayerConfig& layer_cfg, cudaStream_t stream) {
   void* hm_ptr = handle_mem_ptr(handle_mem);
   const int num_tokens = static_cast<int>(nvte_tensor_shape(tokens).data[0]);
   std::lock_guard<std::mutex> lock(mutex_);
   NVTE_CHECK(initialized_, "EPBackend not initialized");
-  bool owned = false;
-  ncclEpHandle_t h = acquire_step_handle_locked(hm_ptr, nvte_tensor_size_bytes(handle_mem),
-                                                num_tokens, layer_cfg, &owned);
-  ScopedHandle guard(h, owned);
+  ncclEpHandle_t h =
+      import_handle_locked(hm_ptr, nvte_tensor_size_bytes(handle_mem), num_tokens, layer_cfg);
+  ScopedHandle guard(h);
   issue_dispatch_locked(h, topk_idx, tokens, tokens_win, topk_weights, topk_weights_win,
                         recv_tokens, recv_tokens_win, recv_topk_weights, recv_topk_weights_win,
                         /*recv_tokens_per_expert=*/nullptr,
@@ -683,28 +621,19 @@ void EPBackend::prepare_and_dispatch(
   // fused path stays active, then wire both tensors into the dispatch below.
   std::lock_guard<std::mutex> lock(mutex_);
   NVTE_CHECK(initialized_, "EPBackend not initialized");
-  if (cache_cap_locked() == 0) {
-    // Cache disabled: use a fresh uncached handle for both steps.
-    ScopedHandle guard(open_handle(hm_ptr, nvte_tensor_size_bytes(handle_mem), layer_cfg.top_k,
-                                   layer_cfg.dispatch_output_per_expert_alignment),
-                       /*owned=*/true);
-    NVTE_CHECK_NCCL(
-        nccl_ep::update_handle(guard.get(), &nccl_topk_idx, /*layout_info=*/nullptr, stream));
-    issue_dispatch_locked(guard.get(), topk_idx, tokens, tokens_win, topk_weights, topk_weights_win,
-                          recv_tokens, recv_tokens_win, recv_topk_weights, recv_topk_weights_win,
-                          recv_tokens_per_expert, total_recv_tokens_per_rank, stream);
-    return;
-  }
-  ncclEpHandle_t h = prepare_handle_locked(hm_ptr, nvte_tensor_size_bytes(handle_mem), layer_cfg);
-  NVTE_CHECK_NCCL(nccl_ep::update_handle(h, &nccl_topk_idx, /*layout_info=*/nullptr, stream));
-  issue_dispatch_locked(h, topk_idx, tokens, tokens_win, topk_weights, topk_weights_win,
+  // A single fresh handle serves both the routing update and the fused dispatch.
+  ScopedHandle guard(open_handle(hm_ptr, nvte_tensor_size_bytes(handle_mem), layer_cfg.top_k,
+                                 layer_cfg.dispatch_output_per_expert_alignment));
+  NVTE_CHECK_NCCL(
+      nccl_ep::update_handle(guard.get(), &nccl_topk_idx, /*layout_info=*/nullptr, stream));
+  issue_dispatch_locked(guard.get(), topk_idx, tokens, tokens_win, topk_weights, topk_weights_win,
                         recv_tokens, recv_tokens_win, recv_topk_weights, recv_topk_weights_win,
                         recv_tokens_per_expert, total_recv_tokens_per_rank, stream);
 }
 
 void EPBackend::combine(NVTETensor handle_mem, const NVTETensor expert_out,
                         const NVTECommWindow& expert_out_win, NVTETensor result,
-                        const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream) {
+                        const NVTEEpLayerConfig& layer_cfg, cudaStream_t stream) {
   void* hm_ptr = handle_mem_ptr(handle_mem);
   NVTE_CHECK(nvte_tensor_shape(expert_out).ndim == 2, "expert_out must be 2D [recv_T, hidden_dim]");
   NVTE_CHECK(nvte_tensor_shape(result).ndim == 2, "result must be 2D [T, hidden_dim]");
@@ -722,17 +651,16 @@ void EPBackend::combine(NVTETensor handle_mem, const NVTETensor expert_out,
 
   std::lock_guard<std::mutex> lock(mutex_);
   NVTE_CHECK(initialized_, "EPBackend not initialized");
-  bool owned = false;
-  ncclEpHandle_t h = acquire_step_handle_locked(hm_ptr, nvte_tensor_size_bytes(handle_mem),
-                                                num_tokens, layer_cfg, &owned);
-  ScopedHandle guard(h, owned);
+  ncclEpHandle_t h =
+      import_handle_locked(hm_ptr, nvte_tensor_size_bytes(handle_mem), num_tokens, layer_cfg);
+  ScopedHandle guard(h);
   NVTE_CHECK_NCCL(nccl_ep::combine(h, &in_struct, &out_struct, /*config=*/nullptr, stream));
 }
 
 void EPBackend::dispatch_bwd(NVTETensor handle_mem, const NVTETensor grad,
                              const NVTECommWindow& grad_win, const NVTETensor g_recv_topk_weights,
                              const NVTECommWindow& g_recv_topk_weights_win, NVTETensor grad_tokens,
-                             NVTETensor grad_topk_weights, const NVTEEpLayerConfig* layer_cfg,
+                             NVTETensor grad_topk_weights, const NVTEEpLayerConfig& layer_cfg,
                              cudaStream_t stream) {
   void* hm_ptr = handle_mem_ptr(handle_mem);
   const int num_tokens = static_cast<int>(nvte_tensor_shape(grad_tokens).data[0]);
@@ -765,17 +693,16 @@ void EPBackend::dispatch_bwd(NVTETensor handle_mem, const NVTETensor grad,
 
   std::lock_guard<std::mutex> lock(mutex_);
   NVTE_CHECK(initialized_, "EPBackend not initialized");
-  bool owned = false;
-  ncclEpHandle_t h = acquire_step_handle_locked(hm_ptr, nvte_tensor_size_bytes(handle_mem),
-                                                num_tokens, layer_cfg, &owned);
-  ScopedHandle guard(h, owned);
+  ncclEpHandle_t h =
+      import_handle_locked(hm_ptr, nvte_tensor_size_bytes(handle_mem), num_tokens, layer_cfg);
+  ScopedHandle guard(h);
   NVTE_CHECK_NCCL(nccl_ep::combine(h, &in_struct, &out_struct, &cfg, stream));
 }
 
 void EPBackend::combine_bwd(NVTETensor handle_mem, const NVTETensor grad,
                             const NVTECommWindow& grad_win, NVTETensor grad_expert_out,
                             const NVTECommWindow& grad_expert_out_win,
-                            const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream) {
+                            const NVTEEpLayerConfig& layer_cfg, cudaStream_t stream) {
   // Backward of combine = reverse-direction dispatch.
   dispatch(handle_mem, /*topk_idx=*/nullptr, grad, grad_win,
            /*topk_weights=*/nullptr, /*topk_weights_win=*/NVTECommWindow{}, grad_expert_out,

@@ -39,9 +39,16 @@ struct EpBootstrapParams {
   int max_tokens_per_rank = 0;
   int max_recv_tokens_per_rank = 0;
   int hidden_dim = 0;
-  int max_num_sms = 0;
+  int num_topk = 0;
+  int dispatch_fwd_num_sms = 0;
+  int combine_fwd_num_sms = 0;
+  int dispatch_bwd_num_sms = 0;
+  int combine_bwd_num_sms = 0;
+  int shuffle_num_sms = 0;
+  int preprocess_num_sms = 0;
   NVTEDType max_token_dtype = kNVTEBFloat16;
   bool drop_on_overflow = false;
+  bool deterministic = true;
   // When set, EP borrows XLA's comm (see below): no ncclCommInitRank at
   // bootstrap; nvte_ep_initialize is deferred to the first executable that
   // fetches the borrowed communicator.
@@ -55,10 +62,17 @@ static NVTEEpGroupConfig MakeEpGroupConfig(const EpBootstrapParams& p) {
                            .max_tokens_per_rank = p.max_tokens_per_rank,
                            .max_recv_tokens_per_rank = p.max_recv_tokens_per_rank,
                            .hidden_dim = p.hidden_dim,
-                           .num_comm_sms = p.max_num_sms,
                            .max_token_dtype = p.max_token_dtype,
                            .zero_copy = 0,
-                           .drop_on_overflow = p.drop_on_overflow};
+                           .num_topk = p.num_topk,
+                           .drop_on_overflow = p.drop_on_overflow,
+                           .deterministic = p.deterministic,
+                           .dispatch_fwd_num_sms = p.dispatch_fwd_num_sms,
+                           .combine_fwd_num_sms = p.combine_fwd_num_sms,
+                           .dispatch_bwd_num_sms = p.dispatch_bwd_num_sms,
+                           .combine_bwd_num_sms = p.combine_bwd_num_sms,
+                           .shuffle_num_sms = p.shuffle_num_sms,
+                           .preprocess_num_sms = p.preprocess_num_sms};
 }
 
 class EpResources {
@@ -177,7 +191,7 @@ std::shared_ptr<EpResources> AcquireEpResources() {
 }  // namespace
 
 // top_k, dispatch_output_per_expert_alignment, and topk_idx_dtype are baked as static
-// FFI attributes; every op passes them to the *_v2 C API as NVTEEpLayerConfig.
+// FFI attributes; every op passes them to the C API as NVTEEpLayerConfig.
 struct EpConfig {
   int64_t top_k;
   int64_t dispatch_output_per_expert_alignment;
@@ -190,8 +204,11 @@ struct EpConfig {
 // synchronize via the UID broadcast).
 void SetEpBootstrapParams(pybind11::bytes unique_id_bytes_obj, int ep_size, int rank_within_group,
                           int num_experts, int max_tokens_per_rank, int max_recv_tokens_per_rank,
-                          int hidden_dim, int max_num_sms, int max_token_dtype,
-                          bool drop_on_overflow, bool borrowed_comm) {
+                          int hidden_dim, int max_token_dtype, bool drop_on_overflow,
+                          bool borrowed_comm, bool deterministic, int num_topk,
+                          int dispatch_fwd_num_sms, int combine_fwd_num_sms,
+                          int dispatch_bwd_num_sms, int combine_bwd_num_sms, int shuffle_num_sms,
+                          int preprocess_num_sms) {
   std::string uid_str = unique_id_bytes_obj;
   NVTE_CHECK(static_cast<int>(uid_str.size()) >= 128,
              "unique_id_bytes must be at least 128 bytes (ncclUniqueId size).");
@@ -212,10 +229,17 @@ void SetEpBootstrapParams(pybind11::bytes unique_id_bytes_obj, int ep_size, int 
     g_ep_params.max_tokens_per_rank = max_tokens_per_rank;
     g_ep_params.max_recv_tokens_per_rank = max_recv_tokens_per_rank;
     g_ep_params.hidden_dim = hidden_dim;
-    g_ep_params.max_num_sms = max_num_sms;
+    g_ep_params.num_topk = num_topk;
+    g_ep_params.dispatch_fwd_num_sms = dispatch_fwd_num_sms;
+    g_ep_params.combine_fwd_num_sms = combine_fwd_num_sms;
+    g_ep_params.dispatch_bwd_num_sms = dispatch_bwd_num_sms;
+    g_ep_params.combine_bwd_num_sms = combine_bwd_num_sms;
+    g_ep_params.shuffle_num_sms = shuffle_num_sms;
+    g_ep_params.preprocess_num_sms = preprocess_num_sms;
     g_ep_params.max_token_dtype = static_cast<NVTEDType>(max_token_dtype);
     g_ep_params.drop_on_overflow = drop_on_overflow;
     g_ep_params.borrowed_comm = borrowed_comm;
+    g_ep_params.deterministic = deterministic;
     g_ep_params_set = true;
   }
   // Borrowed-comm path defers NCCL init to the first executable; nothing eager.
@@ -462,9 +486,9 @@ Error_Type EpDispatchFFI(cudaStream_t stream, EpInstanceState* ep_state, Buffer_
                                   static_cast<size_t>(config.dispatch_output_per_expert_alignment),
                               .topk_idx_dtype = static_cast<NVTEDType>(config.topk_idx_dtype)};
   return ffi_guard("EP dispatch failed: ", [&] {
-    nvte_ep_dispatch_v2(handle_mem_.data(), bufs.topk_idx.data(), bufs.tokens.data(), no_win,
-                        bufs.topk_weights.data(), no_win, bufs.recv_tokens.data(), no_win,
-                        bufs.recv_topk_weights.data(), no_win, &layer_cfg, stream);
+    nvte_ep_dispatch(handle_mem_.data(), bufs.topk_idx.data(), bufs.tokens.data(), no_win,
+                     bufs.topk_weights.data(), no_win, bufs.recv_tokens.data(), no_win,
+                     bufs.recv_topk_weights.data(), no_win, &layer_cfg, stream);
   });
 }
 
@@ -570,8 +594,8 @@ Error_Type EpCombineFFI(cudaStream_t stream, EpInstanceState* ep_state, Buffer_T
                                   static_cast<size_t>(config.dispatch_output_per_expert_alignment),
                               .topk_idx_dtype = static_cast<NVTEDType>(config.topk_idx_dtype)};
   return ffi_guard("EP combine failed: ", [&] {
-    nvte_ep_combine_v2(handle_mem_.data(), expert_out_.data(), no_win, result_.data(), &layer_cfg,
-                       stream);
+    nvte_ep_combine(handle_mem_.data(), expert_out_.data(), no_win, result_.data(), &layer_cfg,
+                    stream);
   });
 }
 
@@ -643,9 +667,9 @@ Error_Type EpDispatchBwdFFI(cudaStream_t stream, EpInstanceState* ep_state, Buff
                                   static_cast<size_t>(config.dispatch_output_per_expert_alignment),
                               .topk_idx_dtype = static_cast<NVTEDType>(config.topk_idx_dtype)};
   return ffi_guard("EP dispatch_bwd failed: ", [&] {
-    nvte_ep_dispatch_bwd_v2(handle_mem_.data(), grad_.data(), no_win, g_recv_topk_weights_.data(),
-                            no_win, grad_tokens_.data(), grad_topk_weights_.data(), &layer_cfg,
-                            stream);
+    nvte_ep_dispatch_bwd(handle_mem_.data(), grad_.data(), no_win, g_recv_topk_weights_.data(),
+                         no_win, grad_tokens_.data(), grad_topk_weights_.data(), &layer_cfg,
+                         stream);
   });
 }
 
@@ -695,8 +719,8 @@ Error_Type EpCombineBwdFFI(cudaStream_t stream, EpInstanceState* ep_state, Buffe
                                   static_cast<size_t>(config.dispatch_output_per_expert_alignment),
                               .topk_idx_dtype = static_cast<NVTEDType>(config.topk_idx_dtype)};
   return ffi_guard("EP combine_bwd failed: ", [&] {
-    nvte_ep_combine_bwd_v2(handle_mem_.data(), grad_.data(), no_win, grad_expert_out_.data(),
-                           no_win, &layer_cfg, stream);
+    nvte_ep_combine_bwd(handle_mem_.data(), grad_.data(), no_win, grad_expert_out_.data(), no_win,
+                        &layer_cfg, stream);
   });
 }
 

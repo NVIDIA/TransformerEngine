@@ -20,6 +20,7 @@ from transformer_engine.common.recipe import MXFP8BlockScaling
 from transformer_engine.pytorch.ep import (
     EpBuffer,
     EpConfig,
+    EpSmConfig,
     ep_bootstrap,
     ep_finalize,
     get_ep_drop_on_overflow,
@@ -249,6 +250,7 @@ class _EpTestCase(unittest.TestCase):
             recv_capacity_per_rank=None if EAGER else cls.cfg.recv_capacity_per_rank,
             zero_copy=ZERO_COPY,
             drop_on_overflow=OVERFLOW,
+            deterministic=True,
         )
 
     def setUp(self):
@@ -342,6 +344,10 @@ class TestEP(_EpTestCase):
     def test_bootstrap_accessors(self):
         self.assertIs(get_ep_group(), self.ep_group)
         self.assertEqual(get_ep_drop_on_overflow(), OVERFLOW)
+
+    def test_bootstrap_rejects_max_num_sms_with_sm_config(self):
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            ep_bootstrap(self.ep_group, 4, 8, 8, 2, max_num_sms=8, sm_config=EpSmConfig())
 
     def _expert_out(self, expert_out):
         """Stage the combine input into symm-mem under zero-copy (combine requires it)."""
@@ -1651,7 +1657,7 @@ class TestMoeEpSequential(_EpTestCase):
                     **tolerances,
                 )
                 self.assertTrue(op.weight.grad_added_to_main_grad)
-                self.assertIsNotNone(op.weight.grad)
+                self.assertIsNone(op.weight.grad)
                 continue
             seq_grad = op.weight.grad
             self.assertEqual(seq_grad.dtype, torch.bfloat16)

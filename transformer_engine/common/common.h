@@ -93,7 +93,11 @@ inline bool is_nvfp4_scaling(const NVTEScalingMode &mode) { return mode == NVTE_
 
 inline bool is_mxfp8_scaling(const NVTEScalingMode &mode) { return mode == NVTE_MXFP8_1D_SCALING; }
 
-inline bool is_mxfp_scaling(const NVTEScalingMode &mode) { return mode == NVTE_MXFP8_1D_SCALING; }
+inline bool is_mxfp4_scaling(const NVTEScalingMode &mode) { return mode == NVTE_MXFP4_1D_SCALING; }
+
+inline bool is_mxfp_scaling(const NVTEScalingMode &mode) {
+  return is_mxfp8_scaling(mode) || is_mxfp4_scaling(mode);
+}
 
 inline bool is_nvfp_scaling(const NVTEScalingMode &mode) { return mode == NVTE_NVFP4_1D_SCALING; }
 
@@ -409,7 +413,8 @@ struct Tensor {
         }
         return data.shape;
       }
-      case NVTE_MXFP8_1D_SCALING: {
+      case NVTE_MXFP8_1D_SCALING:
+      case NVTE_MXFP4_1D_SCALING: {
         // Row-wise and column-wise data shapes both match tensor
         // logical shape
         if (!has_data() && has_columnwise_data()) {
@@ -650,17 +655,17 @@ struct QuantizationConfig {
   bool mxfp8_2d_quantization = false;
 
   static constexpr size_t attr_sizes[] = {
-      sizeof(uint8_t),                       // force_pow_2_scales
-      sizeof(float),                         // amax_epsilon
-      sizeof(NVTETensor),                    // noop_tensor
-      sizeof(Float8BlockScaleTensorFormat),  // (deprecated)
-      sizeof(NVTETensor),                    // rng_seed and offset
-      sizeof(uint8_t),                       // nvfp4_2d_quantization
-      sizeof(uint8_t),                       // stochastic_rounding
-      sizeof(uint8_t),                       // use_fast_math
-      sizeof(uint8_t),                       // nvfp4_4over6_mode
-      sizeof(uint8_t),                       // nvfp4_4over6_err_use_fast_math
-      sizeof(uint8_t)                        // mxfp8_2d_quantization
+      sizeof(uint8_t),     // force_pow_2_scales
+      sizeof(float),       // amax_epsilon
+      sizeof(NVTETensor),  // noop_tensor
+      0,                   // unused
+      sizeof(NVTETensor),  // rng_seed and offset
+      sizeof(uint8_t),     // nvfp4_2d_quantization
+      sizeof(uint8_t),     // stochastic_rounding
+      sizeof(uint8_t),     // use_fast_math
+      sizeof(uint8_t),     // nvfp4_4over6_mode
+      sizeof(uint8_t),     // nvfp4_4over6_err_use_fast_math
+      sizeof(uint8_t)      // mxfp8_2d_quantization
   };
 };
 

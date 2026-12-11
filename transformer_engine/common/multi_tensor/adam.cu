@@ -388,17 +388,27 @@ struct AdamCapturableFunctor {
                                              const int bias_correction, const float epsilon,
                                              const float *lr_ptr, adamMode_t mode,
                                              const float decay, const float *inv_scale_ptr) {
+    // Compute bias corrections on thread 0
+    __shared__ float bias_corrections[2];
+    if (threadIdx.x == 0) {
+      bias_corrections[0] = 1.0f;
+      bias_corrections[1] = 1.0f;
+      if (bias_correction == 1) {
+        bias_corrections[0] = 1 - pow(beta1, *step);
+        bias_corrections[1] = 1 - pow(beta2, *step);
+      }
+    }
+    __syncthreads();
+    const float beta1_correction = bias_corrections[0];
+    const float beta2_correction = bias_corrections[1];
+
+    // Exit early if noop flag is set
+    // Note: Check after __syncthreads to ensure all threads enter sync
     if (*noop_gmem == 1) return;
 
     const float lr = *lr_ptr;
     const float inv_scale = *inv_scale_ptr;
     const bool write_unscaled_grads = inv_scale != 1.0f;
-
-    float beta1_correction = 1.0f, beta2_correction = 1.0f;
-    if (bias_correction == 1) {
-      beta1_correction = 1 - pow(beta1, *step);
-      beta2_correction = 1 - pow(beta2, *step);
-    }
 
     index_t tensor_loc = tl.block_to_tensor[blockIdx.x];
 
@@ -494,17 +504,27 @@ struct AdamCapturableMasterFunctor {
                                              const int bias_correction, const float epsilon,
                                              const float *lr_ptr, adamMode_t mode,
                                              const float decay, const float *inv_scale_ptr) {
+    // Compute bias corrections on thread 0
+    __shared__ float bias_corrections[2];
+    if (threadIdx.x == 0) {
+      bias_corrections[0] = 1.0f;
+      bias_corrections[1] = 1.0f;
+      if (bias_correction == 1) {
+        bias_corrections[0] = 1 - pow(beta1, *step);
+        bias_corrections[1] = 1 - pow(beta2, *step);
+      }
+    }
+    __syncthreads();
+    const float beta1_correction = bias_corrections[0];
+    const float beta2_correction = bias_corrections[1];
+
+    // Exit early if noop flag is set
+    // Note: Check after __syncthreads to ensure all threads enter sync
     if (*noop_gmem == 1) return;
 
     const float lr = *lr_ptr;
     const float inv_scale = *inv_scale_ptr;
     const bool write_unscaled_grads = inv_scale != 1.0f;
-
-    float beta1_correction = 1.0f, beta2_correction = 1.0f;
-    if (bias_correction == 1) {
-      beta1_correction = 1 - pow(beta1, *step);
-      beta2_correction = 1 - pow(beta2, *step);
-    }
 
     index_t tensor_loc = tl.block_to_tensor[blockIdx.x];
 
@@ -1024,7 +1044,7 @@ void nvte_multi_tensor_adam_cuda(int chunk_size, NVTETensor noop_flag, NVTETenso
                                  const size_t num_tensor_lists, const size_t num_tensors_per_list,
                                  const float lr, const float beta1, const float beta2,
                                  const float epsilon, const int step, const int mode,
-                                 const int bias_correction, const float weight_decay,
+                                 const bool bias_correction, const float weight_decay,
                                  cudaStream_t stream) {
   NVTE_API_CALL(nvte_multi_tensor_adam_cuda);
   using namespace transformer_engine;
@@ -1038,7 +1058,7 @@ void nvte_multi_tensor_adam_cuda(int chunk_size, NVTETensor noop_flag, NVTETenso
 void nvte_multi_tensor_adam_param_remainder_cuda(
     int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists, const size_t num_tensor_lists,
     const size_t num_tensors_per_list, const float lr, const float beta1, const float beta2,
-    const float epsilon, const int step, const int mode, const int bias_correction,
+    const float epsilon, const int step, const int mode, const bool bias_correction,
     const float weight_decay, cudaStream_t stream) {
   NVTE_API_CALL(nvte_multi_tensor_adam_param_remainder_cuda);
   using namespace transformer_engine;
@@ -1053,7 +1073,7 @@ void nvte_multi_tensor_adam_fp8_cuda(int chunk_size, NVTETensor noop_flag,
                                      NVTETensor **tensor_lists, const size_t num_tensor_lists,
                                      const size_t num_tensors_per_list, const float lr,
                                      const float beta1, const float beta2, const float epsilon,
-                                     const int step, const int mode, const int bias_correction,
+                                     const int step, const int mode, const bool bias_correction,
                                      const float weight_decay, const NVTEDType fp8_dtype,
                                      cudaStream_t stream) {
   NVTE_API_CALL(nvte_multi_tensor_adam_fp8_cuda);
@@ -1068,7 +1088,7 @@ void nvte_multi_tensor_adam_fp8_cuda(int chunk_size, NVTETensor noop_flag,
 void nvte_multi_tensor_adam_capturable_cuda(
     int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists, const size_t num_tensor_lists,
     const size_t num_tensors_per_list, NVTETensor lr, const float beta1, const float beta2,
-    const float epsilon, NVTETensor step, const int mode, const int bias_correction,
+    const float epsilon, NVTETensor step, const int mode, const bool bias_correction,
     const float weight_decay, NVTETensor inv_scale, cudaStream_t stream) {
   NVTE_API_CALL(nvte_multi_tensor_adam_capturable_cuda);
   using namespace transformer_engine;
@@ -1083,7 +1103,7 @@ void nvte_multi_tensor_adam_capturable_cuda(
 void nvte_multi_tensor_adam_capturable_master_cuda(
     int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists, const size_t num_tensor_lists,
     const size_t num_tensors_per_list, NVTETensor lr, const float beta1, const float beta2,
-    const float epsilon, NVTETensor step, const int mode, const int bias_correction,
+    const float epsilon, NVTETensor step, const int mode, const bool bias_correction,
     const float weight_decay, NVTETensor inv_scale, cudaStream_t stream) {
   NVTE_API_CALL(nvte_multi_tensor_adam_capturable_master_cuda);
   using namespace transformer_engine;

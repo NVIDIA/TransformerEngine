@@ -1044,8 +1044,6 @@ void performTest(float (*OP)(const float),
     quant_config.set_nvfp4_4over6_err_use_fast_math(use_4over6 && use_4over6_err_use_fast_math);
 
     // Call appropriate function based on operation type
-    // Activation functions take 3 parameters (input, output, stream)
-    // nvte_quantize_v2 takes 4 parameters (input, output, quant_config, stream)
     if (OP == &gelu) {
         nvte_gelu(input.data(), output.data(), 0);
     } else if (OP == &silu) {
@@ -1057,7 +1055,7 @@ void performTest(float (*OP)(const float),
     } else if (OP == &srelu) {
         nvte_srelu(input.data(), output.data(), 0);
     } else {
-        nvte_quantize_v2(input.data(), output.data(), quant_config, 0);
+        nvte_quantize(input.data(), output.data(), quant_config, 0);
     }
 
     cudaDeviceSynchronize();
@@ -1170,8 +1168,8 @@ void performTestColumnwiseOnly2D(const std::vector<size_t>& shape) {
     quant_config.set_stochastic_rounding(false);
     quant_config.set_nvfp4_2d_quantization(true);
 
-    nvte_quantize_v2(input.data(), output_both.data(), quant_config, 0);
-    nvte_quantize_v2(input.data(), output_col.data(), quant_config, 0);
+    nvte_quantize(input.data(), output_both.data(), quant_config, 0);
+    nvte_quantize(input.data(), output_col.data(), quant_config, 0);
 
     cudaDeviceSynchronize();
     auto err = cudaGetLastError();
@@ -1260,7 +1258,7 @@ void performTestRowScaledTranspose(const std::vector<size_t>& shape) {
     fillCase<fp32>(&input, InputsFillCase::uniform);
 
     // System under test: row-scaled NVFP4 with both directions requested in one
-    // call. The transpose kernel is selected by the generic nvte_quantize_v2
+    // call. The transpose kernel is selected by the generic nvte_quantize
     // dispatch when a row-scaled tensor (set_row_scaled_nvfp4) also allocates a
     // columnwise output -- no dedicated config flag.
     Tensor output("output", shape, otype, /*rowwise=*/true, /*columnwise=*/true,
@@ -1271,7 +1269,7 @@ void performTestRowScaledTranspose(const std::vector<size_t>& shape) {
     output.set_row_scaled_nvfp4(true);
     QuantizationConfigWrapper quant_config;
     quant_config.set_stochastic_rounding(false);
-    nvte_quantize_v2(input.data(), output.data(), quant_config, 0);
+    nvte_quantize(input.data(), output.data(), quant_config, 0);
 
     // Reference (rowwise direction): trusted row-scaled 1D kernel on the input.
     Tensor ref_row("ref_row", shape, otype, /*rowwise=*/true, /*columnwise=*/false,
@@ -1279,7 +1277,7 @@ void performTestRowScaledTranspose(const std::vector<size_t>& shape) {
     ref_row.set_row_scaled_nvfp4(true);
     QuantizationConfigWrapper ref_config;
     ref_config.set_stochastic_rounding(false);
-    nvte_quantize_v2(input.data(), ref_row.data(), ref_config, 0);
+    nvte_quantize(input.data(), ref_row.data(), ref_config, 0);
 
     // Reference (columnwise direction): trusted row-scaled 1D kernel on input^T.
     input.to_cpu();
@@ -1292,7 +1290,7 @@ void performTestRowScaledTranspose(const std::vector<size_t>& shape) {
     Tensor ref_col("ref_col", shape_t, otype, /*rowwise=*/true, /*columnwise=*/false,
                    NVTE_NVFP4_1D_SCALING);
     ref_col.set_row_scaled_nvfp4(true);
-    nvte_quantize_v2(input_t.data(), ref_col.data(), ref_config, 0);
+    nvte_quantize(input_t.data(), ref_col.data(), ref_config, 0);
 
     cudaDeviceSynchronize();
     ASSERT_EQ(cudaGetLastError(), cudaSuccess) << cudaGetErrorString(cudaGetLastError());
@@ -1340,6 +1338,59 @@ void performTestRowScaledTranspose(const std::vector<size_t>& shape) {
     }
     const float* col_amax = output.cpu_columnwise_amax_ptr<float>();
     const float* ref_col_amax = ref_col.cpu_rowwise_amax_ptr<float>();
+    for (size_t j = 0; j < cols; ++j) {
+        ASSERT_EQ(col_amax[j], ref_col_amax[j]) << "columnwise amax mismatch at col " << j;
+    }
+}
+
+// Columnwise-only row-scaled NVFP4 cast must reproduce the columnwise half of
+// the both-directions cast bitwise.
+template <typename InputType>
+void performTestRowScaledColumnwiseOnly(const std::vector<size_t>& shape) {
+    using namespace test;
+
+    const DType itype = TypeInfo<InputType>::dtype;
+    const DType otype = DType::kFloat4E2M1;
+    const size_t rows = first_dimension(shape);
+    const size_t cols = last_dimension(shape);
+
+    Tensor input("input", shape, itype);
+    fillCase<fp32>(&input, InputsFillCase::uniform);
+
+    Tensor output("output", shape, otype, /*rowwise=*/false, /*columnwise=*/true,
+                  NVTE_NVFP4_1D_SCALING);
+    output.set_row_scaled_nvfp4(true);
+    Tensor ref("ref", shape, otype, /*rowwise=*/true, /*columnwise=*/true,
+               NVTE_NVFP4_1D_SCALING);
+    ref.set_row_scaled_nvfp4(true);
+
+    QuantizationConfigWrapper quant_config;
+    quant_config.set_stochastic_rounding(false);
+    nvte_quantize(input.data(), output.data(), quant_config, 0);
+    nvte_quantize(input.data(), ref.data(), quant_config, 0);
+
+    cudaDeviceSynchronize();
+    ASSERT_EQ(cudaGetLastError(), cudaSuccess) << cudaGetErrorString(cudaGetLastError());
+
+    output.to_cpu();
+    ref.to_cpu();
+
+    const size_t col_mismatches = count_nvfp4_code_mismatches(
+        output.columnwise_cpu_dptr<fp4e2m1>(), ref.columnwise_cpu_dptr<fp4e2m1>(),
+        static_cast<int>(cols), static_cast<int>(rows));
+    ASSERT_EQ(col_mismatches, 0u) << "columnwise FP4 mismatch " << col_mismatches << "/"
+                                  << (cols * rows);
+
+    const std::array<size_t, 4> sd_t = get_scale_tensor_dims(cols, rows, 1, 16);
+    size_t scale_mismatches = 0;
+    compare_scaling_factors<fp8e4m3>("columnwise_scales",
+                                     output.columnwise_cpu_scale_inv_ptr<fp8e4m3>(),
+                                     ref.columnwise_cpu_scale_inv_ptr<fp8e4m3>(),
+                                     sd_t[0], sd_t[1], sd_t[3], scale_mismatches);
+    ASSERT_EQ(scale_mismatches, 0u);
+
+    const float* col_amax = output.cpu_columnwise_amax_ptr<float>();
+    const float* ref_col_amax = ref.cpu_columnwise_amax_ptr<float>();
     for (size_t j = 0; j < cols; ++j) {
         ASSERT_EQ(col_amax[j], ref_col_amax[j]) << "columnwise amax mismatch at col " << j;
     }
@@ -1562,6 +1613,13 @@ TEST_P(CastNVFP4RowScaledTransposeTestSuite, MatchesRowScaledReference) {
     performTestRowScaledTranspose<bf16>(GetParam());
 }
 
+TEST_P(CastNVFP4RowScaledTransposeTestSuite, ColumnwiseOnlyMatchesBothDirections) {
+    if (getDeviceComputeCapability() < blackwellComputeCapability) {
+        GTEST_SKIP();
+    }
+    performTestRowScaledColumnwiseOnly<bf16>(GetParam());
+}
+
 INSTANTIATE_TEST_SUITE_P(
     OperatorTest,
     CastNVFP4RowScaledTransposeTestSuite,
@@ -1608,10 +1666,9 @@ TEST(NVFP4UE5M3ReferenceTest, Grouped) {
 
   Tensor output_storage("ue5m3_group_output_storage", input_shape, DType::kFloat4E2M1,
                         true, false, NVTE_NVFP4_1D_SCALING, DType::kFloat8UE5M3);
-  const NVTEBasicTensor storage_data =
-      nvte_get_tensor_param(output_storage.data(), kNVTERowwiseData);
+  const NVTEBasicTensor storage_data = get_tensor_param(output_storage.data(), kNVTERowwiseData);
   const NVTEBasicTensor storage_scales =
-      nvte_get_tensor_param(output_storage.data(), kNVTERowwiseScaleInv);
+      get_tensor_param(output_storage.data(), kNVTERowwiseScaleInv);
 
   std::vector<Tensor> output_metadata;
   std::vector<TensorWrapper> output_views;
@@ -1624,8 +1681,7 @@ TEST(NVFP4UE5M3ReferenceTest, Grouped) {
         DType::kFloat4E2M1, true, false, NVTE_NVFP4_1D_SCALING, DType::kFloat8UE5M3);
     output_metadata.back().set_amax(golden_amax);
 
-    const NVTEBasicTensor amax =
-        nvte_get_tensor_param(output_metadata.back().data(), kNVTEAmax);
+    const NVTEBasicTensor amax = get_tensor_param(output_metadata.back().data(), kNVTEAmax);
     auto *data_ptr =
         reinterpret_cast<uint8_t *>(storage_data.data_ptr) + i * rows * cols / 2;
     auto *scale_ptr =
