@@ -30,6 +30,7 @@ from transformer_engine.common.CuTeDSL.utils_nvfp4 import (
     coefficient_of,
     compute_global_encode_sf,
     load_rows,
+    make_raked_layout_tv,
     pack_column_block,
     pack_row_block,
     row_major,
@@ -267,28 +268,12 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
 
         # TV layouts. A pass's block layout maps the same threads onto the 16-element blocks of
         # its tile, each holding one payload word and one scale byte.
+        # The rowwise pass rakes each warp's rows, so that a load reads adjacent rows.
         thr_row = row_major(ROWWISE_THR)
-        val_row = row_major(self._ROWWISE_VAL)
-        tiler_row, tv_row = cute.make_layout_tv(thr_row, val_row)
-        blk_tiler_row, tv_row_blk = cute.make_layout_tv(
-            thr_row, row_major((self._ROWWISE_VAL[0], self._ROWWISE_VAL[1] // BLOCK))
+        tiler_row, tv_row, row_extent = make_raked_layout_tv(ROWWISE_THR, self._ROWWISE_VAL)
+        blk_tiler_row, tv_row_blk, _ = make_raked_layout_tv(
+            ROWWISE_THR, (self._ROWWISE_VAL[0], self._ROWWISE_VAL[1] // BLOCK)
         )
-        row_extent = self._ROWWISE_VAL  # the rows and columns a thread's values span
-        warp_rows = cute.arch.WARP_SIZE // ROWWISE_THR[1]  # thread rows per warp
-        if cutlass.const_expr(warp_rows > 1):
-            # Rake each thread's rows through its warp's band of the tile, so that each load
-            # instruction of a warp reads adjacent rows rather than rows four apart: the rowwise
-            # pass then waits less on its loads.
-            warp_band = warp_rows * self._ROWWISE_VAL[0]
-            # Tile row (value row, thread row in the warp, warp) -> row; make_layout_tv's TV
-            # layout is unchanged.
-            rows = cute.make_layout(
-                (self._ROWWISE_VAL[0], warp_rows, tiler_row[0] // warp_band),
-                stride=(warp_rows, 1, warp_band),
-            )
-            tiler_row = (rows, tiler_row[1])
-            blk_tiler_row = (rows, blk_tiler_row[1])
-            row_extent = (cute.cosize(rows[0]), self._ROWWISE_VAL[1])
         thr_col = row_major(self._COLWISE_THR)
         tiler_col, tv_col = cute.make_layout_tv(thr_col, row_major(self._COLWISE_VAL))
         blk_tiler_col, tv_col_blk = cute.make_layout_tv(
