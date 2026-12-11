@@ -91,8 +91,8 @@ class Kernel {
   /*! \brief CUDA function for given CUDA device
    *
    * Loads the kernel into the device the first time the device is
-   * accessed. Makes the primary context current if the calling thread
-   * has no CUDA context, so driver calls on the function succeed.
+   * accessed. Makes the device's primary context current if the calling
+   * thread has no CUDA context, so driver calls on the function succeed.
    */
   CUfunction get_function(int device_id);
 

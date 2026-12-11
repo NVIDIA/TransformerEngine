@@ -109,9 +109,10 @@ void swap(Kernel& first, Kernel& second) noexcept {
 }
 
 CUfunction Kernel::get_function(int device_id) {
-  // Driver calls on the function need a current context. A thread that has
-  // only used the CUDA runtime API may have none.
-  cuda_driver::ensure_context_exists();
+  // Driver calls on the function need a current context. The CUDA runtime
+  // makes one current only when a runtime call first needs it, so this
+  // thread may have none yet.
+  cuda_driver::ensure_context_exists(device_id);
 
   // Load kernel on device if needed
   auto load_on_device = [&]() {
