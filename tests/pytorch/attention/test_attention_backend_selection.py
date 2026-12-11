@@ -4,6 +4,7 @@
 
 """Focused FA4 eligibility and backend-cache regressions."""
 
+import collections
 from unittest.mock import Mock
 from types import SimpleNamespace
 
@@ -42,6 +43,7 @@ def isolated_backends(monkeypatch):
         },
     )
     monkeypatch.setattr(dpa_module, "_thd_policy_backend_cache", [])
+    monkeypatch.setattr(dpa_module, "_thd_pad_between_seqs_cache", collections.OrderedDict())
 
 
 @pytest.mark.parametrize(
@@ -371,3 +373,60 @@ def _fa4_normalized_kwargs(kwargs):
 def test_fa4_window_sentinel_normalization(sent, expected):
     """Convert only TE's -1 sentinel for both FA4 window argument forms."""
     assert _fa4_normalized_kwargs(sent) == expected
+
+
+def _cu_seqlens(*values):
+    return torch.tensor(values, dtype=torch.int32)
+
+
+@pytest.mark.parametrize(
+    "padded_q,padded_kv,expected",
+    [
+        pytest.param(None, None, False, id="no-padded"),
+        pytest.param("alias", "alias", False, id="aliased"),
+        pytest.param([0, 3, 8], [0, 3, 8], False, id="equal-values"),
+        pytest.param([0, 4, 12], [0, 4, 12], True, id="padded"),
+        pytest.param([0, 3, 12], [0, 3, 12], True, id="tail-padded"),
+        pytest.param("alias", [0, 4, 12], True, id="kv-only-padded"),
+        pytest.param([0, 3, 8], None, False, id="q-only-equal-values"),
+    ],
+)
+def test_thd_pad_between_seqs_detection(padded_q, padded_kv, expected):
+    """Infer THD inter-sequence padding from cu_seqlens values, not tensor identity."""
+    cu_seqlens_q, cu_seqlens_kv = _cu_seqlens(0, 3, 8), _cu_seqlens(0, 3, 8)
+
+    def padded(spec, cu_seqlens):
+        return cu_seqlens if spec == "alias" else None if spec is None else _cu_seqlens(*spec)
+
+    assert (
+        dpa_module._infer_thd_pad_between_seqs(
+            cu_seqlens_q,
+            cu_seqlens_kv,
+            padded(padded_q, cu_seqlens_q),
+            padded(padded_kv, cu_seqlens_kv),
+        )
+        is expected
+    )
+
+
+def test_thd_pad_between_seqs_detection_cuda_graph(monkeypatch):
+    """Graph capture reuses eager results for unmodified tensors and is otherwise conservative."""
+    cu_seqlens, cu_seqlens_padded = _cu_seqlens(0, 3, 8), _cu_seqlens(0, 3, 8)
+    infer = dpa_module._infer_thd_pad_between_seqs
+    args = (cu_seqlens, cu_seqlens, cu_seqlens_padded, cu_seqlens_padded)
+
+    monkeypatch.setattr(dpa_module, "is_graph_capturing", lambda: True)
+    assert infer(*args) is True
+    monkeypatch.setattr(dpa_module, "is_graph_capturing", lambda: False)
+    assert infer(*args) is False
+
+    equal = Mock(wraps=torch.equal)
+    monkeypatch.setattr(torch, "equal", equal)
+    monkeypatch.setattr(dpa_module, "is_graph_capturing", lambda: True)
+    assert infer(*args) is False
+    equal.assert_not_called()
+
+    cu_seqlens_padded[1:] = _cu_seqlens(4, 12)
+    assert infer(*args) is True
+    monkeypatch.setattr(dpa_module, "is_graph_capturing", lambda: False)
+    assert infer(*args) is True
