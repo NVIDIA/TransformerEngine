@@ -2131,6 +2131,36 @@ def test_te_modules_compile_with_quantized_fp8_weight(module, compile_mode):
 
 
 @pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+@pytest.mark.parametrize("module", ["LayerNormLinear", "LayerNormMLP"])
+def test_te_modules_compile_is_first_microbatch_with_quantized_mxfp8_weight(module):
+    """Compiled calls with MXFP8 primary weights and ``is_first_microbatch`` must not cache the
+    weight's GEMM-swizzled-scales view, which would alias the weight across the custom op."""
+    dtype, device = torch.bfloat16, "cuda"
+    fp8_recipe = recipe.MXFP8BlockScaling()
+    with te.quantized_model_init(enabled=True, recipe=fp8_recipe):
+        model = getattr(te, module)(128, 128, params_dtype=dtype, device=device)
+
+    def fn(inp, is_first):
+        with te.autocast(recipe=fp8_recipe):
+            return model(inp, is_first_microbatch=is_first)
+
+    torch._dynamo.reset()
+    compiled = torch.compile(fn, fullgraph=True)
+    for is_first in (True, False):
+        base = torch.randn(128, 128, dtype=dtype, device=device)
+        inp = base.clone().requires_grad_(True)
+        inp_ref = base.clone().requires_grad_(True)
+        out = compiled(inp, is_first)
+        out.sum().backward()
+        out_ref = fn(inp_ref, None)
+        out_ref.sum().backward()
+        torch.testing.assert_close(out, out_ref, atol=_EAGER_ATOL, rtol=_EAGER_RTOL)
+        torch.testing.assert_close(inp.grad, inp_ref.grad, atol=_EAGER_ATOL, rtol=_EAGER_RTOL)
+    assert not model._fp8_workspaces
+
+
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
 @pytest.mark.parametrize("compile_mode", _compile_modes)
 def test_te_linear_compile_with_fp8_output(compile_mode):
