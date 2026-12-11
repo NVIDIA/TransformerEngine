@@ -167,9 +167,6 @@ void check_group_experts(const EpGemmContext& ctx, size_t num_experts) {
              ctx.group.num_experts / ctx.group.ep_size);
 }
 
-// Most local experts NCCL EP's dispatch_pull_count_capable path supports; mirrors its 65536 / 32.
-constexpr size_t kPullCountMaxLocalExperts = 65536 / 32;
-
 // Upper bound on the rows a rank can receive without drops: all dispatched tokens routed top_k
 // ways, plus per-expert alignment padding.
 size_t eager_cap_rows(const EpGemmContext& ctx, size_t num_local_experts) {
@@ -193,18 +190,13 @@ DLTensorWrapper at_rows(DLTensorWrapper operand, size_t rows, size_t crows) {
   return operand;
 }
 
-// Whether the forward dispatch builds its maps from the routing counts: as NCCL EP's
-// dispatch_pull_count_capable, and here only without drops (which make the dispatch report the
-// pre-drop row total) and without the scan metadata exchange.
-bool dispatch_builds_maps(const EpGemmContext& ctx, size_t num_local_experts) {
-  return !ctx.group.drop_on_overflow && !ctx.backend.scan_metadata() &&
-         num_local_experts <= kPullCountMaxLocalExperts;
-}
-
-// Whether the forward dispatch counts the routing and writes the expert layout itself: where it
-// builds its maps, outside eager mode.
-bool dispatch_writes_layout(const EpGemmContext& ctx, size_t num_local_experts) {
-  return !ctx.eager && dispatch_builds_maps(ctx, num_local_experts);
+// Whether the forward dispatch counts the routing and writes the expert layout itself. Eager and
+// scan modes have the prepare write it, as do drops, which make the dispatch report the pre-drop
+// row total.
+// TODO(Phuong): drop the overflow check once NCCL EP writes the post-drop total to
+// offsets[num_experts].
+bool dispatch_writes_layout(const EpGemmContext& ctx) {
+  return !ctx.eager && !ctx.backend.scan_metadata() && !ctx.group.drop_on_overflow;
 }
 
 // The forward combine_gemm GEMM of [rows, k] inputs and n output columns.
@@ -229,10 +221,9 @@ ep::EpCombineGemmConfig combine_fwd_config(const EpGemmContext& ctx, size_t rows
 ep::EpDispatchGemmConfig dispatch_fwd_config(const EpGemmContext& ctx, size_t rows, size_t hidden,
                                              size_t n, size_t num_experts,
                                              NVTEScalingMode scaling_mode) {
-  ep::EpDispatchGemmConfig config{
-      rows,         hidden,           n,
-      num_experts,  ctx.num_clusters, false,
-      scaling_mode, ctx.alignment(),  dispatch_writes_layout(ctx, num_experts)};
+  ep::EpDispatchGemmConfig config{rows,         hidden,           n,
+                                  num_experts,  ctx.num_clusters, false,
+                                  scaling_mode, ctx.alignment(),  dispatch_writes_layout(ctx)};
   config.glu_gate_then_up = ctx.overlap_cfg.glu_gate_then_up != 0;
   return config;
 }
