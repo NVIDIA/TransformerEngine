@@ -13,7 +13,7 @@ from .cpp_extensions.gemm import general_gemm
 
 
 def linear(
-    input: torch.Tensor,
+    input: torch.Tensor,  # pylint: disable=redefined-builtin
     weight: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
     *,

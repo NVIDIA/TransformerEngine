@@ -250,25 +250,20 @@ def general_gemm(
     """Dispatch a GEMM, optionally selecting the cuDNN batch-invariant BF16 forward."""
 
     if batch_invariant:
+        if layout != "TN" or grad or out_dtype not in (None, torch.bfloat16):
+            raise ValueError("Batch-invariant GEMM requires a BF16 linear forward (TN)")
         if (
-            layout != "TN"
-            or grad
-            or gelu
-            or gelu_in is not None
-            or accumulate
-            or alpha != 1.0
-            or beta not in (0.0, None)
-            or out is not None
-            or quantization_params is not None
-            or out_dtype not in (None, torch.bfloat16)
-            or ub is not None
-            or ub_type is not None
-            or extra_output is not None
-            or bulk_overlap
+            quantization_params is not None
             or isinstance(A, QuantizedTensorStorage)
             or isinstance(B, QuantizedTensorStorage)
         ):
-            raise ValueError("Batch-invariant GEMM supports only dense BF16 linear forward")
+            raise ValueError("Batch-invariant GEMM requires dense BF16 operands")
+        if gelu or gelu_in is not None or out is not None or accumulate:
+            raise ValueError("Batch-invariant GEMM does not support GELU or output buffers")
+        if alpha != 1.0 or beta not in (0.0, None):
+            raise ValueError("Batch-invariant GEMM requires alpha=1 and beta=0")
+        if ub is not None or ub_type is not None or extra_output is not None or bulk_overlap:
+            raise ValueError("Batch-invariant GEMM does not support communication overlap")
         if B.ndim < 1 or A.ndim != 2 or B.shape[-1] != A.shape[1]:
             raise ValueError("Expected input [..., K] and weight [N, K]")
         rows = math.prod(B.shape[:-1])

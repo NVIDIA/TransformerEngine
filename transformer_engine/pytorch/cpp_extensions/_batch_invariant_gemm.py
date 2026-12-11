@@ -80,11 +80,11 @@ def _batch_invariant_mm(
 
 
 @_batch_invariant_mm.register_fake
-def _batch_invariant_mm_fake(a, b, bias):
+def _batch_invariant_mm_fake(a, b, bias):  # pylint: disable=unused-argument
     return a.new_empty((a.shape[0], b.shape[1]))
 
 
-def _setup_context(ctx, inputs, output):
+def _setup_context(ctx, inputs, output):  # pylint: disable=unused-argument
     a, b, _ = inputs
     ctx.save_for_backward(a, b)
 
