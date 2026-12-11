@@ -3,6 +3,7 @@
 # See LICENSE for license information.
 
 """Grouped tensor class for handling collections of tensors with different shapes"""
+
 from __future__ import annotations
 
 from typing import List, Optional, Tuple
@@ -11,7 +12,12 @@ import torch
 from torch.utils._pytree import tree_map
 
 from transformer_engine.pytorch.device import te_device_type
-from ..quantized_tensor import QuantizedTensorStorage, Quantizer
+from ..quantized_tensor import (
+    QuantizedTensorStorage,
+    Quantizer,
+    _bind_op_args,
+    _device_conversion_ops,
+)
 from .storage.grouped_tensor_storage import GroupedTensorStorage
 from ..constants import DType
 
@@ -227,6 +233,58 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
             copy_grouped_storage_metadata(out, src)
             return out
 
+        if func in _device_conversion_ops:
+            src = args[0]
+            conversion = _bind_op_args(func, args, kwargs)
+            other = conversion.get("other")
+            dtype = other.dtype if other is not None else conversion.get("dtype")
+            device = other.device if other is not None else conversion.get("device")
+            dtype = src.dtype if dtype is None else dtype
+            device = src.device if device is None else device
+            storage = src.copy()
+            for name, value in vars(storage).items():
+                if not isinstance(value, torch.Tensor):
+                    continue
+                buffer_kwargs = {
+                    name: conversion[name]
+                    for name in ("layout", "pin_memory", "non_blocking", "memory_format")
+                    if name in conversion
+                }
+                buffer_kwargs["device"] = device
+                buffer_kwargs["dtype"] = (
+                    dtype
+                    if name in ("rowwise_data", "columnwise_data") and src.quantizer is None
+                    else value.dtype
+                )
+                setattr(storage, name, torch.ops.aten._to_copy.default(value, **buffer_kwargs))
+            return type(src)(
+                shape=storage.logical_shape,
+                dtype=dtype,
+                num_tensors=storage.num_tensors,
+                shapes=storage.tensor_shapes,
+                quantizer=storage.quantizer,
+                data=storage.rowwise_data,
+                columnwise_data=storage.columnwise_data,
+                scale_inv=storage.scale_inv,
+                columnwise_scale_inv=storage.columnwise_scale_inv,
+                amax=storage.amax,
+                columnwise_amax=storage.columnwise_amax,
+                scale=storage.scale,
+                first_dims=storage.first_dims,
+                last_dims=storage.last_dims,
+                tensor_offsets=storage.tensor_offsets,
+                offsets=storage.offsets,
+                scale_inv_offsets=storage.scale_inv_offsets,
+                columnwise_scale_inv_offsets=storage.columnwise_scale_inv_offsets,
+                with_gemm_swizzled_scales=storage._with_gemm_swizzled_scales,
+                row_scaled_nvfp4=storage.row_scaled_nvfp4,
+                nvfp4_use_4over6=storage.nvfp4_use_4over6,
+                nvfp4_e4m3_max=storage.nvfp4_e4m3_max,
+                scale_inv_dtype=storage._scale_inv_dtype,
+                stride=tuple(src.stride()),
+                requires_grad=False,
+            )
+
         # Parameter construction calls detach()/alias-like paths.
         if func in (torch.ops.aten.detach.default, torch.ops.aten.alias.default):
             src = args[0]
@@ -376,6 +434,33 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
         return super().__torch_dispatch__(func, types, new_args, new_kwargs)
 
     __torch_function__ = torch._C._disabled_torch_function_impl
+
+    # pylint: disable=unnecessary-dunder-call
+    def _get_data(self) -> torch.Tensor:
+        """Detached grouped storage, including its backing buffers."""
+        return super().data
+
+    def _set_data(self, tensor: torch.Tensor) -> None:
+        """Replace backing storage without losing parameter identity or caller state."""
+        if not isinstance(tensor, GroupedTensor):
+            if self.quantizer is not None or not self.all_same_shape():
+                raise TypeError("Assign grouped storage to a quantized or nonuniform GroupedTensor")
+            if tuple(tensor.shape) != tuple(self.shape) or not tensor.is_contiguous():
+                raise ValueError("GroupedTensor data must have the same shape and be contiguous")
+            tensor = GroupedTensor(
+                shape=self.logical_shape,
+                dtype=tensor.dtype,
+                num_tensors=self.num_tensors,
+                shapes=self.tensor_shapes,
+                data=tensor.reshape(-1),
+            )
+        storage = tensor.copy()
+        super(GroupedTensor, type(self)).data.__set__(self, tensor)
+        self.__dict__.update(vars(storage))
+
+    # pylint: enable=unnecessary-dunder-call
+
+    data = property(_get_data, _set_data)
 
     def expand_as(self, other: torch.Tensor) -> torch.Tensor:
         # pylint: disable=missing-function-docstring
