@@ -5,8 +5,28 @@
 """Construct SDPA graphs from immutable descriptors, without framework tensors."""
 
 from dataclasses import dataclass
+import re
 
 from .graph import TensorSpec, apply_tensor_spec, create_tensor
+
+
+# First cuDNN Frontend release whose sdpa_mxfp8 implements causal_exclude_own_block.
+_OWN_BLOCK_MIN_FRONTEND = (1, 33)
+
+
+def _require_own_block_frontend(cudnn):
+    """Reject a cuDNN Frontend that cannot build sdpa_mxfp8(causal_exclude_own_block=...).
+
+    Older releases accept the keyword when the graph is described and only fail when it is
+    lowered, so support selection would otherwise pass and the first forward would fail."""
+    version = getattr(cudnn, "__version__", "")
+    match = re.match(r"(\d+)\.(\d+)", version)
+    if match is None or tuple(map(int, match.groups())) < _OWN_BLOCK_MIN_FRONTEND:
+        raise ValueError(
+            "MXFP8 causal attention without future-token scale leakage requires a cuDNN"
+            " Frontend whose sdpa_mxfp8 accepts causal_exclude_own_block (1.33.0 or later);"
+            f" found {version or 'an unknown version'}."
+        )
 
 
 @dataclass(frozen=True)
@@ -130,6 +150,7 @@ def build_attention_graph(cudnn, graph, spec, *, score_mod=None, score_mod_bprop
         if options.causal_exclude_own_block:
             # MXFP8 forward only: the causal mask also drops each query's own aligned block of
             # keys, so every columnwise V scale read covers visible tokens only.
+            _require_own_block_frontend(cudnn)
             kwargs["causal_exclude_own_block"] = options.causal_exclude_own_block
         if "max" in specs:
             kwargs["score_max"] = tensor("max")
