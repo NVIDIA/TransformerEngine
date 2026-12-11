@@ -505,10 +505,6 @@ def _load_core_library():
     return ctypes.CDLL(_get_shared_object_file("core"), mode=ctypes.RTLD_GLOBAL | os.RTLD_LAZY)
 
 
-# Minimum nvidia-cudnn-frontend for the MoE overlap GEMM kernels.
-MOE_OVERLAP_MIN_CUDNN_FRONTEND = "1.35.0"
-
-
 # Minimum nvidia-cudnn-frontend whose dispatch GLU and dGLU GEMM kernels take
 # ``producer_is_pdl_primary``; older releases release their PDL dependents early without it.
 PDL_PRIMARY_MIN_CUDNN_FRONTEND = "1.36.0"
@@ -523,11 +519,6 @@ def _cudnn_frontend_at_least(minimum: str) -> bool:
         return Version(version("nvidia-cudnn-frontend")) >= Version(minimum)
     except PackageNotFoundError:
         return False
-
-
-def cudnn_frontend_supports_moe_overlap() -> bool:
-    """Whether nvidia-cudnn-frontend is at least ``MOE_OVERLAP_MIN_CUDNN_FRONTEND``."""
-    return _cudnn_frontend_at_least(MOE_OVERLAP_MIN_CUDNN_FRONTEND)
 
 
 def cudnn_frontend_supports_pdl_primary() -> bool:

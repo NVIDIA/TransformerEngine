@@ -13,7 +13,6 @@ import logging
 
 import tvm_ffi
 
-from ... import MOE_OVERLAP_MIN_CUDNN_FRONTEND, cudnn_frontend_supports_moe_overlap
 from ..utils import device_compute_capability, tvm_ffi_function
 
 logger = logging.getLogger(__name__)
@@ -193,11 +192,6 @@ def register_function(fn_name, compile_fn, what) -> bool:
         return True
     if (reason := unsupported_device_reason(what)) is not None:
         logger.warning("%s", reason)
-        return False
-    if not cudnn_frontend_supports_moe_overlap():
-        logger.warning(
-            "The %s needs nvidia-cudnn-frontend %s or newer.", what, MOE_OVERLAP_MIN_CUDNN_FRONTEND
-        )
         return False
     try:
         tvm_ffi.register_global_func(fn_name, tvm_ffi_function(compile_fn()), override=True)

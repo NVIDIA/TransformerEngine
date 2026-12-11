@@ -82,7 +82,6 @@ def test_moe_overlap_toggle(monkeypatch, value, expected):
     monkeypatch.setattr(
         ep, "get_device_compute_capability", lambda: queries.append("capability") or (10, 0)
     )
-    monkeypatch.setattr(ep, "cudnn_frontend_supports_moe_overlap", lambda: True)
     monkeypatch.setattr(ep, "ep_gemm_backends_registered", lambda: True)
     if value is None:
         monkeypatch.delenv("NVTE_MOE_OVERLAP", raising=False)
@@ -94,15 +93,14 @@ def test_moe_overlap_toggle(monkeypatch, value, expected):
 
 
 @pytest.mark.parametrize(
-    "arch,fe_ok,expected",
-    [((9, 0), True, False), ((10, 0), False, False), ((10, 3), True, True), ((10, 7), True, True)],
+    "arch,expected",
+    [((9, 0), False), ((10, 0), True), ((10, 3), True), ((10, 7), True)],
 )
-def test_moe_overlap_arch_and_cudnn_frontend(monkeypatch, arch, fe_ok, expected):
+def test_moe_overlap_arch(monkeypatch, arch, expected):
     from transformer_engine.pytorch import ep
 
     monkeypatch.setattr(ep.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(ep, "get_device_compute_capability", lambda: arch)
-    monkeypatch.setattr(ep, "cudnn_frontend_supports_moe_overlap", lambda: fe_ok)
     monkeypatch.setattr(ep, "ep_gemm_backends_registered", lambda: True)
     monkeypatch.setenv("NVTE_MOE_OVERLAP", "1")
     assert ep._moe_overlap_available() is expected
@@ -113,7 +111,6 @@ def test_moe_overlap_needs_registered_cutedsl_backends(monkeypatch):
 
     monkeypatch.setattr(ep.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(ep, "get_device_compute_capability", lambda: (10, 0))
-    monkeypatch.setattr(ep, "cudnn_frontend_supports_moe_overlap", lambda: True)
     monkeypatch.setattr(ep, "ep_gemm_backends_registered", lambda: False)
     monkeypatch.setenv("NVTE_MOE_OVERLAP", "1")
     assert ep._moe_overlap_available() is False

@@ -17,7 +17,7 @@ import torch.distributed as dist
 
 import transformer_engine_torch as tex
 
-from ..common import cudnn_frontend_supports_moe_overlap, ep_gemm_backends_registered
+from ..common import ep_gemm_backends_registered
 from .constants import DType
 from .cpu_offload import mark_not_offload
 from .distributed import symm_mem_alloc, release_symm_mem_pool
@@ -354,13 +354,11 @@ def _group_deterministic() -> bool:
 
 def _moe_overlap_available() -> bool:
     """Whether the overlapped MoE GEMMs can run: SM 10.0, 10.3 or 10.7 (tcgen05 kernels, no
-    Hopper), cuDNN frontend 1.35.0 or newer, registered EP GEMM backends and ``NVTE_MOE_OVERLAP``
-    on."""
+    Hopper), registered EP GEMM backends and ``NVTE_MOE_OVERLAP`` on."""
     return (
         _moe_overlap_enabled()
         and torch.cuda.is_available()
         and get_device_compute_capability() in ((10, 0), (10, 3), (10, 7))
-        and cudnn_frontend_supports_moe_overlap()
         and ep_gemm_backends_registered()
     )
 
