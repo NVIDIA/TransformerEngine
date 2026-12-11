@@ -119,12 +119,19 @@ void call_every_c_api_function(void) {
 
   /* comm_gemm.h */
   nvte_comm_gemm_ctx_create(NULL, 0, 0);
+  nvte_comm_gemm_ctx_create_v2(NULL, 0, 0, 0);
   nvte_comm_gemm_ctx_destroy(NULL);
+  nvte_comm_gemm_ctx_set_attribute(NULL, 0, NULL, 0);
   nvte_all_gather_gemm(NULL, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL, 0);
   nvte_gemm_reduce_scatter(NULL, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL, 0);
   nvte_gemm_all_reduce(NULL, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL, 0);
+  nvte_gemm_bulk_all_gather(NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL, NULL);
+  nvte_gemm_bulk_reduce_scatter(NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, NULL, NULL,
+                                NULL);
+  nvte_gemm_external_all_gather(NULL, NULL, NULL, NULL);
   nvte_comm_gemm_numroc(NULL, 0);
   nvte_comm_gemm_workspace(NULL, NULL);
+  nvte_comm_gemm_gathered_input(NULL, NULL);
   nvte_cublasmp_version();
   nvte_built_with_cublasmp();
 

@@ -81,12 +81,6 @@ Build Configuration
 Optional Dependencies
 ^^^^^^^^^^^^^^^^^^^^^
 
-.. envvar:: NVTE_UB_WITH_MPI
-
-   :Type: ``int`` (0 or 1)
-   :Default: ``0``
-   :Description: Enable MPI support for userbuffers. When set to ``1``, requires ``MPI_HOME`` to be set to the MPI installation directory.
-
 .. envvar:: NVTE_ENABLE_NVSHMEM
 
    :Type: ``int`` (0 or 1)
@@ -490,12 +484,6 @@ GEMM Configuration
    :Type: ``int``
    :Default: Total SM count
    :Description: External SM margin for GEMM operations. Specifies the number of SMs to use for GEMM operations. The actual number of SMs used is ``sm_count - NVTE_EXT_MARGIN_SM``.
-
-.. envvar:: NVTE_AG_P2P_MULTI_ATOMIC
-
-   :Type: ``int`` (0 or 1)
-   :Default: ``0``
-   :Description: Enable multi-atomic mode for AllGather with atomic GEMM using P2P communication. When set to ``1``, uses ``userbuffers_sendrecv_multiatomic`` for communication during atomic GEMM overlap with AllGather operations. This disables copy engine (CE) usage and enables push mode for userbuffers. This is an advanced optimization for tensor-parallel communication-computation overlap.
 
 CPU Offloading
 ^^^^^^^^^^^^^^

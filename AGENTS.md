@@ -176,7 +176,6 @@ Optional native components add discovery and linking requirements:
 - `NVTE_WITH_NCCL_EP`: NCCL expert parallelism; enabled by default for
   applicable Hopper-or-newer targets and requires compatible NCCL headers and
   libraries.
-- `NVTE_UB_WITH_MPI=1`: MPI userbuffers bootstrap; requires `MPI_HOME`.
 - `NVTE_ENABLE_NVSHMEM=1`: NVSHMEM; requires `NVSHMEM_HOME`.
 - `NVTE_WITH_CUBLASMP=1`: cuBLASMp; may require `CUBLASMP_HOME`.
 - `NVTE_WITH_CUSOLVERMP=1`: cuSolverMp; may require `CUSOLVERMP_HOME`.

@@ -21,10 +21,6 @@
 
 #include "common.h"
 
-class CommOverlapHelper;
-class CommOverlap;
-class CommOverlapP2P;
-
 namespace transformer_engine::pytorch {
 
 /***************************************************************************************************
@@ -140,6 +136,72 @@ at::Tensor linear_attention_affine_prefix(const at::Tensor &initial_states,
                                           const at::Tensor &descriptors);
 
 /***************************************************************************************************
+ * Comm+GEMM overlap
+ **************************************************************************************************/
+
+enum class CommOverlapType { RS = 0, AG = 1 };
+
+// Comm+GEMM context on a TP NCCL communicator.
+class CommGemmOverlap {
+ public:
+  // config sets context attributes by name: num_splits, num_max_streams, cga_size, set_sm_margin,
+  // use_ce, aggregate, gemm_priority, comm_priority and rs_overlap_first_gemm. Unset attributes keep
+  // the backend defaults. A negative max_n leaves the largest n unset.
+  CommGemmOverlap(int64_t comm, int nranks, int rank, bool with_cublasmp, NVTECommGemmAlgoType algo,
+                  int comm_sm_count, const std::map<std::string, int> &config, int64_t max_n);
+  ~CommGemmOverlap();
+
+  CommGemmOverlap(const CommGemmOverlap &) = delete;
+  CommGemmOverlap &operator=(const CommGemmOverlap &) = delete;
+
+  // Synchronizes the device and destroys the context. Further calls do nothing.
+  void destroy();
+
+  // GEMM on local operands, overlapped with the all-gather or reduce-scatter of comm_type, or with
+  // a bulk one of comm_input. comm_output is the output of the bulk reduce-scatter.
+  void execute(const TensorWrapper &A, bool transa, const TensorWrapper &B, bool transb,
+               const TensorWrapper &D, const TensorWrapper &bias, const TensorWrapper &pre_gelu_out,
+               bool grad, bool accumulate, CommOverlapType comm_type, bool bulk_overlap,
+               const TensorWrapper &comm_input, const TensorWrapper &comm_output,
+               cudaStream_t stream);
+
+  // Non-owning view of the operand gathered by the last all-gather, of the class of local, the
+  // local shard. It is valid until the next operation on the context on any rank. None when the
+  // last operation was not an all-gather, after an all-gather GEMM with transb=true or with a B
+  // that is neither unquantized nor FP8 tensor-scaled, and for an empty gathered shape.
+  py::object gathered_input(py::handle local) const;
+
+  // Address and size in bytes of the context's device workspace, (0, 0) before its first operation.
+  std::pair<uintptr_t, size_t> workspace() const;
+
+  NVTECommGemmCtx *ctx() const;
+  bool with_cublasmp() const { return with_cublasmp_; }
+  int get_tp_size() const { return nranks_; }
+
+ private:
+  friend py::object comm_gemm_external_all_gather(CommGemmOverlap &ag, py::handle ag_input,
+                                                  const CommGemmOverlap &gemm);
+
+  NVTECommGemmCtx *ctx_ = nullptr;
+  int nranks_;
+  bool with_cublasmp_;
+  NVTECommGemmAlgoType algo_;
+  int comm_sm_count_;
+  bool has_gathered_input_ = false;
+};
+
+py::bytes nccl_unique_id();
+
+int64_t create_nccl_comm(const std::string &unique_id, int nranks, int rank);
+
+void destroy_nccl_comm(int64_t comm);
+
+// All-gathers ag_input on ag, overlapped with the all-gather GEMM just launched on gemm. Returns the
+// gathered view.
+py::object comm_gemm_external_all_gather(CommGemmOverlap &ag, py::handle ag_input,
+                                         const CommGemmOverlap &gemm);
+
+/***************************************************************************************************
  * GEMM
  **************************************************************************************************/
 
@@ -149,10 +211,11 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
                              py::handle quantizer, std::optional<DType> out_dtype, MaybeTensor bias,
                              DType bias_type, bool gelu, MaybeTensor gelu_in, bool grad,
                              at::Tensor workspace, size_t workspaceSize, bool accumulate,
-                             CommOverlapCore *comm_overlap = nullptr,
+                             CommGemmOverlap *comm_overlap = nullptr,
                              std::optional<CommOverlapType> comm_type = std::nullopt,
                              MaybeTensor extra_output = std::nullopt, bool bulk_overlap = false,
-                             float alpha = 1.0f, std::optional<float> beta = std::nullopt);
+                             py::handle comm_input = py::none(), float alpha = 1.0f,
+                             std::optional<float> beta = std::nullopt);
 
 at::Tensor strided_batched_gemm(py::handle A, bool transa, int64_t batch_dim_a, py::handle B,
                                 bool transb, int64_t batch_dim_b, at::Tensor D, int64_t batch_dim_d,
@@ -836,13 +899,6 @@ void nvshmem_wait_on_current_stream(at::Tensor signal, const std::string &wait_k
 void nvshmem_finalize();
 
 /***************************************************************************************************
- * Comm+GEMM Overlap Wrappers
- **************************************************************************************************/
-
-void bulk_overlap_ag_with_external_gemm(CommOverlap &allgather_communicator, at::Stream send_stream,
-                                        at::Stream recv_stream);
-
-/***************************************************************************************************
  * Newton-Schulz (cuSolverMp)
  **************************************************************************************************/
 
@@ -854,122 +910,5 @@ void newton_schulz(int64_t ctx_ptr, int64_t m, int64_t n, at::Tensor x, int64_t 
                    std::vector<float> coefficients);
 
 }  // namespace transformer_engine::pytorch
-
-/***************************************************************************************************
- * Comm+GEMM Overlap Wrappers
- **************************************************************************************************/
-
-class CommOverlapHelper {
- public:
-  // Shared ownership of an ncclComm_t. The deleter calls ncclCommDestroy when
-  // the last reference (held by the helper and/or any CommOverlap consumers)
-  // is released, so the communicator outlives whichever owner is destroyed
-  // first.
-  using NcclCommSharedPtr = std::shared_ptr<std::remove_pointer<ncclComm_t>::type>;
-
- private:
-  bool initialized{false};
-  bool backend_is_nccl{false};
-  std::map<std::string, c10d::ProcessGroup *> torch_pgs;
-  std::map<std::string, NcclCommSharedPtr> nccl_comms;
-
- public:
-  int myrank = -1;
-  int numranks = -1;
-  int mylocal = -1;
-  int numlocal = -1;
-  int mynode = -1;
-  int numnodes = -1;
-
-  CommOverlapHelper();
-
-  CommOverlapHelper(c10d::ProcessGroup *world_group,
-                    std::optional<c10d::ProcessGroup *> intra_node_group);
-
-  ~CommOverlapHelper();
-
-  void ub_allgather(void *globaldata, size_t globalbytes, void *localdata, size_t localbytes,
-                    ExtComm comm);
-
-  void ub_barrier(ExtComm comm);
-
-  NcclCommSharedPtr get_nccl_comm(std::string comm_name);
-};
-
-class CommOverlap : public transformer_engine::CommOverlapBase {
- private:
-  // Keeps the cuBLASMp NCCL communicator alive for the lifetime of this
-  // instance, independent of the CommOverlapHelper that created it.
-  CommOverlapHelper::NcclCommSharedPtr _nccl_comm;
-  // cuBLASMp: shape and dtype of the buffer view returned by get_buffer()
-  std::vector<size_t> _cublasmp_buffer_shape;
-  at::ScalarType _cublasmp_buffer_dtype{at::kByte};
-
- public:
-  CommOverlap(const std::vector<size_t> &buffer_shape, at::ScalarType buffer_dtype,
-              CommOverlapHelper *helper, int tp_size, int num_splits = 4,
-              int num_max_streams = NVTE_COMM_OVERLAP_MAX_STREAMS, int comm_cga_size = 2,
-              int gemm_priority = 0, int comm_priority = 0, int num_comm_sm = 16,
-              bool set_sm_margin = true, bool atomic_gemm = false,
-              bool rs_overlap_first_gemm = false);
-
-  // cuBLASMp variant. `comm_type`, `buffer_shape`, and `buffer_dtype` size
-  // the construction-time warmup matmul that primes cuBLASMp's lazy NCCL
-  // window registrations and workspace allocation so subsequent matmuls
-  // (including those captured in CUDA graphs) avoid the unsafe lazy paths.
-  // get_buffer() returns a view of cuBLASMp's workspace with `buffer_shape`
-  // and `buffer_dtype`: after an all-gather GEMM, it holds the gathered input.
-  CommOverlap(CommOverlapHelper *helper, int tp_rank, int tp_size,
-              transformer_engine::CommOverlapType comm_type,
-              const std::vector<size_t> &buffer_shape, at::ScalarType buffer_dtype,
-              int num_comm_sm = 16, bool atomic_gemm = false);
-
-  ~CommOverlap() {}
-
-  using transformer_engine::CommOverlapCore::copy_into_buffer;
-  void copy_into_buffer(const at::Tensor &input, bool local_chunk = false);
-
-  at::Tensor get_buffer(bool local_chunk = false,
-                        std::optional<std::vector<int64_t>> shape = std::nullopt);
-
-  std::pair<at::Stream, at::Stream> get_communication_stream();
-
-};  // CommOverlap
-
-class CommOverlapP2P : public transformer_engine::CommOverlapP2PBase {
- private:
-  // Keeps the cuBLASMp NCCL communicator alive for the lifetime of this
-  // instance, independent of the CommOverlapHelper that created it.
-  CommOverlapHelper::NcclCommSharedPtr _nccl_comm;
-  // cuBLASMp: shape and dtype of the buffer view returned by get_buffer()
-  std::vector<size_t> _cublasmp_buffer_shape;
-  at::ScalarType _cublasmp_buffer_dtype{at::kByte};
-
- public:
-  CommOverlapP2P(const std::vector<size_t> &buffer_shape, at::ScalarType buffer_dtype,
-                 CommOverlapHelper *helper, int tp_size,
-                 transformer_engine::CommOverlapType comm_type,
-                 int num_max_streams = NVTE_COMM_OVERLAP_MAX_STREAMS, int comm_cga_size = 1,
-                 int gemm_priority = 0, int comm_priority = 0, int num_comm_sm = 1,
-                 bool set_sm_margin = false, bool atomic_gemm = false, bool use_ce = true,
-                 bool aggregate = false);
-
-  // cuBLASMp variant. See CommOverlap for the `comm_type`/buffer args.
-  CommOverlapP2P(CommOverlapHelper *helper, int tp_rank, int tp_size,
-                 transformer_engine::CommOverlapType comm_type,
-                 const std::vector<size_t> &buffer_shape, at::ScalarType buffer_dtype,
-                 int num_comm_sm = 1, bool atomic_gemm = false);
-
-  ~CommOverlapP2P() {}
-
-  using transformer_engine::CommOverlapP2PBase::copy_into_buffer;
-  void copy_into_buffer(const at::Tensor &input, bool local_chunk = false);
-
-  at::Tensor get_buffer(bool local_chunk = false,
-                        std::optional<std::vector<int64_t>> shape = std::nullopt);
-
-  std::pair<at::Stream, at::Stream> get_communication_stream();
-
-};  // CommOverlapP2P
 
 #endif  // TRANSFORMER_ENGINE_PYTORCH_CSRC_EXTENSIONS_H_

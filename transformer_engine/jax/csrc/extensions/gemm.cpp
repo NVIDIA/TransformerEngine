@@ -99,19 +99,79 @@ std::tuple<TensorWrapper, std::vector<size_t>> xla_buffer_to_nvte_gemm_operand(
   return std::make_tuple(std::move(input), input_shape);
 }
 
-// Build a TensorWrapper for the prepare stage. Operand contents are
-// uninitialized at this point and no kernels are launched.
-static TensorWrapper prepare_operand_tensor(Buffer_Type buf, Buffer_Type scale_inv,
-                                            JAXX_Scaling_Mode scaling_mode,
-                                            const std::vector<size_t> &flat_shape) {
-  auto dtype = convert_ffi_datatype_to_te_dtype(buf.element_type());
-  TensorWrapper t(get_nvte_scaling_mode(scaling_mode));
-  t.set_rowwise_data(buf.untyped_data(), dtype, flat_shape);
-  if (scaling_mode != JAXX_Scaling_Mode::NO_SCALING && scale_inv.element_count() > 0) {
-    auto scale_dtype = convert_ffi_datatype_to_te_dtype(scale_inv.element_type());
-    t.set_rowwise_scale_inv(scale_inv.untyped_data(), scale_dtype, std::vector<size_t>{1});
+// Algorithm of a collective GEMM: ring exchange for both collectives on Userbuffers and, on
+// cuBLASMp, split P2P where multicast is available.
+static NVTECommGemmAlgoType collective_gemm_algo(bool use_cublasmp) {
+  if (!use_cublasmp) {
+    return kNVTECommGemmAlgoSplitP2P;
   }
-  return t;
+  return (getenv<bool>("UB_SKIPMC") || !cuda::supports_multicast()) ? kNVTECommGemmAlgoDefault
+                                                                    : kNVTECommGemmAlgoSplitP2P;
+}
+
+// Runs the collective GEMM of `config` on `stream`, with rhs as A and lhs as B in cuBLAS's
+// column-major order. An all-gather gathers lhs along its first dimension, and a reduce-scatter
+// scatters the output along its first dimension. With `warmup`, the GEMM runs only the first
+// time its shapes, dtypes, scaling mode and layouts are seen on its context, so that the context
+// sets up its buffers and workspaces outside CUDA graph capture. A warmup GEMM first synchronizes
+// the device, since it runs off the execution stream and must not overlap earlier work on its
+// context or in-flight users of its output memory.
+static void collective_gemm(const TensorWrapper &lhs, const std::vector<size_t> &lhs_shape,
+                            const TensorWrapper &rhs, const std::vector<size_t> &rhs_shape,
+                            const TensorWrapper &bias, Result_Type output, const GemmConfig &config,
+                            bool warmup, cudaStream_t stream) {
+  auto &comm_handler = CommunicatorHandler::get();
+  auto &cgemm_config = CgemmConfig::get();
+  const size_t tp_size = comm_handler.tp_size;
+  const bool all_gather = config.collective_op == JAXX_Collective_Op::ALL_GATHER;
+
+  // Global GEMM dimensions: an all-gather distributes n (B) and m (A), a reduce-scatter k.
+  size_t m = config.rhs_transposed ? rhs_shape[0] : rhs_shape[1];
+  size_t n = config.lhs_transposed ? lhs_shape[1] : lhs_shape[0];
+  size_t k = config.rhs_transposed ? rhs_shape[1] : rhs_shape[0];
+  if (all_gather) {
+    m *= tp_size;
+    n *= tp_size;
+  } else {
+    k *= tp_size;
+  }
+
+  auto out_dtype = convert_ffi_datatype_to_te_dtype(output->element_type());
+  std::vector<size_t> out_shape =
+      all_gather ? std::vector<size_t>{n, m / tp_size} : std::vector<size_t>{n / tp_size, m};
+  auto out_ = TensorWrapper(output->untyped_data(), out_shape, out_dtype);
+  NVTE_CHECK(out_.numel() == output->element_count(),
+             "cuBLAS GEMM output buffer size is incorrect, expected ", out_.numel(), " elements ",
+             to_string_like(out_shape), " but got ", output->element_count(), " elements ",
+             to_string_like(output->dimensions()));
+
+  // The all-gather buffer holds the gathered lhs, the reduce-scatter buffer the unreduced output.
+  std::vector<size_t> buffer_shape =
+      all_gather ? std::vector<size_t>{n, k} : std::vector<size_t>{n, m};
+  DType buffer_dtype = all_gather ? lhs.dtype() : out_dtype;
+  auto &registry = CollectiveGemmPlanRegistry::getInstance();
+  auto *ctx = registry.get_context(buffer_shape, buffer_dtype, config.collective_op, stream);
+  if (warmup) {
+    int64_t gemm_signature = 0;
+    hash_combine(gemm_signature, m, n, k, static_cast<int>(lhs.dtype()),
+                 static_cast<int>(rhs.dtype()), static_cast<int>(out_dtype),
+                 static_cast<int>(config.scaling_mode), config.lhs_transposed,
+                 config.rhs_transposed, bias.dptr() != nullptr);
+    if (!registry.mark_warmed_up(ctx, gemm_signature)) {
+      return;
+    }
+    NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+    // A TP peer may still be running an earlier executable's GEMM on this context, whose buffers
+    // the warmup GEMM writes into, so wait until every rank of the TP group has synchronized.
+    // Every rank warms up the same GEMMs, so all of them reach this barrier.
+    comm_handler.nccl_device_barrier_impl();
+  }
+
+  TensorWrapper pre_act_out;
+  auto *comm_gemm = all_gather ? &nvte_all_gather_gemm : &nvte_gemm_reduce_scatter;
+  comm_gemm(ctx, m, n, k, rhs.data(), lhs.data(), out_.data(), bias.data(), pre_act_out.data(),
+            config.rhs_transposed, config.lhs_transposed, false /*grad*/, false /*accumulate*/,
+            cgemm_config.num_comm_sm, stream, collective_gemm_algo(cgemm_config.use_cublasmp));
 }
 
 Error_Type GemmInitV2FFI(Buffer_Type lhs, Buffer_Type lhs_scale_inv, Buffer_Type rhs,
@@ -120,70 +180,32 @@ Error_Type GemmInitV2FFI(Buffer_Type lhs, Buffer_Type lhs_scale_inv, Buffer_Type
                          GemmConfig config) {
   nvte_cublas_handle_init();
 
-  // Init UB buffer
   if (config.collective_op != JAXX_Collective_Op::NONE) {
-    auto &comm_handler = CommunicatorHandler::get();
-    std::vector<size_t> lhs_shape = {
-        product(lhs.dimensions(), 0, config.lhs_axis_boundary),
-        product(lhs.dimensions(), config.lhs_axis_boundary, lhs.dimensions().size())};
-    std::vector<size_t> rhs_shape = {
-        product(rhs.dimensions(), 0, config.rhs_axis_boundary),
-        product(rhs.dimensions(), config.rhs_axis_boundary, rhs.dimensions().size())};
-
-    std::vector<size_t> out_shape = {(config.lhs_transposed) ? lhs_shape[1] : lhs_shape[0],
-                                     (config.rhs_transposed) ? rhs_shape[0] : rhs_shape[1]};
-
-    std::vector<size_t> buffer_shape{0, 0};
-    DType buffer_dtype = convert_ffi_datatype_to_te_dtype(output->element_type());
-    if (config.collective_op == JAXX_Collective_Op::ALL_GATHER) {
-      buffer_shape[0] = lhs_shape[0] * comm_handler.tp_size;
-      buffer_shape[1] = lhs_shape[1];
-      buffer_dtype = convert_ffi_datatype_to_te_dtype(lhs.element_type());
-    } else if (config.collective_op == JAXX_Collective_Op::REDUCE_SCATTER) {
-      buffer_shape[0] = out_shape[0];
-      buffer_shape[1] = out_shape[1];
+    // NVFP4 operands would need a swizzle into the workspace.
+    NVTE_CHECK(!is_nvfp4_scaling(config.scaling_mode), "Collective GEMM does not support NVFP4");
+    bool always_rowwise =
+        (config.scaling_mode == JAXX_Scaling_Mode::NO_SCALING ||
+         (is_tensor_scaling(config.scaling_mode) && nvte_is_non_tn_fp8_gemm_supported()));
+    bool make_lhs_rowwise = (always_rowwise) ? true : !config.lhs_transposed;
+    bool make_rhs_rowwise = (always_rowwise) ? true : config.rhs_transposed;
+    // Operand contents are uninitialized here, and the output the GEMM writes is overwritten by
+    // the execute stage.
+    cudaStream_t prepare_stream = cudaStreamPerThread;
+    auto [lhs_, lhs_shape] = xla_buffer_to_nvte_gemm_operand(
+        prepare_stream, lhs, lhs_scale_inv, nullptr, config.scaling_mode, config.lhs_axis_boundary,
+        make_lhs_rowwise);
+    auto [rhs_, rhs_shape] = xla_buffer_to_nvte_gemm_operand(
+        prepare_stream, rhs, rhs_scale_inv, nullptr, config.scaling_mode, config.rhs_axis_boundary,
+        make_rhs_rowwise);
+    TensorWrapper bias_(get_nvte_scaling_mode(JAXX_Scaling_Mode::NO_SCALING));
+    if (bias.element_count() > 0) {
+      bias_.set_rowwise_data(bias.untyped_data(),
+                             convert_ffi_datatype_to_te_dtype(bias.element_type()),
+                             std::vector<size_t>{static_cast<size_t>(bias.element_count())});
     }
-    auto *executor = CollectiveGemmPlanRegistry::getInstance().get_executor(
-        buffer_shape, buffer_dtype, config.collective_op);
-
-    // Run a dummy cuBLASMp matmul in the prepare stage so its lazy NCCL
-    // window registration and workspace allocation happen outside any
-    // CUDA-graph capture. The throwaway D output gets overwritten on the
-    // next execute-stage call.
-    if (IsCollectiveGemmWithCublasmp() && executor != nullptr) {
-      auto lhs_ = prepare_operand_tensor(lhs, lhs_scale_inv, config.scaling_mode, lhs_shape);
-      auto rhs_ = prepare_operand_tensor(rhs, rhs_scale_inv, config.scaling_mode, rhs_shape);
-      // Match GemmV2FFI's local D shape: AG gathers along axis 0, RS scatters along axis 0.
-      std::vector<size_t> d_shape = out_shape;
-      if (config.collective_op == JAXX_Collective_Op::ALL_GATHER) {
-        d_shape[0] *= comm_handler.tp_size;
-      } else if (config.collective_op == JAXX_Collective_Op::REDUCE_SCATTER) {
-        d_shape[0] /= comm_handler.tp_size;
-      }
-      TensorWrapper d_(get_nvte_scaling_mode(JAXX_Scaling_Mode::NO_SCALING));
-      d_.set_rowwise_data(output->untyped_data(),
-                          convert_ffi_datatype_to_te_dtype(output->element_type()), d_shape);
-      TensorWrapper bias_(get_nvte_scaling_mode(JAXX_Scaling_Mode::NO_SCALING));
-      if (bias.element_count() > 0) {
-        bias_.set_rowwise_data(bias.untyped_data(),
-                               convert_ffi_datatype_to_te_dtype(bias.element_type()),
-                               std::vector<size_t>{static_cast<size_t>(bias.element_count())});
-      }
-      TensorWrapper pre_gelu_out_(get_nvte_scaling_mode(JAXX_Scaling_Mode::NO_SCALING));
-      TensorWrapper dummy;
-      // Match GemmV2FFI's operand swap: rhs becomes A, lhs becomes B.
-      cudaStream_t prepare_stream = cudaStreamPerThread;
-      if (config.collective_op == JAXX_Collective_Op::ALL_GATHER) {
-        executor->split_overlap_ag(rhs_, config.rhs_transposed, lhs_, config.lhs_transposed, d_,
-                                   bias_, pre_gelu_out_, dummy, false /*grad*/,
-                                   false /*accumulate*/, dummy, prepare_stream);
-      } else if (config.collective_op == JAXX_Collective_Op::REDUCE_SCATTER) {
-        executor->split_overlap_rs(rhs_, config.rhs_transposed, lhs_, config.lhs_transposed, d_,
-                                   bias_, pre_gelu_out_, dummy, false /*grad*/,
-                                   false /*accumulate*/, dummy, prepare_stream);
-      }
-      NVTE_CHECK_CUDA(cudaStreamSynchronize(prepare_stream));
-    }
+    collective_gemm(lhs_, lhs_shape, rhs_, rhs_shape, bias_, output, config, true /*warmup*/,
+                    prepare_stream);
+    NVTE_CHECK_CUDA(cudaStreamSynchronize(prepare_stream));
   }
   return ffi_with_cuda_error_check();
 }
@@ -338,60 +360,10 @@ Error_Type GemmV2FFI(cudaStream_t stream, Buffer_Type lhs, Buffer_Type lhs_scale
                      rhs_.data() /*A*/, lhs_.data() /*B*/, beta_ptr, out_.data() /*C*/,
                      out_.data() /*D*/, workspace_.data(), matmul_config, stream);
   } else {
-    std::vector<size_t> buffer_shape{0, 0};
-    DType buffer_dtype = out_dtype;
-    auto &comm_handler = CommunicatorHandler::get();
-    if (config.collective_op == JAXX_Collective_Op::ALL_GATHER) {
-      buffer_shape[0] = lhs_shape[0] * comm_handler.tp_size;
-      buffer_shape[1] = lhs_shape[1];
-      out_shape[0] = out_shape[0] * comm_handler.tp_size;
-      buffer_dtype = convert_ffi_datatype_to_te_dtype(lhs.element_type());
-    } else if (config.collective_op == JAXX_Collective_Op::REDUCE_SCATTER) {
-      buffer_shape[0] = out_shape[0];
-      buffer_shape[1] = out_shape[1];
-      out_shape[0] = out_shape[0] / comm_handler.tp_size;
-    }
     NVTE_CHECK(!fuse_bias || bias_size == out_shape[1], "bias_size=", bias_size,
                ", out_shape[1]=", out_shape[1]);
-    auto executor = CollectiveGemmPlanRegistry::getInstance().get_executor(
-        buffer_shape, buffer_dtype, config.collective_op);
-    auto pre_gelu_ = TensorWrapper(nullptr, std::vector<size_t>{0}, DType::kByte);
-    if (config.collective_op == JAXX_Collective_Op::REDUCE_SCATTER) {
-      auto out_ = TensorWrapper(output->untyped_data(), out_shape, out_dtype);
-      NVTE_CHECK(out_.numel() == output->element_count(),
-                 "cuBLAS GEMM output buffer size is incorrect, expected ", out_.numel(),
-                 " elements ", to_string_like(out_shape), " but got ", output->element_count(),
-                 " elements ", to_string_like(output->dimensions()));
-
-      if (IsCollectiveGemmWithCublasmp()) {
-        // cuBLASMp writes the reduce-scattered result directly into D
-        auto rs_out_ = TensorWrapper(nullptr, std::vector<size_t>{0}, out_dtype);
-        executor->split_overlap_rs(rhs_, config.rhs_transposed, lhs_, config.lhs_transposed, out_,
-                                   bias_, pre_gelu_, workspace_, false /*grad*/,
-                                   false /*accumulate*/, rs_out_, stream);
-      } else {
-        // Userbuffers writes the full GEMM result into ubuf, then reduce-scatters into rs_output
-        auto ubuf_out_ = TensorWrapper(executor->get_ubuf_dptr(), buffer_shape, out_dtype);
-        executor->split_overlap_rs(rhs_, config.rhs_transposed, lhs_, config.lhs_transposed,
-                                   ubuf_out_, bias_, pre_gelu_, workspace_, false /*grad*/,
-                                   false /*accumulate*/, out_, stream);
-      }
-
-    } else if (config.collective_op == JAXX_Collective_Op::ALL_GATHER) {
-      auto aux_out_ = TensorWrapper(nullptr, std::vector<size_t>{0}, out_dtype);  // Empty
-
-      auto out_ = TensorWrapper(output->untyped_data(), out_shape, out_dtype);
-      NVTE_CHECK(out_.numel() == output->element_count(),
-                 "cuBLAS GEMM output buffer size is incorrect, expected ", out_.numel(),
-                 " elements ", to_string_like(out_shape), " but got ", output->element_count(),
-                 " elements ", to_string_like(output->dimensions()));
-      // Copy the distributed LHS operand into the local chunk of the communication buffer
-      executor->copy_into_buffer(stream, lhs_, true, make_lhs_rowwise);
-      // Launch AG+GEMM
-      executor->split_overlap_ag(rhs_, config.rhs_transposed, lhs_, config.lhs_transposed, out_,
-                                 bias_, pre_gelu_, workspace_, false /*grad*/, false /*accumulate*/,
-                                 aux_out_, stream);
-    }
+    collective_gemm(lhs_, lhs_shape, rhs_, rhs_shape, bias_, output, config, false /*warmup*/,
+                    stream);
   }
 
   return ffi_with_cuda_error_check();

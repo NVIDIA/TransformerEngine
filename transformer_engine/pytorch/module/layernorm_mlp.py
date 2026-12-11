@@ -21,11 +21,8 @@ from transformer_engine.pytorch.device import te_device_type
 from .base import (
     dequantize_unusable_grad_output,
     fill_userbuffers_buffer_for_all_gather,
-    get_cublasmp_all_gather_output,
-    _ub_communicators,
     check_ub_name_initialized,
     get_ub,
-    get_ub_is_fp8,
     is_ub_initialized,
     using_cublasmp_backend,
     quantize_weight,
@@ -529,16 +526,12 @@ def _layernorm_mlp_forward_impl(
     if cpu_offloading:
         start_offload(inputmat)
 
-    tp_world_size = get_distributed_world_size(tp_group)
-
     # bwd needs fc1 input when grad is enabled, fc1 needs grad, and either
     # 1) no checkpointing
     # or 2) doing the recomputation with checkpointing
     backwards_needs_fc1_input = fc1_weight_requires_grad and (
         (is_grad_enabled and not checkpoint) or is_recomputation
     )
-
-    device = inp.device
 
     # Configure Userbuffers communication (comm+GEMM overlap)
     ub_overlap_ag = ub_overlap_ag and is_grad_enabled and not return_layernorm_output_gathered
@@ -621,7 +614,7 @@ def _layernorm_mlp_forward_impl(
                     ln_out = fc1_input_quantizer(ln_out)
                 fc1_input_quantizer.set_usage(rowwise=True, columnwise=False)
             if ub_overlap_ag:
-                # Copy into Userbuffers buffer
+                # Initialize Userbuffers all-gather
                 ub_obj_lnout = get_ub("fc1_fprop", fp8)
                 ln_out_total, _ = fill_userbuffers_buffer_for_all_gather(
                     ub_obj_lnout,
@@ -761,7 +754,7 @@ def _layernorm_mlp_forward_impl(
     # 1) checkpointing and not recomputing (in the forward stage, not bwd recompute stage)
     # 2) not checkpointing and grad disabled
     # The `is not ln_out` guard avoids clearing the bwd-saved tensor when
-    # ln_out_total aliases ln_out (cuBLASMp AG-fprop path).
+    # ln_out_total aliases ln_out (comm+GEMM overlap AG-fprop path).
     if (
         ((checkpoint and not is_recomputation) or not is_grad_enabled)
         and ln_out_total is not ln_out_return
@@ -828,26 +821,24 @@ def _layernorm_mlp_forward_impl(
 
         # Configure Userbuffers reduce-scatter if needed
         ub_obj_fc2out = None
-        reduce_scatter_out = None
+        fc2_gemm_output_quantizer = fc2_output_quantizer
         if ub_overlap_rs:
             ub_obj_fc2out = get_ub("fc2_fprop", fp8)
-            dim_size = list(act_out.size())
-            dim_size[0] //= tp_world_size
-            dim_size[-1] = fc2_weight.size(0)
-            reduce_scatter_out = torch.empty(dim_size, dtype=activation_dtype, device=device)
+            if not ub_obj_fc2out.with_cublasmp():
+                # Userbuffers reduce-scatters a BF16 GEMM output
+                fc2_gemm_output_quantizer = None
 
         # ------------------------------------------------------
         # FC2 GEMM
         # ------------------------------------------------------
-        gemm_out, *_, reduce_scatter_out = general_gemm(
+        gemm_out, *_ = general_gemm(
             fc2_weight_final,
             act_out,
             out_dtype=activation_dtype,
             bias=fc2_bias_cast,
-            quantization_params=fc2_output_quantizer,
+            quantization_params=fc2_gemm_output_quantizer,
             ub=ub_obj_fc2out,
             ub_type=tex.CommOverlapType.RS if ub_overlap_rs else None,
-            extra_output=reduce_scatter_out,
         )
         # ------------------------------------------------------
         # Finished FC2 GEMM...
@@ -860,13 +851,7 @@ def _layernorm_mlp_forward_impl(
         # Prepare output tensor
         # Note: Perform tensor-parallel communication if needed
         if ub_overlap_rs:
-            # cuBLASMp writes the reduce-scattered output directly into the
-            # GEMM output tensor; Userbuffers writes it into the extra-output buffer.
-            fc2_out = (
-                gemm_out
-                if ub_obj_fc2out is not None and ub_obj_fc2out.with_cublasmp()
-                else reduce_scatter_out
-            )
+            fc2_out = gemm_out
         elif set_parallel_mode and sequence_parallel:
             fc2_out, _ = reduce_scatter_along_first_dim(gemm_out, tp_group)
         elif set_parallel_mode and tensor_parallel:
@@ -1396,6 +1381,7 @@ def _layernorm_mlp_backward_impl(
         ln_out_total = None
         ln_out_total_work = None
         ub_obj_fc1_dgrad = None
+        bulk_dgrad_input = None
         if args.fc1_weight_requires_grad and args.tensor_parallel and args.sequence_parallel:
             quantizer = None
             if args.fp8 or args.debug:
@@ -1403,7 +1389,7 @@ def _layernorm_mlp_backward_impl(
                 set_quantizer_usage_for_wgrad_all_gather(quantizer)
             if ub_bulk_dgrad:
                 ub_obj_fc1_dgrad = get_ub("fc1_dgrad", args.fp8)
-                ln_out_total, _ = fill_userbuffers_buffer_for_all_gather(
+                bulk_dgrad_input, _ = fill_userbuffers_buffer_for_all_gather(
                     ub_obj_fc1_dgrad,
                     ln_out,
                     quantizer,
@@ -1461,6 +1447,30 @@ def _layernorm_mlp_backward_impl(
         if args.fc2_weight_quantizer is not None and isinstance(fc2_weight, QuantizedTensorStorage):
             fc2_weight.update_usage(columnwise_usage=True)
 
+        grad_output_for_external_all_gather = None
+        if (
+            args.fc2_weight_requires_grad
+            and args.ub_overlap_ag
+            and isinstance(args.fc2_grad_output_quantizer, MXFP8Quantizer)
+            and not ub_obj_fc2_dgrad.with_cublasmp()
+        ):
+            # UB does not support pipelined overlapping grad output
+            # all-gather with wgrad GEMM. Also, we can't
+            # convert row-scaled MXFP8 to column-scaled, so we
+            # can't reuse the grad output that was gathered
+            # for the dgrad GEMM. We work around by explicitly
+            # overlapping the AG operation with the dgrad GEMM.
+            # The AG input must be ready when the dgrad GEMM launches.
+            ub_obj_fc2_wgrad = get_ub("fc2_wgrad", args.fp8)
+
+            args.fc2_grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
+            grad_output_for_external_all_gather, _ = fill_userbuffers_buffer_for_all_gather(
+                ub_obj_fc2_wgrad,
+                grad_output_arg,
+                args.fc2_grad_output_quantizer,
+                args.tp_group,
+            )
+
         # Perform GEMM
         gemm_output, *_ = general_gemm(
             fc2_weight,
@@ -1501,27 +1511,24 @@ def _layernorm_mlp_backward_impl(
         # its workspace, as Userbuffers leaves it in its persistent buffer,
         # so fc2_wgrad reuses it for unquantized and per-tensor FP8 data. A
         # delayed wgrad runs after the workspace is reused, and other formats
-        # need data the dgrad GEMM did not gather, so those gather here.
+        # need data the dgrad GEMM did not gather, so those gather here,
+        # except MXFP8 data that Userbuffers gathers alongside the dgrad GEMM.
         # Route through the same FP8-aware all-gather as the non-overlap path
         # in ``TransformerEngineBaseModule.grad_output_preprocess`` by passing
         # the grad_output quantizer. Per-tensor FP8 can reconstruct columnwise
         # data from the gathered rowwise data; MXFP8 must instead quantize
         # the original gradient columnwise to avoid double quantization.
         # NVFP4 gathers the columnwise data quantized with the rowwise data.
-        if (
-            args.fc2_weight_requires_grad
-            and args.ub_overlap_ag
-            and args.ub_obj_gradout is not None
-            and args.ub_obj_gradout.with_cublasmp()
-        ):
+        if args.fc2_weight_requires_grad and args.ub_overlap_ag and args.ub_obj_gradout is not None:
             grad_output_total = None
-            if not (args.wgrad_store is not None and args.wgrad_store.delay_wgrad_compute()):
-                grad_output_total = get_cublasmp_all_gather_output(
-                    args.ub_obj_gradout,
-                    grad_output,
-                    args.fc2_grad_output_quantizer,
-                    args.tp_group,
+            if grad_output_for_external_all_gather is not None:
+                grad_output_total = tex.comm_gemm_external_all_gather(
+                    ub_obj_fc2_wgrad,
+                    grad_output_for_external_all_gather,
+                    ub_obj_fc2_dgrad,
                 )
+            elif not (args.wgrad_store is not None and args.wgrad_store.delay_wgrad_compute()):
+                grad_output_total = args.ub_obj_gradout.gathered_input(grad_output)
             if grad_output_total is None:
                 if args.fc2_grad_output_quantizer is not None:
                     set_quantizer_usage_for_wgrad_all_gather(args.fc2_grad_output_quantizer)
@@ -1542,44 +1549,6 @@ def _layernorm_mlp_backward_impl(
 
         fc2_wgrad = None
         if args.fc2_weight_requires_grad:
-            # Prepare grad output tensor
-            # Note: Synchronize tensor-parallel communication and
-            # make sure required data is available
-            if (
-                args.ub_overlap_ag
-                and isinstance(args.fc2_grad_output_quantizer, MXFP8Quantizer)
-                and not ub_obj_fc2_dgrad.with_cublasmp()
-            ):
-                # UB does not support pipelined overlapping grad output
-                # all-gather with wgrad GEMM. Also, we can't
-                # convert row-scaled MXFP8 to column-scaled, so we
-                # can't reuse the grad output that was gathered
-                # for the dgrad GEMM. We work around by explicitly
-                # overlapping the AG operation with the dgrad GEMM.
-
-                # Get the communication stream from the dgrad GEMM to use for the AG
-                dgrad_send_stream, dgrad_recv_stream = ub_obj_fc2_dgrad.get_communication_stream()
-
-                ub_obj_fc2_wgrad = get_ub("fc2_wgrad", args.fp8)
-
-                args.fc2_grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
-
-                # We use the send stream to copy into the userbuffers.
-                # This is the same stream that we will use to access the data in the AG,
-                # so we dont need to add any syncs yet.
-                with torch.cuda.stream(dgrad_send_stream):
-                    grad_output, _ = fill_userbuffers_buffer_for_all_gather(
-                        ub_obj_fc2_wgrad,
-                        grad_output_arg,
-                        args.fc2_grad_output_quantizer,
-                        args.tp_group,
-                    )
-
-                # Allgather grad_outputs[0] using the dgrad streams so we can overlap with the fc2_dgrad gemm
-                tex.bulk_overlap_ag_with_external_gemm(
-                    ub_obj_fc2_wgrad, dgrad_send_stream, dgrad_recv_stream
-                )
-
             # Prepare input tensor
             # Note: Synchronize tensor-parallel communication and
             # make sure required data is available
@@ -1731,7 +1700,7 @@ def _layernorm_mlp_backward_impl(
             ub_obj_fc1_dgrad = get_ub("fc1_dgrad", args.fp8)
             ub_type_fc1_dgrad = tex.CommOverlapType.RS
         else:
-            if ub_bulk_dgrad:
+            if bulk_dgrad_input is not None:
                 # Overlap ln_out all-gather with DGRAD compute
                 ub_obj_fc1_dgrad = get_ub("fc1_dgrad", args.fp8)
                 ub_type_fc1_dgrad = tex.CommOverlapType.AG
@@ -1757,32 +1726,26 @@ def _layernorm_mlp_backward_impl(
         if args.fc1_weight_quantizer is not None and isinstance(fc1_weight, QuantizedTensorStorage):
             fc1_weight.update_usage(columnwise_usage=True)
 
-        # Output buffers for Userbuffers reduce-scatter
-        gemm_out = None
-        reduce_scatter_out = None
-        if args.ub_overlap_rs_dgrad:
-            reduce_scatter_out = torch.empty(
-                fc1_dgrad_shape, dtype=args.activation_dtype, device=te_device_type()
-            )
-        if ub_bulk_wgrad:
-            gemm_out = ub_obj_fc1_wgrad.get_buffer(
-                local_chunk=False, shape=(*dact.shape[:-1], fc1_dgrad_shape[-1])
-            )
+        fc1_dgrad_gemm_quantizer = args.fc1_grad_input_quantizer
+        if ub_bulk_wgrad or (args.ub_overlap_rs_dgrad and not ub_obj_fc1_dgrad.with_cublasmp()):
+            # Userbuffers reduce-scatters a BF16 GEMM output
+            fc1_dgrad_gemm_quantizer = None
 
         # dgrad GEMM
-        gemm_out, *_, reduce_scatter_out = general_gemm(
+        gemm_out, *_ = general_gemm(
             fc1_weight,
             dact,
-            out=gemm_out,
             out_dtype=args.activation_dtype,
-            quantization_params=args.fc1_grad_input_quantizer,
+            quantization_params=fc1_dgrad_gemm_quantizer,
             layout="NN",
             grad=True,
             ub=ub_obj_fc1_dgrad,
             ub_type=ub_type_fc1_dgrad,
-            extra_output=reduce_scatter_out,
             bulk_overlap=ub_bulk_dgrad,
+            comm_input=bulk_dgrad_input,
         )
+        if bulk_dgrad_input is not None:
+            ln_out_total = ub_obj_fc1_dgrad.gathered_input(bulk_dgrad_input)
 
         # FSDP2: Clear columnwise/transpose caches after FC1 dgrad GEMM
         # to prevent them from persisting on the all-gathered buffer.
@@ -1797,15 +1760,10 @@ def _layernorm_mlp_backward_impl(
         fc1_dgrad = None
         fc1_dgrad_work = None
         if args.ub_overlap_rs_dgrad:
-            # cuBLASMp writes the reduce-scattered dgrad directly into the
-            # GEMM output tensor; Userbuffers uses the extra-output buffer.
-            fc1_dgrad = (
-                gemm_out
-                if ub_obj_fc1_dgrad is not None and ub_obj_fc1_dgrad.with_cublasmp()
-                else reduce_scatter_out
-            )
+            fc1_dgrad = gemm_out
         elif ub_bulk_wgrad:
-            fc1_dgrad = ub_obj_fc1_wgrad.get_buffer(local_chunk=True, shape=fc1_dgrad_shape)
+            # Reduce-scattered alongside the WGRAD GEMM
+            fc1_dgrad = gemm_out
         elif args.set_parallel_mode and not ub_bulk_wgrad:
             fc1_dgrad = gemm_out
             if args.sequence_parallel:
@@ -1857,7 +1815,7 @@ def _layernorm_mlp_backward_impl(
             # Output buffer for overlapping grad input
             # reduce-scatter with wgrad GEMM
             reduce_scatter_out = None
-            if ub_bulk_wgrad and ub_obj_fc1_wgrad.is_fp8_ubuf():
+            if ub_bulk_wgrad:
                 reduce_scatter_out = torch.empty(
                     fc1_dgrad_shape, dtype=args.activation_dtype, device=te_device_type()
                 )
@@ -1883,6 +1841,7 @@ def _layernorm_mlp_backward_impl(
                 "ub_type": ub_type_fc1_wgrad,
                 "extra_output": reduce_scatter_out,
                 "bulk_overlap": ub_bulk_wgrad,
+                "comm_input": fc1_dgrad if ub_bulk_wgrad else None,
             }
 
             def fc1_wgrad_gemm(
@@ -1930,12 +1889,7 @@ def _layernorm_mlp_backward_impl(
 
             # Update grad input if overlapping reduce-scatter with wgrad GEMM
             if ub_bulk_wgrad:
-                if ub_obj_fc1_wgrad.is_fp8_ubuf():
-                    fc1_dgrad = reduce_scatter_out
-                else:
-                    fc1_dgrad = ub_obj_fc1_wgrad.get_buffer(
-                        local_chunk=True, shape=fc1_dgrad_shape
-                    ).clone()
+                fc1_dgrad = reduce_scatter_out
 
         # --------------------------------------------------
         # Finished FC1 WGRAD...
@@ -2714,15 +2668,8 @@ class LayerNormMLP(TransformerEngineBaseModule):
         self.symmetric_ar_type = symmetric_ar_type
         self.checkpoint = checkpoint
 
-        # GEMM-GELU fusion is currently only supported with split GEMM-AG overlap
         self.gemm_gelu_fusion = (
-            bool(int(os.getenv("NVTE_GEMM_GELU_FUSION", "0")))
-            and self.activation == "gelu"
-            and all(
-                ("fc1_fprop", use_fp8) not in _ub_communicators
-                or not get_ub("fc1_fprop", use_fp8).is_atomic_gemm()
-                for use_fp8 in [False, True]
-            )
+            bool(int(os.getenv("NVTE_GEMM_GELU_FUSION", "0"))) and self.activation == "gelu"
         )
 
         self.wgrad_store = WeightGradStore(delay_wgrad_compute, ub_bulk_wgrad)
@@ -3022,9 +2969,6 @@ class LayerNormMLP(TransformerEngineBaseModule):
             is_first_microbatch = False
 
         fp8_output = False
-        if self.ub_overlap_rs:
-            if get_ub_is_fp8("fc2_fprop", FP8GlobalStateManager.is_fp8_enabled()):
-                fp8_output = True
 
         inp = self.prepare_forward(inp, num_gemms=2)
 

@@ -25,8 +25,6 @@ from transformer_engine_jax import (
     get_device_compute_capability,
     nvte_built_with_cublasmp,
     initialize_cgemm_communicator,
-    is_collective_gemm_with_cublasmp,
-    get_cgemm_num_max_streams,
     get_grouped_gemm_setup_workspace_size,
     get_cublasLt_version,
 )
@@ -640,11 +638,8 @@ class GemmPrimitive(BasePrimitive):
         if scaling_mode.is_nvfp4_scaling:
             workspace_size += lhs_scale_inv.size + rhs_scale_inv.size
         if not collective_op.is_none:
-            if is_collective_gemm_with_cublasmp():
-                # cuBlasMp manages its own cuBlasLt workspaces per stream
-                workspace_size = 0
-            else:
-                workspace_size *= get_cgemm_num_max_streams()
+            # Comm+GEMM contexts own their workspaces
+            workspace_size = 0
         # cuBLAS workspace ptr must be 256 bytes aligned but JAX buffers are not
         # necessarily 256 bytes aligned, we add some padding to ensure alignment.
         workspace_size += 256
@@ -774,7 +769,7 @@ class GemmPrimitive(BasePrimitive):
 
         if (
             need_reorder
-            and (collective_op.is_reduce_scatter or collective_op.is_all_gather)
+            and collective_op.is_reduce_scatter
             and lhs_scale_inv.shape[0] != 1
             and scaling_mode.is_1d_block_scaling()
         ):
@@ -1095,14 +1090,7 @@ class GemmPrimitive(BasePrimitive):
         lhs_scale_specs = rhs_scale_specs = (None,)
         if scaling_mode.is_1d_block_scaling():
             rhs_scale_specs = rhs_specs
-            # Set the seq spec to None to trigger AG the scales as TE/Common CGEMM w/ Userbuffers
-            # backend does not handle scale collecting yet (cuBLASMp backend does)
-            if collective_op.is_all_gather and not is_collective_gemm_with_cublasmp():
-                lhs_scale_specs = tuple(
-                    None if i == sequence_dim else s for i, s in enumerate(lhs_specs)
-                )
-            else:
-                lhs_scale_specs = lhs_specs
+            lhs_scale_specs = lhs_specs
 
         if not collective_op.is_none:
             if sequence_dim < 0:
