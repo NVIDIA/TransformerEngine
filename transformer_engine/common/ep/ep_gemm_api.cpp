@@ -73,9 +73,9 @@ size_t combine_chunk(size_t n, int configured) {
              ") must not exceed the hidden dimension (", n, ")");
   // NCCL EP push tile of a bfloat16 row: up to 4 16-byte vectors per lane of a warp. A chunk is a
   // multiple of the tile or a divisor of it in whole 256-column steps.
-  const size_t tile = std::min<size_t>(4, DIVUP(n / 8, 32)) * 32 * 8;
-  NVTE_CHECK(chunk % tile == 0 || (chunk < tile && tile % chunk == 0),
-             "combine_chunk_hidden (", chunk, ") must be a multiple of the ", tile,
+  const size_t tile = std::min<size_t>(4, transformer_engine::DIVUP(n / 8, size_t{32})) * 32 * 8;
+  NVTE_CHECK(chunk % tile == 0 || (chunk < tile && tile % chunk == 0), "combine_chunk_hidden (",
+             chunk, ") must be a multiple of the ", tile,
              "-column combine push tile or a divisor of it");
   return chunk;
 }
