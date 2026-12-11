@@ -203,6 +203,11 @@ TEST(UtilTest, NVRTCThreadWithoutContext) {
     GTEST_SKIP() << "A new thread starts on device 0";
   }
 
+  // Allocate first, so the CUDA runtime holds the primary context the
+  // kernel is loaded into
+  int* device_buffer = nullptr;
+  ASSERT_EQ(cudaMalloc(reinterpret_cast<void**>(&device_buffer), 2 * sizeof(int)), cudaSuccess);
+
   // Compile and load the kernel on this thread
   constexpr char kernel_label[] = "my context gtest kernel";
   const char code[] = R"code(
@@ -214,8 +219,6 @@ __global__ void my_kernel(int *data) {
   auto& nvrtc_manager = rtc::KernelManager::instance();
   ASSERT_NO_THROW(
       nvrtc_manager.compile(kernel_label, "my_kernel", code, "test_nvrtc_context_kernel.cu"));
-  int* device_buffer = nullptr;
-  ASSERT_EQ(cudaMalloc(reinterpret_cast<void**>(&device_buffer), 2 * sizeof(int)), cudaSuccess);
 
   // Each driver call on the loaded function runs on a new thread, which has no
   // current CUDA context
@@ -228,6 +231,7 @@ __global__ void my_kernel(int *data) {
       },
       [&] { nvrtc_manager.set_cache_config(kernel_label, CU_FUNC_CACHE_PREFER_NONE); },
       [&] { nvrtc_manager.launch(kernel_label, 1, 1, 0, 0, device_buffer); },
+      [&] { nvrtc_manager.launch_cooperative(kernel_label, 1, 1, 0, 0, device_buffer); },
   };
   for (const auto& driver_call : driver_calls) {
     CUcontext context = nullptr;
