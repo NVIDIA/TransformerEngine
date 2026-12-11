@@ -599,6 +599,8 @@ size_t wgrad_workspace_bytes(const EpGemmContext& ctx, size_t rows, size_t m, si
   for (const bool fp32_out : {false, true}) {
     for (const bool accumulate : {false, true}) {
       for (const size_t signal_unit_tokens : {size_t{0}, ctx.alignment()}) {
+        // An MXFP8 weight gradient reads operands the GEMM before it writes, so it takes no flags.
+        if (signal_unit_tokens > 0 && transformer_engine::is_mxfp8_scaling(scaling_mode)) continue;
         const ep::EpWgradConfig config{rows,
                                        m,
                                        n,
@@ -612,8 +614,7 @@ size_t wgrad_workspace_bytes(const EpGemmContext& ctx, size_t rows, size_t m, si
                                        ctx.alignment(),
                                        routed_tokens};
         // A variant the device or scaling mode does not support (e.g. the SM 10.7 FP32 MXFP8 weight
-        // gradient at or below 256 rows, or an MXFP8 launch that waits on flags) throws a TVM-FFI
-        // error while building; skip it.
+        // gradient at or below 256 rows) throws a TVM-FFI error while building; skip it.
         try {
           const auto layout = config.workspace_layout();
           if (layout.has_value()) {

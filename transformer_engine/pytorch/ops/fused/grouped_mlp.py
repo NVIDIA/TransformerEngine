@@ -29,6 +29,7 @@ from ...distributed_weight import (
     finalize_weight_grads,
     weight_grad_dtype,
 )
+from ...ep import _deterministic_requested
 from ...quantization import Recipe, get_fp8_torch_dtype
 from ...tensor import NVFP4Quantizer, NVFP4Tensor, NVFP4TensorStorage, Quantizer
 from ...tensor.grouped_tensor import GroupedTensor
@@ -126,17 +127,6 @@ def _cudnn_frontend_supports_single_group_runtime_offsets(
     """Check cuDNN FE support for single-group runtime offsets."""
     # The srelu/dsrelu wrappers do not accept use_single_group_runtime_offsets.
     return not issubclass(activation_type, (ScaledSReLU, ScaledTanhSReLU))
-
-
-def _deterministic_algorithms_required() -> bool:
-    """Whether bit-exact reproducibility was asked for. Same union as ``DotProductAttention``.
-
-    Uncached: both knobs can change during the process.
-    """
-    return (
-        not bool(int(os.getenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")))
-        or torch.are_deterministic_algorithms_enabled()
-    )
 
 
 _DETERMINISM_REQUESTED = (
@@ -2672,9 +2662,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
 
         unit_activation_scale = bool(getattr(fc1_ctx, "unit_activation_scale", False))
         # A unit activation scale produces no dprob, so there is nothing to make deterministic.
-        deterministic_dactivation = (
-            not unit_activation_scale and _deterministic_algorithms_required()
-        )
+        deterministic_dactivation = not unit_activation_scale and _deterministic_requested()
         if deterministic_dactivation:
             # Two kernels write dprob and both have to be exact. The cuDNN dactivation
             # epilogue produces it below; then, when scale_bias is set, it is passed to
@@ -4203,7 +4191,7 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
         if (
             not empty_batch
             and (not unit_activation_scale or fc2_op._scale_bias)
-            and _deterministic_algorithms_required()
+            and _deterministic_requested()
             and not self.grouped_gemm_dactivation_is_deterministic()
         ):
             raise RuntimeError(
