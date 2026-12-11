@@ -4,6 +4,7 @@
 
 """Installation script."""
 
+import hashlib
 from importlib import metadata
 import os
 import shutil
@@ -222,6 +223,73 @@ def _discover_nccl_home() -> str:
     )
 
 
+def _hash_nccl_ep_sources(src_dir: Path) -> str:
+    """Compute a deterministic SHA-256 digest of source files under ``src_dir``."""
+    digest = hashlib.sha256()
+    if not src_dir.is_dir():
+        return digest.hexdigest()
+    for root, dirs, files in os.walk(src_dir):
+        dirs[:] = sorted(d for d in dirs if d not in (".git", "build"))
+        root_path = Path(root)
+        for filename in sorted(files):
+            file_path = root_path / filename
+            if file_path.is_symlink():
+                rel = file_path.relative_to(src_dir).as_posix().encode("utf-8")
+                target = os.readlink(file_path).encode("utf-8")
+                digest.update(b"L\0" + rel + b"\0" + target + b"\0")
+                continue
+            if not file_path.is_file():
+                continue
+            rel = file_path.relative_to(src_dir).as_posix().encode("utf-8")
+            content = file_path.read_bytes()
+            digest.update(b"F\0" + rel + b"\0" + str(len(content)).encode("ascii") + b"\0")
+            digest.update(content)
+    return digest.hexdigest()
+
+
+def _nccl_ep_submodule_revision(nccl_root: Path) -> str:
+    """Return a revision fingerprint for ``3rdparty/nccl-extensions``.
+
+    Uses the submodule's git HEAD commit (plus a source digest when ``nccl_ep``
+    has local uncommitted changes) and falls back to hashing the ``nccl_ep``
+    source tree when git metadata is unavailable (e.g. source tarballs).
+    """
+    nccl_ep_dir = nccl_root / "nccl_ep"
+    if shutil.which("git") is not None:
+        try:
+            toplevel = subprocess.check_output(
+                ["git", "-C", str(nccl_root), "rev-parse", "--show-toplevel"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
+            if Path(toplevel).resolve() == nccl_root.resolve():
+                commit = subprocess.check_output(
+                    ["git", "-C", str(nccl_root), "rev-parse", "HEAD"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                ).strip()
+                dirty = subprocess.check_output(
+                    [
+                        "git",
+                        "-C",
+                        str(nccl_root),
+                        "status",
+                        "--porcelain",
+                        "--untracked-files=all",
+                        "--",
+                        "nccl_ep",
+                    ],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                ).strip()
+                if dirty:
+                    return f"git:{commit}:dirty:{_hash_nccl_ep_sources(nccl_ep_dir)}"
+                return f"git:{commit}"
+        except (subprocess.CalledProcessError, OSError):
+            pass
+    return f"files:{_hash_nccl_ep_sources(nccl_ep_dir)}"
+
+
 def build_nccl_ep_submodule() -> str:
     """Build NCCL EP libraries from 3rdparty/nccl-extensions and return NCCL_HOME."""
     nccl_root = current_file_path / "3rdparty" / "nccl-extensions"
@@ -298,18 +366,23 @@ def build_nccl_ep_submodule() -> str:
     append_env_flags("NVCC_PREPEND_FLAGS", nvcc_host_flags)
     append_env_flags("LDFLAGS", nvcc_linker_flags)
 
+    submodule_rev = _nccl_ep_submodule_revision(nccl_root)
     build_signature = "\n".join(
         (
             f"gencode={gencode}",
             f"cxx={env['CXX']}",
             f"bolt_cxx_flags={' '.join(bolt_cxx_flags)}",
             f"bolt_linker_flags={' '.join(nvcc_linker_flags)}",
+            f"submodule_rev={submodule_rev}",
         )
     )
     previous_signature = gencode_stamp.read_text().strip() if gencode_stamp.exists() else None
     if not nccl_ep_shared_lib.exists() or previous_signature != build_signature:
         if nccl_ep_shared_lib.exists() and previous_signature != build_signature:
-            print("[NCCL EP] build configuration changed; rebuilding NCCL EP libraries")
+            print(
+                "[NCCL EP] build configuration or submodule revision changed; "
+                "rebuilding NCCL EP libraries"
+            )
             subprocess.check_call(
                 ["make", "-C", "nccl_ep", "clean"],
                 cwd=str(nccl_root),
