@@ -91,6 +91,9 @@ def _loss_layernorm_mlp(
         collective_op_sets=collective_op_sets,
         quantizer_sets=quantizer_sets,
     )
+    # The target makes the backward depend on the forward output. With a plain jnp.mean the
+    # output gradient is a constant, so XLA may run forward and backward collective GEMMs
+    # concurrently, and those sharing an internal communication buffer then corrupt each other.
     # Mean over tokens, with a sum over the hidden dimension to keep gradients measurable.
     return jnp.mean(
         jnp.sum((output.astype(jnp.float32) - target.astype(jnp.float32)) ** 2, axis=-1)
