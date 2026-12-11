@@ -56,18 +56,18 @@ VARYING_LAST_DIM = "vld"
 VARYING_BOTH_DIMS = "vbd"
 SUPPORTED_SHAPE_REPS = (SAME_BOTH_DIMS, VARYING_FIRST_DIM, VARYING_LAST_DIM, VARYING_BOTH_DIMS)
 
-# Upper bound on the group size (MAX_SUPPORTED_TENSOR_DESCRIPTORS in grouped_tma.cuh); sizes
-# the fixed binary search over the offsets.
-MAX_SUPPORTED_TENSORS = 64
-# How many bytes is a TensorMap
 BYTES_PER_TENSORMAP = 128
 INT64_PER_TENSORMAP = BYTES_PER_TENSORMAP // 8
-# The byte offset of fields in the TensorMap struct
-ROWS_OFFSET = NUM_TENSORMAPS * MAX_SUPPORTED_TENSORS * INT64_PER_TENSORMAP
-COLS_OFFSET = ROWS_OFFSET + MAX_SUPPORTED_TENSORS
-OFFSETS_OFFSET = COLS_OFFSET + MAX_SUPPORTED_TENSORS
-# Size of the TensorMap struct in int64
-TENSOR_MAP_STORAGE_INT64_COUNT = OFFSETS_OFFSET + MAX_SUPPORTED_TENSORS
+WORKSPACE_ALIGNMENT_INT64 = 128 // 8
+
+
+@cute.jit
+def grouped_tma_metadata_offsets(num_tensors: Int32):
+    """Offsets in int64 elements, matching C++ GroupedTmaWorkspaceLayout."""
+    count = cutlass.Int64(num_tensors)
+    rows = NUM_TENSORMAPS * count * INT64_PER_TENSORMAP
+    stride = cute.ceil_div(count, WORKSPACE_ALIGNMENT_INT64) * WORKSPACE_ALIGNMENT_INT64
+    return rows, rows + stride, rows + 2 * stride
 
 
 @cute.jit
@@ -75,14 +75,12 @@ def find_tensor_from_offsets(mOffsets: cute.Tensor, num_tensors: Int32, offset: 
     """Index of the tensor whose element range holds `offset` (find_tensor_from_offsets)."""
     low = Int32(1)
     hi = Int32(num_tensors)
-    # Enough bisection steps for any group of up to MAX_SUPPORTED_TENSORS members.
-    for _ in cutlass.range_constexpr(MAX_SUPPORTED_TENSORS.bit_length()):
-        if low < hi:
-            mid = low + (hi - low) // 2
-            if Int64(mOffsets[mid]) <= offset:
-                low = mid + 1
-            else:
-                hi = mid
+    while low < hi:
+        mid = low + (hi - low) // 2
+        if Int64(mOffsets[mid]) <= offset:
+            low = mid + 1
+        else:
+            hi = mid
     return low - 1
 
 
@@ -408,7 +406,7 @@ def compile_cutedsl_function_from_cfg(cfg: MXFP8GroupQuantizeConfig):
     tensormaps_fake = (
         cute.runtime.make_fake_compact_tensor(
             cutlass.Int64,
-            (TENSOR_MAP_STORAGE_INT64_COUNT,),
+            (cute.sym_int64(),),
             stride_order=(0,),
             memspace=cute.AddressSpace.gmem,
             assumed_align=128,

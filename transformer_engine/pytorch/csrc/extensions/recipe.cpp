@@ -44,21 +44,18 @@ void fused_amax_and_scale_update_after_reduction(const at::Tensor& amax_reductio
     NVTEShape amax_shape = convertTorchShape(amax_histories[i].sizes());
     NVTEBasicTensor amax_history_data = {amax_histories[i].data_ptr(),
                                          static_cast<NVTEDType>(DType::kFloat32), amax_shape};
-    nvte_set_tensor_param_v2(te_amax_histories[i], kNVTERowwiseData, &amax_history_data,
-                             sizeof(amax_history_data));
+    nvte_set_tensor_param(te_amax_histories[i], kNVTERowwiseData, &amax_history_data,
+                          sizeof(amax_history_data));
 
     NVTEShape scale_shape = convertTorchShape(scales[i].sizes());
     NVTEBasicTensor scale_data = {scales[i].data_ptr(), static_cast<NVTEDType>(DType::kFloat32),
                                   scale_shape};
-    nvte_set_tensor_param_v2(te_scales[i], kNVTERowwiseData, &scale_data, sizeof(scale_data));
+    nvte_set_tensor_param(te_scales[i], kNVTERowwiseData, &scale_data, sizeof(scale_data));
   }
-  // The recipe function takes std::vector<NVTETensor> by value, so
-  // construct fresh vectors from the batches.
   nvte_delayed_scaling_recipe_amax_and_scale_update_after_reduction(
-      makeTransformerEngineTensor(amax_reduction_buffer).data(),
-      std::vector<NVTETensor>(te_amax_histories.begin(), te_amax_histories.end()),
-      std::vector<NVTETensor>(te_scales.begin(), te_scales.end()), amax_compute_algo.c_str(),
-      static_cast<NVTEDType>(fp8_dtype), margin, at::cuda::getCurrentCUDAStream());
+      makeTransformerEngineTensor(amax_reduction_buffer).data(), te_amax_histories.data(),
+      te_scales.data(), num_tensors, amax_compute_algo.c_str(), static_cast<NVTEDType>(fp8_dtype),
+      margin, at::cuda::getCurrentCUDAStream());
 }
 
 }  // namespace transformer_engine::pytorch

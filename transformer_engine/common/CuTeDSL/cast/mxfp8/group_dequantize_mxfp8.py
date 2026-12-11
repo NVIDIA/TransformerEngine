@@ -40,7 +40,6 @@ from .group_quantize_mxfp8_common import (
     VARYING_LAST_DIM,
     VARYING_BOTH_DIMS,
     SUPPORTED_SHAPE_REPS,
-    MAX_SUPPORTED_TENSORS,
     BYTES_PER_TENSORMAP,
     INT64_PER_TENSORMAP,
     find_tensor_from_offsets,
@@ -552,7 +551,6 @@ def compile_group_dequantize_function_from_cfg(cfg: MXFP8GroupDequantizeConfig):
         )
 
     multi_tensor = not cfg.IS_SINGLE_TENSOR
-    tensormaps_shape = (MAX_SUPPORTED_TENSORS * INT64_PER_TENSORMAP,)
     return cute.compile(
         MXFP8GroupDequantizeKernel(cfg),
         fake(cfg.FP8_DTYPE, logical_shape, 16),  # mX
@@ -561,8 +559,8 @@ def compile_group_dequantize_function_from_cfg(cfg: MXFP8GroupDequantizeConfig):
         fake(Int64, (cute.sym_int32(),), 8, multi_tensor),  # mOffsets
         fake(Int64, (cute.sym_int32(),), 8, cfg.SHAPE_REP == VARYING_BOTH_DIMS),  # mFirstDims
         fake(Int64, (cute.sym_int32(),), 8, multi_tensor),  # mLastDims
-        fake(Int64, tensormaps_shape, 128, multi_tensor),  # mInputTensormaps
-        fake(Int64, tensormaps_shape, 128, multi_tensor),  # mOutputTensormaps
+        fake(Int64, (cute.sym_int64(),), 128, multi_tensor),  # mInputTensormaps
+        fake(Int64, (cute.sym_int64(),), 128, multi_tensor),  # mOutputTensormaps
         Int32(1),  # num_tensors, supplied at runtime
         cute.runtime.make_fake_stream(),
         options="--enable-tvm-ffi",

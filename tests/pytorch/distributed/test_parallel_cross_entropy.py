@@ -12,8 +12,8 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-import transformer_engine_torch as tex
 import transformer_engine.pytorch as te
+import transformer_engine_torch as tex
 from transformer_engine.common.recipe import MXFP8BlockScaling
 from transformer_engine.pytorch import (
     get_cross_entropy_grad_quantizer,
@@ -318,7 +318,7 @@ def _run_tensor_parallel_mxfp8_grad(rank, world_size, init_file, label_smoothing
             )
             vocab_start = rank * local_vocab
             local_values = values[..., vocab_start : vocab_start + local_vocab]
-            for fp8_dtype in (tex.DType.kFloat8E4M3, tex.DType.kFloat8E5M2):
+            for fp8_dtype in (te.DType.kFloat8E4M3, te.DType.kFloat8E5M2):
                 for reduce_loss in (False, True):
                     quantizer = MXFP8Quantizer(fp8_dtype)
                     grads = []

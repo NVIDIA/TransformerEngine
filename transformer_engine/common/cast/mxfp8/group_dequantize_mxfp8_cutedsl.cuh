@@ -11,17 +11,16 @@
 #include <tvm/ffi/function.h>
 
 #include <cstdint>
-#include <mutex>
+#include <limits>
 #include <optional>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "../../common.h"
 #include "../../tvm_ffi_bridge.h"
 #include "../../util/cuda_runtime.h"
-#include "../../utils.cuh"                   // ShapeRepresentation
-#include "group_dequantize_mxfp8.cuh"        // g_tensor_maps_input, g_tensor_maps_output
+#include "../../utils.cuh"  // ShapeRepresentation
+#include "../core/grouped_tma_workspace.h"
 #include "group_quantize_mxfp8_cutedsl.cuh"  // shape_rep_to_str
 
 namespace transformer_engine {
@@ -85,26 +84,10 @@ struct MXFP8GroupDequantConfig {
   }
 };
 
-// Device addresses of the CUDA kernel's per-member input and output descriptor arrays, cached
-// once per device. Internal linkage keeps this cache paired with the translation unit's symbols.
-static std::pair<void *, void *> group_dequantize_tensor_map_ptrs() {
-  using dispatch::mxfp8::group_dequantize_kernel::g_tensor_maps_input;
-  using dispatch::mxfp8::group_dequantize_kernel::g_tensor_maps_output;
-  static std::vector<std::pair<void *, void *>> cache(cuda::num_devices(), {nullptr, nullptr});
-  static std::vector<std::once_flag> flags(cuda::num_devices());
-  const int device_id = cuda::current_device();
-  NVTE_CHECK(0 <= device_id && device_id < cuda::num_devices(), "invalid CUDA device ID");
-  std::call_once(flags[device_id], [&]() {
-    NVTE_CHECK_CUDA(cudaGetSymbolAddress(&cache[device_id].first, g_tensor_maps_input));
-    NVTE_CHECK_CUDA(cudaGetSymbolAddress(&cache[device_id].second, g_tensor_maps_output));
-  });
-  return cache[device_id];
-}
-
 // Signature mirrors mxfp8::group_dequantize. Returns false to fall back to the CUDA kernel,
 // which also raises the errors for invalid inputs.
 inline bool mxfp8_group_dequantize_cutedsl(const GroupedTensor &input, GroupedTensor *output,
-                                           cudaStream_t stream) {
+                                           cudaStream_t stream, Tensor *workspace) {
   if (!TVMFFICentral::getInstance().get_cutedsl_backend_enabled()) {
     return false;
   }
@@ -133,9 +116,8 @@ inline bool mxfp8_group_dequantize_cutedsl(const GroupedTensor &input, GroupedTe
   const bool is_single_tensor = shape_rep == ShapeRepresentation::SAME_BOTH_DIMS ||
                                 shape_rep == ShapeRepresentation::VARYING_FIRST_DIM;
   if (!is_single_tensor &&
-      (num_tensors == 0 ||
-       num_tensors > dispatch::mxfp8::group_dequantize_kernel::MAX_SUPPORTED_TENSOR_DESCRIPTORS ||
-       last_logical_dim % 128 != 0 || !input.tensor_offsets.has_data())) {
+      (num_tensors == 0 || num_tensors > std::numeric_limits<int32_t>::max() ||
+       last_logical_dim % 128 != 0 || !input.tensor_offsets.has_data() || workspace == nullptr)) {
     return false;
   }
 
@@ -185,15 +167,16 @@ inline bool mxfp8_group_dequantize_cutedsl(const GroupedTensor &input, GroupedTe
     mLastDims = DLTensorWrapper(
         make_basic_tensor(input.last_dims.dptr, DType::kInt64, {num_tensors}), false, device_index);
 
-    // Reuse the CUDA kernel's descriptor arrays, viewed as flat int64.
-    constexpr size_t kTensormapsInt64 =
-        dispatch::mxfp8::group_dequantize_kernel::MAX_SUPPORTED_TENSOR_DESCRIPTORS *
-        sizeof(CUtensorMap) / sizeof(int64_t);
-    const auto [input_maps, output_maps] = group_dequantize_tensor_map_ptrs();
-    mInputTensormaps = DLTensorWrapper(
-        make_basic_tensor(input_maps, DType::kInt64, {kTensormapsInt64}), false, device_index);
+    // The same workspace slots as the CUDA kernel's descriptor arrays, viewed as flat int64.
+    const dispatch::common::GroupedTmaWorkspaceLayout layout(num_tensors);
+    char *const base = static_cast<char *>(workspace->data.dptr);
+    const size_t tensormaps_int64 = num_tensors * sizeof(CUtensorMap) / sizeof(int64_t);
+    mInputTensormaps =
+        DLTensorWrapper(make_basic_tensor(base + layout.input, DType::kInt64, {tensormaps_int64}),
+                        false, device_index);
     mOutputTensormaps = DLTensorWrapper(
-        make_basic_tensor(output_maps, DType::kInt64, {kTensormapsInt64}), false, device_index);
+        make_basic_tensor(base + layout.output_rowwise, DType::kInt64, {tensormaps_int64}), false,
+        device_index);
   }
 
   (*func)(&mX, &mS, &mO, &mOffsets, &mFirstDims, &mLastDims, &mInputTensormaps, &mOutputTensormaps,

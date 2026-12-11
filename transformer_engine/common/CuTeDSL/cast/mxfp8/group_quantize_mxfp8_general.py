@@ -42,12 +42,9 @@ from .group_quantize_mxfp8_common import (
     SAME_BOTH_DIMS,
     VARYING_FIRST_DIM,
     VARYING_BOTH_DIMS,
-    MAX_SUPPORTED_TENSORS,
     BYTES_PER_TENSORMAP,
     INT64_PER_TENSORMAP,
-    ROWS_OFFSET,
-    COLS_OFFSET,
-    OFFSETS_OFFSET,
+    grouped_tma_metadata_offsets,
     MXFP8GroupQuantizeConfig,
     MXFP8GroupQuantizeKernelBase,
     find_tensor_from_offsets,
@@ -194,7 +191,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
         mLastDims: Optional[
             cute.Tensor
         ],  # int64[num_tensors] (VARYING_LAST_DIM / VARYING_BOTH_DIMS)
-        mTensormaps: Optional[cute.Tensor],  # flat int64 view of CUDA TensorMapStorage
+        mTensormaps: Optional[cute.Tensor],  # flat int64 view of the caller's TMA workspace
         num_tensors: Int32,
         mNoop: cute.Pointer,  # f32 cast_noop flag; may be null, checked on device
         mActInput: Optional[cute.Tensor],  # activation input, only with WITH_DACT
@@ -287,6 +284,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
                 mFirstDims,
                 mLastDims,
                 mTensormaps,
+                num_tensors,
                 first_logical_dim,
                 last_logical_dim,
                 tma_atom_x,
@@ -336,6 +334,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
         mFirstDims: Optional[cute.Tensor],
         mLastDims: Optional[cute.Tensor],
         mTensormaps: cute.Tensor,
+        num_tensors: Int32,
         first_logical_dim: Int64,
         last_logical_dim: Int64,
         tma_atom_x: cute.CopyAtom,
@@ -345,7 +344,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
     ) -> None:
         """Update the per-tensor TMA descriptors for the group quantization kernel.
 
-        mTensormaps is a flat int64 view of CUDA's TensorMapStorage: four descriptor
+        mTensormaps is a flat int64 view of the caller's TMA workspace: four descriptor
         arrays followed by the rows, cols, and offsets arrays.
         """
         cfg = self.cfg
@@ -375,14 +374,14 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
                     tensor_id,
                 )
 
-        mTensormaps[ROWS_OFFSET + tensor_id] = Int64(rows)
-        mTensormaps[COLS_OFFSET + tensor_id] = Int64(cols)
-        mTensormaps[OFFSETS_OFFSET + tensor_id] = base_offset
+        rows_offset, cols_offset, offsets_offset = grouped_tma_metadata_offsets(num_tensors)
+        mTensormaps[rows_offset + tensor_id] = Int64(rows)
+        mTensormaps[cols_offset + tensor_id] = Int64(cols)
+        mTensormaps[offsets_offset + tensor_id] = base_offset
 
         def desc_addr(slot: int) -> cute.Pointer:
             return (
-                mTensormaps.iterator
-                + (slot * MAX_SUPPORTED_TENSORS + tensor_id) * INT64_PER_TENSORMAP
+                mTensormaps.iterator + (slot * Int64(num_tensors) + tensor_id) * INT64_PER_TENSORMAP
             )
 
         tensors = [mX]
@@ -723,9 +722,10 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
             # grid = [workers_per_tensor, num_tensors, 1]
             tensor_id = Int32(bidy)
             # Extract tensor's metadata
-            member_rows = Int64(mTensormaps[ROWS_OFFSET + tensor_id])
-            member_cols = Int64(mTensormaps[COLS_OFFSET + tensor_id])
-            member_base = Int64(mTensormaps[OFFSETS_OFFSET + tensor_id])
+            rows_offset, cols_offset, offsets_offset = grouped_tma_metadata_offsets(num_tensors)
+            member_rows = Int64(mTensormaps[rows_offset + tensor_id])
+            member_cols = Int64(mTensormaps[cols_offset + tensor_id])
+            member_base = Int64(mTensormaps[offsets_offset + tensor_id])
             if member_rows > 0 and member_cols > 0:
                 # How many jobs does this tensor have in both directions
                 jobs_X_in_tensor = cute.ceil_div(member_cols, (self.TILE_COLS * self.NUM_TILES_X))
@@ -826,21 +826,19 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
                 # For non-single tensor case, we use persistent kernel so each CTA keeps processing jobs until none is left
                 desc_x = tmap.get_tensormap_ptr(
                     mTensormaps.iterator
-                    + (INPUT_SLOT * MAX_SUPPORTED_TENSORS + tensor_id) * INT64_PER_TENSORMAP
+                    + (INPUT_SLOT * Int64(num_tensors) + tensor_id) * INT64_PER_TENSORMAP
                 )
                 desc_out_row = tmap.get_tensormap_ptr(
                     mTensormaps.iterator
-                    + (ROWWISE_OUTPUT_SLOT * MAX_SUPPORTED_TENSORS + tensor_id)
-                    * INT64_PER_TENSORMAP
+                    + (ROWWISE_OUTPUT_SLOT * Int64(num_tensors) + tensor_id) * INT64_PER_TENSORMAP
                 )
                 desc_out_col = tmap.get_tensormap_ptr(
                     mTensormaps.iterator
-                    + (COLWISE_OUTPUT_SLOT * MAX_SUPPORTED_TENSORS + tensor_id)
-                    * INT64_PER_TENSORMAP
+                    + (COLWISE_OUTPUT_SLOT * Int64(num_tensors) + tensor_id) * INT64_PER_TENSORMAP
                 )
                 desc_act = tmap.get_tensormap_ptr(
                     mTensormaps.iterator
-                    + (ACT_INPUT_SLOT * MAX_SUPPORTED_TENSORS + tensor_id) * INT64_PER_TENSORMAP
+                    + (ACT_INPUT_SLOT * Int64(num_tensors) + tensor_id) * INT64_PER_TENSORMAP
                 )
 
                 if tidx == 0:

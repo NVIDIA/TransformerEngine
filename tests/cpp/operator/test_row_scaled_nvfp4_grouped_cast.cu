@@ -97,7 +97,7 @@ GroupedReference build_reference(const std::vector<std::unique_ptr<Tensor>>& ins
   QuantizationConfigWrapper quant_config;
   quant_config.set_stochastic_rounding(false);
   for (size_t i = 0; i < num_tensors; ++i) {
-    nvte_quantize_v2(ins[i]->data(), ref[i]->data(), quant_config, 0);
+    nvte_quantize(ins[i]->data(), ref[i]->data(), quant_config, 0);
   }
   cudaDeviceSynchronize();
 
@@ -256,7 +256,7 @@ struct GroupedBuffersNVFP4 {
 
   void quantize(cudaStream_t stream) {
     QuantizationConfigWrapper quant_config;
-    nvte_group_quantize(input->data(), output->data(), quant_config, stream);
+    nvte_group_quantize(input->data(), output->data(), nullptr, quant_config, stream);
   }
 };
 

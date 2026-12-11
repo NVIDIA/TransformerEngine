@@ -764,12 +764,18 @@ class TestGroupedTensor:
     @pytest.mark.parametrize("usage", ["rowwise", "columnwise", "both"])
     @pytest.mark.parametrize("optimize_for_gemm", [False, True])
     @pytest.mark.parametrize("output_dbias", [False, True])
+    @pytest.mark.parametrize("num_tensors", [3, 65])
     @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
     def test_quantize_grouped_mxfp8(
-        self, shape_case: str, usage: str, optimize_for_gemm: bool, output_dbias: bool
+        self,
+        shape_case: str,
+        usage: str,
+        optimize_for_gemm: bool,
+        output_dbias: bool,
+        num_tensors: int,
     ) -> None:
         """Test grouped MXFP8 quantization against per-tensor quantization for
-        varying first/last/both dimensions and compact or GEMM-swizzled scales."""
+        varying dimensions and compact or GEMM-swizzled scales."""
         if output_dbias and shape_case != "varying_first":
             pytest.skip("bgrad_group_quantize requires constant last dimension")
 
@@ -785,7 +791,7 @@ class TestGroupedTensor:
         else:  # varying_both
             per_tensor_shapes = [(128, 256), (256, 512), (384, 384)]
 
-        num_tensors = len(per_tensor_shapes)
+        per_tensor_shapes = [per_tensor_shapes[i % 3] for i in range(num_tensors)]
 
         # Each tensor occupies a contiguous chunk of a flat buffer; the kernel
         # locates each chunk via tensor_offsets, so the 2D view below only needs
@@ -823,7 +829,7 @@ class TestGroupedTensor:
             else None
         )
 
-        quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3)
+        quantizer = MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3)
         rowwise = usage in ("rowwise", "both")
         columnwise = usage in ("columnwise", "both")
         quantizer.set_usage(rowwise=rowwise, columnwise=columnwise)
@@ -861,6 +867,121 @@ class TestGroupedTensor:
             expected_dbias = torch.stack([t.sum(dim=0) for t in input_tensors])
             torch.testing.assert_close(dbias, expected_dbias, rtol=1e-5, atol=4e-3)
 
+    @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+    @pytest.mark.parametrize("capture", [False, True])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+    def test_group_quantize_multiple_streams(self, capture: bool, dtype: torch.dtype) -> None:
+        """Independent streams use separate TMA storage. FP16 exercises the CuTeDSL TMA kernel."""
+        quantizer = MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3)
+        quantizer.set_usage(rowwise=True, columnwise=True)
+        streams = [torch.cuda.Stream() for _ in range(5)]
+        num_tensors = 65
+        inputs, metadata, expected = [], [], []
+        for index in range(len(streams)):
+            first = [128 * (1 + (i + index) % 3) for i in range(num_tensors)]
+            last = [128 * (1 + (i + index) % 2) for i in range(num_tensors)]
+            tensor = torch.randn(
+                (1, sum(m * n for m, n in zip(first, last))),
+                device="cuda",
+                dtype=dtype,
+            )
+            rows = torch.tensor(first, device="cuda", dtype=torch.int64)
+            cols = torch.tensor(last, device="cuda", dtype=torch.int64)
+            inputs.append(tensor)
+            metadata.append((rows, cols))
+            expected.append(tex.group_quantize(tensor, quantizer, num_tensors, rows, cols))
+        torch.cuda.synchronize()
+        outputs, graphs = [], []
+        # Each call allocates its TMA storage through the framework.
+        for index in reversed(range(len(streams))):
+            with torch.cuda.stream(streams[index]):
+                outputs.append(
+                    tex.group_quantize(
+                        inputs[index],
+                        quantizer,
+                        num_tensors,
+                        *metadata[index],
+                    )
+                )
+        for stream in streams:
+            stream.synchronize()
+        if capture:
+            outputs = [None] * len(streams)
+            for index, stream in enumerate(streams):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    outputs[index] = tex.group_quantize(
+                        inputs[index],
+                        quantizer,
+                        num_tensors,
+                        *metadata[index],
+                    )
+                graphs.append(graph)
+        for _ in range(20):
+            for index, stream in enumerate(streams):
+                with torch.cuda.stream(stream):
+                    if capture:
+                        graphs[index].replay()
+                    else:
+                        outputs[index] = tex.group_quantize(
+                            inputs[index],
+                            quantizer,
+                            num_tensors,
+                            *metadata[index],
+                        )
+        for stream in streams:
+            stream.synchronize()
+        for actual, reference in zip(outputs, expected):
+            for name in ("rowwise_data", "columnwise_data", "scale_inv", "columnwise_scale_inv"):
+                assert torch.equal(getattr(actual, name), getattr(reference, name)), name
+
+    @pytest.mark.parametrize("capture", [False, True])
+    @pytest.mark.parametrize("rowwise", [False, True])
+    @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+    def test_group_dequantize_concurrent_streams(self, capture: bool, rowwise: bool) -> None:
+        """Varying shapes above 64 groups keep dequantization descriptors private."""
+        count = 65
+        quantizer = MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3)
+        quantizer.set_usage(rowwise=rowwise, columnwise=not rowwise)
+        streams = [torch.cuda.Stream() for _ in range(4)]
+        quantized, expected = [], []
+        for index in range(len(streams)):
+            rows = [128 * (1 + (i + index) % 2) for i in range(count)]
+            cols = [128 * (1 + (i + index) % 3) for i in range(count)]
+            source = torch.randn(
+                (1, sum(m * n for m, n in zip(rows, cols))),
+                dtype=torch.bfloat16,
+                device="cuda",
+            )
+            result = tex.group_quantize(
+                source,
+                quantizer,
+                count,
+                torch.tensor(rows, dtype=torch.int64, device="cuda"),
+                torch.tensor(cols, dtype=torch.int64, device="cuda"),
+            )
+            quantized.append(result)
+            expected.append(tex.group_dequantize(result, te.DType.kBFloat16).rowwise_data.clone())
+        torch.cuda.synchronize()
+        outputs, graphs = [None] * len(streams), []
+        if capture:
+            for index, stream in enumerate(streams):
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    outputs[index] = tex.group_dequantize(quantized[index], te.DType.kBFloat16)
+                graphs.append(graph)
+        for _ in range(20):
+            for index, stream in enumerate(streams):
+                with torch.cuda.stream(stream):
+                    if capture:
+                        graphs[index].replay()
+                    else:
+                        outputs[index] = tex.group_dequantize(quantized[index], te.DType.kBFloat16)
+        for stream in streams:
+            stream.synchronize()
+        for actual, reference in zip(outputs, expected):
+            assert torch.equal(actual.rowwise_data, reference)
+
     @pytest.mark.parametrize("output_dbias", [False, True])
     @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
     def test_group_quantize_precomputed_offsets(self, output_dbias: bool) -> None:
@@ -874,7 +995,7 @@ class TestGroupedTensor:
         ]
         grouped_input = torch.cat(input_tensors, dim=0)
 
-        quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3)
+        quantizer = MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3)
         quantizer.set_usage(rowwise=True, columnwise=False)
         split_sizes = torch.tensor(split_sizes_list, dtype=torch.int64, device="cuda")
         split_sizes, (tensor_offsets,) = tex.splits_to_offsets_multi(
@@ -1165,10 +1286,10 @@ class TestGroupedTensor:
             last_dims = None
 
         if quantization == "mxfp8":
-            quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3)
+            quantizer = MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3)
         else:
             quantizer = Float8CurrentScalingQuantizer(
-                fp8_dtype=tex.DType.kFloat8E4M3,
+                fp8_dtype=te.DType.kFloat8E4M3,
                 device="cuda",
                 force_pow_2_scales=False,
                 amax_epsilon=0.0,
@@ -1232,7 +1353,7 @@ class TestGroupedTensor:
         first_dims = torch.tensor(first_dims_host, dtype=torch.int64, device="cuda")
 
         quantizer = Float8BlockQuantizer(
-            fp8_dtype=tex.DType.kFloat8E4M3,
+            fp8_dtype=te.DType.kFloat8E4M3,
             rowwise=True,
             columnwise=False,
             force_pow_2_scales=_fp8bs_pow2_required,
@@ -1285,7 +1406,7 @@ class TestGroupedTensor:
         shape = (num_tensors * 256, 256)
         if quantization == "fp8_current_scaling":
             quantizer = Float8CurrentScalingQuantizer(
-                fp8_dtype=tex.DType.kFloat8E4M3,
+                fp8_dtype=te.DType.kFloat8E4M3,
                 device="cuda",
                 force_pow_2_scales=False,
                 amax_epsilon=0.0,
@@ -1293,7 +1414,7 @@ class TestGroupedTensor:
             quantizer.set_usage(rowwise=True, columnwise=True)
         else:
             quantizer = Float8BlockQuantizer(
-                fp8_dtype=tex.DType.kFloat8E4M3,
+                fp8_dtype=te.DType.kFloat8E4M3,
                 rowwise=True,
                 columnwise=True,
                 force_pow_2_scales=_fp8bs_pow2_required,
@@ -1514,7 +1635,7 @@ class TestGroupedTensor:
         columnwise = requested_columnwise and not is_non_tn_fp8_gemm_supported()
 
         quantizer = Float8CurrentScalingQuantizer(
-            fp8_dtype=tex.DType.kFloat8E4M3,
+            fp8_dtype=te.DType.kFloat8E4M3,
             device="cuda",
             force_pow_2_scales=False,
             amax_epsilon=0.0,
@@ -1587,7 +1708,7 @@ class TestGroupedTensor:
             if tensor.numel() == 0:
                 continue
             ref_quantizer = Float8CurrentScalingQuantizer(
-                fp8_dtype=tex.DType.kFloat8E4M3,
+                fp8_dtype=te.DType.kFloat8E4M3,
                 device="cuda",
                 rowwise=True,
                 columnwise=False,
@@ -1642,7 +1763,7 @@ class TestGroupedTensor:
         if not force_pow_2_scales and _fp8bs_pow2_required:
             # Non-power-of-2 FP8 block scales cannot be emulated with MXFP8 on Blackwell+.
             quantizer = Float8BlockQuantizer(
-                fp8_dtype=tex.DType.kFloat8E4M3,
+                fp8_dtype=te.DType.kFloat8E4M3,
                 rowwise=True,
                 columnwise=True,
                 force_pow_2_scales=False,
@@ -1685,7 +1806,7 @@ class TestGroupedTensor:
         )
 
         quantizer = Float8BlockQuantizer(
-            fp8_dtype=tex.DType.kFloat8E4M3,
+            fp8_dtype=te.DType.kFloat8E4M3,
             rowwise=rowwise,
             columnwise=columnwise,
             force_pow_2_scales=force_pow_2_scales,
@@ -1705,7 +1826,7 @@ class TestGroupedTensor:
         # be allocated even when only columnwise is consumed, and the columnwise data/scale it
         # emits are independent of whether rowwise is also computed.
         ref_quantizer = Float8BlockQuantizer(
-            fp8_dtype=tex.DType.kFloat8E4M3,
+            fp8_dtype=te.DType.kFloat8E4M3,
             rowwise=True,
             columnwise=True,
             force_pow_2_scales=force_pow_2_scales,
@@ -1981,7 +2102,7 @@ class TestGroupedTensor:
         grouped_input = torch.cat(input_tensors, dim=0)
 
         quantizer = Float8BlockQuantizer(
-            fp8_dtype=tex.DType.kFloat8E4M3,
+            fp8_dtype=te.DType.kFloat8E4M3,
             rowwise=rowwise,
             columnwise=columnwise,
             force_pow_2_scales=_fp8bs_pow2_required,
@@ -2051,7 +2172,7 @@ class TestGroupedTensor:
         grouped_input = torch.cat(input_tensors, dim=0)
 
         quantizer = Float8BlockQuantizer(
-            fp8_dtype=tex.DType.kFloat8E4M3,
+            fp8_dtype=te.DType.kFloat8E4M3,
             rowwise=rowwise,
             columnwise=columnwise,
             force_pow_2_scales=_fp8bs_pow2_required,
