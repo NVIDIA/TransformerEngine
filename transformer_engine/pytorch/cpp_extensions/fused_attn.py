@@ -165,6 +165,7 @@ class _AttentionGraph:
             self.use_cu_seqlens
             and self.q_format == self.kv_format == params["o_format"] == "thd"
             and params.get("page_table_k") is None
+            and params.get("page_table_v") is None
             and not self.mxfp8
             and (params["attn_bias_type"] in ("no_bias", "alibi") or params["bias_batch_size"] == 1)
         )
