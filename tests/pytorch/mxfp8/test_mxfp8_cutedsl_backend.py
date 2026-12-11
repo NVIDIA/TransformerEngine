@@ -807,7 +807,7 @@ def fold_nan_block_scales(output, fp8_dtype, swizzled):
     kernels write NaN.
     """
     data = output["rowwise data"]
-    fp8 = torch.float8_e4m3fn if fp8_dtype == tex.DType.kFloat8E4M3 else torch.float8_e5m2
+    fp8 = torch.float8_e4m3fn if fp8_dtype == te.DType.kFloat8E4M3 else torch.float8_e5m2
     M, N = data.shape
     nan_blocks = data.view(fp8).float().isnan().view(M, N // 32, 32).all(dim=2)
     scales = output["rowwise scales"]
@@ -889,7 +889,7 @@ def test_gated_dtypes(swizzled, is_bwd, act, fp8_dtype, in_dtype):
 def test_gated_swizzled_bwd_tails(act, block_size, in_dtype):
     """Backward with GEMM-swizzled scales for every input dtype and output direction, on a row tail
     and a 128-column tail."""
-    run_gated_test_case(act, True, (264, 384), block_size, in_dtype, tex.DType.kFloat8E4M3, True)
+    run_gated_test_case(act, True, (264, 384), block_size, in_dtype, te.DType.kFloat8E4M3, True)
 
 
 # 264x288 has a row tail and a 32-column tail, and act values below the sigmoid's fast-reciprocal
@@ -907,7 +907,7 @@ def test_gated_swiglu_all_bf16_act_values(swizzled, is_bwd, shape):
         shape,
         BOTH,
         torch.bfloat16,
-        tex.DType.kFloat8E4M3,
+        te.DType.kFloat8E4M3,
         swizzled,
         all_bf16_act=True,
     )
