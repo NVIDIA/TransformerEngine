@@ -162,10 +162,8 @@ General
                  overlaps the NCCL EP communication with the expert GEMMs. Requires an SM 10.0,
                  10.3 or 10.7 GPU, ``nvidia-cudnn-frontend`` 1.35.0 or newer and the CuTeDSL
                  backend (see :envvar:`NVTE_ENABLE_CUTEDSL_BACKEND`). A sequence that cannot run
-                 fused warns once with the reason and runs unfused. The fused op raises
-                 under process-wide deterministic mode (``NVTE_ALLOW_NONDETERMINISTIC_ALGO=0`` or
-                 ``torch.use_deterministic_algorithms(True)``); for reproducible results, bootstrap
-                 EP with ``deterministic=True``.
+                 fused warns once with the reason and runs unfused. For reproducible results,
+                 bootstrap EP with ``deterministic=True``.
 
 .. envvar:: NVTE_GROUPED_TENSOR_HANDLE_POOL_SIZE_MB
 

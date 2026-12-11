@@ -48,7 +48,6 @@ from ..op import FusedOperation, FusibleOperation, OperationContext
 from .._common import maybe_dequantize, validate_ep_buffer
 from .grouped_mlp import (
     _bf16_packed_weight,
-    _deterministic_algorithms_required,
     _postprocess_param_grads,
     _prepare_weight_grad,
     validate_grouped_mlp_dims,
@@ -81,7 +80,7 @@ class FusedMoE(FusedOperation):
     Notes:
       - With the overlap enabled (``NVTE_MOE_OVERLAP=1``), a ``Sequential`` of these ops whose
         static settings do not meet the requirements warns with the reason and runs unfused. A
-        noncontiguous input or a process-wide deterministic mode still raises when the op runs.
+        noncontiguous input still raises when the op runs.
       - The calls of an EP group must run on one CUDA stream.
       - With a fixed receive capacity the op can be captured in a CUDA graph after a warmup call;
         with eager receive sizing (no ``recv_capacity_per_rank``) it synchronizes the host and
@@ -214,7 +213,6 @@ class FusedMoE(FusedOperation):
 
     def _check_runtime_support(self) -> None:
         """Raise for a setting that can change between calls and the GEMMs do not support."""
-        _reject_deterministic_algorithms()
         # TODO(phuonguyen): revisit once non-BF16 compute dtypes are supported.
         if torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") != torch.bfloat16:
             raise RuntimeError("FusedMoE computes in BF16; keep the autocast dtype BF16.")
@@ -278,7 +276,6 @@ class FusedMoE(FusedOperation):
         basic_op_grad_extra_outputs: list[tuple[Optional[torch.Tensor], ...]],
         **_unused,
     ):
-        _reject_deterministic_algorithms()
         _, fc1_op, _, fc2_op, _ = self.basic_ops
         dispatch_ctx, fc1_ctx, _, fc2_ctx, _ = basic_op_ctxs
         operands = self._operands
@@ -551,16 +548,6 @@ class _MXFP8Operands:
     def release(saved):
         """Free the saved tensors the backward is done with."""
         clear_tensor_data(saved.recv_tokens._rowwise_data, saved.recv_tokens._rowwise_scale_inv)
-
-
-def _reject_deterministic_algorithms() -> None:
-    """Raise while deterministic algorithms are required, in the forward and in the backward."""
-    if _deterministic_algorithms_required():
-        raise RuntimeError(
-            "FusedMoE does not support deterministic algorithms: its weight gradient reduces "
-            "over the received tokens in the order NCCL EP delivers them, which is not "
-            "reproducible. Allow nondeterministic algorithms to run the MoE overlap."
-        )
 
 
 def _bf16_grad_output(grad_output) -> torch.Tensor:
