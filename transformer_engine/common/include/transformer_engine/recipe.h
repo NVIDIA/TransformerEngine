@@ -219,9 +219,10 @@ void nvte_fp8_block_scaling_compute_partial_amax(const NVTETensor inp, NVTETenso
  *  - For NVTE_MXFP8_1D_SCALING, both full dimensions must be multiples of 32.
  *    Use 1D shard buffers in flattened matrix order. To request columnwise
  *    casting, supply columnwise data on out_shard and its scales on out_full.
- *  - For NVTE_NVFP4_1D_SCALING, use 16x16 quantization and an even start_offset.
- *    Put the scalar float32 global encoding scale in kNVTEScale and repeat each
- *    tile's inverse scale for its rows in kNVTERowwiseScaleInv.
+ *  - For NVTE_NVFP4_1D_SCALING, use 16x16 quantization, an even number of
+ *    columns and an even start_offset. Put the scalar float32 global encoding
+ *    scale in kNVTEScale and repeat each tile's inverse scale for its rows in
+ *    kNVTERowwiseScaleInv.
  *
  *  \param[in]  inp_shard    Contiguous high-precision input shard.
  *  \param[out] out_shard    Quantized output shard with the same logical size as inp_shard.
