@@ -17,6 +17,7 @@ Philox per output block and the CUDA kernel per thread.
 
 import ctypes
 import os
+import re
 
 import pytest
 import torch
@@ -130,6 +131,12 @@ def get_cfg_key(stochastic_rounding, fast_math, row_scaled, columnwise):
     return f"cutedsl_nvfp4_sm{major * 10 + minor}_" + "_".join("1" if f else "0" for f in flags)
 
 
+def get_amax_key(columnwise_amax):
+    """Mirror of NVFP4GlobalAmaxConfig::to_key (compute_amax_nvfp4_cutedsl.cuh)."""
+    major, minor = device_compute_capability()
+    return f"cutedsl_nvfp4_amax_sm{major * 10 + minor}_{int(columnwise_amax)}"
+
+
 def extract_quantized_output(out, shape, rowwise, columnwise):
     """The bytes both backends must agree on. Scale padding is not written, so only the valid
     region of the scales is taken."""
@@ -173,6 +180,13 @@ def run_test_case(shape, rowwise, columnwise, row_scaled=False, x=None, stochast
     assert (
         tvm_ffi.get_global_func(key, allow_missing=True) is not None
     ), f"CuTeDSL kernel not registered for {key}; the backend fell back to CUDA"
+    # quantize_ computes the global amax with nvte_compute_amax, which the CuTeDSL backend serves
+    # outside row-scaled NVFP4.
+    if not row_scaled:
+        amax_key = get_amax_key(columnwise)
+        assert (
+            tvm_ffi.get_global_func(amax_key, allow_missing=True) is not None
+        ), f"CuTeDSL amax kernel not registered for {amax_key}; the amax fell back to CUDA"
 
     tag = f"{get_shape_id(shape)}/{get_direction_id((rowwise, columnwise))}"
     for name, cuda_bytes in cuda_output.items():
@@ -194,17 +208,115 @@ def test_row_scaled(fast_math, monkeypatch):
 
 
 @pytest.mark.parametrize("direction", DIRECTIONS, ids=get_direction_id)
-@pytest.mark.parametrize("kind", ["zero-blocks", "negative-zero-blocks", "all-zero"])
+@pytest.mark.parametrize(
+    "kind", ["zero-blocks", "negative-zero-blocks", "all-zero", "all-negative-zero"]
+)
 def test_zero_blocks(kind, direction):
     """Zero block amaxes (and, for all-zero, a zero global amax) hit the clamped reciprocal;
-    negative zero checks the sign of zero survives the scaling multiply as in CUDA."""
+    negative zero checks the sign of zero survives the scaling multiply as in CUDA, and that the
+    global amax of an all-negative-zero input is +0."""
     shape = (256, 1024)
     if kind == "all-zero":
         x = torch.zeros(shape, dtype=torch.bfloat16, device="cuda")
+    elif kind == "all-negative-zero":
+        x = torch.full(shape, -0.0, dtype=torch.bfloat16, device="cuda")
     else:
         x = generate_input(shape)
         x.view(-1, NVFP4_BLOCK_SIZE)[::3].fill_(-0.0 if kind == "negative-zero-blocks" else 0.0)
     run_test_case(shape, *direction, x=x)
+
+
+@pytest.mark.parametrize("direction", DIRECTIONS, ids=get_direction_id)
+@pytest.mark.parametrize("shape", [(96, 160), (2080, 1056)], ids=get_shape_id)
+@pytest.mark.parametrize("position", ["first", "last"])
+@pytest.mark.parametrize("aligned", [True, False], ids=["aligned", "unaligned"])
+def test_amax_at_either_end(aligned, position, shape, direction):
+    """The global amax the quantization computes reaches the first and the last element of the
+    input, also when the input fills only part of the amax kernel's last CTA tile, with 32-byte
+    loads and, on an input aligned only to 16 bytes, 16-byte loads."""
+    x = generate_input(shape)
+    if not aligned:
+        buffer = torch.empty(x.numel() + 8, dtype=torch.bfloat16, device="cuda")
+        x = buffer[8:].view(shape).copy_(x)
+        assert x.data_ptr() % 32 == 16
+    x.view(-1)[0 if position == "first" else -1] = 1024.0
+    run_test_case(shape, *direction, x=x)
+
+
+@pytest.mark.parametrize("shape", [(256, 1024), (256, 48)], ids=get_shape_id)
+@pytest.mark.parametrize(
+    "direction",
+    [(True, False), (True, True), (False, True)],
+    ids=["rowwise", "rowwise-columnwise", "columnwise"],
+)
+@pytest.mark.parametrize("kind", ["uniform", "inf", "nan", "subnormal"])
+def test_global_amax_matches_cuda_backend(kind, direction, shape):
+    """The amaxes nvte_compute_amax writes for an NVFP4 output are bit for bit those of the CUDA
+    backend, also for a columnwise-only output, whose quantize kernel is not a CuTeDSL one, and
+    for inputs with an infinity, NaNs or only subnormals. The CuTeDSL amax kernel serves shapes
+    whose flattened dims are multiples of 32, and TE's amax kernel the others."""
+    rowwise, columnwise = direction
+    x = generate_input(shape)
+    if kind == "inf":
+        x[3, 5], x[100, 7] = float("inf"), float("-inf")
+    elif kind == "nan":
+        x.view(-1)[::97] = float("nan")
+    elif kind == "subnormal":
+        # Without their exponent bits, the values are bf16 subnormals or zeros of either sign.
+        x = (x.view(torch.int16) & ~0x7F80).view(torch.bfloat16)
+    quantizer = make_quantizer(rowwise, columnwise)
+
+    def profiled_amaxes(enabled):
+        set_cutedsl_backend(enabled)
+        try:
+            quantize(quantizer, x)  # compiles the kernels outside the profile
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+                out = quantize(quantizer, x)
+                torch.cuda.synchronize()
+        finally:
+            set_cutedsl_backend(False)
+        names = [e.name for e in prof.events()]
+        launched = {
+            "cutedsl": any(re.search(r"amax_kernel\w*NVFP4GlobalAmaxKernel", n) for n in names),
+            "cuda": any(re.search(r"\bamax_kernel\b", n) for n in names),
+        }
+        amaxes = extract_quantized_output(out, shape, rowwise, columnwise)
+        return {k: v.view(torch.int32) for k, v in amaxes.items() if "amax" in k}, launched
+
+    cuda_amaxes, cuda_launched = profiled_amaxes(False)
+    cutedsl_amaxes, cutedsl_launched = profiled_amaxes(True)
+
+    served = all(d % 32 == 0 for d in flat_dims(shape))
+    assert cuda_launched == {"cutedsl": False, "cuda": True}, cuda_launched
+    assert cutedsl_launched == {"cutedsl": served, "cuda": not served}, cutedsl_launched
+    for name, cuda_bits in cuda_amaxes.items():
+        assert torch.equal(cutedsl_amaxes[name], cuda_bits), f"{name} differ"
+
+
+@pytest.mark.parametrize("direction", DIRECTIONS, ids=get_direction_id)
+def test_cuda_graph(direction):
+    """A quantization that computes its global amax, captured in a CUDA graph, replays on new
+    input to the bytes the CUDA backend gives for that input."""
+    rowwise, columnwise = direction
+    shape = (256, 1024)
+    quantizer = make_quantizer(rowwise, columnwise)
+    x = generate_input(shape)
+
+    set_cutedsl_backend(True)
+    try:
+        out = quantize(quantizer, x)  # compiles the kernels outside the capture
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out.quantize_(x)
+        x.copy_(generate_input(shape, seed=SEED + 1))
+        graph.replay()
+        replayed = extract_quantized_output(out, shape, rowwise, columnwise)
+    finally:
+        set_cutedsl_backend(False)
+
+    expected = extract_quantized_output(quantize(quantizer, x), shape, rowwise, columnwise)
+    for name, cuda_bytes in expected.items():
+        assert torch.equal(replayed[name], cuda_bytes), f"{name} differ"
 
 
 @pytest.mark.parametrize("direction", DIRECTIONS, ids=get_direction_id)
@@ -273,7 +385,7 @@ def test_cast_noop_flag(flag_is_set):
         set_cutedsl_backend(False)
 
     reference = before if flag_is_set else expected
-    for name in ("rowwise data", "rowwise scales"):
+    for name in ("rowwise data", "rowwise scales", "rowwise amax"):
         assert torch.equal(after[name], reference[name]), f"{name} differ"
 
 
@@ -320,6 +432,66 @@ def test_stochastic_rounding(kernel, direction, monkeypatch):
         assert bool(((nibbles == 4) | (nibbles == 5)).all()), f"{name}: probe outside {{2, 3}}"
         up_fraction = (nibbles == 5).float().mean().item()
         assert abs(up_fraction - 0.75) < 0.02, f"{name}: rounded up {up_fraction:.4f}, not 0.75"
+
+
+@pytest.mark.skipif(
+    device_compute_capability()[0] != 10, reason="CuTeDSL stochastic rounding needs SM 10.x"
+)
+@pytest.mark.parametrize("direction", DIRECTIONS, ids=get_direction_id)
+def test_stochastic_rounding_cuda_graph(direction):
+    """Stochastic rounding captured in a CUDA graph reads the Philox seed and offset when the graph
+    is replayed. Two quantizes in one graph must match two eager calls from the same generator
+    state, which checks each call's offset within the graph, and the next replay must draw anew.
+    The seed has its top bit set, so it must reach the kernel intact both by value (eager) and
+    through a pointer (replay)."""
+    rowwise, columnwise = direction
+    shape = (256, 1024)
+    seed = 2**63 + SEED
+    x = generate_input(shape)
+    quantizer = make_quantizer(rowwise, columnwise, stochastic_rounding=True)
+    outs = [quantizer.make_empty(shape, dtype=x.dtype, device="cuda") for _ in range(2)]
+
+    def quantize_all():
+        for out in outs:
+            out.quantize_(x)
+
+    def outputs():
+        return [extract_quantized_output(out, shape, rowwise, columnwise) for out in outs]
+
+    set_cutedsl_backend(True)
+    try:
+        # Warm up outside capture, so the kernel is compiled before the graph is captured.
+        warmup_stream = torch.cuda.Stream()
+        warmup_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warmup_stream):
+            torch.cuda.manual_seed(seed + 1)
+            quantize_all()
+            other_seed = outputs()
+            torch.cuda.manual_seed(seed)
+            quantize_all()
+            eager = outputs()
+        torch.cuda.current_stream().wait_stream(warmup_stream)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            quantize_all()
+        torch.cuda.manual_seed(seed)
+        graph.replay()
+        replay = outputs()
+        graph.replay()
+        replay_again = outputs()
+    finally:
+        set_cutedsl_backend(False)
+    key = get_cfg_key(True, False, False, columnwise)
+    assert tvm_ffi.get_global_func(key, allow_missing=True) is not None, key
+
+    for i, expected in enumerate(eager):
+        for name, value in expected.items():
+            assert torch.equal(replay[i][name], value), f"call {i}: {name}: replay differs"
+    for name in ["rowwise data", "columnwise data"] if columnwise else ["rowwise data"]:
+        assert not torch.equal(eager[1][name], eager[0][name]), f"{name}: calls share draws"
+        assert not torch.equal(other_seed[0][name], eager[0][name]), f"{name}: seed is not used"
+        assert not torch.equal(replay_again[0][name], replay[0][name]), f"{name}: replays repeat"
 
 
 def _philox4x32(key, counter, rounds):
