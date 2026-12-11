@@ -746,52 +746,91 @@ def _quantize_colwise_f32_scaled(
             )
 
 
-@cute.jit
-def _row_takes_fast_rcp(rX_row: cute.Tensor) -> Int32:
-    """1 if every BF16 value of the thread row is at least SIGMOID_FAST_RCP_MIN (so none is NaN),
-    else 0."""
-    rX_i32 = cute.recast_tensor(rX_row, Int32)
-    x_min = rX_i32[0]
-    for i in cutlass.range_constexpr(1, cute.size(rX_i32)):
-        x_min = min_nan_bf16x2(x_min, rX_i32[i])
-    return Int32(x2_lo_to_f32_bf16(x_min) >= Float32(SIGMOID_FAST_RCP_MIN)) & Int32(
-        x2_hi_to_f32_bf16(x_min) >= Float32(SIGMOID_FAST_RCP_MIN)
+def thread_tile_layout(
+    CTA_THREADS_Y: int, CTA_THREADS_X: int, ELEMENTS_Y_PER_THREAD: int, ELEMENTS_X_PER_THREAD: int
+):
+    """The (thread, value) layout of a register-resident (CTA_THREADS_Y * ELEMENTS_Y_PER_THREAD,
+    CTA_THREADS_X * ELEMENTS_X_PER_THREAD) tile: each row of CTA_THREADS_X threads owns
+    ELEMENTS_Y_PER_THREAD consecutive rows, and each thread ELEMENTS_X_PER_THREAD adjacent
+    columns."""
+    thread_layout = cute.make_layout((CTA_THREADS_Y, CTA_THREADS_X), stride=(CTA_THREADS_X, 1))
+    _, tv_layout = cute.make_layout_tv(
+        thr_layout=thread_layout,
+        val_layout=cute.make_layout(
+            (ELEMENTS_Y_PER_THREAD, ELEMENTS_X_PER_THREAD), stride=(ELEMENTS_X_PER_THREAD, 1)
+        ),
     )
+    return tv_layout
 
 
 @cute.jit
-def _silu_row(rX_row: cute.Tensor, FAST_RCP: cutlass.Constexpr[bool]):
-    """act_silu of the thread row's BF16 values, in place. FAST_RCP: the sigmoid takes its fast
-    reciprocal (sigmoid's fast_rcp), for a row where _row_takes_fast_rcp holds."""
-    rX_i32 = cute.recast_tensor(rX_row, Int32)
-    for i in cutlass.range_constexpr(cute.size(rX_i32)):
-        lo = x2_lo_to_f32_bf16(rX_i32[i])
-        hi = x2_hi_to_f32_bf16(rX_i32[i])
-        rX_i32[i] = cvt_f32x2_to_bf16x2(
-            lo * sigmoid(lo, fast_rcp=FAST_RCP), hi * sigmoid(hi, fast_rcp=FAST_RCP)
-        )
+def thread_tile_bounds(
+    tile_shape: cute.Shape,
+    tv_layout: cute.Layout,
+    rows_valid: Int32,
+    cols_valid: Int32,
+):
+    """(rows_left, cols_ok) of the calling thread in a tile that ends at rows_valid rows and
+    cols_valid columns: its rows from rows_left on are past the tensor, and all of them when its
+    columns are (a thread's columns lie all inside or all past the tensor, as N is a multiple of
+    its column count)."""
+    tidx, _, _ = cute.arch.thread_idx()
+    tile_coords = cute.make_identity_tensor(tile_shape)
+    thread_origin = cute.composition(tile_coords, tv_layout)[tidx, 0]
+    cols_ok = thread_origin[1] < cols_valid
+    rows_left = rows_valid - thread_origin[0]
+    if not cols_ok:
+        rows_left = Int32(0)
+    return rows_left, cols_ok
 
 
 @cute.jit
-def quantize_mxfp8_gmem_tile_bidimensional(
-    gX_tile: cute.Tensor,
-    gA_tile: Optional[cute.Tensor],
+def load_thread_rows(
+    gT_thread: cute.Tensor,
+    rT: cute.Tensor,
+    load_atom: cute.CopyAtom,
+    cache_policy: Int64,
+    ELEMENTS_Y_PER_THREAD: cutlass.Constexpr[int],
+    ELEMENTS_X_PER_THREAD: cutlass.Constexpr[int],
+    EDGE: cutlass.Constexpr[bool] = False,
+    rows_left: Int32 = 0,
+):
+    """Copy all rows a thread sweeps into its (ELEMENTS_X_PER_THREAD, ELEMENTS_Y_PER_THREAD)
+    register fragment. With EDGE, rows from rows_left on load as zeros."""
+    for row_idx in cutlass.range_constexpr(ELEMENTS_Y_PER_THREAD):
+        if cutlass.const_expr(EDGE):
+            # Predicated loads rather than branches, so the rows' loads still issue together.
+            rT[None, row_idx].fill(0)
+            row_pred = cute.make_rmem_tensor(
+                cute.make_layout((ELEMENTS_X_PER_THREAD, (1,)), stride=(0, (0,))), Boolean
+            )
+            row_pred[0] = row_idx < rows_left
+            cute.copy(
+                load_atom,
+                gT_thread[(None, row_idx),],
+                rT[None, row_idx],
+                pred=row_pred,
+                cache_policy=cache_policy,
+            )
+        else:
+            cute.copy(
+                load_atom, gT_thread[(None, row_idx),], rT[None, row_idx], cache_policy=cache_policy
+            )
+
+
+@cute.jit
+def quantize_mxfp8_rmem_tile_bidimensional(
+    rX: cute.Tensor,
     gO_row_tile: Optional[cute.Tensor],
     gS_row_tile: Optional[cute.Tensor],
     gO_col_tile: Optional[cute.Tensor],
     gS_col_tile: Optional[cute.Tensor],
     ROWWISE: cutlass.Constexpr[bool],
     COLWISE: cutlass.Constexpr[bool],
-    ACTIVATION: cutlass.Constexpr[Optional[str]],
-    ACTIVATION_TABLE: cutlass.Constexpr[str],
-    sTable: Optional[cute.Tensor],
-    sDbias: Optional[cute.Tensor],
     EDGE: cutlass.Constexpr[bool],
-    rows_valid: Int32,
+    rows_left: Int32,
+    cols_ok: Boolean,
     cols_valid: Int32,
-    WITH_AMAX: cutlass.Constexpr[bool],
-    WITH_ACT: cutlass.Constexpr[bool],
-    WITH_DACT: cutlass.Constexpr[bool],
     DTYPE: cutlass.Constexpr[Type[cutlass.Numeric]],
     FP8_DTYPE: cutlass.Constexpr[Type[cutlass.Numeric]],
     MAX_NORM_RCP: cutlass.Constexpr[float],
@@ -801,235 +840,25 @@ def quantize_mxfp8_gmem_tile_bidimensional(
     ELEMENTS_Y_PER_THREAD: cutlass.Constexpr[int],
     ELEMENTS_X_PER_THREAD: cutlass.Constexpr[int],
     cache_policy: Int64,
-    load_cache_policy: Optional[Int64] = None,
 ):
-    """Quantize one (TILE_ROWS, TILE_COLS) GMEM tile in the directions enabled by ROWWISE / COLWISE.
-
-    cache_policy is the L2 policy of the stores, and of the loads unless load_cache_policy is
-    given.
-
-    TILE_ROWS = CTA_THREADS_Y * ELEMENTS_Y_PER_THREAD = 32, so every columnwise
-    MXFP8 block is contained in the tile. Each warp owns ELEMENTS_Y_PER_THREAD
-    consecutive rows, and each lane owns ELEMENTS_X_PER_THREAD adjacent columns.
-    Load the tile once, then reuse its registers for each enabled quantization pass.
-    The tensors of a disabled direction are unused and may be None.
-    """
-    # Shape of the tile
+    """Quantize a register-resident 32-row tile, the CTA's rX fragments (see thread_tile_layout),
+    to the (TILE_ROWS, TILE_COLS) output tiles of the directions enabled by ROWWISE / COLWISE.
+    With EDGE, rows_left and cols_ok come from thread_tile_bounds, and the tile's columns from
+    cols_valid on are past the tensor."""
     TILE_ROWS = CTA_THREADS_Y * ELEMENTS_Y_PER_THREAD
-
-    # How many threads cooperate to process a single MXFP8 block (32 elements) for both quantized directions
     THREADS_X_PER_MX_BLOCK = MXFP8_BLOCK_SCALING_SIZE // ELEMENTS_X_PER_THREAD
     THREADS_Y_PER_MX_BLOCK = MXFP8_BLOCK_SCALING_SIZE // ELEMENTS_Y_PER_THREAD
-
     SCALE_DTYPE = cutlass.Float8E8M0FNU
-
     tidx, _, _ = cute.arch.thread_idx()
-
-    thread_layout = cute.make_layout((CTA_THREADS_Y, CTA_THREADS_X), stride=(CTA_THREADS_X, 1))
-    _, tv_layout = cute.make_layout_tv(
-        thr_layout=thread_layout,
-        val_layout=cute.make_layout(
-            (ELEMENTS_Y_PER_THREAD, ELEMENTS_X_PER_THREAD), stride=(ELEMENTS_X_PER_THREAD, 1)
-        ),
-    )
-
-    gX_thread = cute.composition(gX_tile, tv_layout)[tidx, None]
-
-    # Input fragment contains all rows it handles; output fragment contains only one row and we write it back row by row
-    rX = cute.make_rmem_tensor((ELEMENTS_X_PER_THREAD, ELEMENTS_Y_PER_THREAD), DTYPE)
-
-    load_atom = cute.make_copy_atom(
-        cute.nvgpu.CopyG2ROp(),
-        DTYPE,
-        num_bits_per_copy=min(
-            ELEMENTS_X_PER_THREAD * DTYPE.width,
-            max_num_bits_per_copy_ld_global(),
-        ),
-        # TODO(kainingz): due to https://github.com/NVIDIA/cutlass/issues/3726 using
-        # invariant=True here will drop the cache policy
-        invariant=False,
+    tv_layout = thread_tile_layout(
+        CTA_THREADS_Y, CTA_THREADS_X, ELEMENTS_Y_PER_THREAD, ELEMENTS_X_PER_THREAD
     )
     store_atom = cute.make_copy_atom(
         cute.nvgpu.CopyR2GOp(),
         FP8_DTYPE,
         num_bits_per_copy=ELEMENTS_X_PER_THREAD * FP8_DTYPE.width,
     )
-
     scale_and_pack = mul_bf16x2x2_cvt_bf16x4_to_fp8x4(FP8_DTYPE)
-
-    # With EDGE the tile ends at rows_valid rows and cols_valid columns: the thread's rows from
-    # rows_left on are past the tensor, and all of them when its columns are (a thread's columns
-    # lie all inside or all past the tensor, as N % 16 == 0). They load as zeros, which leave
-    # the column amaxes and dbias unchanged, and are not stored.
-    rows_left = Int32(ELEMENTS_Y_PER_THREAD)
-    cols_ok = Boolean(True)
-    if cutlass.const_expr(EDGE):
-        tile_coords = cute.make_identity_tensor(gX_tile.shape)
-        thread_origin = cute.composition(tile_coords, tv_layout)[tidx, 0]
-        cols_ok = thread_origin[1] < cols_valid
-        rows_left = rows_valid - thread_origin[0]
-        if not cols_ok:
-            rows_left = Int32(0)
-
-    load_policy = cache_policy if load_cache_policy is None else load_cache_policy
-
-    # Copy all rows a thread sweeps into the RMEM fragment at once
-    for row_idx in cutlass.range_constexpr(ELEMENTS_Y_PER_THREAD):
-        if cutlass.const_expr(EDGE):
-            # Predicated loads rather than branches, so the rows' loads still issue together.
-            rX[None, row_idx].fill(0)
-            row_pred = cute.make_rmem_tensor(
-                cute.make_layout((ELEMENTS_X_PER_THREAD, (1,)), stride=(0, (0,))), Boolean
-            )
-            row_pred[0] = row_idx < rows_left
-            cute.copy(
-                load_atom,
-                gX_thread[(None, row_idx),],
-                rX[None, row_idx],
-                pred=row_pred,
-                cache_policy=load_policy,
-            )
-        else:
-            cute.copy(
-                load_atom, gX_thread[(None, row_idx),], rX[None, row_idx], cache_policy=load_policy
-            )
-
-    if cutlass.const_expr(WITH_ACT or WITH_DACT):
-        rA = cute.make_rmem_tensor((ELEMENTS_X_PER_THREAD, ELEMENTS_Y_PER_THREAD), DTYPE)
-        if cutlass.const_expr(WITH_DACT):
-            act_load_atom = cute.make_copy_atom(
-                cute.nvgpu.CopyG2ROp(),
-                DTYPE,
-                num_bits_per_copy=min(
-                    ELEMENTS_X_PER_THREAD * DTYPE.width,
-                    max_num_bits_per_copy_ld_global(),
-                ),
-                invariant=False,
-            )
-            # Activation tile has the same layout as the input tile so we can reuse the tv layout
-            gA_thread = cute.composition(gA_tile, tv_layout)[tidx, None]
-            for row_idx in cutlass.range_constexpr(ELEMENTS_Y_PER_THREAD):
-                if cutlass.const_expr(EDGE):
-                    rA[None, row_idx].fill(0)
-                    act_row_pred = cute.make_rmem_tensor(
-                        cute.make_layout((ELEMENTS_X_PER_THREAD, (1,)), stride=(0, (0,))), Boolean
-                    )
-                    act_row_pred[0] = row_idx < rows_left
-                    cute.copy(
-                        act_load_atom,
-                        gA_thread[(None, row_idx),],
-                        rA[None, row_idx],
-                        pred=act_row_pred,
-                        cache_policy=cache_policy,
-                    )
-                else:
-                    cute.copy(
-                        act_load_atom,
-                        gA_thread[(None, row_idx),],
-                        rA[None, row_idx],
-                        cache_policy=cache_policy,
-                    )
-        # With dbias, the FP32 products are staged for the column sums (see _kernel_main).
-        if cutlass.const_expr(sDbias is not None):
-            sDbias_thread = cute.composition(sDbias, tv_layout)[tidx, None]
-        # Apply activation row by row
-        if cutlass.const_expr(DTYPE is not cutlass.BFloat16):
-            # FP16 and FP32: per value in FP32, rounded to the input type, as the generic
-            # kernel does; dbias takes the FP32 products before rounding.
-            for row_idx in cutlass.range_constexpr(ELEMENTS_Y_PER_THREAD):
-                if cutlass.const_expr(sDbias is not None):
-                    rProducts = cute.make_rmem_tensor((ELEMENTS_X_PER_THREAD,), Float32)
-                for col in cutlass.range_constexpr(ELEMENTS_X_PER_THREAD):
-                    x = Float32(rX[col, row_idx])
-                    if cutlass.const_expr(WITH_DACT):
-                        dop = dactivation_op(ACTIVATION, ACTIVATION_TABLE)
-                        x = x * dop(Float32(rA[col, row_idx]))
-                        if cutlass.const_expr(sDbias is not None):
-                            rProducts[col] = x
-                    else:
-                        x = activation_op(ACTIVATION, ACTIVATION_TABLE)(x)
-                    rX[col, row_idx] = DTYPE(x)
-                if cutlass.const_expr(sDbias is not None):
-                    cute.autovec_copy(rProducts, sDbias_thread[(None, row_idx),])
-        elif cutlass.const_expr(WITH_ACT and ACTIVATION == "silu" and ACTIVATION_TABLE == "none"):
-            # The sigmoid takes its fast reciprocal on rows whose values allow it. Each path is a
-            # loop of one trip or none, so a warp whose rows all take one path skips the other.
-            for row_idx in cutlass.range_constexpr(ELEMENTS_Y_PER_THREAD):
-                fast = _row_takes_fast_rcp(rX[None, row_idx])
-                for _ in cutlass.range(fast, unroll=1):
-                    _silu_row(rX[None, row_idx], FAST_RCP=True)
-                for _ in cutlass.range(Int32(1) - fast, unroll=1):
-                    _silu_row(rX[None, row_idx], FAST_RCP=False)
-        else:
-            for row_idx in cutlass.range_constexpr(ELEMENTS_Y_PER_THREAD):
-                rX_i32 = cute.recast_tensor(rX[None, row_idx], Int32)
-                rA_i32 = cute.recast_tensor(rA[None, row_idx], Int32)
-                if cutlass.const_expr(sDbias is not None):
-                    rProducts = cute.make_rmem_tensor((ELEMENTS_X_PER_THREAD,), Float32)
-                for i in cutlass.range_constexpr(ELEMENTS_X_PER_THREAD // 2):
-                    if cutlass.const_expr(ACTIVATION_TABLE != "none"):
-                        # Read the activation from the table.
-                        if cutlass.const_expr(WITH_DACT):
-                            low, high, end, stride = DERIVATIVE_TABLE_WINDOWS[
-                                (ACTIVATION, ACTIVATION_TABLE)
-                            ]
-                            d_lo, d_hi = table_derivative_2x(
-                                rA_i32[i],
-                                cute.recast_tensor(sTable, Float32),
-                                LO=low,
-                                HI=high,
-                                SATURATED_END=end,
-                                STRIDE=stride,
-                                SLOPE=DERIVATIVE_SLOPES[ACTIVATION],
-                            )
-                            lo = x2_lo_to_f32_bf16(rX_i32[i]) * d_lo
-                            hi = x2_hi_to_f32_bf16(rX_i32[i]) * d_hi
-                            if cutlass.const_expr(sDbias is not None):
-                                rProducts[2 * i] = lo
-                                rProducts[2 * i + 1] = hi
-                            rX_i32[i] = cvt_f32x2_to_bf16x2(lo, hi)
-                        else:
-                            low, high = FORWARD_TABLE_WINDOWS[ACTIVATION]
-                            rX_i32[i] = table_forward_2x(
-                                rX_i32[i],
-                                cute.recast_tensor(sTable, Uint16),
-                                LOW_SENTINEL=low - 1,
-                                HIGH_SENTINEL=high + 1,
-                            )
-                    else:
-                        lo = x2_lo_to_f32_bf16(rX_i32[i])
-                        hi = x2_hi_to_f32_bf16(rX_i32[i])
-                        if cutlass.const_expr(WITH_DACT):
-                            dop = dactivation_op(ACTIVATION, ACTIVATION_TABLE)
-                            lo = lo * dop(x2_lo_to_f32_bf16(rA_i32[i]))
-                            hi = hi * dop(x2_hi_to_f32_bf16(rA_i32[i]))
-                            if cutlass.const_expr(sDbias is not None):
-                                rProducts[2 * i] = lo
-                                rProducts[2 * i + 1] = hi
-                        else:
-                            op = activation_op(ACTIVATION, ACTIVATION_TABLE)
-                            lo = op(lo)
-                            hi = op(hi)
-                        rX_i32[i] = cvt_f32x2_to_bf16x2(lo, hi)
-                if cutlass.const_expr(sDbias is not None):
-                    cute.autovec_copy(rProducts, sDbias_thread[(None, row_idx),])
-
-    # The thread's amax of the values it quantizes (the activation rounded to BF16). Like the
-    # CUDA kernels' fmaxf, it ignores NaN: the BF16 max returns the other operand of a NaN, and
-    # the FP32 fmax drops a pair of NaNs.
-    thread_amax = Float32(0.0)
-    if cutlass.const_expr(WITH_AMAX and DTYPE is not cutlass.BFloat16):
-        for row_idx in cutlass.range_constexpr(ELEMENTS_Y_PER_THREAD):
-            for col in cutlass.range_constexpr(ELEMENTS_X_PER_THREAD):
-                thread_amax = cute.arch.fmax(thread_amax, fabs_f32(Float32(rX[col, row_idx])))
-    elif cutlass.const_expr(WITH_AMAX):
-        rX_all_i32 = cute.recast_tensor(rX, Int32)
-        pair_amax = rX_all_i32[0]
-        for word in cutlass.range_constexpr(1, cute.size(rX_all_i32)):
-            pair_amax = abs_max_x2_bf16(pair_amax, rX_all_i32[word])
-        thread_amax = cute.arch.fmax(
-            fabs_f32(x2_lo_to_f32_bf16(pair_amax)), fabs_f32(x2_hi_to_f32_bf16(pair_amax))
-        )
 
     if cutlass.const_expr(ROWWISE):
         gO_row_thread = cute.composition(gO_row_tile, tv_layout)[tidx, None]
@@ -1157,6 +986,266 @@ def quantize_mxfp8_gmem_tile_bidimensional(
                 cols_ok=cols_ok,
                 cols_valid=cols_valid,
             )
+
+
+@cute.jit
+def row_takes_fast_rcp(rX_row: cute.Tensor) -> Int32:
+    """1 if every BF16 value of the thread row is at least SIGMOID_FAST_RCP_MIN (so none is NaN),
+    else 0."""
+    rX_i32 = cute.recast_tensor(rX_row, Int32)
+    x_min = rX_i32[0]
+    for i in cutlass.range_constexpr(1, cute.size(rX_i32)):
+        x_min = min_nan_bf16x2(x_min, rX_i32[i])
+    return Int32(x2_lo_to_f32_bf16(x_min) >= Float32(SIGMOID_FAST_RCP_MIN)) & Int32(
+        x2_hi_to_f32_bf16(x_min) >= Float32(SIGMOID_FAST_RCP_MIN)
+    )
+
+
+@cute.jit
+def _silu_row(rX_row: cute.Tensor, FAST_RCP: cutlass.Constexpr[bool]):
+    """act_silu of the thread row's BF16 values, in place. FAST_RCP: the sigmoid takes its fast
+    reciprocal (sigmoid's fast_rcp), for a row where row_takes_fast_rcp holds."""
+    rX_i32 = cute.recast_tensor(rX_row, Int32)
+    for i in cutlass.range_constexpr(cute.size(rX_i32)):
+        lo = x2_lo_to_f32_bf16(rX_i32[i])
+        hi = x2_hi_to_f32_bf16(rX_i32[i])
+        rX_i32[i] = cvt_f32x2_to_bf16x2(
+            lo * sigmoid(lo, fast_rcp=FAST_RCP), hi * sigmoid(hi, fast_rcp=FAST_RCP)
+        )
+
+
+@cute.jit
+def quantize_mxfp8_gmem_tile_bidimensional(
+    gX_tile: cute.Tensor,
+    gA_tile: Optional[cute.Tensor],
+    gO_row_tile: Optional[cute.Tensor],
+    gS_row_tile: Optional[cute.Tensor],
+    gO_col_tile: Optional[cute.Tensor],
+    gS_col_tile: Optional[cute.Tensor],
+    ROWWISE: cutlass.Constexpr[bool],
+    COLWISE: cutlass.Constexpr[bool],
+    ACTIVATION: cutlass.Constexpr[Optional[str]],
+    ACTIVATION_TABLE: cutlass.Constexpr[str],
+    sTable: Optional[cute.Tensor],
+    sDbias: Optional[cute.Tensor],
+    EDGE: cutlass.Constexpr[bool],
+    rows_valid: Int32,
+    cols_valid: Int32,
+    WITH_AMAX: cutlass.Constexpr[bool],
+    WITH_ACT: cutlass.Constexpr[bool],
+    WITH_DACT: cutlass.Constexpr[bool],
+    DTYPE: cutlass.Constexpr[Type[cutlass.Numeric]],
+    FP8_DTYPE: cutlass.Constexpr[Type[cutlass.Numeric]],
+    MAX_NORM_RCP: cutlass.Constexpr[float],
+    WITH_GEMM_SWIZZLED_SCALES: cutlass.Constexpr[bool],
+    CTA_THREADS_Y: cutlass.Constexpr[int],
+    CTA_THREADS_X: cutlass.Constexpr[int],
+    ELEMENTS_Y_PER_THREAD: cutlass.Constexpr[int],
+    ELEMENTS_X_PER_THREAD: cutlass.Constexpr[int],
+    cache_policy: Int64,
+    load_cache_policy: Optional[Int64] = None,
+):
+    """Quantize one (TILE_ROWS, TILE_COLS) GMEM tile in the directions enabled by ROWWISE / COLWISE.
+
+    cache_policy is the L2 policy of the stores, and of the loads unless load_cache_policy is
+    given.
+
+    TILE_ROWS = CTA_THREADS_Y * ELEMENTS_Y_PER_THREAD = 32, so every columnwise
+    MXFP8 block is contained in the tile. The CTA's threads hold the tile as thread_tile_layout
+    lays it out. Load the tile once, then reuse its registers for each enabled quantization pass.
+    The tensors of a disabled direction are unused and may be None.
+    """
+    tidx, _, _ = cute.arch.thread_idx()
+
+    tv_layout = thread_tile_layout(
+        CTA_THREADS_Y, CTA_THREADS_X, ELEMENTS_Y_PER_THREAD, ELEMENTS_X_PER_THREAD
+    )
+
+    gX_thread = cute.composition(gX_tile, tv_layout)[tidx, None]
+
+    # Input fragment contains all rows it handles; output fragment contains only one row and we write it back row by row
+    rX = cute.make_rmem_tensor((ELEMENTS_X_PER_THREAD, ELEMENTS_Y_PER_THREAD), DTYPE)
+
+    load_atom = cute.make_copy_atom(
+        cute.nvgpu.CopyG2ROp(),
+        DTYPE,
+        num_bits_per_copy=min(
+            ELEMENTS_X_PER_THREAD * DTYPE.width,
+            max_num_bits_per_copy_ld_global(),
+        ),
+        # TODO(kainingz): due to https://github.com/NVIDIA/cutlass/issues/3726 using
+        # invariant=True here will drop the cache policy
+        invariant=False,
+    )
+    # With EDGE, the thread's rows and columns past the tensor (thread_tile_bounds) load as zeros,
+    # which leave the column amaxes and dbias unchanged, and are not stored.
+    rows_left = Int32(ELEMENTS_Y_PER_THREAD)
+    cols_ok = Boolean(True)
+    if cutlass.const_expr(EDGE):
+        rows_left, cols_ok = thread_tile_bounds(gX_tile.shape, tv_layout, rows_valid, cols_valid)
+
+    load_policy = cache_policy if load_cache_policy is None else load_cache_policy
+
+    # Copy all rows a thread sweeps into the RMEM fragment at once
+    load_thread_rows(
+        gX_thread,
+        rX,
+        load_atom,
+        load_policy,
+        ELEMENTS_Y_PER_THREAD=ELEMENTS_Y_PER_THREAD,
+        ELEMENTS_X_PER_THREAD=ELEMENTS_X_PER_THREAD,
+        EDGE=EDGE,
+        rows_left=rows_left,
+    )
+
+    if cutlass.const_expr(WITH_ACT or WITH_DACT):
+        rA = cute.make_rmem_tensor((ELEMENTS_X_PER_THREAD, ELEMENTS_Y_PER_THREAD), DTYPE)
+        if cutlass.const_expr(WITH_DACT):
+            act_load_atom = cute.make_copy_atom(
+                cute.nvgpu.CopyG2ROp(),
+                DTYPE,
+                num_bits_per_copy=min(
+                    ELEMENTS_X_PER_THREAD * DTYPE.width,
+                    max_num_bits_per_copy_ld_global(),
+                ),
+                invariant=False,
+            )
+            # Activation tile has the same layout as the input tile so we can reuse the tv layout
+            gA_thread = cute.composition(gA_tile, tv_layout)[tidx, None]
+            load_thread_rows(
+                gA_thread,
+                rA,
+                act_load_atom,
+                cache_policy,
+                ELEMENTS_Y_PER_THREAD=ELEMENTS_Y_PER_THREAD,
+                ELEMENTS_X_PER_THREAD=ELEMENTS_X_PER_THREAD,
+                EDGE=EDGE,
+                rows_left=rows_left,
+            )
+        # With dbias, the FP32 products are staged for the column sums (see _kernel_main).
+        if cutlass.const_expr(sDbias is not None):
+            sDbias_thread = cute.composition(sDbias, tv_layout)[tidx, None]
+        # Apply activation row by row
+        if cutlass.const_expr(DTYPE is not cutlass.BFloat16):
+            # FP16 and FP32: per value in FP32, rounded to the input type, as the generic
+            # kernel does; dbias takes the FP32 products before rounding.
+            for row_idx in cutlass.range_constexpr(ELEMENTS_Y_PER_THREAD):
+                if cutlass.const_expr(sDbias is not None):
+                    rProducts = cute.make_rmem_tensor((ELEMENTS_X_PER_THREAD,), Float32)
+                for col in cutlass.range_constexpr(ELEMENTS_X_PER_THREAD):
+                    x = Float32(rX[col, row_idx])
+                    if cutlass.const_expr(WITH_DACT):
+                        dop = dactivation_op(ACTIVATION, ACTIVATION_TABLE)
+                        x = x * dop(Float32(rA[col, row_idx]))
+                        if cutlass.const_expr(sDbias is not None):
+                            rProducts[col] = x
+                    else:
+                        x = activation_op(ACTIVATION, ACTIVATION_TABLE)(x)
+                    rX[col, row_idx] = DTYPE(x)
+                if cutlass.const_expr(sDbias is not None):
+                    cute.autovec_copy(rProducts, sDbias_thread[(None, row_idx),])
+        elif cutlass.const_expr(WITH_ACT and ACTIVATION == "silu" and ACTIVATION_TABLE == "none"):
+            # The sigmoid takes its fast reciprocal on rows whose values allow it. Each path is a
+            # loop of one trip or none, so a warp whose rows all take one path skips the other.
+            for row_idx in cutlass.range_constexpr(ELEMENTS_Y_PER_THREAD):
+                fast = row_takes_fast_rcp(rX[None, row_idx])
+                for _ in cutlass.range(fast, unroll=1):
+                    _silu_row(rX[None, row_idx], FAST_RCP=True)
+                for _ in cutlass.range(Int32(1) - fast, unroll=1):
+                    _silu_row(rX[None, row_idx], FAST_RCP=False)
+        else:
+            for row_idx in cutlass.range_constexpr(ELEMENTS_Y_PER_THREAD):
+                rX_i32 = cute.recast_tensor(rX[None, row_idx], Int32)
+                rA_i32 = cute.recast_tensor(rA[None, row_idx], Int32)
+                if cutlass.const_expr(sDbias is not None):
+                    rProducts = cute.make_rmem_tensor((ELEMENTS_X_PER_THREAD,), Float32)
+                for i in cutlass.range_constexpr(ELEMENTS_X_PER_THREAD // 2):
+                    if cutlass.const_expr(ACTIVATION_TABLE != "none"):
+                        # Read the activation from the table.
+                        if cutlass.const_expr(WITH_DACT):
+                            low, high, end, stride = DERIVATIVE_TABLE_WINDOWS[
+                                (ACTIVATION, ACTIVATION_TABLE)
+                            ]
+                            d_lo, d_hi = table_derivative_2x(
+                                rA_i32[i],
+                                cute.recast_tensor(sTable, Float32),
+                                LO=low,
+                                HI=high,
+                                SATURATED_END=end,
+                                STRIDE=stride,
+                                SLOPE=DERIVATIVE_SLOPES[ACTIVATION],
+                            )
+                            lo = x2_lo_to_f32_bf16(rX_i32[i]) * d_lo
+                            hi = x2_hi_to_f32_bf16(rX_i32[i]) * d_hi
+                            if cutlass.const_expr(sDbias is not None):
+                                rProducts[2 * i] = lo
+                                rProducts[2 * i + 1] = hi
+                            rX_i32[i] = cvt_f32x2_to_bf16x2(lo, hi)
+                        else:
+                            low, high = FORWARD_TABLE_WINDOWS[ACTIVATION]
+                            rX_i32[i] = table_forward_2x(
+                                rX_i32[i],
+                                cute.recast_tensor(sTable, Uint16),
+                                LOW_SENTINEL=low - 1,
+                                HIGH_SENTINEL=high + 1,
+                            )
+                    else:
+                        lo = x2_lo_to_f32_bf16(rX_i32[i])
+                        hi = x2_hi_to_f32_bf16(rX_i32[i])
+                        if cutlass.const_expr(WITH_DACT):
+                            dop = dactivation_op(ACTIVATION, ACTIVATION_TABLE)
+                            lo = lo * dop(x2_lo_to_f32_bf16(rA_i32[i]))
+                            hi = hi * dop(x2_hi_to_f32_bf16(rA_i32[i]))
+                            if cutlass.const_expr(sDbias is not None):
+                                rProducts[2 * i] = lo
+                                rProducts[2 * i + 1] = hi
+                        else:
+                            op = activation_op(ACTIVATION, ACTIVATION_TABLE)
+                            lo = op(lo)
+                            hi = op(hi)
+                        rX_i32[i] = cvt_f32x2_to_bf16x2(lo, hi)
+                if cutlass.const_expr(sDbias is not None):
+                    cute.autovec_copy(rProducts, sDbias_thread[(None, row_idx),])
+
+    # The thread's amax of the values it quantizes (the activation rounded to BF16). Like the
+    # CUDA kernels' fmaxf, it ignores NaN: the BF16 max returns the other operand of a NaN, and
+    # the FP32 fmax drops a pair of NaNs.
+    thread_amax = Float32(0.0)
+    if cutlass.const_expr(WITH_AMAX and DTYPE is not cutlass.BFloat16):
+        for row_idx in cutlass.range_constexpr(ELEMENTS_Y_PER_THREAD):
+            for col in cutlass.range_constexpr(ELEMENTS_X_PER_THREAD):
+                thread_amax = cute.arch.fmax(thread_amax, fabs_f32(Float32(rX[col, row_idx])))
+    elif cutlass.const_expr(WITH_AMAX):
+        rX_all_i32 = cute.recast_tensor(rX, Int32)
+        pair_amax = rX_all_i32[0]
+        for word in cutlass.range_constexpr(1, cute.size(rX_all_i32)):
+            pair_amax = abs_max_x2_bf16(pair_amax, rX_all_i32[word])
+        thread_amax = cute.arch.fmax(
+            fabs_f32(x2_lo_to_f32_bf16(pair_amax)), fabs_f32(x2_hi_to_f32_bf16(pair_amax))
+        )
+
+    quantize_mxfp8_rmem_tile_bidimensional(
+        rX,
+        gO_row_tile,
+        gS_row_tile,
+        gO_col_tile,
+        gS_col_tile,
+        ROWWISE=ROWWISE,
+        COLWISE=COLWISE,
+        EDGE=EDGE,
+        rows_left=rows_left,
+        cols_ok=cols_ok,
+        cols_valid=cols_valid,
+        DTYPE=DTYPE,
+        FP8_DTYPE=FP8_DTYPE,
+        MAX_NORM_RCP=MAX_NORM_RCP,
+        WITH_GEMM_SWIZZLED_SCALES=WITH_GEMM_SWIZZLED_SCALES,
+        CTA_THREADS_Y=CTA_THREADS_Y,
+        CTA_THREADS_X=CTA_THREADS_X,
+        ELEMENTS_Y_PER_THREAD=ELEMENTS_Y_PER_THREAD,
+        ELEMENTS_X_PER_THREAD=ELEMENTS_X_PER_THREAD,
+        cache_policy=cache_policy,
+    )
 
     return thread_amax
 

@@ -23,7 +23,7 @@ from typing import Optional
 import cutlass
 from cutlass import cute
 from cutlass import pipeline
-from cutlass import Float32, Int32, Uint8, Uint16, Uint32
+from cutlass import Boolean, Float32, Int32, Uint8, Uint16, Uint32
 from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 
 from transformer_engine.common.CuTeDSL.utils import (
@@ -78,11 +78,14 @@ def gated_elementwise_op(
     beta2: Optional[Float32],  # SiTU-GLU only
     ACTIVATION: cutlass.Constexpr[str],
     IS_BWD: cutlass.Constexpr[bool],
+    FAST_RCP: cutlass.Constexpr[bool] = False,
 ):
     """
     FWD: (y, None)                y = act(a) * gate(g)
     BWD: (act_grad, gate_grad)    act_grad = y_grad * gate(g) * dact(a),
                                   gate_grad = y_grad * act(a) * dgate(g)
+    FAST_RCP (SwiGLU): act_element >= SIGMOID_FAST_RCP_MIN, so the sigmoid takes its fast
+    reciprocal (sigmoid's fast_rcp).
     """
 
     if cutlass.const_expr(ACTIVATION == "clamped_swiglu"):
@@ -107,6 +110,8 @@ def gated_elementwise_op(
             act = act_clamped_silu(act_element, limit, alpha)
         elif cutlass.const_expr(ACTIVATION == "situglu"):
             act = act_situ_gate(act_element, beta1)
+        elif cutlass.const_expr(ACTIVATION == "swiglu"):
+            act = act_silu(act_element, sigmoid(act_element, fast_rcp=FAST_RCP))
         else:
             act = act_fn(act_element)
         y = act * gate
@@ -125,7 +130,7 @@ def gated_elementwise_op(
             dact = dact_dsitu_gate(act_element, beta1)
         elif cutlass.const_expr(ACTIVATION == "swiglu"):
             # Match CUDA implementation's behavior too
-            s = sigmoid(act_element, fast_math=True)
+            s = sigmoid(act_element, fast_math=True, fast_rcp=FAST_RCP)
             act = act_silu(act_element, s)
             dact = dact_dsilu(act_element, s)
         else:
@@ -590,6 +595,23 @@ class MXFP8GatedQuantizeG2SKernel(MXFP8QuantizeGeneralG2SKernel):
         assert (
             self._NUM_STAGES <= self._NUM_TILES
         ), f"{self._NUM_STAGES} pipeline stages for {self._NUM_TILES} tiles per CTA"
+
+    @cute.jit
+    def eligible_to_dispatch(  # pylint: disable=arguments-differ,unused-argument
+        self,
+        mGatedInput: cute.Tensor,
+        mS_col: Optional[cute.Tensor],
+    ) -> Boolean:
+        """Runtime check: dropping the scale bounds checks is only safe when the CTAs tile the
+        input exactly."""
+        eligible = True
+        if cutlass.const_expr(self.SKIP_SCALE_BOUNDS):
+            M = mGatedInput.shape[0]
+            N = mGatedInput.shape[1] // 2
+            # Each CTA always processes _NUM_TILES tiles, including OOB ones, so M must divide
+            # them all
+            eligible = M % (self._TILE_ROWS * self._NUM_TILES) == 0 and N % self._TILE_COLS == 0
+        return eligible
 
     @cute.jit
     def __call__(
@@ -1179,12 +1201,24 @@ class MXFP8GatedQuantizeG2SKernel(MXFP8QuantizeGeneralG2SKernel):
 
 
 class MXFP8GatedQuantizeEntry:
-    """Dispatch to the gated kernel variant without scale bounds checks when the shape tiles
-    exactly, and to the bounds-checked one otherwise."""
+    """Dispatch to the register-resident gated kernel where it applies; otherwise to the gated
+    kernel variant without scale bounds checks when the shape tiles exactly, and to the
+    bounds-checked one otherwise."""
 
     def __init__(self, cfg: MXFP8GatedQuantizeConfig):
-        self.kernel = MXFP8GatedQuantizeG2SKernel(cfg)
-        self.kernel_skip_scale_bounds = MXFP8GatedQuantizeG2SKernel(cfg, SKIP_SCALE_BOUNDS=True)
+        # The register kernel's module imports this one.
+        # pylint: disable-next=import-outside-toplevel
+        from .quantize_mxfp8_gated_g2r_bidim import MXFP8GatedQuantizeG2RKernel
+
+        # Candidate kernels in dispatch priority order; the first one whose runtime
+        # eligible_to_dispatch check passes is launched. The last one is always eligible.
+        self.preferred_kernels = (
+            [MXFP8GatedQuantizeG2RKernel(cfg)] if MXFP8GatedQuantizeG2RKernel.supports(cfg) else []
+        )
+        self.preferred_kernels += [
+            MXFP8GatedQuantizeG2SKernel(cfg, SKIP_SCALE_BOUNDS=True),
+            MXFP8GatedQuantizeG2SKernel(cfg),
+        ]
 
     @cute.jit
     def __call__(
@@ -1202,39 +1236,23 @@ class MXFP8GatedQuantizeEntry:
         beta2: Optional[Float32],
         stream: CUstream,
     ):
-        """Dispatch to the appropriate kernel based on the shape divisibility to skip unnecessary scale bounds checks."""
-        M = mGatedInput.shape[0]
-        N = mGatedInput.shape[1] // 2
-        k = self.kernel
-        # Each CTA always processes _NUM_TILES tiles, including OOB ones, so M must divide them all
-        shape_is_divisible = M % (k._TILE_ROWS * k._NUM_TILES) == 0 and N % k._TILE_COLS == 0
-        if shape_is_divisible:
-            self.kernel_skip_scale_bounds(
-                mGatedInput,
-                mYGrad,
-                mO_row,
-                mS_row,
-                mO_col,
-                mS_col,
-                limit,
-                alpha,
-                glu_linear_offset,
-                beta1,
-                beta2,
-                stream,
-            )
-        else:
-            self.kernel(
-                mGatedInput,
-                mYGrad,
-                mO_row,
-                mS_row,
-                mO_col,
-                mS_col,
-                limit,
-                alpha,
-                glu_linear_offset,
-                beta1,
-                beta2,
-                stream,
-            )
+        args = (
+            mGatedInput,
+            mYGrad,
+            mO_row,
+            mS_row,
+            mO_col,
+            mS_col,
+            limit,
+            alpha,
+            glu_linear_offset,
+            beta1,
+            beta2,
+            stream,
+        )
+        dispatched = False
+        for kernel in self.preferred_kernels:
+            if not dispatched:
+                if kernel.eligible_to_dispatch(mGatedInput, mS_col):
+                    dispatched = True
+                    kernel(*args)
