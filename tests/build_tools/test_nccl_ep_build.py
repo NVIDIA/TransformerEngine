@@ -41,6 +41,8 @@ def _init_nccl_ep_git_repo(root: Path) -> Path:
 
 @pytest.fixture
 def setup_mod(monkeypatch, tmp_path):
+    monkeypatch.setenv("NVTE_CUDA_ARCHS", "90")
+    monkeypatch.setenv("NVTE_FRAMEWORK", "none")
     mod = _load_setup_module()
     monkeypatch.setattr(mod, "current_file_path", tmp_path)
     monkeypatch.setattr(mod, "cuda_archs", lambda: "90")
