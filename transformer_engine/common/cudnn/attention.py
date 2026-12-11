@@ -180,7 +180,7 @@ def build_attention_graph(cudnn, graph, spec, *, score_mod=None, score_mod_bprop
                 v,
                 *scales,
                 *(tensor(name) for name in ("descale_s", "scale_s", "scale_o")),
-                **kwargs
+                **kwargs,
             )
             names = ("o", "stats", "amax_s", "amax_o")
         else:
@@ -208,7 +208,7 @@ def build_attention_graph(cudnn, graph, spec, *, score_mod=None, score_mod_bprop
                         "scale_dp",
                     )
                 ),
-                **kwargs
+                **kwargs,
             )
             names = ("dq", "dk", "dv", "amax_dq", "amax_dk", "amax_dv", "amax_dp")
     else:
@@ -248,7 +248,7 @@ def build_attention_graph(cudnn, graph, spec, *, score_mod=None, score_mod_bprop
                         "descale_do_t",
                     )
                 ),
-                **kwargs
+                **kwargs,
             )
             names = ("dq", "dk", "dv", "amax_dq", "amax_dk", "amax_dv")
 
