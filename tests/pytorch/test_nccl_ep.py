@@ -128,6 +128,37 @@ def test_ep_backend_registration_reports_import_failure(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "group_deterministic,strict,expected",
+    [
+        (True, True, "runs"),  # deterministic group runs even under strict determinism
+        (False, False, "silent"),  # no determinism requested
+        (False, "warn", "warns"),  # requested, warn-only -> warn and run
+        (False, True, "raises"),  # requested, strict -> raise
+    ],
+)
+def test_moe_overlap_deterministic_check(monkeypatch, group_deterministic, strict, expected):
+    import torch
+    from transformer_engine.pytorch.ops.fused import moe_overlap
+
+    monkeypatch.setattr(moe_overlap, "_group_deterministic", lambda: group_deterministic)
+    monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(strict is not False, warn_only=strict == "warn")
+    try:
+        if expected == "raises":
+            with pytest.raises(RuntimeError, match="deterministic"):
+                moe_overlap._check_deterministic()
+        elif expected == "warns":
+            with pytest.warns(UserWarning, match="deterministic"):
+                moe_overlap._check_deterministic()
+        else:
+            moe_overlap._check_deterministic()
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+
+
+@pytest.mark.parametrize(
     "enabled,outcome",
     [
         ("0", "silent"),

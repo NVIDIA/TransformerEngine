@@ -23,8 +23,10 @@ from ...cpu_offload import (
 )
 from ...ep import (
     EpConfig,
+    _deterministic_requested,
     _dispatch_window_view,
     _get_or_create_dispatch_window,
+    _group_deterministic,
     _moe_overlap_available,
     _moe_overlap_enabled,
 )
@@ -80,7 +82,8 @@ class FusedMoE(FusedOperation):
     Notes:
       - With the overlap enabled (``NVTE_MOE_OVERLAP=1``), a ``Sequential`` of these ops whose
         static settings do not meet the requirements warns once with the reason and runs unfused. A
-        noncontiguous input still raises when the op runs.
+        noncontiguous input still raises when the op runs. Deterministic execution requested while
+        the EP group is not bootstrapped deterministic raises, or warns under warn-only.
       - The calls of an EP group must run on one CUDA stream.
       - With a fixed receive capacity the op can be captured in a CUDA graph after a warmup call;
         with eager receive sizing (no ``recv_capacity_per_rank``) it synchronizes the host and
@@ -214,6 +217,7 @@ class FusedMoE(FusedOperation):
 
     def _check_runtime_support(self) -> None:
         """Raise for a setting that can change between calls and the GEMMs do not support."""
+        _check_deterministic()
         # TODO(phuonguyen): revisit once non-BF16 compute dtypes are supported.
         if torch.is_autocast_enabled() and torch.get_autocast_dtype("cuda") != torch.bfloat16:
             raise RuntimeError("FusedMoE computes in BF16; keep the autocast dtype BF16.")
@@ -277,6 +281,7 @@ class FusedMoE(FusedOperation):
         basic_op_grad_extra_outputs: list[tuple[Optional[torch.Tensor], ...]],
         **_unused,
     ):
+        _check_deterministic()
         _, fc1_op, _, fc2_op, _ = self.basic_ops
         dispatch_ctx, fc1_ctx, _, fc2_ctx, _ = basic_op_ctxs
         operands = self._operands
@@ -549,6 +554,23 @@ class _MXFP8Operands:
     def release(saved):
         """Free the saved tensors the backward is done with."""
         clear_tensor_data(saved.recv_tokens._rowwise_data, saved.recv_tokens._rowwise_scale_inv)
+
+
+def _check_deterministic() -> None:
+    """Follow the deterministic-execution request: FusedMoE reduces its weight gradient over the
+    EP-delivered tokens, whose order is fixed only when EP is bootstrapped deterministic. Raise, or
+    warn under warn-only, when determinism is requested but the group is not deterministic."""
+    if not _deterministic_requested() or _group_deterministic():
+        return
+    message = (
+        "FusedMoE cannot guarantee deterministic results: its weight gradient reduces over the "
+        "EP-delivered tokens, whose order is fixed only when EP is bootstrapped with "
+        "deterministic=True. Bootstrap EP with deterministic=True for reproducible results."
+    )
+    if torch.is_deterministic_algorithms_warn_only_enabled():
+        warnings.warn(message)
+    else:
+        raise RuntimeError(message)
 
 
 def _bf16_grad_output(grad_output) -> torch.Tensor:

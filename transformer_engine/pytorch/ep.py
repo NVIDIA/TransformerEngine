@@ -199,8 +199,8 @@ def ep_bootstrap(
     zero_copy: bool = False,
     drop_on_overflow: bool = False,
     max_token_dtype: torch.dtype = torch.bfloat16,
-    deterministic: bool = False,
-    sm_config=None,
+    deterministic: Optional[bool] = None,
+    sm_config: Optional[EpSmConfig] = None,
 ) -> None:
     """Initialize EP by borrowing ep_group's NCCL comm. Call once per process.
 
@@ -227,8 +227,15 @@ def ep_bootstrap(
     ``max_num_sms`` caps the SMs of the forward dispatch and combine kernels, which the backward
     ones inherit; ``sm_config`` (an ``EpSmConfig``) sets the SM budgets of the NCCL EP kernels.
     Zero budgets are left to NCCL EP. Set at most one of the two.
+
+    ``deterministic`` makes EP outputs and gradients reproducible by fixing the token delivery and
+    accumulation order (with a slight performance overhead). It defaults (``None``) to whether
+    deterministic execution is requested at bootstrap (``NVTE_ALLOW_NONDETERMINISTIC_ALGO=0`` or
+    ``torch.use_deterministic_algorithms``); pass a bool to override.
     """
     global _BOOTSTRAPPED, _ATEXIT_REGISTERED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS
+    if deterministic is None:
+        deterministic = _deterministic_requested()
     eager = recv_capacity_per_rank is None
     # Default the forward dispatch/combine SMs for the te.ops MoE overlap when neither budget is set.
     if max_num_sms == 0 and sm_config is None and _moe_overlap_available() and not zero_copy:
@@ -301,6 +308,7 @@ def ep_bootstrap(
         "payload_dtype": max_token_dtype,
         "zero_copy": bool(zero_copy),
         "drop_on_overflow": bool(drop_on_overflow),
+        "deterministic": bool(deterministic),
     }
     if not _ATEXIT_REGISTERED:
         atexit.register(_atexit_finalize)
@@ -327,6 +335,21 @@ def get_ep_drop_on_overflow() -> Optional[bool]:
 def _moe_overlap_enabled() -> bool:
     """Whether ``NVTE_MOE_OVERLAP`` asks for the overlapped MoE GEMMs."""
     return os.environ.get("NVTE_MOE_OVERLAP", "0") == "1"
+
+
+def _deterministic_requested() -> bool:
+    """Whether bit-exact reproducibility is asked for, via ``NVTE_ALLOW_NONDETERMINISTIC_ALGO=0``
+    or ``torch.use_deterministic_algorithms``. Uncached: both knobs can change during the process.
+    """
+    return (
+        not bool(int(os.getenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")))
+        or torch.are_deterministic_algorithms_enabled()
+    )
+
+
+def _group_deterministic() -> bool:
+    """Whether the bootstrapped EP group fixes the token delivery and accumulation order."""
+    return bool(_BOOTSTRAP_SETTINGS and _BOOTSTRAP_SETTINGS.get("deterministic"))
 
 
 def _moe_overlap_available() -> bool:
