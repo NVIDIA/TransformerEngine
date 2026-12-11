@@ -355,3 +355,12 @@ Deprecated functions
 .. autoapifunction:: transformer_engine.pytorch.fp8_autocast
 
 .. autoapifunction:: transformer_engine.pytorch.fp8_model_init
+
+Batch-invariant BF16 GEMM
+-------------------------
+
+.. autoapifunction:: transformer_engine.pytorch.cpp_extensions.batch_invariant_gemm.batch_invariant_mm
+
+This forward primitive requires a cuDNN Frontend build that supports
+the batch-invariant numerical note on the target GPU. K and N must be
+multiples of eight. Callers that train a model supply the backward operation.
