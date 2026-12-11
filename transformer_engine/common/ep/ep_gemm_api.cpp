@@ -764,7 +764,8 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   // No count exchange before the dispatch when the dispatch writes the GEMM's expert layout.
   const bool device_layout = config.device_layout;
   std::vector<tvm::ffi::Function> gemms{get_gemm(config, &layout)};
-  const int tail_clusters = ctx.all_clusters - ctx.num_clusters;
+  // No tail with a reserve: it would take the reserved SMs while the dispatch runs.
+  const int tail_clusters = ctx.group.reserved_sms > 0 ? 0 : ctx.all_clusters - ctx.num_clusters;
   if (tail_clusters > 0) {
     gemms.push_back(get_tail_gemm(config, tail_clusters, layout, "the GEMM tail"));
   }
@@ -1011,7 +1012,8 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
              "the MXFP8 weight gradient needs the columnwise grad_expert_out");
   // The BF16 weight gradient takes the dispatch flags.
   const size_t crows = compile_rows(ctx, rows, num_experts);
-  const size_t wgrad_signal_tokens = mxfp8 ? 0 : ctx.alignment();
+  // With a reserve the wgrad waits for the dgrad instead of overlapping the combine.
+  const size_t wgrad_signal_tokens = (mxfp8 || ctx.group.reserved_sms > 0) ? 0 : ctx.alignment();
   const std::optional<Wgrad> wgrad =
       make_wgrad(ctx, grad_expert_out_t, wgrad_input_t, weight_grad_t, accumulate_weight_grad, rows,
                  num_experts, scaling_mode, wgrad_signal_tokens, crows);
@@ -1087,7 +1089,7 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
     };
     launch(gemm);
     // Its tail on the SMs the reverse dispatch frees takes the tiles the GEMM has not claimed.
-    const int tail_clusters = ctx.all_clusters - ctx.num_clusters;
+    const int tail_clusters = ctx.group.reserved_sms > 0 ? 0 : ctx.all_clusters - ctx.num_clusters;
     if (tail_clusters > 0) {
       launch(get_tail_gemm(config, tail_clusters, layout, "the dGLU tail"));
     }
