@@ -11,6 +11,9 @@ TMA-staged (g2s) kernel. Only configs the CuTeDSL backend serves are tested.
 
 Stochastic rounding is checked statistically rather than byte for byte, since the g2r kernels draw
 Philox per output block and the CUDA kernel per thread.
+
+The grouped row-scaled kernels (tex.group_quantize) are compared with CUDA the same way, stochastic
+rounding included: like the CUDA kernel they draw Philox per thread.
 """
 
 # pylint: disable=wrong-import-position
@@ -25,6 +28,7 @@ tvm_ffi = pytest.importorskip("tvm_ffi")
 pytest.importorskip("cutlass")
 
 import transformer_engine.pytorch as te
+import transformer_engine_torch as tex
 
 from transformer_engine.common import _get_shared_object_file
 from transformer_engine.common.CuTeDSL.utils import device_compute_capability
@@ -386,3 +390,146 @@ def test_block_philox_matches_philox4x32():
             (seed_lo, seed_hi), (offset_lo, offset_hi, sub_lo, sub_hi), philox_rng.NUM_PHILOX_ROUNDS
         )
         assert [w & 0xFFFFFFFF for w in out] == expected, f"draw for {row}"
+
+
+# Row-scaled grouped NVFP4 (tex.group_quantize): (member rows, columns, capacity rows).
+# Every member's rows, the capacity and the columns are multiples of 128; members may be
+# empty, and the capacity may exceed the members' rows.
+GROUPED_CASES = [
+    ([128], 128, 128),
+    ([128, 256, 128], 256, 512),
+    ([256, 128], 512, 384),
+    ([384, 128, 256], 128, 1024),
+    ([128, 0, 256], 384, 512),
+]
+# (rowwise, columnwise)
+GROUPED_DIRECTIONS = [(True, False), (True, True), (False, True)]
+
+get_grouped_case_id = lambda c: "x".join(map(str, c[0])) + f"-k{c[1]}-cap{c[2]}"
+get_grouped_direction_id = lambda d: {
+    (True, False): "rowwise",
+    (True, True): "rowwise-columnwise",
+    (False, True): "columnwise",
+}[d]
+
+
+def grouped_cfg_keys(stochastic_rounding, fast_math, rowwise, columnwise, swizzled, rht):
+    """Mirror of NVFP4RowScaledGroupQuantConfig::to_key and NVFP4RowScaledGroupAmaxConfig::to_key
+    (row_scaled_group_quantize_nvfp4_cutedsl.cuh)."""
+    major, minor = device_compute_capability()
+    flags = lambda *fs: "".join("_1" if f else "_0" for f in fs)
+    sm = major * 10 + minor
+    return (
+        f"cutedsl_nvfp4_row_scaled_group_quantize_graph_safe_sm{sm}"
+        + flags(stochastic_rounding, fast_math, rowwise, columnwise, swizzled, rht),
+        f"cutedsl_nvfp4_row_scaled_group_amax_graph_safe_sm{sm}" + flags(rowwise, columnwise, rht),
+    )
+
+
+def grouped_quantize(x, m_splits, rowwise, columnwise, swizzled, stochastic_rounding, rht):
+    quantizer = NVFP4Quantizer(
+        rowwise=rowwise,
+        columnwise=columnwise,
+        with_rht=rht,
+        with_post_rht_amax=rht,
+        row_scaled_nvfp4=True,
+        stochastic_rounding=stochastic_rounding,
+    )
+    quantizer.optimize_for_gemm = swizzled
+    # Stochastic rounding draws its Philox seed from the default CUDA generator.
+    torch.cuda.manual_seed(SEED)
+    first_dims = torch.tensor(m_splits, dtype=torch.int64, device="cuda")
+    return tex.group_quantize(x, quantizer, len(m_splits), first_dims)
+
+
+def extract_grouped_output(out, live_rows, cols, rowwise, columnwise):
+    """The bytes both backends must agree on: those of the members' rows (the chunks past them are
+    skipped) and every amax (zeroed over the capacity)."""
+    parts = {}
+    if rowwise:
+        scale_stride = out.scale_inv.numel() // out.logical_shape[0]
+        parts["rowwise data"] = out.rowwise_data[: live_rows * cols // 2].clone()
+        parts["rowwise scales"] = out.scale_inv[: live_rows * scale_stride].clone()
+        parts["rowwise amax"] = out.amax.clone()
+    if columnwise:
+        parts["columnwise data"] = out.columnwise_data[: live_rows * cols // 2].clone()
+        parts["columnwise scales"] = out.columnwise_scale_inv[
+            : live_rows * cols // NVFP4_BLOCK_SIZE
+        ].clone()
+        parts["columnwise amax"] = out.columnwise_amax.clone()
+    return parts
+
+
+def run_grouped_test_case(
+    case, rowwise, columnwise, swizzled, stochastic_rounding=False, rht=False, x=None
+):
+    """Assert the CuTeDSL and CUDA backends quantize a group to bit-identical outputs."""
+    m_splits, cols, capacity = case
+    live_rows = sum(m_splits)
+    if x is None:
+        x = torch.zeros(capacity, cols, dtype=torch.bfloat16, device="cuda")
+        x[:live_rows] = generate_input((live_rows, cols))
+    fast_math = os.environ.get("NVTE_USE_FAST_MATH", "0") == "1"
+    args = (x, m_splits, rowwise, columnwise, swizzled, stochastic_rounding, rht)
+
+    set_cutedsl_backend(False)
+    cuda_output = extract_grouped_output(
+        grouped_quantize(*args), live_rows, cols, rowwise, columnwise
+    )
+    set_cutedsl_backend(True)
+    try:
+        cutedsl_output = extract_grouped_output(
+            grouped_quantize(*args), live_rows, cols, rowwise, columnwise
+        )
+    finally:
+        set_cutedsl_backend(False)
+
+    # Guard against a silent CUDA fallback, which would compare CUDA against itself.
+    for key in grouped_cfg_keys(stochastic_rounding, fast_math, rowwise, columnwise, swizzled, rht):
+        assert (
+            tvm_ffi.get_global_func(key, allow_missing=True) is not None
+        ), f"CuTeDSL kernel not registered for {key}; the backend fell back to CUDA"
+
+    for name, cuda_bytes in cuda_output.items():
+        assert torch.equal(cutedsl_output[name], cuda_bytes), f"{name} differ"
+
+
+@pytest.mark.parametrize("case", GROUPED_CASES, ids=get_grouped_case_id)
+@pytest.mark.parametrize("direction", GROUPED_DIRECTIONS, ids=get_grouped_direction_id)
+@pytest.mark.parametrize("swizzled", [False, True], ids=["compact", "swizzled"])
+@pytest.mark.parametrize("fast_math", [False, True], ids=get_fast_math_id)
+def test_grouped_row_scaled(fast_math, swizzled, direction, case, monkeypatch):
+    monkeypatch.setenv("NVTE_USE_FAST_MATH", "1" if fast_math else "0")
+    run_grouped_test_case(case, *direction, swizzled)
+
+
+@pytest.mark.parametrize("direction", [(True, True), (False, True)], ids=get_grouped_direction_id)
+@pytest.mark.parametrize("swizzled", [False, True], ids=["compact", "swizzled"])
+@pytest.mark.parametrize("fast_math", [False, True], ids=get_fast_math_id)
+def test_grouped_row_scaled_rht(fast_math, swizzled, direction, monkeypatch):
+    """The transposed output and its amaxes are taken after the columnwise RHT."""
+    monkeypatch.setenv("NVTE_USE_FAST_MATH", "1" if fast_math else "0")
+    run_grouped_test_case(GROUPED_CASES[1], *direction, swizzled, rht=True)
+
+
+@pytest.mark.skipif(
+    device_compute_capability()[0] != 10, reason="CuTeDSL stochastic rounding needs SM 10.x"
+)
+@pytest.mark.parametrize("direction", GROUPED_DIRECTIONS, ids=get_grouped_direction_id)
+@pytest.mark.parametrize("rht", [False, True], ids=["no-rht", "rht"])
+def test_grouped_row_scaled_stochastic_rounding(rht, direction):
+    if rht and not direction[1]:
+        pytest.skip("the columnwise RHT needs the transposed output")
+    run_grouped_test_case(GROUPED_CASES[1], *direction, False, stochastic_rounding=True, rht=rht)
+
+
+@pytest.mark.parametrize("kind", ["zero-blocks", "negative-zero-blocks", "all-zero"])
+def test_grouped_row_scaled_zero_blocks(kind):
+    """Zero block amaxes, and for all-zero zero row and column amaxes, as in test_zero_blocks."""
+    m_splits, cols, capacity = case = GROUPED_CASES[1]
+    x = torch.zeros(capacity, cols, dtype=torch.bfloat16, device="cuda")
+    if kind != "all-zero":
+        live_rows = sum(m_splits)
+        x[:live_rows] = generate_input((live_rows, cols))
+        x.view(-1, NVFP4_BLOCK_SIZE)[::3].fill_(-0.0 if kind == "negative-zero-blocks" else 0.0)
+    run_grouped_test_case(case, True, True, False, x=x)

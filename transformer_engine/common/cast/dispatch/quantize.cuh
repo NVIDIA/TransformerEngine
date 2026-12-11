@@ -36,6 +36,7 @@
 #include "../nvfp4/quantize_4over6_nvfp4.cuh"
 #include "../nvfp4/quantize_transpose_nvfp4.cuh"
 #include "../nvfp4/quantize_transpose_nvfp4_cutedsl.cuh"
+#include "../nvfp4/row_scaled_group_quantize_nvfp4_cutedsl.cuh"
 
 namespace transformer_engine {
 namespace dispatch {
@@ -630,14 +631,22 @@ void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor 
             NVTE_CHECK(quant_config_cpp.nvfp4_4over6_mode == kNVTENVFP44Over6Disabled,
                        "Grouped row-scaled NVFP4 quantization does not support 4over6.");
             if (input_tensor->num_tensors == 0) break;
-            nvfp4::group_row_amax_graph_safe(input_tensor, noop_tensor, output_tensor, stream);
-            const DType scale_dtype = output_tensor->scale_inv.has_data()
-                                          ? output_tensor->scale_inv.dtype
-                                          : output_tensor->columnwise_scale_inv.dtype;
-            TRANSFORMER_ENGINE_NVFP4_SCALE_TYPE_SWITCH(
-                scale_dtype, ScaleType,
-                nvfp4::group_row_scaled_cast_graph_safe<ScaleType>(
-                    input_tensor, noop_tensor, output_tensor, &quant_config_cpp, stream););
+            if (!cutedsl_backend::nvfp4_row_scaled_group_amax_graph_safe_cutedsl(
+                    input_tensor, noop_tensor, output_tensor, stream)) {
+              nvfp4::group_row_amax_graph_safe(input_tensor, noop_tensor, output_tensor, stream);
+            }
+            const bool quantized_with_cutedsl =
+                cutedsl_backend::nvfp4_row_scaled_group_quantize_graph_safe_cutedsl(
+                    input_tensor, noop_tensor, output_tensor, &quant_config_cpp, stream);
+            if (!quantized_with_cutedsl) {
+              const DType scale_dtype = output_tensor->scale_inv.has_data()
+                                            ? output_tensor->scale_inv.dtype
+                                            : output_tensor->columnwise_scale_inv.dtype;
+              TRANSFORMER_ENGINE_NVFP4_SCALE_TYPE_SWITCH(
+                  scale_dtype, ScaleType,
+                  nvfp4::group_row_scaled_cast_graph_safe<ScaleType>(
+                      input_tensor, noop_tensor, output_tensor, &quant_config_cpp, stream););
+            }
             break;
           }
           default:
