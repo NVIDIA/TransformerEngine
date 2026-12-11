@@ -25,7 +25,7 @@ __device__ void apply_fills(const WorkspaceInit& init) {
     if (f < init.num_fills) {
       const WorkspaceInit::Fill& fill = init.fills[f];
       if (index < fill.num_words) {
-        fill.words[index] = fill.iota ? static_cast<int32_t>(index) : fill.value;
+        fill.words[index] = fill.value;
       }
     }
   }
@@ -79,20 +79,12 @@ void WorkspaceInit::fill_words(void* words, int num_words, int32_t value) {
     return;
   }
   NVTE_CHECK(num_fills < kMaxFills, "too many workspace fills");
-  fills[num_fills++] = {static_cast<int32_t*>(words), num_words, value, false};
+  fills[num_fills++] = {static_cast<int32_t*>(words), num_words, value};
 }
 
 void WorkspaceInit::fill_bytes(void* words, size_t num_bytes, int32_t value) {
   NVTE_CHECK(num_bytes % sizeof(int32_t) == 0, "a fill must cover whole 32-bit words");
   fill_words(words, static_cast<int>(num_bytes / sizeof(int32_t)), value);
-}
-
-void WorkspaceInit::fill_iota(void* words, int num_words) {
-  if (num_words == 0) {
-    return;
-  }
-  NVTE_CHECK(num_fills < kMaxFills, "too many workspace fills");
-  fills[num_fills++] = {static_cast<int32_t*>(words), num_words, 0, true};
 }
 
 // TODO(phuonguyen): drop this launch once the workspace persists across calls and the GEMM and

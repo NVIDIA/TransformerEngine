@@ -27,7 +27,6 @@ struct WorkspaceInit {
     int32_t* words;
     int num_words;
     int32_t value;
-    bool iota;  // word i is set to i instead of value
   };
   Fill fills[kMaxFills];
   int num_fills = 0;
@@ -49,8 +48,6 @@ struct WorkspaceInit {
   void fill_words(void* words, int num_words, int32_t value);
   // Fill the num_bytes bytes (a multiple of 4) from words, as fill_words.
   void fill_bytes(void* words, size_t num_bytes, int32_t value);
-  // Fill num_words words with 0, 1, ... num_words - 1: the flags of chunks that are all ready.
-  void fill_iota(void* words, int num_words);
 };
 
 // One launch performing every fill and the expert layout writes of init.

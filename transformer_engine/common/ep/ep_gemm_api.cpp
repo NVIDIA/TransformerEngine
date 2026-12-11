@@ -71,11 +71,11 @@ size_t combine_chunk(size_t n, int configured) {
              ") must be a multiple of ", kTileN, " and at least ", kTileN);
   NVTE_CHECK(chunk <= n, "combine_chunk_hidden (", chunk,
              ") must not exceed the hidden dimension (", n, ")");
-  // NCCL EP push tile of a bfloat16 row: up to 4 16-byte vectors per lane of a warp. A chunk is a
-  // multiple of the tile or a divisor of it in whole 256-column steps.
-  const size_t tile = std::min<size_t>(4, transformer_engine::DIVUP(n / 8, size_t{32})) * 32 * 8;
-  NVTE_CHECK(chunk % tile == 0 || (chunk < tile && tile % chunk == 0), "combine_chunk_hidden (",
-             chunk, ") must be a multiple of the ", tile,
+  // A chunk must fit NCCL EP's push tile of a bfloat16 row (up to 4 16-byte vectors per lane of a
+  // warp): a multiple of it, or a divisor of it in whole 256-column steps.
+  const size_t push_tile = std::min<size_t>(4, transformer_engine::DIVUP(n / 8, size_t{32})) * 256;
+  NVTE_CHECK(chunk % push_tile == 0 || (chunk < push_tile && push_tile % chunk == 0),
+             "combine_chunk_hidden (", chunk, ") must be a multiple of the ", push_tile,
              "-column combine push tile or a divisor of it");
   return chunk;
 }
@@ -249,16 +249,8 @@ ep::EpDispatchGemmConfig fc2_dgrad_config(const EpGemmContext& ctx, size_t rows,
   return config;
 }
 
-// Where the forward dispatch builds its maps, eager mode included, a dispatch backward behind the
-// weight gradient's base is unsignaled: NCCL EP then launches its push as the programmatic
-// dependent of that base, which lets it in only once the GEMM completes. Peers must agree on the
-// choice, so every rank of the group computes the weight gradient or none does.
-bool dispatch_bwd_unsignaled(const EpGemmContext& ctx, bool with_wgrad, size_t num_experts) {
-  return with_wgrad && dispatch_builds_maps(ctx, num_experts);
-}
-
 // The FC1 dgrad GEMM of the backward dispatch_gemm, of [rows, k] inputs and hidden output columns. With a weight
-// gradient the dispatch backward starts behind the weight gradient's base, so the GEMM publishes
+// gradient the dispatch backward starts behind the weight gradient, so the GEMM publishes
 // nothing and runs alone on every SM in the stock tile order; without one the dispatch backward
 // follows the GEMM's chunks. The chunk width is the overlap config's, the same on every rank.
 ep::EpCombineGemmConfig fc1_dgrad_config(const EpGemmContext& ctx, size_t rows, size_t k,
@@ -282,7 +274,6 @@ struct ScratchSpec {
   size_t rows;
   size_t wgrad_bytes = 0;        // weight-gradient workspace, empty when no weight gradient
   size_t dprob_slots_bytes = 0;  // [rows, slots per row] float32 of a deterministic gradient
-  size_t chunk_flag_words = 0;   // int32 chunk flags of a combine the GEMM does not publish
   bool row_ones = true;          // a row-sized probability operand of ones; else expert-sized only
 };
 
@@ -293,7 +284,6 @@ struct ScratchLayout {
   size_t requant_offsets;  // [num_experts + 1] int64 element offsets of the MXFP8 requant tensor
   size_t wgrad;
   size_t dprob_slots;
-  size_t chunk_flags;
   size_t total;  // end offset: the bytes the caller must provide
 };
 
@@ -303,8 +293,7 @@ ScratchLayout scratch_layout(size_t gemm_bytes, const ScratchSpec& spec) {
   l.requant_offsets = l.ones + align_up(sizeof(float) * std::max(spec.num_experts, spec.rows));
   l.wgrad = l.requant_offsets + align_up(sizeof(int64_t) * (spec.num_experts + 1));
   l.dprob_slots = l.wgrad + align_up(spec.wgrad_bytes);
-  l.chunk_flags = l.dprob_slots + align_up(spec.dprob_slots_bytes);
-  l.total = l.chunk_flags + align_up(sizeof(int32_t) * spec.chunk_flag_words);
+  l.total = l.dprob_slots + align_up(spec.dprob_slots_bytes);
   return l;
 }
 
@@ -321,7 +310,6 @@ struct GemmScratch {
   float* dprob_slots = nullptr;        // [rows * slots per row]
   int64_t* requant_offsets = nullptr;  // [num_experts + 1]
   int32_t* signal = nullptr;           // [signal_capacity] flags the GEMM waits on or publishes
-  int32_t* chunk_flags = nullptr;      // [chunk flag words] chunk flags the GEMM does not publish
   int signal_capacity = 0;
   int num_experts = 0;
   ep::WorkspaceInit init;
@@ -345,13 +333,9 @@ struct GemmScratch {
     init.fill_words(signal, signal_capacity, ep::kFillMinusOne);
   }
 
-  // A GEMM that publishes nothing: its whole workspace starts at zero, and the combine's chunk
-  // flags, held by the scratch, are all ready.
-  void init_ready_chunk_flags(const ep::WorkspaceLayout& layout, size_t num_chunks) {
-    signal = chunk_flags;
-    signal_capacity = static_cast<int>(num_chunks);
+  // A GEMM that publishes nothing: its whole workspace starts at zero.
+  void init_no_flags(const ep::WorkspaceLayout& layout) {
     init.fill_bytes(base, layout.total_bytes, ep::kFillZero);
-    init.fill_iota(chunk_flags, signal_capacity);
   }
 
   // The layout entries a fused dispatch sets are unset (-1) until it does.
@@ -388,9 +372,6 @@ GemmScratch claim_scratch(uint8_t* base, size_t workspace_bytes, size_t gemm_byt
   }
   if (spec.dprob_slots_bytes > 0) {
     scratch.dprob_slots = reinterpret_cast<float*>(base + l.dprob_slots);
-  }
-  if (spec.chunk_flag_words > 0) {
-    scratch.chunk_flags = reinterpret_cast<int32_t*>(base + l.chunk_flags);
   }
   scratch.ones = reinterpret_cast<float*>(base + l.ones);
   scratch.requant_offsets = reinterpret_cast<int64_t*>(base + l.requant_offsets);
@@ -448,17 +429,17 @@ struct Wgrad {
   const Tensor* grad;
   const Tensor* x;
   const Tensor* weight_grad;
-  ep::EpWgradConfig config;  // each launch sets its clusters and wait options
+  ep::EpWgradConfig config;  // the launch sets its clusters
   ep::WorkspaceLayout layout;
 };
 
 // Checks the weight-gradient operands of a backward entry; nullopt without weight_grad. MXFP8
-// reads both operands columnwise. signal_unit_tokens must match its launches: it can select
-// another kernel and workspace layout.
+// reads both operands columnwise. dependents_at_entry selects a kernel and workspace layout, so
+// it must match the launch.
 std::optional<Wgrad> make_wgrad(const EpGemmContext& ctx, const Tensor& grad, const Tensor* x,
                                 const Tensor* weight_grad, bool accumulate, size_t rows,
                                 size_t num_experts, NVTEScalingMode scaling_mode,
-                                size_t signal_unit_tokens, size_t compiled_rows) {
+                                bool dependents_at_entry, size_t compiled_rows) {
   const bool mxfp8 = transformer_engine::is_mxfp8_scaling(scaling_mode);
   if (weight_grad == nullptr) {
     NVTE_CHECK(x == nullptr, "wgrad_input needs weight_grad");
@@ -504,8 +485,8 @@ std::optional<Wgrad> make_wgrad(const EpGemmContext& ctx, const Tensor& grad, co
   Wgrad wgrad{&grad,
               x,
               weight_grad,
-              {compiled_rows, m, n, num_experts, 1, out_type == DType::kFloat32, accumulate, false,
-               signal_unit_tokens, scaling_mode, ctx.alignment(), routed_tokens},
+              {compiled_rows, m, n, num_experts, 1, out_type == DType::kFloat32, accumulate,
+               dependents_at_entry, scaling_mode, ctx.alignment(), routed_tokens},
               {}};
   const auto layout = wgrad.config.workspace_layout();
   NVTE_CHECK(layout.has_value(), "cannot query the weight-gradient workspace layout");
@@ -513,25 +494,17 @@ std::optional<Wgrad> make_wgrad(const EpGemmContext& ctx, const Tensor& grad, co
   return wgrad;
 }
 
-// One weight-gradient launch on num_clusters clusters (none: no launch), a programmatic dependent
-// of the kernel before it; launches sharing the call's workspace split the tiles.
-// wait_primary_at_start: no load before that kernel completes; a BF16 one is a plain launch that
-// starts once that kernel completes. config.signal_unit_tokens (BF16): wait on the dispatch flags of
-// that many rows each instead.
+// One weight-gradient launch on num_clusters clusters: a plain launch that starts once the kernel
+// before it completes. With config.dependents_at_entry the kernel behind it starts at its entry.
 void launch_wgrad(const Wgrad& wgrad, const GemmScratch& scratch, int num_clusters,
-                  bool wait_primary_at_start, cudaStream_t stream) {
-  if (num_clusters <= 0) {
-    return;
-  }
+                  cudaStream_t stream) {
   ep::EpWgradConfig config = wgrad.config;
   config.num_clusters = num_clusters;
-  config.wait_primary_at_start = wait_primary_at_start;
   ep::WorkspaceLayout layout;
   const tvm::ffi::Function gemm = get_gemm(config, &layout);
-  // Base and tail must share one workspace and tile counter, or each would re-run the whole GEMM.
   NVTE_CHECK(
       layout.total_bytes <= wgrad.layout.total_bytes && layout.counter == wgrad.layout.counter,
-      "weight-gradient launches must share one workspace and tile counter");
+      "the weight-gradient workspace layout depends on its cluster count");
   const size_t rows = wgrad.grad->shape()[0];
   const size_t crows = config.rows;
   auto out = wrap_rowwise(*wgrad.weight_grad, false);
@@ -550,11 +523,6 @@ void launch_wgrad(const Wgrad& wgrad, const GemmScratch& scratch, int num_cluste
   }
   auto grad = at_rows(wrap_rowwise(*wgrad.grad, true), rows, crows);
   auto x = at_rows(wrap_rowwise(*wgrad.x, true), rows, crows);
-  if (config.signal_unit_tokens > 0) {
-    auto signal = wrap_raw(scratch.signal, kNVTEInt32, config.rows / config.signal_unit_tokens);
-    gemm(&grad, &x, &out, &row_ends, &ws, &counter, &signal, static_cast<void*>(stream));
-    return;
-  }
   gemm(&grad, &x, &out, &row_ends, &ws, &counter, static_cast<void*>(stream));
 }
 
@@ -587,44 +555,39 @@ void launch_requant(const Tensor& t, const GemmScratch& scratch, size_t rows, si
 }
 
 // Bytes of the chained weight-gradient workspace over num_experts slabs of [m, n], maximized over
-// every variant make_wgrad / launch_wgrad can select: output precision, whether the gradient is
-// accumulated, and whether a BF16 launch waits on the dispatch flags. These pick different kernels
-// with different workspace sizes, so the allocation must cover them all.
+// the kernel variants make_wgrad / launch_wgrad can select (output precision, accumulate), which
+// differ in workspace size.
 size_t wgrad_workspace_bytes(const EpGemmContext& ctx, size_t rows, size_t m, size_t n,
-                             size_t num_experts, NVTEScalingMode scaling_mode) {
+                             size_t num_experts, NVTEScalingMode scaling_mode,
+                             bool dependents_at_entry) {
   const size_t routed_tokens =
       static_cast<size_t>(ctx.group.max_tokens_per_rank) * ctx.layer_cfg.top_k;
   size_t bytes = 0;
   std::string skipped;  // why the last variant was left out
   for (const bool fp32_out : {false, true}) {
     for (const bool accumulate : {false, true}) {
-      for (const size_t signal_unit_tokens : {size_t{0}, ctx.alignment()}) {
-        // An MXFP8 weight gradient reads operands the GEMM before it writes, so it takes no flags.
-        if (signal_unit_tokens > 0 && transformer_engine::is_mxfp8_scaling(scaling_mode)) continue;
-        const ep::EpWgradConfig config{rows,
-                                       m,
-                                       n,
-                                       num_experts,
-                                       1,
-                                       fp32_out,
-                                       accumulate,
-                                       false,
-                                       signal_unit_tokens,
-                                       scaling_mode,
-                                       ctx.alignment(),
-                                       routed_tokens};
-        // A variant the device or scaling mode does not support (e.g. the SM 10.7 FP32 MXFP8 weight
-        // gradient at or below 256 rows) throws a TVM-FFI error while building; skip it.
-        try {
-          const auto layout = config.workspace_layout();
-          if (layout.has_value()) {
-            bytes = std::max(bytes, layout->total_bytes);
-          } else {
-            skipped = "its workspace layout is not available";
-          }
-        } catch (const tvm::ffi::Error& e) {
-          skipped = e.message();
+      const ep::EpWgradConfig config{rows,
+                                     m,
+                                     n,
+                                     num_experts,
+                                     1,
+                                     fp32_out,
+                                     accumulate,
+                                     dependents_at_entry,
+                                     scaling_mode,
+                                     ctx.alignment(),
+                                     routed_tokens};
+      // A variant the device or scaling mode does not support (e.g. the SM 10.7 FP32 MXFP8 weight
+      // gradient at or below 256 rows) throws a TVM-FFI error while building; skip it.
+      try {
+        const auto layout = config.workspace_layout();
+        if (layout.has_value()) {
+          bytes = std::max(bytes, layout->total_bytes);
+        } else {
+          skipped = "its workspace layout is not available";
         }
+      } catch (const tvm::ffi::Error& e) {
+        skipped = e.message();
       }
     }
   }
@@ -680,7 +643,8 @@ size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t 
     const EpGemmContext ctx =
         make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::dispatch_bwd_num_sms);
     ScratchSpec spec{ne, rows};
-    spec.wgrad_bytes = wg ? wgrad_workspace_bytes(ctx, rows, hidden_dim, ffn_dim, ne, mx) : 0;
+    spec.wgrad_bytes =
+        wg ? wgrad_workspace_bytes(ctx, rows, hidden_dim, ffn_dim, ne, mx, false) : 0;
     const ep::EpDispatchGemmConfig config =
         fc2_dgrad_config(ctx, rows, hidden_dim, ffn_dim, ne, mx);
     spec.dprob_slots_bytes = dprob_slot_count(config.deterministic, rows, ffn_dim) * sizeof(float);
@@ -690,11 +654,9 @@ size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t 
   {
     const EpGemmContext ctx =
         make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::combine_bwd_num_sms);
-    const size_t chunk = combine_chunk(hidden_dim, ctx.overlap_cfg.combine_chunk_hidden);
     ScratchSpec spec{ne, rows};
-    spec.wgrad_bytes = wg ? wgrad_workspace_bytes(ctx, rows, 2 * ffn_dim, hidden_dim, ne, mx) : 0;
-    spec.chunk_flag_words =
-        wg && !dispatch_bwd_unsignaled(ctx, wg, ne) ? DIVUP(hidden_dim, chunk) : 0;
+    spec.wgrad_bytes =
+        wg ? wgrad_workspace_bytes(ctx, rows, 2 * ffn_dim, hidden_dim, ne, mx, true) : 0;
     consider(fc1_dgrad_config(ctx, rows, 2 * ffn_dim, hidden_dim, ne, mx, wg), spec);
   }
   return need;
@@ -1019,13 +981,10 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
   const bool requant = mxfp8 && grad_expert_out_t.columnwise_data.dptr != nullptr;
   NVTE_CHECK(!mxfp8 || weight_grad == nullptr || requant,
              "the MXFP8 weight gradient needs the columnwise grad_expert_out");
-  // The BF16 weight gradient takes the dispatch flags.
   const size_t crows = compile_rows(ctx, rows, num_experts);
-  // With a reserve the wgrad waits for the dgrad instead of overlapping the combine.
-  const size_t wgrad_signal_tokens = (mxfp8 || ctx.group.reserved_sms > 0) ? 0 : ctx.alignment();
   const std::optional<Wgrad> wgrad =
       make_wgrad(ctx, grad_expert_out_t, wgrad_input_t, weight_grad_t, accumulate_weight_grad, rows,
-                 num_experts, scaling_mode, wgrad_signal_tokens, crows);
+                 num_experts, scaling_mode, /*dependents_at_entry=*/false, crows);
 
   ep::WorkspaceLayout layout;
   ep::EpDispatchGemmConfig config =
@@ -1075,6 +1034,9 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
   auto alpha = wrap_raw(scratch.ones, kNVTEFloat32, num_experts);
   auto prob = at_rows(wrap_rowwise(recv_topk_weights_t, false), rows, crows);
   auto ws = wrap_raw(scratch.base, kNVTEByte, layout.total_bytes);
+  // The GEMM's tail on the SMs the reverse dispatch frees takes the tiles the GEMM has not claimed;
+  // none with a reserve, as it would take the reserved SMs.
+  const int tail_clusters = ctx.group.reserved_sms > 0 ? 0 : ctx.all_clusters - ctx.num_clusters;
   if (mxfp8) {
     // The columnwise forward weight; the epilogue also recomputes act_out columnwise.
     auto b = wrap_mxfp8_columnwise(weight_t, false);
@@ -1097,35 +1059,27 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
          &alpha, &prob, &norm_const, &ws, static_cast<void*>(stream));
     };
     launch(gemm);
-    // Its tail on the SMs the reverse dispatch frees takes the tiles the GEMM has not claimed.
-    const int tail_clusters = ctx.group.reserved_sms > 0 ? 0 : ctx.all_clusters - ctx.num_clusters;
     if (tail_clusters > 0) {
       launch(get_tail_gemm(config, tail_clusters, layout, "the dGLU tail"));
     }
-    // The columnwise grad_expert_out, on every SM once the GEMM and its tail complete: only then
-    // are all rows delivered, and it takes no per-tile readiness signal.
-    if (requant) {
-      launch_requant(grad_expert_out_t, scratch, rows, hidden, num_experts, stream);
-    }
-    // The weight gradient once the GEMM and the requant complete: its base, which then lets its
-    // tail in. An added or FP32 one runs on every SM: its kernel launches a helper kernel in front,
-    // so a tail would wait for the base to complete.
-    if (wgrad) {
-      // As wgrad_gemm.build_kernel: the dense kernel implements every MXFP8 shape TE takes, so
-      // only these get the stock kernel.
-      const bool helper = wgrad->config.accumulate || wgrad->config.fp32_out;
-      const int base_clusters = helper ? ctx.all_clusters : ctx.num_clusters;
-      launch_wgrad(*wgrad, scratch, base_clusters, true, stream);
-      launch_wgrad(*wgrad, scratch, ctx.all_clusters - base_clusters, false, stream);
-    }
   } else {
     auto b = wrap_rowwise(weight_t, false);
-    gemm(&a, &b, &c, &d, &dprob, &row_ends, &alpha, &prob, &ws, static_cast<void*>(stream));
-    // The weight gradient on every SM: beside the GEMM, each tile once the dispatch flags of its
-    // rows are set.
-    if (wgrad) {
-      launch_wgrad(*wgrad, scratch, ctx.all_clusters, true, stream);
+    const auto launch = [&](const tvm::ffi::Function& fn) {
+      fn(&a, &b, &c, &d, &dprob, &row_ends, &alpha, &prob, &ws, static_cast<void*>(stream));
+    };
+    launch(gemm);
+    if (tail_clusters > 0) {
+      launch(get_tail_gemm(config, tail_clusters, layout, "the dGLU tail"));
     }
+  }
+  // The columnwise grad_expert_out, on every SM once the GEMM and its tail complete: only then
+  // are all rows delivered, and it takes no per-tile readiness signal.
+  if (requant) {
+    launch_requant(grad_expert_out_t, scratch, rows, hidden, num_experts, stream);
+  }
+  // The weight gradient on every SM once the GEMM, its tail and the requant complete.
+  if (wgrad) {
+    launch_wgrad(*wgrad, scratch, ctx.all_clusters, stream);
   }
   // Sums the slots once the GEMM and its tail complete: stream order, after everything launched.
   if (config.deterministic) {
@@ -1190,15 +1144,11 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   const size_t crows = compile_rows(ctx, rows, num_experts);
   const std::optional<Wgrad> wgrad =
       make_wgrad(ctx, grad_gemm_out_t, wgrad_input_t, weight_grad_t, accumulate_weight_grad, rows,
-                 num_experts, scaling_mode, /*signal_unit_tokens=*/0, crows);
+                 num_experts, scaling_mode, /*dependents_at_entry=*/true, crows);
   // MXFP8: the call writes the columnwise wgrad_input from its rowwise data when that is set.
   const bool requant = wgrad && mxfp8 && wgrad_input_t->data.dptr != nullptr;
-  // A GEMM behind a weight gradient publishes nothing: the chunk flags of a signaled dispatch
-  // backward are all ready.
-  const bool unsignaled = dispatch_bwd_unsignaled(ctx, wgrad.has_value(), num_experts);
   const size_t chunk = combine_chunk(hidden, ctx.overlap_cfg.combine_chunk_hidden);
   const size_t num_chunks = DIVUP(hidden, chunk);
-  const size_t flag_words = wgrad.has_value() && !unsignaled ? num_chunks : 0;
 
   // The weight gradient runs beside the dispatch backward.
   ep::WorkspaceLayout layout;
@@ -1207,11 +1157,10 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   const tvm::ffi::Function gemm = get_gemm(config, &layout);
   ScratchSpec scratch_spec{num_experts, crows};
   scratch_spec.wgrad_bytes = wgrad ? wgrad->layout.total_bytes : 0;
-  scratch_spec.chunk_flag_words = flag_words;
   GemmScratch scratch =
       claim_scratch(ws_base, ws_bytes, layout.total_bytes, scratch_spec, expert_token_offsets_t);
   if (wgrad) {
-    scratch.init_ready_chunk_flags(layout, flag_words);
+    scratch.init_no_flags(layout);
   } else {
     scratch.init_chunk_flags(layout, num_chunks);
   }
@@ -1228,7 +1177,8 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
     launch_requant(*wgrad_input_t, scratch, rows, hidden, num_experts, stream);
   }
 
-  // The GEMM fills the flags; the dispatch backward is its programmatic dependent.
+  // Without a weight gradient the GEMM fills the chunk flags and the dispatch backward is its
+  // programmatic dependent; with one the GEMM publishes nothing and the weight gradient is.
   auto a = at_rows(wrap_rowwise(grad_gemm_out_t, true), rows, crows);
   auto d = at_rows(wrap_rowwise(grad_recv_tokens_t, true), rows, crows);
   auto row_ends = wrap_row_ends(scratch);
@@ -1248,19 +1198,19 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   // The weight gradient starts once the GEMM completes and lets the dispatch backward in. The
   // dispatch backward completes after it, so a launch behind them would find no tiles left.
   if (wgrad) {
-    // A signaled push runs the combine reduce beside the wgrad, so cap it; an unsignaled push
-    // launches its reduce after the wgrad, so the wgrad keeps every SM beside the comm.
-    const int wgrad_clusters =
-        dispatch_bwd_unsignaled(ctx, true, num_experts) ? ctx.num_clusters : ctx.combine_clusters;
-    launch_wgrad(*wgrad, scratch, wgrad_clusters, true, stream);
+    // The push launches its reduce after the wgrad, so the wgrad keeps every SM beside the comm.
+    launch_wgrad(*wgrad, scratch, ctx.num_clusters, stream);
   }
 
   NVTECommWindow no_window{};
   TensorWrapper signal(scratch.signal, std::vector<size_t>{num_chunks}, DType::kInt32);
   const ep::EpSignal combine_signal{signal.data(), chunk};
+  // Behind a weight gradient the dgrad has completed, so the push is unsignaled and NCCL EP launches
+  // it as the weight gradient's programmatic dependent. Peers must agree on the choice: every rank
+  // of the group computes the weight gradient or none does.
   ctx.backend.dispatch_bwd(handle_mem, grad_recv_tokens, no_window, grad_recv_topk_weights,
                            no_window, grad_tokens, grad_topk_weights,
-                           unsignaled ? nullptr : &combine_signal, ctx.layer_cfg, stream);
+                           wgrad ? nullptr : &combine_signal, ctx.layer_cfg, stream);
 }
 
 }  // extern "C"

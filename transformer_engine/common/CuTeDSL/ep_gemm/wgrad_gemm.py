@@ -8,16 +8,14 @@
 [rows,n] and ``weight_grad`` [experts,m,n] written or added to.
 
 Operands:
-- BF16: ``grad`` and ``x`` BF16, plus ``signal`` [rows // signal_unit_tokens] int32 when
-  ``signal_unit_tokens > 0``.
+- BF16: ``grad`` and ``x`` BF16.
 - MXFP8: ``grad`` and ``x`` columnwise E4M3 with GEMM-swizzled columnwise scales.
 - Both: ``weight_grad`` BF16 or FP32, ``expert_row_ends`` [experts] int64, ``workspace`` uint8,
   ``counter`` [1] int32, stream.
 
-Schedule: each launch is a persistent grid that claims output tiles from ``counter`` (in
-``workspace``), so launches sharing ``counter`` split the tiles across SMs. It lets the kernel
-behind it start early and is a programmatic dependent of the kernel before it, except a BF16
-launch that waits for that kernel, which starts once it completes.
+Schedule: a persistent grid that claims output tiles from ``counter`` (in ``workspace``). It is a
+plain launch that starts once the kernel before it completes and, with ``dependents_at_entry``,
+lets the kernel behind it start at entry.
 """
 
 import functools
@@ -54,30 +52,16 @@ class WgradConfig(EpGemmConfig):
     num_clusters: int  # persistent clusters
     fp32_out: bool = False  # FP32 instead of BF16 weight gradient
     accumulate: bool = False  # add to the weight gradient instead of writing it
-    wait_primary_at_start: bool = False  # wait for the kernel before it ahead of any load
-    signal_unit_tokens: int = 0  # rows per dispatch flag the launch takes, 0: none
+    dependents_at_entry: bool = False  # let the kernel behind it start at entry
     scaling_mode: int = DELAYED_TENSOR_SCALING  # operand scaling (NVTEScalingMode)
     token_alignment: int = 0  # rows per expert slab are a multiple of it
     routed_tokens: int = 0  # rows a rank receives on average
 
-    def __post_init__(self):
-        if self.mxfp8 and self.signal_unit_tokens:
-            raise ValueError(
-                "An MXFP8 weight gradient takes no dispatch flags: it reads operands that the GEMM"
-                " before it writes."
-            )
-
-    @property
-    def waits_on_signal(self) -> bool:
-        """Whether each tile waits for the dispatch flags of its rows instead of the kernel before
-        it."""
-        return self.signal_unit_tokens > 0
-
     @property
     def wide(self) -> bool:
-        """Whether the launch runs the 256 x 512 BF16 kernel: a written BF16 weight gradient on
-        whose shape it implements, with no wait on the dispatch flags."""
-        if self.mxfp8 or self.accumulate or self.fp32_out or self.waits_on_signal:
+        """Whether the launch runs the 256 x 512 BF16 kernel: a written BF16 weight gradient of a
+        shape it implements."""
+        if self.mxfp8 or self.accumulate or self.fp32_out:
             return False
         return kernel_class("wgrad_wide_bf16").can_implement(self.m, self.n)
 
@@ -136,26 +120,17 @@ def build_kernel(cfg: WgradConfig):
         "accumulate_on_output": cfg.accumulate,
         "expert_cnt": cfg.num_experts,
         "atomic_counter_claim": True,
-        "use_pdl": True,
+        "use_pdl": False,
+        "launch_pdl_dependents_at_entry": cfg.dependents_at_entry,
     }
     if cfg.mxfp8:
         stock, _, _, moe_utils = _mxfp8_kernels()
         cls = _global_descriptor_kernel(cfg)
         if cls is None:
             cls = stock
-            # It launches a helper kernel first, so it waits at start. With wait_primary_at_start
-            # it also lets the kernel behind it start at entry.
-            common["launch_pdl_dependents_at_entry"] = cfg.wait_primary_at_start
-        else:
-            # With wait_primary_at_start: wait for the kernel before, then let the kernel behind
-            # start. Otherwise it reads nothing the kernel before it writes: let the kernel behind
-            # it start at entry and wait at exit.
-            common["pdl_mode"] = (
-                "wait_then_trigger" if cfg.wait_primary_at_start else "trigger_then_wait_at_exit"
-            )
-            if hasattr(cls, "a_stages_for"):
-                # The A-reuse kernel sizes its A ring to the average padded expert.
-                common["a_stages"] = cls.a_stages_for(_padded_tokens(cfg), cfg.num_experts)
+        elif hasattr(cls, "a_stages_for"):
+            # The A-reuse kernel sizes its A ring to the average padded expert.
+            common["a_stages"] = cls.a_stages_for(_padded_tokens(cfg), cfg.num_experts)
         return cls(
             sf_vec_size=SF_VEC_SIZE,
             weight_mode=moe_utils.MoEWeightMode.DENSE,
@@ -163,23 +138,13 @@ def build_kernel(cfg: WgradConfig):
             **common,
         )
     if cfg.wide:
-        # With wait_primary_at_start the launch is not a programmatic dependent: it starts once
-        # the kernel before it completes and lets the kernel behind it start at entry.
         return kernel_class("wgrad_wide_bf16")(
             expert_cnt=cfg.num_experts,
             atomic_counter_claim=True,
-            use_pdl=not cfg.wait_primary_at_start,
-            launch_pdl_dependents_at_entry=cfg.wait_primary_at_start,
+            use_pdl=False,
+            launch_pdl_dependents_at_entry=cfg.dependents_at_entry,
         )
     moe_utils = fe_module("moe_utils")
-    if cfg.waits_on_signal:
-        # It waits on the dispatch flags, so it starts beside the kernel before it and waits for
-        # it at exit.
-        common["pdl_mode"] = "trigger_then_wait_at_exit"
-        common["streaming_signal_rows"] = cfg.signal_unit_tokens
-    else:
-        common["use_pdl"] = not cfg.wait_primary_at_start
-        common["launch_pdl_dependents_at_entry"] = cfg.wait_primary_at_start
     return kernel_class("wgrad_bf16")(
         weight_mode=moe_utils.MoEWeightMode.DENSE,
         input_order=moe_utils.WGradInputOrder.Tensor2D,
@@ -262,19 +227,7 @@ def _compile(cfg: WgradConfig):
             a, b, out, expert_row_ends, workspace, num_clusters, stream, scheduler_counter=counter
         )
 
-    if not cfg.signal_unit_tokens:
-        return compile_launch(launch, *fakes)
-
-    @cute.jit
-    def launch_signal(grad, x, weight_grad, expert_row_ends, workspace, counter, signal, stream):
-        a, b, out = views(grad, x, weight_grad)
-        kernel(
-            a, b, out, expert_row_ends, workspace, num_clusters, stream,
-            scheduler_counter=counter, streaming_signal=signal,
-        )  # fmt: skip
-
-    signal_fake = fake_tensor(cutlass.Int32, (rows // cfg.signal_unit_tokens,), (0,), 4)
-    return compile_launch(launch_signal, *fakes, signal_fake)
+    return compile_launch(launch, *fakes)
 
 
 def get_ep_wgrad_workspace_layout(*args):

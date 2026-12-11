@@ -13,7 +13,8 @@
  *
  *  Overlap (see each call's Schedule):
  *    - Dispatch side: the dispatch leads, signaling each row tile; the GEMM consumes tiles beside
- *      it (head), then a tail or weight gradient joins on the SMs the dispatch frees.
+ *      it (head), then a tail joins on the SMs the dispatch frees. A weight gradient runs once the
+ *      GEMM completes.
  *    - Combine side: the GEMM leads and publishes hidden-column chunks; once chunk 0 is ready,
  *      the combine pushes each chunk beside the remaining GEMM chunks. With a weight gradient,
  *      the FC1 backward combine instead overlaps the weight gradient.
@@ -176,17 +177,13 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *  Deterministic mode requires additional workspace.
  *
  *  Schedule (time --->; the backward dispatch runs on dispatch_bwd_num_sms SMs and signals each dY
- *  row tile):
- *      BF16:
- *          bwd dispatch |--- deliver tiles ---|
- *          dGLU         |--- other SMs ------------|
- *          FC2 wgrad    |                     |--- freed SMs -> all SMs ---|
- *      MXFP8:
- *          bwd dispatch |--- deliver tiles ---|
- *          dGLU         |--- head (other SMs) -------------------|
- *                       |                     |--- tail (freed) -|
- *          requant                                               |--- all SMs ---|
- *          FC2 wgrad                                                             |--- all SMs ---|
+ *  row tile; the tail is dropped when SMs are reserved; the requant is MXFP8 only and needs the
+ *  columnwise grad_expert_out):
+ *      bwd dispatch |--- deliver tiles ---|
+ *      dGLU         |--- head (other SMs) -------------------|
+ *                   |                     |--- tail (freed) -|
+ *      requant                                               |--- all SMs ---|
+ *      FC2 wgrad                                                             |--- all SMs ---|
  *
  *  \param[in,out] handle_mem             uint8 routing-state buffer.
  *  \param[in]     grad_result            [T, hidden_dim] gradient of result.

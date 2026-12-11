@@ -265,8 +265,7 @@ struct EpWgradConfig {
   int num_clusters;              // persistent clusters
   bool fp32_out;                 // FP32 instead of BF16 weight gradient
   bool accumulate;               // add to the weight gradient instead of writing it
-  bool wait_primary_at_start;    // wait for the kernel before it ahead of any load
-  size_t signal_unit_tokens;     // wait for every dispatch flag of this many rows, 0: none
+  bool dependents_at_entry;      // let the kernel behind it start at entry
   NVTEScalingMode scaling_mode;  // operand scaling: delayed for BF16, MXFP8 1D for MXFP8
   size_t token_alignment;        // rows per expert slab are a multiple of it
   size_t routed_tokens;          // rows a rank receives at capacity under uniform routing, unpadded
@@ -277,8 +276,7 @@ struct EpWgradConfig {
   auto args() const {
     return std::make_tuple(
         static_cast<int64_t>(rows), static_cast<int64_t>(m), static_cast<int64_t>(n),
-        static_cast<int64_t>(num_experts), num_clusters, fp32_out, accumulate,
-        wait_primary_at_start, static_cast<int64_t>(signal_unit_tokens),
+        static_cast<int64_t>(num_experts), num_clusters, fp32_out, accumulate, dependents_at_entry,
         static_cast<int64_t>(scaling_mode), static_cast<int64_t>(token_alignment),
         static_cast<int64_t>(routed_tokens));
   }

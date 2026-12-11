@@ -241,19 +241,25 @@ def test_combine_gemm_matches_reference(backward, mxfp8):
 
 
 def _run_wgrad(
-    rows_per_expert, mxfp8, fp32_out, accumulate, n=512, kernel_class=None, wait_primary=False
+    rows_per_expert,
+    mxfp8,
+    fp32_out,
+    accumulate,
+    n=512,
+    kernel_class=None,
+    dependents_at_entry=False,
 ):
     """Run one weight-gradient kernel and return its operands, initial gradient and result."""
     device = torch.device("cuda")
     m, experts = 256, len(rows_per_expert)
     rows = sum(rows_per_expert) + TILE  # spare tile: the capacity exceeds the rows in use
     routed = sum(rows_per_expert)
-    args = (rows, m, n, experts, 8, fp32_out, accumulate, wait_primary, 0, mxfp8, TILE, routed)
+    args = (rows, m, n, experts, 8, fp32_out, accumulate, dependents_at_entry, mxfp8, TILE, routed)
     if kernel_class is not None:
         assert isinstance(wgrad_gemm.build_kernel(wgrad_gemm.WgradConfig(*args)), kernel_class)
     name = (
         f"test_ep_wgrad_{rows}_{n}_{int(mxfp8)}_{int(fp32_out)}_{int(accumulate)}"
-        f"_{int(wait_primary)}"
+        f"_{int(dependents_at_entry)}"
     )
     assert wgrad_gemm.get_ep_wgrad_function(name, *args)
     launch = tvm_ffi.get_global_func(name)
@@ -304,12 +310,14 @@ def _run_wgrad(
         (True, True, True, ROWS_SHORT),  # MXFP8, FP32 accumulated
     ],
 )
-@pytest.mark.parametrize("wait_primary", [False, True])
+@pytest.mark.parametrize("dependents_at_entry", [False, True])
 @requires_kernels
-def test_wgrad_gemm_matches_reference(mxfp8, fp32_out, accumulate, rows_per_expert, wait_primary):
+def test_wgrad_gemm_matches_reference(
+    mxfp8, fp32_out, accumulate, rows_per_expert, dependents_at_entry
+):
     """Grouped weight gradient matches a float32 reference; empty experts keep their input."""
     grad, x, base, weight_grad = _run_wgrad(
-        rows_per_expert, mxfp8, fp32_out, accumulate, wait_primary=wait_primary
+        rows_per_expert, mxfp8, fp32_out, accumulate, dependents_at_entry=dependents_at_entry
     )
     ref = base.clone()
     start = 0
@@ -340,33 +348,19 @@ def test_wgrad_gemm_reuse_matches_reference():
     assert err.max() <= 2.0**-8
 
 
+@pytest.mark.parametrize("mxfp8", [False, True])
 @pytest.mark.parametrize("fp32_out", [False, True])
-@pytest.mark.parametrize("wait_primary", [False, True])
+@pytest.mark.parametrize("dependents_at_entry", [False, True])
 @requires_kernels
-def test_bf16_wgrad_pdl_options(fp32_out, wait_primary):
-    """A BF16 weight gradient that waits for the kernel before it is a plain launch that lets the
-    kernel behind it start at entry; otherwise it is a programmatic dependent."""
+def test_wgrad_pdl_options(mxfp8, fp32_out, dependents_at_entry):
+    """A weight gradient is a plain launch that lets the kernel behind it start at entry only when
+    asked."""
     cfg = wgrad_gemm.WgradConfig(
-        2 * TILE, 256, 512, 2, 8, fp32_out, False, wait_primary, 0, False, TILE, 2 * TILE
+        2 * TILE, 256, 512, 2, 8, fp32_out, False, dependents_at_entry, mxfp8, TILE, 2 * TILE
     )
     kernel = wgrad_gemm.build_kernel(cfg)
-    assert kernel.use_pdl != wait_primary
-    assert kernel.launch_pdl_dependents_at_entry == wait_primary
-
-
-@requires_kernels
-def test_mxfp8_wgrad_rejects_dispatch_flags():
-    """An MXFP8 weight gradient waits on the GEMM before it, not on the dispatch flags."""
-    with pytest.raises(ValueError, match="takes no dispatch flags"):
-        wgrad_gemm.WgradConfig(
-            rows=2 * TILE,
-            m=256,
-            n=256,
-            num_experts=2,
-            num_clusters=1,
-            scaling_mode=wgrad_gemm.MXFP8_1D_SCALING,
-            signal_unit_tokens=TILE,
-        )
+    assert not kernel.use_pdl
+    assert kernel.launch_pdl_dependents_at_entry == dependents_at_entry
 
 
 @requires_kernels
@@ -388,8 +382,7 @@ def test_ep_gemm_config_field_order():
         ],
         wgrad_gemm.WgradConfig: [
             "rows", "m", "n", "num_experts", "num_clusters", "fp32_out", "accumulate",
-            "wait_primary_at_start", "signal_unit_tokens", "scaling_mode", "token_alignment",
-            "routed_tokens",
+            "dependents_at_entry", "scaling_mode", "token_alignment", "routed_tokens",
         ],
     }
     # fmt: on
