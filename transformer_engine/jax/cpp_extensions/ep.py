@@ -125,6 +125,7 @@ class EpConfig:
     max_tokens_per_rank: int
     recv_capacity_per_rank: int
     hidden_dim: int
+    deterministic: bool = True
 
 
 _ep_config: EpConfig = None
@@ -237,7 +238,8 @@ def _check_token_scale_aval(tokens_aval, scale_aval):
 
 def empty_token_scale(tokens):
     """Placeholder ``tokens_scale_inv`` for non-MXFP8 dispatch."""
-    return jnp.zeros(tokens.shape[:-1] + (0,), jnp.float8_e8m0fnu)
+    # XLA can emit an invalid PTX symbol for a zero-width FFI operand.
+    return jnp.zeros(tokens.shape[:-1] + (1,), jnp.float8_e8m0fnu)
 
 
 def _normalize_ep_axes(ep_axis: Union[str, Tuple[str, ...]]) -> Tuple[str, ...]:

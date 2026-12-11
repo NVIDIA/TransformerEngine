@@ -176,22 +176,21 @@ std::optional<std::vector<at::Tensor>> te_general_grouped_gemm(
 
 py::object te_general_grouped_gemm_for_grouped_tensor(
     py::handle A, bool transa, py::handle B, bool transb, py::handle D, py::object bias,
-    std::optional<at::Tensor> bias_scale, at::Tensor alpha, at::Tensor beta,
-    at::Tensor workspace_setup, at::Tensor workspace_cublas, int math_sm_count);
+    std::optional<at::Tensor> bias_scale, std::optional<at::Tensor> alpha,
+    std::optional<at::Tensor> beta, at::Tensor workspace_setup, at::Tensor workspace_cublas,
+    int math_sm_count, bool accumulate);
 
-py::object te_general_grouped_gemm_for_discrete_in(py::handle A, bool transa, py::handle B,
-                                                   bool transb, py::handle D, py::object bias,
-                                                   std::optional<at::Tensor> bias_scale,
-                                                   at::Tensor alpha, at::Tensor beta,
-                                                   at::Tensor workspace_setup,
-                                                   at::Tensor workspace_cublas, int math_sm_count);
+py::object te_general_grouped_gemm_for_discrete_in(
+    py::handle A, bool transa, py::handle B, bool transb, py::handle D, py::object bias,
+    std::optional<at::Tensor> bias_scale, std::optional<at::Tensor> alpha,
+    std::optional<at::Tensor> beta, at::Tensor workspace_setup, at::Tensor workspace_cublas,
+    int math_sm_count, bool accumulate);
 
-py::object te_general_grouped_gemm_for_discrete_out(py::handle A, bool transa, py::handle B,
-                                                    bool transb, py::handle D, py::object bias,
-                                                    std::optional<at::Tensor> bias_scale,
-                                                    at::Tensor alpha, at::Tensor beta,
-                                                    at::Tensor workspace_setup,
-                                                    at::Tensor workspace_cublas, int math_sm_count);
+py::object te_general_grouped_gemm_for_discrete_out(
+    py::handle A, bool transa, py::handle B, bool transb, py::handle D, py::object bias,
+    std::optional<at::Tensor> bias_scale, std::optional<at::Tensor> alpha,
+    std::optional<at::Tensor> beta, at::Tensor workspace_setup, at::Tensor workspace_cublas,
+    int math_sm_count, bool accumulate);
 
 /***************************************************************************************************
  * Transpose
@@ -765,7 +764,7 @@ int64_t get_nccl_comm_ptr(c10d::ProcessGroup *process_group);
 void ep_initialize(uintptr_t comm_ptr, const std::string &group_name, int64_t num_experts,
                    int64_t max_tokens_per_rank, int64_t max_recv_tokens_per_rank,
                    int64_t hidden_dim, int64_t max_num_sms, pybind11::object max_token_dtype,
-                   bool zero_copy, int64_t num_topk, bool drop_on_overflow);
+                   bool zero_copy, int64_t num_topk, bool drop_on_overflow, bool deterministic);
 
 void ep_finalize();
 

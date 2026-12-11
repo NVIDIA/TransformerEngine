@@ -20,6 +20,7 @@
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -359,6 +360,19 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
     setenv("NCCL_EP_PREPROCESS_NUM_SMS", sm_buf, /*overwrite=*/0);
   });
 
+  // NCCL EP reads NCCL_EP_DETERMINISTIC at group creation. A user-set value wins; otherwise apply
+  // the bootstrap setting. The value last applied here is replaced on re-bootstrap; any other
+  // value in the environment is the user's and is kept.
+  static std::mutex deterministic_env_mutex;
+  static std::string deterministic_env_applied;
+  {
+    std::lock_guard<std::mutex> lock(deterministic_env_mutex);
+    const char* current = std::getenv("NCCL_EP_DETERMINISTIC");
+    if (current == nullptr || deterministic_env_applied == current) {
+      deterministic_env_applied = group_config.deterministic ? "1" : "0";
+      setenv("NCCL_EP_DETERMINISTIC", deterministic_env_applied.c_str(), /*overwrite=*/1);
+    }
+  }
   NVTE_CHECK_NCCL(nccl_ep::create_group(&ep_group_, ep_comm, &cfg));
 
   ep_comm_ = ep_comm;

@@ -31,6 +31,7 @@ from transformer_engine.common.cudnn.graph import (
     check_graph_support,
     compile_graph,
     bucket,
+    round_up,
     uses_ragged_attention_graph,
 )
 from transformer_engine.common.cudnn.mxfp8_utils import support_error as mxfp8_support_error
@@ -158,9 +159,19 @@ class _AttentionGraph:
             and _import_cudnn_frontend().backend_version() >= (92500 if self.fp8 else 92400)
         )
         ragged = self.q_format == "thd" or self.kv_format == "thd"
+        # Empty sequences need no extra space in the packed Q, K, V, or output tensors.
+        # Any tensor bias must be shared across sequences.
+        packed_direct = (
+            self.use_cu_seqlens
+            and self.q_format == self.kv_format == params["o_format"] == "thd"
+            and params.get("page_table_k") is None
+            and params.get("page_table_v") is None
+            and not self.mxfp8
+            and (params["attn_bias_type"] in ("no_bias", "alibi") or params["bias_batch_size"] == 1)
+        )
         self.graph_b = (
             bucket(self.b, 32, 512)
-            if ragged and self.ragged_graph and not self.use_cu_seqlens
+            if ragged and self.ragged_graph and (not self.use_cu_seqlens or packed_direct)
             else self.b
         )
         self.sq = bucket(self.tq, 1024, 32768) if self.ragged_stats else params["max_seqlen_q"]
@@ -328,6 +339,18 @@ class _AttentionGraph:
 
 def _prepare_inputs(attn):
     p = attn.params
+    if attn.use_cu_seqlens and attn.graph_b > attn.b:
+        # Repeat each prefix's own terminal value so the extra sequences have zero
+        # length. Keep all four INT32 rows 16-byte aligned in one device allocation.
+        names = ("cu_seqlens_q", "cu_seqlens_kv", "cu_seqlens_q_padded", "cu_seqlens_kv_padded")
+        pitch = round_up(attn.graph_b + 1, 4)
+        pieces = []
+        for name in names:
+            prefix = p[name][: attn.b + 1]
+            pieces.extend((prefix, prefix[-1:].expand(pitch - prefix.numel())))
+        rows = torch.cat(pieces).view(len(names), pitch)
+        for name, row in zip(names, rows.narrow(1, 0, attn.graph_b + 1).unbind(0)):
+            p[name] = row
     for name, fmt, h, s in (
         ("q", attn.q_format, attn.h, attn.sq),
         ("k", attn.kv_format, attn.hg, attn.skv),
@@ -484,7 +507,10 @@ def _query_graph(config, backward):
     }
     fp8 = types[config.qkv_dtype].startswith("FP8")
     mxfp8 = fp8 and config.scaling_mode == tex.NVTEScalingMode.NVTE_MXFP8_1D_SCALING
+    ofmt = name(QKVFormat, config.o_format) or _formats(layout)[0]
     params = {
+        "o_format": ofmt,
+        "bias_batch_size": config.bias_batch_size,
         "attn_mask_type": name(AttnMaskType, config.attn_mask_type),
         "attn_bias_type": name(AttnBiasType, config.bias_type),
         "softmax_type": name(SoftmaxType, config.softmax_type),
@@ -594,7 +620,6 @@ def _query_graph(config, backward):
         for n in ("k", "v"):
             pages = getattr(config, "max_pages_per_seq_" + n)
             spec("page_table_" + n, (attn.b, 1, pages, 1), (pages, pages, 1, 1), "INT32")
-    ofmt = name(QKVFormat, config.o_format) or attn.q_format
     tensor("o", ofmt, attn.h, attn.sq, attn.dv, types[config.o_dtype], output=not backward)
     stats("stats", output=not backward)
     if not backward and config.return_max_logit:
@@ -811,6 +836,7 @@ def fused_attn_fwd(
         d = q.size(-1)
         attn_scale = 1.0 / math.sqrt(d)
 
+    bias_batch_size = 0
     if attn_bias_type not in ["no_bias", "alibi"]:
         if attn_bias is None:
             raise ValueError(
@@ -821,6 +847,7 @@ def fused_attn_fwd(
                 "attn_bias tensor must have the same dtype as q and kv: "
                 f"attn_bias.dtype={attn_bias.dtype} but q.dtype={q.dtype}."
             )
+        bias_batch_size = attn_bias.shape[0]
 
     # Accept the pybind enum for backward compatibility.
     fused_attention_backend = FusedAttnBackend.cast(fused_attention_backend)
@@ -854,6 +881,7 @@ def fused_attn_fwd(
             "fake_dtype": fake_dtype,
             "fused_attention_backend": fused_attention_backend,
             "attn_bias": attn_bias,
+            "bias_batch_size": bias_batch_size,
             "cu_seqlens_q_padded": cu_seqlens_q_padded,
             "cu_seqlens_kv_padded": cu_seqlens_kv_padded,
             "page_table_k": page_table_k,
