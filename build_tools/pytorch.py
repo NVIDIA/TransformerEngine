@@ -32,7 +32,7 @@ def install_requirements() -> List[str]:
         "packaging",
         "pydantic",
         "nvdlfw-inspect",
-        "nvidia-cudnn-frontend>=1.33.0",
+        "nvidia-cudnn-frontend>=1.35.0",
     ]
 
 
