@@ -15,6 +15,7 @@
 #include <cuda/barrier>
 
 #include "common/cast/nvfp4/group_quantize_transpose_nvfp4.cuh"
+#include "common/cast/nvfp4/row_scaled_group_quantize_nvfp4_cutedsl.cuh"
 #include "common/common.h"
 #include "common/util/ptx.cuh"
 #include "common/utils.cuh"
@@ -557,6 +558,10 @@ void group_row_scaled_hadamard_transform_cast_graph_safe(const GroupedTensor* in
   if (quant_config.noop_tensor != nullptr) {
     noop_tensor = convertNVTETensorCheck(quant_config.noop_tensor);
   }
+  if (cutedsl_backend::nvfp4_row_scaled_group_quantize_graph_safe_cutedsl(
+          input, noop_tensor, output, &quant_config, stream, &hadamard_matrix)) {
+    return;
+  }
   const DType scale_dtype =
       output->scale_inv.has_data() ? output->scale_inv.dtype : output->columnwise_scale_inv.dtype;
   TRANSFORMER_ENGINE_NVFP4_SCALE_TYPE_SWITCH(
@@ -583,9 +588,13 @@ void nvte_group_hadamard_transform_amax_graph_safe(const NVTEGroupedTensor input
   if (output_tensor->scaling_mode == NVTE_NVFP4_1D_SCALING && output_tensor->row_scaled_nvfp4) {
     NVTE_CHECK(random_sign_mask == 0,
                "Row-scaled NVFP4 does not support rowwise RHT; random_sign_mask must be 0.");
-    dispatch::nvfp4::group_row_amax_graph_safe(input_tensor, /*noop=*/nullptr, output_tensor,
-                                               stream, /*apply_col_rht=*/true,
-                                               static_cast<uint16_t>(random_sign_mask_t));
+    if (!cutedsl_backend::nvfp4_row_scaled_group_amax_graph_safe_cutedsl(
+            input_tensor, /*noop=*/nullptr, output_tensor, stream, /*apply_col_rht=*/true,
+            static_cast<uint16_t>(random_sign_mask_t))) {
+      dispatch::nvfp4::group_row_amax_graph_safe(input_tensor, /*noop=*/nullptr, output_tensor,
+                                                 stream, /*apply_col_rht=*/true,
+                                                 static_cast<uint16_t>(random_sign_mask_t));
+    }
     return;
   }
 
@@ -610,8 +619,11 @@ void nvte_group_amax_graph_safe(const NVTEGroupedTensor input, NVTEGroupedTensor
 
   // Per-row amax
   if (output_tensor->scaling_mode == NVTE_NVFP4_1D_SCALING && output_tensor->row_scaled_nvfp4) {
-    dispatch::nvfp4::group_row_amax_graph_safe(input_tensor, /*noop=*/nullptr, output_tensor,
-                                               stream);
+    if (!cutedsl_backend::nvfp4_row_scaled_group_amax_graph_safe_cutedsl(
+            input_tensor, /*noop=*/nullptr, output_tensor, stream)) {
+      dispatch::nvfp4::group_row_amax_graph_safe(input_tensor, /*noop=*/nullptr, output_tensor,
+                                                 stream);
+    }
     return;
   }
 

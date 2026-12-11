@@ -19,6 +19,7 @@ from cutlass import (
     Int32,
     Int64,
     Uint8,
+    Uint16,
     Uint32,
     Uint64,
 )
@@ -26,7 +27,10 @@ from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 
 from transformer_engine.common.CuTeDSL.utils import (
     abs_max_x2_bf16,
+    cvt_f32x2_to_bf16x2,
+    device_compute_capability,
     fabs_f32,
+    fma_f32,
     make_prmt_u32,
     pack_u32x2,
     x2_hi_to_f32_bf16,
@@ -184,21 +188,90 @@ def rowwise_tile(
 
 
 @cute.jit
+def apply_RHT(x: list[Float32], sRHT: cute.Tensor) -> list[Float32]:
+    """
+    Compute sRHT.t() @ x, i.e. (16, 16) @ (16, 1), where x holds the 16 values of one NVFP4 block
+    (in registers) and sRHT is the RHT matrix (in SMEM).
+    """
+    assert len(x) == NVFP4_BLOCK_SCALING_SIZE, "x must hold one NVFP4 block (16 scalars)"
+    out = []
+    # SM 10.x and newer have a packed fma.rn.f32x2 so we can fma two outputs at once
+    if cutlass.const_expr(device_compute_capability()[0] >= 10):
+        acc = [(Float32(0.0), Float32(0.0))] * (NVFP4_BLOCK_SCALING_SIZE // 2)
+        for k in cutlass.range_constexpr(NVFP4_BLOCK_SCALING_SIZE):
+            for i in cutlass.range_constexpr(0, NVFP4_BLOCK_SCALING_SIZE, 2):
+                acc[i // 2] = cute.arch.fma_packed_f32x2(
+                    (x[k], x[k]), (sRHT[k, i], sRHT[k, i + 1]), acc[i // 2]
+                )
+        for i in cutlass.range_constexpr(NVFP4_BLOCK_SCALING_SIZE // 2):
+            out.extend(acc[i])
+    else:
+        out = [Float32(0.0)] * NVFP4_BLOCK_SCALING_SIZE
+        for k in cutlass.range_constexpr(NVFP4_BLOCK_SCALING_SIZE):
+            for i in cutlass.range_constexpr(NVFP4_BLOCK_SCALING_SIZE):
+                out[i] = fma_f32(x[k], sRHT[k, i], out[i])
+    return out
+
+
+@cute.jit
+def apply_RHTx2(pairs: list[Uint32], sRHT: cute.Tensor) -> list[Uint32]:
+    """
+    Apply the RHT to two NVFP4 blocks at once. Compute sRHT.t() @ x, i. e. (16, 16) @ (16, 2),
+    where x holds the 16 pairs of bf16 values (in registers) and sRHT is the RHT matrix (in SMEM).
+    """
+    assert (
+        len(pairs) == NVFP4_BLOCK_SCALING_SIZE
+    ), "pairs must hold two NVFP4 blocks (16 bf16x2 values)"
+    out = []
+    # SM 10.7 has fma.rn.f32x2.bf16x2.f32x2.f32x2, which takes the bf16x2 pairs as they are
+    if cutlass.const_expr(device_compute_capability() == (10, 7)):
+        acc = [(Float32(0.0), Float32(0.0))] * NVFP4_BLOCK_SCALING_SIZE
+        for k in cutlass.range_constexpr(NVFP4_BLOCK_SCALING_SIZE):
+            p = Uint32(pairs[k])
+            x2 = (
+                Uint16(p & Uint32(0xFFFF)).bitcast(BFloat16),
+                Uint16(p >> Uint32(16)).bitcast(BFloat16),
+            )
+            for i in cutlass.range_constexpr(NVFP4_BLOCK_SCALING_SIZE):
+                acc[i] = cute.arch.fma_packed_f32x2_bf16x2_f32x2_f32x2(
+                    x2, (sRHT[k, i], sRHT[k, i]), acc[i]
+                )
+        out = [
+            Uint32(cvt_f32x2_to_bf16x2(acc[i][0], acc[i][1]))
+            for i in range(NVFP4_BLOCK_SCALING_SIZE)
+        ]
+    else:
+        col0 = apply_RHT([x2_lo_to_f32_bf16(Int32(p)) for p in pairs], sRHT)
+        col1 = apply_RHT([x2_hi_to_f32_bf16(Int32(p)) for p in pairs], sRHT)
+        out = [
+            Uint32(cvt_f32x2_to_bf16x2(col0[i], col1[i])) for i in range(NVFP4_BLOCK_SCALING_SIZE)
+        ]
+    return out
+
+
+@cute.jit
 def colwise_tile(
     sX_tile: cute.Tensor,  # (TILE, TILE) bf16 SMEM input tile
     sO_tile: cute.Tensor,  # (TILE, TILE/2) u8 SMEM staged transposed output
     sS_tile: cute.Tensor,  # (TILE, TILE/16) e4m3 SMEM staged scales of the transposed tile
-    S_enc: Float32,
+    S_enc: Float32,  # different from the rowwise one with RHT, ignored with ROW_SCALED_NVFP4
     rng,
     THREADS: cutlass.Constexpr[int],
     USE_FAST_MATH: cutlass.Constexpr[bool],
     USE_STOCHASTIC_ROUNDING: cutlass.Constexpr[bool],
+    mAmaxCol_tile: Optional[cute.Tensor] = None,  # per-row amaxes for the output (ROW_SCALED_NVFP4 only)
+    sRHT: Optional[cute.Tensor] = None,  # (16, 16) f32 SMEM RHT matrix (APPLY_RHT only)
+    ROW_SCALED_NVFP4: cutlass.Constexpr[bool] = False,
+    APPLY_RHT: cutlass.Constexpr[bool] = False,
 ):
     """Quantize one SMEM tile columnwise into the transposed staged output: a thread owns
     two adjacent columns of one 16-row scaling block, read as bf16 pairs, with the block row
     staggered by warp so consecutive lanes hit different SMEM rows (conflict-free 4-byte
-    reads). Mirrors colwise_scaling in the CUDA kernel."""
-    BLOCK = NVFP4_BLOCK_SCALING_SIZE
+    reads). Mirrors colwise_scaling in the CUDA kernel.
+
+    With ROW_SCALED_NVFP4, each row of the transposed output (a column of the input) has its
+    own encode scale, from that column's amax. With APPLY_RHT, each column's 16-element block
+    is transformed by the RHT matrix before its amax is taken and it is quantized."""
     TILE = cute.size(sX_tile, mode=[0])
     tidx, _, _ = cute.arch.thread_idx()
     lane = tidx % 32
@@ -214,11 +287,11 @@ def colwise_tile(
     # are written transposed, as (column, row block), two columns per thread, the output one
     # u64 per 16-element block.
     pairs_per_row = TILE // 2
-    blocks = TILE // BLOCK
+    blocks = TILE // NVFP4_BLOCK_SCALING_SIZE
     assert pairs_per_row * blocks == THREADS
     _, tv_in = cute.make_layout_tv(
         row_major((blocks, pairs_per_row)),
-        cute.make_layout((BLOCK, 1)),
+        cute.make_layout((NVFP4_BLOCK_SCALING_SIZE, 1)),
     )
     _, tv_out = cute.make_layout_tv(
         cute.make_layout((pairs_per_row, blocks), stride=(1, pairs_per_row)),
@@ -233,23 +306,35 @@ def colwise_tile(
     sO_thread = cute.composition(cute.recast_tensor(sO_tile, Int64), tv_out)[tidx_remap, None]
     sS_thread = cute.composition(sS_tile, tv_out)[tidx_remap, None]
 
-    # Read the two columns' 16-row block as pairs, accumulating both block amaxes at once
+    # Read the two columns' 16-row block as pairs, then accumulate both block amaxes at once
     # in the packed halves.
-    pairs = []
+    pairs = [sX_thread[i] for i in range(NVFP4_BLOCK_SCALING_SIZE)]
+    if cutlass.const_expr(APPLY_RHT):
+        pairs = apply_RHTx2(pairs, sRHT)
     amax_2x = zero_b32()
-    for i in cutlass.range_constexpr(BLOCK):
-        pair = sX_thread[i]
-        pairs.append(pair)
-        amax_2x = abs_max_x2_bf16(amax_2x, Int32(pair))
+    for i in cutlass.range_constexpr(NVFP4_BLOCK_SCALING_SIZE):
+        amax_2x = abs_max_x2_bf16(amax_2x, Int32(pairs[i]))
     block_amax = [
         fabs_f32(x2_lo_to_f32_bf16(amax_2x)),
         fabs_f32(x2_hi_to_f32_bf16(amax_2x)),
     ]
 
+    # The encode scale of each of the two columns: global, or the column's own.
+    if cutlass.const_expr(ROW_SCALED_NVFP4):
+        # Broadcast the tile's column amaxes over the row blocks since they share the same encode scale
+        mAmax_tile = cute.make_tensor(
+            mAmaxCol_tile.iterator, cute.make_layout((TILE, blocks), stride=(1, 0))
+        )
+        # Index using the remapped thread index
+        tAmax = cute.composition(mAmax_tile, tv_out)[tidx_remap, None] # (2, 1), same as block scale
+        S_enc_cols = [compute_global_encode_sf(tAmax[w]) for w in range(2)]
+    else:
+        S_enc_cols = [S_enc, S_enc]
+
     for w in cutlass.range_constexpr(2):
-        block_decode_sf = compute_block_decode_sf(block_amax[w], S_enc)
+        block_decode_sf = compute_block_decode_sf(block_amax[w], S_enc_cols[w])
         sS_thread[w] = block_decode_sf
-        coeff = compute_block_encode_sf(block_decode_sf, S_enc, sf_type)
+        coeff = compute_block_encode_sf(block_decode_sf, S_enc_cols[w], sf_type)
 
         outs = []
         if cutlass.const_expr(USE_FAST_MATH):
@@ -257,8 +342,10 @@ def colwise_tile(
             # Repack this column's elements into adjacent bf16 pairs for the fma-based
             # conversion: bytes of (row 2j, row 2j+1) picked by a byte permute.
             prmt = prmt_lo_u32 if w == 0 else prmt_hi_u32
-            packed = [prmt(pairs[2 * j], pairs[2 * j + 1]) for j in range(BLOCK // 2)]
-            for e in cutlass.range_constexpr(BLOCK // 8):
+            packed = [
+                prmt(pairs[2 * j], pairs[2 * j + 1]) for j in range(NVFP4_BLOCK_SCALING_SIZE // 2)
+            ]
+            for e in cutlass.range_constexpr(NVFP4_BLOCK_SCALING_SIZE // 8):
                 if cutlass.const_expr(USE_STOCHASTIC_ROUNDING):
                     rbits03 = rng.get_rbits()
                     rbits47 = rng.get_rbits()
@@ -285,8 +372,8 @@ def colwise_tile(
                     )
         else:
             widen = x2_lo_to_f32_bf16 if w == 0 else x2_hi_to_f32_bf16
-            scaled = [widen(Int32(pairs[i])) * coeff for i in range(BLOCK)]
-            for e in cutlass.range_constexpr(BLOCK // 8):
+            scaled = [widen(Int32(pairs[i])) * coeff for i in range(NVFP4_BLOCK_SCALING_SIZE)]
+            for e in cutlass.range_constexpr(NVFP4_BLOCK_SCALING_SIZE // 8):
                 if cutlass.const_expr(USE_STOCHASTIC_ROUNDING):
                     rbits03 = rng.get_rbits()
                     rbits47 = rng.get_rbits()
