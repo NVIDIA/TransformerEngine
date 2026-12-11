@@ -4,8 +4,9 @@
 
 import os
 import random
-from unittest.mock import Mock
+from collections import Counter
 from typing import Dict, List, Optional, Sequence
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -43,6 +44,7 @@ from transformer_engine.pytorch.quantization import (
     get_align_size_for_quantization,
 )
 from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+from transformer_engine.pytorch.tensor.mxfp4_tensor import MXFP4Quantizer
 import transformer_engine_torch as tex
 from utils import (
     ModelConfig,
@@ -2495,6 +2497,138 @@ def _grouped_linear_bias_params(module):
     if module.single_grouped_bias:
         return [module.bias]
     return [getattr(module, f"bias{i}") for i in range(module.num_gemms)]
+
+
+@pytest.fixture(params=["nvfp4", "mxfp4"])
+def frozen_fp4_quantizer(request):
+    """Use row-wise-only weights like the frozen expert checkpoints."""
+    if request.param == "nvfp4":
+        if not nvfp4_available:
+            pytest.skip(reason_for_no_nvfp4)
+        return NVFP4Quantizer(rowwise=True, columnwise=False, row_scaled_nvfp4=True)
+    available, reason = te.is_mxfp4_available(return_reason=True)
+    if not available:
+        pytest.skip(reason)
+    return MXFP4Quantizer(rowwise=True, columnwise=False)
+
+
+def _make_frozen_fp4_grouped_linear(quantizer, num_gemms, features, use_grouped_tensor):
+    dtype = torch.bfloat16
+    if use_grouped_tensor and not is_module_grouped_tensor_path_supported(None, dtype):
+        pytest.skip("Native grouped GEMM is unavailable.")
+    module = GroupedLinear(
+        num_gemms,
+        features,
+        features,
+        bias=False,
+        params_dtype=dtype,
+        device="meta",
+        use_grouped_tensor=use_grouped_tensor,
+    )
+    for i in range(num_gemms):
+        dense = 0.02 * torch.randn(features, features, device="cuda", dtype=dtype)
+        module.register_parameter(f"weight{i}", Parameter(quantizer(dense), requires_grad=False))
+    return module
+
+
+@pytest.mark.parametrize("use_grouped_tensor", [False, True], ids=["split", "grouped"])
+def test_grouped_linear_frozen_fp4_forward_and_dgrad(
+    frozen_fp4_quantizer, use_grouped_tensor, monkeypatch
+):
+    torch.manual_seed(1234)
+    splits = [64, 0, 128, 32]
+    features = 256
+    module = _make_frozen_fp4_grouped_linear(
+        frozen_fp4_quantizer, len(splits), features, use_grouped_tensor
+    )
+    weights = _grouped_linear_weight_params(module)
+    ref_weights = [weight.dequantize(dtype=torch.bfloat16) for weight in weights]
+    x = torch.randn(sum(splits), features, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn_like(x)
+    y_ref = torch.cat(
+        [part @ weight.T for part, weight in zip(x.detach().split(splits), ref_weights)]
+    )
+    dx_ref = torch.cat([part @ weight for part, weight in zip(dy.split(splits), ref_weights)])
+
+    weight_cls = type(weights[0])
+    dequantizes = Mock(side_effect=weight_cls.dequantize)
+
+    def dequantize(weight, *, dtype=None):
+        return dequantizes(weight, dtype=dtype)
+
+    def assert_active_experts_dequantized_once():
+        calls = Counter(
+            call.args[0]._rowwise_data.data_ptr() for call in dequantizes.call_args_list
+        )
+        for expert, (weight, split) in enumerate(zip(weights, splits)):
+            if split:
+                count = calls[weight._rowwise_data.data_ptr()]
+                assert count == 1, f"Expected one dequantization for expert {expert}, got {count}"
+
+    monkeypatch.setattr(weight_cls, "dequantize", dequantize)
+    split_tensor = torch.tensor(splits, device="cuda" if use_grouped_tensor else "cpu")
+    y = module(x, split_tensor)
+    assert_active_experts_dequantized_once()
+    dequantizes.reset_mock()
+    y.backward(dy)
+    assert_active_experts_dequantized_once()
+    torch.testing.assert_close(y, y_ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(x.grad, dx_ref, rtol=1e-2, atol=1e-2)
+    assert all(weight.grad is None and weight._columnwise_data is None for weight in weights)
+
+
+@pytest.mark.parametrize("use_grouped_tensor", [False, True], ids=["split", "grouped"])
+def test_grouped_linear_frozen_fp4_peak_memory(frozen_fp4_quantizer, use_grouped_tensor):
+    """Three layers of packed weights use at most one layer of dequantized weights at a time."""
+    num_gemms, features = 32, 2048
+    layers = [
+        _make_frozen_fp4_grouped_linear(
+            frozen_fp4_quantizer, num_gemms, features, use_grouped_tensor
+        )
+        for _ in range(3)
+    ]
+    splits = torch.full((num_gemms,), 16, device="cuda" if use_grouped_tensor else "cpu")
+    x = torch.randn(
+        num_gemms * 16, features, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    dy = torch.randn_like(x)
+
+    def forward():
+        y = x
+        for layer in layers:
+            y = layer(y, splits)
+        return y
+
+    forward().backward(dy)
+    x.grad = None
+    torch.cuda.synchronize()
+    baseline = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    y = forward()
+    torch.cuda.synchronize()
+    retained = torch.cuda.memory_allocated() - baseline
+    forward_peak = torch.cuda.max_memory_allocated() - baseline
+    y.backward(dy)
+    torch.cuda.synchronize()
+    training_peak = torch.cuda.max_memory_allocated() - baseline
+
+    layer_bytes = num_gemms * features * features * x.element_size()
+    # Allow 32 MiB for 2 MiB activation and gradient buffers, routing metadata, and GEMM
+    # workspace. A second dense weight buffer would add 256 MiB and exceed this budget.
+    allowance = layer_bytes // 8
+    peak_limit = layer_bytes + allowance
+    mib = 2**20
+    assert (
+        retained <= allowance
+    ), f"Forward retained {retained / mib:.2f} MiB above baseline, limit {allowance / mib:.2f} MiB"
+    assert forward_peak <= peak_limit, (
+        f"Forward peaked at {forward_peak / mib:.2f} MiB above baseline, "
+        f"limit {peak_limit / mib:.2f} MiB"
+    )
+    assert training_peak <= peak_limit, (
+        f"Training peaked at {training_peak / mib:.2f} MiB above baseline, "
+        f"limit {peak_limit / mib:.2f} MiB"
+    )
 
 
 def _run_grouped_parameter_layout(
