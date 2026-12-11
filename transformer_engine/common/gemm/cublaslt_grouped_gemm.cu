@@ -22,6 +22,7 @@
 #include "../util/logging.h"
 #include "../util/vectorized_pointwise.h"
 #include "./config.h"
+#include "./nvfp4_cutlass_grouped_gemm.cuh"
 
 namespace {
 
@@ -164,6 +165,8 @@ struct GroupedGemmSetupWorkspace {
   // E4M3/UE5M3* for NVFP4)
   void **a_scale_inv_ptrs = nullptr;
   void **b_scale_inv_ptrs = nullptr;
+  float **row_scale_ptrs = nullptr;
+  float **col_scale_ptrs = nullptr;
   // Storage dimensions for cuBLAS matrix layouts
   int *a_rows = nullptr;
   int *a_cols = nullptr;
@@ -199,7 +202,7 @@ struct GroupedGemmSetupWorkspace {
       offset += size_bytes;
     };
 
-    // 8 pointer arrays (each 16-byte aligned), then 6 int arrays, then 3 float arrays.
+    // 10 pointer arrays (each 16-byte aligned), then 6 int arrays, then 3 float arrays.
     align_ptr();
     place(ws.A_ptrs, ptr_size);
     align_ptr();
@@ -216,6 +219,10 @@ struct GroupedGemmSetupWorkspace {
     place(ws.a_scale_inv_ptrs, ptr_size);
     align_ptr();
     place(ws.b_scale_inv_ptrs, ptr_size);
+    align_ptr();
+    place(ws.row_scale_ptrs, ptr_size);
+    align_ptr();
+    place(ws.col_scale_ptrs, ptr_size);
     // Int/float arrays follow without extra align_ptr(): cuBLAS only requires 16-byte
     // alignment for the pointer arrays above; int and float need just their natural
     // 4-byte alignment. The offset is 16-byte aligned after the last align_ptr() and
@@ -399,6 +406,7 @@ struct GroupedOperandSelection {
   bool rowwise = true;
   // Whether selected storage is physically transposed relative to logical shape.
   bool storage_transposed = false;
+  bool row_scaled_nvfp4 = false;
 };
 
 inline void validate_nvfp4_grouped_gemm_support(const GroupedOperandSelection &A_sel,
@@ -854,6 +862,7 @@ inline GroupedOperandSelection select_grouped_operand(const transformer_engine::
   sel.trans = trans;
   sel.scaling_mode = sm;
   sel.with_gemm_swizzled_scales = t->with_gemm_swizzled_scales;
+  sel.row_scaled_nvfp4 = t->row_scaled_nvfp4;
 
   const DType rep_dtype = has_row ? row_dtype : col_dtype;
   const bool is_fp8 = is_fp8_dtype(rep_dtype);
@@ -1490,7 +1499,8 @@ __global__ void setup_grouped_gemm_kernel(
     MultiTensorGroupGemmOutputArgs d_multi_tensor_args,
     // NVFP4: per-group amax values and output buffer for computed alpha
     float *a_amax, float *b_amax, float *nvfp4_computed_alpha, float a_unit_global_scale_amax,
-    float b_unit_global_scale_amax) {
+    float b_unit_global_scale_amax, bool a_row_scaled, bool b_row_scaled, float **row_scale_ptrs,
+    float **col_scale_ptrs) {
   size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= num_tensors) return;
 
@@ -1564,17 +1574,19 @@ __global__ void setup_grouped_gemm_kernel(
     beta_ptr = beta_values;
   }
   if (fill_alpha_beta && use_per_group_alpha_beta) {
-    float a_amax_val = a_unit_global_scale_amax;
+    float a_amax_val = a_row_scaled ? 1.0f : a_unit_global_scale_amax;
     if (a_is_discrete) {
       auto *a_amax_p = static_cast<float *>(a_multi_tensor_args.amax_ptrs[idx]);
-      if (a_amax_p != nullptr) {
+      if (a_amax_p != nullptr && !a_row_scaled) {
         a_amax_val = *a_amax_p;
       }
-    } else if (a_amax != nullptr) {
+    } else if (a_amax != nullptr && !a_row_scaled) {
       a_amax_val = a_amax[idx];
     }
     if (nvfp4_computed_alpha != nullptr) {
-      const float b_amax_val = b_amax == nullptr ? b_unit_global_scale_amax : b_amax[idx];
+      const float b_amax_val = b_row_scaled        ? 1.0f
+                               : b_amax == nullptr ? b_unit_global_scale_amax
+                                                   : b_amax[idx];
       const float nvfp4_alpha_factor_inv =
           1.0f / (a_unit_global_scale_amax * b_unit_global_scale_amax);
       nvfp4_computed_alpha[idx] = alpha_ptr[idx] * a_amax_val * b_amax_val * nvfp4_alpha_factor_inv;
@@ -1587,6 +1599,26 @@ __global__ void setup_grouped_gemm_kernel(
     // Hopper: use single scalar for the whole grouped GEMM
     alpha_ptrs[idx] = alpha_ptr;
     beta_ptrs[idx] = beta_ptr;
+  }
+
+  if (a_row_scaled || b_row_scaled) {
+    int64_t out_col_offset = 0;
+    int64_t out_row_offset = 0;
+    for (size_t j = 0; j < idx; ++j) {
+      out_col_offset += d_is_discrete
+                            ? d_multi_tensor_args.rows[j]
+                            : (D_meta.last_dims ? D_meta.last_dims[j] : D_meta.uniform_last);
+      out_row_offset += d_is_discrete
+                            ? d_multi_tensor_args.cols[j]
+                            : (D_meta.first_dims ? D_meta.first_dims[j] : D_meta.uniform_first);
+    }
+    if (a_row_scaled) {
+      col_scale_ptrs[idx] = a_is_discrete ? static_cast<float *>(a_multi_tensor_args.amax_ptrs[idx])
+                                          : a_amax + out_col_offset;
+    }
+    if (b_row_scaled) {
+      row_scale_ptrs[idx] = b_amax + out_row_offset;
+    }
   }
 
   // Fill scale pointers (per-matrix). For MXFP8/NVFP4 and FP8 block scaling, the per-expert
@@ -1752,7 +1784,8 @@ inline void launch_grouped_gemm_setup(
       d_multi_tensor_args, A_sel.amax ? static_cast<float *>(A_sel.amax) : nullptr,
       B_sel.amax ? static_cast<float *>(B_sel.amax) : nullptr,
       needs_nvfp4_alpha ? ws.nvfp4_computed_alpha : nullptr, a_unit_global_scale_amax,
-      b_unit_global_scale_amax);
+      b_unit_global_scale_amax, A_sel.row_scaled_nvfp4, B_sel.row_scaled_nvfp4, ws.row_scale_ptrs,
+      ws.col_scale_ptrs);
 
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
@@ -1762,6 +1795,39 @@ inline void launch_grouped_gemm_setup(
 size_t nvte_get_grouped_gemm_setup_workspace_size(size_t num_tensors) {
   NVTE_API_CALL(nvte_get_grouped_gemm_setup_workspace_size);
   return grouped_gemm_setup_workspace_size(num_tensors);
+}
+
+inline void execute_row_scaled_grouped_gemm(const GroupedGemmWorkspace &workspace,
+                                            const GroupedOperandSelection &A_sel,
+                                            const GroupedOperandSelection &B_sel,
+                                            transformer_engine::DType d_dtype, size_t num_tensors,
+                                            bool accumulate, cudaStream_t stream) {
+  const GroupedGemmSetupWorkspace &ws = workspace.setup_workspace;
+  NVTE_CHECK(transformer_engine::is_nvfp_scaling(A_sel.scaling_mode) &&
+                 transformer_engine::is_nvfp_scaling(B_sel.scaling_mode),
+             "Row-scaled NVFP4 grouped GEMM requires NVFP4 A and B.");
+  transformer_engine::nvfp4_cutlass::RowScaledGroupedGemmArgs args{};
+  args.A_ptrs = ws.A_ptrs;
+  args.B_ptrs = ws.B_ptrs;
+  args.a_scale_inv_ptrs = ws.a_scale_inv_ptrs;
+  args.b_scale_inv_ptrs = ws.b_scale_inv_ptrs;
+  args.C_ptrs = ws.C_ptrs;
+  args.D_ptrs = ws.D_ptrs;
+  args.alpha_ptrs = ws.alpha_ptrs;
+  args.beta_ptrs = ws.beta_ptrs;
+  args.row_scale_ptrs = B_sel.row_scaled_nvfp4 ? ws.row_scale_ptrs : nullptr;
+  args.col_scale_ptrs = A_sel.row_scaled_nvfp4 ? ws.col_scale_ptrs : nullptr;
+  args.a_rows = ws.a_rows;
+  args.a_cols = ws.a_cols;
+  args.d_rows = ws.d_rows;
+  args.d_cols = ws.d_cols;
+  args.a_trans = A_sel.trans;
+  args.num_groups = static_cast<int>(num_tensors);
+  args.d_dtype = d_dtype;
+  args.accumulate = accumulate;
+  args.workspace = workspace.cublas_workspace_ptr;
+  args.workspace_bytes = kGroupedGemmCublasWorkspaceSize;
+  transformer_engine::nvfp4_cutlass::run_row_scaled_grouped_gemm(args, stream);
 }
 
 void nvte_grouped_gemm(const NVTEGroupedTensor A, bool transa, const NVTEGroupedTensor B,
@@ -1837,6 +1903,11 @@ void nvte_grouped_gemm(const NVTEGroupedTensor A, bool transa, const NVTEGrouped
                             num_tensors, stream, a_multi_tensor_args,
                             /*C_list=*/nullptr, /*D_list=*/nullptr,
                             /*a_is_discrete=*/false, A_sel.dptr, inputC->dtype(), outputD->dtype());
+  if (A_sel.row_scaled_nvfp4 || B_sel.row_scaled_nvfp4) {
+    execute_row_scaled_grouped_gemm(workspace, A_sel, B_sel, outputD->dtype(), num_tensors,
+                                    inputC != nullptr && inputC->data.dptr != nullptr, stream);
+    return;
+  }
   execute_grouped_gemm(workspace.setup_workspace, A_sel, B_sel, outputD->dtype(), num_tensors,
                        gemm_config, workspace.cublas_workspace_ptr, stream);
 }
@@ -1965,6 +2036,12 @@ void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num
     const auto &A_tensor0 = *transformer_engine::convertNVTETensorCheck(A_list[0]);
     A_sel.scale_inv_dtype =
         transa ? A_tensor0.scale_inv.dtype : A_tensor0.columnwise_scale_inv.dtype;
+    A_sel.row_scaled_nvfp4 = A_tensor0.row_scaled_nvfp4;
+    for (size_t i = 1; i < num_a_tensors; ++i) {
+      const auto &A_tensor_i = *transformer_engine::convertNVTETensorCheck(A_list[i]);
+      NVTE_CHECK(A_tensor_i.row_scaled_nvfp4 == A_sel.row_scaled_nvfp4,
+                 "Grouped GEMM: all A_list tensors must have consistent row_scaled_nvfp4.");
+    }
   }
 
   // Workspaces: setup (pointer arrays) and cuBLAS
@@ -1985,6 +2062,11 @@ void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num
                             num_tensors, stream, a_multi_tensor_args,
                             /*C_list=*/nullptr, /*D_list=*/nullptr,
                             /*a_is_discrete=*/true, nullptr, inputC->dtype(), outputD->dtype());
+  if (A_sel.row_scaled_nvfp4 || B_sel.row_scaled_nvfp4) {
+    execute_row_scaled_grouped_gemm(workspace, A_sel, B_sel, outputD->dtype(), num_tensors,
+                                    inputC != nullptr && inputC->data.dptr != nullptr, stream);
+    return;
+  }
   execute_grouped_gemm(workspace.setup_workspace, A_sel, B_sel, outputD->dtype(), num_tensors,
                        gemm_config, workspace.cublas_workspace_ptr, stream);
 }
@@ -2071,6 +2153,11 @@ void nvte_grouped_gemm_with_discrete_out(const NVTEGroupedTensor A, bool transa,
   launch_grouped_gemm_setup(workspace.setup_workspace, A_sel, B_sel, /*C=*/nullptr, /*D=*/nullptr,
                             gemm_config, num_tensors, stream, a_multi_tensor_args, C_list, D_list,
                             /*a_is_discrete=*/false, A_sel.dptr, d_dtype, d_dtype);
+  if (A_sel.row_scaled_nvfp4 || B_sel.row_scaled_nvfp4) {
+    execute_row_scaled_grouped_gemm(workspace, A_sel, B_sel, d_dtype, num_tensors,
+                                    C_list != nullptr, stream);
+    return;
+  }
   execute_grouped_gemm(workspace.setup_workspace, A_sel, B_sel, d_dtype, num_tensors, gemm_config,
                        workspace.cublas_workspace_ptr, stream);
 }

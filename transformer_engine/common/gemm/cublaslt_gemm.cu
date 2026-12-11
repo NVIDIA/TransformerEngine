@@ -25,6 +25,7 @@
 #include "./config.h"
 #include "./cutlass_grouped_gemm.cuh"
 #include "./cutlass_mxfp4_mxfp8_gemm.h"
+#include "./nvfp4_cutlass_grouped_gemm.cuh"
 
 namespace {
 
@@ -407,14 +408,149 @@ namespace transformer_engine {
 
 using cublasHandleManager = detail::HandleManager<cublasLtHandle_t, CreateCublasHandle>;
 
+namespace {
+
+struct RowScaledGemmSingleArrays {
+  void *A_ptrs[1];
+  void *B_ptrs[1];
+  void *a_scale_inv_ptrs[1];
+  void *b_scale_inv_ptrs[1];
+  void *C_ptrs[1];
+  void *D_ptrs[1];
+  float *alpha_ptrs[1];
+  float *beta_ptrs[1];
+  float *row_scale_ptrs[1];
+  float *col_scale_ptrs[1];
+  void *bias_ptrs[1];
+  float alpha;
+  float beta;
+  int a_rows;
+  int a_cols;
+  int d_rows;
+  int d_cols;
+};
+
+__global__ void setup_row_scaled_gemm_kernel(RowScaledGemmSingleArrays *arrays, void *A, void *B,
+                                             void *a_scale_inv, void *b_scale_inv, void *C, void *D,
+                                             float *row_scales, float *col_scales, void *bias,
+                                             const float *a_amax, const float *b_amax,
+                                             float alpha_factor, float beta, int a_rows, int a_cols,
+                                             int d_rows, int d_cols) {
+  arrays->A_ptrs[0] = A;
+  arrays->B_ptrs[0] = B;
+  arrays->a_scale_inv_ptrs[0] = a_scale_inv;
+  arrays->b_scale_inv_ptrs[0] = b_scale_inv;
+  arrays->C_ptrs[0] = C;
+  arrays->D_ptrs[0] = D;
+  arrays->alpha =
+      alpha_factor * (a_amax != nullptr ? *a_amax : 1.0f) * (b_amax != nullptr ? *b_amax : 1.0f);
+  arrays->beta = beta;
+  arrays->alpha_ptrs[0] = &arrays->alpha;
+  arrays->beta_ptrs[0] = &arrays->beta;
+  arrays->row_scale_ptrs[0] = row_scales;
+  arrays->col_scale_ptrs[0] = col_scales;
+  arrays->bias_ptrs[0] = bias;
+  arrays->a_rows = a_rows;
+  arrays->a_cols = a_cols;
+  arrays->d_rows = d_rows;
+  arrays->d_cols = d_cols;
+}
+
+void row_scaled_nvfp4_gemm(const Tensor *inputA, const Tensor *inputB, const Tensor *inputC,
+                           Tensor *outputD, const Tensor *inputBias, bool transa, bool transb,
+                           bool grad, float alpha, float beta, void *workspace,
+                           size_t workspace_size, cudaStream_t stream) {
+  NVTE_CHECK(is_nvfp_scaling(inputA->scaling_mode) && is_nvfp_scaling(inputB->scaling_mode),
+             "Row-scaled NVFP4 GEMM requires NVFP4 A and B.");
+  NVTE_CHECK(!grad || inputBias->data.dptr == nullptr,
+             "Row-scaled NVFP4 GEMM does not support the bias-gradient epilogue.");
+  NVTE_CHECK(outputD->amax.dptr == nullptr && outputD->scale.dptr == nullptr,
+             "Row-scaled NVFP4 GEMM does not support quantized outputs.");
+  NVTE_CHECK(beta == 0.0f || (inputC != nullptr && inputC->data.dptr != nullptr),
+             "Row-scaled NVFP4 GEMM with non-zero beta requires input C.");
+  const auto [A0, A1] = inputA->flat_2d_dims();
+  const auto [B0, B1] = inputB->flat_2d_dims();
+  const int m = transa ? A0 : A1;
+  const int n = transb ? B1 : B0;
+  const int k = transa ? A1 : A0;
+  NVTE_CHECK((transb ? B0 : B1) == k, "GEMM inputs have incompatible dimensions (A is ", A0, "x",
+             A1, ", B is ", B0, "x", B1, ")");
+  if (m <= 0 || n <= 0) return;
+  NVTE_CHECK(k > 0);
+  const SimpleTensor &a_data = transa ? inputA->data : inputA->columnwise_data;
+  const SimpleTensor &a_scale_inv = transa ? inputA->scale_inv : inputA->columnwise_scale_inv;
+  const SimpleTensor &a_amax = transa ? inputA->amax : inputA->columnwise_amax;
+  const SimpleTensor &b_data = transb ? inputB->columnwise_data : inputB->data;
+  const SimpleTensor &b_scale_inv = transb ? inputB->columnwise_scale_inv : inputB->scale_inv;
+  const SimpleTensor &b_amax = transb ? inputB->columnwise_amax : inputB->amax;
+  NVTE_CHECK(a_data.has_data() && b_data.has_data(),
+             "Row-scaled NVFP4 GEMM is missing the operand data it reads.");
+  NVTE_CHECK(inputA->with_gemm_swizzled_scales && inputB->with_gemm_swizzled_scales,
+             "Row-scaled NVFP4 GEMM requires GEMM-swizzled scales.");
+  const float fp4_max = typeToMax(DType::kFloat4E2M1);
+  const float alpha_factor =
+      alpha / (inputA->get_nvfp4_scale_max() * fp4_max * inputB->get_nvfp4_scale_max() * fp4_max);
+
+  constexpr size_t kArraysBytes = (sizeof(RowScaledGemmSingleArrays) + 255) / 256 * 256;
+  NVTE_CHECK(workspace_size > kArraysBytes, "Row-scaled NVFP4 GEMM workspace too small.");
+  auto *arrays = static_cast<RowScaledGemmSingleArrays *>(workspace);
+  auto *a_amax_ptr = static_cast<float *>(a_amax.dptr);
+  auto *b_amax_ptr = static_cast<float *>(b_amax.dptr);
+  void *c_ptr =
+      (inputC != nullptr && inputC->data.dptr != nullptr) ? inputC->data.dptr : outputD->data.dptr;
+  setup_row_scaled_gemm_kernel<<<1, 1, 0, stream>>>(
+      arrays, a_data.dptr, b_data.dptr, a_scale_inv.dptr, b_scale_inv.dptr, c_ptr,
+      outputD->data.dptr, inputB->row_scaled_nvfp4 ? b_amax_ptr : nullptr,
+      inputA->row_scaled_nvfp4 ? a_amax_ptr : nullptr, inputBias->data.dptr,
+      inputA->row_scaled_nvfp4 ? nullptr : a_amax_ptr,
+      inputB->row_scaled_nvfp4 ? nullptr : b_amax_ptr, alpha_factor, beta, k, m, m, n);
+  NVTE_CHECK_CUDA(cudaGetLastError());
+
+  nvfp4_cutlass::RowScaledGroupedGemmArgs args{};
+  args.A_ptrs = arrays->A_ptrs;
+  args.B_ptrs = arrays->B_ptrs;
+  args.a_scale_inv_ptrs = arrays->a_scale_inv_ptrs;
+  args.b_scale_inv_ptrs = arrays->b_scale_inv_ptrs;
+  args.C_ptrs = arrays->C_ptrs;
+  args.D_ptrs = arrays->D_ptrs;
+  args.alpha_ptrs = arrays->alpha_ptrs;
+  args.beta_ptrs = arrays->beta_ptrs;
+  args.row_scale_ptrs = inputB->row_scaled_nvfp4 ? arrays->row_scale_ptrs : nullptr;
+  args.col_scale_ptrs = inputA->row_scaled_nvfp4 ? arrays->col_scale_ptrs : nullptr;
+  args.bias_ptrs = inputBias->data.dptr != nullptr ? arrays->bias_ptrs : nullptr;
+  args.bias_dtype = inputBias->data.dtype;
+  args.a_rows = &arrays->a_rows;
+  args.a_cols = &arrays->a_cols;
+  args.d_rows = &arrays->d_rows;
+  args.d_cols = &arrays->d_cols;
+  args.a_trans = true;
+  args.num_groups = 1;
+  args.d_dtype = outputD->data.dtype;
+  args.accumulate = beta != 0.0f;
+  args.workspace = static_cast<char *>(workspace) + kArraysBytes;
+  args.workspace_bytes = workspace_size - kArraysBytes;
+  nvfp4_cutlass::run_row_scaled_grouped_gemm(args, stream);
+}
+
+}  // namespace
+
 void cublas_gemm(const Tensor *inputA, const Tensor *inputB, const Tensor *inputC, Tensor *outputD,
                  const Tensor *inputBias, Tensor *outputPreGelu, cublasOperation_t transa,
                  cublasOperation_t transb, bool grad, void *workspace, size_t workspaceSize,
                  const void *alpha, const void *beta, bool alpha_beta_on_device, int math_sm_count,
                  int m_split, int n_split, bool gemm_producer, const Tensor *inputCounter,
                  cudaStream_t stream) {
-  NVTE_CHECK(!inputA->row_scaled_nvfp4 && !inputB->row_scaled_nvfp4,
-             "cuBLAS GEMM does not support row-scaled NVFP4 inputs.");
+  if (inputA->row_scaled_nvfp4 || inputB->row_scaled_nvfp4) {
+    NVTE_CHECK(!alpha_beta_on_device, "Row-scaled NVFP4 GEMM requires alpha and beta on host.");
+    NVTE_CHECK(outputPreGelu->data.dptr == nullptr,
+               "Row-scaled NVFP4 GEMM does not support the GELU epilogue.");
+    NVTE_CHECK(inputCounter == nullptr || inputCounter->data.dptr == nullptr,
+               "Row-scaled NVFP4 GEMM does not support atomic GEMM.");
+    row_scaled_nvfp4_gemm(inputA, inputB, inputC, outputD, inputBias, transa == CUBLAS_OP_T,
+                          transb == CUBLAS_OP_T, grad, *reinterpret_cast<const float *>(alpha),
+                          *reinterpret_cast<const float *>(beta), workspace, workspaceSize, stream);
+    return;
+  }
 
   if (is_mxfp4_mxfp8_gemm(*inputA, *inputB)) {
     NVTE_CHECK(!alpha_beta_on_device, "MXFP4 x MXFP8 GEMM requires alpha and beta on host.");
