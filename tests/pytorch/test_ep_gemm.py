@@ -283,7 +283,7 @@ def _run_wgrad(
     ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(torch.int64)
     ws_bytes = wgrad_gemm.get_ep_wgrad_workspace_layout(*args)[0]
     workspace = torch.zeros(ws_bytes, dtype=torch.uint8, device=device)
-    # Shared tile counter the launches claim from; the kernel does not reset it.
+    # Tile counter in the workspace; the kernel does not reset it.
     counter = torch.zeros(1, dtype=torch.int32, device=device)
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
     if mxfp8:

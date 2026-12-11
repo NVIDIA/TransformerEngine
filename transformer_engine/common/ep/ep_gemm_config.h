@@ -252,8 +252,8 @@ struct EpCombineGemmConfig {
   std::optional<WorkspaceLayout> workspace_layout() const { return query_layout(*this); }
 };
 
-// Weight gradient chained behind a backward GEMM: a persistent grid that claims output tiles
-// from the workspace counter, so launches sharing one workspace split the tiles.
+// Weight gradient chained behind a backward GEMM: a persistent grid that claims output tiles from
+// the workspace counter.
 struct EpWgradConfig {
   static constexpr const char *kEntrypointName = "get_ep_wgrad_function";
   static constexpr const char *kLayoutName = "get_ep_wgrad_workspace_layout";

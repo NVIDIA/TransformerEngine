@@ -83,7 +83,8 @@ typedef struct {
  *
  *  With MXFP8, tokens, recv_tokens, weight and act_out are MXFP8.
  *
- *  Schedule (time --->; the dispatch runs on dispatch_fwd_num_sms SMs and signals each row tile):
+ *  Schedule (time --->; the dispatch runs on dispatch_fwd_num_sms SMs and signals each row tile;
+ *  the tail is dropped when SMs are reserved):
  *      dispatch   |--- deliver tiles ---|
  *      FC1+SwiGLU |--- head (other SMs) -------------------------|
  *                 |                     |--- tail (freed SMs) ---|

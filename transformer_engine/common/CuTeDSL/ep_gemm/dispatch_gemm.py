@@ -11,8 +11,8 @@ An M tile starts once each of its slots s has ``signal[s] == s``. Rows = receive
     backward  [rows,k]  [E,k,n]     d [rows,2n] = grad of c; dprob [rows] FP32, added to
 
 Forward is FC1 (gate and up alternate in 32-column blocks of ``c``, or the gate half comes first,
-as ``glu_layout`` says). Backward is the FC2 data
-gradient with the SwiGLU backward in the epilogue; its ``c`` is the FC1 output [rows,2n].
+as ``glu_layout`` says). Backward is the FC2 data gradient with the SwiGLU backward in the
+epilogue; its ``c`` is the FC1 output [rows,2n].
 
 Operands:
 - BF16: as in the table.

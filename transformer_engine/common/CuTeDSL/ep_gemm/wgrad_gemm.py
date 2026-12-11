@@ -109,9 +109,8 @@ def _global_descriptor_kernel(cfg: WgradConfig):
 
 def build_kernel(cfg: WgradConfig):
     """Weight-gradient kernel for ``cfg``. Persistent clusters claim output tiles from an atomic
-    counter in the workspace, so launches sharing one workspace split the tiles across SMs. An
-    MXFP8 weight gradient written in BF16 reads A, B and the scales through global descriptors; a
-    BF16 one runs the 256 x 512 kernel where ``cfg.wide`` says."""
+    counter in the workspace. An MXFP8 weight gradient written in BF16 reads A, B and the scales
+    through global descriptors; a BF16 one runs the 256 x 512 kernel where ``cfg.wide`` says."""
     common = {
         "acc_dtype": cutlass.Float32,
         "use_2cta_instrs": True,
@@ -180,7 +179,7 @@ def _compile(cfg: WgradConfig):
     tail = (
         fake_tensor(cutlass.Int64, (experts,), (0,), 16),
         fake_tensor(cutlass.Uint8, (workspace_layout(cfg)[0],), (0,), 128),
-        # Shared tile counter: launches into one workspace split one tile list.
+        # Tile counter in the workspace, zeroed by the caller.
         fake_tensor(cutlass.Int32, (1,), (0,), 16),
     )
     if cfg.mxfp8:

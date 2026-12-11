@@ -194,15 +194,15 @@ DLTensorWrapper at_rows(DLTensorWrapper operand, size_t rows, size_t crows) {
 }
 
 // Whether the forward dispatch builds its maps from the routing counts: as NCCL EP's
-// dispatch_pull_count_capable, and here only without drops and without the scan metadata exchange.
+// dispatch_pull_count_capable, and here only without drops (which make the dispatch report the
+// pre-drop row total) and without the scan metadata exchange.
 bool dispatch_builds_maps(const EpGemmContext& ctx, size_t num_local_experts) {
   return !ctx.group.drop_on_overflow && !ctx.backend.scan_metadata() &&
          num_local_experts <= kPullCountMaxLocalExperts;
 }
 
 // Whether the forward dispatch counts the routing and writes the expert layout itself: where it
-// builds its maps, outside eager mode, and without drops, which make the dispatch report the
-// pre-drop row total.
+// builds its maps, outside eager mode.
 bool dispatch_writes_layout(const EpGemmContext& ctx, size_t num_local_experts) {
   return !ctx.eager && dispatch_builds_maps(ctx, num_local_experts);
 }
@@ -510,7 +510,7 @@ void launch_wgrad(const Wgrad& wgrad, const GemmScratch& scratch, int num_cluste
   auto out = wrap_rowwise(*wgrad.weight_grad, false);
   auto row_ends = wrap_row_ends(scratch);
   auto ws = wrap_raw(scratch.wgrad, kNVTEByte, layout.total_bytes);
-  // The shared tile counter, zeroed by the caller and not reset by the kernel.
+  // The tile counter, zeroed by the caller and not reset by the kernel.
   auto counter = wrap_raw(scratch.wgrad + layout.counter, kNVTEInt32, 1);
   if (config.is_mxfp8()) {
     auto grad = at_rows(wrap_mxfp8_columnwise(*wgrad.grad, true), rows, crows);
@@ -1179,7 +1179,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   }
 
   // Without a weight gradient the GEMM fills the chunk flags and the dispatch backward is its
-  // programmatic dependent; with one the GEMM publishes nothing and the weight gradient is.
+  // programmatic dependent; with one the GEMM publishes nothing and runs to completion first.
   auto a = at_rows(wrap_rowwise(grad_gemm_out_t, true), rows, crows);
   auto d = at_rows(wrap_rowwise(grad_recv_tokens_t, true), rows, crows);
   auto row_ends = wrap_row_ends(scratch);
@@ -1196,8 +1196,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
     auto b = wrap_rowwise(weight_t, false);
     gemm(&a, &b, &d, &row_ends, &alpha, &prob, &ws, static_cast<void*>(stream));
   }
-  // The weight gradient starts once the GEMM completes and lets the dispatch backward in. The
-  // dispatch backward completes after it, so a launch behind them would find no tiles left.
+  // The weight gradient starts once the GEMM completes and lets the dispatch backward in.
   if (wgrad) {
     // The push launches its reduce after the wgrad, so the wgrad keeps every SM beside the comm.
     launch_wgrad(*wgrad, scratch, ctx.num_clusters, stream);
