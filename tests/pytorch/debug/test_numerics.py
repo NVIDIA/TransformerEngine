@@ -172,15 +172,22 @@ def _emulate_linear(
         dgrad = dgrad_gradient @ dgrad_weight
 
     if wgrad_fp8:
-        wgrad = _fp8_gemm_kernel(
-            input.T,
-            _scalar(wgrad_input_scale or 1.0),
-            tepytorch.DType.kFloat8E4M3,
-            gradient.T,
-            _scalar(wgrad_gradient_scale or 1.0),
-            tepytorch.DType.kFloat8E5M2,
-            _2X_ACC_WGRAD,
-        ).T
+        # Match Linear's NT layout: different cuBLASLt reductions need not
+        # agree to the strict FP32 tolerance even for identical FP8 operands.
+        wgrad_input = _cast_to_fp8(
+            input, _scalar(wgrad_input_scale or 1.0), tepytorch.DType.kFloat8E4M3
+        )
+        wgrad_gradient = _cast_to_fp8(
+            gradient, _scalar(wgrad_gradient_scale or 1.0), tepytorch.DType.kFloat8E5M2
+        )
+        wgrad, *_ = tepytorch.cpp_extensions.general_gemm(
+            wgrad_input,
+            wgrad_gradient,
+            torch.float32,
+            layout="NT",
+            grad=True,
+            use_split_accumulator=_2X_ACC_WGRAD,
+        )
     else:
         wgrad_gradient = (
             _fake_cast(gradient, wgrad_gradient_fake_quant, _scalar(wgrad_gradient_scale))
