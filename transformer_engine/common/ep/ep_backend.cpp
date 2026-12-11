@@ -30,6 +30,7 @@
 #include "../util/cuda_runtime.h"
 #include "../util/logging.h"
 #include "../util/system.h"
+#include "ep_gemm_config.h"
 #include "nccl_ep_provider.h"
 
 namespace transformer_engine {
@@ -401,6 +402,12 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
     NVTE_CHECK(num_sms <= device_sms, "EP num_sms must be <= the device SM count (", device_sms,
                "), got ", num_sms);
   }
+  // The overlapped GEMM tails size their grids as SMs / kClusterSize clusters; verify once here
+  // that the device actually co-schedules that many clusters.
+  const int max_clusters = cuda::max_active_clusters(static_cast<int>(kClusterSize));
+  NVTE_CHECK(max_clusters == device_sms / static_cast<int>(kClusterSize), "the device runs ",
+             max_clusters, " clusters of ", kClusterSize, " SMs at once, not ", device_sms, " / ",
+             kClusterSize);
   const auto inherit = [](int num_sms, int fallback) { return num_sms > 0 ? num_sms : fallback; };
   group_config_.dispatch_bwd_num_sms =
       inherit(group_config.dispatch_bwd_num_sms, group_config.dispatch_fwd_num_sms);

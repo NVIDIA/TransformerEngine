@@ -116,16 +116,11 @@ EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg,
   NVTE_CHECK(backend.sm_count_env() == nullptr,
              "the overlapped ops split the SMs by the ep_bootstrap counts; unset ",
              backend.sm_count_env(), " before ep_bootstrap");
+  // The device cluster occupancy is verified once at ep_bootstrap.
   const int sm_count = transformer_engine::cuda::sm_count();
   const int comm_sms_count = group.*comm_sms;
   NVTE_CHECK(sm_count - comm_sms_count >= static_cast<int>(kClusterSize), "fewer than ",
              kClusterSize, " SMs left beside the ", comm_sms_count, " communication SMs");
-  // The GEMM tails take the clusters of every SM.
-  const int max_clusters =
-      transformer_engine::cuda::max_active_clusters(static_cast<int>(kClusterSize));
-  NVTE_CHECK(max_clusters == sm_count / static_cast<int>(kClusterSize), "the device runs ",
-             max_clusters, " clusters of ", kClusterSize, " SMs at once, not ", sm_count, " / ",
-             kClusterSize);
   // The dispatch writes one flag per alignment rows and the GEMM waits on it.
   EpGemmContext ctx{backend,
                     group,
