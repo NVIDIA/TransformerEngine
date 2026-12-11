@@ -414,6 +414,9 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   }
   NVTE_CHECK(group_config.reserved_sms >= 0 && group_config.reserved_sms < device_sms,
              "reserved_sms must be in [0, ", device_sms, "), got ", group_config.reserved_sms);
+  if (group_config.overlap != 0) {
+    check_cluster_occupancy();
+  }
   const auto inherit = [](int num_sms, int fallback) { return num_sms > 0 ? num_sms : fallback; };
   group_config_.dispatch_bwd_num_sms =
       inherit(group_config.dispatch_bwd_num_sms, group_config.dispatch_fwd_num_sms);
