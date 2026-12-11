@@ -14,6 +14,7 @@ from transformer_engine.common.CuTeDSL.utils import (
     BFLOAT16_MAX,
     FLOAT32_MAX,
     abs_max_tree_bf16x2,
+    make_prmt_u32,
     rcp_rn_f32,
     select_f32,
     swap_halves_b32,
@@ -231,6 +232,50 @@ def mul_cvt_bf16x8_to_fp4x8_sr(
     )
 
 
+@cute.jit
+def zero_b32() -> Int32:
+    """A zero the packed abs-max can start from. As a literal it would be folded into an
+    immediate operand, which max.xorsign.abs.bf16x2 does not accept."""
+    return cute.arch.inline_ptx("mov.b32 {$w0}, 0;", write_only_types=[Int32])
+
+
+@cute.jit
+def prmt_sel_u32(a: Uint32, b: Uint32, selector: Uint32) -> Uint32:
+    """The byte permute of make_prmt_u32 with the selector in a register, for a selector that
+    differs between threads."""
+    return cute.arch.inline_ptx(
+        "prmt.b32 {$w0}, {$r0}, {$r1}, {$r2};",
+        write_only_types=[Uint32],
+        read_only_args=[a, b, selector],
+    )
+
+
+_prmt_low_bytes_u32 = make_prmt_u32(0x0040)
+_prmt_low_halves_u32 = make_prmt_u32(0x5410)
+
+
+@cute.jit
+def transpose_quad_bytes(values, lane: Int32) -> Uint32:
+    """Transpose the 4x4 bytes held by each aligned quad of lanes: a lane passes four values (their
+    low bytes) and gets back the word whose byte i is values[lane % 4] of the quad's lane i. Two
+    butterfly shuffles, so every lane of the warp must call it."""
+    assert len(values) == 4
+    word = _prmt_low_halves_u32(
+        _prmt_low_bytes_u32(values[0], values[1]), _prmt_low_bytes_u32(values[2], values[3])
+    )
+    # Swap 2x2 blocks with the lane two away (a0 a1 b0 b1, or b2 b3 a2 a3 on its upper half),
+    # then bytes inside them with the neighbor (a0 b0 a2 b2, or b1 a1 b3 a3 on an odd lane).
+    upper = Uint32(lane) & Uint32(2)
+    word = prmt_sel_u32(
+        word, cute.arch.shuffle_sync_bfly(word, 2), Uint32(0x5410) - upper * Uint32(0x10CD)
+    )
+    odd = Uint32(lane) & Uint32(1)
+    word = prmt_sel_u32(
+        word, cute.arch.shuffle_sync_bfly(word, 1), Uint32(0x6240) - odd * Uint32(0x2B2B)
+    )
+    return word
+
+
 # --- Register-resident (g2r) kernels: the numeric core ---
 #
 # A 16-element block is eight packed bf16 words; word h holds element 2h in its low half and
@@ -366,10 +411,21 @@ def with_int32_row_stride(tensor: cute.Tensor, divby: int = 1) -> cute.Tensor:
     return cute.make_tensor(tensor.iterator, cute.make_layout(tensor.shape, stride=(row_stride, 1)))
 
 
+def quad_transposed_tv(thr_shape):
+    """The tiler and TV layout of a pass's scale bytes after transpose_quad_bytes, for a pass
+    whose threads, row_major(thr_shape) over (block rows, block columns), each hold four rows of
+    one block column: lane i of each lane quad holds row i of the quad's rows in the quad's four
+    block columns, four bytes that are contiguous in the GEMM-swizzled layout."""
+    rows, cols = thr_shape
+    return cute.make_layout_tv(
+        cute.make_layout(((4, rows), cols // 4), stride=((1, cols), 4)), row_major((1, 4))
+    )
+
+
 @cute.jit
 def load_rows(atom: cute.CopyAtom, gX: cute.Tensor, cache_policy: Optional[Int64] = None):
     """Load a thread's (16 columns, rows) input fragment gX; returns each row's words."""
-    BLOCK, ROWS = gX.shape[0]
+    BLOCK, ROWS = cute.product_each(gX.shape[0])
     rX = cute.make_rmem_tensor((BLOCK, ROWS), BFloat16)
     for i in cutlass.range_constexpr(ROWS):
         cute.copy(atom, gX[(None, i),], rX[None, i], cache_policy=cache_policy)

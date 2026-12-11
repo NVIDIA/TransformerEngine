@@ -18,6 +18,7 @@ import tvm_ffi
 from transformer_engine.common.CuTeDSL.utils import (
     str_to_cutlass_dtype,
     device_compute_capability,
+    gemm_swizzled_scale_layout,
 )
 from transformer_engine.common.CuTeDSL.activations import (
     act_relu,
@@ -115,26 +116,13 @@ def derive_swizzled_scale_layout(
     num_scale_cols = cute.ceil_div(N, MXFP8_BLOCK_SCALING_SIZE)
     num_scale_rows = cute.ceil_div(M, MXFP8_BLOCK_SCALING_SIZE)
 
-    num_tiles_M = cute.ceil_div(M, 128)
-    num_tiles_SC = cute.ceil_div(num_scale_cols, 4)
-    num_tiles_SR = cute.ceil_div(num_scale_rows, 4)
-    num_tiles_N = cute.ceil_div(N, 128)
-
     if cutlass.const_expr(ROWWISE):
-        mS_row = cute.make_tensor(
-            mS_row.iterator,
-            cute.make_layout(
-                ((32, 4, num_tiles_M), (4, num_tiles_SC)),
-                stride=((16, 4, num_tiles_SC * 512), (1, 512)),
-            ),
-        )
+        mS_row = cute.make_tensor(mS_row.iterator, gemm_swizzled_scale_layout(M, num_scale_cols))
     if cutlass.const_expr(COLWISE):
+        # The colwise scales, (num_scale_rows, N), are laid out as their transpose is.
         mS_col = cute.make_tensor(
             mS_col.iterator,
-            cute.make_layout(
-                ((4, num_tiles_SR), (32, 4, num_tiles_N)),
-                stride=((1, 512), (16, 4, num_tiles_SR * 512)),
-            ),
+            cute.select(gemm_swizzled_scale_layout(N, num_scale_rows), mode=[1, 0]),
         )
     return mS_row, mS_col
 

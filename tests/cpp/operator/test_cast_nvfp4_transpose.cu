@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -23,9 +24,17 @@
 
 #include <transformer_engine/cast.h>
 #include <transformer_engine/activation.h>
+#include <transformer_engine/fused_attn.h>
+#include <transformer_engine/gemm.h>
 #include <transformer_engine/hadamard_transform.h>
+#include <transformer_engine/recipe.h>
+#include <transformer_engine/swizzle.h>
 #include "../test_common.h"
+#include "cast/nvfp4/cutedsl_gemm_swizzled_scales.h"
 #include "transformer_engine/transformer_engine.h"
+
+// The CuTeDSL backend's runtime switch, which the library exports for tests.
+extern "C" void nvte_set_cutedsl_backend(int enabled);
 
 using namespace transformer_engine;
 using namespace test;
@@ -1198,6 +1207,87 @@ void performTestColumnwiseOnly2D(const std::vector<size_t>& shape) {
     EXPECT_FALSE(output_col.rowwise());
 }
 
+// nvte_compute_amax_with_config must write the input's amax to every amax of an NVFP4 output, and
+// a quantization after it must give the bytes of one handed that amax.
+template <typename InputType>
+void performTestComputeAmax(const std::vector<size_t>& shape, const bool use_2d_quantization,
+                            const bool columnwise) {
+    using namespace test;
+
+    DType itype = TypeInfo<InputType>::dtype;
+    DType otype = DType::kFloat4E2M1;
+
+    const size_t rows = first_dimension(shape);
+    const size_t cols = last_dimension(shape);
+    const std::array<size_t, 4> scale_dims = get_scale_tensor_dims(rows, cols, 1, 16);
+    const std::array<size_t, 4> scale_dims_t = get_scale_tensor_dims(cols, rows, 1, 16);
+
+    Tensor input("input", shape, itype);
+    fillCase<fp32>(&input, InputsFillCase::uniform);
+    float ref_amax = 0.0f;
+    const InputType *input_vals = input.rowwise_cpu_dptr<InputType>();
+    for (size_t i = 0; i < rows * cols; ++i) {
+        ref_amax = fmaxf(ref_amax, fabsf(static_cast<float>(input_vals[i])));
+    }
+
+    // Reference: the amax handed in.
+    Tensor output_ref("output_ref", shape, otype, /*rowwise=*/true, columnwise,
+                      NVTE_NVFP4_1D_SCALING);
+    output_ref.cpu_rowwise_amax_ptr<float>()[0] = ref_amax;
+    if (columnwise) {
+        output_ref.cpu_columnwise_amax_ptr<float>()[0] = ref_amax;
+    }
+    output_ref.from_cpu();
+
+    // System under test: amaxes above the input's, which the amax computation must replace rather
+    // than take the maximum with.
+    Tensor output("output", shape, otype, /*rowwise=*/true, columnwise, NVTE_NVFP4_1D_SCALING);
+    output.cpu_rowwise_amax_ptr<float>()[0] = 2.0f * ref_amax + 1.0f;
+    if (columnwise) {
+        output.cpu_columnwise_amax_ptr<float>()[0] = 2.0f * ref_amax + 1.0f;
+    }
+    output.from_cpu();
+
+    QuantizationConfigWrapper quant_config;
+    quant_config.set_nvfp4_2d_quantization(use_2d_quantization);
+    nvte_quantize(input.data(), output_ref.data(), quant_config, 0);
+    nvte_compute_amax_with_config(input.data(), output.data(), quant_config, 0);
+    nvte_quantize(input.data(), output.data(), quant_config, 0);
+
+    cudaDeviceSynchronize();
+    auto err = cudaGetLastError();
+    ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
+
+    output_ref.to_cpu();
+    output.to_cpu();
+
+    EXPECT_EQ(output.cpu_rowwise_amax_ptr<float>()[0], ref_amax);
+    if (columnwise) {
+        EXPECT_EQ(output.cpu_columnwise_amax_ptr<float>()[0], ref_amax);
+    }
+
+    size_t scale_mismatches = 0;
+    compare_nvfp4_tensors("compute_amax_data", output.rowwise_cpu_dptr<fp4e2m1>(),
+                          output_ref.rowwise_cpu_dptr<fp4e2m1>(), static_cast<int>(rows),
+                          static_cast<int>(cols), /*atol=*/0.0, /*rtol=*/0.0);
+    compare_scaling_factors<fp8e4m3>("compute_amax_scales",
+                                     output.rowwise_cpu_scale_inv_ptr<fp8e4m3>(),
+                                     output_ref.rowwise_cpu_scale_inv_ptr<fp8e4m3>(),
+                                     scale_dims[0], scale_dims[1], scale_dims[3],
+                                     scale_mismatches);
+    if (columnwise) {
+        compare_nvfp4_tensors("compute_amax_data_t", output.columnwise_cpu_dptr<fp4e2m1>(),
+                              output_ref.columnwise_cpu_dptr<fp4e2m1>(), static_cast<int>(cols),
+                              static_cast<int>(rows), /*atol=*/0.0, /*rtol=*/0.0);
+        compare_scaling_factors<fp8e4m3>("compute_amax_scales_t",
+                                         output.columnwise_cpu_scale_inv_ptr<fp8e4m3>(),
+                                         output_ref.columnwise_cpu_scale_inv_ptr<fp8e4m3>(),
+                                         scale_dims_t[0], scale_dims_t[1], scale_dims_t[3],
+                                         scale_mismatches);
+    }
+    ASSERT_EQ(scale_mismatches, 0u);
+}
+
 std::vector<std::vector<size_t>> tensor_dims = {
     {32, 32},
     {32, 64},
@@ -1407,6 +1497,249 @@ std::vector<std::vector<size_t>> row_scaled_transpose_dims = {
     {2048, 256},
 };
 
+// One direction of a compact NVFP4 tensor: its data and amax, and its scales swizzled for GEMM by
+// nvte_swizzle_scaling_factors, which takes one direction at a time.
+Tensor with_gemm_swizzled_scales(const Tensor& compact, const std::vector<size_t>& shape,
+                                 const bool columnwise) {
+    Tensor compact_scales("compact_scales", shape, DType::kFloat4E2M1, !columnwise, columnwise,
+                          NVTE_NVFP4_1D_SCALING);
+    Tensor swizzled("swizzled", shape, DType::kFloat4E2M1, !columnwise, columnwise,
+                    NVTE_NVFP4_1D_SCALING);
+    swizzled.set_with_gemm_swizzled_scales(true);
+    const auto copy = [&compact](const Tensor& dst, const NVTETensorParam param) {
+        const NVTEBasicTensor src_param = get_tensor_param(compact.data(), param);
+        const NVTEBasicTensor dst_param = get_tensor_param(dst.data(), param);
+        NVTE_CHECK_CUDA(cudaMemcpy(dst_param.data_ptr, src_param.data_ptr,
+                                   bytes(src_param.shape, static_cast<DType>(src_param.dtype)),
+                                   cudaMemcpyDeviceToDevice));
+    };
+    copy(compact_scales, columnwise ? kNVTEColumnwiseScaleInv : kNVTERowwiseScaleInv);
+    copy(swizzled, columnwise ? kNVTEColumnwiseData : kNVTERowwiseData);
+    copy(swizzled, columnwise ? kNVTEColumnwiseAmax : kNVTEAmax);
+    nvte_swizzle_scaling_factors(compact_scales.data(), swizzled.data(), 0);
+    NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+    return swizzled;
+}
+
+// Switches the CuTeDSL backend off for its lifetime and back to NVTE_ENABLE_CUTEDSL_BACKEND's
+// setting on any exit.
+struct CuTeDSLBackendOff {
+    CuTeDSLBackendOff() { nvte_set_cutedsl_backend(0); }
+    ~CuTeDSLBackendOff() {
+        const char* enabled = std::getenv("NVTE_ENABLE_CUTEDSL_BACKEND");
+        nvte_set_cutedsl_backend(enabled == nullptr || enabled[0] == '\0' ||
+                                 std::atoi(enabled) != 0);
+    }
+};
+
+// A stochastic-rounding quantization given its Philox state through
+// kNVTEQuantizationConfigPhiloxState must give the bytes of one given an RNG state tensor that
+// nvte_extract_seed_and_offset filled from the same state: by value, or read from device memory
+// with an intragraph offset, as under CUDA graph capture.
+template <typename InputType>
+void performTestPhiloxState(const std::vector<size_t>& shape, const bool use_2d_quantization,
+                            const bool columnwise, const bool captured, const bool cutedsl_off) {
+    DType itype = TypeInfo<InputType>::dtype;
+    DType otype = DType::kFloat4E2M1;
+
+    const size_t rows = first_dimension(shape);
+    const size_t cols = last_dimension(shape);
+    const std::array<size_t, 4> scale_dims = get_scale_tensor_dims(rows, cols, 1, 16);
+    const std::array<size_t, 4> scale_dims_t = get_scale_tensor_dims(cols, rows, 1, 16);
+
+    Tensor input("input", shape, itype);
+    fillCase<fp32>(&input, InputsFillCase::uniform);
+
+    // Golden amax chosen so the 2nd-stage scaling mantissa is zero (avoids rounding noise).
+    const float golden_amax = 448.0f * 6.0f * 8.0f;
+    Tensor output_ref("output_ref", shape, otype, /*rowwise=*/true, columnwise,
+                      NVTE_NVFP4_1D_SCALING);
+    Tensor output("output", shape, otype, /*rowwise=*/true, columnwise, NVTE_NVFP4_1D_SCALING);
+    Tensor output_zero("output_zero", shape, otype, /*rowwise=*/true, columnwise,
+                       NVTE_NVFP4_1D_SCALING);
+    for (Tensor* t : {&output_ref, &output, &output_zero}) {
+        t->cpu_rowwise_amax_ptr<float>()[0] = golden_amax;
+        if (columnwise) {
+            t->cpu_columnwise_amax_ptr<float>()[0] = golden_amax;
+        }
+        t->from_cpu();
+    }
+
+    Tensor seed("seed", std::vector<size_t>{1}, DType::kInt64);
+    Tensor offset("offset", std::vector<size_t>{1}, DType::kInt64);
+    seed.rowwise_cpu_dptr<int64_t>()[0] = 123;
+    offset.rowwise_cpu_dptr<int64_t>()[0] = 4096;
+    seed.from_cpu();
+    offset.from_cpu();
+    NVTEPhiloxState philox_state{};
+    philox_state.captured = captured;
+    if (captured) {
+        philox_state.seed_ptr = static_cast<int64_t*>(seed.rowwise_dptr());
+        philox_state.offset_ptr = static_cast<int64_t*>(offset.rowwise_dptr());
+        philox_state.offset_intragraph = 64;
+    } else {
+        philox_state.seed_val = 321;
+        philox_state.offset_val = 8192;
+    }
+
+    // Reference: the RNG state tensor filled from the Philox state.
+    Tensor rng_state_ref("rng_state_ref", std::vector<size_t>{2}, DType::kInt64);
+    nvte_extract_seed_and_offset(static_cast<int64_t*>(rng_state_ref.rowwise_dptr()),
+                                 philox_state.captured, philox_state.seed_ptr,
+                                 philox_state.seed_val, philox_state.offset_ptr,
+                                 philox_state.offset_val, philox_state.offset_intragraph, 0);
+    QuantizationConfigWrapper ref_config;
+    ref_config.set_stochastic_rounding(true);
+    ref_config.set_nvfp4_2d_quantization(use_2d_quantization);
+    ref_config.set_rng_state(rng_state_ref.data());
+
+    // System under test: the Philox state, with an RNG state tensor left at zero, which only a
+    // kernel that reads the tensor may read, after it is filled from the Philox state.
+    Tensor rng_state("rng_state", std::vector<size_t>{2}, DType::kInt64);
+    QuantizationConfigWrapper quant_config;
+    quant_config.set_stochastic_rounding(true);
+    quant_config.set_nvfp4_2d_quantization(use_2d_quantization);
+    quant_config.set_rng_state(rng_state.data());
+    quant_config.set_philox_state(philox_state);
+
+    // Negative control: without the Philox state, a zero RNG state tensor must draw other bits, so
+    // the byte comparison cannot pass on a quantization that ignores the seed.
+    Tensor rng_state_zero("rng_state_zero", std::vector<size_t>{2}, DType::kInt64);
+    QuantizationConfigWrapper zero_config;
+    zero_config.set_stochastic_rounding(true);
+    zero_config.set_nvfp4_2d_quantization(use_2d_quantization);
+    zero_config.set_rng_state(rng_state_zero.data());
+
+    {
+        std::unique_ptr<CuTeDSLBackendOff> cuda_backend;
+        if (cutedsl_off) {
+            cuda_backend = std::make_unique<CuTeDSLBackendOff>();
+        }
+        nvte_quantize(input.data(), output_ref.data(), ref_config, 0);
+        nvte_quantize(input.data(), output.data(), quant_config, 0);
+        nvte_quantize(input.data(), output_zero.data(), zero_config, 0);
+    }
+
+    cudaDeviceSynchronize();
+    auto err = cudaGetLastError();
+    ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
+
+    output_ref.to_cpu();
+    output.to_cpu();
+    output_zero.to_cpu();
+
+    const auto* ref_bytes =
+        reinterpret_cast<const uint8_t*>(output_ref.rowwise_cpu_dptr<fp4e2m1>());
+    const auto* zero_bytes =
+        reinterpret_cast<const uint8_t*>(output_zero.rowwise_cpu_dptr<fp4e2m1>());
+    EXPECT_FALSE(std::equal(ref_bytes, ref_bytes + rows * cols / 2, zero_bytes))
+        << "Stochastic rounding gave the same data for the zero RNG state";
+
+    size_t scale_mismatches = 0;
+    compare_nvfp4_tensors("philox_state_data", output.rowwise_cpu_dptr<fp4e2m1>(),
+                          output_ref.rowwise_cpu_dptr<fp4e2m1>(), static_cast<int>(rows),
+                          static_cast<int>(cols), /*atol=*/0.0, /*rtol=*/0.0);
+    compare_scaling_factors<fp8e4m3>("philox_state_scales",
+                                     output.rowwise_cpu_scale_inv_ptr<fp8e4m3>(),
+                                     output_ref.rowwise_cpu_scale_inv_ptr<fp8e4m3>(),
+                                     scale_dims[0], scale_dims[1], scale_dims[3],
+                                     scale_mismatches);
+    if (columnwise) {
+        compare_nvfp4_tensors("philox_state_data_t", output.columnwise_cpu_dptr<fp4e2m1>(),
+                              output_ref.columnwise_cpu_dptr<fp4e2m1>(), static_cast<int>(cols),
+                              static_cast<int>(rows), /*atol=*/0.0, /*rtol=*/0.0);
+        compare_scaling_factors<fp8e4m3>("philox_state_scales_t",
+                                         output.columnwise_cpu_scale_inv_ptr<fp8e4m3>(),
+                                         output_ref.columnwise_cpu_scale_inv_ptr<fp8e4m3>(),
+                                         scale_dims_t[0], scale_dims_t[1], scale_dims_t[3],
+                                         scale_mismatches);
+    }
+    ASSERT_EQ(scale_mismatches, 0u);
+}
+
+// A 1D output with GEMM-swizzled scales gets the bytes of the CUDA backend's compact quantization
+// followed by nvte_swizzle_scaling_factors, and so does a GEMM of it. The CuTeDSL kernels write
+// those scales when the backend is on; when it declines (here, as it is switched off), the
+// quantization must not reach the tuned 1D kernel, which writes compact scales.
+template <typename InputType>
+void performTestSwizzledScales1D(const std::vector<size_t>& shape, const bool columnwise,
+                                 const bool cutedsl_off) {
+    DType itype = TypeInfo<InputType>::dtype;
+    DType otype = DType::kFloat4E2M1;
+
+    const size_t rows = first_dimension(shape);
+    const size_t cols = last_dimension(shape);
+
+    Tensor input("input", shape, itype);
+    fillCase<fp32>(&input, InputsFillCase::uniform);
+
+    // Golden amax chosen so the 2nd-stage scaling mantissa is zero (avoids rounding noise).
+    const float golden_amax = 448.0f * 6.0f * 8.0f;
+
+    Tensor compact("compact", shape, otype, /*rowwise=*/true, columnwise, NVTE_NVFP4_1D_SCALING);
+    Tensor output("output", shape, otype, /*rowwise=*/true, columnwise, NVTE_NVFP4_1D_SCALING);
+    output.set_with_gemm_swizzled_scales(true);
+    for (Tensor* t : {&compact, &output}) {
+        t->cpu_rowwise_amax_ptr<float>()[0] = golden_amax;
+        if (columnwise) {
+            t->cpu_columnwise_amax_ptr<float>()[0] = golden_amax;
+        }
+        t->from_cpu();
+    }
+
+    QuantizationConfigWrapper quant_config;
+    {
+        CuTeDSLBackendOff cuda_backend;
+        nvte_quantize(input.data(), compact.data(), quant_config, 0);
+        if (cutedsl_off) {
+            nvte_quantize(input.data(), output.data(), quant_config, 0);
+        }
+    }
+    if (!cutedsl_off) {
+        nvte_quantize(input.data(), output.data(), quant_config, 0);
+    }
+    Tensor ref_row = with_gemm_swizzled_scales(compact, shape, /*columnwise=*/false);
+
+    // The GEMM of the output with itself, and of the reference with itself.
+    Tensor gemm("gemm", std::vector<size_t>{rows, rows}, DType::kBFloat16);
+    Tensor ref_gemm("ref_gemm", std::vector<size_t>{rows, rows}, DType::kBFloat16);
+    Tensor workspace("workspace", std::vector<size_t>{32ull * 1024 * 1024}, DType::kByte);
+    for (auto [operand, d] : {std::pair<Tensor*, Tensor*>{&output, &gemm},
+                              std::pair<Tensor*, Tensor*>{&ref_row, &ref_gemm}}) {
+        NVTETensor a = operand->data(), d_tensor = d->data(), ws = workspace.data();
+        NVTETensor bias = nullptr, pre_gelu_out = nullptr;
+        nvte_multi_tensor_gemm(&a, &a, &d_tensor, &bias, &pre_gelu_out, 1, /*transa=*/true,
+                               /*transb=*/false, /*grad=*/false, &ws, /*accumulate=*/false, 0, 0);
+    }
+
+    cudaDeviceSynchronize();
+    auto err = cudaGetLastError();
+    ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
+
+    output.to_cpu();
+    compact.to_cpu();
+    compare_nvfp4_tensors("swizzled_scales_data", output.rowwise_cpu_dptr<fp4e2m1>(),
+                          compact.rowwise_cpu_dptr<fp4e2m1>(), static_cast<int>(rows),
+                          static_cast<int>(cols), /*atol=*/0.0, /*rtol=*/0.0);
+    compareResults("swizzled_scales", output.rowwise_cpu_scale_inv_ptr<uint8_t>(),
+                   ref_row.rowwise_cpu_scale_inv_ptr<uint8_t>(),
+                   product(output.rowwise_scale_inv_shape()));
+    if (columnwise) {
+        Tensor ref_col = with_gemm_swizzled_scales(compact, shape, /*columnwise=*/true);
+        compare_nvfp4_tensors("swizzled_scales_data_t", output.columnwise_cpu_dptr<fp4e2m1>(),
+                              compact.columnwise_cpu_dptr<fp4e2m1>(), static_cast<int>(cols),
+                              static_cast<int>(rows), /*atol=*/0.0, /*rtol=*/0.0);
+        compareResults("swizzled_scales_t", output.columnwise_cpu_scale_inv_ptr<uint8_t>(),
+                       ref_col.columnwise_cpu_scale_inv_ptr<uint8_t>(),
+                       product(output.columnwise_scale_inv_shape()));
+    }
+
+    ref_gemm.to_cpu();
+    auto [atol, rtol] = getTolerances(DType::kBFloat16);
+    compareResults("swizzled_scales_gemm", gemm, ref_gemm.rowwise_cpu_dptr<bf16>(), true, atol,
+                   rtol);
+}
+
 }  // namespace
 
 class FusedCastTransposeNVFP4TestSuite : public ::testing::TestWithParam
@@ -1603,6 +1936,50 @@ INSTANTIATE_TEST_SUITE_P(
         return name;
     });
 
+class CastNVFP4ComputeAmaxTestSuite
+    : public ::testing::TestWithParam<
+          std::tuple<std::vector<size_t>, transformer_engine::DType, bool, bool>> {};
+
+TEST_P(CastNVFP4ComputeAmaxTestSuite, MatchesHandedInAmax) {
+    // The NVFP4 quantize kernels require Blackwell.
+    if (getDeviceComputeCapability() < blackwellComputeCapability) {
+        GTEST_SKIP();
+    }
+
+    using namespace transformer_engine;
+    using namespace test;
+
+    const auto tensor_dims = std::get<0>(GetParam());
+    const DType input_type = std::get<1>(GetParam());
+    const bool use_2d_quantization = std::get<2>(GetParam());
+    const bool columnwise = std::get<3>(GetParam());
+
+    TRANSFORMER_ENGINE_TYPE_SWITCH_FP16_FP32_ONLY(input_type, InputType,
+        performTestComputeAmax<InputType>(tensor_dims, use_2d_quantization, columnwise);
+    );
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OperatorTest,
+    CastNVFP4ComputeAmaxTestSuite,
+    // BF16 takes the CuTeDSL amax kernels when the backend is on, and the optimized 1D and 2D
+    // kernels; FP32 takes TE's amax kernel and the vector-blockwise one.
+    ::testing::Combine(
+        ::testing::Values(std::vector<size_t>{128, 256}, std::vector<size_t>{2048, 160}),
+        ::testing::Values(DType::kBFloat16, DType::kFloat32),
+        ::testing::Values(false, true),   // use_2d_quantization
+        ::testing::Values(false, true)),  // columnwise
+    [](const testing::TestParamInfo<CastNVFP4ComputeAmaxTestSuite::ParamType>& info) {
+        std::string name;
+        for (const auto& s : std::get<0>(info.param)) {
+            name += "X" + std::to_string(s);
+        }
+        name += "X" + test::typeName(std::get<1>(info.param));
+        name += std::get<2>(info.param) ? "X2D" : "X1D";
+        name += std::get<3>(info.param) ? "XBothDirections" : "XRowwise";
+        return name;
+    });
+
 class CastNVFP4RowScaledTransposeTestSuite : public ::testing::TestWithParam<std::vector<size_t>> {};
 
 TEST_P(CastNVFP4RowScaledTransposeTestSuite, MatchesRowScaledReference) {
@@ -1756,5 +2133,132 @@ TEST(CastNVFP4RHTTest, RejectsSwizzledScalesOnSM12x) {
     } catch (const std::runtime_error& e) {
         EXPECT_NE(std::string(e.what()).find("does not support GEMM-swizzled scales"),
                   std::string::npos);
+    }
+}
+
+class CastNVFP4PhiloxStateTestSuite
+    : public ::testing::TestWithParam<
+          std::tuple<transformer_engine::DType, bool, bool, bool, bool>> {};
+
+TEST_P(CastNVFP4PhiloxStateTestSuite, MatchesExtractedRNGState) {
+    // The NVFP4 quantize kernels require Blackwell.
+    if (getDeviceComputeCapability() < blackwellComputeCapability) {
+        GTEST_SKIP();
+    }
+
+    const DType input_type = std::get<0>(GetParam());
+    TRANSFORMER_ENGINE_TYPE_SWITCH_FP16_FP32_ONLY(input_type, InputType,
+        performTestPhiloxState<InputType>({512, 1024}, std::get<1>(GetParam()),
+                                          std::get<2>(GetParam()), std::get<3>(GetParam()),
+                                          std::get<4>(GetParam()));
+    );
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OperatorTest,
+    CastNVFP4PhiloxStateTestSuite,
+    // BF16 1D takes the CuTeDSL kernel when the backend is on (SM 10.x), else the tuned 1D kernel;
+    // BF16 2D the optimized 2D kernel; FP32 the vector-blockwise one. All but the CuTeDSL kernel
+    // read the RNG state tensor.
+    ::testing::Combine(
+        ::testing::Values(DType::kBFloat16, DType::kFloat32),
+        ::testing::Values(false, true),   // use_2d_quantization
+        ::testing::Values(false, true),   // columnwise
+        ::testing::Values(false, true),   // captured
+        ::testing::Values(false, true)),  // CuTeDSL backend switched off
+    [](const testing::TestParamInfo<CastNVFP4PhiloxStateTestSuite::ParamType>& info) {
+        std::string name = test::typeName(std::get<0>(info.param));
+        name += std::get<1>(info.param) ? "X2D" : "X1D";
+        name += std::get<2>(info.param) ? "XBothDirections" : "XRowwise";
+        name += std::get<3>(info.param) ? "XCaptured" : "XByValue";
+        name += std::get<4>(info.param) ? "XCuTeDSLOff" : "XBackendAsSet";
+        return name;
+    });
+
+class CastNVFP4SwizzledScales1DTestSuite
+    : public ::testing::TestWithParam<std::tuple<std::vector<size_t>, bool, bool>> {};
+
+TEST_P(CastNVFP4SwizzledScales1DTestSuite, MatchesSwizzledCompactScales) {
+    // The NVFP4 quantize kernels and GEMM require Blackwell.
+    if (getDeviceComputeCapability() < blackwellComputeCapability) {
+        GTEST_SKIP();
+    }
+    performTestSwizzledScales1D<bf16>(std::get<0>(GetParam()), std::get<1>(GetParam()),
+                                      std::get<2>(GetParam()));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OperatorTest,
+    CastNVFP4SwizzledScales1DTestSuite,
+    // 128-aligned, as the frontends ask for swizzled scales, with several 128x4 scale tiles.
+    ::testing::Combine(
+        ::testing::Values(std::vector<size_t>{256, 512}, std::vector<size_t>{512, 1024},
+                          std::vector<size_t>{8, 32, 1024}),
+        ::testing::Values(false, true),   // columnwise
+        ::testing::Values(false, true)),  // CuTeDSL backend switched off
+    [](const testing::TestParamInfo<CastNVFP4SwizzledScales1DTestSuite::ParamType>& info) {
+        std::string name;
+        for (const auto& s : std::get<0>(info.param)) {
+            name += "X" + std::to_string(s);
+        }
+        name += std::get<1>(info.param) ? "XBothDirections" : "XRowwise";
+        name += std::get<2>(info.param) ? "XCuTeDSLOff" : "XBackendAsSet";
+        return name;
+    });
+
+// The rule by which a framework asks for, and the CuTeDSL backend accepts, GEMM-swizzled scales on
+// NVFP4 1D outputs: every term declines on its own.
+TEST(CastNVFP4CuTeDSLSwizzledScalesTest, AlignmentRule) {
+    struct Inputs {
+        bool with_rht = false;
+        bool with_2d_quantization = false;
+        bool row_scaled_nvfp4 = false;
+        bool nvfp4_use_4over6 = false;
+        int sm_arch = 100;
+        DType scale_dtype = DType::kFloat8E4M3;
+        bool with_amax = true;
+        bool rowwise = true;
+        bool stochastic_rounding = false;
+    };
+    const auto alignment = [](const Inputs& in) {
+        return cutedsl_backend::nvfp4_gemm_swizzled_scales_alignment(
+            in.with_rht, in.with_2d_quantization, in.row_scaled_nvfp4, in.nvfp4_use_4over6,
+            in.sm_arch, in.scale_dtype, in.with_amax, in.rowwise, in.stochastic_rounding);
+    };
+    const auto changed = [](auto change) {
+        Inputs in;
+        change(in);
+        return in;
+    };
+
+    const std::optional<std::pair<size_t, size_t>> tile{{128, 128}};
+    for (const int sm_arch : {100, 103, 110}) {
+        EXPECT_EQ(alignment(changed([&](Inputs& in) { in.sm_arch = sm_arch; })), tile)
+            << "SM " << sm_arch;
+    }
+    for (const int sm_arch : {100, 103}) {
+        const auto with_sr = changed([&](Inputs& in) {
+            in.sm_arch = sm_arch;
+            in.stochastic_rounding = true;
+        });
+        EXPECT_EQ(alignment(with_sr), tile) << "SR on SM " << sm_arch;
+    }
+    const std::vector<std::pair<std::string, Inputs>> declined = {
+        {"RHT", changed([](Inputs& in) { in.with_rht = true; })},
+        {"2D", changed([](Inputs& in) { in.with_2d_quantization = true; })},
+        {"row-scaled", changed([](Inputs& in) { in.row_scaled_nvfp4 = true; })},
+        {"4over6", changed([](Inputs& in) { in.nvfp4_use_4over6 = true; })},
+        {"SM 90", changed([](Inputs& in) { in.sm_arch = 90; })},
+        {"SM 120", changed([](Inputs& in) { in.sm_arch = 120; })},
+        {"UE5M3 scales", changed([](Inputs& in) { in.scale_dtype = DType::kFloat8UE5M3; })},
+        {"no amax", changed([](Inputs& in) { in.with_amax = false; })},
+        {"columnwise only", changed([](Inputs& in) { in.rowwise = false; })},
+        {"SR on SM 110", changed([](Inputs& in) {
+             in.sm_arch = 110;
+             in.stochastic_rounding = true;
+         })},
+    };
+    for (const auto& [name, in] : declined) {
+        EXPECT_FALSE(alignment(in).has_value()) << name;
     }
 }

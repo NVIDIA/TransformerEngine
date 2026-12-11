@@ -9,12 +9,16 @@ import logging
 import os
 from typing import Optional
 
+import cutlass
 from cutlass import cute
-from cutlass import BFloat16, Boolean, Float4E2M1FN, Float8E4M3FN, Float32, Int64
+from cutlass import BFloat16, Boolean, Float4E2M1FN, Float8E4M3FN, Float32, Int64, Uint64
 from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 import tvm_ffi
 
-from transformer_engine.common.CuTeDSL.utils import device_compute_capability
+from transformer_engine.common.CuTeDSL.utils import (
+    device_compute_capability,
+    gemm_swizzled_scale_layout,
+)
 
 CUTEDSL_DEBUG_LOGGING = os.environ.get("CUTEDSL_DEBUG_LOGGING", "0") == "1"
 
@@ -46,6 +50,26 @@ def noop_flag_is_set(mNoop: cute.Pointer) -> Boolean:
     return flag_is_set
 
 
+@cute.jit
+def philox_seed_and_offset(
+    mRngSeed: cute.Pointer, mRngOffset: cute.Pointer, rng_seed_val: Int64, rng_offset_val: Int64
+):
+    """The Philox seed and offset of stochastic rounding, as (Uint64, Uint64).
+
+    The seed is *mRngSeed, or rng_seed_val if mRngSeed is null, and the offset is rng_offset_val
+    plus *mRngOffset if mRngOffset is not null. A captured CUDA graph passes the pointers, so each
+    replay reads the values current when it runs. As in noop_flag_is_set, each address is checked
+    before it is dereferenced.
+    """
+    seed = rng_seed_val
+    if mRngSeed.toint() != Int64(0):
+        seed = cute.make_tensor(mRngSeed, cute.make_layout((1,)))[0]
+    offset = rng_offset_val
+    if mRngOffset.toint() != Int64(0):
+        offset = offset + cute.make_tensor(mRngOffset, cute.make_layout((1,)))[0]
+    return Uint64(seed), Uint64(offset)
+
+
 class NVFP4QuantizeConfig:
     """Instantiation parameters of the CuTeDSL kernel. These are fixed once the kernel is
     compiled and behave as const expressions."""
@@ -56,20 +80,28 @@ class NVFP4QuantizeConfig:
         use_fast_math: bool,
         row_scaled_nvfp4: bool,
         return_transpose: bool,
+        with_gemm_swizzled_scales: bool,
     ):
         self.USE_STOCHASTIC_ROUNDING = use_stochastic_rounding
         self.USE_FAST_MATH = use_fast_math
         if row_scaled_nvfp4 and return_transpose:
             raise ValueError("row-scaled NVFP4 with a transposed output is not implemented")
+        if row_scaled_nvfp4 and with_gemm_swizzled_scales:
+            raise ValueError("row-scaled NVFP4 with GEMM-swizzled scales is not implemented")
         self.ROW_SCALED_NVFP4 = row_scaled_nvfp4
         self.RETURN_TRANSPOSE = return_transpose
+        # The scales are written in the GEMM-swizzled layout (gemm_swizzled_scale_layout). The
+        # C++ dispatcher asks for it only when rows and columns are multiples of 128, so the
+        # kernels write every byte of the scale tensors and leave no padding to zero.
+        self.WITH_GEMM_SWIZZLED_SCALES = with_gemm_swizzled_scales
 
     def __str__(self):
         return (
             f"NVFP4QuantizeConfig(use_stochastic_rounding={self.USE_STOCHASTIC_ROUNDING}, "
             f"use_fast_math={self.USE_FAST_MATH}, "
             f"row_scaled_nvfp4={self.ROW_SCALED_NVFP4}, "
-            f"return_transpose={self.RETURN_TRANSPOSE})"
+            f"return_transpose={self.RETURN_TRANSPOSE}, "
+            f"with_gemm_swizzled_scales={self.WITH_GEMM_SWIZZLED_SCALES})"
         )
 
     __repr__ = __str__
@@ -107,7 +139,10 @@ class NVFP4QuantizeKernelBase(abc.ABC):
         mAmaxRow: cute.Tensor,
         mAmaxCol: Optional[cute.Tensor],
         mNoop: cute.Pointer,
-        mRngState: Optional[cute.Tensor],
+        mRngSeed: cute.Pointer,
+        mRngOffset: cute.Pointer,
+        rng_seed_val: Int64,
+        rng_offset_val: Int64,
         stream: CUstream,
     ):
         """
@@ -152,10 +187,37 @@ class NVFP4QuantizeEntry(NVFP4QuantizeKernelBase):
         mAmaxRow: cute.Tensor,
         mAmaxCol: Optional[cute.Tensor],
         mNoop: cute.Pointer,
-        mRngState: Optional[cute.Tensor],
+        mRngSeed: cute.Pointer,
+        mRngOffset: cute.Pointer,
+        rng_seed_val: Int64,
+        rng_offset_val: Int64,
         stream: CUstream,
     ):
-        args = (mX, mO_row, mS_row, mO_col, mS_col, mAmaxRow, mAmaxCol, mNoop, mRngState, stream)
+        # Only stochastic rounding reads the Philox state, so no other kernel takes it.
+        if cutlass.const_expr(not self.cfg.USE_STOCHASTIC_ROUNDING):
+            mRngSeed = mRngOffset = rng_seed_val = rng_offset_val = None
+        # The kernels index the scales by (row, scale column) in either layout.
+        if cutlass.const_expr(self.cfg.WITH_GEMM_SWIZZLED_SCALES):
+            mS_row = cute.make_tensor(mS_row.iterator, gemm_swizzled_scale_layout(*mS_row.shape))
+            if cutlass.const_expr(self.cfg.RETURN_TRANSPOSE):
+                mS_col = cute.make_tensor(
+                    mS_col.iterator, gemm_swizzled_scale_layout(*mS_col.shape)
+                )
+        args = (
+            mX,
+            mO_row,
+            mS_row,
+            mO_col,
+            mS_col,
+            mAmaxRow,
+            mAmaxCol,
+            mNoop,
+            mRngSeed,
+            mRngOffset,
+            rng_seed_val,
+            rng_offset_val,
+            stream,
+        )
         dispatched_to_specialized = False
         for kernel in self.specialized_kernels:
             if not dispatched_to_specialized:
@@ -245,10 +307,11 @@ def compile_cutedsl_function_from_cfg(cfg):
     # is only a compile-time placeholder for the pointer the dispatcher passes at launch.
     noop_fake = cute.runtime.nullptr(Float32, mem_space=cute.AddressSpace.gmem, assumed_align=4)
 
-    # mRngState: Philox {seed, offset}; present (and consumed) only for stochastic rounding.
-    rng_state_fake = (
-        _gmem(Int64, (2,), stride_order=(0,), align=8) if cfg.USE_STOCHASTIC_ROUNDING else None
-    )
+    # mRngSeed / mRngOffset / rng_seed_val / rng_offset_val: the Philox {seed, offset} of stochastic
+    # rounding (philox_seed_and_offset), unused otherwise. Like mNoop, the pointers may be null at
+    # launch, and the seed and offset are then the values themselves.
+    rng_seed_fake = cute.runtime.nullptr(Int64, mem_space=cute.AddressSpace.gmem, assumed_align=8)
+    rng_offset_fake = cute.runtime.nullptr(Int64, mem_space=cute.AddressSpace.gmem, assumed_align=8)
 
     compiled = cute.compile(
         kernel_obj,
@@ -260,11 +323,22 @@ def compile_cutedsl_function_from_cfg(cfg):
         amax_row_fake,  # mAmaxRow
         amax_col_fake,  # mAmaxCol
         noop_fake,  # mNoop
-        rng_state_fake,  # mRngState
+        rng_seed_fake,  # mRngSeed
+        rng_offset_fake,  # mRngOffset
+        Int64(0),  # rng_seed_val
+        Int64(0),  # rng_offset_val
         cute.runtime.make_fake_stream(),  # stream
         options="--enable-tvm-ffi",
     )
     return compiled
+
+
+def register_compiled_function(fn_name: str, compiled) -> None:
+    """Register a compiled CuTeDSL function in the TVM-FFI global registry under `fn_name`."""
+    # Register the native function rather than the Python wrapper cute.compile returns: the C++
+    # side already passes the arguments positionally, so the wrapper is pure launch overhead.
+    native = getattr(compiled, "__tvm_ffi_object__", lambda: None)()
+    tvm_ffi.register_global_func(fn_name, native if native is not None else compiled, override=True)
 
 
 def get_nvfp4_quantization_function(
@@ -273,6 +347,7 @@ def get_nvfp4_quantization_function(
     use_fast_math: bool,
     row_scaled_nvfp4: bool,
     return_transpose: bool,
+    with_gemm_swizzled_scales: bool,
 ) -> bool:
     """Compile the NVFP4 quantize kernel for this config and register it in the TVM-FFI global
     registry under EXACTLY `fn_name` (the key the C++ dispatcher built). Returns True if a kernel
@@ -300,6 +375,7 @@ def get_nvfp4_quantization_function(
             use_fast_math=use_fast_math,
             row_scaled_nvfp4=row_scaled_nvfp4,
             return_transpose=return_transpose,
+            with_gemm_swizzled_scales=with_gemm_swizzled_scales,
         )
     except ValueError as e:
         # The exception message states exactly why the config is unsupported. Surfacing it as a
@@ -329,9 +405,45 @@ def get_nvfp4_quantization_function(
             e,
         )
         return False
-    # Register the native function rather than the Python wrapper cute.compile returns: the C++
-    # side already passes the arguments positionally, so the wrapper is pure launch overhead.
-    native = getattr(compiled, "__tvm_ffi_object__", lambda: None)()
-    tvm_ffi.register_global_func(fn_name, native if native is not None else compiled, override=True)
+    register_compiled_function(fn_name, compiled)
+
+    return True
+
+
+def get_nvfp4_global_amax_function(fn_name: str, columnwise_amax: bool) -> bool:
+    """Compile the kernels computing the global amax of a BF16 input, which also write the
+    columnwise amax if `columnwise_amax`, and register them under EXACTLY `fn_name`. Returns as
+    get_nvfp4_quantization_function does."""
+
+    # Already registered (e.g. by a prior call) -> supported.
+    if tvm_ffi.get_global_func(fn_name, allow_missing=True) is not None:
+        return True
+
+    major, minor = device_compute_capability()
+    if major < 10:
+        logger.warning(
+            "CuTeDSL NVFP4 backend requires compute capability >= 10.0 (Blackwell), "
+            "but detected %d.%d; falling back to the CUDA C++ kernels.",
+            major,
+            minor,
+        )
+        return False
+
+    # pylint: disable-next=import-outside-toplevel
+    from .quantize_nvfp4_amax import compile_global_amax_function
+
+    logger.debug(
+        "Compiling CuTeDSL NVFP4 global amax kernels (columnwise amax: %s)", columnwise_amax
+    )
+    try:
+        compiled = compile_global_amax_function(columnwise_amax=columnwise_amax)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        logger.warning(
+            "CuTeDSL NVFP4 global amax compilation failed, falling back to the CUDA C++ "
+            "kernels: %s",
+            e,
+        )
+        return False
+    register_compiled_function(fn_name, compiled)
 
     return True

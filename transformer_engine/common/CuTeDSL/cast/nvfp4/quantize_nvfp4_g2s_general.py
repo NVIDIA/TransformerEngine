@@ -42,21 +42,16 @@ from transformer_engine.common.CuTeDSL.utils_nvfp4 import (
     mul_cvt_bf16x8_to_fp4x8_sr,
     row_major,
     thread_tile,
+    zero_b32,
 )
 from transformer_engine.common.CuTeDSL.philox_rng import PhiloxRng
 from .quantize_nvfp4_common import (
     CUTEDSL_DEBUG_LOGGING,
     NVFP4_BLOCK_SCALING_SIZE,
     noop_flag_is_set,
+    philox_seed_and_offset,
     NVFP4QuantizeKernelBase,
 )
-
-
-@cute.jit
-def zero_b32() -> Int32:
-    """A zero the packed abs-max can start from. As a literal it would be folded into an
-    immediate operand, which max.xorsign.abs.bf16x2 does not accept."""
-    return cute.arch.inline_ptx("mov.b32 {$w0}, 0;", write_only_types=[Int32])
 
 
 # Interleave low/high bf16 halves of two pair-registers for the colwise pass.
@@ -353,7 +348,10 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         mAmaxRow: cute.Tensor,  # (M,) f32 per-row amax if ROW_SCALED_NVFP4, else (1,) global amax
         mAmaxCol: Optional[cute.Tensor],  # (1,) f32 global amax of the transposed output
         mNoop: cute.Pointer,  # f32 cast-noop flag; may be null, checked on device
-        mRngState: Optional[cute.Tensor],  # (2,) i64 Philox {seed, offset}
+        mRngSeed: Optional[cute.Pointer],  # i64 Philox seed; may be null (philox_seed_and_offset)
+        mRngOffset: Optional[cute.Pointer],  # i64 Philox base offset; may be null
+        rng_seed_val: Optional[Int64],  # Philox seed if mRngSeed is null
+        rng_offset_val: Optional[Int64],  # Philox offset, added to *mRngOffset if that is not null
         stream: CUstream,
     ):
         """AOT-compiled host entrypoint. `quantize_transpose_nvfp4_cutedsl.cuh` passes these
@@ -426,7 +424,10 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
             mAmaxRow,
             mAmaxCol,
             mNoop,
-            mRngState,
+            mRngSeed,
+            mRngOffset,
+            rng_seed_val,
+            rng_offset_val,
             tma_atom_in,
             tma_view_in,
             tma_atom_row,
@@ -444,7 +445,10 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         mAmaxRow: cute.Tensor,
         mAmaxCol: Optional[cute.Tensor],
         mNoop: cute.Pointer,
-        mRngState: Optional[cute.Tensor],
+        mRngSeed: Optional[cute.Pointer],
+        mRngOffset: Optional[cute.Pointer],
+        rng_seed_val: Optional[Int64],
+        rng_offset_val: Optional[Int64],
         tma_atom_in: cute.CopyAtom,
         tma_view_in: cute.Tensor,
         tma_atom_row: cute.CopyAtom,
@@ -460,7 +464,10 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
                 mS_col,
                 mAmaxRow,
                 mAmaxCol,
-                mRngState,
+                mRngSeed,
+                mRngOffset,
+                rng_seed_val,
+                rng_offset_val,
                 tma_atom_in,
                 tma_view_in,
                 tma_atom_row,
@@ -477,7 +484,10 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         mS_col: Optional[cute.Tensor],
         mAmaxRow: cute.Tensor,
         mAmaxCol: Optional[cute.Tensor],
-        mRngState: Optional[cute.Tensor],
+        mRngSeed: Optional[cute.Pointer],
+        mRngOffset: Optional[cute.Pointer],
+        rng_seed_val: Optional[Int64],
+        rng_offset_val: Optional[Int64],
         tma_atom_in: cute.CopyAtom,
         tma_view_in: cute.Tensor,
         tma_atom_row: cute.CopyAtom,
@@ -641,10 +651,13 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
                 + Int64(bidx) * self.THREADS
                 + Int64(bidy) * Int64(grid_dim_x) * self.THREADS
             )
+            rng_seed, rng_offset = philox_seed_and_offset(
+                mRngSeed, mRngOffset, rng_seed_val, rng_offset_val
+            )
             rng = PhiloxRng(
-                seed=Uint64(mRngState[0]),
+                seed=rng_seed,
                 subsequence=Uint64(rng_sequence),
-                offset=Uint64(mRngState[1]),
+                offset=rng_offset,
             )
 
         # Main loop over tiles/stages in chunk
@@ -748,13 +761,16 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         ## Epilogue: flush the chunk's staged scales with predicated stores. The last stage's
         ## syncthreads ordered every thread's scale writes before this point. This is the one
         ## place anything is predicated: the data tensors are covered by TMA's out-of-bounds
-        ## handling, the scale tensors are not.
+        ## handling, the scale tensors are not. The coordinates are (row, scale column) in either
+        ## scale layout.
         row_scales_tiler = (self.CHUNK_DIM_Y, self.SCALES_PER_CHUNK_X)
         self.flush_scales(
             sS_row,
             mS_row,
             cute.local_tile(
-                cute.make_identity_tensor(mS_row.shape), row_scales_tiler, (bidy, bidx)
+                cute.make_identity_tensor(cute.product_each(mS_row.shape)),
+                row_scales_tiler,
+                (bidy, bidx),
             ),
             (rows, cols // NVFP4_BLOCK_SCALING_SIZE),
         )
@@ -764,7 +780,9 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
                 sS_col,
                 mS_col,
                 cute.local_tile(
-                    cute.make_identity_tensor(mS_col.shape), col_scales_tiler, (bidx, bidy)
+                    cute.make_identity_tensor(cute.product_each(mS_col.shape)),
+                    col_scales_tiler,
+                    (bidx, bidy),
                 ),
                 (cols, rows // NVFP4_BLOCK_SCALING_SIZE),
             )
@@ -776,7 +794,7 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
     def flush_scales(
         self,
         sS: cute.Tensor,  # (CHUNK, SCALES_PER_CHUNK) e4m3 SMEM staged scales for the whole chunk
-        mS: cute.Tensor,  # padded gmem scale tensor
+        mS: cute.Tensor,  # padded gmem scale tensor, compact or GEMM-swizzled
         cS: cute.Tensor,  # this chunk's tile of mS's coordinates
         valid: tuple,  # (rows, columns) of the scale tensor that hold scales; the rest is padding
     ):
@@ -791,9 +809,10 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         frg = cute.make_rmem_tensor(cute.size(sS, mode=[1]), Float8E4M3FN)
         cute.autovec_copy(sS[tidx, None], frg)
         cS_row = cS[tidx, None]
-        # This thread's row of the chunk, addressed from its first coordinate.
-        gS_row = cute.make_tensor(
-            cute.domain_offset(cS_row[0], mS).iterator, cute.make_layout(cute.size(frg))
+        # This thread's row of the chunk, addressed from its first coordinate. The chunk's first
+        # scale column is a multiple of 4, so the row keeps mS's layout from there.
+        gS_row = cute.local_tile(
+            cute.domain_offset(cS_row[0], mS)[0, None], (cute.size(frg),), (0,)
         )
         row, _ = cS_row[0]
         if row < valid[0]:
