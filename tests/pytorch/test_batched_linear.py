@@ -19,6 +19,7 @@ import transformer_engine.pytorch.ops as te_ops
 import transformer_engine.pytorch.ops.basic.batched_linear as batched_linear_op
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 from transformer_engine.pytorch.quantized_tensor import QuantizedTensorStorage
+from transformer_engine.pytorch.tensor import MXFP8Quantizer
 
 mxfp8_available, reason_for_no_mxfp8 = te.is_mxfp8_available(return_reason=True)
 
@@ -464,6 +465,7 @@ def test_two_dim_input(input_batch_dim: int) -> None:
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
 def test_two_dim_input_mxfp8_inference() -> None:
     """MXFP8 inference supports one row per batch entry."""
+    torch.manual_seed(1234)
     dtype = torch.bfloat16
     batch_size, in_features, out_features = 32, 1024, 64
     recipe = make_recipe("mxfp8")
@@ -477,9 +479,25 @@ def test_two_dim_input_mxfp8_inference() -> None:
         device="cuda",
     )
     inp = torch.rand(batch_size, in_features, dtype=dtype, device="cuda")
-    reference = torch.einsum("gd,grd->gr", inp.float(), op.weight.float())
+
+    quantizer = MXFP8Quantizer(
+        fp8_dtype=te.DType.kFloat8E4M3,
+        rowwise=True,
+        columnwise=False,
+    )
+    quantizer.internal = True
+    quantizer.optimize_for_gemm = False
+    inp_ref = quantizer(inp).dequantize(dtype=torch.float32).to(dtype=torch.float64, device="cpu")
+    weight_ref = (
+        quantizer(op.weight.detach())
+        .dequantize(dtype=torch.float32)
+        .to(dtype=torch.float64, device="cpu")
+    )
+    reference = torch.einsum("gd,grd->gr", inp_ref, weight_ref)
 
     with torch.no_grad(), te.autocast(enabled=True, recipe=recipe):
         output = op(inp)
     assert tuple(output.shape) == (batch_size, out_features)
-    assert_close(output, reference, **quantization_tols("mxfp8"))
+    tols = dtype_tols(dtype)
+    tols["atol"] = 1e-3
+    assert_close(output, reference, **tols)
