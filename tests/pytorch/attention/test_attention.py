@@ -391,6 +391,9 @@ def test_fused_attn_query_mxfp8_causal_own_block(monkeypatch, frontend_has_optio
 
     monkeypatch.delenv("NVTE_FP8_DPA_BWD", raising=False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args: (10, 0))
+    # Releases before 1.33 accept the keyword when describing the graph and fail only when
+    # lowering it, so selection must reject them by version.
+    monkeypatch.setattr(cudnn, "__version__", "1.33.0" if frontend_has_option else "1.31.0")
     config = _own_block_query_config()
 
     def sdpa_mxfp8(*_args, **kwargs):
