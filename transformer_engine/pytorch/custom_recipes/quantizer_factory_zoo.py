@@ -251,7 +251,7 @@ def mxfp4_weight_mxfp8_activation_factory(
           E8M0 scales), both directions quantized from the high-precision weight
         * everything else -> MXFP8
 
-    MXFP4 x MXFP8 GEMMs require Blackwell and weight dimensions divisible by 128.
+    MXFP4 x MXFP8 GEMMs require SM10x or SM11x and weight dimensions divisible by 128.
     """
     from transformer_engine.pytorch.tensor.mxfp4_tensor import MXFP4Quantizer
 

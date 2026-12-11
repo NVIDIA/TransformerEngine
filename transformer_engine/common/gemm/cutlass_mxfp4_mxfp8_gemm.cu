@@ -120,7 +120,6 @@ void cutlass_mxfp4_mxfp8_gemm(const Tensor *inputA, const Tensor *inputB, const 
                               float alpha, float beta, void *workspace, size_t workspace_size,
                               cudaStream_t stream) {
 #if FP4_TYPE_SUPPORTED
-  NVTE_CHECK(cuda::sm_arch() >= 100, "MXFP4 x MXFP8 GEMM requires Blackwell (SM 10.0+).");
   NVTE_CHECK(is_fp4_dtype(inputA->dtype()) && is_fp8_dtype(inputB->dtype()),
              "MXFP4 x MXFP8 GEMM requires A to be MXFP4 and B to be MXFP8.");
   NVTE_CHECK(!transb, "MXFP4 x MXFP8 GEMM requires a non-transposed B operand.");
@@ -182,6 +181,10 @@ void cutlass_mxfp4_mxfp8_gemm(const Tensor *inputA, const Tensor *inputB, const 
     bias_ptr = inputBias->data.dptr;
     bias_dtype = inputBias->data.dtype;
   }
+
+  // TODO(klakhani): Add the SM120 path using the CUTLASS Sm120 builder.
+  const int sm = cuda::sm_arch();
+  NVTE_CHECK(sm >= 100 && sm < 120, "MXFP4 x MXFP8 GEMM requires SM10x or SM11x (got SM", sm, ").");
 
   auto dispatch = [&](auto bias_type) {
     using BiasType = decltype(bias_type);

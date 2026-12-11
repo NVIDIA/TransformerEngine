@@ -434,11 +434,11 @@ def is_mxfp8_available(return_reason: bool = False) -> Union[bool, Tuple[bool, s
 
 def is_mxfp4_available(return_reason: bool = False) -> Union[bool, Tuple[bool, str]]:
     """
-    Determine if MXFP4 support is available.
+    Determine if MXFP4 quantization is available.
 
     Requires device compute capability 10.0 or higher and CUDA 12.8 or newer,
-    as reported by ``torch.version.cuda``. Operations that also use MXFP8
-    must check MXFP8 support separately.
+    as reported by ``torch.version.cuda``. Mixed MXFP4/MXFP8 GEMM requires
+    SM10x or SM11x and MXFP8 support.
 
     Parameters
     ----------
