@@ -27,7 +27,7 @@ from transformer_engine.pytorch import (
     QuantizedTensor,
 )
 
-from transformer_engine.pytorch.cpp_extensions import general_gemm
+from transformer_engine.pytorch.cpp_extensions import general_gemm, general_grouped_gemm
 from transformer_engine.pytorch.quantized_tensor import prepare_for_saving, restore_from_saved
 from transformer_engine.pytorch.tensor.mxfp4_tensor import MXFP4Quantizer
 from transformer_engine.pytorch.utils import is_non_tn_fp8_gemm_supported
@@ -193,6 +193,54 @@ def make_reference_and_test_tensors(
     ref.requires_grad_(requires_grad)
     test.requires_grad_(requires_grad)
     return ref, test
+
+
+def _slice_gemm_operands(
+    sliced: Float8Tensor,
+    operand: str,
+    layout: str,
+    quantizer: Float8CurrentScalingQuantizer,
+) -> Tuple[Float8Tensor, Float8Tensor]:
+    """GEMM operands A and B with ``sliced`` as ``operand``
+
+    In row-major terms, the GEMM layouts compute TN: B A^T, NN: B A and
+    NT: B^T A. The other operand is a dense FP8 tensor of matching size.
+
+    """
+    rows, cols = sliced.size()
+    if operand == "A":
+        other_dims = {"TN": (64, cols), "NN": (64, rows), "NT": (rows, 64)}[layout]
+        return sliced, quantizer(torch.randn(other_dims, device="cuda"))
+    other_dims = {"TN": (64, cols), "NN": (cols, 64), "NT": (rows, 64)}[layout]
+    return quantizer(torch.randn(other_dims, device="cuda")), sliced
+
+
+def _run_slice_gemm(
+    gemm: str,
+    A: Float8Tensor,
+    B: Float8Tensor,
+    layout: str,
+) -> torch.Tensor:
+    """Run ``general_gemm``, or ``general_grouped_gemm`` with two groups of A and B"""
+    if gemm == "gemm":
+        out, *_ = general_gemm(A, B, out_dtype=torch.float32, layout=layout)
+        return out
+    out_dims = {
+        "TN": (B.size(0), A.size(0)),
+        "NN": (B.size(0), A.size(1)),
+        "NT": (B.size(1), A.size(1)),
+    }[layout]
+    out = [torch.empty(out_dims, dtype=torch.float32, device="cuda") for _ in range(2)]
+    general_grouped_gemm(
+        [A, A],
+        [B, B],
+        out,
+        [None, None],
+        torch.float32,
+        layout=layout,
+        m_splits=[B.size(0)] * 2,
+    )
+    return torch.stack(out)
 
 
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
@@ -525,6 +573,62 @@ class TestFloat8Tensor:
 
         assert tensor.view(16, 32)._transpose is None
         assert tensor.reshape(16, 32)._transpose is None
+
+    @pytest.mark.parametrize("gemm", ["gemm", "grouped_gemm"])
+    @pytest.mark.parametrize("layout", ["TN", "NN", "NT"])
+    @pytest.mark.parametrize("operand", ["A", "B"])
+    @pytest.mark.parametrize("slice_kind", ["row", "column"])
+    def test_gemm_on_slice(self, slice_kind: str, operand: str, layout: str, gemm: str) -> None:
+        """A GEMM on a slice of a Float8Tensor is either right or raises
+
+        Slicing keeps views of the parent's FP8 buffers. A column slice's
+        data and a row slice's transpose are strided, and cuBLAS reads FP8
+        data as dense from its data pointer. The GEMM must raise when it
+        would read a strided buffer, and give the dense result when only
+        the buffer it does not read is strided.
+
+        """
+        quantizer = Float8CurrentScalingQuantizer(
+            te.DType.kFloat8E4M3, device="cuda", rowwise=True, columnwise=True
+        )
+        weight = quantizer(torch.randn(512, 512, device="cuda"))
+        sliced = weight[:, 128:384] if slice_kind == "column" else weight[128:256]
+        A, B = _slice_gemm_operands(sliced, operand, layout, quantizer)
+        if operand == "A":
+            usage = "rowwise" if layout[0] == "T" else "columnwise"
+        else:
+            usage = "columnwise" if layout[1] == "T" else "rowwise"
+        if is_non_tn_fp8_gemm_supported():
+            # Any FP8 layout reads the data (there is no transpose)
+            reads_strided = slice_kind == "column"
+        else:
+            # TN-only FP8 GEMM: row-wise usage reads the data, column-wise the transpose
+            reads_strided = (slice_kind == "column") == (usage == "rowwise")
+
+        # Dense copies of the same FP8 values work either way
+        dense_A = A.contiguous() if operand == "A" else A
+        dense_B = B.contiguous() if operand == "B" else B
+        ref = _run_slice_gemm(gemm, dense_A, dense_B, layout)
+
+        if reads_strided:
+            with pytest.raises(RuntimeError, match="not contiguous"):
+                _run_slice_gemm(gemm, A, B, layout)
+        else:
+            out = _run_slice_gemm(gemm, A, B, layout)
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("gemm", ["gemm", "grouped_gemm"])
+    @pytest.mark.parametrize("layout", ["TN", "NN", "NT"])
+    @pytest.mark.parametrize("operand", ["A", "B"])
+    def test_gemm_on_slice_strided_in_both_dims(self, operand: str, layout: str, gemm: str) -> None:
+        """A GEMM raises on a slice whose data and transpose are both strided"""
+        quantizer = Float8CurrentScalingQuantizer(
+            te.DType.kFloat8E4M3, device="cuda", rowwise=True, columnwise=True
+        )
+        weight = quantizer(torch.randn(512, 512, device="cuda"))
+        A, B = _slice_gemm_operands(weight[128:256, 128:384], operand, layout, quantizer)
+        with pytest.raises(RuntimeError, match="not contiguous"):
+            _run_slice_gemm(gemm, A, B, layout)
 
 
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
