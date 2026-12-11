@@ -5602,15 +5602,18 @@ class TestGroupedMLPBf16FusedOp:
             )
         )
         offsets = torch.tensor([256, 512], dtype=torch.int32, device="cuda")
-        factory = grouped_mlp_module._bf16_wgrad_fn_factory(
+        grouped_mlp_module._bf16_cudnn_wgrad(
+            x,
+            dy,
+            wgrad,
             weight_shape=(out_features, in_features),
             offsets=offsets,
+            accumulate=accumulate,
             wgrad_kernel_fn=fake_wgrad_kernel,
             single_grouped_weight=True,
             num_groups=num_groups,
             current_stream=0,
         )
-        factory(accumulate)(x, dy, wgrad)
 
         assert "descriptor_workspace" not in captured
         assert captured["sfa_tensor"] is None and captured["sfb_tensor"] is None
@@ -5636,16 +5639,19 @@ class TestGroupedMLPBf16FusedOp:
             wgrad = types.SimpleNamespace(rowwise_data=buffer.view(-1))
         else:
             wgrad = [buffer[idx] for idx in range(num_groups)]
-        factory = grouped_mlp_module._bf16_wgrad_fn_factory(
+        x = torch.empty(0, in_features, dtype=torch.bfloat16, device="cuda")
+        dy = torch.empty(0, out_features, dtype=torch.bfloat16, device="cuda")
+        grouped_mlp_module._bf16_cudnn_wgrad(
+            x,
+            dy,
+            wgrad,
             weight_shape=(out_features, in_features),
             offsets=torch.zeros(num_groups, dtype=torch.int32, device="cuda"),
+            accumulate=accumulate,
             wgrad_kernel_fn=wgrad_kernel_must_not_run,
             single_grouped_weight=single_grouped_weight,
             num_groups=num_groups,
         )
-        x = torch.empty(0, in_features, dtype=torch.bfloat16, device="cuda")
-        dy = torch.empty(0, out_features, dtype=torch.bfloat16, device="cuda")
-        factory(accumulate)(x, dy, wgrad)
         expected = torch.full_like(buffer, 3.0) if accumulate else torch.zeros_like(buffer)
         torch.testing.assert_close(buffer, expected, rtol=0, atol=0)
 

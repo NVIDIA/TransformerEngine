@@ -777,10 +777,6 @@ bool ep_get_zero_copy();
 // Returns the handle_mem byte size for the given layer config.
 int64_t ep_handle_mem_size(int64_t top_k, int64_t dispatch_output_per_expert_alignment);
 
-void ep_prepare(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens_per_expert,
-                int64_t top_k, int64_t dispatch_output_per_expert_alignment,
-                at::Tensor total_recv_tokens);
-
 void ep_dispatch(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens,
                  at::Tensor topk_weights, at::Tensor recv_tokens, at::Tensor recv_topk_weights,
                  int64_t top_k, int64_t dispatch_output_per_expert_alignment,

@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import atexit
+import math
+import os
 import warnings
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from typing import Optional, TYPE_CHECKING
 
 import torch
@@ -15,11 +17,13 @@ import torch.distributed as dist
 
 import transformer_engine_torch as tex
 
+from ..common import cudnn_frontend_supports_moe_overlap, ep_gemm_backends_registered
 from .constants import DType
 from .cpu_offload import mark_not_offload
 from .distributed import symm_mem_alloc, release_symm_mem_pool
 from .quantized_tensor import QuantizedTensor, QuantizedTensorStorage
 from .tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
+from .utils import get_device_compute_capability, round_up_to_nearest_multiple
 
 # Type-hint-only import; keeps the ``Recipe`` annotation without a runtime import of
 # common.recipe (the concrete recipe classes are imported lazily where used).
@@ -57,6 +61,18 @@ __all__ = [
 _MIN_NCCL_VERSION = (2, 30, 4)
 
 
+def _check_non_negative_int(owner: str, name: str, value) -> None:
+    """Raise if ``value`` is not a non-negative int."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{owner}.{name} must be a non-negative int (got {value!r}).")
+
+
+def _check_non_negative_ints(config) -> None:
+    """Raise if a field of a dataclass of SM settings is not a non-negative int."""
+    for field in fields(config):
+        _check_non_negative_int(type(config).__name__, field.name, getattr(config, field.name))
+
+
 def _check_nccl_runtime_version() -> None:
     """Raise with a clear message if the loaded libnccl is too old for NCCL EP."""
     import ctypes
@@ -85,11 +101,17 @@ _BOOTSTRAPPED = False
 _ATEXIT_REGISTERED = False
 # EP group captured at bootstrap; used by the zero-copy symm-mem pool allocator.
 _EP_GROUP: Optional[dist.ProcessGroup] = None
+# Communication SMs of the overlapped MoE ops when ep_bootstrap picks them.
+_OVERLAP_COMM_SMS = 24
 # Eager-mode toggle captured at bootstrap (set when recv_capacity_per_rank is
 # omitted); ep_dispatch reads it to size the recv outputs from the per-step
 # recv-token total instead of a fixed recv_capacity_per_rank.
 _EAGER = False
 _BOOTSTRAP_SETTINGS: Optional[dict[str, object]] = None
+# Symm-mem data and scale buffers the overlapped MoE ops quantize their MXFP8 dispatch inputs into.
+_SYM_DISPATCH_BUFFERS: Optional[MXFP8TensorStorage] = None
+# Input shape and dtype, and storage, of the last input quantized into _SYM_DISPATCH_BUFFERS.
+_SYM_DISPATCH_VIEW: Optional[tuple[tuple[torch.Size, torch.dtype], MXFP8TensorStorage]] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,13 +144,22 @@ class EpConfig:
     # combined gradient backward; ``None`` moves BF16 both ways.
     dispatch_fwd_quant_recipe: Optional["Recipe"] = None
     combine_bwd_quant_recipe: Optional["Recipe"] = None
+    # Hidden columns per combine flag of the signaled ``te.ops`` MoE overlap ops; the plain EP ops
+    # ignore it. 0 takes one push tile (<= 1024), else a multiple of 256 within the hidden
+    # dimension. Use the same value on every rank.
+    combine_chunk_hidden: int = 0
+
+    def __post_init__(self):
+        _check_non_negative_int("EpConfig", "combine_chunk_hidden", self.combine_chunk_hidden)
 
 
 def _atexit_finalize() -> None:
     """Best-effort teardown at interpreter shutdown; swallows errors."""
-    global _BOOTSTRAPPED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS
+    global _BOOTSTRAPPED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS, _SYM_DISPATCH_BUFFERS
+    global _SYM_DISPATCH_VIEW
     if _BOOTSTRAPPED:
         try:
+            _SYM_DISPATCH_BUFFERS = _SYM_DISPATCH_VIEW = None
             tex.ep_finalize()
         except Exception:  # pylint: disable=broad-exception-caught
             import traceback
@@ -173,8 +204,8 @@ def ep_bootstrap(
 ) -> None:
     """Initialize EP by borrowing ep_group's NCCL comm. Call once per process.
 
-    max_token_dtype sets the widest token dtype this EP group will dispatch;
-    it sizes NCCL EP staging buffers.
+    ``max_token_dtype`` is the widest token dtype this EP group will dispatch; it sizes NCCL EP
+    staging buffers.
 
     ``recv_capacity_per_rank`` bounds the tokens one rank receives per step and
     sizes the recv outputs. Omit it (``None``) for eager mode, which sizes recv
@@ -183,11 +214,10 @@ def ep_bootstrap(
 
     ``zero_copy`` opts the EP group into the symm-mem zero-copy IO path; pass
     ``True`` only when payload tensors are allocated via ``symm_mem_alloc``.
-    Requires ``recv_capacity_per_rank``. To capture a CUDA graph, supply
-    persistent recv_tokens / grad_out buffers to dispatch/combine; the pool-based
-    auto-allocation used when they are omitted is not CUDA-graph capturable.
+    Requires ``recv_capacity_per_rank``. For zero-copy graph capture, supply persistent receive
+    and gradient buffers.
 
-    ``num_topk`` is the per-token top-k; it sizes NCCL EP internal buffers.
+    ``num_topk`` is the upper bound on the per-layer ``top_k``; it sizes NCCL EP internal buffers.
 
     ``drop_on_overflow`` drops tokens exceeding ``recv_capacity_per_rank`` instead
     of trapping. Requires ``recv_capacity_per_rank``.
@@ -199,12 +229,21 @@ def ep_bootstrap(
     Zero budgets are left to NCCL EP. Set at most one of the two.
     """
     global _BOOTSTRAPPED, _ATEXIT_REGISTERED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS
+    eager = recv_capacity_per_rank is None
+    # Default the forward dispatch/combine SMs for the te.ops MoE overlap when neither budget is set.
+    if max_num_sms == 0 and sm_config is None and _moe_overlap_available() and not zero_copy:
+        max_num_sms = _OVERLAP_COMM_SMS
     if max_num_sms and sm_config is not None:
         raise ValueError("max_num_sms and sm_config are mutually exclusive; set only one")
     if max_num_sms:
         sm_config = EpSmConfig(dispatch_fwd_num_sms=max_num_sms, combine_fwd_num_sms=max_num_sms)
     sm_config = sm_config or EpSmConfig()
-    eager = recv_capacity_per_rank is None
+    _check_non_negative_ints(sm_config)
+    if recv_capacity_per_rank is not None and recv_capacity_per_rank < 1:
+        raise ValueError(
+            "ep_bootstrap: recv_capacity_per_rank must be positive; pass None for eager mode"
+            f" (got {recv_capacity_per_rank})."
+        )
     if _BOOTSTRAPPED:
         raise RuntimeError("ep_bootstrap was already called in this process")
     if ep_group.size() < 2:
@@ -285,6 +324,29 @@ def get_ep_drop_on_overflow() -> Optional[bool]:
     return bool(_BOOTSTRAP_SETTINGS["drop_on_overflow"])
 
 
+def _moe_overlap_enabled() -> bool:
+    """Whether ``NVTE_MOE_OVERLAP`` asks for the overlapped MoE GEMMs."""
+    return os.environ.get("NVTE_MOE_OVERLAP", "0") == "1"
+
+
+def _moe_overlap_strict() -> bool:
+    """Whether ``NVTE_MOE_OVERLAP_STRICT`` asks for an error when a window cannot be fused."""
+    return os.environ.get("NVTE_MOE_OVERLAP_STRICT", "0") == "1"
+
+
+def _moe_overlap_available() -> bool:
+    """Whether the overlapped MoE GEMMs can run: SM 10.0, 10.3 or 10.7 (tcgen05 kernels, no
+    Hopper), cuDNN frontend 1.35.0 or newer, registered EP GEMM backends and ``NVTE_MOE_OVERLAP``
+    on."""
+    return (
+        _moe_overlap_enabled()
+        and torch.cuda.is_available()
+        and get_device_compute_capability() in ((10, 0), (10, 3), (10, 7))
+        and cudnn_frontend_supports_moe_overlap()
+        and ep_gemm_backends_registered()
+    )
+
+
 def _ep_is_eager() -> bool:
     """Return whether the bootstrapped EP group uses variable-size eager buffers."""
     return _EAGER
@@ -300,10 +362,12 @@ def ep_finalize() -> None:
     a caller that used ``symm_mem_alloc(use_pool=True)`` does not need a separate
     ``release_symm_mem_pool()`` before destroying the PG.
     """
-    global _BOOTSTRAPPED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS
+    global _BOOTSTRAPPED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS, _SYM_DISPATCH_BUFFERS
+    global _SYM_DISPATCH_VIEW
     if not _BOOTSTRAPPED:
         return
     try:
+        _SYM_DISPATCH_BUFFERS = _SYM_DISPATCH_VIEW = None
         # Deregister pooled symm-mem windows while the group's comm is still valid.
         release_symm_mem_pool()
         tex.ep_finalize()
@@ -1113,6 +1177,82 @@ def _alloc_io(shape, dtype: torch.dtype, device, zero_copy: bool) -> torch.Tenso
         mark_not_offload(t)
         return t
     return torch.empty(*shape, dtype=dtype, device=device)
+
+
+def _get_or_create_dispatch_window(device, quantizer: "Quantizer") -> Optional[MXFP8TensorStorage]:
+    """Symm-mem rowwise storage of one dispatch input quantized by ``quantizer``, or None without
+    symm-mem support. Allocated collectively on first use and shared by every layer and
+    direction, so the EP calls of the group must share one stream."""
+    global _SYM_DISPATCH_BUFFERS
+    from .tensor.mxfp8_tensor import MXFP8Quantizer
+
+    if not isinstance(quantizer, MXFP8Quantizer):
+        raise NotImplementedError(
+            f"The EP dispatch buffers support only MXFP8; got {type(quantizer).__name__}."
+        )
+    if _SYM_DISPATCH_BUFFERS is None:
+        if not tex.ep_zero_copy_supported():
+            return None
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "The EP dispatch window is allocated on first use; run a warmup step before "
+                "CUDA graph capture."
+            )
+
+        shape = (_BOOTSTRAP_SETTINGS["max_tokens_per_rank"], _BOOTSTRAP_SETTINGS["hidden_dim"])
+        data_bytes = round_up_to_nearest_multiple(math.prod(shape), 256)
+        scale_shape = quantizer.get_scale_shape(shape, False)
+        window = symm_mem_alloc(
+            (data_bytes + math.prod(scale_shape),), torch.uint8, _EP_GROUP, device=device
+        )
+        mark_not_offload(window)
+        _SYM_DISPATCH_BUFFERS = _mxfp8_storage(
+            (window[:data_bytes], window[data_bytes:]), shape, quantizer
+        )
+    return _SYM_DISPATCH_BUFFERS
+
+
+def _dispatch_window_view(shape, dtype, quantizer: "MXFP8Quantizer") -> MXFP8TensorStorage:
+    """Storage of an input of ``shape`` and ``dtype`` quantized by the rowwise-only ``quantizer``
+    into the symm-mem dispatch buffers. Kept for the next input of the same shape and dtype."""
+    global _SYM_DISPATCH_VIEW
+    key = (shape, dtype)
+    if _SYM_DISPATCH_VIEW is None or _SYM_DISPATCH_VIEW[0] != key:
+        storage = _mxfp8_storage(_buffers(_SYM_DISPATCH_BUFFERS), shape, quantizer, dtype)
+        _SYM_DISPATCH_VIEW = (key, storage)
+    return _SYM_DISPATCH_VIEW[1]
+
+
+def _mxfp8_storage(
+    buffers, shape, quantizer: "MXFP8Quantizer", fake_dtype=None
+) -> MXFP8TensorStorage:
+    """Rowwise MXFP8 storage of ``shape`` at the start of ``buffers``, a pair of uint8 data and
+    scale buffers, in the layout of ``quantizer``. It holds no quantizer."""
+    data, scales = buffers
+    for name, buf in (("data", data), ("scale", scales)):
+        if buf.dtype != torch.uint8 or not buf.is_contiguous():
+            raise ValueError(f"MXFP8 {name} output buffer must be a contiguous uint8 tensor.")
+    if data.device != scales.device:
+        raise ValueError("MXFP8 data and scale output buffers must be on the same device.")
+    data, scales = data.view(-1), scales.view(-1)
+    scale_shape = quantizer.get_scale_shape(shape, False)
+    if data.numel() < math.prod(shape) or scales.numel() < math.prod(scale_shape):
+        raise ValueError(f"MXFP8 output buffers too small for {tuple(shape)}.")
+    return MXFP8TensorStorage(
+        data[: math.prod(shape)].view(shape),
+        scales[: math.prod(scale_shape)].view(scale_shape),
+        None,
+        None,
+        quantizer.dtype,
+        None,
+        False,
+        fake_dtype=fake_dtype,
+    )
+
+
+def _buffers(storage: MXFP8TensorStorage) -> tuple[torch.Tensor, torch.Tensor]:
+    """The rowwise data and scale buffers of a storage."""
+    return storage._rowwise_data, storage._rowwise_scale_inv
 
 
 def quantize_for_ep(

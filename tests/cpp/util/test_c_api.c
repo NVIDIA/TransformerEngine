@@ -19,6 +19,7 @@
 #include <transformer_engine/cudnn.h>
 #include <transformer_engine/dropout.h>
 #include <transformer_engine/ep.h>
+#include <transformer_engine/ep_gemm.h>
 #include <transformer_engine/fused_attn.h>
 #include <transformer_engine/fused_rope.h>
 #include <transformer_engine/fused_router.h>
@@ -139,7 +140,7 @@ void call_every_c_api_function(void) {
   nvte_ep_initialize(NULL, NULL);
   nvte_ep_shutdown();
   nvte_ep_handle_mem_size(NULL);
-  nvte_ep_prepare(NULL, NULL, NULL, NULL, NULL, NULL);
+  nvte_ep_prepare(NULL, NULL, NULL, NULL, NULL, NULL, NULL);
   nvte_ep_dispatch(NULL, NULL, NULL, window, NULL, window, NULL, window, NULL, window, NULL, NULL);
   nvte_ep_dispatch_v2(NULL, NULL, NULL, window, NULL, window, NULL, window, NULL, window, NULL,
                       NULL);
@@ -151,6 +152,16 @@ void call_every_c_api_function(void) {
   nvte_ep_dispatch_bwd_v2(NULL, NULL, window, NULL, window, NULL, NULL, NULL, NULL);
   nvte_ep_combine_bwd(NULL, NULL, window, NULL, window, NULL, NULL);
   nvte_ep_combine_bwd_v2(NULL, NULL, window, NULL, window, NULL, NULL);
+
+  /* ep_gemm.h */
+  nvte_ep_dispatch_gemm_fwd(NULL, NULL, NULL, window, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                            NULL, NULL, NVTE_EP_ACTIVATION_SWIGLU, NULL, NULL, NULL);
+  nvte_ep_combine_gemm_fwd(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+  nvte_ep_combine_gemm_bwd(NULL, NULL, window, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                           NULL, 0, NULL, NVTE_EP_ACTIVATION_SWIGLU, NULL, NULL, NULL);
+  nvte_ep_dispatch_gemm_bwd(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL,
+                            NULL, NULL, NULL);
+  nvte_ep_overlap_workspace_size(0, 0, 0, 0, 0, 0, NULL, NULL);
 
   /* fused_attn.h */
   nvte_get_qkv_layout_group(0);

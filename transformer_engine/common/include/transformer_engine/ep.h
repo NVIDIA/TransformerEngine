@@ -60,14 +60,18 @@ typedef struct {
    *  by NVTECommWindow handles and transfer in place (no staging copies);
    *  0 (default) = staged. */
   int zero_copy;
-  /*! Per-token top-k; sizes NCCL EP internal buffers. Required in eager mode
-   *  (max_recv_tokens_per_rank == 0); 0 = unset. */
+  /*! Upper bound on the per-layer top_k; sizes NCCL EP internal buffers. Required in eager
+   *  mode (max_recv_tokens_per_rank == 0); 0 = unset, which skips the bound check. */
   int num_topk;
   /*! Recv overflow policy. Nonzero drops tokens past max_recv_tokens_per_rank
    *  and continues; 0 (default) traps. Not supported in eager mode. */
   int drop_on_overflow;
-  /*! Nonzero makes EP dispatch/combine outputs deterministic; 0 (default) allows faster
-   *  nondeterministic ordering. */
+  /*! Nonzero makes EP outputs reproducible: group creation uses the scan metadata exchange,
+   *  which fixes the token delivery order, and nvte_ep_combine_gemm_bwd writes the routing-weight
+   *  gradient in a fixed summation order, at the cost of a scratch of one FP32 slot per row and
+   *  output tile and a reduce kernel. 0 (default) allows faster nondeterministic ordering and
+   *  adds the gradient atomically. The deterministic gradient errors on a GEMM kernel that has
+   *  no such mode; it never falls back. */
   int deterministic;
   /*! SM budget of the forward dispatch NCCL EP kernels: nvte_ep_dispatch(_v2),
    *  nvte_ep_prepare_and_dispatch. 0 (default) leaves it to NCCL EP. */
@@ -103,6 +107,8 @@ typedef struct {
   /*! topk_idx dtype used at prepare (kNVTEInt32 or kNVTEInt64). Read only by the
    *  per-step ops. */
   NVTEDType topk_idx_dtype;
+  /*! Padding of the base layout, ignored. */
+  int reserved;
 } NVTEEpLayerConfig;
 
 /* Zero-init a config with struct_size set to the current layout:
@@ -162,12 +168,16 @@ size_t nvte_ep_handle_mem_size(const NVTEEpLayerConfig* layer_cfg);
  *  \param[out]    recv_tokens_per_expert     [num_local_experts] int32/int64 counts.
  *  \param[out]    total_recv_tokens_per_rank Optional [1] int32/int64 scalar: padded
  *                                            recv-slot total for this rank. May be null.
+ *  \param[out]    expert_offsets             Optional [num_local_experts] int32/int64 padded
+ *                                            start row of each expert. May be null.
  *  \param[in]     layer_cfg                  Per-call layer configuration (struct_size set).
  *  \param[in]     stream                     CUDA stream.
+ *
+ *  The int outputs share one dtype.
  */
 void nvte_ep_prepare(NVTETensor handle_mem, NVTETensor topk_idx, NVTETensor recv_tokens_per_expert,
-                     NVTETensor total_recv_tokens_per_rank, const NVTEEpLayerConfig* layer_cfg,
-                     cudaStream_t stream);
+                     NVTETensor total_recv_tokens_per_rank, NVTETensor expert_offsets,
+                     const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
 
 /*! \brief Dispatch tokens (and routing weights) to expert ranks.
  *
@@ -238,7 +248,7 @@ static inline void nvte_ep_dispatch_v2(NVTETensor handle_mem, NVTETensor topk_id
  *  \param[out]    recv_topk_weights      [recv_T] float32 per-slot weights.
  *  \param[in]     recv_topk_weights_win  Optional symmem window for recv_topk_weights.
  *  \param[out]    recv_tokens_per_expert [num_local_experts] int32/int64 counts.
- *  \param[out]    total_recv_tokens_per_rank Optional [1] int32/int64 scalar recv total. May be null.
+ *  \param[out]    total_recv_tokens_per_rank [1] int32/int64 scalar recv total, or null.
  *  \param[in]     layer_cfg              Per-call layer configuration (struct_size set).
  *  \param[in]     stream                 CUDA stream.
  */

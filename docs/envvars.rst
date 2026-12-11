@@ -154,6 +154,28 @@ General
                  ``WARN`` emits a warning explaining why CuTeDSL kernels are unavailable and falls back to CUDA kernels. ``ERROR`` raises an error and fails instead.
                  Only effective when the CuTeDSL backend is enabled (see :envvar:`NVTE_ENABLE_CUTEDSL_BACKEND`).
 
+.. envvar:: NVTE_MOE_OVERLAP
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Set to ``1`` to run a dispatch, grouped MLP and combine sequence as one op that
+                 overlaps the NCCL EP communication with the expert GEMMs. Requires an SM 10.0,
+                 10.3 or 10.7 GPU, ``nvidia-cudnn-frontend`` 1.35.0 or newer and the CuTeDSL
+                 backend (see :envvar:`NVTE_ENABLE_CUTEDSL_BACKEND`). A sequence that cannot run
+                 fused warns with the reason and runs unfused; set
+                 :envvar:`NVTE_MOE_OVERLAP_STRICT` to ``1`` to raise instead. The fused op raises
+                 under process-wide deterministic mode (``NVTE_ALLOW_NONDETERMINISTIC_ALGO=0`` or
+                 ``torch.use_deterministic_algorithms(True)``); for reproducible results, bootstrap
+                 EP with ``deterministic=True``.
+
+.. envvar:: NVTE_MOE_OVERLAP_STRICT
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: With :envvar:`NVTE_MOE_OVERLAP` set to ``1``, raise an error naming the reason
+                 when a dispatch, grouped MLP and combine sequence cannot run fused, instead of
+                 warning and running it unfused.
+
 .. envvar:: NVTE_GROUPED_TENSOR_HANDLE_POOL_SIZE_MB
 
    :Type: ``int`` (positive integer)
@@ -606,7 +628,7 @@ JAX-Specific Variables
 
    :Type: ``int`` (0 or 1)
    :Default: ``0``
-   :Description: Use the fused prepare + dispatch path for expert parallelism (NCCL EP count mode) instead of separate prepare and dispatch calls. Supported only when EP stays within a single NVLink domain, and the received row order within an expert block may differ from the unfused path. In JAX the value is latched on first use.
+   :Description: Use the fused prepare + dispatch path for expert parallelism (NCCL EP count mode) instead of separate prepare and dispatch calls. Supported only when EP stays within a single NVLink domain, and the received row order within an expert block may differ from the unfused path. A deterministic EP group always uses separate calls. In JAX the value is latched on first use.
 
 JAX Triton Extensions
 ^^^^^^^^^^^^^^^^^^^^^

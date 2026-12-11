@@ -467,6 +467,14 @@ def _load_tvm_ffi_library() -> bool:
         return False
 
 
+_EP_GEMM_BACKENDS_REGISTERED = False
+
+
+def ep_gemm_backends_registered() -> bool:
+    """Whether the EP grouped GEMM CuTeDSL backends were registered at import."""
+    return _EP_GEMM_BACKENDS_REGISTERED
+
+
 @functools.lru_cache(maxsize=None)
 def _register_cutedsl_backends() -> bool:
     """
@@ -478,7 +486,9 @@ def _register_cutedsl_backends() -> bool:
     try:
         from transformer_engine.common import CuTeDSL
 
-        CuTeDSL.register_cutedsl_backends()
+        ep_registered = CuTeDSL.register_cutedsl_backends()
+        global _EP_GEMM_BACKENDS_REGISTERED  # pylint: disable=global-statement
+        _EP_GEMM_BACKENDS_REGISTERED = ep_registered
         return True
     except Exception as e:  # pylint: disable=broad-exception-caught
         logging.warning(
@@ -493,6 +503,36 @@ def _register_cutedsl_backends() -> bool:
 def _load_core_library():
     """Load shared library with Transformer Engine C extensions"""
     return ctypes.CDLL(_get_shared_object_file("core"), mode=ctypes.RTLD_GLOBAL | os.RTLD_LAZY)
+
+
+# Minimum nvidia-cudnn-frontend for the MoE overlap GEMM kernels.
+MOE_OVERLAP_MIN_CUDNN_FRONTEND = "1.35.0"
+
+
+# Minimum nvidia-cudnn-frontend whose dispatch GLU and dGLU GEMM kernels take
+# ``producer_is_pdl_primary``; older releases release their PDL dependents early without it.
+PDL_PRIMARY_MIN_CUDNN_FRONTEND = "1.36.0"
+
+
+@functools.lru_cache(maxsize=None)
+def _cudnn_frontend_at_least(minimum: str) -> bool:
+    """Whether nvidia-cudnn-frontend is installed at version ``minimum`` or newer."""
+    from packaging.version import Version  # pylint: disable=import-outside-toplevel
+
+    try:
+        return Version(version("nvidia-cudnn-frontend")) >= Version(minimum)
+    except PackageNotFoundError:
+        return False
+
+
+def cudnn_frontend_supports_moe_overlap() -> bool:
+    """Whether nvidia-cudnn-frontend is at least ``MOE_OVERLAP_MIN_CUDNN_FRONTEND``."""
+    return _cudnn_frontend_at_least(MOE_OVERLAP_MIN_CUDNN_FRONTEND)
+
+
+def cudnn_frontend_supports_pdl_primary() -> bool:
+    """Whether nvidia-cudnn-frontend is at least ``PDL_PRIMARY_MIN_CUDNN_FRONTEND``."""
+    return _cudnn_frontend_at_least(PDL_PRIMARY_MIN_CUDNN_FRONTEND)
 
 
 if "NVTE_PROJECT_BUILDING" not in os.environ or bool(int(os.getenv("NVTE_RELEASE_BUILD", "0"))):

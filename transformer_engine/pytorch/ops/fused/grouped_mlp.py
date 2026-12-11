@@ -860,38 +860,15 @@ def _cudnn_compute_wgrad(
         )
 
 
-def _compute_grad_params(
-    fc_op,
-    ctx,
-    num_groups,
-    weight_shape,
-    grouped_x,
-    grouped_dy,
-    dtype,
-    device,
-    bias_grads,
-    bias_grad_packed,
-    label="",
-    *,
-    cudnn_wgrad_kernel_fn,
-    use_nvfp4,
-    data_dtype,
-    scale_view_dtype,
-    sf_vec_size,
-    offsets,
-    use_dense_single_group,
-    wgrad_gemm_fn_factory=None,
-):
-    """Compute weight gradients and build grad_params for a GroupedLinear layer.
-    Returns the grad_params list in parameter registration order.
+def _prepare_weight_grad(fc_op, ctx, dtype, device, label=""):
+    """Select the wgrad destination without launching a GEMM or marking it accumulated.
 
-    ``wgrad_gemm_fn_factory``, if given, replaces the wgrad GEMM chosen below. It is
-    called as ``factory(accumulate)`` with the flag decided here and returns
-    ``fn(grouped_x, grouped_dy, wgrad_output)``. The BF16 fused grouped MLP uses it
-    for its unquantized cuDNN wgrad.
+    Return the GEMM output (a GroupedTensor or per-expert list), its tensor views
+    in weight registration order, and whether the GEMM should accumulate.
+    Frozen weights return no output and a list of None placeholders.
     """
-
-    # Allocate grad buffers, determine accumulate flag.
+    num_groups = fc_op.num_groups
+    weight_shape = (fc_op.out_features, fc_op.in_features)
     accumulate_into_main_grad = False
     grouped_wgrad = None
     wgrad_output = None
@@ -899,7 +876,7 @@ def _compute_grad_params(
     weights = fc_op._get_weight_tensors()
     is_dist_weight = is_distributed_weight(weights[0])
     if fc_op.single_grouped_weight:
-        w_list = [None]
+        weight_grads = [None]
         if ctx.weight_requires_grad:
             if fc_op._accumulate_into_main_grad:
                 # Main-grad fusion: GEMM writes directly into ``main_grad``.
@@ -928,14 +905,16 @@ def _compute_grad_params(
                     dtype=wgrad_dtype,
                 )
             wgrad_output = grouped_wgrad
-            w_list = [grouped_wgrad.rowwise_data.view(num_groups, *weight_shape)]
+            weight_grads = [grouped_wgrad.rowwise_data.view(num_groups, *weight_shape)]
     else:
-        w_list = [None] * num_groups
+        weight_grads = [None] * num_groups
         if ctx.weight_requires_grad:
             # Distributed weight: the GEMM produces full-sized wgrads but main_grad is sharded,
             # so use a full-sized scratch buffer (the reduce-scatter below lands it in main_grad).
             if fc_op._accumulate_into_main_grad and not is_dist_weight:
-                w_list = [get_main_grad_from_param(w, op_label=op_label) for w in weights]
+                weight_grads = [
+                    get_main_grad_from_param(weight, op_label=op_label) for weight in weights
+                ]
                 accumulate_into_main_grad = get_accumulate_flag_in_param(weights[0])
             else:
                 wgrad_packed = torch.empty(
@@ -944,18 +923,86 @@ def _compute_grad_params(
                     dtype=weight_grad_dtype(weights, dtype),
                     device=device,
                 )
-                w_list = [wgrad_packed[i] for i in range(num_groups)]
-            wgrad_output = w_list
+                weight_grads = [wgrad_packed[group_idx] for group_idx in range(num_groups)]
+            wgrad_output = weight_grads
+
+    return wgrad_output, weight_grads, accumulate_into_main_grad
+
+
+def _postprocess_param_grads(
+    fc_op, ctx, weight_grads, bias_grads=None, bias_grad_packed=None, *, delay_wgrad=False
+):
+    """Finalize wgrads after launch or enqueue, then return grads in registration order.
+
+    Distributed wgrads must be computed before finalization. Main-grad and delayed
+    paths return None for weights so autograd does not accumulate them again.
+    """
+    if ctx.weight_requires_grad:
+        weights = fc_op._get_weight_tensors()
+        is_dist_weight = is_distributed_weight(weights[0])
+        if is_dist_weight and not delay_wgrad:
+            finalize_weight_grads(weights, weight_grads)
+        if fc_op._accumulate_into_main_grad or is_dist_weight:
+            weight_grads = mark_wgrads_accumulated(weights)
+        elif delay_wgrad:
+            weight_grads = [None] * len(weight_grads)
+
+    if not fc_op.has_bias:
+        return weight_grads
+
+    if fc_op.single_grouped_bias:
+        return weight_grads + [bias_grad_packed]
+
+    bias_list = bias_grads if bias_grads is not None else [None] * fc_op.num_groups
+    if fc_op.single_grouped_weight:
+        return bias_list + weight_grads
+    return weight_grads + bias_list
+
+
+def _compute_grad_params(
+    fc_op,
+    ctx,
+    num_groups,
+    weight_shape,
+    grouped_x,
+    grouped_dy,
+    dtype,
+    device,
+    bias_grads,
+    bias_grad_packed,
+    label="",
+    *,
+    cudnn_wgrad_kernel_fn,
+    use_nvfp4,
+    data_dtype,
+    scale_view_dtype,
+    sf_vec_size,
+    offsets,
+    use_dense_single_group,
+):
+    """Prepare, compute or defer wgrad, and return grads in parameter registration order."""
+    wgrad_output, weight_grads, accumulate_into_main_grad = _prepare_weight_grad(
+        fc_op, ctx, dtype, device, label
+    )
+    delay_wgrad = False
 
     if ctx.weight_requires_grad:
         # Launch or defer the GEMM
-        delay_wgrad = fc_op.wgrad_store is not None and fc_op.wgrad_store.delay_wgrad_compute()
-        if is_dist_weight and delay_wgrad:
+        delay_wgrad = fc_op.need_backward_dw()
+        if delay_wgrad and fc_op._is_distributed_weight():
             raise RuntimeError(
                 "distributed-weight fused grouped-MLP requires delay_wgrad_compute=False."
             )
-        if wgrad_gemm_fn_factory is not None:
-            gemm_fn = wgrad_gemm_fn_factory(accumulate_into_main_grad)
+        if data_dtype == torch.bfloat16:
+            gemm_fn = functools.partial(
+                _bf16_cudnn_wgrad,
+                weight_shape=weight_shape,
+                offsets=offsets,
+                accumulate=accumulate_into_main_grad,
+                wgrad_kernel_fn=cudnn_wgrad_kernel_fn,
+                single_grouped_weight=fc_op.single_grouped_weight,
+                num_groups=num_groups,
+            )
         elif (
             use_dense_single_group
             and isinstance(grouped_x, (GroupedTensor, GroupedTensorStorage))
@@ -993,29 +1040,10 @@ def _compute_grad_params(
             fc_op.wgrad_store.put([grouped_x, grouped_dy, wgrad_output], gemm_fn)
         else:
             gemm_fn(grouped_x, grouped_dy, wgrad_output)
-            # Distributed weight: reduce-scatter the wgrads into main_grad.
-            # The returned grads are discarded after finalization writes main_grad.
-            if is_dist_weight:
-                finalize_weight_grads(weights, w_list)
 
-        # Return None after wgrad fusion or distributed-weight reduce-scatter has
-        # written main_grad, so autograd does not accumulate a second grad.
-        if fc_op._accumulate_into_main_grad or is_dist_weight:
-            w_list = mark_wgrads_accumulated(weights)
-        elif delay_wgrad:
-            w_list = [None] if fc_op.single_grouped_weight else [None] * num_groups
-
-    # Assemble grad_params in parameter registration order.
-    if not fc_op.has_bias:
-        return w_list
-
-    if fc_op.single_grouped_bias:
-        return w_list + [bias_grad_packed]
-
-    bias_list = bias_grads if bias_grads is not None else [None] * num_groups
-    if fc_op.single_grouped_weight:
-        return bias_list + w_list
-    return w_list + bias_list
+    return _postprocess_param_grads(
+        fc_op, ctx, weight_grads, bias_grads, bias_grad_packed, delay_wgrad=delay_wgrad
+    )
 
 
 def is_glu_activation(activation_op) -> bool:
@@ -3630,37 +3658,6 @@ def _bf16_dgrad_weight_kwargs(
     }
 
 
-def _bf16_wgrad_fn_factory(
-    *,
-    weight_shape: tuple[int, int],
-    offsets: torch.Tensor,
-    wgrad_kernel_fn: Callable,
-    single_grouped_weight: bool,
-    num_groups: int,
-    current_stream=None,
-) -> Callable[[bool], Callable]:
-    """Build the ``factory(accumulate) -> gemm_fn`` that ``_compute_grad_params`` expects.
-
-    ``accumulate`` is decided by the shared main_grad logic, so it is not bound here.
-    Leaving ``current_stream`` unset resolves the stream when the GEMM runs, as in
-    ``_cudnn_compute_wgrad``, so a delayed wgrad runs on the ``backward_dw()`` stream.
-    """
-
-    def factory(accumulate: bool) -> Callable:
-        return functools.partial(
-            _bf16_cudnn_wgrad,
-            weight_shape=weight_shape,
-            offsets=offsets,
-            accumulate=accumulate,
-            wgrad_kernel_fn=wgrad_kernel_fn,
-            single_grouped_weight=single_grouped_weight,
-            num_groups=num_groups,
-            current_stream=current_stream,
-        )
-
-    return factory
-
-
 def _bf16_packed_wgrad_buffer(
     wgrad_output: list[torch.Tensor], num_groups: int, weight_shape: tuple[int, int]
 ) -> Optional[torch.Tensor]:
@@ -4322,13 +4319,6 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
             sf_vec_size=None,
             offsets=wgrad_offsets,
             use_dense_single_group=False,
-            wgrad_gemm_fn_factory=_bf16_wgrad_fn_factory(
-                weight_shape=fc2_weight_shape,
-                offsets=wgrad_offsets,
-                wgrad_kernel_fn=wgrad_kernel_fn,
-                single_grouped_weight=fc2_op.single_grouped_weight,
-                num_groups=num_groups,
-            ),
         )
 
         # FC1 dgrad.
@@ -4375,13 +4365,6 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
             sf_vec_size=None,
             offsets=wgrad_offsets,
             use_dense_single_group=False,
-            wgrad_gemm_fn_factory=_bf16_wgrad_fn_factory(
-                weight_shape=fc1_weight_shape,
-                offsets=wgrad_offsets,
-                wgrad_kernel_fn=wgrad_kernel_fn,
-                single_grouped_weight=fc1_op.single_grouped_weight,
-                num_groups=num_groups,
-            ),
         )
 
         # Free saved activations unless a delayed wgrad still needs them.
