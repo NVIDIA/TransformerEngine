@@ -1110,10 +1110,11 @@ py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::o
     // The prepare writes the total straight into the pinned host tensor (UVA), so waiting for the
     // event makes it host-readable with no copy. The event wait releases the GIL.
     counts_ready.attr("synchronize")();
-    // total_recv_tokens is the padded per-expert total, which the dropless ceiling bounds.
+    // total_recv_tokens is the already padded per-expert total, which the dropless ceiling bounds.
+    // Only a rank receiving zero tokens needs the one-tile floor.
     const int64_t total = *total_recv_tokens.data_ptr<int64_t>();
     const int64_t align = dispatch_output_per_expert_alignment;
-    rows = std::max<int64_t>((total + align - 1) / align, 1) * align;
+    rows = std::max<int64_t>(total, align);
   }
   const at::Device device = tokens_per_expert.device();
   py::object recv_tokens = empty_operand(recv_quantizer, rows, hidden, device);
