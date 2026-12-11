@@ -11,7 +11,7 @@ specialized kernel is eligible for to that kernel and falls back to this one oth
 from typing import Optional
 
 import cutlass
-from cutlass import cute
+from cutlass import cute, pipeline
 from cutlass import (
     BFloat16,
     Float8E4M3FN,
@@ -19,6 +19,7 @@ from cutlass import (
     Int32,
     Int64,
     Uint8,
+    Uint16,
     Uint32,
     Uint64,
 )
@@ -183,6 +184,17 @@ def rowwise_tile(
             sO_thread[pack] = out
 
 
+def aligned_pieces(nbytes: int):
+    """Split nbytes from a 4-byte aligned address into (offset, size) stores of 4, 2 and 1
+    bytes, each aligned to its size."""
+    pieces, offset = [], 0
+    for size in (4, 2, 1):
+        if nbytes - offset >= size:
+            pieces.append((offset, size))
+            offset += size
+    return pieces
+
+
 @cute.jit
 def colwise_tile(
     sX_tile: cute.Tensor,  # (TILE, TILE) bf16 SMEM input tile
@@ -225,9 +237,6 @@ def colwise_tile(
         cute.make_layout((2, 1)),
     )
     # The block row is staggered by warp, so consecutive lanes read different SMEM rows.
-    # TODO(kainingz): also start each thread at a different value (V0 or V8 of the output, and
-    # likewise for the scales) to remove the remaining bank conflicts, if the extra
-    # instructions pay off.
     tidx_remap = lane + pairs_per_row * ((lane // 2 + warp) % blocks)
     sX_thread = cute.composition(cute.recast_tensor(sX_tile, Uint32), tv_in)[tidx_remap, None]
     sO_thread = cute.composition(cute.recast_tensor(sO_tile, Int64), tv_out)[tidx_remap, None]
@@ -308,8 +317,8 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
 
     Each thread block processes a CHUNK_DIM_Y x CHUNK_DIM_X _chunk_ of the input tensor as a grid
     of TILE_DIM x TILE_DIM _tiles_, walked sequentially with PREFETCH_STAGES tiles in flight
-    beyond the current one: TMA loads a tile to SMEM, the CTA quantizes it into staged SMEM
-    output buffers, and TMA stores those while the next tile loads.
+    beyond the current one: TMA loads a tile to SMEM through a PipelineTmaAsync, the CTA
+    quantizes it into staged SMEM output buffers, and TMA stores those while the next tile loads.
 
     The thread arrangements are the CUDA kernel's. Rowwise, a thread owns one whole scaling
     block (16 row-adjacent elements) per iteration, making the block amax an intra-thread
@@ -326,6 +335,7 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
 
     # Derived tiling constants (names follow the CUDA kernel).
     NUM_BUFFERS = PREFETCH_STAGES + 1  # 2
+    NUM_WARPS = THREADS // 32
     STAGES_Y = CHUNK_DIM_Y // TILE_DIM  # 2
     STAGES_X = CHUNK_DIM_X // TILE_DIM  # 2
     STAGES = STAGES_Y * STAGES_X  # 4
@@ -495,7 +505,8 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
 
             @cute.struct
             class SharedStorage:  # pylint: disable=missing-class-docstring
-                mbar_storage: cute.struct.MemRange[cute.Int64, self.NUM_BUFFERS]
+                # Full and empty mbarriers of the input pipeline.
+                mbar_storage: cute.struct.MemRange[cute.Int64, 2 * self.NUM_BUFFERS]
                 sX: cute.struct.Align[
                     cute.struct.MemRange[BFloat16, TILE * TILE * self.NUM_BUFFERS], 128
                 ]
@@ -518,7 +529,8 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
 
             @cute.struct
             class SharedStorage:  # pylint: disable=missing-class-docstring
-                mbar_storage: cute.struct.MemRange[cute.Int64, self.NUM_BUFFERS]
+                # Full and empty mbarriers of the input pipeline.
+                mbar_storage: cute.struct.MemRange[cute.Int64, 2 * self.NUM_BUFFERS]
                 sX: cute.struct.Align[
                     cute.struct.MemRange[BFloat16, TILE * TILE * self.NUM_BUFFERS], 128
                 ]
@@ -593,31 +605,27 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         if warp_idx == 0:
             cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_in)
 
-        # Initialize mbarriers for TMA G2S input tensor copy
-        mbar = storage.mbar_storage.data_ptr()
-        if warp_idx == 0:
-            with cute.arch.elect_one():
-                for b in cutlass.range_constexpr(self.NUM_BUFFERS):
-                    cute.arch.mbarrier_init(mbar + b, 1)
-                # release mbarrier_init from elected thread to all threads in cluster (here: CTA)
-                cute.arch.mbarrier_init_fence()
-        cute.arch.sync_threads()  # acquire mbarrier_init by CTA (cluster)
+        # Input pipeline: warp 0 loads tiles by TMA into the NUM_BUFFERS input buffers, and every
+        # warp consumes them. create() initializes the mbarriers and syncs the CTA.
+        input_pipeline = pipeline.PipelineTmaAsync.create(
+            barrier_storage=storage.mbar_storage.data_ptr(),
+            num_stages=self.NUM_BUFFERS,
+            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
+            consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, self.NUM_WARPS),
+            tx_count=TILE * TILE * 2,  # each load is a TILE x TILE x bf16 (2 bytes) tile
+        )
+        producer_state = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Producer, self.NUM_BUFFERS
+        )
+        consumer_state = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Consumer, self.NUM_BUFFERS
+        )
 
-        # Prefetch NUM_BUFFERS=PREFETCH_STAGES tiles + the first tile to process
-        tx_count = TILE * TILE * 2  # each load is a TILE x TILE x bf16 (2 bytes) tile
+        # Fill the pipeline: the first tile to process plus PREFETCH_STAGES more.
         if warp_idx == 0:
             for s in cutlass.range_constexpr(self.NUM_BUFFERS):
-                tile_coord = (
-                    bidy * self.STAGES_Y + s // self.STAGES_X,
-                    bidx * self.STAGES_X + s % self.STAGES_X,
-                )
-                with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive_and_expect_tx(mbar + s, tx_count)
-                cute.copy(
-                    tma_atom_in,
-                    tXgX[(None, tile_coord)],
-                    tXsX[(None, s)],
-                    tma_bar_ptr=mbar + s,
+                producer_state = self.load_tile(
+                    input_pipeline, producer_state, tma_atom_in, tXgX, tXsX, bidx, bidy, s
                 )
 
         # Compute global encode scales from supplied amax
@@ -651,11 +659,10 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         for stage in cutlass.range_constexpr(self.STAGES):
             stage_y = stage // self.STAGES_X
             stage_x = stage % self.STAGES_X
-            parity = (stage // self.NUM_BUFFERS) % 2
-            buf = stage % self.NUM_BUFFERS
 
-            # Wait for TMA G2S tile load to complete
-            cute.arch.mbarrier_wait(mbar + buf, parity)
+            # Wait for this tile's load; its input buffer also indexes the staged outputs.
+            input_pipeline.consumer_wait(consumer_state)
+            buf = consumer_state.index
 
             # This stage's input tile, its staged outputs, and its tiles of the chunk's scales.
             sX_tile = sX[(None, None), buf]
@@ -688,6 +695,11 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
                     USE_FAST_MATH=cfg.USE_FAST_MATH,
                     USE_STOCHASTIC_ROUNDING=cfg.USE_STOCHASTIC_ROUNDING,
                 )
+
+            # This warp is done reading the input buffer. Released before the syncthreads
+            # below, so the refill's producer_acquire never waits.
+            input_pipeline.consumer_release(consumer_state)
+            consumer_state.advance()
 
             # Make the SMEM output writes visible to the TMA async proxy. The dedicated
             # fence.proxy.async.shared::cta, not the far costlier generic membar
@@ -728,21 +740,17 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
                     )
                 cute.arch.cp_async_bulk_commit_group()
 
-                # Refill the buffer this stage just consumed: every thread's reads of it
-                # finished before the syncthreads above.
+                # Refill the input buffer this stage just released.
                 if cutlass.const_expr(stage + self.NUM_BUFFERS < self.STAGES):
-                    next_stage = stage + self.NUM_BUFFERS
-                    tile_coord = (
-                        bidy * self.STAGES_Y + next_stage // self.STAGES_X,
-                        bidx * self.STAGES_X + next_stage % self.STAGES_X,
-                    )
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive_and_expect_tx(mbar + buf, tx_count)
-                    cute.copy(
+                    producer_state = self.load_tile(
+                        input_pipeline,
+                        producer_state,
                         tma_atom_in,
-                        tXgX[(None, tile_coord)],
-                        tXsX[(None, buf)],
-                        tma_bar_ptr=mbar + buf,
+                        tXgX,
+                        tXsX,
+                        bidx,
+                        bidy,
+                        stage + self.NUM_BUFFERS,
                     )
 
         ## Epilogue: flush the chunk's staged scales with predicated stores. The last stage's
@@ -773,6 +781,36 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         cute.arch.cp_async_bulk_wait_group(0, read=False)
 
     @cute.jit
+    def load_tile(
+        self,
+        input_pipeline: pipeline.PipelineTmaAsync,
+        producer_state: pipeline.PipelineState,
+        tma_atom_in: cute.CopyAtom,
+        tXgX: cute.Tensor,  # TMA-partitioned GMEM input tiles
+        tXsX: cute.Tensor,  # TMA-partitioned SMEM input buffers
+        bidx: Int32,
+        bidy: Int32,
+        stage: cutlass.Constexpr[int],  # chunk-relative tile index
+    ):
+        """Load one tile of this CTA's chunk into the next free input buffer (warp 0 only).
+        Returns the advanced producer state, which the caller rebinds so the DSL carries it out of
+        the warp-0 branch."""
+        input_pipeline.producer_acquire(producer_state)
+        tile_coord = (
+            bidy * self.STAGES_Y + stage // self.STAGES_X,
+            bidx * self.STAGES_X + stage % self.STAGES_X,
+        )
+        cute.copy(
+            tma_atom_in,
+            tXgX[(None, tile_coord)],
+            tXsX[(None, producer_state.index)],
+            tma_bar_ptr=input_pipeline.producer_get_barrier(producer_state),
+        )
+        input_pipeline.producer_commit(producer_state)
+        producer_state.advance()
+        return producer_state
+
+    @cute.jit
     def flush_scales(
         self,
         sS: cute.Tensor,  # (CHUNK, SCALES_PER_CHUNK) e4m3 SMEM staged scales for the whole chunk
@@ -783,10 +821,9 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         """Write one chunk's staged scale bytes out, one row per thread, predicated against the
         input's real extents: the padding region of the scale tensors is left untouched and
         rows/columns past the input's edge are skipped, like the CUDA kernel's Vec-based scale
-        store. An interior chunk takes the vectorized path -- one 8-byte SMEM read and a
-        vectorized gmem store (the padded scale stride only guarantees 4-byte alignment) --
-        since the elementwise fallback's divergent byte stores are what an unoptimized epilogue
-        spends most of the kernel's stalls on."""
+        store. Each row is one 8-byte SMEM read and the widest gmem stores its alignment allows:
+        the padded scale stride only guarantees 4 bytes, and scattered narrow stores are what an
+        unoptimized epilogue spends most of the kernel's stalls on."""
         tidx, _, _ = cute.arch.thread_idx()
         frg = cute.make_rmem_tensor(cute.size(sS, mode=[1]), Float8E4M3FN)
         cute.autovec_copy(sS[tidx, None], frg)
@@ -795,14 +832,36 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         gS_row = cute.make_tensor(
             cute.domain_offset(cS_row[0], mS).iterator, cute.make_layout(cute.size(frg))
         )
-        row, _ = cS_row[0]
+        row, col = cS_row[0]
         if row < valid[0]:
-            if cute.elem_less(cS_row[cute.size(frg) - 1], valid):  # the whole row holds scales
-                # TODO(kainingz): store all 8 bytes at once where the padded scale stride allows
-                # it (CuTe needs that divisibility proven), and vectorize the partial chunk
-                # below, whose length is a runtime value.
-                cute.autovec_copy(frg, gS_row)
+            addr = gS_row.iterator.toint()
+            count = valid[1] - col  # scales in this row; the chunk's last column may be partial
+            if count >= cute.size(frg):
+                if addr % 8 == 0:
+                    self.store_scale_bytes(frg, addr, 0, 8)
+                else:
+                    self.store_scale_bytes(frg, addr, 0, 4)
+                    self.store_scale_bytes(frg, addr, 4, 4)
             else:
-                for c in cutlass.range_constexpr(cute.size(frg)):
-                    if cute.elem_less(cS_row[c], valid):
-                        gS_row[c] = frg[c]
+                # The row start is 4-byte aligned, so split the runtime count into aligned
+                # 4/2/1-byte pieces, one branch per possible count.
+                for k in cutlass.range_constexpr(1, cute.size(frg)):
+                    if count == k:
+                        for offset, size in aligned_pieces(k):
+                            self.store_scale_bytes(frg, addr, offset, size)
+
+    @cute.jit
+    def store_scale_bytes(
+        self,
+        frg: cute.Tensor,  # (8,) e4m3 register scales of one row
+        addr: Int64,  # gmem address of the row's first scale
+        offset: cutlass.Constexpr[int],  # first byte to store; a multiple of size
+        size: cutlass.Constexpr[int],  # bytes to store with one instruction: 1, 2, 4 or 8
+    ):
+        """Store frg[offset : offset + size] with a single size-byte gmem store."""
+        dtype = {1: Uint8, 2: Uint16, 4: Uint32, 8: Uint64}[size]
+        dst = cute.make_tensor(
+            cute.make_ptr(dtype, addr + offset, cute.AddressSpace.gmem, assumed_align=size),
+            cute.make_layout(1),
+        )
+        dst[0] = cute.recast_tensor(frg, dtype)[offset // size]

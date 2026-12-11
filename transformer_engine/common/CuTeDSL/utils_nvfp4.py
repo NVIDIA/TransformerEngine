@@ -359,6 +359,23 @@ def thread_tile(tensor: cute.Tensor, tiler, tv_layout: cute.Layout, tile, tidx) 
     return cute.composition(cute.local_tile(tensor, tiler, tile), tv_layout)[tidx, None]
 
 
+def make_raked_layout_tv(thr_shape, val_shape):
+    """make_layout_tv of row-major thr_shape and val_shape, with each warp's thread rows taking
+    interleaved rows so that a warp load reads adjacent rows. Returns the tiler, the TV layout and
+    the (rows, columns) box one thread's values span, which bounds checks must use."""
+    (thr_rows, thr_cols), (val_rows, val_cols) = thr_shape, val_shape
+    assert cute.arch.WARP_SIZE % thr_cols == 0, "a warp must span whole thread rows"
+    warp_rows = cute.arch.WARP_SIZE // thr_cols
+    assert thr_rows % warp_rows == 0, "the threads must form whole warps"
+    tiler, tv = cute.make_layout_tv(row_major(thr_shape), row_major(val_shape))
+    band = val_rows * warp_rows  # rows a warp owns, in both layouts
+    perm = cute.make_layout(
+        ((val_rows, warp_rows, tiler[0] // band), tiler[1]),
+        stride=((warp_rows, 1, band), tiler[0]),
+    )
+    return tiler, cute.composition(perm, tv), ((val_rows - 1) * warp_rows + 1, val_cols)
+
+
 def with_int32_row_stride(tensor: cute.Tensor, divby: int = 1) -> cute.Tensor:
     """A row-major 2D tensor with a 32-bit row stride, known to be a multiple of divby, so its
     offsets take 32-bit math. Every element offset of tensor must fit in an Int32."""
