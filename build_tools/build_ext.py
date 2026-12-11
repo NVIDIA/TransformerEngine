@@ -260,9 +260,9 @@ def get_build_ext(
                         elif isinstance(cflags, dict):
                             cflags = cflags["cxx"]
 
-                        # Append -std=c++17 if not already in flags
+                        # Append -std=c++20 if not already in flags
                         if not any(flag.startswith("-std=") for flag in cflags):
-                            cflags.append("-std=c++17")
+                            cflags.append("-std=c++20")
 
                         return original_compile_fn(obj, src, ext, cc_args, cflags, pp_opts)
 

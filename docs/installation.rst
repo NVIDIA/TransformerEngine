@@ -11,12 +11,13 @@ Prerequisites
 .. |driver link| replace:: NVIDIA Driver
 .. _driver link: https://www.nvidia.com/drivers
 
-1. Linux x86_64
-2. `CUDA 12.1+ (12.8+ for Blackwell support) <https://developer.nvidia.com/cuda-downloads>`__
-3. |driver link|_ supporting CUDA 12.1 or later.
-4. `cuDNN 9.18.1 <https://developer.nvidia.com/cudnn>`__ or later.
-5. `cuDNN Frontend 1.33.0 <https://pypi.org/project/nvidia-cudnn-frontend/>`__ or later.
-6. `apache-tvm-ffi 0.1.12 <https://pypi.org/project/apache-tvm-ffi/>`__ or later.
+1. Linux
+2. A C++ compiler with C++20 support
+3. `CUDA 12.1+ (12.8+ for Blackwell support) <https://developer.nvidia.com/cuda-downloads>`__
+4. |driver link|_ supporting CUDA 12.1 or later.
+5. `cuDNN 9.18.1 <https://developer.nvidia.com/cudnn>`__ or later.
+6. `cuDNN Frontend 1.33.0 <https://pypi.org/project/nvidia-cudnn-frontend/>`__ or later.
+7. `apache-tvm-ffi 0.1.12 <https://pypi.org/project/apache-tvm-ffi/>`__ or later.
 
 ``libtransformer_engine.so`` uses the CPython 3.10+ Stable ABI to compile CuTeDSL kernels from C++ at
 runtime, so a standalone C++ executable that links it must also link ``libpython``. See
