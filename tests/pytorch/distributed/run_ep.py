@@ -2154,24 +2154,18 @@ class TestMoeEpSequential(_EpTestCase):
 
     @_mxfp8_align_test
     @_overlap_test
-    def test_moe_overlap_rejects_deterministic(self):
-        """FusedMoE raises when PyTorch deterministic algorithms are enabled."""
-        tokens, topk_idx, w, grad = self._moe_calls(1)[0]
-        for recipe in _overlap_recipes():
-            with self.subTest(recipe=recipe):
-                config = self._overlap_config(recipe)
-                model = te_ops.Sequential(
-                    *self._moe_ops(config, self._make_buffer_from_config(config))
-                )
-                enabled = torch.are_deterministic_algorithms_enabled()
-                warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
-                torch.use_deterministic_algorithms(True, warn_only=True)
-                try:
-                    with self.assertRaisesRegex(RuntimeError, "deterministic"):
-                        with te.autocast(enabled=recipe is not None, recipe=recipe):
-                            self._moe_call(model, tokens, topk_idx, w, grad)
-                finally:
-                    torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+    def test_moe_overlap_under_deterministic(self):
+        """FusedMoE runs and matches the unfused ops when PyTorch deterministic algorithms are
+        enabled; EP bootstrapped with deterministic=True delivers the tokens in a fixed order."""
+        enabled = torch.are_deterministic_algorithms_enabled()
+        warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        try:
+            for recipe in _overlap_recipes():
+                with self.subTest(recipe=recipe):
+                    self._check_moe_overlap_op(recipe)
+        finally:
+            torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
 
     @_mxfp8_align_test
     @_overlap_test
