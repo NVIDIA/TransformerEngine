@@ -21,15 +21,15 @@ launch that waits for that kernel, which starts once it completes.
 """
 
 import functools
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import cutlass
 from cutlass import cute
 
-from ..utils import DELAYED_TENSOR_SCALING, MXFP8_1D_SCALING
+from ..utils import DELAYED_TENSOR_SCALING
 from ._common import (
+    EpGemmConfig,
     compile_launch,
-    device_compute_capability,
     CLUSTER_MN,
     MMA_TILER_MN,
     SF_VEC_SIZE,
@@ -44,7 +44,7 @@ from ._common import (
 
 
 @dataclass(frozen=True)
-class WgradConfig:
+class WgradConfig(EpGemmConfig):
     """Static configuration of one compiled weight-gradient launch."""
 
     rows: int  # receive capacity in rows
@@ -59,8 +59,6 @@ class WgradConfig:
     scaling_mode: int = DELAYED_TENSOR_SCALING  # operand scaling (NVTEScalingMode)
     token_alignment: int = 0  # rows per expert slab are a multiple of it
     routed_tokens: int = 0  # rows a rank receives on average
-    # Kernels, workspace layouts and compiled functions are specific to the device architecture.
-    capability: tuple = field(default_factory=device_compute_capability)
 
     def __post_init__(self):
         if self.mxfp8 and self.signal_unit_tokens:
@@ -68,11 +66,6 @@ class WgradConfig:
                 "An MXFP8 weight gradient takes no dispatch flags: it reads operands that the GEMM"
                 " before it writes."
             )
-
-    @property
-    def mxfp8(self) -> bool:
-        """Whether the operands are MXFP8 rather than BF16."""
-        return self.scaling_mode == MXFP8_1D_SCALING
 
     @property
     def waits_on_signal(self) -> bool:

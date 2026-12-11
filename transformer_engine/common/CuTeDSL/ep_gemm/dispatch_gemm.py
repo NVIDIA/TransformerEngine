@@ -34,16 +34,16 @@ Options:
 """
 
 import functools
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import cutlass
 from cutlass import cute
 from cutlass.cute.nvgpu import OperandMajorMode
 
 from ... import cudnn_frontend_supports_pdl_primary
-from ..utils import DELAYED_TENSOR_SCALING, MXFP8_1D_SCALING
+from ..utils import DELAYED_TENSOR_SCALING
 from ._common import (
-    device_compute_capability,
+    EpGemmConfig,
     CLUSTER_MN,
     MMA_TILER_MN,
     ROWS_PER_TILE,
@@ -64,7 +64,7 @@ from ._common import (
 
 
 @dataclass(frozen=True)
-class DispatchGemmConfig:
+class DispatchGemmConfig(EpGemmConfig):
     """Static configuration of one compiled dispatch grouped GEMM."""
 
     rows: int  # receive capacity in rows, a multiple of slot_rows
@@ -80,13 +80,6 @@ class DispatchGemmConfig:
     h: bool = True  # MXFP8 backward: writes the columnwise h and its scales
     deterministic: bool = False  # backward: dprob in per-N-tile slots instead of atomics
     glu_gate_then_up: bool = False  # gate and up are whole halves of c, not 32-column blocks
-    # Kernels, workspace layouts and compiled functions are specific to the device architecture.
-    capability: tuple = field(default_factory=device_compute_capability)
-
-    @property
-    def mxfp8(self) -> bool:
-        """Whether the operands are MXFP8 rather than BF16."""
-        return self.scaling_mode == MXFP8_1D_SCALING
 
     @property
     def glu_layout(self) -> str:
@@ -324,29 +317,15 @@ def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
     requested."""
     kernel, (rows, k, n, experts, num_clusters), tail = _prologue(cfg)
     n_slots = _dprob_slots_per_row(n) if cfg.deterministic else 1
+    rubin = is_sm107()
 
     @cute.jit
     def launch(
         a, b, sfb, sfa, c, d, d_col, sfd_row, sfd_col, h, sfh_col, dprob, expert_row_ends, alpha,
         prob, norm_const, workspace, stream,
     ):  # fmt: skip
-        weight = weight_view(b, n, k, experts, n_major=True)
-        dprob_out = _dprob_view(cfg, dprob, rows, n_slots)
-        kernel(
-            rows_view(a, rows, k), weight, sfb, cutlass.Int32(0), cutlass.Int32(0),
-            cutlass.Int64(0), OperandMajorMode.K, workspace.iterator, rows_view(c, rows, 2 * n),
-            rows_view(d, rows, 2 * n), _optional_rows_view(d_col, rows, 2 * n), sfa, sfd_row,
-            sfd_col, None, norm_const, expert_row_ends, alpha, alpha, prob_view(prob, rows),
-            dprob_out, None, num_clusters, stream,
-            h_tensor=_optional_rows_view(h, rows, n), sfh_col_tensor=sfh_col,
-        )  # fmt: skip
-
-    @cute.jit
-    def launch_rubin(
-        a, b, sfb, sfa, c, d, d_col, sfd_row, sfd_col, h, sfh_col, dprob, expert_row_ends, alpha,
-        prob, norm_const, workspace, stream,
-    ):  # fmt: skip
         # The SM 10.7 kernel takes the SwiGLU linear offset ahead of dbias.
+        linear_offset = (cutlass.Float32(0.0),) if rubin else ()
         weight = weight_view(b, n, k, experts, n_major=True)
         dprob_out = _dprob_view(cfg, dprob, rows, n_slots)
         kernel(
@@ -354,13 +333,13 @@ def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
             cutlass.Int64(0), OperandMajorMode.K, workspace.iterator, rows_view(c, rows, 2 * n),
             rows_view(d, rows, 2 * n), _optional_rows_view(d_col, rows, 2 * n), sfa, sfd_row,
             sfd_col, None, norm_const, expert_row_ends, alpha, alpha, prob_view(prob, rows),
-            dprob_out, cutlass.Float32(0.0), None, num_clusters, stream,
+            dprob_out, *linear_offset, None, num_clusters, stream,
             h_tensor=_optional_rows_view(h, rows, n), sfh_col_tensor=sfh_col,
         )  # fmt: skip
 
     row_ends, alpha, prob, workspace = tail
     return compile_launch(
-        launch_rubin if is_sm107() else launch,
+        launch,
         fp8_fake((rows, k), (1, 0)),
         fp8_fake((experts, k, n), (2, 1, 0)),
         scale_fake(experts * n, k),

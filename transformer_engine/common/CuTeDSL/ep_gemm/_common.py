@@ -10,12 +10,27 @@ compiled once per configuration and registered under a name chosen by C++.
 
 import importlib
 import logging
+from dataclasses import dataclass, field
 
 import tvm_ffi
 
-from ..utils import device_compute_capability, tvm_ffi_function
+from ..utils import MXFP8_1D_SCALING, device_compute_capability, tvm_ffi_function
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, kw_only=True)
+class EpGemmConfig:
+    """Fields shared by the EP grouped GEMM configurations, which define ``scaling_mode``."""
+
+    # Kernels, workspace layouts and compiled functions are specific to the device architecture.
+    capability: tuple = field(default_factory=device_compute_capability)
+
+    @property
+    def mxfp8(self) -> bool:
+        """Whether the operands are MXFP8 rather than BF16."""
+        return self.scaling_mode == MXFP8_1D_SCALING
+
 
 MMA_TILER_MN = (256, 256)
 CLUSTER_MN = (2, 1)

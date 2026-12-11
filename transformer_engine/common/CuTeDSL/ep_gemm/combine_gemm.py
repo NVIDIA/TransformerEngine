@@ -22,15 +22,15 @@ Signals:
 """
 
 import functools
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import cutlass
 from cutlass import cute
 from cutlass.cute.nvgpu import OperandMajorMode
 
-from ..utils import DELAYED_TENSOR_SCALING, MXFP8_1D_SCALING
+from ..utils import DELAYED_TENSOR_SCALING
 from ._common import (
-    device_compute_capability,
+    EpGemmConfig,
     CLUSTER_MN,
     MMA_TILER_MN,
     blockscaled_kwargs,
@@ -50,7 +50,7 @@ from ._common import (
 
 
 @dataclass(frozen=True)
-class CombineGemmConfig:
+class CombineGemmConfig(EpGemmConfig):
     """Static configuration of one compiled EP grouped GEMM combine."""
 
     rows: int  # receive capacity in rows
@@ -63,13 +63,6 @@ class CombineGemmConfig:
     backward: bool = False
     scaling_mode: int = DELAYED_TENSOR_SCALING  # operand scaling (NVTEScalingMode)
     grid_clusters: int = 0  # clusters launched (0: num_clusters), extras stop after the first chunk
-    # Kernels, workspace layouts and compiled functions are specific to the device architecture.
-    capability: tuple = field(default_factory=device_compute_capability)
-
-    @property
-    def mxfp8(self) -> bool:
-        """Whether the operands are MXFP8 rather than BF16."""
-        return self.scaling_mode == MXFP8_1D_SCALING
 
 
 def build_kernel(cfg: CombineGemmConfig):
@@ -163,32 +156,25 @@ def _compile_mxfp8(cfg: CombineGemmConfig):
     kernel = build_kernel(cfg)
     rows, k, n, experts = cfg.rows, cfg.k, cfg.n, cfg.num_experts
     num_clusters, backward = cfg.grid_clusters or cfg.num_clusters, cfg.backward
+    rubin = is_sm107()
 
     @cute.jit
     def launch(a, b, sfb, sfa, d, expert_row_ends, alpha, prob, workspace, stream):
         weight = weight_view(b, n, k, experts, n_major=backward)
         # The kernel builds a TMA atom for d_col but does not write it (no sfd), so alias it to d.
         d3 = rows_view(d, rows, n)
+        # The SM 10.7 kernel takes c (not stored) ahead of d, and no second bias slot before prob.
+        c_slot = (d3,) if rubin else ()
+        bias_slot = () if rubin else (None,)
         kernel(
             rows_view(a, rows, k), weight, sfb, cutlass.Int32(0), cutlass.Int32(0),
-            cutlass.Int64(0), OperandMajorMode.K, workspace.iterator, d3, d3, sfa, None, None,
-            None, None, expert_row_ends, alpha, None, None, prob_view(prob, rows),
+            cutlass.Int64(0), OperandMajorMode.K, workspace.iterator, *c_slot, d3, d3, sfa, None,
+            None, None, None, expert_row_ends, alpha, None, *bias_slot, prob_view(prob, rows),
             num_clusters, stream,
         )  # fmt: skip
 
-    @cute.jit
-    def launch_rubin(a, b, sfb, sfa, d, expert_row_ends, alpha, prob, workspace, stream):
-        # The SM 10.7 kernel takes c (not stored) ahead of d, and the bias ahead of prob.
-        weight = weight_view(b, n, k, experts, n_major=backward)
-        d3 = rows_view(d, rows, n)
-        kernel(
-            rows_view(a, rows, k), weight, sfb, cutlass.Int32(0), cutlass.Int32(0),
-            cutlass.Int64(0), OperandMajorMode.K, workspace.iterator, d3, d3, d3, sfa, None, None,
-            None, None, expert_row_ends, alpha, None, prob_view(prob, rows), num_clusters, stream,
-        )  # fmt: skip
-
     return compile_launch(
-        launch_rubin if is_sm107() else launch,
+        launch,
         fp8_fake((rows, k), (1, 0)),
         fp8_fake((experts, k, n) if backward else (experts, n, k), (2, 1, 0)),
         scale_fake(experts * n, k),
