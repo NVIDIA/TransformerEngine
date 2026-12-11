@@ -105,7 +105,7 @@ class EPBackend {
   // applies it over the SM counts of group_config().
   const char* sm_count_env() const { return sm_count_env_; }
 
-  // Whether the group uses the scan metadata exchange: a deterministic group, or
+  // Whether the group uses the scan metadata exchange: a deterministic group with overlap, or
   // NCCL_EP_HT_AG_SCAN_MODE on at bootstrap. The dispatch then does not count the routing or write
   // the expert layout itself.
   bool scan_metadata() const { return scan_metadata_; }
