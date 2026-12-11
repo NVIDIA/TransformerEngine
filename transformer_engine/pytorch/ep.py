@@ -1351,9 +1351,9 @@ def _scale_alloc_io(buf, rows, data_cols, scale_cols, data_dtype, scale_dtype, d
                 f"scaled output buffer too small: need {data_bytes + scale_bytes} bytes "
                 f"(data + scales), got {flat.numel()}."
             )
-        data = flat[:data_bytes].view(data_dtype).reshape(rows, data_cols)
+        data = flat[:data_bytes].view(data_dtype).view(rows, data_cols)
         scale_inv = (
-            flat[data_bytes : data_bytes + scale_bytes].view(scale_dtype).reshape(rows, scale_cols)
+            flat[data_bytes : data_bytes + scale_bytes].view(scale_dtype).view(rows, scale_cols)
         )
         return data, scale_inv
     data = _alloc_io((rows, data_cols), data_dtype, device, zero_copy)
@@ -1379,8 +1379,8 @@ def _make_grouped_mxfp8(data, scale_inv, token_counts, fp8_dtype, fake_dtype):
         dtype=fake_dtype,
         num_tensors=token_counts.numel(),
         quantizer=quantizer,
-        data=data.reshape(-1).detach(),
-        scale_inv=scale_inv.reshape(-1).detach(),
+        data=data.view(-1).detach(),
+        scale_inv=scale_inv.view(-1).detach(),
         first_dims=token_counts,
         tensor_offsets=tex.splits_to_offsets(token_counts, hidden),
     )
