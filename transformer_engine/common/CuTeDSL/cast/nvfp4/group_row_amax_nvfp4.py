@@ -209,7 +209,12 @@ class NVFP4RowScaledGroupAmaxKernel:
         sRHT = None
         if cutlass.const_expr(cfg.APPLY_COL_RHT):
             sRHT = smem.allocate_tensor(
-                Float32, cute.make_layout((NVFP4_BLOCK_SCALING_SIZE, NVFP4_BLOCK_SCALING_SIZE), stride=(NVFP4_BLOCK_SCALING_SIZE, 1)), byte_alignment=16
+                Float32,
+                cute.make_layout(
+                    (NVFP4_BLOCK_SCALING_SIZE, NVFP4_BLOCK_SCALING_SIZE),
+                    stride=(NVFP4_BLOCK_SCALING_SIZE, 1),
+                ),
+                byte_alignment=16,
             )
         tXsX, tXgX = cute.nvgpu.cpasync.tma_partition(
             tma_atom, 0, cute.make_layout(1), sX, cute.zipped_divide(tma_view, (TILE_Y, TILE_X))
@@ -230,7 +235,9 @@ class NVFP4RowScaledGroupAmaxKernel:
 
         if cutlass.const_expr(cfg.APPLY_COL_RHT):
             # H[r, c] = +-1/4, negative where popc(r & c) and the row's random sign disagree.
-            for k in cutlass.range_constexpr(NVFP4_BLOCK_SCALING_SIZE * NVFP4_BLOCK_SCALING_SIZE // self.THREADS):
+            for k in cutlass.range_constexpr(
+                NVFP4_BLOCK_SCALING_SIZE * NVFP4_BLOCK_SCALING_SIZE // self.THREADS
+            ):
                 i = tidx + k * self.THREADS
                 r = i // NVFP4_BLOCK_SCALING_SIZE
                 c = i % NVFP4_BLOCK_SCALING_SIZE
@@ -292,7 +299,8 @@ class NVFP4RowScaledGroupAmaxKernel:
                     if cutlass.const_expr(cfg.APPLY_COL_RHT):
                         for blk in cutlass.range_constexpr(TILE_Y // NVFP4_BLOCK_SCALING_SIZE):
                             x = [
-                                sX_tile[blk * NVFP4_BLOCK_SCALING_SIZE + e, col_line].to(Float32) for e in range(NVFP4_BLOCK_SCALING_SIZE)
+                                sX_tile[blk * NVFP4_BLOCK_SCALING_SIZE + e, col_line].to(Float32)
+                                for e in range(NVFP4_BLOCK_SCALING_SIZE)
                             ]
                             for y in apply_RHT(x, sRHT):
                                 col_amax = cute.arch.fmax(col_amax, fabs_f32(truncate_f32_bf16(y)))
@@ -403,7 +411,8 @@ def get_nvfp4_group_row_amax_graph_safe_function(
         compiled = compile_cutedsl_function_from_cfg(cfg)
     except Exception as e:  # pylint: disable=broad-exception-caught
         logger.warning(
-            "CuTeDSL grouped NVFP4 amax compilation failed, falling back to the CUDA C++ kernel: %s",
+            "CuTeDSL grouped NVFP4 amax compilation failed, falling back to the CUDA C++"
+            " kernel: %s",
             e,
         )
         return False

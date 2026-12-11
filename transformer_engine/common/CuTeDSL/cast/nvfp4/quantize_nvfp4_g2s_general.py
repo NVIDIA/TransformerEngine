@@ -259,7 +259,9 @@ def colwise_tile(
     THREADS: cutlass.Constexpr[int],
     USE_FAST_MATH: cutlass.Constexpr[bool],
     USE_STOCHASTIC_ROUNDING: cutlass.Constexpr[bool],
-    mAmaxCol_tile: Optional[cute.Tensor] = None,  # per-row amaxes for the output (ROW_SCALED_NVFP4 only)
+    mAmaxCol_tile: Optional[
+        cute.Tensor
+    ] = None,  # per-row amaxes for the output (ROW_SCALED_NVFP4 only)
     sRHT: Optional[cute.Tensor] = None,  # (16, 16) f32 SMEM RHT matrix (APPLY_RHT only)
     ROW_SCALED_NVFP4: cutlass.Constexpr[bool] = False,
     APPLY_RHT: cutlass.Constexpr[bool] = False,
@@ -326,7 +328,9 @@ def colwise_tile(
             mAmaxCol_tile.iterator, cute.make_layout((TILE, blocks), stride=(1, 0))
         )
         # Index using the remapped thread index
-        tAmax = cute.composition(mAmax_tile, tv_out)[tidx_remap, None] # (2, 1), same as block scale
+        tAmax = cute.composition(mAmax_tile, tv_out)[
+            tidx_remap, None
+        ]  # (2, 1), same as block scale
         S_enc_cols = [compute_global_encode_sf(tAmax[w]) for w in range(2)]
     else:
         S_enc_cols = [S_enc, S_enc]
