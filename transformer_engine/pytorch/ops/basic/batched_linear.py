@@ -663,6 +663,8 @@ class BatchedLinear(BasicOperation):
                     (self.out_features, self.in_features),
                     label="BatchedLinear weight",
                 )
+                if not grad_weight.is_contiguous():
+                    raise RuntimeError("BatchedLinear weight main_grad must be contiguous")
                 if not devices_match(grad_weight.device, dy.device):
                     raise RuntimeError(
                         "BatchedLinear weight main_grad must be on the grad output device "
