@@ -5563,10 +5563,11 @@ class TestGroupedMLPBf16FusedOp:
         fused, fused_cls = self._fuse(monkeypatch, ops, None)
         self._assert_declined(fused, ops, fused_cls)
 
-    def test_declines_split_alignment_below_256(self, monkeypatch) -> None:
+    @pytest.mark.parametrize("split_alignment", (None, 128))
+    def test_declines_split_alignment_below_256(self, monkeypatch, split_alignment) -> None:
         """Both GroupedLinear ops must declare 256-aligned splits."""
         ops = _bf16_mlp_ops()
-        ops[0].split_alignment = 128
+        ops[0].split_alignment = split_alignment
         with pytest.warns(UserWarning, match="split_alignment.*divisible by 256"):
             fused, fused_cls = self._fuse(monkeypatch, ops, None)
         self._assert_declined(fused, ops, fused_cls)
