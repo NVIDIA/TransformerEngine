@@ -361,7 +361,7 @@ void ep_initialize(uintptr_t comm_ptr, const std::string& group_name, int64_t nu
                    int64_t max_tokens_per_rank, int64_t max_recv_tokens_per_rank,
                    int64_t hidden_dim, pybind11::object max_token_dtype, bool zero_copy,
                    int64_t num_topk, bool drop_on_overflow, bool deterministic,
-                   int64_t dispatch_fwd_num_sms, int64_t combine_fwd_num_sms,
+                   int64_t reserved_sms, int64_t dispatch_fwd_num_sms, int64_t combine_fwd_num_sms,
                    int64_t dispatch_bwd_num_sms, int64_t combine_bwd_num_sms,
                    int64_t shuffle_num_sms, int64_t preprocess_num_sms) {
   NVTE_CHECK(!group_name.empty(), "group_name must be non-empty (used for symm-mem lookup)");
@@ -384,6 +384,7 @@ void ep_initialize(uintptr_t comm_ptr, const std::string& group_name, int64_t nu
       .num_topk = static_cast<int>(num_topk),
       .drop_on_overflow = drop_on_overflow ? 1 : 0,
       .deterministic = deterministic ? 1 : 0,
+      .reserved_sms = static_cast<int>(reserved_sms),
       .dispatch_fwd_num_sms = static_cast<int>(dispatch_fwd_num_sms),
       .combine_fwd_num_sms = static_cast<int>(combine_fwd_num_sms),
       .dispatch_bwd_num_sms = static_cast<int>(dispatch_bwd_num_sms),
@@ -1345,9 +1346,10 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("max_tokens_per_rank"), py::arg("max_recv_tokens_per_rank"), py::arg("hidden_dim"),
         py::arg("max_token_dtype"), py::arg("zero_copy") = false, py::arg("num_topk") = 0,
         py::arg("drop_on_overflow") = false, py::arg("deterministic") = false,
-        py::arg("dispatch_fwd_num_sms") = 0, py::arg("combine_fwd_num_sms") = 0,
-        py::arg("dispatch_bwd_num_sms") = 0, py::arg("combine_bwd_num_sms") = 0,
-        py::arg("shuffle_num_sms") = 0, py::arg("preprocess_num_sms") = 0);
+        py::arg("reserved_sms") = 0, py::arg("dispatch_fwd_num_sms") = 0,
+        py::arg("combine_fwd_num_sms") = 0, py::arg("dispatch_bwd_num_sms") = 0,
+        py::arg("combine_bwd_num_sms") = 0, py::arg("shuffle_num_sms") = 0,
+        py::arg("preprocess_num_sms") = 0);
   m.def("ep_finalize", &ep_finalize, "Tear down the EP backend. Idempotent.",
         py::call_guard<py::gil_scoped_release>());
   m.def("ep_get_zero_copy", &ep_get_zero_copy, "Return the current EP zero-copy toggle state.");

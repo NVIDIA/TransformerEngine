@@ -110,6 +110,15 @@ class EPBackend {
   // the expert layout itself.
   bool scan_metadata() const { return scan_metadata_; }
 
+  // The cap on concurrent fused-EP SMs: device SMs minus reserved_sms (device with no reserve).
+  // Every set of EP kernels that runs at once fits in it, leaving reserved_sms free for other
+  // streams.
+  int ep_sm_count() const { return ep_sm_count_; }
+
+  // SMs the combine reduce occupies beside the GEMM within ep_sm_count(): 0 with no reserve, else
+  // the shuffle SMs plus the reduce's one wait-block CTA. The combine-side GEMM subtracts it.
+  int combine_reserve_sms() const { return combine_reserve_sms_; }
+
   ~EPBackend();
 
  private:
@@ -137,6 +146,9 @@ class EPBackend {
   NVTEEpGroupConfig group_config_{};
   const char* sm_count_env_{nullptr};
   bool scan_metadata_{false};
+  // Cap on concurrent fused-EP SMs and the combine reduce's reservation beside the GEMM.
+  int ep_sm_count_{0};
+  int combine_reserve_sms_{0};
   std::atomic<bool> initialized_{false};
   std::mutex mutex_;
 

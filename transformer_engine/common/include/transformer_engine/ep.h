@@ -69,6 +69,11 @@ typedef struct {
   /*! Nonzero makes EP outputs and gradients reproducible (with a slight performance overhead);
    *  0 (default) allows nondeterministic token delivery and accumulation order. */
   int deterministic;
+  /*! SMs the fused ep_gemm.h ops leave free for other streams: every set of EP kernels that runs
+   *  at once (GEMMs, NCCL EP dispatch/combine, combine reduce) fits in the device SM count minus
+   *  reserved_sms, by capping the GEMM grids in the primary context. 0 (default) uses every SM.
+   *  With a reserve the shuffle/preprocess kernels default to the capped count. */
+  int reserved_sms;
   /*! SM budget of the forward dispatch NCCL EP kernels: nvte_ep_dispatch(_v2),
    *  nvte_ep_prepare_and_dispatch. 0 (default) leaves it to NCCL EP. */
   int dispatch_fwd_num_sms;

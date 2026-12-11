@@ -91,7 +91,8 @@ struct EpGemmContext {
   NVTEEpLayerConfig layer_cfg;
   NVTEEpOverlapConfig overlap_cfg;
   int num_clusters;
-  int all_clusters;  // clusters of every SM
+  int all_clusters;      // clusters of every SM in the cap (tails after the comm)
+  int combine_clusters;  // clusters beside the comm and the combine reduce
   // max_recv_tokens_per_rank == 0: the caller sized the recv buffers with nvte_ep_prepare.
   bool eager;
 
@@ -116,19 +117,24 @@ EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg,
   NVTE_CHECK(backend.sm_count_env() == nullptr,
              "the overlapped ops split the SMs by the ep_bootstrap counts; unset ",
              backend.sm_count_env(), " before ep_bootstrap");
-  // The device cluster occupancy is verified once at ep_bootstrap.
-  const int sm_count = transformer_engine::cuda::sm_count();
+  // ep_sm_count() caps the concurrent fused-EP SMs (device minus reserved_sms); the device cluster
+  // occupancy is verified once at ep_bootstrap. combine_clusters additionally leaves the combine
+  // reduce (combine_reserve_sms()) room beside the GEMM.
+  const int ep_sm = backend.ep_sm_count();
   const int comm_sms_count = group.*comm_sms;
-  NVTE_CHECK(sm_count - comm_sms_count >= static_cast<int>(kClusterSize), "fewer than ",
-             kClusterSize, " SMs left beside the ", comm_sms_count, " communication SMs");
+  const int combine_reserve = backend.combine_reserve_sms();
+  NVTE_CHECK(ep_sm - comm_sms_count >= static_cast<int>(kClusterSize), "fewer than ", kClusterSize,
+             " SMs left beside the ", comm_sms_count, " communication SMs");
   // The dispatch writes one flag per alignment rows and the GEMM waits on it.
-  EpGemmContext ctx{backend,
-                    group,
-                    cfg,
-                    ep::normalize_overlap_config(overlap_cfg),
-                    (sm_count - comm_sms_count) / static_cast<int>(kClusterSize),
-                    sm_count / static_cast<int>(kClusterSize),
-                    group.max_recv_tokens_per_rank == 0};
+  EpGemmContext ctx{
+      backend,
+      group,
+      cfg,
+      ep::normalize_overlap_config(overlap_cfg),
+      (ep_sm - comm_sms_count) / static_cast<int>(kClusterSize),
+      ep_sm / static_cast<int>(kClusterSize),
+      std::max(1, (ep_sm - comm_sms_count - combine_reserve) / static_cast<int>(kClusterSize)),
+      group.max_recv_tokens_per_rank == 0};
   return ctx;
 }
 
@@ -203,7 +209,7 @@ ep::EpCombineGemmConfig combine_fwd_config(const EpGemmContext& ctx, size_t rows
                                  k,
                                  n,
                                  num_experts,
-                                 ctx.num_clusters,
+                                 ctx.combine_clusters,
                                  combine_chunk(n, ctx.overlap_cfg.combine_chunk_hidden),
                                  true,
                                  false,
@@ -255,7 +261,7 @@ ep::EpCombineGemmConfig fc1_dgrad_config(const EpGemmContext& ctx, size_t rows, 
                                  k,
                                  hidden,
                                  num_experts,
-                                 with_wgrad ? ctx.all_clusters : ctx.num_clusters,
+                                 with_wgrad ? ctx.all_clusters : ctx.combine_clusters,
                                  with_wgrad ? 0 : chunk,
                                  !with_wgrad,
                                  true,
@@ -1231,7 +1237,11 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   // The weight gradient starts once the GEMM completes and lets the dispatch backward in. The
   // dispatch backward completes after it, so a launch behind them would find no tiles left.
   if (wgrad) {
-    launch_wgrad(*wgrad, scratch, ctx.num_clusters, true, stream);
+    // A signaled push runs the combine reduce beside the wgrad, so cap it; an unsignaled push
+    // launches its reduce after the wgrad, so the wgrad keeps every SM beside the comm.
+    const int wgrad_clusters =
+        dispatch_bwd_unsignaled(ctx, true, num_experts) ? ctx.num_clusters : ctx.combine_clusters;
+    launch_wgrad(*wgrad, scratch, wgrad_clusters, true, stream);
   }
 
   NVTECommWindow no_window{};

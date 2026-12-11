@@ -72,6 +72,7 @@ OVERLAP_COMM_SMS = 16  # SMs the dispatch keeps; the overlapped GEMM runs on the
 # SMs of the forward dispatch, forward combine, backward dispatch and backward combine
 # (NVTE_EP_COMM_SMS=12,20,24,16); 0 inherits as ep_bootstrap documents.
 COMM_SMS = tuple(int(sms) for sms in os.environ.get("NVTE_EP_COMM_SMS", "0,0,0,0").split(","))
+RESERVED_SMS = int(os.environ.get("NVTE_EP_RESERVED_SMS", "0"))
 if len(COMM_SMS) != 4:
     raise ValueError(f"NVTE_EP_COMM_SMS needs 4 comma-separated counts, got {COMM_SMS}")
 # Hidden columns per combine flag of the overlapped ops (NVTE_EP_OVERLAP_CONFIG); 0 is automatic.
@@ -296,7 +297,13 @@ class _EpTestCase(unittest.TestCase):
         _EpTestCase.ep_group = _build_ep_group()
         # max_num_sms and sm_config are mutually exclusive: pass explicit per-call budgets when
         # NVTE_EP_COMM_SMS is set, else the single max_num_sms cap for the overlap.
-        sm_config = EpSmConfig(*COMM_SMS) if any(COMM_SMS) else None
+        sm_config = (
+            (EpSmConfig(*COMM_SMS) if any(COMM_SMS) else EpSmConfig())
+            if (any(COMM_SMS) or RESERVED_SMS)
+            else None
+        )
+        if sm_config is not None:
+            sm_config.reserved_sms = RESERVED_SMS
         try:
             ep_bootstrap(
                 cls.ep_group,

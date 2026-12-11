@@ -413,6 +413,45 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
       inherit(group_config.dispatch_bwd_num_sms, group_config.dispatch_fwd_num_sms);
   group_config_.combine_bwd_num_sms =
       inherit(group_config.combine_bwd_num_sms, group_config.combine_fwd_num_sms);
+  // reserved_sms caps the concurrent fused-EP SMs so the reserve stays free for other streams; the
+  // GEMM grids size from the cap. The combine reduce runs on shuffle_num_sms + 1 CTAs (the reduce
+  // plus its wait block) beside the GEMM, so the combine-side GEMM subtracts that.
+  ep_sm_count_ = device_sms - group_config.reserved_sms;
+  combine_reserve_sms_ = 0;
+  if (group_config.reserved_sms > 0) {
+    const int cap = ep_sm_count_;
+    const int max_dispatch_sms =
+        std::max(group_config.dispatch_fwd_num_sms, group_config_.dispatch_bwd_num_sms);
+    NVTE_CHECK(cap - max_dispatch_sms >= static_cast<int>(kClusterSize),
+               "reserved_sms=", group_config.reserved_sms, " leaves a cap of ", cap,
+               " SMs, too few beside the ", max_dispatch_sms,
+               "-SM dispatch budget for a two-SM GEMM cluster");
+    const int max_combine_sms =
+        std::max(group_config.combine_fwd_num_sms, group_config_.combine_bwd_num_sms);
+    // S <= cap - P_c - 3: one reduce wait-block CTA plus one 2-SM cluster beside the combine.
+    const int shuffle_headroom = cap - max_combine_sms - 1 - static_cast<int>(kClusterSize);
+    NVTE_CHECK(shuffle_headroom >= 1, "reserved_sms=", group_config.reserved_sms,
+               " leaves a cap of ", cap, " SMs, too few beside the ", max_combine_sms,
+               "-SM combine budget for the combine reduce and a two-SM GEMM cluster");
+    constexpr int kDefaultReserveShuffleSms = 32;
+    const int shuffle = group_config.shuffle_num_sms > 0
+                            ? group_config.shuffle_num_sms
+                            : std::min(kDefaultReserveShuffleSms, shuffle_headroom);
+    // Default the reduce / preprocess budgets to cap-aware values when unset; set_sm_env below
+    // passes them to NCCL EP. A user value is kept and only warned about when it overruns the cap.
+    if (group_config.shuffle_num_sms == 0) group_config_.shuffle_num_sms = shuffle;
+    if (group_config.preprocess_num_sms == 0) group_config_.preprocess_num_sms = cap;
+    if (group_config.shuffle_num_sms > 0 && shuffle > shuffle_headroom) {
+      NVTE_WARN(
+          "shuffle_num_sms=", shuffle, " exceeds the reserve-safe bound ", shuffle_headroom,
+          " (cap ", cap, " minus the ", max_combine_sms,
+          "-SM combine budget and a two-SM GEMM cluster); the reserve may not hold during the "
+          "combine, and a value above ",
+          cap - max_combine_sms - 1,
+          " risks a gated-peer hang (the spinning reduce and push can hold reserved SMs).");
+    }
+    combine_reserve_sms_ = shuffle + 1;
+  }
   const auto to_nccl_ep = [](int num_sms) {
     return num_sms > 0 ? static_cast<unsigned int>(num_sms) : NCCL_EP_AUTO;
   };
@@ -447,8 +486,8 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
       }
       applied.clear();
     };
-    set_sm_env("NCCL_EP_SHUFFLE_SMS", group_config.shuffle_num_sms, shuffle_sms_applied);
-    set_sm_env("NCCL_EP_PREPROCESS_NUM_SMS", group_config.preprocess_num_sms,
+    set_sm_env("NCCL_EP_SHUFFLE_SMS", group_config_.shuffle_num_sms, shuffle_sms_applied);
+    set_sm_env("NCCL_EP_PREPROCESS_NUM_SMS", group_config_.preprocess_num_sms,
                preprocess_sms_applied);
   }
 

@@ -44,6 +44,12 @@ def _parse_args():
         default="32,32,32,32",
         help="SMs the EP keeps for dispatch_fwd,combine_fwd,dispatch_bwd,combine_bwd",
     )
+    p.add_argument(
+        "--reserved-sms",
+        type=int,
+        default=0,
+        help="SMs to leave free for other streams during the fused EP ops (0 uses all)",
+    )
     p.add_argument("--iters", type=int, default=50)
     p.add_argument("--warmup", type=int, default=10)
     args = p.parse_args()
@@ -69,8 +75,7 @@ def _build(args):
         hidden_dim=args.hidden_dim,
         num_topk=args.top_k,
         recv_capacity_per_rank=args.recv_capacity_per_rank,
-        max_num_sms=max(sms),
-        sm_config=EpSmConfig(*sms),
+        sm_config=EpSmConfig(*sms, reserved_sms=args.reserved_sms),
     )
 
     config = EpConfig(
