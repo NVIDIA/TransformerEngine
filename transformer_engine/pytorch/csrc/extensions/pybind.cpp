@@ -257,10 +257,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("last_dims") = py::none(), py::arg("tensor_offsets") = py::none(),
         py::arg("noop_flag") = py::none(), py::arg("output") = py::none());
   m.def("group_scaled_swiglu", transformer_engine::pytorch::group_scaled_swiglu,
-        "Grouped scaled SwiGLU recompute fused with columnwise MXFP8 quantization",
+        "Grouped scaled SwiGLU. With an MXFP8 quantizer: the columnwise MXFP8 recompute. "
+        "Without: a plain tensor, rows past the groups not computed",
         py::arg("input_2h"), py::arg("prob"), py::arg("quantizer"), py::arg("num_tensors"),
         py::arg("first_dims") = py::none(), py::arg("last_dims") = py::none(),
         py::arg("tensor_offsets") = py::none());
+  m.def("group_scaled_dswiglu", transformer_engine::pytorch::group_scaled_dswiglu,
+        "Grouped scaled SwiGLU backward, rows past the groups not computed", py::arg("grad"),
+        py::arg("input_2h"), py::arg("prob"), py::arg("num_tensors"),
+        py::arg("first_dims") = py::none(), py::arg("tensor_offsets") = py::none(),
+        py::arg("compute_prob_grad") = true);
   m.def("group_scaled_clamped_swiglu", transformer_engine::pytorch::group_scaled_clamped_swiglu,
         "Grouped scaled clamped-SwiGLU recompute fused with columnwise MXFP8 quantization",
         py::arg("input_2h"), py::arg("prob"), py::arg("quantizer"), py::arg("num_tensors"),

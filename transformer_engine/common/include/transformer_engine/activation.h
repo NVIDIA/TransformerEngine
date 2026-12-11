@@ -70,22 +70,32 @@ void nvte_silu(const NVTETensor input, NVTETensor output, cudaStream_t stream);
 void nvte_group_silu(const NVTEGroupedTensor input, NVTEGroupedTensor output, NVTETensor workspace,
                      cudaStream_t stream);
 
-/*! \brief Grouped scaled SwiGLU "recompute" fused with MXFP8 columnwise quantization.
+/*! \brief Grouped scaled SwiGLU.
  *
  *  Computes, per token n and feature h:
  *      output[n, h] = ( silu(input[n, h]) * input[n, H + h] ) * prob[n]
  *  where the grouped input has logical shape [N, 2H] (last dim = [act | gate]) and
- *  the grouped output has logical shape [N, H]. Only the columnwise MXFP8 output is
- *  produced (it feeds the MoE FC2 weight-gradient GEMM). Restrictions:
- *  NVTE_MXFP8_1D_SCALING output, uniform H across experts (SAME_BOTH_DIMS /
- *  VARYING_FIRST_DIM), per-expert token counts divisible by 128. Scales may be
- *  compact or in the cuBLAS GEMM-swizzled layout; the swizzled layout additionally
- *  requires H divisible by 128 and, for multiple experts, VARYING_FIRST_DIM.
+ *  the grouped output has logical shape [N, H]. The output's first dims and tensor
+ *  offsets describe the groups.
+ *
+ *  With an NVTE_MXFP8_1D_SCALING output, the SwiGLU "recompute" is fused with MXFP8
+ *  columnwise quantization: only the columnwise output is produced (it feeds the MoE
+ *  FC2 weight-gradient GEMM), and the SiLU is approximate. Restrictions: uniform H
+ *  across experts (SAME_BOTH_DIMS / VARYING_FIRST_DIM), per-expert token counts
+ *  divisible by 128, and \p prob in the dtype of \p input. Scales may be compact or in
+ *  the cuBLAS GEMM-swizzled layout; the swizzled layout additionally requires H
+ *  divisible by 128 and, for multiple experts, VARYING_FIRST_DIM.
+ *
+ *  With an unquantized output, the rowwise output has the same values as
+ *  nvte_scaled_swiglu with a contiguous [act | gate] layout. With varying first dims,
+ *  the output's tensor_offsets (int64 element offsets into the output) are required, and
+ *  the rows past tensor_offsets[num_tensors] / H, in the input, prob and output, are
+ *  neither read nor written.
  *
  *  \param[in]     input     Grouped input tensor [N, 2H] ([act|gate]).
- *  \param[in]     prob      Per-token weights, at least N elements, in the same
- *                           dtype as \p input.
- *  \param[in,out] output    Grouped output tensor [N, H] (columnwise MXFP8).
+ *  \param[in]     prob      Per-token weights, one per row of \p input (at least N
+ *                           elements with an MXFP8 output).
+ *  \param[in,out] output    Grouped output tensor [N, H].
  *  \param[in]     stream    CUDA stream used for the operation.
  */
 void nvte_group_scaled_swiglu(const NVTEGroupedTensor input, const NVTETensor prob,
@@ -595,6 +605,26 @@ static inline void nvte_clamped_dswiglu_v2(const NVTETensor grad, const NVTETens
 void nvte_scaled_dswiglu(const NVTETensor grad, const NVTETensor input, const NVTETensor act_scales,
                          NVTETensor grad_input, NVTETensor grad_act_scales,
                          int64_t glu_interleave_size, cudaStream_t stream);
+
+/*! \brief Grouped scaled SwiGLU backward.
+ *
+ *  Unquantized grouped counterpart of nvte_scaled_dswiglu with a contiguous [act | gate]
+ *  layout, for the forward of nvte_group_scaled_swiglu. The grad_input's first dims and
+ *  tensor offsets describe the groups. With varying first dims, its tensor_offsets (int64
+ *  element offsets into grad_input) are required, and the rows past
+ *  tensor_offsets[num_tensors] / 2H, in every tensor argument, are neither read nor written.
+ *
+ *  \param[in]     grad        Incoming grouped gradient [N, H].
+ *  \param[in]     input       Forward grouped input [N, 2H].
+ *  \param[in]     prob        Per-token weights of shape [N].
+ *  \param[in,out] grad_input  Outgoing grouped gradient [N, 2H].
+ *  \param[in,out] grad_prob   Optional per-token weight gradient of shape [N], or null.
+ *                             It receives sum(grad * SwiGLU(input), dim=-1).
+ *  \param[in]     stream      CUDA stream used for the operation.
+ */
+void nvte_group_scaled_dswiglu(const NVTEGroupedTensor grad, const NVTEGroupedTensor input,
+                               const NVTETensor prob, NVTEGroupedTensor grad_input,
+                               NVTETensor grad_prob, cudaStream_t stream);
 
 /*! \brief Computes row-scaled SiTU-GLU backward without materializing GLU deinterleave.
  *
