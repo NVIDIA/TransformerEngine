@@ -48,7 +48,7 @@ from transformer_engine.pytorch.distributed import (
     is_fp8_activation_recompute_enabled,
     in_fp8_activation_recompute_phase,
 )
-from transformer_engine.pytorch.cpp_extensions import general_gemm
+from transformer_engine.pytorch.cpp_extensions import general_gemm, general_grouped_gemm
 from transformer_engine.common import recipe
 from transformer_engine.pytorch import DType
 from utils import ModelConfig, recipe_id, reset_rng_states, skip_unsupported_backward_override
@@ -2840,3 +2840,114 @@ def test_noncontiguous():
     out = _run_module(g2, b)
 
     assert_allclose(out, outT, 1e-7)
+
+
+@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize("layout", ["NT", "NN"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_concurrent_gemms(capture, layout, dtype):
+    """Check independent caller streams, including two graphs captured on one stream."""
+    hidden, experts = 4096, 128
+    tokens = 16384 if layout == "NT" else 8192
+    input_shape = (tokens, hidden) if layout == "NT" else (experts, hidden)
+    output_shape = (experts, hidden) if layout == "NT" else (tokens, hidden)
+    reduction = tokens if layout == "NT" else experts
+    inputs = [torch.full(input_shape, v, device="cuda", dtype=dtype) for v in (1, 2)]
+    grads = [torch.full((tokens, experts), v, device="cuda", dtype=dtype) for v in (1, 3)]
+    outputs = [torch.empty(output_shape, device="cuda", dtype=dtype) for _ in inputs]
+
+    def run(i):
+        general_gemm(inputs[i], grads[i], dtype, layout=layout, grad=True, out=outputs[i])
+
+    streams = [torch.cuda.Stream() for _ in inputs]
+    for stream in streams:
+        stream.wait_stream(torch.cuda.current_stream())
+
+    graphs = []
+    if capture:
+        capture_stream = torch.cuda.Stream()
+        capture_stream.wait_stream(torch.cuda.current_stream())
+        for i in range(len(inputs)):
+            with torch.cuda.stream(capture_stream):
+                run(i)
+            capture_stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=capture_stream):
+                run(i)
+            graphs.append(graph)
+
+    for stream, output in zip(streams, outputs):
+        with torch.cuda.stream(stream):
+            output.zero_()
+
+    for _ in range(4):
+        for i, stream in enumerate(streams):
+            with torch.cuda.stream(stream):
+                if capture:
+                    graphs[i].replay()
+                else:
+                    run(i)
+
+    for stream, output, value in zip(streams, outputs, (reduction, 6 * reduction)):
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.testing.assert_close(output, torch.full_like(output, value), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("capture", [False, True])
+def test_grouped_gemm_partial_submission(capture, monkeypatch):
+    """The first GEMM must complete when a later GEMM throws."""
+    monkeypatch.setenv("NVTE_USE_CUTLASS_GROUPED_GEMM", "0")
+    dtype = torch.bfloat16
+    reduction, hidden, experts = 8192, 512, 64
+    inputs = [torch.ones((reduction, hidden), device="cuda", dtype=dtype) for _ in range(2)]
+    grads = [torch.ones((reduction, experts), device="cuda", dtype=dtype) for _ in inputs]
+    outputs = [torch.empty((experts, hidden), device="cuda", dtype=dtype) for _ in inputs]
+    no_bias = torch.empty(0, device="cuda", dtype=dtype)
+    valid_bias = torch.zeros(hidden, device="cuda", dtype=dtype)
+    invalid_bias = torch.zeros_like(valid_bias, dtype=torch.float32)
+
+    def run(second_bias):
+        general_grouped_gemm(
+            inputs,
+            grads,
+            outputs,
+            [None, None],
+            dtype,
+            layout="NT",
+            m_splits=[experts, experts],
+            bias=[no_bias, second_bias],
+            use_bias=True,
+        )
+
+    def reject_second_gemm():
+        for out in outputs:
+            out.fill_(-1)
+        # Native bias validation rejects the second call after the first was enqueued.
+        with pytest.raises(
+            RuntimeError, match="Non-FP8/FP4 GEMM bias dtype must match output dtype"
+        ):
+            run(invalid_bias)
+        return [out.clone() for out in outputs]
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run(valid_bias)
+    stream.synchronize()
+    for out in outputs:
+        torch.testing.assert_close(out, torch.full_like(out, reduction), atol=0, rtol=0)
+
+    with torch.cuda.stream(stream):
+        if capture:
+            graph = torch.cuda.CUDAGraph()
+            # Capture must end successfully even though a helper-stream GEMM threw.
+            with torch.cuda.graph(graph, stream=stream):
+                observed = reject_second_gemm()
+            inputs[0].fill_(2)
+            graph.replay()
+        else:
+            inputs[0].fill_(2)
+            observed = reject_second_gemm()
+    stream.synchronize()
+    for out, value in zip(observed, (2 * reduction, -1)):
+        torch.testing.assert_close(out, torch.full_like(out, value), atol=0, rtol=0)
