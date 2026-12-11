@@ -1858,11 +1858,18 @@ class TestMoeEpSequential(_EpTestCase):
     @_mxfp8_align_test
     @_overlap_test
     def test_moe_overlap_op_bitwise(self):
-        """Two deterministic fused runs produce identical outputs and gradients."""
+        """Two fused runs under PyTorch deterministic algorithms produce identical outputs and
+        gradients."""
         if not DETERMINISTIC:
             self.skipTest("bitwise reproducibility needs ep_bootstrap deterministic=True")
-        for recipe in _overlap_recipes():
-            self._check_moe_overlap_op(recipe, bitwise=True)
+        enabled = torch.are_deterministic_algorithms_enabled()
+        warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        try:
+            for recipe in _overlap_recipes():
+                self._check_moe_overlap_op(recipe, bitwise=True)
+        finally:
+            torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
 
     def _check_moe_overlap_op(
         self, recipe, quantized_weights=False, main_grad=None, overwrite=False, input_grad=True,
@@ -2158,21 +2165,6 @@ class TestMoeEpSequential(_EpTestCase):
             self._check_moe_overlap_op(None)
         finally:
             os.environ.pop("NCCL_EP_DISPATCH_SMS", None)
-
-    @_mxfp8_align_test
-    @_overlap_test
-    def test_moe_overlap_under_deterministic(self):
-        """FusedMoE runs and matches the unfused ops when PyTorch deterministic algorithms are
-        enabled."""
-        enabled = torch.are_deterministic_algorithms_enabled()
-        warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
-        torch.use_deterministic_algorithms(True, warn_only=True)
-        try:
-            for recipe in _overlap_recipes():
-                with self.subTest(recipe=recipe):
-                    self._check_moe_overlap_op(recipe)
-        finally:
-            torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
 
     @_mxfp8_align_test
     @_overlap_test
