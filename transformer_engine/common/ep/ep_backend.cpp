@@ -466,18 +466,6 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
     }
   }
 
-  // NCCL EP reads the last-chunk SM counts of the signaled combine from the environment at group
-  // creation, and splits the combine only when the push count is set. These are not exposed as
-  // config: honor a caller-set env, otherwise default the push count once per process so the split
-  // runs.
-  constexpr int kDefaultCombinePushLastChunkSms = 64;
-  static std::once_flag push_env_once;
-  const int push_sms = std::min(kDefaultCombinePushLastChunkSms, device_sms);
-  std::call_once(push_env_once, [push_sms]() {
-    setenv("NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS", std::to_string(push_sms).c_str(),
-           /*overwrite=*/0);
-  });
-
   // NCCL EP reads its SM-count variables once, at group creation.
   sm_count_env_ = nullptr;
   for (const char* name : {"NCCL_EP_COMM_SMS", "NCCL_EP_DISPATCH_SMS", "NCCL_EP_COMBINE_SMS",
