@@ -137,7 +137,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
  *      result     = unweighted sum of each token's top_k expert_out rows
  *
  *  Schedule (time --->; FC2 runs chunk 0 on all SMs, then frees combine_fwd_num_sms SMs for the
- *  combine to push ready chunks):
+ *  combine to push ready chunks; with reserved SMs it runs on the other SMs throughout):
  *      FC2     |--- chunk 0 (all SMs) ---|--- other SMs -------|
  *      combine |                         |--- push chunks ---------|
  *

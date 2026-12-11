@@ -863,8 +863,9 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
     check_vector(*recv_topk_weights_t, rows, DType::kFloat32, "recv_topk_weights");
   }
 
-  // The GEMM launches on every SM; the clusters past those beside the combine stop after the
-  // first chunk and leave their SMs to the combine.
+  // Without a reserve the GEMM launches on every SM and the clusters past those beside the combine
+  // stop after the first chunk, leaving their SMs to the combine; with one it launches on the
+  // clusters beside the combine only.
   ep::WorkspaceLayout layout;
   const size_t crows = compile_rows(ctx, rows, num_experts);
   const ep::EpCombineGemmConfig config =
