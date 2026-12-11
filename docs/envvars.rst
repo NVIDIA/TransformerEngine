@@ -648,6 +648,13 @@ Using Specific Attention Backend
 Configuring FP8 for Attention
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+For PyTorch per-tensor FP8 fused attention, cuDNN's internal softmax scale is
+derived from the FP8 format and the effective dropout probability for both
+delayed and current scaling. For E4M3, the scale is 448 without dropout and
+:math:`448(1-p)` with dropout probability :math:`p`. This also applies when a
+custom recipe selects the per-tensor FP8 fused backend. The custom ``dpa/s``
+quantizer does not control the cuDNN softmax scale.
+
 .. code-block:: bash
 
    # Use DelayedScaling for attention, CurrentScaling for linear layers

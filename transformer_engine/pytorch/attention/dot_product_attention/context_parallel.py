@@ -981,7 +981,6 @@ def cp_p2p_fwd_fused_attn(
     v_fp8,
     fwd_nominal_dtype,
     QKV_quantizer,
-    S_quantizer_per_step,
     O_quantizer_per_step,
     rank,
     step,
@@ -1078,7 +1077,6 @@ def cp_p2p_fwd_fused_attn(
             q_part, k_part, v_part, new_qkv_layout, qkv_scale_inv_format = combine_and_quantize(
                 qkv_layout, q_part, k_part, v_part, QKV_quantizer
             )
-        fp8_meta_kwargs["s_quantizer"] = S_quantizer_per_step
         fp8_meta_kwargs["o_quantizer"] = O_quantizer_per_step
 
     out_per_step, aux_ctx_tensors, *max_logit = fused_attn_fwd(
@@ -1329,7 +1327,6 @@ def cp_p2p_bwd_fused_attn(
     deterministic,
     fwd_nominal_dtype,
     bwd_nominal_dtype,
-    S_quantizer,
     dP_quantizer_per_step,
     dQKV_quantizer_per_step,
     QKV_quantizer_per_step,
@@ -1399,7 +1396,6 @@ def cp_p2p_bwd_fused_attn(
                 [(dout_part, dO_quantizer_per_step)],
                 do_format,
             )
-        fp8_meta_kwargs["s_quantizer"] = S_quantizer
         fp8_meta_kwargs["dp_quantizer"] = dP_quantizer_per_step
         fp8_meta_kwargs["dqkv_quantizer"] = dQKV_quantizer_per_step
 
@@ -1676,7 +1672,6 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
         cu_seqlens_q_per_step = [None for _ in range(cp_size)]
         cu_seqlens_kv_per_step = [None for _ in range(cp_size)]
         amax_per_step = None
-        S_quantizer_per_step = [None for _ in range(cp_size)]
         O_quantizer_per_step = [None for _ in range(cp_size)]
         max_logit_per_step = [None, None]
         max_logit = None
@@ -1698,7 +1693,7 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
         (
             QKV_quantizer,
             O_quantizer,
-            S_quantizer,
+            _,
             dQKV_quantizer,
             dO_quantizer,
             dP_quantizer,
@@ -1762,23 +1757,20 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                 layer_number,
                 QKV_quantizer,
                 O_quantizer,
-                S_quantizer,
+                None,  # S quantizer
                 dQKV_quantizer,
                 dO_quantizer,
                 dP_quantizer,
             )
 
-            # amax_per_step[0]: amax_s x cp_size
-            # amax_per_step[1]: amax_o x cp_size
-            amax_per_step = torch.zeros((2, cp_size), dtype=torch.float32, device=q.device)
+            if fp8_recipe.delayed():
+                amax_per_step = torch.zeros(cp_size, dtype=torch.float32, device=q.device)
             # per_step tensors are not reduced even if Float8CurrentScaling.with_amax_reduction=True;
             # only used to hold temporary scale/amax values (output only, no quantization op)
             for i in range(cp_size):
-                S_quantizer_per_step[i] = S_quantizer.copy() if S_quantizer is not None else None
                 O_quantizer_per_step[i] = O_quantizer.copy()
                 if fp8_recipe.delayed():
-                    S_quantizer_per_step[i].amax = amax_per_step[0][i].reshape((1,))
-                    O_quantizer_per_step[i].amax = amax_per_step[1][i].reshape((1,))
+                    O_quantizer_per_step[i].amax = amax_per_step[i].reshape((1,))
         else:
             # q_f16:   torch.Tensor, dtype=fwd_nominal_dtype
             # q, k, v: torch.Tensor, dtype=fwd_nominal_dtype
@@ -1992,7 +1984,6 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                             v_fp8,
                             fwd_nominal_dtype,
                             QKV_quantizer,
-                            S_quantizer_per_step[i],
                             O_quantizer_per_step[i],
                             rank,
                             i,
@@ -2286,9 +2277,7 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
 
         # update FP8 quantizers: amax across cp_size steps
         if fp8 and use_fused_attention and fp8_recipe.delayed():
-            amax_cp_fwd = amax_per_step.amax(dim=1)
-            S_quantizer.amax.copy_(amax_cp_fwd[0])
-            O_quantizer.amax.copy_(amax_cp_fwd[1])
+            O_quantizer.amax.copy_(amax_per_step.amax())
 
         if fp8:
             # print quantizers
@@ -2297,7 +2286,7 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                 layer_number,
                 QKV_quantizer,
                 O_quantizer,
-                S_quantizer,
+                None,  # S quantizer
                 dQKV_quantizer,
                 dO_quantizer,
                 dP_quantizer,
@@ -2420,15 +2409,12 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
         ctx.dP_quantizer = dP_quantizer
         ctx.QKV_quantizer = QKV_quantizer
         ctx.O_quantizer = O_quantizer
-        ctx.S_quantizer = S_quantizer
         if ctx.fp8:
             ctx.QKV_quantizer = QKV_quantizer.copy()
             ctx.O_quantizer = O_quantizer.copy()
-            ctx.S_quantizer = S_quantizer.copy() if S_quantizer is not None else None
             if fp8_recipe.delayed():
                 ctx.QKV_quantizer.scale = QKV_quantizer.scale.clone()
                 ctx.O_quantizer.scale = O_quantizer.scale.clone()
-                ctx.S_quantizer.scale = S_quantizer.scale.clone()
 
         nvtx_range_pop(f"{nvtx_label}")
 
@@ -2580,7 +2566,7 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                 ctx.layer_number,
                 ctx.QKV_quantizer,
                 ctx.O_quantizer,
-                ctx.S_quantizer,
+                None,  # S quantizer
                 ctx.dQKV_quantizer,
                 ctx.dO_quantizer,
                 ctx.dP_quantizer,
@@ -2792,7 +2778,6 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                     ctx.deterministic,
                     ctx.fwd_nominal_dtype,
                     bwd_nominal_dtype,
-                    ctx.S_quantizer,
                     dP_quantizer_per_step[i],
                     dQKV_quantizer_per_step[i],
                     ctx.QKV_quantizer,
@@ -3125,7 +3110,7 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                 ctx.layer_number,
                 ctx.QKV_quantizer,
                 ctx.O_quantizer,
-                ctx.S_quantizer,
+                None,  # S quantizer
                 ctx.dQKV_quantizer,
                 ctx.dO_quantizer,
                 ctx.dP_quantizer,
@@ -3426,7 +3411,7 @@ class AttnFuncWithCPAndKVAllGather(torch.autograd.Function):
         (
             QKV_quantizer,
             O_quantizer,
-            S_quantizer,
+            _,
             dQKV_quantizer,
             dO_quantizer,
             dP_quantizer,
@@ -3445,7 +3430,6 @@ class AttnFuncWithCPAndKVAllGather(torch.autograd.Function):
                 )
             if not fp8_recipe.mxfp8():
                 q, k, v = [q_fp8._data, k_fp8._data, v_fp8._data]
-            fp8_meta_kwargs["s_quantizer"] = S_quantizer
             fp8_meta_kwargs["o_quantizer"] = O_quantizer
         elif use_fused_attention:
             fused_attn_backend = FusedAttnBackend["F16"]
@@ -3989,15 +3973,12 @@ class AttnFuncWithCPAndKVAllGather(torch.autograd.Function):
         ctx.dP_quantizer = dP_quantizer
         ctx.QKV_quantizer = QKV_quantizer
         ctx.O_quantizer = O_quantizer
-        ctx.S_quantizer = S_quantizer
         if ctx.fp8:
             ctx.QKV_quantizer = QKV_quantizer.copy()
             ctx.O_quantizer = O_quantizer.copy()
-            ctx.S_quantizer = S_quantizer.copy() if S_quantizer is not None else None
             if ctx.fp8_recipe.delayed():
                 ctx.QKV_quantizer.scale = QKV_quantizer.scale.clone()
                 ctx.O_quantizer.scale = O_quantizer.scale.clone()
-                ctx.S_quantizer.scale = S_quantizer.scale.clone()
 
         nvtx_range_pop("transformer_engine.AttnFuncWithCPAndKVAllGather.forward")
         if return_max_logit:
@@ -4264,7 +4245,6 @@ class AttnFuncWithCPAndKVAllGather(torch.autograd.Function):
                         do_scale_inv_format = None
                         if ctx.fp8:
                             fused_attn_backend = FusedAttnBackend["FP8"]
-                            fp8_meta_kwargs["s_quantizer"] = ctx.S_quantizer
                             fp8_meta_kwargs["dp_quantizer"] = ctx.dP_quantizer
                             fp8_meta_kwargs["dqkv_quantizer"] = ctx.dQKV_quantizer
                             # FP8DS or (FP8CS+not _dpa_fp8_cs_o_in_f16): q/k/v/o/do all in FP8
@@ -4721,7 +4701,7 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
         fused_attn_backend = None
         max_logit = None
 
-        QKV_quantizer, O_quantizer, S_quantizer, dQKV_quantizer, dO_quantizer, dP_quantizer = (
+        QKV_quantizer, O_quantizer, _, dQKV_quantizer, dO_quantizer, dP_quantizer = (
             dpa_utils.get_attention_quantizers(fp8, quantizers)
         )
 
@@ -4738,7 +4718,6 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
                 )
             if not fp8_recipe.mxfp8():
                 q, k, v = [q_fp8._data, k_fp8._data, v_fp8._data]
-            fp8_meta_kwargs["s_quantizer"] = S_quantizer
             fp8_meta_kwargs["o_quantizer"] = O_quantizer
         else:
             if use_fused_attention:
@@ -5048,15 +5027,12 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
         ctx.dP_quantizer = dP_quantizer
         ctx.QKV_quantizer = QKV_quantizer
         ctx.O_quantizer = O_quantizer
-        ctx.S_quantizer = S_quantizer
         if ctx.fp8:
             ctx.QKV_quantizer = QKV_quantizer.copy()
             ctx.O_quantizer = O_quantizer.copy()
-            ctx.S_quantizer = S_quantizer.copy() if S_quantizer is not None else None
             if fp8_recipe.delayed():
                 ctx.QKV_quantizer.scale = QKV_quantizer.scale.clone()
                 ctx.O_quantizer.scale = O_quantizer.scale.clone()
-                ctx.S_quantizer.scale = S_quantizer.scale.clone()
 
         nvtx_range_pop("transformer_engine.AttnFuncWithCPAndQKVOA2A.forward")
         if return_max_logit:
@@ -5103,7 +5079,6 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
                 dout_fp8 = dout
             if not ctx.fp8_recipe.mxfp8():
                 dout = dout._data
-            fp8_meta_kwargs["s_quantizer"] = ctx.S_quantizer
             fp8_meta_kwargs["dp_quantizer"] = ctx.dP_quantizer
             fp8_meta_kwargs["dqkv_quantizer"] = ctx.dQKV_quantizer
         else:
