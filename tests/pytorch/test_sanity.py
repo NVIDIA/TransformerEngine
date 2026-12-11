@@ -3,6 +3,9 @@
 # See LICENSE for license information.
 
 from typing import Optional, List
+import subprocess
+import sys
+import textwrap
 
 import torch
 import pytest
@@ -741,6 +744,27 @@ def test_sanity_layernorm_mlp(
         checkpoint=checkpoint,
     )
     _test_sanity_common(block, dtype, config, fp8_recipe, skip_wgrad, skip_dgrad, microbatching)
+
+
+def test_sanity_layernorm_mlp_checkpoint_fresh_process():
+    """With checkpoint=True, the first CUDA work of the backward is the norm recompute on
+    PyTorch's autograd thread, which may not have a CUDA context yet. Only a fresh process
+    has such a thread, hence the subprocess."""
+    code = textwrap.dedent(
+        """
+        import torch
+        import transformer_engine.pytorch as te
+
+        block = te.LayerNormMLP(32, 128, params_dtype=torch.bfloat16, checkpoint=True)
+        x = torch.randn(64, 32, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        block(x).sum().backward()
+        torch.cuda.synchronize()
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False, timeout=300
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize(
