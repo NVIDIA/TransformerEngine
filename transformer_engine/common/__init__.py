@@ -479,17 +479,17 @@ def ep_gemm_backends_registered() -> bool:
 def _register_cutedsl_backends() -> bool:
     """
     Attempt to register CuTeDSL backends for on-demand compilation via TVM-FFI.
-    Returns True if the CuTeDSL backends are successfully registered.
-    Otherwise, return False. In this case C++ will fail to retrieve CuTeDSL kernels via TVM-FFI,
-    and skip dispatching to CuTeDSL kernels, falling back to the default TE CUDA C++ kernels.
+    Returns True if the general quantization backends registered; the EP grouped GEMM backends are
+    tracked separately via ep_gemm_backends_registered(). On False, C++ fails to retrieve CuTeDSL
+    kernels via TVM-FFI and falls back to the default TE CUDA C++ kernels.
     """
     try:
         from transformer_engine.common import CuTeDSL
 
-        ep_registered = CuTeDSL.register_cutedsl_backends()
+        core_registered, ep_registered = CuTeDSL.register_cutedsl_backends()
         global _EP_GEMM_BACKENDS_REGISTERED  # pylint: disable=global-statement
         _EP_GEMM_BACKENDS_REGISTERED = ep_registered
-        return True
+        return core_registered
     except Exception as e:  # pylint: disable=broad-exception-caught
         logging.warning(
             "Failed to register CuTeDSL backends: %s. Will fall back to default TE CUDA C++"

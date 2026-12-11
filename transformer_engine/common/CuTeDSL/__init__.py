@@ -57,18 +57,30 @@ def _register_ep_backends() -> bool:
     return True
 
 
-def register_cutedsl_backends() -> bool:
+def _register_core_backends() -> bool:
+    """Register the general CuTeDSL quantization backends and return whether that succeeded."""
+    try:
+        for entrypoint in (
+            get_mxfp8_quantization_function,
+            get_mxfp8_gated_quantization_function,
+            get_mxfp8_group_quantization_function,
+            get_mxfp8_dequantization_function,
+            get_mxfp8_requantization_function,
+            get_nvfp4_quantization_function,
+        ):
+            tvm_ffi.register_global_func(entrypoint.__name__, entrypoint, override=True)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        logger.warning("CuTeDSL quantization backends are unavailable: %s", e)
+        return False
+    return True
+
+
+def register_cutedsl_backends() -> tuple[bool, bool]:
     """Register all available CuTeDSL backends for on-demand compilation via TVM-FFI.
-    The C++ dispatcher retrieves them by the names defined here. Returns whether the EP grouped
-    GEMM backends registered.
+    The C++ dispatcher retrieves them by the names defined here. Returns whether the general
+    quantization backends registered and whether the EP grouped GEMM backends registered; a
+    failure in one leaves the other registered.
     """
-    for entrypoint in (
-        get_mxfp8_quantization_function,
-        get_mxfp8_gated_quantization_function,
-        get_mxfp8_group_quantization_function,
-        get_mxfp8_dequantization_function,
-        get_mxfp8_requantization_function,
-        get_nvfp4_quantization_function,
-    ):
-        tvm_ffi.register_global_func(entrypoint.__name__, entrypoint, override=True)
-    return _register_ep_backends()
+    core_registered = _register_core_backends()
+    ep_registered = _register_ep_backends()
+    return core_registered, ep_registered

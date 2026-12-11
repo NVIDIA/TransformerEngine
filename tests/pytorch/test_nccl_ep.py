@@ -122,7 +122,9 @@ def test_moe_overlap_needs_registered_cutedsl_backends(monkeypatch):
 def test_ep_backend_registration_reports_import_failure(monkeypatch):
     cutedsl = pytest.importorskip("transformer_engine.common.CuTeDSL")
     monkeypatch.setitem(sys.modules, "transformer_engine.common.CuTeDSL.ep_gemm", None)
-    assert cutedsl.register_cutedsl_backends() is False
+    core_registered, ep_registered = cutedsl.register_cutedsl_backends()
+    assert core_registered is True
+    assert ep_registered is False
 
 
 @pytest.mark.parametrize(
