@@ -558,10 +558,14 @@ void launch_requant(const Tensor& t, const GemmScratch& scratch, size_t rows, si
   const std::vector<size_t> shape{rows, cols};
   const std::vector<size_t> scale_shape{rows * cols / MXFP8_SCALE_DIM};
   const std::vector<size_t> offset_shape{num_experts + 1};
+  const std::vector<size_t> first_dims_shape{num_experts};
   GroupedTensorWrapper input(num_experts, shape, NVTE_MXFP8_1D_SCALING);
   input.set_rowwise_data(t.data.dptr, t.dtype(), shape);
   input.set_rowwise_scale_inv(t.scale_inv.dptr, DType::kFloat8E8M0, scale_shape);
   input.set_tensor_offsets(scratch.requant_offsets, DType::kInt64, offset_shape);
+  // Mark the slabs as unequal so the requant takes the offset-driven kernel; the expert boundaries
+  // come from tensor_offsets, so the first_dims values themselves are unread.
+  input.set_first_dims(scratch.requant_offsets, DType::kInt64, first_dims_shape);
   GroupedTensorWrapper output(num_experts, shape, NVTE_MXFP8_1D_SCALING);
   output.set_columnwise_data(t.columnwise_data.dptr, t.columnwise_data.dtype, shape);
   output.set_columnwise_scale_inv(t.columnwise_scale_inv.dptr, DType::kFloat8E8M0, scale_shape);
@@ -569,8 +573,7 @@ void launch_requant(const Tensor& t, const GemmScratch& scratch, size_t rows, si
   output.set_with_gemm_swizzled_scales(true);
   GroupedTensor* const in = convertNVTEGroupedTensorCheck(input.data());
   GroupedTensor* const out = convertNVTEGroupedTensorCheck(output.data());
-  const bool ok = cutedsl_backend::mxfp8_requantize_cutedsl(*in, out, nullptr, stream,
-                                                            /*force_warp_tile=*/true);
+  const bool ok = cutedsl_backend::mxfp8_requantize_cutedsl(*in, out, nullptr, stream);
   NVTE_CHECK(ok, "the EP MXFP8 requant is not available: ", kCutedslNeeds);
 }
 
