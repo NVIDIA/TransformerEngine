@@ -106,15 +106,15 @@ inline ncclEpTensor_t make_nccl_ep_tensor(const NVTETensor t, NVTEShape& shape_o
   return desc;
 }
 
-// A runtime older than NCCL EP 0.3.0 ignores the signal and never raises the flags, so the
+// A runtime older than NCCL EP 0.3.1 ignores the signal and never raises the flags, so the
 // overlapped GEMM would wait forever. Reject a signaled op on such a runtime up front.
 void require_signal_capable(const char* call) {
-  constexpr int kMinSignalVersion = 300;  // NCCL EP 0.3.0
+  constexpr int kMinSignalVersion = 301;  // NCCL EP 0.3.1
   const int version = nccl_ep::runtime_version();
   NVTE_CHECK(version >= kMinSignalVersion, "The loaded NCCL EP runtime ", version / 10000, ".",
              (version / 100) % 100, ".", version % 100,
              " does not support the overlap completion signal required by the ", call,
-             "; it needs NCCL EP >= 0.3.0. Use a compatible runtime or disable the overlap.");
+             "; it needs NCCL EP >= 0.3.1. Use a compatible runtime or disable the overlap.");
 }
 
 // attach() returns the NCCL EP signal to wire into a call, or nullptr when no signal is given.
@@ -203,6 +203,16 @@ EPBackend& EPBackend::get() {
   NVTE_CHECK(inst.initialized_, "EPBackend not initialized on device ", device,
              ". Call nvte_ep_initialize() first.");
   return inst;
+}
+
+void EPBackend::check_cluster_occupancy() {
+  std::call_once(cluster_check_once_, [] {
+    const int device_sms = cuda::sm_count();
+    const int max_clusters = cuda::max_active_clusters(static_cast<int>(kClusterSize));
+    NVTE_CHECK(max_clusters == device_sms / static_cast<int>(kClusterSize), "the device runs ",
+               max_clusters, " clusters of ", kClusterSize, " SMs at once, not ", device_sms, " / ",
+               kClusterSize);
+  });
 }
 
 void EPBackend::validate_config(const NVTEEpGroupConfig& config) {
@@ -399,15 +409,11 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   for (const int num_sms : {group_config.dispatch_fwd_num_sms, group_config.combine_fwd_num_sms,
                             group_config.dispatch_bwd_num_sms, group_config.combine_bwd_num_sms,
                             group_config.shuffle_num_sms, group_config.preprocess_num_sms}) {
-    NVTE_CHECK(num_sms <= device_sms, "EP num_sms must be <= the device SM count (", device_sms,
-               "), got ", num_sms);
+    NVTE_CHECK(num_sms >= 0 && num_sms <= device_sms, "EP num_sms must be in [0, ", device_sms,
+               "], the device SM count, got ", num_sms);
   }
-  // The overlapped GEMM tails size their grids as SMs / kClusterSize clusters; verify once here
-  // that the device actually co-schedules that many clusters.
-  const int max_clusters = cuda::max_active_clusters(static_cast<int>(kClusterSize));
-  NVTE_CHECK(max_clusters == device_sms / static_cast<int>(kClusterSize), "the device runs ",
-             max_clusters, " clusters of ", kClusterSize, " SMs at once, not ", device_sms, " / ",
-             kClusterSize);
+  NVTE_CHECK(group_config.reserved_sms >= 0 && group_config.reserved_sms < device_sms,
+             "reserved_sms must be in [0, ", device_sms, "), got ", group_config.reserved_sms);
   const auto inherit = [](int num_sms, int fallback) { return num_sms > 0 ? num_sms : fallback; };
   group_config_.dispatch_bwd_num_sms =
       inherit(group_config.dispatch_bwd_num_sms, group_config.dispatch_fwd_num_sms);

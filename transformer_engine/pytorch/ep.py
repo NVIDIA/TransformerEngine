@@ -9,7 +9,7 @@ import atexit
 import math
 import os
 import warnings
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from typing import Optional, TYPE_CHECKING
 
 import torch
@@ -227,7 +227,8 @@ def ep_bootstrap(
 
     ``max_num_sms`` caps the SMs of the forward dispatch and combine kernels, which the backward
     ones inherit; ``sm_config`` (an ``EpSmConfig``) sets the SM budgets of the NCCL EP kernels.
-    Zero budgets are left to NCCL EP. Set at most one of the two.
+    Zero budgets are left to NCCL EP, except the forward dispatch and combine budgets under the
+    overlapped MoE ops, which default to 24 SMs. Set at most one of the two.
 
     ``deterministic`` makes EP outputs and gradients reproducible by fixing the token delivery and
     accumulation order (with a slight performance overhead). When ``None`` (default), it is enabled
@@ -238,15 +239,19 @@ def ep_bootstrap(
         deterministic = _deterministic_requested()
     eager = recv_capacity_per_rank is None
     moe_overlap = _moe_overlap_available() and not zero_copy
-    # Default the forward dispatch/combine SMs for the te.ops MoE overlap when neither budget is set.
-    if max_num_sms == 0 and sm_config is None and moe_overlap:
-        max_num_sms = _OVERLAP_COMM_SMS
     if max_num_sms and sm_config is not None:
         raise ValueError("max_num_sms and sm_config are mutually exclusive; set only one")
     if max_num_sms:
         sm_config = EpSmConfig(dispatch_fwd_num_sms=max_num_sms, combine_fwd_num_sms=max_num_sms)
     sm_config = sm_config or EpSmConfig()
     _check_non_negative_ints(sm_config)
+    if moe_overlap:
+        # The overlapped ops split the SMs by these budgets, so an unset one takes the default.
+        sm_config = replace(
+            sm_config,
+            dispatch_fwd_num_sms=sm_config.dispatch_fwd_num_sms or _OVERLAP_COMM_SMS,
+            combine_fwd_num_sms=sm_config.combine_fwd_num_sms or _OVERLAP_COMM_SMS,
+        )
     if recv_capacity_per_rank is not None and recv_capacity_per_rank < 1:
         raise ValueError(
             "ep_bootstrap: recv_capacity_per_rank must be positive; pass None for eager mode"

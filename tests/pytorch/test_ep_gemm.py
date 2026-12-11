@@ -30,6 +30,10 @@ if OVERLAP:
                 dispatch_gemm,
                 wgrad_gemm,
             )
+            from transformer_engine.common.CuTeDSL.utils import (
+                DELAYED_TENSOR_SCALING,
+                MXFP8_1D_SCALING,
+            )
 
             _OVERLAP_AVAILABLE = True
         except ImportError:
@@ -65,7 +69,7 @@ def _run_dispatch_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, de
     device = torch.device("cuda")
     hidden, n, experts = 1024, 1024, len(rows_per_expert)
     rows = sum(rows_per_expert) + TILE  # spare tile: the capacity exceeds the rows in use
-    scaling_mode = dispatch_gemm.MXFP8_1D_SCALING if mxfp8 else dispatch_gemm.DELAYED_TENSOR_SCALING
+    scaling_mode = MXFP8_1D_SCALING if mxfp8 else DELAYED_TENSOR_SCALING
     cfg = dispatch_gemm.DispatchGemmConfig(
         rows,
         hidden,

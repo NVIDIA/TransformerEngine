@@ -1082,8 +1082,22 @@ py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::o
   auto recv_tokens_te = operand_tensor(recv_tokens);
   auto act_out_te = operand_tensor(act_out);
   auto handle_mem_te = makeTransformerEngineTensor(handle_mem);
-  auto topk_idx_te = makeTransformerEngineTensor(topk_idx);
-  auto topk_weights_te = makeTransformerEngineTensor(topk_weights);
+  // Routing of any rank [..., top_k], as ep_dispatch accepts, is presented as [num_tokens, top_k].
+  NVTE_CHECK(topk_idx.dim() >= 2 && topk_weights.dim() >= 2,
+             "topk_idx and topk_weights must be at least 2D [..., top_k]");
+  NVTE_CHECK(topk_weights.is_contiguous() && topk_weights.scalar_type() == at::kFloat,
+             "topk_weights must be a contiguous float32 tensor");
+  const size_t topk_n = static_cast<size_t>(topk_idx.size(-1));
+  const size_t num_tokens = tokens_shape.data[0];
+  NVTE_CHECK(static_cast<size_t>(topk_weights.size(-1)) == topk_n &&
+                 static_cast<size_t>(topk_idx.numel()) == num_tokens * topk_n &&
+                 static_cast<size_t>(topk_weights.numel()) == num_tokens * topk_n,
+             "topk_idx and topk_weights must hold [", num_tokens,
+             ", top_k] routing for the tokens");
+  auto topk_idx_te = makeTransformerEngineTensor(topk_idx.data_ptr(), Shape{num_tokens, topk_n},
+                                                 get_contiguous_topk_idx_te_dtype(topk_idx));
+  auto topk_weights_te = makeTransformerEngineTensor(topk_weights.data_ptr(),
+                                                     Shape{num_tokens, topk_n}, DType::kFloat32);
   auto recv_topk_weights_te = makeTransformerEngineTensor(recv_topk_weights);
   auto tokens_per_expert_te = makeTransformerEngineTensor(tokens_per_expert);
   auto gemm_out_te = makeTransformerEngineTensor(gemm_out);
@@ -1270,7 +1284,13 @@ void ep_dispatch_gemm_bwd(at::Tensor handle_mem, py::object grad_gemm_out,
       weight_operand(weight, num_experts_of(expert_token_offsets), grad_recv_tokens.size(1));
   auto grad_recv_tokens_te = makeTransformerEngineTensor(grad_recv_tokens);
   auto grad_tokens_te = makeTransformerEngineTensor(grad_tokens);
-  auto grad_topk_weights_te = makeTransformerEngineTensor(grad_topk_weights);
+  NVTE_CHECK(grad_topk_weights.is_contiguous() && grad_topk_weights.scalar_type() == at::kFloat &&
+                 top_k > 0 && grad_topk_weights.numel() % top_k == 0,
+             "grad_topk_weights must be a contiguous float32 tensor of [num_tokens, top_k]");
+  auto grad_topk_weights_te = makeTransformerEngineTensor(
+      grad_topk_weights.data_ptr(),
+      Shape{static_cast<size_t>(grad_topk_weights.numel() / top_k), static_cast<size_t>(top_k)},
+      DType::kFloat32);
   WeightGradTensors wgrad(wgrad_input, weight_grad);
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
                                   get_topk_idx_te_dtype(topk_idx_dtype));

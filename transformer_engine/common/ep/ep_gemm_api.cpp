@@ -123,11 +123,15 @@ EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg,
   NVTE_CHECK(backend.sm_count_env() == nullptr,
              "the overlapped ops split the SMs by the ep_bootstrap counts; unset ",
              backend.sm_count_env(), " before ep_bootstrap");
-  // ep_sm_count() caps the concurrent fused-EP SMs (device minus reserved_sms); the device cluster
-  // occupancy is verified once at ep_bootstrap. combine_clusters additionally leaves the combine
-  // reduce (combine_reserve_sms()) room beside the GEMM.
+  // ep_sm_count() caps the concurrent fused-EP SMs (device minus reserved_sms), and the grids size
+  // from the device cluster occupancy, verified on the first overlapped op. combine_clusters
+  // additionally leaves the combine reduce (combine_reserve_sms()) room beside the GEMM.
+  backend.check_cluster_occupancy();
   const int ep_sm = backend.ep_sm_count();
   const int comm_sms_count = group.*comm_sms;
+  NVTE_CHECK(comm_sms_count > 0,
+             "the overlapped ops need an explicit SM budget for the NCCL EP call they overlap; set "
+             "it at ep_bootstrap");
   const int combine_reserve = backend.combine_reserve_sms();
   NVTE_CHECK(ep_sm - comm_sms_count >= static_cast<int>(kClusterSize), "fewer than ", kClusterSize,
              " SMs left beside the ", comm_sms_count, " communication SMs");
@@ -715,6 +719,9 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   } else {
     NVTE_CHECK(tokens_t.dtype() == DType::kBFloat16 && weight_t.dtype() == DType::kBFloat16,
                "tokens and weight must be bfloat16 or MXFP8");
+    NVTE_CHECK(recv_tokens_t.dtype() == DType::kBFloat16 &&
+                   gemm_out_t.dtype() == DType::kBFloat16 && act_out_t.dtype() == DType::kBFloat16,
+               "recv_tokens, gemm_out and act_out must be bfloat16");
   }
 
   // The GEMM runs beside the dispatch and its tail on the SMs the dispatch frees, both claiming

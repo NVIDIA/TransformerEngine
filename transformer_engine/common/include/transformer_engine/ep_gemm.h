@@ -25,7 +25,7 @@
  *    - SM 10.0, 10.3 or 10.7; EP within one NVLink domain; zero_copy off.
  *    - dispatch_output_per_expert_alignment is 256.
  *    - The CuTeDSL backend with the EP grouped GEMM kernels.
- *    - NCCL EP runtime 0.3.0 or newer, for signaling.
+ *    - NCCL EP runtime 0.3.1 or newer, for signaling.
  *    - recv_tokens_per_expert, expert_token_offsets and total_recv_tokens are int64.
  *    - MXFP8: hidden_dim a multiple of 512, ffn_dim a multiple of 256.
  *    - First call per shape compiles its GEMM: run it at warmup, outside CUDA graph capture.

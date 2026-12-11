@@ -37,6 +37,7 @@ from transformer_engine.pytorch.ep import (
     _ep_dispatch_raw,
 )
 from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Tensor
+import transformer_engine_torch as tex
 
 ZERO_COPY = os.environ.get("NVTE_EP_ZERO_COPY", "0") == "1"
 EAGER = os.environ.get("NVTE_EP_EAGER", "0") == "1"
@@ -1841,6 +1842,8 @@ class TestMoeEpSequential(_EpTestCase):
             (None, {"frozen": (1,), "main_grad": torch.bfloat16, "overwrite": True}),
             # Canonical gate/up storage instead of 32-wide interleaving.
             (None, {"glu_interleave_size": None}),
+            # Routing of rank 3 shares the token count of the 2D tokens.
+            (None, {"routing_rank3": True}),
         ]
         if len(_overlap_recipes()) > 1:
             recipe = MXFP8BlockScaling()
@@ -1874,6 +1877,7 @@ class TestMoeEpSequential(_EpTestCase):
     def _check_moe_overlap_op(
         self, recipe, quantized_weights=False, main_grad=None, overwrite=False, input_grad=True,
         params_to_bf16=False, ffn=HIDDEN_DIM, frozen=(), glu_interleave_size=32, bitwise=False,
+        routing_rank3=False,
     ):  # fmt: skip
         device = self.cfg.device
         config = self._overlap_config(recipe)
@@ -1907,6 +1911,9 @@ class TestMoeEpSequential(_EpTestCase):
         for idx in frozen:
             ops[idx].weight.requires_grad_(False)
         tokens, topk_idx, w, grad_out = self._moe_calls(1)[0]
+        if routing_rank3:
+            topk_idx = topk_idx.reshape(2, -1, topk_idx.shape[-1])
+            w = w.reshape(topk_idx.shape)
 
         def run(fused):
             # The BF16 grouped MLP fusion reads the weight data as stored, so the reference runs
