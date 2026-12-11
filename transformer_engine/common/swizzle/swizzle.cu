@@ -2360,6 +2360,7 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
     for (int i = threadIdx.x; i < num_tensors; i += 32) {
       size_t m = rowwise ? (m_array ? m_array[i] : common_m) : (k_array ? k_array[i] : common_k);
       size_t k = rowwise ? (k_array ? k_array[i] : common_k) : (m_array ? m_array[i] : common_m);
+      if (m == 0 || k == 0) continue;
 
       size_t padded_m = DIVUP_TO_MULTIPLE(m, 128);
       size_t padded_k = DIVUP_TO_MULTIPLE(DIVUP(k, block_size), 4);
@@ -2400,6 +2401,7 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
     for (int i = 0; i < num_tensors; ++i) {
       M = rowwise ? (m_array ? m_array[i] : common_m) : (k_array ? k_array[i] : common_k);
       K = rowwise ? (k_array ? k_array[i] : common_k) : (m_array ? m_array[i] : common_m);
+      if (M == 0 || K == 0) continue;
 
       size_t padded_m = DIVUP_TO_MULTIPLE(M, 128);
       size_t padded_k = DIVUP_TO_MULTIPLE(DIVUP(K, block_size), 4);
