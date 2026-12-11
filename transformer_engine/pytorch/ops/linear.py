@@ -56,6 +56,9 @@ class Linear(FusedOperation):
         there is no guarantee that ``grad`` will be set or be
         meaningful. This is primarily intended to integrate with
         Megatron-LM.
+    batch_invariant : bool, default = False
+        Use cuDNN's batch-invariant dense BF16 forward GEMM on each device.
+        The backward GEMMs use the standard implementation.
 
     """
 
@@ -72,6 +75,7 @@ class Linear(FusedOperation):
         sequence_parallel: bool = False,
         rng_state_tracker_function: Optional[Callable[[], CudaRNGStatesTracker]] = None,
         accumulate_into_main_grad: bool = False,
+        batch_invariant: bool = False,
     ) -> None:
 
         # Tensor parallel configuration
@@ -104,6 +108,7 @@ class Linear(FusedOperation):
             "sequence_parallel": sequence_parallel,
             "rng_state_tracker_function": rng_state_tracker_function,
             "accumulate_into_main_grad": accumulate_into_main_grad,
+            "batch_invariant": batch_invariant,
         }
         bias_kwargs = {
             "size": out_features,
