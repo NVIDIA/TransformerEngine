@@ -22,7 +22,6 @@ Covered here, because nothing else in the suite reaches it:
 import pytest
 import torch
 
-import transformer_engine.pytorch as te
 from transformer_engine.pytorch.cpp_extensions import general_grouped_gemm
 from transformer_engine.pytorch.custom_recipes import reference_utils
 from transformer_engine.pytorch.custom_recipes.gemm import GEMMType, MMParams

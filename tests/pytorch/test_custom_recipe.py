@@ -254,8 +254,9 @@ def test_custom_recipe_grouped_linear_matches_linear(
     Both run the same quantizer and the same ``qgemm`` per expert, so forward output, input
     gradient and weight gradients must agree exactly, including an empty expert.
     """
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+    available, reason = te.is_fp8_available(return_reason=True)
+    if not torch.cuda.is_available() or not available:
+        pytest.skip(f"FP8 unsupported on this device: {reason}")
     torch.manual_seed(0)
 
     in_features = out_features = 128
@@ -351,8 +352,9 @@ def test_custom_recipe_cached_weight_matches_uncached(
     re-quantized rather than reused. With the ``sequential`` schedule the cached weight
     stays valid and is quantized only on the first microbatch.
     """
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+    available, reason = te.is_fp8_available(return_reason=True)
+    if not torch.cuda.is_available() or not available:
+        pytest.skip(f"FP8 unsupported on this device: {reason}")
     hidden, tokens, num_microbatches = 128, 64, 3
     num_gemms = 2 if module_type == "GroupedLinear" else 1
     factory = _REF_FACTORIES[factory_name]

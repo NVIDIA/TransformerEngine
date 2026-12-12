@@ -438,7 +438,7 @@ class NVFP4TensorRef(QuantizedTensorStorage):
         # A placeholder (neither direction populated) has nothing to generate from;
         # refusing here turns workspace allocation into a hard error.
         if not has_data and not has_data_transpose:
-            return self
+            return
 
         # Generate data that is required
         if needs_data and not has_data:
