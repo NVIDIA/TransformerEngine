@@ -114,6 +114,10 @@ class FusedTopkScoreFunction(torch.autograd.Function):
         topk_indices: Optional[torch.Tensor],
     ):
         # pylint: disable=missing-function-docstring
+        if not logits.is_contiguous():
+            logits = logits.contiguous()
+        if expert_bias is not None and not expert_bias.is_contiguous():
+            expert_bias = expert_bias.contiguous()
         probs, routing_output, intermediate_output = tex.fused_topk_with_score_function_fwd(
             logits,
             topk,
@@ -193,6 +197,12 @@ class FusedTopkScoreFunctionQB(torch.autograd.Function):
         histogram_mode: int,
     ):
         # pylint: disable=missing-function-docstring
+        if not logits.is_contiguous():
+            logits = logits.contiguous()
+        if not expert_bias.is_contiguous():
+            expert_bias = expert_bias.contiguous()
+        if not bin_bounds.is_contiguous():
+            bin_bounds = bin_bounds.contiguous()
         (
             probs,
             routing_output,
@@ -1108,6 +1118,9 @@ def _topk_map_forward(
     expert_bias: Optional[torch.Tensor],
     routing_map_format: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    logits = logits.contiguous()
+    if expert_bias is not None:
+        expert_bias = expert_bias.contiguous()
     with torch.cuda.device(logits.device):
         return tex.fused_topk_with_score_function_fwd(
             logits,
@@ -1164,6 +1177,9 @@ def _topk_indices_forward(
     routing_map_format: int,
     topk_indices: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    logits = logits.contiguous()
+    if expert_bias is not None:
+        expert_bias = expert_bias.contiguous()
     with torch.cuda.device(logits.device):
         probs, _, intermediate_output = tex.fused_topk_with_score_function_fwd(
             logits,
@@ -1195,7 +1211,7 @@ def _topk_indices_forward_fake(
 ):
     del topk, use_pre_softmax, num_groups, group_topk, scaling_factor
     del score_function, expert_bias, routing_map_format, topk_indices
-    return torch.empty_like(logits), torch.empty_like(logits, dtype=torch.float32)
+    return logits.new_empty(logits.shape), logits.new_empty(logits.shape, dtype=torch.float32)
 
 
 @torch.library.custom_op("te_moe::router_topk_bwd", mutates_args=())
@@ -1256,6 +1272,9 @@ def _qb_map_forward(
     bin_bounds: torch.Tensor,
     histogram_mode: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    logits = logits.contiguous()
+    expert_bias = expert_bias.contiguous()
+    bin_bounds = bin_bounds.contiguous()
     with torch.cuda.device(logits.device):
         probs, routing_output, intermediate_output, _, _ = (
             tex.fused_topk_with_score_function_qb_fwd(
@@ -1306,6 +1325,9 @@ def _qb_indices_forward(
     bin_bounds: torch.Tensor,
     histogram_mode: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    logits = logits.contiguous()
+    expert_bias = expert_bias.contiguous()
+    bin_bounds = bin_bounds.contiguous()
     with torch.cuda.device(logits.device):
         probs, _, intermediate_output, _, _ = tex.fused_topk_with_score_function_qb_fwd(
             logits,
@@ -1335,7 +1357,7 @@ def _qb_indices_forward_fake(
 ):
     del topk, scaling_factor, expert_bias, routing_map_format, topk_indices
     del histogram, bin_bounds, histogram_mode
-    return torch.empty_like(logits), torch.empty_like(logits, dtype=torch.float32)
+    return logits.new_empty(logits.shape), logits.new_empty(logits.shape, dtype=torch.float32)
 
 
 @torch.library.custom_op("te_moe::router_score_fwd", mutates_args=())
