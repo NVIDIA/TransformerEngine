@@ -3,6 +3,7 @@
 # See LICENSE for license information.
 
 import json
+import importlib.util
 import os
 import select
 import signal
@@ -44,6 +45,49 @@ _deterministic = (
 seed = 1234
 torch.manual_seed(seed)
 torch.cuda.manual_seed(seed)
+
+
+@pytest.mark.parametrize(
+    "world_size,worker,debug",
+    [
+        (world_size, worker, debug)
+        for debug in (False, True)
+        for worker, sizes in (
+            ("projection_cp_fusion", (2, 4, 8)),
+            ("projection_cp_fusion_gqa", (2, 8)),
+        )
+        for world_size in sizes
+    ]
+    + [(2, "projection_cp_fusion_linear", True), (2, "projection_cp_fusion_sites", True)],
+)
+def test_mha_with_projection_cp_fusion(world_size, worker, debug):
+    """Validate context-parallel projection fusion with the optional kernels."""
+    if importlib.util.find_spec("mega_up") is None:
+        pytest.skip("Optional mega_up package is not installed")
+    if torch.cuda.device_count() < world_size or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("MegaUP validation requires multiple mutually accessible SM100 GPUs")
+    command = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        f"--nproc-per-node={world_size}",
+        str(_current_file.with_name("run_attention_with_cp.py")),
+        worker,
+    ]
+    env = {**os.environ, "NVTE_MHA_PROJECTION_CP_FUSION_DEBUG": str(int(debug))}
+    if worker == "projection_cp_fusion_sites":
+        env.update(NVTE_FLASH_ATTN="0", NVTE_FUSED_ATTN="1", NVTE_UNFUSED_ATTN="0")
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+        env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
 
 test_essential = bool(int(os.getenv("NVTE_TEST_ESSENTIAL", "1")))
 # An installed FA4 package must not select tests when the backend is explicitly disabled.

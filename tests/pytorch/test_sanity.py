@@ -1655,3 +1655,95 @@ def test_inference_mode(
         with autocast(enabled=with_quantization, recipe=quantization_recipe):
             y = module(x, **kwargs)
     check_weights()
+
+
+def test_projection_cp_fusion_constructor_gate():
+    """Check lazy imports in a fresh interpreter, before any explicit backend import."""
+    import subprocess
+    import sys
+    from textwrap import dedent
+
+    script = dedent(
+        """
+        import os, sys, torch
+        import transformer_engine.pytorch as te
+
+        opts = dict(fuse_qkv_params=True, bias=False, params_dtype=torch.bfloat16, device="meta")
+        for enabled in ("0", "1"):
+            os.environ["NVTE_MHA_PROJECTION_CP_FUSION"] = enabled
+            plain = te.MultiheadAttention(256, 4, **opts)
+            norm = te.MultiheadAttention(256, 4, input_layernorm=True, **opts)
+            assert plain._projection_cp_fusion_enabled == (enabled == "1")
+            assert type(plain.qkv) is type(plain.proj) is type(norm.proj) is te.Linear
+            assert type(norm.layernorm_qkv) is te.LayerNormLinear
+            assert "transformer_engine.pytorch.attention.fused_projection_cp" not in sys.modules
+
+        from transformer_engine.pytorch.constants import _FusionSites
+
+        assert plain._projection_cp_fusion_sites == norm._projection_cp_fusion_sites == _FusionSites.ALL
+        plain.configure_projection_cp_fusion(qkv_fprop=False)
+        plain.configure_projection_cp_fusion(qkv_fprop=None, proj_dgrad=False)
+        expected = _FusionSites.PROJ_FWD | _FusionSites.QKV_DGRAD
+        try:
+            plain.configure_projection_cp_fusion(qkv_fprop=True, proj_dgrad=1)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("Invalid site switch accepted")
+        assert plain._projection_cp_fusion_sites == expected
+        assert norm._projection_cp_fusion_sites == _FusionSites.ALL
+        assert "transformer_engine.pytorch.attention.fused_projection_cp" not in sys.modules
+        from transformer_engine.pytorch.attention.fused_projection_cp import reserve_projection_cp_workspace
+        assert "mega_up" not in sys.modules
+        """
+    )
+    subprocess.run([sys.executable, "-c", script], check=True)
+
+
+@pytest.mark.parametrize("normalization,bias", [("LayerNorm", True), ("RMSNorm", False)])
+def test_projection_cp_fusion_norm_native_api(normalization, bias, monkeypatch):
+    """Opted-in and ordinary MHA own identical checkpoint and optimizer state."""
+    from transformer_engine.pytorch import MultiheadAttention
+
+    options = dict(
+        bias=bias,
+        normalization=normalization,
+        params_dtype=torch.bfloat16,
+        return_bias=True,
+        input_layernorm=True,
+        fuse_qkv_params=True,
+        return_layernorm_output=True,
+        zero_centered_gamma=True,
+    )
+    monkeypatch.setenv("NVTE_MHA_PROJECTION_CP_FUSION", "0")
+    native_mha = MultiheadAttention(32, 4, **options)
+    monkeypatch.setenv("NVTE_MHA_PROJECTION_CP_FUSION", "1")
+    candidate_mha = MultiheadAttention(32, 4, **options)
+    candidate_mha.load_state_dict(native_mha.state_dict(), strict=True)
+    assert list(dict(candidate_mha.named_parameters())) == list(dict(native_mha.named_parameters()))
+    native, candidate = native_mha.layernorm_qkv, candidate_mha.layernorm_qkv
+    assert torch.count_nonzero(candidate.layer_norm_weight) == 0
+    native_params = dict(native.named_parameters())
+    candidate_params = dict(candidate.named_parameters())
+    assert list(native_params) == list(candidate_params)
+    # Optimizer checkpoint slots follow parameter-group order, including gamma and beta.
+    src_opt = torch.optim.SGD(native.parameters(), lr=0.1, momentum=0.9)
+    dst_opt = torch.optim.SGD(candidate.parameters(), lr=0.1, momentum=0.9)
+    for i, param in enumerate(native.parameters(), start=1):
+        src_opt.state[param]["momentum_buffer"] = torch.full_like(param, i)
+    dst_opt.load_state_dict(src_opt.state_dict())
+    for name, param in candidate_params.items():
+        torch.testing.assert_close(
+            dst_opt.state[param]["momentum_buffer"],
+            src_opt.state[native_params[name]]["momentum_buffer"],
+        )
+    candidate.load_state_dict(native.state_dict(), strict=True)
+    native.load_state_dict(candidate.state_dict(), strict=True)
+    x = torch.randn(2, 16, 32, device="cuda", dtype=torch.bfloat16)
+    # Native TE accepts the FP8 boundary flags outside quantized execution too.
+    for actual, expected in zip(
+        candidate(x, True, True, True), native(x, True, True, True), strict=True
+    ):
+        torch.testing.assert_close(actual, expected)
+    with pytest.raises(TypeError):
+        candidate(x, unknown_keyword=True)

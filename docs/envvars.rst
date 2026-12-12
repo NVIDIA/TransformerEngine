@@ -188,6 +188,17 @@ General
 Attention Backend Selection
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+.. envvar:: NVTE_MHA_PROJECTION_CP_FUSION
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Enable experimental PyTorch MHA projection/all-to-all fusion on all CP ranks
+                 before construction. Requires ``mega_up``, peer-accessible SM100 GPUs, bias-free
+                 BF16 self-attention, zero dropout, TP1 and dual-chunk CP2/4/8. Choose sites per layer with
+                 ``MultiheadAttention.configure_projection_cp_fusion``. To reserve workspace for
+                 a CP group, use ``reserve_projection_cp_workspace`` from
+                 ``transformer_engine.pytorch.attention.fused_projection_cp``.
+
 Transformer Engine attention selects a backend in two stages. First, it filters the available
 backends by environment variables, GPU architecture, installed ``flash-attn`` and cuDNN versions,
 data type and FP8 recipe, training or inference mode, and the provided attention configuration.
@@ -200,6 +211,14 @@ including Blackwell. In JAX, Transformer Engine uses cuDNN fused attention when
 ``NVTE_FUSED_ATTN=1`` and an eligible cuDNN kernel is available; otherwise it falls back to the
 JAX-native implementation. See :doc:`examples/attention/attention` for a longer
 backend-selection overview.
+
+.. envvar:: NVTE_MHA_PROJECTION_CP_FUSION_DEBUG
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Check fusion agreement and backend inputs on every call. Set identically
+                 on all CP ranks. By default, after workspace setup, ranks must choose
+                 compatible routes, shapes and gradients themselves; a mismatch can hang.
 
 .. envvar:: NVTE_FLASH_ATTN
 

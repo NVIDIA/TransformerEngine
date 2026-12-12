@@ -1173,10 +1173,1048 @@ def run_dpa_with_cp(
             pass
 
 
+def _check_projection_cp_fusion_reuse(candidate, reference, x, dy, rope, metadata, compare, group):
+    """Compatible input changes refresh backend validation and preserve older graphs."""
+    from unittest.mock import patch
+    import mega_up.ops as ops
+    from transformer_engine.pytorch.attention import fused_projection_cp as implementation
+
+    cp = dist.get_world_size(group)
+    rank = dist.get_rank(group)
+    cu = metadata["cu_seqlens_q"].clone()
+    maximum = metadata["max_seqlen_q"]
+    object.__setattr__(candidate, "_megaup_thd_metadata_cache", None)
+    object.__setattr__(candidate, "_megaup_validated_contract", None)
+
+    def arguments(bounds, max_length=maximum):
+        return dict(
+            cu_seqlens_q=bounds,
+            cu_seqlens_kv=bounds,
+            cu_seqlens_q_padded=bounds,
+            cu_seqlens_kv_padded=bounds,
+            max_seqlen_q=max_length,
+            max_seqlen_kv=max_length,
+        )
+
+    def step(bounds, expected, max_length=maximum, rows=None):
+        source = x if rows is None else x[:rows]
+        gradient = dy if rows is None else dy[:rows]
+        xr, xc = (source.detach().clone().requires_grad_() for _ in range(2))
+        reference.zero_grad(set_to_none=True)
+        candidate.zero_grad(set_to_none=True)
+        kwargs = arguments(bounds, max_length)
+        yr = reference(xr, rotary_pos_emb=rope, **kwargs)
+        yr.backward(gradient)
+        with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION_DEBUG="0"), patch.object(
+            dist, "all_gather_object", wraps=dist.all_gather_object
+        ) as gathers, patch.object(
+            ops, "_collective_validate", wraps=ops._collective_validate
+        ) as validates, patch.object(
+            implementation, "_thd_values", wraps=implementation._thd_values
+        ) as reads:
+            yc = candidate(xc, rotary_pos_emb=rope, **kwargs)
+            yc.backward(gradient)
+            counts = (gathers.call_count, validates.call_count, reads.call_count)
+        assert counts == expected, (rank, counts, expected)
+        compare(yc, yr, "dynamic output")
+        compare(xc.grad, xr.grad, "dynamic dInput")
+        for (name, actual), (_, wanted) in zip(
+            candidate.named_parameters(), reference.named_parameters()
+        ):
+            compare(actual.grad, wanted.grad, f"dynamic gradient {name}")
+        assert candidate._megaup_validated_contract["ready"]
+
+    step(cu, (14, 14, 1))
+    step(cu, (0, 0, 0))
+    candidate.configure_projection_cp_fusion(proj_dgrad=False)
+    step(cu, (0, 0, 0))
+    candidate.configure_projection_cp_fusion(proj_dgrad=True)
+    step(cu, (14, 14, 0))  # Re-enable backend preflight without repeating the TE agreement.
+    cu = cu.clone()
+    step(cu, (0, 0, 1))  # Equivalent new identity rereads without changing the contract.
+    cu.add_(0)
+    step(cu, (0, 0, 1))  # Version-tracked edit with identical values also stays valid.
+    cu[1] += 2 * cp
+    step(cu, (14, 14, 1))  # New sample lengths, same number of local tokens.
+    step(cu, (0, 0, 0))
+    one_rank_copy = cu.clone() if rank == 0 else cu
+    step(one_rank_copy, (0, 0, int(rank == 0)))
+    step(one_rank_copy, (14, 14, 1), max_length=maximum + 2 * cp)
+
+    # Invalid maxima cannot compare equal to an int inside a warmed cache key.
+    with patch.object(implementation, "_thd_values", wraps=implementation._thd_values) as reads:
+        try:
+            implementation._cached_thd_metadata(
+                candidate,
+                x,
+                cp,
+                (one_rank_copy,) * 4,
+                (torch.tensor(maximum + 2 * cp, device="cuda"), maximum + 2 * cp),
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Tensor maximum bypassed validation via a cache hit")
+        assert reads.call_count == 1
+    with torch.inference_mode():
+        inference_cu = cu.clone()
+    with patch.object(implementation, "_thd_values", wraps=implementation._thd_values) as reads:
+        for _ in range(2):
+            implementation._cached_thd_metadata(
+                candidate, x, cp, (inference_cu,) * 4, (maximum, maximum)
+            )
+        assert reads.call_count == 2
+    short = torch.tensor([0, 32 * cp, 64 * cp], device="cuda", dtype=torch.int32)
+    step(short, (14, 14, 1), rows=64)
+    rows = x.shape[0] + 2
+    oversized = cu.new_tensor([0, rows * cp])
+    with patch.object(dist, "all_gather_object", wraps=dist.all_gather_object) as gathers:
+        assert (
+            implementation.prepare_projection_cp_fusion(
+                candidate,
+                x[:1].expand(rows, -1),
+                eligible_call=True,
+                rotary_pos_emb=rope,
+                attn_mask_type="padding_causal",
+                **arguments(oversized, rows * cp),
+            )
+            is None
+        )
+        assert gathers.call_count == 0
+
+    # A backward from an older mask must not certify a newly enabled kernel.
+    a = torch.tensor([0, 32 * cp, 80 * cp], device="cuda", dtype=torch.int32)
+    candidate.zero_grad(set_to_none=True)
+    candidate.configure_projection_cp_fusion(proj_dgrad=False)
+    with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION_DEBUG="0"):
+        ya = candidate(x.clone().requires_grad_(), rotary_pos_emb=rope, **arguments(a))
+        state_a = candidate._megaup_validated_contract
+        with patch.object(dist, "all_gather_object", wraps=dist.all_gather_object) as gathers:
+            yb = candidate(x.clone().requires_grad_(), rotary_pos_emb=rope, **arguments(a))
+            assert gathers.call_count == 7  # Nested forward checks only, no TE checks.
+        assert candidate._megaup_validated_contract is state_a and not state_a["ready"]
+        candidate.configure_projection_cp_fusion(proj_dgrad=True)
+        yc = candidate(
+            x.clone().requires_grad_(), rotary_pos_emb=rope, **arguments(a, maximum + 2 * cp)
+        )
+        state_c = candidate._megaup_validated_contract
+    with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION_DEBUG="1"):
+        yb.backward(dy)
+    assert state_a["ready"] and not state_c["ready"]
+    ya.backward(dy)
+    assert not state_c["ready"]
+    yc.backward(dy)
+    assert state_c["ready"]
+    print(
+        f"Projection validation reuse passed: rank={rank}, CP={cp}; renewed14/14, warm0/0/0,"
+        " fresh0/0/1 (gathers/library/metadata reads)",
+        flush=True,
+    )
+
+
+def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, group):
+    from unittest.mock import patch
+
+    import pytest
+
+    from transformer_engine.pytorch import Linear, MultiheadAttention
+    from transformer_engine.pytorch.attention import fused_projection_cp as implementation
+    from transformer_engine.pytorch.attention.fused_projection_cp import (
+        prepare_projection_cp_fusion,
+    )
+
+    plan_args = dict(eligible_call=True, rotary_pos_emb=None, attn_mask_type="causal")
+    # The GEMM tile widths fit CP2, but the model width cannot be viewed as D96 heads.
+    with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION="1"):
+        rectangular = MultiheadAttention(
+            **{
+                **arguments,
+                "num_attention_heads": 16,
+                "num_gqa_groups": 16,
+                "kv_channels": 96,
+                "input_layernorm": False,
+                "return_layernorm_output": False,
+            }
+        ).cuda()
+    rectangular.set_context_parallel_group(group, ranks, mha.core_attention.cp_stream, "a2a")
+    assert prepare_projection_cp_fusion(rectangular, x, **plan_args) is None
+
+    # A custom projection on one rank must preserve native forward on every rank.
+    class CustomLinear(Linear):
+        pass
+
+    proj = mha.proj
+    if dist.get_rank(group) == 0:
+        proj = CustomLinear(
+            proj.in_features,
+            proj.out_features,
+            bias=False,
+            return_bias=proj.return_bias,
+            params_dtype=x.dtype,
+        ).cuda()
+    calls = []
+    with proj.register_forward_hook(lambda *_: calls.append(True)), patch.object(
+        mha, "proj", proj
+    ), torch.no_grad():
+        with patch.object(mha, "_projection_cp_fusion_enabled", False):
+            expected = mha(x)
+        torch.testing.assert_close(mha(x), expected, atol=0, rtol=0)
+        assert len(calls) == 2
+
+    with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION_DEBUG="1"):
+
+        class TensorSubclass(torch.Tensor):
+            pass
+
+        mha.configure_projection_cp_fusion(qkv_fprop=dist.get_rank(group) == 0)
+        assert prepare_projection_cp_fusion(mha, x, **plan_args) is None
+        mha.configure_projection_cp_fusion(qkv_fprop=False)
+        rank_input = x.as_subclass(TensorSubclass) if dist.get_rank(group) == 0 else x
+        assert prepare_projection_cp_fusion(mha, rank_input, **plan_args) is None
+        mha.configure_projection_cp_fusion(
+            qkv_fprop=False, qkv_dgrad=False, proj_fprop=False, proj_dgrad=False
+        )
+        with patch.dict(sys.modules, mega_up=None):
+            split = prepare_projection_cp_fusion(mha, x[:2], **plan_args)
+        assert split.qkv_proj.runtime is split.out_proj.runtime is None
+        assert implementation._RUNTIMES[group] == [None, None]
+
+    capacity = x.numel() // x.shape[-1] + 2
+    with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION_DEBUG="0"):
+        implementation.reserve_projection_cp_workspace(group, max_local_tokens=capacity)
+        with pytest.raises(ValueError):
+            implementation.reserve_projection_cp_workspace(group, max_local_tokens=True)
+        mha.configure_projection_cp_fusion(proj_fprop=True)
+        first = prepare_projection_cp_fusion(mha, x, **plan_args)
+        assert first.qkv_proj.runtime is None and first.out_proj.runtime.max_rows == capacity
+        assert implementation._RUNTIMES[group] == [None, first.out_proj.runtime]
+        # Enabling QKV later must use the group's established row capacity.
+        implementation.reserve_projection_cp_workspace(group, max_local_tokens=capacity + 2)
+        mha.configure_projection_cp_fusion(qkv_fprop=True, qkv_dgrad=True, proj_dgrad=True)
+        both = prepare_projection_cp_fusion(mha, x, **plan_args)
+        assert (
+            both.qkv_proj.runtime.max_rows == capacity
+            and both.out_proj.runtime is first.out_proj.runtime
+        )
+        other_mha.configure_projection_cp_fusion(qkv_fprop=False)
+        with patch.object(dist, "all_gather_object", wraps=dist.all_gather_object) as gathers:
+            other = prepare_projection_cp_fusion(other_mha, x, **plan_args)
+            assert other.qkv_proj.validate_group and not other.qkv_proj.fuse_forward
+            assert both.qkv_proj.fuse_forward and gathers.call_count == 0
+
+    with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION_DEBUG="1"), patch.object(
+        dist, "all_gather_object", wraps=dist.all_gather_object
+    ) as gathers:
+        assert prepare_projection_cp_fusion(mha, x, **plan_args).qkv_proj.validate_group
+        assert gathers.call_count == 1
+
+
+def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_sites=False):
+    """Check packed rectangular MHA against native CP, including outstanding forward graphs."""
+    from datetime import timedelta
+    from inspect import signature
+    from itertools import accumulate
+    from unittest.mock import patch
+
+    from mega_up.ops import PreparedHeadShardPullGemmTHD, PreparedPeerWriteGemmTHD
+
+    from transformer_engine.pytorch.constants import _FusionSites
+    from transformer_engine.pytorch.attention.fused_projection_cp import linear_with_cp_a2a
+    from transformer_engine.pytorch import MultiheadAttention
+    from transformer_engine.pytorch.attention import RotaryPositionEmbedding
+    from transformer_engine.pytorch.attention.dot_product_attention import (
+        context_parallel as cp_ops,
+    )
+    from transformer_engine.pytorch.attention.dot_product_attention.dot_product_attention import (
+        _attention_backends,
+    )
+
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    dist.init_process_group("nccl", timeout=timedelta(minutes=10))
+    world_size = dist.get_world_size()
+    rank = dist.get_rank()
+    assert world_size in (2, 4, 8)
+    cases = [(list(range(world_size)), 2, 34, "sbhd", True)]
+    cases.append((list(range(world_size)), 2, 64, "bshd", False))
+    # Fresh groups isolate each fixed-capacity arena, including unequal THD samples.
+    cases.extend(
+        (list(range(world_size)), len(lengths), lengths, "thd", rope)
+        for lengths, rope in [((34, 34), True), ((32, 48), True), ((64,), False)]
+    )
+    # Preserve subgroup-last ordering: the subgroup-to-world transition stalled
+    # during validation; the mechanism remains unproven.
+    if world_size == 4:
+        cases.append(([1, 3], 2, 34, "bshd", True))
+    cases = [(*case, 2048, 16, 16) for case in cases]
+    if gqa_only:
+        # Model width greater/smaller than Q width, then packed THD groups.
+        cases = [
+            (list(range(world_size)), 2, 32, "sbhd", True, 5120, 32, 8),
+            (list(range(world_size)), 2, 32, "bshd", False, 5120, 64, 8),
+            (list(range(world_size)), 2, (32, 48), "thd", True, 5120, 64, 8),
+        ]
+        if world_size == 2:
+            cases.extend(
+                (list(range(world_size)), 2, (32, 48), "thd", True, width, heads, 2)
+                for width, heads in ((4096, 32), (8192, 64))
+            )
+    if norm_only:
+        # SBHD with B>1 catches a transposed returned norm. Unequal THD tests
+        # both directions of the packed sequence permutation.
+        cases = [
+            (list(range(world_size)), 2, 32, "sbhd", True, 1024, 8, max(4, world_size)),
+            (list(range(world_size)), 2, (32, 48), "thd", True, 1024, 8, max(4, world_size)),
+        ]
+    cp_calls = [0, 0]
+    cp_function = cp_ops.AttnFuncWithCPAndQKVOA2A
+    original_cp_forward, original_cp_backward = cp_function.forward, cp_function.backward
+
+    def cp_forward(*args, **kwargs):
+        call = signature(original_cp_forward).bind(*args, **kwargs).arguments
+        if call["cp_external_exchange"] is None:
+            return original_cp_forward(*args, **kwargs)
+        cp_calls[0] += 1
+        assert dist.get_world_size(call["cp_group"]) == len(ranks)
+        assert call["q"].shape[-2] == heads // len(ranks)
+        assert call["k"].shape[-2] == call["v"].shape[-2] == groups // len(ranks)
+        # Input-change tests deliberately change maximum lengths between calls.
+        selected = _attention_backends["attention_params"]
+        assert call["max_seqlen_q"] == selected.max_seqlen_q
+        assert call["max_seqlen_kv"] == selected.max_seqlen_kv
+        # The real CP autograd Function must execute, with no inner payload exchange.
+        with patch.object(
+            cp_ops, "flash_attn_a2a_communicate", side_effect=AssertionError("duplicate A2A")
+        ):
+            return original_cp_forward(*args, **kwargs)
+
+    def cp_backward(ctx, *args):
+        if not ctx.cp_exchanges_external:
+            return original_cp_backward(ctx, *args)
+        cp_calls[1] += 1
+        with patch.object(
+            cp_ops, "flash_attn_a2a_communicate", side_effect=AssertionError("duplicate A2A")
+        ):
+            return original_cp_backward(ctx, *args)
+
+    peer_calls = 0
+    pull_calls = 0
+    original_peer_thd = PreparedPeerWriteGemmTHD.__call__
+    original_pull_thd = PreparedHeadShardPullGemmTHD.__call__
+
+    def peer_thd(*args, **kwargs):
+        nonlocal peer_calls
+        peer_calls += 1
+        return original_peer_thd(*args, **kwargs)
+
+    def pull_thd(prepared, *args, **kwargs):
+        nonlocal pull_calls
+        pull_calls += 1
+        return original_pull_thd(prepared, *args, **kwargs)
+
+    def uniform(condition, name):
+        flag = torch.tensor(int(condition), device="cuda", dtype=torch.int32)
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
+        assert flag.item(), name
+
+    def compare(actual, expected, name):
+        # Report a rank-local numerical failure before peers enter the next exchange.
+        failure = ""
+        try:
+            torch.testing.assert_close(actual, expected, atol=2.5e-2, rtol=2.5e-2)
+            relative = (
+                actual.float() - expected.float()
+            ).norm() / expected.float().norm().clamp_min(1e-12)
+            assert relative < 2.5e-2, f"relative L2={relative.item()}"
+        except AssertionError as error:
+            failure = str(error)
+        uniform(not failure, f"{name}: {failure or 'failed on another rank'}")
+
+    with patch.object(PreparedPeerWriteGemmTHD, "__call__", peer_thd), patch.object(
+        PreparedHeadShardPullGemmTHD, "__call__", pull_thd
+    ), patch.object(cp_function, "forward", cp_forward), patch.object(
+        cp_function, "backward", cp_backward
+    ):
+        for ranks, batch, sequence, qkv_format, use_rope, width, heads, groups in cases:
+            group = dist.new_group(ranks)
+            if rank in ranks:
+                torch.manual_seed(1234)
+                thd = qkv_format == "thd"
+                lengths = sequence if thd else (sequence,) * batch
+                maximum = max(lengths) * len(ranks)
+                metadata = {}
+                if thd:
+                    cu = torch.tensor(
+                        [0] + list(accumulate(length * len(ranks) for length in lengths)),
+                        device="cuda",
+                        dtype=torch.int32,
+                    )
+                    metadata = dict(
+                        cu_seqlens_q=cu,
+                        cu_seqlens_kv=cu,
+                        cu_seqlens_q_padded=cu,
+                        cu_seqlens_kv_padded=cu,
+                        max_seqlen_q=maximum,
+                        max_seqlen_kv=maximum,
+                    )
+                    # Independent token IDs prove both native permutations, including
+                    # each sample's second (reverse-rank) half in the CP partition.
+                    from transformer_engine.pytorch.attention.dot_product_attention import (
+                        context_parallel as cp_ops,
+                    )
+
+                    bounds = cu.tolist()
+                    rank_ids = torch.cat(
+                        [
+                            torch.arange(
+                                a + chunk * ((z - a) // (2 * len(ranks))),
+                                a + (chunk + 1) * ((z - a) // (2 * len(ranks))),
+                                device="cuda",
+                            )
+                            for r in range(len(ranks))
+                            for a, z in zip(bounds, bounds[1:])
+                            for chunk in (r, 2 * len(ranks) - 1 - r)
+                        ]
+                    )
+                    ids = (
+                        torch.arange(bounds[-1], device="cuda", dtype=torch.float32)
+                        .view(-1, 1, 1)
+                        .repeat(1, 1, 4)
+                    )
+                    ordered = cp_ops.thd_sequence_order_to_cp_rank_order(ids, cu, len(ranks))
+                    torch.testing.assert_close(ordered, ids[rank_ids], atol=0, rtol=0)
+                    torch.testing.assert_close(
+                        cp_ops.thd_cp_rank_order_to_sequence_order(ids, cu, len(ranks)),
+                        ids[torch.argsort(rank_ids)],
+                        atol=0,
+                        rtol=0,
+                    )
+                arguments = dict(
+                    hidden_size=width,
+                    num_attention_heads=heads,
+                    num_gqa_groups=groups,
+                    kv_channels=128,
+                    attention_dropout=0.0,
+                    attn_mask_type=(
+                        ("padding_causal" if use_rope else "padding")
+                        if thd
+                        else ("causal" if use_rope else "no_mask")
+                    ),
+                    params_dtype=torch.bfloat16,
+                    bias=False,
+                    input_layernorm=False,
+                    fuse_qkv_params=True,
+                    qkv_weight_interleaved=(groups != heads or use_rope),
+                    qkv_format=qkv_format,
+                )
+                if norm_only:
+                    arguments.update(
+                        input_layernorm=True,
+                        return_bias=test_sites,
+                        return_layernorm_output=True,
+                        normalization="RMSNorm" if thd else "LayerNorm",
+                        zero_centered_gamma=thd,
+                        layernorm_epsilon=3e-4,
+                    )
+                with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION="0"):
+                    reference = MultiheadAttention(**arguments).cuda()
+                with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION="1"):
+                    candidate = MultiheadAttention(**arguments).cuda()
+                candidate.load_state_dict(reference.state_dict())
+                original_keys = set(candidate.state_dict())
+                original_parameters = {
+                    name: id(value) for name, value in candidate.named_parameters()
+                }
+                for module in (reference, candidate):
+                    module.set_context_parallel_group(group, ranks, torch.cuda.Stream(), "a2a")
+                rope = RotaryPositionEmbedding(128)(maximum).cuda() if use_rope else None
+                shape = (
+                    (sum(lengths), width)
+                    if thd
+                    else (
+                        (batch, sequence, width)
+                        if qkv_format == "bshd"
+                        else (sequence, batch, width)
+                    )
+                )
+                if world_size == 2 and qkv_format == "sbhd" and test_sites:
+                    _check_projection_cp_fusion_planning(
+                        candidate,
+                        reference,
+                        arguments,
+                        torch.randn(shape, device="cuda", dtype=torch.bfloat16),
+                        ranks,
+                        group,
+                    )
+                if groups != heads and not norm_only:
+                    from transformer_engine.pytorch.attention.fused_projection_cp import (
+                        prepare_projection_cp_fusion,
+                    )
+
+                    # Independent head IDs expose actual packed group ownership:
+                    # rank r must receive its complete (queries,K,V) groups.
+                    probe = torch.zeros(shape, device="cuda", dtype=torch.bfloat16)
+                    probe[..., 0] = dist.get_rank(group) + 1
+                    plan = prepare_projection_cp_fusion(
+                        candidate,
+                        probe,
+                        eligible_call=True,
+                        rotary_pos_emb=rope,
+                        attn_mask_type=arguments["attn_mask_type"],
+                        **metadata,
+                    )
+                    assert plan is not None
+                    parameter = candidate.qkv.weight
+                    original = parameter.detach().clone()
+                    head_ids = torch.arange(1, heads + 2 * groups + 1, device="cuda")
+                    with torch.no_grad():
+                        parameter.zero_()
+                        parameter[:, 0].copy_(head_ids.repeat_interleave(128))
+                        actual = linear_with_cp_a2a(
+                            candidate.qkv, plan.local_rows(probe), plan.qkv_proj
+                        )
+                        parameter.copy_(original)
+                    del original
+                    shard = head_ids.chunk(len(ranks))[dist.get_rank(group)].repeat_interleave(128)
+                    factors = torch.arange(1, len(ranks) + 1, device="cuda").repeat_interleave(
+                        plan.local_rows(probe).shape[0]
+                    )
+                    expected = (factors[:, None] * shard).to(torch.bfloat16)
+                    uniform(torch.equal(actual, expected), "GQA head-group routing")
+                    # Rectangular packed weights retain original Parameter version checks.
+                    result = linear_with_cp_a2a(
+                        candidate.qkv, plan.local_rows(probe), plan.qkv_proj
+                    )
+                    with torch.no_grad():
+                        parameter.add_(0)
+                    version_rejected = False
+                    try:
+                        result.sum().backward()
+                    except RuntimeError as error:
+                        version_rejected = "modified by an inplace operation" in str(error)
+                    uniform(version_rejected, "GQA projection ignored original weight mutation")
+                    del result, actual, expected, probe, plan
+                if norm_only:
+                    from transformer_engine.pytorch import LayerNormLinear
+
+                    assert type(reference.layernorm_qkv) is LayerNormLinear
+                    assert type(candidate.layernorm_qkv) is LayerNormLinear
+                    reference.load_state_dict(candidate.state_dict(), strict=True)
+                    # Compare outstanding graphs against native backward. Frozen x
+                    # still needs dz for gamma/beta. The returned norm gets its own dy.
+                    cp_before = tuple(cp_calls)
+                    masks = (
+                        [_FusionSites.ALL, 0, *(_FusionSites.ALL ^ site for site in _FusionSites)]
+                        if test_sites
+                        else [_FusionSites.ALL] * 2
+                    )
+                    graphs = []
+                    for microbatch, mask in enumerate(masks):
+                        torch.manual_seed(1000 + rank * 100 + microbatch)
+                        x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+                        if microbatch == 1 and not thd:
+                            # The older graph must use its own gamma for dInput even
+                            # when the next forward sees a replacement Parameter.
+                            old_gammas = [
+                                m.layernorm_qkv.layer_norm_weight for m in (reference, candidate)
+                            ]
+                            for m, gamma in zip((reference, candidate), old_gammas):
+                                m.layernorm_qkv.layer_norm_weight = torch.nn.Parameter(
+                                    gamma.detach() + 0.25
+                                )
+                        xr, xc = (x.clone().requires_grad_(not thd) for _ in range(2))
+                        dy, dz = (torch.randn_like(x) * 0.1 for _ in range(2))
+                        before = peer_calls, pull_calls
+                        if test_sites:
+                            candidate.configure_projection_cp_fusion(
+                                qkv_fprop=bool(mask & _FusionSites.QKV_FWD),
+                                proj_fprop=bool(mask & _FusionSites.PROJ_FWD),
+                                proj_dgrad=bool(mask & _FusionSites.PROJ_DGRAD),
+                                qkv_dgrad=bool(mask & _FusionSites.QKV_DGRAD),
+                            )
+                        ref_out = reference(xr, rotary_pos_emb=rope, **metadata)
+                        with patch.dict(sys.modules, mega_up=None) if not mask else nullcontext():
+                            out = candidate(xc, rotary_pos_emb=rope, **metadata)
+                        if test_sites:
+                            assert out[1] is ref_out[1] is None
+                        (yr, zr), (yc, zc) = (ref_out[0], ref_out[-1]), (out[0], out[-1])
+                        uniform(
+                            (peer_calls - before[0], pull_calls - before[1])
+                            == (
+                                bool(mask & _FusionSites.QKV_FWD),
+                                bool(mask & _FusionSites.PROJ_FWD),
+                            ),
+                            f"forward fusion sites {int(mask)}",
+                        )
+                        compare(yc, yr, "normalized MHA output")
+                        compare(zc, zr, "local returned norm")
+                        graphs.append((mask, xr, xc, (yr, zr), (yc, zc), (dy, dz)))
+                    ref_parameters = dict(reference.named_parameters())
+                    for mask, xr, xc, ref_out, candidate_out, grads in reversed(graphs):
+                        before = peer_calls, pull_calls
+                        torch.autograd.backward(ref_out, grads)
+                        with patch.dict(sys.modules, mega_up=None) if not mask else nullcontext():
+                            torch.autograd.backward(candidate_out, grads)
+                        uniform(
+                            (peer_calls - before[0], pull_calls - before[1])
+                            == (
+                                bool(mask & _FusionSites.PROJ_DGRAD),
+                                bool(mask & _FusionSites.QKV_DGRAD),
+                            ),
+                            f"backward fusion sites {int(mask)}",
+                        )
+                        if xr.requires_grad:
+                            compare(xc.grad, xr.grad, "normalized input gradient")
+                        # Each backward accumulates into the shared Parameters.
+                        for name, param in candidate.named_parameters():
+                            compare(param.grad, ref_parameters[name].grad, name)
+                    if test_sites:
+                        candidate.configure_projection_cp_fusion(
+                            qkv_fprop=True, proj_fprop=True, qkv_dgrad=True, proj_dgrad=True
+                        )
+                    if not thd:
+                        compare(old_gammas[1].grad, old_gammas[0].grad, "original gamma gradient")
+                    assert tuple(i - j for i, j in zip(cp_calls, cp_before)) == (
+                        len(masks),
+                        len(masks),
+                    )
+                    print(
+                        f"Projection/CP fusion normalized MHA passed: {arguments['normalization']},"
+                        f" {qkv_format}, masks={[int(mask) for mask in masks]}",
+                        flush=True,
+                    )
+                    continue
+                # The second step must consume updated weights, not a cached transpose.
+                for step in range(2):
+                    reference.zero_grad(set_to_none=True)
+                    candidate.zero_grad(set_to_none=True)
+                    before = (peer_calls, pull_calls)
+                    cp_before = tuple(cp_calls)
+                    graphs = []
+                    for microbatch in range(2):
+                        torch.manual_seed(1000 + rank * 100 + step * 10 + microbatch)
+                        x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+                        xr = x.clone().requires_grad_()
+                        xc = x.clone().requires_grad_()
+                        dy = torch.randn_like(x) * 0.1
+                        yr = reference(xr, rotary_pos_emb=rope, **metadata)
+                        yc = candidate(xc, rotary_pos_emb=rope, **metadata)
+                        assert not hasattr(candidate, "_megaup_local_attention")
+                        assert candidate.core_attention.num_attention_heads == heads
+                        selected = _attention_backends["attention_params"]
+                        assert selected.context_parallel and selected.cp_size == 1
+                        assert selected.num_heads == heads // len(ranks)
+                        assert selected.num_gqa_groups == groups // len(ranks)
+                        assert selected.max_seqlen_q == selected.max_seqlen_kv == maximum
+                        if not thd and step == 0 and microbatch == 0:
+                            # Independent source-rank/early-or-late token oracle, B>1.
+                            p, half = len(ranks), sequence // 2
+                            coordinates = (
+                                ((b, token) for b in range(batch) for token in range(p * sequence))
+                                if qkv_format == "bshd"
+                                else (
+                                    (b, token)
+                                    for token in range(p * sequence)
+                                    for b in range(batch)
+                                )
+                            )
+                            expected = []
+                            for b, token in coordinates:
+                                chunk, offset = divmod(token, half)
+                                source = chunk if chunk < p else 2 * p - 1 - chunk
+                                expected.append(
+                                    (source * batch + b) * sequence
+                                    + offset
+                                    + (half if chunk >= p else 0)
+                                )
+                            expected = torch.tensor(expected, device="cuda")
+                            to_sequence, to_rank = candidate._megaup_dense_rows[1:]
+                            torch.testing.assert_close(to_sequence, expected, atol=0, rtol=0)
+                            torch.testing.assert_close(to_rank, expected.argsort(), atol=0, rtol=0)
+                        if microbatch == 0:
+                            residual = torch.randn_like(yc)
+                            yr.add_(residual)
+                            yc.add_(residual)
+                        graphs.append((xr, xc, yr, yc, dy))
+                    # Keep both graphs outstanding, but validate each gradient before
+                    # accumulation: two valid contributions may nearly cancel.
+                    ref_parameters = dict(reference.named_parameters())
+                    gradient_sums = {}
+                    for graph_index, (xr, xc, yr, yc, dy) in enumerate(reversed(graphs)):
+                        reference.zero_grad(set_to_none=True)
+                        candidate.zero_grad(set_to_none=True)
+                        compare(yc, yr, "output")
+                        yr.backward(dy)
+                        yc.backward(dy)
+                        compare(xc.grad, xr.grad, "dInput")
+                        for name, parameter in candidate.named_parameters():
+                            other = ref_parameters[name]
+                            compare(parameter.grad, other.grad, f"graph {graph_index} local {name}")
+                            actual, expected = parameter.grad.float(), other.grad.float()
+                            if name not in gradient_sums:
+                                gradient_sums[name] = (actual, expected, expected.abs())
+                            else:
+                                for total, value in zip(
+                                    gradient_sums[name], (actual, expected, expected.abs())
+                                ):
+                                    total.add_(value)
+                        del actual, expected
+                    assert (peer_calls - before[0], pull_calls - before[1]) == (4, 4)
+                    assert tuple(x - y for x, y in zip(cp_calls, cp_before)) == (2, 2)
+                    # Metadata checks use initialized weights: unnormalized SGD can
+                    # amplify cancellation-sensitive GEMM accumulation differences.
+                    # Saved FP32 contributions below restore the main SGD gradients.
+                    if (
+                        step == 0
+                        and thd
+                        and len(set(lengths)) > 1
+                        and os.getenv("NVTE_MHA_PROJECTION_CP_FUSION_DEBUG", "0") != "1"
+                    ):
+                        _check_projection_cp_fusion_reuse(
+                            candidate, reference, x, dy, rope, metadata, compare, group
+                        )
+                    for name, parameter in candidate.named_parameters():
+                        other = ref_parameters[name]
+                        # Both microbatch accumulation and rank reduction are FP32
+                        # in this fixture; all individual BF16 gradients passed above.
+                        reduced, wanted, abs_partials = gradient_sums.pop(name)
+                        for value in (reduced, wanted, abs_partials):
+                            dist.all_reduce(value, group=group)
+                        error = (reduced - wanted).abs()
+                        bound = len(graphs) * len(ranks) * 2.5e-2 + 2.5e-2 * abs_partials
+                        strict = int((error > (2.5e-2 + 2.5e-2 * wanted.abs())).sum().item())
+                        adjusted = int((error > bound).sum().item())
+                        relative = (reduced - wanted).norm() / wanted.norm().clamp_min(1e-12)
+                        print(
+                            f"Projection/CP fusion reduced gradient {name}:"
+                            f" accumulation/reduction=FP32, strict_mismatches={strict},"
+                            f" bound_mismatches={adjusted}, relative_L2={relative.item():.6g},"
+                            f" max_abs={error.max().item():.6g}",
+                            flush=True,
+                        )
+                        uniform(adjusted == 0 and relative.item() < 2.5e-2, f"reduced {name}")
+                        parameter.grad.copy_(reduced)
+                        other.grad.copy_(wanted)
+                        del reduced, wanted, abs_partials, error, bound
+                        with torch.no_grad():
+                            parameter.add_(parameter.grad, alpha=-0.01)
+                            other.add_(other.grad, alpha=-0.01)
+                        compare(parameter, other, f"updated parameter {name}")
+                        print(
+                            f"Projection/CP fusion updated {name}: unequal_before_sync="
+                            f"{int((parameter != other).sum().item())}, max_abs_before_sync="
+                            f"{(parameter.float() - other.float()).abs().max().item():.6g}",
+                            flush=True,
+                        )
+                        # The next live-weight check must compare the same function,
+                        # not two trajectories with independently rounded updates.
+                        with torch.no_grad():
+                            parameter.copy_(other)
+                    assert set(candidate.state_dict()) == original_keys
+                    assert {
+                        name: id(value) for name, value in candidate.named_parameters()
+                    } == original_parameters
+                if thd and len(set(lengths)) == 1:
+                    # Same local dual-chunk rows, weights and dy: format alone changes.
+                    with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION="1"):
+                        dense = MultiheadAttention(
+                            **{
+                                **arguments,
+                                "qkv_format": "bshd",
+                                "attn_mask_type": "causal" if use_rope else "no_mask",
+                            }
+                        ).cuda()
+                    dense.load_state_dict(candidate.state_dict())
+                    dense.set_context_parallel_group(group, ranks, torch.cuda.Stream(), "a2a")
+                    for enabled in (False, True):
+                        results = []
+                        for module, value, kwargs in (
+                            (candidate, x, metadata),
+                            (dense, x.view(batch, lengths[0], width), {}),
+                        ):
+                            module.zero_grad(set_to_none=True)
+                            leaf = value.detach().clone().requires_grad_()
+                            with patch.object(module, "_projection_cp_fusion_enabled", enabled):
+                                result = module(leaf, rotary_pos_emb=rope, **kwargs)
+                            result.backward(dy.view_as(leaf))
+                            results.append(
+                                [result.detach().reshape(-1, width), leaf.grad.reshape(-1, width)]
+                                + [p.grad for p in module.parameters()]
+                            )
+                        for thd_value, dense_value in zip(*results):
+                            compare(thd_value, dense_value, f"THD/BSHD enabled={enabled}")
+                    del dense, results
+                if thd:
+                    from transformer_engine.pytorch.attention.fused_projection_cp import (
+                        prepare_projection_cp_fusion,
+                    )
+
+                    # Malformed metadata must return uniformly before kernel barriers;
+                    # do not send invalid inputs down native attention afterwards.
+                    before_guard = (peer_calls, pull_calls)
+                    bad_dtype = {**metadata, "cu_seqlens_q": cu.to(torch.int64)}
+                    mismatch = cu.clone()
+                    if rank == ranks[0]:
+                        mismatch[1] += 2 * len(ranks)
+                    bad_rank = {
+                        **metadata,
+                        "cu_seqlens_q": mismatch,
+                        "cu_seqlens_kv": mismatch,
+                        "cu_seqlens_q_padded": mismatch,
+                        "cu_seqlens_kv_padded": mismatch,
+                        "max_seqlen_q": maximum + 2 * len(ranks),
+                        "max_seqlen_kv": maximum + 2 * len(ranks),
+                    }
+                    with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION_DEBUG="1"):
+                        for bad in (bad_dtype, bad_rank, {**metadata, "max_seqlen_q": 1}):
+                            assert (
+                                prepare_projection_cp_fusion(
+                                    candidate,
+                                    x,
+                                    eligible_call=True,
+                                    rotary_pos_emb=rope,
+                                    attn_mask_type=arguments["attn_mask_type"],
+                                    **bad,
+                                )
+                                is None
+                            )
+                    assert (peer_calls, pull_calls) == before_guard
+                    # A real padding-gap input is valid native THD but outside fusion.
+                    logical = cu.clone()
+                    logical[1:] -= torch.arange(1, batch + 1, device="cuda", dtype=torch.int32) * (
+                        2 * len(ranks)
+                    )
+                    padded = {**metadata, "cu_seqlens_q": logical, "cu_seqlens_kv": logical}
+                    with torch.no_grad():
+                        with patch.object(candidate, "_projection_cp_fusion_enabled", False):
+                            expected = candidate(
+                                x, rotary_pos_emb=rope, pad_between_seqs=True, **padded
+                            )
+                        actual = candidate(x, rotary_pos_emb=rope, pad_between_seqs=True, **padded)
+                    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                    assert (peer_calls, pull_calls) == before_guard
+                # Unsupported policies must take the rank-uniform native path.
+                fallback_options = [{"bias": True}]
+                if groups != heads:
+                    fallback_options.append({"qkv_weight_interleaved": False})
+                for options in fallback_options:
+                    with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION="1"):
+                        fallback = MultiheadAttention(**{**arguments, **options}).cuda()
+                    fallback.set_context_parallel_group(group, ranks, torch.cuda.Stream(), "a2a")
+                    before = (peer_calls, pull_calls)
+                    with torch.no_grad():
+                        with patch.object(fallback, "_projection_cp_fusion_enabled", False):
+                            expected = fallback(x, rotary_pos_emb=rope, **metadata)
+                        actual = fallback(x, rotary_pos_emb=rope, **metadata)
+                    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                    assert (peer_calls, pull_calls) == before
+                print(
+                    f"Projection/CP fusion passed: rank={rank}, CP={len(ranks)}, B={batch},"
+                    f" S={sequence}, {qkv_format}, RoPE={use_rope}, W={width}, Hq={heads},"
+                    f" Hkv={groups}",
+                    flush=True,
+                )
+            dist.barrier()
+    dist.destroy_process_group()
+
+
+def run_projection_cp_fusion_linear():
+    """Check dedicated projections against explicit rank/feature routing and GEMMs."""
+    import weakref
+    from unittest.mock import patch
+    import pytest
+    import mega_up
+    from transformer_engine.pytorch import Linear
+    from transformer_engine.pytorch.attention.fused_projection_cp import (
+        _ProjectionCPFusionRunner,
+        linear_with_cp_a2a,
+    )
+
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    dist.init_process_group("nccl")
+    group, rank, cp = dist.group.WORLD, dist.get_rank(), dist.get_world_size()
+
+    def compare(actual, expected):
+        error = None
+        try:
+            torch.testing.assert_close(actual, expected, rtol=0.025, atol=0.025)
+            relative = (
+                actual.float() - expected.float()
+            ).norm() / expected.float().norm().clamp_min(1e-12)
+            assert relative < 0.025, f"relative L2={relative.item()}"
+        except AssertionError as failure:
+            error = str(failure)
+        passed = torch.tensor(int(error is None), device="cuda", dtype=torch.int32)
+        dist.all_reduce(passed, op=dist.ReduceOp.MIN)
+        assert passed.item(), error or "Projection comparison failed on another rank"
+
+    m, k, d = 128, 1024, 128
+    for is_qkv, interleave in ((True, False), (True, True), (False, False)):
+        n = 3 * k if is_qkv else k
+        runtime = mega_up.initialize_runtime(
+            group, hidden=n if is_qkv else k, max_rows=m, device=torch.device("cuda")
+        )
+        projection = _ProjectionCPFusionRunner(
+            runtime, is_qkv, d, k // d if interleave else None, group=group, cp=cp
+        )
+        linear = Linear(k, n, bias=False, params_dtype=torch.bfloat16).cuda()
+        torch.manual_seed(941)
+        with torch.no_grad():
+            linear.weight.copy_(torch.randn_like(linear.weight) * 0.02)
+        w = linear.weight.detach().clone()
+        for need_dx, need_dw in ((True, True), (False, True), (True, False)):
+            torch.manual_seed(713)
+            linear.weight.requires_grad_(need_dw)
+            linear.weight.grad = None
+            if is_qkv:
+                all_x = torch.randn(cp, m, k, device="cuda", dtype=torch.bfloat16) * 0.1
+                all_dy = torch.randn(cp, cp * m, n // cp, device="cuda", dtype=torch.bfloat16) * 0.1
+                all_y = all_x @ w.t()
+                if interleave:
+                    all_y = all_y.view(cp, m, 3, k // d, d).transpose(2, 3).reshape(cp, m, n)
+                expected_y = all_y[:, :, rank * (n // cp) : (rank + 1) * (n // cp)].reshape(
+                    cp * m, n // cp
+                )
+                full_dy = all_dy[:, rank * m : (rank + 1) * m].movedim(0, 1).reshape(m, n)
+                if interleave:
+                    full_dy = full_dy.view(m, k // d, 3, d).transpose(1, 2).reshape(m, n)
+                expected_dx, expected_dw = full_dy @ w, full_dy.t() @ all_x[rank]
+            else:
+                all_x = torch.randn(cp, cp * m, k // cp, device="cuda", dtype=torch.bfloat16) * 0.1
+                all_dy = torch.randn(cp, m, n, device="cuda", dtype=torch.bfloat16) * 0.1
+                materialized = all_x[:, rank * m : (rank + 1) * m].movedim(0, 1).reshape(m, k)
+                expected_y = materialized @ w.t()
+                full_dx = all_dy @ w
+                expected_dx = full_dx[:, :, rank * (k // cp) : (rank + 1) * (k // cp)].reshape(
+                    cp * m, k // cp
+                )
+                expected_dw = all_dy[rank].t() @ materialized
+            x = all_x[rank].clone().requires_grad_(need_dx)
+            with patch.object(
+                mega_up, "peer_write_gemm_thd", wraps=mega_up.peer_write_gemm_thd
+            ) as peers, patch.object(
+                mega_up,
+                "prepare_headshard_pull_gemm_thd",
+                wraps=mega_up.prepare_headshard_pull_gemm_thd,
+            ) as pulls:
+                y = linear_with_cp_a2a(linear, x, projection)
+                saved = weakref.ref(y.grad_fn.saved_tensors[0]) if not is_qkv and need_dw else None
+                y.add_(0.125)
+                compare(y, expected_y + 0.125)
+                y.backward(all_dy[rank])
+                if need_dx:
+                    compare(x.grad, expected_dx)
+                if need_dw:
+                    compare(linear.weight.grad, expected_dw)
+                if saved is not None:
+                    assert saved() is None
+                expected_calls = (1, int(need_dx)) if is_qkv else (int(need_dx), 1)
+                assert (peers.call_count, pulls.call_count) == expected_calls
+
+        if is_qkv and not interleave:
+            from mega_up import ops
+
+            linear.weight.requires_grad_(True)
+            cache = {}
+            cached_projection = _ProjectionCPFusionRunner(
+                runtime, True, d, validate_group=False, peer_cache=cache, group=group, cp=cp
+            )
+
+            def cached_forward(rows=m):
+                source = all_x[rank, :rows].clone().requires_grad_()
+                result = linear_with_cp_a2a(linear, source, cached_projection)
+                expected = (all_x[:, :rows] @ linear.weight.detach().t())[
+                    :, :, rank * (n // cp) : (rank + 1) * (n // cp)
+                ].reshape(cp * rows, n // cp)
+                compare(result, expected)
+                return source, result
+
+            with patch.object(ops, "_bind_peer_write", wraps=ops._bind_peer_write) as bindings:
+                first_x, first_y = cached_forward()
+                second_x, second_y = cached_forward()
+                assert bindings.call_count == 1 and first_y.data_ptr() != second_y.data_ptr()
+                for source, result in ((second_x, second_y), (first_x, first_y)):
+                    source.grad = linear.weight.grad = None
+                    result.backward(all_dy[rank])
+                    compare(source.grad, full_dy @ linear.weight.detach())
+                    compare(linear.weight.grad, full_dy.t() @ all_x[rank])
+                with torch.no_grad():
+                    linear.weight.add_(0.001)
+                _, updated = cached_forward()
+                assert bindings.call_count == 1  # Same storage reads live values.
+                del updated
+                old_weight = linear.weight
+                old_weight.grad = None
+                old_x, old_y = cached_forward()
+                linear.weight = torch.nn.Parameter(old_weight.detach().clone())
+                _, replaced = cached_forward()
+                assert bindings.call_count == 2
+                old_y.backward(all_dy[rank])
+                compare(old_x.grad, full_dy @ old_weight.detach())
+                compare(old_weight.grad, full_dy.t() @ all_x[rank])
+                del replaced, old_x, old_y, old_weight
+                linear.weight.data = linear.weight.detach().clone()
+                _, rebound = cached_forward()
+                assert bindings.call_count == 3
+                del rebound
+                _, resized = cached_forward(m // 2)
+                assert bindings.call_count == 4
+                del resized
+                # Requested validation and derived storage retain the uncached path.
+                checked = _ProjectionCPFusionRunner(
+                    runtime, True, d, peer_cache=cache, group=group, cp=cp
+                )
+                linear_with_cp_a2a(linear, all_x[rank], checked)
+                assert bindings.call_count == 5
+                weight = linear.weight
+                linear.weight = torch.nn.Parameter(weight.detach().t().contiguous().t())
+                linear_with_cp_a2a(linear, all_x[rank], cached_projection)
+                linear_with_cp_a2a(linear, all_x[rank], cached_projection)
+                assert bindings.call_count == 7
+                linear.weight = weight
+
+        linear.weight.requires_grad_(True)
+        x = x.detach().requires_grad_()
+        with torch.autocast("cuda", dtype=torch.float16), pytest.raises(ValueError, match="BF16"):
+            linear_with_cp_a2a(linear, x, projection)
+        with pytest.raises((ValueError, torch._dynamo.exc.Unsupported)):
+            torch.compile(
+                lambda z: linear_with_cp_a2a(linear, z, projection),
+                backend="eager",
+                fullgraph=True,
+            )(x)
+        # Packing must not hide an in-place update of the original Parameter.
+        y = linear_with_cp_a2a(linear, x, projection)
+        if interleave:
+            saved_input, saved_weight = y.grad_fn.saved_tensors
+            assert saved_input is x and saved_weight is linear.weight
+        with torch.no_grad():
+            linear.weight.add_(0.001)
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            y.backward(torch.ones_like(y))
+    if rank == 0:
+        print(
+            "Projection/CP fusion projections passed: routing, frozen gradients, retained graphs,"
+            " ownership, guards",
+            flush=True,
+        )
+    dist.destroy_process_group()
+
+
 def main(**kwargs):
     run_dpa_with_cp(**kwargs)
 
 
 if __name__ == "__main__":
-    kwargs = dict(arg.split("=") for arg in sys.argv[2:])
-    main(**kwargs)
+    if sys.argv[1:2] == ["projection_cp_fusion"]:
+        run_mha_with_projection_cp_fusion()
+    elif sys.argv[1:2] == ["projection_cp_fusion_gqa"]:
+        run_mha_with_projection_cp_fusion(gqa_only=True)
+    elif sys.argv[1:2] == ["projection_cp_fusion_sites"]:
+        run_mha_with_projection_cp_fusion(norm_only=True, test_sites=True)
+    elif sys.argv[1:2] == ["projection_cp_fusion_norm"]:
+        run_mha_with_projection_cp_fusion(norm_only=True)
+    elif sys.argv[1:2] == ["projection_cp_fusion_linear"]:
+        run_projection_cp_fusion_linear()
+    else:
+        kwargs = dict(arg.split("=") for arg in sys.argv[2:])
+        main(**kwargs)

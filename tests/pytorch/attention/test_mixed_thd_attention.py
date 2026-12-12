@@ -51,9 +51,15 @@ def _make_policies(policy_specs):
     ]
 
 
-@pytest.mark.parametrize("module_type", ("multihead_attention", "transformer_layer"))
-def test_thd_attention_policies_plumbed_through_attention_layers(module_type):
+@pytest.mark.parametrize(
+    "module_type,projection_cp_fusion",
+    (("multihead_attention", "0"), ("transformer_layer", "0"), ("multihead_attention", "1")),
+)
+def test_thd_attention_policies_plumbed_through_attention_layers(
+    module_type, projection_cp_fusion, monkeypatch
+):
     """MHA and TransformerLayer should pass mixed THD policies to DPA."""
+    monkeypatch.setenv("NVTE_MHA_PROJECTION_CP_FUSION", projection_cp_fusion)
     dtype = torch.float16
     cu_seqlens = _make_cu_seqlens((7, 3, 5, 4))
     policies = _make_policies((("padding", (0, 2), (-1, -1)), ("padding_causal", (1, 3), (-1, 0))))
