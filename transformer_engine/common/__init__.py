@@ -357,7 +357,7 @@ def _load_cuda_library_from_python(lib_name: str, strict: bool = False):
     nvidia_dir = os.path.join(sysconfig.get_path("purelib"), "nvidia")
 
     # PyPI packages provided by nvidia libs exist
-    # in 4 possible locations inside `nvidia`.
+    # in 5 possible locations inside `nvidia`.
     # Check by order of priority.
     path_found = False
     if os.path.isdir(os.path.join(nvidia_dir, "cu13", lib_name)):
@@ -374,6 +374,11 @@ def _load_cuda_library_from_python(lib_name: str, strict: bool = False):
 
     if not path_found:
         so_paths = glob.glob(os.path.join(nvidia_dir, f"cuda_{lib_name}", f"lib/lib*{ext}.*[0-9]"))
+        path_found = len(so_paths) > 0
+
+    # nvidia-cuda-runtime-cu12 stores libcudart under nvidia/cuda_runtime.
+    if not path_found and lib_name == "cudart":
+        so_paths = glob.glob(os.path.join(nvidia_dir, "cuda_runtime", f"lib/libcudart{ext}.*[0-9]"))
         path_found = len(so_paths) > 0
 
     ctypes_handles = []
