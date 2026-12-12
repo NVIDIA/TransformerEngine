@@ -596,3 +596,165 @@ class TestMHC:
 
         assert_allclose(out, ref, rtol=1e-5, atol=1e-5)
         assert set(aux) == {"mean"}
+
+
+def _mhc_per_op(x, params, branch_fn, use_tf32, sinkhorn_iters):
+    """`mhc` as the chain of per-op custom VJPs, whose backward does not use the fused kernel."""
+    phi, alpha, beta, norm_weight = params
+    *tokens, C, n = x.shape
+    h, ms = mhc_projection(x.reshape(*tokens, C * n), phi, norm_weight, use_tf32)
+    h_pre, h_post, h_res = mhc_scale(h, alpha, beta, ms, n, NORM_EPS)
+    h_pre = h_pre + PRE_EPS
+    h_res = mhc_sinkhorn(h_res.reshape(*tokens, n, n), n, True, sinkhorn_iters)
+    layer_input = mhc_aggregate(x, h_pre, use_tf32)
+    return mhc_expand_combine(branch_fn(layer_input), None, h_post, x, h_res, use_tf32)
+
+
+@pytest.mark.triton
+@pytest_parametrize_wrapper(
+    "b,s,C",
+    [(8, 32, 32), (8, 128, 16 * 64), (13, 1, 16 * 128), (8, 128, 5129), (1, 4096, 4096)],
+)
+@pytest_parametrize_wrapper("dtype", DTYPES)
+@pytest_parametrize_wrapper("use_tf32", [False, True])
+def test_mhc_fused_backward(b, s, C, dtype, use_tf32):
+    """`mhc`'s backward (one fused pass over x) against the per-op chain and fp32 ground truth.
+    (8, 128, 5129) has a K that is neither a multiple of the K tile nor TMA-aligned; (1, 4096, 4096)
+    is the DeepSeek-V4 hidden size."""
+    keys = jax.random.split(jax.random.PRNGKey(10), 3)
+    x = _normal(keys[0], (b, s, C, N_STREAMS), dtype)
+    params = _make_params(keys[1], C, N_STREAMS, jnp.float32)
+    cotangent = _normal(keys[2], (b, s, C, N_STREAMS), jnp.float32)
+
+    def grad_of(fn):
+        def loss(x, params):
+            return jnp.sum(fn(x, params).astype(jnp.float32) * cotangent)
+
+        return jax.jit(jax.grad(loss, argnums=(0, 1)))
+
+    def fused(x, params):
+        phi, alpha, beta, norm_weight = params
+        return mhc(
+            x,
+            phi,
+            alpha,
+            beta,
+            _branch_fn,
+            norm_weight,
+            use_tf32=use_tf32,
+            norm_eps=NORM_EPS,
+            pre_eps=PRE_EPS,
+            sinkhorn_iters=20,
+        )
+
+    per_op = lambda x, params: _mhc_per_op(x, params, _branch_fn, use_tf32, 20)
+    ref = lambda x, params: mhc_ref(x, params, _branch_fn, NORM_EPS, PRE_EPS, 20)
+    dx, dparams = grad_of(fused)(x, params)
+    per_op_dx, per_op_dparams = grad_of(per_op)(x, params)
+    true_dx, true_dparams = grad_of(ref)(x.astype(jnp.float32), params)
+    assert dx.dtype == x.dtype
+
+    def rel_err(grad, truth):
+        grad = grad.astype(jnp.float32)
+        return float(jnp.linalg.norm(grad - truth) / (jnp.linalg.norm(truth) + FP32_EPS))
+
+    for name, grad, per_op_grad, truth in zip(
+        ("x",) + PARAM_NAMES,
+        (dx, *dparams),
+        (per_op_dx, *per_op_dparams),
+        (true_dx, *true_dparams),
+    ):
+        assert grad.shape == truth.shape, name
+        # The fused kernel rounds grad_x once instead of once per term, and with tf32 computes
+        # dphi with a bf16 hi + lo split of grad_H instead of tf32, so it is at least about as
+        # accurate as the per-op chain.
+        te_err, per_op_err = rel_err(grad, truth), rel_err(per_op_grad, truth)
+        assert te_err <= 1.5 * per_op_err + 1e-4, f"{name}: fused {te_err}, per-op {per_op_err}"
+
+
+@pytest.mark.triton
+@pytest_parametrize_wrapper("b,s,C", [(8, 128, 16 * 64), (13, 1, 16 * 128), (8, 128, 5129)])
+@pytest_parametrize_wrapper("dtype", DTYPES)
+@pytest_parametrize_wrapper("has_norm_weight", [False, True])
+@pytest_parametrize_wrapper("has_agg,has_add", [(False, False), (True, False), (True, True)])
+@pytest_parametrize_wrapper("use_tma", ["0", "auto"])
+def test_mhc_bwd_fused_dx_dphi(
+    monkeypatch, b, s, C, dtype, has_norm_weight, has_agg, has_add, use_tma
+):
+    """The fused backward kernel on its own against its formula, with the pointer and TMA paths."""
+    from transformer_engine.jax.triton_extensions.mhc import mhc_bwd_fused_dx_dphi
+
+    monkeypatch.setenv("NVTE_JAX_MHC_USE_TMA", use_tma)
+    jax.clear_caches()  # The TMA gate is read when the kernel is lowered.
+    keys = jax.random.split(jax.random.PRNGKey(11), 8)
+    n, nC, M = N_STREAMS, N_STREAMS * C, b * s
+    x = _normal(keys[0], (b, s, C, n), dtype)
+    phi = _normal(keys[1], (N_MIX, nC), jnp.float32, nC**-0.5)
+    norm_weight = 1.0 + _normal(keys[2], (nC,), jnp.float32, 0.1) if has_norm_weight else None
+    grad_h = _normal(keys[3], (b, s, H_PADDED_DIM), jnp.float32)
+    grad_ms = _normal(keys[4], (b, s), jnp.float32)
+    grad_agg = _normal(keys[5], (b, s, C), dtype) if has_agg else None
+    h_pre = jax.random.uniform(keys[6], (b, s, n), jnp.float32) if has_agg else None
+    grad_x_add = _normal(keys[7], (b, s, C, n), dtype) if has_add else None
+
+    grad_x, grad_phi, grad_norm_weight = jax.jit(partial(mhc_bwd_fused_dx_dphi, use_tf32=False))(
+        x, phi, norm_weight, grad_h, grad_ms, grad_agg, h_pre, grad_x_add
+    )
+    jax.clear_caches()
+
+    x32 = x.astype(jnp.float32).reshape(M, nC)
+    w = norm_weight if has_norm_weight else jnp.ones((nC,), jnp.float32)
+    g_h = grad_h.reshape(M, H_PADDED_DIM)[:, :N_MIX]
+    ref_x = jnp.einsum("mn,nk->mk", g_h, phi * w[None, :], precision=HIGHEST)
+    ref_x = ref_x + 2 * x32 * grad_ms.reshape(M, 1) / nC
+    if has_agg:
+        agg = grad_agg.astype(jnp.float32)[..., :, None] * h_pre[..., None, :]
+        ref_x = ref_x + agg.reshape(M, nC)
+    if has_add:
+        ref_x = ref_x + grad_x_add.astype(jnp.float32).reshape(M, nC)
+    grad_psi = jnp.einsum("mn,mk->nk", g_h, x32, precision=HIGHEST)
+    tols = get_tols(dtype)
+    assert grad_x.shape == x.shape and grad_x.dtype == x.dtype
+    assert_allclose(grad_x.reshape(M, nC), ref_x, **tols)
+    assert_allclose(grad_phi, grad_psi * w[None, :], **tols)
+    if has_norm_weight:
+        assert_allclose(grad_norm_weight, jnp.sum(grad_psi * phi, axis=0), **tols)
+    else:
+        assert grad_norm_weight is None
+
+
+@pytest.mark.triton
+@pytest_parametrize_wrapper("b,s,C", [(8, 128, 16 * 64), (1, 4096, 4096)])
+@pytest_parametrize_wrapper("has_norm_weight", [False, True])
+@pytest_parametrize_wrapper("use_tma", ["0", "auto"])
+def test_mhc_bwd_fused_dx_dphi_grad_h_padding(monkeypatch, b, s, C, has_norm_weight, use_tma):
+    """NaN in the padding columns (>= N_MIX) of grad_h does not reach any gradient of the fused
+    backward kernel, with the pointer and TMA paths."""
+    from transformer_engine.jax.triton_extensions.mhc import mhc_bwd_fused_dx_dphi
+
+    monkeypatch.setenv("NVTE_JAX_MHC_USE_TMA", use_tma)
+    jax.clear_caches()  # The TMA gate is read when the kernel is lowered.
+    keys = jax.random.split(jax.random.PRNGKey(12), 7)
+    n, nC = N_STREAMS, N_STREAMS * C
+    x = _normal(keys[0], (b, s, C, n), jnp.bfloat16)
+    phi = _normal(keys[1], (N_MIX, nC), jnp.float32, nC**-0.5)
+    norm_weight = 1.0 + _normal(keys[2], (nC,), jnp.float32, 0.1) if has_norm_weight else None
+    grad_h = _normal(keys[3], (b, s, N_MIX), jnp.float32)
+    grad_ms = _normal(keys[4], (b, s), jnp.float32)
+    grad_agg = _normal(keys[5], (b, s, C), jnp.bfloat16)
+    h_pre = jax.random.uniform(keys[6], (b, s, n), jnp.float32)
+
+    @jax.jit
+    def grads(grad_h):
+        return mhc_bwd_fused_dx_dphi(
+            x, phi, norm_weight, grad_h, grad_ms, grad_agg, h_pre, None, use_tf32=True
+        )
+
+    pad = jnp.zeros((b, s, H_PADDED_DIM - N_MIX), jnp.float32)
+    ref = grads(jnp.concatenate([grad_h, pad], axis=-1))
+    out = grads(jnp.concatenate([grad_h, pad + jnp.nan], axis=-1))
+    jax.clear_caches()
+    for g, g_ref in zip(out, ref):
+        if g_ref is not None:
+            assert jnp.all(jnp.isfinite(g))
+            assert jnp.array_equal(g, g_ref)
