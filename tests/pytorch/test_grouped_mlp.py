@@ -5080,7 +5080,7 @@ class TestGroupedMLPDeterminism:
         else:
             monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", allow_nondeterministic)
         torch.use_deterministic_algorithms(torch_flag)
-        assert grouped_mlp_module._deterministic_algorithms_required() is expected
+        assert grouped_mlp_module._deterministic_requested() is expected
 
     def test_bf16_refuses_determinism(self, monkeypatch) -> None:
         """The BF16 dGLU reduces ``dprob`` with atomics, so a determinism request raises."""

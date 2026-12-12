@@ -179,6 +179,9 @@ class EpSmConfig:
 
     0 leaves a forward, shuffle or preprocess budget to NCCL EP; a backward budget inherits the
     forward one. Mutually exclusive with ``max_num_sms`` of ``ep_bootstrap``.
+
+    ``reserved_sms`` leaves that many SMs available to other streams during overlapped MoE
+    operations. The default, 0, reserves none.
     """
 
     dispatch_fwd_num_sms: int = 0

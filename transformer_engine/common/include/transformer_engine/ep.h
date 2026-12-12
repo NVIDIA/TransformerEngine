@@ -109,8 +109,6 @@ typedef struct {
   /*! topk_idx dtype used at prepare (kNVTEInt32 or kNVTEInt64). Read only by the
    *  per-step ops. */
   NVTEDType topk_idx_dtype;
-  /*! Padding of the base layout, ignored. */
-  int reserved;
 } NVTEEpLayerConfig;
 
 /* Zero-init a config with struct_size set to the current layout:
