@@ -16,12 +16,15 @@ keeps ``main_grad`` the same shape as the parameter and uses ``grad_buffer()`` f
 GEMM scratch that is finalized into ``main_grad``.
 """
 
+import importlib
+
 import pytest
 import torch
 from torch.autograd.graph import saved_tensors_hooks
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 import transformer_engine.pytorch as te
+from transformer_engine.common.recipe import MXFP8BlockScaling
 from transformer_engine.pytorch.distributed_weight import (
     DistributedWeight,
     is_distributed_weight,
@@ -34,6 +37,7 @@ from transformer_engine.pytorch.module.grouped_linear import (
     is_module_grouped_tensor_path_supported,
 )
 from transformer_engine.pytorch.quantized_tensor import (
+    QuantizedTensor,
     prepare_for_saving,
     restore_from_func_ctx,
     restore_from_saved,
@@ -214,6 +218,61 @@ def test_weight_grad_dtype_noop_on_plain_tensor():
     plain_w = torch.nn.Parameter(torch.zeros(2))
     plain_w.main_grad = torch.zeros(2, dtype=torch.float32)
     assert weight_grad_dtype(plain_w, torch.bfloat16) == torch.bfloat16
+
+
+@pytest.mark.parametrize(
+    "quantizer_kind,expected_rowwise",
+    [
+        ("float8", True),
+        ("float8_current_scaling", True),
+        ("mxfp8", False),
+    ],
+)
+def test_grouped_tensor_prepare_weights_per_tensor_fp8_keeps_rowwise(
+    monkeypatch, quantizer_kind, expected_rowwise
+):
+    """Columnwise-only discrete weight prep must keep rowwise=True for per-tensor FP8.
+
+    Per-tensor FP8 cast-transpose requires rowwise output storage on Hopper (SM90), where
+    non-TN FP8 GEMMs are unsupported and Float8[CurrentScaling]Quantizer::create_tensor
+    otherwise omits rowwise data and raises NotImplementedError.
+    """
+    grouped_linear_mod = importlib.import_module("transformer_engine.pytorch.module.grouped_linear")
+    if quantizer_kind == "float8":
+        quantizer = te.Float8Quantizer(
+            scale=torch.ones(1), amax=torch.zeros(1), fp8_dtype=te.DType.kFloat8E4M3
+        )
+    elif quantizer_kind == "float8_current_scaling":
+        quantizer = te.Float8CurrentScalingQuantizer(
+            fp8_dtype=te.DType.kFloat8E4M3, device=torch.device("cpu")
+        )
+    else:
+        quantizer = te.MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3)
+
+    seen = []
+
+    def spy_quantize_weight(*, tensor, quantizer, **kwargs):
+        seen.append((quantizer.rowwise_usage, quantizer.columnwise_usage))
+        return tensor, None
+
+    monkeypatch.setattr(grouped_linear_mod, "quantize_weight", spy_quantize_weight)
+
+    weights = (torch.zeros((4, 4), dtype=torch.bfloat16),)
+    grouped_linear_mod._GroupedLinear._prepare_weights_for_grouped_tensor_gemm(
+        weights,
+        [quantizer],
+        None,
+        num_gemms=1,
+        single_grouped_weight=False,
+        with_quantized_compute=True,
+        rowwise_usage=False,
+        columnwise_usage=True,
+        activation_dtype=torch.bfloat16,
+        is_first_microbatch=None,
+        skip_fp8_weight_update=None,
+        cache_weight=False,
+    )
+    assert seen == [(expected_rowwise, True)]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -532,6 +591,100 @@ def test_grouped_linear_distributed_weight_under_saved_tensor_hooks(
     _check_dist_path_kept(
         module, names, leader, reference, ref_leader, out, ref_out, x, ref_x, fuse_wgrad, mode
     )
+
+
+@pytest.mark.parametrize(
+    "module_type", ["Linear", "LayerNormLinear", "GroupedLinear-split", "GroupedLinear-grouped"]
+)
+@pytest.mark.parametrize("is_first_microbatch", [None, True], ids=["no-cache", "cache-weight"])
+def test_forward_skips_columnwise_quantization_of_distributed_weight(
+    monkeypatch, module_type, is_first_microbatch
+):
+    """Forward must quantize a distributed BF16 weight rowwise only and never cache it.
+
+    As with FSDP2, the forward copy is never used for dgrad: backward re-materializes the weight
+    and quantizes it columnwise itself, so a forward columnwise copy is wasted work and memory,
+    and caching the gathered workspace would hold a transient copy across microbatches.
+    A plain weight must still get both usages and cache its workspace when requested.
+    """
+    _skip_without_cuda()
+    available, reason = te.is_mxfp8_available(return_reason=True)
+    if not available:
+        pytest.skip(f"MXFP8 unavailable: {reason}")
+    recipe = MXFP8BlockScaling()
+    grouped = module_type.startswith("GroupedLinear")
+    if module_type == "GroupedLinear-grouped" and not is_module_grouped_tensor_path_supported(
+        recipe, DTYPE
+    ):
+        pytest.skip("native grouped-tensor path unsupported on this device / cuBLASLt")
+
+    num_gemms = 2
+    names = [f"weight{i}" for i in range(num_gemms)] if grouped else ["weight"]
+    impl_name = {"Linear": "linear", "LayerNormLinear": "layernorm_linear"}.get(
+        module_type, "grouped_linear"
+    )
+    impl = importlib.import_module(f"transformer_engine.pytorch.module.{impl_name}")
+    m_splits = torch.full((num_gemms,), TOKENS, dtype=torch.int64, device=DEVICE)
+    extra_args = (m_splits,) if grouped else ()
+
+    def make():
+        kwargs = dict(bias=False, device=DEVICE, params_dtype=DTYPE, fuse_wgrad_accumulation=True)
+        if grouped:
+            return te.GroupedLinear(
+                num_gemms,
+                IN_F,
+                OUT_F,
+                use_grouped_tensor=module_type == "GroupedLinear-grouped",
+                **kwargs,
+            )
+        return getattr(te, module_type)(IN_F, OUT_F, **kwargs)
+
+    # Record the columnwise usage requested whenever forward quantizes a high-precision weight.
+    record = [False]
+    forward_columnwise = []
+    original_quantize_weight = impl.quantize_weight
+
+    def spy(*, tensor=None, quantizer=None, **kw):
+        if record[0] and not isinstance(tensor, QuantizedTensor):
+            forward_columnwise.append(quantizer.columnwise_usage)
+        return original_quantize_weight(tensor=tensor, quantizer=quantizer, **kw)
+
+    monkeypatch.setattr(impl, "quantize_weight", spy)
+
+    def run(module, x):
+        record[0] = True
+        with te.autocast(enabled=True, recipe=recipe):
+            out = module(x, *extra_args, is_first_microbatch=is_first_microbatch)
+        record[0] = False
+        out.sum().backward()
+        return out
+
+    torch.manual_seed(0)
+    module, reference = make(), make()
+    reference.load_state_dict(module.state_dict())
+    for name in names:
+        w = getattr(reference, name)
+        w.main_grad = torch.zeros((OUT_F, IN_F), dtype=torch.float32, device=DEVICE)
+        w.grad_added_to_main_grad = False
+    leader = _install_fakes(module, names, fuse_wgrad=True)
+
+    tokens = num_gemms * TOKENS if grouped else TOKENS
+    x = torch.randn(tokens, IN_F, dtype=DTYPE, device=DEVICE, requires_grad=True)
+    ref_x = x.detach().clone().requires_grad_(True)
+
+    ref_out = run(reference, ref_x)
+    assert forward_columnwise and all(forward_columnwise), "plain weight lost columnwise usage"
+    assert bool(reference._fp8_workspaces) == (is_first_microbatch is not None)
+    forward_columnwise.clear()
+    out = run(module, x)
+    assert forward_columnwise, "forward did not quantize the distributed weight"
+    assert not any(forward_columnwise), "forward quantized the distributed weight columnwise"
+    assert not module._fp8_workspaces, "distributed weight cached its FP8 workspace"
+
+    assert leader.calls["fwd"] > 0 and leader.calls["bwd"] > 0 and leader.calls["finalize"] > 0
+    # Power-of-two scales commute exactly with MXFP8 block scaling.
+    torch.testing.assert_close(out.float(), FWD_SCALE * ref_out.float())
+    torch.testing.assert_close(x.grad.float(), BWD_SCALE * ref_x.grad.float())
 
 
 class _ShardedWeight(torch.nn.Parameter):

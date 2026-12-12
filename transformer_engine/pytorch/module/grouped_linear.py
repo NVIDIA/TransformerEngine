@@ -319,13 +319,24 @@ def _grouped_linear_configure_split_quantizers(args: GroupedLinearFwdArgs, weigh
                     and args.backward_override is None
                 ),
             )
-        columnwise_usage = args.is_grad_enabled and args.input_requires_grad
-        if args.backward_override is not None:
-            columnwise_usage = False
-        if not columnwise_usage:
+        if args.is_grad_enabled:
+            columnwise_usage = args.input_requires_grad
+        else:
+            # If recompute is enabled, grads are disabled in the first forward pass
+            # (and intermediate inputs have requires_grad=False).
+            # Make sure cached weights have column-wise usage in this case.
             columnwise_usage = (
-                is_fp8_activation_recompute_enabled() and not in_fp8_activation_recompute_phase()
+                args.cache_weight
+                and is_fp8_activation_recompute_enabled()
+                and not in_fp8_activation_recompute_phase()
             )
+        if columnwise_usage and args.backward_override is not None:
+            columnwise_usage = False
+        is_dist_weight = is_distributed_weight(args.weights[0])
+        if columnwise_usage and is_dist_weight:
+            # GTP rematerializes weights in backward,
+            # so no need to precompute data for dgrad GEMM
+            columnwise_usage = False
         if args.weight_quantizers[0] is not None and (
             not isinstance(weights[0], QuantizedTensorStorage) or args.debug
         ):
@@ -907,9 +918,21 @@ def _grouped_linear_graph_safe_forward(args: GroupedLinearFwdArgs) -> Tuple[Any,
             dtype=activation_dtype,
         )
 
-    columnwise_usage = (is_grad_enabled and args.input_requires_grad) or (
-        is_fp8_activation_recompute_enabled() and not in_fp8_activation_recompute_phase()
-    )
+    if is_grad_enabled:
+        columnwise_usage = args.input_requires_grad
+    else:
+        # If recompute is enabled, grads are disabled in the first forward pass
+        # (and intermediate inputs have requires_grad=False).
+        # Make sure cached weights have column-wise usage in this case.
+        columnwise_usage = (
+            cache_weight
+            and is_fp8_activation_recompute_enabled()
+            and not in_fp8_activation_recompute_phase()
+        )
+    if columnwise_usage and is_dist_weight:
+        # GTP rematerializes weights in backward,
+        # so no need to precompute data for dgrad GEMM
+        columnwise_usage = False
     weights_for_gemm, new_workspaces = _GroupedLinear._prepare_weights_for_grouped_tensor_gemm(
         weights,
         weight_quantizers,
@@ -1092,6 +1115,9 @@ def _grouped_linear_graph_safe_backward(
                 num_gemms=N,
                 single_grouped_weight=args.single_grouped_weight,
                 with_quantized_compute=args.fp8,
+                # dgrad reads columnwise data only, and a re-materialized weight that arrives
+                # already quantized may carry nothing else.
+                rowwise_usage=False,
                 columnwise_usage=True,
                 activation_dtype=args.activation_dtype,
                 is_first_microbatch=None,
@@ -1367,6 +1393,7 @@ class _GroupedLinear(torch.autograd.Function):
         num_gemms: int,
         single_grouped_weight: bool,
         with_quantized_compute: bool,
+        rowwise_usage: bool = True,
         columnwise_usage: bool,
         activation_dtype: torch.dtype,
         is_first_microbatch: Optional[bool],
@@ -1392,7 +1419,7 @@ class _GroupedLinear(torch.autograd.Function):
                     )
                 # Preserve usages already enabled on the parameter quantizer.
                 weight.quantizer.set_usage(
-                    rowwise=True,
+                    rowwise=True if rowwise_usage else None,
                     columnwise=True if columnwise_usage else None,
                 )
                 return weight, new_workspaces
@@ -1418,7 +1445,7 @@ class _GroupedLinear(torch.autograd.Function):
             weight_quantizer = weight_quantizers[0]
             if weight_quantizer is None:
                 raise RuntimeError("Quantized grouped compute requires a weight quantizer.")
-            weight_quantizer.set_usage(rowwise=True, columnwise=columnwise_usage)
+            weight_quantizer.set_usage(rowwise=rowwise_usage, columnwise=columnwise_usage)
             # forward() already applied _enable_weight_preswizzle(); preserve that decision
             # because not every quantizer and weight shape supports fused quantize-swizzle.
 
@@ -1477,12 +1504,18 @@ class _GroupedLinear(torch.autograd.Function):
             if isinstance(weight, QuantizedTensorStorage):
                 weight_quantizer = weight._quantizer
                 weight_quantizer.set_usage(
-                    rowwise=True,
+                    rowwise=True if rowwise_usage else None,
                     columnwise=True if columnwise_usage else None,
                 )
             else:
                 weight_quantizer = weight_quantizers[idx]
-                weight_quantizer.set_usage(rowwise=True, columnwise=columnwise_usage)
+                effective_rowwise = rowwise_usage or (
+                    columnwise_usage
+                    and isinstance(
+                        weight_quantizer, (Float8Quantizer, Float8CurrentScalingQuantizer)
+                    )
+                )
+                weight_quantizer.set_usage(rowwise=effective_rowwise, columnwise=columnwise_usage)
             weight_fp8, new_workspaces[idx] = quantize_weight(
                 tensor=weight,
                 quantizer=weight_quantizer,
@@ -2421,7 +2454,9 @@ class GroupedLinear(TransformerEngineBaseModule):
                 for q in weight_quantizers:
                     q.optimize_for_gemm = optimize_for_gemm
 
-            cache_weight = is_first_microbatch is not None
+            cache_weight = is_first_microbatch is not None and not is_distributed_weight(
+                weight_tensors[0]
+            )
             if self.single_grouped_weight:
                 weight_workspaces = [self._fp8_workspaces.get("weight")] if cache_weight else [None]
             else:

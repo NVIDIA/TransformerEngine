@@ -509,9 +509,15 @@ def _layernorm_linear_forward_impl(
             # FSDP2: Skip columnwise/transpose creation during forward
             # to avoid accumulating caches across layers. Backward's
             # FSDP2 all-gather will recreate them. (Issue #2681)
+            # Distributed weight: backward re-materializes the weight for dgrad.
             weight_quantizer.set_usage(
                 rowwise=True,
-                columnwise=is_grad_enabled and not is_fsdp2 and backward_override is None,
+                columnwise=(
+                    is_grad_enabled
+                    and not is_fsdp2
+                    and not is_dist_weight
+                    and backward_override is None
+                ),
             )
 
         # Get quantized weight
@@ -1089,6 +1095,13 @@ def _layernorm_linear_backward_impl(
             elif args.weight_quantizer is not None:
                 args.weight_quantizer.set_usage(rowwise=True, columnwise=True)
                 weight = args.weight_quantizer(saved_weight)
+        elif (
+            args.fp8
+            and args.weight_quantizer is not None
+            and not isinstance(weight, QuantizedTensorStorage)
+        ):
+            args.weight_quantizer.set_usage(rowwise=True, columnwise=True)
+            weight = args.weight_quantizer(weight)
 
         # Make sure required data is available
         if isinstance(grad_output, QuantizedTensorStorage):
@@ -2439,7 +2452,15 @@ class LayerNormLinear(TransformerEngineBaseModule):
                     if getattr(quantizer, "amax_reduction_group", None) is not None:
                         set_quantizer_amax_reduction_group(quantizer, None)
 
-            cache_name = None if (is_first_microbatch is None or self.is_fsdp2) else "weight"
+            cache_name = (
+                None
+                if (
+                    is_first_microbatch is None
+                    or self.is_fsdp2
+                    or is_distributed_weight(weight_tensor)
+                )
+                else "weight"
+            )
             weight_workspace = None
             if cache_name is not None and not (use_compiled_op and is_first_microbatch):
                 weight_workspace = self._fp8_workspaces.get(cache_name)
