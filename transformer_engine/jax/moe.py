@@ -1225,6 +1225,7 @@ def _ffn_bwd_per_shard(
     use_cudnn_jax_fusion: bool,
     cudnn_native_weight_layout: bool,
     act_params: ActivationParams = ActivationParams(),
+    d_eo_scale_inv_local: Optional[jnp.ndarray] = None,
 ):
     """Backward mirror of :func:`_ffn_fwd_per_shard`."""
     group_sizes = local_group_sizes.reshape(-1).astype(jnp.int32)
@@ -1233,12 +1234,21 @@ def _ffn_bwd_per_shard(
     fc1_quantizer_set, fc2_quantizer_set = quantizer_sets
 
     # wo bwd
-    casted_d_eo = tex.grouped_quantize(
-        d_eo_2d,
-        fc2_quantizer_set.dgrad,
-        group_sizes,
-        flatten_axis=-1,
-    )
+    if d_eo_scale_inv_local is None:
+        casted_d_eo = tex.grouped_quantize(
+            d_eo_2d,
+            fc2_quantizer_set.dgrad,
+            group_sizes,
+            flatten_axis=-1,
+        )
+    else:
+        casted_d_eo = tex.grouped_requantize(
+            d_eo_2d,
+            d_eo_scale_inv_local.reshape(d_eo_2d.shape[0], -1),
+            group_sizes,
+            fc2_quantizer_set.dgrad,
+            gate_proj_out.dtype,
+        )
     _casted_d_eo_lhs = casted_d_eo.get_tensor(usage=TensorUsage.LHS)
     _casted_d_eo_rhs = casted_d_eo.get_tensor(usage=TensorUsage.RHS)
     d_wo = tex.grouped_gemm(
@@ -1310,7 +1320,7 @@ def _ffn_bwd_per_shard(
             colwise_data=d_combined_col.reshape(-1),
             colwise_scale_inv=d_combined_scale_col,
             scaling_mode=scaling_mode,
-            dq_dtype=d_eo_2d.dtype,
+            dq_dtype=gate_proj_out.dtype,
             data_layout=fc1_quantizer_set.dgrad.data_layout,
             q_layout=fc1_quantizer_set.dgrad.q_layout,
             flatten_axis=1,
@@ -1859,6 +1869,7 @@ def _moe_fwd_rule(
             # The dispatched buffer size; EP=1 sizes it from the local token count.
             "recv_pr": recv_tokens.shape[-2],
             "cudnn_native_weight_layout": cudnn_native_weight_layout,
+            "use_dispatch_quantizer": dispatch_quantizer is not None,
         }
         # The integer metadata outputs are non-differentiable (see moe()).
         return (output, aux_loss, total_recv_tokens, expert_counts), (ctx, static)
@@ -1928,7 +1939,47 @@ def _moe_bwd_rule(
 
         # ---------------- Combine bwd (global view) ----------------
         d_output = jax.lax.with_sharding_constraint(d_output, NamedSharding(mesh, ep3_spec))
-        grad_pre_combine = tex.ep_combine_bwd(ctx.cfg, ctx.handle_mem, d_output, recv_pr)
+        fc2_dgrad_quantizer = ctx.quantizer_sets[1].dgrad
+        use_mxfp8_combine_bwd = (
+            static["use_dispatch_quantizer"]
+            and apply_topk_weights_early
+            and not has_bias
+            and isinstance(fc2_dgrad_quantizer, GroupedQuantizer)
+            and fc2_dgrad_quantizer.scaling_mode == ScalingMode.MXFP8_1D_SCALING
+            and fc2_dgrad_quantizer.q_dtype == jnp.float8_e4m3fn
+            and d_output.shape[-1] % 512 == 0
+        )
+        grad_pre_combine_scale_inv = None
+        if use_mxfp8_combine_bwd:
+            # Quantize d_output rowwise to MXFP8 and scatter through _ep_dispatch_fwd
+            # reusing ctx.handle_mem, halving combine_bwd wire volume and feeding
+            # grouped_requantize directly inside _ffn_bwd_per_shard.
+            d_output_q = tex.quantize(
+                d_output,
+                QuantizerFactory.create(
+                    scaling_mode=ScalingMode.MXFP8_1D_SCALING,
+                    q_dtype=fc2_dgrad_quantizer.q_dtype,
+                    q_layout=QuantizeLayout.ROWWISE,
+                ),
+            )
+            dummy_idx = jnp.zeros(d_output.shape[:-1] + (K,), dtype=ctx.selected_experts.dtype)
+            dummy_idx = jax.lax.with_sharding_constraint(dummy_idx, NamedSharding(mesh, ep3_spec))
+            dummy_w = jnp.zeros(d_output.shape[:-1] + (K,), dtype=ctx.recv_topk_weights.dtype)
+            dummy_w = jax.lax.with_sharding_constraint(dummy_w, NamedSharding(mesh, ep3_spec))
+            grad_pre_combine, grad_pre_combine_scale_inv, _, _ = tex.ep._ep_dispatch_fwd(
+                ctx.cfg,
+                ctx.handle_mem,
+                dummy_idx,
+                d_output_q.data,
+                d_output_q.scale_inv,
+                dummy_w,
+                recv_pr,
+            )
+            grad_pre_combine_scale_inv = jax.lax.with_sharding_constraint(
+                grad_pre_combine_scale_inv, NamedSharding(mesh, ep3_spec)
+            )
+        else:
+            grad_pre_combine = tex.ep_combine_bwd(ctx.cfg, ctx.handle_mem, d_output, recv_pr)
         grad_pre_combine = jax.lax.with_sharding_constraint(
             grad_pre_combine, NamedSharding(mesh, ep3_spec)
         )
@@ -1970,10 +2021,17 @@ def _moe_bwd_rule(
             ctx.local_group_sizes,
             ctx.recv_topk_weights,
         ]
+        if grad_pre_combine_scale_inv is not None:
+            bwd_in_specs = (*bwd_in_specs, ep3_spec)
+            bwd_in_args.append(grad_pre_combine_scale_inv)
 
         def _ffn_bwd_body(*args):
+            if grad_pre_combine_scale_inv is not None:
+                *core_args, d_eo_scale_inv = args
+            else:
+                core_args, d_eo_scale_inv = args, None
             grads = _ffn_bwd_per_shard(
-                *args,
+                *core_args,
                 ctx.quantizer_sets,
                 activation_type=activation_type,
                 act_params=act_params,
@@ -1981,6 +2039,7 @@ def _moe_bwd_rule(
                 has_bias=has_bias,
                 use_cudnn_jax_fusion=use_cudnn_jax_fusion,
                 cudnn_native_weight_layout=static["cudnn_native_weight_layout"],
+                d_eo_scale_inv_local=d_eo_scale_inv,
             )
             (
                 d_sorted_x_local,
