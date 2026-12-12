@@ -33,7 +33,7 @@ from ..tensor.storage.mxfp4_tensor_storage import MXFP4TensorStorage
 from ..tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
 from ..tensor.storage.nvfp4_tensor_storage import NVFP4TensorStorage
 from ..tensor.utils import is_custom
-from ..custom_recipes.gemm import custom_gemm
+from ..custom_recipes.gemm import custom_gemm, custom_grouped_gemm
 from ...debug.pytorch.debug_quantization import DebugQuantizedTensor, DebugQuantizer
 
 __all__ = [
@@ -510,6 +510,25 @@ def general_grouped_gemm(
     """
     TN layout Grouped GEMM with fp8 inputs.
     """
+    # Operand lists come from one recipe, so the first pair decides the dispatch.
+    if is_custom(A[0]) or is_custom(B[0]):
+        if gelu or D_dtype is not None:
+            raise NotImplementedError("Custom grouped GEMM supports neither GELU nor D_dtype")
+        return custom_grouped_gemm(
+            A,
+            B,
+            out,
+            quantization_params,
+            out_dtype,
+            m_splits=m_splits,
+            layout=layout,
+            single_output=single_output,
+            grad=grad,
+            accumulate=accumulate,
+            bias=bias,
+            use_bias=use_bias,
+        )
+
     num_gemms = len(A)
 
     transa = layout[0] == "T"

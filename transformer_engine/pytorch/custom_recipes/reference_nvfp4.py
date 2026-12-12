@@ -5,7 +5,7 @@
 """NVFP4 recipe reference implementation."""
 
 import dataclasses
-from typing import Optional, Tuple, Union
+from typing import Dict, Optional, Tuple, Union
 
 import torch
 
@@ -122,15 +122,18 @@ def cast_from_fp4x2(x, dq_dtype):
 
 
 def cast_to_e8(decode_scale):
-    """Cast to a value that is representable in FP8 E8M0.
+    """Round up to a power of two representable in FP8 E8M0.
 
-    The result is in FP32, not FP8 E8M0.
+    The result is in FP32, not FP8 E8M0. The exponent comes from frexp: ceil(log2(x))
+    rounds down to 2^k when x is within an ulp above 2^k, because log2 cannot resolve
+    the difference in FP32.
     """
-    max_exponent = torch.tensor(127, device=decode_scale.device, dtype=torch.float32)
-    exponent = torch.ceil(torch.log2(decode_scale))
-    exponent = torch.clamp(exponent, min=-max_exponent, max=max_exponent)
-
-    return torch.tensor(2.0, device=decode_scale.device, dtype=torch.float32) ** exponent
+    mantissa, exponent = torch.frexp(decode_scale)  # mantissa in [0.5, 1)
+    exponent = exponent - (mantissa == 0.5).to(exponent.dtype)  # exact powers of two
+    exponent = torch.where(decode_scale == 0, -127, exponent)
+    exponent = torch.where(torch.isinf(decode_scale), 127, exponent).clamp(-127, 127)
+    scale = torch.ldexp(torch.ones_like(decode_scale, dtype=torch.float32), exponent)
+    return torch.where(torch.isnan(decode_scale), decode_scale, scale)
 
 
 def cast_to_e4m3(decode_scale, global_amax):
@@ -388,6 +391,34 @@ class NVFP4TensorRef(QuantizedTensorStorage):
             ")"
         )
 
+    def quantize_(self, tensor, *, noop_flag=None):
+        """Quantise into this tensor in place.
+
+        Same contract as `QuantizedTensorStorage.quantize_`: the packed data, the block scales
+        and every other field a later GEMM reads are refreshed — including
+        `global_amax_row`/`global_amax_col`, which a non-pow-2 (NVFP4) recipe turns into the
+        global scale, so refreshing only the data and block scales would pair fresh values with
+        a stale scale. A non-zero `noop_flag` leaves the tensor untouched, which is what lets a
+        replayed graph skip re-quantisation on later microbatches. Returns `self`.
+        """
+        if tensor.dtype not in reference_utils.HIGH_PRECISION_FLOAT_DTYPES:
+            raise TypeError(
+                f"Unsupported input dtype {tensor.dtype}, expected one of"
+                f" {reference_utils.HIGH_PRECISION_FLOAT_DTYPES}"
+            )
+        original_shape = tuple(tensor.shape)
+        if tensor.ndim < 2:
+            # `update_quantized` reshapes ndim > 2 only, and `_quantize` below needs a matrix;
+            # the old `quantize` call folded every non-2-D input into a single row.
+            tensor = tensor.reshape(1, -1)
+        self._get_quantizer().update_quantized(tensor, self, noop_flag=noop_flag)
+        self.original_shape = original_shape
+        return self
+
+    def get_usages(self) -> Dict[str, bool]:
+        """Which directions of quantized data this tensor currently holds."""
+        return {"rowwise": self.data is not None, "columnwise": self.data_t is not None}
+
     def update_usage(
         self,
         rowwise_usage: Optional[bool] = None,
@@ -404,6 +435,11 @@ class NVFP4TensorRef(QuantizedTensorStorage):
         if columnwise_usage is not None:
             needs_data_transpose = columnwise_usage
 
+        # A placeholder (neither direction populated) has nothing to generate from;
+        # refusing here turns workspace allocation into a hard error.
+        if not has_data and not has_data_transpose:
+            return
+
         # Generate data that is required
         if needs_data and not has_data:
             raise RuntimeError("Cannot generate FP4 data, even from FP4 data transpose")
@@ -419,30 +455,59 @@ class NVFP4TensorRef(QuantizedTensorStorage):
             self.data_t = None
 
     def _create_transpose(self):
-        """Create transposed quantized tensor"""
-        if not self.data.is_contiguous():
-            self.data = self.data.contiguous()
-        self.data_t = self.data.t().contiguous()
-        self.scale_t = self.scale
+        """Columnwise FP4 data cannot be derived from rowwise data.
 
-    def size(self, *args, **kwargs):  # pylint: disable=unused-argument
-        """Return the original tensor shape, not the internal packed data shape.
+        Columnwise blocks run along the other dimension and need their own scales, and
+        the packed bytes hold two values each, so transposing them is not a transpose of
+        the tensor. The columnwise data has to come from quantizing the high-precision
+        tensor with columnwise usage.
+        """
+        raise RuntimeError(
+            "Cannot derive columnwise FP4 data from rowwise data; quantize with columnwise usage"
+        )
 
-        FP4 quantization packs two 4-bit values into each 8-bit value, which reduces
-        the second dimension by half. This method returns the logical shape that
-        users expect, not the internal packed storage shape.
+    def size(self, dim=None):
+        """Return the logical original shape, honouring `dim`.
+
+        FP4 packs two 4-bit values into each 8-bit value, halving the second dimension, so
+        the logical shape is not the storage shape. The no-argument form returns the full
+        logical shape. Passing `dim` must return that dimension's size: callers such as
+        `GroupedLinear._validate_or_alloc_output` compute `rows = x.size(0)` and hand it to
+        `torch.empty`, which raises `type must be tuple of ints, but got torch.Size` when
+        the whole shape comes back instead.
         """
         if self.original_shape is None:
             raise RuntimeError("NVFP4TensorRef.size() called but original_shape has not been set")
-        return torch.Size(self.original_shape)
+        shape = torch.Size(self.original_shape)
+        return shape if dim is None else shape[dim]
 
 
-def get_wgrad_sign_vector() -> torch.Tensor:
-    """Hard-coded signs for Hadamard transform"""
-    return torch.tensor(
-        [1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0, -1.0],
-        dtype=torch.float32,
-    )
+# fmt: off
+_WGRAD_SIGN_VECTORS = {
+    16: [1, 1, 1, -1, 1, -1, -1, -1, -1, -1, -1, 1, -1, 1, -1, -1],
+    32: [
+        1, 1, 1, -1, -1, -1, -1, -1, 1, 1, -1, -1, 1, -1, 1, 1,
+        -1, 1, -1, -1, 1, -1, -1, 1, -1, 1, -1, -1, -1, -1, 1, 1,
+    ],
+}
+# fmt: on
+
+
+def get_wgrad_sign_vector(size: int = 16) -> torch.Tensor:
+    """Hard-coded random signs for a Hadamard transform of the given size."""
+    if size not in _WGRAD_SIGN_VECTORS:
+        raise ValueError(
+            f"No Hadamard sign vector for size {size}, expected one of"
+            f" {sorted(_WGRAD_SIGN_VECTORS)}"
+        )
+    return torch.tensor(_WGRAD_SIGN_VECTORS[size], dtype=torch.float32)
+
+
+def _global_amax(x: torch.Tensor) -> torch.Tensor:
+    """Absolute maximum of ``x`` as a 1-element fp32 tensor; zero for an empty tensor."""
+    if x.numel() == 0:
+        return torch.zeros(1, dtype=torch.float32, device=x.device)
+    return torch.max(torch.abs(x)).to(torch.float32).view(1)
 
 
 class NVFP4QuantizerRef(Quantizer):
@@ -519,22 +584,20 @@ class NVFP4QuantizerRef(Quantizer):
                 dim=0,
             )
         if with_random_sign_mask:
-            sign_mat = get_wgrad_sign_vector().to(device) * torch.eye(
-                size, device=device, dtype=torch.float32
-            )
-            h = sign_mat @ h
+            h = torch.diag(get_wgrad_sign_vector(size).to(device)) @ h
         return h.to(dtype)
 
     def _apply_rht(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply randomized Hadamard transform without random signs (reference path).
+        """Apply the randomized Hadamard transform along the last dimension (reference path).
 
-        This matches the reference used in tests: x_reshaped @ (H * (1/sqrt(g))).
+        Computes x_reshaped @ (S @ H * (1/sqrt(g))), where S is the diagonal random sign
+        matrix (identity when `with_random_sign_mask` is False).
         """
         # Only apply when enabled
         if not self.with_rht:
             return x
 
-        # RHT dimension equals the quantization tile length (NVFP4 uses 16)
+        # RHT dimension equals the quantization block length (16 for NVFP4, 32 for MXFP4)
         rht_dim = self.quant_tile_shape[1]
         if x.shape[-1] % rht_dim != 0:
             raise ValueError(
@@ -548,7 +611,6 @@ class NVFP4QuantizerRef(Quantizer):
         # Perform blockwise transform along the last dimension
         original_shape = x.shape
         x_mat = x.contiguous().view(-1, rht_dim)
-        # Random sign matrix is identity in this reference (no sign flipping)
         transform = H * scale
         out = x_mat @ transform
         return out.view(original_shape)
@@ -758,7 +820,7 @@ class NVFP4QuantizerRef(Quantizer):
     def _quantize_blockwise_reference(
         cls,
         x: torch.Tensor,
-        global_amax: torch.Tensor,
+        global_amax: Optional[torch.Tensor],
         tile_len_x: int,
         tile_len_y: int,
         *,
@@ -956,9 +1018,8 @@ class NVFP4QuantizerRef(Quantizer):
             - sx: scale tensor for qx (if rowwise_usage), None otherwise
             - qx_t: quantized data in column-major order (if columnwise_usage), None otherwise
             - sx_t: scale tensor for qx_t (if columnwise_usage), None otherwise
-            - global_amax_row, global_amax_col: global amax tensors
+            - global_amax_row, global_amax_col: global amax tensors (None for MXFP4)
         """
-        global_amax_col = None
         if self.pow_2_scales:
             if self.quant_tile_shape != (1, 32):
                 raise ValueError(
@@ -966,45 +1027,40 @@ class NVFP4QuantizerRef(Quantizer):
                 )
             if self.row_scaled_nvfp4:
                 raise ValueError("Row-scaled NVFP4 is only supported for NVFP4 (non-pow2) mode.")
-            # TODO(etsykunov): Fix bug where global_amax_row and
-            # global_amax_col are not defined
-            # global_amax = torch.empty(0, device=tensor.device, dtype=torch.float32)
         else:
             if self.quant_tile_shape not in ((1, 16), (16, 16)):
                 raise ValueError(
                     f"NVFP4 only supports 1x16 or 16x16 tile shape, got {self.quant_tile_shape}"
                 )
-            # Prepare inputs once so we can reuse for both amax and quantization
-            # Row-input will always be the original input.
-            row_input = tensor
-            col_input = (
-                self._apply_rht(tensor.t().contiguous())
-                if self.with_rht
-                else tensor.t().contiguous()
+            if self.row_scaled_nvfp4 and self.quant_tile_shape != (1, 16):
+                raise ValueError(
+                    "Row-scaled NVFP4 only supports NVFP4 1x16 tile shape, "
+                    f"got {self.quant_tile_shape}"
+                )
+
+        # Prepare inputs once so we can reuse for both amax and quantization.
+        # Row-input is always the original input; RHT applies to the columnwise input only.
+        row_input = tensor
+        col_input = self._apply_rht(tensor.t().contiguous()) if self.columnwise_usage else None
+
+        if self.pow_2_scales:
+            # MXFP4 scales each 1x32 block by an E8M0 power of two; there is no global scale.
+            global_amax_row = None
+            global_amax_col = None
+        elif self.row_scaled_nvfp4:
+            global_amax_row = torch.max(torch.abs(row_input), dim=1).values.to(torch.float32)
+            # Columnwise (transpose) uses per-row-of-transpose amax, i.e. the
+            # per-column amax of the original input. When columnwise output is
+            # not requested, keep it aliased to the rowwise amax as before.
+            global_amax_col = (
+                torch.max(torch.abs(col_input), dim=1).values.to(torch.float32)
+                if self.columnwise_usage
+                else global_amax_row
             )
-            if self.row_scaled_nvfp4:
-                if self.quant_tile_shape != (1, 16):
-                    raise ValueError(
-                        "Row-scaled NVFP4 only supports NVFP4 1x16 tile shape, "
-                        f"got {self.quant_tile_shape}"
-                    )
-                global_amax_row = torch.max(torch.abs(row_input), dim=1).values.to(torch.float32)
-                # Columnwise (transpose) uses per-row-of-transpose amax, i.e. the
-                # per-column amax of the original input. When columnwise output is
-                # not requested, keep it aliased to the rowwise amax as before.
-                global_amax_col = (
-                    torch.max(torch.abs(col_input), dim=1).values.to(torch.float32)
-                    if self.columnwise_usage
-                    else global_amax_row
-                )
-            else:
-                # Compute amax for rowwise and columnwise paths separately
-                global_amax_row = torch.max(torch.abs(row_input)).to(torch.float32).view(1)
-                global_amax_col = (
-                    torch.max(torch.abs(col_input)).to(torch.float32).view(1)
-                    if self.columnwise_usage
-                    else global_amax_row
-                )
+        else:
+            # Compute amax for rowwise and columnwise paths separately
+            global_amax_row = _global_amax(row_input)
+            global_amax_col = _global_amax(col_input) if self.columnwise_usage else global_amax_row
 
         transpose_scales = False
 
@@ -1203,9 +1259,6 @@ class NVFP4QuantizerRef(Quantizer):
         qresult_w: QuantizedTensorStorage | None = None,
     ) -> torch.Tensor:
         """Python implementation of microblock FP4 GEMM."""
-        if bias is not None:
-            raise ValueError("Bias is not supported in NVFP4QuantizerRef.qgemm")
-
         high_precision_x = cast_from_fp4x2(qx, out_dtype)
         high_precision_w = cast_from_fp4x2(qw, out_dtype)
 
@@ -1352,6 +1405,11 @@ class NVFP4QuantizerRef(Quantizer):
         else:
             if out is not None:
                 raise ValueError("Output tensor should be None when accumulate is False.")
+
+        # Bias is an epilogue term, as in the native path: add it while the accumulator is still
+        # float32, so the result is rounded once when it is cast to `out_dtype`.
+        if bias is not None:
+            y = y + bias.to(torch.float32)
 
         y = y.to(out_dtype)
         return y
