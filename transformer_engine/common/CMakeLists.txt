@@ -359,6 +359,7 @@ list(APPEND transformer_engine_cuda_arch_specific_sources
      fused_rope/fused_mla_kv_rope_mxfp8.cu
      gemm/cutlass_grouped_gemm.cu
      gemm/cutlass_mxfp4_mxfp8_gemm.cu
+     gemm/nvfp4_cutlass_grouped_gemm.cu
      hadamard_transform/group_hadamard_transform.cu
      hadamard_transform/graph_safe_group_hadamard_transform.cu
      hadamard_transform/hadamard_transform.cu
@@ -466,6 +467,7 @@ set_property(
 set(CUTLASS_KERNEL_SOURCES
     gemm/cutlass_grouped_gemm.cu
     gemm/cutlass_mxfp4_mxfp8_gemm.cu
+    gemm/nvfp4_cutlass_grouped_gemm.cu
     hadamard_transform/group_hadamard_transform_cast_fusion.cu
     hadamard_transform/group_row_cast_col_hadamard_transform_cast_fusion.cu
     hadamard_transform/hadamard_transform_cast_fusion.cu)

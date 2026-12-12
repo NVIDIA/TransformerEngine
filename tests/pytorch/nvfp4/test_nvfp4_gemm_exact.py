@@ -385,7 +385,7 @@ def check_nvfp4_row_scaled_grouped_gemm_matches_per_gemm(
     )
 
     if single_output:
-        grouped_slices = torch.split(grouped_out, m_splits, dim=0)
+        grouped_slices = torch.split(grouped_out[0], m_splits, dim=0)
     else:
         grouped_slices = grouped_out
     for grouped, ref in zip(grouped_slices, expected):
