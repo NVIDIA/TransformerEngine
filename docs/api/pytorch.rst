@@ -158,7 +158,11 @@ an ``EpBuffer``.
 
 .. autoapiclass:: transformer_engine.pytorch.ep.EpSmConfig
 
-.. autoapifunction:: transformer_engine.pytorch.ep.ep_bootstrap
+.. currentmodule:: transformer_engine.pytorch.ep
+
+.. autoapifunction:: ep_bootstrap
+
+.. currentmodule:: None
 
 .. autoapifunction:: transformer_engine.pytorch.ep.ep_finalize
 
