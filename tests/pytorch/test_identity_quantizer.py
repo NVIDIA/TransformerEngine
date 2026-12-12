@@ -1239,8 +1239,12 @@ class TestIdentityTEModuleCoverage:
             target = torch.randn_like(y)
             loss = torch.nn.functional.mse_loss(y, target)
             loss.backward()
-            wgrads = [p.grad.detach().clone() for p in model.parameters() if p.grad is not None]
-            return y.detach().clone(), x.grad.detach().clone(), wgrads
+            grads = {
+                name: param.grad.detach().clone()
+                for name, param in model.named_parameters()
+                if param.grad is not None
+            }
+            return y.detach().clone(), x.grad.detach().clone(), grads
 
         torch.manual_seed(8300)
         ref = te.GroupedLinear(2, 64, 64, params_dtype=torch.bfloat16).cuda()
@@ -1252,12 +1256,12 @@ class TestIdentityTEModuleCoverage:
 
         torch.manual_seed(8302)
         x = torch.randn(64, 64, device="cuda", dtype=torch.bfloat16)
-        y_bo, dx_bo, wg_bo = run(
+        y_bo, dx_bo, grads_bo = run(
             ref,
             x,
             CustomRecipe(qfactory=mxfp8_all_factory, backward_override="high_precision"),
         )
-        y_id, dx_id, wg_id = run(
+        y_id, dx_id, grads_id = run(
             test,
             x,
             CustomRecipe(qfactory=_hybrid_quantized_fwd_identity_bwd_factory("mxfp8")),
@@ -1265,9 +1269,11 @@ class TestIdentityTEModuleCoverage:
 
         torch.testing.assert_close(y_id, y_bo, rtol=0.0, atol=0.0)
         torch.testing.assert_close(dx_id, dx_bo, rtol=0.0, atol=0.0)
-        assert len(wg_id) == len(wg_bo)
-        for g_id, g_bo in zip(wg_id, wg_bo):
-            torch.testing.assert_close(g_id, g_bo, rtol=0.0, atol=0.0)
+        assert grads_id.keys() == grads_bo.keys()
+        for name, grad_bo in grads_bo.items():
+            # Fusing the bias-gradient reduction can change BF16 weight-gradient rounding.
+            rtol = torch.finfo(torch.bfloat16).eps if name.startswith("weight") else 0.0
+            torch.testing.assert_close(grads_id[name], grad_bo, rtol=rtol, atol=0.0)
 
 
 class TestIdentityHybridFormatProtocols:
