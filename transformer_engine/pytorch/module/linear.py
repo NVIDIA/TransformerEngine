@@ -175,6 +175,7 @@ class LinearFwdArgs:
     # --- Misc ---
     cpu_offloading: bool
     is_grad_enabled: bool
+    batch_invariant: bool = False
 
     def compile_unsupported_reason(self) -> Optional[str]:
         """Reason this config can't use the torch.compile custom-op path (else None)."""
@@ -610,6 +611,7 @@ def _linear_forward_impl(
         ub=ub_obj,
         ub_type=ub_type,
         extra_output=reduce_scatter_out,
+        batch_invariant=args.batch_invariant,
     )
     nvtx_range_pop(f"{nvtx_label}.gemm")
     # ------------------------------------------------------
@@ -1961,6 +1963,13 @@ class Linear(TransformerEngineBaseModule):
                   it controls the type used to allocate the initial parameters. Useful when
                   the model is trained with lower precision and the original FP32 parameters
                   would not fit in GPU memory.
+    batch_invariant : bool, default = False
+                     Use a cuDNN GEMM for the dense BF16 forward pass. Each output row
+                     stays bitwise identical when other rows enter or leave the batch.
+                     The local input and output widths must be multiples of eight.
+                     Gradients use the standard TE backward pass. This option requires
+                     a supported cuDNN Frontend engine and is incompatible with forward
+                     Userbuffers overlap, quantization, debug instrumentation and ONNX export.
     delay_wgrad_compute : bool, default = False
                          Whether or not to delay weight gradient computation. If set to ``True``,
                          it's the user's responsibility to call ``module.backward_dw`` to compute
@@ -1976,6 +1985,9 @@ class Linear(TransformerEngineBaseModule):
                        Requires an input quantizer that can safely reproduce its result from the
                        original input. Cannot work with FP8 DelayedScaling recipe.
     """
+
+    # Modules saved before this option use the standard GEMM.
+    batch_invariant = False
 
     def __init__(
         self,
@@ -2004,6 +2016,8 @@ class Linear(TransformerEngineBaseModule):
         symmetric_ar_type: Optional[str] = None,
         save_original_input: bool = False,
         name: Optional[str] = None,
+        *,
+        batch_invariant: bool = False,
     ) -> None:
         super().__init__(name)
 
@@ -2018,6 +2032,7 @@ class Linear(TransformerEngineBaseModule):
         self.rng_tracker_name = rng_tracker_name
         self.symmetric_ar_type = symmetric_ar_type
         self.save_original_input = save_original_input
+        self.batch_invariant = batch_invariant
 
         self.wgrad_store = WeightGradStore(delay_wgrad_compute, ub_bulk_wgrad)
 
@@ -2397,6 +2412,17 @@ class Linear(TransformerEngineBaseModule):
                     debug = False
                     quantizers = self._get_quantizers(fp8_output, fp8_grad, is_grad_enabled)
 
+            if self.batch_invariant:
+                if self.fp8 or fp8_output or debug or self.activation_dtype != torch.bfloat16:
+                    raise ValueError(
+                        "batch_invariant=True requires a dense BF16 forward without "
+                        "quantization or debug instrumentation"
+                    )
+                if self.ub_overlap_ag_fprop or self.ub_overlap_rs_fprop:
+                    raise ValueError(
+                        "batch_invariant=True does not support forward Userbuffers overlap"
+                    )
+
             (
                 input_quantizer,
                 weight_quantizer,
@@ -2478,6 +2504,7 @@ class Linear(TransformerEngineBaseModule):
                 grad_output_quantizer=grad_output_quantizer,
                 # numerical / dtype config
                 activation_dtype=self.activation_dtype,
+                batch_invariant=self.batch_invariant,
                 fp8=self.fp8,
                 fp8_calibration=self.fp8_calibration,
                 fp8_output=fp8_output,
@@ -2695,6 +2722,8 @@ class Linear(TransformerEngineBaseModule):
         """
         from ..export import onnx_gemm
 
+        if self.batch_invariant:
+            raise ValueError("batch_invariant=True does not support ONNX export")
         assert_warmed_up(self)
         assert not TEDebugState.debug_enabled, "Debug mode is not supported in ONNX export."
         weight_tensor, bias_tensor = self._get_weight_and_bias_tensors()

@@ -3379,6 +3379,27 @@ def test_te_ops_linear_saved_fp8_dtype_with_autocast(input_dtype, weight_dtype):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_te_ops_batch_invariant_linear_compile():
+    """The compiled linear+bias custom op preserves the BF16 forward policy."""
+    cudnn = pytest.importorskip("cudnn")
+    if not hasattr(cudnn.numerical_note, "BATCH_INVARIANT"):
+        pytest.skip("Requires cuDNN Frontend batch-invariant GEMM")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("Requires a supported Blackwell GPU")
+    torch._dynamo.reset()
+    model = te.ops.Linear(512, 256, device="cuda", dtype=torch.bfloat16, batch_invariant=True)
+    compiled, graphs = _compile_with_graphs(model)
+    x = torch.randn(65, 512, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        model.bias.normal_()
+        actual = compiled(x)
+        expected = te.functional.linear(x, model.weight, model.bias, batch_invariant=True)
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        assert torch.equal(compiled(x[32:33]).view(torch.int16), expected[32:33].view(torch.int16))
+    _assert_custom_ops(graphs, "forwardlinearbiasactivation", backward=False)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_te_ops_linear_workspace_fake_mode(monkeypatch):
     def unexpected_allocation(*args, **kwargs):
         pytest.fail("Fake initialization must not populate the real workspace cache")

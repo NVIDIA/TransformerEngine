@@ -2,7 +2,7 @@
 #
 # See LICENSE for license information.
 
-"""cuDNN Python frontend graph lifecycle shared by attention implementations."""
+"""cuDNN Python frontend graph lifecycle and stream management."""
 
 import threading
 from contextlib import nullcontext
@@ -27,7 +27,7 @@ _diagnostics = CacheDiagnostics("PyTorch")
 def _get_cudnn_current_stream_handle(cudnn, device):
     """Get a thread-local, device-specific handle on PyTorch's current stream."""
     if device.type != te_device_type():
-        raise ValueError(f"cuDNN attention requires {te_device_type()} tensors, got {device}.")
+        raise ValueError(f"cuDNN requires {te_device_type()} tensors, got {device}.")
     if device.index is None:
         device = torch.device(te_device_type(), torch.cuda.current_device())
     if not hasattr(_handles, "by_device"):
@@ -46,7 +46,7 @@ def _get_cudnn_current_stream_handle(cudnn, device):
 
 
 def _build_cudnn_pygraph(dtype, device):
-    """Create an attention graph with FP32 accumulation."""
+    """Create a cuDNN graph with FP32 accumulation."""
     cudnn = _import_cudnn_frontend()
     dtype = {torch.float16: cudnn.data_type.HALF, torch.bfloat16: cudnn.data_type.BFLOAT16}.get(
         dtype, dtype

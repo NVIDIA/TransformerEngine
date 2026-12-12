@@ -678,7 +678,14 @@ class _ArgPlan:
                         kwargs[field.name] = None if name is None else _resolve_process_group(name)
                 case _FieldKind.SIMPLE:
                     if bundle is not None:
-                        kwargs[field.name] = bundle[field.name]
+                        try:
+                            kwargs[field.name] = bundle[field.name]
+                        except KeyError:
+                            # A saved graph can predate a new scalar option.
+                            default = self.arg_type.__dataclass_fields__[field.name].default
+                            if default is dataclasses.MISSING:
+                                raise
+                            kwargs[field.name] = default
                 case _FieldKind.UNSUPPORTED:
                     kwargs[field.name] = None
         obj = self.arg_type.__new__(self.arg_type)  # pylint: disable=no-value-for-parameter

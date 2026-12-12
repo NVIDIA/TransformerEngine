@@ -5,6 +5,7 @@
 """Python interface for GEMM extensions"""
 
 from typing import Iterable, Literal, Optional, Tuple, Union, List
+import math
 import itertools
 import os
 import functools
@@ -12,6 +13,7 @@ import warnings
 import torch
 import transformer_engine_torch as tex
 from transformer_engine.pytorch.device import te_device_type
+from ._batch_invariant_gemm import _batch_invariant_mm
 from ..constants import TE_DType, DType
 from ..utils import (
     get_cached_ones_tensor,
@@ -242,8 +244,31 @@ def general_gemm(
     ub_type: tex.CommOverlapType = None,
     extra_output: Optional[torch.Tensor] = None,
     bulk_overlap: bool = False,
+    *,
+    batch_invariant: bool = False,
 ) -> Iterable[Optional[torch.Tensor]]:
-    """GEMM supporting fp8 inputs."""
+    """Dispatch a GEMM, optionally selecting the cuDNN batch-invariant BF16 forward."""
+
+    if batch_invariant:
+        if layout != "TN" or grad or out_dtype not in (None, torch.bfloat16):
+            raise ValueError("Batch-invariant GEMM requires a BF16 linear forward (TN)")
+        if (
+            quantization_params is not None
+            or isinstance(A, QuantizedTensorStorage)
+            or isinstance(B, QuantizedTensorStorage)
+        ):
+            raise ValueError("Batch-invariant GEMM requires dense BF16 operands")
+        if gelu or gelu_in is not None or out is not None or accumulate:
+            raise ValueError("Batch-invariant GEMM does not support GELU or output buffers")
+        if alpha != 1.0 or beta not in (0.0, None):
+            raise ValueError("Batch-invariant GEMM requires alpha=1 and beta=0")
+        if ub is not None or ub_type is not None or extra_output is not None or bulk_overlap:
+            raise ValueError("Batch-invariant GEMM does not support communication overlap")
+        if B.ndim < 1 or A.ndim != 2 or B.shape[-1] != A.shape[1]:
+            raise ValueError("Expected input [..., K] and weight [N, K]")
+        rows = math.prod(B.shape[:-1])
+        y = _batch_invariant_mm(B.reshape(rows, B.shape[-1]), A.T, bias)
+        return y.view(*B.shape[:-1], A.shape[0]), None, None, None
 
     assert layout in ("TN", "NN", "NT"), f"GEMM layout {layout} not supported."
     transa = layout[0] == "T"
