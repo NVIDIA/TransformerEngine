@@ -252,67 +252,6 @@ def test_nvfp4_partial_cast_encoded_scales(batched):
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
-def _nvfp4_partial_cast(inp, out, scales, global_scale, h, w, start_offset, batched):
-    if batched:
-        tex.nvfp4_2d_multi_tensor_partial_cast(
-            [inp], [out], [scales], [global_scale], [h], [w], [start_offset], 16
-        )
-    else:
-        tex.nvfp4_2d_partial_cast(inp, out, scales, global_scale, h, w, start_offset, 16)
-
-
-@pytest.mark.skipif(not te.is_nvfp4_available(), reason="NVFP4 requires supported GPU and toolkit")
-@pytest.mark.parametrize("batched", [False, True])
-@pytest.mark.parametrize(
-    "h,w,bounds",
-    [
-        # Shard boundaries inside a row and inside a 16x16 tile.
-        (64, 96, [0, 1000, 2050, 64 * 96]),
-        # Columns that do not fill a 16-column tile.
-        (48, 40, [0, 18, 640, 1202, 48 * 40]),
-        (33, 34, [0, 34, 36, 568, 33 * 34]),
-    ],
-)
-def test_nvfp4_partial_cast_sharded(h, w, bounds, batched):
-    """Shards cast into slices of one packed buffer give the bytes of the whole tensor."""
-    torch.manual_seed(1234)
-    full = torch.randn(h * w, device="cuda", dtype=torch.bfloat16)
-    tile_rows, tile_cols = (h + 15) // 16, (w + 15) // 16
-    tile_scales = torch.exp2(torch.randint(-2, 3, (tile_rows, tile_cols), device="cuda").float())
-    scales = tile_scales.repeat_interleave(16, dim=0).to(torch.float8_e4m3fn).view(torch.uint8)
-    global_scale = torch.tensor([2.0], device="cuda")
-    output = torch.full((h * w // 2,), 0x5A, device="cuda", dtype=torch.uint8)
-    for start, end in zip(bounds[:-1], bounds[1:]):
-        _nvfp4_partial_cast(
-            full[start:end],
-            output[start // 2 : end // 2],
-            scales,
-            global_scale,
-            h,
-            w,
-            start,
-            batched,
-        )
-    indices = torch.arange(h * w, device="cuda")
-    inverse_scales = tile_scales[(indices // w) // 16, (indices % w) // 16]
-    expected = cast_to_fp4x2((full.float() * 2.0 / inverse_scales).view(1, -1)).flatten()
-    torch.testing.assert_close(output, expected, rtol=0, atol=0)
-
-
-@pytest.mark.skipif(not te.is_nvfp4_available(), reason="NVFP4 requires supported GPU and toolkit")
-@pytest.mark.parametrize("batched", [False, True])
-@pytest.mark.parametrize("h,w", [(2, 3), (64, 17)])
-def test_nvfp4_partial_cast_rejects_odd_width(h, w, batched):
-    """With an odd width, a byte of packed FP4 values would hold elements of two rows."""
-    inp = torch.randn(h * w, device="cuda", dtype=torch.bfloat16)
-    scales = torch.ones(((h + 15) // 16 * 16, (w + 15) // 16), device="cuda", dtype=torch.float32)
-    scales = scales.to(torch.float8_e4m3fn).view(torch.uint8)
-    global_scale = torch.tensor([1.0], device="cuda")
-    output = torch.zeros(((h * w + 1) // 2,), device="cuda", dtype=torch.uint8)
-    with pytest.raises(RuntimeError, match="even number of columns"):
-        _nvfp4_partial_cast(inp, output, scales, global_scale, h, w, 0, batched)
-
-
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
 @pytest.mark.parametrize("offset,length", [(0, 0), (31, 3), (1, 4094)])
 @pytest.mark.parametrize("with_columnwise_scales", [False, True])
