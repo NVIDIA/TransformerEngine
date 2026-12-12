@@ -220,6 +220,61 @@ def test_weight_grad_dtype_noop_on_plain_tensor():
     assert weight_grad_dtype(plain_w, torch.bfloat16) == torch.bfloat16
 
 
+@pytest.mark.parametrize(
+    "quantizer_kind,expected_rowwise",
+    [
+        ("float8", True),
+        ("float8_current_scaling", True),
+        ("mxfp8", False),
+    ],
+)
+def test_grouped_tensor_prepare_weights_per_tensor_fp8_keeps_rowwise(
+    monkeypatch, quantizer_kind, expected_rowwise
+):
+    """Columnwise-only discrete weight prep must keep rowwise=True for per-tensor FP8.
+
+    Per-tensor FP8 cast-transpose requires rowwise output storage on Hopper (SM90), where
+    non-TN FP8 GEMMs are unsupported and Float8[CurrentScaling]Quantizer::create_tensor
+    otherwise omits rowwise data and raises NotImplementedError.
+    """
+    grouped_linear_mod = importlib.import_module("transformer_engine.pytorch.module.grouped_linear")
+    if quantizer_kind == "float8":
+        quantizer = te.Float8Quantizer(
+            scale=torch.ones(1), amax=torch.zeros(1), fp8_dtype=te.DType.kFloat8E4M3
+        )
+    elif quantizer_kind == "float8_current_scaling":
+        quantizer = te.Float8CurrentScalingQuantizer(
+            fp8_dtype=te.DType.kFloat8E4M3, device=torch.device("cpu")
+        )
+    else:
+        quantizer = te.MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3)
+
+    seen = []
+
+    def spy_quantize_weight(*, tensor, quantizer, **kwargs):
+        seen.append((quantizer.rowwise_usage, quantizer.columnwise_usage))
+        return tensor, None
+
+    monkeypatch.setattr(grouped_linear_mod, "quantize_weight", spy_quantize_weight)
+
+    weights = (torch.zeros((4, 4), dtype=torch.bfloat16),)
+    grouped_linear_mod._GroupedLinear._prepare_weights_for_grouped_tensor_gemm(
+        weights,
+        [quantizer],
+        None,
+        num_gemms=1,
+        single_grouped_weight=False,
+        with_quantized_compute=True,
+        rowwise_usage=False,
+        columnwise_usage=True,
+        activation_dtype=torch.bfloat16,
+        is_first_microbatch=None,
+        skip_fp8_weight_update=None,
+        cache_weight=False,
+    )
+    assert seen == [(expected_rowwise, True)]
+
+
 # ---------------------------------------------------------------------------------------------
 # DistributedWeight dispatch under saved-tensor hooks.
 #

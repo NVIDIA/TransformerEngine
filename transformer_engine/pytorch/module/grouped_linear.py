@@ -1509,7 +1509,13 @@ class _GroupedLinear(torch.autograd.Function):
                 )
             else:
                 weight_quantizer = weight_quantizers[idx]
-                weight_quantizer.set_usage(rowwise=rowwise_usage, columnwise=columnwise_usage)
+                effective_rowwise = rowwise_usage or (
+                    columnwise_usage
+                    and isinstance(
+                        weight_quantizer, (Float8Quantizer, Float8CurrentScalingQuantizer)
+                    )
+                )
+                weight_quantizer.set_usage(rowwise=effective_rowwise, columnwise=columnwise_usage)
             weight_fp8, new_workspaces[idx] = quantize_weight(
                 tensor=weight,
                 quantizer=weight_quantizer,
