@@ -10,10 +10,16 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# A skip succeeds; in budget mode it reports a zero budget.
+skip() {
+  if [ -n "${NVTE_TEST_EP_PRINT_BUDGET:-}" ]; then echo "EP_TEST_BUDGET_S=0"; fi
+  exit 0
+}
+
 DETECTED_GPUS=$(nvidia-smi -L 2>/dev/null | wc -l)
 if [ "${DETECTED_GPUS}" -lt 4 ]; then
   echo "EP requires >= 4 GPUs (found ${DETECTED_GPUS}); SKIPPING."
-  exit 0
+  skip
 fi
 
 # NCCL EP requires active NVLink P2P among ranks on the node.
@@ -21,7 +27,7 @@ fi
 # transport and deadlocks, so skip cleanly there.
 if ! nvidia-smi nvlink --status 2>/dev/null | grep -qE 'Link [0-9]+:.*GB/s'; then
   echo "No NVLink between GPUs (PCIe-only fabric); NCCL EP is unsupported here. SKIPPING."
-  exit 0
+  skip
 fi
 
 NUM_RANKS="${NVTE_TEST_EP_NUM_RANKS:-${DETECTED_GPUS}}"
@@ -39,6 +45,18 @@ SCRIPT="${SCRIPT_DIR}/run_ep.py"
 
 RET=0
 
+# With NVTE_TEST_EP_PRINT_BUDGET set, no pass runs: the launcher prints the time its passes may take.
+BUDGET_S=0
+# Seconds `timeout --kill-after` may add per pass.
+KILL_AFTER_S=10
+
+finish() {
+  if [ -n "${NVTE_TEST_EP_PRINT_BUDGET:-}" ]; then
+    echo "EP_TEST_BUDGET_S=${BUDGET_S}"
+  fi
+  exit "${RET}"
+}
+
 # Run the suite once per IO mode. Modes can't be mixed in one process
 # (ep_bootstrap is once-per-process), so zero-copy gets its own run; only the
 # zero-copy-capable tests execute there (the rest self-skip).
@@ -49,12 +67,20 @@ run_pass() {
   local overflow="${4:-0}"
   local mxfp8="${5:-0}"
   local fused="${6:-0}"
+  local overlap="${7:-0}"
   local log="stdout_ep_${label}.txt"
-  echo "=== Running ${SCRIPT} [${label}] on ${NUM_RANKS} GPUs (timeout=${TEST_TIMEOUT_S}s) ==="
+  # The overlap passes compile CuTeDSL GEMMs on first use and need a longer timeout.
+  local timeout_s="${TEST_TIMEOUT_S}"
+  if [ "${overlap}" = "1" ] && [ "${timeout_s}" -lt 600 ]; then timeout_s=600; fi
+  if [ -n "${NVTE_TEST_EP_PRINT_BUDGET:-}" ]; then
+    BUDGET_S=$((BUDGET_S + timeout_s + KILL_AFTER_S))
+    return
+  fi
+  echo "=== Running ${SCRIPT} [${label}] on ${NUM_RANKS} GPUs (timeout=${timeout_s}s) ==="
   # setsid + kill-after so SIGKILL takes down the whole process group, not just torchrun.
   NVTE_EP_ZERO_COPY="${zc}" NVTE_EP_EAGER="${eager}" NVTE_EP_OVERFLOW="${overflow}" \
-    NVTE_EP_MXFP8_PASS="${mxfp8}" NVTE_EP_FUSED_PREPARE_DISPATCH="${fused}" \
-    setsid timeout --foreground --kill-after=10 --signal=TERM "${TEST_TIMEOUT_S}" \
+    NVTE_EP_MXFP8_PASS="${mxfp8}" NVTE_EP_FUSED_PREPARE_DISPATCH="${fused}" NVTE_EP_OVERLAP="${overlap}" \
+    setsid timeout --foreground --kill-after="${KILL_AFTER_S}" --signal=TERM "${timeout_s}" \
     torchrun --standalone --nnodes=1 --nproc-per-node="${NUM_RANKS}" \
     "${SCRIPT}" 2>&1 | tee "${log}"
   local rc=${PIPESTATUS[0]}
@@ -68,6 +94,8 @@ run_pass() {
     echo "[${label}] ERROR: no test summary — likely hang or early crash"
     RET=1
   fi
+  # An overlap pass that cannot run the fused ops covers nothing; the suite's setUpClass fails loudly
+  # in that case (its traceback is caught above), so no per-rank fused-op counting is needed here.
   if [ -z "${KEEP_EP_LOGS:-}" ]; then rm -f "${log}"; fi
 }
 
@@ -82,13 +110,13 @@ if [ "${NVTE_TEST_EP_CLASSIC_PG:-0}" = "1" ]; then
   probe=$?
   if [ "$probe" -eq 3 ]; then
     echo "SKIP classic_pg: this torch build has no classic ProcessGroupNCCL"
-    exit 0
+    skip
   elif [ "$probe" -ne 0 ]; then
     echo "classic_pg: probing torch for the classic ProcessGroupNCCL failed (exit $probe)"
     exit 1
   fi
   TORCH_DIST_USE_NCCL2=0 run_pass "classic_pg" 0
-  exit $RET
+  finish
 fi
 
 run_pass "default" 0
@@ -109,4 +137,40 @@ run_pass "fused" 0 0 0 0 1
 run_pass "fused_overflow" 0 0 1 0 1
 run_pass "fused_mxfp8" 0 0 0 1 1
 
-exit $RET
+# Overlapped MoE ops (ep_gemm.h, te.ops FusedMoE): alignment 256, capacity and eager IO. Run only
+# when the overlap is available (NVTE_MOE_OVERLAP=1, cuDNN frontend 1.35.1 and SM 10.x).
+PROBE_ERR=$(mktemp)
+OVERLAP_AVAILABLE=$(python3 -c \
+  "import transformer_engine.pytorch.ep as ep; print(int(ep._moe_overlap_available()))" 2>"${PROBE_ERR}")
+if [ $? -ne 0 ]; then
+  cat "${PROBE_ERR}"
+  OVERLAP_AVAILABLE=0
+  # A failed probe is not "unsupported": when the overlap was requested it is a failure.
+  if [ "${NVTE_MOE_OVERLAP:-0}" != "0" ]; then
+    echo "ERROR: the overlap availability probe failed with NVTE_MOE_OVERLAP=1"
+    RET=1
+  fi
+fi
+rm -f "${PROBE_ERR}"
+if [ "${OVERLAP_AVAILABLE}" != "1" ]; then
+  echo "Overlapped MoE ops unavailable (needs NVTE_MOE_OVERLAP=1," \
+    "cuDNN frontend 1.35.1, SM 10.x); SKIPPING overlap passes."
+else
+  run_pass "overlap" 0 0 0 1 0 1
+  run_pass "overlap_eager" 0 1 0 1 0 1
+  run_pass "overlap_overflow" 0 0 1 1 0 1
+  # NVTE_EP_OVERLAP_CONFIG: combine_chunk_hidden.
+  # NVTE_EP_COMM_SMS: SMs of the dispatch fwd, combine fwd, dispatch bwd and combine bwd (the pass
+  # skips without NCCL EP backward SM budgets). Two 256-column combine chunks per row, then a hidden
+  # size with a shorter last chunk, split across SMs.
+  NVTE_EP_OVERLAP_CONFIG=256 NVTE_EP_COMM_SMS=12,20,24,16 run_pass "overlap_split" 0 0 0 1 0 1
+  NVTE_EP_OVERLAP_CONFIG=1024 NVTE_EP_HIDDEN_DIM=1536 run_pass "overlap_h1536" 0 0 0 1 0 1
+  # The bitwise reproducibility test needs a deterministic group; only that test runs in it.
+  NVTE_EP_DETERMINISTIC=1 NVTE_EP_TEST_FILTER=test_moe_overlap_op_bitwise \
+    run_pass "overlap_deterministic" 0 0 0 1 0 1
+  # An NCCL EP SM-count variable set at bootstrap is rejected; only that test runs, with no fused op.
+  NCCL_EP_DISPATCH_SMS=16 NVTE_EP_TEST_FILTER=test_moe_overlap_rejects_sm_env \
+    run_pass "overlap_sm_env" 0 0 0 1 0 1
+fi
+
+finish

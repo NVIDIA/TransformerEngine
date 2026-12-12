@@ -120,6 +120,9 @@ PYTORCH_JIT=0 NVTE_TORCH_COMPILE=0 python3 -m pytest --tb=auto --junitxml=$XML_L
 PYTORCH_JIT=0 NVTE_TORCH_COMPILE=0 python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_ops_grouped_linear_distributed_weight.xml $TE_PATH/tests/pytorch/test_ops_grouped_linear_distributed_weight.py || test_fail "test_ops_grouped_linear_distributed_weight.py"
 PYTORCH_JIT=0 NVTE_TORCH_COMPILE=0 python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_module_grouped_linear_distributed_weight.xml $TE_PATH/tests/pytorch/test_module_grouped_linear_distributed_weight.py || test_fail "test_module_grouped_linear_distributed_weight.py"
 python3 -m pytest $SPLIT_ACROSS_GPUS --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_grouped_mlp.xml $TE_PATH/tests/pytorch/test_grouped_mlp.py || test_fail "test_grouped_mlp.py"
+python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_nccl_ep.xml $TE_PATH/tests/pytorch/test_nccl_ep.py || test_fail "test_nccl_ep.py"
+# The EP overlap kernel tests skip without NVTE_MOE_OVERLAP=1, SM 10.x and cuDNN frontend 1.35.1.
+NVTE_MOE_OVERLAP=1 python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_ep_gemm.xml $TE_PATH/tests/pytorch/test_ep_gemm.py || test_fail "test_ep_gemm.py"
 
 if [ "$RET" -ne 0 ]; then
     echo "Error in the following test cases:$FAILED_CASES"
