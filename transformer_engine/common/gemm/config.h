@@ -54,8 +54,10 @@ struct GroupedMatmulConfig {
 
   // Note: API transfers the value type, not std::optional
   static constexpr size_t attr_sizes[] = {
-      sizeof(decltype(avg_m)::value_type), sizeof(decltype(avg_n)::value_type),
-      sizeof(decltype(avg_k)::value_type), sizeof(sm_count),
+      sizeof(decltype(avg_m)::value_type),
+      sizeof(decltype(avg_n)::value_type),
+      sizeof(decltype(avg_k)::value_type),
+      sizeof(sm_count),
       sizeof(uint8_t),  // alpha_beta_on_device
       sizeof(uint8_t),  // a_interleaved
       sizeof(uint8_t),  // b_interleaved
