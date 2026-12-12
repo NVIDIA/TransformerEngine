@@ -178,8 +178,8 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *  Deterministic mode requires additional workspace.
  *
  *  Schedule (time --->; the backward dispatch runs on dispatch_bwd_num_sms SMs and signals each dY
- *  row tile; the tail is dropped when SMs are reserved; the requant is MXFP8 only and needs the
- *  columnwise grad_expert_out):
+ *  row tile; the tail is dropped when SMs are reserved; the requant is MXFP8 only, needs the
+ *  columnwise grad_expert_out and runs on all SMs even with a reserve):
  *      bwd dispatch |--- deliver tiles ---|
  *      dGLU         |--- head (other SMs) -------------------|
  *                   |                     |--- tail (freed) -|

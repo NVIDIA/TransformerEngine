@@ -523,6 +523,7 @@ void launch_wgrad(const Wgrad& wgrad, const GemmScratch& scratch, int num_cluste
 // Requantizes t's received rows from rowwise data and compact scales into columnwise data with
 // GEMM-swizzled scales per expert slab, on every SM after the preceding kernel. The slabs come from
 // the element offsets init_workspace writes.
+// TODO(Phuong): bound it by reserved_sms once the warp-tile requant kernel is persistent.
 void launch_requant(const Tensor& t, const GemmScratch& scratch, size_t rows, size_t cols,
                     size_t num_experts, cudaStream_t stream) {
   using namespace transformer_engine;

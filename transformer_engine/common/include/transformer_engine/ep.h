@@ -72,8 +72,8 @@ typedef struct {
   /*! Nonzero when the overlapped ep_gemm.h ops run on this group. With deterministic, it forces
    *  the scan metadata exchange. 0 (default) leaves the exchange to NCCL EP. */
   int overlap;
-  /*! SMs to leave free for other streams during the fused ep_gemm.h ops; 0 (default) uses all
-   *  SMs. */
+  /*! SMs the overlapped ep_gemm.h ops leave free for other streams; 0 (default) uses all SMs.
+   *  The MXFP8 backward requant is not bounded by it. */
   int reserved_sms;
   /*! SM budget of the forward dispatch NCCL EP kernels: nvte_ep_dispatch(_v2),
    *  nvte_ep_prepare_and_dispatch. 0 (default) leaves it to NCCL EP. */

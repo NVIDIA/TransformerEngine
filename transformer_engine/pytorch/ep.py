@@ -187,7 +187,7 @@ class EpSmConfig:
     combine_bwd_num_sms: int = 0
     shuffle_num_sms: int = 0
     preprocess_num_sms: int = 0
-    # SMs to leave free for other streams during the fused ep_gemm.h ops; 0 (default) uses all.
+    # SMs the overlapped ops leave free for other streams; 0 (default) uses all.
     reserved_sms: int = 0
 
 
