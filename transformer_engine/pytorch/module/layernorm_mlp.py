@@ -1564,9 +1564,7 @@ def _layernorm_mlp_backward_impl(
 
                 args.fc2_grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
 
-                # We use the send stream to copy into the userbuffers.
-                # This is the same stream that we will use to access the data in the AG,
-                # so we dont need to add any syncs yet.
+                # bulk_overlap_ag_with_external_gemm waits for the UB copy before sending.
                 with torch.cuda.stream(dgrad_send_stream):
                     grad_output, _ = fill_userbuffers_buffer_for_all_gather(
                         ub_obj_fc2_wgrad,
