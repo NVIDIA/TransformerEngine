@@ -31,6 +31,7 @@ from transformer_engine.common.triton.mhc import (
     _mhc_aggregate_bwd,
     _mhc_expand_combine_fwd,
     _mhc_expand_combine_bwd,
+    projection_bwd_dx_grid,
 )
 from transformer_engine.jax.version_utils import (
     TRITON_EXTENSION_GLOBAL_SCRATCH_MIN_JAX_VERSION,
@@ -212,6 +213,11 @@ class _MHCPrimitive(BasePrimitive):
             tuple(spec("in", i, v, l) for i, (v, l) in enumerate(zip(value_types, in_layouts))),
             tuple(spec("out", i, v, l) for i, (v, l) in enumerate(zip(result_types, out_layouts))),
         )
+
+
+def _num_sms() -> int:
+    """Number of SMs of the GPU the kernels are compiled for (device 0, as in the TMA gate)."""
+    return jax.local_devices(backend="gpu")[0].core_count
 
 
 def _projection_fwd_use_tma(x_aval, phi_aval) -> bool:
@@ -427,8 +433,10 @@ class MHCProjectionBwdDxPrimitive(_MHCPrimitive):
         M, K = ctx.avals_in[0].shape
         N = ctx.avals_in[2].shape[0]
 
+        num_sms = _num_sms()
+
         def grid(meta):
-            return (triton.cdiv(M, meta["BLOCK_SIZE_M"]), triton.cdiv(K, meta["BLOCK_SIZE_K"]))
+            return projection_bwd_dx_grid(M, K, meta, num_sms)
 
         return triton_call_lowering(
             ctx,
@@ -461,6 +469,10 @@ class MHCProjectionBwdDxPrimitive(_MHCPrimitive):
                 "precision": precision,
                 "FUSE_GRAD_X_ACC": fuse_grad_x_acc,
                 "HAS_NORM_WEIGHT": has_norm_weight,
+                # TMA load of x and TMA store of grad_x (same gate as the forward). The fp32
+                # read-modify-write accumulation path keeps pointer loads/stores.
+                "USE_TMA": (not fuse_grad_x_acc)
+                and _projection_fwd_use_tma(ctx.avals_in[0], ctx.avals_in[2]),
             },
         )
 
@@ -580,6 +592,10 @@ class MHCProjectionBwdDphiPrimitive(_MHCPrimitive):
                 "BLOCK_SIZE_N": H_PADDED_DIM,
                 "precision": precision,
                 "USE_SPLIT_M": use_split_m,
+                # TMA loads of x and grad_H. Only without split-M: TMA does not stop at the end
+                # of an M block, only at the end of the array.
+                "USE_TMA": (not use_split_m)
+                and _projection_fwd_use_tma(ctx.avals_in[0], ctx.avals_in[2]),
             },
         )
 
