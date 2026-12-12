@@ -36,7 +36,7 @@ namespace {
 constexpr size_t kWorkspaceAlign = 128;
 // What a missing CuTeDSL kernel needs.
 constexpr const char* kCutedslNeeds =
-    "needs nvidia-cudnn-frontend 1.35.0 or newer with the EP grouped GEMM kernels, the "
+    "needs nvidia-cudnn-frontend 1.35.1 or newer with the EP grouped GEMM kernels, the "
     "nvidia-cutlass-dsl backend, and SM 10.0, 10.3 or 10.7";
 using ep::check_expert_token_offsets;
 using ep::check_mxfp8;

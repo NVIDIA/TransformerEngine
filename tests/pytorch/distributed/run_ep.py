@@ -334,7 +334,7 @@ class _EpTestCase(unittest.TestCase):
             if not moe_overlap.FusedMoE.is_supported():
                 raise RuntimeError(
                     "the overlap pass requires FusedMoE support (SM 10.0, 10.3 or 10.7,"
-                    " NVTE_MOE_OVERLAP=1 and nvidia-cudnn-frontend 1.35.0 or newer)"
+                    " NVTE_MOE_OVERLAP=1 and nvidia-cudnn-frontend 1.35.1 or newer)"
                 )
 
     def setUp(self):

@@ -44,7 +44,7 @@ requires_kernels = pytest.mark.skipif(
     not _OVERLAP_AVAILABLE,
     reason=(
         "the overlapped MoE GEMMs need NVTE_MOE_OVERLAP=1, SM 10.0, 10.3 or 10.7, "
-        "nvidia-cudnn-frontend 1.35.0 or newer and the nvidia-cutlass-dsl backend"
+        "nvidia-cudnn-frontend 1.35.1 or newer and the nvidia-cutlass-dsl backend"
     ),
 )
 
@@ -393,14 +393,6 @@ def test_ep_gemm_config_field_order():
     for cls, names in expected.items():
         positional = [f.name for f in dataclasses.fields(cls) if f.name != "capability"]
         assert positional == names, cls.__name__
-
-
-@pytest.mark.parametrize("supported", [False, True])
-def test_dispatch_gemm_pdl_primary_needs_cudnn_frontend_support(monkeypatch, supported):
-    dispatch_gemm = pytest.importorskip("transformer_engine.common.CuTeDSL.ep_gemm.dispatch_gemm")
-    monkeypatch.setattr(dispatch_gemm, "cudnn_frontend_supports_pdl_primary", lambda: supported)
-    expected = {"producer_is_pdl_primary": True} if supported else {}
-    assert dispatch_gemm._pdl_primary_kwargs() == expected
 
 
 @pytest.mark.parametrize("supported", [False, True])

@@ -20,7 +20,7 @@ from ..utils import MXFP8_1D_SCALING, device_compute_capability, tvm_ffi_functio
 logger = logging.getLogger(__name__)
 
 # First nvidia-cudnn-frontend with the signal-aware kernels and the PDL controls they rely on.
-MIN_CUDNN_FRONTEND = "1.35.0"
+MIN_CUDNN_FRONTEND = "1.35.1"
 
 
 def require_cudnn_frontend():

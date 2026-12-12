@@ -666,7 +666,7 @@ def _moe_overlap_unsupported_reason(
     """Return the first static setting that prevents MoE fusion, or ``None``."""
     if not FusedMoE.is_supported():
         return (
-            "needs SM 10.0, 10.3 or 10.7, nvidia-cudnn-frontend 1.35.0 or newer, registered EP "
+            "needs SM 10.0, 10.3 or 10.7, nvidia-cudnn-frontend 1.35.1 or newer, registered EP "
             "GEMM backends and NVTE_MOE_OVERLAP=1"
         )
     if config.payload_dtype is not torch.bfloat16:

@@ -138,7 +138,7 @@ run_pass "fused_overflow" 0 0 1 0 1
 run_pass "fused_mxfp8" 0 0 0 1 1
 
 # Overlapped MoE ops (ep_gemm.h, te.ops FusedMoE): alignment 256, capacity and eager IO. Run only
-# when the overlap is available (NVTE_MOE_OVERLAP=1, cuDNN frontend 1.35.0 and SM 10.x).
+# when the overlap is available (NVTE_MOE_OVERLAP=1, cuDNN frontend 1.35.1 and SM 10.x).
 PROBE_ERR=$(mktemp)
 OVERLAP_AVAILABLE=$(python3 -c \
   "import transformer_engine.pytorch.ep as ep; print(int(ep._moe_overlap_available()))" 2>"${PROBE_ERR}")
@@ -154,7 +154,7 @@ fi
 rm -f "${PROBE_ERR}"
 if [ "${OVERLAP_AVAILABLE}" != "1" ]; then
   echo "Overlapped MoE ops unavailable (needs NVTE_MOE_OVERLAP=1," \
-    "cuDNN frontend 1.35.0, SM 10.x); SKIPPING overlap passes."
+    "cuDNN frontend 1.35.1, SM 10.x); SKIPPING overlap passes."
 else
   run_pass "overlap" 0 0 0 1 0 1
   run_pass "overlap_eager" 0 1 0 1 0 1

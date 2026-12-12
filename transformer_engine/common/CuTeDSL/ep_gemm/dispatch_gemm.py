@@ -40,7 +40,6 @@ import cutlass
 from cutlass import cute
 from cutlass.cute.nvgpu import OperandMajorMode
 
-from ... import cudnn_frontend_supports_pdl_primary
 from ..utils import DELAYED_TENSOR_SCALING
 from ._common import (
     EpGemmConfig,
@@ -104,12 +103,6 @@ def _backward_kernel_class(mxfp8: bool):
     return kernel_class("dispatch_bwd_mxfp8_rubin" if is_sm107() else "dispatch_bwd_mxfp8")
 
 
-def _pdl_primary_kwargs():
-    """The kernels release their PDL dependents at entry, which newer cuDNN frontends do late
-    unless told the kernel is the PDL primary."""
-    return {"producer_is_pdl_primary": True} if cudnn_frontend_supports_pdl_primary() else {}
-
-
 def build_kernel(cfg: DispatchGemmConfig):
     """Kernel for ``cfg``; row tiles wait on ``signal[]`` and the kernel behind it may start at
     entry."""
@@ -123,7 +116,7 @@ def build_kernel(cfg: DispatchGemmConfig):
             "compact_sfa_sf_warp": True,
             "use_pdl": True,
             "launch_pdl_dependents_at_entry": True,
-            **_pdl_primary_kwargs(),
+            "producer_is_pdl_primary": True,
             "glu_layout": cfg.glu_layout,
         }
         if cfg.backward:
@@ -165,7 +158,7 @@ def build_kernel(cfg: DispatchGemmConfig):
         "streaming_signal_capacity": cfg.signal_capacity,
         "use_pdl": True,
         "launch_pdl_dependents_at_entry": True,
-        **_pdl_primary_kwargs(),
+        "producer_is_pdl_primary": True,
         "glu_layout": cfg.glu_layout,
     }
     moe_utils = fe_module("moe_utils")

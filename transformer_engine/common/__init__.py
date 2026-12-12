@@ -505,11 +505,6 @@ def _load_core_library():
     return ctypes.CDLL(_get_shared_object_file("core"), mode=ctypes.RTLD_GLOBAL | os.RTLD_LAZY)
 
 
-# Minimum nvidia-cudnn-frontend whose dispatch GLU and dGLU GEMM kernels take
-# ``producer_is_pdl_primary``; older releases release their PDL dependents early without it.
-PDL_PRIMARY_MIN_CUDNN_FRONTEND = "1.36.0"
-
-
 @functools.lru_cache(maxsize=None)
 def _cudnn_frontend_at_least(minimum: str) -> bool:
     """Whether nvidia-cudnn-frontend is installed at version ``minimum`` or newer."""
@@ -519,11 +514,6 @@ def _cudnn_frontend_at_least(minimum: str) -> bool:
         return Version(version("nvidia-cudnn-frontend")) >= Version(minimum)
     except PackageNotFoundError:
         return False
-
-
-def cudnn_frontend_supports_pdl_primary() -> bool:
-    """Whether nvidia-cudnn-frontend is at least ``PDL_PRIMARY_MIN_CUDNN_FRONTEND``."""
-    return _cudnn_frontend_at_least(PDL_PRIMARY_MIN_CUDNN_FRONTEND)
 
 
 if "NVTE_PROJECT_BUILDING" not in os.environ or bool(int(os.getenv("NVTE_RELEASE_BUILD", "0"))):
