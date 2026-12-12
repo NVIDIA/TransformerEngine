@@ -118,15 +118,14 @@ EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg,
              kRowsPerTile, " for the overlapped ops, got ", alignment);
   ep::EPBackend& backend = ep::EPBackend::get();
   const NVTEEpGroupConfig& group = backend.group_config();
+  NVTE_CHECK(group.overlap != 0, "the overlapped ops need ep_bootstrap with overlap on");
   NVTE_CHECK(!group.zero_copy, "the overlapped ops do not support zero-copy");
   // An NCCL EP SM-count variable set at bootstrap changes its SM counts but not the GEMMs' share.
   NVTE_CHECK(backend.sm_count_env() == nullptr,
              "the overlapped ops split the SMs by the ep_bootstrap counts; unset ",
              backend.sm_count_env(), " before ep_bootstrap");
-  // ep_sm_count() caps the concurrent fused-EP SMs (device minus reserved_sms), and the grids size
-  // from the device cluster occupancy, verified on the first overlapped op. combine_clusters
-  // additionally leaves the combine reduce (combine_reserve_sms()) room beside the GEMM.
-  backend.check_cluster_occupancy();
+  // ep_sm_count() caps the concurrent fused-EP SMs (device minus reserved_sms). combine_clusters
+  // also leaves the combine reduce (combine_reserve_sms()) room beside the GEMM.
   const int ep_sm = backend.ep_sm_count();
   const int comm_sms_count = group.*comm_sms;
   NVTE_CHECK(comm_sms_count > 0,

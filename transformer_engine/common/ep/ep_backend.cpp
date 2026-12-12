@@ -205,16 +205,6 @@ EPBackend& EPBackend::get() {
   return inst;
 }
 
-void EPBackend::check_cluster_occupancy() {
-  std::call_once(cluster_check_once_, [] {
-    const int device_sms = cuda::sm_count();
-    const int max_clusters = cuda::max_active_clusters(static_cast<int>(kClusterSize));
-    NVTE_CHECK(max_clusters == device_sms / static_cast<int>(kClusterSize), "the device runs ",
-               max_clusters, " clusters of ", kClusterSize, " SMs at once, not ", device_sms, " / ",
-               kClusterSize);
-  });
-}
-
 void EPBackend::validate_config(const NVTEEpGroupConfig& config) {
   NVTE_CHECK(config.ep_size > 0, "ep_size must be positive, got ", config.ep_size);
   NVTE_CHECK(config.num_experts > 0, "num_experts must be positive, got ", config.num_experts);
@@ -414,8 +404,12 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   }
   NVTE_CHECK(group_config.reserved_sms >= 0 && group_config.reserved_sms < device_sms,
              "reserved_sms must be in [0, ", device_sms, "), got ", group_config.reserved_sms);
+  // The overlapped GEMM grids assume the device runs all its SMs as kClusterSize-SM clusters.
   if (group_config.overlap != 0) {
-    check_cluster_occupancy();
+    const int clusters = cuda::max_active_clusters(static_cast<int>(kClusterSize));
+    NVTE_CHECK(clusters == device_sms / static_cast<int>(kClusterSize), "the device runs ",
+               clusters, " clusters of ", kClusterSize, " SMs at once, expected ",
+               device_sms / static_cast<int>(kClusterSize));
   }
   const auto inherit = [](int num_sms, int fallback) { return num_sms > 0 ? num_sms : fallback; };
   group_config_.dispatch_bwd_num_sms =

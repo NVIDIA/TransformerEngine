@@ -118,11 +118,6 @@ class EPBackend {
   // SMs the combine reduce occupies beside the GEMM within ep_sm_count(): 0 with no reserve, else
   // the shuffle SMs plus the reduce's one wait-block CTA. The combine-side GEMM subtracts it.
   int combine_reserve_sms() const { return combine_reserve_sms_; }
-
-  // Verifies once that the device runs SMs / kClusterSize two-SM clusters at once, as the
-  // overlapped GEMM grids assume. Throws if it does not.
-  void check_cluster_occupancy();
-
   ~EPBackend();
 
  private:
@@ -153,7 +148,6 @@ class EPBackend {
   // Cap on concurrent fused-EP SMs and the combine reduce's reservation beside the GEMM.
   int ep_sm_count_{0};
   int combine_reserve_sms_{0};
-  std::once_flag cluster_check_once_;
   std::atomic<bool> initialized_{false};
   std::mutex mutex_;
 
