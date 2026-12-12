@@ -472,6 +472,7 @@ class MultiheadAttention(torch.nn.Module):
             attention_type=self.attention_type,
             softmax_type=self.softmax_type,
             name=name + ".core_attention" if name is not None else None,
+            device=device,
         )
 
         # Linear

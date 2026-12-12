@@ -42,6 +42,7 @@ from ..utils import (
     clear_tensor_data,
     divide,
     init_method_constant,
+    is_meta_device,
     needs_quantized_gemm,
     nvtx_range_pop,
     nvtx_range_push,
@@ -2021,7 +2022,7 @@ class Linear(TransformerEngineBaseModule):
 
         self.wgrad_store = WeightGradStore(delay_wgrad_compute, ub_bulk_wgrad)
 
-        if device == "meta":
+        if is_meta_device(device):
             assert parameters_split is None, "Cannot split module parameters on 'meta' device."
         if tp_group is None:
             self.tp_size = tp_size
@@ -2211,7 +2212,7 @@ class Linear(TransformerEngineBaseModule):
         if with_fp8_params:
             self.init_fp8_metadata()
 
-        self.reset_parameters(defer_init=device == "meta")
+        self.reset_parameters(defer_init=is_meta_device(device))
 
         # For RPL, bias has to be added after TP collectives
         # So it cannot be fused with the GEMM
