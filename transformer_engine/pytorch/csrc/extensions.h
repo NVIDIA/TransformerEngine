@@ -665,64 +665,60 @@ void thd_copy_valid_tokens_from_per_split_to_rank_local(at::Tensor out, const at
  * multi_tensor_* kernels
  **************************************************************************************************/
 
-void multi_tensor_scale_cuda(int chunk_size, at::Tensor noop_flag,
-                             std::vector<std::vector<at::Tensor>> tensor_lists, float scale);
+void multi_tensor_scale_cuda(int chunk_size, at::Tensor noop_flag, py::handle tensor_lists,
+                             float scale);
 
-void multi_tensor_scale_tensor_cuda(int chunk_size, at::Tensor is_infinite,
-                                    std::vector<std::vector<at::Tensor>> tensor_lists,
+void multi_tensor_scale_tensor_cuda(int chunk_size, at::Tensor is_infinite, py::handle tensor_lists,
                                     at::Tensor scale);
 
-std::tuple<at::Tensor, at::Tensor> multi_tensor_l2norm_cuda(
-    int chunk_size, at::Tensor noop_flag, std::vector<std::vector<at::Tensor>> tensor_lists,
-    at::optional<bool> per_tensor_python);
+std::tuple<at::Tensor, at::Tensor> multi_tensor_l2norm_cuda(int chunk_size, at::Tensor noop_flag,
+                                                            py::handle tensor_lists,
+                                                            at::optional<bool> per_tensor_python);
 
 std::tuple<at::Tensor, at::Tensor> multi_tensor_unscale_l2norm_cuda(
-    int chunk_size, at::Tensor noop_flag, std::vector<std::vector<at::Tensor>> tensor_lists,
-    at::Tensor inv_scale, at::optional<bool> per_tensor_python);
+    int chunk_size, at::Tensor noop_flag, py::handle tensor_lists, at::Tensor inv_scale,
+    at::optional<bool> per_tensor_python);
 
-void multi_tensor_adam_cuda(int chunk_size, at::Tensor noop_flag,
-                            std::vector<std::vector<at::Tensor>> tensor_lists, const float lr,
-                            const float beta1, const float beta2, const float epsilon,
-                            const int step, const int mode, const int bias_correction,
-                            const float weight_decay);
+void multi_tensor_adam_cuda(int chunk_size, at::Tensor noop_flag, py::handle tensor_lists,
+                            const float lr, const float beta1, const float beta2,
+                            const float epsilon, const int step, const int mode,
+                            const int bias_correction, const float weight_decay);
 
 void multi_tensor_adam_param_remainder_cuda(int chunk_size, at::Tensor noop_flag,
-                                            std::vector<std::vector<at::Tensor>> tensor_lists,
-                                            const float lr, const float beta1, const float beta2,
+                                            py::handle tensor_lists, const float lr,
+                                            const float beta1, const float beta2,
                                             const float epsilon, const int step, const int mode,
                                             const int bias_correction, const float weight_decay);
 
-void multi_tensor_adam_fp8_cuda(int chunk_size, at::Tensor noop_flag,
-                                std::vector<std::vector<at::Tensor>> tensor_lists, const float lr,
-                                const float beta1, const float beta2, const float epsilon,
-                                const int step, const int mode, const int bias_correction,
-                                const float weight_decay, DType fp8_dtype);
+void multi_tensor_adam_fp8_cuda(int chunk_size, at::Tensor noop_flag, py::handle tensor_lists,
+                                const float lr, const float beta1, const float beta2,
+                                const float epsilon, const int step, const int mode,
+                                const int bias_correction, const float weight_decay,
+                                DType fp8_dtype);
 
 void multi_tensor_adam_capturable_cuda(int chunk_size, at::Tensor noop_flag,
-                                       std::vector<std::vector<at::Tensor>> tensor_lists,
-                                       at::Tensor lr, const float beta1, const float beta2,
-                                       const float epsilon, at::Tensor step, const int mode,
-                                       const int bias_correction, const float weight_decay,
-                                       at::Tensor inv_scale);
+                                       py::handle tensor_lists, at::Tensor lr, const float beta1,
+                                       const float beta2, const float epsilon, at::Tensor step,
+                                       const int mode, const int bias_correction,
+                                       const float weight_decay, at::Tensor inv_scale);
 
 void multi_tensor_adam_capturable_master_cuda(int chunk_size, at::Tensor noop_flag,
-                                              std::vector<std::vector<at::Tensor>> tensor_lists,
-                                              at::Tensor lr, const float beta1, const float beta2,
+                                              py::handle tensor_lists, at::Tensor lr,
+                                              const float beta1, const float beta2,
                                               const float epsilon, at::Tensor step, const int mode,
                                               const int bias_correction, const float weight_decay,
                                               at::Tensor inv_scale);
 
-void multi_tensor_sgd_cuda(int chunk_size, at::Tensor noop_flag,
-                           std::vector<std::vector<at::Tensor>> tensor_lists, float wd,
+void multi_tensor_sgd_cuda(int chunk_size, at::Tensor noop_flag, py::handle tensor_lists, float wd,
                            float momentum, float dampening, float lr, bool nesterov, bool first_run,
                            bool wd_after_momentum, float scale);
 
-void multi_tensor_compute_scale_and_scale_inv_cuda(
-    int chunk_size, at::Tensor noop_flag, std::vector<std::vector<at::Tensor>> tensor_lists,
-    float max_fp8, bool force_pow_2_scales, float epsilon);
+void multi_tensor_compute_scale_and_scale_inv_cuda(int chunk_size, at::Tensor noop_flag,
+                                                   py::handle tensor_lists, float max_fp8,
+                                                   bool force_pow_2_scales, float epsilon);
 
 void multi_tensor_compute_scale_inv_e8m0_cuda(int chunk_size, const py::object &dummy,
-                                              std::vector<std::vector<at::Tensor>> tensor_lists);
+                                              py::handle tensor_lists);
 
 /***************************************************************************************************
  * padding

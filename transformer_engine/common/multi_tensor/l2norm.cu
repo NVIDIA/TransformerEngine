@@ -113,16 +113,16 @@ reduce_block_into_lanes_max_op(T *x, T val, int lanes = 1,
 
 template <typename x_t>
 struct L2NormFunctor {
+  template <typename Metadata>
   __device__ __forceinline__ void operator()(int64_t chunk_size, volatile int *noop_gmem,
-                                             TensorListMetadata<1> &tl,  // NOLINT(*),
-                                             float *output, float *output_per_tensor,
-                                             bool per_tensor, int max_chunks_per_tensor) {
+                                             Metadata &tl,  // NOLINT(*),
+                                             int tensor_loc, int64_t chunk_idx, float *output,
+                                             float *output_per_tensor, bool per_tensor,
+                                             int max_chunks_per_tensor) {
     // I'd like this kernel to propagate infs/nans.
     // if(*noop_gmem == 1)
     //   return;
 
-    int tensor_loc = tl.block_to_tensor[blockIdx.x];
-    int chunk_idx = tl.block_to_chunk[blockIdx.x];
     int64_t n = tl.sizes[tensor_loc];
 
     x_t *x = reinterpret_cast<x_t *>(tl.addresses[0][tensor_loc]);
@@ -182,8 +182,10 @@ struct L2NormFunctor {
 
 template <typename x_t>
 struct UnscaleL2NormFunctor {
+  template <typename Metadata>
   __device__ __forceinline__ void operator()(int64_t chunk_size, volatile int *noop_gmem,
-                                             TensorListMetadata<1> &tl,  // NOLINT(*),
+                                             Metadata &tl,  // NOLINT(*),
+                                             int tensor_loc, int64_t chunk_idx,
                                              const float *inv_scale, float *output,
                                              float *output_per_tensor, bool per_tensor,
                                              int max_chunks_per_tensor) {
@@ -191,8 +193,6 @@ struct UnscaleL2NormFunctor {
     // if(*noop_gmem == 1)
     //   return;
 
-    int tensor_loc = tl.block_to_tensor[blockIdx.x];
-    int chunk_idx = tl.block_to_chunk[blockIdx.x];
     int64_t n = tl.sizes[tensor_loc];
 
     x_t *x = reinterpret_cast<x_t *>(tl.addresses[0][tensor_loc]);
@@ -253,16 +253,16 @@ struct UnscaleL2NormFunctor {
 // Probably better to template, but since we are not likely to support other norm
 template <typename x_t>
 struct MaxNormFunctor {
+  template <typename Metadata>
   __device__ __forceinline__ void operator()(int64_t chunk_size, volatile int *noop_gmem,
-                                             TensorListMetadata<1> &tl,  // NOLINT(*),
-                                             float *output, float *output_per_tensor,
-                                             bool per_tensor, int max_chunks_per_tensor) {
+                                             Metadata &tl,  // NOLINT(*),
+                                             int tensor_loc, int64_t chunk_idx, float *output,
+                                             float *output_per_tensor, bool per_tensor,
+                                             int max_chunks_per_tensor) {
     // I'd like this kernel to propagate infs/nans.
     // if(*noop_gmem == 1)
     //   return;
 
-    int tensor_loc = tl.block_to_tensor[blockIdx.x];
-    int chunk_idx = tl.block_to_chunk[blockIdx.x];
     int64_t n = tl.sizes[tensor_loc];
 
     x_t *x = reinterpret_cast<x_t *>(tl.addresses[0][tensor_loc]);
@@ -321,12 +321,12 @@ struct MaxNormFunctor {
 };
 
 __global__ void cleanup(float *output, float *output_per_tensor, float *ret, float *ret_per_tensor,
-                        bool per_tensor, int max_chunks_per_tensor) {
+                        bool per_tensor, int max_chunks_per_tensor, int num_outputs) {
   __shared__ float vals[512];
 
   if (blockIdx.x == 0) {
     float val = 0;
-    if (threadIdx.x < 320) val = output[threadIdx.x];
+    for (int i = threadIdx.x; i < num_outputs; i += blockDim.x) val += output[i];
 
     float final = reduce_block_into_lanes(vals, val);
 
@@ -348,17 +348,18 @@ __global__ void cleanup(float *output, float *output_per_tensor, float *ret, flo
 
 __global__ void cleanup_v2(float *output, float *output_per_tensor, float *ret,
                            float *ret_per_tensor, bool per_tensor, int max_chunks_per_tensor,
-                           int norm_type, float alpha, float beta) {
+                           int num_outputs, int norm_type, float alpha, float beta) {
   __shared__ float vals[512];
 
   if (blockIdx.x == 0) {
     float val = 0;
-    if (threadIdx.x < 320) val = output[threadIdx.x];
-
     if (norm_type == 0) {
+      for (int i = threadIdx.x; i < num_outputs; i += blockDim.x)
+        val = fmaxf(fabsf(val), fabsf(output[i]));
       float final = reduce_block_into_lanes_max_op(vals, val);
       if (threadIdx.x == 0) *ret = alpha * (*ret) + beta * final;
     } else {
+      for (int i = threadIdx.x; i < num_outputs; i += blockDim.x) val += output[i];
       float final = reduce_block_into_lanes(vals, val);
       if (threadIdx.x == 0) *ret = sqrt(alpha * (*ret) * (*ret) + beta * final);
     }
@@ -394,11 +395,12 @@ void multi_tensor_l2norm_cuda(int chunk_size, Tensor noop_flag,
                               std::vector<std::vector<Tensor *>> tensor_lists, Tensor output,
                               Tensor output_per_tensor, Tensor ret, Tensor ret_per_tensor,
                               bool per_tensor, int max_chunks_per_tensor, cudaStream_t stream) {
+  const int num_outputs = static_cast<int>(output.numel());
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       tensor_lists[0][0]->dtype(), dtype,
-      multi_tensor_apply<1>(
-          BLOCK_SIZE, chunk_size, noop_flag, tensor_lists, L2NormFunctor<dtype>(), stream,
-          reinterpret_cast<float *>(output.data.dptr),
+      multi_tensor_apply_grid<1>(
+          BLOCK_SIZE, chunk_size, num_outputs, noop_flag, tensor_lists, L2NormFunctor<dtype>(),
+          stream, reinterpret_cast<float *>(output.data.dptr),
           per_tensor ? reinterpret_cast<float *>(output_per_tensor.data.dptr) : nullptr, per_tensor,
           max_chunks_per_tensor);)
 
@@ -412,7 +414,7 @@ void multi_tensor_l2norm_cuda(int chunk_size, Tensor noop_flag,
       per_tensor ? reinterpret_cast<float *>(output_per_tensor.data.dptr) : nullptr,
       reinterpret_cast<float *>(ret.data.dptr),
       per_tensor ? reinterpret_cast<float *>(ret_per_tensor.data.dptr) : nullptr, per_tensor,
-      max_chunks_per_tensor);
+      max_chunks_per_tensor, num_outputs);
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
@@ -421,11 +423,12 @@ void multi_tensor_unscale_l2norm_cuda(int chunk_size, Tensor noop_flag,
                                       Tensor output, Tensor output_per_tensor, Tensor ret,
                                       Tensor ret_per_tensor, Tensor inv_scale, bool per_tensor,
                                       int max_chunks_per_tensor, cudaStream_t stream) {
+  const int num_outputs = static_cast<int>(output.numel());
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       tensor_lists[0][0]->dtype(), dtype,
-      multi_tensor_apply<1>(
-          BLOCK_SIZE, chunk_size, noop_flag, tensor_lists, UnscaleL2NormFunctor<dtype>(), stream,
-          reinterpret_cast<float *>(inv_scale.data.dptr),
+      multi_tensor_apply_grid<1>(
+          BLOCK_SIZE, chunk_size, num_outputs, noop_flag, tensor_lists,
+          UnscaleL2NormFunctor<dtype>(), stream, reinterpret_cast<float *>(inv_scale.data.dptr),
           reinterpret_cast<float *>(output.data.dptr),
           per_tensor ? reinterpret_cast<float *>(output_per_tensor.data.dptr) : nullptr, per_tensor,
           max_chunks_per_tensor);)
@@ -440,7 +443,7 @@ void multi_tensor_unscale_l2norm_cuda(int chunk_size, Tensor noop_flag,
       per_tensor ? reinterpret_cast<float *>(output_per_tensor.data.dptr) : nullptr,
       reinterpret_cast<float *>(ret.data.dptr),
       per_tensor ? reinterpret_cast<float *>(ret_per_tensor.data.dptr) : nullptr, per_tensor,
-      max_chunks_per_tensor);
+      max_chunks_per_tensor, num_outputs);
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
