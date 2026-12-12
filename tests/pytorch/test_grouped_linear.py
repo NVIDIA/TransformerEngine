@@ -2127,6 +2127,16 @@ def test_single_grouped_weight_rejects_host_m_splits(m_splits, exception):
             ),
             id="fp8-block-scaling",
         ),
+        pytest.param(
+            recipe.NVFP4BlockScaling(
+                disable_stochastic_rounding=True,
+                disable_2d_quantization=True,
+                row_scaled_activation=True,
+                row_scaled_weight=True,
+            ),
+            marks=pytest.mark.skipif(not _nvfp4_available, reason=_reason_for_no_nvfp4),
+            id="nvfp4-row-scaled",
+        ),
     ],
 )
 def test_single_grouped_weight_matches_discrete_grouped_tensor_path(fp8_recipe):
@@ -2782,10 +2792,7 @@ def test_grouped_tensor_save_original_input_matches_saved_grouped_input(
     if not is_module_grouped_tensor_path_supported(fp8_recipe, torch.bfloat16):
         pytest.skip("Recipe is not supported by the module GroupedTensor path on this system.")
     if single_grouped_weight and fp8_recipe is not None and fp8_recipe.nvfp4():
-        pytest.skip(
-            "NVFP4 grouped GEMM with single_grouped_weight is not supported yet; "
-            "only discrete weights are supported."
-        )
+        pytest.skip("NVFP4 grouped quantization does not support 2D weight quantization.")
 
     def reject_split_fallback(*_args, **_kwargs):
         pytest.fail("save_original_input unexpectedly selected the split-quantize path")

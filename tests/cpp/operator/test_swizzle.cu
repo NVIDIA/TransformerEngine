@@ -969,6 +969,138 @@ INSTANTIATE_TEST_SUITE_P(
   }
 );
 
+void performTestGroupedSwizzleNVFP4(const std::vector<std::pair<size_t, size_t>>& shapes) {
+  using namespace transformer_engine;
+  using namespace test;
+
+  const int num_tensors = shapes.size();
+  std::vector<std::unique_ptr<Tensor>> input_tensors;
+  std::vector<std::unique_ptr<Tensor>> output_tensors;
+  std::vector<Tensor*> input_ptrs;
+  std::vector<Tensor*> output_ptrs;
+
+  constexpr size_t BLOCK_SIZE = 16;
+  for (int i = 0; i < num_tensors; ++i) {
+    const auto [M, K] = shapes[i];
+    const std::vector<size_t> shape{M, K};
+    auto input = std::make_unique<Tensor>("input_" + std::to_string(i), shape,
+                                          DType::kFloat4E2M1, true, true,
+                                          NVTE_NVFP4_1D_SCALING);
+    auto output = std::make_unique<Tensor>("output_" + std::to_string(i), shape,
+                                           DType::kFloat4E2M1, true, true,
+                                           NVTE_NVFP4_1D_SCALING);
+    input->fill_uniform_rowwise_scale_inv();
+    input->fill_uniform_columnwise_scale_inv();
+
+    // NVFP4 column-wise scales belong to the transposed data, so both
+    // directions are row-major with the quantized dimension last.
+    const NVTEShape rs = input->rowwise_scale_inv_shape();
+    zero_scale_inv_padding(input->rowwise_cpu_scale_inv_ptr<uint8_t>(), rs.data[0], rs.data[1],
+                           M, divide_round_up(K, BLOCK_SIZE));
+    const NVTEShape cs = input->columnwise_scale_inv_shape();
+    zero_scale_inv_padding(input->columnwise_cpu_scale_inv_ptr<uint8_t>(), cs.data[0],
+                           cs.data[1], K, divide_round_up(M, BLOCK_SIZE));
+    input->from_cpu();
+
+    input_ptrs.push_back(input.get());
+    output_ptrs.push_back(output.get());
+    input_tensors.emplace_back(std::move(input));
+    output_tensors.emplace_back(std::move(output));
+  }
+
+  GroupedBuffers grouped_input = build_grouped_tensor(input_ptrs, NVTE_NVFP4_1D_SCALING);
+  GroupedBuffers grouped_output = build_grouped_tensor(output_ptrs, NVTE_NVFP4_1D_SCALING);
+  // build_grouped_tensor pads variable-shape FP4 data between tensors, but the grouped
+  // tensor checks expect exactly the logical size. The swizzle only reads scales.
+  for (GroupedBuffers* grouped : {&grouped_input, &grouped_output}) {
+    size_t numel = grouped->logical_shape.data[0] * grouped->logical_shape.data[1];
+    const NVTEShape flat_shape = nvte_make_shape(&numel, 1);
+    NVTEBasicTensor row{grouped->data.get(), kNVTEFloat4E2M1, flat_shape};
+    NVTEBasicTensor col{grouped->columnwise_data.get(), kNVTEFloat4E2M1, flat_shape};
+    nvte_set_grouped_tensor_param(grouped->get_handle(), kNVTEGroupedRowwiseData, &row,
+                                  sizeof(row));
+    nvte_set_grouped_tensor_param(grouped->get_handle(), kNVTEGroupedColumnwiseData, &col,
+                                  sizeof(col));
+  }
+  const uint8_t input_swizzled = 0;
+  nvte_set_grouped_tensor_param(grouped_input.get_handle(),
+                                kNVTEGroupedWithGEMMSwizzledScales,
+                                &input_swizzled, sizeof(input_swizzled));
+  const uint8_t output_swizzled = 1;
+  nvte_set_grouped_tensor_param(grouped_output.get_handle(),
+                                kNVTEGroupedWithGEMMSwizzledScales,
+                                &output_swizzled, sizeof(output_swizzled));
+
+  size_t row_total = 0;
+  size_t col_total = 0;
+  for (const auto& t : input_tensors) {
+    const NVTEShape rs = t->rowwise_scale_inv_shape();
+    const NVTEShape cs = t->columnwise_scale_inv_shape();
+    row_total += rs.data[0] * rs.data[1];
+    col_total += cs.data[0] * cs.data[1];
+  }
+  NVTE_CHECK_CUDA(cudaMemset(grouped_output.scale_inv.get(), 0, row_total));
+  NVTE_CHECK_CUDA(cudaMemset(grouped_output.columnwise_scale_inv.get(), 0, col_total));
+
+  nvte_swizzle_grouped_scaling_factors(grouped_input.get_handle(),
+                                       grouped_output.get_handle(), 0);
+  NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+
+  std::vector<uint8_t> output_row(row_total);
+  std::vector<uint8_t> output_col(col_total);
+  NVTE_CHECK_CUDA(cudaMemcpy(output_row.data(), grouped_output.scale_inv.get(), row_total,
+                             cudaMemcpyDeviceToHost));
+  NVTE_CHECK_CUDA(cudaMemcpy(output_col.data(), grouped_output.columnwise_scale_inv.get(),
+                             col_total, cudaMemcpyDeviceToHost));
+
+  std::vector<uint8_t> ref_row(row_total);
+  std::vector<uint8_t> ref_col(col_total);
+  size_t row_offset = 0;
+  size_t col_offset = 0;
+  for (const auto& t : input_tensors) {
+    const NVTEShape rs = t->rowwise_scale_inv_shape();
+    const NVTEShape cs = t->columnwise_scale_inv_shape();
+    compute_ref_swizzle<128, 4, true>(t->rowwise_cpu_scale_inv_ptr<uint8_t>(),
+                                      ref_row.data() + row_offset, rs.data[0], rs.data[1]);
+    compute_ref_swizzle<128, 4, true>(t->columnwise_cpu_scale_inv_ptr<uint8_t>(),
+                                      ref_col.data() + col_offset, cs.data[0], cs.data[1]);
+    row_offset += rs.data[0] * rs.data[1];
+    col_offset += cs.data[0] * cs.data[1];
+  }
+
+  compareResults("grouped_swizzle_nvfp4_rowwise", output_row.data(), ref_row.data(), row_total);
+  compareResults("grouped_swizzle_nvfp4_colwise", output_col.data(), ref_col.data(), col_total);
+}
+
+class SwizzleGroupedNVFP4TestSuite
+    : public ::testing::TestWithParam<std::vector<std::pair<size_t, size_t>>> {};
+
+TEST_P(SwizzleGroupedNVFP4TestSuite, TestGroupedSwizzleNVFP4) {
+  performTestGroupedSwizzleNVFP4(GetParam());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  OperatorTest,
+  SwizzleGroupedNVFP4TestSuite,
+  ::testing::Values(
+    // Uniform shapes
+    std::vector<std::pair<size_t, size_t>>(4, {128, 128}),
+    std::vector<std::pair<size_t, size_t>>(3, {256, 512}),
+    std::vector<std::pair<size_t, size_t>>(3, {224, 160}),
+    std::vector<std::pair<size_t, size_t>>(2, {64, 96}),
+    std::vector<std::pair<size_t, size_t>>(10, {2048, 1024}),
+    // Variable first dimension
+    std::vector<std::pair<size_t, size_t>>{{128, 256}, {512, 256}, {64, 256}},
+    // Variable last dimension
+    std::vector<std::pair<size_t, size_t>>{{256, 128}, {256, 1024}, {256, 96}},
+    // Both dimensions vary
+    std::vector<std::pair<size_t, size_t>>{{224, 160}, {96, 64}, {32, 32}}
+  ),
+  [](const testing::TestParamInfo<SwizzleGroupedNVFP4TestSuite::ParamType>& info) {
+    return "Shapes_" + std::to_string(info.index) + "_N" + std::to_string(info.param.size());
+  }
+);
+
 class SwizzleGroupedTestSuite
     : public ::testing::TestWithParam<std::tuple<int, size_t, size_t>> {};
 

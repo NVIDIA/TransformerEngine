@@ -912,7 +912,7 @@ py::object te_general_grouped_gemm_for_grouped_tensor(
   [[maybe_unused]] auto swizzled_scales_A =
       maybe_swizzle_grouped_tensor(grouped_A, transa, !transa);
   [[maybe_unused]] auto swizzled_scales_B =
-      maybe_swizzle_grouped_tensor(grouped_B, transb, !transb);
+      maybe_swizzle_grouped_tensor(grouped_B, !transb, transb);
 
   // Emulate the FP8 block scaling recipe with MXFP8 on Blackwell and newer as it is not
   // natively supported by cublasLt grouped GEMM (mirrors generic_gemm).
@@ -1000,7 +1000,7 @@ py::object te_general_grouped_gemm_for_discrete_in(
       multi_tensor_swizzle_scales_for_gemm(te_A_wrappers, transa, !transa));
 
   [[maybe_unused]] auto swizzled_scales_B =
-      maybe_swizzle_grouped_tensor(grouped_B, transb, !transb);
+      maybe_swizzle_grouped_tensor(grouped_B, !transb, transb);
 
   // Emulate the FP8 block scaling recipe with MXFP8 on Blackwell and newer as it is not
   // natively supported by cublasLt grouped GEMM (mirrors generic_gemm).
@@ -1097,7 +1097,7 @@ py::object te_general_grouped_gemm_for_discrete_out(
   [[maybe_unused]] auto swizzled_scales_A =
       maybe_swizzle_grouped_tensor(grouped_A, transa, !transa);
   [[maybe_unused]] auto swizzled_scales_B =
-      maybe_swizzle_grouped_tensor(grouped_B, transb, !transb);
+      maybe_swizzle_grouped_tensor(grouped_B, !transb, transb);
 
   // Emulate the FP8 block scaling recipe with MXFP8 on Blackwell and newer as it is not
   // natively supported by cublasLt grouped GEMM (mirrors generic_gemm).
