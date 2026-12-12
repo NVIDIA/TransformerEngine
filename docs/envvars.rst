@@ -198,7 +198,7 @@ UnfusedDotProductAttention`` on supported pre-Hopper GPUs such as Ampere/Ada, an
 ``FusedAttention > FlashAttention > UnfusedDotProductAttention`` on Hopper and newer GPUs,
 including Blackwell. In JAX, Transformer Engine uses cuDNN fused attention when
 ``NVTE_FUSED_ATTN=1`` and an eligible cuDNN kernel is available; otherwise it falls back to the
-JAX-native implementation. See :doc:`examples/attention/attention` for a longer
+JAX-native implementation when supported. See :doc:`examples/attention/attention` for a longer
 backend-selection overview.
 
 .. envvar:: NVTE_FLASH_ATTN
