@@ -497,3 +497,63 @@ def test_grouped_tensor_nvfp4_with_paged_stashing(
         valid_M=valid_M,
         optimize_for_gemm=optimize_for_gemm,
     )
+
+
+@pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
+def test_grouped_tensor_nvfp4_above_int32_elements() -> None:
+    """Members past element 2**31 are quantized with their own amax.
+
+    The middle member spans element 2**31 and is followed by a member with a different scale,
+    so a wrong per-tile member lookup quantizes part of it with the last member's amax.
+    Every member must match quantizing it alone.
+    """
+    N = 8192
+    split_sections = [131072, 139136, 128]  # 2**31 elements = row 262144, inside member 1
+    member_scales = [4.0, 0.25, 1.0]
+    M = sum(split_sections)
+    assert split_sections[0] * N < 2**31 < (M - split_sections[-1]) * N
+
+    torch.cuda.empty_cache()
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 16 * 1024**3:
+        pytest.skip("Needs 16 GiB for a BF16 input above 2**31 elements and its NVFP4 outputs")
+
+    torch.manual_seed(0)
+    x = torch.empty((M, N), dtype=torch.bfloat16, device="cuda")
+    for member, scale in zip(torch.split(x, split_sections), member_scales):
+        member.normal_().mul_(scale)  # in place: an FP32 temporary would add ~9 GiB
+    quantizer = NVFP4Quantizer(
+        rowwise=True,
+        columnwise=True,
+        with_amax_reduction=False,
+        with_rht=True,
+        with_post_rht_amax=True,
+    )
+
+    grouped = fused_grouped_quantize(
+        x, torch.tensor(split_sections, dtype=torch.int64, device="cuda"), quantizer.copy()
+    ).split_into_quantized_tensors()
+
+    for i, member in enumerate(torch.split(x, split_sections)):
+        (expected,) = fused_grouped_quantize(
+            member,
+            torch.tensor([member.shape[0]], dtype=torch.int64, device="cuda"),
+            quantizer.copy(),
+        ).split_into_quantized_tensors()
+        actual = grouped[i]
+        for attr in (
+            "_amax_rowwise",
+            "_rowwise_data",
+            "_rowwise_scale_inv",
+            "_amax_columnwise",
+            "_columnwise_data",
+            "_columnwise_scale_inv",
+        ):
+            torch.testing.assert_close(
+                getattr(actual, attr).view(torch.uint8),
+                getattr(expected, attr).view(torch.uint8),
+                atol=0,
+                rtol=0,
+                msg=lambda m, attr=attr, i=i: f"member {i} {attr}: {m}",
+            )
+        del expected, actual
