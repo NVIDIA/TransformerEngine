@@ -1269,7 +1269,7 @@ class EpDispatchBwdPrimitive(BasePrimitive):
             per_shard_leading = out_leading_shape
             out_sharding = NamedSharding(mesh, PartitionSpec())
         arg_shardings = tuple(a.sharding for a in arg_infos)
-        out_shardings = [out_sharding, out_sharding]
+        out_shardings = (out_sharding, out_sharding)
 
         def sharded_impl(handle_mem, grad, g_recv_topk_weights):
             return EpDispatchBwdPrimitive.impl(
