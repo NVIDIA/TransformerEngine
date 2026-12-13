@@ -542,7 +542,14 @@ if (NVTE_WITH_CUBLASMP)
               "one-sided RMA primitives used by cuBLASMp's overlap algorithms), but "
               "found NCCL ${NCCL_VERSION} in ${NCCL_INCLUDE_DIR}/nccl.h")
     endif()
-    target_link_libraries(transformer_engine PUBLIC ${NCCL_LIB} ${CUBLASMP_LIB})
+    # cuBLASMp depends on the CUDA driver. Load it only on first use.
+    target_link_libraries(transformer_engine PUBLIC ${NCCL_LIB})
+    get_filename_component(CUBLASMP_LIB_DIR "${CUBLASMP_LIB}" DIRECTORY)
+    set_property(TARGET transformer_engine APPEND PROPERTY BUILD_RPATH "${CUBLASMP_LIB_DIR}")
+    # The core can live in transformer_engine/ or transformer_engine/wheel_lib/.
+    set(_cublasmp_lib "nvidia/cublasmp/cu${CUDAToolkit_VERSION_MAJOR}/lib")
+    set_property(TARGET transformer_engine APPEND PROPERTY INSTALL_RPATH
+                 "$ORIGIN/../${_cublasmp_lib}" "$ORIGIN/../../${_cublasmp_lib}")
     message(STATUS "Using cuBLASMp ${CUBLASMP_VERSION} at: ${CUBLASMP_DIR}")
     message(STATUS "Using NCCL ${NCCL_VERSION} at: ${NCCL_LIB}")
 endif()

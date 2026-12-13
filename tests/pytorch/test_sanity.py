@@ -7,6 +7,8 @@ from typing import Optional, List
 import torch
 import pytest
 import os
+import subprocess
+import sys
 import copy
 
 import transformer_engine
@@ -72,6 +74,25 @@ if NVTE_TEST_NVINSPECT_ENABLED:
         os.environ["NVTE_TEST_NVINSPECT_CONFIG_FILE"],
         feature_dirs=os.environ["NVTE_TEST_NVINSPECT_FEATURE_DIRS"],
     )
+
+
+@pytest.mark.skipif(not tex.nvte_built_with_cublasmp(), reason="Requires a cuBLASMp build")
+def test_import_without_cublasmp(tmp_path):
+    """Import must succeed even when the loader cannot open cuBLASMp or its dependencies."""
+    # Shadow the real library in a fresh process, even on a host with a CUDA driver.
+    (tmp_path / "libcublasmp.so.0").touch()
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(
+        filter(None, [str(tmp_path), env.get("LD_LIBRARY_PATH")])
+    )
+    probe = """
+import transformer_engine
+import transformer_engine_torch as tex
+
+assert tex.nvte_built_with_cublasmp()
+assert tex.nvte_cublasmp_version() == 0
+"""
+    subprocess.run([sys.executable, "-c", probe], env=env, check=True, timeout=120)
 
 
 def is_fp8_supported(config: ModelConfig):

@@ -14,10 +14,6 @@
 
 #include "nccl.h"
 
-#ifdef NVTE_WITH_CUBLASMP
-#include <cublasmp.h>
-#endif  // NVTE_WITH_CUBLASMP
-
 #ifdef NVTE_WITH_CUSOLVERMP
 #include <cusolverMp.h>
 #endif  // NVTE_WITH_CUSOLVERMP
@@ -97,18 +93,6 @@
       NVTE_ERROR("NVRTC Error: ", nvrtcGetErrorString(status_NVTE_CHECK_NVRTC)); \
     }                                                                            \
   } while (false)
-
-#ifdef NVTE_WITH_CUBLASMP
-
-#define NVTE_CHECK_CUBLASMP(expr)                                      \
-  do {                                                                 \
-    const cublasMpStatus_t status = (expr);                            \
-    if (status != CUBLASMP_STATUS_SUCCESS) {                           \
-      NVTE_ERROR("cuBLASMp Error: ", cublasMpGetStatusString(status)); \
-    }                                                                  \
-  } while (false)
-
-#endif  // NVTE_WITH_CUBLASMP
 
 #ifdef NVTE_WITH_CUSOLVERMP
 

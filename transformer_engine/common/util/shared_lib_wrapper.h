@@ -43,13 +43,16 @@ inline std::filesystem::path shared_library_directory(const void *anchor) {
  */
 class Library {
  public:
-  explicit Library(const char *filename) {
+  explicit Library(const char *filename, int flags = RTLD_LAZY | RTLD_LOCAL) {
 #if defined(_WIN32) || defined(_WIN64) || defined(__WINDOWS__)
     // TODO Windows support
     NVTE_ERROR("Shared library initialization is not supported with Windows");
 #else
-    handle_ = dlopen(filename, RTLD_LAZY | RTLD_LOCAL);
-    NVTE_CHECK(handle_ != nullptr, "Lazy library initialization failed");
+    handle_ = dlopen(filename, flags);
+    if (handle_ == nullptr) {
+      const char *error = dlerror();
+      NVTE_ERROR("Could not load ", filename, ": ", error ? error : "unknown loader error");
+    }
 #endif  // _WIN32 or _WIN64 or __WINDOW__
   }
 
@@ -75,8 +78,11 @@ class Library {
     // TODO Windows support
     NVTE_ERROR("Shared library initialization is not supported with Windows");
 #else
+    dlerror();
     void *ptr = dlsym(handle_, symbol);
-    NVTE_CHECK(ptr != nullptr, "Could not find symbol in lazily-initialized library");
+    const char *error = dlerror();
+    NVTE_CHECK(ptr != nullptr && error == nullptr, "Could not load symbol ", symbol, ": ",
+               error ? error : "symbol not found");
     return ptr;
 #endif  // _WIN32 or _WIN64 or __WINDOW__
   }

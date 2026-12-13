@@ -172,8 +172,10 @@ void* nvte_comm_gemm_workspace(NVTECommGemmCtx* ctx, size_t* size);
 
 /*! \brief Get the version of the cuBLASMp library loaded at run time.
  *
+ *  This query loads cuBLASMp on first use.
+ *
  *  \return MAJOR * 10000 + MINOR * 100 + PATCH (for example, 1100 for 0.11.0), or 0 if
- *          Transformer Engine has not been built with cuBLASMp support.
+ *          the build excludes cuBLASMp or the runtime library is unavailable or incompatible.
  */
 int nvte_cublasmp_version(void);
 

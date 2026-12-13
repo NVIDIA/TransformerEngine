@@ -81,6 +81,14 @@ Build Configuration
 Optional Dependencies
 ^^^^^^^^^^^^^^^^^^^^^
 
+.. envvar:: NVTE_WITH_CUBLASMP
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Enable cuBLASMp for communication and GEMM overlap. Set ``CUBLASMP_HOME`` to the installation prefix for a custom build.
+                 Transformer Engine loads ``libcublasmp.so.0`` when you create a cuBLASMp context or query its runtime version.
+                 Importing Transformer Engine does not load cuBLASMp. For a custom installation, add the library directory to ``LD_LIBRARY_PATH`` before starting the process.
+
 .. envvar:: NVTE_UB_WITH_MPI
 
    :Type: ``int`` (0 or 1)
