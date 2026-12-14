@@ -9,7 +9,7 @@ import contextlib
 import gc
 import warnings
 from math import ceil
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, TypeVar, Union
+from typing import Any, Callable, Dict, List, Literal, NamedTuple, Optional, Tuple, TypeVar, Union
 
 import torch
 from torch.utils._pytree import tree_flatten as _tree_flatten
@@ -37,6 +37,8 @@ _IS_GRAPH_CAPTURING = False
 
 _T = TypeVar("_T")
 SingleOrTuple = Union[_T, Tuple[_T, ...]]
+_GraphPhase = Literal["fwd", "bwd", "bwd_dw"]
+_GraphFactory = Callable[[_GraphPhase], torch.cuda.CUDAGraph]
 _CAPTURE_TIME_HOOK_NAMES = (
     "forward_pre_hooks",
     "forward_hooks",
@@ -171,6 +173,7 @@ def _make_graphed_callables(
     pre_warmup_hook: Optional[Callable] = None,
     post_warmup_hook: Optional[Callable] = None,
     capture_time_hooks: List[Dict[str, Dict]],
+    graph_factory: Optional[_GraphFactory] = None,
 ) -> SingleOrTuple[Callable]:
     """
     Helper method for `make_graphed_callables`
@@ -463,9 +466,14 @@ def _make_graphed_callables(
             for i in range(len(flatten_sample_args))
         ]
 
-    fwd_graphs = [torch.cuda.CUDAGraph() for _ in range(len(flatten_sample_args))]
-    bwd_graphs = [torch.cuda.CUDAGraph() for _ in range(len(flatten_sample_args))]
-    bwd_dw_graphs = [torch.cuda.CUDAGraph() for _ in range(len(flatten_sample_args))]
+    def make_graphs(phase: _GraphPhase) -> List[torch.cuda.CUDAGraph]:
+        if graph_factory is None:
+            return [torch.cuda.CUDAGraph() for _ in flatten_sample_args]
+        return [graph_factory(phase) for _ in flatten_sample_args]
+
+    fwd_graphs = make_graphs("fwd")
+    bwd_graphs = make_graphs("bwd")
+    bwd_dw_graphs = make_graphs("bwd_dw")
     graph_callables = [None for _ in range(len(flatten_sample_args))]
 
     def _returned_param_grad_clone_slots(static_grad_inputs, module_params):
@@ -1487,6 +1495,7 @@ def make_graphed_callables(
     pre_warmup_hook: Optional[Callable] = None,
     post_warmup_hook: Optional[Callable] = None,
     capture_time_hooks: Optional[List[Optional[Dict[str, Dict]]]] = None,
+    graph_factory: Optional[_GraphFactory] = None,
 ) -> Union[Callable, Tuple[Callable, ...]]:
     """
     Make CUDA graph version of Transformer Engine modules
@@ -1540,6 +1549,12 @@ def make_graphed_callables(
     post_warmup_hook: callable, default = None
                       A hook function that will be called once after all warmup iterations
                       (not once per callable).
+    graph_factory: callable, optional
+                   Returns a fresh :class:`torch.cuda.CUDAGraph` for each graph slot.
+                   The argument is ``"fwd"`` for forward, ``"bwd"`` for backward, or
+                   ``"bwd_dw"`` for a delayed weight gradient. Slots may be allocated
+                   even when their phase is unused. Supply a subclass to customize
+                   capture or replay. The default constructs ordinary CUDA graphs.
     capture_time_hooks: list of dict, optional
                    Per-callable hooks invoked at capture time (during warmup iterations and
                    graph capture), but intentionally executed **outside** the CUDA graph
@@ -1748,4 +1763,5 @@ def make_graphed_callables(
             pre_warmup_hook=pre_warmup_hook,
             post_warmup_hook=post_warmup_hook,
             capture_time_hooks=capture_time_hooks,
+            graph_factory=graph_factory,
         )

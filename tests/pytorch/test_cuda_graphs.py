@@ -139,6 +139,42 @@ def reset_global_fp8_state():
     FP8GlobalStateManager.reset()
 
 
+def test_graph_factory_replays_forward_and_backward():
+    phases = []
+    replays = []
+
+    class RecordingGraph(torch.cuda.CUDAGraph):
+        def replay(self):
+            replays.append(self.phase)
+            super().replay()
+
+    def make_graph(phase):
+        graph = RecordingGraph()
+        graph.phase = phase
+        phases.append(phase)
+        return graph
+
+    model = torch.nn.Linear(4, 3, device="cuda")
+    reference = copy.deepcopy(model)
+    sample = torch.randn(2, 4, device="cuda", requires_grad=True)
+    graphed = make_graphed_callables(model, (sample,), graph_factory=make_graph)
+    assert set(phases) == {"fwd", "bwd", "bwd_dw"}
+    replays.clear()
+
+    x = torch.randn_like(sample, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_()
+    output = graphed(x)
+    expected = reference(x_ref)
+    grad = torch.randn_like(expected)
+    output.backward(grad)
+    expected.backward(grad)
+    assert replays == ["fwd", "bwd"]
+    torch.testing.assert_close(output, expected)
+    torch.testing.assert_close(x.grad, x_ref.grad)
+    torch.testing.assert_close(model.weight.grad, reference.weight.grad)
+    torch.testing.assert_close(model.bias.grad, reference.bias.grad)
+
+
 def test_capture_preserves_eager_calibration_for_subclass():
     """Capturing a base and derived layer must preserve later eager calibration."""
 
