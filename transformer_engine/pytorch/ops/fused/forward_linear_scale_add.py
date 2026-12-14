@@ -80,7 +80,7 @@ class ForwardLinearScaleAdd(FusedOperation):
         # Linear forward
         output, x_local, w = BasicLinear._functional_forward(
             input=input_,
-            weight=linear_op.weight,
+            weight=linear_op._get_weight_for_gemm(basic_op_kwargs[0]),
             alpha=scale_op.scale,
             dtype=dtype,
             out=extra_input,

@@ -31,6 +31,7 @@ from ...tensor import (
     MXFP8Tensor,
     Quantizer,
 )
+from ...tensor.utils import make_grouped_tensor_optimized_for_gemm, make_tensors_optimized_for_gemm
 from ...utils import (
     canonicalize_device,
     canonicalize_dtype,
@@ -51,6 +52,7 @@ from .._common import (
     view_main_grad_as_grouped_buffer,
 )
 from ..op import BasicOperation, OperationContext
+from .._weight_cache import WeightCache
 from ...distributed_weight import (
     finalize_weight_grads,
     is_distributed_weight,
@@ -209,6 +211,11 @@ class GroupedLinear(BasicOperation):
     MXFP8, NVFP4, or FP8 block scaling, it relies on every split size being a
     multiple of 128, as ``split_alignment`` declares.
 
+    For MXFP8 training, pass ``is_first_microbatch=True`` after each weight
+    update and ``False`` on later microbatches to reuse the quantized weights
+    or the GEMM scales of primary MXFP8 weights. Omitting the flag disables
+    caching. This applies to fused grouped MLPs and EP overlap as well.
+
     Parameters
     ----------
     num_groups : int
@@ -283,6 +290,7 @@ class GroupedLinear(BasicOperation):
             self.num_extra_inputs = 2
         super().__init__()
 
+        self._weight_cache = WeightCache()
         self.wgrad_store = WeightGradStore(delay_wgrad_compute)
         self.wgrad_accumulation_and_reduce_hooks: list = []
 
@@ -387,6 +395,8 @@ class GroupedLinear(BasicOperation):
     ) -> None:
         """Register a parameter and apply delayed-wgrad metadata when needed."""
         super().register_parameter(name, param)
+        if name.startswith("weight"):
+            self._weight_cache.clear()
 
         # A single-grouped-weight op may be constructed on the meta device and
         # receive its grouped parent later. Mark that parent at attachment time,
@@ -958,6 +968,78 @@ class GroupedLinear(BasicOperation):
             "It overrides `fuser_backward` instead of `op_backward`."
         )
 
+    def _get_cached_weight(
+        self, is_first_microbatch: Optional[bool], columnwise: bool, dtype: torch.dtype
+    ) -> Optional[GroupedTensor | list[torch.Tensor]]:
+        """Prepare MXFP8 weights for the basic op or a fused grouped MLP.
+
+        Return None to leave preparation to the original path. Distributed
+        weights must be gathered on every call and re-materialized in backward.
+        """
+        quantizer = self.get_quantizer("forward", 1)
+        if (
+            is_first_microbatch is None
+            or not isinstance(quantizer, MXFP8Quantizer)
+            or not FP8GlobalStateManager.is_fp8_enabled()
+            or FP8GlobalStateManager.get_fp8_recipe().backward_override is not None
+            or self._is_distributed_weight()
+        ):
+            self._weight_cache.clear()
+            return None
+
+        weights = self._get_weight_tensors()
+
+        def prepare():
+            # A persistent workspace must be a Tensor. Saving an internal
+            # storage for backward temporarily removes its data buffers.
+            if self.single_grouped_weight:
+                weight = weights[0]
+                if weight.quantizer is not None:
+                    weight.quantizer.set_usage(
+                        rowwise=True, columnwise=True if columnwise else None
+                    )
+                    return make_grouped_tensor_optimized_for_gemm(weight)
+                q = quantizer.copy()
+                q.set_usage(rowwise=True, columnwise=columnwise)
+                q.internal = False
+                # Fusing the swizzle requires whole 128-row tiles per expert.
+                # Compact quantization can handle smaller expert boundaries.
+                q.optimize_for_gemm = self.out_features % 128 == 0
+                view = tex.group_quantize(
+                    weight.rowwise_data.view(weight.logical_shape), q, self.num_groups, None
+                )
+                if not view._with_gemm_swizzled_scales:
+                    tex.grouped_swizzle_for_gemm(view, rowwise=True, columnwise=columnwise)
+                return view
+
+            quantizers = [
+                self.get_quantizer("forward", 2 * i + 1).copy() for i in range(self.num_groups)
+            ]
+            primary = is_quantized_tensor(weights[0])
+            for q in quantizers:
+                q.internal = False
+                q.optimize_for_gemm = not primary
+            operands = self._get_discrete_weights_for_gemm(
+                weights, quantizers, columnwise, True, dtype
+            )
+            if primary:
+                return make_tensors_optimized_for_gemm(operands)
+            return operands
+
+        return self._weight_cache.get_or_create(
+            is_first_microbatch,
+            weights,
+            (
+                quantizer.dtype,
+                quantizer.with_2d_quantization,
+                self.num_groups,
+                columnwise,
+                dtype,
+                self.training,
+            ),
+            prepare,
+        )
+
     def _get_grouped_weight_for_gemm(
         self,
         weight_param: GroupedTensor,
@@ -1167,6 +1249,9 @@ class GroupedLinear(BasicOperation):
                 "tensor configuration."
             )
 
+        cached_weight = self._get_cached_weight(
+            basic_op_kwargs[0].get("is_first_microbatch"), input_requires_grad, dtype
+        )
         if use_grouped_tensor_path:
             if self.single_grouped_weight:
                 weight_quantizers = [self.get_quantizer("forward", 1)]
@@ -1176,6 +1261,7 @@ class GroupedLinear(BasicOperation):
                     for group_idx in range(num_groups)
                 ]
             out, tensors_to_save = self._fuser_forward_grouped_tensor(
+                cached_weight=cached_weight,
                 input_=input_,
                 split_sizes=split_sizes,
                 scales=scales,
@@ -1197,6 +1283,7 @@ class GroupedLinear(BasicOperation):
                 self.get_quantizer("forward", 2 * group_idx + 1) for group_idx in range(num_groups)
             ]
             out, tensors_to_save = self._fuser_forward_split_quantize(
+                cached_weight=cached_weight,
                 ctx=ctx,
                 input_=input_,
                 split_sizes=split_sizes,
@@ -1250,9 +1337,7 @@ class GroupedLinear(BasicOperation):
         ctx = basic_op_ctxs[0]
 
         # Activation CPU offloading
-        # Note: No special logic is needed for weights. They are
-        # either nn.Parameter (auto-excluded from offload) or are
-        # temporary workspaces freshly created in each forward pass.
+        # Only mark activations. The weight cache stays on the GPU.
         if is_cpu_offload_enabled():
             saved = tensors_to_save[0]
             # Metadata prefix:
@@ -1303,6 +1388,7 @@ class GroupedLinear(BasicOperation):
     def _fuser_forward_split_quantize(
         self,
         *,
+        cached_weight: Optional[GroupedTensor | list[torch.Tensor]] = None,
         ctx: OperationContext,
         input_: torch.Tensor,
         split_sizes: torch.Tensor,
@@ -1330,21 +1416,22 @@ class GroupedLinear(BasicOperation):
         split_sizes_int = [int(s) for s in split_sizes.tolist()]
 
         # Single grouped parameters are rejected before entering this legacy path.
-        weights = self._forward_weight_list()  # materialized when distributed
         bs = None
         if has_bias:
             bs = self._get_discrete_bias_tensors(dtype)
 
-        # A distributed weight is re-materialized in backward, so the weight gathered for
-        # forward is never used for dgrad: it carries the rowwise form only when it arrives
-        # already quantized, and must not be asked for the columnwise one.
-        ws = self._get_discrete_weights_for_gemm(
-            weights,
-            weight_quantizers,
-            columnwise_usage=input_requires_grad and not self._is_distributed_weight(),
-            with_quantized_compute=with_quantized_compute,
-            dtype=dtype,
-        )
+        ws = cached_weight
+        if ws is None:
+            # Distributed weights are re-materialized in backward. Only the
+            # rowwise form is available on a quantized forward gather.
+            weights = self._forward_weight_list()
+            ws = self._get_discrete_weights_for_gemm(
+                weights,
+                weight_quantizers,
+                columnwise_usage=input_requires_grad and not self._is_distributed_weight(),
+                with_quantized_compute=with_quantized_compute,
+                dtype=dtype,
+            )
 
         # Split input tensor and convert dtypes if needed
         x = maybe_dequantize(input_, dtype)
@@ -1390,7 +1477,7 @@ class GroupedLinear(BasicOperation):
         # Distributed weights are re-materialized in backward, so we never save the gathered weight
         if not input_requires_grad or self._is_distributed_weight():
             ws = [None] * num_groups
-        elif with_quantized_compute:
+        elif with_quantized_compute and cached_weight is None:
             for w, weight_param in zip(ws, weights):
                 if w is not weight_param:
                     w.update_usage(rowwise_usage=False, columnwise_usage=True)
@@ -1422,6 +1509,7 @@ class GroupedLinear(BasicOperation):
     def _fuser_forward_grouped_tensor(
         self,
         *,
+        cached_weight: Optional[GroupedTensor | list[torch.Tensor]] = None,
         input_: torch.Tensor,
         split_sizes: torch.Tensor,
         scales: Optional[torch.Tensor],
@@ -1506,7 +1594,9 @@ class GroupedLinear(BasicOperation):
             start_offload(grouped_x)
 
         # Build the weight GroupedTensor / list.
-        if self.single_grouped_weight:
+        if cached_weight is not None:
+            grouped_weights = cached_weight
+        elif self.single_grouped_weight:
             # GroupedTensor
             grouped_weights = self._get_grouped_weight_for_gemm(
                 self.weight,

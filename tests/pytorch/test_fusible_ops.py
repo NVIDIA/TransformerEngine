@@ -20,6 +20,7 @@ import torch
 import transformer_engine.common.recipe
 import transformer_engine.pytorch as te
 import transformer_engine.pytorch.ops as te_ops
+from transformer_engine.pytorch.ops.basic import basic_linear
 from transformer_engine.pytorch.ops.basic.grouped_linear import (
     OUTPUT_BUFFER_KEY,
     GRAD_INPUT_BUFFER_KEY,
@@ -499,6 +500,41 @@ def to_cpu(tensor: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
 
 class TestSequentialContainer:
     """Tests for sequential container"""
+
+    @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+    def test_sequential_microbatch(self, monkeypatch):
+        """An optimizer step refreshes both linears. Replacement updates the autograd inputs."""
+        recipe = make_recipe("mxfp8")
+        options = dict(device="cuda", dtype=torch.bfloat16)
+        fc1 = te_ops.BasicLinear(128, 128, **options)
+        fc2 = te_ops.BasicLinear(128, 128, **options)
+        model = te_ops.Sequential(fc1, torch.nn.Identity(), fc2)
+        x = torch.randn(128, 128, **options, requires_grad=True)
+        calls = []
+        prepare = basic_linear.quantize_weight
+
+        def record(**kwargs):
+            calls.append(kwargs["tensor"])
+            return prepare(**kwargs)
+
+        monkeypatch.setattr(basic_linear, "quantize_weight", record)
+        with te.autocast(recipe=recipe):
+            for step in range(2):
+                for microbatch in range(16):
+                    model(x, is_first_microbatch=microbatch == 0)
+                assert len(calls) == 2 * (step + 1)
+            old = fc1.weight
+            fc1.weight = torch.nn.Parameter(torch.randn_like(old))
+            y = model(x, is_first_microbatch=False)
+            assert len(calls) == 5 and calls[-1] is fc1.weight
+            y.sum().backward()
+            assert fc1.weight.grad is not None and old.grad is None
+            # A source tensor can be rematerialized at the same address by FSDP.
+            fc1.weight._mfsdp_parameter_group = object()
+            model(x, is_first_microbatch=False)
+            assert fc1._weight_cache._value is None
+            model(x)
+            assert fc2._weight_cache._value is None
 
     def test_modules(self) -> None:
         """Check that list of modules can be manipulated as expected"""
@@ -3989,6 +4025,77 @@ class TestBasicOps:
 
 class TestFusedOps:
     """Tests for fused operations"""
+
+    @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+    @pytest.mark.parametrize("quantized_weight", (False, True))
+    @pytest.mark.parametrize("fusion", ("basic", "bias", "bias_add", "scale_add"))
+    def test_linear_weight_cache(self, monkeypatch, quantized_weight, fusion):
+        """The same swizzled weight serves consecutive forwards and their dgrads."""
+        recipe = make_recipe("mxfp8")
+        options = dict(device="cuda", dtype=torch.bfloat16)
+        with te.quantized_model_init(enabled=quantized_weight, recipe=recipe):
+            linear = te_ops.BasicLinear(128, 128, **options)
+        model = te_ops.Sequential(linear)
+        if fusion.startswith("bias"):
+            model.append(te_ops.Bias(128, **options))
+        if fusion == "scale_add":
+            model.append(te_ops.ConstantScale(2.0))
+        if fusion.endswith("add"):
+            model.append(te_ops.AddExtraInput(in_place=True))
+        x = torch.randn(128, 128, requires_grad=True, **options)
+        dy = torch.randn_like(x)
+        weights = []
+        gemm = basic_linear.general_gemm
+
+        def record_weight(a, b, **kwargs):
+            if not kwargs.get("grad", False):
+                weights.append(a)
+            return gemm(a, b, **kwargs)
+
+        monkeypatch.setattr(basic_linear, "general_gemm", record_weight)
+
+        def forward(first):
+            extra = (torch.zeros_like(x),) if fusion.endswith("add") else ()
+            with te.autocast(recipe=recipe):
+                return model(x, *extra, is_first_microbatch=first)
+
+        def gradients(y):
+            return torch.autograd.grad(y, (x, linear.weight), dy)
+
+        expected = forward(None)
+        expected_grads = gradients(expected)
+        first = forward(True)
+        second = forward(False)
+        assert weights[-1] is weights[-2]
+        assert weights[-1]._with_gemm_swizzled_scales
+        if quantized_weight:
+            assert weights[-1]._rowwise_data is linear.weight._rowwise_data
+            assert not linear.weight._with_gemm_swizzled_scales
+
+        # Mutate the compact scales or the full-precision weight in place.
+        # Both pending backwards still need the old GEMM scales.
+        with torch.no_grad():
+            if quantized_weight:
+                linear.weight._rowwise_scale_inv.add_(1)
+                linear.weight._columnwise_scale_inv.add_(1)
+            else:
+                linear.weight.mul_(2)
+        updated = forward(False)
+        assert weights[-1] is not weights[-2]
+        refreshed = forward(True)
+        assert weights[-1] is not weights[-2]
+        updated_expected = forward(None)
+        updated_grads = gradients(updated_expected)
+        for y in (refreshed, updated):
+            torch.testing.assert_close(y, updated_expected, rtol=0, atol=0)
+            torch.testing.assert_close(gradients(y), updated_grads, rtol=0, atol=0)
+        for y in (second, first):
+            torch.testing.assert_close(y, expected, rtol=0, atol=0)
+            torch.testing.assert_close(gradients(y), expected_grads, rtol=0, atol=0)
+
+        forward(False)
+        assert weights[-1] is not weights[-3]
+        assert weights[-1]._with_gemm_swizzled_scales
 
     @pytest.mark.parametrize("weight_shape", ((32, 64), (3, 5)))
     @pytest.mark.parametrize("in_shape", ((-1,), (1, 7, -1), (8, 2, 10, -1)))

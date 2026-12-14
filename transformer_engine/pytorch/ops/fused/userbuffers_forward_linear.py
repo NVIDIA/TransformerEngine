@@ -329,7 +329,7 @@ class UserbuffersForwardLinear(FusedOperation):
         # Linear forward
         output, extra_outputs = UserbuffersForwardLinear._functional_forward(
             input=input_,
-            weight=linear_op.weight,
+            weight=linear_op._get_weight_for_gemm(basic_op_kwargs[0]),
             bias=bias,
             dtype=dtype,
             device=linear_op.weight.device,
