@@ -538,6 +538,86 @@ class _InjectGrad(torch.autograd.Function):
         return ctx.injected_grad, None
 
 
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+@pytest.mark.parametrize("quantized_weight", (False, True))
+@pytest.mark.parametrize(
+    "path,single_grouped_weight",
+    [("split", False), ("grouped", False), ("grouped", True), ("fused", False), ("fused", True)],
+)
+def test_grouped_weight_cache(path, single_grouped_weight, quantized_weight):
+    """Check MXFP8 cache lifetime, independent FC flags and caller-owned output buffers."""
+    recipe = make_recipe("mxfp8")
+    fused = path == "fused"
+    if fused and not GroupedMLP_CuTeGEMMGLU.is_supported():
+        pytest.skip("Fused MXFP8 grouped MLP is unavailable")
+    if path == "grouped" and not is_op_fuser_grouped_tensor_path_supported(recipe, torch.bfloat16):
+        pytest.skip("Native grouped MXFP8 GEMM is unavailable")
+
+    options = dict(device="cuda", dtype=torch.bfloat16)
+    linear_options = dict(
+        **options,
+        bias=False,
+        single_grouped_weight=single_grouped_weight,
+        split_alignment=32 if path == "split" else 256,
+    )
+    with te.quantized_model_init(enabled=quantized_weight, recipe=recipe):
+        fc1 = te.ops.GroupedLinear(2, 256, 512 if fused else 256, **linear_options)
+        model = te.ops.Sequential(fc1)
+        if fused:
+            model.append(te.ops.ScaledSwiGLU(glu_interleave_size=32))
+            model.append(te.ops.GroupedLinear(2, 256, 256, **linear_options))
+    splits = torch.tensor([256, 256], device="cuda", dtype=torch.int64)
+    x = torch.randn(512, 256, **options, requires_grad=True)
+    probs = torch.rand(512, **options, requires_grad=True)
+    dy = torch.randn_like(x)
+    inputs = (x, probs) if fused else (x,)
+    extra = (splits, probs, splits) if fused else (splits,)
+    layers = (fc1, model[2]) if fused else (fc1,)
+
+    def forward(first, disable_last=False):
+        out = torch.empty_like(x)
+        kwargs = {OUTPUT_BUFFER_KEY: out}
+        if disable_last:
+            kwargs["is_first_microbatch"] = None
+        with te.autocast(recipe=recipe):
+            y = model(x, *extra, is_first_microbatch=first, op_kwargs={-1: kwargs})
+        assert y.data_ptr() == out.data_ptr()
+        assert ("is_first_microbatch" in kwargs) == disable_last
+        return y
+
+    def gradients(y):
+        return torch.autograd.grad(y, (*inputs, *model.parameters()), dy.clone())
+
+    expected = forward(None)
+    expected_grads = gradients(expected)
+    first = forward(True)
+    if fused:
+        assert isinstance(model._module_groups[0]._forward_ops[0][0], GroupedMLP_CuTeGEMMGLU)
+    cached = [layer._weight_cache._value for layer in layers]
+    second = forward(False)
+    for layer, entry in zip(layers, cached):
+        assert entry is not None and layer._weight_cache._value is entry
+        operands = [entry] if single_grouped_weight else entry
+        assert all(w._with_gemm_swizzled_scales for w in operands)
+
+    # Per-op None invalidates just that op, even in a fused MLP.
+    third = forward(False, disable_last=True)
+    assert layers[-1]._weight_cache._value is None
+    if fused:
+        assert fc1._weight_cache._value is cached[0]
+    for y in (third, second, first):
+        torch.testing.assert_close(y, expected, rtol=0, atol=0)
+        torch.testing.assert_close(gradients(y), expected_grads, rtol=0, atol=0)
+
+    # A missing entry must be rebuilt, and a checkpoint must only contain compact scales.
+    forward(False)
+    assert layers[-1]._weight_cache._value is not None
+    state = model.state_dict()
+    assert not any(getattr(t, "_with_gemm_swizzled_scales", False) for t in state.values())
+    model.load_state_dict(state)
+    assert all(layer._weight_cache._value is None for layer in layers)
+
+
 class TestGroupedLinearOp:
     """Tests for advanced features with grouped linear basic op"""
 

@@ -1018,7 +1018,11 @@ def _can_cache_swizzled_scales_view(tensor: QuantizedTensorStorage, columnwise_d
     weight is not cached until it holds both orientations. Grad mode cannot tell whether
     backward will run: module forwards execute inside autograd functions, where it is disabled.
     """
-    return columnwise_data is not None and not getattr(tensor, "__fsdp_param__", False)
+    return (
+        columnwise_data is not None
+        and not getattr(tensor, "__fsdp_param__", False)
+        and getattr(tensor, "_mfsdp_parameter_group", None) is None
+    )
 
 
 def _needs_gemm_swizzled_scales_view(tensor: QuantizedTensor) -> bool:
@@ -1126,9 +1130,8 @@ def _needs_grouped_tensor_gemm_swizzled_scales_view(tensor: GroupedTensorStorage
     """Whether a primary quantized grouped weight keeps compact block scales, and a cached view
     of it can be used.
 
-    Only recipes that the grouped scale swizzle in the common layer supports (MXFP8) qualify;
-    the grouped GEMM swizzles exactly those on every call. A grouped weight's experts all have
-    the same shape.
+    Cache only the uniform MXFP8 layout. Grouped NVFP4 may have row-scaled
+    or packed transposed storage, which needs a different workspace layout.
     """
     return (
         isinstance(tensor.quantizer, MXFP8Quantizer)

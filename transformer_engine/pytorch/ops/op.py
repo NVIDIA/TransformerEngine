@@ -944,6 +944,8 @@ class BasicOperation(FusibleOperation, metaclass=abc.ABCMeta):
         extra_state_key = prefix + torch.nn.modules.module._EXTRA_STATE_KEY_SUFFIX
         if extra_state_key in state_dict:
             self.set_extra_state(state_dict[extra_state_key])
+        if hasattr(self, "_weight_cache"):
+            self._weight_cache.clear()
         super()._load_from_state_dict(*args, **kwargs)
 
 

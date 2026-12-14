@@ -99,7 +99,7 @@ class ForwardLinearBiasAdd(FusedOperation):
         output = basic_op_extra_inputs[self._op_idxs["add"]][0]
         output, x_local, w = BasicLinear._functional_forward(
             input=input_,
-            weight=linear_op.weight,
+            weight=linear_op._get_weight_for_gemm(basic_op_kwargs[0]),
             bias=bias,
             dtype=output.dtype,
             out=output,

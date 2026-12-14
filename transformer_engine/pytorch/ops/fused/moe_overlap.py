@@ -92,8 +92,8 @@ class FusedMoE(FusedOperation):
         ``MXFP8BlockScaling`` the GEMMs and the EP transport run in MXFP8 and the routing weights
         scale the second GEMM's output. Their gradient goes to the dispatch's ``topk_weights``
         either way.
-      - The weights are prepared for the GEMMs at each forward (under ``MXFP8BlockScaling``, BF16
-        weights are quantized and MXFP8 weight scales are swizzled).
+      - Under ``MXFP8BlockScaling``, passing ``is_first_microbatch`` to Sequential allows the
+        GroupedLinear ops to reuse quantized BF16 weights or GEMM-swizzled MXFP8 scales.
     """
 
     @classmethod
@@ -183,7 +183,10 @@ class FusedMoE(FusedOperation):
             )  # fmt: skip
             counts_ready = torch.cuda.Event()
             counts_ready.record()
-        fc1_weight, fc2_weight = (self._weight_operands(idx, backward) for idx in (1, 3))
+        fc1_weight, fc2_weight = (
+            self._weight_operands(idx, backward, basic_op_kwargs[idx].get("is_first_microbatch"))
+            for idx in (1, 3)
+        )
         tokens, transport = operands.dispatch_input(input_, device)
 
         # Eager sizes the recv buffers to this receive; the GEMMs compile once at the dropless ceiling.
@@ -264,13 +267,16 @@ class FusedMoE(FusedOperation):
         # The backward GEMMs read the forward's expert layout.
         fc1_ctx.expert_token_offsets = expert_token_offsets
 
-    def _weight_operands(self, idx, for_backward):
+    def _weight_operands(self, idx, for_backward, is_first_microbatch=None):
         """GEMM operands of the weight of the GroupedLinear at ``idx``, as ``_MXFP8WeightOperands``
         or the BF16 weight. The backward reads the columnwise MXFP8 operands, so it asks for them
-        here. Prepared fresh at each forward."""
+        here."""
         fc_op = self.basic_ops[idx]
         if self._mxfp8:
-            return _mxfp8_weight_operands(fc_op, fc_op.num_groups, for_backward)
+            return _mxfp8_weight_operands(
+                fc_op, fc_op.num_groups, for_backward, is_first_microbatch
+            )
+        fc_op._weight_cache.clear()
         return _bf16_weight_operand(fc_op, fc_op.num_groups)
 
     def fuser_backward(
@@ -608,7 +614,10 @@ def _make_mxfp8_storage(
 
 
 def _mxfp8_weight_operands(
-    fc_op: GroupedLinear, num_groups: int, columnwise: bool
+    fc_op: GroupedLinear,
+    num_groups: int,
+    columnwise: bool,
+    is_first_microbatch: Optional[bool] = None,
 ) -> _MXFP8WeightOperands:
     """MXFP8 GEMM operands of the weight, with the columnwise ones when asked; data is flat and the
     bindings shape it as [num_groups, out_features, in_features]. BF16 weights are quantized with
@@ -626,9 +635,26 @@ def _mxfp8_weight_operands(
         quantizer.set_usage(rowwise=True, columnwise=columnwise)
         quantizer.optimize_for_gemm = True
         weight = weight.rowwise_data.view(weight.logical_shape)
-    return _MXFP8WeightOperands(
-        *tex.ep_mxfp8_weight_operands(weight, quantizer, num_groups, columnwise)
+
+    def prepare():
+        return _MXFP8WeightOperands(
+            *tex.ep_mxfp8_weight_operands(weight, quantizer, num_groups, columnwise)
+        )
+
+    cached = fc_op._weight_cache.get_or_create(
+        is_first_microbatch,
+        [fc_op.weight],
+        (
+            "ep",
+            num_groups,
+            fc_op.training,
+            columnwise,
+            quantizer.dtype if quantizer is not None else None,
+            quantizer.with_2d_quantization if quantizer is not None else None,
+        ),
+        prepare,
     )
+    return prepare() if cached is None else cached
 
 
 def _bf16_weight_operand(fc_op: GroupedLinear, num_groups: int) -> torch.Tensor:
