@@ -542,12 +542,21 @@ class _InjectGrad(torch.autograd.Function):
 @pytest.mark.parametrize("quantized_weight", (False, True))
 @pytest.mark.parametrize(
     "path,single_grouped_weight",
-    [("split", False), ("grouped", False), ("grouped", True), ("fused", False), ("fused", True)],
+    [
+        ("split", False),
+        ("grouped", False),
+        ("grouped", True),
+        ("fused", False),
+        ("fused", True),
+        ("fused_single", True),
+    ],
 )
 def test_grouped_weight_cache(path, single_grouped_weight, quantized_weight):
     """Check MXFP8 cache lifetime, independent FC flags and caller-owned output buffers."""
     recipe = make_recipe("mxfp8")
-    fused = path == "fused"
+    fused = path.startswith("fused")
+    # The dense one-expert FC2 supports rows that do not fill a grouped 128-row tile.
+    groups, hidden, ffn = (1, 192, 128) if path == "fused_single" else (2, 256, 256)
     if fused and not GroupedMLP_CuTeGEMMGLU.is_supported():
         pytest.skip("Fused MXFP8 grouped MLP is unavailable")
     if path == "grouped" and not is_op_fuser_grouped_tensor_path_supported(recipe, torch.bfloat16):
@@ -561,13 +570,13 @@ def test_grouped_weight_cache(path, single_grouped_weight, quantized_weight):
         split_alignment=32 if path == "split" else 256,
     )
     with te.quantized_model_init(enabled=quantized_weight, recipe=recipe):
-        fc1 = te.ops.GroupedLinear(2, 256, 512 if fused else 256, **linear_options)
+        fc1 = te.ops.GroupedLinear(groups, hidden, 2 * ffn if fused else hidden, **linear_options)
         model = te.ops.Sequential(fc1)
         if fused:
             model.append(te.ops.ScaledSwiGLU(glu_interleave_size=32))
-            model.append(te.ops.GroupedLinear(2, 256, 256, **linear_options))
-    splits = torch.tensor([256, 256], device="cuda", dtype=torch.int64)
-    x = torch.randn(512, 256, **options, requires_grad=True)
+            model.append(te.ops.GroupedLinear(groups, ffn, hidden, **linear_options))
+    splits = torch.full((groups,), 512 // groups, device="cuda", dtype=torch.int64)
+    x = torch.randn(512, hidden, **options, requires_grad=True)
     probs = torch.rand(512, **options, requires_grad=True)
     dy = torch.randn_like(x)
     inputs = (x, probs) if fused else (x,)

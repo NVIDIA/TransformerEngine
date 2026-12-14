@@ -1598,8 +1598,12 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         #  - single_grouped_weight=True: op.weight is already a GroupedTensor
         #  - single_grouped_weight=False: cute DSL kernel works with discrete weight tensors
         #   as long as host pointers for addresses are packed as contiguous device tensor.
+        wrap_single = _wrap_single_quantized_as_grouped if use_dense_single_group else None
         grouped_fc1_weight = fc1_op._get_cached_weight(
-            basic_op_kwargs[0].get("is_first_microbatch"), input_requires_grad, dtype
+            basic_op_kwargs[0].get("is_first_microbatch"),
+            input_requires_grad,
+            dtype,
+            wrap_single=wrap_single,
         )
         if grouped_fc1_weight is not None:
             if fc1_op.single_grouped_weight:
@@ -1646,7 +1650,10 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
 
         # Prepare FC2 grouped weight tensor for fused kernels.
         grouped_fc2_weight = fc2_op._get_cached_weight(
-            basic_op_kwargs[2].get("is_first_microbatch"), input_requires_grad, dtype
+            basic_op_kwargs[2].get("is_first_microbatch"),
+            input_requires_grad,
+            dtype,
+            wrap_single=wrap_single,
         )
         if grouped_fc2_weight is not None:
             if fc2_op.single_grouped_weight:
