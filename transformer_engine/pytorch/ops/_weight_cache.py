@@ -119,7 +119,7 @@ class WeightCache:
         key = (
             usage,
             str(FP8GlobalStateManager.get_fp8_recipe()),
-            torch.cuda.current_stream(weights[0].device).cuda_stream,
+            torch.cuda.current_stream(weights[0].device.index).cuda_stream,
             tuple(map(_weight_key, weights)),
         )
         if is_first_microbatch is False and key == self._key:

@@ -972,7 +972,12 @@ class GroupedLinear(BasicOperation):
         )
 
     def _get_cached_weight(
-        self, is_first_microbatch: Optional[bool], columnwise: bool, dtype: torch.dtype
+        self,
+        is_first_microbatch: Optional[bool],
+        columnwise: bool,
+        dtype: torch.dtype,
+        *,
+        wrap_single: Optional[Callable] = None,
     ) -> Optional[GroupedTensor | list[torch.Tensor]]:
         """Prepare MXFP8 weights for the basic op or a fused grouped MLP.
 
@@ -1010,12 +1015,16 @@ class GroupedLinear(BasicOperation):
                 q = quantizer.copy()
                 q.set_usage(rowwise=True, columnwise=columnwise)
                 q.internal = False
+                data = weight.rowwise_data.view(weight.logical_shape)
+                if wrap_single is not None:
+                    # A one-expert fused MLP can use dense quantization even
+                    # when the total rows do not fill a grouped 128-row tile.
+                    q.optimize_for_gemm = True
+                    return wrap_single(data, tex.quantize(data, q), q, None)
                 # Fusing the swizzle requires whole 128-row tiles per expert.
                 # Compact quantization can handle smaller expert boundaries.
                 q.optimize_for_gemm = self.out_features % 128 == 0
-                view = tex.group_quantize(
-                    weight.rowwise_data.view(weight.logical_shape), q, self.num_groups, None
-                )
+                view = tex.group_quantize(data, q, self.num_groups, None)
                 if not view._with_gemm_swizzled_scales:
                     tex.grouped_swizzle_for_gemm(view, rowwise=True, columnwise=columnwise)
                 return view
@@ -1043,6 +1052,7 @@ class GroupedLinear(BasicOperation):
                 quantizer.dtype,
                 quantizer.with_2d_quantization,
                 self.num_groups,
+                wrap_single is not None,
                 columnwise,
                 dtype,
                 self.training,
