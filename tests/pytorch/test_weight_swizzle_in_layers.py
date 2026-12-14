@@ -497,6 +497,8 @@ def test_fsdp_managed_weight_not_cached(recipe_name):
 
 def _assert_noop_respected(swizzle, view_scales):
     """``swizzle(noop)`` leaves the destination untouched for noop=1 and refills it for noop=0."""
+    with pytest.raises(RuntimeError, match="noop.*CUDA"):
+        swizzle(torch.ones(1, dtype=torch.float32, device="cpu"))
     reference = [s.clone() for s in view_scales]
     for s in view_scales:
         s.fill_(0xAB)

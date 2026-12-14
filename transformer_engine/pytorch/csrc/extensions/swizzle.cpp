@@ -45,6 +45,12 @@ bool is_empty_grouped_tensor_param(const GroupedTensorWrapper &input) {
   return false;
 }
 
+void check_swizzle_buffer(const at::Tensor &buffer, const char *name) {
+  NVTE_CHECK(buffer.is_cuda() && buffer.is_contiguous() &&
+                 buffer.get_device() == at::cuda::getCurrentCUDAStream().device_index(),
+             name, " must be contiguous and on the current CUDA device.");
+}
+
 // Whether a scale buffer is absent (an empty placeholder shape).
 bool is_empty_scale_buffer(const NVTEBasicTensor &scales) {
   return scales.shape.ndim == 1 && scales.shape.data[0] == 0;
@@ -707,6 +713,9 @@ void grouped_swizzle_for_gemm_into(py::handle src, py::handle dst, std::optional
   if (is_empty_grouped_tensor_param(src_nvte)) {
     return;
   }
+  NVTE_CHECK(
+      src_nvte.get_first_dims().data_ptr == nullptr && src_nvte.get_last_dims().data_ptr == nullptr,
+      "Swizzling into a grouped workspace requires uniform expert shapes.");
   NVTE_CHECK(!src_nvte.get_with_gemm_swizzled_scales(),
              "Expected source grouped tensor with scales in compact format.");
   NVTE_CHECK(dst.attr("_with_gemm_swizzled_scales").cast<bool>(),
@@ -719,13 +728,17 @@ void grouped_swizzle_for_gemm_into(py::handle src, py::handle dst, std::optional
     }
     const py::object out = dst.attr(attr);
     NVTE_CHECK(!out.is_none(), "Destination grouped tensor is missing ", attr, ".");
-    return out.cast<at::Tensor>();
+    const auto scales = out.cast<at::Tensor>();
+    check_swizzle_buffer(scales, attr);
+    NVTE_CHECK(scales.data_ptr() != in_scales.data_ptr, "Cannot swizzle grouped scales in place.");
+    return scales;
   };
   const auto rowwise_output = output_of("scale_inv", src_nvte.get_rowwise_scale_inv());
   const auto columnwise_output =
       output_of("columnwise_scale_inv", src_nvte.get_columnwise_scale_inv());
   TensorWrapper noop_nvte;
   if (noop.has_value()) {
+    check_swizzle_buffer(*noop, "noop");
     noop_nvte = makeTransformerEngineTensor(*noop);
   }
   swizzle_grouped_scales_into(src_nvte, rowwise_output ? &*rowwise_output : nullptr,
@@ -866,10 +879,11 @@ void multi_tensor_swizzle_scales_for_gemm_into(std::vector<py::handle> srcs,
   auto set_param = [](NVTETensor t, NVTETensorParam param, void *dptr,
                       transformer_engine::DType dtype, const NVTEShape &shape) {
     NVTEBasicTensor data{dptr, static_cast<NVTEDType>(dtype), shape};
-    nvte_set_tensor_param_v2(t, param, &data, sizeof(data));
+    nvte_set_tensor_param(t, param, &data, sizeof(data));
   };
   TensorWrapper noop_nvte;
   if (noop.has_value()) {
+    check_swizzle_buffer(*noop, "noop");
     noop_nvte = makeTransformerEngineTensor(*noop);
   }
   const size_t n = srcs.size();
@@ -900,6 +914,7 @@ void multi_tensor_swizzle_scales_for_gemm_into(std::vector<py::handle> srcs,
       const auto out_scales = scales_of(dst_nvte[i]);
       NVTE_CHECK(!is_empty_scale_buffer(out_scales), "Destination tensor ", i, " is missing ",
                  rowwise ? "row-wise" : "column-wise", " scaling factors.");
+      NVTE_CHECK(out_scales.data_ptr != in_scales.data_ptr, "Cannot swizzle scales in place.");
       // Compact scales may omit outer-dimension padding; the swizzled scales are always padded.
       const auto padded_shape = padded_scale_shape_for_gemm(in_scales.shape, scaling_mode, rowwise);
       NVTE_CHECK(product(padded_shape, 0, padded_shape.ndim) ==
@@ -909,8 +924,8 @@ void multi_tensor_swizzle_scales_for_gemm_into(std::vector<py::handle> srcs,
       const auto data_dtype = static_cast<transformer_engine::DType>(data.dtype);
       const auto scales_dtype = static_cast<transformer_engine::DType>(in_scales.dtype);
       const uint8_t swizzled_flag = 1;
-      nvte_set_tensor_param_v2(outputs_nvte[i], kNVTEWithGEMMSwizzledScales, &swizzled_flag,
-                               sizeof(swizzled_flag));
+      nvte_set_tensor_param(outputs_nvte[i], kNVTEWithGEMMSwizzledScales, &swizzled_flag,
+                            sizeof(swizzled_flag));
       set_param(inputs_nvte[i], data_param, nullptr, data_dtype, data.shape);
       set_param(inputs_nvte[i], scales_param, in_scales.data_ptr, scales_dtype, in_scales.shape);
       set_param(outputs_nvte[i], data_param, nullptr, data_dtype, data.shape);
