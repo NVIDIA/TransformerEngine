@@ -252,26 +252,22 @@ def view_main_grad_as_grouped_buffer(
     label: str = "",
 ) -> torch.Tensor:
     """Return ``main_grad`` viewed as ``(num_groups, *weight_shape)`` without copy.
-    Raises if the numel doesn't match or if the existing stride pattern does
-    not allow a zero-copy view to the grouped layout.
+    Raises if ``main_grad`` is not contiguous or its numel doesn't match.
     """
     grouped_shape = (num_groups, *weight_shape)
+    prefix = f"{label} " if label else "Grouped weight "
+    if not main_grad.is_contiguous():
+        raise RuntimeError(
+            f"{prefix}main_grad must be contiguous, but got stride {tuple(main_grad.stride())}"
+        )
     if tuple(main_grad.shape) == grouped_shape:
         return main_grad
-    prefix = f"{label} " if label else "Grouped weight "
     if main_grad.numel() != math.prod(grouped_shape):
         raise RuntimeError(
             f"{prefix}main_grad expected shape {grouped_shape} or matching numel, "
             f"but got shape {tuple(main_grad.shape)}"
         )
-    try:
-        return main_grad.view(grouped_shape)
-    except RuntimeError as e:
-        raise RuntimeError(
-            f"{prefix}main_grad must be viewable as {grouped_shape} without copy, "
-            f"but got shape {tuple(main_grad.shape)} and stride "
-            f"{tuple(main_grad.stride())}"
-        ) from e
+    return main_grad.view(grouped_shape)
 
 
 def mark_wgrads_accumulated(
