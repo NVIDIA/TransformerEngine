@@ -220,7 +220,6 @@ def test_weight_grad_dtype_noop_on_plain_tensor():
     assert weight_grad_dtype(plain_w, torch.bfloat16) == torch.bfloat16
 
 
-
 # ---------------------------------------------------------------------------------------------
 # DistributedWeight dispatch under saved-tensor hooks.
 #
