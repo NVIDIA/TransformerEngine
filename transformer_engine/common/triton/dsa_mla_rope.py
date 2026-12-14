@@ -83,11 +83,11 @@ def _rotary_fwd_q_kernel(
         seq_num: number of sequences for thd format, not used for sbhd format
         cu_seqlens_q: [seq_num + 1] accumulated sequence lengths for thd format
     """
-    pid_m = tl.program_id(axis=0)
-    pid_head = tl.program_id(axis=1)
+    pid_m = tl.program_id(axis=0).to(tl.int64)
+    pid_head = tl.program_id(axis=1).to(tl.int64)
 
     if position_ids is not None:
-        token_idx = tl.load(position_ids + pid_m)
+        token_idx = tl.load(position_ids + pid_m).to(tl.int64)
     elif cu_seqlens_q is None:
         token_idx = pid_m // batch_size
     else:
@@ -184,11 +184,11 @@ def _rotary_bwd_q_kernel(
 
         batch_size, seq_num, and cu_seqlens_q are the same as in the forward pass
     """
-    pid_m = tl.program_id(axis=0)
-    pid_head = tl.program_id(axis=1)
+    pid_m = tl.program_id(axis=0).to(tl.int64)
+    pid_head = tl.program_id(axis=1).to(tl.int64)
 
     if position_ids is not None:
-        token_idx = tl.load(position_ids + pid_m)
+        token_idx = tl.load(position_ids + pid_m).to(tl.int64)
     elif cu_seqlens_q is None:
         token_idx = pid_m // batch_size
     else:
@@ -294,8 +294,8 @@ def rotary_fwd_kv_kernel(
     BLOCK_H: tl.constexpr,
 ):
     """Rotate positional keys and assemble separate MLA key/value tensors."""
-    pid_m = tl.program_id(axis=0)
-    pid_head = tl.program_id(axis=1)
+    pid_m = tl.program_id(axis=0).to(tl.int64)
+    pid_head = tl.program_id(axis=1).to(tl.int64)
     if cu_seqlens_kv is None:
         token_idx = pid_m // batch_size
     else:
@@ -375,8 +375,8 @@ def rotary_bwd_kv_kernel(
     BLOCK_H: tl.constexpr,
 ):
     """Propagate MLA K/V gradients and reduce shared positional-key gradients."""
-    pid_m = tl.program_id(axis=0)
-    pid_head = tl.program_id(axis=1)
+    pid_m = tl.program_id(axis=0).to(tl.int64)
+    pid_head = tl.program_id(axis=1).to(tl.int64)
     if cu_seqlens_kv is None:
         token_idx = pid_m // batch_size
     else:
