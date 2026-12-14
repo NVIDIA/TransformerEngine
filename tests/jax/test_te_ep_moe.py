@@ -392,14 +392,9 @@ def _pure_jax_moe_reference(
     x_2d = x.reshape(T, H)
 
     gate_kernel_cast = gate_kernel.astype(x.dtype)
-    # Round the logits to x.dtype as TE's gate GEMM does. XLA may otherwise keep
-    # them in fp32 (xla_allow_excess_precision), which can flip near-tied experts.
-    info = jnp.finfo(x.dtype)
-    logits = jax.lax.reduce_precision(
-        (x_2d @ gate_kernel_cast).astype(jnp.float32),
-        exponent_bits=info.nexp,
-        mantissa_bits=info.nmant,
-    )  # [T, E]
+    # Match moe.py's gate GEMM (fp32 output directly from x.dtype operands) so
+    # neither path truncates logits or split-K partial sums in bf16.
+    logits = jnp.matmul(x_2d, gate_kernel_cast, preferred_element_type=jnp.float32)  # [T, E]
 
     if hash_input_ids is not None:
         if score_function != "sqrtsoftplus" or hash_tid2eid is None:
@@ -980,7 +975,8 @@ class TestTeEpMoeHashRouting:
                     "...h,he->...e",
                     activations,
                     params["gate_kernel"].astype(activations.dtype),
-                ).astype(jnp.float32)
+                    preferred_element_type=jnp.float32,
+                )
                 scores = jnp.sqrt(jax.nn.softplus(logits))
                 routing_indices = tid2eid_arg[token_ids_arg]
                 routing_weights = jnp.take_along_axis(scores, routing_indices, axis=-1)
@@ -1898,8 +1894,6 @@ class TestTeEpMoeAuxLoss:
         np.testing.assert_allclose(
             float(_to_global_numpy(aux, mesh)), float(jax.device_get(aux_ref)), **AUX_TOLERANCE
         )
-        # The reference rounds the logits cotangent to bf16 at the gate GEMM
-        # output, while the TE bwd keeps it in fp32; tolerances cover that.
         g_gate_te = _to_global_numpy(_unwrap(grads_te["params"]["gate_kernel"]), mesh)
         g_x_te = _to_global_numpy(grad_x_te, mesh)
         for name, g_te, g_ref in (("gate_kernel", g_gate_te, g_gate_ref), ("x", g_x_te, g_x_ref)):
