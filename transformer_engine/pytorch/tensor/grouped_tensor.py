@@ -259,9 +259,11 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
                 )
                 buffer_key = (
                     value.device,
-                    value.data_ptr()
-                    if value.numel() > 0 and value.device.type != "meta"
-                    else id(value),
+                    (
+                        value.data_ptr()
+                        if value.numel() > 0 and value.device.type != "meta"
+                        else id(value)
+                    ),
                     tuple(value.shape),
                     value.stride(),
                     value.dtype,
