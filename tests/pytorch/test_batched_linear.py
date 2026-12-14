@@ -498,6 +498,4 @@ def test_two_dim_input_mxfp8_inference() -> None:
     with torch.no_grad(), te.autocast(enabled=True, recipe=recipe):
         output = op(inp)
     assert tuple(output.shape) == (batch_size, out_features)
-    tols = dtype_tols(dtype)
-    tols["atol"] = 1e-3
-    assert_close(output, reference, **tols)
+    assert_close(output, reference, **dtype_tols(dtype))
