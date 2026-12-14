@@ -392,7 +392,7 @@ Kernel Configuration
 
    :Type: ``int`` (0 or 1)
    :Default: ``0``
-   :Description: Quantize activations and gradients to row-scaled NVFP4 in the ``NVFP4BlockScaling`` recipe (equivalent to ``NVFP4BlockScaling(row_scaled_activation=True)``). The per-tensor ``amax`` is replaced by one ``amax`` per tensor row (rowwise) and per tensor column (columnwise). Sequence parallelism, Userbuffers communication overlap, and ``transformer_engine.pytorch.ops.GroupedLinear`` are not supported.
+   :Description: Quantize activations and gradients to row-scaled NVFP4 in the ``NVFP4BlockScaling`` recipe (equivalent to ``NVFP4BlockScaling(row_scaled_activation=True)``). The per-tensor ``amax`` is replaced by one ``amax`` per tensor row (rowwise) and per tensor column (columnwise). Sequence parallelism and Userbuffers communication overlap are not supported.
 
 .. envvar:: NVTE_NVFP4_ROW_SCALED_WEIGHT
 

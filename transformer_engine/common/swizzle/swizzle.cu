@@ -2348,9 +2348,9 @@ template <int SF_TILE_DIM_M, int SF_TILE_DIM_K>
 __global__ void __launch_bounds__(TB_DIM* TB_DIM)
     grouped_swizzle_scaling_variable_shape_kernel(const void* input, void* output,
                                                   const int64_t* m_array, const int64_t* k_array,
-                                                  int num_tensors, bool rowwise,
-                                                  size_t scale_elem_size, size_t common_m,
-                                                  size_t common_k) {
+                                                  int num_tensors, bool rowwise, bool row_layout,
+                                                  size_t block_size, size_t scale_elem_size,
+                                                  size_t common_m, size_t common_k) {
   extern __shared__ int s_metadata[];
   int* s_total_blocks = &s_metadata[0];
 
@@ -2360,19 +2360,20 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
     for (int i = threadIdx.x; i < num_tensors; i += 32) {
       size_t m = rowwise ? (m_array ? m_array[i] : common_m) : (k_array ? k_array[i] : common_k);
       size_t k = rowwise ? (k_array ? k_array[i] : common_k) : (m_array ? m_array[i] : common_m);
+      if (m == 0 || k == 0) continue;
 
       size_t padded_m = DIVUP_TO_MULTIPLE(m, 128);
-      size_t padded_k = DIVUP_TO_MULTIPLE(DIVUP(k, static_cast<size_t>(MXFP8_BLOCK_SIZE)), 4);
+      size_t padded_k = DIVUP_TO_MULTIPLE(DIVUP(k, block_size), 4);
 
       int num_tiles_m = padded_m / SF_TILE_DIM_M;
       int num_tiles_k = padded_k / SF_TILE_DIM_K;
 
-      int vec_load_size = (rowwise ? ((num_tiles_k - 1) % 4 + 1) : ((num_tiles_m - 1) % 4 + 1));
+      int vec_load_size = (row_layout ? ((num_tiles_k - 1) % 4 + 1) : ((num_tiles_m - 1) % 4 + 1));
       if (vec_load_size == 3) vec_load_size = 1;
       int n_tiles_in_tb = TB_DIM * vec_load_size;
 
-      int grid_dim_x = rowwise ? DIVUP(num_tiles_k, n_tiles_in_tb) : DIVUP(num_tiles_k, TB_DIM);
-      int grid_dim_y = rowwise ? num_tiles_m : DIVUP(num_tiles_m, vec_load_size);
+      int grid_dim_x = row_layout ? DIVUP(num_tiles_k, n_tiles_in_tb) : DIVUP(num_tiles_k, TB_DIM);
+      int grid_dim_y = row_layout ? num_tiles_m : DIVUP(num_tiles_m, vec_load_size);
       local_blocks += grid_dim_x * grid_dim_y;
     }
 
@@ -2400,19 +2401,20 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
     for (int i = 0; i < num_tensors; ++i) {
       M = rowwise ? (m_array ? m_array[i] : common_m) : (k_array ? k_array[i] : common_k);
       K = rowwise ? (k_array ? k_array[i] : common_k) : (m_array ? m_array[i] : common_m);
+      if (M == 0 || K == 0) continue;
 
       size_t padded_m = DIVUP_TO_MULTIPLE(M, 128);
-      size_t padded_k = DIVUP_TO_MULTIPLE(DIVUP(K, static_cast<size_t>(MXFP8_BLOCK_SIZE)), 4);
+      size_t padded_k = DIVUP_TO_MULTIPLE(DIVUP(K, block_size), 4);
 
       int num_tiles_m = padded_m / SF_TILE_DIM_M;
       int num_tiles_k = padded_k / SF_TILE_DIM_K;
 
-      vec_load_size = (rowwise ? ((num_tiles_k - 1) % 4 + 1) : ((num_tiles_m - 1) % 4 + 1));
+      vec_load_size = (row_layout ? ((num_tiles_k - 1) % 4 + 1) : ((num_tiles_m - 1) % 4 + 1));
       if (vec_load_size == 3) vec_load_size = 1;
       int n_tiles_in_tb = TB_DIM * vec_load_size;
 
-      grid_dim_x = rowwise ? DIVUP(num_tiles_k, n_tiles_in_tb) : DIVUP(num_tiles_k, TB_DIM);
-      grid_dim_y = rowwise ? num_tiles_m : DIVUP(num_tiles_m, vec_load_size);
+      grid_dim_x = row_layout ? DIVUP(num_tiles_k, n_tiles_in_tb) : DIVUP(num_tiles_k, TB_DIM);
+      grid_dim_y = row_layout ? num_tiles_m : DIVUP(num_tiles_m, vec_load_size);
       int blocks_i = grid_dim_x * grid_dim_y;
 
       if (linear_block_id < current_block_base + blocks_i) {
@@ -2431,14 +2433,13 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
     uint8_t* output_base = reinterpret_cast<uint8_t*>(output) + current_scale_base;
 
     const int padded_m = static_cast<int>(DIVUP_TO_MULTIPLE(M, 128));
-    const int padded_k =
-        static_cast<int>(DIVUP_TO_MULTIPLE(DIVUP(K, static_cast<size_t>(MXFP8_BLOCK_SIZE)), 4));
+    const int padded_k = static_cast<int>(DIVUP_TO_MULTIPLE(DIVUP(K, block_size), 4));
     const int original_M = static_cast<int>(M);
-    const int original_K = static_cast<int>(DIVUP(K, static_cast<size_t>(MXFP8_BLOCK_SIZE)));
+    const int original_K = static_cast<int>(DIVUP(K, block_size));
     const bool padding_m = (block_y == grid_dim_y - 1) && (original_M < padded_m);
     const bool padding_k = (block_x == grid_dim_x - 1) && (original_K < padded_k);
 
-    if (rowwise) {
+    if (row_layout) {
       if (vec_load_size == 4) {
         dispatch_swizzle_row_scaling_kernel_impl<int4, SF_TILE_DIM_M, SF_TILE_DIM_K>(
             input_base, output_base, padded_m, padded_k, original_M, original_K, block_x, block_y,
@@ -2495,8 +2496,13 @@ int grouped_swizzle_variable_max_active_blocks_per_sm(int device_id) {
 void swizzle_grouped_scaling_factors(const GroupedTensor* input, GroupedTensor* output,
                                      cudaStream_t stream) {
   // Check scaling mode
-  NVTE_CHECK(input->scaling_mode == NVTE_MXFP8_1D_SCALING,
-             "Grouped swizzle supports only MXFP8 scaling.");
+  const bool nvfp4 = input->scaling_mode == NVTE_NVFP4_1D_SCALING;
+  NVTE_CHECK(input->scaling_mode == NVTE_MXFP8_1D_SCALING || nvfp4,
+             "Grouped swizzle supports only MXFP8 and NVFP4 scaling.");
+  NVTE_CHECK(output->scaling_mode == input->scaling_mode,
+             "Grouped swizzle input and output scaling modes must match.");
+  // NVFP4 column-wise data is transposed, so both scale directions use the row-wise layout.
+  const size_t scale_block_size = nvfp4 ? NVFP4_BLOCK_SIZE : MXFP8_BLOCK_SIZE;
 
   // Check tensors
   CheckInputGroupedTensor(*input, "input");
@@ -2530,10 +2536,12 @@ void swizzle_grouped_scaling_factors(const GroupedTensor* input, GroupedTensor* 
     const dim3 block_size(TB_DIM, TB_DIM);
 
     auto launch_grouped_swizzle = [&](bool rowwise) {
+      const bool row_layout = rowwise || nvfp4;
       const size_t m = rowwise ? first_dim : last_dim;
       const size_t k = rowwise ? last_dim : first_dim;
       const size_t padded_m = DIVUP_TO_MULTIPLE(m, 128);
-      const size_t padded_k = DIVUP_TO_MULTIPLE(DIVUP(k, static_cast<size_t>(MXFP8_BLOCK_SIZE)), 4);
+      const size_t scale_k = DIVUP(k, scale_block_size);
+      const size_t padded_k = DIVUP_TO_MULTIPLE(scale_k, 4);
       // Per-tensor scale-element counts:
       //  - "padded" layout: each tensor occupies padded_m * padded_k elements
       //    (total buffer = num_tensors * padded_m * padded_k).
@@ -2549,14 +2557,17 @@ void swizzle_grouped_scaling_factors(const GroupedTensor* input, GroupedTensor* 
       // either layout; the kernel handles the compact case safely by using
       // different per-tensor strides for input vs output and skipping loads past
       // the per-tensor extent.
+      // Each tensor's scales are row-major [outer, inner]: [m, padded_k] for the row-wise
+      // layout, [scale_k, padded_m] otherwise. Quantizers allocate compact NVFP4 column-wise
+      // scales from the transposed grouped shape, i.e. [padded_m, num_tensors * scale_k].
+      const size_t outer = row_layout ? m : scale_k;
+      const size_t inner = row_layout ? padded_k : padded_m;
       const size_t padded_scale_elems = padded_m * padded_k;
-      const size_t compact_scale_elems =
-          rowwise ? m * padded_k : DIVUP(k, static_cast<size_t>(MXFP8_BLOCK_SIZE)) * padded_m;
+      const size_t compact_scale_elems = outer * inner;
       const size_t compact_total_scale_elems =
-          rowwise ? DIVUP_TO_MULTIPLE(input->num_tensors * m, 128) * padded_k
-                  : DIVUP_TO_MULTIPLE(
-                        input->num_tensors * DIVUP(k, static_cast<size_t>(MXFP8_BLOCK_SIZE)), 4) *
-                        padded_m;
+          (nvfp4 && !rowwise)
+              ? padded_m * DIVUP_TO_MULTIPLE(input->num_tensors * scale_k, 4)
+              : DIVUP_TO_MULTIPLE(input->num_tensors * outer, row_layout ? 128 : 4) * inner;
 
       const size_t scale_elem_size = rowwise ? typeToSize(input->scale_inv.dtype)
                                              : typeToSize(input->columnwise_scale_inv.dtype);
@@ -2571,6 +2582,10 @@ void swizzle_grouped_scaling_factors(const GroupedTensor* input, GroupedTensor* 
         input_is_compact = false;
       } else if (input_scale_numel == compact_total_scale_elems) {
         input_is_compact = true;
+        NVTE_CHECK(rowwise || !nvfp4 || scale_k == padded_k,
+                   "Grouped NVFP4 swizzle of compact column-wise scales requires the first "
+                   "dimension of each tensor (",
+                   first_dim, ") to be a multiple of ", 4 * NVFP4_BLOCK_SIZE, ".");
       } else {
         NVTE_ERROR("Grouped input ", (rowwise ? "scale_inv" : "columnwise_scale_inv"),
                    " size does not match expected packed size (got ", input_scale_numel,
@@ -2587,12 +2602,12 @@ void swizzle_grouped_scaling_factors(const GroupedTensor* input, GroupedTensor* 
 
       const int num_tiles_m = padded_m / SF_TILE_DIM_M;
       const int num_tiles_k = padded_k / SF_TILE_DIM_K;
-      int vec_load_size = (rowwise ? ((num_tiles_k - 1) % 4 + 1) : ((num_tiles_m - 1) % 4 + 1));
+      int vec_load_size = (row_layout ? ((num_tiles_k - 1) % 4 + 1) : ((num_tiles_m - 1) % 4 + 1));
       if (vec_load_size == 3) vec_load_size = 1;
       const int n_tiles_in_tb = TB_DIM * vec_load_size;
 
       dim3 num_blocks;
-      if (rowwise) {
+      if (row_layout) {
         num_blocks = dim3(DIVUP(num_tiles_k, n_tiles_in_tb), num_tiles_m, input->num_tensors);
       } else {
         num_blocks =
@@ -2600,12 +2615,12 @@ void swizzle_grouped_scaling_factors(const GroupedTensor* input, GroupedTensor* 
       }
       const int slm_size = n_tiles_in_tb * SF_TILE_DIM_M * SF_TILE_DIM_K * sizeof(int8_t);
 
-      const int original_M = static_cast<int>(rowwise ? first_dim : last_dim);
-      const int original_K = static_cast<int>(DIVUP(k, static_cast<size_t>(MXFP8_BLOCK_SIZE)));
+      const int original_M = static_cast<int>(m);
+      const int original_K = static_cast<int>(scale_k);
       const void* input_ptr = rowwise ? input->scale_inv.dptr : input->columnwise_scale_inv.dptr;
       void* output_ptr = rowwise ? output->scale_inv.dptr : output->columnwise_scale_inv.dptr;
 
-      if (rowwise) {
+      if (row_layout) {
         TRANSFORMER_ENGINE_VECTORIZED_LOAD_INTEGER_TYPE_SWITCH(vec_load_size, LType, {
           NVTE_CHECK_CUDA(cudaFuncSetAttribute(
               grouped_swizzle_row_scaling_uniform_shape_kernel<LType, SF_TILE_DIM_M, SF_TILE_DIM_K>,
@@ -2669,8 +2684,8 @@ void swizzle_grouped_scaling_factors(const GroupedTensor* input, GroupedTensor* 
 
       grouped_swizzle_scaling_variable_shape_kernel<SF_TILE_DIM_M, SF_TILE_DIM_K>
           <<<num_blocks, block_size, dynamic_smem_size, stream>>>(
-              input_ptr, output_ptr, m_array, k_array, num_tensors, rowwise, scale_elem_size,
-              common_m, common_k);
+              input_ptr, output_ptr, m_array, k_array, num_tensors, rowwise, rowwise || nvfp4,
+              scale_block_size, scale_elem_size, common_m, common_k);
 
       NVTE_CHECK_CUDA(cudaGetLastError());
     };

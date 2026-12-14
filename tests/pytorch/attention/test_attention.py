@@ -1879,6 +1879,31 @@ def test_dpa_d256(dtype, model_configs, model, qkv_layout):
     test_dot_product_attention(dtype, model_configs, model, False, qkv_layout, False, False)
 
 
+# Head dims in (256, 512] run on SM100/SM103 with cuDNN frontend 1.35.0 or newer, in BSHD, SBHD
+# and THD layouts, including packed ones.
+model_configs_d512 = {
+    # test: ModelConfig(b, sq, hq, dqk)
+    "d512_no_mask": ModelConfig(2, 512, 16, 512),
+    "d512_causal_gqa": ModelConfig(2, 1024, 16, 512, num_gqa_groups=4, attn_mask_type="causal"),
+    "d512_causal_bottom_right": ModelConfig(
+        2, 512, 16, 512, max_seqlen_kv=1024, attn_mask_type="causal_bottom_right"
+    ),
+}
+
+
+@pytest.mark.skipif(
+    device_compute_capability not in ((10, 0), (10, 3)),
+    reason="cuDNN FusedAttention head_dim=512 is Blackwell server (SM100/SM103) only.",
+)
+@pytest.mark.parametrize("dtype", param_types)
+@pytest.mark.parametrize("model_configs", [model_configs_d512])
+@pytest.mark.parametrize("model", model_configs_d512.keys())
+@pytest.mark.parametrize("qkv_layout", ["sbhd_sbhd_sbhd", "bshd_bs2hd", "thd_thd_thd", "thd_t2hd"])
+def test_dpa_d512(dtype, model_configs, model, qkv_layout):
+    """Test DotProductAttention with head_dim=512 on Blackwell"""
+    test_dot_product_attention(dtype, model_configs, model, False, qkv_layout, False, False)
+
+
 model_configs_fa4_mla = {
     # test: ModelConfig(b, sq, hq, dqk, head_dim_v=dv)
     "fa4_mla_1": ModelConfig(4, 128, 16, 128, head_dim_v=64),

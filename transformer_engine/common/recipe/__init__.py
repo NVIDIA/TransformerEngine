@@ -534,8 +534,8 @@ class NVFP4BlockScaling(Recipe):
              If set to `True`, activations and gradients are quantized to
              row-scaled NVFP4, where the per-tensor ``amax`` is replaced by one
              ``amax`` per tensor row (rowwise) and per tensor column
-             (columnwise). Sequence parallelism, Userbuffers communication
-             overlap, and ``te.ops.GroupedLinear`` are not supported.
+             (columnwise). Sequence parallelism and Userbuffers communication
+             overlap are not supported.
     row_scaled_weight : bool, default = False
              If set to `True`, weights are quantized to row-scaled NVFP4.
              Requires ``disable_2d_quantization=True`` and BF16 weights with
