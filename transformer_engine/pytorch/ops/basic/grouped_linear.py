@@ -1707,6 +1707,15 @@ class GroupedLinear(BasicOperation):
                     final_weight_grads[0] = main_grad
                     grad_weights = [main_grad[idx] for idx in range(num_groups)]
                     accumulate_into_main_grad = get_accumulate_flag_in_param(weights[0])
+                elif is_dist_weight and callable(getattr(weights[0], "grad_buffer", None)):
+                    wgrad_buf = view_main_grad_as_grouped_buffer(
+                        weights[0].grad_buffer(),
+                        num_groups,
+                        weight_shape,
+                        label="GroupedLinear weight",
+                    )
+                    final_weight_grads[0] = wgrad_buf
+                    grad_weights = [wgrad_buf[idx] for idx in range(num_groups)]
                 else:
                     final_weight_grads[0] = torch.empty(
                         grouped_shape, dtype=weight_grad_dtype(weights, ctx.dtype), device=device
@@ -1718,6 +1727,10 @@ class GroupedLinear(BasicOperation):
                         get_main_grad_from_param(w, op_label="GroupedLinear") for w in weights
                     ]
                     accumulate_into_main_grad = get_accumulate_flag_in_param(weights[0])
+                elif is_dist_weight and all(
+                    callable(getattr(w, "grad_buffer", None)) for w in weights
+                ):
+                    grad_weights = [w.grad_buffer() for w in weights]
                 else:
                     grad_weights_packed = torch.empty(
                         grouped_shape,
@@ -1980,7 +1993,7 @@ class GroupedLinear(BasicOperation):
         # Can be a GroupedTensor or list of tensors based on single_grouped_weight.
         if ctx.weight_requires_grad:
             if self.single_grouped_weight:
-                if self._accumulate_into_main_grad:
+                if self._accumulate_into_main_grad and not is_dist_weight:
                     # Main-grad fusion: GEMM writes directly into ``main_grad``.
                     # ``overwrite_main_grad`` only flips the GEMM's
                     # ``accumulate`` flag.
@@ -1995,6 +2008,19 @@ class GroupedLinear(BasicOperation):
                         dtype=main_grad.dtype,
                     )
                     accumulate_into_main_grad = get_accumulate_flag_in_param(weights[0])
+                elif is_dist_weight and callable(getattr(weights[0], "grad_buffer", None)):
+                    wgrad_buf = view_main_grad_as_grouped_buffer(
+                        weights[0].grad_buffer(),
+                        num_groups,
+                        weight_shape,
+                        label="GroupedLinear weight",
+                    )
+                    grouped_wgrad = GroupedTensor.make_grouped_tensor_from_rowwise_data(
+                        num_tensors=num_groups,
+                        tensor_shape=weight_shape,
+                        rowwise_data=wgrad_buf.view(-1),
+                        dtype=wgrad_buf.dtype,
+                    )
                 else:
                     grouped_wgrad = GroupedTensor.make_grouped_tensor_with_shapes(
                         num_tensors=num_groups,
@@ -2012,6 +2038,10 @@ class GroupedLinear(BasicOperation):
                         get_main_grad_from_param(w, op_label="GroupedLinear") for w in weights
                     ]
                     accumulate_into_main_grad = get_accumulate_flag_in_param(weights[0])
+                elif is_dist_weight and all(
+                    callable(getattr(w, "grad_buffer", None)) for w in weights
+                ):
+                    final_weight_grads = [w.grad_buffer() for w in weights]
                 else:
                     final_weight_grads = [
                         torch.empty(

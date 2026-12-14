@@ -868,7 +868,7 @@ def _prepare_weight_grad(fc_op, ctx, dtype, device, label=""):
     if fc_op.single_grouped_weight:
         weight_grads = [None]
         if ctx.weight_requires_grad:
-            if fc_op._accumulate_into_main_grad:
+            if fc_op._accumulate_into_main_grad and not is_dist_weight:
                 # Main-grad fusion: GEMM writes directly into ``main_grad``.
                 # ``overwrite_main_grad`` only flips the GEMM's ``accumulate``
                 # flag (overwrite vs. accumulate); it does not change the
@@ -884,6 +884,16 @@ def _prepare_weight_grad(fc_op, ctx, dtype, device, label=""):
                     dtype=main_grad.dtype,
                 )
                 accumulate_into_main_grad = get_accumulate_flag_in_param(weights[0])
+            elif is_dist_weight and callable(getattr(weights[0], "grad_buffer", None)):
+                wgrad_buf = view_main_grad_as_grouped_buffer(
+                    weights[0].grad_buffer(), num_groups, weight_shape, label=f"{op_label} weight"
+                )
+                grouped_wgrad = GroupedTensor.make_grouped_tensor_from_rowwise_data(
+                    num_tensors=num_groups,
+                    tensor_shape=weight_shape,
+                    rowwise_data=wgrad_buf,
+                    dtype=wgrad_buf.dtype,
+                )
             else:
                 wgrad_dtype = weight_grad_dtype(weights, dtype)
                 grouped_wgrad = GroupedTensor.make_grouped_tensor_from_rowwise_data(
@@ -899,13 +909,16 @@ def _prepare_weight_grad(fc_op, ctx, dtype, device, label=""):
     else:
         weight_grads = [None] * num_groups
         if ctx.weight_requires_grad:
-            # Distributed weight: the GEMM produces full-sized wgrads but main_grad is sharded,
-            # so use a full-sized scratch buffer (the reduce-scatter below lands it in main_grad).
+            # Distributed weight: the GEMM produces full-sized wgrads while main_grad is sharded.
+            # Write directly into each weight's grad_buffer() (e.g. a symmetric RS send slot)
+            # when provided to avoid an extra scratch allocation and D2D copy during finalize.
             if fc_op._accumulate_into_main_grad and not is_dist_weight:
                 weight_grads = [
                     get_main_grad_from_param(weight, op_label=op_label) for weight in weights
                 ]
                 accumulate_into_main_grad = get_accumulate_flag_in_param(weights[0])
+            elif is_dist_weight and all(callable(getattr(w, "grad_buffer", None)) for w in weights):
+                weight_grads = [w.grad_buffer() for w in weights]
             else:
                 wgrad_packed = torch.empty(
                     num_groups,

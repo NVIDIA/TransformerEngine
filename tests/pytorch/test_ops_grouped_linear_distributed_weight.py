@@ -293,3 +293,62 @@ def test_ops_grouped_linear_distributed_rowwise_mxfp8_weight(split_alignment):
     for i in range(num_gemms):
         ref_grad = getattr(reference, f"weight{i}").grad
         torch.testing.assert_close(getattr(op, f"weight{i}").main_grad.to(dtype), ref_grad)
+
+
+@pytest.mark.parametrize("num_gemms", [1, 2])
+def test_ops_grouped_linear_distributed_weight_uses_grad_buffer(num_gemms):
+    """When every distributed weight provides grad_buffer(), wgrad GEMM writes directly into it."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.manual_seed(0)
+    in_f, out_f, total_tokens = 32, 64, num_gemms * 8
+    dtype, device = torch.bfloat16, "cuda"
+
+    class _GradBufWeight(_FakeDistWeightPlain):
+        def finalize_group_grads(self, wgrads, **kwargs):
+            wl = list(wgrads) if isinstance(wgrads, (list, tuple)) else [wgrads]
+            self.finalized_ptrs = [g.data_ptr() for g in wl]
+            return super().finalize_group_grads(wgrads, **kwargs)
+
+        def grad_buffer(self):
+            self.grad_buffer_calls += 1
+            return self.wgrad_scratch
+
+    op = te.ops.GroupedLinear(num_gemms, in_f, out_f, bias=False, device=device, dtype=dtype)
+    reference = te.ops.GroupedLinear(num_gemms, in_f, out_f, bias=False, device=device, dtype=dtype)
+    reference.load_state_dict(op.state_dict())
+
+    shards = []
+    for i in range(num_gemms):
+        shard = _GradBufWeight(getattr(op, f"weight{i}").data)
+        shard.main_grad = torch.zeros((out_f, in_f), dtype=torch.float32, device=device)
+        shard.wgrad_scratch = torch.empty((out_f, in_f), dtype=torch.float32, device=device)
+        shard.grad_buffer_calls = 0
+        shard.grad_added_to_main_grad = False
+        setattr(op, f"weight{i}", shard)
+        shards.append(shard)
+    leader = shards[0]
+    leader.calls = {"fwd": 0, "bwd": 0, "finalize": 0}
+    leader.wgrad_dtypes = []
+    leader.finalized_ptrs = []
+    leader._group = shards
+
+    split_sizes = torch.full(
+        (num_gemms,), total_tokens // num_gemms, dtype=torch.int64, device=device
+    )
+    x = torch.randn(total_tokens, in_f, dtype=dtype, device=device, requires_grad=True)
+    ref_x = x.detach().clone().requires_grad_(True)
+
+    op(x, split_sizes).sum().backward()
+    reference(ref_x, split_sizes).sum().backward()
+
+    assert leader.calls["finalize"] == 1
+    assert [w.grad_buffer_calls for w in shards] == [1] * num_gemms
+    assert leader.finalized_ptrs == [w.wgrad_scratch.data_ptr() for w in shards]
+    for i in range(num_gemms):
+        torch.testing.assert_close(
+            getattr(op, f"weight{i}").main_grad.to(dtype),
+            getattr(reference, f"weight{i}").grad,
+            rtol=1e-2,
+            atol=1e-2,
+        )
