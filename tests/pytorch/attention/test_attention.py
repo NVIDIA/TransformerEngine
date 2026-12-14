@@ -4499,6 +4499,56 @@ def test_dpa_fp8_diffuse_attention_after_scale_update(recipe_type, monkeypatch):
 
 
 @pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
+@pytest.mark.parametrize("recipe_type", [recipe.DelayedScaling, recipe.Float8CurrentScaling])
+@pytest.mark.parametrize("kv_length", [131072, 524288])
+def test_dpa_fp8_diffuse_attention_value_gradient(recipe_type, kv_length, monkeypatch):
+    """Long, uniform attention should distribute the value gradient over every key."""
+    monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
+    monkeypatch.setenv("NVTE_FP8_DPA_BWD", "1")
+    monkeypatch.setitem(_attention_backends, "backend_selection_requires_update", True)
+
+    q_length, heads, kv_heads, head_dim = 128, 4, 2, 128
+    fp8_recipe = recipe_type(fp8_dpa=True)
+    _, _, use_fused_attention, _, _, _ = get_attention_backend(
+        AttentionParams(
+            batch_size=1,
+            num_heads=heads,
+            num_gqa_groups=kv_heads,
+            max_seqlen_q=q_length,
+            max_seqlen_kv=kv_length,
+            head_dim_qk=head_dim,
+            head_dim_v=head_dim,
+            qkv_dtype=torch.float8_e4m3fn,
+            nominal_dtype=torch.bfloat16,
+            qkv_layout="bshd_bshd_bshd",
+            fp8=True,
+            fp8_meta={"recipe": fp8_recipe},
+            deterministic=_deterministic,
+            requires_backward=True,
+        )
+    )
+    if not use_fused_attention:
+        pytest.skip("cuDNN per-tensor FP8 forward and fused backward are unavailable")
+
+    dpa = DotProductAttention(
+        heads, head_dim, num_gqa_groups=kv_heads, qkv_format="bshd", attn_mask_type="no_mask"
+    )
+    q = torch.ones((1, q_length, heads, head_dim), dtype=torch.bfloat16, device="cuda")
+    k = torch.ones((1, kv_length, kv_heads, head_dim), dtype=q.dtype, device=q.device)
+    v = torch.zeros_like(k, requires_grad=True)
+    with autocast(recipe=fp8_recipe):
+        out = dpa(q, k, v)
+    assert _attention_backends["fused_attention_backend"] == FusedAttnBackend.FP8
+
+    (dv,) = torch.autograd.grad(out, v, torch.ones_like(out))
+    # Each KV head receives 1 / kv_length from every query in its head group.
+    expected = dv.new_full((), q_length * (heads // kv_heads) / kv_length)
+    torch.testing.assert_close(dv, expected.expand_as(dv), rtol=0.01, atol=0)
+
+
+@pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
 @pytest.mark.parametrize("dtype", param_types_fp8_vs_f16)
 @pytest.mark.parametrize("model", model_configs_fp8_vs_f16.keys())
 @pytest.mark.parametrize("qkv_layout", qkv_layout_fp8_vs_f16)

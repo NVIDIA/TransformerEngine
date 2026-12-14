@@ -431,7 +431,7 @@ class FusedAttentionParams:
     o_dtype: DType = DType.kBFloat16
     do_dtype: DType = DType.kBFloat16
     dqkv_dtype: DType = DType.kBFloat16
-    # Model precision for backward when NVTE_FP8_DPA_BWD=0.
+    # Model precision when FP8 backward is disabled.
     nominal_dtype: Optional[DType] = None
 
     # tensor layouts
@@ -470,6 +470,8 @@ class FusedAttentionParams:
     # None preserves the training-mode default for direct support queries.
     requires_backward: Optional[bool] = None
     bias_stride: Optional[Tuple[int, int, int, int]] = None
+    # Context-parallel step queries use the full KV length to choose backward precision.
+    global_max_seqlen_kv: Optional[int] = None
 
 
 class _NoOpLogger:
@@ -1685,6 +1687,7 @@ def get_attention_backend(
             "head_dim_v": head_dim_v,
             "max_seqlen_q": max_seqlen_q,
             "max_seqlen_kv": max_seqlen_kv,
+            "global_max_seqlen_kv": max_seqlen_kv if context_parallel else None,
             "num_tokens_q": num_tokens_q,
             "num_tokens_kv": num_tokens_kv,
             "num_pages_k": num_pages_k,

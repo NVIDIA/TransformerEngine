@@ -19,6 +19,7 @@ from transformer_engine.pytorch.utils import (
 from transformer_engine.pytorch.cpp_extensions.fused_attn import (
     fused_attn_fwd,
     fused_attn_bwd,
+    use_fp8_attention_backward,
 )
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 from transformer_engine.pytorch.tensor.float8_tensor import Float8Tensor
@@ -1624,6 +1625,7 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
         # add NVTX range
         nvtx_label = "transformer_engine.AttnFuncWithCPAndKVP2P.forward"
         nvtx_range_push(f"{nvtx_label}")
+        global_max_seqlen_kv = max_seqlen_kv
 
         # set up CP groups for cp_comm_type = {'p2p', 'a2a+p2p'}
         cp_group_a2a = None
@@ -1682,14 +1684,15 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
         fwd_nominal_dtype = q.dtype
         is_input_fp8 = isinstance(q, QuantizedTensorStorage)
         is_output_fp8 = fp8_output
-        _use_fp8_dpa_bwd = bool(int(os.getenv("NVTE_FP8_DPA_BWD", "1")))
-        is_bwd_fp8 = fp8 and _use_fp8_dpa_bwd
         # recipe passed in through autocast or set by NVTE_DPA_FP8_RECIPE;
         # may be different from fp8_meta["recipe"]
         fp8_recipe = FP8GlobalStateManager.get_fp8_recipe()
         if fp8_meta is not None and fp8_meta.get("local_recipes", None) is not None:
             fp8_recipe = fp8_meta["local_recipes"][0]
         _reject_custom_recipe_under_cp(fp8, fp8_recipe)
+        is_bwd_fp8 = fp8 and use_fp8_attention_backward(
+            global_max_seqlen_kv, dropout_p, mxfp8=fp8_recipe.mxfp8()
+        )
         (
             QKV_quantizer,
             O_quantizer,
@@ -3283,6 +3286,7 @@ class AttnFuncWithCPAndKVAllGather(torch.autograd.Function):
     ):
         # pylint: disable=missing-function-docstring
         nvtx_range_push("transformer_engine.AttnFuncWithCPAndKVAllGather.forward")
+        global_max_seqlen_kv = max_seqlen_kv
 
         cp_size = get_distributed_world_size(cp_group)
         rank = get_distributed_rank(cp_group)
@@ -3402,12 +3406,13 @@ class AttnFuncWithCPAndKVAllGather(torch.autograd.Function):
         ), "q, k, v must be of the same class, e.g. torch.Tensor or QuantizedTensorStorage."
         is_input_fp8 = isinstance(q, QuantizedTensorStorage)
         is_output_fp8 = fp8_output
-        _use_fp8_dpa_bwd = bool(int(os.getenv("NVTE_FP8_DPA_BWD", "1")))
-        is_bwd_fp8 = fp8 and _use_fp8_dpa_bwd
         fp8_recipe = FP8GlobalStateManager.get_fp8_recipe()
         if fp8_meta is not None and fp8_meta.get("local_recipes", None) is not None:
             fp8_recipe = fp8_meta["local_recipes"][0]
         _reject_custom_recipe_under_cp(fp8, fp8_recipe)
+        is_bwd_fp8 = fp8 and use_fp8_attention_backward(
+            global_max_seqlen_kv, dropout_p, mxfp8=fp8_recipe.mxfp8()
+        )
         (
             QKV_quantizer,
             O_quantizer,
@@ -4688,14 +4693,15 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
         ), "q, k, v must be of the same class, e.g. torch.Tensor or QuantizedTensorStorage."
         is_input_fp8 = isinstance(q, QuantizedTensorStorage)
         is_output_fp8 = fp8_output
-        _use_fp8_dpa_bwd = bool(int(os.getenv("NVTE_FP8_DPA_BWD", "1")))
-        is_bwd_fp8 = fp8 and _use_fp8_dpa_bwd
         # recipe passed in through autocast or set by NVTE_DPA_FP8_RECIPE;
         # may be different from fp8_meta["recipe"]
         fp8_recipe = FP8GlobalStateManager.get_fp8_recipe()
         if fp8_meta is not None and fp8_meta.get("local_recipes", None) is not None:
             fp8_recipe = fp8_meta["local_recipes"][0]
         _reject_custom_recipe_under_cp(fp8, fp8_recipe)
+        is_bwd_fp8 = fp8 and use_fp8_attention_backward(
+            max_seqlen_kv, dropout_p, mxfp8=fp8_recipe.mxfp8()
+        )
 
         fwd_nominal_dtype = q.dtype
         fused_attn_backend = None

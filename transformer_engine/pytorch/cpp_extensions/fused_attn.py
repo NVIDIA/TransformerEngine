@@ -469,10 +469,26 @@ def _normalize(params):
     return p
 
 
+def use_fp8_attention_backward(max_seqlen_kv: int, dropout: float, *, mxfp8: bool) -> bool:
+    """Select FP8 backward when the recipe and KV length allow it."""
+    # Backward quantizes normalized probabilities with the bounded S scale.
+    # For diffuse attention, that scale times 1 / max_seqlen_kv should stay
+    # within the normal range of E4M3, whose smallest normal value is 2**-6.
+    max_e4m3_seqlen = Format.E4M3.value.max_fwd * (1.0 - dropout) * 2**6
+    return bool(int(os.getenv("NVTE_FP8_DPA_BWD", "1"))) and (
+        mxfp8 or max_seqlen_kv <= max_e4m3_seqlen
+    )
+
+
 def _backward_config(config):
     """Match the precision and layout saved by FusedAttnFunc for backward."""
-    if DType.cast(config.qkv_dtype) in (DType.kFloat8E4M3, DType.kFloat8E5M2) and not int(
-        os.getenv("NVTE_FP8_DPA_BWD", "1")
+    if DType.cast(config.qkv_dtype) in (
+        DType.kFloat8E4M3,
+        DType.kFloat8E5M2,
+    ) and not use_fp8_attention_backward(
+        config.global_max_seqlen_kv or config.max_seqlen_kv,
+        config.dropout if config.is_training else 0.0,
+        mxfp8=config.scaling_mode == tex.NVTEScalingMode.NVTE_MXFP8_1D_SCALING,
     ):
         # FusedAttnFunc saves model-precision Q/K/V and O for this backward.
         # The gradient layout records the inputs' layout before FP8 quantization.

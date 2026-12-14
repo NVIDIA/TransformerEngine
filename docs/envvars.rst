@@ -290,6 +290,9 @@ FP8 Configuration
    :Type: ``int`` (0 or 1)
    :Default: ``1``
    :Description: When FP8 attention is enabled in PyTorch or JAX, control whether the backward pass also uses FP8. ``1`` = FP8 forward and backward, ``0`` = FP8 forward and FP16/BF16 backward.
+      PyTorch cuDNN per-tensor FP8 attention uses FP16/BF16 backward when the full
+      KV sequence length exceeds :math:`28672(1-p)`, where :math:`p` is the effective
+      dropout probability, to protect value gradients in diffuse attention.
 
 .. envvar:: NVTE_DPA_FP8CS_O_in_F16
 
@@ -298,8 +301,8 @@ FP8 Configuration
    :Description: For current-scaled FP8 attention in PyTorch, control the precision
       of the forward output tensor consumed by the backward pass. ``1`` = use FP16/BF16
       output in backward, ``0`` = quantize it to FP8. This option does not affect MXFP8
-      attention or FP16/BF16 backward selected with ``NVTE_FP8_DPA_BWD=0``. JAX attention
-      does not support current tensor scaling and ignores this option.
+      attention or FP16/BF16 backward. JAX attention does not support current tensor
+      scaling and ignores this option.
 
 .. envvar:: NVTE_DPA_FP8_RECIPE
 
