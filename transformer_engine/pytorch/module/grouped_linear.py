@@ -1509,7 +1509,8 @@ class _GroupedLinear(torch.autograd.Function):
                 )
             else:
                 weight_quantizer = weight_quantizers[idx]
-                # FP8 per tensor quantization cant produce columnwise-only buffer. So we need both usages to be set in that case
+                # FP8 per tensor quantization cant produce columnwise-only buffer.
+                # So we need both usages to be set in that case
                 effective_rowwise = rowwise_usage or (
                     columnwise_usage
                     and isinstance(
