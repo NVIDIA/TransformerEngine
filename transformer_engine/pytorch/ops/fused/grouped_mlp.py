@@ -156,9 +156,9 @@ def _wrap_single_quantized_as_grouped(
     amax = getattr(quantized, "_amax_rowwise", None)
     columnwise_amax = getattr(quantized, "_amax_columnwise", None)
 
-    if split_sizes is None:
-        split_sizes = torch.full((1,), tensor.shape[0], dtype=torch.int64, device=tensor.device)
-    else:
+    # A single weight is uniform. Setting first_dims without tensor_offsets
+    # would incorrectly select the variable-size grouped swizzle in backward.
+    if split_sizes is not None:
         split_sizes = split_sizes.to(dtype=torch.int64, device=tensor.device)
 
     m_dim = tensor.shape[0]
