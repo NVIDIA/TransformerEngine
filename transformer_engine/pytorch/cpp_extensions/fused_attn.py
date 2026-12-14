@@ -123,12 +123,24 @@ def _descale(tensor, columnwise=False):
     return tensor._scale_inv
 
 
-def _softmax_fp8_scales(q, dropout, device):
+_SOFTMAX_FP8_SCALES_CACHE: dict = {}
+
+
+def _softmax_fp8_scales(q, s_quantizer, dropout, device):
     """Return theoretical FP8 scale and descale scalars for softmax probabilities."""
-    fp8_max = 448.0 if getattr(q, "_fp8_dtype", DType.kFloat8E4M3) == DType.kFloat8E4M3 else 57344.0
+    fp8_dtype = getattr(s_quantizer, "dtype", None)
+    if fp8_dtype is None:
+        fp8_dtype = getattr(q, "_fp8_dtype", DType.kFloat8E4M3)
+    fp8_max = 448.0 if fp8_dtype == DType.kFloat8E4M3 else 57344.0
     scale_val = fp8_max * (1.0 - dropout) if 0.0 < dropout < 1.0 else fp8_max
+    cache_key = (device, scale_val)
+    cached = _SOFTMAX_FP8_SCALES_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     scale = torch.full((1,), scale_val, dtype=torch.float32, device=device)
     descale = torch.full((1,), 1.0 / scale_val, dtype=torch.float32, device=device)
+    if not torch.cuda.is_current_stream_capturing():
+        _SOFTMAX_FP8_SCALES_CACHE[cache_key] = (scale, descale)
     return scale, descale
 
 
@@ -915,7 +927,9 @@ def fused_attn_fwd(
         if p["softmax_type"] != "vanilla":
             aux_ctx_tensors.append(p["softmax_offset"])
         if attn.fp8 and not attn.mxfp8:
-            scale_s, descale_s = _softmax_fp8_scales(p["q"], p["dropout"], attn.device)
+            scale_s, descale_s = _softmax_fp8_scales(
+                p["q"], p["s_quantizer"], p["dropout"], attn.device
+            )
             attn.scalar("scale_s", scale_s)
             attn.scalar("descale_s", descale_s)
             if isinstance(p["o_quantizer"], Float8Quantizer):
@@ -1124,7 +1138,9 @@ def fused_attn_bwd(
                         else torch.ones(1, dtype=torch.float32, device=attn.device)
                     ),
                 )
-                scale_s, descale_s = _softmax_fp8_scales(p["q"], p["dropout"], attn.device)
+                scale_s, descale_s = _softmax_fp8_scales(
+                    p["q"], p["s_quantizer"], p["dropout"], attn.device
+                )
                 attn.scalar("scale_s", scale_s)
                 attn.scalar("descale_s", descale_s)
                 dp_quantizer = p["dp_quantizer"]

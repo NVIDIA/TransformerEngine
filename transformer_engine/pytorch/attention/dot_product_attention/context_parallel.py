@@ -4217,6 +4217,27 @@ class AttnFuncWithCPAndKVAllGather(torch.autograd.Function):
             if ctx.load_balancing_strategy is CPLoadBalancingStrategy.NO_LOAD_BALANCE
             else [rank, 2 * cp_size - rank - 1]
         )
+        num_local_chunks = len(local_seq_chunk_ids)
+        amax_per_step = None
+        dP_quantizer_per_step = [None for _ in range(num_local_chunks)]
+        dQKV_quantizer_per_step = [None for _ in range(num_local_chunks)]
+        if ctx.fp8 and ctx.use_fused_attention:
+            amax_per_step = torch.zeros((2, num_local_chunks), dtype=torch.float32, device=q.device)
+            for chunk_idx in range(num_local_chunks):
+                dP_quantizer_per_step[chunk_idx] = (
+                    ctx.dP_quantizer.copy() if ctx.dP_quantizer is not None else None
+                )
+                dQKV_quantizer_per_step[chunk_idx] = (
+                    ctx.dQKV_quantizer.copy() if ctx.dQKV_quantizer is not None else None
+                )
+                if isinstance(ctx.dP_quantizer, Float8Quantizer):
+                    dP_quantizer_per_step[chunk_idx].amax = amax_per_step[0][chunk_idx].reshape(
+                        (1,)
+                    )
+                if isinstance(ctx.dQKV_quantizer, Float8Quantizer):
+                    dQKV_quantizer_per_step[chunk_idx].amax = amax_per_step[1][chunk_idx].reshape(
+                        (1,)
+                    )
         for i in range(len(local_seq_chunk_ids) + 1):
             if i < len(local_seq_chunk_ids):
                 # FA3 uses internal per-call workspace. Consecutive AG per-step
@@ -4289,8 +4310,8 @@ class AttnFuncWithCPAndKVAllGather(torch.autograd.Function):
                         if ctx.fp8:
                             fused_attn_backend = FusedAttnBackend["FP8"]
                             fp8_meta_kwargs["s_quantizer"] = ctx.S_quantizer
-                            fp8_meta_kwargs["dp_quantizer"] = ctx.dP_quantizer
-                            fp8_meta_kwargs["dqkv_quantizer"] = ctx.dQKV_quantizer
+                            fp8_meta_kwargs["dp_quantizer"] = dP_quantizer_per_step[i]
+                            fp8_meta_kwargs["dqkv_quantizer"] = dQKV_quantizer_per_step[i]
                             # FP8DS or (FP8CS+not _dpa_fp8_cs_o_in_f16): q/k/v/o/do all in FP8
                             # FP8CS+_dpa_fp8_cs_o_in_f16: q/k/v/do in FP8, o in f16
                             # MXFP8: q/k/v/do all in MXFP8, o/do_f16 in F16
@@ -4519,6 +4540,15 @@ class AttnFuncWithCPAndKVAllGather(torch.autograd.Function):
                             flash_attn_streams[i - 1].record_event(dkv_update_done)
 
         torch.cuda.current_stream().wait_stream(ctx.cp_stream)
+        if ctx.fp8 and ctx.use_fused_attention and amax_per_step is not None:
+            if isinstance(ctx.dP_quantizer, Float8Quantizer) or isinstance(
+                ctx.dQKV_quantizer, Float8Quantizer
+            ):
+                amax_cp_bwd = amax_per_step.amax(dim=1)
+                if isinstance(ctx.dP_quantizer, Float8Quantizer):
+                    ctx.dP_quantizer.amax.copy_(amax_cp_bwd[0])
+                if isinstance(ctx.dQKV_quantizer, Float8Quantizer):
+                    ctx.dQKV_quantizer.amax.copy_(amax_cp_bwd[1])
 
         if ctx.qkv_format == "thd":
             # Reorder dK/dV from sequence order back to dual-chunk CP rank order,

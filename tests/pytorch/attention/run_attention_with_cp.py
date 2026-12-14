@@ -1173,8 +1173,103 @@ def run_dpa_with_cp(
             pass
 
 
+def run_cp_fp8_no_grad_and_dp_scale_update(
+    cp_comm_type="p2p",
+    scaling_mode="delayed",
+    deterministic="False",
+    log_level=logging.WARNING,
+):
+    """Verify CP FP8 DPA under torch.no_grad() preserves backward scale updates across chunks."""
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+
+    logging.root.setLevel(log_level)
+    os.environ["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] = "0" if deterministic == "True" else "1"
+    os.environ["NVTE_FP8_DPA_BWD"] = "1"
+    os.environ["NVTE_DPA_FP8CS_O_in_F16"] = "0"
+    os.environ["NVTE_FLASH_ATTN"] = "0"
+    os.environ["NVTE_FUSED_ATTN"] = "1"
+    os.environ["NVTE_UNFUSED_ATTN"] = "0"
+
+    rank = int(os.getenv("RANK", "0"))
+    world_size = int(os.getenv("WORLD_SIZE", "1"))
+    _pool_managed_pg = os.getenv("NVTE_CP_POOL_PG", "0") == "1"
+    if dist.is_initialized():
+        world_size = dist.get_world_size()
+        rank = dist.get_rank()
+    else:
+        torch.cuda.set_device(rank % torch.cuda.device_count())
+        dist.init_process_group(backend="nccl", world_size=world_size, rank=rank)
+
+    _reusing_pool_groups = _pool_managed_pg and _pool_cp_comm_group is not None
+    cp_comm_group = (
+        _pool_cp_comm_group
+        if _reusing_pool_groups
+        else dist.new_group(range(world_size), backend="nccl")
+    )
+    cp_stream = torch.cuda.Stream()
+
+    try:
+        fp8_recipe = (
+            Float8CurrentScaling(fp8_format=Format.E4M3, fp8_dpa=True)
+            if scaling_mode == "current"
+            else DelayedScaling(
+                fp8_format=Format.HYBRID,
+                amax_history_len=1,
+                amax_compute_algo="most_recent",
+                fp8_dpa=True,
+            )
+        )
+        dpa_eval = DotProductAttention(8, 128, qkv_format="bshd", attn_mask_type="causal").cuda()
+        dpa_train = DotProductAttention(8, 128, qkv_format="bshd", attn_mask_type="causal").cuda()
+        cp_ranks = list(range(world_size))
+        for mod in (dpa_eval, dpa_train):
+            mod.set_context_parallel_group(
+                cp_comm_group, cp_ranks, cp_stream, cp_comm_type=cp_comm_type
+            )
+
+        torch.manual_seed(123 + rank)
+        q = torch.randn(1, 256, 8, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        k = torch.randn(1, 256, 8, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        v = torch.randn(1, 256, 8, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        # Chunk 0 uses 50x upstream grad while chunk 1 uses 1e-3x upstream grad.
+        do = torch.randn(1, 256, 8 * 128, device="cuda", dtype=torch.bfloat16)
+        do[:, :128].mul_(50.0)
+        do[:, 128:].mul_(1e-3)
+
+        with autocast(enabled=True, recipe=fp8_recipe, amax_reduction_group=cp_comm_group):
+            with torch.no_grad():
+                _ = dpa_eval(q, k, v)
+            assert FP8GlobalStateManager.quantization_state.is_first_fp8_module
+            out = dpa_train(q, k, v)
+            assert not FP8GlobalStateManager.quantization_state.is_first_fp8_module
+        out.backward(do)
+
+        bwd_state = dpa_train.fp8_meta["scaling_bwd"]
+        assert not torch.all(bwd_state.scale == 1.0)
+        if cp_comm_type == "all_gather":
+            # Updated dP scale = fp8_max / max(chunk0_amax, chunk1_amax). If chunk 1 (1e-3x) had
+            # overwritten chunk 0 (50x), every updated scale would exceed 1e5 instead of < 5e3.
+            non_unit = bwd_state.scale[bwd_state.scale != 1.0]
+            assert non_unit.numel() > 0 and float(non_unit.min().item()) < 5000.0, bwd_state.scale
+    finally:
+        os.environ.pop("NVTE_UNFUSED_ATTN", None)
+        if not _reusing_pool_groups and cp_comm_group is not None:
+            try:
+                dist.destroy_process_group(cp_comm_group)
+            except Exception:
+                pass
+        if not _pool_managed_pg:
+            try:
+                dist.destroy_process_group()
+            except Exception:
+                pass
+
+
 def main(**kwargs):
-    run_dpa_with_cp(**kwargs)
+    if kwargs.pop("test_case", None) == "fp8_no_grad_scale_update":
+        run_cp_fp8_no_grad_and_dp_scale_update(**kwargs)
+    else:
+        run_dpa_with_cp(**kwargs)
 
 
 if __name__ == "__main__":
