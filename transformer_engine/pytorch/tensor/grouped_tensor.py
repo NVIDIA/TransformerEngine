@@ -242,6 +242,7 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
             dtype = src.dtype if dtype is None else dtype
             device = src.device if device is None else device
             storage = src.copy()
+            converted_buffers = {}
             for name, value in vars(storage).items():
                 if not isinstance(value, torch.Tensor):
                     continue
@@ -256,34 +257,34 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
                     if name in ("rowwise_data", "columnwise_data") and src.quantizer is None
                     else value.dtype
                 )
-                setattr(storage, name, torch.ops.aten._to_copy.default(value, **buffer_kwargs))
-            return type(src)(
-                shape=storage.logical_shape,
+                buffer_key = (
+                    value.device,
+                    value.data_ptr()
+                    if value.numel() > 0 and value.device.type != "meta"
+                    else id(value),
+                    tuple(value.shape),
+                    value.stride(),
+                    value.dtype,
+                    buffer_kwargs["dtype"],
+                )
+                if buffer_key not in converted_buffers:
+                    converted_buffers[buffer_key] = torch.ops.aten._to_copy.default(
+                        value, **buffer_kwargs
+                    )
+                setattr(storage, name, converted_buffers[buffer_key])
+            storage.fake_dtype = dtype
+            out = torch.Tensor._make_wrapper_subclass(
+                type(src),
+                tuple(src.shape),
+                strides=tuple(src.stride()),
+                storage_offset=src.storage_offset(),
                 dtype=dtype,
-                num_tensors=storage.num_tensors,
-                shapes=storage.tensor_shapes,
-                quantizer=storage.quantizer,
-                data=storage.rowwise_data,
-                columnwise_data=storage.columnwise_data,
-                scale_inv=storage.scale_inv,
-                columnwise_scale_inv=storage.columnwise_scale_inv,
-                amax=storage.amax,
-                columnwise_amax=storage.columnwise_amax,
-                scale=storage.scale,
-                first_dims=storage.first_dims,
-                last_dims=storage.last_dims,
-                tensor_offsets=storage.tensor_offsets,
-                offsets=storage.offsets,
-                scale_inv_offsets=storage.scale_inv_offsets,
-                columnwise_scale_inv_offsets=storage.columnwise_scale_inv_offsets,
-                with_gemm_swizzled_scales=storage._with_gemm_swizzled_scales,
-                row_scaled_nvfp4=storage.row_scaled_nvfp4,
-                nvfp4_use_4over6=storage.nvfp4_use_4over6,
-                nvfp4_e4m3_max=storage.nvfp4_e4m3_max,
-                scale_inv_dtype=storage._scale_inv_dtype,
-                stride=tuple(src.stride()),
+                layout=src.layout,
+                device=device,
                 requires_grad=False,
             )
+            out.__dict__.update(vars(storage))
+            return out
 
         # Parameter construction calls detach()/alias-like paths.
         if func in (torch.ops.aten.detach.default, torch.ops.aten.alias.default):
