@@ -12,6 +12,7 @@ import warnings
 
 import transformer_engine.common.recipe
 import transformer_engine.pytorch as te
+import transformer_engine.pytorch.quantization as quantization
 from transformer_engine.pytorch import (
     Float8BlockQuantizer,
     MXFP8Quantizer,
@@ -56,6 +57,37 @@ fp8_block_scaling_available, reason_for_no_fp8_block_scaling = te.is_fp8_block_s
     return_reason=True
 )
 fp4_available, reason_for_no_fp4 = te.is_nvfp4_available(return_reason=True)
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+def test_autocast_reuse_after_failed_entry(monkeypatch):
+    monkeypatch.setattr(FP8GlobalStateManager, "quantization_state", quantization.FP8GlobalState())
+    original_check = quantization.check_recipe_support
+    fail_next_check = True
+
+    def fail_once(recipe):
+        nonlocal fail_next_check
+        if fail_next_check:
+            fail_next_check = False
+            raise RuntimeError("recipe validation failed")
+        original_check(recipe)
+
+    monkeypatch.setattr(quantization, "check_recipe_support", fail_once)
+    context = te.autocast(recipe=Float8CurrentScaling())
+    with te.autocast(enabled=False, calibrating=True, recipe=Float8CurrentScaling()):
+        saved_state = FP8GlobalStateManager.get_autocast_state()
+        saved_depth = FP8GlobalStateManager.quantization_state.autocast_depth
+        with pytest.raises(RuntimeError, match="recipe validation failed"):
+            with context:
+                pytest.fail("Autocast body ran after failed validation")
+        assert FP8GlobalStateManager.get_autocast_state() == saved_state
+        assert FP8GlobalStateManager.quantization_state.autocast_depth == saved_depth
+
+        with context:
+            assert FP8GlobalStateManager.is_fp8_enabled()
+            assert FP8GlobalStateManager.quantization_state.autocast_depth == saved_depth + 1
+        assert FP8GlobalStateManager.get_autocast_state() == saved_state
+        assert FP8GlobalStateManager.quantization_state.autocast_depth == saved_depth
 
 
 # FP8 per tensor delayed scaling
@@ -626,7 +658,7 @@ def test_nvfp4_row_scaled_quantizer_roles(
             QuantizerRole(module_type="linear", tensor_type="grad_input"),
         ],
     ).make_quantizers()
-    assert [q.row_scaled_nvfp4 for q in backward_quantizers] == [False, False]
+    assert [q.row_scaled_nvfp4 for q in backward_quantizers] == [True, True]
     assert [q.nvfp4_use_4over6 for q in backward_quantizers] == [False, False]
     assert [q.nvfp4_e4m3_max for q in backward_quantizers] == [0, 0]
     assert [q.nvfp4_4over6_err_mode for q in backward_quantizers] == [nvfp4_4over6_err_mode] * 2
@@ -658,6 +690,82 @@ def test_nvfp4_row_scaled_quantizer_roles(
         True,
         True,
     ]
+
+
+@pytest.mark.skipif(not fp4_available, reason=reason_for_no_fp4)
+@pytest.mark.parametrize("row_scaled_activation", [False, True], ids=["act", "row_scaled_act"])
+@pytest.mark.parametrize("row_scaled_weight", [False, True], ids=["w", "row_scaled_w"])
+@pytest.mark.parametrize("disable_2d_quantization", [False, True], ids=["2d", "1d"])
+def test_nvfp4_row_scaled_weight_quantizer_roles(
+    row_scaled_activation, row_scaled_weight, disable_2d_quantization
+):
+    if row_scaled_weight and not disable_2d_quantization:
+        with pytest.raises(ValueError, match="2D quantization"):
+            NVFP4BlockScaling(row_scaled_weight=True, disable_2d_quantization=False)
+        return
+    recipe = NVFP4BlockScaling(
+        row_scaled_activation=row_scaled_activation,
+        row_scaled_weight=row_scaled_weight,
+        disable_2d_quantization=disable_2d_quantization,
+    )
+    weight_quantizer, input_quantizer = NVFP4BlockScalingRecipeState(
+        recipe,
+        mode="forward",
+        num_quantizers=2,
+        roles=[
+            QuantizerRole(module_type="linear", tensor_type="weight"),
+            QuantizerRole(module_type="linear", tensor_type="input"),
+        ],
+    ).make_quantizers()
+    assert weight_quantizer.row_scaled_nvfp4 == row_scaled_weight
+    assert weight_quantizer.with_2d_quantization == (not disable_2d_quantization)
+    assert input_quantizer.row_scaled_nvfp4 == row_scaled_activation
+
+
+@pytest.mark.skipif(not fp4_available, reason=reason_for_no_fp4)
+@pytest.mark.parametrize("module_type", ["linear", "grouped_linear"])
+def test_nvfp4_row_scaled_weight_primary_weights(module_type):
+    from transformer_engine.pytorch.tensor.utils import quantize_master_weights
+
+    recipe = NVFP4BlockScaling(row_scaled_weight=True, disable_2d_quantization=True)
+    in_features, out_features = 256, 256
+    m_splits = [128, 128]
+
+    def make_module():
+        if module_type == "linear":
+            return Linear(in_features, out_features, bias=False, params_dtype=torch.bfloat16)
+        return GroupedLinear(
+            len(m_splits), in_features, out_features, bias=False, params_dtype=torch.bfloat16
+        )
+
+    def run(module, inp):
+        inp = inp.detach().clone().requires_grad_()
+        with te.autocast(enabled=True, recipe=recipe):
+            out = module(inp) if module_type == "linear" else module(inp, m_splits)
+        out.backward(torch.ones_like(out))
+        return out, inp.grad, [p.grad for p in module.parameters()]
+
+    with quantized_model_init(enabled=True, recipe=recipe, preserve_high_precision_init_val=True):
+        module = make_module().cuda()
+    ref_module = make_module().cuda()
+    with torch.no_grad():
+        for param, ref_param in zip(module.parameters(), ref_module.parameters()):
+            assert isinstance(param, te.NVFP4Tensor)
+            assert param._row_scaled_nvfp4
+            ref_param.copy_(param.get_high_precision_init_val())
+
+    inp = torch.randn(sum(m_splits), in_features, dtype=torch.bfloat16, device="cuda")
+    out, dgrad, wgrads = run(module, inp)
+    ref_out, ref_dgrad, ref_wgrads = run(ref_module, inp)
+    torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+    torch.testing.assert_close(dgrad, ref_dgrad, rtol=0, atol=0)
+    for wgrad, ref_wgrad in zip(wgrads, ref_wgrads):
+        torch.testing.assert_close(wgrad, ref_wgrad, rtol=0, atol=0)
+
+    weight = next(module.parameters())
+    master_weight = weight.get_high_precision_init_val().cuda().float().reshape(-1)
+    with pytest.raises(ValueError, match="2D quantization"):
+        quantize_master_weights([weight], [master_weight], [0], group=None)
 
 
 @pytest.mark.skipif(not fp4_available, reason=reason_for_no_fp4)
@@ -824,13 +932,19 @@ def test_fp8_recipe_unpickle_rebuilds_missing_quant_params(recipe):
     assert restored.fp8_quant_bwd_grad.power_2_scale == recipe.fp8_quant_bwd_grad.power_2_scale
 
 
+def _disable_low_precision_support(monkeypatch):
+    for check in (
+        "check_fp8_support",
+        "check_fp8_block_scaling_support",
+        "check_mxfp8_support",
+        "check_nvfp4_support",
+    ):
+        monkeypatch.setattr(quantization, check, lambda: (False, "FP8 hardware unavailable"))
+
+
 def test_custom_autocast_without_fp8_hardware(monkeypatch):
     monkeypatch.setattr(FP8GlobalStateManager, "quantization_state", FP8GlobalState())
-    monkeypatch.setattr(
-        FP8GlobalStateManager,
-        "is_fp8_available",
-        classmethod(lambda cls: (False, "FP8 hardware unavailable")),
-    )
+    _disable_low_precision_support(monkeypatch)
 
     def factory(role):
         pytest.fail("Autocast must not call the quantizer factory to inspect its requirements")
@@ -855,12 +969,8 @@ def test_custom_autocast_without_fp8_hardware(monkeypatch):
 )
 def test_builtin_autocast_still_requires_fp8_hardware(recipe, monkeypatch):
     monkeypatch.setattr(FP8GlobalStateManager, "quantization_state", FP8GlobalState())
-    monkeypatch.setattr(
-        FP8GlobalStateManager,
-        "is_fp8_available",
-        classmethod(lambda cls: (False, "FP8 hardware unavailable")),
-    )
-    with pytest.raises(AssertionError, match="FP8 hardware unavailable"):
+    _disable_low_precision_support(monkeypatch)
+    with pytest.raises(RuntimeError, match="FP8 hardware unavailable"):
         FP8GlobalStateManager.autocast_enter(enabled=True, fp8_recipe=recipe)
 
 

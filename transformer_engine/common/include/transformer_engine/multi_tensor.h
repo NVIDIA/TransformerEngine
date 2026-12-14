@@ -11,6 +11,10 @@
 #ifndef TRANSFORMER_ENGINE_MULTI_TENSOR_H_
 #define TRANSFORMER_ENGINE_MULTI_TENSOR_H_
 
+#include <cuda_runtime_api.h>
+#include <stdbool.h>
+#include <stddef.h>
+
 #include "transformer_engine.h"
 
 #ifdef __cplusplus
@@ -37,7 +41,7 @@ extern "C" {
 void nvte_multi_tensor_l2norm_cuda(int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists,
                                    const size_t num_tensor_lists, const size_t num_tensors_per_list,
                                    NVTETensor output, NVTETensor output_per_tensor, NVTETensor ret,
-                                   NVTETensor ret_per_tensor, int per_tensor,
+                                   NVTETensor ret_per_tensor, bool per_tensor,
                                    int max_chunks_per_tensor, cudaStream_t stream);
 
 /*!  \brief Computes L2 norm for a list of tensors after unscaling.
@@ -65,7 +69,7 @@ void nvte_multi_tensor_unscale_l2norm_cuda(int chunk_size, NVTETensor noop_flag,
                                            const size_t num_tensors_per_list, NVTETensor output,
                                            NVTETensor output_per_tensor, NVTETensor ret,
                                            NVTETensor ret_per_tensor, NVTETensor inv_scale,
-                                           int per_tensor, int max_chunks_per_tensor,
+                                           bool per_tensor, int max_chunks_per_tensor,
                                            cudaStream_t stream);
 
 /*!  \brief Compute and apply gradient update to parameters for Adam optimizer.
@@ -91,7 +95,7 @@ void nvte_multi_tensor_adam_cuda(int chunk_size, NVTETensor noop_flag, NVTETenso
                                  const size_t num_tensor_lists, const size_t num_tensors_per_list,
                                  const float lr, const float beta1, const float beta2,
                                  const float epsilon, const int step, const int mode,
-                                 const int bias_correction, const float weight_decay,
+                                 const bool bias_correction, const float weight_decay,
                                  cudaStream_t stream);
 
 /*!  \brief Compute and apply gradient update to parameters for Adam optimizer
@@ -117,7 +121,7 @@ void nvte_multi_tensor_adam_cuda(int chunk_size, NVTETensor noop_flag, NVTETenso
 void nvte_multi_tensor_adam_param_remainder_cuda(
     int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists, const size_t num_tensor_lists,
     const size_t num_tensors_per_list, const float lr, const float beta1, const float beta2,
-    const float epsilon, const int step, const int mode, const int bias_correction,
+    const float epsilon, const int step, const int mode, const bool bias_correction,
     const float weight_decay, cudaStream_t stream);
 
 /*!  \brief Compute and apply gradient update to parameters for Adam optimizer
@@ -145,7 +149,7 @@ void nvte_multi_tensor_adam_fp8_cuda(int chunk_size, NVTETensor noop_flag,
                                      NVTETensor **tensor_lists, const size_t num_tensor_lists,
                                      const size_t num_tensors_per_list, const float lr,
                                      const float beta1, const float beta2, const float epsilon,
-                                     const int step, const int mode, const int bias_correction,
+                                     const int step, const int mode, const bool bias_correction,
                                      const float weight_decay, const NVTEDType fp8_dtype,
                                      cudaStream_t stream);
 
@@ -173,7 +177,7 @@ void nvte_multi_tensor_adam_fp8_cuda(int chunk_size, NVTETensor noop_flag,
 void nvte_multi_tensor_adam_capturable_cuda(
     int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists, const size_t num_tensor_lists,
     const size_t num_tensors_per_list, NVTETensor lr, const float beta1, const float beta2,
-    const float epsilon, NVTETensor step, const int mode, const int bias_correction,
+    const float epsilon, NVTETensor step, const int mode, const bool bias_correction,
     const float weight_decay, NVTETensor inv_scale, cudaStream_t stream);
 
 /*!  \brief Compute and apply gradient update to parameters for Adam optimizer
@@ -200,7 +204,7 @@ void nvte_multi_tensor_adam_capturable_cuda(
 void nvte_multi_tensor_adam_capturable_master_cuda(
     int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists, const size_t num_tensor_lists,
     const size_t num_tensors_per_list, NVTETensor lr, const float beta1, const float beta2,
-    const float epsilon, NVTETensor step, const int mode, const int bias_correction,
+    const float epsilon, NVTETensor step, const int mode, const bool bias_correction,
     const float weight_decay, NVTETensor inv_scale, cudaStream_t stream);
 
 /*!  \brief Compute and apply gradient update to parameters for SGD optimizer.
@@ -224,8 +228,8 @@ void nvte_multi_tensor_adam_capturable_master_cuda(
  */
 void nvte_multi_tensor_sgd_cuda(int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists,
                                 const size_t num_tensor_lists, const size_t num_tensors_per_list,
-                                float wd, float momentum, float dampening, float lr, int nesterov,
-                                int first_run, int wd_after_momentum, float scale,
+                                float wd, float momentum, float dampening, float lr, bool nesterov,
+                                bool first_run, bool wd_after_momentum, float scale,
                                 cudaStream_t stream);
 
 /*!  \brief Check overflow and scale a list of tensors.
@@ -279,7 +283,7 @@ void nvte_multi_tensor_compute_scale_and_scale_inv_cuda(int chunk_size, NVTETens
                                                         NVTETensor **tensor_lists,
                                                         const size_t num_tensor_lists,
                                                         const size_t num_tensors_per_list,
-                                                        float max_fp8, int force_pow_2_scales,
+                                                        float max_fp8, bool force_pow_2_scales,
                                                         float epsilon, cudaStream_t stream);
 
 /*!  \brief Compute E8M0 scale_inv for a list of tensors.
@@ -304,7 +308,7 @@ void nvte_multi_tensor_compute_scale_inv_e8m0_cuda(int chunk_size, NVTETensor **
  *  For each tensor split, compute the maximum absolute value (amax)
  *  and populate the amax buffers of the corresponding output tensor.
  *  All output tensors must have the same tensor format, and the
- *  tensor format determines which amaxes are computed.
+ *  tensor format determines which amaxes are computed. Split lengths reside on the host.
  *
  *  \param[in]      input            Input tensor.
  *  \param[in,out]  outputs          Array of output tensors. Only amax buffers are updated.
@@ -312,10 +316,24 @@ void nvte_multi_tensor_compute_scale_inv_e8m0_cuda(int chunk_size, NVTETensor **
  *  \param[in]      num_tensors      Number of tensor splits.
  *  \param[in]      stream           CUDA stream used for the operation.
  */
-void nvte_group_amax(const NVTETensor input, NVTETensor *outputs, const size_t *split_sections,
-                     size_t num_tensors, cudaStream_t stream);
+void nvte_group_amax_host_split(const NVTETensor input, NVTETensor *outputs,
+                                const size_t *split_sections, size_t num_tensors,
+                                cudaStream_t stream);
 
-/*! \brief Graph-safe variant of nvte_group_amax for grouped tensors.
+/*! \brief Deprecated alias for nvte_group_amax_host_split.
+ *
+ *  \deprecated Use nvte_group_amax_host_split instead.
+ */
+static inline void nvte_group_amax(const NVTETensor input, NVTETensor *outputs,
+                                   const size_t *split_sections, size_t num_tensors,
+                                   cudaStream_t stream) {
+  nvte_group_amax_host_split(input, outputs, split_sections, num_tensors, stream);
+}
+
+/*! \brief Graph-safe variant of nvte_group_amax_host_split for grouped tensors.
+ *
+ *  \deprecated Standalone grouped amax entry. Use nvte_group_quantize instead where
+ *              supported.
  *
  *  This function is experimental and the API is not stable.
  *

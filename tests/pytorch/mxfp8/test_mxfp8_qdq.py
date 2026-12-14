@@ -6,6 +6,7 @@
 
 import pytest
 import torch
+from transformer_engine.pytorch import DType
 from transformer_engine.pytorch.custom_recipes.qdq import MXFP8QDQQuantizer
 import transformer_engine_torch as tex
 
@@ -309,13 +310,13 @@ def test_hybrid_backward_source(source):
     x = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
     q = HybridQuantizer(
         rowwise_quantizer=operand("fused"),
-        columnwise_quantizer=MXFP8Quantizer(tex.DType.kFloat8E4M3),
+        columnwise_quantizer=MXFP8Quantizer(DType.kFloat8E4M3),
         columnwise_source=source,
     )
     y = q(x)
     decoded = operand("reference")(x).dequantize()
     torch.testing.assert_close(y._rowwise_storage.dequantize(), decoded, rtol=0, atol=0)
-    native = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=False, columnwise=True)
+    native = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=False, columnwise=True)
     expected = native(x if source == "original" else decoded)
     for name in ("_columnwise_data", "_columnwise_scale_inv"):
         assert torch.equal(getattr(y._columnwise_storage, name), getattr(expected, name))

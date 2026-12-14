@@ -30,7 +30,7 @@ from transformer_engine.pytorch.custom_recipes.reference_nvfp4 import (
 )
 from transformer_engine.pytorch.tensor.nvfp4_tensor import NVFP4Quantizer
 from transformer_engine.pytorch.tensor.identity_tensor import IdentityQuantizer
-from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+from transformer_engine.pytorch import quantization
 from transformer_engine.pytorch.module import _split_quantization
 
 pytestmark = pytest.mark.skipif(
@@ -310,9 +310,7 @@ def test_qdq_main_modules_amp(module_type, compute_dtype, source_dtype, fp32_par
 def test_portable_full_qdq_recipe(fmt, grouped, monkeypatch):
     """QDQ operands use BF16 GEMMs without requiring native FP8 hardware."""
     monkeypatch.setattr(
-        FP8GlobalStateManager,
-        "is_fp8_available",
-        classmethod(lambda cls: (False, "FP8 hardware unavailable")),
+        quantization, "check_fp8_support", lambda: (False, "FP8 hardware unavailable")
     )
 
     def factory(role):

@@ -35,14 +35,49 @@ void reset_tensor_data(transformer_engine::TensorWrapper &tensor, bool rowwise, 
   }
 }
 
-bool is_empty_grouped_tensor_param(const NVTEBasicTensor &t) {
-  if (t.data_ptr == nullptr) {
-    return true;
+bool is_empty_grouped_tensor_param(const GroupedTensorWrapper &input) {
+  const auto logical_shape = input.logical_shape();
+  for (size_t dimension = 0; dimension < logical_shape.ndim; ++dimension) {
+    if (logical_shape.data[dimension] == 0) {
+      return true;
+    }
   }
-  return t.shape.ndim == 1 && t.shape.data[0] == 0;
+  return false;
+}
+
+NVTEShape padded_scale_shape_for_gemm(NVTEShape shape, NVTEScalingMode scaling_mode, bool rowwise) {
+  if (shape.ndim != 2) return shape;
+  const bool scales_are_row_major = rowwise || scaling_mode == NVTE_NVFP4_1D_SCALING;
+  if (scales_are_row_major) {
+    shape.data[0] = DIVUP_TO_MULTIPLE(shape.data[0], 128);
+    shape.data[1] = DIVUP_TO_MULTIPLE(shape.data[1], 4);
+  } else {
+    shape.data[0] = DIVUP_TO_MULTIPLE(shape.data[0], 4);
+    shape.data[1] = DIVUP_TO_MULTIPLE(shape.data[1], 128);
+  }
+  return shape;
 }
 
 }  // namespace
+
+void set_compact_tensor_data(TensorWrapper &view, const TensorWrapper &tensor, bool rowwise,
+                             void *scales) {
+  if (rowwise) {
+    const auto data = tensor.get_rowwise_data();
+    const auto scale_inv = tensor.get_rowwise_scale_inv();
+    const auto amax = tensor.get_amax();
+    view.set_rowwise_data(data.data_ptr, static_cast<DType>(data.dtype), data.shape)
+        .set_rowwise_scale_inv(scales, static_cast<DType>(scale_inv.dtype), scale_inv.shape)
+        .set_amax(amax.data_ptr, static_cast<DType>(amax.dtype), amax.shape);
+  } else {
+    const auto data = tensor.get_columnwise_data();
+    const auto scale_inv = tensor.get_columnwise_scale_inv();
+    const auto amax = tensor.get_columnwise_amax();
+    view.set_columnwise_data(data.data_ptr, static_cast<DType>(data.dtype), data.shape)
+        .set_columnwise_scale_inv(scales, static_cast<DType>(scale_inv.dtype), scale_inv.shape)
+        .set_columnwise_amax(amax.data_ptr, static_cast<DType>(amax.dtype), amax.shape);
+  }
+}
 
 std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> swizzle_scales_for_gemm(
     transformer_engine::TensorWrapper &tensor, bool rowwise_usage, bool columnwise_usage) {
@@ -50,6 +85,7 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> swizzle_scales_
   const auto scaling_mode = tensor.scaling_mode();
   switch (scaling_mode) {
     case NVTE_MXFP8_1D_SCALING:
+    case NVTE_MXFP4_1D_SCALING:
     case NVTE_NVFP4_1D_SCALING:
       // Tensor format requires scale swizzling
       break;
@@ -78,8 +114,9 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> swizzle_scales_
     const auto scales_dtype = static_cast<DType>(input_scales_nvte.dtype);
 
     // Allocate buffer for swizzled scales (uint8, like all quantizer allocations)
-    const NVTEShape output_scales_shape = input_scales_shape;
-    rowwise_scales_pyt = allocateSpace(input_scales_shape, DType::kByte, false);
+    const NVTEShape output_scales_shape =
+        padded_scale_shape_for_gemm(input_scales_shape, scaling_mode, /*rowwise=*/true);
+    rowwise_scales_pyt = allocateSpace(output_scales_shape, DType::kByte, false);
     void *output_scales_dptr = getDataPtr(*rowwise_scales_pyt);
 
     // Initialize TE tensors with scales
@@ -111,8 +148,9 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> swizzle_scales_
     const auto scales_dtype = static_cast<DType>(input_scales_nvte.dtype);
 
     // Allocate buffer for swizzled scales (uint8, like all quantizer allocations)
-    const NVTEShape output_scales_shape = input_scales_shape;
-    columnwise_scales_pyt = allocateSpace(input_scales_shape, DType::kByte, false);
+    const NVTEShape output_scales_shape =
+        padded_scale_shape_for_gemm(input_scales_shape, scaling_mode, /*rowwise=*/false);
+    columnwise_scales_pyt = allocateSpace(output_scales_shape, DType::kByte, false);
     void *output_scales_dptr = getDataPtr(*columnwise_scales_pyt);
 
     // Initialize TE tensors with scales
@@ -161,6 +199,7 @@ std::optional<at::Tensor> multi_tensor_swizzle_scales_for_gemm_impl(
   // Return early if scale swizzling is not required
   switch (scaling_mode) {
     case NVTE_MXFP8_1D_SCALING:
+    case NVTE_MXFP4_1D_SCALING:
     case NVTE_NVFP4_1D_SCALING:
       // Tensor format requires scale swizzling
       break;
@@ -186,16 +225,19 @@ std::optional<at::Tensor> multi_tensor_swizzle_scales_for_gemm_impl(
   // Determine buffer size needed for swizzled scales
   std::vector<size_t> output_scales_offsets;
   output_scales_offsets.reserve(tensors_needing_swizzle.size());
+  std::vector<NVTEShape> output_scales_shapes;
+  output_scales_shapes.reserve(tensors_needing_swizzle.size());
   size_t output_scales_bytes = 0;
   for (auto &tensor : tensors_needing_swizzle) {
     const auto scales_nvte =
         (rowwise_usage ? tensor->get_rowwise_scale_inv() : tensor->get_columnwise_scale_inv());
-    const auto &shape = scales_nvte.shape;
+    const auto shape = padded_scale_shape_for_gemm(scales_nvte.shape, scaling_mode, rowwise_usage);
     const auto dtype = static_cast<DType>(scales_nvte.dtype);
     const auto dtype_bits = transformer_engine::pytorch::typeToNumBits(dtype);
     const auto size = product(shape, 0, shape.ndim);
     output_scales_bytes = roundup(output_scales_bytes, 16);  // align to 16B
     output_scales_offsets.push_back(output_scales_bytes);
+    output_scales_shapes.push_back(shape);
     output_scales_bytes += ceildiv(size * dtype_bits, 8);
   }
 
@@ -214,45 +256,43 @@ std::optional<at::Tensor> multi_tensor_swizzle_scales_for_gemm_impl(
   auto set_param = [](NVTETensor t, NVTETensorParam param, void *dptr,
                       transformer_engine::DType dtype, const NVTEShape &shape) {
     NVTEBasicTensor data{dptr, static_cast<NVTEDType>(dtype), shape};
-    nvte_set_tensor_param_v2(t, param, &data, sizeof(data));
+    nvte_set_tensor_param(t, param, &data, sizeof(data));
   };
 
   // Cache output scale dtype/shape per tensor so we can update the
   // source TensorWrappers without re-reading from the output NVTETensors.
   std::vector<transformer_engine::DType> output_scales_dtypes(n_swizzle);
-  std::vector<NVTEShape> output_scales_shapes(n_swizzle);
-
   for (size_t i = 0; i < n_swizzle; ++i) {
     auto &tensor = *tensors_needing_swizzle[i];
     const uint8_t swizzled_flag = 1;
-    nvte_set_tensor_param_v2(outputs_nvte[i], kNVTEWithGEMMSwizzledScales, &swizzled_flag,
-                             sizeof(swizzled_flag));
+    nvte_set_tensor_param(outputs_nvte[i], kNVTEWithGEMMSwizzledScales, &swizzled_flag,
+                          sizeof(swizzled_flag));
     if (rowwise_usage) {
       const auto data_nvte = tensor.get_rowwise_data();
       const auto scales_nvte = tensor.get_rowwise_scale_inv();
       const auto data_dtype = static_cast<transformer_engine::DType>(data_nvte.dtype);
       const auto scales_dtype = static_cast<transformer_engine::DType>(scales_nvte.dtype);
       output_scales_dtypes[i] = scales_dtype;
-      output_scales_shapes[i] = scales_nvte.shape;
       set_param(inputs_nvte[i], kNVTERowwiseData, nullptr, data_dtype, data_nvte.shape);
       set_param(inputs_nvte[i], kNVTERowwiseScaleInv, scales_nvte.data_ptr, scales_dtype,
                 scales_nvte.shape);
       set_param(outputs_nvte[i], kNVTERowwiseData, nullptr, data_dtype, data_nvte.shape);
       set_param(outputs_nvte[i], kNVTERowwiseScaleInv,
-                output_scales_dptr + output_scales_offsets[i], scales_dtype, scales_nvte.shape);
+                output_scales_dptr + output_scales_offsets[i], scales_dtype,
+                output_scales_shapes[i]);
     } else {
       const auto data_nvte = tensor.get_columnwise_data();
       const auto scales_nvte = tensor.get_columnwise_scale_inv();
       const auto data_dtype = static_cast<transformer_engine::DType>(data_nvte.dtype);
       const auto scales_dtype = static_cast<transformer_engine::DType>(scales_nvte.dtype);
       output_scales_dtypes[i] = scales_dtype;
-      output_scales_shapes[i] = scales_nvte.shape;
       set_param(inputs_nvte[i], kNVTEColumnwiseData, nullptr, data_dtype, data_nvte.shape);
       set_param(inputs_nvte[i], kNVTEColumnwiseScaleInv, scales_nvte.data_ptr, scales_dtype,
                 scales_nvte.shape);
       set_param(outputs_nvte[i], kNVTEColumnwiseData, nullptr, data_dtype, data_nvte.shape);
       set_param(outputs_nvte[i], kNVTEColumnwiseScaleInv,
-                output_scales_dptr + output_scales_offsets[i], scales_dtype, scales_nvte.shape);
+                output_scales_dptr + output_scales_offsets[i], scales_dtype,
+                output_scales_shapes[i]);
     }
   }
 
@@ -479,18 +519,22 @@ at::Tensor convert_grouped_block_scaling_to_mxfp8_tensor(GroupedTensorWrapper &i
 std::optional<SwizzledGroupedScales> maybe_swizzle_grouped_tensor(GroupedTensorWrapper &input,
                                                                   bool rowwise_usage,
                                                                   bool columnwise_usage) {
-  if (input.scaling_mode() != NVTE_MXFP8_1D_SCALING) {
+  const auto scaling_mode = input.scaling_mode();
+  if (scaling_mode != NVTE_MXFP8_1D_SCALING && scaling_mode != NVTE_NVFP4_1D_SCALING) {
     return std::nullopt;
   }
+  const auto row_scales = input.get_rowwise_scale_inv();
+  const auto col_scales = input.get_columnwise_scale_inv();
+  const bool empty_input = is_empty_grouped_tensor_param(input);
+  const bool swizzle_rowwise = rowwise_usage && !empty_input;
+  const bool swizzle_columnwise = columnwise_usage && !empty_input;
   if (input.get_with_gemm_swizzled_scales()) {
     return std::nullopt;
   }
-
-  const auto row_scales = input.get_rowwise_scale_inv();
-  const auto col_scales = input.get_columnwise_scale_inv();
-  const bool swizzle_rowwise = rowwise_usage && !is_empty_grouped_tensor_param(row_scales);
-  const bool swizzle_columnwise = columnwise_usage && !is_empty_grouped_tensor_param(col_scales);
   if (!swizzle_rowwise && !swizzle_columnwise) {
+    if (empty_input) {
+      input.set_with_gemm_swizzled_scales(true);
+    }
     return std::nullopt;
   }
 
@@ -534,7 +578,10 @@ std::optional<SwizzledGroupedScales> maybe_swizzle_grouped_tensor(GroupedTensorW
              "Grouped GEMM swizzle expects logical_shape with ndim >= 2.");
   const size_t per_tensor_first_dim = logical_shape_nvte.data[0] / num_tensors;
   const size_t per_tensor_last_dim = logical_shape_nvte.data[logical_shape_nvte.ndim - 1];
-  constexpr size_t kMxfp8BlockSize = 32;
+  const size_t scale_block_size = scaling_mode == NVTE_NVFP4_1D_SCALING ? 16 : 32;
+  // Python storage of sub-byte data is sized in bytes, while the grouped tensor checks
+  // count elements. The swizzle only reads scales, so describe the data by element count.
+  const std::vector<size_t> data_shape{product(logical_shape_nvte, 0, logical_shape_nvte.ndim)};
 
   const bool variable_shape = first_dims.data_ptr != nullptr || last_dims.data_ptr != nullptr;
 
@@ -554,33 +601,31 @@ std::optional<SwizzledGroupedScales> maybe_swizzle_grouped_tensor(GroupedTensorW
     const size_t m = rowwise ? per_tensor_first_dim : per_tensor_last_dim;
     const size_t k = rowwise ? per_tensor_last_dim : per_tensor_first_dim;
     const size_t padded_m = ceildiv(m, size_t{128}) * 128;
-    const size_t padded_k = ceildiv(ceildiv(k, kMxfp8BlockSize), size_t{4}) * 4;
+    const size_t padded_k = ceildiv(ceildiv(k, scale_block_size), size_t{4}) * 4;
     return std::vector<size_t>{num_tensors * padded_m, padded_k};
   };
 
   if (swizzle_rowwise) {
-    const auto data = input.get_rowwise_data();
-    const auto data_dtype = static_cast<DType>(data.dtype);
+    const auto data_dtype = static_cast<DType>(input.get_rowwise_data().dtype);
     const auto scales_dtype = static_cast<DType>(row_scales.dtype);
-    swizzle_input.set_rowwise_data(nullptr, data_dtype, data.shape);
+    swizzle_input.set_rowwise_data(nullptr, data_dtype, data_shape);
     swizzle_input.set_rowwise_scale_inv(row_scales.data_ptr, scales_dtype, row_scales.shape);
     const auto padded_shape = compute_padded_grouped_scale_shape(/*rowwise=*/true);
     rowwise_scales_pyt = allocateSpace(padded_shape, scales_dtype, false);
     NVTEShape padded_shape_nvte = nvte_make_shape(padded_shape.data(), padded_shape.size());
-    swizzle_output.set_rowwise_data(nullptr, data_dtype, data.shape);
+    swizzle_output.set_rowwise_data(nullptr, data_dtype, data_shape);
     swizzle_output.set_rowwise_scale_inv(getDataPtr(*rowwise_scales_pyt), scales_dtype,
                                          padded_shape_nvte);
   }
   if (swizzle_columnwise) {
-    const auto data = input.get_columnwise_data();
-    const auto data_dtype = static_cast<DType>(data.dtype);
+    const auto data_dtype = static_cast<DType>(input.get_columnwise_data().dtype);
     const auto scales_dtype = static_cast<DType>(col_scales.dtype);
-    swizzle_input.set_columnwise_data(nullptr, data_dtype, data.shape);
+    swizzle_input.set_columnwise_data(nullptr, data_dtype, data_shape);
     swizzle_input.set_columnwise_scale_inv(col_scales.data_ptr, scales_dtype, col_scales.shape);
     const auto padded_shape = compute_padded_grouped_scale_shape(/*rowwise=*/false);
     columnwise_scales_pyt = allocateSpace(padded_shape, scales_dtype, false);
     NVTEShape padded_shape_nvte = nvte_make_shape(padded_shape.data(), padded_shape.size());
-    swizzle_output.set_columnwise_data(nullptr, data_dtype, data.shape);
+    swizzle_output.set_columnwise_data(nullptr, data_dtype, data_shape);
     swizzle_output.set_columnwise_scale_inv(getDataPtr(*columnwise_scales_pyt), scales_dtype,
                                             padded_shape_nvte);
   }
@@ -624,8 +669,8 @@ void grouped_swizzle_for_gemm(py::handle &tensor, bool rowwise, bool columnwise)
     } else {
       tensor.attr("columnwise_scale_inv") = py::none();
     }
-    tensor.attr("_with_gemm_swizzled_scales") = py::cast(true);
   }
+  tensor.attr("_with_gemm_swizzled_scales") = py::cast(tensor_nvte.get_with_gemm_swizzled_scales());
 }
 
 namespace {
@@ -649,6 +694,7 @@ void inplace_multi_tensor_swizzle_scales_for_gemm_impl(std::vector<py::object> &
     if (i == 0) {
       switch (tw.scaling_mode()) {
         case NVTE_MXFP8_1D_SCALING:
+        case NVTE_MXFP4_1D_SCALING:
         case NVTE_NVFP4_1D_SCALING:
           break;
         case NVTE_INVALID_SCALING:
@@ -735,6 +781,7 @@ void inplace_swizzle_scale_for_gemm(py::handle &tensor) {
   const auto scaling_mode = tensor_nvte.scaling_mode();
   switch (scaling_mode) {
     case NVTE_MXFP8_1D_SCALING:
+    case NVTE_MXFP4_1D_SCALING:
     case NVTE_NVFP4_1D_SCALING:
       // Tensor format requires scale swizzling
       break;
@@ -764,6 +811,7 @@ void inplace_swizzle_scale_for_gemm(py::handle &tensor) {
   // Update Python tensor with swizzled scales
   switch (scaling_mode) {
     case NVTE_MXFP8_1D_SCALING:
+    case NVTE_MXFP4_1D_SCALING:
       if (has_rowwise_scales) {
         tensor.attr("_rowwise_scale_inv") = rowwise_scales;
       }

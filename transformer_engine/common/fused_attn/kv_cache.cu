@@ -296,7 +296,7 @@ void nvte_copy_to_kv_cache(NVTETensor new_k, NVTETensor new_v, NVTETensor k_cach
                            NVTETensor v_cache, NVTETensor page_table, NVTETensor cu_new_lens,
                            NVTETensor cu_cached_lens, NVTE_QKV_Format qkv_format, int b,
                            int max_ctx_len, int max_seq_len, int max_pages_per_seq,
-                           int is_non_paged, cudaStream_t stream) {
+                           bool is_non_paged, cudaStream_t stream) {
   NVTE_API_CALL(nvte_copy_to_kv_cache);
   using namespace transformer_engine;
 

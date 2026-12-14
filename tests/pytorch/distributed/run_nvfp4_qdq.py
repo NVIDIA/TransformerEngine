@@ -74,7 +74,7 @@ def run_high_precision_gather(mode, requantize):
     if mode == "nested_hp_row":
         row = HybridQuantizer(rowwise_quantizer=row, columnwise_quantizer=IdentityQuantizer())
     if mode == "native_column":
-        col = MXFP8Quantizer(tex.DType.kFloat8E4M3)
+        col = MXFP8Quantizer(te.DType.kFloat8E4M3)
     quantizer = HybridQuantizer(rowwise_quantizer=row, columnwise_quantizer=col)
     quantizer.internal = True
     quantizer.set_usage(rowwise=mode != "native_column", columnwise=mode == "native_column")

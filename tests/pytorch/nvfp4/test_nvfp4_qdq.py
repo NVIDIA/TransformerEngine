@@ -254,7 +254,7 @@ def test_ste_and_rng():
 
 
 def mx_value(x, *, columnwise=False):
-    q = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=not columnwise, columnwise=columnwise)
+    q = MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=not columnwise, columnwise=columnwise)
     return q(x).dequantize()
 
 

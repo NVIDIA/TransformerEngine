@@ -240,8 +240,9 @@ class NormalizationPlanRegistry {
   NormalizationPlanRegistry(const NormalizationPlanRegistry&) = delete;
   NormalizationPlanRegistry& operator=(const NormalizationPlanRegistry&) = delete;
 
-  std::unordered_map<TupleKeyType, std::unique_ptr<NormalizationPlanBase>, TupleHash>
-      normalizationPlanMap;
+  using PlanMap =
+      std::unordered_map<TupleKeyType, std::unique_ptr<NormalizationPlanBase>, TupleHash>;
+  std::unordered_map<int, PlanMap> normalizationPlanMaps;
 };
 
 using byte = uint8_t;

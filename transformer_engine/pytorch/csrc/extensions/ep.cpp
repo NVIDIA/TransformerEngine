@@ -190,8 +190,11 @@ bool ep_zero_copy_supported() {
 
 void ep_initialize(uintptr_t comm_ptr, const std::string& group_name, int64_t num_experts,
                    int64_t max_tokens_per_rank, int64_t max_recv_tokens_per_rank,
-                   int64_t hidden_dim, int64_t max_num_sms, pybind11::object max_token_dtype,
-                   bool zero_copy, int64_t num_topk, bool drop_on_overflow) {
+                   int64_t hidden_dim, pybind11::object max_token_dtype, bool zero_copy,
+                   int64_t num_topk, bool drop_on_overflow, bool deterministic,
+                   int64_t dispatch_fwd_num_sms, int64_t combine_fwd_num_sms,
+                   int64_t dispatch_bwd_num_sms, int64_t combine_bwd_num_sms,
+                   int64_t shuffle_num_sms, int64_t preprocess_num_sms) {
   NVTE_CHECK(!group_name.empty(), "group_name must be non-empty (used for symm-mem lookup)");
   NVTE_CHECK(comm_ptr != 0, "comm_ptr must be non-null (torch NCCL host comm pointer)");
   NVTE_CHECK(!g_ep_initialized, "ep_initialize called twice without ep_finalize");
@@ -207,11 +210,17 @@ void ep_initialize(uintptr_t comm_ptr, const std::string& group_name, int64_t nu
       .max_tokens_per_rank = static_cast<int>(max_tokens_per_rank),
       .max_recv_tokens_per_rank = static_cast<int>(max_recv_tokens_per_rank),
       .hidden_dim = static_cast<int>(hidden_dim),
-      .num_comm_sms = static_cast<int>(max_num_sms),
       .max_token_dtype = static_cast<NVTEDType>(GetTransformerEngineDType(torch_dtype)),
       .zero_copy = zero_copy ? 1 : 0,
       .num_topk = static_cast<int>(num_topk),
       .drop_on_overflow = drop_on_overflow ? 1 : 0,
+      .deterministic = deterministic ? 1 : 0,
+      .dispatch_fwd_num_sms = static_cast<int>(dispatch_fwd_num_sms),
+      .combine_fwd_num_sms = static_cast<int>(combine_fwd_num_sms),
+      .dispatch_bwd_num_sms = static_cast<int>(dispatch_bwd_num_sms),
+      .combine_bwd_num_sms = static_cast<int>(combine_bwd_num_sms),
+      .shuffle_num_sms = static_cast<int>(shuffle_num_sms),
+      .preprocess_num_sms = static_cast<int>(preprocess_num_sms),
   };
   // Release the GIL only around the native init. It must stay held while pybind11 casts
   // the ``max_token_dtype`` object above and destroys the by-value ``pybind11::object``
@@ -376,9 +385,9 @@ void ep_dispatch(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens,
     recv_tokens_win.scale_window = rsi_win.window;
     recv_tokens_win.scale_offset = rsi_win.offset;
   }
-  nvte_ep_dispatch_v2(handle_mem_te.data(), topk_idx_te.data(), tokens_te.data(), tokens_win,
-                      topk_w_te.data(), topk_w_win, recv_tokens_te.data(), recv_tokens_win,
-                      recv_topk_w_te.data(), recv_topk_w_win, &layer_cfg, stream);
+  nvte_ep_dispatch(handle_mem_te.data(), topk_idx_te.data(), tokens_te.data(), tokens_win,
+                   topk_w_te.data(), topk_w_win, recv_tokens_te.data(), recv_tokens_win,
+                   recv_topk_w_te.data(), recv_topk_w_win, &layer_cfg, stream);
 }
 
 namespace {
@@ -589,8 +598,8 @@ void ep_combine(at::Tensor handle_mem, at::Tensor expert_out, at::Tensor result,
   NVTECommWindow expert_out_win = maybe_make_window(expert_out);
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
                                   get_topk_idx_te_dtype(topk_idx_dtype));
-  nvte_ep_combine_v2(handle_mem_te.data(), expert_out_te.data(), expert_out_win, result_te.data(),
-                     &layer_cfg, stream);
+  nvte_ep_combine(handle_mem_te.data(), expert_out_te.data(), expert_out_win, result_te.data(),
+                  &layer_cfg, stream);
 }
 
 void ep_dispatch_bwd(at::Tensor handle_mem, at::Tensor grad, at::Tensor g_recv_topk_weights,
@@ -634,9 +643,9 @@ void ep_dispatch_bwd(at::Tensor handle_mem, at::Tensor grad, at::Tensor g_recv_t
   NVTECommWindow g_recv_w_win = maybe_make_window(g_recv_topk_weights);
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
                                   get_topk_idx_te_dtype(topk_idx_dtype));
-  nvte_ep_dispatch_bwd_v2(handle_mem_te.data(), grad_te.data(), grad_win, g_recv_w_te.data(),
-                          g_recv_w_win, grad_tokens_te.data(), grad_topk_w_te.data(), &layer_cfg,
-                          stream);
+  nvte_ep_dispatch_bwd(handle_mem_te.data(), grad_te.data(), grad_win, g_recv_w_te.data(),
+                       g_recv_w_win, grad_tokens_te.data(), grad_topk_w_te.data(), &layer_cfg,
+                       stream);
 }
 
 void ep_combine_bwd(at::Tensor handle_mem, at::Tensor grad, at::Tensor grad_expert_out,
@@ -708,8 +717,8 @@ void ep_combine_bwd(at::Tensor handle_mem, at::Tensor grad, at::Tensor grad_expe
   }
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
                                   get_topk_idx_te_dtype(topk_idx_dtype));
-  nvte_ep_combine_bwd_v2(handle_mem_te.data(), grad_te.data(), grad_win, grad_expert_out_te.data(),
-                         grad_expert_out_win, &layer_cfg, stream);
+  nvte_ep_combine_bwd(handle_mem_te.data(), grad_te.data(), grad_win, grad_expert_out_te.data(),
+                      grad_expert_out_win, &layer_cfg, stream);
 }
 
 void register_ep_bindings(pybind11::module_& m) {
@@ -718,8 +727,11 @@ void register_ep_bindings(pybind11::module_& m) {
         "Initialize the EP backend; borrows torch's NCCL comm pointed to by ``comm_ptr``.",
         py::arg("comm_ptr"), py::arg("group_name"), py::arg("num_experts"),
         py::arg("max_tokens_per_rank"), py::arg("max_recv_tokens_per_rank"), py::arg("hidden_dim"),
-        py::arg("max_num_sms") = 0, py::arg("max_token_dtype"), py::arg("zero_copy") = false,
-        py::arg("num_topk") = 0, py::arg("drop_on_overflow") = false);
+        py::arg("max_token_dtype"), py::arg("zero_copy") = false, py::arg("num_topk") = 0,
+        py::arg("drop_on_overflow") = false, py::arg("deterministic") = false,
+        py::arg("dispatch_fwd_num_sms") = 0, py::arg("combine_fwd_num_sms") = 0,
+        py::arg("dispatch_bwd_num_sms") = 0, py::arg("combine_bwd_num_sms") = 0,
+        py::arg("shuffle_num_sms") = 0, py::arg("preprocess_num_sms") = 0);
   m.def("ep_finalize", &ep_finalize, "Tear down the EP backend. Idempotent.",
         py::call_guard<py::gil_scoped_release>());
   m.def("ep_get_zero_copy", &ep_get_zero_copy, "Return the current EP zero-copy toggle state.");

@@ -18,6 +18,10 @@
 namespace transformer_engine {
 namespace pytorch {
 
+/*! \brief Borrow one data/amax orientation and substitute caller-owned compact scales. */
+void set_compact_tensor_data(TensorWrapper& view, const TensorWrapper& tensor, bool rowwise,
+                             void* scales);
+
 /*! \brief Convert tensor block scales into GEMM swizzled format.
  *
  *  The returned swizzled scales should be kept alive during the GEMM.
@@ -39,7 +43,7 @@ std::optional<at::Tensor> multi_tensor_swizzle_scales_for_gemm_unchecked(
 using SwizzledGroupedScales = std::pair<std::optional<at::Tensor>, std::optional<at::Tensor>>;
 
 /*! \brief Swizzle grouped tensor scales for GEMM if needed.
- * Currently only works for MXFP8 1D scaling with uniform shapes.
+ * Currently only works for MXFP8 and NVFP4 1D scaling.
  *
  * \param[in,out] input           Grouped tensor whose scales to swizzle.
  * \param[in]     rowwise_usage   Whether rowwise scales are needed.
