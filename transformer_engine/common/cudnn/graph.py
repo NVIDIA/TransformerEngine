@@ -13,6 +13,7 @@ import os
 import sys
 import threading
 import time
+import weakref
 
 
 @dataclass
@@ -30,6 +31,7 @@ class GraphCache:
     def __init__(self):
         self.entries = {}
         self.lock = threading.RLock()
+        self._cleanup_registered = False
 
     def get(self, key, build, event=None):
         """Build once per key; None explicitly bypasses storage for mutable callbacks."""
@@ -43,10 +45,26 @@ class GraphCache:
             if event is not None:
                 event("MISS", key)
             entry = build()
+            if not self._cleanup_registered:
+                # Register after cuDNN loads so cached graphs are released before
+                # cuDNN's exit handlers and nanobind's leak check.
+                atexit.register(self._clear_at_exit, weakref.ref(self))
+                self._cleanup_registered = True
             self.entries[key] = entry
             if event is not None:
                 event("CACHE_GRAPH")
             return entry
+
+    @staticmethod
+    def _clear_at_exit(cache_ref):
+        cache = cache_ref()
+        # Give active cache operations time to finish while bounding the wait at exit.
+        if cache is None or not cache.lock.acquire(timeout=1.0):
+            return
+        try:
+            cache.entries.clear()
+        finally:
+            cache.lock.release()
 
     def compile(self, entry, compile_plan, *, serialize=False, event=None):
         """Publish compilation state only after all requested stages succeed."""

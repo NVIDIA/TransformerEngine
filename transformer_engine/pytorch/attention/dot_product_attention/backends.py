@@ -528,7 +528,7 @@ class UnfusedDotProductAttention(torch.nn.Module):
         fp8_meta: Optional[Dict[str, Any]] = None,
         quantizers=None,
         fp8_output: bool = False,
-    ) -> torch.Tensor:
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Unfused attention fprop"""
         assert (
             qkv_layout in QKVLayouts
@@ -1787,7 +1787,7 @@ def _fused_attn_forward_impl(
         # q, k, v:             torch.Tensor; dtype = torch.float16 or torch.bfloat16
         # q_fp8, k_fp8, v_fp8: Float8Tensor/MXFP8Tensor;
         #                      dtype = torch.float16 or torch.bfloat16
-        #                      fp8_dtype = tex.DType.kFloat8E4M3
+        #                      fp8_dtype = DType.kFloat8E4M3
         if is_input_fp8:
             q_fp8, k_fp8, v_fp8 = q, k, v
 
@@ -1819,7 +1819,7 @@ def _fused_attn_forward_impl(
 
         # out_:
         # DelayedScaling:       Float8Tensor; dtype = torch.float16 or torch.bfloat16
-        #                                     fp8_dtype = tex.DType.kFloat8E4M3
+        #                                     fp8_dtype = DType.kFloat8E4M3
         # Float8CurrentScaling: torch.Tensor; dtype = torch.float16 or torch.bfloat16
         # MXFP8BlockScaling:    torch.Tensor; dtype = torch.float16 or torch.bfloat16
         out_, aux_ctx_tensors, *_ = fused_attn_fwd(
@@ -1857,7 +1857,7 @@ def _fused_attn_forward_impl(
         )
 
         # out_fp8: Float8Tensor/MXFP8Tensor; dtype = torch.float16 or torch.bfloat16
-        #                        fp8_dtype = tex.DType.kFloat8E4M3
+        #                        fp8_dtype = DType.kFloat8E4M3
         # out:     torch.Tensor; dtype = torch.float16 or torch.bfloat16
         out_fp8 = out_
         out_f16 = out_
@@ -2165,7 +2165,7 @@ def _fused_attn_backward_impl(
     d_out = args.grad_output
     # d_out:     torch.Tensor; dtype = torch.float16 or torch.bfloat16
     # d_out_fp8: Float8Tensor; dtype = torch.float16 or torch.bfloat16
-    #                          fp8_dtype = tex.DType.kFloat8E5M2
+    #                          fp8_dtype = DType.kFloat8E5M2
     if not isinstance(d_out, QuantizedTensorStorage) and not args.use_FAv2_bwd:
         d_out = d_out.contiguous()
     d_out_fp8 = None
@@ -2260,20 +2260,20 @@ def _fused_attn_backward_impl(
 
                 # DelayedScaling/Float8CurrentScaling/MXFP8BlockScaling:
                 #   q_fp8, k_fp8, v_fp8:        Float8Tensor/MXFP8Tensor; dtype = torch.float16 or torch.bfloat16,
-                #                               fp8_dtype = tex.DType.kFloat8E4M3
+                #                               fp8_dtype = DType.kFloat8E4M3
                 #   d_out_fp8:                  Float8Tensor/MXFP8Tensor; dtype = torch.float16 or torch.bfloat16
-                #                               fp8_dtype = tex.DType.kFloat8E5M2
+                #                               fp8_dtype = DType.kFloat8E5M2
                 # DelayedScaling:
                 #   out_:                       Float8Tensor; dtype = torch.float16 or torch.bfloat16
-                #                               fp8_dtype = tex.DType.kFloat8E4M3
+                #                               fp8_dtype = DType.kFloat8E4M3
                 #   dq_, dk_, dv_:              Float8Tensor; dtype = torch.float16 or torch.bfloat16
-                #                               fp8_dtype = tex.DType.kFloat8E5M2
+                #                               fp8_dtype = DType.kFloat8E5M2
                 # Float8CurrentScaling:
                 #   out_:                       NVTE_DPA_FP8CS_O_in_F16=1:
                 #                               torch.Tensor; dtype = torch.float16 or torch.bfloat16
                 #                               NVTE_DPA_FP8CS_O_in_F16=0:
                 #                               Float8Tensor; dtype = torch.float16 or torch.bfloat16
-                #                               fp8_dtype = tex.DType.kFloat8E4M3
+                #                               fp8_dtype = DType.kFloat8E4M3
                 #   dq_, dk_, dv_:              torch.Tensor; dtype = torch.float16 or torch.bfloat16
                 # MXFP8BlockScaling:
                 #   out_, dq_, dk_, dv_, d_out: torch.Tensor; dtype = torch.float16 or torch.bfloat16
@@ -2409,7 +2409,7 @@ class FusedAttnFunc(torch.autograd.Function):
         attn_bias,
         softmax_offset,
         fwd_args: FusedAttnFwdArgs,
-    ):
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         # pylint: disable=missing-function-docstring
         # q/k/v/attn_bias/softmax_offset are positional so autograd tracks them;
         # they are re-attached to fwd_args for the single-argument helpers.
@@ -2726,7 +2726,7 @@ class FusedAttention(torch.nn.Module):
         packed_kv: Optional[torch.Tensor] = None,
         bf16_backward: bool = False,
         load_balancing_strategy=CPLoadBalancingStrategy.DUAL_CHUNK_SWAP,
-    ) -> torch.Tensor:
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """fused attention fprop"""
         assert (
             fused_attention_backend != FusedAttnBackend["No_Backend"]

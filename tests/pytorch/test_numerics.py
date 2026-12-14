@@ -2769,7 +2769,6 @@ def test_fp8gemm_with_unfused_quantization(N, datatype, input_quantizer, out_qua
         outp_type,
         quantization_params=out_quantizer,
         bias=None,
-        use_split_accumulator=False,
     )
 
     out, *_ = general_gemm(
@@ -2778,7 +2777,6 @@ def test_fp8gemm_with_unfused_quantization(N, datatype, input_quantizer, out_qua
         outp_type,
         quantization_params=None,
         bias=None,
-        use_split_accumulator=False,
     )
     expected_quantized_out = out_quantizer(out)
 

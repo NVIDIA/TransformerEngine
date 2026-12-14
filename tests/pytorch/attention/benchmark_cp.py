@@ -21,10 +21,7 @@ import json
 import subprocess
 import pytest
 import torch
-from transformer_engine.pytorch import (
-    get_device_compute_capability,
-    get_cudnn_version,
-)
+from transformer_engine.pytorch import get_device_compute_capability
 
 _current_file = pathlib.Path(__file__).resolve()
 sys.path = [str(_current_file.parent.parent)] + sys.path
@@ -109,7 +106,6 @@ model_configs_fused_attn = {
 }
 
 
-@pytest.mark.skipif(get_cudnn_version() < (8, 9, 7), reason="cuDNN 8.9.7+ is required.")
 @pytest.mark.skipif(get_device_compute_capability() < (9, 0), reason="THD requires sm90+.")
 @pytest.mark.parametrize("model", model_configs_fused_attn.keys())
 @pytest.mark.parametrize("qkv_format", ["thd"])

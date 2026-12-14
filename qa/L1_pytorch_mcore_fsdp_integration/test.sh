@@ -13,10 +13,10 @@ if [[ -z "${DEVICE_ARCH}" || ${DEVICE_ARCH} -lt 100 ]]; then
     exit 0
 fi
 
-# Megatron-LM / Megatron-FSDP commit for main branch on Apr. 10, 2026.
-# Necessary to support wgrad accumulate fusion and Megatron-FSDP NCCL UBR,
-# and fixes decoupled_grad <> DistOpt usage in Megatron-LM.
-MCORE_REF=${1:-ab43d43f0bc04f4656d4af15afb6e7e4c9ad71c8}
+# Megatron-LM / Megatron-FSDP commit on core_r0.21.0, the Megatron Core release
+# branch for DLFW 26.12. It supports wgrad accumulate fusion and Megatron-FSDP NCCL UBR,
+# includes the decoupled_grad <> DistOpt fix, and its argument parser works on Python 3.14.
+MCORE_REF=${1:-1d49b6149497e721ef5be9d7c09920ee09bf9af4}
 
 # Paths
 : ${TE_PATH:=/opt/transformerengine}

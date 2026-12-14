@@ -20,6 +20,7 @@ from transformer_engine.common.recipe import MXFP8BlockScaling
 from transformer_engine.pytorch.ep import (
     EpBuffer,
     EpConfig,
+    EpSmConfig,
     ep_bootstrap,
     ep_finalize,
     get_ep_drop_on_overflow,
@@ -42,8 +43,6 @@ OVERFLOW = os.environ.get("NVTE_EP_OVERFLOW", "0") == "1"
 # that exercise it only run when the same env var is set so they match the active dispatch path.
 FUSED_COUNT = os.environ.get("NVTE_EP_FUSED_PREPARE_DISPATCH", "0") == "1"
 
-# Must come after the transformer_engine import so libtransformer_engine.so is loaded.
-import transformer_engine_torch as tex  # noqa: F401
 
 NUM_LOCAL_EXPERTS = 2
 # MXFP8 dispatch needs HIDDEN_DIM % 512 == 0 and TOKENS_PER_RANK % 32 == 0. Defaults
@@ -249,6 +248,7 @@ class _EpTestCase(unittest.TestCase):
             recv_capacity_per_rank=None if EAGER else cls.cfg.recv_capacity_per_rank,
             zero_copy=ZERO_COPY,
             drop_on_overflow=OVERFLOW,
+            deterministic=True,
         )
 
     def setUp(self):
@@ -342,6 +342,10 @@ class TestEP(_EpTestCase):
     def test_bootstrap_accessors(self):
         self.assertIs(get_ep_group(), self.ep_group)
         self.assertEqual(get_ep_drop_on_overflow(), OVERFLOW)
+
+    def test_bootstrap_rejects_max_num_sms_with_sm_config(self):
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            ep_bootstrap(self.ep_group, 4, 8, 8, 2, max_num_sms=8, sm_config=EpSmConfig())
 
     def _expert_out(self, expert_out):
         """Stage the combine input into symm-mem under zero-copy (combine requires it)."""
@@ -527,7 +531,7 @@ class TestEP(_EpTestCase):
     def _mxfp8_quantizer(self):
         from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
-        return MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=False)
+        return MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3, rowwise=True, columnwise=False)
 
     def _assert_mxfp8_matches_bf16(self, recv_mx, tokens, topk_idx, w, tc):
         """Dequantized MXFP8 recv matches a bf16 dispatch of the same tokens, per expert. Row

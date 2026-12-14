@@ -13,6 +13,17 @@
 namespace transformer_engine {
 namespace jax {
 
+std::string RebuildCudnnAttentionPlan(std::string_view description) {
+  pybind11::gil_scoped_acquire gil;
+  try {
+    const auto module =
+        pybind11::module_::import("transformer_engine.jax.cpp_extensions.cudnn_attention");
+    return module.attr("_rebuild_attention_plan")(pybind11::bytes(description)).cast<std::string>();
+  } catch (const pybind11::error_already_set &error) {
+    throw std::runtime_error(error.what());
+  }
+}
+
 template <typename T>
 pybind11::capsule EncapsulateFFI(T *fn) {
   static_assert(std::is_invocable_r_v<XLA_FFI_Error *, T, XLA_FFI_CallFrame *>,
@@ -155,6 +166,7 @@ PYBIND11_MODULE(transformer_engine_jax, m) {
   m.def("get_cuda_version", &GetCudaRuntimeVersion);
   m.def("get_cudnn_version", &GetCudnnRuntimeVersion);
   m.def("get_cudnn_frontend_version", &GetCudnnFrontendVersion);
+  m.def("register_cudnn_graph", &RegisterCudnnGraph);
   m.def("get_device_compute_capability", &GetDeviceComputeCapability);
   m.def("get_num_compute_streams", &nvte_get_num_compute_streams);
   m.def("get_cublasLt_version", &cublasLtGetVersion);
@@ -163,6 +175,7 @@ PYBIND11_MODULE(transformer_engine_jax, m) {
   m.def("get_norm_fwd_workspace_sizes", &GetNormForwardWorkspaceSizes);
   m.def("get_norm_bwd_workspace_sizes", &GetNormBackwardWorkspaceSizes);
   m.def("get_topk_workspace_sizes", &GetTopkWorkspaceSizes);
+  m.def("get_fused_moe_aux_loss_workspace_sizes", &GetFusedMoEAuxLossWorkspaceSizes);
   m.def("is_non_nt_fp8_gemm_supported", &nvte_is_non_tn_fp8_gemm_supported);
   m.def("nvte_built_with_cublasmp", &::nvte_built_with_cublasmp);
   m.def("initialize_cgemm_communicator", &InitializeCgemmCommunicator);
@@ -173,8 +186,12 @@ PYBIND11_MODULE(transformer_engine_jax, m) {
   m.def("set_ep_bootstrap_params", &SetEpBootstrapParams, pybind11::arg("unique_id_bytes"),
         pybind11::arg("ep_size"), pybind11::arg("rank_within_group"), pybind11::arg("num_experts"),
         pybind11::arg("max_tokens_per_rank"), pybind11::arg("max_recv_tokens_per_rank"),
-        pybind11::arg("hidden_dim"), pybind11::arg("max_num_sms"), pybind11::arg("max_token_dtype"),
-        pybind11::arg("drop_on_overflow"), pybind11::arg("borrowed_comm") = false);
+        pybind11::arg("hidden_dim"), pybind11::arg("max_token_dtype"),
+        pybind11::arg("drop_on_overflow"), pybind11::arg("borrowed_comm") = false,
+        pybind11::arg("deterministic") = true, pybind11::arg("num_topk") = 0,
+        pybind11::arg("dispatch_fwd_num_sms") = 0, pybind11::arg("combine_fwd_num_sms") = 0,
+        pybind11::arg("dispatch_bwd_num_sms") = 0, pybind11::arg("combine_bwd_num_sms") = 0,
+        pybind11::arg("shuffle_num_sms") = 0, pybind11::arg("preprocess_num_sms") = 0);
   m.def("release_ep_resources", &ReleaseEpResources);
   m.def("release_ep_resources_at_exit", &ReleaseEpResourcesAtExit);
   m.def("ep_handle_mem_size", &EpHandleMemSize, pybind11::arg("top_k"),
