@@ -877,7 +877,17 @@ class TestFP8CurrentScalingNativeVsRef:
             accumulate,
         )[0]
 
-        torch.testing.assert_close(y_native, y_ref, atol=0.0, rtol=0.0)
+        atol = rtol = 0.0
+        if (
+            accumulate
+            and out_dtype == torch.float32
+            and te.get_device_compute_capability()[0] == 12
+        ):
+            # Use FP32 epsilon to allow for rounding from fused scaling and addition.
+            # The larger absolute tolerance covers cancellation near zero.
+            eps = torch.finfo(out_dtype).eps
+            atol, rtol = 4 * eps, 2 * eps
+        torch.testing.assert_close(y_native, y_ref, atol=atol, rtol=rtol)
 
 
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
