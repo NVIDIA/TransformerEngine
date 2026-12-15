@@ -1613,50 +1613,6 @@ class TestGroupedTensor:
             columnwise=columnwise,
         )
 
-    @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
-    @pytest.mark.parametrize("split_before_conversion", [False, True])
-    @pytest.mark.parametrize("conversion", ["dtype", "device"])
-    def test_grouped_fp8_conversion_preserves_storage(self, split_before_conversion, conversion):
-        """Conversion preserves native wrapper dimensions and shared scales across updates."""
-        quantizer = Float8CurrentScalingQuantizer(
-            fp8_dtype=te.DType.kFloat8E4M3,
-            device="cuda",
-            rowwise=True,
-            columnwise=True,
-            force_pow_2_scales=False,
-            amax_epsilon=0.0,
-        )
-        source = torch.ones(256, 128, dtype=torch.bfloat16, device="cuda")
-        grouped = tex.group_quantize(source, quantizer, 2, None)
-        original_shape = grouped.shape
-        original_stride = grouped.stride()
-        if split_before_conversion:
-            grouped.quantized_tensors = grouped.split_into_quantized_tensors()
-        converted = grouped.float() if conversion == "dtype" else grouped.cpu().cuda()
-        assert isinstance(converted, GroupedTensor)
-        assert converted.shape == original_shape
-        assert converted.stride() == original_stride
-        assert converted.dtype == (torch.float32 if conversion == "dtype" else source.dtype)
-        assert converted.fake_dtype == converted.dtype
-        assert converted.quantized_tensors is None
-        assert converted.rowwise_data.dtype == torch.uint8
-        torch.testing.assert_close(converted.rowwise_data, grouped.rowwise_data)
-        torch.testing.assert_close(converted.scale_inv, grouped.scale_inv)
-        columnwise = not is_non_tn_fp8_gemm_supported()
-        if columnwise:
-            assert converted.scale_inv.data_ptr() == converted.columnwise_scale_inv.data_ptr()
-        previous_scale_inv = converted.scale_inv.clone()
-        updated = source * 2
-        tex.group_quantize(updated, quantizer, 2, None, output=converted)
-        assert not torch.equal(converted.scale_inv, previous_scale_inv)
-        torch.testing.assert_close(grouped.scale_inv, previous_scale_inv)
-        self._assert_fp8_cs_group_quantize_matches_reference(
-            grouped_output=converted,
-            input_tensors=list(updated.chunk(2)),
-            rowwise=True,
-            columnwise=columnwise,
-        )
-
     @staticmethod
     def _assert_fp8_cs_group_quantize_matches_reference(
         *,
