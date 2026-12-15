@@ -25,6 +25,7 @@ import tvm_ffi
 from transformer_engine.common.CuTeDSL.utils import (
     abs_max_x2_bf16,
     device_compute_capability,
+    device_smem_per_cta,
     fabs_f32,
     truncate_f32_bf16,
     x2_hi_to_f32_bf16,
@@ -127,10 +128,19 @@ class NVFP4RowScaledGroupAmaxKernel:
 
     THREADS = 128
     NUM_WARPS = THREADS // 32
+    # Padding SMEM to cap occupancy at 12 CTAs/SM (from 13) draws more DRAM bandwidth on GB200.
+    CTAS_PER_SM = 12
     ZERO_THREADS = 256
 
     def __init__(self, cfg: NVFP4RowScaledGroupAmaxConfig):
         self.cfg = cfg
+
+    def smem_bytes(self) -> int:
+        """SMEM amax_main allocates: the mbarriers padded to sX's alignment, sX, and sRHT."""
+        nbytes = 128 + self.NUM_BUFFERS * self.TILE_DIM_Y * self.TILE_DIM_X * 2
+        if self.cfg.APPLY_COL_RHT:
+            nbytes += NVFP4_BLOCK_SCALING_SIZE * NVFP4_BLOCK_SCALING_SIZE * 4
+        return nbytes
 
     @cute.jit
     def __call__(
@@ -173,6 +183,7 @@ class NVFP4RowScaledGroupAmaxKernel:
         ).launch(
             grid=[N // self.CHUNK_DIM_X, M // self.CHUNK_DIM_Y, 1],
             block=[self.THREADS, 1, 1],
+            smem=max(device_smem_per_cta(self.CTAS_PER_SM), self.smem_bytes()),
             stream=stream,
         )
 
@@ -309,6 +320,12 @@ class NVFP4RowScaledGroupAmaxKernel:
                     pipeline, producer_state, tma_atom, tXgX, tXsX, bidx, bidy, s
                 )
 
+        # Find the chunk's member while the first tiles load.
+        if cutlass.const_expr(cfg.COLWISE):
+            tensor_id = find_tensor_from_offsets(
+                mOffsets, num_tensors, Int64(bidy) * self.CHUNK_DIM_Y * Int64(cols)
+            )
+
         row_amax = Float32(0.0)
         col_amax = Float32(0.0)
         for stage in cutlass.range_constexpr(self.STAGES):
@@ -351,8 +368,6 @@ class NVFP4RowScaledGroupAmaxKernel:
                 cute.recast_ptr((mAmaxRow.iterator + row_idx), dtype=Int32), row_amax.bitcast(Int32)
             )
         if cutlass.const_expr(cfg.COLWISE):
-            chunk_row = Int64(bidy) * self.CHUNK_DIM_Y
-            tensor_id = find_tensor_from_offsets(mOffsets, num_tensors, chunk_row * Int64(cols))
             col_idx = Int64(tensor_id) * Int64(cols) + Int64(bidx) * self.CHUNK_DIM_X + tidx
             cute.arch.atomic_max(
                 cute.recast_ptr((mAmaxCol.iterator + col_idx), dtype=Int32), col_amax.bitcast(Int32)

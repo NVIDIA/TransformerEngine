@@ -73,6 +73,30 @@ def device_compute_capability(device_id: Optional[int] = None) -> tuple:
 
 
 @functools.lru_cache(maxsize=None)
+def device_smem_per_cta(ctas_per_sm: int) -> int:
+    """SMEM a CTA can use with ``ctas_per_sm`` CTAs per SM on the current device; requesting it
+    caps a kernel's occupancy at ``ctas_per_sm``."""
+    # pylint: disable=c-extension-no-member
+    from cuda.bindings import runtime as cudart  # pylint: disable=no-name-in-module
+
+    def check(result):
+        err, value = result
+        if err != cudart.cudaError_t.cudaSuccess:
+            raise RuntimeError(f"CUDA runtime error {err}")
+        return value
+
+    device = check(cudart.cudaGetDevice())
+    attr = cudart.cudaDeviceAttr
+    per_sm = check(
+        cudart.cudaDeviceGetAttribute(attr.cudaDevAttrMaxSharedMemoryPerMultiprocessor, device)
+    )
+    reserved_per_cta = check(
+        cudart.cudaDeviceGetAttribute(attr.cudaDevAttrReservedSharedMemoryPerBlock, device)
+    )
+    return per_sm // ctas_per_sm - reserved_per_cta
+
+
+@functools.lru_cache(maxsize=None)
 def device_sm_count() -> int:
     """SM count of the current device, which kernels size their grids against. Read when a
     kernel is compiled, so a compiled kernel assumes the SM count of the device it was compiled
