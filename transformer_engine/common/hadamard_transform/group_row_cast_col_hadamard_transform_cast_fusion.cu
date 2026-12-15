@@ -1517,14 +1517,3 @@ void nvte_group_hadamard_transform_cast_fusion_host_split(
                                        *convertNVTETensorCheck(hadamard_matrix), quant_config_cpp,
                                        *quant_workspace_tensor, stream);
 }
-
-void nvte_group_hadamard_transform_cast_fusion(const NVTETensor input, NVTETensor *outputs,
-                                               const NVTETensor hadamard_matrix,
-                                               const size_t *split_sections,
-                                               const size_t num_tensors,
-                                               const NVTEQuantizationConfig quant_config,
-                                               NVTETensor quant_workspace, cudaStream_t stream) {
-  nvte_group_hadamard_transform_cast_fusion_host_split(input, outputs, hadamard_matrix,
-                                                       split_sections, num_tensors, quant_config,
-                                                       quant_workspace, stream);
-}

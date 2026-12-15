@@ -38,6 +38,21 @@
 namespace transformer_engine {
 namespace jax {
 
+enum class NVTE_Activation_Type {
+  GELU,
+  GEGLU,
+  GLU,
+  SILU,
+  SWIGLU,
+  RELU,
+  REGLU,
+  QGELU,
+  QGEGLU,
+  SRELU,
+  SREGLU,
+  CLAMPED_SWIGLU
+};
+
 struct ClampedSwigluConfig {
   float limit;
   float alpha;
@@ -185,6 +200,7 @@ XLA_FFI_DECLARE_HANDLER_SYMBOL(CublasHandleInitHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(FusedTopkWithScoreFunctionForwardHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(FusedTopkWithScoreFunctionBackwardHandler);
 XLA_FFI_DECLARE_HANDLER_SYMBOL(FusedMoEAuxLossForwardHandler);
+pybind11::tuple GetFusedMoEAuxLossWorkspaceSizes();
 XLA_FFI_DECLARE_HANDLER_SYMBOL(FusedMoEAuxLossBackwardHandler);
 
 // Bootstrap EP (eager NCCL comm init); anchor released by ReleaseEpResources.
@@ -192,8 +208,11 @@ XLA_FFI_DECLARE_HANDLER_SYMBOL(FusedMoEAuxLossBackwardHandler);
 // the group will dispatch.
 void SetEpBootstrapParams(pybind11::bytes unique_id_bytes, int ep_size, int rank_within_group,
                           int num_experts, int max_tokens_per_rank, int max_recv_tokens_per_rank,
-                          int hidden_dim, int max_num_sms, int max_token_dtype,
-                          bool drop_on_overflow, bool borrowed_comm);
+                          int hidden_dim, int max_token_dtype, bool drop_on_overflow,
+                          bool borrowed_comm, bool deterministic, int num_topk,
+                          int dispatch_fwd_num_sms, int combine_fwd_num_sms,
+                          int dispatch_bwd_num_sms, int combine_bwd_num_sms, int shuffle_num_sms,
+                          int preprocess_num_sms);
 void ReleaseEpResources();
 // Atexit-safe variant of ReleaseEpResources; never shuts down a borrowed
 // backend (see definition).

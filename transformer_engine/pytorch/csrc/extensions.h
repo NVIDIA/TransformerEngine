@@ -77,15 +77,15 @@ void fused_score_for_moe_aux_loss_bwd(at::Tensor intermediate_output, at::Tensor
 
 std::pair<std::vector<size_t>, DType> get_moe_aux_loss_workspace_config();
 
-std::tuple<at::Tensor, at::Tensor> fused_moe_aux_loss_fwd(
-    at::Tensor probs, at::Tensor tokens_per_expert, int total_num_tokens, int num_experts,
-    int num_rows, int num_cols, int topk, float coeff, bool deterministic = false,
-    std::optional<at::Tensor> workspace = std::nullopt);
+std::tuple<at::Tensor, at::Tensor> fused_moe_aux_loss_fwd(at::Tensor probs,
+                                                          at::Tensor tokens_per_expert,
+                                                          int total_num_tokens, int num_experts,
+                                                          int num_rows, int num_cols, int topk,
+                                                          float coeff, at::Tensor workspace);
 
 std::tuple<at::Tensor, at::Tensor> fused_moe_aux_loss_fwd_graph_safe(
     at::Tensor probs, at::Tensor tokens_per_expert, at::Tensor total_num_tokens, int num_experts,
-    int num_rows, int num_cols, int topk, float coeff, bool deterministic = false,
-    std::optional<at::Tensor> workspace = std::nullopt);
+    int num_rows, int num_cols, int topk, float coeff, at::Tensor workspace);
 
 at::Tensor fused_moe_aux_loss_bwd(at::Tensor Const_buf, at::Tensor tokens_per_expert, int num_rows,
                                   int num_cols, at::Tensor grad_aux_loss);
@@ -176,22 +176,21 @@ std::optional<std::vector<at::Tensor>> te_general_grouped_gemm(
 
 py::object te_general_grouped_gemm_for_grouped_tensor(
     py::handle A, bool transa, py::handle B, bool transb, py::handle D, py::object bias,
-    std::optional<at::Tensor> bias_scale, at::Tensor alpha, at::Tensor beta,
-    at::Tensor workspace_setup, at::Tensor workspace_cublas, int math_sm_count);
+    std::optional<at::Tensor> bias_scale, std::optional<at::Tensor> alpha,
+    std::optional<at::Tensor> beta, at::Tensor workspace_setup, at::Tensor workspace_cublas,
+    int math_sm_count, bool accumulate);
 
-py::object te_general_grouped_gemm_for_discrete_in(py::handle A, bool transa, py::handle B,
-                                                   bool transb, py::handle D, py::object bias,
-                                                   std::optional<at::Tensor> bias_scale,
-                                                   at::Tensor alpha, at::Tensor beta,
-                                                   at::Tensor workspace_setup,
-                                                   at::Tensor workspace_cublas, int math_sm_count);
+py::object te_general_grouped_gemm_for_discrete_in(
+    py::handle A, bool transa, py::handle B, bool transb, py::handle D, py::object bias,
+    std::optional<at::Tensor> bias_scale, std::optional<at::Tensor> alpha,
+    std::optional<at::Tensor> beta, at::Tensor workspace_setup, at::Tensor workspace_cublas,
+    int math_sm_count, bool accumulate);
 
-py::object te_general_grouped_gemm_for_discrete_out(py::handle A, bool transa, py::handle B,
-                                                    bool transb, py::handle D, py::object bias,
-                                                    std::optional<at::Tensor> bias_scale,
-                                                    at::Tensor alpha, at::Tensor beta,
-                                                    at::Tensor workspace_setup,
-                                                    at::Tensor workspace_cublas, int math_sm_count);
+py::object te_general_grouped_gemm_for_discrete_out(
+    py::handle A, bool transa, py::handle B, bool transb, py::handle D, py::object bias,
+    std::optional<at::Tensor> bias_scale, std::optional<at::Tensor> alpha,
+    std::optional<at::Tensor> beta, at::Tensor workspace_setup, at::Tensor workspace_cublas,
+    int math_sm_count, bool accumulate);
 
 /***************************************************************************************************
  * Transpose
@@ -764,8 +763,11 @@ int64_t get_nccl_comm_ptr(c10d::ProcessGroup *process_group);
 // ``zero_copy`` is forwarded into ``NVTEEpGroupConfig.zero_copy``.
 void ep_initialize(uintptr_t comm_ptr, const std::string &group_name, int64_t num_experts,
                    int64_t max_tokens_per_rank, int64_t max_recv_tokens_per_rank,
-                   int64_t hidden_dim, int64_t max_num_sms, pybind11::object max_token_dtype,
-                   bool zero_copy, int64_t num_topk, bool drop_on_overflow);
+                   int64_t hidden_dim, pybind11::object max_token_dtype, bool zero_copy,
+                   int64_t num_topk, bool drop_on_overflow, bool deterministic,
+                   int64_t reserved_sms, int64_t dispatch_fwd_num_sms, int64_t combine_fwd_num_sms,
+                   int64_t dispatch_bwd_num_sms, int64_t combine_bwd_num_sms,
+                   int64_t shuffle_num_sms, int64_t preprocess_num_sms, bool overlap);
 
 void ep_finalize();
 
@@ -774,10 +776,6 @@ bool ep_get_zero_copy();
 
 // Returns the handle_mem byte size for the given layer config.
 int64_t ep_handle_mem_size(int64_t top_k, int64_t dispatch_output_per_expert_alignment);
-
-void ep_prepare(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens_per_expert,
-                int64_t top_k, int64_t dispatch_output_per_expert_alignment,
-                at::Tensor total_recv_tokens);
 
 void ep_dispatch(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tokens,
                  at::Tensor topk_weights, at::Tensor recv_tokens, at::Tensor recv_topk_weights,

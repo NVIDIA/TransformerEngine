@@ -539,14 +539,23 @@ def _linear_forward_impl(
         # No need to set the quantizer states if weight is already quantized
         # for debug mode we create quantizer every iteration, thus we need to set the quantizer states
         if weight_quantizer is not None and (not isinstance(weight, QuantizedTensor) or debug):
-            columnwise_usage = is_grad_enabled and args.input_requires_grad and not is_fsdp2
-            if backward_override is not None:
-                columnwise_usage = False
-            if not columnwise_usage:
+            if is_grad_enabled:
+                columnwise_usage = args.input_requires_grad
+            else:
+                # If recompute is enabled, grads are disabled in the first forward pass
+                # (and intermediate inputs have requires_grad=False).
+                # Make sure cached weights have column-wise usage in this case.
                 columnwise_usage = (
-                    is_fp8_activation_recompute_enabled()
+                    args.cache_weight
+                    and is_fp8_activation_recompute_enabled()
                     and not in_fp8_activation_recompute_phase()
                 )
+            if columnwise_usage and backward_override is not None:
+                columnwise_usage = False
+            if columnwise_usage and (is_fsdp2 or is_dist_weight):
+                # FSDP2 and GTP rematerialize weights in backward,
+                # so no need to precompute data for dgrad GEMM
+                columnwise_usage = False
             weight_quantizer.set_usage(rowwise=True, columnwise=columnwise_usage)
         elif isinstance(weight, QuantizedTensor):
             weight_quantizer = weight._quantizer
@@ -824,14 +833,23 @@ def _linear_forward_fake(
     weightmat_aliases_weight = False
     if fp8_or_debug:
         if weight_quantizer is not None and (not weight.is_quantized or debug):
-            columnwise_usage = is_grad_enabled and args.input_requires_grad and not args.is_fsdp2
-            if args.backward_override is not None:
-                columnwise_usage = False
-            if not columnwise_usage:
+            if is_grad_enabled:
+                columnwise_usage = args.input_requires_grad
+            else:
+                # If recompute is enabled, grads are disabled in the first forward pass
+                # (and intermediate inputs have requires_grad=False).
+                # Make sure cached weights have column-wise usage in this case.
                 columnwise_usage = (
-                    is_fp8_activation_recompute_enabled()
+                    args.cache_weight
+                    and is_fp8_activation_recompute_enabled()
                     and not in_fp8_activation_recompute_phase()
                 )
+            if columnwise_usage and args.backward_override is not None:
+                columnwise_usage = False
+            if columnwise_usage and args.is_fsdp2:
+                # FSDP2 rematerializes weights in backward,
+                # so no need to precompute data for dgrad GEMM
+                columnwise_usage = False
             weight_quantizer.set_usage(rowwise=True, columnwise=columnwise_usage)
         elif weight.is_quantized:
             weight_quantizer = weight.quantizer
@@ -2419,7 +2437,15 @@ class Linear(TransformerEngineBaseModule):
                     if getattr(quantizer, "amax_reduction_group", None) is not None:
                         set_quantizer_amax_reduction_group(quantizer, None)
 
-            cache_name = None if (is_first_microbatch is None or self.is_fsdp2) else "weight"
+            cache_name = (
+                None
+                if (
+                    is_first_microbatch is None
+                    or self.is_fsdp2
+                    or is_distributed_weight(weight_tensor)
+                )
+                else "weight"
+            )
             # A compiled refresh must not pass the old cache into the functional op.
             weight_workspace = None
             if cache_name is not None and not (use_compiled_op and is_first_microbatch):
