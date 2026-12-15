@@ -17,6 +17,7 @@ import pytest
 import torch
 
 import transformer_engine
+import transformer_engine_torch as tex
 from transformer_engine.common.recipe import Format as RecipeFormat, Recipe
 from transformer_engine.pytorch import (
     DType,
@@ -46,6 +47,52 @@ nvfp4_variant_names: Tuple[str, ...] = (
     "nvfp4_ue5m3",
     "nvfp4_rht_ue5m3",
 )
+
+
+@torch.no_grad()
+def double_weight_values(weights):
+    """Double BF16 or primary MXFP8 weights without changing their backing storage."""
+    for weight in weights:
+        if isinstance(weight, QuantizedTensor):
+            # Adding one to a compact E8M0 exponent doubles the decoded scale.
+            weight._rowwise_scale_inv.add_(1)
+            weight._columnwise_scale_inv.add_(1)
+        elif getattr(weight, "quantizer", None) is not None:
+            weight.scale_inv.add_(1)
+            weight.columnwise_scale_inv.add_(1)
+        else:
+            getattr(weight, "rowwise_data", weight).mul_(2)
+
+
+@contextmanager
+def record_weight_preparations(weights):
+    """Record native weight preparation calls, excluding activation and gradient casts."""
+    pointers = {
+        getattr(w, "rowwise_data", w).data_ptr()
+        for w in weights
+        if not isinstance(w, QuantizedTensor)
+    }
+    calls = []
+
+    def instrument(name, kind):
+        native = getattr(tex, name)
+
+        def record(source, *args, **kwargs):
+            if kind == "swizzle" or source.data_ptr() in pointers:
+                calls.append(kind)
+            return native(source, *args, **kwargs)
+
+        return record
+
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("quantize", "group_quantize"):
+            patch.setattr(tex, name, instrument(name, "quantize"))
+        for name in (
+            "multi_tensor_swizzle_scales_for_gemm_",
+            "grouped_swizzle_for_gemm",
+        ):
+            patch.setattr(tex, name, instrument(name, "swizzle"))
+        yield calls
 
 
 def str_to_dtype(dtype: str | torch.dtype) -> torch.dtype:
