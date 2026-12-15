@@ -70,6 +70,9 @@ class MoeCombine(BasicOperation):
 
     The quantization format of the communication is an EP backend detail, so it
     is configured by ``EpConfig`` rather than this operation's quantizers.
+
+    The operation shares its ``EpConfig`` and ``EpBuffer`` with the ``MoeDispatch`` of the same
+    call, and each call in flight needs its own ``EpBuffer``. See ``MoeDispatch``.
     """
 
     num_extra_inputs: int = 1
