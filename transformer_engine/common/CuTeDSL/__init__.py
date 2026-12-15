@@ -26,10 +26,10 @@ from transformer_engine.common.CuTeDSL.cast.mxfp8.requantize_mxfp8 import (
 from transformer_engine.common.CuTeDSL.cast.nvfp4.quantize_nvfp4_common import (
     get_nvfp4_quantization_function,
 )
-from transformer_engine.common.CuTeDSL.cast.nvfp4.row_scaled_group_quantize_nvfp4_common import (
+from transformer_engine.common.CuTeDSL.cast.nvfp4.group_quantize_nvfp4_row_scaled_common import (
     get_nvfp4_row_scaled_group_quantize_graph_safe_function,
 )
-from transformer_engine.common.CuTeDSL.cast.nvfp4.row_scaled_group_amax_nvfp4 import (
+from transformer_engine.common.CuTeDSL.cast.nvfp4.group_amax_nvfp4_row_scaled import (
     get_nvfp4_row_scaled_group_amax_graph_safe_function,
 )
 

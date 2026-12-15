@@ -36,7 +36,7 @@
 #include "../nvfp4/quantize_4over6_nvfp4.cuh"
 #include "../nvfp4/quantize_transpose_nvfp4.cuh"
 #include "../nvfp4/quantize_transpose_nvfp4_cutedsl.cuh"
-#include "../nvfp4/row_scaled_group_quantize_nvfp4_cutedsl.cuh"
+#include "../nvfp4/group_quantize_nvfp4_row_scaled_cutedsl.cuh"
 
 namespace transformer_engine {
 namespace dispatch {

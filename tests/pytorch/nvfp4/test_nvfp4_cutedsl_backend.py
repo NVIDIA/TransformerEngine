@@ -415,7 +415,7 @@ get_grouped_direction_id = lambda d: {
 
 def grouped_cfg_keys(stochastic_rounding, fast_math, rowwise, columnwise, swizzled, rht):
     """Mirror of NVFP4RowScaledGroupQuantConfig::to_key and NVFP4RowScaledGroupAmaxConfig::to_key
-    (row_scaled_group_quantize_nvfp4_cutedsl.cuh)."""
+    (group_quantize_nvfp4_row_scaled_cutedsl.cuh)."""
     major, minor = device_compute_capability()
     flags = lambda *fs: "".join("_1" if f else "_0" for f in fs)
     sm = major * 10 + minor

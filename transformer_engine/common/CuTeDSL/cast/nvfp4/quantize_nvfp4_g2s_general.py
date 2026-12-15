@@ -36,7 +36,7 @@ from transformer_engine.common.CuTeDSL.utils import (
     x2_hi_to_f32_bf16,
     x2_lo_to_f32_bf16,
 )
-from transformer_engine.common.CuTeDSL.utils_nvfp4 import (
+from transformer_engine.common.CuTeDSL.utils_fp4 import (
     compute_block_decode_sf,
     compute_block_encode_sf,
     compute_global_encode_sf,
@@ -71,7 +71,7 @@ prmt_hi_u32 = make_prmt_u32(0x7632)
 @cute.jit
 def rowwise_tile(
     sX_tile: cute.Tensor,  # (TILE, TILE) bf16 SMEM input tile
-    sO_tile: cute.Tensor,  # (TILE, TILE/2) u8 SMEM staged rowwise output
+    sO_tile: cute.Tensor,  # SMEM staged rowwise output: (TILE, TILE/2) u8 or (TILE, TILE) fp4
     sS_tile: cute.Tensor,  # (TILE, TILE/16) e4m3 SMEM staged scales of the tile
     cX_tile: Optional[cute.Tensor],  # (TILE, TILE) input coordinates (ROW_SCALED_NVFP4 only)
     mAmaxRow: cute.Tensor,  # per-row amax (ROW_SCALED_NVFP4) or the global amax (unused here)
@@ -252,17 +252,18 @@ def apply_RHTx2(pairs: list[Uint32], sRHT: cute.Tensor) -> list[Uint32]:
 @cute.jit
 def colwise_tile(
     sX_tile: cute.Tensor,  # (TILE, TILE) bf16 SMEM input tile
-    sO_tile: cute.Tensor,  # (TILE, TILE/2) u8 SMEM staged transposed output
+    sO_tile: cute.Tensor,  # SMEM staged transposed output: (TILE, TILE/2) u8 or (TILE, TILE) fp4
     sS_tile: cute.Tensor,  # (TILE, TILE/16) e4m3 SMEM staged scales of the transposed tile
     S_enc: Float32,  # different from the rowwise one with RHT, ignored with ROW_SCALED_NVFP4
     rng,
     THREADS: cutlass.Constexpr[int],
     USE_FAST_MATH: cutlass.Constexpr[bool],
     USE_STOCHASTIC_ROUNDING: cutlass.Constexpr[bool],
-    mAmaxCol_tile: Optional[cute.Tensor] = None,  # per-row amaxes for the output (ROW_SCALED_NVFP4 only)
-    sRHT: Optional[cute.Tensor] = None,  # (16, 16) f32 SMEM RHT matrix (APPLY_RHT only)
+    mAmaxCol_tile: Optional[
+        cute.Tensor
+    ] = None,  # per-row amaxes for the output (ROW_SCALED_NVFP4 only)
+    sRHT: Optional[cute.Tensor] = None,  # (16, 16) f32 SMEM RHT matrix, None for no RHT
     ROW_SCALED_NVFP4: cutlass.Constexpr[bool] = False,
-    APPLY_RHT: cutlass.Constexpr[bool] = False,
 ):
     """Quantize one SMEM tile columnwise into the transposed staged output: a thread owns
     two adjacent columns of one 16-row scaling block, read as bf16 pairs, with the block row
@@ -270,7 +271,7 @@ def colwise_tile(
     reads). Mirrors colwise_scaling in the CUDA kernel.
 
     With ROW_SCALED_NVFP4, each row of the transposed output (a column of the input) has its
-    own encode scale, from that column's amax. With APPLY_RHT, each column's 16-element block
+    own encode scale, from that column's amax. Given sRHT, each column's 16-element block
     is transformed by the RHT matrix before its amax is taken and it is quantized."""
     TILE = cute.size(sX_tile, mode=[0])
     tidx, _, _ = cute.arch.thread_idx()
@@ -309,7 +310,7 @@ def colwise_tile(
     # Read the two columns' 16-row block as pairs, then accumulate both block amaxes at once
     # in the packed halves.
     pairs = [sX_thread[i] for i in range(NVFP4_BLOCK_SCALING_SIZE)]
-    if cutlass.const_expr(APPLY_RHT):
+    if cutlass.const_expr(sRHT is not None):
         pairs = apply_RHTx2(pairs, sRHT)
     amax_2x = zero_b32()
     for i in cutlass.range_constexpr(NVFP4_BLOCK_SCALING_SIZE):
@@ -326,7 +327,9 @@ def colwise_tile(
             mAmaxCol_tile.iterator, cute.make_layout((TILE, blocks), stride=(1, 0))
         )
         # Index using the remapped thread index
-        tAmax = cute.composition(mAmax_tile, tv_out)[tidx_remap, None] # (2, 1), same as block scale
+        tAmax = cute.composition(mAmax_tile, tv_out)[
+            tidx_remap, None
+        ]  # (2, 1), same as block scale
         S_enc_cols = [compute_global_encode_sf(tAmax[w]) for w in range(2)]
     else:
         S_enc_cols = [S_enc, S_enc]

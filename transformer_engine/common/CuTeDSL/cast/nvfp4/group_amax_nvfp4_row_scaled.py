@@ -26,17 +26,62 @@ from transformer_engine.common.CuTeDSL.utils import (
     abs_max_x2_bf16,
     device_compute_capability,
     fabs_f32,
-    select_f32,
     truncate_f32_bf16,
     x2_hi_to_f32_bf16,
     x2_lo_to_f32_bf16,
 )
+from transformer_engine.common.CuTeDSL.utils_fp4 import make_RHT_matrix
 from .quantize_nvfp4_common import NVFP4_BLOCK_SCALING_SIZE, noop_flag_is_set
 from .quantize_nvfp4_g2s_general import apply_RHT, zero_b32
-from .row_scaled_group_quantize_nvfp4_general import find_tensor_from_offsets
-from .row_scaled_group_quantize_nvfp4_common import GROUP_NVFP4_SHAPE_ALIGNMENT
+from .group_quantize_nvfp4_row_scaled_general import find_tensor_from_offsets
+from .group_quantize_nvfp4_row_scaled_common import GROUP_NVFP4_SHAPE_ALIGNMENT
 
 logger = logging.getLogger("transformer_engine.cutedsl.nvfp4")
+
+
+@cute.jit
+def rowwise_amax_tile(
+    sX_tile: cute.Tensor,  # (TILE_Y, TILE_X) bf16 SMEM input tile
+    row: Int32,
+) -> Float32:
+    """Amax of one row of an SMEM tile, read as 16-byte vectors rotated by row."""
+    VEC = 4  # Uint32 (bf16 pairs) per 16-byte vector
+    sRow = cute.recast_tensor(sX_tile, Uint32)[row, None]
+    row_vecs = cute.zipped_divide(sRow, (VEC,))
+    num_vecs = cute.size(row_vecs, mode=[1])
+    first_vec = (row // 4) % num_vecs
+    amax_2x = zero_b32()
+    for v in cutlass.range_constexpr(num_vecs):
+        rVec = cute.make_rmem_tensor(VEC, Uint32)
+        cute.autovec_copy(row_vecs[None, (v + first_vec) % num_vecs], rVec)
+        for j in cutlass.range_constexpr(VEC):
+            amax_2x = abs_max_x2_bf16(amax_2x, Int32(rVec[j]))
+    return cute.arch.fmax(
+        fabs_f32(x2_lo_to_f32_bf16(amax_2x)), fabs_f32(x2_hi_to_f32_bf16(amax_2x))
+    )
+
+
+@cute.jit
+def colwise_amax_tile(
+    sX_tile: cute.Tensor,  # (TILE_Y, TILE_X) bf16 SMEM input tile
+    col: Int32,
+    sRHT: Optional[cute.Tensor] = None,  # (16, 16) f32 SMEM RHT matrix, None for no RHT
+) -> Float32:
+    """Amax of one column of an SMEM tile, after the RHT (rounded to bf16) if sRHT is given."""
+    tCol = sX_tile[None, col]
+    amax = Float32(0.0)
+    if cutlass.const_expr(sRHT is not None):
+        for blk in cutlass.range_constexpr(cute.size(tCol) // NVFP4_BLOCK_SCALING_SIZE):
+            x = [
+                tCol[blk * NVFP4_BLOCK_SCALING_SIZE + e].to(Float32)
+                for e in range(NVFP4_BLOCK_SCALING_SIZE)
+            ]
+            for y in apply_RHT(x, sRHT):
+                amax = cute.arch.fmax(amax, fabs_f32(truncate_f32_bf16(y)))
+    else:
+        for e in cutlass.range_constexpr(cute.size(tCol)):
+            amax = cute.arch.fmax(amax, fabs_f32(tCol[e].to(Float32)))
+    return amax
 
 
 class NVFP4RowScaledGroupAmaxConfig:
@@ -81,9 +126,8 @@ class NVFP4RowScaledGroupAmaxKernel:
     STAGES = NUM_TILES_X * NUM_TILES_Y
 
     THREADS = 128
+    NUM_WARPS = THREADS // 32
     ZERO_THREADS = 256
-    # bf16 elements per 16-byte vector of a row
-    VEC = 8
 
     def __init__(self, cfg: NVFP4RowScaledGroupAmaxConfig):
         self.cfg = cfg
@@ -100,7 +144,7 @@ class NVFP4RowScaledGroupAmaxKernel:
         rht_sign_mask: Int32,  # random signs of the RHT matrix's rows, one bit each
         stream: CUstream,
     ):
-        """AOT-compiled host entrypoint, called by `row_scaled_group_quantize_nvfp4_cutedsl.cuh`
+        """AOT-compiled host entrypoint, called by `group_quantize_nvfp4_row_scaled_cutedsl.cuh`
         with these arguments in this exact order via tvm-ffi."""
         M, N = mX.shape
         TILE_SHAPE = (self.TILE_DIM_Y, self.TILE_DIM_X)
@@ -198,7 +242,8 @@ class NVFP4RowScaledGroupAmaxKernel:
         assert self.THREADS == self.CHUNK_DIM_Y == self.CHUNK_DIM_X
 
         smem = cutlass.memory.SmemAllocator()
-        mbar = smem.allocate_array(Int64, self.NUM_BUFFERS, byte_alignment=8)
+        # Full and empty mbarriers of the input pipeline.
+        mbar = smem.allocate_array(Int64, 2 * self.NUM_BUFFERS, byte_alignment=8)
         sX = smem.allocate_tensor(
             BFloat16,
             cute.make_layout(
@@ -209,8 +254,14 @@ class NVFP4RowScaledGroupAmaxKernel:
         sRHT = None
         if cutlass.const_expr(cfg.APPLY_COL_RHT):
             sRHT = smem.allocate_tensor(
-                Float32, cute.make_layout((NVFP4_BLOCK_SCALING_SIZE, NVFP4_BLOCK_SCALING_SIZE), stride=(NVFP4_BLOCK_SCALING_SIZE, 1)), byte_alignment=16
+                Float32,
+                cute.make_layout(
+                    (NVFP4_BLOCK_SCALING_SIZE, NVFP4_BLOCK_SCALING_SIZE),
+                    stride=(NVFP4_BLOCK_SCALING_SIZE, 1),
+                ),
+                byte_alignment=16,
             )
+
         tXsX, tXgX = cute.nvgpu.cpasync.tma_partition(
             tma_atom, 0, cute.make_layout(1), sX, cute.zipped_divide(tma_view, (TILE_Y, TILE_X))
         )
@@ -220,120 +271,122 @@ class NVFP4RowScaledGroupAmaxKernel:
         tidx, _, _ = cute.arch.thread_idx()
         bidx, bidy, _ = cute.arch.block_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-        row_tile = tidx // TILE_Y  # the tile row holding this thread's row
-        row_line = tidx % TILE_Y  # the row within that tile
-        col_tile = tidx // TILE_X  # the tile column holding this thread's column
-        col_line = tidx % TILE_X  # the column within that tile
+
+        # Thread t's chunk row / column t: the tile holding it, and its index in that tile.
+        tile_y, row = tidx // TILE_Y, tidx % TILE_Y
+        tile_x, col = tidx // TILE_X, tidx % TILE_X
 
         if warp_idx == 0:
             cute.nvgpu.cpasync.prefetch_descriptor(tma_atom)
 
         if cutlass.const_expr(cfg.APPLY_COL_RHT):
-            # H[r, c] = +-1/4, negative where popc(r & c) and the row's random sign disagree.
-            for k in cutlass.range_constexpr(NVFP4_BLOCK_SCALING_SIZE * NVFP4_BLOCK_SCALING_SIZE // self.THREADS):
-                i = tidx + k * self.THREADS
-                r = i // NVFP4_BLOCK_SCALING_SIZE
-                c = i % NVFP4_BLOCK_SCALING_SIZE
-                negative = ((cute.arch.popc(Uint32(r & c)) ^ (rht_sign_mask >> r)) & 1) != 0
-                sRHT[r, c] = select_f32(negative, Float32(-0.25), Float32(0.25))
+            make_RHT_matrix(sRHT, rht_sign_mask, tidx, self.THREADS)
 
-        # Initialize the mbarriers of the TMA loads. The barrier also publishes the RHT matrix.
-        if warp_idx == 0:
-            with cute.arch.elect_one():
-                for b in cutlass.range_constexpr(self.NUM_BUFFERS):
-                    cute.arch.mbarrier_init(mbar + b, 1)
-                cute.arch.mbarrier_init_fence()
-        cute.arch.sync_threads()
+        # Input pipeline: warp 0 loads tiles by TMA into the NUM_BUFFERS input buffers, and every
+        # warp consumes them. create() initializes the mbarriers and syncs the CTA, which also
+        # publishes the RHT matrix.
+        pipeline = cutlass.pipeline.PipelineTmaAsync.create(
+            barrier_storage=mbar,
+            num_stages=self.NUM_BUFFERS,
+            producer_group=cutlass.pipeline.CooperativeGroup(cutlass.pipeline.Agent.Thread, 1),
+            consumer_group=cutlass.pipeline.CooperativeGroup(
+                cutlass.pipeline.Agent.Thread, self.NUM_WARPS
+            ),
+            tx_count=TILE_Y * TILE_X * 2,  # each load is a TILE_Y x TILE_X x bf16 (2 bytes) tile
+        )
 
-        tx_count = TILE_Y * TILE_X * 2  # each load is a TILE_Y x TILE_X x bf16 (2 bytes) tile
+        producer_state = cutlass.pipeline.make_pipeline_state(
+            cutlass.pipeline.PipelineUserType.Producer, self.NUM_BUFFERS
+        )
+        consumer_state = cutlass.pipeline.make_pipeline_state(
+            cutlass.pipeline.PipelineUserType.Consumer, self.NUM_BUFFERS
+        )
+
+        # Fill the pipeline.
         if warp_idx == 0:
             for s in cutlass.range_constexpr(self.NUM_BUFFERS):
-                tile_coord = (
-                    bidy * self.NUM_TILES_Y + s // self.NUM_TILES_X,
-                    bidx * self.NUM_TILES_X + s % self.NUM_TILES_X,
+                producer_state = self.load_tile(
+                    pipeline, producer_state, tma_atom, tXgX, tXsX, bidx, bidy, s
                 )
-                with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive_and_expect_tx(mbar + s, tx_count)
-                cute.copy(tma_atom, tXgX[(None, tile_coord)], tXsX[(None, s)], tma_bar_ptr=mbar + s)
 
         row_amax = Float32(0.0)
         col_amax = Float32(0.0)
         for stage in cutlass.range_constexpr(self.STAGES):
             stage_y = stage // self.NUM_TILES_X
             stage_x = stage % self.NUM_TILES_X
-            buf = stage % self.NUM_BUFFERS
-            cute.arch.mbarrier_wait(mbar + buf, (stage // self.NUM_BUFFERS) % 2)
-            sX_tile = sX[(None, None), buf]
+            pipeline.consumer_wait(consumer_state)
+            sX_tile = sX[(None, None), consumer_state.index]
 
             if cutlass.const_expr(cfg.ROWWISE):
-                if row_tile == stage_y:
-                    # The row's 16-byte vectors, starting from a bank group that varies by row.
-                    row_vecs = cute.zipped_divide(
-                        cute.recast_tensor(sX_tile, Uint32)[row_line, None], (self.VEC // 2,)
-                    )
-                    num_vecs = TILE_X // self.VEC
-                    bank_group = (row_line // 4) % num_vecs
-                    amax_2x = zero_b32()
-                    for v in cutlass.range_constexpr(num_vecs):
-                        rVec = cute.make_rmem_tensor(self.VEC // 2, Uint32)
-                        cute.autovec_copy(row_vecs[None, (v + bank_group) % num_vecs], rVec)
-                        for j in cutlass.range_constexpr(self.VEC // 2):
-                            amax_2x = abs_max_x2_bf16(amax_2x, Int32(rVec[j]))
-                    row_amax = cute.arch.fmax(
-                        row_amax,
-                        cute.arch.fmax(
-                            fabs_f32(x2_lo_to_f32_bf16(amax_2x)),
-                            fabs_f32(x2_hi_to_f32_bf16(amax_2x)),
-                        ),
-                    )
+                if tile_y == stage_y:
+                    row_amax = cute.arch.fmax(row_amax, rowwise_amax_tile(sX_tile, row))
 
             if cutlass.const_expr(cfg.COLWISE):
-                if col_tile == stage_x:
-                    if cutlass.const_expr(cfg.APPLY_COL_RHT):
-                        for blk in cutlass.range_constexpr(TILE_Y // NVFP4_BLOCK_SCALING_SIZE):
-                            x = [
-                                sX_tile[blk * NVFP4_BLOCK_SCALING_SIZE + e, col_line].to(Float32) for e in range(NVFP4_BLOCK_SCALING_SIZE)
-                            ]
-                            for y in apply_RHT(x, sRHT):
-                                col_amax = cute.arch.fmax(col_amax, fabs_f32(truncate_f32_bf16(y)))
-                    else:
-                        for e in cutlass.range_constexpr(TILE_Y):
-                            col_amax = cute.arch.fmax(
-                                col_amax, fabs_f32(sX_tile[e, col_line].to(Float32))
-                            )
+                if tile_x == stage_x:
+                    col_amax = cute.arch.fmax(col_amax, colwise_amax_tile(sX_tile, col, sRHT))
 
-            # Every read of this buffer precedes its refill.
-            cute.arch.sync_threads()
+            # This warp is done reading the input buffer.
+            pipeline.consumer_release(consumer_state)
+            consumer_state.advance()
+
+            # Refill it once every warp has released it.
             if cutlass.const_expr(stage + self.NUM_BUFFERS < self.STAGES):
                 if warp_idx == 0:
-                    next_stage = stage + self.NUM_BUFFERS
-                    tile_coord = (
-                        bidy * self.NUM_TILES_Y + next_stage // self.NUM_TILES_X,
-                        bidx * self.NUM_TILES_X + next_stage % self.NUM_TILES_X,
-                    )
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive_and_expect_tx(mbar + buf, tx_count)
-                    cute.copy(
+                    producer_state = self.load_tile(
+                        pipeline,
+                        producer_state,
                         tma_atom,
-                        tXgX[(None, tile_coord)],
-                        tXsX[(None, buf)],
-                        tma_bar_ptr=mbar + buf,
+                        tXgX,
+                        tXsX,
+                        bidx,
+                        bidy,
+                        stage + self.NUM_BUFFERS,
                     )
 
         # Max-reduce into the buffers through the floats' bits, which order like the floats
         # since amaxes are not negative.
         if cutlass.const_expr(cfg.ROWWISE):
-            row = Int64(bidy) * self.CHUNK_DIM_Y + tidx
+            row_idx = Int64(bidy) * self.CHUNK_DIM_Y + tidx
             cute.arch.atomic_max(
-                cute.recast_ptr((mAmaxRow.iterator + row), dtype=Int32), row_amax.bitcast(Int32)
+                cute.recast_ptr((mAmaxRow.iterator + row_idx), dtype=Int32), row_amax.bitcast(Int32)
             )
         if cutlass.const_expr(cfg.COLWISE):
             chunk_row = Int64(bidy) * self.CHUNK_DIM_Y
             tensor_id = find_tensor_from_offsets(mOffsets, num_tensors, chunk_row * Int64(cols))
-            col = Int64(tensor_id) * Int64(cols) + Int64(bidx) * self.CHUNK_DIM_X + tidx
+            col_idx = Int64(tensor_id) * Int64(cols) + Int64(bidx) * self.CHUNK_DIM_X + tidx
             cute.arch.atomic_max(
-                cute.recast_ptr((mAmaxCol.iterator + col), dtype=Int32), col_amax.bitcast(Int32)
+                cute.recast_ptr((mAmaxCol.iterator + col_idx), dtype=Int32), col_amax.bitcast(Int32)
             )
+
+    @cute.jit
+    def load_tile(
+        self,
+        pipeline: cutlass.pipeline.PipelineTmaAsync,
+        producer_state: cutlass.pipeline.PipelineState,
+        tma_atom: cute.CopyAtom,
+        tXgX: cute.Tensor,  # TMA-partitioned GMEM input tiles
+        tXsX: cute.Tensor,  # TMA-partitioned SMEM input buffers
+        bidx: Int32,
+        bidy: Int32,
+        stage: cutlass.Constexpr[int],  # chunk-relative tile index
+    ):
+        """Load one tile of this CTA's chunk into the next free input buffer (warp 0 only).
+        Returns the advanced producer state, which the caller rebinds so the DSL carries it out of
+        the warp-0 branch."""
+        pipeline.producer_acquire(producer_state)
+        tile_coord = (
+            bidy * self.NUM_TILES_Y + stage // self.NUM_TILES_X,
+            bidx * self.NUM_TILES_X + stage % self.NUM_TILES_X,
+        )
+        cute.copy(
+            tma_atom,
+            tXgX[(None, tile_coord)],
+            tXsX[(None, producer_state.index)],
+            tma_bar_ptr=pipeline.producer_get_barrier(producer_state),
+        )
+        pipeline.producer_commit(producer_state)
+        producer_state.advance()
+        return producer_state
 
 
 def compile_cutedsl_function_from_cfg(cfg: NVFP4RowScaledGroupAmaxConfig):

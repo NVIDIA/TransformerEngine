@@ -4,8 +4,8 @@
  * See LICENSE for license information.
  ************************************************************************/
 
-#ifndef TRANSFORMER_ENGINE_COMMON_CAST_NVFP4_ROW_SCALED_GROUP_QUANTIZE_NVFP4_CUTEDSL_CUH_
-#define TRANSFORMER_ENGINE_COMMON_CAST_NVFP4_ROW_SCALED_GROUP_QUANTIZE_NVFP4_CUTEDSL_CUH_
+#ifndef TRANSFORMER_ENGINE_COMMON_CAST_NVFP4_GROUP_QUANTIZE_NVFP4_ROW_SCALED_CUTEDSL_CUH_
+#define TRANSFORMER_ENGINE_COMMON_CAST_NVFP4_GROUP_QUANTIZE_NVFP4_ROW_SCALED_CUTEDSL_CUH_
 
 #include <tvm/ffi/any.h>
 #include <tvm/ffi/function.h>
@@ -30,12 +30,12 @@ struct NVFP4RowScaledGroupQuantConfig {
   static constexpr const char *kEntrypointName =
       "get_nvfp4_row_scaled_group_quantize_graph_safe_function";
 
-  bool use_stochastic_rounding;  // If stochastic rounding is applied during quantization
-  bool use_fast_math;            // If fast math approximations are used during quantization
-  bool return_rowwise;           // If rowwise output is produced
-  bool return_transpose;         // If columnwise (transposed) output is produced
-  bool swizzled;                 // If the scales are written in the GEMM-swizzled layout
-  bool apply_colwise_rht;        // If the columns are Hadamard-transformed before transposition
+  bool use_stochastic_rounding;   // If stochastic rounding is applied during quantization
+  bool use_fast_math;             // If fast math approximations are used during quantization
+  bool return_rowwise;            // If rowwise output is produced
+  bool return_colwise_transpose;  // If columnwise (transposed) output is produced
+  bool swizzled;                  // If the scales are written in the GEMM-swizzled layout
+  bool apply_colwise_rht;         // If the columns are Hadamard-transformed before transposition
   uint32_t sm_arch = static_cast<uint32_t>(cuda::sm_arch());
 
   // Bit layout: flags [5:0], SM architecture [14:6] (9 used/reserved).
@@ -44,7 +44,8 @@ struct NVFP4RowScaledGroupQuantConfig {
     return static_cast<uint32_t>(use_stochastic_rounding) |
            (static_cast<uint32_t>(use_fast_math) << 1) |
            (static_cast<uint32_t>(return_rowwise) << 2) |
-           (static_cast<uint32_t>(return_transpose) << 3) | (static_cast<uint32_t>(swizzled) << 4) |
+           (static_cast<uint32_t>(return_colwise_transpose) << 3) |
+           (static_cast<uint32_t>(swizzled) << 4) |
            (static_cast<uint32_t>(apply_colwise_rht) << 5) | (sm_arch << 6);
   }
 
@@ -61,7 +62,7 @@ struct NVFP4RowScaledGroupQuantConfig {
     key.append("cutedsl_nvfp4_row_scaled_group_quantize_graph_safe_sm")
         .append(std::to_string(sm_arch));
     for (const bool flag : {use_stochastic_rounding, use_fast_math, return_rowwise,
-                            return_transpose, swizzled, apply_colwise_rht}) {
+                            return_colwise_transpose, swizzled, apply_colwise_rht}) {
       key.append(flag ? "_1" : "_0");
     }
     return key;
@@ -74,7 +75,7 @@ struct NVFP4RowScaledGroupQuantConfig {
     }
     tvm::ffi::Any result =
         (*entrypoint)(tvm::ffi::String(fn_name), use_stochastic_rounding, use_fast_math,
-                      return_rowwise, return_transpose, swizzled, apply_colwise_rht);
+                      return_rowwise, return_colwise_transpose, swizzled, apply_colwise_rht);
     return result.try_cast<bool>().value_or(false);
   }
 };
@@ -159,11 +160,11 @@ inline bool nvfp4_row_scaled_group_quantize_graph_safe_cutedsl(
   }
 
   // Each member's transpose has its own row stride, so the kernel takes these buffers flat and
-  // addresses each member from the offsets; the transposed data goes as raw bytes.
+  // addresses each member from the offsets.
   DLTensorWrapper mO_col, mS_col, mAmaxCol;
-  if (config.return_transpose) {
+  if (config.return_colwise_transpose) {
     mO_col = DLTensorWrapper(
-        make_basic_tensor(output->columnwise_data.dptr, DType::kByte, {capacity_rows * cols / 2}),
+        make_basic_tensor(output->columnwise_data.dptr, DType::kFloat4E2M1, {capacity_rows * cols}),
         false, device_index);
     mS_col =
         DLTensorWrapper(make_basic_tensor(output->columnwise_scale_inv.dptr, DType::kFloat8E4M3,
@@ -218,10 +219,10 @@ inline bool nvfp4_row_scaled_group_quantize_graph_safe_cutedsl(
     return false;
   }
   const bool return_rowwise = output->has_data();
-  const bool return_transpose = output->has_columnwise_data();
+  const bool return_colwise_transpose = output->has_columnwise_data();
   const bool apply_colwise_rht = rht_matrix != nullptr;
-  if (input->dtype() != DType::kBFloat16 || !(return_rowwise || return_transpose) ||
-      (apply_colwise_rht && !return_transpose)) {
+  if (input->dtype() != DType::kBFloat16 || !(return_rowwise || return_colwise_transpose) ||
+      (apply_colwise_rht && !return_colwise_transpose)) {
     // Invalid arguments: the CUDA kernel raises the error.
     return false;
   }
@@ -283,7 +284,7 @@ inline bool nvfp4_row_scaled_group_quantize_graph_safe_cutedsl(
   // Checks mirroring the CUDA version
   checkCuDriverContext(stream);
   CheckNoopTensor(*noop, "cast_noop");
-  if (return_transpose) {
+  if (return_colwise_transpose) {
     NVTE_CHECK(
         output->columnwise_scale_inv.dptr != nullptr && output->columnwise_amax.dptr != nullptr,
         "Graph-safe transpose cast requires columnwise scale and amax buffers.");
@@ -308,7 +309,7 @@ inline bool nvfp4_row_scaled_group_quantize_graph_safe_cutedsl(
       /*use_stochastic_rounding=*/use_stochastic_rounding,
       /*use_fast_math=*/quant_config != nullptr ? quant_config->use_fast_math : false,
       /*return_rowwise=*/return_rowwise,
-      /*return_transpose=*/return_transpose,
+      /*return_colwise_transpose=*/return_colwise_transpose,
       /*swizzled=*/output->with_gemm_swizzled_scales,
       /*apply_colwise_rht=*/apply_colwise_rht,
   };
@@ -396,4 +397,4 @@ inline bool nvfp4_row_scaled_group_amax_graph_safe_cutedsl(
 }  // namespace cutedsl_backend
 }  // namespace transformer_engine
 
-#endif  // TRANSFORMER_ENGINE_COMMON_CAST_NVFP4_ROW_SCALED_GROUP_QUANTIZE_NVFP4_CUTEDSL_CUH_
+#endif  // TRANSFORMER_ENGINE_COMMON_CAST_NVFP4_GROUP_QUANTIZE_NVFP4_ROW_SCALED_CUTEDSL_CUH_
