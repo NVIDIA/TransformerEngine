@@ -804,9 +804,7 @@ def _cast_master_weights_to_nvfp4_2d(
             "quantize_master_weights requires a single NVFP4 scale dtype per call, "
             f"but got {scale_dtypes}."
         )
-    # NVFP4Quantizer.scale_dtype is the pure-python constants.DType; the pybind
-    # entry points want tex.DType. The enum values are shared, so map by value.
-    scale_dtype = tex.DType(int(scale_dtypes.pop()))
+    scale_dtype = scale_dtypes.pop()
 
     tile_shapes: List[tuple[int, int]] = []
     cu_tiles = [0]
@@ -859,7 +857,7 @@ def _cast_master_weights_to_nvfp4_2d(
             w_list,
             start_offsets,
             block_len,
-            cast_dtype=tex.DType(int(TE_DType[model_dtype])),
+            cast_dtype=TE_DType[model_dtype],
         )
 
     if packed_amaxes.numel() > 0:
@@ -905,7 +903,7 @@ def _cast_master_weights_to_nvfp4_2d(
             w_list,
             start_offsets,
             block_len,
-            cast_dtype=tex.DType(int(TE_DType[model_dtype])),
+            cast_dtype=TE_DType[model_dtype],
             scale_dtype=scale_dtype,
         )
 

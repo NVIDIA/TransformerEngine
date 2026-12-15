@@ -11,6 +11,7 @@ import copy
 
 import transformer_engine
 import transformer_engine.pytorch as te
+import transformer_engine_torch as tex
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 from transformer_engine.pytorch.utils import (
     init_method_normal,
@@ -1286,6 +1287,22 @@ def test_sanity_gemm_with_unalignment(N, offset, datatype):
 
     _ = general_gemm(A=weight, B=inp)
     torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pytest.param(int(te.DType.kFloat32), id="integer-tag"),
+        pytest.param(-1, id="negative-tag"),
+        pytest.param(len(te.DType), id="out-of-range-tag"),
+        pytest.param(True, id="true"),
+        pytest.param(False, id="false"),
+    ],
+)
+def test_native_caster_rejects_non_dtype(dtype):
+    """Reject non-DType arguments before entering the dequantization implementation."""
+    with pytest.raises(TypeError, match="incompatible function arguments"):
+        tex.dequantize(None, dtype)
 
 
 def test_sanity_general_gemm_non_fp8_bias_dtype_must_match_out():

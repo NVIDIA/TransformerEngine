@@ -176,6 +176,12 @@ def dtype_tols(dtype: torch.dtype) -> Dict[str, float]:
     raise ValueError(f"Unsupported dtype ({dtype})")
 
 
+def ulp(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Spacing of dtype values at the magnitude of each element of x"""
+    _, exponent = torch.frexp(x)
+    return torch.ldexp(torch.full_like(x, torch.finfo(dtype).eps), exponent - 1)
+
+
 param_types = [torch.float32, torch.float16]
 if is_bf16_available():
     param_types.append(torch.bfloat16)
@@ -1084,8 +1090,11 @@ def test_grouped_gemm_grouped_tensor(z, m, n, k, case, layout, accumulate, use_b
         else:  # layout == "TN"
             out_ref = [torch.matmul(B[i].float(), A[i].transpose(0, 1).float()) for i in range(z)]
 
+    # With host alpha/beta, cuBLAS accumulates in place and rounds the GEMM result to the output
+    # dtype before adding it, so the reference does too.
+    gemm_ref = out_ref
     if accumulate:
-        out_ref = [out[i].float() + o for i, o in enumerate(out_ref)]
+        out_ref = [out[i].float() + o.to(dtype).float() for i, o in enumerate(out_ref)]
 
     # Bias is applied after GEMM (broadcasted along rows)
     # Match kernel behavior: GEMM output is already in output dtype when bias is added.
@@ -1184,7 +1193,14 @@ def test_grouped_gemm_grouped_tensor(z, m, n, k, case, layout, accumulate, use_b
         out_grouped_no_bias, bias, bias_scale, m_sizes, dtype
     )
     tols = dtype_tols(dtype)
-    for o, o_ref in zip(out_grouped_no_bias, out_ref_no_bias):
+    for o, o_ref, g in zip(out_grouped_no_bias, out_ref_no_bias, gemm_ref):
+        if accumulate:
+            # The kernel sums the GEMM result in a different order than the reference, so it may
+            # round to a neighboring value. Kernels that add before rounding (device alpha/beta)
+            # differ by less. Allow one ulp of the GEMM result.
+            g_ulp = ulp(g, dtype)
+            o, o_ref = o.float(), o_ref.float()
+            o_ref = o_ref + (o - o_ref).clamp(-g_ulp, g_ulp)
         torch.testing.assert_close(o, o_ref, **tols)
     if bias is not None:
         for o, o_ref in zip(out_grouped_bias, out_grouped_manual_bias):
@@ -1476,7 +1492,7 @@ def _make_grouped_tensor_quantized_mxfp8(
     if not tensors:
         raise ValueError("Expected non-empty tensor list for grouped quantization.")
     quantizer = MXFP8Quantizer(
-        fp8_dtype=tex.DType.kFloat8E4M3,
+        fp8_dtype=te.DType.kFloat8E4M3,
         rowwise=rowwise,
         columnwise=columnwise,
     )
@@ -1499,7 +1515,7 @@ def _per_tensor_quantize_mxfp8(
     Used to build reference discrete inputs for grouped GEMM.
     """
     quantizer = MXFP8Quantizer(
-        fp8_dtype=tex.DType.kFloat8E4M3,
+        fp8_dtype=te.DType.kFloat8E4M3,
         rowwise=rowwise,
         columnwise=columnwise,
     )
@@ -1632,7 +1648,7 @@ def _tile_scaled_randn(shape, dtype) -> torch.Tensor:
 
 def _quantize_fp8bs(tensors, *, rowwise, columnwise, block_scaling_dim, grouped, is_weight):
     quantizer = Float8BlockQuantizer(
-        fp8_dtype=tex.DType.kFloat8E4M3,
+        fp8_dtype=te.DType.kFloat8E4M3,
         rowwise=rowwise,
         columnwise=columnwise,
         force_pow_2_scales=True,
@@ -1816,11 +1832,11 @@ def test_grouped_gemm_grouped_tensor_cuda_graph_changed_splits(quant_type, layou
     def _make_quantizer(*, rowwise, columnwise, is_weight, optimize_for_gemm=True):
         if quant_type == "mxfp8":
             quantizer = MXFP8Quantizer(
-                fp8_dtype=tex.DType.kFloat8E4M3, rowwise=rowwise, columnwise=columnwise
+                fp8_dtype=te.DType.kFloat8E4M3, rowwise=rowwise, columnwise=columnwise
             )
         else:
             quantizer = Float8BlockQuantizer(
-                fp8_dtype=tex.DType.kFloat8E4M3,
+                fp8_dtype=te.DType.kFloat8E4M3,
                 rowwise=rowwise,
                 columnwise=columnwise,
                 force_pow_2_scales=True,
@@ -1961,7 +1977,7 @@ def test_fp8_grouped_gemm(shape, accumulate):
         Float8Quantizer(
             scale.clone(),
             amax.clone(),
-            tex.DType.kFloat8E4M3,
+            te.DType.kFloat8E4M3,
         )
         for _ in range(z)
     ]
@@ -1969,7 +1985,7 @@ def test_fp8_grouped_gemm(shape, accumulate):
         Float8Quantizer(
             scale.clone(),
             amax.clone(),
-            tex.DType.kFloat8E4M3,
+            te.DType.kFloat8E4M3,
         )
         for _ in range(z)
     ]
@@ -2113,6 +2129,16 @@ def test_single_grouped_weight_rejects_host_m_splits(m_splits, exception):
                 reason=_reason_for_no_fp8_block_scaling,
             ),
             id="fp8-block-scaling",
+        ),
+        pytest.param(
+            recipe.NVFP4BlockScaling(
+                disable_stochastic_rounding=True,
+                disable_2d_quantization=True,
+                row_scaled_activation=True,
+                row_scaled_weight=True,
+            ),
+            marks=pytest.mark.skipif(not _nvfp4_available, reason=_reason_for_no_nvfp4),
+            id="nvfp4-row-scaled",
         ),
     ],
 )
@@ -2769,10 +2795,7 @@ def test_grouped_tensor_save_original_input_matches_saved_grouped_input(
     if not is_module_grouped_tensor_path_supported(fp8_recipe, torch.bfloat16):
         pytest.skip("Recipe is not supported by the module GroupedTensor path on this system.")
     if single_grouped_weight and fp8_recipe is not None and fp8_recipe.nvfp4():
-        pytest.skip(
-            "NVFP4 grouped GEMM with single_grouped_weight is not supported yet; "
-            "only discrete weights are supported."
-        )
+        pytest.skip("NVFP4 grouped quantization does not support 2D weight quantization.")
 
     def reject_split_fallback(*_args, **_kwargs):
         pytest.fail("save_original_input unexpectedly selected the split-quantize path")
@@ -3785,8 +3808,8 @@ def test_grouped_linear_graph_safe_nvfp4_dequantized_backward_plumbing(
                 columnwise_scale_inv=None,
                 amax_rowwise=torch.ones(1),
                 amax_columnwise=None,
-                fp4_dtype=tex.DType.kFloat4E2M1,
-                scale_dtype=tex.DType.kFloat8E4M3,
+                fp4_dtype=te.DType.kFloat4E2M1,
+                scale_dtype=te.DType.kFloat8E4M3,
                 quantizer=None,
                 with_gemm_swizzled_scales=False,
                 fake_dtype=dtype,
@@ -3872,6 +3895,120 @@ def test_grouped_linear_graph_safe_nvfp4_dequantized_backward_plumbing(
             gemm.call_args_list[1].args[0], quantized_weights
         ):
             assert dequantized_weight is quantized_weight.dequantize.return_value
+
+
+@pytest.mark.parametrize("single_grouped_weight", _ALL_BOOLEAN)
+def test_grouped_linear_graph_safe_nvfp4_dequantized_distributed_dgrad(
+    monkeypatch, single_grouped_weight
+):
+    """Distributed dgrad must dequantize the rematerialized rowwise weights."""
+    dtype = torch.bfloat16
+    num_gemms, in_features, out_features = 2, 8, 4
+    weights = [Mock() for _ in range(1 if single_grouped_weight else num_gemms)]
+    if single_grouped_weight:
+        weight_quantizers = [Mock(internal=True)]
+        group_shape = (num_gemms * out_features, in_features)
+        group_size = num_gemms * out_features * in_features
+        group_args = dict(
+            shape=group_shape,
+            dtype=dtype,
+            num_tensors=num_gemms,
+            shapes=[(out_features, in_features)] * num_gemms,
+        )
+        weight_data = torch.zeros(group_size, dtype=dtype)
+        materialized = [GroupedTensorStorage(**group_args, quantizer=None, data=weight_data)]
+        quantized_group = GroupedTensorStorage(
+            **group_args,
+            quantizer=weight_quantizers[0],
+            data=torch.zeros(group_size // 2, dtype=torch.uint8),
+            scale_inv=torch.ones(num_gemms * out_features, dtype=torch.uint8),
+        )
+
+        def group_quantize(source, weight_quantizer, num_tensors, first_dims):
+            assert source.data_ptr() == weight_data.data_ptr()
+            assert source.shape == group_shape
+            assert weight_quantizer is weight_quantizers[0]
+            assert weight_quantizer.internal is True
+            assert num_tensors == num_gemms
+            assert first_dims is None
+            return quantized_group
+
+        group_dequantize = Mock(
+            return_value=GroupedTensorStorage(**group_args, data=torch.zeros_like(weight_data))
+        )
+        monkeypatch.setattr(tex, "group_quantize", group_quantize)
+        monkeypatch.setattr(tex, "group_dequantize", group_dequantize)
+    else:
+        weight_quantizers = [Mock() for _ in range(num_gemms)]
+        materialized = [
+            torch.zeros(out_features, in_features, dtype=dtype) for _ in range(num_gemms)
+        ]
+        quantized_weights = []
+        for weight in materialized:
+            fp4_weight = NVFP4TensorStorage(
+                rowwise_data=torch.zeros(out_features, in_features // 2, dtype=torch.uint8),
+                rowwise_scale_inv=torch.ones(out_features, 1, dtype=torch.uint8),
+                columnwise_data=None,
+                columnwise_scale_inv=None,
+                amax_rowwise=torch.ones(1),
+                amax_columnwise=None,
+                fp4_dtype=te.DType.kFloat4E2M1,
+                scale_dtype=te.DType.kFloat8E4M3,
+                quantizer=None,
+                with_gemm_swizzled_scales=False,
+                fake_dtype=dtype,
+            )
+            fp4_weight.dequantize = Mock(return_value=weight.detach())
+            fp4_weight.update_usage = Mock()
+            quantized_weights.append(fp4_weight)
+        quantize_weight = Mock(side_effect=[(weight, None) for weight in quantized_weights])
+        monkeypatch.setattr(grouped_linear_module, "quantize_weight", quantize_weight)
+
+    materialize = Mock(return_value=materialized)
+    monkeypatch.setattr(grouped_linear_module, "materialize_weight_for_backward", materialize)
+    gemm = Mock()
+    monkeypatch.setattr(grouped_linear_module, "general_grouped_gemm_for_grouped_tensor", gemm)
+
+    offsets = torch.tensor([0, 2, 6], dtype=torch.int64)
+    args = grouped_linear_module.GroupedLinearGraphSafeBwdArgs(
+        grad_output=torch.ones(6, out_features, dtype=dtype),
+        weights_fp8=weights,
+        m_splits_tensor=torch.tensor([2, 4], dtype=torch.int64),
+        input_tensor_offsets=offsets * in_features,
+        output_tensor_offsets=offsets * out_features,
+        is_dist_weight=True,
+        num_gemms=num_gemms,
+        in_features=in_features,
+        out_features=out_features,
+        activation_dtype=dtype,
+        fp8=False,
+        weights_requires_grad=False,
+        grad_output_quantizers=[None] * num_gemms,
+        weight_quantizers=weight_quantizers,
+        requires_dgrad=True,
+        single_grouped_weight=single_grouped_weight,
+        backward_override="dequantized",
+    )
+    grouped_linear_module._grouped_linear_graph_safe_backward(args)
+
+    materialize.assert_called_once_with(weights)
+    for quantizer in weight_quantizers:
+        quantizer.set_usage.assert_called_once_with(rowwise=True, columnwise=False)
+    gemm.assert_called_once()
+    assert gemm.call_args.kwargs["layout"] == "NN"
+    if single_grouped_weight:
+        group_dequantize.assert_called_once_with(quantized_group, TE_DType[dtype])
+        assert gemm.call_args.args[0] is group_dequantize.return_value
+    else:
+        assert quantize_weight.call_count == num_gemms
+        for idx, call in enumerate(quantize_weight.call_args_list):
+            assert call.kwargs["tensor"] is materialized[idx]
+            assert call.kwargs["quantizer"] is weight_quantizers[idx]
+            assert call.kwargs["cache"] is False
+        for fp4_weight in quantized_weights:
+            fp4_weight.dequantize.assert_called_once_with(dtype=dtype)
+            fp4_weight.update_usage.assert_not_called()
+        assert gemm.call_args.args[0] == [w.dequantize.return_value for w in quantized_weights]
 
 
 @pytest.mark.parametrize(
@@ -4063,7 +4200,7 @@ def test_swizzle_scales_and_pack_ptrs_for_discrete_weights(
     quantizer = None
     if swizzle_type in ("mxfp8_rowwise", "mxfp8_columnwise"):
         quantizer = MXFP8Quantizer(
-            fp8_dtype=tex.DType.kFloat8E4M3,
+            fp8_dtype=te.DType.kFloat8E4M3,
             rowwise=swizzle_type == "mxfp8_rowwise",
             columnwise=swizzle_type == "mxfp8_columnwise",
         )

@@ -29,7 +29,7 @@ constexpr size_t kBlock = 128;
 
 inline size_t align4(size_t x) { return ((x + 3) / 4) * 4; }
 
-// Configure split-quantize reference: call non-grouped nvte_quantize_v2 on each tensor slice.
+// Configure split-quantize reference: call non-grouped nvte_quantize on each tensor slice.
 // Returns flat host buffers for per-tensor outputs and scales (in their per-tensor natural
 // layout) so the test can index them and compare element-wise against the grouped layout.
 struct PerTensorRef {
@@ -257,7 +257,7 @@ void perform_test(ShapeRep shape_rep, BlockDim block_dim, ScalingDir dir,
     QuantizationConfigWrapper qc;
     qc.set_force_pow_2_scales(force_pow_2_scales);
     qc.set_amax_epsilon(epsilon);
-    nvte_quantize_v2(ref_in.data(), ref_out.data(), qc, 0);
+    nvte_quantize(ref_in.data(), ref_out.data(), qc, 0);
     cudaDeviceSynchronize();
     ASSERT_EQ(cudaGetLastError(), cudaSuccess);
     ref_out.to_cpu();  // sync output and scale_inv buffers from GPU to CPU
