@@ -40,7 +40,7 @@ size_t cublas_workspace_bytes(int device_id) {
 void check_workspace(const at::Tensor& workspace, size_t size, at::Device device) {
   NVTE_CHECK(
       workspace.device() == device && workspace.is_contiguous() && size <= workspace.nbytes(),
-      "Workspace must be a contiguous tensor on ", device, " with at least ", size, " bytes");
+      "Workspace must be a contiguous tensor on ", device.str(), " with at least ", size, " bytes");
 }
 
 void* get_data_ptr(transformer_engine::pytorch::MaybeTensor tensor) {
