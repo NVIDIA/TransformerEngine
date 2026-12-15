@@ -2600,9 +2600,10 @@ class Linear(TransformerEngineBaseModule):
                     use_compiled_op = False
 
             if use_compiled_op:
-                # The returned input needs no gradient here (see _compile_eager_fallback_reason)
                 check_gemm_dims(inp, weight_tensor)
                 out, new_weight_workspace = _linear_op(fwd_args)
+                # Compiled op does not support returning input if it requires grad.
+                # We can return input directly since it doesn't require special handling for grads.
                 returned_input = inp
             else:
                 out, new_weight_workspace, returned_input = _linear_eager(
