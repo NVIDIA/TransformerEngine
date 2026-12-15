@@ -185,7 +185,8 @@ template <typename InputType, typename OutputType>
 void performTest_x1(const size_t rows,
                     const size_t cols,
                     const bool rowwise,
-                    const bool colwise)
+                    const bool colwise,
+                    const bool compact_outer = false)
 {
     using namespace test;
     using EncodingType = fp32;
@@ -226,7 +227,28 @@ void performTest_x1(const size_t rows,
     fill_tensor_data<InputType>(input, scales.get(), scales.get(), rowwise, colwise, rows, cols,
                                 blocks_num_rowwise, blocks_num_colwise);
 
-    nvte_dequantize(input.data(), output.data(), 0);
+    CudaPtr<fp8e8m0> compact_scales;
+    TensorWrapper compact_input(NVTE_MXFP8_1D_SCALING);
+    if (compact_outer) {
+        const size_t scale_rows = rowwise ? rows : divide_round_up(rows, 32);
+        const size_t scale_bytes = scale_rows * scales_stride * sizeof(fp8e8m0);
+        compact_scales = cuda_alloc<fp8e8m0>(scale_bytes);
+        NVTE_CHECK_CUDA(cudaMemcpy(compact_scales.get(), scales.get(), scale_bytes,
+                                  cudaMemcpyHostToDevice));
+        const std::vector<size_t> data_shape{rows, cols};
+        const std::vector<size_t> scale_shape{scale_rows, scales_stride};
+        if (rowwise) {
+            compact_input.set_rowwise_data(input.rowwise_dptr(), itype, data_shape);
+            compact_input.set_rowwise_scale_inv(compact_scales.get(), DType::kFloat8E8M0,
+                                               scale_shape);
+        } else {
+            compact_input.set_columnwise_data(input.columnwise_dptr(), itype, data_shape);
+            compact_input.set_columnwise_scale_inv(compact_scales.get(), DType::kFloat8E8M0,
+                                                  scale_shape);
+        }
+    }
+
+    nvte_dequantize(compact_outer ? compact_input.data() : input.data(), output.data(), 0);
 
     cudaDeviceSynchronize();
     auto err = cudaGetLastError();
@@ -557,6 +579,47 @@ INSTANTIATE_TEST_SUITE_P(
                            test::typeName(std::get<3>(info.param)) + "X" +
                            (std::get<4>(info.param) ? "QD" : "D");
         return name;
+    }
+);
+
+class DequantizeMXFP8CompactTestSuite : public ::testing::TestWithParam<
+    std::tuple<std::pair<size_t, size_t>, bool, transformer_engine::DType,
+               transformer_engine::DType>> {};
+
+TEST_P(DequantizeMXFP8CompactTestSuite, TestDequantizeCompactScales) {
+    if (getDeviceComputeCapability() < blackwellComputeCapability) {
+        GTEST_SKIP();
+    }
+    const auto shape = std::get<0>(GetParam());
+    const bool rowwise = std::get<1>(GetParam());
+    const DType input_type = std::get<2>(GetParam());
+    const DType output_type = std::get<3>(GetParam());
+    TRANSFORMER_ENGINE_TYPE_SWITCH_FP8_ONLY(input_type, InputType,
+        TRANSFORMER_ENGINE_TYPE_SWITCH_FP16_FP32_ONLY(output_type, OutputType,
+            performTest_x1<InputType, OutputType>(shape.first, shape.second, rowwise, !rowwise,
+                                                true);
+        );
+    );
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OperatorTest,
+    DequantizeMXFP8CompactTestSuite,
+    ::testing::Combine(
+        ::testing::Values(std::make_pair<size_t, size_t>(1, 16),
+                          std::make_pair<size_t, size_t>(33, 48),
+                          std::make_pair<size_t, size_t>(64, 128),
+                          std::make_pair<size_t, size_t>(65, 144),
+                          std::make_pair<size_t, size_t>(160, 224)),
+        ::testing::Bool(),
+        ::testing::Values(DType::kFloat8E4M3, DType::kFloat8E5M2),
+        ::testing::Values(DType::kFloat32, DType::kBFloat16, DType::kFloat16)),
+    [](const testing::TestParamInfo<DequantizeMXFP8CompactTestSuite::ParamType>& info) {
+        return std::to_string(std::get<0>(info.param).first) + "X" +
+               std::to_string(std::get<0>(info.param).second) +
+               (std::get<1>(info.param) ? "XRowwiseX" : "XColumnwiseX") +
+               test::typeName(std::get<2>(info.param)) + "X" +
+               test::typeName(std::get<3>(info.param));
     }
 );
 

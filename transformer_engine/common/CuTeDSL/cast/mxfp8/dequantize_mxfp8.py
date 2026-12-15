@@ -11,7 +11,7 @@ import logging
 import cutlass
 from cutlass import cute
 from cutlass import pipeline
-from cutlass import Float8E8M0FNU, Float32, Int32
+from cutlass import Float8E8M0FNU, Float32, Int32, Uint8
 from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 import tvm_ffi
 
@@ -36,6 +36,8 @@ def dequantize_mxfp8_smem_tile(
     sQ: cute.Tensor,  # Input quantized SMEM tile
     sO: cute.Tensor,  # Output dequantized SMEM tile
     gS: cute.Tensor,  # This tile's E8M0 scales in GMEM
+    row_start: Int32,
+    rows: Int32,
     TILE_ROWS: cutlass.Constexpr[int],  # How many rows in the tile
     TILE_COLS: cutlass.Constexpr[int],  # How many columns in the tile
     ELEMS_PER_THREAD: cutlass.Constexpr[int],  # How many values each thread dequantizes
@@ -56,6 +58,7 @@ def dequantize_mxfp8_smem_tile(
     # MXFP8_BLOCK_SCALING_SIZE must be divisible by ELEMS_PER_THREAD
     assert MXFP8_BLOCK_SCALING_SIZE % ELEMS_PER_THREAD == 0
     FRAGS_SHARING_SAME_SCALE = MXFP8_BLOCK_SCALING_SIZE // ELEMS_PER_THREAD
+    scale_e8m0 = Uint8(0).bitcast(Float8E8M0FNU)
     if cutlass.const_expr(DEQUANTIZE_FROM_ROWWISE):
         assert TILE_COLS % ELEMS_PER_THREAD == 0
         THR_ROWS = TILE_ROWS
@@ -66,7 +69,8 @@ def dequantize_mxfp8_smem_tile(
         scale_y = tidx // THR_COLS
         scale_x = tidx % THR_COLS
         # Every `FRAGS_SHARING_SAME_SCALE` threads along x direction share the same scale
-        scale_e8m0 = gS[scale_y, scale_x // FRAGS_SHARING_SAME_SCALE]
+        if row_start + scale_y < rows:
+            scale_e8m0 = gS[scale_y, scale_x // FRAGS_SHARING_SAME_SCALE]
     else:
         assert TILE_ROWS % ELEMS_PER_THREAD == 0 and MXFP8_BLOCK_SCALING_SIZE % TILE_ROWS == 0
         THR_ROWS = TILE_ROWS // ELEMS_PER_THREAD
@@ -76,7 +80,8 @@ def dequantize_mxfp8_smem_tile(
         scale_y = tidx % THR_ROWS
         scale_x = tidx // THR_ROWS
         # Every `FRAGS_SHARING_SAME_SCALE` threads along y direction share the same scale
-        scale_e8m0 = gS[scale_y // FRAGS_SHARING_SAME_SCALE, scale_x]
+        if row_start + scale_y * ELEMS_PER_THREAD < rows:
+            scale_e8m0 = gS[scale_y // FRAGS_SHARING_SAME_SCALE, scale_x]
 
     _, tv_layout = cute.make_layout_tv(
         thr_layout=thr_layout,
@@ -204,7 +209,7 @@ class MXFP8DequantizeKernel:
             cute.ceil_div(M, self.CTA_BLOCK_ROWS),
             1,
         ]
-        self.kernel(mS, tma_atom_in, tma_in, tma_atom_out, tma_out).launch(
+        self.kernel(mS, M, tma_atom_in, tma_in, tma_atom_out, tma_out).launch(
             grid=grid, block=[self._THREADS_PER_CTA, 1, 1], stream=stream
         )
 
@@ -212,6 +217,7 @@ class MXFP8DequantizeKernel:
     def kernel(
         self,
         mS: cute.Tensor,
+        rows: Int32,
         tma_atom_in: cute.CopyAtom,
         tma_in: cute.Tensor,
         tma_atom_out: cute.CopyAtom,
@@ -336,6 +342,8 @@ class MXFP8DequantizeKernel:
                 sQ[(None, None), stage],
                 sO[(None, None), stage],
                 gS,
+                bidy * self.CTA_BLOCK_ROWS + tile_idx * self._TILE_ROWS,
+                rows,
                 self._TILE_ROWS,
                 self._TILE_COLS,
                 self._ELEMS_PER_THREAD,
@@ -375,9 +383,14 @@ def compile_dequantize_function_from_cfg(cfg: MXFP8DequantizeConfig):
     """Compile the dequantize kernel for cfg with symbolic shapes and a TVM-FFI entrypoint."""
     sym_M = cute.sym_int32()
     sym_N = cute.sym_int32(divisibility=SYM_N_DIVISIBILITY)
-    # Scales are allocated at the padded shapes described in compile_cutedsl_function_from_cfg.
-    scale_row_shape = (cute.sym_int32(divisibility=128), cute.sym_int32(divisibility=4))
-    scale_col_shape = (cute.sym_int32(divisibility=4), cute.sym_int32(divisibility=128))
+    scale_row_shape = (
+        cute.sym_int32(divisibility=128 if cfg.WITH_GEMM_SWIZZLED_SCALES else 1),
+        cute.sym_int32(divisibility=4),
+    )
+    scale_col_shape = (
+        cute.sym_int32(divisibility=4 if cfg.WITH_GEMM_SWIZZLED_SCALES else 1),
+        cute.sym_int32(divisibility=128),
+    )
 
     def fake(dtype, shape, align, present=True):
         if not present:

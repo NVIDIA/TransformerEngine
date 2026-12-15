@@ -1500,7 +1500,7 @@ std::tuple<std::vector<py::object>, std::vector<TensorWrapper>> bulk_allocate_mx
     for (size_t i = 0; i < num_tensors; ++i) {
       rowwise_data_shapes.emplace_back(shape_list[i]);
       rowwise_scale_shapes.emplace_back(
-          quantizer_cpp_list[i]->get_scale_shape(shape_list[i], false));
+          quantizer_cpp_list[i]->get_scale_shape(shape_list[i], false, with_gemm_swizzled_scales));
     }
 
     // Bulk-allocate data and scale tensors
@@ -1528,7 +1528,7 @@ std::tuple<std::vector<py::object>, std::vector<TensorWrapper>> bulk_allocate_mx
       // because of TN, NT, NN layout support in SM100
       columnwise_data_shapes.emplace_back(shape_list[i]);
       columnwise_scale_shapes.emplace_back(
-          quantizer_cpp_list[i]->get_scale_shape(shape_list[i], true));
+          quantizer_cpp_list[i]->get_scale_shape(shape_list[i], true, with_gemm_swizzled_scales));
     }
 
     // Bulk-allocate data and scale tensors

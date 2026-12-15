@@ -344,13 +344,10 @@ class MXFP8TensorStorage(QuantizedTensorStorage):
     def fsdp_extract_buffers(
         self,
     ) -> Tuple[Tuple[Optional[torch.Tensor], ...], Dict[str, Any]]:
-        """Extract MXFP8 buffers, unpadding block-scale alignment before gather.
+        """Extract MXFP8 buffers with compact outer scale dimensions.
 
-        MXFP8 kernels require scale-inv tensors aligned to ``[128, 4]``
-        (rowwise) and ``[4, 128]`` (columnwise). That padding is attached to
-        the local shard but would produce misaligned concatenation under
-        FSDP2's dim-0 all-gather. Strip it here and re-apply in
-        :meth:`fsdp_assign_gathered`.
+        Legacy buffers may have outer padding, which must be removed before
+        FSDP2's dim-0 all-gather. Gathered buffers retain the compact layout.
         """
         if self._with_gemm_swizzled_scales:
             raise NotImplementedError(
@@ -377,12 +374,7 @@ class MXFP8TensorStorage(QuantizedTensorStorage):
         gathered: Tuple[Optional[torch.Tensor], ...],
         meta: Dict[str, Any],
     ) -> None:
-        """Write gathered MXFP8 buffers back, re-padding block scales.
-
-        Inverse of :meth:`fsdp_extract_buffers`: the gathered scale-inv tensors
-        are padded back up to ``[128, 4]`` / ``[4, 128]`` alignment before
-        being assigned to the storage.
-        """
+        """Assign gathered MXFP8 buffers without adding outer scale padding."""
         names = meta["field_names"]
         if len(names) != len(gathered):
             raise RuntimeError(
@@ -390,12 +382,4 @@ class MXFP8TensorStorage(QuantizedTensorStorage):
                 f"{len(gathered)} buffers for {len(names)} fields"
             )
         for name, buf in zip(names, gathered):
-            if buf is not None and name == "_rowwise_scale_inv":
-                pad = (128 - buf.size(0) % 128) % 128
-                if pad > 0:
-                    buf = torch.nn.functional.pad(buf, (0, 0, 0, pad))
-            elif buf is not None and name == "_columnwise_scale_inv":
-                pad = (4 - buf.size(0) % 4) % 4
-                if pad > 0:
-                    buf = torch.nn.functional.pad(buf, (0, 0, 0, pad))
             setattr(self, name, buf)

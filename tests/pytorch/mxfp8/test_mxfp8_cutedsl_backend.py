@@ -45,8 +45,6 @@ pytestmark = pytest.mark.skipif(
     reason=skip_reason,
 )
 
-# We reject irregular shapes in transformer_engine/pytorch/csrc/quantizer.cpp's MXFP8Quantizer::get_scale_shape
-# and CuTeDSL's divisibility assumption also strictly requires 32x32 alignment.
 MATRIX_SIZES = [
     (128, 128),
     (256, 1024),
@@ -856,7 +854,7 @@ def test_gated_dtypes(swizzled, is_bwd, act, fp8_dtype, in_dtype):
 
 
 OUT_DTYPES = [torch.float32, torch.bfloat16, torch.float16]
-DEQUANT_SHAPES = MATRIX_SIZES + [(100, 48)]
+DEQUANT_SHAPES = MATRIX_SIZES + [(100, 48), (1, 16), (33, 48), (64, 128), (65, 144), (160, 224)]
 
 
 # Test cases for dequantization (mirrors C++ test's OperatorTest_DequantizeMXFP8).
@@ -865,16 +863,35 @@ DEQUANT_SHAPES = MATRIX_SIZES + [(100, 48)]
 @pytest.mark.parametrize("block_size", BLOCK_SIZES, ids=get_block_id)
 @pytest.mark.parametrize("out_dtype", OUT_DTYPES, ids=get_dtype_id)
 @pytest.mark.parametrize("fp8_dtype", FP8_DTYPES, ids=get_fp8_id)
-@pytest.mark.parametrize("swizzled", SWIZZLE_MODES, ids=get_swizzle_id)
-def test_dequantize(swizzled, fp8_dtype, out_dtype, block_size, shape):
+@pytest.mark.parametrize("scale_layout", ["compact", "padded", "extra", "swizzled"])
+def test_dequantize(scale_layout, fp8_dtype, out_dtype, block_size, shape):
     M, N = shape
     rowwise = block_size[1] != 1
     columnwise = block_size[0] != 1
+    swizzled = scale_layout == "swizzled"
     x, _ = generate_inputs(M, N, torch.bfloat16)
     set_cutedsl_backend(False)
     q = MXFP8Quantizer(fp8_dtype=fp8_dtype, rowwise=rowwise, columnwise=columnwise)
     q.optimize_for_gemm = swizzled
     qx = q(x)
+    if not swizzled:
+        for attribute, columnwise_scales in (
+            ("_rowwise_scale_inv", False),
+            ("_columnwise_scale_inv", True),
+        ):
+            scales = getattr(qx, attribute)
+            if scales is None:
+                continue
+            logical_rows = (M + 31) // 32 if columnwise_scales else M
+            if scale_layout == "padded":
+                outer_rows = q.get_scale_shape(shape, columnwise=columnwise_scales)[0]
+            else:
+                outer_rows = logical_rows + int(scale_layout == "extra")
+            resized_scales = torch.zeros(
+                (outer_rows, scales.shape[1]), device=scales.device, dtype=scales.dtype
+            )
+            resized_scales[:logical_rows].copy_(scales[:logical_rows])
+            setattr(qx, attribute, resized_scales)
     out_cuda = qx.dequantize(dtype=out_dtype)
 
     set_cutedsl_backend(True)

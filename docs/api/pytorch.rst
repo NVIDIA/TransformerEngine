@@ -235,6 +235,14 @@ Quantizers
 
 .. autoapiclass:: transformer_engine.pytorch.MXFP8Quantizer(fp8_dtype, *, rowwise=True, columnwise=True)
 
+   Ordinary unswizzled MXFP8 tensors omit outer-dimension padding from their
+   inverse-scale buffers. For a flattened data shape ``(M, N)``, rowwise scales
+   have shape ``(M, roundup(ceil(N / 32), 4))`` and columnwise scales have shape
+   ``(ceil(M / 32), roundup(N, 128))``. This layout is shared by allocation,
+   splitting, and FSDP2 reconstruction. GEMM-swizzled scales and grouped-tensor
+   storage retain their tiled padding. ``get_scale_shape`` retains padded
+   shapes by default; pass ``pad_outer_dim=False`` for the unswizzled layout.
+
 .. autoapiclass:: transformer_engine.pytorch.Float8BlockQuantizer(fp8_dtype, *, rowwise, columnwise, **kwargs)
 
 .. autoapiclass:: transformer_engine.pytorch.NVFP4Quantizer(fp4_dtype, *, rowwise=True, columnwise=True, **kwargs)

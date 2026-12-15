@@ -28,11 +28,14 @@ def _scale_shape(rows, cols, rowwise, compact):
     )
 
 
-def _make_tensor_and_reference(shape, rowwise):
+def _make_tensor_and_reference(shape, rowwise, extra_outer_rows=0, pad_outer=False):
     rows, cols = shape
     compact_shape = _scale_shape(rows, cols, rowwise, compact=True)
     logical_shape = (rows, (cols + 31) // 32) if rowwise else ((rows + 31) // 32, cols)
-    scales = torch.zeros(compact_shape, dtype=torch.uint8, device="cuda")
+    scale_shape = _scale_shape(rows, cols, rowwise, compact=not pad_outer)
+    scales = torch.zeros(
+        (scale_shape[0] + extra_outer_rows, scale_shape[1]), dtype=torch.uint8, device="cuda"
+    )
     scales[: logical_shape[0], : logical_shape[1]] = torch.randint(
         1, 256, logical_shape, dtype=torch.uint8, device="cuda"
     )
@@ -40,7 +43,8 @@ def _make_tensor_and_reference(shape, rowwise):
     padded_rows, padded_cols = _round_up(rows, 128), _round_up(cols, 128)
     padded_shape = _scale_shape(padded_rows, padded_cols, rowwise, compact=False)
     padded = torch.zeros(padded_shape, dtype=torch.uint8, device="cuda")
-    padded[: compact_shape[0], : compact_shape[1]].copy_(scales)
+    padded[: compact_shape[0], : compact_shape[1]].copy_(scales[: compact_shape[0]])
+    scales[compact_shape[0] :].fill_(255)
     reference = swizzle_mxfp8_scale(padded_rows, padded_cols, padded, columnwise=not rowwise)
 
     tensor = MXFP8Tensor(
@@ -68,6 +72,27 @@ def test_compact_scale_swizzle(shape, rowwise):
     actual = tensor._rowwise_scale_inv if rowwise else tensor._columnwise_scale_inv
     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
     assert tensor._with_gemm_swizzled_scales
+
+
+@pytest.mark.skipif(not te.is_mxfp8_available(), reason="MXFP8 requires Blackwell")
+@pytest.mark.parametrize("rowwise", [False, True])
+@pytest.mark.parametrize("multi_tensor", [False, True])
+@pytest.mark.parametrize("pad_outer", [False, True])
+def test_noncanonical_outer_scale_swizzle(rowwise, multi_tensor, pad_outer):
+    """Swizzle ignores extra capacity and always produces the canonical padded output."""
+    tensors_and_references = [
+        _make_tensor_and_reference(shape, rowwise, extra_outer_rows=1, pad_outer=pad_outer)
+        for shape in ((32, 32), (128, 128), (160, 96), (288, 224))
+    ]
+    tensors = [item[0] for item in tensors_and_references]
+    if multi_tensor:
+        tex.multi_tensor_swizzle_scales_for_gemm_(tensors, rowwise, not rowwise)
+    else:
+        for tensor in tensors:
+            tex.swizzle_scales_for_gemm_(tensor)
+    for tensor, reference in tensors_and_references:
+        actual = tensor._rowwise_scale_inv if rowwise else tensor._columnwise_scale_inv
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not te.is_mxfp8_available(), reason="MXFP8 requires Blackwell")

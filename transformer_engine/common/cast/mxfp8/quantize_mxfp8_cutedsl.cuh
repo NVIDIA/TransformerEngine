@@ -168,18 +168,17 @@ inline bool mxfp8_quantize_cutedsl(const MXFP8QuantConfig &config, const Tensor 
   }
 
   if (!config.swizzled) {
-    const size_t padded_rows = DIVUP_TO_MULTIPLE(flat_m, 128);
     const size_t padded_cols = DIVUP_TO_MULTIPLE(flat_n, 128);
     if (config.rowwise) {
       const auto &scales = output_tensor->scale_inv;
-      if (scales.shape.size() != 2 || scales.shape[0] != padded_rows ||
+      if (scales.shape.size() != 2 || scales.shape[0] < flat_m ||
           scales.shape[1] != padded_cols / 32 || !is_aligned_ptr(scales.dptr, 16)) {
         return false;
       }
     }
     if (config.colwise) {
       const auto &scales = output_tensor->columnwise_scale_inv;
-      if (scales.shape.size() != 2 || scales.shape[0] != padded_rows / 32 ||
+      if (scales.shape.size() != 2 || scales.shape[0] < DIVUP(flat_m, size_t{32}) ||
           scales.shape[1] != padded_cols || !is_aligned_ptr(scales.dptr, 16)) {
         return false;
       }

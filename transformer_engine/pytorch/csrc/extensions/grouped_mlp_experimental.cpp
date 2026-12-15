@@ -94,7 +94,14 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> swizzle_scales_and_pack_ptrs_for_
   const NVTEShape scale_shape = convertTorchShape(scale_tensors[0].sizes());
   NVTE_CHECK(scale_shape.ndim == 2,
              "Expected 2D scale tensor, but got shape=", getTensorShape(scale_tensors[0]), ".");
-  const size_t scale_numel = scale_shape.data[0] * scale_shape.data[1];
+  NVTEShape output_scale_shape = scale_shape;
+  if (scaling_mode == NVTE_MXFP8_1D_SCALING) {
+    const size_t rows = get_2d_dims(data_shape)[0];
+    output_scale_shape.data[0] = swizzle_type == SwizzleType::MXFP8Rowwise
+                                     ? roundup(rows, 128)
+                                     : roundup(ceildiv(rows, size_t{32}), 4);
+  }
+  const size_t scale_numel = output_scale_shape.data[0] * output_scale_shape.data[1];
   const size_t scale_dtype_bits = transformer_engine::pytorch::typeToNumBits(scale_dtype);
   const size_t scale_bytes = ceildiv(scale_numel * scale_dtype_bits, 8);
 
@@ -127,7 +134,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> swizzle_scales_and_pack_ptrs_for_
     set_param(inputs_nvte[i], data_param_name, nullptr, data_dtype, data_shape);
     set_param(inputs_nvte[i], scale_param_name, in_scale_ptr, scale_dtype, scale_shape);
     set_param(outputs_nvte[i], data_param_name, nullptr, data_dtype, data_shape);
-    set_param(outputs_nvte[i], scale_param_name, out_scale_ptr, scale_dtype, scale_shape);
+    set_param(outputs_nvte[i], scale_param_name, out_scale_ptr, scale_dtype, output_scale_shape);
   }
 
   // Launch swizzle kernel

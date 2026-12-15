@@ -85,13 +85,21 @@ class MXFP8Quantizer(Quantizer):
         if self.rowwise_usage:
             specs["_rowwise_data"] = (shape, torch.uint8)
             specs["_rowwise_scale_inv"] = (
-                tuple(self.get_scale_shape(shape, columnwise=False)),
+                tuple(
+                    self.get_scale_shape(
+                        shape, columnwise=False, pad_outer_dim=self.optimize_for_gemm
+                    )
+                ),
                 torch.uint8,
             )
         if self.columnwise_usage:
             specs["_columnwise_data"] = (shape, torch.uint8)
             specs["_columnwise_scale_inv"] = (
-                tuple(self.get_scale_shape(shape, columnwise=True)),
+                tuple(
+                    self.get_scale_shape(
+                        shape, columnwise=True, pad_outer_dim=self.optimize_for_gemm
+                    )
+                ),
                 torch.uint8,
             )
         return specs
@@ -147,6 +155,7 @@ class MXFP8Quantizer(Quantizer):
         self,
         shape: Iterable[int],
         columnwise: bool,
+        pad_outer_dim: bool = True,
     ) -> Tuple[int, int]:
         """Calculate the shape of the scaling tensor for MXFP8 1D blockwise quantization.
 
@@ -159,6 +168,10 @@ class MXFP8Quantizer(Quantizer):
             Shape of the input tensor to be quantized
         columnwise : bool
             Whether to use columnwise scaling (True) or rowwise scaling (False)
+        pad_outer_dim : bool, default = True
+            Whether to pad the first scale dimension to the alignment required by
+            GEMM-swizzled scales. Unswizzled scales can omit this padding; the
+            inner dimension remains padded in either layout.
 
         Returns
         -------
@@ -169,18 +182,14 @@ class MXFP8Quantizer(Quantizer):
         CuBLAS doc: https://docs.nvidia.com/cuda/cublas/index.html#d-block-scaling-factors-layout
         """
         if columnwise:
-            # Columnwise: scale_inv shape is [ceildiv(prod(shape[:-1]), BLOCK_SIZE), shape[-1]]
-            # with padding to multiples of [4, 128]
+            outer_dim = ceil_div(math.prod(shape[:-1]), MXFP8_BLOCK_SCALING_SIZE)
             return (
-                round_up_to_nearest_multiple(
-                    ceil_div(math.prod(shape[:-1]), MXFP8_BLOCK_SCALING_SIZE), 4
-                ),
+                round_up_to_nearest_multiple(outer_dim, 4) if pad_outer_dim else outer_dim,
                 round_up_to_nearest_multiple(shape[-1], 128),
             )
-        # Rowwise: scale_inv shape is [prod(shape[:-1]), ceildiv(shape[-1], BLOCK_SIZE)]
-        # with padding to multiples of [128, 4]
+        outer_dim = math.prod(shape[:-1])
         return (
-            round_up_to_nearest_multiple(math.prod(shape[:-1]), 128),
+            round_up_to_nearest_multiple(outer_dim, 128) if pad_outer_dim else outer_dim,
             round_up_to_nearest_multiple(ceil_div(shape[-1], MXFP8_BLOCK_SCALING_SIZE), 4),
         )
 
@@ -421,12 +430,18 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
                 dim_to_split = kwargs["dim"]
             else:
                 dim_to_split = args[2] if len(args) > 2 else 0
+            if tensor.ndim < 2 or split_size <= 0:
+                return super().__torch_dispatch__(func, types, args, kwargs)
+            flattened_split_size = split_size * math.prod(tensor.shape[1:-1])
 
             # Fall back to high-precision if split is non-trivial
             if (
                 dim_to_split != 0
                 or tensor.size(0) % split_size != 0
-                or split_size % MXFP8_BLOCK_SCALING_SIZE != 0
+                or (
+                    tensor._columnwise_data is not None
+                    and flattened_split_size % MXFP8_BLOCK_SCALING_SIZE != 0
+                )
                 or tensor._with_gemm_swizzled_scales
             ):
                 return super().__torch_dispatch__(func, types, args, kwargs)
@@ -443,40 +458,35 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
 
             row_data_splits = _split_data(tensor._rowwise_data)
             col_data_splits = _split_data(tensor._columnwise_data)
+            ref_splits = row_data_splits if row_data_splits is not None else col_data_splits
+            num_splits = len(ref_splits)
 
-            def _split_scale_inv(scale_inv, scale_split_size, pad_multiple):
+            def _split_scale_inv(scale_inv, scale_split_size, outer_dim):
                 if scale_inv is None:
                     return None
-                scale_inv_out = list(
-                    scale_inv.__torch_dispatch__(
-                        func,
-                        types,
-                        [scale_inv, scale_split_size] + list(args[2:]),
-                        kwargs,
-                    )
+                if scale_inv.size(0) != outer_dim:
+                    scale_inv = scale_inv[:outer_dim]
+                if scale_split_size == 0:
+                    return tuple(scale_inv[:0] for _ in range(num_splits))
+                return scale_inv.__torch_dispatch__(
+                    func,
+                    types,
+                    [scale_inv, scale_split_size] + list(args[2:]),
+                    kwargs,
                 )
-                for idx, split_scale_inv_out in enumerate(scale_inv_out):
-                    current_shape = split_scale_inv_out.shape
-                    pad_dim0 = (pad_multiple - current_shape[0] % pad_multiple) % pad_multiple
-                    if pad_dim0 > 0:
-                        scale_inv_out[idx] = torch.nn.functional.pad(
-                            split_scale_inv_out, (0, 0, 0, pad_dim0)
-                        )
-                return scale_inv_out
 
+            flattened_first_dim = math.prod(tensor.shape[:-1])
             row_scale_splits = _split_scale_inv(
                 tensor._rowwise_scale_inv,
-                split_size,
-                128,
+                flattened_split_size,
+                flattened_first_dim,
             )
             col_scale_splits = _split_scale_inv(
                 tensor._columnwise_scale_inv,
-                split_size // MXFP8_BLOCK_SCALING_SIZE,
-                4,
+                flattened_split_size // MXFP8_BLOCK_SCALING_SIZE,
+                ceil_div(flattened_first_dim, MXFP8_BLOCK_SCALING_SIZE),
             )
 
-            ref_splits = row_data_splits if row_data_splits is not None else col_data_splits
-            num_splits = len(ref_splits)
             return [
                 MXFP8Tensor(
                     shape=(
@@ -536,21 +546,19 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
             columnwise_scale_inv = None
             tensor = args[0]
             shape = args[1]
-            first_dim = math.prod(shape[:-1])
             last_dim = shape[-1]
             # Fall back to high-precision for shapes the quantizer cannot
             # represent. Only last_dim % 16 is required (matches the relaxed
             # C++ quantizer); partial trailing blocks use ceildiv.
             if last_dim % 16 != 0:
                 return super().__torch_dispatch__(func, types, args, kwargs)
-            rowwise_scale_inv_shape = [
-                first_dim,
-                round_up_to_nearest_multiple(ceil_div(last_dim, MXFP8_BLOCK_SCALING_SIZE), 4),
-            ]
-            columnwise_scale_inv_shape = [
-                ceil_div(first_dim, MXFP8_BLOCK_SCALING_SIZE),
-                round_up_to_nearest_multiple(last_dim, 128),
-            ]
+            quantizer = tensor._get_quantizer()
+            rowwise_scale_inv_shape = quantizer.get_scale_shape(
+                shape, columnwise=False, pad_outer_dim=tensor._with_gemm_swizzled_scales
+            )
+            columnwise_scale_inv_shape = quantizer.get_scale_shape(
+                shape, columnwise=True, pad_outer_dim=tensor._with_gemm_swizzled_scales
+            )
             if tensor._rowwise_data is not None:
                 rowwise_data = tensor._rowwise_data.__torch_dispatch__(
                     func,
@@ -626,8 +634,7 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
             )
         reshard_after_forward = param_group._reshard_after_forward
 
-        # Remove padding from scale inverses before allgather
-        # Rowwise scale_inv should be divisible by [128,4], columnwise by [4, 128]
+        # Remove legacy outer padding before all-gather.
         rowwise_scale_inv = self._rowwise_scale_inv
         columnwise_scale_inv = self._columnwise_scale_inv
         shape = self.shape
@@ -707,23 +714,6 @@ class MXFP8Tensor(MXFP8TensorStorage, QuantizedTensor):
         columnwise_data, columnwise_scale_inv = (
             all_gather_outputs[-2:] if columnwise_usage else (None, None)
         )
-
-        # Add padding to scale_inv tensors to be multiples of [128, 4]for rowwise and [4, 128] for columnwise
-        if rowwise_scale_inv is not None:
-            # Pad rowwise_scale_inv to be a multiple of [128, 4]
-            current_shape = rowwise_scale_inv.shape
-            pad_dim0 = (128 - current_shape[0] % 128) % 128
-            if pad_dim0 > 0:
-                rowwise_scale_inv = torch.nn.functional.pad(rowwise_scale_inv, (0, 0, 0, pad_dim0))
-
-        if columnwise_scale_inv is not None:
-            # Pad columnwise_scale_inv to be a multiple of [4, 128]
-            current_shape = columnwise_scale_inv.shape
-            pad_dim0 = (4 - current_shape[0] % 4) % 4
-            if pad_dim0 > 0:
-                columnwise_scale_inv = torch.nn.functional.pad(
-                    columnwise_scale_inv, (0, 0, 0, pad_dim0)
-                )
 
         if out is not None:
             out._rowwise_data = rowwise_data
@@ -907,6 +897,12 @@ def _make_mxfp8_tensor_in_reduce_ex(
     with_gemm_swizzled_scales: bool = False,
 ) -> MXFP8Tensor:
     """Reconstruct an ``MXFP8Tensor`` from its ``__reduce_ex__`` payload."""
+    if not with_gemm_swizzled_scales:
+        rows = math.prod(shape[:-1])
+        if rowwise_scale_inv is not None:
+            rowwise_scale_inv = rowwise_scale_inv[:rows]
+        if columnwise_scale_inv is not None:
+            columnwise_scale_inv = columnwise_scale_inv[: ceil_div(rows, MXFP8_BLOCK_SCALING_SIZE)]
     # Infer device from inner buffers so the wrapper subclass stays
     # consistent with its data (CPU after DCP staging deserialize,
     # CUDA after the usual quantize path).

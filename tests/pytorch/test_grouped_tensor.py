@@ -576,6 +576,68 @@ class TestGroupedTensor:
             expected_offset = _rowwise_offset_bytes(i * numel, quantization)
             assert rowwise_data.data_ptr() == original_data_ptr + expected_offset
 
+    @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+    @pytest.mark.parametrize(
+        "shapes,scale_offsets",
+        [
+            ([(64, 128), (64, 128)], [0, 512, 1024]),
+            ([(64, 128), (192, 128)], [0, 512, 1536]),
+            ([(128, 128), (128, 128)], [0, 512, 1024]),
+            ([(128, 128), (256, 128)], [0, 512, 1536]),
+        ],
+    )
+    @pytest.mark.parametrize("usage", ["rowwise", "columnwise", "both"])
+    @pytest.mark.parametrize("optimize_for_gemm", [False, True])
+    def test_mxfp8_split_scale_layout_and_copy(
+        self, shapes, scale_offsets, usage, optimize_for_gemm
+    ) -> None:
+        """Export compact members while retaining the padded grouped kernel buffers."""
+        quantizer = MXFP8Quantizer(
+            fp8_dtype=te.DType.kFloat8E4M3,
+            rowwise=usage != "columnwise",
+            columnwise=usage != "rowwise",
+        )
+        quantizer.optimize_for_gemm = optimize_for_gemm
+        grouped = GroupedTensor.make_grouped_tensor_with_shapes(
+            num_tensors=len(shapes),
+            shapes=shapes,
+            quantizer=quantizer,
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        references = [
+            quantizer(torch.randn(shape, dtype=torch.bfloat16, device="cuda")) for shape in shapes
+        ]
+        members = grouped.split_into_quantized_tensors()
+        for index, (member, reference) in enumerate(zip(members, references)):
+            for direction, backing_name, offsets_name in (
+                ("rowwise", "scale_inv", "scale_inv_offsets"),
+                ("columnwise", "columnwise_scale_inv", "columnwise_scale_inv_offsets"),
+            ):
+                scales = getattr(member, f"_{direction}_scale_inv")
+                if scales is not None:
+                    backing = getattr(grouped, backing_name)
+                    assert getattr(grouped, offsets_name) == scale_offsets
+                    assert backing.numel() == scale_offsets[-1]
+                    assert scales.shape == getattr(reference, f"_{direction}_scale_inv").shape
+                    assert scales.is_contiguous()
+                    assert scales.data_ptr() == backing.data_ptr() + scale_offsets[index]
+            member.copy_from_storage(reference)
+            restored = quantizer.make_empty(shapes[index], dtype=torch.bfloat16, device="cuda")
+            restored.copy_(member)
+            torch.testing.assert_close(
+                restored.dequantize(), reference.dequantize(), rtol=0, atol=0
+            )
+
+        if (
+            not optimize_for_gemm
+            and usage != "both"
+            and all(shape[0] % 128 == 0 for shape in shapes)
+        ):
+            dequantized = tex.group_dequantize(grouped, te.DType.kBFloat16)
+            for actual, reference in zip(dequantized.split_into_quantized_tensors(), references):
+                torch.testing.assert_close(actual, reference.dequantize(), rtol=0, atol=0)
+
     @pytest.mark.parametrize(
         "quantization", [pytest.param(None, id="unquantized"), *_quantization_params]
     )

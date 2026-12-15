@@ -284,15 +284,14 @@ class MXFP8QuantizeConfig:
         sym_M = cute.sym_int32()
         sym_N = cute.sym_int32(divisibility=SYM_N_DIVISIBILITY)
         in_shape = out_shape = (sym_M, sym_N)
-        # TE allocates scale tensors at a padded shape (see
-        # MXFP8Quantizer::get_scale_shape in transformer_engine/pytorch/csrc):
-        #   rowwise:    (roundup(M, 128),           roundup(ceildiv(N, 32), 4))
-        #   columnwise: (roundup(ceildiv(M, 32), 4), roundup(N, 128))
-        # These padded extents are NOT M/N (and SymInt has no `//`/`+`), so give the
-        # scales their own fresh syms carrying the divisibility the padding
-        # guarantees (rowwise: 128 x 4; colwise: 4 x 128).
-        scale_rowwise_shape = (cute.sym_int32(divisibility=128), cute.sym_int32(divisibility=4))
-        scale_colwise_shape = (cute.sym_int32(divisibility=4), cute.sym_int32(divisibility=128))
+        scale_rowwise_shape = (
+            cute.sym_int32(divisibility=128 if self.WITH_GEMM_SWIZZLED_SCALES else 1),
+            cute.sym_int32(divisibility=4),
+        )
+        scale_colwise_shape = (
+            cute.sym_int32(divisibility=4 if self.WITH_GEMM_SWIZZLED_SCALES else 1),
+            cute.sym_int32(divisibility=128),
+        )
         ws_shape = (cute.sym_int32(), sym_N)  # (blocks_Y, N); N ties to input N
         # Native FP8/E8M0 dtypes at the FFI boundary (matches the DLPack dtype the C++
         # bridge sends).
@@ -471,9 +470,14 @@ class MXFP8GatedQuantizeConfig(MXFP8QuantizeConfig):
         sym_N = cute.sym_int32(divisibility=32)
         sym_2N = cute.sym_int32(divisibility=64)
         out_cols = sym_2N if self.IS_BWD else sym_N
-        # Padded scale shapes, see MXFP8QuantizeConfig.compile
-        scale_rowwise_shape = (cute.sym_int32(divisibility=128), cute.sym_int32(divisibility=4))
-        scale_colwise_shape = (cute.sym_int32(divisibility=4), cute.sym_int32(divisibility=128))
+        scale_rowwise_shape = (
+            cute.sym_int32(divisibility=128 if self.WITH_GEMM_SWIZZLED_SCALES else 1),
+            cute.sym_int32(divisibility=4),
+        )
+        scale_colwise_shape = (
+            cute.sym_int32(divisibility=4 if self.WITH_GEMM_SWIZZLED_SCALES else 1),
+            cute.sym_int32(divisibility=128),
+        )
         # Only the activation's own params are runtime arguments; the others are compiled as None
         # and the C++ launcher passes None for them.
         clamped = self.GATED_ACTIVATION == "clamped_swiglu"
