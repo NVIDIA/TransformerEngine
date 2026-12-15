@@ -436,7 +436,7 @@ class NVFP4RowScaledGroupQuantizeKernel:
             if cutlass.const_expr(cfg.RETURN_ROWWISE):
                 sO_row_tile = sO_row_tiles[(None, None), buf]
                 sS_row_tile = cute.local_tile(sS_row_chunk, scale_tiler, (stage_y, stage_x))
-                cX_tile = cute.local_tile(cX_chunk, (TILE, TILE), (stage_y, stage_x)),
+                cX_tile = cute.local_tile(cX_chunk, (TILE, TILE), (stage_y, stage_x))
                 rowwise_tile(
                     sX_tile,
                     sO_row_tile,
