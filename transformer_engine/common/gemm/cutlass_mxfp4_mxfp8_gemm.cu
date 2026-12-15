@@ -182,7 +182,7 @@ void cutlass_mxfp4_mxfp8_gemm(const Tensor *inputA, const Tensor *inputB, const 
     bias_dtype = inputBias->data.dtype;
   }
 
-  // TODO(klakhani): Add the SM120 path using the CUTLASS Sm120 builder.
+  // TODO(KshitijLakhani): Add the SM120 path using the CUTLASS Sm120 builder.
   const int sm = cuda::sm_arch();
   NVTE_CHECK(sm >= 100 && sm < 120, "MXFP4 x MXFP8 GEMM requires SM10x or SM11x (got SM", sm, ").");
 
