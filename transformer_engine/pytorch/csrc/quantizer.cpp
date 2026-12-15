@@ -1288,6 +1288,11 @@ std::pair<TensorWrapper, py::object> Float8BlockQuantizer::convert_and_update_te
   const DType dtype = tensor.attr("_fp8_dtype").cast<DType>();
   bool is_2D_scaled = tensor.attr("_is_2D_scaled").cast<bool>();
   const bool with_gemm_swizzled_scales = true;
+  const auto tensor_rowwise_scale_option =
+      static_cast<transformer_engine::detail::FP8BlockwiseRowwiseOption>(
+          tensor.attr("_block_scaling_rowwise_scale_layout").cast<int>());
+  NVTE_CHECK(tensor_rowwise_scale_option == rowwise_scale_option,
+             "In-place FP8 blockwise quantization requires matching rowwise scale layouts");
 
   // Extract buffers from Python tensor
   auto get_tensor = [&tensor](const char* name) -> std::optional<at::Tensor> {

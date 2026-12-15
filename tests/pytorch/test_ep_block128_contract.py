@@ -8,7 +8,7 @@ import weakref
 
 import pytest
 import torch
-import transformer_engine.pytorch  # Load the common library before the binding.
+import transformer_engine.pytorch as te  # Load the common library before the binding.
 import transformer_engine_torch as tex
 from transformer_engine.common.recipe import Float8BlockScaling
 from transformer_engine.pytorch.ep import _quantize_float8_blockwise
@@ -37,7 +37,7 @@ def check_columnwise(data, scales, source, power_of_two=False, epsilon=0.0):
 
 def quantize_payload(source, epsilon, power_of_two, columnwise):
     quantizer = Float8BlockQuantizer(
-        tex.DType.kFloat8E4M3,
+        te.DType.kFloat8E4M3,
         rowwise=True,
         columnwise=columnwise,
         block_scaling_dim=1,
@@ -96,7 +96,7 @@ def main():
     x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
     data, wire, gemm = quantize_payload(x, 0.0, True, False)
     quantizer = Float8BlockQuantizer(
-        tex.DType.kFloat8E4M3,
+        te.DType.kFloat8E4M3,
         rowwise=True,
         columnwise=True,
         block_scaling_dim=1,
@@ -116,7 +116,7 @@ def main():
         with_gemm_swizzled_scales=True,
     )
     bf16 = tex.group_requantize_inplace(
-        grouped, quantizer, 1, counts, tex.DType.kBFloat16, offsets, True
+        grouped, quantizer, 1, counts, te.DType.kBFloat16, offsets, True
     )
     expected = data.view(torch.float8_e4m3fn).float() * wire.repeat_interleave(128, dim=1)
     torch.testing.assert_close(bf16, expected.bfloat16(), rtol=0, atol=0)
@@ -125,7 +125,7 @@ def main():
     for power_of_two in (False, True):
         for epsilon in (0.0, 16.0):
             config_quantizer = Float8BlockQuantizer(
-                tex.DType.kFloat8E4M3,
+                te.DType.kFloat8E4M3,
                 rowwise=True,
                 columnwise=True,
                 block_scaling_dim=1,
@@ -144,7 +144,7 @@ def main():
                 with_gemm_swizzled_scales=True,
             )
             tex.group_requantize_inplace(
-                configured, config_quantizer, 1, counts, tex.DType.kBFloat16, offsets
+                configured, config_quantizer, 1, counts, te.DType.kBFloat16, offsets
             )
             check_columnwise(
                 configured.columnwise_data.view(hidden, rows),
@@ -179,7 +179,7 @@ def main():
             torch.cuda.synchronize()
             with torch.cuda.graph(graph):
                 result = tex.group_requantize_inplace(
-                    configured, quantizer, 1, counts, tex.DType.kBFloat16, offsets, True
+                    configured, quantizer, 1, counts, te.DType.kBFloat16, offsets, True
                 )
             graph.replay()
             torch.cuda.synchronize()
@@ -202,7 +202,7 @@ def main():
     cw_before = saved_cw.clone()
     scale_before = saved_scale.clone()
     returned = tex.group_requantize_inplace(
-        grouped, quantizer, 1, counts, tex.DType.kBFloat16, offsets, True
+        grouped, quantizer, 1, counts, te.DType.kBFloat16, offsets, True
     )
     torch.testing.assert_close(returned, expected.bfloat16(), rtol=0, atol=0)
     assert grouped.columnwise_data is saved_cw
@@ -222,7 +222,7 @@ def main():
         with_gemm_swizzled_scales=True,
     )
     returned = tex.group_requantize_inplace(
-        row_only_group, quantizer, 1, counts, tex.DType.kBFloat16, offsets, True
+        row_only_group, quantizer, 1, counts, te.DType.kBFloat16, offsets, True
     )
     torch.testing.assert_close(returned, expected.bfloat16(), rtol=0, atol=0)
     assert row_only_group.columnwise_data is None
@@ -245,7 +245,7 @@ def main():
     torch.cuda.synchronize()
     with torch.cuda.graph(graph):
         graph_bf16 = tex.group_requantize_inplace(
-            graph_group, quantizer, 1, counts, tex.DType.kBFloat16, offsets, True
+            graph_group, quantizer, 1, counts, te.DType.kBFloat16, offsets, True
         )
     graph.replay()
     torch.cuda.synchronize()
@@ -273,7 +273,7 @@ def main():
         with_gemm_swizzled_scales=True,
     )
     bf16 = tex.group_requantize_inplace(
-        grouped, quantizer, 2, counts, tex.DType.kBFloat16, offsets, True
+        grouped, quantizer, 2, counts, te.DType.kBFloat16, offsets, True
     )
     expected = torch.cat(
         [
@@ -322,7 +322,7 @@ def main():
 
     live_group = make_capacity_group()
     live_bf16 = tex.group_requantize_inplace(
-        live_group, quantizer, 3, counts, tex.DType.kBFloat16, offsets, True
+        live_group, quantizer, 3, counts, te.DType.kBFloat16, offsets, True
     )
     expected0 = packed[0][0].view(torch.float8_e4m3fn).float() * packed[0][2].T.repeat_interleave(
         128, 1
@@ -348,7 +348,7 @@ def main():
     for capacity in (0, 256):
         for request_cw in (False, True):
             empty_quantizer = Float8BlockQuantizer(
-                tex.DType.kFloat8E4M3,
+                te.DType.kFloat8E4M3,
                 rowwise=True,
                 columnwise=request_cw,
                 block_scaling_dim=1,
@@ -374,7 +374,7 @@ def main():
                     empty_quantizer,
                     3,
                     empty_counts,
-                    tex.DType.kBFloat16,
+                    te.DType.kBFloat16,
                     empty_offsets,
                     True,
                 )
@@ -415,7 +415,7 @@ def main():
         )
         try:
             tex.group_requantize_inplace(
-                grouped, quantizer, 1, counts, tex.DType.kBFloat16, invalid, True
+                grouped, quantizer, 1, counts, te.DType.kBFloat16, invalid, True
             )
         except RuntimeError as error:
             assert message in str(error), str(error)
@@ -444,7 +444,7 @@ def test_compact_block128_scales_are_transformed_inside_group_requantize():
     counts = torch.tensor([128, 128], device="cuda", dtype=torch.int64)
     offsets = torch.tensor([0, 128, 256], device="cuda", dtype=torch.int64) * hidden
     quantizer = Float8BlockQuantizer(
-        tex.DType.kFloat8E4M3,
+        te.DType.kFloat8E4M3,
         rowwise=True,
         columnwise=True,
         block_scaling_dim=1,
@@ -459,10 +459,11 @@ def test_compact_block128_scales_are_transformed_inside_group_requantize():
         scale_inv=wire.flatten(),
         first_dims=counts,
         tensor_offsets=offsets,
+        block_scaling_rowwise_scale_layout=tex.FP8BlockwiseRowwiseOption.ROWWISE_COMPACT,
     )
 
     dequantized = tex.group_requantize_inplace(
-        grouped, quantizer, 2, counts, tex.DType.kBFloat16, offsets, True
+        grouped, quantizer, 2, counts, te.DType.kBFloat16, offsets, True
     )
     expected_scales = torch.cat((gemm[:, :128].flatten(), gemm[:, 128:].flatten()))
     expected_dequantized = data.view(torch.float8_e4m3fn).float() * wire[

@@ -58,6 +58,14 @@ def test_rowwise_layout_option_single_tensor(rows, hidden):
     torch.testing.assert_close(compact.dequantize(), gemm.dequantize(), rtol=0, atol=0)
 
 
+def test_in_place_quantization_rejects_rowwise_layout_mismatch():
+    source = torch.randn(256, 4096, dtype=torch.bfloat16, device="cuda")
+    gemm = make_quantizer(tex.FP8BlockwiseRowwiseOption.ROWWISE_GEMM_READY, False)(source)
+    compact_quantizer = make_quantizer(tex.FP8BlockwiseRowwiseOption.ROWWISE_COMPACT, False)
+    with pytest.raises(RuntimeError, match="matching rowwise scale layouts"):
+        compact_quantizer.update_quantized(source, gemm)
+
+
 def test_rowwise_layout_is_preserved_by_value_rebuild():
     compact = make_quantizer(tex.FP8BlockwiseRowwiseOption.ROWWISE_COMPACT, False)
     gemm = make_quantizer(tex.FP8BlockwiseRowwiseOption.ROWWISE_GEMM_READY, False)
