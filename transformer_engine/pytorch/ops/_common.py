@@ -12,6 +12,7 @@ import torch
 
 from transformer_engine_torch import FP8TensorMeta
 from transformer_engine.pytorch.device import te_device_type
+from ..distributed_weight import is_distributed_weight
 from ..dynamo.tensor_spec import TensorSpec
 from ..ep import (
     EpBuffer,
@@ -215,14 +216,37 @@ def get_main_grad_from_param(
     weight_param: torch.nn.Parameter,
     *,
     op_label: str = "",
+    is_dist_weight: Optional[bool] = None,
 ) -> torch.Tensor:
-    """Refresh ``main_grad`` from FSDP (if applicable) and return it.
+    """Return the destination buffer for a fused wgrad GEMM.
+
     Used by Megatron-LM-style wgrad fusion paths
     (``accumulate_into_main_grad=True``) to obtain the buffer the wgrad GEMM
-    will write into.
-    Raises if the parameter does not have a ``main_grad`` attribute or if it
-    is ``None``.
+    will write into:
+    - Distributed weights (e.g. GTP / MoonEP): ``weight_param.grad_buffer()``
+      (transient unsharded buffer reduced into ``main_grad`` during finalization).
+      Grouped callers whose leader carries ``is_distributed_weight`` while every
+      member binds ``grad_buffer()`` pass ``is_dist_weight=True``.
+    - Megatron-FSDP (``__fsdp_param__``): refreshes ``weight_param.main_grad``
+      from ``weight_param.get_main_grad()``.
+    - Standard DDP: ``weight_param.main_grad``.
+
+    Raises if the resolved buffer is missing or ``None``.
     """
+    if is_dist_weight is None:
+        is_dist_weight = is_distributed_weight(weight_param)
+    if is_dist_weight:
+        grad_buffer_fn = getattr(weight_param, "grad_buffer", None)
+        if callable(grad_buffer_fn):
+            grad_buf = grad_buffer_fn()
+            if grad_buf is not None:
+                return grad_buf
+        prefix = f"{op_label} " if op_label else ""
+        raise RuntimeError(
+            f"{prefix}operation is configured with accumulate_into_main_grad=True "
+            "for a distributed weight, but weight parameter does not provide a "
+            "valid grad_buffer() tensor"
+        )
     if hasattr(weight_param, "__fsdp_param__"):
         weight_param.main_grad = weight_param.get_main_grad()
     if not hasattr(weight_param, "main_grad") or weight_param.main_grad is None:
@@ -235,12 +259,15 @@ def get_main_grad_from_param(
 
 
 def get_accumulate_flag_in_param(weight_param: torch.nn.Parameter) -> bool:
-    """Return whether the wgrad GEMM should accumulate into ``main_grad``.
+    """Return whether the wgrad GEMM should accumulate into the target grad buffer.
 
-    Returns ``False`` (i.e. overwrite) when the parameter has
-    ``overwrite_main_grad=True`` (used in Megatron-FSDP), and ``True``
-    otherwise.
+    Returns ``False`` (i.e. overwrite) for distributed weights (whose
+    ``grad_buffer()`` is a recycled unsharded buffer reduced into ``main_grad``
+    during finalization) and when ``overwrite_main_grad=True`` (used in
+    Megatron-FSDP), and ``True`` otherwise.
     """
+    if is_distributed_weight(weight_param):
+        return False
     return not getattr(weight_param, "overwrite_main_grad", False)
 
 

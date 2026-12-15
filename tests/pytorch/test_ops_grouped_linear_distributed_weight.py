@@ -296,8 +296,13 @@ def test_ops_grouped_linear_distributed_rowwise_mxfp8_weight(split_alignment):
 
 
 @pytest.mark.parametrize("num_gemms", [1, 2])
-def test_ops_grouped_linear_distributed_weight_uses_grad_buffer(num_gemms):
-    """When every distributed weight provides grad_buffer(), wgrad GEMM writes directly into it."""
+@pytest.mark.parametrize("accumulate_into_main_grad", [True, False])
+def test_ops_grouped_linear_distributed_weight_uses_grad_buffer(
+    num_gemms, accumulate_into_main_grad
+):
+    """With accumulate_into_main_grad=True, wgrad GEMM overwrites grad_buffer() directly;
+    with accumulate_into_main_grad=False, it allocates a fresh buffer without calling grad_buffer().
+    """
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     torch.manual_seed(0)
@@ -314,15 +319,31 @@ def test_ops_grouped_linear_distributed_weight_uses_grad_buffer(num_gemms):
             self.grad_buffer_calls += 1
             return self.wgrad_scratch
 
-    op = te.ops.GroupedLinear(num_gemms, in_f, out_f, bias=False, device=device, dtype=dtype)
+    op = te.ops.GroupedLinear(
+        num_gemms,
+        in_f,
+        out_f,
+        bias=False,
+        device=device,
+        dtype=dtype,
+        accumulate_into_main_grad=accumulate_into_main_grad,
+    )
     reference = te.ops.GroupedLinear(num_gemms, in_f, out_f, bias=False, device=device, dtype=dtype)
     reference.load_state_dict(op.state_dict())
 
     shards = []
     for i in range(num_gemms):
-        shard = _GradBufWeight(getattr(op, f"weight{i}").data)
+        if i == 0:
+            shard = _GradBufWeight(getattr(op, f"weight{i}").data)
+        else:
+            # Mirror MoonEP's leader-only marker: only weight0 carries is_distributed_weight,
+            # while every member binds grad_buffer().
+            shard = torch.nn.Parameter(getattr(op, f"weight{i}").data)
+            shard.grad_buffer = lambda s=shard: (
+                setattr(s, "grad_buffer_calls", s.grad_buffer_calls + 1) or s.wgrad_scratch
+            )
         shard.main_grad = torch.zeros((out_f, in_f), dtype=torch.float32, device=device)
-        shard.wgrad_scratch = torch.empty((out_f, in_f), dtype=torch.float32, device=device)
+        shard.wgrad_scratch = torch.full((out_f, in_f), 1234.0, dtype=torch.float32, device=device)
         shard.grad_buffer_calls = 0
         shard.grad_added_to_main_grad = False
         setattr(op, f"weight{i}", shard)
@@ -343,8 +364,13 @@ def test_ops_grouped_linear_distributed_weight_uses_grad_buffer(num_gemms):
     reference(ref_x, split_sizes).sum().backward()
 
     assert leader.calls["finalize"] == 1
-    assert [w.grad_buffer_calls for w in shards] == [1] * num_gemms
-    assert leader.finalized_ptrs == [w.wgrad_scratch.data_ptr() for w in shards]
+    if accumulate_into_main_grad:
+        assert [w.grad_buffer_calls for w in shards] == [1] * num_gemms
+        assert leader.finalized_ptrs == [w.wgrad_scratch.data_ptr() for w in shards]
+    else:
+        assert [w.grad_buffer_calls for w in shards] == [0] * num_gemms
+        assert leader.finalized_ptrs != [w.wgrad_scratch.data_ptr() for w in shards]
+        assert set(leader.wgrad_dtypes) == {torch.float32}
     for i in range(num_gemms):
         torch.testing.assert_close(
             getattr(op, f"weight{i}").main_grad.to(dtype),

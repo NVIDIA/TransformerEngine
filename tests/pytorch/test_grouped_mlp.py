@@ -4522,7 +4522,7 @@ def _make_fake_dist_leader(op, num_gemms, *, fwd_scale, bwd_scale, gather_quanti
     for i in range(num_gemms):
         shard = _FakeDistWeight(getattr(op, f"weight{i}").data)
         shard.main_grad = torch.zeros_like(shard, dtype=torch.float32)
-        shard.wgrad_scratch = torch.empty_like(shard.data)
+        shard.wgrad_scratch = torch.full_like(shard.data, 1234.0)
         shard.grad_buffer_calls = 0
         shard.grad_added_to_main_grad = False  # DDP initializes this on every param
         setattr(op, f"weight{i}", shard)
@@ -4550,7 +4550,14 @@ def _skip_unless_fused_mxfp8_supported(device: str, dtype: torch.dtype) -> None:
 
 
 def _make_dist_grouped_mlp(
-    group_size, hidden_size, split_alignment, glu_interleave_size, dtype, device
+    group_size,
+    hidden_size,
+    split_alignment,
+    glu_interleave_size,
+    dtype,
+    device,
+    *,
+    accumulate_into_main_grad: bool = False,
 ):
     fc1 = te.ops.GroupedLinear(
         group_size,
@@ -4560,6 +4567,7 @@ def _make_dist_grouped_mlp(
         device=device,
         dtype=dtype,
         split_alignment=split_alignment,
+        accumulate_into_main_grad=accumulate_into_main_grad,
     )
     fc2 = te.ops.GroupedLinear(
         group_size,
@@ -4569,6 +4577,7 @@ def _make_dist_grouped_mlp(
         device=device,
         dtype=dtype,
         split_alignment=split_alignment,
+        accumulate_into_main_grad=accumulate_into_main_grad,
     )
     module = te.ops.Sequential(
         fc1, te.ops.ScaledSwiGLU(glu_interleave_size=glu_interleave_size), fc2
@@ -4645,7 +4654,13 @@ class TestGroupedMLPDistributedWeight:
         total_tokens = int(split_sizes.sum().item())
 
         module, fc1, fc2 = _make_dist_grouped_mlp(
-            group_size, hidden_size, split_alignment, glu_interleave_size, dtype, device
+            group_size,
+            hidden_size,
+            split_alignment,
+            glu_interleave_size,
+            dtype,
+            device,
+            accumulate_into_main_grad=True,
         )
         reference, ref_fc1, ref_fc2 = _make_dist_grouped_mlp(
             group_size, hidden_size, split_alignment, glu_interleave_size, dtype, device
@@ -5498,7 +5513,7 @@ class _ShardedBf16Weight(torch.nn.Parameter):
         return [torch.zeros_like(shard) for shard in self._group]
 
     def grad_buffer(self):
-        return torch.empty_like(self._full[0], dtype=self.main_grad.dtype)
+        return self.data
 
 
 def _shard_grouped_linear(fc) -> _ShardedBf16Weight:
