@@ -84,6 +84,7 @@ class CrossEntropyFunction(torch.autograd.Function):
         overwrite_input=False,
         return_argmax=False,
         grad_quantizer=None,
+        stable=False,
     ):
         """Compute the loss and save the input and softmax statistics for backward."""
 
@@ -111,11 +112,13 @@ class CrossEntropyFunction(torch.autograd.Function):
             ignore_idx,
             overwrite_input,
             return_argmax,
+            stable,
         )
         tensors_to_save = (saved_input.detach(), stats, target)
         if reduce_loss:
             tensors_to_save += (n_non_ignore,)
         ctx.save_for_backward(*tensors_to_save)
+        ctx.stable = stable
         ctx.label_smoothing = label_smoothing
         ctx.reduce_loss = reduce_loss
         ctx.rank = rank
@@ -153,10 +156,11 @@ class CrossEntropyFunction(torch.autograd.Function):
             ctx.world_size,
             ctx.ignore_idx,
             ctx.grad_quantizer,
+            ctx.stable,
         )
         if ctx.overwrite_input:
             torch.autograd.graph.increment_version(saved_input)
-        return grad_input, None, None, None, None, None, None, None, None
+        return grad_input, None, None, None, None, None, None, None, None, None
 
 
 def _validate_inputs(
@@ -205,6 +209,7 @@ def _parallel_cross_entropy_overwrite_input(
     ignore_idx: int,
     return_argmax: bool,
     grad_quantizer: Optional[MXFP8Quantizer],
+    stable: bool,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """Run destructive cross entropy outside Torch Dynamo's compiled graph."""
 
@@ -218,6 +223,7 @@ def _parallel_cross_entropy_overwrite_input(
         True,
         return_argmax,
         grad_quantizer,
+        stable,
     )
 
 
@@ -233,12 +239,14 @@ def parallel_cross_entropy(
     overwrite_input: bool = False,
     return_argmax: bool = False,
     grad_quantizer: Optional[MXFP8Quantizer] = None,
+    stable: bool = False,
     _input: Optional[torch.Tensor] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """Cross entropy loss with optional distributed reduction.
 
     Loss and derivative calculations use FP32 arithmetic for BF16 and FP32
-    inputs. The returned loss is FP32.
+    inputs. The returned loss is FP32. Input gradients use the input dtype unless
+    ``grad_quantizer`` is specified.
 
     By default, ``inp`` is preserved. With ``overwrite_input=True``, ``inp``
     must be contiguous and its storage is overwritten during backward. Callers
@@ -298,6 +306,13 @@ def parallel_cross_entropy(
         format, with a usage the gradient lacks, or with compact scales where the gradient
         has GEMM-swizzled ones (a row-parallel layer with sequence parallelism).
 
+    stable : bool, default = False
+        Preserve small losses and target gradients for highly confident predictions
+        by avoiding rounding the target probability to one (softmax collapse; see
+        `arXiv:2610.31642 <https://arxiv.org/abs/2610.31642>`_). Saves one additional
+        FP32 value per input row for backward. Gradients can still underflow if
+        they are too small to represent in the input dtype.
+
     Returns
     -------
     torch.Tensor or tuple of torch.Tensor
@@ -330,6 +345,7 @@ def parallel_cross_entropy(
             ignore_idx,
             return_argmax,
             grad_quantizer,
+            stable,
         )
     return CrossEntropyFunction.apply(
         inp,
@@ -341,4 +357,5 @@ def parallel_cross_entropy(
         overwrite_input,
         return_argmax,
         grad_quantizer,
+        stable,
     )

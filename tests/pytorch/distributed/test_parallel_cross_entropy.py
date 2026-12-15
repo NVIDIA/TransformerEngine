@@ -29,7 +29,7 @@ sys.path = [str(pathlib.Path(__file__).resolve().parent.parent)] + sys.path
 from utils import KernelLaunchCounter, dtype_tols
 
 
-def _run_tensor_parallel(rank, world_size, init_file, label_smoothing):
+def _run_tensor_parallel(rank, world_size, init_file, label_smoothing, stable):
     """Two-rank correctness worker for tensor-parallel cross entropy."""
 
     torch.cuda.set_device(rank)
@@ -43,63 +43,105 @@ def _run_tensor_parallel(rank, world_size, init_file, label_smoothing):
     )
     try:
         generator = torch.Generator().manual_seed(2025)
-        shape = (2, 3, 22)
-        local_vocab = shape[-1] // world_size
-        target = torch.randint(
-            0,
-            shape[-1],
-            shape[:-1],
-            generator=generator,
-        ).to(device)
-        target[0, 2] = -100
-        external_grad = torch.randn(shape[:-1], generator=generator).to(device)
+        for shape in ((2, 3, 22), (32, 16, 16386), (256, 16, 16386)):
+            local_vocab = shape[-1] // world_size
+            target = torch.randint(
+                0,
+                shape[-1],
+                shape[:-1],
+                generator=generator,
+            ).to(device)
+            target[0, 0] = shape[-1] - 1
+            target[0, 2] = -100
+            external_grad = torch.randn(shape[:-1], generator=generator).to(device)
 
-        for dtype in (torch.float32, torch.bfloat16):
-            global_values = torch.randn(shape, generator=generator).to(device=device, dtype=dtype)
-            vocab_start = rank * local_vocab
-            local_values = global_values[..., vocab_start : vocab_start + local_vocab]
-            for reduce_loss in (False, True):
-                for overwrite_input in (False, True):
-                    local_logits = local_values.clone().requires_grad_()
-                    local_before = local_logits.detach().clone()
-                    version_before = local_logits._version
-                    ref_logits = global_values.float().clone().requires_grad_()
+            for dtype in (torch.float32, torch.bfloat16):
+                global_values = torch.randn(shape, generator=generator).to(
+                    device=device, dtype=dtype
+                )
+                if label_smoothing == 0.0:
+                    global_values[0, 0, :local_vocab] = -torch.inf
+                vocab_start = rank * local_vocab
+                local_values = global_values[..., vocab_start : vocab_start + local_vocab]
+                for reduce_loss in (False, True):
+                    for overwrite_input in (False, True):
+                        local_logits = local_values.clone().requires_grad_()
+                        local_before = local_logits.detach().clone()
+                        version_before = local_logits._version
+                        ref_logits = global_values.float().clone().requires_grad_()
 
-                    loss = parallel_cross_entropy(
-                        local_logits,
-                        target,
-                        label_smoothing=label_smoothing,
-                        reduce_loss=reduce_loss,
-                        dist_process_group=dist.group.WORLD,
-                        overwrite_input=overwrite_input,
-                    )
-                    ref_loss = torch.nn.functional.cross_entropy(
-                        ref_logits.reshape(-1, shape[-1]),
-                        target.reshape(-1),
-                        label_smoothing=label_smoothing,
-                        reduction="mean" if reduce_loss else "none",
-                    ).reshape_as(loss)
-                    loss_grad = torch.full_like(loss, 0.37) if reduce_loss else external_grad
-                    loss.backward(loss_grad)
-                    ref_loss.backward(loss_grad)
-                    assert local_logits._version == version_before + int(overwrite_input)
-                    if overwrite_input:
-                        assert not torch.equal(local_logits, local_before)
-                    else:
-                        torch.testing.assert_close(local_logits, local_before, rtol=0.0, atol=0.0)
+                        loss = parallel_cross_entropy(
+                            local_logits,
+                            target,
+                            label_smoothing=label_smoothing,
+                            reduce_loss=reduce_loss,
+                            dist_process_group=dist.group.WORLD,
+                            overwrite_input=overwrite_input,
+                            stable=stable,
+                        )
+                        ref_loss = torch.nn.functional.cross_entropy(
+                            ref_logits.reshape(-1, shape[-1]),
+                            target.reshape(-1),
+                            label_smoothing=label_smoothing,
+                            reduction="mean" if reduce_loss else "none",
+                        ).reshape_as(loss)
+                        loss_grad = torch.full_like(loss, 0.37) if reduce_loss else external_grad
+                        loss.backward(loss_grad)
+                        ref_loss.backward(loss_grad)
+                        assert local_logits._version == version_before + int(overwrite_input)
+                        if overwrite_input:
+                            assert not torch.equal(local_logits, local_before)
+                        else:
+                            torch.testing.assert_close(
+                                local_logits, local_before, rtol=0.0, atol=0.0
+                            )
 
-                    torch.testing.assert_close(loss, ref_loss, **dtype_tols(torch.float32))
-                    expected_grad = ref_logits.grad[
-                        ..., vocab_start : vocab_start + local_vocab
-                    ].to(dtype)
-                    torch.testing.assert_close(
-                        local_logits.grad, expected_grad, **dtype_tols(dtype)
-                    )
+                        torch.testing.assert_close(loss, ref_loss, **dtype_tols(torch.float32))
+                        expected_grad = ref_logits.grad[
+                            ..., vocab_start : vocab_start + local_vocab
+                        ].to(dtype)
+                        torch.testing.assert_close(
+                            local_logits.grad, expected_grad, **dtype_tols(dtype)
+                        )
+
+        if stable:
+            # Target owners alternate across shards; every row is past the FP32 cliff.
+            vocab = 22
+            local_vocab = vocab // world_size
+            target = torch.tensor([[0, vocab - 1, local_vocab]], device=device)
+            margins = torch.tensor([[18.0, 40.0, 70.0]], device=device)
+            values = torch.zeros(1, 3, vocab, device=device)
+            values.scatter_(-1, target[..., None], margins[..., None])
+            tail = (vocab - 1) * torch.exp(-margins.double())
+            expected_loss = torch.log1p(tail)
+            expected_grad = (torch.exp(-margins.double()) / (1 + tail))[..., None]
+            expected_grad = expected_grad.expand_as(values).clone()
+            expected_grad.scatter_(-1, target[..., None], (-tail / (1 + tail))[..., None])
+            start = rank * local_vocab
+            for dtype in (torch.float32, torch.bfloat16):
+                logits = values[..., start : start + local_vocab].to(dtype).contiguous()
+                logits.requires_grad_()
+                loss, argmax = parallel_cross_entropy(
+                    logits,
+                    target,
+                    dist_process_group=dist.group.WORLD,
+                    stable=True,
+                    return_argmax=True,
+                )
+                loss.sum().backward()
+                torch.testing.assert_close(loss.double(), expected_loss, rtol=1e-5, atol=0)
+                torch.testing.assert_close(
+                    logits.grad,
+                    expected_grad[..., start : start + local_vocab].to(dtype),
+                    rtol=1e-5 if dtype == torch.float32 else 0.008,
+                    atol=0,
+                )
+                torch.testing.assert_close(argmax, target)
     finally:
         dist.destroy_process_group()
 
 
-def _run_tensor_parallel_argmax(rank, world_size, init_file, label_smoothing):
+def _run_tensor_parallel_argmax(rank, world_size, init_file, label_smoothing, stable):
     """Two-rank worker: the argmax over vocabulary shards, with and without multiple blocks."""
 
     torch.cuda.set_device(rank)
@@ -113,7 +155,7 @@ def _run_tensor_parallel_argmax(rank, world_size, init_file, label_smoothing):
     )
     try:
         generator = torch.Generator().manual_seed(2026)
-        for shape in ((2, 3, 22), (1, 4, 80000)):
+        for shape in ((2, 3, 22), (1, 4, 80000), (32, 16, 16386)):
             vocab = shape[-1]
             local_vocab = vocab // world_size
             target = torch.randint(0, vocab, shape[:-1], generator=generator).to(device)
@@ -147,6 +189,7 @@ def _run_tensor_parallel_argmax(rank, world_size, init_file, label_smoothing):
                                 dist_process_group=dist.group.WORLD,
                                 overwrite_input=overwrite_input,
                                 return_argmax=return_argmax,
+                                stable=stable,
                             )
                             loss, argmax = out if return_argmax else (out, None)
                             loss.backward(torch.full_like(loss, 0.37))
@@ -163,7 +206,7 @@ def _run_tensor_parallel_argmax(rank, world_size, init_file, label_smoothing):
         dist.destroy_process_group()
 
 
-def _run_tensor_parallel_leading_neg_inf(rank, world_size, init_file):
+def _run_tensor_parallel_leading_neg_inf(rank, world_size, init_file, stable):
     """Compare leading masked shards, with and without a NaN, to full-vocabulary loss."""
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
@@ -185,7 +228,9 @@ def _run_tensor_parallel_leading_neg_inf(rank, world_size, init_file):
         shard = slice(rank * local_vocab, (rank + 1) * local_vocab)
         local_logits = ref_logits[..., shard].clone().requires_grad_()
         ref_logits.requires_grad_()
-        loss = parallel_cross_entropy(local_logits, target, dist_process_group=dist.group.WORLD)
+        loss = parallel_cross_entropy(
+            local_logits, target, dist_process_group=dist.group.WORLD, stable=stable
+        )
         ref_loss = torch.nn.functional.cross_entropy(
             ref_logits.transpose(1, 2), target, reduction="none"
         )
@@ -199,7 +244,8 @@ def _run_tensor_parallel_leading_neg_inf(rank, world_size, init_file):
         dist.destroy_process_group()
 
 
-def test_parallel_cross_entropy_tensor_parallel_leading_neg_inf():
+@pytest.mark.parametrize("stable", [False, True])
+def test_parallel_cross_entropy_tensor_parallel_leading_neg_inf(stable):
     """With three ranks, the first merge combines two entirely masked vocabulary shards."""
     world_size = min(3, torch.cuda.device_count())
     if world_size < 2:
@@ -208,7 +254,7 @@ def test_parallel_cross_entropy_tensor_parallel_leading_neg_inf():
         init_file = os.path.join(temp_dir, "distributed_init")
         mp.spawn(
             _run_tensor_parallel_leading_neg_inf,
-            args=(world_size, init_file),
+            args=(world_size, init_file, stable),
             nprocs=world_size,
             join=True,
         )
@@ -233,7 +279,7 @@ def _run_tensor_parallel_masked(rank, world_size, init_file, label_smoothing):
         # 40000-wide shards.
         for shape, masked_prefix in (
             ((1, 5, 22), 8),
-            ((1, 5, 80000), triton_cross_entropy.MAX_FUSED_SIZE),
+            ((1, 5, 80000), triton_cross_entropy.cross_entropy_forward_config(5, 40000, 4)[0]),
         ):
             vocab = shape[-1]
             local_vocab = vocab // world_size
@@ -290,7 +336,7 @@ def _run_tensor_parallel_masked(rank, world_size, init_file, label_smoothing):
         dist.destroy_process_group()
 
 
-def _run_tensor_parallel_mxfp8_grad(rank, world_size, init_file, label_smoothing):
+def _run_tensor_parallel_mxfp8_grad(rank, world_size, init_file, label_smoothing, stable):
     """Two-rank worker: each rank's MXFP8 gradient is written by the fused kernel and has the
     bytes of its BF16 gradient shard quantized by the quantizer."""
 
@@ -331,6 +377,7 @@ def _run_tensor_parallel_mxfp8_grad(rank, world_size, init_file, label_smoothing
                             reduce_loss=reduce_loss,
                             dist_process_group=dist.group.WORLD,
                             grad_quantizer=grad_quantizer,
+                            stable=stable,
                         )
                         launches = counter.launches
                         (grad,) = torch.autograd.grad(loss, logits, torch.full_like(loss, 0.37))
@@ -414,7 +461,8 @@ def _run_sequence_parallel_row_linear_mxfp8_grad(rank, world_size, init_file):
 
 
 @pytest.mark.parametrize("label_smoothing", [0.0, 0.1], ids=["plain", "smoothed"])
-def test_parallel_cross_entropy_tensor_parallel(label_smoothing):
+@pytest.mark.parametrize("stable", [False, True])
+def test_parallel_cross_entropy_tensor_parallel(label_smoothing, stable):
     """Validate tensor-parallel loss and gradients on two ranks."""
 
     if torch.cuda.device_count() < 2:
@@ -424,14 +472,15 @@ def test_parallel_cross_entropy_tensor_parallel(label_smoothing):
         init_file = os.path.join(temp_dir, "distributed_init")
         mp.spawn(
             _run_tensor_parallel,
-            args=(world_size, init_file, label_smoothing),
+            args=(world_size, init_file, label_smoothing, stable),
             nprocs=world_size,
             join=True,
         )
 
 
 @pytest.mark.parametrize("label_smoothing", [0.0, 0.1], ids=["plain", "smoothed"])
-def test_parallel_cross_entropy_tensor_parallel_argmax(label_smoothing):
+@pytest.mark.parametrize("stable", [False, True])
+def test_parallel_cross_entropy_tensor_parallel_argmax(label_smoothing, stable):
     """Validate the global argmax and the unchanged loss and gradients on two ranks."""
 
     if torch.cuda.device_count() < 2:
@@ -441,7 +490,7 @@ def test_parallel_cross_entropy_tensor_parallel_argmax(label_smoothing):
         init_file = os.path.join(temp_dir, "distributed_init")
         mp.spawn(
             _run_tensor_parallel_argmax,
-            args=(world_size, init_file, label_smoothing),
+            args=(world_size, init_file, label_smoothing, stable),
             nprocs=world_size,
             join=True,
         )
@@ -465,7 +514,8 @@ def test_parallel_cross_entropy_tensor_parallel_masked(label_smoothing):
 
 
 @pytest.mark.parametrize("label_smoothing", [0.0, 0.1], ids=["plain", "smoothed"])
-def test_parallel_cross_entropy_tensor_parallel_mxfp8_grad(label_smoothing):
+@pytest.mark.parametrize("stable", [False, True])
+def test_parallel_cross_entropy_tensor_parallel_mxfp8_grad(label_smoothing, stable):
     """Validate the fused MXFP8 gradient of each vocabulary shard on two ranks."""
 
     if torch.cuda.device_count() < 2:
@@ -478,7 +528,7 @@ def test_parallel_cross_entropy_tensor_parallel_mxfp8_grad(label_smoothing):
         init_file = os.path.join(temp_dir, "distributed_init")
         mp.spawn(
             _run_tensor_parallel_mxfp8_grad,
-            args=(world_size, init_file, label_smoothing),
+            args=(world_size, init_file, label_smoothing, stable),
             nprocs=world_size,
             join=True,
         )
