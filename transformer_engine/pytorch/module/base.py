@@ -1122,7 +1122,7 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         super().__setattr__(name, value)
 
     def _apply(self, *args, **kwargs):
-        """Re-attach attributes that ``swap_tensors`` moves off a quantized parameter.
+        """Re-attach attributes that ``swap_tensors`` moves off a quantized or grouped parameter.
 
         ``_apply`` moves wrapper subclasses by exchanging the parameter's whole
         ``__dict__``, which carries the inner buffers over but takes externally

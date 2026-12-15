@@ -97,6 +97,41 @@ def test_grouped_parameter_device_conversion(swap):
         torch.__future__.set_swap_module_params_on_conversion(previous_swap)
 
 
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+def test_quantized_grouped_tensor_device_conversion():
+    """Conversion moves quantized buffers without changing their values or storage dtypes."""
+    quantizer = Float8CurrentScalingQuantizer(
+        fp8_dtype=te.DType.kFloat8E4M3,
+        device="cuda",
+        rowwise=True,
+        columnwise=True,
+    )
+    source = torch.randn(256, 128, dtype=torch.bfloat16, device="cuda")
+    grouped = tex.group_quantize(source, quantizer, 2, None)
+    expected = {}
+    for name in (
+        "rowwise_data",
+        "columnwise_data",
+        "scale_inv",
+        "columnwise_scale_inv",
+        "amax",
+        "scale",
+    ):
+        buffer = getattr(grouped, name)
+        if buffer is not None:
+            expected[name] = buffer.cpu().clone()
+    for device in (torch.device("cpu"), source.device):
+        grouped = grouped.to(device=device, dtype=torch.float32)
+        assert isinstance(grouped, GroupedTensor)
+        assert grouped.device == device
+        assert grouped.dtype == torch.float32
+        for name, original in expected.items():
+            converted = getattr(grouped, name)
+            assert converted.device == device
+            assert converted.dtype == original.dtype
+            torch.testing.assert_close(converted.cpu(), original, rtol=0, atol=0)
+
+
 def test_grouped_parameter_data_assignment():
     """The data setter updates backing storage, not just the wrapper's TensorImpl."""
     original = torch.randn(2, 32, 16)

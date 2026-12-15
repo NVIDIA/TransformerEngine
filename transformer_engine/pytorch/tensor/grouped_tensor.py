@@ -447,7 +447,7 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
         """Replace backing storage without losing parameter identity or caller state."""
         if not isinstance(tensor, GroupedTensor):
             if self.quantizer is not None or not self.all_same_shape():
-                raise TypeError("Assign grouped storage to a quantized or nonuniform GroupedTensor")
+                raise TypeError("Assign a GroupedTensor to a quantized or nonuniform GroupedTensor")
             if tuple(tensor.shape) != tuple(self.shape) or not tensor.is_contiguous():
                 raise ValueError("GroupedTensor data must have the same shape and be contiguous")
             tensor = GroupedTensor(
