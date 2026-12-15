@@ -513,9 +513,7 @@ class NVFP4RowScaledGroupQuantizeKernel:
                     chunk_row_in_member // TILE + stage_y,
                 )
                 sO_col_tile = sO_col_tiles[(None, None), buf]
-                sO_thread = cute.composition(sO_col_tile, col_store_tv)[
-                    tidx, None
-                ]
+                sO_thread = cute.composition(sO_col_tile, col_store_tv)[tidx, None]
                 gO_thread = thread_tile(gO_col, col_store_tiler, col_store_tv, col_tile_coord, tidx)
                 # Copied as 32-bit words: autovec_copy of fp4 stops at 64-bit stores.
                 cute.autovec_copy(

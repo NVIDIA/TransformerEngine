@@ -14,8 +14,8 @@
 
 #include <cuda/barrier>
 
-#include "common/cast/nvfp4/group_quantize_transpose_nvfp4.cuh"
 #include "common/cast/nvfp4/group_quantize_nvfp4_row_scaled_cutedsl.cuh"
+#include "common/cast/nvfp4/group_quantize_transpose_nvfp4.cuh"
 #include "common/common.h"
 #include "common/util/ptx.cuh"
 #include "common/utils.cuh"
