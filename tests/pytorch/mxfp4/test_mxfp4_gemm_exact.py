@@ -6,7 +6,6 @@ import pytest
 import torch
 
 import transformer_engine.pytorch as te
-import transformer_engine_torch as tex
 from transformer_engine.pytorch.cpp_extensions import general_gemm
 from transformer_engine.pytorch.tensor.mxfp4_tensor import MXFP4Quantizer
 from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
@@ -25,7 +24,7 @@ def _quantize(quantizer, x, swizzled):
 
 
 def _mxfp8_quantizer(rowwise=True, columnwise=False):
-    return MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=rowwise, columnwise=columnwise)
+    return MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=rowwise, columnwise=columnwise)
 
 
 # (tokens, in_features, out_features)

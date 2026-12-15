@@ -21,11 +21,6 @@ from ...constants import DType, TE_DType
 from ...cpp_extensions import general_grouped_gemm, general_grouped_gemm_for_grouped_tensor
 from ...distributed import CudaRNGStatesTracker
 from ...module._common import WeightGradStore
-from ...module.base import (
-    _2X_ACC_FPROP,
-    _2X_ACC_DGRAD,
-    _2X_ACC_WGRAD,
-)
 from ...cpu_offload import is_cpu_offload_enabled, mark_activation_offload, start_offload
 from ...quantization import FP8GlobalStateManager, QuantizerRole
 from ...quantized_tensor import QuantizedTensorStorage
@@ -104,7 +99,10 @@ def is_op_fuser_grouped_tensor_path_supported(
       library.
     * MXFP8 and NVFP4 are supported on Blackwell GPUs with Compute Capability
       (CC) 10.x and 11.0 when split alignment is divisible by 128. NVFP4
-      requires RHT because graph-safe grouped quantization currently requires it.
+      with per-tensor activations requires RHT because graph-safe grouped
+      quantization currently requires it. Row-scaled NVFP4 activations do not
+      require RHT. Row-scaled NVFP4 requires cuBLASLt 13.4+, and row-scaled
+      activations do not support 4over6.
     * FP8 per-tensor current scaling uses grouped current-scaling quantization
       through ``tex.group_quantize`` and cuBLASLt grouped GEMM with per-batch
       scalar FP8 scaling. It is supported on Hopper and Blackwell, with
@@ -136,7 +134,9 @@ def is_op_fuser_grouped_tensor_path_supported(
         type(recipe) if recipe is not None else None,
         getattr(recipe, "disable_rht", None),
         getattr(recipe, "row_scaled_activation", None),
+        getattr(recipe, "row_scaled_weight", None),
         getattr(recipe, "fp8_format", None),
+        getattr(recipe, "nvfp4_4over6", None),
         dtype,
         split_alignment,
         device_index,
@@ -148,7 +148,9 @@ def _is_op_fuser_grouped_tensor_path_supported(
     recipe_type: Optional[type[Recipe]],
     disable_rht: Optional[bool],
     row_scaled_activation: Optional[bool],
+    row_scaled_weight: Optional[bool],
     fp8_format: Optional[RecipeFormat],
+    nvfp4_4over6: Optional[str],
     dtype: torch.dtype,
     split_alignment: int,
     device_index: int,
@@ -182,13 +184,13 @@ def _is_op_fuser_grouped_tensor_path_supported(
     if recipe_type.mxfp8():
         return device_capability >= (10, 0) and split_alignment % 128 == 0
     if recipe_type.nvfp4():
-        return (
-            device_capability >= (10, 0)
-            and not disable_rht
-            and not row_scaled_activation
-            and fp8_format == RecipeFormat.E4M3
-            and split_alignment % 128 == 0
-        )
+        if device_capability < (10, 0) or split_alignment % 128 != 0:
+            return False
+        if fp8_format != RecipeFormat.E4M3:
+            return False
+        if row_scaled_activation:
+            return cublaslt_version >= 130400 and nvfp4_4over6 == "none"
+        return not disable_rht and (not row_scaled_weight or cublaslt_version >= 130400)
     return False
 
 
@@ -1149,16 +1151,6 @@ class GroupedLinear(BasicOperation):
         # quantization recipe. Otherwise we fall back to the legacy
         # ``tex.split_quantize`` + ``general_grouped_gemm`` flow.
         recipe = FP8GlobalStateManager.get_fp8_recipe() if with_quantized_compute else None
-        if (
-            recipe is not None
-            and recipe.nvfp4()
-            and (recipe.row_scaled_activation or recipe.row_scaled_weight)
-        ):
-            raise NotImplementedError(
-                "Row-scaled NVFP4 (row_scaled_activation=True or row_scaled_weight=True) is not "
-                "supported by te.ops.GroupedLinear. Use transformer_engine.pytorch.GroupedLinear "
-                "instead."
-            )
         split_alignment = self._resolve_split_alignment(recipe, device)
         use_grouped_tensor_path = is_op_fuser_grouped_tensor_path_supported(
             recipe,
@@ -1380,7 +1372,6 @@ class GroupedLinear(BasicOperation):
             m_splits=split_sizes_int,
             bias=bs if use_gemm_bias else None,
             use_bias=use_gemm_bias,
-            use_split_accumulator=_2X_ACC_FPROP,
             single_output=True,
         )
 
@@ -1561,7 +1552,6 @@ class GroupedLinear(BasicOperation):
             grouped_x,
             grouped_out,
             layout="TN",
-            use_split_accumulator=_2X_ACC_FPROP,
             bias=grouped_bias,
             bias_scale=bias_scale,
         )
@@ -1746,7 +1736,6 @@ class GroupedLinear(BasicOperation):
                 ctx.dtype,
                 layout="NN",
                 m_splits=split_sizes_int,
-                use_split_accumulator=_2X_ACC_DGRAD,
                 single_output=True,
             )
 
@@ -1764,7 +1753,6 @@ class GroupedLinear(BasicOperation):
                     out_dtype=ctx.dtype,
                     layout="NT",
                     m_splits=split_sizes_int,
-                    use_split_accumulator=_2X_ACC_WGRAD,
                     accumulate=accumulate_into_main_grad,
                 )
                 self.wgrad_store.put([xs, dys, grad_weights], grouped_gemm_wgrad)
@@ -1777,7 +1765,6 @@ class GroupedLinear(BasicOperation):
                     ctx.dtype,
                     layout="NT",
                     m_splits=split_sizes_int,
-                    use_split_accumulator=_2X_ACC_WGRAD,
                     accumulate=accumulate_into_main_grad,
                 )
 
@@ -1968,7 +1955,6 @@ class GroupedLinear(BasicOperation):
                 grouped_dy,
                 grouped_grad_input,
                 layout="NN",
-                use_split_accumulator=_2X_ACC_DGRAD,
             )
 
         # params init for wgrad GEMM
@@ -2036,7 +2022,6 @@ class GroupedLinear(BasicOperation):
                 general_grouped_gemm_for_grouped_tensor,
                 layout="NT",
                 accumulate=accumulate_into_main_grad,
-                use_split_accumulator=_2X_ACC_WGRAD,
             )
             if delay_wgrad:
                 self.wgrad_store.put([grouped_x, grouped_dy, wgrad_output], wgrad_gemm)

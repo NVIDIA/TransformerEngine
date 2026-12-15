@@ -12,6 +12,7 @@ collects level-2 diagnostics with NVTE_FUSED_ATTN_CACHE_DEBUG=2 for different ph
   rescale  the same execution with only softmax_scale changed -- should hit the cache and reuse the plans,
            since attn_scale is normalized out of the cache key
   reshape  a query differing in max_seqlen -- should miss and recreate the graphs
+  thd_warm / thd_vary  packed forwards with different sequence counts in one batch bucket
 """
 
 import os
@@ -24,6 +25,7 @@ _current_file = pathlib.Path(__file__).resolve()
 sys.path = [str(_current_file.parent.parent)] + sys.path
 
 from transformer_engine.pytorch import DotProductAttention
+from transformer_engine.common.cudnn.graph import import_cudnn, uses_ragged_attention_graph
 from transformer_engine.pytorch.attention.dot_product_attention import _attention_backends
 from utils import ModelConfig, get_available_attention_backends
 
@@ -71,6 +73,33 @@ def execute(config: ModelConfig, softmax_scale: float) -> None:
     torch.cuda.synchronize()
 
 
+@torch.no_grad()
+def execute_packed_batches() -> None:
+    """Vary sequence counts while keeping the packed token capacity fixed."""
+    tokens, heads, dim = 1024, 8, 64
+    block = DotProductAttention(
+        heads,
+        dim,
+        attention_dropout=0.0,
+        qkv_format="thd",
+        attn_mask_type="padding_causal",
+        layer_number=1,
+    ).to(dtype=DTYPE, device="cuda")
+    qkv = [torch.randn(tokens, heads, dim, device="cuda", dtype=DTYPE) for _ in range(3)]
+    for phase, batch in (("thd_warm", 2), ("thd_vary", 3), ("thd_vary", 32)):
+        mark_phase(phase)
+        cu = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * tokens // batch
+        max_seqlen = (tokens + batch - 1) // batch
+        block(
+            *qkv,
+            cu_seqlens_q=cu,
+            cu_seqlens_kv=cu,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_kv=max_seqlen,
+        )
+    torch.cuda.synchronize()
+
+
 def main() -> int:
     torch.manual_seed(1234)
     config = ModelConfig(2, 512, 8, 64)
@@ -98,6 +127,13 @@ def main() -> int:
 
     mark_phase("reshape")
     query(reshaped)
+
+    major, minor = torch.cuda.get_device_capability()
+    if (
+        uses_ragged_attention_graph(10 * major + minor)
+        and import_cudnn().backend_version() >= 92400
+    ):
+        execute_packed_batches()
 
     mark_phase("done")
     return 0

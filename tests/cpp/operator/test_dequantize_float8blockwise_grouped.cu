@@ -199,7 +199,7 @@ void performTest(ShapeRep shape_rep, BlockDim block_dim, bool rowwise,
   set_shape_meta(out_gt);
 
   // ---- Grouped dequantize ----
-  nvte_group_dequantize(in_gt, out_gt, 0);
+  nvte_group_dequantize(in_gt, out_gt, nullptr, 0);
   cudaDeviceSynchronize();
   {
     auto err = cudaGetLastError();
