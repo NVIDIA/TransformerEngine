@@ -17,18 +17,42 @@ Find what already exists before writing code, and let the nearest sibling set th
 - Search by behavior (verbs, shapes, dtypes), not only by the name you would give the code. Follow
   the closest existing operation, module, binding, kernel, or test. If something new is added, say
   in the PR why nothing existing fit.
-- Extend before adding: a new argument, case, or dtype on an existing function beats a sibling
-  function. Add a helper only when none fits, next to its siblings (C++: `common/common.h`,
-  `common/util/`).
+- Reuse an existing function when the behavior fits. Before extending it, weigh the
+  duplication avoided against the new branches, options, and dependencies its callers
+  would have to understand. Keep a new helper next to its siblings, such as those in
+  `common/common.h` or `common/util/` for C++.
 - Decide dtype, recipe, and architecture behavior in one place (type-switch macro, capability
   function, or registry), not at every call site. Derive shape-specific behavior from the inputs.
-- Reuse an existing `NVTE_*` variable or argument before adding another; a new variable needs an
-  entry in `docs/envvars.rst`.
+- Base each special case on the property that requires different behavior. Check whether other
+  recipes or implementations share that property. Fix limitations in the owning implementation
+  where practical.
+- Use supported dependency interfaces. Avoid relying on private attributes, internal package
+  layouts, or undocumented behavior. If such a dependency is unavoidable, isolate it and
+  document the compatibility assumptions.
+- Avoid introducing configuration options for decisions TE can reliably make automatically.
+  When users explicitly configure a behavior, respect their choice and report incompatible
+  configurations clearly.
+- Extend the existing argument or configuration when it already owns the behavior. Prefer
+  explicit arguments or component-owned state for internal coordination.
+- Reserve new `NVTE_*` variables for controls that need process-wide scope, such as expert
+  performance tuning, diagnostics, or temporary compatibility overrides. Put per-operation or
+  per-model choices in the owning API, recipe, or configuration. In the PR description,
+  explain why the control needs process-wide scope. In `docs/envvars.rst`, document its default,
+  when it is read, and how it interacts with explicit options.
 - Validate inputs at the boundary: `NVTE_CHECK(cond, "message ", value, ".")` in C++;
   `ValueError`, `TypeError`, or `RuntimeError` naming the offending value in Python. Reject
-  unsupported input instead of silently falling back to another path.
+  input outside the public contract. Use the established backend or eager fallback for
+  supported input when a fast path is unavailable, and verify the fallback behavior.
+  In the PR description, note any fallback path introduced by the change and when it runs.
 - Keep functions focused, with no unused options or commented-out code. Prefer deleting code to
   adding it.
+- In guides, docstrings, and C API comments, explain what callers can rely on, what they need
+  to do, and how to interpret results. Omit implementation details, routine framework behavior,
+  and edit history unless they affect how callers use the API.
+- Put API details that belong to a specific function, class, or enum in its docstring. This
+  includes parameters, defaults, return values, constraints, and symbol-specific compatibility
+  notes. Let the generated API reference render those details. Use `.rst` prose for concepts
+  and workflows that span APIs, and link to the relevant entries for details.
 
 ## References
 
@@ -38,6 +62,6 @@ Read only what the task touches.
   (CPU overhead, host syncs, copies, fusible operations, quantizers).
 - `transformer_engine/jax/` or its bindings: [references/jax.md](references/jax.md) (primitives,
   FFI handlers, `custom_vjp`, sharding, quantization).
-- Adding or changing any unit test: [references/tests.md](references/tests.md). Add tests for new
-  behavior, few and consolidated.
-- Reviewing instead of writing: use the `review` skill.
+- When deciding whether to add or change tests, check [existing coverage](references/tests.md)
+  across layers and identify the failure a new case would catch.
+- For review: [Review a Transformer Engine change](../review/SKILL.md).

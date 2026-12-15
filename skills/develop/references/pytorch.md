@@ -3,12 +3,12 @@
 The steady-state path is usually bound by CPU launch overhead: every avoidable Python statement,
 ATen call, allocation, and copy costs time.
 
-- **No host-device sync on the hot path**: any operation that makes the host wait for or read
-  device data, for example `.item()`, `.tolist()`, `.cpu()`, `.numpy()`, `int()` or `bool()` of a
-  device tensor, `torch.cuda.synchronize()`, boolean-mask indexing, `nonzero`, or Python branching
-  on device values (not an exhaustive list). Keep data such as split sizes on the device, or take
-  it from the caller as host integers. If a sync is truly unavoidable, stop and get the code
-  owner's confirmation first, and comment why.
+- **Avoid host-device sync on the hot path.** Calls such as `.item()`, `.tolist()`, `.cpu()`,
+  `.numpy()`, `int()` or `bool()` on a device tensor, `torch.cuda.synchronize()`, boolean-mask
+  indexing, `nonzero`, and Python branching on device values can make the host wait for device
+  data. Keep data such as split sizes on the device, or accept host integers from the caller.
+  If a sync is necessary, document why, measure its impact on the affected hot path, and
+  verify that supported CUDA graph capture still works.
 - **Verify syncs, transfer carefully**: check with `torch.cuda.set_sync_debug_mode("error")` (a
   prototype that can miss some syncs). Host copies use preallocated, reused pinned buffers with
   `non_blocking=True` (pinning per call blocks), and the destination is not read before an event or
@@ -27,9 +27,13 @@ ATen call, allocation, and copy costs time.
   `torch.autograd.Function` argument lists short by grouping non-tensor arguments into a tuple, as
   `module/fp8_padding.py` does. In internal hot paths use the quantized storage classes when
   tensor-subclass behavior is not needed.
-- **Stay compatible** with CUDA graphs (stable pointers and shapes, no sync) and `torch.compile`
-  (no graph breaks). For a steady-state change, measure launch overhead on a small input with
-  `benchmarks/`, not only kernel time.
+- **Measure launch overhead.** For a steady-state change, use a small input with
+  `benchmarks/` and measure host launch overhead alongside kernel time.
+- **Preserve CUDA graph capture and replay.** Keep pointers and shapes stable where required
+  and avoid host-device synchronization during capture.
+- **Preserve `torch.compile` support.** Avoid graph breaks in supported configurations.
+  For eager-only configurations, preserve the established fallback and the diagnostic under
+  `fullgraph=True`.
 - **`torch.compile` integration**: pick the lightest route that fits the op, keep eager on the
   direct path (`torch.compiler.is_compiling()`), and provide fake metadata matching real outputs
   without aliasing inputs:

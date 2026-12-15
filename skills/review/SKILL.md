@@ -1,73 +1,98 @@
 ---
 name: review
 description: >-
-  Review a Transformer Engine change (local diff, branch, or pull request) for reuse of existing
-  infrastructure, layering, CPU overhead and host-device syncs, input validation, test economy, and
-  documentation. Use when asked to review TE code or prepare a PR for review.
+  Review a Transformer Engine diff or prepare a change for review. Check behavior, architecture,
+  compatibility, GPU and framework performance, and whether the tests prove the affected contracts.
 license: Apache-2.0
 ---
 
 # Review a Transformer Engine change
 
-Review the diff against `AGENTS.md` and the `develop` skill. Read only the `develop` references for
-what the diff touches. Get the diff with `git diff <base>...HEAD` or `gh pr diff <number>`. Report
-findings only: do not edit code or post PR comments unless asked.
+Use [AGENTS.md](../../AGENTS.md) for repository requirements. Coordinate the independent
+reviews and order their findings for the author. Edit files or post comments only when
+requested and authorized.
 
-## Process
+## Establish the review target
 
-1. **Triage.** Read the diff once, classify it (common kernel, binding, PyTorch, JAX, tests, docs),
-   and apply only the checks that fit. List each skipped area in the review header with a one-line
-   reason; a bare label is not a reason. If a later check hits a skipped area, review it.
-2. **Review.** Read the changed code with its callers, consumers, and closest sibling. List what
-   the sibling or replaced path did that the new code drops (a check, a cleanup, a default). Check
-   both sides of each contract: C API vs binding, forward vs backward, PyTorch vs JAX, docs vs code.
-3. **Refute.** Try to disprove each finding from the code (a guard above the line, a caller that
-   never passes that input, a sibling that already handles it) and drop it if disproved. Ask the
-   author only about intent or a measurement the repository cannot answer.
+- For a pull request, verify the repository, base, and head in forge metadata. Read the PR
+  description and diff. On an initial review, defer reviewer discussion until after the
+  independent reviews. On a follow-up, read prior findings and replies, then compare revisions.
+- For a local branch, use `git diff <base>...HEAD` with the intended base. For a working-tree
+  review, use `git status --short`, `git diff --cached`, and `git diff`. Read relevant
+  untracked files directly. If reviewing a local branch and its working changes, inspect both.
 
-## Checks
+## Assign independent reviews
 
-Flag every violation of the rules in the `develop` skill and the references for the touched area
-(`pytorch.md`, `jax.md`, `tests.md`), and of the architecture rules in `AGENTS.md`. Review-specific
-points:
+As the main reviewer, use the description and diff to prepare a brief naming the affected
+operations, the behavior callers need, and relevant compatibility and performance constraints.
+Leave out implementation choices. Separately provide the author's rationale, including any
+alternatives and tradeoffs discussed in the PR description. If none was given, say so.
 
-- **Reuse.** Search the repository before accepting "nothing fits"; a parallel mechanism or copied
-  block is a finding even when it works.
-- **Tests.** For each new test finish: "This fails if someone later changes ____, and that hurts
-  users because ____." A blank of "the code I just wrote" is a run-once test. Name the surviving
-  test before suggesting a delete, and check the test can fail (see `tests.md`).
-- **Docs and API.** Public API backward compatible; new `NVTE_*` variables in `docs/envvars.rst`.
+When delegation is available and authorized, launch four specialists in fresh contexts.
+Give each the brief, repository guide, relevant [development guidance](../develop/SKILL.md),
+role instructions, and access to the source. Withhold review discussion, other findings,
+and suspected issues. Leave the technical assessment to the specialists.
 
-## Evidence
+- **[Architecture](../review-architecture/SKILL.md)** to assess ownership and interfaces.
+  Give the reviewer the pre-change tree. Point to the full change and rationale by location
+  so the reviewer can form its own design before reading them, all in one turn. Include
+  tests, documentation, and relevant untracked files in the change.
+- **[Maintainability](../review-maintainability/SKILL.md)** for the change as a whole.
+  Give the reviewer the full change and author's rationale up front to assess readability,
+  coupling, and opportunities to simplify the implementation.
+- **[Test audit](references/tests.md)** to assess regression coverage. Give the
+  auditor the raw test diff, helpers, and relevant production code. Ask which regressions
+  the assertions would catch, which they would miss, and where coverage overlaps.
+- **[Correctness](references/contracts.md)** to trace behavior through real callers and
+  compare the candidate with the base. Provide the full change, rationale, and tests.
 
-- Cite `file:line` for the changed line and for the other side, plus a concrete trigger (shape,
-  dtype, layout, ranks) that fails. Verify API, version, and architecture claims by grep or
-  reading, never from memory.
-- A cost claim needs evidence: a count of ops, copies, or syncs on the path, a benchmark, or a
-  profile or `ptxas -v` for a kernel. Say when you could not measure.
+Ask each specialist to challenge their own findings before returning them. For each issue,
+give the location, trigger, impact, evidence, and suggested repair. Distinguish open
+questions from confirmed problems. Include material issues noticed outside the assigned
+focus. Ask the architect to identify any design decision that must be resolved before
+local fixes make sense and explain why.
 
-## Stay quiet about
+If a role cannot be delegated, apply its instructions separately and disclose the limitation.
 
-Lines outside the diff unless the diff makes them wrong; pre-existing issues the change does not
-touch or worsen; what pre-commit or the L0 lint scripts enforce; inputs no caller can produce;
-"sibling code does the same" as an excuse for a missing safety check. Do not hunt for findings:
-"no findings" is a valid result. Exception: duplicated logic or a hand-rolled helper may point at
-related existing code the change should reuse.
+## Order the fixes
+
+Rank the specialists' findings by dependencies, impact, and reachability. Preserve every
+distinct concern, requested action, and affected site. Combine duplicates only when the
+same repair addresses them. Keep disagreements visible with the reasons for each option.
+Refer disputed factual claims back to the specialist for clarification when possible.
+Do not add a separate review of your own or discard findings you disagree with.
+
+If the architecture review identifies a blocking design issue, lead with the decision
+the author needs to revisit, the consequences, and the proposed alternative. Identify
+which issues would still apply after a redesign. Put findings specific to the current
+implementation under **If the current design is retained**. Explain which paths they
+affect so the author can revisit them if those paths survive. Otherwise present one
+prioritized list.
 
 ## Report
 
-One entry per finding, most severe first, then questions and one line on what was checked and
-found clean:
+Start with the prioritized findings. Give the changed file and line, the trigger, impact
+on users or maintainers, supporting evidence, and the smallest practical repair for each.
+For a clean review, state that there are no findings.
 
-    [severity] file:line - rule
-    Claim: one testable sentence.
-    Evidence: the changed line and the other side, with file:line.
-    Trigger: the input that fails, and how (optional for naming and style).
-    Suggest: the smallest fix, naming the code to reuse.
+Summarize the design briefly, including the motivation, affected paths, extension points, and
+material risks or coverage gaps. Call out public surface changes and every new `NVTE_*` variable.
+Say which independent reviews ran. Summarize relevant test gaps and duplication. Report
+verification and explain any material checks that could not run.
 
-Severity: `blocker` (crash, hang, wrong result, ABI or API break, a new host sync with no recorded
-code-owner confirmation), `major` (regression, contract mismatch, parallel mechanism, silent
-fallback), `minor` (naming, comments, docs, test economy).
+After the independent reviews, compare the reports with available inline comments, review
+summaries, and unresolved threads. Send additional concerns to the relevant specialist
+for verification. On a follow-up, have the specialists check the current diff and report
+the status of prior findings alongside new ones.
 
-On a follow-up review, read earlier findings and replies first: report only new issues or "fix
-verified" / "fix incomplete", and verify an author's reason once before withdrawing a finding.
+## Check the draft with the specialists
+
+Once the independent reviews are complete, send the same draft, including the verdict and
+order of fixes, to each original specialist. Ask what an author following it could still
+get wrong. Flag missing or weakened requests, lost qualifications, misleading priorities,
+or advice that conflicts with the evidence or proposed design. Point to the passage and
+suggest the smallest correction, or say that no change is needed.
+
+Collect all replies before revising the draft once. Restore missing actions, correct
+misstatements, and preserve unresolved disagreements with the evidence for each position.
+Keep the exchange out of the author-facing review.

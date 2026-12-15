@@ -15,10 +15,12 @@ cannot fuse.
   buffers, so request scratch space as a workspace output instead of allocating. Alias an output to
   an input where possible with `operand_output_aliases` in `ffi.ffi_lowering`, as the amax buffers
   do.
-- **No host reads of array values** in API code (for example `.item()`, `.tolist()`, `np.asarray`,
-  Python branching on them): they sync eagerly and fail under `jit`. If truly unavoidable, get the
-  code owner's confirmation first and comment why. Check implicit transfers with
-  `jax.transfer_guard("disallow")`. Pass static configuration as hashable primitive attributes.
+- **Keep host reads of device array values out of traced code.** Calls such as `.item()`,
+  `.tolist()`, and `np.asarray`, and Python branching on array values, can synchronize in
+  eager execution and fail under `jit` when Python needs a concrete value. For an intentional
+  transfer in host-only code, document why it is needed and verify that it stays outside traced
+  paths. Check implicit transfers with `jax.transfer_guard("disallow")`. Pass static
+  configuration as hashable primitive attributes.
 - **No needless transposes, reshapes, casts, or copies** around a custom call.
 - **API**: expose functions through `jax.custom_vjp` with static configuration in
   `nondiff_argnums`, as `dense.py` does (non-array values only; pass arrays as inputs and return
