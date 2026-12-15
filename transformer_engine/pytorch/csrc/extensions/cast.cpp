@@ -34,6 +34,18 @@ namespace pytorch {
 
 namespace {
 
+// The framework allocation stays alive through submission. The caching allocator
+// tracks its creating stream and retains graph-private allocations during capture.
+void quantize_grouped_with_workspace(NVTEGroupedTensor input, NVTEGroupedTensor output,
+                                     NVTEQuantizationConfig config, cudaStream_t stream) {
+  TensorWrapper requirement;
+  nvte_group_quantize(input, output, requirement.data(), config, stream);
+  auto storage = allocateSpace(requirement.shape(), requirement.dtype());
+  requirement.set_rowwise_data(storage.data_ptr(), requirement.dtype(), requirement.shape());
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_group_quantize(input, output, requirement.data(), config, stream); });
+}
+
 std::vector<size_t> get_tensor_shape(const TensorWrapper &tensor) {
   const auto &shape = tensor.shape();
   return std::vector<size_t>(shape.data, shape.data + shape.ndim);
@@ -316,10 +328,8 @@ void group_quantize_nvfp4_row_scaled_impl(const GroupedTensorWrapper &grouped_in
     });
     return;
   }
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_group_quantize(grouped_input_tensor.data(), grouped_output_tensor.data(), quant_config_cpp,
-                        stream);
-  });
+  quantize_grouped_with_workspace(grouped_input_tensor.data(), grouped_output_tensor.data(),
+                                  quant_config_cpp, stream);
 }
 
 float fp8_max_for_dtype(const DType dtype) {
@@ -526,10 +536,9 @@ py::object group_quantize(const at::Tensor &input, py::handle quantizer, const s
       if (noop_flag_cpp.has_value()) {
         quant_config_cpp.set_noop_tensor(noop_flag_cpp->data());
       }
-      NVTE_SCOPED_GIL_RELEASE({
-        nvte_group_quantize(grouped_input_tensor.data(), grouped_output_tensor_cpp.data(),
-                            quant_config_cpp, at::cuda::getCurrentCUDAStream());
-      });
+      const auto stream = at::cuda::getCurrentCUDAStream();
+      quantize_grouped_with_workspace(grouped_input_tensor.data(), grouped_output_tensor_cpp.data(),
+                                      quant_config_cpp, stream);
       break;
     }
     case GroupedQuantizationMode::MXFP8_GROUPED_QUANTIZE: {
@@ -539,10 +548,9 @@ py::object group_quantize(const at::Tensor &input, py::handle quantizer, const s
         quant_config_cpp.set_noop_tensor(noop_flag_cpp->data());
       }
       quant_config_cpp.set_mxfp8_2d_quantization(mxfp8_quantizer_cpp->with_2d_quantization);
-      NVTE_SCOPED_GIL_RELEASE({
-        nvte_group_quantize(grouped_input_tensor.data(), grouped_output_tensor_cpp.data(),
-                            quant_config_cpp, at::cuda::getCurrentCUDAStream());
-      });
+      const auto stream = at::cuda::getCurrentCUDAStream();
+      quantize_grouped_with_workspace(grouped_input_tensor.data(), grouped_output_tensor_cpp.data(),
+                                      quant_config_cpp, stream);
       break;
     }
     case GroupedQuantizationMode::FP8_BLOCKWISE_GROUPED_QUANTIZE: {
@@ -554,10 +562,9 @@ py::object group_quantize(const at::Tensor &input, py::handle quantizer, const s
       if (noop_flag_cpp.has_value()) {
         quant_config_cpp.set_noop_tensor(noop_flag_cpp->data());
       }
-      NVTE_SCOPED_GIL_RELEASE({
-        nvte_group_quantize(grouped_input_tensor.data(), grouped_output_tensor_cpp.data(),
-                            quant_config_cpp, at::cuda::getCurrentCUDAStream());
-      });
+      const auto stream = at::cuda::getCurrentCUDAStream();
+      quantize_grouped_with_workspace(grouped_input_tensor.data(), grouped_output_tensor_cpp.data(),
+                                      quant_config_cpp, stream);
       break;
     }
     case GroupedQuantizationMode::INVALID_FOR_GROUPED_QUANTIZE:
@@ -907,23 +914,23 @@ py::object bgrad_group_quantize(const at::Tensor &tensor, py::handle quantizer,
   grouped_dbias.set_rowwise_data(dbias_torch.data_ptr(),
                                  GetTransformerEngineDType(tensor.scalar_type()),
                                  getTensorShape(dbias_torch));
+
+  // Query and allocate workspace
   TensorWrapper workspace_nvte;
   auto stream = at::cuda::getCurrentCUDAStream();
+  nvte_group_quantize_dbias(grouped_input_tensor.data(), grouped_output_tensor_cpp.data(),
+                            grouped_dbias.data(), workspace_nvte.data(), quant_config_cpp, stream);
+  at::Tensor workspace_torch = allocateSpace(workspace_nvte.shape(), workspace_nvte.dtype());
+  workspace_nvte.set_rowwise_data(workspace_torch.data_ptr(), workspace_nvte.dtype(),
+                                  workspace_nvte.shape());
+
+  // Launch quantize + dbias kernel
   NVTE_SCOPED_GIL_RELEASE({
     nvte_group_quantize_dbias(grouped_input_tensor.data(), grouped_output_tensor_cpp.data(),
                               grouped_dbias.data(), workspace_nvte.data(), quant_config_cpp,
                               stream);
   });
-  if (workspace_nvte.ndim() > 0 && workspace_nvte.numel() > 0) {
-    at::Tensor workspace_torch = allocateSpace(workspace_nvte.shape(), workspace_nvte.dtype());
-    workspace_nvte = makeTransformerEngineTensor(workspace_torch.data_ptr(), workspace_nvte.shape(),
-                                                 workspace_nvte.dtype());
-  }
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_group_quantize_dbias(grouped_input_tensor.data(), grouped_output_tensor_cpp.data(),
-                              grouped_dbias.data(), workspace_nvte.data(), quant_config_cpp,
-                              stream);
-  });
+
   return py::make_tuple(py::reinterpret_borrow<py::object>(grouped_output_py),
                         py::cast(std::move(dbias_torch)));
 }
@@ -1026,9 +1033,17 @@ py::object group_dequantize(const py::handle &input, transformer_engine::DType o
       q.create_grouped_tensor(num_tensors, logical_shape, otype, py::none(), first_dims, last_dims,
                               tensor_offsets, logical_first_dim, logical_last_dim);
 
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_group_dequantize(input_cpp.data(), out_cpp.data(), at::cuda::getCurrentCUDAStream());
-  });
+  // Query and allocate workspace
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  TensorWrapper workspace_nvte;
+  nvte_group_dequantize(input_cpp.data(), out_cpp.data(), workspace_nvte.data(), stream);
+  auto workspace_torch = allocateSpace(workspace_nvte.shape(), workspace_nvte.dtype());
+  workspace_nvte.set_rowwise_data(workspace_torch.data_ptr(), workspace_nvte.dtype(),
+                                  workspace_nvte.shape());
+
+  // Perform dequantize
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_group_dequantize(input_cpp.data(), out_cpp.data(), workspace_nvte.data(), stream); });
 
   return py::reinterpret_borrow<py::object>(out_py);
 }
@@ -1171,10 +1186,20 @@ py::object group_requantize_inplace(py::handle grouped_x, py::handle quantizer,
       dequantized_nvte.set_rowwise_data(dequantized.data_ptr(), DType::kBFloat16, grouped_shape);
     }
 
+    // Query and allocate workspace
+    TensorWrapper workspace_nvte;
+    const NVTETensor dequantized_output = return_dequantized ? dequantized_nvte.data() : nullptr;
+    const auto stream = at::cuda::getCurrentCUDAStream();
+    nvte_group_requantize(input_nvte.data(), output_nvte.data(), dequantized_output,
+                          workspace_nvte.data(), nullptr, stream);
+    auto workspace_torch = allocateSpace(workspace_nvte.shape(), workspace_nvte.dtype());
+    workspace_nvte.set_rowwise_data(workspace_torch.data_ptr(), workspace_nvte.dtype(),
+                                    workspace_nvte.shape());
+
+    // Perform requantize
     NVTE_SCOPED_GIL_RELEASE({
-      nvte_group_requantize(input_nvte.data(), output_nvte.data(),
-                            return_dequantized ? dequantized_nvte.data() : nullptr, nullptr,
-                            at::cuda::getCurrentCUDAStream());
+      nvte_group_requantize(input_nvte.data(), output_nvte.data(), dequantized_output,
+                            workspace_nvte.data(), nullptr, stream);
     });
 
     grouped_x.attr("scale_inv") = swizzled_rowwise_scale_inv;
@@ -1428,9 +1453,9 @@ std::tuple<std::vector<py::object>, std::vector<TensorWrapper>> bulk_allocate_fp
         (columnwise_usage ? py::cast(columnwise_scale_list[i]) : py::none());
 
     // Construct Python tensor.
-    tensor_py_list.emplace_back(Float8BlockwiseQTensorClass(
-        rowwise_data, rowwise_scale, columnwise_data, columnwise_scale, MakePythonDType(fp8_dtype),
-        quantizer_py_list[i], is_2D_scaled));
+    tensor_py_list.emplace_back(
+        Float8BlockwiseQTensorClass(rowwise_data, rowwise_scale, columnwise_data, columnwise_scale,
+                                    py::cast(fp8_dtype), quantizer_py_list[i], is_2D_scaled));
 
     // Construct C++ tensor
     tensor_cpp_list.emplace_back(makeTransformerEngineTensor(
@@ -1535,7 +1560,7 @@ std::tuple<std::vector<py::object>, std::vector<TensorWrapper>> bulk_allocate_mx
 
     // Construct Python tensor.
     tensor_py_list.emplace_back(MXFP8TensorClass(rowwise_data, rowwise_scale, columnwise_data,
-                                                 columnwise_scale, MakePythonDType(fp8_dtype),
+                                                 columnwise_scale, py::cast(fp8_dtype),
                                                  quantizer_py_list[i], with_gemm_swizzled_scales));
 
     // Construct C++ tensor
@@ -1747,13 +1772,12 @@ std::tuple<std::vector<py::object>, std::vector<TensorWrapper>, bool> bulk_alloc
                                      : py::none();
 
     // Construct Python tensor.
-    tensor_py_list.emplace_back(
-        NVFP4TensorClass(rowwise_data, rowwise_scale, columnwise_data, columnwise_scale,
-                         amax_rowwise, amax_columnwise, MakePythonDType(fp4_dtype),
-                         MakePythonDType(scale_dtype), quantizer_py_list[i],
-                         group_optimize_for_gemm, py::arg("row_scaled_nvfp4") = row_scaled_nvfp4,
-                         py::arg("nvfp4_use_4over6") = nvfp4_use_4over6,
-                         py::arg("nvfp4_e4m3_max") = nvfp4_e4m3_max));
+    tensor_py_list.emplace_back(NVFP4TensorClass(
+        rowwise_data, rowwise_scale, columnwise_data, columnwise_scale, amax_rowwise,
+        amax_columnwise, py::cast(fp4_dtype), py::cast(scale_dtype), quantizer_py_list[i],
+        group_optimize_for_gemm, py::arg("row_scaled_nvfp4") = row_scaled_nvfp4,
+        py::arg("nvfp4_use_4over6") = nvfp4_use_4over6,
+        py::arg("nvfp4_e4m3_max") = nvfp4_e4m3_max));
 
     // Construct C++ tensor
     // Use a TensorWrapper variable to hold the output of makeTransformerEngineTensor,
@@ -2011,7 +2035,7 @@ void split_quantize_nvfp4_impl_helper(const TensorWrapper &input,
     if (input_list[i].numel() == 0) {
       continue;
     }
-    nvte_quantize_v2(input_list[i].data(), output_list[i].data(), quant_config_list[i], stream);
+    nvte_quantize(input_list[i].data(), output_list[i].data(), quant_config_list[i], stream);
   }
 }
 
