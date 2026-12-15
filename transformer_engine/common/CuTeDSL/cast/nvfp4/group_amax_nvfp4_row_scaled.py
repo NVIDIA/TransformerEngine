@@ -322,9 +322,8 @@ class NVFP4RowScaledGroupAmaxKernel:
 
         # Find the chunk's member while the first tiles load.
         if cutlass.const_expr(cfg.COLWISE):
-            tensor_id = find_tensor_from_offsets(
-                mOffsets, num_tensors, Int64(bidy) * self.CHUNK_DIM_Y * Int64(cols)
-            )
+            chunk_row = Int64(bidy) * self.CHUNK_DIM_Y
+            tensor_id = find_tensor_from_offsets(mOffsets, num_tensors, chunk_row * Int64(cols))
 
         row_amax = Float32(0.0)
         col_amax = Float32(0.0)
