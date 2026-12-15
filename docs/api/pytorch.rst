@@ -25,8 +25,21 @@ PyTorch
 .. autoapiclass:: transformer_engine.pytorch.DotProductAttention(num_attention_heads, kv_channels, **kwargs)
   :members: forward, set_context_parallel_group
 
-.. autoapiclass:: transformer_engine.pytorch.GatedDeltaNetAttention(num_attention_heads, kv_channels, **kwargs)
+.. autoapiclass:: transformer_engine.pytorch.DSv4Attention(hidden_size, q_lora_rank, **kwargs)
   :members: forward
+
+.. autoapiclass:: transformer_engine.pytorch.Compressor(hidden_size, width, ratio, overlap, eps, device, params_dtype, **kwargs)
+  :members: forward
+
+.. autoapiclass:: transformer_engine.pytorch.Indexer(hidden_size, q_lora_rank, head_dim, n_heads, top_k, ratio, eps, device, params_dtype, **kwargs)
+  :members: forward
+
+.. autoapifunction:: transformer_engine.pytorch.dense_indexer_loss_scores
+
+.. autoapifunction:: transformer_engine.pytorch.dense_indexer_loss_backward
+
+.. autoapiclass:: transformer_engine.pytorch.GatedDeltaNetAttention(num_attention_heads, kv_channels, **kwargs)
+  :members: forward, set_context_parallel_group
 
 .. autoapiclass:: transformer_engine.pytorch.GatedDeltaNet2Attention(num_attention_heads, kv_channels, **kwargs)
   :members: forward
@@ -67,6 +80,8 @@ PyTorch
 
 .. autoapifunction:: transformer_engine.pytorch.parallel_cross_entropy
 
+.. autoapifunction:: transformer_engine.pytorch.get_cross_entropy_grad_quantizer
+
 .. autoapifunction:: transformer_engine.pytorch.interleave_glu_tensor
 
 .. autoapifunction:: transformer_engine.pytorch.deinterleave_glu_tensor
@@ -75,7 +90,7 @@ Data types
 ----------
 
 .. autoapiclass:: transformer_engine.pytorch.DType()
-  :members: kByte, kInt32, kFloat32, kFloat16, kBFloat16, kFloat8E4M3, kFloat8E5M2, kFloat4E2M1
+  :members: kByte, kInt16, kInt32, kInt64, kFloat32, kFloat16, kBFloat16, kFloat8E4M3, kFloat8E5M2, kFloat8E8M0, kFloat4E2M1, kFloat8UE5M3
 
 Recipe availability
 -------------------
@@ -83,6 +98,8 @@ Recipe availability
 .. autoapifunction:: transformer_engine.pytorch.is_fp8_available
 
 .. autoapifunction:: transformer_engine.pytorch.is_mxfp8_available
+
+.. autoapifunction:: transformer_engine.pytorch.is_mxfp4_available
 
 .. autoapifunction:: transformer_engine.pytorch.is_fp8_block_scaling_available
 
@@ -119,6 +136,8 @@ expert layers) is documented above with the other modules.
 
 .. autoapifunction:: transformer_engine.pytorch.router.fused_compute_score_for_moe_aux_loss
 
+.. autoapifunction:: transformer_engine.pytorch.router.fused_topk_with_aux_loss_scores
+
 .. autoapifunction:: transformer_engine.pytorch.router.fused_moe_aux_loss
 
 Expert parallelism
@@ -129,8 +148,7 @@ NCCL-based dispatch and combine for experts sharded across ranks. See
 
 ``MoeDispatch`` and ``MoeCombine`` can wrap the local expert operations in a
 ``transformer_engine.pytorch.ops.Sequential``. They share an ``EpConfig`` and
-an ``EpBuffer``; the guide shows how to connect the per-expert counts and
-routing weights through the sequence's extra-tensor channels.
+an ``EpBuffer``.
 
 .. autoapiclass:: transformer_engine.pytorch.ops.MoeDispatch
 
@@ -138,7 +156,13 @@ routing weights through the sequence's extra-tensor channels.
 
 .. autoapiclass:: transformer_engine.pytorch.ep.EpConfig
 
-.. autoapifunction:: transformer_engine.pytorch.ep.ep_bootstrap
+.. autoapiclass:: transformer_engine.pytorch.ep.EpSmConfig
+
+.. currentmodule:: transformer_engine.pytorch.ep
+
+.. autoapifunction:: ep_bootstrap
+
+.. currentmodule:: None
 
 .. autoapifunction:: transformer_engine.pytorch.ep.ep_finalize
 
@@ -300,6 +324,8 @@ Operation fuser
 
 .. autoapiclass:: transformer_engine.pytorch.ops.RMSNorm
 
+.. autoapiclass:: transformer_engine.pytorch.ops.SiLUGate
+
 .. autoapiclass:: transformer_engine.pytorch.ops.SReGLU
 
 .. autoapiclass:: transformer_engine.pytorch.ops.SReLU
@@ -321,6 +347,12 @@ Operation fuser
 .. autoapifunction:: transformer_engine.pytorch.triton.mhc.mhc_fused_expand_combine
 
 .. autoapifunction:: transformer_engine.pytorch.triton.mhc.mhc_fused_projection
+
+Optimizers
+----------
+
+.. autoapiclass:: transformer_engine.pytorch.optimizers.FusedAdam
+  :members: update_param
 
 Deprecated functions
 --------------------

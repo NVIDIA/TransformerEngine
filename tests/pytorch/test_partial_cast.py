@@ -9,6 +9,7 @@ import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
 from transformer_engine_torch import multi_tensor_compute_scale_inv_e8m0
 from transformer_engine.pytorch import is_mxfp8_available
+from transformer_engine.pytorch.custom_recipes.reference_nvfp4 import cast_to_fp4x2
 from transformer_engine.pytorch.optimizers.multi_tensor_apply import multi_tensor_applier
 
 
@@ -136,6 +137,119 @@ def test_mxfp8_scaling_partial_cast():
     run_one_case(131072, 768, 256, 0)
     run_one_case(65536, 768, 256, 131072)
     run_one_case(98304, 128, 768, 0)
+
+
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+@pytest.mark.parametrize("with_columnwise", [False, True])
+@pytest.mark.parametrize(
+    "h,w,bounds",
+    [
+        # Shard boundaries inside a row, on a row, and on a 32-row tile.
+        (256, 384, [0, 5, 384 * 31 + 7, 384 * 64, 384 * 64 + 1, 384 * 200 + 100, 256 * 384]),
+        # Shards inside one row tile, an empty shard, and one shard across many tiles.
+        (128, 2048, [0, 0, 100, 2048 * 32, 2048 * 33 - 1, 128 * 2048]),
+        # Columns that do not fill a 128-column tile.
+        (64, 96, [0, 1000, 64 * 96]),
+    ],
+)
+def test_mxfp8_partial_kernels_sharded(h, w, bounds, with_columnwise):
+    """Each rank's shard writes the amaxes of every matrix row, zero outside the shard, and
+    leaves the padding and the output outside the shard untouched."""
+    torch.cuda.manual_seed(1234)
+    full = torch.randn(h * w, dtype=torch.bfloat16, device="cuda")
+    blocks_x = (w + 127) // 128
+    sentinel = 7.0
+
+    def _pad(x, padding):
+        return (x + padding - 1) // padding * padding
+
+    row_shape = [_pad(h, 128), _pad(w // 32, 4)]
+    col_shape = [_pad(h // 32, 4), _pad(w, 128)]
+    scales = torch.randint(110, 135, row_shape, dtype=torch.uint8, device="cuda")
+    col_scales = torch.randint(110, 135, col_shape, dtype=torch.uint8, device="cuda")
+    for start, end in zip(bounds[:-1], bounds[1:]):
+        inp = full[start:end]
+        row = torch.full(row_shape, sentinel, dtype=inp.dtype, device="cuda")
+        col = torch.full(col_shape, sentinel, dtype=inp.dtype, device="cuda")
+        omitted = col.flatten()[:0].view(0, 0)
+        tex.mxfp8_scaling_compute_partial_amax(
+            inp, row, col if with_columnwise else omitted, h, w, start
+        )
+
+        row_ref = torch.full_like(row, sentinel)
+        col_ref = torch.full_like(col, sentinel)
+        row_ref[:h, : blocks_x * 4] = 0
+        col_ref[: h // 32, : blocks_x * 128] = 0
+        compute_partial_amax_reference(inp, row_ref, col_ref, h, w, start)
+        torch.testing.assert_close(row, row_ref, atol=0, rtol=0)
+        if with_columnwise:
+            torch.testing.assert_close(col, col_ref, atol=0, rtol=0)
+        else:
+            assert (col == sentinel).all()
+
+        out_row_full = torch.full((h * w,), 0x5A, dtype=torch.uint8, device="cuda")
+        out_col_full = torch.full_like(out_row_full, 0x5A)
+        out_row, out_col = out_row_full[start:end], out_col_full[start:end]
+        tex.mxfp8_scaling_partial_cast(
+            inp,
+            out_row,
+            out_col if with_columnwise else out_col[:0],
+            scales,
+            col_scales if with_columnwise else omitted,
+            h,
+            w,
+            start,
+        )
+        out_row_ref, out_col_ref = torch.empty_like(out_row), torch.empty_like(out_col)
+        partial_cast_reference(inp, out_row_ref, out_col_ref, scales, col_scales, h, w, start)
+        torch.testing.assert_close(out_row, out_row_ref, atol=0, rtol=0)
+        if with_columnwise:
+            torch.testing.assert_close(out_col, out_col_ref, atol=0, rtol=0)
+        else:
+            assert (out_col == 0x5A).all()
+        for out_full in (out_row_full, out_col_full):
+            assert (out_full[:start] == 0x5A).all() and (out_full[end:] == 0x5A).all()
+
+
+def test_block_scaling_partial_cast():
+    """The adapter casts into a standalone output shard using strided scales."""
+    h, w, start_offset, n = 132, 130, 127, 395
+    inp = torch.linspace(-3, 3, n, device="cuda", dtype=torch.bfloat16)
+    # Exercise the adapter's handling of the strided scale matrices supported by its API.
+    scale = torch.arange(1, 5, device="cuda", dtype=torch.float32).reshape(2, 2).T
+    output = torch.empty(n, device="cuda", dtype=torch.uint8)
+    tex.fp8_block_scaling_partial_cast(
+        inp, output, scale, h, w, start_offset, 128, te.DType.kFloat8E5M2
+    )
+    indices = torch.arange(start_offset, start_offset + n, device="cuda")
+    multipliers = scale[(indices // w) // 128, (indices % w) // 128]
+    expected = (inp.float() * multipliers).to(torch.float8_e5m2).view(torch.uint8)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not te.is_nvfp4_available(), reason="NVFP4 requires supported GPU and toolkit")
+@pytest.mark.parametrize("batched", [False, True])
+def test_nvfp4_partial_cast_encoded_scales(batched):
+    """Both adapters pass expanded encoded scales and the global scale to the common API."""
+    h, w, start_offset, n = 32, 64, 32, 1024
+    inp = torch.linspace(-5, 5, n, device="cuda", dtype=torch.bfloat16)
+    tile_scales = torch.tensor([[1, 2, 4, 1], [2, 4, 1, 2]], device="cuda", dtype=torch.float32)
+    scales = tile_scales.repeat_interleave(16, dim=0).to(torch.float8_e4m3fn).view(torch.uint8)
+    global_scale = torch.tensor([2.0], device="cuda")
+    output = torch.empty(n // 2, device="cuda", dtype=torch.uint8)
+    if batched:
+        tex.nvfp4_2d_multi_tensor_partial_cast(
+            [inp], [output], [scales], [global_scale], [h], [w], [start_offset], 16
+        )
+    else:
+        with pytest.raises(RuntimeError, match="even element offset"):
+            tex.nvfp4_2d_partial_cast(inp, output, scales, global_scale, h, w, start_offset + 1, 16)
+        tex.nvfp4_2d_partial_cast(inp, output, scales, global_scale, h, w, start_offset, 16)
+    indices = torch.arange(start_offset, start_offset + n, device="cuda")
+    inverse_scales = tile_scales[(indices // w) // 16, (indices % w) // 16]
+    scaled = inp.float() * 2.0 / inverse_scales
+    expected = cast_to_fp4x2(scaled.view(1, -1)).flatten()
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)

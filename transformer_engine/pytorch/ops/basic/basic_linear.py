@@ -22,11 +22,6 @@ from ...distributed import (
     reduce_scatter_along_first_dim,
 )
 from ...quantization import FP8GlobalStateManager, QuantizerRole, Recipe
-from ...module.base import (
-    _2X_ACC_FPROP,
-    _2X_ACC_DGRAD,
-    _2X_ACC_WGRAD,
-)
 from ...module._common import set_quantizer_amax_reduction_group
 from ...tensor import Quantizer
 from ...tensor.float8_tensor import Float8Quantizer
@@ -40,7 +35,7 @@ from ...utils import (
 from ..op import BasicOperation
 from .._common import (
     get_accumulate_flag_in_param,
-    get_dummy_wgrads_for_params,
+    mark_wgrads_accumulated,
     get_main_grad_from_param,
     is_quantized_tensor,
     maybe_autocast_dtype,
@@ -92,7 +87,7 @@ class BasicLinearBwdArgs:
     sequence_parallel: bool
     grad_weight: Optional[torch.Tensor]
     accumulate_into_grad_weight: bool
-    # Original parameter for eager-only main_grad flags and dummy wgrad.
+    # Original parameter for eager-only main_grad accumulation flags.
     weight_param: Optional[torch.Tensor] = None
 
 
@@ -347,6 +342,12 @@ class BasicLinear(BasicOperation):
         if mode == "backward":
             return 1
         return 0
+
+    def get_input_quantizer(self) -> Optional[Quantizer]:
+        return self.get_quantizer("forward", 0)
+
+    def get_grad_output_quantizer(self) -> Optional[Quantizer]:
+        return self.get_quantizer("backward", 0)
 
     def get_quantizer_roles(self, mode: str) -> Optional[list[QuantizerRole]]:
         name = getattr(self, "name", "") or ""
@@ -711,7 +712,6 @@ class BasicLinear(BasicOperation):
             accumulate=accumulate_into_out,
             out=y,
             bias=bias,
-            use_split_accumulator=_2X_ACC_FPROP,
         )
 
         # Reduce tensor-parallel output if needed
@@ -992,6 +992,8 @@ class BasicLinear(BasicOperation):
                         "Attempting to generate quantized grad input tensor "
                         "with unsupported quantizer"
                     )
+                grad_input_quantizer = grad_input_quantizer.copy()
+                grad_input_quantizer.set_usage(rowwise=True, columnwise=False)
 
             # Check if accumulating into grad input tensor
             if accumulate_into_grad_input:
@@ -1017,7 +1019,6 @@ class BasicLinear(BasicOperation):
                 accumulate=accumulate_into_grad_input,
                 layout="NN",
                 out=dx,
-                use_split_accumulator=_2X_ACC_DGRAD,
                 grad=True,
             )
 
@@ -1068,7 +1069,6 @@ class BasicLinear(BasicOperation):
                 accumulate=accumulate_into_grad_weight,
                 layout="NT",
                 out=dw,
-                use_split_accumulator=_2X_ACC_WGRAD,
                 grad=True,
             )
 
@@ -1096,7 +1096,7 @@ class BasicLinear(BasicOperation):
         prev_op_grad_output_quantizer,
         next_op_input_quantizer,
         basic_op_kwargs,
-        **unused,  # pylint: disable=unused-argument
+        **_unused,
     ) -> BasicLinearFwdArgs:
         if basic_op_kwargs[0]:
             raise ValueError("BasicLinear forward does not expect keyword arguments")
@@ -1267,7 +1267,7 @@ class BasicLinear(BasicOperation):
         if not in_custom_op:
             clear_tensor_data(args.input_)
             if args.accumulate_into_grad_weight:
-                dw = get_dummy_wgrads_for_params([args.weight_param])[0]
+                dw = mark_wgrads_accumulated([args.weight_param])[0]
         return dx, [(dw,)], [()]
 
     @classmethod
@@ -1291,6 +1291,8 @@ class BasicLinear(BasicOperation):
                     else None
                 ),
             )
+            if dx.is_quantized:
+                dx.update_usage(rowwise_usage=True, columnwise_usage=False)
         dw = None
         if args.weight_requires_grad:
             dw = TensorSpec(

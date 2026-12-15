@@ -20,7 +20,7 @@ from .storage.float8_blockwise_tensor_storage import (
 )
 from ..quantized_tensor import QuantizedTensor, Quantizer
 from ..dynamo import register_value_opaque_quantizer
-from ._quantization_helpers import _IdentityFunc, safe_quantized_repr
+from ._quantization_helpers import safe_quantized_repr
 from ..constants import DType
 from ..utils import devices_match, round_up_to_nearest_multiple
 
@@ -44,7 +44,7 @@ class Float8BlockQuantizer(Quantizer):
 
     def __init__(
         self,
-        fp8_dtype: Union[DType, tex.DType],
+        fp8_dtype: DType,
         *,
         rowwise: bool,
         columnwise: bool,
@@ -53,7 +53,7 @@ class Float8BlockQuantizer(Quantizer):
         block_scaling_dim: int = 2,
     ) -> None:
         super().__init__(rowwise=rowwise, columnwise=columnwise)
-        self.dtype = DType.cast(fp8_dtype)
+        self.dtype = fp8_dtype
         self.block_len = 128
         self.force_pow_2_scales = force_pow_2_scales
         self.amax_epsilon = amax_epsilon
@@ -276,9 +276,8 @@ class Float8BlockwiseQTensor(Float8BlockwiseQTensorStorage, QuantizedTensor):
     columnwise_scale_inv : Optional[torch.Tensor]
           FP32 dequantization scales in GEMM format for dequantizing columnwise_data.
 
-    fp8_dtype : transformer_engine.pytorch.DType or transformer_engine_torch.DType,
-                optional, default = kFloat8E4M3. FP8 format. transformer_engine_torch.DType
-                is accepted for backward compatibility.
+    fp8_dtype : transformer_engine.pytorch.DType,
+                optional, default = kFloat8E4M3. FP8 format.
     quantizer : Quantizer - the Float8BlockQuantizer that quantized this tensor and
                holds configuration about quantization and dequantization modes.
     """
@@ -361,22 +360,6 @@ class Float8BlockwiseQTensor(Float8BlockwiseQTensorStorage, QuantizedTensor):
         if torch.is_grad_enabled():
             return _FromFloat8BlockwiseFunc.apply(self, dequant_dtype)
         return _FromFloat8BlockwiseFunc.forward(None, self, dequant_dtype)
-
-    def clone(self) -> Float8BlockwiseQTensor:
-        # pylint: disable=missing-function-docstring
-        rowwise_data = None
-        if self._rowwise_data is not None:
-            rowwise_data = self._rowwise_data.detach().clone()
-        columnwise_data = None
-        if self._columnwise_data is not None:
-            columnwise_data = self._columnwise_data.detach().clone()
-        return _IdentityFunc.apply(
-            self,
-            {
-                "rowwise_data": rowwise_data,
-                "columnwise_data": columnwise_data,
-            },
-        )
 
     def view(self, *shape: Tuple[int]) -> Float8BlockwiseQTensor:
         # pylint: disable=missing-function-docstring

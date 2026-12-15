@@ -120,6 +120,7 @@ def test_forward_backward(
             device=device,
         )
         op.weight.overwrite_main_grad = overwrite_main_grad
+        op.weight.grad_added_to_main_grad = False
 
     inp_ref = _to_reference(inp, requires_grad=True)
     weight_ref = _to_reference(op.weight, requires_grad=True)
@@ -155,11 +156,13 @@ def test_forward_backward(
 
     if accumulate_into_main_grad:
         assert op.weight.grad is None
+        assert op.weight.grad_added_to_main_grad
         grad_weight = op.weight.main_grad
         if not overwrite_main_grad:
             grad_weight = grad_weight - 0.5
         assert_close(grad_weight, weight_ref.grad, **tols)
     else:
+        assert not op.weight.grad_added_to_main_grad
         assert_close(op.weight.grad, weight_ref.grad, **tols)
         torch.testing.assert_close(
             op.weight.main_grad,

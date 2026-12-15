@@ -67,7 +67,7 @@ void performTestQ(const size_t N) {
   setRandomScale(&output);
   const float ref_scale = output.scale();
 
-  nvte_quantize(input.data(), output.data(), 0);
+  nvte_quantize(input.data(), output.data(), nullptr, 0);
 
   float ref_amax;
   compute_ref_q<InputType, OutputType>(input.rowwise_cpu_dptr<InputType>(), ref_output.get(),

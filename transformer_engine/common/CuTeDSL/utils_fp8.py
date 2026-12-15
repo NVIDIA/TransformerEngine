@@ -17,6 +17,10 @@ from cutlass.cutlass_dsl import BaseDSL
 
 logger = logging.getLogger("transformer_engine.cutedsl.utils_fp8")
 
+# Largest finite FP8 values.
+FP8E4M3_MAX_NORM = 448.0
+FP8E5M2_MAX_NORM = 57344.0
+
 
 @cute.jit
 def cvt_f32_to_fp8e8m0fnu(val: Float32) -> Float8E8M0FNU:
@@ -180,6 +184,49 @@ def mul_f32x4_cvt_f32x4_to_fp8x4(fp8_dtype, relu: bool = False) -> Callable[...,
     return _build_mul_f32x4_cvt_f32x4_to_fp8x4(fp8_dtype, relu)
 
 
+def mul_bf16x2x2_cvt_bf16x4_to_fp8x4(fp8_dtype) -> Callable[..., Uint32]:
+    """Return a multiply/cast for two BF16 pairs, producing four packed FP8 bytes.
+
+    CUDA 13.1+ supports direct BF16-to-FP8 conversion. Older compilers use
+    FP32 fused multiply-add, matching the corresponding ptx::mul_cvt_4x overload.
+    """
+    out_op = "e5m2x2" if fp8_dtype is Float8E5M2 else "e4m3x2"
+    if cutlass.target_version(min_version="13.1"):
+        body = (
+            ".reg.b32 y0, y1;\n\t"
+            "mul.rn.bf16x2 y0, {$r0}, {$r1};\n\t"
+            "mul.rn.bf16x2 y1, {$r2}, {$r3};\n\t"
+            f"cvt.rn.satfinite.{out_op}.bf16x2 z0, y0;\n\t"
+            f"cvt.rn.satfinite.{out_op}.bf16x2 z1, y1;\n\t"
+        )
+    else:
+        body = (
+            ".reg.b16 x0,x1,x2,x3,s0,s1,s2,s3;\n\t"
+            ".reg.f32 y0,y1,y2,y3;\n\t"
+            "mov.b32 {x0,x1}, {$r0};\n\t"
+            "mov.b32 {s0,s1}, {$r1};\n\t"
+            "mov.b32 {x2,x3}, {$r2};\n\t"
+            "mov.b32 {s2,s3}, {$r3};\n\t"
+            "fma.rn.f32.bf16 y0, x0, s0, 0f00000000;\n\t"
+            "fma.rn.f32.bf16 y1, x1, s1, 0f00000000;\n\t"
+            "fma.rn.f32.bf16 y2, x2, s2, 0f00000000;\n\t"
+            "fma.rn.f32.bf16 y3, x3, s3, 0f00000000;\n\t"
+            f"cvt.rn.satfinite.{out_op}.f32 z0, y1, y0;\n\t"
+            f"cvt.rn.satfinite.{out_op}.f32 z1, y3, y2;\n\t"
+        )
+    asm = "{\n.reg.b16 z0,z1;\n\t" + body + "mov.b32 {$w0}, {z0,z1};\n}"
+
+    @cute.jit
+    def fn(in0: Int32, scale0: Uint32, in1: Int32, scale1: Uint32) -> Uint32:
+        return cute.arch.inline_ptx(
+            asm,
+            write_only_types=[Uint32],
+            read_only_args=[in0, scale0, in1, scale1],
+        )
+
+    return fn
+
+
 def _build_mul_f32x2_cvt_packed16x4_to_fp8x4(
     in_dtype, fp8_dtype, relu: bool = False
 ) -> Callable[..., Uint32]:
@@ -291,3 +338,20 @@ def get_cvt_f32x2_to_fp8x2_func(fp8_dtype, relu: bool = False) -> Callable[..., 
     if relu:
         return functools.partial(fn, relu=True)
     return fn
+
+
+@cute.jit
+def cvt_f32_to_fp8e4m3_code(val: Float32) -> Uint32:
+    """The E4M3 byte of val (round to nearest, saturating to 448), as static_cast<fp8e4m3> does."""
+    return Uint32(cvt_f32x2_to_fp8e4m3x2(val, val)) & Uint32(0xFF)
+
+
+@cute.jit
+def cvt_fp8e4m3_code_to_f32(code: Uint32) -> Float32:
+    """The value of the E4M3 byte held in the low bits of `code`, exactly."""
+    return cute.arch.inline_ptx(
+        "{ .reg .b16 c, lo, hi; .reg .b32 h; cvt.u16.u32 c, {$r0}; "
+        "cvt.rn.f16x2.e4m3x2 h, c; mov.b32 {lo, hi}, h; cvt.f32.f16 {$w0}, lo; }",
+        write_only_types=[Float32],
+        read_only_args=[code],
+    )
