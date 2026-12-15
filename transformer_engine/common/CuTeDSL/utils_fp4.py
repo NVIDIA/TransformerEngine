@@ -391,9 +391,9 @@ def make_RHT_matrix(
     NUM_ENTRIES = RHT_DIM * RHT_DIM
     # Iterations we need to let all threads fill the matrix
     ITERS = 1 if THREADS >= NUM_ENTRIES else cute.ceil_div(NUM_ENTRIES, THREADS)
-    for iter in cutlass.range_constexpr(ITERS):
-        idx = tidx + iter * THREADS
-        NO_OOB = cutlass.const_expr((iter + 1) * THREADS <= NUM_ENTRIES)
+    for i in cutlass.range_constexpr(ITERS):
+        idx = tidx + i * THREADS
+        NO_OOB = cutlass.const_expr((i + 1) * THREADS <= NUM_ENTRIES)
         if NO_OOB or idx < NUM_ENTRIES:  # This element is inside the RHT matrix
             r = idx // RHT_DIM
             c = idx % RHT_DIM
