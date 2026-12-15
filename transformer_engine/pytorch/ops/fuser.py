@@ -583,7 +583,17 @@ class OperationFuser:
         # between the checkpointed forward and the grad-enabled recomputation.
         self.first_op_requiring_backward = 0
 
-        # Flatten list of parameters
+        self._refresh_parameters()
+
+    def _refresh_parameters(self) -> None:
+        """Keep autograd inputs in sync with the parameters used to prepare GEMM operands."""
+        self._weight_params = [
+            (op, name, param)
+            for op in self._basic_ops
+            if hasattr(op, "_weight_cache")
+            for name, param in op._parameters.items()
+            if param is not None
+        ]
         self._basic_op_params = [list(op.parameters()) for op in self._basic_ops]
         self._basic_op_num_params = list(map(len, self._basic_op_params))
         self._flat_basic_op_params = sum(self._basic_op_params, [])
@@ -750,7 +760,14 @@ class OperationFuser:
             # kwarg changes per call, and on the second value Dynamo hands over a
             # symbolic scalar, which cannot go into an opaque value bundle. Pass a
             # 0-d tensor instead -- it is a graph input, so it does not recompile.
-            values = sorted(name for name, v in kwargs.items() if not isinstance(v, torch.Tensor))
+            # The microbatch hint only controls eager weight preparation. It
+            # never enters a compiled op's argument bundle.
+            values = sorted(
+                name
+                for name, v in kwargs.items()
+                if not isinstance(v, torch.Tensor)
+                and not (name == "is_first_microbatch" and hasattr(op, "_weight_cache"))
+            )
             if values:
                 return f"{type(op).__name__} with non-tensor keyword arguments {values}"
         for op in self._basic_ops:
@@ -806,6 +823,13 @@ class OperationFuser:
         if FP8GlobalStateManager.is_fp8_enabled():
             recipe = FP8GlobalStateManager.get_fp8_recipe()
         is_grad_enabled = torch.is_grad_enabled()
+
+        # Reassignment (including load_state_dict(assign=True)) must route gradients
+        # to the new parameter even when the fusion plan can be reused.
+        if not torch.compiler.is_compiling() and any(
+            op._parameters.get(name) is not param for op, name, param in self._weight_params
+        ):
+            self._refresh_parameters()
 
         # Attempt to fuse operations if neccesary
         self.maybe_fuse_ops(is_grad_enabled, recipe, input, basic_op_extra_inputs)
