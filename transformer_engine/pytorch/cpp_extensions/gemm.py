@@ -238,10 +238,11 @@ def general_gemm(
     out: Optional[torch.Tensor] = None,
     bias: Optional[torch.Tensor] = None,
     grad: bool = False,
-    ub: Union[tex.CommOverlap, tex.CommOverlapP2P] = None,
+    ub: Optional[tex.CommGemmOverlap] = None,
     ub_type: tex.CommOverlapType = None,
     extra_output: Optional[torch.Tensor] = None,
     bulk_overlap: bool = False,
+    comm_input: Optional[torch.Tensor] = None,
 ) -> Iterable[Optional[torch.Tensor]]:
     """GEMM supporting fp8 inputs."""
 
@@ -259,7 +260,7 @@ def general_gemm(
 
     alpha = validate_gemm_scale(alpha, True)
     beta = validate_gemm_scale(beta, accumulate)
-    workspace = get_cublas_workspace(A.device.index, ub is not None, False)
+    workspace = get_cublas_workspace(A.device.index, False, False)
 
     if ub_type is not None:
         assert ub is not None, (
@@ -270,7 +271,7 @@ def general_gemm(
     if ub is not None:
         assert ub_type is not None, "Comm+GEMM overlap requires a valid `comm_type` argument."
         if ub_type == tex.CommOverlapType.RS:
-            if not (bulk_overlap and not ub.is_fp8_ubuf()):
+            if bulk_overlap:
                 assert extra_output is not None, "GEMM+RS overlap requires extra output tensor."
 
     if out is not None:
@@ -321,6 +322,7 @@ def general_gemm(
         "comm_type": ub_type,
         "extra_output": extra_output,
         "bulk_overlap": bulk_overlap,
+        "comm_input": comm_input,
         "alpha": alpha,
         "beta": beta,
     }

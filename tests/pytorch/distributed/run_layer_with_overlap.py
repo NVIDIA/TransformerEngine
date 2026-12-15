@@ -201,7 +201,7 @@ def _parse_args(argv=None, namespace=None):
         type=str.lower,
         default="nccl",
         choices=["gloo", "mpi", "nccl"],
-        help="Communications backend for host tensor collectives during Userbuffers bootstrapping.",
+        help="Deprecated; Userbuffers bootstraps over NCCL and ignores this option.",
     )
     parser.add_argument(
         "--use-cuda-graphs", action="store_true", default=False, help="Use CUDA Graphs."
@@ -388,17 +388,14 @@ def _ub_alias_hooks(aliases):
         # cuBLASMp reallocates its workspace when a GEMM needs more space, so query on every save
         for (name, quantization_mode), ub_obj in te.module.base._ub_communicators.items():
             if ub_obj.with_cublasmp():
-                if not te.module.base._cublasmp_keeps_gathered_input():
-                    continue  # get_buffer() requires cuBLASMp 0.11.0 or newer
                 backend = "cuBLASMp"
             else:
                 backend = "Userbuffers"
-            buffer = ub_obj.get_buffer()
-            start = buffer.data_ptr()
+            start, size = ub_obj.workspace()
             yield (
                 f"{name} ({quantization_mode.name}) {backend} buffer",
                 start,
-                start + buffer.numel() * buffer.element_size(),
+                start + size,
             )
 
     def storages(tensor):
@@ -635,6 +632,13 @@ def _train(opts):
     check_ub_aliases = not opts.skip_verify
     ub_aliases = []
     ub_alias_hooks = _ub_alias_hooks(ub_aliases) if check_ub_aliases else nullcontext()
+
+    if opts.use_cuda_graphs:
+        # Comm+GEMM contexts set up on their first use, which must happen outside graph capture
+        for model, x in ((test_model, test_x), (ref_model, ref_x)):
+            run_fwd_bwd(model, x)
+            model.zero_grad(set_to_none=True)
+            x.grad = None
 
     torch_rng_state = torch.get_rng_state()
     cuda_rng_state = torch.cuda.get_rng_state(torch.device(f"cuda:{LOCAL_RANK}"))

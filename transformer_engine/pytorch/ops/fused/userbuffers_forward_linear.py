@@ -191,7 +191,6 @@ class UserbuffersForwardLinear(FusedOperation):
         # Get Userbuffers communicator
         ub_comm = get_ub(ub_comm_name + "_fprop", with_quantized_compute)
         with_ub_all_gather = tensor_parallel_mode == "column"
-        with_ub_reduce_scatter = tensor_parallel_mode == "row"
         ub_type = CommOverlapType.AG if with_ub_all_gather else CommOverlapType.RS
 
         # Initialize input tensor
@@ -230,16 +229,8 @@ class UserbuffersForwardLinear(FusedOperation):
             weight_quantizer.set_usage(rowwise=True, columnwise=input_requires_grad)
             w = weight_quantizer(w)
 
-        # Construct output tensor if needed
-        reduce_scatter_output = None
-        if with_ub_reduce_scatter:
-            y_local_size = list(x.size())
-            y_local_size[0] //= tensor_parallel_size
-            y_local_size[-1] = w.size(0)
-            reduce_scatter_output = torch.empty(y_local_size, dtype=dtype, device=device)
-
         # Perform GEMM
-        gemm_output, *_, reduce_scatter_output = general_gemm(
+        y_local, *_ = general_gemm(
             w,
             x,
             out_dtype=dtype,
@@ -247,14 +238,7 @@ class UserbuffersForwardLinear(FusedOperation):
             bias=bias,
             ub=ub_comm,
             ub_type=ub_type,
-            extra_output=reduce_scatter_output,
         )
-        if with_ub_reduce_scatter:
-            # cuBLASMp writes the reduce-scattered output directly into the GEMM
-            # output tensor; Userbuffers writes it into the extra-output buffer.
-            y_local = gemm_output if ub_comm.with_cublasmp() else reduce_scatter_output
-        else:
-            y_local = gemm_output
 
         # Prepare weight tensor for backward pass
         if input_requires_grad:

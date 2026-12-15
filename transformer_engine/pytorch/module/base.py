@@ -3,9 +3,7 @@
 # See LICENSE for license information.
 
 """Base modules and utilities for TransformerEngine PyTorch API"""
-import functools
 import io
-import math
 import os
 import pickle
 import warnings
@@ -87,10 +85,11 @@ __all__ = [
 ]
 
 _ub_communicators = None
+_ub_tp_comm = None
 _ub_initialized = False
 _ub_with_cublasmp = False
+_NCCL_UNIQUE_ID_BYTES = 128  # NCCL_UNIQUE_ID_BYTES in nccl.h
 _MIN_STREAM_PRIORITY, _MAX_STREAM_PRIORITY = None, None
-layers_atomic_ring_exchange = []
 
 # Default overlap method for each comm+GEMM overlap, named "<ub_name>_<fprop|dgrad|wgrad>"
 _DEFAULT_UB_METHODS = {
@@ -137,6 +136,21 @@ def using_cublasmp_backend() -> bool:
     return _ub_initialized and _ub_with_cublasmp
 
 
+def _create_tp_nccl_comm(group: dist_group_type) -> int:
+    """NCCL communicator over the ranks of ``group``, as an ``ncclComm_t`` address."""
+    rank = torch.distributed.get_rank(group)
+    if rank == 0:
+        unique_id = torch.frombuffer(bytearray(tex.nccl_unique_id()), dtype=torch.uint8).cuda()
+    else:
+        unique_id = torch.empty(_NCCL_UNIQUE_ID_BYTES, dtype=torch.uint8, device="cuda")
+    torch.distributed.broadcast(
+        unique_id, src=torch.distributed.get_global_rank(group, 0), group=group
+    )
+    return tex.create_nccl_comm(
+        bytes(unique_id.tolist()), torch.distributed.get_world_size(group), rank
+    )
+
+
 class UserBufferQuantizationMode(Enum):
     """
     UserBufferQuantizationMode is an enum that represents the quantization mode of the UserBuffer.
@@ -151,7 +165,7 @@ def initialize_ub(
     tp_size: int,
     use_fp8: bool = False,
     quantization_modes: List[UserBufferQuantizationMode] = None,
-    dtype: torch.dtype = torch.bfloat16,
+    dtype: torch.dtype = torch.bfloat16,  # pylint: disable=unused-argument
     ub_cfgs: Optional[Union[dict, List[dict]]] = None,
     bootstrap_backend: Union[str, torch.distributed.Backend] = None,
     with_cublasmp: bool = False,
@@ -164,19 +178,20 @@ def initialize_ub(
     Parameters
     ----------
     shape : list
-            shape of the communication buffer, typically set to be the same as the global shape of
-            the input tensor to a ``te.TransformerLayer`` forward pass, with the sequence and batch
-            dimensions collapsed together -- i.e.: ``(sequence_length * batch_size, hidden_size)``
+            typically the global shape of the input tensor to a ``te.TransformerLayer`` forward
+            pass, with the sequence and batch dimensions collapsed together -- i.e.:
+            ``(sequence_length * batch_size, hidden_size)``. ``shape[0]`` caps the number of
+            tokens of the overlapped GEMMs; ``shape[1]`` is unused.
     tp_size : int
               number of GPUs in the tensor-parallel process group
     use_fp8 : bool = False
-              allocate the communication buffer for FP8 GEMM inputs/outputs.
+              create the communicators for FP8 GEMMs.
               DEPRECATED: Please use ``quantization_modes`` instead.
     quantization_modes : List[UserBufferQuantizationMode] = None
               if a list of UserBufferQuantizationMode is provided, a UB communicator is created for each quantization setting in the list.
               falls back to the legacy ``use_fp8`` parameter if ``None`` is provided.
     dtype : torch.dtype = torch.bfloat16
-            non-FP8 data type of the communication buffer when ``use_fp8 = False``
+            Has no effect. The communication buffer takes the data type of the GEMM operands.
     ub_cfgs : dict or List[dict] = None
              Configuration dictionary with the structure::
 
@@ -241,17 +256,14 @@ def initialize_ub(
              ``ub_tp_comm_overlap=True`` for ``te.TransformerLayer``). The column-parallel
              requirement still applies to ``te.Linear`` and ``te.LayerNormLinear``.
 
+             ``"atomic_gemm": True`` is not supported. ``"fp8_buf"`` has no effect, and
+             is deprecated for ReduceScatter GEMMs.
+
              A list may be provided to specify a separate configuration for each
              quantization mode in ``quantization_modes``.
     bootstrap_backend : str = None
-                        ``torch.distributed`` communication backend for the all-gather, broadcast and
-                        barrier collectives during Userbuffers initialization. Not all backends are
-                        valid for every cluster configuration and distributed launch method even if
-                        they are available in PyTorch. When left unset, the initialization prefers
-                        to use the MPI backend, falling back first on Gloo and then NCCL if MPI is
-                        not available. Setting ``NVTE_UB_WITH_MPI=1`` when building TE overrides this
-                        option and always initializes Userbuffers with direct MPI calls in C++,
-                        which also requires ``MPI_HOME=/path/to/mpi/root`` to be set at compile time.
+                        Deprecated and has no effect. Comm+GEMM overlap bootstraps over an NCCL
+                        communicator of the tensor-parallel group.
     with_cublasmp : bool = False
                     Whether to use cuBlasMp for the all-gather and reduce-scatter overlaps. TE must
                     be compiled with `NVTE_WITH_CUBLASMP=1` for this option to work.
@@ -267,7 +279,7 @@ def initialize_ub(
         if invalid_names:
             raise ValueError(f"Invalid ub_names {invalid_names}, must be a subset of {_UB_NAMES}")
 
-    # The cuBLASMp backend falls back to a non-multicast algorithm in C++ when multicast is
+    # The cuBLASMp backend falls back to a non-multicast algorithm when multicast is
     # unsupported or disabled (via UB_SKIPMC), so only enforce the multicast requirement for
     # the Userbuffers backend.
     if not tex.device_supports_multicast() and not with_cublasmp:
@@ -309,81 +321,48 @@ def initialize_ub(
                 f"quantization configurations ({len(quantization_modes)})"
             )
 
-    global _ub_communicators, _ub_with_cublasmp
+    if bootstrap_backend is not None:
+        warnings.warn(
+            "initialize_ub(bootstrap_backend=...) is deprecated and has no effect: comm+GEMM "
+            "overlap bootstraps over an NCCL communicator of the tensor-parallel group.",
+            DeprecationWarning,
+        )
+
+    global _ub_communicators, _ub_tp_comm, _ub_with_cublasmp
     if _ub_communicators is not None:
         raise RuntimeError("UB communicators are already initialized.")
+    if not torch.distributed.is_initialized():
+        raise RuntimeError("torch.distributed must be initialized before using Userbuffers")
     _ub_communicators = {}
     _ub_with_cublasmp = with_cublasmp
 
-    if tex.ubuf_built_with_mpi() and not with_cublasmp:
-        # We're bootstrapping with direct calls to MPI in Userbuffers code so we need to force
-        # an MPI_Init() here by creating a new MPI process group...
-        if not torch.distributed.is_mpi_available():
-            raise RuntimeError(
-                "MPI backend is not available in torch.distributed but is required "
-                "when Userbuffers is built with MPI support"
-            )
-        _ = torch.distributed.new_group(backend="mpi")
-        helper = tex.CommOverlapHelper()
+    world_rank = torch.distributed.get_rank()
+    world_size = torch.distributed.get_world_size()
+    num_domains = world_size // tp_size
+    mydomain_idx = world_rank // tp_size
+    if num_domains > 1:
+        ranks_per_domain_list = [
+            [i * tp_size + t for t in range(tp_size)] for i in range(num_domains)
+        ]
+        tp_domain_group, _ = torch.distributed.new_subgroups_by_enumeration(ranks_per_domain_list)
+        local_rank = torch.distributed.get_rank(tp_domain_group)
+        tp_domain_ranks = torch.distributed.get_process_group_ranks(tp_domain_group)
     else:
-        # Bootstrapping with torch.distributed API, so check backend and construct
-        # intra/inter-node process groups. The cuBLASMp backend always takes this path
-        # (even when Userbuffers is built with MPI) because it derives its NCCL
-        # communicators from the helper's PyTorch process groups, which the dummy
-        # MPI-bootstrap helper does not provide.
-        if not torch.distributed.is_initialized():
-            raise RuntimeError("torch.distributed must be initialized before using Userbuffers")
-        if bootstrap_backend is None:
-            bootstrap_backend = "nccl"
-            if torch.distributed.is_mpi_available():
-                bootstrap_backend = "mpi"
-            elif torch.distributed.is_gloo_available():
-                bootstrap_backend = "gloo"
-        else:
-            if bootstrap_backend not in ["gloo", "mpi", "nccl"]:
-                raise ValueError(
-                    f"Invalid torch.distributed backend '{bootstrap_backend}' for bootstrapping "
-                    "Userbuffers. Must be one of: 'gloo', 'mpi', 'nccl'"
-                )
-            if not torch.distributed.is_backend_available(bootstrap_backend):
-                raise RuntimeError(
-                    f"PyTorch must be compiled with '{bootstrap_backend}' support in order to "
-                    f"bootstrap Userbuffers with '{bootstrap_backend}' collectives."
-                )
+        # TP model on single NVLink domain, no replication, no data-parallelism
+        mydomain_idx = 0
+        local_rank = world_rank
+        tp_domain_ranks = list(range(world_size))
+        tp_domain_group = torch.distributed.group.WORLD
 
-        world_group = torch.distributed.new_group(backend=bootstrap_backend)
-        world_rank = torch.distributed.get_rank(world_group)
-        world_size = torch.distributed.get_world_size(world_group)
-
-        num_domains = world_size // tp_size
-        mydomain_idx = world_rank // tp_size
-        if num_domains > 1:
-            ranks_per_domain_list = [
-                [i * tp_size + t for t in range(tp_size)] for i in range(num_domains)
-            ]
-            tp_domain_group, _ = torch.distributed.new_subgroups_by_enumeration(
-                ranks_per_domain_list, backend=bootstrap_backend
-            )
-            local_rank = torch.distributed.get_rank(tp_domain_group)
-            tp_domain_ranks = torch.distributed.get_process_group_ranks(tp_domain_group)
-
-            helper = tex.CommOverlapHelper(world_group, tp_domain_group)
-        else:
-            # TP model on single NVLink domain, no replication, no data-parallelism
-            mydomain_idx = 0
-            local_rank = world_rank
-            tp_domain_ranks = list(range(world_size))
-
-            helper = tex.CommOverlapHelper(world_group, world_group)
-
-        if world_rank == 0:
-            print(f"!!! [UB] Number of TP domains: {num_domains}\n", end="", flush=True)
-        if local_rank == 0:
-            print(
-                f"!!! [UB] Global ranks on TP domain {mydomain_idx}: {tp_domain_ranks}\n",
-                end="",
-                flush=True,
-            )
+    if world_rank == 0:
+        print(f"!!! [UB] Number of TP domains: {num_domains}\n", end="", flush=True)
+    if local_rank == 0:
+        print(
+            f"!!! [UB] Global ranks on TP domain {mydomain_idx}: {tp_domain_ranks}\n",
+            end="",
+            flush=True,
+        )
+    _ub_tp_comm = _create_tp_nccl_comm(tp_domain_group)
 
     # Default buffer precision: AllGather buffers use fp8 when using fp8 recipe
     layers_all_gather_overlap = [
@@ -402,12 +381,7 @@ def initialize_ub(
     # Copied because user configs and the cuBLASMp backend change methods below
     methods = {method: list(names) for method, names in _DEFAULT_UB_METHODS.items()}
 
-    # AG-RS overlap pairs of layers forming a tensor-parallel block
-    ag_rs_pairs = {"qkv_fprop": "proj_fprop", "fc1_fprop": "fc2_fprop"}
-    rs_ag_pairs = {v: k for k, v in ag_rs_pairs.items()}
     external_gemm_to_overlap = {"proj_wgrad": "proj_dgrad", "fc2_wgrad": "fc2_dgrad"}
-    global layers_atomic_ring_exchange
-    layers_atomic_ring_exchange = []
 
     def get_method(name):
         for method, names in methods.items():
@@ -461,44 +435,25 @@ def initialize_ub(
                 "Please select a different method or set with_cublasmp=False."
             )
         if atomic_gemm:
-            warnings.warn(
-                "Atomic GEMM uses a beta API from cublas and is not tested for all use cases."
+            raise ValueError(
+                f'At {name}, "atomic_gemm": True is not supported. Use the "ring_exchange" or '
+                '"pipeline" method without "atomic_gemm".'
             )
-            if quantization_mode != UserBufferQuantizationMode.FP8:
-                raise ValueError(
-                    "Atomic GEMM overlap supported only for FP8 GEMM, "
-                    f"got quantization_mode={quantization_mode}"
-                )
-            if method in ("bulk", "external"):
-                warnings.warn(
-                    f"At {name}, atomic GEMM not is supported for a bulk overlap."
-                    "Defaulting to `atomic_gemm=False`."
-                )
-                atomic_gemm = 0
+        if (
+            fp8_buf
+            and is_reduce_scatter
+            and quantization_mode == UserBufferQuantizationMode.FP8
+            and not with_cublasmp
+        ):
+            warnings.warn(
+                f'At {name}, "fp8_buf": True is deprecated and has no effect: the reduce-scatter '
+                "takes a BF16 GEMM output.",
+                DeprecationWarning,
+            )
         if not is_reduce_scatter and method == "pipeline":
             raise ValueError(
                 f"At {name}, `pipeline` overlap method is not supported for AllGather."
             )
-        # Check if both AG and RS overlaps use `atomic GEMM`` + `p2p ring-exchange`.
-        # Using atomic GEMM + p2p ring-exchange in only one of the pair breaks functionality.
-        global layers_atomic_ring_exchange
-        if atomic_gemm and method == "ring_exchange" and name in ag_rs_pairs:
-            layers_atomic_ring_exchange += [name, ag_rs_pairs[name]]
-        if name in rs_ag_pairs:
-            assert_message = (
-                f"At {name}, atomic AG-GEMM overlap with `ring_exchange` shuffles GEMM chunk "
-                "outputs, and  RS-GEMM overlap un-suffle them. When one of the GEMM-AG and "
-                "GEMM-RS overlaps forming a TP block (e.g., qkv_fprop and proj_fprop) uses "
-                "`atomic gemm` and `ring_exhcnage`, its pair must use the same overlap config "
-                "for functionality."
-            )
-            if name in layers_atomic_ring_exchange:
-                if not (atomic_gemm and method == "ring_exchange"):
-                    raise ValueError(assert_message)
-            else:
-                if atomic_gemm and method == "ring_exchange":
-                    if rs_ag_pairs[name] not in layers_atomic_ring_exchange:
-                        raise ValueError(assert_message)
 
         if name in external_gemm_to_overlap:
             if method != "external":
@@ -512,48 +467,40 @@ def initialize_ub(
                     f"{external_gemm_to_overlap[name]} is not using `ring_exchange` overlap method"
                 )
 
-        buffer_dtype = (
-            torch.uint8
-            if (quantization_mode == UserBufferQuantizationMode.FP8 and fp8_buf)
-            else dtype
-        )
-        comm_type = tex.CommOverlapType.RS if is_reduce_scatter else tex.CommOverlapType.AG
-        if method == "ring_exchange":
-            ub_obj = tex.CommOverlapP2P(
-                shape,  # Communication buffer shape
-                buffer_dtype,  # Communication buffer data type
-                helper,  # Helper for torch.distributed callbacks during bootstrapping
-                tp_size,  # Tensor-parallel group size (may differ from local_size)
-                comm_type,
-                use_cublasmp=with_cublasmp,
-                num_max_streams=_NUM_MAX_UB_STREAMS,
-                comm_cga_size=cga_size,
-                num_comm_sm=num_sm,
-                set_sm_margin=set_sm_margin,
-                atomic_gemm=atomic_gemm,
-                use_ce=use_ce,
-                aggregate=aggregate,
-                gemm_priority=gemm_priority,
-                comm_priority=comm_priority,
-            )
+        is_ring_exchange = method == "ring_exchange"
+        if with_cublasmp:
+            if bool(int(os.getenv("UB_SKIPMC", "0"))) or not tex.device_supports_multicast():
+                algo = tex.CommGemmAlgo.DEFAULT
+            elif is_ring_exchange:
+                algo = tex.CommGemmAlgo.SPLIT_P2P
+            else:
+                algo = tex.CommGemmAlgo.SPLIT_MULTICAST
         else:
-            ub_obj = tex.CommOverlap(
-                shape,  # Communication buffer shape
-                buffer_dtype,  # Communication buffer data type
-                helper,  # Helper for torch.distributed callbacks during bootstrapping
-                tp_size,  # Tensor-parallel group size (may differ from local_size)
-                use_cublasmp=with_cublasmp,
-                comm_type=comm_type,
-                num_splits=num_splits,
-                num_max_streams=_NUM_MAX_UB_STREAMS,
-                comm_cga_size=cga_size,
-                num_comm_sm=num_sm,
-                set_sm_margin=set_sm_margin,
-                atomic_gemm=atomic_gemm,
-                gemm_priority=gemm_priority,
-                comm_priority=comm_priority,
-                rs_overlap_first_gemm=pipeline_rs_overlap_first_gemm,
-            )
+            algo = tex.CommGemmAlgo.SPLIT_P2P if is_ring_exchange else tex.CommGemmAlgo.DEFAULT
+        # The ring exchange splits the GEMM into one chunk per rank. Only it copies with the
+        # copy engine and aggregates chunks, and only the pipelined reduce-scatter can overlap
+        # its first GEMM.
+        config = {
+            "num_splits": tp_size if is_ring_exchange else num_splits,
+            "num_max_streams": _NUM_MAX_UB_STREAMS,
+            "cga_size": cga_size,
+            "set_sm_margin": set_sm_margin,
+            "use_ce": use_ce and is_ring_exchange,
+            "aggregate": aggregate and is_ring_exchange,
+            "gemm_priority": gemm_priority,
+            "comm_priority": comm_priority,
+            "rs_overlap_first_gemm": pipeline_rs_overlap_first_gemm and not is_ring_exchange,
+        }
+        ub_obj = tex.CommGemmOverlap(
+            _ub_tp_comm,
+            tp_size,
+            local_rank,
+            with_cublasmp,
+            algo,
+            comm_sm_count=num_sm,
+            config=config,
+            max_n=shape[0],
+        )
         _ub_communicators[(name, quantization_mode)] = ub_obj
 
     for quantization_mode, user_ub_cfg in zip(quantization_modes, ub_cfgs):
@@ -639,230 +586,58 @@ def check_ub_name_initialized(ub_name: str) -> None:
         )
 
 
-@torch.compiler.assume_constant_result
-def get_ub_is_fp8(name: str, use_fp8: bool) -> bool:
-    """Query is_fp8_ubuf for a named UB communicator; treated as compile-time constant."""
-    return get_ub(name, use_fp8).is_fp8_ubuf()
-
-
 def destroy_ub():
     """Destroy all allocated userbuffer communicators."""
-    global _ub_communicators, _ub_with_cublasmp, _ub_initialized
+    global _ub_communicators, _ub_tp_comm, _ub_with_cublasmp, _ub_initialized
+    torch.cuda.synchronize()
+    # Releases the compiled graphs and the CUDA graphs that reduce-overhead captured
+    torch.compiler.reset()
+    if _ub_communicators is not None:
+        for ub_obj in _ub_communicators.values():
+            ub_obj.destroy()
+    # The comm+GEMM contexts use the TP NCCL communicator, so it outlives them.
+    if _ub_tp_comm is not None:
+        tex.destroy_nccl_comm(_ub_tp_comm)
     _ub_communicators = None
+    _ub_tp_comm = None
     _ub_with_cublasmp = False
     _ub_initialized = False
-    global layers_atomic_ring_exchange
-    layers_atomic_ring_exchange = []
-    # Compiled graphs may have baked is_fp8_ubuf() via assume_constant_result;
-    # reset so re-init with different settings doesn't read stale constants.
-    torch.compiler.reset()
 
 
 def fill_userbuffers_buffer_for_all_gather(
-    comm,
+    comm,  # pylint: disable=unused-argument
     local_tensor: torch.Tensor,
     quantizer: Optional[Quantizer],
-    process_group,
+    process_group,  # pylint: disable=unused-argument
 ) -> tuple[torch.Tensor | QuantizedTensorStorage, torch.Tensor | QuantizedTensorStorage]:
-    """Fill local shard of Userbuffers buffer with data for all-gather
+    """Prepare local shard for a comm+GEMM all-gather
 
-    Returns the full tensor and the local shard, both using the
-    Userbuffers buffer as their underlying data. These tensors should
-    be used carefully (e.g. only immediately before and after a
-    Userbuffers operation) since the underlying data may be
-    overwritten by other Userbuffers operations.
-
-    May perform blocking communication if needed for the gathered
-    tensor's metadata, e.g. scaling factors.
+    Returns the all-gather input and the local shard. Both hold the
+    local data, quantized with ``quantizer`` or unquantized without
+    one. The all-gather input of an MXFP8 shard has only the usage of
+    ``quantizer``, since the all-gather communicates one usage.
 
     """
-    # cuBlasMp handles its own buffer filling and gather, but its fused all-gather + GEMM
-    # still needs an already-quantized local tensor for FP8 GEMMs. The standard FP8 paths
-    # pre-quantize before this call and the quantized-norm path produces an already-quantized
-    # tensor, but custom-recipe paths pass an unquantized tensor and rely on this helper to
-    # quantize it. The callers configure the quantizer usage (rowwise) expected by cuBLASMp.
-    if comm.with_cublasmp():
-        if quantizer is not None and not isinstance(local_tensor, QuantizedTensorStorage):
-            local_tensor = quantizer(local_tensor)
-        return local_tensor, local_tensor
-
-    # Tensor dimensions
-    local_shape = local_tensor.size()
-    if not local_shape:
-        raise ValueError(f"Invalid local tensor (shape={tuple(local_shape)})")
-    process_group_size = torch.distributed.get_world_size(process_group)
-    global_shape = list(local_shape)
-    global_shape[0] *= process_group_size
-
-    # Unquantized data
     if quantizer is None:
         if isinstance(local_tensor, QuantizedTensorStorage):
             local_tensor = local_tensor.dequantize()
-        if comm.is_fp8_ubuf():
-            raise RuntimeError(
-                "Attempting to all-gather unquantized tensor, "
-                "but Userbuffers is initialized with FP8 buffers"
-            )
-        comm.copy_into_buffer(local_tensor, local_chunk=True)
-        global_tensor = comm.get_buffer(shape=global_shape)
-        return global_tensor, local_tensor
-
-    # FP8 data
-    if isinstance(quantizer, (Float8Quantizer, Float8CurrentScalingQuantizer)):
-        if not isinstance(local_tensor, Float8TensorStorage):
-            if isinstance(local_tensor, QuantizedTensorStorage):
-                local_tensor.dequantize()
-            quantizer.set_usage(rowwise=True, columnwise=False)
-            local_tensor = quantizer(local_tensor)
-        if not comm.is_fp8_ubuf():
-            raise RuntimeError(
-                "Attempting to all-gather FP8 tensor, "
-                "but Userbuffers is not initialized with FP8 buffers"
-            )
-        comm.copy_into_buffer(local_tensor._data, local_chunk=True)
-        global_tensor_data = comm.get_buffer(shape=global_shape)
-        global_tensor = Float8TensorStorage(
-            data=global_tensor_data,
-            fp8_scale_inv=local_tensor._scale_inv,
-            fp8_dtype=local_tensor._fp8_dtype,
-            fake_dtype=local_tensor._dtype,
-            quantizer=quantizer,
+        return local_tensor, local_tensor
+    if not isinstance(local_tensor, QuantizedTensorStorage):
+        local_tensor = quantizer(local_tensor)
+        return local_tensor, local_tensor
+    if not isinstance(local_tensor, MXFP8TensorStorage):
+        return local_tensor, local_tensor
+    if quantizer.rowwise_usage == quantizer.columnwise_usage:
+        raise ValueError(
+            "Comm+GEMM overlap can only all-gather one MXFP8 usage at a time, "
+            f"but quantizer has rowwise_usage={quantizer.rowwise_usage}, "
+            f"columnwise_usage={quantizer.columnwise_usage}"
         )
-        return global_tensor, local_tensor
-
-    # MXFP8 data
-    if isinstance(quantizer, MXFP8Quantizer):
-
-        # Cast to MXFP8 if needed
-        if not isinstance(local_tensor, MXFP8TensorStorage):
-            if isinstance(local_tensor, QuantizedTensorStorage):
-                local_tensor.dequantize()
-            local_tensor = quantizer(local_tensor)
-        if not comm.is_fp8_ubuf():
-            raise RuntimeError(
-                "Attempting to all-gather MXFP8 tensor, "
-                "but Userbuffers is not initialized with FP8 buffers"
-            )
-
-        # Check which MXFP8 buffer to communicate
-        if quantizer.rowwise_usage == quantizer.columnwise_usage:
-            raise ValueError(
-                "Userbuffers can only communicate one MXFP8 buffer at a time, "
-                f"but quantizer has rowwise_usage={quantizer.rowwise_usage}, "
-                f"columnwise_usage={quantizer.columnwise_usage}"
-            )
-        with_rowwise_data = quantizer.rowwise_usage
-
-        # Copy MXFP8 data to local chunk of Userbuffers buffer
-        local_data = (
-            local_tensor._rowwise_data if with_rowwise_data else local_tensor._columnwise_data
-        )
-        comm.copy_into_buffer(local_data, local_chunk=True)
-
-        # Gather scaling-inverses
-        if math.prod(local_shape[:-1]) % 128 != 0:
-            raise ValueError(
-                "Userbuffers requires MXFP8 tensor dims that are divisible by 128, "
-                f"but got MXFP8 tensor with shape={tuple(local_shape)}"
-            )
-        if local_tensor._with_gemm_swizzled_scales:
-            raise ValueError("Userbuffers assumes MXFP8 tensors have unswizzled scales")
-        local_scale_inv = (
-            local_tensor._rowwise_scale_inv
-            if with_rowwise_data
-            else local_tensor._columnwise_scale_inv
-        )
-        local_scale_inv_size = list(local_scale_inv.size())
-        global_scale_inv = torch.empty(
-            [process_group_size * local_scale_inv_size[0]] + local_scale_inv_size[1:],
-            dtype=local_scale_inv.dtype,
-            device=local_scale_inv.device,
-        )
-        torch.distributed.all_gather_into_tensor(
-            global_scale_inv,
-            local_scale_inv,
-            group=process_group,
-        )
-
-        # Construct MXFP8 tensor with Userbuffers buffer
-        rowwise_data, rowwise_scale_inv = None, None
-        columnwise_data, columnwise_scale_inv = None, None
-        global_data = comm.get_buffer(shape=global_shape)
-        if with_rowwise_data:
-            rowwise_data, rowwise_scale_inv = global_data, global_scale_inv
-        else:
-            columnwise_data, columnwise_scale_inv = global_data, global_scale_inv
-        global_tensor = MXFP8TensorStorage(
-            rowwise_data=rowwise_data,
-            rowwise_scale_inv=rowwise_scale_inv,
-            columnwise_data=columnwise_data,
-            columnwise_scale_inv=columnwise_scale_inv,
-            fp8_dtype=local_tensor._fp8_dtype,
-            quantizer=quantizer,
-            with_gemm_swizzled_scales=False,
-            fake_dtype=local_tensor._dtype,
-        )
-        return global_tensor, local_tensor
-
-    # Unsupported data format
-    raise ValueError(f"Unsupported quantizer for Userbuffers ({quantizer})")
-
-
-@functools.lru_cache(maxsize=None)
-def _cublasmp_keeps_gathered_input() -> bool:
-    """Whether the loaded cuBLASMp leaves the gathered all-gather GEMM input at the start of its workspace
-
-    cuBLASMp 0.11.0 and newer do; earlier versions keep it elsewhere.
-
-    """
-    return tex.nvte_cublasmp_version() >= 1100
-
-
-def get_cublasmp_all_gather_output(
-    comm,
-    local_tensor: torch.Tensor | QuantizedTensorStorage,
-    quantizer: Optional[Quantizer],
-    process_group,
-) -> Optional[torch.Tensor | QuantizedTensorStorage]:
-    """Get the tensor gathered by the last cuBLASMp all-gather GEMM
-
-    cuBLASMp leaves the gathered input at the start of its workspace,
-    which ``comm.get_buffer`` views. As with the Userbuffers buffer of
-    ``fill_userbuffers_buffer_for_all_gather``, the returned tensor
-    uses that memory and is overwritten by the next operation with
-    ``comm`` on any rank. ``local_tensor`` must be the input of that
-    GEMM.
-
-    Returns ``None`` for formats that wgrad cannot use as gathered
-    (anything but unquantized and per-tensor FP8 data) and with
-    cuBLASMp versions before 0.11.0, which keep the gathered input
-    elsewhere; callers all-gather those separately.
-
-    """
-    if not _cublasmp_keeps_gathered_input():
-        return None
-    if isinstance(local_tensor, Float8TensorStorage):
-        local_data = local_tensor._data
-    elif isinstance(local_tensor, QuantizedTensorStorage):
-        return None
-    else:
-        local_data = local_tensor
-    if local_data is None:
-        return None
-    global_shape = list(local_data.size())
-    global_shape[0] *= torch.distributed.get_world_size(process_group)
-    global_data = comm.get_buffer(shape=global_shape)
-    if global_data.dtype != local_data.dtype:
-        return None
-    if not isinstance(local_tensor, Float8TensorStorage):
-        return global_data
-    return Float8TensorStorage(
-        data=global_data,
-        fp8_scale_inv=local_tensor._scale_inv,
-        fp8_dtype=local_tensor._fp8_dtype,
-        fake_dtype=local_tensor._dtype,
-        quantizer=quantizer,
-    )
+    dropped_usage = "columnwise" if quantizer.rowwise_usage else "rowwise"
+    metadata = local_tensor.get_metadata()
+    metadata[f"{dropped_usage}_data"] = None
+    metadata[f"{dropped_usage}_scale_inv"] = None
+    return MXFP8TensorStorage(**metadata), local_tensor
 
 
 def _quantized_grad_output_matches(
@@ -1874,7 +1649,7 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
     ) -> Tuple[Union[torch.Tensor, None], ...]:
         """Utility function for backward.
         Returns tuple in order (all optional/None based on training precion/recipe):
-            R1: gathered `grad_output`.
+            R1: gathered `grad_output`, or the local one with `ub_overlap_ag`.
             R2: bias gradient on R1.
 
         """
@@ -1915,7 +1690,7 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
                 ):
                     grad_output = quantizer(grad_output)
 
-                # Copy into communication buffer, and replace original gradient with it
+                # Prepare for the comm+GEMM all-gather, and replace original gradient with it
                 grad_output, _ = fill_userbuffers_buffer_for_all_gather(
                     ctx.ub_obj_gradout,
                     grad_output,

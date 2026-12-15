@@ -105,7 +105,7 @@ def _parse_args(argv=None, namespace=None):
         type=str.lower,
         default="nccl",
         choices=["gloo", "mpi", "nccl"],
-        help="Communications backend for host tensor collectives during Userbuffers bootstrapping.",
+        help="Deprecated; Userbuffers bootstraps over NCCL and ignores this option.",
     )
     parser.add_argument(
         "-v",

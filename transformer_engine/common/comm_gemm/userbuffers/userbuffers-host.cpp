@@ -17,6 +17,8 @@
 #include <chrono>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <random>
 #include <utility>
 
 #include "common/util/cuda_driver.h"
@@ -27,38 +29,8 @@
 #include "ipcsocket.h"
 #include "userbuffers.h"
 
-#ifdef NVTE_UB_WITH_MPI
-static MPI_Comm EXT_COMM_WORLD = MPI_COMM_WORLD;
-static MPI_Comm EXT_COMM_INTRA;
-
-#define UB_MPI_CHECK(expr)                                                                   \
-  do {                                                                                       \
-    const int mpicode = (expr);                                                              \
-    if (mpicode != MPI_SUCCESS) {                                                            \
-      char mpimsg[MPI_MAX_ERROR_STRING];                                                     \
-      int mpilen;                                                                            \
-      MPI_Error_string(mpicode, mpimsg, &mpilen);                                            \
-      std::vector<char> errmsg(1024);                                                        \
-      snprintf(errmsg.data(), errmsg.size(), "%s:%d in function %s: %s", __FILE__, __LINE__, \
-               __func__, mpimsg);                                                            \
-      throw std::runtime_error(errmsg.data());                                               \
-    }                                                                                        \
-  } while (false)
-
-void ub_mpi_allgather(void *globaldata, size_t globalbytes, void *localdata, size_t localbytes,
-                      ExtComm comm) {
-  int numranks;
-  UB_MPI_CHECK(MPI_Comm_size(comm, &numranks));
-  assert(globalbytes == numranks * localbytes);
-  UB_MPI_CHECK(
-      MPI_Allgather(localdata, localbytes, MPI_BYTE, globaldata, localbytes, MPI_BYTE, comm));
-}
-
-void ub_mpi_barrier(ExtComm comm) { UB_MPI_CHECK(MPI_Barrier(comm)); }
-#else
 #define EXT_COMM_WORLD "world"
 #define EXT_COMM_INTRA "intra"
-#endif
 
 #define MULTICAST_GB_TOTAL 512
 
@@ -90,6 +62,17 @@ int stringCmp(const void *a, const void *b) { return strcmp((const char *)a, (co
       goto label;                                                \
     }                                                            \
   } while (0);
+
+namespace {
+
+// Frees pinned host memory from cudaMallocHost.
+struct PinnedDeleter {
+  void operator()(void *p) const {
+    if (p) cudaFreeHost(p);
+  }
+};
+
+}  // namespace
 
 bool has_mnnvl_fabric(int device_id) {
 #if !defined(nvmlGpuFabricInfo_v2)
@@ -155,10 +138,9 @@ int create_communicator_grouped2(communicator **comm, int myrank, int numranks, 
   (*comm)->free_region = 0;
   (*comm)->launch_mode = NVTE_LAUNCH_GPU | NVTE_LAUNCH_CPU;
 
-  int cur_dev, ndev;
+  int cur_dev;
   cudaDeviceProp device_prop;
   NVTE_CHECK_CUDA(cudaGetDevice(&cur_dev));
-  NVTE_CHECK_CUDA(cudaGetDeviceCount(&ndev));
   NVTE_CHECK_CUDA(cudaGetDeviceProperties(&device_prop, cur_dev));
   (*comm)->sm_arch = device_prop.major;
   // (*comm)->use_rr_kernel = device_prop.major == 8;
@@ -203,11 +185,6 @@ int create_communicator_grouped2(communicator **comm, int myrank, int numranks, 
   }
   if (getenv("NVTE_DOPIN")) pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
 
-  if (ndev == numlocal) {  // all visible devices
-    if (cur_dev != mylocal)
-      printf("%d: device used %d[%d] ,resetting device to %d\n", myrank, cur_dev, ndev, mylocal);
-    NVTE_CHECK_CUDA(cudaSetDevice(mylocal));
-  }
   (*comm)->mydev = cur_dev;
   // FIXME need to check that numlocal is multiple of pipegpus x tensorgpus
   // ar1 is data
@@ -226,6 +203,24 @@ int create_communicator_grouped2(communicator **comm, int myrank, int numranks, 
 
   (*comm)->num_nodes = numnodes;
   (*comm)->my_node = mynode;
+
+  {
+    // Pinned, since some bootstrap all-gathers hand host buffers straight to NCCL.
+    uint64_t *hashes;
+    NVTE_CHECK_CUDA(
+        cudaMallocHost(reinterpret_cast<void **>(&hashes), (numlocal + 1) * sizeof(uint64_t)));
+    std::unique_ptr<uint64_t, PinnedDeleter> hashes_guard(hashes);
+    uint64_t *my_hash = hashes + numlocal;
+    *my_hash = 0;
+    if (mylocal == 0) {
+      std::random_device entropy;
+      *my_hash =
+          ((static_cast<uint64_t>(entropy()) << 32) | entropy()) ^ static_cast<uint64_t>(getpid());
+    }
+    (*comm)->_allgather(reinterpret_cast<void *>(hashes), numlocal * sizeof(uint64_t),
+                        reinterpret_cast<void *>(my_hash), sizeof(uint64_t), (*comm)->comm_intra);
+    (*comm)->ipc_socket_hash = hashes[0];
+  }
 
 #define NBUF 2
 
@@ -292,7 +287,7 @@ int create_communicator_grouped2(communicator **comm, int myrank, int numranks, 
       int fd;
       volatile uint32_t abortFlag = 0;
       IpcSocketHandle ipcSock = {0};
-      uint64_t opId = 0xdeadcafe0000 + (*comm)->my_node;
+      uint64_t opId = (*comm)->ipc_socket_hash;
       ipcSocketResult_t ret = ipcSocketSuccess;
       IPCCHECK(ipcSocketInit(&ipcSock, (*comm)->ar2_nvrank, (uint64_t)opId, &abortFlag));
       (*comm)->_barrier((*comm)->comm_world);
@@ -400,58 +395,6 @@ int create_communicator_grouped2(communicator **comm, int myrank, int numranks, 
   return 0;
 }
 
-int create_communicator_grouped(communicator **comm, int myrank, int numranks, int mylocal,
-                                int numlocal, int mynode, int numnodes,
-                                ExtAllgatherOp ext_allgather, ExtBarrierOp ext_barrier,
-                                int pipegpus, int pipenodes) {
-  return create_communicator_grouped2(comm, myrank, numranks, mylocal, numlocal, mynode, numnodes,
-                                      ext_allgather, ext_barrier, pipegpus, pipenodes, 1, 1);
-}
-
-int create_communicator(communicator **comm, int myrank, int numranks, int mylocal, int numlocal,
-                        int mynode, int numnodes, ExtAllgatherOp ext_allgather,
-                        ExtBarrierOp ext_barrier) {
-  return create_communicator_grouped2(comm, myrank, numranks, mylocal, numlocal, mynode, numnodes,
-                                      ext_allgather, ext_barrier, 1, 1, 1, 1);
-}
-
-int create_communicator_grouped2_mpi(communicator **comm, int pipegpus, int pipenodes,
-                                     int tensorgpus, int tensornodes) {
-#ifdef NVTE_UB_WITH_MPI
-  // get global numbers
-  int myrank, numranks;
-  UB_MPI_CHECK(MPI_Comm_rank(EXT_COMM_WORLD, &myrank));
-  UB_MPI_CHECK(MPI_Comm_size(EXT_COMM_WORLD, &numranks));
-
-  int mylocal, numlocal;
-  UB_MPI_CHECK(MPI_Comm_split(EXT_COMM_WORLD, myrank / tensorgpus, myrank, &EXT_COMM_INTRA));
-  UB_MPI_CHECK(MPI_Comm_rank(EXT_COMM_INTRA, &mylocal));
-  UB_MPI_CHECK(MPI_Comm_size(EXT_COMM_INTRA, &numlocal));
-
-  // find internode numbers and make internode communicator
-  NVTE_CHECK_CUDA(cudaFree(0));
-  int mynode, numnodes;
-  mynode = myrank / numlocal;
-  numnodes = numranks / numlocal;
-
-  // finally call the abstracted constructor with MPI info
-  return create_communicator_grouped2(comm, myrank, numranks, mylocal, numlocal, mynode, numnodes,
-                                      &ub_mpi_allgather, &ub_mpi_barrier, pipegpus, pipenodes,
-                                      tensorgpus, tensornodes);
-#else
-  NVTE_ERROR(std::string("Bootstrapping Userbuffers with MPI requires building") +
-             std::string("Transformer Engine with NVTE_UB_WITH_MPI=1 and MPI_HOME=/path/to/mpi"));
-#endif
-}
-
-int create_communicator_grouped_mpi(communicator **comm, int pipegpus, int pipenodes) {
-  return create_communicator_grouped2_mpi(comm, pipegpus, pipenodes, 1, 1);
-}
-
-int create_communicator_mpi(communicator **comm) {
-  return create_communicator_grouped2_mpi(comm, 1, 1, 1, 1);
-}
-
 void destroy_communicator(communicator *comm) {
   // Clear memory allocated in register_user_buffer_collective calls
   for (int hndl = comm->free_region - 1; hndl >= 0; hndl--) {
@@ -499,16 +442,6 @@ void destroy_communicator(communicator *comm) {
     NVTE_CALL_CHECK_CUDA_DRIVER(cuMemRelease, comm->mc_handle);
   }
   delete comm;
-}
-
-void destroy_communicator_mpi(communicator *comm) {
-#ifdef NVTE_UB_WITH_MPI
-  MPI_Comm_free(static_cast<MPI_Comm *>(&(comm->comm_intra)));
-  destroy_communicator(comm);
-#else
-  NVTE_ERROR(std::string("Communicator is not bootstrapped with MPI and ") +
-             std::string("can only be deallocated with destroy_communicator()."));
-#endif
 }
 
 int register_user_buffer_collective(void **gpubuff, size_t bytes, communicator *comm, bool alloc) {
@@ -583,7 +516,7 @@ int register_user_buffer_collective(void **gpubuff, size_t bytes, communicator *
 
       volatile uint32_t abortFlag = 0;
       IpcSocketHandle ipcSock = {0};
-      uint64_t opId = 0xdeadcafe0000 + comm->my_node;
+      uint64_t opId = comm->ipc_socket_hash;
       ipcSocketResult_t ret = ipcSocketSuccess;
 
       // All-gather POSIX file descriptors across local ranks
@@ -667,11 +600,6 @@ int register_user_buffer_collective(void **gpubuff, size_t bytes, communicator *
     // and GPU DMA-accessible, allowing the allgather callback to pass them directly to NCCL
     // without additional staging copies. RAII guards ensure the pinned pages are released on
     // every exit path, including exceptions thrown by NVTE_CHECK_CUDA / NVTE_ERROR.
-    struct PinnedDeleter {
-      void operator()(void *p) const {
-        if (p) cudaFreeHost(p);
-      }
-    };
     cudaIpcMemHandle_t *memhndl;
     NVTE_CHECK_CUDA(
         cudaMallocHost(reinterpret_cast<void **>(&memhndl), sizeof(cudaIpcMemHandle_t)));

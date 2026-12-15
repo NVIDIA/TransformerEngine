@@ -143,19 +143,5 @@ enum class JAXX_Collective_Op : int64_t {
   REDUCE_SCATTER = 2,
 };
 
-static CommOverlapType get_nvte_collective_op(const JAXX_Collective_Op &op) {
-  switch (op) {
-    case JAXX_Collective_Op::ALL_GATHER:
-      return CommOverlapType::AG;
-      break;
-    case JAXX_Collective_Op::REDUCE_SCATTER:
-      return CommOverlapType::RS;
-      break;
-    default:
-      NVTE_ERROR("Invalid Collective Op ", static_cast<int>(op));
-      break;
-  }
-}
-
 }  // namespace jax
 }  // namespace transformer_engine

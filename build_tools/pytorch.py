@@ -17,7 +17,6 @@ from .utils import (
     debug_build_enabled,
     get_bolt_build_flags,
     nccl_ep_enabled,
-    setup_mpi_flags,
 )
 from typing import List
 
@@ -87,8 +86,6 @@ def setup_pytorch_extension(
     else:
         if version < (12, 0):
             raise RuntimeError("Transformer Engine requires CUDA 12.0 or newer")
-
-    setup_mpi_flags(include_dirs, cxx_flags)
 
     # ProcessGroupNCCL class declarations are gated on USE_C10D_NCCL. get_nccl_comm_ptr
     # borrows the raw ncclComm_t from that backend and is used by both NCCL EP and the
