@@ -86,9 +86,6 @@ __all__ = [
     "UserBufferQuantizationMode",
 ]
 
-_2X_ACC_FPROP = False
-_2X_ACC_DGRAD = True
-_2X_ACC_WGRAD = True
 _ub_communicators = None
 _ub_initialized = False
 _ub_with_cublasmp = False
@@ -966,6 +963,14 @@ def _is_weight_workspace_valid(
         if quantizer.rowwise_usage and workspace._rowwise_storage is None:
             return False
         if quantizer.columnwise_usage and workspace._columnwise_storage is None:
+            return False
+    elif isinstance(workspace, QuantizedTensorStorage) and is_custom(workspace):
+        # A custom storage reports the directions it holds; a cached entry whose
+        # rowwise data was released after a previous forward must be rebuilt.
+        usages = workspace.get_usages()
+        if quantizer.rowwise_usage and not usages["rowwise"]:
+            return False
+        if quantizer.columnwise_usage and not usages["columnwise"]:
             return False
     if isinstance(workspace, DebugQuantizedTensor) != isinstance(quantizer, DebugQuantizer):
         return False

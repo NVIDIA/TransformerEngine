@@ -627,16 +627,3 @@ void nvte_group_amax_host_split(const NVTETensor input, NVTETensor* outputs,
   group_hadamard_transform_amax(*input_tensor, output_list, split_sections, num_tensors, 0, 0, true,
                                 stream);
 }
-
-void nvte_group_amax(const NVTETensor input, NVTETensor* outputs, const size_t* split_sections,
-                     size_t num_tensors, cudaStream_t stream) {
-  nvte_group_amax_host_split(input, outputs, split_sections, num_tensors, stream);
-}
-
-void nvte_group_hadamard_transform_amax(const NVTETensor input, NVTETensor* outputs,
-                                        const size_t* split_sections, size_t num_tensors,
-                                        int random_sign_mask, int random_sign_mask_t,
-                                        cudaStream_t stream) {
-  nvte_group_hadamard_transform_amax_host_split(input, outputs, split_sections, num_tensors,
-                                                random_sign_mask, random_sign_mask_t, stream);
-}

@@ -14,6 +14,7 @@
 #ifndef TRANSFORMER_ENGINE_COMMON_NEWTON_SCHULZ_H_
 #define TRANSFORMER_ENGINE_COMMON_NEWTON_SCHULZ_H_
 
+#include <cuda_runtime_api.h>
 #include <nccl.h>
 #include <stdint.h>
 
