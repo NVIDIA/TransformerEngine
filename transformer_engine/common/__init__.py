@@ -162,7 +162,7 @@ def get_te_core_package_info() -> Tuple[bool, str, str]:
     Returns the module name and version if found.
     """
 
-    te_core_packages = ("transformer-engine-cu12", "transformer-engine-cu13")
+    te_core_packages = ("transformer-engine-cu13",)
     for package in te_core_packages:
         if _is_package_installed(package):
             return True, package, version(package)
@@ -280,8 +280,8 @@ def sanity_checks_for_pypi_installation() -> None:
             "Found empty `transformer-engine` meta package installed. "
             "Install `transformer-engine` with framework extensions via"
             "'pip3 install --no-build-isolation transformer-engine[pytorch,jax]==VERSION'"
-            " or 'pip3 install transformer-engine[core]` for the TE core lib only. The `core_cu12`"
-            " or `core_cu13` extra deps can be used to specify CUDA version for the TE core lib."
+            " or 'pip3 install transformer-engine[core]` for the TE core lib only. The `core_cu13`"
+            " extra dep can be used to specify CUDA 13 for the TE core lib."
         )
 
 
