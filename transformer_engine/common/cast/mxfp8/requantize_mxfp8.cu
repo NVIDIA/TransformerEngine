@@ -22,6 +22,7 @@
 #include "../../util/workspace.h"
 #include "../../utils.cuh"
 #include "../core/grouped_tma.cuh"
+#include "../fp8_blockwise/requantize_fp8_blockwise.h"
 #include "requantize_mxfp8_cutedsl.cuh"
 #include "specialized/swizzle.cuh"
 #include "swizzle.cuh"
@@ -916,14 +917,20 @@ void group_requantize(const GroupedTensor &input, GroupedTensor *output, Tensor 
 }  // namespace mxfp8
 }  // namespace dispatch
 }  // namespace transformer_engine
-
 void nvte_group_requantize(const NVTEGroupedTensor input, NVTEGroupedTensor output,
                            NVTETensor dequantized, NVTETensor workspace,
-                           const NVTEQuantizationConfig /*quant_config*/, cudaStream_t stream) {
+                           const NVTEQuantizationConfig quant_config, cudaStream_t stream) {
   NVTE_API_CALL(nvte_group_requantize);
   using namespace transformer_engine;
   const GroupedTensor *const input_cu = convertNVTEGroupedTensorCheck(input);
   GroupedTensor *const output_cu = convertNVTEGroupedTensorCheck(output);
+  if (input_cu->scaling_mode == NVTE_BLOCK_SCALING_1D) {
+    requantize::group_requantize_block_scaling(
+        *input_cu, output_cu,
+        dequantized != nullptr ? convertNVTETensorCheck(dequantized) : nullptr,
+        reinterpret_cast<const QuantizationConfig *>(quant_config), stream);
+    return;
+  }
   dispatch::mxfp8::group_requantize(
       *input_cu, output_cu, dequantized != nullptr ? convertNVTETensorCheck(dequantized) : nullptr,
       workspace, stream);
