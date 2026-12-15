@@ -360,13 +360,22 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 4) group_block_scaled_2d_tma
   using IVec = Vec<IType, kEltsPerThread>;
   using OVec = Vec<OType, kEltsPerThread>;
 
-  IVec staged[kIters];
+  // Stage input vectors in registers only for 16-bit inputs (bf16/fp16: 32 regs total).
+  // For fp32, staging 8 * 8 = 64 floats exceeds the 64-register budget under
+  // __launch_bounds__(256, 4) and spills TMA-loaded smem_in data to local memory;
+  // reloading directly from smem_in in pass 2 avoids local memory spills.
+  constexpr bool kStageInRegs = (sizeof(IType) < 4);
+  IVec staged[kStageInRegs ? kIters : 1];
   CType thr_amax = 0.f;
 #pragma unroll
   for (int it = 0; it < kIters; ++it) {
     const int r_local = thr_row + it * kRowsPerIter;
-    staged[it].load_from(&smem_in[r_local][thr_col * kEltsPerThread]);
-    thr_amax = fmaxf(thr_amax, compute_row_amax<IType, CType, kEltsPerThread>(staged[it]));
+    IVec in_vec;
+    in_vec.load_from(&smem_in[r_local][thr_col * kEltsPerThread]);
+    if constexpr (kStageInRegs) {
+      staged[it] = in_vec;
+    }
+    thr_amax = fmaxf(thr_amax, compute_row_amax<IType, CType, kEltsPerThread>(in_vec));
   }
   CType warp_amax = warp_reduce_max<kThreadsPerWarp>(thr_amax);
   const int warp_id = tid / kThreadsPerWarp;
@@ -425,8 +434,14 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 4) group_block_scaled_2d_tma
       const int row_local = thr_row + it * kRowsPerIter;
       const size_t r = global_row_base + row_local;
       const size_t c = global_col_base + thr_col * kEltsPerThread;
+      IVec in_vec;
+      if constexpr (kStageInRegs) {
+        in_vec = staged[it];
+      } else {
+        in_vec.load_from(&smem_in[row_local][thr_col * kEltsPerThread]);
+      }
       OVec qo;
-      quantize_row_vec<IType, OType, CType, kEltsPerThread>(qo, staged[it], scale);
+      quantize_row_vec<IType, OType, CType, kEltsPerThread>(qo, in_vec, scale);
       if constexpr (kReturnRowwise) {
         if (c < K) {
           const size_t count = (c + kEltsPerThread <= K) ? kEltsPerThread : (K - c);
@@ -451,8 +466,14 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 4) group_block_scaled_2d_tma
       const int row_local = thr_row + it * kRowsPerIter;
       const size_t r = global_row_base + row_local;
       const size_t c = global_col_base + thr_col * kEltsPerThread;
+      IVec in_vec;
+      if constexpr (kStageInRegs) {
+        in_vec = staged[it];
+      } else {
+        in_vec.load_from(&smem_in[row_local][thr_col * kEltsPerThread]);
+      }
       OVec qo;
-      quantize_row_vec<IType, OType, CType, kEltsPerThread>(qo, staged[it], scale);
+      quantize_row_vec<IType, OType, CType, kEltsPerThread>(qo, in_vec, scale);
       if (c < K) {
         const size_t count = (c + kEltsPerThread <= K) ? kEltsPerThread : (K - c);
         qo.store_to_elts(output_base + r * K + c, 0, count);
