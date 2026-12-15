@@ -237,7 +237,6 @@ def general_gemm(
     layout: str = "TN",
     out: Optional[torch.Tensor] = None,
     bias: Optional[torch.Tensor] = None,
-    use_split_accumulator: bool = False,
     grad: bool = False,
     ub: Union[tex.CommOverlap, tex.CommOverlapP2P] = None,
     ub_type: tex.CommOverlapType = None,
@@ -292,7 +291,6 @@ def general_gemm(
             layout,
             out,
             bias,
-            use_split_accumulator,
             grad,
         )
 
@@ -300,10 +298,6 @@ def general_gemm(
 
     # Use bfloat16 as default bias_dtype
     bias_dtype = TE_DType[torch.bfloat16 if bias is None else bias.dtype]
-
-    if isinstance(A, Float8BlockwiseQTensorStorage) or isinstance(B, Float8BlockwiseQTensorStorage):
-        # FP8 block-scaling requires split accumulator
-        use_split_accumulator = True
 
     args = (
         A,
@@ -321,7 +315,6 @@ def general_gemm(
         workspace,
         workspace.shape[0],
         accumulate,
-        use_split_accumulator,
     )
     kwargs = {
         "comm_overlap": ub,
@@ -422,7 +415,6 @@ def strided_batched_gemm(
     batch_dim_out: int = 0,
     layout: str = "TN",
     accumulate: bool = False,
-    use_split_accumulator: bool = False,
     alpha: float = 1.0,
     beta: Optional[float] = None,
 ) -> torch.Tensor:
@@ -493,7 +485,6 @@ def strided_batched_gemm(
         batch_dim_out,
         workspace,
         accumulate,
-        use_split_accumulator,
         sm_count - int(os.getenv("NVTE_EXT_MARGIN_SM", str(sm_count))),
         alpha,
         beta,
@@ -513,7 +504,6 @@ def general_grouped_gemm(
     accumulate: bool = False,
     bias: Optional[List[torch.Tensor]] = None,
     use_bias: bool = False,
-    use_split_accumulator: bool = False,
     D_dtype: Optional[DType] = None,
     single_output=False,
 ) -> Tuple[List[torch.Tensor], ...]:
@@ -573,7 +563,6 @@ def general_grouped_gemm(
                 grad=grad,
                 accumulate=accumulate,
                 bias=bias if use_bias else None,
-                use_split_accumulator=use_split_accumulator,
                 single_output=single_output,
             )
             return out, grad_bias if grad else bias, gelu_input
@@ -602,7 +591,6 @@ def general_grouped_gemm(
                 out=out_views[i],
                 gelu=gelu,
                 bias=bias[i] if use_bias else None,
-                use_split_accumulator=use_split_accumulator,
                 grad=grad,
             )
             if grad and use_bias:
@@ -633,7 +621,6 @@ def general_grouped_gemm(
         workspaces,
         workspaces[0].shape[0],
         accumulate,
-        use_split_accumulator,
         sm_count - int(os.getenv("NVTE_EXT_MARGIN_SM", str(sm_count))),
     )
 
@@ -650,7 +637,6 @@ def _general_grouped_gemm_row_scaled_nvfp4(
     grad: bool,
     accumulate: bool,
     bias: Optional[List[torch.Tensor]],
-    use_split_accumulator: bool,
     single_output: bool,
 ) -> Union[torch.Tensor, List[torch.Tensor]]:
     """Grouped GEMM with row-scaled NVFP4 operands.
@@ -691,7 +677,6 @@ def _general_grouped_gemm_row_scaled_nvfp4(
         layout=layout,
         m_splits=m_splits,
         grad=grad,
-        use_split_accumulator=use_split_accumulator,
         single_output=single_output,
     )
 
@@ -784,7 +769,6 @@ def general_grouped_gemm_for_grouped_tensor(
     *,
     layout: str = "TN",
     accumulate: bool = False,
-    use_split_accumulator: bool = False,
     bias=None,
     bias_scale: Optional[torch.Tensor] = None,
     grad: bool = False,
@@ -816,27 +800,11 @@ def general_grouped_gemm_for_grouped_tensor(
             out,
             layout=layout,
             accumulate=accumulate,
-            use_split_accumulator=use_split_accumulator,
             bias=bias,
             bias_scale=bias_scale,
             beta=beta,
             alpha=alpha,
         )
-
-    # Discrete expert tensors share a scaling mode, so inspect only the first one.
-    is_fp8_blockwise_A = (
-        isinstance(A[0], Float8BlockwiseQTensorStorage)
-        if is_discrete_in
-        else isinstance(A.quantizer, Float8BlockQuantizer)
-    )
-    if is_fp8_blockwise_A or isinstance(B.quantizer, Float8BlockQuantizer):
-        # The fused grouped FP8 block-scaling GEMM only supports split accumulation,
-        # so force it on and intentionally override any caller-supplied value. This
-        # matches the Float8BlockScaling recipe, which fixes use_split_accumulator=True
-        # for all of fprop/dgrad/wgrad, so no user-configurable setting is discarded.
-        # On Blackwell and newer the binding emulates this GEMM with MXFP8 (as for
-        # non-grouped GEMM); the setting is passed through unchanged.
-        use_split_accumulator = True
 
     if is_discrete_out:
         # wgrad case.
@@ -861,21 +829,24 @@ def general_grouped_gemm_for_grouped_tensor(
     rowwise = B.rowwise_data
     device = rowwise.device if rowwise is not None else B.columnwise_data.device
 
-    # Hopper (SM90) uses a single shared alpha/beta scalar;
-    # Blackwell+ (SM100) supports per-group alpha/beta arrays.
-    per_group = get_device_compute_capability(device) >= (10, 0)
-    num_alphabeta = num_tensors if per_group else 1
+    # Without explicit alpha/beta, the binding passes alpha = 1 and beta = 0 (or 1 when
+    # accumulating) from host memory.
+    if alpha is not None or beta is not None:
+        # Hopper (SM90) uses a single shared alpha/beta scalar;
+        # Blackwell+ (SM100) supports per-group alpha/beta arrays.
+        per_group = get_device_compute_capability(device) >= (10, 0)
+        num_alphabeta = num_tensors if per_group else 1
 
-    if alpha is None:
-        alpha = _get_fp32_ones_tensor(num_alphabeta, device)
-    if beta is None:
-        if accumulate:
-            beta = _get_fp32_ones_tensor(num_alphabeta, device)
-        else:
-            beta = _get_fp32_zeros_tensor(num_alphabeta, device)
+        if alpha is None:
+            alpha = _get_fp32_ones_tensor(num_alphabeta, device)
+        if beta is None:
+            if accumulate:
+                beta = _get_fp32_ones_tensor(num_alphabeta, device)
+            else:
+                beta = _get_fp32_zeros_tensor(num_alphabeta, device)
 
-    if not alpha.is_cuda or not beta.is_cuda:
-        raise ValueError("alpha and beta must be CUDA tensors.")
+        if not alpha.is_cuda or not beta.is_cuda:
+            raise ValueError("alpha and beta must be CUDA tensors.")
 
     workspace_setup = _get_grouped_gemm_setup_workspace(device.index, num_tensors)
     # Each grouped-GEMM layout gets its own persistent cuBLAS workspace: two grouped
@@ -899,8 +870,8 @@ def general_grouped_gemm_for_grouped_tensor(
         beta,
         workspace_setup,
         workspace_cublas,
-        use_split_accumulator,
         sm_count,
+        accumulate,
     )
 
 
@@ -920,7 +891,6 @@ def _grouped_gemm_row_scaled_nvfp4(
     *,
     layout: str,
     accumulate: bool,
-    use_split_accumulator: bool,
     bias,
     bias_scale: Optional[torch.Tensor],
     beta: Optional[torch.Tensor],
@@ -994,7 +964,6 @@ def _grouped_gemm_row_scaled_nvfp4(
         scratch,
         layout=layout,
         accumulate=False,
-        use_split_accumulator=use_split_accumulator,
         alpha=alpha,
     )
 

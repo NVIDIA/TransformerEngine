@@ -1489,17 +1489,17 @@ void group_hadamard_transform_cast_fusion(const Tensor &input_, std::vector<Tens
 
 }  // namespace transformer_engine
 
-void nvte_group_hadamard_transform_cast_fusion(const NVTETensor input, NVTETensor *outputs,
-                                               const NVTETensor hadamard_matrix,
-                                               const size_t *split_sections,
-                                               const size_t num_tensors,
-                                               const NVTEQuantizationConfig quant_config,
-                                               NVTETensor quant_workspace, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_group_hadamard_transform_cast_fusion);
+void nvte_group_hadamard_transform_cast_fusion_host_split(
+    const NVTETensor input, NVTETensor *outputs, const NVTETensor hadamard_matrix,
+    const size_t *split_sections, const size_t num_tensors,
+    const NVTEQuantizationConfig quant_config, NVTETensor quant_workspace, cudaStream_t stream) {
+  NVTE_API_CALL(nvte_group_hadamard_transform_cast_fusion_host_split);
   using namespace transformer_engine;
   NVTE_CHECK(num_tensors > 0, "Number of tensors should be greater than 0.");
 
   Tensor *input_tensor = convertNVTETensorCheck(input);
+  NVTE_CHECK(input_tensor->flat_last_dim() % 128 == 0,
+             "Grouped RHT quantization requires the hidden dimension to be a multiple of 128.");
   std::vector<Tensor *> output_list(num_tensors);
   for (size_t i = 0; i < num_tensors; ++i) {
     output_list[i] = convertNVTETensorCheck(outputs[i]);

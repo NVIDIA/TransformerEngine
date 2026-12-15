@@ -23,10 +23,12 @@ Launch via tests/jax/multi_process_launch_ep.sh (one process per GPU).
 
 import ctypes
 import ctypes.util
+import importlib
 import os
 import re
 import sys
 import unittest
+import warnings
 from unittest import mock
 
 import jax
@@ -150,6 +152,7 @@ class TestEP(unittest.TestCase):
     # Selects the EP comm path for this class. False forces the self-hosted NCCL
     # comm; the TestEPBorrowedComm subclass flips it to exercise the borrowed path.
     USE_BORROWED_COMM = False
+    DETERMINISTIC = True
 
     @classmethod
     def _bootstrap(cls, num_procs, rank):
@@ -177,6 +180,8 @@ class TestEP(unittest.TestCase):
                 max_tokens_per_rank=TOKENS_PER_DP_SHARD,
                 recv_capacity_per_rank=cls.recv_capacity_per_rank,
                 hidden_dim=HIDDEN_DIM,
+                deterministic=cls.DETERMINISTIC,
+                num_topk=TOP_K,
             )
         # Bootstrap must snapshot ep_size and num_ep_groups onto EpConfig so
         # abstract-eval never needs the active mesh.
@@ -251,6 +256,7 @@ class TestEP(unittest.TestCase):
                     max_tokens_per_rank=TOKENS_PER_DP_SHARD,
                     recv_capacity_per_rank=self.recv_capacity_per_rank,
                     hidden_dim=HIDDEN_DIM,
+                    num_topk=TOP_K,
                 )
         self.assertEqual(current, other)
 
@@ -1071,6 +1077,7 @@ class TestEPOverflowDrop(unittest.TestCase):
                 recv_capacity_per_rank=cls.recv_capacity_per_rank,
                 hidden_dim=HIDDEN_DIM,
                 drop_on_overflow=True,
+                num_topk=TOP_K,
             )
         cls.hk = EpLayerConfig(
             top_k=TOP_K,
@@ -1351,9 +1358,8 @@ class TestEpScanHandleRelocation(TestEP):
             x = x * coef[:, None]
         return x, np.prod(coefs, axis=0)
 
-    def test_scan_no_remat_matches_reference(self):
-        """lax.scan (no jax.checkpoint, so handle_mem is a saved residual) forward and
-        token gradients match an independent routing-aware numpy reference."""
+    def _check_scan_matches_reference(self, remat_policy=None):
+        """lax.scan forward and token gradients match a routing-aware numpy reference."""
         T_global, topk_idx_stack, tokens, _ = self._make_layered_inputs()
         w_stack = self._make_routed_weights(T_global)
 
@@ -1362,6 +1368,9 @@ class TestEpScanHandleRelocation(TestEP):
             def step(carry, xs):
                 idx_layer, w_layer = xs
                 return self._routed_layer_step(T_global, carry, idx_layer, w_layer), None
+
+            if remat_policy is not None:
+                step = jax.checkpoint(step, policy=remat_policy)
 
             def fwd(toks, idx_stack, w_stk):
                 final, _ = jax.lax.scan(step, toks, (idx_stack, w_stk))
@@ -1388,6 +1397,61 @@ class TestEpScanHandleRelocation(TestEP):
             np.testing.assert_allclose(
                 np.asarray(grad_g.astype(jnp.float32)), ref_grad, atol=2e-3, rtol=5e-2
             )
+
+    def test_scan_no_remat_matches_reference(self):
+        """Without remat, handle_mem is a saved residual of each scan step."""
+        self._check_scan_matches_reference()
+
+    def test_scan_full_remat_matches_reference(self):
+        """With full remat, backward recomputes each step's dispatch and handle_mem together."""
+        self._check_scan_matches_reference(jax.checkpoint_policies.nothing_saveable)
+
+
+class TestEpNonDeterministic(TestEpScanHandleRelocation):
+    """Bootstraps with deterministic=False, which stays correct without remat and with full remat."""
+
+    DETERMINISTIC = False
+    _TESTS = frozenset(
+        {
+            "test_scan_no_remat_matches_reference",
+            "test_scan_full_remat_matches_reference",
+            "test_checkpoint_names_warn",
+            "test_checkpoint_names_warn_env_override",
+        }
+    )
+
+    def setUp(self):
+        if self._testMethodName not in self._TESTS:
+            self.skipTest("covered by the deterministic classes")
+
+    def test_checkpoint_names_warn(self):
+        """moe() checkpoint names warn once on a non-deterministic group; no names stay silent."""
+        moe_module = importlib.import_module("transformer_engine.jax.moe")
+        with mock.patch.object(moe_module, "_nondeterministic_remat_warned", False):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                moe_module._warn_if_nondeterministic_remat(None, None, None, None)
+                self.assertEqual(caught, [])
+                moe_module._warn_if_nondeterministic_remat(None, None, None, "saved_dispatch")
+                moe_module._warn_if_nondeterministic_remat("wi_0", None, None, None)
+            self.assertEqual(len(caught), 1)
+            self.assertIn("non-deterministic", str(caught[0].message))
+
+    def test_checkpoint_names_warn_env_override(self):
+        """A user-set NCCL_EP_DETERMINISTIC decides the warning over the bootstrap argument."""
+        moe_module = importlib.import_module("transformer_engine.jax.moe")
+        det_cfg = mock.Mock(ep_size=2, deterministic=True)
+        nondet_cfg = moe_module.tex.ep._ep_config
+        for env_value, cfg, expected in (("0", det_cfg, 1), ("1", nondet_cfg, 0)):
+            env = {"NCCL_EP_DETERMINISTIC": env_value}
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                moe_module.tex.ep, "_ep_config", cfg
+            ):
+                with mock.patch.object(moe_module, "_nondeterministic_remat_warned", False):
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        moe_module._warn_if_nondeterministic_remat("wi_0", None, None, None)
+            self.assertEqual(len(caught), expected, env_value)
 
 
 # ── EP domain grouping (single-process; runs under plain pytest) ─────────────
@@ -1505,13 +1569,21 @@ class TestEpCommSelection(unittest.TestCase):
 
 
 class TestEpBootstrapMultiDeviceGuard(unittest.TestCase):
-    """Require borrowed XLA communicators for multiple local devices."""
+    """Require borrowed XLA communicators for multiple local devices at EP>1."""
 
     def test_raises_when_borrowed_comm_unavailable(self):
+        from types import SimpleNamespace
+        from transformer_engine.jax import sharding
         import transformer_engine.jax.ep as ep_mod
 
+        # An EP=2 mesh without devices: bootstrap reaches the guard before any NCCL setup.
+        mesh = SimpleNamespace(empty=False, shape={"ep": 2})
         with mock.patch.object(ep_mod.jax, "local_device_count", return_value=2), mock.patch.object(
             ep_mod.tex.ep, "use_nccl_comm_from_xla", return_value=False
+        ), mock.patch.object(ep_mod, "_get_mesh", return_value=mesh), mock.patch.object(
+            sharding, "_get_mesh", return_value=mesh
+        ), global_shard_guard(
+            MeshResource(ep_resource="ep")
         ):
             with self.assertRaisesRegex(RuntimeError, "XLA-borrowed-comm"):
                 ep_mod.ep_bootstrap(
@@ -1522,6 +1594,29 @@ class TestEpBootstrapMultiDeviceGuard(unittest.TestCase):
                     recv_capacity_per_rank=8,
                     hidden_dim=HIDDEN_DIM,
                 )
+
+    def test_ep1_does_not_require_borrowed_comm(self):
+        import transformer_engine.jax.ep as ep_mod
+
+        # EP=1 is local, so a mesh of several local devices needs no EP communicator.
+        devices = np.asarray(jax.local_devices()).reshape(-1, 1)
+        with mock.patch.object(ep_mod.jax, "local_device_count", return_value=2), mock.patch.object(
+            ep_mod.tex.ep, "use_nccl_comm_from_xla", return_value=False
+        ), Mesh(devices, ("fsdp", "ep")), global_shard_guard(
+            MeshResource(fsdp_resource="fsdp", ep_resource="ep")
+        ):
+            try:
+                ep_mod.ep_bootstrap(
+                    world_size=devices.size,
+                    rank=0,
+                    num_experts=2,
+                    max_tokens_per_rank=4,
+                    recv_capacity_per_rank=8,
+                    hidden_dim=HIDDEN_DIM,
+                )
+                self.assertEqual(get_ep_config().ep_size, 1)
+            finally:
+                ep_mod.ep_finalize()
 
 
 @unittest.skipUnless(
@@ -1536,7 +1631,7 @@ class TestEpCommPathSwitchGuard(unittest.TestCase):
 
         max_token_dtype = int(jax_dtype_to_te_dtype(jnp.bfloat16))
         transformer_engine_jax.set_ep_bootstrap_params(
-            bytes(128), 2, 0, 2, 4, 8, HIDDEN_DIM, 0, max_token_dtype, False, borrowed_comm=True
+            bytes(128), 2, 0, 2, 4, 8, HIDDEN_DIM, max_token_dtype, False, borrowed_comm=True
         )
         try:
             with self.assertRaisesRegex(RuntimeError, "switching between self-hosted"):
@@ -1548,7 +1643,6 @@ class TestEpCommPathSwitchGuard(unittest.TestCase):
                     4,
                     8,
                     HIDDEN_DIM,
-                    0,
                     max_token_dtype,
                     False,
                     borrowed_comm=False,
@@ -1566,6 +1660,7 @@ def _ep_test_cases():
             TestEPBorrowedComm,
             TestEPOverflowDrop,
             TestEpScanHandleRelocation,
+            TestEpNonDeterministic,
             TestEpDomainGrouping,
             TestEpSingleProcessMultiDomain,
         )
@@ -1581,7 +1676,13 @@ def _ep_test_cases():
             )
         test_cases = tuple(all_test_cases[name] for name in requested)
     else:
-        test_cases = (TestEP, TestEPOverflowDrop, TestEpScanHandleRelocation, TestEpDomainGrouping)
+        test_cases = (
+            TestEP,
+            TestEPOverflowDrop,
+            TestEpScanHandleRelocation,
+            TestEpNonDeterministic,
+            TestEpDomainGrouping,
+        )
     if len({c.USE_BORROWED_COMM for c in test_cases if hasattr(c, "USE_BORROWED_COMM")}) > 1:
         raise ValueError("Run borrowed-comm and self-hosted EP tests in separate processes.")
     return test_cases
@@ -1615,6 +1716,7 @@ if __name__ == "__main__":
                 TestEPBorrowedComm,
                 TestEPOverflowDrop,
                 TestEpScanHandleRelocation,
+                TestEpNonDeterministic,
                 TestEpDomainGrouping,
                 TestEpSingleProcessMultiDomain,
             )

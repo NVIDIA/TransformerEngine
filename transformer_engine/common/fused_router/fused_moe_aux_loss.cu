@@ -13,7 +13,6 @@
 #include "../common.h"
 #include "../util/logging.h"
 #include "../utils.cuh"
-#include "common/util/cuda_runtime.h"
 #include "utils.h"
 
 namespace transformer_engine {
@@ -45,7 +44,7 @@ void check_aux_loss_const_buffer(const Tensor& const_buf) {
              "Aux-loss constant buffer must contain at least two FP32 elements.");
 }
 
-template <typename DataType, typename IndexType, bool kDeterministic>
+template <typename DataType, typename IndexType>
 __global__ void fused_moe_aux_loss_forward_kernel(const DataType* probs,
                                                   const IndexType* tokens_per_expert,
                                                   int total_num_tokens, int num_rows, int num_cols,
@@ -96,26 +95,14 @@ __global__ void fused_moe_aux_loss_forward_kernel(const DataType* probs,
     CompType block_sum = warp_reduce_on_shmem<CompType, ReduceFuncType::SUM>(
         shmem_block, static_cast<int>(blockDim.x), lane_id);
     if (lane_id == 0) {
-      if constexpr (kDeterministic) {
-        // Every CTA writes its own slot, including empty row partitions.
-        partial_sums[blockIdx.x] = static_cast<float>(block_sum * coeff);
-      } else {
-        // Retained only for callers of the original C API.
-        atomicAdd(&Coeff_buf[1], static_cast<float>(block_sum * coeff));
-      }
+      // Every CTA writes its own slot, including empty row partitions.
+      partial_sums[blockIdx.x] = static_cast<float>(block_sum * coeff);
     }
   }
 }
 
-// Small kernel to convert the float accumulator to the output DataType.
-template <typename DataType>
-__global__ void convert_accum_to_output(const float* Coeff_buf, DataType* aux_loss) {
-  aux_loss[0] = static_cast<DataType>(Coeff_buf[1]);
-}
-
 // One full warp reads fixed, strided slices and combines them with a fixed tree.
-// This replaces the legacy cast kernel, so deterministic forward still uses two
-// launches. The final FP32 sum remains in Coeff_buf[1] for compatibility.
+// The final FP32 sum is also stored in Coeff_buf[1].
 template <typename DataType>
 __global__ void reduce_aux_loss_partials(const float* partial_sums, int num_partials,
                                          float* Coeff_buf, DataType* aux_loss) {
@@ -136,11 +123,13 @@ __global__ void reduce_aux_loss_partials(const float* partial_sums, int num_part
 /* -------------------------------------------------------------------------
  *  Kernel launcher -- simplified (no cluster launch).
  * ------------------------------------------------------------------------- */
-template <typename DataType, typename IndexType, bool kDeterministic = false>
-void fused_moe_aux_loss_forward_kernel_launcher(
-    const DataType* probs, const IndexType* tokens_per_expert, int total_num_tokens,
-    int num_experts, int num_rows, int num_cols, int topk, float coeff, DataType* aux_loss,
-    float* Coeff_buf, cudaStream_t stream, float* partial_sums = nullptr) {
+template <typename DataType, typename IndexType>
+void fused_moe_aux_loss_forward_kernel_launcher(const DataType* probs,
+                                                const IndexType* tokens_per_expert,
+                                                int total_num_tokens, int num_experts, int num_rows,
+                                                int num_cols, int topk, float coeff,
+                                                DataType* aux_loss, float* Coeff_buf,
+                                                cudaStream_t stream, float* partial_sums) {
   NVTE_CHECK(num_cols > 0, "num_cols must be positive, got ", num_cols);
   NVTE_CHECK(num_experts > 0, "num_experts must be positive, got ", num_experts);
   NVTE_CHECK(static_cast<int64_t>(num_rows) * num_cols <= INT_MAX,
@@ -154,42 +143,34 @@ void fused_moe_aux_loss_forward_kernel_launcher(
   const int block_size = ((std::min(1024, num_cols) + static_cast<int>(kThreadsPerWarp) - 1) /
                           static_cast<int>(kThreadsPerWarp)) *
                          static_cast<int>(kThreadsPerWarp);
-  const int grid_size = kDeterministic ? aux_loss_reduction_blocks(num_rows) : cuda::sm_count() * 2;
+  const int grid_size = aux_loss_reduction_blocks(num_rows);
 
   // One CompType per thread in shared memory.
   const size_t smem_size = block_size * sizeof(CompType);
   check_shared_memory_capacity_num_experts(smem_size, num_cols);
 
-  // Keep coefficient placement unchanged: scale each partial before summing.
+  // The forward kernel scales each partial sum by C_coeff before the final reduction.
   const float C_coeff = (num_experts * coeff) / topk / total_num_tokens / total_num_tokens;
-  if constexpr (!kDeterministic) {
-    NVTE_CHECK_CUDA(cudaMemsetAsync(Coeff_buf + 1, 0, sizeof(float), stream));
-  }
-  fused_moe_aux_loss_forward_kernel<DataType, IndexType, kDeterministic>
+  fused_moe_aux_loss_forward_kernel<DataType, IndexType>
       <<<grid_size, block_size, smem_size, stream>>>(probs, tokens_per_expert, total_num_tokens,
                                                      num_rows, num_cols, topk, C_coeff, Coeff_buf,
                                                      partial_sums);
   NVTE_CHECK_CUDA(cudaGetLastError());
 
-  if constexpr (kDeterministic) {
-    reduce_aux_loss_partials<DataType>
-        <<<1, kThreadsPerWarp, 0, stream>>>(partial_sums, grid_size, Coeff_buf, aux_loss);
-  } else {
-    convert_accum_to_output<DataType><<<1, 1, 0, stream>>>(Coeff_buf, aux_loss);
-  }
+  reduce_aux_loss_partials<DataType>
+      <<<1, kThreadsPerWarp, 0, stream>>>(partial_sums, grid_size, Coeff_buf, aux_loss);
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
-template <bool kDeterministic = false>
 void fused_moe_aux_loss_forward(const Tensor& probs, const Tensor& tokens_per_expert,
                                 int total_num_tokens, int num_experts, int num_rows, int num_cols,
                                 int topk, float coeff, Tensor& aux_loss, Tensor& Coeff_buf,
-                                cudaStream_t stream, float* partial_sums = nullptr) {
+                                cudaStream_t stream, float* partial_sums) {
   TE_ROUTER_PROBS_TYPE_SWITCH_ALL(
       probs.data.dtype, DataType,
       TE_ROUTER_INDEX_TYPE_SWITCH_ALL(
           tokens_per_expert.data.dtype, IndexType,
-          fused_moe_aux_loss_forward_kernel_launcher<DataType, IndexType, kDeterministic>(
+          fused_moe_aux_loss_forward_kernel_launcher<DataType, IndexType>(
               reinterpret_cast<DataType*>(probs.data.dptr),
               reinterpret_cast<IndexType*>(tokens_per_expert.data.dptr), total_num_tokens,
               num_experts, num_rows, num_cols, topk, coeff,
@@ -203,7 +184,7 @@ void fused_moe_aux_loss_forward(const Tensor& probs, const Tensor& tokens_per_ex
  *  lane computes C_coeff directly from the device value. The first CTA also
  *  writes C_coeff into Coeff_buf[0] for backward.
  * ------------------------------------------------------------------------- */
-template <typename DataType, typename IndexType, bool kDeterministic>
+template <typename DataType, typename IndexType>
 __global__ void fused_moe_aux_loss_forward_kernel_graph_safe(
     const DataType* probs, const IndexType* tokens_per_expert, const int64_t* total_num_tokens_ptr,
     int num_experts, int num_rows, int num_cols, int topk, float coeff, float* Coeff_buf,
@@ -237,20 +218,16 @@ __global__ void fused_moe_aux_loss_forward_kernel_graph_safe(
       if (blockIdx.x == 0) {
         Coeff_buf[0] = C_coeff;
       }
-      if constexpr (kDeterministic) {
-        partial_sums[blockIdx.x] = static_cast<float>(block_sum * C_coeff);
-      } else {
-        atomicAdd(&Coeff_buf[1], static_cast<float>(block_sum * C_coeff));
-      }
+      partial_sums[blockIdx.x] = static_cast<float>(block_sum * C_coeff);
     }
   }
 }
 
-template <typename DataType, typename IndexType, bool kDeterministic = false>
+template <typename DataType, typename IndexType>
 void fused_moe_aux_loss_forward_kernel_launcher_graph_safe(
     const DataType* probs, const IndexType* tokens_per_expert, const int64_t* total_num_tokens_dev,
     int num_experts, int num_rows, int num_cols, int topk, float coeff, DataType* aux_loss,
-    float* Coeff_buf, cudaStream_t stream, float* partial_sums = nullptr) {
+    float* Coeff_buf, cudaStream_t stream, float* partial_sums) {
   NVTE_CHECK(num_cols > 0, "num_cols must be positive, got ", num_cols);
   NVTE_CHECK(num_experts > 0, "num_experts must be positive, got ", num_experts);
   NVTE_CHECK(static_cast<int64_t>(num_rows) * num_cols <= INT_MAX,
@@ -262,35 +239,27 @@ void fused_moe_aux_loss_forward_kernel_launcher_graph_safe(
   const int block_size = ((std::min(1024, num_cols) + static_cast<int>(kThreadsPerWarp) - 1) /
                           static_cast<int>(kThreadsPerWarp)) *
                          static_cast<int>(kThreadsPerWarp);
-  const int grid_size = kDeterministic ? aux_loss_reduction_blocks(num_rows) : cuda::sm_count() * 2;
+  const int grid_size = aux_loss_reduction_blocks(num_rows);
   const size_t smem_size = block_size * sizeof(CompType);
   check_shared_memory_capacity_num_experts(smem_size, num_cols);
 
   // The main kernel refreshes Coeff_buf[0] for backward on every graph replay.
-  if constexpr (!kDeterministic) {
-    NVTE_CHECK_CUDA(cudaMemsetAsync(Coeff_buf + 1, 0, sizeof(float), stream));
-  }
-  fused_moe_aux_loss_forward_kernel_graph_safe<DataType, IndexType, kDeterministic>
+  fused_moe_aux_loss_forward_kernel_graph_safe<DataType, IndexType>
       <<<grid_size, block_size, smem_size, stream>>>(probs, tokens_per_expert, total_num_tokens_dev,
                                                      num_experts, num_rows, num_cols, topk, coeff,
                                                      Coeff_buf, partial_sums);
   NVTE_CHECK_CUDA(cudaGetLastError());
 
-  if constexpr (kDeterministic) {
-    reduce_aux_loss_partials<DataType>
-        <<<1, kThreadsPerWarp, 0, stream>>>(partial_sums, grid_size, Coeff_buf, aux_loss);
-  } else {
-    convert_accum_to_output<DataType><<<1, 1, 0, stream>>>(Coeff_buf, aux_loss);
-  }
+  reduce_aux_loss_partials<DataType>
+      <<<1, kThreadsPerWarp, 0, stream>>>(partial_sums, grid_size, Coeff_buf, aux_loss);
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
-template <bool kDeterministic = false>
 void fused_moe_aux_loss_forward_graph_safe(const Tensor& probs, const Tensor& tokens_per_expert,
                                            const Tensor& total_num_tokens, int num_experts,
                                            int num_rows, int num_cols, int topk, float coeff,
                                            Tensor& aux_loss, Tensor& Coeff_buf, cudaStream_t stream,
-                                           float* partial_sums = nullptr) {
+                                           float* partial_sums) {
   NVTE_CHECK(total_num_tokens.data.dtype == DType::kInt64,
              "total_num_tokens must be a 0-dim int64 tensor; got dtype ",
              static_cast<int>(total_num_tokens.data.dtype));
@@ -300,8 +269,7 @@ void fused_moe_aux_loss_forward_graph_safe(const Tensor& probs, const Tensor& to
       probs.data.dtype, DataType,
       TE_ROUTER_INDEX_TYPE_SWITCH_ALL(
           tokens_per_expert.data.dtype, IndexType,
-          fused_moe_aux_loss_forward_kernel_launcher_graph_safe<DataType, IndexType,
-                                                                kDeterministic>(
+          fused_moe_aux_loss_forward_kernel_launcher_graph_safe<DataType, IndexType>(
               reinterpret_cast<DataType*>(probs.data.dptr),
               reinterpret_cast<IndexType*>(tokens_per_expert.data.dptr),
               reinterpret_cast<const int64_t*>(total_num_tokens.data.dptr), num_experts, num_rows,
@@ -368,59 +336,35 @@ void fused_moe_aux_loss_backward(const Tensor& Const_buf, const Tensor& tokens_p
 void nvte_fused_moe_aux_loss_forward(const NVTETensor probs, const NVTETensor tokens_per_expert,
                                      int total_num_tokens, int num_experts, int num_rows,
                                      int num_cols, int topk, float coeff, NVTETensor aux_loss,
-                                     NVTETensor Coeff_buf, cudaStream_t stream) {
+                                     NVTETensor Const_buf, NVTETensor workspace,
+                                     cudaStream_t stream) {
   NVTE_API_CALL(nvte_fused_moe_aux_loss_forward);
   using namespace transformer_engine;
+  auto& scratch = *convertNVTETensorCheck(workspace);
+  fused_router::populate_aux_loss_workspace_config(scratch);
+  if (scratch.data.dptr == nullptr) return;
+  auto& constants = *convertNVTETensorCheck(Const_buf);
+  fused_router::check_aux_loss_const_buffer(constants);
   fused_router::fused_moe_aux_loss_forward(
       *convertNVTETensorCheck(probs), *convertNVTETensorCheck(tokens_per_expert), total_num_tokens,
-      num_experts, num_rows, num_cols, topk, coeff, *convertNVTETensorCheck(aux_loss),
-      *convertNVTETensorCheck(Coeff_buf), stream);
+      num_experts, num_rows, num_cols, topk, coeff, *convertNVTETensorCheck(aux_loss), constants,
+      stream, reinterpret_cast<float*>(scratch.data.dptr));
 }
 
 void nvte_fused_moe_aux_loss_forward_graph_safe(const NVTETensor probs,
                                                 const NVTETensor tokens_per_expert,
                                                 const NVTETensor total_num_tokens, int num_experts,
                                                 int num_rows, int num_cols, int topk, float coeff,
-                                                NVTETensor aux_loss, NVTETensor Coeff_buf,
-                                                cudaStream_t stream) {
+                                                NVTETensor aux_loss, NVTETensor Const_buf,
+                                                NVTETensor workspace, cudaStream_t stream) {
   NVTE_API_CALL(nvte_fused_moe_aux_loss_forward_graph_safe);
   using namespace transformer_engine;
+  auto& scratch = *convertNVTETensorCheck(workspace);
+  fused_router::populate_aux_loss_workspace_config(scratch);
+  if (scratch.data.dptr == nullptr) return;
+  auto& constants = *convertNVTETensorCheck(Const_buf);
+  fused_router::check_aux_loss_const_buffer(constants);
   fused_router::fused_moe_aux_loss_forward_graph_safe(
-      *convertNVTETensorCheck(probs), *convertNVTETensorCheck(tokens_per_expert),
-      *convertNVTETensorCheck(total_num_tokens), num_experts, num_rows, num_cols, topk, coeff,
-      *convertNVTETensorCheck(aux_loss), *convertNVTETensorCheck(Coeff_buf), stream);
-}
-
-void nvte_fused_moe_aux_loss_forward_v2(const NVTETensor probs, const NVTETensor tokens_per_expert,
-                                        int total_num_tokens, int num_experts, int num_rows,
-                                        int num_cols, int topk, float coeff, NVTETensor aux_loss,
-                                        NVTETensor Const_buf, NVTETensor workspace,
-                                        cudaStream_t stream) {
-  NVTE_API_CALL(nvte_fused_moe_aux_loss_forward_v2);
-  using namespace transformer_engine;
-  auto& scratch = *convertNVTETensorCheck(workspace);
-  fused_router::populate_aux_loss_workspace_config(scratch);
-  if (scratch.data.dptr == nullptr) return;
-  auto& constants = *convertNVTETensorCheck(Const_buf);
-  fused_router::check_aux_loss_const_buffer(constants);
-  fused_router::fused_moe_aux_loss_forward<true>(
-      *convertNVTETensorCheck(probs), *convertNVTETensorCheck(tokens_per_expert), total_num_tokens,
-      num_experts, num_rows, num_cols, topk, coeff, *convertNVTETensorCheck(aux_loss), constants,
-      stream, reinterpret_cast<float*>(scratch.data.dptr));
-}
-
-void nvte_fused_moe_aux_loss_forward_graph_safe_v2(
-    const NVTETensor probs, const NVTETensor tokens_per_expert, const NVTETensor total_num_tokens,
-    int num_experts, int num_rows, int num_cols, int topk, float coeff, NVTETensor aux_loss,
-    NVTETensor Const_buf, NVTETensor workspace, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_fused_moe_aux_loss_forward_graph_safe_v2);
-  using namespace transformer_engine;
-  auto& scratch = *convertNVTETensorCheck(workspace);
-  fused_router::populate_aux_loss_workspace_config(scratch);
-  if (scratch.data.dptr == nullptr) return;
-  auto& constants = *convertNVTETensorCheck(Const_buf);
-  fused_router::check_aux_loss_const_buffer(constants);
-  fused_router::fused_moe_aux_loss_forward_graph_safe<true>(
       *convertNVTETensorCheck(probs), *convertNVTETensorCheck(tokens_per_expert),
       *convertNVTETensorCheck(total_num_tokens), num_experts, num_rows, num_cols, topk, coeff,
       *convertNVTETensorCheck(aux_loss), constants, stream,

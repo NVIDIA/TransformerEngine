@@ -5,6 +5,7 @@
 
 import atexit
 import ctypes
+from dataclasses import asdict, dataclass
 from functools import partial
 
 import jax
@@ -31,6 +32,7 @@ ep_handle_mem_size = tex.ep_handle_mem_size
 
 __all__ = [
     "EpLayerConfig",
+    "EpSmConfig",
     "ep_bootstrap",
     "ep_finalize",
     "ep_handle_mem_size",
@@ -120,6 +122,22 @@ def _ep_flattened_replica_groups(mesh, ep_resource):
     return groups.reshape(-1), ep_size
 
 
+@dataclass
+class EpSmConfig:
+    """SM budgets of the NCCL EP kernels of an EP group.
+
+    0 leaves a forward, shuffle or preprocess budget to NCCL EP; a backward budget inherits the
+    forward one. Mutually exclusive with ``max_num_sms`` of ``ep_bootstrap``.
+    """
+
+    dispatch_fwd_num_sms: int = 0
+    combine_fwd_num_sms: int = 0
+    dispatch_bwd_num_sms: int = 0
+    combine_bwd_num_sms: int = 0
+    shuffle_num_sms: int = 0
+    preprocess_num_sms: int = 0
+
+
 def ep_bootstrap(
     world_size,
     rank,
@@ -131,6 +149,9 @@ def ep_bootstrap(
     max_num_sms=0,
     drop_on_overflow=False,
     mesh_resource=None,
+    deterministic=True,
+    num_topk=0,
+    sm_config=None,
 ):
     """Initialize the EP communicator. Call once per process before any EP op.
 
@@ -139,6 +160,7 @@ def ep_bootstrap(
     form separate EP domains. The communicator is auto-selected between
     self-hosted NCCL and XLA's borrowed comm (see
     ``tex.ep.use_nccl_comm_from_xla``).
+    At EP>1, multiple local devices require the XLA borrowed communicator path.
 
     Args:
         world_size: Total number of devices (product of all mesh axes).
@@ -149,30 +171,42 @@ def ep_bootstrap(
         num_experts: Total experts across the EP group.
         max_tokens_per_rank: Max tokens one rank dispatches per step (sizes send buffers).
         recv_capacity_per_rank: Max tokens one rank receives per step; set to
-            at least ep_size * max_tokens_per_rank * top_k to avoid drops.
+            at least ep_size * max_tokens_per_rank * top_k to avoid drops. Unused
+            at EP=1, where dispatch sizes its receive buffer to the dropless bound
+            of its local token count and cannot overflow.
         hidden_dim: Feature dimension of token tensors passed to ep_dispatch.
         max_token_dtype: Widest dtype the group will dispatch (only bfloat16 supported).
-        max_num_sms: SM budget for the dispatch/combine kernels; 0 = default (32).
+        max_num_sms: SM budget for the forward dispatch/combine kernels, which the backward
+            ones inherit; 0 = left to NCCL EP. Mutually exclusive with sm_config.
         drop_on_overflow: Drop tokens exceeding recv_capacity_per_rank instead of
             trapping on overflow. Dropped tokens are still counted in
-            total_recv_tokens, so callers can detect overflow from it.
+            total_recv_tokens, so callers can detect overflow from it. Unused
+            at EP=1.
         mesh_resource: MeshResource naming the EP and outer DP/FSDP mesh axes.
             ``None`` uses the active global_shard_guard.
+        deterministic: Make EP dispatch/combine outputs deterministic. Required
+            when dispatch can be recomputed in backward, as under a selective
+            remat policy. Set False for up to ~4% faster dispatch when running
+            without remat or with full remat. Unused at EP=1.
+        num_topk: Max per-token top-k the group will use; sizes NCCL EP internal
+            buffers and lets NCCL EP pick its HT algorithm. 0 = unset.
+        sm_config: EpSmConfig setting the SM budgets of the NCCL EP kernels; zero budgets
+            are left to NCCL EP (see EpSmConfig).
     """
     if mesh_resource is not None and not isinstance(mesh_resource, MeshResource):
         raise TypeError("mesh_resource must be a MeshResource or None.")
+    if max_num_sms and sm_config is not None:
+        raise ValueError("max_num_sms and sm_config are mutually exclusive; set only one")
+    if max_num_sms:
+        sm_config = EpSmConfig(dispatch_fwd_num_sms=max_num_sms, combine_fwd_num_sms=max_num_sms)
+    sm_config = sm_config or EpSmConfig()
+    sm_kwargs = {name: int(value) for name, value in asdict(sm_config).items()}
     if rank is None:
         rank = jax.process_index()
     if jnp.dtype(max_token_dtype) != jnp.bfloat16:
         raise NotImplementedError(
             "ep_bootstrap: only max_token_dtype=jnp.bfloat16 is supported today, got"
             f" {jnp.dtype(max_token_dtype)}."
-        )
-    if jax.local_device_count() != 1 and not tex.ep.use_nccl_comm_from_xla():
-        raise RuntimeError(
-            "ep_bootstrap: multiple local devices require the XLA-borrowed-comm EP path"
-            " (tex.ep.use_nccl_comm_from_xla), which is unavailable here -- rebuild TE with"
-            " XLA collectives FFI support, or launch one process per GPU instead."
         )
 
     resource = global_mesh_resource() if mesh_resource is None else mesh_resource
@@ -191,11 +225,6 @@ def ep_bootstrap(
         )
     if world_size is None:
         world_size = get_num_devices_in_mesh(mesh)
-    if world_size < 2:
-        raise ValueError(
-            f"ep_bootstrap requires world_size >= 2 (got {world_size}); NCCL EP needs"
-            " at least 2 ranks to form a group."
-        )
     if get_num_devices_in_mesh(mesh) != world_size:
         raise ValueError(
             f"ep_bootstrap: mesh device count ({get_num_devices_in_mesh(mesh)}) must equal"
@@ -220,7 +249,21 @@ def ep_bootstrap(
         "max_tokens_per_rank": max_tokens_per_rank,
         "recv_capacity_per_rank": recv_capacity_per_rank,
         "hidden_dim": hidden_dim,
+        "deterministic": bool(deterministic),
     }
+
+    # EP=1 is entirely local. Keep the same bootstrap contract and config so
+    # callers can use the EP APIs unchanged, but do not initialize NCCL EP.
+    if ep_size == 1:
+        tex.ep.set_ep_config(tex.ep.EpConfig(**common_cfg))
+        return
+
+    if jax.local_device_count() != 1 and not tex.ep.use_nccl_comm_from_xla():
+        raise RuntimeError(
+            "ep_bootstrap: multiple local devices require the XLA-borrowed-comm EP path"
+            " (tex.ep.use_nccl_comm_from_xla), which is unavailable here -- rebuild TE with"
+            " XLA collectives FFI support, or launch one process per GPU instead."
+        )
 
     # Borrowed-comm path (auto-selected by tex.ep.use_nccl_comm_from_xla): XLA
     # owns the EP communicator, so a one-shot bootstrap op fetches it and
@@ -236,10 +279,12 @@ def ep_bootstrap(
             max_tokens_per_rank,
             recv_capacity_per_rank,
             hidden_dim,
-            max_num_sms=int(max_num_sms),
             max_token_dtype=int(jax_dtype_to_te_dtype(max_token_dtype)),
             drop_on_overflow=bool(drop_on_overflow),
             borrowed_comm=True,
+            deterministic=bool(deterministic),
+            num_topk=int(num_topk),
+            **sm_kwargs,
         )
         tex.ep.set_ep_config(tex.ep.EpConfig(**common_cfg))
         # Initialize EPBackend now so trace-time handle_mem_size finds it ready.
@@ -271,9 +316,11 @@ def ep_bootstrap(
         max_tokens_per_rank,
         recv_capacity_per_rank,
         hidden_dim,
-        max_num_sms=int(max_num_sms),
         max_token_dtype=int(jax_dtype_to_te_dtype(max_token_dtype)),
         drop_on_overflow=bool(drop_on_overflow),
+        deterministic=bool(deterministic),
+        num_topk=int(num_topk),
+        **sm_kwargs,
     )
 
     # Release the C++ anchor at interpreter shutdown so RAII can tear down NCCL.
@@ -302,9 +349,18 @@ def ep_finalize():
 
     Reinitialization must use the same communicator mode; switching modes
     requires a process restart.
+
+    Calling this before bootstrap or after an earlier finalize is a no-op.
     """
+    try:
+        ep_size = tex.ep.get_ep_config().ep_size
+    except RuntimeError:
+        # No configuration means there is no initialized EP state to finalize.
+        return
     jax.clear_caches()
-    transformer_engine_jax.release_ep_resources()
+    # EP=1 never initialized the C++/NCCL backend.
+    if ep_size > 1:
+        transformer_engine_jax.release_ep_resources()
     tex.ep.reset_ep_config()
 
 
@@ -334,7 +390,10 @@ def ep_dispatch(cfg, topk_idx, tokens, topk_weights, recv_capacity_per_rank):
     ``[num_procs, 1]`` sharded array); it counts dropped tokens too when
     ``drop_on_overflow`` is set. When ``recv_capacity_per_rank`` is not sized for
     the worst case, detect overflow by ``process_allgather``-ing it, then
-    ``max(...) > recv_capacity_per_rank`` flags an overflowing step.
+    ``max(...) > recv_capacity_per_rank`` flags an overflowing step. At EP=1,
+    ``recv_capacity_per_rank`` is unused: the receive buffer holds the dropless
+    bound of the local token count, which assumes each token's ``top_k`` indices
+    are distinct.
     """
     return _dispatch_fwd(cfg, topk_idx, tokens, topk_weights, recv_capacity_per_rank)[0]
 
@@ -348,7 +407,13 @@ def _dispatch_fwd(cfg, topk_idx, tokens, topk_weights, recv_capacity_per_rank):
         tex.ep_prepare_and_dispatch_fwd(cfg, topk_idx, tokens, topk_weights, recv_capacity_per_rank)
     )
     out_leading = tuple(tokens.shape[:-1])
-    primal = (recv_tokens, recv_topk_weights, handle_mem, token_counts, total_recv_tokens)
+    primal = (
+        recv_tokens,
+        recv_topk_weights,
+        handle_mem,
+        token_counts,
+        total_recv_tokens,
+    )
     return primal, (handle_mem, out_leading)
 
 
