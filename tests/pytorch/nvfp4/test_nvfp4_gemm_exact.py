@@ -864,9 +864,10 @@ def test_nvfp4_ue5m3_gemm_leaves_operands_unswizzled(M: int, K: int, N: int):
 
 _grouped_tensor_gemm_supported = True
 _reason_for_no_grouped_tensor_gemm = ""
-if torch.cuda.get_device_capability() < (10, 0):
+# TODO(KshitijLakhani): Qualify row-scaled NVFP4 on the SM12x CUTLASS grouped GEMM path.
+if not (10, 0) <= torch.cuda.get_device_capability() <= (11, 0):
     _grouped_tensor_gemm_supported = False
-    _reason_for_no_grouped_tensor_gemm = "NVFP4 grouped-tensor GEMM requires Blackwell+."
+    _reason_for_no_grouped_tensor_gemm = "Native NVFP4 grouped-tensor GEMM requires SM10x or SM110."
 elif tex.get_cublasLt_version() < 130400:
     _grouped_tensor_gemm_supported = False
     _reason_for_no_grouped_tensor_gemm = "NVFP4 grouped-tensor GEMM requires cuBLAS 13.4+."
