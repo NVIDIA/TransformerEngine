@@ -97,7 +97,7 @@ GroupedReference build_reference(const std::vector<std::unique_ptr<Tensor>>& ins
   QuantizationConfigWrapper quant_config;
   quant_config.set_stochastic_rounding(false);
   for (size_t i = 0; i < num_tensors; ++i) {
-    nvte_quantize_v2(ins[i]->data(), ref[i]->data(), quant_config, 0);
+    nvte_quantize(ins[i]->data(), ref[i]->data(), quant_config, 0);
   }
   cudaDeviceSynchronize();
 

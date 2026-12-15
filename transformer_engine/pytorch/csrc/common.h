@@ -24,7 +24,6 @@
 #include <torch/torch.h>
 #include <transformer_engine/activation.h>
 #include <transformer_engine/cast.h>
-#include <transformer_engine/cast_transpose_noop.h>
 #include <transformer_engine/comm_gemm_overlap.h>
 #include <transformer_engine/fused_attn.h>
 #include <transformer_engine/fused_rope.h>
@@ -274,8 +273,8 @@ class Float8BlockQuantizer : public Quantizer {
   bool force_pow_2_scales = false;
   // Amax within quantization tile has a floor of epsilon.
   float amax_epsilon = 0.0;
-  detail::FP8BlockwiseRowwiseOption rowwise_scale_option =
-      detail::FP8BlockwiseRowwiseOption::ROWWISE_GEMM_READY;
+  transformer_engine::detail::FP8BlockwiseRowwiseOption rowwise_scale_option =
+      transformer_engine::detail::FP8BlockwiseRowwiseOption::ROWWISE_GEMM_READY;
 
  private:
   int block_scaling_dim = 2;
@@ -487,15 +486,6 @@ std::vector<size_t> getTensorShape(const at::Tensor& t);
 
 transformer_engine::DType getTransformerEngineFP8Type(bool e4m3_if_hybrid,
                                                       const std::string& fp8_recipe);
-
-/*! @brief Wrap a C++ ``transformer_engine::DType`` as the canonical Python
- *         ``transformer_engine.pytorch.DType`` ``IntEnum`` member.
- *
- * The returned object is cached per enum value (one ``py::object`` per
- * ``DType``), py::object corresponds to the python ``DType`` enum member
- * defined in transformer_engine.pytorch.
- */
-pybind11::object MakePythonDType(transformer_engine::DType dtype);
 
 inline size_t typeToNumBits(transformer_engine::DType t) {
   switch (t) {
