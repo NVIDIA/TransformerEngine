@@ -5270,8 +5270,9 @@ class TestGroupedMLPDeterminism:
 def test_grouped_gemm_quant_cute_matches_mxfp8_quantized() -> None:
     if not mxfp8_available:
         pytest.skip(reason_for_no_mxfp8)
-    if torch.cuda.get_device_capability() < (10, 0):
-        pytest.skip("Requires SM100+ for grouped GEMM quant kernel.")
+    major, _ = torch.cuda.get_device_capability()
+    if major < 10 or major == 12:
+        pytest.skip("cuDNN's grouped GEMM quant kernel requires tcgen05.")
 
     try:
         from cudnn import grouped_gemm_quant_wrapper_sm100  # pylint: disable=no-name-in-module
