@@ -1619,7 +1619,7 @@ class TestGroupedTensor:
     def test_grouped_fp8_conversion_preserves_storage(self, split_before_conversion, conversion):
         """Conversion preserves native wrapper dimensions and shared scales across updates."""
         quantizer = Float8CurrentScalingQuantizer(
-            fp8_dtype=tex.DType.kFloat8E4M3,
+            fp8_dtype=te.DType.kFloat8E4M3,
             device="cuda",
             rowwise=True,
             columnwise=True,
