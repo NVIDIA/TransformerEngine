@@ -11,6 +11,9 @@
 #ifndef TRANSFORMER_ENGINE_NORMALIZATION_H_
 #define TRANSFORMER_ENGINE_NORMALIZATION_H_
 
+#include <cuda_runtime_api.h>
+#include <stdbool.h>
+
 #include "transformer_engine.h"
 
 #ifdef __cplusplus

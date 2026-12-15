@@ -33,9 +33,6 @@ namespace transformer_engine {
 namespace dispatch {
 namespace fp8_blockwise {
 
-using transformer_engine::detail::FP8BlockwiseColumnwiseOption;
-using transformer_engine::detail::FP8BlockwiseRowwiseOption;
-
 constexpr int kTileDim = 128;
 constexpr int kThreadsPerWarp = 32;
 constexpr int kThreadsPerBlock = 256;

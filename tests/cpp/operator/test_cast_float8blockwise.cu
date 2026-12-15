@@ -305,7 +305,7 @@ void runTestCase(const ProcessingMethod processing_method, const std::vector<siz
   Tensor workspace;
   switch (processing_method) {
     case ProcessingMethod::CAST_ONLY: {
-      nvte_quantize_v2(input.data(), output_c.data(), quant_config, nullptr);
+      nvte_quantize(input.data(), output_c.data(), quant_config, nullptr);
       break;
     }
   }
@@ -380,7 +380,7 @@ void runTestCaseOneDimensionalBlocks(const ProcessingMethod processing_method,
   quant_config.set_amax_epsilon(opts.amax_epsilon);
   switch (processing_method) {
     case ProcessingMethod::CAST_ONLY: {
-      nvte_quantize_v2(input.data(), output_c.data(), quant_config, nullptr);
+      nvte_quantize(input.data(), output_c.data(), quant_config, nullptr);
       break;
     }
   }
