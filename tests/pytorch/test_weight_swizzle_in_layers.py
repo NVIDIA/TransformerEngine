@@ -18,6 +18,7 @@ import transformer_engine_torch as tex
 from transformer_engine.common.recipe import MXFP8BlockScaling, NVFP4BlockScaling
 from transformer_engine.pytorch.module.grouped_linear import is_module_grouped_tensor_path_supported
 from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+from utils import double_weight_values, record_weight_preparations
 
 
 mxfp8_available, reason_for_no_mxfp8 = te.is_mxfp8_available(return_reason=True)
@@ -559,8 +560,8 @@ _requires_single_grouped_weight = pytest.mark.skipif(
 )
 
 
-def _make_single_grouped_weight_module():
-    with te.quantized_model_init(enabled=True, recipe=MXFP8BlockScaling()):
+def _make_single_grouped_weight_module(quantized_weight=True):
+    with te.quantized_model_init(enabled=quantized_weight, recipe=MXFP8BlockScaling()):
         return te.GroupedLinear(
             _NUM_GEMMS,
             1024,
@@ -571,6 +572,41 @@ def _make_single_grouped_weight_module():
             single_grouped_weight=True,
             use_grouped_tensor=True,
         )
+
+
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+@pytest.mark.parametrize("quantized_weight", [False, True])
+@pytest.mark.parametrize(
+    "layer_type",
+    [*_LAYER_TYPES, pytest.param("PackedGroupedLinear", marks=_requires_single_grouped_weight)],
+)
+def test_mxfp8_weight_preparations_per_step(layer_type, quantized_weight):
+    """Check native preparation counts and gradients over two optimizer steps."""
+    torch.manual_seed(1234)
+    recipe = MXFP8BlockScaling()
+    if layer_type == "PackedGroupedLinear":
+        module = _make_single_grouped_weight_module(quantized_weight)
+    else:
+        with te.quantized_model_init(enabled=quantized_weight, recipe=recipe):
+            module = _make_module(layer_type, 1024, 1024, "cuda", _NUM_GEMMS)
+    weights = [p for p in module.parameters() if p.ndim >= 2]
+    # Discrete experts share a batched swizzle, but are quantized separately.
+    if quantized_weight:
+        preparations = ["swizzle"] * (2 if layer_type == "LayerNormMLP" else 1)
+    else:
+        preparations = ["quantize"] * len(weights)
+    x = torch.randn(_BATCH, 1024, dtype=torch.bfloat16, device="cuda")
+    for step in range(2):
+        if step:
+            double_weight_values(weights)
+        with record_weight_preparations(weights) as calls:
+            first = _primary_step(module, x, True, recipe)
+            assert calls == preparations
+            second = _primary_step(module, x, False, recipe)
+            assert calls == preparations
+        expected = _primary_step(module, x, None, recipe)
+        _assert_steps_equal(first, expected, f"step {step} first micro-batch")
+        _assert_steps_equal(second, expected, f"step {step} second micro-batch")
 
 
 def _grouped_scales(tensor):

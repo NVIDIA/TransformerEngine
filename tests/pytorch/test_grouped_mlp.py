@@ -54,11 +54,13 @@ from utils import (
     assert_close,
     assert_close_grads,
     assert_close_rms,
+    double_weight_values,
     dtype_tols,
     make_recipe,
     MegatronTrainingHelper,
     nvfp4_variant_names,
     quantization_tols,
+    record_weight_preparations,
     reset_rng_states,
 )
 
@@ -599,11 +601,17 @@ def test_grouped_weight_cache(path, single_grouped_weight, quantized_weight):
 
     expected = forward(None)
     expected_grads = gradients(expected)
-    first = forward(True)
-    if fused:
-        assert isinstance(model._module_groups[0]._forward_ops[0][0], GroupedMLP_CuTeGEMMGLU)
-    cached = [layer._weight_cache._value for layer in layers]
-    second = forward(False)
+    weights = list(model.parameters())
+    # A single batched swizzle covers all discrete MXFP8 experts of one layer.
+    preparations = ["swizzle"] * len(layers) if quantized_weight else ["quantize"] * len(weights)
+    with record_weight_preparations(weights) as calls:
+        first = forward(True)
+        assert calls == preparations
+        if fused:
+            assert isinstance(model._module_groups[0]._forward_ops[0][0], GroupedMLP_CuTeGEMMGLU)
+        cached = [layer._weight_cache._value for layer in layers]
+        second = forward(False)
+        assert calls == preparations
     for layer, entry in zip(layers, cached):
         assert entry is not None and layer._weight_cache._value is entry
         operands = [entry] if single_grouped_weight else entry
@@ -621,6 +629,21 @@ def test_grouped_weight_cache(path, single_grouped_weight, quantized_weight):
     # A missing entry must be rebuilt, and a checkpoint must only contain compact scales.
     forward(False)
     assert layers[-1]._weight_cache._value is not None
+
+    double_weight_values(weights)
+    with record_weight_preparations(weights) as calls:
+        refreshed = forward(True)
+        assert calls == preparations
+        reused = forward(False)
+        assert calls == preparations
+    updated = forward(None)
+    assert not torch.equal(updated, expected)
+    updated_grads = gradients(updated)
+    for y in (refreshed, reused):
+        torch.testing.assert_close(y, updated, rtol=0, atol=0)
+        torch.testing.assert_close(gradients(y), updated_grads, rtol=0, atol=0)
+
+    forward(False)
     state = model.state_dict()
     assert not any(getattr(t, "_with_gemm_swizzled_scales", False) for t in state.values())
     model.load_state_dict(state)

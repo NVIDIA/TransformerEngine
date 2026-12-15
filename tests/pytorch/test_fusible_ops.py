@@ -53,10 +53,12 @@ from utils import (
     MegatronTrainingHelper,
     assert_close,
     assert_close_grads,
+    double_weight_values,
     dtype_tols,
     make_recipe,
     nvfp4_variant_names,
     quantization_tols,
+    record_weight_preparations,
     reset_rng_states,
 )
 
@@ -4064,8 +4066,12 @@ class TestFusedOps:
 
         expected = forward(None)
         expected_grads = gradients(expected)
-        first = forward(True)
-        second = forward(False)
+        preparation = "swizzle" if quantized_weight else "quantize"
+        with record_weight_preparations([linear.weight]) as calls:
+            first = forward(True)
+            assert calls == [preparation]
+            second = forward(False)
+            assert calls == [preparation]
         assert weights[-1] is weights[-2]
         assert weights[-1]._with_gemm_swizzled_scales
         if quantized_weight:
@@ -4074,19 +4080,18 @@ class TestFusedOps:
 
         # Mutate the compact scales or the full-precision weight in place.
         # Both pending backwards still need the old GEMM scales.
-        with torch.no_grad():
-            if quantized_weight:
-                linear.weight._rowwise_scale_inv.add_(1)
-                linear.weight._columnwise_scale_inv.add_(1)
-            else:
-                linear.weight.mul_(2)
+        double_weight_values([linear.weight])
         updated = forward(False)
         assert weights[-1] is not weights[-2]
-        refreshed = forward(True)
-        assert weights[-1] is not weights[-2]
+        with record_weight_preparations([linear.weight]) as calls:
+            refreshed = forward(True)
+            assert weights[-1] is not weights[-2]
+            assert calls == [preparation]
+            reused = forward(False)
+            assert calls == [preparation]
         updated_expected = forward(None)
         updated_grads = gradients(updated_expected)
-        for y in (refreshed, updated):
+        for y in (reused, refreshed, updated):
             torch.testing.assert_close(y, updated_expected, rtol=0, atol=0)
             torch.testing.assert_close(gradients(y), updated_grads, rtol=0, atol=0)
         for y in (second, first):
