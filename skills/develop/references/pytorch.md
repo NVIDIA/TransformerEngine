@@ -55,9 +55,11 @@ ATen call, allocation, and copy costs time.
     implement `pack_*_args`, `*_compute` (avoiding input mutation when `in_custom_op=True`),
     `*_compute_fake` with `TensorSpec`, `forward_setup_context`, and `compile_unsupported_reason`.
 - **Compose**: implement new behavior as a neighbor-independent `BasicOperation` in
-  `pytorch/ops/basic/` and performance fusions as a `FusedOperation` in `pytorch/ops/fused/`
-  (`register_forward_fusion` / `register_backward_fusion`). Share module helpers via
-  `pytorch/module/_common.py`, `pytorch/utils.py`, and `pytorch/ops/_common.py`.
+  `pytorch/ops/basic/` and performance fusions as a `FusedOperation` in `pytorch/ops/fused/`: use
+  `register_forward_fusion` or `register_backward_fusion` when the pass is interchangeable with its
+  unfused counterpart, or `register_forward_backward_fusion` when forward and backward must
+  cooperate (e.g., saving state only the matching backward consumes, as in `grouped_mlp.py`). Share
+  module helpers via `pytorch/module/_common.py`, `pytorch/utils.py`, and `pytorch/ops/_common.py`.
 - **Quantizers**: dispatch through the `Quantizer` / `QuantizedTensorStorage` interface and recipes
   rather than `isinstance` chains, overriding base-class methods (like
   `supports_only_rowwise_all_gather`) for per-type decisions.
