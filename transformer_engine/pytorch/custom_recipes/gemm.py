@@ -52,6 +52,28 @@ def _restore_activation_shape(
     return result.view(output_shape)
 
 
+def _place_result(
+    result: torch.Tensor,
+    out: Optional[torch.Tensor],
+    accumulate: bool,
+) -> torch.Tensor:
+    """Write a ``qgemm`` result the way ``general_gemm`` does.
+
+    The result goes into ``out`` when one is given (e.g. ``main_grad`` for fused wgrad
+    accumulation), added to its contents when ``accumulate`` is set.
+    """
+    if out is None:
+        if accumulate:
+            raise ValueError("accumulate=True requires an output tensor")
+        return result
+    result = result.view(out.shape)
+    if accumulate:
+        out.add_(result)
+    else:
+        out.copy_(result)
+    return out
+
+
 def custom_gemm(
     A: QuantizedTensorStorage,
     B: QuantizedTensorStorage,
@@ -60,9 +82,9 @@ def custom_gemm(
     quantization_params: Optional[Quantizer] = None,  # pylint: disable=unused-argument
     gelu: bool = False,  # pylint: disable=unused-argument
     gelu_in: torch.Tensor = None,  # pylint: disable=unused-argument
-    accumulate: bool = False,  # pylint: disable=unused-argument
+    accumulate: bool = False,
     layout: str = "TN",
-    out: Optional[torch.Tensor] = None,  # pylint: disable=unused-argument
+    out: Optional[torch.Tensor] = None,
     bias: Optional[torch.Tensor] = None,
     grad: bool = False,
 ) -> Iterable[Optional[torch.Tensor]]:
@@ -174,4 +196,70 @@ def custom_gemm(
         )
 
     # Return in the same format as general_gemm
-    return result, None, None, None
+    return _place_result(result, out, accumulate), None, None, None
+
+
+def custom_grouped_gemm(
+    A: Sequence[QuantizedTensorStorage],
+    B: Sequence[QuantizedTensorStorage],
+    out: Sequence[torch.Tensor],
+    quantization_params: Sequence[Optional[Quantizer]],
+    out_dtype: Optional[torch.dtype],  # pylint: disable=unused-argument
+    *,
+    m_splits: Sequence[int],
+    layout: str = "TN",
+    single_output: bool = False,
+    grad: bool = False,
+    accumulate: bool = False,
+    bias: Optional[Sequence[torch.Tensor]] = None,
+    use_bias: bool = False,
+) -> Iterable[Sequence[Optional[torch.Tensor]]]:
+    """Grouped GEMM as one ``custom_gemm`` per group.
+
+    The operand order and layouts are those of ``general_grouped_gemm``, so each group
+    runs exactly the GEMM that ``general_gemm`` would run for a single ``Linear``.
+    FPROP and DGRAD groups own ``m_splits[i]`` rows of the output: a row slice of
+    ``out[0]`` when ``single_output`` is set, ``out[i]`` otherwise. WGRAD groups write
+    ``out[i]``. As in ``general_grouped_gemm``, results take the dtype of the output
+    tensors (e.g. fp32 ``main_grad``), not ``out_dtype``.
+    """
+    num_groups = len(m_splits)
+    if len(A) != num_groups or len(B) != num_groups:
+        raise ValueError(
+            f"Expected {num_groups} operands per side for m_splits, got {len(A)} and {len(B)}"
+        )
+    if use_bias:
+        if grad:
+            raise NotImplementedError("Custom grouped GEMM does not compute bias gradients")
+        if bias is None or len(bias) != num_groups:
+            raise ValueError(
+                f"Expected {num_groups} biases, got {0 if bias is None else len(bias)}"
+            )
+    is_wgrad = grad and layout == "NT"
+    if single_output and (is_wgrad or len(out) != 1):
+        raise ValueError("single_output requires a single FPROP or DGRAD output tensor")
+    if not single_output and len(out) != num_groups:
+        raise ValueError(f"Expected {num_groups} output tensors, got {len(out)}")
+
+    row_offset = 0
+    for i, rows in enumerate(m_splits):
+        dst = out[0][row_offset : row_offset + rows] if single_output else out[i]
+        row_offset += rows
+        if rows == 0:
+            # An empty group contributes nothing; a weight gradient is still zero.
+            if is_wgrad and not accumulate:
+                dst.zero_()
+            continue
+        custom_gemm(
+            A[i],
+            B[i],
+            None,
+            dst.dtype,
+            quantization_params[i] if quantization_params is not None else None,
+            accumulate=accumulate,
+            layout=layout,
+            out=dst,
+            bias=bias[i] if use_bias else None,
+            grad=grad,
+        )
+    return out, [None] * num_groups, None
