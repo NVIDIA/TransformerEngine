@@ -1828,6 +1828,50 @@ class TestFusedAdamStochasticRounding:
         assert torch.equal(r1, r2)
         assert not torch.equal(p1, p3)
 
+    @pytest.mark.parametrize(
+        "param_dtype,master_weights,store_remainders",
+        [
+            (torch.bfloat16, True, True),
+            (torch.bfloat16, False, False),
+            (torch.float16, True, False),
+        ],
+    )
+    def test_unaligned_and_odd_sizes(self, param_dtype, master_weights, store_remainders):
+        # Exercises full vectorized tiles + odd scalar tail (n=7000) and unaligned views ([1:4097]).
+        torch.cuda.manual_seed(123)
+        lr = 1e-4
+        odd_p = nn.Parameter(torch.ones(7000, dtype=param_dtype, device="cuda"))
+        odd_p.decoupled_grad = torch.ones(7000, dtype=torch.float32, device="cuda")
+
+        base_buf = torch.ones(4098, dtype=param_dtype, device="cuda")
+        unaligned_p = nn.Parameter(base_buf[1:4097])
+        unaligned_p.decoupled_grad = torch.ones(4096, dtype=torch.float32, device="cuda")
+
+        opt = te.optimizers.FusedAdam(
+            [odd_p, unaligned_p],
+            lr=lr,
+            weight_decay=0.0,
+            master_weights=master_weights,
+            use_decoupled_grad=True,
+            store_param_remainders=store_remainders,
+            stochastic_rounding=True,
+        )
+        opt.step()
+
+        expected = 1.0 - lr
+        for p in (odd_p, unaligned_p):
+            assert abs(p.float().mean().item() - expected) < 5e-4
+            if store_remainders:
+                rec = self._reconstruct_sr_master(p, opt.state[p]["master_param"])
+                torch.testing.assert_close(
+                    rec, torch.full_like(rec, expected), rtol=0.0, atol=2e-6
+                )
+            elif master_weights:
+                master = opt.state[p]["master_param"]
+                torch.testing.assert_close(
+                    master, torch.full_like(master, expected), rtol=0.0, atol=1e-7
+                )
+
     def test_fp16_subnormal_and_satfinite_edges(self):
         # Verify unbiased FP16 subnormal & underflow-to-zero SR plus satfinite saturation >= 65504.
         n = 262144

@@ -741,16 +741,42 @@ class FusedAdam(torch.optim.Optimizer):
             has_bf16 = False
             quantized_params_to_update = []
 
-            for p in group["params"]:
-                state = self.state[p]
+            param_cls = torch.nn.Parameter
+            tensor_cls = torch.Tensor
+            state_dict = self.state
+            use_decoupled_grad = self.use_decoupled_grad
+            store_remainders_cfg = self.store_param_remainders
+            master_weights = self.master_weights
+            fuse_unscale = self.fuse_unscale
+            name_to_dtype_map = self.name_to_dtype_map
+            scales_dict = self._scales
+            exp_avg_dtype = name_to_dtype_map["exp_avg"]
+            exp_avg_sq_dtype = name_to_dtype_map["exp_avg_sq"]
+            master_param_dtype = name_to_dtype_map["master_param"]
+            exp_avg_direct = exp_avg_dtype == torch.float32 or (
+                fuse_unscale and exp_avg_dtype == torch.bfloat16
+            )
+            exp_avg_sq_direct = exp_avg_sq_dtype == torch.float32 or (
+                fuse_unscale and exp_avg_sq_dtype == torch.bfloat16
+            )
+            master_direct_fp32 = master_param_dtype == torch.float32
 
-                store_param_remainders = self.store_param_remainders and p.dtype == torch.bfloat16
+            all_states_direct = (
+                exp_avg_direct
+                and exp_avg_sq_direct
+                and (not master_weights or master_direct_fp32)
+            )
+
+            for p in group["params"]:
+                state = state_dict[p]
+                p_dtype = p.dtype
+                store_param_remainders = store_remainders_cfg and p_dtype == torch.bfloat16
 
                 # State initialization
                 if len(state) == 0:
                     self.initialize_state(p, store_param_remainders)
 
-                if self.use_decoupled_grad:
+                if use_decoupled_grad:
                     p_grad = p.decoupled_grad if hasattr(p, "decoupled_grad") else None
                 else:
                     p_grad = p.grad
@@ -760,113 +786,221 @@ class FusedAdam(torch.optim.Optimizer):
                 if p_grad.data.is_sparse:
                     raise RuntimeError("FusedAdam does not support sparse gradients.")
 
+                # Fast path for standard nn.Parameter with direct (FP32 / fused-BF16 / int16-rem)
+                # optimizer states: avoids per-param unscaled_state dict allocation and repeated
+                # isinstance checks while still verifying DTensor parity and state dtypes.
+                is_plain_param = type(p) is param_cls
+                if is_plain_param and all_states_direct and type(p_grad) is tensor_cls:
+                    m_tensor = state["exp_avg"]
+                    v_tensor = state["exp_avg_sq"]
+                    if type(m_tensor) is not tensor_cls:
+                        assert not isinstance(m_tensor, DTensor), (
+                            f"[FusedAdam DTensor Disparity] Parameter {p} and"
+                            f" exp_avg {m_tensor} do not match!"
+                        )
+                    if type(v_tensor) is not tensor_cls:
+                        assert not isinstance(v_tensor, DTensor), (
+                            f"[FusedAdam DTensor Disparity] Parameter {p} and"
+                            f" exp_avg_sq {v_tensor} do not match!"
+                        )
+                    assert m_tensor.dtype == exp_avg_dtype
+                    assert v_tensor.dtype == exp_avg_sq_dtype
+
+                    if p_dtype == torch.bfloat16:
+                        has_bf16 = True
+                        p_f16_model.append(p.data)
+                        if master_weights:
+                            master_tensor = state["master_param"]
+                            if type(master_tensor) is not tensor_cls:
+                                assert not isinstance(master_tensor, DTensor), (
+                                    f"[FusedAdam DTensor Disparity] Parameter {p} and"
+                                    f" master_param {master_tensor} do not match!"
+                                )
+                            assert master_tensor.dtype == (
+                                torch.int16 if store_param_remainders else torch.float32
+                            )
+                            p_main_of_f16_model.append(master_tensor.data)
+                        g_of_f16_model.append(p_grad.data)
+                        m_of_f16_model.append(m_tensor)
+                        v_of_f16_model.append(v_tensor)
+                    elif p_dtype == torch.float16:
+                        has_fp16 = True
+                        p_f16_model.append(p.data)
+                        if master_weights:
+                            master_tensor = state["master_param"]
+                            if type(master_tensor) is not tensor_cls:
+                                assert not isinstance(master_tensor, DTensor), (
+                                    f"[FusedAdam DTensor Disparity] Parameter {p} and"
+                                    f" master_param {master_tensor} do not match!"
+                                )
+                            assert master_tensor.dtype == torch.float32
+                            p_main_of_f16_model.append(master_tensor.data)
+                        g_of_f16_model.append(p_grad.data)
+                        m_of_f16_model.append(m_tensor)
+                        v_of_f16_model.append(v_tensor)
+                    elif p_dtype == torch.float32:
+                        p_f32_model.append(p.data)
+                        g_of_f32_model.append(p_grad.data)
+                        m_of_f32_model.append(m_tensor)
+                        v_of_f32_model.append(v_tensor)
+                    else:
+                        raise RuntimeError(
+                            "FusedAdam only support model weights in fp32, fp16, bf16 and fp8"
+                        )
+                    continue
+
                 # Validate parameter, gradient, and state DTensor parity for the step.
-                dtensor_param = isinstance(p, DTensor)
-                assert dtensor_param == isinstance(p_grad, DTensor), (
+                dtensor_param = False if is_plain_param else isinstance(p, DTensor)
+                dtensor_grad = False if type(p_grad) is tensor_cls else isinstance(p_grad, DTensor)
+                assert dtensor_param == dtensor_grad, (
                     f"[FusedAdam DTensor Disparity] Parameter {p} and Gradient {p_grad} do not"
                     " match!"
                 )
-                for name in ["exp_avg", "exp_avg_sq", "master_param"]:
-                    if name in state:
-                        assert dtensor_param == isinstance(state[name], DTensor), (
-                            f"[FusedAdam DTensor Disparity] Parameter {p} and"
-                            f" {name} {state[name]} do not match!"
-                        )
 
-                # Unscaling
+                # Unscaling (fast-path plain FP32 / fused-BF16 / int16-remainder states without
+                # repeated state dict hashing or unused scaling-list appends).
                 unscaled_state = {}
-                for name in ["exp_avg", "exp_avg_sq", "master_param"]:
-                    if name in state:
-                        state_tensor = state[name]
-                        if isinstance(state_tensor, DTensor):
-                            state_tensor = state_tensor._local_tensor
-                        if name == "master_param" and store_param_remainders:
-                            unscaled_state[name] = state_tensor
-                            assert unscaled_state[name].dtype == torch.int16
-                        else:
-                            unscaled = self.get_unscaled_state(
-                                p, name, skip_unscale=self.fuse_unscale
-                            )
-                            unscaled_state[name] = unscaled
-                        if self.name_to_dtype_map[name] != torch.float32:
-                            unscaled_lists[name].append(unscaled)
-                            scaled_lists[name].append(state_tensor)
-                            state_scales[name].append(self._scales[p][name])
-                local_p = p._local_tensor if isinstance(p, DTensor) else p
-                # Only delayed-scaling Float8Tensor uses the fused FP8 Adam kernel.
-                # Everything else (MXFP8/NVFP4/blockwise, current-scaling Float8) goes
-                # through the FP32 master + requantize path. A fused Adam+requantize
-                # kernel (like multi_tensor_adam_fp8 for delayed-scaling Float8Tensor)
-                # would avoid the FP32 round-trip in that path.
-                if isinstance(local_p, Float8Tensor) and isinstance(
-                    local_p._quantizer, Float8Quantizer
+                for name, expected_dtype, is_direct in (
+                    ("exp_avg", exp_avg_dtype, exp_avg_direct),
+                    ("exp_avg_sq", exp_avg_sq_dtype, exp_avg_sq_direct),
+                    ("master_param", master_param_dtype, master_direct_fp32),
                 ):
-                    out_dtype = local_p._fp8_dtype
-                    p_fp8_model.append(local_p._data.data)
-                    scale, amax, scale_inv = get_fp8_meta(local_p)
-                    scales.append(scale)
-                    amaxes.append(amax)
-                    scale_invs.append(scale_inv)
-                    if self.master_weights:
-                        p_main_of_fp8_model.append(unscaled_state["master_param"].data)
-                    g_of_fp8_model.append(p_grad.data)
-                    m_of_fp8_model.append(unscaled_state["exp_avg"])
-                    v_of_fp8_model.append(unscaled_state["exp_avg_sq"])
-                elif isinstance(local_p, QuantizedTensor):
-                    if not self.master_weights:
+                    if name not in state:
+                        continue
+                    state_tensor = state[name]
+                    is_dtensor_state = (
+                        False
+                        if type(state_tensor) is tensor_cls
+                        else isinstance(state_tensor, DTensor)
+                    )
+                    assert dtensor_param == is_dtensor_state, (
+                        f"[FusedAdam DTensor Disparity] Parameter {p} and"
+                        f" {name} {state_tensor} do not match!"
+                    )
+                    if is_dtensor_state:
+                        state_tensor = state_tensor._local_tensor
+                    if name == "master_param" and store_param_remainders:
+                        assert state_tensor.dtype == torch.int16
+                        unscaled_state[name] = state_tensor
+                    elif is_direct:
+                        assert state_tensor.dtype == expected_dtype
+                        unscaled_state[name] = state_tensor
+                    else:
+                        unscaled = self.get_unscaled_state(p, name, skip_unscale=fuse_unscale)
+                        unscaled_state[name] = unscaled
+                        unscaled_lists[name].append(unscaled)
+                        scaled_lists[name].append(state_tensor)
+                        state_scales[name].append(scales_dict[p][name])
+
+                if is_plain_param:
+                    if p_dtype == torch.bfloat16:
+                        has_bf16 = True
+                        p_f16_model.append(p.data)
+                        if master_weights:
+                            p_main_of_f16_model.append(unscaled_state["master_param"].data)
+                        g_of_f16_model.append(p_grad.data)
+                        m_of_f16_model.append(unscaled_state["exp_avg"])
+                        v_of_f16_model.append(unscaled_state["exp_avg_sq"])
+                    elif p_dtype == torch.float16:
+                        has_fp16 = True
+                        p_f16_model.append(p.data)
+                        if master_weights:
+                            p_main_of_f16_model.append(unscaled_state["master_param"].data)
+                        g_of_f16_model.append(p_grad.data)
+                        m_of_f16_model.append(unscaled_state["exp_avg"])
+                        v_of_f16_model.append(unscaled_state["exp_avg_sq"])
+                    elif p_dtype == torch.float32:
+                        p_f32_model.append(p.data)
+                        g_of_f32_model.append(p_grad.data)
+                        m_of_f32_model.append(unscaled_state["exp_avg"])
+                        v_of_f32_model.append(unscaled_state["exp_avg_sq"])
+                    else:
                         raise RuntimeError(
-                            "FusedAdam without master_weights does not support "
-                            f"{type(local_p).__name__} parameters. Use master_weights=True."
+                            "FusedAdam only support model weights in fp32, fp16, bf16 and fp8"
                         )
-                    # Gradients may be BF16/FP16 from the backward pass — cast to FP32
-                    # to match the FP32 Adam kernel expectations.
-                    p_f32_model.append(unscaled_state["master_param"].data)
-                    g_of_f32_model.append(p_grad.data.float())
-                    m_of_f32_model.append(unscaled_state["exp_avg"])
-                    v_of_f32_model.append(unscaled_state["exp_avg_sq"])
-                    quantized_params_to_update.append((p, unscaled_state["master_param"]))
-                elif p.dtype in [torch.float16, torch.bfloat16]:
-                    has_fp16 = has_fp16 or p.dtype == torch.float16
-                    has_bf16 = has_bf16 or p.dtype == torch.bfloat16
-                    p_f16_model.append(p.data)
-                    if self.master_weights:
-                        p_main_of_f16_model.append(unscaled_state["master_param"].data)
-                    g_of_f16_model.append(p_grad.data)
-                    m_of_f16_model.append(unscaled_state["exp_avg"])
-                    v_of_f16_model.append(unscaled_state["exp_avg_sq"])
-                elif p.dtype == torch.float32:
-                    p_f32_model.append(p.data)
-                    g_of_f32_model.append(p_grad.data)
-                    m_of_f32_model.append(unscaled_state["exp_avg"])
-                    v_of_f32_model.append(unscaled_state["exp_avg_sq"])
                 else:
-                    raise RuntimeError(
-                        "FusedAdam only support model weights in fp32, fp16, bf16 and fp8"
-                    )
-
-                if self.capturable and len(p_fp8_model) > 0:
-                    raise RuntimeError(
-                        "FusedAdam does not support FP8 model weights with capturable=True."
-                    )
-
-                if self.capturable and len(quantized_params_to_update) > 0:
-                    raise RuntimeError(
-                        "FusedAdam does not support block-scaling quantized weights "
-                        "with capturable=True. The post-step quantize_() writeback "
-                        "cannot be captured in a CUDA graph."
-                    )
-
-                if has_fp16 and has_bf16:
-                    if self.store_param_remainders:
+                    local_p = p._local_tensor if dtensor_param else p
+                    # Only delayed-scaling Float8Tensor uses the fused FP8 Adam kernel.
+                    # Everything else (MXFP8/NVFP4/blockwise, current-scaling Float8) goes
+                    # through the FP32 master + requantize path. A fused Adam+requantize
+                    # kernel (like multi_tensor_adam_fp8 for delayed-scaling Float8Tensor)
+                    # would avoid the FP32 round-trip in that path.
+                    if isinstance(local_p, Float8Tensor) and isinstance(
+                        local_p._quantizer, Float8Quantizer
+                    ):
+                        out_dtype = local_p._fp8_dtype
+                        p_fp8_model.append(local_p._data.data)
+                        scale, amax, scale_inv = get_fp8_meta(local_p)
+                        scales.append(scale)
+                        amaxes.append(amax)
+                        scale_invs.append(scale_inv)
+                        if master_weights:
+                            p_main_of_fp8_model.append(unscaled_state["master_param"].data)
+                        g_of_fp8_model.append(p_grad.data)
+                        m_of_fp8_model.append(unscaled_state["exp_avg"])
+                        v_of_fp8_model.append(unscaled_state["exp_avg_sq"])
+                    elif isinstance(local_p, QuantizedTensor):
+                        if not master_weights:
+                            raise RuntimeError(
+                                "FusedAdam without master_weights does not support "
+                                f"{type(local_p).__name__} parameters. Use master_weights=True."
+                            )
+                        # Gradients may be BF16/FP16 from the backward pass — cast to FP32
+                        # to match the FP32 Adam kernel expectations.
+                        p_f32_model.append(unscaled_state["master_param"].data)
+                        g_of_f32_model.append(p_grad.data.float())
+                        m_of_f32_model.append(unscaled_state["exp_avg"])
+                        v_of_f32_model.append(unscaled_state["exp_avg_sq"])
+                        quantized_params_to_update.append((p, unscaled_state["master_param"]))
+                    elif p_dtype == torch.bfloat16:
+                        has_bf16 = True
+                        p_f16_model.append(p.data)
+                        if master_weights:
+                            p_main_of_f16_model.append(unscaled_state["master_param"].data)
+                        g_of_f16_model.append(p_grad.data)
+                        m_of_f16_model.append(unscaled_state["exp_avg"])
+                        v_of_f16_model.append(unscaled_state["exp_avg_sq"])
+                    elif p_dtype == torch.float16:
+                        has_fp16 = True
+                        p_f16_model.append(p.data)
+                        if master_weights:
+                            p_main_of_f16_model.append(unscaled_state["master_param"].data)
+                        g_of_f16_model.append(p_grad.data)
+                        m_of_f16_model.append(unscaled_state["exp_avg"])
+                        v_of_f16_model.append(unscaled_state["exp_avg_sq"])
+                    elif p_dtype == torch.float32:
+                        p_f32_model.append(p.data)
+                        g_of_f32_model.append(p_grad.data)
+                        m_of_f32_model.append(unscaled_state["exp_avg"])
+                        v_of_f32_model.append(unscaled_state["exp_avg_sq"])
+                    else:
                         raise RuntimeError(
-                            "FusedAdam doesn't support a mix of FP16/BF16 weights + Store param"
-                            " remainder."
+                            "FusedAdam only support model weights in fp32, fp16, bf16 and fp8"
                         )
 
-                    # simple to add support for this, but not needed for now
+            if self.capturable and len(p_fp8_model) > 0:
+                raise RuntimeError(
+                    "FusedAdam does not support FP8 model weights with capturable=True."
+                )
+
+            if self.capturable and len(quantized_params_to_update) > 0:
+                raise RuntimeError(
+                    "FusedAdam does not support block-scaling quantized weights "
+                    "with capturable=True. The post-step quantize_() writeback "
+                    "cannot be captured in a CUDA graph."
+                )
+
+            if has_fp16 and has_bf16:
+                if self.store_param_remainders:
                     raise RuntimeError(
-                        "FusedAdam does not support a mix of float16 and bfloat16 model weights."
+                        "FusedAdam doesn't support a mix of FP16/BF16 weights + Store param"
+                        " remainder."
                     )
+
+                # simple to add support for this, but not needed for now
+                raise RuntimeError(
+                    "FusedAdam does not support a mix of float16 and bfloat16 model weights."
+                )
 
             def apply_multi_tensor_adam(adam_func, tensor_lists, inv_scale=None, out_dtype=None):
                 # Closures defined in a loop can have unexpected
