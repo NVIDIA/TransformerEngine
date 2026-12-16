@@ -1077,12 +1077,19 @@ def _test_layernorm_mlp(set_parallel_mode=None, sequence_parallel=False, **kwarg
         model_single_node, model_distributed, input_single_node, input_distributed
     )
 
+    extra_losses = (0, 0)
     if "return_layernorm_output" in kwargs:
         output_single_node, norm_s = output_single_node
         output_distributed, norm_d = output_distributed
-        if sequence_parallel and not kwargs.get("return_layernorm_output_gathered", False):
-            norm_d = _gather(norm_d)
-        _check_outputs(norm_s, norm_d)
+        norm_d_total = norm_d
+        if sequence_parallel:
+            if kwargs.get("return_layernorm_output_gathered", False):
+                # Consume this rank's sequence chunk, as a sequence-parallel layer would
+                norm_d = torch.chunk(norm_d_total, WORLD_SIZE)[WORLD_RANK]
+            else:
+                norm_d_total = _gather(norm_d)
+        _check_outputs(norm_s, norm_d_total)
+        extra_losses = _returned_tensor_losses(norm_s, norm_d, "column", sequence_parallel)
 
     if "return_bias" in kwargs:
         output_single_node, bias_s = output_single_node
@@ -1093,7 +1100,7 @@ def _test_layernorm_mlp(set_parallel_mode=None, sequence_parallel=False, **kwarg
         output_distributed = _gather(output_distributed)
 
     # Compute loss and backpropagate
-    _loss_backward(output_single_node, output_distributed)
+    _loss_backward(output_single_node, output_distributed, extra_losses)
 
     if "delay_wgrad_compute" in kwargs:
         _loss_backward_dw(model_single_node, model_distributed)
@@ -1109,6 +1116,9 @@ def _test_layernorm_mlp(set_parallel_mode=None, sequence_parallel=False, **kwarg
             main_grad_check=("fuse_wgrad_accumulation" in kwargs),
         )
 
+    if "return_layernorm_output" in kwargs:
+        _check_input_grads(input_single_node, input_distributed, "column", sequence_parallel)
+
 
 def test_layernorm_mlp():
     kwargs_list = [
@@ -1123,6 +1133,7 @@ def test_layernorm_mlp():
         {"fuse_wgrad_accumulation": True},
         {"return_bias": True},
         {"return_layernorm_output": True},
+        {"return_layernorm_output": True, "return_layernorm_output_gathered": True},
         {"delay_wgrad_compute": True},
         {"checkpoint": True},
     ]

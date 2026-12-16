@@ -785,9 +785,11 @@ def _layernorm_linear_setup_ctx(
     bwd_args.zero_centered_gamma = fwd_args.zero_centered_gamma
     bwd_args.bwd_ln_sm_margin = fwd_args.bwd_ln_sm_margin
     bwd_args.return_layernorm_output = fwd_args.return_layernorm_output
-    # Norm output is only gathered when the GEMM input is all-gathered
+    # Whether the returned norm output is all-gathered, which is only done
+    # when the GEMM input is all-gathered
     bwd_args.return_layernorm_output_gathered = (
-        fwd_args.return_layernorm_output_gathered
+        fwd_args.return_layernorm_output
+        and fwd_args.return_layernorm_output_gathered
         and fwd_args.parallel_mode == "column"
         and fwd_args.sequence_parallel
     )
@@ -1155,8 +1157,8 @@ def _layernorm_linear_backward_impl(
 
         # The gradient w.r.t. a gathered norm output must be reduce-scattered
         # like dgrad, so the dgrad GEMM adds it to its output. If the GEMM
-        # cannot, because of comm+GEMM overlap or quantized output, it is
-        # reduce-scattered separately.
+        # cannot, because of comm+GEMM overlap, quantized output or a dtype
+        # mismatch, it is reduce-scattered separately.
         grad_ln_out = args.grad_ln_out
         grad_ln_out_work = None
         dgrad_includes_grad_ln_out = (
