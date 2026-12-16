@@ -99,7 +99,8 @@ def device_smem_per_cta(ctas_per_sm: int) -> int:
         cudart.cudaDeviceGetAttribute(attr.cudaDevAttrReservedSharedMemoryPerBlock, device)
     )
     # Each CTA then takes per_sm // ctas_per_sm, so no more than ctas_per_sm fit.
-    return per_sm // ctas_per_sm - reserved_per_cta
+    smem_per_cta = per_sm // ctas_per_sm - reserved_per_cta
+    return smem_per_cta
 
 
 @functools.lru_cache(maxsize=None)
