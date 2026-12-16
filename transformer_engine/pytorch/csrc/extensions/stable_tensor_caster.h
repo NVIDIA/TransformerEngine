@@ -12,6 +12,7 @@
 #ifdef NVTE_WITH_TORCH_STABLE
 
 #include <pybind11/pybind11.h>
+#include <torch/csrc/stable/pyobject.h>
 
 #include "../torch_stable.h"
 

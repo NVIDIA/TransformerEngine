@@ -12,7 +12,6 @@
 #ifdef NVTE_WITH_TORCH_STABLE
 #include <torch/csrc/stable/accelerator.h>
 #include <torch/csrc/stable/ops.h>
-#include <torch/csrc/stable/pyobject.h>
 #include <torch/csrc/stable/tensor.h>
 #else
 #include <ATen/ATen.h>

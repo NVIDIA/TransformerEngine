@@ -4,11 +4,11 @@
  * See LICENSE for license information.
  ************************************************************************/
 
-#include <string>
+#include "recipe.h"
 
-#include "../extensions.h"
-#include "../torch_stable.h"
-#include "transformer_engine/transformer_engine.h"
+#include <transformer_engine/recipe.h>
+
+#include "../torch_tensor.h"
 
 namespace transformer_engine::pytorch {
 

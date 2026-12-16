@@ -59,12 +59,15 @@ fp4_available, reason_for_no_fp4 = te.is_nvfp4_available(return_reason=True)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.parametrize("tensor_kind", ["tensor", "parameter", "subclass"])
-def test_compute_amax(dtype, transpose, tensor_kind):
-    tensor = torch.randn(16, 32, dtype=dtype, device="cuda")
-    if transpose:
-        tensor = tensor.t()
+def test_compute_amax(dtype, strided, tensor_kind):
+    tensor = torch.ones(16, 32, dtype=dtype, device="cuda")
+    if strided:
+        # A flat read would include the larger values outside the view.
+        tensor[:, 1::2] = 100
+        tensor = tensor[:, ::2]
+    tensor[-1, -1] = -7
     expected = tensor.abs().max().float().reshape(1)
     if tensor_kind == "parameter":
         tensor = torch.nn.Parameter(tensor)
