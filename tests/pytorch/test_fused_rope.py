@@ -670,3 +670,151 @@ def test_mla_rope_kv(monkeypatch):
     ref_grads = torch.autograd.grad((ref_key, ref_value), (ref_kv, ref_pos), gradients)
     for actual, expected in zip((key, value, *actual_grads), (ref_key, ref_value, *ref_grads)):
         torch.testing.assert_close(actual, expected, atol=0.03125, rtol=0.02)
+
+
+@pytest.mark.skipif(_triton_rope_module() is None, reason="DSA/MLA RoPE requires Triton")
+def test_dsa_mla_rope_int64_token_offsets():
+    """Verify all four DSA/MLA RoPE Triton kernels avoid signed int32 overflow at >= 2^31 offsets."""
+    if not torch.cuda.is_available():
+        pytest.skip("Triton RoPE requires CUDA")
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 10 * (1 << 30):
+        pytest.skip("Need >= 10 GiB free CUDA memory for >= 2^31 element offset test")
+    kernels = _triton_rope_module()
+
+    half_elems = 1 << 31
+    stride_seq = 1 << 30
+    dim = 128
+    # Place base at slab[2^31:] so an int32 wrap of 2 * 2^30 -> -2^31 hits slab[0:dim] instead of
+    # faulting or silently hitting unrelated memory, while the true int64 offset hits slab[2^32:].
+    slab = torch.empty(2 * half_elems + 512, dtype=torch.bfloat16, device="cuda")
+    try:
+        view = torch.as_strided(slab[half_elems:], (3, 1, 1, dim), (stride_seq, stride_seq, dim, 1))
+        cos = torch.full((3, 64), -1.0, dtype=torch.bfloat16, device="cuda")
+        sin = torch.zeros((3, 64), dtype=torch.bfloat16, device="cuda")
+        pos_ids = torch.tensor([0, 1, 2], dtype=torch.int32, device="cuda")
+
+        # 1. _rotary_fwd_q_kernel and _rotary_bwd_q_kernel
+        slab[:dim].fill_(7.0)
+        slab[half_elems : half_elems + dim].fill_(2.0)
+        slab[half_elems + stride_seq : half_elems + stride_seq + dim].fill_(2.0)
+        slab[2 * half_elems : 2 * half_elems + dim].fill_(2.0)
+        kernels._rotary_fwd_q_kernel[(3, 1)](
+            view,
+            cos,
+            sin,
+            64,
+            64,
+            1,
+            1,
+            1,
+            None,
+            pos_ids,
+            stride_seq,
+            dim,
+            cos.stride(0),
+            sin.stride(0),
+            0,
+            1,
+            INVERSE=False,
+            REMOVE_INTERLEAVING=True,
+            BLOCK_H=1,
+        )
+        assert torch.all(slab[:dim] == 7.0)
+        assert torch.all(slab[2 * half_elems : 2 * half_elems + 64] == 2.0)
+        assert torch.all(slab[2 * half_elems + 64 : 2 * half_elems + dim] == -2.0)
+
+        kernels._rotary_bwd_q_kernel[(3, 1)](
+            view,
+            cos,
+            sin,
+            64,
+            64,
+            1,
+            1,
+            1,
+            None,
+            pos_ids,
+            stride_seq,
+            dim,
+            cos.stride(0),
+            sin.stride(0),
+            0,
+            1,
+            INVERSE=False,
+            REMOVE_INTERLEAVING=True,
+            BLOCK_H=1,
+        )
+        assert torch.all(slab[:dim] == 7.0)
+        assert torch.all(slab[2 * half_elems + 64 : 2 * half_elems + dim] == 2.0)
+
+        # 2. rotary_fwd_kv_kernel
+        k_pos_emb = torch.full((3, 1, 64), 5.0, dtype=torch.bfloat16, device="cuda")
+        o_key = torch.empty((3, 1, 1, 128), dtype=torch.bfloat16, device="cuda")
+        o_val = torch.empty((3, 1, 1, 64), dtype=torch.bfloat16, device="cuda")
+        kernels.rotary_fwd_kv_kernel.fn[(3, 1)](
+            view,
+            k_pos_emb,
+            o_key,
+            o_val,
+            cos,
+            sin,
+            64,
+            64,
+            64,
+            1,
+            1,
+            3,
+            None,
+            stride_seq,
+            dim,
+            k_pos_emb.stride(1),
+            o_key.stride(1),
+            o_key.stride(2),
+            o_val.stride(1),
+            o_val.stride(2),
+            0,
+            1,
+            BLOCK_H=1,
+        )
+        assert torch.all(o_val[2] == 2.0)
+        assert torch.all(o_key[2, :, :, :64] == 2.0)
+        assert torch.all(o_key[2, :, :, 64:] == -5.0)
+
+        # 3. rotary_bwd_kv_kernel
+        slab[2 * half_elems : 2 * half_elems + dim].fill_(9.0)
+        dk = torch.full((3, 1, 1, 128), 3.0, dtype=torch.bfloat16, device="cuda")
+        dv = torch.full((3, 1, 1, 64), 4.0, dtype=torch.bfloat16, device="cuda")
+        demb = torch.empty((3, 1, 64), dtype=torch.bfloat16, device="cuda")
+        kernels.rotary_bwd_kv_kernel.fn[(3, 1)](
+            dk,
+            dv,
+            view,
+            demb,
+            cos,
+            sin,
+            64,
+            64,
+            64,
+            1,
+            1,
+            3,
+            None,
+            dk.stride(1),
+            dk.stride(2),
+            dv.stride(1),
+            dv.stride(2),
+            stride_seq,
+            dim,
+            demb.stride(1),
+            0,
+            1,
+            BLOCK_H=1,
+        )
+        assert torch.all(slab[:dim] == 7.0)
+        assert torch.all(slab[2 * half_elems : 2 * half_elems + 64] == 3.0)
+        assert torch.all(slab[2 * half_elems + 64 : 2 * half_elems + dim] == 4.0)
+        assert torch.all(demb[2] == -3.0)
+    finally:
+        del slab
+        torch.cuda.empty_cache()
