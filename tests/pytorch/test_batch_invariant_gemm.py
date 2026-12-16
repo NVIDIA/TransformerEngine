@@ -150,6 +150,12 @@ def test_cuda_graph_replay(backend):
     assert torch.equal(captured.view(torch.int16), expected.view(torch.int16))
 
 
+def test_general_gemm_rejects_addend():
+    x, w = torch.ones(8, 8), torch.ones(8, 8)
+    with pytest.raises(ValueError, match="C addend"):
+        general_gemm(w, x, C=x, batch_invariant=True)
+
+
 def test_general_gemm_requires_bf16_cuda():
     with pytest.raises(ValueError, match="BF16"):
         general_gemm(torch.randn(8, 16), torch.randn(3, 16), batch_invariant=True)

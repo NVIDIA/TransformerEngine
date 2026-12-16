@@ -35,7 +35,7 @@ from ..tensor.storage.mxfp4_tensor_storage import MXFP4TensorStorage
 from ..tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
 from ..tensor.storage.nvfp4_tensor_storage import NVFP4TensorStorage
 from ..tensor.utils import is_custom
-from ..custom_recipes.gemm import custom_gemm
+from ..custom_recipes.gemm import custom_gemm, custom_grouped_gemm
 from ...debug.pytorch.debug_quantization import DebugQuantizedTensor, DebugQuantizer
 
 __all__ = [
@@ -244,10 +244,14 @@ def general_gemm(
     ub_type: tex.CommOverlapType = None,
     extra_output: Optional[torch.Tensor] = None,
     bulk_overlap: bool = False,
+    C: Optional[torch.Tensor] = None,
     *,
     batch_invariant: bool = False,
 ) -> Iterable[Optional[torch.Tensor]]:
     """Dispatch a GEMM, optionally selecting the cuDNN batch-invariant BF16 forward.
+
+    With ``accumulate=True``, the product is added to ``out``. Alternatively,
+    ``C`` is an addend with the output shape for ``out = alpha * A @ B + beta * C``.
 
     With ``batch_invariant=True``, use layout ``TN`` and pass weight ``A[N,K]``,
     input ``B[...,K]``, and optional bias ``[N]`` on the same CUDA device.
@@ -271,6 +275,8 @@ def general_gemm(
             raise ValueError("Batch-invariant GEMM requires dense BF16 operands")
         if gelu or gelu_in is not None or out is not None or accumulate:
             raise ValueError("Batch-invariant GEMM does not support GELU or output buffers")
+        if C is not None:
+            raise ValueError("Batch-invariant GEMM does not support a separate C addend")
         if alpha != 1.0 or beta not in (0.0, None):
             raise ValueError("Batch-invariant GEMM requires alpha=1 and beta=0")
         if ub is not None or ub_type is not None or extra_output is not None or bulk_overlap:
@@ -282,6 +288,8 @@ def general_gemm(
         return y.view(*B.shape[:-1], A.shape[0]), None, None, None
 
     assert layout in ("TN", "NN", "NT"), f"GEMM layout {layout} not supported."
+    if accumulate and C is not None:
+        raise ValueError("Pass either accumulate=True or C, not both.")
     transa = layout[0] == "T"
     transb = layout[1] == "T"
 
@@ -294,7 +302,7 @@ def general_gemm(
     B = _unwrap_tensor(B, "columnwise" if transb else "rowwise")
 
     alpha = validate_gemm_scale(alpha, True)
-    beta = validate_gemm_scale(beta, accumulate)
+    beta = validate_gemm_scale(beta, accumulate or C is not None)
     workspace = get_cublas_workspace(A.device.index, ub is not None, False)
 
     if ub_type is not None:
@@ -315,7 +323,7 @@ def general_gemm(
 
     # If A or B are custom tensors -> dispatch to quantizers's qgemm implementation
     if is_custom(A) or is_custom(B):
-        return custom_gemm(
+        out, *other_outputs = custom_gemm(
             A,
             B,
             workspace,
@@ -329,6 +337,9 @@ def general_gemm(
             bias,
             grad,
         )
+        if C is not None:
+            out.add_(C.reshape(out.shape), alpha=beta)
+        return out, *other_outputs
 
     _validate_native_gemm_output_quantizer(quantization_params)
 
@@ -350,7 +361,7 @@ def general_gemm(
         grad,  # grad
         workspace,
         workspace.shape[0],
-        accumulate,
+        accumulate or C is not None,
     )
     kwargs = {
         "comm_overlap": ub,
@@ -359,6 +370,7 @@ def general_gemm(
         "bulk_overlap": bulk_overlap,
         "alpha": alpha,
         "beta": beta,
+        "C": C,
     }
 
     if not _is_nvfp4_row_scaled_tensor(A) and not _is_nvfp4_row_scaled_tensor(B):
@@ -404,6 +416,7 @@ def general_gemm(
         gemm_args[14] = False  # accumulate after applying the outer scales
         gemm_kwargs = dict(kwargs)
         gemm_kwargs["beta"] = 0.0
+        gemm_kwargs["C"] = None  # added after applying the outer scales
         out, bias_grad, gelu_input, extra_output = tex.generic_gemm(*gemm_args, **gemm_kwargs)
         out_2d = out.reshape(-1, out.shape[-1])
 
@@ -425,6 +438,8 @@ def general_gemm(
         if bias is not None:
             assert not grad, "Row-scaled NVFP4 backward does not support fused bias gradient."
             out_2d.add_(bias.to(dtype=torch.float32))
+        if C is not None:
+            out_2d.add_(C.reshape(out_2d.shape), alpha=beta)
 
         if requested_out is not None:
             if accumulate:
@@ -546,6 +561,25 @@ def general_grouped_gemm(
     """
     TN layout Grouped GEMM with fp8 inputs.
     """
+    # Operand lists come from one recipe, so the first pair decides the dispatch.
+    if is_custom(A[0]) or is_custom(B[0]):
+        if gelu or D_dtype is not None:
+            raise NotImplementedError("Custom grouped GEMM supports neither GELU nor D_dtype")
+        return custom_grouped_gemm(
+            A,
+            B,
+            out,
+            quantization_params,
+            out_dtype,
+            m_splits=m_splits,
+            layout=layout,
+            single_output=single_output,
+            grad=grad,
+            accumulate=accumulate,
+            bias=bias,
+            use_bias=use_bias,
+        )
+
     num_gemms = len(A)
 
     transa = layout[0] == "T"

@@ -358,7 +358,7 @@ Error_Type EpPrepareFFI(cudaStream_t stream, EpInstanceState* ep_state, Buffer_T
                               .topk_idx_dtype = static_cast<NVTEDType>(config.topk_idx_dtype)};
   return ffi_guard("EP prepare failed: ", [&] {
     nvte_ep_prepare(handle_mem_.data(), topk_idx_.data(), recv_tokens_per_expert_.data(),
-                    total_recv_tokens_.data(), &layer_cfg, stream);
+                    total_recv_tokens_.data(), nullptr, &layer_cfg, stream);
   });
 }
 
