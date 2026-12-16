@@ -152,7 +152,8 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
                              CommOverlapCore *comm_overlap = nullptr,
                              std::optional<CommOverlapType> comm_type = std::nullopt,
                              MaybeTensor extra_output = std::nullopt, bool bulk_overlap = false,
-                             float alpha = 1.0f, std::optional<float> beta = std::nullopt);
+                             float alpha = 1.0f, std::optional<float> beta = std::nullopt,
+                             MaybeTensor C = std::nullopt);
 
 at::Tensor strided_batched_gemm(py::handle A, bool transa, int64_t batch_dim_a, py::handle B,
                                 bool transb, int64_t batch_dim_b, at::Tensor D, int64_t batch_dim_d,
