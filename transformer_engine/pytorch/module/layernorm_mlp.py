@@ -2437,9 +2437,7 @@ def _layernorm_mlp_backward_fake(
         )
     fc2_bias_grad = None
     fp8_bwd = args.fp8 and args.backward_override is None
-    if args.use_bias and (
-        args.fc2_weight_requires_grad or args.fc2_bias_requires_grad or fp8_bwd
-    ):
+    if args.use_bias and (args.fc2_weight_requires_grad or args.fc2_bias_requires_grad or fp8_bwd):
         fc2_bias_grad = TensorSpec(shape=(fc2_out_features,), dtype=out_dtype, device=device)
 
     return dgrad, dgamma, dbeta, fc1_wgrad, fc1_bias_grad, fc2_wgrad, fc2_bias_grad
