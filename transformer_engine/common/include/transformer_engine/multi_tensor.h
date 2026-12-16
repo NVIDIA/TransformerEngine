@@ -306,7 +306,8 @@ void nvte_multi_tensor_adam_flat_hparams(const float *lr, const float *beta1, co
  * arguments, the result is bitwise equal to nvte_multi_tensor_adam_flat_cuda.
  *
  * A table with learning rate 0, betas 1, bias corrections 1 and weight decay 0 leaves the FP32
- * parameters and moments unchanged for finite gradients (an exact no-op update).
+ * parameters and moments unchanged for finite gradients and a positive epsilon (an exact no-op
+ * update).
  *
  * \warning   This API is **experimental** and subject to change.
  *

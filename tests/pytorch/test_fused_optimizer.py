@@ -1325,8 +1325,8 @@ class TestMultiTensorAdamFlat:
     ]
     max_norm = 1.0
 
-    @pytest.mark.parametrize("grad_dtype", [torch.bfloat16, torch.float32])
-    @pytest.mark.parametrize("param_dtype", [torch.bfloat16, torch.float32, None])
+    @pytest.mark.parametrize("grad_dtype", [torch.bfloat16, torch.float16, torch.float32])
+    @pytest.mark.parametrize("param_dtype", [torch.bfloat16, torch.float16, torch.float32, None])
     @pytest.mark.parametrize("clip", [True, False])
     @pytest.mark.parametrize("adam_w_mode", [True, False])
     @pytest.mark.parametrize("misaligned", [False, True])
@@ -1463,6 +1463,28 @@ class TestMultiTensorAdamFlat:
                 mode=1,
             )
 
+    def test_rejects_cpu_buffers(self):
+        buf = torch.zeros(8, device="cuda")
+        cpu_segments = torch.tensor([[0, 8, 0]], dtype=torch.int64)
+        with pytest.raises(RuntimeError, match="device"):
+            multi_tensor_adam_flat(
+                buf,
+                None,
+                buf.clone(),
+                buf.clone(),
+                buf.clone(),
+                cpu_segments,
+                None,
+                lr=[1e-3],
+                beta1=[0.9],
+                beta2=[0.999],
+                epsilon=[1e-8],
+                weight_decay=[0.0],
+                step=[1],
+                bias_correction=[1],
+                mode=1,
+            )
+
 
 class TestMultiTensorAdamFlatCapturable:
     """multi_tensor_adam_flat_capturable is bitwise equal to multi_tensor_adam_flat.
@@ -1574,8 +1596,8 @@ class TestMultiTensorAdamFlatCapturable:
         noop = multi_tensor_adam_flat_hparams(**self._noop_hyperparams())
         assert torch.all(noop[3:5] == 1.0)
 
-    @pytest.mark.parametrize("grad_dtype", [torch.bfloat16, torch.float32])
-    @pytest.mark.parametrize("param_dtype", [torch.bfloat16, torch.float32, None])
+    @pytest.mark.parametrize("grad_dtype", [torch.bfloat16, torch.float16, torch.float32])
+    @pytest.mark.parametrize("param_dtype", [torch.bfloat16, torch.float16, torch.float32, None])
     @pytest.mark.parametrize("clip", [True, False])
     @pytest.mark.parametrize("adam_w_mode", [True, False])
     @pytest.mark.parametrize("misaligned", [False, True])
@@ -1669,6 +1691,19 @@ class TestMultiTensorAdamFlatCapturable:
             )
         with pytest.raises(RuntimeError, match="device"):
             multi_tensor_adam_flat_capturable(*args, torch.zeros(7, 1), 1)
+        cpu_segments = segments.cpu()
+        with pytest.raises(RuntimeError, match="device"):
+            multi_tensor_adam_flat_capturable(
+                buf,
+                None,
+                buf.clone(),
+                buf.clone(),
+                buf.clone(),
+                cpu_segments,
+                None,
+                torch.zeros(7, 1, device="cuda"),
+                1,
+            )
         with pytest.raises(RuntimeError, match="parameter groups"):
             multi_tensor_adam_flat_hparams(
                 lr=[1e-3] * 33,
