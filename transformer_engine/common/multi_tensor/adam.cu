@@ -1187,7 +1187,7 @@ struct AdamStochasticRoundingFunctor {
   static constexpr int kDepth = HAS_MASTER ? 5 : 4;
 
   __device__ __forceinline__ void operator()(index_t chunk_size, volatile int *noop_gmem,
-                                             TensorListPrefixMetadata<kDepth> &tl,
+                                             TensorListMetadata<kDepth> &tl,  // NOLINT(*)
                                              const float beta1, const float beta2,
                                              const float epsilon, const adamMode_t mode,
                                              const float decay,
@@ -1222,9 +1222,8 @@ struct AdamStochasticRoundingFunctor {
       lr = step_args.lr;
     }
 
-    index_t tensor_loc;
-    index_t chunk_idx;
-    tl.resolve_block(blockIdx.x, tensor_loc, chunk_idx);
+    index_t tensor_loc = tl.block_to_tensor[blockIdx.x];
+    index_t chunk_idx = tl.block_to_chunk[blockIdx.x];
     index_t n = tl.sizes[tensor_loc];
 
     GRAD_T *g = reinterpret_cast<GRAD_T *>(tl.addresses[0][tensor_loc]) + chunk_idx * chunk_size;
@@ -1433,7 +1432,7 @@ void dispatch_adam_sr_kernel(int chunk_size, const Tensor &noop_flag,
         g_type, g_in_type,
         TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
             moment_type, moment_in_type,
-            multi_tensor_apply_prefix<kDepth>(
+            multi_tensor_apply<kDepth>(
                 static_cast<index_t>(BLOCK_SIZE), static_cast<index_t>(chunk_size), noop_flag,
                 tensor_lists,
                 AdamStochasticRoundingFunctor<bf16, g_in_type, moment_in_type, index_t, true, true,
@@ -1446,7 +1445,7 @@ void dispatch_adam_sr_kernel(int chunk_size, const Tensor &noop_flag,
             g_type, g_in_type,
             TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
                 moment_type, moment_in_type,
-                multi_tensor_apply_prefix<kDepth>(
+                multi_tensor_apply<kDepth>(
                     static_cast<index_t>(BLOCK_SIZE), static_cast<index_t>(chunk_size), noop_flag,
                     tensor_lists,
                     AdamStochasticRoundingFunctor<p_in_type, g_in_type, moment_in_type, index_t,
