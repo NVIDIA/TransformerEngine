@@ -42,8 +42,8 @@ from ...utils import (
 )
 from .._common import (
     get_accumulate_flag_in_param,
+    get_main_grad_buffers_for_group,
     mark_wgrads_accumulated,
-    get_main_grad_from_param,
     is_quantized_tensor,
     maybe_autocast_dtype,
     maybe_dequantize,
@@ -1695,15 +1695,19 @@ class GroupedLinear(BasicOperation):
         if ctx.weight_requires_grad:
             weight_shape = (self.out_features, self.in_features)
             grouped_shape = (num_groups, *weight_shape)
+            main_grads = (
+                get_main_grad_buffers_for_group(
+                    weights, op_label="GroupedLinear", is_dist_weight=is_dist_weight
+                )
+                if self._accumulate_into_main_grad
+                else None
+            )
             if self.single_grouped_weight:
-                if self._accumulate_into_main_grad:
+                if main_grads is not None:
                     # Megatron-LM wgrad fusion: GEMM writes directly into
                     # ``main_grad`` (or ``grad_buffer()`` for distributed weights).
-                    main_grad = get_main_grad_from_param(
-                        weights[0], op_label="GroupedLinear", is_dist_weight=is_dist_weight
-                    )
                     main_grad = view_main_grad_as_grouped_buffer(
-                        main_grad, num_groups, weight_shape, label="GroupedLinear weight"
+                        main_grads[0], num_groups, weight_shape, label="GroupedLinear weight"
                     )
                     final_weight_grads[0] = main_grad
                     grad_weights = [main_grad[idx] for idx in range(num_groups)]
@@ -1714,13 +1718,8 @@ class GroupedLinear(BasicOperation):
                     )
                     grad_weights = [final_weight_grads[0][idx] for idx in range(num_groups)]
             else:
-                if self._accumulate_into_main_grad:
-                    grad_weights = [
-                        get_main_grad_from_param(
-                            w, op_label="GroupedLinear", is_dist_weight=is_dist_weight
-                        )
-                        for w in weights
-                    ]
+                if main_grads is not None:
+                    grad_weights = main_grads
                     accumulate_into_main_grad = get_accumulate_flag_in_param(weights[0])
                 else:
                     grad_weights_packed = torch.empty(
@@ -1983,17 +1982,21 @@ class GroupedLinear(BasicOperation):
         # Get the right wgrad buffers for grouped gemm.
         # Can be a GroupedTensor or list of tensors based on single_grouped_weight.
         if ctx.weight_requires_grad:
+            main_grads = (
+                get_main_grad_buffers_for_group(
+                    weights, op_label="GroupedLinear", is_dist_weight=is_dist_weight
+                )
+                if self._accumulate_into_main_grad
+                else None
+            )
             if self.single_grouped_weight:
-                if self._accumulate_into_main_grad:
+                if main_grads is not None:
                     # Main-grad fusion: GEMM writes directly into ``main_grad``
                     # (or ``grad_buffer()`` for distributed weights).
                     # ``overwrite_main_grad`` / distributed weights flip the GEMM's
                     # ``accumulate`` flag to False.
-                    main_grad = get_main_grad_from_param(
-                        weights[0], op_label="GroupedLinear", is_dist_weight=is_dist_weight
-                    )
                     main_grad = view_main_grad_as_grouped_buffer(
-                        main_grad, num_groups, weight_shape, label="GroupedLinear weight"
+                        main_grads[0], num_groups, weight_shape, label="GroupedLinear weight"
                     )
                     grouped_wgrad = GroupedTensor.make_grouped_tensor_from_rowwise_data(
                         num_tensors=num_groups,
@@ -2013,13 +2016,8 @@ class GroupedLinear(BasicOperation):
                 final_weight_grads[0] = grouped_wgrad.rowwise_data.view(num_groups, *weight_shape)
                 wgrad_output = grouped_wgrad
             else:
-                if self._accumulate_into_main_grad:
-                    final_weight_grads = [
-                        get_main_grad_from_param(
-                            w, op_label="GroupedLinear", is_dist_weight=is_dist_weight
-                        )
-                        for w in weights
-                    ]
+                if main_grads is not None:
+                    final_weight_grads = main_grads
                     accumulate_into_main_grad = get_accumulate_flag_in_param(weights[0])
                 else:
                     final_weight_grads = [

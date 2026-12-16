@@ -216,7 +216,6 @@ def get_main_grad_from_param(
     weight_param: torch.nn.Parameter,
     *,
     op_label: str = "",
-    is_dist_weight: Optional[bool] = None,
 ) -> torch.Tensor:
     """Return the destination buffer for a fused wgrad GEMM.
 
@@ -225,17 +224,13 @@ def get_main_grad_from_param(
     will write into:
     - Distributed weights (e.g. GTP / MoonEP): ``weight_param.grad_buffer()``
       (transient unsharded buffer reduced into ``main_grad`` during finalization).
-      Grouped callers whose leader carries ``is_distributed_weight`` while every
-      member binds ``grad_buffer()`` pass ``is_dist_weight=True``.
     - Megatron-FSDP (``__fsdp_param__``): refreshes ``weight_param.main_grad``
       from ``weight_param.get_main_grad()``.
     - Standard DDP: ``weight_param.main_grad``.
 
     Raises if the resolved buffer is missing or ``None``.
     """
-    if is_dist_weight is None:
-        is_dist_weight = is_distributed_weight(weight_param)
-    if is_dist_weight:
+    if is_distributed_weight(weight_param):
         grad_buffer_fn = getattr(weight_param, "grad_buffer", None)
         if callable(grad_buffer_fn):
             grad_buf = grad_buffer_fn()
@@ -256,6 +251,32 @@ def get_main_grad_from_param(
             "but weight parameter does not have a valid main_grad attribute"
         )
     return weight_param.main_grad
+
+
+def get_main_grad_buffers_for_group(
+    weights: list[torch.nn.Parameter],
+    *,
+    op_label: str = "",
+    is_dist_weight: Optional[bool] = None,
+) -> Optional[list[torch.Tensor]]:
+    """Return destination wgrad buffers for a weight group under ``accumulate_into_main_grad=True``.
+
+    For distributed weights, returns ``[w.grad_buffer() for w in weights]`` when every member
+    provides a callable ``grad_buffer()`` returning a tensor, or ``None`` to fall back to a
+    full-sized scratch allocation (e.g. for leader-only groups whose followers do not bind
+    ``grad_buffer()``). For non-distributed weights (DDP / Megatron-FSDP), delegates to
+    :func:`get_main_grad_from_param` for every member.
+    """
+    if is_dist_weight is None:
+        is_dist_weight = is_distributed_weight(weights[0])
+    if is_dist_weight:
+        if not all(callable(getattr(w, "grad_buffer", None)) for w in weights):
+            return None
+        grad_bufs = [w.grad_buffer() for w in weights]
+        if any(buf is None for buf in grad_bufs):
+            return None
+        return grad_bufs
+    return [get_main_grad_from_param(w, op_label=op_label) for w in weights]
 
 
 def get_accumulate_flag_in_param(weight_param: torch.nn.Parameter) -> bool:

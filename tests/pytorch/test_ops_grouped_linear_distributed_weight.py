@@ -378,3 +378,63 @@ def test_ops_grouped_linear_distributed_weight_uses_grad_buffer(
             rtol=1e-2,
             atol=1e-2,
         )
+
+
+@pytest.mark.parametrize("mode", ["follower_missing_grad_buffer", "grad_buffer_returns_none"])
+def test_ops_grouped_linear_distributed_weight_grad_buffer_fallback(mode):
+    """Under accumulate_into_main_grad=True, fall back to scratch wgrads in weight_grad_dtype
+    when followers lack grad_buffer() or grad_buffer() returns None.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.manual_seed(0)
+    num_gemms, in_f, out_f, total_tokens = 2, 32, 64, 16
+    dtype, device = torch.bfloat16, "cuda"
+
+    class _TrackingLeader(_FakeDistWeightPlain):
+        def grad_buffer(self):
+            self.grad_buffer_calls += 1
+            return None if mode == "grad_buffer_returns_none" else self.wgrad_scratch
+
+    op = te.ops.GroupedLinear(
+        num_gemms,
+        in_f,
+        out_f,
+        bias=False,
+        device=device,
+        dtype=dtype,
+        accumulate_into_main_grad=True,
+    )
+    reference = te.ops.GroupedLinear(num_gemms, in_f, out_f, bias=False, device=device, dtype=dtype)
+    reference.load_state_dict(op.state_dict())
+
+    leader = _make_fake_dist_leader(op, num_gemms, cls=_TrackingLeader)
+    leader.grad_buffer_calls = 0
+    leader.wgrad_scratch = torch.full((out_f, in_f), 1234.0, dtype=torch.float32, device=device)
+    for i in range(num_gemms):
+        w = getattr(op, f"weight{i}")
+        w.main_grad = torch.zeros((out_f, in_f), dtype=torch.float32, device=device)
+        w.grad_added_to_main_grad = False
+        if i > 0 and mode == "grad_buffer_returns_none":
+            w.grad_buffer = lambda: None
+
+    split_sizes = torch.full(
+        (num_gemms,), total_tokens // num_gemms, dtype=torch.int64, device=device
+    )
+    x = torch.randn(total_tokens, in_f, dtype=dtype, device=device, requires_grad=True)
+    ref_x = x.detach().clone().requires_grad_(True)
+
+    op(x, split_sizes).sum().backward()
+    reference(ref_x, split_sizes).sum().backward()
+
+    assert leader.calls["finalize"] == 1
+    assert set(leader.wgrad_dtypes) == {torch.float32}
+    if mode == "follower_missing_grad_buffer":
+        assert leader.grad_buffer_calls == 0
+    for i in range(num_gemms):
+        torch.testing.assert_close(
+            getattr(op, f"weight{i}").main_grad.to(dtype),
+            getattr(reference, f"weight{i}").grad,
+            rtol=1e-2,
+            atol=1e-2,
+        )
