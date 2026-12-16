@@ -1,54 +1,373 @@
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
-"""Pytest driver — spawns run_ep.py under torchrun and asserts the suite passed."""
+"""Launch each distributed EP configuration in a fresh torchrun invocation."""
 
+import ctypes
+import json
 import os
 import re
+import signal
 import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 
 import pytest
-import torch
 
-TEST_ROOT = Path(__file__).parent.resolve()
-WORKER = TEST_ROOT / "run_ep.py"
-LAUNCHER = TEST_ROOT / "run_test_ep.sh"
+WORKER = Path(__file__).resolve().with_name("run_ep.py")
+KILL_GRACE_S = 10
+PROBE_TIMEOUT_S = 300
+PR_SET_PDEATHSIG = 1
+PR_SET_CHILD_SUBREAPER = 36
 
 
-def _launcher_budget_s(per_pass_s: int) -> int:
-    """Return the timeout budget for the selected passes, in seconds."""
-    proc = subprocess.run(
-        ["bash", str(LAUNCHER)],
-        env={**os.environ, "TEST_TIMEOUT_S": str(per_pass_s), "NVTE_TEST_EP_PRINT_BUDGET": "1"},
-        capture_output=True,
-        text=True,
-        timeout=300,
-        check=False,
+@dataclass(frozen=True)
+class Case:
+    """Worker flags and optional overrides for one EP pass."""
+
+    name: str
+    zero_copy: bool = False
+    eager: bool = False
+    overflow: bool = False
+    mxfp8: bool = False
+    fused: bool = False
+    overlap: bool = False
+    overrides: dict = field(default_factory=dict)
+
+
+CASES = [
+    Case("default"),
+    Case("zero_copy", zero_copy=True),
+    Case("eager", eager=True),
+    Case("overflow", overflow=True),
+    Case("mxfp8", mxfp8=True),
+    Case("mxfp8_zero_copy", mxfp8=True, zero_copy=True),
+    Case("mxfp8_eager", mxfp8=True, eager=True),
+    Case("fused", fused=True),
+    Case("fused_overflow", fused=True, overflow=True),
+    Case("fused_mxfp8", fused=True, mxfp8=True),
+    Case("overlap", overlap=True, mxfp8=True),
+    Case("overlap_eager", overlap=True, mxfp8=True, eager=True),
+    Case("overlap_overflow", overlap=True, mxfp8=True, overflow=True),
+    Case(
+        "overlap_split",
+        overlap=True,
+        mxfp8=True,
+        overrides={"NVTE_EP_OVERLAP_CONFIG": "256", "NVTE_EP_COMM_SMS": "12,20,24,16"},
+    ),
+    Case(
+        "overlap_h1536",
+        overlap=True,
+        mxfp8=True,
+        overrides={"NVTE_EP_OVERLAP_CONFIG": "1024", "NVTE_EP_HIDDEN_DIM": "1536"},
+    ),
+    Case(
+        "overlap_deterministic",
+        overlap=True,
+        mxfp8=True,
+        overrides={
+            "NVTE_EP_DETERMINISTIC": "1",
+            "NVTE_EP_TEST_FILTER": "test_moe_overlap_op_bitwise",
+        },
+    ),
+    Case(
+        "overlap_sm_env",
+        overlap=True,
+        mxfp8=True,
+        overrides={
+            "NCCL_EP_DISPATCH_SMS": "16",
+            "NVTE_EP_TEST_FILTER": "test_moe_overlap_rejects_sm_env",
+        },
+    ),
+]
+CLASSIC_CASE = Case("classic_pg", overrides={"TORCH_DIST_USE_NCCL2": "0"})
+
+
+def _selected_cases():
+    return [CLASSIC_CASE] if os.environ.get("NVTE_TEST_EP_CLASSIC_PG") == "1" else CASES
+
+
+def _worker_env(case):
+    env = os.environ.copy()
+    env.update(
+        NVTE_EP_ZERO_COPY=str(int(case.zero_copy)),
+        NVTE_EP_EAGER=str(int(case.eager)),
+        NVTE_EP_OVERFLOW=str(int(case.overflow)),
+        NVTE_EP_MXFP8_PASS=str(int(case.mxfp8)),
+        NVTE_EP_FUSED_PREPARE_DISPATCH=str(int(case.fused)),
+        NVTE_EP_OVERLAP=str(int(case.overlap)),
+        **case.overrides,
     )
-    assert proc.returncode == 0, f"EP launcher budget probe failed (rc={proc.returncode})"
-    match = re.search(r"^EP_TEST_BUDGET_S=(\d+)$", proc.stdout, re.MULTILINE)
-    assert match, "EP launcher did not report its budget"
-    budget = int(match.group(1))
-    if budget == 0:
-        lines = proc.stdout.strip().splitlines()
-        pytest.skip(lines[0] if lines else "the EP launcher skipped itself")
-    return budget
-
-
-@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="EP requires >= 4 GPUs")
-def test_multi_process_ep():
-    """Launch the EP unit-test suite across all visible GPUs.
-
-    Per-pass timeout stays short so a hang on any rank surfaces fast; the outer
-    pytest budget is the sum of the per-pass timeouts the launcher selects.
-    """
-    per_pass_s = int(os.environ.get("NVTE_TEST_EP_TIMEOUT_S", "180"))
-    outer_s = _launcher_budget_s(per_pass_s) + 60
-    proc = subprocess.run(
-        ["bash", str(LAUNCHER)],
-        env={**os.environ, "KEEP_EP_LOGS": "1", "TEST_TIMEOUT_S": str(per_pass_s)},
-        timeout=outer_s,
-        check=False,
+    cache_dir = env.get("NCCL_EP_JIT_CACHE_DIR") or str(
+        Path(env.get("TMPDIR") or "/tmp") / f"nccl_ep_jit_cache_{os.getuid()}"
     )
-    assert proc.returncode == 0, f"EP test suite failed (rc={proc.returncode})"
+    Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    env["NCCL_EP_JIT_CACHE_DIR"] = cache_dir
+    return env
+
+
+def _timeout(case):
+    timeout = int(os.environ.get("NVTE_TEST_EP_TIMEOUT_S", "180"))
+    # The overlap passes compile CuTeDSL GEMMs on first use.
+    return max(timeout, 600) if case.overlap else timeout
+
+
+def _worker_command(ranks):
+    return [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        "--nnodes=1",
+        f"--nproc-per-node={ranks}",
+        str(WORKER),
+    ]
+
+
+def _probe(*command):
+    return subprocess.run(
+        command, capture_output=True, text=True, timeout=PROBE_TIMEOUT_S, check=False
+    )
+
+
+def _probe_output(result):
+    return f"exit {result.returncode}\n{result.stdout}{result.stderr}"
+
+
+@cache
+def _visible_devices():
+    result = _probe(
+        sys.executable,
+        "-c",
+        "import importlib.util, json, sys\n"
+        "if importlib.util.find_spec('torch') is None: sys.exit(3)\n"
+        "import torch\n"
+        "count = torch.cuda.device_count()\n"
+        "ranks = min(count, 8) if count >= 4 else 0\n"
+        "devices = [torch.cuda.get_device_properties(i) for i in range(ranks)]\n"
+        "print(json.dumps([count, [[d.major, str(d.uuid)] for d in devices]]))",
+    )
+    if result.returncode == 3:
+        pytest.skip("EP requires PyTorch with CUDA support")
+    assert result.returncode == 0, f"CUDA device probe failed ({_probe_output(result)})"
+    return json.loads(result.stdout)
+
+
+@cache
+def _has_nvlink(uuid):
+    gpu_id = uuid if uuid.startswith("GPU-") else f"GPU-{uuid}"
+    result = _probe("nvidia-smi", "nvlink", "--status", "-i", gpu_id)
+    # nvidia-smi can return a failure status for devices without NVLink support.
+    if result.returncode and "not supported" not in (result.stdout + result.stderr).lower():
+        pytest.fail(f"NVLink probe failed for {gpu_id} ({_probe_output(result)})")
+    return bool(re.search(r"Link [0-9]+:.*GB/s", result.stdout))
+
+
+def _rank_count(visible):
+    override = os.environ.get("NVTE_TEST_EP_NUM_RANKS")
+    if not override:
+        if visible < 4:
+            pytest.skip(f"EP requires at least 4 CUDA-visible GPUs (found {visible})")
+        return min(visible, 8)
+    try:
+        ranks = int(override)
+    except ValueError:
+        pytest.fail(f"NVTE_TEST_EP_NUM_RANKS must be an integer (got {override!r})")
+    if not 4 <= ranks <= visible:
+        pytest.fail(f"NVTE_TEST_EP_NUM_RANKS must be between 4 and {visible} (got {ranks})")
+    return min(ranks, 8)
+
+
+def _check_classic_pg():
+    result = _probe(
+        sys.executable,
+        "-c",
+        "import pathlib, sys, torch\n"
+        "header = 'include/torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp'\n"
+        "try: (pathlib.Path(torch.__file__).parent / header).stat()\n"
+        "except FileNotFoundError: sys.exit(3)",
+    )
+    if result.returncode == 3:
+        pytest.skip("This PyTorch build has no classic ProcessGroupNCCL")
+    assert (
+        result.returncode == 0
+    ), f"Classic ProcessGroupNCCL probe failed ({_probe_output(result)})"
+
+
+@cache
+def _overlap_probe():
+    try:
+        result = _probe(
+            sys.executable,
+            "-c",
+            "import transformer_engine.pytorch.ep as ep; print(int(ep._moe_overlap_available()))",
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, str(error)
+    if result.returncode == 0 and result.stdout.strip() in ("0", "1"):
+        return result.stdout.strip() == "1", None
+    return False, _probe_output(result)
+
+
+def _check_overlap():
+    available, error = _overlap_probe()
+    if error and (os.environ.get("NVTE_MOE_OVERLAP") or "0") != "0":
+        pytest.fail(f"Overlap availability probe failed with NVTE_MOE_OVERLAP enabled\n{error}")
+    if not available:
+        reason = "Overlapped MoE requires NVTE_MOE_OVERLAP=1, SM 10.x and cuDNN frontend >= 1.35.1"
+        pytest.skip(f"{reason}\nProbe failed: {error}" if error else reason)
+
+
+def _reap_children():
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return True
+        if pid == 0:
+            return False
+
+
+def _cleanup_children(worker, grace):
+    # The supervisor is a dedicated subreaper, so torchrun's orphaned rank sessions
+    # become its children even if torchrun exited before cleanup began.
+    terminated = set()
+    deadline = time.monotonic() + grace
+    if worker.returncode is None:
+        try:
+            os.killpg(worker.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        terminated.add(worker.pid)
+    while not _reap_children():
+        now = time.monotonic()
+        if now >= deadline + 1:
+            raise RuntimeError("EP worker processes survived SIGKILL")
+        children = Path("/proc/thread-self/children").read_text(encoding="ascii").split()
+        for pid in map(int, children):
+            if now >= deadline or pid not in terminated:
+                try:
+                    os.kill(pid, signal.SIGKILL if now >= deadline else signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                terminated.add(pid)
+        time.sleep(0.02)
+
+
+def _supervise(command, timeout, grace, parent_pid):
+    interrupted = False
+
+    def interrupt(_signum, _frame):
+        nonlocal interrupted
+        interrupted = True
+
+    signal.signal(signal.SIGTERM, interrupt)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if (
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0) != 0
+        or libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0
+    ):
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno))
+    # Check for parent death before the kernel armed the signal.
+    if interrupted or os.getppid() != parent_pid:
+        return 130
+
+    # Popen's context manager waits without a timeout when cleanup itself fails.
+    # pylint: disable-next=consider-using-with
+    worker = subprocess.Popen(command, start_new_session=True)
+    deadline = time.monotonic() + timeout if timeout else float("inf")
+    try:
+        while worker.poll() is None:
+            if interrupted:
+                print("EP launcher interrupted", flush=True)
+                return 130
+            if time.monotonic() >= deadline:
+                print(f"EP worker timed out after {timeout:g}s", flush=True)
+                return 124
+            time.sleep(0.02)
+        return worker.returncode if worker.returncode >= 0 else 128 - worker.returncode
+    finally:
+        try:
+            _cleanup_children(worker, grace)
+        finally:
+            # Cleanup may have reaped the worker while terminating its descendants.
+            worker.poll()
+
+
+def _run_worker(command, env, timeout, log, grace=KILL_GRACE_S):
+    supervisor = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        str(timeout),
+        str(grace),
+        str(os.getpid()),
+        *command,
+    ]
+    with log.open("w", encoding="utf-8") as output:
+        with subprocess.Popen(
+            supervisor, env=env, stdout=output, stderr=subprocess.STDOUT, start_new_session=True
+        ) as process:
+            try:
+                return process.wait()
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=grace + 3)
+
+
+def _check_worker_result(returncode, output, log, *, keep_log):
+    tail = "\n".join(output.splitlines()[-40:])
+    log_header = f"EP worker log ({log})\n"
+    diagnostic = log_header + (tail if keep_log else output)
+    if returncode != 0:
+        pytest.fail(f"torchrun exited with {returncode}\n{diagnostic}", pytrace=False)
+    prefix = r"^(?:\[rank\d+\]:[ \t]*)?"
+    if re.search(prefix + r"(?:FAILED|Traceback)", output, re.MULTILINE):
+        pytest.fail(diagnostic, pytrace=False)
+    ran = re.findall(prefix + r"Ran (\d+) tests?\b", output, re.MULTILINE)
+    completed = re.findall(prefix + r"OK(?: \(skipped=(\d+)\))?[ \t]*$", output, re.MULTILINE)
+    if not ran or len(ran) != len(completed):
+        pytest.fail(f"Missing unittest summary\n{diagnostic}", pytrace=False)
+    # unittest includes setUpClass skips in its skip count but excludes them from testsRun.
+    class_skips = re.findall(prefix + r"setUpClass .* \.\.\. skipped ", output, re.MULTILINE)
+    if sum(map(int, ran)) + len(class_skips) <= sum(int(n or 0) for n in completed):
+        pytest.skip(f"No EP worker tests executed\n{log_header}{tail}")
+
+
+@pytest.mark.parametrize("case", _selected_cases(), ids=lambda case: case.name)
+def test_multi_process_ep(case):
+    """Run one named EP pass on the CUDA-visible GPUs."""
+    if "PYTEST_XDIST_WORKER" in os.environ:
+        pytest.fail("EP GPU launches must run serially. Disable pytest-xdist with -n 0.")
+    visible, devices = _visible_devices()
+    ranks = _rank_count(visible)
+    selected = devices[:ranks]
+    if any(major < 9 for major, _ in selected):
+        pytest.skip("NCCL EP requires SM 90 or newer on all selected GPUs")
+    if not all(_has_nvlink(uuid) for _, uuid in selected):
+        pytest.skip("NCCL EP requires active NVLink on the selected GPUs")
+    if case is CLASSIC_CASE:
+        _check_classic_pg()
+    if case.overlap:
+        _check_overlap()
+
+    timeout = _timeout(case)
+    log = Path(f"stdout_ep_{case.name}.txt").resolve()
+    keep_log = os.environ.get("NVTE_TEST_EP_DIRECT") != "1" or os.environ.get("KEEP_EP_LOGS")
+    print(f"Running {WORKER.name} [{case.name}] on {ranks} GPUs (timeout={timeout}s, log={log})")
+    try:
+        returncode = _run_worker(_worker_command(ranks), _worker_env(case), timeout, log)
+        _check_worker_result(
+            returncode, log.read_text(encoding="utf-8", errors="replace"), log, keep_log=keep_log
+        )
+    finally:
+        if not keep_log:
+            log.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    sys.exit(_supervise(sys.argv[4:], float(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3])))
