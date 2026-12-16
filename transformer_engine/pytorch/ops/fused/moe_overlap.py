@@ -805,7 +805,13 @@ def _window_unsupported_reason(
     if any(is_distributed_weight(fc.weight) for fc in (fc1, fc2)):
         return "distributed (sharded) weights are not supported"
     try:
-        validate_grouped_mlp_dims(fc1, activation, fc2, allow_gate_then_up=True)
+        validate_grouped_mlp_dims(
+            fc1,
+            activation,
+            fc2,
+            allow_gate_then_up=True,
+            gate_then_up_types=(ScaledSwiGLU, ScaledClampedQGeGLU, ScaledSiTUGLU),
+        )
     except (TypeError, ValueError) as err:
         return str(err)
     if fc1.in_features != config.hidden_dim or fc2.out_features != config.hidden_dim:

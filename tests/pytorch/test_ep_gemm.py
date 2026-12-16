@@ -550,9 +550,38 @@ def test_situ_bf16_dprob_and_weighted_activation():
     (grad,) = torch.autograd.grad(ref, raw, a.double())
     torch.testing.assert_close(h.float(), ref.float(), rtol=2**-8, atol=1e-5)
     torch.testing.assert_close(d.float(), grad.float(), rtol=2**-8, atol=2e-5)
-    torch.testing.assert_close(dp, (a * act).sum(1).float(), rtol=1e-4, atol=1e-4)
+    # dP is a signed dot product. Account for FP32 fast tanh and the reduction
+    # tree using the size of the summands, including rows with cancellation.
+    terms = a.double() * act
+    eps = torch.finfo(torch.float32).eps
+    # tanh.approx contributes more error than the FP32 reduction itself.
+    # On SM100 the observed error is below 21 eps times the L1 norm.
+    bound = 32 * eps * terms.abs().sum(1)
+    torch.testing.assert_close(
+        ((dp.double() - terms.sum(1)).abs() - bound).clamp_min(0),
+        torch.zeros_like(bound),
+        rtol=0,
+        atol=0,
+    )
     assert torch.count_nonzero(h[0]) == 0 and dp[0] != 0
     assert torch.count_nonzero(h[1]) > 0 and dp[1] == 0
+
+    # Changing only P must leave dP intact on every row.
+    replay = torch.zeros_like(dp)
+    _launch_bf16_dispatch_test(
+        cfg,
+        a,
+        b,
+        c,
+        d,
+        torch.tensor([rows], device="cuda", dtype=torch.int64),
+        torch.ones(1, device="cuda"),
+        torch.zeros_like(prob),
+        replay,
+        h,
+    )
+    assert torch.equal(dp, replay)
+    assert torch.count_nonzero(h) == 0 and torch.count_nonzero(d) == 0
 
 
 def _launch_bf16_dispatch_test(cfg, a, b, c, d, ends, alpha, prob, dprob=None, h=None):

@@ -1088,7 +1088,9 @@ def _cudnn_frontend_supports_gate_then_up(
     )
 
 
-def validate_grouped_mlp_dims(fc1, activation_op, fc2, *, allow_gate_then_up=False) -> None:
+def validate_grouped_mlp_dims(
+    fc1, activation_op, fc2, *, allow_gate_then_up=False, gate_then_up_types=(ScaledSwiGLU,)
+) -> None:
     """Validate FC1 / activation / FC2 dimensions for fused grouped MLP."""
     if fc1.in_features % 64 != 0 or fc1.out_features % 64 != 0:
         raise ValueError(
@@ -1119,7 +1121,7 @@ def validate_grouped_mlp_dims(fc1, activation_op, fc2, *, allow_gate_then_up=Fal
         and activation_op.glu_interleave_size != 32
         and not (
             allow_gate_then_up
-            and isinstance(activation_op, ScaledSwiGLU)
+            and isinstance(activation_op, gate_then_up_types)
             and activation_op.glu_interleave_size is None
         )
     ):

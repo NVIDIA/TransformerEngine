@@ -1883,30 +1883,122 @@ class TestMoeEpSequential(_EpTestCase):
         for recipe in _overlap_recipes():
             self._check_moe_overlap_op(recipe)
 
+    @_mxfp8_align_test
     @_overlap_test
     def test_moe_overlap_routed_activations(self):
-        """Force both supported activation variants through the real fusion matcher."""
+        """Compare two in-flight calls with an independent reference in token and slot order."""
+        if OVERFLOW or TOKENS_PER_RANK % 32:
+            self.skipTest("reference needs untruncated 32-token groups")
         for recipe in _overlap_recipes():
             if recipe is not None and torch.cuda.get_device_capability() == (10, 7):
                 continue
-            for kind, factory in (
-                ("situ", lambda **kw: te_ops.ScaledSiTUGLU(beta1=4.0, beta2=25.0, **kw)),
-                (
-                    "clamped",
-                    lambda **kw: te_ops.ScaledClampedQGeGLU(
-                        alpha=1.0, limit=10.0, glu_linear_offset=0.0, **kw
-                    ),
-                ),
-            ):
-                if (TOP_K == 6 and kind != "clamped") or (TOP_K == 16 and kind != "situ"):
+            for situ in (False, True):
+                if (TOP_K == 6 and situ) or (TOP_K == 16 and not situ):
                     continue
-                with self.subTest(kind=kind, recipe=recipe):
-                    self._check_moe_overlap_op(
-                        recipe,
-                        glu_interleave_size=None,
-                        activation_factory=factory,
-                        ffn={6: 2304, 16: 3072}.get(TOP_K, HIDDEN_DIM),
+                with self.subTest(situ=situ, recipe=recipe):
+                    self._check_routed_activation(recipe, situ)
+
+    def _check_routed_activation(self, recipe, situ):
+        cfg = self._overlap_config(recipe)
+        ffn = {6: 2304, 16: 3072}.get(TOP_K, HIDDEN_DIM)
+        # An EpBuffer owns mutable routing state until its matching backward finishes.
+        pending = []
+        for seed in (17, 42):
+            ops = self._moe_ops(
+                cfg, self._make_buffer_from_config(cfg), ffn=ffn, glu_interleave_size=None
+            )
+            if situ:
+                act = te_ops.ScaledSiTUGLU(beta1=4.0, beta2=25.0, glu_interleave_size=None)
+            else:
+                act = te_ops.ScaledClampedQGeGLU(
+                    alpha=1.0, limit=10.0, glu_linear_offset=0.0, glu_interleave_size=None
+                )
+            act.set_extra_input_channel(0, "routing_weights")
+            model = te_ops.Sequential(*ops[:2], act, *ops[3:])
+            device, rank = self.cfg.device, self.cfg.rank
+            w1, w2 = ops[1].weight, ops[3].weight
+            with torch.no_grad():
+                gen = torch.Generator(device=device).manual_seed(23 + rank)
+                for op in (ops[1], ops[3]):
+                    op.weight.rowwise_data.normal_(std=op.in_features**-0.5, generator=gen)
+            a, b = (self._reference_weights(op).transpose(1, 2) for op in (ops[1], ops[3]))
+            gen = torch.Generator(device=device).manual_seed(seed + rank)
+            shape = TOKENS_PER_RANK, HIDDEN_DIM
+            x = torch.randn(shape, device=device, generator=gen).bfloat16().requires_grad_()
+            dy = torch.randn(shape, device=device, generator=gen).bfloat16()
+            # Complete 32-token blocks preserve columnwise scales under rank permutations.
+            # Route to a subset of experts, leaving empty and unevenly loaded experts.
+            blocks = torch.arange(TOKENS_PER_RANK, device=device)[:, None] // 32
+            slots = torch.arange(TOP_K, device=device)
+            ids = (blocks + rank + seed + slots) % self.cfg.num_experts
+            p = torch.rand(ids.shape, device=device, generator=gen)
+            p[::4, 0] = 0
+            p[1::4, 0] = 0.375
+            p.requires_grad_()
+            with te.autocast(enabled=recipe is not None, recipe=recipe):
+                y = model(x, ids, p, ids)
+            self._assert_fusion(model, True)
+            pending.append((model, x, ids, p, dy, y, w1, w2, a, b))
+        for model, x, ids, p, dy, y, w1, w2, a, b in reversed(pending):
+            model.zero_grad(set_to_none=True)
+            y.backward(dy)
+            expected = self._routed_reference(x, ids, p, dy, a, b, situ, recipe is not None)
+            actual = (y, x.grad, p.grad, w1.grad, w2.grad)
+            for name, got, ref in zip(("y", "dx", "dp", "dw1", "dw2"), actual, expected):
+                with self.subTest(tensor=name):
+                    _assert_close_in_norm(
+                        got.detach(), ref.to(got.dtype), rtol=1 / 32 if recipe else 0.02
                     )
+
+    def _routed_reference(self, x, ids, p, dy, w1, w2, situ, mx):
+        """Use explicit GEMMs and quantization, with no EP calls or grouped kernels."""
+
+        def gather(t):
+            parts = [torch.empty_like(t) for _ in range(self.cfg.ep_size)]
+            dist.all_gather(parts, t.detach(), group=self.ep_group)
+            return torch.cat(parts)
+
+        def operand(t, axis=1):
+            if mx:
+                return quantize_blockwise(t, MoeFormat.MXFP8, axis=axis).dequantize()
+            return t.bfloat16().float()
+
+        def activation(t):
+            gate, up = t.chunk(2, dim=1)
+            if situ:
+                return 4 * (gate / 4).tanh() * gate.sigmoid() * 25 * (up / 25).tanh()
+            return torch.nn.functional.silu(gate.clamp(max=10)) * up.clamp(-10, 10)
+
+        x, ids, p, dy = map(gather, (x, ids, p, dy))
+        y, dx, dp = torch.zeros_like(x).float(), torch.zeros_like(x).float(), torch.zeros_like(p)
+        dw1, dw2 = torch.zeros_like(w1), torch.zeros_like(w2)
+        for i, (a, b) in enumerate(zip(w1.detach(), w2.detach())):
+            tokens, slots = torch.where(ids == self.cfg.rank * NUM_LOCAL_EXPERTS + i)
+            if not tokens.numel():
+                continue
+            xi, grad = operand(x[tokens]), operand(dy[tokens])
+            prob = p[tokens, slots, None]
+            z = xi @ operand(a).T
+            v = activation(z)
+            if mx or situ:
+                result = (operand(v) @ operand(b).T) * prob
+            else:
+                result = operand(v * prob) @ operand(b).T
+            y.index_add_(0, tokens, result.bfloat16().float())
+            saved = z.bfloat16().float().requires_grad_()
+            recomputed = activation(saved)
+            da = grad @ operand(b, 0)
+            dp[tokens, slots] = (recomputed.detach() * da).sum(1)
+            (dz,) = torch.autograd.grad(recomputed, saved, da * prob)
+            h = (recomputed.detach() if mx or situ else v) * prob
+            dw2[i] = operand(grad, 0).T @ operand(h, 0)
+            dw1[i] = operand(dz, 0).T @ operand(xi, 0)
+            dx.index_add_(0, tokens, (operand(dz) @ operand(a, 0)).bfloat16().float())
+        local = []
+        for t in (y, dx, dp):
+            dist.all_reduce(t, group=self.ep_group)
+            local.append(t.chunk(self.cfg.ep_size)[self.cfg.rank])
+        return (*local, dw1, dw2)
 
     @_eager_test_include
     @_overflow_test_include
@@ -1957,7 +2049,7 @@ class TestMoeEpSequential(_EpTestCase):
     def _check_moe_overlap_op(
         self, recipe, quantized_weights=False, main_grad=None, overwrite=False, input_grad=True,
         params_to_bf16=False, ffn=HIDDEN_DIM, frozen=(), glu_interleave_size=32, bitwise=False,
-        routing_rank3=False, activation_factory=None,
+        routing_rank3=False,
     ):  # fmt: skip
         device = self.cfg.device
         config = self._overlap_config(recipe)
@@ -1982,10 +2074,6 @@ class TestMoeEpSequential(_EpTestCase):
                 glu_interleave_size=glu_interleave_size,
                 dtype=torch.float32 if params_to_bf16 else torch.bfloat16,
             )
-        if activation_factory is not None:
-            activation = activation_factory(glu_interleave_size=glu_interleave_size)
-            activation.set_extra_input_channel(0, "routing_weights")
-            ops = (*ops[:2], activation, *ops[3:])
         if recipe is not None:
             self._scale_weights(ops)
         if params_to_bf16:

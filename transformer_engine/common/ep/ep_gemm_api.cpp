@@ -111,7 +111,7 @@ struct EpGemmContext {
 // on the other SMs.
 EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg,
                            const NVTEEpOverlapConfig* overlap_cfg,
-                           int NVTEEpGroupConfig::* comm_sms) {
+                           int NVTEEpGroupConfig::*comm_sms) {
   const NVTEEpLayerConfig cfg = ep::normalize_layer_config(layer_cfg);
   const size_t alignment = cfg.dispatch_output_per_expert_alignment;
   NVTE_CHECK(alignment == kRowsPerTile, "dispatch_output_per_expert_alignment must be ",
