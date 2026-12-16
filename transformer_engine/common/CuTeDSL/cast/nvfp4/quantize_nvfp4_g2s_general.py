@@ -843,8 +843,8 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         # Since frag is laid as a single row, we only need to check if it's inside the valid region
         if frag_row_start < valid[0]:
             addr = gS_frag.iterator.toint()
-            valid_elements = cute.min(valid[1] - frag_col_start, SCALES_PER_CHUNK)
-            if valid_elements == SCALES_PER_CHUNK:
+            partial_valid_frag = frag_col_start + SCALES_PER_CHUNK > valid[1]
+            if not partial_valid_frag:
                 # The whole frag is valid: store it with the widest stores its alignment allows.
                 if addr % 8 == 0:
                     self.store_scale_bytes(frg, addr, 0, 8)
@@ -853,10 +853,10 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
                     self.store_scale_bytes(frg, addr, 4, 4)
             else:
                 # Store only the valid prefix of the frag. store_scale_bytes needs a constexpr
-                # size, so branch on each possible count to turn the runtime valid_elements into
+                # size, so branch on each possible count to turn the runtime valid count into
                 # the constexpr k, then cover k bytes with aligned 4/2/1-byte stores.
                 for k in cutlass.range_constexpr(1, SCALES_PER_CHUNK):
-                    if k == valid_elements:
+                    if frag_col_start + k == valid[1]:
                         for offset, size in aligned_pieces(k):
                             self.store_scale_bytes(frg, addr, offset, size)
 
