@@ -105,10 +105,11 @@ __device__ __forceinline__ PARAM_T stochastic_round_fp32_to_16bit(const float x,
                                                                   const uint32_t rand_bits) {
   if constexpr (std::is_same_v<PARAM_T, bf16>) {
     return stochastic_round_fp32_to_bf16(x, rand_bits);
-  } else {
-    static_assert(std::is_same_v<PARAM_T, fp16>,
-                  "Stochastic rounding is only supported for BF16 and FP16 parameters.");
+  } else if constexpr (std::is_same_v<PARAM_T, fp16>) {
     return stochastic_round_fp32_to_fp16(x, rand_bits);
+  } else {
+    static_assert(std::is_same_v<PARAM_T, bf16> || std::is_same_v<PARAM_T, fp16>,
+                  "Stochastic rounding is only supported for BF16 and FP16 parameters.");
   }
 }
 
@@ -930,12 +931,13 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
   const auto moment_type_te = tensor_lists[2][0]->dtype();
 
   // Launch kernel
+  const bool use_64bit_indexing = requires_64bit_indexing(tensor_lists);
   if (rng_state != nullptr) {
     NVTE_CHECK(p_in_type_te == DType::kBFloat16 || p_in_type_te == DType::kFloat16,
                "Stochastic rounding requires BFloat16 or Float16 parameters, but got ",
                to_string(p_in_type_te));
     const uint64_t *rng_state_ptr = validate_adam_rng_state(rng_state);
-    if (requires_64bit_indexing(tensor_lists)) {
+    if (use_64bit_indexing) {
       if (num_tensor_lists == 4) {
         TRANSFORMER_ENGINE_TYPE_SWITCH_16BIT(
             p_in_type_te, p_in_type,
@@ -948,7 +950,7 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
                         AdamFunctor<p_in_type, g_in_type, float, moment_type, int64_t, true>(),
                         stream, beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
                         (adamMode_t)mode, weight_decay, rng_state_ptr);)));
-      } else {
+      } else if (num_tensor_lists == 5) {
         TRANSFORMER_ENGINE_TYPE_SWITCH_16BIT(
             p_in_type_te, p_in_type,
             TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
@@ -961,6 +963,8 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
                                           true>(),
                         stream, beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
                         (adamMode_t)mode, weight_decay, rng_state_ptr);)));
+      } else {
+        NVTE_ERROR("Expected 4 or 5 tensor lists, but found ", num_tensor_lists);
       }
     } else {
       if (num_tensor_lists == 4) {
@@ -975,7 +979,7 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
                         AdamFunctor<p_in_type, g_in_type, float, moment_type, int32_t, true>(),
                         stream, beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
                         (adamMode_t)mode, weight_decay, rng_state_ptr);)));
-      } else {
+      } else if (num_tensor_lists == 5) {
         TRANSFORMER_ENGINE_TYPE_SWITCH_16BIT(
             p_in_type_te, p_in_type,
             TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
@@ -988,9 +992,11 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
                                           true>(),
                         stream, beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
                         (adamMode_t)mode, weight_decay, rng_state_ptr);)));
+      } else {
+        NVTE_ERROR("Expected 4 or 5 tensor lists, but found ", num_tensor_lists);
       }
     }
-  } else if (requires_64bit_indexing(tensor_lists)) {
+  } else if (use_64bit_indexing) {
     if (num_tensor_lists == 4) {
       // g, p, m, v
       TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
@@ -1004,7 +1010,7 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
                       AdamFunctor<p_in_type, g_in_type, float, moment_type, int64_t>(), stream,
                       beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
                       (adamMode_t)mode, weight_decay);)));
-    } else {
+    } else if (num_tensor_lists == 5) {
       // g, p, m, v, p_master
       TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
           p_in_type_te, p_in_type,
@@ -1017,6 +1023,8 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
                       AdamFunctorMaster<p_in_type, g_in_type, float, moment_type, int64_t>(),
                       stream, beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
                       (adamMode_t)mode, weight_decay);)));
+    } else {
+      NVTE_ERROR("Expected 4 or 5 tensor lists, but found ", num_tensor_lists);
     }
   } else {
     if (num_tensor_lists == 4) {
@@ -1032,7 +1040,7 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
                       AdamFunctor<p_in_type, g_in_type, float, moment_type, int32_t>(), stream,
                       beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
                       (adamMode_t)mode, weight_decay);)));
-    } else {
+    } else if (num_tensor_lists == 5) {
       // g, p, m, v, p_master
       TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
           p_in_type_te, p_in_type,
@@ -1045,6 +1053,8 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
                       AdamFunctorMaster<p_in_type, g_in_type, float, moment_type, int32_t>(),
                       stream, beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
                       (adamMode_t)mode, weight_decay);)));
+    } else {
+      NVTE_ERROR("Expected 4 or 5 tensor lists, but found ", num_tensor_lists);
     }
   }
   NVTE_CHECK_CUDA(cudaGetLastError());
