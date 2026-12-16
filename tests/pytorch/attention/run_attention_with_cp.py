@@ -558,6 +558,21 @@ def run_dpa_with_cp(
             for shape in input_shapes
         ]
 
+    check_remote_dkv = (
+        not cp_bench_only
+        and is_training
+        and fp8_bwd
+        and cp_comm_type == "p2p"
+        and qkv_format == "sbhd"
+        and model == "cp_2_0"
+        and world_size == 2
+    )
+    if check_remote_dkv:
+        # Only rank 1 contributes to dK/dV for batch 0.
+        chunk = dout_orig.shape[0] // 4
+        dout_orig[:chunk, 0].zero_()
+        dout_orig[-chunk:, 0].zero_()
+
     if scaling_mode == "delayed":
         qkv_quantizer = Float8Quantizer(
             fp8_dtype=DType.kFloat8E4M3,
@@ -1013,6 +1028,11 @@ def run_dpa_with_cp(
         else:
             out = out.index_select(0, seq_idx_q).contiguous()
             out_ = out_
+
+    if check_remote_dkv and rank == 0:
+        for name, ref, actual in (("dk", dk, dk_), ("dv", dv, dv_)):
+            assert ref[0, :, 0].count_nonzero(), f"{name} reference has no remote contribution"
+            assert actual[0, :, 0].count_nonzero(), f"{name} missing remote contribution"
 
     atol, rtol, rmse_tol = get_tols(config, dtype)
     tensors_cp = [out_, dq_, dk_, dv_, dbias_, d_softmax_offset_, max_logit_]

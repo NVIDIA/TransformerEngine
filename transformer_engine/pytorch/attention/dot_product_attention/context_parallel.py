@@ -2601,7 +2601,7 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
             kv_recv_buffer = torch.empty_like(kv)
             dkv_send_buffer = torch.zeros(
                 (cp_size, *kv.shape),
-                dtype=buffer_dtype if ctx.fp8_recipe.delayed() else torch.float32,
+                dtype=buffer_dtype if ctx.fp8_recipe.delayed() else bwd_nominal_dtype,
                 device=kv.device,
             )
             dkv_recv_buffer = torch.empty_like(dkv_send_buffer)
@@ -2876,7 +2876,7 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                 if ctx.fp8_recipe.delayed():
                     dq_, dk_, dv_ = [x._data for x in [dq_, dk_, dv_]]
                 if ctx.fp8_recipe.float8_current_scaling() or ctx.fp8_recipe.mxfp8():
-                    dq_, dk_, dv_ = [x.to(torch.float32) for x in [dq_, dk_, dv_]]
+                    dq_ = dq_.to(torch.float32)
 
             # copy dq_ into the right buffer position
             # buffer is cp_size x dq_size for DelayedScaling and the same size as dq for CurrentScaling
@@ -3056,10 +3056,9 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                 ctx.dQKV_quantizer.amax.copy_(amax_cp_bwd[1])
 
             dq = dq_buffer
+            dk = dkv_recv_buffer[:, : ctx.k_numel].view(cp_size, *ctx.k_shape)
+            dv = dkv_recv_buffer[:, ctx.k_numel :].view(cp_size, *ctx.v_shape)
             if ctx.fp8_recipe.delayed():
-                # [cp, b, 2, sk//2, h, d] or [cp, 2, sk//2, b, h, d]
-                dk = dkv_recv_buffer[:, : ctx.k_numel].view(cp_size, *ctx.k_shape)
-                dv = dkv_recv_buffer[:, ctx.k_numel :].view(cp_size, *ctx.v_shape)
                 dq, dk, dv = [
                     ctx.dQKV_quantizer.create_tensor_from_data(
                         x, fake_dtype=bwd_nominal_dtype, internal=ctx.dQKV_quantizer.internal
@@ -3075,10 +3074,9 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                     des_nominal_dtype=torch.float32,
                 )
                 dq, dk, dv = [x.sum(dim=0).to(bwd_nominal_dtype) for x in [dq, dk, dv]]
-
-            if ctx.fp8_recipe.float8_current_scaling() or ctx.fp8_recipe.mxfp8():
-                dk = dkv_recv_buffer[:, : ctx.k_numel].view(cp_size, *ctx.k_shape).sum(dim=0)
-                dv = dkv_recv_buffer[:, ctx.k_numel :].view(cp_size, *ctx.v_shape).sum(dim=0)
+            else:
+                dk = dk.sum(dim=0, dtype=torch.float32)
+                dv = dv.sum(dim=0, dtype=torch.float32)
 
         if causal and ctx.qkv_format in ["bshd", "sbhd"]:
             # [b, 2, s//2, h, d] -> [b, s, h, d]
