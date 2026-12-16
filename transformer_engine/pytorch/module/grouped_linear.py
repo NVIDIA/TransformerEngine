@@ -2670,6 +2670,13 @@ class GroupedLinear(TransformerEngineBaseModule):
                     self._offsets["input"] + i * self._num_fp8_tensors_per_gemm["bwd"]
                 ].amax_epsilon = recipe.fp8_quant_bwd_grad.amax_epsilon
 
+    def _has_trainable_weights(self) -> bool:
+        """Return whether any GEMM weight parameter requires gradients."""
+        grouped_weight = getattr(self, "weight", None)
+        if grouped_weight is not None:
+            return grouped_weight.requires_grad
+        return any(getattr(self, f"weight{i}").requires_grad for i in range(self.num_gemms))
+
     def _get_weight_tensors(self) -> List[Union[torch.Tensor, QuantizedTensorStorage]]:
         """Get the weight tensors of the module."""
         grouped_weight = getattr(self, "weight", None)
