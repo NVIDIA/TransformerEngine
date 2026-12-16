@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -115,7 +116,7 @@ def _timeout(case):
     return max(timeout, 600) if case.overlap else timeout
 
 
-def _worker_command(ranks):
+def _worker_command(ranks, rank_logs):
     return [
         sys.executable,
         "-m",
@@ -123,6 +124,9 @@ def _worker_command(ranks):
         "--standalone",
         "--nnodes=1",
         f"--nproc-per-node={ranks}",
+        "--max-restarts=0",
+        f"--log-dir={rank_logs}",
+        "--tee=3",
         str(WORKER),
     ]
 
@@ -319,22 +323,51 @@ def _run_worker(command, env, timeout, log, grace=KILL_GRACE_S):
                     process.wait(timeout=grace + 3)
 
 
-def _check_worker_result(returncode, output, log, *, keep_log):
+def _check_worker_result(returncode, output, log, rank_logs, ranks, *, keep_log):
     tail = "\n".join(output.splitlines()[-40:])
     log_header = f"EP worker log ({log})\n"
     diagnostic = log_header + (tail if keep_log else output)
     if returncode != 0:
         pytest.fail(f"torchrun exited with {returncode}\n{diagnostic}", pytrace=False)
-    prefix = r"^(?:\[rank\d+\]:[ \t]*)?"
-    if re.search(prefix + r"(?:FAILED|Traceback)", output, re.MULTILINE):
-        pytest.fail(diagnostic, pytrace=False)
-    ran = re.findall(prefix + r"Ran (\d+) tests?\b", output, re.MULTILINE)
-    completed = re.findall(prefix + r"OK(?: \(skipped=(\d+)\))?[ \t]*$", output, re.MULTILINE)
-    if not ran or len(ran) != len(completed):
-        pytest.fail(f"Missing unittest summary\n{diagnostic}", pytrace=False)
-    # unittest includes setUpClass skips in its skip count but excludes them from testsRun.
-    class_skips = re.findall(prefix + r"setUpClass .* \.\.\. skipped ", output, re.MULTILINE)
-    if sum(map(int, ran)) + len(class_skips) <= sum(int(n or 0) for n in completed):
+    # torchrun tees the streams into the combined log and saves each rank under its run ID.
+    attempts = list(rank_logs.glob("*/attempt_0"))
+    if len(attempts) != 1:
+        pytest.fail(f"Missing or ambiguous torchrun rank logs\n{diagnostic}", pytrace=False)
+    executed = 0
+    for rank in range(ranks):
+        rank_dir = attempts[0] / str(rank)
+        try:
+            stdout = (rank_dir / "stdout.log").read_text(encoding="utf-8", errors="replace")
+            stderr = (rank_dir / "stderr.log").read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError as error:
+            pytest.fail(
+                f"Missing log for EP rank {rank}: {error.filename}\n{diagnostic}", pytrace=False
+            )
+        for stream, contents in (("stdout", stdout), ("stderr", stderr)):
+            failure = re.search(r"^(?:\[rank\d+\]:[ \t]*)?(?:FAILED|Traceback).*", contents, re.M)
+            if failure:
+                pytest.fail(
+                    f"EP rank {rank} reported a failure on {stream}\n{failure[0]}\n{diagnostic}",
+                    pytrace=False,
+                )
+        ran = list(re.finditer(r"^Ran (\d+) tests? in \d+(?:\.\d+)?s$", stdout, re.MULTILINE))
+        completed = list(re.finditer(r"^OK(?: \(skipped=(\d+)\))?$", stdout, re.MULTILINE))
+        if len(ran) == len(completed) == 1 and ran[0].end() <= completed[0].start():
+            tests_run = int(ran[0][1])
+            if tests_run == 0:
+                continue
+            # A setUpClass skip counts as skipped but does not increment testsRun.
+            class_skips = re.findall(r"^setUpClass .* \.\.\. skipped(?: |$)", stdout, re.MULTILINE)
+            rank_executed = tests_run + len(class_skips) - int(completed[0][1] or 0)
+            if rank_executed >= 0:
+                executed += rank_executed
+                continue
+        rank_tail = "\n".join(stdout.splitlines()[-40:])
+        pytest.fail(
+            f"Missing or malformed unittest summary for EP rank {rank}\n{rank_tail}\n{diagnostic}",
+            pytrace=False,
+        )
+    if executed == 0:
         pytest.skip(f"No EP worker tests executed\n{log_header}{tail}")
 
 
@@ -360,10 +393,19 @@ def test_multi_process_ep(case):
     keep_log = os.environ.get("NVTE_TEST_EP_DIRECT") != "1" or os.environ.get("KEEP_EP_LOGS")
     print(f"Running {WORKER.name} [{case.name}] on {ranks} GPUs (timeout={timeout}s, log={log})")
     try:
-        returncode = _run_worker(_worker_command(ranks), _worker_env(case), timeout, log)
-        _check_worker_result(
-            returncode, log.read_text(encoding="utf-8", errors="replace"), log, keep_log=keep_log
-        )
+        with TemporaryDirectory(prefix="nvte-ep-ranks-") as rank_logs:
+            rank_logs = Path(rank_logs)
+            returncode = _run_worker(
+                _worker_command(ranks, rank_logs), _worker_env(case), timeout, log
+            )
+            _check_worker_result(
+                returncode,
+                log.read_text(encoding="utf-8", errors="replace"),
+                log,
+                rank_logs,
+                ranks,
+                keep_log=keep_log,
+            )
     finally:
         if not keep_log:
             log.unlink(missing_ok=True)

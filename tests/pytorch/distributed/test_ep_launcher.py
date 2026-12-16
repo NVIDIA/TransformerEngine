@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
@@ -26,6 +27,7 @@ FLAGS = (
     "NVTE_EP_FUSED_PREPARE_DISPATCH",
     "NVTE_EP_OVERLAP",
 )
+PASS_SUMMARY = "Ran 2 tests in 0.1s\n\nOK (skipped=1)"
 
 
 @pytest.fixture(name="fake_runtime")
@@ -62,17 +64,37 @@ def _fake_runtime(tmp_path, monkeypatch):
         "    types.SimpleNamespace(major=int(os.getenv('FAKE_SM', '9')), uuid=visible[i]))\n",
         encoding="utf-8",
     )
-    (torch / "distributed" / "run.py").write_text(
-        "import json, os, sys\n"
-        "from pathlib import Path\n"
-        "keys = [k for k in os.environ if k.startswith(('NVTE_EP_', 'NCCL_EP_'))]\n"
-        "keys += ['CUDA_VISIBLE_DEVICES', 'TORCH_DIST_USE_NCCL2']\n"
-        "print(json.dumps([sys.executable, sys.argv[1:], {k: os.getenv(k) for k in keys}]))\n"
-        "assert Path(os.environ['NCCL_EP_JIT_CACHE_DIR']).is_dir()\n"
-        "print(os.getenv('FAKE_SUMMARY', 'Ran 2 tests in 0.1s\\n\\nOK (skipped=1)'))\n"
-        "sys.exit(int(os.getenv('FAKE_EXIT', '0')))\n",
-        encoding="utf-8",
-    )
+    launcher = rf"""
+    import json
+    import os
+    import sys
+    from pathlib import Path
+
+    keys = [k for k in os.environ if k.startswith(('NVTE_EP_', 'NCCL_EP_'))]
+    keys += ['CUDA_VISIBLE_DEVICES', 'TORCH_DIST_USE_NCCL2']
+    print(json.dumps([sys.executable, sys.argv[1:], {{k: os.getenv(k) for k in keys}}]))
+    assert Path(os.environ['NCCL_EP_JIT_CACHE_DIR']).is_dir()
+    options = dict(arg[2:].split('=', 1) for arg in sys.argv[1:] if '=' in arg)
+    assert options['tee'] == '3' and options['max-restarts'] == '0'
+    rank_outputs = json.loads(os.getenv('FAKE_RANK_OUTPUTS', '{{}}'))
+    default = os.getenv('FAKE_SUMMARY', {PASS_SUMMARY!r})
+    shared = os.getenv('FAKE_SHARED_OUTPUT')
+    for run_id in os.getenv('FAKE_RUN_IDS', 'fake_run_id').split():
+        attempt = Path(options['log-dir']) / run_id / 'attempt_0'
+        for rank in range(int(options['nproc-per-node'])):
+            streams = rank_outputs.get(str(rank), {{'stdout': default, 'stderr': ''}})
+            rank_dir = attempt / str(rank)
+            rank_dir.mkdir(parents=True)
+            for stream, output in streams.items():
+                (rank_dir / (stream + '.log')).write_text(output + '\n')
+                if shared is None and output:
+                    lines = [f'[default{{rank}}]:{{line}}' for line in output.splitlines()]
+                    print('\n'.join(lines))
+    if shared is not None:
+        print(shared)
+    sys.exit(int(os.getenv('FAKE_EXIT', '0')))
+    """
+    (torch / "distributed" / "run.py").write_text(dedent(launcher), encoding="utf-8")
     overlap = tmp_path / "transformer_engine" / "pytorch"
     overlap.mkdir(parents=True)
     (overlap.parent / "__init__.py").touch()
@@ -160,7 +182,10 @@ def test_ordinary_matrix(fake_runtime, monkeypatch):
     for name, flags in expected.items():
         executable, args, env = json.loads(_log(fake_runtime, name).read_text().splitlines()[0])
         assert executable == sys.executable
-        assert args == ["--standalone", "--nnodes=1", "--nproc-per-node=4", str(ep.WORKER)]
+        assert args[:4] == ["--standalone", "--nnodes=1", "--nproc-per-node=4", "--max-restarts=0"]
+        assert args[4].startswith("--log-dir=")
+        assert not Path(args[4].split("=", 1)[1]).exists()
+        assert args[5:] == ["--tee=3", str(ep.WORKER)]
         assert "".join(env[flag] for flag in FLAGS) == flags
         assert env["NVTE_EP_TEST_FILTER"] == "test_selected"
         assert env["NVTE_EP_HIDDEN_DIM"] == "1536"
@@ -325,7 +350,7 @@ def test_wrapper_failure_removes_log(fake_runtime, monkeypatch):
         + [f"torchrun shutdown message {i}" for i in range(60)]
     )
     monkeypatch.setenv("FAKE_EXIT", "2")
-    monkeypatch.setenv("FAKE_SUMMARY", worker_output)
+    monkeypatch.setenv("FAKE_SHARED_OUTPUT", worker_output)
     result = _pytest("-k", "default", wrapper=True)
     assert result.returncode == 1
     assert worker_output in result.stdout, result.stdout + result.stderr
@@ -336,14 +361,17 @@ def test_wrapper_failure_removes_log(fake_runtime, monkeypatch):
 @pytest.mark.parametrize(
     "returncode,summary,diagnostic",
     [
-        (7, "Ran 1 test\nOK", "exited with 7"),
-        (0, "[rank0]:Traceback (most recent call last):\nRan 1 test\nOK", "Traceback"),
-        (0, "[rank1]:FAILED (failures=1)\nRan 1 test\nOK", "FAILED"),
-        (0, "worker started", "Missing unittest summary"),
-        (0, "Ran 2 tests\nOK (skipped=2)", "No EP worker tests executed"),
+        (7, PASS_SUMMARY, "exited with 7"),
+        (124, "EP worker timed out", "exited with 124"),
+        (0, "Ran 2 tests in 0.1s\nOK (skipped=2)", "No EP worker tests executed"),
         (
             0,
-            "setUpClass (TestEP) ... skipped 'unsupported'\nRan 0 tests\nOK (skipped=1)",
+            "setUpClass (TestEP) ... skipped 'unsupported'\nRan 0 tests in 0.1s\nOK (skipped=1)",
+            "No EP worker tests executed",
+        ),
+        (
+            0,
+            "setUpClass (TestEP) ... skipped\nRan 0 tests in 0.1s\nOK (skipped=1)",
             "No EP worker tests executed",
         ),
     ],
@@ -357,6 +385,87 @@ def test_worker_outcomes(fake_runtime, monkeypatch, returncode, summary, diagnos
     assert result.returncode == (0 if is_skip else 1)
     assert diagnostic in result.stdout
     assert ("1 skipped" if is_skip else "1 failed") in result.stdout
+    assert _log(fake_runtime, "default").exists()
+
+
+def test_interleaved_worker_output(fake_runtime, monkeypatch):
+    """Use each rank's result even when the diagnostic log has collided summaries."""
+    shared = (
+        "Ran 50 tests in 6.291sRan 50 tests in 6.288s\n\n"
+        "OKOK (skipped=32) (skipped=32)\n\n"
+        "Ran 50 tests in 6.287sRan 50 tests in 6.287s\n\n"
+        "OKOK (skipped=32)"
+    )
+    monkeypatch.setenv("FAKE_SHARED_OUTPUT", shared)
+    monkeypatch.setenv("FAKE_SUMMARY", "Ran 50 tests in 6.287s\n\nOK (skipped=32)")
+    assert "1 passed" in _successful(_pytest("-k", "default"))
+    assert shared in _log(fake_runtime, "default").read_text()
+
+
+def test_class_skips_with_executed_tests(fake_runtime, monkeypatch):
+    """Count executed tests when unittest prints class skips without descriptions."""
+    class_skip = "setUpClass (TestEP) ... skipped\n"
+    monkeypatch.setenv("FAKE_SUMMARY", f"{class_skip}Ran 0 tests in 0.1s\nOK (skipped=1)")
+    monkeypatch.setenv(
+        "FAKE_RANK_OUTPUTS",
+        json.dumps(
+            {"2": {"stdout": f"{class_skip}Ran 2 tests in 0.1s\nOK (skipped=2)", "stderr": ""}}
+        ),
+    )
+    assert "1 passed" in _successful(_pytest("-k", "default"))
+    assert _log(fake_runtime, "default").exists()
+
+
+@pytest.mark.parametrize("run_ids", ["", "fake_run_id another_run_id"], ids=["empty", "ambiguous"])
+def test_bad_rank_log_directory(fake_runtime, monkeypatch, run_ids):
+    """Require exactly one torchrun attempt directory."""
+    monkeypatch.setenv("FAKE_RUN_IDS", run_ids)
+    result = _pytest("-k", "default")
+    assert result.returncode == 1
+    assert "1 failed" in result.stdout
+    assert "Missing or ambiguous torchrun rank logs" in result.stdout
+    assert _log(fake_runtime, "default").exists()
+
+
+@pytest.mark.parametrize(
+    "streams,diagnostic",
+    [
+        ({}, "Missing log for EP rank 2"),
+        ({"stdout": "worker started", "stderr": ""}, "malformed unittest summary"),
+        (
+            {"stdout": "Ran 2 tests in 0.1s\nOK (skipped=x)", "stderr": ""},
+            "malformed unittest summary",
+        ),
+        (
+            {"stdout": "Ran 2 tests in 0.1s\nOK (skipped=5)", "stderr": ""},
+            "malformed unittest summary",
+        ),
+        (
+            {"stdout": "Ran 2 tests in 0.1s\nOK (skipped=1, expected failures=1)", "stderr": ""},
+            "malformed unittest summary",
+        ),
+        ({"stdout": f"{PASS_SUMMARY}\n{PASS_SUMMARY}", "stderr": ""}, "malformed unittest summary"),
+        ({"stdout": f"FAILED (failures=1)\n{PASS_SUMMARY}", "stderr": ""}, "FAILED (failures=1)"),
+        (
+            {"stdout": f"[rank2]:FAILED (failures=1)\n{PASS_SUMMARY}", "stderr": ""},
+            "[rank2]:FAILED (failures=1)",
+        ),
+        ({"stdout": PASS_SUMMARY, "stderr": "Traceback (most recent call last):"}, "Traceback"),
+        (
+            {"stdout": PASS_SUMMARY, "stderr": "[rank2]:Traceback (most recent call last):"},
+            "[rank2]:Traceback (most recent call last):",
+        ),
+    ],
+)
+def test_bad_rank_outcome(fake_runtime, monkeypatch, streams, diagnostic):
+    """Fail for one missing, malformed or failed rank even when the others completed."""
+    monkeypatch.setenv("FAKE_RANK_OUTPUTS", json.dumps({"2": streams}))
+    monkeypatch.setenv("FAKE_SHARED_OUTPUT", "combined torchrun output")
+    result = _pytest("-k", "default")
+    assert result.returncode == 1
+    assert "1 failed" in result.stdout
+    assert "EP rank 2" in result.stdout
+    assert diagnostic in result.stdout
     assert _log(fake_runtime, "default").exists()
 
 
