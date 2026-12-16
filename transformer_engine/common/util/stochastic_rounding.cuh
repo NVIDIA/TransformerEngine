@@ -166,27 +166,16 @@ __device__ __forceinline__ PARAM_T stochastic_round_fp32_to_16bit(const float x,
   }
 }
 
-// Stochastically round 4 FP32 values to 16-bit (BF16/FP16) and pack into a 64-bit uint2.
+// Stochastically round 4 FP32 values to 16-bit (BF16/FP16) packed in TE's Vec<PARAM_T, 4>.
 template <typename PARAM_T>
-__device__ __forceinline__ uint2 stochastic_round_fp32_to_16bit_x4(const float (&in)[4],
-                                                                   const uint32_t (&r16)[4]) {
-  uint16_t h[4];
+__device__ __forceinline__ Vec<PARAM_T, 4> stochastic_round_fp32_to_16bit_x4(
+    const float (&in)[4], const uint32_t (&r16)[4]) {
+  Vec<PARAM_T, 4> out;
 #pragma unroll
   for (int ii = 0; ii < 4; ii++) {
-    const PARAM_T v = stochastic_round_fp32_to_16bit<PARAM_T>(in[ii], r16[ii]);
-    if constexpr (std::is_same_v<PARAM_T, bf16>) {
-      h[ii] = __bfloat16_as_ushort(v);
-    } else if constexpr (std::is_same_v<PARAM_T, fp16>) {
-      h[ii] = __half_as_ushort(v);
-    } else {
-      static_assert(std::is_same_v<PARAM_T, bf16> || std::is_same_v<PARAM_T, fp16>,
-                    "Stochastic rounding is only supported for BF16 and FP16 parameters.");
-    }
+    out.data.elt[ii] = stochastic_round_fp32_to_16bit<PARAM_T>(in[ii], r16[ii]);
   }
-  uint2 raw;
-  raw.x = (static_cast<uint32_t>(h[1]) << 16) | static_cast<uint32_t>(h[0]);
-  raw.y = (static_cast<uint32_t>(h[3]) << 16) | static_cast<uint32_t>(h[2]);
-  return raw;
+  return out;
 }
 
 // Reconstruct a 31-bit FP32 value from the self-contained SR remainder layout:

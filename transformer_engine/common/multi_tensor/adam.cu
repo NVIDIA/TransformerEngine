@@ -1042,85 +1042,6 @@ void multi_tensor_adam_capturable_master_cuda(int chunk_size, Tensor noop_flag,
 
 namespace sr = transformer_engine::stochastic_rounding;
 
-template <typename T>
-__device__ __forceinline__ bool is_vec4_aligned(const T *ptr) {
-  constexpr uintptr_t kAlignMask = sizeof(T) * ILP - 1;
-  return (reinterpret_cast<uintptr_t>(ptr) & kAlignMask) == 0;
-}
-
-template <typename T>
-__device__ __forceinline__ void load_vec4_as_float(const T *ptr, float (&out)[ILP]) {
-  static_assert(ILP == 4, "Vectorized Adam SR helpers require ILP == 4.");
-  if constexpr (std::is_same_v<T, float>) {
-    const float4 v = *reinterpret_cast<const float4 *>(ptr);
-    out[0] = v.x;
-    out[1] = v.y;
-    out[2] = v.z;
-    out[3] = v.w;
-  } else if constexpr (std::is_same_v<T, bf16>) {
-    const uint2 raw = *reinterpret_cast<const uint2 *>(ptr);
-    const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.x));
-    const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&raw.y));
-    out[0] = f01.x;
-    out[1] = f01.y;
-    out[2] = f23.x;
-    out[3] = f23.y;
-  } else if constexpr (std::is_same_v<T, fp16>) {
-    const uint2 raw = *reinterpret_cast<const uint2 *>(ptr);
-    const float2 f01 = __half22float2(*reinterpret_cast<const __half2 *>(&raw.x));
-    const float2 f23 = __half22float2(*reinterpret_cast<const __half2 *>(&raw.y));
-    out[0] = f01.x;
-    out[1] = f01.y;
-    out[2] = f23.x;
-    out[3] = f23.y;
-  } else {
-    static_assert(std::is_same_v<T, float> || std::is_same_v<T, bf16> || std::is_same_v<T, fp16>,
-                  "load_vec4_as_float only supports float, bf16, and fp16.");
-  }
-}
-
-template <typename T>
-__device__ __forceinline__ void store_vec4_from_float(T *ptr, const float (&in)[ILP]) {
-  static_assert(ILP == 4, "Vectorized Adam SR helpers require ILP == 4.");
-  if constexpr (std::is_same_v<T, float>) {
-    *reinterpret_cast<float4 *>(ptr) = make_float4(in[0], in[1], in[2], in[3]);
-  } else if constexpr (std::is_same_v<T, bf16>) {
-    const __nv_bfloat162 b01 = __float22bfloat162_rn(make_float2(in[0], in[1]));
-    const __nv_bfloat162 b23 = __float22bfloat162_rn(make_float2(in[2], in[3]));
-    uint2 raw;
-    raw.x = *reinterpret_cast<const uint32_t *>(&b01);
-    raw.y = *reinterpret_cast<const uint32_t *>(&b23);
-    *reinterpret_cast<uint2 *>(ptr) = raw;
-  } else if constexpr (std::is_same_v<T, fp16>) {
-    const __half2 h01 = __float22half2_rn(make_float2(in[0], in[1]));
-    const __half2 h23 = __float22half2_rn(make_float2(in[2], in[3]));
-    uint2 raw;
-    raw.x = *reinterpret_cast<const uint32_t *>(&h01);
-    raw.y = *reinterpret_cast<const uint32_t *>(&h23);
-    *reinterpret_cast<uint2 *>(ptr) = raw;
-  } else {
-    static_assert(std::is_same_v<T, float> || std::is_same_v<T, bf16> || std::is_same_v<T, fp16>,
-                  "store_vec4_from_float only supports float, bf16, and fp16.");
-  }
-}
-
-__device__ __forceinline__ void load_vec4_i16(const int16_t *ptr, int16_t (&out)[ILP]) {
-  const uint2 raw = *reinterpret_cast<const uint2 *>(ptr);
-  out[0] = static_cast<int16_t>(raw.x & 0xFFFFu);
-  out[1] = static_cast<int16_t>(raw.x >> 16);
-  out[2] = static_cast<int16_t>(raw.y & 0xFFFFu);
-  out[3] = static_cast<int16_t>(raw.y >> 16);
-}
-
-__device__ __forceinline__ void store_vec4_i16(int16_t *ptr, const int16_t (&in)[ILP]) {
-  uint2 raw;
-  raw.x = (static_cast<uint32_t>(static_cast<uint16_t>(in[1])) << 16) |
-          static_cast<uint32_t>(static_cast<uint16_t>(in[0]));
-  raw.y = (static_cast<uint32_t>(static_cast<uint16_t>(in[3])) << 16) |
-          static_cast<uint32_t>(static_cast<uint16_t>(in[2]));
-  *reinterpret_cast<uint2 *>(ptr) = raw;
-}
-
 __device__ __forceinline__ void adam_update_vec4(MATH_T (&r_g)[ILP], MATH_T (&r_p)[ILP],
                                                  MATH_T (&r_m)[ILP], MATH_T (&r_v)[ILP],
                                                  const float beta1, const float beta2,
@@ -1250,65 +1171,94 @@ struct AdamStochasticRoundingFunctor {
     sr::PhiloxStream16 philox16;
     sr::init_philox_rng(rng, rng_state, (global_tensor_idx << 32) ^ thread_in_tensor);
 
+    static_assert(ILP == 4, "AdamStochasticRoundingFunctor requires ILP == 4.");
+    using GradVec = Vec<GRAD_T, ILP>;
+    using ParamVec = Vec<PARAM_T, ILP>;
+    using MomentVec = Vec<MOMENT_T, ILP>;
+    using MathVec = Vec<MATH_T, ILP>;
+    using RemVec = Vec<int16_t, ILP>;
+
     index_t i_start = 0;
     const index_t tile_stride = static_cast<index_t>(blockDim.x) * ILP;
-    bool vec_aligned =
-        is_vec4_aligned(g) && is_vec4_aligned(p) && is_vec4_aligned(m) && is_vec4_aligned(v);
+    bool vec_aligned = (reinterpret_cast<uintptr_t>(g) % GradVec::BYTES == 0) &&
+                       (reinterpret_cast<uintptr_t>(p) % ParamVec::BYTES == 0) &&
+                       (reinterpret_cast<uintptr_t>(m) % MomentVec::BYTES == 0) &&
+                       (reinterpret_cast<uintptr_t>(v) % MomentVec::BYTES == 0);
     if constexpr (HAS_MASTER) {
-      vec_aligned = vec_aligned && is_vec4_aligned(p_aux);
+      using MasterVec = Vec<std::conditional_t<STORE_REMAINDERS, int16_t, float>, ILP>;
+      vec_aligned = vec_aligned && (reinterpret_cast<uintptr_t>(p_aux) % MasterVec::BYTES == 0);
     }
 
     if (vec_aligned) {
       for (; i_start + tile_stride <= limit; i_start += tile_stride) {
         const index_t i_base = i_start + static_cast<index_t>(threadIdx.x) * ILP;
-        MATH_T r_g[ILP], r_p[ILP], r_m[ILP], r_v[ILP];
-        load_vec4_as_float(g + i_base, r_g);
+        MathVec r_g, r_p, r_m, r_v;
+        {
+          GradVec g_vec;
+          g_vec.load_from(g + i_base);
+          g_vec.to(r_g);
+        }
         if constexpr (CAPTURABLE) {
           if (write_unscaled_grads) {
 #pragma unroll
-            for (int ii = 0; ii < ILP; ii++) r_g[ii] *= inv_scale;
-            store_vec4_from_float(g + i_base, r_g);
+            for (int ii = 0; ii < ILP; ii++) r_g.data.elt[ii] *= inv_scale;
+            GradVec g_out;
+            r_g.to(g_out);
+            g_out.store_to(g + i_base);
           }
         }
-        load_vec4_as_float(m + i_base, r_m);
-        load_vec4_as_float(v + i_base, r_v);
+        {
+          MomentVec m_vec, v_vec;
+          m_vec.load_from(m + i_base);
+          m_vec.to(r_m);
+          v_vec.load_from(v + i_base);
+          v_vec.to(r_v);
+        }
 
         if constexpr (STORE_REMAINDERS) {
-          int16_t local_p[ILP], local_rem[ILP];
-          load_vec4_i16(reinterpret_cast<const int16_t *>(p) + i_base, local_p);
-          load_vec4_i16(p_aux + i_base, local_rem);
+          RemVec local_p, local_rem;
+          local_p.load_from(reinterpret_cast<const int16_t *>(p) + i_base);
+          local_rem.load_from(p_aux + i_base);
 #pragma unroll
           for (int ii = 0; ii < ILP; ii++) {
-            r_p[ii] = sr::reconstruct_bf16_remainder_sr(local_p[ii], local_rem[ii]);
+            r_p.data.elt[ii] =
+                sr::reconstruct_bf16_remainder_sr(local_p.data.elt[ii], local_rem.data.elt[ii]);
           }
-          adam_update_vec4(r_g, r_p, r_m, r_v, beta1, beta2, beta1_correction, beta2_correction,
-                           epsilon, lr, mode, decay);
+          adam_update_vec4(r_g.data.elt, r_p.data.elt, r_m.data.elt, r_v.data.elt, beta1, beta2,
+                           beta1_correction, beta2_correction, epsilon, lr, mode, decay);
           uint32_t r16[ILP];
           philox16.next4(rng, r16);
 #pragma unroll
           for (int ii = 0; ii < ILP; ii++) {
-            sr::split_bf16_remainder_sr(r_p[ii], r16[ii], local_p[ii], local_rem[ii]);
+            sr::split_bf16_remainder_sr(r_p.data.elt[ii], r16[ii], local_p.data.elt[ii],
+                                        local_rem.data.elt[ii]);
           }
-          store_vec4_i16(p_aux + i_base, local_rem);
-          store_vec4_i16(reinterpret_cast<int16_t *>(p) + i_base, local_p);
+          local_rem.store_to(p_aux + i_base);
+          local_p.store_to(reinterpret_cast<int16_t *>(p) + i_base);
         } else {
           if constexpr (HAS_MASTER) {
-            load_vec4_as_float(p_aux + i_base, r_p);
+            r_p.load_from(p_aux + i_base);
           } else {
-            load_vec4_as_float(p + i_base, r_p);
+            ParamVec p_vec;
+            p_vec.load_from(p + i_base);
+            p_vec.to(r_p);
           }
-          adam_update_vec4(r_g, r_p, r_m, r_v, beta1, beta2, beta1_correction, beta2_correction,
-                           epsilon, lr, mode, decay);
+          adam_update_vec4(r_g.data.elt, r_p.data.elt, r_m.data.elt, r_v.data.elt, beta1, beta2,
+                           beta1_correction, beta2_correction, epsilon, lr, mode, decay);
           uint32_t r16[ILP];
           philox16.next4(rng, r16);
-          *reinterpret_cast<uint2 *>(p + i_base) =
-              sr::stochastic_round_fp32_to_16bit_x4<PARAM_T>(r_p, r16);
+          sr::stochastic_round_fp32_to_16bit_x4<PARAM_T>(r_p.data.elt, r16).store_to(p + i_base);
           if constexpr (HAS_MASTER) {
-            store_vec4_from_float(p_aux + i_base, r_p);
+            r_p.store_to(p_aux + i_base);
           }
         }
-        store_vec4_from_float(m + i_base, r_m);
-        store_vec4_from_float(v + i_base, r_v);
+        {
+          MomentVec m_out, v_out;
+          r_m.to(m_out);
+          m_out.store_to(m + i_base);
+          r_v.to(v_out);
+          v_out.store_to(v + i_base);
+        }
       }
     }
 
