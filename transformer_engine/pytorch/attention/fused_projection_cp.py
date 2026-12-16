@@ -44,6 +44,7 @@ from .dot_product_attention.context_parallel import (
 # CP group -> [QKV, output]. Each workspace is allocated collectively on first use.
 _RUNTIMES = {}
 _GROUP_SETTINGS = {}
+_THD_METADATA = {}
 
 
 def _group_mask(group):
@@ -487,8 +488,8 @@ def _thd_metadata(x, cp, cu_seqlens, max_seqlens):
     return first, bounds, maxima
 
 
-def _cached_thd_metadata(mha, x, cp, metadata, max_seqlens):
-    """Reuse this layer's last result for matching geometry and unchanged boundary tensors."""
+def _cached_thd_metadata(group, x, cp, metadata, max_seqlens):
+    """Share the last validated pack across layers using the same CP group."""
     if not all(isinstance(cu, torch.Tensor) for cu in metadata) or any(
         # pylint: disable-next=unidiomatic-typecheck
         maximum is not None and type(maximum) is not int
@@ -517,7 +518,7 @@ def _cached_thd_metadata(mha, x, cp, metadata, max_seqlens):
     except RuntimeError:
         # Inference tensors have no version counter; reread rather than cache.
         return _thd_metadata(x, cp, metadata, max_seqlens)
-    cached = getattr(mha, "_megaup_thd_metadata_cache", None)
+    cached = _THD_METADATA.get(group)
     if (
         cached is not None
         and cached[0] == key
@@ -526,7 +527,7 @@ def _cached_thd_metadata(mha, x, cp, metadata, max_seqlens):
         return cached[2]
     result = _thd_metadata(x, cp, metadata, max_seqlens)
     # Strong references prevent allocator address reuse from resembling a hit.
-    object.__setattr__(mha, "_megaup_thd_metadata_cache", (key, metadata, result))
+    _THD_METADATA[group] = (key, metadata, result)
     return result
 
 
@@ -576,7 +577,7 @@ def prepare_projection_cp_fusion(
             metadata = (cu_seqlens_q, cu_seqlens_kv) * 2
         try:
             cu_seqlens, bounds, maxima = _cached_thd_metadata(
-                mha, x, cp, metadata, (max_seqlen_q, max_seqlen_kv)
+                group, x, cp, metadata, (max_seqlen_q, max_seqlen_kv)
             )
         except (ValueError, TypeError, RuntimeError, IndexError):
             metadata_valid = False

@@ -1190,7 +1190,6 @@ def _check_projection_cp_fusion_reuse(candidate, reference, x, dy, rope, metadat
     rank = dist.get_rank(group)
     cu = metadata["cu_seqlens_q"].clone()
     maximum = metadata["max_seqlen_q"]
-    object.__setattr__(candidate, "_megaup_thd_metadata_cache", None)
     object.__setattr__(candidate, "_megaup_validated_contract", None)
 
     def arguments(bounds, max_length=maximum):
@@ -1232,6 +1231,19 @@ def _check_projection_cp_fusion_reuse(candidate, reference, x, dy, rope, metadat
         assert candidate._megaup_validated_contract["ready"]
 
     step(cu, (14, 14, 1))
+    # A second layer can reuse the same pack before validating its own projection kernels.
+    with patch.object(reference.core_attention, "cp_group", group), patch.object(
+        implementation, "_thd_values", side_effect=AssertionError("reread shared THD pack")
+    ):
+        plan = implementation.prepare_projection_cp_fusion(
+            reference,
+            x,
+            eligible_call=True,
+            rotary_pos_emb=rope,
+            attn_mask_type="padding_causal",
+            **arguments(cu),
+        )
+        assert plan.qkv_proj.validate_group
     step(cu, (0, 0, 0))
     _set_projection_fusion(candidate, fuse_qkv_proj=False, fuse_out_proj=False)
     _set_projection_fusion(candidate, fuse_qkv_proj=True, fuse_out_proj=True)
@@ -1255,7 +1267,7 @@ def _check_projection_cp_fusion_reuse(candidate, reference, x, dy, rope, metadat
     with patch.object(implementation, "_thd_values", wraps=implementation._thd_values) as reads:
         try:
             implementation._cached_thd_metadata(
-                candidate,
+                group,
                 x,
                 cp,
                 (one_rank_copy,) * 4,
@@ -1271,7 +1283,7 @@ def _check_projection_cp_fusion_reuse(candidate, reference, x, dy, rope, metadat
     with patch.object(implementation, "_thd_values", wraps=implementation._thd_values) as reads:
         for _ in range(2):
             implementation._cached_thd_metadata(
-                candidate, x, cp, (inference_cu,) * 4, (maximum, maximum)
+                group, x, cp, (inference_cu,) * 4, (maximum, maximum)
             )
         assert reads.call_count == 2
     short = torch.tensor([0, 32 * cp, 64 * cp], device="cuda", dtype=torch.int32)
