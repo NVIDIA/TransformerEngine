@@ -1277,8 +1277,9 @@ class FlashAttention(torch.nn.Module):
                     or cached[1] is not after
                     or cached[2:4] != (batch_size, max_seqlen_q)
                 ):
-                    rows = before.view(max_seqlen_q, batch_size).transpose(0, 1).flatten()
-                    cached = (before, after, batch_size, max_seqlen_q, (rows, rows.argsort()))
+                    with torch.inference_mode(False):
+                        rows = before.view(max_seqlen_q, batch_size).transpose(0, 1).flatten()
+                        cached = (before, after, batch_size, max_seqlen_q, (rows, rows.argsort()))
                     self._cp_external_bshd_rows = cached
                 cp_external_exchange = cached[4]
             with self.attention_dropout_ctx():

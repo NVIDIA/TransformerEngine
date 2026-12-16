@@ -406,16 +406,18 @@ class _ProjectionCPFusionPlan:
             key = (self.cp, batch, sequence, self.format, x.device)
             cached = getattr(mha, "_megaup_dense_rows", None)
             if cached is None or cached[0] != key:
-                rows = torch.arange(self.cp * batch * sequence, device=x.device).view(
-                    self.cp, batch, 2, sequence // 2
-                )
-                rows = rows.permute(1, 0, 2, 3).reshape(batch, 2 * self.cp, sequence // 2)
-                before = get_seq_chunk_ids_for_reordering_before_attn(self.cp, x.device)
-                forward = rows.index_select(1, before).reshape(batch, self.cp * sequence)
-                if self.format == "sbhd":
-                    forward = forward.transpose(0, 1)
-                forward = forward.flatten()
-                cached = (key, forward, torch.argsort(forward))
+                # Later training graphs may save these indices for backward.
+                with torch.inference_mode(False):
+                    rows = torch.arange(self.cp * batch * sequence, device=x.device).view(
+                        self.cp, batch, 2, sequence // 2
+                    )
+                    rows = rows.permute(1, 0, 2, 3).reshape(batch, 2 * self.cp, sequence // 2)
+                    before = get_seq_chunk_ids_for_reordering_before_attn(self.cp, x.device)
+                    forward = rows.index_select(1, before).reshape(batch, self.cp * sequence)
+                    if self.format == "sbhd":
+                        forward = forward.transpose(0, 1)
+                    forward = forward.flatten()
+                    cached = (key, forward, torch.argsort(forward))
                 object.__setattr__(mha, "_megaup_dense_rows", cached)
             self.to_sequence, self.to_rank = cached[1:]
 

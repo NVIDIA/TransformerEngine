@@ -1391,6 +1391,10 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
     assert prepare_projection_cp_fusion(mha, torch.cat((x, x)), **plan_args) is None
     assert group not in implementation._RUNTIMES
     first = prepare_projection_cp_fusion(mha, x, **plan_args)
+    del mha._megaup_dense_rows
+    with torch.inference_mode():
+        inference = prepare_projection_cp_fusion(mha, x, **plan_args)
+    assert not inference.to_sequence.is_inference() and not inference.to_rank.is_inference()
     assert first.qkv_proj.runtime is None and first.out_proj.runtime.max_rows == capacity
     assert implementation._RUNTIMES[group] == [None, first.out_proj.runtime]
     # Enabling QKV later must use the group's established row capacity.
