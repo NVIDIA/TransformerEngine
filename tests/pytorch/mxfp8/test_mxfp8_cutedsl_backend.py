@@ -930,7 +930,9 @@ get_scaled_swiglu_case_id = lambda c: c[0]
 
 
 def run_scaled_swiglu_test_case(case, activation, in_dtype, fp8_dtype, swizzled):
-    """Assert the CuTeDSL and CUDA backends produce bit-identical grouped scaled SwiGLU outputs."""
+    """Assert the CuTeDSL and CUDA backends produce bit-identical grouped scaled SwiGLU outputs.
+    FP8 -0.0 (0x80) is folded into +0.0, as in extract_quantized_output.
+    """
     _, rows, M, H = case
     if swizzled and H % 128 != 0:
         pytest.skip("GEMM-swizzled scales need H % 128 == 0")
@@ -950,8 +952,9 @@ def run_scaled_swiglu_test_case(case, activation, in_dtype, fp8_dtype, swizzled)
             )
         else:
             out = tex.group_scaled_swiglu(x, prob, q, len(rows), first_dims=first_dims)
+        data = out.columnwise_data.view(torch.uint8).view(-1)[: tokens * H]
         return {
-            "colwise data": out.columnwise_data.view(torch.uint8).view(-1)[: tokens * H].clone(),
+            "colwise data": data.masked_fill(data == 0x80, 0),
             "colwise scales": out.columnwise_scale_inv.view(torch.uint8)
             .view(-1)[:num_scales]
             .clone(),
