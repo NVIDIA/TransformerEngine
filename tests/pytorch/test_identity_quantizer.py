@@ -1548,7 +1548,7 @@ class TestZooHighPrecisionBackwardFactoryModuleCoverage:
 
     @pytest.mark.parametrize("case_name", _ZOO_DEQUANTIZED_CASES)
     @pytest.mark.parametrize("module_name", _ZOO_DEQUANTIZED_MODULES)
-    def test_matches_base_recipe_bitwise(self, case_name, module_name):
+    def test_matches_base_recipe(self, case_name, module_name):
         ref, test = _make_zoo_dequantized_module_pair(module_name)
         inp = _zoo_dequantized_input(module_name)
         ref_recipe, qfactory_recipe = _zoo_dequantized_recipes(case_name)
@@ -1564,10 +1564,14 @@ class TestZooHighPrecisionBackwardFactoryModuleCoverage:
         torch.testing.assert_close(dx_test, dx_ref, rtol=0.0, atol=0.0)
         assert grads_test.keys() == grads_ref.keys()
         for name, grad_ref in grads_ref.items():
+            rtol = 0.0
+            if case_name == "nvfp4_row_scaled" and grad_ref.ndim >= 2:
+                # Fusing the bias gradient can change rounding in the BF16 weight GEMM.
+                rtol = torch.finfo(torch.bfloat16).eps
             torch.testing.assert_close(
                 grads_test[name],
                 grad_ref,
-                rtol=0.0,
+                rtol=rtol,
                 atol=0.0,
                 msg=f"{case_name}/{module_name} grad mismatch for {name}",
             )
