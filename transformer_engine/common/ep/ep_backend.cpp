@@ -390,6 +390,20 @@ EPBackend::~EPBackend() {
   initialized_ = false;
 }
 
+namespace {
+
+std::mutex sm_env_mutex;
+std::string shuffle_sms_applied, preprocess_sms_applied;
+
+void clear_applied_sm_env(const char* name, std::string& applied) {
+  if (!applied.empty() && transformer_engine::getenv(name) == applied) {
+    transformer_engine::unsetenv(name);
+  }
+  applied.clear();
+}
+
+}  // namespace
+
 void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   NVTE_CHECK(!initialized_, "EPBackend already initialized");
 
@@ -410,8 +424,8 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
     NVTE_CHECK(num_sms >= 0 && num_sms <= device_sms, "EP num_sms must be in [0, ", device_sms,
                "], the device SM count, got ", num_sms);
   }
-  NVTE_CHECK(group_config.reserved_sms >= 0 && group_config.reserved_sms < device_sms,
-             "reserved_sms must be in [0, ", device_sms, "), got ", group_config.reserved_sms);
+  NVTE_CHECK(group_config.reserved_sms >= 0, "reserved_sms must be non-negative, got ",
+             group_config.reserved_sms);
   // The overlapped GEMM grids assume the device runs all its SMs as kClusterSize-SM clusters.
   if (group_config.overlap != 0) {
     const int clusters = cuda::max_active_clusters(static_cast<int>(kClusterSize));
@@ -419,37 +433,45 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
                clusters, " clusters of ", kClusterSize, " SMs at once, expected ",
                device_sms / static_cast<int>(kClusterSize));
   }
-  std::array<const char*, 4> override_sources;
-  group_config_ = resolve_comm_sms(group_config, device_sms, override_sources);
+  // A budget applied by a previous init is not a user override.
+  {
+    std::lock_guard<std::mutex> lock(sm_env_mutex);
+    clear_applied_sm_env("NCCL_EP_SHUFFLE_SMS", shuffle_sms_applied);
+    clear_applied_sm_env("NCCL_EP_PREPROCESS_NUM_SMS", preprocess_sms_applied);
+  }
+  std::array<const char*, kNumSmOverrides> override_sources;
+  group_config_ = resolve_sm_overrides(group_config, device_sms, override_sources);
+  NVTE_CHECK(group_config_.reserved_sms < device_sms, "reserved_sms must be in [0, ", device_sms,
+             "), got ", group_config_.reserved_sms);
   // reserved_sms caps the concurrent fused-EP SMs so the reserve stays free for other streams; the
   // GEMM grids size from the cap. The combine reduce runs on shuffle_num_sms + 1 CTAs (the reduce
   // plus its wait block) beside the GEMM, so the combine-side GEMM subtracts that.
-  ep_sm_count_ = device_sms - group_config.reserved_sms;
+  ep_sm_count_ = device_sms - group_config_.reserved_sms;
   combine_reserve_sms_ = 0;
-  if (group_config.reserved_sms > 0) {
+  if (group_config_.reserved_sms > 0) {
     const int cap = ep_sm_count_;
     const int max_dispatch_sms =
         std::max(group_config_.dispatch_fwd_num_sms, group_config_.dispatch_bwd_num_sms);
     NVTE_CHECK(cap - max_dispatch_sms >= static_cast<int>(kClusterSize),
-               "reserved_sms=", group_config.reserved_sms, " leaves a cap of ", cap,
+               "reserved_sms=", group_config_.reserved_sms, " leaves a cap of ", cap,
                " SMs, too few beside the ", max_dispatch_sms,
                "-SM dispatch budget for a two-SM GEMM cluster");
     const int max_combine_sms =
         std::max(group_config_.combine_fwd_num_sms, group_config_.combine_bwd_num_sms);
     // S <= cap - P_c - 3: one reduce wait-block CTA plus one 2-SM cluster beside the combine.
     const int shuffle_headroom = cap - max_combine_sms - 1 - static_cast<int>(kClusterSize);
-    NVTE_CHECK(shuffle_headroom >= 1, "reserved_sms=", group_config.reserved_sms,
+    NVTE_CHECK(shuffle_headroom >= 1, "reserved_sms=", group_config_.reserved_sms,
                " leaves a cap of ", cap, " SMs, too few beside the ", max_combine_sms,
                "-SM combine budget for the combine reduce and a two-SM GEMM cluster");
     constexpr int kDefaultReserveShuffleSms = 32;
-    const int shuffle = group_config.shuffle_num_sms > 0
-                            ? group_config.shuffle_num_sms
-                            : std::min(kDefaultReserveShuffleSms, shuffle_headroom);
-    // Default the reduce / preprocess budgets to cap-aware values when unset; set_sm_env below
-    // passes them to NCCL EP. A user value is kept and only warned about when it overruns the cap.
-    if (group_config.shuffle_num_sms == 0) group_config_.shuffle_num_sms = shuffle;
-    if (group_config.preprocess_num_sms == 0) group_config_.preprocess_num_sms = cap;
-    if (group_config.shuffle_num_sms > 0 && shuffle > shuffle_headroom) {
+    const bool user_shuffle = group_config_.shuffle_num_sms > 0;
+    const int shuffle = user_shuffle ? group_config_.shuffle_num_sms
+                                     : std::min(kDefaultReserveShuffleSms, shuffle_headroom);
+    // Default the reduce / preprocess budgets to cap-aware values when unset. A user value is kept
+    // and only warned about when it overruns the cap.
+    if (!user_shuffle) group_config_.shuffle_num_sms = shuffle;
+    if (group_config_.preprocess_num_sms == 0) group_config_.preprocess_num_sms = cap;
+    if (user_shuffle && shuffle > shuffle_headroom) {
       NVTE_WARN(
           "shuffle_num_sms=", shuffle, " exceeds the reserve-safe bound ", shuffle_headroom,
           " (cap ", cap, " minus the ", max_combine_sms,
@@ -467,14 +489,14 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   cfg.dispatch_num_sms = to_nccl_ep(group_config.dispatch_fwd_num_sms);
   cfg.combine_num_sms = to_nccl_ep(group_config.combine_fwd_num_sms);
   // Pass backward overrides directly; keep AUTO for forward inheritance otherwise.
-  cfg.dispatch_bwd_num_sms =
-      to_nccl_ep(override_sources[2] != nullptr &&
-                         std::strcmp(override_sources[2], "NCCL_EP_DISPATCH_BWD_SMS") == 0
-                     ? group_config_.dispatch_bwd_num_sms
-                     : group_config.dispatch_bwd_num_sms);
+  cfg.dispatch_bwd_num_sms = to_nccl_ep(
+      override_sources[kDispatchBwd] != nullptr &&
+              std::strcmp(override_sources[kDispatchBwd], "NCCL_EP_DISPATCH_BWD_SMS") == 0
+          ? group_config_.dispatch_bwd_num_sms
+          : group_config.dispatch_bwd_num_sms);
   cfg.combine_bwd_num_sms =
-      to_nccl_ep(override_sources[3] != nullptr &&
-                         std::strcmp(override_sources[3], "NCCL_EP_COMBINE_BWD_SMS") == 0
+      to_nccl_ep(override_sources[kCombineBwd] != nullptr &&
+                         std::strcmp(override_sources[kCombineBwd], "NCCL_EP_COMBINE_BWD_SMS") == 0
                      ? group_config_.combine_bwd_num_sms
                      : group_config.combine_bwd_num_sms);
   // 0 = NCCL_EP_AUTO, which enables eager mode (recv buffers sized per routing).
@@ -485,27 +507,21 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   cfg.overflow_policy =
       group_config.drop_on_overflow ? NCCL_EP_OVERFLOW_DROP : NCCL_EP_OVERFLOW_AUTO;
 
-  // The local shuffle/preprocess SM budgets are process-wide NCCL EP env vars; an unset (0)
-  // budget leaves them to NCCL EP. Set before NCCL EP group creation on every init. A value
-  // applied here is cleared when a later init leaves the budget unset; a user-set value is kept.
-  static std::mutex sm_env_mutex;
-  static std::string shuffle_sms_applied, preprocess_sms_applied;
+  // The local shuffle/preprocess SM budgets are process-wide NCCL EP env vars read at group
+  // creation. Apply the resolved budget unless the user's variable already carries it; a value
+  // applied here is cleared at the next init.
   {
     std::lock_guard<std::mutex> lock(sm_env_mutex);
-    auto set_sm_env = [](const char* name, int value, std::string& applied) {
-      if (value > 0) {
-        applied = std::to_string(value);
-        transformer_engine::setenv(name, applied);
-        return;
-      }
-      if (!applied.empty() && transformer_engine::getenv(name) == applied) {
-        transformer_engine::unsetenv(name);
-      }
-      applied.clear();
+    const auto set_sm_env = [](const char* name, int value, const char* source,
+                               std::string& applied) {
+      if (value <= 0 || source != nullptr) return;
+      applied = std::to_string(value);
+      transformer_engine::setenv(name, applied);
     };
-    set_sm_env("NCCL_EP_SHUFFLE_SMS", group_config_.shuffle_num_sms, shuffle_sms_applied);
+    set_sm_env("NCCL_EP_SHUFFLE_SMS", group_config_.shuffle_num_sms, override_sources[kShuffle],
+               shuffle_sms_applied);
     set_sm_env("NCCL_EP_PREPROCESS_NUM_SMS", group_config_.preprocess_num_sms,
-               preprocess_sms_applied);
+               override_sources[kPreprocess], preprocess_sms_applied);
   }
 
   // NCCL EP reads NCCL_EP_DETERMINISTIC at group creation. A user-set value wins; otherwise apply
@@ -545,11 +561,14 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
     api_sm_config.dispatch_bwd_num_sms = api_sm_config.dispatch_fwd_num_sms;
   if (api_sm_config.combine_bwd_num_sms == 0)
     api_sm_config.combine_bwd_num_sms = api_sm_config.combine_fwd_num_sms;
-  const std::pair<const char*, int NVTEEpGroupConfig::*> budgets[] = {
+  const std::pair<const char*, int NVTEEpGroupConfig::*> budgets[kNumSmOverrides] = {
       {"dispatch_fwd_num_sms", &NVTEEpGroupConfig::dispatch_fwd_num_sms},
       {"combine_fwd_num_sms", &NVTEEpGroupConfig::combine_fwd_num_sms},
       {"dispatch_bwd_num_sms", &NVTEEpGroupConfig::dispatch_bwd_num_sms},
-      {"combine_bwd_num_sms", &NVTEEpGroupConfig::combine_bwd_num_sms}};
+      {"combine_bwd_num_sms", &NVTEEpGroupConfig::combine_bwd_num_sms},
+      {"shuffle_num_sms", &NVTEEpGroupConfig::shuffle_num_sms},
+      {"preprocess_num_sms", &NVTEEpGroupConfig::preprocess_num_sms},
+      {"reserved_sms", &NVTEEpGroupConfig::reserved_sms}};
   std::string overrides;
   for (size_t i = 0; i < override_sources.size(); ++i) {
     const auto& [name, field] = budgets[i];

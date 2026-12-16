@@ -6,7 +6,6 @@
 rules."""
 
 import sys
-from types import SimpleNamespace
 
 import pytest
 
@@ -281,87 +280,6 @@ def test_moe_overlap_unsupported_reason(monkeypatch, config_overrides, reason_ov
         assert reason is None
     else:
         assert reason is not None and expected in reason
-
-
-@pytest.fixture
-def bootstrap_ep(monkeypatch):
-    """Capture the bootstrap config without creating a CUDA/NCCL group."""
-    from transformer_engine.pytorch import ep
-
-    for name in ("_EP_GROUP", "_EAGER", "_BOOTSTRAP_SETTINGS"):
-        monkeypatch.setattr(ep, name, getattr(ep, name))
-    monkeypatch.setattr(ep, "_BOOTSTRAPPED", False)
-    monkeypatch.setattr(ep, "_ATEXIT_REGISTERED", True)
-    monkeypatch.setattr(ep, "_moe_overlap_available", lambda: True)
-    monkeypatch.setattr(ep, "_check_nccl_runtime_version", lambda: None)
-    monkeypatch.setattr(ep.dist, "barrier", lambda **_: None)
-    monkeypatch.setattr(ep.torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(ep.tex, "get_nccl_comm_ptr", lambda _: 1)
-    calls = []
-    monkeypatch.setattr(
-        ep.tex, "ep_initialize", lambda *args, **kwargs: calls.append(kwargs), raising=False
-    )
-    group = SimpleNamespace(size=lambda: 2, group_name="test")
-
-    def bootstrap(**kwargs):
-        ep.ep_bootstrap(group, 8, 64, 512, 2, deterministic=False, **kwargs)
-        return calls[-1]
-
-    return ep, bootstrap
-
-
-@pytest.mark.parametrize("env,expected", [(None, 8), ("8", 8), ("0", 0)])
-def test_ep_bootstrap_reserved_sms_env(monkeypatch, bootstrap_ep, recwarn, env, expected):
-    """The bootstrap-time override takes precedence without changing the caller's config."""
-    ep, bootstrap = bootstrap_ep
-    config = ep.EpSmConfig(reserved_sms=8)
-    if env is None:
-        monkeypatch.delenv("NVTE_EP_RESERVED_SMS", raising=False)
-    else:
-        monkeypatch.setenv("NVTE_EP_RESERVED_SMS", env)
-    result = bootstrap(sm_config=config)
-    if expected != config.reserved_sms:
-        warning = recwarn.pop(UserWarning)
-        assert (
-            str(warning.message)
-            == f"NVTE_EP_RESERVED_SMS overrides API reserved_sms=8 with {expected} at ep_bootstrap"
-        )
-        assert warning.filename == __file__
-    assert not recwarn
-    assert result["reserved_sms"] == expected
-    assert result["dispatch_fwd_num_sms"] == ep._OVERLAP_COMM_SMS
-    assert config.reserved_sms == 8 and config.dispatch_fwd_num_sms == 0
-
-
-def test_ep_bootstrap_reserved_sms_env_with_max_num_sms(monkeypatch, bootstrap_ep):
-    _, bootstrap = bootstrap_ep
-    monkeypatch.setenv("NVTE_EP_RESERVED_SMS", "8")
-    with pytest.warns(UserWarning, match="NVTE_EP_RESERVED_SMS.*reserved_sms=0 with 8"):
-        result = bootstrap(max_num_sms=16)
-    assert result["reserved_sms"] == 8
-    assert result["dispatch_fwd_num_sms"] == 16
-
-
-@pytest.mark.parametrize("value", ["-1", "abc", "2147483648"])
-def test_ep_bootstrap_rejects_invalid_reserved_sms_env(monkeypatch, bootstrap_ep, recwarn, value):
-    _, bootstrap = bootstrap_ep
-    monkeypatch.setenv("NVTE_EP_RESERVED_SMS", value)
-    with pytest.raises(ValueError):
-        bootstrap()
-    assert not recwarn
-
-
-def test_ep_bootstrap_failed_override_does_not_warn(monkeypatch, bootstrap_ep, recwarn):
-    ep, bootstrap = bootstrap_ep
-    monkeypatch.setenv("NVTE_EP_RESERVED_SMS", "12")
-
-    def fail_initialize(*args, **kwargs):
-        raise RuntimeError("reserve exceeds device limit")
-
-    monkeypatch.setattr(ep.tex, "ep_initialize", fail_initialize)
-    with pytest.raises(RuntimeError, match="reserve exceeds device limit"):
-        bootstrap()
-    assert not recwarn and not ep._BOOTSTRAPPED
 
 
 def test_ep_bootstrap_rejects_negative_budgets():

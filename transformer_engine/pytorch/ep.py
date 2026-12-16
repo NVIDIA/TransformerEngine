@@ -248,17 +248,6 @@ def ep_bootstrap(
         sm_config = EpSmConfig(dispatch_fwd_num_sms=max_num_sms, combine_fwd_num_sms=max_num_sms)
     sm_config = sm_config or EpSmConfig()
     _check_non_negative_ints(sm_config)
-    api_reserved_sms = sm_config.reserved_sms
-    reserved_sms_env = os.getenv("NVTE_EP_RESERVED_SMS")
-    if reserved_sms_env:
-        try:
-            reserved_sms = int(reserved_sms_env)
-        except ValueError as exc:
-            raise ValueError("NVTE_EP_RESERVED_SMS must be a non-negative int") from exc
-        _check_non_negative_int("ep_bootstrap", "NVTE_EP_RESERVED_SMS", reserved_sms)
-        if reserved_sms > 2**31 - 1:
-            raise ValueError("NVTE_EP_RESERVED_SMS must fit in a signed 32-bit integer")
-        sm_config = replace(sm_config, reserved_sms=reserved_sms)
     if moe_overlap:
         # The overlapped ops split the SMs by these budgets, so an unset one takes the default.
         sm_config = replace(
@@ -334,12 +323,6 @@ def ep_bootstrap(
     if not _ATEXIT_REGISTERED:
         atexit.register(_atexit_finalize)
         _ATEXIT_REGISTERED = True
-    if sm_config.reserved_sms != api_reserved_sms:
-        warnings.warn(
-            f"NVTE_EP_RESERVED_SMS overrides API reserved_sms={api_reserved_sms}"
-            f" with {sm_config.reserved_sms} at ep_bootstrap",
-            stacklevel=2,
-        )
 
 
 def is_ep_bootstrapped() -> bool:

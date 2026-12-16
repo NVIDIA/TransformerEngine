@@ -10,15 +10,33 @@
 #include <transformer_engine/ep.h>
 
 #include <array>
+#include <climits>
 #include <cstdlib>
+
+#include "../util/logging.h"
 
 namespace transformer_engine {
 namespace ep {
 
-// Resolve communication overrides as NCCL EP does at group creation. Zero keeps an unknown
-// algorithm default; an unset backward budget inherits the resolved forward budget.
-inline NVTEEpGroupConfig resolve_comm_sms(NVTEEpGroupConfig config, int device_sms,
-                                          std::array<const char*, 4>& sources) {
+// Indices into the override sources returned by resolve_sm_overrides.
+enum SmOverride {
+  kDispatchFwd,
+  kCombineFwd,
+  kDispatchBwd,
+  kCombineBwd,
+  kShuffle,
+  kPreprocess,
+  kReserved,
+  kNumSmOverrides
+};
+
+// Resolve SM budget environment overrides over the API config. Communication, shuffle and
+// preprocess budgets follow NCCL EP's group-creation rules: zero keeps an unknown algorithm
+// default, an unset backward budget inherits the resolved forward budget. sources[i] names the
+// variable that set budget i, or is null when the API value stands.
+inline NVTEEpGroupConfig resolve_sm_overrides(NVTEEpGroupConfig config, int device_sms,
+                                              std::array<const char*, kNumSmOverrides>& sources) {
+  sources.fill(nullptr);
   const auto override_sms = [device_sms](const char* name, int fallback, const char*& source) {
     const char* value = std::getenv(name);
     if (value == nullptr) return fallback;
@@ -32,24 +50,40 @@ inline NVTEEpGroupConfig resolve_comm_sms(NVTEEpGroupConfig config, int device_s
   };
   const char* shared_source = nullptr;
   const int shared = override_sms("NCCL_EP_COMM_SMS", 0, shared_source);
-  sources.fill(shared_source);
+  sources[kDispatchFwd] = sources[kCombineFwd] = shared_source;
+  sources[kDispatchBwd] = sources[kCombineBwd] = shared_source;
   const auto shared_sms = [shared](int requested) { return shared > 0 ? shared : requested; };
-  config.dispatch_fwd_num_sms =
-      override_sms("NCCL_EP_DISPATCH_SMS", shared_sms(config.dispatch_fwd_num_sms), sources[0]);
-  config.combine_fwd_num_sms =
-      override_sms("NCCL_EP_COMBINE_SMS", shared_sms(config.combine_fwd_num_sms), sources[1]);
-  if (config.dispatch_bwd_num_sms == 0) sources[2] = sources[0];
-  if (config.combine_bwd_num_sms == 0) sources[3] = sources[1];
+  config.dispatch_fwd_num_sms = override_sms(
+      "NCCL_EP_DISPATCH_SMS", shared_sms(config.dispatch_fwd_num_sms), sources[kDispatchFwd]);
+  config.combine_fwd_num_sms = override_sms(
+      "NCCL_EP_COMBINE_SMS", shared_sms(config.combine_fwd_num_sms), sources[kCombineFwd]);
+  if (config.dispatch_bwd_num_sms == 0) sources[kDispatchBwd] = sources[kDispatchFwd];
+  if (config.combine_bwd_num_sms == 0) sources[kCombineBwd] = sources[kCombineFwd];
   config.dispatch_bwd_num_sms =
       override_sms("NCCL_EP_DISPATCH_BWD_SMS",
                    config.dispatch_bwd_num_sms > 0 ? shared_sms(config.dispatch_bwd_num_sms)
                                                    : config.dispatch_fwd_num_sms,
-                   sources[2]);
+                   sources[kDispatchBwd]);
   config.combine_bwd_num_sms =
       override_sms("NCCL_EP_COMBINE_BWD_SMS",
                    config.combine_bwd_num_sms > 0 ? shared_sms(config.combine_bwd_num_sms)
                                                   : config.combine_fwd_num_sms,
-                   sources[3]);
+                   sources[kCombineBwd]);
+  config.shuffle_num_sms =
+      override_sms("NCCL_EP_SHUFFLE_SMS", config.shuffle_num_sms, sources[kShuffle]);
+  config.preprocess_num_sms =
+      override_sms("NCCL_EP_PREPROCESS_NUM_SMS", config.preprocess_num_sms, sources[kPreprocess]);
+
+  constexpr const char* kReservedName = "NVTE_EP_RESERVED_SMS";
+  const char* reserved = std::getenv(kReservedName);
+  if (reserved != nullptr && *reserved != '\0') {
+    char* end = nullptr;
+    const long sms = std::strtol(reserved, &end, 10);
+    NVTE_CHECK(*end == '\0' && sms >= 0 && sms <= INT_MAX, kReservedName,
+               " must be a non-negative int, got ", reserved);
+    config.reserved_sms = static_cast<int>(sms);
+    sources[kReserved] = kReservedName;
+  }
   return config;
 }
 
