@@ -7,10 +7,11 @@ direction quantizes X, the columnwise direction quantizes RHT(X^T). This is the 
 kernel row_col_rht_gemm_device (hadamard_transform/row_cast_col_hadamard_transform_cast_fusion.cu)
 with the same scales and round-to-nearest bytes.
 
-A persistent grid walks 64x128 tiles of X staged in shared memory by TMA. Every warp quantizes
-eight tile rows and owns 16 tile columns of the columnwise direction, whose RHT is a warp MMA
-(m16n8k16, twice per 16x16 block) from a zero accumulator, rounded to BF16 as the CUDA kernel
-does.
+The grid has a CTA for every 64x128 tile of X, which TMA stages in shared memory. The resident
+CTAs take the tiles of CTAs that have not launched yet through cluster launch control, so the
+SMs that run faster take more tiles. Every warp quantizes eight tile rows and owns 16 tile
+columns of the columnwise direction, whose RHT is a warp MMA (m16n8k16, twice per 16x16 block)
+from a zero accumulator, rounded to BF16 as the CUDA kernel does.
 """
 
 from typing import Optional
@@ -96,10 +97,9 @@ class NVFP4QuantizeRHTG2SKernel:
 
     @staticmethod
     def target_ctas_per_sm(cfg: NVFP4QuantizeConfig) -> int:
-        """Resident CTAs per SM the kernel is built for (its launch bounds, and the persistent
-        grid holds exactly this many): the occupancy each config's registers allow anyway. Both
-        directions or stochastic rounding fit three, the RHT alone four and the rowwise
-        round-to-nearest stream five."""
+        """Resident CTAs per SM the kernel is built for (its launch bounds): the occupancy each
+        config's registers allow anyway. Both directions or stochastic rounding fit three, the
+        RHT alone four and the rowwise round-to-nearest stream five."""
         if cfg.USE_STOCHASTIC_ROUNDING or (cfg.RETURN_TRANSPOSE and cfg.RETURN_ROWWISE):
             return 3
         if cfg.RETURN_TRANSPOSE:
@@ -112,12 +112,13 @@ class NVFP4QuantizeRHTG2SKernel:
         self.STAGES = self.num_stages()
 
     def num_stages(self) -> int:
-        """Stages of the x ring, each with its barrier and its tile's scale staging: as many as
-        fit beside the CTA's other shared memory in an SM's share for CTAS_PER_SM CTAs, at least
-        two and at most three."""
+        """Stages of the x ring, each with its barrier, its tile's coordinates and its tile's
+        scale staging: as many as fit beside the CTA's other shared memory in an SM's share for
+        CTAS_PER_SM CTAs, at least two and at most three."""
         cfg = self.cfg
-        stage_bytes = self.TILE_M * self.TILE_N * 2 + 8
-        other_bytes = 128  # alignment padding, at most 128 B
+        stage_bytes = self.TILE_M * self.TILE_N * 2 + 8 + 8
+        # Alignment padding (at most 128 B) and the tile claim's barrier and response.
+        other_bytes = 128 + 32
         if cfg.RETURN_TRANSPOSE:
             other_bytes += self.TILE_N * self.TILE_M * 2 + self.TABLE * 4
             if cfg.WITH_GEMM_SWIZZLED_SCALES:
@@ -205,7 +206,8 @@ class NVFP4QuantizeRHTG2SKernel:
             cpasync.CopyBulkTensorTileG2SOp(), mX, stage_layout, (self.TILE_M, self.TILE_N)
         )
         num_tiles = (M // self.TILE_M) * (N // self.TILE_N)
-        grid = cutlass.min(num_tiles, self.CTAS_PER_SM * device_sm_count())
+        # Divides a walk position by the tiles of a group of row tiles (see kernel).
+        group_div = cute.fast_divmod_create_divisor_v2(self.GROUP_TILES * (N // self.TILE_N))
         self.kernel(
             mX,
             mO_row,
@@ -220,8 +222,9 @@ class NVFP4QuantizeRHTG2SKernel:
             tma_view,
             stages_layout,
             rht_layout,
+            group_div,
         ).launch(
-            grid=[grid, 1, 1],
+            grid=[num_tiles, 1, 1],
             block=[self.THREADS, 1, 1],
             stream=stream,
             min_blocks_per_mp=self.CTAS_PER_SM,
@@ -246,6 +249,7 @@ class NVFP4QuantizeRHTG2SKernel:
         tma_view: cute.Tensor,
         stages_layout: cute.ComposedLayout,
         rht_layout: cute.ComposedLayout,
+        group_div: cute.FastDivmodDivisorV2,
     ):
         """Device entry of the fused RHT quantize kernel."""
         cfg = self.cfg
@@ -254,7 +258,6 @@ class NVFP4QuantizeRHTG2SKernel:
         M, N = mX.shape
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
-        grid, _, _ = cute.arch.grid_dim()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         lane = cute.arch.lane_idx()
 
@@ -270,6 +273,11 @@ class NVFP4QuantizeRHTG2SKernel:
                 BFloat16, rht_layout.outer, byte_alignment=1024, swizzle=rht_layout.inner
             )
         mbar = smem.allocate_array(Int64, self.STAGES, byte_alignment=8)
+        # Row and column tile of each stage's tile; row tile -1 once the CTA has no more tiles.
+        sTile = smem.allocate_tensor(Int32, cute.make_layout((2, self.STAGES)), byte_alignment=8)
+        # The tile claim's barrier and the 16-byte response of its cluster launch control query.
+        clc_mbar = smem.allocate_array(Int64, 1, byte_alignment=8)
+        clc_resp = smem.allocate_array(Uint32, 4, byte_alignment=16)
         tab_col = None
         sColSc = None
         if cutlass.const_expr(COLWISE):
@@ -287,19 +295,17 @@ class NVFP4QuantizeRHTG2SKernel:
             )
 
         # ---- the tile walk ----
-        # Walk position t: group gi = t / group_tiles of GROUP_TILES row tiles, offset ti in it
-        # (see tile_coords). The last group holds the remaining row tiles, so every position is a
-        # tile of X. Each CTA steps by the grid, which is step_groups groups and step_offset tiles.
+        # Walk position t: group gi = t / group_div of GROUP_TILES row tiles, offset ti in it (see
+        # tile_coords). The last group holds the remaining row tiles, so every position is a tile
+        # of X. A CTA takes its own position, then claims the positions of CTAs that have not
+        # launched yet. Launch control has handed them out in launch order (PTX does not promise
+        # an order), which keeps the tiles in flight close together in the walk. With no more
+        # tiles than resident CTAs there is nothing to claim.
         num_tm = M // self.TILE_M
-        group_tiles = self.GROUP_TILES * (N // self.TILE_N)
         num_tiles = num_tm * (N // self.TILE_N)
-        step_groups = grid // group_tiles
-        step_offset = grid - step_groups * group_tiles
-        tile = bidx
-        gi = tile // group_tiles
-        ti = tile - gi * group_tiles
-        tm, tn = self.tile_coords(gi, ti, num_tm)
-        walk = (num_tm, group_tiles, num_tiles, step_groups, step_offset, grid)
+        claiming = num_tiles > self.CTAS_PER_SM * device_sm_count()
+        walk = (num_tm, group_div)
+        tm, tn = self.walk_coords(bidx, walk)
 
         gX = cute.zipped_divide(tma_view, (self.TILE_M, self.TILE_N))
         tXsX, tXgX = cpasync.tma_partition(
@@ -313,11 +319,15 @@ class NVFP4QuantizeRHTG2SKernel:
                 # barrier that publishes the staged scales to the flush.
                 for s in cutlass.range_constexpr(self.STAGES):
                     cute.arch.mbarrier_init(mbar + s, self.THREADS)
+                cute.arch.mbarrier_init(clc_mbar, 1)
                 cute.arch.mbarrier_init_fence()
         cute.arch.sync_threads()
 
-        # The first fetch goes out before the per-tensor constants below.
+        # The first fetch and the first claim go out before the per-tensor constants below.
+        # Warp 0 keeps one claim in flight for as long as claims succeed.
         self.issue_tile(tma_atom, tXgX, tXsX, mbar, tm, tn, 0, warp_idx)
+        if warp_idx == 0 and claiming:
+            self.issue_claim(clc_mbar, clc_resp)
 
         # ---- per-tensor constants ----
         # The coefficient depends only on the scale byte, so each direction tabulates it once.
@@ -372,33 +382,33 @@ class NVFP4QuantizeRHTG2SKernel:
         smem_tensors = (sX, sR, sRowSc, sColSc)
         outs = (gO_row, gS_row, gO_col, gS_col)
         tma = (tma_atom, tXgX, tXsX, mbar)
+        claims = (sTile, clc_mbar, clc_resp)
 
         # The first stage's barrier also publishes the tables.
         cute.arch.mbarrier_arrive(mbar)
         cute.arch.mbarrier_wait(mbar, 0)
 
         # The other stages fill once the first tile has landed, which then has the bandwidth alone.
-        fetch_tile, fetch_gi, fetch_ti = tile, gi, ti
+        claim_phase = Int32(0)
         for s in cutlass.range_constexpr(1, self.STAGES - 1):
-            fetch_tile = fetch_tile + grid
-            fetch_gi, fetch_ti = self.walk_step(fetch_gi, fetch_ti, walk)
-            if fetch_tile < num_tiles:
-                fetch_tm, fetch_tn = self.tile_coords(fetch_gi, fetch_ti, num_tm)
-                self.issue_tile(tma_atom, tXgX, tXsX, mbar, fetch_tm, fetch_tn, s, warp_idx)
+            if warp_idx == 0:
+                claiming, claim_phase = self.fetch_claimed_tile(
+                    walk, tma, claims, claiming, claim_phase, s, warp_idx
+                )
 
         # The walk is unrolled over the stages, so every stage offset is a constant.
         phase = Int32(0)
         more = Boolean(True)
         while more:
-            tile, gi, ti, tm, tn, more = self.process_tile(
-                outs, consts, smem_tensors, walk, tma, tile, gi, ti, tm, tn, phase, 0,
-                tidx, warp_idx, lane,
+            tm, tn, more, claiming, claim_phase = self.process_tile(
+                outs, consts, smem_tensors, walk, tma, claims, tm, tn, phase, 0,
+                claiming, claim_phase, tidx, warp_idx, lane,
             )  # fmt: skip
             for stage in cutlass.range_constexpr(1, self.STAGES):
                 if more:
-                    tile, gi, ti, tm, tn, more = self.process_tile(
-                        outs, consts, smem_tensors, walk, tma, tile, gi, ti, tm, tn, phase, stage,
-                        tidx, warp_idx, lane,
+                    tm, tn, more, claiming, claim_phase = self.process_tile(
+                        outs, consts, smem_tensors, walk, tma, claims, tm, tn, phase, stage,
+                        claiming, claim_phase, tidx, warp_idx, lane,
                     )  # fmt: skip
                     if cutlass.const_expr(stage == self.STAGES - 1):
                         phase = phase ^ 1
@@ -418,15 +428,56 @@ class NVFP4QuantizeRHTG2SKernel:
         return tm, tn
 
     @cute.jit
-    def walk_step(self, gi: Int32, ti: Int32, walk):
-        """Group and offset of the walk position one grid step after (gi, ti)."""
-        _, group_tiles, _, step_groups, step_offset, _ = walk
-        next_gi = gi + step_groups
-        next_ti = ti + step_offset
-        if next_ti >= group_tiles:
-            next_ti = next_ti - group_tiles
-            next_gi = next_gi + 1
-        return next_gi, next_ti
+    def walk_coords(self, t: Int32, walk):
+        """Row and column tile of walk position t."""
+        num_tm, group_div = walk
+        gi, ti = divmod(t, group_div)
+        return self.tile_coords(gi, ti, num_tm)
+
+    @cute.jit
+    def issue_claim(self, clc_mbar: cute.Pointer, clc_resp: cute.Pointer):
+        """Ask launch control to cancel a CTA that has not launched yet, so that this CTA takes
+        its tile; the response lands in clc_resp and completes clc_mbar."""
+        with cute.arch.elect_one():
+            cute.arch.mbarrier_arrive_and_expect_tx(clc_mbar, 16)
+            cute.arch.issue_clc_query(clc_mbar, clc_resp, multicast=False)
+
+    @cute.jit
+    def fetch_claimed_tile(
+        self,
+        walk,
+        tma,
+        claims,
+        claiming: Boolean,
+        claim_phase: Int32,
+        stage: cutlass.Constexpr[int],
+        warp_idx: Int32,
+    ):
+        """Warp 0: take the tile of the claim in flight, fetch it into `stage`, record its
+        coordinates there and claim the next one. A claim fails once every CTA has launched (or
+        for another reason): then the CTA has no more tiles and claims no more."""
+        tma_atom, tXgX, tXsX, mbar = tma
+        sTile, clc_mbar, clc_resp = claims
+        t = Int32(-1)
+        if claiming:
+            cute.arch.mbarrier_wait(clc_mbar, claim_phase)
+            claim_phase = claim_phase ^ 1
+            ctaid, _, _, claimed = cute.arch.clc_response(clc_resp)
+            # The response is read before the next query writes it through the async proxy.
+            cute.arch.fence_proxy("async.shared", space="cta")
+            claiming = claimed != 0
+            if claiming:
+                t = ctaid
+                self.issue_claim(clc_mbar, clc_resp)
+        tm = Int32(-1)
+        tn = Int32(0)
+        if t >= 0:
+            tm, tn = self.walk_coords(t, walk)
+            self.issue_tile(tma_atom, tXgX, tXsX, mbar, tm, tn, stage, warp_idx)
+        with cute.arch.elect_one():
+            sTile[0, stage] = tm
+            sTile[1, stage] = tn
+        return claiming, claim_phase
 
     @cute.jit
     def issue_tile(
@@ -457,40 +508,34 @@ class NVFP4QuantizeRHTG2SKernel:
         smem_tensors,
         walk,
         tma,
-        tile: Int32,
-        gi: Int32,
-        ti: Int32,
+        claims,
         tm: Int32,
         tn: Int32,
         phase: Int32,
         stage: cutlass.Constexpr[int],
+        claiming: Boolean,
+        claim_phase: Int32,
         tidx: Int32,
         warp_idx: Int32,
         lane: Int32,
     ):
-        """Quantize the tile staged in `stage` after fetching the tile STAGES - 1 steps ahead
-        into the stage before it; return the next tile's walk state and whether it exists."""
+        """Quantize the tile staged in `stage` after fetching the CTA's tile STAGES - 1 steps
+        ahead into the stage before it; return the next tile's coordinates, whether it exists,
+        and the claim state."""
         cfg = self.cfg
-        num_tm, _, num_tiles, _, _, grid = walk
-        tma_atom, tXgX, tXsX, mbar = tma
+        mbar = tma[3]
         _, gS_row, _, gS_col = outs
         _, _, sRowSc, sColSc = smem_tensors
+        sTile = claims[0]
 
         # The previous tile's barrier released the stage before this one, so the tile
         # STAGES - 1 steps ahead is fetched into it at once and lands under the work of the
         # tiles before it.
-        next_tile = tile + grid
-        more = next_tile < num_tiles
-        next_gi, next_ti = self.walk_step(gi, ti, walk)
-        next_tm, next_tn = self.tile_coords(next_gi, next_ti, num_tm)
-        fetch_tile, fetch_gi, fetch_ti = next_tile, next_gi, next_ti
-        for _ in cutlass.range_constexpr(self.STAGES - 2):
-            fetch_tile = fetch_tile + grid
-            fetch_gi, fetch_ti = self.walk_step(fetch_gi, fetch_ti, walk)
-        if fetch_tile < num_tiles:
-            fetch_tm, fetch_tn = self.tile_coords(fetch_gi, fetch_ti, num_tm)
-            fetch_stage = (stage + self.STAGES - 1) % self.STAGES
-            self.issue_tile(tma_atom, tXgX, tXsX, mbar, fetch_tm, fetch_tn, fetch_stage, warp_idx)
+        if warp_idx == 0:
+            claiming, claim_phase = self.fetch_claimed_tile(
+                walk, tma, claims, claiming, claim_phase, (stage + self.STAGES - 1) % self.STAGES,
+                warp_idx,
+            )  # fmt: skip
 
         if cutlass.const_expr(cfg.RETURN_TRANSPOSE):
             self.colwise_pass(outs, consts, smem_tensors, tm, tn, stage, tidx, warp_idx, lane)
@@ -503,12 +548,14 @@ class NVFP4QuantizeRHTG2SKernel:
         next_stage = (stage + 1) % self.STAGES
         cute.arch.mbarrier_arrive(mbar + next_stage)
         cute.arch.mbarrier_wait(mbar + next_stage, phase ^ (1 if next_stage == 0 else 0))
+        next_tm = sTile[0, next_stage]
+        next_tn = sTile[1, next_stage]
 
         if cutlass.const_expr(cfg.RETURN_ROWWISE):
             self.flush_row_scales(gS_row, sRowSc[None, None, stage], tm, tn, tidx)
         if cutlass.const_expr(cfg.RETURN_TRANSPOSE and cfg.WITH_GEMM_SWIZZLED_SCALES):
             self.flush_col_scales(gS_col, sColSc[None, None, stage], tm, tn, tidx)
-        return next_tile, next_gi, next_ti, next_tm, next_tn, more
+        return next_tm, next_tn, next_tm >= 0, claiming, claim_phase
 
     @staticmethod
     def store_global(values: cute.Tensor, dst: cute.Tensor):
