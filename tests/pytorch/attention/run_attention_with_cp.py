@@ -1435,7 +1435,7 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
 
     from transformer_engine.pytorch.constants import _FusedProjections
     from transformer_engine.pytorch.attention.fused_projection_cp import linear_with_cp_a2a
-    from transformer_engine.pytorch import MultiheadAttention
+    from transformer_engine.pytorch import MultiheadAttention, TransformerLayer
     from transformer_engine.pytorch.attention import RotaryPositionEmbedding
     from transformer_engine.pytorch.attention.dot_product_attention import (
         context_parallel as cp_ops,
@@ -1543,6 +1543,49 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
         except AssertionError as error:
             failure = str(error)
         uniform(not failure, f"{name}: {failure or 'failed on another rank'}")
+
+    def check_transformer_layer(x, dy, rope):
+        torch.manual_seed(1234)  # Replicated weights on the CP ranks.
+        layer = TransformerLayer(
+            width,
+            2 * width,
+            heads,
+            num_gqa_groups=groups,
+            params_dtype=x.dtype,
+            fuse_qkv_params=True,
+            bias=False,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+        ).cuda()
+
+        def step(fuse_qkv):
+            layer.set_context_parallel_group(
+                group,
+                ranks,
+                candidate.core_attention.cp_stream,
+                "a2a",
+                fuse_qkv_proj=fuse_qkv,
+                fuse_out_proj=False,
+                max_local_tokens=capacity,
+            )
+            layer.zero_grad(set_to_none=True)
+            inp = x.detach().requires_grad_()
+            before = peer_calls, pull_calls
+            out = layer(inp, rotary_pos_emb=rope)
+            out.backward(dy)
+            uniform(
+                (peer_calls - before[0], pull_calls - before[1]) == (int(fuse_qkv), int(fuse_qkv)),
+                "TransformerLayer QKV forward/backward route",
+            )
+            return out.detach(), inp.grad, {n: p.grad for n, p in layer.named_parameters()}
+
+        ref_out, ref_dx, ref_dw = step(False)
+        out, dx, dw = step(True)
+        compare(out, ref_out, "TransformerLayer output")
+        compare(dx, ref_dx, "TransformerLayer input gradient")
+        for name in ref_dw:
+            uniform(dw[name] is not None and ref_dw[name] is not None, name)
+            compare(dw[name], ref_dw[name], name)
 
     with patch.object(PreparedPeerWriteGemmTHD, "__call__", peer_thd), patch.object(
         PreparedHeadShardPullGemmTHD, "__call__", pull_thd
@@ -1825,6 +1868,8 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         sum(bool(mask) for mask in masks),
                         sum(bool(mask) for mask in masks),
                     )
+                    if test_sites and not thd:
+                        check_transformer_layer(x, dy, rope)
                     print(
                         f"Projection/CP fusion normalized MHA passed: {arguments['normalization']},"
                         f" {qkv_format}, masks={[int(mask) for mask in masks]}",
