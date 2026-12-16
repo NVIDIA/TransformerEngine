@@ -932,7 +932,11 @@ class MultiheadAttention(torch.nn.Module):
 
         projection_ops = _projection_ops
         projection_cp_fusion_plan = None
-        if projection_ops is not None and projection_ops._group_mask(self.core_attention.cp_group):
+        if (
+            projection_ops is not None
+            and self.core_attention.cp_comm_type == "a2a"
+            and projection_ops._group_mask(self.core_attention.cp_group)
+        ):
             projection_cp_fusion_plan = projection_ops.prepare_projection_cp_fusion(
                 self,
                 hidden_states,

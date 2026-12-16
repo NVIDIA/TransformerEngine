@@ -94,6 +94,7 @@ def test_thd_attention_policies_plumbed_through_attention_layers(
         from transformer_engine.pytorch.attention import fused_projection_cp, multi_head_attention
 
         # Exercise MHA's eligibility predicate without a distributed group in this unit test.
+        monkeypatch.setattr(module.core_attention, "cp_comm_type", "a2a")
         monkeypatch.setattr(multi_head_attention, "_projection_ops", fused_projection_cp)
         monkeypatch.setattr(fused_projection_cp, "_group_mask", lambda group: True)
     module.eval()
