@@ -379,7 +379,7 @@ def _test_linear(
         )
     if te.module.base.using_cublasmp_backend() and not quantized_compute:
         # cuBLASMp's GEMM+RS kernel runs a slightly different GEMM algo than Userbuffers
-        # (e.g. split-accumulator is always enabled) so it very narrowly violates the default
+        # so it very narrowly violates the default
         # bf16 rtol. This is not a regression, just a quirk of how the algorithms line up at the
         # precision floor. So we relax rtol only (atol stays same) to allow for this without
         # masking real regressions.
@@ -431,13 +431,18 @@ if torch.cuda.device_count() > 1:
 
 @pytest.mark.parametrize("world_size", _world_sizes)
 @pytest.mark.parametrize("quantization", quantization_list)
+@pytest.mark.parametrize("use_cublasmp", (False, True), ids=("userbuffers", "cublasmp"))
 def test_fuser_ops_with_userbuffers(
     *,
     world_size: int,
     dtype: torch.dtype = torch.bfloat16,
     quantization: Optional[str],
+    use_cublasmp: bool,
 ) -> None:
     """Launch parallel job and run tests"""
+
+    if use_cublasmp and not tex.nvte_built_with_cublasmp():
+        pytest.skip("Transformer Engine not built with cuBLASMp (NVTE_WITH_CUBLASMP=0).")
 
     # Parallel job launcher
     command = []
@@ -462,6 +467,8 @@ def test_fuser_ops_with_userbuffers(
     )
     if quantization is not None:
         command.extend(("--quantization", quantization))
+    if use_cublasmp:
+        command.append("--use-cublasmp")
 
     # Environment
     env = dict(os.environ)
@@ -492,9 +499,11 @@ def main() -> None:
     parser.add_argument("--use-cublasmp", action="store_true")
     args = parser.parse_args()
 
-    # Run parallel tests if needed
-    if args.parallel:
+    # Exit early if no parallel tests are needed
+    if not args.parallel:
+        return
 
+    try:
         # Model config
         model_config = ModelConfig(
             sequence_length=args.sequence_length,
@@ -538,6 +547,13 @@ def main() -> None:
 
         # Clean up
         te.module.base.destroy_ub()
+        torch.distributed.barrier(group)
+        torch.cuda.synchronize()
+
+    finally:
+        # Stop NCCL background work before the CUDA runtime shuts down.
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
 
 
 if __name__ == "__main__":

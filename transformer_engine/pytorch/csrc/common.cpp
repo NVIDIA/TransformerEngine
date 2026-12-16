@@ -101,31 +101,6 @@ transformer_engine::DType getTransformerEngineFP8Type(bool e4m3_if_hybrid,
   return transformer_engine::DType::kFloat8E5M2;
 }
 
-pybind11::object MakePythonDType(transformer_engine::DType dtype) {
-  constexpr size_t num_dtypes = static_cast<size_t>(transformer_engine::DType::kNumTypes);
-  const size_t idx = static_cast<size_t>(dtype);
-  NVTE_CHECK(idx < num_dtypes, "Invalid DType (", idx, ").");
-
-  // Cache one ``transformer_engine.pytorch.DType`` member per value, built once in a
-  // thread-safe C++11 "magic static" initializer.
-  static const std::array<pybind11::object, num_dtypes> cache = [] {
-    pybind11::object dtype_cls =
-        pybind11::module_::import("transformer_engine.pytorch").attr("DType");
-    std::array<pybind11::object, num_dtypes> members;
-    for (pybind11::handle member : dtype_cls) {
-      const size_t value = member.attr("value").cast<size_t>();
-      if (value < num_dtypes) {
-        members[value] = pybind11::reinterpret_borrow<pybind11::object>(member);
-      }
-    }
-    return members;
-  }();
-  const pybind11::object& member = cache[idx];
-  NVTE_CHECK(static_cast<bool>(member), "No transformer_engine.pytorch.DType member for DType (",
-             idx, "); the Python DType enum is out of sync with the C++ enum.");
-  return member;
-}
-
 TensorWrapper makeTransformerEngineTensor(py::handle tensor, py::handle quantizer) {
   NVTE_CHECK(!tensor.is_none(), "Tensor is not allocated!");
   std::unique_ptr<Quantizer> my_quantizer = convert_quantizer(quantizer);
@@ -236,7 +211,9 @@ transformer_engine::TensorWrapper makeTransformerEngineTensor(
   ret.set_amax(amax_ptr, DType::kFloat32, meta_shape);
   ret.set_scale(scale_ptr, DType::kFloat32, meta_shape);
   auto scale_inv_dtype =
-      (scaling_mode == NVTE_MXFP8_1D_SCALING) ? DType::kFloat8E8M0 : DType::kFloat32;
+      (scaling_mode == NVTE_MXFP8_1D_SCALING || scaling_mode == NVTE_MXFP4_1D_SCALING)
+          ? DType::kFloat8E8M0
+          : DType::kFloat32;
   ret.set_rowwise_scale_inv(scale_inv_ptr, scale_inv_dtype, scale_inv_shape);
   return ret;
 }
@@ -253,9 +230,11 @@ transformer_engine::TensorWrapper makeTransformerEngineTensor(
   const std::vector<size_t> meta_shape{1};
   ret.set_amax(amax_ptr, DType::kFloat32, meta_shape);
   ret.set_scale(scale_ptr, DType::kFloat32, meta_shape);
-  auto scale_inv_dtype = (scaling_mode == NVTE_MXFP8_1D_SCALING)   ? DType::kFloat8E8M0
-                         : (scaling_mode == NVTE_NVFP4_1D_SCALING) ? DType::kFloat8E4M3
-                                                                   : DType::kFloat32;
+  auto scale_inv_dtype =
+      (scaling_mode == NVTE_MXFP8_1D_SCALING || scaling_mode == NVTE_MXFP4_1D_SCALING)
+          ? DType::kFloat8E8M0
+      : (scaling_mode == NVTE_NVFP4_1D_SCALING) ? DType::kFloat8E4M3
+                                                : DType::kFloat32;
   ret.set_rowwise_scale_inv(scale_inv_ptr, scale_inv_dtype, scale_inv_shape);
   ret.set_columnwise_scale_inv(columnwise_scale_inv_ptr, scale_inv_dtype,
                                columnwise_scale_inv_shape);

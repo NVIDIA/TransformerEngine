@@ -14,6 +14,7 @@ from torch.nn import Parameter
 
 from transformer_engine.pytorch.quantization import (
     FP8GlobalStateManager,
+    RecipeState,
 )
 from transformer_engine.pytorch._extra_state import UNSAFE_PICKLE_EXTRA_STATE_ENV
 from transformer_engine.pytorch.utils import (
@@ -48,10 +49,19 @@ from transformer_engine.pytorch.distributed import (
     in_fp8_activation_recompute_phase,
 )
 from transformer_engine.pytorch.cpp_extensions import general_gemm
+from transformer_engine.pytorch.module import (
+    layernorm_linear as layernorm_linear_impl,
+    linear as linear_impl,
+)
 from transformer_engine.common import recipe
 from transformer_engine.pytorch import DType
-import transformer_engine_torch as tex
-from utils import ModelConfig, recipe_id, reset_rng_states, skip_unsupported_backward_override
+from utils import (
+    ModelConfig,
+    dtype_tols,
+    recipe_id,
+    reset_rng_states,
+    skip_unsupported_backward_override,
+)
 
 # Only run FP8 tests on supported devices.
 fp8_available, reason_for_no_fp8 = is_fp8_available(return_reason=True)
@@ -138,17 +148,14 @@ def nvfp4_rht_and_2d_quantization():
 
 
 def nvfp4_row_scaled():
-    nvfp4_recipe = recipe.NVFP4BlockScaling(
-        disable_rht=True,
+    return recipe.NVFP4BlockScaling(
+        disable_rht=False,
         disable_stochastic_rounding=True,
         disable_2d_quantization=True,
         row_scaled_activation=True,
-        backward_override="high_precision",
+        row_scaled_weight=True,
+        backward_override=None,
     )
-    nvfp4_recipe.fp4_quant_fwd_inp = recipe.QParams()
-    nvfp4_recipe.fp4_quant_fwd_weight = recipe.QParams()
-    nvfp4_recipe.fp4_quant_bwd_grad = recipe.QParams()
-    return nvfp4_recipe
 
 
 def nvfp4_4over6():
@@ -273,6 +280,22 @@ def _disable_bf16_reduced_precision_reduction():
 @pytest.fixture(autouse=True)
 def disable_bf16_reduced_precision_reduction():
     with _disable_bf16_reduced_precision_reduction():
+        yield
+
+
+@contextmanager
+def _enable_tf32_matmul():
+    original_value = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = original_value
+
+
+@pytest.fixture(autouse=True)
+def enable_tf32_matmul():
+    with _enable_tf32_matmul():
         yield
 
 
@@ -1641,6 +1664,171 @@ def test_linear_accuracy(dtype, bs, model, return_bias, bias):
             assert_allclose(te_output, torch_output, tolerance, rtol[dtype])
 
 
+def _tight_linear_dims(recipe_obj) -> Tuple[int, int, int, int, int, int]:
+    """Return tightest (M, N, K) for inference and training for a recipe.
+
+    Constraints:
+    - cuBLAS needs 16B-aligned leading dims: 16 elts for FP8, 32 for FP4.
+    - Linear(K, N) fprop has lda=ldb=K, ldc=N (no M alignment needed).
+    - Training adds wgrad/dgrad with lda/ldb/ldc spanning M, N, K -> all must be aligned.
+    - Float8BlockScaling swizzle requires data_rows (first dim) % 4.
+    - NVFP4 RHT requires input first dim % 16 (subsumed by 32-elt alignment for training).
+    """
+    if recipe_obj.delayed() or recipe_obj.float8_current_scaling():
+        return (1, 16, 16, 16, 16, 16)
+    if recipe_obj.mxfp8():
+        # MXFP8 needs each scaling dim >= 32-element block size; K for fprop,
+        # and M/N as well for wgrad/dgrad in training.
+        return (1, 16, 32, 32, 32, 32)
+    if recipe_obj.float8_block_scaling():
+        # 1D block-scaled FP8 GEMM (native Hopper path) requires batch dim %8.
+        return (8, 128, 128, 16, 128, 128)
+    if recipe_obj.nvfp4():
+        return (16, 32, 32, 32, 32, 32)
+    raise ValueError(f"Unknown recipe: {recipe_obj.__class__.__name__}")
+
+
+@pytest.mark.parametrize("recipe", fp8_recipes)
+@pytest.mark.parametrize("inference", [True, False], ids=["inference", "training"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+def test_linear_tight_dims(recipe, inference, dtype):
+    """Compare te.Linear at each recipe's tightest supported dimensions with PyTorch.
+
+    The reference uses quantize-dequantize versions of the input and weight to
+    model the operands consumed by the low-precision GEMM.
+    """
+    if recipe.nvfp4():
+        if dtype not in get_nvfp4_inp_supported_dtypes(recipe, dtype):
+            pytest.skip(f"{dtype} not supported for this NVFP4 recipe")
+        if not inference and recipe.fp4_quant_bwd_grad.random_hadamard_transform:
+            # The reference baseline cannot express the Hadamard transform that
+            # TE's wgrad GEMM applies to grad_output and input; their product is
+            # grad^T · H^T · H · x which is only ≈ grad^T · x after quantization
+            # noise averages out.
+            pytest.skip("NVFP4 with RHT: backward comparison needs Hadamard-aware baseline")
+
+    # Seed deterministically so outputs don't depend on pytest parametrization order.
+    torch.manual_seed(0)
+
+    m_inf, n_inf, k_inf, m_tr, n_tr, k_tr = _tight_linear_dims(recipe)
+    M, N, K = (m_inf, n_inf, k_inf) if inference else (m_tr, n_tr, k_tr)
+
+    device = "cuda"
+
+    # For the fp32 path, the baseline must stay in full FP32 — the default TF32
+    # tensor cores would drop 13 mantissa bits and diverge far beyond the FP32
+    # tolerance we want to check.
+    prev_tf32_matmul = torch.backends.cuda.matmul.allow_tf32
+    prev_tf32_cudnn = torch.backends.cudnn.allow_tf32
+    if dtype == torch.float32:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    try:
+        te_linear = Linear(K, N, bias=False, params_dtype=dtype, device=device)
+        torch_linear = torch.nn.Linear(K, N, bias=False, device=device, dtype=dtype)
+
+        # Forward-path quantizers: [input, weight, output].
+        fwd_state = RecipeState.create(recipe, mode="forward", num_quantizers=3)
+        input_quantizer, weight_quantizer, _ = fwd_state.make_quantizers()
+
+        # Match the usages configured by Linear. In particular, a high-precision
+        # backward override does not need columnwise input/weight data.
+        use_columnwise = not inference and recipe.backward_override is None
+        input_quantizer.set_usage(rowwise=True, columnwise=use_columnwise)
+        weight_quantizer.set_usage(rowwise=True, columnwise=use_columnwise)
+
+        # TE quantizes W internally. Quantize W once for the reference to model
+        # the effective GEMM operand without quantizing TE's weight twice.
+        W = torch.randn(N, K, dtype=dtype, device=device)
+        with torch.no_grad():
+            te_linear.weight.copy_(W)
+            torch_linear.weight.copy_(weight_quantizer(W).dequantize())
+
+        # Quantize each TE operand exactly once. The reference sees the result of
+        # that quantization, while Linear performs the equivalent cast internally.
+        # Feeding x_qdq to Linear would quantize it a second time, which does not
+        # always produce exactly the same outputs (e.g. the 4 over 6 recipe).
+        x_raw = torch.randn(M, K, dtype=dtype, device=device)
+        x_qdq = input_quantizer(x_raw).dequantize()
+
+        requires_grad = not inference
+        x_te = x_raw.clone().detach().requires_grad_(requires_grad)
+        x_ref = x_qdq.clone().detach().requires_grad_(requires_grad)
+
+        if inference:
+            with autocast(enabled=True, recipe=recipe), torch.no_grad():
+                te_out = te_linear(x_te)
+        else:
+            with autocast(enabled=True, recipe=recipe):
+                te_out = te_linear(x_te)
+        ref_out = torch_linear(x_ref)
+        torch.cuda.synchronize()
+
+        # Tolerance sized for tensor-core accumulation differences between the
+        # FP8/FP4 path (TE) and the high-precision reference. Both sides
+        # multiply the same dequantized values, but the FP8 tensor-core tiles
+        # reduce in a different order than the bf16/fp32 tensor core. Empirical
+        # values measured across Hopper (H100) and Blackwell (B200):
+        #   - BF16 output: ~1 BF16 ULP per element (up to ~4 on cancelling sums).
+        #   - FP32 output w/ full FP32 accumulator: ~1e-3 absolute on Hopper
+        #     (fast-accumulator FP8 GEMM), ~1e-5 on Blackwell.
+        #   - FP32 output, Float8BlockScaling on Hopper: effectively BF16
+        #     precision — the native 1D block-scaled FP8 GEMM uses a
+        #     lower-precision block accumulator.
+        if recipe.nvfp4() and dtype == torch.bfloat16:
+            # FP4 Tensor Core reduction can differ by several BF16 ULPs on
+            # cancellation-heavy outputs even with identical dequantized inputs.
+            tols = dict(rtol=2e-2, atol=5e-2)
+        elif dtype == torch.bfloat16:
+            tols = dict(rtol=1.6e-2, atol=3e-2)
+        elif recipe.float8_block_scaling():
+            tols = dict(rtol=1.6e-2, atol=3e-2)
+        else:
+            tols = dict(rtol=1e-3, atol=5e-3)
+        torch.testing.assert_close(te_out, ref_out, **tols)
+
+        if not inference:
+            # Linear quantizes the raw gradient internally unless the recipe
+            # overrides backward. Give the reference its quantize-dequantize
+            # equivalent rather than requantizing it.
+            grad_raw = torch.randn_like(te_out)
+            if recipe.backward_override is None:
+                bwd_state = RecipeState.create(recipe, mode="backward", num_quantizers=2)
+                grad_output_quantizer = bwd_state.make_quantizers()[0]
+                grad_output_quantizer.set_usage(rowwise=True, columnwise=True)
+                grad_qdq = grad_output_quantizer(grad_raw).dequantize()
+            else:
+                grad_qdq = grad_raw
+
+            te_out.backward(grad_raw)
+            ref_out.backward(grad_qdq)
+            torch.cuda.synchronize()
+
+            if recipe.nvfp4():
+                # The NVFP4 wgrad path consumes independently quantized
+                # columnwise operands (and high-precision override deliberately
+                # uses the original operands). A plain PyTorch autograd graph
+                # over rowwise-dequantized operands is not an equivalent
+                # numerical reference. Checking just that we reached this point
+                # without getting a NOT_SUPPORTED error from cuBLAS during
+                # backward.
+                return
+            if recipe.backward_override == "high_precision":
+                # A high-precision override deliberately makes backward use the
+                # original (unquantized) fprop operands, so it is not the
+                # derivative of the quantized reference forward expression.
+                ref_x_grad = grad_raw @ W
+                ref_w_grad = grad_raw.T @ x_raw
+            else:
+                ref_x_grad = x_ref.grad
+                ref_w_grad = torch_linear.weight.grad
+            torch.testing.assert_close(x_te.grad, ref_x_grad, **tols)
+            torch.testing.assert_close(te_linear.weight.grad, ref_w_grad, **tols)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32_matmul
+        torch.backends.cudnn.allow_tf32 = prev_tf32_cudnn
+
+
 @pytest.mark.parametrize("dtype", param_types)
 @pytest.mark.parametrize("bs", batch_sizes)
 @pytest.mark.parametrize("model", ["small"])
@@ -2043,6 +2231,113 @@ def test_layernorm_linear_accuracy_delay_wgrad_compute(
     # Shoule be bit-wise match
     for i, (o, o_ref) in enumerate(zip(te_outputs, te_outputs_ref)):
         torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", param_types)
+@pytest.mark.parametrize("recipe", fp8_recipes + [None], ids=recipe_id)
+@pytest.mark.parametrize(
+    "module_type,normalization,zero_centered_gamma",
+    [
+        ("Linear", None, False),
+        ("LayerNormLinear", "LayerNorm", False),
+        ("LayerNormLinear", "RMSNorm", False),
+        ("LayerNormLinear", "RMSNorm", True),
+    ],
+    ids=["Linear", "LayerNorm", "RMSNorm", "RMSNorm-zero_centered_gamma"],
+)
+def test_return_input_accuracy(
+    dtype, recipe, module_type, normalization, zero_centered_gamma, monkeypatch
+):
+    """Using the returned input instead of the input gives the same gradients"""
+    config = model_configs["small"]
+    fp8 = recipe is not None
+    if fp8 and recipe.nvfp4() and dtype not in get_nvfp4_inp_supported_dtypes(recipe, dtype):
+        pytest.skip(
+            f"Input dtype {dtype} not supported for NVFP4 Recipe {recipe.__class__.__name__}"
+        )
+    skip_unsupported_backward_override(
+        "linear" if module_type == "Linear" else "layernorm_linear",
+        recipe,
+        getattr(recipe, "backward_override", None),
+    )
+
+    def make_module(return_input):
+        if module_type == "Linear":
+            return Linear(
+                config.hidden_size,
+                4 * config.hidden_size,
+                params_dtype=dtype,
+                device="cuda",
+                return_input=return_input,
+            )
+        return LayerNormLinear(
+            config.hidden_size,
+            4 * config.hidden_size,
+            config.eps,
+            normalization=normalization,
+            zero_centered_gamma=zero_centered_gamma,
+            params_dtype=dtype,
+            device="cuda",
+            return_input=return_input,
+        )
+
+    module_ref = make_module(return_input=False)
+    module = make_module(return_input=True)
+    with torch.no_grad():
+        for param, param_ref in zip(module.parameters(), module_ref.parameters()):
+            param.copy_(param_ref)
+
+    # Record the kernel calls that add the returned input's gradient
+    fused_calls = []
+    if module_type == "Linear":
+        general_gemm_ = linear_impl.general_gemm
+
+        def checked_gemm(*args, **kwargs):
+            if kwargs.get("C") is not None:
+                fused_calls.append("dgrad GEMM")
+            return general_gemm_(*args, **kwargs)
+
+        monkeypatch.setattr(linear_impl, "general_gemm", checked_gemm)
+    elif normalization == "RMSNorm":
+        rmsnorm_bwd_add_ = layernorm_linear_impl.tex.rmsnorm_bwd_add
+
+        def checked_rmsnorm_bwd_add(*args, **kwargs):
+            fused_calls.append("rmsnorm_bwd_add")
+            return rmsnorm_bwd_add_(*args, **kwargs)
+
+        monkeypatch.setattr(layernorm_linear_impl.tex, "rmsnorm_bwd_add", checked_rmsnorm_bwd_add)
+
+    reset_rng_states()
+    shape = (config.max_seqlen_q, 2, config.hidden_size)
+    x_ref = torch.randn(shape, dtype=dtype, device="cuda", requires_grad=True)
+    x = x_ref.detach().clone().requires_grad_()
+    dy = torch.randn((*shape[:-1], 4 * config.hidden_size), dtype=dtype, device="cuda")
+    dx_other = torch.randn(shape, dtype=dtype, device="cuda")
+
+    # The input has a second consumer whose gradient is dx_other
+    FP8GlobalStateManager.reset()
+    with autocast(enabled=fp8, recipe=recipe):
+        y_ref = module_ref(x_ref)
+    ((y_ref * dy).sum() + (x_ref * dx_other).sum()).backward()
+
+    FP8GlobalStateManager.reset()
+    with autocast(enabled=fp8, recipe=recipe):
+        y, x_returned = module(x)
+    ((y * dy).sum() + (x_returned * dx_other).sum()).backward()
+
+    if not NVTE_TEST_NVINSPECT_ENABLED and (module_type == "Linear" or normalization == "RMSNorm"):
+        assert fused_calls, "The returned input's gradient was not added by a fused kernel"
+    torch.testing.assert_close(x_returned, x, rtol=0, atol=0)
+    torch.testing.assert_close(y, y_ref, rtol=0, atol=0)
+    for param, param_ref in zip(module.parameters(), module_ref.parameters()):
+        torch.testing.assert_close(param.grad, param_ref.grad, **dtype_tols(dtype))
+
+    # A fused kernel rounds the sum once, while autograd first rounds the
+    # module's own input gradient, so allow rounding errors at its magnitude
+    dgrad_magnitude = (x_ref.grad.float() - dx_other.float()).abs().max().item()
+    tols = dtype_tols(dtype)
+    tols["atol"] = max(tols["atol"], 2 * torch.finfo(dtype).eps * dgrad_magnitude)
+    torch.testing.assert_close(x.grad, x_ref.grad, **tols)
 
 
 @pytest.mark.parametrize("dtype", param_types)
@@ -2567,6 +2862,7 @@ def test_transformer_layer_hidden_states_format(dtype, bs, model):
             torch.ones(1).cuda().squeeze(),
             torch.ones(1).cuda().squeeze(),
             DType.kFloat8E4M3,
+            columnwise=False,
         ),
     ],
 )
@@ -2590,7 +2886,6 @@ def test_fp8gemm_with_unfused_quantization(N, datatype, input_quantizer, out_qua
         outp_type,
         quantization_params=out_quantizer,
         bias=None,
-        use_split_accumulator=False,
     )
 
     out, *_ = general_gemm(
@@ -2599,7 +2894,6 @@ def test_fp8gemm_with_unfused_quantization(N, datatype, input_quantizer, out_qua
         outp_type,
         quantization_params=None,
         bias=None,
-        use_split_accumulator=False,
     )
     expected_quantized_out = out_quantizer(out)
 

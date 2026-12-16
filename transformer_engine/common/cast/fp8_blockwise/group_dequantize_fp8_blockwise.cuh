@@ -78,7 +78,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
                                             const size_t num_tensors,
                                             const size_t common_first_dim_blocks, const size_t K,
                                             const size_t total_row_blocks, const size_t R_total) {
-#if __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
+#if __CUDA_ARCH__ >= 900
   const size_t tile_x = blockIdx.x;
   const size_t tile_y_global = blockIdx.y;
   const auto info = resolve_tile_expert<kSameBothDims>(
@@ -154,7 +154,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
                                             const size_t num_tensors,
                                             const size_t common_first_dim_blocks, const size_t K,
                                             const size_t total_row_blocks, const size_t R_total) {
-#if __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
+#if __CUDA_ARCH__ >= 900
   const size_t tile_x = blockIdx.x;
   const size_t tile_y_global = blockIdx.y;
   const auto info = resolve_tile_expert<kSameBothDims>(
@@ -232,7 +232,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
                                             const size_t num_tensors,
                                             const size_t common_first_dim_blocks, const size_t K,
                                             const size_t total_row_blocks, const size_t R_total) {
-#if __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
+#if __CUDA_ARCH__ >= 900
   const size_t tile_x = blockIdx.x;
   const size_t tile_y_global = blockIdx.y;
   const auto info = resolve_tile_expert<kSameBothDims>(
@@ -298,7 +298,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
                                             const size_t num_tensors,
                                             const size_t common_first_dim_blocks, const size_t K,
                                             const size_t total_row_blocks, const size_t R_total) {
-#if __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
+#if __CUDA_ARCH__ >= 900
   const size_t tile_x = blockIdx.x;
   const size_t tile_y_global = blockIdx.y;
   const auto info = resolve_tile_expert<kSameBothDims>(
@@ -381,10 +381,8 @@ inline void group_dequantize(const GroupedTensor* input, GroupedTensor* output,
   using namespace group_dequantize_kernel;
 
   const int sm = transformer_engine::cuda::sm_arch();
-  NVTE_CHECK(sm >= 90 && sm < 100,
-             "Grouped FP8 block-scaling dequantize is only supported on Hopper (SM90-SM99); "
-             "got SM",
-             sm, ".");
+  NVTE_CHECK(sm >= 90, "Grouped FP8 block-scaling dequantize requires SM90 or newer. Got SM", sm,
+             ".");
   NVTE_CHECK(
       input->scaling_mode == NVTE_BLOCK_SCALING_1D || input->scaling_mode == NVTE_BLOCK_SCALING_2D,
       "Grouped FP8 block-scaling dequantize requires 1D or 2D block scaling "
@@ -452,60 +450,66 @@ inline void group_dequantize(const GroupedTensor* input, GroupedTensor* output,
   TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
       input->dtype(), IType,
       TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
-          output->dtype(), OType, using CType = float;
-          const IType* const input_dptr = reinterpret_cast<const IType*>(input_data.dptr);
-          OType* const output_dptr = reinterpret_cast<OType*>(output->data.dptr);
-          const CType* const scale_inv_dptr = reinterpret_cast<const CType*>(input_scale_inv.dptr);
+          output->dtype(), OType,
+          {
+            using CType = float;
+            const IType* const input_dptr = reinterpret_cast<const IType*>(input_data.dptr);
+            OType* const output_dptr = reinterpret_cast<OType*>(output->data.dptr);
+            const CType* const scale_inv_dptr =
+                reinterpret_cast<const CType*>(input_scale_inv.dptr);
 
-          if (is_1d && use_rowwise) {
-            if (same_both_dims) {
-              group_dequantize_blockwise_1d_rw_kernel<true, IType, OType, CType>
-                  <<<grid, block, 0, stream>>>(
-                      input_dptr, output_dptr, scale_inv_dptr, tensor_offsets_ptr, num_tensors,
-                      common_first_dim_blocks, K, total_row_blocks, first_logical_dim);
-            } else {
-              group_dequantize_blockwise_1d_rw_kernel<false, IType, OType, CType>
-                  <<<grid, block, 0, stream>>>(
-                      input_dptr, output_dptr, scale_inv_dptr, tensor_offsets_ptr, num_tensors,
-                      common_first_dim_blocks, K, total_row_blocks, first_logical_dim);
-            }
-          } else if (is_1d && use_colwise) {
-            if (same_both_dims) {
-              group_dequantize_blockwise_1d_cw_kernel<true, IType, OType, CType>
-                  <<<grid, block, 0, stream>>>(input_dptr, output_dptr, scale_inv_dptr,
-                                               scale_t_stride_aligned_K, tensor_offsets_ptr,
-                                               num_tensors, common_first_dim_blocks, K,
-                                               total_row_blocks, first_logical_dim);
-            } else {
-              group_dequantize_blockwise_1d_cw_kernel<false, IType, OType, CType>
-                  <<<grid, block, 0, stream>>>(input_dptr, output_dptr, scale_inv_dptr,
-                                               scale_t_stride_aligned_K, tensor_offsets_ptr,
-                                               num_tensors, common_first_dim_blocks, K,
-                                               total_row_blocks, first_logical_dim);
-            }
-          } else if (!is_1d && use_rowwise) {
-            if (same_both_dims) {
-              group_dequantize_blockwise_2d_rw_kernel<true, IType, OType, CType>
-                  <<<grid, block, 0, stream>>>(
-                      input_dptr, output_dptr, scale_inv_dptr, scale_stride_y, tensor_offsets_ptr,
-                      num_tensors, common_first_dim_blocks, K, total_row_blocks, first_logical_dim);
-            } else {
-              group_dequantize_blockwise_2d_rw_kernel<false, IType, OType, CType>
-                  <<<grid, block, 0, stream>>>(
-                      input_dptr, output_dptr, scale_inv_dptr, scale_stride_y, tensor_offsets_ptr,
-                      num_tensors, common_first_dim_blocks, K, total_row_blocks, first_logical_dim);
-            }
-          } else {  // 2D columnwise
-            if (same_both_dims) {
-              group_dequantize_blockwise_2d_cw_kernel<true, IType, OType, CType>
-                  <<<grid, block, 0, stream>>>(
-                      input_dptr, output_dptr, scale_inv_dptr, tensor_offsets_ptr, num_tensors,
-                      common_first_dim_blocks, K, total_row_blocks, first_logical_dim);
-            } else {
-              group_dequantize_blockwise_2d_cw_kernel<false, IType, OType, CType>
-                  <<<grid, block, 0, stream>>>(
-                      input_dptr, output_dptr, scale_inv_dptr, tensor_offsets_ptr, num_tensors,
-                      common_first_dim_blocks, K, total_row_blocks, first_logical_dim);
+            if (is_1d && use_rowwise) {
+              if (same_both_dims) {
+                group_dequantize_blockwise_1d_rw_kernel<true, IType, OType, CType>
+                    <<<grid, block, 0, stream>>>(
+                        input_dptr, output_dptr, scale_inv_dptr, tensor_offsets_ptr, num_tensors,
+                        common_first_dim_blocks, K, total_row_blocks, first_logical_dim);
+              } else {
+                group_dequantize_blockwise_1d_rw_kernel<false, IType, OType, CType>
+                    <<<grid, block, 0, stream>>>(
+                        input_dptr, output_dptr, scale_inv_dptr, tensor_offsets_ptr, num_tensors,
+                        common_first_dim_blocks, K, total_row_blocks, first_logical_dim);
+              }
+            } else if (is_1d && use_colwise) {
+              if (same_both_dims) {
+                group_dequantize_blockwise_1d_cw_kernel<true, IType, OType, CType>
+                    <<<grid, block, 0, stream>>>(input_dptr, output_dptr, scale_inv_dptr,
+                                                 scale_t_stride_aligned_K, tensor_offsets_ptr,
+                                                 num_tensors, common_first_dim_blocks, K,
+                                                 total_row_blocks, first_logical_dim);
+              } else {
+                group_dequantize_blockwise_1d_cw_kernel<false, IType, OType, CType>
+                    <<<grid, block, 0, stream>>>(input_dptr, output_dptr, scale_inv_dptr,
+                                                 scale_t_stride_aligned_K, tensor_offsets_ptr,
+                                                 num_tensors, common_first_dim_blocks, K,
+                                                 total_row_blocks, first_logical_dim);
+              }
+            } else if (!is_1d && use_rowwise) {
+              if (same_both_dims) {
+                group_dequantize_blockwise_2d_rw_kernel<true, IType, OType, CType>
+                    <<<grid, block, 0, stream>>>(input_dptr, output_dptr, scale_inv_dptr,
+                                                 scale_stride_y, tensor_offsets_ptr, num_tensors,
+                                                 common_first_dim_blocks, K, total_row_blocks,
+                                                 first_logical_dim);
+              } else {
+                group_dequantize_blockwise_2d_rw_kernel<false, IType, OType, CType>
+                    <<<grid, block, 0, stream>>>(input_dptr, output_dptr, scale_inv_dptr,
+                                                 scale_stride_y, tensor_offsets_ptr, num_tensors,
+                                                 common_first_dim_blocks, K, total_row_blocks,
+                                                 first_logical_dim);
+              }
+            } else {  // 2D columnwise
+              if (same_both_dims) {
+                group_dequantize_blockwise_2d_cw_kernel<true, IType, OType, CType>
+                    <<<grid, block, 0, stream>>>(
+                        input_dptr, output_dptr, scale_inv_dptr, tensor_offsets_ptr, num_tensors,
+                        common_first_dim_blocks, K, total_row_blocks, first_logical_dim);
+              } else {
+                group_dequantize_blockwise_2d_cw_kernel<false, IType, OType, CType>
+                    <<<grid, block, 0, stream>>>(
+                        input_dptr, output_dptr, scale_inv_dptr, tensor_offsets_ptr, num_tensors,
+                        common_first_dim_blocks, K, total_row_blocks, first_logical_dim);
+              }
             }
           });  // NOLINT(*)
   );           // NOLINT(*)

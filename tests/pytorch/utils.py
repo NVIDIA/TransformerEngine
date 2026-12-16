@@ -33,8 +33,7 @@ from transformer_engine.pytorch.attention.dot_product_attention.utils import (
     AttentionLogging,
     check_set_window_size,
 )
-from transformer_engine.pytorch.cpp_extensions.fused_attn import FusedAttnBackend
-from transformer_engine.pytorch.module.base import get_dummy_wgrad
+from transformer_engine.pytorch.constants import FusedAttnBackend
 
 
 # NVFP4 recipe names
@@ -43,6 +42,7 @@ nvfp4_variant_names: Tuple[str, ...] = (
     "nvfp4_row_scaled",
     "nvfp4_4over6",
     "nvfp4_rht",
+    "nvfp4_rht_e4m3_input_unit_scale",
     "nvfp4_ue5m3",
     "nvfp4_rht_ue5m3",
 )
@@ -163,16 +163,21 @@ def make_recipe(name: Optional[str], **recipe_kwargs: Any) -> Optional[Recipe]:
         )
     if name == "fp8_block_scaling":
         return transformer_engine.common.recipe.Float8BlockScaling(**recipe_kwargs)
-    if name in ("nvfp4_ue5m3", "nvfp4_rht_ue5m3"):
+    if name in ("nvfp4_rht_e4m3_input_unit_scale", "nvfp4_ue5m3", "nvfp4_rht_ue5m3"):
 
-        def make_nvfp4_ue5m3_quantizer(role: QuantizerRole) -> NVFP4Quantizer:
-            """Quantizer factory for NVFP4-UE5M3 recipe."""
+        def make_nvfp4_quantizer(role: QuantizerRole) -> NVFP4Quantizer:
+            """NVFP4 with unit second-level scales for inputs, retaining gradient scaling."""
             tensor_type = role.tensor_type if role is not None else None
             if not tensor_type:
                 tensor_type = "input"
-            with_rht = name == "nvfp4_rht_ue5m3" and tensor_type != "weight"
+            with_rht = name != "nvfp4_ue5m3" and tensor_type != "weight"
+            scale_dtype = (
+                DType.kFloat8E4M3
+                if name == "nvfp4_rht_e4m3_input_unit_scale"
+                else DType.kFloat8UE5M3
+            )
             return NVFP4Quantizer(
-                scale_dtype=DType.kFloat8UE5M3,
+                scale_dtype=scale_dtype,
                 with_rht=with_rht,
                 with_post_rht_amax=with_rht,
                 with_2d_quantization=False,
@@ -182,19 +187,21 @@ def make_recipe(name: Optional[str], **recipe_kwargs: Any) -> Optional[Recipe]:
             )
 
         recipe = transformer_engine.common.recipe.CustomRecipe(
-            qfactory=make_nvfp4_ue5m3_quantizer,
+            qfactory=make_nvfp4_quantizer,
             **recipe_kwargs,
         )
         recipe.enable_cutedsl_fused_grouped_mlp = True
         return recipe
     if name in nvfp4_variant_names:
-        with_rht = name in ("nvfp4_rht", "nvfp4_rht_ue5m3")
+        row_scaled = name == "nvfp4_row_scaled"
+        with_rht = row_scaled or name in ("nvfp4_rht", "nvfp4_rht_ue5m3")
         use_4over6 = name == "nvfp4_4over6"
         kwargs = {
             "disable_rht": not with_rht,
             "disable_stochastic_rounding": True,
             "disable_2d_quantization": not use_4over6,
-            "row_scaled_activation": name == "nvfp4_row_scaled",
+            "row_scaled_activation": row_scaled,
+            "row_scaled_weight": row_scaled,
             "nvfp4_4over6": "all" if use_4over6 else "none",
         }
         kwargs.update(recipe_kwargs)
@@ -227,13 +234,6 @@ def skip_unsupported_backward_override(
     backward_override: Optional[str],
 ) -> None:
     """Skip known unsupported layer/recipe/backward-override combinations used in tests."""
-    if (
-        quant_recipe is not None
-        and quant_recipe.nvfp4()
-        and getattr(quant_recipe, "row_scaled_activation", False)
-        and backward_override is None
-    ):
-        pytest.skip("Row-scaled NVFP4 does not support default quantized backward.")
     if (
         quant_recipe is not None
         and quant_recipe.nvfp4()
@@ -399,8 +399,13 @@ def get_available_attention_backends(
     cp_size_a2a: int = 1,
     num_tokens_q: Optional[int] = None,
     num_tokens_kv: Optional[int] = None,
+    requires_backward: Optional[bool] = None,
 ) -> Tuple[List, List]:
-    """Check for all available attention backends that support a model configuration"""
+    """Check which backends support a model configuration.
+
+    By default, only training requires backward support. Override requires_backward
+    to query evaluation with autograd or training without backward.
+    """
 
     _, q_format, kv_format = get_qkv_format(qkv_layout, inference_params)
     if num_tokens_q is None:
@@ -480,6 +485,7 @@ def get_available_attention_backends(
             fp8=fp8,
             fp8_meta=fp8_meta,
             is_training=is_training,
+            requires_backward=is_training if requires_backward is None else requires_backward,
             inference_params=inference_params,
             softmax_type=config.softmax_type,
             return_max_logit=config.return_max_logit,
@@ -511,7 +517,7 @@ def get_available_attention_backends(
         _attention_backends["backend_selection_requires_update"] = False
         return available_backends, flash_attention_backend, fused_attention_backend
 
-    backends = {1: "F16_arbitrary_seqlen", 2: "FP8"}
+    backends = {1: "F16", 2: "FP8"}
     if AttentionLogging._is_logging_setup is False:
         AttentionLogging.setup_logging()
 
@@ -592,6 +598,27 @@ def assert_close_rms(
     ), f"RMS error {error_rms:.4g} exceeds {rtol} * RMS of expected ({expected_rms:.4g})"
 
 
+class KernelLaunchCounter:
+    """Stands in for a Triton kernel, counting its launches and forwarding them.
+
+    Replace the kernel in its module with an instance (for example with
+    ``monkeypatch.setattr``) to check whether a code path launches it.
+    """
+
+    def __init__(self, kernel):
+        self.kernel = kernel
+        self.launches = 0
+
+    def __getitem__(self, grid):
+        launch = self.kernel[grid]
+
+        def counted_launch(*args, **kwargs):
+            self.launches += 1
+            return launch(*args, **kwargs)
+
+        return counted_launch
+
+
 def run_distributed(
     args: Sequence[str],
     *,
@@ -660,13 +687,7 @@ class MegatronTrainingHelper:
         rtol: float = 0.0,
         atol: float = 0.0,
     ) -> None:
-        """Check that backward produced what the Megatron wrapper expects:
-        each ``main_grad`` matches ``expected_main_grads``,
-        ``grad_added_to_main_grad`` was flipped to ``True`` so the wrapper's
-        post-backward hooks won't double-accumulate, and ``param.grad`` was
-        replaced by the cached dummy tensor (so a wrapper hook that did
-        ``main_grad += grad`` would be a no-op rather than double-counting).
-        """
+        """Check fused wgrad accumulation writes main_grad without a tensor .grad."""
         for wp, expected in zip(weight_params, expected_main_grads):
             torch.testing.assert_close(wp.main_grad.to(expected), expected, rtol=rtol, atol=atol)
 
@@ -675,19 +696,4 @@ class MegatronTrainingHelper:
                 "the Megatron DDP/FSDP wrapper hook will double-accumulate."
             )
 
-            # ``.grad`` should be the cached dummy tensor returned by
-            # ``get_dummy_wgrad`` -- shared storage, not the real wgrad.
-            expected_dummy = get_dummy_wgrad(list(wp.size()), wp.dtype)
-            assert (
-                wp.grad is not None
-            ), "weight.grad is None; the Megatron protocol expects a dummy tensor stand-in here."
-            assert wp.grad.data_ptr() == expected_dummy.data_ptr(), (
-                "weight.grad does not share storage with the cached dummy "
-                "wgrad; downstream wrapper hooks risk double-accumulating."
-            )
-            if getattr(wp, "zero_out_wgrad", False):
-                assert torch.all(wp.grad == 0), (
-                    "weight.zero_out_wgrad=True but the dummy weight.grad "
-                    "was not zeroed; downstream hooks reading .grad would "
-                    "see stale bytes from the previous step."
-                )
+            assert wp.grad is None, "Fused wgrad must not materialize a parameter .grad"

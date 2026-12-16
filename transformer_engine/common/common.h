@@ -93,7 +93,11 @@ inline bool is_nvfp4_scaling(const NVTEScalingMode &mode) { return mode == NVTE_
 
 inline bool is_mxfp8_scaling(const NVTEScalingMode &mode) { return mode == NVTE_MXFP8_1D_SCALING; }
 
-inline bool is_mxfp_scaling(const NVTEScalingMode &mode) { return mode == NVTE_MXFP8_1D_SCALING; }
+inline bool is_mxfp4_scaling(const NVTEScalingMode &mode) { return mode == NVTE_MXFP4_1D_SCALING; }
+
+inline bool is_mxfp_scaling(const NVTEScalingMode &mode) {
+  return is_mxfp8_scaling(mode) || is_mxfp4_scaling(mode);
+}
 
 inline bool is_nvfp_scaling(const NVTEScalingMode &mode) { return mode == NVTE_NVFP4_1D_SCALING; }
 
@@ -409,7 +413,8 @@ struct Tensor {
         }
         return data.shape;
       }
-      case NVTE_MXFP8_1D_SCALING: {
+      case NVTE_MXFP8_1D_SCALING:
+      case NVTE_MXFP4_1D_SCALING: {
         // Row-wise and column-wise data shapes both match tensor
         // logical shape
         if (!has_data() && has_columnwise_data()) {
@@ -545,6 +550,9 @@ struct GroupedTensor {
    */
   bool with_gemm_swizzled_scales = false;
 
+  /*! \brief Whether NVFP4 data uses row scaling instead of tensor scaling */
+  bool row_scaled_nvfp4 = false;
+
   /*! Map from NVTEGroupedTensorParam to parameter sizes */
   static constexpr size_t attr_sizes[] = {
       sizeof(NVTEBasicTensor),  // kNVTEGroupedRowwiseData
@@ -557,7 +565,8 @@ struct GroupedTensor {
       sizeof(NVTEBasicTensor),  // kNVTEGroupedFirstDims
       sizeof(NVTEBasicTensor),  // kNVTEGroupedLastDims
       sizeof(NVTEBasicTensor),  // kNVTEGroupedTensorOffsets
-      sizeof(uint8_t)           // kNVTEGroupedWithGEMMSwizzledScales
+      sizeof(uint8_t),          // kNVTEGroupedWithGEMMSwizzledScales
+      sizeof(uint8_t)           // kNVTEGroupedRowScaledNVFP4
   };
 
   GroupedTensor(NVTEScalingMode scaling_mode, size_t num_tensors)
@@ -575,7 +584,8 @@ struct GroupedTensor {
         tensor_offsets(nullptr, std::vector<size_t>{0}, DType::kInt64),
         logical_shape(nvte_make_shape(nullptr, 1)),
         nvte_tensor(0),
-        with_gemm_swizzled_scales(false) {}
+        with_gemm_swizzled_scales(false),
+        row_scaled_nvfp4(false) {}
 
   explicit operator NVTEGroupedTensor() const noexcept { return nvte_tensor; }
 
@@ -628,6 +638,7 @@ struct GroupedTensor {
     scaling_mode = NVTE_DELAYED_TENSOR_SCALING;
     nvte_tensor = 0;
     with_gemm_swizzled_scales = false;
+    row_scaled_nvfp4 = false;
   }
 };
 
@@ -644,17 +655,17 @@ struct QuantizationConfig {
   bool mxfp8_2d_quantization = false;
 
   static constexpr size_t attr_sizes[] = {
-      sizeof(uint8_t),                       // force_pow_2_scales
-      sizeof(float),                         // amax_epsilon
-      sizeof(NVTETensor),                    // noop_tensor
-      sizeof(Float8BlockScaleTensorFormat),  // (deprecated)
-      sizeof(NVTETensor),                    // rng_seed and offset
-      sizeof(uint8_t),                       // nvfp4_2d_quantization
-      sizeof(uint8_t),                       // stochastic_rounding
-      sizeof(uint8_t),                       // use_fast_math
-      sizeof(uint8_t),                       // nvfp4_4over6_mode
-      sizeof(uint8_t),                       // nvfp4_4over6_err_use_fast_math
-      sizeof(uint8_t)                        // mxfp8_2d_quantization
+      sizeof(uint8_t),     // force_pow_2_scales
+      sizeof(float),       // amax_epsilon
+      sizeof(NVTETensor),  // noop_tensor
+      0,                   // unused
+      sizeof(NVTETensor),  // rng_seed and offset
+      sizeof(uint8_t),     // nvfp4_2d_quantization
+      sizeof(uint8_t),     // stochastic_rounding
+      sizeof(uint8_t),     // use_fast_math
+      sizeof(uint8_t),     // nvfp4_4over6_mode
+      sizeof(uint8_t),     // nvfp4_4over6_err_use_fast_math
+      sizeof(uint8_t)      // mxfp8_2d_quantization
   };
 };
 
@@ -1155,6 +1166,9 @@ struct is_fp4 : std::false_type {};
 template <>
 struct is_fp4<fp4e2m1> : std::true_type {};
 #endif
+
+// Number of values represented by one MXFP8 E8M0 scaling factor.
+constexpr size_t MXFP8_SCALE_DIM = 32;
 
 // [128,4] rowwise and [4,128] colwise alignment requirements for the tensor with scaling factors
 constexpr size_t scale_tensor_alignment_X_rowwise = 4;

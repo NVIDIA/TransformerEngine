@@ -54,30 +54,6 @@ class Format(Enum):
 
 
 @dataclass(frozen=True)
-class MMParams:
-    """Matrix multiplication options.
-
-    Parameters
-    ----------
-    use_split_accumulator : bool, default = True
-        Use FP8 fast accumulation on Hopper or Ada. For more details,
-        see CUBLASLT_MATMUL_DESC_FAST_ACCUM option for cublasLtMatmul.
-    """
-
-    use_split_accumulator: bool = True
-
-    def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "_cached_repr",
-            f"MMParams(use_split_accumulator={self.use_split_accumulator})",
-        )
-
-    def __repr__(self) -> str:
-        return self._cached_repr
-
-
-@dataclass(frozen=True)
 class QParams:
     """Quantization parameters.
     power_2_scale: use power of 2 scale parameter
@@ -118,10 +94,27 @@ class Recipe:
     _cached_repr: Optional[str] = None
 
     def __setattr__(self, name: str, value: Any) -> None:
-        # Invalidate the cached repr on any attribute mutation.
+        # Invalidate the cached repr on any attribute mutation. Track public
+        # attributes added outside the recipe's declared dataclass fields.
         if name != "_cached_repr":
             object.__setattr__(self, "_cached_repr", None)
+            if not name.startswith("_") and name not in getattr(
+                type(self), "__dataclass_fields__", {}
+            ):
+                extra_attrs = self.__dict__.get("_extra_attrs")
+                if extra_attrs is None:
+                    extra_attrs = set()
+                    object.__setattr__(self, "_extra_attrs", extra_attrs)
+                extra_attrs.add(name)
         object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        object.__delattr__(self, name)
+        if name != "_cached_repr":
+            object.__setattr__(self, "_cached_repr", None)
+            extra_attrs = self.__dict__.get("_extra_attrs")
+            if extra_attrs is not None:
+                extra_attrs.discard(name)
 
     @abc.abstractmethod
     def _make_repr(self) -> str:
@@ -133,7 +126,15 @@ class Recipe:
 
     def __repr__(self) -> str:
         if self._cached_repr is None:
-            self._cached_repr = self._make_repr()
+            recipe_repr = self._make_repr()
+            extra_attrs = self.__dict__.get("_extra_attrs")
+            if extra_attrs:
+                extras = ", ".join(
+                    f"{name}={getattr(self, name)!r}" for name in sorted(extra_attrs)
+                )
+                separator = "" if recipe_repr.endswith(", ") else ", "
+                recipe_repr += f"{separator}{extras}"
+            self._cached_repr = recipe_repr
         return self._cached_repr
 
     @classmethod
@@ -278,6 +279,8 @@ class DelayedScaling(Recipe):
             f"margin={self.margin}, "
             f"format={str(self.fp8_format).split('.')[1]}, "
             f"amax_history_len={self.amax_history_len}, "
+            f"amax_compute_algo={self.amax_compute_algo}, "
+            f"scaling_factor_compute_algo={self.scaling_factor_compute_algo}, "
             f"reduce_amax={self.reduce_amax}, "
             f"fp8_dpa={self.fp8_dpa}, "
             f"fp8_mha={self.fp8_mha}, "
@@ -304,12 +307,12 @@ class Float8CurrentScaling(Recipe):
 
     use_power_2_scales: bool = os.getenv("NVTE_FP8_CURRENT_SCALING_POWER_2_SCALES", "0") == "1"
     fp8_format: Format = Format.HYBRID
-    fp8_gemm_fprop: MMParams = MMParams(use_split_accumulator=False)
-    fp8_gemm_dgrad: MMParams = MMParams(use_split_accumulator=True)
-    fp8_gemm_wgrad: MMParams = MMParams(use_split_accumulator=True)
     fp8_dpa: bool = False
     fp8_mha: bool = False
     backward_override: Optional[str] = os.getenv("NVTE_BACKWARD_OVERRIDE", None)
+    fp8_quant_fwd_inp: QParams = field(init=False, repr=False, compare=False)
+    fp8_quant_fwd_weight: QParams = field(init=False, repr=False, compare=False)
+    fp8_quant_bwd_grad: QParams = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         assert self.fp8_format in (Format.E4M3, Format.HYBRID), "Unsupported FP8 format."
@@ -332,9 +335,6 @@ class Float8CurrentScaling(Recipe):
             f"fp8_quant_fwd_inp={self.fp8_quant_fwd_inp}, "
             f"fp8_quant_fwd_weight={self.fp8_quant_fwd_weight}, "
             f"fp8_quant_bwd_grad={self.fp8_quant_bwd_grad}, "
-            f"fp8_gemm_fprop={self.fp8_gemm_fprop}, "
-            f"fp8_gemm_dgrad={self.fp8_gemm_dgrad}, "
-            f"fp8_gemm_wgrad={self.fp8_gemm_wgrad}, "
             f"fp8_dpa={self.fp8_dpa}, "
             f"fp8_mha={self.fp8_mha}, "
             f"backward_override={self.backward_override}"
@@ -415,12 +415,7 @@ class Float8BlockScaling(Recipe):
 
     NOTE: To relax the default constraint that scales be powers of 2, set env variable
     NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1 to override it for the recipe defaults.
-
-    NOTE: FP8 block scaling requires split accumulation for numerical accuracy, so
-    ``fp8_gemm_fprop``/``fp8_gemm_dgrad``/``fp8_gemm_wgrad`` all fix
-    ``use_split_accumulator=True`` (enforced in ``__post_init__``). The fused grouped
-    GEMM path (GroupedLinear) always uses split accumulation for FP8 block scaling and
-    ignores any caller- or recipe-supplied ``use_split_accumulator`` value.
+    This is only supported on Hopper; Blackwell and newer require power-of-2 scales.
 
     Parameters
     ----------
@@ -440,12 +435,12 @@ class Float8BlockScaling(Recipe):
     x_block_scaling_dim: int = 1
     w_block_scaling_dim: int = 2
     grad_block_scaling_dim: int = 1
-    fp8_gemm_fprop: MMParams = MMParams(use_split_accumulator=True)
-    fp8_gemm_dgrad: MMParams = MMParams(use_split_accumulator=True)
-    fp8_gemm_wgrad: MMParams = MMParams(use_split_accumulator=True)
     fp8_dpa: bool = False
     fp8_mha: bool = False
     backward_override: Optional[str] = os.getenv("NVTE_BACKWARD_OVERRIDE", None)
+    fp8_quant_fwd_inp: QParams = field(init=False, repr=False, compare=False)
+    fp8_quant_fwd_weight: QParams = field(init=False, repr=False, compare=False)
+    fp8_quant_bwd_grad: QParams = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         assert self.x_block_scaling_dim in [1, 2], "Only 1D or 2D blocks supported for x"
@@ -460,9 +455,6 @@ class Float8BlockScaling(Recipe):
         assert not (
             self.w_block_scaling_dim == 2 and self.grad_block_scaling_dim == 2
         ), "2D by 2D block gemm not supported."
-        assert self.fp8_gemm_fprop.use_split_accumulator, "Split accumulator required for fprop."
-        assert self.fp8_gemm_dgrad.use_split_accumulator, "Split accumulator required for dgrad."
-        assert self.fp8_gemm_wgrad.use_split_accumulator, "Split accumulator required for wgrad."
         assert (
             not self.fp8_dpa and not self.fp8_mha
         ), "FP8 attention is not supported for Float8BlockScaling."
@@ -489,9 +481,6 @@ class Float8BlockScaling(Recipe):
             f"x_block_scaling_dim={self.x_block_scaling_dim}, "
             f"w_block_scaling_dim={self.w_block_scaling_dim}, "
             f"grad_block_scaling_dim={self.grad_block_scaling_dim}, "
-            f"fp8_gemm_fprop={self.fp8_gemm_fprop}, "
-            f"fp8_gemm_dgrad={self.fp8_gemm_dgrad}, "
-            f"fp8_gemm_wgrad={self.fp8_gemm_wgrad}, "
             f"fp8_dpa={self.fp8_dpa}, "
             f"fp8_mha={self.fp8_mha}, "
             f"backward_override={self.backward_override}"
@@ -544,9 +533,17 @@ class NVFP4BlockScaling(Recipe):
     disable_2d_quantization : bool, default = False
              If set to `True`, 1D block scaling with block size 16 is used for all tensors.
     row_scaled_activation : bool, default = False
-             If set to `True`, forward activation quantizers emit row-scaled
-             NVFP4 tensors. In this mode, rowwise ``amax`` metadata is stored
-             as a vector with one FP32 value per tensor row.
+             If set to `True`, activations and gradients are quantized to
+             row-scaled NVFP4, where the per-tensor ``amax`` is replaced by one
+             ``amax`` per tensor row (rowwise) and per tensor column
+             (columnwise). Sequence parallelism and Userbuffers communication
+             overlap are not supported.
+    row_scaled_weight : bool, default = False
+             If set to `True`, weights are quantized to row-scaled NVFP4.
+             Requires ``disable_2d_quantization=True`` and BF16 weights with
+             both dimensions divisible by 32. The restrictions of
+             ``row_scaled_activation`` apply. 4over6 on weights and casting
+             master weights with ``quantize_master_weights`` are not supported.
     nvfp4_4over6 : {'none', 'weights', 'activations', 'all'}, default = 'none'
              Enable 4over6 adaptive NVFP4 block scaling for selected tensor
              scopes. For each selected FP4 block, quantization compares
@@ -574,6 +571,7 @@ class NVFP4BlockScaling(Recipe):
     )
     disable_2d_quantization: bool = os.getenv("NVTE_NVFP4_DISABLE_2D_QUANTIZATION", "0") == "1"
     row_scaled_activation: bool = os.getenv("NVTE_NVFP4_ROW_SCALED_ACTIVATION", "0") == "1"
+    row_scaled_weight: bool = os.getenv("NVTE_NVFP4_ROW_SCALED_WEIGHT", "0") == "1"
     nvfp4_4over6: str = os.getenv("NVTE_NVFP4_4OVER6", "none")
     nvfp4_4over6_e4m3_use_256: str = os.getenv("NVTE_NVFP4_4OVER6_E4M3_USE_256", "all")
     nvfp4_4over6_err_mode: str = os.getenv("NVTE_NVFP4_4OVER6_ERR_MODE", "MAE").upper()
@@ -585,6 +583,9 @@ class NVFP4BlockScaling(Recipe):
     fp8_dpa: bool = False
     fp8_mha: bool = False
     backward_override: Optional[str] = os.getenv("NVTE_BACKWARD_OVERRIDE", None)
+    fp4_quant_fwd_inp: QParams = field(init=False, repr=False, compare=False)
+    fp4_quant_fwd_weight: QParams = field(init=False, repr=False, compare=False)
+    fp4_quant_bwd_grad: QParams = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         assert self.fp4_format == Format.E2M1, "Only E2M1 is supported for NVFP4 scaling"
@@ -604,6 +605,13 @@ class NVFP4BlockScaling(Recipe):
         assert (
             self.nvfp4_4over6_err_mode in _NVFP4_4OVER6_ERR_MODES
         ), "NVTE_NVFP4_4OVER6_ERR_MODE must be one of: 'MAE', 'MSE'."
+        assert not (
+            self.row_scaled_weight and self.nvfp4_4over6 in ("weights", "all")
+        ), "Row-scaled NVFP4 weights (row_scaled_weight=True) do not support 4over6."
+        assert not (self.row_scaled_weight and not self.disable_2d_quantization), (
+            "Row-scaled NVFP4 weights (row_scaled_weight=True) do not support 2D quantization. "
+            "Set disable_2d_quantization=True."
+        )
 
         # Quantization params
         # Note: RHT is currently only applied to column-wise usage so that
@@ -632,7 +640,9 @@ class NVFP4BlockScaling(Recipe):
             f"fp8_dpa={self.fp8_dpa}, "
             f"fp8_mha={self.fp8_mha}, "
             f"backward_override={self.backward_override}, "
+            f"disable_rht={self.disable_rht}, "
             f"row_scaled_activation={self.row_scaled_activation}, "
+            f"row_scaled_weight={self.row_scaled_weight}, "
             f"nvfp4_4over6={self.nvfp4_4over6}, "
             f"nvfp4_4over6_e4m3_use_256={self.nvfp4_4over6_e4m3_use_256}, "
             f"nvfp4_4over6_err_mode={self.nvfp4_4over6_err_mode}, "

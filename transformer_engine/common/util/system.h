@@ -7,8 +7,10 @@
 #ifndef TRANSFORMER_ENGINE_COMMON_UTIL_SYSTEM_H_
 #define TRANSFORMER_ENGINE_COMMON_UTIL_SYSTEM_H_
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -92,6 +94,17 @@ inline T getenv(const char *variable) {
 template <typename T = std::string>
 inline T getenv(const char *variable, const T &default_value) {
   return detail::getenv_helper<T>(variable, default_value);
+}
+
+/*! \brief Set environment variable; an existing value is kept unless overwrite is true */
+inline void setenv(const char *variable, const std::string &value, bool overwrite = true) {
+  NVTE_CHECK(::setenv(variable, value.c_str(), overwrite ? 1 : 0) == 0, "Could not set ", variable,
+             ": ", std::strerror(errno));
+}
+
+/*! \brief Unset environment variable */
+inline void unsetenv(const char *variable) {
+  NVTE_CHECK(::unsetenv(variable) == 0, "Could not unset ", variable, ": ", std::strerror(errno));
 }
 
 inline bool file_exists(const std::string &path) {

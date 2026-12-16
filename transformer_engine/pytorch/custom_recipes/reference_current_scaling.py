@@ -6,13 +6,14 @@
 
 import dataclasses
 import math
-from typing import Optional, Tuple, Iterable
+from typing import Dict, Optional, Tuple, Iterable
 
 import torch
 
 from transformer_engine.pytorch.custom_recipes import gemm
 from transformer_engine.pytorch.custom_recipes import reference_utils
 from transformer_engine.pytorch.quantized_tensor import QuantizedTensorStorage, Quantizer
+from transformer_engine.pytorch.device import te_device_type
 
 
 def current_scaling_ref_factory(role):
@@ -106,6 +107,10 @@ class CurrentScalingTensorRef(QuantizedTensorStorage):
             f"original_shape={self.original_shape}"
             ")"
         )
+
+    def get_usages(self) -> Dict[str, bool]:
+        """Which directions of quantized data this tensor currently holds."""
+        return {"rowwise": self.data is not None, "columnwise": self.data_t is not None}
 
     def update_usage(
         self,
@@ -337,7 +342,7 @@ class CurrentScalingQuantizerRef(Quantizer):
     def quantize(
         self,
         tensor: torch.Tensor,
-        **kwargs,  # pylint: disable=unused-argument
+        **_kwargs,
     ) -> CurrentScalingTensorRef:
         # sanity checks
         assert (
@@ -389,6 +394,7 @@ class CurrentScalingQuantizerRef(Quantizer):
         qresult_w: QuantizedTensorStorage | None = None,  # pylint: disable=unused-argument
     ) -> torch.Tensor:
         """Python implementation of quantized gemm."""
+        del m_params
         M, K = qx.shape
         N, _ = qw.shape
 
@@ -414,7 +420,7 @@ class CurrentScalingQuantizerRef(Quantizer):
             scale_a=sx,
             scale_b=sw,
             out_dtype=out_dtype,
-            use_fast_accum=not m_params.use_split_accumulator,
+            use_fast_accum=False,
             bias=bias if use_bias_in_gemm else None,
         )
         y = scaled_mm_res[0] if isinstance(scaled_mm_res, tuple) else scaled_mm_res
@@ -502,7 +508,7 @@ class CurrentScalingQuantizerRef(Quantizer):
 
         # Canonicalize tensor attributes
         if device is None:
-            device = torch.device("cuda")
+            device = torch.device(te_device_type())
 
         # Allocate quantized data
         qx = torch.empty(shape, dtype=self.dtype, device=device)

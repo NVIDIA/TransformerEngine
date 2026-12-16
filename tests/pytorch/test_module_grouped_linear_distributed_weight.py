@@ -20,12 +20,19 @@ fake that applies a distinct, observable scale in each materialize hook: a wirin
 a specific assertion rather than drifting numerically.
 """
 
+import gc
+import weakref
+
 import pytest
 import torch
 
 import transformer_engine.pytorch as te
-from transformer_engine.common.recipe import MXFP8BlockScaling
-from transformer_engine.pytorch import is_mxfp8_available
+from transformer_engine.common.recipe import Float8CurrentScaling, MXFP8BlockScaling
+from transformer_engine.pytorch import is_fp8_available, is_mxfp8_available
+from transformer_engine.pytorch.module import grouped_linear as grouped_linear_mod
+from transformer_engine.pytorch.module.grouped_linear import (
+    is_module_grouped_tensor_path_supported,
+)
 
 # Powers of two, so the scales survive GEMM rounding and MXFP8 block scaling exactly.
 FWD_SCALE = 2.0
@@ -77,7 +84,7 @@ class _FakeDistWeight(torch.nn.Parameter):
         for w, g in zip(self._group, wl):
             w.main_grad.add_(g.to(w.main_grad.dtype))  # stands in for the reduce-scatter
             w.grad_added_to_main_grad = True
-        return [torch.zeros_like(g) for g in wl]  # real grad is in main_grad; these are discarded
+        return None  # real gradients are already in main_grad
 
     def grad_buffer(self):
         # Scratch for the wgrad GEMM. Must not alias main_grad, which finalize adds into after.
@@ -107,7 +114,7 @@ def _init_grad_state(module, num_gemms):
             w.wgrad_scratch = torch.zeros_like(w.main_grad)
 
 
-def _make_fake_dist_leader(module, num_gemms, **attrs):
+def _make_fake_dist_leader(module, num_gemms, cls=_FakeDistWeight, **attrs):
     """Replace every ``weightN`` with a fake distributed weight and return the leader.
 
     Every member is an implementer, not just the leader: this path reads ``grad_buffer``
@@ -115,7 +122,7 @@ def _make_fake_dist_leader(module, num_gemms, **attrs):
     """
     fakes = []
     for i in range(num_gemms):
-        fake = _FakeDistWeight(getattr(module, f"weight{i}").data)
+        fake = cls(getattr(module, f"weight{i}").data)
         fake.calls = {"fwd": 0, "bwd": 0, "finalize": 0}
         for name, value in attrs.items():
             setattr(fake, name, value)
@@ -181,6 +188,129 @@ def test_module_grouped_linear_distributed_weight_dispatch(
         # Both modules use fuse_wgrad_accumulation, so main_grad is the grad of record.
         torch.testing.assert_close(w.main_grad, ref_w.main_grad, **tols)
         assert w.grad_added_to_main_grad is True
+        assert w.grad is None
+
+
+class _FakeDistWeightRowwiseMXFP8(_FakeDistWeight):
+    """Materializes MXFP8 weights holding only the usage each pass needs.
+
+    This is what all-gathers of natively MXFP8 weight shards produce: forward gathers the rowwise
+    form for the GEMM, and backward re-gathers the columnwise form for dgrad.
+    """
+
+    @staticmethod
+    def _quantized(group, scale, rowwise):
+        quantizer = te.MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=rowwise, columnwise=not rowwise)
+        return [quantizer(w.detach() * scale) for w in group]
+
+    def materialize_group_for_forward(self):
+        self.calls["fwd"] += 1
+        return self._quantized(self._group, FWD_SCALE, rowwise=True)
+
+    def materialize_group_for_backward(self, **kwargs):
+        self.calls["bwd"] += 1
+        return self._quantized(self._group, BWD_SCALE, rowwise=False)
+
+
+@PATHS
+def test_module_grouped_linear_distributed_rowwise_mxfp8_weight(use_grouped_tensor):
+    """A distributed weight materialized in single-usage MXFP8 must run forward and backward.
+
+    Forward must not ask the gathered weight for columnwise data, and dgrad must not ask the
+    re-gathered weight for rowwise data: neither has it.
+    """
+    available, reason = is_mxfp8_available(return_reason=True)
+    if not available:
+        pytest.skip(f"MXFP8 unavailable: {reason}")
+
+    torch.manual_seed(0)
+    num_gemms = 2
+    module, reference = (_build(num_gemms, use_grouped_tensor) for _ in range(2))
+    reference.load_state_dict(module.state_dict())
+    leader = _make_fake_dist_leader(module, num_gemms, cls=_FakeDistWeightRowwiseMXFP8)
+    _init_grad_state(reference, num_gemms)
+
+    m_splits, x = _inputs(num_gemms)
+    ref_x = x.detach().clone().requires_grad_(True)
+
+    def run(m, inp):
+        with te.autocast(enabled=True, recipe=MXFP8BlockScaling()):
+            out = m(inp, m_splits)
+        out.sum().backward()
+        return out
+
+    out, ref_out = run(module, x), run(reference, ref_x)
+
+    assert leader.calls["fwd"] > 0 and leader.calls["bwd"] > 0 and leader.calls["finalize"] > 0
+    # Power-of-two scales commute exactly with MXFP8 block scaling, so the scaled weights
+    # quantize to the scaled values of the reference's quantized weights.
+    torch.testing.assert_close(out.float(), FWD_SCALE * ref_out.float())
+    torch.testing.assert_close(x.grad.float(), BWD_SCALE * ref_x.grad.float())
+    for i in range(num_gemms):
+        w, ref_w = getattr(module, f"weight{i}"), getattr(reference, f"weight{i}")
+        torch.testing.assert_close(w.main_grad, ref_w.main_grad)
+
+
+@PATHS
+def test_module_grouped_linear_distributed_weight_float8_current_scaling(
+    monkeypatch, use_grouped_tensor
+):
+    """Discrete BF16 distributed weights must run forward and backward under Float8CurrentScaling.
+
+    On Hopper (SM90, cuBLASLt >= 13.5), the grouped-tensor backward re-materializes discrete
+    weights and quantizes them for dgrad; per-tensor FP8 cast-transpose requires rowwise=True
+    alongside columnwise=True to avoid NotImplementedError.
+    """
+    available, reason = is_fp8_available(return_reason=True)
+    if not available:
+        pytest.skip(f"FP8 unavailable: {reason}")
+    recipe = Float8CurrentScaling()
+    if use_grouped_tensor and not is_module_grouped_tensor_path_supported(recipe, DTYPE):
+        pytest.skip("native grouped-tensor path unsupported on this device / cuBLASLt")
+
+    torch.manual_seed(0)
+    num_gemms = 2
+    module, reference = (_build(num_gemms, use_grouped_tensor) for _ in range(2))
+    reference.load_state_dict(module.state_dict())
+    leader = _make_fake_dist_leader(module, num_gemms)
+    _init_grad_state(reference, num_gemms)
+
+    backward_usages = []
+    in_backward = [False]
+    original_quantize_weight = grouped_linear_mod.quantize_weight
+
+    def spy_quantize_weight(*, tensor=None, quantizer=None, **kw):
+        if in_backward[0]:
+            backward_usages.append((quantizer.rowwise_usage, quantizer.columnwise_usage))
+        return original_quantize_weight(tensor=tensor, quantizer=quantizer, **kw)
+
+    if use_grouped_tensor:
+        monkeypatch.setattr(grouped_linear_mod, "quantize_weight", spy_quantize_weight)
+
+    m_splits, x = _inputs(num_gemms)
+    ref_x = x.detach().clone().requires_grad_(True)
+
+    def run(m, inp, record_bwd=False):
+        with te.autocast(enabled=True, recipe=recipe):
+            out = m(inp, m_splits)
+        in_backward[0] = record_bwd
+        try:
+            out.sum().backward()
+        finally:
+            in_backward[0] = False
+        return out
+
+    out = run(module, x, record_bwd=use_grouped_tensor)
+    ref_out = run(reference, ref_x)
+
+    assert leader.calls["fwd"] > 0 and leader.calls["bwd"] > 0 and leader.calls["finalize"] > 0
+    if use_grouped_tensor:
+        assert backward_usages == [(True, True)] * num_gemms
+    torch.testing.assert_close(out.float(), FWD_SCALE * ref_out.float(), rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(x.grad.float(), BWD_SCALE * ref_x.grad.float(), rtol=2e-2, atol=2e-2)
+    for i in range(num_gemms):
+        w, ref_w = getattr(module, f"weight{i}"), getattr(reference, f"weight{i}")
+        torch.testing.assert_close(w.main_grad, ref_w.main_grad, rtol=2e-2, atol=2e-2)
 
 
 @PATHS
@@ -230,13 +360,13 @@ def test_unfused_wgrad_returns_grads_through_finalize(use_grouped_tensor):
     for i in range(num_gemms):
         w, ref_w = getattr(module, f"weight{i}"), getattr(reference, f"weight{i}")
         assert w.grad is not None, "finalize's return value never reached .grad"
-        assert torch.count_nonzero(w.grad) > 0, "grad is all zeros -- the dummy, not the wgrad"
+        assert torch.count_nonzero(w.grad) > 0, "grad is all zeros"
         # wgrad is x summed per group, independent of the weight values, so it matches exactly.
         torch.testing.assert_close(w.grad.float(), ref_w.grad.float(), rtol=1e-5, atol=1e-5)
         assert torch.count_nonzero(w.main_grad) == 0, "main_grad was written without fusion"
 
 
-def test_single_grouped_weight_dispatches(monkeypatch):
+def test_single_grouped_weight_dispatches():
     """A distributed weight must also work when the group is one packed GroupedTensor.
 
     single_grouped_weight requires use_grouped_tensor, and makes the group a single ``weight``
@@ -245,7 +375,6 @@ def test_single_grouped_weight_dispatches(monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
 
-    monkeypatch.setenv("NVTE_GROUPED_LINEAR_SINGLE_PARAM", "1")
     torch.manual_seed(0)
     num_gemms = 2
     module = te.GroupedLinear(
@@ -284,3 +413,93 @@ def test_single_grouped_weight_dispatches(monkeypatch):
 
     assert calls == ["fwd", "bwd", "finalize"], f"unexpected hook dispatch: {calls}"
     assert torch.count_nonzero(weight.wgrad_scratch) > 0, "wgrad never reached grad_buffer"
+
+
+@pytest.mark.parametrize("single_weight", [False, True])
+@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("requires_dgrad", [False, True])
+def test_gathered_weights_are_transient(
+    monkeypatch, single_weight, quantized, fused, requires_dgrad
+):
+    """No gathered copy survives forward; backward must gather even when dgrad is disabled."""
+    from transformer_engine.pytorch.module.grouped_linear import (
+        _GroupedLinear,
+        is_module_grouped_tensor_path_supported,
+    )
+    from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+
+    fp8_recipe = MXFP8BlockScaling() if quantized else None
+    if not is_module_grouped_tensor_path_supported(fp8_recipe, DTYPE):
+        pytest.skip("Requested native grouped GEMM is unavailable.")
+    te.quantization.FP8GlobalStateManager.reset()
+    module = te.GroupedLinear(
+        2,
+        IN_F,
+        OUT_F,
+        bias=False,
+        params_dtype=DTYPE,
+        device=DEVICE,
+        single_grouped_weight=single_weight,
+        use_grouped_tensor=True,
+        fuse_wgrad_accumulation=fused,
+    )
+    weights = [module.weight] if single_weight else [module.weight0, module.weight1]
+    for weight in weights:
+        weight.main_grad = torch.zeros(weight.shape, device=DEVICE, dtype=torch.float32)
+        weight.wgrad_scratch = torch.zeros_like(weight.main_grad)
+        weight.grad_buffer = lambda w=weight: w.wgrad_scratch
+    gathered_refs, calls = [], []
+
+    def gather(phase):
+        calls.append(phase)
+        if single_weight:
+            copy = GroupedTensor.make_grouped_tensor_from_rowwise_data(
+                num_tensors=2,
+                tensor_shape=(OUT_F, IN_F),
+                rowwise_data=weights[0].rowwise_data.detach().clone(),
+                dtype=DTYPE,
+            )
+            copies = [copy]
+        else:
+            copies = [w.detach().clone() for w in weights]
+        assert all(not w.requires_grad for w in copies)
+        gathered_refs.extend(weakref.ref(w) for w in copies)
+        return copies
+
+    def finalize(grads, **kwargs):
+        calls.append("finalize")
+        grads = [grads] if single_weight else grads
+        if fused:
+            for weight, grad in zip(weights, grads):
+                assert grad.data_ptr() == weight.wgrad_scratch.data_ptr()
+                weight.main_grad.add_(grad)
+            return [None] * len(weights)
+        return list(grads)
+
+    leader = weights[0]
+    leader.is_distributed_weight = True
+    leader.materialize_group_for_forward = lambda: gather("fwd")
+    leader.materialize_group_for_backward = lambda **kw: gather("bwd")
+    leader.finalize_group_grads = finalize
+    prep = []
+    original = _GroupedLinear._prepare_weights_for_grouped_tensor_gemm
+
+    def prepare(*args, **kwargs):
+        prep.append(kwargs["cache_weight"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(_GroupedLinear, "_prepare_weights_for_grouped_tensor_gemm", prepare)
+    splits, x = _inputs(2)
+    x.requires_grad_(requires_dgrad)
+    with te.autocast(enabled=quantized, recipe=fp8_recipe):
+        y = module(x, splits, is_first_microbatch=True)
+    gc.collect()
+    assert not module._fp8_workspaces
+    assert all(ref() is None for ref in gathered_refs)
+    y.sum().backward()
+    assert calls == ["fwd", "bwd", "finalize"]
+    assert prep == [False] * (1 + int(requires_dgrad))
+    for weight in weights:
+        grad = weight.main_grad if fused else weight.grad
+        assert grad is not None and torch.count_nonzero(grad) > 0

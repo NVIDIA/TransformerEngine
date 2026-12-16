@@ -34,10 +34,17 @@ def get_rht_matrix() -> jnp.ndarray:
     Returns:
         A (16, 16) bfloat16 matrix representing the RHT. This matrix is pre-multiplied by the random sign mask.
     """
-    import scipy
+
+    def _hadamard_sylvester(n: int, dtype=jnp.float32):
+        assert n >= 1 and (n & (n - 1)) == 0, "n must be a positive power of 2"
+
+        H = jnp.array([[1]], dtype=dtype)
+        for _ in range(n.bit_length() - 1):
+            H = jnp.block([[H, H], [H, -H]])
+        return H
 
     block_size = 16
-    h = jnp.array(scipy.linalg.hadamard(block_size))
+    h = _hadamard_sylvester(block_size)
 
     # Apply the random sign mask
     s = jnp.array(get_wgrad_sign_vector(), dtype=jnp.int32)

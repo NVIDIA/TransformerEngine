@@ -14,6 +14,7 @@
 
 #include <cuda/barrier>
 
+#include "common/cast/nvfp4/group_quantize_transpose_nvfp4.cuh"
 #include "common/common.h"
 #include "common/util/ptx.cuh"
 #include "common/utils.cuh"
@@ -542,6 +543,28 @@ void group_hadamard_transform_amax_graph_safe(const GroupedTensor* input, Groupe
 #endif  // CUDA_VERSION >= 12080
 }
 
+void group_row_scaled_hadamard_transform_cast_graph_safe(const GroupedTensor* input,
+                                                         GroupedTensor* output,
+                                                         const Tensor& hadamard_matrix,
+                                                         const QuantizationConfig& quant_config,
+                                                         cudaStream_t stream) {
+  NVTE_CHECK(!quant_config.nvfp4_2d_quantization,
+             "Grouped row-scaled NVFP4 quantization does not support 2D quantization.");
+  NVTE_CHECK(quant_config.nvfp4_4over6_mode == kNVTENVFP44Over6Disabled,
+             "Grouped row-scaled NVFP4 quantization does not support 4over6.");
+  Tensor dummy_tensor;
+  const Tensor* noop_tensor = &dummy_tensor;
+  if (quant_config.noop_tensor != nullptr) {
+    noop_tensor = convertNVTETensorCheck(quant_config.noop_tensor);
+  }
+  const DType scale_dtype =
+      output->scale_inv.has_data() ? output->scale_inv.dtype : output->columnwise_scale_inv.dtype;
+  TRANSFORMER_ENGINE_NVFP4_SCALE_TYPE_SWITCH(
+      scale_dtype, ScaleType,
+      dispatch::nvfp4::group_row_scaled_cast_graph_safe<ScaleType>(
+          input, noop_tensor, output, &quant_config, stream, &hadamard_matrix););
+}
+
 }  // namespace transformer_engine
 
 void nvte_group_hadamard_transform_amax_graph_safe(const NVTEGroupedTensor input,
@@ -557,13 +580,22 @@ void nvte_group_hadamard_transform_amax_graph_safe(const NVTEGroupedTensor input
     return;
   }
 
+  if (output_tensor->scaling_mode == NVTE_NVFP4_1D_SCALING && output_tensor->row_scaled_nvfp4) {
+    NVTE_CHECK(random_sign_mask == 0,
+               "Row-scaled NVFP4 does not support rowwise RHT; random_sign_mask must be 0.");
+    dispatch::nvfp4::group_row_amax_graph_safe(input_tensor, /*noop=*/nullptr, output_tensor,
+                                               stream, /*apply_col_rht=*/true,
+                                               static_cast<uint16_t>(random_sign_mask_t));
+    return;
+  }
+
   // Call the group tensor Hadamard transform amax implementation.
   group_hadamard_transform_amax_graph_safe(
       input_tensor, output_tensor, static_cast<uint16_t>(random_sign_mask),
       static_cast<uint16_t>(random_sign_mask_t), false, stream);
 }
 
-// Grouped-tensor amax without doing hadamard transform
+// Grouped-tensor amax
 void nvte_group_amax_graph_safe(const NVTEGroupedTensor input, NVTEGroupedTensor output,
                                 cudaStream_t stream) {
   NVTE_API_CALL(nvte_group_amax_graph_safe);
@@ -576,5 +608,13 @@ void nvte_group_amax_graph_safe(const NVTEGroupedTensor input, NVTEGroupedTensor
     return;
   }
 
+  // Per-row amax
+  if (output_tensor->scaling_mode == NVTE_NVFP4_1D_SCALING && output_tensor->row_scaled_nvfp4) {
+    dispatch::nvfp4::group_row_amax_graph_safe(input_tensor, /*noop=*/nullptr, output_tensor,
+                                               stream);
+    return;
+  }
+
+  // Per-tensor amax
   group_hadamard_transform_amax_graph_safe(input_tensor, output_tensor, 0, 0, true, stream);
 }

@@ -13,6 +13,7 @@
 #include "common/util/cuda_runtime.h"
 #include "common/util/system.h"
 #include "pybind.h"
+#include "transformer_engine/swizzle.h"
 #include "transformer_engine/transformer_engine.h"
 #include "util.h"
 
@@ -26,6 +27,23 @@ void* get_data_ptr(transformer_engine::pytorch::MaybeTensor tensor) {
 size_t get_size(transformer_engine::pytorch::MaybeTensor tensor, int dim) {
   if (tensor.has_value()) return static_cast<size_t>(tensor->size(dim));
   return 0;
+}
+
+// Whether FP8 block scaling must be emulated with MXFP8 for these operands: on Blackwell and
+// newer, cuBLASLt has no native FP8 block-scaling (grouped) GEMM. All operands must agree.
+bool needs_fp8_block_scaling_emulation(const std::vector<NVTEScalingMode>& modes) {
+  if (transformer_engine::cuda::sm_arch() < 100) {
+    return false;
+  }
+  bool any = false;
+  bool all = true;
+  for (const auto mode : modes) {
+    const bool fp8_block = mode == NVTE_BLOCK_SCALING_1D || mode == NVTE_BLOCK_SCALING_2D;
+    any = any || fp8_block;
+    all = all && fp8_block;
+  }
+  NVTE_CHECK(!any || all, "Either all tensors or no tensor must be FP8 block scaling tensors");
+  return any;
 }
 
 }  // namespace
@@ -97,21 +115,35 @@ struct GroupedGemmConfig {
   std::optional<transformer_engine::GroupedMatmulConfigWrapper> matmul_config;
 };
 
-GroupedGemmConfig prepare_grouped_gemm_config(at::Tensor alpha, at::Tensor beta,
+GroupedGemmConfig prepare_grouped_gemm_config(std::optional<at::Tensor> alpha,
+                                              std::optional<at::Tensor> beta, bool accumulate,
                                               at::Tensor workspace_setup,
                                               at::Tensor workspace_cublas, size_t num_tensors,
-                                              int math_sm_count, bool use_split_accumulator) {
-  const bool per_group = (alpha.numel() == static_cast<int64_t>(num_tensors));
-  const bool scalar = (alpha.numel() == 1);
-  NVTE_CHECK(per_group || scalar, "Grouped GEMM expects alpha to have 1 or num_tensors (",
-             num_tensors, ") elements, got ", alpha.numel());
-  NVTE_CHECK(beta.numel() == alpha.numel(),
-             "Grouped GEMM expects beta to have the same number of elements as alpha (",
-             alpha.numel(), "), got ", beta.numel());
+                                              int math_sm_count) {
+  NVTE_CHECK(alpha.has_value() == beta.has_value(),
+             "Grouped GEMM expects alpha and beta to be both provided or both omitted.");
+  // Without alpha/beta tensors, alpha = 1 and beta = 1 to accumulate (0 otherwise) come from host
+  // memory, which lets cuBLAS specialize the GEMM epilogue on beta.
+  static float one = 1.0f;
+  static float zero = 0.0f;
+  const bool alpha_beta_on_device = alpha.has_value();
+  if (alpha_beta_on_device) {
+    const bool per_group = (alpha->numel() == static_cast<int64_t>(num_tensors));
+    const bool scalar = (alpha->numel() == 1);
+    NVTE_CHECK(per_group || scalar, "Grouped GEMM expects alpha to have 1 or num_tensors (",
+               num_tensors, ") elements, got ", alpha->numel());
+    NVTE_CHECK(beta->numel() == alpha->numel(),
+               "Grouped GEMM expects beta to have the same number of elements as alpha (",
+               alpha->numel(), "), got ", beta->numel());
+  }
 
   GroupedGemmConfig grouped_gemm_config{
-      makeTransformerEngineTensor(alpha),
-      makeTransformerEngineTensor(beta),
+      alpha_beta_on_device
+          ? makeTransformerEngineTensor(*alpha)
+          : makeTransformerEngineTensor(&one, std::vector<size_t>{1}, DType::kFloat32),
+      alpha_beta_on_device ? makeTransformerEngineTensor(*beta)
+                           : makeTransformerEngineTensor(accumulate ? &one : &zero,
+                                                         std::vector<size_t>{1}, DType::kFloat32),
       makeTransformerEngineTensor(workspace_setup.data_ptr(),
                                   std::vector<size_t>{static_cast<size_t>(workspace_setup.numel())},
                                   DType::kByte),
@@ -121,12 +153,12 @@ GroupedGemmConfig prepare_grouped_gemm_config(at::Tensor alpha, at::Tensor beta,
       std::nullopt,
   };
 
-  if (math_sm_count > 0 || use_split_accumulator) {
+  if (math_sm_count > 0 || !alpha_beta_on_device) {
     grouped_gemm_config.matmul_config.emplace();
     if (math_sm_count > 0) {
       grouped_gemm_config.matmul_config->set_sm_count(math_sm_count);
     }
-    grouped_gemm_config.matmul_config->set_use_split_accumulator(use_split_accumulator);
+    grouped_gemm_config.matmul_config->set_alpha_beta_on_device(alpha_beta_on_device);
   }
 
   return grouped_gemm_config;
@@ -144,9 +176,10 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
                              py::handle quantizer, std::optional<DType> out_dtype, MaybeTensor bias,
                              DType bias_type, bool gelu, MaybeTensor gelu_in, bool grad,
                              at::Tensor workspace, size_t workspaceSize, bool accumulate,
-                             bool use_split_accumulator, CommOverlapCore* comm_overlap,
+                             CommOverlapCore* comm_overlap,
                              std::optional<CommOverlapType> comm_type, MaybeTensor extra_output,
-                             bool bulk_overlap, float alpha, std::optional<float> beta) {
+                             bool bulk_overlap, float alpha, std::optional<float> beta,
+                             MaybeTensor C) {
   using namespace transformer_engine::pytorch::detail;
 
   // Ensure that cublasLt handle is created on the correct device,
@@ -209,12 +242,30 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
   }
 
   DType output_dtype = out_dtype ? *out_dtype : A_tensor.dtype();
+  // Unfused quantization is needed in the following cases
+  // 1. Inputs: BF16, Output: FP8 (GEMM output has to be BF16, so FP8 quantization needed after that)
+  // 2. Inputs: FP8, Output: FP8 (For any quantization apart from delayed scaling,
+  // GEMM Output needs to be in BF16, to allow for unfused quantization)
+  bool unfused_quantization_needed = !quantizer.is_none();
+  if (low_precision) {
+    // At the moment, only use-case for fused GEMM:
+    // Delayed scaling quantizer with per-tensor scaling inputs
+    bool is_per_tensor_scaling_input = IsFloat8Tensor(A.ptr()) || IsFloat8Tensor(B.ptr());
+    if (IsFloat8Quantizers(quantizer.ptr()) && is_per_tensor_scaling_input) {
+      NVTE_CHECK(
+          !convert_quantizer(quantizer)->columnwise_usage || nvte_is_non_tn_fp8_gemm_supported(),
+          "Fused FP8 GEMM cannot produce a separate columnwise output. "
+          "Set columnwise_usage=False or quantize the GEMM output separately.");
+      unfused_quantization_needed = false;
+    }
+  }
+
   // Output tensor
   TensorWrapper D_tensor;
   if (D.is_none()) {
     std::tie(D_tensor, D) = createOutputTensor(D_shape, output_dtype, quantizer);
   } else {
-    D_tensor = makeTransformerEngineTensor(D, quantizer);
+    std::tie(D_tensor, D) = convert_quantizer(quantizer)->convert_and_update_tensor(D);
     NVTE_CHECK(detail::checkGemmShape(D_shape, D_tensor.shape()),
                "GEMM output has invalid dims (expected ", std::to_string(D_shape), ", got ",
                std::to_string(D_tensor.shape()), ")");
@@ -227,24 +278,23 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
   // maintain unquantized tensor in case we need unfused quantization support.
   TensorWrapper unquantized_D_tensor;
   py::object unquantized_out;
-  // Unfused quantization is needed in the following cases
-  // 1. Inputs: BF16, Output: FP8 (GEMM output has to be BF16, so FP8 quantization needed after that)
-  // 2. Inputs: FP8, Output: FP8 (For any quantization apart from delayed scaling,
-  // GEMM Output needs to be in BF16, to allow for unfused quantization)
-  bool unfused_quantization_needed = !quantizer.is_none();
-  if (low_precision) {
-    // At the moment, only use-case for fused GEMM:
-    // Delayed scaling quantizer with per-tensor scaling inputs
-    bool is_per_tensor_scaling_input = IsFloat8Tensor(A.ptr()) || IsFloat8Tensor(B.ptr());
-    if (IsFloat8Quantizers(quantizer.ptr()) && is_per_tensor_scaling_input)
-      unfused_quantization_needed = false;
-  }
-
   if (unfused_quantization_needed) {
     NoneQuantizer q{none};
     std::tie(unquantized_D_tensor, unquantized_out) = q.create_tensor(D_shape, output_dtype);
   }
   TensorWrapper& out_tensor = unfused_quantization_needed ? unquantized_D_tensor : D_tensor;
+
+  // Accumulation input that is read instead of D's contents: D = alpha * op(A) op(B) + beta * C
+  TensorWrapper C_tensor;
+  if (C.has_value()) {
+    NVTE_CHECK(accumulate, "GEMM input C requires accumulation.");
+    NVTE_CHECK(quantizer.is_none(), "GEMM input C requires an unquantized output.");
+    NVTE_CHECK(comm_overlap == nullptr, "GEMM input C is not supported with comm+GEMM overlap.");
+    if (!C->is_contiguous()) {
+      C = C->contiguous();
+    }
+    C_tensor = makeTransformerEngineTensor(*C);
+  }
 
   // Bias tensor
   TensorWrapper bias_tensor;
@@ -306,7 +356,6 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
     config.set_with_gelu_epilogue(gelu);
   }
   config.set_epilogue_aux_tensor(te_pre_gelu_out.data());
-  config.set_use_split_accumulator(use_split_accumulator);
   config.set_sm_count(num_math_sms);
 
   // Keep the swizzled scaling factor tensors alive during the GEMM.
@@ -349,23 +398,20 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
         NVTE_SCOPED_GIL_RELEASE({
           comm_overlap->bulk_overlap(A_tensor, transa, B_tensor, transb, out_tensor, bias_tensor,
                                      te_pre_gelu_out, te_workspace, grad, accumulate,
-                                     use_split_accumulator, comm_type.value(), extra_output_tensor,
-                                     main_stream);
+                                     comm_type.value(), extra_output_tensor, main_stream);
         });
       } else if (comm_type.value() == CommOverlapType::AG) {
         if (comm_overlap->is_atomic_gemm()) {
           NVTE_SCOPED_GIL_RELEASE({
             comm_overlap->atomic_gemm_overlap_ag(A_tensor, transa, B_tensor, transb, out_tensor,
                                                  bias_tensor, te_pre_gelu_out, te_workspace, grad,
-                                                 accumulate, use_split_accumulator,
-                                                 extra_output_tensor, main_stream);
+                                                 accumulate, extra_output_tensor, main_stream);
           });
         } else {
           NVTE_SCOPED_GIL_RELEASE({
             comm_overlap->split_overlap_ag(A_tensor, transa, B_tensor, transb, out_tensor,
                                            bias_tensor, te_pre_gelu_out, te_workspace, grad,
-                                           accumulate, use_split_accumulator, extra_output_tensor,
-                                           main_stream);
+                                           accumulate, extra_output_tensor, main_stream);
           });
         }
       } else {
@@ -373,28 +419,39 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
           NVTE_SCOPED_GIL_RELEASE({
             comm_overlap->atomic_gemm_overlap_rs(A_tensor, transa, B_tensor, transb, out_tensor,
                                                  bias_tensor, te_pre_gelu_out, te_workspace, grad,
-                                                 accumulate, use_split_accumulator,
-                                                 extra_output_tensor, main_stream);
+                                                 accumulate, extra_output_tensor, main_stream);
           });
         } else {
           NVTE_SCOPED_GIL_RELEASE({
             comm_overlap->split_overlap_rs(A_tensor, transa, B_tensor, transb, out_tensor,
                                            bias_tensor, te_pre_gelu_out, te_workspace, grad,
-                                           accumulate, use_split_accumulator, extra_output_tensor,
-                                           main_stream);
+                                           accumulate, extra_output_tensor, main_stream);
           });
         }
       }
     } else {
-      // Launch GEMM
+      // Launch GEMM, accumulating C or, in-place, D if needed
+      NVTETensor accumulation_input = nullptr;
+      if (C.has_value()) {
+        accumulation_input = C_tensor.data();
+      } else if (accumulate) {
+        accumulation_input = out_tensor.data();
+      }
       NVTE_SCOPED_GIL_RELEASE({
-        nvte_cublas_gemm_v2(transa, transb, &alpha, A_tensor.data(), B_tensor.data(), &beta.value(),
-                            out_tensor.data(), out_tensor.data(), te_workspace.data(), config,
-                            main_stream);
+        nvte_cublas_gemm(transa, transb, &alpha, A_tensor.data(), B_tensor.data(), &beta.value(),
+                         accumulation_input, out_tensor.data(), te_workspace.data(), config,
+                         main_stream);
       });
     }
   } else {
-    if (out_tensor.numel() != 0 && !accumulate) {
+    if (out_tensor.numel() != 0 && C.has_value()) {
+      // The product is empty, so D = beta * C
+      at::Tensor D_data = D.cast<at::Tensor>();
+      D_data.copy_(C->reshape(D_data.sizes()));
+      if (*beta != 1.0f) {
+        D_data.mul_(*beta);
+      }
+    } else if (out_tensor.numel() != 0 && !accumulate) {
       out_tensor.zero_(main_stream);
     }
     if (bias.has_value()) {
@@ -425,14 +482,220 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
   return out;
 }
 
+namespace {
+
+/* MXFP8 operand for strided batched GEMM
+ *
+ * scale_inv holds E8M0 scaling factors that are packed by batch and
+ * GEMM-swizzled.
+ */
+struct PackedMXFP8Operand {
+  TensorWrapper data;
+  at::Tensor scale_inv;
+  TensorWrapper scale_inv_tensor;
+};
+
+/* Pack MXFP8 scales for strided batched GEMM
+ *
+ * The operand is a batch of row-major matrices, with the same
+ * batch_dim convention as nvte_cublas_gemm_strided_batched. As a
+ * special case, 2D data with batch_dim=-2 is always interpreted as a
+ * [rows, batch_size*cols] view of a [rows, batch_size, cols] tensor.
+ * Quantizing with this view keeps MXFP8 column-wise scaling blocks
+ * from mixing batch entries. A 2D [batch_size, cols] tensor (one row
+ * per batch entry) has the same layout with batch_dim=0, so callers
+ * should pass batch_dim=0 or a 3D tensor in that case.
+ */
+PackedMXFP8Operand pack_mxfp8_operand(py::handle operand, const TensorWrapper& operand_tensor,
+                                      bool rowwise, int64_t batch_dim, int64_t batch_size,
+                                      const char* name) {
+  NVTE_CHECK(!operand_tensor.get_with_gemm_swizzled_scales(),
+             "strided_batched_gemm expects compact MXFP8 scales for ", name, ".");
+
+  // Data and compact scales
+  const char* data_attr = rowwise ? "_rowwise_data" : "_columnwise_data";
+  const char* scale_attr = rowwise ? "_rowwise_scale_inv" : "_columnwise_scale_inv";
+  const py::object data_py = operand.attr(data_attr);
+  const py::object scale_py = operand.attr(scale_attr);
+  NVTE_CHECK(!data_py.is_none() && !scale_py.is_none(), "MXFP8 strided_batched_gemm requires ",
+             rowwise ? "row-wise" : "column-wise", " data and scales for ", name, ".");
+  const at::Tensor data = data_py.cast<at::Tensor>();
+  const at::Tensor scale_inv = scale_py.cast<at::Tensor>();
+  NVTE_CHECK(data.scalar_type() == torch::kUInt8 && scale_inv.scalar_type() == torch::kUInt8,
+             "MXFP8 strided_batched_gemm expects byte data and E8M0 scales for ", name, ".");
+  NVTE_CHECK(data.is_contiguous() && scale_inv.is_contiguous(),
+             "MXFP8 strided_batched_gemm requires contiguous ", name, " data and scales.");
+  NVTE_CHECK(data.dim() >= 2, "MXFP8 strided_batched_gemm requires at least 2D data for ", name,
+             ".");
+
+  // Logical 3D shape
+  const bool batch_in_features = batch_dim == -2 && data.dim() == 2;
+  int64_t rows = 0;
+  int64_t cols = data.size(-1);
+  if (batch_in_features) {
+    NVTE_CHECK(cols % batch_size == 0, "MXFP8 ", name, " with shape ", data.sizes(),
+               " and batch_dim=-2 is interpreted as a [rows, batch_size*cols] view, but its ",
+               "last dim is not divisible by batch_size=", batch_size,
+               ". For a [batch_size, cols] tensor, use batch_dim=0.");
+    rows = data.size(0);
+    cols /= batch_size;
+  } else {
+    NVTE_CHECK(data.size(batch_dim) == batch_size, "MXFP8 ", name, " has shape ", data.sizes(),
+               ", which doesn't match batch_size=", batch_size, " at batch_dim=", batch_dim, ".");
+    NVTE_CHECK(rowwise || batch_dim == 0, "Column-wise MXFP8 ", name,
+               " with batch_dim=-2 must be quantized as a 2D [rows, batch_size*cols] view.");
+    rows = data.numel() / (batch_size * cols);
+  }
+  const std::vector<size_t> logical_shape =
+      batch_dim == 0
+          ? std::vector<size_t>{static_cast<size_t>(batch_size), static_cast<size_t>(rows),
+                                static_cast<size_t>(cols)}
+          : std::vector<size_t>{static_cast<size_t>(rows), static_cast<size_t>(batch_size),
+                                static_cast<size_t>(cols)};
+  const auto input_data =
+      rowwise ? operand_tensor.get_rowwise_data() : operand_tensor.get_columnwise_data();
+
+  // Pack and swizzle scales
+  TensorWrapper compact_tensor(NVTE_MXFP8_1D_SCALING);
+  PackedMXFP8Operand packed;
+  int64_t output_numel = 0;
+  if (rowwise) {
+    NVTE_CHECK(cols % 32 == 0, "Row-wise MXFP8 ", name, " column count must be divisible by 32.");
+    output_numel = batch_size * static_cast<int64_t>(roundup(rows, 128) * roundup(cols / 32, 4));
+    compact_tensor.set_rowwise_data(input_data.data_ptr, static_cast<DType>(input_data.dtype),
+                                    logical_shape);
+    compact_tensor.set_rowwise_scale_inv(scale_inv.data_ptr(), DType::kFloat8E8M0,
+                                         getTensorShape(scale_inv));
+  } else {
+    NVTE_CHECK(rows % 32 == 0, "Column-wise MXFP8 ", name, " row count must be divisible by 32.");
+    output_numel = batch_size * static_cast<int64_t>(roundup(rows / 32, 4) * roundup(cols, 128));
+    compact_tensor.set_columnwise_data(input_data.data_ptr, static_cast<DType>(input_data.dtype),
+                                       logical_shape);
+    compact_tensor.set_columnwise_scale_inv(scale_inv.data_ptr(), DType::kFloat8E8M0,
+                                            getTensorShape(scale_inv));
+  }
+  packed.data = makeTransformerEngineTensor(input_data.data_ptr, logical_shape,
+                                            static_cast<DType>(input_data.dtype));
+  packed.scale_inv = at::empty({output_numel}, scale_inv.options());
+  packed.scale_inv_tensor = makeTransformerEngineTensor(
+      packed.scale_inv.data_ptr(), getTensorShape(packed.scale_inv), DType::kFloat8E8M0);
+  const int64_t pack_batch_dim = batch_dim == 0 ? 0 : 1;
+  NVTE_SCOPED_GIL_RELEASE({
+    if (rowwise) {
+      nvte_pack_mxfp8_scales_for_batched_gemm(compact_tensor.data(), packed.scale_inv_tensor.data(),
+                                              pack_batch_dim, static_cast<int>(batch_in_features),
+                                              at::cuda::getCurrentCUDAStream());
+    } else {
+      nvte_pack_mxfp8_columnwise_scales_for_batched_gemm(
+          compact_tensor.data(), packed.scale_inv_tensor.data(), pack_batch_dim,
+          at::cuda::getCurrentCUDAStream());
+    }
+  });
+  return packed;
+}
+
+}  // namespace
+
+at::Tensor strided_batched_gemm(py::handle A, bool transa, int64_t batch_dim_a, py::handle B,
+                                bool transb, int64_t batch_dim_b, at::Tensor D, int64_t batch_dim_d,
+                                at::Tensor workspace, bool accumulate, int math_sm_count,
+                                float alpha, std::optional<float> beta) {
+  NVTE_CHECK(!A.is_none(), "Tensor A has not been provided");
+  NVTE_CHECK(!B.is_none(), "Tensor B has not been provided");
+  for (const auto batch_dim : {batch_dim_a, batch_dim_b, batch_dim_d}) {
+    NVTE_CHECK(batch_dim == 0 || batch_dim == -2,
+               "strided_batched_gemm supports batch_dim=0 or batch_dim=-2 (got ", batch_dim, ").");
+  }
+  NVTE_CHECK(D.is_cuda(), "Output tensor D must be on CUDA.");
+  NVTE_CHECK(D.is_contiguous(), "Output tensor D must be contiguous.");
+  NVTE_CHECK(D.dim() >= 2, "Output tensor D must have at least 2 dims.");
+  NVTE_CHECK(workspace.is_cuda(), "cuBLASLt workspace must be on CUDA.");
+  NVTE_CHECK(workspace.device() == D.device(),
+             "cuBLASLt workspace must be on the same device as D.");
+  NVTE_CHECK(workspace.is_contiguous(), "cuBLASLt workspace must be contiguous.");
+
+  at::cuda::CUDAGuard device_guard(D.device());
+
+  if (accumulate) {
+    beta = beta.value_or(1.0f);
+  } else {
+    beta = beta.value_or(0.0f);
+    NVTE_CHECK(beta.value() == 0.0f,
+               "Trying to use non-zero beta while not accumulating into D tensor.");
+  }
+  const auto none = py::none();
+  TensorWrapper A_tensor = makeTransformerEngineTensor(A, none);
+  TensorWrapper B_tensor = makeTransformerEngineTensor(B, none);
+  TensorWrapper D_tensor = makeTransformerEngineTensor(D);
+  auto te_workspace = makeTransformerEngineTensor(
+      workspace.data_ptr(), std::vector<size_t>{workspace.nbytes()}, DType::kByte);
+  NVTE_CHECK(is_high_precision_dtype(D_tensor.dtype()),
+             "strided_batched_gemm currently expects a high-precision output tensor.");
+
+  const bool high_precision_inputs =
+      is_high_precision_dtype(A_tensor.dtype()) && is_high_precision_dtype(B_tensor.dtype());
+  const bool mxfp8_inputs = A_tensor.scaling_mode() == NVTE_MXFP8_1D_SCALING &&
+                            B_tensor.scaling_mode() == NVTE_MXFP8_1D_SCALING &&
+                            is_fp8_dtype(A_tensor.dtype()) && is_fp8_dtype(B_tensor.dtype());
+  NVTE_CHECK(high_precision_inputs || mxfp8_inputs,
+             "strided_batched_gemm supports only high-precision or MXFP8 A and B tensor pairs.");
+  auto check_buffer = [&](const at::Tensor& tensor, const char* name) {
+    NVTE_CHECK(tensor.is_cuda() && tensor.device() == D.device(), "strided_batched_gemm requires ",
+               name, " on the same CUDA device as D.");
+    NVTE_CHECK(tensor.is_contiguous(), "strided_batched_gemm requires contiguous ", name, ".");
+  };
+  auto check_operand = [&](py::handle operand, bool rowwise, const char* name) {
+    if (high_precision_inputs) {
+      check_buffer(operand.cast<at::Tensor>(), name);
+    } else {
+      const py::object data = operand.attr(rowwise ? "_rowwise_data" : "_columnwise_data");
+      const py::object scales =
+          operand.attr(rowwise ? "_rowwise_scale_inv" : "_columnwise_scale_inv");
+      NVTE_CHECK(!data.is_none() && !scales.is_none(),
+                 "MXFP8 strided_batched_gemm requires data and scales for ", name, ".");
+      check_buffer(data.cast<at::Tensor>(), name);
+      check_buffer(scales.cast<at::Tensor>(), name);
+    }
+  };
+  // Validate both operands before either scale-packing kernel is launched.
+  check_operand(A, transa, "A data and scales");
+  check_operand(B, !transb, "B data and scales");
+
+  transformer_engine::MatmulConfigWrapper config;
+  config.set_sm_count(math_sm_count);
+
+  if (mxfp8_inputs) {
+    // MXFP8 scales are along the reduction dim, so pack the
+    // row-wise scales for TN layouts and column-wise otherwise.
+    const int64_t batch_size = D.size(batch_dim_d);
+    NVTE_CHECK(batch_size > 0, "MXFP8 strided_batched_gemm requires a non-empty batch.");
+    const auto packed_A = pack_mxfp8_operand(A, A_tensor, transa, batch_dim_a, batch_size, "A");
+    const auto packed_B = pack_mxfp8_operand(B, B_tensor, !transb, batch_dim_b, batch_size, "B");
+    NVTE_SCOPED_GIL_RELEASE({
+      nvte_cublas_gemm_strided_batched_mxfp8(
+          transa, transb, &alpha, packed_A.data.data(), packed_A.scale_inv_tensor.data(),
+          batch_dim_a, packed_B.data.data(), packed_B.scale_inv_tensor.data(), batch_dim_b,
+          &beta.value(), D_tensor.data(), D_tensor.data(), batch_dim_d, te_workspace.data(), config,
+          at::cuda::getCurrentCUDAStream());
+    });
+  } else {
+    NVTE_SCOPED_GIL_RELEASE({
+      nvte_cublas_gemm_strided_batched(transa, transb, &alpha, A_tensor.data(), batch_dim_a,
+                                       B_tensor.data(), batch_dim_b, &beta.value(), D_tensor.data(),
+                                       D_tensor.data(), batch_dim_d, te_workspace.data(), config,
+                                       at::cuda::getCurrentCUDAStream());
+    });
+  }
+  return D;
+}
+
 void te_atomic_gemm(at::Tensor A, at::Tensor A_scale_inverse, DType A_type,
                     std::vector<int64_t> A_scaling_mode, bool transa, at::Tensor B,
                     at::Tensor B_scale_inverse, DType B_type, std::vector<int64_t> B_scaling_mode,
                     bool transb, at::Tensor D, at::Tensor D_scale, DType D_type, at::Tensor D_amax,
                     at::Tensor bias, DType bias_type, at::Tensor pre_gelu_out, bool grad,
-                    at::Tensor workspace, size_t workspaceSize, bool accumulate,
-                    bool use_split_accumulator, int math_sm_count, int m_split, int n_split,
-                    bool gemm_producer, at::Tensor counter) {
+                    at::Tensor workspace, size_t workspaceSize, bool accumulate, int math_sm_count,
+                    int m_split, int n_split, bool gemm_producer, at::Tensor counter) {
   // Ensure that cublasLt handle is created on the correct device,
   // overriding torch.cuda.set_device calls from user side.
   // Assumes all tensors passed are on the same device.
@@ -472,8 +735,8 @@ void te_atomic_gemm(at::Tensor A, at::Tensor A_scale_inverse, DType A_type,
   NVTE_SCOPED_GIL_RELEASE({
     nvte_cublas_atomic_gemm(te_A.data(), te_B.data(), te_D.data(), te_bias.data(),
                             te_pre_gelu_out.data(), transa, transb, grad, te_workspace.data(),
-                            accumulate, use_split_accumulator, math_sm_count, m_split, n_split,
-                            gemm_producer, te_counter.data(), at::cuda::getCurrentCUDAStream());
+                            accumulate, math_sm_count, m_split, n_split, gemm_producer,
+                            te_counter.data(), at::cuda::getCurrentCUDAStream());
   });
 }
 
@@ -482,7 +745,7 @@ std::optional<std::vector<at::Tensor>> te_general_grouped_gemm(
     std::optional<std::vector<at::Tensor>> D, DType D_type, std::vector<int64_t> m_splits,
     std::vector<at::Tensor> bias, DType bias_type, bool single_output,
     std::vector<at::Tensor> pre_gelu_out, bool grad, std::vector<at::Tensor> workspace,
-    size_t workspaceSize, bool accumulate, bool use_split_accumulator, int math_sm_count) {
+    size_t workspaceSize, bool accumulate, int math_sm_count) {
   if (single_output && D == std::nullopt) {
     NVTE_ERROR("not implemented, D should be allocated for single output case.");
   }
@@ -605,14 +868,10 @@ std::optional<std::vector<at::Tensor>> te_general_grouped_gemm(
       NVTE_CHECK(!exists_tensor_not_using_fp8_block_scaling,
                  "Either all tensors or no tensor must be FP8 block scaling tensors");
       // Convert tensors to mxfp8 and swizzle their scaling factors
-      for (TensorWrapper& A_tensor : te_A_wrappers) {
-        swizzled_scale_inverses_list.emplace_back(
-            convert_block_scaling_to_mxfp8_tensor(A_tensor, transa));
-      }
-      for (TensorWrapper& B_tensor : te_B_wrappers) {
-        swizzled_scale_inverses_list.emplace_back(
-            convert_block_scaling_to_mxfp8_tensor(B_tensor, !transb));
-      }
+      swizzled_scale_inverses_list.emplace_back(
+          convert_block_scaling_to_mxfp8_tensors(te_A_wrappers, transa));
+      swizzled_scale_inverses_list.emplace_back(
+          convert_block_scaling_to_mxfp8_tensors(te_B_wrappers, !transb));
       // Use TN GEMM to avoid having to transpose data.
       transa = true;
       transb = false;
@@ -643,16 +902,16 @@ std::optional<std::vector<at::Tensor>> te_general_grouped_gemm(
     nvte_multi_tensor_gemm(te_A_vector.data(), te_B_vector.data(), te_D_vector.data(),
                            te_bias_vector.data(), te_pre_gelu_out_vector.data(), te_A_vector.size(),
                            transa, transb, grad, te_workspace_vector.data(), accumulate,
-                           use_split_accumulator, math_sm_count, at::cuda::getCurrentCUDAStream());
+                           math_sm_count, at::cuda::getCurrentCUDAStream());
   });
   return bias;
 }
 
 py::object te_general_grouped_gemm_for_grouped_tensor(
     py::handle A, bool transa, py::handle B, bool transb, py::handle D, py::object bias,
-    std::optional<at::Tensor> bias_scale, at::Tensor alpha, at::Tensor beta,
-    at::Tensor workspace_setup, at::Tensor workspace_cublas, bool use_split_accumulator,
-    int math_sm_count) {
+    std::optional<at::Tensor> bias_scale, std::optional<at::Tensor> alpha,
+    std::optional<at::Tensor> beta, at::Tensor workspace_setup, at::Tensor workspace_cublas,
+    int math_sm_count, bool accumulate) {
   using namespace transformer_engine::pytorch::detail;
 
   init_extension();
@@ -673,13 +932,27 @@ py::object te_general_grouped_gemm_for_grouped_tensor(
   NVTE_CHECK(grouped_D.num_tensors() == num_tensors,
              "Grouped GEMM requires D to have the same num_tensors as inputs.");
 
-  auto gemm_config = prepare_grouped_gemm_config(alpha, beta, workspace_setup, workspace_cublas,
-                                                 num_tensors, math_sm_count, use_split_accumulator);
+  auto gemm_config = prepare_grouped_gemm_config(alpha, beta, accumulate, workspace_setup,
+                                                 workspace_cublas, num_tensors, math_sm_count);
 
   [[maybe_unused]] auto swizzled_scales_A =
       maybe_swizzle_grouped_tensor(grouped_A, transa, !transa);
   [[maybe_unused]] auto swizzled_scales_B =
-      maybe_swizzle_grouped_tensor(grouped_B, transb, !transb);
+      maybe_swizzle_grouped_tensor(grouped_B, !transb, transb);
+
+  // Emulate the FP8 block scaling recipe with MXFP8 on Blackwell and newer as it is not
+  // natively supported by cublasLt grouped GEMM (mirrors generic_gemm).
+  // Keep the converted scaling factor tensors alive during the GEMM.
+  std::vector<at::Tensor> mxfp8_emulation_scales;
+  if (needs_fp8_block_scaling_emulation({grouped_A.scaling_mode(), grouped_B.scaling_mode()})) {
+    mxfp8_emulation_scales.emplace_back(
+        convert_grouped_block_scaling_to_mxfp8_tensor(grouped_A, transa));
+    mxfp8_emulation_scales.emplace_back(
+        convert_grouped_block_scaling_to_mxfp8_tensor(grouped_B, !transb));
+    // Use TN GEMM to avoid having to transpose data.
+    transa = true;
+    transb = false;
+  }
 
   NVTE_SCOPED_GIL_RELEASE({
     nvte_grouped_gemm(grouped_A.data(), transa, grouped_B.data(), transb, grouped_D.data(),
@@ -710,13 +983,11 @@ py::object te_general_grouped_gemm_for_grouped_tensor(
   return py::reinterpret_borrow<py::object>(D);
 }
 
-py::object te_general_grouped_gemm_for_discrete_in(py::handle A, bool transa, py::handle B,
-                                                   bool transb, py::handle D, py::object bias,
-                                                   std::optional<at::Tensor> bias_scale,
-                                                   at::Tensor alpha, at::Tensor beta,
-                                                   at::Tensor workspace_setup,
-                                                   at::Tensor workspace_cublas,
-                                                   bool use_split_accumulator, int math_sm_count) {
+py::object te_general_grouped_gemm_for_discrete_in(
+    py::handle A, bool transa, py::handle B, bool transb, py::handle D, py::object bias,
+    std::optional<at::Tensor> bias_scale, std::optional<at::Tensor> alpha,
+    std::optional<at::Tensor> beta, at::Tensor workspace_setup, at::Tensor workspace_cublas,
+    int math_sm_count, bool accumulate) {
   using namespace transformer_engine::pytorch::detail;
 
   init_extension();
@@ -737,8 +1008,8 @@ py::object te_general_grouped_gemm_for_discrete_in(py::handle A, bool transa, py
   NVTE_CHECK(grouped_D.num_tensors() == num_tensors,
              "Grouped GEMM requires D to have the same num_tensors as inputs.");
 
-  auto gemm_config = prepare_grouped_gemm_config(alpha, beta, workspace_setup, workspace_cublas,
-                                                 num_tensors, math_sm_count, use_split_accumulator);
+  auto gemm_config = prepare_grouped_gemm_config(alpha, beta, accumulate, workspace_setup,
+                                                 workspace_cublas, num_tensors, math_sm_count);
 
   std::vector<TensorWrapper> te_A_wrappers;
   std::vector<NVTETensor> te_A_vector;
@@ -755,7 +1026,29 @@ py::object te_general_grouped_gemm_for_discrete_in(py::handle A, bool transa, py
       multi_tensor_swizzle_scales_for_gemm(te_A_wrappers, transa, !transa));
 
   [[maybe_unused]] auto swizzled_scales_B =
-      maybe_swizzle_grouped_tensor(grouped_B, transb, !transb);
+      maybe_swizzle_grouped_tensor(grouped_B, !transb, transb);
+
+  // Emulate the FP8 block scaling recipe with MXFP8 on Blackwell and newer as it is not
+  // natively supported by cublasLt grouped GEMM (mirrors generic_gemm).
+  std::vector<NVTEScalingMode> operand_modes{grouped_B.scaling_mode()};
+  for (const auto& A_tensor : te_A_wrappers) {
+    operand_modes.push_back(A_tensor.scaling_mode());
+  }
+  // Keep the converted scaling factor tensors alive during the GEMM.
+  std::vector<at::Tensor> mxfp8_emulation_scales;
+  if (needs_fp8_block_scaling_emulation(operand_modes)) {
+    mxfp8_emulation_scales.emplace_back(
+        convert_block_scaling_to_mxfp8_tensors(te_A_wrappers, transa));
+    mxfp8_emulation_scales.emplace_back(
+        convert_grouped_block_scaling_to_mxfp8_tensor(grouped_B, !transb));
+    // The wrappers were replaced in place, so refresh the raw handles passed to the GEMM.
+    for (size_t i = 0; i < te_A_wrappers.size(); ++i) {
+      te_A_vector[i] = te_A_wrappers[i].data();
+    }
+    // Use TN GEMM to avoid having to transpose data.
+    transa = true;
+    transb = false;
+  }
 
   NVTE_SCOPED_GIL_RELEASE({
     nvte_grouped_gemm_with_discrete_inputA(
@@ -787,13 +1080,11 @@ py::object te_general_grouped_gemm_for_discrete_in(py::handle A, bool transa, py
   return py::reinterpret_borrow<py::object>(D);
 }
 
-py::object te_general_grouped_gemm_for_discrete_out(py::handle A, bool transa, py::handle B,
-                                                    bool transb, py::handle D, py::object bias,
-                                                    std::optional<at::Tensor> bias_scale,
-                                                    at::Tensor alpha, at::Tensor beta,
-                                                    at::Tensor workspace_setup,
-                                                    at::Tensor workspace_cublas,
-                                                    bool use_split_accumulator, int math_sm_count) {
+py::object te_general_grouped_gemm_for_discrete_out(
+    py::handle A, bool transa, py::handle B, bool transb, py::handle D, py::object bias,
+    std::optional<at::Tensor> bias_scale, std::optional<at::Tensor> alpha,
+    std::optional<at::Tensor> beta, at::Tensor workspace_setup, at::Tensor workspace_cublas,
+    int math_sm_count, bool accumulate) {
   using namespace transformer_engine::pytorch::detail;
 
   init_extension();
@@ -816,8 +1107,8 @@ py::object te_general_grouped_gemm_for_discrete_out(py::handle A, bool transa, p
   NVTE_CHECK(D_list.size() == num_tensors,
              "Grouped GEMM requires D_list to have num_tensors elements.");
 
-  auto gemm_config = prepare_grouped_gemm_config(alpha, beta, workspace_setup, workspace_cublas,
-                                                 num_tensors, math_sm_count, use_split_accumulator);
+  auto gemm_config = prepare_grouped_gemm_config(alpha, beta, accumulate, workspace_setup,
+                                                 workspace_cublas, num_tensors, math_sm_count);
 
   std::vector<TensorWrapper> te_D_wrappers;
   std::vector<NVTETensor> te_D_vector;
@@ -832,7 +1123,21 @@ py::object te_general_grouped_gemm_for_discrete_out(py::handle A, bool transa, p
   [[maybe_unused]] auto swizzled_scales_A =
       maybe_swizzle_grouped_tensor(grouped_A, transa, !transa);
   [[maybe_unused]] auto swizzled_scales_B =
-      maybe_swizzle_grouped_tensor(grouped_B, transb, !transb);
+      maybe_swizzle_grouped_tensor(grouped_B, !transb, transb);
+
+  // Emulate the FP8 block scaling recipe with MXFP8 on Blackwell and newer as it is not
+  // natively supported by cublasLt grouped GEMM (mirrors generic_gemm).
+  // Keep the converted scaling factor tensors alive during the GEMM.
+  std::vector<at::Tensor> mxfp8_emulation_scales;
+  if (needs_fp8_block_scaling_emulation({grouped_A.scaling_mode(), grouped_B.scaling_mode()})) {
+    mxfp8_emulation_scales.emplace_back(
+        convert_grouped_block_scaling_to_mxfp8_tensor(grouped_A, transa));
+    mxfp8_emulation_scales.emplace_back(
+        convert_grouped_block_scaling_to_mxfp8_tensor(grouped_B, !transb));
+    // Use TN GEMM to avoid having to transpose data.
+    transa = true;
+    transb = false;
+  }
 
   NVTE_SCOPED_GIL_RELEASE({
     nvte_grouped_gemm_with_discrete_out(

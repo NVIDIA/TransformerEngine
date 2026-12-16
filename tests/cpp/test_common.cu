@@ -145,7 +145,7 @@ std::pair<scale_inv_meta, scale_inv_meta> get_scales(const NVTEShape& shape,
     ret.type_size_bits = typeToNumBits(*scale_type);
     return {ret, ret};
   }
-  if (scaling_mode == NVTE_MXFP8_1D_SCALING) {
+  if (scaling_mode == NVTE_MXFP8_1D_SCALING || scaling_mode == NVTE_MXFP4_1D_SCALING) {
     std::vector<size_t> shape_vec;
     for (size_t i = 0; i < shape.ndim; ++i) {
       shape_vec.push_back(shape.data[i]);
@@ -345,7 +345,8 @@ Tensor::Tensor(const std::string& name,
       }
       break;
     }
-    case NVTE_MXFP8_1D_SCALING: {
+    case NVTE_MXFP8_1D_SCALING:
+    case NVTE_MXFP4_1D_SCALING: {
       // Column-wise data matches shape
       for (size_t i = 0; i < shape.ndim; ++i) {
         columnwise_shape_vec.emplace_back(shape.data[i]);
@@ -387,6 +388,7 @@ Tensor::Tensor(const std::string& name,
     }
     break;
   case NVTE_MXFP8_1D_SCALING:
+  case NVTE_MXFP4_1D_SCALING:
   case NVTE_BLOCK_SCALING_1D:
   case NVTE_BLOCK_SCALING_2D:
   case NVTE_NVFP4_1D_SCALING:
@@ -439,12 +441,13 @@ void Tensor::set_row_scaled_nvfp4(bool row_scaled_nvfp4) {
 
   // Update amax tensor
   if (row_scaled_nvfp4) {
-    NVTE_CHECK(rowwise_, "Row-scaled NVFP4 requires row-wise data.");
     auto shape = tensor_.shape();
     const size_t rows = product(shape, 0, shape.ndim - 1);
     const size_t cols = shape.data[shape.ndim - 1];
-    amax_rowwise_.emplace(rows, DType::kFloat32);
-    tensor_.set_amax(amax_rowwise_->gpu_buffer(), DType::kFloat32, std::vector<size_t>{rows});
+    if (rowwise_) {
+      amax_rowwise_.emplace(rows, DType::kFloat32);
+      tensor_.set_amax(amax_rowwise_->gpu_buffer(), DType::kFloat32, std::vector<size_t>{rows});
+    }
     if (columnwise_) {
       amax_columnwise_.emplace(cols, DType::kFloat32);
       tensor_.set_columnwise_amax(amax_columnwise_->gpu_buffer(), DType::kFloat32,
@@ -1380,12 +1383,12 @@ GroupedBuffers build_grouped_tensor(const std::vector<Tensor*>& tensors,
     // Gather per-tensor amax values for NVFP4 global scale computation
     auto gather_amax = [&](NVTETensorParam param) -> CudaPtr<> {
       // Check if first tensor has this amax
-      NVTEBasicTensor first_amax = nvte_get_tensor_param(tensors[0]->data(), param);
+      NVTEBasicTensor first_amax = get_tensor_param(tensors[0]->data(), param);
       if (first_amax.data_ptr == nullptr) return CudaPtr<>();
 
       std::vector<float> amax_cpu(num_tensors);
       for (size_t i = 0; i < num_tensors; ++i) {
-        NVTEBasicTensor amax_bt = nvte_get_tensor_param(tensors[i]->data(), param);
+        NVTEBasicTensor amax_bt = get_tensor_param(tensors[i]->data(), param);
         NVTE_CHECK(amax_bt.data_ptr != nullptr, "Tensor ", i, " is missing amax");
         float val;
         NVTE_CHECK_CUDA(cudaMemcpy(&val, amax_bt.data_ptr, sizeof(float), cudaMemcpyDeviceToHost));

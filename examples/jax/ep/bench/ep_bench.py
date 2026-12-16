@@ -137,6 +137,7 @@ def main():
             recv_capacity_per_rank=recv_capacity_per_rank,
             hidden_dim=args.hidden,
             max_num_sms=args.max_num_sms,
+            num_topk=args.top_k,
         )
 
         tokens, topk_idx, topk_w = _make_inputs(args, ep_size)
@@ -153,7 +154,9 @@ def main():
 
         @jax.jit
         def run_dispatch(hm, idx, toks, w):
-            recv_t, recv_w = tex_ep.ep_dispatch_fwd(cfg, hm, idx, toks, w, recv_capacity_per_rank)
+            recv_t, recv_w, _hm = tex_ep.ep_dispatch_fwd(
+                cfg, hm, idx, toks, w, recv_capacity_per_rank
+            )
             recv_t = jax.lax.with_sharding_constraint(recv_t, NamedSharding(mesh, ep_spec_3d))
             recv_w = jax.lax.with_sharding_constraint(recv_w, NamedSharding(mesh, ep_spec_2d))
             return recv_t, recv_w

@@ -3,6 +3,7 @@
 # See LICENSE for license information.
 
 """Grouped tensor class for handling collections of tensors with different shapes"""
+
 from __future__ import annotations
 
 from typing import List, Optional, Tuple
@@ -10,7 +11,13 @@ from typing import List, Optional, Tuple
 import torch
 from torch.utils._pytree import tree_map
 
-from ..quantized_tensor import QuantizedTensorStorage, Quantizer
+from transformer_engine.pytorch.device import te_device_type
+from ..quantized_tensor import (
+    QuantizedTensorStorage,
+    Quantizer,
+    _bind_op_args,
+    _device_conversion_ops,
+)
 from .storage.grouped_tensor_storage import GroupedTensorStorage
 from ..constants import DType
 
@@ -99,7 +106,7 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
         scale_inv_dtype: Optional[DType] = None,
     ):
         if (
-            shapes is not None
+            shapes is not None  # pylint: disable=chained-comparison
             and len(shapes) == num_tensors
             and num_tensors > 0
             and all(shapes[0] == s for s in shapes)
@@ -133,7 +140,7 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
                 device = maybe_tensor.device
                 break
         if device is None:
-            device = torch.device("cuda")
+            device = torch.device(te_device_type())
 
         # Match QuantizedTensor __new__: accept externally-computed stride to
         # avoid Python-side stride computation overhead for C++ construction.
@@ -209,7 +216,7 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
             dst.nvfp4_e4m3_max = src.nvfp4_e4m3_max
             dst.scale_inv_dtype = src._scale_inv_dtype
 
-        def make_wrapper_like(src: GroupedTensor, requires_grad: bool) -> GroupedTensor:
+        def make_wrapper_like(src: GroupedTensor) -> GroupedTensor:
             """Create a wrapper of the same type and tensor metadata as src."""
             out = torch.Tensor._make_wrapper_subclass(
                 type(src),
@@ -218,10 +225,67 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
                 storage_offset=src.storage_offset(),
                 dtype=src.dtype,
                 layout=src.layout,
-                requires_grad=requires_grad,
+                # Autograd attaches the output's differentiable-view metadata after
+                # __torch_dispatch__ returns.
+                requires_grad=False,
                 device=src.device,
             )
             copy_grouped_storage_metadata(out, src)
+            return out
+
+        if func in _device_conversion_ops:
+            src = args[0]
+            conversion = _bind_op_args(func, args, kwargs)
+            other = conversion.get("other")
+            dtype = other.dtype if other is not None else conversion.get("dtype")
+            device = other.device if other is not None else conversion.get("device")
+            dtype = src.dtype if dtype is None else dtype
+            device = src.device if device is None else device
+            storage = src.copy()
+            converted_buffers = {}
+            for name, value in vars(storage).items():
+                if not isinstance(value, torch.Tensor):
+                    continue
+                buffer_kwargs = {
+                    name: conversion[name]
+                    for name in ("layout", "pin_memory", "non_blocking", "memory_format")
+                    if name in conversion
+                }
+                buffer_kwargs["device"] = device
+                buffer_kwargs["dtype"] = (
+                    dtype
+                    if name in ("rowwise_data", "columnwise_data") and src.quantizer is None
+                    else value.dtype
+                )
+                buffer_key = (
+                    value.device,
+                    (
+                        value.data_ptr()
+                        if value.numel() > 0 and value.device.type != "meta"
+                        else id(value)
+                    ),
+                    tuple(value.shape),
+                    value.stride(),
+                    value.dtype,
+                    buffer_kwargs["dtype"],
+                )
+                if buffer_key not in converted_buffers:
+                    converted_buffers[buffer_key] = torch.ops.aten._to_copy.default(
+                        value, **buffer_kwargs
+                    )
+                setattr(storage, name, converted_buffers[buffer_key])
+            storage.fake_dtype = dtype
+            out = torch.Tensor._make_wrapper_subclass(
+                type(src),
+                tuple(src.shape),
+                strides=tuple(src.stride()),
+                storage_offset=src.storage_offset(),
+                dtype=dtype,
+                layout=src.layout,
+                device=device,
+                requires_grad=False,
+            )
+            out.__dict__.update(vars(storage))
             return out
 
         # Parameter construction calls detach()/alias-like paths.
@@ -229,9 +293,18 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
             src = args[0]
             if not isinstance(src, GroupedTensor):
                 raise TypeError(f"Expected GroupedTensor, got {type(src).__name__}")
-            if func == torch.ops.aten.detach.default:
-                return make_wrapper_like(src, requires_grad=False)
-            return make_wrapper_like(src, requires_grad=src.requires_grad)
+            return make_wrapper_like(src)
+
+        # The wrapper has no allocation of its own. Propagate CUDA allocator
+        # stream tracking to every tensor that backs the grouped representation.
+        if func == torch.ops.aten.record_stream.default:
+            src, stream = args
+            if not isinstance(src, GroupedTensor):
+                raise TypeError(f"Expected GroupedTensor, got {type(src).__name__}")
+            for tensor in src.get_data_tensors():
+                if tensor is not None and tensor.device.type == te_device_type():
+                    tensor.record_stream(stream)
+            return None
 
         # Parameter construction may invoke aten.expand on tensor subclasses.
         # Handle this explicitly so grouped parameters can be created safely.
@@ -246,7 +319,7 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
                     src_shape[i] if dim == -1 else dim for i, dim in enumerate(expanded_shape)
                 )
                 if normalized_shape == src_shape:
-                    return make_wrapper_like(src, requires_grad=src.requires_grad)
+                    return make_wrapper_like(src)
             return super().__torch_dispatch__(func, types, args, kwargs)
 
         # DDP and mcore use expand_as(self) to build a dummy autograd node and
@@ -259,7 +332,7 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
             if other is src:
                 return _GroupedIdentityFunc.apply(src)
             if tuple(other.shape) == tuple(src.shape):
-                return make_wrapper_like(src, requires_grad=src.requires_grad)
+                return make_wrapper_like(src)
             return super().__torch_dispatch__(func, types, args, kwargs)
 
         # Distributed optimizer flattens detached parameters via
@@ -270,6 +343,11 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
             if not isinstance(src, GroupedTensor):
                 raise TypeError(f"Expected GroupedTensor, got {type(src).__name__}")
             target_shape = tuple(args[1])
+            # Autograd Functions that return an input unchanged create a
+            # shape-preserving view to track the output alias. Preserve the
+            # grouped layout and share its backing buffers in that case.
+            if target_shape == tuple(src.shape):
+                return make_wrapper_like(src)
             if target_shape in ((-1,), (src.numel(),)):
                 if src.rowwise_data is not None:
                     return src.rowwise_data.view(-1)
@@ -358,12 +436,34 @@ class GroupedTensor(GroupedTensorStorage, torch.Tensor):
         new_kwargs = tree_map(maybe_unwrap, kwargs)
         return super().__torch_dispatch__(func, types, new_args, new_kwargs)
 
-    @classmethod
-    def __torch_function__(cls, func, types, args=(), kwargs=None):
-        if kwargs is None:
-            kwargs = {}
-        # Do not force GroupedTensor on outputs.
-        return torch._C._disabled_torch_function_impl(func, types, args, kwargs)
+    __torch_function__ = torch._C._disabled_torch_function_impl
+
+    # pylint: disable=unnecessary-dunder-call
+    def _get_data(self) -> torch.Tensor:
+        """Detached grouped storage, including its backing buffers."""
+        return super().data
+
+    def _set_data(self, tensor: torch.Tensor) -> None:
+        """Replace backing storage without losing parameter identity or caller state."""
+        if not isinstance(tensor, GroupedTensor):
+            if self.quantizer is not None or not self.all_same_shape():
+                raise TypeError("Assign a GroupedTensor to a quantized or nonuniform GroupedTensor")
+            if tuple(tensor.shape) != tuple(self.shape) or not tensor.is_contiguous():
+                raise ValueError("GroupedTensor data must have the same shape and be contiguous")
+            tensor = GroupedTensor(
+                shape=self.logical_shape,
+                dtype=tensor.dtype,
+                num_tensors=self.num_tensors,
+                shapes=self.tensor_shapes,
+                data=tensor.reshape(-1),
+            )
+        storage = tensor.copy()
+        super(GroupedTensor, type(self)).data.__set__(self, tensor)
+        self.__dict__.update(vars(storage))
+
+    # pylint: enable=unnecessary-dunder-call
+
+    data = property(_get_data, _set_data)
 
     def expand_as(self, other: torch.Tensor) -> torch.Tensor:
         # pylint: disable=missing-function-docstring

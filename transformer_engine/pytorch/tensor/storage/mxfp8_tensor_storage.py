@@ -5,13 +5,14 @@
 """Mixin class holding data specific for MXFP8Tensor"""
 
 from __future__ import annotations
-from typing import Annotated, Optional, Dict, Any, Tuple, Union
+from typing import Annotated, Optional, Dict, Any, Tuple
 from collections.abc import Iterable
 import math
 import torch
 
 import transformer_engine_torch as tex
 
+from transformer_engine.pytorch.device import te_device_type
 from ...quantized_tensor import InnerTensor, QuantizedTensorStorage, Quantizer
 from .._quantization_helpers import safe_quantized_repr
 
@@ -44,8 +45,8 @@ class _FromMXFP8Func(torch.autograd.Function):
         te_dtype = torch_to_transformer_engine_dtype[dtype]
         # ``tex.dequantize`` requires CUDA-resident buffers.
         src_device = tensor.device
-        if src_device.type != "cuda":
-            cuda_tensor = tensor.to(device=torch.device("cuda"))
+        if src_device.type != te_device_type():
+            cuda_tensor = tensor.to(device=torch.device(te_device_type()))
             result = tex.dequantize(cuda_tensor, te_dtype)
             return result.to(device=src_device)
         return tex.dequantize(tensor, te_dtype)
@@ -91,7 +92,7 @@ class MXFP8TensorStorage(QuantizedTensorStorage):
         rowwise_scale_inv: Optional[torch.Tensor],
         columnwise_data: Optional[torch.Tensor],
         columnwise_scale_inv: Optional[torch.Tensor],
-        fp8_dtype: Union[DType, tex.DType],
+        fp8_dtype: DType,
         quantizer: Optional[Quantizer],
         with_gemm_swizzled_scales: bool,
         *args,
@@ -108,7 +109,7 @@ class MXFP8TensorStorage(QuantizedTensorStorage):
         instance._rowwise_scale_inv = rowwise_scale_inv
         instance._columnwise_scale_inv = columnwise_scale_inv
         instance._quantizer = quantizer.copy() if quantizer is not None else None
-        instance._fp8_dtype = DType.cast(fp8_dtype)
+        instance._fp8_dtype = DType(fp8_dtype)
         instance._with_gemm_swizzled_scales = with_gemm_swizzled_scales
 
         return instance

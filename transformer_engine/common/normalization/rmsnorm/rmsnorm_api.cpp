@@ -23,15 +23,12 @@ void rmsnorm_fwd(const Tensor &x, const Tensor &gamma, const float epsilon, Tens
                  Tensor *rsigma, Tensor *workspace, const int multiprocessorCount,
                  const bool zero_centered_gamma, cudaStream_t stream) {
   // Check for unsupported configurations
+  NVTE_CHECK(!is_mxfp4_scaling(z->scaling_mode),
+             "Fused RMSNorm with MXFP4 output is not supported.");
   if (is_fp8_dtype(z->data.dtype) && !is_delayed_tensor_scaling(z->scaling_mode) &&
       !is_mxfp8_scaling(z->scaling_mode)) {
     NVTE_ERROR("Not implemented scaling mode: " + to_string(z->scaling_mode) + ".");
   }
-  if (is_mxfp8_scaling(z->scaling_mode)) {
-    NVTE_CHECK(!z->with_gemm_swizzled_scales,
-               "MXFP8 output must have scales in compact format, not swizzled for GEMM.");
-  }
-
   NVTE_CHECK(!x.data.shape.empty(), "x must have at least one dimension.");
   const auto [rows, cols] = x.flat_2d_dims();
 
@@ -51,6 +48,26 @@ void rmsnorm_fwd(const Tensor &x, const Tensor &gamma, const float epsilon, Tens
 
     CheckOutputTensor(*z, "z");
     CheckOutputTensor(*rsigma, "rsigma");
+  }
+
+  // MXFP8 output: Transformer Engine's fused kernel, which alone writes GEMM-swizzled scales,
+  // unless cuDNN is requested or the kernel does not support the tensors.
+  if (is_mxfp8_scaling(z->scaling_mode)) {
+    const bool te_supported = is_supported_by_te_rmsnorm_fwd_mxfp8(x, gamma, *z);
+    if (z->with_gemm_swizzled_scales || (!use_cudnn_norm_fwd() && te_supported)) {
+      NVTE_CHECK(te_supported,
+                 "RMSNorm forward with GEMM-swizzled MXFP8 scales requires FP32, BF16 or FP16 "
+                 "input and weight, and rows and columns that are multiples of 128.");
+      if (workspace->data.numel() == 0) {
+        // The fused kernel needs no workspace, but a zero size denotes a workspace query.
+        workspace->data.shape = {1};
+        workspace->data.dtype = DType::kByte;
+        return;
+      }
+      rmsnorm_fwd_mxfp8(x, gamma, epsilon, z, rsigma, multiprocessorCount, zero_centered_gamma,
+                        stream);
+      return;
+    }
   }
 
   NVTE_Norm_Backend norm_backend;
@@ -215,18 +232,22 @@ void rmsnorm_bwd_add(const Tensor &dz, const Tensor &x, const Tensor &add, const
     CheckOutputTensor(*dgamma, "dgamma");
   }
 
+  // cuDNN fuses the add from version 9.21. Otherwise use the TE kernel, which, like the TE
+  // kernels for the other RMSNorm stages, computes zero-centered gamma in compute precision.
   NVTE_Norm_Backend norm_backend;
   bool is_aligned = true;
   bool gamma_in_weight_dtype = false;
-  if (use_cudnn_norm_bwd()) {
+  if (use_cudnn_norm_bwd() && cudnnGetVersion() >= 92100) {
     norm_backend = NVTE_Norm_Backend::Cudnn;
     gamma_in_weight_dtype = use_zero_centered_gamma_in_weight_dtype();
   } else {
+    // The TE kernel cannot match cuDNN's zero-centered gamma in weight dtype
+    NVTE_CHECK(
+        !(use_cudnn_norm_bwd() && zero_centered_gamma && use_zero_centered_gamma_in_weight_dtype()),
+        "rmsnorm_bwd_add with zero-centered gamma in weight dtype requires cuDNN >= 9.21.0, "
+        "but found ",
+        cudnnGetVersion());
     norm_backend = NVTE_Norm_Backend::Te;
-    // TE backend does not currently support zero_centered_gamma_in_weight_dtype
-    NVTE_CHECK(!use_zero_centered_gamma_in_weight_dtype(),
-               "zero_centered_gamma_in_weight_dtype is currently not supported "
-               "for rmsnorm_bwd_add with TE backend");
     is_aligned = is_ptr_aligned(x.data.dptr, gamma.data.dptr, rsigma.data.dptr, dx->data.dptr,
                                 dz.data.dptr, dgamma->data.dptr, add.data.dptr);
   }

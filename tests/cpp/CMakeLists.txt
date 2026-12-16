@@ -17,7 +17,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-project(transformer_engine_tests LANGUAGES CUDA CXX)
+project(transformer_engine_tests LANGUAGES C CUDA CXX)
 
 add_subdirectory(../../3rdparty/googletest ${PROJECT_BINARY_DIR}/googletest)
 
@@ -40,20 +40,33 @@ include_directories(../../transformer_engine/common)
 include_directories(../../transformer_engine)
 include_directories(${CMAKE_SOURCE_DIR})
 
+# Configure dependencies
 find_package(CUDAToolkit REQUIRED)
+find_package(Python COMPONENTS Interpreter REQUIRED)
+find_path(NCCL_INCLUDE_DIR
+          NAMES nccl.h
+          HINTS "${Python_SITEARCH}/nvidia/nccl"
+                "/opt/nvidia/nccl"
+                "/usr/local/nccl"
+          PATH_SUFFIXES include
+          REQUIRED)
+include_directories(SYSTEM ${NCCL_INCLUDE_DIR})
 include(${CMAKE_SOURCE_DIR}/../../transformer_engine/common/cmake/cuDNN.cmake)
-
-# Must match how libtransformer_engine.so was built, hence the env var default.
-option(NVTE_WITH_CUTEDSL
-       "Link the tests against libpython, required when libtransformer_engine.so was built with NVTE_WITH_CUTEDSL=ON"
-       "$ENV{NVTE_WITH_CUTEDSL}")
 
 add_subdirectory(operator)
 add_subdirectory(util)
 
-if(NVTE_WITH_CUTEDSL)
-  # Executables that link libtransformerengine.so must also link to the Python::Python to provide
-  # the definitions of these CPython symbols at runtime via dynamic linking.
+# libtransformer_engine.so calls into CPython for its CuTeDSL backend, so test executables must
+# link libpython. Check the library's undefined symbols rather than assuming this, since the tests
+# may be built against an installed library that was built without the CuTeDSL backend.
+execute_process(COMMAND ${CMAKE_NM} --dynamic --undefined-only "${TE_LIB}"
+                OUTPUT_VARIABLE TE_LIB_UNDEFINED_SYMBOLS
+                RESULT_VARIABLE TE_LIB_NM_RESULT)
+if(NOT TE_LIB_NM_RESULT EQUAL 0)
+  message(FATAL_ERROR "Failed to list the undefined symbols of ${TE_LIB} with '${CMAKE_NM}'")
+endif()
+if(TE_LIB_UNDEFINED_SYMBOLS MATCHES "[ \t]U _?Py[A-Za-z_]")
+  message(STATUS "${TE_LIB} requires CPython symbols, linking the tests against libpython")
   # Find the interpreter too so older CMake versions use its version to locate libpython.
   find_package(Python COMPONENTS Interpreter Development.Embed REQUIRED)
   foreach(test_target test_operator test_util)

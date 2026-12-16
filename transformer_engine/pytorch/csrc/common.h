@@ -24,7 +24,6 @@
 #include <torch/torch.h>
 #include <transformer_engine/activation.h>
 #include <transformer_engine/cast.h>
-#include <transformer_engine/cast_transpose_noop.h>
 #include <transformer_engine/comm_gemm_overlap.h>
 #include <transformer_engine/fused_attn.h>
 #include <transformer_engine/fused_rope.h>
@@ -343,6 +342,8 @@ class MXFP8Quantizer : public Quantizer {
 
 class NVFP4Quantizer : public Quantizer {
  public:
+  using ShapeAlignment = std::optional<std::pair<size_t, size_t>>;
+
   // amax reduction for low precision FP4 AG
   bool with_amax_reduction;
   c10::intrusive_ptr<dist_group_type> amax_reduction_group;
@@ -423,13 +424,59 @@ class NVFP4Quantizer : public Quantizer {
    *  skipped entirely.
    */
   static bool is_eligible_for_2d_swizzle_fusion(const std::vector<size_t>& shape);
+  bool emits_gemm_swizzled_scales(const std::vector<size_t>& shape) const;
+
+  // Flattened row/column alignment for directly emitted GEMM-swizzled scales, or no such path.
+  static ShapeAlignment gemm_swizzled_scales_alignment(bool optimize_for_gemm, bool with_rht,
+                                                       bool with_2d_quantization,
+                                                       bool row_scaled_nvfp4, bool nvfp4_use_4over6,
+                                                       int sm_arch,
+                                                       std::optional<bool> disable_rht_cast_fusion);
 
  private:
+  static ShapeAlignment rht_cast_fusion_alignment(int sm_arch,
+                                                  std::optional<bool> disable_rht_cast_fusion,
+                                                  bool for_grouped_kernel = false);
+  static ShapeAlignment get_2d_swizzle_fusion_alignment(int sm_arch);
+  static bool meets_alignment(const std::vector<size_t>& shape, const ShapeAlignment& alignment);
+
   void quantize_with_rht_unfused_helper(const TensorWrapper& input, TensorWrapper& out,
                                         TensorWrapper& rht_output_t_cpp,
                                         QuantizationConfigWrapper& quant_config,
                                         QuantizationConfigWrapper& quant_config_columnwise,
                                         cudaStream_t stream);
+};
+
+/*! @brief Quantizer for FP4 E2M1 data with MX (E8M0, block-32) scaling.
+ *
+ *  Supports compact and GEMM-swizzled MXFP4 scale layouts. Both directions store
+ *  packed [..., K/2] data in the logical (untransposed) orientation.
+ */
+class MXFP4Quantizer : public Quantizer {
+ public:
+  explicit MXFP4Quantizer(const py::handle& quantizer);
+
+  NVTEScalingMode get_scaling_mode() const override { return NVTE_MXFP4_1D_SCALING; }
+
+  void set_quantization_params(TensorWrapper* tensor) const override {}
+
+  std::pair<TensorWrapper, py::object> create_tensor(
+      const std::vector<size_t>& shape, DType dtype,
+      std::optional<at::Device> device = std::nullopt, bool pin_memory = false) const override;
+
+  std::pair<GroupedTensorWrapper, py::object> create_grouped_tensor(
+      size_t num_tensors, const std::vector<size_t>& logical_shape, DType dtype,
+      py::object quantizer, const std::optional<at::Tensor>& first_dims,
+      const std::optional<at::Tensor>& last_dims,
+      const std::optional<at::Tensor>& precomputed_tensor_offsets, size_t logical_first_dim,
+      size_t logical_last_dim) const override;
+
+  std::pair<TensorWrapper, py::object> convert_and_update_tensor(py::object tensor) const override;
+
+  void quantize(const TensorWrapper& input, TensorWrapper& out,
+                const std::optional<TensorWrapper>& noop_flag = std::nullopt) override;
+
+  std::vector<size_t> get_scale_shape(const std::vector<size_t>& shape, bool columnwise) const;
 };
 
 std::unique_ptr<Quantizer> convert_quantizer(py::handle quantizer);
@@ -438,15 +485,6 @@ std::vector<size_t> getTensorShape(const at::Tensor& t);
 
 transformer_engine::DType getTransformerEngineFP8Type(bool e4m3_if_hybrid,
                                                       const std::string& fp8_recipe);
-
-/*! @brief Wrap a C++ ``transformer_engine::DType`` as the canonical Python
- *         ``transformer_engine.pytorch.DType`` ``IntEnum`` member.
- *
- * The returned object is cached per enum value (one ``py::object`` per
- * ``DType``), py::object corresponds to the python ``DType`` enum member
- * defined in transformer_engine.pytorch.
- */
-pybind11::object MakePythonDType(transformer_engine::DType dtype);
 
 inline size_t typeToNumBits(transformer_engine::DType t) {
   switch (t) {

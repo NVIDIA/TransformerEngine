@@ -19,6 +19,7 @@ from typing import Any, Iterable, Optional, Tuple, Union
 import torch
 from torch.ops import aten
 
+from transformer_engine.pytorch.device import te_device_type
 from .storage.identity_tensor_storage import IdentityTensorStorage
 from ..quantized_tensor import QuantizedTensor, QuantizedTensorStorage, Quantizer
 
@@ -114,7 +115,7 @@ class IdentityQuantizer(Quantizer):
         pin_memory: bool = False,
     ) -> Union["IdentityTensor", IdentityTensorStorage]:
         if device is None:
-            device = torch.device("cuda")
+            device = torch.device(te_device_type())
         device = torch.device(device)
         data_dtype = self.dtype if self.dtype is not None else dtype
         data = torch.empty(tuple(shape), dtype=data_dtype, device=device, pin_memory=pin_memory)
@@ -145,6 +146,10 @@ class IdentityQuantizer(Quantizer):
                 f"IdentityQuantizer can only update IdentityTensorStorage, got {type(dst).__name__}"
             )
         data = self._maybe_cast(src)
+        # Without an explicit dtype, an in-place update keeps the destination's dtype,
+        # e.g. when FP32 optimizer master weights are written into a BF16 parameter.
+        if self.dtype is None and dst._hp_data is not None and data.dtype != dst._hp_data.dtype:
+            data = data.to(dst._hp_data.dtype)
         if (
             dst._hp_data is not None
             and dst._hp_data.shape == data.shape
@@ -320,9 +325,6 @@ class IdentityTensor(IdentityTensorStorage, QuantizedTensor):
 
         if func == aten.detach.default:
             return args[0].detach()
-
-        if func == aten.clone.default:
-            return args[0].clone()
 
         if func in (
             aten.view.default,
