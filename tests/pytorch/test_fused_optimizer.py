@@ -1808,6 +1808,11 @@ class TestFusedAdamRemainderStochasticRounding:
         torch.testing.assert_close(
             restored[finite_mask], source[finite_mask], rtol=2**-22, atol=2**-148
         )
+        # Finite values above BF16_MAX (including +/-FLT_MAX) saturate param to finite +/-BF16_MAX.
+        bf16_max = torch.finfo(torch.bfloat16).max
+        assert torch.all(torch.isfinite(param[finite_mask]))
+        assert param[10].item() == bf16_max
+        assert param[11].item() == -bf16_max
         assert torch.isposinf(restored[12]) and torch.isposinf(param[12])
         assert torch.isneginf(restored[13]) and torch.isneginf(param[13])
         assert torch.isnan(restored[14]) and torch.isnan(param[14])
@@ -1822,10 +1827,38 @@ class TestFusedAdamRemainderStochasticRounding:
         opt.step()
         rem_after = opt.state[param]["master_param"]
         restored_after = self._reconstruct_sr_master(param, rem_after)
-        assert torch.all(torch.isfinite(restored_after[:10]))
+        assert torch.all(torch.isfinite(restored_after[:12]))
+        assert torch.all(torch.isfinite(param[:12]))
         assert torch.all(torch.isnan(restored_after[12:15]))
         assert torch.all(torch.isnan(param[12:15]))
         assert torch.all(rem_after[12:15] == 0)
+
+        # Finite values in (BF16_MAX, FLT_MAX] (e.g. 0x7F7F4000 / 0xFF7F4000) must saturate
+        # model-visible BF16 params to +/-BF16_MAX rather than stochastically overflowing to Inf,
+        # while preserving the finite 31-bit master weight.
+        near_max_bits = torch.tensor(
+            [0x7F7F4000, 0xFF7F4000 - (1 << 32)] * 32768, dtype=torch.int32, device="cuda"
+        )
+        near_max_fp32 = near_max_bits.view(torch.float32)
+        sat_param = nn.Parameter(torch.empty_like(near_max_fp32, dtype=torch.bfloat16))
+        sat_opt = te.optimizers.FusedAdam(
+            [sat_param],
+            lr=0.0,
+            weight_decay=0.0,
+            master_weights=True,
+            use_decoupled_grad=True,
+            store_param_remainders=True,
+            bf16_stochastic_rounding=True,
+        )
+        sat_opt.update_param(sat_param, near_max_fp32)
+        sat_param.decoupled_grad = torch.ones_like(near_max_fp32)
+        sat_opt.step()
+        sat_rem = sat_opt.state[sat_param]["master_param"]
+        sat_restored = self._reconstruct_sr_master(sat_param, sat_rem)
+        assert torch.all(torch.isfinite(sat_param))
+        assert torch.all(sat_param[0::2] == bf16_max)
+        assert torch.all(sat_param[1::2] == -bf16_max)
+        torch.testing.assert_close(sat_restored, near_max_fp32, rtol=0.0, atol=0.0)
 
         # Verify CUDA kernel +/-Inf output path directly via finite overflow (no 0*inf NaN).
         ovf_param = nn.Parameter(

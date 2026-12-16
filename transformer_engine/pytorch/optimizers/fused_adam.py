@@ -114,8 +114,11 @@ class FusedAdam(torch.optim.Optimizer):
             and ``master_weight_dtype=torch.float32``. Encodes a self-contained 31-bit master
             parameter (22-bit mantissa) in ``(param_bf16, int16_remainder)`` by storing the
             stochastic-rounding carry bit in bit 15 of the INT16 remainder and the upper 15
-            remainder bits in bits [14:0]. Note that the INT16 remainder bit layout differs
-            from round-to-nearest mode, so checkpoints should be loaded with the same
+            remainder bits in bits [14:0]. Rounding is unbiased for all finite values in
+            ``[-BF16_MAX, BF16_MAX]``; finite masters with ``|w| > BF16_MAX`` saturate the
+            BF16 parameter to ``+/-BF16_MAX`` (``carry = 0``) while preserving the finite
+            31-bit master. Note that the INT16 remainder bit layout differs from
+            round-to-nearest mode, so checkpoints should be loaded with the same
             ``bf16_stochastic_rounding`` setting.
             (default: False)
     """
@@ -563,7 +566,8 @@ class FusedAdam(torch.optim.Optimizer):
                 bits_even = (bits + round_up_bit0.to(torch.int32)) & ~1
                 hi = (bits_even >> 16) & 0xFFFF
                 lo15 = (bits_even >> 1) & 0x7FFF
-                carry = (lo15 >= 0x4000).to(torch.int32)
+                # Saturate finite masters above BF16_MAX to +/-BF16_MAX (carry = 0) instead of Inf.
+                carry = ((lo15 >= 0x4000) & ((hi & 0x7FFF) < 0x7F7F)).to(torch.int32)
                 high_bits = torch.where(
                     is_nonfinite,
                     ((bits >> 16) & 0xFFFF) | torch.where(is_nan, 0x0040, 0),

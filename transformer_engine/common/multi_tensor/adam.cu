@@ -317,15 +317,22 @@ struct AdamFunctorMasterParamRemainder {
             //   1. Stochastically round bit 0 to obtain an unbiased 31-bit float (22-bit mantissa),
             //      guarding max finite FP32 (0x7F7FFFFF) against overflowing to Inf.
             //   2. Independently stochastically round the upper 15 remainder bits (lo15) to BF16
-            //      with P(carry = 1 | u32_even) = lo15 / 32768.
-            // By iterated expectation, E[bf16(hi + carry)] == E[u32_even] == r_p[ii].
+            //      with P(carry = 1 | u32_even) = lo15 / 32768 for all values in
+            //      [-BF16_MAX, BF16_MAX]. By iterated expectation,
+            //      E[bf16(hi + carry)] == E[u32_even] == r_p[ii].
+            //   3. Mirroring TE's satfinite SR convention, finite masters with |r_p| > BF16_MAX
+            //      ((hi & 0x7FFF) == 0x7F7F) clamp carry = 0 so the model-visible BF16 parameter
+            //      saturates to +/-BF16_MAX instead of becoming +/-Inf, while (p, rem) still
+            //      preserves the finite 31-bit master.
             const uint32_t r = rands[ii];
             const uint32_t add_bit0 = ((u32 & 0x7FFFFFFFu) < 0x7F7FFFFFu) ? (r & 1u) : 0u;
             const uint32_t u32_even = (u32 + add_bit0) & ~1u;
             const uint16_t hi = static_cast<uint16_t>(u32_even >> 16);
             const uint16_t lo15 = static_cast<uint16_t>((u32_even >> 1) & 0x7FFFu);
             const uint16_t rand15 = static_cast<uint16_t>((r >> 1) & 0x7FFFu);
-            const uint16_t carry = static_cast<uint16_t>((lo15 + rand15) >> 15);
+            const uint16_t carry = ((hi & 0x7FFFu) < 0x7F7Fu)
+                                       ? static_cast<uint16_t>((lo15 + rand15) >> 15)
+                                       : static_cast<uint16_t>(0);
             local_p[ii] = static_cast<int16_t>(static_cast<uint16_t>(hi + carry));
             local_p_rem[ii] = static_cast<int16_t>(static_cast<uint16_t>((carry << 15) | lo15));
           }

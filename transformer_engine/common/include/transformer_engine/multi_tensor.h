@@ -137,6 +137,9 @@ void nvte_multi_tensor_adam_param_remainder_cuda(
  *  Master reconstruction subtracts the carry bit from the BF16 bits and
  *  appends ``(lo15 << 1)`` as the lower 16 bits, so reconstruction is
  *  independent of RNG state and safe across checkpoint resharding.
+ *  Rounding is unbiased for all finite values in ``[-BF16_MAX, BF16_MAX]``;
+ *  finite masters with ``|w| > BF16_MAX`` saturate the BF16 parameter to
+ *  ``+/-BF16_MAX`` (``carry = 0``) while preserving the finite 31-bit master.
  *
  *  \param[in]      chunk_size              Number of tensor elements processed by a CUDA block.
  *  \param[in]      noop_flag               If this single element tensor has non-zero value, kernel will exit immediately.
