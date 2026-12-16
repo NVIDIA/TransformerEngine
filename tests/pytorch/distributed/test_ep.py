@@ -36,6 +36,8 @@ class Case:
     mxfp8: bool = False
     fused: bool = False
     overlap: bool = False
+    dtype_pass: bool = False
+    max_token_dtype: str = "bfloat16"
     overrides: dict = field(default_factory=dict)
 
 
@@ -44,6 +46,7 @@ CASES = [
     Case("zero_copy", zero_copy=True),
     Case("eager", eager=True),
     Case("overflow", overflow=True),
+    Case("dtypes", dtype_pass=True, max_token_dtype="float32"),
     Case("mxfp8", mxfp8=True),
     Case("mxfp8_zero_copy", mxfp8=True, zero_copy=True),
     Case("mxfp8_eager", mxfp8=True, eager=True),
@@ -100,6 +103,8 @@ def _worker_env(case):
         NVTE_EP_MXFP8_PASS=str(int(case.mxfp8)),
         NVTE_EP_FUSED_PREPARE_DISPATCH=str(int(case.fused)),
         NVTE_EP_OVERLAP=str(int(case.overlap)),
+        NVTE_EP_DTYPE_PASS=str(int(case.dtype_pass)),
+        NVTE_EP_MAX_TOKEN_DTYPE=case.max_token_dtype,
         **case.overrides,
     )
     cache_dir = env.get("NCCL_EP_JIT_CACHE_DIR") or str(

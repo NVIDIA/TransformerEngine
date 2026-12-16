@@ -143,7 +143,10 @@ def _successful(result):
 def test_collection_is_lazy_and_classic_is_exclusive(fake_runtime, monkeypatch):
     """Collect all IDs without probing, and collect only classic in classic mode."""
     output = _successful(_pytest("--collect-only"))
-    assert "17 tests collected" in output
+    assert "18 tests collected" in output
+    cases = [line for line in output.splitlines() if "::test_multi_process_ep[" in line]
+    overflow = next(i for i, line in enumerate(cases) if line.endswith("[overflow]"))
+    assert cases[overflow + 1].endswith("[dtypes]")
     assert "::test_multi_process_ep[fused_mxfp8]" in output
     assert "::test_multi_process_ep[overlap_sm_env]" in output
     assert "classic_pg" not in output
@@ -159,19 +162,22 @@ def test_ordinary_matrix(fake_runtime, monkeypatch):
     for flag in FLAGS:
         monkeypatch.setenv(flag, "inherited")
     monkeypatch.setenv("NVTE_EP_TEST_FILTER", "test_selected")
+    monkeypatch.setenv("NVTE_EP_DTYPE_PASS", "inherited")
+    monkeypatch.setenv("NVTE_EP_MAX_TOKEN_DTYPE", "float16")
     monkeypatch.setenv("NVTE_EP_HIDDEN_DIM", "1536")
     monkeypatch.setenv("TORCH_DIST_USE_NCCL2", "1")
     monkeypatch.setenv("NVTE_MOE_OVERLAP", "1")
     monkeypatch.setenv("FAKE_OVERLAP", "broken")
     output = _successful(_pytest("-s", "-k", "not overlap"))
-    assert "10 passed" in output
-    assert "timeout=180s" in output
+    assert "11 passed" in output
+    assert output.count("timeout=180s") == 11
     assert not (fake_runtime / "overlap-probes").exists()
     expected = {
         "default": "000000",
         "zero_copy": "100000",
         "eager": "010000",
         "overflow": "001000",
+        "dtypes": "000000",
         "mxfp8": "000100",
         "mxfp8_zero_copy": "100100",
         "mxfp8_eager": "010100",
@@ -187,6 +193,8 @@ def test_ordinary_matrix(fake_runtime, monkeypatch):
         assert not Path(args[4].split("=", 1)[1]).exists()
         assert args[5:] == ["--tee=3", str(ep.WORKER)]
         assert "".join(env[flag] for flag in FLAGS) == flags
+        assert env["NVTE_EP_DTYPE_PASS"] == ("1" if name == "dtypes" else "0")
+        assert env["NVTE_EP_MAX_TOKEN_DTYPE"] == ("float32" if name == "dtypes" else "bfloat16")
         assert env["NVTE_EP_TEST_FILTER"] == "test_selected"
         assert env["NVTE_EP_HIDDEN_DIM"] == "1536"
         assert env["TORCH_DIST_USE_NCCL2"] == "1"
@@ -205,6 +213,8 @@ def test_ordinary_matrix(fake_runtime, monkeypatch):
 def test_overlap_matrix(fake_runtime, monkeypatch):
     """Verify case overrides, the timeout floor, and probe reuse across selected cases."""
     monkeypatch.setenv("FAKE_OVERLAP", "1")
+    monkeypatch.setenv("NVTE_EP_DTYPE_PASS", "1")
+    monkeypatch.setenv("NVTE_EP_MAX_TOKEN_DTYPE", "float32")
     monkeypatch.setenv("NVTE_EP_TEST_FILTER", "test_custom")
     monkeypatch.setenv("NVTE_TEST_EP_TIMEOUT_S", "42")
     monkeypatch.setenv("NCCL_EP_JIT_CACHE_DIR", str(fake_runtime / "custom-cache"))
@@ -239,6 +249,8 @@ def test_overlap_matrix(fake_runtime, monkeypatch):
     for name, (flags, overrides) in expected.items():
         _, _, env = json.loads(_log(fake_runtime, name).read_text().splitlines()[0])
         assert "".join(env[flag] for flag in FLAGS) == flags
+        assert env["NVTE_EP_DTYPE_PASS"] == "0"
+        assert env["NVTE_EP_MAX_TOKEN_DTYPE"] == "bfloat16"
         assert env["NCCL_EP_JIT_CACHE_DIR"] == str(fake_runtime / "custom-cache")
         for key, value in {"NVTE_EP_TEST_FILTER": "test_custom", **overrides}.items():
             assert env[key] == value
@@ -270,6 +282,8 @@ def test_overlap_probe_policy(fake_runtime, monkeypatch, setting, requested, exi
 def test_classic_probe_policy(fake_runtime, monkeypatch):
     """Skip a missing header and launch with classic when present."""
     monkeypatch.setenv("NVTE_TEST_EP_CLASSIC_PG", "1")
+    monkeypatch.setenv("NVTE_EP_DTYPE_PASS", "1")
+    monkeypatch.setenv("NVTE_EP_MAX_TOKEN_DTYPE", "float32")
     monkeypatch.setenv("TORCH_DIST_USE_NCCL2", "1")
     assert "has no classic ProcessGroupNCCL" in _successful(_pytest())
     header = fake_runtime / "torch/include/torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp"
@@ -279,6 +293,8 @@ def test_classic_probe_policy(fake_runtime, monkeypatch):
     _, _, env = json.loads(_log(fake_runtime, "classic_pg").read_text().splitlines()[0])
     assert env["TORCH_DIST_USE_NCCL2"] == "0"
     assert "".join(env[flag] for flag in FLAGS) == "000000"
+    assert env["NVTE_EP_DTYPE_PASS"] == "0"
+    assert env["NVTE_EP_MAX_TOKEN_DTYPE"] == "bfloat16"
     assert not (fake_runtime / "overlap-probes").exists()
 
 
