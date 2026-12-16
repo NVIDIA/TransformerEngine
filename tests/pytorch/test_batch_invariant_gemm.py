@@ -9,6 +9,7 @@ import torch
 from torch.nn import functional as F
 
 import transformer_engine.pytorch as te
+from transformer_engine.pytorch.cpp_extensions import general_gemm
 
 
 @pytest.fixture
@@ -25,9 +26,9 @@ def backend():
     return cudnn
 
 
-@pytest.mark.parametrize("layout", ["contiguous", "column_major", "padded", "unaligned", "strided"])
+@pytest.mark.parametrize("layout", ["contiguous", "column_major_weight", "padded_input"])
 @pytest.mark.parametrize("biased", [False, True])
-def test_functional_batch_invariant(backend, layout, biased):
+def test_general_gemm_batch_invariant(backend, layout, biased):
     generator = torch.Generator(device="cuda").manual_seed(42)
 
     def rand(*shape):
@@ -35,47 +36,74 @@ def test_functional_batch_invariant(backend, layout, biased):
 
     x, w = rand(65, 512), rand(256, 512)
     bias = rand(256) if biased else None
-    if layout == "column_major":
+    if layout == "column_major_weight":
         w = rand(512, 256).T
-    elif layout == "padded":
+    elif layout == "padded_input":
         x = rand(65, 520)[:, :512]
-    elif layout == "unaligned":
-        x, w = rand(65 * 512 + 1)[1:].view_as(x), rand(256 * 512 + 1)[1:].view_as(w)
-        bias = rand(257)[1:] if biased else None
-    elif layout == "strided":
-        x, w = rand(65, 1024)[:, ::2], rand(256, 1024)[:, ::2]
-        bias = rand(512)[::2] if biased else None
 
-    full = te.functional.linear(x, w, bias, batch_invariant=True)
-    single = te.functional.linear(x[32:33], w, bias, batch_invariant=True)
+    full = general_gemm(w, x, bias=bias, batch_invariant=True)[0]
+    single = general_gemm(w, x[32:33], bias=bias, batch_invariant=True)[0]
     assert torch.equal(full[32:33].view(torch.int16), single.view(torch.int16))
     expected = F.linear(x.cpu().double(), w.cpu().double(), bias.cpu().double() if biased else None)
     torch.testing.assert_close(full.cpu().double(), expected, rtol=0.005, atol=0.01)
 
 
-@pytest.mark.parametrize("kind", ["functional", "module", "fusible"])
+@pytest.mark.parametrize(
+    "operand,layout",
+    [
+        ("input", "unaligned"),
+        ("input", "strided"),
+        ("input", "unaligned_leading_dimension"),
+        ("weight", "unaligned"),
+        ("weight", "strided"),
+        ("weight", "padded"),
+        ("weight", "padded_column_major"),
+        ("bias", "unaligned"),
+        ("bias", "strided"),
+    ],
+)
+def test_general_gemm_rejects_layout(backend, operand, layout):
+    def tensor(*dims):
+        return torch.empty(dims, dtype=torch.bfloat16, device="cuda")
+
+    operands = {"input": tensor(32, 128), "weight": tensor(64, 128), "bias": tensor(64)}
+    shape = operands[operand].shape
+    if layout == "unaligned":
+        value = tensor(shape.numel() + 1)[1:].view(shape)
+    elif layout == "strided":
+        value = tensor(*shape[:-1], 2 * shape[-1])[..., ::2]
+    elif layout == "unaligned_leading_dimension":
+        value = tensor(shape[0], shape[1] + 1)[:, : shape[1]]
+    elif layout == "padded":
+        value = tensor(shape[0], shape[1] + 8)[:, : shape[1]]
+    else:
+        value = tensor(shape[1], shape[0] + 8)[:, : shape[0]].T
+    operands[operand] = value
+    with pytest.raises(ValueError, match=operand):
+        general_gemm(
+            operands["weight"], operands["input"], bias=operands["bias"], batch_invariant=True
+        )
+
+
+def test_general_gemm_requires_viewable_input(backend):
+    x = torch.empty(4, 8, 128, dtype=torch.bfloat16, device="cuda").transpose(0, 1)
+    w = torch.empty(64, 128, dtype=x.dtype, device=x.device)
+    with pytest.raises(RuntimeError, match="view size"):
+        general_gemm(w, x, batch_invariant=True)
+
+
+@pytest.mark.parametrize("kind", ["module", "fusible"])
 def test_public_linear_forward_and_backward(backend, kind):
     torch.manual_seed(42)
     x = torch.randn(2, 3, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    if kind == "functional":
-        w = torch.randn(64, 128, device="cuda", dtype=x.dtype, requires_grad=True)
-        b = torch.randn(64, device="cuda", dtype=x.dtype, requires_grad=True)
-
-        def run(t):
-            return te.functional.linear(t, w, b, batch_invariant=True)
-
-    else:
-        cls, dtype_arg = (
-            (te.Linear, "params_dtype") if kind == "module" else (te.ops.Linear, "dtype")
-        )
-        run = cls(128, 64, device="cuda", batch_invariant=True, **{dtype_arg: x.dtype})
-        w, b = run.weight, run.bias
-
-        with torch.no_grad():
-            b.normal_()
+    cls, dtype_arg = (te.Linear, "params_dtype") if kind == "module" else (te.ops.Linear, "dtype")
+    run = cls(128, 64, device="cuda", batch_invariant=True, **{dtype_arg: x.dtype})
+    w, b = run.weight, run.bias
+    with torch.no_grad():
+        b.normal_()
 
     y = run(x)
-    expected_y = te.functional.linear(x, w, b, batch_invariant=True)
+    expected_y = general_gemm(w, x, bias=b, batch_invariant=True)[0]
     assert torch.equal(y.view(torch.int16), expected_y.view(torch.int16))
     refs = tuple(t.detach().double().requires_grad_() for t in (x, w, b))
     ref = F.linear(*refs)
@@ -91,7 +119,7 @@ def test_public_linear_forward_and_backward(backend, kind):
 def test_current_stream_on_cached_plan(backend, monkeypatch):
     x = torch.randn(32, 128, dtype=torch.bfloat16, device="cuda")
     w = torch.randn(64, 128, dtype=x.dtype, device=x.device)
-    ref = te.functional.linear(x, w, batch_invariant=True)
+    ref = general_gemm(w, x, batch_invariant=True)[0]
     calls = []
     set_stream = backend.set_stream
 
@@ -103,7 +131,7 @@ def test_current_stream_on_cached_plan(backend, monkeypatch):
     for stream in (torch.cuda.Stream(), torch.cuda.Stream()):
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
-            y = te.functional.linear(x, w, batch_invariant=True)
+            y = general_gemm(w, x, batch_invariant=True)[0]
         torch.cuda.current_stream().wait_stream(stream)
         assert calls.pop() == stream.cuda_stream
         assert torch.equal(y.view(torch.int16), ref.view(torch.int16))
@@ -112,28 +140,26 @@ def test_current_stream_on_cached_plan(backend, monkeypatch):
 def test_cuda_graph_replay(backend):
     x = torch.randn(3, 128, device="cuda", dtype=torch.bfloat16)
     w = torch.randn(64, 128, device=x.device, dtype=x.dtype)
-    te.functional.linear(x, w, batch_invariant=True)
+    general_gemm(w, x, batch_invariant=True)[0]
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = te.functional.linear(x, w, batch_invariant=True)
+        captured = general_gemm(w, x, batch_invariant=True)[0]
     x.neg_()
     graph.replay()
-    expected = te.functional.linear(x, w, batch_invariant=True)
+    expected = general_gemm(w, x, batch_invariant=True)[0]
     assert torch.equal(captured.view(torch.int16), expected.view(torch.int16))
 
 
-def test_functional_default_and_opt_in_error():
-    x, w = torch.randn(3, 16), torch.randn(8, 16)
-    torch.testing.assert_close(te.functional.linear(x, w), F.linear(x, w))
+def test_general_gemm_requires_bf16_cuda():
     with pytest.raises(ValueError, match="BF16"):
-        te.functional.linear(x, w, batch_invariant=True)
+        general_gemm(torch.randn(8, 16), torch.randn(3, 16), batch_invariant=True)
 
 
 @pytest.mark.parametrize("shape", [(128,), (0, 128), (2, 0, 128), (3, 0)])
-def test_functional_shapes(backend, shape):
+def test_general_gemm_shapes(backend, shape):
     x = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
     w = torch.randn(64, shape[-1], dtype=x.dtype, device=x.device)
     b = torch.randn(64, dtype=x.dtype, device=x.device)
-    y = te.functional.linear(x, w, b, batch_invariant=True)
+    y = general_gemm(w, x, bias=b, batch_invariant=True)[0]
     expected = F.linear(x.double(), w.double(), b.double())
     torch.testing.assert_close(y.double(), expected, rtol=0.005, atol=0.01)

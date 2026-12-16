@@ -5,6 +5,7 @@
 """Forward-only BF16 GEMM using cuDNN's batch-invariant numerical note."""
 
 import atexit
+from contextlib import nullcontext
 from functools import cache, lru_cache
 from typing import Optional
 
@@ -27,23 +28,21 @@ def _cudnn():
 @lru_cache(maxsize=256)
 def _plan(device, m, k, n, a_stride, b_stride, biased):
     cudnn = _cudnn()
-    with torch.cuda.device(device):
-        bf16 = cudnn.data_type.BFLOAT16
-        fp32 = cudnn.data_type.FLOAT
-        graph = _build_cudnn_pygraph(bf16, device)
-        a = graph.tensor(dim=(m, k), stride=a_stride, data_type=bf16).set_uid(1)
-        b = graph.tensor(dim=(k, n), stride=b_stride, data_type=bf16).set_uid(2)
-        y = graph.matmul(A=a, B=b)
-        if biased:
-            bias = graph.tensor(dim=(1, n), stride=(n, 1), data_type=bf16).set_uid(3)
-            y = graph.add(a=y.set_data_type(fp32), b=bias)
-        y.set_output(True).set_data_type(bf16).set_uid(4)
-        graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
-        graph.build()
-        return graph, graph.get_workspace_size()
+    bf16 = cudnn.data_type.BFLOAT16
+    fp32 = cudnn.data_type.FLOAT
+    graph = _build_cudnn_pygraph(bf16, device)
+    a = graph.tensor(dim=(m, k), stride=a_stride, data_type=bf16).set_uid(1)
+    b = graph.tensor(dim=(k, n), stride=b_stride, data_type=bf16).set_uid(2)
+    y = graph.matmul(A=a, B=b)
+    if biased:
+        bias = graph.tensor(dim=(1, n), stride=(n, 1), data_type=bf16).set_uid(3)
+        y = graph.add(a=y.set_data_type(fp32), b=bias)
+    y.set_output(True).set_data_type(bf16).set_uid(4)
+    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    graph.build()
+    return graph, graph.get_workspace_size()
 
 
-@torch.library.custom_op("te::_batch_invariant_mm", mutates_args=())
 def _batch_invariant_mm(
     a: torch.Tensor, b: torch.Tensor, bias: Optional[torch.Tensor]
 ) -> torch.Tensor:
@@ -61,40 +60,24 @@ def _batch_invariant_mm(
     if k % 8 or n % 8:
         raise ValueError("Batch-invariant BF16 GEMM requires K and N divisible by eight")
     if min(m, k, n) == 0:
-        out = a.new_zeros((m, n))
-        return out if bias is None else out + bias
+        if bias is None:
+            return a.new_zeros((m, n))
+        return bias.detach().expand(m, n).clone()
     if a.stride(1) != 1 or a.stride(0) < k or a.stride(0) % 8 or a.data_ptr() % 16:
-        a = a.clone(memory_format=torch.contiguous_format)
+        raise ValueError("Expected a 16-byte-aligned input with aligned row-major strides")
     if not (b.is_contiguous() or b.T.is_contiguous()) or b.data_ptr() % 16:
-        b = b.clone(memory_format=torch.contiguous_format)
+        raise ValueError("Expected a 16-byte-aligned packed row- or column-major weight")
     out = a.new_empty((m, n))
     bindings = {1: a, 2: b, 4: out}
     if bias is not None:
         if not bias.is_contiguous() or bias.data_ptr() % 16:
-            bias = bias.clone(memory_format=torch.contiguous_format)
+            raise ValueError("Expected a contiguous 16-byte-aligned bias")
         bindings[3] = bias.view(1, n)
-    with torch.cuda.device(a.device):
+    # cuDNN builds and launches on the operand device. Switch only for a cross-device call.
+    device = a.device
+    with (
+        nullcontext() if device.index == torch.cuda.current_device() else torch.cuda.device(device)
+    ):
         graph, size = _plan(a.device, m, k, n, a.stride(), b.stride(), bias is not None)
         _execute_cudnn_graph(graph, bindings, size, a.device)
     return out
-
-
-@_batch_invariant_mm.register_fake
-def _batch_invariant_mm_fake(a, b, bias):  # pylint: disable=unused-argument
-    return a.new_empty((a.shape[0], b.shape[1]))
-
-
-def _setup_context(ctx, inputs, output):  # pylint: disable=unused-argument
-    a, b, _ = inputs
-    ctx.save_for_backward(a, b)
-
-
-def _backward(ctx, grad_output):
-    a, b = ctx.saved_tensors
-    da = grad_output @ b.T if ctx.needs_input_grad[0] else None
-    db = a.T @ grad_output if ctx.needs_input_grad[1] else None
-    dbias = grad_output.sum(dim=0) if ctx.needs_input_grad[2] else None
-    return da, db, dbias
-
-
-_batch_invariant_mm.register_autograd(_backward, setup_context=_setup_context)

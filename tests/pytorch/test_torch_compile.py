@@ -45,6 +45,7 @@ import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
 from transformer_engine.common import recipe
 from transformer_engine.pytorch.constants import FP8FwdTensorIdx, FP8BwdTensorIdx
+from transformer_engine.pytorch.cpp_extensions import general_gemm
 from transformer_engine.pytorch.module.base import TransformerEngineBaseModule
 from transformer_engine.pytorch.module import (
     linear as linear_module,
@@ -3393,7 +3394,7 @@ def test_te_ops_batch_invariant_linear_compile():
     with torch.no_grad():
         model.bias.normal_()
         actual = compiled(x)
-        expected = te.functional.linear(x, model.weight, model.bias, batch_invariant=True)
+        expected = general_gemm(model.weight, x, bias=model.bias, batch_invariant=True)[0]
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
         assert torch.equal(compiled(x[32:33]).view(torch.int16), expected[32:33].view(torch.int16))
     _assert_custom_ops(graphs, "forwardlinearbiasactivation", backward=False)

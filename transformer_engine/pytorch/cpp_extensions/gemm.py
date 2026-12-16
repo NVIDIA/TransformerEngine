@@ -247,7 +247,18 @@ def general_gemm(
     *,
     batch_invariant: bool = False,
 ) -> Iterable[Optional[torch.Tensor]]:
-    """Dispatch a GEMM, optionally selecting the cuDNN batch-invariant BF16 forward."""
+    """Dispatch a GEMM, optionally selecting the cuDNN batch-invariant BF16 forward.
+
+    With ``batch_invariant=True``, use layout ``TN`` and pass weight ``A[N,K]``,
+    input ``B[...,K]``, and optional bias ``[N]`` on the same CUDA device.
+    The weight must be packed row- or column-major. The input must be viewable
+    as rows with unit inner stride. Operands and rows require 16-byte alignment,
+    and K and N must be multiples of eight. The target GPU and cuDNN Frontend
+    must support the batch-invariant numerical note.
+
+    The first return value is ``B @ A.T + bias``. This low-level forward
+    relies on the calling layer for backward.
+    """
 
     if batch_invariant:
         if layout != "TN" or grad or out_dtype not in (None, torch.bfloat16):
@@ -267,7 +278,7 @@ def general_gemm(
         if B.ndim < 1 or A.ndim != 2 or B.shape[-1] != A.shape[1]:
             raise ValueError("Expected input [..., K] and weight [N, K]")
         rows = math.prod(B.shape[:-1])
-        y = _batch_invariant_mm(B.reshape(rows, B.shape[-1]), A.T, bias)
+        y = _batch_invariant_mm(B.view(rows, B.shape[-1]), A.T, bias)
         return y.view(*B.shape[:-1], A.shape[0]), None, None, None
 
     assert layout in ("TN", "NN", "NT"), f"GEMM layout {layout} not supported."

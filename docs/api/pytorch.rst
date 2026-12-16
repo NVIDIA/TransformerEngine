@@ -351,17 +351,21 @@ Optimizers
 .. autoapiclass:: transformer_engine.pytorch.optimizers.FusedAdam
   :members: update_param
 
-Functional linear
------------------
+Batch-invariant BF16 GEMM
+-------------------------
 
-.. autoapifunction:: transformer_engine.pytorch.functional.linear
+.. autoapifunction:: transformer_engine.pytorch.cpp_extensions.general_gemm
 
-Pass ``batch_invariant=True`` to this function, :class:`transformer_engine.pytorch.Linear`,
-or :class:`transformer_engine.pytorch.ops.Linear` to select the cuDNN BF16 forward GEMM.
-For a row-parallel projection, a caller can pass each input and weight shard with
-``bias=None`` and combine the partial results in the required order. The guarantee
-applies to the local forward GEMM. Backward and distributed reductions use their
-existing arithmetic.
+Pass ``batch_invariant=True`` to :class:`transformer_engine.pytorch.Linear` or
+:class:`transformer_engine.pytorch.ops.Linear` to select the same cuDNN forward
+GEMM. Both layers provide backward. Callers that manage their own gradients
+can call the low-level forward directly:
+
+.. code-block:: python
+
+    from transformer_engine.pytorch.cpp_extensions import general_gemm
+
+    output, *_ = general_gemm(weight, inputs, layout="TN", bias=bias, batch_invariant=True)
 
 Deprecated functions
 --------------------
