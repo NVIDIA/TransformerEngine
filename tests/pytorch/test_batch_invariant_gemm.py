@@ -116,6 +116,25 @@ def test_public_linear_forward_and_backward(backend, kind):
         torch.testing.assert_close(tensor.grad.double(), expected, rtol=0.006, atol=0.02)
 
 
+@pytest.mark.parametrize("param_dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_fusible_linear_bf16_autocast_bias(backend, param_dtype, compiled):
+    layer = te.ops.Linear(128, 64, device="cuda", dtype=param_dtype, batch_invariant=True)
+    x = torch.randn(17, 128, device="cuda", dtype=param_dtype)
+    with torch.no_grad():
+        layer.bias.normal_()
+        expected = general_gemm(
+            layer.weight.bfloat16(), x.bfloat16(), bias=layer.bias.bfloat16(), batch_invariant=True
+        )[0]
+        forward = torch.compile(layer, backend="eager", fullgraph=True) if compiled else layer
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            y = forward(x)
+            single = forward(x[8:9])
+    assert y.dtype == torch.bfloat16
+    assert torch.equal(y.view(torch.int16), expected.view(torch.int16))
+    assert torch.equal(single.view(torch.int16), expected[8:9].view(torch.int16))
+
+
 def test_current_stream_on_cached_plan(backend, monkeypatch):
     x = torch.randn(32, 128, dtype=torch.bfloat16, device="cuda")
     w = torch.randn(64, 128, dtype=x.dtype, device=x.device)

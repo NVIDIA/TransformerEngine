@@ -712,7 +712,9 @@ class BasicLinear(BasicOperation):
         _wait_async(x_async)
         x_async = None
 
-        # Perform GEMM
+        if batch_invariant and bias is not None:
+            bias = bias.to(dtype)
+
         y, *_ = general_gemm(
             w,
             x,
