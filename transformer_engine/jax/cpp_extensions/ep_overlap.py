@@ -8,12 +8,19 @@ overlapped with the CuTeDSL grouped GEMMs through device readiness signals, on X
 They take and return *per-device* arrays and must be called inside ``shard_map`` (all mesh axes
 manual), one call per device, in the same order on every rank.
 
-Each call takes a ``scaling_mode``: ``ScalingMode.NO_SCALING`` (BF16) or
-``ScalingMode.MXFP8_1D_SCALING`` (E4M3 data, E8M0 scales per 32 elements). Scale arguments are
-optional and default to zero-size arrays, which is how BF16 calls pass them; the MXFP8-only
-outputs are zero-size under BF16. MXFP8 operand forms follow ``ep_gemm.h``: tokens, received rows
-and dY carry compact rowwise scales ``[rows, cols / 32]``; weights and GEMM inputs/outputs carry
-GEMM-swizzled scales (flat, ``rows * cols / 32``); the backward reads the weights columnwise.
+Operands: a ``jax.Array`` is BF16; a TE :class:`~transformer_engine.jax.quantize.ScaledTensor`
+is MXFP8 (``ScalingMode.MXFP8_1D_SCALING``, E4M3 data, E8M0 scales per 32 elements), and its data,
+``scale_inv`` and scaling mode are what the call passes. Every quantized operand of a call shares
+one scaling mode; the MXFP8-only outputs are zero-size under BF16. A ``ScaledTensor2x`` gives the
+rowwise or columnwise tensor the call reads; a grouped tensor (from ``grouped_quantize``) its data
+in its original shape, with its scales' padding tail dropped. MXFP8 operand forms follow
+``ep_gemm.h``: tokens, received rows and dY carry compact rowwise scales ``[rows, cols / 32]``;
+weights and GEMM inputs/outputs carry GEMM-swizzled scales; the backward reads the weights
+columnwise.
+
+The expert layout outputs are int32: per-expert row counts ``[E]``, the expert token offsets in
+rows ``[E + 1]`` (expert 0's start, then each expert's padded row end; rows, not elements) and the
+receive total ``[1]``.
 
 Shapes (per device): T local tokens, K top-k, R recv capacity, E local experts, H hidden, F FFN.
 FC1 weights are ``[E, 2F, H]`` with gate/up in alternating 32-row blocks
@@ -22,7 +29,7 @@ transpose), FC2 weights are ``[E, H, F]``.
 """
 
 import functools
-import os
+import math
 
 import jax
 import jax.numpy as jnp
@@ -31,39 +38,21 @@ from jax import ffi
 import transformer_engine_jax
 
 from .misc import jax_dtype_to_te_dtype
-from ..quantize import ScalingMode
+from ..quantize import (
+    GroupedScaledTensor1x,
+    ScaledTensor,
+    ScaledTensor1x,
+    ScaledTensor2x,
+    ScalingMode,
+)
 
 __all__ = [
-    "check_ep_overlap_sms_env",
     "ep_overlap_prepare",
     "ep_dispatch_gemm_fwd",
     "ep_combine_gemm_fwd",
     "ep_combine_gemm_bwd",
     "ep_dispatch_gemm_bwd",
 ]
-
-
-# NCCL EP's SM overrides; the overlap path sizes its GEMM/communication SM split from
-# ep_bootstrap(max_num_sms=...) and cannot honour them.
-NCCL_EP_SMS_ENV_VARS = (
-    "NCCL_EP_COMM_SMS",
-    "NCCL_EP_DISPATCH_SMS",
-    "NCCL_EP_COMBINE_SMS",
-    "NCCL_EP_DISPATCH_BWD_SMS",
-    "NCCL_EP_COMBINE_BWD_SMS",
-)
-
-
-def check_ep_overlap_sms_env():
-    """Raise when an NCCL EP SM override is set: the overlapped GEMMs run on the SMs NCCL EP
-    leaves free, so the split must come from ep_bootstrap(max_num_sms=...) alone."""
-    overrides = [var for var in NCCL_EP_SMS_ENV_VARS if os.environ.get(var)]
-    if overrides:
-        raise ValueError(
-            f"enable_ep_overlap=True cannot run with {', '.join(overrides)} set: the overlapped"
-            " GEMMs use the SMs NCCL EP leaves free, so the SM split must come from"
-            " ep_bootstrap(max_num_sms=...). Unset these variables or disable the overlap."
-        )
 
 
 @functools.lru_cache(maxsize=None)
@@ -118,24 +107,58 @@ def _sds(shape, dtype):
     return jax.ShapeDtypeStruct(tuple(int(s) for s in shape), dtype)
 
 
-def ep_dispatch_gemm_fwd(
-    topk_idx,
-    tokens,
-    topk_weights,
-    w1,
-    *,
-    recv_capacity,
-    alignment,
-    tokens_scale_inv=None,
-    w1_scale_inv=None,
-    scaling_mode=ScalingMode.NO_SCALING,
-):
-    """Dispatch || FC1 + SwiGLU. tokens [T,H] (MXFP8: compact scales [T,H/32]); w1 [E,2F,H] (MXFP8:
-    swizzled scales). Returns (recv_tokens [R,H], recv_scale_inv, recv_w [R] f32, gemm_out [R,2F]
-    bf16, act_out [R,F], act_out_scale_inv, counts [E] i32, offsets [2(E+2)] i32 = [E+2] int64 pairs (use [2::2]),
-    total_recv_tokens [1] i32 (pre-drop, so it exposes an overflow), handle_mem). BF16: act_out =
-    silu(gate)*up*prob and the scale outputs are zero-size. MXFP8: act_out = silu(gate)*up (the
-    routing weight is applied to FC2's output)."""
+def _no_scales():
+    """The zero-size scales of a BF16 operand."""
+    return jnp.zeros((0,), _E8M0)
+
+
+def _operand(t, name, colwise=False, swizzled=None):
+    """(data, scale_inv, scaling_mode) of an overlap operand.
+
+    A ``jax.Array`` is BF16: no scales. A ``ScaledTensor2x`` gives its rowwise or (``colwise``)
+    columnwise tensor. A grouped tensor gives its data in its original shape. The scales are flat,
+    without the padding tail of a grouped allocation, in the layout the call reads (``swizzled``:
+    a grouped tensor must say it holds GEMM-swizzled scales)."""
+    if not isinstance(t, ScaledTensor):
+        return t, _no_scales(), ScalingMode.NO_SCALING
+    if isinstance(t, ScaledTensor2x):
+        t = t.colwise_tensor if colwise else t.rowwise_tensor
+    if not isinstance(t, ScaledTensor1x) or t.is_colwise != colwise:
+        raise ValueError(
+            f"EP overlap: {name} must be a {'columnwise' if colwise else 'rowwise'} ScaledTensor"
+        )
+    data = t.data
+    if isinstance(t, GroupedScaledTensor1x):
+        data = data.reshape(t.original_shape)
+        if swizzled is not None and t.pre_swizzled != swizzled:
+            raise ValueError(
+                f"EP overlap: {name} needs {'GEMM-swizzled' if swizzled else 'compact'} scales"
+            )
+    if t.scaling_mode != ScalingMode.MXFP8_1D_SCALING:
+        raise ValueError(
+            f"EP overlap supports BF16 or MXFP8_1D_SCALING operands, got {t.scaling_mode} ({name})"
+        )
+    return data, t.scale_inv.reshape(-1)[: math.prod(data.shape) // 32], t.scaling_mode
+
+
+def _scaling_mode(*modes):
+    """The one scaling mode of a call's operands."""
+    if len(set(modes)) != 1:
+        raise ValueError(f"EP overlap: the operands of a call mix scaling modes {set(modes)}")
+    return modes[0]
+
+
+def ep_dispatch_gemm_fwd(topk_idx, tokens, topk_weights, w1, *, recv_capacity, alignment):
+    """Dispatch || FC1 + SwiGLU. tokens [T,H] (MXFP8: rowwise, compact scales); w1 [E,2F,H] (MXFP8:
+    rowwise, swizzled scales). Returns (recv_tokens [R,H], recv_scale_inv, recv_w [R] f32,
+    gemm_out [R,2F] bf16, act_out [R,F], act_out_scale_inv, recv_tokens_per_expert [E] i32,
+    expert_token_offsets [E+1] i32 (rows), total_recv_tokens [1] i32 (pre-drop, so it exposes an
+    overflow), handle_mem). BF16: act_out = silu(gate)*up*prob and the scale outputs are zero-size.
+    MXFP8: act_out = silu(gate)*up (the routing weight is applied to FC2's output); recv_scale_inv
+    is compact [R,H/32], act_out_scale_inv swizzled (flat)."""
+    tokens, tokens_scale_inv, tokens_mode = _operand(tokens, "tokens", swizzled=False)
+    w1, w1_scale_inv, w1_mode = _operand(w1, "w1", swizzled=True)
+    scaling_mode = _scaling_mode(tokens_mode, w1_mode)
     mx = scaling_mode.is_mxfp8_scaling
     H = tokens.shape[-1]
     K = topk_idx.shape[-1]
@@ -153,29 +176,22 @@ def ep_dispatch_gemm_fwd(
         _sds((R, F2), jnp.bfloat16),
         _sds((R, F), data),
         _sds((R * F // 32,) if mx else (0,), _E8M0),
-        # int64 counts, offsets and total as int32 pairs (low word first): JAX without x64 has no
-        # int64 arrays.
-        _sds((2 * E,), jnp.int32),
-        _sds((2 * (E + 2),), jnp.int32),
-        _sds((2,), jnp.int32),
+        _sds((E,), jnp.int32),
+        _sds((E + 1,), jnp.int32),
+        _sds((1,), jnp.int32),
         _sds((hm,), jnp.uint8),
         _sds((ws,), jnp.uint8),
     )
     res = ffi.ffi_call("te_ep_dispatch_gemm_fwd_ffi", outs)(
         topk_idx,
         tokens,
-        jnp.zeros((0,), _E8M0) if tokens_scale_inv is None else tokens_scale_inv,
+        tokens_scale_inv,
         topk_weights,
         w1,
-        jnp.zeros((0,), _E8M0) if w1_scale_inv is None else w1_scale_inv,
+        w1_scale_inv,
         **_attrs(K, alignment, topk_idx.dtype, scaling_mode),
     )
-    res = list(res[:10])
-    # int64 pairs -> int32 values (the low words) for the counts and the total; the offsets stay
-    # int64 pairs, as the backward calls take them.
-    res[6] = res[6][::2]
-    res[8] = res[8][:1]
-    return tuple(res)
+    return tuple(res[:10])
 
 
 def ep_combine_gemm_fwd(
@@ -188,13 +204,15 @@ def ep_combine_gemm_fwd(
     num_tokens,
     top_k,
     alignment,
-    act_out_scale_inv=None,
-    w2_scale_inv=None,
-    scaling_mode=ScalingMode.NO_SCALING,
     topk_idx_dtype=jnp.int32,
 ):
-    """FC2 || combine. Returns result [T, H] bf16 (sum over top-k of prob * FFN(x)). BF16 reads
-    the routing weights from act_out; MXFP8 applies recv_w to FC2's output."""
+    """FC2 || combine. act_out [R,F] (MXFP8: rowwise, swizzled scales); offsets: the
+    expert_token_offsets of :func:`ep_dispatch_gemm_fwd`; w2 [E,H,F] (MXFP8: rowwise, swizzled).
+    Returns result [T, H] bf16 (sum over top-k of prob * FFN(x)). BF16 reads the routing weights
+    from act_out; MXFP8 applies recv_w to FC2's output."""
+    act_out, act_out_scale_inv, act_mode = _operand(act_out, "act_out")
+    w2, w2_scale_inv, w2_mode = _operand(w2, "w2", swizzled=True)
+    scaling_mode = _scaling_mode(act_mode, w2_mode)
     mx = scaling_mode.is_mxfp8_scaling
     R, F = act_out.shape
     E, H, Fw = w2.shape
@@ -208,11 +226,11 @@ def ep_combine_gemm_fwd(
     _expert_out, result, _ws = ffi.ffi_call("te_ep_combine_gemm_fwd_ffi", outs)(
         handle_mem,
         act_out,
-        jnp.zeros((0,), _E8M0) if act_out_scale_inv is None else act_out_scale_inv,
+        act_out_scale_inv,
         recv_w,
         offsets,
         w2,
-        jnp.zeros((0,), _E8M0) if w2_scale_inv is None else w2_scale_inv,
+        w2_scale_inv,
         **_attrs(top_k, alignment, topk_idx_dtype, scaling_mode),
     )
     return result
@@ -229,17 +247,17 @@ def ep_combine_gemm_bwd(
     top_k,
     alignment,
     wgrad_input=None,
-    dy_scale_inv=None,
-    w2_scale_inv=None,
-    scaling_mode=ScalingMode.NO_SCALING,
     topk_idx_dtype=jnp.int32,
 ):
-    """Combine bwd || FC2 dgrad + dSwiGLU, + FC2 wgrad. offsets: the [2(E+2)] i32 (int64 pairs) expert_token_offsets
-    of :func:`ep_dispatch_gemm_fwd`. BF16: w2 [E,H,F] and wgrad_input = the
-    forward act_out. MXFP8: dy [T,H] E4M3 with compact scales, w2 the columnwise [E,H,F] copy with
-    swizzled scales; the call writes the columnwise activation the wgrad reads. Returns
-    (grad_gemm_out [R,2F], its scales, its columnwise copy, its scales (MXFP8; zero-size for BF16),
-    grad_recv_w [R] f32, d_w2 [E,H,F] bf16)."""
+    """Combine bwd || FC2 dgrad + dSwiGLU, + FC2 wgrad. offsets: the expert_token_offsets of
+    :func:`ep_dispatch_gemm_fwd`. BF16: w2 [E,H,F] and wgrad_input = the forward act_out. MXFP8:
+    dy [T,H] rowwise with compact scales, w2 [E,H,F] columnwise (a ScaledTensor2x gives its
+    columnwise tensor) with swizzled scales; the call writes the columnwise activation the wgrad
+    reads. Returns (grad_gemm_out [R,2F], its scales, its columnwise copy, its scales (MXFP8;
+    zero-size for BF16), grad_recv_w [R] f32, d_w2 [E,H,F] bf16)."""
+    dy, dy_scale_inv, dy_mode = _operand(dy, "dy", swizzled=False)
+    w2, w2_scale_inv, w2_mode = _operand(w2, "w2", colwise=True, swizzled=True)
+    scaling_mode = _scaling_mode(dy_mode, w2_mode)
     mx = scaling_mode.is_mxfp8_scaling
     R, F2 = gemm_out.shape
     F = F2 // 2
@@ -269,12 +287,12 @@ def ep_combine_gemm_bwd(
     res = ffi.ffi_call("te_ep_combine_gemm_bwd_ffi", outs)(
         handle_mem,
         dy,
-        jnp.zeros((0,), _E8M0) if dy_scale_inv is None else dy_scale_inv,
+        dy_scale_inv,
         gemm_out,
         recv_w,
         offsets,
         w2,
-        jnp.zeros((0,), _E8M0) if w2_scale_inv is None else w2_scale_inv,
+        w2_scale_inv,
         jnp.zeros((0,), data) if wgrad_input is None else wgrad_input,
         **_attrs(top_k, alignment, topk_idx_dtype, scaling_mode),
     )
@@ -293,20 +311,23 @@ def ep_dispatch_gemm_bwd(
     num_tokens,
     top_k,
     alignment,
-    grad_gemm_out_scale_inv=None,
-    grad_gemm_out_col=None,
-    grad_gemm_out_col_scale_inv=None,
-    w1_scale_inv=None,
-    recv_scale_inv=None,
-    scaling_mode=ScalingMode.NO_SCALING,
     topk_idx_dtype=jnp.int32,
 ):
-    """FC1 dgrad + FC1 wgrad || dispatch bwd. offsets: the [2(E+2)] i32 (int64 pairs) expert_token_offsets of
-    :func:`ep_dispatch_gemm_fwd`. BF16: w1 [E,2F,H]. MXFP8: grad_gemm_out rowwise and
-    columnwise with swizzled scales, w1 the columnwise copy, recv_tokens with the forward's compact
-    scales. Returns (grad_tokens [T,H] bf16, grad_topk_weights [T,K] f32, d_w1 [E,2F,H] bf16)."""
+    """FC1 dgrad + FC1 wgrad || dispatch bwd. offsets: the expert_token_offsets of
+    :func:`ep_dispatch_gemm_fwd`. BF16: w1 [E,2F,H]. MXFP8: grad_gemm_out a ScaledTensor2x
+    (rowwise and columnwise, swizzled scales), w1 columnwise (a ScaledTensor2x gives its
+    columnwise tensor), recv_tokens rowwise with the forward's compact scales. Returns
+    (grad_tokens [T,H] bf16, grad_topk_weights [T,K] f32, d_w1 [E,2F,H] bf16)."""
+    ggo, ggo_scale_inv, ggo_mode = _operand(grad_gemm_out, "grad_gemm_out")
+    if ggo_mode.is_mxfp8_scaling:
+        ggo_col, ggo_col_scale_inv, _ = _operand(grad_gemm_out, "grad_gemm_out", colwise=True)
+    else:
+        ggo_col, ggo_col_scale_inv = jnp.zeros((0,), _E4M3), _no_scales()
+    w1, w1_scale_inv, w1_mode = _operand(w1, "w1", colwise=True, swizzled=True)
+    recv_tokens, recv_scale_inv, recv_mode = _operand(recv_tokens, "recv_tokens", swizzled=False)
+    scaling_mode = _scaling_mode(ggo_mode, w1_mode, recv_mode)
     mx = scaling_mode.is_mxfp8_scaling
-    R, F2 = grad_gemm_out.shape
+    R, F2 = ggo.shape
     E, _, H = w1.shape
     ws = ep_overlap_prepare(H, F2 // 2, E, R, top_k, alignment, topk_idx_dtype, mxfp8=mx)
     outs = (
@@ -320,20 +341,16 @@ def ep_dispatch_gemm_bwd(
     )
     res = ffi.ffi_call("te_ep_dispatch_gemm_bwd_ffi", outs)(
         handle_mem,
-        grad_gemm_out,
-        jnp.zeros((0,), _E8M0) if grad_gemm_out_scale_inv is None else grad_gemm_out_scale_inv,
-        jnp.zeros((0,), _E4M3) if grad_gemm_out_col is None else grad_gemm_out_col,
-        (
-            jnp.zeros((0,), _E8M0)
-            if grad_gemm_out_col_scale_inv is None
-            else grad_gemm_out_col_scale_inv
-        ),
+        ggo,
+        ggo_scale_inv,
+        ggo_col,
+        ggo_col_scale_inv,
         grad_recv_w,
         offsets,
         w1,
-        jnp.zeros((0,), _E8M0) if w1_scale_inv is None else w1_scale_inv,
+        w1_scale_inv,
         recv_tokens,
-        jnp.zeros((0,), _E8M0) if recv_scale_inv is None else recv_scale_inv,
+        recv_scale_inv,
         **_attrs(top_k, alignment, topk_idx_dtype, scaling_mode),
     )
     _grt, grad_tokens, grad_topk, d_w1, _rc, _rcs, _ws = res

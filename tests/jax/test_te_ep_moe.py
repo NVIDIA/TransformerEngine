@@ -1567,25 +1567,38 @@ def test_dispatch_and_grads_reproducible(mesh, make_block):
 
 
 @pytest.mark.parametrize(
-    "block_kwargs, env, match",
+    "block_kwargs, match",
     [
-        pytest.param(dict(quantization="mxfp8", intermediate_size=INTER), {}, "of 256", id="ffn"),
-        pytest.param(dict(quant_before_fsdp_ag=True), {}, "MXFP8 recipe", id="qbfag_bf16"),
-        pytest.param({}, {"NCCL_EP_COMM_SMS": "8"}, "NCCL_EP_COMM_SMS", id="nccl_ep_sms"),
+        pytest.param(dict(quantization="mxfp8", intermediate_size=INTER), "of 256", id="ffn"),
+        pytest.param(dict(quant_before_fsdp_ag=True), "MXFP8 recipe", id="qbfag_bf16"),
     ],
 )
 def test_ep_overlap_unmet_requirement_raises(
-    mesh, monkeypatch, make_block, use_cudnn_fusion, block_kwargs, env, match
+    mesh, make_block, use_cudnn_fusion, block_kwargs, match
 ):
     """enable_ep_overlap=True never falls back: an unmet requirement raises at trace time."""
     _skip_unless_overlap_available(True, use_cudnn_fusion)
-    for var, value in env.items():
-        monkeypatch.setenv(var, value)
     kwargs = {"intermediate_size": OVERLAP_INTER, **block_kwargs}
     kwargs["quantization_recipe"] = _quantization_recipe(kwargs.pop("quantization", "bf16"))
     with pytest.raises(ValueError, match=match):
         _init_apply(
             make_block(enable_ep_overlap=True, **kwargs),
+            mesh,
+            _make_inputs(jax.random.PRNGKey(36)),
+            jax.random.PRNGKey(37),
+        )
+
+
+def test_ep_overlap_rejects_nccl_ep_sm_env(mesh, make_block, use_cudnn_fusion):
+    """An NCCL EP SM override set at ep_bootstrap (NCCL_EP_COMM_SMS) is rejected by TE common at
+    trace time, with its message: the overlap splits the SMs by the ep_bootstrap counts. Runs only
+    when the variable was set before the bootstrap (the QA script runs this test so)."""
+    _skip_unless_overlap_available(True, use_cudnn_fusion)
+    if not os.environ.get("NCCL_EP_COMM_SMS"):
+        pytest.skip("needs NCCL_EP_COMM_SMS set at ep_bootstrap")
+    with pytest.raises(RuntimeError, match="unset NCCL_EP_COMM_SMS before ep_bootstrap"):
+        _init_apply(
+            make_block(enable_ep_overlap=True, intermediate_size=OVERLAP_INTER),
             mesh,
             _make_inputs(jax.random.PRNGKey(36)),
             jax.random.PRNGKey(37),

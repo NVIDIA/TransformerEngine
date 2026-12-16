@@ -205,12 +205,23 @@ def blockscaled_kwargs(num_experts):
     }
 
 
-def tail_fakes(rows, experts, ws_bytes):
-    """Fake int64 row ends, alpha, prob and workspace operands shared by every launch."""
+def row_ends_fake(experts, row_ends_int64):
+    """Fake per-expert row ends: int64 16-byte aligned, or int32 at the element alignment, so that
+    any int32 buffer of the expert token offsets works (its row ends start at its second entry)."""
+    import cutlass  # pylint: disable=import-outside-toplevel
+
+    if row_ends_int64:
+        return fake_tensor(cutlass.Int64, (experts,), (0,), 16)
+    return fake_tensor(cutlass.Int32, (experts,), (0,), 4)
+
+
+def tail_fakes(rows, experts, ws_bytes, row_ends_int64=True):
+    """Fake row ends (int64 or int32), alpha, prob and workspace operands shared by every
+    launch."""
     import cutlass  # pylint: disable=import-outside-toplevel
 
     return (
-        fake_tensor(cutlass.Int64, (experts,), (0,), 16),
+        row_ends_fake(experts, row_ends_int64),
         fake_tensor(cutlass.Float32, (experts,), (0,), 16),
         fake_tensor(cutlass.Float32, (rows,), (0,), 16),
         fake_tensor(cutlass.Uint8, (ws_bytes,), (0,), 128),

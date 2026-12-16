@@ -61,11 +61,29 @@ def _unit_e8m0(count, device):
     return torch.full((count,), 127, dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
 
 
-def _run_dispatch_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layout):
+def _row_ends(rows_per_expert, device, row_ends_int64=True, with_start=False):
+    """Per-expert row ends (cumulative expert token offsets in rows), int64 or int32. With
+    ``with_start``, as the tail of an expert layout led by expert 0's offset: int64 ends start
+    16-byte aligned, int32 ones right after the int32 start (4-byte aligned), as the GEMMs take
+    them."""
+    dtype = torch.int64 if row_ends_int64 else torch.int32
+    ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(dtype)
+    if not with_start:
+        return ends
+    pad = 16 // ends.element_size() if row_ends_int64 else 1
+    layout = torch.zeros(pad + len(rows_per_expert), dtype=dtype, device=device)
+    layout[pad:] = ends
+    return layout[pad:]
+
+
+def _run_dispatch_gemm(
+    rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layout, row_ends_int64=True
+):
     """Launch the forward GEMM with every row tile ready, and with ``tail_clusters`` a second
     launch behind it on the same workspace; return (a, b, alpha, prob, c, d, claims) with MXFP8
     operands at unit scales in float32, the MXFP8 ``d`` dequantized and the final claim counter.
-    ``device_layout``: the row ends follow expert 0's offset, as the dispatch writes them."""
+    ``device_layout``: the row ends follow expert 0's offset, as the dispatch writes them.
+    ``row_ends_int64``: int64 row ends, else int32."""
     device = torch.device("cuda")
     hidden, n, experts = 1024, 1024, len(rows_per_expert)
     rows = sum(rows_per_expert) + TILE  # spare tile: the capacity exceeds the rows in use
@@ -79,6 +97,7 @@ def _run_dispatch_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, de
         scaling_mode=scaling_mode,
         token_alignment=rows_alignment,
         device_layout=device_layout,
+        row_ends_int64=row_ends_int64,
     )
     launches = []
     for num_clusters in (cfg.num_clusters, tail_clusters):
@@ -86,6 +105,7 @@ def _run_dispatch_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, de
             continue
         name = (
             f"test_ep_gemm_{rows}_{rows_alignment}_{int(mxfp8)}_{num_clusters}_{int(device_layout)}"
+            f"_{int(row_ends_int64)}"
         )
         assert dispatch_gemm.get_ep_dispatch_gemm_function(
             name,
@@ -98,6 +118,11 @@ def _run_dispatch_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, de
             mxfp8,
             rows_alignment,
             device_layout,
+            True,
+            True,
+            False,
+            False,
+            row_ends_int64,
         )
         launches.append(tvm_ffi.get_global_func(name))
 
@@ -108,13 +133,8 @@ def _run_dispatch_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, de
     # Powers of two: alpha and prob cost no tolerance.
     alpha = torch.pow(2.0, (torch.arange(experts, device=device) % 5 - 2).float())
     prob = torch.pow(2.0, (torch.arange(rows, device=device) % 3 - 1).float())
-    ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(torch.int64)
-    if device_layout:
-        # Offsets then the total: expert 0's offset is the entry before the 16-byte aligned ends.
-        pad = 16 // ends.element_size()
-        layout = torch.zeros(pad + experts, dtype=torch.int64, device=device)
-        layout[pad:] = ends
-        ends = layout[pad:]
+    # device_layout: offsets then the total; expert 0's offset is the entry before the ends.
+    ends = _row_ends(rows_per_expert, device, row_ends_int64, with_start=device_layout)
     d_cols = n // 2
     c = torch.zeros(rows, n, dtype=torch.bfloat16, device=device)
     d = torch.zeros(rows, d_cols, dtype=dtype, device=device)
@@ -153,13 +173,17 @@ def _run_dispatch_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, de
 
 @pytest.mark.parametrize("mxfp8", [False, True])
 @pytest.mark.parametrize("device_layout", [False, True])
+@pytest.mark.parametrize("row_ends_int64", [True, False], ids=["int64", "int32"])
 @requires_kernels
-def test_dispatch_gemm_matches_reference(mxfp8, device_layout):
+def test_dispatch_gemm_matches_reference(mxfp8, device_layout, row_ends_int64):
     """Grouped GEMM over padded slabs matches a float32 reference, alone and with a tail launch
-    sharing the tiles, also with the dispatch-written layout; rows past the last expert stay 0."""
+    sharing the tiles, also with the dispatch-written layout, with int64 or int32 row ends; rows
+    past the last expert stay 0."""
     rows_per_expert = ROWS
     runs = [
-        _run_dispatch_gemm(rows_per_expert, TILE, mxfp8, tail_clusters, device_layout)
+        _run_dispatch_gemm(
+            rows_per_expert, TILE, mxfp8, tail_clusters, device_layout, row_ends_int64
+        )
         for tail_clusters in (0, 4)
     ]
     # The tail's schedulers claimed from the counter they share with the base's.
@@ -184,16 +208,16 @@ def test_dispatch_gemm_matches_reference(mxfp8, device_layout):
             assert torch.count_nonzero(got[used:]) == 0
 
 
-def _run_combine(rows_per_expert, mxfp8, backward):
+def _run_combine(rows_per_expert, mxfp8, backward, row_ends_int64=True):
     """Launch the combine GEMM over padded slabs and return (a, b, alpha, prob, d, used) with
     MXFP8 operands at unit scales in float32. The forward weight is [E, n, k], backward [E, k, n];
     ``d`` [rows, n] is BF16 in both recipes. Rows past the last expert stay 0."""
     device = torch.device("cuda")
     k, n, experts = 1024, 1024, len(rows_per_expert)
     rows = sum(rows_per_expert) + TILE  # spare tile: the capacity exceeds the rows in use
-    name = f"test_ep_combine_gemm_{rows}_{int(mxfp8)}_{int(backward)}"
+    name = f"test_ep_combine_gemm_{rows}_{int(mxfp8)}_{int(backward)}_{int(row_ends_int64)}"
     assert combine_gemm.get_ep_combine_gemm_function(
-        name, rows, k, n, experts, 8, 0, False, backward, mxfp8
+        name, rows, k, n, experts, 8, 0, False, backward, mxfp8, 0, row_ends_int64
     )
     gemm = tvm_ffi.get_global_func(name)
 
@@ -205,7 +229,7 @@ def _run_combine(rows_per_expert, mxfp8, backward):
     # Powers of two: alpha and prob cost no tolerance.
     alpha = torch.pow(2.0, (torch.arange(experts, device=device) % 5 - 2).float())
     prob = torch.pow(2.0, (torch.arange(rows, device=device) % 3 - 1).float())
-    ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(torch.int64)
+    ends = _row_ends(rows_per_expert, device, row_ends_int64, with_start=True)
     d = torch.zeros(rows, n, dtype=torch.bfloat16, device=device)
     ws_bytes = combine_gemm.get_ep_combine_gemm_workspace_layout(
         rows, k, n, experts, 8, 0, False, backward, mxfp8
@@ -225,12 +249,13 @@ def _run_combine(rows_per_expert, mxfp8, backward):
 
 @pytest.mark.parametrize("backward", [False, True])
 @pytest.mark.parametrize("mxfp8", [False, True])
+@pytest.mark.parametrize("row_ends_int64", [True, False], ids=["int64", "int32"])
 @requires_kernels
-def test_combine_gemm_matches_reference(backward, mxfp8):
+def test_combine_gemm_matches_reference(backward, mxfp8, row_ends_int64):
     """Grouped combine GEMM over padded slabs, per expert ``d = (a @ weight) * alpha * prob``,
-    matches a float32 reference; rows past the last expert stay 0."""
+    matches a float32 reference with int64 or int32 row ends; rows past the last expert stay 0."""
     rows_per_expert = ROWS
-    a, b, alpha, prob, d, used = _run_combine(rows_per_expert, mxfp8, backward)
+    a, b, alpha, prob, d, used = _run_combine(rows_per_expert, mxfp8, backward, row_ends_int64)
     ref = torch.zeros(a.shape[0], b.shape[2] if backward else b.shape[1], device=a.device)
     start = 0
     for e, count in enumerate(rows_per_expert):
@@ -252,6 +277,7 @@ def _run_wgrad(
     n=512,
     kernel_class=None,
     dependents_at_entry=False,
+    row_ends_int64=True,
 ):
     """Run one weight-gradient kernel and return its operands, initial gradient and result."""
     device = torch.device("cuda")
@@ -259,11 +285,12 @@ def _run_wgrad(
     rows = sum(rows_per_expert) + TILE  # spare tile: the capacity exceeds the rows in use
     routed = sum(rows_per_expert)
     args = (rows, m, n, experts, 8, fp32_out, accumulate, dependents_at_entry, mxfp8, TILE, routed)
+    args += (row_ends_int64,)
     if kernel_class is not None:
         assert isinstance(wgrad_gemm.build_kernel(wgrad_gemm.WgradConfig(*args)), kernel_class)
     name = (
         f"test_ep_wgrad_{rows}_{n}_{int(mxfp8)}_{int(fp32_out)}_{int(accumulate)}"
-        f"_{int(dependents_at_entry)}"
+        f"_{int(dependents_at_entry)}_{int(row_ends_int64)}"
     )
     assert wgrad_gemm.get_ep_wgrad_function(name, *args)
     launch = tvm_ffi.get_global_func(name)
@@ -284,7 +311,7 @@ def _run_wgrad(
         experts, m, n
     )
     weight_grad = (init if accumulate else torch.zeros_like(init)).to(out_dtype, copy=True)
-    ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(torch.int64)
+    ends = _row_ends(rows_per_expert, device, row_ends_int64, with_start=True)
     ws_bytes = wgrad_gemm.get_ep_wgrad_workspace_layout(*args)[0]
     workspace = torch.zeros(ws_bytes, dtype=torch.uint8, device=device)
     # Tile counter in the workspace; the kernel does not reset it.
@@ -314,14 +341,24 @@ def _run_wgrad(
         (True, True, True, ROWS_SHORT),  # MXFP8, FP32 accumulated
     ],
 )
-@pytest.mark.parametrize("dependents_at_entry", [False, True])
+@pytest.mark.parametrize(
+    "dependents_at_entry,row_ends_int64",
+    [(False, True), (True, True), (False, False)],
+    ids=["int64", "int64-dependents_at_entry", "int32"],
+)
 @requires_kernels
 def test_wgrad_gemm_matches_reference(
-    mxfp8, fp32_out, accumulate, rows_per_expert, dependents_at_entry
+    mxfp8, fp32_out, accumulate, rows_per_expert, dependents_at_entry, row_ends_int64
 ):
-    """Grouped weight gradient matches a float32 reference; empty experts keep their input."""
+    """Grouped weight gradient matches a float32 reference with int64 or int32 row ends; empty
+    experts keep their input."""
     grad, x, base, weight_grad = _run_wgrad(
-        rows_per_expert, mxfp8, fp32_out, accumulate, dependents_at_entry=dependents_at_entry
+        rows_per_expert,
+        mxfp8,
+        fp32_out,
+        accumulate,
+        dependents_at_entry=dependents_at_entry,
+        row_ends_int64=row_ends_int64,
     )
     ref = base.clone()
     start = 0
@@ -379,14 +416,16 @@ def test_ep_gemm_config_field_order():
         dispatch_gemm.DispatchGemmConfig: [
             "rows", "k", "n", "num_experts", "num_clusters", "backward", "scaling_mode",
             "token_alignment", "device_layout", "d_col", "h", "deterministic", "glu_gate_then_up",
+            "row_ends_int64",
         ],
         combine_gemm.CombineGemmConfig: [
             "rows", "k", "n", "num_experts", "num_clusters", "n_chunk", "dependents_at_entry",
-            "backward", "scaling_mode", "grid_clusters",
+            "backward", "scaling_mode", "grid_clusters", "row_ends_int64",
         ],
         wgrad_gemm.WgradConfig: [
             "rows", "m", "n", "num_experts", "num_clusters", "fp32_out", "accumulate",
             "dependents_at_entry", "scaling_mode", "token_alignment", "routed_tokens",
+            "row_ends_int64",
         ],
     }
     # fmt: on

@@ -752,7 +752,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(EpCombineBwdHandler, EpCombineBwdFFI,
 // recv capacity, E local experts, H hidden, F the expert FFN size. FC1 weights are [E, 2F, H]
 // with gate/up in alternating 32-row blocks; FC2 weights are [E, H, F]. The workspace is an XLA
 // output buffer of EpOverlapPrepare bytes, read only during the call. The backward calls take
-// the forward dispatch's expert_token_offsets (the GEMMs read its per-expert row ends).
+// the forward dispatch's int32 expert_token_offsets (expert token offsets in rows; the GEMMs
+// read its per-expert row ends).
 
 size_t EpOverlapPrepare(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
                         size_t recv_capacity, bool with_weight_grad, bool mxfp8, int top_k,
@@ -911,32 +912,16 @@ TensorWrapper WrapEpOverlapBytes(const Buffer_Type& buf) {
   return TensorWrapper(buf.untyped_data(), std::vector<size_t>{buf.size_bytes()}, DType::kByte);
 }
 
-// The overlap calls take int64 expert_token_offsets, recv_tokens_per_expert and total_recv_tokens
-// (ep_gemm.h). JAX without x64 has no int64 arrays, so the Python side allocates each as int32
-// pairs (little-endian low word first).
-
-// An int64 vector of count elements held as 2 * count int32.
-TensorWrapper WrapEpI64Pairs(const Buffer_Type& buf, const char* name, size_t count) {
+// An expert layout vector of count elements (recv_tokens_per_expert [E], expert_token_offsets
+// [E + 1], the expert token offsets in rows, total_recv_tokens [1]), passed in its own dtype:
+// int32 from JAX (ep_gemm.h also takes int64; the three must share one dtype).
+TensorWrapper WrapEpLayout(const Buffer_Type& buf, const char* name, size_t count) {
   const DType buf_dtype = EpOverlapElementType(buf);
-  NVTE_CHECK(buf_dtype == DType::kInt32, name,
-             " must be int32 (int64 pairs); got dtype=", static_cast<int>(buf_dtype));
-  NVTE_CHECK(buf.element_count() == 2 * count, name, " must hold ", count, " int64 as ", 2 * count,
-             " int32; got ", buf.element_count(), " elements");
-  return TensorWrapper(buf.untyped_data(), std::vector<size_t>{count}, DType::kInt64);
-}
-
-// expert_token_offsets is [2 * (E + 2)] int32 = [E + 2] int64 used from element 1, so that
-// expert_token_offsets[1:] starts 16-byte aligned (XLA buffers are at least 16-byte aligned).
-TensorWrapper WrapEpExpertTokenOffsets(const Buffer_Type& buf, size_t num_local_experts) {
-  const DType buf_dtype = EpOverlapElementType(buf);
-  NVTE_CHECK(
-      buf_dtype == DType::kInt32,
-      "expert_token_offsets must be int32 (int64 pairs); got dtype=", static_cast<int>(buf_dtype));
-  NVTE_CHECK(buf.element_count() == 2 * (num_local_experts + 2),
-             "expert_token_offsets must be [2 * (E + 2)] int32 for E=", num_local_experts,
-             " local experts; got ", buf.element_count(), " elements");
-  return TensorWrapper(static_cast<int64_t*>(buf.untyped_data()) + 1,
-                       std::vector<size_t>{num_local_experts + 1}, DType::kInt64);
+  NVTE_CHECK(buf_dtype == DType::kInt32 || buf_dtype == DType::kInt64, name,
+             " must be int32 or int64; got dtype=", static_cast<int>(buf_dtype));
+  NVTE_CHECK(buf.element_count() == count, name, " must have ", count, " elements; got ",
+             buf.element_count());
+  return TensorWrapper(buf.untyped_data(), std::vector<size_t>{count}, buf_dtype);
 }
 
 // ── ep_dispatch_gemm_fwd buffers ──
@@ -1003,9 +988,9 @@ EpDispatchGemmFwdBuffers WrapEpDispatchGemmFwdBuffers(
           TensorWrapper(gemm_out->untyped_data(), std::vector<size_t>{R, 2 * F}, DType::kBFloat16),
           WrapEpOverlapOperand(mxfp8, act_out->untyped_data(), act_out_scale_inv->untyped_data(),
                                {R, F}, true),
-          WrapEpI64Pairs(*recv_tokens_per_expert, "recv_tokens_per_expert", E),
-          WrapEpExpertTokenOffsets(*expert_token_offsets, E),
-          WrapEpI64Pairs(*total_recv_tokens, "total_recv_tokens", 1),
+          WrapEpLayout(*recv_tokens_per_expert, "recv_tokens_per_expert", E),
+          WrapEpLayout(*expert_token_offsets, "expert_token_offsets", E + 1),
+          WrapEpLayout(*total_recv_tokens, "total_recv_tokens", 1),
           WrapEpOverlapBytes(*handle_mem),
           WrapEpOverlapBytes(*workspace)};
 }
@@ -1049,7 +1034,7 @@ EpCombineGemmFwdBuffers WrapEpCombineGemmFwdBuffers(
           WrapEpOverlapOperand(mxfp8, act_out.untyped_data(), act_out_scale_inv.untyped_data(),
                                {R, F}, true),
           TensorWrapper(recv_topk_weights.untyped_data(), std::vector<size_t>{R}, DType::kFloat32),
-          WrapEpExpertTokenOffsets(expert_token_offsets, E),
+          WrapEpLayout(expert_token_offsets, "expert_token_offsets", E + 1),
           WrapEpOverlapOperand(mxfp8, weight.untyped_data(), weight_scale_inv.untyped_data(),
                                {E, H, F}, true),
           TensorWrapper(expert_out->untyped_data(), std::vector<size_t>{R, H}, DType::kBFloat16),
@@ -1124,7 +1109,7 @@ EpCombineGemmBwdBuffers WrapEpCombineGemmBwdBuffers(
                            {T, H}, false),
       TensorWrapper(gemm_out.untyped_data(), std::vector<size_t>{R, 2 * F}, DType::kBFloat16),
       TensorWrapper(recv_topk_weights.untyped_data(), std::vector<size_t>{R}, DType::kFloat32),
-      WrapEpExpertTokenOffsets(expert_token_offsets, E),
+      WrapEpLayout(expert_token_offsets, "expert_token_offsets", E + 1),
       // MXFP8 reads the columnwise weight copy.
       mxfp8 ? WrapEpOverlapColumnwise(weight.untyped_data(), weight_scale_inv.untyped_data(),
                                       {E, H, F})
@@ -1207,7 +1192,7 @@ EpDispatchGemmBwdBuffers WrapEpDispatchGemmBwdBuffers(
       WrapEpOverlapOperand(mxfp8, grad_gemm_out.untyped_data(),
                            grad_gemm_out_scale_inv.untyped_data(), {R, 2 * F}, true),
       TensorWrapper(grad_recv_topk_weights.untyped_data(), std::vector<size_t>{R}, DType::kFloat32),
-      WrapEpExpertTokenOffsets(expert_token_offsets, E),
+      WrapEpLayout(expert_token_offsets, "expert_token_offsets", E + 1),
       // MXFP8 reads the columnwise weight copy.
       mxfp8 ? WrapEpOverlapColumnwise(weight.untyped_data(), weight_scale_inv.untyped_data(),
                                       {E, 2 * F, H})
@@ -1267,33 +1252,32 @@ Error_Type EpDispatchGemmFwdFFI(
   });
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    EpDispatchGemmFwdHandler, EpDispatchGemmFwdFFI,
-    FFI::Bind()
-        .Ctx<FFI_Stream_Type>()
-        .Ctx<::xla::ffi::State<EpInstanceState>>()
-        .Arg<Buffer_Type>()  // topk_idx [T, K]
-        .Arg<Buffer_Type>()  // tokens [T, H]
-        .Arg<Buffer_Type>()  // tokens_scale_inv [T, H/32] (MXFP8)
-        .Arg<Buffer_Type>()  // topk_weights [T, K] f32
-        .Arg<Buffer_Type>()  // weight [E, 2F, H]
-        .Arg<Buffer_Type>()  // weight_scale_inv, swizzled (MXFP8)
-        .Ret<Buffer_Type>()  // recv_tokens [R, H]
-        .Ret<Buffer_Type>()  // recv_scale_inv [R, H/32] (MXFP8)
-        .Ret<Buffer_Type>()  // recv_topk_weights [R] f32
-        .Ret<Buffer_Type>()  // gemm_out [R, 2F] bf16
-        .Ret<Buffer_Type>()  // act_out [R, F]
-        .Ret<Buffer_Type>()  // act_out_scale_inv, swizzled (MXFP8)
-        .Ret<Buffer_Type>()  // recv_tokens_per_expert [2E] i32 = [E] i64
-        .Ret<Buffer_Type>()  // expert_token_offsets [2(E+2)] i32 = [E+2] i64
-        .Ret<Buffer_Type>()  // total_recv_tokens [2] i32 = [1] i64
-        .Ret<Buffer_Type>()  // handle_mem
-        .Ret<Buffer_Type>()  // workspace
-        .Attr<int64_t>("top_k")
-        .Attr<int64_t>("dispatch_output_per_expert_alignment")
-        .Attr<int64_t>("topk_idx_dtype")
-        .Attr<JAXX_Scaling_Mode>("scaling_mode"),
-    FFI_CudaGraph_Traits);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(EpDispatchGemmFwdHandler, EpDispatchGemmFwdFFI,
+                              FFI::Bind()
+                                  .Ctx<FFI_Stream_Type>()
+                                  .Ctx<::xla::ffi::State<EpInstanceState>>()
+                                  .Arg<Buffer_Type>()  // topk_idx [T, K]
+                                  .Arg<Buffer_Type>()  // tokens [T, H]
+                                  .Arg<Buffer_Type>()  // tokens_scale_inv [T, H/32] (MXFP8)
+                                  .Arg<Buffer_Type>()  // topk_weights [T, K] f32
+                                  .Arg<Buffer_Type>()  // weight [E, 2F, H]
+                                  .Arg<Buffer_Type>()  // weight_scale_inv, swizzled (MXFP8)
+                                  .Ret<Buffer_Type>()  // recv_tokens [R, H]
+                                  .Ret<Buffer_Type>()  // recv_scale_inv [R, H/32] (MXFP8)
+                                  .Ret<Buffer_Type>()  // recv_topk_weights [R] f32
+                                  .Ret<Buffer_Type>()  // gemm_out [R, 2F] bf16
+                                  .Ret<Buffer_Type>()  // act_out [R, F]
+                                  .Ret<Buffer_Type>()  // act_out_scale_inv, swizzled (MXFP8)
+                                  .Ret<Buffer_Type>()  // recv_tokens_per_expert [E] i32
+                                  .Ret<Buffer_Type>()  // expert_token_offsets [E+1] i32 (rows)
+                                  .Ret<Buffer_Type>()  // total_recv_tokens [1] i32
+                                  .Ret<Buffer_Type>()  // handle_mem
+                                  .Ret<Buffer_Type>()  // workspace
+                                  .Attr<int64_t>("top_k")
+                                  .Attr<int64_t>("dispatch_output_per_expert_alignment")
+                                  .Attr<int64_t>("topk_idx_dtype")
+                                  .Attr<JAXX_Scaling_Mode>("scaling_mode"),
+                              FFI_CudaGraph_Traits);
 
 // FC2 overlapped with the combine. BF16: the routing weights are already in act_out, so
 // recv_topk_weights is not read. MXFP8: FC2's output rows are scaled by recv_topk_weights.
@@ -1321,26 +1305,25 @@ Error_Type EpCombineGemmFwdFFI(cudaStream_t stream, EpInstanceState* ep_state,
   });
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    EpCombineGemmFwdHandler, EpCombineGemmFwdFFI,
-    FFI::Bind()
-        .Ctx<FFI_Stream_Type>()
-        .Ctx<::xla::ffi::State<EpInstanceState>>()
-        .Arg<Buffer_Type>()  // handle_mem
-        .Arg<Buffer_Type>()  // act_out [R, F]
-        .Arg<Buffer_Type>()  // act_out_scale_inv, swizzled (MXFP8)
-        .Arg<Buffer_Type>()  // recv_topk_weights [R] f32 (MXFP8 reads)
-        .Arg<Buffer_Type>()  // expert_token_offsets [2(E+2)] i32 = [E+2] i64
-        .Arg<Buffer_Type>()  // weight [E, H, F]
-        .Arg<Buffer_Type>()  // weight_scale_inv, swizzled (MXFP8)
-        .Ret<Buffer_Type>()  // expert_out [R, H] bf16
-        .Ret<Buffer_Type>()  // result [T, H] bf16
-        .Ret<Buffer_Type>()  // workspace
-        .Attr<int64_t>("top_k")
-        .Attr<int64_t>("dispatch_output_per_expert_alignment")
-        .Attr<int64_t>("topk_idx_dtype")
-        .Attr<JAXX_Scaling_Mode>("scaling_mode"),
-    FFI_CudaGraph_Traits);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(EpCombineGemmFwdHandler, EpCombineGemmFwdFFI,
+                              FFI::Bind()
+                                  .Ctx<FFI_Stream_Type>()
+                                  .Ctx<::xla::ffi::State<EpInstanceState>>()
+                                  .Arg<Buffer_Type>()  // handle_mem
+                                  .Arg<Buffer_Type>()  // act_out [R, F]
+                                  .Arg<Buffer_Type>()  // act_out_scale_inv, swizzled (MXFP8)
+                                  .Arg<Buffer_Type>()  // recv_topk_weights [R] f32 (MXFP8 reads)
+                                  .Arg<Buffer_Type>()  // expert_token_offsets [E+1] i32 (rows)
+                                  .Arg<Buffer_Type>()  // weight [E, H, F]
+                                  .Arg<Buffer_Type>()  // weight_scale_inv, swizzled (MXFP8)
+                                  .Ret<Buffer_Type>()  // expert_out [R, H] bf16
+                                  .Ret<Buffer_Type>()  // result [T, H] bf16
+                                  .Ret<Buffer_Type>()  // workspace
+                                  .Attr<int64_t>("top_k")
+                                  .Attr<int64_t>("dispatch_output_per_expert_alignment")
+                                  .Attr<int64_t>("topk_idx_dtype")
+                                  .Attr<JAXX_Scaling_Mode>("scaling_mode"),
+                              FFI_CudaGraph_Traits);
 
 // Combine backward overlapped with FC2 dgrad + SwiGLU backward, and the FC2 weight gradient.
 // BF16: wgrad_input is the forward act_out; the MXFP8-only outputs are zero-size. MXFP8: the weight
@@ -1383,38 +1366,37 @@ Error_Type EpCombineGemmBwdFFI(
   });
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    EpCombineGemmBwdHandler, EpCombineGemmBwdFFI,
-    FFI::Bind()
-        .Ctx<FFI_Stream_Type>()
-        .Ctx<::xla::ffi::State<EpInstanceState>>()
-        .Arg<Buffer_Type>()  // handle_mem
-        .Arg<Buffer_Type>()  // grad_result [T, H]
-        .Arg<Buffer_Type>()  // grad_result_scale_inv [T, H/32] (MXFP8)
-        .Arg<Buffer_Type>()  // gemm_out [R, 2F] bf16
-        .Arg<Buffer_Type>()  // recv_topk_weights [R] f32
-        .Arg<Buffer_Type>()  // expert_token_offsets [2(E+2)] i32 = [E+2] i64
-        .Arg<Buffer_Type>()  // weight [E, H, F] (MXFP8: columnwise)
-        .Arg<Buffer_Type>()  // weight_scale_inv, swizzled (MXFP8)
-        .Arg<Buffer_Type>()  // wgrad_input = act_out [R, F] (BF16)
-        .Ret<Buffer_Type>()  // grad_expert_out [R, H]
-        .Ret<Buffer_Type>()  // its compact scales (MXFP8)
-        .Ret<Buffer_Type>()  // its columnwise copy (MXFP8)
-        .Ret<Buffer_Type>()  // its swizzled scales (MXFP8)
-        .Ret<Buffer_Type>()  // grad_gemm_out [R, 2F]
-        .Ret<Buffer_Type>()  // its swizzled scales (MXFP8)
-        .Ret<Buffer_Type>()  // its columnwise copy (MXFP8)
-        .Ret<Buffer_Type>()  // its swizzled scales (MXFP8)
-        .Ret<Buffer_Type>()  // grad_recv_topk_weights [R] f32
-        .Ret<Buffer_Type>()  // act columnwise [R, F] (MXFP8)
-        .Ret<Buffer_Type>()  // its swizzled scales (MXFP8)
-        .Ret<Buffer_Type>()  // weight_grad [E, H, F]
-        .Ret<Buffer_Type>()  // workspace
-        .Attr<int64_t>("top_k")
-        .Attr<int64_t>("dispatch_output_per_expert_alignment")
-        .Attr<int64_t>("topk_idx_dtype")
-        .Attr<JAXX_Scaling_Mode>("scaling_mode"),
-    FFI_CudaGraph_Traits);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(EpCombineGemmBwdHandler, EpCombineGemmBwdFFI,
+                              FFI::Bind()
+                                  .Ctx<FFI_Stream_Type>()
+                                  .Ctx<::xla::ffi::State<EpInstanceState>>()
+                                  .Arg<Buffer_Type>()  // handle_mem
+                                  .Arg<Buffer_Type>()  // grad_result [T, H]
+                                  .Arg<Buffer_Type>()  // grad_result_scale_inv [T, H/32] (MXFP8)
+                                  .Arg<Buffer_Type>()  // gemm_out [R, 2F] bf16
+                                  .Arg<Buffer_Type>()  // recv_topk_weights [R] f32
+                                  .Arg<Buffer_Type>()  // expert_token_offsets [E+1] i32 (rows)
+                                  .Arg<Buffer_Type>()  // weight [E, H, F] (MXFP8: columnwise)
+                                  .Arg<Buffer_Type>()  // weight_scale_inv, swizzled (MXFP8)
+                                  .Arg<Buffer_Type>()  // wgrad_input = act_out [R, F] (BF16)
+                                  .Ret<Buffer_Type>()  // grad_expert_out [R, H]
+                                  .Ret<Buffer_Type>()  // its compact scales (MXFP8)
+                                  .Ret<Buffer_Type>()  // its columnwise copy (MXFP8)
+                                  .Ret<Buffer_Type>()  // its swizzled scales (MXFP8)
+                                  .Ret<Buffer_Type>()  // grad_gemm_out [R, 2F]
+                                  .Ret<Buffer_Type>()  // its swizzled scales (MXFP8)
+                                  .Ret<Buffer_Type>()  // its columnwise copy (MXFP8)
+                                  .Ret<Buffer_Type>()  // its swizzled scales (MXFP8)
+                                  .Ret<Buffer_Type>()  // grad_recv_topk_weights [R] f32
+                                  .Ret<Buffer_Type>()  // act columnwise [R, F] (MXFP8)
+                                  .Ret<Buffer_Type>()  // its swizzled scales (MXFP8)
+                                  .Ret<Buffer_Type>()  // weight_grad [E, H, F]
+                                  .Ret<Buffer_Type>()  // workspace
+                                  .Attr<int64_t>("top_k")
+                                  .Attr<int64_t>("dispatch_output_per_expert_alignment")
+                                  .Attr<int64_t>("topk_idx_dtype")
+                                  .Attr<JAXX_Scaling_Mode>("scaling_mode"),
+                              FFI_CudaGraph_Traits);
 
 // FC1 dgrad and the FC1 weight gradient overlapped with the dispatch backward (a combine of
 // gradients). MXFP8: grad_gemm_out comes rowwise + columnwise, the weight columnwise; wgrad_input
@@ -1448,34 +1430,33 @@ Error_Type EpDispatchGemmBwdFFI(
   });
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    EpDispatchGemmBwdHandler, EpDispatchGemmBwdFFI,
-    FFI::Bind()
-        .Ctx<FFI_Stream_Type>()
-        .Ctx<::xla::ffi::State<EpInstanceState>>()
-        .Arg<Buffer_Type>()  // handle_mem
-        .Arg<Buffer_Type>()  // grad_gemm_out [R, 2F]
-        .Arg<Buffer_Type>()  // its swizzled scales (MXFP8)
-        .Arg<Buffer_Type>()  // its columnwise copy (MXFP8)
-        .Arg<Buffer_Type>()  // its swizzled scales (MXFP8)
-        .Arg<Buffer_Type>()  // grad_recv_topk_weights [R] f32
-        .Arg<Buffer_Type>()  // expert_token_offsets [2(E+2)] i32 = [E+2] i64
-        .Arg<Buffer_Type>()  // weight [E, 2F, H] (MXFP8: columnwise)
-        .Arg<Buffer_Type>()  // weight_scale_inv, swizzled (MXFP8)
-        .Arg<Buffer_Type>()  // wgrad_input = recv_tokens [R, H]
-        .Arg<Buffer_Type>()  // recv_scale_inv [R, H/32] (MXFP8)
-        .Ret<Buffer_Type>()  // grad_recv_tokens [R, H] bf16
-        .Ret<Buffer_Type>()  // grad_tokens [T, H] bf16
-        .Ret<Buffer_Type>()  // grad_topk_weights [T, K] f32
-        .Ret<Buffer_Type>()  // weight_grad [E, 2F, H]
-        .Ret<Buffer_Type>()  // recv_tokens columnwise [R, H] (MXFP8)
-        .Ret<Buffer_Type>()  // its swizzled scales (MXFP8)
-        .Ret<Buffer_Type>()  // workspace
-        .Attr<int64_t>("top_k")
-        .Attr<int64_t>("dispatch_output_per_expert_alignment")
-        .Attr<int64_t>("topk_idx_dtype")
-        .Attr<JAXX_Scaling_Mode>("scaling_mode"),
-    FFI_CudaGraph_Traits);
+XLA_FFI_DEFINE_HANDLER_SYMBOL(EpDispatchGemmBwdHandler, EpDispatchGemmBwdFFI,
+                              FFI::Bind()
+                                  .Ctx<FFI_Stream_Type>()
+                                  .Ctx<::xla::ffi::State<EpInstanceState>>()
+                                  .Arg<Buffer_Type>()  // handle_mem
+                                  .Arg<Buffer_Type>()  // grad_gemm_out [R, 2F]
+                                  .Arg<Buffer_Type>()  // its swizzled scales (MXFP8)
+                                  .Arg<Buffer_Type>()  // its columnwise copy (MXFP8)
+                                  .Arg<Buffer_Type>()  // its swizzled scales (MXFP8)
+                                  .Arg<Buffer_Type>()  // grad_recv_topk_weights [R] f32
+                                  .Arg<Buffer_Type>()  // expert_token_offsets [E+1] i32 (rows)
+                                  .Arg<Buffer_Type>()  // weight [E, 2F, H] (MXFP8: columnwise)
+                                  .Arg<Buffer_Type>()  // weight_scale_inv, swizzled (MXFP8)
+                                  .Arg<Buffer_Type>()  // wgrad_input = recv_tokens [R, H]
+                                  .Arg<Buffer_Type>()  // recv_scale_inv [R, H/32] (MXFP8)
+                                  .Ret<Buffer_Type>()  // grad_recv_tokens [R, H] bf16
+                                  .Ret<Buffer_Type>()  // grad_tokens [T, H] bf16
+                                  .Ret<Buffer_Type>()  // grad_topk_weights [T, K] f32
+                                  .Ret<Buffer_Type>()  // weight_grad [E, 2F, H]
+                                  .Ret<Buffer_Type>()  // recv_tokens columnwise [R, H] (MXFP8)
+                                  .Ret<Buffer_Type>()  // its swizzled scales (MXFP8)
+                                  .Ret<Buffer_Type>()  // workspace
+                                  .Attr<int64_t>("top_k")
+                                  .Attr<int64_t>("dispatch_output_per_expert_alignment")
+                                  .Attr<int64_t>("topk_idx_dtype")
+                                  .Attr<JAXX_Scaling_Mode>("scaling_mode"),
+                              FFI_CudaGraph_Traits);
 
 // -- Borrowed-comm path -------------------------------------------------------
 //

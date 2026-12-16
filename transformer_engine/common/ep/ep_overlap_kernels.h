@@ -31,16 +31,17 @@ struct WorkspaceInit {
   Fill fills[kMaxFills];
   int num_fills = 0;
 
-  // The caller's expert_token_offsets [num_experts + 1] int64: expert 0's start (0), then the row
-  // ends. Set to finish the layout and the requant offsets below.
-  int64_t* expert_offsets = nullptr;
+  // The caller's expert_token_offsets [num_experts + 1], int32 or int64 (offsets_int64): expert
+  // 0's start (0), then the row ends. Set to finish the layout and the requant offsets below.
+  void* expert_offsets = nullptr;
+  bool offsets_int64 = true;
   int num_experts = 0;
-  // Optional [num_experts] int64 padded counts. The launch writes the final post-drop num total
-  // recv tokens, expert_offsets[num_experts] = expert_offsets[num_experts - 1] +
-  // padded_counts[num_experts - 1].
-  const int64_t* padded_counts = nullptr;
+  // Optional [num_experts] padded counts, of the dtype of expert_offsets. The launch writes the
+  // final post-drop num total recv tokens, expert_offsets[num_experts] =
+  // expert_offsets[num_experts - 1] + padded_counts[num_experts - 1].
+  const void* padded_counts = nullptr;
   // Optional [num_experts + 1] int64 element offsets of the requant grouped tensor:
-  // expert_offsets * requant_cols.
+  // expert_offsets * requant_cols, in int64 whatever the dtype of expert_offsets.
   int64_t* requant_offsets = nullptr;
   int64_t requant_cols = 0;
 

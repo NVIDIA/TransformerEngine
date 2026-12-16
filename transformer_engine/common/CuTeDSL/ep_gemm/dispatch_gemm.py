@@ -23,8 +23,9 @@ Operands:
     - backward: ``d`` rowwise (``sfd_row`` swizzled) and ``d_col`` columnwise (``sfd_col``), and
       ``h`` [rows,n] columnwise (``sfh_col`` swizzled per expert). Without ``d_col`` or ``h`` in the
       configuration, pass None for it and its scale; it is not written.
-- Both: ``expert_row_ends`` [E] int64, ``alpha`` [E] FP32, ``workspace`` uint8, stream. ``prob``
-  [rows] FP32 is an operand of the BF16 forward and of both backwards.
+- Both: ``expert_row_ends`` [E] int64 (or int32 with ``row_ends_int64`` off), ``alpha`` [E] FP32,
+  ``workspace`` uint8, stream. ``prob`` [rows] FP32 is an operand of the BF16 forward and of both
+  backwards.
 
 Options:
 - ``device_layout``: the forward also waits for the dispatch to write ``expert_row_ends`` and the
@@ -79,6 +80,7 @@ class DispatchGemmConfig(EpGemmConfig):
     h: bool = True  # MXFP8 backward: writes the columnwise h and its scales
     deterministic: bool = False  # backward: dprob in per-N-tile slots instead of atomics
     glu_gate_then_up: bool = False  # gate and up are whole halves of c, not 32-column blocks
+    row_ends_int64: bool = True  # expert_row_ends are int64, else int32
 
     @property
     def glu_layout(self) -> str:
@@ -191,7 +193,7 @@ def _prologue(cfg: DispatchGemmConfig):
     """Kernel, (rows, k, n, experts, num_clusters) and workspace tail fakes shared by a compiler."""
     kernel = build_kernel(cfg)
     dims = (cfg.rows, cfg.k, cfg.n, cfg.num_experts, cfg.num_clusters)
-    tail = tail_fakes(cfg.rows, cfg.num_experts, workspace_layout(cfg)[0])
+    tail = tail_fakes(cfg.rows, cfg.num_experts, workspace_layout(cfg)[0], cfg.row_ends_int64)
     return kernel, dims, tail
 
 

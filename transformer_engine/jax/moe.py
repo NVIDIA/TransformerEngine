@@ -2437,30 +2437,43 @@ def _ep_overlap_recipe(quantizer_sets, dispatch_quantizer):
 
 
 def _ep_overlap_mxfp8_rows(x):
-    """Rowwise MXFP8 with compact scales [rows, cols / 32] of a 2D tensor."""
+    """Rowwise MXFP8 (compact scales) of a 2D tensor, as the overlap calls take tokens and dY."""
     q = QuantizerFactory.create(
         scaling_mode=ScalingMode.MXFP8_1D_SCALING,
         q_dtype=jnp.float8_e4m3fn,
         q_layout=QuantizeLayout.ROWWISE,
     )
-    t = tex.quantize(x, q)
-    rows, cols = x.shape
-    return t.data.reshape(rows, cols), t.scale_inv.reshape(-1)[: rows * cols // 32].reshape(
-        rows, cols // 32
+    return tex.quantize(x, q)
+
+
+def _ep_overlap_mxfp8(data, scale_inv, colwise_data=None, colwise_scale_inv=None):
+    """An overlap call's 2D MXFP8 output [rows, cols] (E4M3 data and E8M0 scales in the layout the
+    call wrote) as the ScaledTensor the next call takes: rowwise, or rowwise and columnwise."""
+    rows, cols = data.shape
+    if colwise_data is None:
+        return ScaledTensorFactory.create_1x(
+            data, scale_inv.reshape(rows, cols // 32), scaling_mode=ScalingMode.MXFP8_1D_SCALING
+        )
+    return ScaledTensorFactory.create_2x(
+        data,
+        scale_inv.reshape(rows, cols // 32),
+        colwise_data,
+        colwise_scale_inv.reshape(rows // 32, cols),
+        scaling_mode=ScalingMode.MXFP8_1D_SCALING,
     )
 
 
-def _ep_overlap_mxfp8_operands(casted, shape):
-    """(row data, row scales, col data, col scales) of a grouped rowwise+columnwise MXFP8 weight
-    [E, m, n] as the overlap calls take them: E4M3 data [E, m, n], flat GEMM-swizzled scales of
-    E * m * n / 32 (the grouped allocation's padding tail is dropped)."""
-    count = math.prod(shape) // 32
-    r, c = casted.rowwise_tensor, casted.colwise_tensor
-    return (
-        r.data.reshape(shape),
-        r.scale_inv.reshape(-1)[:count],
-        c.data.reshape(shape),
-        c.scale_inv.reshape(-1)[:count],
+def _ep_overlap_colwise_weight(data, scale_inv):
+    """The columnwise grouped MXFP8 weight [E, m, n] the forward saved as residuals (data, and its
+    flat GEMM-swizzled scales with the grouped allocation's padding)."""
+    return ScaledTensorFactory.create_1x(
+        data.reshape(-1),
+        scale_inv,
+        scaling_mode=ScalingMode.MXFP8_1D_SCALING,
+        is_colwise=True,
+        flatten_axis=-1,
+        original_shape=data.shape,
+        pre_swizzled=True,
     )
 
 
@@ -2551,7 +2564,7 @@ def _ep_overlap_fwd(
         idx = idx_l.reshape(T, K).astype(jnp.int32)
         tw = w_l.reshape(T, K).astype(jnp.float32)
         if mxfp8:
-            tok_q, tok_s = _ep_overlap_mxfp8_rows(tokens)
+            tok_q = _ep_overlap_mxfp8_rows(tokens)
             fsdp_size = mesh.shape[quant_gather_axis] if quant_gather_axis is not None else 1
             casted_w1 = _prepare_fc1_weight(
                 w1_l,
@@ -2566,15 +2579,12 @@ def _ep_overlap_fwd(
             casted_w2 = tex.grouped_quantize(w2_l, quantizer_sets[1].kernel, flatten_axis=-1)
             if quant_gather_axis is not None:
                 casted_w2 = _gather_quantized_weight(casted_w2, quant_gather_axis, fsdp_size, 0)
-            E_loc = w1_l.shape[0] * fsdp_size
-            w1_q, w1_s, w1_c, w1_cs = _ep_overlap_mxfp8_operands(
-                casted_w1, (E_loc,) + tuple(w1_l.shape[1:])
-            )
-            w2_q, w2_s, w2_c, w2_cs = _ep_overlap_mxfp8_operands(
-                casted_w2, (E_loc,) + tuple(w2_l.shape[1:])
-            )
-            # The backward reads both weights columnwise: keep those as the weight residuals.
-            weight_res = (w1_c, w1_cs, w2_c, w2_cs)
+            # The backward reads both weights columnwise: keep those (data, padded swizzled
+            # scales) as the weight residuals.
+            weight_res = ()
+            for casted in (casted_w1, casted_w2):
+                col = casted.colwise_tensor
+                weight_res += (col.data.reshape(col.original_shape), col.scale_inv)
             (
                 recv_tokens,
                 recv_scale,
@@ -2587,28 +2597,17 @@ def _ep_overlap_fwd(
                 total,
                 handle_mem,
             ) = tex_ep_overlap.ep_dispatch_gemm_fwd(
-                idx,
-                tok_q,
-                tw,
-                w1_q,
-                recv_capacity=recv_pr,
-                alignment=align,
-                tokens_scale_inv=tok_s,
-                w1_scale_inv=w1_s,
-                scaling_mode=ScalingMode.MXFP8_1D_SCALING,
+                idx, tok_q, tw, casted_w1, recv_capacity=recv_pr, alignment=align
             )
             out = tex_ep_overlap.ep_combine_gemm_fwd(
                 handle_mem,
-                act_q,
+                _ep_overlap_mxfp8(act_q, act_s),
                 recv_w,
                 offsets,
-                w2_q,
+                casted_w2,
                 num_tokens=T,
                 top_k=K,
                 alignment=align,
-                act_out_scale_inv=act_s,
-                w2_scale_inv=w2_s,
-                scaling_mode=ScalingMode.MXFP8_1D_SCALING,
             ).astype(x_l.dtype)
             # The MXFP8 backward recomputes the activation; keep the received rows' scales instead.
             act_out = recv_scale
@@ -2685,37 +2684,27 @@ def _ep_overlap_bwd(
         dy = dy_l.reshape(T, H)
         if mxfp8:
             # ao holds the received rows' compact scales (see _ep_overlap_fwd).
-            dy_q, dy_s = _ep_overlap_mxfp8_rows(dy)
             w1_c, w1_cs, w2_c, w2_cs = ws  # columnwise MXFP8 weights saved by the forward
             ggo, ggo_s, ggo_c, ggo_cs, grad_recv_w, d_w2 = tex_ep_overlap.ep_combine_gemm_bwd(
                 hm,
-                dy_q,
+                _ep_overlap_mxfp8_rows(dy),
                 go,
                 rw,
                 offs,
-                w2_c,
+                _ep_overlap_colwise_weight(w2_c, w2_cs),
                 top_k=K,
                 alignment=align,
-                dy_scale_inv=dy_s,
-                w2_scale_inv=w2_cs,
-                scaling_mode=ScalingMode.MXFP8_1D_SCALING,
             )
             grad_tokens, grad_topk, d_w1 = tex_ep_overlap.ep_dispatch_gemm_bwd(
                 hm,
-                ggo,
+                _ep_overlap_mxfp8(ggo, ggo_s, ggo_c, ggo_cs),
                 grad_recv_w,
                 offs,
-                w1_c,
-                rt,
+                _ep_overlap_colwise_weight(w1_c, w1_cs),
+                _ep_overlap_mxfp8(rt, ao),
                 num_tokens=T,
                 top_k=K,
                 alignment=align,
-                grad_gemm_out_scale_inv=ggo_s,
-                grad_gemm_out_col=ggo_c,
-                grad_gemm_out_col_scale_inv=ggo_cs,
-                w1_scale_inv=w1_cs,
-                recv_scale_inv=ao,
-                scaling_mode=ScalingMode.MXFP8_1D_SCALING,
             )
         else:
             w1_l, w2_l = ws
@@ -3085,7 +3074,6 @@ def moe(
 
         use_ep_overlap = _EP_OVERLAP_OFF
         if enable_ep_overlap:
-            tex_ep_overlap.check_ep_overlap_sms_env()
             overlap_errors = _ep_overlap_errors(
                 x,
                 router_info,
