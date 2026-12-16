@@ -714,8 +714,10 @@ class MultiheadAttention(torch.nn.Module):
                       including updates that turn both projections off. All ranks must use
                       matching inputs and gradient routes. Keep choices fixed for recomputation.
                       With both off, attention uses its native CP path.
-                      Fusion requires mega_up, SM100, bias-free BF16, TP1, zero dropout and
-                      dual-chunk A2A on 2, 4 or 8 ranks.
+                      Fusion requires packed QKV (fuse_qkv_params=True), interleaved GQA,
+                      mega_up, CUDA compute capability 10.x, bias-free BF16, TP1, zero dropout
+                      and dual-chunk A2A on 2, 4 or 8 ranks. A disabled projection calls its
+                      native module and hooks. An enabled projection bypasses its module hooks.
         max_local_tokens : optional int
                       Fixed local token capacity shared by this group's layers. Set a positive
                       size before or when first enabling fusion. Workspaces allocate on first
@@ -1064,7 +1066,10 @@ class MultiheadAttention(torch.nn.Module):
         if self.attention_type == "self":
             # Attention heads [sq, b, h] --> [sq, b, ng * (np/ng + 2) * hn]
             qkv = self.layernorm_qkv if self.input_layernorm else self.qkv
-            if projection_cp_fusion_plan is not None:
+            if (
+                projection_cp_fusion_plan is not None
+                and projection_cp_fusion_plan.qkv_proj is not None
+            ):
                 rows = projection_cp_fusion_plan.local_rows(hidden_states)
                 if self.input_layernorm:
                     mixed_x_layer, normalized = projection_ops.layernorm_linear_with_cp_a2a(
@@ -1076,7 +1081,6 @@ class MultiheadAttention(torch.nn.Module):
                     mixed_x_layer = projection_ops.linear_with_cp_a2a(
                         qkv, rows, projection_cp_fusion_plan.qkv_proj
                     )
-                mixed_x_layer = projection_cp_fusion_plan.to_attention_order(mixed_x_layer)
             else:
                 mixed_x_layer = qkv(
                     hidden_states,
@@ -1085,6 +1089,13 @@ class MultiheadAttention(torch.nn.Module):
                 )
                 if self.input_layernorm and self.return_layernorm_output:
                     mixed_x_layer, layernorm_output = mixed_x_layer
+
+                if projection_cp_fusion_plan is not None:
+                    mixed_x_layer = projection_cp_fusion_plan.exchange_native_qkv(
+                        mixed_x_layer, self.qkv_weight_interleaved
+                    )
+            if projection_cp_fusion_plan is not None:
+                mixed_x_layer = projection_cp_fusion_plan.to_attention_order(mixed_x_layer)
 
             # The exchanged projection contains complete KV groups (queries, K, V) for this rank.
             local_gqa_groups = self.num_gqa_groups_per_partition // (
@@ -1366,13 +1377,15 @@ class MultiheadAttention(torch.nn.Module):
         # ===================
         # Output. [sq, b, h]
         # ===================
-        if projection_cp_fusion_plan is not None:
+        if projection_cp_fusion_plan is not None and projection_cp_fusion_plan.out_proj is not None:
             attention_output = projection_ops.linear_with_cp_a2a(
                 self.proj, context_layer, projection_cp_fusion_plan.out_proj
             )
             attention_output = projection_cp_fusion_plan.restore_output(attention_output)
             attention_bias = None
         else:
+            if projection_cp_fusion_plan is not None:
+                context_layer = projection_cp_fusion_plan.native_output_input(context_layer)
             projection_output = self.proj(
                 context_layer, is_first_microbatch=is_first_microbatch, fp8_grad=proj_fp8_grad
             )

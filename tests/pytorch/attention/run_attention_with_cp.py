@@ -8,7 +8,7 @@ import os
 import sys
 import time
 import logging
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import torch
 import torch.distributed as dist
 from transformer_engine.pytorch.attention.dot_product_attention.context_parallel import (
@@ -1395,7 +1395,7 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
     with torch.inference_mode():
         inference = prepare_projection_cp_fusion(mha, x, **plan_args)
     assert not inference.to_sequence.is_inference() and not inference.to_rank.is_inference()
-    assert first.qkv_proj.runtime is None and first.out_proj.runtime.max_rows == capacity
+    assert first.qkv_proj is None and first.out_proj.runtime.max_rows == capacity
     assert implementation._RUNTIMES[group] == [None, first.out_proj.runtime]
     # Enabling QKV later must use the group's established row capacity.
     with pytest.raises(ValueError, match="configured capacity"):
@@ -1418,7 +1418,7 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
     )
     with patch.object(dist, "all_gather_object", wraps=dist.all_gather_object) as gathers:
         other = prepare_projection_cp_fusion(other_mha, x, **plan_args)
-        assert other.qkv_proj.validate_group and other.qkv_proj.runtime is None
+        assert other.out_proj.validate_group and other.qkv_proj is None
         assert both.qkv_proj.runtime is not None and gathers.call_count == 0
 
     _set_projection_fusion(mha, fuse_qkv_proj=True, fuse_out_proj=True)
@@ -1761,9 +1761,29 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                                 fuse_qkv_proj=bool(mask & _FusedProjections.QKV),
                                 fuse_out_proj=bool(mask & _FusedProjections.OUT),
                             )
-                        ref_out = reference(xr, rotary_pos_emb=rope, **metadata)
-                        with patch.dict(sys.modules, mega_up=None) if not mask else nullcontext():
-                            out = candidate(xc, rotary_pos_emb=rope, **metadata)
+                        calls = []
+
+                        def scale_native_input(module, args):
+                            calls.append(module)
+                            return (args[0] * 0.5, *args[1:])
+
+                        mixed = mask in (_FusedProjections.QKV, _FusedProjections.OUT)
+                        leg = "proj" if mask == _FusedProjections.QKV else "layernorm_qkv"
+                        with ExitStack() as stack:
+                            if mixed:
+                                for model in (reference, candidate):
+                                    stack.enter_context(
+                                        getattr(model, leg).register_forward_pre_hook(
+                                            scale_native_input
+                                        )
+                                    )
+                            ref_out = reference(xr, rotary_pos_emb=rope, **metadata)
+                            with (
+                                patch.dict(sys.modules, mega_up=None) if not mask else nullcontext()
+                            ):
+                                out = candidate(xc, rotary_pos_emb=rope, **metadata)
+                        if mixed:
+                            assert calls == [getattr(reference, leg), getattr(candidate, leg)]
                         if test_sites:
                             assert out[1] is ref_out[1] is None
                         (yr, zr), (yc, zc) = (ref_out[0], ref_out[-1]), (out[0], out[-1])

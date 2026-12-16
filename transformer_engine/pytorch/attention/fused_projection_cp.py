@@ -13,7 +13,7 @@ A _ProjectionCPFusionPlan holds one forward's qkv_proj and out_proj runners,
 token-order maps and THD boundaries. MHA reorders exchanged QKV into sequence order
 for RoPE and attention. CP attention returns its output in rank order for out_proj.
 An enabled projection fuses GEMM and all-to-all in both directions. A disabled
-projection runs them separately while the other projection is enabled.
+projection uses its native module and a separate differentiable all-to-all.
 
 Each rank allocates the group's QKV and output workspaces as needed and reuses them
 across compatible layers. Each _Projection call saves its runner and operands for
@@ -23,6 +23,7 @@ on QKV, _LocalNorm saves the local input, gamma and statistics for its backward.
 
 import torch
 import torch.distributed as dist
+from torch.distributed.nn.functional import all_to_all_single
 import transformer_engine_torch as tex
 
 from transformer_engine.pytorch.distributed_weight import is_distributed_weight
@@ -160,12 +161,23 @@ def _linear_supported(linear):
     )
 
 
+def _exchange(x, group, cp, to_heads):
+    """Exchange local tokens for local heads, or restore local tokens in the inverse direction."""
+    rows, width = x.shape
+    if to_heads:
+        send = x.reshape(rows, cp, width // cp).transpose(0, 1).contiguous()
+    else:
+        send = x.contiguous().view(cp, rows // cp, width)
+    recv = torch.empty_like(send)
+    recv = all_to_all_single(recv, send, group=group)
+    return recv.flatten(0, 1) if to_heads else recv.transpose(0, 1).reshape(rows // cp, cp * width)
+
+
 class _ProjectionCPFusionRunner:
     """Run one projection using the choices captured by its forward graph.
 
     Peer runs GEMM then A2A for QKV forward and output input gradient.
     Pull runs A2A then GEMM for output forward and QKV input gradient.
-    Disabled projections run TE GEMM and all-to-all separately.
     """
 
     def __init__(
@@ -235,32 +247,6 @@ class _ProjectionCPFusionRunner:
         )
         return y.reshape(-1, n), pull.materialized_input
 
-    def _exchange(self, x, to_heads):
-        # to_heads exchanges local tokens with all features for global tokens with local heads.
-        # The opposite direction restores local tokens.
-        rows, width = x.shape
-        p = self.cp
-        if to_heads:
-            send = x.reshape(rows, p, width // p).transpose(0, 1).contiguous()
-        else:
-            send = x.contiguous().view(p, rows // p, width)
-        recv = torch.empty_like(send)
-        dist.all_to_all_single(recv, send, group=self.group)
-        return (
-            recv.flatten(0, 1) if to_heads else recv.transpose(0, 1).reshape(rows // p, p * width)
-        )
-
-    def _split(self, weight, x, *, to_heads, grad):
-        operand = x.contiguous() if to_heads else self._exchange(x, False)
-        y, *_ = general_gemm(
-            weight,
-            operand,
-            out_dtype=x.dtype,
-            layout="NN" if grad else "TN",
-            grad=grad,
-        )
-        return (self._exchange(y, True) if to_heads else y), operand
-
     def _pack_qkv_rows(self, weight):
         if self.interleave_heads is None:
             return weight
@@ -272,8 +258,6 @@ class _ProjectionCPFusionRunner:
         n, k = weight.shape
         d, p = self.head_dim, self.cp
         weight = self._pack_qkv_rows(weight)
-        if self.runtime is None:
-            return self._split(weight.contiguous(), x, to_heads=self.is_qkv, grad=False)
         if self.is_qkv:
             from mega_up import peer_write_gemm_thd, prepare_peer_write_gemm_thd
 
@@ -330,19 +314,14 @@ class _ProjectionCPFusionRunner:
         """Return the input gradient and the rows needed for the weight gradient."""
         if self.is_qkv and not need_dx:
             # Wgrad-only needs the inverse exchange, not an otherwise unused GEMM.
-            return None, self._exchange(dy, False)
+            return None, _exchange(dy, self.group, self.cp, False)
         weight = self._pack_qkv_rows(weight)
-        if self.runtime is None:
-            dx, materialized_dy = self._split(
-                weight.contiguous(), dy, to_heads=not self.is_qkv, grad=True
-            )
-        elif self.is_qkv:
+        if self.is_qkv:
             dx, materialized_dy = self._pull(weight.detach().t().contiguous(), dy)
         else:
-            return self._peer_dgrad(weight, dy), dy
-        if self.is_qkv and self.validate_group and self.validation_state is not None:
-            # QKV dgrad finishes an ordinary full backward, including when this site is split.
-            # A frozen input skips this point. A partial backward may reach it after fewer sites.
+            dx, materialized_dy = self._peer_dgrad(weight, dy), dy
+        if self.validate_group and self.validation_state is not None:
+            # Only the last fused projection in backward owns the readiness signal.
             self.validation_state["ready"] = True
         return dx, materialized_dy
 
@@ -373,7 +352,6 @@ class _ProjectionCPFusionPlan:
         self.format, self.cu = mha.qkv_format, cu
         self.batch, self.sequence, self.cp = batch, sequence, cp
         self.d = mha.hidden_size_per_attention_head
-        self.hidden = mha.proj.out_features
         self.qkv_width = mha.hidden_size_q + 2 * mha.hidden_size_kv
         qkv_runtime, out_runtime = runtimes
         peer_cache = None
@@ -382,24 +360,34 @@ class _ProjectionCPFusionPlan:
             if peer_cache is None:
                 peer_cache = {}
                 object.__setattr__(mha, "_megaup_peer_binding", peer_cache)
-        self.qkv_proj = _ProjectionCPFusionRunner(
-            qkv_runtime,
-            True,
-            self.d,
-            None if mha.qkv_weight_interleaved else mha.num_attention_heads,
-            validate,
-            contract,
-            peer_cache,
-            group=mha.core_attention.cp_group,
-            cp=cp,
+        self.group = mha.core_attention.cp_group
+        self.qkv_proj = (
+            None
+            if qkv_runtime is None
+            else _ProjectionCPFusionRunner(
+                qkv_runtime,
+                True,
+                self.d,
+                None if mha.qkv_weight_interleaved else mha.num_attention_heads,
+                validate,
+                contract,
+                peer_cache,
+                group=mha.core_attention.cp_group,
+                cp=cp,
+            )
         )
-        self.out_proj = _ProjectionCPFusionRunner(
-            out_runtime,
-            False,
-            self.d,
-            validate_group=validate,
-            group=mha.core_attention.cp_group,
-            cp=cp,
+        self.out_proj = (
+            None
+            if out_runtime is None
+            else _ProjectionCPFusionRunner(
+                out_runtime,
+                False,
+                self.d,
+                validate_group=validate,
+                validation_state=contract if qkv_runtime is None else None,
+                group=self.group,
+                cp=cp,
+            )
         )
         self.to_sequence = self.to_rank = None
         if self.format != "thd":
@@ -425,7 +413,7 @@ class _ProjectionCPFusionPlan:
         """Flatten this rank's tokens in the projection's input order."""
         if self.format == "sbhd":
             x = x.transpose(0, 1)
-        return x.contiguous().view(-1, self.hidden)
+        return x.contiguous().view(-1, x.shape[-1])
 
     def to_attention_order(self, raw):
         """Order the exchanged QKV rows for attention and rotary embeddings."""
@@ -439,11 +427,22 @@ class _ProjectionCPFusionPlan:
             shape = shape[::-1]
         return raw.index_select(0, self.to_sequence).view(*shape, width)
 
+    def exchange_native_qkv(self, projected, interleaved):
+        """Exchange native QKV activations with complete head groups on each rank."""
+        rows = self.local_rows(projected)
+        if not interleaved:
+            rows = rows.view(rows.shape[0], 3, -1, self.d).transpose(1, 2).reshape_as(rows)
+        return _exchange(rows, self.group, self.cp, True)
+
+    def native_output_input(self, context):
+        """Gather full-width local tokens in the native output projection's input shape."""
+        return self.restore_output(_exchange(context, self.group, self.cp, False))
+
     def restore_output(self, x):
         """Restore local output rows to the model layout."""
         if self.format == "thd":
             return x
-        out = x.view(self.batch, self.sequence, self.hidden)
+        out = x.view(self.batch, self.sequence, x.shape[-1])
         return out.transpose(0, 1).contiguous() if self.format == "sbhd" else out
 
 
