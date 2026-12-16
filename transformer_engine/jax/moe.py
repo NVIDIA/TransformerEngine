@@ -40,6 +40,7 @@ stateful recipes follow the same update semantics as the other TE MLPs.
 """
 
 import math
+import os
 import warnings
 from dataclasses import replace
 from functools import partial
@@ -515,7 +516,7 @@ def _prepare_moe_input(
 # MoE invocation. NCCL EP permits a smaller token count than the bootstrap
 # maximum, but the dispatch receive capacity itself must match exactly.
 
-_te_ep_bootstrap_signature: Optional[Tuple[int, int, int, int, int]] = None
+_te_ep_bootstrap_signature: Optional[Tuple[int, int, int, int, int, Any]] = None
 
 
 def record_ep_bootstrap_signature_for_moe(
@@ -524,6 +525,7 @@ def record_ep_bootstrap_signature_for_moe(
     recv_capacity_per_rank: int,
     hidden_dim: int,
     ep_size: int,
+    max_token_dtype: Any = jnp.bfloat16,
 ) -> None:
     """Record the params passed to ``ep_bootstrap`` so the per-call check
     in ``_moe_fwd_rule`` can verify compatibility. Call this once per
@@ -536,6 +538,37 @@ def record_ep_bootstrap_signature_for_moe(
         recv_capacity_per_rank,
         hidden_dim,
         ep_size,
+        jnp.dtype(max_token_dtype),
+    )
+
+
+_nondeterministic_remat_warned = False
+
+
+def _ep_dispatch_deterministic(cfg) -> bool:
+    """Effective EP dispatch mode: a user-set NCCL_EP_DETERMINISTIC overrides the bootstrap arg."""
+    env = os.environ.get("NCCL_EP_DETERMINISTIC")
+    if env is not None:
+        return env.strip().lower() in ("1", "on", "true")
+    return cfg.deterministic
+
+
+def _warn_if_nondeterministic_remat(*checkpoint_names) -> None:
+    """Warn once per process when checkpoint names are set on a non-deterministic EP group."""
+    global _nondeterministic_remat_warned
+    if _nondeterministic_remat_warned or all(name is None for name in checkpoint_names):
+        return
+    cfg = tex.ep._ep_config
+    if cfg is None or cfg.ep_size == 1 or _ep_dispatch_deterministic(cfg):
+        return
+    _nondeterministic_remat_warned = True
+    warnings.warn(
+        "EP dispatch is non-deterministic (ep_bootstrap(deterministic=False) or"
+        " NCCL_EP_DETERMINISTIC=0). Under a selective remat policy, the recomputed dispatch rows"
+        " may not match saved tensors, giving wrong gradients. Use deterministic mode with"
+        " selective remat.",
+        UserWarning,
+        stacklevel=3,
     )
 
 
@@ -545,6 +578,7 @@ def _te_ep_assert_compatible_bootstrap(
     recv_capacity_per_rank: int,
     hidden_dim: int,
     ep_size: int,
+    token_dtype: Any,
 ) -> None:
     """Verify a prior eager ``ep_bootstrap`` is compatible with this call."""
     if _te_ep_bootstrap_signature is None:
@@ -555,7 +589,15 @@ def _te_ep_assert_compatible_bootstrap(
             " transformer_engine.jax.moe.record_ep_bootstrap_signature_for_moe(...)"
             " with the same params, before invoking moe()."
         )
-    b_num_experts, b_max_tpr, b_recv_pr, b_hidden, b_ep_size = _te_ep_bootstrap_signature
+    b_num_experts, b_max_tpr, b_recv_pr, b_hidden, b_ep_size, b_token_dtype = (
+        _te_ep_bootstrap_signature
+    )
+    if jnp.dtype(token_dtype).itemsize > b_token_dtype.itemsize:
+        raise ValueError(
+            f"moe() token dtype {jnp.dtype(token_dtype)} is wider than the EP group's"
+            f" bootstrap max_token_dtype={b_token_dtype}; pass a wider max_token_dtype to"
+            " ep_bootstrap and record_ep_bootstrap_signature_for_moe."
+        )
     # EP=1 sizes its own receive buffer, so the bootstrap capacity does not apply.
     capacity_fits = ep_size == 1 or recv_capacity_per_rank <= b_recv_pr
     if (
@@ -1514,6 +1556,7 @@ def _moe_fwd_rule(
             recv_capacity_per_rank=recv_pr,
             hidden_dim=H,
             ep_size=num_ep,
+            token_dtype=x.dtype,
         )
 
         if not data_parallelism_axes:
@@ -1548,11 +1591,17 @@ def _moe_fwd_rule(
             # raises NotImplementedError for any other dtype). Keeping logits in
             # the activation dtype (e.g. bf16) lets sigmoid / softmax / topk
             # accumulate at low precision and silently produce NaNs on tokens
-            # whose normalised weights underflow. Cast to fp32 here to stay in
-            # the validated regime.
+            # whose normalised weights underflow. Accumulate and output logits
+            # in fp32 here to stay in the validated regime and avoid bf16
+            # truncation / split-K partial-sum drift on near-tied experts.
             gate_kernel_cast = router.gate_kernel.astype(x.dtype)
-            gate_logits = jnp.einsum("bsh,he->bse", x, gate_kernel_cast)
-            logits_2d = gate_logits.reshape(-1, num_experts).astype(jnp.float32)
+            gate_logits = jnp.einsum(
+                "bsh,he->bse",
+                x,
+                gate_kernel_cast,
+                preferred_element_type=jnp.float32,
+            )
+            logits_2d = gate_logits.reshape(-1, num_experts)
 
             # ---------------- Routing (global view) ----------------
             # The fused top-k primitive takes an empty shape-(0,) tensor as "no bias".
@@ -2369,6 +2418,9 @@ def moe(
         raise ValueError("SiTU requires use_cudnn_fusion=True")
     mesh_resource, quant_before_fsdp_ag = _resolve_moe_mesh_resource(
         mesh_resource, quant_before_fsdp_ag
+    )
+    _warn_if_nondeterministic_remat(
+        wi_0_checkpoint_name, wi_1_checkpoint_name, wo_checkpoint_name, dispatch_checkpoint_name
     )
     original_shape = x.shape
     if x.ndim not in (2, 3):

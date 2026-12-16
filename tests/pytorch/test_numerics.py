@@ -49,9 +49,19 @@ from transformer_engine.pytorch.distributed import (
     in_fp8_activation_recompute_phase,
 )
 from transformer_engine.pytorch.cpp_extensions import general_gemm
+from transformer_engine.pytorch.module import (
+    layernorm_linear as layernorm_linear_impl,
+    linear as linear_impl,
+)
 from transformer_engine.common import recipe
 from transformer_engine.pytorch import DType
-from utils import ModelConfig, recipe_id, reset_rng_states, skip_unsupported_backward_override
+from utils import (
+    ModelConfig,
+    dtype_tols,
+    recipe_id,
+    reset_rng_states,
+    skip_unsupported_backward_override,
+)
 
 # Only run FP8 tests on supported devices.
 fp8_available, reason_for_no_fp8 = is_fp8_available(return_reason=True)
@@ -2221,6 +2231,113 @@ def test_layernorm_linear_accuracy_delay_wgrad_compute(
     # Shoule be bit-wise match
     for i, (o, o_ref) in enumerate(zip(te_outputs, te_outputs_ref)):
         torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", param_types)
+@pytest.mark.parametrize("recipe", fp8_recipes + [None], ids=recipe_id)
+@pytest.mark.parametrize(
+    "module_type,normalization,zero_centered_gamma",
+    [
+        ("Linear", None, False),
+        ("LayerNormLinear", "LayerNorm", False),
+        ("LayerNormLinear", "RMSNorm", False),
+        ("LayerNormLinear", "RMSNorm", True),
+    ],
+    ids=["Linear", "LayerNorm", "RMSNorm", "RMSNorm-zero_centered_gamma"],
+)
+def test_return_input_accuracy(
+    dtype, recipe, module_type, normalization, zero_centered_gamma, monkeypatch
+):
+    """Using the returned input instead of the input gives the same gradients"""
+    config = model_configs["small"]
+    fp8 = recipe is not None
+    if fp8 and recipe.nvfp4() and dtype not in get_nvfp4_inp_supported_dtypes(recipe, dtype):
+        pytest.skip(
+            f"Input dtype {dtype} not supported for NVFP4 Recipe {recipe.__class__.__name__}"
+        )
+    skip_unsupported_backward_override(
+        "linear" if module_type == "Linear" else "layernorm_linear",
+        recipe,
+        getattr(recipe, "backward_override", None),
+    )
+
+    def make_module(return_input):
+        if module_type == "Linear":
+            return Linear(
+                config.hidden_size,
+                4 * config.hidden_size,
+                params_dtype=dtype,
+                device="cuda",
+                return_input=return_input,
+            )
+        return LayerNormLinear(
+            config.hidden_size,
+            4 * config.hidden_size,
+            config.eps,
+            normalization=normalization,
+            zero_centered_gamma=zero_centered_gamma,
+            params_dtype=dtype,
+            device="cuda",
+            return_input=return_input,
+        )
+
+    module_ref = make_module(return_input=False)
+    module = make_module(return_input=True)
+    with torch.no_grad():
+        for param, param_ref in zip(module.parameters(), module_ref.parameters()):
+            param.copy_(param_ref)
+
+    # Record the kernel calls that add the returned input's gradient
+    fused_calls = []
+    if module_type == "Linear":
+        general_gemm_ = linear_impl.general_gemm
+
+        def checked_gemm(*args, **kwargs):
+            if kwargs.get("C") is not None:
+                fused_calls.append("dgrad GEMM")
+            return general_gemm_(*args, **kwargs)
+
+        monkeypatch.setattr(linear_impl, "general_gemm", checked_gemm)
+    elif normalization == "RMSNorm":
+        rmsnorm_bwd_add_ = layernorm_linear_impl.tex.rmsnorm_bwd_add
+
+        def checked_rmsnorm_bwd_add(*args, **kwargs):
+            fused_calls.append("rmsnorm_bwd_add")
+            return rmsnorm_bwd_add_(*args, **kwargs)
+
+        monkeypatch.setattr(layernorm_linear_impl.tex, "rmsnorm_bwd_add", checked_rmsnorm_bwd_add)
+
+    reset_rng_states()
+    shape = (config.max_seqlen_q, 2, config.hidden_size)
+    x_ref = torch.randn(shape, dtype=dtype, device="cuda", requires_grad=True)
+    x = x_ref.detach().clone().requires_grad_()
+    dy = torch.randn((*shape[:-1], 4 * config.hidden_size), dtype=dtype, device="cuda")
+    dx_other = torch.randn(shape, dtype=dtype, device="cuda")
+
+    # The input has a second consumer whose gradient is dx_other
+    FP8GlobalStateManager.reset()
+    with autocast(enabled=fp8, recipe=recipe):
+        y_ref = module_ref(x_ref)
+    ((y_ref * dy).sum() + (x_ref * dx_other).sum()).backward()
+
+    FP8GlobalStateManager.reset()
+    with autocast(enabled=fp8, recipe=recipe):
+        y, x_returned = module(x)
+    ((y * dy).sum() + (x_returned * dx_other).sum()).backward()
+
+    if not NVTE_TEST_NVINSPECT_ENABLED and (module_type == "Linear" or normalization == "RMSNorm"):
+        assert fused_calls, "The returned input's gradient was not added by a fused kernel"
+    torch.testing.assert_close(x_returned, x, rtol=0, atol=0)
+    torch.testing.assert_close(y, y_ref, rtol=0, atol=0)
+    for param, param_ref in zip(module.parameters(), module_ref.parameters()):
+        torch.testing.assert_close(param.grad, param_ref.grad, **dtype_tols(dtype))
+
+    # A fused kernel rounds the sum once, while autograd first rounds the
+    # module's own input gradient, so allow rounding errors at its magnitude
+    dgrad_magnitude = (x_ref.grad.float() - dx_other.float()).abs().max().item()
+    tols = dtype_tols(dtype)
+    tols["atol"] = max(tols["atol"], 2 * torch.finfo(dtype).eps * dgrad_magnitude)
+    torch.testing.assert_close(x.grad, x_ref.grad, **tols)
 
 
 @pytest.mark.parametrize("dtype", param_types)

@@ -731,7 +731,7 @@ same static capacity to ``ep_bootstrap``.
         dispatch returns it as arrays and the caller passes them on to combine.
 
         * ``ep_bootstrap(world_size, rank, num_experts, max_tokens_per_rank,
-          recv_capacity_per_rank, hidden_dim, ...)`` initializes the EP group
+          recv_capacity_per_rank, hidden_dim, ..., num_topk=0)`` initializes the EP group
           once per process. It runs inside the active ``Mesh`` and reads the EP
           axis (and the data-parallel axes) from ``MeshResource``. Multiple local
           devices per process require TE's support for borrowing the XLA NCCL
