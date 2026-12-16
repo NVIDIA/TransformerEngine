@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -194,17 +195,25 @@ struct EpDispatchGemmConfig {
   // The GLU gate and up are whole halves of the GEMM output instead of alternating 32-column
   // blocks.
   bool glu_gate_then_up = false;
+  float swiglu_limit = 0.0f;
+  int activation = 0;
+  bool probability_in_fc2 = false;
 
   // In the parameter order of the get_ep_* function of CuTeDSL/ep_gemm/dispatch_gemm.py.
   auto args() const {
-    return std::make_tuple(static_cast<int64_t>(rows), static_cast<int64_t>(k),
-                           static_cast<int64_t>(n), static_cast<int64_t>(num_experts), num_clusters,
-                           backward, static_cast<int64_t>(scaling_mode),
-                           static_cast<int64_t>(token_alignment), device_layout, d_col, h,
-                           deterministic, glu_gate_then_up);
+    return std::make_tuple(
+        static_cast<int64_t>(rows), static_cast<int64_t>(k), static_cast<int64_t>(n),
+        static_cast<int64_t>(num_experts), num_clusters, backward,
+        static_cast<int64_t>(scaling_mode), static_cast<int64_t>(token_alignment), device_layout,
+        d_col, h, deterministic, glu_gate_then_up, swiglu_limit, activation, probability_in_fc2);
   }
 
-  std::string to_key() const { return config_key("ep_dispatch_gemm", args()); }
+  std::string to_key() const {
+    // std::to_string rounds floating-point arguments; retain every clamp bit in the cache key.
+    uint32_t limit_bits;
+    std::memcpy(&limit_bits, &swiglu_limit, sizeof(limit_bits));
+    return config_key("ep_dispatch_gemm", args()) + "_limit" + std::to_string(limit_bits);
+  }
 
   bool retrieve_func_from_python(const std::string &fn_name) const {
     return retrieve_from_python(*this, fn_name);

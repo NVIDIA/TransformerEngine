@@ -379,6 +379,7 @@ def test_ep_gemm_config_field_order():
         dispatch_gemm.DispatchGemmConfig: [
             "rows", "k", "n", "num_experts", "num_clusters", "backward", "scaling_mode",
             "token_alignment", "device_layout", "d_col", "h", "deterministic", "glu_gate_then_up",
+            "swiglu_limit", "activation", "probability_in_fc2",
         ],
         combine_gemm.CombineGemmConfig: [
             "rows", "k", "n", "num_experts", "num_clusters", "n_chunk", "dependents_at_entry",
@@ -404,3 +405,196 @@ def test_ep_gemm_requires_cudnn_frontend(monkeypatch, supported):
     else:
         with pytest.raises(ImportError, match="nvidia-cudnn-frontend"):
             common.require_cudnn_frontend()
+
+
+@pytest.mark.parametrize("gate_then_up", [False, True])
+@requires_kernels
+def test_bf16_clamped_swiglu_v41_forward(gate_then_up):
+    """V4.1 widths: fused activation uses FP32 gate/up, including saturation."""
+    hidden, ffn, experts, rows = 5120, 2304, 3, 3 * TILE
+    cfg = dispatch_gemm.DispatchGemmConfig(
+        rows,
+        hidden,
+        2 * ffn,
+        experts,
+        8,
+        glu_gate_then_up=gate_then_up,
+        swiglu_limit=10.0,
+    )
+    gen = torch.Generator(device="cuda").manual_seed(310)
+    a = torch.randn(rows, hidden, generator=gen, device="cuda").bfloat16()
+    b = (
+        torch.randn(experts, 2 * ffn, hidden, generator=gen, device="cuda") * (7 / hidden**0.5)
+    ).bfloat16()
+    c = torch.zeros(rows, 2 * ffn, dtype=torch.bfloat16, device="cuda")
+    d = torch.zeros(rows, ffn, dtype=torch.bfloat16, device="cuda")
+    # The middle expert is empty, and the last capacity tile is outside all experts.
+    ends = torch.tensor([TILE, TILE, 2 * TILE], dtype=torch.int64, device="cuda")
+    alpha = torch.ones(experts, device="cuda")
+    prob = torch.ones(rows, device="cuda")
+    _launch_bf16_dispatch_test(cfg, a, b, c, d, ends, alpha, prob)
+    used = 2 * TILE
+    # BF16 operands are exactly representable in FP32. Use double for the independent dot.
+    raw = torch.cat(
+        [a[:TILE].double() @ b[0].double().T, a[TILE:used].double() @ b[2].double().T]
+    ).float()
+    torch.testing.assert_close(c[:used].float(), raw, rtol=2**-8, atol=2e-4)
+    if gate_then_up:
+        gate, up = raw.chunk(2, dim=1)
+    else:
+        paired = raw.reshape(used, ffn // 32, 2, 32)
+        gate, up = paired[:, :, 0].flatten(1), paired[:, :, 1].flatten(1)
+    assert (gate > 10).any() and (up < -10).any() and (up > 10).any()
+    ref = torch.nn.functional.silu(gate.clamp(max=10)) * up.clamp(-10, 10)
+    error = (d[:used].float() - ref).abs()
+    assert torch.all(error <= ref.abs() * 2**-8 + 1e-3)
+    assert torch.count_nonzero(c[used:]) == 0
+    assert torch.count_nonzero(d[used:]) == 0
+
+
+@pytest.mark.parametrize("gate_then_up", [False, True])
+@requires_kernels
+def test_bf16_clamped_swiglu_v41_backward(gate_then_up):
+    """V4.1 dGLU retains FP32 dactivation and uses inclusive masks at both clamp boundaries."""
+    hidden, ffn, experts, rows = 5120, 2304, 3, 3 * TILE
+    cfg = dispatch_gemm.DispatchGemmConfig(
+        rows,
+        hidden,
+        ffn,
+        experts,
+        8,
+        backward=True,
+        h=False,
+        glu_gate_then_up=gate_then_up,
+        swiglu_limit=10.0,
+    )
+    gen = torch.Generator(device="cuda").manual_seed(311)
+    a = torch.randn(rows, hidden, generator=gen, device="cuda").bfloat16()
+    b = (torch.randn(experts, hidden, ffn, generator=gen, device="cuda") / hidden**0.5).bfloat16()
+    boundaries = torch.tensor(
+        [-11, -10.0625, -10, -9.9375, -1, 0, 1, 9.9375, 10, 10.0625, 11],
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    col = torch.arange(ffn, device="cuda")
+    gate = boundaries[col % boundaries.numel()].expand(rows, -1)
+    up = boundaries[(col // boundaries.numel()) % boundaries.numel()].expand(rows, -1)
+    if gate_then_up:
+        c = torch.cat((gate, up), dim=1).contiguous()
+    else:
+        c = torch.stack((gate.reshape(rows, -1, 32), up.reshape(rows, -1, 32)), dim=2)
+        c = c.reshape(rows, 2 * ffn).contiguous()
+    d = torch.zeros_like(c)
+    dprob = torch.zeros(rows, device="cuda")
+    ends = torch.tensor([TILE, TILE, 2 * TILE], dtype=torch.int64, device="cuda")
+    alpha = torch.ones(experts, device="cuda")
+    prob = torch.ones(rows, device="cuda")
+    _launch_bf16_dispatch_test(cfg, a, b, c, d, ends, alpha, prob, dprob)
+    used = 2 * TILE
+    previous_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        da = torch.cat((a[:TILE].float() @ b[0].float(), a[TILE:used].float() @ b[2].float()))
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous_tf32
+    raw_g, raw_u = gate[:used].float(), up[:used].float()
+    g, u = raw_g.clamp(max=10), raw_u.clamp(-10, 10)
+    sigmoid = torch.sigmoid(g)
+    silu = g * sigmoid
+    dg = da * u * sigmoid * (1 + g * (1 - sigmoid)) * (raw_g <= 10)
+    du = da * silu * ((raw_u >= -10) & (raw_u <= 10))
+    if gate_then_up:
+        ref_d = torch.cat((dg, du), dim=1)
+    else:
+        ref_d = torch.stack((dg.reshape(used, -1, 32), du.reshape(used, -1, 32)), dim=2)
+        ref_d = ref_d.reshape(used, 2 * ffn)
+    error = (d[:used].float() - ref_d).abs()
+    assert torch.all(error <= ref_d.abs() * 2**-8 + 2e-4)
+    ref_dp = (da * silu * u).sum(dim=1)
+    torch.testing.assert_close(dprob[:used], ref_dp, rtol=2e-4, atol=0.05)
+    assert torch.count_nonzero(d[used:]) == 0
+    assert torch.count_nonzero(dprob[used:]) == 0
+
+
+@requires_kernels
+def test_situ_bf16_dprob_and_weighted_activation():
+    """A zero probability erases h and dGateUp but leaves dP intact."""
+    rows, n = TILE, 512
+    cfg = dispatch_gemm.DispatchGemmConfig(
+        rows, n, n, 1, 8, backward=True, h=True, activation=1, glu_gate_then_up=True
+    )
+    gen = torch.Generator(device="cuda").manual_seed(417)
+    c = torch.randn(rows, 2 * n, generator=gen, device="cuda", dtype=torch.bfloat16)
+    a = torch.randn(rows, n, generator=gen, device="cuda", dtype=torch.bfloat16)
+    b = torch.eye(n, device="cuda", dtype=torch.bfloat16)[None]
+    prob = torch.tensor([0.0, 0.375, 0.75, 1.0], device="cuda").repeat(rows // 4)
+    dp = torch.zeros_like(prob)
+    d, h = torch.empty_like(c), torch.empty_like(a)
+    a[1].zero_()
+    _launch_bf16_dispatch_test(
+        cfg,
+        a,
+        b,
+        c,
+        d,
+        torch.tensor([rows], device="cuda", dtype=torch.int64),
+        torch.ones(1, device="cuda"),
+        prob,
+        dp,
+        h,
+    )
+    raw = c.double().requires_grad_()
+    gate, up = raw.chunk(2, dim=1)
+    act = 4 * torch.tanh(gate / 4) * torch.sigmoid(gate) * 25 * torch.tanh(up / 25)
+    ref = prob[:, None] * act
+    (grad,) = torch.autograd.grad(ref, raw, a.double())
+    torch.testing.assert_close(h.float(), ref.float(), rtol=2**-8, atol=1e-5)
+    torch.testing.assert_close(d.float(), grad.float(), rtol=2**-8, atol=2e-5)
+    torch.testing.assert_close(dp, (a * act).sum(1).float(), rtol=1e-4, atol=1e-4)
+    assert torch.count_nonzero(h[0]) == 0 and dp[0] != 0
+    assert torch.count_nonzero(h[1]) > 0 and dp[1] == 0
+
+
+def _launch_bf16_dispatch_test(cfg, a, b, c, d, ends, alpha, prob, dprob=None, h=None):
+    """Run one fused dispatch-side GEMM with ready signals and unused capacity."""
+    from dataclasses import fields
+
+    args = tuple(getattr(cfg, field.name) for field in fields(cfg) if field.name != "capability")
+    name = f"test_ep_glu_{cfg.activation}_{int(cfg.backward)}_{int(cfg.glu_gate_then_up)}"
+    assert dispatch_gemm.get_ep_dispatch_gemm_function(name, *args)
+    launch = tvm_ffi.get_global_func(name)
+    ws_bytes, _, signal_offset, _ = dispatch_gemm.workspace_layout(cfg)
+    workspace = torch.zeros(ws_bytes, dtype=torch.uint8, device="cuda")
+    workspace.view(torch.int32)[signal_offset // 4 :][: cfg.signal_capacity] = torch.arange(
+        cfg.signal_capacity, dtype=torch.int32, device="cuda"
+    )
+    stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+    if cfg.backward:
+        launch(a, b, c, d, dprob, h, ends, alpha, prob, workspace, stream)
+    else:
+        launch(a, b, c, d, ends, alpha, prob, workspace, stream)
+    torch.cuda.synchronize()
+
+
+@requires_kernels
+def test_ep_gemm_bf16_probability_controls_reject_mxfp8():
+    with pytest.raises(ValueError, match="BF16"):
+        dispatch_gemm.DispatchGemmConfig(
+            256, 512, 512, 1, 1, scaling_mode=MXFP8_1D_SCALING, probability_in_fc2=True
+        )
+    # The C++ workspace query calls these registered Python functions, not embedded source.
+    import dataclasses
+
+    configs = [
+        (
+            dispatch_gemm.DispatchGemmConfig(256, 512, 512, 1, 1, scaling_mode=MXFP8_1D_SCALING),
+            "probability_in_fc2",
+            "get_ep_dispatch_gemm_workspace_layout",
+        ),
+    ]
+    for cfg, field, name in configs:
+        names = [f.name for f in dataclasses.fields(cfg) if f.name != "capability"]
+        args = [getattr(cfg, key) for key in names]
+        args[names.index(field)] = True
+        with pytest.raises(Exception, match="BF16"):
+            tvm_ffi.get_global_func(name)(*args)

@@ -72,12 +72,12 @@ _DTYPE_BY_NAME = {
 }
 MAX_TOKEN_DTYPE = _DTYPE_BY_NAME[os.environ.get("NVTE_EP_MAX_TOKEN_DTYPE", "bfloat16")]
 
-NUM_LOCAL_EXPERTS = 2
+NUM_LOCAL_EXPERTS = int(os.environ.get("NVTE_EP_TEST_LOCAL_EXPERTS", "2"))
 # MXFP8 dispatch needs HIDDEN_DIM % 512 == 0 and TOKENS_PER_RANK % 32 == 0. Defaults
 # satisfy both so the MXFP8 tests run by default; override via NVTE_EP_HIDDEN_DIM /
 # NVTE_EP_TOKENS_PER_RANK.
 HIDDEN_DIM = int(os.environ.get("NVTE_EP_HIDDEN_DIM", "512"))
-TOP_K = 2
+TOP_K = int(os.environ.get("NVTE_EP_TEST_TOP_K", "2"))
 TOKENS_PER_RANK = int(os.environ.get("NVTE_EP_TOKENS_PER_RANK", "32"))
 OVERLAP_COMM_SMS = 16  # SMs the dispatch keeps; the overlapped GEMM runs on the rest
 # SMs of the forward dispatch, forward combine, backward dispatch and backward combine
@@ -1883,6 +1883,31 @@ class TestMoeEpSequential(_EpTestCase):
         for recipe in _overlap_recipes():
             self._check_moe_overlap_op(recipe)
 
+    @_overlap_test
+    def test_moe_overlap_routed_activations(self):
+        """Force both supported activation variants through the real fusion matcher."""
+        for recipe in _overlap_recipes():
+            if recipe is not None and torch.cuda.get_device_capability() == (10, 7):
+                continue
+            for kind, factory in (
+                ("situ", lambda **kw: te_ops.ScaledSiTUGLU(beta1=4.0, beta2=25.0, **kw)),
+                (
+                    "clamped",
+                    lambda **kw: te_ops.ScaledClampedQGeGLU(
+                        alpha=1.0, limit=10.0, glu_linear_offset=0.0, **kw
+                    ),
+                ),
+            ):
+                if (TOP_K == 6 and kind != "clamped") or (TOP_K == 16 and kind != "situ"):
+                    continue
+                with self.subTest(kind=kind, recipe=recipe):
+                    self._check_moe_overlap_op(
+                        recipe,
+                        glu_interleave_size=None,
+                        activation_factory=factory,
+                        ffn={6: 2304, 16: 3072}.get(TOP_K, HIDDEN_DIM),
+                    )
+
     @_eager_test_include
     @_overflow_test_include
     @_mxfp8_align_test
@@ -1932,7 +1957,7 @@ class TestMoeEpSequential(_EpTestCase):
     def _check_moe_overlap_op(
         self, recipe, quantized_weights=False, main_grad=None, overwrite=False, input_grad=True,
         params_to_bf16=False, ffn=HIDDEN_DIM, frozen=(), glu_interleave_size=32, bitwise=False,
-        routing_rank3=False,
+        routing_rank3=False, activation_factory=None,
     ):  # fmt: skip
         device = self.cfg.device
         config = self._overlap_config(recipe)
@@ -1957,6 +1982,10 @@ class TestMoeEpSequential(_EpTestCase):
                 glu_interleave_size=glu_interleave_size,
                 dtype=torch.float32 if params_to_bf16 else torch.bfloat16,
             )
+        if activation_factory is not None:
+            activation = activation_factory(glu_interleave_size=glu_interleave_size)
+            activation.set_extra_input_channel(0, "routing_weights")
+            ops = (*ops[:2], activation, *ops[3:])
         if recipe is not None:
             self._scale_weights(ops)
         if params_to_bf16:

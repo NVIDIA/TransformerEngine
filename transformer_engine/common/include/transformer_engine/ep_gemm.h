@@ -53,13 +53,14 @@ extern "C" {
 
 /*! \brief Activation between the two grouped GEMMs of the overlap ops. */
 typedef enum {
-  NVTE_EP_ACTIVATION_SWIGLU = 0, /*!< SwiGLU; the only one supported for now. */
+  NVTE_EP_ACTIVATION_SWIGLU = 0, /*!< SwiGLU. */
+  NVTE_EP_ACTIVATION_SITU = 1,   /*!< SiTU with gate scale 4 and up scale 25. */
 } NVTEEpActivation;
 
 /*! \brief Per-call overlap configuration. Pass NULL for the defaults. Use the same values on every
  *         rank. */
 typedef struct {
-  /*! Struct size in bytes, or 0 for the current layout. Set to sizeof(NVTEEpOverlapConfig). */
+  /*! Struct size in bytes, or 0 for the original layout. Set to sizeof(NVTEEpOverlapConfig). */
   size_t struct_size;
   /*! Hidden columns per combine flag. 0 takes one push tile (<= 1024); else a multiple of the push
    *  tile within the hidden dimension or a 256-multiple divisor of it. */
@@ -68,6 +69,13 @@ typedef struct {
    *  nvte_ep_combine_gemm_bwd. 0 (default) pairs gate and up in alternating 32-column blocks.
    *  Nonzero puts the whole gate half first, then the up half. */
   int glu_gate_then_up;
+  /*! SwiGLU limit: 0 disables clamping. A positive finite value clamps gate from above
+   *  and up to [-limit, limit], before applying SiLU and the routing probability. */
+  float swiglu_limit;
+  /*! Activation used for workspace specialization; must match the call activation. */
+  int activation;
+  /*! BF16 forward: leave FC1 activation unweighted; FC2 receives routing weights. */
+  int probability_in_fc2;
 } NVTEEpOverlapConfig;
 
 #define NVTE_EP_OVERLAP_CONFIG_INIT {sizeof(NVTEEpOverlapConfig)}
@@ -80,6 +88,11 @@ typedef struct {
  *      act_out  = swiglu(gemm_out) * recv_topk_weights   (BF16)
  *      act_out  = swiglu(gemm_out)                       (MXFP8; nvte_ep_combine_gemm_fwd applies
  *                                                         the routing weights)
+ *
+ *  FC1 evaluates the activation on FP32 accumulators and saves BF16 gate/up for backward.
+ *  A positive swiglu_limit clamps gate from above and up to [-limit, limit].
+ *  SiTU uses beta1=4 and beta2=25. BF16 probability_in_fc2 and all MXFP8 calls leave
+ *  the activation unweighted. Pass recv_topk_weights to FC2 in those cases.
  *
  *  With MXFP8, tokens, recv_tokens, weight and act_out are MXFP8.
  *
@@ -114,7 +127,7 @@ typedef struct {
  *                                        total from nvte_ep_prepare and pass null here.
  *  \param[in,out] workspace              uint8 scratch of the size nvte_ep_overlap_workspace_size returns.
  *  \param[in]     activation             Activation between the grouped GEMMs; only
- *                                        NVTE_EP_ACTIVATION_SWIGLU is supported.
+ *                                        NVTE_EP_ACTIVATION_SWIGLU and NVTE_EP_ACTIVATION_SITU are supported.
  *  \param[in]     layer_cfg              Per-layer EP configuration.
  *  \param[in]     overlap_cfg            Overlap tuning, or NULL for the defaults.
  *  \param[in]     stream                 CUDA stream.
@@ -211,16 +224,16 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *  \param[in,out] grad_recv_topk_weights [recv_capacity] float32 gradient of recv_topk_weights;
  *                                        added onto, so the caller zeroes it or sets it to the
  *                                        gradient of another consumer.
- *  \param[out]    act_out                [recv_capacity, ffn_dim] columnwise MXFP8
- *                                        recv_topk_weights * activation(gemm_out), the input of the
- *                                        second GEMM's weight gradient; MXFP8 only, else null.
- *                                        Null with MXFP8 skips it; weight_grad must be null then.
+ *  \param[out]    act_out                [recv_capacity, ffn_dim] weighted activation computed
+ *                                        from saved gate/up, in BF16 or columnwise MXFP8.
+ *                                        For BF16, use the same buffer as wgrad_input if writing
+ *                                        both act_out and weight_grad. MXFP8 wgrad requires it.
  *  \param[in,out] weight_grad            [num_local_experts, hidden_dim, ffn_dim] bfloat16 or
  *                                        float32 gradient of weight, or null.
  *  \param[in]     accumulate_weight_grad Add to weight_grad instead of writing it.
  *  \param[in,out] workspace              uint8 scratch of the size nvte_ep_overlap_workspace_size returns.
  *  \param[in]     activation             Activation whose backward runs between the grouped GEMMs;
- *                                        only NVTE_EP_ACTIVATION_SWIGLU is supported.
+ *                                        NVTE_EP_ACTIVATION_SWIGLU and NVTE_EP_ACTIVATION_SITU are supported.
  *  \param[in]     layer_cfg              Per-layer EP configuration.
  *  \param[in]     overlap_cfg            Overlap tuning, or NULL for the defaults.
  *  \param[in]     stream                 CUDA stream.
