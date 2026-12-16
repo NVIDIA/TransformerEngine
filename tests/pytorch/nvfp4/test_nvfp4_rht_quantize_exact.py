@@ -262,6 +262,11 @@ def check_quantization_nvfp4_versus_reference(
         (448, 1280),
         (4096, 7168),
         (4160, 7168),
+        # Less than one tile, three rows of tiles, and not a multiple of the tile in either dim
+        (16, 16),
+        (48, 80),
+        (192, 7168),
+        (4128, 7200),
     ],
 )
 @pytest.mark.parametrize("x_dtype", [torch.bfloat16], ids=str)
