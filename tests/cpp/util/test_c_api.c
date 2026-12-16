@@ -292,6 +292,8 @@ void call_every_c_api_function(void) {
                                         NULL);
   nvte_multi_tensor_adam_cuda(0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL);
   nvte_multi_tensor_adam_param_remainder_cuda(0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL);
+  nvte_multi_tensor_adam_param_remainder_sr_cuda(0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL,
+                                                 NULL);
   nvte_multi_tensor_adam_fp8_cuda(0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL);
   nvte_multi_tensor_adam_capturable_cuda(0, NULL, NULL, 0, 0, NULL, 0, 0, 0, NULL, 0, 0, 0, NULL,
                                          NULL);

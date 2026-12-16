@@ -746,6 +746,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Compute and apply gradient update to parameters for Adam optimizer"
         "where the master parameters only store the remainder bits",
         py::call_guard<py::gil_scoped_release>());
+  m.def("multi_tensor_adam_param_remainder_sr",
+        &transformer_engine::pytorch::multi_tensor_adam_param_remainder_sr_cuda,
+        "Compute and apply gradient update to parameters for Adam optimizer where the master "
+        "parameters only store remainder bits, using stochastic rounding for BF16 parameters",
+        py::call_guard<py::gil_scoped_release>());
   m.def("multi_tensor_adam_fp8", &transformer_engine::pytorch::multi_tensor_adam_fp8_cuda,
         "Compute and apply gradient update to parameters for Adam optimizer",
         py::call_guard<py::gil_scoped_release>());

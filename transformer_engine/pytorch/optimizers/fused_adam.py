@@ -108,6 +108,16 @@ class FusedAdam(torch.optim.Optimizer):
             when param type is BF16 and master weight type is FP32, no effect otherwise.
             Useful memory saving optimization.
             (default: False)
+        bf16_stochastic_rounding (bool, optional): Whether to use unbiased Philox
+            stochastic rounding when casting updated master weights back to BF16 model
+            parameters. Requires ``store_param_remainders=True`` with ``master_weights=True``
+            and ``master_weight_dtype=torch.float32``. Encodes a self-contained 31-bit master
+            parameter (22-bit mantissa) in ``(param_bf16, int16_remainder)`` by storing the
+            stochastic-rounding carry bit in bit 15 of the INT16 remainder and the upper 15
+            remainder bits in bits [14:0]. Note that the INT16 remainder bit layout differs
+            from round-to-nearest mode, so checkpoints should be loaded with the same
+            ``bf16_stochastic_rounding`` setting.
+            (default: False)
     """
 
     def __init__(
@@ -128,6 +138,7 @@ class FusedAdam(torch.optim.Optimizer):
         exp_avg_sq_dtype=torch.float32,
         use_decoupled_grad=False,
         store_param_remainders=False,
+        bf16_stochastic_rounding=False,
         set_grad_none: Optional[bool] = None,  # deprecated
     ):
 
@@ -190,6 +201,7 @@ class FusedAdam(torch.optim.Optimizer):
         self._dummy_overflow_buf = torch.tensor([0], dtype=torch.int, device=te_device_type())
         self.multi_tensor_adam = tex.multi_tensor_adam
         self.multi_tensor_adam_param_remainder = tex.multi_tensor_adam_param_remainder
+        self.multi_tensor_adam_param_remainder_sr = tex.multi_tensor_adam_param_remainder_sr
         self.multi_tensor_adam_fp8 = tex.multi_tensor_adam_fp8
         self.multi_tensor_adam_capturable = tex.multi_tensor_adam_capturable
         self.multi_tensor_adam_capturable_master = tex.multi_tensor_adam_capturable_master
@@ -214,6 +226,12 @@ class FusedAdam(torch.optim.Optimizer):
         self.store_param_remainders = (
             store_param_remainders and master_weights and master_weight_dtype == torch.float32
         )
+        self.bf16_stochastic_rounding = bf16_stochastic_rounding
+        if self.bf16_stochastic_rounding and not self.store_param_remainders:
+            raise RuntimeError(
+                "bf16_stochastic_rounding requires store_param_remainders=True with "
+                "master_weights=True and master_weight_dtype=torch.float32."
+            )
         if self.capturable and self.store_param_remainders:
             raise RuntimeError("Capturable mode doesn't support storing param remainders")
         # If the exp_avg and exp_avg_sq dtypes are bfloat16, we can fuse the unscaling/scaling
@@ -534,8 +552,31 @@ class FusedAdam(torch.optim.Optimizer):
         # Handle optimizer state with BF16 remainder optimization
         if store_remainders:
             bits = local_values.float().contiguous().view(torch.int32)
-            remainders = bits.to(torch.int16)
-            high_bits = (bits >> 16).to(torch.int16) + (remainders < 0).to(torch.int16)
+            if self.bf16_stochastic_rounding:
+                # Pack into the 31-bit stochastic-rounding remainder layout:
+                #   bit 15   = carry bit added to truncated BF16 bits
+                #   bits 14:0 = upper 15 bits of the 16-bit FP32 remainder
+                is_nonfinite = (bits & 0x7F800000) == 0x7F800000
+                is_nan = (bits & 0x7FFFFFFF) > 0x7F800000
+                can_round = (~is_nonfinite) & ((bits & 0x7FFFFFFF) < 0x7F7FFFFF)
+                round_up_bit0 = can_round & ((bits & 1) != 0) & (((bits >> 1) & 1) != 0)
+                bits_even = (bits + round_up_bit0.to(torch.int32)) & ~1
+                hi = (bits_even >> 16) & 0xFFFF
+                lo15 = (bits_even >> 1) & 0x7FFF
+                carry = (lo15 >= 0x4000).to(torch.int32)
+                high_bits = torch.where(
+                    is_nonfinite,
+                    ((bits >> 16) & 0xFFFF) | torch.where(is_nan, 0x0040, 0),
+                    hi + carry,
+                ).to(torch.int16)
+                remainders = torch.where(
+                    is_nonfinite,
+                    torch.zeros_like(lo15),
+                    (carry << 15) | lo15,
+                ).to(torch.int16)
+            else:
+                remainders = bits.to(torch.int16)
+                high_bits = (bits >> 16).to(torch.int16) + (remainders < 0).to(torch.int16)
             local_param.copy_(high_bits.view(torch.bfloat16))
             self.set_scaled_state(param, "master_param", remainders)
             return
@@ -932,9 +973,12 @@ class FusedAdam(torch.optim.Optimizer):
                     if self.store_param_remainders and has_bf16 and not has_fp16:
                         # When you have BF16 params and need FP32 master params, you can reconstruct
                         # the FP32 master params with BF16 params + int16 remainders
-                        apply_multi_tensor_adam(
-                            self.multi_tensor_adam_param_remainder, tensor_lists
+                        adam_remainder_func = (
+                            self.multi_tensor_adam_param_remainder_sr
+                            if self.bf16_stochastic_rounding
+                            else self.multi_tensor_adam_param_remainder
                         )
+                        apply_multi_tensor_adam(adam_remainder_func, tensor_lists)
                     else:
                         apply_multi_tensor_adam(self.multi_tensor_adam, tensor_lists)
                 if len(p_fp8_model) > 0:

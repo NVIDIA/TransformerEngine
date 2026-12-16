@@ -9,6 +9,7 @@
 #include <transformer_engine/multi_tensor.h>
 #include <transformer_engine/transformer_engine.h>
 
+#include "../util/curanddx.hpp"
 #include "../utils.cuh"
 #include "multi_tensor_apply.cuh"
 
@@ -175,14 +176,16 @@ struct AdamFunctorMaster {
   }
 };
 
-template <typename GRAD_T, typename FULL_T, typename MOMENT_T, typename index_t>
+template <typename GRAD_T, typename FULL_T, typename MOMENT_T, typename index_t,
+          bool STOCHASTIC_ROUNDING = false>
 struct AdamFunctorMasterParamRemainder {
   __device__ __forceinline__ void operator()(index_t chunk_size, volatile int *noop_gmem,
                                              TensorListMetadata<5> &tl,  // NOLINT(*)
                                              const float beta1, const float beta2,
                                              const float beta1_correction,
                                              const float beta2_correction, const float epsilon,
-                                             const float lr, adamMode_t mode, const float decay) {
+                                             const float lr, adamMode_t mode, const float decay,
+                                             const uint64_t *rng_state = nullptr) {
     index_t tensor_loc = tl.block_to_tensor[blockIdx.x];
 
     index_t chunk_idx = tl.block_to_chunk[blockIdx.x];
@@ -204,6 +207,21 @@ struct AdamFunctorMasterParamRemainder {
     p_remainder += chunk_idx * chunk_size;
 
     n -= chunk_idx * chunk_size;
+
+    transformer_engine::curanddx::detail::philox4x32_native_state<NVTE_BUILD_NUM_PHILOX_ROUNDS> rng;
+    if constexpr (STOCHASTIC_ROUNDING) {
+      // Use global tensor index across multi_tensor_apply kernel launches plus global thread
+      // position within the tensor so every thread receives a distinct Philox subsequence.
+      const uint64_t global_tensor_idx =
+          static_cast<uint64_t>(tl.start_tensor_this_launch + tensor_loc);
+      const uint64_t thread_in_tensor =
+          static_cast<uint64_t>(chunk_idx) * static_cast<uint64_t>(blockDim.x) +
+          static_cast<uint64_t>(threadIdx.x);
+      const size_t rng_sequence = (global_tensor_idx << 32) ^ thread_in_tensor;
+      const size_t rng_seed = rng_state != nullptr ? static_cast<size_t>(rng_state[0]) : 0;
+      const size_t rng_offset = rng_state != nullptr ? static_cast<size_t>(rng_state[1]) : 0;
+      rng.init(rng_seed, rng_sequence, rng_offset);
+    }
 
     // see note in multi_tensor_scale_kernel.cu
     for (index_t i_start = 0; i_start < n && i_start < chunk_size; i_start += blockDim.x * ILP) {
@@ -239,9 +257,19 @@ struct AdamFunctorMasterParamRemainder {
 // Reconstruct FP32 params
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
-        if (local_p_rem[ii] < 0) local_p[ii]--;  // Undo rounding
-        local_master_param[ii].int16[1] = local_p[ii];
-        local_master_param[ii].int16[0] = local_p_rem[ii];
+        if constexpr (STOCHASTIC_ROUNDING) {
+          const uint16_t raw = static_cast<uint16_t>(local_p_rem[ii]);
+          const uint16_t carry = raw >> 15;
+          const uint16_t lo15 = raw & 0x7FFFu;
+          const uint16_t hi = static_cast<uint16_t>(local_p[ii]) - carry;
+          const uint32_t u32 =
+              (static_cast<uint32_t>(hi) << 16) | (static_cast<uint32_t>(lo15) << 1);
+          local_master_param[ii].fp32 = __uint_as_float(u32);
+        } else {
+          if (local_p_rem[ii] < 0) local_p[ii]--;  // Undo rounding
+          local_master_param[ii].int16[1] = local_p[ii];
+          local_master_param[ii].int16[0] = local_p_rem[ii];
+        }
       }
 
       MATH_T *r_p = reinterpret_cast<MATH_T *>(local_master_param);
@@ -268,12 +296,47 @@ struct AdamFunctorMasterParamRemainder {
         }
       }
 
-// Split into BF16 params (rounded-to-nearest) and remainders
+      // Split into BF16 params and remainders
+      if constexpr (STOCHASTIC_ROUNDING) {
+        static_assert(ILP == 4, "Philox generate4 expects ILP == 4");
+        const uint4 rand4 = rng.generate4();
+        const uint32_t rands[ILP] = {rand4.x, rand4.y, rand4.z, rand4.w};
 #pragma unroll
-      for (int ii = 0; ii < ILP; ii++) {
-        local_p[ii] = local_master_param[ii].int16[1];
-        local_p_rem[ii] = local_master_param[ii].int16[0];
-        if (local_p_rem[ii] < 0) local_p[ii]++;  // Round up
+        for (int ii = 0; ii < ILP; ii++) {
+          const uint32_t u32 = __float_as_uint(r_p[ii]);
+          if ((u32 & 0x7F800000u) == 0x7F800000u) {
+            // Preserve +/-Inf and quiet NaNs without altering exponent/carry.
+            uint16_t hi = static_cast<uint16_t>(u32 >> 16);
+            if ((u32 & 0x7FFFFFFFu) > 0x7F800000u) {
+              hi |= 0x0040u;  // Ensure quiet NaN if payload lived only in lower 16 bits.
+            }
+            local_p[ii] = static_cast<int16_t>(hi);
+            local_p_rem[ii] = 0;
+          } else {
+            // Two-stage unbiased stochastic rounding into the self-contained 31-bit format:
+            //   1. Stochastically round bit 0 to obtain an unbiased 31-bit float (22-bit mantissa),
+            //      guarding max finite FP32 (0x7F7FFFFF) against overflowing to Inf.
+            //   2. Independently stochastically round the upper 15 remainder bits (lo15) to BF16
+            //      with P(carry = 1 | u32_even) = lo15 / 32768.
+            // By iterated expectation, E[bf16(hi + carry)] == E[u32_even] == r_p[ii].
+            const uint32_t r = rands[ii];
+            const uint32_t add_bit0 = ((u32 & 0x7FFFFFFFu) < 0x7F7FFFFFu) ? (r & 1u) : 0u;
+            const uint32_t u32_even = (u32 + add_bit0) & ~1u;
+            const uint16_t hi = static_cast<uint16_t>(u32_even >> 16);
+            const uint16_t lo15 = static_cast<uint16_t>((u32_even >> 1) & 0x7FFFu);
+            const uint16_t rand15 = static_cast<uint16_t>((r >> 1) & 0x7FFFu);
+            const uint16_t carry = static_cast<uint16_t>((lo15 + rand15) >> 15);
+            local_p[ii] = static_cast<int16_t>(static_cast<uint16_t>(hi + carry));
+            local_p_rem[ii] = static_cast<int16_t>(static_cast<uint16_t>((carry << 15) | lo15));
+          }
+        }
+      } else {
+#pragma unroll
+        for (int ii = 0; ii < ILP; ii++) {
+          local_p[ii] = local_master_param[ii].int16[1];
+          local_p_rem[ii] = local_master_param[ii].int16[0];
+          if (local_p_rem[ii] < 0) local_p[ii]++;  // Round up
+        }
       }
 
 #pragma unroll
@@ -749,7 +812,8 @@ void multi_tensor_adam_param_remainder_cuda(int chunk_size, Tensor noop_flag,
                                             const float lr, const float beta1, const float beta2,
                                             const float epsilon, const int step, const int mode,
                                             const int bias_correction, const float weight_decay,
-                                            cudaStream_t stream) {
+                                            cudaStream_t stream,
+                                            const Tensor *rng_state = nullptr) {
   // Handle bias correction mode
   float bias_correction1 = 1.0f, bias_correction2 = 1.0f;
   if (bias_correction == 1) {
@@ -796,15 +860,32 @@ void multi_tensor_adam_param_remainder_cuda(int chunk_size, Tensor noop_flag,
   const auto moment_type_te = tensor_lists[2][0]->dtype();
 
   // Launch kernel
-  TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
-      g_in_type_te, g_in_type,
-      TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
-          moment_type_te, moment_type,
-          multi_tensor_apply<5>(
-              (int64_t)BLOCK_SIZE, (int64_t)chunk_size, noop_flag, tensor_lists,
-              AdamFunctorMasterParamRemainder<g_in_type, float, moment_type, int64_t>(), stream,
-              beta1, beta2, bias_correction1, bias_correction2, epsilon, lr, (adamMode_t)mode,
-              weight_decay);));
+  if (rng_state != nullptr) {
+    NVTE_CHECK(rng_state->dtype() == DType::kInt64,
+               "RNG state tensor must have dtype Int64, but got ", to_string(rng_state->dtype()));
+    NVTE_CHECK(rng_state->data.shape == Shape{2}, "RNG state tensor must have shape [2], but got ",
+               rng_state->data.shape);
+    const uint64_t *rng_state_ptr = reinterpret_cast<const uint64_t *>(rng_state->data.dptr);
+    TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
+        g_in_type_te, g_in_type,
+        TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
+            moment_type_te, moment_type,
+            multi_tensor_apply<5>(
+                (int64_t)BLOCK_SIZE, (int64_t)chunk_size, noop_flag, tensor_lists,
+                AdamFunctorMasterParamRemainder<g_in_type, float, moment_type, int64_t, true>(),
+                stream, beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
+                (adamMode_t)mode, weight_decay, rng_state_ptr);));
+  } else {
+    TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
+        g_in_type_te, g_in_type,
+        TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
+            moment_type_te, moment_type,
+            multi_tensor_apply<5>(
+                (int64_t)BLOCK_SIZE, (int64_t)chunk_size, noop_flag, tensor_lists,
+                AdamFunctorMasterParamRemainder<g_in_type, float, moment_type, int64_t, false>(),
+                stream, beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
+                (adamMode_t)mode, weight_decay);));
+  }
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
@@ -1067,6 +1148,21 @@ void nvte_multi_tensor_adam_param_remainder_cuda(
       chunk_size, *convertNVTETensorCheck(noop_flag),
       convert_tensor_array(tensor_lists, num_tensor_lists, num_tensors_per_list), lr, beta1, beta2,
       epsilon, step, mode, bias_correction, weight_decay, stream);
+}
+
+void nvte_multi_tensor_adam_param_remainder_sr_cuda(
+    int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists, const size_t num_tensor_lists,
+    const size_t num_tensors_per_list, const float lr, const float beta1, const float beta2,
+    const float epsilon, const int step, const int mode, const bool bias_correction,
+    const float weight_decay, NVTETensor rng_state, cudaStream_t stream) {
+  NVTE_API_CALL(nvte_multi_tensor_adam_param_remainder_sr_cuda);
+  using namespace transformer_engine;
+
+  multi_tensor_adam::multi_tensor_adam_param_remainder_cuda(
+      chunk_size, *convertNVTETensorCheck(noop_flag),
+      convert_tensor_array(tensor_lists, num_tensor_lists, num_tensors_per_list), lr, beta1, beta2,
+      epsilon, step, mode, bias_correction, weight_decay, stream,
+      convertNVTETensorCheck(rng_state));
 }
 
 void nvte_multi_tensor_adam_fp8_cuda(int chunk_size, NVTETensor noop_flag,

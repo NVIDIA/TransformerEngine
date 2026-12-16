@@ -125,6 +125,42 @@ void nvte_multi_tensor_adam_param_remainder_cuda(
     const float weight_decay, cudaStream_t stream);
 
 /*!  \brief Compute and apply gradient update to parameters for Adam optimizer
+ *          where the master parameters only store the remainder bits, using
+ *          Philox stochastic rounding when writing updated BF16 parameters.
+ *
+ * \warning   This API is **experimental** and subject to change.
+ *
+ *  Each BF16 parameter and its INT16 remainder jointly encode a 31-bit master
+ *  parameter (22-bit mantissa) using a self-contained bit layout:
+ *  - remainder bit 15: carry bit added to the truncated BF16 bits
+ *  - remainder bits [14:0]: upper 15 bits of the 16-bit FP32 remainder
+ *  Master reconstruction subtracts the carry bit from the BF16 bits and
+ *  appends ``(lo15 << 1)`` as the lower 16 bits, so reconstruction is
+ *  independent of RNG state and safe across checkpoint resharding.
+ *
+ *  \param[in]      chunk_size              Number of tensor elements processed by a CUDA block.
+ *  \param[in]      noop_flag               If this single element tensor has non-zero value, kernel will exit immediately.
+ *  \param[in,out]  tensor_lists            2D array of input tensors.
+ *  \param[in]      num_tensor_lists        Size (dim0) of tensor_lists.
+ *  \param[in]      num_tensors_per_list    Size (dim1) of tensor_lists.
+ *  \param[in]      lr                      Learning rate.
+ *  \param[in]      beta1                   Coefficient for first moment of gradient.
+ *  \param[in]      beta2                   Coefficient for second moment of gradient.
+ *  \param[in]      epsilon                 Term added to the denominator for numerical stability.
+ *  \param[in]      step                    Iteration counter.
+ *  \param[in]      mode                    Whether to use AdamW (L2 penalty applied to params).
+ *  \param[in]      bias_correction         Whether to apply correction factor for moment estimates.
+ *  \param[in]      weight_decay            L2 penalty for weight decay.
+ *  \param[in]      rng_state               2-element INT64 CUDA tensor storing Philox (seed, offset).
+ *  \param[in]      stream                  CUDA stream used for this operation.
+ */
+void nvte_multi_tensor_adam_param_remainder_sr_cuda(
+    int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists, const size_t num_tensor_lists,
+    const size_t num_tensors_per_list, const float lr, const float beta1, const float beta2,
+    const float epsilon, const int step, const int mode, const bool bias_correction,
+    const float weight_decay, NVTETensor rng_state, cudaStream_t stream);
+
+/*!  \brief Compute and apply gradient update to parameters for Adam optimizer
  *          when model parameters are in Float8 precision.
  *
  * \warning   This API is **experimental** and subject to change.
