@@ -63,9 +63,8 @@ __device__ __forceinline__ bf16 stochastic_round_fp32_to_bf16(const float x,
   const uint16_t hi = static_cast<uint16_t>(u32 >> 16);
   const uint32_t lo16 = u32 & 0xFFFFu;
   const uint32_t rand16 = rand_bits & 0xFFFFu;
-  const uint16_t carry = ((hi & 0x7FFFu) < 0x7F7Fu)
-                             ? static_cast<uint16_t>((lo16 + rand16) >> 16)
-                             : static_cast<uint16_t>(0);
+  const uint16_t carry = ((hi & 0x7FFFu) < 0x7F7Fu) ? static_cast<uint16_t>((lo16 + rand16) >> 16)
+                                                    : static_cast<uint16_t>(0);
   return __ushort_as_bfloat16(static_cast<uint16_t>(hi + carry));
 }
 
@@ -897,8 +896,8 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
                 multi_tensor_apply<4>(
                     (int64_t)BLOCK_SIZE, (int64_t)chunk_size, noop_flag, tensor_lists,
                     AdamFunctor<bf16, g_in_type, float, moment_type, int64_t, true>(), stream,
-                    beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
-                    (adamMode_t)mode, weight_decay, rng_state_ptr);));
+                    beta1, beta2, bias_correction1, bias_correction2, epsilon, lr, (adamMode_t)mode,
+                    weight_decay, rng_state_ptr);));
       } else {
         TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
             g_in_type_te, g_in_type,
@@ -906,9 +905,9 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
                 moment_type_te, moment_type,
                 multi_tensor_apply<5>(
                     (int64_t)BLOCK_SIZE, (int64_t)chunk_size, noop_flag, tensor_lists,
-                    AdamFunctorMaster<bf16, g_in_type, float, moment_type, int64_t, true>(),
-                    stream, beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
-                    (adamMode_t)mode, weight_decay, rng_state_ptr);));
+                    AdamFunctorMaster<bf16, g_in_type, float, moment_type, int64_t, true>(), stream,
+                    beta1, beta2, bias_correction1, bias_correction2, epsilon, lr, (adamMode_t)mode,
+                    weight_decay, rng_state_ptr);));
       }
     } else {
       if (num_tensor_lists == 4) {
@@ -919,8 +918,8 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
                 multi_tensor_apply<4>(
                     BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
                     AdamFunctor<bf16, g_in_type, float, moment_type, int32_t, true>(), stream,
-                    beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
-                    (adamMode_t)mode, weight_decay, rng_state_ptr);));
+                    beta1, beta2, bias_correction1, bias_correction2, epsilon, lr, (adamMode_t)mode,
+                    weight_decay, rng_state_ptr);));
       } else {
         TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
             g_in_type_te, g_in_type,
@@ -928,9 +927,9 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
                 moment_type_te, moment_type,
                 multi_tensor_apply<5>(
                     BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
-                    AdamFunctorMaster<bf16, g_in_type, float, moment_type, int32_t, true>(),
-                    stream, beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
-                    (adamMode_t)mode, weight_decay, rng_state_ptr);));
+                    AdamFunctorMaster<bf16, g_in_type, float, moment_type, int32_t, true>(), stream,
+                    beta1, beta2, bias_correction1, bias_correction2, epsilon, lr, (adamMode_t)mode,
+                    weight_decay, rng_state_ptr);));
       }
     }
   } else if (requires_64bit_indexing(tensor_lists)) {

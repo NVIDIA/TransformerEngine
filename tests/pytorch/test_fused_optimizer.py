@@ -1734,9 +1734,7 @@ class TestFusedAdamBF16StochasticRounding:
     @pytest.mark.parametrize("store_remainders", [False, True])
     @pytest.mark.parametrize("moment_dtype", [torch.float32, torch.bfloat16])
     @pytest.mark.parametrize("grad_dtype", [torch.float32, torch.bfloat16])
-    def test_multi_step_and_checkpoint_roundtrip(
-        self, store_remainders, moment_dtype, grad_dtype
-    ):
+    def test_multi_step_and_checkpoint_roundtrip(self, store_remainders, moment_dtype, grad_dtype):
         torch.manual_seed(7)
         torch.cuda.manual_seed(7)
         # Include tensors spanning multiple chunks (>65536 elements) and multiple tensors.
