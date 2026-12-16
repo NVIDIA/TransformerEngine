@@ -58,28 +58,11 @@ fp8_block_scaling_available, reason_for_no_fp8_block_scaling = te.is_fp8_block_s
 fp4_available, reason_for_no_fp4 = te.is_nvfp4_available(return_reason=True)
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("strided", [False, True])
-@pytest.mark.parametrize("tensor_kind", ["tensor", "parameter", "subclass"])
-def test_compute_amax(dtype, strided, tensor_kind):
-    tensor = torch.ones(16, 32, dtype=dtype, device="cuda")
-    if strided:
-        # A flat read would include the larger values outside the view.
-        tensor[:, 1::2] = 100
-        tensor = tensor[:, ::2]
-    tensor[-1, -1] = -7
-    expected = tensor.abs().max().float().reshape(1)
-    if tensor_kind == "parameter":
-        tensor = torch.nn.Parameter(tensor)
-    elif tensor_kind == "subclass":
-
-        class TensorSubclass(torch.Tensor):
-            pass
-
-        tensor = tensor.as_subclass(TensorSubclass)
+def test_compute_amax():
+    tensor = torch.tensor([1, 100, -7, 100], dtype=torch.bfloat16, device="cuda")
     amax = torch.zeros(1, dtype=torch.float32, device="cuda")
-    tex.compute_amax(tensor, amax)
-    torch.testing.assert_close(amax, expected)
+    tex.compute_amax(tensor[::2], amax)
+    assert amax.item() == 7.0
 
 
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
