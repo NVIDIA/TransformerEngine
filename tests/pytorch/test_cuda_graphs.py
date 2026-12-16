@@ -1072,7 +1072,9 @@ def test_graphed_delayed_wgrad_accumulates_microbatches(with_order, set_to_none,
     "replay_mode",
     ("whole_reverse_dw", "whole_forward_dw", "split_interleaved_dw"),
 )
-def test_graphed_delayed_wgrad_multi_module_replay_orders(module_cls, size, recipe_factory, replay_mode):
+def test_graphed_delayed_wgrad_multi_module_replay_orders(
+    module_cls, size, recipe_factory, replay_mode
+):
     """Multi-module delayed-wgrad graphs without _order match eager across replay orders."""
     if recipe_factory is recipe.Float8CurrentScaling and not fp8_available:
         pytest.skip("FP8 is not supported on this GPU.")
