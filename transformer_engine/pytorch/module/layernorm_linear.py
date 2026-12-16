@@ -74,6 +74,7 @@ from ._common import (
     get_output_first_dim_size,
     set_quantizer_amax_reduction_group,
     set_quantizer_usage_for_wgrad_all_gather,
+    sum_bias_grad,
     WeightGradStore,
 )
 from ..quantized_tensor import (
@@ -233,6 +234,7 @@ class LayerNormLinearBwdArgs:
 
     # --- Differentiability summary ---
     use_bias: bool = False
+    bias_requires_grad: bool = False
     requires_dgrad: bool = False
     requires_wgrad: bool = False
     ln_out_needs_gather: bool = False
@@ -776,6 +778,7 @@ def _layernorm_linear_setup_ctx(
 
     # Differentiability summary
     bwd_args.use_bias = bias is not None
+    bwd_args.bias_requires_grad = fwd_args.bias_requires_grad
     bwd_args.requires_dgrad = fwd_args.input_requires_grad
     bwd_args.requires_wgrad = fwd_args.weight_requires_grad
     bwd_args.ln_out_needs_gather = ctx_attrs["ln_out_needs_gather"]
@@ -1438,6 +1441,8 @@ def _layernorm_linear_backward_impl(
                     dgrad = reduce_scatter_out
                 else:
                     dgrad = ub_obj_wgrad.get_buffer(local_chunk=True, shape=dgrad_shape).clone()
+        elif args.use_bias and args.bias_requires_grad and grad_bias is None:
+            grad_bias = sum_bias_grad(cast_if_needed(grad_output, args.activation_dtype))
 
         # --------------------------------------------------
         # Grad weight has been computed...
@@ -1816,10 +1821,10 @@ def _layernorm_linear_backward_fake(
 
     grad_bias = None
     # FP8 backward computes bgrad in grad_output_preprocess whenever bias is
-    # used; in high precision it is fused into the wgrad GEMM, so it only
-    # exists when wgrad runs.
+    # used; in high precision it is fused into the wgrad GEMM when wgrad runs,
+    # or summed directly when the weight is frozen and bias requires a grad.
     fp8_bwd = args.fp8 and args.backward_override is None
-    if args.use_bias and (args.requires_wgrad or fp8_bwd):
+    if args.use_bias and (args.requires_wgrad or args.bias_requires_grad or fp8_bwd):
         grad_bias = TensorSpec(shape=(out_features,), dtype=out_dtype, device=device)
 
     return dgrad, dgamma, dbeta, wgrad, grad_bias
