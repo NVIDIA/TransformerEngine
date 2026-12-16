@@ -74,8 +74,10 @@ def device_compute_capability(device_id: Optional[int] = None) -> tuple:
 
 @functools.lru_cache(maxsize=None)
 def device_smem_per_cta(ctas_per_sm: int) -> int:
-    """SMEM a CTA can use with ``ctas_per_sm`` CTAs per SM on the current device; requesting it
-    caps a kernel's occupancy at ``ctas_per_sm``."""
+    """Dynamic SMEM per CTA that fits at most ``ctas_per_sm`` CTAs on an SM of the current device.
+
+    CUDA has no API to cap CTAs per SM; launching with this much SMEM does it indirectly, as long
+    as SMEM is the kernel's tightest occupancy limit."""
     # pylint: disable=c-extension-no-member
     from cuda.bindings import runtime as cudart  # pylint: disable=no-name-in-module
 
@@ -87,12 +89,15 @@ def device_smem_per_cta(ctas_per_sm: int) -> int:
 
     device = check(cudart.cudaGetDevice())
     attr = cudart.cudaDeviceAttr
+    # SMEM an SM can give its resident CTAs.
     per_sm = check(
         cudart.cudaDeviceGetAttribute(attr.cudaDevAttrMaxSharedMemoryPerMultiprocessor, device)
     )
+    # SMEM the system reserves for each CTA on top of its request.
     reserved_per_cta = check(
         cudart.cudaDeviceGetAttribute(attr.cudaDevAttrReservedSharedMemoryPerBlock, device)
     )
+    # Each CTA then takes per_sm // ctas_per_sm, so no more than ctas_per_sm fit.
     return per_sm // ctas_per_sm - reserved_per_cta
 
 
