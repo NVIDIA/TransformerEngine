@@ -22,7 +22,6 @@ from transformer_engine.pytorch.utils import (
 )
 from transformer_engine.pytorch.constants import (
     AttnTypes,
-    _FusedProjections,
     AttnBiasTypes,
     CPLoadBalancingStrategy,
     dist_group_type,
@@ -45,6 +44,9 @@ from transformer_engine.pytorch.cpu_offload import start_offload, is_cpu_offload
 _dpa_fp8_recipe = os.getenv("NVTE_DPA_FP8_RECIPE", "")
 _dpa_fp8_recipe_dpa = os.getenv("NVTE_DPA_FP8_RECIPE_DPA", "0") == "1"
 _dpa_fp8_recipe_mha = os.getenv("NVTE_DPA_FP8_RECIPE_MHA", "0") == "1"
+
+
+_projection_ops = None  # Imported on the first explicit projection-fusion setup.
 
 
 class MultiheadAttention(torch.nn.Module):
@@ -249,9 +251,6 @@ class MultiheadAttention(torch.nn.Module):
                     fused functions are warmed up before training to ensure same kernels are
                     used for forward propagation and activation recompute phase.
     """
-
-
-    _fused_cp_projections = _FusedProjections(0)
 
     def __init__(
         self,
@@ -711,8 +710,10 @@ class MultiheadAttention(torch.nn.Module):
         fuse_qkv_proj, fuse_out_proj : optional bool
                       Fuse the selected self-attention projection's forward and input-gradient
                       GEMMs with all-to-all. Both default off. On the same CP group, omitted
-                      switches keep their values. Use identical settings on all CP ranks and
-                      during recomputation. With both off, attention uses its native CP path.
+                      switches keep their values. Configure the group on one layer on every CP rank,
+                      including updates that turn both projections off. All ranks must use
+                      matching inputs and gradient routes. Keep choices fixed for recomputation.
+                      With both off, attention uses its native CP path.
                       Fusion requires mega_up, SM100, bias-free BF16, TP1, zero dropout and
                       dual-chunk A2A on 2, 4 or 8 ranks.
         max_local_tokens : optional int
@@ -720,23 +721,14 @@ class MultiheadAttention(torch.nn.Module):
                       size before or when first enabling fusion. Workspaces allocate on first
                       use; larger batches use native attention.
         """
-        same_group = cp_group is getattr(self.core_attention, "cp_group", None)
-        projections = self._fused_cp_projections if same_group else _FusedProjections(0)
-        for enabled, projection in (
-            (fuse_qkv_proj, _FusedProjections.QKV),
-            (fuse_out_proj, _FusedProjections.OUT),
-        ):
-            if enabled is not None:
-                if not isinstance(enabled, bool):
-                    raise TypeError("Projection CP fusion switches must be booleans")
-                projections = projections | projection if enabled else projections & ~projection
-        if max_local_tokens is not None or projections:
-            from .fused_projection_cp import _configure_workspace_capacity
+        if any(value is not None for value in (fuse_qkv_proj, fuse_out_proj, max_local_tokens)):
+            global _projection_ops
+            from . import fused_projection_cp
 
-            _configure_workspace_capacity(cp_group, max_local_tokens)
-        if self._fused_cp_projections and (not projections or not same_group):
-            self._megaup_validated_contract = None
-        self._fused_cp_projections = projections
+            fused_projection_cp._configure_group(
+                cp_group, fuse_qkv_proj, fuse_out_proj, max_local_tokens
+            )
+            _projection_ops = fused_projection_cp
         if isinstance(cp_group, dist_group_type):
             self.cp_size = get_distributed_world_size(cp_group)
             self.cp_rank = get_distributed_rank(cp_group)
@@ -938,12 +930,9 @@ class MultiheadAttention(torch.nn.Module):
             core_attention_bias_type in AttnBiasTypes
         ), f"core_attention_bias_type {core_attention_bias_type} is not supported!"
 
-        projection_ops = None
+        projection_ops = _projection_ops
         projection_cp_fusion_plan = None
-        # Planning can enter a collective. Every opted-in rank must call it, even on fallback.
-        if self._fused_cp_projections:
-            from . import fused_projection_cp as projection_ops
-
+        if projection_ops is not None and projection_ops._group_mask(self.core_attention.cp_group):
             projection_cp_fusion_plan = projection_ops.prepare_projection_cp_fusion(
                 self,
                 hidden_states,

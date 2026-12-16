@@ -1668,19 +1668,18 @@ def test_projection_cp_fusion_constructor_gate():
         layer.legacy = LegacyChild()
         layer.set_context_parallel_group(*args, fuse_out_proj=None, max_local_tokens=None)
         norm.set_context_parallel_group(*args)
-        assert plain._fused_cp_projections == norm._fused_cp_projections == 0
         assert "transformer_engine.pytorch.attention.fused_projection_cp" not in sys.modules
         with pytest.raises(ValueError, match="max_local_tokens"):
             plain.set_context_parallel_group(*args, fuse_qkv_proj=True)
         plain.set_context_parallel_group(*args, fuse_qkv_proj=True, max_local_tokens=64)
         with pytest.raises(TypeError, match="booleans"):
             plain.set_context_parallel_group(*args, fuse_qkv_proj=False, fuse_out_proj=1)
-        assert plain._fused_cp_projections == _FusedProjections.QKV
+        from transformer_engine.pytorch.attention.fused_projection_cp import _group_mask
+        assert _group_mask(norm.core_attention.cp_group) == _FusedProjections.QKV
         plain.set_context_parallel_group(*args, fuse_out_proj=True)
-        assert plain._fused_cp_projections == _FusedProjections.ALL
-        layer.set_context_parallel_group(*args, fuse_out_proj=True)
-        assert layer.self_attention._fused_cp_projections == _FusedProjections.OUT
-        assert norm._fused_cp_projections == 0
+        assert _group_mask(args[0]) == _FusedProjections.ALL
+        layer.set_context_parallel_group(*args, fuse_qkv_proj=False)
+        assert _group_mask(plain.core_attention.cp_group) == _FusedProjections.OUT
         assert "mega_up" not in sys.modules
         dist.destroy_process_group()
         """

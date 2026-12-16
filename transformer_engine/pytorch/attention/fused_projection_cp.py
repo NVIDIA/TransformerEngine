@@ -21,8 +21,6 @@ that graph's backward. Per-layer caches stay on the MHA. With LayerNorm or RMSNo
 on QKV, _LocalNorm saves the local input, gamma and statistics for its backward.
 """
 
-import os
-
 import torch
 import torch.distributed as dist
 import transformer_engine_torch as tex
@@ -44,27 +42,54 @@ from .dot_product_attention.context_parallel import (
 
 # CP group -> [QKV, output]. Each workspace is allocated collectively on first use.
 _RUNTIMES = {}
-_WORKSPACE_CAPACITIES = {}
+_GROUP_SETTINGS = {}
 
 
-def _configure_workspace_capacity(cp_group, max_local_tokens):
-    """Declare or reuse the group's fixed capacity without allocating a workspace."""
-    if not isinstance(cp_group, dist.ProcessGroup):
+def _group_mask(group):
+    """Return the choices shared by layers bound to this CP group."""
+    return (
+        _GROUP_SETTINGS.get(group, (0, None, 0))[0] if isinstance(group, dist.ProcessGroup) else 0
+    )
+
+
+def _configure_group(group, qkv, out, max_local_tokens):
+    """Agree on explicit projection choices before publishing this group's settings."""
+    if not isinstance(group, dist.ProcessGroup):
         raise TypeError("Projection CP fusion requires a process group")
-    capacity = _WORKSPACE_CAPACITIES.get(cp_group)
-    if max_local_tokens is None:
-        if capacity is None:
-            raise ValueError("Set max_local_tokens before enabling projection CP fusion")
-    else:
+    previous, capacity, generation = _GROUP_SETTINGS.get(group, (_FusedProjections(0), None, 0))
+    mask = previous
+    explicit = qkv is not None or out is not None
+    error = None
+    for enabled, bit in ((qkv, _FusedProjections.QKV), (out, _FusedProjections.OUT)):
+        if enabled is not None:
+            if not isinstance(enabled, bool):
+                error = (TypeError, "Projection CP fusion switches must be booleans")
+                break
+            mask = mask | bit if enabled else mask & ~bit
+    if max_local_tokens is not None:
         if (
             isinstance(max_local_tokens, bool)
             or not isinstance(max_local_tokens, int)
             or max_local_tokens <= 0
         ):
-            raise ValueError("max_local_tokens must be a positive integer")
-        if capacity is not None and capacity != max_local_tokens:
-            raise ValueError("max_local_tokens must match the CP group's configured capacity")
-        _WORKSPACE_CAPACITIES[cp_group] = max_local_tokens
+            error = (ValueError, "max_local_tokens must be a positive integer")
+        elif capacity is not None and capacity != max_local_tokens:
+            error = (ValueError, "max_local_tokens must match the CP group's configured capacity")
+        else:
+            capacity = max_local_tokens
+    if mask and capacity is None and error is None:
+        error = (ValueError, "Set max_local_tokens before enabling projection CP fusion")
+    if explicit:
+        record = (int(mask), capacity, error)
+        records = [None] * dist.get_world_size(group)
+        dist.all_gather_object(records, record, group=group)
+        if any(peer != record for peer in records):
+            raise ValueError("Projection CP fusion settings must match on all CP ranks")
+    if error:
+        error_type, message = error
+        raise error_type(message)
+    # A layer may never run while all projections are disabled.
+    _GROUP_SETTINGS[group] = (mask, capacity, generation + int(bool(mask & ~previous)))
 
 
 class _THDReorder(torch.autograd.Function):
@@ -520,14 +545,16 @@ def prepare_projection_cp_fusion(
 ):
     """Return a projection plan for this call, or None for native attention.
 
-    Ranks compare settings and eligibility in debug mode, while the group has no runtime
-    entry, or when a required workspace is missing. Otherwise each rank decides locally.
+    Ranks compare eligibility before collectively allocating a missing workspace.
+    Once the required workspaces exist, each rank decides locally.
     Call geometry, gradient requirements and fusion choices must agree or a collective can hang.
     """
-    debug = os.getenv("NVTE_MHA_PROJECTION_CP_FUSION_DEBUG", "0") == "1"
-    contract = None if debug else getattr(mha, "_megaup_validated_contract", None)
+    contract = getattr(mha, "_megaup_validated_contract", None)
     group = mha.core_attention.cp_group
     if not isinstance(group, dist.ProcessGroup) or dist.get_world_size(group) == 1:
+        return None
+    mask, capacity, generation = _GROUP_SETTINGS.get(group, (0, None, 0))
+    if not mask:
         return None
     if x.is_cuda and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Projection CP fusion does not support CUDA graph capture")
@@ -544,14 +571,9 @@ def prepare_projection_cp_fusion(
     metadata = (cu_seqlens_q, cu_seqlens_kv, cu_seqlens_q_padded, cu_seqlens_kv_padded)
     if thd:
         try:
-            if debug:
-                cu_seqlens, bounds, maxima = _thd_metadata(
-                    x, cp, metadata, (max_seqlen_q, max_seqlen_kv)
-                )
-            else:
-                cu_seqlens, bounds, maxima = _cached_thd_metadata(
-                    mha, x, cp, metadata, (max_seqlen_q, max_seqlen_kv)
-                )
+            cu_seqlens, bounds, maxima = _cached_thd_metadata(
+                mha, x, cp, metadata, (max_seqlen_q, max_seqlen_kv)
+            )
         except (ValueError, TypeError, RuntimeError, IndexError):
             metadata_valid = False
     else:
@@ -565,7 +587,6 @@ def prepare_projection_cp_fusion(
     weight = getattr(qkv, "weight", None)
     out_weight = getattr(mha.proj, "weight", None)
     qkv_type = LayerNormLinear if mha.input_layernorm else Linear
-    mask = mha._fused_cp_projections
     valid = (
         eligible_call
         and metadata_valid
@@ -626,14 +647,14 @@ def prepare_projection_cp_fusion(
     required = (mask & _FusedProjections.QKV, mask & _FusedProjections.OUT)
     missing = [i for i in range(2) if required[i] and runtimes[i] is None]
     rows = batch * sequence
-    capacity = _WORKSPACE_CAPACITIES[group]
     valid = valid and sequence > 0 and (thd or sequence % 2 == 0) and batch > 0
     valid = (
         valid
         and rows <= capacity
         and all(
             runtime is None or (runtime.hidden == channels and runtime.device == x.device)
-            for runtime, channels in zip(runtimes, widths)
+            for runtime, channels, enabled in zip(runtimes, widths, required)
+            if enabled
         )
     )
 
@@ -657,9 +678,9 @@ def prepare_projection_cp_fusion(
         bounds,
         maxima,
     )
-    if debug or group not in _RUNTIMES or missing:
+    if group not in _RUNTIMES or missing:
         slots = tuple(None if r is None else r.hidden for r in runtimes)
-        record = (signature, mask, debug, slots, capacity)
+        record = (signature, mask, slots, capacity)
         records = [None] * cp
         dist.all_gather_object(records, record, group=group)
         if not all(peer == record for peer in records):
@@ -685,18 +706,24 @@ def prepare_projection_cp_fusion(
                 group, hidden=widths[i], max_rows=capacity, device=x.device
             )
 
-    if not debug:
-        same_input = (
-            contract is not None
-            and contract["group"] is group
-            and contract["signature"] == signature
-        )
-        if not same_input or mask != contract["mask"]:
-            # Older graphs keep their contract. New inputs or newly enabled sites need validation.
-            ready = same_input and contract["ready"] and not (mask & ~contract["mask"])
-            contract = {"group": group, "signature": signature, "mask": mask, "ready": ready}
-            object.__setattr__(mha, "_megaup_validated_contract", contract)
-    validate_group = contract is None or not contract["ready"]
+    same_input = (
+        contract is not None
+        and contract["group"] is group
+        and contract["generation"] == generation
+        and contract["signature"] == signature
+    )
+    if not same_input or mask != contract["mask"]:
+        # Older graphs keep their contract. New inputs or newly enabled projections need validation.
+        ready = same_input and contract["ready"] and not (mask & ~contract["mask"])
+        contract = {
+            "group": group,
+            "signature": signature,
+            "mask": mask,
+            "ready": ready,
+            "generation": generation,
+        }
+        object.__setattr__(mha, "_megaup_validated_contract", contract)
+    validate_group = not contract["ready"]
     active = tuple(runtime if enabled else None for runtime, enabled in zip(runtimes, required))
     plan = _ProjectionCPFusionPlan(
         mha, x, active, cp, cu_seqlens, batch, sequence, validate_group, contract

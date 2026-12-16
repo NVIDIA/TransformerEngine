@@ -200,14 +200,6 @@ including Blackwell. In JAX, Transformer Engine uses cuDNN fused attention when
 JAX-native implementation. See :doc:`examples/attention/attention` for a longer
 backend-selection overview.
 
-.. envvar:: NVTE_MHA_PROJECTION_CP_FUSION_DEBUG
-
-   :Type: ``int`` (0 or 1)
-   :Default: ``0``
-   :Description: Check fusion agreement and backend inputs on every call. Set identically
-                 on all CP ranks. By default, after workspace setup, ranks must choose
-                 compatible routes, shapes and gradients themselves; a mismatch can hang.
-
 .. envvar:: NVTE_FLASH_ATTN
 
    :Type: ``int`` (0 or 1)

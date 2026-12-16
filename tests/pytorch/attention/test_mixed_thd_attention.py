@@ -91,10 +91,11 @@ def test_thd_attention_policies_plumbed_through_attention_layers(
             params_dtype=dtype,
         ).to(device="cuda")
     if projection_cp_fusion:
-        from transformer_engine.pytorch.constants import _FusedProjections
+        from transformer_engine.pytorch.attention import fused_projection_cp, multi_head_attention
 
         # Exercise MHA's eligibility predicate without a distributed group in this unit test.
-        monkeypatch.setattr(module, "_fused_cp_projections", _FusedProjections.ALL)
+        monkeypatch.setattr(multi_head_attention, "_projection_ops", fused_projection_cp)
+        monkeypatch.setattr(fused_projection_cp, "_group_mask", lambda group: True)
     module.eval()
 
     with torch.inference_mode():
