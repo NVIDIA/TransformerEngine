@@ -383,10 +383,12 @@ __global__ void __launch_bounds__(TRANSPOSE_BLOCK_SIZE)
     const size_t global_m = tile_m_start + thread_row;
     const size_t global_k_packed_base = tile_k_start / 2 + thread_col;
 
-    // Load 8 bytes as uint2
+    // Load 8 bytes as uint2 when 8-byte aligned
     uint2 loaded = make_uint2(0, 0);
-    if (global_m < M && global_k_packed_base + 7 < K_packed) {
-      loaded = *reinterpret_cast<const uint2 *>(&input[global_m * K_packed + global_k_packed_base]);
+    const uint8_t *in_ptr = &input[global_m * K_packed + global_k_packed_base];
+    if (global_m < M && global_k_packed_base + 7 < K_packed &&
+        (reinterpret_cast<uintptr_t>(in_ptr) & 7u) == 0) {
+      loaded = *reinterpret_cast<const uint2 *>(in_ptr);
     } else if (global_m < M) {
       // Boundary: scalar loads
       uint8_t *bytes = reinterpret_cast<uint8_t *>(&loaded);
@@ -445,10 +447,10 @@ __global__ void __launch_bounds__(TRANSPOSE_BLOCK_SIZE)
       out_bytes[b] = val0 | (val1 << 4);
     }
 
-    // Vectorized store as uint2
-    if (global_m_packed_base + 7 < M_packed) {
-      *reinterpret_cast<uint2 *>(&output[global_k * M_packed + global_m_packed_base]) =
-          *reinterpret_cast<uint2 *>(out_bytes);
+    // Vectorized store as uint2 when 8-byte aligned
+    uint8_t *out_ptr = &output[global_k * M_packed + global_m_packed_base];
+    if (global_m_packed_base + 7 < M_packed && (reinterpret_cast<uintptr_t>(out_ptr) & 7u) == 0) {
+      *reinterpret_cast<uint2 *>(out_ptr) = *reinterpret_cast<uint2 *>(out_bytes);
     } else {
       // Boundary: scalar stores
       for (int b = 0; b < 8 && global_m_packed_base + b < M_packed; ++b) {
