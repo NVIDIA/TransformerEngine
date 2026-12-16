@@ -983,6 +983,13 @@ class TestGroupedLinearOp:
             pytest.skip(reason_for_no_mxfp8)
         maybe_skip_quantization("mxfp8", dims=weight_shape, device=device, dtype=dtype)
 
+        # Packed inputs need the native path. SM12x will run this test once that path is enabled.
+        recipe = make_recipe("mxfp8")
+        if not is_op_fuser_grouped_tensor_path_supported(
+            recipe, dtype, split_alignment, torch.device(device)
+        ):
+            pytest.skip("Prequantized GroupedTensor input requires the graph-safe grouped path")
+
         # Split sizes (including an empty group)
         split_sizes = [split_alignment * i for i in range(group_size)]
         random.shuffle(split_sizes)
@@ -998,7 +1005,6 @@ class TestGroupedLinearOp:
         x_ref = tex.group_dequantize(x_wire, TE_DType[dtype]).rowwise_data.view(in_shape)
 
         dy = torch.rand((total_tokens, out_features), dtype=dtype, device=device) - 0.5
-        recipe = make_recipe("mxfp8")
         op = te.ops.GroupedLinear(
             group_size, in_features, out_features, bias=False, device=device, dtype=dtype
         )
@@ -1057,6 +1063,13 @@ class TestGroupedLinearOp:
             pytest.skip(reason_for_no_mxfp8)
         maybe_skip_quantization("mxfp8", dims=weight_shape, device=device, dtype=dtype)
 
+        # Packed gradients need the native path. SM12x will run this test once that path is enabled.
+        recipe = make_recipe("mxfp8")
+        if not is_op_fuser_grouped_tensor_path_supported(
+            recipe, dtype, split_alignment, torch.device(device)
+        ):
+            pytest.skip("Prequantized GroupedTensor gradients require the graph-safe grouped path")
+
         has_bias = bias_mode != "none"
         use_scale_bias = bias_mode == "scaled"
 
@@ -1078,7 +1091,6 @@ class TestGroupedLinearOp:
             total_tokens, out_features
         )
 
-        recipe = make_recipe("mxfp8")
         op = te.ops.GroupedLinear(
             group_size,
             in_features,
