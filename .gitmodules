@@ -13,3 +13,9 @@
 [submodule "3rdparty/nccl"]
 	path = 3rdparty/nccl
 	url = https://github.com/NVIDIA/nccl.git
+[submodule "3rdparty/cutlass3"]
+	path = 3rdparty/cutlass3
+	url = git@code.alibaba-inc.com:btv1.7-libs/cutlass3.git
+	# Only V900 builds need access to this repository.
+	update = none
+	shallow = true

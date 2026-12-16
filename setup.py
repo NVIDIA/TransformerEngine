@@ -328,8 +328,25 @@ def git_check_submodules() -> None:
                 " submodule commits."
             )
 
+        # Match setup_common_extension's argument order. An empty -D value
+        # clears an earlier override and selects the pinned checkout.
+        cutlass_dir = os.getenv("NVTE_V900_CUTLASS_DIR")
+        for arg in os.getenv("NVTE_CMAKE_EXTRA_ARGS", "").split():
+            option, separator, value = arg.partition("=")
+            if separator and option.partition(":")[0] == "-DNVTE_V900_CUTLASS_DIR":
+                cutlass_dir = value
+
+        # Only PPU builds targeting SM90 need the access-controlled CUTLASS 1.7
+        # checkout. Override its update=none for this invocation only.
+        git = ["git"]
+        if (
+            (os.getenv("PPU_SDK") or os.getenv("PPU_HOME"))
+            and "90" in archs.split(";")
+            and not cutlass_dir
+        ):
+            git.extend(["-c", "submodule.3rdparty/cutlass3.update=checkout"])
         subprocess.check_call(
-            ["git", "submodule", "update", "--init", "--recursive"],
+            [*git, "submodule", "update", "--init", "--recursive"],
             cwd=str(current_file_path),
         )
     except subprocess.CalledProcessError:

@@ -174,8 +174,12 @@ set(CUTLASS3_TOOLS_INCLUDE_DIR "${NVTE_GG_EFFECTIVE_ACTLIZE_TOOLS_INCLUDE}")
 # The 1.7 CuTe headers and ACTLIZE 1.0 both define cute:: and cutlass::.
 # Keep the former out of the host include path and select it only for V900 RTC.
 set(NVTE_V900_CUTLASS_DIR "$ENV{NVTE_V900_CUTLASS_DIR}" CACHE PATH
-    "btv1.7-libs/cutlass3 checkout for PPU V900 runtime compilation")
+    "Override the pinned 3rdparty/cutlass3 checkout for PPU V900 RTC")
 set(V900_CUTLASS_INCLUDE "")
+if(NOT NVTE_V900_CUTLASS_DIR AND "90" IN_LIST NVTE_STANDARD_ARCHS
+   AND IS_DIRECTORY "${NVTE_ROOT_DIR}/3rdparty/cutlass3/include")
+  get_filename_component(NVTE_V900_CUTLASS_DIR "${NVTE_ROOT_DIR}/3rdparty/cutlass3" ABSOLUTE)
+endif()
 if(NVTE_V900_CUTLASS_DIR)
   set(V900_CUTLASS_INCLUDE "${NVTE_V900_CUTLASS_DIR}/include")
   if(NOT EXISTS "${V900_CUTLASS_INCLUDE}/ppu/cute/arch/mma_acompute10700.hpp")
@@ -183,6 +187,11 @@ if(NVTE_V900_CUTLASS_DIR)
   endif()
   install(DIRECTORY "${V900_CUTLASS_INCLUDE}/" DESTINATION include/cutlass3_v900
           FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp" PATTERN "*.inl" PATTERN "*.cuh")
+elseif("90" IN_LIST NVTE_STANDARD_ARCHS AND (DEFINED ENV{PPU_SDK} OR DEFINED ENV{PPU_HOME}))
+  message(FATAL_ERROR
+    "V900 RTC requires the pinned CUTLASS 1.7 headers. Run "
+    "`git submodule update --init --checkout -- 3rdparty/cutlass3` from the repo root "
+    "or set NVTE_V900_CUTLASS_DIR to a CUTLASS 1.7 checkout.")
 endif()
 
 # Python

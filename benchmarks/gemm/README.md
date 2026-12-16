@@ -16,12 +16,21 @@ Components:
 
 ## V900 replay
 
-Use a PPU SDK that supports NVRTC `sm_90a` and build the common library with
-`NVTE_CUDA_ARCHS=90`. Set `NVTE_V900_CUTLASS_DIR` to the root of
-`btv1.7-libs/cutlass3` before configuring CMake. For an existing build pass
-`-DNVTE_V900_CUTLASS_DIR=/path/to/cutlass3` explicitly. Keep the pinned ACTLIZE
-submodule in place. V900 RTC uses the 1.7 CuTe headers and the TE overlay,
-while SM80/SM89 continue to use their original header tree.
+Use a PPU SDK that supports NVRTC `sm_90a` and set `NVTE_CUDA_ARCHS=90`.
+With `PPU_SDK` or `PPU_HOME` set, the Python build initializes the pinned
+`3rdparty/cutlass3` submodule for V900. This requires SSH access to
+`btv1.7-libs/cutlass3`. Normal recursive checkouts skip this private dependency.
+For a direct CMake build, initialize it explicitly from the repository root.
+
+```bash
+git submodule update --init --checkout -- 3rdparty/cutlass3
+```
+
+V900 RTC uses the pinned CUTLASS 1.7 headers together with the TE overlay.
+Keep the ACTLIZE submodule in place for the overlay and SM80/SM89 builds.
+To use a separate checkout, set `NVTE_V900_CUTLASS_DIR` to its root before
+configuring CMake. Clear an earlier override with `-UNVTE_V900_CUTLASS_DIR`
+and unset the environment variable to return to the pinned version.
 
 On a V900 PPU, run these commands from the TE checkout. Each invocation uses
 a fresh process so that backend selection and RTC caches are independent.
