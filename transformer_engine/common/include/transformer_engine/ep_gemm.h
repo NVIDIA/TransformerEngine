@@ -146,8 +146,8 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
  *
  *  Per expert slab e:
  *
- *      expert_out = gemm_in @ weight[e]^T                       (BF16, recv_topk_weights == NULL)
- *      expert_out = (gemm_in @ weight[e]^T) * recv_topk_weights (MXFP8, recv_topk_weights != NULL)
+ *      expert_out = gemm_in @ weight[e]^T                       (recv_topk_weights == NULL)
+ *      expert_out = (gemm_in @ weight[e]^T) * recv_topk_weights (recv_topk_weights != NULL)
  *      result     = unweighted sum of each token's top_k expert_out rows
  *
  *  Schedule (time --->; FC2 runs chunk 0 on all SMs, then frees combine_fwd_num_sms SMs for the
@@ -158,8 +158,9 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
  *  \param[in,out] handle_mem            uint8 routing-state buffer.
  *  \param[in]     gemm_in                [recv_capacity, ffn_dim] act_out of
  *                                        nvte_ep_dispatch_gemm_fwd, bfloat16 or MXFP8.
- *  \param[in]     recv_topk_weights      [recv_capacity] float32 per-row routing weights; null for
- *                                        unit weights (bfloat16 act_out carries them).
+ *  \param[in]     recv_topk_weights      [recv_capacity] float32 routing weights, required for
+ *                                        probability_in_fc2. Pass null for unit weights or
+ *                                        when the BF16 activation already carries the weights.
  *  \param[in]     expert_token_offsets   [num_local_experts + 1] int64 expert layout from
  *                                        nvte_ep_dispatch_gemm_fwd (the GEMM reads its row ends);
  *                                        expert_token_offsets[1:] must start 16-byte aligned.
@@ -211,9 +212,10 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *                                        nvte_ep_dispatch_gemm_fwd; expert_token_offsets[1:]
  *                                        must start 16-byte aligned.
  *  \param[in]     weight                 [num_local_experts, hidden_dim, ffn_dim] forward weights.
- *  \param[in]     wgrad_input            [recv_capacity, ffn_dim] bfloat16 act_out of
- *                                        nvte_ep_dispatch_gemm_fwd, or MXFP8 act_out of this
- *                                        call; with weight_grad only.
+ *  \param[in]     wgrad_input            [recv_capacity, ffn_dim] weighted activation for weight_grad.
+ *                                        For BF16 weighted in FC1, pass the saved forward output.
+ *                                        For probability_in_fc2 or MXFP8, pass the act_out
+ *                                        written by this backward call.
  *  \param[out]    grad_expert_out        [recv_capacity, hidden_dim] received gradient of
  *                                        expert_out; MXFP8: rowwise with compact scales and, when
  *                                        its columnwise data is set, also columnwise, its scales

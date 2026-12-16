@@ -870,6 +870,8 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
   }
   check_expert_token_offsets(expert_token_offsets_t, num_experts);
   const bool weighted = recv_topk_weights_t != nullptr;
+  NVTE_CHECK(!ctx.overlap_cfg.probability_in_fc2 || weighted,
+             "probability_in_fc2 requires recv_topk_weights in the combine GEMM");
   if (weighted) {
     check_vector(*recv_topk_weights_t, rows, DType::kFloat32, "recv_topk_weights");
   }
@@ -983,6 +985,8 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
     NVTE_CHECK(grad_expert_out_t.dtype() == DType::kBFloat16 &&
                    grad_gemm_out_t.dtype() == DType::kBFloat16,
                "grad_expert_out and grad_gemm_out must be bfloat16 or MXFP8");
+    NVTE_CHECK(!ctx.overlap_cfg.probability_in_fc2 || weight_grad == nullptr || act_out != nullptr,
+               "probability_in_fc2 requires recomputed weighted act_out for the FC2 gradient");
     if (act_out != nullptr) {
       check_2d(*act_out_t, rows, ffn, "act_out");
       NVTE_CHECK(act_out_t->dtype() == DType::kBFloat16, "act_out must be bfloat16");

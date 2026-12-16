@@ -61,6 +61,11 @@ NVTEEpLayerConfig transformer_engine::ep::normalize_layer_config(const NVTEEpLay
 
 NVTEEpOverlapConfig transformer_engine::ep::normalize_overlap_config(
     const NVTEEpOverlapConfig* cfg) {
+  // All appended fields are 32-bit. Never copy a partial activation, clamp or SM count.
+  static_assert(sizeof(float) == sizeof(int) && sizeof(int) == 4);
+  NVTE_CHECK(cfg == nullptr || cfg->struct_size >= sizeof(NVTEEpOverlapConfig) ||
+                 cfg->struct_size % sizeof(int) == 0,
+             "overlap_cfg.struct_size ends inside a field");
   NVTEEpOverlapConfig out = cfg == nullptr
                                 ? NVTEEpOverlapConfig{sizeof(NVTEEpOverlapConfig)}
                                 : normalize_ep_config(cfg, kOverlapConfigMinSize, "overlap_cfg");
