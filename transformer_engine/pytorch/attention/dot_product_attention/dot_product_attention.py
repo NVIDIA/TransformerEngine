@@ -2392,7 +2392,7 @@ class DotProductAttention(TransformerEngineBaseModule):
                 expected_groups //= get_distributed_world_size(self.cp_group)
             assert num_gqa_groups == expected_groups, (
                 "Keys and values must have num_gqa_group ="
-                f" {self.num_gqa_groups_per_partition} heads! Found {num_gqa_groups}."
+                f" {expected_groups} heads! Found {num_gqa_groups}."
             )
 
             # checks for scalar attention mask and sliding window
