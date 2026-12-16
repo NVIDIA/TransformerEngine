@@ -108,18 +108,18 @@ class FusedAdam(torch.optim.Optimizer):
             when param type is BF16 and master weight type is FP32, no effect otherwise.
             Useful memory saving optimization.
             (default: False)
-        bf16_stochastic_rounding (bool, optional): Whether to use unbiased Philox
-            stochastic rounding when casting FP32 Adam updates back to BF16 model
-            parameters (no effect on non-BF16 parameters). Supported across all BF16
+        stochastic_rounding (bool, optional): Whether to use unbiased Philox stochastic
+            rounding when casting FP32 Adam updates back to 16-bit (BF16 or FP16) model
+            parameters (no effect on FP32 or FP8 parameters). Supported across all 16-bit
             ``FusedAdam`` paths: without master weights, with master weights
-            (``master_weights=True``), with ``store_param_remainders=True``, and with
-            ``capturable=True`` (CUDA graphs). Rounding is unbiased for all finite values
-            in ``[-BF16_MAX, BF16_MAX]`` and saturates finite values with ``|w| > BF16_MAX``
-            to ``+/-BF16_MAX``. When combined with ``store_param_remainders=True``, encodes
-            a self-contained 31-bit master parameter (22-bit mantissa) in
+            (``master_weights=True``), with ``store_param_remainders=True`` (BF16), and with
+            ``capturable=True`` (CUDA graphs). Rounding is unbiased across each target
+            format's finite range and saturates finite values strictly outside that range to
+            ``+/-MAX_NORM``. When combined with ``store_param_remainders=True`` on BF16
+            parameters, encodes a self-contained 31-bit master parameter (22-bit mantissa) in
             ``(param_bf16, int16_remainder)`` with bit 15 storing the carry bit and bits
             [14:0] storing the upper 15 remainder bits; checkpoints saved in that mode
-            should be loaded with the same ``bf16_stochastic_rounding`` setting.
+            should be loaded with the same ``stochastic_rounding`` setting.
             (default: False)
     """
 
@@ -141,7 +141,7 @@ class FusedAdam(torch.optim.Optimizer):
         exp_avg_sq_dtype=torch.float32,
         use_decoupled_grad=False,
         store_param_remainders=False,
-        bf16_stochastic_rounding=False,
+        stochastic_rounding=False,
         set_grad_none: Optional[bool] = None,  # deprecated
     ):
 
@@ -232,7 +232,7 @@ class FusedAdam(torch.optim.Optimizer):
         self.store_param_remainders = (
             store_param_remainders and master_weights and master_weight_dtype == torch.float32
         )
-        self.bf16_stochastic_rounding = bf16_stochastic_rounding
+        self.stochastic_rounding = stochastic_rounding
         if self.capturable and self.store_param_remainders:
             raise RuntimeError("Capturable mode doesn't support storing param remainders")
         # If the exp_avg and exp_avg_sq dtypes are bfloat16, we can fuse the unscaling/scaling
@@ -553,7 +553,7 @@ class FusedAdam(torch.optim.Optimizer):
         # Handle optimizer state with BF16 remainder optimization
         if store_remainders:
             bits = local_values.float().contiguous().view(torch.int32)
-            if self.bf16_stochastic_rounding:
+            if self.stochastic_rounding:
                 # Pack into the 31-bit stochastic-rounding remainder layout:
                 #   bit 15   = carry bit added to truncated BF16 bits
                 #   bits 14:0 = upper 15 bits of the 16-bit FP32 remainder
@@ -908,7 +908,7 @@ class FusedAdam(torch.optim.Optimizer):
                         *out_dtype_arg,
                     )
 
-            use_bf16_sr = self.bf16_stochastic_rounding and has_bf16 and not has_fp16
+            use_sr = self.stochastic_rounding and (has_bf16 or has_fp16)
 
             if self.capturable:
                 # If the optimizer is capturable, then if there's a grad scaler it works
@@ -942,7 +942,7 @@ class FusedAdam(torch.optim.Optimizer):
                         ]
                         adam_func = (
                             self.multi_tensor_adam_capturable_master_sr
-                            if use_bf16_sr
+                            if use_sr
                             else self.multi_tensor_adam_capturable_master
                         )
                         apply_multi_tensor_adam(adam_func, tensor_lists, inv_scale)
@@ -961,7 +961,7 @@ class FusedAdam(torch.optim.Optimizer):
                         tensor_lists = [g_of_f16_model, p_f16_model, m_of_f16_model, v_of_f16_model]
                         adam_func = (
                             self.multi_tensor_adam_capturable_sr
-                            if use_bf16_sr
+                            if use_sr
                             else self.multi_tensor_adam_capturable
                         )
                         apply_multi_tensor_adam(adam_func, tensor_lists, inv_scale)
@@ -985,13 +985,13 @@ class FusedAdam(torch.optim.Optimizer):
                         # the FP32 master params with BF16 params + int16 remainders
                         adam_remainder_func = (
                             self.multi_tensor_adam_param_remainder_sr
-                            if use_bf16_sr
+                            if use_sr
                             else self.multi_tensor_adam_param_remainder
                         )
                         apply_multi_tensor_adam(adam_remainder_func, tensor_lists)
                     else:
                         adam_func = (
-                            self.multi_tensor_adam_sr if use_bf16_sr else self.multi_tensor_adam
+                            self.multi_tensor_adam_sr if use_sr else self.multi_tensor_adam
                         )
                         apply_multi_tensor_adam(adam_func, tensor_lists)
                 if len(p_fp8_model) > 0:
@@ -1017,7 +1017,7 @@ class FusedAdam(torch.optim.Optimizer):
             else:  # self.master_weights=False and self.capturable=False
                 if len(p_f16_model) > 0:
                     tensor_lists = [g_of_f16_model, p_f16_model, m_of_f16_model, v_of_f16_model]
-                    adam_func = self.multi_tensor_adam_sr if use_bf16_sr else self.multi_tensor_adam
+                    adam_func = self.multi_tensor_adam_sr if use_sr else self.multi_tensor_adam
                     apply_multi_tensor_adam(adam_func, tensor_lists)
                 if len(p_f32_model) > 0:
                     tensor_lists = [g_of_f32_model, p_f32_model, m_of_f32_model, v_of_f32_model]

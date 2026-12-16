@@ -98,15 +98,15 @@ void nvte_multi_tensor_adam_cuda(int chunk_size, NVTETensor noop_flag, NVTETenso
                                  const bool bias_correction, const float weight_decay,
                                  cudaStream_t stream);
 
-/*!  \brief Compute and apply gradient update to BF16 parameters for Adam optimizer
- *          using Philox stochastic rounding when writing updated BF16 parameters.
+/*!  \brief Compute and apply gradient update to 16-bit (BF16/FP16) parameters for Adam
+ *          optimizer using Philox stochastic rounding when writing updated parameters.
  *
  * \warning   This API is **experimental** and subject to change.
  *
  *  Supports both 4-list (g, p, m, v) and 5-list (g, p, m, v, p_master) inputs
- *  with BF16 model parameters. Rounding is unbiased for all finite values in
- *  ``[-BF16_MAX, BF16_MAX]`` and saturates finite values with ``|w| > BF16_MAX``
- *  to ``+/-BF16_MAX`` (matching TE's satfinite SR convention).
+ *  with BF16 or FP16 model parameters. Rounding is unbiased across each target
+ *  format's finite range and saturates finite values strictly outside that range
+ *  to +/-MAX_NORM (matching TE's satfinite SR convention).
  *
  *  \param[in]      chunk_size              Number of tensor elements processed by a CUDA block.
  *  \param[in]      noop_flag               If this single element tensor has non-zero value, kernel will exit immediately.
@@ -253,8 +253,8 @@ void nvte_multi_tensor_adam_capturable_cuda(
     const float epsilon, NVTETensor step, const int mode, const bool bias_correction,
     const float weight_decay, NVTETensor inv_scale, cudaStream_t stream);
 
-/*!  \brief Compute and apply gradient update to BF16 parameters for Adam optimizer
- *          with CUDA graph support, LR scheduling, and Philox BF16 stochastic rounding.
+/*!  \brief Compute and apply gradient update to 16-bit (BF16/FP16) parameters for Adam
+ *          optimizer with CUDA graph support, LR scheduling, and Philox stochastic rounding.
  *
  * \warning   This API is **experimental** and subject to change.
  *
@@ -308,9 +308,9 @@ void nvte_multi_tensor_adam_capturable_master_cuda(
     const float epsilon, NVTETensor step, const int mode, const bool bias_correction,
     const float weight_decay, NVTETensor inv_scale, cudaStream_t stream);
 
-/*!  \brief Compute and apply gradient update to BF16 parameters for Adam optimizer
- *          with CUDA graph support, LR scheduling, FP32 master weights, and Philox
- *          BF16 stochastic rounding.
+/*!  \brief Compute and apply gradient update to 16-bit (BF16/FP16) parameters for Adam
+ *          optimizer with CUDA graph support, LR scheduling, FP32 master weights, and Philox
+ *          stochastic rounding.
  *
  * \warning   This API is **experimental** and subject to change.
  *

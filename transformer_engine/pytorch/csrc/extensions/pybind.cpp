@@ -742,8 +742,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Compute and apply gradient update to parameters for Adam optimizer",
         py::call_guard<py::gil_scoped_release>());
   m.def("multi_tensor_adam_sr", &transformer_engine::pytorch::multi_tensor_adam_sr_cuda,
-        "Compute and apply gradient update to BF16 parameters for Adam optimizer using "
-        "stochastic rounding",
+        "Compute and apply gradient update to 16-bit (BF16/FP16) parameters for Adam optimizer "
+        "using stochastic rounding",
         py::call_guard<py::gil_scoped_release>());
   m.def("multi_tensor_adam_param_remainder",
         &transformer_engine::pytorch::multi_tensor_adam_param_remainder_cuda,
@@ -765,8 +765,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::call_guard<py::gil_scoped_release>());
   m.def("multi_tensor_adam_capturable_sr",
         &transformer_engine::pytorch::multi_tensor_adam_capturable_sr_cuda,
-        "Compute and apply gradient update to BF16 parameters for Adam optimizer with CUDA graph "
-        "support, LR scheduling, and stochastic rounding",
+        "Compute and apply gradient update to 16-bit (BF16/FP16) parameters for Adam optimizer "
+        "with CUDA graph support, LR scheduling, and stochastic rounding",
         py::call_guard<py::gil_scoped_release>());
   m.def("multi_tensor_adam_capturable_master",
         &transformer_engine::pytorch::multi_tensor_adam_capturable_master_cuda,
@@ -775,8 +775,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::call_guard<py::gil_scoped_release>());
   m.def("multi_tensor_adam_capturable_master_sr",
         &transformer_engine::pytorch::multi_tensor_adam_capturable_master_sr_cuda,
-        "Compute and apply gradient update to BF16 parameters for Adam optimizer with CUDA graph "
-        "support, LR scheduling, FP32 master weights, and stochastic rounding",
+        "Compute and apply gradient update to 16-bit (BF16/FP16) parameters for Adam optimizer "
+        "with CUDA graph support, LR scheduling, FP32 master weights, and stochastic rounding",
         py::call_guard<py::gil_scoped_release>());
   m.def("multi_tensor_sgd", &transformer_engine::pytorch::multi_tensor_sgd_cuda,
         "Fused SGD optimizer for list of contiguous tensors",
