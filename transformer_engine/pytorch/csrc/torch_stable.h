@@ -23,7 +23,8 @@
  * Migrated code is written against this surface, which is restricted to what
  * torch::stable provides. With NVTE_WITH_TORCH_STABLE it maps to torch::stable
  * (requires torch >= 2.15); without it (the default) it maps to the full torch
- * ABI, keeping support for older torch versions intact. */
+ * ABI, keeping support for older torch versions intact. The extension still
+ * depends on the full torch ABI until all files have been migrated. */
 namespace transformer_engine::pytorch::torch_stable {
 
 #ifdef NVTE_WITH_TORCH_STABLE

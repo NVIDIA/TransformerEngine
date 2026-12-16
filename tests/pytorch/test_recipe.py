@@ -57,6 +57,27 @@ fp8_block_scaling_available, reason_for_no_fp8_block_scaling = te.is_fp8_block_s
 fp4_available, reason_for_no_fp4 = te.is_nvfp4_available(return_reason=True)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("tensor_kind", ["tensor", "parameter", "subclass"])
+def test_compute_amax(dtype, transpose, tensor_kind):
+    tensor = torch.randn(16, 32, dtype=dtype, device="cuda")
+    if transpose:
+        tensor = tensor.t()
+    expected = tensor.abs().max().float().reshape(1)
+    if tensor_kind == "parameter":
+        tensor = torch.nn.Parameter(tensor)
+    elif tensor_kind == "subclass":
+
+        class TensorSubclass(torch.Tensor):
+            pass
+
+        tensor = tensor.as_subclass(TensorSubclass)
+    amax = torch.zeros(1, dtype=torch.float32, device="cuda")
+    tex.compute_amax(tensor, amax)
+    torch.testing.assert_close(amax, expected)
+
+
 # FP8 per tensor delayed scaling
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
 class TestFP8Recipe:
