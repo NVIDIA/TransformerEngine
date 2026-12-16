@@ -5,11 +5,12 @@
  ************************************************************************/
 #pragma once
 
-#include <algorithm>
 #include <assert.h>
 #include <cuda_runtime.h>
 #include <transformer_engine/multi_tensor.h>
 #include <transformer_engine/transformer_engine.h>
+
+#include <algorithm>
 
 #include "../common.h"
 
@@ -230,8 +231,8 @@ void multi_tensor_apply_prefix(int64_t block_size, int64_t chunk_size,
 
       const bool tensors_full = (loc_tensor_info == kMaxTensors);
       const bool blocks_full = (total_blocks == kMaxPrefixBlocksPerLaunch);
-      const bool last_work = (t == static_cast<int>(num_tensors_per_list) - 1 &&
-                              chunk_offset == chunks_this_tensor);
+      const bool last_work =
+          (t == static_cast<int>(num_tensors_per_list) - 1 && chunk_offset == chunks_this_tensor);
       if (tensors_full || blocks_full || last_work) {
         tl.num_tensors = loc_tensor_info;
         multi_tensor_apply_prefix_kernel<BLOCK_THREADS, MIN_BLOCKS_PER_SM>

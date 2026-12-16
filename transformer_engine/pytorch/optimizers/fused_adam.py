@@ -762,9 +762,7 @@ class FusedAdam(torch.optim.Optimizer):
             master_direct_fp32 = master_param_dtype == torch.float32
 
             all_states_direct = (
-                exp_avg_direct
-                and exp_avg_sq_direct
-                and (not master_weights or master_direct_fp32)
+                exp_avg_direct and exp_avg_sq_direct and (not master_weights or master_direct_fp32)
             )
 
             for p in group["params"]:

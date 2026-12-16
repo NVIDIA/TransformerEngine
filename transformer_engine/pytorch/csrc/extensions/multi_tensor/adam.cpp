@@ -38,8 +38,8 @@ struct AdamRngStateHolder {
     if (!philox_args.captured_) {
       host_rng[0] = static_cast<int64_t>(philox_args.seed_.val);
       host_rng[1] = static_cast<int64_t>(philox_args.offset_.val);
-      te_tensor = makeTransformerEngineTensor(static_cast<void *>(host_rng),
-                                              std::vector<size_t>{2}, DType::kInt64);
+      te_tensor = makeTransformerEngineTensor(static_cast<void *>(host_rng), std::vector<size_t>{2},
+                                              DType::kInt64);
     } else {
       auto rng_state_opts = at::TensorOptions().dtype(torch::kInt64).device(torch::kCUDA);
       device_rng = torch::empty({2}, rng_state_opts);

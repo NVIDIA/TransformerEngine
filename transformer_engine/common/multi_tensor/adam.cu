@@ -218,9 +218,8 @@ __device__ __forceinline__ void load_vec4_as_float(const T *ptr, float (&out)[IL
     out[2] = f23.x;
     out[3] = f23.y;
   } else {
-    static_assert(
-        std::is_same_v<T, float> || std::is_same_v<T, bf16> || std::is_same_v<T, fp16>,
-        "load_vec4_as_float only supports float, bf16, and fp16.");
+    static_assert(std::is_same_v<T, float> || std::is_same_v<T, bf16> || std::is_same_v<T, fp16>,
+                  "load_vec4_as_float only supports float, bf16, and fp16.");
   }
 }
 
@@ -244,9 +243,8 @@ __device__ __forceinline__ void store_vec4_from_float(T *ptr, const float (&in)[
     raw.y = *reinterpret_cast<const uint32_t *>(&h23);
     *reinterpret_cast<uint2 *>(ptr) = raw;
   } else {
-    static_assert(
-        std::is_same_v<T, float> || std::is_same_v<T, bf16> || std::is_same_v<T, fp16>,
-        "store_vec4_from_float only supports float, bf16, and fp16.");
+    static_assert(std::is_same_v<T, float> || std::is_same_v<T, bf16> || std::is_same_v<T, fp16>,
+                  "store_vec4_from_float only supports float, bf16, and fp16.");
   }
 }
 
@@ -563,8 +561,8 @@ struct AdamFunctorMasterParamRemainder {
       init_adam_philox(rng, rng_state, tl.start_tensor_this_launch, tensor_loc, chunk_idx);
     }
 
-    auto reconstruct_and_update = [&](MATH_T (&r_g)[ILP], MATH_T (&r_m)[ILP], MATH_T (&r_v)[ILP],
-                                      int16_t (&local_p)[ILP], int16_t (&local_p_rem)[ILP]) {
+    auto reconstruct_and_update = [&](MATH_T(&r_g)[ILP], MATH_T(&r_m)[ILP], MATH_T(&r_v)[ILP],
+                                      int16_t(&local_p)[ILP], int16_t(&local_p_rem)[ILP]) {
       MATH_T r_p[ILP];
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
@@ -1222,12 +1220,12 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
                 g_in_type_te, g_in_type,
                 TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
                     moment_type_te, moment_type,
-                    multi_tensor_apply_prefix<5>(
-                        BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
-                        AdamFunctorMaster<p_in_type, g_in_type, float, moment_type, int32_t,
-                                          true>(),
-                        stream, beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
-                        (adamMode_t)mode, weight_decay, adam_rng);)));
+                    multi_tensor_apply_prefix<5>(BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
+                                                 AdamFunctorMaster<p_in_type, g_in_type, float,
+                                                                   moment_type, int32_t, true>(),
+                                                 stream, beta1, beta2, bias_correction1,
+                                                 bias_correction2, epsilon, lr, (adamMode_t)mode,
+                                                 weight_decay, adam_rng);)));
       } else {
         NVTE_ERROR("Expected 4 or 5 tensor lists, but found ", num_tensor_lists);
       }

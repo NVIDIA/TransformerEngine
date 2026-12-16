@@ -1863,9 +1863,7 @@ class TestFusedAdamStochasticRounding:
             assert abs(p.float().mean().item() - expected) < 5e-4
             if store_remainders:
                 rec = self._reconstruct_sr_master(p, opt.state[p]["master_param"])
-                torch.testing.assert_close(
-                    rec, torch.full_like(rec, expected), rtol=0.0, atol=2e-6
-                )
+                torch.testing.assert_close(rec, torch.full_like(rec, expected), rtol=0.0, atol=2e-6)
             elif master_weights:
                 master = opt.state[p]["master_param"]
                 torch.testing.assert_close(
