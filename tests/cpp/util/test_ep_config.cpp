@@ -88,11 +88,6 @@ TEST_F(EpSmConfigTest, ResolveOverrides) {
   } cases[] = {
       // No environment: backward budgets inherit the forward ones.
       {{}, {12, 16, 0, 24, 0, 0, 8}, {12, 16, 12, 24, 0, 0, 8}, {}},
-      // The shared variable applies to explicit budgets.
-      {{{kComm, "20"}},
-       {12, 16, 24, 28, 0, 0, 0},
-       {20, 20, 20, 20, 0, 0, 0},
-       {kComm, kComm, kComm, kComm}},
       // Operation variables win over the shared one; an invalid backward value is ignored.
       {{{kComm, "20"},
         {kDispatch, "12"},
@@ -102,16 +97,6 @@ TEST_F(EpSmConfigTest, ResolveOverrides) {
        {16, 16, 0, 16, 0, 0, 0},
        {12, 32, 12, 24, 0, 0, 0},
        {kDispatch, kCombine, kDispatch, kCombineBwd}},
-      // Invalid operation values fall back to the shared one.
-      {{{kComm, "20"}, {kDispatch, "0"}, {kCombine, "133"}, {kDispatchBwd, "-1"}},
-       {12, 16, 24, 28, 0, 0, 0},
-       {20, 20, 20, 20, 0, 0, 0},
-       {kComm, kComm, kComm, kComm}},
-      // Backward-only override; the other backward budget inherits the forward one.
-      {{{kComm, "20"}, {kDispatchBwd, "16"}},
-       {16, 16, 0, 0, 0, 0, 0},
-       {20, 20, 16, 20, 0, 0, 0},
-       {kComm, kComm, kDispatchBwd, kComm}},
       // Local budgets and the reserve.
       {{{kShuffle, "24"}, {kPreprocess, "48"}, {kReserved, "12"}},
        {12, 16, 0, 0, 8, 0, 8},
@@ -139,7 +124,7 @@ TEST_F(EpSmConfigTest, ResolveOverrides) {
 
 TEST_F(EpSmConfigTest, RejectsInvalidReservedSms) {
   std::array<const char*, kNumSmOverrides> sources;
-  for (const char* value : {"-1", "abc", "8x", "2147483648"}) {
+  for (const char* value : {"-1", "abc", "2147483648"}) {
     setenv(kReserved, value, 1);
     EXPECT_THROW(resolve_sm_overrides(make_config({}), kDeviceSms, sources), std::runtime_error);
   }

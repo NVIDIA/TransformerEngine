@@ -488,17 +488,8 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   cfg.max_num_sms = NCCL_EP_AUTO;
   cfg.dispatch_num_sms = to_nccl_ep(group_config.dispatch_fwd_num_sms);
   cfg.combine_num_sms = to_nccl_ep(group_config.combine_fwd_num_sms);
-  // Pass backward overrides directly; keep AUTO for forward inheritance otherwise.
-  cfg.dispatch_bwd_num_sms = to_nccl_ep(
-      override_sources[kDispatchBwd] != nullptr &&
-              std::strcmp(override_sources[kDispatchBwd], "NCCL_EP_DISPATCH_BWD_SMS") == 0
-          ? group_config_.dispatch_bwd_num_sms
-          : group_config.dispatch_bwd_num_sms);
-  cfg.combine_bwd_num_sms =
-      to_nccl_ep(override_sources[kCombineBwd] != nullptr &&
-                         std::strcmp(override_sources[kCombineBwd], "NCCL_EP_COMBINE_BWD_SMS") == 0
-                     ? group_config_.combine_bwd_num_sms
-                     : group_config.combine_bwd_num_sms);
+  cfg.dispatch_bwd_num_sms = to_nccl_ep(group_config.dispatch_bwd_num_sms);
+  cfg.combine_bwd_num_sms = to_nccl_ep(group_config.combine_bwd_num_sms);
   // 0 = NCCL_EP_AUTO, which enables eager mode (recv buffers sized per routing).
   cfg.max_recv_tokens_per_rank = static_cast<unsigned int>(group_config.max_recv_tokens_per_rank);
   cfg.zero_copy = group_config.zero_copy ? NCCL_EP_ZERO_COPY_ON : NCCL_EP_ZERO_COPY_OFF;
