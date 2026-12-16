@@ -1180,6 +1180,9 @@ struct AdamStochasticRoundingFunctor {
     if (vec_aligned) {
       for (; i_start + tile_stride <= limit; i_start += tile_stride) {
         const index_t i_base = i_start + static_cast<index_t>(threadIdx.x) * ILP;
+        // Generate Philox draws before loading tensor vectors so Philox scratch registers do not
+        // overlap with loaded vector registers.
+        const uint2 rand_w = philox16.next_pair(rng);
         GradVec g_vec;
         MomentVec m_vec, v_vec;
         g_vec.load_from(g + i_base);
@@ -1190,7 +1193,6 @@ struct AdamStochasticRoundingFunctor {
           RemVec local_p, local_rem;
           local_p.load_from(reinterpret_cast<const int16_t *>(p) + i_base);
           local_rem.load_from(p_aux + i_base);
-          const uint2 rand_w = philox16.next_pair(rng);
 #pragma unroll
           for (int ii = 0; ii < ILP; ii++) {
             MATH_T gf = static_cast<MATH_T>(g_vec.data.elt[ii]);
@@ -1210,7 +1212,6 @@ struct AdamStochasticRoundingFunctor {
         } else if constexpr (HAS_MASTER) {
           MathVec p_master_vec;
           p_master_vec.load_from(p_aux + i_base);
-          const uint2 rand_w = philox16.next_pair(rng);
           ParamVec p_out;
 #pragma unroll
           for (int ii = 0; ii < ILP; ii++) {
@@ -1240,7 +1241,6 @@ struct AdamStochasticRoundingFunctor {
         } else {
           ParamVec p_vec;
           p_vec.load_from(p + i_base);
-          const uint2 rand_w = philox16.next_pair(rng);
 #pragma unroll
           for (int ii = 0; ii < ILP; ii++) {
             MATH_T gf = static_cast<MATH_T>(g_vec.data.elt[ii]);
