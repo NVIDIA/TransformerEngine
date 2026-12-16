@@ -2,55 +2,47 @@
 
 ## Regressions and integration paths
 
-- For a bug fix, map the original symptom and trigger to the smallest test case through the
-  production entry point that exhibited the failure. Check whether an existing test protects the
-  corrected outcome or can do so with a small parameter addition.
-- Ask what failure a caller would observe. When a test inspects private state, intercepts
-  calls, or reproduces implementation logic, identify an input or sequence of calls that
-  would expose the failure through the production API. For example, reproduce an attention
-  backward crash with the triggering configuration and compare outputs and gradients.
-  Use instrumentation on a diagnostic rerun to confirm dispatch or explain a failure.
-  Keep those diagnostics out of the regression test. Use benchmarks for performance claims.
-- If production coverage needs unavailable hardware or dependencies, record the gap. Use real
-  capability guards for GPU behavior. A simulated capability cannot establish behavior
-  on the corresponding device.
-- Find the authoritative launcher under `qa/` and verify registration, settings, and supported
-  hardware. Cover affected distributed contracts such as FSDP checkpointing or sharded optimizer
-  state when single-process tests cannot observe the failure.
+- For bug fixes, map the symptom and trigger to the smallest test through the production entry
+  point that failed, checking whether an existing test already covers it or can with a parameter
+  addition.
+- Focus on caller-observable failures: when a test inspects private state, intercepts calls, or
+  duplicates implementation logic, replace it with inputs or call sequences that expose the failure
+  through the production API (e.g., reproducing an attention backward crash and checking outputs
+  and gradients). Keep diagnostic instrumentation out of regression tests, and use benchmarks for
+  performance claims.
+- Record coverage gaps from unavailable hardware or dependencies. Use real capability guards for
+  GPU behavior rather than simulated capabilities.
+- Verify registration, settings, and hardware support in the authoritative `qa/` launcher, and
+  cover distributed contracts (e.g., FSDP checkpointing, sharded optimizer state) when
+  single-process tests cannot expose the failure.
 
 ## Test audit
 
-The test auditor reviews each added or materially changed test and meaningful parameter
-group independently. Use the [repository guide](../../../AGENTS.md) and the
-[test conventions](../../develop/references/tests.md). Report findings to the main reviewer
-with file and line references. Do not edit files, post comments, or delegate.
+Review each added or modified test and parameter group independently using
+[AGENTS.md](../../../AGENTS.md) and [test conventions](../../develop/references/tests.md). Report
+findings with `file:line` references to the main reviewer; do not edit files, post comments, or
+delegate.
 
-For each case, record the inputs, production entry point, actual implementation, expected and
-asserted results, reference, tolerance, missing checks, and overlap with existing coverage.
-Include deleted or weakened assertions. For regressions, identify whether the case observes
-the original symptom or checks an implementation decision, and why it would fail before the fix.
+For each case, record inputs, production entry point, executed implementation, asserted results,
+reference, tolerance, missing checks, deleted/weakened assertions, and overlap with existing tests
+(noting whether regression tests check the user-visible symptom and why they fail pre-fix):
 
-- Trace dispatch from the fixtures and inputs. For each new implementation or fallback, check
-  whether the suite would expose an incorrect result on a supported workload. Focus boundary
-  shapes, layouts, dtypes, recipes, and error cases on specific failure modes.
-- Check correctness-bearing results, including auxiliary outputs, mutations, saved tensors,
-  scales, metadata, groups, and gradients where they matter. Use an independent reference or
-  analytical result.
-- Trace each implementation's output to its assertion. Would the test fail if that call skipped
-  its writes? Check whether earlier results could survive in a reused buffer or a later call
-  could overwrite the evidence before the assertion.
-- Before requesting another test, name a realistic failure that existing assertions across
-  all layers would miss. Check the actual path and assertions together. A frontend test can
-  verify kernel numerics, while a smoke test that merely launches the same kernel cannot.
-  When suggesting consolidation, name the surviving test and explain how it catches the failure.
+- Trace dispatch from fixtures and inputs to verify each new path or fallback is tested on a
+  supported workload, targeting boundary shapes, layouts, dtypes, recipes, and error cases at
+  specific failure modes.
+- Verify assertions cover all correctness-bearing outputs (auxiliary outputs, mutations, saved
+  tensors, scales, metadata, groups, gradients) against an independent or analytical reference.
+- Trace each implementation's output to its assertion to ensure skipped writes cannot pass via
+  reused buffers or be overwritten before comparison.
+- Before requesting a new test, name a realistic failure that existing checks across all layers
+  would miss (noting that frontend tests can verify kernel numerics while launch-only smoke tests
+  cannot). When suggesting consolidation, name the surviving test and how it catches the failure.
 
 ## Numerical evidence
 
-- Apply the numerical guidance in `AGENTS.md`. Derive tolerance from the quantity under
-  comparison, operand quantization, accumulation, reduction order, cast points, output rounding,
-  and determinism. Expect exact agreement for a pure reorganization only when arithmetic and
-  determinism are preserved. For example, when operands are exactly representable in the
-  quantized format and the result is BF16, reason from the BF16 output and accumulation.
-- Check that the oracle and tolerances would expose plausible errors such as incorrect scales,
-  missing groups, transposed layouts, and unwritten outputs. For a dispatcher change, verify the
-  actual selected backend and compare its results under the triggering configuration.
+- Follow `AGENTS.md` numerical rules: derive tolerances from the compared quantity, operand
+  quantization, accumulation, reduction order, casts, rounding, and determinism (e.g., use BF16
+  output tolerances when quantized operands are constructed to be exact). Expect bitwise agreement
+  for reorganizations only when arithmetic and determinism are unchanged.
+- Verify references and tolerances catch wrong scales, missing groups, transposed layouts, and
+  unwritten outputs, and confirm dispatcher changes select and validate the intended backend.

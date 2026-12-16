@@ -403,12 +403,11 @@ for judgment.
 
 ## Task-specific guidance
 
-Read the skill that matches the work, and only the references it points to. Paths are relative to
-the repository root.
+Read only the matching skill and the references it points to (paths relative to the repo root):
 
-- [Develop](skills/develop/SKILL.md): read when writing or changing code or unit tests. Its
-  references cover PyTorch, JAX, and tests.
-- [Review](skills/review/SKILL.md): read when reviewing a change or preparing a PR for review.
+- [Develop](skills/develop/SKILL.md): writing or changing code or unit tests (references cover
+  PyTorch, JAX, and tests).
+- [Review](skills/review/SKILL.md): reviewing a change or preparing a PR for review.
 
 ## Contribution Requirements
 

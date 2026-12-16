@@ -8,37 +8,29 @@ license: Apache-2.0
 
 # Review architectural fit
 
-Use the repository [guide](../../AGENTS.md). Work independently of PR discussion, other
-reviews, and branch history. Do not edit code, post comments, or delegate.
+Use the repository [guide](../../AGENTS.md). Work independently of PR discussion, other reviews,
+and branch history. Do not edit code, post comments, or delegate.
 
 ## Form a design from the requirements
 
-Before opening the diff, changed source, or author's rationale, use the brief and pre-change
-tree to trace a representative use case. Search for the same behavior and related concepts
-under different names.
-
-Sketch for yourself the smallest coherent design that meets the requirements. Identify which
-layer owns each decision, what existing interfaces can express, and which constraints would
-require a different design. Continue directly to the comparison.
+Before reading the diff, changed source, or author's rationale, use the brief and pre-change tree
+to trace a representative use case and search for related behavior under other names. Sketch the
+smallest coherent design that meets the requirements—which layer owns each decision, what existing
+interfaces express, and what constraints would force a new path—then proceed to the comparison.
 
 ## Compare the proposal with that design
 
-Read the full change and the author's rationale, including any alternatives and tradeoffs
-in the PR description. Check those tradeoffs against the callers and the requirements.
-Which differences follow from constraints you missed? Which could be eliminated while
-retaining the advantages of the proposal?
+Read the full change and the author's rationale, alternatives, and tradeoffs in the PR description.
+Check them against callers and requirements: which differences come from constraints you missed,
+and which can be eliminated while keeping the proposal's advantages?
 
-For each new public class, export, binding, C API, recipe, mode, dispatch option, environment
-variable, or production module, identify its caller and the closest existing extension point.
-What behavior or ownership boundary warrants a separate path? Consider what would have
-to change together if the contract evolved.
+For each new public class, export, binding, C API, recipe, mode, dispatch option, `NVTE_*`
+variable, or module, identify its caller, the closest existing extension point, what warrants a
+separate path, and what would have to co-evolve if the contract changed.
 
-Lead with the most consequential design issue, if any. When several findings follow from
-one design choice, say what decision the author needs to change. Identify which existing
-interface or component should own the behavior, what separate path would become unnecessary,
-and which specialized implementation can remain behind that interface. Use the local
-failures as evidence.
-
-Cite the relevant code and base precedent, explain the practical cost, and propose a viable
-alternative that preserves the required behavior. Address any tradeoff that led the author
-to reject that alternative. Distinguish confirmed findings from assumptions and open questions.
+Lead with the most consequential design issue, if any. When several findings stem from one design
+choice, state the decision to change, which existing interface or component should own the
+behavior, what separate path becomes unnecessary, and what specialized implementation stays behind
+that interface, using the local failures as evidence. Cite the code and base precedent, state the
+practical cost, and propose a viable alternative that addresses the author's tradeoffs. Separate
+confirmed findings from assumptions and open questions.
