@@ -974,6 +974,8 @@ class MultiheadAttention(torch.nn.Module):
             if projection_cp_fusion_plan is not None:
                 max_seqlen_q, max_seqlen_kv = projection_cp_fusion_plan.maxima
                 pad_between_seqs = False
+                if projection_cp_fusion_plan.cu is not None and cu_seqlens_q_padded is None:
+                    cu_seqlens_q_padded, cu_seqlens_kv_padded = cu_seqlens_q, cu_seqlens_kv
 
         # =================================================
         # Pre-allocate memory for key-value cache for inference

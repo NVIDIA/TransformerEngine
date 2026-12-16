@@ -571,6 +571,9 @@ def prepare_projection_cp_fusion(
     metadata_valid = True
     metadata = (cu_seqlens_q, cu_seqlens_kv, cu_seqlens_q_padded, cu_seqlens_kv_padded)
     if thd:
+        if cu_seqlens_q_padded is None and cu_seqlens_kv_padded is None:
+            # The same full-row coverage and Q/KV equality checks apply to an unpadded pack.
+            metadata = (cu_seqlens_q, cu_seqlens_kv) * 2
         try:
             cu_seqlens, bounds, maxima = _cached_thd_metadata(
                 mha, x, cp, metadata, (max_seqlen_q, max_seqlen_kv)

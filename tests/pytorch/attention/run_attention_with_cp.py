@@ -1821,10 +1821,15 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                                         )
                                     )
                             ref_out = reference(xr, rotary_pos_emb=rope, **metadata)
+                            kwargs = metadata
+                            if test_sites and thd and microbatch == 0:
+                                kwargs = {
+                                    k: v for k, v in metadata.items() if not k.endswith("_padded")
+                                }
                             with (
                                 patch.dict(sys.modules, mega_up=None) if not mask else nullcontext()
                             ):
-                                out = candidate(xc, rotary_pos_emb=rope, **metadata)
+                                out = candidate(xc, rotary_pos_emb=rope, **kwargs)
                         if mixed:
                             assert calls == [getattr(reference, leg), getattr(candidate, leg)]
                         if test_sites:
