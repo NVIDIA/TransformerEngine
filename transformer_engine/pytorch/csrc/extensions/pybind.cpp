@@ -495,10 +495,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::call_guard<py::gil_scoped_release>());
   m.def("nvfp4_2d_multi_tensor_transpose",
         &transformer_engine::pytorch::nvfp4_2d_multi_tensor_transpose,
-        "Batched NVFP4 columnwise creation: transpose data and scales for multiple tensors",
+        "Batched NVFP4 columnwise creation: transpose data, scales, and optional amaxes for "
+        "multiple tensors",
         py::arg("rowwise_data_list"), py::arg("columnwise_data_list"),
         py::arg("rowwise_scale_inv_list"), py::arg("columnwise_scale_inv_list"), py::arg("M_list"),
-        py::arg("K_list"), py::call_guard<py::gil_scoped_release>());
+        py::arg("K_list"), py::arg("amax_rowwise_list") = std::vector<std::optional<at::Tensor>>{},
+        py::arg("amax_columnwise_list") = std::vector<std::optional<at::Tensor>>{},
+        py::call_guard<py::gil_scoped_release>());
   m.def("swap_first_dims", &transformer_engine::pytorch::swap_first_dims,
         "Swap first two tensor dimensions", py::arg("tensor"), py::kw_only(), py::arg("out"),
         py::call_guard<py::gil_scoped_release>());

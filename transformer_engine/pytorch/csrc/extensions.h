@@ -205,11 +205,12 @@ at::Tensor nvfp4_data_transpose(at::Tensor input, std::optional<at::Tensor> outp
 void nvfp4_2d_scale_transpose(at::Tensor input, at::Tensor output, int64_t M_tiles,
                               int64_t K_tiles);
 
-void nvfp4_2d_multi_tensor_transpose(std::vector<at::Tensor> rowwise_data_list,
-                                     std::vector<at::Tensor> columnwise_data_list,
-                                     std::vector<at::Tensor> rowwise_scale_inv_list,
-                                     std::vector<at::Tensor> columnwise_scale_inv_list,
-                                     std::vector<int64_t> M_list, std::vector<int64_t> K_list);
+void nvfp4_2d_multi_tensor_transpose(
+    std::vector<at::Tensor> rowwise_data_list, std::vector<at::Tensor> columnwise_data_list,
+    std::vector<at::Tensor> rowwise_scale_inv_list,
+    std::vector<at::Tensor> columnwise_scale_inv_list, std::vector<int64_t> M_list,
+    std::vector<int64_t> K_list, std::vector<std::optional<at::Tensor>> amax_rowwise_list = {},
+    std::vector<std::optional<at::Tensor>> amax_columnwise_list = {});
 
 void nvfp4_expand_scale_to_fp8(at::Tensor input, at::Tensor output, int64_t tile_rows,
                                int64_t tile_cols, int64_t rows_padded, int64_t block_len,

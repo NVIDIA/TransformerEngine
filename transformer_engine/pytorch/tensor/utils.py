@@ -1440,6 +1440,8 @@ def _nvfp4_2d_multi_tensor_transpose(nvfp4_tensors: List[NVFP4Tensor]):
     columnwise_data_list = []
     rowwise_scale_inv_list = []
     columnwise_scale_inv_list = []
+    amax_rowwise_list = []
+    amax_columnwise_list = []
     M_list = []
     K_list = []
 
@@ -1485,11 +1487,15 @@ def _nvfp4_2d_multi_tensor_transpose(nvfp4_tensors: List[NVFP4Tensor]):
         M_list.append(M)
         K_list.append(K)
 
-        # Copy amax if needed
-        if tensor._amax_columnwise is None and tensor._amax_rowwise is not None:
-            tensor._amax_columnwise = tensor._amax_rowwise.clone()
-        elif tensor._amax_rowwise is not None:
-            tensor._amax_columnwise.copy_(tensor._amax_rowwise)
+        # Allocate columnwise amax if needed; copy is fused into the transpose kernel
+        if tensor._amax_rowwise is not None:
+            if tensor._amax_columnwise is None:
+                tensor._amax_columnwise = torch.empty_like(tensor._amax_rowwise)
+            amax_rowwise_list.append(tensor._amax_rowwise)
+            amax_columnwise_list.append(tensor._amax_columnwise)
+        else:
+            amax_rowwise_list.append(None)
+            amax_columnwise_list.append(None)
 
     # Dispatch to C++ multi-tensor kernel
     tex.nvfp4_2d_multi_tensor_transpose(
@@ -1499,6 +1505,8 @@ def _nvfp4_2d_multi_tensor_transpose(nvfp4_tensors: List[NVFP4Tensor]):
         columnwise_scale_inv_list,
         M_list,
         K_list,
+        amax_rowwise_list,
+        amax_columnwise_list,
     )
 
 
