@@ -931,6 +931,44 @@ def test_fp8_recipe_unpickle_rebuilds_missing_quant_params(recipe):
     assert restored.fp8_quant_bwd_grad.power_2_scale == recipe.fp8_quant_bwd_grad.power_2_scale
 
 
+def _first_entry_amax(amax_history: torch.Tensor) -> torch.Tensor:
+    return amax_history[0]
+
+
+def _unit_scale(amax: torch.Tensor, scale: torch.Tensor, fp8_max: float, recipe) -> torch.Tensor:
+    return torch.ones_like(scale)
+
+
+@pytest.mark.parametrize(
+    "other_kwargs",
+    [
+        {"amax_compute_algo": "most_recent"},
+        {"amax_compute_algo": _first_entry_amax},
+        {"scaling_factor_compute_algo": _unit_scale},
+    ],
+    ids=["most_recent", "callable_amax_compute_algo", "callable_scaling_factor_compute_algo"],
+)
+def test_delayed_scaling_autocast_key_tracks_compute_algos(other_kwargs, monkeypatch):
+    """Delayed scaling recipes that only differ in their amax or scale algorithm
+    must not share amax reduction buffers or autocast arguments."""
+    monkeypatch.setattr(FP8GlobalStateManager, "quantization_state", quantization.FP8GlobalState())
+    base = DelayedScaling()
+    other = DelayedScaling(**other_kwargs)
+    base_key = FP8GlobalStateManager.get_unique_autocast_key(base)
+    other_key = FP8GlobalStateManager.get_unique_autocast_key(other)
+    assert base_key != other_key
+    assert (
+        FP8GlobalStateManager.get_unique_autocast_key(DelayedScaling(**other_kwargs)) == other_key
+    )
+
+    with te.autocast(enabled=False, recipe=base):
+        with te.autocast(enabled=False, recipe=other):
+            pass
+    autocast_arguments = FP8GlobalStateManager.quantization_state.autocast_arguments
+    assert autocast_arguments[base_key][0] is base
+    assert autocast_arguments[other_key][0] is other
+
+
 @pytest.mark.skipif(not fp8_block_scaling_available, reason=reason_for_no_fp8_block_scaling)
 @pytest.mark.parametrize(
     "role", ["fp8_quant_fwd_inp", "fp8_quant_fwd_weight", "fp8_quant_bwd_grad"]

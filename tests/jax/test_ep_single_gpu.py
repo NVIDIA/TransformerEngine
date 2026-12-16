@@ -14,6 +14,7 @@ from transformer_engine.jax.cpp_extensions import ep as ep_extensions
 from transformer_engine.jax.cpp_extensions.misc import jax_dtype_to_te_dtype
 from transformer_engine.jax.ep import (
     EpLayerConfig,
+    EpSmConfig,
     ep_bootstrap,
     ep_combine,
     ep_dispatch,
@@ -60,6 +61,12 @@ def test_ep_finalize_is_idempotent(monkeypatch, ep_size):
     # Other EP APIs must continue to reject use before bootstrap.
     with pytest.raises(RuntimeError, match="EpConfig has not been set"):
         ep_extensions.get_ep_config()
+
+
+def test_ep_bootstrap_rejects_max_num_sms_with_sm_config():
+    """max_num_sms and sm_config are mutually exclusive."""
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        ep_bootstrap(1, 0, 4, 8, 16, 8, max_num_sms=8, sm_config=EpSmConfig())
 
 
 def test_ep1_bootstrap_dispatch_combine_and_gradients():
