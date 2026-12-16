@@ -61,6 +61,31 @@ MXFP8. A historical SM89 tag's tile and four-column expansion do not apply
 to V900. Graph capture and unsupported operand layouts retain the existing
 fallback policy.
 
+### Dense BF16 and MXFP8 on V900
+
+On V900 (BT 1.7), PyTorch `general_gemm` automatically submits eligible
+unfused BF16 and MXFP8 dense calls to the RTC list backend as one group.
+TN, NN and NT cover forward, dgrad and wgrad. The list API handles scale
+swizzling and uses a workspace local to the calling CUDA stream. Only the
+matrix views passed to RTC are flattened. Non-unit alpha or beta values use an
+FP32 temporary so that BF16 outputs are rounded after scaling.
+
+The existing `NVTE_USE_CUTLASS_GROUPED_GEMM` and
+`NVTE_USE_CUTLASS_GROUPED_GEMM_RTC` switches apply to dense calls as well.
+Leave both unset for automatic selection or set both to 1 and use
+`NVTE_FORCE_RTC_NO_FALLBACK=1` for strict validation. Setting either backend
+switch to 0 restores regular TE dispatch. Use strict RTC for V900 MXFP8
+training because the vendor BLAS backward path has known limitations.
+Fused BF16 calls, unsupported BF16 strides or alignment, and BF16 graph
+capture keep regular TE dispatch. MXFP8 RTC requires eager execution,
+unfused outputs and a reduction dimension divisible by 32.
+
+```bash
+python -m pytest -q tests/pytorch/test_v900_dense_gemm.py
+```
+
+### MegaMoE
+
 Use `transformer_engine.pytorch.mxfp8_mega_moe` for eager V900 MXFP8
 training. Its arguments follow `bf16_mega_moe` and both input activations
 and master weights are BF16. Hidden and intermediate dimensions must be

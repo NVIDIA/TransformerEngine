@@ -13,12 +13,15 @@ from ._mega_moe_train_route import prepare, return_grad, stage_source
 
 
 @triton.jit
-def _activation(z, prob, raw, y, I: tl.constexpr, B: tl.constexpr):
+def _activation(z, prob, raw, y, I: tl.constexpr, B: tl.constexpr, LIMIT: tl.constexpr = None):
     r = tl.program_id(0)
     j = tl.program_id(1) * B + tl.arange(0, B)
     base = r.to(tl.int64) * I
     g = tl.load(z + 2 * base + j, j < I, 0).to(tl.float32)
     u = tl.load(z + 2 * base + I + j, j < I, 0).to(tl.float32)
+    if LIMIT is not None:
+        g = tl.minimum(g, LIMIT)
+        u = tl.maximum(-LIMIT, tl.minimum(u, LIMIT))
     h = g * tl.sigmoid(g) * u
     if raw is not None:
         tl.store(raw + base + j, h, j < I)
@@ -55,22 +58,24 @@ def _activation_flat(z, prob, raw, y, count, I: tl.constexpr, B: tl.constexpr, r
     tl.store(y + index, activation * scale, valid)
 
 
-def _save_activation(z, prob, raw, y, route=None):
+def _save_activation(z, prob, raw, y, route=None, *, clamp_value=None):
     rows, width = y.shape
     if not y.numel():
         return
-    if width in (512, 2304):
+    if width in (512, 2304) and clamp_value is None:
         block = 2048
         _activation_flat[(triton.cdiv(y.numel(), block),)](
             z, prob, raw, y, y.numel(), width, block, route, num_warps=8
         )
     else:
         block = 1024 if width == 3072 else 256
-        _activation[(rows, triton.cdiv(width, block))](z, prob, raw, y, width, block)
+        _activation[(rows, triton.cdiv(width, block))](z, prob, raw, y, width, block, clamp_value)
 
 
 @triton.jit
-def _activation_grad(dy, z, prob, raw, dz, dp, I: tl.constexpr, B: tl.constexpr, route=None):
+def _activation_grad(
+    dy, z, prob, raw, dz, dp, I: tl.constexpr, B: tl.constexpr, route=None, LIMIT: tl.constexpr = None
+):
     r = tl.program_id(0)
     j = tl.arange(0, B)
     base = r.to(tl.int64) * I
@@ -83,10 +88,20 @@ def _activation_grad(dy, z, prob, raw, dz, dp, I: tl.constexpr, B: tl.constexpr,
     g = tl.load(z + 2 * base + j, j < I, 0).to(tl.float32)
     u = tl.load(z + 2 * base + I + j, j < I, 0).to(tl.float32)
     grad = tl.load(dy + base + j, j < I, 0).to(tl.float32)
+    if LIMIT is not None:
+        gate_live = g <= LIMIT
+        up_live = tl.abs(u) <= LIMIT
+        g = tl.minimum(g, LIMIT)
+        u = tl.maximum(-LIMIT, tl.minimum(u, LIMIT))
     s = tl.sigmoid(g)
     scaled = grad * tl.load(prob + r)
-    tl.store(dz + 2 * base + j, scaled * u * s * (1.0 + g * (1.0 - s)), j < I)
-    tl.store(dz + 2 * base + I + j, scaled * (g * s), j < I)
+    dg = scaled * u * s * (1.0 + g * (1.0 - s))
+    du = scaled * (g * s)
+    if LIMIT is not None:
+        dg = tl.where(gate_live, dg, 0.0)
+        du = tl.where(up_live, du, 0.0)
+    tl.store(dz + 2 * base + j, dg, j < I)
+    tl.store(dz + 2 * base + I + j, du, j < I)
     h = g * s * u if raw is None else tl.load(raw + base + j, j < I, 0)
     tl.store(dp + r, tl.sum(grad * h, 0))
 

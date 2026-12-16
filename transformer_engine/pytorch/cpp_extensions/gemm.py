@@ -20,6 +20,7 @@ from ..tensor.storage.nvfp4_tensor_storage import NVFP4TensorStorage
 from ..tensor.utils import is_custom
 from ..custom_recipes.gemm import custom_gemm
 from ...debug.pytorch.debug_quantization import DebugQuantizer
+from . import v900_gemm
 
 
 __all__ = [
@@ -138,6 +139,13 @@ def general_gemm(
 
     alpha = validate_gemm_scale(alpha, True)
     beta = validate_gemm_scale(beta, accumulate)
+    if v900_gemm.is_enabled(A.device):
+        fused_args = (quantization_params, bias, ub, ub_type, extra_output, gelu_in)
+        fused = any(v is not None for v in fused_args) or gelu or bulk_overlap
+        with torch.cuda.device(A.device):
+            result = v900_gemm.dense_gemm(A, B, layout, out_dtype, out, alpha, beta, grad, fused)
+        if result is not None:
+            return result, None, None, None
     workspace = get_cublas_workspace(A.device.index, ub is not None, False)
 
     if ub_type is not None:

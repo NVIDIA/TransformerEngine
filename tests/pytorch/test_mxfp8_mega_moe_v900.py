@@ -31,7 +31,7 @@ def _decode(x, column=False):
 
 
 @torch.no_grad()
-def _reference(x, ids, probs, w1, w2, dy):
+def _reference(x, ids, probs, w1, w2, dy, limit=None):
     # Keep independent FP32 slot buffers. In wgrad, the reduction axis changes
     # and both operands have to be requantized down the token dimension.
     out = x.new_zeros((*ids.shape, x.size(1)), dtype=torch.float32)
@@ -49,6 +49,9 @@ def _reference(x, ids, probs, w1, w2, dy):
         grad = F.pad(dy[rows], (0, 0, 0, pad))
         z = (_decode(src) @ _decode(a).T).bfloat16()
         g, u = z.float().chunk(2, dim=1)
+        if limit is not None:
+            live = torch.cat((g <= limit, u.abs() <= limit), 1)
+            g, u = g.clamp(max=limit), u.clamp(-limit, limit)
         s = g.sigmoid()
         act = g * s * u
         y = (act * score).bfloat16()
@@ -58,6 +61,8 @@ def _reference(x, ids, probs, w1, w2, dy):
         dp[rows, slots] = (dh * act).sum(1)[:count]
         da = dh * score
         dz = torch.cat((da * u * s * (1 + g * (1 - s)), da * (g * s)), 1).bfloat16()
+        if limit is not None:
+            dz.masked_fill_(~live, 0)
         ds = (_decode(dz) @ _decode(a, True)).bfloat16()
         dx[rows, slots] = ds[:count].float()
         dw2[expert] = (_decode(grad, True).T @ _decode(y, True)).bfloat16()
@@ -66,7 +71,8 @@ def _reference(x, ids, probs, w1, w2, dy):
 
 
 @pytest.mark.parametrize("tokens,hidden,width", [(513, 512, 256), (97, 256, 512), (1, 128, 128)])
-def test_v900_mxfp8_mega_moe(tokens, hidden, width):
+@pytest.mark.parametrize("limit", [None, 0.5])
+def test_v900_mxfp8_mega_moe(tokens, hidden, width, limit):
     rng = torch.Generator(device="cuda").manual_seed(422)
 
     def sample(m, n, scale=1.0):
@@ -82,8 +88,8 @@ def test_v900_mxfp8_mega_moe(tokens, hidden, width):
     prob.requires_grad_()
     w1 = [sample(2 * width, hidden, hidden**-0.5) for _ in range(4)]
     w2 = [sample(hidden, width, width**-0.5) for _ in range(4)]
-    ref = _reference(x, ids, prob, w1, w2, dy)
-    out = te.mxfp8_mega_moe(x, ids, prob, w1, w2)
+    ref = _reference(x, ids, prob, w1, w2, dy, limit)
+    out = te.mxfp8_mega_moe(x, ids, prob, w1, w2, clamp_value=limit)
     grads = torch.autograd.grad(out, (x, prob, *w1, *w2), dy)
     for i, (got, expected) in enumerate(zip((out, *grads), ref)):
         assert got.dtype == expected.dtype and got.shape == expected.shape
@@ -93,4 +99,6 @@ def test_v900_mxfp8_mega_moe(tokens, hidden, width):
             error = (got.float() - expected.float()).norm() / expected.float().norm()
             assert error < 0.012, (i, error.item())
     with torch.no_grad():
-        torch.testing.assert_close(te.mxfp8_mega_moe(x, ids, prob, w1, w2), out, atol=0, rtol=0)
+        torch.testing.assert_close(
+            te.mxfp8_mega_moe(x, ids, prob, w1, w2, clamp_value=limit), out, atol=0, rtol=0
+        )

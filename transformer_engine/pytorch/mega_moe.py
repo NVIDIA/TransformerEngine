@@ -5,6 +5,7 @@
 """Routed BF16, FP16 and block-scaled MXFP8 SwiGLU on the PPU RTC backend."""
 
 from functools import lru_cache
+import math
 import os
 import sys
 from typing import Optional, Sequence
@@ -292,6 +293,7 @@ def mxfp8_mega_moe(
     fc2_weights: Sequence[Tensor],
     *,
     ep_group: Optional[torch.distributed.ProcessGroup] = None,
+    clamp_value: Optional[float] = None,
 ) -> Tensor:
     """V900 eager MegaMoE with MXFP8 E4M3 expert GEMMs and BF16 activations.
 
@@ -299,6 +301,7 @@ def mxfp8_mega_moe(
     master weights. Hidden and intermediate widths must be multiples of 128.
     Quantize operands along the reduction axis of each of the six GEMMs with
     E8M0 scales per 32 values. Training uses straight-through gradients.
+    If clamp_value=L, apply min(gate,L) and clamp(up,-L,L) before SwiGLU.
     """
     from .utils import is_ppu_device
 
@@ -312,8 +315,12 @@ def mxfp8_mega_moe(
         raise ValueError("MXFP8 MegaMoE requires H and I to be positive multiples of 128")
     from ._mega_moe_mx import mx_forward
 
+    if clamp_value is not None and (not math.isfinite(clamp_value) or clamp_value <= 0):
+        raise ValueError("clamp_value must be finite and positive")
     with torch.cuda.device(x.device):
-        return mx_forward(x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group)
+        return mx_forward(
+            x, expert_ids, routing_weights, fc1_weights, fc2_weights, ep_group, clamp_value
+        )
 
 
 def fp16_mega_moe(

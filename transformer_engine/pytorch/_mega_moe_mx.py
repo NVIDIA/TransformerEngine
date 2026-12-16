@@ -95,7 +95,8 @@ def _pad_routes(x, prob, offsets):
 
 class _MXTrain(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, ids, probs, group, peer_route, *weights):
+    def forward(ctx, x, ids, probs, group, peer_route, clamp_value, *weights):
+        ctx.clamp_value = clamp_value
         experts = len(weights) // 2
         w1, w2 = weights[:experts], weights[experts:]
         width = w2[0].size(1)
@@ -123,7 +124,7 @@ class _MXTrain(torch.autograd.Function):
                 cached.extend(qw1)
             del qw1
             y = x.new_empty((packed.size(0), width))
-            _save_activation(z, prob, None, y)
+            _save_activation(z, prob, None, y, clamp_value=clamp_value)
             qw2 = _weights(w2, training)
             result = _linear(_quantize(y, splits), qw2, splits)
             if training:
@@ -164,7 +165,8 @@ class _MXTrain(torch.autograd.Function):
                 dh = _linear(dyq, qw2, splits, backward=True)
                 width = y.size(1)
                 _activation_grad[(x.size(0),)](
-                    dh, z, prob, None, dz, dp, width, triton.next_power_of_2(width)
+                    dh, z, prob, None, dz, dp, width, triton.next_power_of_2(width),
+                    LIMIT=ctx.clamp_value,
                 )
                 dzq = _quantize(dz, splits, columnwise=True)
                 result = _linear(dzq, qw1, splits, backward=True)
@@ -186,10 +188,10 @@ class _MXTrain(torch.autograd.Function):
         dp = return_grad(dp, route, plan) if ctx.peer else _restore(
             dp.index_select(0, route), order, plan
         )
-        return dx, None, dp, None, None, *dw1, *dw2
+        return dx, None, dp, None, None, None, *dw1, *dw2
 
 
-def mx_forward(x, ids, probs, w1, w2, group):
+def mx_forward(x, ids, probs, w1, w2, group, clamp_value=None):
     if group is not None and group.size() in (8, 16) and _mega_moe_peer._peer_supported(group, x.device):
         state = _workspace(group)
         if state.training_supported:
@@ -201,7 +203,7 @@ def mx_forward(x, ids, probs, w1, w2, group):
                     peer = prepare(x, ids, probs, len(w1), w2[0].size(1), aligned, group)
                 if peer is not None:
                     try:
-                        return _MXTrain.apply(x, ids, probs, group, peer, *w1, *w2)
+                        return _MXTrain.apply(x, ids, probs, group, peer, clamp_value, *w1, *w2)
                     finally:
                         state.done.record(torch.cuda.current_stream(x.device))
-    return _MXTrain.apply(x, ids, probs, group, None, *w1, *w2)
+    return _MXTrain.apply(x, ids, probs, group, None, clamp_value, *w1, *w2)
