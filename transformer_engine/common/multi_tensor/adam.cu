@@ -986,12 +986,12 @@ void multi_tensor_adam_cuda(int chunk_size, Tensor noop_flag,
                 g_in_type_te, g_in_type,
                 TRANSFORMER_ENGINE_TYPE_SWITCH_FP32_BF16(
                     moment_type_te, moment_type,
-                    multi_tensor_apply<5>(
-                        BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
-                        AdamFunctorMaster<p_in_type, g_in_type, float, moment_type, int32_t,
-                                          true>(),
-                        stream, beta1, beta2, bias_correction1, bias_correction2, epsilon, lr,
-                        (adamMode_t)mode, weight_decay, rng_state_ptr);)));
+                    multi_tensor_apply<5>(BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
+                                          AdamFunctorMaster<p_in_type, g_in_type, float,
+                                                            moment_type, int32_t, true>(),
+                                          stream, beta1, beta2, bias_correction1, bias_correction2,
+                                          epsilon, lr, (adamMode_t)mode, weight_decay,
+                                          rng_state_ptr);)));
       } else {
         NVTE_ERROR("Expected 4 or 5 tensor lists, but found ", num_tensor_lists);
       }
@@ -1383,8 +1383,8 @@ void multi_tensor_adam_capturable_master_cuda(int chunk_size, Tensor noop_flag,
                   moment_type_te, moment_type,
                   multi_tensor_apply<5>(
                       (int64_t)BLOCK_SIZE, (int64_t)chunk_size, noop_flag, tensor_lists,
-                      AdamCapturableMasterFunctor<p_in_type, g_in_type, float, moment_type,
-                                                  int64_t, true>(),
+                      AdamCapturableMasterFunctor<p_in_type, g_in_type, float, moment_type, int64_t,
+                                                  true>(),
                       stream, beta1, beta2, reinterpret_cast<int *>(step.data.dptr),
                       bias_correction, epsilon, reinterpret_cast<float *>(lr.data.dptr),
                       (adamMode_t)mode, weight_decay,
@@ -1398,8 +1398,8 @@ void multi_tensor_adam_capturable_master_cuda(int chunk_size, Tensor noop_flag,
                   moment_type_te, moment_type,
                   multi_tensor_apply<5>(
                       BLOCK_SIZE, chunk_size, noop_flag, tensor_lists,
-                      AdamCapturableMasterFunctor<p_in_type, g_in_type, float, moment_type,
-                                                  int32_t, true>(),
+                      AdamCapturableMasterFunctor<p_in_type, g_in_type, float, moment_type, int32_t,
+                                                  true>(),
                       stream, beta1, beta2, reinterpret_cast<int *>(step.data.dptr),
                       bias_correction, epsilon, reinterpret_cast<float *>(lr.data.dptr),
                       (adamMode_t)mode, weight_decay,

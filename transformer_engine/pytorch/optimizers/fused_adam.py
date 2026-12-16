@@ -990,9 +990,7 @@ class FusedAdam(torch.optim.Optimizer):
                         )
                         apply_multi_tensor_adam(adam_remainder_func, tensor_lists)
                     else:
-                        adam_func = (
-                            self.multi_tensor_adam_sr if use_sr else self.multi_tensor_adam
-                        )
+                        adam_func = self.multi_tensor_adam_sr if use_sr else self.multi_tensor_adam
                         apply_multi_tensor_adam(adam_func, tensor_lists)
                 if len(p_fp8_model) > 0:
                     tensor_lists = [
