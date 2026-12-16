@@ -111,8 +111,8 @@ inline size_t row_ends_alignment(bool int64) { return int64 ? 16 : sizeof(int32_
 
 // The expert layout the GEMMs read: [num_experts + 1] int32 or int64 expert token offsets (rows):
 // expert 0's start (0), then each expert's padded row end. int64 row ends
-// (expert_token_offsets[1:]) must start 16-byte aligned. Returns whether it is int64.
-inline bool check_expert_token_offsets(const Tensor &expert_token_offsets, size_t num_experts) {
+// (expert_token_offsets[1:]) must start 16-byte aligned.
+inline void check_expert_token_offsets(const Tensor &expert_token_offsets, size_t num_experts) {
   const bool int64 = is_int64_layout(expert_token_offsets, "expert_token_offsets");
   check_vector(expert_token_offsets, num_experts + 1, expert_token_offsets.dtype(),
                "expert_token_offsets");
@@ -121,7 +121,6 @@ inline bool check_expert_token_offsets(const Tensor &expert_token_offsets, size_
   NVTE_CHECK(reinterpret_cast<uintptr_t>(row_ends) % row_ends_alignment(int64) == 0,
              "expert_token_offsets[1:] (the per-expert row ends) must start ",
              row_ends_alignment(int64), "-byte aligned");
-  return int64;
 }
 
 }  // namespace ep

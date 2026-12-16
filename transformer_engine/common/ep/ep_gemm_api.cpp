@@ -101,6 +101,8 @@ struct EpGemmContext {
   int combine_clusters;  // clusters beside the comm and the combine reduce
   // max_recv_tokens_per_rank == 0: the caller sized the recv buffers with nvte_ep_prepare.
   bool eager;
+  // The caller's expert layout is int64 rather than int32 (selects the GEMMs' row-ends dtype).
+  bool row_ends_int64 = true;
 
   // The per-expert slab alignment, which is also the rows the dispatch writes per readiness flag
   // and the GEMM waits on.
@@ -110,8 +112,8 @@ struct EpGemmContext {
 // comm_sms: the group's SM count of the NCCL EP call that the entry point overlaps; the GEMM runs
 // on the other SMs.
 EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg,
-                           const NVTEEpOverlapConfig* overlap_cfg,
-                           int NVTEEpGroupConfig::*comm_sms) {
+                           const NVTEEpOverlapConfig* overlap_cfg, int NVTEEpGroupConfig::*comm_sms,
+                           const NVTETensor expert_token_offsets = nullptr) {
   const NVTEEpLayerConfig cfg = ep::normalize_layer_config(layer_cfg);
   const size_t alignment = cfg.dispatch_output_per_expert_alignment;
   NVTE_CHECK(alignment == kRowsPerTile, "dispatch_output_per_expert_alignment must be ",
@@ -144,6 +146,10 @@ EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg,
       ep_sm / static_cast<int>(kClusterSize),
       std::max(1, (ep_sm - comm_sms_count - combine_reserve) / static_cast<int>(kClusterSize)),
       group.max_recv_tokens_per_rank == 0};
+  if (expert_token_offsets != nullptr) {
+    ctx.row_ends_int64 = ep::is_int64_layout(
+        *transformer_engine::convertNVTETensorCheck(expert_token_offsets), "expert_token_offsets");
+  }
   return ctx;
 }
 
@@ -217,7 +223,8 @@ ep::EpCombineGemmConfig combine_fwd_config(const EpGemmContext& ctx, size_t rows
                                  true,
                                  false,
                                  scaling_mode,
-                                 grid_clusters};
+                                 grid_clusters,
+                                 ctx.row_ends_int64};
 }
 
 // The forward dispatch_gemm GEMM of [rows, hidden] tokens and n output columns.
@@ -228,6 +235,7 @@ ep::EpDispatchGemmConfig dispatch_fwd_config(const EpGemmContext& ctx, size_t ro
                                   num_experts,  ctx.num_clusters, false,
                                   scaling_mode, ctx.alignment(),  dispatch_writes_layout(ctx)};
   config.glu_gate_then_up = ctx.overlap_cfg.glu_gate_then_up != 0;
+  config.row_ends_int64 = ctx.row_ends_int64;
   return config;
 }
 
@@ -240,6 +248,7 @@ ep::EpDispatchGemmConfig fc2_dgrad_config(const EpGemmContext& ctx, size_t rows,
       rows, hidden, ffn, num_experts, ctx.num_clusters, true, scaling_mode, ctx.alignment()};
   config.deterministic = ctx.group.deterministic != 0;
   config.glu_gate_then_up = ctx.overlap_cfg.glu_gate_then_up != 0;
+  config.row_ends_int64 = ctx.row_ends_int64;
   return config;
 }
 
@@ -259,7 +268,9 @@ ep::EpCombineGemmConfig fc1_dgrad_config(const EpGemmContext& ctx, size_t rows, 
                                  with_wgrad ? 0 : chunk,
                                  !with_wgrad,
                                  true,
-                                 scaling_mode};
+                                 scaling_mode,
+                                 0,
+                                 ctx.row_ends_int64};
 }
 
 // Which optional slices the per-call scratch holds, and their sizes.
@@ -447,8 +458,7 @@ struct Wgrad {
 std::optional<Wgrad> make_wgrad(const EpGemmContext& ctx, const Tensor& grad, const Tensor* x,
                                 const Tensor* weight_grad, bool accumulate, size_t rows,
                                 size_t num_experts, NVTEScalingMode scaling_mode,
-                                bool dependents_at_entry, size_t compiled_rows,
-                                bool row_ends_int64) {
+                                bool dependents_at_entry, size_t compiled_rows) {
   const bool mxfp8 = transformer_engine::is_mxfp8_scaling(scaling_mode);
   if (weight_grad == nullptr) {
     NVTE_CHECK(x == nullptr, "wgrad_input needs weight_grad");
@@ -491,12 +501,13 @@ std::optional<Wgrad> make_wgrad(const EpGemmContext& ctx, const Tensor& grad, co
              "weight_grad must be bfloat16 or float32");
   const size_t routed_tokens =
       static_cast<size_t>(ctx.group.max_tokens_per_rank) * ctx.layer_cfg.top_k;
-  Wgrad wgrad{&grad,
-              x,
-              weight_grad,
-              {compiled_rows, m, n, num_experts, 1, out_type == DType::kFloat32, accumulate,
-               dependents_at_entry, scaling_mode, ctx.alignment(), routed_tokens, row_ends_int64},
-              {}};
+  Wgrad wgrad{
+      &grad,
+      x,
+      weight_grad,
+      {compiled_rows, m, n, num_experts, 1, out_type == DType::kFloat32, accumulate,
+       dependents_at_entry, scaling_mode, ctx.alignment(), routed_tokens, ctx.row_ends_int64},
+      {}};
   const auto layout = wgrad.config.workspace_layout();
   NVTE_CHECK(layout.has_value(), "cannot query the weight-gradient workspace layout");
   wgrad.layout = *layout;
@@ -685,8 +696,8 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   using namespace transformer_engine;
   NVTE_CHECK(activation == NVTE_EP_ACTIVATION_SWIGLU,
              "nvte_ep_dispatch_gemm_fwd supports only the SwiGLU activation");
-  const EpGemmContext ctx =
-      make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::dispatch_fwd_num_sms);
+  const EpGemmContext ctx = make_context(
+      layer_cfg, overlap_cfg, &NVTEEpGroupConfig::dispatch_fwd_num_sms, expert_token_offsets);
   checkCuDriverContext(stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
   const Tensor& tokens_t = get_tensor(tokens, "tokens");
@@ -717,7 +728,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   check_2d(act_out_t, rows, n / 2, "act_out");
   check_2d(gemm_out_t, rows, n, "gemm_out");
   // The expert layout, counts and total share one dtype, int32 or int64, as NCCL EP writes them.
-  const bool offsets_int64 = check_expert_token_offsets(expert_token_offsets_t, num_experts);
+  check_expert_token_offsets(expert_token_offsets_t, num_experts);
   const DType layout_dtype = expert_token_offsets_t.dtype();
   check_vector(recv_tokens_per_expert_t, num_experts, layout_dtype, "recv_tokens_per_expert");
   check_vector(recv_topk_weights_t, rows, DType::kFloat32, "recv_topk_weights");
@@ -747,9 +758,8 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   // tiles from one workspace.
   const size_t crows = compile_rows(ctx, rows, num_experts);
   ep::WorkspaceLayout layout;
-  ep::EpDispatchGemmConfig config =
+  const ep::EpDispatchGemmConfig config =
       dispatch_fwd_config(ctx, crows, hidden, n, num_experts, scaling_mode);
-  config.row_ends_int64 = offsets_int64;
   // No count exchange before the dispatch when the dispatch writes the GEMM's expert layout.
   const bool device_layout = config.device_layout;
   std::vector<tvm::ffi::Function> gemms{get_gemm(config, &layout)};
@@ -840,8 +850,8 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
                               const NVTEEpOverlapConfig* overlap_cfg, cudaStream_t stream) {
   NVTE_API_CALL(nvte_ep_combine_gemm_fwd);
   using namespace transformer_engine;
-  const EpGemmContext ctx =
-      make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::combine_fwd_num_sms);
+  const EpGemmContext ctx = make_context(
+      layer_cfg, overlap_cfg, &NVTEEpGroupConfig::combine_fwd_num_sms, expert_token_offsets);
   checkCuDriverContext(stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
   const Tensor& gemm_in_t = get_tensor(gemm_in, "gemm_in");
@@ -874,7 +884,7 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
     NVTE_CHECK(gemm_in_t.dtype() == DType::kBFloat16 && weight_t.dtype() == DType::kBFloat16,
                "gemm_in and weight must be bfloat16 or MXFP8");
   }
-  const bool offsets_int64 = check_expert_token_offsets(expert_token_offsets_t, num_experts);
+  check_expert_token_offsets(expert_token_offsets_t, num_experts);
   const bool weighted = recv_topk_weights_t != nullptr;
   if (weighted) {
     check_vector(*recv_topk_weights_t, rows, DType::kFloat32, "recv_topk_weights");
@@ -885,8 +895,8 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
   // clusters beside the combine only.
   ep::WorkspaceLayout layout;
   const size_t crows = compile_rows(ctx, rows, num_experts);
-  ep::EpCombineGemmConfig config = combine_fwd_config(ctx, crows, k, n, num_experts, scaling_mode);
-  config.row_ends_int64 = offsets_int64;
+  const ep::EpCombineGemmConfig config =
+      combine_fwd_config(ctx, crows, k, n, num_experts, scaling_mode);
   const size_t n_chunk = config.n_chunk;
   const tvm::ffi::Function gemm = get_gemm(config, &layout);
   // Own workspace for the signal, scheduler and alpha words; the expert layout is the caller's
@@ -937,8 +947,8 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
   using namespace transformer_engine;
   NVTE_CHECK(activation == NVTE_EP_ACTIVATION_SWIGLU,
              "nvte_ep_combine_gemm_bwd supports only the SwiGLU activation");
-  const EpGemmContext ctx =
-      make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::dispatch_bwd_num_sms);
+  const EpGemmContext ctx = make_context(
+      layer_cfg, overlap_cfg, &NVTEEpGroupConfig::dispatch_bwd_num_sms, expert_token_offsets);
   checkCuDriverContext(stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
   const Tensor& grad_result_t = get_tensor(grad_result, "grad_result");
@@ -991,7 +1001,7 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
                "grad_expert_out and grad_gemm_out must be bfloat16 or MXFP8");
     NVTE_CHECK(act_out == nullptr, "act_out is written for MXFP8 only");
   }
-  const bool offsets_int64 = check_expert_token_offsets(expert_token_offsets_t, num_experts);
+  check_expert_token_offsets(expert_token_offsets_t, num_experts);
   check_vector(recv_topk_weights_t, rows, DType::kFloat32, "recv_topk_weights");
   check_vector(grad_recv_topk_weights_t, rows, DType::kFloat32, "grad_recv_topk_weights");
 
@@ -1002,12 +1012,11 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
   const size_t crows = compile_rows(ctx, rows, num_experts);
   const std::optional<Wgrad> wgrad =
       make_wgrad(ctx, grad_expert_out_t, wgrad_input_t, weight_grad_t, accumulate_weight_grad, rows,
-                 num_experts, scaling_mode, /*dependents_at_entry=*/false, crows, offsets_int64);
+                 num_experts, scaling_mode, /*dependents_at_entry=*/false, crows);
 
   ep::WorkspaceLayout layout;
   ep::EpDispatchGemmConfig config =
       fc2_dgrad_config(ctx, crows, hidden, ffn, num_experts, scaling_mode);
-  config.row_ends_int64 = offsets_int64;
   // MXFP8: the columnwise grad_gemm_out and act_out are written when set.
   config.d_col = mxfp8 && grad_gemm_out_t.columnwise_data.dptr != nullptr;
   config.h = act_out != nullptr;
@@ -1118,8 +1127,8 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
                                const NVTEEpOverlapConfig* overlap_cfg, cudaStream_t stream) {
   NVTE_API_CALL(nvte_ep_dispatch_gemm_bwd);
   using namespace transformer_engine;
-  const EpGemmContext ctx =
-      make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::combine_bwd_num_sms);
+  const EpGemmContext ctx = make_context(
+      layer_cfg, overlap_cfg, &NVTEEpGroupConfig::combine_bwd_num_sms, expert_token_offsets);
   checkCuDriverContext(stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
   const Tensor& grad_gemm_out_t = get_tensor(grad_gemm_out, "grad_gemm_out");
@@ -1147,7 +1156,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   check_2d(grad_recv_tokens_t, rows, hidden, "grad_recv_tokens");
   NVTE_CHECK(grad_tokens_t.shape().size() == 2 && grad_tokens_t.shape()[1] == hidden,
              "grad_tokens must be [T, ", hidden, "]");
-  const bool offsets_int64 = check_expert_token_offsets(expert_token_offsets_t, num_experts);
+  check_expert_token_offsets(expert_token_offsets_t, num_experts);
   check_vector(grad_recv_topk_weights_t, rows, DType::kFloat32, "grad_recv_topk_weights");
   const NVTEScalingMode scaling_mode = overlap_scaling_mode(grad_gemm_out_t);
   const bool mxfp8 = scaling_mode == NVTE_MXFP8_1D_SCALING;
@@ -1163,7 +1172,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   const size_t crows = compile_rows(ctx, rows, num_experts);
   const std::optional<Wgrad> wgrad =
       make_wgrad(ctx, grad_gemm_out_t, wgrad_input_t, weight_grad_t, accumulate_weight_grad, rows,
-                 num_experts, scaling_mode, /*dependents_at_entry=*/true, crows, offsets_int64);
+                 num_experts, scaling_mode, /*dependents_at_entry=*/true, crows);
   // MXFP8: the call writes the columnwise wgrad_input from its rowwise data when that is set.
   const bool requant = wgrad && mxfp8 && wgrad_input_t->data.dptr != nullptr;
   const size_t chunk = combine_chunk(hidden, ctx.overlap_cfg.combine_chunk_hidden);
@@ -1171,9 +1180,8 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
 
   // The weight gradient runs beside the dispatch backward.
   ep::WorkspaceLayout layout;
-  ep::EpCombineGemmConfig config =
+  const ep::EpCombineGemmConfig config =
       fc1_dgrad_config(ctx, crows, k, hidden, num_experts, scaling_mode, wgrad.has_value());
-  config.row_ends_int64 = offsets_int64;
   const tvm::ffi::Function gemm = get_gemm(config, &layout);
   ScratchSpec scratch_spec{num_experts, crows};
   scratch_spec.wgrad_bytes = wgrad ? wgrad->layout.total_bytes : 0;

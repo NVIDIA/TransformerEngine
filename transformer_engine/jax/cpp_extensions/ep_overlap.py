@@ -107,11 +107,6 @@ def _sds(shape, dtype):
     return jax.ShapeDtypeStruct(tuple(int(s) for s in shape), dtype)
 
 
-def _no_scales():
-    """The zero-size scales of a BF16 operand."""
-    return jnp.zeros((0,), _E8M0)
-
-
 def _operand(t, name, colwise=False, swizzled=None):
     """(data, scale_inv, scaling_mode) of an overlap operand.
 
@@ -120,7 +115,7 @@ def _operand(t, name, colwise=False, swizzled=None):
     without the padding tail of a grouped allocation, in the layout the call reads (``swizzled``:
     a grouped tensor must say it holds GEMM-swizzled scales)."""
     if not isinstance(t, ScaledTensor):
-        return t, _no_scales(), ScalingMode.NO_SCALING
+        return t, jnp.zeros((0,), _E8M0), ScalingMode.NO_SCALING
     if isinstance(t, ScaledTensor2x):
         t = t.colwise_tensor if colwise else t.rowwise_tensor
     if not isinstance(t, ScaledTensor1x) or t.is_colwise != colwise:
@@ -322,7 +317,7 @@ def ep_dispatch_gemm_bwd(
     if ggo_mode.is_mxfp8_scaling:
         ggo_col, ggo_col_scale_inv, _ = _operand(grad_gemm_out, "grad_gemm_out", colwise=True)
     else:
-        ggo_col, ggo_col_scale_inv = jnp.zeros((0,), _E4M3), _no_scales()
+        ggo_col, ggo_col_scale_inv = jnp.zeros((0,), _E4M3), jnp.zeros((0,), _E8M0)
     w1, w1_scale_inv, w1_mode = _operand(w1, "w1", colwise=True, swizzled=True)
     recv_tokens, recv_scale_inv, recv_mode = _operand(recv_tokens, "recv_tokens", swizzled=False)
     scaling_mode = _scaling_mode(ggo_mode, w1_mode, recv_mode)
