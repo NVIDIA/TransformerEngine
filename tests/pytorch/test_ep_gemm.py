@@ -627,3 +627,280 @@ def test_ep_gemm_bf16_probability_controls_reject_mxfp8():
         args[names.index(field)] = True
         with pytest.raises(Exception, match="BF16"):
             tvm_ffi.get_global_func(name)(*args)
+
+
+@pytest.mark.parametrize("situ", [False, True], ids=["clamped", "situ"])
+@requires_kernels
+def test_ep_mxfp8_routed(situ):
+    """Check both probability placements, the saved BF16 state and columnwise dW2 input."""
+    from dataclasses import fields
+
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("The clamped and SiTU providers require SM100 or SM103")
+    FP8, SF = torch.float8_e4m3fn, torch.float8_e8m0fnu
+    T = dispatch_gemm.ROWS_PER_TILE
+    M, N, E, R, LIVE = 1024, 512, 3, 3 * T, 2 * T
+
+    def _pack(scale):
+        """SM100 scale atom, 32 adjacent K elements per scale, 128 rows by four scale columns."""
+        m, n = scale.shape
+        return (
+            scale.reshape(m // 128, 4, 32, n // 4, 4).permute(0, 3, 2, 1, 4).contiguous().flatten()
+        )
+
+    def _join(parts, stack=False):
+        # Reinterpret the one-byte formats so this also works on Torch without E8M0 cat.
+        dtype = parts[0].dtype
+        join = torch.stack if stack else torch.cat
+        if dtype in (FP8, SF):
+            return join([p.view(torch.uint8) for p in parts]).view(dtype)
+        return join(parts)
+
+    def _q(x, *, column=False, compact=False):
+        """Blockwise absmax, power-of-two round-up, nearest even E4M3 with independently laid out scales."""
+        if x.ndim == 3:
+            blocks = [_q(t, column=column, compact=compact) for t in x]
+            return tuple(_join([z[i] for z in blocks], stack=i != 1) for i in range(3))
+        src = x.T if column else x
+        grouped = src.float().reshape(src.shape[0], -1, 32)
+        amax = grouped.abs().amax(-1)
+        exponents = (amax / 448).log2().ceil().clamp(-127, 127)
+        exponents.masked_fill_(amax == 0, 0)
+        scale = torch.exp2(exponents)[:, :, None]
+        bits = (exponents + 127).to(torch.uint8)
+        q = (grouped / scale).to(FP8)
+        deq = (q.float() * scale).view_as(src)
+        q = q.view_as(src)
+        if column:
+            q, deq = q.T.contiguous(), deq.T.contiguous()
+        return q, (bits.flatten() if compact else _pack(bits)).view(SF), deq
+
+    def _qcols(t):
+        pieces = [_q(b, column=True) for b in t.split(T)]
+        return tuple(_join([z[i] for z in pieces]) for i in range(3))
+
+    def _decode(q, sf, column=False):
+        src = q.float().T if column else q.float()
+        m, n = src.shape
+        b = sf.view(torch.uint8).reshape(m // 128, n // 128, 32, 4, 4)
+        b = b.permute(0, 3, 2, 1, 4).reshape(m, n // 32)
+        value = src * torch.exp2(b.float() - 127).repeat_interleave(32, dim=1)
+        return value.T if column else value
+
+    def _uncol(q, sf):
+        return torch.cat(
+            [
+                _decode(b, scales, True)
+                for b, scales in zip(q.split(T), sf.split(T * q.shape[1] // 32), strict=True)
+            ]
+        )
+
+    def _grouped(a, b):
+        return torch.cat(
+            [a[:T].double() @ b[0].double(), a[T:LIVE].double() @ b[2].double()]
+        ).float()
+
+    def _launch(cfg, *args):
+        fields_ = [getattr(cfg, field.name) for field in fields(cfg) if field.name != "capability"]
+        name = f"test_ep_mx_ref_{cfg.activation}_{cfg.backward}_{cfg.glu_gate_then_up}"
+        assert dispatch_gemm.get_ep_dispatch_gemm_function(name, *fields_)
+        size, _, offset, _ = dispatch_gemm.workspace_layout(cfg)
+        workspace = torch.zeros(size, dtype=torch.uint8, device="cuda")
+        workspace.view(torch.int32)[offset // 4 :][: cfg.signal_capacity] = torch.arange(
+            cfg.signal_capacity, device="cuda", dtype=torch.int32
+        )
+        tvm_ffi.get_global_func(name)(
+            *args, workspace, ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+        )
+        torch.cuda.synchronize()
+
+    def _act(c, situ):
+        gate, up = c.chunk(2, 1)
+        if situ:
+            return (4 * torch.tanh(gate / 4) * torch.sigmoid(gate)) * (25 * torch.tanh(up / 25))
+        return torch.nn.functional.silu(gate.clamp(max=10)) * up.clamp(-10, 10)
+
+    stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+    gen = torch.Generator(device="cuda").manual_seed(184)
+
+    def zeros(*dims, dtype=torch.float32):
+        return torch.zeros(*dims, device="cuda", dtype=dtype)
+
+    def values(levels, *dims):
+        return torch.tensor(levels, device="cuda", dtype=torch.float32)[
+            torch.randint(len(levels), dims, generator=gen, device="cuda")
+        ]
+
+    # Independent, varying compact dispatch scales and expert-local swizzled weight scales.
+    x = values([-14, -10, -7, -2, -0.5, 0.25, 1, 2, 3, 4, 10, 12], R, M)
+    x *= values([0.25, 0.5, 1, 2], R, 1)
+    xq, xs, xr = _q(x, compact=True)
+    assert xs.view(torch.uint8).unique().numel() >= 4
+    identity = torch.eye(M, device="cuda")
+    w1 = torch.stack([(identity + identity.roll(3, 1) / 64) * a for a in (1.0, 0.5, 2.0)])
+    w1q, w1s, w1r = _q(w1)
+    eye = torch.eye(N, device="cuda").repeat(2, 1)
+    w2 = torch.stack(
+        [
+            (eye * 1.125 + eye.roll(1, 1) * 0.1875 - eye.roll(8, 1) * 0.75) * a
+            for a in (1.0, 0.5, 2.0)
+        ]
+    )
+    w2q, w2s, w2r = _q(w2)
+    w2c, w2cs, w2cr = _q(w2, column=True)
+    ends = torch.tensor([T, T, LIVE], device="cuda", dtype=torch.int64)
+    alpha = torch.ones(E, device="cuda")
+    norm = torch.ones(1, device="cuda")
+    cfg = dict(
+        num_clusters=8,
+        scaling_mode=MXFP8_1D_SCALING,
+        activation=int(situ),
+        glu_gate_then_up=True,
+        swiglu_limit=0.0 if situ else 10.0,
+    )
+    saved = zeros(R, 2 * N, dtype=torch.bfloat16)
+    a = zeros(R, N, dtype=FP8)
+    sa = zeros(R * N // 32, dtype=torch.uint8).view(SF)
+    _launch(
+        dispatch_gemm.DispatchGemmConfig(R, M, 2 * N, E, **cfg),
+        xq,
+        w1q,
+        w1s,
+        xs,
+        saved,
+        a,
+        sa,
+        ends,
+        alpha,
+        norm,
+    )
+    expected = _grouped(xr, w1r.mT)
+    torch.testing.assert_close(saved[:LIVE], expected.bfloat16(), rtol=0, atol=0)
+    assert saved[LIVE:].count_nonzero() == 0
+    act = _act(expected, situ)
+    aq, asf, ar = _q(act)
+    actual = _decode(a, sa)[:LIVE]
+    torch.testing.assert_close(
+        sa[: asf.numel()].view(torch.uint8), asf.view(torch.uint8), rtol=0, atol=0
+    )
+    assert (aq.float() != a[:LIVE].float()).sum() < 1e-4 * ar.numel()
+    assert (_q(_act(saved[:LIVE].float(), situ))[2] != ar).any()
+    # Reuse real FC1 outputs as FC2 inputs. Weight once on the FP32 result before BF16 storage.
+    p = torch.tensor([0.0, 0.375, 0.75, 1.0, 0.37, 0.71, 0.11, 0.91], device="cuda").repeat(R // 8)
+    args = (R, N, M, E, 8, 0, False, False, MXFP8_1D_SCALING)
+    name = f"test_ep_mx_fc2_{situ}"
+    assert combine_gemm.get_ep_combine_gemm_function(name, *args)
+    ws = zeros(combine_gemm.get_ep_combine_gemm_workspace_layout(*args)[0], dtype=torch.uint8)
+    y = zeros(R, M, dtype=torch.bfloat16)
+    tvm_ffi.get_global_func(name)(a, w2q, w2s, sa, y, ends, alpha, p, ws, stream)
+    acc = _grouped(actual, w2r.mT)
+    y_ref = (acc * p[:LIVE, None]).bfloat16()
+    assert ((acc.bfloat16().float() * p[:LIVE, None]).bfloat16() != y_ref).any()
+    torch.testing.assert_close(y[:LIVE], y_ref, rtol=0, atol=0)
+    assert y[LIVE:].count_nonzero() == 0
+    dy = values([-1, -0.75, -0.25, 0, 0.125, 0.25, 0.75, 1], R, M) * values([0.5, 1.0, 2.0], R, 1)
+    dy[1].zero_()
+    dyq, dys, dyr = _q(dy, compact=True)
+    dyc, dycs, dycr = _qcols(dy)
+    da = _grouped(dyr, w2cr)
+    c = saved[:LIVE].float().requires_grad_()
+    backward_act = _act(c, situ)
+    terms = da.double() * backward_act.double()
+    dot = terms.sum(1)
+    # The SiTU epilogue uses approximate tanh. Use a cancellation-aware
+    # envelope for these inputs, and independently check dP invariance below.
+    eps = torch.finfo(torch.float32).eps
+    bound = eps * (32 if situ else N.bit_length() + 4) * terms.abs().sum(1)
+    d = zeros(R, 2 * N, dtype=FP8)
+    dc = torch.zeros_like(d)
+    sd = zeros(R * 2 * N // 32, dtype=torch.uint8).view(SF)
+    sdc = torch.zeros_like(sd.view(torch.uint8)).view(SF)
+    h = zeros(R, N, dtype=FP8)
+    sh = zeros(R * N // 32, dtype=torch.uint8).view(SF)
+    dprob = torch.zeros_like(p)
+    for iteration, prob in enumerate((p, p.roll(3))):
+        dprob.zero_()
+        _launch(
+            dispatch_gemm.DispatchGemmConfig(R, M, N, E, backward=True, h=True, d_col=True, **cfg),
+            dyq,
+            w2c,
+            w2cs,
+            dys,
+            saved,
+            d,
+            dc,
+            sd,
+            sdc,
+            h,
+            sh,
+            dprob,
+            ends,
+            alpha,
+            prob,
+            norm,
+        )
+        href = backward_act.detach() * prob[:LIVE, None]
+        _, hs, hr = _qcols(href)
+        observed = _uncol(h, sh)[:LIVE]
+        (grad,) = torch.autograd.grad(backward_act, c, da * prob[:LIVE, None], retain_graph=True)
+        dp_error = (dprob[:LIVE].double() - dot).abs()
+        assert (dp_error <= bound).all()
+        torch.testing.assert_close(
+            sh[: hs.numel()].view(torch.uint8), hs.view(torch.uint8), rtol=0, atol=0
+        )
+        for got, want in (
+            (observed, hr),
+            (_decode(d, sd)[:LIVE], _q(grad)[2]),
+            (_uncol(dc, sdc)[:LIVE], _qcols(grad)[2]),
+        ):
+            if situ:
+                assert (got - want).norm() < 1e-3 * want.norm()
+            else:
+                torch.testing.assert_close(got, want, rtol=0, atol=0)
+        if not iteration:
+            first_dp = dprob[:LIVE].clone()
+        else:
+            assert (
+                (dprob[:LIVE] - first_dp).abs()
+                <= 2 * eps * (N.bit_length() + 4) * terms.abs().sum(1)
+            ).all()
+        assert h[LIVE:].float().count_nonzero() == 0 and dprob[LIVE:].count_nonzero() == 0
+        assert observed[1].count_nonzero() > 0 and dprob[1] == 0
+        if not iteration:
+            assert observed[0].count_nonzero() == 0 and dprob[0] != 0
+            first = observed.clone()
+        else:
+            assert (first != observed).any()
+        # dW2 consumes this very h, including its per-expert column scales.
+        wargs = (R, M, N, E, 8, True, False, False, MXFP8_1D_SCALING, T, LIVE)
+        name = f"test_ep_mx_dw2_{situ}_{iteration}"
+        assert wgrad_gemm.get_ep_wgrad_function(name, *wargs)
+        wws = zeros(wgrad_gemm.get_ep_wgrad_workspace_layout(*wargs)[0], dtype=torch.uint8)
+        counter = zeros(1, dtype=torch.int32)
+        dw = zeros(E, M, N)
+        tvm_ffi.get_global_func(name)(dyc, h, dycs, sh, dw, ends, wws, counter, stream)
+        refs = torch.stack(
+            [
+                dycr[:T].double().T @ observed[:T].double(),
+                torch.zeros_like(dw[1]).double(),
+                dycr[T:LIVE].double().T @ observed[T:].double(),
+            ]
+        )
+        scale = torch.stack(
+            [
+                dycr[:T].double().abs().T @ observed[:T].double().abs(),
+                torch.zeros_like(dw[1]).double(),
+                dycr[T:LIVE].double().abs().T @ observed[T:].double().abs(),
+            ]
+        )
+        independent = torch.stack(
+            [
+                dycr[:T].double().T @ hr[:T].double(),
+                torch.zeros_like(dw[1]).double(),
+                dycr[T:LIVE].double().T @ hr[T:].double(),
+            ]
+        )
+        assert (dw.double() - independent).norm() < 1e-3 * independent.norm()
+        assert (
+            (dw.double() - refs).abs() <= torch.finfo(torch.float32).eps * (T // 32) * scale
+        ).all()
