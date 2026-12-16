@@ -78,7 +78,7 @@ inline NVTEEpGroupConfig resolve_sm_overrides(NVTEEpGroupConfig config, int devi
   const char* reserved = std::getenv(kReservedName);
   if (reserved != nullptr && *reserved != '\0') {
     char* end = nullptr;
-    const long sms = std::strtol(reserved, &end, 10);
+    const auto sms = std::strtol(reserved, &end, 10);
     NVTE_CHECK(*end == '\0' && sms >= 0 && sms <= INT_MAX, kReservedName,
                " must be a non-negative int, got ", reserved);
     config.reserved_sms = static_cast<int>(sms);

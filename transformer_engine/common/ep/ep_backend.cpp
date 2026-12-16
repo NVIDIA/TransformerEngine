@@ -390,13 +390,6 @@ EPBackend::~EPBackend() {
   initialized_ = false;
 }
 
-namespace {
-
-std::mutex sm_env_mutex;
-std::string shuffle_sms_applied, preprocess_sms_applied;
-
-}  // namespace
-
 void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   NVTE_CHECK(!initialized_, "EPBackend already initialized");
 
@@ -487,18 +480,15 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
 
   // The local shuffle/preprocess SM budgets are process-wide NCCL EP env vars read at group
   // creation. Apply the resolved budget unless the user's variable already carries it.
+  static std::mutex sm_env_mutex;
   {
     std::lock_guard<std::mutex> lock(sm_env_mutex);
-    const auto set_sm_env = [](const char* name, int value, const char* source,
-                               std::string& applied) {
-      if (value <= 0 || source != nullptr) return;
-      applied = std::to_string(value);
-      transformer_engine::setenv(name, applied);
+    const auto set_sm_env = [](const char* name, int value, const char* source) {
+      if (value > 0 && source == nullptr) transformer_engine::setenv(name, std::to_string(value));
     };
-    set_sm_env("NCCL_EP_SHUFFLE_SMS", group_config_.shuffle_num_sms, override_sources[kShuffle],
-               shuffle_sms_applied);
+    set_sm_env("NCCL_EP_SHUFFLE_SMS", group_config_.shuffle_num_sms, override_sources[kShuffle]);
     set_sm_env("NCCL_EP_PREPROCESS_NUM_SMS", group_config_.preprocess_num_sms,
-               override_sources[kPreprocess], preprocess_sms_applied);
+               override_sources[kPreprocess]);
   }
 
   // NCCL EP reads NCCL_EP_DETERMINISTIC at group creation. A user-set value wins; otherwise apply
