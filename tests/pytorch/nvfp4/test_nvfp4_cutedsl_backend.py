@@ -11,11 +11,16 @@ TMA-staged (g2s) kernel. Only configs the CuTeDSL backend serves are tested.
 
 Stochastic rounding is checked statistically rather than byte for byte, since the g2r kernels draw
 Philox per output block and the CUDA kernel per thread.
+
+The kernels of NVFP4 quantization with the random Hadamard transform (RHT) are checked against
+the reference in test_nvfp4_rht_quantize_exact.py. Here they get the stochastic rounding check and
+the routing of large calls to CUDA.
 """
 
 # pylint: disable=wrong-import-position
 
 import ctypes
+import math
 import os
 
 import pytest
@@ -70,9 +75,11 @@ def set_cutedsl_backend(enabled):
     CORE_LIB.nvte_set_cutedsl_backend(1 if enabled else 0)
 
 
-@pytest.fixture(scope="module", autouse=True)
+@pytest.fixture(autouse=True)
 def _restore_backend_choice_from_env():
-    """Restore the flag that decides the CuTeDSL / CUDA backend choice when this pytest module is done."""
+    """Start each test from the environment's choice of the CuTeDSL / CUDA backend, which the
+    tests that compare the two change, and restore it after."""
+    set_cutedsl_backend(cutedsl_enabled)
     yield
     set_cutedsl_backend(cutedsl_enabled)
 
@@ -123,11 +130,15 @@ def quantize(quantizer, x, noop_flag=None, out=None):
     return out.quantize_(x, noop_flag=noop_flag)
 
 
-def get_cfg_key(stochastic_rounding, fast_math, row_scaled, columnwise):
-    """Mirror of NVFP4QuantConfig::to_key (quantize_transpose_nvfp4_cutedsl.cuh)."""
+def get_cfg_key(stochastic_rounding, fast_math, row_scaled, columnwise, rht=None):
+    """Mirror of NVFP4QuantConfig::to_key (quantize_transpose_nvfp4_cutedsl.cuh). For the RHT cast
+    fusion, rht is (rowwise, swizzled scales)."""
     major, minor = device_compute_capability()
     flags = (stochastic_rounding, fast_math, row_scaled, columnwise)
-    return f"cutedsl_nvfp4_sm{major * 10 + minor}_" + "_".join("1" if f else "0" for f in flags)
+    key = f"cutedsl_nvfp4_sm{major * 10 + minor}_" + "_".join("1" if f else "0" for f in flags)
+    if rht is not None:
+        key += "_rht_" + "_".join("1" if f else "0" for f in rht)
+    return key
 
 
 def extract_quantized_output(out, shape, rowwise, columnwise):
@@ -281,12 +292,15 @@ def test_cast_noop_flag(flag_is_set):
     device_compute_capability()[0] != 10, reason="CuTeDSL stochastic rounding needs SM 10.x"
 )
 @pytest.mark.parametrize("direction", DIRECTIONS, ids=get_direction_id)
-@pytest.mark.parametrize("kernel", ["g2r", "g2s-unaligned", "g2s-fastmath"])
+@pytest.mark.parametrize("kernel", ["g2r", "g2s-unaligned", "g2s-fastmath", "rht", "rht-swizzled"])
 def test_stochastic_rounding(kernel, direction, monkeypatch):
     """Every 16-element block holds one exact 6.0, which makes the encode coefficient exactly 1.0,
     and the other elements are 2.75: 3/4 of the way from 2 to 3 on the E2M1 grid. Correct
     stochastic rounding sends them to 3 with probability 0.75 and is deterministic for a fixed
-    seed. The g2s cases force the g2s kernel with a 16-byte-aligned input or fast math."""
+    seed. The g2s cases force the g2s kernel with a 16-byte-aligned input or fast math. The rht
+    cases quantize with the RHT, with compact or GEMM-swizzled scales; the columnwise output takes
+    its own input (see rht_columnwise_probe_input). On random input, their scales and amaxes must
+    equal those of round to nearest."""
     rowwise, columnwise = direction
     fast_math = kernel == "g2s-fastmath"
     monkeypatch.setenv("NVTE_USE_FAST_MATH", "1" if fast_math else "0")
@@ -299,19 +313,42 @@ def test_stochastic_rounding(kernel, direction, monkeypatch):
     x[:, ::NVFP4_BLOCK_SIZE] = 6.0
     probe = x == 2.75
     quantizer = make_quantizer(rowwise, columnwise, stochastic_rounding=True)
+    rht = kernel.startswith("rht")
+    swizzled = kernel == "rht-swizzled"
+    if rht:
+        quantizer = make_rht_quantizer(rowwise, columnwise, swizzled, stochastic_rounding=True)
+        x_col, probe_col = rht_columnwise_probe_input(quantizer, shape)
+    else:
+        x_col, probe_col = x, probe.T.contiguous()
 
     set_cutedsl_backend(True)
     try:
         out = extract_quantized_output(quantize(quantizer, x), shape, rowwise, columnwise)
         out_again = extract_quantized_output(quantize(quantizer, x), shape, rowwise, columnwise)
+        if rht and columnwise:
+            for o in (out, out_again):
+                o["columnwise data"] = extract_quantized_output(
+                    quantize(quantizer, x_col), shape, rowwise, columnwise
+                )["columnwise data"]
+        if rht:
+            # Stochastic rounding changes only the data: scales and amaxes equal round to nearest's.
+            x_rand = generate_input(shape)
+            rn_quantizer = make_rht_quantizer(rowwise, columnwise, swizzled)
+            sr = extract_quantized_output(quantize(quantizer, x_rand), shape, rowwise, columnwise)
+            rn = extract_quantized_output(
+                quantize(rn_quantizer, x_rand), shape, rowwise, columnwise
+            )
+            for name in sr:
+                if "data" not in name:
+                    assert torch.equal(sr[name], rn[name]), f"{name}: differs from round to nearest"
     finally:
         set_cutedsl_backend(False)
-    key = get_cfg_key(True, fast_math, False, columnwise)
+    key = get_cfg_key(True, fast_math, False, columnwise, rht=(rowwise, swizzled) if rht else None)
     assert tvm_ffi.get_global_func(key, allow_missing=True) is not None, key
 
     masks = {"rowwise data": probe}
     if columnwise:
-        masks["columnwise data"] = probe.T.contiguous()
+        masks["columnwise data"] = probe_col
     for name, mask in masks.items():
         assert torch.equal(out[name], out_again[name]), f"{name}: not deterministic"
         data = out[name]
@@ -386,3 +423,94 @@ def test_block_philox_matches_philox4x32():
             (seed_lo, seed_hi), (offset_lo, offset_hi, sub_lo, sub_hi), philox_rng.NUM_PHILOX_ROUNDS
         )
         assert [w & 0xFFFFFFFF for w in out] == expected, f"draw for {row}"
+
+
+# The CuTeDSL RHT kernels serve SM 10.x only; elsewhere the call stays on CUDA.
+requires_rht_cutedsl = pytest.mark.skipif(
+    device_compute_capability()[0] != 10, reason="the CuTeDSL RHT kernels need SM 10.x"
+)
+
+
+def make_rht_quantizer(rowwise, columnwise, swizzled_scales=False, stochastic_rounding=False):
+    quantizer = NVFP4Quantizer(
+        rowwise=rowwise,
+        columnwise=columnwise,
+        with_rht=True,
+        with_post_rht_amax=True,
+        stochastic_rounding=stochastic_rounding,
+    )
+    quantizer.optimize_for_gemm = swizzled_scales
+    return quantizer
+
+
+def rht_columnwise_probe_input(quantizer, shape):
+    """An input whose 16-element blocks of the columnwise output, after the transform, each hold
+    one 6.0 and fifteen 2.75s, and the mask of the 2.75s in that output."""
+    rows, cols = shape
+    # The columnwise output quantizes v @ rht_matrix for each 16-row block v of a column. The
+    # matrix is orthogonal and this v is exact in BF16, so the transform returns y exactly.
+    rht = quantizer.rht_matrix.double()
+    y = torch.full((NVFP4_BLOCK_SIZE,), 2.75, dtype=torch.float64, device="cuda")
+    y[0] = 6.0
+    v = (y @ rht.T).to(torch.bfloat16)
+    assert torch.equal(v.double() @ rht, y)
+    x = v.repeat(rows // NVFP4_BLOCK_SIZE)[:, None].expand(shape).contiguous()
+    probe = torch.arange(rows, device="cuda") % NVFP4_BLOCK_SIZE != 0
+    return x, probe.expand(cols, rows)
+
+
+# Waves of the CUDA kernel's grid above which RN calls with both outputs stay on CUDA: with compact
+# scales on SM 10.x (lower on SM 10.7), with GEMM-swizzled scales on SM 10.0 and 10.3.
+COMPACT_SCALES_MIN_WAVES = 2.5
+COMPACT_SCALES_MIN_WAVES_SM107 = 1.45
+SWIZZLED_SCALES_MIN_WAVES = 10.5
+
+
+@requires_rht_cutedsl
+@pytest.mark.parametrize(
+    "direction,swizzled_scales,stochastic_rounding,waves,cutedsl",
+    [
+        ((True, True), True, False, "above", False),
+        ((True, True), True, False, "below", True),
+        ((True, True), False, False, "above", False),
+        ((True, True), False, False, "below", True),
+        ((True, False), False, False, "above", True),
+        ((False, True), False, False, "above", True),
+        ((True, True), False, True, "above", True),
+    ],
+    ids=[
+        "swizzled-above",
+        "swizzled-below",
+        "compact-above",
+        "compact-below",
+        "rowwise-compact-above",
+        "columnwise-compact-above",
+        "stochastic-compact-above",
+    ],
+)
+def test_rht_many_waves_use_cuda(direction, swizzled_scales, stochastic_rounding, waves, cutedsl):
+    """A call whose CUDA grid of 128x1024 tiles covers the SMs more times than the threshold for its
+    scales stays on CUDA without a report if it rounds to nearest and has both outputs. Fewer
+    waves, one output, or stochastic rounding stay on CuTeDSL, and so do GEMM-swizzled scales
+    outside SM 10.0 and 10.3."""
+    if swizzled_scales and device_compute_capability() not in ((10, 0), (10, 3)):
+        cutedsl = True
+    if swizzled_scales:
+        min_waves = SWIZZLED_SCALES_MIN_WAVES
+    elif device_compute_capability() == (10, 7):
+        min_waves = COMPACT_SCALES_MIN_WAVES_SM107
+    else:
+        min_waves = COMPACT_SCALES_MIN_WAVES
+    rows = 16384
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    col_tiles = math.ceil((math.floor(min_waves * sms) + 1) / (rows // 1024))
+    col_tiles -= waves == "below"
+    shape = (rows, 128 * col_tiles)
+    quantizer = make_rht_quantizer(*direction, swizzled_scales, stochastic_rounding)
+    x = generate_input(shape)
+    quantize(quantizer, x)  # compile outside the profile
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        quantize(quantizer, x)
+    names = [event.name for event in prof.events()]
+    assert any("NVFP4QuantizeRHTG2SKernel" in name for name in names) == cutedsl
+    assert any("row_col_rht_gemm_device" in name for name in names) != cutedsl
