@@ -19,7 +19,6 @@ from cutlass import (
     Int32,
     Int64,
     Uint8,
-    Uint16,
     Uint32,
     Uint64,
 )
@@ -614,6 +613,7 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
             consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, self.NUM_WARPS),
             tx_count=TILE * TILE * 2,  # each load is a TILE x TILE x bf16 (2 bytes) tile
         )
+
         producer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self.NUM_BUFFERS
         )
@@ -758,22 +758,24 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         ## place anything is predicated: the data tensors are covered by TMA's out-of-bounds
         ## handling, the scale tensors are not.
         row_scales_tiler = (self.CHUNK_DIM_Y, self.SCALES_PER_CHUNK_X)
+        cS_row = cute.local_tile(
+            cute.make_identity_tensor(mS_row.shape), row_scales_tiler, (bidy, bidx)
+        )
         self.flush_scales(
             sS_row,
             mS_row,
-            cute.local_tile(
-                cute.make_identity_tensor(mS_row.shape), row_scales_tiler, (bidy, bidx)
-            ),
+            cS_row,
             (rows, cols // NVFP4_BLOCK_SCALING_SIZE),
         )
         if cutlass.const_expr(cfg.RETURN_TRANSPOSE):
             col_scales_tiler = (self.CHUNK_DIM_X, self.SCALES_PER_CHUNK_Y)
+            cS_col = cute.local_tile(
+                cute.make_identity_tensor(mS_col.shape), col_scales_tiler, (bidx, bidy)
+            )
             self.flush_scales(
                 sS_col,
                 mS_col,
-                cute.local_tile(
-                    cute.make_identity_tensor(mS_col.shape), col_scales_tiler, (bidx, bidy)
-                ),
+                cS_col,
                 (cols, rows // NVFP4_BLOCK_SCALING_SIZE),
             )
 
@@ -825,28 +827,36 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         the padded scale stride only guarantees 4 bytes, and scattered narrow stores are what an
         unoptimized epilogue spends most of the kernel's stalls on."""
         tidx, _, _ = cute.arch.thread_idx()
-        frg = cute.make_rmem_tensor(cute.size(sS, mode=[1]), Float8E4M3FN)
+        SCALES_PER_CHUNK = cute.size(sS, mode=[1])
+        frg = cute.make_rmem_tensor(SCALES_PER_CHUNK, Float8E4M3FN)
         cute.autovec_copy(sS[tidx, None], frg)
-        cS_row = cS[tidx, None]
+
+        cS_frag = cS[tidx, None]
+        frag_start_coord = cS_frag[0]
         # This thread's row of the chunk, addressed from its first coordinate.
-        gS_row = cute.make_tensor(
-            cute.domain_offset(cS_row[0], mS).iterator, cute.make_layout(cute.size(frg))
+        gS_frag = cute.make_tensor(
+            cute.domain_offset(frag_start_coord, mS).iterator, cute.make_layout(cute.size(frg))
         )
-        row, col = cS_row[0]
-        if row < valid[0]:
-            addr = gS_row.iterator.toint()
-            count = valid[1] - col  # scales in this row; the chunk's last column may be partial
-            if count >= cute.size(frg):
+        frag_row_start, frag_col_start = frag_start_coord
+
+        # If frag is fully outside the valid region, we don't need to do anything
+        # Since frag is laid as a single row, we only need to check if it's inside the valid region
+        if frag_row_start < valid[0]:
+            addr = gS_frag.iterator.toint()
+            valid_elements = cute.min(valid[1] - frag_col_start, SCALES_PER_CHUNK)
+            if valid_elements == SCALES_PER_CHUNK:
+                # The whole frag is valid: store it with the widest stores its alignment allows.
                 if addr % 8 == 0:
                     self.store_scale_bytes(frg, addr, 0, 8)
                 else:
                     self.store_scale_bytes(frg, addr, 0, 4)
                     self.store_scale_bytes(frg, addr, 4, 4)
             else:
-                # The row start is 4-byte aligned, so split the runtime count into aligned
-                # 4/2/1-byte pieces, one branch per possible count.
-                for k in cutlass.range_constexpr(1, cute.size(frg)):
-                    if count == k:
+                # Store only the valid prefix of the frag. store_scale_bytes needs a constexpr
+                # size, so branch on each possible count to turn the runtime valid_elements into
+                # the constexpr k, then cover k bytes with aligned 4/2/1-byte stores.
+                for k in cutlass.range_constexpr(1, SCALES_PER_CHUNK):
+                    if k == valid_elements:
                         for offset, size in aligned_pieces(k):
                             self.store_scale_bytes(frg, addr, offset, size)
 
@@ -859,9 +869,12 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
         size: cutlass.Constexpr[int],  # bytes to store with one instruction: 1, 2, 4 or 8
     ):
         """Store frg[offset : offset + size] with a single size-byte gmem store."""
-        dtype = {1: Uint8, 2: Uint16, 4: Uint32, 8: Uint64}[size]
+        src = cute.make_tensor(frg.iterator + offset, cute.make_layout(size))
         dst = cute.make_tensor(
-            cute.make_ptr(dtype, addr + offset, cute.AddressSpace.gmem, assumed_align=size),
-            cute.make_layout(1),
+            cute.make_ptr(Float8E4M3FN, addr + offset, cute.AddressSpace.gmem, assumed_align=size),
+            cute.make_layout(size),
         )
-        dst[0] = cute.recast_tensor(frg, dtype)[offset // size]
+        copy_atom = cute.make_copy_atom(
+            cute.nvgpu.CopyR2GOp(), Float8E4M3FN, num_bits_per_copy=8 * size
+        )
+        cute.copy(copy_atom, src, dst)
