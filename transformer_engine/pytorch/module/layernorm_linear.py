@@ -3,6 +3,7 @@
 # See LICENSE for license information.
 
 """LayerNormLinear API"""
+import functools
 import os
 import warnings
 import weakref
@@ -43,6 +44,7 @@ from ..utils import (
     warn_compile_eager_fallback,
     warn_if_compile_disabled,
     check_gemm_dims,
+    get_cudnn_version,
 )
 from ..distributed import (
     set_tensor_model_parallel_attributes,
@@ -896,6 +898,20 @@ def _layernorm_linear_setup_ctx(
     )
 
 
+@functools.lru_cache(maxsize=None)
+def _rmsnorm_bwd_add_supported(zero_centered_gamma: bool) -> bool:
+    """Whether ``tex.rmsnorm_bwd_add`` supports the configured RMSNorm backward backend.
+
+    With cuDNN older than 9.21, it uses the TE kernel, which cannot match cuDNN's
+    zero-centered gamma in weight dtype.
+    """
+    if not zero_centered_gamma or get_cudnn_version() >= (9, 21, 0):
+        return True
+    use_cudnn = bool(int(os.getenv("NVTE_NORM_BWD_USE_CUDNN") or "0"))
+    gamma_in_weight_dtype = bool(int(os.getenv("NVTE_ZERO_CENTERED_GAMMA_IN_WTYPE") or "0"))
+    return not (use_cudnn and gamma_in_weight_dtype)
+
+
 def _layernorm_linear_backward_impl(
     args: LayerNormLinearBwdArgs,
 ) -> Tuple[Union[torch.Tensor, None], ...]:
@@ -1422,12 +1438,14 @@ def _layernorm_linear_backward_impl(
             dgrad = dgrad + args.grad_ln_out
 
         # Norm gradient, plus the gradient w.r.t. the returned input. The RMSNorm
-        # backward kernel can add the latter if it has the norm weight's dtype.
+        # backward kernel can add the latter if it has the norm weight's dtype and
+        # the kernel supports the configured backend.
         grad_returned_input = args.grad_returned_input
         norm_bwd_adds_returned_input = (
             grad_returned_input is not None
             and args.normalization == "RMSNorm"
             and grad_returned_input.dtype == ln_weight.dtype
+            and _rmsnorm_bwd_add_supported(args.zero_centered_gamma)
         )
         dgamma = None
         dbeta = None

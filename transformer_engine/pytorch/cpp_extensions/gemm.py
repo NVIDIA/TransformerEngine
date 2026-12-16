@@ -304,7 +304,7 @@ def general_gemm(
             grad,
         )
         if C is not None:
-            out = torch.add(out, C.reshape(out.shape), alpha=beta)
+            out.add_(C.reshape(out.shape), alpha=beta)
         return out, *other_outputs
 
     _validate_native_gemm_output_quantizer(quantization_params)
