@@ -15,7 +15,9 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstring>
+#include <exception>
 #include <optional>
 #include <string>
 #include <utility>
@@ -28,6 +30,8 @@
 #include "ep_gemm_config.h"
 #include "ep_gemm_operands.h"
 #include "ep_overlap_kernels.h"
+#include "ep_shared.h"
+#include "nccl_ep_provider.h"
 
 namespace ep = transformer_engine::ep;
 
@@ -609,9 +613,218 @@ size_t gemm_workspace_bytes(const Config& config) {
   return layout->total_bytes;
 }
 
+struct SharedWorkspaceLayout {
+  size_t total;
+  size_t counter;
+  size_t row_end;
+  size_t alpha;
+};
+
+SharedWorkspaceLayout shared_layout(const ep::EpSharedGemmConfig& config) {
+  NVTE_CHECK(config.stage >= 0 && config.stage < 4, "shared stage must be 0, 1, 2 or 3");
+  NVTE_CHECK(config.rows > 0 && config.rows <= INT_MAX, "shared rows must be in [1, INT_MAX]");
+  NVTE_CHECK(
+      config.hidden > 0 && config.hidden % 256 == 0 && config.ffn > 0 && config.ffn % 256 == 0,
+      "shared hidden and ffn must be positive multiples of 256");
+  NVTE_CHECK(
+      config.num_clusters > 0 && config.num_clusters <= transformer_engine::cuda::sm_count() / 2,
+      "shared_max_active_clusters must fit the device's two-SM clusters");
+  NVTE_CHECK(std::isfinite(config.swiglu_limit) && config.swiglu_limit >= 0,
+             "shared swiglu_limit must be finite and nonnegative");
+  static auto& cache = ep::KeyedCache<SharedWorkspaceLayout>::create();
+  auto layout = cache.get(config.to_key(), [&]() -> std::optional<SharedWorkspaceLayout> {
+    auto result = ep::call_entry(ep::EpSharedGemmConfig::kLayoutName, config);
+    if (!result.has_value()) return std::nullopt;
+    auto values = result->try_cast<tvm::ffi::Array<int64_t>>();
+    NVTE_CHECK(values.has_value() && values->size() == 4, "invalid shared workspace layout");
+    for (int i = 0; i < 4; ++i) NVTE_CHECK((*values)[i] >= 0, "negative shared workspace offset");
+    return SharedWorkspaceLayout{
+        static_cast<size_t>((*values)[0]), static_cast<size_t>((*values)[1]),
+        static_cast<size_t>((*values)[2]), static_cast<size_t>((*values)[3])};
+  });
+  NVTE_CHECK(layout.has_value(), "shared expert ", kCutedslNeeds);
+  NVTE_CHECK(layout->row_end + sizeof(int64_t) <= layout->total &&
+                 layout->alpha + sizeof(float) <= layout->total &&
+                 layout->counter + sizeof(int32_t) <= layout->total,
+             "shared workspace offsets exceed allocation");
+  return *layout;
+}
+
+// Validate and initialize before any routed kernels. Launching the cached dense kernel bundle
+// inserts no helper, preserving PDL predecessor adjacency wherever the API schedules it.
+class SharedLaunch {
+ public:
+  SharedLaunch(int stage, const NVTEEpSharedExpert* args, cudaStream_t stream,
+               bool initialize_now = true, NVTETensor routed_output = nullptr)
+      : args_(args) {
+    if (args_ == nullptr) return;
+    owned_args_ = ep::normalize_shared_expert(args_);
+    args_ = &owned_args_;
+    ep::validate_shared_stage_options(*args_, stage);
+    const auto& weight = get_tensor(args_->weight, "shared_weight");
+    const auto wshape = weight.shape();
+    NVTE_CHECK(wshape.size() == 3 && wshape[0] == 1,
+               "shared_weight must have one local expert [1, output, input]");
+    const bool fc1 = stage == 0 || stage == 3;
+    const size_t hidden = fc1 ? wshape[2] : wshape[1];
+    NVTE_CHECK(!fc1 || wshape[1] % 2 == 0, "shared_weight FC1 must have 2*ffn rows");
+    const size_t ffn = fc1 ? wshape[1] / 2 : wshape[2];
+    const NVTETensor row_tensor = fc1 ? args_->input : stage == 1 ? args_->act : args_->grad_output;
+    const auto rshape = get_tensor(row_tensor, "shared input").shape();
+    NVTE_CHECK(rshape.size() == 2, "shared input must be two-dimensional");
+    const size_t rows = rshape[0];
+    config_ = {stage,
+               rows,
+               hidden,
+               ffn,
+               args_->max_active_clusters,
+               args_->use_pdl != 0,
+               args_->swiglu_limit,
+               args_->atomic_counter_claim != 0,
+               args_->deferred_fc1 != nullptr};
+    const auto aligned = [](const Tensor& t, const char* name) {
+      NVTE_CHECK(reinterpret_cast<uintptr_t>(t.data.dptr) % 16 == 0, name,
+                 " must be 16-byte aligned");
+    };
+    const auto check = [&](NVTETensor t, const char* name, size_t m, size_t n) {
+      const auto& value = get_tensor(t, name);
+      check_2d(value, m, n, name);
+      aligned(value, name);
+      NVTE_CHECK(value.dtype() == DType::kBFloat16, name, " must be BF16");
+    };
+    NVTE_CHECK(weight.dtype() == DType::kBFloat16, "shared_weight must be BF16");
+    aligned(weight, "shared_weight");
+    // These dense BF16 outputs can be written by concurrent grids.
+    const auto disjoint_outputs = [](NVTETensor left, NVTETensor right) {
+      const auto& lhs = get_tensor(left, "first output");
+      const auto& rhs = get_tensor(right, "second output");
+      const auto a = reinterpret_cast<uintptr_t>(lhs.data.dptr);
+      const auto b = reinterpret_cast<uintptr_t>(rhs.data.dptr);
+      NVTE_CHECK(a <= b ? lhs.numel() * sizeof(uint16_t) <= b - a
+                        : rhs.numel() * sizeof(uint16_t) <= a - b,
+                 "shared expert requires non-overlapping output buffers");
+    };
+    if (stage == 0 || stage == 3) check(args_->input, "shared_x", rows, hidden);
+    if (stage == 0 || stage == 2) check(args_->gate_up, "shared_gate_up", rows, 2 * ffn);
+    if (stage <= 2) check(args_->act, "shared_act", rows, ffn);
+    if (stage == 1) check(args_->output, "shared_out", rows, hidden);
+    if (stage == 1) {
+      disjoint_outputs(args_->output, routed_output);
+      const auto& out = get_tensor(args_->output, "shared_out");
+      const auto a = reinterpret_cast<uintptr_t>(out.data.dptr);
+      const size_t output_bytes = rows * hidden * sizeof(uint16_t);
+      const auto disjoint = [&](NVTETensor tensor, size_t bytes, const char* name) {
+        const auto b = reinterpret_cast<uintptr_t>(get_tensor(tensor, name).data.dptr);
+        NVTE_CHECK(a <= b ? output_bytes <= b - a : bytes <= a - b,
+                   "shared FC2 requires non-overlapping output and ", name);
+      };
+      disjoint(args_->act, rows * ffn * sizeof(uint16_t), "shared_act");
+      disjoint(args_->weight, hidden * ffn * sizeof(uint16_t), "shared_weight");
+      if (args_->deferred_fc1 != nullptr) {
+        const auto first = ep::normalize_shared_expert(args_->deferred_fc1);
+        for (const auto tensor : {first.input, first.weight, first.gate_up}) {
+          const auto shape = get_tensor(tensor, "deferred shared FC1 saved tensor").shape();
+          size_t bytes = sizeof(uint16_t);
+          for (const auto dim : shape) bytes *= dim;
+          disjoint(tensor, bytes, "deferred shared FC1 saved tensor");
+        }
+        disjoint(args_->workspace, workspace_span(args_->workspace).second, "shared_workspace");
+        disjoint(first.workspace, workspace_span(first.workspace).second, "shared_fc1_workspace");
+      }
+    }
+    if (stage == 2) check(args_->grad_output, "shared_grad_out", rows, hidden);
+    if (stage >= 2) {
+      check(args_->grad_gate_up, "shared_grad_gate_up", rows, 2 * ffn);
+      const auto& dw = get_tensor(args_->weight_grad, "shared_weight_grad");
+      aligned(dw, "shared_weight_grad");
+      NVTE_CHECK(dw.shape() == wshape && dw.dtype() == DType::kBFloat16,
+                 "shared_weight_grad must have the BF16 shared_weight shape");
+    }
+    if (stage == 3) {
+      check(args_->grad_x_gate, "shared_grad_x_gate", rows, hidden);
+      check(args_->grad_x_up, "shared_grad_x_up", rows, hidden);
+      disjoint_outputs(args_->grad_x_gate, args_->grad_x_up);
+      disjoint_outputs(args_->grad_x_gate, routed_output);
+      disjoint_outputs(args_->grad_x_up, routed_output);
+    }
+    const auto layout = shared_layout(config_);
+    auto [base, bytes] = workspace_span(args_->workspace);
+    NVTE_CHECK(bytes >= layout.total, "shared_workspace is too small");
+    NVTE_CHECK(reinterpret_cast<uintptr_t>(base) % 16 == 0,
+               "shared_workspace must be 16-byte aligned");
+    layout_ = layout;
+    kernel_ = config_.get_kernel();
+    NVTE_CHECK(kernel_.has_value(), "shared expert ", kCutedslNeeds);
+    // Metadata lives in disjoint ranges; zeroing the whole allocation concurrently with the
+    // scalar fills would race. Each fill below has a distinct destination.
+    init_.fill_words(base + layout.row_end, 1, static_cast<int32_t>(rows));
+    init_.fill_words(base + layout.row_end + sizeof(int32_t), 1, ep::kFillZero);
+    init_.fill_words(base + layout.alpha, 1, ep::kFillOne);
+    init_.fill_words(base + layout.counter, 1, ep::kFillZero);
+    if (layout.total > 128) init_.fill_bytes(base + 128, layout.total - 128, ep::kFillZero);
+    if (initialize_now) initialize(stream);
+  }
+
+  void initialize(cudaStream_t stream) const {
+    if (args_ != nullptr) ep::init_workspace(init_, stream);
+  }
+
+  void launch(cudaStream_t stream) const {
+    if (args_ == nullptr) return;
+    const auto wrap = [](NVTETensor t) {
+      return wrap_rowwise(get_tensor(t, "shared operand"), false);
+    };
+    auto w = wrap(args_->weight);
+    auto ws = wrap_raw(get_tensor(args_->workspace, "shared_workspace").data.dptr, kNVTEByte,
+                       layout_.total);
+    switch (config_.stage) {
+      case 0: {
+        auto x = wrap(args_->input), gu = wrap(args_->gate_up), act = wrap(args_->act);
+        (*kernel_)(&x, &w, &gu, &act, &ws, static_cast<void*>(stream));
+        break;
+      }
+      case 1: {
+        auto act = wrap(args_->act), out = wrap(args_->output);
+        (*kernel_)(&act, &w, &out, &ws, static_cast<void*>(stream));
+        break;
+      }
+      case 2: {
+        auto dy = wrap(args_->grad_output), gu = wrap(args_->gate_up), act = wrap(args_->act);
+        auto dgu = wrap(args_->grad_gate_up), dw = wrap(args_->weight_grad);
+        (*kernel_)(&dy, &w, &gu, &act, &dgu, &dw, &ws, static_cast<void*>(stream));
+        break;
+      }
+      case 3: {
+        auto x = wrap(args_->input), dgu = wrap(args_->grad_gate_up);
+        auto dxg = wrap(args_->grad_x_gate), dxu = wrap(args_->grad_x_up);
+        auto dw = wrap(args_->weight_grad);
+        (*kernel_)(&x, &w, &dgu, &dxg, &dxu, &dw, &ws, static_cast<void*>(stream));
+        break;
+      }
+    }
+  }
+
+ private:
+  NVTEEpSharedExpert owned_args_{};
+  const NVTEEpSharedExpert* args_;
+  ep::WorkspaceInit init_{};
+  ep::EpSharedGemmConfig config_{};
+  SharedWorkspaceLayout layout_{};
+  std::optional<tvm::ffi::Function> kernel_;
+};
+
 }  // namespace
 
 extern "C" {
+
+int nvte_ep_supports_shared_combine(void) { return ep::nccl_ep::supports_shared_combine() ? 1 : 0; }
+
+size_t nvte_ep_shared_workspace_size(int stage, size_t rows, size_t hidden_dim, size_t ffn_dim,
+                                     int max_active_clusters, int use_pdl, float swiglu_limit) {
+  const ep::EpSharedGemmConfig config{
+      stage, rows, hidden_dim, ffn_dim, max_active_clusters, use_pdl != 0, swiglu_limit};
+  return shared_layout(config).total;
+}
 
 // The max scratch over every op of the group, so one workspace fits any call.
 size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t num_local_experts,
@@ -676,6 +889,20 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
                                NVTETensor total_recv_tokens, NVTETensor workspace,
                                NVTEEpActivation activation, const NVTEEpLayerConfig* layer_cfg,
                                const NVTEEpOverlapConfig* overlap_cfg, cudaStream_t stream) {
+  nvte_ep_dispatch_gemm_fwd_with_shared(
+      handle_mem, topk_idx, tokens, tokens_win, topk_weights, weight, recv_tokens,
+      recv_topk_weights, gemm_out, act_out, recv_tokens_per_expert, expert_token_offsets,
+      total_recv_tokens, workspace, activation, layer_cfg, overlap_cfg, nullptr, stream);
+}
+
+void nvte_ep_dispatch_gemm_fwd_with_shared(
+    NVTETensor handle_mem, const NVTETensor topk_idx, const NVTETensor tokens,
+    NVTECommWindow tokens_win, const NVTETensor topk_weights, const NVTETensor weight,
+    NVTETensor recv_tokens, NVTETensor recv_topk_weights, NVTETensor gemm_out, NVTETensor act_out,
+    NVTETensor recv_tokens_per_expert, NVTETensor expert_token_offsets,
+    NVTETensor total_recv_tokens, NVTETensor workspace, NVTEEpActivation activation,
+    const NVTEEpLayerConfig* layer_cfg, const NVTEEpOverlapConfig* overlap_cfg,
+    const NVTEEpSharedExpert* shared, cudaStream_t stream) {
   NVTE_API_CALL(nvte_ep_dispatch_gemm_fwd);
   using namespace transformer_engine;
   NVTE_CHECK(activation == NVTE_EP_ACTIVATION_SWIGLU || activation == NVTE_EP_ACTIVATION_SITU,
@@ -683,6 +910,11 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   const EpGemmContext ctx =
       make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::dispatch_fwd_num_sms);
   checkCuDriverContext(stream);
+  NVTE_CHECK(shared == nullptr ||
+                 overlap_scaling_mode(get_tensor(tokens, "tokens")) != NVTE_MXFP8_1D_SCALING,
+             "Shared expert overlap requires BF16 routed operands");
+  SharedLaunch shared_launch(0, shared, stream);
+  const bool shared_pdl = shared != nullptr && shared->use_pdl != 0;
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
   const Tensor& tokens_t = get_tensor(tokens, "tokens");
   const Tensor& recv_tokens_t = get_tensor(recv_tokens, "recv_tokens");
@@ -791,8 +1023,13 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
                          ctx.layer_cfg, stream);
   }
 
-  // The GEMM is a programmatic dependent of the dispatch: tiles start as their flags are set. The
-  // tail is the GEMM's programmatic dependent.
+  // Shared inputs are already local and ready. Release the routed head from the shared FC1's
+  // entry; it still consumes the dispatch's row flags. Exit waits join dispatch -> shared FC1
+  // -> routed head -> routed tail, so subsequent ordinary launches see every output complete.
+  if (shared_pdl) {
+    shared_launch.launch(stream);
+  }
+  // Routed tiles start as the dispatch's flags are set. The tail is the head's dependent.
   auto a = at_rows(wrap_rowwise(recv_tokens_t, true), rows, crows);
   auto b = wrap_rowwise(weight_t, false);
   auto c = at_rows(wrap_rowwise(gemm_out_t, true), rows, crows);
@@ -817,6 +1054,9 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
       gemm(&a, &b, &c, &d, &row_ends, &alpha, &prob, &ws, static_cast<void*>(stream));
     }
   }
+  if (!shared_pdl) {
+    shared_launch.launch(stream);
+  }
   // The layout the dispatch wrote ends in the recv total; no row drops in this mode. It follows
   // the GEMM launches so that it does not sit between the dispatch and its programmatic dependent.
   if (device_layout && total_recv_tokens != nullptr) {
@@ -832,11 +1072,36 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
                               NVTETensor expert_out, NVTETensor result, NVTETensor workspace,
                               const NVTEEpLayerConfig* layer_cfg,
                               const NVTEEpOverlapConfig* overlap_cfg, cudaStream_t stream) {
+  nvte_ep_combine_gemm_fwd_with_shared(handle_mem, gemm_in, recv_topk_weights, expert_token_offsets,
+                                       weight, expert_out, result, workspace, layer_cfg,
+                                       overlap_cfg, nullptr, stream);
+}
+
+void nvte_ep_combine_gemm_fwd_with_shared(
+    NVTETensor handle_mem, const NVTETensor gemm_in, const NVTETensor recv_topk_weights,
+    const NVTETensor expert_token_offsets, const NVTETensor weight, NVTETensor expert_out,
+    NVTETensor result, NVTETensor workspace, const NVTEEpLayerConfig* layer_cfg,
+    const NVTEEpOverlapConfig* overlap_cfg, const NVTEEpSharedExpert* shared, cudaStream_t stream) {
   NVTE_API_CALL(nvte_ep_combine_gemm_fwd);
   using namespace transformer_engine;
   const EpGemmContext ctx =
       make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::combine_fwd_num_sms);
   checkCuDriverContext(stream);
+  const auto shared_options =
+      shared != nullptr ? std::optional<NVTEEpSharedExpert>(ep::normalize_shared_expert(shared))
+                        : std::nullopt;
+  if (shared_options.has_value()) ep::validate_shared_stage_options(*shared_options, 1);
+  const auto deferred_options =
+      shared_options.has_value() && shared_options->deferred_fc1 != nullptr
+          ? std::optional<NVTEEpSharedExpert>(
+                ep::normalize_shared_expert(shared_options->deferred_fc1))
+          : std::nullopt;
+  NVTE_CHECK(shared == nullptr ||
+                 overlap_scaling_mode(get_tensor(gemm_in, "gemm_in")) != NVTE_MXFP8_1D_SCALING,
+             "Shared expert overlap requires BF16 routed operands");
+  SharedLaunch shared_launch(1, shared, stream, false, result);
+  SharedLaunch deferred_launch(0, deferred_options.has_value() ? &*deferred_options : nullptr,
+                               stream, false);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
   const Tensor& gemm_in_t = get_tensor(gemm_in, "gemm_in");
   const Tensor& weight_t = get_tensor(weight, "weight");
@@ -875,14 +1140,35 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
   if (weighted) {
     check_vector(*recv_topk_weights_t, rows, DType::kFloat32, "recv_topk_weights");
   }
+  if (deferred_options.has_value()) {
+    NVTE_CHECK(!mxfp8, "deferred shared FC1 requires BF16 routed operands");
+    const auto& first = *deferred_options;
+    const auto& second = *shared_options;
+    NVTE_CHECK(first.use_pdl && !second.use_pdl,
+               "deferred shared FC1 requires PDL on FC1 and an ordinary FC2 launch");
+    const auto& first_act = get_tensor(first.act, "shared_fc1_act");
+    const auto& second_act = get_tensor(second.act, "shared_act");
+    NVTE_CHECK(
+        first_act.data.dptr == second_act.data.dptr && first_act.shape() == second_act.shape(),
+        "deferred shared FC1 and FC2 must use the same activation buffer");
+    const auto first_weight = get_tensor(first.weight, "shared_fc1_weight").shape();
+    const auto second_weight = get_tensor(second.weight, "shared_weight").shape();
+    NVTE_CHECK(first_weight[2] == second_weight[1] && first_weight[1] == 2 * second_weight[2],
+               "deferred shared FC1 and FC2 hidden/FFN dimensions must match");
+    const auto [first_base, first_bytes] = workspace_span(first.workspace);
+    const auto [second_base, second_bytes] = workspace_span(second.workspace);
+    const auto a = reinterpret_cast<uintptr_t>(first_base);
+    const auto b = reinterpret_cast<uintptr_t>(second_base);
+    NVTE_CHECK(a <= b ? first_bytes <= b - a : second_bytes <= a - b,
+               "deferred shared FC1 and FC2 need non-overlapping workspaces");
+  }
 
   // Without a reserve the GEMM launches on every SM and the clusters past those beside the combine
   // stop after the first chunk, leaving their SMs to the combine; with one it launches on the
   // clusters beside the combine only.
   ep::WorkspaceLayout layout;
   const size_t crows = compile_rows(ctx, rows, num_experts);
-  const ep::EpCombineGemmConfig config =
-      combine_fwd_config(ctx, crows, k, n, num_experts, scaling_mode);
+  ep::EpCombineGemmConfig config = combine_fwd_config(ctx, crows, k, n, num_experts, scaling_mode);
   const size_t n_chunk = config.n_chunk;
   const tvm::ffi::Function gemm = get_gemm(config, &layout);
   // Own workspace for the signal, scheduler and alpha words; the expert layout is the caller's
@@ -892,6 +1178,44 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
   GemmScratch scratch =
       claim_scratch(ws_base, ws_bytes, layout.total_bytes, scratch_spec, expert_token_offsets_t);
   scratch.init_chunk_flags(layout, DIVUP(n, n_chunk));
+  // The host callback runs synchronously within combine, including during graph capture.
+  // All shared metadata and scratch are prepared outside the PDL chain.
+  struct SharedWork {
+    SharedLaunch& fc1;
+    SharedLaunch& fc2;
+    bool invoked = false;
+    std::exception_ptr error;
+  } work{deferred_launch, shared_launch, false, {}};
+  ncclEpCombineConfig_t schedule = NCCL_EP_COMBINE_CONFIG_INIT;
+  schedule.reduce_num_sms = static_cast<unsigned int>(ctx.overlap_cfg.combine_reduce_sms);
+  if (deferred_options) {
+    schedule.before_reduce_context = &work;
+    schedule.enqueue_before_reduce = [](void* context, cudaStream_t s) noexcept -> ncclResult_t {
+      auto& pending = *static_cast<SharedWork*>(context);
+      if (pending.invoked) return ncclInternalError;
+      pending.invoked = true;
+      try {
+        pending.fc1.launch(s);  // Independent local inputs. Join push at exit.
+        pending.fc2.launch(s);  // Wait for FC1, then release reduce at entry.
+        return ncclSuccess;
+      } catch (...) {
+        pending.error = std::current_exception();
+        return ncclInternalError;
+      }
+    };
+  }
+  const bool custom = deferred_options.has_value() || schedule.reduce_num_sms != 0;
+  if (custom) {
+    TensorWrapper ready(scratch.base + layout.signal, std::vector<size_t>{DIVUP(n, n_chunk)},
+                        DType::kInt32);
+    const ep::EpSignal signal{ready.data(), n_chunk};
+    ctx.backend.validate_combine_config(handle_mem, expert_out, result, signal, ctx.layer_cfg,
+                                        schedule);
+  }
+  // Separate initialized metadata/counters precede the whole routed/PDL chain.
+  // The original shared FC2 initializer keeps its position when no FC1 is deferred.
+  shared_launch.initialize(stream);
+  deferred_launch.initialize(stream);
   ep::init_workspace(scratch.init, stream);
 
   // The GEMM fills the flags; the combine is its programmatic dependent.
@@ -915,8 +1239,19 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
   TensorWrapper signal(scratch.base + layout.signal, std::vector<size_t>{DIVUP(n, n_chunk)},
                        DType::kInt32);
   const ep::EpSignal combine_signal{signal.data(), n_chunk};
-  ctx.backend.combine(handle_mem, expert_out, no_window, result, &combine_signal, ctx.layer_cfg,
-                      stream);
+  try {
+    ctx.backend.combine(handle_mem, expert_out, no_window, result, &combine_signal, ctx.layer_cfg,
+                        stream, custom ? &schedule : nullptr);
+  } catch (...) {
+    if (work.error) std::rethrow_exception(work.error);
+    throw;
+  }
+  if (deferred_options) {
+    NVTE_CHECK(work.invoked, "NCCL EP did not enqueue shared work before reduction");
+  } else {
+    // Stagewise FC1 ran during dispatch. FC2 follows combine on this path.
+    shared_launch.launch(stream);
+  }
 }
 
 void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_result,
@@ -929,6 +1264,21 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
                               int accumulate_weight_grad, NVTETensor workspace,
                               NVTEEpActivation activation, const NVTEEpLayerConfig* layer_cfg,
                               const NVTEEpOverlapConfig* overlap_cfg, cudaStream_t stream) {
+  nvte_ep_combine_gemm_bwd_with_shared(handle_mem, grad_result, grad_result_win, gemm_out,
+                                       recv_topk_weights, expert_token_offsets, weight, wgrad_input,
+                                       grad_expert_out, grad_gemm_out, grad_recv_topk_weights,
+                                       act_out, weight_grad, accumulate_weight_grad, workspace,
+                                       activation, layer_cfg, overlap_cfg, nullptr, stream);
+}
+
+void nvte_ep_combine_gemm_bwd_with_shared(
+    NVTETensor handle_mem, const NVTETensor grad_result, NVTECommWindow grad_result_win,
+    const NVTETensor gemm_out, const NVTETensor recv_topk_weights,
+    const NVTETensor expert_token_offsets, const NVTETensor weight, const NVTETensor wgrad_input,
+    NVTETensor grad_expert_out, NVTETensor grad_gemm_out, NVTETensor grad_recv_topk_weights,
+    NVTETensor act_out, NVTETensor weight_grad, int accumulate_weight_grad, NVTETensor workspace,
+    NVTEEpActivation activation, const NVTEEpLayerConfig* layer_cfg,
+    const NVTEEpOverlapConfig* overlap_cfg, const NVTEEpSharedExpert* shared, cudaStream_t stream) {
   NVTE_API_CALL(nvte_ep_combine_gemm_bwd);
   using namespace transformer_engine;
   NVTE_CHECK(activation == NVTE_EP_ACTIVATION_SWIGLU || activation == NVTE_EP_ACTIVATION_SITU,
@@ -936,6 +1286,10 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
   const EpGemmContext ctx =
       make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::dispatch_bwd_num_sms);
   checkCuDriverContext(stream);
+  NVTE_CHECK(shared == nullptr || overlap_scaling_mode(get_tensor(grad_result, "grad_result")) !=
+                                      NVTE_MXFP8_1D_SCALING,
+             "Shared expert overlap requires BF16 routed operands");
+  SharedLaunch shared_launch(2, shared, stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
   const Tensor& grad_result_t = get_tensor(grad_result, "grad_result");
   const Tensor& gemm_out_t = get_tensor(gemm_out, "gemm_out");
@@ -1004,9 +1358,16 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
   NVTE_CHECK(!mxfp8 || weight_grad == nullptr || requant,
              "the MXFP8 weight gradient needs the columnwise grad_expert_out");
   const size_t crows = compile_rows(ctx, rows, num_experts);
+  // BF16 shared operands are ready independently of reverse dispatch. Schedule that work
+  // before the routed dGLU; other recipes retain the trailing shared launch.
+  const bool shared_early = shared != nullptr && shared->use_pdl != 0 && !mxfp8;
+  // A trailing shared launch may overlap the routed weight gradient unless a deterministic
+  // dprob reduction follows it and retains the original completion boundary.
+  const bool release_shared =
+      !shared_early && shared != nullptr && shared->use_pdl != 0 && ctx.group.deterministic == 0;
   const std::optional<Wgrad> wgrad =
       make_wgrad(ctx, grad_expert_out_t, wgrad_input_t, weight_grad_t, accumulate_weight_grad, rows,
-                 num_experts, scaling_mode, /*dependents_at_entry=*/false, crows);
+                 num_experts, scaling_mode, release_shared, crows);
 
   ep::WorkspaceLayout layout;
   ep::EpDispatchGemmConfig config =
@@ -1045,6 +1406,12 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
   NVTECommWindow no_window{};
   ctx.backend.combine_bwd(handle_mem, grad_result, grad_result_win, grad_expert_out, no_window,
                           &dispatch_signal, ctx.layer_cfg, stream);
+  // The same-stream PDL chain preserves the original dispatch producer's admission guarantee.
+  // Routed dGLU still consumes its original readiness flags. Shared dW2 reads saved activation
+  // and local grad_output, so it does not need the shared dGLU output.
+  if (shared_early) {
+    shared_launch.launch(stream);
+  }
 
   // FC2 data gradient with the SwiGLU backward in its epilogue.
   auto a = at_rows(wrap_rowwise(grad_expert_out_t, true), rows, crows);
@@ -1112,6 +1479,9 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
         scratch.dprob_slots, static_cast<float*>(grad_recv_topk_weights_t.data.dptr),
         static_cast<int>(rows), static_cast<int>(ep::dprob_slots_per_row(ffn)), stream);
   }
+  if (!shared_early) {
+    shared_launch.launch(stream);
+  }
 }
 
 void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm_out,
@@ -1122,11 +1492,29 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
                                NVTETensor weight_grad, int accumulate_weight_grad,
                                NVTETensor workspace, const NVTEEpLayerConfig* layer_cfg,
                                const NVTEEpOverlapConfig* overlap_cfg, cudaStream_t stream) {
+  nvte_ep_dispatch_gemm_bwd_with_shared(
+      handle_mem, grad_gemm_out, grad_recv_topk_weights, expert_token_offsets, weight, wgrad_input,
+      grad_recv_tokens, grad_tokens, grad_topk_weights, weight_grad, accumulate_weight_grad,
+      workspace, layer_cfg, overlap_cfg, nullptr, stream);
+}
+
+void nvte_ep_dispatch_gemm_bwd_with_shared(
+    NVTETensor handle_mem, const NVTETensor grad_gemm_out, const NVTETensor grad_recv_topk_weights,
+    const NVTETensor expert_token_offsets, const NVTETensor weight, const NVTETensor wgrad_input,
+    NVTETensor grad_recv_tokens, NVTETensor grad_tokens, NVTETensor grad_topk_weights,
+    NVTETensor weight_grad, int accumulate_weight_grad, NVTETensor workspace,
+    const NVTEEpLayerConfig* layer_cfg, const NVTEEpOverlapConfig* overlap_cfg,
+    const NVTEEpSharedExpert* shared, cudaStream_t stream) {
   NVTE_API_CALL(nvte_ep_dispatch_gemm_bwd);
   using namespace transformer_engine;
   const EpGemmContext ctx =
       make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::combine_bwd_num_sms);
   checkCuDriverContext(stream);
+  NVTE_CHECK(shared == nullptr || overlap_scaling_mode(get_tensor(
+                                      grad_gemm_out, "grad_gemm_out")) != NVTE_MXFP8_1D_SCALING,
+             "Shared expert overlap requires BF16 routed operands");
+  SharedLaunch shared_launch(3, shared, stream, true, grad_tokens);
+  const bool shared_pdl = shared != nullptr && shared->use_pdl != 0;
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
   const Tensor& grad_gemm_out_t = get_tensor(grad_gemm_out, "grad_gemm_out");
   const Tensor& grad_recv_topk_weights_t =
@@ -1177,8 +1565,18 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
 
   // The weight gradient runs beside the dispatch backward.
   ep::WorkspaceLayout layout;
-  const ep::EpCombineGemmConfig config =
+  ep::EpCombineGemmConfig config =
       fc1_dgrad_config(ctx, crows, k, hidden, num_experts, scaling_mode, wgrad.has_value());
+  const bool shared_tail = shared_pdl && !mxfp8 && wgrad.has_value();
+  NVTE_CHECK(ctx.overlap_cfg.combine_bwd_reduce_sms == 0 || wgrad.has_value(),
+             "backward reduction budget requires a routed weight gradient (unsignaled combine)");
+  if (shared_tail || ctx.overlap_cfg.combine_bwd_reduce_sms != 0) {
+    NVTE_CHECK(ep::nccl_ep::combine_config_size() >= NCCL_EP_COMBINE_CONFIG_V3_SIZE,
+               "NCCL EP combine-config V4 is required for shared backward PDL or a backward "
+               "reduction budget");
+  }
+  // The original ordinary dgrad/wgrad/push chain is unchanged. Only the final ordinary
+  // reduction releases shared work; it still waits for push completion before reading staging.
   const tvm::ffi::Function gemm = get_gemm(config, &layout);
   ScratchSpec scratch_spec{num_experts, crows};
   scratch_spec.wgrad_bytes = wgrad ? wgrad->layout.total_bytes : 0;
@@ -1229,12 +1627,20 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   NVTECommWindow no_window{};
   TensorWrapper signal(scratch.signal, std::vector<size_t>{num_chunks}, DType::kInt32);
   const ep::EpSignal combine_signal{signal.data(), chunk};
-  // Behind a weight gradient the dgrad has completed, so the push is unsignaled and NCCL EP launches
-  // it as the weight gradient's programmatic dependent. Peers must agree on the choice: every rank
-  // of the group computes the weight gradient or none does.
+  // Preserve the existing bridge when routed wgrad is omitted or for other routed recipes.
+  // Both schedules retain the unsignaled push with wgrad, or the original flags without wgrad.
+  if (shared_pdl && !shared_tail) {
+    shared_launch.launch(stream);
+  }
   ctx.backend.dispatch_bwd(handle_mem, grad_recv_tokens, no_window, grad_recv_topk_weights,
                            no_window, grad_tokens, grad_topk_weights,
-                           wgrad ? nullptr : &combine_signal, ctx.layer_cfg, stream);
+                           wgrad ? nullptr : &combine_signal, ctx.layer_cfg, stream,
+                           ctx.overlap_cfg.combine_bwd_reduce_sms, shared_tail);
+  // Independent shared operands are ready from the previous API. Elected exit joins retain
+  // the reduction's completion contract without keeping every completed shared CTA resident.
+  if (!shared_pdl || shared_tail) {
+    shared_launch.launch(stream);
+  }
 }
 
 }  // extern "C"
@@ -1248,6 +1654,8 @@ namespace {
 }  // namespace
 
 extern "C" {
+
+int nvte_ep_supports_shared_combine(void) { return 0; }
 
 size_t nvte_ep_overlap_workspace_size(size_t, size_t, size_t, size_t, int, int,
                                       const NVTEEpLayerConfig*, const NVTEEpOverlapConfig*) {
@@ -1278,6 +1686,50 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor, NVTETensor, NVTETensor, NVTETensor, N
                                NVTETensor, NVTETensor, NVTETensor, NVTETensor, NVTETensor, int,
                                NVTETensor, const NVTEEpLayerConfig*, const NVTEEpOverlapConfig*,
                                cudaStream_t) {
+  ep_gemm_not_built();
+}
+
+size_t nvte_ep_shared_workspace_size(int, size_t, size_t, size_t, int, int, float) {
+  ep_gemm_not_built();
+}
+
+void nvte_ep_dispatch_gemm_fwd_with_shared(
+    NVTETensor handle_mem, const NVTETensor topk_idx, const NVTETensor tokens,
+    NVTECommWindow tokens_win, const NVTETensor topk_weights, const NVTETensor weight,
+    NVTETensor recv_tokens, NVTETensor recv_topk_weights, NVTETensor gemm_out, NVTETensor act_out,
+    NVTETensor recv_tokens_per_expert, NVTETensor expert_token_offsets,
+    NVTETensor total_recv_tokens, NVTETensor workspace, NVTEEpActivation activation,
+    const NVTEEpLayerConfig* layer_cfg, const NVTEEpOverlapConfig* overlap_cfg,
+    const NVTEEpSharedExpert* shared, cudaStream_t stream) {
+  ep_gemm_not_built();
+}
+
+void nvte_ep_combine_gemm_fwd_with_shared(
+    NVTETensor handle_mem, const NVTETensor gemm_in, const NVTETensor recv_topk_weights,
+    const NVTETensor expert_token_offsets, const NVTETensor weight, NVTETensor expert_out,
+    NVTETensor result, NVTETensor workspace, const NVTEEpLayerConfig* layer_cfg,
+    const NVTEEpOverlapConfig* overlap_cfg, const NVTEEpSharedExpert* shared, cudaStream_t stream) {
+  ep_gemm_not_built();
+}
+
+void nvte_ep_combine_gemm_bwd_with_shared(
+    NVTETensor handle_mem, const NVTETensor grad_result, NVTECommWindow grad_result_win,
+    const NVTETensor gemm_out, const NVTETensor recv_topk_weights,
+    const NVTETensor expert_token_offsets, const NVTETensor weight, const NVTETensor wgrad_input,
+    NVTETensor grad_expert_out, NVTETensor grad_gemm_out, NVTETensor grad_recv_topk_weights,
+    NVTETensor act_out, NVTETensor weight_grad, int accumulate_weight_grad, NVTETensor workspace,
+    NVTEEpActivation activation, const NVTEEpLayerConfig* layer_cfg,
+    const NVTEEpOverlapConfig* overlap_cfg, const NVTEEpSharedExpert* shared, cudaStream_t stream) {
+  ep_gemm_not_built();
+}
+
+void nvte_ep_dispatch_gemm_bwd_with_shared(
+    NVTETensor handle_mem, const NVTETensor grad_gemm_out, const NVTETensor grad_recv_topk_weights,
+    const NVTETensor expert_token_offsets, const NVTETensor weight, const NVTETensor wgrad_input,
+    NVTETensor grad_recv_tokens, NVTETensor grad_tokens, NVTETensor grad_topk_weights,
+    NVTETensor weight_grad, int accumulate_weight_grad, NVTETensor workspace,
+    const NVTEEpLayerConfig* layer_cfg, const NVTEEpOverlapConfig* overlap_cfg,
+    const NVTEEpSharedExpert* shared, cudaStream_t stream) {
   ep_gemm_not_built();
 }
 

@@ -799,3 +799,158 @@ FP32 accumulators. It also differs from rounding ``P*dY`` before GEMM.
 Combine retains its existing local pre-reduction, intermediate BF16 storage
 and reduction order. It does not promise bitwise agreement with a backend
 that scales and reduces independent expert-output slots in FP32.
+
+Local BF16 shared experts in the four overlap bindings
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The same four low-level PyTorch bindings can execute a local shared expert in
+their native launch chains. They keep their existing return values and accept
+the following optional caller-owned tensors. Supply every shared operand of a
+stage together, or omit all of them to retain the routed-only behavior:
+
+* ``ep_dispatch_gemm_fwd``: ``shared_x``, ``shared_weight``,
+  ``shared_gate_up`` and ``shared_act``.
+* ``ep_combine_gemm_fwd``: ``shared_act``, ``shared_weight`` and ``shared_out``.
+* ``ep_combine_gemm_bwd``: ``shared_grad_out``, ``shared_weight``,
+  ``shared_gate_up``, ``shared_act``, ``shared_grad_gate_up`` and
+  ``shared_weight_grad``.
+* ``ep_dispatch_gemm_bwd``: ``shared_x``, ``shared_weight``,
+  ``shared_grad_gate_up``, ``shared_grad_x_gate``, ``shared_grad_x_up`` and
+  ``shared_weight_grad``.
+
+All shared operands are contiguous BF16 CUDA tensors. For local token count
+``T``, hidden width ``H`` and shared FFN width ``F``, inputs, outputs and input
+gradients have shape ``[T, H]``; activations have shape ``[T, F]``; gate/up and
+their gradients have shape ``[T, 2*F]``. FC1 weights and their gradients are
+``[1, 2*F, H]`` in whole gate-then-up order, and FC2 weights and their gradients
+are ``[1, H, F]``. Backward receives the same forward weight orientation.
+``T`` must be positive, and ``H`` and ``F`` must be positive multiples of 256.
+Shared weights and source tokens remain local: they are never appended to the
+routed expert group. Keep inputs and outputs alive until stream completion.
+Read-only shared inputs may alias routed source inputs; shared outputs and
+scratch must not overlap live inputs, each other, or the routed workspace.
+
+Shared activation is SwiGLU with the call's ``swiglu_limit``. FC1 uses FP32
+accumulators and saves BF16 gate/up. Backward evaluates the derivative
+using these saved values and FC2's FP32 data gradient. It writes separate BF16 gate/up input gradients, and writes BF16 weight gradients
+without accumulation. The caller owns their subsequent additions and optimizer
+handling. Shared tensors carry no routing probabilities or routed scaling.
+The final addition of routed and shared outputs also belongs to the caller.
+
+Every binding accepts ``shared_use_pdl=True`` and
+``shared_max_active_clusters=8``. The latter limits each shared kernel to that
+many two-SM clusters, including its weight-gradient GEMM. The default is a
+resource budget, not an automatically tuned performance choice. With PDL,
+shared and routed kernels may compute concurrently; dependent grids join their
+predecessors at exit to preserve completion dependencies. Their inputs must
+already be ready independently of the routed chain. PDL does not guarantee
+concurrent SM residency. ``shared_use_pdl=False`` provides the same numerical
+path with ordinary serial launch ordering.
+
+With PDL enabled, the forward dispatch binding launches shared FC1 after the
+dispatch and before the routed FC1 head and tail. Routed FC1 still consumes the
+dispatch's original row-readiness flags. Grid completion joins the immediate
+predecessor, so the routed tail also joins shared FC1 and dispatch.
+Its early-release setting remains valid because the original readiness
+producer's CTAs have started or completed before the intervening shared FC1
+can release routed FC1 through the same-stream PDL chain.
+When shared FC1 runs in dispatch, forward combine retains the original
+routed FC2 and combine chain, then launches shared FC2 as the final reduction's
+PDL dependent. Shared FC2 reads activation completed by the previous binding;
+it does not read combine output. It may compute while that reduction is still
+running and joins it before grid completion. The caller's ordinary final
+addition therefore observes both routed and shared outputs. The combine still
+consumes routed FC2's original column-readiness flags.
+
+In ``ep_combine_gemm_bwd`` with BF16 routed operands and PDL enabled, shared
+dGLU and shared FC2 weight-gradient GEMMs run after reverse dispatch and before
+routed dGLU. Their local gradient, saved activation and saved gate/up operands
+are already ready; the shared weight gradient does not consume shared dGLU's
+output. Routed dGLU retains its original dispatch-readiness flags, and grid
+completion transitively joins reverse dispatch through the shared chain.
+Routed weight gradients and any deterministic routing-gradient reduction retain
+their existing order. Other routed precision recipes retain the prior trailing
+shared launch; a deterministic routing-gradient reduction remains a completion
+boundary for that trailing path. No-shared and serial calls retain their
+original ordering.
+
+In ``ep_dispatch_gemm_bwd`` with BF16 routed operands, a requested routed
+weight gradient and shared PDL, the original routed dgrad, ordinary routed
+weight-gradient launch and unsignaled backward push remain adjacent. The final
+backward reduction remains an ordinary launch: it reads staging only after push
+completion, which also joins the routed weight gradient. The reduction releases
+independent shared input-gradient and weight-gradient GEMMs at entry. These run
+after it in the same stream and join it before completing. No input-readiness
+signal, extra reduction wait CTA or reduction arithmetic is introduced.
+Without a routed weight gradient, the existing order remains: routed dgrad,
+shared backward, then the signaled combine. Other routed precision recipes
+retain their existing scheduling. No-shared and serial calls retain the original
+ordering.
+
+Shared kernels may use an elected full cluster for their final PDL join. Their
+existing epilogue, store and cluster-scheduler cleanup still completes before
+that join. Other clusters can retire after completing their work; the elected
+cluster keeps the grid alive until the predecessor completes. This preserves
+the grid-completion contract while avoiding an exit wait on every cluster.
+It does not make an unfinished shared output ready for a consumer: a consumer
+must still wait for grid completion before reading such an output.
+
+The cluster limit is per kernel, not a joint reservation for the whole chain.
+Each binding may use a different limit. All CTAs of a primary must either issue
+the programmatic launch trigger or complete before its dependent can launch,
+so a large shared grid can delay
+communication even when its first CTAs are already running. Concurrent shared
+GEMMs also consume separate resource budgets. Select limits together with the
+routed GEMM and communication budgets for the workload; a small shared grid
+can instead leave a long compute tail.
+
+``ep_combine_gemm_fwd`` accepts ``combine_reduce_sms=0`` for the forward reduction.
+Zero inherits the group default. A positive value sets the work CTA count for one
+call and must fit the device SM count. A signaled reduction adds one waiting CTA.
+Use consistent settings across ranks. Nonzero overrides require the V3 NCCL EP
+combine configuration and the host preflight query. C callers initialize
+``NVTEEpOverlapConfig`` with ``NVTE_EP_OVERLAP_CONFIG_INIT``. The 16-byte base
+layout and 32-byte activation layout default absent budgets to zero.
+
+``ep_dispatch_gemm_bwd`` separately accepts ``combine_bwd_reduce_sms=0`` for
+its unsignaled backward reduction. Zero inherits the group default; a positive
+value must not exceed the device SM count. This control requires a routed
+weight gradient and does not affect forward or later calls. The BF16 shared
+PDL suffix and nonzero backward budgets require NCCL EP combine-config V3.
+TE requests the reduction's release-only mode internally for this suffix;
+shared operands must be ready independently of the reduction. V3 is checked
+before launching the routed chain. With an older runtime, disable shared PDL
+for this stage and retain a zero backward budget. No-shared/default-zero and
+serial/default-zero calls retain their existing compatibility. C callers use
+``NVTEEpOverlapConfig.combine_bwd_reduce_sms``; the current 40-byte layout
+includes that field at byte 36. No budget occupies the former tail padding
+of the 32-byte activation layout.
+
+The bindings allocate shared scratch before the routed launch chain. Common
+code initializes its metadata and counters before dispatch/GEMM/combine; no
+helper launch is inserted inside the shared/routed PDL chain.
+The C API retains the original symbols and adds corresponding
+``nvte_ep_*_gemm_*_with_shared`` variants accepting an
+``NVTEEpSharedExpert`` descriptor. C callers own scratch sized by
+``nvte_ep_shared_workspace_size`` and retain it until stream completion.
+
+To run the two shared layers during forward combine, omit shared operands on
+dispatch. Pass ``shared_fc1_x``, ``shared_fc1_weight`` and ``shared_fc1_gate_up``
+alongside the usual shared activation and FC2 operands on combine. Set
+``shared_fc1_use_pdl=True`` and ``shared_use_pdl=False``. Allocate separate
+workspaces. ``shared_fc1_atomic_counter_claim=True`` selects the caller-initialized
+scheduler counter. The single-stream launch order is::
+
+    routed FC2 -> push -> shared FC1 -> shared FC2 -> reduce
+
+The shared FC1 reads local inputs independently and joins push at exit. Shared
+FC2 waits for the complete activation. At entry it releases reduction, which
+retains the push readiness check and joins shared FC2 before completion.
+An ordinary downstream launch can then consume both outputs. Actual overlap
+depends on available SMs and cluster sizes.
+
+This option requires a signaled, unsplit BF16 HT combine with DIRECT stores.
+Leave ``NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS`` unset at group creation.
+``ep_supports_shared_combine()`` checks the loaded NCCL EP capability.
+TE also validates the bound handle and communication policy before enqueueing
+the forward combine chain.

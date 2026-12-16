@@ -40,6 +40,7 @@ def _register_ep_backends() -> bool:
             dispatch_gemm,
             combine_gemm,
             wgrad_gemm,
+            shared_gemm,
         )
 
         for function in (
@@ -49,6 +50,8 @@ def _register_ep_backends() -> bool:
             combine_gemm.get_ep_combine_gemm_workspace_layout,
             wgrad_gemm.get_ep_wgrad_function,
             wgrad_gemm.get_ep_wgrad_workspace_layout,
+            shared_gemm.get_ep_shared_gemm_function,
+            shared_gemm.get_ep_shared_gemm_workspace_layout,
         ):
             tvm_ffi.register_global_func(function.__name__, function, override=True)
     except Exception as e:  # pylint: disable=broad-exception-caught

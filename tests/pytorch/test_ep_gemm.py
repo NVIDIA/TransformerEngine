@@ -29,6 +29,7 @@ if OVERLAP:
                 combine_gemm,
                 dispatch_gemm,
                 wgrad_gemm,
+                shared_gemm,
             )
             from transformer_engine.common.CuTeDSL.utils import (
                 DELAYED_TENSOR_SCALING,
@@ -184,17 +185,32 @@ def test_dispatch_gemm_matches_reference(mxfp8, device_layout):
             assert torch.count_nonzero(got[used:]) == 0
 
 
-def _run_combine(rows_per_expert, mxfp8, backward):
+def _run_combine(rows_per_expert, mxfp8, backward, *, caller_initialized=False, n_chunk=0):
     """Launch the combine GEMM over padded slabs and return (a, b, alpha, prob, d, used) with
     MXFP8 operands at unit scales in float32. The forward weight is [E, n, k], backward [E, k, n];
     ``d`` [rows, n] is BF16 in both recipes. Rows past the last expert stay 0."""
     device = torch.device("cuda")
     k, n, experts = 1024, 1024, len(rows_per_expert)
     rows = sum(rows_per_expert) + TILE  # spare tile: the capacity exceeds the rows in use
-    name = f"test_ep_combine_gemm_{rows}_{int(mxfp8)}_{int(backward)}"
-    assert combine_gemm.get_ep_combine_gemm_function(
-        name, rows, k, n, experts, 8, 0, False, backward, mxfp8
+    name = (
+        f"test_ep_combine_gemm_{rows}_{int(mxfp8)}_{int(backward)}_"
+        f"{int(caller_initialized)}_{n_chunk}"
     )
+    args = (
+        rows,
+        k,
+        n,
+        experts,
+        8,
+        n_chunk,
+        n_chunk > 0,
+        backward,
+        mxfp8,
+        0,
+        caller_initialized,
+        caller_initialized,
+    )
+    assert combine_gemm.get_ep_combine_gemm_function(name, *args)
     gemm = tvm_ffi.get_global_func(name)
 
     gen = torch.Generator(device=device).manual_seed(7)
@@ -207,19 +223,29 @@ def _run_combine(rows_per_expert, mxfp8, backward):
     prob = torch.pow(2.0, (torch.arange(rows, device=device) % 3 - 1).float())
     ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(torch.int64)
     d = torch.zeros(rows, n, dtype=torch.bfloat16, device=device)
-    ws_bytes = combine_gemm.get_ep_combine_gemm_workspace_layout(
-        rows, k, n, experts, 8, 0, False, backward, mxfp8
-    )[0]
+    ws_bytes, signal_offset, capacity = combine_gemm.get_ep_combine_gemm_workspace_layout(*args)
     workspace = torch.zeros(ws_bytes, dtype=torch.uint8, device=device)
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-    if mxfp8:
-        gemm(
-            a, b, _unit_e8m0(experts * n * k // 32, device),
-            _unit_e8m0(rows * k // 32, device), d, ends, alpha, prob, workspace, stream,
-        )  # fmt: skip
-    else:
-        gemm(a, b, d, ends, alpha, prob, workspace, stream)
-    torch.cuda.synchronize()
+    # Reusing a caller-initialized workspace must reset the consumed counter and readiness
+    # words before each chain. A stale counter would silently skip output tiles on replay.
+    for _ in range(2 if caller_initialized else 1):
+        d.zero_()
+        workspace.zero_()
+        if n_chunk:
+            signals = workspace[signal_offset : signal_offset + capacity * 4].view(torch.int32)
+            signals.fill_(-1)
+        if mxfp8:
+            gemm(
+                a, b, _unit_e8m0(experts * n * k // 32, device),
+                _unit_e8m0(rows * k // 32, device), d, ends, alpha, prob, workspace, stream,
+            )  # fmt: skip
+        else:
+            gemm(a, b, d, ends, alpha, prob, workspace, stream)
+        torch.cuda.synchronize()
+        if n_chunk:
+            torch.testing.assert_close(
+                signals, torch.arange(capacity, device=device, dtype=torch.int32)
+            )
     return a.float(), b.float(), alpha, prob, d, sum(rows_per_expert)
 
 
@@ -384,6 +410,7 @@ def test_ep_gemm_config_field_order():
         combine_gemm.CombineGemmConfig: [
             "rows", "k", "n", "num_experts", "num_clusters", "n_chunk", "dependents_at_entry",
             "backward", "scaling_mode", "grid_clusters",
+            "use_pdl", "caller_initialized_scheduler",
         ],
         wgrad_gemm.WgradConfig: [
             "rows", "m", "n", "num_experts", "num_clusters", "fp32_out", "accumulate",
@@ -394,6 +421,48 @@ def test_ep_gemm_config_field_order():
     for cls, names in expected.items():
         positional = [f.name for f in dataclasses.fields(cls) if f.name != "capability"]
         assert positional == names, cls.__name__
+
+
+@pytest.mark.parametrize("backward,n_chunk", [(False, 256), (True, 0), (True, 256)])
+@requires_kernels
+def test_shared_compute_prefix_combine_workspace_and_replay(backward, n_chunk):
+    """S1 and both S3 forms reuse existing workspace layouts and retain every output/readiness word."""
+    import dataclasses
+
+    cfg = combine_gemm.CombineGemmConfig(
+        7 * TILE, 1024, 1024, 4, 8, n_chunk, n_chunk > 0, backward=backward
+    )
+    prefix = dataclasses.replace(cfg, use_pdl=True, caller_initialized_scheduler=True)
+    assert combine_gemm.workspace_layout(prefix) == combine_gemm.workspace_layout(cfg)
+    old = combine_gemm.build_kernel(cfg)
+    new = combine_gemm.build_kernel(prefix)
+    assert not old.use_pdl and not old.caller_initialized_scheduler
+    assert new.use_pdl and new.caller_initialized_scheduler
+    baseline = _run_combine(ROWS, False, backward, n_chunk=n_chunk)
+    scheduled = _run_combine(ROWS, False, backward, caller_initialized=True, n_chunk=n_chunk)
+    assert torch.equal(baseline[4].view(torch.uint8), scheduled[4].view(torch.uint8))
+    used = scheduled[-1]
+    assert torch.count_nonzero(scheduled[4][:used]) > 0
+    assert torch.count_nonzero(scheduled[4][used:]) == 0
+
+
+@requires_kernels
+def test_shared_compute_prefix_combine_config_contract():
+    with pytest.raises(ValueError, match="caller_initialized_scheduler"):
+        combine_gemm.CombineGemmConfig(256, 512, 512, 1, 1, 256, True, use_pdl=True)
+    with pytest.raises(ValueError, match="BF16"):
+        combine_gemm.CombineGemmConfig(
+            256,
+            512,
+            512,
+            1,
+            1,
+            256,
+            True,
+            scaling_mode=MXFP8_1D_SCALING,
+            use_pdl=True,
+            caller_initialized_scheduler=True,
+        )
 
 
 @pytest.mark.parametrize("supported", [False, True])
@@ -606,6 +675,134 @@ def _launch_bf16_dispatch_test(cfg, a, b, c, d, ends, alpha, prob, dprob=None, h
 
 
 @requires_kernels
+def test_shared_elected_exit_join_follows_stage_pdl():
+    """Each stage/PDL configuration determines its independent shared-kernel specialization."""
+    for use_pdl in (False, True):
+        for stage, kind in ((0, "fc1"), (1, "gemm"), (2, "dglu"), (3, "gemm")):
+            cfg = shared_gemm.SharedGemmConfig(stage, 257, 512, 256, 8, use_pdl, 10.0)
+            kernel = shared_gemm._gemm_kernel(cfg, kind)
+            assert kernel.pdl_elected_exit_join == use_pdl
+            if stage == 2:
+                assert not kernel.generate_dprob
+            if stage >= 2:
+                assert shared_gemm._wgrad_kernel(cfg).pdl_elected_exit_join == use_pdl
+
+
+def _shared_stage_launch(stage, operands, rows, hidden, ffn, use_pdl, workspace_cache=None):
+    """Initialize metadata outside the PDL chain, then run one local stage through its FFI."""
+    args = (stage, rows, hidden, ffn, 8, use_pdl, 10.0, False)
+    name = f"test_ep_shared_{stage}_{rows}_{hidden}_{ffn}_{int(use_pdl)}"
+    assert shared_gemm.get_ep_shared_gemm_function(name, *args)
+    size, counter, row_end, alpha = shared_gemm.get_ep_shared_gemm_workspace_layout(*args)
+    # Guard the final ragged tile as well as checking the numerical outputs. Global
+    # atomic add flushes this FP32 subnormal sentinel to zero even when adding zero.
+    guard_words = 256 * -(-ffn // 256)
+    key = (stage, rows, hidden, ffn)
+    if workspace_cache is not None and key in workspace_cache:
+        storage = workspace_cache[key]
+        storage.zero_()
+    else:
+        storage = torch.zeros(size + 4 * guard_words, dtype=torch.uint8, device="cuda")
+        if workspace_cache is not None:
+            workspace_cache[key] = storage
+    workspace = storage[:size]
+    guard = storage[size:].view(torch.int32)
+    guard.fill_(1)
+    workspace[row_end : row_end + 8].view(torch.int64).fill_(rows)
+    workspace[alpha : alpha + 4].view(torch.float32).fill_(1)
+    workspace[counter : counter + 4].view(torch.int32).zero_()
+    assert size == 128  # Metadata only, including the dGLU stage.
+    stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+    tvm_ffi.get_global_func(name)(*operands, workspace, stream)
+    # Stages have data dependencies; the EP API normally places routed work between them.
+    torch.cuda.synchronize()
+    assert torch.all(guard == 1), f"shared stage {stage} wrote outside its workspace"
+
+
+def _shared_outputs(x, w1, w2, dy, use_pdl):
+    rows, hidden = x.shape
+    ffn = w2.shape[-1]
+    gate_up = torch.empty(rows, 2 * ffn, dtype=torch.bfloat16, device=x.device)
+    activation = torch.empty(rows, ffn, dtype=torch.bfloat16, device=x.device)
+    y, dx_gate, dx_up = (torch.empty_like(x) for _ in range(3))
+    dgate_up, dw1, dw2 = torch.empty_like(gate_up), torch.empty_like(w1), torch.empty_like(w2)
+    stages = (
+        (x, w1, gate_up, activation),
+        (activation, w2, y),
+        (dy, w2, gate_up, activation, dgate_up, dw2),
+        (x, w1, dgate_up, dx_gate, dx_up, dw1),
+    )
+    for stage, operands in enumerate(stages):
+        _shared_stage_launch(stage, operands, rows, hidden, ffn, use_pdl)
+    return gate_up, activation, y, dgate_up, dx_gate, dx_up, dw1, dw2
+
+
+@pytest.mark.parametrize(
+    "rows,hidden,ffn", [(1, 512, 256), (257, 512, 256), (1024, 512, 256), (256, 5120, 2304)]
+)
+@requires_kernels
+def test_shared_gemm_reference_and_pdl_replay(rows, hidden, ffn):
+    """All local stages retain native shared BF16 boundaries and PDL changes no output bytes."""
+    gen = torch.Generator(device="cuda").manual_seed(312)
+    x = torch.randn(rows, hidden, device="cuda", generator=gen).bfloat16()
+    w1 = (
+        torch.randn(1, 2 * ffn, hidden, device="cuda", generator=gen) * (7 / hidden**0.5)
+    ).bfloat16()
+
+    # Products are multiples of 2**-15 and every partial sum fits in FP32 exactly. This isolates
+    # the FP32 dactivation path from accumulation order near ties.
+    def signed_powers(shape, low, high):
+        signs = 2 * torch.randint(0, 2, shape, device="cuda", generator=gen) - 1
+        exponents = torch.randint(low, high, shape, device="cuda", generator=gen)
+        return (signs * torch.exp2(-exponents.float())).bfloat16()
+
+    w2 = signed_powers((1, hidden, ffn), 7, 12)
+    dy = signed_powers(x.shape, 0, 5)
+    serial = _shared_outputs(x, w1, w2, dy, False)
+    for _ in range(2):
+        scheduled = _shared_outputs(x, w1, w2, dy, True)
+        for actual, expected in zip(scheduled, serial):
+            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+    gate_up, activation, y, dgate_up, dx_gate, dx_up, dw1, dw2 = serial
+    previous_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        ref_gu = x.float() @ w1[0].float().T
+        # Check each GEMM against its FP32 result before propagating local approximation error.
+        torch.testing.assert_close(gate_up.float(), ref_gu, rtol=2**-8, atol=2e-4)
+        raw_gate, raw_up = gate_up.float().chunk(2, dim=1)
+        gate, up = raw_gate.clamp(max=10), raw_up.clamp(-10, 10)
+        sigmoid = torch.sigmoid(gate)
+        g_acc, u_acc = ref_gu.chunk(2, dim=1)
+        ref_act = torch.nn.functional.silu(g_acc.clamp(max=10)) * u_acc.clamp(-10, 10)
+        torch.testing.assert_close(activation.float(), ref_act, rtol=2**-8, atol=1e-3)
+        torch.testing.assert_close(
+            y.float(), activation.float() @ w2[0].float().T, rtol=2**-8, atol=2e-4
+        )
+        dact = dy.float() @ w2[0].float()
+        dg = dact * up * sigmoid * (1 + gate * (1 - sigmoid)) * (raw_gate <= 10)
+        du = dact * gate * sigmoid * ((raw_up >= -10) & (raw_up <= 10))
+        ref_dgu = torch.cat((dg, du), dim=1)
+        torch.testing.assert_close(dgate_up.float(), ref_dgu, rtol=2**-8, atol=2e-4)
+        dg_actual, du_actual = dgate_up.float().chunk(2, dim=1)
+        torch.testing.assert_close(
+            dx_gate.float(), dg_actual @ w1[0, :ffn].float(), rtol=2**-8, atol=2e-3
+        )
+        torch.testing.assert_close(
+            dx_up.float(), du_actual @ w1[0, ffn:].float(), rtol=2**-8, atol=2e-3
+        )
+        torch.testing.assert_close(
+            dw1[0].float(), dgate_up.float().T @ x.float(), rtol=2**-8, atol=2e-3
+        )
+        torch.testing.assert_close(
+            dw2[0].float(), dy.float().T @ activation.float(), rtol=2**-8, atol=2e-3
+        )
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous_tf32
+
+
+@requires_kernels
 def test_ep_gemm_bf16_probability_controls_reject_mxfp8():
     with pytest.raises(ValueError, match="BF16"):
         dispatch_gemm.DispatchGemmConfig(
@@ -627,6 +824,68 @@ def test_ep_gemm_bf16_probability_controls_reject_mxfp8():
         args[names.index(field)] = True
         with pytest.raises(Exception, match="BF16"):
             tvm_ffi.get_global_func(name)(*args)
+
+
+@requires_kernels
+def test_shared_elected_exit_join_reversed_backward_workspace_reuse():
+    """Two saved forwards run backward in reverse order, reusing each stage's counter/scratch."""
+    rows, hidden, ffn = 257, 512, 256
+    gen = torch.Generator(device="cuda").manual_seed(421)
+    w1 = (torch.randn(1, 2 * ffn, hidden, device="cuda", generator=gen) / hidden**0.5).bfloat16()
+    w2 = (torch.randn(1, hidden, ffn, device="cuda", generator=gen) / ffn**0.5).bfloat16()
+    inputs = [
+        (
+            torch.randn(rows, hidden, device="cuda", generator=gen).bfloat16(),
+            torch.randn(rows, hidden, device="cuda", generator=gen).bfloat16(),
+        )
+        for _ in range(2)
+    ]
+    expected = [_shared_outputs(x, w1, w2, dy, False) for x, dy in inputs]
+    workspace_cache = {}
+    for flags in ((True, False), (False, True), (True, True)):
+        # Saved forward tensors remain distinct while backward reuses caller-owned workspaces.
+        saved = []
+        for x, _ in inputs:
+            gu = torch.empty(rows, 2 * ffn, dtype=torch.bfloat16, device="cuda")
+            act = torch.empty(rows, ffn, dtype=torch.bfloat16, device="cuda")
+            _shared_stage_launch(0, (x, w1, gu, act), rows, hidden, ffn, False, workspace_cache)
+            saved.append((gu, act))
+        for index in (1, 0, 1):
+            x, dy = inputs[index]
+            gu, act = saved[index]
+            dgu, dw2 = torch.empty_like(gu), torch.empty_like(w2)
+            dxg, dxu, dw1 = torch.empty_like(x), torch.empty_like(x), torch.empty_like(w1)
+            _shared_stage_launch(
+                2, (dy, w2, gu, act, dgu, dw2), rows, hidden, ffn, flags[0], workspace_cache
+            )
+            _shared_stage_launch(
+                3, (x, w1, dgu, dxg, dxu, dw1), rows, hidden, ffn, flags[1], workspace_cache
+            )
+            for actual, want in zip((dgu, dxg, dxu, dw1, dw2), expected[index][3:]):
+                assert torch.equal(actual.view(torch.uint8), want.view(torch.uint8))
+
+
+@requires_kernels
+def test_deferred_shared_fc1_scheduler():
+    cfg = shared_gemm.SharedGemmConfig(0, 257, 512, 256, 8, True, 10.0, True)
+    kernel = shared_gemm._gemm_kernel(cfg, "fc1")
+    assert kernel.caller_initialized_scheduler
+    for stage in (1, 2, 3):
+        with pytest.raises(ValueError, match="atomic_counter_claim"):
+            shared_gemm.SharedGemmConfig(stage, 257, 512, 256, 8, True, 10.0, True)
+
+
+@requires_kernels
+def test_shared_fc2_releases_reduce_after_waiting_for_fc1():
+    cfg = shared_gemm.SharedGemmConfig(1, 257, 512, 256, 8, False, release_fc2_dependents=True)
+    kernel = shared_gemm._gemm_kernel(cfg, "fc2")
+    assert not kernel.use_pdl
+    assert kernel.launch_pdl_dependents_at_entry
+    for stage, use_pdl in ((0, False), (1, True), (2, False), (3, False)):
+        with pytest.raises(ValueError, match="ordinary shared FC2"):
+            shared_gemm.SharedGemmConfig(
+                stage, 257, 512, 256, 8, use_pdl, release_fc2_dependents=True
+            )
 
 
 @pytest.mark.parametrize("situ", [False, True], ids=["clamped", "situ"])

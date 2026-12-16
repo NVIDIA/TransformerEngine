@@ -59,6 +59,11 @@ NVTEEpLayerConfig transformer_engine::ep::normalize_layer_config(const NVTEEpLay
   return normalize_ep_config(cfg, kLayerConfigMinSize, "layer_cfg");
 }
 
+static_assert(offsetof(NVTEEpOverlapConfig, combine_reduce_sms) == 32,
+              "new budgets must not reuse the original config's tail padding");
+static_assert(offsetof(NVTEEpOverlapConfig, combine_bwd_reduce_sms) == 36,
+              "backward budget follows forward budgets");
+
 NVTEEpOverlapConfig transformer_engine::ep::normalize_overlap_config(
     const NVTEEpOverlapConfig* cfg) {
   // All appended fields are 32-bit. Never copy a partial activation, clamp or SM count.
@@ -80,6 +85,8 @@ NVTEEpOverlapConfig transformer_engine::ep::normalize_overlap_config(
       "unsupported EP activation");
   NVTE_CHECK(out.activation != NVTE_EP_ACTIVATION_SITU || out.swiglu_limit == 0.0f,
              "SiTU uses unclamped FP32 activation inputs");
+  NVTE_CHECK(out.combine_reduce_sms >= 0, "forward combine SM budgets must be nonnegative");
+  NVTE_CHECK(out.combine_bwd_reduce_sms >= 0, "backward combine SM budget must be nonnegative");
   return out;
 }
 

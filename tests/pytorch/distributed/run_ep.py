@@ -2046,6 +2046,179 @@ class TestMoeEpSequential(_EpTestCase):
         finally:
             torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
 
+    @_eager_test_include
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_shared(self):
+        """The four shared kwargs preserve routed results and match a native local BF16 MLP."""
+        # Exercise multiple routed combine chunks at H=512.
+        config = self._make_config(alignment=OVERLAP_ALIGNMENT, combine_chunk_hidden=256)
+        ops = self._moe_ops(config, self._make_buffer_from_config(config))
+        model = te_ops.Sequential(*ops)
+        tokens, ids, probabilities, dy = self._moe_calls(1)[0]
+        rows, hidden = tokens.shape
+        ffn = 256
+        gen = torch.Generator(device=tokens.device).manual_seed(722 + self.cfg.rank)
+        w1 = (
+            torch.randn(1, 2 * ffn, hidden, device=tokens.device, generator=gen) / hidden**0.5
+        ).bfloat16()
+        w2 = (
+            torch.randn(1, hidden, ffn, device=tokens.device, generator=gen) / ffn**0.5
+        ).bfloat16()
+        names = (
+            "ep_dispatch_gemm_fwd",
+            "ep_combine_gemm_fwd",
+            "ep_combine_gemm_bwd",
+            "ep_dispatch_gemm_bwd",
+        )
+        original = {name: getattr(tex, name) for name in names}
+
+        def run(shared=None):
+            for p in model.parameters():
+                p.grad = None
+            with self._moe_fusion(True):
+                if shared is None:
+                    result = self._moe_call(model, tokens, ids, probabilities, dy)
+                else:
+                    with mock.patch.multiple(tex, **shared):
+                        result = self._moe_call(model, tokens, ids, probabilities, dy)
+            torch.cuda.synchronize()
+            self._assert_fusion(model, True)
+            return (*result, *self._param_grads(model))
+
+        routed_reference = run()
+        serial_shared = None
+        # Alternate policies on one group: the deferred forward writes the same saved
+        # gate/up and activation used by the unchanged backward, then return to default.
+        policies = (
+            ("default_serial", False, 0, False, False),
+            ("default_pdl", True, 4, False, False),
+            ("deferred_pdl", True, 4, True, False),
+            ("deferred_atomic", True, 0, True, True),
+            ("default_pdl_replay", True, 0, False, False),
+        )
+        for policy, pdl, reduce_sms, deferred, atomic_fc1 in policies:
+            gate_up = torch.empty(rows, 2 * ffn, dtype=torch.bfloat16, device=tokens.device)
+            act = torch.empty(rows, ffn, dtype=torch.bfloat16, device=tokens.device)
+            out, dx_gate, dx_up = (torch.empty_like(tokens) for _ in range(3))
+            dgate_up, dw1, dw2 = (
+                torch.empty_like(gate_up),
+                torch.empty_like(w1),
+                torch.empty_like(w2),
+            )
+            extra = (
+                dict(shared_x=tokens, shared_weight=w1, shared_gate_up=gate_up, shared_act=act),
+                dict(shared_act=act, shared_weight=w2, shared_out=out),
+                dict(
+                    shared_grad_out=dy,
+                    shared_weight=w2,
+                    shared_gate_up=gate_up,
+                    shared_act=act,
+                    shared_grad_gate_up=dgate_up,
+                    shared_weight_grad=dw2,
+                ),
+                dict(
+                    shared_x=tokens,
+                    shared_weight=w1,
+                    shared_grad_gate_up=dgate_up,
+                    shared_grad_x_gate=dx_gate,
+                    shared_grad_x_up=dx_up,
+                    shared_weight_grad=dw1,
+                ),
+            )
+            calls = [0] * 4
+            shared_calls = [0] * 4
+
+            def wrap(stage):
+                def invoke(*args, **kwargs):
+                    calls[stage] += 1
+                    if deferred and stage == 0:
+                        # S0 is routed-only: no shared operands or shared scheduling kwargs.
+                        return original[names[stage]](*args, **kwargs)
+                    shared_calls[stage] += 1
+                    options = dict(extra[stage], shared_use_pdl=pdl, shared_max_active_clusters=8)
+                    if policy == "default_serial" and stage in (1, 3):
+
+                        def reject(message, **overrides):
+                            with self.assertRaisesRegex(RuntimeError, message):
+                                original[names[stage]](*args, **kwargs, **{**options, **overrides})
+
+                        if stage == 1:
+                            reject("non-overlapping", shared_out=args[5])
+                            storage = tokens.new_empty(tokens.numel() + 1)
+                            reject("16-byte aligned", shared_out=storage[1:].view_as(tokens))
+                        else:
+                            reject("non-overlapping", shared_grad_x_up=dx_gate)
+                    if stage == 1:
+                        kwargs["combine_reduce_sms"] = reduce_sms
+                        if deferred:
+                            options.update(
+                                shared_fc1_x=tokens,
+                                shared_fc1_weight=w1,
+                                shared_fc1_gate_up=gate_up,
+                                shared_fc1_use_pdl=True,
+                                shared_fc1_atomic_counter_claim=atomic_fc1,
+                                shared_fc1_max_active_clusters=8,
+                                shared_fc1_swiglu_limit=0.0,
+                                # FC2 consumes FC1's activation only after its complete grid.
+                                shared_use_pdl=False,
+                                shared_max_active_clusters=(
+                                    torch.cuda.get_device_properties(
+                                        tokens.device
+                                    ).multi_processor_count
+                                    // 2
+                                ),
+                            )
+                    if stage == 3:
+                        kwargs["combine_bwd_reduce_sms"] = reduce_sms
+                    if stage == 1 and deferred:
+                        partial = dict(options)
+                        partial.pop("shared_fc1_weight")
+                        with self.assertRaisesRegex(RuntimeError, "complete FC1 and FC2 operands"):
+                            original[names[stage]](*args, **kwargs, **partial)
+                        unsafe_consumer = dict(options, shared_use_pdl=True)
+                        with self.assertRaisesRegex(RuntimeError, "shared_use_pdl=False"):
+                            original[names[stage]](*args, **kwargs, **unsafe_consumer)
+                        serial_fc1 = dict(options, shared_fc1_use_pdl=False)
+                        with self.assertRaisesRegex(RuntimeError, "shared_fc1_use_pdl=True"):
+                            original[names[stage]](*args, **kwargs, **serial_fc1)
+                    return original[names[stage]](*args, **kwargs, **options)
+
+                return invoke
+
+            routed = run({name: wrap(stage) for stage, name in enumerate(names)})
+            self.assertEqual(calls, [1, 1, 1, 1], policy)
+            self.assertEqual(shared_calls, [0 if deferred else 1, 1, 1, 1], policy)
+            self._assert_moe_close(routed, routed_reference, in_norm=True, rtol=1e-5)
+            outputs = (gate_up, act, out, dgate_up, dx_gate, dx_up, dw1, dw2)
+            if serial_shared is None:
+                serial_shared = [v.clone() for v in outputs]
+            else:
+                for got, ref in zip(outputs, serial_shared):
+                    self.assertTrue(
+                        torch.equal(got.view(torch.uint8), ref.view(torch.uint8)), policy
+                    )
+
+        x_ref = tokens.detach().clone().requires_grad_()
+        gate_weight = w1[0, :ffn].detach().clone().requires_grad_()
+        up_weight = w1[0, ffn:].detach().clone().requires_grad_()
+        down_weight = w2[0].detach().clone().requires_grad_()
+        gate = torch.nn.functional.linear(x_ref.float(), gate_weight.float())
+        up = torch.nn.functional.linear(x_ref.float(), up_weight.float())
+        ref_act = (torch.nn.functional.silu(gate.float()) * up.float()).bfloat16()
+        ref_out = torch.nn.functional.linear(ref_act, down_weight)
+        ref_out.backward(dy)
+        shared_dx = (serial_shared[4] + serial_shared[5]).bfloat16()
+        reference = (ref_out, x_ref.grad, gate_weight.grad, up_weight.grad, down_weight.grad)
+        actual = (
+            serial_shared[2],
+            shared_dx,
+            serial_shared[6][0, :ffn],
+            serial_shared[6][0, ffn:],
+            serial_shared[7][0],
+        )
+        self._assert_moe_close(actual, reference, in_norm=True, rtol=0.015)
+
     def _check_moe_overlap_op(
         self, recipe, quantized_weights=False, main_grad=None, overwrite=False, input_grad=True,
         params_to_bf16=False, ffn=HIDDEN_DIM, frozen=(), glu_interleave_size=32, bitwise=False,

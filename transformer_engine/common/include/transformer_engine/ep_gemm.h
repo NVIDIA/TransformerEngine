@@ -35,6 +35,15 @@
  *      outputs.
  *
  *  SM budgets: NVTEEpGroupConfig *_num_sms fields (ep.h), set at nvte_ep_initialize, not layer_cfg.
+ *  Forward combine alone can override its reduction budget in NVTEEpOverlapConfig;
+ *  zero inherits the group. Nonzero overrides require NCCL EP combine-config V3 capability.
+ *  With deferred shared FC1 the forward order is push, shared FC1, shared FC2, reduce.
+ *  FC1 joins push at exit. FC2 waits for the entire activation and releases reduce at entry.
+ *  Reduce joins FC2 before subsequent consumers can observe the results.
+ *  Backward combine has a separate combine_bwd_reduce_sms override. Its shared BF16 PDL suffix
+ *  requires NCCL EP V3: the ordinary unsignaled reduce releases independent shared work at entry.
+ *  It still reads staging only after push completion; routed weight-gradient/push overlap is kept.
+ *  Forward scheduling is preflighted before routed GPU launches.
  *  Workspace: caller-owned uint8 of the size nvte_ep_overlap_workspace_size returns, 128-byte
  *  aligned. Each call resets it before use, so one buffer can be reused across the group's calls.
  */
@@ -50,6 +59,10 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/*! Return nonzero when the loaded NCCL EP library supports scheduling shared work
+ *  between push and reduce. The launch also checks the group and communication recipe. */
+int nvte_ep_supports_shared_combine(void);
 
 /*! \brief Activation between the two grouped GEMMs of the overlap ops. */
 typedef enum {
@@ -76,9 +89,68 @@ typedef struct {
   int activation;
   /*! BF16 forward: leave FC1 activation unweighted; FC2 receives routing weights. */
   int probability_in_fc2;
+  /*! Preserve the original 32-byte layout; formerly tail padding. Not read. */
+  int reserved_v1;
+  /*! Forward combine only: reduction work CTAs (head, or sole unsplit reduction). 0 inherits. */
+  int combine_reduce_sms;
+  /*! Unsignaled backward combine only: reduction work CTAs. 0 inherits; requires NCCL EP V3. */
+  int combine_bwd_reduce_sms;
 } NVTEEpOverlapConfig;
 
 #define NVTE_EP_OVERLAP_CONFIG_INIT {sizeof(NVTEEpOverlapConfig)}
+
+/*! \brief Optional local BF16 expert operands for the four EP GEMM stages.
+ *
+ * These tensors never enter the EP communication protocol. All buffers are contiguous and owned
+ * by the caller. FC1 weight and gate_up use whole gate channels followed by whole up channels.
+ * FC1 and FC2 weights are [1, 2*F, H] and [1, H, F], respectively. The backward writes BF16
+ * weight gradients (without accumulation) and separate gate/up input gradients, preserving their
+ * independent rounding. Shared clamped SwiGLU acts on FP32 accumulators before the output cast.
+ *
+ * Set only the operands used by a stage:
+ * dispatch_fwd: input, weight, gate_up, act;
+ * combine_fwd: act, weight, output;
+ * combine_bwd: grad_output, weight, gate_up, act, grad_gate_up, weight_grad;
+ * dispatch_bwd: input, weight, grad_gate_up, grad_x_gate, grad_x_up, weight_grad.
+ *
+ * workspace is a private uint8 buffer sized by nvte_ep_shared_workspace_size. The call initializes
+ * it before the routed launch chain. Outputs and scratch must not overlap live inputs, other
+ * outputs, or the routed workspace. Read-only shared inputs may alias routed source inputs.
+ * use_pdl permits local and routed kernels to compute concurrently; dependent GEMMs join their
+ * predecessors at exit. Shared inputs must be ready independently before the launch chain.
+ */
+typedef struct NVTEEpSharedExpert {
+  size_t struct_size;
+  NVTETensor input;
+  NVTETensor weight;
+  NVTETensor gate_up;
+  NVTETensor act;
+  NVTETensor output;
+  NVTETensor grad_output;
+  NVTETensor grad_gate_up;
+  NVTETensor grad_x_gate;
+  NVTETensor grad_x_up;
+  NVTETensor weight_grad;
+  NVTETensor workspace;
+  int use_pdl;
+  int max_active_clusters;
+  float swiglu_limit;
+  // Preserve the original 112-byte descriptor's tail padding; it is not an option.
+  int reserved_v1;
+  /*! combine_fwd only: optional stage-0 descriptor computing act before this stage's FC2.
+   * The outer descriptor must use an ordinary launch (use_pdl=0). The inner descriptor must
+   * use PDL and separate scratch. This requires an unsplit signaled BF16 DIRECT combine.
+   * Both descriptors and tensor handles need remain valid only for the host call; device
+   * buffers remain caller-owned until stream completion. All shared outputs become ready in S1. */
+  const struct NVTEEpSharedExpert* deferred_fc1;
+  /*! Stage 0 only: use the caller-initialized atomic tile scheduler. */
+  int atomic_counter_claim;
+} NVTEEpSharedExpert;
+
+/*! \brief Shared-expert scratch size. stage is 0/1/2/3 for the four APIs in forward/backward order.
+ * The shared expert may have its own FFN width. Each cluster occupies two SMs. */
+size_t nvte_ep_shared_workspace_size(int stage, size_t rows, size_t hidden_dim, size_t ffn_dim,
+                                     int max_active_clusters, int use_pdl, float swiglu_limit);
 
 /*! \brief Dispatch overlapped with the first grouped GEMM and SwiGLU.
  *
@@ -142,6 +214,16 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
                                NVTEEpActivation activation, const NVTEEpLayerConfig* layer_cfg,
                                const NVTEEpOverlapConfig* overlap_cfg, cudaStream_t stream);
 
+/*! \brief The same EP stage with optional local shared-expert computation. NULL preserves the original path. */
+void nvte_ep_dispatch_gemm_fwd_with_shared(
+    NVTETensor handle_mem, const NVTETensor topk_idx, const NVTETensor tokens,
+    NVTECommWindow tokens_win, const NVTETensor topk_weights, const NVTETensor weight,
+    NVTETensor recv_tokens, NVTETensor recv_topk_weights, NVTETensor gemm_out, NVTETensor act_out,
+    NVTETensor recv_tokens_per_expert, NVTETensor expert_token_offsets,
+    NVTETensor total_recv_tokens, NVTETensor workspace, NVTEEpActivation activation,
+    const NVTEEpLayerConfig* layer_cfg, const NVTEEpOverlapConfig* overlap_cfg,
+    const NVTEEpSharedExpert* shared, cudaStream_t stream);
+
 /*! \brief Second grouped GEMM overlapped with the combine.
  *
  *  Per expert slab e:
@@ -178,6 +260,13 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
                               NVTETensor expert_out, NVTETensor result, NVTETensor workspace,
                               const NVTEEpLayerConfig* layer_cfg,
                               const NVTEEpOverlapConfig* overlap_cfg, cudaStream_t stream);
+
+/*! \brief The same EP stage with optional local shared-expert computation. NULL preserves the original path. */
+void nvte_ep_combine_gemm_fwd_with_shared(
+    NVTETensor handle_mem, const NVTETensor gemm_in, const NVTETensor recv_topk_weights,
+    const NVTETensor expert_token_offsets, const NVTETensor weight, NVTETensor expert_out,
+    NVTETensor result, NVTETensor workspace, const NVTEEpLayerConfig* layer_cfg,
+    const NVTEEpOverlapConfig* overlap_cfg, const NVTEEpSharedExpert* shared, cudaStream_t stream);
 
 /*! \brief Backward of nvte_ep_combine_gemm_fwd and the SwiGLU, overlapped with the backward
  *         dispatch.
@@ -251,6 +340,16 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
                               NVTEEpActivation activation, const NVTEEpLayerConfig* layer_cfg,
                               const NVTEEpOverlapConfig* overlap_cfg, cudaStream_t stream);
 
+/*! \brief The same EP stage with optional local shared-expert computation. NULL preserves the original path. */
+void nvte_ep_combine_gemm_bwd_with_shared(
+    NVTETensor handle_mem, const NVTETensor grad_result, NVTECommWindow grad_result_win,
+    const NVTETensor gemm_out, const NVTETensor recv_topk_weights,
+    const NVTETensor expert_token_offsets, const NVTETensor weight, const NVTETensor wgrad_input,
+    NVTETensor grad_expert_out, NVTETensor grad_gemm_out, NVTETensor grad_recv_topk_weights,
+    NVTETensor act_out, NVTETensor weight_grad, int accumulate_weight_grad, NVTETensor workspace,
+    NVTEEpActivation activation, const NVTEEpLayerConfig* layer_cfg,
+    const NVTEEpOverlapConfig* overlap_cfg, const NVTEEpSharedExpert* shared, cudaStream_t stream);
+
 /*! \brief Backward of nvte_ep_dispatch_gemm_fwd: FC1 data and weight gradients, overlapped with the
  *         backward combine.
  *
@@ -308,6 +407,15 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
                                NVTETensor weight_grad, int accumulate_weight_grad,
                                NVTETensor workspace, const NVTEEpLayerConfig* layer_cfg,
                                const NVTEEpOverlapConfig* overlap_cfg, cudaStream_t stream);
+
+/*! \brief The same EP stage with optional local shared-expert computation. NULL preserves the original path. */
+void nvte_ep_dispatch_gemm_bwd_with_shared(
+    NVTETensor handle_mem, const NVTETensor grad_gemm_out, const NVTETensor grad_recv_topk_weights,
+    const NVTETensor expert_token_offsets, const NVTETensor weight, const NVTETensor wgrad_input,
+    NVTETensor grad_recv_tokens, NVTETensor grad_tokens, NVTETensor grad_topk_weights,
+    NVTETensor weight_grad, int accumulate_weight_grad, NVTETensor workspace,
+    const NVTEEpLayerConfig* layer_cfg, const NVTEEpOverlapConfig* overlap_cfg,
+    const NVTEEpSharedExpert* shared, cudaStream_t stream);
 
 /*! \brief Byte size of the caller-owned workspace for the four calls.
  *

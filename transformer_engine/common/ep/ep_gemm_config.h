@@ -170,6 +170,38 @@ std::optional<WorkspaceLayout> query_layout(const Config &config) {
   return cache.get(config.to_key(), [&] { return query_layout_from_python(config); });
 }
 
+// Dense, local BF16 shared-expert kernels. Stage-specific entry points are compiled once and
+// then invoked directly from the C++ launch chain, without re-entering Python.
+struct EpSharedGemmConfig {
+  static constexpr const char *kEntrypointName = "get_ep_shared_gemm_function";
+  static constexpr const char *kLayoutName = "get_ep_shared_gemm_workspace_layout";
+
+  int stage;
+  size_t rows;
+  size_t hidden;
+  size_t ffn;
+  int num_clusters;
+  bool use_pdl;
+  float swiglu_limit;
+  bool atomic_counter_claim = false;
+  bool release_fc2_dependents = false;
+
+  auto args() const {
+    return std::make_tuple(stage, static_cast<int64_t>(rows), static_cast<int64_t>(hidden),
+                           static_cast<int64_t>(ffn), num_clusters, use_pdl, swiglu_limit,
+                           atomic_counter_claim, release_fc2_dependents);
+  }
+  std::string to_key() const {
+    uint32_t limit_bits;
+    std::memcpy(&limit_bits, &swiglu_limit, sizeof(limit_bits));
+    return config_key("ep_shared_gemm", args()) + "_limit" + std::to_string(limit_bits);
+  }
+  bool retrieve_func_from_python(const std::string &fn_name) const {
+    return retrieve_from_python(*this, fn_name);
+  }
+  std::optional<tvm::ffi::Function> get_kernel() const { return get_cached_kernel(*this); }
+};
+
 // GEMM behind the dispatch: waits on the dispatch tile flags.
 struct EpDispatchGemmConfig {
   static constexpr const char *kEntrypointName = "get_ep_dispatch_gemm_function";
@@ -240,13 +272,16 @@ struct EpCombineGemmConfig {
   NVTEScalingMode scaling_mode;  // operand scaling: delayed for BF16, MXFP8 1D for MXFP8
   // Clusters launched, 0: num_clusters. Those past num_clusters stop after the first chunk.
   int grid_clusters = 0;
+  bool use_pdl = false;                       // independent predecessor; join it at the GEMM's exit
+  bool caller_initialized_scheduler = false;  // dense claim counter initialized before the chain
 
   // In the parameter order of the get_ep_* function of CuTeDSL/ep_gemm/combine_gemm.py.
   auto args() const {
     return std::make_tuple(static_cast<int64_t>(rows), static_cast<int64_t>(k),
                            static_cast<int64_t>(n), static_cast<int64_t>(num_experts), num_clusters,
                            static_cast<int64_t>(n_chunk), dependents_at_entry, backward,
-                           static_cast<int64_t>(scaling_mode), grid_clusters);
+                           static_cast<int64_t>(scaling_mode), grid_clusters, use_pdl,
+                           caller_initialized_scheduler);
   }
 
   std::string to_key() const { return config_key("ep_combine_gemm", args()); }
