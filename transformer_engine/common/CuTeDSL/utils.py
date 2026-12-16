@@ -76,8 +76,9 @@ def device_compute_capability(device_id: Optional[int] = None) -> tuple:
 def device_smem_per_cta(ctas_per_sm: int) -> int:
     """Dynamic SMEM per CTA that fits at most ``ctas_per_sm`` CTAs on an SM of the current device.
 
-    CUDA has no API to cap CTAs per SM; launching with this much SMEM does it indirectly, as long
-    as SMEM is the kernel's tightest occupancy limit."""
+    CUDA has no API to cap CTAs per SM, but launching with ``smem=`` set to this does it
+    indirectly: at most ``ctas_per_sm`` CTAs then reside on an SM. Never pass less than the
+    kernel's own SMEM, or the launch fails."""
     # pylint: disable=c-extension-no-member
     from cuda.bindings import runtime as cudart  # pylint: disable=no-name-in-module
 
