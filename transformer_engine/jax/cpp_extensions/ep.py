@@ -125,6 +125,7 @@ class EpConfig:
     max_tokens_per_rank: int
     recv_capacity_per_rank: int
     hidden_dim: int
+    deterministic: bool = True
 
 
 _ep_config: EpConfig = None

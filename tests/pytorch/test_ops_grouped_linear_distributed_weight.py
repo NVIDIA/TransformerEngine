@@ -26,6 +26,10 @@ import pytest
 import torch
 
 import transformer_engine.pytorch as te
+from transformer_engine.common.recipe import MXFP8BlockScaling
+from transformer_engine.pytorch.ops.basic import is_op_fuser_grouped_tensor_path_supported
+
+mxfp8_available, reason_for_no_mxfp8 = te.is_mxfp8_available(return_reason=True)
 
 # Distinct powers of two so each scale commutes exactly through the (possibly TF32) GEMM rounding,
 # making the linear scale relations bit-exact under a tight tolerance.
@@ -200,3 +204,92 @@ def test_grouped_linear_distributed_weight_wgrad_dtype(num_gemms, fused_ops):
         f"wgrad reduced in {set(leader.wgrad_dtypes)}, expected main_grad's torch.float32; "
         "the reduce-scatter would round on every rank"
     )
+
+
+class _FakeDistWeightMXFP8(_FakeDistWeightPlain):
+    """Materializes each pass's weights in MXFP8, holding only the usage that pass needs.
+
+    This is what all-gathers of natively MXFP8 weight shards produce: forward gathers the rowwise
+    form for the GEMM, and backward re-gathers the columnwise form for dgrad.
+    """
+
+    def _quantized_group(self, rowwise):
+        quantizer = te.MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=rowwise, columnwise=not rowwise)
+        return [quantizer(w.detach()) for w in self._group]
+
+    def materialize_group_for_forward(self):
+        self.calls["fwd"] += 1
+        return self._quantized_group(rowwise=True)
+
+    def materialize_group_for_backward(self, **kwargs):
+        self.calls["bwd"] += 1
+        return self._quantized_group(rowwise=False)
+
+
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+@pytest.mark.parametrize(
+    "split_alignment", [128, 32], ids=["grouped_tensor_path", "split_quantize_path"]
+)
+def test_ops_grouped_linear_distributed_rowwise_mxfp8_weight(split_alignment):
+    """A distributed weight materialized in rowwise-only MXFP8 must run forward and backward.
+
+    Forward must not ask the gathered weight for columnwise data: it has none, and dgrad uses the
+    columnwise weights re-materialized in backward instead. Results must match a plain op with
+    the same weights.
+    """
+    torch.manual_seed(0)
+    num_gemms, in_f, out_f, tokens_per_gemm = 2, 128, 128, 128
+    dtype, device = torch.bfloat16, "cuda"
+    recipe = MXFP8BlockScaling()
+    expect_grouped_tensor_path = split_alignment % 128 == 0
+    if (
+        is_op_fuser_grouped_tensor_path_supported(recipe, dtype, split_alignment)
+        != expect_grouped_tensor_path
+    ):
+        pytest.skip("GroupedLinear path selection differs on this device")
+
+    def make_op():
+        return te.ops.GroupedLinear(
+            num_gemms,
+            in_f,
+            out_f,
+            bias=False,
+            device=device,
+            dtype=dtype,
+            split_alignment=split_alignment,
+        )
+
+    op, reference = make_op(), make_op()
+    # Weights exactly representable in MXFP8, so both ops quantize them identically.
+    quantizer = te.MXFP8Quantizer(te.DType.kFloat8E4M3)
+    with torch.no_grad():
+        for i in range(num_gemms):
+            w = getattr(op, f"weight{i}")
+            w.copy_(quantizer(w).dequantize())
+    reference.load_state_dict(op.state_dict())
+
+    leader = _make_fake_dist_leader(op, num_gemms, cls=_FakeDistWeightMXFP8)
+    for i in range(num_gemms):
+        w = getattr(op, f"weight{i}")
+        w.main_grad = torch.zeros((out_f, in_f), dtype=torch.float32, device=device)
+        w.grad_added_to_main_grad = False
+
+    split_sizes = torch.full((num_gemms,), tokens_per_gemm, dtype=torch.int64, device=device)
+    x = torch.randn(num_gemms * tokens_per_gemm, in_f, dtype=dtype, device=device)
+    x.requires_grad_(True)
+    ref_x = x.detach().clone().requires_grad_(True)
+    dy = torch.randn(num_gemms * tokens_per_gemm, out_f, dtype=dtype, device=device)
+
+    with te.autocast(enabled=True, recipe=recipe):
+        out = op(x, split_sizes)
+    out.backward(dy)
+    with te.autocast(enabled=True, recipe=recipe):
+        ref_out = reference(ref_x, split_sizes)
+    ref_out.backward(dy)
+
+    assert leader.calls["fwd"] > 0 and leader.calls["bwd"] > 0 and leader.calls["finalize"] > 0
+    torch.testing.assert_close(out, ref_out)
+    torch.testing.assert_close(x.grad, ref_x.grad)
+    for i in range(num_gemms):
+        ref_grad = getattr(reference, f"weight{i}").grad
+        torch.testing.assert_close(getattr(op, f"weight{i}").main_grad.to(dtype), ref_grad)
