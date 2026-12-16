@@ -16,6 +16,7 @@ import torch.distributed as dist
 import transformer_engine_torch as tex
 
 from ._mega_moe_routing import make_route_plan
+from .utils import is_grouped_rtc_ppu
 
 try:
     import torch.distributed._symmetric_memory as symm
@@ -118,7 +119,7 @@ def _peer_supported(group, device):
         if state.supported is None:
             supported = (
                 device.type == "cuda"
-                and torch.cuda.get_device_capability(device) == (8, 9)
+                and is_grouped_rtc_ppu(device)
                 and hasattr(torch.cuda, "can_device_access_peer")
                 and symm is not None
                 and all(hasattr(symm, name) for name in ("empty", "rendezvous", "get_backend"))

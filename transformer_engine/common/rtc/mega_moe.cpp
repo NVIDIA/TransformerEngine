@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 
+#include "../common.h"
 #include "../gemm/cutlass_grouped_gemm_rtc_kernel.h"
 #include "../util/rtc.h"
 #include "mega_moe_grad_args.h"
@@ -99,6 +100,80 @@ void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16,
       wgrad ? "nvte_mega_moe_tensor_wgrad"
             : (recompute ? "nvte_mega_moe_tensor_recompute" : "nvte_mega_moe_tensor_dgrad");
   const int n = recompute ? p.output_width : p.input_width;
+  if (cuda::sm_arch() == 90 && is_ppu_device()) {
+    const bool tma = wgrad && !fp16 && p.rows > 0 && p.output_width % 8 == 0 &&
+                     p.input_width % 8 == 0;
+    bool aligned = tma && !fp32_out && !p.accumulate && p.input_width > 0 &&
+                   p.output_width > 0 && p.output_width % 128 == 0 && p.input_width % 256 == 0 &&
+                   int64_t(p.output_width / 128) * (p.input_width / 256) * p.groups <= INT_MAX - 4096;
+    for (int i = 0; aligned && i < p.groups; ++i)
+      aligned = reinterpret_cast<uintptr_t>(p.expert[i]) % 16 == 0;
+    const bool dual = aligned && p.output_width % 512 == 0 && p.input_width >= 2048 &&
+                      (p.output_width >= 4096 ||
+                       (p.output_width >= 2048 && p.rows >= int64_t(p.groups) * 2048));
+    // Rows cover the entire packed buffer, including other expert windows.
+    // Use the ratio only to select a schedule. Each CTA reads the live interval.
+    const bool paired = dual && p.reduction_rows && int64_t(p.rows) <= int64_t(p.groups) * 1024;
+    const int mean = aligned && p.groups > 0 && p.rows % p.groups == 0 ? p.rows / p.groups : 0;
+    const int k_hint = aligned && p.input_width <= 1024 && p.output_width % 256 == 0 &&
+                       mean >= 2048 && mean <= 8192 && mean % 1024 == 0 ? mean : 0;
+    const auto label = concat_strings(name, "_v900_", fp16, "_", fp32_out, "_", tma,
+        dual ? "_dual" : "", paired ? "_paired" : "",
+        k_hint ? concat_strings("_k", k_hint) : "",
+        aligned ? concat_strings("_m", p.output_width, "_n", p.input_width) : "");
+    if (!manager.is_compiled(label)) {
+      auto opts = grouped_gemm_rtc::v900_compiler_options();
+      opts.insert(opts.end(), {"-DNVTE_GG_ARCH=90", concat_strings("-DNVTE_MOE_TMA_WGRAD=", int(tma)),
+                               concat_strings("-DNVTE_MOE_ALIGNED_WGRAD=", int(aligned)),
+                               concat_strings("-DNVTE_MOE_DUAL_WGRAD=", int(dual)),
+                               concat_strings("-DNVTE_MOE_PAIRED_WGRAD=", int(paired)),
+                               concat_strings("-DNVTE_MOE_GRAD_K=", k_hint),
+                               concat_strings("-DNVTE_MOE_GRAD_M=", aligned ? p.output_width : 0),
+                               concat_strings("-DNVTE_MOE_GRAD_N=", aligned ? p.input_width : 0),
+                               concat_strings("-DNVTE_GG_TRANS_A=", int(wgrad)),
+                               concat_strings("-DNVTE_GG_TRANS_B=", int(recompute)),
+                               concat_strings("-DNVTE_MOE_FP16=", int(fp16)),
+                               concat_strings("-DNVTE_GG_OUT_FP32=", int(fp32_out))});
+      manager.compile(label, name, string_code_mega_moe_backward_gemm_cu,
+                      "mega_moe_backward_gemm.cu", opts,
+                      {{string_code_mega_moe_grad_args_h, "mega_moe_grad_args.h"}});
+    }
+    const int scratch = dual ? 8 * 8 * 68 * 4 : 128 * 32 * 2;
+    const int smem = tma ? 4 * ((256 + 128) * 128 + 16) + scratch : 2 * (128 + 128) * 128;
+    manager.set_function_attribute(label, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem);
+    const int sms = std::max(1, cuda::sm_count() - (wgrad ? p.reserve_sms : 0));
+    if (tma) {
+      // The two maps cover the packed sources. The device selects each
+      // expert's exact K interval, including windows beginning at a nonzero row.
+      alignas(64) CUtensorMap a{}, b{};
+      auto encode = [&](CUtensorMap &map, const void *ptr, int width) {
+        SimpleTensor tensor(const_cast<void *>(ptr), {size_t(p.rows), size_t(width)},
+                            DType::kBFloat16);
+        create_2D_tensor_map(map, tensor, p.rows, width, 64, 64, width, 0, 16,
+                             CU_TENSOR_MAP_SWIZZLE_128B);
+      };
+      encode(a, p.a, p.output_width);
+      encode(b, p.b, p.input_width);
+      // Use multiple independent waves unless the caller reserved CUs.
+      const int waves = aligned && p.input_width >= 2048 && p.output_width >= 2048 ? 8 : 4;
+      int blocks = waves * sms;
+      if (aligned && p.input_width <= 1024 &&
+          p.groups * (p.output_width / 128) * (p.input_width / 256) <= 2 * sms)
+        blocks = std::min(141, sms);
+      if (dual) {
+        const int tasks = p.groups * (p.output_width / 256) * (p.input_width / 128);
+        // Short windows are dominated by stores. Keep a smaller persistent
+        // grid to amortize map access and cover the tails of the 32-expert windows.
+        const int limit = p.rows < int64_t(p.groups) * 2048 ? std::min(141, sms) : 6 * sms;
+        const int loops = std::max(2, (tasks + limit - 1) / limit);
+        blocks = (tasks + loops - 1) / loops;
+      }
+      manager.launch(label, p.reserve_sms ? sms : blocks, 384, smem, stream, p, a, b);
+    } else {
+      manager.launch(label, sms, 256, smem, stream, p);
+    }
+    return;
+  }
   const bool fixed = !wgrad && n % 256 == 0;
   // Uniform short reductions benefit from constant operand strides and
   // pipeline offsets. The kernel checks each device-side count before using

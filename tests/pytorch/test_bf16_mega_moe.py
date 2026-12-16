@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from transformer_engine.pytorch.utils import is_grouped_rtc_ppu
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -140,15 +141,15 @@ def test_rejects_mismatched_weights():
         te.bf16_mega_moe(x, ids, ids.float(), [w1], [x.T])
 
 
-def _require_sm89():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("RTC MegaMoE requires a SM89 PPU")
+def _require_rtc_ppu():
+    if not torch.cuda.is_available() or not is_grouped_rtc_ppu():
+        pytest.skip("RTC MegaMoE requires a SM89 or V900 PPU")
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("scenario", ["mixed", "multiple_tiles", "all_dropped", "no_tokens"])
 def test_rtc_training(dtype, scenario):
-    _require_sm89()
+    _require_rtc_ppu()
     ids = torch.tensor([[1, 1, -1], [2, -1, 1], [-1, -1, -1], [0, 2, 0]], dtype=torch.int32)
     if scenario == "multiple_tiles":
         ids = ids.repeat(9, 1)
@@ -160,7 +161,7 @@ def test_rtc_training(dtype, scenario):
 
 
 def test_large_bf16_packed_forward_with_empty_expert():
-    _require_sm89()
+    _require_rtc_ppu()
     import transformer_engine_torch as tex
 
     # Ragged expert boundaries also exercise the final partial CUTLASS tile.
@@ -185,14 +186,14 @@ def test_large_bf16_packed_forward_with_empty_expert():
 
 @pytest.mark.parametrize("hidden,intermediate", [(0, 7), (5, 0)])
 def test_empty_feature_dimension(hidden, intermediate):
-    _require_sm89()
+    _require_rtc_ppu()
     ids = torch.tensor([[0, 1], [-1, 1]], dtype=torch.int32)
     _check(ids, torch.bfloat16, 2, hidden=hidden, intermediate=intermediate)
 
 
 @pytest.mark.parametrize("dtype,expected", [(torch.bfloat16, 0.375), (torch.float16, -0.015625)])
 def test_route_weight_is_rounded_before_fc2(dtype, expected):
-    _require_sm89()
+    _require_rtc_ppu()
     # Without routing, 32*33 - 33*32 cancels exactly. Multiplying the two
     # activations by 0.23 and rounding before FC2 gives a nonzero result.
     x = torch.ones(1, 1, dtype=dtype, device="cuda")
@@ -206,7 +207,7 @@ def test_route_weight_is_rounded_before_fc2(dtype, expected):
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_combines_routes_in_fp32(dtype):
-    _require_sm89()
+    _require_rtc_ppu()
     # These three expert outputs sum to exactly one. Summing in the storage
     # dtype loses the unit term for at least one of the route permutations.
     x = torch.ones((3, 1), device="cuda", dtype=dtype)
@@ -219,7 +220,7 @@ def test_combines_routes_in_fp32(dtype):
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_uses_rtc_kernels(dtype):
-    _require_sm89()
+    _require_rtc_ppu()
     ids = torch.tensor([[1], [0]], dtype=torch.int32)
     x, probs, w1, w2, dy = _inputs(ids, dtype, 2)
     x, probs, *weights = [_device(t, grad=True) for t in (x, probs, *w1, *w2)]
@@ -322,7 +323,7 @@ def _ep_worker():
 
 
 def test_two_rank_expert_parallel():
-    _require_sm89()
+    _require_rtc_ppu()
     if torch.cuda.device_count() < 2:
         pytest.skip("Expert parallel test requires two PPUs")
     subprocess.run(

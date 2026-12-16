@@ -2,6 +2,130 @@
  * Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * See LICENSE for license information.
  ************************************************************************/
+#if NVTE_GG_ARCH == 90
+#define NVTE_GG_TMA NVTE_MOE_TMA_WGRAD
+#include "nvte/v900.hpp"
+#include "mega_moe_grad_args.h"
+
+namespace {
+using Args = transformer_engine::rtc::MegaMoEGradArgs;
+constexpr bool kWgrad = NVTE_GG_TRANS_A, kRecompute = NVTE_GG_TRANS_B;
+#if NVTE_MOE_TMA_WGRAD
+struct alignas(64) TensorMap {
+  uint64_t words[16];
+};
+constexpr bool dual = NVTE_MOE_DUAL_WGRAD;
+constexpr int kTileM = dual ? 256 : 128, kTileN = dual ? 128 : 256;
+using Gemm = transformer_engine::v900::Gemm<true, false, 0, NVTE_GG_OUT_FP32,
+                                             kTileM, kTileN, 4, false, dual>;
+#else
+using Gemm = transformer_engine::v900::Gemm<kWgrad, kRecompute, NVTE_MOE_FP16, NVTE_GG_OUT_FP32>;
+constexpr int kTileM = 128, kTileN = 128;
+#endif
+
+__device__ void compute(const Args& p, char* smem, const char* map_a = nullptr,
+                        const char* map_b = nullptr) {
+#if NVTE_MOE_TMA_WGRAD
+  Gemm::start_tma(smem);
+  if (threadIdx.x > Gemm::Threads) return;
+  unsigned cursor = 0;
+#endif
+  const int width = kRecompute ? p.input_width : p.output_width;
+  const int n = kRecompute ? p.output_width : p.input_width;
+  const int nt = (n + kTileN - 1) / kTileN;
+#if NVTE_MOE_TMA_WGRAD && NVTE_MOE_ALIGNED_WGRAD
+  // Every expert has the same full output grid. Map CTA indices directly
+  // instead of scanning a window of up to 32 expert intervals on each CTA.
+  constexpr int mt = NVTE_MOE_GRAD_M / kTileM, cols = NVTE_MOE_GRAD_N / kTileN;
+  constexpr int per_expert = mt * cols;
+  constexpr int cluster =
+      (dual && cols >= 32) || NVTE_MOE_PAIRED_WGRAD || NVTE_MOE_GRAD_K ? 2 : 1;
+  static_assert(mt % cluster == 0);
+  // Keep the same grid-stride order, but reuse an expert's descriptor for
+  // every tile of its output visited by this CTA. The reduction may be empty.
+  unsigned id = blockIdx.x;
+  while (id < unsigned(p.groups * per_expert)) {
+    const int g = id / per_expert;
+    const int lower = p.offsets[g], upper = p.offsets[g + 1];
+    // Wide gradients have more independent tiles per expert. Issue the
+    // length load with the offsets so their latencies can overlap.
+    int limit;
+    if constexpr (cluster > 1) limit = p.reduction_rows ? p.reduction_rows[g] : p.rows;
+    const int first = min(max(0, lower), p.rows);
+    const int end = min(max(first, upper), p.rows);
+    cutlass::gemm::kernel::NativeExpert e{};
+    e.m = NVTE_MOE_GRAD_M;
+    e.n = NVTE_MOE_GRAD_N;
+    if constexpr (cluster > 1)
+      e.k = min(end - first, max(0, limit));
+    else
+      e.k = p.reduction_rows ? min(end - first, max(0, p.reduction_rows[g])) : end - first;
+    e.d = reinterpret_cast<uint64_t>(p.expert[g]);
+    e.alpha = 1.f;
+    unsigned work = id - g * per_expert;
+#pragma unroll 1
+    do {
+      const int m = (work / (cols * cluster) * cluster + work % cluster) * kTileM;
+      const int col = work / cluster % cols * kTileN;
+#if NVTE_MOE_PAIRED_WGRAD
+      Gemm::paired_bf_wgrad(e, m, col, smem, cursor, map_a, map_b, first);
+#else
+#if NVTE_MOE_GRAD_K
+      // The hint can match the mean of unequal, truncated or empty experts.
+      if (e.k == NVTE_MOE_GRAD_K) {
+        static_assert(NVTE_MOE_GRAD_K % Gemm::BK == 0);
+        Gemm::tma_tile<false, 3>(e, m, col, smem, cursor, map_a, map_b, first);
+      } else
+#endif
+      {
+        Gemm::tma_tile<true, 3>(e, m, col, smem, cursor, map_a, map_b, first);
+      }
+#endif
+      work += gridDim.x;
+      id += gridDim.x;
+    } while (work < per_expert);
+  }
+#else
+  int64_t work = blockIdx.x;
+  for (int g = 0; g < p.groups; ++g) {
+    const int first = min(max(0, p.offsets[g]), p.rows);
+    const int last = min(max(first, p.offsets[g + 1]), p.rows);
+    const int count = kWgrad && p.reduction_rows
+                          ? min(last - first, max(0, p.reduction_rows[g])) : last - first;
+    if (!count && (!kWgrad || p.accumulate)) continue;
+    cutlass::gemm::kernel::NativeExpert e{};
+    e.m = kWgrad ? p.output_width : count;
+    e.n = n;
+    e.k = kWgrad ? count : width;
+    e.alpha = 1.f;
+    e.a = reinterpret_cast<uint64_t>(p.a) + int64_t(first) * width * 2;
+    if constexpr (kWgrad) {
+      e.b = reinterpret_cast<uint64_t>(p.b) + int64_t(first) * n * 2;
+      e.c = e.d = reinterpret_cast<uint64_t>(p.expert[g]);
+      e.beta = p.accumulate;
+    } else {
+      e.b = reinterpret_cast<uint64_t>(p.expert[g]);
+      e.d = reinterpret_cast<uint64_t>(p.d) + int64_t(first) * n * 2;
+    }
+    const int64_t tiles = int64_t((e.m + kTileM - 1) / kTileM) * nt;
+    for (; work < tiles; work += gridDim.x) {
+#if NVTE_MOE_TMA_WGRAD
+      // Reuse each block of activation columns across neighboring gradients.
+      const int base = int(work / (8ll * nt)) * 8;
+      const int span = min(8, (e.m + kTileM - 1) / kTileM - base);
+      const unsigned local = unsigned(work - int64_t(base) * nt);
+      const int m = (base + local % span) * kTileM, col = local / span * kTileN;
+      Gemm::tma_tile<true, 1>(e, m, col, smem, cursor, map_a, map_b, first);
+#else
+      Gemm::tile(e, int(work / nt) * kTileM, int(work % nt) * kTileN, smem);
+#endif
+    }
+    work -= tiles;
+  }
+#endif
+}
+}  // namespace
+#else
 #include "cutlass/gemm/kernel/nvte_grouped_gemm_traits.hpp"
 #include "cutlass/gemm/kernel/nvte_grouped_tensor.hpp"
 #include "mega_moe_grad_args.h"
@@ -326,6 +450,8 @@ __device__ void compute(const Args &p, char *smem) {
 }
 }  // namespace
 
+#endif  // NVTE_GG_ARCH == 90
+
 #if NVTE_GG_TRANS_A
 #define NVTE_MOE_GRAD_KERNEL nvte_mega_moe_tensor_wgrad
 #elif NVTE_GG_TRANS_B
@@ -333,9 +459,18 @@ __device__ void compute(const Args &p, char *smem) {
 #else
 #define NVTE_MOE_GRAD_KERNEL nvte_mega_moe_tensor_dgrad
 #endif
+#if NVTE_MOE_TMA_WGRAD
+extern "C" __global__ __launch_bounds__(Gemm::Threads + 128, 1) void NVTE_MOE_GRAD_KERNEL(
+    Args p, const __grid_constant__ TensorMap a, const __grid_constant__ TensorMap b) {
+  extern __shared__ __align__(1024) char smem[];
+  compute(p, smem, reinterpret_cast<const char*>(&a), reinterpret_cast<const char*>(&b));
+}
+#else
 extern "C" __global__ __launch_bounds__(2 * kTileM, 1) void NVTE_MOE_GRAD_KERNEL(Args p) {
   extern __shared__ char smem[];
-#if NVTE_MOE_DIRECT_WGRAD
+#if NVTE_GG_ARCH == 90
+  compute(p, smem);
+#elif NVTE_MOE_DIRECT_WGRAD
   direct_wgrad(p, smem);
 #elif NVTE_MOE_WGRAD_M128
   if constexpr (NVTE_MOE_WEIGHT_ROWS == 4608 && NVTE_MOE_COMMON_N == 5120) {
@@ -352,3 +487,4 @@ extern "C" __global__ __launch_bounds__(2 * kTileM, 1) void NVTE_MOE_GRAD_KERNEL
   compute(p, smem);
 #endif
 }
+#endif

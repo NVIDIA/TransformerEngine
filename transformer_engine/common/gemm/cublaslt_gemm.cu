@@ -1080,13 +1080,14 @@ void nvte_multi_tensor_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor
 
   const int current_device = transformer_engine::cuda::current_device();
   const int arch = transformer_engine::cuda::sm_arch(current_device);
-  const bool is_ppu = arch == 80 || arch == 89;
-  const bool is_hopper = arch == 90;
+  const bool v900 = arch == 90 && transformer_engine::is_ppu_device();
+  const bool is_ppu = arch == 80 || arch == 89 || v900;
+  const bool is_hopper = arch == 90 && !v900;
   const int use_cutlass = transformer_engine::getenv<int>("NVTE_USE_CUTLASS_GROUPED_GEMM", -1);
   const bool use_cutlass_rtc =
       transformer_engine::getenv<bool>("NVTE_USE_CUTLASS_GROUPED_GEMM_RTC", true);
 #ifdef __HGGCCC__
-  const bool auto_rtc = arch == 89 && use_cutlass_rtc;
+  const bool auto_rtc = (arch == 89 || v900) && use_cutlass_rtc;
 #else
   const bool auto_rtc = false;
 #endif
@@ -1133,7 +1134,8 @@ void nvte_multi_tensor_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor
                              workspace, accumulate, use_split_accumulator, math_sm_count, stream);
   };
 
-  if (use_cutlass == 0 || (use_cutlass < 0 && !auto_rtc) || !(is_ppu || is_hopper)) {
+  if (use_cutlass == 0 || (use_cutlass < 0 && !auto_rtc) || !(is_ppu || is_hopper) ||
+      (v900 && !use_cutlass_rtc)) {
     run_cublas();
     return;
   }
@@ -1148,10 +1150,14 @@ void nvte_multi_tensor_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor
   };
 
   using namespace transformer_engine;
-  const auto input_dtype = convertNVTETensorCheck(A[0])->data.dtype;
+  const auto input_dtype = convertNVTETensorCheck(A[0])->dtype();
   const auto output_dtype = convertNVTETensorCheck(D[0])->data.dtype;
   const bool fp32_output = output_dtype == DType::kFloat32;
   auto should_use_cutlass = [&] {
+    if (v900 && convertNVTETensorCheck(A[0])->scaling_mode == NVTE_MXFP8_1D_SCALING)
+      return is_fp8_dtype(input_dtype) &&
+             (fp32_output || output_dtype == DType::kBFloat16 || output_dtype == DType::kFloat16) &&
+             is_empty_arr(bias) && is_empty_arr(pre_gelu_out);
     if ((input_dtype != DType::kBFloat16 && input_dtype != DType::kFloat16) ||
         (!fp32_output && output_dtype != input_dtype) || !is_empty_arr(bias) ||
         !is_empty_arr(pre_gelu_out))

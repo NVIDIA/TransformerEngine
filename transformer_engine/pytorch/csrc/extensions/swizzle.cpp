@@ -389,6 +389,17 @@ std::optional<SwizzledGroupedScales> maybe_swizzle_grouped_tensor(GroupedTensorW
         tensor_offsets.data_ptr, static_cast<DType>(tensor_offsets.dtype), tensor_offsets.shape);
   }
 
+  // Preserve device-resident dimensions. Averaging ragged K across experts
+  // changes the scale stride in wgrad, even for 128-aligned splits.
+  const auto first = input.get_first_dims();
+  const auto last = input.get_last_dims();
+  for (auto *tensor : {&swizzle_input, &swizzle_output}) {
+    if (first.data_ptr)
+      tensor->set_first_dims(first.data_ptr, static_cast<DType>(first.dtype), first.shape);
+    if (last.data_ptr)
+      tensor->set_last_dims(last.data_ptr, static_cast<DType>(last.dtype), last.shape);
+  }
+
   // Per-tensor logical dimensions (uniform-shape grouped tensor).
   const size_t num_tensors = input.num_tensors();
   const auto logical_shape_nvte = input.logical_shape();
@@ -403,6 +414,11 @@ std::optional<SwizzledGroupedScales> maybe_swizzle_grouped_tensor(GroupedTensorW
   // The swizzle kernel itself handles converting from the kernel-emitted compact
   // layout (per-tensor first dim is the unpadded value) to this padded layout.
   auto compute_padded_grouped_scale_shape = [&](bool rowwise) {
+    if (first.data_ptr || last.data_ptr) {
+      // The variable-shape kernel keeps the padded per-expert offsets.
+      const auto &shape = rowwise ? row_scales.shape : col_scales.shape;
+      return std::vector<size_t>(shape.data, shape.data + shape.ndim);
+    }
     const size_t m = rowwise ? per_tensor_first_dim : per_tensor_last_dim;
     const size_t k = rowwise ? per_tensor_last_dim : per_tensor_first_dim;
     const size_t padded_m = ceildiv(m, size_t{128}) * 128;

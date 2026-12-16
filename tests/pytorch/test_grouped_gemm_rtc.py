@@ -2,7 +2,7 @@
 #
 # See LICENSE for license information.
 
-"""Correctness tests for the CUTLASS RTC grouped GEMM path (sm80/sm89).
+"""Correctness tests for the CUTLASS RTC grouped GEMM path (sm80/sm89/V900).
 
 The per-GEMM M of a GroupedLinear is the per-expert token count, which MoE
 routing makes non-uniform in every real training step. These tests hold the
@@ -22,6 +22,7 @@ from threading import Barrier
 import pytest
 import torch
 import transformer_engine.pytorch as te
+from transformer_engine.pytorch.utils import is_grouped_rtc_ppu
 from transformer_engine.pytorch.cpp_extensions.gemm import general_grouped_gemm
 from transformer_engine.pytorch.tensor.storage.grouped_tensor_storage import GroupedTensorStorage
 
@@ -56,8 +57,8 @@ def _rtc_env(monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
     cap = torch.cuda.get_device_capability()
-    if cap not in ((8, 0), (8, 9)):
-        pytest.skip(f"RTC grouped GEMM targets sm80/sm89, got sm{cap[0]}{cap[1]}")
+    if cap != (8, 0) and not is_grouped_rtc_ppu():
+        pytest.skip(f"RTC grouped GEMM targets sm80/sm89/V900, got sm{cap[0]}{cap[1]}")
     monkeypatch.setenv("NVTE_USE_CUTLASS_GROUPED_GEMM", "1")
     monkeypatch.setenv("NVTE_USE_CUTLASS_GROUPED_GEMM_RTC", "1")
     monkeypatch.setenv("NVTE_FORCE_RTC_NO_FALLBACK", "1")
@@ -91,8 +92,8 @@ def auto_backend(_rtc_env, monkeypatch):
 )
 def test_grouped_gemm_auto_backend(auto_backend, rows, columns, k, offset_operand, output_dtype,
                                    expect_rtc):
-    if torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("Automatic RTC dispatch targets PPU SM89")
+    if not is_grouped_rtc_ppu():
+        pytest.skip("Automatic RTC dispatch requires SM89 or V900 PPU")
 
     def matrix(name, shape, value, dtype=torch.bfloat16):
         offset = int(name == offset_operand)
@@ -116,8 +117,8 @@ def test_grouped_gemm_auto_backend(auto_backend, rows, columns, k, offset_operan
 @pytest.mark.parametrize("layout", ["TN", "NT"])
 def test_rtc_common_weight_shape_cache(auto_backend, layout):
     """Change N and K between calls, then use a distinct K for the last expert."""
-    if torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("Automatic RTC dispatch targets PPU SM89")
+    if not is_grouped_rtc_ppu():
+        pytest.skip("Automatic RTC dispatch requires SM89 or V900 PPU")
     torch.manual_seed(71)
     dtype = torch.bfloat16
     cus = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
@@ -139,7 +140,10 @@ def test_rtc_common_weight_shape_cache(auto_backend, layout):
         kernels = [e.name for e in prof.events() if e.name.startswith("nvte_grouped_gemm3_")
                    and e.device_type == torch.autograd.DeviceType.CUDA]
         assert len(kernels) == 1
-        assert kernels[0].endswith(f"_n{n}k{ks[0]}") == (ks[0] == ks[1])
+        if torch.cuda.get_device_capability() == (8, 9):
+            assert kernels[0].endswith(f"_n{n}k{ks[0]}") == (ks[0] == ks[1])
+        else:
+            assert "_sm90_" in kernels[0]
         for result, weight, inp in zip(out, a, b):
             left, right = (inp, weight.T) if layout == "TN" else (inp.T, weight)
             reference = left.float() @ right.float()
@@ -222,8 +226,8 @@ def test_grouped_workspace_stream_cache(monkeypatch):
 @pytest.mark.parametrize("path", ["ordinary", "grouped_tensor"])
 def test_grouped_gemm_two_streams(path):
     """Interleave groups and workspaces on two caller streams."""
-    if path == "grouped_tensor" and torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("The grouped-tensor multi-tensor adapter requires PPU sm89")
+    if path == "grouped_tensor" and not is_grouped_rtc_ppu():
+        pytest.skip("The grouped-tensor adapter requires SM89 or V900 PPU")
     torch.manual_seed(5702)
     streams = [torch.cuda.Stream() for _ in range(2)]
     cases = []
@@ -561,8 +565,8 @@ def test_grouped_linear_rtc_nonuniform_m(splits, in_features, out_features):
     ("module", 255, 128), ("op", 256, 127),
 ])
 def test_grouped_linear_rtc_packed_weight(implementation, k, n, monkeypatch):
-    if torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("Packed BF16 RTC requires PPU sm89")
+    if not is_grouped_rtc_ppu():
+        pytest.skip("Packed BF16 RTC requires SM89 or V900 PPU")
     torch.manual_seed(57)
     splits = [257, 128, 64]
     aligned = k % 8 == 0 and n % 8 == 0
@@ -796,13 +800,103 @@ def _expert_views(storage, shapes):
     return views
 
 
+@pytest.mark.parametrize("layout,k", [("TN", 512), ("NN", 320), ("NT", 1024)])
+def test_v900_wide_store_tail(auto_backend, layout, k):
+    """An unscaled 16-row strip and its masked tail must stay within each output."""
+    if torch.cuda.get_device_capability() != (9, 0) or not is_grouped_rtc_ppu():
+        pytest.skip("V900 PPU required")
+    torch.manual_seed(8231)
+    rows = ([8, 16, 24, 56, 72, 96, 104, 120, 128] if layout == "NT" else
+            [1, 7, 8, 9, 15, 16, 17, 31, 32, 63, 64, 65, 96, 111, 112, 113, 127, 128])
+    n, dtype = 2048, torch.bfloat16
+    a = [torch.randn((n, k) if layout[0] == "T" else (k, n), dtype=dtype, device="cuda")
+         * 0.125 for _ in rows]
+    b = [torch.randn((m, k) if layout[1] == "N" else (k, m), dtype=dtype, device="cuda")
+         * 0.125 for m in rows]
+    buffers = [torch.full((m + 17, n), -321., dtype=dtype, device="cuda") for m in rows]
+    outputs = [v[1:-16].fill_(float("nan")) for v in buffers]
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        general_grouped_gemm(a, b, outputs, [None] * len(rows), dtype, layout=layout,
+                             m_splits=rows if layout != "NT" else [k] * len(rows))
+        torch.cuda.synchronize()
+    kernels = [v.name for v in prof.events() if v.name.startswith("nvte_grouped_gemm3_")
+               and v.device_type == torch.autograd.DeviceType.CUDA]
+    assert len(kernels) == 1 and kernels[0].endswith(f"_vec2_n{n}k{k}")
+    for w, x, out, buf in zip(a, b, outputs, buffers):
+        lhs = x if layout[1] == "N" else x.T
+        rhs = w.T if layout[0] == "T" else w
+        torch.testing.assert_close(out.float(), lhs.float() @ rhs.float(), rtol=0.005, atol=0.0003)
+        assert (buf[:1] == -321.).all() and (buf[-16:] == -321.).all()
+
+
+def test_v900_single_panel_dispatch(auto_backend):
+    """A zero and a two-tile expert preserve both the row sum and total tile count."""
+    if torch.cuda.get_device_capability() != (9, 0) or not is_grouped_rtc_ppu():
+        pytest.skip("V900 PPU required")
+    torch.manual_seed(1071)
+    n, k = 512, 256
+    small = [33, 65, 97, 125, 64, 96, 95, 65]
+    mixed = [0, 192, 96, 128, 32, 95, 64, 33]
+    assert sum(small) == sum(mixed)
+    # Only the second metadata chunk differs. Reuse one compiled kernel
+    # across both shapes and switch back to the direct schedule at the end.
+    weights = [(n, k)] * 40
+    a = _packed_storage(weights, torch.bfloat16, mirror=True)
+    for tail in (small, mixed, small):
+        rows = small * 4 + tail
+        inputs = [(m, k) for m in rows]
+        outputs = [(m, n) for m in rows]
+        b = _packed_storage(inputs, torch.bfloat16, mirror=True)
+        d = _packed_storage(outputs, torch.bfloat16, mirror=True)
+        d.rowwise_data.fill_(float("nan"))
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            gemm_ext.general_grouped_gemm_for_grouped_tensor(a, b, d, layout="TN")
+            torch.cuda.synchronize()
+        kernels = [v.name for v in prof.events() if v.name.startswith("nvte_grouped_gemm3_")
+                   and v.device_type == torch.autograd.DeviceType.CUDA]
+        assert len(kernels) == 1 and kernels[0].endswith("_grouped_tensor_n512k256")
+        for w, x, out in zip(_expert_views(a, weights), _expert_views(b, inputs),
+                             _expert_views(d, outputs)):
+            torch.testing.assert_close(out.float(), x.float() @ w.float().T,
+                                       atol=0.0002, rtol=0.005)
+
+
+@pytest.mark.parametrize("layout", ("TN", "NN"))
+def test_v900_partial_panels_with_device_coefficients(auto_backend, layout):
+    """Ragged single-panel groups whose coefficients change past the first metadata warp."""
+    if torch.cuda.get_device_capability() != (9, 0) or not is_grouped_rtc_ppu():
+        pytest.skip("V900 PPU required")
+    torch.manual_seed(228)
+    rows = [1, 7, 8, 9, 16, 63, 65, 96, 127, 128] * 4
+    n, k = 512, 256
+    weights = [(n, k) if layout == "TN" else (k, n)] * len(rows)
+    inputs = [(m, k) for m in rows]
+    outputs = [(m, n) for m in rows]
+    a, b, d = [_packed_storage(shapes, torch.bfloat16, mirror=True)
+               for shapes in (weights, inputs, outputs)]
+    dv = _expert_views(d, outputs)
+    products = [x.float() @ (w.float().T if layout == "TN" else w.float())
+                for x, w in zip(_expert_views(b, inputs), _expert_views(a, weights))]
+    alpha = torch.ones(len(rows), device="cuda")
+    beta = torch.zeros_like(alpha)
+    for av, bv in ((1., 0.), (-0.5, 0.), (1., 0.25), (1., 0.)):
+        before = dv[-1].float()
+        alpha[-1], beta[-1] = av, bv
+        gemm_ext.general_grouped_gemm_for_grouped_tensor(
+            a, b, d, layout=layout, alpha=alpha, beta=beta)
+        for out, ref in zip(dv[:-1], products[:-1]):
+            torch.testing.assert_close(out.float(), ref, rtol=0.005, atol=0.0003)
+        torch.testing.assert_close(dv[-1].float(), av * products[-1] + bv * before,
+                                   rtol=0.005, atol=0.0003)
+
+
 @pytest.mark.parametrize("rows,expand", [
     ([0, 777, 513, 1023] * 4, False),
     ([0, 2048, 2047, 4097] * 4, True),
 ])
 def test_grouped_tensor_common_shape_device_scalars(auto_backend, rows, expand):
-    if torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("Native GroupedTensor requires PPU sm89")
+    if not is_grouped_rtc_ppu():
+        pytest.skip("Native GroupedTensor requires SM89 or V900 PPU")
     n, k = 2048, 512
     weights, inputs, outputs = [(n, k)] * len(rows), [(m, k) for m in rows], [(m, n) for m in rows]
     a, b, d = [_packed_storage(shapes, torch.bfloat16, mirror=True)
@@ -816,8 +910,13 @@ def test_grouped_tensor_common_shape_device_scalars(auto_backend, rows, expand):
         torch.cuda.synchronize()
     kernels = [e.name for e in prof.events() if e.name.startswith("nvte_grouped_gemm3_")
                and e.device_type == torch.autograd.DeviceType.CUDA]
-    suffix = "_grouped_tensor_ne4" if expand else "_grouped_tensor"
-    assert len(kernels) == 1 and kernels[0].endswith(f"{suffix}_n{n}k{k}")
+    assert len(kernels) == 1
+    if torch.cuda.get_device_capability() == (8, 9):
+        suffix = "_grouped_tensor_ne4" if expand else "_grouped_tensor"
+        assert kernels[0].endswith(f"{suffix}_n{n}k{k}")
+    else:
+        suffix = "_grouped_tensor_m2048_n2048k512" if expand else "_grouped_tensor"
+        assert "_sm90_" in kernels[0] and kernels[0].endswith(suffix)
     for out, ref in zip(dv, products):
         torch.testing.assert_close(out.float(), ref, rtol=0.005, atol=0.01)
 
@@ -832,8 +931,8 @@ def test_grouped_tensor_common_shape_device_scalars(auto_backend, rows, expand):
 
 @pytest.mark.parametrize("path", ["list", "discrete_in", "discrete_out"])
 def test_shared_workspace_concurrent_submissions(path, monkeypatch):
-    if path != "list" and torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("Native GroupedTensor requires PPU sm89")
+    if path != "list" and not is_grouped_rtc_ppu():
+        pytest.skip("Native GroupedTensor requires SM89 or V900 PPU")
     device = torch.cuda.current_device()
     stream = torch.cuda.Stream()
     shapes = [(64, 64), (64, 64)]
@@ -875,8 +974,8 @@ def test_shared_workspace_concurrent_submissions(path, monkeypatch):
 
 @pytest.mark.parametrize("offset", [0, 128])
 def test_grouped_tensor_reuses_list_workspace(monkeypatch, offset):
-    if torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("Native GroupedTensor requires PPU sm89")
+    if not is_grouped_rtc_ppu():
+        pytest.skip("Native GroupedTensor requires SM89 or V900 PPU")
     rows = [8, 16] * 16
     groups = len(rows)
     dtype = torch.bfloat16
@@ -967,8 +1066,8 @@ def test_rtc_nexpand(api, layout, m, n, k, expand):
 @pytest.mark.parametrize("mirror", [False, True])
 @pytest.mark.parametrize("storage", ["packed", "discrete_in", "discrete_out"])
 def test_grouped_tensor_metadata_and_accumulation(mirror, storage):
-    if torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("Native GroupedTensor requires PPU sm89")
+    if not is_grouped_rtc_ppu():
+        pytest.skip("Native GroupedTensor requires SM89 or V900 PPU")
     # Cover a second metadata chunk, empty experts, short M and fp32 C/D.
     rows = [0, 8, 257] * 11
     groups, k, n = len(rows), 128, 256
@@ -999,8 +1098,8 @@ def test_grouped_tensor_metadata_and_accumulation(mirror, storage):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_grouped_tensor_ragged_bias(scaled, dtype):
     """Exercise bias metadata and per-row scaling across an empty expert."""
-    if torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("Native grouped bias requires PPU sm89")
+    if not is_grouped_rtc_ppu():
+        pytest.skip("Native grouped bias requires SM89 or V900 PPU")
     rows, k, n = [8, 0, 24], 128, 256
     a = _packed_storage([(n, k)] * len(rows), torch.bfloat16, mirror=False)
     b = _packed_storage([(m, k) for m in rows], torch.bfloat16, mirror=True)
@@ -1013,3 +1112,470 @@ def test_grouped_tensor_ragged_bias(scaled, dtype):
     if scaled:
         expected = (scale[:, None] * expected.float()).to(dtype)
     torch.testing.assert_close(out.rowwise_data.view(-1, n), expected, rtol=0, atol=0)
+
+
+def _mx_reference(x, columnwise):
+    """Decode unpermuted E8M0 scales independently of the GEMM swizzle."""
+    data = x._columnwise_data if columnwise else x._rowwise_data
+    scale = x._columnwise_scale_inv if columnwise else x._rowwise_scale_inv
+    rows, cols = data.shape
+    if columnwise:
+        scale = scale[:rows // 32, :cols].repeat_interleave(32, dim=0)
+    else:
+        scale = scale[:rows, :cols // 32].repeat_interleave(32, dim=1)
+    fp8_dtype = (torch.float8_e5m2 if x._fp8_dtype == te.DType.kFloat8E5M2
+                 else torch.float8_e4m3fn)
+    return data.view(fp8_dtype).float() * torch.exp2(scale.float() - 127)
+
+
+@pytest.mark.parametrize("mx,device_rows,k", [
+    (False, False, 256), (True, False, 256), (False, True, 256),
+    (True, True, 256), (True, True, 4096),
+    # The K=512 matrix store must handle both full and partial M tiles.
+    (True, False, 512), (True, True, 512),
+])
+def test_v900_verified_grid(auto_backend, mx, device_rows, k):
+    """Recheck sizes and changing device scalars for narrow and multi-chunk grids."""
+    if torch.cuda.get_device_capability() != (9, 0) or not is_grouped_rtc_ppu():
+        pytest.skip("V900 PPU required")
+    torch.manual_seed(248)
+    g, n, base = (4, 1024, 4096) if k == 4096 else (40, 256, 256)
+    dtype = torch.bfloat16
+    alpha = torch.ones(g, device="cuda")
+    beta = torch.zeros_like(alpha)
+
+    def pack(rows, device_dims):
+        dims = torch.tensor(rows, dtype=torch.int64, device="cuda") if device_dims else None
+        q = te.MXFP8Quantizer(te.DType.kFloat8E4M3) if mx else None
+        grouped = GroupedTensorStorage.make_grouped_tensor(
+            g, dims, None, sum(rows), k, quantizer=q, device="cuda", dtype=dtype)
+        data = [torch.randn(m, k, device="cuda", dtype=dtype) * 0.125 for m in rows]
+        if mx:
+            return grouped, [_mx_reference(v, False) for v in grouped.quantize(data)]
+        grouped.rowwise_data.copy_(torch.cat(data).flatten())
+        return grouped, [v.float() for v in data]
+
+    a, weights = pack([n] * g, False)
+    # Keep the mean unchanged for the first nonuniform tail. Verify the
+    # partial last scale panel, then replay with uniform metadata again.
+    tails = [(base, base)]
+    if device_rows:
+        tails += [(base - 128, base + 128), (base, base + 256), (base, base)]
+    for tail in tails:
+        rows = [base] * (g - 2) + list(tail)
+        b, inputs = pack(rows, device_rows)
+        shapes = [(m, n) for m in rows]
+        d = _packed_storage(shapes, dtype, mirror=True)
+        outputs = _expert_views(d, shapes)
+        products = [x @ w.t() for x, w in zip(inputs, weights)]
+        for scale, add in [(1., 0.), (0.5, -0.25), (1., 0.)]:
+            alpha[-1], beta[-1] = scale, add
+            prev = outputs[-1].float().clone()
+            gemm_ext.general_grouped_gemm_for_grouped_tensor(
+                a, b, d, layout="TN", alpha=alpha, beta=beta)
+            for idx, (out, ref) in enumerate(zip(outputs, products)):
+                if idx == g - 1:
+                    ref = scale * ref + add * prev
+                torch.testing.assert_close(out.float(), ref, atol=0.0002, rtol=0.005)
+
+
+@pytest.mark.parametrize("layout,k,n,discrete", [
+    ("NN", 512, 512, False), ("NN", 512, 512, True),
+    ("NN", 4096, 512, False), ("NT", 4096, 512, False),
+    ("NN", 4096, 1024, True), ("NT", 4096, 1024, False),
+])
+def test_v900_mxfp8_b_scale_packing(auto_backend, layout, k, n, discrete):
+    """Validate the lane-major scale panels and device-side grid fallback."""
+    if torch.cuda.get_device_capability() != (9, 0) or not is_grouped_rtc_ppu():
+        pytest.skip("V900 PPU required")
+    torch.manual_seed(255)
+    g, m = (36, 1024) if k == 512 else (4, 4096)
+    dtype = torch.bfloat16
+    alpha = torch.ones(g, device="cuda")
+    beta = torch.zeros_like(alpha)
+
+    def operand(sizes, width, dynamic, column, separate=False):
+        q = te.MXFP8Quantizer(te.DType.kFloat8E4M3)
+        data = [torch.randn(r, width, device="cuda", dtype=dtype) * 0.125 for r in sizes]
+        if separate:
+            obj = views = [q(t) for t in data]
+        else:
+            dims = torch.tensor(sizes, dtype=torch.int64, device="cuda") if dynamic else None
+            obj = GroupedTensorStorage.make_grouped_tensor(
+                g, dims, None, sum(sizes), width, quantizer=q, device="cuda", dtype=dtype)
+            views = obj.quantize(data)
+        return obj, [_mx_reference(v, column) for v in views]
+
+    wgrad = layout == "NT"
+    for delta in (0, 32, 128) if k == 4096 else (0, 128):
+        # Change M or K in the final experts without changing the mean.
+        rows = [m] * g
+        ks = [k] * g
+        sizes = ks if wgrad else rows
+        sizes[-2] -= delta
+        sizes[-1] += delta
+        a, weights = operand(ks, n, wgrad, True, discrete)
+        b, inputs = operand(sizes, m if wgrad else k, True, wgrad)
+        shapes = [(r, n) for r in rows]
+        d = _packed_storage(shapes, dtype, mirror=True)
+        outputs = _expert_views(d, shapes)
+        ref = [(x.t() if wgrad else x) @ w for x, w in zip(inputs, weights)]
+        for scale, add in ((1., 0.), (-0.5, 0.25)):
+            alpha[-1], beta[-1] = scale, add
+            prev = outputs[-1].float().clone()
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+                gemm_ext.general_grouped_gemm_for_grouped_tensor(
+                    a, b, d, layout=layout, alpha=alpha, beta=beta)
+                torch.cuda.synchronize()
+            assert any("_sfb_" in e.name and e.name.startswith("nvte_grouped_gemm3_mxfp8")
+                       for e in prof.events())
+            for i, (out, val) in enumerate(zip(outputs, ref)):
+                if i == g - 1:
+                    val = val * scale + add * prev
+                torch.testing.assert_close(out.float(), val, atol=0.0003, rtol=0.005)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("layout,n,k", [("TN", 512, 512), ("TN", 3072, 320), ("NN", 1536, 256)])
+def test_v900_mxfp8_small_panels(auto_backend, packed, layout, n, k):
+    """Use a second metadata chunk with one tall expert and the same row sum."""
+    if torch.cuda.get_device_capability() != (9, 0) or not is_grouped_rtc_ppu():
+        pytest.skip("V900 PPU required")
+    torch.manual_seed(252)
+    g = 40
+    dtype = torch.bfloat16
+    alpha = torch.ones(g, device="cuda")
+    beta = torch.zeros_like(alpha)
+
+    def pack(rows, column=False):
+        shapes = [(k, m) if column else (m, k) for m in rows]
+        q = te.MXFP8Quantizer(te.DType.kFloat8E4M3)
+        data = [torch.randn(s, device="cuda", dtype=dtype) * 0.125 for s in shapes]
+        if packed:
+            obj = GroupedTensorStorage.make_grouped_tensor_with_shapes(
+                g, shapes, quantizer=q, dtype=dtype, device="cuda")
+            views = obj.quantize(data)
+        else:
+            obj = views = [q(x) for x in data]
+        return obj, [_mx_reference(x, column) for x in views]
+
+    for tail in [(96, 128), (32, 192), (96, 128)]:
+        rows = [32, 64, 96, 128] * 9 + [64, 96, *tail]
+        weights, w = pack([n] * g, layout == "NN")
+        inputs, x = pack(rows)
+        d = _packed_storage([(m, n) for m in rows], dtype, mirror=True)
+        outputs = _expert_views(d, [(m, n) for m in rows])
+        products = [a @ (b.t() if layout == "TN" else b) for a, b in zip(x, w)]
+        d.rowwise_data.fill_(float("nan"))
+        for scaled in (False, True, False):
+            prev = [v.float() for v in outputs] if scaled else None
+            if packed:
+                alpha[-1], beta[-1] = (0.5, -0.25) if scaled else (1., 0.)
+                gemm_ext.general_grouped_gemm_for_grouped_tensor(
+                    weights, inputs, d, layout=layout, alpha=alpha, beta=beta)
+            else:
+                general_grouped_gemm(weights, inputs, outputs, [None] * g, dtype,
+                                     layout=layout, m_splits=rows, grad=layout == "NN",
+                                     accumulate=scaled)
+            for idx, (actual, ref) in enumerate(zip(outputs, products)):
+                if scaled and not packed:
+                    ref = ref + prev[idx]
+                elif scaled and idx == g - 1:
+                    ref = 0.5 * ref - 0.25 * prev[idx]
+                torch.testing.assert_close(actual.float(), ref, atol=0.0003, rtol=0.005)
+
+
+@pytest.mark.parametrize("mx", [False, True])
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("layout,n,k", [("TN", 1024, 1024), ("NN", 1536, 256), ("NT", 512, 512)])
+def test_v900_full_row_panel(auto_backend, mx, packed, layout, n, k):
+    """Verify full 128-row tiles including packed coefficients and list accumulation."""
+    if torch.cuda.get_device_capability() != (9, 0) or not is_grouped_rtc_ppu():
+        pytest.skip("V900 PPU required")
+    torch.manual_seed(2801)
+    dtype, m, g = torch.bfloat16, 128, 9
+    alpha = torch.ones(g, device="cuda")
+    beta = torch.zeros_like(alpha)
+
+    def operand(r, col):
+        shape = (k, r) if col else (r, k)
+        q = te.MXFP8Quantizer(te.DType.kFloat8E4M3) if mx else None
+        data = [torch.randn(shape, dtype=dtype, device="cuda") * 0.125 for _ in range(g)]
+        if packed:
+            obj = GroupedTensorStorage.make_grouped_tensor(
+                g, None, None, g * shape[0], shape[1], quantizer=q, device="cuda", dtype=dtype)
+            if mx:
+                views = obj.quantize(data)
+            else:
+                obj.rowwise_data.copy_(torch.cat(data).flatten())
+                views = data
+        else:
+            obj = views = [q(x) for x in data] if mx else data
+        values = [_mx_reference(v, col) if mx else v.float() for v in views]
+        return obj, [v.t() if col else v for v in values]
+
+    a, w = operand(n, layout[0] == "N")
+    b, x = operand(m, layout[1] == "T")
+    refs = [src @ weight.t() for src, weight in zip(x, w)]
+    d = _packed_storage([(m, n)] * g, dtype, mirror=True)
+    outs = _expert_views(d, [(m, n)] * g)
+    d.rowwise_data.fill_(float("nan"))
+    for scaled in (False, True, False):
+        prev = [out.float() for out in outs] if scaled else None
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            if packed:
+                alpha[-1], beta[-1] = (0.5, -0.25) if scaled else (1., 0.)
+                gemm_ext.general_grouped_gemm_for_grouped_tensor(
+                    a, b, d, layout=layout, alpha=alpha, beta=beta)
+            else:
+                general_grouped_gemm(a, b, outs, [None] * g, dtype, layout=layout,
+                                     m_splits=[k if layout == "NT" else m] * g,
+                                     grad=layout != "TN", accumulate=scaled)
+            torch.cuda.synchronize()
+        kernels = [v.name for v in prof.events() if v.name.startswith("nvte_grouped_gemm3_")
+                   and v.device_type == torch.autograd.DeviceType.CUDA]
+        assert len(kernels) == 1
+        if packed or not scaled:
+            assert kernels[0].endswith(f"_n{n}k{0 if mx else k}")
+        for i, (out, ref) in enumerate(zip(outs, refs)):
+            if scaled and not packed:
+                ref = ref + prev[i]
+            elif scaled and i == g - 1:
+                ref = 0.5 * ref - 0.25 * prev[i]
+            torch.testing.assert_close(out.float(), ref, atol=0.0003, rtol=0.005)
+
+
+@pytest.mark.parametrize(
+    "mx,n,fixed_k",
+    [(False, 512, None), (True, 512, None), (False, 1152, None), (False, 1280, None)]
+    + [(False, 1280, k) for k in (1, 64, 65, 96, 128)]
+    + [(True, 1280, 128)],
+)
+@pytest.mark.parametrize("packed", [False, True])
+def test_v900_short_wgrad_dispatch(auto_backend, mx, n, fixed_k, packed):
+    """One complete reduction per slot, and replays outside its bounds."""
+    if torch.cuda.get_device_capability() != (9, 0) or not is_grouped_rtc_ppu():
+        pytest.skip("V900 PPU required")
+    torch.manual_seed(251)
+    g, m = 36, 512
+    dtype = torch.bfloat16
+    alpha = torch.ones(g, device="cuda")
+    beta = torch.zeros_like(alpha)
+
+    def operand(sizes, cols):
+        shapes = [(k, cols) for k in sizes]
+        xs = [torch.randn(s, device="cuda", dtype=dtype) * 0.125 for s in shapes]
+        if packed:
+            q = te.MXFP8Quantizer(te.DType.kFloat8E4M3) if mx else None
+            obj = GroupedTensorStorage.make_grouped_tensor_with_shapes(
+                g, shapes, device="cuda", dtype=dtype, quantizer=q)
+            if mx:
+                xs = obj.quantize(xs)
+            else:
+                obj.rowwise_data.copy_(torch.cat(xs).flatten())
+        elif mx:
+            q = te.MXFP8Quantizer(te.DType.kFloat8E4M3)
+            obj = xs = [q(x) for x in xs]
+        else:
+            obj = xs
+        return obj, [_mx_reference(x, True) if mx else x.float() for x in xs]
+
+    # Only change the last metadata chunk. The sum is identical for every
+    # tail so the mean alone cannot detect either an empty or a long K.
+    tails = [(64, 128), (32, 160), (64, 128)]
+    if packed and not mx:
+        tails.insert(2, (0, 192))
+    body = ([32, 64, 96, 128] if mx else [1, 64, 65, 128]) * 8 + [64, 96]
+    batches = [body + list(tail) for tail in tails] if fixed_k is None else [[fixed_k] * g]
+    for ks in batches:
+        a, w = operand(ks, n)
+        b, x = operand(ks, m)
+        out = [torch.full((m, n), float("nan"), device="cuda", dtype=dtype) for _ in ks]
+        ref = [v.t() @ u for u, v in zip(w, x)]
+        for scaled in (False, True, False) if packed else (False, True):
+            old = [v.float() for v in out] if scaled else None
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+                if packed:
+                    alpha[-1], beta[-1] = (-0.5, 0.25) if scaled else (1., 0.)
+                    gemm_ext.general_grouped_gemm_for_grouped_tensor(
+                        a, b, out, layout="NT", alpha=alpha, beta=beta)
+                else:
+                    general_grouped_gemm(a, b, out, [None] * g, dtype, layout="NT",
+                                         m_splits=ks, grad=True, accumulate=scaled)
+                torch.cuda.synchronize()
+            kernels = [v.name for v in prof.events() if v.name.startswith("nvte_grouped_gemm3_")
+                       and v.device_type == torch.autograd.DeviceType.CUDA]
+            assert len(kernels) == 1
+            if packed or (not scaled and max(ks) <= 128):
+                assert "_short_wgrad_" in kernels[0]
+                if fixed_k is not None:
+                    assert kernels[0].endswith(f"_m{m}_n{n}k{fixed_k}")
+                # Five complete 256-column BF16 panels vs. a partial final panel.
+                if n == 1280 and not mx:
+                    assert "_tb128x256x64_" in kernels[0]
+                else:
+                    assert "_tb256x128x" in kernels[0]
+            else:
+                assert "_short_wgrad_" not in kernels[0]
+            for i, (actual, expected) in enumerate(zip(out, ref)):
+                if scaled and not packed:
+                    expected = expected + old[i]
+                elif scaled and i == g - 1:
+                    expected = -0.5 * expected + 0.25 * old[i]
+                torch.testing.assert_close(actual.float(), expected, atol=0.0003, rtol=0.005)
+
+
+@pytest.mark.parametrize("short", [False, True])
+def test_v900_mxfp8_wgrad_device_reductions(auto_backend, short):
+    """Check each reduction and scalar, including groups beyond the first warp."""
+    if torch.cuda.get_device_capability() != (9, 0) or not is_grouped_rtc_ppu():
+        pytest.skip("V900 PPU required")
+    torch.manual_seed(249)
+    groups, m, n = (36, 2048, 2048) if short else (4, 256, 512)
+    alpha = torch.ones(groups, device="cuda")
+    beta = torch.zeros_like(alpha)
+
+    def quantize(ks, cols):
+        sizes = torch.tensor(ks, dtype=torch.int64, device="cuda")
+        q = te.MXFP8Quantizer(te.DType.kFloat8E4M3)
+        operand = GroupedTensorStorage.make_grouped_tensor(
+            groups, sizes, None, sum(ks), cols, quantizer=q, device="cuda", dtype=torch.bfloat16)
+        data = [torch.randn(k, cols, device="cuda", dtype=torch.bfloat16) * 0.125 for k in ks]
+        return operand, [_mx_reference(v, True) for v in operand.quantize(data)]
+
+    # The second chunk changes eligibility while the same RTC kernel is cached.
+    if short:
+        cases = [(256, 256, 1.), (256, 512, 1.), (128, 384, 1.),
+                 (256, 512, -0.5), (256, 256, 1.)]
+    else:
+        cases = [(4096, 4096, 1.), (3968, 4224, 1.), (4096, 4096, 1.)]
+    for k1, k2, scale in cases:
+        ks = [256 if short else 4096] * (groups - 2) + [k1, k2]
+        alpha[-1] = scale
+        a, ax = quantize(ks, n)
+        b, bx = quantize(ks, m)
+        out = [torch.full((m, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+               for _ in ks]
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            gemm_ext.general_grouped_gemm_for_grouped_tensor(
+                a, b, out, layout="NT", **({"alpha": alpha, "beta": beta} if short else {}))
+            torch.cuda.synchronize()
+        kernels = [v.name for v in prof.events() if v.name.startswith("nvte_grouped_gemm3_")
+                   and v.device_type == torch.autograd.DeviceType.CUDA]
+        suffix = f"_grouped_tensor_m{m}_n{n}k{0 if short else 4096}"
+        assert len(kernels) == 1 and kernels[0].endswith(suffix)
+        for i, (x, y, actual) in enumerate(zip(ax, bx, out)):
+            ref = y.t() @ x
+            if i == groups - 1:
+                ref *= scale
+            torch.testing.assert_close(actual.float(), ref, atol=0.0002, rtol=0.005)
+
+
+@pytest.mark.parametrize("layout,hybrid", [
+    ("TN", False), ("NN", False), ("NT", False), ("NN", True), ("NT", True),
+])
+@pytest.mark.parametrize("api", ["list", "packed", "mixed"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_v900_mxfp8(layout, hybrid, api, dtype):
+    """Check both scale directions and accumulation with nonuniform experts."""
+    if torch.cuda.get_device_capability() != (9, 0) or not is_grouped_rtc_ppu():
+        pytest.skip("V900 PPU required")
+    from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+
+    torch.manual_seed(247)
+    splits = [128, 384] if api == "packed" else [96, 288]
+    m = [256, 256] if layout == "NT" else splits
+    k = splits if layout == "NT" else [256, 256]
+    n = 256
+    ashapes = [(n, size) if layout == "TN" else (size, n) for size in k]
+    bshapes = [(size, rows) if layout == "NT" else (rows, size) for rows, size in zip(m, k)]
+    dshapes = [(rows, n) for rows in m]
+
+    def quantize(shapes, packed, column, e5=False):
+        q = te.MXFP8Quantizer(te.DType.kFloat8E5M2 if e5 else te.DType.kFloat8E4M3)
+        inputs = [torch.randn(s, device="cuda", dtype=torch.bfloat16) * 0.125 for s in shapes]
+        if packed:
+            operand = GroupedTensor.make_grouped_tensor_with_shapes(
+                num_tensors=len(shapes), shapes=shapes, quantizer=q,
+                device="cuda", dtype=torch.bfloat16,
+            )
+            views = operand.quantize(inputs)
+        else:
+            operand = views = [q(x) for x in inputs]
+        return operand, [_mx_reference(view, column) for view in views]
+
+    a, ar = quantize(ashapes, api == "packed" or (api == "mixed" and layout == "NT"),
+                     layout != "TN")
+    b, br = quantize(bshapes, api != "list", layout == "NT", e5=hybrid)
+    d = _packed_storage(dshapes, dtype, mirror=True)
+    views = _expert_views(d, dshapes)
+    old = [v.float().clone() for v in views]
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        if api == "list":
+            general_grouped_gemm(a, b, views, [None] * len(splits), dtype, layout=layout,
+                                 m_splits=splits, grad=layout != "TN", accumulate=True)
+        else:
+            out = views if api == "mixed" and layout == "NT" else d
+            gemm_ext.general_grouped_gemm_for_grouped_tensor(
+                a, b, out, layout=layout, accumulate=True)
+        torch.cuda.synchronize()
+    assert any("nvte_grouped_gemm3_mxfp8" in e.name and "_sm90_" in e.name for e in prof.events())
+    for weight, inp, actual, prev in zip(ar, br, views, old):
+        x = inp.t() if layout == "NT" else inp
+        w = weight.t() if layout == "TN" else weight
+        ref = x @ w + prev
+        torch.testing.assert_close(actual.float(), ref, atol=0.0001,
+                                   rtol=0.005 if dtype == torch.bfloat16 else 0.0001)
+
+
+@pytest.mark.parametrize("sizes", [[128, 384], [96, 0, 288]])
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize("packed", [False, True])
+def test_v900_grouped_linear_mxfp8(sizes, hybrid, packed):
+    """Check actual GroupedLinear forward, input gradients and weight gradients."""
+    if torch.cuda.get_device_capability() != (9, 0) or not is_grouped_rtc_ppu():
+        pytest.skip("V900 PPU required")
+    from transformer_engine.common.recipe import Format, MXFP8BlockScaling
+
+    torch.manual_seed(112)
+    layer = te.GroupedLinear(
+        len(sizes), 256, 512, params_dtype=torch.bfloat16, device="cuda",
+        bias=False, single_grouped_weight=packed,
+    )
+    x = torch.randn(sum(sizes), 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn(sum(sizes), 512, device="cuda", dtype=torch.bfloat16)
+    fmt = Format.HYBRID if hybrid else Format.E4M3
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        with te.autocast(enabled=True, recipe=MXFP8BlockScaling(fp8_format=fmt)):
+            y = layer(x, sizes)
+        y.backward(dy)
+        torch.cuda.synchronize()
+    kernels = [
+        e.name for e in prof.events()
+        if e.name.startswith("nvte_grouped_gemm3_mxfp8") and "_sm90_" in e.name
+    ]
+    assert len(kernels) == 3
+    assert sum("e5m2" in name for name in kernels) == (2 if hybrid else 0)
+
+    q = te.MXFP8Quantizer(te.DType.kFloat8E4M3)
+    q_grad = te.MXFP8Quantizer(te.DType.kFloat8E5M2) if hybrid else q
+    if packed:
+        weights = layer.weight.split_into_quantized_tensors()
+        dw = layer.weight.grad.view(len(sizes), 512, 256).unbind()
+    else:
+        weights = list(layer.parameters())
+        dw = [p.grad for p in weights]
+    outputs = zip(x.detach().split(sizes), dy.split(sizes), y.detach().split(sizes),
+                  x.grad.split(sizes), weights, dw)
+    for inp, grad, out, dx, weight, grad_weight in outputs:
+        if not inp.numel():
+            assert torch.count_nonzero(grad_weight) == 0
+            continue
+        a, b, g = q(inp), q(weight.detach()), q_grad(grad)
+        refs = [
+            (out, _mx_reference(a, False) @ _mx_reference(b, False).t()),
+            (dx, _mx_reference(g, False) @ _mx_reference(b, True)),
+            (grad_weight, _mx_reference(g, True).t() @ _mx_reference(a, True)),
+        ]
+        for actual, ref in refs:
+            torch.testing.assert_close(actual.float(), ref, atol=1e-4, rtol=0.005)

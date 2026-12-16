@@ -35,6 +35,7 @@ from ..utils import (
     cast_if_needed,
     clear_tensor_data,
     get_device_compute_capability,
+    is_grouped_rtc_ppu,
     init_method_constant,
     requires_grad,
     warn_if_single_grouped_param,
@@ -143,7 +144,7 @@ class _GroupedLinear(torch.autograd.Function):
                 or save_original_input or any(q is not None for q in output_quantizers)):
             return False
         device_capability = get_device_compute_capability()
-        if device_capability == (8, 9):
+        if is_grouped_rtc_ppu():
             return (
                 aligned_packed_weights and not fp8 and activation_dtype == torch.bfloat16
                 and all(q is None for q in input_quantizers)

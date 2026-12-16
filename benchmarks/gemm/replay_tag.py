@@ -122,7 +122,12 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
         raise RuntimeError("CI 必须有可用的 PPU，不能跳过测试")
     torch.cuda.set_device(gpu)
     capability = torch.cuda.get_device_capability(gpu)
-    if capability not in ((8, 0), (8, 9)):
+    from transformer_engine.pytorch.utils import is_grouped_rtc_ppu
+    v900 = capability == (9, 0) and is_grouped_rtc_ppu(gpu)
+    if v900:
+        # Historical SM89 tiles do not describe the V900 shared-memory pipeline.
+        os.environ.pop("NVTE_GG_FORCE_TILE")
+    elif capability not in ((8, 0), (8, 9)):
         raise RuntimeError(f"RTC 不支持此设备：{capability}")
     site = Path(transformer_engine.__file__).resolve().parent.parent
     candidates = [site / "build/cmake/actlize_effective/include", site / "include/cutlass3"]
@@ -236,11 +241,12 @@ def run_ci_case(tag, output, warmup, iters, samples, api="ordinary"):
         setups = [e for e in events if "prepare_native_grouped_metadata" in e.name]
         grouped_api = api == "grouped_tensor"
         uniform = all(len(set(shapes)) == 1 for shapes in (a_shapes, b_shapes, out_shapes))
-        expected_setups = iters if grouped_api and not uniform else 0
+        expected_setups = iters if grouped_api and (v900 or not uniform) else 0
         if len(kernels) != iters or len(setups) != expected_setups:
             raise AssertionError(f"{api}: unexpected RTC GEMM/setup count {len(kernels)}/{len(setups)}")
         for event in kernels:
-            if (expected_layout not in event.name or expected_tile not in event.name
+            if (expected_layout not in event.name
+                    or ("_sm90_" if v900 else expected_tile) not in event.name
                     or "bf16_bf16_bf16_acc_fp32" not in event.name
                     or ("_grouped_tensor" in event.name) != grouped_api):
                 raise AssertionError(f"{api}: unexpected RTC kernel {event.name}")

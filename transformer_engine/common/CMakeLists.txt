@@ -171,6 +171,20 @@ endforeach()
 set(CUTLASS3_INCLUDE_DIR "${NVTE_GG_EFFECTIVE_ACTLIZE_INCLUDE}")
 set(CUTLASS3_TOOLS_INCLUDE_DIR "${NVTE_GG_EFFECTIVE_ACTLIZE_TOOLS_INCLUDE}")
 
+# The 1.7 CuTe headers and ACTLIZE 1.0 both define cute:: and cutlass::.
+# Keep the former out of the host include path and select it only for V900 RTC.
+set(NVTE_V900_CUTLASS_DIR "$ENV{NVTE_V900_CUTLASS_DIR}" CACHE PATH
+    "btv1.7-libs/cutlass3 checkout for PPU V900 runtime compilation")
+set(V900_CUTLASS_INCLUDE "")
+if(NVTE_V900_CUTLASS_DIR)
+  set(V900_CUTLASS_INCLUDE "${NVTE_V900_CUTLASS_DIR}/include")
+  if(NOT EXISTS "${V900_CUTLASS_INCLUDE}/ppu/cute/arch/mma_acompute10700.hpp")
+    message(FATAL_ERROR "NVTE_V900_CUTLASS_DIR must point to the 1.7 cutlass3 checkout")
+  endif()
+  install(DIRECTORY "${V900_CUTLASS_INCLUDE}/" DESTINATION include/cutlass3_v900
+          FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp" PATTERN "*.inl" PATTERN "*.cuh")
+endif()
+
 # Python
 find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
 
@@ -704,6 +718,7 @@ make_string_header("${cuda_include_path}"
                    string_path_cuda_include)
 make_string_header("${CUTLASS3_INCLUDE_DIR}"
                    string_path_cutlass3_include)
+make_string_header("${V900_CUTLASS_INCLUDE}" string_path_v900_cutlass_include)
 make_string_header_from_file(transpose/rtc/cast_transpose_fusion.cu
                              string_code_transpose_rtc_cast_transpose_fusion_cu)
 make_string_header_from_file(transpose/rtc/cast_transpose.cu
@@ -871,6 +886,7 @@ install(TARGETS transformer_engine DESTINATION .)
 # Install CUTLASS 3.x + PPU headers for runtime NVRTC compilation.
 # Wheels resolve this directory relative to the installed shared library.
 install(DIRECTORY "${CUTLASS3_INCLUDE_DIR}/cutlass"
+                  "${CUTLASS3_INCLUDE_DIR}/nvte"
                   "${CUTLASS3_INCLUDE_DIR}/cute"
                   "${CUTLASS3_INCLUDE_DIR}/ppu"
         DESTINATION include/cutlass3

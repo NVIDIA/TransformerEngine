@@ -4,8 +4,13 @@
  ************************************************************************/
 #pragma once
 
+#if NVTE_GG_ARCH == 90
+#include "nvte/v900.hpp"
+#include "cutlass/bfloat16.h"
+#else
 #include "cutlass/gemm/kernel/nvte_grouped_gemm_traits.hpp"
 #include "cutlass/gemm/kernel/nvte_grouped_tensor.hpp"
+#endif
 #include "mega_moe_fused_args.h"
 #include "mega_moe_fused_protocol.cuh"
 
@@ -29,11 +34,15 @@ constexpr int kRetire = 32,
               kArrived = 34;  // Two local counters and one mailbox per part and sender.
 static_assert(kHidden % kTile == 0 && kIntermediate % 64 == 0);
 
+#if NVTE_GG_ARCH == 90
+using Gemm = v900::Gemm<false, true, 0, false, kTile, kTile>;
+#else
 using Traits = grouped_gemm_rtc::GemmTraits<false, true, 89, Bf16, kTile, kTile, 64, 3>;
 using Gemm =
     cutlass::gemm::kernel::NvteNativeGrouped<Traits::CollectiveMainloop, Traits::CollectiveEpilogue,
                                              false, kHidden, kIntermediate>;
 static_assert(Gemm::MaxThreadsPerBlock == 512 && Gemm::SharedStorageSize == 196608);
+#endif
 
 // Each FC2 group writes its result directly to an expert-major symmetric buffer.
 // A part becomes visible to all ranks only after every producing warp has drained
@@ -58,9 +67,15 @@ __device__ __forceinline__ void project_part(const MegaMoEFusedArgs& p, char* sm
     for (; work < tiles_m * tiles_n; work += blocks) {
       const int mi = work / tiles_n;
       const int ni = part * kFirstPartTiles + work % tiles_n;
+#if NVTE_GG_ARCH == 90
+      e.k = kIntermediate;
+      e.n = kHidden;
+      Gemm::tile(e, mi * kTile, ni * kTile, smem);
+#else
       // run_tile reverses the column index for odd M tiles internally; each part
       // must produce the same output columns for every M tile.
       Gemm::run_tile(e, mi, (mi & 1) ? kColumnTiles - 1 - ni : ni, smem);
+#endif
     }
     work -= tiles_m * tiles_n;
     first += tiles_m * kTile;

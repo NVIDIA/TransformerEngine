@@ -14,6 +14,7 @@
 #include <optional>
 #include <utility>
 
+#include "../util/cuda_runtime.h"
 #include "../util/logging.h"
 #include "../util/system.h"
 
@@ -58,6 +59,10 @@ inline const std::optional<TileConfig>& forced_tile() {
       NVTE_WARN("Ignoring malformed NVTE_GG_FORCE_TILE=", value);
       return std::nullopt;
     }
+    if (tile.tile_k == 128 && tile.stages == 4 &&
+        ((tile.tile_m == 128 && tile.tile_n == 256) ||
+         (tile.tile_m == 256 && tile.tile_n == 128)) && cuda::sm_arch() == 90)
+      return tile;
 #define NVTE_GG_MATCH(M, N, K, S) \
   if (tile.matches(M, N, K, S)) return tile;
     NVTE_GG_TILE_TABLE(NVTE_GG_MATCH)
@@ -107,7 +112,23 @@ constexpr TunedTileEntry kTunedTiles[] = {
 // clang-format on
 
 inline TileConfig select_grouped_tile(int m, int n, int k, int groups, bool transa, bool transb,
-                                      int sm_arch, int sms) {
+                                      int sm_arch, int sms, bool tma = false) {
+  if (sm_arch == 90) {
+    if (auto tile = forced_tile(); tile && (tile->tile_m == 128 || tile->tile_m == 256) &&
+        tile->tile_k == (tma ? 64 : 128) && (tile->tile_n == 128 || tile->tile_n == 256) &&
+        tile->stages >= 2 && tile->stages <= 4 &&
+        (tile->tile_m + tile->tile_n) * tile->stages <= 1536)
+      return *tile;
+    // Narrow experts and long wgrad reductions favor the wider N tile.
+    if (tma) {
+      if (m < 256 || (transa && n <= 1024) || (transb && k >= 3072))
+        return {128, 256, 64, 4};
+      return {256, 128, 64, 4};
+    }
+    // The extra M warpgroups amortize the MX transpose and scale reads.
+    // Use a smaller tile for narrow experts and short forward reductions.
+    return {m < 256 || (transa && k < 1024) ? 128 : 256, 128, 128, 3};
+  }
   if (forced_tile()) return *forced_tile();
   for (const auto& entry : kTunedTiles) {
     if (entry.sm_arch == sm_arch && entry.trans_a == transa && entry.trans_b == transb &&

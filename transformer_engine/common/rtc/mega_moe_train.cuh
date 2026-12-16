@@ -4,26 +4,50 @@
  ************************************************************************/
 #pragma once
 
+#ifndef TRAIN_PIPELINE
+#define TRAIN_PIPELINE 0
+#endif
+
+#if NVTE_GG_ARCH == 90
+#define NVTE_GG_TMA 1
+#include "nvte/v900.hpp"
+#include "cutlass/bfloat16.h"
+#else
 #include "cutlass/gemm/kernel/nvte_grouped_gemm_traits.hpp"
 #include "cutlass/gemm/kernel/nvte_grouped_tensor.hpp"
+#endif
 #include "mega_moe_fused_args.h"
 #include "mega_moe_fused_protocol.cuh"
 
 namespace {
 using namespace transformer_engine::rtc;
 using B = cutlass::bfloat16_t;
+#if NVTE_GG_ARCH == 90
+#if TRAIN_WIDE_SCATTER
+static_assert(TRAIN_SCATTER_ONLY && !TRAIN_PULL && NVTE_GG_TRANS_B && TRAIN_N % 256 == 0);
+constexpr int kTrainRows = 128;
+constexpr int kTrainCols = 256;
+#else
+constexpr int kTrainRows = TRAIN_PIPELINE && !NVTE_GG_TRANS_B ? 128 : 256;
+constexpr int kTrainCols = 128;
+#endif
+using Gemm =
+    transformer_engine::v900::Gemm<false, NVTE_GG_TRANS_B, 0, false, kTrainRows, kTrainCols, 4>;
+#else
 using Traits = transformer_engine::grouped_gemm_rtc::GemmTraits<false, NVTE_GG_TRANS_B, 89, B, 256,
                                                                 256, 64, 3>;
 using Gemm =
     cutlass::gemm::kernel::NvteNativeGrouped<Traits::CollectiveMainloop, Traits::CollectiveEpilogue,
                                              false, TRAIN_N, TRAIN_K>;
 static_assert(Gemm::MaxThreadsPerBlock == 512 && Gemm::SharedStorageSize == 196608);
+#endif
 
 #ifndef TRAIN_SCATTER_ONLY
 #define TRAIN_SCATTER_ONLY 0
 #endif
 
 // Pad each shared-memory row by one vector to distribute the transpose stores across banks.
+#if NVTE_GG_ARCH != 90
 constexpr int kReturnStride = 264;
 
 // Reuse the staged GEMM mainloop storage to transpose the accumulator fragments
@@ -102,6 +126,8 @@ __device__ __forceinline__ void scatter_shared(const MegaMoETrainArgs &p, int ti
   __syncthreads();
 }
 
+#endif
+
 // Each warp transfers one row, keeping independent 512-byte segments in flight.
 template <int Batch>
 __device__ __forceinline__ void pull_row(const MegaMoETrainArgs &p, int row) {
@@ -148,6 +174,7 @@ __device__ __forceinline__ void pull_row(const MegaMoETrainArgs &p, int row) {
   }
 }
 
+#if NVTE_GG_ARCH != 90
 __device__ void scatter_output(const MegaMoETrainArgs &p, int tile, int column) {
   for (int r = threadIdx.x / 32; r < 256; r += blockDim.x / 32) {
     const int row = tile * 256 + r;
@@ -198,6 +225,12 @@ __device__ __forceinline__ void project_full_tile(const B *x, const B *weight, B
   __syncthreads();
 }
 
+#endif
+// Large square input gradients have enough column tiles to keep the
+// consumers busy while the copy CTAs fetch the remaining activations.
+constexpr bool kWideInputGrad = NVTE_GG_ARCH == 90 && !TRAIN_FANOUT && !NVTE_GG_TRANS_B &&
+                                TRAIN_K >= 4096 && TRAIN_N == TRAIN_K;
+
 __device__ __forceinline__ void pull_rows(const MegaMoETrainArgs &p, int cta, int ctas, int first,
                                           int end) {
   constexpr int segments = TRAIN_K / 256;
@@ -205,7 +238,9 @@ __device__ __forceinline__ void pull_rows(const MegaMoETrainArgs &p, int cta, in
            first * 256 + (cta * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x)) / 32;
        row < end * 256; row += ctas * static_cast<int>(blockDim.x) / 32) {
     // Bound register pressure for unusually wide inputs. One segment is 512 bytes.
-    pull_row<(segments < 32 ? segments : 32)>(p, row);
+    constexpr int batch =
+        kWideInputGrad || (NVTE_GG_ARCH == 90 && TRAIN_FANOUT && TRAIN_N <= 1024) ? 8 : 32;
+    pull_row<(segments < batch ? segments : batch)>(p, row);
   }
   fused_moe::release_warp_writes();
   __syncthreads();
@@ -221,6 +256,228 @@ __device__ __forceinline__ void grid_barrier(int *counter) {
   __syncthreads();
 }
 
+#if NVTE_GG_ARCH == 90
+struct alignas(64) TrainMaps {
+  uint64_t input[16], weights[MegaMoETrainArgs::kMaxExperts][16];
+};
+
+#if TRAIN_PIPELINE
+// Every route starts in a 256-row owner tile. FC1 projects a full tile,
+// dgrad2 projects its halves separately to leave room for the copy warps.
+constexpr int kCopyBegin = NVTE_GG_TRANS_B ? 544 : 384;
+constexpr int kCopyWarps = NVTE_GG_TRANS_B ? 7 : 8;
+constexpr int kTrainThreads = kCopyBegin + kCopyWarps * 32;
+static_assert(TRAIN_FANOUT && TRAIN_PULL && TRAIN_TOPK == 8);
+static_assert(Gemm::Threads < kCopyBegin && (kCopyBegin % 32 == 0));
+
+__device__ __forceinline__ void pipelined_projection(const MegaMoETrainArgs& p,
+                                                     const TrainMaps& maps, char* smem) {
+  constexpr int batch = MegaMoETrainArgs::kPullBatch;
+  constexpr int columns = TRAIN_N / 128;
+  constexpr int parts = 256 / kTrainRows;
+  const int cta = blockIdx.x, ctas = gridDim.x;
+  Gemm::start_tma(smem);
+  if (threadIdx.x >= kCopyBegin) {
+    const int warp = (threadIdx.x - kCopyBegin) / 32;
+    for (int start = 0; start < p.tiles; start += batch) {
+      const int rows = min(batch, p.tiles - start) * 256;
+      // Owner rows are ordered by source within an expert. Stripe requests
+      // across eight regions even on a partial batch. Each row is visited once.
+      for (int r = cta * kCopyWarps + warp; r < rows; r += ctas * kCopyWarps) {
+        const int pos = (r % 8) * (rows / 8) + r / 8;
+        pull_row<8>(p, start * 256 + pos);
+      }
+      // Each link points forward. When all producers finish this batch,
+      // they have also finished any earlier links into its duplicate rows.
+      fused_moe::release_warp_writes();
+      // Join the releases of all copy warps, including those with no
+      // owned rows in this batch. Publish once per CTA in both directions.
+      cutlass::arch::NamedBarrier::sync(kCopyWarps * 32, 0);
+      if (threadIdx.x == kCopyBegin) atomicAdd(p.ready + start / batch, 1);
+    }
+  } else if (threadIdx.x <= Gemm::Threads) {
+    unsigned cursor = 0;
+    cutlass::gemm::kernel::NativeExpert e{};
+    e.m = p.tiles * 256;
+    e.n = TRAIN_N;
+    e.k = TRAIN_K;
+    e.d = reinterpret_cast<uint64_t>(p.d);
+    e.alpha = 1.f;
+    for (int task = cta; task < p.tiles * columns * parts; task += ctas) {
+      const int tile = task / (columns * parts);
+      const int m = tile * 256 + kTrainRows * ((task / columns) % parts);
+      const int col = tile & 1 ? columns - 1 - task % columns : task % columns;
+      const auto* x = reinterpret_cast<const char*>(maps.input);
+      const auto* w = reinterpret_cast<const char*>(maps.weights[p.expert[tile]]);
+      // Only the TMA producer polls. Math warps consume the usual stage
+      // barriers and can finish their previous tile while dispatch continues.
+      if (threadIdx.x == Gemm::Threads)
+        fused_moe::wait_epoch(p.ready + tile / batch, ctas);
+      Gemm::tma_tile(e, m, col * 128, smem, cursor, x, w);
+    }
+  }
+  __syncthreads();
+}
+
+}  // namespace
+extern "C" __global__ __launch_bounds__(kTrainThreads, 1) void TRAIN_KERNEL(
+    MegaMoETrainArgs p, const __grid_constant__ TrainMaps maps) {
+  extern __shared__ __align__(1024) char smem[];
+  pipelined_projection(p, maps, smem);
+}
+#else
+// A math warp owns the same sixteen source rows until the next tile.
+// Rearrange four rows at a time, then publish two or four 128B stripes
+// to the source rank. The TMA producer continues loading the next K panels.
+__device__ __forceinline__ void train_store(const MegaMoETrainArgs& p, int tile, int column,
+                                            char* smem, const float (&acc)[kTrainCols / 128][64]) {
+  const int lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32;
+  const int row = tile * kTrainRows + warp * 16;
+  const int col = column * kTrainCols;
+  if constexpr (TRAIN_PULL) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      auto* dst = static_cast<B*>(p.d) + int64_t(row + lane / 4 + r * 8) * TRAIN_N +
+                  col + lane % 4 * 2;
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        const int off = j * 4 + 2 * r;
+        *reinterpret_cast<__nv_bfloat162*>(dst + j * 8) =
+            __floats2bfloat162_rn(acc[0][off], acc[0][off + 1]);
+      }
+    }
+    return;
+  }
+
+  const auto* routes = static_cast<const int64_t*>(p.route);
+  const int64_t key = routes[row + lane % 16];
+  const int peer = int(key >> 32);
+  const uint64_t target = key < 0 ? 0ull : reinterpret_cast<uint64_t>(
+      static_cast<B*>(p.peer[peer]) + (int64_t(p.capacity) + unsigned(key)) * TRAIN_N + col);
+  constexpr int pitch = kTrainCols / 2 + 4;
+  auto* stage = reinterpret_cast<unsigned*>(smem + Gemm::SharedStorageSize + 4 * 16)
+                + warp * 4 * pitch;
+#pragma unroll
+  for (int first = 0; first < 16; first += 4) {
+    if ((lane / 16) == (first / 4 % 2)) {
+#pragma unroll
+      for (int stripe = 0; stripe < kTrainCols / 128; ++stripe) {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+          const int off = j * 4 + first / 8 * 2;
+          const auto vals = __floats2bfloat162_rn(acc[stripe][off], acc[stripe][off + 1]);
+          stage[(lane / 4 % 4) * pitch + stripe * 64 + j * 4 + lane % 4] =
+              *reinterpret_cast<const unsigned*>(&vals);
+        }
+      }
+    }
+    __syncwarp();
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const auto ptr = __shfl_sync(0xffffffffu, target, first + r);
+      const bool local_peer = __shfl_sync(0xffffffffu, peer, first + r) == p.rank;
+      auto* src = stage + r * pitch;
+      if constexpr (kTrainCols == 256) {
+        const uint4 value = __ppu_shared_load_bulk_b32x4(src);
+        if (ptr) {
+          auto* dst = reinterpret_cast<void*>(ptr);
+          if (local_peer)
+            __ppu_global_store_bulk_volatile_b32x4(dst, value);
+          else
+            __ppu_remote_store_bulk_volatile_b32x4(dst, value);
+        }
+      } else {
+        const uint2 value = make_uint2(src[lane], src[lane + 32]);
+        if constexpr (!TRAIN_SCATTER_ONLY) {
+          auto* local = static_cast<B*>(p.d) + int64_t(row + first + r) * TRAIN_N + col;
+          __ppu_global_store_bulk_volatile_b32x2(local, value);
+        }
+        if (ptr) {
+          auto* dst = reinterpret_cast<void*>(ptr);
+          if (local_peer)
+            __ppu_global_store_bulk_volatile_b32x2(dst, value);
+          else
+            __ppu_remote_store_bulk_volatile_b32x2(dst, value);
+        }
+      }
+    }
+    __syncwarp();
+  }
+}
+
+__device__ __forceinline__ void project_tma(const MegaMoETrainArgs& p, const TrainMaps& maps,
+                                           int cta, int ctas, int first, int end, char* smem) {
+  constexpr int columns = TRAIN_N / kTrainCols;
+  constexpr int parts = 256 / kTrainRows;
+  const int rows = (end - first) * parts;
+  Gemm::start_tma(smem);
+  if (threadIdx.x <= Gemm::Threads) {
+    unsigned cursor = 0;
+    cutlass::gemm::kernel::NativeExpert e{};
+    e.m = p.tiles * 256;
+    e.n = TRAIN_N;
+    e.k = TRAIN_K;
+    for (int task = cta; task < rows * columns; task += ctas) {
+      int r = task / columns;
+      int c = task % columns;
+      if constexpr (kTrainCols == 256) {
+        // Stagger ranks to spread peer writes. Interleave four column groups
+        // only when each group spans a whole number of 512-column pairs.
+        if constexpr (TRAIN_N % 2048 == 0) {
+          constexpr int group_cols = columns / 4;
+          r = task / group_cols % rows;
+          c = task % group_cols + task / (group_cols * rows) * group_cols;
+        }
+        r = (r + p.rank * 4) % rows;
+      }
+      const int tile = first * parts + r;
+      const int col = tile & 1 ? columns - 1 - c : c;
+      const auto* x = reinterpret_cast<const char*>(maps.input);
+      const auto* w = reinterpret_cast<const char*>(maps.weights[p.expert[tile / parts]]);
+      Gemm::tma_tile(e, tile * kTrainRows, col * kTrainCols, smem, cursor, x, w, 0, {},
+                     [&](const float (&acc)[kTrainCols / 128][64]) {
+                       train_store(p, tile, col, smem, acc);
+                     });
+    }
+  }
+  __syncthreads();
+}
+
+}  // namespace
+extern "C" __global__ __launch_bounds__(Gemm::Threads + 128, 1) void TRAIN_KERNEL(
+    MegaMoETrainArgs p, const __grid_constant__ TrainMaps maps) {
+  extern __shared__ __align__(1024) char smem[];
+  const int cta = blockIdx.x, ctas = gridDim.x;
+  if constexpr (TRAIN_PULL) {
+    // Start projecting the ready prefix while the copy CTAs fetch the
+    // remaining routes. Short projections require a larger producer share.
+    // With fanout, one read can supply several expert rows. At small N,
+    // balance peer reads against the short first projection in tile units.
+    constexpr bool narrow = TRAIN_FANOUT && TRAIN_N <= 1024;
+    constexpr int copy_ctas = kWideInputGrad ? 24 : narrow ? (TRAIN_K >= 4096 ? 64 : 48) :
+                              TRAIN_N <= 512 ? 34 : TRAIN_N <= 1024 ? 23 :
+                              TRAIN_N <= 3072 ? 15 : 10;
+    constexpr int divisor = TRAIN_N <= 1024 ? 3 : (NVTE_GG_TRANS_B || kWideInputGrad) ? 4 : 3;
+    const int producers = min(copy_ctas, ctas - 1);
+    const int initial = !narrow ? p.tiles / divisor : TRAIN_N > 512 ? p.tiles / 4 :
+                        TRAIN_K >= 4096 ? p.tiles / 2 : p.tiles * 3 / 8;
+    const int prefix = producers ? max(1, initial) : p.tiles;
+    pull_rows(p, cta, ctas, 0, prefix);
+    grid_barrier(p.ready);
+    if (cta < producers)
+      pull_rows(p, cta, producers, prefix, p.tiles);
+    else
+      project_tma(p, maps, cta - producers, ctas - producers, 0, prefix, smem);
+    grid_barrier(p.ready + 1);
+    project_tma(p, maps, cta, ctas, prefix, p.tiles, smem);
+  } else {
+    project_tma(p, maps, cta, ctas, 0, p.tiles, smem);
+    fused_moe::release_warp_writes();
+  }
+}
+#endif  // TRAIN_PIPELINE
+#else
 __device__ __forceinline__ void project_rows(const MegaMoETrainArgs &p, int cta, int ctas,
                                              int first, int end, char *smem) {
   constexpr int columns = TRAIN_N / 256;
@@ -306,3 +563,5 @@ extern "C" __global__ __launch_bounds__(512, 1) void TRAIN_KERNEL(MegaMoETrainAr
   // The following stream-ordered peer barrier publishes the completed slots.
   if constexpr (TRAIN_SCATTER_ONLY) fused_moe::release_warp_writes();
 }
+
+#endif  // NVTE_GG_ARCH == 90

@@ -3,17 +3,10 @@
 #pragma once
 #include "cute/tensor.hpp"
 #include "cutlass/fast_math.h"
+#include "nvte/grouped.hpp"
 
 namespace cutlass::gemm::kernel {
 
-struct NativeExpert {
-  uint64_t a, b, c, d, end;
-  int m, n, k, columns;
-  float alpha, beta;
-};
-struct NativeControl {
-  uint64_t work, per_group;
-};
 struct NativeParams {
   const NativeExpert* experts;
   const NativeControl* control;

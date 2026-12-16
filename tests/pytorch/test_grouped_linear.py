@@ -12,6 +12,7 @@ import torch.nn as nn
 from torch.nn import Parameter
 
 import transformer_engine.pytorch as te
+from transformer_engine.pytorch.utils import is_grouped_rtc_ppu
 from transformer_engine.common import recipe
 from transformer_engine.pytorch import (
     Float8Quantizer,
@@ -1008,11 +1009,11 @@ def _apply_grouped_bias_ref(
 def test_grouped_gemm_grouped_tensor(z, m, n, k, case, layout, accumulate, use_bias_scale) -> None:
     if torch.cuda.get_device_capability() < (9, 0):
         pytest.skip("Grouped GEMM requires Hopper (SM90) or newer.")
-    if torch.cuda.get_device_capability() < (10, 0):
-        if tex.get_cublasLt_version() < 130400:
+    if not is_grouped_rtc_ppu():
+        if torch.cuda.get_device_capability() < (10, 0) and tex.get_cublasLt_version() < 130400:
             pytest.skip("Grouped GEMM on Hopper requires cuBLAS 13.4+.")
-    if tex.get_cublasLt_version() < 130300:
-        pytest.skip("Grouped GEMM requires cuBLAS 13.3+.")
+        if tex.get_cublasLt_version() < 130300:
+            pytest.skip("Grouped GEMM requires cuBLAS 13.3+.")
     if not is_bf16_available():
         pytest.skip("bfloat16 is required for grouped GEMM test.")
 
@@ -1052,6 +1053,7 @@ def test_grouped_gemm_grouped_tensor(z, m, n, k, case, layout, accumulate, use_b
 
     # Bias is applied after GEMM (broadcasted along rows)
     # Match kernel behavior: GEMM output is already in output dtype when bias is added.
+    fp32_reference = out_ref
     out_ref_no_bias = [o.to(dtype) for o in out_ref]
     if layout == "TN":
         bias_last_dim = n
@@ -1147,8 +1149,18 @@ def test_grouped_gemm_grouped_tensor(z, m, n, k, case, layout, accumulate, use_b
         out_grouped_no_bias, bias, bias_scale, m_sizes, dtype
     )
     tols = dtype_tols(dtype)
-    for o, o_ref in zip(out_grouped_no_bias, out_ref_no_bias):
-        torch.testing.assert_close(o, o_ref, **tols)
+    for i, (o, o_ref) in enumerate(zip(out_grouped_no_bias, out_ref_no_bias)):
+        if is_grouped_rtc_ppu():
+            # WGMMA and torch.matmul reduce in different orders. For these unit
+            # normal operands allow FP32 roundoff near zero, and also check the
+            # unrounded FP32 product against the RTC replay's per-expert bound.
+            reduction = {"TN": k, "NN": n, "NT": m_sizes[i]}[layout]
+            atol = max(tols["atol"], reduction * torch.finfo(torch.float32).eps)
+            torch.testing.assert_close(o, o_ref, rtol=tols["rtol"], atol=atol)
+            ref = fp32_reference[i]
+            assert (o.float() - ref).norm() < 4e-3 * ref.norm()
+        else:
+            torch.testing.assert_close(o, o_ref, **tols)
     if bias is not None:
         for o, o_ref in zip(out_grouped_bias, out_grouped_manual_bias):
             torch.testing.assert_close(o, o_ref, **tols)
@@ -1163,8 +1175,10 @@ def test_grouped_gemm_grouped_tensor_zero_work(layout, accumulate, quant_type) -
     For wgrad (NT layout) the output should be zero when not accumulating,
     or unchanged when accumulating with beta=1.
     """
-    if torch.cuda.get_device_capability() < (10, 0):
-        pytest.skip("Grouped GEMM requires Blackwell (SM100) or newer.")
+    if torch.cuda.get_device_capability() < (10, 0) and not (
+        torch.cuda.get_device_capability() == (9, 0) and is_grouped_rtc_ppu()
+    ):
+        pytest.skip("Grouped GEMM requires V900 or Blackwell (SM100) or newer.")
     if not is_bf16_available():
         pytest.skip("bfloat16 is required for grouped GEMM test.")
     if quant_type == "mxfp8" and not mxfp8_available:
@@ -1331,10 +1345,11 @@ def _per_tensor_quantize_mxfp8(
 def test_grouped_gemm_grouped_tensor_mxfp8(
     shape, accumulate, layout: str, case: str, dtype: torch.dtype
 ) -> None:
-    if tex.get_cublasLt_version() < 130300:
-        pytest.skip("Grouped GEMM requires cuBLAS 13.3+.")
-    if torch.cuda.get_device_capability() < (10, 0):
-        pytest.skip("Grouped GEMM requires Blackwell (SM100) or newer.")
+    if not (torch.cuda.get_device_capability() == (9, 0) and is_grouped_rtc_ppu()):
+        if tex.get_cublasLt_version() < 130300:
+            pytest.skip("Grouped GEMM requires cuBLAS 13.3+.")
+        if torch.cuda.get_device_capability() < (10, 0):
+            pytest.skip("Grouped GEMM requires V900 or Blackwell (SM100) or newer.")
     if dtype == torch.bfloat16 and not is_bf16_available():
         pytest.skip("bfloat16 is required for grouped GEMM test.")
 

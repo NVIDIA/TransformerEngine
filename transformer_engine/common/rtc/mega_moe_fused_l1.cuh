@@ -4,11 +4,17 @@
  ************************************************************************/
 #pragma once
 
+#if NVTE_GG_ARCH == 90
+#include "nvte/v900.hpp"
+#include "cutlass/bfloat16.h"
+#else
 #include "cutlass/gemm/kernel/nvte_grouped_gemm_traits.hpp"
 #include "cutlass/gemm/kernel/nvte_grouped_tensor.hpp"
+#endif
 #include "mega_moe_fused_args.h"
 #include "mega_moe_fused_protocol.cuh"
 
+#if NVTE_GG_ARCH != 90
 namespace cute {
 
 template <int Intermediate>
@@ -39,6 +45,7 @@ struct Copy_Traits<MegaMoEPairedBLoad<Intermediate>>
   }
 };
 }  // namespace cute
+#endif
 
 namespace transformer_engine::rtc::fused_moe::l1 {
 
@@ -47,11 +54,15 @@ constexpr int kRows = 256, kCols = 256;
 constexpr int kHidden = NVTE_MOE_FUSED_HIDDEN;
 constexpr int kIntermediate = NVTE_MOE_FUSED_INTERMEDIATE;
 static_assert(kHidden % 256 == 0 && kIntermediate % kCols == 0);
+#if NVTE_GG_ARCH == 90
+using Gemm = v900::Gemm<false, true, 0, false, kRows, kCols>;
+#else
 using Traits = grouped_gemm_rtc::GemmTraits<false, true, 89, Bf16, kRows, kCols, 64, 3>;
 using Gemm =
     cutlass::gemm::kernel::NvteNativeGrouped<Traits::CollectiveMainloop, Traits::CollectiveEpilogue,
                                              false, 2 * kIntermediate, kHidden>;
 static_assert(Gemm::MaxThreadsPerBlock == 512 && Gemm::SharedStorageSize == 196608);
+#endif
 
 // The scalar used by the training activation is sigmoid(float(BF16_gate)).
 // Its FP32 result is exactly 0.5 for |gate| <= 2^-24, 1 for gate >= 128,
@@ -175,6 +186,26 @@ __device__ __forceinline__ void copy_tile(const MegaMoEFusedArgs& p, int tile, T
 
 __device__ __forceinline__ void project(const MegaMoEFusedArgs& p, int tile, int column, Tile t,
                                         char* smem) {
+#if NVTE_GG_ARCH == 90
+  const int start = tile * kRows;
+  auto* x = static_cast<const Bf16*>(p.packed_x) + int64_t(start) * kHidden;
+  auto* out = static_cast<Bf16*>(p.activation) + int64_t(start) * kIntermediate;
+  cutlass::gemm::kernel::NativeExpert e{};
+  e.a = reinterpret_cast<uint64_t>(x);
+  e.b = reinterpret_cast<uint64_t>(p.w1[t.expert]);
+  e.m = kRows;
+  e.n = kIntermediate;
+  e.k = kHidden;
+  Gemm::compute<true>(e, 0, column * 128, smem, {},
+                      [&](int r, int c, float g0, float g1, float u0, float u1) {
+    const float prob = p.packed_probs[start + r];
+    auto activate = [&](Bf16 g, Bf16 u) {
+      return Bf16((float(g) * sigmoid(g, sigmoid_table(smem)) * float(u)) * prob);
+    };
+    out[r * kIntermediate + c] = activate(Bf16(g0), Bf16(u0));
+    out[r * kIntermediate + c + 1] = activate(Bf16(g1), Bf16(u1));
+  });
+#else
   using namespace cute;
   using Normal = Traits::CollectiveMainloop;
   using BCopy = typename Normal::GmemTiledCopyB;
@@ -243,6 +274,7 @@ __device__ __forceinline__ void project(const MegaMoEFusedArgs& p, int tile, int
     }
   }
   __syncthreads();
+#endif
 }
 
 }  // namespace transformer_engine::rtc::fused_moe::l1

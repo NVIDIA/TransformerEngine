@@ -6,6 +6,7 @@
 
 import pytest
 import torch
+from transformer_engine.pytorch.utils import is_grouped_rtc_ppu
 from torch.nn import functional as F
 
 import transformer_engine.pytorch as te
@@ -13,9 +14,9 @@ import transformer_engine_torch as tex
 
 
 @pytest.fixture(autouse=True)
-def _sm89():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("Requires an SM89 PPU")
+def _rtc_ppu():
+    if not torch.cuda.is_available() or not is_grouped_rtc_ppu():
+        pytest.skip("Requires an SM89 or V900 PPU")
 
 
 def _assert_gradient(actual, expected, tolerance):
@@ -171,6 +172,52 @@ def test_indexed_wgrad_uses_each_experts_reduction_length(m, n):
         active = slice(expert * stride, expert * stride + count)
         expected = dy[active, rows].float().T @ x[active, cols].float()
         torch.testing.assert_close(grad[rows[:, None], cols], expected.to(x.dtype), atol=0, rtol=0)
+
+
+def test_v900_wgrad_two_mma_fragments():
+    """Clip partial K tiles independently, including an empty expert after a full reduction."""
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("V900 two-fragment kernel")
+    torch.manual_seed(651)
+    stride = 2048
+    counts = [stride, 0, 129, stride - 1]
+    width = 2048
+    x = torch.randn((len(counts) * stride, width), device="cuda", dtype=torch.bfloat16)
+    dy = torch.randn_like(x)
+    gradients = [x.new_full((width, width), float("nan")) for _ in counts]
+    offsets = torch.arange(len(counts) + 1, device=x.device, dtype=torch.int32) * stride
+    lengths = torch.tensor(counts, device=x.device, dtype=torch.int32)
+    tex.mega_moe_wgrad(dy, x, offsets, gradients, False, lengths)
+    for i, (actual, count) in enumerate(zip(gradients, counts)):
+        live = slice(i * stride, i * stride + count)
+        expected = dy[live].float().T @ x[live].float()
+        _assert_gradient(actual, expected.bfloat16(), 0.004)
+
+
+@pytest.mark.parametrize("stride,n", [(256, 2048), (4096, 512)])
+def test_v900_wgrad_ragged_windows(stride, n):
+    """Exercise the second window and replay the same shapes with different live lengths."""
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("V900 BF16 wgrad")
+    torch.manual_seed(652)
+    m = 4096
+    counts = ([128, 0, 65, 64, 192, 129, 1, 255, 256, 63, 127, 193] * 4
+              if stride == 256 else [4096, 0, 4095, 129])
+    groups = len(counts)
+    x = torch.empty((groups * stride, n), device="cuda", dtype=torch.bfloat16).random_(-1, 2)
+    dy = x.new_empty((groups * stride, m)).random_(-1, 2)
+    offsets = torch.arange(groups + 1, device=x.device, dtype=torch.int32) * stride
+    lengths = torch.tensor(counts, device=x.device, dtype=torch.int32)
+    grads = [x.new_empty((m, n)) for _ in counts]
+    for live in (counts, counts[1:] + counts[:1]):
+        lengths.copy_(torch.tensor(live, device=x.device, dtype=torch.int32))
+        for dst in grads:
+            dst.fill_(float("nan"))
+        tex.mega_moe_wgrad(dy, x, offsets, grads, False, lengths)
+        for i, (dst, count) in enumerate(zip(grads, live)):
+            segment = slice(stride * i, stride * i + count)
+            ref = dy[segment].float().T @ x[segment].float()
+            torch.testing.assert_close(dst, ref.bfloat16(), atol=0, rtol=0)
 
 
 def test_dense_wgrad_overwrites_empty_and_partial_reductions():

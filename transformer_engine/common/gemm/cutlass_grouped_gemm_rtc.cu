@@ -18,6 +18,8 @@
 #include "cutlass_grouped_gemm_rtc_kernel.h"
 #include "ppu_adaptive_tile.hpp"
 #include "te_profiling_interface.h"
+#include "nvte/grouped.hpp"
+#include "v900_mx_pack.cuh"
 
 namespace transformer_engine::grouped_gemm_rtc {
 namespace {
@@ -377,20 +379,221 @@ void launch_layout(ListGemm& gemm) {
     launch_tile<false, false, Arch, FP32>(gemm);
 }
 
+// The list API knows every extent on the host. Upload the same sequence of
+// expert descriptors that the GroupedTensor setup kernel produces on device.
+bool v900_list(const NVTETensor* A, const NVTETensor* B, NVTETensor* D, int groups,
+               KernelConfig config, Tensor& workspace, bool accumulate, int device, int sms,
+               cudaStream_t stream) {
+  using namespace cutlass::gemm::kernel;
+  const bool mx = is_fp8_dtype(config.input_dtype);
+  if (mx) {
+    config.weight_dtype = convertNVTETensorCheck(B[0])->dtype();
+    if (!is_fp8_dtype(config.weight_dtype)) return false;
+  }
+  static_assert(sizeof(NativeExpert) == 64 && sizeof(CUtensorMap) == 128);
+  const size_t bytes = size_t(groups) * (sizeof(NativeExpert) +
+                                       (2 * sizeof(CUtensorMap) + (mx ? 2 * sizeof(ScalePair) : 0)));
+  NVTE_CHECK(bytes <= kCPUWorkSpaceSize && bytes <= workspace.numel() && workspace.data.dptr,
+             "Insufficient V900 grouped GEMM workspace");
+  if (!mx && reinterpret_cast<uintptr_t>(workspace.data.dptr) % 64) return false;
+  HostStaging staging(device, bytes);
+  auto* experts = reinterpret_cast<NativeExpert*>(staging.data());
+  auto* scales = reinterpret_cast<ScalePair*>(reinterpret_cast<char*>(experts + groups) +
+                                            groups * 2 * sizeof(CUtensorMap));
+  V900Packing pack(stream);
+  config.mx_tma = mx && config.input_dtype == DType::kFloat8E4M3 &&
+                  config.weight_dtype == DType::kFloat8E4M3 &&
+                  reinterpret_cast<uintptr_t>(workspace.data.dptr) % 64 == 0;
+  size_t pack_bytes = 0;
+  int64_t sum_m = 0, sum_n = 0, sum_k = 0;
+  for (int i = 0; i < groups; ++i) {
+    const auto& x = *convertNVTETensorCheck(A[i]);
+    const auto& w = *convertNVTETensorCheck(B[i]);
+    const auto& a = mx && config.trans_a ? x.columnwise_data : x.data;
+    const auto& b = mx && !config.trans_b ? w.columnwise_data : w.data;
+    const auto& d = convertNVTETensorCheck(D[i])->data;
+    if (a.dtype != config.input_dtype || b.dtype != (mx ? config.weight_dtype : config.input_dtype) ||
+        d.dtype != config.output_dtype || !a.dptr || !b.dptr || !d.dptr ||
+        a.shape.size() != 2 || b.shape.size() != 2 || d.shape.size() != 2)
+      return false;
+    const size_t m = a.shape[config.trans_a], k = a.shape[!config.trans_a],
+                 n = b.shape[!config.trans_b];
+    NVTE_CHECK(m <= INT_MAX - 256 && n <= INT_MAX - 256 && k <= INT_MAX - 256 &&
+                   b.shape[config.trans_b] == k && d.numel() >= m * n,
+               "Invalid V900 grouped GEMM shape");
+    if (mx) {
+      const auto& sa = config.trans_a ? x.columnwise_scale_inv : x.scale_inv;
+      const auto& sb = config.trans_b ? w.scale_inv : w.columnwise_scale_inv;
+      const size_t scale_bytes = ((k + 127) / 128) * 512;
+      if (x.scaling_mode != NVTE_MXFP8_1D_SCALING || w.scaling_mode != NVTE_MXFP8_1D_SCALING ||
+          !x.with_gemm_swizzled_scales || !w.with_gemm_swizzled_scales ||
+          !sa.dptr || !sb.dptr || sa.numel() < ((m + 127) / 128) * scale_bytes ||
+          sb.numel() < ((n + 127) / 128) * scale_bytes ||
+          k % 32 || a.shape[1] % 16 || b.shape[1] % 16 ||
+          (reinterpret_cast<uintptr_t>(a.dptr) | reinterpret_cast<uintptr_t>(b.dptr)) % 16 ||
+          (reinterpret_cast<uintptr_t>(sa.dptr) | reinterpret_cast<uintptr_t>(sb.dptr)) % 4)
+        return false;
+      scales[i] = {reinterpret_cast<uint64_t>(sa.dptr), reinterpret_cast<uint64_t>(sb.dptr)};
+      config.mx_tma &= (scales[i].a | scales[i].b) % 16 == 0;
+      const size_t extra = ((config.trans_a ? m : 0) + (config.trans_b ? 0 : n)) * k;
+      NVTE_CHECK(extra <= SIZE_MAX - pack_bytes, "MXFP8 packing size overflow");
+      pack_bytes += extra;
+    }
+    const auto out = reinterpret_cast<uint64_t>(d.dptr);
+    experts[i] = {reinterpret_cast<uint64_t>(a.dptr), reinterpret_cast<uint64_t>(b.dptr),
+                  out, out, 0, int(m), int(n), int(k), 1, 1.f, float(accumulate)};
+    sum_m += m;
+    sum_n += n;
+    sum_k += k;
+  }
+  auto tile = select_grouped_tile(sum_m / groups, sum_n / groups, sum_k / groups, groups,
+                                  config.trans_b, config.trans_a, 90, sms, !mx);
+  if (config.mx_tma) config.mx_tma = pack.reserve(pack_bytes);
+  const bool tma = !mx || config.mx_tma;
+  tune_v900_tile(tile, sum_m / groups, sum_n / groups, sum_k / groups, mx, tma);
+  auto next = reinterpret_cast<uint64_t>(pack.data);
+  bool full_n = tma && !accumulate && config.output_dtype == DType::kBFloat16;
+  bool full_m = true;
+  uint64_t tiles = 0;
+  for (int i = 0; i < groups; ++i) {
+    auto& e = experts[i];
+    full_n &= e.n % tile.tile_n == 0 && e.d % 16 == 0;
+    full_m &= e.m % tile.tile_m == 0;
+    if (config.mx_tma) {
+      auto& packed = scales[groups + i];
+      packed.a = config.trans_a ? next : e.a;
+      if (config.trans_a) next += uint64_t(e.m) * e.k;
+      packed.b = config.trans_b ? e.b : next;
+      if (!config.trans_b) next += uint64_t(e.n) * e.k;
+      alignas(64) CUtensorMap maps[2]{};
+      if (e.m && e.n && e.k) {
+        auto encode = [&](CUtensorMap& map, uint64_t ptr, int rows, int height) {
+          const SimpleTensor src(reinterpret_cast<void*>(ptr), {size_t(rows), size_t(e.k)},
+                                 DType::kByte);
+          create_2D_tensor_map(map, src, rows, e.k, height, 128, e.k, 0, 8,
+                               CU_TENSOR_MAP_SWIZZLE_128B);
+        };
+        encode(maps[0], packed.a, e.m, tile.tile_m);
+        encode(maps[1], packed.b, e.n, tile.tile_n);
+      }
+      std::memcpy(reinterpret_cast<char*>(experts + groups) + i * sizeof(maps), maps, sizeof(maps));
+    } else if (!mx) {
+      // SW128 with MN-major inputs uses separate 64-column panels. TMA
+      // zero-fills the last partial panel without padding expert storage.
+      alignas(64) CUtensorMap maps[2]{};
+      if (e.m && e.n && e.k) {
+        const auto& a = convertNVTETensorCheck(A[i])->data;
+        const auto& b = convertNVTETensorCheck(B[i])->data;
+        create_2D_tensor_map(maps[0], a, a.shape[0], a.shape[1], config.trans_a ? 64 : tile.tile_m,
+                             64, a.shape[1], 0, 16, CU_TENSOR_MAP_SWIZZLE_128B);
+        create_2D_tensor_map(maps[1], b, b.shape[0], b.shape[1], config.trans_b ? tile.tile_n : 64,
+                             64, b.shape[1], 0, 16, CU_TENSOR_MAP_SWIZZLE_128B);
+      }
+      std::memcpy(reinterpret_cast<char*>(experts + groups) + i * sizeof(maps), maps, sizeof(maps));
+    }
+    tiles += uint64_t((e.m + tile.tile_m - 1) / tile.tile_m) * ((e.n + tile.tile_n - 1) / tile.tile_n);
+    e.end = tiles;
+  }
+  if (!tiles) return true;
+  config.vector_mode = full_n ? (full_m ? 3 : 2) : 1;
+  config.dual_m = v900_dual_m(tile, tma, config.vector_mode);
+  // A fixed output grid also admits direct addressing when Wgrad K is ragged.
+  // Prove each shared dimension independently before baking it into the RTC key.
+  if (config.dual_m && experts[0].n > 0 &&
+      std::all_of(experts, experts + groups,
+                  [&](const auto& e) { return e.n == experts[0].n; })) {
+    const int k = experts[0].k;
+    const bool same_m = full_m && experts[0].m > 0 &&
+                        std::all_of(experts, experts + groups,
+                                    [&](const auto& e) { return e.m == experts[0].m; });
+    if (k > 0 && ((same_m && k <= 1024) || (mx && k >= 4096)) &&
+        std::all_of(experts, experts + groups, [&](const auto& e) { return e.k == k; }))
+      config.common_k = k;
+    if (same_m && (config.common_k || config.trans_a)) config.common_m = experts[0].m;
+    if (config.common_m || config.common_k) config.common_n = experts[0].n;
+    // List sizes and coefficients are all known at launch. A zero-length K
+    // has no valid TMA map and must stay on the generic path.
+    if (config.trans_a && !config.trans_b && same_m && tile.stages == 4 &&
+        (mx || config.input_dtype == DType::kBFloat16) && tiles <= INT_MAX) {
+      config.short_wgrad = std::all_of(experts, experts + groups,
+                                       [](const auto& e) { return e.k > 0 && e.k <= 128; });
+    }
+  }
+  // Even a ragged batch can have one row tile per expert. Specialize
+  // a short reduction only after checking K separately on every expert.
+  bool wide_store = v900_widen_short_wgrad(config, tile);
+  if (config.vector_mode >= 2 && tile.tile_m == 128 && groups >= 8 &&
+      experts[0].n > 0 && std::all_of(experts, experts + groups, [&](const auto& e) {
+        return e.m > 0 && e.m <= tile.tile_m && e.n == experts[0].n;
+      })) {
+    const int k = experts[0].k;
+    if (config.input_dtype == DType::kBFloat16 && tile.tile_n == 256 &&
+        k > 0 && k <= 1024 && k % 64 == 0 &&
+        std::all_of(experts, experts + groups, [&](const auto& e) { return e.k == k; })) {
+      config.common_k = k;
+      wide_store = true;
+    } else if (config.mx_tma && tile.tile_n == 256 && tile.stages == 4) {
+      // Keep the exact per-expert K. Stage one 128-column strip at a time.
+      wide_store = true;
+    }
+    // A full 128-row expert also has exactly one M panel. Reuse the
+    // row-masked store and direct group indexing of the partial-tile kernel.
+    if (wide_store) config.vector_mode = 2;
+    if (config.vector_mode == 2) config.common_n = experts[0].n;
+  }
+  const int smem = v900_smem(tile, mx, tma, config.dual_m, wide_store);
+  const auto& compiled = get_or_compile(device, config, tile, smem);
+  WorkspaceGuard guard(device, &workspace.nvte_tensor, 1, true);
+  auto* dest = static_cast<NativeExpert*>(workspace.data.dptr);
+  staging.upload(reinterpret_cast<char*>(dest), bytes, true, stream);
+  auto* device_scales = reinterpret_cast<ScalePair*>(
+      reinterpret_cast<char*>(dest + groups) + groups * 2 * sizeof(CUtensorMap));
+  V900Params params{dest, mx ? device_scales : nullptr, groups, nullptr};
+  if (config.mx_tma)
+    pack_v900_mx(dest, device_scales, groups, config.trans_a, config.trans_b, sms, stream);
+  te_profiling::TeProfParam tag;
+  if (te_profiling::TeProfilingInterface::Instance().enabled()) {
+    std::vector<int> m(groups), n(groups), k(groups);
+    for (int i = 0; i < groups; ++i) {
+      m[i] = experts[i].m;
+      n[i] = experts[i].n;
+      k[i] = experts[i].k;
+    }
+    const int dims[] = {tile.tile_m, tile.tile_n, tile.tile_k, tile.stages};
+    tag.set_grouped_gemm("GroupedGemmRtc", mx ? "mxfp8" :
+                         config.input_dtype == DType::kFloat16 ? "fp16" : "bf16", groups,
+                         config.trans_a ? "TN" : config.trans_b ? "NT" : "NN", accumulate,
+                         m.data(), n.data(), k.data(), dims, device, stream);
+  }
+  void* args[] = {&params};
+  te_profiling::TeHgtxGuard profile(tag);
+  const int blocks = int(std::min<uint64_t>(tiles, v900_grid(
+      sms, tiles, tma, config.dual_m, sum_m / groups, sum_n / groups, sum_k / groups, mx,
+      config.short_wgrad)));
+  const int threads = v900_threads(tile, tma, config.dual_m);
+  NVTE_CALL_CHECK_CUDA_DRIVER(cuLaunchKernel, compiled.function, blocks, 1, 1, threads,
+                              1, 1, compiled.smem_size, static_cast<CUstream>(stream), args, nullptr);
+  return true;
+}
+
 bool dispatch(const NVTETensor* A, const NVTETensor* B, NVTETensor* D, int groups, bool transa,
               bool transb, NVTETensor* workspace, bool accumulate, int device, int sms,
               cudaStream_t stream) {
   // nvte_multi_tensor_gemm validates group dtypes, ranks and vector alignment.
   if (transa && transb) return false;
   const int arch = cuda::sm_arch(device);
-  if (arch != 80 && arch != 89) return false;
+  if (arch != 80 && arch != 89 && !(arch == 90 && is_ppu_device())) return false;
   if (sms <= 0) sms = cuda::sm_count(device);
   if (sms <= 0) sms = 39;
   cudaStreamCaptureStatus capture;
   NVTE_CHECK_CUDA(cudaStreamIsCapturing(stream, &capture));
   if (capture != cudaStreamCaptureStatusNone) return false;
-  const auto input = convertNVTETensorCheck(A[0])->data.dtype;
+  const auto input = convertNVTETensorCheck(A[0])->dtype();
   const auto output = convertNVTETensorCheck(D[0])->data.dtype;
+  if (arch == 90)
+    return v900_list(B, A, D, groups,
+                      {90, transb, transa, convertNVTETensorCheck(B[0])->dtype(), output, false},
+                      *convertNVTETensorCheck(workspace[0]), accumulate, device, sms, stream);
   ListGemm gemm{
       {arch, transb, transa, input, output, false}, groups, device, sms, accumulate, stream,
       *convertNVTETensorCheck(workspace[0])};
@@ -459,6 +662,7 @@ bool cutlass_grouped_gemm_rtc(const NVTETensor* A, const NVTETensor* B, NVTETens
     return transformer_engine::grouped_gemm_rtc::dispatch(
         A, B, D, num_gemms, transa, transb, workspace, accumulate, device, math_sm_count, stream);
   } catch (const std::exception& e) {
+    if (transformer_engine::getenv<bool>("NVTE_FORCE_RTC_NO_FALLBACK", false)) throw;
     if (transformer_engine::getenv<bool>("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK", false)) {
       NVTE_WARN("CUTLASS RTC grouped GEMM failed: ", e.what());
     }

@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from transformer_engine.pytorch.utils import is_grouped_rtc_ppu
 import torch.distributed as dist
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks/gemm"))
@@ -315,14 +316,13 @@ def check_saved_route_hooks(rank, device, width):
 
 
 @torch.enable_grad()
-def check_training_tile_tails(rank, device):
+def check_training_tile_tails(rank, device, h=3584, i=3072):
     """Exercise the tuned widths with uneven owner tile counts and skipped source slots."""
     import transformer_engine.pytorch as te
     from transformer_engine.pytorch import _mega_moe_peer
 
     group = dist.group.WORLD
     gen = torch.Generator(device=device).manual_seed(87063 + rank)
-    h, i = 3584, 3072
     tokens = 0 if rank == 2 else 2048 + rank
     x = torch.randn((tokens, h), device=device, generator=gen, dtype=torch.bfloat16)
     ids = torch.randint(14, (tokens, 8), device=device, generator=gen, dtype=torch.int32)
@@ -352,7 +352,7 @@ def check_training_tile_tails(rank, device):
     dist.all_reduce(drift, op=dist.ReduceOp.MAX)
     assert drift.max().item() < 0.012, drift
     if rank == 0:
-        print("EP8 tuned-width tile tails relative L2", drift.tolist(), flush=True)
+        print("EP8 tuned-width tile tails relative L2", h, i, drift.tolist(), flush=True)
 
 
 def main():
@@ -376,6 +376,12 @@ def main():
         check_training(rank, device, local_experts=32)
         check_training(rank, device, local_experts=48, topk=6, tokens_per_rank=1024)
         check_training_tile_tails(rank, device)
+        if torch.cuda.get_device_capability() == (9, 0):
+            # Narrow projections with linked duplicates, a partial 16-tile
+            # transfer batch, a rank with no input and an empty expert owner.
+            # Include a pipelined FC1 with a partial 8-segment copy.
+            for hidden in (2048, 3072, 4096, 4352):
+                check_training_tile_tails(rank, device, hidden, 512)
         dist.destroy_process_group()
         return
     import transformer_engine.pytorch as te
@@ -470,8 +476,8 @@ def run_eight_ranks(training):
         pytest.importorskip("triton")
     if not torch.cuda.is_available() or torch.cuda.device_count() < 8:
         pytest.skip("Eight PPUs required")
-    if any(torch.cuda.get_device_capability(rank) != (8, 9) for rank in range(8)):
-        pytest.skip("Eight SM89 PPUs required")
+    if any(not is_grouped_rtc_ppu(rank) for rank in range(8)):
+        pytest.skip("Eight SM89 or V900 PPUs required")
     if not hasattr(torch.cuda, "can_device_access_peer") or not all(
         src == dst or torch.cuda.can_device_access_peer(src, dst)
         for src in range(8)

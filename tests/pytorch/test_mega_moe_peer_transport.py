@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from transformer_engine.pytorch.utils import is_grouped_rtc_ppu
 import torch.distributed as dist
 
 import transformer_engine.pytorch as te
@@ -188,8 +189,8 @@ def _worker():
 def test_bulk_peer_transport():
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         pytest.skip("Two PPU devices required")
-    if torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("SM89 PPU required")
+    if not is_grouped_rtc_ppu():
+        pytest.skip("SM89 or V900 PPU required")
     pytest.importorskip("triton")
     result = subprocess.run(
         [

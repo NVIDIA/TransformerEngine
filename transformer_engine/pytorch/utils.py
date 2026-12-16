@@ -88,12 +88,20 @@ def get_device_compute_capability() -> Tuple[int, int]:
     return _get_device_compute_capability(torch.cuda.current_device())
 
 
-def is_ppu_device() -> bool:
+def is_ppu_device(device=None) -> bool:
     """Whether the current device is a PPU, which reports CC 9.0 but supports MXFP8."""
     if not torch.cuda.is_available():
         return False
-    name = torch.cuda.get_device_properties(torch.cuda.current_device()).name
+    name = torch.cuda.get_device_properties(device if device is not None else torch.cuda.current_device()).name
     return "PPU" in name or name.startswith("ZW-")
+
+
+def is_grouped_rtc_ppu(device=None) -> bool:
+    """Return whether the device supports the native GroupedTensor and MegaMoE paths."""
+    if not torch.cuda.is_available():
+        return False
+    capability = torch.cuda.get_device_capability(device)
+    return capability == (8, 9) or (capability == (9, 0) and is_ppu_device(device))
 
 
 def deinterleave_glu_tensor(tensor: torch.Tensor, interleave_size: int) -> torch.Tensor:

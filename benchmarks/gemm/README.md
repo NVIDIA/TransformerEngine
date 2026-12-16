@@ -14,6 +14,59 @@ Components:
 | Replay tool | `benchmarks/gemm/replay_tag.py` | tag line -> runnable harness |
 | Sample | `benchmarks/gemm/uneven_m_demo.py` | generates an uneven-m tag |
 
+## V900 replay
+
+Use a PPU SDK that supports NVRTC `sm_90a` and build the common library with
+`NVTE_CUDA_ARCHS=90`. Set `NVTE_V900_CUTLASS_DIR` to the root of
+`btv1.7-libs/cutlass3` before configuring CMake. For an existing build pass
+`-DNVTE_V900_CUTLASS_DIR=/path/to/cutlass3` explicitly. Keep the pinned ACTLIZE
+submodule in place. V900 RTC uses the 1.7 CuTe headers and the TE overlay,
+while SM80/SM89 continue to use their original header tree.
+
+On a V900 PPU, run these commands from the TE checkout. Each invocation uses
+a fresh process so that backend selection and RTC caches are independent.
+
+```bash
+python benchmarks/gemm/benchmark_v900_rtc.py check checks
+python benchmarks/gemm/benchmark_v900_rtc.py rtc bf16.csv
+python benchmarks/gemm/benchmark_v900_rtc.py cublas cublas.csv
+python benchmarks/gemm/benchmark_v900_rtc.py mxfp8 mxfp8.csv
+```
+
+The first 12 cases come from `grouped_gemm_rtc_ci_cases.txt`. The last four
+use the token counts of cases 1, 4, 7 and 10 as the wgrad reduction lengths.
+The CSV reports TE layouts (TN forward, NN dgrad, NT wgrad). Check mode
+verifies BF16 list and GroupedTensor launches with the profiler. The timed
+modes exercise the list API, including scale swizzling but excluding MXFP8
+quantization, JIT and reference computation. Each expert is checked against
+FP32. MXFP8 E4M3 uses 32-aligned token counts, reported next to the original
+counts. Compare MXFP8 runs with the same padding.
+
+The V900 RTC path uses pipelined TMA for BF16, FP16 and aligned E4M3
+MXFP8 operands. Dgrad and wgrad reuse a stream-local K-major packing of
+columnwise MXFP8 data across output tiles. Mixed formats and allocations
+without stream-ordered scratch space can use the in-kernel transpose.
+Set `NVTE_GG_FORCE_TILE=M,N,K,stages` to
+experiment with supported geometries. K is 64 for BF16/FP16 and 128 for
+MXFP8. A historical SM89 tag's tile and four-column expansion do not apply
+to V900. Graph capture and unsupported operand layouts retain the existing
+fallback policy.
+
+Use `transformer_engine.pytorch.mxfp8_mega_moe` for eager V900 MXFP8
+training. Its arguments follow `bf16_mega_moe` and both input activations
+and master weights are BF16. Hidden and intermediate dimensions must be
+positive multiples of 128. The six projections quantize along their own
+reduction axes in groups of 32 values. Forward saves columnwise quantized
+weights for the two input gradients. The quantized copies live for one
+autograd graph and are never reused across optimizer steps. Activations and
+output gradients are rounded to BF16, routing probabilities stay in FP32.
+On eligible peer groups it reuses the expert routing workspace. Local and
+other process groups use the regular routing and restore operations.
+
+```bash
+python -m pytest -q tests/pytorch/test_mxfp8_mega_moe_v900.py
+```
+
 ---
 
 ## 1. Prerequisites

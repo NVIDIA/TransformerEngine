@@ -31,16 +31,26 @@ namespace transformer_engine::grouped_gemm_rtc {
 namespace {
 #include "string_code_gemm_rtc_cutlass_grouped_gemm_cu.h"
 #include "string_path_cutlass3_include.h"
+#include "string_path_v900_cutlass_include.h"
 
 std::string kernel_symbol(const KernelConfig& kernel, const TileConfig& tile) {
-  const char* input = kernel.input_dtype == DType::kFloat16 ? "fp16" : "bf16";
-  const char* output = kernel.output_dtype == DType::kFloat32 ? "fp32" : input;
+  const char* input = kernel.input_dtype == DType::kFloat8E5M2 ? "mxfp8e5m2" :
+                      kernel.input_dtype == DType::kFloat8E4M3 ? "mxfp8" :
+                      kernel.input_dtype == DType::kFloat16 ? "fp16" : "bf16";
+  const char* weight = kernel.weight_dtype == DType::kFloat8E5M2 ? "mxfp8e5m2" :
+                       kernel.weight_dtype == DType::kFloat8E4M3 ? "mxfp8" : input;
+  const char* output = kernel.output_dtype == DType::kFloat32 ? "fp32" :
+                       kernel.output_dtype == DType::kFloat16 ? "fp16" : "bf16";
   return concat_strings(
-      "nvte_grouped_gemm3_", input, "_", input, "_", output, "_acc_fp32_LA_",
+      "nvte_grouped_gemm3_", input, "_", weight, "_", output, "_acc_fp32_LA_",
       kernel.trans_a ? "CM" : "RM", "_LB_", kernel.trans_b ? "CM" : "RM", "_LC_RM_sm",
       kernel.sm_arch, "_tb", tile.tile_m, "x", tile.tile_n, "x", tile.tile_k, "_s", tile.stages,
-      "_C", output, kernel.grouped_tensor ? "_grouped_tensor" : "", tile.n_expand ? "_ne4" : "",
-      kernel.common_k ? concat_strings("_n", kernel.common_n, "k", kernel.common_k) : "");
+      "_C", output, kernel.mx_tma ? "_mx_tma" : "", kernel.dual_m ? "_dual_m" : "",
+      kernel.short_wgrad ? "_short_wgrad" : "", kernel.pack_b_scales ? "_sfb" : "",
+      kernel.vector_mode > 1 ? concat_strings("_vec", kernel.vector_mode) : "",
+      kernel.grouped_tensor ? "_grouped_tensor" : "", tile.n_expand ? "_ne4" : "",
+      kernel.common_m ? concat_strings("_m", kernel.common_m) : "",
+      kernel.common_n ? concat_strings("_n", kernel.common_n, "k", kernel.common_k) : "");
 }
 
 std::string resolve_cutlass_include_dir(bool required = true) {
@@ -114,6 +124,23 @@ const std::string& get_cutlass_include_dir() {
   return cached;
 }
 
+const std::string& v900_include_dir() {
+  static const std::string path = [] {
+    namespace fs = std::filesystem;
+    const auto root = getenv<fs::path>("NVTE_V900_CUTLASS_DIR");
+    const auto overlay = resolve_cutlass_include_dir(false);
+    if (overlay.empty() || !fs::exists(fs::path(overlay) / "nvte/v900.hpp")) return std::string{};
+    for (const auto& p : {root.empty() ? fs::path{} : root / "include",
+                          fs::path(overlay).parent_path() / "cutlass3_v900",
+                          fs::path(string_path_v900_cutlass_include)}) {
+      if (!p.empty() && fs::is_regular_file(p / "ppu/cute/arch/mma_acompute10700.hpp"))
+        return p.string();
+    }
+    return std::string{};
+  }();
+  return path;
+}
+
 // The two FNV-1a seeds and the byte order are part of the on-disk cache key.
 struct CacheDigest {
   uint64_t h0 = 0xcbf29ce484222325ull;
@@ -133,11 +160,10 @@ struct CacheDigest {
   }
 };
 
-std::string compute_rtc_source_digest() {
+std::string compute_rtc_source_digest(const std::filesystem::path& root) {
   namespace fs = std::filesystem;
   CacheDigest digest;
   digest.update(string_code_gemm_rtc_cutlass_grouped_gemm_cu);
-  const fs::path root = get_cutlass_include_dir();
   std::vector<fs::path> headers;
   if (fs::is_directory(root)) {
     for (const auto& entry : fs::recursive_directory_iterator(root)) {
@@ -161,7 +187,7 @@ std::string compute_rtc_source_digest() {
 }
 
 const std::string& get_rtc_source_digest() {
-  static std::string cached = compute_rtc_source_digest();
+  static std::string cached = compute_rtc_source_digest(get_cutlass_include_dir());
   return cached;
 }
 
@@ -216,19 +242,31 @@ std::string read_cubin(const std::filesystem::path& path) {
 
 std::vector<std::string> compiler_options(const KernelConfig& kernel, const TileConfig& tile,
                                           bool line_info) {
-  auto opts = actlize_compiler_options();
+  auto opts = kernel.sm_arch == 90 ? v900_compiler_options() : actlize_compiler_options();
+  const int dtype = is_fp8_dtype(kernel.input_dtype)
+                        ? 2 + int(kernel.input_dtype == DType::kFloat8E5M2) +
+                              2 * int(kernel.weight_dtype == DType::kFloat8E5M2)
+                        : int(kernel.input_dtype == DType::kFloat16);
   opts.insert(
       opts.end(),
       {
           "--std=c++17",
+          kernel.sm_arch == 90 ? "--gpu-architecture=sm_90a" :
           kernel.sm_arch == 80 ? "--gpu-architecture=sm_80a" : "--gpu-architecture=sm_89",
           concat_strings("-DNVTE_GG_TRANS_A=", int(kernel.trans_a)),
           concat_strings("-DNVTE_GG_TRANS_B=", int(kernel.trans_b)),
           concat_strings("-DNVTE_GG_ARCH=", kernel.sm_arch),
-          concat_strings("-DNVTE_GG_DTYPE=", int(kernel.input_dtype == DType::kFloat16)),
+          concat_strings("-DNVTE_GG_DTYPE=", dtype),
+          concat_strings("-DNVTE_GG_MX_TMA=", int(kernel.mx_tma)),
+          concat_strings("-DNVTE_GG_VECTOR_MODE=", kernel.vector_mode),
+          concat_strings("-DNVTE_GG_DUAL_M=", int(kernel.dual_m)),
+          concat_strings("-DNVTE_GG_SHORT_WGRAD=", int(kernel.short_wgrad)),
+          concat_strings("-DNVTE_GG_PACK_B_SCALES=", int(kernel.pack_b_scales)),
           concat_strings("-DNVTE_GG_OUT_FP32=", int(kernel.output_dtype == DType::kFloat32)),
+          concat_strings("-DNVTE_GG_OUT_FP16=", int(kernel.output_dtype == DType::kFloat16)),
           concat_strings("-DNVTE_GG_GROUPED_TENSOR=", int(kernel.grouped_tensor)),
           concat_strings("-DNVTE_GG_N_EXPAND=", tile.n_expand ? 4 : 1),
+          concat_strings("-DNVTE_GG_COMMON_M=", kernel.common_m),
           concat_strings("-DNVTE_GG_COMMON_N=", kernel.common_n),
           concat_strings("-DNVTE_GG_COMMON_K=", kernel.common_k),
           concat_strings("-DNVTE_GG_TILE_M=", tile.tile_m),
@@ -265,6 +303,18 @@ std::string compile_cubin(const std::string& symbol, const std::vector<std::stri
   return cubin;
 }
 }  // namespace
+
+bool v900_headers_available() { return !v900_include_dir().empty(); }
+
+std::vector<std::string> v900_compiler_options() {
+  NVTE_CHECK(v900_headers_available(), "V900 RTC requires btv1.7-libs/cutlass3. "
+             "Set NVTE_V900_CUTLASS_DIR to the checkout root.");
+  const auto cuda_include = cuda::include_directory(true);
+  return {"--no-cache", "-DNDEBUG", "-DCUTE_ARCH_MMA_SM90A_ENABLED",
+          "-DCUTE_ARCH_TMA_SM90_ENABLED",
+          "-I" + v900_include_dir(), "-I" + get_cutlass_include_dir(),
+          "-I" + cuda_include, "-I" + cuda_include + "/cccl"};
+}
 
 std::vector<std::string> actlize_compiler_options() {
   const auto cuda_include = cuda::include_directory(true);
@@ -314,7 +364,9 @@ const CompiledKernel& get_or_compile(int device, const KernelConfig& kernel, con
   const auto key =
       std::make_tuple(device, kernel.sm_arch, kernel.trans_a, kernel.trans_b, kernel.input_dtype,
                       kernel.output_dtype, kernel.grouped_tensor, tile.tile_m, tile.tile_n,
-                      tile.tile_k, tile.stages, tile.n_expand, kernel.common_n, kernel.common_k);
+                      tile.tile_k, tile.stages, tile.n_expand, kernel.common_n, kernel.common_k,
+                      kernel.weight_dtype, kernel.mx_tma, kernel.vector_mode, kernel.dual_m,
+                      kernel.common_m, kernel.short_wgrad, kernel.pack_b_scales);
   static std::map<std::decay_t<decltype(key)>, CompiledKernel> cache;
   static std::mutex cache_mutex;
   auto lookup = [&]() -> const CompiledKernel* {
@@ -340,6 +392,10 @@ const CompiledKernel& get_or_compile(int device, const KernelConfig& kernel, con
   static const bool line_info = getenv<bool>("NVTE_GG_RTC_LINEINFO", false);
   const auto options = compiler_options(kernel, tile, line_info);
   auto disk_key = symbol + "|" + get_rtc_source_digest();
+  if (kernel.sm_arch == 90) {
+    static const auto digest = compute_rtc_source_digest(v900_include_dir());
+    disk_key += "|" + digest;
+  }
   for (const auto& option : options) disk_key += "|" + option;
   const auto path = get_rtc_cache_path(disk_key);
   auto cubin = path.empty() ? std::string{} : read_cubin(path);

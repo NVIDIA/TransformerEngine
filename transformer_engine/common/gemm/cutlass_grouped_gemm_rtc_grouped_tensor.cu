@@ -5,6 +5,7 @@
  ************************************************************************/
 
 #include <climits>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -17,6 +18,7 @@
 #include "cutlass_grouped_gemm_rtc.h"
 #include "cutlass_grouped_gemm_rtc_kernel.h"
 #include "ppu_adaptive_tile.hpp"
+#include "v900_mx_pack.cuh"
 
 namespace transformer_engine {
 namespace grouped_gemm_rtc {
@@ -24,12 +26,16 @@ namespace {
 using cutlass::gemm::kernel::NativeControl;
 using cutlass::gemm::kernel::NativeExpert;
 using cutlass::gemm::kernel::NativeParams;
+using cutlass::gemm::kernel::ScalePair;
+using cutlass::gemm::kernel::V900Params;
 
 struct NativeStorage {
   void* base;
   uint64_t capacity;  // elements
   const int64_t *first, *last, *offsets;
   int64_t common_first, common_last;
+  const void* scale = nullptr;
+  uint64_t scale_bytes = 0;
 };
 
 struct DiscreteOperands {
@@ -41,10 +47,16 @@ struct NativeSetup {
   NativeStorage a, b, c, d;
   const NativeStorage *b_list, *c_list, *d_list;
   NativeExpert* experts;
+  ScalePair* scales;
+  uint64_t pack;
+  bool mx_tma, pack_b_scales;
   NativeControl* control;
   const float *alpha, *beta;
   int groups, scalar_count, ta, tb, output_bytes, sms, tile_m_shift, tile_n_shift;
   bool has_c, packed_in_place, ne4;
+  // V900 uses two descriptor templates for the whole launch. Each lane
+  // specializes its own copies using GPU-resident expert dimensions.
+  uint32_t maps[2][32];
 };
 
 __device__ __forceinline__ void require_metadata(bool valid) {
@@ -125,15 +137,30 @@ const int64_t* checked_metadata(const SimpleTensor& tensor, size_t count, int de
   return static_cast<const int64_t*>(tensor.dptr);
 }
 
-NativeStorage grouped_storage(const GroupedTensor* tensor, DType dtype, size_t groups, int device) {
+template <class T>
+void mx_scales(NativeStorage& s, const T& tensor, bool column, int device) {
+  const auto& sf = column ? tensor.columnwise_scale_inv : tensor.scale_inv;
+  NVTE_CHECK(tensor.scaling_mode == NVTE_MXFP8_1D_SCALING && tensor.with_gemm_swizzled_scales &&
+                 (!s.capacity || sf.dptr) && sf.dtype == DType::kFloat8E8M0,
+             "V900 grouped MXFP8 requires swizzled E8M0 scales for the selected layout");
+  check_device_pointer(sf.dptr, device, 4);
+  s.scale = sf.dptr;
+  s.scale_bytes = sf.numel();
+}
+
+NativeStorage grouped_storage(const GroupedTensor* tensor, DType dtype, size_t groups, int device,
+                              bool column = false) {
   if (!tensor) return {};
+  const auto& data = column ? tensor->columnwise_data : tensor->data;
+  const bool mx = is_fp8_dtype(dtype);
   NVTE_CHECK(tensor->num_tensors == groups && tensor->logical_shape.ndim == 2 &&
-                 tensor->data.dtype == dtype && tensor->data.shape.size() == 1 &&
-                 !tensor->scale_inv.dptr && !tensor->columnwise_scale_inv.dptr,
-             "native grouped GEMM requires rank-1 unquantized grouped storage");
+                 data.dtype == dtype && data.shape.size() == 1 &&
+                 (mx || (!tensor->scale_inv.dptr && !tensor->columnwise_scale_inv.dptr)),
+             "native grouped GEMM requires matching rank-1 grouped storage");
   NativeStorage result{};
-  result.base = tensor->data.dptr;
-  result.capacity = tensor->data.numel();
+  result.base = data.dptr;
+  result.capacity = data.numel();
+  if (mx) mx_scales(result, *tensor, column, device);
   check_device_pointer(result.base, device);
   result.first = checked_metadata(tensor->first_dims, groups, device);
   result.last = checked_metadata(tensor->last_dims, groups, device);
@@ -166,22 +193,114 @@ std::pair<int64_t, int64_t> average_shape(const GroupedTensor& t) {
 }
 
 constexpr int kMetadataThreads = 32;
+
+#if defined(__HGGCCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+__device__ void make_expert_map(uint32_t* dst, const uint32_t* prototype, MatrixSlice slice,
+                                int bytes) {
+  __shared__ __align__(128) uint32_t descriptors[kMetadataThreads][32];
+  auto* map = descriptors[threadIdx.x];
+#pragma unroll
+  for (int j = 0; j < 32; ++j) map[j] = prototype[j];
+  auto sm = static_cast<uint32_t>(__cvta_generic_to_shared(map));
+  const auto stride = uint64_t(slice.cols) * bytes;
+  asm volatile(
+      "tensormap.replace.tile.global_address.shared::cta.b1024.b64 [%0], %1;\n"
+      "tensormap.replace.tile.global_dim.shared::cta.b1024.b32 [%0], 0, %2;\n"
+      "tensormap.replace.tile.global_dim.shared::cta.b1024.b32 [%0], 1, %3;\n"
+      "tensormap.replace.tile.global_stride.shared::cta.b1024.b64 [%0], 0, %4;\n"
+      :: "r"(sm), "l"(slice.ptr), "r"(slice.cols), "r"(slice.rows), "l"(stride) : "memory");
+#pragma unroll
+  for (int j = 0; j < 32; ++j) dst[j] = map[j];
+}
+#endif
+
+// A packed scale allocation is a concatenation of padded 128x4 tiles, even
+// when the data offsets are unpadded. Discrete experts own separate scales.
+__device__ uint64_t scale_slice(const NativeStorage& s, int rows, int k, uint64_t& prefix) {
+  const uint64_t bytes = uint64_t((rows + 127) / 128) * ((k + 127) / 128) * 512;
+  require_metadata(prefix <= s.scale_bytes && bytes <= s.scale_bytes - prefix);
+  const auto ptr = reinterpret_cast<uint64_t>(s.scale) + prefix;
+  prefix += bytes;
+  return ptr;
+}
+
+// Prefix lengths include the preceding warp iterations. All lanes participate,
+// including zero-length slices and the inactive lanes in the final chunk.
+__device__ uint64_t prefix_bytes(uint64_t size, uint64_t& base) {
+  uint64_t sum = size;
+#pragma unroll
+  for (int delta = 1; delta < kMetadataThreads; delta *= 2) {
+    auto prev = __shfl_up_sync(0xffffffff, sum, delta);
+    if (threadIdx.x >= delta) {
+      require_metadata(prev <= UINT64_MAX - sum);
+      sum += prev;
+    }
+  }
+  auto chunk = __shfl_sync(0xffffffff, sum, kMetadataThreads - 1);
+  require_metadata(chunk <= UINT64_MAX - base);
+  auto start = base + (sum - size);
+  base += chunk;
+  return start;
+}
+
 template <bool PackedInPlace>
 __global__ void prepare_native_grouped_metadata(NativeSetup p) {
   auto needs_prefix = [](const NativeStorage& s) { return !s.offsets && (s.first || s.last); };
-  int step = needs_prefix(p.a) || needs_prefix(p.b) || needs_prefix(p.c) || needs_prefix(p.d)
-                 ? 1
-                 : kMetadataThreads;
+  const bool serial = !p.scales && (needs_prefix(p.a) || needs_prefix(p.b) ||
+                                    needs_prefix(p.c) || needs_prefix(p.d));
+  const int step = serial ? 1 : kMetadataThreads;
   int lane = threadIdx.x;
-  uint64_t offsets[4]{};
+  uint64_t offsets[6]{}, prefix[7]{};
+  const int input_bytes = p.scales ? 1 : 2;
   uint64_t total = 0, per_group = 0;
+  int uniform_m = 0, uniform_k = 0, unscaled_full_tiles = 1, unscaled = 1;
+  bool paired = p.mx_tma && p.ta && !p.tb;
+  bool short_wgrad = p.ta && !p.tb;
+  int k512 = 0;
   for (int64_t start = 0; start < p.groups; start += step) {
     int count = int(p.groups - start < step ? p.groups - start : step);
     NativeExpert e{};
+    uint64_t next = p.pack;
+    if (p.scales) {
+      // Ragged columnwise scales have independent padded sizes. Scan them
+      // alongside packed data rather than serializing the tensor-map updates.
+      auto dim = [&](const NativeStorage& s, bool first) -> uint64_t {
+        if (lane >= count) return 0;
+        const auto* dims = first ? s.first : s.last;
+        const int64_t value = dims ? dims[start + lane] :
+                                    (first ? s.common_first : s.common_last);
+        require_metadata(value >= 0 && value <= INT_MAX - 256);
+        return uint64_t(value);
+      };
+      auto scan_data = [&](const NativeStorage& s, int slot) {
+        if (needs_prefix(s))
+          offsets[slot] = prefix_bytes(dim(s, true) * dim(s, false), prefix[slot]);
+      };
+      scan_data(p.a, 0);
+      if (!p.b_list) scan_data(p.b, 1);
+      if (!p.d_list) scan_data(p.d, 2);
+      if (p.has_c && !p.c_list) scan_data(p.c, 3);
+      auto m = dim(p.a, !p.ta), k = dim(p.a, p.ta);
+      uint64_t n = 0;
+      if (p.b_list) {
+        if (lane < count) n = dim(p.b_list[start + lane], p.tb);
+      } else {
+        n = dim(p.b, p.tb);
+      }
+      auto scale_length = [k](uint64_t rows) {
+        return ((rows + 127) / 128) * ((k + 127) / 128) * 512;
+      };
+      offsets[4] = prefix_bytes(scale_length(m), prefix[4]);
+      if (!p.b_list) offsets[5] = prefix_bytes(scale_length(n), prefix[5]);
+      if (p.mx_tma && (p.ta || !p.tb))
+        next += prefix_bytes(((p.ta ? m : 0) + (p.tb ? 0 : n)) * k +
+                                 (p.pack_b_scales ? scale_length(n) : 0),
+                             prefix[6]);
+    }
     if (lane < count) {
       int i = int(start) + lane;
-      auto a = matrix_slice(p.a, nullptr, i, 2, offsets[0]);
-      auto b = matrix_slice(p.b, PackedInPlace ? nullptr : p.b_list, i, 2, offsets[1]);
+      auto a = matrix_slice(p.a, nullptr, i, input_bytes, offsets[0]);
+      auto b = matrix_slice(p.b, PackedInPlace ? nullptr : p.b_list, i, input_bytes, offsets[1]);
       auto d = matrix_slice(p.d, PackedInPlace ? nullptr : p.d_list, i, p.output_bytes, offsets[2]);
       int m = p.ta ? a.cols : a.rows, k = p.ta ? a.rows : a.cols;
       int n = p.tb ? b.rows : b.cols;
@@ -189,6 +308,37 @@ __global__ void prepare_native_grouped_metadata(NativeSetup p) {
       float beta = p.beta[p.scalar_count == 1 ? 0 : i];
       require_metadata(k == (p.tb ? b.cols : b.rows) && d.rows == m && d.cols == n);
       require_metadata(!m || !n || !k || (a.cols % 8 == 0 && b.cols % 8 == 0));
+#if defined(__HGGCCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+      if ((!p.scales || p.mx_tma) && m && n && k) {
+        auto* map = reinterpret_cast<uint32_t*>(p.experts + p.groups) + i * 64;
+        auto ma = a, mb = b;
+        if (p.mx_tma) {
+          if (p.ta) {
+            ma = {next, m, k};
+            next += uint64_t(m) * k;
+          }
+          if (!p.tb) {
+            mb = {next, n, k};
+            next += uint64_t(n) * k;
+          }
+          p.scales[p.groups + i] = {ma.ptr, mb.ptr};
+        }
+        make_expert_map(map, p.maps[0], ma, input_bytes);
+        make_expert_map(map + 32, p.maps[1], mb, input_bytes);
+      }
+#endif
+      if (p.scales) {
+        require_metadata(!m || !n || !k || (k % 32 == 0 && a.cols % 16 == 0 && b.cols % 16 == 0));
+        if (p.b_list) offsets[5] = 0;
+        p.scales[i] = {scale_slice(p.a, m, k, offsets[4]),
+                       scale_slice(p.b_list ? p.b_list[i] : p.b, n, k, offsets[5])};
+        if (p.pack_b_scales && m && n && k) {
+          // The B tensor map already records its transpose destination.
+          // Reuse that pointer slot for the scale source during packing.
+          p.scales[p.groups + i].b = p.scales[i].b;
+          p.scales[i].b = next;
+        }
+      }
       uint64_t cptr = 0;
       if constexpr (PackedInPlace) {
         cptr = d.ptr;
@@ -209,10 +359,32 @@ __global__ void prepare_native_grouped_metadata(NativeSetup p) {
       e = {a.ptr, b.ptr, cptr, d.ptr, tiles, m, n, k, columns, alpha, beta};
     }
     constexpr unsigned mask = 0xffffffff;
+#if defined(__HGGCCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    // A common tile count alone cannot distinguish partial last panels.
+    // Check every group, including later chunks, without a host readback.
+    if (start == 0) {
+      uniform_m = __shfl_sync(mask, e.m, 0);
+      uniform_k = __shfl_sync(mask, e.k, 0);
+    }
+    if (!__all_sync(mask, lane >= count || e.m == uniform_m)) uniform_m = 0;
+    if (!__all_sync(mask, lane >= count || e.k == uniform_k)) uniform_k = 0;
+    // Validate each expert on every replay. A mean reduction of 256 could
+    // also describe a mix of partial panels or a group with zero rows.
+    if (paired) {
+      paired = __all_sync(mask, lane >= count || e.k == 256 || e.k == 512);
+      k512 += __popc(__ballot_sync(mask, lane < count && e.k == 512));
+    }
+    if (short_wgrad)
+      short_wgrad = __all_sync(mask, lane >= count || (e.k > 0 && e.k <= 128));
+    const bool full = (e.m & ((1 << p.tile_m_shift) - 1)) == 0;
+    const bool unit = e.alpha == 1.f && e.beta == 0.f;
+    if (!__all_sync(mask, lane >= count || (full && unit))) unscaled_full_tiles = 0;
+    if (!__all_sync(mask, lane >= count || unit)) unscaled = 0;
+#endif
     if (start == 0) per_group = __shfl_sync(mask, e.end, 0);
     if (!__all_sync(mask, lane >= count || e.end == per_group)) per_group = 0;
-      // A chunk contains at most 32 experts with 32-bit extents and tiles >= 128.
-      // Its inclusive sum fits in 64 bits; check the carry between chunks.
+    // A chunk contains at most 32 experts with 32-bit extents and tiles >= 128.
+    // Its inclusive sum fits in 64 bits. Check the carry between chunks.
 #pragma unroll
     for (int delta = 1; delta < kMetadataThreads; delta *= 2) {
       uint64_t prior = __shfl_up_sync(mask, e.end, delta);
@@ -234,8 +406,8 @@ __global__ void prepare_native_grouped_metadata(NativeSetup p) {
       for (int j = 0; j < p.groups; ++j) {
         auto other = p.experts[j];
         uint64_t other_bytes = uint64_t(other.m) * other.n * p.output_bytes;
-        require_metadata(disjoint_ranges(e.d, bytes, other.a, uint64_t(other.m) * other.k * 2) &&
-                         disjoint_ranges(e.d, bytes, other.b, uint64_t(other.n) * other.k * 2));
+        require_metadata(disjoint_ranges(e.d, bytes, other.a, uint64_t(other.m) * other.k * input_bytes) &&
+                         disjoint_ranges(e.d, bytes, other.b, uint64_t(other.n) * other.k * input_bytes));
         if (i != j) {
           require_metadata(disjoint_ranges(e.d, bytes, other.d, other_bytes));
           require_metadata(other.beta == 0 || disjoint_ranges(e.d, bytes, other.c, other_bytes));
@@ -243,7 +415,9 @@ __global__ void prepare_native_grouped_metadata(NativeSetup p) {
       }
     }
   }
-  if (lane == 0) *p.control = {total, per_group};
+  if (lane == 0)
+    *p.control = {total, per_group, uniform_m, uniform_k, unscaled_full_tiles,
+                  paired && k512 <= p.groups / 4, unscaled, short_wgrad};
 }
 
 // These are the geometries used by the native BF16 backend. Reuse the
@@ -366,7 +540,10 @@ void launch_native(NativeSetup setup, TileConfig cfg, int64_t sum_m, cudaStream_
 }  // namespace
 }  // namespace grouped_gemm_rtc
 
-bool native_grouped_gemm_supported_device() { return cuda::sm_arch() == 89; }
+bool native_grouped_gemm_supported_device() {
+  return cuda::sm_arch() == 89 ||
+         (cuda::sm_arch() == 90 && is_ppu_device() && grouped_gemm_rtc::v900_headers_available());
+}
 
 bool rtc::mega_moe_grouped_forward_supported() {
 #ifdef __HGGCCC__
@@ -380,11 +557,13 @@ bool rtc::mega_moe_grouped_forward_supported() {
 size_t native_grouped_gemm_workspace_size(size_t groups) {
   using namespace grouped_gemm_rtc;
   NVTE_CHECK(
-      groups <= size_t(INT_MAX) && groups <= (std::numeric_limits<size_t>::max() - 512) /
-                                                 (sizeof(NativeExpert) + 3 * sizeof(NativeStorage)),
+      groups <= size_t(INT_MAX) && groups <= (std::numeric_limits<size_t>::max() - 768) /
+                   (sizeof(NativeExpert) + 2 * sizeof(CUtensorMap) + 2 * sizeof(ScalePair) +
+                    3 * sizeof(NativeStorage)),
       "native grouped GEMM workspace size overflow");
   return DIVUP_TO_MULTIPLE(sizeof(NativeControl), size_t(128)) +
          DIVUP_TO_MULTIPLE(groups * sizeof(NativeExpert), size_t(128)) +
+         2 * groups * (sizeof(CUtensorMap) + sizeof(ScalePair)) +
          3 * DIVUP_TO_MULTIPLE(groups * sizeof(NativeStorage), size_t(128));
 }
 
@@ -397,7 +576,10 @@ bool try_native_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGr
   using namespace grouped_gemm_rtc;
   if (!native_grouped_gemm_supported_device()) return false;
   const auto* b = convertNVTEGroupedTensorCheck(B);
-  if (b->dtype() != DType::kBFloat16 || b->scale_inv.dptr || b->columnwise_scale_inv.dptr)
+  const bool v900 = cuda::sm_arch() == 90;
+  const bool mx = v900 && b->scaling_mode == NVTE_MXFP8_1D_SCALING &&
+                  is_fp8_dtype(b->dtype());
+  if (!mx && (b->dtype() != DType::kBFloat16 || b->scale_inv.dptr || b->columnwise_scale_inv.dptr))
     return false;
   NVTE_CHECK(transa == 0 || transa == 1, "native grouped GEMM invalid transa");
   NVTE_CHECK(transb == 0 || transb == 1, "native grouped GEMM invalid transb");
@@ -412,11 +594,17 @@ bool try_native_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGr
   NVTE_CHECK((d && !D_list) || (!d && D_list && num_d == groups),
              "native grouped GEMM invalid D descriptor");
   const auto output_dtype = d ? d->dtype() : convertNVTETensorCheck(D_list[0])->dtype();
-  if (output_dtype != DType::kBFloat16 && output_dtype != DType::kFloat32) return false;
+  if (output_dtype != DType::kBFloat16 && output_dtype != DType::kFloat32 &&
+      !(mx && output_dtype == DType::kFloat16))
+    return false;
   const int device = cuda::current_device();
   NativeSetup setup{};
-  setup.a = grouped_storage(b, DType::kBFloat16, groups, device);
-  setup.b = grouped_storage(a, DType::kBFloat16, groups, device);
+  const auto input_dtype = b->dtype();
+  const auto weight_dtype = a ? a->dtype() : convertNVTETensorCheck(A_list[0])->dtype();
+  if (mx ? !is_fp8_dtype(weight_dtype) : weight_dtype != input_dtype) return false;
+  const int input_bytes = mx ? 1 : 2;
+  setup.a = grouped_storage(b, input_dtype, groups, device, mx && transb);
+  setup.b = grouped_storage(a, weight_dtype, groups, device, mx && !transa);
   setup.d = grouped_storage(d, output_dtype, groups, device);
   setup.c = c == d ? setup.d : grouped_storage(c, output_dtype, groups, device);
   setup.has_c = c != nullptr || C_list != nullptr;
@@ -450,11 +638,11 @@ bool try_native_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGr
     return byte_range(storage.base, storage.capacity, element_bytes);
   };
   auto wrange = byte_range(ws->data.dptr, bytes, 1);
-  for (auto r : {range(setup.a, 2), range(setup.b, 2), range(setup.c, setup.output_bytes),
+  for (auto r : {range(setup.a, input_bytes), range(setup.b, input_bytes), range(setup.c, setup.output_bytes),
                  range(setup.d, setup.output_bytes)})
     NVTE_CHECK(disjoint(wrange, r), "native grouped GEMM workspace overlaps storage");
   auto drange = range(setup.d, setup.output_bytes);
-  NVTE_CHECK(disjoint(drange, range(setup.a, 2)) && disjoint(drange, range(setup.b, 2)),
+  NVTE_CHECK(disjoint(drange, range(setup.a, input_bytes)) && disjoint(drange, range(setup.b, input_bytes)),
              "native grouped GEMM D overlaps input storage");
   auto crange = range(setup.c, setup.output_bytes);
   NVTE_CHECK(crange == drange || disjoint(crange, drange),
@@ -469,6 +657,10 @@ bool try_native_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGr
         check(t->first_dims, 8);
         check(t->last_dims, 8);
         check(t->tensor_offsets, 8);
+        if (mx) {
+          check(t->scale_inv, 1);
+          check(t->columnwise_scale_inv, 1);
+        }
       }
     }
     check(at->data, 4);
@@ -489,6 +681,11 @@ bool try_native_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGr
   memory += DIVUP_TO_MULTIPLE(sizeof(NativeControl), size_t(128));
   setup.experts = reinterpret_cast<NativeExpert*>(memory);
   memory += DIVUP_TO_MULTIPLE(groups * sizeof(NativeExpert), size_t(128));
+  if (v900) memory += 2 * groups * sizeof(CUtensorMap);
+  if (mx) {
+    setup.scales = reinterpret_cast<ScalePair*>(memory);
+    memory += 2 * groups * sizeof(ScalePair);
+  }
   DiscreteOperands lists{reinterpret_cast<NativeStorage*>(memory), {}};
   lists.host.reserve(groups * ((A_list != nullptr) + (C_list != nullptr) + (D_list != nullptr)));
   int64_t discrete_rows = 0, discrete_cols = 0;
@@ -497,19 +694,26 @@ bool try_native_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGr
     const auto* result = lists.device + lists.host.size();
     for (size_t i = 0; i < groups; ++i) {
       const auto* t = convertNVTETensorCheck(tensors[i]);
-      NVTE_CHECK(t->dtype() == dtype && t->data.shape.size() == 2 &&
-                     t->data.shape[0] <= size_t(INT_MAX - 256) &&
-                     t->data.shape[1] <= size_t(INT_MAX - 256),
+      const bool column = mx && tensors == A_list && !transa;
+      const auto& data = column ? t->columnwise_data : t->data;
+      NVTE_CHECK(data.dtype == dtype && data.shape.size() == 2 &&
+                     data.shape[0] <= size_t(INT_MAX - 256) &&
+                     data.shape[1] <= size_t(INT_MAX - 256),
                  "native grouped GEMM discrete tensors require uniform dtype and rank 2");
-      check_device_pointer(t->data.dptr, device);
-      NativeStorage s{t->data.dptr,
-                      t->numel(),
+      check_device_pointer(data.dptr, device);
+      NativeStorage s{data.dptr,
+                      data.numel(),
                       nullptr,
                       nullptr,
                       nullptr,
-                      int64_t(t->data.shape[0]),
-                      int64_t(t->data.shape[1])};
-      auto r = range(s, dtype == DType::kBFloat16 ? 2 : setup.output_bytes);
+                      int64_t(data.shape[0]),
+                      int64_t(data.shape[1])};
+      if (mx && tensors == A_list) {
+        mx_scales(s, *t, column, device);
+        auto sf = byte_range(s.scale, s.scale_bytes, 1);
+        NVTE_CHECK(disjoint(wrange, sf) && disjoint(drange, sf), "Overlapping discrete MX scales");
+      }
+      auto r = range(s, tensors == A_list ? input_bytes : setup.output_bytes);
       NVTE_CHECK(disjoint(wrange, r), "native grouped GEMM workspace overlaps discrete storage");
       if (tensors == A_list) {
         NVTE_CHECK(disjoint(drange, r), "native grouped GEMM D overlaps discrete input");
@@ -521,7 +725,7 @@ bool try_native_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGr
     }
     return result;
   };
-  setup.b_list = describe_discrete(A_list, DType::kBFloat16);
+  setup.b_list = describe_discrete(A_list, weight_dtype);
   if (A_list) {
     // Independently allocated weights can still prove a shared N/K on the host.
     const auto& first = lists.host.front();
@@ -544,7 +748,141 @@ bool try_native_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGr
   const int m = dimension(transb ? b_cols : b_rows);
   const int n = dimension(transa ? a_rows : a_cols);
   const int k = dimension(transa ? a_cols : a_rows);
-  TileConfig chosen = select_grouped_tile(m, n, k, int(groups), transa, transb, 89, setup.sms);
+  TileConfig chosen = select_grouped_tile(m, n, k, int(groups), transa, transb, v900 ? 90 : 89,
+                                          setup.sms, v900 && !mx);
+  if (v900) {
+    V900Packing pack(stream);
+    if (mx && input_dtype == DType::kFloat8E4M3 && weight_dtype == DType::kFloat8E4M3) {
+      size_t bytes = transb ? setup.a.capacity : 0;
+      auto aligned = [](const NativeStorage& s) {
+        return reinterpret_cast<uintptr_t>(s.scale) % 16 == 0;
+      };
+      bool can_pack = aligned(setup.a);
+      // Only amortize scale conversion across many M tiles. Keep the
+      // original TMA path available if the extra workspace does not fit.
+      const bool reorder_b = !transa && ((m >= 4096 && n <= 1024 && k >= 4096 && k % 256 == 0) ||
+                                         (m >= 1024 && k == 512));
+      size_t scale_bytes = 0;
+      for (size_t i = 0; i < (A_list ? groups : 1); ++i) {
+        const auto& s = A_list ? lists.host[i] : setup.b;
+        can_pack &= aligned(s);
+        if (!transa) {
+          NVTE_CHECK(s.capacity <= SIZE_MAX - bytes, "MXFP8 packing size overflow");
+          bytes += s.capacity;
+          if (reorder_b) {
+            NVTE_CHECK(s.scale_bytes <= SIZE_MAX - scale_bytes, "MXFP8 scale size overflow");
+            scale_bytes += s.scale_bytes;
+          }
+        }
+      }
+      if (can_pack && scale_bytes && scale_bytes <= SIZE_MAX - bytes) {
+        // Keep large NN/NT scratch sizes in reusable bins. On V900, adding
+        // just a few scale panels to an aligned transpose allocation can
+        // stall the training stream even if the GEMM never reads them.
+        constexpr size_t bin = 8ULL << 20;
+        const size_t required = bytes + scale_bytes;
+        size_t request = required;
+        if (bytes >= bin && required <= SIZE_MAX - (bin - 1))
+          request = (required + bin - 1) & ~(bin - 1);
+        setup.pack_b_scales = pack.reserve(request) ||
+                              (request != required && pack.reserve(required));
+      }
+      setup.mx_tma = setup.pack_b_scales || (can_pack && pack.reserve(bytes));
+      setup.pack = reinterpret_cast<uint64_t>(pack.data);
+    }
+    const bool tma = !mx || setup.mx_tma;
+    tune_v900_tile(chosen, m, n, k, mx, tma);
+    if (tma) {
+      alignas(64) CUtensorMap map{};
+      static_assert(sizeof(map) == sizeof(setup.maps[0]));
+      const SimpleTensor placeholder(ws->data.dptr, {256, 256}, mx ? DType::kByte : DType::kBFloat16);
+      for (int operand = 0; operand < 2; ++operand) {
+        const int rows = operand ? (mx || transa ? chosen.tile_n : 64)
+                                 : (!mx && transb ? 64 : chosen.tile_m);
+        create_2D_tensor_map(map, placeholder, 256, 256, rows, mx ? 128 : 64, 256, 0, mx ? 8 : 16,
+                             CU_TENSOR_MAP_SWIZZLE_128B);
+        std::memcpy(setup.maps[operand], &map, sizeof(map));
+      }
+    }
+    KernelConfig kernel{90, bool(transb), bool(transa), input_dtype, output_dtype, true};
+    if (mx) kernel.weight_dtype = weight_dtype;
+    kernel.mx_tma = setup.mx_tma;
+    const int64_t uniform_n = transa ? setup.b.common_first : setup.b.common_last;
+    const int64_t uniform_m = transb ? setup.a.common_last : setup.a.common_first;
+    if (tma && output_dtype == DType::kBFloat16 && uniform_n > 0 &&
+        uniform_n % chosen.tile_n == 0) {
+      kernel.vector_mode = uniform_m > 0 && uniform_m % chosen.tile_m == 0 ? 3 : 2;
+    }
+    kernel.dual_m = v900_dual_m(chosen, tma, kernel.vector_mode);
+    const int64_t uniform_k = transb ? setup.a.common_first : setup.a.common_last;
+    if (kernel.dual_m && uniform_n > 0) {
+      const bool fixed_grid = kernel.vector_mode == 3;
+      if (uniform_k > 0 && ((fixed_grid && uniform_k <= 1024) ||
+                            (mx && (uniform_k <= 512 || uniform_k >= 4096))))
+        kernel.common_k = int(uniform_k);
+      if (fixed_grid && (kernel.common_k || kernel.trans_a)) kernel.common_m = int(uniform_m);
+      // With device-resident routes a candidate M (fwd/dgrad) or K
+      // (wgrad) is only a hint. Gate it on the setup kernel's exact
+      // reductions on each invocation, including CUDA graph replays.
+      if (!fixed_grid && groups >= (mx ? 4 : 8) && uniform_k > 0 &&
+          (uniform_k <= 1024 || (mx && uniform_k >= 4096)) && m % chosen.tile_m == 0) {
+        kernel.common_m = m;
+        kernel.common_k = int(uniform_k);
+      }
+      if (mx && fixed_grid && kernel.trans_a && !uniform_k && k >= 4096 && k % 1024 == 0)
+        kernel.common_k = k;
+      if (kernel.common_m || kernel.common_k) kernel.common_n = int(uniform_n);
+      // K here can be the mean. Check every actual reduction in setup, even
+      // when the same kernel is reused with a different set of expert sizes.
+      kernel.short_wgrad = kernel.trans_a && !kernel.trans_b && fixed_grid &&
+                           kernel.common_m && chosen.stages == 4 && k > 0 && k <= 128 &&
+                           (mx || input_dtype == DType::kBFloat16) &&
+                           uint64_t(kernel.common_m / chosen.tile_m) *
+                               (kernel.common_n / chosen.tile_n) <= INT_MAX;
+    }
+    setup.pack_b_scales = setup.pack_b_scales && kernel.dual_m && kernel.common_m &&
+                          kernel.common_k && !kernel.short_wgrad;
+    kernel.pack_b_scales = setup.pack_b_scales;
+    // The average selects a candidate only. The kernel verifies the exact
+    // per-group tile count on the device before using direct addressing.
+    bool wide_store = v900_widen_short_wgrad(kernel, chosen);
+    if (kernel.vector_mode >= 2 && chosen.tile_m == 128 && groups >= 8 && m <= 128) {
+      if (input_dtype == DType::kBFloat16 && chosen.tile_n == 256 &&
+          uniform_k > 0 && uniform_k <= 1024 && uniform_k % 64 == 0) {
+        kernel.common_k = int(uniform_k);
+        wide_store = true;
+      } else if (kernel.mx_tma && chosen.tile_n == 256 && chosen.stages == 4) {
+        wide_store = true;
+      }
+      // Use the same checked schedule for one full panel as for a partial
+      // panel. The device still verifies per_group and the coefficients.
+      if (wide_store) kernel.vector_mode = 2;
+      if (kernel.vector_mode == 2) kernel.common_n = int(uniform_n);
+    }
+    const int smem = v900_smem(chosen, mx, tma, kernel.dual_m, wide_store);
+    const auto& compiled = get_or_compile(device, kernel, chosen, smem);
+    setup.tile_m_shift = cutlass::find_log2(chosen.tile_m);
+    setup.tile_n_shift = cutlass::find_log2(chosen.tile_n);
+    WorkspaceGuard guard(device, &workspace_setup, 1);
+    if (!lists.host.empty())
+      NVTE_CHECK_CUDA(cudaMemcpyAsync(lists.device, lists.host.data(),
+                                      lists.host.size() * sizeof(NativeStorage),
+                                      cudaMemcpyHostToDevice, stream));
+    prepare_native_grouped_metadata<false><<<1, kMetadataThreads, 0, stream>>>(setup);
+    NVTE_CHECK_CUDA(cudaGetLastError());
+    if (setup.mx_tma)
+      pack_v900_mx(setup.experts, setup.scales, setup.groups, transb, transa, setup.sms, stream,
+                   setup.pack_b_scales);
+    V900Params params{setup.experts, setup.scales, setup.groups, setup.control};
+    void* args[] = {&params};
+    const uint64_t tasks = groups * uint64_t(DIVUP(m, chosen.tile_m)) * DIVUP(n, chosen.tile_n);
+    const int blocks = v900_grid(setup.sms, tasks, tma, kernel.dual_m, m, n, k, mx,
+                                 kernel.short_wgrad);
+    NVTE_CALL_CHECK_CUDA_DRIVER(cuLaunchKernel, compiled.function, blocks, 1, 1,
+                                v900_threads(chosen, tma, kernel.dual_m), 1, 1, compiled.smem_size,
+                                static_cast<CUstream>(stream), args, nullptr);
+    return true;
+  }
   if (!transb && ne4_shape(m, n, k)) {
     select_n_expand(chosen, uint64_t(groups) * (m / 256) * (n / 1024), setup.sms);
   }

@@ -40,6 +40,7 @@ from ...utils import (
     clear_tensor_data,
     devices_match,
     get_device_compute_capability,
+    is_grouped_rtc_ppu,
     warn_if_single_grouped_param,
     round_up_to_nearest_multiple,
 )
@@ -1002,7 +1003,7 @@ class GroupedLinear(BasicOperation):
         # the GEMM implementation. Keep the existing graph-safe support otherwise.
         packed_weights_supported = (
             self.single_grouped_weight
-            and torch.cuda.get_device_capability(device) == (8, 9)
+            and is_grouped_rtc_ppu(device)
             and dtype == torch.bfloat16
             and self.in_features % 8 == 0
             and self.out_features % 8 == 0
@@ -1028,6 +1029,10 @@ class GroupedLinear(BasicOperation):
             dtype=dtype,
             single_grouped_weight=self.single_grouped_weight,
         )
+        # The V900 RTC path requires 16-byte aligned rows in both forward and backward.
+        if (is_grouped_rtc_ppu(device) and dtype == torch.bfloat16
+                and (self.in_features % 8 or self.out_features % 8)):
+            use_grouped_tensor_path = False
 
         if use_grouped_tensor_path:
             out, tensors_to_save = self._fuser_forward_grouped_tensor(
