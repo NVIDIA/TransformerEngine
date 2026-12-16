@@ -1060,6 +1060,85 @@ def test_graphed_delayed_wgrad_accumulates_microbatches(with_order, set_to_none,
         reset_graphs(graphed)
 
 
+@pytest.mark.parametrize(
+    "module_cls,size,recipe_factory",
+    (
+        (LayerNormLinear, 64, None),
+        (Linear, 64, recipe.Float8CurrentScaling),
+        (LayerNormMLP, 128, recipe.Float8BlockScaling),
+    ),
+)
+@pytest.mark.parametrize(
+    "replay_mode",
+    ("whole_reverse_dw", "whole_forward_dw", "split_interleaved_dw"),
+)
+def test_graphed_delayed_wgrad_multi_module_replay_orders(module_cls, size, recipe_factory, replay_mode):
+    """Multi-module delayed-wgrad graphs without _order match eager across replay orders."""
+    if recipe_factory is recipe.Float8CurrentScaling and not fp8_available:
+        pytest.skip("FP8 is not supported on this GPU.")
+    if recipe_factory is recipe.Float8BlockScaling and not fp8_block_scaling_available:
+        pytest.skip("FP8 block scaling is not supported on this GPU.")
+
+    reset_rng_states()
+    torch.manual_seed(0)
+    fp8_recipe = recipe_factory() if recipe_factory is not None else None
+    graph_layers = [
+        module_cls(size, size, bias=False, params_dtype=torch.float32, delay_wgrad_compute=True)
+        for _ in range(2)
+    ]
+    eager_layers = [
+        module_cls(size, size, bias=False, params_dtype=torch.float32, delay_wgrad_compute=True)
+        for _ in range(2)
+    ]
+    for graph_layer, eager_layer in zip(graph_layers, eager_layers):
+        eager_layer.load_state_dict(graph_layer.state_dict())
+
+    graphed = make_graphed_callables(
+        tuple(graph_layers),
+        tuple((torch.ones(128, size, device="cuda", requires_grad=True),) for _ in range(2)),
+        enabled=fp8_recipe is not None,
+        recipe=fp8_recipe,
+    )
+    try:
+        for layer in graph_layers + eager_layers:
+            layer.zero_grad(set_to_none=True)
+
+        x = torch.randint(-2, 3, (128, size), device="cuda").float() / 4
+        dy = torch.randint(-2, 3, (128, size), device="cuda").float() / 4
+
+        x_eager = x.clone().requires_grad_()
+        with autocast(enabled=fp8_recipe is not None, recipe=fp8_recipe):
+            y_eager = eager_layers[1](eager_layers[0](x_eager))
+        y_eager.backward(dy)
+        eager_layers[1].backward_dw()
+        eager_layers[0].backward_dw()
+
+        x_graph = x.clone().requires_grad_()
+        if replay_mode == "split_interleaved_dw":
+            with autocast(enabled=fp8_recipe is not None, recipe=fp8_recipe):
+                y0 = graphed[0](x_graph)
+                y0_detached = y0.detach().requires_grad_()
+                y1 = graphed[1](y0_detached)
+            y1.backward(dy)
+            graphed[1].backward_dw()
+            y0.backward(y0_detached.grad)
+            graphed[0].backward_dw()
+        else:
+            with autocast(enabled=fp8_recipe is not None, recipe=fp8_recipe):
+                y_graph = graphed[1](graphed[0](x_graph))
+            y_graph.backward(dy)
+            dw_order = (1, 0) if replay_mode == "whole_reverse_dw" else (0, 1)
+            for idx in dw_order:
+                graphed[idx].backward_dw()
+
+        torch.testing.assert_close(x_graph.grad, x_eager.grad, rtol=0, atol=0)
+        for graph_layer, eager_layer in zip(graph_layers, eager_layers):
+            for graph_param, eager_param in zip(graph_layer.parameters(), eager_layer.parameters()):
+                torch.testing.assert_close(graph_param.grad, eager_param.grad, rtol=0, atol=0)
+    finally:
+        reset_graphs(graphed)
+
+
 @pytest.mark.parametrize("with_order", (False, True))
 def test_graphed_delayed_wgrad_preserves_main_grad(with_order):
     """Fused accumulation continues to write main_grad across optimizer boundaries."""
