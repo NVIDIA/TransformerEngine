@@ -1042,37 +1042,25 @@ void multi_tensor_adam_capturable_master_cuda(int chunk_size, Tensor noop_flag,
 
 namespace sr = transformer_engine::stochastic_rounding;
 
-__device__ __forceinline__ void adam_update_vec4(MATH_T (&r_g)[ILP], MATH_T (&r_p)[ILP],
-                                                 MATH_T (&r_m)[ILP], MATH_T (&r_v)[ILP],
+__device__ __forceinline__ void adam_update_elem(MATH_T g, MATH_T &p, MATH_T &m, MATH_T &v,
                                                  const float beta1, const float beta2,
                                                  const float beta1_correction,
                                                  const float beta2_correction, const float epsilon,
                                                  const float lr, const adamMode_t mode,
                                                  const float decay) {
   if (mode == ADAM_MODE_0) {  // L2 regularization
-#pragma unroll
-    for (int ii = 0; ii < ILP; ii++) {
-      r_g[ii] = r_g[ii] + (decay * r_p[ii]);
-      r_m[ii] = beta1 * r_m[ii] + (1 - beta1) * r_g[ii];
-      r_v[ii] = beta2 * r_v[ii] + (1 - beta2) * r_g[ii] * r_g[ii];
-      const MATH_T next_m_unbiased = r_m[ii] / beta1_correction;
-      const MATH_T next_v_unbiased = r_v[ii] / beta2_correction;
-      const MATH_T denom = sqrtf(next_v_unbiased) + epsilon;
-      const MATH_T update = next_m_unbiased / denom;
-      r_p[ii] = r_p[ii] - (lr * update);
-    }
-  } else {  // ADAM_MODE_1: decoupled weight decay (AdamW)
-#pragma unroll
-    for (int ii = 0; ii < ILP; ii++) {
-      r_m[ii] = beta1 * r_m[ii] + (1 - beta1) * r_g[ii];
-      r_v[ii] = beta2 * r_v[ii] + (1 - beta2) * r_g[ii] * r_g[ii];
-      const MATH_T next_m_unbiased = r_m[ii] / beta1_correction;
-      const MATH_T next_v_unbiased = r_v[ii] / beta2_correction;
-      const MATH_T denom = sqrtf(next_v_unbiased) + epsilon;
-      const MATH_T update = (next_m_unbiased / denom) + (decay * r_p[ii]);
-      r_p[ii] = r_p[ii] - (lr * update);
-    }
+    g = g + (decay * p);
   }
+  m = beta1 * m + (1 - beta1) * g;
+  v = beta2 * v + (1 - beta2) * g * g;
+  const MATH_T next_m_unbiased = m / beta1_correction;
+  const MATH_T next_v_unbiased = v / beta2_correction;
+  const MATH_T denom = sqrtf(next_v_unbiased) + epsilon;
+  MATH_T update = next_m_unbiased / denom;
+  if (mode == ADAM_MODE_1) {  // Decoupled weight decay (AdamW)
+    update = update + (decay * p);
+  }
+  p = p - (lr * update);
 }
 
 template <bool CAPTURABLE>
@@ -1192,130 +1180,136 @@ struct AdamStochasticRoundingFunctor {
     if (vec_aligned) {
       for (; i_start + tile_stride <= limit; i_start += tile_stride) {
         const index_t i_base = i_start + static_cast<index_t>(threadIdx.x) * ILP;
-        MathVec r_g, r_p, r_m, r_v;
-        {
-          GradVec g_vec;
-          g_vec.load_from(g + i_base);
-          g_vec.to(r_g);
-        }
-        if constexpr (CAPTURABLE) {
-          if (write_unscaled_grads) {
-#pragma unroll
-            for (int ii = 0; ii < ILP; ii++) r_g.data.elt[ii] *= inv_scale;
-            GradVec g_out;
-            r_g.to(g_out);
-            g_out.store_to(g + i_base);
-          }
-        }
-        {
-          MomentVec m_vec, v_vec;
-          m_vec.load_from(m + i_base);
-          m_vec.to(r_m);
-          v_vec.load_from(v + i_base);
-          v_vec.to(r_v);
-        }
+        GradVec g_vec;
+        MomentVec m_vec, v_vec;
+        g_vec.load_from(g + i_base);
+        m_vec.load_from(m + i_base);
+        v_vec.load_from(v + i_base);
 
         if constexpr (STORE_REMAINDERS) {
           RemVec local_p, local_rem;
           local_p.load_from(reinterpret_cast<const int16_t *>(p) + i_base);
           local_rem.load_from(p_aux + i_base);
+          const uint2 rand_w = philox16.next_pair(rng);
 #pragma unroll
           for (int ii = 0; ii < ILP; ii++) {
-            r_p.data.elt[ii] =
+            MATH_T gf = static_cast<MATH_T>(g_vec.data.elt[ii]);
+            MATH_T mf = static_cast<MATH_T>(m_vec.data.elt[ii]);
+            MATH_T vf = static_cast<MATH_T>(v_vec.data.elt[ii]);
+            MATH_T pf =
                 sr::reconstruct_bf16_remainder_sr(local_p.data.elt[ii], local_rem.data.elt[ii]);
-          }
-          adam_update_vec4(r_g.data.elt, r_p.data.elt, r_m.data.elt, r_v.data.elt, beta1, beta2,
-                           beta1_correction, beta2_correction, epsilon, lr, mode, decay);
-          uint32_t r16[ILP];
-          philox16.next4(rng, r16);
-#pragma unroll
-          for (int ii = 0; ii < ILP; ii++) {
-            sr::split_bf16_remainder_sr(r_p.data.elt[ii], r16[ii], local_p.data.elt[ii],
+            adam_update_elem(gf, pf, mf, vf, beta1, beta2, beta1_correction, beta2_correction,
+                             epsilon, lr, mode, decay);
+            sr::split_bf16_remainder_sr(pf, sr::extract_rand16(rand_w, ii), local_p.data.elt[ii],
                                         local_rem.data.elt[ii]);
+            m_vec.data.elt[ii] = static_cast<MOMENT_T>(mf);
+            v_vec.data.elt[ii] = static_cast<MOMENT_T>(vf);
           }
           local_rem.store_to(p_aux + i_base);
           local_p.store_to(reinterpret_cast<int16_t *>(p) + i_base);
+        } else if constexpr (HAS_MASTER) {
+          MathVec p_master_vec;
+          p_master_vec.load_from(p_aux + i_base);
+          const uint2 rand_w = philox16.next_pair(rng);
+          ParamVec p_out;
+#pragma unroll
+          for (int ii = 0; ii < ILP; ii++) {
+            MATH_T gf = static_cast<MATH_T>(g_vec.data.elt[ii]);
+            if constexpr (CAPTURABLE) {
+              if (write_unscaled_grads) {
+                gf *= inv_scale;
+                g_vec.data.elt[ii] = static_cast<GRAD_T>(gf);
+              }
+            }
+            MATH_T mf = static_cast<MATH_T>(m_vec.data.elt[ii]);
+            MATH_T vf = static_cast<MATH_T>(v_vec.data.elt[ii]);
+            MATH_T pf = p_master_vec.data.elt[ii];
+            adam_update_elem(gf, pf, mf, vf, beta1, beta2, beta1_correction, beta2_correction,
+                             epsilon, lr, mode, decay);
+            p_out.data.elt[ii] =
+                sr::stochastic_round_fp32_to_16bit<PARAM_T>(pf, sr::extract_rand16(rand_w, ii));
+            p_master_vec.data.elt[ii] = pf;
+            m_vec.data.elt[ii] = static_cast<MOMENT_T>(mf);
+            v_vec.data.elt[ii] = static_cast<MOMENT_T>(vf);
+          }
+          if constexpr (CAPTURABLE) {
+            if (write_unscaled_grads) g_vec.store_to(g + i_base);
+          }
+          p_out.store_to(p + i_base);
+          p_master_vec.store_to(p_aux + i_base);
         } else {
-          if constexpr (HAS_MASTER) {
-            r_p.load_from(p_aux + i_base);
-          } else {
-            ParamVec p_vec;
-            p_vec.load_from(p + i_base);
-            p_vec.to(r_p);
+          ParamVec p_vec;
+          p_vec.load_from(p + i_base);
+          const uint2 rand_w = philox16.next_pair(rng);
+#pragma unroll
+          for (int ii = 0; ii < ILP; ii++) {
+            MATH_T gf = static_cast<MATH_T>(g_vec.data.elt[ii]);
+            if constexpr (CAPTURABLE) {
+              if (write_unscaled_grads) {
+                gf *= inv_scale;
+                g_vec.data.elt[ii] = static_cast<GRAD_T>(gf);
+              }
+            }
+            MATH_T mf = static_cast<MATH_T>(m_vec.data.elt[ii]);
+            MATH_T vf = static_cast<MATH_T>(v_vec.data.elt[ii]);
+            MATH_T pf = static_cast<MATH_T>(p_vec.data.elt[ii]);
+            adam_update_elem(gf, pf, mf, vf, beta1, beta2, beta1_correction, beta2_correction,
+                             epsilon, lr, mode, decay);
+            p_vec.data.elt[ii] =
+                sr::stochastic_round_fp32_to_16bit<PARAM_T>(pf, sr::extract_rand16(rand_w, ii));
+            m_vec.data.elt[ii] = static_cast<MOMENT_T>(mf);
+            v_vec.data.elt[ii] = static_cast<MOMENT_T>(vf);
           }
-          adam_update_vec4(r_g.data.elt, r_p.data.elt, r_m.data.elt, r_v.data.elt, beta1, beta2,
-                           beta1_correction, beta2_correction, epsilon, lr, mode, decay);
-          uint32_t r16[ILP];
-          philox16.next4(rng, r16);
-          sr::stochastic_round_fp32_to_16bit_x4<PARAM_T>(r_p.data.elt, r16).store_to(p + i_base);
-          if constexpr (HAS_MASTER) {
-            r_p.store_to(p_aux + i_base);
+          if constexpr (CAPTURABLE) {
+            if (write_unscaled_grads) g_vec.store_to(g + i_base);
           }
+          p_vec.store_to(p + i_base);
         }
-        {
-          MomentVec m_out, v_out;
-          r_m.to(m_out);
-          m_out.store_to(m + i_base);
-          r_v.to(v_out);
-          v_out.store_to(v + i_base);
-        }
+        m_vec.store_to(m + i_base);
+        v_vec.store_to(v + i_base);
       }
     }
 
     for (; i_start < limit; i_start += tile_stride) {
-      MATH_T r_g[ILP], r_p[ILP], r_m[ILP], r_v[ILP];
-#pragma unroll
+      const uint2 rand_w = philox16.next_pair(rng);
+#pragma unroll 1
       for (int ii = 0; ii < ILP; ii++) {
         const index_t i = i_start + static_cast<index_t>(threadIdx.x + ii * blockDim.x);
         if (i < limit) {
-          r_g[ii] = static_cast<MATH_T>(g[i]);
+          MATH_T gf = static_cast<MATH_T>(g[i]);
           if constexpr (CAPTURABLE) {
-            r_g[ii] *= inv_scale;
+            if (write_unscaled_grads) {
+              gf *= inv_scale;
+              g[i] = static_cast<GRAD_T>(gf);
+            }
           }
-          r_m[ii] = static_cast<MATH_T>(m[i]);
-          r_v[ii] = static_cast<MATH_T>(v[i]);
+          MATH_T mf = static_cast<MATH_T>(m[i]);
+          MATH_T vf = static_cast<MATH_T>(v[i]);
+          MATH_T pf;
           if constexpr (STORE_REMAINDERS) {
-            r_p[ii] = sr::reconstruct_bf16_remainder_sr(reinterpret_cast<const int16_t *>(p)[i],
-                                                        p_aux[i]);
+            pf = sr::reconstruct_bf16_remainder_sr(reinterpret_cast<const int16_t *>(p)[i],
+                                                   p_aux[i]);
           } else if constexpr (HAS_MASTER) {
-            r_p[ii] = static_cast<MATH_T>(p_aux[i]);
+            pf = static_cast<MATH_T>(p_aux[i]);
           } else {
-            r_p[ii] = static_cast<MATH_T>(p[i]);
+            pf = static_cast<MATH_T>(p[i]);
           }
-        } else {
-          r_g[ii] = r_p[ii] = r_m[ii] = r_v[ii] = MATH_T(0);
-        }
-      }
-      if constexpr (CAPTURABLE) {
-        if (write_unscaled_grads) {
-#pragma unroll
-          for (int ii = 0; ii < ILP; ii++) {
-            const index_t i = i_start + static_cast<index_t>(threadIdx.x + ii * blockDim.x);
-            if (i < limit) g[i] = static_cast<GRAD_T>(r_g[ii]);
-          }
-        }
-      }
-      adam_update_vec4(r_g, r_p, r_m, r_v, beta1, beta2, beta1_correction, beta2_correction,
-                       epsilon, lr, mode, decay);
-      uint32_t r16[ILP];
-      philox16.next4(rng, r16);
-#pragma unroll
-      for (int ii = 0; ii < ILP; ii++) {
-        const index_t i = i_start + static_cast<index_t>(threadIdx.x + ii * blockDim.x);
-        if (i < limit) {
+          adam_update_elem(gf, pf, mf, vf, beta1, beta2, beta1_correction, beta2_correction,
+                           epsilon, lr, mode, decay);
+          const uint32_t rand16 = sr::extract_rand16(rand_w, ii);
           if constexpr (STORE_REMAINDERS) {
             int16_t out_p, out_rem;
-            sr::split_bf16_remainder_sr(r_p[ii], r16[ii], out_p, out_rem);
+            sr::split_bf16_remainder_sr(pf, rand16, out_p, out_rem);
             p_aux[i] = out_rem;
             reinterpret_cast<int16_t *>(p)[i] = out_p;
           } else {
-            p[i] = sr::stochastic_round_fp32_to_16bit<PARAM_T>(r_p[ii], r16[ii]);
+            p[i] = sr::stochastic_round_fp32_to_16bit<PARAM_T>(pf, rand16);
             if constexpr (HAS_MASTER) {
-              p_aux[i] = r_p[ii];
+              p_aux[i] = pf;
             }
           }
-          m[i] = static_cast<MOMENT_T>(r_m[ii]);
-          v[i] = static_cast<MOMENT_T>(r_v[ii]);
+          m[i] = static_cast<MOMENT_T>(mf);
+          v[i] = static_cast<MOMENT_T>(vf);
         }
       }
     }
@@ -1323,12 +1317,15 @@ struct AdamStochasticRoundingFunctor {
 };
 
 void validate_adam_sr_tensor_lists(const std::vector<std::vector<Tensor *>> &tensor_lists,
-                                   size_t expected_lists, bool require_bf16_param,
+                                   size_t expected_lists, int mode, bool require_bf16_param,
                                    DType expected_aux_dtype, DType &g_type, DType &p_type,
                                    DType &moment_type) {
+  NVTE_CHECK(mode == ADAM_MODE_0 || mode == ADAM_MODE_1, "Unsupported Adam mode ", mode,
+             "; expected 0 (L2) or 1 (AdamW).");
   NVTE_CHECK(tensor_lists.size() == expected_lists, "Expected ", expected_lists,
              " tensor lists, but found ", tensor_lists.size());
   const size_t num_tensors = tensor_lists[0].size();
+  NVTE_CHECK(num_tensors > 0, "Expected non-empty tensor lists.");
   for (size_t i = 1; i < expected_lists; i++) {
     NVTE_CHECK(tensor_lists[i].size() == num_tensors, "Tensor list ", i,
                " has size=", tensor_lists[i].size(), ", but expected size=", num_tensors);
@@ -1414,12 +1411,12 @@ void multi_tensor_adam_sr_cuda(int chunk_size, Tensor noop_flag,
   NVTE_CHECK(num_lists == 4 || num_lists == 5, "Expected 4 or 5 tensor lists, but found ",
              num_lists);
   DType g_type, p_type, moment_type;
-  validate_adam_sr_tensor_lists(tensor_lists, num_lists, /*require_bf16_param=*/false,
+  validate_adam_sr_tensor_lists(tensor_lists, num_lists, mode, /*require_bf16_param=*/false,
                                 DType::kFloat32, g_type, p_type, moment_type);
   const sr::PhiloxRngState adam_rng = sr::resolve_philox_rng_state(rng_state);
   AdamSRStepArgs<false> step_args{
-      bias_correction == 1 ? (1.0f - std::pow(beta1, step)) : 1.0f,
-      bias_correction == 1 ? (1.0f - std::pow(beta2, step)) : 1.0f,
+      bias_correction == 1 ? static_cast<float>(1.0 - std::pow(beta1, step)) : 1.0f,
+      bias_correction == 1 ? static_cast<float>(1.0 - std::pow(beta2, step)) : 1.0f,
       lr,
   };
   const bool use_64bit = requires_64bit_indexing(tensor_lists);
@@ -1457,12 +1454,12 @@ void multi_tensor_adam_param_remainder_sr_cuda(int chunk_size, Tensor noop_flag,
                                                const int bias_correction, const float weight_decay,
                                                const Tensor *rng_state, cudaStream_t stream) {
   DType g_type, p_type, moment_type;
-  validate_adam_sr_tensor_lists(tensor_lists, 5, /*require_bf16_param=*/true, DType::kInt16, g_type,
-                                p_type, moment_type);
+  validate_adam_sr_tensor_lists(tensor_lists, 5, mode, /*require_bf16_param=*/true, DType::kInt16,
+                                g_type, p_type, moment_type);
   const sr::PhiloxRngState adam_rng = sr::resolve_philox_rng_state(rng_state);
   AdamSRStepArgs<false> step_args{
-      bias_correction == 1 ? (1.0f - std::pow(beta1, step)) : 1.0f,
-      bias_correction == 1 ? (1.0f - std::pow(beta2, step)) : 1.0f,
+      bias_correction == 1 ? static_cast<float>(1.0 - std::pow(beta1, step)) : 1.0f,
+      bias_correction == 1 ? static_cast<float>(1.0 - std::pow(beta2, step)) : 1.0f,
       lr,
   };
   const auto adam_mode = static_cast<adamMode_t>(mode);
@@ -1487,8 +1484,9 @@ void multi_tensor_adam_capturable_sr_impl(int chunk_size, Tensor noop_flag,
                                           Tensor inv_scale, const Tensor *rng_state,
                                           cudaStream_t stream) {
   DType g_type, p_type, moment_type;
-  validate_adam_sr_tensor_lists(tensor_lists, HAS_MASTER ? 5 : 4, /*require_bf16_param=*/false,
-                                DType::kFloat32, g_type, p_type, moment_type);
+  validate_adam_sr_tensor_lists(tensor_lists, HAS_MASTER ? 5 : 4, mode,
+                                /*require_bf16_param=*/false, DType::kFloat32, g_type, p_type,
+                                moment_type);
   const sr::PhiloxRngState adam_rng = sr::resolve_philox_rng_state(rng_state);
   AdamSRStepArgs<true> step_args{
       reinterpret_cast<const int *>(step.data.dptr),

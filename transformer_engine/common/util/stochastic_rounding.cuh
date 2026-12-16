@@ -27,11 +27,10 @@ namespace stochastic_rounding {
 using PhiloxRng =
     transformer_engine::curanddx::detail::philox4x32_native_state<NVTE_BUILD_NUM_PHILOX_ROUNDS>;
 
-// RNG state passed by value to SR CUDA kernels.
-// When device_ptr != nullptr (CUDA graph capture or device NVTETensor), (seed, offset) are read
-// from device memory on every launch/replay. When device_ptr == nullptr (eager launches with a
-// host NVTETensor), (seed, offset) are passed directly as kernel arguments, avoiding device
-// allocation, nvte_extract_seed_and_offset<<<1, 1>>>, and per-block global RNG loads.
+// RNG state passed by value to stochastic-rounding CUDA kernels.
+// When device_ptr != nullptr (device/managed NVTETensor, e.g. CUDA graph capture), (seed, offset)
+// are read from device memory on each launch/replay. When device_ptr == nullptr (host NVTETensor),
+// (seed, offset) are passed directly by value as kernel arguments.
 struct PhiloxRngState {
   const uint64_t *device_ptr = nullptr;
   uint64_t seed = 0;
@@ -39,7 +38,7 @@ struct PhiloxRngState {
 };
 
 // Validate a 2-element INT64 NVTETensor [seed, offset] and resolve whether it resides in device
-// memory (CUDA graph / device C API) or host memory (eager zero-allocation fast path).
+// or host memory.
 inline PhiloxRngState resolve_philox_rng_state(const Tensor *rng_state) {
   NVTE_CHECK(rng_state->dtype() == DType::kInt64,
              "RNG state tensor must have dtype Int64, but got ", to_string(rng_state->dtype()));
@@ -47,21 +46,19 @@ inline PhiloxRngState resolve_philox_rng_state(const Tensor *rng_state) {
              rng_state->data.shape);
   NVTE_CHECK(rng_state->data.dptr != nullptr, "RNG state tensor has null data pointer.");
   cudaPointerAttributes attr;
-  const cudaError_t err = cudaPointerGetAttributes(&attr, rng_state->data.dptr);
-  if (err == cudaSuccess &&
-      (attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged)) {
-    return PhiloxRngState{reinterpret_cast<const uint64_t *>(rng_state->data.dptr), 0u, 0u};
+  NVTE_CHECK_CUDA(cudaPointerGetAttributes(&attr, rng_state->data.dptr));
+  switch (attr.type) {
+    case cudaMemoryTypeDevice:
+    case cudaMemoryTypeManaged:
+      return PhiloxRngState{reinterpret_cast<const uint64_t *>(rng_state->data.dptr), 0u, 0u};
+    case cudaMemoryTypeHost:
+    case cudaMemoryTypeUnregistered: {
+      const auto *host_ptr = reinterpret_cast<const uint64_t *>(rng_state->data.dptr);
+      return PhiloxRngState{nullptr, host_ptr[0], host_ptr[1]};
+    }
+    default:
+      NVTE_ERROR("Unsupported memory type for RNG state tensor.");
   }
-  if (err != cudaSuccess) {
-    // Clear sticky error if an unregistered host pointer triggered an error on older runtimes.
-    cudaGetLastError();
-  }
-  if (err == cudaSuccess &&
-      (attr.type == cudaMemoryTypeHost || attr.type == cudaMemoryTypeUnregistered)) {
-    const auto *host_ptr = reinterpret_cast<const uint64_t *>(rng_state->data.dptr);
-    return PhiloxRngState{nullptr, host_ptr[0], host_ptr[1]};
-  }
-  NVTE_ERROR("Unsupported memory type for RNG state tensor.");
 }
 
 // Initialize per-thread Philox4x32 state for the given subsequence.
@@ -74,36 +71,30 @@ __device__ __forceinline__ void init_philox_rng(PhiloxRng &rng, const PhiloxRngS
   rng.init(rng_seed, static_cast<size_t>(subsequence), rng_offset);
 }
 
-// Unpack two 32-bit Philox words into four independent 16-bit random values.
-__device__ __forceinline__ void unpack_pair_to_4x16(const uint32_t w0, const uint32_t w1,
-                                                    uint32_t (&out)[4]) {
-  out[0] = w0 & 0xFFFFu;
-  out[1] = w0 >> 16;
-  out[2] = w1 & 0xFFFFu;
-  out[3] = w1 >> 16;
-}
-
-// Half-rate 16-bit Philox stream: calls Philox4x32 generate4() once per 8 elements (two 4-element
-// draws), caching the upper 64 bits in two uint32 registers. Strictly preserves TE's
-// NVTE_BUILD_NUM_PHILOX_ROUNDS Philox4x32 convention while halving RNG ALU cost and keeping
-// register pressure low.
+// 16-bit Philox4x32 stream: generates one 128-bit Philox block (8 x 16-bit draws) per two
+// 4-element calls, returning two uint32 words (four 16-bit draws) while caching the upper two
+// words across calls.
 struct PhiloxStream16 {
   uint2 cached_zw{0u, 0u};
   bool has_cached = false;
 
-  __device__ __forceinline__ void next4(PhiloxRng &rng, uint32_t (&out)[4]) {
+  __device__ __forceinline__ uint2 next_pair(PhiloxRng &rng) {
     if (!has_cached) {
       const uint4 rand4 = rng.generate4();
-      unpack_pair_to_4x16(rand4.x, rand4.y, out);
-      cached_zw.x = rand4.z;
-      cached_zw.y = rand4.w;
+      cached_zw = make_uint2(rand4.z, rand4.w);
       has_cached = true;
-    } else {
-      unpack_pair_to_4x16(cached_zw.x, cached_zw.y, out);
-      has_cached = false;
+      return make_uint2(rand4.x, rand4.y);
     }
+    has_cached = false;
+    return cached_zw;
   }
 };
+
+// Extract the ii-th 16-bit random value (ii in [0, 3]) from two 32-bit Philox words.
+__device__ __forceinline__ uint32_t extract_rand16(const uint2 words, const int ii) {
+  const uint32_t w = (ii < 2) ? words.x : words.y;
+  return (ii & 1) ? (w >> 16) : (w & 0xFFFFu);
+}
 
 // Unbiased FP32 -> BF16 stochastic rounding using 16 random bits (in lower 16 bits of rand16).
 // Follows TE's satfinite SR convention: unbiased across [-BF16_MAX, BF16_MAX], saturates finite
@@ -164,18 +155,6 @@ __device__ __forceinline__ PARAM_T stochastic_round_fp32_to_16bit(const float x,
     static_assert(std::is_same_v<PARAM_T, bf16> || std::is_same_v<PARAM_T, fp16>,
                   "Stochastic rounding is only supported for BF16 and FP16 parameters.");
   }
-}
-
-// Stochastically round 4 FP32 values to 16-bit (BF16/FP16) packed in TE's Vec<PARAM_T, 4>.
-template <typename PARAM_T>
-__device__ __forceinline__ Vec<PARAM_T, 4> stochastic_round_fp32_to_16bit_x4(
-    const float (&in)[4], const uint32_t (&r16)[4]) {
-  Vec<PARAM_T, 4> out;
-#pragma unroll
-  for (int ii = 0; ii < 4; ii++) {
-    out.data.elt[ii] = stochastic_round_fp32_to_16bit<PARAM_T>(in[ii], r16[ii]);
-  }
-  return out;
 }
 
 // Reconstruct a 31-bit FP32 value from the self-contained SR remainder layout:

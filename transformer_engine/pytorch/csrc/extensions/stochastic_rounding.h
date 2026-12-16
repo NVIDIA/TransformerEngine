@@ -14,13 +14,12 @@
 
 namespace transformer_engine::pytorch {
 
-// Extracts (seed, offset) from PyTorch's default CUDA generator into an NVTETensor suitable for
-// TE's stochastic rounding C APIs.
-// - In eager mode (!captured_), stores [seed, offset] in a stack-resident host array, avoiding a
-//   device allocation and nvte_extract_seed_and_offset<<<1, 1>>> kernel launch; the callee reads
-//   (seed, offset) synchronously by value before launching its CUDA kernel.
-// - During CUDA graph capture (captured_), allocates a CUDA int64[2] tensor and populates it via
-//   nvte_extract_seed_and_offset so replays dynamically advance the Philox offset.
+// Extracts (seed, offset) from PyTorch's default CUDA generator into an NVTETensor for TE's
+// stochastic rounding C APIs:
+// - Eager mode (!captured_): stores [seed, offset] in a stack-resident host array; the callee
+//   reads both values synchronously before launching its CUDA kernel.
+// - CUDA graph capture (captured_): allocates a device int64[2] tensor populated via
+//   nvte_extract_seed_and_offset so replays advance the Philox offset dynamically.
 // Non-copyable and non-movable so te_tensor's pointer to host_rng remains valid on the caller's
 // stack frame for the duration of the C API call.
 struct PhiloxRngStateHolder {

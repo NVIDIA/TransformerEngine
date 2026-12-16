@@ -1613,7 +1613,7 @@ class TestFusedAdamStochasticRounding:
         return ((hi << 16) | (lo15 << 1)).to(torch.int32).view(torch.float32)
 
     @staticmethod
-    def _make_opt(params, *, lr=1e-4, weight_decay=0.0, stochastic_rounding=True, **kwargs):
+    def _make_opt(params, lr=1e-4, weight_decay=0.0, stochastic_rounding=True, **kwargs):
         return te.optimizers.FusedAdam(
             params,
             lr=lr,

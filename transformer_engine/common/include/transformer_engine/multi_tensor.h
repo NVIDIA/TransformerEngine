@@ -121,7 +121,8 @@ void nvte_multi_tensor_adam_cuda(int chunk_size, NVTETensor noop_flag, NVTETenso
  *  \param[in]      mode                    Whether to use AdamW (L2 penalty applied to params).
  *  \param[in]      bias_correction         Whether to apply correction factor for moment estimates.
  *  \param[in]      weight_decay            L2 penalty for weight decay.
- *  \param[in]      rng_state               2-element INT64 CUDA tensor storing Philox (seed, offset).
+ *  \param[in]      rng_state               2-element INT64 tensor (host or device memory) storing
+ *                                          Philox (seed, offset).
  *  \param[in]      stream                  CUDA stream used for this operation.
  */
 void nvte_multi_tensor_adam_sr_cuda(int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists,
@@ -188,7 +189,8 @@ void nvte_multi_tensor_adam_param_remainder_cuda(
  *  \param[in]      mode                    Whether to use AdamW (L2 penalty applied to params).
  *  \param[in]      bias_correction         Whether to apply correction factor for moment estimates.
  *  \param[in]      weight_decay            L2 penalty for weight decay.
- *  \param[in]      rng_state               2-element INT64 CUDA tensor storing Philox (seed, offset).
+ *  \param[in]      rng_state               2-element INT64 tensor (host or device memory) storing
+ *                                          Philox (seed, offset).
  *  \param[in]      stream                  CUDA stream used for this operation.
  */
 void nvte_multi_tensor_adam_param_remainder_sr_cuda(
@@ -258,6 +260,9 @@ void nvte_multi_tensor_adam_capturable_cuda(
  *
  * \warning   This API is **experimental** and subject to change.
  *
+ *  Rounding is unbiased across each target format's finite range and saturates finite
+ *  values strictly outside that range to +/-MAX_NORM (matching TE's satfinite SR convention).
+ *
  *  \param[in]      chunk_size              Number of tensor elements processed by a CUDA block.
  *  \param[in]      noop_flag               If this single element tensor has non-zero value, kernel will exit immediately.
  *  \param[in,out]  tensor_lists            2D array of input tensors (g, p, m, v).
@@ -272,7 +277,9 @@ void nvte_multi_tensor_adam_capturable_cuda(
  *  \param[in]      bias_correction         Whether to apply correction factor for moment estimates.
  *  \param[in]      weight_decay            L2 penalty for weight decay.
  *  \param[in]      inv_scale               Scalar tensor for unscaling gradients.
- *  \param[in]      rng_state               2-element INT64 CUDA tensor storing Philox (seed, offset).
+ *  \param[in]      rng_state               2-element INT64 tensor (device memory for CUDA graph
+ *                                          capture, or host/device memory for eager calls) storing
+ *                                          Philox (seed, offset).
  *  \param[in]      stream                  CUDA stream used for this operation.
  */
 void nvte_multi_tensor_adam_capturable_sr_cuda(
@@ -314,6 +321,9 @@ void nvte_multi_tensor_adam_capturable_master_cuda(
  *
  * \warning   This API is **experimental** and subject to change.
  *
+ *  Rounding is unbiased across each target format's finite range and saturates finite
+ *  values strictly outside that range to +/-MAX_NORM (matching TE's satfinite SR convention).
+ *
  *  \param[in]      chunk_size              Number of tensor elements processed by a CUDA block.
  *  \param[in]      noop_flag               If this single element tensor has non-zero value, kernel will exit immediately.
  *  \param[in,out]  tensor_lists            2D array of input tensors (g, p, m, v, p_master).
@@ -328,7 +338,9 @@ void nvte_multi_tensor_adam_capturable_master_cuda(
  *  \param[in]      bias_correction         Whether to apply correction factor for moment estimates.
  *  \param[in]      weight_decay            L2 penalty for weight decay.
  *  \param[in]      inv_scale               Scalar tensor for unscaling gradients.
- *  \param[in]      rng_state               2-element INT64 CUDA tensor storing Philox (seed, offset).
+ *  \param[in]      rng_state               2-element INT64 tensor (device memory for CUDA graph
+ *                                          capture, or host/device memory for eager calls) storing
+ *                                          Philox (seed, offset).
  *  \param[in]      stream                  CUDA stream used for this operation.
  */
 void nvte_multi_tensor_adam_capturable_master_sr_cuda(
