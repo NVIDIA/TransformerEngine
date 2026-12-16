@@ -395,13 +395,6 @@ namespace {
 std::mutex sm_env_mutex;
 std::string shuffle_sms_applied, preprocess_sms_applied;
 
-void clear_applied_sm_env(const char* name, std::string& applied) {
-  if (!applied.empty() && transformer_engine::getenv(name) == applied) {
-    transformer_engine::unsetenv(name);
-  }
-  applied.clear();
-}
-
 }  // namespace
 
 void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
@@ -432,12 +425,6 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
     NVTE_CHECK(clusters == device_sms / static_cast<int>(kClusterSize), "the device runs ",
                clusters, " clusters of ", kClusterSize, " SMs at once, expected ",
                device_sms / static_cast<int>(kClusterSize));
-  }
-  // A budget applied by a previous init is not a user override.
-  {
-    std::lock_guard<std::mutex> lock(sm_env_mutex);
-    clear_applied_sm_env("NCCL_EP_SHUFFLE_SMS", shuffle_sms_applied);
-    clear_applied_sm_env("NCCL_EP_PREPROCESS_NUM_SMS", preprocess_sms_applied);
   }
   std::array<const char*, kNumSmOverrides> override_sources;
   group_config_ = resolve_sm_overrides(group_config, device_sms, override_sources);
@@ -499,8 +486,7 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
       group_config.drop_on_overflow ? NCCL_EP_OVERFLOW_DROP : NCCL_EP_OVERFLOW_AUTO;
 
   // The local shuffle/preprocess SM budgets are process-wide NCCL EP env vars read at group
-  // creation. Apply the resolved budget unless the user's variable already carries it; a value
-  // applied here is cleared at the next init.
+  // creation. Apply the resolved budget unless the user's variable already carries it.
   {
     std::lock_guard<std::mutex> lock(sm_env_mutex);
     const auto set_sm_env = [](const char* name, int value, const char* source,
