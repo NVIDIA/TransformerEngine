@@ -2957,3 +2957,105 @@ def test_noncontiguous():
     out = _run_module(g2, b)
 
     assert_allclose(out, outT, 1e-7)
+
+
+@pytest.mark.parametrize("module_name", ["Linear", "LayerNormLinear", "LayerNormMLP"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("input_shape", [(16, 64), (4, 4, 64)], ids=["2d", "3d"])
+def test_frozen_weight_bias_grad(
+    module_name: str,
+    dtype: torch.dtype,
+    input_shape: Tuple[int, ...],
+):
+    """Frozen GEMM weights with trainable biases must still produce bias gradients."""
+    if dtype == torch.bfloat16 and not is_bf16_available():
+        pytest.skip("BF16 is not available on this device")
+
+    torch.manual_seed(0)
+    module_cls = {
+        "Linear": Linear,
+        "LayerNormLinear": LayerNormLinear,
+        "LayerNormMLP": LayerNormMLP,
+    }[module_name]
+    out_features = 128 if module_name == "LayerNormMLP" else 32
+    module = module_cls(64, out_features, bias=True, params_dtype=dtype, device="cuda")
+
+    frozen_weights = []
+    trainable_biases = {}
+    for pname, param in module.named_parameters():
+        if pname.startswith("layer_norm"):
+            continue
+        if pname.endswith("weight"):
+            param.requires_grad_(False)
+            frozen_weights.append(param)
+        else:
+            trainable_biases[pname] = param
+
+    x = torch.randn(input_shape, device="cuda", dtype=dtype, requires_grad=True)
+    out = module(x)
+    grad_output = torch.randn_like(out)
+    out.backward(grad_output)
+
+    for weight in frozen_weights:
+        assert weight.grad is None
+
+    expected_out_bias_grad = grad_output.sum(dim=tuple(range(grad_output.ndim - 1)))
+    tols = dtype_tols(dtype)
+    for pname, bias in trainable_biases.items():
+        assert bias.grad is not None, f"{module_name}.{pname}.grad should not be None"
+        if pname in ("bias", "fc2_bias"):
+            torch.testing.assert_close(bias.grad, expected_out_bias_grad, **tols)
+
+    # Bias-only backward (input and weight both frozen) on Linear.
+    if module_name == "Linear":
+        module.zero_grad(set_to_none=True)
+        x_frozen = torch.randn(input_shape, device="cuda", dtype=dtype, requires_grad=False)
+        out = module(x_frozen)
+        grad_output = torch.randn_like(out)
+        out.backward(grad_output)
+        assert module.weight.grad is None
+        assert module.bias.grad is not None
+        torch.testing.assert_close(
+            module.bias.grad,
+            grad_output.sum(dim=tuple(range(grad_output.ndim - 1))),
+            **tols,
+        )
+
+    # Freezing biases as well must leave bias.grad as None.
+    module.zero_grad(set_to_none=True)
+    for bias in trainable_biases.values():
+        bias.requires_grad_(False)
+    x = torch.randn(input_shape, device="cuda", dtype=dtype, requires_grad=True)
+    module(x).sum().backward()
+    for bias in trainable_biases.values():
+        assert bias.grad is None
+
+
+@pytest.mark.parametrize("module_name", ["Linear", "LayerNormLinear"])
+@pytest.mark.parametrize("backward_override", ["high_precision", "dequantized"])
+def test_frozen_weight_bias_grad_backward_override(module_name: str, backward_override: str):
+    """Frozen GEMM weights with trainable biases must work under FP8 backward_override."""
+    fp8_available, reason = is_fp8_available(return_reason=True)
+    if not fp8_available:
+        pytest.skip(reason)
+
+    torch.manual_seed(0)
+    dtype = torch.bfloat16 if is_bf16_available() else torch.float16
+    module_cls = Linear if module_name == "Linear" else LayerNormLinear
+    module = module_cls(64, 32, bias=True, params_dtype=dtype, device="cuda")
+    module.weight.requires_grad_(False)
+
+    fp8_recipe = recipe.Float8CurrentScaling(backward_override=backward_override)
+    x = torch.randn(16, 64, device="cuda", dtype=dtype, requires_grad=True)
+    with autocast(enabled=True, recipe=fp8_recipe):
+        out = module(x)
+    grad_output = torch.randn_like(out)
+    out.backward(grad_output)
+
+    assert module.weight.grad is None
+    assert module.bias.grad is not None
+    torch.testing.assert_close(
+        module.bias.grad,
+        grad_output.sum(dim=0),
+        **dtype_tols(dtype),
+    )
