@@ -149,6 +149,56 @@ TEST_P(CastSwiGLUTestSuite, TestCastSwiGLU) {
           output_type, OutputType, performTest<InputType, OutputType>(size);););
 }
 
+TEST(CastSwiGLUEdgeTest, ExtremeInputsMatchReference) {
+  using namespace transformer_engine;
+  using namespace test;
+  if (getDeviceComputeCapability() < blackwellComputeCapability) {
+    GTEST_SKIP();
+  }
+
+  // Cover boundary values around y = 1 + exp(-x) >= 2^126 (x <= -87.3365), large positive x,
+  // subnormals, signed zeros, and normal ranges on Blackwell's TMA gated backward kernel.
+  constexpr size_t rows = 128;
+  constexpr size_t cols = 128;
+  constexpr size_t num_elems = rows * cols;
+
+  Tensor grad("grad", std::vector<size_t>{rows, cols}, DType::kFloat32);
+  Tensor input("input", std::vector<size_t>{rows, cols * 2}, DType::kFloat32);
+  Tensor output("output", std::vector<size_t>{rows, cols * 2}, DType::kFloat32);
+
+  const float edge_vals[] = {
+      0.0f, -0.0f, 1e-38f, -1e-38f, -1.0f, 1.0f, -10.0f, 10.0f,
+      -87.0f, -87.3365f, -87.3366f, -88.0f, -88.7228f, -89.0f, -100.0f, 100.0f,
+  };
+  constexpr size_t n_edges = sizeof(edge_vals) / sizeof(edge_vals[0]);
+
+  float *grad_h = grad.rowwise_cpu_dptr<float>();
+  float *input_h = input.rowwise_cpu_dptr<float>();
+  for (size_t i = 0; i < rows; ++i) {
+    for (size_t j = 0; j < cols; ++j) {
+      const float v = edge_vals[(i * cols + j) % n_edges];
+      grad_h[i * cols + j] = 1.0f;
+      input_h[i * cols * 2 + j] = v;
+      input_h[i * cols * 2 + cols + j] = 1.0f;
+    }
+  }
+  grad.from_cpu();
+  input.from_cpu();
+
+  nvte_dswiglu(grad.data(), input.data(), output.data(), 0);
+  cudaDeviceSynchronize();
+  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+  output.to_cpu();
+
+  std::unique_ptr<float[]> ref(new float[num_elems * 2]);
+  float ref_amax = 0.0f;
+  compute_ref_cast_dgated_swiglu<float, float>(
+      grad_h, input_h, 1.0f, ref.get(), &ref_amax, rows, cols);
+
+  auto [atol, rtol] = getTolerances(DType::kFloat32);
+  compareResults("dswiglu_extreme", output, ref.get(), true, atol, rtol);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     OperatorTest, CastSwiGLUTestSuite,
     ::testing::Combine(
