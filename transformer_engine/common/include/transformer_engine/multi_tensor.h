@@ -98,6 +98,40 @@ void nvte_multi_tensor_adam_cuda(int chunk_size, NVTETensor noop_flag, NVTETenso
                                  const bool bias_correction, const float weight_decay,
                                  cudaStream_t stream);
 
+/*!  \brief Compute and apply gradient update to BF16 parameters for Adam optimizer
+ *          using Philox stochastic rounding when writing updated BF16 parameters.
+ *
+ * \warning   This API is **experimental** and subject to change.
+ *
+ *  Supports both 4-list (g, p, m, v) and 5-list (g, p, m, v, p_master) inputs
+ *  with BF16 model parameters. Rounding is unbiased for all finite values in
+ *  ``[-BF16_MAX, BF16_MAX]`` and saturates finite values with ``|w| > BF16_MAX``
+ *  to ``+/-BF16_MAX`` (matching TE's satfinite SR convention).
+ *
+ *  \param[in]      chunk_size              Number of tensor elements processed by a CUDA block.
+ *  \param[in]      noop_flag               If this single element tensor has non-zero value, kernel will exit immediately.
+ *  \param[in,out]  tensor_lists            2D array of input tensors.
+ *  \param[in]      num_tensor_lists        Size (dim0) of tensor_lists (4 or 5).
+ *  \param[in]      num_tensors_per_list    Size (dim1) of tensor_lists.
+ *  \param[in]      lr                      Learning rate.
+ *  \param[in]      beta1                   Coefficient for first moment of gradient.
+ *  \param[in]      beta2                   Coefficient for second moment of gradient.
+ *  \param[in]      epsilon                 Term added to the denominator for numerical stability.
+ *  \param[in]      step                    Iteration counter.
+ *  \param[in]      mode                    Whether to use AdamW (L2 penalty applied to params).
+ *  \param[in]      bias_correction         Whether to apply correction factor for moment estimates.
+ *  \param[in]      weight_decay            L2 penalty for weight decay.
+ *  \param[in]      rng_state               2-element INT64 CUDA tensor storing Philox (seed, offset).
+ *  \param[in]      stream                  CUDA stream used for this operation.
+ */
+void nvte_multi_tensor_adam_sr_cuda(int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists,
+                                    const size_t num_tensor_lists,
+                                    const size_t num_tensors_per_list, const float lr,
+                                    const float beta1, const float beta2, const float epsilon,
+                                    const int step, const int mode, const bool bias_correction,
+                                    const float weight_decay, NVTETensor rng_state,
+                                    cudaStream_t stream);
+
 /*!  \brief Compute and apply gradient update to parameters for Adam optimizer
  *          where the master parameters only store the remainder bits.
  *
@@ -219,6 +253,34 @@ void nvte_multi_tensor_adam_capturable_cuda(
     const float epsilon, NVTETensor step, const int mode, const bool bias_correction,
     const float weight_decay, NVTETensor inv_scale, cudaStream_t stream);
 
+/*!  \brief Compute and apply gradient update to BF16 parameters for Adam optimizer
+ *          with CUDA graph support, LR scheduling, and Philox BF16 stochastic rounding.
+ *
+ * \warning   This API is **experimental** and subject to change.
+ *
+ *  \param[in]      chunk_size              Number of tensor elements processed by a CUDA block.
+ *  \param[in]      noop_flag               If this single element tensor has non-zero value, kernel will exit immediately.
+ *  \param[in,out]  tensor_lists            2D array of input tensors (g, p, m, v).
+ *  \param[in]      num_tensor_lists        Size (dim0) of tensor_lists.
+ *  \param[in]      num_tensors_per_list    Size (dim1) of tensor_lists.
+ *  \param[in]      lr                      Learning rate tensor.
+ *  \param[in]      beta1                   Coefficient for first moment of gradient.
+ *  \param[in]      beta2                   Coefficient for second moment of gradient.
+ *  \param[in]      epsilon                 Term added to the denominator for numerical stability.
+ *  \param[in]      step                    Iteration counter tensor.
+ *  \param[in]      mode                    Whether to use AdamW (L2 penalty applied to params).
+ *  \param[in]      bias_correction         Whether to apply correction factor for moment estimates.
+ *  \param[in]      weight_decay            L2 penalty for weight decay.
+ *  \param[in]      inv_scale               Scalar tensor for unscaling gradients.
+ *  \param[in]      rng_state               2-element INT64 CUDA tensor storing Philox (seed, offset).
+ *  \param[in]      stream                  CUDA stream used for this operation.
+ */
+void nvte_multi_tensor_adam_capturable_sr_cuda(
+    int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists, const size_t num_tensor_lists,
+    const size_t num_tensors_per_list, NVTETensor lr, const float beta1, const float beta2,
+    const float epsilon, NVTETensor step, const int mode, const bool bias_correction,
+    const float weight_decay, NVTETensor inv_scale, NVTETensor rng_state, cudaStream_t stream);
+
 /*!  \brief Compute and apply gradient update to parameters for Adam optimizer
  *          with CUDA graph support, LR scheduling, and FP32 master weights.
  *
@@ -245,6 +307,35 @@ void nvte_multi_tensor_adam_capturable_master_cuda(
     const size_t num_tensors_per_list, NVTETensor lr, const float beta1, const float beta2,
     const float epsilon, NVTETensor step, const int mode, const bool bias_correction,
     const float weight_decay, NVTETensor inv_scale, cudaStream_t stream);
+
+/*!  \brief Compute and apply gradient update to BF16 parameters for Adam optimizer
+ *          with CUDA graph support, LR scheduling, FP32 master weights, and Philox
+ *          BF16 stochastic rounding.
+ *
+ * \warning   This API is **experimental** and subject to change.
+ *
+ *  \param[in]      chunk_size              Number of tensor elements processed by a CUDA block.
+ *  \param[in]      noop_flag               If this single element tensor has non-zero value, kernel will exit immediately.
+ *  \param[in,out]  tensor_lists            2D array of input tensors (g, p, m, v, p_master).
+ *  \param[in]      num_tensor_lists        Size (dim0) of tensor_lists.
+ *  \param[in]      num_tensors_per_list    Size (dim1) of tensor_lists.
+ *  \param[in]      lr                      Learning rate tensor.
+ *  \param[in]      beta1                   Coefficient for first moment of gradient.
+ *  \param[in]      beta2                   Coefficient for second moment of gradient.
+ *  \param[in]      epsilon                 Term added to the denominator for numerical stability.
+ *  \param[in]      step                    Iteration counter tensor.
+ *  \param[in]      mode                    Whether to use AdamW (L2 penalty applied to params).
+ *  \param[in]      bias_correction         Whether to apply correction factor for moment estimates.
+ *  \param[in]      weight_decay            L2 penalty for weight decay.
+ *  \param[in]      inv_scale               Scalar tensor for unscaling gradients.
+ *  \param[in]      rng_state               2-element INT64 CUDA tensor storing Philox (seed, offset).
+ *  \param[in]      stream                  CUDA stream used for this operation.
+ */
+void nvte_multi_tensor_adam_capturable_master_sr_cuda(
+    int chunk_size, NVTETensor noop_flag, NVTETensor **tensor_lists, const size_t num_tensor_lists,
+    const size_t num_tensors_per_list, NVTETensor lr, const float beta1, const float beta2,
+    const float epsilon, NVTETensor step, const int mode, const bool bias_correction,
+    const float weight_decay, NVTETensor inv_scale, NVTETensor rng_state, cudaStream_t stream);
 
 /*!  \brief Compute and apply gradient update to parameters for SGD optimizer.
  *

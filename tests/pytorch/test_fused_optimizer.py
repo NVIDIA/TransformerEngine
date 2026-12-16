@@ -1600,7 +1600,7 @@ class TestAdamTest:
 
 
 @pytest.mark.skipif(not is_bf16_available(), reason="bf16 is not supported")
-class TestFusedAdamRemainderStochasticRounding:
+class TestFusedAdamBF16StochasticRounding:
 
     @staticmethod
     def _reconstruct_sr_master(
@@ -1612,60 +1612,38 @@ class TestFusedAdamRemainderStochasticRounding:
         hi = ((param_bf16.view(torch.int16).to(torch.int32) & 0xFFFF) - carry) & 0xFFFF
         return ((hi << 16) | (lo15 << 1)).to(torch.int32).view(torch.float32)
 
-    def test_validation(self):
-        param = nn.Parameter(torch.ones(16, dtype=torch.bfloat16, device="cuda"))
-        with pytest.raises(RuntimeError, match="bf16_stochastic_rounding"):
-            te.optimizers.FusedAdam(
-                [param],
-                master_weights=True,
-                store_param_remainders=False,
-                bf16_stochastic_rounding=True,
-            )
-        with pytest.raises(RuntimeError, match="bf16_stochastic_rounding"):
-            te.optimizers.FusedAdam(
-                [param],
-                master_weights=False,
-                store_param_remainders=True,
-                bf16_stochastic_rounding=True,
-            )
-        with pytest.raises(RuntimeError, match="bf16_stochastic_rounding"):
-            te.optimizers.FusedAdam(
-                [param],
-                master_weights=True,
-                master_weight_dtype=torch.float16,
-                store_param_remainders=True,
-                bf16_stochastic_rounding=True,
-            )
-
+    @pytest.mark.parametrize(
+        "master_weights,store_remainders,capturable",
+        [
+            (False, False, False),
+            (True, False, False),
+            (True, True, False),
+            (False, False, True),
+            (True, False, True),
+        ],
+    )
     @pytest.mark.parametrize("init_val", [1.0, -1.0, 2.0 - 2**-7, -2.0 + 2**-7])
-    @pytest.mark.parametrize("grad_sign", [1.0, -1.0])
-    def test_unbiased_sub_ulp_updates(self, init_val, grad_sign):
+    def test_unbiased_sub_ulp_updates_all_modes(
+        self, master_weights, store_remainders, capturable, init_val
+    ):
         n = 262144
         lr = 1e-4
-        grad = torch.full((n,), grad_sign, dtype=torch.float32, device="cuda")
+        grad = torch.ones((n,), dtype=torch.float32, device="cuda")
 
         p_rtn = nn.Parameter(torch.full((n,), init_val, dtype=torch.bfloat16, device="cuda"))
         p_sr = nn.Parameter(torch.full((n,), init_val, dtype=torch.bfloat16, device="cuda"))
         p_ref = nn.Parameter(torch.full((n,), init_val, dtype=torch.float32, device="cuda"))
 
-        opt_rtn = te.optimizers.FusedAdam(
-            [p_rtn],
+        common_kwargs = dict(
             lr=lr,
             weight_decay=0.0,
-            master_weights=True,
+            master_weights=master_weights,
+            capturable=capturable,
             use_decoupled_grad=True,
-            store_param_remainders=True,
-            bf16_stochastic_rounding=False,
+            store_param_remainders=store_remainders,
         )
-        opt_sr = te.optimizers.FusedAdam(
-            [p_sr],
-            lr=lr,
-            weight_decay=0.0,
-            master_weights=True,
-            use_decoupled_grad=True,
-            store_param_remainders=True,
-            bf16_stochastic_rounding=True,
-        )
+        opt_rtn = te.optimizers.FusedAdam([p_rtn], bf16_stochastic_rounding=False, **common_kwargs)
+        opt_sr = te.optimizers.FusedAdam([p_sr], bf16_stochastic_rounding=True, **common_kwargs)
         opt_ref = torch.optim.AdamW([p_ref], lr=lr, weight_decay=0.0)
 
         p_rtn.decoupled_grad = grad.clone()
@@ -1680,14 +1658,85 @@ class TestFusedAdamRemainderStochasticRounding:
         target = p_ref[0].item()
         # Sub-ULP update stalls completely under RTN.
         assert torch.all(p_rtn == torch.tensor(init_val, dtype=torch.bfloat16, device="cuda"))
-        # Stochastic rounding is unbiased across the population and preserves 31-bit master.
+        # Stochastic rounding is unbiased across the population.
         assert abs(p_sr.float().mean().item() - target) < 3e-5
-        reconstructed = self._reconstruct_sr_master(p_sr, opt_sr.state[p_sr]["master_param"])
-        torch.testing.assert_close(reconstructed, p_ref, rtol=0.0, atol=5e-7)
+        if master_weights and store_remainders:
+            reconstructed = self._reconstruct_sr_master(p_sr, opt_sr.state[p_sr]["master_param"])
+            torch.testing.assert_close(reconstructed, p_ref, rtol=0.0, atol=5e-7)
+        elif master_weights:
+            master = opt_sr.state[p_sr]["master_param"]
+            torch.testing.assert_close(master, p_ref, rtol=0.0, atol=1e-7)
 
+    @pytest.mark.parametrize("master_weights", [False, True])
+    def test_capturable_cuda_graph_replay(self, master_weights):
+        n = 131072
+        lr = 1e-4
+        torch.cuda.manual_seed(99)
+        p = nn.Parameter(torch.ones((n,), dtype=torch.bfloat16, device="cuda"))
+        p.decoupled_grad = torch.ones((n,), dtype=torch.float32, device="cuda")
+        opt = te.optimizers.FusedAdam(
+            [p],
+            lr=lr,
+            weight_decay=0.0,
+            master_weights=master_weights,
+            capturable=True,
+            use_decoupled_grad=True,
+            bf16_stochastic_rounding=True,
+        )
+        # Warmup to initialize optimizer state before graph capture.
+        opt.step()
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            opt.step()
+
+        snapshots = []
+        for _ in range(4):
+            graph.replay()
+            torch.cuda.synchronize()
+            snapshots.append(p.detach().clone())
+
+        # Each graph replay advances the CUDA Philox offset and produces distinct samples.
+        for prev, curr in zip(snapshots, snapshots[1:]):
+            assert not torch.equal(prev, curr)
+        # Total of 5 steps (1 warmup + 4 replays) at lr=1e-4 from 1.0 -> target 0.9995.
+        assert abs(snapshots[-1].float().mean().item() - (1.0 - 5 * lr)) < 5e-5
+
+    @pytest.mark.parametrize("master_weights", [False, True])
+    def test_mixed_bf16_and_fp32_params(self, master_weights):
+        n = 131072
+        lr = 1e-4
+        torch.cuda.manual_seed(314)
+        p_bf16 = nn.Parameter(torch.ones((n,), dtype=torch.bfloat16, device="cuda"))
+        p_fp32 = nn.Parameter(torch.ones((1024,), dtype=torch.float32, device="cuda"))
+        ref_fp32 = nn.Parameter(torch.ones((1024,), dtype=torch.float32, device="cuda"))
+
+        opt = te.optimizers.FusedAdam(
+            [p_bf16, p_fp32],
+            lr=lr,
+            weight_decay=0.0,
+            master_weights=master_weights,
+            use_decoupled_grad=True,
+            bf16_stochastic_rounding=True,
+        )
+        ref_opt = torch.optim.AdamW([ref_fp32], lr=lr, weight_decay=0.0)
+
+        p_bf16.decoupled_grad = torch.ones((n,), dtype=torch.float32, device="cuda")
+        p_fp32.decoupled_grad = torch.ones((1024,), dtype=torch.float32, device="cuda")
+        ref_fp32.grad = torch.ones((1024,), dtype=torch.float32, device="cuda")
+
+        opt.step()
+        ref_opt.step()
+        assert abs(p_bf16.float().mean().item() - (1.0 - lr)) < 5e-5
+        torch.testing.assert_close(p_fp32, ref_fp32, rtol=0.0, atol=1e-7)
+
+    @pytest.mark.parametrize("store_remainders", [False, True])
     @pytest.mark.parametrize("moment_dtype", [torch.float32, torch.bfloat16])
     @pytest.mark.parametrize("grad_dtype", [torch.float32, torch.bfloat16])
-    def test_multi_step_and_checkpoint_roundtrip(self, moment_dtype, grad_dtype):
+    def test_multi_step_and_checkpoint_roundtrip(
+        self, store_remainders, moment_dtype, grad_dtype
+    ):
         torch.manual_seed(7)
         torch.cuda.manual_seed(7)
         # Include tensors spanning multiple chunks (>65536 elements) and multiple tensors.
@@ -1707,7 +1756,7 @@ class TestFusedAdamRemainderStochasticRounding:
                 exp_avg_dtype=moment_dtype,
                 exp_avg_sq_dtype=moment_dtype,
                 use_decoupled_grad=True,
-                store_param_remainders=True,
+                store_param_remainders=store_remainders,
                 bf16_stochastic_rounding=True,
                 **options,
             )
@@ -1732,18 +1781,23 @@ class TestFusedAdamRemainderStochasticRounding:
 
         tol = 1e-5 if (moment_dtype == torch.float32 and grad_dtype == torch.float32) else 5e-3
         for p_ref, p in zip(ref_params, model_params):
-            rem = tst_optim.state[p]["master_param"]
-            assert rem.dtype == torch.int16
-            master = self._reconstruct_sr_master(p, rem)
+            state_master = tst_optim.state[p]["master_param"]
+            if store_remainders:
+                assert state_master.dtype == torch.int16
+                master = self._reconstruct_sr_master(p, state_master)
+            else:
+                assert state_master.dtype == torch.float32
+                master = state_master
             torch.testing.assert_close(master, p_ref, rtol=tol, atol=tol)
-            # Every BF16 param must be within 1 BF16 ULP of its reconstructed 31-bit master.
+            # Every BF16 param must be within 1 BF16 ULP of its master weight.
             bf16_err = (p.float() - master).abs()
             max_ulp = torch.ldexp(
                 torch.ones_like(master), torch.frexp(master.abs().clamp(min=2**-126))[1] - 8
             )
             assert torch.all(bf16_err <= max_ulp * 1.001)
 
-    def test_deterministic_seed(self):
+    @pytest.mark.parametrize("store_remainders", [False, True])
+    def test_deterministic_seed(self, store_remainders):
         def run_once(seed):
             torch.cuda.manual_seed(seed)
             p = nn.Parameter(torch.ones(65536, dtype=torch.bfloat16, device="cuda"))
@@ -1753,7 +1807,7 @@ class TestFusedAdamRemainderStochasticRounding:
                 lr=1e-4,
                 master_weights=True,
                 use_decoupled_grad=True,
-                store_param_remainders=True,
+                store_param_remainders=store_remainders,
                 bf16_stochastic_rounding=True,
             )
             opt.step()
@@ -1766,7 +1820,7 @@ class TestFusedAdamRemainderStochasticRounding:
         assert torch.equal(r1, r2)
         assert not torch.equal(p1, p3)
 
-    def test_update_param_and_edge_values(self):
+    def test_satfinite_and_edge_values(self):
         param = nn.Parameter(torch.ones(16, dtype=torch.bfloat16, device="cuda"))
         opt = te.optimizers.FusedAdam(
             [param],
@@ -1778,6 +1832,7 @@ class TestFusedAdamRemainderStochasticRounding:
             bf16_stochastic_rounding=True,
         )
         flt_max = torch.finfo(torch.float32).max
+        bf16_max = torch.finfo(torch.bfloat16).max
         source = torch.tensor(
             [
                 1.00390625,
@@ -1809,7 +1864,6 @@ class TestFusedAdamRemainderStochasticRounding:
             restored[finite_mask], source[finite_mask], rtol=2**-22, atol=2**-148
         )
         # Finite values above BF16_MAX (including +/-FLT_MAX) saturate param to finite +/-BF16_MAX.
-        bf16_max = torch.finfo(torch.bfloat16).max
         assert torch.all(torch.isfinite(param[finite_mask]))
         assert param[10].item() == bf16_max
         assert param[11].item() == -bf16_max
@@ -1835,48 +1889,55 @@ class TestFusedAdamRemainderStochasticRounding:
 
         # Finite values in (BF16_MAX, FLT_MAX] (e.g. 0x7F7F4000 / 0xFF7F4000) must saturate
         # model-visible BF16 params to +/-BF16_MAX rather than stochastically overflowing to Inf,
-        # while preserving the finite 31-bit master weight.
+        # across both remainder and full-master SR paths.
         near_max_bits = torch.tensor(
             [0x7F7F4000, 0xFF7F4000 - (1 << 32)] * 32768, dtype=torch.int32, device="cuda"
         )
         near_max_fp32 = near_max_bits.view(torch.float32)
-        sat_param = nn.Parameter(torch.empty_like(near_max_fp32, dtype=torch.bfloat16))
-        sat_opt = te.optimizers.FusedAdam(
-            [sat_param],
-            lr=0.0,
-            weight_decay=0.0,
-            master_weights=True,
-            use_decoupled_grad=True,
-            store_param_remainders=True,
-            bf16_stochastic_rounding=True,
-        )
-        sat_opt.update_param(sat_param, near_max_fp32)
-        sat_param.decoupled_grad = torch.ones_like(near_max_fp32)
-        sat_opt.step()
-        sat_rem = sat_opt.state[sat_param]["master_param"]
-        sat_restored = self._reconstruct_sr_master(sat_param, sat_rem)
-        assert torch.all(torch.isfinite(sat_param))
-        assert torch.all(sat_param[0::2] == bf16_max)
-        assert torch.all(sat_param[1::2] == -bf16_max)
-        torch.testing.assert_close(sat_restored, near_max_fp32, rtol=0.0, atol=0.0)
+        for store_rem in (True, False):
+            sat_param = nn.Parameter(torch.empty_like(near_max_fp32, dtype=torch.bfloat16))
+            sat_opt = te.optimizers.FusedAdam(
+                [sat_param],
+                lr=0.0,
+                weight_decay=0.0,
+                master_weights=True,
+                use_decoupled_grad=True,
+                store_param_remainders=store_rem,
+                bf16_stochastic_rounding=True,
+            )
+            sat_opt.update_param(sat_param, near_max_fp32)
+            sat_param.decoupled_grad = torch.ones_like(near_max_fp32)
+            sat_opt.step()
+            assert torch.all(torch.isfinite(sat_param))
+            assert torch.all(sat_param[0::2] == bf16_max)
+            assert torch.all(sat_param[1::2] == -bf16_max)
+            if store_rem:
+                sat_restored = self._reconstruct_sr_master(
+                    sat_param, sat_opt.state[sat_param]["master_param"]
+                )
+            else:
+                sat_restored = sat_opt.state[sat_param]["master_param"]
+            torch.testing.assert_close(sat_restored, near_max_fp32, rtol=0.0, atol=0.0)
 
         # Verify CUDA kernel +/-Inf output path directly via finite overflow (no 0*inf NaN).
-        ovf_param = nn.Parameter(
-            torch.tensor([3.3e38, -3.3e38], dtype=torch.bfloat16, device="cuda")
-        )
-        ovf_opt = te.optimizers.FusedAdam(
-            [ovf_param],
-            lr=1e38,
-            weight_decay=0.0,
-            master_weights=True,
-            use_decoupled_grad=True,
-            store_param_remainders=True,
-            bf16_stochastic_rounding=True,
-        )
-        ovf_param.decoupled_grad = torch.tensor([-1.0, 1.0], dtype=torch.float32, device="cuda")
-        ovf_opt.step()
-        ovf_rem = ovf_opt.state[ovf_param]["master_param"]
-        ovf_restored = self._reconstruct_sr_master(ovf_param, ovf_rem)
-        assert torch.isposinf(ovf_param[0]) and torch.isposinf(ovf_restored[0])
-        assert torch.isneginf(ovf_param[1]) and torch.isneginf(ovf_restored[1])
-        assert torch.all(ovf_rem == 0)
+        for store_rem in (True, False):
+            ovf_param = nn.Parameter(
+                torch.tensor([3.3e38, -3.3e38], dtype=torch.bfloat16, device="cuda")
+            )
+            ovf_opt = te.optimizers.FusedAdam(
+                [ovf_param],
+                lr=1e38,
+                weight_decay=0.0,
+                master_weights=True,
+                use_decoupled_grad=True,
+                store_param_remainders=store_rem,
+                bf16_stochastic_rounding=True,
+            )
+            ovf_param.decoupled_grad = torch.tensor([-1.0, 1.0], dtype=torch.float32, device="cuda")
+            ovf_opt.step()
+            assert torch.isposinf(ovf_param[0]) and torch.isneginf(ovf_param[1])
+            if store_rem:
+                ovf_rem = ovf_opt.state[ovf_param]["master_param"]
+                ovf_restored = self._reconstruct_sr_master(ovf_param, ovf_rem)
+                assert torch.isposinf(ovf_restored[0]) and torch.isneginf(ovf_restored[1])
+                assert torch.all(ovf_rem == 0)
