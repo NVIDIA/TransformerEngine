@@ -1715,12 +1715,11 @@ class TestGroupedMLPFusedOp:
         # Unquantized packed weights run through the BF16 fused grouped MLP.
         if single_grouped_weight and quantization not in ("mxfp8", None):
             pytest.skip("single_grouped_weight is only supported for MXFP8 or BF16")
-        if (
-            single_grouped_weight
-            and quantization is None
-            and not is_op_fuser_grouped_tensor_path_supported(None, dtype)
+        # The split-quantize fallback needs separate weights for each expert.
+        recipe = make_recipe(quantization)
+        if single_grouped_weight and not is_op_fuser_grouped_tensor_path_supported(
+            recipe, dtype, split_alignment, torch.device(device)
         ):
-            # Single grouped parameters have no split-quantize fallback.
             pytest.skip("Single grouped parameters require the native grouped-tensor path")
         if single_grouped_bias and not bias:
             pytest.skip("single_grouped_bias requires bias=True")
@@ -1899,8 +1898,6 @@ class TestGroupedMLPFusedOp:
         y_ref.backward(dy_ref)
 
         # Construct operations
-        recipe = make_recipe(quantization)
-
         def _make_scaled_act():
             return _make_scaled_activation(
                 activation,
