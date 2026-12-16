@@ -22,10 +22,10 @@ from transformer_engine.pytorch.utils import (
 )
 from transformer_engine.pytorch.constants import (
     AttnTypes,
+    _FusedProjections,
     AttnBiasTypes,
     CPLoadBalancingStrategy,
     dist_group_type,
-    _FusionSites,
 )
 from transformer_engine.pytorch.distributed import (
     get_distributed_world_size,
@@ -250,7 +250,8 @@ class MultiheadAttention(torch.nn.Module):
                     used for forward propagation and activation recompute phase.
     """
 
-    _projection_cp_fusion_sites = _FusionSites.ALL
+
+    _fused_cp_projections = _FusedProjections(0)
 
     def __init__(
         self,
@@ -370,8 +371,6 @@ class MultiheadAttention(torch.nn.Module):
         self.q_norm, self.k_norm = self._create_qk_norm_modules(
             qk_norm_type, qk_norm_eps, device, seq_length, micro_batch_size, params_dtype
         )
-
-        self._projection_cp_fusion_enabled = os.getenv("NVTE_MHA_PROJECTION_CP_FUSION", "0") == "1"
 
         qkv_parallel_mode = "column" if set_parallel_mode else None
 
@@ -655,37 +654,6 @@ class MultiheadAttention(torch.nn.Module):
             "Supported types: ['L2Normalization', 'RMSNorm', 'LayerNorm']"
         )
 
-    def configure_projection_cp_fusion(
-        self,
-        *,
-        qkv_fprop: bool | None = None,
-        proj_fprop: bool | None = None,
-        qkv_dgrad: bool | None = None,
-        proj_dgrad: bool | None = None,
-    ) -> None:
-        """Choose projection/all-to-all fusion sites for this layer's future forwards.
-
-        All sites start enabled. False selects separate GEMM and all-to-all for the
-        projection's forward (fprop) or input gradient (dgrad). Omitted or None values
-        keep their settings. Use identical choices for this layer on all CP ranks and
-        during recomputation. Each backward uses the choices saved by its forward.
-        Enable NVTE_MHA_PROJECTION_CP_FUSION=1 at construction for these settings to
-        take effect. With every site disabled, an eligible plan still exchanges tokens
-        at the projections.
-        """
-        sites = self._projection_cp_fusion_sites
-        for value, site in (
-            (qkv_fprop, _FusionSites.QKV_FWD),
-            (proj_fprop, _FusionSites.PROJ_FWD),
-            (qkv_dgrad, _FusionSites.QKV_DGRAD),
-            (proj_dgrad, _FusionSites.PROJ_DGRAD),
-        ):
-            if value is not None:
-                if not isinstance(value, bool):
-                    raise TypeError("Projection CP fusion switches must be booleans")
-                sites = sites | site if value else sites & ~site
-        self._projection_cp_fusion_sites = sites
-
     def set_tensor_parallel_group(self, tp_group: Union[dist_group_type, None]) -> None:
         """
         Set the tensor parallel group for the given
@@ -705,6 +673,10 @@ class MultiheadAttention(torch.nn.Module):
         cp_stream: torch.cuda.Stream,
         cp_comm_type: str = "p2p",
         load_balancing_strategy=CPLoadBalancingStrategy.DUAL_CHUNK_SWAP,
+        *,
+        fuse_qkv_proj: bool | None = None,
+        fuse_out_proj: bool | None = None,
+        max_local_tokens: int | None = None,
     ) -> None:
         """
         Set the context parallel attributes for the given
@@ -736,7 +708,35 @@ class MultiheadAttention(torch.nn.Module):
                         p2p between sub-groups (e.g., via IBLink).
         load_balancing_strategy : CPLoadBalancingStrategy
                                   token partition strategy for context-parallel attention.
+        fuse_qkv_proj, fuse_out_proj : optional bool
+                      Fuse the selected self-attention projection's forward and input-gradient
+                      GEMMs with all-to-all. Both default off. On the same CP group, omitted
+                      switches keep their values. Use identical settings on all CP ranks and
+                      during recomputation. With both off, attention uses its native CP path.
+                      Fusion requires mega_up, SM100, bias-free BF16, TP1, zero dropout and
+                      dual-chunk A2A on 2, 4 or 8 ranks.
+        max_local_tokens : optional int
+                      Fixed local token capacity shared by this group's layers. Set a positive
+                      size before or when first enabling fusion. Workspaces allocate on first
+                      use; larger batches use native attention.
         """
+        same_group = cp_group is getattr(self.core_attention, "cp_group", None)
+        projections = self._fused_cp_projections if same_group else _FusedProjections(0)
+        for enabled, projection in (
+            (fuse_qkv_proj, _FusedProjections.QKV),
+            (fuse_out_proj, _FusedProjections.OUT),
+        ):
+            if enabled is not None:
+                if not isinstance(enabled, bool):
+                    raise TypeError("Projection CP fusion switches must be booleans")
+                projections = projections | projection if enabled else projections & ~projection
+        if max_local_tokens is not None or projections:
+            from .fused_projection_cp import _configure_workspace_capacity
+
+            _configure_workspace_capacity(cp_group, max_local_tokens)
+        if self._fused_cp_projections and (not projections or not same_group):
+            self._megaup_validated_contract = None
+        self._fused_cp_projections = projections
         if isinstance(cp_group, dist_group_type):
             self.cp_size = get_distributed_world_size(cp_group)
             self.cp_rank = get_distributed_rank(cp_group)
@@ -941,7 +941,7 @@ class MultiheadAttention(torch.nn.Module):
         projection_ops = None
         projection_cp_fusion_plan = None
         # Planning can enter a collective. Every opted-in rank must call it, even on fallback.
-        if self._projection_cp_fusion_enabled:
+        if self._fused_cp_projections:
             from . import fused_projection_cp as projection_ops
 
             projection_cp_fusion_plan = projection_ops.prepare_projection_cp_fusion(

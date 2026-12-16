@@ -1648,43 +1648,48 @@ def test_projection_cp_fusion_constructor_gate():
 
     script = dedent(
         """
-        import os, sys, torch
+        import sys, torch
+        import pytest
         import transformer_engine.pytorch as te
+        from transformer_engine.pytorch.constants import _FusedProjections
 
         opts = dict(fuse_qkv_params=True, bias=False, params_dtype=torch.bfloat16, device="meta")
-        for enabled in ("0", "1"):
-            os.environ["NVTE_MHA_PROJECTION_CP_FUSION"] = enabled
-            plain = te.MultiheadAttention(256, 4, **opts)
-            norm = te.MultiheadAttention(256, 4, input_layernorm=True, **opts)
-            assert plain._projection_cp_fusion_enabled == (enabled == "1")
-            assert type(plain.qkv) is type(plain.proj) is type(norm.proj) is te.Linear
-            assert type(norm.layernorm_qkv) is te.LayerNormLinear
-            assert "transformer_engine.pytorch.attention.fused_projection_cp" not in sys.modules
-
-        from transformer_engine.pytorch.constants import _FusionSites
-
-        assert plain._projection_cp_fusion_sites == norm._projection_cp_fusion_sites == _FusionSites.ALL
-        plain.configure_projection_cp_fusion(qkv_fprop=False)
-        plain.configure_projection_cp_fusion(qkv_fprop=None, proj_dgrad=False)
-        expected = _FusionSites.PROJ_FWD | _FusionSites.QKV_DGRAD
-        try:
-            plain.configure_projection_cp_fusion(qkv_fprop=True, proj_dgrad=1)
-        except TypeError:
-            pass
-        else:
-            raise AssertionError("Invalid site switch accepted")
-        assert plain._projection_cp_fusion_sites == expected
-        assert norm._projection_cp_fusion_sites == _FusionSites.ALL
+        plain = te.MultiheadAttention(256, 4, **opts)
+        norm = te.MultiheadAttention(256, 4, input_layernorm=True, **opts)
+        assert type(plain.qkv) is type(plain.proj) is type(norm.proj) is te.Linear
+        assert type(norm.layernorm_qkv) is te.LayerNormLinear
+        dist = torch.distributed
+        dist.init_process_group("gloo", rank=0, world_size=1, store=dist.HashStore())
+        args = (dist.group.WORLD, [0], None, "a2a")
+        layer = te.TransformerLayer(256, 512, 4, device="meta")
+        class LegacyChild(torch.nn.Module):
+            def set_context_parallel_group(self, group, ranks, stream, comm_type):
+                assert group is dist.group.WORLD
+        layer.legacy = LegacyChild()
+        layer.set_context_parallel_group(*args, fuse_out_proj=None, max_local_tokens=None)
+        norm.set_context_parallel_group(*args)
+        assert plain._fused_cp_projections == norm._fused_cp_projections == 0
         assert "transformer_engine.pytorch.attention.fused_projection_cp" not in sys.modules
-        from transformer_engine.pytorch.attention.fused_projection_cp import reserve_projection_cp_workspace
+        with pytest.raises(ValueError, match="max_local_tokens"):
+            plain.set_context_parallel_group(*args, fuse_qkv_proj=True)
+        plain.set_context_parallel_group(*args, fuse_qkv_proj=True, max_local_tokens=64)
+        with pytest.raises(TypeError, match="booleans"):
+            plain.set_context_parallel_group(*args, fuse_qkv_proj=False, fuse_out_proj=1)
+        assert plain._fused_cp_projections == _FusedProjections.QKV
+        plain.set_context_parallel_group(*args, fuse_out_proj=True)
+        assert plain._fused_cp_projections == _FusedProjections.ALL
+        layer.set_context_parallel_group(*args, fuse_out_proj=True)
+        assert layer.self_attention._fused_cp_projections == _FusedProjections.OUT
+        assert norm._fused_cp_projections == 0
         assert "mega_up" not in sys.modules
+        dist.destroy_process_group()
         """
     )
     subprocess.run([sys.executable, "-c", script], check=True)
 
 
 @pytest.mark.parametrize("normalization,bias", [("LayerNorm", True), ("RMSNorm", False)])
-def test_projection_cp_fusion_norm_native_api(normalization, bias, monkeypatch):
+def test_projection_cp_fusion_norm_native_api(normalization, bias, request):
     """Opted-in and ordinary MHA own identical checkpoint and optimizer state."""
     from transformer_engine.pytorch import MultiheadAttention
 
@@ -1698,10 +1703,21 @@ def test_projection_cp_fusion_norm_native_api(normalization, bias, monkeypatch):
         return_layernorm_output=True,
         zero_centered_gamma=True,
     )
-    monkeypatch.setenv("NVTE_MHA_PROJECTION_CP_FUSION", "0")
     native_mha = MultiheadAttention(32, 4, **options)
-    monkeypatch.setenv("NVTE_MHA_PROJECTION_CP_FUSION", "1")
     candidate_mha = MultiheadAttention(32, 4, **options)
+    dist = torch.distributed
+    if not dist.is_initialized():
+        dist.init_process_group("gloo", rank=0, world_size=1, store=dist.HashStore())
+        request.addfinalizer(dist.destroy_process_group)
+    candidate_mha.set_context_parallel_group(
+        dist.group.WORLD,
+        list(range(dist.get_world_size())),
+        None,
+        "a2a",
+        fuse_qkv_proj=True,
+        fuse_out_proj=True,
+        max_local_tokens=32,
+    )
     candidate_mha.load_state_dict(native_mha.state_dict(), strict=True)
     assert list(dict(candidate_mha.named_parameters())) == list(dict(native_mha.named_parameters()))
     native, candidate = native_mha.layernorm_qkv, candidate_mha.layernorm_qkv

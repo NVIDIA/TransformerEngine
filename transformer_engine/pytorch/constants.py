@@ -12,14 +12,12 @@ import torch.distributed
 import transformer_engine_torch as tex
 
 
-class _FusionSites(enum.IntFlag):
-    """Internal route bits for CP projection forward and input gradients."""
+class _FusedProjections(enum.IntFlag):
+    """CP projections whose forward and input-gradient use fused kernels."""
 
-    QKV_FWD = 1
-    PROJ_FWD = 2
-    PROJ_DGRAD = 4
-    QKV_DGRAD = 8
-    ALL = QKV_FWD | PROJ_FWD | PROJ_DGRAD | QKV_DGRAD
+    QKV = 1
+    OUT = 2
+    ALL = QKV | OUT
 
 
 class CPLoadBalancingStrategy(enum.Enum):

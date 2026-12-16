@@ -4,16 +4,16 @@
 
 """Context-parallel all-to-all fused into MHA's QKV and output projections.
 
-Callers choose fusion sites per MHA layer and may reserve workspace for a CP group
-before its first allocation. With NVTE_MHA_PROJECTION_CP_FUSION=1 at construction,
-MHA calls prepare_projection_cp_fusion on every forward. None selects the native
+Callers choose projections and set a CP group's workspace capacity through
+set_context_parallel_group. When either projection is enabled, MHA calls
+prepare_projection_cp_fusion on every forward. None selects the native
 projections and attention's configured CP communication. All CP ranks must agree.
 
 A _ProjectionCPFusionPlan holds one forward's qkv_proj and out_proj runners,
 token-order maps and THD boundaries. MHA reorders exchanged QKV into sequence order
 for RoPE and attention. CP attention returns its output in rank order for out_proj.
-An enabled site fuses GEMM and all-to-all. A disabled site runs them separately
-at the same projection.
+An enabled projection fuses GEMM and all-to-all in both directions. A disabled
+projection runs them separately while the other projection is enabled.
 
 Each rank allocates the group's QKV and output workspaces as needed and reuses them
 across compatible layers. Each _Projection call saves its runner and operands for
@@ -32,7 +32,7 @@ from transformer_engine.pytorch.module import LayerNormLinear, Linear
 from transformer_engine.pytorch.cpp_extensions import general_gemm
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 from transformer_engine.pytorch.cpu_offload import is_cpu_offload_enabled
-from transformer_engine.pytorch.constants import CPLoadBalancingStrategy, _FusionSites
+from transformer_engine.pytorch.constants import CPLoadBalancingStrategy, _FusedProjections
 from transformer_engine.debug.pytorch.debug_state import TEDebugState
 from ..module._common import apply_normalization
 from .dot_product_attention.context_parallel import (
@@ -44,25 +44,27 @@ from .dot_product_attention.context_parallel import (
 
 # CP group -> [QKV, output]. Each workspace is allocated collectively on first use.
 _RUNTIMES = {}
-# Pending hints for the capacity shared by both workspaces after the first allocation.
-_WORKSPACE_HINTS = {}
+_WORKSPACE_CAPACITIES = {}
 
 
-def reserve_projection_cp_workspace(cp_group: dist.ProcessGroup, *, max_local_tokens: int) -> None:
-    """Set the minimum local token capacity for this CP group's first workspace allocation.
-
-    Pass the same positive integer on every rank before allocation. The first workspace
-    uses the larger of the hint and the local token count. Larger calls use native
-    attention. The hint allocates no memory and has no effect after the first allocation.
-    If ranks compare different effective capacities, they all fall back.
-    """
-    # pylint: disable-next=unidiomatic-typecheck
-    if type(max_local_tokens) is not int or max_local_tokens <= 0:
-        raise ValueError("max_local_tokens must be a positive integer")
+def _configure_workspace_capacity(cp_group, max_local_tokens):
+    """Declare or reuse the group's fixed capacity without allocating a workspace."""
     if not isinstance(cp_group, dist.ProcessGroup):
-        raise TypeError("cp_group must be a process group")
-    if not any(_RUNTIMES.get(cp_group, ())):
-        _WORKSPACE_HINTS[cp_group] = max_local_tokens
+        raise TypeError("Projection CP fusion requires a process group")
+    capacity = _WORKSPACE_CAPACITIES.get(cp_group)
+    if max_local_tokens is None:
+        if capacity is None:
+            raise ValueError("Set max_local_tokens before enabling projection CP fusion")
+    else:
+        if (
+            isinstance(max_local_tokens, bool)
+            or not isinstance(max_local_tokens, int)
+            or max_local_tokens <= 0
+        ):
+            raise ValueError("max_local_tokens must be a positive integer")
+        if capacity is not None and capacity != max_local_tokens:
+            raise ValueError("max_local_tokens must match the CP group's configured capacity")
+        _WORKSPACE_CAPACITIES[cp_group] = max_local_tokens
 
 
 class _THDReorder(torch.autograd.Function):
@@ -138,7 +140,7 @@ class _ProjectionCPFusionRunner:
 
     Peer runs GEMM then A2A for QKV forward and output input gradient.
     Pull runs A2A then GEMM for output forward and QKV input gradient.
-    Disabled sites run TE GEMM and all-to-all separately.
+    Disabled projections run TE GEMM and all-to-all separately.
     """
 
     def __init__(
@@ -153,8 +155,6 @@ class _ProjectionCPFusionRunner:
         *,
         group,
         cp,
-        fuse_forward=True,
-        fuse_dgrad=True,
     ):
         if head_dim <= 0 or (interleave_heads is not None and interleave_heads <= 0):
             raise ValueError("CP projection head dimensions must be positive")
@@ -163,7 +163,6 @@ class _ProjectionCPFusionRunner:
         self.interleave_heads = interleave_heads
         self.validate_group, self.validation_state = validate_group, validation_state
         self.peer_cache = peer_cache
-        self.fuse_forward, self.fuse_dgrad = fuse_forward, fuse_dgrad
 
     def validate(self, linear, x):
         """Raise ValueError if the module or its 2-D input cannot use this runner."""
@@ -248,9 +247,8 @@ class _ProjectionCPFusionRunner:
         n, k = weight.shape
         d, p = self.head_dim, self.cp
         weight = self._pack_qkv_rows(weight)
-        if not self.fuse_forward:
-            y, operand = self._split(weight.contiguous(), x, to_heads=self.is_qkv, grad=False)
-            return y, operand
+        if self.runtime is None:
+            return self._split(weight.contiguous(), x, to_heads=self.is_qkv, grad=False)
         if self.is_qkv:
             from mega_up import peer_write_gemm_thd, prepare_peer_write_gemm_thd
 
@@ -309,7 +307,7 @@ class _ProjectionCPFusionRunner:
             # Wgrad-only needs the inverse exchange, not an otherwise unused GEMM.
             return None, self._exchange(dy, False)
         weight = self._pack_qkv_rows(weight)
-        if not self.fuse_dgrad:
+        if self.runtime is None:
             dx, materialized_dy = self._split(
                 weight.contiguous(), dy, to_heads=not self.is_qkv, grad=True
             )
@@ -346,40 +344,37 @@ class _ProjectionCPFusionRunner:
 class _ProjectionCPFusionPlan:
     """Hold one forward's QKV and output runners and maps between rank and attention order."""
 
-    def __init__(self, mha, x, runtimes, cp, cu, batch, sequence, validate, contract, sites):
+    def __init__(self, mha, x, runtimes, cp, cu, batch, sequence, validate, contract):
         self.format, self.cu = mha.qkv_format, cu
         self.batch, self.sequence, self.cp = batch, sequence, cp
-        self.heads, self.d = mha.num_attention_heads, mha.hidden_size_per_attention_head
+        self.d = mha.hidden_size_per_attention_head
         self.hidden = mha.proj.out_features
         self.qkv_width = mha.hidden_size_q + 2 * mha.hidden_size_kv
+        qkv_runtime, out_runtime = runtimes
         peer_cache = None
-        if sites & _FusionSites.QKV_FWD:
+        if qkv_runtime is not None:
             peer_cache = getattr(mha, "_megaup_peer_binding", None)
             if peer_cache is None:
                 peer_cache = {}
                 object.__setattr__(mha, "_megaup_peer_binding", peer_cache)
         self.qkv_proj = _ProjectionCPFusionRunner(
-            runtimes[0],
+            qkv_runtime,
             True,
             self.d,
-            None if mha.qkv_weight_interleaved else self.heads,
+            None if mha.qkv_weight_interleaved else mha.num_attention_heads,
             validate,
             contract,
             peer_cache,
             group=mha.core_attention.cp_group,
             cp=cp,
-            fuse_forward=bool(sites & _FusionSites.QKV_FWD),
-            fuse_dgrad=bool(sites & _FusionSites.QKV_DGRAD),
         )
         self.out_proj = _ProjectionCPFusionRunner(
-            runtimes[1],
+            out_runtime,
             False,
             self.d,
             validate_group=validate,
             group=mha.core_attention.cp_group,
             cp=cp,
-            fuse_forward=bool(sites & _FusionSites.PROJ_FWD),
-            fuse_dgrad=bool(sites & _FusionSites.PROJ_DGRAD),
         )
         self.to_sequence = self.to_rank = None
         if self.format != "thd":
@@ -535,7 +530,7 @@ def prepare_projection_cp_fusion(
     if not isinstance(group, dist.ProcessGroup) or dist.get_world_size(group) == 1:
         return None
     if x.is_cuda and torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("NVTE_MHA_PROJECTION_CP_FUSION does not support CUDA graph capture")
+        raise RuntimeError("Projection CP fusion does not support CUDA graph capture")
 
     cp = dist.get_world_size(group)
     heads, head_dim = mha.num_attention_heads, mha.hidden_size_per_attention_head
@@ -570,7 +565,7 @@ def prepare_projection_cp_fusion(
     weight = getattr(qkv, "weight", None)
     out_weight = getattr(mha.proj, "weight", None)
     qkv_type = LayerNormLinear if mha.input_layernorm else Linear
-    sites = mha._projection_cp_fusion_sites
+    mask = mha._fused_cp_projections
     valid = (
         eligible_call
         and metadata_valid
@@ -628,16 +623,10 @@ def prepare_projection_cp_fusion(
     )
     runtimes = _RUNTIMES.get(group, (None, None))
     widths = (qkv_width, width)
-    required = (
-        sites & (_FusionSites.QKV_FWD | _FusionSites.QKV_DGRAD),
-        sites & (_FusionSites.PROJ_FWD | _FusionSites.PROJ_DGRAD),
-    )
+    required = (mask & _FusedProjections.QKV, mask & _FusedProjections.OUT)
     missing = [i for i in range(2) if required[i] and runtimes[i] is None]
-    existing = runtimes[0] or runtimes[1]
     rows = batch * sequence
-    capacity = (
-        existing.max_rows if existing is not None else max(rows, _WORKSPACE_HINTS.get(group, 0))
-    )
+    capacity = _WORKSPACE_CAPACITIES[group]
     valid = valid and sequence > 0 and (thd or sequence % 2 == 0) and batch > 0
     valid = (
         valid
@@ -670,7 +659,7 @@ def prepare_projection_cp_fusion(
     )
     if debug or group not in _RUNTIMES or missing:
         slots = tuple(None if r is None else r.hidden for r in runtimes)
-        record = (signature, sites, debug, slots, capacity)
+        record = (signature, mask, debug, slots, capacity)
         records = [None] * cp
         dist.all_gather_object(records, record, group=group)
         if not all(peer == record for peer in records):
@@ -695,7 +684,6 @@ def prepare_projection_cp_fusion(
             runtimes[i] = initialize_runtime(
                 group, hidden=widths[i], max_rows=capacity, device=x.device
             )
-        _WORKSPACE_HINTS.pop(group, None)
 
     if not debug:
         same_input = (
@@ -703,15 +691,15 @@ def prepare_projection_cp_fusion(
             and contract["group"] is group
             and contract["signature"] == signature
         )
-        if not same_input or sites != contract["sites"]:
+        if not same_input or mask != contract["mask"]:
             # Older graphs keep their contract. New inputs or newly enabled sites need validation.
-            ready = same_input and contract["ready"] and not (sites & ~contract["sites"])
-            contract = {"group": group, "signature": signature, "sites": sites, "ready": ready}
+            ready = same_input and contract["ready"] and not (mask & ~contract["mask"])
+            contract = {"group": group, "signature": signature, "mask": mask, "ready": ready}
             object.__setattr__(mha, "_megaup_validated_contract", contract)
     validate_group = contract is None or not contract["ready"]
     active = tuple(runtime if enabled else None for runtime, enabled in zip(runtimes, required))
     plan = _ProjectionCPFusionPlan(
-        mha, x, active, cp, cu_seqlens, batch, sequence, validate_group, contract, sites
+        mha, x, active, cp, cu_seqlens, batch, sequence, validate_group, contract
     )
     plan.maxima = maxima
     return plan

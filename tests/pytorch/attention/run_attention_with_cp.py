@@ -1173,6 +1173,13 @@ def run_dpa_with_cp(
             pass
 
 
+def _set_projection_fusion(mha, **choices):
+    core = mha.core_attention
+    mha.set_context_parallel_group(
+        core.cp_group, core.cp_global_ranks, core.cp_stream, "a2a", **choices
+    )
+
+
 def _check_projection_cp_fusion_reuse(candidate, reference, x, dy, rope, metadata, compare, group):
     """Compatible input changes refresh backend validation and preserve older graphs."""
     from unittest.mock import patch
@@ -1226,9 +1233,9 @@ def _check_projection_cp_fusion_reuse(candidate, reference, x, dy, rope, metadat
 
     step(cu, (14, 14, 1))
     step(cu, (0, 0, 0))
-    candidate.configure_projection_cp_fusion(proj_dgrad=False)
+    _set_projection_fusion(candidate, fuse_out_proj=False)
     step(cu, (0, 0, 0))
-    candidate.configure_projection_cp_fusion(proj_dgrad=True)
+    _set_projection_fusion(candidate, fuse_out_proj=True)
     step(cu, (14, 14, 0))  # Re-enable backend preflight without repeating the TE agreement.
     cu = cu.clone()
     step(cu, (0, 0, 1))  # Equivalent new identity rereads without changing the contract.
@@ -1285,15 +1292,15 @@ def _check_projection_cp_fusion_reuse(candidate, reference, x, dy, rope, metadat
     # A backward from an older mask must not certify a newly enabled kernel.
     a = torch.tensor([0, 32 * cp, 80 * cp], device="cuda", dtype=torch.int32)
     candidate.zero_grad(set_to_none=True)
-    candidate.configure_projection_cp_fusion(proj_dgrad=False)
+    _set_projection_fusion(candidate, fuse_out_proj=False)
     with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION_DEBUG="0"):
         ya = candidate(x.clone().requires_grad_(), rotary_pos_emb=rope, **arguments(a))
         state_a = candidate._megaup_validated_contract
         with patch.object(dist, "all_gather_object", wraps=dist.all_gather_object) as gathers:
             yb = candidate(x.clone().requires_grad_(), rotary_pos_emb=rope, **arguments(a))
-            assert gathers.call_count == 7  # Nested forward checks only, no TE checks.
+            assert gathers.call_count == 4  # Only the QKV forward uses a fused kernel.
         assert candidate._megaup_validated_contract is state_a and not state_a["ready"]
-        candidate.configure_projection_cp_fusion(proj_dgrad=True)
+        _set_projection_fusion(candidate, fuse_out_proj=True)
         yc = candidate(
             x.clone().requires_grad_(), rotary_pos_emb=rope, **arguments(a, maximum + 2 * cp)
         )
@@ -1325,18 +1332,19 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
 
     plan_args = dict(eligible_call=True, rotary_pos_emb=None, attn_mask_type="causal")
     # The GEMM tile widths fit CP2, but the model width cannot be viewed as D96 heads.
-    with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION="1"):
-        rectangular = MultiheadAttention(
-            **{
-                **arguments,
-                "num_attention_heads": 16,
-                "num_gqa_groups": 16,
-                "kv_channels": 96,
-                "input_layernorm": False,
-                "return_layernorm_output": False,
-            }
-        ).cuda()
-    rectangular.set_context_parallel_group(group, ranks, mha.core_attention.cp_stream, "a2a")
+    rectangular = MultiheadAttention(
+        **{
+            **arguments,
+            "num_attention_heads": 16,
+            "num_gqa_groups": 16,
+            "kv_channels": 96,
+            "input_layernorm": False,
+            "return_layernorm_output": False,
+        }
+    ).cuda()
+    rectangular.set_context_parallel_group(
+        group, ranks, mha.core_attention.cp_stream, "a2a", fuse_qkv_proj=True
+    )
     assert prepare_projection_cp_fusion(rectangular, x, **plan_args) is None
 
     # A custom projection on one rank must preserve native forward on every rank.
@@ -1356,7 +1364,7 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
     with proj.register_forward_hook(lambda *_: calls.append(True)), patch.object(
         mha, "proj", proj
     ), torch.no_grad():
-        with patch.object(mha, "_projection_cp_fusion_enabled", False):
+        with patch.object(mha, "_fused_cp_projections", 0):
             expected = mha(x)
         torch.testing.assert_close(mha(x), expected, atol=0, rtol=0)
         assert len(calls) == 2
@@ -1366,47 +1374,49 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
         class TensorSubclass(torch.Tensor):
             pass
 
-        mha.configure_projection_cp_fusion(qkv_fprop=dist.get_rank(group) == 0)
+        _set_projection_fusion(mha, fuse_qkv_proj=dist.get_rank(group) == 0)
         assert prepare_projection_cp_fusion(mha, x, **plan_args) is None
-        mha.configure_projection_cp_fusion(qkv_fprop=False)
+        _set_projection_fusion(mha, fuse_qkv_proj=False)
         rank_input = x.as_subclass(TensorSubclass) if dist.get_rank(group) == 0 else x
         assert prepare_projection_cp_fusion(mha, rank_input, **plan_args) is None
-        mha.configure_projection_cp_fusion(
-            qkv_fprop=False, qkv_dgrad=False, proj_fprop=False, proj_dgrad=False
-        )
-        with patch.dict(sys.modules, mega_up=None):
-            split = prepare_projection_cp_fusion(mha, x[:2], **plan_args)
-        assert split.qkv_proj.runtime is split.out_proj.runtime is None
-        assert implementation._RUNTIMES[group] == [None, None]
+        _set_projection_fusion(mha, fuse_qkv_proj=False, fuse_out_proj=False)
+        with patch.object(
+            implementation, "prepare_projection_cp_fusion", side_effect=AssertionError
+        ):
+            torch.testing.assert_close(mha(x), other_mha(x))
+        assert group not in implementation._RUNTIMES
 
     capacity = x.numel() // x.shape[-1] + 2
     with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION_DEBUG="0"):
-        implementation.reserve_projection_cp_workspace(group, max_local_tokens=capacity)
-        with pytest.raises(ValueError):
-            implementation.reserve_projection_cp_workspace(group, max_local_tokens=True)
-        mha.configure_projection_cp_fusion(proj_fprop=True)
+        with pytest.raises(ValueError, match="positive integer"):
+            _set_projection_fusion(mha, max_local_tokens=True)
+        _set_projection_fusion(mha, fuse_out_proj=True)
+        assert prepare_projection_cp_fusion(mha, torch.cat((x, x)), **plan_args) is None
+        assert group not in implementation._RUNTIMES
         first = prepare_projection_cp_fusion(mha, x, **plan_args)
         assert first.qkv_proj.runtime is None and first.out_proj.runtime.max_rows == capacity
         assert implementation._RUNTIMES[group] == [None, first.out_proj.runtime]
         # Enabling QKV later must use the group's established row capacity.
-        implementation.reserve_projection_cp_workspace(group, max_local_tokens=capacity + 2)
-        mha.configure_projection_cp_fusion(qkv_fprop=True, qkv_dgrad=True, proj_dgrad=True)
+        with pytest.raises(ValueError, match="configured capacity"):
+            _set_projection_fusion(mha, max_local_tokens=capacity + 2)
+        _set_projection_fusion(mha, fuse_qkv_proj=True)
         both = prepare_projection_cp_fusion(mha, x, **plan_args)
         assert (
             both.qkv_proj.runtime.max_rows == capacity
             and both.out_proj.runtime is first.out_proj.runtime
         )
-        other_mha.configure_projection_cp_fusion(qkv_fprop=False)
+        _set_projection_fusion(other_mha, fuse_out_proj=True)
         with patch.object(dist, "all_gather_object", wraps=dist.all_gather_object) as gathers:
             other = prepare_projection_cp_fusion(other_mha, x, **plan_args)
-            assert other.qkv_proj.validate_group and not other.qkv_proj.fuse_forward
-            assert both.qkv_proj.fuse_forward and gathers.call_count == 0
+            assert other.qkv_proj.validate_group and other.qkv_proj.runtime is None
+            assert both.qkv_proj.runtime is not None and gathers.call_count == 0
 
     with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION_DEBUG="1"), patch.object(
         dist, "all_gather_object", wraps=dist.all_gather_object
     ) as gathers:
         assert prepare_projection_cp_fusion(mha, x, **plan_args).qkv_proj.validate_group
         assert gathers.call_count == 1
+    _set_projection_fusion(other_mha, fuse_out_proj=False)
 
 
 def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_sites=False):
@@ -1418,7 +1428,7 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
 
     from mega_up.ops import PreparedHeadShardPullGemmTHD, PreparedPeerWriteGemmTHD
 
-    from transformer_engine.pytorch.constants import _FusionSites
+    from transformer_engine.pytorch.constants import _FusedProjections
     from transformer_engine.pytorch.attention.fused_projection_cp import linear_with_cp_a2a
     from transformer_engine.pytorch import MultiheadAttention
     from transformer_engine.pytorch.attention import RotaryPositionEmbedding
@@ -1615,17 +1625,24 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         zero_centered_gamma=thd,
                         layernorm_epsilon=3e-4,
                     )
-                with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION="0"):
-                    reference = MultiheadAttention(**arguments).cuda()
-                with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION="1"):
-                    candidate = MultiheadAttention(**arguments).cuda()
+                reference = MultiheadAttention(**arguments).cuda()
+                candidate = MultiheadAttention(**arguments).cuda()
                 candidate.load_state_dict(reference.state_dict())
                 original_keys = set(candidate.state_dict())
                 original_parameters = {
                     name: id(value) for name, value in candidate.named_parameters()
                 }
-                for module in (reference, candidate):
-                    module.set_context_parallel_group(group, ranks, torch.cuda.Stream(), "a2a")
+                reference.set_context_parallel_group(group, ranks, torch.cuda.Stream(), "a2a")
+                capacity = sum(lengths) + (2 if test_sites else 0)
+                candidate.set_context_parallel_group(
+                    group,
+                    ranks,
+                    torch.cuda.Stream(),
+                    "a2a",
+                    fuse_qkv_proj=True,
+                    fuse_out_proj=True,
+                    max_local_tokens=capacity,
+                )
                 rope = RotaryPositionEmbedding(128)(maximum).cuda() if use_rope else None
                 shape = (
                     (sum(lengths), width)
@@ -1703,9 +1720,14 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                     # still needs dz for gamma/beta. The returned norm gets its own dy.
                     cp_before = tuple(cp_calls)
                     masks = (
-                        [_FusionSites.ALL, 0, *(_FusionSites.ALL ^ site for site in _FusionSites)]
+                        [
+                            _FusedProjections.ALL,
+                            0,
+                            _FusedProjections.QKV,
+                            _FusedProjections.OUT,
+                        ]
                         if test_sites
-                        else [_FusionSites.ALL] * 2
+                        else [_FusedProjections.ALL] * 2
                     )
                     graphs = []
                     for microbatch, mask in enumerate(masks):
@@ -1725,11 +1747,10 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         dy, dz = (torch.randn_like(x) * 0.1 for _ in range(2))
                         before = peer_calls, pull_calls
                         if test_sites:
-                            candidate.configure_projection_cp_fusion(
-                                qkv_fprop=bool(mask & _FusionSites.QKV_FWD),
-                                proj_fprop=bool(mask & _FusionSites.PROJ_FWD),
-                                proj_dgrad=bool(mask & _FusionSites.PROJ_DGRAD),
-                                qkv_dgrad=bool(mask & _FusionSites.QKV_DGRAD),
+                            _set_projection_fusion(
+                                candidate,
+                                fuse_qkv_proj=bool(mask & _FusedProjections.QKV),
+                                fuse_out_proj=bool(mask & _FusedProjections.OUT),
                             )
                         ref_out = reference(xr, rotary_pos_emb=rope, **metadata)
                         with patch.dict(sys.modules, mega_up=None) if not mask else nullcontext():
@@ -1740,8 +1761,8 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         uniform(
                             (peer_calls - before[0], pull_calls - before[1])
                             == (
-                                bool(mask & _FusionSites.QKV_FWD),
-                                bool(mask & _FusionSites.PROJ_FWD),
+                                bool(mask & _FusedProjections.QKV),
+                                bool(mask & _FusedProjections.OUT),
                             ),
                             f"forward fusion sites {int(mask)}",
                         )
@@ -1757,8 +1778,8 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         uniform(
                             (peer_calls - before[0], pull_calls - before[1])
                             == (
-                                bool(mask & _FusionSites.PROJ_DGRAD),
-                                bool(mask & _FusionSites.QKV_DGRAD),
+                                bool(mask & _FusedProjections.OUT),
+                                bool(mask & _FusedProjections.QKV),
                             ),
                             f"backward fusion sites {int(mask)}",
                         )
@@ -1768,14 +1789,12 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         for name, param in candidate.named_parameters():
                             compare(param.grad, ref_parameters[name].grad, name)
                     if test_sites:
-                        candidate.configure_projection_cp_fusion(
-                            qkv_fprop=True, proj_fprop=True, qkv_dgrad=True, proj_dgrad=True
-                        )
+                        _set_projection_fusion(candidate, fuse_qkv_proj=True, fuse_out_proj=True)
                     if not thd:
                         compare(old_gammas[1].grad, old_gammas[0].grad, "original gamma gradient")
                     assert tuple(i - j for i, j in zip(cp_calls, cp_before)) == (
-                        len(masks),
-                        len(masks),
+                        sum(bool(mask) for mask in masks),
+                        sum(bool(mask) for mask in masks),
                     )
                     print(
                         f"Projection/CP fusion normalized MHA passed: {arguments['normalization']},"
@@ -1915,16 +1934,22 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                     } == original_parameters
                 if thd and len(set(lengths)) == 1:
                     # Same local dual-chunk rows, weights and dy: format alone changes.
-                    with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION="1"):
-                        dense = MultiheadAttention(
-                            **{
-                                **arguments,
-                                "qkv_format": "bshd",
-                                "attn_mask_type": "causal" if use_rope else "no_mask",
-                            }
-                        ).cuda()
+                    dense = MultiheadAttention(
+                        **{
+                            **arguments,
+                            "qkv_format": "bshd",
+                            "attn_mask_type": "causal" if use_rope else "no_mask",
+                        }
+                    ).cuda()
                     dense.load_state_dict(candidate.state_dict())
-                    dense.set_context_parallel_group(group, ranks, torch.cuda.Stream(), "a2a")
+                    dense.set_context_parallel_group(
+                        group,
+                        ranks,
+                        torch.cuda.Stream(),
+                        "a2a",
+                        fuse_qkv_proj=True,
+                        fuse_out_proj=True,
+                    )
                     for enabled in (False, True):
                         results = []
                         for module, value, kwargs in (
@@ -1933,7 +1958,11 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         ):
                             module.zero_grad(set_to_none=True)
                             leaf = value.detach().clone().requires_grad_()
-                            with patch.object(module, "_projection_cp_fusion_enabled", enabled):
+                            with patch.object(
+                                module,
+                                "_fused_cp_projections",
+                                _FusedProjections.ALL if enabled else 0,
+                            ):
                                 result = module(leaf, rotary_pos_emb=rope, **kwargs)
                             result.backward(dy.view_as(leaf))
                             results.append(
@@ -1985,7 +2014,7 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                     )
                     padded = {**metadata, "cu_seqlens_q": logical, "cu_seqlens_kv": logical}
                     with torch.no_grad():
-                        with patch.object(candidate, "_projection_cp_fusion_enabled", False):
+                        with patch.object(candidate, "_fused_cp_projections", 0):
                             expected = candidate(
                                 x, rotary_pos_emb=rope, pad_between_seqs=True, **padded
                             )
@@ -1997,12 +2026,18 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                 if groups != heads:
                     fallback_options.append({"qkv_weight_interleaved": False})
                 for options in fallback_options:
-                    with patch.dict(os.environ, NVTE_MHA_PROJECTION_CP_FUSION="1"):
-                        fallback = MultiheadAttention(**{**arguments, **options}).cuda()
-                    fallback.set_context_parallel_group(group, ranks, torch.cuda.Stream(), "a2a")
+                    fallback = MultiheadAttention(**{**arguments, **options}).cuda()
+                    fallback.set_context_parallel_group(
+                        group,
+                        ranks,
+                        torch.cuda.Stream(),
+                        "a2a",
+                        fuse_qkv_proj=True,
+                        fuse_out_proj=True,
+                    )
                     before = (peer_calls, pull_calls)
                     with torch.no_grad():
-                        with patch.object(fallback, "_projection_cp_fusion_enabled", False):
+                        with patch.object(fallback, "_fused_cp_projections", 0):
                             expected = fallback(x, rotary_pos_emb=rope, **metadata)
                         actual = fallback(x, rotary_pos_emb=rope, **metadata)
                     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
