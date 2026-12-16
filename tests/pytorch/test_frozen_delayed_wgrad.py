@@ -50,6 +50,12 @@ def test_frozen_linear_backward_dw(module_cls, bias):
     regular(x_regular).float().sum().backward()
 
     assert delayed.weight.grad is None
+    assert regular.weight.grad is None
+    if bias:
+        if regular.bias.grad is None:
+            assert delayed.bias.grad is None
+        else:
+            torch.testing.assert_close(delayed.bias.grad, regular.bias.grad, rtol=0, atol=0)
     torch.testing.assert_close(x_delayed.grad, x_regular.grad, rtol=0, atol=0)
     if module_cls is te.LayerNormLinear:
         torch.testing.assert_close(
@@ -114,6 +120,7 @@ def test_frozen_layernorm_mlp_backward_dw(freeze_fc1, freeze_fc2, microbatches):
         torch.testing.assert_close(
             delayed.fc1_weight.grad, regular.fc1_weight.grad, rtol=tol, atol=tol
         )
+    torch.testing.assert_close(delayed.fc1_bias.grad, regular.fc1_bias.grad, rtol=tol, atol=tol)
 
     if freeze_fc2:
         assert delayed.fc2_weight.grad is None
@@ -121,6 +128,7 @@ def test_frozen_layernorm_mlp_backward_dw(freeze_fc1, freeze_fc2, microbatches):
         torch.testing.assert_close(
             delayed.fc2_weight.grad, regular.fc2_weight.grad, rtol=tol, atol=tol
         )
+        torch.testing.assert_close(delayed.fc2_bias.grad, regular.fc2_bias.grad, rtol=tol, atol=tol)
 
 
 def test_frozen_grouped_linear_need_backward_dw():
