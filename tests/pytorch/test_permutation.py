@@ -2316,5 +2316,65 @@ def test_benchmark_multiple_cases():
     )
 
 
+@pytest.mark.parametrize("torch_dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("num_expert", [4, 16])
+@pytest.mark.parametrize("topK", [2])
+def test_permute_with_probs_zero_prob_does_not_leak_gradient(torch_dtype, num_expert, topK):
+    """A padding slot (routing_map entry kept for shape, probability 0) must not
+    contribute to the token's input gradient.
+
+    `_permute_kernel` writes a constant 0.0 into a slot whose probability is 0.0,
+    so that slot is not part of the differentiated function. Before the fix the
+    backward summed every routed slot regardless and the token's input gradient
+    was overstated by the padded slots' incoming gradient.
+    """
+    torch.manual_seed(0)
+    num_tokens, hidden_size = 64, 128
+    num_out_tokens = num_tokens * topK
+
+    _tmp = torch.zeros(num_tokens * num_expert)
+    _tmp[:num_out_tokens] = 1.0
+    _tmp = _tmp[torch.randperm(num_tokens * num_expert)]
+    routing_map = _tmp.reshape(num_tokens, num_expert).bool().cuda()
+
+    probs = (torch.rand(num_tokens, num_expert).cuda() * routing_map).to(torch_dtype)
+    probs = probs / probs.sum(dim=1, keepdim=True)
+
+    # Zero exactly one routed entry per token: that slot is now padding.
+    routed_idx = routing_map.nonzero()
+    first_per_token = torch.unique(routed_idx[:, 0], return_index=True)[1]
+    padded = routed_idx[first_per_token]
+    probs[padded[:, 0], padded[:, 1]] = 0.0
+    probs.requires_grad_(True)
+
+    inp = torch.rand(num_tokens, hidden_size, dtype=torch_dtype, device="cuda")
+    inp.requires_grad_(True)
+
+    permuted, permuted_probs, row_id_map = te_permute_with_probs(
+        inp, probs, routing_map, num_out_tokens=num_out_tokens
+    )
+
+    # A gradient that is nonzero everywhere, including on the padded rows.
+    grad = torch.ones_like(permuted)
+    permuted.backward(grad)
+
+    # Reference: sum the incoming gradient over the token's slots whose forward
+    # probability is nonzero.
+    expected = torch.zeros_like(inp, dtype=torch.float32)
+    n_routed = row_id_map[:, -1].long()
+    with torch.no_grad():
+        for t in range(num_tokens):
+            n = int(n_routed[t])
+            if n == 0:
+                continue
+            slot = row_id_map[t, :n].long()
+            keep = permuted_probs[slot] != 0
+            if keep.any():
+                expected[t] = grad[slot[keep]].sum(0).float()
+
+    torch.testing.assert_close(inp.grad.float(), expected, rtol=0, atol=0)
+
+
+
 if __name__ == "__main__":
     test_benchmark_multiple_cases()
