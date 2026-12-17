@@ -429,10 +429,11 @@ def test_caller_output_layout(backend):
             general_gemm(w, x, out=invalid, batch_invariant=True)
 
 
-def test_workspace_prefix_and_cuda_graph(backend):
+@pytest.mark.parametrize("rows", [37, 513])
+def test_workspace_prefix_and_cuda_graph(backend, rows):
     from transformer_engine.pytorch.cpp_extensions import _batch_invariant_gemm as gemm
 
-    x = torch.randn(37, 8192, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(rows, 8192, device="cuda", dtype=torch.bfloat16)
     weight = torch.randn(128, 8192, device=x.device, dtype=x.dtype)
     bias = torch.randn(128, device=x.device, dtype=x.dtype)
     expected = general_gemm(weight, x, bias=bias, batch_invariant=True)[0]
