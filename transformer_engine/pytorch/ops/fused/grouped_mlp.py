@@ -58,8 +58,8 @@ from ..fuser import register_forward_backward_fusion
 from ..op import FusedOperation, FusibleOperation, OperationContext
 from .._common import (
     get_accumulate_flag_in_param,
+    get_main_grad_buffers_for_group,
     mark_wgrads_accumulated,
-    get_main_grad_from_param,
     is_quantized_tensor,
     maybe_autocast_dtype,
     maybe_dequantize,
@@ -865,17 +865,21 @@ def _prepare_weight_grad(fc_op, ctx, dtype, device, label=""):
     op_label = f"Grouped MLP fused backward ({label})" if label else "Grouped MLP fused backward"
     weights = fc_op._get_weight_tensors()
     is_dist_weight = is_distributed_weight(weights[0])
+    main_grads = (
+        get_main_grad_buffers_for_group(weights, op_label=op_label, is_dist_weight=is_dist_weight)
+        if ctx.weight_requires_grad and fc_op._accumulate_into_main_grad
+        else None
+    )
     if fc_op.single_grouped_weight:
         weight_grads = [None]
         if ctx.weight_requires_grad:
-            if fc_op._accumulate_into_main_grad:
-                # Main-grad fusion: GEMM writes directly into ``main_grad``.
-                # ``overwrite_main_grad`` only flips the GEMM's ``accumulate``
-                # flag (overwrite vs. accumulate); it does not change the
-                # output buffer.
-                main_grad = get_main_grad_from_param(weights[0], op_label=op_label)
+            if main_grads is not None:
+                # Main-grad fusion: GEMM writes directly into ``main_grad``
+                # (or ``grad_buffer()`` for distributed weights).
+                # ``overwrite_main_grad`` / distributed weights flip the GEMM's
+                # ``accumulate`` flag (overwrite vs. accumulate).
                 main_grad = view_main_grad_as_grouped_buffer(
-                    main_grad, num_groups, weight_shape, label=f"{op_label} weight"
+                    main_grads[0], num_groups, weight_shape, label=f"{op_label} weight"
                 )
                 grouped_wgrad = GroupedTensor.make_grouped_tensor_from_rowwise_data(
                     num_tensors=num_groups,
@@ -899,12 +903,8 @@ def _prepare_weight_grad(fc_op, ctx, dtype, device, label=""):
     else:
         weight_grads = [None] * num_groups
         if ctx.weight_requires_grad:
-            # Distributed weight: the GEMM produces full-sized wgrads but main_grad is sharded,
-            # so use a full-sized scratch buffer (the reduce-scatter below lands it in main_grad).
-            if fc_op._accumulate_into_main_grad and not is_dist_weight:
-                weight_grads = [
-                    get_main_grad_from_param(weight, op_label=op_label) for weight in weights
-                ]
+            if main_grads is not None:
+                weight_grads = main_grads
                 accumulate_into_main_grad = get_accumulate_flag_in_param(weights[0])
             else:
                 wgrad_packed = torch.empty(
