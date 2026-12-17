@@ -6,6 +6,7 @@ add_executable(test_util
                test_activation_table.cu
                test_c_api.c
                test_c_api.cpp
+               test_multi_stream.cpp
                test_nvrtc.cpp
                test_string.cpp
                ../test_common.cu)
