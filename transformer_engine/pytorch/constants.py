@@ -12,7 +12,7 @@ import transformer_engine_torch as tex
 from .dtype import DType
 
 
-class _FusedProjections(enum.IntFlag):
+class _FusedProjectionsWithCP(enum.IntFlag):
     """CP projections whose forward and input-gradient use fused kernels."""
 
     QKV = 1

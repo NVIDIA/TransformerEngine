@@ -31,7 +31,7 @@ from transformer_engine.pytorch.module import LayerNormLinear, Linear
 from transformer_engine.pytorch.cpp_extensions import general_gemm
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 from transformer_engine.pytorch.cpu_offload import is_cpu_offload_enabled
-from transformer_engine.pytorch.constants import CPLoadBalancingStrategy, _FusedProjections
+from transformer_engine.pytorch.constants import CPLoadBalancingStrategy, _FusedProjectionsWithCP
 from transformer_engine.debug.pytorch.debug_state import TEDebugState
 from ..module._common import apply_normalization
 from .dot_product_attention.context_parallel import (
@@ -58,11 +58,13 @@ def _configure_group(group, qkv, out, max_local_tokens):
     """Agree on explicit projection choices before publishing this group's settings."""
     if not isinstance(group, dist.ProcessGroup):
         raise TypeError("Projection CP fusion requires a process group")
-    previous, capacity, generation = _GROUP_SETTINGS.get(group, (_FusedProjections(0), None, 0))
+    previous, capacity, generation = _GROUP_SETTINGS.get(
+        group, (_FusedProjectionsWithCP(0), None, 0)
+    )
     mask = previous
     explicit = qkv is not None or out is not None
     error = None
-    for enabled, bit in ((qkv, _FusedProjections.QKV), (out, _FusedProjections.OUT)):
+    for enabled, bit in ((qkv, _FusedProjectionsWithCP.QKV), (out, _FusedProjectionsWithCP.OUT)):
         if enabled is not None:
             if not isinstance(enabled, bool):
                 error = (TypeError, "Projection CP fusion switches must be booleans")
@@ -643,7 +645,7 @@ def prepare_projection_cp_fusion(
     )
     runtimes = _RUNTIMES.get(group, (None, None))
     widths = (qkv_width, width)
-    required = (mask & _FusedProjections.QKV, mask & _FusedProjections.OUT)
+    required = (mask & _FusedProjectionsWithCP.QKV, mask & _FusedProjectionsWithCP.OUT)
     missing = [i for i in range(2) if required[i] and runtimes[i] is None]
     rows = batch * sequence
     valid = valid and sequence > 0 and (thd or sequence % 2 == 0) and batch > 0

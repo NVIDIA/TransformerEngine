@@ -1691,7 +1691,7 @@ def test_projection_cp_fusion_constructor_gate():
         import sys, torch
         import pytest
         import transformer_engine.pytorch as te
-        from transformer_engine.pytorch.constants import _FusedProjections
+        from transformer_engine.pytorch.constants import _FusedProjectionsWithCP
 
         opts = dict(fuse_qkv_params=True, bias=False, params_dtype=torch.bfloat16, device="meta")
         plain = te.MultiheadAttention(256, 4, **opts)
@@ -1715,11 +1715,11 @@ def test_projection_cp_fusion_constructor_gate():
         with pytest.raises(TypeError, match="booleans"):
             plain.set_context_parallel_group(*args, fuse_qkv_proj_cp=False, fuse_out_proj_cp=1)
         from transformer_engine.pytorch.attention.fused_projection_cp import _group_mask
-        assert _group_mask(norm.core_attention.cp_group) == _FusedProjections.QKV
+        assert _group_mask(norm.core_attention.cp_group) == _FusedProjectionsWithCP.QKV
         plain.set_context_parallel_group(*args, fuse_out_proj_cp=True)
-        assert _group_mask(args[0]) == _FusedProjections.ALL
+        assert _group_mask(args[0]) == _FusedProjectionsWithCP.ALL
         layer.set_context_parallel_group(*args, fuse_qkv_proj_cp=False)
-        assert _group_mask(plain.core_attention.cp_group) == _FusedProjections.OUT
+        assert _group_mask(plain.core_attention.cp_group) == _FusedProjectionsWithCP.OUT
         assert "mega_up" not in sys.modules
         dist.destroy_process_group()
         """

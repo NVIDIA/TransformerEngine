@@ -1447,7 +1447,7 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
 
     from mega_up.ops import PreparedHeadShardPullGemmTHD, PreparedPeerWriteGemmTHD
 
-    from transformer_engine.pytorch.constants import _FusedProjections
+    from transformer_engine.pytorch.constants import _FusedProjectionsWithCP
     from transformer_engine.pytorch.attention.fused_projection_cp import linear_with_cp_a2a
     from transformer_engine.pytorch import MultiheadAttention, TransformerLayer
     from transformer_engine.pytorch.attention import RotaryPositionEmbedding
@@ -1787,13 +1787,13 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                     cp_before = tuple(cp_calls)
                     masks = (
                         [
-                            _FusedProjections.ALL,
+                            _FusedProjectionsWithCP.ALL,
                             0,
-                            _FusedProjections.QKV,
-                            _FusedProjections.OUT,
+                            _FusedProjectionsWithCP.QKV,
+                            _FusedProjectionsWithCP.OUT,
                         ]
                         if test_sites
-                        else [_FusedProjections.ALL] * 2
+                        else [_FusedProjectionsWithCP.ALL] * 2
                     )
                     graphs = []
                     for microbatch, mask in enumerate(masks):
@@ -1815,8 +1815,8 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         if test_sites:
                             _set_projection_fusion(
                                 candidate,
-                                fuse_qkv_proj_cp=bool(mask & _FusedProjections.QKV),
-                                fuse_out_proj_cp=bool(mask & _FusedProjections.OUT),
+                                fuse_qkv_proj_cp=bool(mask & _FusedProjectionsWithCP.QKV),
+                                fuse_out_proj_cp=bool(mask & _FusedProjectionsWithCP.OUT),
                             )
                         calls = []
 
@@ -1824,8 +1824,8 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                             calls.append(module)
                             return (args[0] * 0.5, *args[1:])
 
-                        mixed = mask in (_FusedProjections.QKV, _FusedProjections.OUT)
-                        leg = "proj" if mask == _FusedProjections.QKV else "layernorm_qkv"
+                        mixed = mask in (_FusedProjectionsWithCP.QKV, _FusedProjectionsWithCP.OUT)
+                        leg = "proj" if mask == _FusedProjectionsWithCP.QKV else "layernorm_qkv"
                         with ExitStack() as stack:
                             if mixed:
                                 for model in (reference, candidate):
@@ -1852,8 +1852,8 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         uniform(
                             (peer_calls - before[0], pull_calls - before[1])
                             == (
-                                bool(mask & _FusedProjections.QKV),
-                                bool(mask & _FusedProjections.OUT),
+                                bool(mask & _FusedProjectionsWithCP.QKV),
+                                bool(mask & _FusedProjectionsWithCP.OUT),
                             ),
                             f"forward fusion sites {int(mask)}",
                         )
@@ -1869,8 +1869,8 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         uniform(
                             (peer_calls - before[0], pull_calls - before[1])
                             == (
-                                bool(mask & _FusedProjections.OUT),
-                                bool(mask & _FusedProjections.QKV),
+                                bool(mask & _FusedProjectionsWithCP.OUT),
+                                bool(mask & _FusedProjectionsWithCP.QKV),
                             ),
                             f"backward fusion sites {int(mask)}",
                         )
