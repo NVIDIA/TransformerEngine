@@ -65,6 +65,8 @@ template <NVTENVFP44Over6Mode kMode, bool kErrUseFastMath>
 struct Config {
   static constexpr NVTENVFP44Over6Mode mode = kMode;
   static constexpr bool err_use_fast_math = kErrUseFastMath;
+  // Fast-math MAE scores candidates in FP16 (see accumulate_fp16_abs_error_pair).
+  static constexpr bool fp16_mae = kErrUseFastMath && kMode == kNVTENVFP44Over6MinMAE;
 };
 
 struct Candidate {
@@ -251,6 +253,41 @@ __device__ __forceinline__ void accumulate_fp16_scaled_error_pair(const uint32_t
   *err = __fadd_rn(*err, compute_error_rn<Cfg::mode>(diff1));
 }
 
+// Fast-math MAE. Each candidate is scored on y = x * block_scale_inverse, the value its E2M1
+// conversion rounds: |y - q| is computed and accumulated in FP16x2, even elements in the low half
+// and odd elements in the high half. fp16_abs_error_to_float adds the halves and multiplies the
+// sum by sf, so candidates still compare in the E4M3-scaled domain. MSE keeps the FP16 product
+// path above: squares of y - q overflow FP16 when a saturated block scale leaves y far outside
+// the E2M1 range.
+__device__ __forceinline__ void accumulate_fp16_abs_error_pair(const uint32_t q_h2, const float x0,
+                                                               const float x1,
+                                                               const float block_scale_inverse,
+                                                               uint32_t *err_h2) {
+  asm("{\n"
+      ".reg .b32 y_h2, diff_h2;\n"
+      "cvt.rn.f16x2.f32 y_h2, %1, %2;\n"
+      "sub.rn.f16x2 diff_h2, y_h2, %3;\n"
+      "abs.f16x2 diff_h2, diff_h2;\n"
+      "add.rn.f16x2 %0, %0, diff_h2;\n"
+      "}"
+      : "+r"(*err_h2)
+      : "f"(__fmul_rn(x1, block_scale_inverse)), "f"(__fmul_rn(x0, block_scale_inverse)),
+        "r"(q_h2));
+}
+
+__device__ __forceinline__ float fp16_abs_error_to_float(const uint32_t err_h2,
+                                                         const nvfp4_scale_t sf) {
+  const float sf_float = static_cast<float>(sf);
+  // A zero block scale dequantizes the whole group to zero and leaves y unbounded, so such a
+  // candidate is ranked last.
+  if (sf_float == 0.0f) {
+    return __int_as_float(0x7f800000);  // +inf
+  }
+  const float even = __half2float(__ushort_as_half(static_cast<uint16_t>(err_h2 & 0xFFFFu)));
+  const float odd = __half2float(__ushort_as_half(static_cast<uint16_t>(err_h2 >> 16)));
+  return __fmul_rn(__fadd_rn(even, odd), sf_float);
+}
+
 // Strict candidate error terms are RN(RN(RN(q * sf) * amax) / denom) - x. Nonzero E2M1
 // magnitudes are 2^k * u with u in {1, 1.5}, and q * sf is exact. Scaling by 2^k commutes with
 // rounding while values stay normal and finite, so the dequantized value is 2^k * D_u with
@@ -314,7 +351,7 @@ template <typename Cfg, int E4M3_MAX>
 __device__ __forceinline__ uint32_t cvt_fp32_to_fp4_8x_with_error(
     const float (&x)[8], const float block_scale_inverse, const nvfp4_scale_t sf,
     const uint32_t fp16_error_scale, const float global_amax, const float global_encode_scale,
-    const StrictErrorBases &strict_bases, float *err) {
+    const StrictErrorBases &strict_bases, uint32_t *fp16_abs_err, float *err) {
   uint32_t out = 0;
   uint32_t out_dequant_1 = 0;
   uint32_t out_dequant_2 = 0;
@@ -348,7 +385,12 @@ __device__ __forceinline__ uint32_t cvt_fp32_to_fp4_8x_with_error(
         "Try recompiling with sm_XXXa instead of sm_XXX.");
   }
 
-  if constexpr (Cfg::err_use_fast_math) {
+  if constexpr (Cfg::fp16_mae) {
+    accumulate_fp16_abs_error_pair(out_dequant_1, x[0], x[1], block_scale_inverse, fp16_abs_err);
+    accumulate_fp16_abs_error_pair(out_dequant_2, x[2], x[3], block_scale_inverse, fp16_abs_err);
+    accumulate_fp16_abs_error_pair(out_dequant_3, x[4], x[5], block_scale_inverse, fp16_abs_err);
+    accumulate_fp16_abs_error_pair(out_dequant_4, x[6], x[7], block_scale_inverse, fp16_abs_err);
+  } else if constexpr (Cfg::err_use_fast_math) {
     accumulate_fp16_scaled_error_pair<Cfg>(out_dequant_1, x[0], x[1], fp16_error_scale,
                                            global_encode_scale, err);
     accumulate_fp16_scaled_error_pair<Cfg>(out_dequant_2, x[2], x[3], fp16_error_scale,
@@ -384,10 +426,14 @@ __device__ __forceinline__ CandidatePair make_candidates(const float (&x0)[8], c
   candidates.map4.err = 0.0f;
   candidates.map6.err = 0.0f;
   FP16ErrorScalePair fp16_error_scales{};
+  uint32_t fp16_abs_err4 = 0;
+  uint32_t fp16_abs_err6 = 0;
   StrictErrorBases strict_bases4{};
   StrictErrorBases strict_bases6{};
   if constexpr (Cfg::err_use_fast_math) {
-    fp16_error_scales = compute_fp16_error_scales(scales);
+    if constexpr (!Cfg::fp16_mae) {
+      fp16_error_scales = compute_fp16_error_scales(scales);
+    }
   } else {
     strict_bases4 =
         compute_strict_error_bases<E4M3_MAX>(static_cast<float>(scales.map4), global_amax);
@@ -396,16 +442,20 @@ __device__ __forceinline__ CandidatePair make_candidates(const float (&x0)[8], c
   }
   candidates.map4.packed[0] = cvt_fp32_to_fp4_8x_with_error<Cfg, E4M3_MAX>(
       x0, scales.inv_map4, scales.map4, fp16_error_scales.map4, global_amax,
-      scales.global_encode_scale, strict_bases4, &candidates.map4.err);
+      scales.global_encode_scale, strict_bases4, &fp16_abs_err4, &candidates.map4.err);
   candidates.map6.packed[0] = cvt_fp32_to_fp4_8x_with_error<Cfg, E4M3_MAX>(
       x0, scales.inv_map6, scales.map6, fp16_error_scales.map6, global_amax,
-      scales.global_encode_scale, strict_bases6, &candidates.map6.err);
+      scales.global_encode_scale, strict_bases6, &fp16_abs_err6, &candidates.map6.err);
   candidates.map4.packed[1] = cvt_fp32_to_fp4_8x_with_error<Cfg, E4M3_MAX>(
       x1, scales.inv_map4, scales.map4, fp16_error_scales.map4, global_amax,
-      scales.global_encode_scale, strict_bases4, &candidates.map4.err);
+      scales.global_encode_scale, strict_bases4, &fp16_abs_err4, &candidates.map4.err);
   candidates.map6.packed[1] = cvt_fp32_to_fp4_8x_with_error<Cfg, E4M3_MAX>(
       x1, scales.inv_map6, scales.map6, fp16_error_scales.map6, global_amax,
-      scales.global_encode_scale, strict_bases6, &candidates.map6.err);
+      scales.global_encode_scale, strict_bases6, &fp16_abs_err6, &candidates.map6.err);
+  if constexpr (Cfg::fp16_mae) {
+    candidates.map4.err = fp16_abs_error_to_float(fp16_abs_err4, scales.map4);
+    candidates.map6.err = fp16_abs_error_to_float(fp16_abs_err6, scales.map6);
+  }
   return candidates;
 }
 
