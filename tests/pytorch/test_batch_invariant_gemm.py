@@ -4,6 +4,10 @@
 
 """Tests for the dense BF16 batch-invariant linear forward."""
 
+import gc
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import pytest
 import torch
 from torch.nn import functional as F
@@ -79,10 +83,16 @@ def test_general_gemm_rejects_layout(backend, operand, layout):
         value = tensor(shape[0], shape[1] + 8)[:, : shape[1]]
     else:
         value = tensor(shape[1], shape[0] + 8)[:, : shape[0]].T
+    if layout == "unaligned":
+        general_gemm(
+            operands["weight"], operands["input"], bias=operands["bias"], batch_invariant=True
+        )
     operands[operand] = value
     error = ValueError
     message = "input"
-    if operand == "weight":
+    if operand == "input" and layout == "unaligned":
+        message = "UID 1.*aligned pointer"
+    elif operand == "weight":
         if layout == "unaligned":
             message = "UID 2.*aligned pointer"
         else:
@@ -196,38 +206,75 @@ def test_fusible_linear_bf16_autocast_bias(backend, param_dtype, compiled):
     assert torch.equal(single.view(torch.int16), expected[8:9].view(torch.int16))
 
 
-def test_current_stream_on_cached_plan(backend, monkeypatch):
-    x = torch.randn(32, 128, dtype=torch.bfloat16, device="cuda")
-    w = torch.randn(64, 128, dtype=x.dtype, device=x.device)
-    ref = general_gemm(w, x, batch_invariant=True)[0]
-    calls = []
-    set_stream = backend.set_stream
-
-    def record_stream(*, handle, stream):
-        calls.append(stream)
-        return set_stream(handle=handle, stream=stream)
-
-    monkeypatch.setattr(backend, "set_stream", record_stream)
+def test_current_stream_on_cached_plan(backend):
+    x = torch.ones(32, 128, dtype=torch.bfloat16, device="cuda")
+    w = torch.ones(64, 128, dtype=x.dtype, device=x.device)
+    general_gemm(w, x, batch_invariant=True)
     for stream in (torch.cuda.Stream(), torch.cuda.Stream()):
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            y = general_gemm(w, x, batch_invariant=True)[0]
-        torch.cuda.current_stream().wait_stream(stream)
-        assert calls.pop() == stream.cuda_stream
-        assert torch.equal(y.view(torch.int16), ref.view(torch.int16))
+        out = x.new_empty(32, 64)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out.copy_(general_gemm(w, x, batch_invariant=True)[0])
+        for value in (1, 3):
+            with torch.cuda.stream(stream):
+                x.fill_(value)
+                graph.replay()
+            torch.cuda.current_stream().wait_stream(stream)
+            assert torch.equal(out, torch.full_like(out, value * 128))
 
 
-def test_cuda_graph_replay(backend):
+def test_cached_plan_on_two_threads(backend):
+    device = torch.device("cuda", torch.cuda.current_device())
+    x = torch.ones(32, 128, dtype=torch.bfloat16, device=device)
+    w = torch.ones(64, 128, dtype=x.dtype, device=device)
+    _compiled_plan.cache_clear()
+    general_gemm(w, x, batch_invariant=True)
+    torch.cuda.current_stream().synchronize()
+    ready = Barrier(2)
+
+    def worker(sign):
+        with torch.cuda.device(device), torch.cuda.stream(torch.cuda.Stream(device=device)):
+            data = torch.empty_like(x)
+            weight = torch.full_like(w, sign)
+            outputs = []
+            ready.wait(timeout=30)
+            for value in range(1, 17):
+                data.fill_(value)
+                outputs.append(general_gemm(weight, data, batch_invariant=True)[0])
+            result = torch.stack(outputs)
+            ref = (torch.arange(1, 17, device=device) * (128 * sign)).bfloat16()
+            assert torch.equal(result, ref[:, None, None].expand_as(result))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(worker, (2, -3)))
+    cache = _compiled_plan.cache_info()
+    assert (cache.misses, cache.hits) == (1, 32)
+
+
+def test_cuda_graph_replay_after_plan_cache_clear(backend):
     x = torch.randn(3, 128, device="cuda", dtype=torch.bfloat16)
     w = torch.randn(64, 128, device=x.device, dtype=x.dtype)
-    general_gemm(w, x, batch_invariant=True)[0]
+    bias = torch.randn(64, device=x.device, dtype=x.dtype)
+    expected = general_gemm(w, -x, bias=bias, batch_invariant=True)[0]
+    out = torch.empty_like(expected)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = general_gemm(w, x, batch_invariant=True)[0]
+        out.copy_(general_gemm(w, x, bias=bias, batch_invariant=True)[0])
+    _compiled_plan.cache_clear()
+    gc.collect()
+    assert _compiled_plan.cache_info().currsize == 0
     x.neg_()
     graph.replay()
-    expected = general_gemm(w, x, batch_invariant=True)[0]
-    assert torch.equal(captured.view(torch.int16), expected.view(torch.int16))
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+
+def test_cold_cuda_graph_capture_requires_warmup(backend):
+    x = torch.ones(3, 128, device="cuda", dtype=torch.bfloat16)
+    w = torch.ones(64, 128, device=x.device, dtype=x.dtype)
+    _compiled_plan.cache_clear()
+    with torch.cuda.graph(torch.cuda.CUDAGraph()):
+        with pytest.raises(RuntimeError, match="Warm up batch-invariant GEMM"):
+            general_gemm(w, x, batch_invariant=True)
 
 
 def test_general_gemm_rejects_addend():

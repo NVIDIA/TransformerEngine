@@ -11,7 +11,9 @@ from typing import Optional
 import torch
 
 from transformer_engine.common.cudnn.graph import create_graph, import_cudnn
-from .cudnn_wrappers import _get_cudnn_current_stream_handle
+
+# CUDA Graph replay can outlive the LRU entry for its compiled kernel.
+_captured_plans = set()
 
 
 @cache
@@ -21,15 +23,18 @@ def _cudnn():
         raise RuntimeError("Install a cuDNN Frontend with batch-invariant GEMM support")
 
     atexit.register(_compiled_plan.cache_clear)
+    atexit.register(_captured_plans.clear)
     return cudnn
 
 
 @lru_cache(maxsize=256)
-def _compiled_plan(handle, describe, dtype, args):
+def _compiled_plan(_device_index, describe, dtype, args):
+    """Build on the active device. Its ordinal distinguishes entries in the cache."""
     cudnn = _cudnn()
-    # A cuDNN plan belongs to the GPU of its execution handle.
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Warm up batch-invariant GEMM with this shape before CUDA Graph capture")
     out_type = cudnn.data_type.BFLOAT16 if dtype == torch.bfloat16 else cudnn.data_type.HALF
-    graph = create_graph(cudnn, out_type, handle)
+    graph = create_graph(cudnn, out_type)
     describe(cudnn, graph, out_type, *args)
     graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
     graph.build()
@@ -37,14 +42,25 @@ def _compiled_plan(handle, describe, dtype, args):
 
 
 def _execute_gemm(describe, args, buffers, uids):
+    device_index = buffers[-1].get_device()
+    if device_index != torch.cuda.current_device():
+        with torch.cuda.device(device_index):
+            return _launch_on_current_device(device_index, describe, args, buffers, uids)
+    _launch_on_current_device(device_index, describe, args, buffers, uids)
+
+
+def _launch_on_current_device(device_index, describe, args, buffers, uids):
     out = buffers[-1]
-    handle = _get_cudnn_current_stream_handle(_cudnn(), out.device)
-    graph, size = _compiled_plan(handle, describe, out.dtype, args)
+    graph, size = _compiled_plan(device_index, describe, out.dtype, args)
+    if torch.cuda.is_current_stream_capturing():
+        _captured_plans.add(graph)
     workspace = out.new_empty((size,), dtype=torch.uint8) if size else None
-    graph.execute(buffers, workspace, handle=handle, tensor_uids=uids)
+    graph.execute(buffers, workspace, tensor_uids=uids)
 
 
 def _describe_dense(cudnn, graph, bf16, m, k, n, a_stride, b_stride, biased):
+    if a_stride[1] != 1 or a_stride[0] < k or a_stride[0] % 8:
+        raise ValueError("Expected aligned row-major strides for the input")
     fp32 = cudnn.data_type.FLOAT
     a = graph.tensor(dim=(m, k), stride=a_stride, data_type=bf16).set_uid(1)
     b = graph.tensor(dim=(k, n), stride=b_stride, data_type=bf16).set_uid(2)
@@ -73,8 +89,7 @@ def _batch_invariant_mm(
         if bias is None:
             return a.new_zeros((m, n))
         return bias.detach().expand(m, n).clone()
-    if a.stride(1) != 1 or a.stride(0) < k or a.stride(0) % 8 or a.data_ptr() % 16:
-        raise ValueError("Expected a 16-byte-aligned input with aligned row-major strides")
+
     out = a.new_empty((m, n))
     if bias is None:
         buffers, uids = (a, b, out), (1, 2, 4)
