@@ -475,17 +475,28 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(GemmHandler, GemmFFI,
 
 size_t GroupedGemmGetGroupSizes(cudaStream_t stream, size_t num_gemms, int32_t *dev_group_sizes,
                                 int32_t *host_group_sizes) {
-  static std::once_flag init_flag;
-  static cudaEvent_t d2h_event;
-  static size_t host_num_gemms;
-  static const size_t max_num_gemms = 1024;
-  //static int32_t host_group_sizes_internal[max_num_gemms];
-  static int32_t *host_group_sizes_internal = nullptr;
-  auto init = [&]() {
-    NVTE_CHECK_CUDA(cudaEventCreate(&d2h_event));
-    NVTE_CHECK_CUDA(cudaMallocHost(&host_group_sizes_internal, sizeof(int32_t) * max_num_gemms));
+  struct PerDeviceD2HState {
+    cudaEvent_t event = nullptr;
+    size_t num_gemms = 0;
+    int32_t *host_buffer = nullptr;
   };
-  std::call_once(init_flag, init);
+  static const size_t max_num_gemms = 1024;
+  static const int num_devices = []() {
+    int count = 0;
+    NVTE_CHECK_CUDA(cudaGetDeviceCount(&count));
+    return count;
+  }();
+  int device_id = -1;
+  NVTE_CHECK_CUDA(cudaGetDevice(&device_id));
+  NVTE_CHECK(0 <= device_id && device_id < num_devices, "Invalid CUDA device ID ", device_id);
+  static std::vector<PerDeviceD2HState> states(num_devices);
+  static std::vector<std::once_flag> init_flags(num_devices);
+  std::call_once(init_flags[device_id], [&]() {
+    NVTE_CHECK_CUDA(cudaEventCreate(&states[device_id].event));
+    NVTE_CHECK_CUDA(
+        cudaMallocHost(&states[device_id].host_buffer, sizeof(int32_t) * max_num_gemms));
+  });
+  auto &state = states[device_id];
 
   NVTE_CHECK(dev_group_sizes == nullptr || host_group_sizes == nullptr,
              "Only one of dev_group_sizes and host_group_sizes can be non-nullptr.");
@@ -493,29 +504,31 @@ size_t GroupedGemmGetGroupSizes(cudaStream_t stream, size_t num_gemms, int32_t *
   if (dev_group_sizes != nullptr) {
     NVTE_CHECK(num_gemms <= max_num_gemms, "num_gemms ", num_gemms, " exceeds the maximum ",
                "supported number ", max_num_gemms, " to be downloaded in advance.");
-    host_num_gemms = num_gemms;
+    state.num_gemms = num_gemms;
     // Wait for current compute stream to finish
     cudaStream_t compute_stream_0 = nvte_get_compute_stream(0);
-    NVTE_CHECK_CUDA(cudaEventRecord(d2h_event, stream));
-    NVTE_CHECK_CUDA(cudaStreamWaitEvent(compute_stream_0, d2h_event));
+    NVTE_CHECK_CUDA(cudaEventRecord(state.event, stream));
+    NVTE_CHECK_CUDA(cudaStreamWaitEvent(compute_stream_0, state.event));
     // Async copy group_sizes from device to host
     size_t copy_bytes = sizeof(int32_t) * num_gemms;
-    NVTE_CHECK_CUDA(cudaMemcpyAsync(host_group_sizes_internal, dev_group_sizes, copy_bytes,
+    NVTE_CHECK_CUDA(cudaMemcpyAsync(state.host_buffer, dev_group_sizes, copy_bytes,
                                     cudaMemcpyDeviceToHost, compute_stream_0));
-    NVTE_CHECK_CUDA(cudaEventRecord(d2h_event, compute_stream_0));
+    NVTE_CHECK_CUDA(cudaEventRecord(state.event, compute_stream_0));
     return num_gemms;
   }
 
   if (host_group_sizes != nullptr) {
-    if (host_num_gemms == 0) return 0;
-    NVTE_CHECK(host_num_gemms == num_gemms, "num_gemms ", num_gemms,
-               " does not match the previous value ", host_num_gemms, ".");
+    if (state.num_gemms == 0) return 0;
+    NVTE_CHECK(state.num_gemms == num_gemms, "num_gemms ", num_gemms,
+               " does not match the previous value ", state.num_gemms, ".");
     // Wait for the async copy to finish, then copy group_sizes to user buffer
     // Note: This may break cudaGraph.
-    NVTE_CHECK_CUDA(cudaEventSynchronize(d2h_event));
-    memcpy(host_group_sizes, host_group_sizes_internal, sizeof(int32_t) * host_num_gemms);
-    return host_num_gemms;
+    NVTE_CHECK_CUDA(cudaEventSynchronize(state.event));
+    memcpy(host_group_sizes, state.host_buffer, sizeof(int32_t) * state.num_gemms);
+    return state.num_gemms;
   }
+
+  return 0;
 }
 
 Error_Type GroupedGemmD2HGroupSizesFFI(cudaStream_t stream, Buffer_Type group_sizes,
