@@ -125,6 +125,9 @@ def _bases(
         tl.store(report + WORLD + 1, cap)
         tl.store(report + WORLD + 2, tl.load(reports + rank * (BINS + 8) + (BINS + 1)))
         tl.store(report + WORLD + 3, tl.max(dropped, 0))
+        # All peers must use the same source representation, even if a
+        # single rank has an unsupported layout or disabled the fast path.
+        tl.store(report + WORLD + 4, tl.min(flags & 8, 0))
         tl.store(sizes + expert, total, expert < E)
         # Wgrad reduces along the token dimension in groups of 64. The remaining
         # padding has zero input and adds no contributions to either weight gradient.
@@ -301,11 +304,17 @@ class TrainingRoute:
     topk: int
     dropped: bool
     any_dropped: bool
+    two_stage: bool = False
 
 
-def stage_source(local, source, cap, topk, dropped):
+def stage_source(local, source, cap, topk, dropped, *, two_stage=False):
     tokens, hidden = source.shape
-    local[:tokens].copy_(source)
+    if two_stage:
+        from ._mega_moe_mx_rtc import stage_source as pack_source
+
+        pack_source(local[:tokens], source)
+    else:
+        local[:tokens].copy_(source)
     slots = local[cap : cap + tokens * topk].view(tokens, topk, hidden)
     if dropped:
         slots.zero_()
@@ -330,7 +339,7 @@ def agree_fallback_mode(x, group, bf16, grad):
         raise ValueError("Expert-parallel grad mode must match on every rank")
 
 
-def prepare(x, ids, probs, experts, width, aligned, group):
+def prepare(x, ids, probs, experts, width, aligned, group, *, two_stage=False):
     """Agree on dimensions, then publish each (slot, probability) in owner-row order."""
     world = group.size()
     bins = triton.next_power_of_2(world * _MAX_LOCAL_EXPERTS)
@@ -374,7 +383,8 @@ def prepare(x, ids, probs, experts, width, aligned, group):
         width,
         tokens,
         k,
-        4 | 2 | int(eligible),  # BF16, grad enabled, local route eligibility.
+        # Two-stage MXFP8, BF16, grad enabled, local route eligibility.
+        (8 if two_stage else 0) | 4 | 2 | int(eligible),
         bins,
         triton.next_power_of_2(scan_blocks),
     )
@@ -389,12 +399,12 @@ def prepare(x, ids, probs, experts, width, aligned, group):
     bases = torch.empty(world * e, **kwargs)
     offsets = torch.empty(e + 1, **kwargs)
     sizes = torch.empty(2 * e, **kwargs)
-    summary = torch.empty(world + 4, **kwargs)
+    summary = torch.empty(world + 5, **kwargs)
     _bases[(world,)](
         reports, bases, offsets, sizes, summary, rank, e, triton.next_power_of_2(e), world, bins
     )
     host = summary.cpu().tolist()
-    status, cap, dropped, any_dropped = host[world:]
+    status, cap, dropped, any_dropped, agreed = host[world:]
     if status == 4:
         raise ValueError("Expert-parallel input dtype must match on every rank")
     if status == 5:
@@ -405,6 +415,9 @@ def prepare(x, ids, probs, experts, width, aligned, group):
         raise ValueError("Expert-parallel input width and expert count must match on every rank")
     if status:
         return None
+    # Empty owners cannot launch a cooperative GEMM. Fall back collectively
+    # before staging X, including on ranks which have nonempty local routes.
+    two_stage = bool(agreed) and min(host[:world]) > 0
     rows = host[rank]
     # For at most two dgrad2 output-column tiles, routing overhead is small
     # relative to repeated peer reads. The gathered width is identical on all ranks.
@@ -417,7 +430,7 @@ def prepare(x, ids, probs, experts, width, aligned, group):
         # Both workspace completion events are queued before this cross-rank barrier.
         # It protects the previous generation's local reads of routes and output slots.
         scratch.handle.barrier(channel=0)
-        output_slots = stage_source(peers[rank], x, cap, k, bool(dropped))
+        output_slots = stage_source(peers[rank], x, cap, k, bool(dropped), two_stage=two_stage)
         if slots:
             _push[(blocks,)](
                 ids,
@@ -453,7 +466,7 @@ def prepare(x, ids, probs, experts, width, aligned, group):
                 triton.next_power_of_2(experts),
             )
         scratch.done.record(torch.cuda.current_stream(x.device))
-    plan = TrainingRoute(group, cap, tokens, k, bool(dropped), bool(any_dropped))
+    plan = TrainingRoute(group, cap, tokens, k, bool(dropped), bool(any_dropped), two_stage)
     return plan, route, tiles, offsets, packed_prob, (peers, output_slots), sizes[e:], links
 
 

@@ -3,8 +3,11 @@
 
 """Validate V900 MegaMoE independently of grouped GEMMs and swizzled scales."""
 
+import os
+
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 
 import transformer_engine.pytorch as te
@@ -102,3 +105,74 @@ def test_v900_mxfp8_mega_moe(tokens, hidden, width, limit):
         torch.testing.assert_close(
             te.mxfp8_mega_moe(x, ids, prob, w1, w2, clamp_value=limit), out, atol=0, rtol=0
         )
+
+
+def test_v900_tirx_peer_pack():
+    """The peer bulk load consumes four 32-word stripes per warp."""
+    pytest.importorskip("cuda.bindings")
+    from transformer_engine.pytorch._mega_moe_mx_rtc import stage_source
+
+    bits = torch.randint(-32768, 32768, (4096, 5120), dtype=torch.int16, device="cuda")
+    src = bits.view(torch.bfloat16)
+    dst = torch.empty_like(src)
+    stage_source(dst, src)
+    expected = bits.view(torch.int32).view(-1, 32, 4).transpose(1, 2)
+    assert torch.equal(dst.view(torch.int32).view_as(expected), expected)
+
+
+@pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
+def test_v900_two_stage_ep8(monkeypatch):
+    """Check the opt-in path, skipped and repeated slots and collective fallback."""
+    rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group("nccl", device_id=device)
+    try:
+        torch.manual_seed(41000 + rank)
+
+        def sample(m, n, scale=1.0):
+            return (torch.randn(m, n, device=device) * scale).bfloat16().requires_grad_()
+
+        x = sample(4096, 5120)
+        w1 = sample(4608, 5120, 5120**-0.5)
+        w2 = sample(5120, 2304, 2304**-0.5)
+        ids = torch.rand(4096, 8, device=device).argsort(1)[:, :6].int()
+        ids[::13, 1] = ids[::13, 0]
+        ids[::17, 3] = -1
+        scores = torch.rand(4096, 6, device=device).softmax(1)
+        scores[::11, 0] = 0
+        scores.requires_grad_()
+        dy = torch.randn_like(x)
+        dy[:, ::89] *= 32
+        dy[:, 32:64] = 0
+
+        def forward(enabled, expected):
+            monkeypatch.setenv("NVTE_MOE_MX_FUSION", "two" if enabled else "0")
+            y = te.mxfp8_mega_moe(
+                x, ids, scores, [w1], [w2], ep_group=dist.group.WORLD, clamp_value=10.0
+            )
+            assert (type(y.grad_fn).__name__ == "MXTwoStageBackward") == expected
+            return y
+
+        def step(enabled):
+            y = forward(enabled, enabled)
+            return (y.detach(), *torch.autograd.grad(y, (x, scores, w1, w2), dy))
+
+        ref = step(False)
+        got = step(True)
+        for actual, expected in zip(got[:-1], ref[:-1]):
+            assert torch.equal(actual, expected)
+        # Source dY has been row-quantized before column packing for dW2.
+        error = (got[-1].float() - ref[-1].float()).norm() / ref[-1].float().norm()
+        assert error < 1e-3, error.item()
+        with torch.no_grad():
+            checkpoint_output = te.mxfp8_mega_moe(
+                x, ids, scores, [w1], [w2], ep_group=dist.group.WORLD, clamp_value=10.0
+            )
+            assert torch.equal(checkpoint_output, ref[0])
+        assert torch.equal(forward(rank != 0, False), ref[0])
+        # Only six owners receive anything. All eight ranks must fall back.
+        ids.copy_(torch.arange(6, device=device))
+        assert torch.isfinite(forward(True, False)).all()
+    finally:
+        dist.destroy_process_group()

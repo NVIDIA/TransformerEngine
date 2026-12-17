@@ -1,0 +1,155 @@
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# See LICENSE for license information.
+
+"""Regenerate the V900 peer pack and check its layout and dispatch protocol.
+
+Requires tirx-harness 0.1.3 at generation time. The synchronization model
+checks publication and ordering on a small grid. Only V900 can validate
+the actual cross-device instructions and TMA reads.
+"""
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+import tvm_ffi
+import tvm_tirx  # noqa: F401  Register the backend before installing the V900 callback.
+import tirx_kernels.tirx_lite as txl
+from tirx_harness import synccheck, racecheck
+from tirx_harness.dump_kernel import dump_cuda
+
+
+def create(grid):
+    @txl.kernel()
+    def mx_stage_source(
+        source: txl.Tensor((grid * 1024,), txl.u32),
+        dest: txl.Tensor((grid * 1024,), txl.u32),
+    ):
+        txl.device_entry(
+            launch=txl.cuda.LaunchConfig(grid=grid, block=256),
+            backend_config={"cuda": {"arch": "sm_90a"}},
+        )
+        tid = txl.thread_id()
+        base = txl.cta_id() * 1024
+        vals = [txl.local_scalar(txl.u32) for i in range(4)]
+        txl.ptx.ld.global_.v4.b32(*vals, source.ptr_to([base + tid * 4]))
+        for col in range(4):
+            txl.ptx.st.global_.u32(
+                dest.ptr_to([base + tid // 32 * 128 + col * 32 + tid % 32]), vals[col]
+            )
+
+    return mx_stage_source
+
+
+def protocol(grid, producers, panels, prefix):
+    count = grid * producers
+
+    @txl.kernel()
+    def pull_protocol(
+        ready: txl.Tensor((panels,), txl.u32),
+        payload: txl.Tensor((panels, count), txl.u32),
+        output: txl.Tensor((panels, grid, count), txl.u32),
+    ):
+        txl.device_entry(
+            launch=txl.cuda.LaunchConfig(grid=grid, block=32 * (producers + 1)),
+            backend_config={"cuda": {"arch": "sm_90a"}},
+        )
+        cta = txl.cta_id()
+        tid = txl.thread_id()
+        with txl.if_(tid % 32 == 0), txl.then_():
+            tmp = txl.local_scalar(txl.u32)
+            with txl.if_(tid >= 32):
+                with txl.then_():
+                    worker = cta * producers + tid // 32 - 1
+                    for p in range(prefix, panels):
+                        txl.ptx.st.global_.u32(
+                            payload.ptr_to([p, worker]), txl.cast(worker + 1, "uint32")
+                        )
+                        txl.ptx.atom.release.gpu.global_.add.u32(
+                            tmp, ready.ptr_to([p]), txl.uint32(1)
+                        )
+                with txl.else_():
+                    for p in range(panels):
+                        if p >= prefix:
+                            txl.cuda.wait_until(
+                                tmp,
+                                ready.ptr_to([p]),
+                                tmp == txl.uint32(count),
+                                scope="gpu",
+                                ptx_type="b32",
+                            )
+                        with txl.serial(count) as k:
+                            txl.ptx.ld.global_.u32(tmp, payload.ptr_to([p, k]))
+                            txl.ptx.st.global_.u32(output.ptr_to([p, cta, k]), tmp)
+
+    inputs = dict(
+        ready=np.zeros(panels, np.uint32),
+        payload=np.zeros((panels, count), np.uint32),
+        output=np.zeros((panels, grid, count), np.uint32),
+    )
+    return pull_protocol.func, inputs
+
+
+def compile_v900(code, _config):
+    from transformer_engine.pytorch._mega_moe_mx_rtc import _compile
+
+    return [bytearray(_compile("v900_moe_stage", code.encode())), "cubin"]
+
+
+def run_checks():
+    test = create(2)
+    tensors = dict(source=np.arange(2048, dtype=np.uint32), dest=np.zeros(2048, np.uint32))
+    for program, args in [
+        (test.func, tensors),
+        protocol(2, 2, 3, 0),
+        protocol(3, 2, 4, 1),
+    ]:
+        for check in (synccheck, racecheck):
+            report = check(program, args)
+            report.print()
+            report.require_clean()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--write", action="store_true", help="Regenerate the checked-in header")
+    args = parser.parse_args()
+    run_checks()
+    tvm_ffi.register_global_func("tvm_callback_cuda_compile", compile_v900, override=True)
+    kernel = create(4096 * 5120 // 2048)
+    code = dump_cuda(kernel.compile(target={"kind": "cuda", "arch": "sm_90a"}))
+    if (
+        "mx_stage_source_kernel(uint* __restrict__ dest_ptr, uint* __restrict__ source_ptr)"
+        not in code
+    ):
+        raise RuntimeError("The TIRx argument order changed. Check stage_source before upgrading.")
+    header = Path(__file__).resolve().parents[2] / (
+        "transformer_engine/common/gemm/actlize_overlay/include/nvte/v900_moe_stage.hpp"
+    )
+    preamble = """// Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// See LICENSE for license information.
+
+// Generated by benchmarks/gemm/v900_moe_tirx.py with tirx-harness 0.1.3.
+"""
+    # Keep only the emitted load/store helpers and kernel. The generic
+    # TVM preamble defines platform-specific integer aliases as macros.
+    preamble += """
+#include <cuda/std/cstdint>
+using cuda::std::uint32_t;
+using uint = unsigned int;
+"""
+    code = code[code.index("__forceinline__ __device__ void tvm_builtin_") :]
+    for index in ("blockIdx.x", "threadIdx.x"):
+        code = code.replace(f"((int){index})", f"static_cast<int>({index})")
+    output = preamble + code.rstrip() + "\n"
+    if args.write:
+        header.write_text(output)
+    elif header.read_text() != output:
+        raise RuntimeError(
+            "Generated pack differs from the checked-in header. Inspect with --write."
+        )
+    print("Verified the V900 TIRx source pack")
+
+
+if __name__ == "__main__":
+    main()

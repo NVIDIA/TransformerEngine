@@ -3,6 +3,7 @@
 
 """V900 MXFP8 expert projections. Routing, activations and gradients stay in BF16/FP32."""
 
+import os
 from contextlib import nullcontext
 
 import torch
@@ -199,10 +200,30 @@ def mx_forward(x, ids, probs, w1, w2, group, clamp_value=None):
             with state.lock:
                 if state.fused is not None:
                     torch.cuda.current_stream(x.device).wait_event(state.done)
+                # Only advertise the alternate source layout. The existing
+                # routing collective must agree before any rank uses it.
+                # Include the no-grad forward of checkpointed training.
+                two_stage = (
+                    os.getenv("NVTE_MOE_MX_FUSION") == "two"
+                    and group.size() == 8
+                    and len(w1) == 1
+                    and x.shape == (4096, 5120)
+                    and x.is_contiguous()
+                    and x.data_ptr() % 16 == 0
+                    and ids.size(1) == 6
+                    and w2[0].size(1) == 2304
+                    and clamp_value == 10.0
+                )
                 with torch.no_grad():
-                    peer = prepare(x, ids, probs, len(w1), w2[0].size(1), aligned, group)
+                    peer = prepare(
+                        x, ids, probs, len(w1), w2[0].size(1), aligned, group, two_stage=two_stage
+                    )
                 if peer is not None:
                     try:
+                        if peer[0].two_stage:
+                            from ._mega_moe_mx_two_stage import MXTwoStage
+
+                            return MXTwoStage.apply(x, probs, peer, clamp_value, w1[0], w2[0])
                         return _MXTrain.apply(x, ids, probs, group, peer, clamp_value, *w1, *w2)
                     finally:
                         state.done.record(torch.cuda.current_stream(x.device))

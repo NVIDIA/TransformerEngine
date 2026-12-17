@@ -301,6 +301,9 @@ def mxfp8_mega_moe(
     master weights. Hidden and intermediate widths must be multiples of 128.
     Quantize operands along the reduction axis of each of the six GEMMs with
     E8M0 scales per 32 values. Training uses straight-through gradients.
+    The optional V900 EP8 path (NVTE_MOE_MX_FUSION=two) recomputes weight
+    layouts and forms dW2 from row-quantized dY. See benchmarks/gemm/README.md
+    for shape constraints and the resulting rounding difference.
     If clamp_value=L, apply min(gate,L) and clamp(up,-L,L) before SwiGLU.
     """
     from .utils import is_ppu_device

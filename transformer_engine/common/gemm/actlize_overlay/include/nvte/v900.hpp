@@ -330,6 +330,10 @@ struct Gemm {
     __syncthreads();
   }
 
+  // Only selected by the two-stage MegaMoE kernels. e.d points to one
+  // signed destination address per padded row instead of a contiguous tile.
+  static constexpr int PeerStore = 11;
+
   // Each warp owns sixteen rows. Transpose the accumulator fragments in
   // 32-column strips so adjacent lanes can store a full vector apiece.
   template <int Mode>
@@ -342,6 +346,11 @@ struct Gemm {
       // each row by one vector so neighboring rows hit different banks.
       const int warp = threadIdx.x / 32;
       const int row = m + warp * 16;
+      int64_t destinations = 0;
+      if constexpr (Mode == PeerStore) {
+        static_assert(MX && !AcrossN);
+        destinations = reinterpret_cast<const int64_t*>(e.d)[row + lane % 16];
+      }
       auto* tile = reinterpret_cast<unsigned*>(smem + SharedStorageSize + Stages * 16)
                    + warp * 8 * 68;
 #pragma unroll
@@ -377,6 +386,18 @@ struct Gemm {
         // Test a warp's complete 16-row strip once, including in ragged
         // MXFP8 batches. Only a partial strip needs per-row predicates.
         auto publish = [&](int i) {
+          if constexpr (Mode == PeerStore) {
+            // Broadcast a single row destination to all lanes of the bulk
+            // store. Zero is padding, negative denotes a local address.
+            const auto ptr = __shfl_sync(0xffffffff, destinations, 8 * r + i);
+            const auto v = __ppu_shared_load_bulk_b32x2(tile + i * 68);
+            if (ptr > 0) {
+              __ppu_remote_store_bulk_volatile_b32x2(reinterpret_cast<Output*>(ptr) + n, v);
+            } else if (ptr < 0) {
+              __ppu_global_store_bulk_volatile_b32x2(reinterpret_cast<Output*>(-ptr) + n, v);
+            }
+            return;
+          }
           auto* dst = reinterpret_cast<Output*>(e.d) + int64_t(row) * e.n +
                       int64_t(8 * r + i) * e.n + n;
 #if NVTE_GG_SHORT_WGRAD || NVTE_GG_PACK_B_SCALES || defined(NVTE_GG_DIRECT_MX) || \

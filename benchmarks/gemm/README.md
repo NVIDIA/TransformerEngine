@@ -109,7 +109,7 @@ Use `transformer_engine.pytorch.mxfp8_mega_moe` for eager V900 MXFP8
 training. Its arguments follow `bf16_mega_moe` and both input activations
 and master weights are BF16. Hidden and intermediate dimensions must be
 positive multiples of 128. The six projections quantize along their own
-reduction axes in groups of 32 values. Forward saves columnwise quantized
+reduction axes in groups of 32 values. By default, forward saves columnwise quantized
 weights for the two input gradients. The quantized copies live for one
 autograd graph and are never reused across optimizer steps. Activations and
 output gradients are rounded to BF16, routing probabilities stay in FP32.
@@ -119,6 +119,61 @@ other process groups use the regular routing and restore operations.
 ```bash
 python -m pytest -q tests/pytorch/test_mxfp8_mega_moe_v900.py
 ```
+
+#### Two-stage MXFP8 MegaMoE on V900
+
+Set `NVTE_MOE_MX_FUSION=two` on all eight ranks to opt in. The default
+is off. The existing V900 symmetric-memory path must be available on a
+single node, with EP=8, one local expert, Top-6 and SwiGLU clamp 10.
+Each rank supplies a contiguous BF16 input of shape `[4096, 5120]` and
+contiguous BF16 weights `[4608, 5120]` and `[5120, 2304]`, all 16-byte
+aligned. This includes micro-batch 2 at sequence length 2048. A disabled
+rank, a different supported shape or an empty owner selects the usual MXFP8
+path for the whole group before any source panel is published. Checkpointed
+training uses the same layout for the initial forward and recomputation.
+
+Use the V900 PPU SDK, its CUDA-compatible NVRTC and the Python
+`cuda.bindings` package. Build with the V900 CUTLASS 1.7 headers described
+above. Set `CUDA_HOME` to the SDK's CUDA root. An existing
+`NVTE_CUTLASS3_INCLUDE_DIR` override must include the updated TE overlay.
+The first call compiles the kernels. Images are cached in process and
+loaded into each device's primary context.
+
+```bash
+export NVTE_USE_CUTLASS_GROUPED_GEMM=1
+export NVTE_USE_CUTLASS_GROUPED_GEMM_RTC=1
+export NVTE_MOE_EP8_FUSED=1
+export NVTE_MOE_MX_FUSION=two
+python -m pytest -q tests/pytorch/test_mxfp8_mega_moe_v900.py -k tirx_peer_pack
+torchrun --standalone --nproc-per-node=8 -m pytest -q \
+    tests/pytorch/test_mxfp8_mega_moe_v900.py -k two_stage_ep8
+```
+
+- A TIRx-generated kernel packs X into warp stripes. For X and dY, a
+  separate kernel fetches the first 75% of 256-row panels, rounded down.
+  Two warps per CTA pull remaining batches of up to 2048 rows while FC1
+  or dH runs. The TMA producer waits for each batch to become visible.
+- FC2 and dX write directly to the original token slots. Local writes,
+  remote writes and padding use distinct entries in a destination table.
+  A peer barrier precedes each combine.
+- Backward packs K-major weights from BF16 and overlaps input packing
+  with dH and dX. The source quantizes dY once for transport. Repacking
+  this MXFP8 dY along the token axis for dW2 can change small values
+  compared with quantizing directly from BF16. Disable the option for
+  the original rounding behavior.
+
+Measure the complete operation with stream events across all ranks. When
+reporting tensor utilization for kernels containing GEMMs, report the
+separate `mx_prep_x` and `mx_prep_dy` cost as well. Those kernels perform
+communication and packing outside the GEMMs.
+
+The checked-in source runs without TIRx. To verify or regenerate it,
+use a development environment with `tirx-harness==0.1.3`,
+`tirx-kernels==0.1.3`, `apache-tvm-tirx==0.1.0`, Rust and Cargo.
+Run `python benchmarks/gemm/v900_moe_tirx.py` to check the source or add
+`--write` to regenerate it. The script runs synchronization and race
+checks on a small pack and a model of the producer counters. Use the
+EP8 test above to check actual PPU peer transfers and cooperative launches.
 
 ---
 
