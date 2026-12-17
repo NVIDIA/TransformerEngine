@@ -2368,6 +2368,34 @@ class TestGroupedGemmGluFallback:
             )
             assert "unfused TE" in message
 
+    @pytest.mark.parametrize(
+        "capability,expected",
+        [(90, False), (100, True), (103, True), (107, False), (120, False)],
+    )
+    def test_situ_fusion_arch_support(self, frontend, monkeypatch, capability, expected):
+        frontend.__version__ = "1.33.0"
+        situ_extra = ("situ_beta1", "situ_beta2")
+        frontend.grouped_gemm_glu_wrapper_sm100 = self._api(_glu_adapter._FORWARD_ARGS + situ_extra)
+        frontend.grouped_gemm_dglu_wrapper_sm100 = self._api(
+            _glu_adapter._BACKWARD_ARGS + situ_extra
+        )
+        frontend.grouped_gemm_glu_jax_sm100 = self._api(_glu_adapter._JAX_FORWARD_ARGS + situ_extra)
+        frontend.grouped_gemm_dglu_jax_sm100 = self._api(
+            _glu_adapter._JAX_BACKWARD_ARGS + situ_extra
+        )
+        monkeypatch.setattr(
+            transformer_engine_jax, "get_device_compute_capability", lambda _: capability
+        )
+        supported, reason = _moe_module._is_cudnn_jax_fusion_supported(activation_type="situglu")
+        assert supported is expected
+        if expected:
+            assert _moe_module._select_cudnn_jax_fusion([], activation_type="situglu") is True
+        else:
+            assert f"SM{capability}" in reason
+            with pytest.raises(ValueError) as exc_info:
+                _moe_module._select_cudnn_jax_fusion([], activation_type="situglu")
+            assert reason in str(exc_info.value)
+
     @pytest.mark.parametrize("name", ["cudnn", "cutlass.jax"])
     def test_missing_dependency(self, monkeypatch, name):
         original = importlib.import_module
