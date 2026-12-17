@@ -1408,7 +1408,9 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
     del mha._megaup_dense_rows
     with torch.inference_mode():
         inference = prepare_projection_cp_fusion(mha, x, **plan_args)
-    assert not inference.to_sequence.is_inference() and not inference.to_rank.is_inference()
+    assert all(
+        not indices.is_inference() for indices in (inference.to_sequence, *inference.to_rank)
+    )
     assert first.qkv_proj is None and first.out_proj.runtime.max_rows == capacity
     assert implementation._RUNTIMES[group] == [None, first.out_proj.runtime]
     # Enabling QKV later must use the group's established row capacity.
@@ -1500,7 +1502,7 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
 
     def cp_forward(*args, **kwargs):
         call = signature(original_cp_forward).bind(*args, **kwargs).arguments
-        if call["cp_external_exchange"] is None:
+        if not call["is_gemm_a2a_fused"]:
             return original_cp_forward(*args, **kwargs)
         cp_calls[0] += 1
         assert dist.get_world_size(call["cp_group"]) == len(ranks)
@@ -1514,12 +1516,15 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
         with patch.object(
             cp_ops, "flash_attn_a2a_communicate", side_effect=AssertionError("duplicate A2A")
         ):
-            return original_cp_forward(*args, **kwargs)
+            out = original_cp_forward(*args, **kwargs)
+        assert out.shape == (*call["q"].shape[:-1], call["v"].shape[-1])
+        return out
 
     def cp_backward(ctx, *args):
-        if not ctx.cp_exchanges_external:
+        if not ctx.is_gemm_a2a_fused:
             return original_cp_backward(ctx, *args)
         cp_calls[1] += 1
+        assert args[0].shape == ctx.orig_o_shape
         with patch.object(
             cp_ops, "flash_attn_a2a_communicate", side_effect=AssertionError("duplicate A2A")
         ):
@@ -1943,7 +1948,15 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                             expected = torch.tensor(expected, device="cuda")
                             to_sequence, to_rank = candidate._megaup_dense_rows[1:]
                             torch.testing.assert_close(to_sequence, expected, atol=0, rtol=0)
-                            torch.testing.assert_close(to_rank, expected.argsort(), atol=0, rtol=0)
+                            shape = (
+                                (batch, p * sequence)
+                                if qkv_format == "bshd"
+                                else (p * sequence, batch)
+                            )
+                            token_ids = torch.arange(expected.numel(), device="cuda").view(shape)
+                            torch.testing.assert_close(
+                                token_ids[to_rank].flatten(), expected.argsort(), atol=0, rtol=0
+                            )
                         if microbatch == 0:
                             residual = torch.randn_like(yc)
                             yr.add_(residual)

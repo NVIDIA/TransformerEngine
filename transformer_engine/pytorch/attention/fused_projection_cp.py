@@ -11,7 +11,7 @@ projections and attention's configured CP communication. All CP ranks must agree
 
 A _ProjectionCPFusionPlan holds one forward's qkv_proj and out_proj runners,
 token-order maps and THD boundaries. MHA reorders exchanged QKV into sequence order
-for RoPE and attention. CP attention returns its output in rank order for out_proj.
+for RoPE and attention, then orders the attention output by rank for the output projection.
 An enabled projection fuses GEMM and all-to-all in both directions. A disabled
 projection uses its native module and a separate differentiable all-to-all.
 
@@ -100,21 +100,28 @@ class _THDReorder(torch.autograd.Function):
     """Reuse TE's THD permutation with its explicit inverse in autograd."""
 
     @staticmethod
-    def forward(ctx, x, cu_seqlens, cp):
-        """Restore sequence order after the QKV exchange."""
+    def forward(ctx, x, cu_seqlens, cp, to_sequence):
+        """Reorder QKV for attention or the attention output for projection."""
         ctx.save_for_backward(cu_seqlens)
         ctx.cp = cp
-        return thd_cp_rank_order_to_sequence_order(x.contiguous(), cu_seqlens, cp)
+        ctx.to_sequence = to_sequence
+        reorder = (
+            thd_cp_rank_order_to_sequence_order
+            if to_sequence
+            else thd_sequence_order_to_cp_rank_order
+        )
+        return reorder(x.contiguous(), cu_seqlens, cp)
 
     @staticmethod
     def backward(ctx, grad):
         """Restore the incoming gradient to the original token order."""
         (cu_seqlens,) = ctx.saved_tensors
-        return (
-            thd_sequence_order_to_cp_rank_order(grad.contiguous(), cu_seqlens, ctx.cp),
-            None,
-            None,
+        inverse = (
+            thd_sequence_order_to_cp_rank_order
+            if ctx.to_sequence
+            else thd_cp_rank_order_to_sequence_order
         )
+        return inverse(grad.contiguous(), cu_seqlens, ctx.cp), None, None, None
 
 
 def _linear_supported(linear):
@@ -399,10 +406,15 @@ class _ProjectionCPFusionPlan:
                     rows = rows.permute(1, 0, 2, 3).reshape(batch, 2 * self.cp, sequence // 2)
                     before = get_seq_chunk_ids_for_reordering_before_attn(self.cp, x.device)
                     forward = rows.index_select(1, before).reshape(batch, self.cp * sequence)
+                    # All samples share the token permutation. Index the two axes directly
+                    # so a strided SBHD attention output can be reordered without copying it first.
+                    tokens = forward[0].argsort().view(self.cp, 1, sequence)
+                    samples = torch.arange(batch, device=x.device).view(1, batch, 1)
+                    to_rank = (samples, tokens)
                     if self.format == "sbhd":
                         forward = forward.transpose(0, 1)
-                    forward = forward.flatten()
-                    cached = (key, forward, torch.argsort(forward))
+                        to_rank = (tokens, samples)
+                    cached = (key, forward.flatten(), to_rank)
                 object.__setattr__(mha, "_megaup_dense_rows", cached)
             self.to_sequence, self.to_rank = cached[1:]
 
@@ -416,13 +428,22 @@ class _ProjectionCPFusionPlan:
         """Order the exchanged QKV rows for attention and rotary embeddings."""
         width = self.qkv_width // self.cp
         if self.format == "thd":
-            return _THDReorder.apply(raw.view(-1, width // self.d, self.d), self.cu, self.cp).view(
-                -1, width
-            )
+            return _THDReorder.apply(
+                raw.view(-1, width // self.d, self.d), self.cu, self.cp, True
+            ).view(-1, width)
         shape = (self.batch, self.cp * self.sequence)
         if self.format == "sbhd":
             shape = shape[::-1]
         return raw.index_select(0, self.to_sequence).view(*shape, width)
+
+    def to_output_projection_order(self, context):
+        """Put sequence-order attention output in rank order for either output projection."""
+        width = context.shape[-1]
+        if self.format == "thd":
+            return _THDReorder.apply(
+                context.view(-1, width // self.d, self.d), self.cu, self.cp, False
+            ).view(-1, width)
+        return context[self.to_rank].view(-1, width)
 
     def exchange_native_qkv(self, projected, interleaved):
         """Exchange native QKV activations with complete head groups on each rank."""

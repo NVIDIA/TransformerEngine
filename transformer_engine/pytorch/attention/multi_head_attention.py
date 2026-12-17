@@ -1371,16 +1371,14 @@ class MultiheadAttention(torch.nn.Module):
             qkv_layer=packed_qkv_layer,
             kv_layer=packed_kv_layer,
             qkv_interleave_dim=packed_interleave_dim,
-            cp_external_exchange=(
-                (projection_cp_fusion_plan.to_sequence, projection_cp_fusion_plan.to_rank)
-                if projection_cp_fusion_plan is not None
-                else None
-            ),
+            is_gemm_a2a_fused=projection_cp_fusion_plan is not None,
         )
 
         # ===================
         # Output. [sq, b, h]
         # ===================
+        if projection_cp_fusion_plan is not None:
+            context_layer = projection_cp_fusion_plan.to_output_projection_order(context_layer)
         if projection_cp_fusion_plan is not None and projection_cp_fusion_plan.out_proj is not None:
             attention_output = projection_ops.linear_with_cp_a2a(
                 self.proj, context_layer, projection_cp_fusion_plan.out_proj
