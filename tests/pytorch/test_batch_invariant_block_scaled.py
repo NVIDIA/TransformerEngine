@@ -10,6 +10,7 @@ import torch
 import transformer_engine.pytorch as te
 from transformer_engine.common.recipe import MXFP8BlockScaling
 from transformer_engine.pytorch.cpp_extensions import general_gemm
+from transformer_engine.pytorch.cpp_extensions._batch_invariant_gemm import _compiled_plan
 from transformer_engine.pytorch.tensor.mxfp4_tensor import MXFP4Quantizer
 
 
@@ -61,6 +62,7 @@ def run(weight, x, dtype):
     y, db, gelu, extra = general_gemm(weight, x, out_dtype=dtype, batch_invariant=True)
     assert db is None and gelu is None and extra is None
     assert y.dtype == dtype
+    assert y.untyped_storage().nbytes() == y.numel() * y.element_size()
     return y
 
 
@@ -75,11 +77,7 @@ def run(weight, x, dtype):
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_block_scaled_batch_invariance(act_fmt, weight_fmt, dtype, monkeypatch):
-    from transformer_engine.pytorch.cpp_extensions import (
-        _batch_invariant_block_scaled as backend,
-    )
-
+def test_block_scaled_batch_invariance(act_fmt, weight_fmt, dtype):
     x, weight = operands()
     qx, qw = quantizer(act_fmt), quantizer(weight_fmt, weight=True)
     a, b = qx(x), qw(weight)
@@ -93,47 +91,35 @@ def test_block_scaled_batch_invariance(act_fmt, weight_fmt, dtype, monkeypatch):
         y = run(b, small, dtype)
         assert y.shape == (m, weight.shape[0])
         assert torch.equal(y.view(torch.int16), full[:m].view(torch.int16))
-    with monkeypatch.context() as patch:
-        patch.setattr(backend, "_bucket_rows", lambda n: n)
-        exact_m = run(b, small, dtype)
-    assert torch.equal(y.view(torch.int16), exact_m.view(torch.int16))
 
 
 @pytest.mark.parametrize("fmt", ["mxfp8", "mxfp4", "nvfp4"])
 def test_swizzled_scales_and_plan_reuse(fmt):
-    from transformer_engine.pytorch.cpp_extensions import (
-        _batch_invariant_block_scaled as backend,
-    )
-
     x, weight = operands()
     a = quantizer(fmt, swizzled=True)
     b = quantizer(fmt, weight=True, swizzled=True)(weight)
     short, long = (288, 320) if fmt == "mxfp4" else (65, 66)
     plain = run(quantizer(fmt, weight=True)(weight), quantizer(fmt)(x[:long]), torch.bfloat16)
-    backend._block_scaled_plan.cache_clear()
+    _compiled_plan.cache_clear()
     y_short = run(b, a(x[:short]), torch.bfloat16)
     a_long = a(x[:long])
     assert a_long._with_gemm_swizzled_scales and b._with_gemm_swizzled_scales
     y_long = run(b, a_long, torch.bfloat16)
-    assert backend._block_scaled_plan.cache_info().misses == 1
     assert torch.equal(y_short.view(torch.int16), plain[:short].view(torch.int16))
     assert torch.equal(y_long.view(torch.int16), plain.view(torch.int16))
     a.update_quantized(2 * x[:long], a_long)
     changed = run(b, a_long, torch.bfloat16)
-    assert backend._block_scaled_plan.cache_info().misses == 1
+    cache = _compiled_plan.cache_info()
+    assert (cache.misses, cache.hits) == (2, 1)
     assert torch.equal(changed.view(torch.int16), (2 * plain).view(torch.int16))
 
 
-def test_bucket_adds_scale_tiles(monkeypatch):
-    from transformer_engine.pytorch.cpp_extensions import _batch_invariant_block_scaled as backend
-
-    # MXFP8 pads the native scales to 1152 rows. The GEMM bucket needs 1280.
+def test_mxfp8_partial_scale_tile():
     x, w = operands(rows=1025)
     a, b = quantizer("mxfp8")(x), quantizer("mxfp8")(w)
     y = run(b, a, torch.bfloat16)
-    monkeypatch.setattr(backend, "_bucket_rows", lambda n: n)
-    exact = run(b, a, torch.bfloat16)
-    assert torch.equal(y.view(torch.int16), exact.view(torch.int16))
+    last = run(b, quantizer("mxfp8")(x[-1:]), torch.bfloat16)
+    assert torch.equal(y[-1:].view(torch.int16), last.view(torch.int16))
 
 
 @pytest.mark.parametrize("unit_input,unit_weight", [(True, True), (True, False), (False, True)])

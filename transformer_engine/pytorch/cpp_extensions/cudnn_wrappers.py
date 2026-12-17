@@ -61,19 +61,14 @@ def _finalize_cudnn_graph(graph, *, has_score_mod=False):
     return compile_graph(cudnn, graph, has_score_mod=has_score_mod)
 
 
-def _execute_cudnn_graph(graph, variant_pack, workspace_size, device, *, tensor_uids=None):
+def _execute_cudnn_graph(graph, variant_pack, workspace_size, device):
     """Execute on the current stream using framework-owned workspace."""
     cudnn = _import_cudnn_frontend()
     if device.type == te_device_type() and device.index is None:
         device = torch.device(te_device_type(), torch.cuda.current_device())
-    handle = _get_cudnn_current_stream_handle(cudnn, device)
-    if tensor_uids is not None:
-        workspace = (
-            torch.empty(workspace_size, device=device, dtype=torch.uint8)
-            if workspace_size
-            else None
-        )
-        graph.execute(variant_pack, workspace, handle=handle, tensor_uids=tensor_uids)
-    else:
-        workspace = torch.empty(workspace_size, device=device, dtype=torch.uint8)
-        graph.execute(variant_pack, workspace, handle=handle)
+    workspace = torch.empty(workspace_size, device=device, dtype=torch.uint8)
+    graph.execute(
+        variant_pack,
+        workspace,
+        handle=_get_cudnn_current_stream_handle(cudnn, device),
+    )

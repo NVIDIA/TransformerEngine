@@ -378,10 +378,8 @@ scales), and E4M3 FP8 with 1x128 activation scales and 128x128 weight scales.
 Support depends on the GPU and cuDNN Frontend. Pre-swizzled MX and NV scales
 bind directly. Other supported scale layouts are converted when needed.
 
-Both paths cache plans by row count bucket. Capacities start at 1, 2, 4, 8,
-16, 24 and 32 rows, then use four sizes per doubling. For example, inputs with
-65 through 80 rows use one 80-row plan for the same operand layout and format.
-Calls between bucket sizes pad the activation and return only the requested rows.
+Both paths use the input's exact row count. Repeated calls with the same
+geometry and format reuse the plan associated with the execution handle.
 
 The numerical guarantee applies to the GEMM with fixed quantized values and
 scales. A quantizer that derives a global scale from the current batch can

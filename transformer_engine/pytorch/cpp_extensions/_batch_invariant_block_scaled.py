@@ -4,10 +4,7 @@
 
 """Batch-invariant GEMM for TE block-scaled rowwise operands."""
 
-import atexit
 import math
-from contextlib import nullcontext
-from functools import lru_cache
 
 import torch
 
@@ -19,8 +16,7 @@ from ..tensor.storage import (
     NVFP4TensorStorage,
 )
 from ..utils import round_up_to_nearest_multiple as round_up
-from ._batch_invariant_gemm import _bucket_rows, _cudnn
-from .cudnn_wrappers import _build_cudnn_pygraph, _execute_cudnn_graph
+from ._batch_invariant_gemm import _execute_gemm
 
 
 def _format(tensor):
@@ -53,7 +49,7 @@ def _nvfp4_alpha(inp, weight):
     return (product * (1.0 / (max_a * max_b))).reshape(1)
 
 
-def _operand(tensor, fmt, rows, k, bucket, *, weight):
+def _operand(tensor, fmt, rows, k, *, weight):
     data, scales = tensor._rowwise_data, tensor._rowwise_scale_inv
     if scales is None:
         raise ValueError("Expected rowwise inverse scales")
@@ -63,9 +59,6 @@ def _operand(tensor, fmt, rows, k, bucket, *, weight):
         raise ValueError("Expected contiguous rowwise quantized data and scales on the same device")
     if data.shape != (rows, width):
         data = data.view(rows, width)
-    if bucket != rows:
-        # Repeat existing rows to fill the static plan. Only the first rows are returned.
-        data = torch.cat((data, data[: bucket - rows]))
     if not fp4:
         data = data.view(torch.float8_e4m3fn)
     if weight:
@@ -79,10 +72,7 @@ def _operand(tensor, fmt, rows, k, bucket, *, weight):
             scales = scales[: (rows + 127) // 128, :blocks].T
         else:
             # TE stores one column of scales for each activation row.
-            scales = scales[:blocks]
-            if scales.size(1) < bucket:
-                scales = torch.cat((scales, scales[:, : bucket - scales.size(1)]), dim=1)
-            scales = scales[:, :bucket].T
+            scales = scales[:blocks, :rows].T
         return data, scales
 
     block = 16 if fmt == "nvfp4" else 32
@@ -98,17 +88,13 @@ def _operand(tensor, fmt, rows, k, bucket, *, weight):
         # F8_128x4 interleaves four groups of 32 rows with four K-block scales.
         scales = scales.view(padded_rows // 128, 4, 32, block_cols // 4, 4)
         scales = scales.permute(0, 3, 2, 1, 4).contiguous().view(padded_rows, block_cols)
-    extra = round_up(bucket, 128) - padded_rows
-    if extra:
-        scales = torch.cat((scales, scales[:extra]))
     return data, scales
 
 
-@lru_cache(maxsize=256)
-def _block_scaled_plan(device, m, n, k, a_fmt, b_fmt, out_dtype, sa_stride, sb_stride, alpha):
-    cudnn = _cudnn()
+def _describe_block_scaled(
+    cudnn, graph, out_type, m, n, k, a_fmt, b_fmt, sa_stride, sb_stride, alpha
+):
     dt = cudnn.data_type
-    graph = _build_cudnn_pygraph(out_dtype, device)
     groupwise = a_fmt == "fp8_block"
     block = 128 if groupwise else 16 if a_fmt == "nvfp4" else 32
 
@@ -145,15 +131,7 @@ def _block_scaled_plan(device, m, n, k, a_fmt, b_fmt, out_dtype, sa_stride, sb_s
     if alpha:
         factor = graph.tensor(dim=(1,), stride=(1,), data_type=dt.FLOAT).set_uid(5)
         y = graph.mul(a=y.set_data_type(dt.FLOAT), b=factor)
-    y.set_output(True).set_data_type(
-        dt.BFLOAT16 if out_dtype == torch.bfloat16 else dt.HALF
-    ).set_uid(6)
-    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
-    graph.build()
-    return graph, graph.get_workspace_size()
-
-
-atexit.register(_block_scaled_plan.cache_clear)
+    y.set_output(True).set_data_type(out_type).set_uid(6)
 
 
 def _batch_invariant_block_scaled_mm(weight, inp, out_dtype):
@@ -166,8 +144,7 @@ def _batch_invariant_block_scaled_mm(weight, inp, out_dtype):
     shape, w_shape = inp.shape, weight.shape
     if not shape or len(w_shape) != 2 or shape[-1] != w_shape[1]:
         raise ValueError("Expected quantized weight [N,K] and input [...,K]")
-    device = inp.device
-    if device.type != "cuda" or weight.device != device:
+    if inp.device.type != "cuda" or weight.device != inp.device:
         raise ValueError("Expected quantized operands on one CUDA device")
     if out_dtype is None:
         out_dtype = torch.float16 if inp._dtype == torch.float16 else torch.bfloat16
@@ -175,35 +152,27 @@ def _batch_invariant_block_scaled_mm(weight, inp, out_dtype):
         raise ValueError("Block-scaled batch-invariant output must be BF16 or FP16")
     m, (n, k) = math.prod(shape[:-1]), w_shape
     if min(m, n, k) == 0:
-        return torch.zeros((*shape[:-1], n), dtype=out_dtype, device=device)
+        return torch.zeros((*shape[:-1], n), dtype=out_dtype, device=inp.device)
     if k % (128 if a_fmt == "fp8_block" else 32):
         raise ValueError("K must contain complete aligned blocks for block-scaled GEMM")
 
-    bucket = _bucket_rows(m)
-    a, sa = _operand(inp, a_fmt, m, k, bucket, weight=False)
-    b, sb = _operand(weight, b_fmt, n, k, n, weight=True)
+    a, sa = _operand(inp, a_fmt, m, k, weight=False)
+    b, sb = _operand(weight, b_fmt, n, k, weight=True)
     alpha = _nvfp4_alpha(inp, weight) if a_fmt == "nvfp4" else None
-    out = torch.empty((bucket, n), dtype=out_dtype, device=device)
-    with (
-        nullcontext() if device.index == torch.cuda.current_device() else torch.cuda.device(device)
-    ):
-        graph, size = _block_scaled_plan(
-            device,
-            bucket,
-            n,
-            k,
-            a_fmt,
-            b_fmt,
-            out_dtype,
-            sa.stride() if a_fmt == "fp8_block" else None,
-            sb.stride() if a_fmt == "fp8_block" else None,
-            alpha is not None,
-        )
-        if alpha is None:
-            bindings, uids = (a, b, sa, sb, out), (1, 2, 3, 4, 6)
-        else:
-            bindings, uids = (a, b, sa, sb, alpha, out), (1, 2, 3, 4, 5, 6)
-        _execute_cudnn_graph(graph, bindings, size, device, tensor_uids=uids)
-    if m == bucket and len(shape) == 2:
-        return out
-    return out[:m].view(*shape[:-1], n)
+    out = torch.empty((m, n), dtype=out_dtype, device=inp.device)
+    args = (
+        m,
+        n,
+        k,
+        a_fmt,
+        b_fmt,
+        sa.stride() if a_fmt == "fp8_block" else None,
+        sb.stride() if a_fmt == "fp8_block" else None,
+        alpha is not None,
+    )
+    if alpha is None:
+        buffers, uids = (a, b, sa, sb, out), (1, 2, 3, 4, 6)
+    else:
+        buffers, uids = (a, b, sa, sb, alpha, out), (1, 2, 3, 4, 5, 6)
+    _execute_gemm(_describe_block_scaled, args, buffers, uids)
+    return out if len(shape) == 2 else out.view(*shape[:-1], n)

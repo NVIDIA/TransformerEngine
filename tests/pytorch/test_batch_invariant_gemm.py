@@ -10,7 +10,7 @@ from torch.nn import functional as F
 
 import transformer_engine.pytorch as te
 from transformer_engine.pytorch.cpp_extensions import general_gemm
-from transformer_engine.pytorch.cpp_extensions._batch_invariant_gemm import _plan
+from transformer_engine.pytorch.cpp_extensions._batch_invariant_gemm import _compiled_plan
 
 
 @pytest.fixture
@@ -96,17 +96,54 @@ def test_general_gemm_rejects_layout(backend, operand, layout):
         )
 
 
-def test_dense_plan_reuse_across_row_counts(backend):
-    x = torch.randn(160, 128, dtype=torch.bfloat16, device="cuda")
+def test_dense_plan_reuse_for_exact_rows(backend):
+    x = torch.randn(66, 128, dtype=torch.bfloat16, device="cuda")
     w = torch.randn(64, 128, dtype=x.dtype, device=x.device)
     bias = torch.randn(64, dtype=x.dtype, device=x.device)
-    _plan.cache_clear()
+    _compiled_plan.cache_clear()
     full = general_gemm(w, x, bias=bias, batch_invariant=True)[0]
-    for rows in range(1, 130):
-        y = general_gemm(w, x[:rows], bias=bias, batch_invariant=True)[0]
-        assert y.shape == (rows, 64)
-        assert torch.equal(y.view(torch.int16), full[:rows].view(torch.int16))
-    assert _plan.cache_info().misses == 16
+    for _ in range(2):
+        y = general_gemm(w, x[:65], bias=bias, batch_invariant=True)[0]
+        assert y.shape == (65, 64)
+        assert y.untyped_storage().nbytes() == y.numel() * y.element_size()
+        assert torch.equal(y.view(torch.int16), full[:65].view(torch.int16))
+    cache = _compiled_plan.cache_info()
+    assert (cache.misses, cache.hits) == (2, 1)
+
+
+@pytest.mark.parametrize("scaled", [False, True], ids=["bf16", "mxfp8"])
+def test_plan_uses_operand_device(backend, scaled):
+    devices = [
+        i
+        for i in range(torch.cuda.device_count())
+        if torch.cuda.get_device_capability(i) in ((10, 0), (10, 3), (10, 7))
+    ][:2]
+    if len(devices) < 2:
+        pytest.skip("Requires two supported Blackwell GPUs")
+    operands = []
+    for device in devices:
+        with torch.cuda.device(device):
+            rng = torch.Generator(device="cuda").manual_seed(device)
+            x, w = (
+                torch.randint(-4, 5, (rows, 128), device="cuda", generator=rng).bfloat16()
+                for rows in (65, 64)
+            )
+            expected = (x.float() @ w.float().T).bfloat16()
+            if scaled:
+                q = te.MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=True, columnwise=False)
+                x, w = q(x), q(w)
+            operands.append((x, w, expected))
+
+    _compiled_plan.cache_clear()
+    for _ in range(2):
+        for other_device, (x, w, expected) in zip(reversed(devices), operands):
+            with torch.cuda.device(other_device):
+                y = general_gemm(w, x, out_dtype=torch.bfloat16, batch_invariant=True)[0]
+                assert torch.cuda.current_device() == other_device
+                assert y.device == expected.device
+                assert torch.equal(y.view(torch.int16), expected.view(torch.int16))
+    cache = _compiled_plan.cache_info()
+    assert (cache.misses, cache.hits) == (2, 2)
 
 
 def test_general_gemm_requires_viewable_input(backend):
