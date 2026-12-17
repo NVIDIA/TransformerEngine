@@ -40,7 +40,7 @@ __device__ int64_t load_layout(const void* v, int64_t i, bool int64) {
 __device__ void finish_expert_layout(const WorkspaceInit& init) {
   const int tid = threadIdx.x;
   const int64_t num_experts = init.num_experts;
-  const bool int64 = init.offsets_int64;
+  const bool int64 = init.offsets_dtype == DType::kInt64;
   // TODO(phuonguyen): drop padded_counts + requant_offsets once NCCL EP outputs the final
   // post-drop num total recv tokens, and read the row ends straight from NCCL EP.
   if (init.padded_counts != nullptr && tid == 0) {

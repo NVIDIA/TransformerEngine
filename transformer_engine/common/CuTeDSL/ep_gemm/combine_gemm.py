@@ -12,7 +12,7 @@ Operands:
 - BF16: ``a`` and ``b`` as above.
 - MXFP8: ``a`` and ``b`` in E4M3 with GEMM-swizzled E8M0 scales ``sfa`` and ``sfb``; the backward
   reads the columnwise forward weight.
-- Both: ``expert_row_ends`` [E] int64 (or int32 with ``row_ends_int64`` off), ``alpha`` [E] FP32,
+- Both: ``expert_row_ends`` [E] int32 or int64 (``row_ends_dtype``), ``alpha`` [E] FP32,
   ``prob`` [rows] FP32, ``workspace`` uint8, stream.
 
 Signals:
@@ -28,7 +28,7 @@ import cutlass
 from cutlass import cute
 from cutlass.cute.nvgpu import OperandMajorMode
 
-from ..utils import DELAYED_TENSOR_SCALING
+from ..utils import DELAYED_TENSOR_SCALING, INT64
 from ._common import (
     EpGemmConfig,
     CLUSTER_MN,
@@ -63,7 +63,7 @@ class CombineGemmConfig(EpGemmConfig):
     backward: bool = False
     scaling_mode: int = DELAYED_TENSOR_SCALING  # operand scaling (NVTEScalingMode)
     grid_clusters: int = 0  # clusters launched (0: num_clusters), extras stop after the first chunk
-    row_ends_int64: bool = True  # expert_row_ends are int64, else int32
+    row_ends_dtype: int = INT64  # dtype of expert_row_ends (NVTEDType): int32 or int64
 
 
 def build_kernel(cfg: CombineGemmConfig):
@@ -148,7 +148,7 @@ def _compile(cfg: CombineGemmConfig):
             cutlass.BFloat16, (experts, k, n) if backward else (experts, n, k), (2, 1, 0), 16
         ),
         fake_tensor(cutlass.BFloat16, (rows, n), (1, 0), 16),
-        *tail_fakes(rows, experts, workspace_layout(cfg)[0], cfg.row_ends_int64),
+        *tail_fakes(rows, experts, workspace_layout(cfg)[0], cfg.row_ends_dtype),
     )
 
 
@@ -181,7 +181,7 @@ def _compile_mxfp8(cfg: CombineGemmConfig):
         scale_fake(experts * n, k),
         scale_fake(rows, k),
         fake_tensor(cutlass.BFloat16, (rows, n), (1, 0), 16),
-        *tail_fakes(rows, experts, workspace_layout(cfg)[0], cfg.row_ends_int64),
+        *tail_fakes(rows, experts, workspace_layout(cfg)[0], cfg.row_ends_dtype),
     )
 
 

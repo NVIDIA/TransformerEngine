@@ -95,32 +95,33 @@ inline void check_mxfp8_dims(size_t hidden, size_t ffn) {
              " and ffn_dim (", ffn, ") a multiple of ", kMxfp8FfnMultiple);
 }
 
-// Whether an expert layout tensor (expert_token_offsets, recv_tokens_per_expert,
-// total_recv_tokens) is int64 rather than int32; any other dtype is rejected.
-inline bool is_int64_layout(const Tensor &t, const char *name) {
+// The dtype of an expert layout tensor (expert_token_offsets, recv_tokens_per_expert,
+// total_recv_tokens): int32 or int64; any other dtype is rejected.
+inline DType layout_dtype(const Tensor &t, const char *name) {
   const DType dtype = t.dtype();
   NVTE_CHECK(dtype == DType::kInt32 || dtype == DType::kInt64, name,
              " must be int32 or int64, got ", to_string(dtype));
-  return dtype == DType::kInt64;
+  return dtype;
 }
 
 // Byte alignment the GEMMs assume for the per-expert row ends: 16 for int64 (as the GEMMs have
 // always read them), the element size for int32, so that any int32 buffer of num_experts + 1
 // offsets works.
-inline size_t row_ends_alignment(bool int64) { return int64 ? 16 : sizeof(int32_t); }
+inline size_t row_ends_alignment(DType dtype) {
+  return dtype == DType::kInt64 ? 16 : sizeof(int32_t);
+}
 
 // The expert layout the GEMMs read: [num_experts + 1] int32 or int64 expert token offsets (rows):
 // expert 0's start (0), then each expert's padded row end. int64 row ends
 // (expert_token_offsets[1:]) must start 16-byte aligned.
 inline void check_expert_token_offsets(const Tensor &expert_token_offsets, size_t num_experts) {
-  const bool int64 = is_int64_layout(expert_token_offsets, "expert_token_offsets");
-  check_vector(expert_token_offsets, num_experts + 1, expert_token_offsets.dtype(),
-               "expert_token_offsets");
-  const size_t elem = int64 ? sizeof(int64_t) : sizeof(int32_t);
-  const auto *row_ends = static_cast<const uint8_t *>(expert_token_offsets.data.dptr) + elem;
-  NVTE_CHECK(reinterpret_cast<uintptr_t>(row_ends) % row_ends_alignment(int64) == 0,
+  const DType dtype = layout_dtype(expert_token_offsets, "expert_token_offsets");
+  check_vector(expert_token_offsets, num_experts + 1, dtype, "expert_token_offsets");
+  const auto *row_ends =
+      static_cast<const uint8_t *>(expert_token_offsets.data.dptr) + typeToSize(dtype);
+  NVTE_CHECK(reinterpret_cast<uintptr_t>(row_ends) % row_ends_alignment(dtype) == 0,
              "expert_token_offsets[1:] (the per-expert row ends) must start ",
-             row_ends_alignment(int64), "-byte aligned");
+             row_ends_alignment(dtype), "-byte aligned");
 }
 
 }  // namespace ep

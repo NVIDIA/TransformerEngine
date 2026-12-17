@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <transformer_engine/transformer_engine.h>
 
 namespace transformer_engine {
 namespace ep {
@@ -31,10 +32,10 @@ struct WorkspaceInit {
   Fill fills[kMaxFills];
   int num_fills = 0;
 
-  // The caller's expert_token_offsets [num_experts + 1], int32 or int64 (offsets_int64): expert
+  // The caller's expert_token_offsets [num_experts + 1], int32 or int64 (offsets_dtype): expert
   // 0's start (0), then the row ends. Set to finish the layout and the requant offsets below.
   void* expert_offsets = nullptr;
-  bool offsets_int64 = true;
+  DType offsets_dtype = DType::kInt64;
   int num_experts = 0;
   // Optional [num_experts] padded counts, of the dtype of expert_offsets. The launch writes the
   // final post-drop num total recv tokens, expert_offsets[num_experts] =

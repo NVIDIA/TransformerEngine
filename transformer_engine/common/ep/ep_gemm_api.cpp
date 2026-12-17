@@ -101,8 +101,8 @@ struct EpGemmContext {
   int combine_clusters;  // clusters beside the comm and the combine reduce
   // max_recv_tokens_per_rank == 0: the caller sized the recv buffers with nvte_ep_prepare.
   bool eager;
-  // The caller's expert layout is int64 rather than int32 (selects the GEMMs' row-ends dtype).
-  bool row_ends_int64 = true;
+  // Dtype of the caller's expert layout, which the GEMMs read as their row ends.
+  DType row_ends_dtype = DType::kInt64;
 
   // The per-expert slab alignment, which is also the rows the dispatch writes per readiness flag
   // and the GEMM waits on.
@@ -147,7 +147,7 @@ EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg,
       std::max(1, (ep_sm - comm_sms_count - combine_reserve) / static_cast<int>(kClusterSize)),
       group.max_recv_tokens_per_rank == 0};
   if (expert_token_offsets != nullptr) {
-    ctx.row_ends_int64 = ep::is_int64_layout(
+    ctx.row_ends_dtype = ep::layout_dtype(
         *transformer_engine::convertNVTETensorCheck(expert_token_offsets), "expert_token_offsets");
   }
   return ctx;
@@ -224,7 +224,7 @@ ep::EpCombineGemmConfig combine_fwd_config(const EpGemmContext& ctx, size_t rows
                                  false,
                                  scaling_mode,
                                  grid_clusters,
-                                 ctx.row_ends_int64};
+                                 ctx.row_ends_dtype};
 }
 
 // The forward dispatch_gemm GEMM of [rows, hidden] tokens and n output columns.
@@ -235,7 +235,7 @@ ep::EpDispatchGemmConfig dispatch_fwd_config(const EpGemmContext& ctx, size_t ro
                                   num_experts,  ctx.num_clusters, false,
                                   scaling_mode, ctx.alignment(),  dispatch_writes_layout(ctx)};
   config.glu_gate_then_up = ctx.overlap_cfg.glu_gate_then_up != 0;
-  config.row_ends_int64 = ctx.row_ends_int64;
+  config.row_ends_dtype = ctx.row_ends_dtype;
   return config;
 }
 
@@ -248,7 +248,7 @@ ep::EpDispatchGemmConfig fc2_dgrad_config(const EpGemmContext& ctx, size_t rows,
       rows, hidden, ffn, num_experts, ctx.num_clusters, true, scaling_mode, ctx.alignment()};
   config.deterministic = ctx.group.deterministic != 0;
   config.glu_gate_then_up = ctx.overlap_cfg.glu_gate_then_up != 0;
-  config.row_ends_int64 = ctx.row_ends_int64;
+  config.row_ends_dtype = ctx.row_ends_dtype;
   return config;
 }
 
@@ -270,7 +270,7 @@ ep::EpCombineGemmConfig fc1_dgrad_config(const EpGemmContext& ctx, size_t rows, 
                                  true,
                                  scaling_mode,
                                  0,
-                                 ctx.row_ends_int64};
+                                 ctx.row_ends_dtype};
 }
 
 // Which optional slices the per-call scratch holds, and their sizes.
@@ -304,12 +304,12 @@ ScratchLayout scratch_layout(size_t gemm_bytes, const ScratchSpec& spec) {
 
 // Pointers into the workspace slices, and the initialization of the words a call reads, which
 // init_workspace writes in one launch. expert_offsets is the caller's expert_token_offsets, whose
-// row ends the GEMMs read, int32 or int64 (offsets_int64).
+// row ends the GEMMs read, int32 or int64 (offsets_dtype).
 struct GemmScratch {
   uint8_t* base;
   uint8_t* wgrad = nullptr;
   void* expert_offsets = nullptr;  // [num_experts + 1]
-  bool offsets_int64 = true;
+  DType offsets_dtype = DType::kInt64;
   // The per-expert output scale, the norm_const, and the probability operand of an unweighted GEMM
   // are all 1, so they share one buffer.
   float* ones = nullptr;               // [max(num_experts, rows)]
@@ -345,14 +345,12 @@ struct GemmScratch {
   }
 
   // Bytes of one expert layout entry.
-  size_t offset_bytes() const { return offsets_int64 ? sizeof(int64_t) : sizeof(int32_t); }
+  size_t offset_bytes() const { return transformer_engine::typeToSize(offsets_dtype); }
 
   // Entry i of the expert layout, for its own address (e.g. as an NCCL EP output).
   void* expert_offset(size_t i) const {
     return static_cast<uint8_t*>(expert_offsets) + i * offset_bytes();
   }
-
-  DType offsets_dtype() const { return offsets_int64 ? DType::kInt64 : DType::kInt32; }
 
   // The layout entries a fused dispatch sets are unset (-1) until it does.
   void unset_expert_offsets() {
@@ -381,9 +379,9 @@ GemmScratch claim_scratch(uint8_t* base, size_t workspace_bytes, size_t gemm_byt
   GemmScratch scratch{base};
   scratch.num_experts = static_cast<int>(spec.num_experts);
   scratch.expert_offsets = expert_token_offsets.data.dptr;
-  scratch.offsets_int64 = expert_token_offsets.dtype() == DType::kInt64;
+  scratch.offsets_dtype = expert_token_offsets.dtype();
   scratch.init.expert_offsets = scratch.expert_offsets;
-  scratch.init.offsets_int64 = scratch.offsets_int64;
+  scratch.init.offsets_dtype = scratch.offsets_dtype;
   scratch.init.num_experts = scratch.num_experts;
   if (spec.wgrad_bytes > 0) {
     scratch.wgrad = base + l.wgrad;
@@ -414,7 +412,7 @@ std::pair<uint8_t*, size_t> workspace_span(const NVTETensor workspace) {
 
 // The per-expert row ends operand: the expert layout past expert 0's start.
 DLTensorWrapper wrap_row_ends(const GemmScratch& scratch) {
-  return wrap_raw(scratch.expert_offset(1), static_cast<NVTEDType>(scratch.offsets_dtype()),
+  return wrap_raw(scratch.expert_offset(1), static_cast<NVTEDType>(scratch.offsets_dtype),
                   scratch.num_experts);
 }
 
@@ -506,7 +504,7 @@ std::optional<Wgrad> make_wgrad(const EpGemmContext& ctx, const Tensor& grad, co
       x,
       weight_grad,
       {compiled_rows, m, n, num_experts, 1, out_type == DType::kFloat32, accumulate,
-       dependents_at_entry, scaling_mode, ctx.alignment(), routed_tokens, ctx.row_ends_int64},
+       dependents_at_entry, scaling_mode, ctx.alignment(), routed_tokens, ctx.row_ends_dtype},
       {}};
   const auto layout = wgrad.config.workspace_layout();
   NVTE_CHECK(layout.has_value(), "cannot query the weight-gradient workspace layout");
