@@ -25,6 +25,8 @@ from ._batch_invariant_gemm import (
     OUT_UID,
     ALPHA_UID,
     cudnn,
+    _binding_layout,
+    _LayoutCache,
     _execute_gemm,
     _finalize_graph,
     _graph_key,
@@ -33,6 +35,7 @@ from ._batch_invariant_gemm import (
 
 _SCALED_UIDS = (A_UID, B_UID, A_SCALE_UID, B_SCALE_UID, OUT_UID)
 _SCALED_ALPHA_UIDS = (*_SCALED_UIDS, ALPHA_UID)
+_direct_layouts = _LayoutCache()
 
 
 def _format(tensor):
@@ -65,18 +68,40 @@ def _nvfp4_alpha(inp, weight):
     return (product * (1.0 / (max_a * max_b))).reshape(1)
 
 
+def _direct_layout(tensor, fmt, shape, alignment):
+    amax_layout = None
+    if fmt == "nvfp4":
+        max_value = tensor._nvfp4_e4m3_max
+        if not isinstance(max_value, int):
+            raise TypeError("Expected a scalar NVFP4 format setting")
+        amax = tensor._amax_rowwise
+        amax_layout = (max_value, None if amax is None else _binding_layout(amax))
+    # TE requires the exact padded scale shape, including for contiguous buffers.
+    return (
+        type(tensor),
+        fmt,
+        shape,
+        _binding_layout(tensor._rowwise_data, alignment),
+        _binding_layout(tensor._rowwise_scale_inv),
+        amax_layout,
+    )
+
+
+def _data_view(data, fmt, rows, k):
+    fp4 = fmt in ("nvfp4", "mxfp4")
+    width = k // 2 if fp4 else k
+    if data.shape != (rows, width):
+        data = data.view(rows, width)
+    return data if fp4 else data.view(torch.float8_e4m3fn)
+
+
 def _operand(tensor, fmt, rows, k, *, weight):
     data, scales = tensor._rowwise_data, tensor._rowwise_scale_inv
     if scales is None:
         raise ValueError("Expected rowwise inverse scales")
-    fp4 = fmt in ("nvfp4", "mxfp4")
-    width = k // 2 if fp4 else k
     if data.element_size() != 1 or not data.is_contiguous() or scales.device != data.device:
         raise ValueError("Expected contiguous rowwise quantized data and scales on the same device")
-    if data.shape != (rows, width):
-        data = data.view(rows, width)
-    if not fp4:
-        data = data.view(torch.float8_e4m3fn)
+    data = _data_view(data, fmt, rows, k)
     if weight:
         data = data.T
 
@@ -162,27 +187,48 @@ atexit.register(globals().pop, "_build_block_scaled_graph", None)
 def _batch_invariant_block_scaled_mm(inp, weight, out_dtype):
     """Apply a block-scaled TN projection while preserving leading input dimensions."""
     a_fmt, b_fmt = _format(inp), _format(weight)
-    if a_fmt != b_fmt and (a_fmt, b_fmt) != ("mxfp8", "mxfp4"):
-        raise ValueError("Unsupported block-scaled activation and weight format pair")
     if inp._rowwise_data is None or weight._rowwise_data is None:
         raise ValueError("Expected rowwise quantized input and weight data")
     shape, w_shape = inp.shape, weight.shape
-    if not shape or len(w_shape) != 2 or shape[-1] != w_shape[1]:
-        raise ValueError("Expected quantized weight [N,K] and input [...,K]")
-    if inp.device.type != "cuda" or weight.device != inp.device:
-        raise ValueError("Expected quantized operands on one CUDA device")
     if out_dtype is None:
         out_dtype = torch.float16 if inp._dtype == torch.float16 else torch.bfloat16
-    if out_dtype not in (torch.bfloat16, torch.float16):
-        raise ValueError("Block-scaled batch-invariant output must be BF16 or FP16")
-    m, (n, k) = math.prod(shape[:-1]), w_shape
-    if min(m, n, k) == 0:
-        return torch.zeros((*shape[:-1], n), dtype=out_dtype, device=inp.device)
-    if k % (128 if a_fmt == "fp8_block" else 32):
-        raise ValueError("K must contain complete aligned blocks for block-scaled GEMM")
 
-    a, sa = _operand(inp, a_fmt, m, k, weight=False)
-    b, sb = _operand(weight, b_fmt, n, k, weight=True)
+    key = geometry = None
+    if (
+        a_fmt != "fp8_block"
+        and b_fmt != "fp8_block"
+        and (inp._with_gemm_swizzled_scales and weight._with_gemm_swizzled_scales)
+    ):
+        try:
+            a_layout = _direct_layout(inp, a_fmt, shape, 16)
+            b_layout = _direct_layout(weight, b_fmt, w_shape, 32 if a_fmt != b_fmt else 16)
+            key = (a_layout, b_layout, out_dtype)
+            geometry = _direct_layouts.get(key)
+        except (AttributeError, RuntimeError, TypeError):
+            key = None
+
+    if geometry is None:
+        if a_fmt != b_fmt and (a_fmt, b_fmt) != ("mxfp8", "mxfp4"):
+            raise ValueError("Unsupported block-scaled activation and weight format pair")
+        if not shape or len(w_shape) != 2 or shape[-1] != w_shape[1]:
+            raise ValueError("Expected quantized weight [N,K] and input [...,K]")
+        if inp.device.type != "cuda" or weight.device != inp.device:
+            raise ValueError("Expected quantized operands on one CUDA device")
+        if out_dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError("Block-scaled batch-invariant output must be BF16 or FP16")
+        m, (n, k) = math.prod(shape[:-1]), w_shape
+        if min(m, n, k) == 0:
+            return torch.zeros((*shape[:-1], n), dtype=out_dtype, device=inp.device)
+        if k % (128 if a_fmt == "fp8_block" else 32):
+            raise ValueError("K must contain complete aligned blocks for block-scaled GEMM")
+        a, sa = _operand(inp, a_fmt, m, k, weight=False)
+        b, sb = _operand(weight, b_fmt, n, k, weight=True)
+    else:
+        m, n, k = geometry
+        a = _data_view(inp._rowwise_data, a_fmt, m, k)
+        b = _data_view(weight._rowwise_data, b_fmt, n, k).T
+        sa, sb = inp._rowwise_scale_inv, weight._rowwise_scale_inv
+
     alpha = _nvfp4_alpha(inp, weight) if a_fmt == "nvfp4" else None
     out = torch.empty((m, n), dtype=out_dtype, device=inp.device)
     graph, size = _build_block_scaled_graph(
@@ -201,4 +247,13 @@ def _batch_invariant_block_scaled_mm(inp, weight, out_dtype):
     else:
         buffers, uids = (a, b, sa, sb, out, alpha), _SCALED_ALPHA_UIDS
     _execute_gemm(graph, size, buffers, uids, out)
+    # TE quantizers store packed data and pre-swizzled scales as byte tensors.
+    if (
+        key is not None
+        and geometry is None
+        and all(
+            buf.dtype == torch.uint8 for buf in (inp._rowwise_data, weight._rowwise_data, sa, sb)
+        )
+    ):
+        _direct_layouts.remember(key, (m, n, k))
     return out if len(shape) == 2 else out.view(*shape[:-1], n)

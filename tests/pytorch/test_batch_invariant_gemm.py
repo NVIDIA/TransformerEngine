@@ -5,6 +5,7 @@
 """Tests for the dense BF16 batch-invariant linear forward."""
 
 import gc
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
@@ -76,9 +77,6 @@ def test_general_gemm_batch_invariant(backend, layout, biased):
 @pytest.mark.parametrize(
     "operand,layout",
     [
-        ("input", "unaligned"),
-        ("input", "strided"),
-        ("input", "unaligned_leading_dimension"),
         ("weight", "unaligned"),
         ("weight", "strided"),
         ("weight", "padded"),
@@ -97,8 +95,6 @@ def test_general_gemm_rejects_layout(backend, operand, layout):
         value = tensor(shape.numel() + 1)[1:].view(shape)
     elif layout == "strided":
         value = tensor(*shape[:-1], 2 * shape[-1])[..., ::2]
-    elif layout == "unaligned_leading_dimension":
-        value = tensor(shape[0], shape[1] + 1)[:, : shape[1]]
     elif layout == "padded":
         value = tensor(shape[0], shape[1] + 8)[:, : shape[1]]
     else:
@@ -109,21 +105,79 @@ def test_general_gemm_rejects_layout(backend, operand, layout):
         )
     operands[operand] = value
     error = ValueError
-    message = "input"
-    if operand == "input" and layout == "unaligned":
-        message = "UID 0.*aligned pointer"
-    elif operand == "weight":
+    if operand == "weight":
         if layout == "unaligned":
             message = "UID 1.*aligned pointer"
         else:
             error = backend.cudnnGraphNotSupportedError
             message = "compact row-major or column-major B"
-    elif operand == "bias":
+    else:
         message = "UID 7.*" + ("aligned pointer" if layout == "unaligned" else "shape and strides")
     with pytest.raises(error, match=message):
         general_gemm(
             operands["weight"], operands["input"], bias=operands["bias"], batch_invariant=True
         )
+
+
+def test_layout_cache_evicts_oldest(backend):
+    from transformer_engine.pytorch.cpp_extensions import _batch_invariant_gemm as gemm
+
+    layouts = gemm._LayoutCache()
+    for rows in range(1, 514):
+        layouts.remember((rows, 128), (rows, 128, 64))
+    assert len(layouts) == 512
+    assert (1, 128) not in layouts
+    assert layouts[(513, 128)] == (513, 128, 64)
+
+
+def test_dense_geometry_rebinds_buffers(backend, monkeypatch):
+    from transformer_engine.pytorch.cpp_extensions import _batch_invariant_gemm as gemm
+
+    layouts = gemm._LayoutCache()
+    monkeypatch.setattr(gemm, "_dense_layouts", layouts)
+    x = torch.ones((3, 128), dtype=torch.bfloat16, device="cuda")
+    w = torch.ones((64, 128), dtype=x.dtype, device=x.device)
+    b = torch.ones(64, dtype=x.dtype, device=x.device)
+    assert (general_gemm(w, x, bias=b, batch_invariant=True)[0] == 129).all()
+    assert len(layouts) == 1
+
+    def unexpected(*args):
+        pytest.fail("Same-layout replacements must reuse validated geometry")
+
+    monkeypatch.setattr(gemm, "_prepare_dense", unexpected)
+    x2, w2, b2 = -x, w * 2, b * 4
+    refs = tuple(weakref.ref(t) for t in (x, w, b))
+    del x, w, b
+    assert all(ref() is None for ref in refs)
+    assert (general_gemm(w2, x2, bias=b2, batch_invariant=True)[0] == -252).all()
+    reshaped = general_gemm(w2, x2.view(1, 3, 128), bias=b2, batch_invariant=True)[0]
+    assert reshaped.shape == (1, 3, 64)
+    assert (reshaped == -252).all()
+
+
+@pytest.mark.parametrize("layout", ["unaligned", "strided", "overlap", "one_row"])
+def test_dense_normalized_rows_bypass_geometry_cache(backend, monkeypatch, layout):
+    from transformer_engine.pytorch.cpp_extensions import _batch_invariant_gemm as gemm
+
+    layouts = gemm._LayoutCache()
+    monkeypatch.setattr(gemm, "_dense_layouts", layouts)
+    storage = torch.ones(3 * 256, dtype=torch.bfloat16, device="cuda")
+    w = torch.ones((64, 128), dtype=storage.dtype, device=storage.device)
+    aligned = storage[:384].view(3, 128)
+    general_gemm(w, aligned, batch_invariant=True)
+    if layout == "unaligned":
+        x = storage[1:385].view(3, 128)
+    elif layout == "strided":
+        x = storage.view(3, 256)[:, ::2]
+    elif layout == "overlap":
+        x = storage.as_strided((3, 128), (0, 1))
+    else:
+        x = storage.as_strided((1, 128), (3, 1))
+    for value in (2, 3):
+        storage.fill_(value)
+        y = general_gemm(w, x, batch_invariant=True)[0]
+        assert (y == 128 * value).all()
+    assert len(layouts) == 1
 
 
 @pytest.mark.parametrize("rows", [7, 0], ids=["warm", "empty"])

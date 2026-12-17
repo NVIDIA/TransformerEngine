@@ -253,8 +253,8 @@ def general_gemm(
 
     With ``batch_invariant=True``, use layout ``TN`` and pass weight ``A[N,K]``,
     input ``B[...,K]``, and optional BF16 bias ``[N]`` on one CUDA device.
-    Dense BF16 requires packed row- or column-major weights, viewable input rows,
-    16-byte alignment and local K and N divisible by eight. Block-scaled inputs
+    Dense BF16 requires aligned, packed row- or column-major weights, viewable input
+    rows and local K and N divisible by eight. Input rows are aligned as needed. Block-scaled inputs
     use TE's rowwise quantized storage and produce BF16 or FP16 without fused
     bias. By default, block-scaled inputs with logical FP16 dtype produce FP16,
     and other block-scaled inputs produce BF16. The target GPU and cuDNN Frontend

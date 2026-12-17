@@ -4,6 +4,9 @@
 
 """Test batch-invariant forwards with native TE block-scaled operands."""
 
+import gc
+import weakref
+
 import pytest
 import torch
 
@@ -114,6 +117,69 @@ def test_swizzled_scales_and_plan_reuse(fmt, backend, monkeypatch):
     a.update_quantized(2 * x[:long], a_long)
     changed = run(b, a_long, torch.bfloat16)
     assert torch.equal(changed.view(torch.int16), (2 * plain).view(torch.int16))
+
+
+@pytest.mark.parametrize("fmt", ["mxfp8", "nvfp4"])
+def test_swizzled_layout_binds_new_storage(fmt, monkeypatch):
+    from transformer_engine.pytorch.cpp_extensions import _batch_invariant_block_scaled as scaled
+
+    x, w = operands(rows=65)
+    q = quantizer(fmt, swizzled=True)
+    a, b = q(x), q(w)
+    outputs = run(b, a, torch.bfloat16)
+    buffers = [
+        weakref.ref(buf)
+        for tensor in (a, b)
+        for buf in (
+            tensor._rowwise_data,
+            tensor._rowwise_scale_inv,
+            getattr(tensor, "_amax_rowwise", None),
+        )
+        if buf is not None
+    ]
+    del a, b
+    gc.collect()
+    assert all(ref() is None for ref in buffers)
+
+    x, w = 3 * x.roll(1, dims=1), -w.roll(1, dims=0)
+    expected = run(quantizer(fmt)(w), quantizer(fmt)(x), torch.bfloat16)
+
+    def unexpected_validation(*args, **kwargs):
+        pytest.fail("Revalidating a previously accepted pre-swizzled layout")
+
+    monkeypatch.setattr(scaled, "_operand", unexpected_validation)
+    actual = run(q(w), q(x), torch.bfloat16)
+    assert not torch.equal(outputs, actual)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("invalid", ["scale_shape", "scale_dtype", "amax", "mixed_alignment"])
+def test_swizzled_layout_rechecks_replacements(invalid):
+    if invalid == "mixed_alignment" and torch.cuda.get_device_capability() == (10, 7):
+        pytest.skip("SM107 accepts a 16-byte mixed-weight base")
+    fmt = "nvfp4" if invalid == "amax" else "mxfp8"
+    x, w = operands(rows=64)
+    a = quantizer(fmt, swizzled=True)(x)
+    b = quantizer("mxfp4" if invalid == "mixed_alignment" else fmt, swizzled=True)(w)
+    run(b, a, torch.bfloat16)
+    if invalid == "scale_shape":
+        a._rowwise_scale_inv = a._rowwise_scale_inv.unsqueeze(0)
+        message = "padded rowwise"
+    elif invalid == "scale_dtype":
+        a._rowwise_scale_inv = a._rowwise_scale_inv.float()
+        message = "padded rowwise"
+    elif invalid == "amax":
+        a._amax_rowwise = a._amax_rowwise.expand(2)
+        message = "one FP32"
+    else:
+        data = b._rowwise_data
+        storage = data.new_empty(data.numel() + 16)
+        b._rowwise_data = storage[16:].view_as(data)
+        b._rowwise_data.copy_(data)
+        assert b._rowwise_data.data_ptr() % 32 == 16
+        message = "aligned pointer"
+    with pytest.raises(ValueError, match=message):
+        run(b, a, torch.bfloat16)
 
 
 def test_mxfp8_partial_scale_tile():

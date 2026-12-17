@@ -6,7 +6,9 @@
 
 import atexit
 import math
+from collections import OrderedDict
 from functools import wraps
+from threading import Lock
 from typing import Optional
 
 import torch
@@ -17,12 +19,40 @@ cudnn = import_cudnn()
 if not hasattr(cudnn.numerical_note, "BATCH_INVARIANT"):
     raise RuntimeError("Install a cuDNN Frontend with batch-invariant GEMM support")
 
-# Tensor UIDs follow the FlashInfer cuDNN GEMM convention.
+# Tensor UIDs
 A_UID, B_UID, ALPHA_UID = 0, 1, 2
 A_SCALE_UID, B_SCALE_UID, BIAS_UID, OUT_UID = 3, 4, 7, 8
 _DENSE_UIDS = (A_UID, B_UID, OUT_UID)
 _BIASED_UIDS = (*_DENSE_UIDS, BIAS_UID)
 _captured_graphs = set()
+
+
+class _LayoutCache(OrderedDict):
+    """Validated geometry, shared by buffers with the same binding layout."""
+
+    def __init__(self):
+        super().__init__()
+        self._lock = Lock()
+
+    def remember(self, key, geometry):
+        with self._lock:
+            self[key] = geometry
+            if len(self) > 512:
+                self.popitem(last=False)
+
+
+def _binding_layout(tensor, alignment=16):
+    return (
+        type(tensor),
+        tensor.shape,
+        tensor.stride(),
+        tensor.dtype,
+        tensor.device,
+        tensor.data_ptr() % alignment,
+    )
+
+
+_dense_layouts = _LayoutCache()
 
 
 def _graph_key(*geometry):
@@ -43,8 +73,6 @@ def _finalize_graph(graph):
 
 @cudnn.graph_cache(key_fn=_graph_key)
 def _build_dense_graph(m, k, n, a_stride, b_stride, biased):
-    if a_stride[1] != 1 or a_stride[0] < k or a_stride[0] % 8:
-        raise ValueError("Expected aligned row-major strides for the input")
     dt = cudnn.data_type
     with cudnn.graph(handle=None, io_data_type=dt.BFLOAT16) as (graph, _):
         a = graph.tensor(name="a", dim=(m, k), stride=a_stride, data_type=dt.BFLOAT16).set_uid(
@@ -88,39 +116,77 @@ atexit.register(globals().pop, "_build_dense_graph", None)
 atexit.register(_captured_graphs.clear)
 
 
+def _prepare_dense(inp, weight, bias):
+    m, k = inp.shape
+    w_shape = weight.shape
+    if len(w_shape) != 2 or k != w_shape[1]:
+        raise ValueError("Expected input [..., K] and weight [N, K]")
+    if not inp.is_cuda or inp.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        raise ValueError("Expected BF16 input and weight")
+    n = w_shape[0]
+    a = inp
+    if bias is not None and (bias.shape != (n,) or bias.dtype != torch.bfloat16):
+        raise ValueError("Expected a BF16 column bias on the input device")
+    if m == 0 or k == 0 or n == 0:
+        # Empty products bypass cuDNN's binding checks.
+        if weight.device != inp.device or (bias is not None and bias.device != inp.device):
+            raise ValueError("Expected BF16 operands on one CUDA device")
+        if k % 8 or n % 8:
+            raise ValueError("Batch-invariant BF16 GEMM requires K and N divisible by eight")
+    else:
+        row, col = a.stride()
+        aligned = a.data_ptr() % 16 == 0
+        if col != 1 or row < k or row % 8 or not aligned:
+            if m == 1 and col == 1 and aligned:
+                a = a.as_strided((1, k), (k, 1))
+            else:
+                a = a.clone(memory_format=torch.contiguous_format)
+    return a, (m, k, n, a.stride(), weight.stride()[::-1], bias is not None)
+
+
 @_on_input_device
 def _batch_invariant_mm(
     inp: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
 ) -> torch.Tensor:
     """Apply a BF16 projection to the final input dimension."""
-    shape, w_shape = inp.shape, weight.shape
-    if not shape or len(w_shape) != 2 or shape[-1] != w_shape[1]:
-        raise ValueError("Expected input [..., K] and weight [N, K]")
-    if not inp.is_cuda or inp.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
-        raise ValueError("Expected BF16 input and weight")
-    n, k = w_shape
-    m = shape[0] if len(shape) == 2 else math.prod(shape[:-1])
-    a = inp if len(shape) == 2 else inp.view(m, k)
-    if bias is not None and (bias.shape != (n,) or bias.dtype != torch.bfloat16):
-        raise ValueError("Expected a BF16 column bias on the input device")
-    if m == 0 or k == 0 or n == 0:
-        # Empty products bypass cuDNN's binding checks.
-        if weight.device != inp.device:
-            raise ValueError("Expected BF16 operands on one CUDA device")
-        if bias is not None and bias.device != inp.device:
-            raise ValueError("Expected a BF16 column bias on the input device")
-        if k % 8 or n % 8:
-            raise ValueError("Batch-invariant BF16 GEMM requires K and N divisible by eight")
-        if bias is None:
-            return inp.new_zeros((*shape[:-1], n))
-        return bias.detach().expand(*shape[:-1], n).clone()
+    leading = None
+    if inp.ndim != 2:
+        shape = inp.shape
+        if not shape:
+            raise ValueError("Expected input [..., K] and weight [N, K]")
+        leading = shape[:-1]
+        inp = inp.view(math.prod(leading), shape[-1])
 
-    b = weight.T
+    try:
+        key = (
+            _binding_layout(inp),
+            _binding_layout(weight),
+            _binding_layout(bias) if bias is not None else None,
+        )
+        geometry = _dense_layouts.get(key)
+    except (AttributeError, RuntimeError, TypeError):
+        key = geometry = None
+
+    a = inp
+    if geometry is None:
+        a, geometry = _prepare_dense(inp, weight, bias)
+        m, k, n = geometry[:3]
+        if m == 0 or k == 0 or n == 0:
+            shape = (m, n) if leading is None else (*leading, n)
+            return inp.new_zeros(shape) if bias is None else bias.detach().expand(shape).clone()
+        remember = key is not None and a is inp
+    else:
+        remember = False
+
+    m, n = geometry[0], geometry[2]
     out = a.new_empty((m, n))
+    b = weight.T
     if bias is None:
         buffers, uids = (a, b, out), _DENSE_UIDS
     else:
         buffers, uids = (a, b, out, bias), _BIASED_UIDS
-    graph, size = _build_dense_graph(m, k, n, a.stride(), b.stride(), bias is not None)
+    graph, size = _build_dense_graph(*geometry)
     _execute_gemm(graph, size, buffers, uids, out)
-    return out if len(shape) == 2 else out.view(*shape[:-1], n)
+    if remember:
+        _dense_layouts.remember(key, geometry)
+    return out if leading is None else out.view(*leading, n)

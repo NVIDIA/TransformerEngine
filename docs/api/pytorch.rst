@@ -378,6 +378,13 @@ scales), and E4M3 FP8 with 1x128 activation scales and 128x128 weight scales.
 Support depends on the GPU and cuDNN Frontend. Pre-swizzled MX and NV scales
 bind directly. Other supported scale layouts are converted when needed.
 
+TE reuses validated operand geometry across allocations with matching tensor
+types, shapes, strides, dtypes, devices and base alignment. Dense inputs
+with non-unit inner strides, overlapping rows or unaligned rows
+are prepared on each call. Block-scaled inputs with plain scales are reordered
+on each call. The dense and block-scaled layout caches each hold up to 512
+metadata entries. Each result uses the caller's current buffers.
+
 Both paths use the input's exact row count. cuDNN Frontend's graph cache
 reuses plans for the same GPU, geometry and format across PyTorch streams
 and threads. On a cache miss, TE requests a batch-invariant plan using cuDNN's
