@@ -399,10 +399,7 @@ def _grouped_linear_forward_impl(
 
     # Debug mode assumes weights are in high precision if not using quantized compute.
     if not fp8 and debug:
-        weights = [
-            w.dequantize() if isinstance(w, QuantizedTensorStorage) else w
-            for w in weights
-        ]
+        weights = [w.dequantize() if isinstance(w, QuantizedTensorStorage) else w for w in weights]
 
     if fp8 or debug:
         weights_fp8 = []
