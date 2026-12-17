@@ -1335,6 +1335,7 @@ def _check_projection_cp_fusion_reuse(candidate, reference, x, dy, rope, metadat
 def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, group):
     from unittest.mock import patch
 
+    import mega_up
     import pytest
 
     from transformer_engine.pytorch import Linear, MultiheadAttention
@@ -1404,6 +1405,12 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
     _set_projection_fusion(mha, fuse_out_proj_cp=True)
     assert prepare_projection_cp_fusion(mha, torch.cat((x, x)), **plan_args) is None
     assert group not in implementation._RUNTIMES
+    # An incompatible installation on one rank must fail before either rank allocates.
+    with patch.object(
+        mega_up, "__version__", "0" if dist.get_rank(group) == 0 else mega_up.__version__
+    ), pytest.raises(ImportError, match="Found mega_up 0"):
+        prepare_projection_cp_fusion(mha, x, **plan_args)
+    assert implementation._RUNTIMES[group] == [None, None]
     first = prepare_projection_cp_fusion(mha, x, **plan_args)
     del mha._megaup_batched_token_indices
     with torch.inference_mode():

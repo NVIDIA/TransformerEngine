@@ -715,9 +715,9 @@ class MultiheadAttention(torch.nn.Module):
                       matching inputs and gradient routes. Keep choices fixed for recomputation.
                       With both off, attention uses its native CP path.
                       Fusion requires packed QKV (fuse_qkv_params=True), interleaved GQA,
-                      mega_up, CUDA compute capability 10.x, bias-free BF16, TP1, zero dropout
-                      and dual-chunk A2A on 2, 4 or 8 ranks. A disabled projection calls its
-                      native module and hooks. An enabled projection bypasses its module hooks.
+                      mega_up >= 0.4.0.dev0, CUDA compute capability 10.x, bias-free BF16, TP1,
+                      zero dropout and dual-chunk A2A on 2, 4 or 8 ranks. A disabled projection
+                      calls its native module and hooks. An enabled projection bypasses its hooks.
         max_local_tokens : optional int
                       Fixed local token capacity shared by this group's layers. Set a positive
                       size before or when first enabling fusion. Workspaces allocate on first

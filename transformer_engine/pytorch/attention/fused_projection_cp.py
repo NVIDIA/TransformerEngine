@@ -28,6 +28,9 @@ owners. A disabled projection uses its native module and a separate A2A under th
 plan. Without a plan, native attention handles CP communication.
 """
 
+from importlib import import_module
+
+from packaging.version import InvalidVersion, Version as PkgVersion
 import torch
 import torch.distributed as dist
 from torch.distributed.nn.functional import all_to_all_single
@@ -52,6 +55,30 @@ from .dot_product_attention.context_parallel import (
 _RUNTIMES = {}
 _GROUP_SETTINGS = {}
 _THD_METADATA = {}
+
+_MIN_MEGAUP_VERSION = PkgVersion("0.4.0.dev0")
+_REQUIRED_MEGAUP_EXPORTS = (
+    "initialize_runtime",
+    "peer_write_gemm_thd",
+    "prepare_peer_write_gemm_thd",
+    "prepare_headshard_pull_gemm_thd",
+)
+
+
+def _load_megaup():
+    """Load the optional kernel library before allocating a projection workspace."""
+    module = import_module("mega_up")
+    version = getattr(module, "__version__", None)
+    try:
+        installed = PkgVersion(version)
+    except (TypeError, InvalidVersion) as error:
+        raise ImportError(f"Invalid mega_up.__version__: {version!r}") from error
+    if installed < _MIN_MEGAUP_VERSION:
+        raise ImportError(f"Found mega_up {installed}, need >= {_MIN_MEGAUP_VERSION}")
+    for name in _REQUIRED_MEGAUP_EXPORTS:
+        if not callable(getattr(module, name, None)):
+            raise ImportError(f"mega_up {installed} is missing callable {name}")
+    return module
 
 
 def _group_mask(group):
@@ -724,10 +751,12 @@ def prepare_projection_cp_fusion(
         runtimes = _RUNTIMES[group] = [None, None]
     if missing:
         import_error = None
+        backend = None
         try:
-            from mega_up import initialize_runtime
-        except ImportError as error:
-            import_error = str(error)
+            backend = _load_megaup()
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            # An import failure on one rank must reach the others before any allocation.
+            import_error = f"{type(error).__name__}: {error}"
         errors = [None] * cp
         dist.all_gather_object(errors, import_error, group=group)
         if any(error is not None for error in errors):
@@ -735,7 +764,7 @@ def prepare_projection_cp_fusion(
                 f"Projection/CP fusion requires the optional mega_up package: {errors}"
             )
         for i in missing:
-            runtimes[i] = initialize_runtime(
+            runtimes[i] = backend.initialize_runtime(
                 group, hidden=widths[i], max_rows=capacity, device=x.device
             )
 

@@ -3,7 +3,6 @@
 # See LICENSE for license information.
 
 import json
-import importlib.util
 import os
 import select
 import signal
@@ -61,10 +60,16 @@ torch.cuda.manual_seed(seed)
 )
 def test_mha_with_projection_cp_fusion(world_size, worker):
     """Validate context-parallel projection fusion with the optional kernels."""
-    if importlib.util.find_spec("mega_up") is None:
-        pytest.skip("Optional mega_up package is not installed")
     if torch.cuda.device_count() < world_size or torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("MegaUP validation requires multiple mutually accessible SM100 GPUs")
+    from transformer_engine.pytorch.attention.fused_projection_cp import _load_megaup
+
+    try:
+        _load_megaup()
+    except ModuleNotFoundError as error:
+        if error.name == "mega_up":
+            pytest.skip("Optional mega_up package is not installed")
+        raise
     command = [
         sys.executable,
         "-m",
