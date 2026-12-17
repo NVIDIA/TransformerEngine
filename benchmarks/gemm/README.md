@@ -194,6 +194,12 @@ torchrun --standalone --nproc-per-node=8 -m pytest -q \
   compared with quantizing directly from BF16. Disable the option for
   the original rounding behavior.
 
+The four training kernels use the same names as the SM89 MegaMoE path.
+`nvte_mega_moe_fwd_pull` and `nvte_mega_moe_fwd_scatter` run FC1 and FC2.
+`nvte_mega_moe_dgrad_pull` and `nvte_mega_moe_dgrad_scatter` compute dH
+and dX. The pull kernels include the tail of dispatch. The scatter kernels
+write directly to the original token slots.
+
 Measure the complete operation with stream events across all ranks. When
 reporting tensor utilization for kernels containing GEMMs, report the
 separate `mx_prep_x` and `mx_prep_dy` cost as well. Those kernels perform

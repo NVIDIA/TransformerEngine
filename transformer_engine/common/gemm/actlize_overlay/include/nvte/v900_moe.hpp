@@ -235,8 +235,8 @@ __device__ __forceinline__ void dense(const Args& a, const Maps& maps, char* sme
     extern __shared__ __align__(1024) char smem[]; \
     dense<__VA_ARGS__>(a, maps, smem);             \
   }
-DENSE_ENTRY(mx_put_fc2, H, I, 0, true)
-DENSE_ENTRY(mx_put_dx, H, 2 * I, 0, true)
+DENSE_ENTRY(nvte_mega_moe_fwd_scatter, H, I, 0, true)
+DENSE_ENTRY(nvte_mega_moe_dgrad_scatter, H, 2 * I, 0, true)
 DENSE_ENTRY(mx_dw1, H, 0, 2 * I)
 DENSE_ENTRY(mx_dw2, I, 0, H)
 
@@ -301,8 +301,8 @@ __device__ __forceinline__ void pipe(const Args& a, const Maps& maps, char* smem
     extern __shared__ __align__(1024) char smem[];                                               \
     pipe<back>(a, maps, smem);                                                                   \
   }
-PIPE_ENTRY(mx_pipe_fc1, false)
-PIPE_ENTRY(mx_pipe_dh, true)
+PIPE_ENTRY(nvte_mega_moe_fwd_pull, false)
+PIPE_ENTRY(nvte_mega_moe_dgrad_pull, true)
 
 // Convert [m,n] BF16 to K-major [n,m] MXFP8. Scale groups follow expert
 // order (not source-token order), always including exactly 32 owner rows.

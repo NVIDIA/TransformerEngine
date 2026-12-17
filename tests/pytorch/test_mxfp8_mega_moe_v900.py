@@ -4,6 +4,7 @@
 """Validate V900 MegaMoE independently of grouped GEMMs and swizzled scales."""
 
 import os
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -123,6 +124,8 @@ def test_v900_tirx_peer_pack():
 @pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
 def test_v900_two_stage_ep8(monkeypatch):
     """Check the opt-in path, skipped and repeated slots and collective fallback."""
+    from transformer_engine.pytorch import _mega_moe_mx_two_stage as two_stage
+
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
@@ -159,7 +162,16 @@ def test_v900_two_stage_ep8(monkeypatch):
             return (y.detach(), *torch.autograd.grad(y, (x, scores, w1, w2), dy))
 
         ref = step(False)
-        got = step(True)
+        # Keep the four symbols recognized by the MegaMoE training profiler.
+        with patch.object(two_stage, "launch", wraps=two_stage.launch) as launch:
+            got = step(True)
+        names = [call.args[0] for call in launch.call_args_list]
+        assert [name for name in names if name.startswith("nvte_mega_moe_")] == [
+            "nvte_mega_moe_fwd_pull",
+            "nvte_mega_moe_fwd_scatter",
+            "nvte_mega_moe_dgrad_pull",
+            "nvte_mega_moe_dgrad_scatter",
+        ]
         for actual, expected in zip(got[:-1], ref[:-1]):
             assert torch.equal(actual, expected)
         # Source dY has been row-quantized before column packing for dW2.

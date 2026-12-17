@@ -68,7 +68,7 @@ def _first(plan, route, packed, peers, weight, *, backward=False):
         launch("mx_prep_dy" if backward else "mx_prep_x", **params)
     ready = route.new_zeros(((m - prefix + _BATCH - 1) // _BATCH,), dtype=torch.int32)
     launch(
-        "mx_pipe_dh" if backward else "mx_pipe_fc1",
+        "nvte_mega_moe_dgrad_pull" if backward else "nvte_mega_moe_fwd_pull",
         **params,
         ready=ready,
         maps=[(a, m, h, 256), (b, n, h, 128)],
@@ -95,7 +95,7 @@ def _second(plan, route, x, peers, weight, *, backward=False):
         threads=128,
     )
     launch(
-        "mx_put_dx" if backward else "mx_put_fc2",
+        "nvte_mega_moe_dgrad_scatter" if backward else "nvte_mega_moe_fwd_scatter",
         sa=sa,
         sb=sb,
         out=destinations,
