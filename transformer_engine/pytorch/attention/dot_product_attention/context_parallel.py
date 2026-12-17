@@ -4618,10 +4618,6 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
         nvtx_range_push("transformer_engine.AttnFuncWithCPAndQKVOA2A.forward")
 
         cp_size = get_distributed_world_size(cp_group)
-        if is_gemm_a2a_fused:
-            assert not fp8 and q.dtype == torch.bfloat16 and cp_size > 1
-            assert dropout_p == 0 and softmax_type == "vanilla" and not return_max_logit
-            assert not pad_between_seqs and qkv_format in ("bshd", "sbhd", "thd")
         qkv_layout = qkv_format + "_" + qkv_format + "_" + qkv_format
         original_qkv_layout = qkv_layout
         orig_q_shape, orig_k_shape, orig_v_shape = q.shape, k.shape, v.shape
@@ -4753,11 +4749,11 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
         # FP8DS/FP8CS: torch.uint8
         # MXFP8:       torch.float16 or torch.bfloat16
         # F16:         torch.float16 or torch.bfloat16
-        # a2a: gather s and split h
-        # [b, s//cp, h, d] -> [b, s, h//cp, d]
-        # [s//cp, b, h, d] -> [s, b, h//cp, d]
-        # [t//cp, h, d] -> [t, h//cp, d]
         if not is_gemm_a2a_fused:
+            # a2a: gather s and split h
+            # [b, s//cp, h, d] -> [b, s, h//cp, d]
+            # [s//cp, b, h, d] -> [s, b, h//cp, d]
+            # [t//cp, h, d] -> [t, h//cp, d]
             chunk_ids_for_a2a = get_seq_chunk_ids_for_reordering_before_attn(cp_size, q.device)
             q, k, v = flash_attn_a2a_communicate(
                 [q, k, v],
@@ -4926,13 +4922,13 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
             if qkv_format == "thd" and pad_between_seqs:
                 _zero_thd_padding((out_,), cu_seqlens_q, cu_seqlens_q_padded)
 
-        # a2a: split s and gather h
-        # [b, s, h//cp, d] -> [b*s//cp, h, d]
-        # [s, b, h//cp, d] -> [s//cp*b, h, d]
-        # [t, h//cp, d] -> [t//cp, h, d]
         if isinstance(out_, Float8TensorStorage):
             out_ = out_._data
         if not is_gemm_a2a_fused:
+            # a2a: split s and gather h
+            # [b, s, h//cp, d] -> [b*s//cp, h, d]
+            # [s, b, h//cp, d] -> [s//cp*b, h, d]
+            # [t, h//cp, d] -> [t//cp, h, d]
             chunk_ids_for_a2a = get_seq_chunk_ids_for_reordering_after_attn(cp_size, out_.device)
             out_ = flash_attn_a2a_communicate(
                 out_,
@@ -5129,11 +5125,11 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
         # dout:
         # FP8DS/CS: torch.uint8
         # MXFP8/F16: torch.float16 or torch.bfloat16
-        # a2a: gather s and split h
-        # [b, s//cp, h, d] -> [b, s, h//cp, d]
-        # [s//cp, b, h, d] -> [s, b, h//cp, d]
-        # [t//cp, h, d] -> [t, h//cp, d]
         if not ctx.is_gemm_a2a_fused:
+            # a2a: gather s and split h
+            # [b, s//cp, h, d] -> [b, s, h//cp, d]
+            # [s//cp, b, h, d] -> [s, b, h//cp, d]
+            # [t//cp, h, d] -> [t, h//cp, d]
             chunk_ids_for_a2a = get_seq_chunk_ids_for_reordering_before_attn(cp_size, dout.device)
             dout = flash_attn_a2a_communicate(
                 dout,
@@ -5340,11 +5336,11 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
         # dq, dk, dv:
         # FP8DS: torch.uint8
         # FP8CS/MXFP8/F16: torch.float16 or torch.bfloat16
-        # a2a: gather s and split h
-        # [b, s//cp, h, d] -> [b, s, h//cp, d]
-        # [s//cp, b, h, d] -> [s, b, h//cp, d]
-        # [t//cp, h, d] -> [t, h//cp, d]
         if not ctx.is_gemm_a2a_fused:
+            # a2a: split s and gather h
+            # [b, s, h//cp, d] -> [b*s//cp, h, d]
+            # [s, b, h//cp, d] -> [s//cp*b, h, d]
+            # [t, h//cp, d] -> [t//cp, h, d]
             chunk_ids_for_a2a = get_seq_chunk_ids_for_reordering_after_attn(cp_size, dq.device)
             dq, dk, dv = flash_attn_a2a_communicate(
                 [dq, dk, dv],
@@ -5763,6 +5759,9 @@ def attn_forward_func_with_cp(
             cp_comm_type == "a2a"
             and load_balancing_strategy is CPLoadBalancingStrategy.DUAL_CHUNK_SWAP
         )
+        assert not fp8 and q.dtype == torch.bfloat16 and get_distributed_world_size(cp_group) > 1
+        assert dropout_p == 0 and softmax_type == "vanilla" and not return_max_logit
+        assert not pad_between_seqs
 
     if cp_comm_type in ["p2p", "a2a+p2p"]:
         args += [
