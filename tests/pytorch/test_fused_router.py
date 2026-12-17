@@ -145,8 +145,7 @@ def _check_reference(actual, expected, dtype):
     "histogram_mode,index_dtype",
     [(None, torch.int32), ("two_kernel", None), ("fused_atomic", torch.int16)],
 )
-@pytest.mark.parametrize("deterministic", [False, True])
-def test_router_compile_replay(histogram_mode, index_dtype, deterministic):
+def test_router_compile_replay(histogram_mode, index_dtype):
     torch._dynamo.reset()
     counters.clear()
     histogram = torch.full((32, 31), 7, device="cuda", dtype=torch.int32)
@@ -177,9 +176,7 @@ def test_router_compile_replay(histogram_mode, index_dtype, deterministic):
             qb_histogram_mode=histogram_mode,
         )
         _, scores = fused_compute_score_for_moe_aux_loss(logits, 4, "sigmoid")
-        loss = fused_moe_aux_loss(
-            scores.reshape(-1, 32), counts, total, 32, 4, 0.01, deterministic=deterministic
-        )
+        loss = fused_moe_aux_loss(scores.reshape(-1, 32), counts, total, 32, 4, 0.01)
         return (outputs[0].float().square().sum() + loss, *outputs[1:])
 
     reference_histogram = histogram.clone()
@@ -232,8 +229,7 @@ def test_router_compile_replay(histogram_mode, index_dtype, deterministic):
     "dtype,index_dtype",
     [(torch.float32, None), (torch.float16, torch.int16), (torch.bfloat16, torch.int64)],
 )
-@pytest.mark.parametrize("deterministic", [False, True])
-def test_router_compile_dynamic(dtype, index_dtype, deterministic):
+def test_router_compile_dynamic(dtype, index_dtype):
     torch._dynamo.reset()
     counters.clear()
     counts = torch.arange(1, 131, device="cuda", dtype=torch.int32)
@@ -257,9 +253,7 @@ def test_router_compile_dynamic(dtype, index_dtype, deterministic):
             topk_indices=indices,
         )
         _, scores = fused_compute_score_for_moe_aux_loss(logits, 4, "sigmoid", 1)
-        aux_loss = fused_moe_aux_loss(
-            scores, counts, logits.shape[0], 130, 4, 0.01, deterministic=deterministic
-        )
+        aux_loss = fused_moe_aux_loss(scores, counts, logits.shape[0], 130, 4, 0.01)
         return probs.float().square().sum() + aux_loss, routing_map
 
     compiled = torch.compile(router_loss, fullgraph=True, dynamic=True)
@@ -360,13 +354,12 @@ def test_router_compile_opcheck(dtype, routing_map_format, index_dtype, histogra
         )
         counts = torch.ones(130, device="cuda", dtype=torch.int32)
         count = torch.tensor(16, device="cuda", dtype=torch.int64)
-        for token_count, deterministic in product((None, count), (False, True)):
+        for token_count in (None, count):
             torch.library.opcheck(
-                router._aux_loss_forward,
-                (logits, counts, 16, token_count, 130, 4, 0.01, deterministic),
+                router._aux_loss_forward, (logits, counts, 16, token_count, 130, 4, 0.01)
             )
             loss, const_buf = router._aux_loss_forward(
-                forward_logits, counts, 16, token_count, 130, 4, 0.01, deterministic
+                forward_logits, counts, 16, token_count, 130, 4, 0.01
             )
             torch.library.opcheck(
                 router._aux_loss_backward, (const_buf, counts, 16, 130, torch.randn_like(loss))
@@ -1467,16 +1460,7 @@ def test_fused_moe_aux_loss(
     torch.testing.assert_close(probs.grad, probs_clone.grad.float(), atol=atol, rtol=rtol)
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        "forward",
-        "graph_safe_forward",
-        "deterministic_forward",
-        "deterministic_graph_safe_forward",
-        "backward",
-    ],
-)
+@pytest.mark.parametrize("path", ["forward", "graph_safe_forward", "backward"])
 def test_fused_moe_aux_loss_rejects_int_offset_overflow(path):
     num_rows, num_cols = 8_388_609, 256  # Above INT_MAX elements.
     bytes_needed = num_rows * num_cols * 2
@@ -1505,13 +1489,9 @@ def test_fused_moe_aux_loss_rejects_int_offset_overflow(path):
                 num_cols=num_cols,
                 topk=1,
                 coeff=0.01,
+                workspace=te_router._get_moe_aux_loss_workspace(probs.device),
             )
-            if path.startswith("deterministic_"):
-                arguments.update(
-                    deterministic=True,
-                    workspace=te_router._get_moe_aux_loss_workspace(probs.device),
-                )
-            if path in ("forward", "deterministic_forward"):
+            if path == "forward":
                 tex.fused_moe_aux_loss_fwd(total_num_tokens=num_rows, **arguments)
             else:
                 total = torch.tensor(num_rows, device="cuda", dtype=torch.int64)
@@ -1524,16 +1504,7 @@ def test_fused_moe_aux_loss_rejects_int_offset_overflow(path):
         pytest.fail("Expected the int-offset guard to reject the shape")
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        "forward",
-        "graph_safe_forward",
-        "deterministic_forward",
-        "deterministic_graph_safe_forward",
-        "backward",
-    ],
-)
+@pytest.mark.parametrize("path", ["forward", "graph_safe_forward", "backward"])
 def test_fused_moe_aux_loss_largest_accepted_shape(path):
     # Exactly INT_MAX elements with one column: loop counters and grid math must not overflow.
     num_rows, num_cols = 2**31 - 1, 1
@@ -1566,13 +1537,9 @@ def test_fused_moe_aux_loss_largest_accepted_shape(path):
                 num_cols=num_cols,
                 topk=1,
                 coeff=1.0,
+                workspace=te_router._get_moe_aux_loss_workspace(probs.device),
             )
-            if path.startswith("deterministic_"):
-                arguments.update(
-                    deterministic=True,
-                    workspace=te_router._get_moe_aux_loss_workspace(probs.device),
-                )
-            if path in ("forward", "deterministic_forward"):
+            if path == "forward":
                 aux_loss, _ = tex.fused_moe_aux_loss_fwd(total_num_tokens=1, **arguments)
             else:
                 total = torch.tensor(1, device="cuda", dtype=torch.int64)
@@ -1612,8 +1579,7 @@ def _assert_bitwise_equal(actual, expected):
 
 
 @pytest.mark.parametrize("tensor_total", [False, True], ids=["host_total", "tensor_total"])
-@pytest.mark.parametrize("deterministic", [None, False, True], ids=["default", "atomic", "fixed"])
-def test_fused_moe_aux_loss_deterministic_dispatch(monkeypatch, tensor_total, deterministic):
+def test_fused_moe_aux_loss_dispatch(monkeypatch, tensor_total):
     """Check Python dispatch and autograd argument count without launching CUDA."""
     probs = torch.ones(3, 2, requires_grad=True)
     tokens_per_expert = torch.tensor([1, 2], dtype=torch.int32)
@@ -1628,10 +1594,10 @@ def test_fused_moe_aux_loss_deterministic_dispatch(monkeypatch, tensor_total, de
         return workspace
 
     def fake_forward(path, **kwargs):
-        calls.append((path, kwargs["deterministic"]))
+        calls.append(path)
         assert kwargs["probs"] is probs
         assert kwargs["num_rows"] == 3 and kwargs["num_cols"] == 2
-        assert kwargs["workspace"] is (workspace if deterministic is True else None)
+        assert kwargs["workspace"] is workspace
         return torch.tensor(2.0), constants
 
     def fake_scalar_forward(**kwargs):
@@ -1649,12 +1615,11 @@ def test_fused_moe_aux_loss_deterministic_dispatch(monkeypatch, tensor_total, de
     monkeypatch.setattr(tex, "fused_moe_aux_loss_fwd_graph_safe", fake_tensor_forward)
     monkeypatch.setattr(tex, "fused_moe_aux_loss_bwd", fake_backward)
     monkeypatch.setattr(te_router, "_get_moe_aux_loss_workspace", fake_workspace)
-    kwargs = {} if deterministic is None else {"deterministic": deterministic}
-    out = fused_moe_aux_loss(probs, tokens_per_expert, total_num_tokens, 2, 1, 0.01, **kwargs)
+    out = fused_moe_aux_loss(probs, tokens_per_expert, total_num_tokens, 2, 1, 0.01)
     out.backward(torch.tensor(0.5))
 
-    assert calls == [("tensor" if tensor_total else "host", deterministic is True)]
-    assert workspace_requests == ([probs.device] if deterministic is True else [])
+    assert calls == ["tensor" if tensor_total else "host"]
+    assert workspace_requests == [probs.device]
     torch.testing.assert_close(probs.grad, torch.full_like(probs, 3.5))
 
 
@@ -1679,7 +1644,6 @@ def test_fused_moe_aux_loss_workspace_reuse():
 @pytest.mark.parametrize(
     "workspace_kind,match",
     [
-        ("missing", "requires a workspace"),
         ("empty", "must not be empty"),
         ("undersized", "needs at least"),
         ("wrong_dtype", "contiguous FP32"),
@@ -1694,9 +1658,7 @@ def test_fused_moe_aux_loss_invalid_workspace(device_total, workspace_kind, matc
     counts = torch.ones(num_experts, dtype=torch.int32, device="cuda")
     shape, dtype = te_router._get_moe_aux_loss_workspace_config()
     workspace = torch.empty(shape, dtype=dtype, device="cuda")
-    if workspace_kind == "missing":
-        workspace = None
-    elif workspace_kind == "empty":
+    if workspace_kind == "empty":
         workspace = workspace[:0]
     elif workspace_kind == "undersized":
         workspace = workspace[:1]
@@ -1711,9 +1673,7 @@ def test_fused_moe_aux_loss_invalid_workspace(device_total, workspace_kind, matc
     )
     forward = tex.fused_moe_aux_loss_fwd_graph_safe if device_total else tex.fused_moe_aux_loss_fwd
     with pytest.raises(RuntimeError, match=match):
-        forward(
-            probs, counts, total, num_experts, num_tokens, num_experts, 1, 0.01, True, workspace
-        )
+        forward(probs, counts, total, num_experts, num_tokens, num_experts, 1, 0.01, workspace)
 
 
 @pytest.mark.parametrize("execution", ["eager", "compile"])
@@ -1735,7 +1695,7 @@ def test_fused_moe_aux_loss_cuda_graph_workspace_isolation(monkeypatch, executio
     loss_fn = _router_function(fused_moe_aux_loss, execution)
 
     def run(probs, counts, total):
-        out = loss_fn(probs, counts, total, num_experts, topk, coeff, deterministic=True)
+        out = loss_fn(probs, counts, total, num_experts, topk, coeff)
         (grad,) = torch.autograd.grad(out, probs)
         return out, grad
 
@@ -1835,9 +1795,7 @@ def test_fused_moe_aux_loss_deterministic(
     loss_fn = _router_function(fused_moe_aux_loss, execution)
     expected_out = expected_grad = None
     for _ in range(32):
-        out = loss_fn(
-            probs, tokens_per_expert, total_num_tokens, num_experts, topk, coeff, deterministic=True
-        )
+        out = loss_fn(probs, tokens_per_expert, total_num_tokens, num_experts, topk, coeff)
         (grad,) = torch.autograd.grad(out, probs, grad_outputs=grad_output)
         if expected_out is None:
             torch.testing.assert_close(out, ref.to(dtype), atol=atol, rtol=rtol)
@@ -1848,7 +1806,6 @@ def test_fused_moe_aux_loss_deterministic(
             _assert_bitwise_equal(grad, expected_grad)
 
 
-@pytest.mark.parametrize("deterministic", [False, True], ids=["atomic", "fixed"])
 @pytest.mark.parametrize(
     "num_tokens,num_experts,expert_multiplier,token_count_dtype",
     [
@@ -1857,7 +1814,7 @@ def test_fused_moe_aux_loss_deterministic(
     ],
 )
 def test_fused_moe_aux_loss_cuda_graph_capture(
-    num_tokens, num_experts, expert_multiplier, token_count_dtype, deterministic
+    num_tokens, num_experts, expert_multiplier, token_count_dtype
 ):
     """CUDA-graph-safe path: total_num_tokens is a device tensor whose value
     changes between replays. Forward and backward must both observe the new
@@ -1887,7 +1844,6 @@ def test_fused_moe_aux_loss_cuda_graph_capture(
                 num_experts=num_experts,
                 topk=topk,
                 coeff=coeff,
-                deterministic=deterministic,
             )
             torch.autograd.grad(warmup_out, probs)
         del warmup_out
@@ -1902,7 +1858,6 @@ def test_fused_moe_aux_loss_cuda_graph_capture(
             num_experts=num_experts,
             topk=topk,
             coeff=coeff,
-            deterministic=deterministic,
         )
         (grad_probs,) = torch.autograd.grad(out, probs)
 
@@ -1934,14 +1889,14 @@ def test_fused_moe_aux_loss_cuda_graph_capture(
         expected_out = expected_grad = None
         for _ in range(16):
             g.replay()
-            if expected_out is None or not deterministic:
+            if expected_out is None:
                 torch.testing.assert_close(out, ref, atol=atol, rtol=rtol)
                 torch.testing.assert_close(grad_probs, ref_grad_probs, atol=atol, rtol=rtol)
                 expected_out, expected_grad = out.detach().clone(), grad_probs.clone()
             else:
                 _assert_bitwise_equal(out, expected_out)
                 _assert_bitwise_equal(grad_probs, expected_grad)
-        if deterministic and not changed_inputs:
+        if not changed_inputs:
             if original_out is None:
                 original_out, original_grad = expected_out, expected_grad
             else:
@@ -2249,10 +2204,8 @@ def test_fused_topk_with_aux_loss_scores_fp32_probs(monkeypatch, dtype, index_dt
             )
         loss = (probs * grad_probs).sum()
         if aux_grad == "aux_loss":
-            # deterministic, so both runs get the same aux-loss gradient
-            loss = loss + fused_moe_aux_loss(
-                scores, counts, num_tokens, num_experts, topk, 1e-3, deterministic=True
-            )
+            # The aux loss is deterministic, so both runs get the same aux-loss gradient
+            loss = loss + fused_moe_aux_loss(scores, counts, num_tokens, num_experts, topk, 1e-3)
         loss.backward()
         return probs, indices, x.grad
 
@@ -2288,7 +2241,7 @@ def test_fused_topk_with_aux_loss_scores_cuda_graph():
             probs_dtype=torch.float32,
         )
         loss = (probs * grad_probs).sum() + fused_moe_aux_loss(
-            scores, counts, num_tokens, num_experts, topk, 1e-3, deterministic=True
+            scores, counts, num_tokens, num_experts, topk, 1e-3
         )
         grad = torch.autograd.grad(loss, static_logits)[0]
         return probs, indices, counts, grad
@@ -2314,7 +2267,7 @@ def test_fused_topk_with_aux_loss_scores_cuda_graph():
             x, topk, 8, 4, 1.0, expert_bias, torch.float32, torch.int64
         )
         loss = (probs * grad_probs).sum() + fused_moe_aux_loss(
-            scores, counts, num_tokens, num_experts, topk, 1e-3, deterministic=True
+            scores, counts, num_tokens, num_experts, topk, 1e-3
         )
         loss.backward()
         expected_counts += ref_routes
@@ -2367,7 +2320,6 @@ def test_fused_topk_with_aux_loss_scores_compile(dtype, probs_dtype, index_dtype
             num_experts,
             topk,
             1e-3,
-            deterministic=True,
         )
         return probs, indices, aux_loss
 

@@ -303,7 +303,7 @@ void performTest_x1(const ProcessingMethod processing_method,
     Tensor workspace;
     switch (processing_method) {
         case ProcessingMethod::CAST_ONLY: {
-            nvte_quantize(input.data(), output_c.data(), 0);
+            nvte_quantize(input.data(), output_c.data(), nullptr, 0);
             break;
         }
         case ProcessingMethod::CAST_DBIAS: {
@@ -479,7 +479,7 @@ void performTest_x2(const ProcessingMethod processing_method,
     Tensor workspace;
     switch (processing_method) {
         case ProcessingMethod::CAST_ONLY: {
-            nvte_quantize(input.data(), output.data(), 0);
+            nvte_quantize(input.data(), output.data(), nullptr, 0);
             break;
         }
         case ProcessingMethod::CAST_DBIAS: {
@@ -655,7 +655,7 @@ void performTest_2d_quantize(const std::vector<size_t>& shape,
 
     QuantizationConfigWrapper quant_config;
     quant_config.set_mxfp8_2d_quantization(true);
-    nvte_quantize_v2(input.data(), output.data(), quant_config, 0);
+    nvte_quantize(input.data(), output.data(), quant_config, 0);
 
     cudaDeviceSynchronize();
     auto err = cudaGetLastError();
@@ -1087,7 +1087,7 @@ TEST_P(SwizzledScalesFusedCastMXFP8TestSuite, TestSwizzledCastMXFP8) {
     // CastTraitsSwizzle<..., kCacheColwise=true, kSwizzled=true> on kernel #3.
     Tensor output_swizzled("output_swizzled", shape, otype, true, true, NVTE_MXFP8_1D_SCALING);
     output_swizzled.set_with_gemm_swizzled_scales(true);
-    nvte_quantize(input.data(), output_swizzled.data(), 0);
+    nvte_quantize(input.data(), output_swizzled.data(), nullptr, 0);
 
     // Rowwise-only activations take the pointer-based cast-only kernel. This
     // directly exercises its WITH_GEMM_SWIZZLED_SCALES trait specialization
@@ -1096,7 +1096,7 @@ TEST_P(SwizzledScalesFusedCastMXFP8TestSuite, TestSwizzledCastMXFP8) {
                                    /*rowwise=*/true, /*colwise=*/false,
                                    NVTE_MXFP8_1D_SCALING);
     output_rowwise_swizzled.set_with_gemm_swizzled_scales(true);
-    nvte_quantize(input.data(), output_rowwise_swizzled.data(), 0);
+    nvte_quantize(input.data(), output_rowwise_swizzled.data(), nullptr, 0);
 
     cudaDeviceSynchronize();
     ASSERT_EQ(cudaGetLastError(), cudaSuccess) << "swizzled-scale nvte_quantize failed";
@@ -1111,7 +1111,7 @@ TEST_P(SwizzledScalesFusedCastMXFP8TestSuite, TestSwizzledCastMXFP8) {
     // Rowwise reference.
     Tensor linear_row("linear_row", shape, otype, /*rowwise=*/true, /*colwise=*/false,
                       NVTE_MXFP8_1D_SCALING);
-    nvte_quantize(input.data(), linear_row.data(), 0);
+    nvte_quantize(input.data(), linear_row.data(), nullptr, 0);
     Tensor ref_row_swz("ref_row_swz", shape, otype, /*rowwise=*/true, /*colwise=*/false,
                        NVTE_MXFP8_1D_SCALING);
     ref_row_swz.set_with_gemm_swizzled_scales(true);
@@ -1124,7 +1124,7 @@ TEST_P(SwizzledScalesFusedCastMXFP8TestSuite, TestSwizzledCastMXFP8) {
     // Colwise reference.
     Tensor linear_col("linear_col", shape, otype, /*rowwise=*/false, /*colwise=*/true,
                       NVTE_MXFP8_1D_SCALING);
-    nvte_quantize(input.data(), linear_col.data(), 0);
+    nvte_quantize(input.data(), linear_col.data(), nullptr, 0);
     Tensor ref_col_swz("ref_col_swz", shape, otype, /*rowwise=*/false, /*colwise=*/true,
                        NVTE_MXFP8_1D_SCALING);
     ref_col_swz.set_with_gemm_swizzled_scales(true);
@@ -1386,7 +1386,7 @@ TEST_P(CompactScalesCastMXFP8TestSuite, TestCompactScales) {
     // CAST_DBIAS covers the larger tiles of the generic kernel's dbias variant.
     auto quantize = [&](NVTETensor output) {
         if (processing_method == ProcessingMethod::CAST_ONLY) {
-            nvte_quantize(input.data(), output, 0);
+            nvte_quantize(input.data(), output, nullptr, 0);
             return;
         }
         Tensor dbias("dbias", std::vector<size_t>{ cols }, itype);

@@ -6,7 +6,7 @@
 
 // The fused MXFP8 activation quantize must round exactly as if the activation were computed per
 // element, truncated to the input type, and then quantized on its own. This compares the fused
-// kernels (CUDA, or CuTeDSL with NVTE_ENABLE_CUTEDSL_BACKEND=1) bit for bit against that
+// kernels (CuTeDSL, or CUDA with NVTE_ENABLE_CUTEDSL_BACKEND=0) bit for bit against that
 // composition: the activation is computed on the GPU, and the result is quantized by the generic
 // cast-only kernel (a noop tensor keeps the call off the specialized cast kernels).
 // dbias is compared against a host sum in the order the kernels accumulate it, and the tensor amax
@@ -27,6 +27,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -306,7 +307,9 @@ void run_case(const Mode mode, const Fill fill, const size_t rows, const size_t 
   Tensor ref("ref", shape, otype, rowwise, colwise, NVTE_MXFP8_1D_SCALING);
   ref.set_with_gemm_swizzled_scales(swizzled);
   Tensor noop("noop", std::vector<size_t>{1}, DType::kFloat32);
-  nvte_quantize_noop(y.data(), ref.data(), noop.data(), 0);
+  QuantizationConfigWrapper quant_config;
+  quant_config.set_noop_tensor(noop.data());
+  nvte_quantize(y.data(), ref.data(), quant_config, 0);
 
   // Fused.
   Tensor out("out", shape, otype, rowwise, colwise, NVTE_MXFP8_1D_SCALING);
@@ -317,7 +320,7 @@ void run_case(const Mode mode, const Fill fill, const size_t rows, const size_t 
     ASSERT_EQ(cudaMemset(amax_dev, 0, sizeof(float)), cudaSuccess);
     const size_t one = 1;
     const NVTEBasicTensor amax = {amax_dev, kNVTEFloat32, nvte_make_shape(&one, 1)};
-    nvte_set_tensor_param_v2(out.data(), kNVTEAmax, &amax, sizeof(amax));
+    nvte_set_tensor_param(out.data(), kNVTEAmax, &amax, sizeof(amax));
   }
   Tensor dbias("dbias", std::vector<size_t>{cols}, itype);
   Tensor workspace;
@@ -393,7 +396,7 @@ void run_case(const Mode mode, const Fill fill, const size_t rows, const size_t 
   if (is_dbias(mode)) {
     // CuTeDSL's general kernel adds FP32 rows in row order too (no rowwise dbias pass).
     const char *cutedsl = std::getenv("NVTE_ENABLE_CUTEDSL_BACKEND");
-    const bool cutedsl_on = cutedsl != nullptr && std::string(cutedsl) == "1";
+    const bool cutedsl_on = cutedsl == nullptr || cutedsl[0] == '\0' || std::atoi(cutedsl) != 0;
     const bool rowwise_reduction = std::is_same_v<IType, float> && !colwise && !cutedsl_on;
     const std::vector<float> expected = reference_dbias(z, rows, cols, rowwise_reduction);
     dbias.to_cpu();

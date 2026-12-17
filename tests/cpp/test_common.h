@@ -35,6 +35,13 @@ size_t product(const NVTEShape &shape);
 size_t product(const std::vector<size_t> &shape);
 size_t bytes(const NVTEShape& shape, const DType type);
 
+// Query a tensor parameter that is stored as an NVTEBasicTensor.
+inline NVTEBasicTensor get_tensor_param(NVTETensor tensor, NVTETensorParam param) {
+  NVTEBasicTensor ret;
+  nvte_get_tensor_param(tensor, param, &ret, sizeof(ret), nullptr);
+  return ret;
+}
+
 template <size_t i>
 struct BytesToType {};
 

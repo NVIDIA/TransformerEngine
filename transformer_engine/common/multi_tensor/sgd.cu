@@ -188,8 +188,8 @@ void multi_tensor_sgd_cuda(int chunk_size, Tensor noop_flag,
 
 void nvte_multi_tensor_sgd_cuda(int chunk_size, NVTETensor noop_flag, NVTETensor** tensor_lists,
                                 const size_t num_tensor_lists, const size_t num_tensors_per_list,
-                                float wd, float momentum, float dampening, float lr, int nesterov,
-                                int first_run, int wd_after_momentum, float scale,
+                                float wd, float momentum, float dampening, float lr, bool nesterov,
+                                bool first_run, bool wd_after_momentum, float scale,
                                 cudaStream_t stream) {
   NVTE_API_CALL(nvte_multi_tensor_sgd_cuda);
   using namespace transformer_engine;
