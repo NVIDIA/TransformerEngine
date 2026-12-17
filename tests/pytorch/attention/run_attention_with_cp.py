@@ -1405,7 +1405,7 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
     assert prepare_projection_cp_fusion(mha, torch.cat((x, x)), **plan_args) is None
     assert group not in implementation._RUNTIMES
     first = prepare_projection_cp_fusion(mha, x, **plan_args)
-    del mha._megaup_dense_rows
+    del mha._megaup_batched_token_indices
     with torch.inference_mode():
         inference = prepare_projection_cp_fusion(mha, x, **plan_args)
     assert all(
@@ -1946,7 +1946,7 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                                     + (half if chunk >= p else 0)
                                 )
                             expected = torch.tensor(expected, device="cuda")
-                            to_sequence, to_rank = candidate._megaup_dense_rows[1:]
+                            to_sequence, to_rank = candidate._megaup_batched_token_indices[1:]
                             torch.testing.assert_close(to_sequence, expected, atol=0, rtol=0)
                             shape = (
                                 (batch, p * sequence)
@@ -2037,15 +2037,15 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                     } == original_parameters
                 if thd and len(set(lengths)) == 1:
                     # Same local dual-chunk rows, weights and dy: format alone changes.
-                    dense = MultiheadAttention(
+                    bshd = MultiheadAttention(
                         **{
                             **arguments,
                             "qkv_format": "bshd",
                             "attn_mask_type": "causal" if use_rope else "no_mask",
                         }
                     ).cuda()
-                    dense.load_state_dict(candidate.state_dict())
-                    dense.set_context_parallel_group(
+                    bshd.load_state_dict(candidate.state_dict())
+                    bshd.set_context_parallel_group(
                         group,
                         ranks,
                         torch.cuda.Stream(),
@@ -2060,7 +2060,7 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         results = []
                         for module, value, kwargs in (
                             (candidate, x, metadata),
-                            (dense, x.view(batch, lengths[0], width), {}),
+                            (bshd, x.view(batch, lengths[0], width), {}),
                         ):
                             module.zero_grad(set_to_none=True)
                             leaf = value.detach().clone().requires_grad_()
@@ -2070,9 +2070,9 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                                 [result.detach().reshape(-1, width), leaf.grad.reshape(-1, width)]
                                 + [p.grad for p in module.parameters()]
                             )
-                        for thd_value, dense_value in zip(*results):
-                            compare(thd_value, dense_value, f"THD/BSHD enabled={enabled}")
-                    del dense, results
+                        for thd_value, bshd_value in zip(*results):
+                            compare(thd_value, bshd_value, f"THD/BSHD enabled={enabled}")
+                    del bshd, results
                 if thd:
                     from transformer_engine.pytorch.attention.fused_projection_cp import (
                         prepare_projection_cp_fusion,

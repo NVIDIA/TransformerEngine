@@ -18,7 +18,7 @@ projection uses its native module and a separate differentiable all-to-all.
 Each rank allocates the group's QKV and output workspaces as needed and reuses them
 across compatible layers. Each _Projection call saves its runner and operands for
 that graph's backward. Per-layer caches stay on the MHA. With LayerNorm or RMSNorm
-on QKV, _LocalNorm saves the local input, gamma and statistics for its backward.
+on QKV, _Normalization saves the local input, gamma and statistics for its backward.
 """
 
 import torch
@@ -396,16 +396,20 @@ class _ProjectionCPFusionPlan:
         self.to_sequence = self.to_rank = None
         if self.format != "thd":
             key = (self.cp, batch, sequence, self.format, x.device)
-            cached = getattr(mha, "_megaup_dense_rows", None)
+            cached = getattr(mha, "_megaup_batched_token_indices", None)
             if cached is None or cached[0] != key:
                 # Later training graphs may save these indices for backward.
                 with torch.inference_mode(False):
-                    rows = torch.arange(self.cp * batch * sequence, device=x.device).view(
+                    token_indices = torch.arange(self.cp * batch * sequence, device=x.device).view(
                         self.cp, batch, 2, sequence // 2
                     )
-                    rows = rows.permute(1, 0, 2, 3).reshape(batch, 2 * self.cp, sequence // 2)
+                    token_indices = token_indices.permute(1, 0, 2, 3).reshape(
+                        batch, 2 * self.cp, sequence // 2
+                    )
                     before = get_seq_chunk_ids_for_reordering_before_attn(self.cp, x.device)
-                    forward = rows.index_select(1, before).reshape(batch, self.cp * sequence)
+                    forward = token_indices.index_select(1, before).reshape(
+                        batch, self.cp * sequence
+                    )
                     # All samples share the token permutation. Index the two axes directly
                     # so a strided SBHD attention output can be reordered without copying it first.
                     tokens = forward[0].argsort().view(self.cp, 1, sequence)
@@ -415,7 +419,7 @@ class _ProjectionCPFusionPlan:
                         forward = forward.transpose(0, 1)
                         to_rank = (tokens, samples)
                     cached = (key, forward.flatten(), to_rank)
-                object.__setattr__(mha, "_megaup_dense_rows", cached)
+                object.__setattr__(mha, "_megaup_batched_token_indices", cached)
             self.to_sequence, self.to_rank = cached[1:]
 
     def local_rows(self, x):
@@ -465,12 +469,12 @@ class _ProjectionCPFusionPlan:
 
 
 def _thd_values(cu):
-    """Copy packed boundaries to the host, synchronizing with their device."""
+    """Copy packed THD boundaries to the host, synchronizing with their device."""
     return tuple(cu.tolist())
 
 
 def _thd_metadata(x, cp, cu_seqlens, max_seqlens):
-    """Check packed boundaries before the projection collectives.
+    """Check packed THD boundaries before the projection collectives.
 
     Logical and padded Q/KV boundaries must agree, span all CP rows from zero,
     and give each document a positive length divisible by twice the CP size.
@@ -789,7 +793,7 @@ class _Projection(torch.autograd.Function):
         return dx, dw, None
 
 
-class _LocalNorm(torch.autograd.Function):
+class _Normalization(torch.autograd.Function):
     """Use this forward's input, gamma and statistics in backward even if gamma is replaced."""
 
     @staticmethod
@@ -861,5 +865,5 @@ def layernorm_linear_with_cp_a2a(module, inp, projection):
         raise ValueError("Normalized CP projection requires LayerNormLinear and a QKV descriptor")
     projection.validate(module, inp)
     margin = module.fwd_ln_sm_margin if torch.is_grad_enabled() else module.inf_ln_sm_margin
-    z = _LocalNorm.apply(inp, module.layer_norm_weight, module.layer_norm_bias, module, margin)
+    z = _Normalization.apply(inp, module.layer_norm_weight, module.layer_norm_bias, module, margin)
     return _Projection.apply(z, module.weight, projection), z

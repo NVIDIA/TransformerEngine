@@ -1069,7 +1069,7 @@ class MultiheadAttention(torch.nn.Module):
         layernorm_output = None
         if self.attention_type == "self":
             # Attention heads [sq, b, h] --> [sq, b, ng * (np/ng + 2) * hn]
-            qkv = self.layernorm_qkv if self.input_layernorm else self.qkv
+            qkv_proj_module = self.layernorm_qkv if self.input_layernorm else self.qkv
             if (
                 projection_cp_fusion_plan is not None
                 and projection_cp_fusion_plan.qkv_proj is not None
@@ -1077,16 +1077,16 @@ class MultiheadAttention(torch.nn.Module):
                 rows = projection_cp_fusion_plan.local_rows(hidden_states)
                 if self.input_layernorm:
                     mixed_x_layer, normalized = projection_ops.layernorm_linear_with_cp_a2a(
-                        qkv, rows, projection_cp_fusion_plan.qkv_proj
+                        qkv_proj_module, rows, projection_cp_fusion_plan.qkv_proj
                     )
                     if self.return_layernorm_output:
                         layernorm_output = projection_cp_fusion_plan.restore_output(normalized)
                 else:
                     mixed_x_layer = projection_ops.linear_with_cp_a2a(
-                        qkv, rows, projection_cp_fusion_plan.qkv_proj
+                        qkv_proj_module, rows, projection_cp_fusion_plan.qkv_proj
                     )
             else:
-                mixed_x_layer = qkv(
+                mixed_x_layer = qkv_proj_module(
                     hidden_states,
                     is_first_microbatch=is_first_microbatch,
                     fp8_output=qkv_fp8_output,
@@ -1377,18 +1377,19 @@ class MultiheadAttention(torch.nn.Module):
         # ===================
         # Output. [sq, b, h]
         # ===================
+        out_proj_module = self.proj
         if projection_cp_fusion_plan is not None:
             context_layer = projection_cp_fusion_plan.to_output_projection_order(context_layer)
         if projection_cp_fusion_plan is not None and projection_cp_fusion_plan.out_proj is not None:
             attention_output = projection_ops.linear_with_cp_a2a(
-                self.proj, context_layer, projection_cp_fusion_plan.out_proj
+                out_proj_module, context_layer, projection_cp_fusion_plan.out_proj
             )
             attention_output = projection_cp_fusion_plan.restore_output(attention_output)
             attention_bias = None
         else:
             if projection_cp_fusion_plan is not None:
                 context_layer = projection_cp_fusion_plan.native_output_input(context_layer)
-            projection_output = self.proj(
+            projection_output = out_proj_module(
                 context_layer, is_first_microbatch=is_first_microbatch, fp8_grad=proj_fp8_grad
             )
             if self.return_bias:
