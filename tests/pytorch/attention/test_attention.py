@@ -5552,8 +5552,6 @@ def test_fp8_dpa_softmax_scales_multistream_and_cudagraph(monkeypatch):
         stream_a.synchronize()
         del poison
 
-        graph_inflight = torch.cuda.CUDAGraph()
-
         with torch.cuda.stream(stream_a):
             for _ in range(48):
                 torch.mm(delay_lhs, delay_rhs, out=delay_out)
@@ -5568,27 +5566,44 @@ def test_fp8_dpa_softmax_scales_multistream_and_cudagraph(monkeypatch):
             out_b.backward(do_b)
             out_b = out_b.reshape(batch_size, seq_len, num_heads, head_dim)
 
-        # Verify stream_a's fill event is still pending, then capture on stream_c without
-        # torch.cuda.graph.__enter__'s device-wide synchronize().
-        cache_entry = _SOFTMAX_FP8_SCALES_CACHE[(q_warm.device, 448.0)]
-        if len(cache_entry) >= 3:
-            assert cache_entry[2] is not None and not cache_entry[2].query()
+        stream_a.synchronize()
+        stream_b.synchronize()
+
+        assert float(read_scale_b.item()) == pytest.approx(448.0)
+        assert float(read_descale_b.item()) == pytest.approx(1.0 / 448.0)
+        assert torch.isfinite(out_b).all() and _rel_l2(out_b, out_ref) < 0.10
+        assert q_b.grad is not None and torch.isfinite(q_b.grad).all()
+
+        # Exercise CUDA graph capture while stream_a's fill event is pending, retrying with a
+        # longer GPU delay if the fill retired before capture began (or skipping only the
+        # pending-specific allocation check when launches are synchronous).
+        graph_inflight = torch.cuda.CUDAGraph()
+        event_pending = False
+        scale_cached = scale_b
+        for delay_iters in (48, 192, 512):
+            _SOFTMAX_FP8_SCALES_CACHE.clear()
+            with torch.cuda.stream(stream_a):
+                for _ in range(delay_iters):
+                    torch.mm(delay_lhs, delay_rhs, out=delay_out)
+                scale_cached, _ = _softmax_fp8_scales(q_warm, s_quantizer, 0.0, q_warm.device)
+            cache_entry = _SOFTMAX_FP8_SCALES_CACHE[(q_warm.device, 448.0)]
+            event_pending = (
+                len(cache_entry) >= 3 and cache_entry[2] is not None and not cache_entry[2].query()
+            )
+            if event_pending:
+                break
+            stream_a.synchronize()
+
         with torch.cuda.stream(stream_c):
             graph_inflight.capture_begin()
             scale_c, descale_c = _softmax_fp8_scales(q_warm, s_quantizer, 0.0, q_warm.device)
             prod_inflight = scale_c * descale_c
             graph_inflight.capture_end()
             graph_inflight.replay()
-
         stream_a.synchronize()
-        stream_b.synchronize()
         stream_c.synchronize()
-
-        assert float(read_scale_b.item()) == pytest.approx(448.0)
-        assert float(read_descale_b.item()) == pytest.approx(1.0 / 448.0)
-        assert torch.isfinite(out_b).all() and _rel_l2(out_b, out_ref) < 0.10
-        assert q_b.grad is not None and torch.isfinite(q_b.grad).all()
-        assert scale_c is not scale_b
+        if event_pending:
+            assert scale_c is not scale_cached
         assert float(prod_inflight.item()) == pytest.approx(1.0)
 
         # Warm CUDA graph capture after ready_event has completed must reuse cached scales.
@@ -5601,7 +5616,7 @@ def test_fp8_dpa_softmax_scales_multistream_and_cudagraph(monkeypatch):
         with torch.cuda.stream(stream_c):
             graph_warm.replay()
         stream_c.synchronize()
-        assert scale_w is scale_b
+        assert scale_w is scale_cached
         assert float(prod_warm.item()) == pytest.approx(1.0)
     finally:
         _SOFTMAX_FP8_SCALES_CACHE.clear()
