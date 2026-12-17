@@ -275,7 +275,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("gelu"), py::arg("gelu_in"), py::arg("grad"), py::arg("workspace"),
         py::arg("workspace_size"), py::arg("accumulate"), py::arg("comm_overlap") = nullptr,
         py::arg("comm_type") = std::nullopt, py::arg("extra_output") = std::nullopt,
-        py::arg("bulk_overlap") = false, py::arg("alpha") = 1.0f, py::arg("beta") = std::nullopt);
+        py::arg("bulk_overlap") = false, py::arg("alpha") = 1.0f, py::arg("beta") = std::nullopt,
+        py::arg("C") = std::nullopt);
   m.def("strided_batched_gemm", transformer_engine::pytorch::strided_batched_gemm,
         "Compute experimental strided batched GEMM", py::arg("A"), py::arg("transA"),
         py::arg("batch_dim_A"), py::arg("B"), py::arg("transB"), py::arg("batch_dim_B"),
@@ -578,7 +579,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("multi_tensor_swizzle_scales_for_gemm_",
         &transformer_engine::pytorch::inplace_multi_tensor_swizzle_scales_for_gemm,
         "Convert multiple tensors' block scales into GEMM swizzled format", py::arg("tensors"),
-        py::arg("rowwise_usage"), py::arg("columnwise_usage"));
+        py::arg("rowwise_usage"), py::arg("columnwise_usage"), py::arg("out") = py::none(),
+        py::arg("noop") = py::none());
   m.def(
       "multi_tensor_swizzle_scales_for_gemm_unchecked_",
       &transformer_engine::pytorch::inplace_multi_tensor_swizzle_scales_for_gemm_unchecked,
@@ -586,17 +588,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("tensors"), py::arg("rowwise_usage"), py::arg("columnwise_usage"));
   m.def("grouped_swizzle_for_gemm", &transformer_engine::pytorch::grouped_swizzle_for_gemm,
         "In-place swizzle of grouped tensor scales for GEMM", py::arg("tensor"), py::arg("rowwise"),
-        py::arg("columnwise"));
-  m.def("multi_tensor_swizzle_scales_for_gemm_into_",
-        &transformer_engine::pytorch::multi_tensor_swizzle_scales_for_gemm_into,
-        "Write the GEMM-swizzled layout of each src's compact block scales into the matching "
-        "dst's preallocated scale buffers, skipping the work on the device when noop holds 1.0",
-        py::arg("srcs"), py::arg("dsts"), py::arg("noop") = py::none());
-  m.def("grouped_swizzle_for_gemm_into_",
-        &transformer_engine::pytorch::grouped_swizzle_for_gemm_into,
-        "Write the GEMM-swizzled layout of a grouped src's compact block scales into dst's "
-        "preallocated scale buffers, skipping the work on the device when noop holds 1.0",
-        py::arg("src"), py::arg("dst"), py::arg("noop") = py::none());
+        py::arg("columnwise"), py::arg("out") = py::none(), py::arg("noop") = py::none());
 
   // Tensor allocation
   m.def("bulk_allocate", &transformer_engine::pytorch::bulk_allocate,

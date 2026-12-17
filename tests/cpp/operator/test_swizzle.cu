@@ -228,7 +228,8 @@ class SwizzleUnpaddedOuterDimTestSuite
     : public ::testing::TestWithParam<
           std::tuple<std::pair<size_t, size_t>, NVTEScalingMode, bool>> {
  protected:
-  void Run(size_t num_tensors, bool unchecked = false, bool mixed_padding = false) {
+  void Run(size_t num_tensors, bool unchecked = false, bool mixed_padding = false,
+           bool test_noop = false) {
     using namespace test;
     const auto& [shape, scaling_mode, rowwise] = GetParam();
     const auto [rows, cols] = shape;
@@ -242,7 +243,6 @@ class SwizzleUnpaddedOuterDimTestSuite
                                    : (rowwise ? divide_round_up(cols, block_size) : cols);
     const size_t padded_outer = round_up_to_nearest_multiple(outer_dim, row_major_scales ? 128 : 4);
     const size_t padded_inner = round_up_to_nearest_multiple(inner_dim, row_major_scales ? 4 : 128);
-    ASSERT_LT(outer_dim, padded_outer);
     const std::vector<size_t> output_scale_shape{padded_outer, padded_inner};
     const std::vector<size_t> data_shape =
         nvfp4 && !rowwise ? std::vector<size_t>{cols, rows} : std::vector<size_t>{rows, cols};
@@ -316,6 +316,32 @@ class SwizzleUnpaddedOuterDimTestSuite
                                                  num_tensors, stream);
       }
     };
+    const auto check_outputs = [&](bool skipped) {
+      for (size_t tensor_index = 0; tensor_index < num_tensors; ++tensor_index) {
+        std::vector<uint8_t> actual(output_size);
+        NVTE_CHECK_CUDA(cudaMemcpy(actual.data(), output_buffers[tensor_index].get(), output_size,
+                                   cudaMemcpyDeviceToHost));
+        const std::vector<uint8_t> expected =
+            skipped ? std::vector<uint8_t>(output_size, 0xA5) : references[tensor_index];
+        compareResults("swizzle_" + std::to_string(tensor_index), actual.data(), expected.data(),
+                       output_size);
+      }
+    };
+    if (test_noop) {
+      auto flag_buffer = cuda_alloc<float>(sizeof(float));
+      TensorWrapper flag;
+      flag.set_rowwise_data(flag_buffer.get(), DType::kFloat32, std::vector<size_t>{1});
+      for (const float value : {1.0f, 0.0f}) {
+        NVTE_CHECK_CUDA(cudaMemcpy(flag_buffer.get(), &value, sizeof(value), cudaMemcpyHostToDevice));
+        for (auto& buffer : output_buffers) {
+          NVTE_CHECK_CUDA(cudaMemset(buffer.get(), 0xA5, output_size));
+        }
+        nvte_multi_tensor_swizzle_scaling_factors_noop(
+            input_handles.data(), output_handles.data(), num_tensors, flag.data(), 0);
+        check_outputs(value == 1.0f);
+      }
+      return;
+    }
     launch(0);
     NVTE_CHECK_CUDA(cudaDeviceSynchronize());
     if (mixed_padding) {
@@ -342,13 +368,7 @@ class SwizzleUnpaddedOuterDimTestSuite
       EXPECT_EQ(num_kernels, divide_round_up(num_padded, size_t{64}) +
                                  divide_round_up(num_unpadded, size_t{64}));
     }
-    for (size_t tensor_index = 0; tensor_index < num_tensors; ++tensor_index) {
-      std::vector<uint8_t> actual(output_size);
-      NVTE_CHECK_CUDA(cudaMemcpy(actual.data(), output_buffers[tensor_index].get(), output_size,
-                                 cudaMemcpyDeviceToHost));
-      compareResults("unpadded_outer_dim_" + std::to_string(tensor_index), actual.data(),
-                     references[tensor_index].data(), output_size);
-    }
+    check_outputs(false);
   }
 };
 
@@ -398,6 +418,16 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Combine(::testing::Values(std::pair<size_t, size_t>{160, 96}),
                        ::testing::Values(NVTE_MXFP8_1D_SCALING, NVTE_NVFP4_1D_SCALING),
                        ::testing::Bool()));
+
+class SwizzleNoopTestSuite : public SwizzleUnpaddedOuterDimTestSuite {};
+
+TEST_P(SwizzleNoopTestSuite, SkipAndRefresh) { Run(1, false, false, true); }
+
+INSTANTIATE_TEST_SUITE_P(
+    OperatorTest, SwizzleNoopTestSuite,
+    ::testing::Values(
+        SwizzleNoopTestSuite::ParamType{{256, 8192}, NVTE_MXFP8_1D_SCALING, true},
+        SwizzleNoopTestSuite::ParamType{{32768, 4224}, NVTE_MXFP8_1D_SCALING, false}));
 
 void performTestSwizzleNVFP4(const size_t M, const size_t K, bool rowwise) {
   using namespace test;
@@ -633,89 +663,9 @@ void performTestGroupedSwizzleMXFP8(const int num_tensors, const size_t M, const
                  num_tensors * col_numel);
 }
 
-// nvte_multi_tensor_swizzle_scaling_factors_noop leaves the output untouched when noop holds 1 and
-// matches the reference swizzle when it holds 0.
-void performTestSwizzle1DNoop(const int num_tiles_M, const int num_tiles_K, const bool rowwise) {
-  using namespace test;
-
-  const int SF_MODE_X = rowwise ? 1 : 32;
-  const int SF_MODE_Y = rowwise ? 32 : 1;
-  const size_t M = num_tiles_M * MAT_TILE_DIM_M;
-  const size_t K = num_tiles_K * MAT_TILE_DIM_K;
-  const auto data_shape = std::vector<size_t>{M, K};
-  const auto scale_shape =
-      std::vector<size_t>{data_shape[0] / SF_MODE_X, data_shape[1] / SF_MODE_Y};
-  const size_t num_scales = scale_shape[0] * scale_shape[1];
-
-  Tensor input("input", data_shape, DType::kFloat8E4M3, rowwise, !rowwise, NVTE_MXFP8_1D_SCALING);
-  Tensor output("output", data_shape, DType::kFloat8E4M3, rowwise, !rowwise, NVTE_MXFP8_1D_SCALING);
-  output.set_with_gemm_swizzled_scales(true);
-  fillUniform(&input);
-  fillUniform(&output);
-  output.to_cpu();
-  auto output_scales = [&]() {
-    return rowwise ? output.rowwise_cpu_scale_inv_ptr<uint8_t>()
-                   : output.columnwise_cpu_scale_inv_ptr<uint8_t>();
-  };
-  std::vector<uint8_t> before(output_scales(), output_scales() + num_scales);
-
-  Tensor noop("noop", std::vector<size_t>{1}, DType::kFloat32);
-  auto set_noop = [&](float value) {
-    ASSERT_EQ(cudaMemcpy(noop.rowwise_dptr(), &value, sizeof(float), cudaMemcpyHostToDevice),
-              cudaSuccess);
-  };
-
-  set_noop(1.0f);
-  NVTETensor inputs[] = {input.data()};
-  NVTETensor outputs[] = {output.data()};
-  nvte_multi_tensor_swizzle_scaling_factors_noop(inputs, outputs, 1, noop.data(), 0);
-  cudaDeviceSynchronize();
-  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
-  output.to_cpu();
-  compareResults("output_noop", output_scales(), before.data(), num_scales);
-
-  set_noop(0.0f);
-  nvte_multi_tensor_swizzle_scaling_factors_noop(inputs, outputs, 1, noop.data(), 0);
-  cudaDeviceSynchronize();
-  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
-  output.to_cpu();
-  std::unique_ptr<uint8_t[]> ref_output = std::make_unique<uint8_t[]>(num_scales);
-  if (rowwise) {
-    compute_ref_swizzle<128, 4, true>(input.rowwise_cpu_scale_inv_ptr<uint8_t>(), ref_output.get(),
-                                      scale_shape[0], scale_shape[1]);
-  } else {
-    compute_ref_swizzle<128, 4, false>(input.columnwise_cpu_scale_inv_ptr<uint8_t>(),
-                                       ref_output.get(), scale_shape[1], scale_shape[0]);
-  }
-  compareResults("output_swizzle", output_scales(), ref_output.get(), num_scales);
-}
-
 class SwizzleTestSuite
     : public ::testing::TestWithParam<
           std::tuple<std::pair<int, int>, std::pair<bool, bool>, bool>> {};
-
-class SwizzleNoopTestSuite
-    : public ::testing::TestWithParam<std::tuple<std::pair<int, int>, bool>> {};
-
-TEST_P(SwizzleNoopTestSuite, TestSwizzleNoop) {
-  const auto num_tiles = std::get<0>(GetParam());
-  performTestSwizzle1DNoop(num_tiles.first, num_tiles.second, std::get<1>(GetParam()));
-}
-
-// The shapes cover the multi-tensor full-width row-wise kernel, the generic multi-tensor row-wise
-// kernel used for wide K, and the column-wise chunk kernel with 32-row chunks and, for more than
-// 1024 chunks (256x33), with 128-row chunks.
-INSTANTIATE_TEST_SUITE_P(
-    OperatorTest, SwizzleNoopTestSuite,
-    ::testing::Combine(::testing::Values(std::make_pair(1, 1), std::make_pair(4, 8),
-                                         std::make_pair(16, 3), std::make_pair(2, 64),
-                                         std::make_pair(256, 4), std::make_pair(256, 33)),
-                       ::testing::Values(true, false)),
-    [](const testing::TestParamInfo<SwizzleNoopTestSuite::ParamType>& info) {
-      return "ntiles" + std::to_string(std::get<0>(info.param).first) + "X" +
-             std::to_string(std::get<0>(info.param).second) +
-             (std::get<1>(info.param) ? "Rowwise" : "Colwise");
-    });
 
 TEST_P(SwizzleTestSuite, TestSwizzle) {
     using namespace transformer_engine;

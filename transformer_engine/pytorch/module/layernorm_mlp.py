@@ -1564,9 +1564,7 @@ def _layernorm_mlp_backward_impl(
 
                 args.fc2_grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
 
-                # We use the send stream to copy into the userbuffers.
-                # This is the same stream that we will use to access the data in the AG,
-                # so we dont need to add any syncs yet.
+                # bulk_overlap_ag_with_external_gemm waits for the UB copy before sending.
                 with torch.cuda.stream(dgrad_send_stream):
                     grad_output, _ = fill_userbuffers_buffer_for_all_gather(
                         ub_obj_fc2_wgrad,
@@ -3118,12 +3116,17 @@ class LayerNormMLP(TransformerEngineBaseModule):
                     if getattr(quantizer, "amax_reduction_group", None) is not None:
                         set_quantizer_amax_reduction_group(quantizer, None)
 
-            cache_name_fc1 = (
-                None if (is_first_microbatch is None or self.is_fsdp2) else "fc1_weight"
+            cache_weight = (
+                is_first_microbatch is not None
+                and not self.is_fsdp2
+                and not any(
+                    isinstance(weight, QuantizedTensor)
+                    and (self.fsdp_group is not None or getattr(weight, "__fsdp_param__", False))
+                    for weight in (fc1_weight, fc2_weight)
+                )
             )
-            cache_name_fc2 = (
-                None if (is_first_microbatch is None or self.is_fsdp2) else "fc2_weight"
-            )
+            cache_name_fc1 = "fc1_weight" if cache_weight else None
+            cache_name_fc2 = "fc2_weight" if cache_weight else None
             if use_compiled_op and (
                 isinstance(fc1_weight, QuantizedTensor) or isinstance(fc2_weight, QuantizedTensor)
             ):
