@@ -2,23 +2,30 @@
 #
 # See LICENSE for license information.
 
-"""Context-parallel all-to-all fused into MHA's QKV and output projections.
+"""Experimental fusion of MHA projections with context-parallel communication.
 
-Callers choose projections and set a CP group's workspace capacity through
-set_context_parallel_group. When either projection is enabled, MHA calls
-prepare_projection_cp_fusion on every forward. None selects the native
-projections and attention's configured CP communication. All CP ranks must agree.
+At the MHA level, projection with CP combines the QKV and output projections with
+their context-parallel exchanges. This implementation supports all-to-all (A2A).
+For each selected projection, the optional MegaUP library fuses GEMM and A2A.
+Its peer-write kernels perform GEMM then A2A for QKV forward and the output input
+gradient. Its pull kernels perform A2A then GEMM for output forward and the QKV
+input gradient. TE plans the exchanges and computes weight gradients with its GEMM.
 
-A _ProjectionCPFusionPlan holds one forward's qkv_proj and out_proj runners,
-token-order maps and THD boundaries. MHA reorders exchanged QKV into sequence order
-for RoPE and attention, then orders the attention output by rank for the output projection.
-An enabled projection fuses GEMM and all-to-all in both directions. A disabled
-projection uses its native module and a separate differentiable all-to-all.
+To use projection fusion in training, set max_local_tokens in set_context_parallel_group()
+at the start. The workspace capacity stays the same throughout the training run.
+Each projection allocates its workspace on first eligible use. Layers on the same CP
+group and device reuse it when the projection width matches and the local tokens fit.
+During an iteration, layers can reuse the THD metadata because they usually see the
+same packed sequence boundaries. The CP group shares the QKV and output fusion choices
+and workspaces. Each layer still decides whether its inputs can use those fusions,
+and each forward saves the route and operands its backward will use. All CP ranks must
+follow the same route.
 
-Each rank allocates the group's QKV and output workspaces as needed and reuses them
-across compatible layers. Each _Projection call saves its runner and operands for
-that graph's backward. Per-layer caches stay on the MHA. With LayerNorm or RMSNorm
-on QKV, _Normalization saves the local input, gamma and statistics for its backward.
+With an active fusion plan, MHA puts exchanged QKV in sequence order (original token
+order within each sequence) before RoPE and attention. It groups the attention output
+by CP rank before the output projection, so the all-to-all can return tokens to their
+owners. A disabled projection uses its native module and a separate A2A under this
+plan. Without a plan, native attention handles CP communication.
 """
 
 import torch
