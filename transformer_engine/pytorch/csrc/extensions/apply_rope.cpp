@@ -65,7 +65,8 @@ at::Tensor fused_rope_forward(const at::Tensor &input, const at::Tensor &freqs,
     const int max_s = freqs.size(0);
     const int d2 = freqs.size(3);
 
-    TORCH_CHECK(at::isIntegralType(cu_seqlens->scalar_type(), /*includeBool=*/false), "cu_seqlens must be an integer tensor");
+    TORCH_CHECK(at::isIntegralType(cu_seqlens->scalar_type(), /*includeBool=*/false),
+                "cu_seqlens must be an integer tensor");
     auto cu_seqlens_i32 = cu_seqlens->to(at::kInt).contiguous();
     auto cu_seqlens_cu = makeTransformerEngineTensor(cu_seqlens_i32);
 
@@ -231,7 +232,8 @@ at::Tensor fused_rope_backward(const at::Tensor &output_grads, const at::Tensor 
     const int max_s = freqs.size(0);
     const int d2 = freqs.size(3);
 
-    TORCH_CHECK(at::isIntegralType(cu_seqlens->scalar_type(), /*includeBool=*/false), "cu_seqlens must be an integer tensor");
+    TORCH_CHECK(at::isIntegralType(cu_seqlens->scalar_type(), /*includeBool=*/false),
+                "cu_seqlens must be an integer tensor");
     auto cu_seqlens_i32 = cu_seqlens->to(at::kInt).contiguous();
     auto cu_seqlens_cu = makeTransformerEngineTensor(cu_seqlens_i32);
 
