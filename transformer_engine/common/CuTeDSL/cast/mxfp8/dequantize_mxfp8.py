@@ -383,11 +383,7 @@ def compile_dequantize_function_from_cfg(cfg: MXFP8DequantizeConfig):
         if not present:
             return None
         return cute.runtime.make_fake_compact_tensor(
-            dtype,
-            shape,
-            stride_order=(1, 0),
-            memspace=cutlass.AddressSpace.gmem,
-            assumed_align=align,
+            dtype, shape, stride_order=(1, 0), memspace=cutlass.AddressSpace.gmem, assumed_align=align
         )
 
     return cute.compile(

@@ -352,11 +352,7 @@ class MXFP8QuantizeConfig:
         )
         amax_fake = (
             cute.runtime.make_fake_compact_tensor(
-                Float32,
-                (1,),
-                stride_order=(0,),
-                memspace=cutlass.AddressSpace.gmem,
-                assumed_align=4,
+                Float32, (1,), stride_order=(0,), memspace=cutlass.AddressSpace.gmem, assumed_align=4
             )
             if self.WITH_AMAX
             else None
@@ -365,9 +361,7 @@ class MXFP8QuantizeConfig:
         # the same compiled kernel serves both an absent and a present flag (see noop_flag_is_set).
         # The null address here is only a compile-time placeholder for the pointer the C++ dispatcher
         # passes at launch.
-        noop_fake = cute.runtime.nullptr(
-            Float32, mem_space=cutlass.AddressSpace.gmem, assumed_align=4
-        )
+        noop_fake = cute.runtime.nullptr(Float32, mem_space=cutlass.AddressSpace.gmem, assumed_align=4)
         act_input_fake = (
             cute.runtime.make_fake_compact_tensor(
                 self.DTYPE,
