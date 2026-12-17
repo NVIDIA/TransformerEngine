@@ -1955,12 +1955,14 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                             expected = torch.tensor(expected, device="cuda")
                             to_sequence, to_rank = candidate._megaup_batched_token_indices[1:]
                             torch.testing.assert_close(to_sequence, expected, atol=0, rtol=0)
-                            shape = (
+                            token_grid_shape = (
                                 (batch, p * sequence)
                                 if qkv_format == "bshd"
                                 else (p * sequence, batch)
                             )
-                            token_ids = torch.arange(expected.numel(), device="cuda").view(shape)
+                            token_ids = torch.arange(expected.numel(), device="cuda").view(
+                                token_grid_shape
+                            )
                             torch.testing.assert_close(
                                 token_ids[to_rank].flatten(), expected.argsort(), atol=0, rtol=0
                             )
