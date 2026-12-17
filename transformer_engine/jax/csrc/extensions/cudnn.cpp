@@ -18,7 +18,7 @@ Error_Type CudnnHandleInitFFI(Variadic_Buffer_Type args, Variadic_Result_Type re
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(CudnnHandleInitHandler, CudnnHandleInitFFI,
-                              FFI::Bind<FFI_Prepare>().RemainingArgs().RemainingRets().Attrs());
+NVTE_JAX_DEFINE_FFI_HANDLER(CudnnHandleInitHandler, CudnnHandleInitFFI,
+                            FFI::Bind<FFI_Prepare>().RemainingArgs().RemainingRets().Attrs());
 }  // namespace jax
 }  // namespace transformer_engine

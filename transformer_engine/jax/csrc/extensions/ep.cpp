@@ -320,7 +320,7 @@ static ::xla::ffi::ErrorOr<std::unique_ptr<EpInstanceState>> EpInstantiateImpl()
   return state;
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(EpInstantiateHandler, EpInstantiateImpl, FFI::BindInstantiate());
+NVTE_JAX_DEFINE_FFI_HANDLER(EpInstantiateHandler, EpInstantiateImpl, FFI::BindInstantiate());
 
 // ── ep_prepare ────────────────────────────────────────────────────────────────
 
@@ -362,16 +362,16 @@ Error_Type EpPrepareFFI(cudaStream_t stream, EpInstanceState* ep_state, Buffer_T
   });
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(EpPrepareHandler, EpPrepareFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()                     // stream
-                                  .Ctx<::xla::ffi::State<EpInstanceState>>()  // EP state
-                                  .Arg<Buffer_Type>()                         // topk_idx
-                                  .Ret<Buffer_Type>()  // recv_tokens_per_expert
-                                  .Ret<Buffer_Type>()  // total_recv_tokens
-                                  .Ret<Buffer_Type>()  // handle_mem
-                                  .Attrs<EpConfig>(),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(EpPrepareHandler, EpPrepareFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()                     // stream
+                                .Ctx<::xla::ffi::State<EpInstanceState>>()  // EP state
+                                .Arg<Buffer_Type>()                         // topk_idx
+                                .Ret<Buffer_Type>()  // recv_tokens_per_expert
+                                .Ret<Buffer_Type>()  // total_recv_tokens
+                                .Ret<Buffer_Type>()  // handle_mem
+                                .Attrs<EpConfig>(),
+                            FFI_CudaGraph_Traits);
 
 // ── ep_dispatch ───────────────────────────────────────────────────────────────
 
@@ -492,21 +492,21 @@ Error_Type EpDispatchFFI(cudaStream_t stream, EpInstanceState* ep_state, Buffer_
   });
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(EpDispatchHandler, EpDispatchFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()                     // stream
-                                  .Ctx<::xla::ffi::State<EpInstanceState>>()  // EP state
-                                  .Arg<Buffer_Type>()                         // handle_mem
-                                  .Arg<Buffer_Type>()                         // topk_idx
-                                  .Arg<Buffer_Type>()                         // tokens
-                                  .Arg<Buffer_Type>()                         // tokens_scale_inv
-                                  .Arg<Buffer_Type>()                         // topk_weights
-                                  .Ret<Buffer_Type>()                         // recv_tokens
-                                  .Ret<Buffer_Type>()                         // recv_scale_inv
-                                  .Ret<Buffer_Type>()                         // recv_topk_weights
-                                  .Ret<Buffer_Type>()  // out_handle_mem (aliased to handle_mem)
-                                  .Attrs<EpConfig>(),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(EpDispatchHandler, EpDispatchFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()                     // stream
+                                .Ctx<::xla::ffi::State<EpInstanceState>>()  // EP state
+                                .Arg<Buffer_Type>()                         // handle_mem
+                                .Arg<Buffer_Type>()                         // topk_idx
+                                .Arg<Buffer_Type>()                         // tokens
+                                .Arg<Buffer_Type>()                         // tokens_scale_inv
+                                .Arg<Buffer_Type>()                         // topk_weights
+                                .Ret<Buffer_Type>()                         // recv_tokens
+                                .Ret<Buffer_Type>()                         // recv_scale_inv
+                                .Ret<Buffer_Type>()                         // recv_topk_weights
+                                .Ret<Buffer_Type>()  // out_handle_mem (aliased to handle_mem)
+                                .Attrs<EpConfig>(),
+                            FFI_CudaGraph_Traits);
 
 // ── ep_prepare_and_dispatch ───────────────────────────────────────────────────
 
@@ -545,22 +545,22 @@ Error_Type EpPrepareAndDispatchFFI(
   });
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(EpPrepareAndDispatchHandler, EpPrepareAndDispatchFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()                     // stream
-                                  .Ctx<::xla::ffi::State<EpInstanceState>>()  // EP state
-                                  .Arg<Buffer_Type>()                         // topk_idx
-                                  .Arg<Buffer_Type>()                         // tokens
-                                  .Arg<Buffer_Type>()                         // tokens_scale_inv
-                                  .Arg<Buffer_Type>()                         // topk_weights
-                                  .Ret<Buffer_Type>()                         // recv_tokens
-                                  .Ret<Buffer_Type>()                         // recv_scale_inv
-                                  .Ret<Buffer_Type>()                         // recv_topk_weights
-                                  .Ret<Buffer_Type>()  // recv_tokens_per_expert
-                                  .Ret<Buffer_Type>()  // total_recv_tokens
-                                  .Ret<Buffer_Type>()  // handle_mem
-                                  .Attrs<EpConfig>(),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(EpPrepareAndDispatchHandler, EpPrepareAndDispatchFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()                     // stream
+                                .Ctx<::xla::ffi::State<EpInstanceState>>()  // EP state
+                                .Arg<Buffer_Type>()                         // topk_idx
+                                .Arg<Buffer_Type>()                         // tokens
+                                .Arg<Buffer_Type>()                         // tokens_scale_inv
+                                .Arg<Buffer_Type>()                         // topk_weights
+                                .Ret<Buffer_Type>()                         // recv_tokens
+                                .Ret<Buffer_Type>()                         // recv_scale_inv
+                                .Ret<Buffer_Type>()                         // recv_topk_weights
+                                .Ret<Buffer_Type>()  // recv_tokens_per_expert
+                                .Ret<Buffer_Type>()  // total_recv_tokens
+                                .Ret<Buffer_Type>()  // handle_mem
+                                .Attrs<EpConfig>(),
+                            FFI_CudaGraph_Traits);
 
 // ── ep_combine ────────────────────────────────────────────────────────────────
 
@@ -599,15 +599,15 @@ Error_Type EpCombineFFI(cudaStream_t stream, EpInstanceState* ep_state, Buffer_T
   });
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(EpCombineHandler, EpCombineFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()                     // stream
-                                  .Ctx<::xla::ffi::State<EpInstanceState>>()  // EP state
-                                  .Arg<Buffer_Type>()                         // handle_mem
-                                  .Arg<Buffer_Type>()                         // expert_out
-                                  .Ret<Buffer_Type>()                         // result
-                                  .Attrs<EpConfig>(),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(EpCombineHandler, EpCombineFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()                     // stream
+                                .Ctx<::xla::ffi::State<EpInstanceState>>()  // EP state
+                                .Arg<Buffer_Type>()                         // handle_mem
+                                .Arg<Buffer_Type>()                         // expert_out
+                                .Ret<Buffer_Type>()                         // result
+                                .Attrs<EpConfig>(),
+                            FFI_CudaGraph_Traits);
 
 // ── ep_dispatch_bwd ───────────────────────────────────────────────────────────
 
@@ -673,17 +673,17 @@ Error_Type EpDispatchBwdFFI(cudaStream_t stream, EpInstanceState* ep_state, Buff
   });
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(EpDispatchBwdHandler, EpDispatchBwdFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()                     // stream
-                                  .Ctx<::xla::ffi::State<EpInstanceState>>()  // EP state
-                                  .Arg<Buffer_Type>()                         // handle_mem
-                                  .Arg<Buffer_Type>()  // grad (w.r.t. recv_tokens)
-                                  .Arg<Buffer_Type>()  // g_recv_topk_weights
-                                  .Ret<Buffer_Type>()  // grad_tokens
-                                  .Ret<Buffer_Type>()  // grad_topk_weights
-                                  .Attrs<EpConfig>(),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(EpDispatchBwdHandler, EpDispatchBwdFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()                     // stream
+                                .Ctx<::xla::ffi::State<EpInstanceState>>()  // EP state
+                                .Arg<Buffer_Type>()                         // handle_mem
+                                .Arg<Buffer_Type>()  // grad (w.r.t. recv_tokens)
+                                .Arg<Buffer_Type>()  // g_recv_topk_weights
+                                .Ret<Buffer_Type>()  // grad_tokens
+                                .Ret<Buffer_Type>()  // grad_topk_weights
+                                .Attrs<EpConfig>(),
+                            FFI_CudaGraph_Traits);
 
 // ── ep_combine_bwd ────────────────────────────────────────────────────────────
 
@@ -724,15 +724,15 @@ Error_Type EpCombineBwdFFI(cudaStream_t stream, EpInstanceState* ep_state, Buffe
   });
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(EpCombineBwdHandler, EpCombineBwdFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()                     // stream
-                                  .Ctx<::xla::ffi::State<EpInstanceState>>()  // EP state
-                                  .Arg<Buffer_Type>()                         // handle_mem
-                                  .Arg<Buffer_Type>()  // grad (w.r.t. result)
-                                  .Ret<Buffer_Type>()  // grad_expert_out
-                                  .Attrs<EpConfig>(),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(EpCombineBwdHandler, EpCombineBwdFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()                     // stream
+                                .Ctx<::xla::ffi::State<EpInstanceState>>()  // EP state
+                                .Arg<Buffer_Type>()                         // handle_mem
+                                .Arg<Buffer_Type>()                         // grad (w.r.t. result)
+                                .Ret<Buffer_Type>()                         // grad_expert_out
+                                .Attrs<EpConfig>(),
+                            FFI_CudaGraph_Traits);
 
 // -- Borrowed-comm path -------------------------------------------------------
 //
@@ -772,16 +772,16 @@ Error_Type EpBootstrapBorrowedCommFFI(cudaStream_t stream, EpInstanceState* ep_s
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(EpBootstrapBorrowedCommHandler, EpBootstrapBorrowedCommFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()                     // stream
-                                  .Ctx<::xla::ffi::State<EpInstanceState>>()  // EP state
-                                  .Ctx<::xla::ffi::Extension<FfiCollectives>>()
-                                  .Arg<Buffer_Type>()  // token (identity in)
-                                  .Ret<Buffer_Type>()  // token (identity out)
-                                  .Attr<Span_Type<int64_t>>("replica_groups")
-                                  .Attr<int64_t>("group_size")
-                                  .Attr<int64_t>("communication_id"));
+NVTE_JAX_DEFINE_FFI_HANDLER(EpBootstrapBorrowedCommHandler, EpBootstrapBorrowedCommFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()                     // stream
+                                .Ctx<::xla::ffi::State<EpInstanceState>>()  // EP state
+                                .Ctx<::xla::ffi::Extension<FfiCollectives>>()
+                                .Arg<Buffer_Type>()  // token (identity in)
+                                .Ret<Buffer_Type>()  // token (identity out)
+                                .Attr<Span_Type<int64_t>>("replica_groups")
+                                .Attr<int64_t>("group_size")
+                                .Attr<int64_t>("communication_id"));
 
 #endif  // collectives header available
 

@@ -65,16 +65,16 @@ Error_Type TopkFFI(cudaStream_t stream, Buffer_Type keys_in_buf, Buffer_Type len
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(TopkHandler, TopkFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // keys_in
-                                  .Arg<Buffer_Type>()      // lengths
-                                  .Ret<Buffer_Type>()      // keys_out
-                                  .Ret<Buffer_Type>()      // indices_out
-                                  .Ret<Buffer_Type>()      // workspace
-                                  .Attr<int64_t>("k_value"),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(TopkHandler, TopkFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // keys_in
+                                .Arg<Buffer_Type>()      // lengths
+                                .Ret<Buffer_Type>()      // keys_out
+                                .Ret<Buffer_Type>()      // indices_out
+                                .Ret<Buffer_Type>()      // workspace
+                                .Attr<int64_t>("k_value"),
+                            FFI_CudaGraph_Traits);
 
 // ---------------------------------------------------------------------------
 // Workspace-size query exposed to Python
