@@ -17,7 +17,7 @@ from ...dynamo.fake import fake_bgrad
 from ...quantization import FP8GlobalStateManager
 from .._common import is_quantized_tensor
 from ..op import BasicOperation
-from ...utils import canonicalize_device, canonicalize_dtype
+from ...utils import canonicalize_device, canonicalize_dtype, is_meta_device
 from ...tensor import Quantizer
 
 
@@ -48,7 +48,8 @@ class Bias(BasicOperation):
     size : int
         Inner dimension of input tensor
     device : torch.device, default = default CUDA device
-        Tensor device
+        Tensor device. If ``None`` and PyTorch's default device is meta,
+        parameters are created on the meta device.
     dtype : torch.dtype, default = default dtype
         Tensor datatype
     tensor_parallel : bool, default = False
@@ -75,7 +76,7 @@ class Bias(BasicOperation):
 
         # Bias tensor device
         defer_param_init = False
-        device = canonicalize_device(device)
+        device = torch.device("meta") if is_meta_device(device) else canonicalize_device(device)
         if device.type == "meta":
             defer_param_init = True
             device = canonicalize_device(None)
