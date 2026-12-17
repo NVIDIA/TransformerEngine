@@ -485,7 +485,7 @@ def moe_permute_mask_map_backward(
     num_tokens: int,
     num_experts: int,
     hidden_size: int,
-    fwd_permuted_probs: Optional[torch.Tensor] = None,
+    fwd_padding_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Backward pass for MoE permute with mask router map."""
     act_grad, probs_grad = triton_permutation.unpermute_with_mask_map(
@@ -497,11 +497,7 @@ def moe_permute_mask_map_backward(
         num_tokens,
         num_experts,
         hidden_size,
-        (
-            fwd_permuted_probs
-            if fwd_permuted_probs is not None and fwd_permuted_probs.numel()
-            else None
-        ),
+        (fwd_padding_mask if fwd_padding_mask is not None and fwd_padding_mask.numel() else None),
     )
     if probs_grad is None:
         probs_grad = torch.empty(0, device=permuted_act_grad.device)
@@ -517,7 +513,7 @@ def _moe_permute_mask_map_backward_fake(  # pylint: disable=unused-argument
     num_tokens: int,
     num_experts: int,
     hidden_size: int,
-    fwd_permuted_probs: Optional[torch.Tensor] = None,
+    fwd_padding_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fake for backward shape inference."""
     act_grad = torch.empty(
@@ -539,10 +535,10 @@ def _moe_permute_mask_map_setup_context(ctx, inputs, output):
     inp, routing_map, _num_out_tokens, probs, pad_offsets = inputs
     _output_tensor, row_id_map, permuted_probs = output
     ctx.empty_input = inp.size(0) == 0
-    # detach: `permuted_probs` is an output of the op, and saving it with a live
-    # version counter makes any later in-place write to it an autograd error in
-    # backward. Backward only reads which entries are 0.0.
-    ctx.save_for_backward(row_id_map, pad_offsets, permuted_probs.detach())
+    ctx.save_for_backward(row_id_map, pad_offsets)
+    ctx.padding_rows = (
+        (permuted_probs.detach() == 0.0).contiguous() if permuted_probs.numel() else None
+    )
     ctx.num_experts = routing_map.size(1)
     ctx.num_tokens = inp.size(0)
     ctx.hidden_size = inp.size(1) if not ctx.empty_input else 0
@@ -568,7 +564,7 @@ def _moe_permute_mask_map_backward_wrapper(
         grad_output, QuantizedTensor
     ), "The backward of moe_permute does not support FP8."
 
-    row_id_map, pad_offsets, fwd_permuted_probs = ctx.saved_tensors
+    row_id_map, pad_offsets = ctx.saved_tensors
 
     # Pass permuted_probs_grad only if it has content
     probs_grad_input = grad_permuted_probs if grad_permuted_probs.numel() > 0 else None
@@ -581,7 +577,7 @@ def _moe_permute_mask_map_backward_wrapper(
         ctx.num_tokens,
         ctx.num_experts,
         ctx.hidden_size,
-        fwd_permuted_probs,
+        ctx.padding_rows,
     )
 
     if not ctx.needs_probs_grad or probs_grad.numel() == 0:

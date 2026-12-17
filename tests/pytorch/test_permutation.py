@@ -2332,18 +2332,17 @@ def test_permute_with_probs_zero_prob_does_not_leak_gradient(torch_dtype, num_ex
     num_tokens, hidden_size = 64, 128
     num_out_tokens = num_tokens * topK
 
-    _tmp = torch.zeros(num_tokens * num_expert)
-    _tmp[:num_out_tokens] = 1.0
-    _tmp = _tmp[torch.randperm(num_tokens * num_expert)]
-    routing_map = _tmp.reshape(num_tokens, num_expert).bool().cuda()
+    routing_map = torch.zeros(num_tokens, num_expert, dtype=torch.bool)
+    routing_map.scatter_(1, torch.rand(num_tokens, num_expert).topk(topK, dim=1).indices, True)
+    routing_map = routing_map.cuda()
 
     probs = (torch.rand(num_tokens, num_expert).cuda() * routing_map).to(torch_dtype)
     probs = probs / probs.sum(dim=1, keepdim=True)
 
-    # Zero exactly one routed entry per token: that slot is now padding.
     routed_idx = routing_map.nonzero()
-    first_per_token = torch.unique(routed_idx[:, 0], return_index=True)[1]
-    padded = routed_idx[first_per_token]
+    first_of_token = torch.ones(routed_idx.shape[0], dtype=torch.bool, device="cuda")
+    first_of_token[1:] = routed_idx[1:, 0] != routed_idx[:-1, 0]
+    padded = routed_idx[first_of_token]
     probs[padded[:, 0], padded[:, 1]] = 0.0
     probs.requires_grad_(True)
 

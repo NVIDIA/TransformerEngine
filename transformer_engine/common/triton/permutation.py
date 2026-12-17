@@ -340,9 +340,8 @@ def _unpermute_kernel(
     stride_permuted_probs_token,
     stride_unpermuted_probs_token,
     stride_unpermuted_probs_expert,
-    # forward probabilities, to tell a padding row (prob 0.0) from a real one
-    fwd_permuted_probs_ptr,
-    stride_fwd_permuted_probs_token,
+    fwd_padding_mask_ptr,
+    stride_fwd_padding_mask_token,
     # output pointers
     output_ptr,
     unpermuted_probs_ptr,
@@ -401,13 +400,8 @@ def _unpermute_kernel(
         inp = tl.load(input_ptr + input_off, mask=mask)
         inp = inp.to(compute_type)
         if MASK_ZERO_PROBS:
-            # `_permute_kernel` writes 0.0 into a row whose probability is 0.0
-            # (routing_map padding), so that row is a constant of the graph this
-            # token sits in and must not contribute to its gradient.
-            # Select, do not multiply: a padded row can carry an inf gradient and
-            # inf * 0 is NaN.
-            fwd_prob = tl.load(fwd_permuted_probs_ptr + src_row * stride_fwd_permuted_probs_token)
-            inp = tl.where(fwd_prob != 0.0, inp, 0.0)
+            is_padding = tl.load(fwd_padding_mask_ptr + src_row * stride_fwd_padding_mask_token)
+            inp = tl.where(is_padding, 0.0, inp)
         if WITH_MERGING_PROBS:
             merging_prob_off = (
                 pid_t * stride_merging_probs_token + expert_idx * stride_merging_probs_expert
