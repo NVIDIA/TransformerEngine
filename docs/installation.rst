@@ -31,6 +31,13 @@ If the CUDA Toolkit headers are not available at runtime in a standard
 installation path, e.g. within `CUDA_HOME`, set
 :envvar:`NVTE_CUDA_INCLUDE_DIR` in the environment.
 
+At import time, Transformer Engine searches for cuDNN, NVRTC, and cuRAND in
+explicitly configured paths first. For each library, its own ``*_HOME`` and
+``*_PATH`` variables (for example, ``CUDNN_HOME`` and ``CUDNN_PATH``) take
+precedence over ``CUDA_HOME`` and ``CUDA_PATH``. The loader then searches NVIDIA
+packages installed in the active Python environment, followed by
+``/usr/local/cuda`` and the dynamic linker's search paths.
+
 Transformer Engine in NGC Containers
 ------------------------------------
 
