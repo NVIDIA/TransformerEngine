@@ -470,7 +470,7 @@ def _linear_forward_impl(
                     # tensor will not be cached for backward pass
                     input_quantizer.set_usage(columnwise=False)
                     own_quantized_input = False
-                inputmat = input_quantizer(inputmat)
+                inputmat = input_quantizer(inputmat, dtype=activation_dtype)
         else:
             inputmat = cast_if_needed(inp, activation_dtype)  # Cast for AMP
 
@@ -484,6 +484,7 @@ def _linear_forward_impl(
                 inputmat,
                 tp_group,
                 quantizer=quantizer,
+                dtype=activation_dtype,
             )
         elif ub_overlap_ag_fprop:  # Initialize Userbuffers all-gather
             inputmat_total, _ = fill_userbuffers_buffer_for_all_gather(
@@ -491,6 +492,7 @@ def _linear_forward_impl(
                 inputmat,
                 quantizer,
                 tp_group,
+                dtype=activation_dtype,
             )
 
     else:  # Do not all-gather input tensor
@@ -508,7 +510,7 @@ def _linear_forward_impl(
                         and backward_override is None
                     ),
                 )
-                inputmat = input_quantizer(inputmat)
+                inputmat = input_quantizer(inputmat, dtype=activation_dtype)
                 own_quantized_input = True
         else:
             inputmat = cast_if_needed(inp, activation_dtype)  # Cast for AMP
@@ -1286,7 +1288,7 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
                         )
                     else:
                         quantizer.set_usage(rowwise=False, columnwise=True)
-                    inputmat = quantizer(inputmat)
+                    inputmat = quantizer(inputmat, dtype=bwd_args.activation_dtype)
             else:
                 if isinstance(inputmat, QuantizedTensorStorage):
                     inputmat = inputmat.dequantize(dtype=bwd_args.activation_dtype)
@@ -1303,6 +1305,7 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
                     inputmat,
                     quantizer,
                     bwd_args.tp_group,
+                    dtype=bwd_args.activation_dtype,
                 )
             else:
                 nvtx_range_push(f"{nvtx_label}.column_parallel_comm_input")
@@ -1311,6 +1314,7 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
                     bwd_args.tp_group,
                     async_op=True,
                     quantizer=quantizer,
+                    dtype=bwd_args.activation_dtype,
                 )
                 nvtx_range_pop(f"{nvtx_label}.column_parallel_comm_input")
         else:
@@ -1511,7 +1515,9 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
                     inputmat_total.update_usage(columnwise_usage=True)
                 else:
                     input_quantizer.set_usage(rowwise=False, columnwise=True)
-                    inputmat_total = input_quantizer(inputmat_total)
+                    inputmat_total = input_quantizer(
+                        inputmat_total, dtype=bwd_args.activation_dtype
+                    )
 
             # Prepare grad output tensor
             # Note: Synchronize tensor-parallel communication and
@@ -2018,8 +2024,6 @@ class Linear(TransformerEngineBaseModule):
         self.rng_tracker_name = rng_tracker_name
         self.symmetric_ar_type = symmetric_ar_type
         self.save_original_input = save_original_input
-        self._uses_custom_recipe = False
-        self._custom_quantizer_cache = {}
 
         self.wgrad_store = WeightGradStore(delay_wgrad_compute, ub_bulk_wgrad)
 
@@ -2261,20 +2265,6 @@ class Linear(TransformerEngineBaseModule):
         recipe = FP8GlobalStateManager.get_fp8_recipe()
         if recipe.float8_current_scaling():
             self._customize_quantizers_float8_current_scaling(fwd, recipe)
-        self._uses_custom_recipe = recipe.custom()
-
-    def _get_input_quantizer_with_dtype(self, input_quantizer):
-        """Bind HP storage precision once per CustomRecipe generation and compute dtype."""
-        generation = self.quantizers["scaling_fwd"]
-        dtype = self.activation_dtype
-        cached = self._custom_quantizer_cache.get("input_dtype")
-        if cached is not None and cached[0] is generation and cached[1] == dtype:
-            return cached[2]
-
-        # Keep old copies intact for backward if a later forward changes dtype.
-        bound = input_quantizer.with_output_dtype(dtype)
-        self._custom_quantizer_cache["input_dtype"] = (generation, dtype, bound)
-        return bound
 
     def reset_parameters(self, defer_init=False):
         super().reset_parameters(defer_init=defer_init)
@@ -2421,8 +2411,6 @@ class Linear(TransformerEngineBaseModule):
                 grad_weight_quantizer,
                 grad_output_quantizer,
             ) = quantizers
-            if input_quantizer is not None and self._uses_custom_recipe and not debug:
-                input_quantizer = self._get_input_quantizer_with_dtype(input_quantizer)
             if weight_quantizer is not None and not debug:
                 weight_quantizer.optimize_for_gemm = self._enable_weight_preswizzle(
                     weight_quantizer, weight_tensor

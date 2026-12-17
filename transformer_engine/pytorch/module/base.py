@@ -663,6 +663,7 @@ def fill_userbuffers_buffer_for_all_gather(
     local_tensor: torch.Tensor,
     quantizer: Optional[Quantizer],
     process_group,
+    dtype: Optional[torch.dtype] = None,
 ) -> tuple[torch.Tensor | QuantizedTensorStorage, torch.Tensor | QuantizedTensorStorage]:
     """Fill local shard of Userbuffers buffer with data for all-gather
 
@@ -675,6 +676,8 @@ def fill_userbuffers_buffer_for_all_gather(
     May perform blocking communication if needed for the gathered
     tensor's metadata, e.g. scaling factors.
 
+    ``dtype`` is forwarded to the quantizer (see ``Quantizer.quantize``).
+
     """
     # cuBlasMp handles its own buffer filling and gather, but its fused all-gather + GEMM
     # still needs an already-quantized local tensor for FP8 GEMMs. The standard FP8 paths
@@ -683,7 +686,7 @@ def fill_userbuffers_buffer_for_all_gather(
     # quantize it. The callers configure the quantizer usage (rowwise) expected by cuBLASMp.
     if comm.with_cublasmp():
         if quantizer is not None and not isinstance(local_tensor, QuantizedTensorStorage):
-            local_tensor = quantizer(local_tensor)
+            local_tensor = quantizer(local_tensor, dtype=dtype)
         return local_tensor, local_tensor
 
     # Tensor dimensions
@@ -998,7 +1001,7 @@ def quantize_weight(
     fsdp_group: dist_group_type, optional
         FSDP process group the weights are distributed over.
     workspace_dtype: torch.dtype, optional
-        Requested compute dtype for high-precision quantization workspaces.
+        High-precision dtype for debug quantization workspaces.
     cache: bool, default = False
         If ``True`` and a new workspace is created, it will be returned
         as the second element so the caller can store it.
@@ -1028,11 +1031,6 @@ def quantize_weight(
     if workspace is not None and quantizer is not None:
         if not _is_weight_workspace_valid(workspace, quantizer):
             workspace = None
-        elif workspace_dtype is not None:
-            # Custom quantizers may honor a compute dtype. Native quantizers
-            # retain their existing dtype and cache behavior.
-            if not quantizer.is_compatible_output(workspace, dtype=workspace_dtype):
-                workspace = None
 
     # FSDP gather on cached workspace
     if (

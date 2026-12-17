@@ -116,7 +116,12 @@ class Float8Quantizer(Quantizer):
 
         return dst
 
-    def quantize_impl(self, tensor: torch.Tensor) -> QuantizedTensor:
+    def quantize_impl(
+        self,
+        tensor: torch.Tensor,
+        *,
+        dtype: Optional[torch.dtype] = None,  # pylint: disable=unused-argument
+    ) -> QuantizedTensor:
         """Quantize tensor implementation"""
         return tex.quantize(tensor, self)
 
@@ -307,7 +312,12 @@ class Float8CurrentScalingQuantizer(Quantizer):
 
         return dst
 
-    def quantize_impl(self, tensor: torch.Tensor) -> QuantizedTensor:
+    def quantize_impl(
+        self,
+        tensor: torch.Tensor,
+        *,
+        dtype: Optional[torch.dtype] = None,  # pylint: disable=unused-argument
+    ) -> QuantizedTensor:
         """Quantize tensor implementation"""
         return tex.quantize(tensor, self)
 

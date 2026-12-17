@@ -239,7 +239,7 @@ class _CountingPythonQuantizer(Quantizer):
         quantizer.optimize_for_gemm = self.optimize_for_gemm
         return quantizer
 
-    def quantize_impl(self, tensor):
+    def quantize_impl(self, tensor, *, dtype=None):  # pylint: disable=unused-argument
         self.calls.append(tensor)
         fallback = IdentityQuantizer(
             rowwise=self.rowwise_usage,
@@ -251,8 +251,8 @@ class _CountingPythonQuantizer(Quantizer):
 
 @pytest.mark.parametrize("internal", [False, True])
 @pytest.mark.parametrize("requested_dtype", [torch.float16, torch.bfloat16])
-def test_legacy_custom_quantizer_ignores_output_dtype(internal, requested_dtype):
-    """Compute-dtype requests must not change the legacy quantize_impl signature."""
+def test_custom_quantizer_may_ignore_output_dtype(internal, requested_dtype):
+    """A Python quantizer may ignore the requested output dtype."""
     from transformer_engine.pytorch.module.base import quantize_weight
 
     calls = []
@@ -7718,7 +7718,7 @@ class TestHybridActivationRecompute:
 @pytest.mark.parametrize("rowwise", [False, True])
 @pytest.mark.parametrize("requested_dtype", [None, torch.bfloat16, torch.float32])
 def test_hybrid_output_dtype_lifecycle(internal, rowwise, requested_dtype):
-    """Reconstructing an absent row preserves its resolved child configuration."""
+    """A configured row dtype wins over the request, and updates keep each child's dtype."""
     q = HybridQuantizer(
         rowwise_quantizer=IdentityQuantizer(dtype=torch.float16),
         columnwise_quantizer=IdentityQuantizer(),
@@ -7733,7 +7733,7 @@ def test_hybrid_output_dtype_lifecycle(internal, rowwise, requested_dtype):
     assert q.rowwise_quantizer.dtype == torch.float16
     assert q.columnwise_quantizer.dtype is None
     assert not hasattr(q, "_output_dtype")
-    row_dtype = requested_dtype or torch.float16
+    row_dtype = torch.float16
     col_dtype = requested_dtype or x.dtype
     expected = x.detach().to(row_dtype).to(col_dtype)
     torch.testing.assert_close(out._columnwise_storage.dequantize(), expected, rtol=0, atol=0)
@@ -7750,16 +7750,14 @@ def test_hybrid_output_dtype_lifecycle(internal, rowwise, requested_dtype):
             torch.testing.assert_close(
                 out._rowwise_storage.dequantize(), updated.to(row_dtype), rtol=0, atol=0
             )
-    with pytest.raises(ValueError, match="dtype does not match"):
-        q.quantize(x, out=out, dtype=torch.float16)
 
 
 @pytest.mark.parametrize("internal", [False, True])
 @pytest.mark.parametrize("direction", ["rowwise", "columnwise"])
 @pytest.mark.parametrize("other_usage", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_hybrid_output_dtype_checks_child_storage(internal, direction, other_usage, dtype):
-    """A matching parent dtype cannot hide an incompatible allocated HP child."""
+def test_hybrid_update_keeps_child_dtypes(internal, direction, other_usage, dtype):
+    """In-place updates ignore a requested dtype and keep each child's own dtype."""
     q = HybridQuantizer(
         rowwise_quantizer=IdentityQuantizer(
             dtype=torch.float16 if direction == "rowwise" else None
@@ -7782,20 +7780,9 @@ def test_hybrid_output_dtype_checks_child_storage(internal, direction, other_usa
     children = [
         child for child in (out._rowwise_storage, out._columnwise_storage) if child is not None
     ]
-    before = [child._hp_data.clone() for child in children]
     pointers = [child._hp_data.data_ptr() for child in children]
     updated = x.float() * 3
-
-    assert not q.is_compatible_output(out, dtype=dtype)
-    with pytest.raises(ValueError, match="dtype does not match"):
-        q.quantize(updated, out=out, dtype=dtype)
-    for child, expected, pointer in zip(children, before, pointers):
-        assert child._hp_data.data_ptr() == pointer
-        torch.testing.assert_close(child._hp_data, expected, rtol=0, atol=0)
-
-    # Without an override, updates still retain each destination's own dtype.
-    assert q.is_compatible_output(out)
-    assert q.quantize(updated, out=out) is out
+    assert q.quantize(updated, out=out, dtype=dtype) is out
     for child, pointer in zip(children, pointers):
         assert child._hp_data.data_ptr() == pointer
         torch.testing.assert_close(
@@ -7803,65 +7790,10 @@ def test_hybrid_output_dtype_checks_child_storage(internal, direction, other_usa
         )
 
 
-@pytest.mark.parametrize("direction", ["rowwise", "columnwise"])
-def test_hybrid_weight_workspace_checks_child_dtype(direction):
-    """An incompatible child invalidates the cache even when the parent matches."""
-    from transformer_engine.pytorch.module.base import quantize_weight
-
-    q = HybridQuantizer(
-        rowwise_quantizer=IdentityQuantizer(
-            dtype=torch.float16 if direction == "rowwise" else None
-        ),
-        columnwise_quantizer=IdentityQuantizer(
-            dtype=torch.float16 if direction == "columnwise" else None
-        ),
-        columnwise_source="rowwise_dequantized",
-    )
-    x = torch.randn(32, 64, device="cuda", dtype=torch.float32)
-    cache = q.quantize(x)
-    assert cache._dtype == torch.float32
-    assert getattr(cache, f"_{direction}_storage")._hp_data.dtype == torch.float16
-    updated = x * 3
-    out, new_cache = quantize_weight(
-        tensor=updated,
-        quantizer=q,
-        workspace=cache,
-        workspace_dtype=torch.float32,
-        cache=True,
-    )
-    assert new_cache is out and out is not cache
-    for child in (out._rowwise_storage, out._columnwise_storage):
-        assert child._hp_data.dtype == torch.float32
-        torch.testing.assert_close(child.dequantize(), updated, rtol=0, atol=0)
-    pointers = [
-        out._rowwise_storage._hp_data.data_ptr(),
-        out._columnwise_storage._hp_data.data_ptr(),
-    ]
-    expected = updated * 2
-    reused, new_cache = quantize_weight(
-        tensor=expected,
-        quantizer=q,
-        workspace=out,
-        workspace_dtype=torch.float32,
-        cache=True,
-    )
-    assert reused is out and new_cache is None
-    for child, pointer in zip((out._rowwise_storage, out._columnwise_storage), pointers):
-        assert child._hp_data.data_ptr() == pointer
-        torch.testing.assert_close(child.dequantize(), expected, rtol=0, atol=0)
-    assert getattr(q, f"{direction}_quantizer").dtype == torch.float16
-
-
-@pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("grouped", [False, True])
-def test_hybrid_columnwise_identity_inherits_reconstructed_source_dtype(nested, grouped):
-    """An implicit column dtype follows the promoted source, not the original input."""
+def test_hybrid_columnwise_identity_inherits_reconstructed_source_dtype(grouped):
+    """The column source is decoded in the promoted dtype, not narrowed to the input's."""
     row = IdentityQuantizer(dtype=torch.float16)
-    if nested:
-        row = HybridQuantizer(
-            rowwise_quantizer=row,
-            columnwise_quantizer=IdentityQuantizer(),
-        )
     q = HybridQuantizer(
         rowwise_quantizer=row,
         columnwise_quantizer=IdentityQuantizer(),
@@ -7870,11 +7802,11 @@ def test_hybrid_columnwise_identity_inherits_reconstructed_source_dtype(nested, 
     q.set_usage(rowwise=False, columnwise=True)
     x = torch.tensor([[0.023, -0.031]], dtype=torch.bfloat16)
     if grouped:
-        outputs = split_quantization._split_quantize_hybrid(x, [0, 1], [q, q.copy()])
+        outputs = split_quantization._split_quantize_hybrid(x, [0, 1], [q, q.copy()], torch.float32)
         assert outputs[0]._columnwise_storage._hp_data.dtype == torch.float32
         out = outputs[1]
     else:
-        out = q.quantize(x)
+        out = q.quantize(x, dtype=torch.float32)
     assert out._columnwise_storage._hp_data.dtype == torch.float32
     torch.testing.assert_close(
         out._columnwise_storage.dequantize(), x.half().float(), rtol=0, atol=0
@@ -7887,7 +7819,7 @@ def test_hybrid_columnwise_identity_inherits_reconstructed_source_dtype(nested, 
 @pytest.mark.parametrize("source_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("native_format", ["mxfp8", "nvfp4"])
 def test_hybrid_native_dtype_override_preserves_encoding(internal, source_dtype, native_format):
-    """Native children ignore output requests and keep the old decode-source dtype."""
+    """Native children ignore output requests; the column source is decoded without narrowing."""
     x = torch.randn(128, 256, device="cuda", dtype=source_dtype)
     if native_format == "nvfp4" and not nvfp4_available:
         pytest.skip(reason_for_no_nvfp4)
@@ -7903,12 +7835,13 @@ def test_hybrid_native_dtype_override_preserves_encoding(internal, source_dtype,
     )
     q.internal = internal
     requested_dtype = torch.float32 if source_dtype == torch.bfloat16 else torch.bfloat16
-    assert row.with_output_dtype(requested_dtype) is row
     expected_row = row.quantize(x)
     direct_override = row.quantize(x, dtype=requested_dtype)
     _assert_storage_data_exact(direct_override, expected_row, context="native dtype override")
     assert direct_override._dtype == expected_row._dtype
-    expected_col = col.quantize(expected_row.dequantize(dtype=source_dtype))
+    expected_col = col.quantize(
+        expected_row.dequantize(dtype=torch.promote_types(source_dtype, requested_dtype))
+    )
     actual = q.quantize(x, dtype=requested_dtype)
     _assert_storage_data_exact(actual._rowwise_storage, expected_row, context="rowwise encoding")
     _assert_storage_data_exact(
@@ -7916,7 +7849,6 @@ def test_hybrid_native_dtype_override_preserves_encoding(internal, source_dtype,
     )
     assert actual._rowwise_storage._dtype == expected_row._dtype
     assert actual._columnwise_storage._dtype == expected_col._dtype
-    assert q.is_compatible_output(actual, dtype=requested_dtype)
 
     # Native out= and module caches still ignore conflicting output requests.
     from transformer_engine.pytorch.module.base import quantize_weight
@@ -7931,7 +7863,6 @@ def test_hybrid_native_dtype_override_preserves_encoding(internal, source_dtype,
     )
     assert reused is actual and new_cache is None
 
-    assert row.is_compatible_output(expected_row, dtype=requested_dtype)
     # Native update_quantized requires a public tensor destination.
     public_row = row.copy()
     public_row.internal = False

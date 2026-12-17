@@ -575,6 +575,34 @@ class TestIdentityQuantizerUnit:
         torch.testing.assert_close(x_test.grad, x_ref.grad, rtol=0.0, atol=0.0)
         torch.testing.assert_close(test.weight.grad, ref.weight.grad, rtol=0.0, atol=0.0)
 
+    @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+    def test_te_ops_basic_linear_identity_follows_autocast(self):
+        """FP32 params and input under BF16 autocast store Identity data in BF16."""
+        import transformer_engine.pytorch.ops as te_ops
+
+        torch.manual_seed(1705)
+        test = te_ops.BasicLinear(32, 32, device="cuda", dtype=torch.float32)
+        ref = te_ops.BasicLinear(32, 32, device="cuda", dtype=torch.bfloat16)
+        with torch.no_grad():
+            ref.weight.copy_(test.weight)
+        x = torch.randn(32, 32, device="cuda", dtype=torch.float32)
+        x_ref = x.bfloat16().requires_grad_(True)
+        x_test = x.clone().requires_grad_(True)
+        recipe = CustomRecipe(qfactory=lambda role: IdentityQuantizer())
+
+        y_ref = ref(x_ref)
+        with te.autocast(enabled=True, recipe=recipe):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                y_test = test(x_test)
+        grad_output = torch.randn_like(y_ref)
+        y_ref.backward(grad_output)
+        y_test.backward(grad_output)
+
+        assert y_test.dtype == torch.bfloat16
+        torch.testing.assert_close(y_test, y_ref, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(x_test.grad, x_ref.grad.float(), rtol=0.0, atol=0.0)
+        torch.testing.assert_close(test.weight.grad, ref.weight.grad.float(), rtol=0.0, atol=0.0)
+
     @pytest.mark.parametrize(
         "qfactory",
         [
@@ -683,7 +711,7 @@ class TestIdentityQuantizerUnit:
         assert tensor._hp_data.dtype == torch.float32
         assert tensor.dequantize().dtype == torch.float32
 
-    def test_update_quantized_preserves_destination_dtype(self):
+    def test_update_quantized_synchronizes_dtype(self):
         dst = IdentityQuantizer().make_empty(
             (4, 8),
             dtype=torch.bfloat16,
@@ -693,9 +721,9 @@ class TestIdentityQuantizerUnit:
 
         quantizer.update_quantized(torch.ones_like(dst._hp_data), dst)
 
-        assert dst.dtype == torch.bfloat16
-        assert dst._hp_data.dtype == torch.bfloat16
-        assert dst.dequantize().dtype == torch.bfloat16
+        assert dst.dtype == torch.float32
+        assert dst._hp_data.dtype == torch.float32
+        assert dst.dequantize().dtype == torch.float32
 
     @pytest.mark.parametrize("noop", [0, 1])
     def test_update_quantized_honors_noop(self, noop):
@@ -912,7 +940,7 @@ class TestIdentityQuantizerUnit:
         x = torch.randn(4, 8, device="cuda", dtype=torch.bfloat16)
         quantizer = IdentityQuantizer(dtype=configured_dtype)
         t = quantizer.quantize(x, dtype=requested_dtype)
-        expected = x.to(requested_dtype or configured_dtype or x.dtype)
+        expected = x.to(configured_dtype or requested_dtype or x.dtype)
         assert quantizer.dtype == configured_dtype
         sharded_tensors, metadata = t.fsdp_pre_all_gather(
             mesh=None, orig_size=t.shape, contiguous_orig_stride=None, module=None, mp_policy=None
@@ -1924,50 +1952,31 @@ class TestIdentityLinear:
 
 @pytest.mark.parametrize("internal", [False, True])
 @pytest.mark.parametrize("configured_dtype", [None, torch.float16])
-def test_identity_output_dtype_lifecycle(internal, configured_dtype):
-    """Per-call overrides, updates and out= agree without mutating defaults."""
+def test_identity_requested_dtype(internal, configured_dtype):
+    """A requested dtype sets the stored dtype unless the quantizer configures one."""
     q = IdentityQuantizer(dtype=configured_dtype)
     q.internal = internal
     x = torch.randn(32, 64, device="cuda", dtype=torch.float32, requires_grad=True)
-    out = q.quantize(x, dtype=torch.bfloat16)
+    out = q(x, dtype=torch.bfloat16)
+    expected_dtype = configured_dtype or torch.bfloat16
     assert q.dtype == configured_dtype
-    assert out._dtype == out._hp_data.dtype == torch.bfloat16
+    assert out._dtype == out._hp_data.dtype == expected_dtype
+    torch.testing.assert_close(out.dequantize(), x.detach().to(expected_dtype), rtol=0, atol=0)
     assert not out._hp_data.requires_grad
     if not internal:
         out.sum().backward()
         torch.testing.assert_close(x.grad, torch.ones_like(x), rtol=0, atol=0)
+
+    # In-place updates keep the destination's storage and dtype.
     pointer = out._hp_data.data_ptr()
     updated = x.detach() * 3
-    assert q.quantize(updated, out=out, dtype=torch.bfloat16) is out
+    assert q.quantize(updated, out=out, dtype=torch.float32) is out
     assert out._hp_data.data_ptr() == pointer
-    torch.testing.assert_close(out.dequantize(), updated.bfloat16(), rtol=0, atol=0)
+    assert out._hp_data.dtype == expected_dtype
+    torch.testing.assert_close(out.dequantize(), updated.to(expected_dtype), rtol=0, atol=0)
     out.quantize_(updated * 2)
-    torch.testing.assert_close(out.dequantize(), (updated * 2).bfloat16(), rtol=0, atol=0)
-    before = out._hp_data.clone()
-    with pytest.raises(ValueError, match="dtype does not match"):
-        q.quantize(updated, out=out, dtype=torch.float32)
-    torch.testing.assert_close(out._hp_data, before, rtol=0, atol=0)
-
-
-def test_identity_weight_workspace_dtype_change():
-    """A module rebuilds an Identity workspace when its compute dtype changes."""
-    from transformer_engine.pytorch.module.base import quantize_weight
-
-    q = IdentityQuantizer()
-    x = torch.randn(32, 64, device="cuda", dtype=torch.float32)
-    out, cache = quantize_weight(tensor=x, quantizer=q, workspace_dtype=torch.bfloat16, cache=True)
-    pointer = out._hp_data.data_ptr()
-    updated, new_cache = quantize_weight(
-        tensor=x * 2, quantizer=q, workspace=cache, workspace_dtype=torch.bfloat16, cache=True
-    )
-    assert updated is out and new_cache is None
-    assert updated._hp_data.data_ptr() == pointer
-    torch.testing.assert_close(updated.dequantize(), (x * 2).bfloat16(), rtol=0, atol=0)
-    changed, new_cache = quantize_weight(
-        tensor=x, quantizer=q, workspace=cache, workspace_dtype=torch.float32, cache=True
-    )
-    assert new_cache is changed and changed is not out
-    torch.testing.assert_close(changed.dequantize(), x, rtol=0, atol=0)
+    assert out._hp_data.data_ptr() == pointer
+    torch.testing.assert_close(out.dequantize(), (updated * 2).to(expected_dtype), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("internal", [False, True])

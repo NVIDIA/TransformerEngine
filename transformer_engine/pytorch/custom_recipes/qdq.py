@@ -56,7 +56,10 @@ class QDQQuantizer(Quantizer):
 
     @abstractmethod
     def selected_backend(self, tensor, dtype=None):
-        """Return reference or fused, rejecting unsupported forced backends."""
+        """Return reference or fused, rejecting unsupported forced backends.
+
+        ``dtype`` is the output buffer's dtype when known.
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -69,27 +72,16 @@ class QDQQuantizer(Quantizer):
         """Write QDQ into output; a noop flag equal to one preserves output."""
         raise NotImplementedError
 
-    def with_output_dtype(self, dtype):
-        """Bind a decoded dtype without changing the quantization input."""
-        quantizer = self.copy()
-        quantizer.dtype = dtype
-        return quantizer
-
-    def is_compatible_output(self, out, *, dtype=None):
-        """An explicit request must match the decoded destination's dtype."""
-        return dtype is None or out._dtype == dtype
-
-    def _quantize_impl_with_dtype(self, tensor, *, dtype=None):
-        """Forward a decoded-dtype request to the quantization implementation."""
-        return self.quantize_impl(tensor, dtype=dtype)
+    def _output_dtype(self, tensor, dtype=None):
+        """Decoded dtype: configured, else requested, else the input's."""
+        return self.dtype or dtype or tensor.dtype
 
     def quantize_impl(self, tensor, *, dtype=None):
-        quantizer = self if dtype is None else self.with_output_dtype(dtype)
-        dtype = dtype or self.dtype or tensor.dtype
+        dtype = self._output_dtype(tensor, dtype)
         if self.selected_backend(tensor, dtype) == "reference":
             data = self._reference(tensor, dtype)
-            return quantizer._wrap(data)
-        result = quantizer._wrap(torch.empty(tensor.shape, dtype=dtype, device=tensor.device))
+            return self._wrap(data)
+        result = self._wrap(torch.empty(tensor.shape, dtype=dtype, device=tensor.device))
         self._compute(tensor, result._hp_data, backend="fused")
         return result
 

@@ -1039,7 +1039,7 @@ class GroupedLinear(BasicOperation):
                     if w._quantizer is not None:
                         w._quantizer.set_usage(rowwise=True, columnwise=required_columnwise)
                 else:
-                    w = quantizer(w)
+                    w = quantizer(w, dtype=dtype)
             out.append(w)
         return out
 

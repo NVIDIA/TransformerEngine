@@ -99,7 +99,12 @@ class MXFP4Quantizer(Quantizer):
         tex.quantize(src, self, dst, noop_flag)
         return dst
 
-    def quantize_impl(self, tensor: torch.Tensor) -> QuantizedTensor:
+    def quantize_impl(
+        self,
+        tensor: torch.Tensor,
+        *,
+        dtype: Optional[torch.dtype] = None,  # pylint: disable=unused-argument
+    ) -> QuantizedTensor:
         """Quantize tensor implementation"""
         return tex.quantize(tensor, self)
 

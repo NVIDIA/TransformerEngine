@@ -22,6 +22,7 @@ from ..tensor import (
     NVFP4Quantizer,
 )
 from ..tensor.storage.hybrid_tensor_storage import HybridQuantizedTensorStorage
+from ..tensor.hybrid_tensor import columnwise_source_dtype
 from ..utils import cast_if_needed
 from ...debug.pytorch.debug_quantization import DebugQuantizer
 
@@ -224,7 +225,11 @@ def _split_quantize_non_hybrid(
     disable_bulk_allocation: bool = False,
     allow_identity_views: bool = True,
 ) -> Sequence[Union[torch.Tensor, QuantizedTensorStorage]]:
-    """Split and quantize one homogeneous, non-Hybrid quantizer list."""
+    """Split and quantize one homogeneous, non-Hybrid quantizer list.
+
+    ``dtype`` is the high-precision dtype requested for the outputs (see
+    ``Quantizer.quantize``). The source tensor is not cast before quantization.
+    """
     reference = quantizers[0]
     if _supports_native_split_quantize(reference):
         return tex.split_quantize(
@@ -235,17 +240,14 @@ def _split_quantize_non_hybrid(
         )
 
     if type(reference) in _CUSTOM_SPLIT_QUANTIZER_TYPES:
-        # Custom quantizers own dtype conversion and must receive the original source.
         return tex.split_quantize_custom(
             tensor,
             split_sizes,
             quantizers,
+            dtype=dtype,
             disable_bulk_allocation=disable_bulk_allocation,
         )
 
-    # Python custom quantizers own dtype conversion just as the C++ dispatch does.
-    if not getattr(reference, "custom", False):
-        tensor = cast_if_needed(tensor, dtype)
     if (
         allow_identity_views
         # Only the base IdentityQuantizer can bypass quantization; subclasses
@@ -253,10 +255,10 @@ def _split_quantize_non_hybrid(
         and type(reference) is IdentityQuantizer  # pylint: disable=unidiomatic-typecheck
         and (reference.dtype is None or reference.dtype == dtype)
     ):
-        return torch.split(tensor, split_sizes)
+        return torch.split(cast_if_needed(tensor, dtype), split_sizes)
 
     return [
-        quantizer(tensor_part)
+        quantizer(tensor_part, dtype=dtype)
         for tensor_part, quantizer in zip(torch.split(tensor, split_sizes), quantizers)
     ]
 
@@ -265,6 +267,7 @@ def _split_quantize_hybrid(
     tensor: torch.Tensor,
     split_sizes: Sequence[int],
     quantizers: Sequence[HybridQuantizer],
+    dtype: Optional[torch.dtype],
     *,
     disable_bulk_allocation: bool = False,
 ) -> Sequence[HybridQuantizedTensorStorage]:
@@ -284,7 +287,7 @@ def _split_quantize_hybrid(
             tensor,
             split_sizes,
             rowwise_quantizers,
-            tensor.dtype,
+            dtype,
             disable_bulk_allocation=disable_bulk_allocation,
             allow_identity_views=False,
         )
@@ -296,7 +299,7 @@ def _split_quantize_hybrid(
     if columnwise_enabled and columnwise_source == "rowwise_dequantized":
         # Assemble the exact grouped row results in split order. NVFP4 padding
         # and scale layout can differ from independently quantizing each split.
-        columnwise_dtype = reference._columnwise_src_dtype(tensor.dtype, row_results[0])
+        columnwise_dtype = columnwise_source_dtype(tensor, dtype)
         columnwise_src = torch.cat(
             [result.dequantize(dtype=columnwise_dtype) for result in row_results],
             dim=0,
@@ -306,7 +309,7 @@ def _split_quantize_hybrid(
             columnwise_src,
             split_sizes,
             columnwise_quantizers,
-            columnwise_src.dtype,
+            dtype,
             disable_bulk_allocation=disable_bulk_allocation,
             allow_identity_views=False,
         )
@@ -319,7 +322,7 @@ def _split_quantize_hybrid(
             rowwise_storage=row if rowwise_enabled else None,
             columnwise_storage=col,
             quantizer=quantizer,
-            fake_dtype=tensor.dtype,
+            fake_dtype=dtype or tensor.dtype,
         )
         for row, col, quantizer in zip(row_results, col_results, quantizers)
     ]
@@ -388,6 +391,7 @@ def _split_quantize(
             tensor,
             split_sizes,
             cast(Sequence[HybridQuantizer], concrete_quantizers),
+            activation_dtype,
             disable_bulk_allocation=disable_bulk_allocation,
         )
     else:

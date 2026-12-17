@@ -450,7 +450,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("quantizer_list"), py::arg("disable_bulk_allocation") = false);
   m.def("split_quantize_custom", &transformer_engine::pytorch::split_quantize_custom,
         "Split and quantize with custom implementations", py::arg("tensor"),
-        py::arg("split_sections"), py::arg("quantizer_list"),
+        py::arg("split_sections"), py::arg("quantizer_list"), py::arg("dtype") = py::none(),
         py::arg("disable_bulk_allocation") = false);
   m.def("get_grouped_gemm_setup_workspace_size", &nvte_get_grouped_gemm_setup_workspace_size,
         "Required workspace size for grouped GEMM setup");

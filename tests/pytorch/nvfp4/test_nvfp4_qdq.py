@@ -348,53 +348,6 @@ def test_weight_workspace_dtype_and_reuse():
         workspace_dtype=torch.bfloat16,
     )
     assert_bits(out2._rowwise_storage.dequantize(), before)
-    out3, cache3 = quantize_weight(
-        tensor=w,
-        quantizer=q,
-        workspace=cache,
-        workspace_dtype=torch.float32,
-        cache=True,
-    )
-    assert cache3 is not cache and out3._rowwise_storage.dequantize().dtype == torch.float32
-    torch.testing.assert_close(out3._rowwise_storage.dequantize(), native_qdq(w), rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("mixed", [False, True])
-def test_hybrid_qdq_workspace_checks_child_dtype(mixed):
-    """An FP32 Hybrid must not accept an explicit FP32 request for an FP16 QDQ row."""
-    from transformer_engine.pytorch.module.base import quantize_weight
-    from transformer_engine.pytorch.quantization import QuantizerRole
-
-    factory = (
-        mxfp8_qdq_nvfp4_qdq_fwd_mxfp8_bwd_factory
-        if mixed
-        else nvfp4_qdq_weight_fwd_bf16_bwd_factory
-    )
-    q = factory(QuantizerRole(module_type="linear", tensor_type="weight"), backend="reference")
-    q.rowwise_quantizer.dtype = torch.float16
-    w = torch.randn(128, 256, device="cuda", dtype=torch.float32) * 0.023
-    cache = q.quantize(w)
-    assert cache._dtype == torch.float32
-    assert cache._rowwise_storage._hp_data.dtype == torch.float16
-    before = cache._rowwise_storage._hp_data.clone()
-    assert not q.is_compatible_output(cache, dtype=torch.float32)
-    with pytest.raises(ValueError, match="dtype does not match"):
-        q.quantize(w * 3, out=cache, dtype=torch.float32)
-    assert_bits(cache._rowwise_storage._hp_data, before)
-
-    out, new_cache = quantize_weight(
-        tensor=w * 3,
-        quantizer=q,
-        workspace=cache,
-        workspace_dtype=torch.float32,
-        cache=True,
-    )
-    assert new_cache is out and out is not cache
-    assert q.rowwise_quantizer.dtype == torch.float16
-    expected_row = native_qdq(w * 3)
-    assert_bits(out._rowwise_storage.dequantize(), expected_row)
-    expected_col = mx_value(expected_row, columnwise=True) if mixed else expected_row
-    assert_bits(out._columnwise_storage.dequantize(), expected_col)
 
 
 def test_noncontiguous_and_fast_math_fallback(monkeypatch):
@@ -471,18 +424,22 @@ def test_4over6_modules(grouped, mixed):
 
 @pytest.mark.parametrize("backend", ["reference", "fused"])
 def test_qdq_explicit_dtype_and_destination(backend):
-    """Output overrides must not inherit the quantizer's conflicting default."""
-    q = NVFP4QDQQuantizer(dtype=torch.float16, backend=backend)
+    """A requested dtype applies without a configured one; out= keeps its own dtype."""
     x = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
+    q = NVFP4QDQQuantizer(backend=backend)
     out = q.quantize(x, dtype=torch.bfloat16)
-    assert q.dtype == torch.float16
+    assert q.dtype is None
     assert_bits(out.dequantize(), native_qdq(x))
     pointer = out._hp_data.data_ptr()
-    q.quantize(x * 2, out=out, dtype=torch.bfloat16)
+    q.quantize(x * 2, out=out, dtype=torch.float32)
     assert out._hp_data.data_ptr() == pointer
     assert_bits(out.dequantize(), native_qdq(x * 2))
-    with pytest.raises(ValueError, match="dtype does not match"):
-        q.quantize(x, out=out, dtype=torch.float16)
+
+    # A configured dtype is a fixed storage dtype and takes precedence.
+    configured = NVFP4QDQQuantizer(dtype=torch.float32, backend="reference")
+    out = configured.quantize(x, dtype=torch.bfloat16)
+    assert configured.dtype == torch.float32
+    assert_bits(out.dequantize(), native_qdq(x, torch.float32))
 
 
 @pytest.mark.parametrize("empty", [False, True])
@@ -593,7 +550,7 @@ def test_split_qdq_columnwise_source_preserves_forward_precision(
         else nvfp4_qdq_weight_fwd_bf16_bwd_factory
     )
     role = QuantizerRole(module_type="grouped_linear", tensor_type="weight")
-    quantizers = [factory(role).with_output_dtype(output_dtype) for _ in splits]
+    quantizers = [factory(role) for _ in splits]
     for quantizer in quantizers:
         quantizer.internal = True
         quantizer.set_usage(rowwise=rowwise, columnwise=True)
@@ -603,7 +560,7 @@ def test_split_qdq_columnwise_source_preserves_forward_precision(
         generator = torch.Generator(device="cuda").manual_seed(0)
         x = (torch.randn(128, 128, device="cuda", generator=generator) * 0.023).to(source_dtype)
 
-    actual = _split_quantization._split_quantize_hybrid(x, splits, quantizers)
+    actual = _split_quantization._split_quantize_hybrid(x, splits, quantizers, output_dtype)
     for src, out in zip(x.split(splits), actual):
         expected_row = (
             native_qdq(src, output_dtype)
@@ -765,10 +722,8 @@ def test_qdq_module_input_dtypes(
 @pytest.mark.parametrize("mixed", backward_modes)
 @pytest.mark.parametrize("save_original_input", [False, True])
 @pytest.mark.parametrize("grouped", [False, True])
-def test_input_dtype_binding_reused(mixed, save_original_input, grouped, monkeypatch):
-    """Reuse dtype binding across forwards, refreshing on dtype or recipe generation changes."""
-    from transformer_engine.pytorch.tensor.hybrid_tensor import HybridQuantizer
-
+def test_input_dtype_follows_autocast(mixed, save_original_input, grouped):
+    """FP32 inputs follow the autocast dtype on every forward, with stateless quantizers."""
     torch.manual_seed(31)
     options = dict(
         bias=False,
@@ -777,8 +732,6 @@ def test_input_dtype_binding_reused(mixed, save_original_input, grouped, monkeyp
         save_original_input=save_original_input,
     )
     layer = te.GroupedLinear(2, 128, 128, **options) if grouped else te.Linear(128, 128, **options)
-    input_indices = (0, 3) if grouped else (0,)
-    num_quantizers = len(input_indices)
     factory = (
         mxfp8_qdq_nvfp4_qdq_fwd_mxfp8_bwd_factory
         if mixed
@@ -786,47 +739,29 @@ def test_input_dtype_binding_reused(mixed, save_original_input, grouped, monkeyp
     )
     recipe = CustomRecipe(qfactory=factory)
     x = torch.randn(96, 128, device="cuda", dtype=torch.float32, requires_grad=True)
-    bindings = []
-    original = HybridQuantizer.with_output_dtype
-
-    def tracked(quantizer, dtype):
-        generation = layer.quantizers["scaling_fwd"]
-        if any(quantizer is generation[index] for index in input_indices):
-            bindings.append((quantizer, dtype))
-        return original(quantizer, dtype)
-
-    monkeypatch.setattr(HybridQuantizer, "with_output_dtype", tracked)
 
     def forward(dtype, current_recipe=recipe):
         with te.autocast(recipe=current_recipe), torch.autocast("cuda", dtype=dtype):
             return layer(x, [32, 64]) if grouped else layer(x)
 
+    def assert_stateless():
+        input_indices = (0, 3) if grouped else (0,)
+        generation = layer.quantizers["scaling_fwd"]
+        assert all(generation[index].rowwise_quantizer.dtype is None for index in input_indices)
+
     with torch.no_grad():
         inference = forward(torch.bfloat16)
-        first_cache = layer._custom_quantizer_cache["input_dtype"]
-        torch.testing.assert_close(forward(torch.bfloat16), inference, rtol=0, atol=0)
-    assert len(bindings) == num_quantizers
-
+    assert_stateless()
     bf16 = forward(torch.bfloat16)
-    assert len(bindings) == num_quantizers
-    assert layer._custom_quantizer_cache["input_dtype"] is first_cache
     torch.testing.assert_close(bf16, inference, rtol=0, atol=0)
-
-    bf16_repeat = forward(torch.bfloat16)
-    with torch.no_grad():
-        torch.testing.assert_close(forward(torch.bfloat16), bf16, rtol=0, atol=0)
-    assert len(bindings) == num_quantizers
-
     fp16 = forward(torch.float16)
-    assert len(bindings) == 2 * num_quantizers
-    bound = first_cache[2] if grouped else (first_cache[2],)
-    assert all(q.rowwise_quantizer.dtype == torch.bfloat16 for q in bound)
+    assert fp16.dtype == torch.float16
     bf16_again = forward(torch.bfloat16)
-    assert len(bindings) == 3 * num_quantizers
     torch.testing.assert_close(bf16_again, bf16, rtol=0, atol=0)
+    assert_stateless()
 
-    # Earlier forward graphs must retain their dtype-bound quantizers.
-    for output in (bf16, bf16_repeat, fp16, bf16_again):
+    # Earlier forward graphs must still run backward after the dtype changed.
+    for output in (bf16, fp16, bf16_again):
         layer.zero_grad(set_to_none=True)
         x.grad = None
         output.backward(torch.ones_like(output))
@@ -835,11 +770,7 @@ def test_input_dtype_binding_reused(mixed, save_original_input, grouped, monkeyp
         assert all(torch.isfinite(param.grad).all() for param in layer.parameters())
 
     rebuilt_recipe = CustomRecipe(qfactory=partial(factory, backend="reference"))
-    rebuilt = forward(torch.bfloat16, rebuilt_recipe)
-    assert len(bindings) == 4 * num_quantizers
-    assert layer._custom_quantizer_cache["input_dtype"][0] is not first_cache[0]
-    torch.testing.assert_close(rebuilt, bf16, rtol=0, atol=0)
-    assert all(q.rowwise_quantizer.dtype is None for q in layer.quantizers["scaling_fwd"][::3])
+    torch.testing.assert_close(forward(torch.bfloat16, rebuilt_recipe), bf16, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("fmt", ["mxfp8", "nvfp4", "nvfp4_row"])

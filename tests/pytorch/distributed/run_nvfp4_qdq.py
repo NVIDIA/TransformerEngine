@@ -68,9 +68,9 @@ def run_case(options, source_dtype, output_dtype):
 
 
 def run_high_precision_gather(mode, requantize):
-    """Communication must preserve values held beyond a Hybrid's logical dtype."""
-    row = IdentityQuantizer(dtype=torch.bfloat16)
-    col = IdentityQuantizer(dtype=torch.bfloat16)
+    """Communication preserves values stored in the requested dtype (FP16 source, BF16 request)."""
+    row = IdentityQuantizer()
+    col = IdentityQuantizer()
     if mode == "nested_hp_row":
         row = HybridQuantizer(rowwise_quantizer=row, columnwise_quantizer=IdentityQuantizer())
     if mode == "native_column":
@@ -79,10 +79,13 @@ def run_high_precision_gather(mode, requantize):
     quantizer.internal = True
     quantizer.set_usage(rowwise=mode != "native_column", columnwise=mode == "native_column")
     source = torch.full((32, 128), 65504.0, device="cuda", dtype=torch.float16)
-    local = quantizer(source)
-    assert local._dtype == torch.float16
+    local = quantizer(source, dtype=torch.bfloat16)
+    assert local._dtype == torch.bfloat16
     gathered, _ = gather_along_first_dim(
-        local, dist.group.WORLD, quantizer=quantizer if requantize else None
+        local,
+        dist.group.WORLD,
+        quantizer=quantizer if requantize else None,
+        dtype=torch.bfloat16,
     )
     values = (
         gathered.dequantize(dtype=torch.float32)

@@ -77,9 +77,10 @@ class _QuantizeFunc(torch.autograd.Function):
         _ctx: Optional[torch.autograd.function.FunctionCtx],  # unused
         tensor: torch.Tensor,
         quantize_impl: Callable,
+        dtype: Optional[torch.dtype] = None,
     ) -> QuantizedTensor:
         # pylint: disable=missing-function-docstring
-        return quantize_impl(tensor)
+        return quantize_impl(tensor, dtype=dtype)
 
     @staticmethod
     def backward(
@@ -88,7 +89,7 @@ class _QuantizeFunc(torch.autograd.Function):
     ) -> Tuple[Optional[torch.Tensor], ...]:
         # pylint: disable=missing-function-docstring
         # Assume that we want gradients in full precision
-        return grad, None
+        return grad, None, None
 
 
 class _IdentityFunc(torch.autograd.Function):

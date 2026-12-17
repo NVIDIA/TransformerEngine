@@ -628,10 +628,11 @@ class BasicLinear(BasicOperation):
                     tensor_parallel_group,
                     async_op=True,
                     quantizer=input_quantizer,
+                    dtype=dtype,
                 )
             else:
                 if not is_quantized_tensor(x_local):
-                    x_local = input_quantizer(x_local)
+                    x_local = input_quantizer(x_local, dtype=dtype)
                 x = x_local
         else:
             x_local = maybe_dequantize(x_local, dtype)
@@ -656,7 +657,7 @@ class BasicLinear(BasicOperation):
                 rowwise=True,
                 columnwise=input_requires_grad and backward_override is None,
             )
-            w = weight_quantizer(w)
+            w = weight_quantizer(w, dtype=dtype)
 
         # Check output tensor
         y = out
@@ -918,12 +919,13 @@ class BasicLinear(BasicOperation):
                         tensor_parallel_group,
                         async_op=True,
                         quantizer=input_quantizer,
+                        dtype=dtype,
                     )
                 else:
                     if is_quantized_tensor(x_local):
                         x_local.update_usage(columnwise_usage=True)
                     else:
-                        x_local = input_quantizer(x_local)
+                        x_local = input_quantizer(x_local, dtype=dtype)
                     x = x_local
             else:
                 x_local = maybe_dequantize(x_local, dtype)
@@ -953,7 +955,7 @@ class BasicLinear(BasicOperation):
                     if weight_quantizer is None:
                         raise ValueError("Missing quantizer for weight tensor")
                     weight_quantizer.set_usage(columnwise=True)
-                    w = weight_quantizer(w)
+                    w = weight_quantizer(w, dtype=dtype)
             else:
                 w = maybe_dequantize(w, dtype)
 

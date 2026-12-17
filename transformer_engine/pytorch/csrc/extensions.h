@@ -440,6 +440,7 @@ std::vector<py::object> split_quantize(const at::Tensor &tensor,
 std::vector<py::object> split_quantize_custom(const at::Tensor &tensor,
                                               const std::vector<size_t> &split_sections,
                                               std::vector<py::handle> quantizer_list,
+                                              const py::object &dtype,
                                               bool disable_bulk_allocation = false);
 
 /***************************************************************************************************

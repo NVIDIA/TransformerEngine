@@ -2225,13 +2225,19 @@ namespace {
 std::vector<py::object> split_quantize_qdq(const at::Tensor &tensor,
                                            const std::vector<size_t> &split_sections,
                                            const std::vector<py::handle> &quantizers,
-                                           bool disable_bulk_allocation, bool nvfp4) {
+                                           const py::object &dtype, bool disable_bulk_allocation,
+                                           bool nvfp4) {
   std::vector<int64_t> sizes(split_sections.begin(), split_sections.end());
   const auto inputs = tensor.split_with_sizes(sizes, 0);
+  // Output dtype per expert: configured, else requested, else the input's.
+  std::vector<py::object> output_dtypes;
+  output_dtypes.reserve(inputs.size());
   bool fused = tensor.is_cuda() && tensor.numel() != 0;
   for (size_t i = 0; i < inputs.size(); ++i) {
+    output_dtypes.push_back(quantizers[i].attr("_output_dtype")(inputs[i], dtype));
     if (inputs[i].numel() != 0 &&
-        quantizers[i].attr("selected_backend")(inputs[i]).cast<std::string>() != "fused") {
+        quantizers[i].attr("selected_backend")(inputs[i], output_dtypes[i]).cast<std::string>() !=
+            "fused") {
       fused = false;
     }
   }
@@ -2243,11 +2249,11 @@ std::vector<py::object> split_quantize_qdq(const at::Tensor &tensor,
     // Python implementation. Empty experts require no quantization kernel.
     for (size_t i = 0; i < inputs.size(); ++i) {
       if (inputs[i].numel() == 0) {
-        results.push_back(quantizers[i].attr("make_empty")(
-            inputs[i].sizes().vec(), py::arg("dtype") = py::cast(tensor).attr("dtype"),
-            py::arg("device") = tensor.device()));
+        results.push_back(quantizers[i].attr("make_empty")(inputs[i].sizes().vec(),
+                                                           py::arg("dtype") = output_dtypes[i],
+                                                           py::arg("device") = tensor.device()));
       } else {
-        results.push_back(quantizers[i](inputs[i]));
+        results.push_back(quantizers[i](inputs[i], py::arg("dtype") = dtype));
       }
     }
     return results;
@@ -2291,9 +2297,9 @@ std::vector<py::object> split_quantize_qdq(const at::Tensor &tensor,
   });
   for (size_t i = 0; i < inputs.size(); ++i) {
     if (inputs[i].numel() == 0) {
-      results.push_back(quantizers[i].attr("make_empty")(
-          inputs[i].sizes().vec(), py::arg("dtype") = py::cast(tensor).attr("dtype"),
-          py::arg("device") = tensor.device()));
+      results.push_back(quantizers[i].attr("make_empty")(inputs[i].sizes().vec(),
+                                                         py::arg("dtype") = output_dtypes[i],
+                                                         py::arg("device") = tensor.device()));
     } else {
       results.push_back(quantizers[i].attr("_wrap")(outputs[i]));
     }
@@ -2306,6 +2312,7 @@ std::vector<py::object> split_quantize_qdq(const at::Tensor &tensor,
 std::vector<py::object> split_quantize_custom(const at::Tensor &tensor,
                                               const std::vector<size_t> &split_sections,
                                               std::vector<py::handle> quantizer_list,
+                                              const py::object &dtype,
                                               bool disable_bulk_allocation) {
   init_extension();
 
@@ -2327,8 +2334,8 @@ std::vector<py::object> split_quantize_custom(const at::Tensor &tensor,
           .attr("NVFP4QDQQuantizer");
   const auto type = reinterpret_cast<PyObject *>(Py_TYPE(quantizer_list[0].ptr()));
   if (type == mxfp8_qdq_class.ptr() || type == nvfp4_qdq_class.ptr()) {
-    return split_quantize_qdq(tensor, split_sections, quantizer_list, disable_bulk_allocation,
-                              type == nvfp4_qdq_class.ptr());
+    return split_quantize_qdq(tensor, split_sections, quantizer_list, dtype,
+                              disable_bulk_allocation, type == nvfp4_qdq_class.ptr());
   }
   NVTE_ERROR("Unexpected type for custom split quantizer");
 }
