@@ -10,6 +10,7 @@ from torch.nn import functional as F
 
 import transformer_engine.pytorch as te
 from transformer_engine.pytorch.cpp_extensions import general_gemm
+from transformer_engine.pytorch.cpp_extensions._batch_invariant_gemm import _plan
 
 
 @pytest.fixture
@@ -66,7 +67,7 @@ def test_general_gemm_rejects_layout(backend, operand, layout):
     def tensor(*dims):
         return torch.empty(dims, dtype=torch.bfloat16, device="cuda")
 
-    operands = {"input": tensor(32, 128), "weight": tensor(64, 128), "bias": tensor(64)}
+    operands = {"input": tensor(33, 128), "weight": tensor(64, 128), "bias": tensor(64)}
     shape = operands[operand].shape
     if layout == "unaligned":
         value = tensor(shape.numel() + 1)[1:].view(shape)
@@ -79,10 +80,33 @@ def test_general_gemm_rejects_layout(backend, operand, layout):
     else:
         value = tensor(shape[1], shape[0] + 8)[:, : shape[0]].T
     operands[operand] = value
-    with pytest.raises(ValueError, match=operand):
+    error = ValueError
+    message = "input"
+    if operand == "weight":
+        if layout == "unaligned":
+            message = "UID 2.*aligned pointer"
+        else:
+            error = backend.cudnnGraphNotSupportedError
+            message = "compact row-major or column-major B"
+    elif operand == "bias":
+        message = "UID 3.*" + ("aligned pointer" if layout == "unaligned" else "shape and strides")
+    with pytest.raises(error, match=message):
         general_gemm(
             operands["weight"], operands["input"], bias=operands["bias"], batch_invariant=True
         )
+
+
+def test_dense_plan_reuse_across_row_counts(backend):
+    x = torch.randn(160, 128, dtype=torch.bfloat16, device="cuda")
+    w = torch.randn(64, 128, dtype=x.dtype, device=x.device)
+    bias = torch.randn(64, dtype=x.dtype, device=x.device)
+    _plan.cache_clear()
+    full = general_gemm(w, x, bias=bias, batch_invariant=True)[0]
+    for rows in range(1, 130):
+        y = general_gemm(w, x[:rows], bias=bias, batch_invariant=True)[0]
+        assert y.shape == (rows, 64)
+        assert torch.equal(y.view(torch.int16), full[:rows].view(torch.int16))
+    assert _plan.cache_info().misses == 16
 
 
 def test_general_gemm_requires_viewable_input(backend):

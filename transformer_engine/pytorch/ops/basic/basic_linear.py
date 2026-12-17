@@ -23,7 +23,7 @@ from ...distributed import (
 )
 from ...quantization import FP8GlobalStateManager, QuantizerRole, Recipe
 from ...module._common import set_quantizer_amax_reduction_group
-from ...tensor import Quantizer
+from ...tensor import MXFP4Quantizer, MXFP8Quantizer, Quantizer
 from ...tensor.float8_tensor import Float8Quantizer
 from ...tensor.storage.float8_tensor_storage import Float8TensorStorage
 from ...utils import (
@@ -157,7 +157,7 @@ class BasicLinear(BasicOperation):
         attribute ``overwrite_main_grad`` set to ``True`` will
         overwrite ``main_grad`` instead of accumulating.
     batch_invariant : bool, default = False
-        Use cuDNN's batch-invariant dense BF16 forward GEMM on each device.
+        Use cuDNN's batch-invariant dense BF16 or block-scaled forward GEMM.
         The backward GEMMs use the standard implementation.
     userbuffers_options, dict, optional
         Options for overlapping tensor-parallel communication with
@@ -487,6 +487,12 @@ class BasicLinear(BasicOperation):
                 or getattr(self, "_with_quantized_weight", False)
                 or is_quantized_tensor(weight)
             )
+            if (
+                self.batch_invariant
+                and weight_quantizer.internal
+                and isinstance(weight_quantizer, (MXFP8Quantizer, MXFP4Quantizer))
+            ):
+                weight_quantizer.optimize_for_gemm = True
 
         # Recipe-specific configuration
         # Note: This function may be called in base class constructor,
@@ -584,7 +590,7 @@ class BasicLinear(BasicOperation):
             Whether the loss gradient w.r.t. the weight tensor is
             required in the backward pass.
         batch_invariant: bool, default = False
-            Use cuDNN's batch-invariant dense BF16 GEMM.
+            Use cuDNN's batch-invariant dense BF16 or block-scaled GEMM.
 
         Returns
         -------

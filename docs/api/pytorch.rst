@@ -354,8 +354,8 @@ Optimizers
 .. autoapiclass:: transformer_engine.pytorch.optimizers.FusedAdam
   :members: update_param
 
-Batch-invariant BF16 GEMM
--------------------------
+Batch-invariant GEMM
+--------------------
 
 .. autoapifunction:: transformer_engine.pytorch.cpp_extensions.general_gemm
 
@@ -369,6 +369,23 @@ can call the low-level forward directly:
     from transformer_engine.pytorch.cpp_extensions import general_gemm
 
     output, *_ = general_gemm(weight, inputs, layout="TN", bias=bias, batch_invariant=True)
+
+Dense BF16 accepts an optional bias. Block-scaled GEMM takes rowwise quantized
+TE operands and returns BF16 or FP16. Use the same call with ``bias=None``
+and an explicit ``out_dtype``. Supported activation and weight pairs are MXFP8
+with MXFP8 or MXFP4, MXFP4 with MXFP4, NVFP4 with NVFP4 (per-tensor global
+scales), and E4M3 FP8 with 1x128 activation scales and 128x128 weight scales.
+Support depends on the GPU and cuDNN Frontend. Pre-swizzled MX and NV scales
+bind directly. Other supported scale layouts are converted when needed.
+
+Both paths cache plans by row count bucket. Capacities start at 1, 2, 4, 8,
+16, 24 and 32 rows, then use four sizes per doubling. For example, inputs with
+65 through 80 rows use one 80-row plan for the same operand layout and format.
+Calls between bucket sizes pad the activation and return only the requested rows.
+
+The numerical guarantee applies to the GEMM with fixed quantized values and
+scales. A quantizer that derives a global scale from the current batch can
+change the values presented to GEMM when the batch changes.
 
 Deprecated functions
 --------------------

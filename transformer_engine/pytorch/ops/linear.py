@@ -57,7 +57,7 @@ class Linear(FusedOperation):
         meaningful. This is primarily intended to integrate with
         Megatron-LM.
     batch_invariant : bool, default = False
-        Use cuDNN's batch-invariant dense BF16 forward GEMM on each device.
+        Use cuDNN's batch-invariant dense BF16 or block-scaled forward GEMM.
         The backward GEMMs use the standard implementation.
 
     """

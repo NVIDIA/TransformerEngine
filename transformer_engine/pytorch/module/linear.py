@@ -2024,12 +2024,12 @@ class Linear(TransformerEngineBaseModule):
                   the model is trained with lower precision and the original FP32 parameters
                   would not fit in GPU memory.
     batch_invariant : bool, default = False
-                     Use a cuDNN GEMM for the dense BF16 forward pass. Each output row
-                     stays bitwise identical when other rows enter or leave the batch.
-                     The local input and output widths must be multiples of eight.
-                     Gradients use the standard TE backward pass. This option requires
-                     a supported cuDNN Frontend engine and is incompatible with forward
-                     Userbuffers overlap, quantization, debug instrumentation and ONNX export.
+                     Use cuDNN for the dense BF16 or block-scaled forward GEMM. For fixed
+                     input values and scales, each output row stays bitwise identical
+                     as other rows enter or leave the batch. Block-scaled GEMM requires
+                     a supported recipe and no fused bias. Gradients use TE backward.
+                     Forward Userbuffers overlap, quantized output, debug instrumentation
+                     and ONNX export are unsupported.
     delay_wgrad_compute : bool, default = False
                          Whether or not to delay weight gradient computation. If set to ``True``,
                          it's the user's responsibility to call ``module.backward_dw`` to compute
@@ -2475,10 +2475,10 @@ class Linear(TransformerEngineBaseModule):
                     quantizers = self._get_quantizers(fp8_output, fp8_grad, is_grad_enabled)
 
             if self.batch_invariant:
-                if self.fp8 or fp8_output or debug or self.activation_dtype != torch.bfloat16:
+                if fp8_output or debug:
                     raise ValueError(
-                        "batch_invariant=True requires a dense BF16 forward without "
-                        "quantization or debug instrumentation"
+                        "batch_invariant=True does not support quantized output or debug"
+                        " instrumentation"
                     )
                 if self.ub_overlap_ag_fprop or self.ub_overlap_rs_fprop:
                     raise ValueError(

@@ -14,6 +14,7 @@ import torch
 import transformer_engine_torch as tex
 from transformer_engine.pytorch.device import te_device_type
 from ._batch_invariant_gemm import _batch_invariant_mm
+from ._batch_invariant_block_scaled import _batch_invariant_block_scaled_mm
 from ..constants import TE_DType, DType
 from ..utils import (
     get_cached_ones_tensor,
@@ -248,31 +249,29 @@ def general_gemm(
     *,
     batch_invariant: bool = False,
 ) -> Iterable[Optional[torch.Tensor]]:
-    """Dispatch a GEMM, optionally selecting the cuDNN batch-invariant BF16 forward.
+    """Dispatch a GEMM, optionally selecting the cuDNN batch-invariant forward.
 
     With ``accumulate=True``, the product is added to ``out``. Alternatively,
     ``C`` is an addend with the output shape for ``out = alpha * A @ B + beta * C``.
 
     With ``batch_invariant=True``, use layout ``TN`` and pass weight ``A[N,K]``,
-    input ``B[...,K]``, and optional bias ``[N]`` on the same CUDA device.
-    The weight must be packed row- or column-major. The input must be viewable
-    as rows with unit inner stride. Operands and rows require 16-byte alignment,
-    and K and N must be multiples of eight. The target GPU and cuDNN Frontend
-    must support the batch-invariant numerical note.
+    input ``B[...,K]``, and optional BF16 bias ``[N]`` on one CUDA device.
+    Dense BF16 requires packed row- or column-major weights, viewable input rows,
+    16-byte alignment and local K and N divisible by eight. Block-scaled inputs
+    use TE's rowwise quantized storage and produce BF16 or FP16 without fused
+    bias. By default, block-scaled inputs with logical FP16 dtype produce FP16,
+    and other block-scaled inputs produce BF16. The target GPU and cuDNN Frontend
+    must support the selected format.
 
     The first return value is ``B @ A.T + bias``. This low-level forward
     relies on the calling layer for backward.
     """
 
     if batch_invariant:
-        if layout != "TN" or grad or out_dtype not in (None, torch.bfloat16):
-            raise ValueError("Batch-invariant GEMM requires a BF16 linear forward (TN)")
-        if (
-            quantization_params is not None
-            or isinstance(A, QuantizedTensorStorage)
-            or isinstance(B, QuantizedTensorStorage)
-        ):
-            raise ValueError("Batch-invariant GEMM requires dense BF16 operands")
+        if layout != "TN" or grad:
+            raise ValueError("Batch-invariant GEMM requires a linear forward (TN)")
+        if quantization_params is not None:
+            raise ValueError("Batch-invariant GEMM does not support output quantization")
         if gelu or gelu_in is not None or out is not None or accumulate:
             raise ValueError("Batch-invariant GEMM does not support GELU or output buffers")
         if C is not None:
@@ -281,8 +280,20 @@ def general_gemm(
             raise ValueError("Batch-invariant GEMM requires alpha=1 and beta=0")
         if ub is not None or ub_type is not None or extra_output is not None or bulk_overlap:
             raise ValueError("Batch-invariant GEMM does not support communication overlap")
+        if isinstance(A, QuantizedTensorStorage) or isinstance(B, QuantizedTensorStorage):
+            if bias is not None:
+                raise ValueError("Block-scaled batch-invariant GEMM does not support fused bias")
+            if isinstance(A, HybridQuantizedTensorStorage):
+                A = A.rowwise_sub_storage
+            if isinstance(B, HybridQuantizedTensorStorage):
+                B = B.rowwise_sub_storage
+            return _batch_invariant_block_scaled_mm(A, B, out_dtype), None, None, None
+        if out_dtype not in (None, torch.bfloat16):
+            raise ValueError("Dense batch-invariant GEMM requires BF16 output")
         if B.ndim < 1 or A.ndim != 2 or B.shape[-1] != A.shape[1]:
             raise ValueError("Expected input [..., K] and weight [N, K]")
+        if B.ndim == 2:
+            return _batch_invariant_mm(B, A.T, bias), None, None, None
         rows = math.prod(B.shape[:-1])
         y = _batch_invariant_mm(B.view(rows, B.shape[-1]), A.T, bias)
         return y.view(*B.shape[:-1], A.shape[0]), None, None, None
