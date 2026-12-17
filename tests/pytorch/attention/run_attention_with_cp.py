@@ -1180,6 +1180,7 @@ def run_cp_fp8_no_grad_and_dp_scale_update(
     log_level=logging.WARNING,
 ):
     """Verify CP FP8 DPA under torch.no_grad() preserves backward scale updates across chunks."""
+    from transformer_engine.pytorch.constants import META_DP, META_DQKV, META_O
     from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 
     logging.root.setLevel(log_level)
@@ -1221,6 +1222,7 @@ def run_cp_fp8_no_grad_and_dp_scale_update(
         )
         dpa_eval = DotProductAttention(8, 128, qkv_format="bshd", attn_mask_type="causal").cuda()
         dpa_train = DotProductAttention(8, 128, qkv_format="bshd", attn_mask_type="causal").cuda()
+        dpa_eval.eval()
         cp_ranks = list(range(world_size))
         for mod in (dpa_eval, dpa_train):
             mod.set_context_parallel_group(
@@ -1231,26 +1233,38 @@ def run_cp_fp8_no_grad_and_dp_scale_update(
         q = torch.randn(1, 256, 8, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         k = torch.randn(1, 256, 8, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         v = torch.randn(1, 256, 8, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        # Chunk 0 uses 50x upstream grad while chunk 1 uses 1e-3x upstream grad.
-        do = torch.randn(1, 256, 8 * 128, device="cuda", dtype=torch.bfloat16)
-        do[:, :128].mul_(50.0)
-        do[:, 128:].mul_(1e-3)
+        base_do = torch.randn(1, 256, 8 * 128, device="cuda", dtype=torch.bfloat16)
+        chunk_scale_pairs = (
+            [(50.0, 1e-3), (1e-3, 50.0)] if cp_comm_type == "all_gather" else [(50.0, 1e-3)]
+        )
 
-        with autocast(enabled=True, recipe=fp8_recipe, amax_reduction_group=cp_comm_group):
-            with torch.no_grad():
-                _ = dpa_eval(q, k, v)
-            assert FP8GlobalStateManager.quantization_state.is_first_fp8_module
-            out = dpa_train(q, k, v)
-            assert not FP8GlobalStateManager.quantization_state.is_first_fp8_module
-        out.backward(do)
+        for step_idx, (chunk0_mult, chunk1_mult) in enumerate(chunk_scale_pairs):
+            q.grad = k.grad = v.grad = None
+            do = base_do.clone()
+            do[:, :128].mul_(chunk0_mult)
+            do[:, 128:].mul_(chunk1_mult)
 
-        bwd_state = dpa_train.fp8_meta["scaling_bwd"]
-        assert not torch.all(bwd_state.scale == 1.0)
-        if cp_comm_type == "all_gather":
-            # Updated dP scale = fp8_max / max(chunk0_amax, chunk1_amax). If chunk 1 (1e-3x) had
-            # overwritten chunk 0 (50x), every updated scale would exceed 1e5 instead of < 5e3.
-            non_unit = bwd_state.scale[bwd_state.scale != 1.0]
-            assert non_unit.numel() > 0 and float(non_unit.min().item()) < 5000.0, bwd_state.scale
+            with autocast(enabled=True, recipe=fp8_recipe, amax_reduction_group=cp_comm_group):
+                if step_idx == 0:
+                    with torch.no_grad():
+                        _ = dpa_eval(q, k, v)
+                else:
+                    with torch.inference_mode():
+                        _ = dpa_eval(q.detach().clone(), k.detach().clone(), v.detach().clone())
+                assert FP8GlobalStateManager.quantization_state.is_first_fp8_module
+                out = dpa_train(q, k, v)
+                assert not FP8GlobalStateManager.quantization_state.is_first_fp8_module
+            out.backward(do)
+
+            # Check the exact META_DP slot directly so dO cannot mask a broken dP max reduction.
+            dp_scale = float(dpa_train.quantizers["scaling_bwd"][META_DP].scale.item())
+            assert dp_scale != 1.0 and dp_scale < 5000.0, dp_scale
+            if scaling_mode == "delayed":
+                eval_o_scale = float(dpa_eval.quantizers["scaling_fwd"][META_O].scale.item())
+                assert eval_o_scale != 1.0, eval_o_scale
+                if cp_comm_type == "all_gather":
+                    dqkv_scale = float(dpa_train.quantizers["scaling_bwd"][META_DQKV].scale.item())
+                    assert dqkv_scale != 1.0 and dqkv_scale < 5000.0, dqkv_scale
     finally:
         os.environ.pop("NVTE_UNFUSED_ATTN", None)
         if not _reusing_pool_groups and cp_comm_group is not None:

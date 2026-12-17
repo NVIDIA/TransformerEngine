@@ -56,7 +56,11 @@ from transformer_engine.pytorch.cpp_extensions.fused_attn import (
 )
 from transformer_engine.pytorch.module._common import check_fp8_reduce_and_update
 from transformer_engine.pytorch.quantization import get_fp8_torch_dtype, FP8GlobalStateManager
-from transformer_engine.pytorch.distributed import get_distributed_world_size
+from transformer_engine.pytorch.distributed import (
+    get_distributed_world_size,
+    in_fp8_activation_recompute_phase,
+    is_fp8_activation_recompute_enabled,
+)
 from transformer_engine.pytorch.attention.custom_ops import (
     convert_bshd_to_thd,
     convert_thd_to_bshd,
@@ -373,6 +377,12 @@ class FP8EmulationFunc(torch.autograd.Function):
                 and any(t is not None and t.requires_grad for t in (tensor1, tensor2, tensor3))
                 and check_fp8_reduce_and_update()
             )
+        elif (
+            quantizer_name == "QKV_quantizer"
+            and is_fp8_activation_recompute_enabled()
+            and not in_fp8_activation_recompute_phase()
+        ):
+            FP8GlobalStateManager.is_first_fp8_module()
         return tensors[0], tensors[1], tensors[2]
 
     @staticmethod
@@ -2458,6 +2468,12 @@ class FusedAttnFunc(torch.autograd.Function):
                 )
             ):
                 bwd_args.reduce_and_update_bwd_fp8_tensors = check_fp8_reduce_and_update()
+        elif (
+            fwd_args.fp8
+            and is_fp8_activation_recompute_enabled()
+            and not in_fp8_activation_recompute_phase()
+        ):
+            FP8GlobalStateManager.is_first_fp8_module()
         if fwd_args.return_max_logit:
             return out, max_logit
         return out

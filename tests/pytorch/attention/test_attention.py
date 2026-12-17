@@ -22,8 +22,10 @@ import torch
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager, get_fp8_te_dtype
 from transformer_engine.common import recipe
 from transformer_engine.pytorch import (
+    Linear,
     TransformerLayer,
     autocast,
+    checkpoint,
     quantized_model_init,
     DotProductAttention,
     MultiheadAttention,
@@ -5404,8 +5406,8 @@ def test_fp8_dpa_no_grad_preserves_bwd_scale_update(
                 out = dpa_grad(q, k, v)
                 assert not FP8GlobalStateManager.quantization_state.is_first_fp8_module
             out.backward(do)
-            bwd_scales = dpa_grad.fp8_meta["scaling_bwd"].scale
-            assert torch.any(bwd_scales > 100.0)
+            dp_scale = float(dpa_grad.quantizers["scaling_bwd"][META_DP].scale.item())
+            assert dp_scale > 100.0, dp_scale
 
         assert _rel_l2(q.grad, qf.grad.transpose(1, 2)) < 0.15
         assert _rel_l2(k.grad, kf.grad.transpose(1, 2)) < 0.15
@@ -5457,7 +5459,205 @@ def test_fp8_transformer_layer_dpa_scale_update(recipe_cls, checkpoint_core_atte
             out = layer(x, checkpoint_core_attention=checkpoint_core_attention)
         out.backward(dy)
 
-    dpa_bwd_scales = layer.self_attention.core_attention.fp8_meta["scaling_bwd"].scale
-    assert not torch.all(dpa_bwd_scales == 1.0)
+    dp_scale = float(
+        layer.self_attention.core_attention.quantizers["scaling_bwd"][META_DP].scale.item()
+    )
+    assert dp_scale != 1.0, dp_scale
     assert torch.isfinite(out).all()
     assert x.grad is not None and torch.isfinite(x.grad).all() and x.grad.abs().max() > 0
+
+
+@pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
+def test_fp8_dpa_softmax_scales_multistream_and_cudagraph(monkeypatch):
+    """Verify _softmax_fp8_scales synchronizes across CUDA streams and supports CUDA graphs."""
+    from transformer_engine.pytorch.cpp_extensions.fused_attn import (
+        _SOFTMAX_FP8_SCALES_CACHE,
+        _softmax_fp8_scales,
+    )
+
+    batch_size, seq_len, num_heads, head_dim = 1, 256, 4, 64
+    fp8_recipe = recipe.DelayedScaling(
+        fp8_format=recipe.Format.E4M3,
+        amax_history_len=1,
+        amax_compute_algo="most_recent",
+        fp8_dpa=True,
+    )
+    config = ModelConfig(batch_size, seq_len, num_heads, head_dim, attn_mask_type="no_mask")
+    if not _fp8_dpa_fused_backend_supported(config, fp8_recipe, monkeypatch):
+        pytest.skip("FusedAttention FP8 backend is unavailable for DelayedScaling(E4M3)")
+
+    for var in ("NVTE_FLASH_ATTN", "NVTE_FUSED_ATTN", "NVTE_UNFUSED_ATTN"):
+        monkeypatch.delenv(var, raising=False)
+    _attention_backends["backend_selection_requires_update"] = True
+
+    torch.manual_seed(0)
+    dpa = DotProductAttention(
+        num_attention_heads=num_heads,
+        kv_channels=head_dim,
+        attention_dropout=0.0,
+        qkv_format="bshd",
+        attn_mask_type="no_mask",
+    ).cuda()
+    q_warm = torch.randn(
+        batch_size, seq_len, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    ).requires_grad_(True)
+    k_warm = torch.randn_like(q_warm, requires_grad=True)
+    v_warm = torch.randn_like(q_warm, requires_grad=True)
+    do_warm = torch.randn(
+        batch_size, seq_len, num_heads * head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    # Compile cuDNN execution plans before testing concurrent stream ordering.
+    with autocast(enabled=True, recipe=fp8_recipe):
+        out_warm = dpa(q_warm, k_warm, v_warm)
+    out_warm.backward(do_warm)
+    torch.cuda.synchronize()
+
+    qf = q_warm.detach().float().transpose(1, 2)
+    kf = k_warm.detach().float().transpose(1, 2)
+    vf = v_warm.detach().float().transpose(1, 2)
+    out_ref = torch.nn.functional.scaled_dot_product_attention(
+        qf, kf, vf, is_causal=False
+    ).transpose(1, 2)
+    s_quantizer = dpa.quantizers["scaling_fwd"][META_S]
+
+    stream_a = torch.cuda.Stream()
+    stream_b = torch.cuda.Stream()
+    stream_c = torch.cuda.Stream()
+    delay_lhs = torch.ones((4096, 4096), dtype=torch.float32, device="cuda")
+    delay_rhs = torch.ones_like(delay_lhs)
+    delay_out = torch.empty_like(delay_lhs)
+    stream_a.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream_a):
+        torch.mm(delay_lhs, delay_rhs, out=delay_out)
+    with torch.cuda.stream(stream_c):
+        _ = torch.ones((1,), dtype=torch.float32, device="cuda")
+
+    q_b = q_warm.detach().clone().requires_grad_(True)
+    k_b = k_warm.detach().clone().requires_grad_(True)
+    v_b = v_warm.detach().clone().requires_grad_(True)
+    do_b = do_warm.detach().clone()
+    # Order stream_b and stream_c after input preparation on current_stream, independent of stream_a.
+    stream_b.wait_stream(torch.cuda.current_stream())
+    stream_c.wait_stream(torch.cuda.current_stream())
+    torch.cuda.synchronize()
+
+    try:
+        _SOFTMAX_FP8_SCALES_CACHE.clear()
+        # Seed stream_a's caching-allocator free list with NaN blocks so an unsynchronized
+        # reader on stream_b observes NaN if it reads before stream_a's torch.full completes.
+        with torch.cuda.stream(stream_a):
+            poison = [
+                torch.full((1,), float("nan"), dtype=torch.float32, device="cuda") for _ in range(8)
+            ]
+        stream_a.synchronize()
+        del poison
+
+        graph_inflight = torch.cuda.CUDAGraph()
+
+        with torch.cuda.stream(stream_a):
+            for _ in range(48):
+                torch.mm(delay_lhs, delay_rhs, out=delay_out)
+            _ = _softmax_fp8_scales(q_warm, s_quantizer, 0.0, q_warm.device)
+
+        with torch.cuda.stream(stream_b):
+            scale_b, descale_b = _softmax_fp8_scales(q_b, s_quantizer, 0.0, q_b.device)
+            read_scale_b = scale_b.clone()
+            read_descale_b = descale_b.clone()
+            with autocast(enabled=True, recipe=fp8_recipe):
+                out_b = dpa(q_b, k_b, v_b)
+            out_b.backward(do_b)
+            out_b = out_b.reshape(batch_size, seq_len, num_heads, head_dim)
+
+        # Verify stream_a's fill event is still pending, then capture on stream_c without
+        # torch.cuda.graph.__enter__'s device-wide synchronize().
+        cache_entry = _SOFTMAX_FP8_SCALES_CACHE[(q_warm.device, 448.0)]
+        if len(cache_entry) >= 3:
+            assert cache_entry[2] is not None and not cache_entry[2].query()
+        with torch.cuda.stream(stream_c):
+            graph_inflight.capture_begin()
+            scale_c, descale_c = _softmax_fp8_scales(q_warm, s_quantizer, 0.0, q_warm.device)
+            prod_inflight = scale_c * descale_c
+            graph_inflight.capture_end()
+            graph_inflight.replay()
+
+        stream_a.synchronize()
+        stream_b.synchronize()
+        stream_c.synchronize()
+
+        assert float(read_scale_b.item()) == pytest.approx(448.0)
+        assert float(read_descale_b.item()) == pytest.approx(1.0 / 448.0)
+        assert torch.isfinite(out_b).all() and _rel_l2(out_b, out_ref) < 0.10
+        assert q_b.grad is not None and torch.isfinite(q_b.grad).all()
+        assert scale_c is not scale_b
+        assert float(prod_inflight.item()) == pytest.approx(1.0)
+
+        # Warm CUDA graph capture after ready_event has completed must reuse cached scales.
+        with torch.cuda.stream(stream_c):
+            _ = _softmax_fp8_scales(q_warm, s_quantizer, 0.0, q_warm.device)
+        graph_warm = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph_warm, stream=stream_c):
+            scale_w, descale_w = _softmax_fp8_scales(q_warm, s_quantizer, 0.0, q_warm.device)
+            prod_warm = scale_w * descale_w
+        with torch.cuda.stream(stream_c):
+            graph_warm.replay()
+        stream_c.synchronize()
+        assert scale_w is scale_b
+        assert float(prod_warm.item()) == pytest.approx(1.0)
+    finally:
+        _SOFTMAX_FP8_SCALES_CACHE.clear()
+
+
+@pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
+def test_fp8_dpa_reentrant_checkpoint_first_module_scale_update(monkeypatch):
+    """Verify reentrant checkpoint around first-module DPA updates both DPA and Linear scales."""
+    batch_size, seq_len, num_heads, head_dim = 1, 256, 4, 64
+    hidden_size = num_heads * head_dim
+    fp8_recipe = recipe.DelayedScaling(
+        fp8_format=recipe.Format.HYBRID,
+        amax_history_len=1,
+        amax_compute_algo="most_recent",
+        fp8_dpa=True,
+    )
+    config = ModelConfig(batch_size, seq_len, num_heads, head_dim, attn_mask_type="no_mask")
+    if not _fp8_dpa_fused_backend_supported(config, fp8_recipe, monkeypatch):
+        pytest.skip("FusedAttention FP8 backend is unavailable for DelayedScaling(HYBRID)")
+
+    for var in ("NVTE_FLASH_ATTN", "NVTE_FUSED_ATTN", "NVTE_UNFUSED_ATTN"):
+        monkeypatch.delenv(var, raising=False)
+    _attention_backends["backend_selection_requires_update"] = True
+
+    torch.manual_seed(0)
+    rng_tracker = CudaRNGStatesTracker()
+    rng_tracker.add("model-parallel-rng", 4321)
+    dpa = DotProductAttention(
+        num_attention_heads=num_heads,
+        kv_channels=head_dim,
+        attention_dropout=0.0,
+        qkv_format="bshd",
+        attn_mask_type="no_mask",
+    ).cuda()
+    proj = Linear(hidden_size, hidden_size, params_dtype=torch.bfloat16).cuda()
+    q = torch.randn(
+        batch_size, seq_len, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    ).requires_grad_(True)
+    k = torch.randn_like(q, requires_grad=True)
+    v = torch.randn_like(q, requires_grad=True)
+    dy = 1e-3 * torch.randn(batch_size, seq_len, hidden_size, device="cuda", dtype=torch.bfloat16)
+
+    with autocast(enabled=True, recipe=fp8_recipe):
+        attn_out = checkpoint(
+            dpa,
+            q,
+            k,
+            v,
+            use_reentrant=True,
+            get_rng_state_tracker=lambda: rng_tracker,
+        )
+        assert not FP8GlobalStateManager.quantization_state.is_first_fp8_module
+        out = proj(attn_out)
+    out.backward(dy)
+
+    dp_scale = float(dpa.quantizers["scaling_bwd"][META_DP].scale.item())
+    proj_bwd_scales = proj.fp8_meta["scaling_bwd"].scale
+    assert dp_scale > 100.0, dp_scale
+    assert torch.any(proj_bwd_scales > 100.0), proj_bwd_scales
