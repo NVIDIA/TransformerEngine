@@ -497,7 +497,11 @@ def moe_permute_mask_map_backward(
         num_tokens,
         num_experts,
         hidden_size,
-        fwd_permuted_probs if fwd_permuted_probs is not None and fwd_permuted_probs.numel() else None,
+        (
+            fwd_permuted_probs
+            if fwd_permuted_probs is not None and fwd_permuted_probs.numel()
+            else None
+        ),
     )
     if probs_grad is None:
         probs_grad = torch.empty(0, device=permuted_act_grad.device)

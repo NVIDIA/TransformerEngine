@@ -406,9 +406,7 @@ def _unpermute_kernel(
             # token sits in and must not contribute to its gradient.
             # Select, do not multiply: a padded row can carry an inf gradient and
             # inf * 0 is NaN.
-            fwd_prob = tl.load(
-                fwd_permuted_probs_ptr + src_row * stride_fwd_permuted_probs_token
-            )
+            fwd_prob = tl.load(fwd_permuted_probs_ptr + src_row * stride_fwd_permuted_probs_token)
             inp = tl.where(fwd_prob != 0.0, inp, 0.0)
         if WITH_MERGING_PROBS:
             merging_prob_off = (

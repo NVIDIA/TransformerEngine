@@ -2375,6 +2375,5 @@ def test_permute_with_probs_zero_prob_does_not_leak_gradient(torch_dtype, num_ex
     torch.testing.assert_close(inp.grad.float(), expected, rtol=0, atol=0)
 
 
-
 if __name__ == "__main__":
     test_benchmark_multiple_cases()
