@@ -378,6 +378,14 @@ scales), and E4M3 FP8 with 1x128 activation scales and 128x128 weight scales.
 Support depends on the GPU and cuDNN Frontend. Pre-swizzled MX and NV scales
 bind directly. Other supported scale layouts are converted when needed.
 
+To reuse buffers, pass a contiguous, 16-byte-aligned ``out`` with the result
+shape, dtype and device. The first return value is this tensor.
+An optional ``workspace`` supplies scratch space for plans that need it.
+Use a contiguous, 16-byte-aligned FP32 tensor on the input device. cuDNN
+uses only the required prefix. The output and this prefix must be disjoint
+from each other and from the inputs. Omit either buffer to let TE
+allocate it as needed.
+
 TE reuses validated operand geometry across allocations with matching tensor
 types, shapes, strides, dtypes, devices and base alignment. Dense inputs
 with non-unit inner strides, overlapping rows or unaligned rows

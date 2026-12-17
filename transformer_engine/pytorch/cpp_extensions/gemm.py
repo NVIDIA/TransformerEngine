@@ -245,6 +245,7 @@ def general_gemm(
     C: Optional[torch.Tensor] = None,
     *,
     batch_invariant: bool = False,
+    workspace: Optional[torch.Tensor] = None,
 ) -> Iterable[Optional[torch.Tensor]]:
     """Dispatch a GEMM, optionally selecting the cuDNN batch-invariant forward.
 
@@ -254,14 +255,17 @@ def general_gemm(
     With ``batch_invariant=True``, use layout ``TN`` and pass weight ``A[N,K]``,
     input ``B[...,K]``, and optional BF16 bias ``[N]`` on one CUDA device.
     Dense BF16 requires aligned, packed row- or column-major weights, viewable input
-    rows and local K and N divisible by eight. Input rows are aligned as needed. Block-scaled inputs
-    use TE's rowwise quantized storage and produce BF16 or FP16 without fused
+    rows and local K and N divisible by eight. Input rows are aligned as needed.
+    Block-scaled inputs use TE's rowwise quantized storage and produce BF16 or FP16 without fused
     bias. By default, block-scaled inputs with logical FP16 dtype produce FP16,
     and other block-scaled inputs produce BF16. The target GPU and cuDNN Frontend
     must support the selected format.
 
-    The first return value is ``B @ A.T + bias``. This low-level forward
-    relies on the calling layer for backward.
+    The first return value is ``B @ A.T + bias``. Pass a contiguous, 16-byte-aligned
+    ``out`` to write the result there. A plan that needs scratch space can use a
+    caller-supplied, contiguous, 16-byte-aligned FP32 ``workspace`` on the input device.
+    The output and used workspace prefix must be disjoint from each other and the inputs.
+    The calling layer supplies backward.
     """
 
     if batch_invariant:
@@ -269,8 +273,8 @@ def general_gemm(
             raise ValueError("Batch-invariant GEMM requires a linear forward (TN)")
         if quantization_params is not None:
             raise ValueError("Batch-invariant GEMM does not support output quantization")
-        if gelu or gelu_in is not None or out is not None or accumulate:
-            raise ValueError("Batch-invariant GEMM does not support GELU or output buffers")
+        if gelu or gelu_in is not None or accumulate:
+            raise ValueError("Batch-invariant GEMM does not support GELU or accumulation")
         if C is not None:
             raise ValueError("Batch-invariant GEMM does not support a separate C addend")
         if alpha != 1.0 or beta not in (0.0, None):
@@ -286,13 +290,20 @@ def general_gemm(
                 B = B.rowwise_sub_storage
             from ._batch_invariant_block_scaled import _batch_invariant_block_scaled_mm
 
-            return _batch_invariant_block_scaled_mm(B, A, out_dtype), None, None, None
+            return (
+                _batch_invariant_block_scaled_mm(B, A, out_dtype, out, workspace),
+                None,
+                None,
+                None,
+            )
         if out_dtype not in (None, torch.bfloat16):
             raise ValueError("Dense batch-invariant GEMM requires BF16 output")
         from ._batch_invariant_gemm import _batch_invariant_mm
 
-        return _batch_invariant_mm(B, A, bias), None, None, None
+        return _batch_invariant_mm(B, A, bias, out, workspace), None, None, None
 
+    if workspace is not None:
+        raise ValueError("Caller-supplied workspace requires batch_invariant=True")
     assert layout in ("TN", "NN", "NT"), f"GEMM layout {layout} not supported."
     if accumulate and C is not None:
         raise ValueError("Pass either accumulate=True or C, not both.")

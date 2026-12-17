@@ -26,16 +26,19 @@ from ._batch_invariant_gemm import (
     ALPHA_UID,
     cudnn,
     _binding_layout,
+    _check_disjoint,
     _LayoutCache,
     _execute_gemm,
     _finalize_graph,
     _graph_key,
     _on_input_device,
+    _output_matrix,
 )
 
 _SCALED_UIDS = (A_UID, B_UID, A_SCALE_UID, B_SCALE_UID, OUT_UID)
 _SCALED_ALPHA_UIDS = (*_SCALED_UIDS, ALPHA_UID)
 _direct_layouts = _LayoutCache()
+_unit_alphas = {}
 
 
 def _format(tensor):
@@ -66,6 +69,30 @@ def _nvfp4_alpha(inp, weight):
     max_b = 6 * (weight._nvfp4_e4m3_max or 448)
     product = (max_a if a is None else a) * (max_b if b is None else b)
     return (product * (1.0 / (max_a * max_b))).reshape(1)
+
+
+def _unit_alpha(device):
+    alpha = _unit_alphas.get(device)
+    if alpha is not None:
+        return alpha
+    if torch.cuda.is_current_stream_capturing():
+        return torch.ones(1, dtype=torch.float32, device=device)
+    # Finish the scalar upload before publishing it to other streams.
+    alpha = torch.ones(1, dtype=torch.float32, device="cpu").to(device)
+    return _unit_alphas.setdefault(device, alpha)
+
+
+def _storage_reads(inp, weight):
+    return tuple(
+        buf
+        for tensor in (inp, weight)
+        for buf in (
+            tensor._rowwise_data,
+            tensor._rowwise_scale_inv,
+            getattr(tensor, "_amax_rowwise", None),
+        )
+        if buf is not None
+    )
 
 
 def _direct_layout(tensor, fmt, shape, alignment):
@@ -133,7 +160,7 @@ def _operand(tensor, fmt, rows, k, *, weight):
 
 
 @cudnn.graph_cache(key_fn=_graph_key)
-def _build_block_scaled_graph(m, n, k, a_fmt, b_fmt, sa_stride, sb_stride, alpha, out_dtype):
+def _build_block_scaled_graph(m, n, k, a_fmt, b_fmt, sa_stride, sb_stride, out_dtype):
     dt = cudnn.data_type
     out_type = dt.BFLOAT16 if out_dtype == torch.bfloat16 else dt.HALF
     groupwise = a_fmt == "fp8_block"
@@ -170,8 +197,9 @@ def _build_block_scaled_graph(m, n, k, a_fmt, b_fmt, sa_stride, sb_stride, alpha
 
         a = dequantize(m, a_fmt, A_UID, A_SCALE_UID, sa_stride, False)
         b = dequantize(n, b_fmt, B_UID, B_SCALE_UID, sb_stride, True)
-        y = graph.matmul(A=a, B=b, compute_data_type=dt.FLOAT)
-        if alpha:
+        pdl = {"enable_pdl": True} if a_fmt != b_fmt else {}
+        y = graph.matmul(A=a, B=b, compute_data_type=dt.FLOAT, **pdl)
+        if b_fmt in ("mxfp4", "nvfp4"):
             factor = graph.tensor(dim=(1, 1, 1), stride=(1, 1, 1), data_type=dt.FLOAT).set_uid(
                 ALPHA_UID
             )
@@ -183,8 +211,30 @@ def _build_block_scaled_graph(m, n, k, a_fmt, b_fmt, sa_stride, sb_stride, alpha
 atexit.register(globals().pop, "_build_block_scaled_graph", None)
 
 
+def _quantized_gemm(a, b, sa, sb, alpha, out, geometry, a_fmt, b_fmt, workspace, reads):
+    """Execute the cuDNN graph with prepared data and scale buffers."""
+    m, n, k = geometry
+    graph, size = _build_block_scaled_graph(
+        m,
+        n,
+        k,
+        a_fmt,
+        b_fmt,
+        sa.stride() if a_fmt == "fp8_block" else None,
+        sb.stride() if a_fmt == "fp8_block" else None,
+        out.dtype,
+    )
+    if alpha is None and b_fmt in ("mxfp4", "nvfp4"):
+        alpha = _unit_alpha(out.device)
+    if alpha is None:
+        buffers, uids = (a, b, sa, sb, out), _SCALED_UIDS
+    else:
+        buffers, uids = (a, b, sa, sb, out, alpha), _SCALED_ALPHA_UIDS
+    _execute_gemm(graph, size, buffers, uids, out, workspace, reads)
+
+
 @_on_input_device
-def _batch_invariant_block_scaled_mm(inp, weight, out_dtype):
+def _batch_invariant_block_scaled_mm(inp, weight, out_dtype, out=None, workspace=None):
     """Apply a block-scaled TN projection while preserving leading input dimensions."""
     a_fmt, b_fmt = _format(inp), _format(weight)
     if inp._rowwise_data is None or weight._rowwise_data is None:
@@ -202,7 +252,8 @@ def _batch_invariant_block_scaled_mm(inp, weight, out_dtype):
         try:
             a_layout = _direct_layout(inp, a_fmt, shape, 16)
             b_layout = _direct_layout(weight, b_fmt, w_shape, 32 if a_fmt != b_fmt else 16)
-            key = (a_layout, b_layout, out_dtype)
+            out_layout = None if out is None else _binding_layout(out)
+            key = (a_layout, b_layout, out_dtype, out_layout)
             geometry = _direct_layouts.get(key)
         except (AttributeError, RuntimeError, TypeError):
             key = None
@@ -218,7 +269,13 @@ def _batch_invariant_block_scaled_mm(inp, weight, out_dtype):
             raise ValueError("Block-scaled batch-invariant output must be BF16 or FP16")
         m, (n, k) = math.prod(shape[:-1]), w_shape
         if min(m, n, k) == 0:
-            return torch.zeros((*shape[:-1], n), dtype=out_dtype, device=inp.device)
+            result_shape = (*shape[:-1], n)
+            if out is None:
+                return torch.zeros(result_shape, dtype=out_dtype, device=inp.device)
+            _output_matrix(out, result_shape, out_dtype, inp.device)
+            _check_disjoint(out, _storage_reads(inp, weight))
+            out.zero_()
+            return out
         if k % (128 if a_fmt == "fp8_block" else 32):
             raise ValueError("K must contain complete aligned blocks for block-scaled GEMM")
         a, sa = _operand(inp, a_fmt, m, k, weight=False)
@@ -230,23 +287,21 @@ def _batch_invariant_block_scaled_mm(inp, weight, out_dtype):
         sa, sb = inp._rowwise_scale_inv, weight._rowwise_scale_inv
 
     alpha = _nvfp4_alpha(inp, weight) if a_fmt == "nvfp4" else None
-    out = torch.empty((m, n), dtype=out_dtype, device=inp.device)
-    graph, size = _build_block_scaled_graph(
-        m,
-        n,
-        k,
-        a_fmt,
-        b_fmt,
-        sa.stride() if a_fmt == "fp8_block" else None,
-        sb.stride() if a_fmt == "fp8_block" else None,
-        alpha is not None,
-        out_dtype,
+    result = (
+        torch.empty((m, n), dtype=out_dtype, device=inp.device)
+        if out is None
+        else _output_matrix(out, (*shape[:-1], n), out_dtype, inp.device)
     )
-    if alpha is None:
-        buffers, uids = (a, b, sa, sb, out), _SCALED_UIDS
-    else:
-        buffers, uids = (a, b, sa, sb, out, alpha), _SCALED_ALPHA_UIDS
-    _execute_gemm(graph, size, buffers, uids, out)
+    reads = ()
+    if out is not None or workspace is not None:
+        # cuDNN checks the bound buffers. Include scales sliced, reordered or folded into alpha.
+        if sa is not inp._rowwise_scale_inv:
+            reads += (inp._rowwise_scale_inv,)
+        if sb is not weight._rowwise_scale_inv:
+            reads += (weight._rowwise_scale_inv,)
+        if a_fmt == "nvfp4":
+            reads += (inp._amax_rowwise, weight._amax_rowwise)
+    _quantized_gemm(a, b, sa, sb, alpha, result, (m, n, k), a_fmt, b_fmt, workspace, reads)
     # TE quantizers store packed data and pre-swizzled scales as byte tensors.
     if (
         key is not None
@@ -256,4 +311,6 @@ def _batch_invariant_block_scaled_mm(inp, weight, out_dtype):
         )
     ):
         _direct_layouts.remember(key, (m, n, k))
-    return out if len(shape) == 2 else out.view(*shape[:-1], n)
+    if out is not None:
+        return out
+    return result if len(shape) == 2 else result.view(*shape[:-1], n)

@@ -112,7 +112,9 @@ def test_general_gemm_rejects_layout(backend, operand, layout):
             error = backend.cudnnGraphNotSupportedError
             message = "compact row-major or column-major B"
     else:
-        message = "UID 7.*" + ("aligned pointer" if layout == "unaligned" else "shape and strides")
+        message = (
+            "UID 7.*aligned pointer" if layout == "unaligned" else "Bias must have unit stride"
+        )
     with pytest.raises(error, match=message):
         general_gemm(
             operands["weight"], operands["input"], bias=operands["bias"], batch_invariant=True
@@ -385,3 +387,81 @@ def test_general_gemm_shapes(backend, shape):
     y = general_gemm(w, x, bias=b, batch_invariant=True)[0]
     expected = F.linear(x.double(), w.double(), b.double())
     torch.testing.assert_close(y.double(), expected, rtol=0.005, atol=0.01)
+
+
+@pytest.mark.parametrize("shape", [(128,), (3, 128), (1, 3, 128), (0, 128), (3, 0)])
+def test_caller_output(backend, shape):
+    x = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    weight = torch.randn(64, shape[-1], dtype=x.dtype, device=x.device)
+    bias = torch.randn(64, dtype=x.dtype, device=x.device)
+    expected = general_gemm(weight, x, bias=bias, batch_invariant=True)[0]
+    out = torch.empty_like(expected)
+    actual = general_gemm(weight, x, bias=bias, out=out, batch_invariant=True)[0]
+    assert actual is out
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+
+def test_warm_output_alias(backend):
+    storage = torch.ones((8, 128), device="cuda", dtype=torch.bfloat16)
+    x, out = storage.chunk(2)
+    weight = torch.ones((128, 128), device=x.device, dtype=x.dtype)
+    assert general_gemm(weight, x, out=out, batch_invariant=True)[0] is out
+    assert torch.all(out == 128)
+    with pytest.raises(ValueError, match="disjoint"):
+        general_gemm(weight, x, out=x, batch_invariant=True)
+    # Normalization copies this activation. Its original storage still overlaps out.
+    with pytest.raises(ValueError, match="disjoint"):
+        general_gemm(weight, x[:1].expand_as(x), out=x, batch_invariant=True)
+    assert torch.all(x == 1)
+
+
+def test_caller_output_layout(backend):
+    x = torch.ones((4, 2, 128), device="cuda", dtype=torch.bfloat16)
+    w = torch.ones((64, 128), device=x.device, dtype=x.dtype)
+    out = torch.empty((4, 2, 64), device=x.device, dtype=x.dtype)
+    for invalid in (
+        out.float(),
+        out.cpu(),
+        out[:2],
+        out.transpose(0, 1).contiguous().transpose(0, 1),
+    ):
+        with pytest.raises(ValueError, match="out"):
+            general_gemm(w, x, out=invalid, batch_invariant=True)
+
+
+def test_workspace_prefix_and_cuda_graph(backend):
+    from transformer_engine.pytorch.cpp_extensions import _batch_invariant_gemm as gemm
+
+    x = torch.randn(37, 8192, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(128, 8192, device=x.device, dtype=x.dtype)
+    bias = torch.randn(128, device=x.device, dtype=x.dtype)
+    expected = general_gemm(weight, x, bias=bias, batch_invariant=True)[0]
+    _, size = gemm._build_dense_graph(
+        x.shape, x.stride(), weight.T.shape, weight.T.stride(), bias.shape, bias.stride()
+    )
+    scratch = torch.full((size // 4 + 8,), float("nan"), dtype=torch.float32, device=x.device)
+    out = torch.empty_like(expected)
+
+    def launch(workspace):
+        return general_gemm(
+            weight, x, bias=bias, out=out, workspace=workspace, batch_invariant=True
+        )[0]
+
+    if size:
+        with pytest.raises(ValueError, match="workspace"):
+            launch(scratch[:0])
+        with pytest.raises(ValueError, match="workspace"):
+            launch(scratch[1:])
+        storage = torch.zeros(
+            max(size, out.numel() * 2) // 4 + 4, dtype=torch.float32, device=x.device
+        )
+        alias = storage.view(x.dtype)[: out.numel()].view_as(out)
+        with pytest.raises(ValueError, match="disjoint"):
+            general_gemm(weight, x, bias=bias, out=alias, workspace=storage, batch_invariant=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        assert launch(scratch[4:]) is out
+    out.fill_(float("nan"))
+    graph.replay()
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+    assert torch.isnan(scratch[:4]).all() and torch.isnan(scratch[4 + size // 4 :]).all()

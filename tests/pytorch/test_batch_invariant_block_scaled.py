@@ -226,6 +226,60 @@ def test_block_scaled_cuda_graph_replay():
     assert not torch.equal(captured.view(torch.int16), before.view(torch.int16))
 
 
+@pytest.mark.parametrize("fmt", ["mxfp8", "groupwise", "mxfp4", "nvfp4", "mixed"])
+def test_scaled_caller_output_and_workspace(fmt):
+    x, w = operands(rows=64)
+    act_fmt, weight_fmt = ("mxfp8", "mxfp4") if fmt == "mixed" else (fmt, fmt)
+    a = quantizer(act_fmt)(x.reshape(2, 32, 256))
+    b = quantizer(weight_fmt, weight=True)(w)
+    expected = run(b, a, torch.float16)
+    out = torch.full_like(expected, float("nan"))
+    workspace = torch.empty(1 << 20, dtype=torch.float32, device=x.device)
+    actual, *_ = general_gemm(
+        b, a, out_dtype=torch.float16, out=out, workspace=workspace, batch_invariant=True
+    )
+    assert actual is out
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("source", ["data", "plain_scales", "amax"])
+def test_scaled_output_rejects_original_storage(source):
+    x, w = operands(rows=1)
+    fmt = "nvfp4" if source == "amax" else "mxfp8"
+    a, b = quantizer(fmt)(x), quantizer(fmt, weight=True)(w)
+    out = torch.empty_like(w[:1])
+    if source == "data":
+        out = b._rowwise_data.flatten()[:512].view(torch.bfloat16).view_as(out)
+    elif source == "plain_scales":
+        out = a._rowwise_scale_inv.flatten()[:512].view(torch.bfloat16).view_as(out)
+    else:
+        a._amax_rowwise = out.view(torch.float32).flatten()[:1].fill_(8)
+    before = out.view(torch.int16).clone()
+    with pytest.raises(ValueError, match="disjoint"):
+        general_gemm(b, a, out_dtype=out.dtype, out=out, batch_invariant=True)
+    assert torch.equal(out.view(torch.int16), before)
+
+
+def test_scaled_empty_product_preserves_caller_storage():
+    q = quantizer("mxfp8")
+
+    def empty(rows, scales):
+        data = torch.empty((rows, 0), device="cuda", dtype=torch.uint8)
+        return q.create_tensor_from_data(data, scales, torch.bfloat16)
+
+    out = torch.ones((2, 8), device="cuda", dtype=torch.bfloat16)
+    row_scales = torch.empty((128, 0), device="cuda", dtype=torch.uint8)
+    a, b = empty(2, row_scales), empty(8, row_scales)
+    actual, *_ = general_gemm(b, a, out=out, batch_invariant=True)
+    assert actual is out
+    assert torch.count_nonzero(out) == 0
+    out.fill_(1)
+    a._rowwise_scale_inv = out.view(torch.uint8)
+    with pytest.raises(ValueError, match="disjoint"):
+        general_gemm(b, a, out=out, batch_invariant=True)
+    assert torch.all(out == 1)
+
+
 @pytest.mark.parametrize("kind", ["module", "ops"])
 def test_linear_mxfp8_batch_invariant(kind):
     x, weight = operands()
@@ -279,3 +333,70 @@ def test_unsupported_block_scaled(case, message):
 
     with pytest.raises(ValueError, match=message):
         general_gemm(b, a, batch_invariant=True, **kwargs)
+
+
+@pytest.fixture(scope="module")
+def flashinfer_gemm():
+    gemm = pytest.importorskip("flashinfer.gemm")
+    yield gemm
+    # Release FlashInfer's compiled graphs before cuDNN shuts down.
+    clear_cache = getattr(getattr(gemm, "gemm_base", None), "clear_cudnn_graph_cache", None)
+    if clear_cache is not None:
+        clear_cache()
+
+
+@pytest.mark.parametrize(
+    "act_fmt,weight_fmt,api",
+    [
+        ("bf16", "bf16", "mm_bf16"),
+        ("mxfp8", "mxfp8", "mm_mxfp8"),
+        ("mxfp8", "mxfp4", "mm_mxfp8_mxfp4"),
+        ("mxfp4", "mxfp4", "mm_fp4"),
+        ("nvfp4", "nvfp4", "mm_fp4"),
+        ("groupwise", "groupwise", "gemm_fp8_nt_groupwise"),
+    ],
+)
+def test_matches_flashinfer_batch_invariant(flashinfer_gemm, act_fmt, weight_fmt, api):
+    """Compare one set of operand and scale bytes through both public forwards."""
+    import inspect
+
+    reference = getattr(flashinfer_gemm, api, None)
+    if reference is None or "batch_invariant" not in inspect.signature(reference).parameters:
+        pytest.skip(f"Requires FlashInfer {api} with batch-invariant support")
+
+    x, w = operands(rows=256 if act_fmt == "mxfp4" else 65)
+    opts = {"out_dtype": torch.bfloat16, "batch_invariant": True}
+    if act_fmt == "bf16":
+        bias = w[:, 0].contiguous()
+        expected = reference(x, w.T, bias=bias, backend="auto", **opts)
+        actual = general_gemm(w, x, bias=bias, **opts)[0]
+    else:
+        a = quantizer(act_fmt, swizzled=act_fmt != "groupwise")(x)
+        b = quantizer(weight_fmt, weight=True, swizzled=weight_fmt != "groupwise")(w)
+        av, bv = a._rowwise_data, b._rowwise_data
+        sa, sb = a._rowwise_scale_inv, b._rowwise_scale_inv
+        if act_fmt in ("mxfp8", "groupwise"):
+            av = av.view(torch.float8_e4m3fn)
+        if weight_fmt in ("mxfp8", "groupwise"):
+            bv = bv.view(torch.float8_e4m3fn)
+        if act_fmt == "groupwise":
+            # FlashInfer's NT operator takes row-major weights and K-major scale matrices.
+            m, k = x.shape
+            sa = sa[: k // 128, :m].T.contiguous()
+            sb = sb[: (w.size(0) + 127) // 128, : k // 128].contiguous()
+            expected = reference(av, bv, sa, sb, scale_major_mode="K", backend="auto", **opts)
+        else:
+            args = (av, bv.T, sa.view(torch.uint8), sb.view(torch.uint8))
+            if api == "mm_fp4":
+                nvfp4 = act_fmt == "nvfp4"
+                opts_fp4 = {"block_size": 16 if nvfp4 else 32, "use_nvfp4": nvfp4}
+                if nvfp4:
+                    limit = (6 * (a._nvfp4_e4m3_max or 448)) * (6 * (b._nvfp4_e4m3_max or 448))
+                    opts_fp4["alpha"] = (a._amax_rowwise * b._amax_rowwise) * (1.0 / limit)
+                expected = reference(*args, backend="auto", **opts_fp4, **opts)
+            elif api == "mm_mxfp8":
+                expected = reference(*args, backend="auto", **opts)
+            else:
+                expected = reference(*args, **opts)
+        actual = general_gemm(b, a, **opts)[0]
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
