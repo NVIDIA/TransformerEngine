@@ -14,7 +14,6 @@ from torch.nn import functional as F
 
 import transformer_engine.pytorch as te
 from transformer_engine.pytorch.cpp_extensions import general_gemm
-from transformer_engine.pytorch.cpp_extensions._batch_invariant_gemm import _compiled_plan
 
 
 @pytest.fixture
@@ -29,6 +28,27 @@ def backend():
     ):
         pytest.skip("Requires a supported Blackwell GPU")
     return cudnn
+
+
+@pytest.fixture
+def dense_graph_builds(backend, monkeypatch):
+    from transformer_engine.pytorch.cpp_extensions import _batch_invariant_gemm as gemm
+
+    # Use two real shapes to exercise eviction from the public cuDNN cache.
+    uncached = gemm._build_dense_graph.__wrapped__
+    monkeypatch.setattr(
+        gemm, "_build_dense_graph", backend.graph_cache(gemm._graph_key, maxsize=1)(uncached)
+    )
+    builds = []
+    build_plans = backend.pygraph.build_plans
+
+    def record_build(graph, *args, **kwargs):
+        result = build_plans(graph, *args, **kwargs)
+        builds.append(id(graph))
+        return result
+
+    monkeypatch.setattr(backend.pygraph, "build_plans", record_build)
+    return builds
 
 
 @pytest.mark.parametrize("layout", ["contiguous", "column_major_weight", "padded_input"])
@@ -91,34 +111,32 @@ def test_general_gemm_rejects_layout(backend, operand, layout):
     error = ValueError
     message = "input"
     if operand == "input" and layout == "unaligned":
-        message = "UID 1.*aligned pointer"
+        message = "UID 0.*aligned pointer"
     elif operand == "weight":
         if layout == "unaligned":
-            message = "UID 2.*aligned pointer"
+            message = "UID 1.*aligned pointer"
         else:
             error = backend.cudnnGraphNotSupportedError
             message = "compact row-major or column-major B"
     elif operand == "bias":
-        message = "UID 3.*" + ("aligned pointer" if layout == "unaligned" else "shape and strides")
+        message = "UID 7.*" + ("aligned pointer" if layout == "unaligned" else "shape and strides")
     with pytest.raises(error, match=message):
         general_gemm(
             operands["weight"], operands["input"], bias=operands["bias"], batch_invariant=True
         )
 
 
-def test_dense_plan_reuse_for_exact_rows(backend):
+def test_dense_plan_reuse_for_exact_rows(dense_graph_builds):
     x = torch.randn(66, 128, dtype=torch.bfloat16, device="cuda")
     w = torch.randn(64, 128, dtype=x.dtype, device=x.device)
     bias = torch.randn(64, dtype=x.dtype, device=x.device)
-    _compiled_plan.cache_clear()
     full = general_gemm(w, x, bias=bias, batch_invariant=True)[0]
     for _ in range(2):
         y = general_gemm(w, x[:65], bias=bias, batch_invariant=True)[0]
         assert y.shape == (65, 64)
         assert y.untyped_storage().nbytes() == y.numel() * y.element_size()
         assert torch.equal(y.view(torch.int16), full[:65].view(torch.int16))
-    cache = _compiled_plan.cache_info()
-    assert (cache.misses, cache.hits) == (2, 1)
+    assert len(dense_graph_builds) == 2
 
 
 @pytest.mark.parametrize("scaled", [False, True], ids=["bf16", "mxfp8"])
@@ -144,7 +162,6 @@ def test_plan_uses_operand_device(backend, scaled):
                 x, w = q(x), q(w)
             operands.append((x, w, expected))
 
-    _compiled_plan.cache_clear()
     for _ in range(2):
         for other_device, (x, w, expected) in zip(reversed(devices), operands):
             with torch.cuda.device(other_device):
@@ -152,8 +169,6 @@ def test_plan_uses_operand_device(backend, scaled):
                 assert torch.cuda.current_device() == other_device
                 assert y.device == expected.device
                 assert torch.equal(y.view(torch.int16), expected.view(torch.int16))
-    cache = _compiled_plan.cache_info()
-    assert (cache.misses, cache.hits) == (2, 2)
 
 
 def test_general_gemm_requires_viewable_input(backend):
@@ -223,11 +238,10 @@ def test_current_stream_on_cached_plan(backend):
             assert torch.equal(out, torch.full_like(out, value * 128))
 
 
-def test_cached_plan_on_two_threads(backend):
+def test_cached_plan_on_two_threads(dense_graph_builds):
     device = torch.device("cuda", torch.cuda.current_device())
     x = torch.ones(32, 128, dtype=torch.bfloat16, device=device)
     w = torch.ones(64, 128, dtype=x.dtype, device=device)
-    _compiled_plan.cache_clear()
     general_gemm(w, x, batch_invariant=True)
     torch.cuda.current_stream().synchronize()
     ready = Barrier(2)
@@ -247,11 +261,10 @@ def test_cached_plan_on_two_threads(backend):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(worker, (2, -3)))
-    cache = _compiled_plan.cache_info()
-    assert (cache.misses, cache.hits) == (1, 32)
+    assert len(dense_graph_builds) == 1
 
 
-def test_cuda_graph_replay_after_plan_cache_clear(backend):
+def test_cuda_graph_replay_after_plan_eviction(dense_graph_builds):
     x = torch.randn(3, 128, device="cuda", dtype=torch.bfloat16)
     w = torch.randn(64, 128, device=x.device, dtype=x.dtype)
     bias = torch.randn(64, device=x.device, dtype=x.dtype)
@@ -260,18 +273,19 @@ def test_cuda_graph_replay_after_plan_cache_clear(backend):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         out.copy_(general_gemm(w, x, bias=bias, batch_invariant=True)[0])
-    _compiled_plan.cache_clear()
+    general_gemm(w, x[:2], bias=bias, batch_invariant=True)
+    assert len(dense_graph_builds) == 2
     gc.collect()
-    assert _compiled_plan.cache_info().currsize == 0
     x.neg_()
     graph.replay()
     assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+    general_gemm(w, x, bias=bias, batch_invariant=True)
+    assert len(dense_graph_builds) == 3
 
 
-def test_cold_cuda_graph_capture_requires_warmup(backend):
+def test_cold_cuda_graph_capture_requires_warmup(dense_graph_builds):
     x = torch.ones(3, 128, device="cuda", dtype=torch.bfloat16)
     w = torch.ones(64, 128, device=x.device, dtype=x.dtype)
-    _compiled_plan.cache_clear()
     with torch.cuda.graph(torch.cuda.CUDAGraph()):
         with pytest.raises(RuntimeError, match="Warm up batch-invariant GEMM"):
             general_gemm(w, x, batch_invariant=True)

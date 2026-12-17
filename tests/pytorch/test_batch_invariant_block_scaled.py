@@ -10,7 +10,6 @@ import torch
 import transformer_engine.pytorch as te
 from transformer_engine.common.recipe import MXFP8BlockScaling
 from transformer_engine.pytorch.cpp_extensions import general_gemm
-from transformer_engine.pytorch.cpp_extensions._batch_invariant_gemm import _compiled_plan
 from transformer_engine.pytorch.tensor.mxfp4_tensor import MXFP4Quantizer
 
 
@@ -25,6 +24,7 @@ def backend():
         (10, 7),
     ):
         pytest.skip("Requires Blackwell batch-invariant GEMM support")
+    return cudnn
 
 
 def quantizer(fmt, *, weight=False, swizzled=False):
@@ -94,23 +94,25 @@ def test_block_scaled_batch_invariance(act_fmt, weight_fmt, dtype):
 
 
 @pytest.mark.parametrize("fmt", ["mxfp8", "mxfp4", "nvfp4"])
-def test_swizzled_scales_and_plan_reuse(fmt):
+def test_swizzled_scales_and_plan_reuse(fmt, backend, monkeypatch):
     x, weight = operands()
     a = quantizer(fmt, swizzled=True)
     b = quantizer(fmt, weight=True, swizzled=True)(weight)
     short, long = (288, 320) if fmt == "mxfp4" else (65, 66)
     plain = run(quantizer(fmt, weight=True)(weight), quantizer(fmt)(x[:long]), torch.bfloat16)
-    _compiled_plan.cache_clear()
     y_short = run(b, a(x[:short]), torch.bfloat16)
     a_long = a(x[:long])
     assert a_long._with_gemm_swizzled_scales and b._with_gemm_swizzled_scales
     y_long = run(b, a_long, torch.bfloat16)
     assert torch.equal(y_short.view(torch.int16), plain[:short].view(torch.int16))
     assert torch.equal(y_long.view(torch.int16), plain.view(torch.int16))
+
+    def unexpected_build(*args, **kwargs):
+        pytest.fail("Rebuilding the graph for a change to scale values")
+
+    monkeypatch.setattr(backend.pygraph, "build_plans", unexpected_build)
     a.update_quantized(2 * x[:long], a_long)
     changed = run(b, a_long, torch.bfloat16)
-    cache = _compiled_plan.cache_info()
-    assert (cache.misses, cache.hits) == (2, 1)
     assert torch.equal(changed.view(torch.int16), (2 * plain).view(torch.int16))
 
 

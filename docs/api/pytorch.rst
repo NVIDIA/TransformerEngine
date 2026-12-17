@@ -378,8 +378,10 @@ scales), and E4M3 FP8 with 1x128 activation scales and 128x128 weight scales.
 Support depends on the GPU and cuDNN Frontend. Pre-swizzled MX and NV scales
 bind directly. Other supported scale layouts are converted when needed.
 
-Both paths use the input's exact row count. Calls with the same geometry and
-format reuse a plan on the same GPU across PyTorch streams and threads.
+Both paths use the input's exact row count. cuDNN Frontend's graph cache
+reuses plans for the same GPU, geometry and format across PyTorch streams
+and threads. On a cache miss, TE requests a batch-invariant plan using cuDNN's
+A and fallback heuristics. Each call binds its current tensors by UID.
 Warm up each shape before CUDA Graph capture. TE retains captured plans for
 the life of the process so that replay remains valid after cache eviction.
 

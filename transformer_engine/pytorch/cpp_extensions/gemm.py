@@ -13,8 +13,6 @@ import warnings
 import torch
 import transformer_engine_torch as tex
 from transformer_engine.pytorch.device import te_device_type
-from ._batch_invariant_gemm import _batch_invariant_mm
-from ._batch_invariant_block_scaled import _batch_invariant_block_scaled_mm
 from ..constants import TE_DType, DType
 from ..utils import (
     get_cached_ones_tensor,
@@ -287,11 +285,15 @@ def general_gemm(
                 A = A.rowwise_sub_storage
             if isinstance(B, HybridQuantizedTensorStorage):
                 B = B.rowwise_sub_storage
-            return _batch_invariant_block_scaled_mm(A, B, out_dtype), None, None, None
+            from ._batch_invariant_block_scaled import _batch_invariant_block_scaled_mm
+
+            return _batch_invariant_block_scaled_mm(B, A, out_dtype), None, None, None
         if out_dtype not in (None, torch.bfloat16):
             raise ValueError("Dense batch-invariant GEMM requires BF16 output")
         if B.ndim < 1 or A.ndim != 2 or B.shape[-1] != A.shape[1]:
             raise ValueError("Expected input [..., K] and weight [N, K]")
+        from ._batch_invariant_gemm import _batch_invariant_mm
+
         if B.ndim == 2:
             return _batch_invariant_mm(B, A.T, bias), None, None, None
         rows = math.prod(B.shape[:-1])

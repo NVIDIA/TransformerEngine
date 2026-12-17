@@ -4,6 +4,7 @@
 
 """Batch-invariant GEMM for TE block-scaled rowwise operands."""
 
+import atexit
 import math
 
 import torch
@@ -16,7 +17,22 @@ from ..tensor.storage import (
     NVFP4TensorStorage,
 )
 from ..utils import round_up_to_nearest_multiple as round_up
-from ._batch_invariant_gemm import _execute_gemm
+from ._batch_invariant_gemm import (
+    A_UID,
+    B_UID,
+    A_SCALE_UID,
+    B_SCALE_UID,
+    OUT_UID,
+    ALPHA_UID,
+    cudnn,
+    _execute_gemm,
+    _finalize_graph,
+    _graph_key,
+    _on_input_device,
+)
+
+_SCALED_UIDS = (A_UID, B_UID, A_SCALE_UID, B_SCALE_UID, OUT_UID)
+_SCALED_ALPHA_UIDS = (*_SCALED_UIDS, ALPHA_UID)
 
 
 def _format(tensor):
@@ -91,50 +107,59 @@ def _operand(tensor, fmt, rows, k, *, weight):
     return data, scales
 
 
-def _describe_block_scaled(
-    cudnn, graph, out_type, m, n, k, a_fmt, b_fmt, sa_stride, sb_stride, alpha
-):
+@cudnn.graph_cache(key_fn=_graph_key)
+def _build_block_scaled_graph(m, n, k, a_fmt, b_fmt, sa_stride, sb_stride, alpha, out_dtype):
     dt = cudnn.data_type
+    out_type = dt.BFLOAT16 if out_dtype == torch.bfloat16 else dt.HALF
     groupwise = a_fmt == "fp8_block"
     block = 128 if groupwise else 16 if a_fmt == "nvfp4" else 32
+    with cudnn.graph(handle=None, io_data_type=out_type) as (graph, _):
 
-    def dequantize(rows, fmt, uid, scale_stride, transpose):
-        qtype = dt.FP4_E2M1 if fmt in ("nvfp4", "mxfp4") else dt.FP8_E4M3
-        data = graph.tensor(
-            dim=(k, rows) if transpose else (rows, k),
-            stride=(1, k) if transpose else (k, 1),
-            data_type=qtype,
-        ).set_uid(uid)
-        row_group = 128 if groupwise and transpose else 1
-        if groupwise:
-            shape = ((rows + row_group - 1) // row_group, k // block)
-            kwargs = {"data_type": dt.FLOAT}
-        else:
-            shape = (round_up(rows, 128), round_up(k // block, 4))
-            kwargs = {
-                "data_type": dt.FP8_E4M3 if fmt == "nvfp4" else dt.FP8_E8M0,
-                "reordering_type": cudnn.tensor_reordering.F8_128x4,
-            }
-            scale_stride = (1, shape[1]) if transpose else (shape[1], 1)
-        scale = graph.tensor(
-            dim=shape[::-1] if transpose else shape, stride=scale_stride, **kwargs
-        ).set_uid(uid + 2)
-        return graph.block_scale_dequantize(
-            input=data,
-            descale=scale,
-            block_size=[block, row_group] if transpose else [row_group, block],
-        ).set_data_type(dt.FLOAT)
+        def dequantize(rows, fmt, uid, scale_uid, scale_stride, transpose):
+            qtype = dt.FP4_E2M1 if fmt in ("nvfp4", "mxfp4") else dt.FP8_E4M3
+            data = graph.tensor(
+                dim=(1, k, rows) if transpose else (1, rows, k),
+                stride=(rows * k, 1, k) if transpose else (rows * k, k, 1),
+                data_type=qtype,
+            ).set_uid(uid)
+            row_group = 128 if groupwise and transpose else 1
+            if groupwise:
+                shape = ((rows + row_group - 1) // row_group, k // block)
+                kwargs = {"data_type": dt.FLOAT}
+            else:
+                shape = (round_up(rows, 128), round_up(k // block, 4))
+                kwargs = {
+                    "data_type": dt.FP8_E4M3 if fmt == "nvfp4" else dt.FP8_E8M0,
+                    "reordering_type": cudnn.tensor_reordering.F8_128x4,
+                }
+                scale_stride = (1, shape[1]) if transpose else (shape[1], 1)
+            dims = shape[::-1] if transpose else shape
+            scale = graph.tensor(
+                dim=(1, *dims), stride=(shape[0] * shape[1], *scale_stride), **kwargs
+            ).set_uid(scale_uid)
+            return graph.block_scale_dequantize(
+                input=data,
+                descale=scale,
+                block_size=[block, row_group] if transpose else [row_group, block],
+            ).set_data_type(dt.FLOAT)
 
-    a = dequantize(m, a_fmt, 1, sa_stride, False)
-    b = dequantize(n, b_fmt, 2, sb_stride, True)
-    y = graph.matmul(A=a, B=b)
-    if alpha:
-        factor = graph.tensor(dim=(1,), stride=(1,), data_type=dt.FLOAT).set_uid(5)
-        y = graph.mul(a=y.set_data_type(dt.FLOAT), b=factor)
-    y.set_output(True).set_data_type(out_type).set_uid(6)
+        a = dequantize(m, a_fmt, A_UID, A_SCALE_UID, sa_stride, False)
+        b = dequantize(n, b_fmt, B_UID, B_SCALE_UID, sb_stride, True)
+        y = graph.matmul(A=a, B=b, compute_data_type=dt.FLOAT)
+        if alpha:
+            factor = graph.tensor(dim=(1, 1, 1), stride=(1, 1, 1), data_type=dt.FLOAT).set_uid(
+                ALPHA_UID
+            )
+            y = graph.mul(a=y.set_data_type(dt.FLOAT), b=factor)
+        y.set_output(True).set_data_type(out_type).set_uid(OUT_UID)
+        return _finalize_graph(graph)
 
 
-def _batch_invariant_block_scaled_mm(weight, inp, out_dtype):
+atexit.register(globals().pop, "_build_block_scaled_graph", None)
+
+
+@_on_input_device
+def _batch_invariant_block_scaled_mm(inp, weight, out_dtype):
     """Apply a block-scaled TN projection while preserving leading input dimensions."""
     a_fmt, b_fmt = _format(inp), _format(weight)
     if a_fmt != b_fmt and (a_fmt, b_fmt) != ("mxfp8", "mxfp4"):
@@ -160,7 +185,7 @@ def _batch_invariant_block_scaled_mm(weight, inp, out_dtype):
     b, sb = _operand(weight, b_fmt, n, k, weight=True)
     alpha = _nvfp4_alpha(inp, weight) if a_fmt == "nvfp4" else None
     out = torch.empty((m, n), dtype=out_dtype, device=inp.device)
-    args = (
+    graph, size = _build_block_scaled_graph(
         m,
         n,
         k,
@@ -169,10 +194,11 @@ def _batch_invariant_block_scaled_mm(weight, inp, out_dtype):
         sa.stride() if a_fmt == "fp8_block" else None,
         sb.stride() if a_fmt == "fp8_block" else None,
         alpha is not None,
+        out_dtype,
     )
     if alpha is None:
-        buffers, uids = (a, b, sa, sb, out), (1, 2, 3, 4, 6)
+        buffers, uids = (a, b, sa, sb, out), _SCALED_UIDS
     else:
-        buffers, uids = (a, b, sa, sb, alpha, out), (1, 2, 3, 4, 5, 6)
-    _execute_gemm(_describe_block_scaled, args, buffers, uids)
+        buffers, uids = (a, b, sa, sb, out, alpha), _SCALED_ALPHA_UIDS
+    _execute_gemm(graph, size, buffers, uids, out)
     return out if len(shape) == 2 else out.view(*shape[:-1], n)
