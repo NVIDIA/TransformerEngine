@@ -5,6 +5,7 @@
 """Forward-only BF16 GEMM using cuDNN's batch-invariant numerical note."""
 
 import atexit
+import math
 from functools import wraps
 from typing import Optional
 
@@ -89,28 +90,37 @@ atexit.register(_captured_graphs.clear)
 
 @_on_input_device
 def _batch_invariant_mm(
-    a: torch.Tensor, b: torch.Tensor, bias: Optional[torch.Tensor]
+    inp: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
 ) -> torch.Tensor:
-    """Compute BF16 [M,K] @ [K,N], with an optional column bias."""
-    if not a.is_cuda or b.device != a.device or a.dtype != torch.bfloat16 or b.dtype != a.dtype:
-        raise ValueError("Expected BF16 operands on one CUDA device")
-    m, k = a.shape
-    n = b.shape[1]
-    if bias is not None and (
-        bias.shape != (n,) or bias.dtype != a.dtype or bias.device != a.device
-    ):
+    """Apply a BF16 projection to the final input dimension."""
+    shape, w_shape = inp.shape, weight.shape
+    if not shape or len(w_shape) != 2 or shape[-1] != w_shape[1]:
+        raise ValueError("Expected input [..., K] and weight [N, K]")
+    if not inp.is_cuda or inp.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        raise ValueError("Expected BF16 input and weight")
+    n, k = w_shape
+    m = shape[0] if len(shape) == 2 else math.prod(shape[:-1])
+    a = inp if len(shape) == 2 else inp.view(m, k)
+    if bias is not None and (bias.shape != (n,) or bias.dtype != torch.bfloat16):
         raise ValueError("Expected a BF16 column bias on the input device")
-    if min(m, k, n) == 0:
+    if m == 0 or k == 0 or n == 0:
+        # Empty products bypass cuDNN's binding checks.
+        if weight.device != inp.device:
+            raise ValueError("Expected BF16 operands on one CUDA device")
+        if bias is not None and bias.device != inp.device:
+            raise ValueError("Expected a BF16 column bias on the input device")
         if k % 8 or n % 8:
             raise ValueError("Batch-invariant BF16 GEMM requires K and N divisible by eight")
         if bias is None:
-            return a.new_zeros((m, n))
-        return bias.detach().expand(m, n).clone()
+            return inp.new_zeros((*shape[:-1], n))
+        return bias.detach().expand(*shape[:-1], n).clone()
 
+    b = weight.T
     out = a.new_empty((m, n))
     if bias is None:
         buffers, uids = (a, b, out), _DENSE_UIDS
     else:
         buffers, uids = (a, b, out, bias), _BIASED_UIDS
     graph, size = _build_dense_graph(m, k, n, a.stride(), b.stride(), bias is not None)
-    return _execute_gemm(graph, size, buffers, uids, out)
+    _execute_gemm(graph, size, buffers, uids, out)
+    return out if len(shape) == 2 else out.view(*shape[:-1], n)

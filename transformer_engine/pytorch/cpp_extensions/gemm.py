@@ -5,7 +5,6 @@
 """Python interface for GEMM extensions"""
 
 from typing import Iterable, Literal, Optional, Tuple, Union, List
-import math
 import itertools
 import os
 import functools
@@ -290,15 +289,9 @@ def general_gemm(
             return _batch_invariant_block_scaled_mm(B, A, out_dtype), None, None, None
         if out_dtype not in (None, torch.bfloat16):
             raise ValueError("Dense batch-invariant GEMM requires BF16 output")
-        if B.ndim < 1 or A.ndim != 2 or B.shape[-1] != A.shape[1]:
-            raise ValueError("Expected input [..., K] and weight [N, K]")
         from ._batch_invariant_gemm import _batch_invariant_mm
 
-        if B.ndim == 2:
-            return _batch_invariant_mm(B, A.T, bias), None, None, None
-        rows = math.prod(B.shape[:-1])
-        y = _batch_invariant_mm(B.view(rows, B.shape[-1]), A.T, bias)
-        return y.view(*B.shape[:-1], A.shape[0]), None, None, None
+        return _batch_invariant_mm(B, A, bias), None, None, None
 
     assert layout in ("TN", "NN", "NT"), f"GEMM layout {layout} not supported."
     if accumulate and C is not None:

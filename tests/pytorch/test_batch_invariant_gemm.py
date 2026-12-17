@@ -126,6 +126,27 @@ def test_general_gemm_rejects_layout(backend, operand, layout):
         )
 
 
+@pytest.mark.parametrize("rows", [7, 0], ids=["warm", "empty"])
+@pytest.mark.parametrize("operand,uid", [("weight", 1), ("bias", 7)])
+@pytest.mark.parametrize("mismatch", ["dtype", "device"])
+def test_dense_operand_binding(backend, rows, operand, uid, mismatch):
+    x = torch.empty((rows, 128), dtype=torch.bfloat16, device="cuda")
+    w = torch.empty((64, 128), dtype=x.dtype, device=x.device)
+    b = torch.empty(64, dtype=x.dtype, device=x.device)
+    if rows:
+        general_gemm(w, x, bias=b, batch_invariant=True)
+    changed = w if operand == "weight" else b
+    changed = changed.to(torch.float16) if mismatch == "dtype" else changed.cpu()
+    message = f"UID {uid}.*device" if rows and mismatch == "device" else "BF16"
+    with pytest.raises(ValueError, match=message):
+        general_gemm(
+            changed if operand == "weight" else w,
+            x,
+            bias=changed if operand == "bias" else b,
+            batch_invariant=True,
+        )
+
+
 def test_dense_plan_reuse_for_exact_rows(dense_graph_builds):
     x = torch.randn(66, 128, dtype=torch.bfloat16, device="cuda")
     w = torch.randn(64, 128, dtype=x.dtype, device=x.device)
