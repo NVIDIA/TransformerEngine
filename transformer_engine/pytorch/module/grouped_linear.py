@@ -71,9 +71,7 @@ from ..tensor import (
     Float8Quantizer,
     HybridQuantizer,
     IdentityQuantizer,
-    MXFP4TensorStorage,
     MXFP8Quantizer,
-    NVFP4TensorStorage,
 )
 from ..quantized_tensor import (
     QuantizedTensorStorage,
@@ -248,7 +246,6 @@ class GroupedLinearFwdArgs:
     wgrad_store: Optional[Any]
     cpu_offloading: bool
     is_grad_enabled: bool
-    frozen_fp4: bool
 
 
 @dataclass(slots=True)
@@ -276,7 +273,6 @@ class GroupedLinearBwdArgs:
     use_bias: bool = False
     requires_dgrad: bool = False
     weights_requires_grad: bool = False
-    frozen_fp4: bool = False
 
     activation_dtype: Optional[torch.dtype] = None
     fp8: bool = False
@@ -400,6 +396,14 @@ def _grouped_linear_forward_impl(
     # Initialize weights
     weights_fp8: list
     new_workspaces = [None] * num_gemms
+
+    # Debug mode assumes weights are in high precision if not using quantized compute.
+    if not fp8 and debug:
+        weights = [
+            w.dequantize() if isinstance(w, QuantizedTensorStorage) else w
+            for w in weights
+        ]
+
     if fp8 or debug:
         weights_fp8 = []
         update_ws = args.is_first_microbatch is None or args.is_first_microbatch
@@ -414,12 +418,10 @@ def _grouped_linear_forward_impl(
                 cache=args.cache_weight and not is_dist_weight,
             )
             weights_fp8.append(weight_fp8)
-    elif args.frozen_fp4:
+    else:
         weights_fp8 = [
             _GroupedLinear._maybe_dequantize(weight, activation_dtype) for weight in weights
         ]
-    else:
-        weights_fp8 = [cast_if_needed(weight, activation_dtype) for weight in weights]
 
     # Initialize biases
     bias_dtype = activation_dtype
@@ -488,9 +490,10 @@ def _grouped_linear_forward_impl(
             weights_fp8 = [None] * num_gemms
             saved_weights = args.weights
         elif not args.input_requires_grad:
+            # If no dgrad is needed, then weights_fp8 is not used in bwd
             weights_fp8 = [None] * num_gemms
-        elif args.frozen_fp4:
-            # Save packed FP4 weights and dequantize them again for dgrad in backward.
+        elif not fp8 and not debug:
+            # Save the original weights; backward dequantizes quantized ones again for dgrad.
             weights_fp8 = weights
         tensors_to_save = (*inputmats, *weights_fp8, *saved_weights, *biases)
 
@@ -518,7 +521,6 @@ def _grouped_linear_setup_ctx(
     bwd_args.use_bias = fwd_args.use_bias
     bwd_args.requires_dgrad = fwd_args.input_requires_grad
     bwd_args.weights_requires_grad = fwd_args.weights_requires_grad
-    bwd_args.frozen_fp4 = fwd_args.frozen_fp4
 
     bwd_args.activation_dtype = fwd_args.activation_dtype
     bwd_args.fp8 = fwd_args.fp8
@@ -666,7 +668,7 @@ def _grouped_linear_backward_impl(
             device,
         )
         weights_for_dgrad = weights
-        if args.frozen_fp4 or args.backward_override == "dequantized":
+        if args.backward_override == "dequantized":
             weights_for_dgrad = [
                 _GroupedLinear._maybe_dequantize(weight, args.activation_dtype)
                 for weight in weights
@@ -675,6 +677,12 @@ def _grouped_linear_backward_impl(
             weights_for_dgrad = [
                 _GroupedLinear._maybe_dequantize(weight, args.activation_dtype)
                 for weight in saved_weights
+            ]
+        elif not args.fp8 and not args.debug:
+            # Saved weights may still be quantized (see forward); no-op for high-precision ones.
+            weights_for_dgrad = [
+                _GroupedLinear._maybe_dequantize(weight, args.activation_dtype)
+                for weight in weights
             ]
         elif is_dist_weight and args.fp8:
             weights_for_dgrad = []
@@ -820,7 +828,6 @@ class GroupedLinearGraphSafeBwdArgs:
     use_bias: bool = False
     requires_dgrad: bool = False
     weights_requires_grad: bool = False
-    frozen_fp4: bool = False
     save_original_input: bool = False
     single_grouped_weight: bool = False
     single_grouped_bias: bool = False
@@ -989,8 +996,8 @@ def _grouped_linear_graph_safe_forward(args: GroupedLinearFwdArgs) -> Tuple[Any,
             input_to_save = None
 
         weights_to_save = [weights_for_gemm] if single_grouped_weight else weights_for_gemm
-        if args.frozen_fp4:
-            # Save packed FP4 weights and dequantize them again for dgrad in backward.
+        if not fp8 and not args.debug:
+            # Save the original weights; backward dequantizes quantized ones again for dgrad.
             weights_to_save = weights
         if not args.input_requires_grad:
             weights_to_save = [None] * len(weights_to_save)
@@ -1040,7 +1047,6 @@ def _grouped_linear_graph_safe_setup(
     bwd_args.out_features = out_features
     bwd_args.requires_dgrad = fwd_args.input_requires_grad
     bwd_args.weights_requires_grad = fwd_args.weights_requires_grad
-    bwd_args.frozen_fp4 = fwd_args.frozen_fp4
     bwd_args.save_original_input = fwd_args.save_original_input and fwd_args.weights_requires_grad
     if fwd_args.fuse_wgrad_accumulation and fwd_args.weights_requires_grad:
         weights = fwd_args.weights
@@ -1064,6 +1070,8 @@ def _grouped_linear_graph_safe_backward(
     """Compute gradients with the grouped-tensor kernels."""
     grad_output = args.grad_output
     N = args.num_gemms
+    single_grouped_weight = args.single_grouped_weight
+    fp8 = args.fp8
     saved_input = args.inputmat
     weight_tensors = args.weights_fp8
     weights_for_gemm = weight_tensors[0] if args.single_grouped_weight else weight_tensors
@@ -1184,12 +1192,26 @@ def _grouped_linear_graph_safe_backward(
 
     dgrad = None
     if args.requires_dgrad:
-        if args.frozen_fp4:
-            weights_for_gemm = [
-                _GroupedLinear._maybe_dequantize(weight, args.activation_dtype)
-                for weight in weight_tensors
-            ]
-        else:
+        # If not using quantized compute, we always store original weights and
+        # we may need to dequantize them again in bwd for dgrad GEMM.
+        # Note: if using dist weight, then weights_for_gemm is already prepared above.
+        if not is_dist_weight and not fp8:
+            # Forward saved the original weights; rebuild the high-precision GEMM operand.
+            weights_for_gemm, _ = _GroupedLinear._prepare_weights_for_grouped_tensor_gemm(
+                weight_tensors,
+                args.weight_quantizers,
+                None,
+                num_gemms=N,
+                single_grouped_weight=single_grouped_weight,
+                with_quantized_compute=False,
+                columnwise_usage=False,
+                activation_dtype=args.activation_dtype,
+                is_first_microbatch=None,
+                skip_fp8_weight_update=None,
+                cache_weight=False,
+            )
+        # We only need to update weight tensors usage if dgrad uses quantized compute
+        if fp8:
             for weight in weight_tensors:
                 if isinstance(weight, QuantizedTensorStorage):
                     weight.update_usage(columnwise_usage=True)
@@ -1757,11 +1779,6 @@ class GroupedLinear(TransformerEngineBaseModule):
 
     Notes
     -----
-    With quantized compute disabled and all discrete weights frozen in NVFP4
-    or MXFP4, the grouped GEMM uses weights dequantized to the activation
-    dtype. Only the packed weights are retained for input gradients, and
-    backward dequantizes them again on demand.
-
     GroupedLinear doesn't really handle the TP communications inside. The ``tp_size`` and
     ``parallel_mode`` are used to determine the shapes of weights and biases.
     The TP communication should be handled in the dispatch and combine stages of MoE models.
@@ -2383,6 +2400,7 @@ class GroupedLinear(TransformerEngineBaseModule):
         try:
             _recipe = FP8GlobalStateManager.get_fp8_recipe() if self.fp8 else None
 
+            weight_tensors = self._get_weight_tensors()
             # Keep real bias inputs even when returned for the caller to apply: they
             # preserve the output's autograd dependency when input/weight are frozen.
             bias_tensors = self._get_bias_tensors() if self.use_bias else []
@@ -2403,13 +2421,6 @@ class GroupedLinear(TransformerEngineBaseModule):
                     "Disable single_grouped_weight and single_grouped_bias, or disable TE debug "
                     "features for this GroupedLinear."
                 )
-
-            weight_tensors = self._get_weight_tensors(
-                preserve_frozen_fp4=not (self.fp8_calibration or debug)
-            )
-            frozen_fp4 = not self.fp8 and isinstance(
-                weight_tensors[0], (MXFP4TensorStorage, NVFP4TensorStorage)
-            )
 
             # Choose between grouped tensor path or split-quantize path
             use_grouped_tensor_path = False
@@ -2556,7 +2567,6 @@ class GroupedLinear(TransformerEngineBaseModule):
                 wgrad_store=self.wgrad_store,
                 cpu_offloading=cpu_offloading,
                 is_grad_enabled=is_grad_enabled,
-                frozen_fp4=frozen_fp4,
             )
 
             out, new_workspaces = _grouped_linear_eager(
@@ -2670,9 +2680,7 @@ class GroupedLinear(TransformerEngineBaseModule):
                     self._offsets["input"] + i * self._num_fp8_tensors_per_gemm["bwd"]
                 ].amax_epsilon = recipe.fp8_quant_bwd_grad.amax_epsilon
 
-    def _get_weight_tensors(
-        self, *, preserve_frozen_fp4: bool = False
-    ) -> List[Union[torch.Tensor, QuantizedTensorStorage]]:
+    def _get_weight_tensors(self) -> List[Union[torch.Tensor, QuantizedTensorStorage]]:
         """Get the weight tensors of the module."""
         grouped_weight = getattr(self, "weight", None)
         if grouped_weight is not None:
@@ -2680,24 +2688,10 @@ class GroupedLinear(TransformerEngineBaseModule):
         else:
             weight_tensors = [getattr(self, f"weight{i}") for i in range(self.num_gemms)]
         if not self.fp8 and any(isinstance(w, QuantizedTensorStorage) for w in weight_tensors):
-            if (
-                preserve_frozen_fp4
-                and grouped_weight is None
-                and all(
-                    isinstance(weight, (MXFP4TensorStorage, NVFP4TensorStorage))
-                    and not weight.requires_grad
-                    for weight in weight_tensors
-                )
-            ):
-                return weight_tensors
             warnings.warn(
                 "You are using quantized weights without quantized compute. "
                 "Please make sure this is intentional."
             )
-            weight_tensors = [
-                w.dequantize() if isinstance(w, QuantizedTensorStorage) else w
-                for w in weight_tensors
-            ]
         return weight_tensors
 
     def _get_bias_tensors(self) -> List[torch.Tensor]:
