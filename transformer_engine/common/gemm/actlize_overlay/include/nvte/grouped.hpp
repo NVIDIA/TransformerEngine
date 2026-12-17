@@ -21,10 +21,19 @@ struct NativeControl {
 struct ScalePair {
   uint64_t a, b;
 };
+// Appended only to specialized, single-entry list launches. GroupedTensor
+// metadata must still be read on the device, including during graph replay.
+struct DirectMX {
+  uint64_t out, partial;
+  ScalePair sf;
+};
 struct V900Params {
   const NativeExpert* experts;
   const ScalePair* scales;
   int groups;
   const NativeControl* control;  // Device-validated tile counts for GroupedTensor.
+#if defined(NVTE_GG_DIRECT_MX)
+  DirectMX direct;
+#endif
 };
 }  // namespace cutlass::gemm::kernel

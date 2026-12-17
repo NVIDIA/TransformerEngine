@@ -97,6 +97,72 @@ def test_automatic_dense_rtc(mode, monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "layout,m,n,k,accumulate,mode",
+    [
+        # PyTorch layout, output dimensions, reduction length and expected RTC vector mode.
+        ("NN", 4096, 5120, 512, False, 3),
+        ("NN", 4096, 5120, 1280, False, 3),
+        ("NN", 4096, 2304, 5120, False, 4),
+        ("TN", 4096, 1024, 4096, False, 3),
+        ("TN", 4096, 5120, 2304, False, 9),
+        ("TN", 4096, 512, 5120, False, 4),
+        ("TN", 4096, 1280, 5120, False, 4),
+        ("NT", 1280, 5120, 4096, False, 4),
+        ("NT", 512, 5120, 8192, False, 8),
+        ("NT", 5120, 2304, 4096, False, 9),
+        # Accumulation and an incomplete N tile must retain ordinary list dispatch.
+        ("TN", 4096, 1024, 4096, True, None),
+        ("TN", 4096, 960, 4096, False, None),
+    ],
+)
+def test_dense_mxfp8_rtc_tiles(layout, m, n, k, accumulate, mode):
+    """Check full BF16 outputs, including the last split tile and a cached relaunch."""
+    q = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    q.optimize_for_gemm = False
+    col_a, col_b = layout[0] == "N", layout[1] == "T"
+    a = q(random_bf16(*((k, n) if col_a else (n, k))))
+    b = q(random_bf16(*((k, m) if col_b else (m, k))))
+    left, right = decode(b, col_b), decode(a, col_a)
+    ref = (left.T if col_b else left) @ (right if col_a else right.T)
+    if accumulate:
+        ref.add_(0.25)
+
+    def run():
+        out = torch.full(
+            (m, n), 0.25 if accumulate else float("nan"), device="cuda", dtype=torch.bfloat16
+        )
+        return general_gemm(
+            a,
+            b,
+            layout=layout,
+            out=out,
+            out_dtype=out.dtype,
+            grad=layout != "TN",
+            accumulate=accumulate,
+        )[0]
+
+    first = run()
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        second = run()
+        torch.cuda.synchronize()
+    kernels = [
+        e.name
+        for e in prof.events()
+        if e.device_type == torch.autograd.DeviceType.CUDA
+        and e.name.startswith("nvte_grouped_gemm3_mxfp8")
+    ]
+    assert len(kernels) == 1, kernels
+    if mode is None:
+        assert "_dmx_" not in kernels[0]
+    else:
+        assert f"_vec{mode}_dmx_" in kernels[0]
+    assert first.data_ptr() != second.data_ptr()
+    assert torch.equal(first, second)
+    error = (second.float() - ref).norm() / ref.norm()
+    assert error < 0.004, (layout, error)
+
+
+@pytest.mark.parametrize(
     "flag", ["NVTE_USE_CUTLASS_GROUPED_GEMM", "NVTE_USE_CUTLASS_GROUPED_GEMM_RTC"]
 )
 def test_explicit_opt_out(monkeypatch, flag):

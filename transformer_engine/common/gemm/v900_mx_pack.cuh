@@ -2,6 +2,8 @@
 // See LICENSE for license information.
 #pragma once
 
+#include <cuda_bf16.h>
+
 #include "cutlass_grouped_gemm_rtc_kernel.h"
 #include "nvte/grouped.hpp"
 #include "ppu_adaptive_tile.hpp"
@@ -89,13 +91,62 @@ struct V900Packing {
   }
 };
 
+// Only the last incomplete wave is split. Each boundary tile is assigned a
+// contiguous group of workers. Sum their FP32 fragments in ascending K order,
+// then permute the accumulator layout and round to BF16 exactly once.
+static __global__ void merge_v900_stream_k(const float4* partial, unsigned* out, int nt,
+                                           unsigned tiles, unsigned producers) {
+  const unsigned r = blockIdx.x, rest = gridDim.x;
+  const unsigned first = (r * producers + rest - 1) / rest;
+  const unsigned last = ((r + 1) * producers + rest - 1) / rest;
+  const unsigned tile = tiles - rest + r;
+  constexpr unsigned elements = 256 * 128 / 4;
+  // 32 blocks per tile keep narrow grids busy even for only a handful of tails.
+  const unsigned stripe = blockIdx.y % 4;
+  const int section = blockIdx.y / 8, fragment = blockIdx.y / 4 % 2;
+  const int lane = threadIdx.x % 32;
+  const int source = section * 64 + threadIdx.x % 64;
+  const int row = (threadIdx.x % 64 / 32) * 16 + lane / 4;
+  const int j = threadIdx.x / 64;
+  const int index = (fragment * 16 + stripe * 4 + j) * 256 + source;
+  float4 x = partial[first * elements + index];
+#pragma unroll 4
+  for (unsigned l = first + 1; l < last; ++l) {
+    float4 y = partial[l * elements + index];
+    x.x += y.x;
+    x.y += y.y;
+    x.z += y.z;
+    x.w += y.w;
+  }
+  __shared__ __align__(16) unsigned buf[32][20];
+  const auto a = __floats2bfloat162_rn(x.x, x.y);
+  const auto c = __floats2bfloat162_rn(x.z, x.w);
+  buf[row][j * 4 + lane % 4] = *reinterpret_cast<const unsigned*>(&a);
+  buf[row + 8][j * 4 + lane % 4] = *reinterpret_cast<const unsigned*>(&c);
+  __syncthreads();
+  if (threadIdx.x < 128) {
+    const int m = (tile / nt) * 256 + section / 2 * 128 + fragment * 64 + section % 2 * 32;
+    const int n = tile % nt * 64 + stripe * 16;
+    const int y = threadIdx.x / 4, col = threadIdx.x % 4 * 4;
+    *reinterpret_cast<uint4*>(out + int64_t(m + y) * nt * 64 + n + col) =
+        *reinterpret_cast<const uint4*>(&buf[y][col]);
+  }
+}
+
+// Odd multiples of 128 bytes avoid the periodic throughput loss at even
+// K-panel strides on V900. Only the packed transpose stride changes. The
+// logical TMA bounds, scaling and contraction length remain the original K.
+__host__ __device__ inline uint64_t v900_mx_pitch(uint64_t k, bool pad) {
+  return pad && k >= 1024 ? (((k + 127) / 128) | 1ULL) * 128 : k;
+}
+
 // Convert TE columnwise quantized data to K-major once per operand. A TMA
 // tile can then reuse the packed bytes across all M/N tiles. With PackB,
 // the B transpose also permutes the 32 vectors in each padded scale panel.
 // Both layouts use the same reduction axis and leave TE's inputs untouched.
 template <bool PackB>
 static __global__ void v900_transpose_mx(const NativeExpert* experts, const ScalePair* scales,
-                                         int groups, bool ta, bool tb) {
+                                         int groups, bool ta, bool tb, bool pad_k) {
   const auto* packed = scales + groups;
   __shared__ unsigned tile[64][17];
   const int x = threadIdx.x % 16, y = threadIdx.x / 16;
@@ -117,6 +168,7 @@ static __global__ void v900_transpose_mx(const NativeExpert* experts, const Scal
     }
     for (int operand = !ta; operand < 2 - int(tb); ++operand) {
       const int rows = e.k, cols = operand ? e.n : e.m;
+      const int pitch = v900_mx_pitch(rows, pad_k);
       const int nt = (cols + 63) / 64;
       const auto* src = reinterpret_cast<const char*>(operand ? e.b : e.a);
       auto* dst = reinterpret_cast<char*>(operand ? b : packed[g].a);
@@ -140,8 +192,8 @@ static __global__ void v900_transpose_mx(const NativeExpert* experts, const Scal
         if (c + y * 4 < cols && r + x * 4 < rows) {
 #pragma unroll
           for (int j = 0; j < 4; ++j)
-            *reinterpret_cast<unsigned*>(dst + int64_t(c + y * 4 + j) * rows + r + x * 4)
-                = tile[y * 4 + j][x];
+            *reinterpret_cast<unsigned*>(dst + int64_t(c + y * 4 + j) * pitch + r + x * 4) =
+                tile[y * 4 + j][x];
         }
         __syncthreads();
       }
@@ -150,13 +202,14 @@ static __global__ void v900_transpose_mx(const NativeExpert* experts, const Scal
 }
 
 inline void pack_v900_mx(const NativeExpert* experts, const ScalePair* scales, int groups, bool ta,
-                         bool tb, int sms, cudaStream_t stream, bool pack_b_scales = false) {
+                         bool tb, int sms, cudaStream_t stream, bool pack_b_scales = false,
+                         bool pad_k = false) {
   if (!ta && tb) return;
   dim3 grid(std::max(8, sms * 16 / groups), std::min(65535, groups));
   if (pack_b_scales)
-    v900_transpose_mx<true><<<grid, 256, 0, stream>>>(experts, scales, groups, ta, tb);
+    v900_transpose_mx<true><<<grid, 256, 0, stream>>>(experts, scales, groups, ta, tb, pad_k);
   else
-    v900_transpose_mx<false><<<grid, 256, 0, stream>>>(experts, scales, groups, ta, tb);
+    v900_transpose_mx<false><<<grid, 256, 0, stream>>>(experts, scales, groups, ta, tb, pad_k);
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 }  // namespace transformer_engine::grouped_gemm_rtc

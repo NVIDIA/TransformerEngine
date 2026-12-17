@@ -60,7 +60,21 @@ struct Gemm {
 #endif
   static constexpr int BK = MX ? 128 : 64;
   static constexpr int Threads = DualM ? 256 : 2 * BM;
-  static_assert(!DualM || (BM == 256 && BN == 128 && !Hybrid && !OutHalf && !FP32));
+  static constexpr bool AcrossN = NVTE_GG_VECTOR_MODE == 9;
+  // Commit the 64-row results separately to transpose the first while
+  // the second is still in flight. Short reductions retire whole panels.
+#if defined(NVTE_GG_DIRECT_MX)
+  static constexpr bool CompactGrid = (NVTE_GG_COMMON_M / BM) * (NVTE_GG_COMMON_N / BN) <= 200;
+  static constexpr bool SplitCommit =
+      NVTE_GG_VECTOR_MODE == 3 &&
+      (NVTE_GG_COMMON_K > 1024 && (NVTE_GG_COMMON_K <= 2048 || CompactGrid));
+#else
+  static constexpr bool SplitCommit = false;
+#endif
+  static_assert(!AcrossN ||
+                (BM == 128 && BN == 256 && DualM && MX && Stages == 4 && NVTE_GG_COMMON_K >= 1024 &&
+                 NVTE_GG_COMMON_K % 256 == 0 && !NVTE_GG_GROUPED_TENSOR && !NVTE_GG_PACK_B_SCALES));
+  static_assert(!DualM || ((AcrossN || (BM == 256 && BN == 128)) && !Hybrid && !OutHalf && !FP32));
   static constexpr int MaxThreadsPerBlock = Threads;
   static constexpr int StageBytes = (BM + BN) * 128;
   static constexpr int ScaleBytes = MX && !Hybrid ? (BM + BN) * 4 : 0;
@@ -294,6 +308,16 @@ struct Gemm {
     static_assert(!Hybrid && sizeof(Barrier) == 8);
     auto* full = reinterpret_cast<Barrier*>(smem + SharedStorageSize);
     auto* empty = full + Stages;
+#if defined(NVTE_GG_DIRECT_MX)
+    // The four loader warps each initialize one independent stage.
+    static_assert(Stages == 4 && Threads == 256);
+    const unsigned stage = threadIdx.x / 32 - Threads / 32;
+    if (stage < Stages && threadIdx.x % 32 == 0) {
+      full[stage].init(1);
+      empty[stage].init(Threads / 128);
+      cutlass::arch::fence_view_async_shared();
+    }
+#else
     if (threadIdx.x == Threads) {
 #pragma unroll
       for (int s = 0; s < Stages; ++s) {
@@ -302,6 +326,7 @@ struct Gemm {
       }
       cutlass::arch::fence_view_async_shared();
     }
+#endif
     __syncthreads();
   }
 
@@ -309,10 +334,10 @@ struct Gemm {
   // 32-column strips so adjacent lanes can store a full vector apiece.
   template <int Mode>
   __device__ static void store_vector(NativeExpert e, int m, int n, char* smem,
-                                      const float (&acc)[BN / 128][64]) {
+                                      const float (&acc)[AcrossN ? 1 : BN / 128][64]) {
     const int lane = threadIdx.x % 32;
     if constexpr (DualM) {
-      static_assert(Mode >= 2 && BN == 128);
+      static_assert(Mode >= 2 && (AcrossN || BN == 128));
       // A warp publishes eight complete 256-byte stripes at a time. Pad
       // each row by one vector so neighboring rows hit different banks.
       const int warp = threadIdx.x / 32;
@@ -321,9 +346,9 @@ struct Gemm {
                    + warp * 8 * 68;
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
-        // The narrow MXFP8 projections with lane-major B scales also
-        // benefit from the same 8-row transpose and bulk shared loads.
-#if NVTE_GG_SHORT_WGRAD || NVTE_GG_PACK_B_SCALES || (NVTE_GG_MX_TMA && NVTE_GG_COMMON_K == 512)
+        // Regular MX projections can publish the 8-row transpose in bulk.
+#if NVTE_GG_SHORT_WGRAD || NVTE_GG_PACK_B_SCALES || defined(NVTE_GG_DIRECT_MX) || \
+    (NVTE_GG_MX_TMA && NVTE_GG_COMMON_K == 512)
         // Each group of eight lanes supplies the row addresses for one
         // 8x8 fragment. Publish four consecutive fragments per instruction.
 #pragma unroll
@@ -354,14 +379,14 @@ struct Gemm {
         auto publish = [&](int i) {
           auto* dst = reinterpret_cast<Output*>(e.d) + int64_t(row) * e.n +
                       int64_t(8 * r + i) * e.n + n;
-#if NVTE_GG_SHORT_WGRAD || NVTE_GG_PACK_B_SCALES || \
+#if NVTE_GG_SHORT_WGRAD || NVTE_GG_PACK_B_SCALES || defined(NVTE_GG_DIRECT_MX) || \
     (NVTE_GG_MX_TMA && NVTE_GG_COMMON_K && NVTE_GG_COMMON_K <= 1024)
           const auto v = __ppu_shared_load_bulk_b32x2(tile + i * 68);
 #else
           const auto v = make_uint2(tile[i * 68 + lane], tile[i * 68 + lane + 32]);
 #endif
-#if NVTE_GG_SHORT_WGRAD && NVTE_GG_MX_TMA
-          // Short Wgrad owns disjoint output tiles. No peer reads the
+#if defined(NVTE_GG_DIRECT_MX) || (NVTE_GG_SHORT_WGRAD && NVTE_GG_MX_TMA)
+          // Every consumer owns disjoint output tiles. No peer reads the
           // completed rows until the kernel returns.
           __ppu_global_store_bulk_b32x2(dst, v);
 #else
@@ -471,7 +496,7 @@ struct Gemm {
 
   template <int VectorMode>
   __device__ static void store_tile(NativeExpert e, int m, int n, char* smem,
-                                    const float (&acc)[BN / 128][64]) {
+                                    const float (&acc)[AcrossN ? 1 : BN / 128][64]) {
     const int wg = threadIdx.x / 128, lane = threadIdx.x % 32;
     if constexpr (VectorMode && !FP32 && !OutHalf) {
       // A list with full panels is checked by the host before launch.
@@ -497,7 +522,7 @@ struct Gemm {
       const int64_t offset = int64_t(x) * e.n + n + lane % 4 * 2;
       auto* d = reinterpret_cast<Output*>(e.d) + offset;
 #pragma unroll
-      for (int j = 0; j < BN / 8; ++j) {
+      for (int j = 0; j < (AcrossN ? 128 : BN) / 8; ++j) {
         const int y = n + j * 8 + lane % 4 * 2;
         if (VectorMode >= 2 || y < e.n) {
           const int idx = 4 * (j % 16) + 2 * r;
@@ -551,18 +576,19 @@ struct Gemm {
 
   __device__ static __forceinline__ void dual_step(char* stage, int k, int wg, unsigned* sc,
                                                    int ia, int ib, float (&accum)[2][1][64]) {
-    const auto b = descriptor(stage + BM * 128, !MX && !TB);
+    const auto b = descriptor(stage + (BM + (AcrossN ? wg * 128 : 0)) * 128, !MX && !TB);
     unsigned sa = 0;
     alignas(16) unsigned sb[4]{};
     if constexpr (MX) {
       *reinterpret_cast<uint4*>(sb) = *reinterpret_cast<uint4*>(sc + ib);
       sa = sc[ia];
     }
-    const auto a = descriptor(stage + wg * 128 * 128, !MX && TA);
+    const auto a = descriptor(stage + (AcrossN ? 0 : wg * 128 * 128), !MX && TA);
     step<0, 0>(a, b, sa, sb, accum[0][0], k != 0);
     step<1, 0>(a, b, sa, sb, accum[0][0], true);
     step<2, 0>(a, b, sa, sb, accum[0][0], true);
     step<3, 0>(a, b, sa, sb, accum[0][0], true);
+    if constexpr (SplitCommit) cute::warpgroup_commit_batch();
     constexpr int next = 64 * 128 / 16;
     step<0, 1>(a + next, b, sa, sb, accum[1][0], k != 0);
     step<1, 1>(a + next, b, sa, sb, accum[1][0], true);
@@ -824,13 +850,13 @@ struct Gemm {
     const int blocks = (e.k + BK - 1) / BK;
     const int r = (threadIdx.x / 32 % 4) * 16 + lane / 4 + lane % 2 * 8 + (lane % 4 / 2) * 64;
     constexpr int factor = PairScales ? 2 : 1;
-    const int ia = wg * (128 * factor) + (r % 32) * 4 + r / 32;
+    const int ia = (AcrossN ? 0 : wg) * (128 * factor) + (r % 32) * 4 + r / 32;
 #if NVTE_GG_PACK_B_SCALES
     // The K-major conversion has put each 16-byte B vector at its consumer lane.
     static_assert(MX && !TB && DualM);
     const int ib = BM * factor + lane * 4;
 #else
-    const int ib = BM * factor + (lane % 4 * 8 + lane / 4) * 4;
+    const int ib = (BM + (AcrossN ? wg * 128 : 0)) * factor + (lane % 4 * 8 + lane / 4) * 4;
 #endif
     float accum[2][1][64]{};
     auto issue = [&](int k) {
@@ -842,9 +868,18 @@ struct Gemm {
       const int first = s / factor * factor;
       auto* sc = reinterpret_cast<unsigned*>(smem + Stages * StageBytes + first * ScaleBytes);
       dual_step(stage, k, wg, sc + (s % factor) * 128, ia, ib, accum);
-      cute::warpgroup_wait<1>();
+#if defined(NVTE_GG_DIRECT_MX) && NVTE_GG_COMMON_K <= 1024
+      // Keep paired issues. For four to eight panels retire this batch
+      // before recycling its stage, avoiding a live group at the boundary.
+      cute::warpgroup_wait<0>();
+      if (threadIdx.x % 128 == 0) empty[s].arrive_and_expect_tx(0);
+#else
+      // At most one input panel may remain live. A split panel
+      // contributes two batches but still has a single empty barrier.
+      cute::warpgroup_wait<SplitCommit ? 2 : 1>();
       if (threadIdx.x % 128 == 0 && cursor)
         empty[(cursor - 1) % Stages].arrive_and_expect_tx(0);
+#endif
       ++cursor;
     };
     int k = 0;
@@ -854,7 +889,39 @@ struct Gemm {
       issue(k++);
     }
     if (k < blocks) issue(k);
+    if constexpr (SplitCommit) {
+      // The outstanding group can now only write accum[1]. Keep the
+      // last stage live until the next iteration signals its barrier.
+      cute::warpgroup_wait<1>();
+      store_vector<3>(e, m + wg * 64, n, smem, accum[0]);
+      cute::warpgroup_wait<0>();
+      store_vector<3>(e, m + wg * 64 + 64, n, smem, accum[1]);
+      return;
+    }
     cute::warpgroup_wait<0>();
+#if NVTE_GG_VECTOR_MODE == 4 || NVTE_GG_VECTOR_MODE == 8
+    // Write a partial tile in accumulator order. The caller assigns
+    // disjoint output slots even when a worker spans two adjacent tiles.
+    if constexpr (Mode == 7) {
+      auto* dst = reinterpret_cast<float4*>(e.c);
+#pragma unroll
+      for (int q = 0; q < 2; ++q) {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+          const float* v = &accum[q][0][j * 4];
+          dst[(q * 16 + j) * Threads + threadIdx.x] = make_float4(v[0], v[1], v[2], v[3]);
+        }
+      }
+      return;
+    }
+#endif
+    if constexpr (AcrossN) {
+      // store_vector already adds 64 rows per warpgroup. Both groups
+      // own the same 128 rows here, each with its own 128-column strip.
+      store_vector<3>(e, m - wg * 64, n + wg * 128, smem, accum[0]);
+      store_vector<3>(e, m - wg * 64 + 64, n + wg * 128, smem, accum[1]);
+      return;
+    }
     // Both fragments share the same coefficients. Mode >= 2 guarantees
     // complete N panels and setup checks 16-byte alignment of every slice.
 #if NVTE_GG_GROUPED_TENSOR
@@ -869,6 +936,52 @@ struct Gemm {
     store_tile<Mode>(e, m + wg * 64 + 64, n, smem, accum[1]);
   }
 
+  // Each warpgroup writes a 64x128 strip of a shared A panel and its own B panel.
+  template <bool PairScales>
+  __device__ static void half_consumer(NativeExpert e, int m, int n, char* smem, unsigned& cursor,
+                                       unsigned part) {
+    static_assert(DualM && MX && AcrossN && Stages == 4);
+    auto* full = reinterpret_cast<Barrier*>(smem + SharedStorageSize);
+    auto* empty = full + Stages;
+    const int wg = threadIdx.x / 128, lane = threadIdx.x % 32;
+    const int strip = part * 64;
+    const int r = strip + (threadIdx.x / 32 % 4) * 16 + lane / 4 + (lane % 2) * 8;
+    constexpr int factor = PairScales ? 2 : 1;
+    const int ia = (r / 128) * 128 * factor + (r % 32) * 4 + (r / 32) % 4;
+    const int ib = (BM + (AcrossN ? wg * 128 : 0)) * factor + (lane % 4 * 8 + lane / 4) * 4;
+    const int blocks = (e.k + BK - 1) / BK;
+    float acc[1][64]{};
+#pragma clang loop wgmma_pipeline(enable)
+    for (int k = 0; k < blocks; ++k, ++cursor) {
+      const int s = cursor % Stages;
+      full[s].wait((cursor / Stages) & 1);
+      auto* stage = smem + s * StageBytes;
+      const int first = s / factor * factor;
+      auto* sc = reinterpret_cast<unsigned*>(smem + Stages * StageBytes + first * ScaleBytes) +
+                 (s % factor) * 128;
+      cute::warpgroup_arrive();
+      const auto a = descriptor(stage + strip * 128, false);
+      const auto b = descriptor(stage + (BM + (AcrossN ? wg * 128 : 0)) * 128, false);
+      alignas(16) unsigned sb[4];
+      *reinterpret_cast<uint4*>(sb) = *reinterpret_cast<uint4*>(sc + ib);
+      const unsigned sa = sc[ia];
+      step<0>(a, b, sa, sb, acc[0], k != 0);
+      step<1>(a, b, sa, sb, acc[0], true);
+      step<2>(a, b, sa, sb, acc[0], true);
+      step<3>(a, b, sa, sb, acc[0], true);
+      cute::warpgroup_commit_batch();
+      cute::warpgroup_wait<0>();
+      if (threadIdx.x % 128 == 0 && cursor) empty[(cursor - 1) % Stages].arrive_and_expect_tx(0);
+    }
+    cute::warpgroup_wait<0>();
+    const int column = n + (AcrossN ? wg * 128 : 0);
+    store_vector<3>(e, m + strip - wg * 64, column, smem, acc);
+  }
+
+  struct ColumnTilePart {
+    unsigned rank;
+  };
+
   template <bool ClipK = false, int VectorMode = 0, bool PairScales = false, class Store = int>
   __device__ static void tma_tile(NativeExpert e, int m, int n, char* smem, unsigned& cursor,
                                   const char* map_a, const char* map_b, int k_base = 0,
@@ -877,8 +990,9 @@ struct Gemm {
     auto* empty = full + Stages;
     const int blocks = (e.k + BK - 1) / BK;
     if (threadIdx.x == Threads) {
-#if NVTE_MOE_GRAD_K || (NVTE_GG_GROUPED_TENSOR && NVTE_GG_COMMON_M && NVTE_GG_COMMON_N && \
-                           NVTE_GG_COMMON_N <= 1024 && NVTE_GG_COMMON_K >= 4096 && NVTE_GG_MX_TMA)
+#if defined(NVTE_GG_DIRECT_MX) || NVTE_MOE_GRAD_K ||                                               \
+    (NVTE_GG_GROUPED_TENSOR && NVTE_GG_COMMON_M && NVTE_GG_COMMON_N && NVTE_GG_COMMON_N <= 1024 && \
+     NVTE_GG_COMMON_K >= 4096 && NVTE_GG_MX_TMA)
 #pragma unroll 2
 #else
 #pragma unroll 1
@@ -889,21 +1003,32 @@ struct Gemm {
         if (!DualM || cursor >= Stages) empty[s].wait(((cursor / Stages) & 1) ^ 1);
         const int bytes = PairScales ? (k % 2 == 0 ? 2 * ScaleBytes : 0) : ScaleBytes;
         full[s].arrive_and_expect_tx(StageBytes + bytes);
-        copy_panel<BM, !MX && TA>(map_a, full + s, dst, m, k_base + k * BK);
-        copy_panel<BN, !MX && !TB>(map_b, full + s, dst + BM * 128, n, k_base + k * BK);
+        // Issue the larger panel first on the medium N-split grids.
+        if constexpr (AcrossN && NVTE_GG_COMMON_M < 16384) {
+          copy_panel<BN, !MX && !TB>(map_b, full + s, dst + BM * 128, n, k_base + k * BK);
+          copy_panel<BM, !MX && TA>(map_a, full + s, dst, m, k_base + k * BK);
+        } else {
+          copy_panel<BM, !MX && TA>(map_a, full + s, dst, m, k_base + k * BK);
+          copy_panel<BN, !MX && !TB>(map_b, full + s, dst + BM * 128, n, k_base + k * BK);
+        }
         if constexpr (PairScales) {
-          // An even stage publishes both sets of factors. The consumer only
-          // releases that stage after issuing the odd stage's WGMMA, so its
-          // shared scale buffer cannot be recycled before the second read.
+          // Split-K workers shift the scale base to their first pair but
+          // keep the row pitch of the original, unsplit scale matrix.
           static_assert(MX && DualM && Stages == 4 && !ClipK);
           if (k % 2 == 0) {
             auto* sc = smem + Stages * StageBytes + s * ScaleBytes;
-            auto* sa = reinterpret_cast<const char*>(sf.a) + (int64_t(m / 128) * blocks + k) * 512;
-            auto* sb = reinterpret_cast<const char*>(sf.b) + (int64_t(n / 128) * blocks + k) * 512;
+            const int stride = VectorMode == 7 ? NVTE_GG_COMMON_K / 128 : blocks;
+            auto* sa = reinterpret_cast<const char*>(sf.a) + (int64_t(m / 128) * stride + k) * 512;
+            auto* sb = reinterpret_cast<const char*>(sf.b) + (int64_t(n / 128) * stride + k) * 512;
             auto* bar = reinterpret_cast<uint64_t*>(full + s);
             cute::SM90_BULK_COPY_G2S::copy(sa, bar, sc, 1024);
-            cute::SM90_BULK_COPY_G2S::copy(sa + int64_t(blocks) * 512, bar, sc + 1024, 1024);
-            cute::SM90_BULK_COPY_G2S::copy(sb, bar, sc + 2048, 1024);
+            if constexpr (AcrossN) {
+              cute::SM90_BULK_COPY_G2S::copy(sb, bar, sc + 1024, 1024);
+              cute::SM90_BULK_COPY_G2S::copy(sb + int64_t(stride) * 512, bar, sc + 2048, 1024);
+            } else {
+              cute::SM90_BULK_COPY_G2S::copy(sa + int64_t(stride) * 512, bar, sc + 1024, 1024);
+              cute::SM90_BULK_COPY_G2S::copy(sb, bar, sc + 2048, 1024);
+            }
           }
         } else if constexpr (MX) {
           char* sc = smem + Stages * StageBytes + s * ScaleBytes;
@@ -920,8 +1045,17 @@ struct Gemm {
         }
       }
     } else if constexpr (DualM) {
-      static_assert(cuda::std::is_same_v<Store, int>);
-      dual_consumer<VectorMode, ClipK, PairScales>(e, m, n, smem, cursor);
+      if constexpr (cuda::std::is_same_v<Store, ColumnTilePart>) {
+        // All threads of a warpgroup own the same portion of the tile.
+        static_assert(AcrossN && PairScales && !ClipK && BM == 128 && BN == 256);
+        if (store.rank == 2 * (threadIdx.x / 128))
+          dual_consumer<VectorMode, ClipK, PairScales>(e, m, n, smem, cursor);
+        else
+          half_consumer<PairScales>(e, m, n, smem, cursor, store.rank == 1);
+      } else {
+        static_assert(cuda::std::is_same_v<Store, int>);
+        dual_consumer<VectorMode, ClipK, PairScales>(e, m, n, smem, cursor);
+      }
     } else {
       const int wg = threadIdx.x / 128, lane = threadIdx.x % 32;
       float acc[BN / 128][64]{};
@@ -970,6 +1104,119 @@ struct Gemm {
   __device__ static void tma(V900Params p, char* smem) {
     start_tma(smem);
     if (threadIdx.x > Threads) return;
+#if NVTE_GG_VECTOR_MODE == 8
+    // For four output tiles, ranks 0/2/4/6 each compute one 5/8 slice.
+    // The other three ranks each cover a tail and the next head (4/8 in
+    // total), allowing for the second epilogue. Launch all groups of
+    // a given rank together so nearby CTAs read the same K intervals.
+    static_assert(MX && DualM && TA && !TB && Stages == 4 && Mode == 8);
+    static_assert(NVTE_GG_COMMON_K >= 8192 && NVTE_GG_COMMON_K % 2048 == 0);
+    constexpr int pairs = NVTE_GG_COMMON_K / 256;
+    constexpr int nt = NVTE_GG_COMMON_N / BN;
+    constexpr int unit = pairs / 8;
+    constexpr unsigned tiles = (NVTE_GG_COMMON_M / BM) * nt;
+    static_assert(tiles > 0 && tiles % 4 == 0);
+    const auto* maps = reinterpret_cast<const char*>(p.experts + 1);
+    const unsigned block = blockIdx.x;
+    const unsigned group = block % (tiles / 4);
+    const unsigned rank = block / (tiles / 4);
+    const unsigned x = rank / 2;
+    unsigned cursor = 0;
+    // Logical fragment counts are [2,3,3,2]. Swap the first two tiles for
+    // the existing merge's [3,2,3,2] layout and retain increasing K order.
+    auto issue = [&](unsigned logical, unsigned part, unsigned from, unsigned len) {
+      const unsigned physical = logical < 2 ? logical ^ 1 : logical;
+      const unsigned tile = group * 4 + physical;
+      const unsigned slot = (physical * 5 + 1) / 2 + part;
+      NativeExpert e{};
+      e.d = p.direct.out;
+      e.c = p.direct.partial;
+      e.m = NVTE_GG_COMMON_M;
+      e.n = NVTE_GG_COMMON_N;
+      e.k = len * 256;
+      e.c += uint64_t(10 * group + slot) * BM * BN * sizeof(float);
+      auto sf = p.direct.sf;
+      sf.a += from * 1024;
+      sf.b += from * 1024;
+      tma_tile<false, 7, true>(e, tile / nt * BM, tile % nt * BN, smem, cursor, maps, maps + 128,
+                               from * 256, sf);
+    };
+    if (!(rank & 1)) {
+      issue(x, unsigned(x != 0), x * unit, pairs - 3 * unit);
+    } else {
+      issue(x, 1 + unsigned(x != 0), pairs - (3 - x) * unit, (3 - x) * unit);
+      issue(x + 1, 0, 0, (x + 1) * unit);
+    }
+    return;
+#endif
+#if NVTE_GG_VECTOR_MODE == 4
+    static_assert(MX && DualM && Stages == 4 && Mode == 4);
+    static_assert(NVTE_GG_COMMON_K > 0 && NVTE_GG_COMMON_K % 256 == 0);
+    constexpr unsigned nt = NVTE_GG_COMMON_N / BN;
+    constexpr unsigned tiles = NVTE_GG_COMMON_M / BM * nt;
+    // Fold the integer division for a full persistent wave only when
+    // the actual launch width agrees. Keep the variable grid path intact.
+    auto split = [&](unsigned count) {
+      const unsigned b = blockIdx.x;
+      const unsigned rest = tiles % count;
+      const unsigned limit = tiles - rest;
+      const char* maps = reinterpret_cast<const char*>(p.experts + 1);
+      unsigned cursor = 0;
+      NativeExpert e{};
+      e.d = p.direct.out;
+      e.c = p.direct.partial;
+      e.m = NVTE_GG_COMMON_M;
+      e.n = NVTE_GG_COMMON_N;
+      e.k = NVTE_GG_COMMON_K;
+      const unsigned pairs = (unsigned(e.k) + 255) / 256;
+      const auto sf = p.direct.sf;
+      auto issue_tail = [&](NativeExpert e) {
+        // For fixed K, assign all first slices, then all second slices,
+        // etc. Surplus workers go to the rows whose ceil-divided interval
+        // has one extra slot. Recover the original slot for the merge.
+        unsigned row = b * rest / count;
+        unsigned slot = b;
+        if (limit) {
+          const unsigned extra = count % rest;
+          const unsigned full = count - extra;
+          row = b < full ? b % rest : (b - full) * rest / extra;
+          slot = (row * count + rest - 1) / rest + b / rest;
+        }
+        const unsigned start = (row * count + rest - 1) / rest;
+        const unsigned end = ((row + 1) * count + rest - 1) / rest;
+        const unsigned from = (slot - start) * pairs / (end - start);
+        const unsigned to = (slot - start + 1) * pairs / (end - start);
+        const unsigned tile = limit + row;
+        e.k = (to - from) * 256;
+        e.c += uint64_t(slot) * BM * BN * sizeof(float);
+        auto scales = sf;
+        scales.a += from * 1024;
+        scales.b += from * 1024;
+        // Only complete tiles write D. The partials go to the FP32 merge buffer.
+        constexpr int Tail = 7;
+        tma_tile<false, Tail, true>(e, tile / nt * BM, tile % nt * BN, smem, cursor, maps,
+                                    maps + 128, from * 256, scales);
+      };
+      // On compact grids, issue partials first to overlap their FP32 stores.
+      // On longer grids, keep workers on the same full-tile K interval first.
+      if (CompactGrid && rest) issue_tail(e);
+      for (unsigned tile = b; tile < limit; tile += count) {
+        tma_tile<false, 3, true>(e, tile / nt * BM, tile % nt * BN, smem, cursor, maps, maps + 128,
+                                 0, sf);
+      }
+      if (!CompactGrid && rest) issue_tail(e);
+    };
+    if (gridDim.x == 141) {
+      split(141);
+    } else if (gridDim.x == 140) {
+      split(140);
+    } else if (gridDim.x == 134) {
+      split(134);
+    } else {
+      split(gridDim.x);
+    }
+    return;
+#endif
 #if NVTE_GG_SHORT_WGRAD
 #if NVTE_GG_GROUPED_TENSOR
     if (p.control->short_wgrad && p.control->unscaled_full_tiles &&
@@ -1023,7 +1270,73 @@ struct Gemm {
       }
     }
 #endif
+#if NVTE_GG_VECTOR_MODE == 9 && NVTE_GG_TRANS_A && NVTE_GG_COMMON_K == 4096
+    // Distribute the tail without splitting K. Reserve two adjacent
+    // column tiles per row. The rest runs as two full waves, one job per CTA.
+    // Require spare workers during the final wave to avoid a saturated tail.
+    constexpr unsigned rows = NVTE_GG_COMMON_M / BM, cols = NVTE_GG_COMMON_N / BN;
+    constexpr unsigned width = rows * (cols - 2) / 2;
+    static_assert(AcrossN && width >= 136 && width <= 141 && width * 2 == rows * (cols - 2) &&
+                  3 * rows < width);
+    const unsigned bid = blockIdx.x;
+    if (bid >= width) return;
+    NativeExpert e{};
+    e.d = p.direct.out;
+    const auto sf = p.direct.sf;
+    e.m = NVTE_GG_COMMON_M;
+    e.n = NVTE_GG_COMMON_N;
+    e.k = NVTE_GG_COMMON_K;
+    const auto* map = reinterpret_cast<const char*>(p.experts + 1);
+    unsigned cursor = 0;
+    constexpr unsigned cluster = 8, span_n = cols - 2;
+#pragma unroll 1
+    for (unsigned id = bid; id < rows * span_n; id += width) {
+      const unsigned base = id / (cluster * span_n) * cluster;
+      const unsigned span = min(cluster, rows - base);
+      const unsigned local = id - base * span_n;
+      const unsigned m = base + local % span, n = 2 + local / span;
+      tma_tile<false, Mode, true>(e, m * BM, n * BN, smem, cursor, map, map + 128, 0, sf);
+    }
+    if (bid < 3 * rows) {
+      // A pair spans four 128-column panels. The outer workers own all
+      // of panels 0 and 3 and the upper halves of panels 1 and 2.
+      // The middle worker writes only the lower halves of 1 and 2.
+      const unsigned row = bid / 3, part = bid % 3;
+      tma_tile<false, Mode, true>(e, row * BM, part * 128, smem, cursor, map, map + 128, 0, sf,
+                                  ColumnTilePart{part});
+    }
+    return;
+#elif defined(NVTE_GG_DIRECT_MX) && (NVTE_GG_VECTOR_MODE == 3 || NVTE_GG_VECTOR_MODE == 9)
+    // Fixed M/N and K, a single unscaled output and complete tiles.
+    constexpr unsigned rows = NVTE_GG_COMMON_M / BM, cols = NVTE_GG_COMMON_N / BN;
+    // Keep the direct address calculation cheap for complete clusters.
+    constexpr unsigned cluster = AcrossN ? (NVTE_GG_COMMON_M >= 16384 ? 32 : 8)
+                                         : (CompactGrid || NVTE_GG_COMMON_K <= 1280 ? 4 : 2);
+    NativeExpert e{};
+    e.d = p.direct.out;
+    e.m = NVTE_GG_COMMON_M;
+    e.n = NVTE_GG_COMMON_N;
+    e.k = NVTE_GG_COMMON_K;
+    const auto* map = reinterpret_cast<const char*>(p.experts + 1);
+    unsigned cursor = 0;
+    // 640 output tiles divide into five equal waves on this NN grid.
+    constexpr bool balanced = !TA && !TB && NVTE_GG_COMMON_K == 1280 && rows * cols == 640;
+    const unsigned workers = balanced ? min(gridDim.x, 128u) : gridDim.x;
+    if (balanced && blockIdx.x >= workers) return;
+    for (unsigned id = blockIdx.x; id < rows * cols; id += workers) {
+      const unsigned base = id / (cols * cluster) * cluster;
+      const unsigned span = (rows % cluster == 0) ? cluster : min(cluster, rows - base);
+      const unsigned local = id - base * cols;
+      const unsigned m = (base + local % span) * BM;
+      // Spread column traffic across adjacent clusters of forward tiles.
+      const unsigned shift = AcrossN && !TA ? (base / cluster) * 5 : 0;
+      const unsigned n = (local / span + shift) % cols * BN;
+      tma_tile<false, Mode, (NVTE_GG_COMMON_K >= 1024)>(e, m, n, smem, cursor, map, map + 128, 0,
+                                                        p.direct.sf);
+    }
+#else
     iterate<Mode, true, false>(p, smem);
+#endif
   }
 
   // Keep the generic replay path out of the short reduction's register allocation.

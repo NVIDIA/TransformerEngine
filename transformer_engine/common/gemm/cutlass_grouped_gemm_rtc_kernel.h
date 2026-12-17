@@ -29,6 +29,9 @@ struct KernelConfig {
   int common_m = 0;  // Uniform output grids admit direct expert addressing.
   bool short_wgrad = false;  // Candidate for one transaction per output tile on V900.
   bool pack_b_scales = false;  // Lane-major B scales in the V900 transpose buffer.
+  // For dense V900 MXFP8, modes 4 and 8 split K, and 9 splits N.
+  // Mode 3 uses the regular tile order with direct launch parameters.
+  bool direct_mx = false;
 };
 
 // The process-wide cache owns each module for the lifetime of its CUDA function.

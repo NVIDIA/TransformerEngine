@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -16,9 +17,9 @@
 #include "cutlass/gemm/kernel/nvte_grouped_gemm_traits.hpp"
 #include "cutlass_grouped_gemm_rtc.h"
 #include "cutlass_grouped_gemm_rtc_kernel.h"
+#include "nvte/grouped.hpp"
 #include "ppu_adaptive_tile.hpp"
 #include "te_profiling_interface.h"
-#include "nvte/grouped.hpp"
 #include "v900_mx_pack.cuh"
 
 namespace transformer_engine::grouped_gemm_rtc {
@@ -379,6 +380,40 @@ void launch_layout(ListGemm& gemm) {
     launch_tile<false, false, Arch, FP32>(gemm);
 }
 
+// The list API supplies the dimensions, coefficients and scale addresses on
+// the host. Only specialize complete, non-accumulating BF16 output tiles.
+// Return the vector mode or zero to retain the usual list dispatch.
+static int dense_mx_mode(const KernelConfig& config, int m, int n, int k, int sms) {
+  if (!m || !n || !k || k % 256 || forced_tile()) return 0;
+
+  // With complete column pairs, sharing A instead of B improves panel
+  // reuse for wide forward projections and tall weight gradients.
+  const bool wide = !config.trans_a && config.trans_b && m >= 4096 && m <= 8192 && n >= 4096 &&
+                    n <= 8192 && k >= 2048 && k <= 2560;
+  const bool tall = config.trans_a && !config.trans_b && m >= 16384 && m <= 32768 && n >= 1024 &&
+                    n <= 2048 && k == 8192;
+  if (sms >= 128 && (wide || tall) && m % 128 == 0 && n % 256 == 0) return 9;
+
+  // For two full waves and a short N tail, share an A panel between
+  // warpgroups. Three workers cover the last two column tiles in each row.
+  if (config.trans_a && !config.trans_b && k == 4096 && m % 128 == 0 && n % 256 == 0 && n >= 2304 &&
+      n <= 2560 && m >= 4096 && m <= 6144) {
+    const int rows = m / 128, jobs = rows * (n / 256 - 2);
+    const int width = jobs / 2;
+    if (jobs % 2 == 0 && width >= 136 && width <= std::min(141, sms) && 3 * rows < width) return 9;
+  }
+  if (m % 256 || n % 128) return 0;
+  const int64_t tiles = int64_t(m / 256) * (n / 128);
+  const bool short_k =
+      !config.trans_a && k >= 512 && k <= 1280 && m >= 4096 && m <= 8192 && n >= 4096 && n <= 32768;
+  const bool small_grid = k >= 4096 && k <= 8192 && tiles <= 200;
+  // Bound the fixed-K specialization. Longer expert reductions have
+  // variable K and keep the generic descriptor path.
+  const bool long_k = k >= 4096 && k <= (config.trans_a ? 8192 : 32768) && m >= 4096 &&
+                      m <= 32768 && n >= 512 && n <= 8192;
+  return short_k || small_grid || long_k ? 3 : 0;
+}
+
 // The list API knows every extent on the host. Upload the same sequence of
 // expert descriptors that the GroupedTensor setup kernel produces on device.
 bool v900_list(const NVTETensor* A, const NVTETensor* B, NVTETensor* D, int groups,
@@ -404,6 +439,9 @@ bool v900_list(const NVTETensor* A, const NVTETensor* B, NVTETensor* D, int grou
   config.mx_tma = mx && config.input_dtype == DType::kFloat8E4M3 &&
                   config.weight_dtype == DType::kFloat8E4M3 &&
                   reinterpret_cast<uintptr_t>(workspace.data.dptr) % 64 == 0;
+  int dense_mode = 0;
+  bool pad_k = false;
+  auto pitch = [&](size_t k) { return v900_mx_pitch(k, pad_k); };
   size_t pack_bytes = 0;
   int64_t sum_m = 0, sum_n = 0, sum_k = 0;
   for (int i = 0; i < groups; ++i) {
@@ -435,7 +473,12 @@ bool v900_list(const NVTETensor* A, const NVTETensor* B, NVTETensor* D, int grou
         return false;
       scales[i] = {reinterpret_cast<uint64_t>(sa.dptr), reinterpret_cast<uint64_t>(sb.dptr)};
       config.mx_tma &= (scales[i].a | scales[i].b) % 16 == 0;
-      const size_t extra = ((config.trans_a ? m : 0) + (config.trans_b ? 0 : n)) * k;
+      if (groups == 1 && config.mx_tma && !accumulate && config.output_dtype == DType::kBFloat16 &&
+          reinterpret_cast<uintptr_t>(d.dptr) % 16 == 0) {
+        dense_mode = dense_mx_mode(config, m, n, k, sms);
+        pad_k = dense_mode && config.trans_a && !config.trans_b;
+      }
+      const size_t extra = ((config.trans_a ? m : 0) + (config.trans_b ? 0 : n)) * pitch(k);
       NVTE_CHECK(extra <= SIZE_MAX - pack_bytes, "MXFP8 packing size overflow");
       pack_bytes += extra;
     }
@@ -451,6 +494,8 @@ bool v900_list(const NVTETensor* A, const NVTETensor* B, NVTETensor* D, int grou
   if (config.mx_tma) config.mx_tma = pack.reserve(pack_bytes);
   const bool tma = !mx || config.mx_tma;
   tune_v900_tile(tile, sum_m / groups, sum_n / groups, sum_k / groups, mx, tma);
+  config.direct_mx = config.mx_tma && dense_mode;
+  if (config.direct_mx && dense_mode == 9) tile = {128, 256, 128, 4};
   auto next = reinterpret_cast<uint64_t>(pack.data);
   bool full_n = tma && !accumulate && config.output_dtype == DType::kBFloat16;
   bool full_m = true;
@@ -462,15 +507,15 @@ bool v900_list(const NVTETensor* A, const NVTETensor* B, NVTETensor* D, int grou
     if (config.mx_tma) {
       auto& packed = scales[groups + i];
       packed.a = config.trans_a ? next : e.a;
-      if (config.trans_a) next += uint64_t(e.m) * e.k;
+      if (config.trans_a) next += uint64_t(e.m) * pitch(e.k);
       packed.b = config.trans_b ? e.b : next;
-      if (!config.trans_b) next += uint64_t(e.n) * e.k;
+      if (!config.trans_b) next += uint64_t(e.n) * pitch(e.k);
       alignas(64) CUtensorMap maps[2]{};
       if (e.m && e.n && e.k) {
         auto encode = [&](CUtensorMap& map, uint64_t ptr, int rows, int height) {
           const SimpleTensor src(reinterpret_cast<void*>(ptr), {size_t(rows), size_t(e.k)},
                                  DType::kByte);
-          create_2D_tensor_map(map, src, rows, e.k, height, 128, e.k, 0, 8,
+          create_2D_tensor_map(map, src, rows, e.k, height, 128, pitch(e.k), 0, 8,
                                CU_TENSOR_MAP_SWIZZLE_128B);
         };
         encode(maps[0], packed.a, e.m, tile.tile_m);
@@ -541,16 +586,79 @@ bool v900_list(const NVTETensor* A, const NVTETensor* B, NVTETensor* D, int grou
     if (wide_store) config.vector_mode = 2;
     if (config.vector_mode == 2) config.common_n = experts[0].n;
   }
+  if (config.direct_mx) {
+    config.dual_m = true;
+    config.vector_mode = dense_mode;
+    config.common_m = static_cast<int>(sum_m);
+    config.common_n = static_cast<int>(sum_n);
+    config.common_k = static_cast<int>(sum_k);
+  }
+  // Prefer full persistent waves. Only split a tail with enough K work to
+  // amortize a separate merge and at least two participants per split tile.
+  // The regular kernel remains available when stream-ordered scratch is unavailable.
+  V900Packing partial(stream);
+  unsigned producers = 0;
+  void* stream_dst = nullptr;
+  if (config.direct_mx && dense_mode == 3 && config.common_k >= 4096 && tiles >= 64 &&
+      tiles <= 640 && sms >= 128) {
+    const unsigned pairs = config.common_k / 256;
+    unsigned count = std::min(std::min(141, sms), static_cast<int>(tiles * 2));
+    // A small change in wave width can avoid empty K intervals.
+    while (count > 128 && tiles % count * pairs < count) --count;
+    // If the last half wave can be divided evenly in two, aim for
+    // one full tile and one half tile per worker. Avoid tiny splits.
+    const bool half_wave =
+        tiles >= count && tiles < 3 * count / 2 && tiles % count * 3 > count && pairs >= 16;
+    if (half_wave) count = unsigned(2 * tiles + 2) / 3;
+    // In a single full wave followed by a short tail, dropping one CTA
+    // can make the number of contributors identical for every tail tile.
+    if (count > 128 && tiles > count && tiles < count + count / 4 && count % (tiles - count) &&
+        (count - 1) % (tiles - count + 1) == 0)
+      --count;
+    const auto tail = tiles % count;
+    const bool enough_work =
+        half_wave || config.common_k >= 8192 || tail * 3 <= count || tiles < count;
+    if (enough_work && tail * 2 <= count && tail * pairs >= count &&
+        partial.reserve(size_t(count) * 256 * 128 * sizeof(float))) {
+      producers = count;
+      config.vector_mode = 4;
+      // No accumulation on this path. Reuse the otherwise unused C pointer.
+      experts[0].c = reinterpret_cast<uint64_t>(partial.data);
+      stream_dst = reinterpret_cast<void*>(experts[0].d);
+    }
+  }
+  // An output just over half a wave cannot fit a regular two-way split.
+  // Process four tiles on seven workers when the reduction is long enough
+  // to amortize ten FP32 fragments. Fall back to the regular grid on OOM.
+  if (config.direct_mx && config.vector_mode == 3 && config.trans_a && !config.trans_b &&
+      config.common_k == 8192 && sms >= 128 && tiles % 4 == 0 && tiles * 2 > unsigned(sms) &&
+      tiles / 4 * 7 <= unsigned(std::min(141, sms)) &&
+      partial.reserve(size_t(tiles / 4 * 10) * 256 * 128 * sizeof(float))) {
+    producers = unsigned(tiles / 4 * 7);
+    config.vector_mode = 8;
+    experts[0].c = reinterpret_cast<uint64_t>(partial.data);
+    stream_dst = reinterpret_cast<void*>(experts[0].d);
+  }
   const int smem = v900_smem(tile, mx, tma, config.dual_m, wide_store);
   const auto& compiled = get_or_compile(device, config, tile, smem);
   WorkspaceGuard guard(device, &workspace.nvte_tensor, 1, true);
   auto* dest = static_cast<NativeExpert*>(workspace.data.dptr);
+  // Copy from pinned staging before upload can release its slot.
+  using cutlass::gemm::kernel::DirectMX;
+  struct ListLaunch {
+    V900Params params;
+    DirectMX direct;
+  };
+  static_assert(offsetof(ListLaunch, direct) == sizeof(V900Params));
+  ListLaunch launch{};
+  if (config.direct_mx) launch.direct = {experts[0].d, experts[0].c, scales[0]};
   staging.upload(reinterpret_cast<char*>(dest), bytes, true, stream);
   auto* device_scales = reinterpret_cast<ScalePair*>(
       reinterpret_cast<char*>(dest + groups) + groups * 2 * sizeof(CUtensorMap));
-  V900Params params{dest, mx ? device_scales : nullptr, groups, nullptr};
+  launch.params = {dest, mx ? device_scales : nullptr, groups, nullptr};
   if (config.mx_tma)
-    pack_v900_mx(dest, device_scales, groups, config.trans_a, config.trans_b, sms, stream);
+    pack_v900_mx(dest, device_scales, groups, config.trans_a, config.trans_b, sms, stream, false,
+                 pad_k);
   te_profiling::TeProfParam tag;
   if (te_profiling::TeProfilingInterface::Instance().enabled()) {
     std::vector<int> m(groups), n(groups), k(groups);
@@ -565,14 +673,27 @@ bool v900_list(const NVTETensor* A, const NVTETensor* B, NVTETensor* D, int grou
                          config.trans_a ? "TN" : config.trans_b ? "NT" : "NN", accumulate,
                          m.data(), n.data(), k.data(), dims, device, stream);
   }
-  void* args[] = {&params};
+  void* args[] = {&launch};
   te_profiling::TeHgtxGuard profile(tag);
-  const int blocks = int(std::min<uint64_t>(tiles, v900_grid(
-      sms, tiles, tma, config.dual_m, sum_m / groups, sum_n / groups, sum_k / groups, mx,
-      config.short_wgrad)));
+  // Four-stage dual-warpgroup tiles do not co-reside. Avoid starting a
+  // second wave for a single extra CTA on short reductions.
+  const int width = config.direct_mx
+                        ? std::min(141, sms)
+                        : v900_grid(sms, tiles, tma, config.dual_m, sum_m / groups, sum_n / groups,
+                                    sum_k / groups, mx, config.short_wgrad);
+  const int blocks =
+      producers ? static_cast<int>(producers) : static_cast<int>(std::min<uint64_t>(tiles, width));
   const int threads = v900_threads(tile, tma, config.dual_m);
   NVTE_CALL_CHECK_CUDA_DRIVER(cuLaunchKernel, compiled.function, blocks, 1, 1, threads,
                               1, 1, compiled.smem_size, static_cast<CUstream>(stream), args, nullptr);
+  if (producers) {
+    // With seven workers, three workers each emit two adjacent fragments.
+    const unsigned fragments = config.vector_mode == 8 ? producers / 7 * 10 : producers;
+    merge_v900_stream_k<<<dim3(tiles % producers, 32), 256, 0, stream>>>(
+        reinterpret_cast<const float4*>(partial.data), static_cast<unsigned*>(stream_dst),
+        config.common_n / 128, unsigned(tiles), fragments);
+    NVTE_CHECK_CUDA(cudaGetLastError());
+  }
   return true;
 }
 

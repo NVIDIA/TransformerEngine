@@ -49,7 +49,7 @@ std::string kernel_symbol(const KernelConfig& kernel, const TileConfig& tile) {
       kernel.short_wgrad ? "_short_wgrad" : "", kernel.pack_b_scales ? "_sfb" : "",
       kernel.vector_mode > 1 ? concat_strings("_vec", kernel.vector_mode) : "",
       kernel.grouped_tensor ? "_grouped_tensor" : "", tile.n_expand ? "_ne4" : "",
-      kernel.common_m ? concat_strings("_m", kernel.common_m) : "",
+      kernel.direct_mx ? "_dmx" : "", kernel.common_m ? concat_strings("_m", kernel.common_m) : "",
       kernel.common_n ? concat_strings("_n", kernel.common_n, "k", kernel.common_k) : "");
 }
 
@@ -274,6 +274,7 @@ std::vector<std::string> compiler_options(const KernelConfig& kernel, const Tile
           concat_strings("-DNVTE_GG_TILE_K=", tile.tile_k),
           concat_strings("-DNVTE_GG_STAGES=", tile.stages),
       });
+  if (kernel.direct_mx) opts.emplace_back("-DNVTE_GG_DIRECT_MX=1");
   if (line_info) opts.emplace_back("-lineinfo");
   return opts;
 }
@@ -366,7 +367,7 @@ const CompiledKernel& get_or_compile(int device, const KernelConfig& kernel, con
                       kernel.output_dtype, kernel.grouped_tensor, tile.tile_m, tile.tile_n,
                       tile.tile_k, tile.stages, tile.n_expand, kernel.common_n, kernel.common_k,
                       kernel.weight_dtype, kernel.mx_tma, kernel.vector_mode, kernel.dual_m,
-                      kernel.common_m, kernel.short_wgrad, kernel.pack_b_scales);
+                      kernel.common_m, kernel.short_wgrad, kernel.pack_b_scales, kernel.direct_mx);
   static std::map<std::decay_t<decltype(key)>, CompiledKernel> cache;
   static std::mutex cache_mutex;
   auto lookup = [&]() -> const CompiledKernel* {

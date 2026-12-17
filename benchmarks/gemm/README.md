@@ -80,6 +80,25 @@ Fused BF16 calls, unsupported BF16 strides or alignment, and BF16 graph
 capture keep regular TE dispatch. MXFP8 RTC requires eager execution,
 unfused outputs and a reduction dimension divisible by 32.
 
+For a single E4M3 × E4M3 projection with a non-accumulating BF16 output,
+V900 can pass the output and scale addresses directly to the RTC kernel.
+The kernel name contains `_dmx_`. This path requires an aligned four-stage
+TMA tile, a complete output grid, K divisible by 256 and an eligible grid
+shape. It is selected automatically. A forced tile keeps regular dispatch.
+
+| Kernel marker | Schedule |
+| --- | --- |
+| `_vec3_dmx_` | Process complete tiles in row clusters. |
+| `_vec4_dmx_` | Split K on the last incomplete wave, which may span the entire output. |
+| `_vec8_dmx_` | Distribute four narrow weight-gradient tiles over seven workers. |
+| `_vec9_dmx_` | Share A between warpgroups and partition the output along N. |
+
+The two split-K schedules use stream-ordered FP32 scratch and a separate
+merge kernel. They sum fragments in K order before rounding to BF16.
+Different FP32 reduction orders can change the last bits of the result.
+When benchmarking, include the pack and merge kernels in the call time.
+The main kernel's tensor utilization measures only that launch.
+
 ```bash
 python -m pytest -q tests/pytorch/test_v900_dense_gemm.py
 ```
