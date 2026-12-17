@@ -1607,12 +1607,13 @@ def _all_gather_mxfp8(
         # Gather MXFP8 data for row-wise usage
         if quantizer.rowwise_usage:
 
-            # Remove padding from MXFP8 scale-inverses
+            # Remove legacy outer padding from MXFP8 scale-inverses.
             in_scale_inv = inp._rowwise_scale_inv
             out_scale_inv = out._rowwise_scale_inv
             flattened_in_shape0 = math.prod(in_shape[:-1])
             if in_scale_inv.size(0) != flattened_in_shape0:
                 in_scale_inv = in_scale_inv[:flattened_in_shape0]
+            if out_scale_inv.size(0) != flattened_in_shape0 * world_size:
                 out_scale_inv = out_scale_inv[: flattened_in_shape0 * world_size]
 
             # Launch all-gathers
@@ -1630,12 +1631,13 @@ def _all_gather_mxfp8(
         # Gather MXFP8 data for column-wise usage
         if quantizer.columnwise_usage:
 
-            # Remove padding from MXFP8 scale-inverses
+            # Remove legacy outer padding from MXFP8 scale-inverses.
             in_scale_inv = inp._columnwise_scale_inv
             out_scale_inv = out._columnwise_scale_inv
             flattened_in_shape0 = math.prod(in_shape[:-1]) // 32
             if in_scale_inv.size(0) != flattened_in_shape0:
                 in_scale_inv = in_scale_inv[:flattened_in_shape0]
+            if out_scale_inv.size(0) != flattened_in_shape0 * world_size:
                 out_scale_inv = out_scale_inv[: flattened_in_shape0 * world_size]
 
             # Launch all-gathers

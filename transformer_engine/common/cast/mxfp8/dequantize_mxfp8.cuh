@@ -172,7 +172,8 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
     } else {
       scale_idx = scale_offset_Y * scales_stride + scale_offset_X;
     }
-    const e8m0_t biased_exponent = scales_ptr[scale_idx];
+    const size_t scale_rows = USE_ROWWISE_SCALING ? rows : DIVUP(rows, SCALE_DIM_Y);
+    const e8m0_t biased_exponent = scale_offset_Y < scale_rows ? scales_ptr[scale_idx] : e8m0_t{0};
     const float block_scale = ptx::exp2f(biased_exponent);
 
     if constexpr (USE_ROWWISE_SCALING) {

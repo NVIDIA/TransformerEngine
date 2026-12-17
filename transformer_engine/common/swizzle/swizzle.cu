@@ -784,9 +784,7 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
       padding_m);
 }
 
-// True when unswizzled scales omit padding on the outer dimension only. The contiguous dimension
-// remains padded so each scale row is 4-byte aligned.
-bool has_unpadded_outer_scale_dim(const Tensor& input, bool rowwise) {
+bool has_noncanonical_outer_scale_dim(const Tensor& input, bool rowwise) {
   if (input.with_gemm_swizzled_scales) return false;
 
   const auto& scales = rowwise ? input.scale_inv : input.columnwise_scale_inv;
@@ -810,8 +808,10 @@ bool has_unpadded_outer_scale_dim(const Tensor& input, bool rowwise) {
   } else {
     return false;
   }
-  return shape[0] == outer_dim && shape[1] == DIVUP_TO_MULTIPLE(inner_dim, inner_alignment) &&
-         outer_dim != DIVUP_TO_MULTIPLE(outer_dim, outer_alignment);
+  const bool valid_outer_dim =
+      input.scaling_mode == NVTE_MXFP8_1D_SCALING ? shape[0] >= outer_dim : shape[0] == outer_dim;
+  return valid_outer_dim && shape[0] != DIVUP_TO_MULTIPLE(outer_dim, outer_alignment) &&
+         shape[1] == DIVUP_TO_MULTIPLE(inner_dim, inner_alignment);
 }
 
 // Optimized scale swizzle for narrow scale widths. "Rowwise full width" means that a block stages
@@ -1192,7 +1192,7 @@ void swizzle_scaling_factors(const Tensor* input, Tensor* output, cudaStream_t s
   NVTE_CHECK(!has_rowwise_scale_inv || !has_columnwise_scale_inv,
              "Input tensor has both row-wise and column-wise scaling factors");
   const bool input_has_unpadded_outer_dim =
-      has_unpadded_outer_scale_dim(*input, has_rowwise_scale_inv);
+      has_noncanonical_outer_scale_dim(*input, has_rowwise_scale_inv);
   CheckInputTensor(*input, "scaling_factor_input", !input_has_unpadded_outer_dim);
   CheckInputTensor(*output, "scaling_factor_output");
   NVTE_CHECK(
@@ -1603,10 +1603,10 @@ void int4_vectorized_multi_tensor_swizzle(const std::vector<Tensor*>& input,
         DIVUP(selected_rowwise ? last_dim : first_dim, static_cast<size_t>(block_size)));
     const bool input_has_unpadded_outer_dim =
         in_scales.numel() != static_cast<size_t>(padded_m) * padded_k;
-    NVTE_CHECK(
-        !input_has_unpadded_outer_dim || has_unpadded_outer_scale_dim(*input[i], selected_rowwise),
-        "Input scaling factors must either use the padded GEMM layout or omit only "
-        "outer-dimension padding.");
+    NVTE_CHECK(!input_has_unpadded_outer_dim ||
+                   has_noncanonical_outer_scale_dim(*input[i], selected_rowwise),
+               "Input scaling factors must use the padded GEMM layout or an adequate outer extent "
+               "with the padded inner stride.");
     tensors[i] = {static_cast<const uint8_t*>(in_scales.dptr),
                   static_cast<uint8_t*>(out_scales.dptr),
                   padded_m,
@@ -1689,7 +1689,7 @@ void multi_tensor_swizzle_scaling_factors(const std::vector<Tensor*>& input,
     const bool use_rowwise_buffer = input[i]->scale_inv.has_data();
     const bool selected_rowwise = rowwise_swizzle && use_rowwise_buffer;
     const bool input_has_unpadded_outer_dim =
-        has_unpadded_outer_scale_dim(*input[i], selected_rowwise);
+        has_noncanonical_outer_scale_dim(*input[i], selected_rowwise);
     CheckInputTensor(*input[i], "scaling_factor_input",
                      check_scale_inv_shapes && !input_has_unpadded_outer_dim);
     CheckInputTensor(*output[i], "scaling_factor_output", check_scale_inv_shapes);

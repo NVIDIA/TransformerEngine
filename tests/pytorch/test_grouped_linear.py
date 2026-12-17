@@ -3827,7 +3827,7 @@ def test_swizzle_scales_and_pack_ptrs_for_discrete_weights(
     assert_close(data_ptrs, expected_data_ptrs)
 
     # Check scale pointer values
-    scale_bytes = scale_tensors[0].numel() * scale_tensors[0].element_size()
+    scale_bytes = ref_scale_tensors[0].numel() * ref_scale_tensors[0].element_size()
     expected_scale_ptrs = torch.tensor(
         [swizzled_scales_buffer.data_ptr() + i * scale_bytes for i in range(num_tensors)],
         dtype=torch.int64,

@@ -103,27 +103,40 @@ void CheckScaleTensorShape(const Tensor &t, std::string_view name) {
     }
   } else {
     if (is_mxfp_scaling(t.scaling_mode)) {
-      // Need (4, 128) alignment even for e8 scaling factor
       constexpr std::array<size_t, 2> block_alignment{128ul, 4ul};
       const auto [first_dim, last_dim] = t.flat_2d_dims();
+      const bool allow_unpadded_outer_dim =
+          is_mxfp8_scaling(t.scaling_mode) && !t.with_gemm_swizzled_scales;
 
       if (t.has_data()) {
         constexpr std::array<size_t, 2> block_shape{1, 32};
         const std::array<size_t, 2> expected{
-            DIVUP_TO_MULTIPLE(DIVUP(first_dim, block_shape[0]), block_alignment[0]),
+            allow_unpadded_outer_dim
+                ? first_dim
+                : DIVUP_TO_MULTIPLE(DIVUP(first_dim, block_shape[0]), block_alignment[0]),
             DIVUP_TO_MULTIPLE(DIVUP(last_dim, block_shape[1]), block_alignment[1])};
-        NVTE_CHECK(t.scale_inv.shape == expected, "Tensor \"", name,
-                   "\" has invalid scale_inv shape (expected ", expected, ", got ",
-                   t.scale_inv.shape, ")");
+        const auto &shape = t.scale_inv.shape;
+        NVTE_CHECK(
+            shape.size() == 2 && shape[1] == expected[1] &&
+                (allow_unpadded_outer_dim ? shape[0] >= expected[0] : shape[0] == expected[0]),
+            "Tensor \"", name, "\" has invalid scale_inv shape (expected ",
+            allow_unpadded_outer_dim ? "at least " : "exactly ", expected[0], " rows and exactly ",
+            expected[1], " columns, got ", shape, ")");
       }
       if (t.has_columnwise_data()) {
         constexpr std::array<size_t, 2> block_shape{32, 1};
         const std::array<size_t, 2> expected{
-            DIVUP_TO_MULTIPLE(DIVUP(first_dim, block_shape[0]), block_alignment[1]),
+            allow_unpadded_outer_dim
+                ? DIVUP(first_dim, block_shape[0])
+                : DIVUP_TO_MULTIPLE(DIVUP(first_dim, block_shape[0]), block_alignment[1]),
             DIVUP_TO_MULTIPLE(DIVUP(last_dim, block_shape[1]), block_alignment[0])};
-        NVTE_CHECK(t.columnwise_scale_inv.shape == expected, "Tensor \"", name,
-                   "\" has invalid columnwise_scale_inv shape (expected ", expected, ", got ",
-                   t.columnwise_scale_inv.shape, ")");
+        const auto &shape = t.columnwise_scale_inv.shape;
+        NVTE_CHECK(
+            shape.size() == 2 && shape[1] == expected[1] &&
+                (allow_unpadded_outer_dim ? shape[0] >= expected[0] : shape[0] == expected[0]),
+            "Tensor \"", name, "\" has invalid columnwise_scale_inv shape (expected ",
+            allow_unpadded_outer_dim ? "at least " : "exactly ", expected[0], " rows and exactly ",
+            expected[1], " columns, got ", shape, ")");
       }
     } else if (t.scaling_mode == NVTE_NVFP4_1D_SCALING) {
       const auto [first_dim, last_dim] = t.flat_2d_dims();

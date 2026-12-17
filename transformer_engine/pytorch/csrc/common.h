@@ -335,7 +335,8 @@ class MXFP8Quantizer : public Quantizer {
   void quantize(const TensorWrapper& input, TensorWrapper& out,
                 const std::optional<TensorWrapper>& noop_flag = std::nullopt) override;
 
-  std::vector<size_t> get_scale_shape(const std::vector<size_t>& shape, bool columnwise) const;
+  std::vector<size_t> get_scale_shape(const std::vector<size_t>& shape, bool columnwise,
+                                      bool pad_outer_dim = true) const;
 };
 
 class NVFP4Quantizer : public Quantizer {

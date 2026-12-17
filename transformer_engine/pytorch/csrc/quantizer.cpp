@@ -1506,9 +1506,8 @@ std::pair<TensorWrapper, py::object> MXFP8Quantizer::create_tensor(
 
   // Tensor dimensions
   const std::vector<int64_t> shape_int64(shape.begin(), shape.end());
-  const auto [flat_first_dim, flat_last_dim] = get_2d_dims(shape);
-  const auto rowwise_scale_inv_shape = get_scale_shape(shape, false);
-  const auto columnwise_scale_inv_shape = get_scale_shape(shape, true);
+  const auto rowwise_scale_inv_shape = get_scale_shape(shape, false, with_gemm_swizzled_scales);
+  const auto columnwise_scale_inv_shape = get_scale_shape(shape, true, with_gemm_swizzled_scales);
 
   // Allocate tensors
   at::Tensor rowwise_data_tensor, rowwise_scale_inv_tensor;
@@ -1722,6 +1721,8 @@ std::pair<TensorWrapper, py::object> MXFP8Quantizer::convert_and_update_tensor(
 
   // Scaling factor format
   const bool with_gemm_swizzled_scales = this->optimize_for_gemm;
+  const bool scale_layout_changed =
+      tensor.attr("_with_gemm_swizzled_scales").cast<bool>() != with_gemm_swizzled_scales;
 
   // Extract buffers from Python tensor
   auto get_tensor = [&tensor](const char* name) -> std::optional<at::Tensor> {
@@ -1758,8 +1759,10 @@ std::pair<TensorWrapper, py::object> MXFP8Quantizer::convert_and_update_tensor(
       rowwise_data = at::empty(shape_int64, opts);
       tensor.attr("_rowwise_data") = *rowwise_data;
     }
-    if (!rowwise_scale_inv) {
-      const auto scale_inv_shape = get_scale_shape(shape, false);
+    if (!rowwise_scale_inv ||
+        (scale_layout_changed && getTensorShape(*rowwise_scale_inv) !=
+                                     get_scale_shape(shape, false, with_gemm_swizzled_scales))) {
+      const auto scale_inv_shape = get_scale_shape(shape, false, with_gemm_swizzled_scales);
       const std::vector<int64_t> scale_inv_shape_int64(scale_inv_shape.begin(),
                                                        scale_inv_shape.end());
       const auto opts = at::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA);
@@ -1785,8 +1788,10 @@ std::pair<TensorWrapper, py::object> MXFP8Quantizer::convert_and_update_tensor(
       columnwise_data = at::empty(shape_int64, opts);
       tensor.attr("_columnwise_data") = *columnwise_data;
     }
-    if (!columnwise_scale_inv) {
-      const auto scale_inv_shape = get_scale_shape(shape, true);
+    if (!columnwise_scale_inv ||
+        (scale_layout_changed && getTensorShape(*columnwise_scale_inv) !=
+                                     get_scale_shape(shape, true, with_gemm_swizzled_scales))) {
+      const auto scale_inv_shape = get_scale_shape(shape, true, with_gemm_swizzled_scales);
       const std::vector<int64_t> scale_inv_shape_int64(scale_inv_shape.begin(),
                                                        scale_inv_shape.end());
       const auto opts = at::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA);
@@ -1843,30 +1848,14 @@ void MXFP8Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
 }
 
 std::vector<size_t> MXFP8Quantizer::get_scale_shape(const std::vector<size_t>& shape,
-                                                    bool columnwise) const {
-  size_t numel = 1;
-  for (auto s : shape) {
-    numel *= s;
+                                                    bool columnwise, bool pad_outer_dim) const {
+  const auto [first_dim, last_dim] = get_2d_dims(shape);
+  if (columnwise) {
+    const auto scale_rows = ceildiv(first_dim, MXFP8_BLOCK_SIZE);
+    return {pad_outer_dim ? roundup(scale_rows, 4) : scale_rows, roundup(last_dim, 128)};
   }
-
-  auto last_dim = shape.back();
-
-  std::vector<size_t> scale_shape;
-
-  bool rowwise_usage = !columnwise;
-
-  if (rowwise_usage) {
-    // rowwise scaling factor shape
-    size_t sinv0 = roundup(numel / last_dim, 128);
-    size_t sinv1 = roundup(ceildiv(last_dim, MXFP8_BLOCK_SIZE), 4);
-    scale_shape = {sinv0, sinv1};
-  } else {
-    // columnwise scaling factor shape
-    size_t sinv0 = roundup(ceildiv(numel / last_dim, MXFP8_BLOCK_SIZE), 4);
-    size_t sinv1 = roundup(last_dim, 128);
-    scale_shape = {sinv0, sinv1};
-  }
-  return scale_shape;
+  return {pad_outer_dim ? roundup(first_dim, 128) : first_dim,
+          roundup(ceildiv(last_dim, MXFP8_BLOCK_SIZE), 4)};
 }
 
 NVFP4Quantizer::NVFP4Quantizer(const py::handle& quantizer) : Quantizer(quantizer) {

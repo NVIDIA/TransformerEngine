@@ -1212,6 +1212,11 @@ class GroupedTensorStorage:
                     # Calculate expected scale shape for MXFP8
                     scale_shape = quantizer.get_scale_shape(tensor_shape, False)
                     rowwise_scale_inv = scale_inv_buffer[scale_start:scale_end].view(scale_shape)
+                    if not self._with_gemm_swizzled_scales:
+                        compact_shape = quantizer.get_scale_shape(
+                            tensor_shape, False, pad_outer_dim=False
+                        )
+                        rowwise_scale_inv = rowwise_scale_inv[: compact_shape[0]]
 
                 if (
                     self.columnwise_scale_inv is not None
@@ -1225,6 +1230,11 @@ class GroupedTensorStorage:
                     columnwise_scale_inv = columnwise_scale_inv_buffer[
                         cscale_start:cscale_end
                     ].view(cscale_shape)
+                    if not self._with_gemm_swizzled_scales:
+                        compact_shape = quantizer.get_scale_shape(
+                            tensor_shape, True, pad_outer_dim=False
+                        )
+                        columnwise_scale_inv = columnwise_scale_inv[: compact_shape[0]]
 
                 if quantizer.internal:
                     mxfp8_tensor_class = MXFP8TensorStorage
@@ -1239,7 +1249,7 @@ class GroupedTensorStorage:
                     columnwise_scale_inv=columnwise_scale_inv,
                     fp8_dtype=quantizer.dtype,
                     quantizer=quantizer,
-                    with_gemm_swizzled_scales=quantizer.optimize_for_gemm,
+                    with_gemm_swizzled_scales=self._with_gemm_swizzled_scales,
                 )
                 result.append(tensor)
 

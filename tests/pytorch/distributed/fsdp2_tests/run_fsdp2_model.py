@@ -413,6 +413,130 @@ def test_distributed(recipe_name, fp8_init, sharding_dims, layer_type):
     _run_training(args)
 
 
+@pytest.mark.parametrize("local_rows", [64, 96])
+@pytest.mark.parametrize("reshard_after_forward", [False, True])
+def test_mxfp8_compact_outer_scales(local_rows, reshard_after_forward):
+    """Shard primary MXFP8 weights without padding their local scale rows."""
+    supported, reason = te.is_mxfp8_available(return_reason=True)
+    if not supported:
+        pytest.skip(reason)
+    world_size = dist.get_world_size()
+    if world_size < 2:
+        pytest.skip("Requires at least two FSDP ranks")
+    rank = dist.get_rank()
+    device = torch.device("cuda", torch.cuda.current_device())
+    recipe = transformer_engine.common.recipe.MXFP8BlockScaling()
+    torch.manual_seed(42)
+    weight = (
+        torch.randint(0, 2, (local_rows * world_size, 128), device=device)
+        .mul(2)
+        .sub(1)
+        .to(torch.bfloat16)
+    )
+    with te.quantized_model_init(enabled=True, recipe=recipe):
+        model = te.Linear(
+            128, local_rows * world_size, bias=False, params_dtype=torch.bfloat16, device=device
+        )
+    with torch.no_grad():
+        model.weight.copy_(weight)
+    fully_shard(
+        model,
+        mesh=get_device_mesh(world_size, [world_size]),
+        reshard_after_forward=reshard_after_forward,
+    )
+    shard = model.weight.to_local()
+    assert shard.shape == (local_rows, 128)
+    assert shard._rowwise_scale_inv.shape == (local_rows, 4)
+    if shard._columnwise_scale_inv is not None:
+        assert shard._columnwise_scale_inv.shape == (local_rows // 32, 128)
+    torch.testing.assert_close(shard.dequantize(), weight.chunk(world_size)[rank], rtol=0, atol=0)
+
+    for _ in range(2):
+        model.zero_grad(set_to_none=True)
+        inp = (
+            torch.randint(0, 2, (32, 128), device=device)
+            .mul(2)
+            .sub(1)
+            .to(torch.bfloat16)
+            .requires_grad_()
+        )
+        grad_output = (
+            torch.randint(0, 2, (32, local_rows * world_size), device=device)
+            .mul(2)
+            .sub(1)
+            .to(torch.bfloat16)
+        )
+        ref_input = inp.detach().clone().requires_grad_()
+        ref_weight = weight.clone().requires_grad_()
+        ref_output = F.linear(ref_input, ref_weight)
+        ref_output.backward(grad_output)
+        with te.autocast(enabled=True, recipe=recipe):
+            output = model(inp)
+        output.backward(grad_output)
+        torch.testing.assert_close(output, ref_output, rtol=0, atol=0)
+        torch.testing.assert_close(inp.grad, ref_input.grad, rtol=0, atol=0)
+        torch.testing.assert_close(
+            model.weight.grad.to_local(), ref_weight.grad.chunk(world_size)[rank], rtol=0, atol=0
+        )
+        assert model.weight.to_local()._rowwise_scale_inv.shape == (local_rows, 4)
+
+
+@pytest.mark.parametrize("legacy_input", [False, True])
+@pytest.mark.parametrize("legacy_output", [False, True])
+def test_mxfp8_compact_all_gather(legacy_input, legacy_output):
+    """Gather compact scales into either compact or legacy padded output buffers."""
+    supported, reason = te.is_mxfp8_available(return_reason=True)
+    if not supported:
+        pytest.skip(reason)
+    world_size = dist.get_world_size()
+    if world_size < 2:
+        pytest.skip("Requires at least two ranks")
+    quantizer = te.MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    quantizer.optimize_for_gemm = False
+    source = torch.full((32, 80), dist.get_rank() + 1, dtype=torch.bfloat16, device="cuda")
+    inp = quantizer(source)
+    output_shape = (32 * world_size, 80)
+    out = quantizer.make_empty(output_shape, dtype=source.dtype, device=source.device)
+    for tensor, legacy in ((inp, legacy_input), (out, legacy_output)):
+        if legacy:
+            for columnwise in (False, True):
+                name = "_columnwise_scale_inv" if columnwise else "_rowwise_scale_inv"
+                scales = getattr(tensor, name)
+                padded = torch.zeros(
+                    quantizer.get_scale_shape(tensor.shape, columnwise),
+                    dtype=torch.uint8,
+                    device=source.device,
+                )
+                padded[: scales.shape[0]].copy_(scales)
+                setattr(tensor, name, padded)
+    gathered, handle = te.distributed.gather_along_first_dim(
+        inp, dist.group.WORLD, quantizer=quantizer, output_tensor=out
+    )
+    assert gathered is out
+    if handle is not None:
+        handle.wait()
+    expected = torch.empty(output_shape, dtype=source.dtype, device=source.device)
+    dist.all_gather_into_tensor(expected, source)
+    reference = quantizer(expected)
+    for columnwise in (False, True):
+        direction = "columnwise" if columnwise else "rowwise"
+        torch.testing.assert_close(
+            getattr(out, f"_{direction}_data"),
+            getattr(reference, f"_{direction}_data"),
+            rtol=0,
+            atol=0,
+        )
+        scales = getattr(reference, f"_{direction}_scale_inv")
+        valid_columns = 80 if columnwise else 3
+        torch.testing.assert_close(
+            getattr(out, f"_{direction}_scale_inv")[: scales.shape[0], :valid_columns],
+            scales[:, :valid_columns],
+            rtol=0,
+            atol=0,
+        )
+    torch.testing.assert_close(out.dequantize(), expected, rtol=0, atol=0)
+
+
 def test_distributed_hybrid(hybrid_recipe_name):
     """FSDP2 training with hybrid quantized_model_init.
 

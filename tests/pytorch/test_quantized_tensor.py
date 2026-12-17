@@ -1238,10 +1238,15 @@ class TestMXFP8Tensor:
 
         assert quantizer.get_scale_shape(shape, columnwise=False) == (128, 4)
         assert quantizer.get_scale_shape(shape, columnwise=True) == (4, 128)
+        assert quantizer.get_scale_shape(shape, columnwise=False, pad_outer_dim=False) == (
+            shape[0],
+            4,
+        )
+        assert quantizer.get_scale_shape(shape, columnwise=True, pad_outer_dim=False) == (1, 128)
 
         empty = quantizer.make_empty(shape, dtype=torch.bfloat16, device="cuda")
-        assert empty._rowwise_scale_inv.shape == (128, 4)
-        assert empty._columnwise_scale_inv.shape == (4, 128)
+        assert empty._rowwise_scale_inv.shape == (shape[0], 4)
+        assert empty._columnwise_scale_inv.shape == (1, 128)
 
     @pytest.mark.parametrize("fp8_dtype", _fp8_dtypes)
     @pytest.mark.parametrize("dtype", _dtypes)
