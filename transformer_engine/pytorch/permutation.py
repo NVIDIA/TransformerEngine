@@ -1001,24 +1001,49 @@ def moe_permute_and_pad_with_probs(
     if align_size <= 0:
         raise ValueError(f"align_size must be positive, got {align_size}.")
 
-    # Ensure tokens_per_expert is on the same device as input to avoid device transfers
-    if tokens_per_expert.device != inp.device:
-        tokens_per_expert = tokens_per_expert.to(inp.device)
-
-    # Calculate aligned token counts per expert
-    target_tokens_per_expert = (torch.ceil(tokens_per_expert / align_size) * align_size).long()
-
-    if torch.equal(tokens_per_expert, target_tokens_per_expert):
-        pad_offsets = None
+    if (
+        tokens_per_expert.device.type == "cpu"
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        # Keep small [num_experts] token counts on CPU to avoid H2D copy followed by
+        # synchronous torch.equal / .sum().item() pipeline stalls. Use pinned host memory
+        # for the async H2D transfer of pad_offsets so CachingHostAllocator tracks stream
+        # lifetime safely.
+        tokens_per_expert_i64 = tokens_per_expert.to(torch.int64)
+        target_tokens_per_expert = (
+            (tokens_per_expert_i64 + align_size - 1) // align_size
+        ) * align_size
+        if torch.equal(tokens_per_expert_i64, target_tokens_per_expert):
+            pad_offsets = None
+        else:
+            pad_lengths = target_tokens_per_expert - tokens_per_expert_i64
+            cum_pad = torch.cumsum(pad_lengths, dim=0)
+            pad_offsets = (
+                torch.cat([torch.zeros(1, dtype=cum_pad.dtype), cum_pad[:-1]])
+                .pin_memory()
+                .to(inp.device, non_blocking=True)
+            )
+        num_out_tokens = int(target_tokens_per_expert.sum().item())
     else:
-        pad_lengths = target_tokens_per_expert - tokens_per_expert
-        cum_pad = torch.cumsum(pad_lengths, dim=0)
-        pad_offsets = torch.cat(
-            [torch.zeros(1, dtype=cum_pad.dtype, device=inp.device), cum_pad[:-1]]
-        )
+        # Ensure tokens_per_expert is on the same device as input to avoid device transfers
+        if tokens_per_expert.device != inp.device:
+            tokens_per_expert = tokens_per_expert.to(inp.device)
+
+        # Calculate aligned token counts per expert
+        target_tokens_per_expert = (torch.ceil(tokens_per_expert / align_size) * align_size).long()
+
+        if torch.equal(tokens_per_expert, target_tokens_per_expert):
+            pad_offsets = None
+        else:
+            pad_lengths = target_tokens_per_expert - tokens_per_expert
+            cum_pad = torch.cumsum(pad_lengths, dim=0)
+            pad_offsets = torch.cat(
+                [torch.zeros(1, dtype=cum_pad.dtype, device=inp.device), cum_pad[:-1]]
+            )
+        num_out_tokens = target_tokens_per_expert.sum().item()
 
     output, row_id_map, permuted_probs = torch.ops.te_moe.permute_mask_map_fwd(
-        inp, routing_map, target_tokens_per_expert.sum().item(), probs, pad_offsets
+        inp, routing_map, num_out_tokens, probs, pad_offsets
     )
     return output, permuted_probs, row_id_map, pad_offsets, target_tokens_per_expert
 
