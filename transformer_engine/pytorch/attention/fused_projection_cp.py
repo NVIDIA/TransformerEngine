@@ -98,27 +98,21 @@ class _THDReorder(torch.autograd.Function):
     """Reuse TE's THD permutation with its explicit inverse in autograd."""
 
     @staticmethod
-    def forward(ctx, x, cu_seqlens, cp, to_sequence):
-        """Permute packed token rows into the requested order."""
+    def forward(ctx, x, cu_seqlens, cp):
+        """Restore sequence order after the QKV exchange."""
         ctx.save_for_backward(cu_seqlens)
-        ctx.cp, ctx.to_sequence = cp, to_sequence
-        reorder = (
-            thd_cp_rank_order_to_sequence_order
-            if to_sequence
-            else thd_sequence_order_to_cp_rank_order
-        )
-        return reorder(x.contiguous(), cu_seqlens, cp)
+        ctx.cp = cp
+        return thd_cp_rank_order_to_sequence_order(x.contiguous(), cu_seqlens, cp)
 
     @staticmethod
     def backward(ctx, grad):
         """Restore the incoming gradient to the original token order."""
         (cu_seqlens,) = ctx.saved_tensors
-        reorder = (
-            thd_sequence_order_to_cp_rank_order
-            if ctx.to_sequence
-            else thd_cp_rank_order_to_sequence_order
+        return (
+            thd_sequence_order_to_cp_rank_order(grad.contiguous(), cu_seqlens, ctx.cp),
+            None,
+            None,
         )
-        return reorder(grad.contiguous(), cu_seqlens, ctx.cp), None, None, None
 
 
 def _linear_supported(linear):
@@ -420,9 +414,9 @@ class _ProjectionCPFusionPlan:
         """Order the exchanged QKV rows for attention and rotary embeddings."""
         width = self.qkv_width // self.cp
         if self.format == "thd":
-            return _THDReorder.apply(
-                raw.view(-1, width // self.d, self.d), self.cu, self.cp, True
-            ).view(-1, width)
+            return _THDReorder.apply(raw.view(-1, width // self.d, self.d), self.cu, self.cp).view(
+                -1, width
+            )
         shape = (self.batch, self.cp * self.sequence)
         if self.format == "sbhd":
             shape = shape[::-1]
@@ -719,7 +713,7 @@ def prepare_projection_cp_fusion(
     )
     if not same_input or mask != contract["mask"]:
         # Older graphs keep their contract. New inputs or newly enabled projections need validation.
-        ready = same_input and contract["ready"] and not (mask & ~contract["mask"])
+        ready = same_input and contract["ready"]
         contract = {
             "group": group,
             "signature": signature,
