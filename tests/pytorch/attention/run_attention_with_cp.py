@@ -1245,12 +1245,12 @@ def _check_projection_cp_fusion_reuse(candidate, reference, x, dy, rope, metadat
         )
         assert plan.qkv_proj.validate_group
     step(cu, (0, 0, 0))
-    _set_projection_fusion(candidate, fuse_qkv_proj=False, fuse_out_proj=False)
-    _set_projection_fusion(candidate, fuse_qkv_proj=True, fuse_out_proj=True)
+    _set_projection_fusion(candidate, fuse_qkv_proj_cp=False, fuse_out_proj_cp=False)
+    _set_projection_fusion(candidate, fuse_qkv_proj_cp=True, fuse_out_proj_cp=True)
     step(cu, (14, 14, 0))  # No forward observed the all-off configuration.
-    _set_projection_fusion(candidate, fuse_out_proj=False)
+    _set_projection_fusion(candidate, fuse_out_proj_cp=False)
     step(cu, (0, 0, 0))
-    _set_projection_fusion(candidate, fuse_out_proj=True)
+    _set_projection_fusion(candidate, fuse_out_proj_cp=True)
     step(cu, (14, 14, 0))  # Re-enable backend preflight without repeating the TE agreement.
     cu = cu.clone()
     step(cu, (0, 0, 1))  # Equivalent new identity rereads without changing the contract.
@@ -1307,14 +1307,14 @@ def _check_projection_cp_fusion_reuse(candidate, reference, x, dy, rope, metadat
     # A backward from an older mask must not certify a newly enabled kernel.
     a = torch.tensor([0, 32 * cp, 80 * cp], device="cuda", dtype=torch.int32)
     candidate.zero_grad(set_to_none=True)
-    _set_projection_fusion(candidate, fuse_out_proj=False)
+    _set_projection_fusion(candidate, fuse_out_proj_cp=False)
     ya = candidate(x.clone().requires_grad_(), rotary_pos_emb=rope, **arguments(a))
     state_a = candidate._megaup_validated_contract
     with patch.object(dist, "all_gather_object", wraps=dist.all_gather_object) as gathers:
         yb = candidate(x.clone().requires_grad_(), rotary_pos_emb=rope, **arguments(a))
         assert gathers.call_count == 4  # Only the QKV forward uses a fused kernel.
     assert candidate._megaup_validated_contract is state_a and not state_a["ready"]
-    _set_projection_fusion(candidate, fuse_out_proj=True)
+    _set_projection_fusion(candidate, fuse_out_proj_cp=True)
     yc = candidate(
         x.clone().requires_grad_(), rotary_pos_emb=rope, **arguments(a, maximum + 2 * cp)
     )
@@ -1356,7 +1356,7 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
         }
     ).cuda()
     rectangular.set_context_parallel_group(
-        group, ranks, mha.core_attention.cp_stream, "a2a", fuse_qkv_proj=True
+        group, ranks, mha.core_attention.cp_stream, "a2a", fuse_qkv_proj_cp=True
     )
     assert prepare_projection_cp_fusion(rectangular, x, **plan_args) is None
 
@@ -1377,9 +1377,9 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
     with proj.register_forward_hook(lambda *_: calls.append(True)), patch.object(
         mha, "proj", proj
     ), torch.no_grad():
-        _set_projection_fusion(mha, fuse_qkv_proj=False, fuse_out_proj=False)
+        _set_projection_fusion(mha, fuse_qkv_proj_cp=False, fuse_out_proj_cp=False)
         expected = mha(x)
-        _set_projection_fusion(mha, fuse_qkv_proj=True, fuse_out_proj=True)
+        _set_projection_fusion(mha, fuse_qkv_proj_cp=True, fuse_out_proj_cp=True)
         torch.testing.assert_close(mha(x), expected, atol=0, rtol=0)
         assert len(calls) == 2
 
@@ -1387,11 +1387,13 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
         pass
 
     with pytest.raises(ValueError, match="all CP ranks"):
-        _set_projection_fusion(mha, fuse_qkv_proj=dist.get_rank(group) == 0, fuse_out_proj=False)
-    _set_projection_fusion(mha, fuse_qkv_proj=False)
+        _set_projection_fusion(
+            mha, fuse_qkv_proj_cp=dist.get_rank(group) == 0, fuse_out_proj_cp=False
+        )
+    _set_projection_fusion(mha, fuse_qkv_proj_cp=False)
     rank_input = x.as_subclass(TensorSubclass) if dist.get_rank(group) == 0 else x
     assert prepare_projection_cp_fusion(mha, rank_input, **plan_args) is None
-    _set_projection_fusion(mha, fuse_qkv_proj=False, fuse_out_proj=False)
+    _set_projection_fusion(mha, fuse_qkv_proj_cp=False, fuse_out_proj_cp=False)
     with patch.object(implementation, "prepare_projection_cp_fusion", side_effect=AssertionError):
         torch.testing.assert_close(mha(x), other_mha(x))
     assert group not in implementation._RUNTIMES
@@ -1399,7 +1401,7 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
     capacity = x.numel() // x.shape[-1] + 2
     with pytest.raises(ValueError, match="positive integer"):
         _set_projection_fusion(mha, max_local_tokens=True)
-    _set_projection_fusion(mha, fuse_out_proj=True)
+    _set_projection_fusion(mha, fuse_out_proj_cp=True)
     assert prepare_projection_cp_fusion(mha, torch.cat((x, x)), **plan_args) is None
     assert group not in implementation._RUNTIMES
     first = prepare_projection_cp_fusion(mha, x, **plan_args)
@@ -1412,13 +1414,13 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
     # Enabling QKV later must use the group's established row capacity.
     with pytest.raises(ValueError, match="configured capacity"):
         _set_projection_fusion(mha, max_local_tokens=capacity + 2)
-    _set_projection_fusion(mha, fuse_qkv_proj=True)
+    _set_projection_fusion(mha, fuse_qkv_proj_cp=True)
     both = prepare_projection_cp_fusion(mha, x, **plan_args)
     assert (
         both.qkv_proj.runtime.max_rows == capacity
         and both.out_proj.runtime is first.out_proj.runtime
     )
-    _set_projection_fusion(other_mha, fuse_qkv_proj=False, fuse_out_proj=True)
+    _set_projection_fusion(other_mha, fuse_qkv_proj_cp=False, fuse_out_proj_cp=True)
     # A layer can use the output arena even if its QKV width differs.
     alternate = MultiheadAttention(
         **{**arguments, "num_gqa_groups": arguments["num_attention_heads"]}
@@ -1433,7 +1435,7 @@ def _check_projection_cp_fusion_planning(mha, other_mha, arguments, x, ranks, gr
         assert other.out_proj.validate_group and other.qkv_proj is None
         assert both.qkv_proj.runtime is not None and gathers.call_count == 0
 
-    _set_projection_fusion(mha, fuse_qkv_proj=True, fuse_out_proj=True)
+    _set_projection_fusion(mha, fuse_qkv_proj_cp=True, fuse_out_proj_cp=True)
 
 
 def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_sites=False):
@@ -1576,8 +1578,8 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                 ranks,
                 candidate.core_attention.cp_stream,
                 "a2a",
-                fuse_qkv_proj=fuse_qkv,
-                fuse_out_proj=False,
+                fuse_qkv_proj_cp=fuse_qkv,
+                fuse_out_proj_cp=False,
                 max_local_tokens=capacity,
             )
             layer.zero_grad(set_to_none=True)
@@ -1700,8 +1702,8 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                     ranks,
                     torch.cuda.Stream(),
                     "a2a",
-                    fuse_qkv_proj=True,
-                    fuse_out_proj=True,
+                    fuse_qkv_proj_cp=True,
+                    fuse_out_proj_cp=True,
                     max_local_tokens=capacity,
                 )
                 rope = RotaryPositionEmbedding(128)(maximum).cuda() if use_rope else None
@@ -1813,8 +1815,8 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         if test_sites:
                             _set_projection_fusion(
                                 candidate,
-                                fuse_qkv_proj=bool(mask & _FusedProjections.QKV),
-                                fuse_out_proj=bool(mask & _FusedProjections.OUT),
+                                fuse_qkv_proj_cp=bool(mask & _FusedProjections.QKV),
+                                fuse_out_proj_cp=bool(mask & _FusedProjections.OUT),
                             )
                         calls = []
 
@@ -1878,7 +1880,9 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         for name, param in candidate.named_parameters():
                             compare(param.grad, ref_parameters[name].grad, name)
                     if test_sites:
-                        _set_projection_fusion(candidate, fuse_qkv_proj=True, fuse_out_proj=True)
+                        _set_projection_fusion(
+                            candidate, fuse_qkv_proj_cp=True, fuse_out_proj_cp=True
+                        )
                     if not thd:
                         compare(old_gammas[1].grad, old_gammas[0].grad, "original gamma gradient")
                     assert tuple(i - j for i, j in zip(cp_calls, cp_before)) == (
@@ -2033,12 +2037,12 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         ranks,
                         torch.cuda.Stream(),
                         "a2a",
-                        fuse_qkv_proj=True,
-                        fuse_out_proj=True,
+                        fuse_qkv_proj_cp=True,
+                        fuse_out_proj_cp=True,
                     )
                     for enabled in (False, True):
                         _set_projection_fusion(
-                            candidate, fuse_qkv_proj=enabled, fuse_out_proj=enabled
+                            candidate, fuse_qkv_proj_cp=enabled, fuse_out_proj_cp=enabled
                         )
                         results = []
                         for module, value, kwargs in (
@@ -2120,14 +2124,18 @@ def run_mha_with_projection_cp_fusion(gqa_only=False, norm_only=False, test_site
                         ranks,
                         torch.cuda.Stream(),
                         "a2a",
-                        fuse_qkv_proj=True,
-                        fuse_out_proj=True,
+                        fuse_qkv_proj_cp=True,
+                        fuse_out_proj_cp=True,
                     )
                     before = (peer_calls, pull_calls)
                     with torch.no_grad():
-                        _set_projection_fusion(fallback, fuse_qkv_proj=False, fuse_out_proj=False)
+                        _set_projection_fusion(
+                            fallback, fuse_qkv_proj_cp=False, fuse_out_proj_cp=False
+                        )
                         expected = fallback(x, rotary_pos_emb=rope, **metadata)
-                        _set_projection_fusion(fallback, fuse_qkv_proj=True, fuse_out_proj=True)
+                        _set_projection_fusion(
+                            fallback, fuse_qkv_proj_cp=True, fuse_out_proj_cp=True
+                        )
                         actual = fallback(x, rotary_pos_emb=rope, **metadata)
                     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
                     assert (peer_calls, pull_calls) == before

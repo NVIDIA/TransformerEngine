@@ -673,8 +673,8 @@ class MultiheadAttention(torch.nn.Module):
         cp_comm_type: str = "p2p",
         load_balancing_strategy=CPLoadBalancingStrategy.DUAL_CHUNK_SWAP,
         *,
-        fuse_qkv_proj: bool | None = None,
-        fuse_out_proj: bool | None = None,
+        fuse_qkv_proj_cp: bool | None = None,
+        fuse_out_proj_cp: bool | None = None,
         max_local_tokens: int | None = None,
     ) -> None:
         """
@@ -707,7 +707,7 @@ class MultiheadAttention(torch.nn.Module):
                         p2p between sub-groups (e.g., via IBLink).
         load_balancing_strategy : CPLoadBalancingStrategy
                                   token partition strategy for context-parallel attention.
-        fuse_qkv_proj, fuse_out_proj : optional bool
+        fuse_qkv_proj_cp, fuse_out_proj_cp : optional bool
                       Fuse the selected self-attention projection's forward and input-gradient
                       GEMMs with all-to-all. Both default off. On the same CP group, omitted
                       switches keep their values. Configure the group on one layer on every CP rank,
@@ -723,12 +723,14 @@ class MultiheadAttention(torch.nn.Module):
                       size before or when first enabling fusion. Workspaces allocate on first
                       use; larger batches use native attention.
         """
-        if any(value is not None for value in (fuse_qkv_proj, fuse_out_proj, max_local_tokens)):
+        if any(
+            value is not None for value in (fuse_qkv_proj_cp, fuse_out_proj_cp, max_local_tokens)
+        ):
             global _projection_ops
             from . import fused_projection_cp
 
             fused_projection_cp._configure_group(
-                cp_group, fuse_qkv_proj, fuse_out_proj, max_local_tokens
+                cp_group, fuse_qkv_proj_cp, fuse_out_proj_cp, max_local_tokens
             )
             _projection_ops = fused_projection_cp
         if isinstance(cp_group, dist_group_type):

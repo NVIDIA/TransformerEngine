@@ -599,8 +599,8 @@ class TransformerLayer(torch.nn.Module):
         cp_comm_type: str = "p2p",
         load_balancing_strategy=CPLoadBalancingStrategy.DUAL_CHUNK_SWAP,
         *,
-        fuse_qkv_proj: bool | None = None,
-        fuse_out_proj: bool | None = None,
+        fuse_qkv_proj_cp: bool | None = None,
+        fuse_out_proj_cp: bool | None = None,
         max_local_tokens: int | None = None,
     ) -> None:
         r"""
@@ -634,7 +634,7 @@ class TransformerLayer(torch.nn.Module):
         load_balancing_strategy : CPLoadBalancingStrategy
                                   token partition strategy for context-parallel attention.
                                   ``NO_LOAD_BALANCE`` is experimental.
-        fuse_qkv_proj, fuse_out_proj, max_local_tokens : optional
+        fuse_qkv_proj_cp, fuse_out_proj_cp, max_local_tokens : optional
                                   Forwarded to self-attention. See
                                   :meth:`MultiheadAttention.set_context_parallel_group`.
         """
@@ -644,11 +644,11 @@ class TransformerLayer(torch.nn.Module):
             if load_balancing_strategy is CPLoadBalancingStrategy.DUAL_CHUNK_SWAP
             else {"load_balancing_strategy": load_balancing_strategy}
         )
-        fusion_kwargs = {
+        fused_proj_cp_kwargs = {
             name: value
             for name, value in (
-                ("fuse_qkv_proj", fuse_qkv_proj),
-                ("fuse_out_proj", fuse_out_proj),
+                ("fuse_qkv_proj_cp", fuse_qkv_proj_cp),
+                ("fuse_out_proj_cp", fuse_out_proj_cp),
                 ("max_local_tokens", max_local_tokens),
             )
             if value is not None
@@ -664,7 +664,7 @@ class TransformerLayer(torch.nn.Module):
                     cp_stream,
                     cp_comm_type,
                     **load_balancing_kwargs,
-                    **(fusion_kwargs if child is self.self_attention else {}),
+                    **(fused_proj_cp_kwargs if child is self.self_attention else {}),
                 )
 
     def forward(

@@ -1706,19 +1706,19 @@ def test_projection_cp_fusion_constructor_gate():
             def set_context_parallel_group(self, group, ranks, stream, comm_type):
                 assert group is dist.group.WORLD
         layer.legacy = LegacyChild()
-        layer.set_context_parallel_group(*args, fuse_out_proj=None, max_local_tokens=None)
+        layer.set_context_parallel_group(*args, fuse_out_proj_cp=None, max_local_tokens=None)
         norm.set_context_parallel_group(*args)
         assert "transformer_engine.pytorch.attention.fused_projection_cp" not in sys.modules
         with pytest.raises(ValueError, match="max_local_tokens"):
-            plain.set_context_parallel_group(*args, fuse_qkv_proj=True)
-        plain.set_context_parallel_group(*args, fuse_qkv_proj=True, max_local_tokens=64)
+            plain.set_context_parallel_group(*args, fuse_qkv_proj_cp=True)
+        plain.set_context_parallel_group(*args, fuse_qkv_proj_cp=True, max_local_tokens=64)
         with pytest.raises(TypeError, match="booleans"):
-            plain.set_context_parallel_group(*args, fuse_qkv_proj=False, fuse_out_proj=1)
+            plain.set_context_parallel_group(*args, fuse_qkv_proj_cp=False, fuse_out_proj_cp=1)
         from transformer_engine.pytorch.attention.fused_projection_cp import _group_mask
         assert _group_mask(norm.core_attention.cp_group) == _FusedProjections.QKV
-        plain.set_context_parallel_group(*args, fuse_out_proj=True)
+        plain.set_context_parallel_group(*args, fuse_out_proj_cp=True)
         assert _group_mask(args[0]) == _FusedProjections.ALL
-        layer.set_context_parallel_group(*args, fuse_qkv_proj=False)
+        layer.set_context_parallel_group(*args, fuse_qkv_proj_cp=False)
         assert _group_mask(plain.core_attention.cp_group) == _FusedProjections.OUT
         assert "mega_up" not in sys.modules
         dist.destroy_process_group()
@@ -1753,8 +1753,8 @@ def test_projection_cp_fusion_norm_native_api(normalization, bias, request):
         list(range(dist.get_world_size())),
         None,
         "a2a",
-        fuse_qkv_proj=True,
-        fuse_out_proj=True,
+        fuse_qkv_proj_cp=True,
+        fuse_out_proj_cp=True,
         max_local_tokens=32,
     )
     candidate_mha.load_state_dict(native_mha.state_dict(), strict=True)
