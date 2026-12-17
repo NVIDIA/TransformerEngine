@@ -236,7 +236,8 @@ def _wait_cases(process, directory, cases, ranks, started, outcomes):
         for name, status, successes, reason, reusable, finished in records:
             if not completed <= finished <= deadline:
                 raise TimeoutError(f"EP case {case} completed outside its deadline")
-            if status == "fail":
+            if name == case and status == "fail":
+                outcomes[case] = status, reason
                 raise RuntimeError(reason)
             if (name, status, reusable) != (case, verdict, clean):
                 raise ValueError(f"EP ranks disagree on the result for {case}")
@@ -303,11 +304,19 @@ def _launch_cases(cases, ranks, *, keep_log):
             output = f"EP worker log ({destination})\n" + "\n".join(output.splitlines()[-40:])
         except OSError as exc:
             error = shutdown_error = f"{error or ''}\nCould not retain EP session log: {exc}"
+
+    failed_case = next((case for case, (status, _) in outcomes.items() if status == "fail"), None)
+    if failed_case is not None:
+        _, reason = outcomes[failed_case]
+        if shutdown_error and shutdown_error != reason:
+            reason = f"{reason}\n{shutdown_error}"
+        outcomes[failed_case] = "fail", f"{reason}\n{output}"
+
     unfinished = [case for case in cases if case not in outcomes]
     if unfinished:
         detail = f"{error}\nUNFINISHED EP cases: {', '.join(unfinished)}\n{output}"
         outcomes.update(dict.fromkeys(unfinished, ("fail", detail)))
-    elif shutdown_error:
+    elif shutdown_error and failed_case is None:
         outcomes[cases[-1]] = "fail", f"{shutdown_error}\n{output}"
     return outcomes
 

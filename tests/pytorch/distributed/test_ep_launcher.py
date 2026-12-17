@@ -75,6 +75,43 @@ def test_log_safety(monkeypatch, tmp_path, keep):
     assert ("missing-ep-worker" in log.read_text(encoding="utf-8")) == keep
 
 
+@pytest.mark.parametrize(
+    "later_cases", [pytest.param(["eager"], id="middle"), pytest.param([], id="last")]
+)
+def test_confirmed_failure(monkeypatch, later_cases):
+    """Preserve recorded verdicts when a worker aborts the session."""
+    reason = "EP cleanup failed: synthetic rank failure"
+    cases = ["default", "fused", *later_cases]
+
+    def run_worker(directory, selected, ranks, outcomes):
+        started = time.monotonic()
+        records = [
+            ["default", "pass", 1, "", True, time.monotonic()],
+            ["fused", "fail", 0, reason, False, time.monotonic()],
+        ]
+        for rank in range(ranks):
+            for ordinal, record in enumerate(records):
+                path = ep_session.result_path(directory, ordinal, rank)
+                path.write_text(json.dumps(record), encoding="utf-8")
+        (directory / "stdout.txt").write_text("Worker traceback\n", encoding="utf-8")
+        with subprocess.Popen([sys.executable, "-c", "raise SystemExit(1)"]) as process:
+            process.wait(timeout=5)
+            ep._wait_cases(process, directory, selected, ranks, started, outcomes)
+
+    monkeypatch.setattr(ep, "_run_worker", run_worker)
+    results = ep._launch_cases(cases, 2, keep_log=False)
+    assert results["default"] == ("pass", "")
+    status, detail = results["fused"]
+    assert (status, detail.splitlines()[0]) == ("fail", reason)
+    assert "UNFINISHED" not in detail
+    assert "Worker traceback" in detail
+    assert list(results) == cases
+    if later_cases:
+        status, detail = results["eager"]
+        assert status == "fail"
+        assert detail.splitlines()[:2] == [reason, "UNFINISHED EP cases: eager"]
+
+
 class _CPUCase(unittest.TestCase):
     __test__ = False
     bootstrap = "none"
@@ -167,6 +204,10 @@ def test_real_cpu_session(monkeypatch, tmp_path, fault):
     assert outcomes["default"][0] == "pass"
     if not broken:
         assert outcomes["overlap_split"][0] == ("skip" if fault else "pass")
+    elif fault != "missing":
+        status, reason = outcomes["overlap_split"]
+        assert status == "fail"
+        assert reason.startswith("EP cleanup failed" if fault == "cleanup" else "EP ranks disagree")
     output = (tmp_path / "stdout.txt").read_text(encoding="utf-8")
     diagnostic = {"cleanup": "finalize failed", "failure": "failure after skipped subtest"}
     if fault in diagnostic:
