@@ -16,6 +16,7 @@ from ._mega_moe_peer import _workspace
 from ._mega_moe_routing import redispatch
 from ._mega_moe_train import _activation_grad, _save_activation, _stage
 from ._mega_moe_train_route import _peer, prepare, return_grad
+from .cpp_extensions import v900_gemm
 from .cpp_extensions.gemm import general_grouped_gemm_for_grouped_tensor as grouped_gemm
 from .mega_moe import _pack, _restore
 from .tensor.mxfp8_tensor import MXFP8Quantizer
@@ -63,20 +64,119 @@ def _weights(weights, save_columns):
     return q.multi_quantize(weights)
 
 
+def _use_weight_list(weights):
+    # A single dense operand already has its own optimized quantizer.
+    return (
+        os.getenv("NVTE_MOE_MX_MULTI_WEIGHT", "1") != "0"
+        and hasattr(tex, "_v900_mxfp8_multi_quantize")
+        and 1 < len(weights) <= 32
+        and weights[0].numel() * len(weights) <= 2147483647
+        and weights[0].size(0) <= 65535 * 32
+        and all(
+            w.is_contiguous()
+            and w.data_ptr() % 16 == 0
+            and w.dtype == torch.bfloat16
+            and w.shape == weights[0].shape
+            and w.device == weights[0].device
+            for w in weights
+        )
+    )
+
+
 def _linear(x, weights, splits, *, backward=False):
-    width = weights[0].size(int(backward))
-    rows = x.rowwise_data.numel() // weights[0].size(int(not backward))
+    if isinstance(weights, GroupedTensorStorage):
+        # Both orientations have contiguous K. The dgrad weight is already transposed.
+        width = weights.logical_shape[0] // weights.num_tensors
+        rows = x.logical_shape[0]
+        layout = "TN"
+    else:
+        width = weights[0].size(int(backward))
+        rows = x.rowwise_data.numel() // weights[0].size(int(not backward))
+        weights = list(weights)
+        layout = "NN" if backward else "TN"
     out = torch.empty((rows, width), dtype=torch.bfloat16, device=splits.device)
     storage = GroupedTensorStorage(
-        out.shape, out.dtype, num_tensors=len(weights), data=out.flatten(), first_dims=splits
+        out.shape, out.dtype, num_tensors=splits.numel(), data=out.flatten(), first_dims=splits
     )
-    grouped_gemm(list(weights), x, storage, layout="NN" if backward else "TN")
+    grouped_gemm(weights, x, storage, layout=layout)
     return out
 
 
-def _wgrad(x, grad, weights, splits):
+def _weight_storage(weights, data, scales, *, transposed=False):
+    n, k = weights[0].shape
+    if transposed:
+        n, k = k, n
+    return v900_gemm.mx_storage(data, scales, len(weights), (len(weights) * n, k))
+
+
+def _forward_project(x, weights, splits, training, fused, batch_weights, saved):
+    if batch_weights:
+        data, col, scales, col_scales = tex._v900_mxfp8_multi_quantize(weights)
+        saved.extend((col, col_scales))
+        q = _weight_storage(weights, data, scales)
+        return _project(x, q, splits, fused)
+    q = _weights(weights, training)
+    result = _project(x, q, splits, fused)
+    if training:
+        for weight in q:
+            weight.update_usage(rowwise_usage=False)
+        saved.extend(q)
+    return result
+
+
+def _use_fused_mx(x, width, splits):
+    # Both routing paths pad each expert to a full scale panel.
+    return (
+        os.getenv("NVTE_MOE_MX_QUANT_TRANSPOSE", "1") != "0"
+        and hasattr(tex, "_v900_mxfp8_quantize_transpose")
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and splits.dtype == torch.int64
+        and 0 < splits.numel() <= 32
+        and splits.is_contiguous()
+        and x.size(1) % 128 == width % 128 == x.size(0) % 128 == 0
+        and 0 < x.size(0) <= 65535 * 32
+        and x.size(0) * max(2 * width, x.size(1)) <= 2147483647
+        and v900_gemm.is_enabled(x.device)
+    )
+
+
+def _mx_storage(data, scales, splits, width, *, transposed=False):
+    # A transposed expert is a regular rowwise matrix with a variable last
+    # dimension. Never expose this layout as TE's columnwise_data.
+    rows = data.numel() // width
+    return v900_gemm.mx_storage(
+        data,
+        scales,
+        splits.numel(),
+        (width, rows) if transposed else (rows, width),
+        first_dims=None if transposed else splits,
+        last_dims=splits if transposed else None,
+    )
+
+
+def _project(x, weights, splits, fused, *, backward=False):
+    """Project now and keep only the operand needed for the pending weight gradient."""
+    if fused:
+        data, saved, scales, saved_scales = tex._v900_mxfp8_quantize_transpose(x, splits)
+        q = _mx_storage(data, scales, splits, x.size(1))
+    else:
+        q = _quantize(x, splits, columnwise=backward)
+        saved, saved_scales = (q if backward else x), None
+    return _linear(q, weights, splits, backward=backward), saved, saved_scales
+
+
+def _wgrad(x, grad, weights, splits, x_scales=None, grad_scales=None):
     outputs = [torch.empty_like(w, memory_format=torch.contiguous_format) for w in weights]
-    grouped_gemm(_quantize(x, splits, rowwise=False, columnwise=True), grad, outputs, layout="NT")
+    if x_scales is not None:
+        n, k = weights[0].shape
+        xt = _mx_storage(x, x_scales, splits, k, transposed=True)
+        gt = _mx_storage(grad, grad_scales, splits, n, transposed=True)
+        grouped_gemm(xt, gt, outputs, layout="TN")
+    else:
+        xq = _quantize(x, splits, rowwise=False, columnwise=True)
+        grouped_gemm(xq, grad, outputs, layout="NT")
     return outputs
 
 
@@ -115,28 +215,24 @@ class _MXTrain(torch.autograd.Function):
             packed, prob, splits, route = _pad_routes(local, prob, offsets)
 
         cached = []
+        xs = ys = None
+        ctx.batch_weights = False
         if packed.size(0):
             training = any(ctx.needs_input_grad)
-            qw1 = _weights(w1, training)
-            z = _linear(_quantize(packed, splits), qw1, splits)
-            if training:
-                for q in qw1:
-                    q.update_usage(rowwise_usage=False)
-                cached.extend(qw1)
-            del qw1
-            y = x.new_empty((packed.size(0), width))
+            fused = training and _use_fused_mx(packed, width, splits)
+            ctx.batch_weights = fused and _use_weight_list(w1) and _use_weight_list(w2)
+            z, packed, xs = _forward_project(
+                packed, w1, splits, training, fused, ctx.batch_weights, cached
+            )
+            y = x.new_empty((z.size(0), width))
             _save_activation(z, prob, None, y, clamp_value=clamp_value)
-            qw2 = _weights(w2, training)
-            result = _linear(_quantize(y, splits), qw2, splits)
-            if training:
-                for q in qw2:
-                    q.update_usage(rowwise_usage=False)
-                cached.extend(qw2)
-            del qw2
+            result, y, ys = _forward_project(
+                y, w2, splits, training, fused, ctx.batch_weights, cached
+            )
         else:
             z, y, result = x.new_empty((0, 2 * width)), x.new_empty((0, width)), packed
         ctx.plan, ctx.experts, ctx.peer = plan, experts, peer_route is not None
-        ctx.save_for_backward(packed, z, y, prob, splits, route, order, *weights, *cached)
+        ctx.save_for_backward(packed, xs, z, y, ys, prob, splits, route, order, *weights, *cached)
         if ctx.peer:
             _transfer_rows(route, result, peers, plan, False)
             _workspace(group).handle.barrier(channel=2)
@@ -146,12 +242,18 @@ class _MXTrain(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
-        x, z, y, prob, splits, route, order, *weights = ctx.saved_tensors
+        x, xs, z, y, ys, prob, splits, route, order, *weights = ctx.saved_tensors
+        fused = xs is not None
         plan, e = ctx.plan, ctx.experts
         w1, w2 = weights[:e], weights[e : 2 * e]
-        qw1, qw2 = weights[2 * e : 3 * e], weights[3 * e :]
+        if ctx.batch_weights:
+            t1, s1, t2, s2 = weights[2 * e :]
+            qw1 = _weight_storage(w1, t1, s1, transposed=True)
+            qw2 = _weight_storage(w2, t2, s2, transposed=True)
+        else:
+            qw1, qw2 = weights[2 * e : 3 * e], weights[3 * e :]
         state = _workspace(plan.group) if ctx.peer else None
-        routed = torch.empty_like(x)
+        routed = z.new_empty((z.size(0), w1[0].size(1)))
         with state.lock if ctx.peer else nullcontext():
             if ctx.peer:
                 peers, slots = _stage(state, plan.group, dy, plan.cap, plan.topk, plan.dropped)
@@ -161,16 +263,21 @@ class _MXTrain(torch.autograd.Function):
                 received = redispatch(expanded, plan).index_select(0, order)
                 routed.zero_().index_copy_(0, route, received)
             dz, dp = torch.empty_like(z), torch.empty_like(prob)
-            if x.size(0):
-                dyq = _quantize(routed, splits, columnwise=True)
-                dh = _linear(dyq, qw2, splits, backward=True)
-                width = y.size(1)
-                _activation_grad[(x.size(0),)](
-                    dh, z, prob, None, dz, dp, width, triton.next_power_of_2(width),
+            if z.size(0):
+                dh, dyq, dys = _project(routed, qw2, splits, fused, backward=True)
+                width = w2[0].size(1)
+                _activation_grad[(z.size(0),)](
+                    dh,
+                    z,
+                    prob,
+                    None,
+                    dz,
+                    dp,
+                    width,
+                    triton.next_power_of_2(width),
                     LIMIT=ctx.clamp_value,
                 )
-                dzq = _quantize(dz, splits, columnwise=True)
-                result = _linear(dzq, qw1, splits, backward=True)
+                result, dzq, dzs = _project(dz, qw1, splits, fused, backward=True)
             else:
                 result = routed
             if ctx.peer:
@@ -181,13 +288,15 @@ class _MXTrain(torch.autograd.Function):
             dx = tex.mega_moe_combine(slots)
             if ctx.peer:
                 state.done.record(torch.cuda.current_stream(x.device))
-        if x.size(0):
-            dw2 = _wgrad(y, dyq, w2, splits)
-            dw1 = _wgrad(x, dzq, w1, splits)
+        if z.size(0):
+            dw2 = _wgrad(y, dyq, w2, splits, ys, dys)
+            dw1 = _wgrad(x, dzq, w1, splits, xs, dzs)
         else:
             dw1, dw2 = ([torch.zeros_like(w) for w in ws] for ws in (w1, w2))
-        dp = return_grad(dp, route, plan) if ctx.peer else _restore(
-            dp.index_select(0, route), order, plan
+        dp = (
+            return_grad(dp, route, plan)
+            if ctx.peer
+            else _restore(dp.index_select(0, route), order, plan)
         )
         return dx, None, dp, None, None, None, *dw1, *dw2
 

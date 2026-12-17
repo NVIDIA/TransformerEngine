@@ -132,6 +132,26 @@ def dense_gemm(a, b, layout, dtype, out, alpha, beta, grad, fused):
     return out
 
 
+def mx_storage(data, scales, groups, shape, *, first_dims=None, last_dims=None):
+    """Wrap a private RTC operand whose scales were written in GEMM order."""
+    from ..tensor.mxfp8_tensor import MXFP8Quantizer
+    from ..tensor.storage.grouped_tensor_storage import GroupedTensorStorage
+
+    q = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=False)
+    q.optimize_for_gemm = True
+    return GroupedTensorStorage(
+        shape,
+        torch.bfloat16,
+        num_tensors=groups,
+        quantizer=q,
+        data=data,
+        scale_inv=scales,
+        with_gemm_swizzled_scales=True,
+        first_dims=first_dims,
+        last_dims=last_dims,
+    )
+
+
 def _quant(x, both):
     from ..tensor.mxfp8_tensor import MXFP8Quantizer
 
@@ -161,9 +181,84 @@ class _Projection(torch.autograd.Function):
         return dx, dw, None
 
 
+def _project_tn(a, b, groups, m, n, k):
+    from ..tensor.storage.grouped_tensor_storage import GroupedTensorStorage
+    from .gemm import general_grouped_gemm_for_grouped_tensor
+
+    out = torch.empty((groups, m, n), device=a[0].device, dtype=torch.bfloat16)
+    target = GroupedTensorStorage(
+        (groups * m, n), out.dtype, num_tensors=groups, data=out.flatten()
+    )
+    general_grouped_gemm_for_grouped_tensor(
+        mx_storage(*a, groups, (groups * n, k)),
+        mx_storage(*b, groups, (groups * m, k)),
+        target,
+        layout="TN",
+    )
+    return out
+
+
+class _PackedProjection(torch.autograd.Function):
+    """Run all output groups together, retaining only the two backward operands."""
+
+    @staticmethod
+    def forward(ctx, x, weight):
+        groups, k = x.shape[-2:]
+        m, n = x.numel() // (groups * k), weight.size(0) // groups
+        a, at, sa, sat = tex._v900_mxfp8_quantize_transpose(x.view(m, groups, k).transpose(0, 1))
+        w, wt, sw, swt = tex._v900_mxfp8_quantize_transpose(weight.view(groups, n, k))
+        ctx.save_for_backward(at, sat, wt, swt)
+        ctx.shape = x.shape
+        out = _project_tn((w, sw), (a, sa), groups, m, n, k)
+        return out.transpose(0, 1).contiguous().view(*x.shape[:-1], n)
+
+    @staticmethod
+    def backward(ctx, dy):
+        at, sat, wt, swt = ctx.saved_tensors
+        groups, k = ctx.shape[-2:]
+        m, n = math.prod(ctx.shape[:-2]), dy.size(-1)
+        grad = dy.reshape(m, groups, n).transpose(0, 1)
+        if (
+            not (grad.is_contiguous() or grad.transpose(0, 1).is_contiguous())
+            or grad.data_ptr() % 16
+        ):
+            grad = grad.clone(memory_format=torch.contiguous_format)
+        g, gt, sg, sgt = tex._v900_mxfp8_quantize_transpose(grad)
+        dx = _project_tn((wt, swt), (g, sg), groups, m, k, n)
+        dw = _project_tn((at, sat), (gt, sgt), groups, n, k, m)
+        return dx.transpose(0, 1).contiguous().view(ctx.shape), dw.view(groups * n, k)
+
+
 def grouped_projection(x, weight, *, mxfp8):
     """Retain the flat optimizer parameter and split the views by projection group."""
     groups, width = x.shape[-2:]
+    if (
+        mxfp8
+        and os.getenv("NVTE_V900_MX_PACKED_PROJECTION", "1") != "0"
+        and hasattr(tex, "_v900_mxfp8_quantize_transpose")
+        and 0 < groups <= 65535
+        and weight.ndim == 2
+        and weight.size(1) == width
+        and 0 < weight.size(0)
+        and weight.size(0) % (128 * groups) == 0
+        and width > 0
+        and width % 128 == 0
+        and x.device == weight.device
+        and is_enabled(x.device)
+        and not torch.cuda.is_current_stream_capturing()
+        and all(
+            t.dtype == torch.bfloat16 and t.is_contiguous() and t.data_ptr() % 16 == 0
+            for t in (x, weight)
+        )
+    ):
+        m, n = math.prod(x.shape[:-2]), weight.size(0) // groups
+        if (
+            0 < m
+            and m % 128 == 0
+            and max(m, n) <= 65535 * 32
+            and max(x.numel(), weight.numel(), m * groups * n) <= 2147483647
+        ):
+            return _PackedProjection.apply(x, weight)
     xs = x.reshape(-1, groups, width).unbind(1)
     ws = weight.view(groups, -1, width).unbind(0)
     ys = [_Projection.apply(a, b, mxfp8) for a, b in zip(xs, ws, strict=True)]

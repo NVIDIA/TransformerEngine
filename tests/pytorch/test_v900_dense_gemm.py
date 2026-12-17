@@ -250,14 +250,15 @@ def test_batched_input_scaled_accumulation(mxfp8, dtype):
 
 
 @pytest.mark.parametrize("mxfp8", [False, True])
-def test_grouped_projection_gradients(mxfp8):
+@pytest.mark.parametrize("out_width", [64, 256])
+def test_grouped_projection_gradients(mxfp8, out_width):
     def ref(t, col=False):
         return decoded(t, col) if mxfp8 else t.detach().float().cpu()
 
     # Verify grouping and flattened weight gradients with non-square matrices.
     x = random_bf16(64, 4, 4, 128).requires_grad_()
-    w = random_bf16(4 * 64, 128).requires_grad_()
-    dy = random_bf16(64, 4, 4, 64)
+    w = random_bf16(4 * out_width, 128).requires_grad_()
+    dy = random_bf16(64, 4, 4, out_width)
     y = v900_gemm.grouped_projection(x, w, mxfp8=mxfp8)
     dx, dw = torch.autograd.grad(y, (x, w), dy)
     ref_y, ref_dx, ref_dw = [], [], []
@@ -285,3 +286,22 @@ def test_indexer_tail_and_batch_isolation():
         dots = (q_ref[:520] @ k_ref[:37].T).reshape(65, 8, 37).relu()
         refs.append((dots * coeff[:, batch, :, None].cpu()).sum(dim=1))
     relative("indexer.scores", scores, torch.stack(refs))
+
+
+@pytest.mark.parametrize("token_major", [False, True])
+def test_v900_group_scale_and_transpose_bytes(token_major):
+    import transformer_engine_torch as tex
+
+    x = random_bf16(256, 4, 512).transpose(0, 1)
+    if not token_major:
+        x = x.contiguous()
+    row, col, sr, sc = tex._v900_mxfp8_quantize_transpose(x)
+    # Use TE's separate grouped quantizer and explicit per-matrix transpose.
+    q = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    q.optimize_for_gemm = True
+    sizes = torch.full((4,), 256, device=x.device, dtype=torch.int64)
+    ref = tex.group_quantize(x.reshape(-1, 512), q, 4, sizes)
+    assert torch.equal(row, ref.rowwise_data)
+    assert torch.equal(col, ref.columnwise_data.view_as(x).transpose(1, 2).reshape(-1))
+    assert torch.equal(sr, ref.scale_inv)
+    assert torch.equal(sc, ref.columnwise_scale_inv)

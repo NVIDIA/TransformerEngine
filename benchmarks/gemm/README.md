@@ -103,6 +103,38 @@ The main kernel's tensor utilization measures only that launch.
 python -m pytest -q tests/pytorch/test_v900_dense_gemm.py
 ```
 
+### Fused MXFP8 operand preparation on V900
+
+For eligible BF16 training operands, `v900_quantize_mxfp8` reads a 32 × 32
+tile per warp. It computes independent 32-value scales for both axes and
+writes E4M3 data, the quantized transpose and their RTC scale panels in one
+launch. Each expert has its own transpose and scale boundaries. Backward
+reuses the packed operands with TN grouped GEMMs.
+
+The following switches default to 1 on eligible paths. Set them before
+the forward pass. Rebuild both the TE common library and PyTorch extension
+when installing the kernels.
+
+| Switch | What setting it to 0 disables |
+| --- | --- |
+| `NVTE_MOE_MX_QUANT_TRANSPOSE` | Fused activation and gradient packing for MegaMoE, including the weight batching below. |
+| `NVTE_MOE_MX_MULTI_WEIGHT` | Batching 2–32 uniform, contiguous BF16 expert matrices per projection. |
+| `NVTE_V900_MX_PACKED_PROJECTION` | Packing uniform MXFP8 output projection groups and running them together. |
+
+The MegaMoE path expects at most 32 experts with 128-aligned padded sizes
+and feature dimensions. Weight inputs can have independent allocations.
+The projection path also requires 128-aligned token and per-group matrix
+dimensions. Inputs outside these constraints retain the existing dispatch.
+The public `MXFP8Quantizer.multi_quantize` interface is unchanged.
+
+When comparing timings, include both quantization and GEMM in forward,
+dgrad and wgrad. Use the same padded expert counts in both runs. The
+dense and grouped V900 tests can be run from the repository root.
+
+```bash
+python -m pytest -q tests/pytorch/test_mxfp8_mega_moe_v900.py tests/pytorch/test_v900_dense_gemm.py
+```
+
 ### MegaMoE
 
 Use `transformer_engine.pytorch.mxfp8_mega_moe` for eager V900 MXFP8

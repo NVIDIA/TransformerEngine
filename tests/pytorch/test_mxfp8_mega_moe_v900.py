@@ -176,3 +176,86 @@ def test_v900_two_stage_ep8(monkeypatch):
         assert torch.isfinite(forward(True, False)).all()
     finally:
         dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "heights,cols", [([128], 128), ([0, 128, 0, 384, 256, 0], 512), ([128, 0] * 16, 256)]
+)
+def test_expert_quantize_transpose(heights, cols):
+    """Compare every output byte, including per-expert scale-panel order."""
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch import _mega_moe_mx as mx
+
+    splits = torch.tensor(heights, device="cuda", dtype=torch.int64)
+    x = torch.randn(sum(heights), cols, device="cuda", dtype=torch.bfloat16)
+    x[:32, :32] = 0
+    x[32, :8] = torch.tensor(
+        [-0.0, -448.0, 448.0, 450.0, 224.0, 0.002, float("nan"), float("inf")],
+        device=x.device,
+    )
+    x[64:96, 64:96] = 2.0**-125
+    ref = mx._quantize(x, splits, columnwise=True)
+    row, col, sr, sc = tex._v900_mxfp8_quantize_transpose(x, splits)
+    expected = torch.cat(
+        [part.T.contiguous().flatten() for part in ref.columnwise_data.view_as(x).split(heights)]
+    )
+    assert torch.equal(row, ref.rowwise_data)
+    assert torch.equal(sr, ref.scale_inv)
+    assert torch.equal(col, expected)
+    assert torch.equal(sc, ref.columnwise_scale_inv)
+
+
+def test_mx_training_quantize_transpose_toggle(monkeypatch):
+    """The same inputs must give identical fprop, dgrad, dP and expert wgrad."""
+    from transformer_engine.pytorch import _mega_moe_mx as mx
+
+    torch.manual_seed(107)
+    tokens, hidden, width = 777, 512, 256
+
+    def sample(m, n):
+        return (torch.randn(m, n, device="cuda") * 0.05).bfloat16().requires_grad_()
+
+    x, grad = sample(tokens, hidden), sample(tokens, hidden)
+    ids = torch.randint(-1, 3, (tokens, 2), device="cuda", dtype=torch.int32)
+    probs = torch.rand(tokens, 2, device="cuda", requires_grad=True)
+    w1 = [sample(2 * width, hidden) for _ in range(4)]
+    w2 = [sample(hidden, width) for _ in range(4)]
+
+    def run(enabled):
+        monkeypatch.setenv("NVTE_MOE_MX_QUANT_TRANSPOSE", str(int(enabled)))
+        shape = torch.full((4,), 128, dtype=torch.int64, device="cuda")
+        assert mx._use_fused_mx(x[:512], width, shape) == enabled
+        out = te.mxfp8_mega_moe(x, ids, probs, w1, w2)
+        return (out, *torch.autograd.grad(out, (x, probs, *w1, *w2), grad))
+
+    for actual, expected in zip(run(True), run(False)):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("groups,m,n", [(2, 128, 512), (6, 512, 256), (32, 128, 128)])
+def test_v900_mx_weight_list(groups, m, n):
+    """Discrete, non-adjacent input tensors must keep their individual scale boundaries."""
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch import _mega_moe_mx as mx
+
+    weights = [torch.randn(m, n, dtype=torch.bfloat16, device="cuda") for _ in range(groups)]
+    weights.reverse()
+    weights[0][0, :5] = torch.tensor([0.0, -0.0, 448, -450, float("inf")], device="cuda")
+    row, col, sr, sc = tex._v900_mxfp8_multi_quantize(weights)
+    ref = mx._weights(weights, True)
+    for i, w in enumerate(ref):
+        assert torch.equal(row.view(groups, m, n)[i], w._rowwise_data)
+        assert torch.equal(col.view(groups, n, m)[i], w._columnwise_data.T)
+        assert torch.equal(sr.view(groups, -1)[i], w._rowwise_scale_inv.flatten())
+        assert torch.equal(sc.view(groups, -1)[i], w._columnwise_scale_inv.flatten())
+
+
+def test_v900_mx_weight_list_guards():
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch import _mega_moe_mx as mx
+
+    x = torch.empty((128, 256), dtype=torch.bfloat16, device="cuda")
+    for invalid in ([x, x.T], [x, x.float()], [x] * 33, [x, x[:, :128]]):
+        assert not mx._use_weight_list(invalid)
+        with pytest.raises(RuntimeError):
+            tex._v900_mxfp8_multi_quantize(invalid)

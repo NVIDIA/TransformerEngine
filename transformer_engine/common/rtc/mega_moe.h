@@ -36,6 +36,18 @@ struct MegaMoEBulkTransport {
   int hidden, topk, experts, rank;
 };
 
+// V900 training only. splits contains 1..32 expert heights, all multiples
+// of 128. For uniform groups, pass null splits and the two BF16 strides.
+// The rowwise E4M3 outputs are [M_i, cols] and [cols, M_i] per group,
+// each with independent GEMM-swizzled scales.
+void v900_mxfp8_quantize_transpose(const void *input, const int64_t *splits, int groups, int rows,
+                                   int cols, int group_stride, int row_stride, void *row, void *col,
+                                   void *sr, void *sc, cudaStream_t stream);
+
+// Same output layout for a host list of equal-sized, discrete expert weights.
+void v900_mxfp8_multi_quantize(const void *const *inputs, int groups, int rows, int cols, void *row,
+                               void *col, void *sr, void *sc, cudaStream_t stream);
+
 struct MegaMoEGradArgs;
 enum class MegaMoEGradGemm { kRecompute, kDgrad, kWgrad };
 void mega_moe_grad_gemm(MegaMoEGradGemm op, const MegaMoEGradArgs &p, bool fp16, bool fp32_out,

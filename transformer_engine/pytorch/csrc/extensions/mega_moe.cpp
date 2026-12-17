@@ -25,6 +25,65 @@ namespace {
 using at::Tensor;
 using Weights = std::vector<Tensor>;
 
+std::tuple<Tensor, Tensor, Tensor, Tensor> quantize_transpose(const Tensor &x,
+                                                              const std::optional<Tensor> &splits) {
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.numel() > 0 &&
+                  x.numel() <= INT_MAX && x.dim() == (splits ? 2 : 3) && x.size(-2) % 128 == 0 &&
+                  x.size(-2) / 32 <= 65535 && x.size(-1) % 128 == 0 &&
+                  reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0,
+              "Expected a 128-aligned BF16 matrix or batch of matrices");
+  if (splits) {
+    TORCH_CHECK(x.is_contiguous() && splits->device() == x.device() &&
+                    splits->scalar_type() == at::kLong && splits->dim() == 1 &&
+                    splits->is_contiguous() && splits->numel() > 0 && splits->numel() <= 32,
+                "Expected contiguous input and 1..32 int64 expert sizes on the input device");
+  } else {
+    TORCH_CHECK((x.is_contiguous() || x.transpose(0, 1).is_contiguous()) && x.size(0) <= 65535,
+                "Expected contiguous group-major or token-major data");
+  }
+  c10::cuda::CUDAGuard guard(x.device());
+  auto options = x.options().dtype(at::kByte);
+  auto row = at::empty({x.numel()}, options);
+  auto col = at::empty_like(row);
+  auto sr = at::empty({x.numel() / 32}, options);
+  auto sc = at::empty_like(sr);
+  rtc::v900_mxfp8_quantize_transpose(x.data_ptr(), splits ? splits->data_ptr<int64_t>() : nullptr,
+                                     splits ? splits->numel() : x.size(0), x.size(-2), x.size(-1),
+                                     splits || x.size(0) == 1 ? 0 : x.stride(0), x.stride(-2),
+                                     row.data_ptr(), col.data_ptr(), sr.data_ptr(), sc.data_ptr(),
+                                     at::cuda::getCurrentCUDAStream());
+  return {row, col, sr, sc};
+}
+
+std::tuple<Tensor, Tensor, Tensor, Tensor> multi_quantize(const Weights &weights) {
+  TORCH_CHECK(!weights.empty() && weights.size() <= 32, "Expected 1..32 expert weights");
+  const auto &x = weights.front();
+  TORCH_CHECK(x.dim() == 2 && x.is_cuda() && x.scalar_type() == at::kBFloat16 &&
+                  x.size(0) % 128 == 0 && x.size(1) % 128 == 0 && x.size(0) / 32 <= 65535 &&
+                  x.numel() > 0 && x.numel() <= INT_MAX / static_cast<int>(weights.size()),
+              "Expected 128-aligned BF16 matrices");
+  const void *ptrs[32];
+  for (size_t i = 0; i < weights.size(); i++) {
+    const auto &w = weights[i];
+    TORCH_CHECK(w.sizes() == x.sizes() && w.device() == x.device() &&
+                    w.scalar_type() == x.scalar_type() && w.is_contiguous() &&
+                    reinterpret_cast<uintptr_t>(w.data_ptr()) % 16 == 0,
+                "Expected equally shaped contiguous BF16 expert weights on the same device");
+    ptrs[i] = w.data_ptr();
+  }
+  c10::cuda::CUDAGuard guard(x.device());
+  auto options = x.options().dtype(at::kByte);
+  const int64_t size = x.numel() * weights.size();
+  auto row = at::empty({size}, options);
+  auto col = at::empty_like(row);
+  auto sr = at::empty({size / 32}, options);
+  auto sc = at::empty_like(sr);
+  rtc::v900_mxfp8_multi_quantize(ptrs, weights.size(), x.size(0), x.size(1), row.data_ptr(),
+                                 col.data_ptr(), sr.data_ptr(), sc.data_ptr(),
+                                 at::cuda::getCurrentCUDAStream());
+  return {row, col, sr, sc};
+}
+
 struct LocalExperts {
   rtc::MegaMoEProblem problem{};
   Tensor table;
@@ -502,6 +561,11 @@ Tensor combine(const Tensor &slots) {
 }  // namespace
 
 void init_mega_moe_bindings(pybind11::module &m) {
+  m.def("_v900_mxfp8_multi_quantize", &multi_quantize,
+        pybind11::call_guard<pybind11::gil_scoped_release>());
+  m.def("_v900_mxfp8_quantize_transpose", &quantize_transpose, pybind11::arg("x"),
+        pybind11::arg("splits") = pybind11::none(),
+        pybind11::call_guard<pybind11::gil_scoped_release>());
   m.def("mega_moe_bulk_push", &bulk_push, pybind11::call_guard<pybind11::gil_scoped_release>());
   m.def("mega_moe_bulk_pull", &bulk_pull, pybind11::arg("ids"), pybind11::arg("positions"),
         pybind11::arg("peer0"), pybind11::arg("peer1"), pybind11::arg("experts"),
