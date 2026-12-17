@@ -833,6 +833,12 @@ def test_kv_cache(dtype, model, qkv_format, is_paged, backend, module, is_cuda_g
         config.max_seqlen_kv = config_max_seqlen_kv
 
 
+@pytest.fixture
+def _release_cuda_cache():
+    yield
+    torch.cuda.empty_cache()
+
+
 def _skip_unless_free_cuda_mem(min_gib: float):
     torch.cuda.empty_cache()
     free_bytes, _ = torch.cuda.mem_get_info()
@@ -842,14 +848,21 @@ def _skip_unless_free_cuda_mem(min_gib: float):
         )
 
 
+@pytest.mark.parametrize(
+    "b,s,h,d",
+    [
+        # Multi-sequence: (b - 1) * s * h * d == 2**31 -> overflows starting offsets
+        (5, 131072, 32, 128),
+        # Single-sequence: s * h * d == 2**31 + 4096 -> overflows num_elts & copy loop counter
+        (1, 524289, 32, 128),
+    ],
+)
 @torch.no_grad()
-def test_convert_bshd_thd_int64_offsets():
-    """Regression test for int32 offset overflow in convert_bshd_to_thd / convert_thd_to_bshd."""
+def test_convert_bshd_thd_int64_offsets(b: int, s: int, h: int, d: int, _release_cuda_cache):
+    """Regression test for int32 overflow in convert_bshd_to_thd / convert_thd_to_bshd."""
     import transformer_engine_torch as tex
 
     _skip_unless_free_cuda_mem(11.0)
-    b, s, h, d = 5, 131072, 32, 128
-    # (b - 1) * s * h * d == 2**31 -> overflows signed int32 (5.0 GiB per BF16 tensor)
     cu_seqlens = torch.tensor([i * s for i in range(b + 1)], dtype=torch.int32, device="cuda")
     bshd = torch.zeros((b, s, h, d), dtype=torch.bfloat16, device="cuda")
     bshd[0, 0, 0, 0] = 2.5
@@ -910,7 +923,7 @@ def test_copy_to_kv_cache_grid_y_limit():
 @pytest.mark.parametrize("qkv_format", ["bshd", "sbhd", "thd"])
 @pytest.mark.parametrize("is_non_paged", [True, False])
 @torch.no_grad()
-def test_copy_to_kv_cache_int64_offsets(qkv_format: str, is_non_paged: bool):
+def test_copy_to_kv_cache_int64_offsets(qkv_format: str, is_non_paged: bool, _release_cuda_cache):
     """Regression test for int32 offset overflow in copy_to_kv_cache & reindex_kv_cache."""
     import transformer_engine_torch as tex
 
@@ -926,7 +939,7 @@ def test_copy_to_kv_cache_int64_offsets(qkv_format: str, is_non_paged: bool):
         [i * max_seq_len for i in range(b + 1)], dtype=torch.int32, device="cuda"
     )
     if is_non_paged:
-        page_table = torch.tensor([4, 3, 2, 1, 0], dtype=torch.int32, device="cuda")
+        page_table = torch.tensor([4, 0, 1, 2, 3], dtype=torch.int32, device="cuda")
         max_pages_per_seq = 1
     else:
         page_table = torch.tensor([[4], [3], [2], [1], [0]], dtype=torch.int32, device="cuda")
@@ -980,3 +993,66 @@ def test_copy_to_kv_cache_int64_offsets(qkv_format: str, is_non_paged: bool):
         assert v_cache[4, max_seq_len - 1, -1, -1].item() == 6.0
         assert k_cache[0, max_seq_len - 1, -1, -1].item() == 3.0
         assert v_cache[0, max_seq_len - 1, -1, -1].item() == 4.0
+
+
+@pytest.mark.parametrize("qkv_format", ["bshd", "sbhd", "thd"])
+@torch.no_grad()
+def test_copy_to_kv_cache_int64_input_offsets(qkv_format: str, _release_cuda_cache):
+    """Regression test for int32 overflow in source (new_k/new_v) offsets during long prefill."""
+    import transformer_engine_torch as tex
+
+    _skip_unless_free_cuda_mem(10.0)
+    b, max_seq_len, h_kv, d_k, d_v = 2, 262145, 32, 128, 1
+    # new_k and k_cache each have 2 * 262145 * 32 * 128 = 2**31 + 8192 elems (~4.0 GiB each in BF16)
+    k_cache = torch.zeros((b, max_seq_len, h_kv, d_k), dtype=torch.bfloat16, device="cuda")
+    v_cache = torch.zeros((b, max_seq_len, h_kv, d_v), dtype=torch.bfloat16, device="cuda")
+
+    cu_lens = torch.tensor([0, max_seq_len, b * max_seq_len], dtype=torch.int32, device="cuda")
+    # Swap pages so batch 1 (source offset > 2**31 in all formats) writes to page 0
+    # (cache offset < 2**31), isolating source-offset overflow from cache-offset overflow.
+    page_table = torch.tensor([[1], [0]], dtype=torch.int32, device="cuda")
+
+    if qkv_format == "bshd":
+        new_k = torch.zeros((b, max_seq_len, h_kv, d_k), dtype=torch.bfloat16, device="cuda")
+        new_v = torch.zeros((b, max_seq_len, h_kv, d_v), dtype=torch.bfloat16, device="cuda")
+        new_k[0, -1, -1, -1] = 5.5
+        new_v[0, -1, -1, -1] = 6.5
+        new_k[1, -1, -1, -1] = 7.5
+        new_v[1, -1, -1, -1] = 8.5
+    elif qkv_format == "sbhd":
+        new_k = torch.zeros((max_seq_len, b, h_kv, d_k), dtype=torch.bfloat16, device="cuda")
+        new_v = torch.zeros((max_seq_len, b, h_kv, d_v), dtype=torch.bfloat16, device="cuda")
+        new_k[-1, 0, -1, -1] = 5.5
+        new_v[-1, 0, -1, -1] = 6.5
+        new_k[-1, 1, -1, -1] = 7.5
+        new_v[-1, 1, -1, -1] = 8.5
+    else:
+        new_k = torch.zeros((b * max_seq_len, h_kv, d_k), dtype=torch.bfloat16, device="cuda")
+        new_v = torch.zeros((b * max_seq_len, h_kv, d_v), dtype=torch.bfloat16, device="cuda")
+        new_k[max_seq_len - 1, -1, -1] = 5.5
+        new_v[max_seq_len - 1, -1, -1] = 6.5
+        new_k[-1, -1, -1] = 7.5
+        new_v[-1, -1, -1] = 8.5
+
+    tex.copy_to_kv_cache(
+        new_k,
+        new_v,
+        k_cache,
+        v_cache,
+        page_table,
+        cu_lens,
+        cu_lens,
+        QKVFormat[qkv_format],
+        b,
+        max_seq_len,
+        max_seq_len,
+        1,
+        False,
+    )
+    torch.cuda.synchronize()
+    assert k_cache[0, -1, -1, -1].item() == 7.5
+    assert v_cache[0, -1, -1, -1].item() == 8.5
+    assert k_cache[0, -2, -1, -1].item() == 0.0
+    assert k_cache[1, -1, -1, -1].item() == 5.5
+    assert v_cache[1, -1, -1, -1].item() == 6.5
+    assert k_cache[1, -2, -1, -1].item() == 0.0
