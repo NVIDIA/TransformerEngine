@@ -94,8 +94,8 @@ class Utils:
     # Tensor used for simulating long-running GPU work in long_job()
     tensor1 = torch.randn((1024, 1024), device="cuda", dtype=torch.bfloat16)
     # Test tensor dimensions: _B x _S x _D = 128 x 512 x 256 = 16,777,216 elements
-    # This exceeds the 256K element threshold for offloading (cpu_offload.py line 443).
-    # For quantized tensors, scale_inv tensors (~524K elements for block scaling) also exceed threshold.
+    # The activation exceeds the 256K-element offload threshold, but each
+    # 1D FP8 block scale tensor has only 128K elements.
     _B = 128
     _S = 512
     _H = 4
@@ -611,9 +611,25 @@ class TestTELayers:
         del inp
         init_cuda_memory = Utils.get_cuda_memory_mb()
 
+        # FP8 block scales and LayerNorm statistics below the offload
+        # threshold stay on the GPU until backward. Count each buffer once.
+        track_block_scales = (
+            recipe is not None and recipe.float8_block_scaling() and backward_override is None
+        )
+        saved_tensors_ctx = contextlib.nullcontext()
+        if track_block_scales:
+            small_buffers = {}
+
+            def pack_hook(tensor):
+                if tensor.is_cuda and tensor.dtype == torch.float32 and tensor.numel() < 256 * 1024:
+                    small_buffers[tensor.data_ptr()] = Utils.get_tensor_size_mb(tensor)
+                return tensor.detach()
+
+            saved_tensors_ctx = torch.autograd.graph.saved_tensors_hooks(pack_hook, lambda t: t)
+
         # run layer without offload
         inp = Utils.create_tensor(None)
-        with recipe_ctx():
+        with recipe_ctx(), saved_tensors_ctx:
             if is_ops_layer:
                 out = layer(inp, **m_splits)
             else:
@@ -638,6 +654,10 @@ class TestTELayers:
         del inp
         if recipe is not None and recipe.nvfp4() and recipe.row_scaled_activation:
             assert Utils.get_cuda_memory_mb() <= cuda_memory_no_offload
+        elif track_block_scales:
+            assert Utils.get_cuda_memory_mb() - init_cuda_memory == pytest.approx(
+                sum(small_buffers.values()), abs=EPSILON
+            )
         elif backward_override is None:
             assert Utils.get_cuda_memory_mb() == pytest.approx(init_cuda_memory, 0.1)
         else:
@@ -654,6 +674,8 @@ class TestTELayers:
             cuda_memory_no_offload, 0.1
         )
         out.sum().backward()
+        if track_block_scales:
+            assert Utils.get_cuda_memory_mb() == pytest.approx(init_cuda_memory, abs=EPSILON)
 
     @pytest.mark.parametrize("layer_type", Utils.get_layer_names())
     @pytest.mark.parametrize("recipe", quantization_recipes, ids=recipe_id)
