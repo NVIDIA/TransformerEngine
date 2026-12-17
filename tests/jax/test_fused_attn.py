@@ -56,7 +56,7 @@ from transformer_engine_jax import (
 )
 
 from distributed_test_base import assert_equal_collectives
-from utils import assert_allclose, dtype_tols, get_test_level, print_debug_tensor_stats
+from utils import assert_allclose, get_test_level, print_debug_tensor_stats
 
 # Get determinism
 _deterministic = not bool(int(os.getenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")))
@@ -1741,25 +1741,12 @@ class FusedAttnRunner:
             # Assume all batch has the same actual_seqlen, probably needs to extend the tests
             bias_mask = self.mask[0, 0]
 
-            # Distributed dBias is the result of a BF16 reduction across DP/FSDP ranks,
-            # whose summation order differs from the unsharded reference. Scale only the
-            # default dBias tolerance with the expected reduction-error growth.
-            dbias_rtol = self.rtol
-            dbias_atol = self.atol
-            if self.data_parallel_size > 1:
-                default_tols = dtype_tols(self.dtype)
-                reduction_scale = sqrt(self.data_parallel_size)
-                if dbias_rtol is None:
-                    dbias_rtol = default_tols["rtol"] * reduction_scale
-                if dbias_atol is None:
-                    dbias_atol = default_tols["atol"] * reduction_scale
-
             # Assert all masked dbias are 0s
             assert_allclose(
                 jnp.where(bias_mask, primitive_dbias, 0),
                 jnp.zeros_like(primitive_dbias),
-                rtol=dbias_rtol,
-                atol=dbias_atol,
+                rtol=self.rtol,
+                atol=self.atol,
                 dtype=self.dtype,
             )
 
@@ -1767,18 +1754,28 @@ class FusedAttnRunner:
             assert_allclose(
                 jnp.where(bias_mask, primitive_dbias, 0),
                 jnp.where(bias_mask, reference_dbias, 0),
-                rtol=dbias_rtol,
-                atol=dbias_atol,
+                rtol=self.rtol,
+                atol=self.atol,
                 dtype=self.dtype,
             )
 
-            # dbias valid part
-            assert_allclose(
-                jnp.where(bias_mask, 0, primitive_dbias),
-                jnp.where(bias_mask, 0, reference_dbias),
-                rtol=dbias_rtol,
-                atol=dbias_atol,
-                dtype=self.dtype,
+            # dBias subtracts dO.O using low-precision saved O (and sums across DP/FSDP ranks
+            # in self.dtype), amplifying pointwise cancellation at individual entries. Compare
+            # the valid region with relative L2 norm, matching PyTorch attention tests.
+            valid_primitive = jnp.where(bias_mask, 0, primitive_dbias).astype(jnp.float32)
+            valid_reference = jnp.where(bias_mask, 0, reference_dbias).astype(jnp.float32)
+            assert jnp.all(jnp.isfinite(valid_primitive)), "Non-finite values in primitive dBias"
+            assert jnp.all(jnp.isfinite(valid_reference)), "Non-finite values in reference dBias"
+            finfo_eps = float(jnp.finfo(self.dtype).eps)
+            reduction_scale = sqrt(self.data_parallel_size)
+            dbias_rtol = self.rtol if self.rtol is not None else finfo_eps * reduction_scale
+            dbias_atol = self.atol if self.atol is not None else finfo_eps * reduction_scale
+            ref_norm = float(jnp.linalg.norm(valid_reference))
+            err_norm = float(jnp.linalg.norm(valid_primitive - valid_reference))
+            tol = dbias_rtol * ref_norm + dbias_atol
+            assert err_norm <= tol, (
+                f"dBias L2 error {err_norm:.6g} exceeds tolerance {tol:.6g} "
+                f"(ref L2={ref_norm:.6g}, rtol={dbias_rtol:.6g}, atol={dbias_atol:.6g})"
             )
 
         if self.coll_count_ref is not None:
