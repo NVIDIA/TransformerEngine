@@ -717,8 +717,9 @@ __launch_bounds__(512, 1) __global__ static void group_row_col_rht_gemm_device_g
         }
         // TODO(zhongbo): double check the logic here
         int group_idx = get_current_tensor_id(
-            shape_rep, num_tensors, (scheduler.tile_n_base() * size<1>(epilogue_tiler)) * M,
-            packed_N, M, offsets);
+            shape_rep, num_tensors,
+            static_cast<size_t>(scheduler.tile_n_base() * size<1>(epilogue_tiler)) * M, packed_N, M,
+            offsets);
 
         // Determine quantization scale factor layouts/output splits for this group
         TSFDLayout sfd_layout;
@@ -779,8 +780,9 @@ __launch_bounds__(512, 1) __global__ static void group_row_col_rht_gemm_device_g
             int global_tile_n_offset = (scheduler.tile_n_base() + k_tile) * size<1>(epilogue_tiler);
 
             // TODO(zhongbo): double check the logic here
-            int cur_group_idx = get_current_tensor_id(
-                shape_rep, num_tensors, global_tile_n_offset * M, packed_N, M, offsets);
+            int cur_group_idx = get_current_tensor_id(shape_rep, num_tensors,
+                                                      static_cast<size_t>(global_tile_n_offset) * M,
+                                                      packed_N, M, offsets);
 
             if (cur_group_idx != group_idx) {
               group_idx = cur_group_idx;
@@ -1008,8 +1010,9 @@ __launch_bounds__(512, 1) __global__ static void group_row_col_rht_gemm_device_g
         cutlass::arch::NamedBarrier::sync(NumEpilogueRowQuantThreadCount, row_quant_barrier_id);
 
         int group_idx = get_current_tensor_id(
-            shape_rep, num_tensors, (scheduler.tile_n_base() * size<1>(epilogue_tiler)) * M,
-            packed_N, M, offsets);
+            shape_rep, num_tensors,
+            static_cast<size_t>(scheduler.tile_n_base() * size<1>(epilogue_tiler)) * M, packed_N, M,
+            offsets);
         float a_global_amax_val = shared_storage.global_a_amax[group_idx];
         // Aligning with TensorEngine's recipe to generate scale factors
         static constexpr float fp4_max = transformer_engine::detail::TypeExtrema<fp4e2m1>::max;
@@ -1027,8 +1030,9 @@ __launch_bounds__(512, 1) __global__ static void group_row_col_rht_gemm_device_g
                k_tile < K_TILE_MAX && k_tile + scheduler.tile_n_base() < scheduler.tiles_n();) {
             int global_tile_n_offset = (scheduler.tile_n_base() + k_tile) * size<1>(epilogue_tiler);
 
-            int cur_group_idx = get_current_tensor_id(
-                shape_rep, num_tensors, global_tile_n_offset * M, packed_N, M, offsets);
+            int cur_group_idx = get_current_tensor_id(shape_rep, num_tensors,
+                                                      static_cast<size_t>(global_tile_n_offset) * M,
+                                                      packed_N, M, offsets);
             if (cur_group_idx != group_idx) {
               group_idx = cur_group_idx;
               a_global_amax_val = shared_storage.global_a_amax[group_idx];
