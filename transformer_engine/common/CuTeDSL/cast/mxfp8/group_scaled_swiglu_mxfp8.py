@@ -532,21 +532,18 @@ class MXFP8GroupScaledSwiGLUKernel:
             )
 
         if cutlass.const_expr(cfg.SHAPE_REP == VARYING_FIRST_DIM):
-            # Each CTA validates the rows of its job's member, as the CUDA kernel's decode_job
-            # does, including for jobs with no work. Like NVTE_DEVICE_ERROR in a release build,
-            # this only prints. It runs after the job: a printf before it stops ptxas from
-            # treating the job's code as warp-converged.
-            tidx, _, _ = cute.arch.thread_idx()
-            if tidx == 0:
-                member_id = find_tensor_from_offsets(
-                    mOffsets, num_tensors, job_start_row * member_cols
-                )
-                if Int64(mFirstDims[member_id]) % 128 != 0:
-                    cute.printf(
-                        "tensor %d: First dimension of each tensor in a group must be"
-                        " divisible by 128.\n",
-                        member_id,
-                    )
+            # The first CTA validates every member's rows. Like NVTE_DEVICE_ERROR in a release
+            # build, this only prints. It runs after the job: a printf before it stops ptxas from
+            # treating the job's code as warp-converged, and checking in every CTA delays them all.
+            if bidx == 0:
+                tidx, _, _ = cute.arch.thread_idx()
+                for member_id in cutlass.range(Int32(tidx), num_tensors, self.THREADS_PER_CTA):
+                    if Int64(mFirstDims[member_id]) % 128 != 0:
+                        cute.printf(
+                            "tensor %d: First dimension of each tensor in a group must be"
+                            " divisible by 128.\n",
+                            member_id,
+                        )
 
     @cute.jit
     def _process_job(
