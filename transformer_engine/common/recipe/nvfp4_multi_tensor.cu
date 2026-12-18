@@ -390,6 +390,24 @@ __device__ __forceinline__ uint32_t pack_4_scales(float s0, float s1, float s2, 
   }
 }
 
+template <typename ScaleType>
+__device__ __forceinline__ uint32_t load_and_pack_4_scales(const float *row_ptr, int32_t col,
+                                                           int32_t tile_cols, float mult,
+                                                           float flt_max, uint32_t zero4) {
+  if (col >= tile_cols) return zero4;
+  if (col + 4 <= tile_cols && (reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0) {
+    const float4 v = __ldg(reinterpret_cast<const float4 *>(row_ptr));
+    return pack_4_scales<ScaleType>(fminf(v.x * mult, flt_max), fminf(v.y * mult, flt_max),
+                                    fminf(v.z * mult, flt_max), fminf(v.w * mult, flt_max));
+  }
+  float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    if (col + j < tile_cols) s[j] = fminf(__ldg(row_ptr + j) * mult, flt_max);
+  }
+  return pack_4_scales<ScaleType>(s[0], s[1], s[2], s[3]);
+}
+
 // Same arithmetic as nvfp4_fused_scale_kernel; one thread per 16-row group and 16 columns (when
 // 16-byte aligned and scale_stride % 16 == 0), 4 columns (when 4-byte aligned), or 1 column.
 template <typename ScaleType>
@@ -410,10 +428,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   constexpr float tiny = 1.17549435e-38f;
   constexpr float fp4_max_inv = 1.0f / fp4_max;
 
-  const float safe_global_amax = fmaxf(g_amax, tiny);
   const float global_scale =
-      (g_amax > 0.0f) ? fminf((scale_max * fp4_max) / safe_global_amax, flt_max) : 1.0f;
-  const float global_scale_multiplier = global_scale * fp4_max_inv;
+      (g_amax > 0.0f) ? fminf((scale_max * fp4_max) / fmaxf(g_amax, tiny), flt_max) : 1.0f;
+  const float mult = global_scale * fp4_max_inv;
 
   const ScaleType zero_q = static_cast<ScaleType>(0.0f);
   const uint32_t zb = static_cast<uint32_t>(reinterpret_cast<const uint8_t &>(zero_q));
@@ -425,27 +442,12 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     const int32_t c16_idx = local % stride16;
     const int32_t col16 = c16_idx << 4;
     uint32_t q[4] = {zero4, zero4, zero4, zero4};
-    if (tile_row < m.tile_rows && col16 < m.tile_cols) {
+    if (tile_row < m.tile_rows) {
       const float *row_ptr = m.block_amax + static_cast<int64_t>(tile_row) * m.tile_cols + col16;
 #pragma unroll
       for (int g = 0; g < 4; ++g) {
-        const int32_t c = col16 + 4 * g;
-        if (c + 4 <= m.tile_cols && (reinterpret_cast<uintptr_t>(row_ptr + 4 * g) & 15u) == 0) {
-          const float4 v = __ldg(reinterpret_cast<const float4 *>(row_ptr + 4 * g));
-          q[g] = pack_4_scales<ScaleType>(fminf(v.x * global_scale_multiplier, flt_max),
-                                          fminf(v.y * global_scale_multiplier, flt_max),
-                                          fminf(v.z * global_scale_multiplier, flt_max),
-                                          fminf(v.w * global_scale_multiplier, flt_max));
-        } else if (c < m.tile_cols) {
-          float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-          for (int j = 0; j < 4; ++j) {
-            if (c + j < m.tile_cols) {
-              s[j] = fminf(__ldg(row_ptr + 4 * g + j) * global_scale_multiplier, flt_max);
-            }
-          }
-          q[g] = pack_4_scales<ScaleType>(s[0], s[1], s[2], s[3]);
-        }
+        q[g] = load_and_pack_4_scales<ScaleType>(row_ptr + 4 * g, col16 + 4 * g, m.tile_cols, mult,
+                                                 flt_max, zero4);
       }
     }
     const uint4 q16 = make_uint4(q[0], q[1], q[2], q[3]);
@@ -464,26 +466,12 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     const int32_t tile_row = local / stride4;
     const int32_t c4_idx = local % stride4;
     const int32_t col4 = c4_idx << 2;
-    uint32_t q4 = zero4;
-    if (tile_row < m.tile_rows && col4 < m.tile_cols) {
-      const float *row_ptr = m.block_amax + static_cast<int64_t>(tile_row) * m.tile_cols + col4;
-      if (col4 + 4 <= m.tile_cols && (reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0) {
-        const float4 v = __ldg(reinterpret_cast<const float4 *>(row_ptr));
-        q4 = pack_4_scales<ScaleType>(fminf(v.x * global_scale_multiplier, flt_max),
-                                      fminf(v.y * global_scale_multiplier, flt_max),
-                                      fminf(v.z * global_scale_multiplier, flt_max),
-                                      fminf(v.w * global_scale_multiplier, flt_max));
-      } else {
-        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          if (col4 + j < m.tile_cols) {
-            s[j] = fminf(__ldg(row_ptr + j) * global_scale_multiplier, flt_max);
-          }
-        }
-        q4 = pack_4_scales<ScaleType>(s[0], s[1], s[2], s[3]);
-      }
-    }
+    const uint32_t q4 =
+        (tile_row < m.tile_rows)
+            ? load_and_pack_4_scales<ScaleType>(
+                  m.block_amax + static_cast<int64_t>(tile_row) * m.tile_cols + col4, col4,
+                  m.tile_cols, mult, flt_max, zero4)
+            : zero4;
     const int64_t row_end =
         min((static_cast<int64_t>(tile_row) + 1) * kTileDim, static_cast<int64_t>(m.rows_padded));
     uint32_t *out32 = reinterpret_cast<uint32_t *>(m.target_scale);
@@ -497,8 +485,9 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   const int32_t col = local % m.scale_stride;
   float scale_val = 0.0f;
   if (tile_row < m.tile_rows && col < m.tile_cols) {
-    const float amax_val = __ldg(m.block_amax + static_cast<int64_t>(tile_row) * m.tile_cols + col);
-    scale_val = fminf(amax_val * global_scale_multiplier, flt_max);
+    scale_val =
+        fminf(__ldg(m.block_amax + static_cast<int64_t>(tile_row) * m.tile_cols + col) * mult,
+              flt_max);
   }
   const ScaleType q = static_cast<ScaleType>(scale_val);
   const uint8_t q_bits = reinterpret_cast<const uint8_t &>(q);
@@ -660,12 +649,14 @@ __device__ __forceinline__ int transpose_smem_col(int r, int c) {
   return c ^ ((r >> 3) & 31) ^ (r & 7);
 }
 
-// 1-barrier direct-store multi-tensor FP4 data transpose for 256-aligned, 16-byte-aligned tensors:
-// loads 256x256 FP4 via uint4 into swizzled SMEM, transposes 8x8 nibble blocks in registers, and
-// streams coalesced 128 B/row uint2 stores directly to columnwise_data (zero SMEM write-back).
-// Also copies optional amax_rowwise -> amax_columnwise in CTA 0 of each tensor.
-__global__ void __launch_bounds__(kThreadsPerBlock, 4)
-    nvfp4_2d_multi_tensor_data_transpose_aligned_kernel(const DataTransposeArgs args) {
+// 1-barrier direct-store multi-tensor FP4 data transpose: loads 256x256 FP4 via uint4 into
+// swizzled SMEM, transposes 8x8 nibble blocks in registers, and streams coalesced 128 B/row uint2
+// stores directly to columnwise_data (zero SMEM write-back). Also copies optional amax_rowwise ->
+// amax_columnwise in CTA 0 of each tensor. When kAligned is false, handles arbitrary 8-element,
+// 4-byte-aligned tensors while keeping the uint4/uint2 fast path on interior tiles.
+template <bool kAligned, int kMinBlocks = (kAligned ? 4 : 1)>
+__global__ void __launch_bounds__(kThreadsPerBlock, kMinBlocks)
+    nvfp4_2d_multi_tensor_data_transpose_kernel(const DataTransposeArgs args) {
   const int ti = find_tensor(args.cta_offset, args.num_tensors, blockIdx.x);
   const DataTransposeMeta &m = args.meta[ti];
   const int64_t local_cta = blockIdx.x - args.cta_offset[ti];
@@ -686,81 +677,10 @@ __global__ void __launch_bounds__(kThreadsPerBlock, 4)
 
   __shared__ uint32_t smem[kTransposeTile][kTransposeTileU32];
 
-  {
-    const int tx = threadIdx.x & 7;
-    const int ty = threadIdx.x >> 3;
-    const uint4 *in128 = reinterpret_cast<const uint4 *>(m.rowwise_data);
-    const int64_t K32 = K8 >> 2;
-    const int64_t k0_32 = k0_8 >> 2;
-#pragma unroll
-    for (int s = 0; s < 8; ++s) {
-      const int r = ty + s * 32;
-      const uint4 v = __ldg(in128 + (m0 + r) * K32 + k0_32 + tx);
-      smem[r][transpose_smem_col(r, 4 * tx + 0)] = v.x;
-      smem[r][transpose_smem_col(r, 4 * tx + 1)] = v.y;
-      smem[r][transpose_smem_col(r, 4 * tx + 2)] = v.z;
-      smem[r][transpose_smem_col(r, 4 * tx + 3)] = v.w;
-    }
-  }
-  __syncthreads();
-
-  // 16 lanes cover bm_pair = 0..15 (16 x uint2 = 128 B full cache line per row); 16 row groups x
-  // 2 iterations cover all 32 bk blocks.
-  const int bm_pair = threadIdx.x & 15;
-  const int bk_base = (threadIdx.x >> 4) * 2;
-  const int bm0 = bm_pair * 2;
-  uint2 *out64 = reinterpret_cast<uint2 *>(m.columnwise_data);
-  const int64_t M16 = M8 >> 1;
-  const int64_t m0_16 = m0_8 >> 1;
-#pragma unroll
-  for (int p = 0; p < 2; ++p) {
-    const int bk = bk_base + p;
-    uint32_t w0[8], w1[8], o0[8], o1[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const int r0 = bm0 * 8 + j;
-      const int r1 = (bm0 + 1) * 8 + j;
-      w0[j] = smem[r0][transpose_smem_col(r0, bk)];
-      w1[j] = smem[r1][transpose_smem_col(r1, bk)];
-    }
-    transpose_8x8_fp4(w0, o0);
-    transpose_8x8_fp4(w1, o1);
-    const int64_t row_base = k0 + bk * 8;
-    const int64_t col16 = m0_16 + bm_pair;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      out64[(row_base + j) * M16 + col16] = make_uint2(o0[j], o1[j]);
-    }
-  }
-}
-
-// General 1-barrier direct-store multi-tensor FP4 data transpose for arbitrary 8-element-aligned,
-// 4-byte-aligned tensors (handles boundary tiles where M or K is not a multiple of 256).
-__global__ void __launch_bounds__(kThreadsPerBlock)
-    nvfp4_2d_multi_tensor_data_transpose_general_kernel(const DataTransposeArgs args) {
-  const int ti = find_tensor(args.cta_offset, args.num_tensors, blockIdx.x);
-  const DataTransposeMeta &m = args.meta[ti];
-  const int64_t local_cta = blockIdx.x - args.cta_offset[ti];
-  const int64_t tm = local_cta / m.grid_k;
-  const int64_t tk = local_cta % m.grid_k;
-
-  if (local_cta == 0 && threadIdx.x == 0 && m.amax_rowwise != nullptr &&
-      m.amax_columnwise != nullptr) {
-    *m.amax_columnwise = *m.amax_rowwise;
-  }
-
-  const int64_t m0 = tm * kTransposeTile;
-  const int64_t k0 = tk * kTransposeTile;
-  const int64_t m0_8 = tm * kTransposeTileU32;
-  const int64_t k0_8 = tk * kTransposeTileU32;
-  const int64_t M8 = static_cast<int64_t>(m.M) >> 3;
-  const int64_t K8 = static_cast<int64_t>(m.K) >> 3;
-
-  __shared__ uint32_t smem[kTransposeTile][kTransposeTileU32];
-
-  const bool full_tile = (m0 + kTransposeTile <= m.M) && (k0 + kTransposeTile <= m.K);
+  const bool full_tile = kAligned || ((m0 + kTransposeTile <= m.M) && (k0 + kTransposeTile <= m.K));
   const bool vec_in =
-      full_tile && ((K8 & 3) == 0) && ((reinterpret_cast<uintptr_t>(m.rowwise_data) & 15u) == 0);
+      kAligned ||
+      (full_tile && ((K8 & 3) == 0) && ((reinterpret_cast<uintptr_t>(m.rowwise_data) & 15u) == 0));
   if (vec_in) {
     const int tx = threadIdx.x & 7;
     const int ty = threadIdx.x >> 3;
@@ -789,9 +709,11 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   }
   __syncthreads();
 
-  const bool vec_out =
-      full_tile && ((M8 & 1) == 0) && ((reinterpret_cast<uintptr_t>(m.columnwise_data) & 7u) == 0);
+  const bool vec_out = kAligned || (full_tile && ((M8 & 1) == 0) &&
+                                    ((reinterpret_cast<uintptr_t>(m.columnwise_data) & 7u) == 0));
   if (vec_out) {
+    // 16 lanes cover bm_pair = 0..15 (16 x uint2 = 128 B full cache line per row); 16 row groups x
+    // 2 iterations cover all 32 bk blocks.
     const int bm_pair = threadIdx.x & 15;
     const int bk_base = (threadIdx.x >> 4) * 2;
     const int bm0 = bm_pair * 2;
@@ -821,25 +743,27 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     return;
   }
 
-  const int bm = threadIdx.x & 31;
-  const int bk_base = (threadIdx.x >> 5) * 4;
-  if (m0_8 + bm < M8) {
+  if constexpr (!kAligned) {
+    const int bm = threadIdx.x & 31;
+    const int bk_base = (threadIdx.x >> 5) * 4;
+    if (m0_8 + bm < M8) {
 #pragma unroll
-    for (int p = 0; p < 4; ++p) {
-      const int bk = bk_base + p;
-      if (k0_8 + bk < K8) {
-        uint32_t w[8], out[8];
+      for (int p = 0; p < 4; ++p) {
+        const int bk = bk_base + p;
+        if (k0_8 + bk < K8) {
+          uint32_t w[8], out[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-          const int r = bm * 8 + j;
-          w[j] = smem[r][transpose_smem_col(r, bk)];
-        }
-        transpose_8x8_fp4(w, out);
-        const int64_t row_base = k0 + bk * 8;
-        const int64_t col = m0_8 + bm;
+          for (int j = 0; j < 8; ++j) {
+            const int r = bm * 8 + j;
+            w[j] = smem[r][transpose_smem_col(r, bk)];
+          }
+          transpose_8x8_fp4(w, out);
+          const int64_t row_base = k0 + bk * 8;
+          const int64_t col = m0_8 + bm;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-          m.columnwise_data[(row_base + j) * M8 + col] = out[j];
+          for (int j = 0; j < 8; ++j) {
+            m.columnwise_data[(row_base + j) * M8 + col] = out[j];
+          }
         }
       }
     }
@@ -961,6 +885,32 @@ void check_input_dtypes(const Tensor *const *inp, size_t num_tensors, DType cast
   }
 }
 
+template <typename MetaT>
+int64_t init_shard_common(MetaT *m, const Tensor &input, int64_t h64, int64_t w64, int64_t start,
+                          size_t elem_size) {
+  NVTE_CHECK(h64 > 0 && w64 > 0, "NVFP4 2D tensors must not be empty.");
+  NVTE_CHECK(h64 <= INT_MAX && w64 <= INT_MAX, "NVFP4 2D tensor dimensions exceed INT_MAX.");
+  m->input = input.data.dptr;
+  m->len = static_cast<int64_t>(input.numel());
+  m->start = start;
+  m->h = static_cast<int32_t>(h64);
+  m->w = static_cast<int32_t>(w64);
+  NVTE_CHECK(m->start % 2 == 0, "NVFP4 2D shards must start at an even element offset, got ",
+             m->start, ".");
+  NVTE_CHECK(m->start + m->len <= h64 * w64, "NVFP4 2D shard exceeds its tensor.");
+  m->tile_cols = static_cast<int32_t>((w64 + kTileDim - 1) / kTileDim);
+  const uintptr_t in_base = reinterpret_cast<uintptr_t>(m->input) - m->start * elem_size;
+  m->flags = ((w64 % 4 == 0) && (in_base % (4 * elem_size) == 0)) ? kShardFlagVecLoad : 0u;
+  if (m->len == 0) {
+    m->first_tile_row = 0;
+    return 0;
+  }
+  const int64_t first = (m->start / w64) / kTileDim;
+  const int64_t last = ((m->start + m->len - 1) / w64) / kTileDim;
+  m->first_tile_row = static_cast<int32_t>(first);
+  return (last - first + 1) * m->tile_cols;
+}
+
 // Fills one launch's AmaxShardArgs from tensors [begin, end); returns the number of tiles.
 int64_t make_amax_shard_args(AmaxShardArgs *args, const Tensor *const *inp, Tensor *const *amax,
                              const size_t *h, const size_t *w, const size_t *start_offset,
@@ -969,34 +919,12 @@ int64_t make_amax_shard_args(AmaxShardArgs *args, const Tensor *const *inp, Tens
   args->num_tensors = static_cast<int>(end - begin);
   for (size_t i = begin; i < end; ++i) {
     AmaxShardMeta &m = args->meta[i - begin];
-    const Tensor &input = *inp[i];
-    const int64_t h64 = static_cast<int64_t>(h[i]);
-    const int64_t w64 = static_cast<int64_t>(w[i]);
-    NVTE_CHECK(h64 > 0 && w64 > 0, "NVFP4 2D tensors must not be empty.");
-    NVTE_CHECK(h64 <= INT_MAX && w64 <= INT_MAX, "NVFP4 2D tensor dimensions exceed INT_MAX.");
-    m.input = input.data.dptr;
-    m.block_amax = reinterpret_cast<float *>(amax[i]->data.dptr);
-    m.len = static_cast<int64_t>(input.numel());
-    m.start = static_cast<int64_t>(start_offset[i]);
-    m.h = static_cast<int32_t>(h64);
-    m.w = static_cast<int32_t>(w64);
-    NVTE_CHECK(m.start % 2 == 0, "NVFP4 2D shards must start at an even element offset, got ",
-               m.start, ".");
-    NVTE_CHECK(m.start + m.len <= h64 * w64, "NVFP4 2D shard exceeds its tensor.");
-    m.tile_cols = static_cast<int32_t>((w64 + kTileDim - 1) / kTileDim);
     args->tile_offset[i - begin] = static_cast<uint32_t>(tiles);
-    if (m.len > 0) {
-      const int64_t first = (m.start / w64) / kTileDim;
-      const int64_t last = ((m.start + m.len - 1) / w64) / kTileDim;
-      m.first_tile_row = static_cast<int32_t>(first);
-      tiles += (last - first + 1) * m.tile_cols;
-    } else {
-      m.first_tile_row = 0;
-    }
+    m.block_amax = reinterpret_cast<float *>(amax[i]->data.dptr);
+    tiles += init_shard_common(&m, *inp[i], static_cast<int64_t>(h[i]), static_cast<int64_t>(w[i]),
+                               static_cast<int64_t>(start_offset[i]), elem_size);
     NVTE_CHECK(tiles <= static_cast<int64_t>(UINT32_MAX),
                "NVFP4 2D partial_amax tile count exceeds UINT32_MAX.");
-    const uintptr_t in_base = reinterpret_cast<uintptr_t>(m.input) - m.start * elem_size;
-    m.flags = ((w64 % 4 == 0) && (in_base % (4 * elem_size) == 0)) ? kShardFlagVecLoad : 0u;
   }
   args->tile_offset[end - begin] = static_cast<uint32_t>(tiles);
   return tiles;
@@ -1011,43 +939,20 @@ int64_t make_cast_shard_args(CastShardArgs *args, const Tensor *const *inp,
   args->num_tensors = static_cast<int>(end - begin);
   for (size_t i = begin; i < end; ++i) {
     CastShardMeta &m = args->meta[i - begin];
-    const Tensor &input = *inp[i];
-    const int64_t h64 = static_cast<int64_t>(full[i]->data.shape[0]);
     const int64_t w64 = static_cast<int64_t>(full[i]->data.shape[1]);
     const int64_t scale_stride64 = static_cast<int64_t>(full[i]->scale_inv.shape[1]);
-    NVTE_CHECK(h64 > 0 && w64 > 0, "NVFP4 2D tensors must not be empty.");
-    NVTE_CHECK(h64 <= INT_MAX && w64 <= INT_MAX && scale_stride64 <= INT_MAX,
-               "NVFP4 2D tensor dimensions exceed INT_MAX.");
-    m.input = input.data.dptr;
+    NVTE_CHECK(scale_stride64 <= INT_MAX, "NVFP4 2D tensor dimensions exceed INT_MAX.");
+    args->tile_offset[i - begin] = tiles;
+    tiles += init_shard_common(&m, *inp[i], static_cast<int64_t>(full[i]->data.shape[0]), w64,
+                               static_cast<int64_t>(start_offset[i]), elem_size);
     m.output = reinterpret_cast<uint8_t *>(out[i]->data.dptr);
     m.decode_scale = full[i]->scale_inv.dptr;
     m.global_scale = reinterpret_cast<const float *>(full[i]->scale.dptr);
-    m.len = static_cast<int64_t>(input.numel());
-    m.start = static_cast<int64_t>(start_offset[i]);
-    m.h = static_cast<int32_t>(h64);
-    m.w = static_cast<int32_t>(w64);
     m.scale_stride = static_cast<int32_t>(scale_stride64);
-    NVTE_CHECK(m.start % 2 == 0, "NVFP4 2D shards must start at an even element offset, got ",
-               m.start, ".");
-    NVTE_CHECK(m.start + m.len <= h64 * w64, "NVFP4 2D shard exceeds its tensor.");
-    m.tile_cols = static_cast<int32_t>((w64 + kTileDim - 1) / kTileDim);
-    args->tile_offset[i - begin] = tiles;
-    if (m.len > 0) {
-      const int64_t first = (m.start / w64) / kTileDim;
-      const int64_t last = ((m.start + m.len - 1) / w64) / kTileDim;
-      m.first_tile_row = static_cast<int32_t>(first);
-      tiles += (last - first + 1) * m.tile_cols;
-    } else {
-      m.first_tile_row = 0;
-    }
-    // Tile rows are addressed from where element 0 of the tensor would be (input - start and
-    // output - start / 2), at element offsets that are multiples of 4 (loads) and 8 (4-byte
-    // stores) for these widths, so the alignment of element 0 decides, not that of the shard start.
-    const uintptr_t in_base = reinterpret_cast<uintptr_t>(m.input) - m.start * elem_size;
-    const bool vec_load = (w64 % 4 == 0) && (in_base % (4 * elem_size) == 0);
+    // Tile rows are addressed from element 0 (output - start / 2) at multiples of 8 elements, so
+    // the alignment of element 0 decides whether 4-byte stores are aligned.
     const uintptr_t out_base = reinterpret_cast<uintptr_t>(m.output) - m.start / 2;
-    const bool vec_store4 = (w64 % 8 == 0) && (out_base % 4 == 0);
-    m.flags = (vec_load ? kShardFlagVecLoad : 0u) | (vec_store4 ? kShardFlagVecStore4 : 0u);
+    if ((w64 % 8 == 0) && (out_base % 4 == 0)) m.flags |= kShardFlagVecStore4;
   }
   args->tile_offset[end - begin] = tiles;
   return tiles;
@@ -1265,6 +1170,34 @@ void partial_cast(const Tensor *const *inp, const Tensor *const *out, const Tens
   }
 }
 
+template <typename ArgsT, int kMaxTensors, void (*Kernel)(ArgsT)>
+struct TransposeBatch {
+  ArgsT args;
+  int64_t ctas = 0;
+  cudaStream_t stream;
+
+  explicit TransposeBatch(cudaStream_t s) : stream(s) { args.num_tensors = 0; }
+
+  void flush() {
+    if (args.num_tensors == 0) return;
+    args.cta_offset[args.num_tensors] = ctas;
+    if (ctas > 0) {
+      Kernel<<<static_cast<unsigned>(ctas), kThreadsPerBlock, 0, stream>>>(args);
+      NVTE_CHECK_CUDA(cudaGetLastError());
+    }
+    args.num_tensors = 0;
+    ctas = 0;
+  }
+
+  template <typename MetaT>
+  void push(const MetaT &meta, int64_t num_ctas) {
+    args.meta[args.num_tensors] = meta;
+    args.cta_offset[args.num_tensors] = ctas;
+    ctas += num_ctas;
+    if (++args.num_tensors == kMaxTensors) flush();
+  }
+};
+
 void multi_tensor_transpose(const NVTETensor *rowwise_data_nvte, NVTETensor *columnwise_data_nvte,
                             const NVTETensor *rowwise_scale_nvte, NVTETensor *columnwise_scale_nvte,
                             const NVTETensor *amax_rowwise_nvte, NVTETensor *amax_columnwise_nvte,
@@ -1272,55 +1205,15 @@ void multi_tensor_transpose(const NVTETensor *rowwise_data_nvte, NVTETensor *col
                             cudaStream_t stream) {
   if (num_tensors == 0) return;
 
-  DataTransposeArgs aligned_data_args;
-  aligned_data_args.num_tensors = 0;
-  int64_t aligned_data_ctas = 0;
-
-  DataTransposeArgs general_data_args;
-  general_data_args.num_tensors = 0;
-  int64_t general_data_ctas = 0;
-
-  ScaleTransposeArgs scale_args;
-  scale_args.num_tensors = 0;
-  int64_t scale_ctas = 0;
-
-  auto flush_aligned_data = [&]() {
-    if (aligned_data_args.num_tensors == 0) return;
-    aligned_data_args.cta_offset[aligned_data_args.num_tensors] = aligned_data_ctas;
-    if (aligned_data_ctas > 0) {
-      nvfp4_2d_multi_tensor_data_transpose_aligned_kernel<<<
-          static_cast<unsigned>(aligned_data_ctas), kThreadsPerBlock, 0, stream>>>(
-          aligned_data_args);
-      NVTE_CHECK_CUDA(cudaGetLastError());
-    }
-    aligned_data_args.num_tensors = 0;
-    aligned_data_ctas = 0;
-  };
-
-  auto flush_general_data = [&]() {
-    if (general_data_args.num_tensors == 0) return;
-    general_data_args.cta_offset[general_data_args.num_tensors] = general_data_ctas;
-    if (general_data_ctas > 0) {
-      nvfp4_2d_multi_tensor_data_transpose_general_kernel<<<
-          static_cast<unsigned>(general_data_ctas), kThreadsPerBlock, 0, stream>>>(
-          general_data_args);
-      NVTE_CHECK_CUDA(cudaGetLastError());
-    }
-    general_data_args.num_tensors = 0;
-    general_data_ctas = 0;
-  };
-
-  auto flush_scale = [&]() {
-    if (scale_args.num_tensors == 0) return;
-    scale_args.cta_offset[scale_args.num_tensors] = scale_ctas;
-    if (scale_ctas > 0) {
-      nvfp4_2d_multi_tensor_scale_transpose_kernel<<<static_cast<unsigned>(scale_ctas),
-                                                     kThreadsPerBlock, 0, stream>>>(scale_args);
-      NVTE_CHECK_CUDA(cudaGetLastError());
-    }
-    scale_args.num_tensors = 0;
-    scale_ctas = 0;
-  };
+  TransposeBatch<DataTransposeArgs, kMaxDataTransposeTensors,
+                 nvfp4_2d_multi_tensor_data_transpose_kernel<true>>
+      aligned_data(stream);
+  TransposeBatch<DataTransposeArgs, kMaxDataTransposeTensors,
+                 nvfp4_2d_multi_tensor_data_transpose_kernel<false>>
+      general_data(stream);
+  TransposeBatch<ScaleTransposeArgs, kMaxScaleTransposeTensors,
+                 nvfp4_2d_multi_tensor_scale_transpose_kernel>
+      scale_batch(stream);
 
   for (size_t i = 0; i < num_tensors; ++i) {
     const Tensor &in_data = *convertNVTETensorCheck(rowwise_data_nvte[i]);
@@ -1403,37 +1296,22 @@ void multi_tensor_transpose(const NVTETensor *rowwise_data_nvte, NVTETensor *col
 
     const int64_t data_gm = static_cast<int64_t>((M + kTransposeTile - 1) / kTransposeTile);
     const int64_t data_gk = static_cast<int64_t>((K + kTransposeTile - 1) / kTransposeTile);
+    const DataTransposeMeta dm = {
+        reinterpret_cast<const uint32_t *>(in_data.data.dptr),
+        reinterpret_cast<uint32_t *>(out_data.data.dptr),
+        amax_in != nullptr ? reinterpret_cast<const float *>(amax_in->data.dptr) : nullptr,
+        amax_out != nullptr ? reinterpret_cast<float *>(amax_out->data.dptr) : nullptr,
+        static_cast<int32_t>(M),
+        static_cast<int32_t>(K),
+        static_cast<int32_t>(data_gm),
+        static_cast<int32_t>(data_gk),
+    };
     const bool data_aligned_256 = (M % kTransposeTile == 0) && (K % kTransposeTile == 0) &&
                                   ((in_addr & 15u) == 0) && ((out_addr & 15u) == 0);
-
-    DataTransposeMeta dm;
-    dm.rowwise_data = reinterpret_cast<const uint32_t *>(in_data.data.dptr);
-    dm.columnwise_data = reinterpret_cast<uint32_t *>(out_data.data.dptr);
-    dm.amax_rowwise =
-        amax_in != nullptr ? reinterpret_cast<const float *>(amax_in->data.dptr) : nullptr;
-    dm.amax_columnwise =
-        amax_out != nullptr ? reinterpret_cast<float *>(amax_out->data.dptr) : nullptr;
-    dm.M = static_cast<int32_t>(M);
-    dm.K = static_cast<int32_t>(K);
-    dm.grid_m = static_cast<int32_t>(data_gm);
-    dm.grid_k = static_cast<int32_t>(data_gk);
-
     if (data_aligned_256) {
-      aligned_data_args.meta[aligned_data_args.num_tensors] = dm;
-      aligned_data_args.cta_offset[aligned_data_args.num_tensors] = aligned_data_ctas;
-      aligned_data_ctas += data_gm * data_gk;
-      aligned_data_args.num_tensors += 1;
-      if (aligned_data_args.num_tensors == kMaxDataTransposeTensors) {
-        flush_aligned_data();
-      }
+      aligned_data.push(dm, data_gm * data_gk);
     } else {
-      general_data_args.meta[general_data_args.num_tensors] = dm;
-      general_data_args.cta_offset[general_data_args.num_tensors] = general_data_ctas;
-      general_data_ctas += data_gm * data_gk;
-      general_data_args.num_tensors += 1;
-      if (general_data_args.num_tensors == kMaxDataTransposeTensors) {
-        flush_general_data();
-      }
+      general_data.push(dm, data_gm * data_gk);
     }
 
     const int64_t scale_gm =
@@ -1443,40 +1321,29 @@ void multi_tensor_transpose(const NVTETensor *rowwise_data_nvte, NVTETensor *col
         static_cast<int64_t>((k_padded_tiles + kScaleTransposeTileK - 1) / kScaleTransposeTileK);
     const uintptr_t in_scale_addr = reinterpret_cast<uintptr_t>(in_scale.data.dptr);
     const uintptr_t out_scale_addr = reinterpret_cast<uintptr_t>(out_scale.data.dptr);
-
-    ScaleTransposeMeta &sm = scale_args.meta[scale_args.num_tensors];
-    sm.rowwise_scale_inv = reinterpret_cast<const uint8_t *>(in_scale.data.dptr);
-    sm.columnwise_scale_inv = reinterpret_cast<uint8_t *>(out_scale.data.dptr);
-    sm.M_tiles = static_cast<int32_t>(M_tiles);
-    sm.K_tiles = static_cast<int32_t>(K_tiles);
-    sm.scale_in_stride = static_cast<int32_t>(scale_in_stride);
-    sm.scale_out_stride = static_cast<int32_t>(scale_out_stride);
-    sm.K_padded = static_cast<int32_t>(K_padded);
-    sm.grid_m = static_cast<int32_t>(scale_gm);
-    sm.grid_k = static_cast<int32_t>(scale_gk);
-    uint32_t sflags = 0u;
-    if ((scale_in_stride % 16 == 0) && ((in_scale_addr & 15u) == 0)) {
-      sflags |= kScaleTrFlagInVec16;
-    }
-    if ((scale_out_stride % 4 == 0) && ((out_scale_addr & 3u) == 0)) {
-      sflags |= kScaleTrFlagOutVec4;
-    }
-    if ((scale_out_stride % 16 == 0) && ((out_scale_addr & 15u) == 0)) {
-      sflags |= kScaleTrFlagOutVec16;
-    }
-    sm.flags = sflags;
-
-    scale_args.cta_offset[scale_args.num_tensors] = scale_ctas;
-    scale_ctas += scale_gm * scale_gk;
-    scale_args.num_tensors += 1;
-    if (scale_args.num_tensors == kMaxScaleTransposeTensors) {
-      flush_scale();
-    }
+    const uint32_t sflags =
+        (((scale_in_stride % 16 == 0) && ((in_scale_addr & 15u) == 0)) ? kScaleTrFlagInVec16 : 0u) |
+        (((scale_out_stride % 4 == 0) && ((out_scale_addr & 3u) == 0)) ? kScaleTrFlagOutVec4 : 0u) |
+        (((scale_out_stride % 16 == 0) && ((out_scale_addr & 15u) == 0)) ? kScaleTrFlagOutVec16
+                                                                         : 0u);
+    const ScaleTransposeMeta sm = {
+        reinterpret_cast<const uint8_t *>(in_scale.data.dptr),
+        reinterpret_cast<uint8_t *>(out_scale.data.dptr),
+        static_cast<int32_t>(M_tiles),
+        static_cast<int32_t>(K_tiles),
+        static_cast<int32_t>(scale_in_stride),
+        static_cast<int32_t>(scale_out_stride),
+        static_cast<int32_t>(K_padded),
+        static_cast<int32_t>(scale_gm),
+        static_cast<int32_t>(scale_gk),
+        sflags,
+    };
+    scale_batch.push(sm, scale_gm * scale_gk);
   }
 
-  flush_aligned_data();
-  flush_general_data();
-  flush_scale();
+  aligned_data.flush();
+  general_data.flush();
+  scale_batch.flush();
 }
 
 #else
