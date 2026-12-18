@@ -785,7 +785,14 @@ def _layernorm_linear_setup_ctx(
     bwd_args.zero_centered_gamma = fwd_args.zero_centered_gamma
     bwd_args.bwd_ln_sm_margin = fwd_args.bwd_ln_sm_margin
     bwd_args.return_layernorm_output = fwd_args.return_layernorm_output
-    bwd_args.return_layernorm_output_gathered = fwd_args.return_layernorm_output_gathered
+    # Whether the returned norm output is all-gathered, which is only done
+    # when the GEMM input is all-gathered
+    bwd_args.return_layernorm_output_gathered = (
+        fwd_args.return_layernorm_output
+        and fwd_args.return_layernorm_output_gathered
+        and fwd_args.parallel_mode == "column"
+        and fwd_args.sequence_parallel
+    )
 
     # Numerical / dtype config
     bwd_args.activation_dtype = fwd_args.activation_dtype
@@ -1148,6 +1155,25 @@ def _layernorm_linear_backward_impl(
                 local_chunk=False, shape=(*args.grad_output.shape[:-1], dgrad_shape[-1])
             )
 
+        # The gradient w.r.t. a gathered norm output must be reduce-scattered
+        # like dgrad, so the dgrad GEMM adds it to its output. If the GEMM
+        # cannot, because of comm+GEMM overlap, quantized output or a dtype
+        # mismatch, it is reduce-scattered separately.
+        grad_ln_out = args.grad_ln_out
+        grad_ln_out_work = None
+        dgrad_includes_grad_ln_out = (
+            args.return_layernorm_output_gathered
+            and ub_obj_dgrad is None
+            and args.grad_input_quantizer is None
+            and grad_ln_out.dtype == args.activation_dtype
+        )
+        if args.return_layernorm_output_gathered and not dgrad_includes_grad_ln_out:
+            grad_ln_out, grad_ln_out_work = reduce_scatter_along_first_dim(
+                grad_ln_out,
+                args.tp_group,
+                async_op=True,
+            )
+
         # dgrad GEMM
         # Note: dx = dy * w
         nvtx_range_push(f"{nvtx_label}.dgrad_gemm")
@@ -1173,6 +1199,7 @@ def _layernorm_linear_backward_impl(
             ub_type=ub_type_dgrad,
             extra_output=reduce_scatter_out,
             bulk_overlap=args.ub_bulk_dgrad,
+            C=grad_ln_out if dgrad_includes_grad_ln_out else None,
         )
         nvtx_range_pop(f"{nvtx_label}.dgrad_gemm")
 
@@ -1430,10 +1457,13 @@ def _layernorm_linear_backward_impl(
         if dgrad_work is not None:
             dgrad_work.wait()
             dgrad_work = None
+        if grad_ln_out_work is not None:
+            grad_ln_out_work.wait()
+            grad_ln_out_work = None
 
-        # Residual gradient
-        if args.return_layernorm_output and not args.return_layernorm_output_gathered:
-            dgrad = dgrad + args.grad_ln_out
+        # Gradient w.r.t. the returned norm output, unless the dgrad GEMM added it
+        if args.return_layernorm_output and not dgrad_includes_grad_ln_out:
+            dgrad = dgrad + grad_ln_out
 
         # Norm gradient, plus the gradient w.r.t. the returned input. The RMSNorm
         # backward kernel can add the latter if it has the norm weight's dtype and
