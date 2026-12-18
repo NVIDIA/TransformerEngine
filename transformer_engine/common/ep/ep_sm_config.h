@@ -80,8 +80,8 @@ inline NVTEEpGroupConfig resolve_sm_overrides(NVTEEpGroupConfig config, int devi
   if (reserved != nullptr && *reserved != '\0') {
     char* end = nullptr;
     const auto sms = std::strtol(reserved, &end, 10);
-    NVTE_CHECK(*end == '\0' && sms >= 0 && sms <= INT_MAX, kReservedName,
-               " must be a non-negative int, got ", reserved);
+    NVTE_CHECK(sms >=0 && sms <= device_sms,
+               "Requested ", kReservedName, "=", sms, ", but device has ", device_sms, " SMs.");
     config.reserved_sms = static_cast<int>(sms);
     sources[kReserved] = kReservedName;
   }
