@@ -251,6 +251,15 @@ backend-selection overview.
    :Default: ``0``
    :Description: When using FusedAttention, use FlashAttention-2 implementation for the backward pass instead of the cuDNN implementation. This can be useful due to performance differences between various versions of flash-attn and FusedAttention.
 
+.. envvar:: NVTE_FUSED_ATTN_SM107_GQA_BWD
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Use separate sequence and packed token limits for PyTorch BF16 causal
+      THD backward on SM107 with 16 query heads, one KV head and head dimension 256.
+      Enable only with a cuDNN Frontend that splits packed GQA head groups.
+      Older versions can allocate workspace for all 16 heads at once.
+
 .. envvar:: NVTE_FUSED_ATTN_CACHE_DEBUG
 
    :Type: ``int`` (0, 1 or 2), optionally followed by ``:<ranks>``

@@ -180,8 +180,44 @@ class _AttentionGraph:
             if self.kv_format == "thd" and self.ragged_graph
             else params["max_seqlen_kv"]
         )
+        self.total_q, self.total_kv = self.sq, self.skv
+        # Packed token capacity bounds the gradient buffers. Only a single
+        # sequence needs to fit along the other axis of the dS workspace.
+        if backward and capability == (10, 7) and self._use_sm107_gqa_buckets():
+            self.graph_b = 4
+            # Reuse three graphs across packs with different length distributions.
+            longest = params["max_seqlen_q"]
+            if longest <= 27 * 1024 and self.tq <= 54 * 1024:
+                self.sq = self.skv = 27 * 1024
+                self.total_q = self.total_kv = 54 * 1024
+            else:
+                self.sq = self.skv = (44 if longest <= 44 * 1024 else 64) * 1024
+                self.total_q = self.total_kv = 66 * 1024
         self.specs = {}
         self.tensors = {}
+
+    def _use_sm107_gqa_buckets(self):
+        """Limit the smaller graph sizes to packed causal BF16 self-attention."""
+        p = self.params
+        if self.fp8 or p.get("fake_dtype") != torch.bfloat16:
+            return False
+        if not (
+            self.q_format == self.kv_format == p["o_format"] == "thd"
+            and (self.h, self.hg, self.dq, self.dv) == (16, 1, 256, 256)
+            and 0 < self.b <= 4
+            and 16384 <= self.tq == self.tk <= 65536 + 4 * 512
+            and 0 < p["max_seqlen_q"] == p["max_seqlen_kv"] <= 65536
+        ):
+            return False
+        if p["attn_mask_type"] != "padding_causal" or p["attn_bias_type"] != "no_bias":
+            return False
+        # Older frontends can allocate dS for all 16 heads at once.
+        return (
+            not p["dropout"]
+            and not p.get("deterministic", False)
+            and (not p["window_size"] or p["window_size"][0] == -1)
+            and os.getenv("NVTE_FUSED_ATTN_SM107_GQA_BWD", "0") == "1"
+        )
 
     def add(self, name, tensor, dim=None, stride=None, dtype=None, **kwargs):
         """Bind a runtime tensor and record its address-independent descriptor."""
@@ -289,10 +325,10 @@ class _AttentionGraph:
             dropout=p["dropout"],
             deterministic=p.get("deterministic", False),
             paged_max_seqlen_kv=p["max_seqlen_kv"] if p.get("page_table_k") is not None else 0,
-            # Ragged sequence dimensions are bucketed total-token capacities.
-            # Bound cuDNN's backward scratch buffers by those same capacities.
-            max_total_seqlen_q=self.sq if bounded_backward and self.q_format == "thd" else 0,
-            max_total_seqlen_kv=self.skv if bounded_backward and self.kv_format == "thd" else 0,
+            max_total_seqlen_q=self.total_q if bounded_backward and self.q_format == "thd" else 0,
+            max_total_seqlen_kv=(
+                self.total_kv if bounded_backward and self.kv_format == "thd" else 0
+            ),
         )
 
     def description(self):
@@ -510,6 +546,7 @@ def _query_graph(config, backward):
     ofmt = name(QKVFormat, config.o_format) or _formats(layout)[0]
     params = {
         "o_format": ofmt,
+        "fake_dtype": torch.bfloat16 if config.qkv_dtype == DType.kBFloat16 else None,
         "bias_batch_size": config.bias_batch_size,
         "attn_mask_type": name(AttnMaskType, config.attn_mask_type),
         "attn_bias_type": name(AttnBiasType, config.bias_type),

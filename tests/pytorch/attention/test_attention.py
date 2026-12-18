@@ -561,6 +561,53 @@ def test_fused_attn_bias_graph_cache(dtype, qkv_format, bias_layout, monkeypatch
 
 
 @pytest.mark.parametrize(
+    "longest,tokens,sequence,capacity",
+    [
+        (27648, 55296, 27648, 55296),
+        (27648, 55297, 45056, 67584),
+        (27649, 55296, 45056, 67584),
+        (45056, 67584, 45056, 67584),
+        (45057, 67584, 65536, 67584),
+        (65536, 67584, 65536, 67584),
+    ],
+)
+def test_fused_attn_sm107_gqa_capacity(monkeypatch, longest, tokens, sequence, capacity):
+    """Sequence axes can shrink independently of packed gradient storage."""
+    from transformer_engine.pytorch.cpp_extensions import fused_attn as implementation
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args: (10, 7))
+    config = FusedAttentionParams(
+        qkv_layout=QKVLayout["thd_thd_thd"],
+        batch_size=3,
+        num_attn_heads=16,
+        num_gqa_groups=1,
+        head_dim_qk=256,
+        head_dim_v=256,
+        max_seqlen_q=longest,
+        max_seqlen_kv=longest,
+        num_tokens_q=tokens,
+        num_tokens_kv=tokens,
+        attn_mask_type=AttnMaskType["padding_causal"],
+    )
+    monkeypatch.delenv("NVTE_FUSED_ATTN_SM107_GQA_BWD", raising=False)
+    default = implementation._query_graph(config, True)
+    assert default.sq == default.options().max_total_seqlen_q
+    monkeypatch.setenv("NVTE_FUSED_ATTN_SM107_GQA_BWD", "1")
+    query = implementation._query_graph(config, True)
+    assert query.graph_b == 4
+    assert query.sq == query.skv == sequence
+    options = query.options()
+    assert options.max_total_seqlen_q == options.max_total_seqlen_kv == capacity
+    for other in (
+        replace(config, num_gqa_groups=2),
+        replace(config, qkv_dtype=DType.kFloat16),
+        replace(config, num_tokens_kv=tokens + 1),
+        replace(config, deterministic=True),
+    ):
+        assert implementation._query_graph(other, True).graph_b == default.graph_b
+
+
+@pytest.mark.parametrize(
     "backward,dropout,version,fp8,layout,capability,expected_batch,direct",
     (
         (False, 0.0, 92300, False, "thd_thd_thd", (10, 0), 64, False),
