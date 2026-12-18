@@ -48,7 +48,7 @@ class LogTensorStats(BaseLogTensorStats):
             - l1_norm
             - l2_norm
             - cur_amax – maximal absolute value of a tensor,
-            - dynamic_range – equal to `torch.log2(amax) - torch.log2(nonzero_amin)`
+            - dynamic_range – equal to `torch.log2(amax) - torch.log2(nonzero_amin)`, 0 for a tensor with no nonzero element
             - max_blockwise_dynamic_range – Computes the maximum dynamic range `log2(amax) - log2(nonzero_amin)` across all blocks of size block_size within the tensor.
                   If tensor and its transpose is needed in training, this stat is computed for both orientations and the maximum is returned.
                   For `dim=1` there are block_size consecutive elements in the block, for `dim=2` the block is block_size x block_size elements tile.
