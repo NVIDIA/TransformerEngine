@@ -132,6 +132,10 @@ expert layers) is documented above with the other modules.
 
 .. autoapifunction:: transformer_engine.pytorch.moe_sort_chunks_by_index_with_probs
 
+.. autoapifunction:: transformer_engine.pytorch.moe_sort_chunks_and_pad
+
+.. autoapifunction:: transformer_engine.pytorch.moe_unpad_and_restore_chunks
+
 .. autoapifunction:: transformer_engine.pytorch.router.fused_topk_with_score_function
 
 .. autoapifunction:: transformer_engine.pytorch.router.fused_compute_score_for_moe_aux_loss
