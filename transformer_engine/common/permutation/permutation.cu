@@ -235,6 +235,12 @@ void nvte_permute_launcher(const T *input, T *output, const int *sorted_row_id, 
 
   static constexpr int kElementsPerAccess = 16 / sizeof(T);
 
+  NVTE_CHECK(num_cols > 0 && num_cols % kElementsPerAccess == 0,
+             "permutation with map_type=\"index\" requires num_cols to be a positive "
+             "multiple of ",
+             kElementsPerAccess, " elements (16-byte vectorized access for element size ",
+             static_cast<int>(sizeof(T)), "), got ", num_cols, ".");
+
   if (input_fwd == nullptr) {
     // moe_permute_fwd
 
@@ -299,6 +305,12 @@ void nvte_unpermute_launcher(const T *input, T *output, int *row_id_map, const f
                                              half, T>::type;
 
   static constexpr int kElementsPerAccess = 16 / sizeof(T);
+
+  NVTE_CHECK(num_cols > 0 && num_cols % kElementsPerAccess == 0,
+             "permutation with map_type=\"index\" requires num_cols to be a positive "
+             "multiple of ",
+             kElementsPerAccess, " elements (16-byte vectorized access for element size ",
+             static_cast<int>(sizeof(T)), "), got ", num_cols, ".");
 
   int blocks = num_rows;
   int threads = std::min(num_cols / kElementsPerAccess, 1024);
