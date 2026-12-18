@@ -28,7 +28,7 @@ behavior, and compatibility or performance constraints, omitting implementation 
 attach the author's rationale, alternatives, and tradeoffs from the PR description (or note if
 none was given).
 
-When delegation is available and authorized, launch four specialists in fresh contexts with the
+When delegation is available and authorized, launch five specialists in fresh contexts with the
 brief, [AGENTS.md](../../AGENTS.md), relevant [develop](../develop/SKILL.md) guidance, role
 instructions, and source access—withholding review discussion, other findings, and suspected issues:
 
@@ -38,22 +38,28 @@ instructions, and source access—withholding review discussion, other findings,
   resolved before local fixes make sense.
 - **[Maintainability](../review-maintainability/SKILL.md)**: pass the full change and rationale up
   front to assess readability, coupling, and simplification opportunities.
-- **[Test audit](references/tests.md)**: pass the test diff, helpers, and relevant production code
-  to assess what regressions assertions catch or miss and where coverage overlaps.
+- **[Test audit](references/tests.md)** to assess regression coverage. Give the auditor
+  the production change and pre-change tests. Point to proposed tests, helpers and launcher
+  changes separately so the auditor can design coverage before reading them.
 - **[Correctness](references/contracts.md)**: pass the full change, rationale, and tests to trace
   behavior through real callers and compare with the base.
+- **[Performance](references/performance.md)** to assess CPU overhead, GPU work and
+  communication on new and existing paths. Provide the base, full change, rationale and
+  any benchmark results and setup supplied by the author.
 
 Have each specialist self-refute findings before returning them, reporting location, trigger,
 impact, evidence, and suggested repair, separating open questions from confirmed issues, and
-including material findings outside their focus. If a role cannot be delegated, apply its
-instructions separately and note the limitation.
+leading with actions in their assigned area before material findings outside it. If a role
+cannot be delegated, apply its instructions separately and note the limitation.
 
 ## Order the fixes
 
 Rank specialist findings by dependency, impact, and reachability without adding a separate review
 or dropping findings you disagree with. Preserve every distinct concern, requested action, and
-site; combine duplicates only when one repair fixes them. Keep disagreements visible with each
-side's reasons, and clarify disputed facts with the specialist when possible.
+site. Combine duplicates only when one repair fixes them. When shortening a report, keep the
+specific check that would settle each question, such as which calls to count or which test
+can replace another. Keep disagreements visible with each side's reasons, and clarify
+disputed facts with the specialist when possible.
 
 If architecture identifies a blocking design issue, lead with the decision to revisit, its
 consequences, and the proposed alternative. Note which issues still apply after a redesign, and

@@ -18,7 +18,9 @@ reviewers.
 - Check whether a function's name, signature, and call site clearly convey its behavior using
   established terminology; suggest a clearer name or split responsibilities when they do not.
 - Spot decisions that require tracking distant setup, flags, or mutations. Keep related steps
-  together and check that each helper layer adds clear value.
+  together. Trace one ordinary input through any new abstraction. Which helpers only forward it,
+  which cases duplicate a general path, and what could disappear if the decision were
+  made once where the required information first becomes available?
 - Verify comments against the code: cut comments that restate the code, stale explanations,
   undefined labels, edit history, review dialogue, and agent notes; keep invariants, precision
   choices, and ordering constraints.

@@ -11,14 +11,16 @@ delegate.
   its next use.
 - For bug fixes, identify the original user-visible failure and the smallest configuration that
   reproduces it through a production entry point.
+- For numerical edge cases, show how a supported workload reaches the problematic range.
+  Compare the base and the native framework at the same precision. Before recommending
+  a slower algorithm, fallback, or regression test, identify the violated guarantee,
+  newly introduced regression, or practical impact that justifies it.
 - Read changed and relevant existing tests to check whether they exercise the failing path and
   assert the failure (leaving the full case-by-case audit to the test reviewer when available).
 - Compare against the closest sibling or replaced path for dropped validation, cleanup, defaults,
   and observable behavior across both sides of affected framework, binding, and common boundaries.
-- Check hot paths for device syncs, launches, allocations, copies, and CUDA graph or compilation
-  constraints. Use path counts for structural claims and comparable benchmarks for timing claims,
-  new kernel variants, or nontrivial caches. Scope findings to the affected path and supported
-  contracts.
+- Check that synchronization, allocation, and dispatch changes preserve supported graph
+  capture, replay, and compilation behavior.
 - Attempt to disprove each finding via guards, callers, sibling code, and targeted checks (using
   `qa/` launchers for test settings and prerequisites). Ground claims in changed lines, callers,
   tests, or specs, and state the concrete correctness, user, or maintenance risk. Omit stylistic
@@ -51,7 +53,7 @@ delegate.
 - Check shared state under concurrency and partial failure: trace cleanup and retries for stale
   state, leaks, or repeated side effects (such as applying a scale update twice).
 - Check cache keys, lifetime, invalidation, and growth. For kernel specializations, verify
-  benchmarks and numerical correctness on the affected shapes, dtypes, backend, and hardware.
+  that dispatch respects each variant's preconditions and preserves numerical correctness.
 
 ## Documentation accuracy
 

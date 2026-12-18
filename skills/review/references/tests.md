@@ -1,5 +1,18 @@
 # Test and numerical review
 
+## Design coverage before reading the proposed tests
+
+Use the brief, production change and existing tests to sketch the smallest set of cases
+that would expose distinct failures through real callers. For each case, name the failure,
+input, observable result and assertion. Reuse existing coverage where it suffices. Add a
+parameter combination only when the interaction could change the outcome.
+
+Then read the proposed tests, helpers and launchers. Revise your sketch for any failure
+you overlooked. After comparing the proposed tests with your sketch, check skipped and
+expected-failure cases and any weakened assertions independently. Before removing a case,
+describe a bug specific to its path and show which surviving assertion would catch it.
+If the check needs to move, say where.
+
 ## Regressions and integration paths
 
 - For bug fixes, map the symptom and trigger to the smallest test through the production entry
@@ -23,20 +36,30 @@ Review each added or modified test and parameter group independently using
 findings with `file:line` references to the main reviewer; do not edit files, post comments, or
 delegate.
 
-For each case, record inputs, production entry point, executed implementation, asserted results,
-reference, tolerance, missing checks, deleted/weakened assertions, and overlap with existing tests
-(noting whether regression tests check the user-visible symptom and why they fail pre-fix):
+For each case or parameter group, say whether to keep, combine, replace or drop it.
+Name the distinct failure and where a real caller would see it. Record inputs, production
+entry point, executed implementation, asserted results, reference, tolerance, missing checks,
+deleted or weakened assertions, and overlap with existing tests. For regression tests, check
+that they expose the user-visible symptom and explain why they fail before the fix.
 
 - Trace dispatch from fixtures and inputs to verify each new path or fallback is tested on a
   supported workload, targeting boundary shapes, layouts, dtypes, recipes, and error cases at
   specific failure modes.
+- For rejection, warning and dispatch tests, imagine a backend that handles the input
+  correctly tomorrow. Would accepting it violate a caller guarantee? Separate a safety
+  invariant from the current way of enforcing it. For example, a wrapper may copy a
+  strided tensor or use a fallback. Test the result alongside other supported inputs.
+  Before retaining a private rejection test, trace how a production caller can supply
+  that input. If the test alone constructs the invalid state, look for a failure at
+  the component that creates the data. Explain any independent safety risk that still
+  warrants a lower-level check.
 - Verify assertions cover all correctness-bearing outputs (auxiliary outputs, mutations, saved
   tensors, scales, metadata, groups, gradients) against an independent or analytical reference.
 - Trace each implementation's output to its assertion to ensure skipped writes cannot pass via
   reused buffers or be overwritten before comparison.
 - Before requesting a new test, name a realistic failure that existing checks across all layers
   would miss (noting that frontend tests can verify kernel numerics while launch-only smoke tests
-  cannot). When suggesting consolidation, name the surviving test and how it catches the failure.
+  cannot).
 
 ## Numerical evidence
 
