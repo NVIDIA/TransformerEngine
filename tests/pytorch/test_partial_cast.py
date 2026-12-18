@@ -347,15 +347,28 @@ def test_nvfp4_2d_multi_tensor_global_amax_and_fused_scale():
             ga, expected, rtol=0, atol=0, msg=f"global_amax mismatch at {idx}"
         )
 
-    # Test fused_scale across >48 tensors covering vec4 (stride%4==0, partial tile_cols, padded rows)
-    # and scalar fallback (stride%4!=0).
+    # Test fused_scale across >64 tensors covering vec16 (stride%16==0, full & partial tile_cols),
+    # vec4 (stride%4==0, partial tile_cols, padded rows), and scalar fallback (stride%4!=0).
+    # Include enough large tensors in the first batch to exceed the SM-occupancy threshold so
+    # vec_mode == 2 (vec16) is exercised alongside the second small batch (vec_mode == 1 fallback).
     scale_cases = [
+        (512, 512, 8192, 512),  # large vec16 full
+        (512, 502, 8192, 512),  # large vec16 with tile_cols < scale_stride
+        (512, 512, 8192, 512),
+        (512, 506, 8192, 512),
+        (512, 512, 8192, 512),
+        (512, 499, 8192, 512),
+        (512, 512, 8192, 512),
+        (512, 500, 8192, 512),
+    ] + [
         (3, 6, 128, 8),  # vec4 with tile_cols=6 < scale_stride=8 and padded rows
-        (16, 32, 256, 32),  # vec4 interior
+        (16, 32, 256, 32),  # vec16 interior (demoted to vec4 in small second batch)
+        (16, 22, 256, 32),  # vec16 with tile_cols=22 < scale_stride=32
+        (8, 48, 256, 48),  # vec16 multi-group
         (3, 5, 128, 5),  # scalar fallback (scale_stride % 4 != 0)
         (2, 3, 64, 3),  # scalar fallback with rows_padded < 128
         (4, 1, 128, 4),  # vec4 with 1 valid col, 3 zero-padded cols
-    ] * 11  # 55 tensors > kMaxScaleTensors (48)
+    ] * 10  # 78 tensors > kMaxScaleTensors (64)
     ba_list, ga_list, ts_list, ta_list = [], [], [], []
     ref_ts_list, ref_ta_list = [], []
     for idx, (tr, tc, rp, stride) in enumerate(scale_cases):
@@ -388,12 +401,15 @@ def test_nvfp4_2d_multi_tensor_transpose():
     """Verify fused 32-bit multi-tensor NVFP4 2D transpose (data, scales, amax, fallback, graph)."""
     torch.manual_seed(2027)
 
-    # Mix large interior/boundary shapes, vec4/non-vec16 shapes, K_padded > K shapes, and
-    # M%8!=0 / K%8!=0 fallback shapes; >32 tensors total to span multiple launches.
+    # Mix large interior/boundary shapes, vec16/vec4 scale strides crossing 128x32 scale CTA
+    # boundaries, K_padded > K shapes, and M%8!=0 / K%8!=0 fallback shapes; >64 tensors total to
+    # span multiple data and scale transpose launches.
     shapes = [
         (256, 512),
         (512, 256),
         (3072, 1024),
+        (2560, 2048),  # 160x128 scale tiles (crosses 128x32 scale CTA boundary, vec16)
+        (2112, 1024),  # 132x64 scale tiles (scale_out_stride=132: vec4, not vec16)
         (272, 288),  # multi-256-tile boundary with M%32 != 0, K%32 != 0
         (136, 152),  # M%8==0, K%8==0, not multiple of 16
         (48, 64),  # K_padded (128) > K (64)
@@ -402,7 +418,7 @@ def test_nvfp4_2d_multi_tensor_transpose():
         (12, 20),  # fallback path (M%8 != 0, K%8 != 0)
         (36, 28),  # fallback path
         (128, 128),
-    ] * 4  # 44 tensors > kMaxTransposeTensors (32)
+    ] * 6  # 78 tensors > kMaxScaleTransposeTensors (64)
 
     row_data, col_data = [], []
     row_scale, col_scale = [], []
