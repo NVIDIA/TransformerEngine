@@ -63,6 +63,14 @@ class CombineGemmConfig(EpGemmConfig):
     backward: bool = False
     scaling_mode: int = DELAYED_TENSOR_SCALING  # operand scaling (NVTEScalingMode)
     grid_clusters: int = 0  # clusters launched (0: num_clusters), extras stop after the first chunk
+    use_pdl: bool = False
+    caller_initialized_scheduler: bool = False
+
+    def __post_init__(self):
+        if self.mxfp8 and (self.use_pdl or self.caller_initialized_scheduler):
+            raise ValueError("caller-initialized PDL combine requires BF16 operands")
+        if self.use_pdl and not self.caller_initialized_scheduler:
+            raise ValueError("PDL combine requires caller_initialized_scheduler")
 
 
 def build_kernel(cfg: CombineGemmConfig):
@@ -110,6 +118,11 @@ def build_kernel(cfg: CombineGemmConfig):
         use_dynamic_sched=True,
         streaming_output_notify=notify,
         launch_pdl_dependents_at_entry=cfg.dependents_at_entry,
+        **(
+            {"use_pdl": cfg.use_pdl, "caller_initialized_scheduler": True}
+            if cfg.caller_initialized_scheduler
+            else {}
+        ),
     )
 
 
