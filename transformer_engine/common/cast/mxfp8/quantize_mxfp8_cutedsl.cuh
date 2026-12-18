@@ -121,7 +121,7 @@ inline bool mxfp8_quantize_cutedsl(const MXFP8QuantConfig &config, const Tensor 
   const size_t flat_n = input_tensor->flat_last_dim();
   if (flat_n % 16 != 0) {
     // Shape not supported because the last dimension of output is not 16 bytes aligned which is required by TMA.
-    maybe_warn_cutedsl_not_chosen("the last dimension of input is not 16 bytes aligned.");
+    report_cutedsl_not_chosen("the last dimension of input is not 16 bytes aligned.");
     return false;
   }
 
@@ -140,6 +140,25 @@ inline bool mxfp8_quantize_cutedsl(const MXFP8QuantConfig &config, const Tensor 
     workspace_tensor->data.shape = {workspace_rows, flat_n};
     workspace_tensor->data.dtype = DType::kFloat32;
     return true;
+  }
+
+  if (!config.swizzled) {
+    const size_t padded_rows = DIVUP_TO_MULTIPLE(flat_m, 128);
+    const size_t padded_cols = DIVUP_TO_MULTIPLE(flat_n, 128);
+    if (config.rowwise) {
+      const auto &scales = output_tensor->scale_inv;
+      if (scales.shape.size() != 2 || scales.shape[0] != padded_rows ||
+          scales.shape[1] != padded_cols / 32 || !is_aligned_ptr(scales.dptr, 16)) {
+        return false;
+      }
+    }
+    if (config.colwise) {
+      const auto &scales = output_tensor->columnwise_scale_inv;
+      if (scales.shape.size() != 2 || scales.shape[0] != padded_rows / 32 ||
+          scales.shape[1] != padded_cols || !is_aligned_ptr(scales.dptr, 16)) {
+        return false;
+      }
+    }
   }
 
   std::optional<tvm::ffi::Function> mxfp8_quant_func_opt = config.get_kernel();
@@ -229,12 +248,6 @@ bool mxfp8_quantize_cutedsl(const Tensor *input_tensor, const Tensor *act_input_
                             Tensor *workspace_tensor, const bool use_2d_quantization,
                             cudaStream_t stream) {
   if (!tvm_ffi_bridge::TVMFFICentral::getInstance().get_cutedsl_backend_enabled()) {
-    maybe_warn_cutedsl_not_chosen("the CuTeDSL backend is disabled.");
-    return false;
-  }
-  // TODO(kainingz): port 2D quantization to CuTeDSL
-  if (use_2d_quantization) {
-    maybe_warn_cutedsl_not_chosen("2D quantization is not supported.");
     return false;
   }
   checkCuDriverContext(stream);

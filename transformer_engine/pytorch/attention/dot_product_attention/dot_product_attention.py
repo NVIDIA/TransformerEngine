@@ -16,6 +16,7 @@ import torch.nn.functional as F
 from torch.fx.experimental.symbolic_shapes import guard_scalar
 from torch.nn.parameter import Parameter
 
+from transformer_engine.pytorch.device import te_device_type
 from transformer_engine.common.recipe import (
     Format,
     Recipe,
@@ -33,6 +34,7 @@ from transformer_engine.pytorch.quantization import (
     Float8CurrentScalingRecipeState,
     Float8BlockScalingRecipeState,
 )
+from transformer_engine.pytorch.quantized_tensor import QuantizedTensorStorage
 from transformer_engine.pytorch.tensor.storage.float8_tensor_storage import Float8TensorStorage
 from transformer_engine.pytorch.tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
 from transformer_engine.pytorch.module.base import TransformerEngineBaseModule
@@ -49,9 +51,9 @@ from transformer_engine.pytorch.distributed import (
     checkpoint,
     set_all_rng_states,
     CudaRNGStatesTracker,
-    graph_safe_rng_available,
 )
 from transformer_engine.pytorch.jit import no_torch_dynamo
+from transformer_engine.pytorch.utils import SplitAlongDim
 from transformer_engine.pytorch.graph import is_graph_capturing
 from transformer_engine.pytorch.attention.inference import InferenceParams
 
@@ -537,6 +539,18 @@ def _unpack_packed_qkv(
             f" dimension, got strides {tuple(packed.stride())}."
         )
 
+    def _unpack(packed: torch.Tensor, num: int) -> Tuple[torch.Tensor, ...]:
+        # With select, autograd would build each view's gradient as a zero-filled tensor of
+        # the packed shape and sum them. SplitAlongDim instead returns the backend's packed
+        # gradient buffer when the view gradients alias it, or concatenates them otherwise.
+        # Its backward inspects data pointers, which dynamo cannot trace.
+        if torch.compiler.is_compiling() or isinstance(packed, QuantizedTensorStorage):
+            return tuple(packed.select(qkv_interleave_dim, i) for i in range(num))
+        return tuple(
+            x.squeeze(qkv_interleave_dim)
+            for x in SplitAlongDim.apply(packed, qkv_interleave_dim, [1] * num)
+        )
+
     def _packed_layout(fmt: str, num: int) -> str:
         # bshd + 3 @ -3 -> bs3hd; bshd + 3 @ -2 -> bsh3d; thd + 2 @ -2 -> th2d
         pos = len(fmt) + qkv_interleave_dim + 1
@@ -559,9 +573,7 @@ def _unpack_packed_qkv(
                 f"qkv_layer must have size 3 at dim {qkv_interleave_dim}"
                 f" (qkv_interleave_dim), got shape {tuple(qkv_layer.shape)}."
             )
-        query_layer, key_layer, value_layer = (
-            qkv_layer.select(qkv_interleave_dim, i) for i in range(3)
-        )
+        query_layer, key_layer, value_layer = _unpack(qkv_layer, 3)
         return query_layer, key_layer, value_layer, _packed_layout(qkv_format, 3)
 
     if query_layer is None:
@@ -583,7 +595,7 @@ def _unpack_packed_qkv(
             f"kv_layer must have size 2 at dim {qkv_interleave_dim}"
             f" (qkv_interleave_dim), got shape {tuple(kv_layer.shape)}."
         )
-    key_layer, value_layer = (kv_layer.select(qkv_interleave_dim, i) for i in range(2))
+    key_layer, value_layer = _unpack(kv_layer, 2)
     return (
         query_layer,
         key_layer,
@@ -613,7 +625,7 @@ class DotProductAttention(TransformerEngineBaseModule):
 
         Transformer Engine stores the FP8 metadata under a ``._extra_state`` key when checkpointing.
         As the FP8 attention support expands from one backend to multiple backends, the location
-        of that key has also shifted (see `FP8 checkpoint compatibility <https://docs.nvidia.com/deeplearning/transformer-engine/user-guide/faq.html#fp8-checkpoint-compatibility>`_).
+        of that key has also shifted (see `FP8 checkpoint compatibility <https://docs.nvidia.com/deeplearning/transformer-engine/faq.html#fp8-checkpoint-compatibility>`_).
 
     .. rubric:: Fine-grained Linear and attention recipes
 
@@ -963,12 +975,14 @@ class DotProductAttention(TransformerEngineBaseModule):
             self.softmax_offset = None
         if self.softmax_type == "off-by-one":
             self.softmax_offset = torch.zeros(
-                self.num_attention_heads // self.tp_size, device="cuda"
+                self.num_attention_heads // self.tp_size, device=te_device_type()
             )
         if self.softmax_type == "learnable":
             self.register_parameter(
                 "softmax_offset",
-                Parameter(torch.zeros(self.num_attention_heads // self.tp_size, device="cuda")),
+                Parameter(
+                    torch.zeros(self.num_attention_heads // self.tp_size, device=te_device_type())
+                ),
                 get_rng_state_tracker=get_rng_state_tracker,
             )
 
@@ -1025,7 +1039,7 @@ class DotProductAttention(TransformerEngineBaseModule):
         This function helps to load Transformer Engine 1.6 and 1.7 checkpoints, where FP8 attention
         metadata is stored under the ``core_attention.fused_attention._extra_state`` key and not the
         ``core_attention._extra_state`` key. Please see `FP8 checkpoint compatibility
-        <https://docs.nvidia.com/deeplearning/transformer-engine/user-guide/faq.html#fp8-checkpoint-compatibility>`_ for more details.
+        <https://docs.nvidia.com/deeplearning/transformer-engine/faq.html#fp8-checkpoint-compatibility>`_ for more details.
         """
         fused_attn_key = False
         dot_product_attn_key = False
@@ -1984,7 +1998,7 @@ class DotProductAttention(TransformerEngineBaseModule):
             HazyResearch/Dao-AILab's `flash-attn <https://arxiv.org/pdf/2305.13245.pdf>`_
             PyTorch API, 2) FusedAttention which has multiple fused attention implementations
             based on `cuDNN Graph API
-            <https://docs.nvidia.com/deeplearning/cudnn/developer-guide/index.html#op-fusion>`_
+            <https://docs.nvidia.com/deeplearning/cudnn/latest/developer/graph-api.html>`_
             (see :attr:`FusedAttention` for more details on FusedAttention backends), and 3)
             UnfusedDotProductAttention which is the native PyTorch implementation
             with fused scaled masked softmax.
@@ -2327,9 +2341,6 @@ class DotProductAttention(TransformerEngineBaseModule):
                 assert isinstance(
                     self.rng_states_tracker, CudaRNGStatesTracker
                 ), "Unsupported RNG states tracker."
-                assert (
-                    graph_safe_rng_available()
-                ), "Upgrade PyTorch version to get RNG manipulation support for cuda graph capture."
 
             # checks for FP8
             if self.fp8:
@@ -2354,9 +2365,9 @@ class DotProductAttention(TransformerEngineBaseModule):
                 fp8_output = False
 
             # checks for q/k/v shapes
-            assert (
-                query_layer.is_cuda and key_layer.is_cuda and value_layer.is_cuda
-            ), "DotProductAttention only supports CUDA tensors."
+            assert all(
+                x.device.type == te_device_type() for x in (query_layer, key_layer, value_layer)
+            ), f"DotProductAttention only supports {te_device_type()} tensors."
             assert (
                 query_layer.dtype == key_layer.dtype and query_layer.dtype == value_layer.dtype
             ), "Queries, keys and values must have the same data type!"
@@ -2517,7 +2528,7 @@ class DotProductAttention(TransformerEngineBaseModule):
                             "Mixed THD policy sequence_ids must be one-dimensional int32 or "
                             "int64 tensors."
                         )
-                    if not sequence_ids.is_cuda or sequence_ids.device != query_layer.device:
+                    if sequence_ids.device != query_layer.device:
                         raise ValueError(
                             "Mixed THD policy sequence_ids must be on the Q/K/V device."
                         )
