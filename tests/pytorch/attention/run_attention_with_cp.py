@@ -1063,20 +1063,20 @@ def run_dpa_with_cp(
                         slice_1 = [slice(None)] * ndim_bias
                         slice_1[seq_q_dim_bias] = 1
                         compare_and_assert(
-                            t[tuple(slice_0)],
                             tensors_cp[i][tuple(slice_0)],
-                            names_no_cp[i],
+                            t[tuple(slice_0)],
                             names_cp[i],
+                            names_no_cp[i],
                             atol,
                             rtol,
                             rmse_tol,
                             is_fp8,
                         )
                         compare_and_assert(
-                            t[tuple(slice_1)],
                             tensors_cp[i][tuple(slice_1)],
-                            names_no_cp[i],
+                            t[tuple(slice_1)],
                             names_cp[i],
+                            names_no_cp[i],
                             atol,
                             rtol,
                             rmse_tol,
@@ -1086,20 +1086,20 @@ def run_dpa_with_cp(
                     else:
                         #  Compare the two chunks along dimension 1 (the split sequence dimension)
                         compare_and_assert(
-                            t[:, 0],
                             tensors_cp[i][:, 0],
-                            names_no_cp[i],
+                            t[:, 0],
                             names_cp[i],
+                            names_no_cp[i],
                             atol,
                             rtol,
                             rmse_tol,
                             is_fp8,
                         )
                         compare_and_assert(
-                            t[:, 1],
                             tensors_cp[i][:, 1],
-                            names_no_cp[i],
+                            t[:, 1],
                             names_cp[i],
+                            names_no_cp[i],
                             atol,
                             rtol,
                             rmse_tol,
@@ -1117,20 +1117,20 @@ def run_dpa_with_cp(
                         slice_1 = [slice(None)] * ndim_bias
                         slice_1[seq_q_dim_bias] = 1
                         compare_and_assert(
-                            t[tuple(slice_0)],
                             tensors_cp[i][tuple(slice_0)],
-                            names_no_cp[i],
+                            t[tuple(slice_0)],
                             names_cp[i],
+                            names_no_cp[i],
                             atol,
                             rtol,
                             rmse_tol,
                             is_fp8,
                         )
                         compare_and_assert(
-                            t[tuple(slice_1)],
                             tensors_cp[i][tuple(slice_1)],
-                            names_no_cp[i],
+                            t[tuple(slice_1)],
                             names_cp[i],
+                            names_no_cp[i],
                             atol,
                             rtol,
                             rmse_tol,
@@ -1140,20 +1140,20 @@ def run_dpa_with_cp(
                     else:
                         #  Compare the two chunks along dimension 0 (the split sequence dimension)
                         compare_and_assert(
-                            t[0],
                             tensors_cp[i][0],
-                            names_no_cp[i],
+                            t[0],
                             names_cp[i],
+                            names_no_cp[i],
                             atol,
                             rtol,
                             rmse_tol,
                             is_fp8,
                         )
                         compare_and_assert(
-                            t[1],
                             tensors_cp[i][1],
-                            names_no_cp[i],
+                            t[1],
                             names_cp[i],
+                            names_no_cp[i],
                             atol,
                             rtol,
                             rmse_tol,
@@ -1161,10 +1161,10 @@ def run_dpa_with_cp(
                         )
                 elif qkv_format == "thd":
                     compare_and_assert(
-                        t,
                         tensors_cp[i],
-                        names_no_cp[i],
+                        t,
                         names_cp[i],
+                        names_no_cp[i],
                         atol,
                         rtol,
                         rmse_tol,
@@ -1172,7 +1172,7 @@ def run_dpa_with_cp(
                     )
             else:
                 compare_and_assert(
-                    t, tensors_cp[i], names_no_cp[i], names_cp[i], atol, rtol, rmse_tol, is_fp8
+                    tensors_cp[i], t, names_cp[i], names_no_cp[i], atol, rtol, rmse_tol, is_fp8
                 )
             logging.info(f"[Rank {rank}] CP vs no-CP: {names[i]} matches")
 
