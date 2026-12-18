@@ -485,9 +485,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   const int32_t col = local % m.scale_stride;
   float scale_val = 0.0f;
   if (tile_row < m.tile_rows && col < m.tile_cols) {
-    scale_val =
-        fminf(__ldg(m.block_amax + static_cast<int64_t>(tile_row) * m.tile_cols + col) * mult,
-              flt_max);
+    scale_val = fminf(
+        __ldg(m.block_amax + static_cast<int64_t>(tile_row) * m.tile_cols + col) * mult, flt_max);
   }
   const ScaleType q = static_cast<ScaleType>(scale_val);
   const uint8_t q_bits = reinterpret_cast<const uint8_t &>(q);
@@ -678,9 +677,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock, kMinBlocks)
   __shared__ uint32_t smem[kTransposeTile][kTransposeTileU32];
 
   const bool full_tile = kAligned || ((m0 + kTransposeTile <= m.M) && (k0 + kTransposeTile <= m.K));
-  const bool vec_in =
-      kAligned ||
-      (full_tile && ((K8 & 3) == 0) && ((reinterpret_cast<uintptr_t>(m.rowwise_data) & 15u) == 0));
+  const bool vec_in = kAligned || (full_tile && ((K8 & 3) == 0) &&
+                                   ((reinterpret_cast<uintptr_t>(m.rowwise_data) & 15u) == 0));
   if (vec_in) {
     const int tx = threadIdx.x & 7;
     const int ty = threadIdx.x >> 3;
