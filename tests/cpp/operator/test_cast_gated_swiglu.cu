@@ -157,7 +157,9 @@ TEST(CastSwiGLUEdgeTest, ExtremeInputsMatchReference) {
   }
 
   // Cover boundary values around y = 1 + exp(-x) >= 2^126 (x <= -87.3365), large positive x,
-  // subnormals, signed zeros, and normal ranges on Blackwell's TMA gated backward kernel.
+  // subnormals, signed zeros, infinities, NaN, and normal ranges on Blackwell's TMA gated
+  // backward kernel. Direct bitwise verification of fast-math sigmoidf across all architectures
+  // lives in tests/cpp/util/test_sigmoidf.cu.
   constexpr size_t rows = 128;
   constexpr size_t cols = 128;
   constexpr size_t num_elems = rows * cols;
@@ -169,6 +171,7 @@ TEST(CastSwiGLUEdgeTest, ExtremeInputsMatchReference) {
   const float edge_vals[] = {
       0.0f, -0.0f, 1e-38f, -1e-38f, -1.0f, 1.0f, -10.0f, 10.0f,
       -87.0f, -87.3365f, -87.3366f, -88.0f, -88.7228f, -89.0f, -100.0f, 100.0f,
+      INFINITY, -INFINITY, NAN,
   };
   constexpr size_t n_edges = sizeof(edge_vals) / sizeof(edge_vals[0]);
 
@@ -195,8 +198,42 @@ TEST(CastSwiGLUEdgeTest, ExtremeInputsMatchReference) {
   compute_ref_cast_dgated_swiglu<float, float>(
       grad_h, input_h, 1.0f, ref.get(), &ref_amax, rows, cols);
 
-  auto [atol, rtol] = getTolerances(DType::kFloat32);
-  compareResults("dswiglu_extreme", output, ref.get(), true, atol, rtol);
+  // Check element-by-element with pure relative tolerance on normal non-zero outputs (including
+  // ~1e-36 boundary values at x = -87.0f, -87.3365f where atol = 1e-6 would mask returning zero)
+  // and explicit NaN / +/-Inf matching. kRtol = 1e-4 accommodates __expf(-x)'s documented
+  // O(|x|) ULP bound (~100 ULP ~= 1.2e-5 relative error at x = -87.3365) while rejecting 0.
+  const float *got = output.rowwise_cpu_dptr<float>();
+  constexpr float kRtol = 1e-4f;
+  constexpr float kFltMin = 0x1p-126f;
+  for (size_t i = 0; i < rows; ++i) {
+    for (size_t j = 0; j < cols; ++j) {
+      const float x = input_h[i * cols * 2 + j];
+      const bool input_subnormal = (x != 0.0f) && (std::fabs(x) < kFltMin);
+      const bool recip_subnormal = std::isfinite(x) && (1.0f + std::exp(-x) >= 0x1p126f);
+      for (size_t half = 0; half < 2; ++half) {
+        const size_t idx = i * cols * 2 + half * cols + j;
+        const float g = got[idx];
+        const float r = ref[idx];
+        if (std::isnan(r)) {
+          ASSERT_TRUE(std::isnan(g)) << "Expected NaN for x=" << x << " half=" << half
+                                     << ", got " << g;
+        } else if (std::isinf(r)) {
+          ASSERT_TRUE(std::isinf(g) && std::signbit(g) == std::signbit(r))
+              << "Expected " << r << " for x=" << x << " half=" << half << ", got " << g;
+        } else if (r == 0.0f) {
+          ASSERT_EQ(g, 0.0f) << "Expected 0 for x=" << x << " half=" << half << ", got " << g;
+        } else {
+          // Under NVTE_BUILD_ACTIVATION_WITH_FAST_MATH=ON (FTZ), subnormal inputs or subnormal
+          // reciprocals (y >= 2^126) flush to 0; under IEEE builds they match ref within kRtol.
+          const bool ftz_zero_allowed =
+              recip_subnormal || (input_subnormal && half == 1);
+          const bool matches_ref = std::fabs(g - r) <= kRtol * std::fabs(r);
+          ASSERT_TRUE(matches_ref || (ftz_zero_allowed && g == 0.0f))
+              << "Mismatch for x=" << x << " half=" << half << ": got " << g << " vs ref " << r;
+        }
+      }
+    }
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(

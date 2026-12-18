@@ -46,8 +46,10 @@ __device__ inline OType sigmoid(const IType val, const Empty&) {
 // nvcc expands __frcp_rn (rcp.rn.ftz.f32) into a Newton refinement behind a per-element divergent
 // branch for exponents {0, 253..255}. Since y = 1 + __expf(-x) is always >= 1 or NaN, exponent 0
 // cannot occur and the remaining special cases reduce to a single select on !(y < 2^126).
+// Guarded by NVTE_FAST_MATH (set alongside --use_fast_math in CMakeLists.txt, since nvcc
+// --use_fast_math does not define a preprocessor macro).
 __device__ inline float sigmoidf(const float x) {
-#if defined(__CUDA_ARCH__) && defined(__USE_FAST_MATH__)
+#if defined(__CUDA_ARCH__) && defined(NVTE_FAST_MATH)
   const float y = 1.0f + __expf(-x);
   float r0, e, r1;
   asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r0) : "f"(y));
