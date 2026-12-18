@@ -28,6 +28,7 @@ from transformer_engine.common.CuTeDSL.utils import create_l2_policy
 from .quantize_mxfp8_common import (
     MXFP8_BLOCK_SCALING_SIZE,
     derive_swizzled_scale_layout,
+    interleave_cta_rows,
 )
 from .quantize_mxfp8_g2r_bidim import quantize_mxfp8_gmem_tile_bidimensional
 from .group_quantize_mxfp8_common import (
@@ -221,7 +222,10 @@ class MXFP8GroupQuantizeG2RKernel(MXFP8GroupQuantizeKernelBase):
         # kernels launch them). An empty member has no tiles.
         tile = Int32(bidx)
         while tile < num_tiles:
-            coord = (tile // tiles_X, tile % tiles_X)
+            row = tile // tiles_X
+            if cutlass.const_expr(cfg.WITH_GEMM_SWIZZLED_SCALES):
+                row = interleave_cta_rows(row, M // self.TILE_ROWS, D=4, T=32)
+            coord = (row, tile % tiles_X)
             self._quantize_tile(
                 gX, gO_row, gS_row, gO_col, gS_col, coord, input_policy, cache_policy
             )

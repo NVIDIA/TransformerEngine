@@ -36,6 +36,7 @@ from .quantize_mxfp8_common import (
     MXFP8QuantizeKernelBase,
     MXFP8_BLOCK_SCALING_SIZE,
     derive_swizzled_scale_layout,
+    interleave_cta_rows,
 )
 
 
@@ -313,6 +314,9 @@ class MXFP8QuantizeRowwise1LaneG2RKernel(MXFP8QuantizeKernelBase):
     ):
         """Device entry for the specialized rowwise-only cast kernel (vectorized global loads/stores, no TMA)."""
         bidx, bidy, _ = cute.arch.block_idx()
+        if cutlass.const_expr(self.cfg.WITH_GEMM_SWIZZLED_SCALES):
+            _, grid_rows, _ = cute.arch.grid_dim()
+            bidy = interleave_cta_rows(bidy, grid_rows, D=128 // self._TILE_ROWS, T=64)
         M = mX.shape[0]
         N = mX.shape[1]
 

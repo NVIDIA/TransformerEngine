@@ -49,6 +49,7 @@ from .quantize_mxfp8_common import (
     activation_op,
     dactivation_op,
     derive_swizzled_scale_layout,
+    interleave_cta_rows,
 )
 
 
@@ -1792,6 +1793,14 @@ class MXFP8QuantizeBidimensionalG2RKernel(MXFP8QuantizeKernelBase):
         every gridDim.y-th row tile after it, walk tiles in all."""
         cta_col, first_cta_row, _ = cute.arch.block_idx()
         _, grid_rows, _ = cute.arch.grid_dim()
+        if cutlass.const_expr(self.cfg.WITH_GEMM_SWIZZLED_SCALES):
+            # With dbias a grid row is a 64-row chunk of two row tiles.
+            GRID_ROW_ROWS = self._CTA_THREADS_Y * self._ELEMENTS_Y_PER_THREAD
+            if cutlass.const_expr(self.cfg.WITH_DBIAS):
+                GRID_ROW_ROWS *= 2
+            first_cta_row = interleave_cta_rows(
+                first_cta_row, grid_rows, D=128 // GRID_ROW_ROWS, T=64
+            )
 
         cache_policy = create_l2_policy(True)
 

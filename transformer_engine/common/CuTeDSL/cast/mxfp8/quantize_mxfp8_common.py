@@ -139,6 +139,23 @@ def derive_swizzled_scale_layout(
     return mS_row, mS_col
 
 
+# EXPERIMENT: A/B switch for interleave_cta_rows.
+INTERLEAVE_CTA_ROWS = os.environ.get("NVTE_CUTEDSL_INTERLEAVE_CTA_ROWS", "0") == "1"
+
+
+@cute.jit
+def interleave_cta_rows(
+    row: Int32, num_rows: Int32, D: cutlass.Constexpr[int], T: cutlass.Constexpr[int]
+) -> Int32:
+    """Permute CTA row indices in groups of D * T: row a * T + b becomes b * D + a, so the D
+    rows sharing a 128-row scale band run T bands apart. The incomplete last group stays put."""
+    if cutlass.const_expr(INTERLEAVE_CTA_ROWS):
+        interleave = cute.make_layout(((T, D), num_rows // (D * T)), stride=((D, 1), D * T))
+        if row < cute.size(interleave):
+            row = Int32(interleave(row))
+    return row
+
+
 @cute.jit
 def noop_flag_is_set(mNoop: cute.Pointer) -> Boolean:
     """Whether the cast_noop flag says this quantization is a no-op and must be skipped.

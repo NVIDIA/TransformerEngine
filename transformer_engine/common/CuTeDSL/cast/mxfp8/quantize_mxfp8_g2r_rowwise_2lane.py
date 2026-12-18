@@ -31,6 +31,7 @@ from .quantize_mxfp8_common import (
     activation_op,
     dactivation_op,
     derive_swizzled_scale_layout,
+    interleave_cta_rows,
 )
 
 
@@ -585,13 +586,16 @@ class MXFP8QuantizeRowwise2LaneG2RKernel(MXFP8QuantizeKernelBase):
             mA = cute.make_tensor(mA.iterator.align(32), mA.layout)
         # grid.x walks column tiles; grid.y and grid.z together walk row tiles.
         bidx, bidy, bidz = cute.arch.block_idx()
-        cta_row = bidz * self._MAX_GRID_Y + bidy
-        cta_coord = (cta_row, bidx)
+        launch_row = bidz * self._MAX_GRID_Y + bidy
         M, N = mX.shape
         TILE_ROWS = CTA_THREADS_Y
         TILE_COLS = CTA_THREADS_X * self._ELEMENTS_PER_THREAD
         CTA_ROWS = TILE_ROWS
         CTA_COLS = TILE_COLS * NUM_TILES
+        cta_row = launch_row
+        if cutlass.const_expr(self.cfg.WITH_GEMM_SWIZZLED_SCALES and CTA_ROWS == 4):
+            cta_row = interleave_cta_rows(launch_row, cute.ceil_div(M, CTA_ROWS), D=16, T=64)
+        cta_coord = (cta_row, bidx)
 
         gS = mS
         # Use the swizzled layout as is. Composing it with (M, N // 32) layouts to flatten
@@ -625,7 +629,7 @@ class MXFP8QuantizeRowwise2LaneG2RKernel(MXFP8QuantizeKernelBase):
             # A linear index is needed only for the L2 policy split. It follows launch
             # order, so the cached CTAs are the first ones scheduled.
             gdx, _, _ = cute.arch.grid_dim()
-            cta_id = Int64(cta_row) * gdx + bidx
+            cta_id = Int64(launch_row) * gdx + bidx
             if cta_id >= first_streaming_cta:
                 fraction = Float32(1.0)
         input_policy = create_l2_policy(False, fraction)
