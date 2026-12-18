@@ -17,14 +17,14 @@ Documentation for all releases of NVIDIA Transformer Engine are referenced below
    * - Release
      - Documentation
    * - 2.21
-     - | `User Guide <../transformer-engine-releases/release-2.21/user-guide/index.html>`__
-       | `Release Notes <../transformer-engine-releases/release-2.21/release-notes/index.html>`__
+     - | `User Guide <../transformer-engine-releases/release-2.21/index.html>`__
+       | `Release Notes <../transformer-engine-releases/release-2.21/release_notes.html>`__
    * - 2.20
-     - | `User Guide <../transformer-engine-releases/release-2.20/user-guide/index.html>`__
-       | `Release Notes <../transformer-engine-releases/release-2.20/release-notes/index.html>`__
+     - | `User Guide <../transformer-engine-releases/release-2.20/index.html>`__
+       | `Release Notes <../transformer-engine-releases/release-2.20/release_notes.html>`__
    * - 2.19
-     - | `User Guide <../transformer-engine-releases/release-2.19/user-guide/index.html>`__
-       | `Release Notes <../transformer-engine-releases/release-2.19/release-notes/index.html>`__
+     - | `User Guide <../transformer-engine-releases/release-2.19/index.html>`__
+       | `Release Notes <../transformer-engine-releases/release-2.19/release_notes.html>`__
    * - 2.18
      - | `User Guide <../transformer-engine-releases/release-2.18/user-guide/index.html>`__
        | `Release Notes <../transformer-engine-releases/release-2.18/release-notes/index.html>`__
