@@ -534,7 +534,7 @@ def _make_graphed_callables(
     need_bwd_dw_graph = {}
     per_callable_static_wgrads = [()] * len(flatten_sample_args)
 
-    def _capture_backward_dw(func_idx, bwd_dw_graph):
+    def _capture_backward_dw(func_idx, bwd_dw_graph, bwd_dw_pool=mempool):
         """Capture deferred contributions without retaining ordinary-allocator grad targets."""
         modules = tuple(
             module
@@ -544,7 +544,9 @@ def _make_graphed_callables(
         params = tuple(dict.fromkeys(param for module in modules for param in module.parameters()))
         # Warmup grads belong to the ordinary allocator. Capture fresh results
         # in the graph pool so zero_grad() cannot free an accumulation target.
-        with _none_grad_context_wrapper(params), _graph_context_wrapper(bwd_dw_graph, pool=mempool):
+        with _none_grad_context_wrapper(params), _graph_context_wrapper(
+            bwd_dw_graph, pool=bwd_dw_pool
+        ):
             for module in modules:
                 module.backward_dw()
             return tuple((param, param.grad) for param in params if param.grad is not None)
@@ -991,15 +993,19 @@ def _make_graphed_callables(
             per_callable_static_outputs.append(tuple(flatten_outputs))
             per_callable_output_unflatten_spec.append(spec)
 
-        # Capture backward graphs in reverse order
+        # Capture backward graphs in reverse order. Delay capturing backward_dw
+        # graphs until all backward graphs have been captured so each layer's
+        # queued wgrad inputs stay alive in mempool across subsequent backward
+        # captures; capture multi-callable backward_dw graphs in a separate pool
+        # so both whole-backward and interleaved backward_dw replay orders stay
+        # memory-safe.
         per_callable_static_grad_outputs = []
         per_callable_static_grad_inputs = []
         per_callable_returned_param_grad_clone_slots = []
-        for static_input_surface, static_outputs, bwd_graph, bwd_dw_graph, bwd_idx in zip(
+        for static_input_surface, static_outputs, bwd_graph, bwd_idx in zip(
             reversed(per_callable_static_input_surfaces),
             reversed(per_callable_static_outputs),
             reversed(bwd_graphs),
-            reversed(bwd_dw_graphs),
             reversed(range(len(per_callable_static_input_surfaces))),
         ):
             static_grad_outputs = tuple(
@@ -1032,11 +1038,6 @@ def _make_graphed_callables(
                     "backward_hooks",
                     callables[bwd_idx],
                 )
-
-                if need_bwd_dw_graph[bwd_idx]:
-                    per_callable_static_wgrads[bwd_idx] = _capture_backward_dw(
-                        bwd_idx, bwd_dw_graph
-                    )
             # Constructs a tuple suitable for returning from Graphed.backward:
             # Pads out the actually-needed grads with Nones in gradient slots for inputs that
             # don't require grad. I couldn't think of a slick one-liner for this pattern.
@@ -1058,6 +1059,18 @@ def _make_graphed_callables(
                     per_callable_module_params[bwd_idx],
                 )
             )
+
+        if is_training:
+            bwd_dw_mempool = (
+                graph_pool_handle()
+                if len(bwd_dw_graphs) > 1 and any(need_bwd_dw_graph.values())
+                else mempool
+            )
+            for bwd_idx, bwd_dw_graph in reversed(list(enumerate(bwd_dw_graphs))):
+                if need_bwd_dw_graph[bwd_idx]:
+                    per_callable_static_wgrads[bwd_idx] = _capture_backward_dw(
+                        bwd_idx, bwd_dw_graph, bwd_dw_pool=bwd_dw_mempool
+                    )
 
         # Reverse the most recent per-callable lists.
         per_callable_static_grad_outputs = list(reversed(per_callable_static_grad_outputs))
