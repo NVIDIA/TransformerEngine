@@ -14,6 +14,7 @@
 #include <transformer_engine/ep.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 
@@ -34,7 +35,7 @@ namespace {
 constexpr size_t kGroupConfigMinSize = offsetof(NVTEEpGroupConfig, zero_copy) + sizeof(int);
 constexpr size_t kLayerConfigMinSize =
     offsetof(NVTEEpLayerConfig, dispatch_output_per_expert_alignment) + sizeof(size_t);
-constexpr size_t kOverlapConfigMinSize = sizeof(NVTEEpOverlapConfig);
+constexpr size_t kOverlapConfigMinSize = offsetof(NVTEEpOverlapConfig, swiglu_limit);
 
 // Copy a caller's versioned config into a full current-layout struct: fields
 // the caller did not provide stay zero, extra trailing fields are dropped.
@@ -60,11 +61,25 @@ NVTEEpLayerConfig transformer_engine::ep::normalize_layer_config(const NVTEEpLay
 
 NVTEEpOverlapConfig transformer_engine::ep::normalize_overlap_config(
     const NVTEEpOverlapConfig* cfg) {
+  // All appended fields are 32-bit. Never copy a partial activation, clamp or SM count.
+  static_assert(sizeof(float) == sizeof(int) && sizeof(int) == 4);
+  NVTE_CHECK(cfg == nullptr || cfg->struct_size >= sizeof(NVTEEpOverlapConfig) ||
+                 cfg->struct_size % sizeof(int) == 0,
+             "overlap_cfg.struct_size ends inside a field");
   NVTEEpOverlapConfig out = cfg == nullptr
                                 ? NVTEEpOverlapConfig{sizeof(NVTEEpOverlapConfig)}
                                 : normalize_ep_config(cfg, kOverlapConfigMinSize, "overlap_cfg");
   NVTE_CHECK(out.combine_chunk_hidden >= 0, "combine_chunk_hidden must be >= 0 (0 = auto), got ",
              out.combine_chunk_hidden);
+  NVTE_CHECK(std::isfinite(out.swiglu_limit) && out.swiglu_limit >= 0.0f,
+             "swiglu_limit must be finite and >= 0 (0 = disabled), got ", out.swiglu_limit);
+  NVTE_CHECK(out.probability_in_fc2 == 0 || out.probability_in_fc2 == 1,
+             "probability_in_fc2 must be 0 or 1");
+  NVTE_CHECK(
+      out.activation == NVTE_EP_ACTIVATION_SWIGLU || out.activation == NVTE_EP_ACTIVATION_SITU,
+      "unsupported EP activation");
+  NVTE_CHECK(out.activation != NVTE_EP_ACTIVATION_SITU || out.swiglu_limit == 0.0f,
+             "SiTU uses unclamped FP32 activation inputs");
   return out;
 }
 

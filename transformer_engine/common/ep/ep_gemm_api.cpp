@@ -228,6 +228,11 @@ ep::EpDispatchGemmConfig dispatch_fwd_config(const EpGemmContext& ctx, size_t ro
                                   num_experts,  ctx.num_clusters, false,
                                   scaling_mode, ctx.alignment(),  dispatch_writes_layout(ctx)};
   config.glu_gate_then_up = ctx.overlap_cfg.glu_gate_then_up != 0;
+  config.swiglu_limit = ctx.overlap_cfg.swiglu_limit;
+  config.activation = ctx.overlap_cfg.activation;
+  config.probability_in_fc2 = ctx.overlap_cfg.probability_in_fc2 != 0;
+  NVTE_CHECK(scaling_mode != NVTE_MXFP8_1D_SCALING || !config.probability_in_fc2,
+             "MXFP8 always applies routing probabilities in FC2");
   return config;
 }
 
@@ -240,6 +245,11 @@ ep::EpDispatchGemmConfig fc2_dgrad_config(const EpGemmContext& ctx, size_t rows,
       rows, hidden, ffn, num_experts, ctx.num_clusters, true, scaling_mode, ctx.alignment()};
   config.deterministic = ctx.group.deterministic != 0;
   config.glu_gate_then_up = ctx.overlap_cfg.glu_gate_then_up != 0;
+  config.swiglu_limit = ctx.overlap_cfg.swiglu_limit;
+  config.activation = ctx.overlap_cfg.activation;
+  config.probability_in_fc2 = ctx.overlap_cfg.probability_in_fc2 != 0;
+  NVTE_CHECK(scaling_mode != NVTE_MXFP8_1D_SCALING || !config.probability_in_fc2,
+             "MXFP8 always applies routing probabilities in FC2");
   return config;
 }
 
@@ -668,8 +678,8 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
                                const NVTEEpOverlapConfig* overlap_cfg, cudaStream_t stream) {
   NVTE_API_CALL(nvte_ep_dispatch_gemm_fwd);
   using namespace transformer_engine;
-  NVTE_CHECK(activation == NVTE_EP_ACTIVATION_SWIGLU,
-             "nvte_ep_dispatch_gemm_fwd supports only the SwiGLU activation");
+  NVTE_CHECK(activation == NVTE_EP_ACTIVATION_SWIGLU || activation == NVTE_EP_ACTIVATION_SITU,
+             "unsupported EP activation");
   const EpGemmContext ctx =
       make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::dispatch_fwd_num_sms);
   checkCuDriverContext(stream);
@@ -730,6 +740,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   ep::WorkspaceLayout layout;
   const ep::EpDispatchGemmConfig config =
       dispatch_fwd_config(ctx, crows, hidden, n, num_experts, scaling_mode);
+  NVTE_CHECK(config.activation == activation, "activation must match overlap configuration");
   // No count exchange before the dispatch when the dispatch writes the GEMM's expert layout.
   const bool device_layout = config.device_layout;
   std::vector<tvm::ffi::Function> gemms{get_gemm(config, &layout)};
@@ -739,7 +750,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
     gemms.push_back(get_tail_gemm(config, tail_clusters, layout, "the GEMM tail"));
   }
   ScratchSpec scratch_spec{num_experts, crows};
-  scratch_spec.row_ones = false;
+  scratch_spec.row_ones = config.probability_in_fc2;
   GemmScratch scratch =
       claim_scratch(ws_base, ws_bytes, layout.total_bytes, scratch_spec, expert_token_offsets_t);
   scratch.init_tile_flags(layout, crows / ctx.alignment());
@@ -799,7 +810,9 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
            static_cast<void*>(stream));
     }
   } else {
-    auto prob = at_rows(wrap_rowwise(recv_topk_weights_t, false), rows, crows);
+    auto prob = config.probability_in_fc2
+                    ? wrap_raw(scratch.ones, kNVTEFloat32, crows)
+                    : at_rows(wrap_rowwise(recv_topk_weights_t, false), rows, crows);
     for (const tvm::ffi::Function& gemm : gemms) {
       gemm(&a, &b, &c, &d, &row_ends, &alpha, &prob, &ws, static_cast<void*>(stream));
     }
@@ -857,6 +870,8 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
   }
   check_expert_token_offsets(expert_token_offsets_t, num_experts);
   const bool weighted = recv_topk_weights_t != nullptr;
+  NVTE_CHECK(!ctx.overlap_cfg.probability_in_fc2 || weighted,
+             "probability_in_fc2 requires recv_topk_weights in the combine GEMM");
   if (weighted) {
     check_vector(*recv_topk_weights_t, rows, DType::kFloat32, "recv_topk_weights");
   }
@@ -916,8 +931,8 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
                               const NVTEEpOverlapConfig* overlap_cfg, cudaStream_t stream) {
   NVTE_API_CALL(nvte_ep_combine_gemm_bwd);
   using namespace transformer_engine;
-  NVTE_CHECK(activation == NVTE_EP_ACTIVATION_SWIGLU,
-             "nvte_ep_combine_gemm_bwd supports only the SwiGLU activation");
+  NVTE_CHECK(activation == NVTE_EP_ACTIVATION_SWIGLU || activation == NVTE_EP_ACTIVATION_SITU,
+             "unsupported EP activation");
   const EpGemmContext ctx =
       make_context(layer_cfg, overlap_cfg, &NVTEEpGroupConfig::dispatch_bwd_num_sms);
   checkCuDriverContext(stream);
@@ -970,7 +985,15 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
     NVTE_CHECK(grad_expert_out_t.dtype() == DType::kBFloat16 &&
                    grad_gemm_out_t.dtype() == DType::kBFloat16,
                "grad_expert_out and grad_gemm_out must be bfloat16 or MXFP8");
-    NVTE_CHECK(act_out == nullptr, "act_out is written for MXFP8 only");
+    NVTE_CHECK(!ctx.overlap_cfg.probability_in_fc2 || weight_grad == nullptr || act_out != nullptr,
+               "probability_in_fc2 requires recomputed weighted act_out for the FC2 gradient");
+    if (act_out != nullptr) {
+      check_2d(*act_out_t, rows, ffn, "act_out");
+      NVTE_CHECK(act_out_t->dtype() == DType::kBFloat16, "act_out must be bfloat16");
+      NVTE_CHECK(weight_grad == nullptr ||
+                     (wgrad_input_t != nullptr && wgrad_input_t->data.dptr == act_out_t->data.dptr),
+                 "BF16 recomputed act_out must also be the weight gradient input");
+    }
   }
   check_expert_token_offsets(expert_token_offsets_t, num_experts);
   check_vector(recv_topk_weights_t, rows, DType::kFloat32, "recv_topk_weights");
@@ -988,7 +1011,8 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
   ep::WorkspaceLayout layout;
   ep::EpDispatchGemmConfig config =
       fc2_dgrad_config(ctx, crows, hidden, ffn, num_experts, scaling_mode);
-  // MXFP8: the columnwise grad_gemm_out and act_out are written when set.
+  NVTE_CHECK(config.activation == activation, "activation must match overlap configuration");
+  // MXFP8 also writes columnwise grad_gemm_out when requested.
   config.d_col = mxfp8 && grad_gemm_out_t.columnwise_data.dptr != nullptr;
   config.h = act_out != nullptr;
   // The GEMM writes each row's routing-weight gradient into one slot per output tile, which a
@@ -1063,8 +1087,10 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
     }
   } else {
     auto b = wrap_rowwise(weight_t, false);
+    DLTensorWrapper h;
+    if (config.h) h = at_rows(wrap_rowwise(*act_out_t, true), rows, crows);
     const auto launch = [&](const tvm::ffi::Function& fn) {
-      fn(&a, &b, &c, &d, &dprob, &row_ends, &alpha, &prob, &ws, static_cast<void*>(stream));
+      fn(&a, &b, &c, &d, &dprob, &h, &row_ends, &alpha, &prob, &ws, static_cast<void*>(stream));
     };
     launch(gemm);
     if (tail_clusters > 0) {
