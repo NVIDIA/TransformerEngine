@@ -175,7 +175,7 @@ class ForwardLinearBiasAdd(FusedOperation):
             ops = ops[1:]
 
             # Check if first op is linear
-            if not isinstance(window[0], BasicLinear):
+            if not isinstance(window[0], BasicLinear) or window[0].batch_invariant:
                 continue
             if window[0].tensor_parallel_mode == "row":
                 # Row tensor-parallelism requires communication after

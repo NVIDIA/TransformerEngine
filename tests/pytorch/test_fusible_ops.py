@@ -3990,6 +3990,23 @@ class TestBasicOps:
 class TestFusedOps:
     """Tests for fused operations"""
 
+    @pytest.mark.parametrize("with_bias", [False, True])
+    def test_batch_invariant_linear_residual_fusion(self, with_bias):
+        """Leave residual scaling and accumulation outside the batch-invariant GEMM."""
+        linear = te_ops.BasicLinear(64, 64, dtype=torch.bfloat16, batch_invariant=True)
+        middle = te_ops.Bias(64, dtype=torch.bfloat16) if with_bias else te_ops.ConstantScale(2)
+        add = te_ops.AddExtraInput(in_place=True)
+        forward = OperationFuser._apply_fusions(
+            [linear, middle, add], OperationFuser.forward_fusion_functions, recipe=None
+        )
+        if with_bias:
+            fused, residual = forward
+            assert isinstance(fused, ForwardLinearBiasActivation)
+            assert list(fused.basic_ops) == [linear, middle]
+            assert residual is add
+        else:
+            assert forward == [linear, middle, add]
+
     @pytest.mark.parametrize("weight_shape", ((32, 64), (3, 5)))
     @pytest.mark.parametrize("in_shape", ((-1,), (1, 7, -1), (8, 2, 10, -1)))
     @pytest.mark.parametrize("dtype", _dtypes)

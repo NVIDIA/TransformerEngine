@@ -150,6 +150,7 @@ class ForwardLinearScaleAdd(FusedOperation):
             matches_pattern = True
             if not (
                 isinstance(window[0], BasicLinear)
+                and not window[0].batch_invariant
                 and isinstance(window[1], ConstantScale)
                 and isinstance(window[2], AddExtraInput)
             ):
