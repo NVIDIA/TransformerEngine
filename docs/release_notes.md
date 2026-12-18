@@ -1,21 +1,77 @@
-# Transformer Engine vX.YZ Release Notes
+# Transformer Engine v2.22 Release Notes
 
 ## Key Features and Enhancements
 
-- 
+- [PyTorch] Added experimental sparse attention support for DSv4 through `DSv4Attention`, `Compressor`, `Indexer`, `dense_indexer_loss_scores`, and `dense_indexer_loss_backward` across SBHD, BSHD, and packed THD formats. ([#3566](https://github.com/NVIDIA/TransformerEngine/pull/3566))
+- [Common, PyTorch] Added context parallelism support to `GatedDeltaNetAttention` for BSHD, SBHD, and packed THD formats. ([#3826](https://github.com/NVIDIA/TransformerEngine/pull/3826))
+- [PyTorch] Enabled `torch.compile(fullgraph=True)` support for fused MoE routing (`fused_topk_with_score_function`, `fused_compute_score_for_moe_aux_loss`, and `fused_moe_aux_loss`). ([#3691](https://github.com/NVIDIA/TransformerEngine/pull/3691))
+- [Common, PyTorch] Added experimental BF16 and MXFP8 strided batched GEMM support and the fusible `te.ops.BatchedLinear` operation. ([#3160](https://github.com/NVIDIA/TransformerEngine/pull/3160))
+- [PyTorch] Added BF16 support to the fused grouped MLP on Blackwell GPUs (requires cuDNN Frontend 1.32.0 or later). ([#3646](https://github.com/NVIDIA/TransformerEngine/pull/3646))
+- [Common, PyTorch] Extended `Float8BlockScaling` grouped quantization, grouped GEMM, and `GroupedLinear` support to Blackwell and newer GPUs. ([#3614](https://github.com/NVIDIA/TransformerEngine/pull/3614))
+- [Common, PyTorch] Added row-scaled NVFP4 support for CUDA graph-safe grouped quantization and grouped-tensor GEMM, and deprecated `nvte_group_nvfp4_compute_amax` in favor of `nvte_group_amax` for removal in a future release. ([#3649](https://github.com/NVIDIA/TransformerEngine/pull/3649)) ([#3661](https://github.com/NVIDIA/TransformerEngine/pull/3661))
+- [Common, PyTorch] Added cuBLAS GEMM support for prototype NVFP4 quantization with UE5M3 block scales (requires cuBLAS 13.11 or later). ([#3827](https://github.com/NVIDIA/TransformerEngine/pull/3827))
+- [Common, PyTorch] Added NVFP4 support to cuBLASMp communication-overlap GEMMs (requires cuBLASMp 0.11.0 or later). ([#3634](https://github.com/NVIDIA/TransformerEngine/pull/3634))
+- [Common, PyTorch] Improved backward communication-overlap performance with cuBLASMp 0.11.0 and later in `Linear`, `LayerNormLinear`, `LayerNormMLP`, and fused `te.ops` layers. ([#3629](https://github.com/NVIDIA/TransformerEngine/pull/3629))
+- [Common, PyTorch] Added support for distributed master-weight casts into row-only MXFP8 primary weights, reducing memory usage when columnwise copies are not needed. ([#3488](https://github.com/NVIDIA/TransformerEngine/pull/3488))
+- [Common, PyTorch] Added support for swizzling MXFP8 and NVFP4 scaling factors without outer-dimension padding, improving scale-preparation performance in workflows such as FSDP. ([#3768](https://github.com/NVIDIA/TransformerEngine/pull/3768))
+- [Common, PyTorch] Relaxed dimension requirements for FP8, MXFP8, and NVFP4 recipes to match each recipe's actual alignment constraints and report clearer dimension-mismatch errors. ([#2894](https://github.com/NVIDIA/TransformerEngine/pull/2894))
+- [Common, PyTorch] Added recipe-aware, CUDA graph-safe validation of grouped split sizes and alignment for `GroupedLinear` and grouped MLP operations. ([#3745](https://github.com/NVIDIA/TransformerEngine/pull/3745)) ([#3785](https://github.com/NVIDIA/TransformerEngine/pull/3785))
+- [Common] Added support for distinct `C` and `D` tensors in `nvte_cublas_gemm_v2`. ([#3811](https://github.com/NVIDIA/TransformerEngine/pull/3811))
+- [PyTorch] Reduced CPU overhead in `GroupedLinear` and fused grouped MLP operations. ([#3613](https://github.com/NVIDIA/TransformerEngine/pull/3613)) ([#3752](https://github.com/NVIDIA/TransformerEngine/pull/3752)) ([#3641](https://github.com/NVIDIA/TransformerEngine/pull/3641)) ([#3820](https://github.com/NVIDIA/TransformerEngine/pull/3820))
+- [PyTorch] Improved training performance of the block-scaled and NVFP4 fused grouped MLP. ([#3756](https://github.com/NVIDIA/TransformerEngine/pull/3756)) ([#3870](https://github.com/NVIDIA/TransformerEngine/pull/3870))
+- [PyTorch] Improved NVFP4 fused grouped MLP performance with activation recompute and fixed an amax mismatch when using the Random Hadamard Transform. ([#3837](https://github.com/NVIDIA/TransformerEngine/pull/3837))
+- [PyTorch] Reduced `te.autocast` CPU overhead for quantization recipes that do not use delayed scaling. ([#3859](https://github.com/NVIDIA/TransformerEngine/pull/3859))
+- [PyTorch] Improved MXFP8 attention performance for SBHD and BSHD inputs. ([#3757](https://github.com/NVIDIA/TransformerEngine/pull/3757))
+- [PyTorch] Improved backward performance and reduced memory usage for eager attention with packed QKV and KV inputs. ([#3789](https://github.com/NVIDIA/TransformerEngine/pull/3789))
+- [Common] Improved MXFP8 and NVFP4 scaling-factor swizzle performance and removed `NVTE_MXFP8_PER_TILE_SWIZZLE` now that optimized paths are selected automatically. ([#3682](https://github.com/NVIDIA/TransformerEngine/pull/3682))
+- [Common] Improved MXFP8 distributed master-weight quantization performance for sharded weights. ([#3786](https://github.com/NVIDIA/TransformerEngine/pull/3786))
+- [Common] Improved NVFP4 4over6 quantization performance. ([#3643](https://github.com/NVIDIA/TransformerEngine/pull/3643))
+- [Common, PyTorch] Improved bidirectional NVFP4 quantization performance. ([#3750](https://github.com/NVIDIA/TransformerEngine/pull/3750))
+- [Common] Improved performance of `FusedAdam` in capturable mode. ([#3782](https://github.com/NVIDIA/TransformerEngine/pull/3782))
+- [Common] Expanded the experimental CuTeDSL MXFP8 backend with 2D quantization, dequantization, faster quantization paths, and faster grouped requantization for varying expert token counts. ([#3843](https://github.com/NVIDIA/TransformerEngine/pull/3843)) ([#3842](https://github.com/NVIDIA/TransformerEngine/pull/3842)) ([#3642](https://github.com/NVIDIA/TransformerEngine/pull/3642)) ([#3861](https://github.com/NVIDIA/TransformerEngine/pull/3861))
+- [Common, JAX] Re-enabled the experimental CuTeDSL backend in JAX by fixing CUDA graph stream-capture failures during kernel compilation. ([#3832](https://github.com/NVIDIA/TransformerEngine/pull/3832))
+- [Common, PyTorch] Added configurable `te_device_type` and `te_platform` abstractions to support alternative accelerator plugins alongside `NVTE_PLUGIN`. ([#3513](https://github.com/NVIDIA/TransformerEngine/pull/3513))
+- [JAX] Added fused manifold Hyper-Connection (mHC) operations with `jax.grad` support in `transformer_engine.jax.mhc`. ([#3680](https://github.com/NVIDIA/TransformerEngine/pull/3680))
+- [JAX] Added optional expert-count reporting (`collect_expert_counts=True`) to `moe` and custom routing support through `moe_from_routing`. ([#3596](https://github.com/NVIDIA/TransformerEngine/pull/3596))
 
 ## Fixed Issues
 
-- 
+- [Common] Fixed `CUDNN_STATUS_BAD_PARAM_STREAM_MISMATCH` errors when running LayerNorm or RMSNorm across multiple CUDA devices in a single process. ([#3969](https://github.com/NVIDIA/TransformerEngine/pull/3969))
+- [Common] Fixed out-of-bounds writes and incorrect scales when quantizing into compact unswizzled MXFP8 scale buffers. ([#3970](https://github.com/NVIDIA/TransformerEngine/pull/3970))
+- [Common] Fixed grouped MXFP8 activation functions returning all-zero outputs for groups with varying widths when built with CUDA 12.x. ([#3704](https://github.com/NVIDIA/TransformerEngine/pull/3704))
+- [Common] Fixed assertion failures during NVFP4 columnwise Random Hadamard Transform quantization on SM120 and SM121 GPUs. ([#3669](https://github.com/NVIDIA/TransformerEngine/pull/3669))
+- [Common] Fixed excessive persistent GPU memory reservation during FP8, MXFP8, and NVFP4 quantization on SM120 and SM121 GPUs. ([#3708](https://github.com/NVIDIA/TransformerEngine/pull/3708))
+- [Common] Fixed CuTeDSL kernels silently falling back to CUDA kernels when `cuda.core` is not installed, and fixed inconsistent MXFP8 scaling factors for all-NaN blocks. ([#3743](https://github.com/NVIDIA/TransformerEngine/pull/3743))
+- [Common] Fixed out-of-memory errors and reduced autotuning time during manifold Hyper-Connection (mHC) kernel autotuning. ([#3807](https://github.com/NVIDIA/TransformerEngine/pull/3807))
+- [Common, PyTorch] Fixed out-of-bounds writes in `moe_permute` when routed tokens exceed `num_out_tokens`. ([#3347](https://github.com/NVIDIA/TransformerEngine/pull/3347))
+- [PyTorch] Fixed Userbuffers bootstrap failures with PyTorch's `ProcessGroupNCCL2` backend when fabric handles are unavailable. ([#3978](https://github.com/NVIDIA/TransformerEngine/pull/3978))
+- [PyTorch] Fixed Flex Attention `score_mod` silently producing incorrect results with `nvidia-cudnn-frontend` 1.31.0 and later. ([#3796](https://github.com/NVIDIA/TransformerEngine/pull/3796))
+- [PyTorch] Fixed `torch.compile(fullgraph=True)` failures for `GatedDeltaNetAttention`, `GatedDeltaNet2Attention`, and `GatedDeltaProductAttention`. ([#3685](https://github.com/NVIDIA/TransformerEngine/pull/3685))
+- [PyTorch] Fixed an extra GPU memory allocation during eager unfused attention backward that could cause out-of-memory errors. ([#3815](https://github.com/NVIDIA/TransformerEngine/pull/3815))
+- [PyTorch] Fixed unbounded GPU memory growth in symmetric all-reduce across varying input sizes. ([#3709](https://github.com/NVIDIA/TransformerEngine/pull/3709))
+- [PyTorch] Fixed `IndexError` in non-eager Expert Parallelism operations for unquantized BF16 inputs. ([#3816](https://github.com/NVIDIA/TransformerEngine/pull/3816))
+- [PyTorch] Fixed `RecursionError` when running unsupported operations on CPU-resident MXFP8 and NVFP4 `QuantizedTensor` instances. ([#3812](https://github.com/NVIDIA/TransformerEngine/pull/3812))
+- [PyTorch] Fixed native operations returning compact MXFP8 or NVFP4 scaling factors when their quantizer requests `optimize_for_gemm=True`. ([#3817](https://github.com/NVIDIA/TransformerEngine/pull/3817))
+- [PyTorch] Fixed grouped GEMM rejections on logically empty MXFP8 grouped tensors, such as Expert Parallelism ranks receiving zero tokens. ([#3850](https://github.com/NVIDIA/TransformerEngine/pull/3850))
+- [PyTorch] Fixed `NotImplementedError` in deterministic fused grouped MLP backward on Rubin GPUs. ([#3876](https://github.com/NVIDIA/TransformerEngine/pull/3876))
+- [PyTorch] Fixed `AttributeError` instead of `RuntimeError` when running a tensor-parallel module before its process group is initialized. ([#3860](https://github.com/NVIDIA/TransformerEngine/pull/3860))
+- [PyTorch] Fixed CUDA graph capture failures for custom operations with optional `None` outputs on recent PyTorch versions. ([#3739](https://github.com/NVIDIA/TransformerEngine/pull/3739))
+- [PyTorch] Fixed `OperationFuser` reusing stale fusion plans when quantization recipe settings change within the same recipe class. ([#3717](https://github.com/NVIDIA/TransformerEngine/pull/3717))
+- [PyTorch] Fixed dummy weight-gradient shape mismatches in `LayerNormLinear` with sharded distributed weights and `fuse_wgrad_accumulation=True`. ([#3748](https://github.com/NVIDIA/TransformerEngine/pull/3748))
+- [PyTorch] Fixed `DistributedWeight` handling under PyTorch saved-tensor hooks and non-reentrant activation checkpointing across Transformer Engine modules. ([#3730](https://github.com/NVIDIA/TransformerEngine/pull/3730))
+- [PyTorch] Fixed fused grouped MLP failures with unquantized distributed weights under per-module quantization recipes and reduced NVFP4 activation memory saved for backward. ([#3545](https://github.com/NVIDIA/TransformerEngine/pull/3545))
+- [PyTorch] Fixed precision loss in `GroupedLinear` backward weight gradients for distributed weights under FP32 gradient accumulation. ([#3397](https://github.com/NVIDIA/TransformerEngine/pull/3397))
+- [JAX] Fixed segmentation faults when an Expert Parallelism FFI call raises an error inside XLA; errors now surface as Python exceptions. ([#3792](https://github.com/NVIDIA/TransformerEngine/pull/3792))
 
 ## Breaking Changes in This Release
 
-There are no breaking changes in this release.
+- [Build, PyTorch, JAX] Raised the minimum required PyTorch version to 2.8 and the minimum required JAX version to 0.5.3. ([#3788](https://github.com/NVIDIA/TransformerEngine/pull/3788))
+- [Build, Common, PyTorch, JAX] Raised the minimum required `nvidia-cudnn-frontend` version to 1.31.0. ([#3846](https://github.com/NVIDIA/TransformerEngine/pull/3846))
+- [PyTorch] FlashAttention 4 support now requires `flash-attn-4` 4.0.0b26 or later. ([#3794](https://github.com/NVIDIA/TransformerEngine/pull/3794))
+- [Common] Changed `nvte_group_requantize` to accept `NVTEGroupedTensor` input and output arguments instead of `NVTETensor` arguments with `tensor_offsets`. ([#3560](https://github.com/NVIDIA/TransformerEngine/pull/3560))
+- [Common] Replaced the experimental `NVTE_WARN_IF_CUTEDSL_BACKEND_NOT_CHOSEN` environment variable with `NVTE_REPORT_IF_CUTEDSL_BACKEND_NOT_CHOSEN`, accepting `WARN` or `ERROR`. ([#3746](https://github.com/NVIDIA/TransformerEngine/pull/3746))
 
 ## Deprecated Features
 
-- The C fused-attention APIs declared in `transformer_engine/common/include/transformer_engine/fused_attn.h`
-  are deprecated and will be removed in the next major release. This covers the execution and
-  support-query entry points and their `_v2` variants, the configuration and parameter attribute
-  accessors, and the C++ parameter wrappers. Use `transformer_engine.pytorch.DotProductAttention`
-  or `transformer_engine.jax.attention.fused_attn` instead.
+- [Common] Deprecated the C fused-attention APIs in `fused_attn.h` (execution and support-query entry points and their `_v2` variants, configuration and parameter attribute accessors, and C++ parameter wrappers) in favor of `transformer_engine.pytorch.DotProductAttention` and `transformer_engine.jax.attention.fused_attn`, with removal planned in Transformer Engine 3.0. ([#4016](https://github.com/NVIDIA/TransformerEngine/pull/4016))
+
