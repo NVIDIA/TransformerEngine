@@ -51,6 +51,7 @@ from .quantize_mxfp8_common import (
     derive_swizzled_scale_layout,
     derive_swizzled_scale_vectorized_tv_layout,
     noop_flag_is_set,
+    swizzled_scale_layouts,
 )
 from .group_quantize_mxfp8_common import (
     SAME_BOTH_DIMS,
@@ -69,7 +70,7 @@ def scaled_swiglu_quantize_mxfp8_gmem_tile_colwise(
     gGate_tile: cute.Tensor,  # (TILE_ROWS, TILE_COLS) gate half of the input
     gProb_tile: cute.Tensor,  # (TILE_ROWS,) per-row prob, in the input dtype
     gO_col_tile: cute.Tensor,  # (TILE_ROWS, TILE_COLS) columnwise FP8 output
-    sS_col_tile: cute.Tensor,  # Uint8 colwise scales of the tile, in their GMEM order
+    sS_col_tile: cute.Tensor,  # (TILE_ROWS // 32, TILE_COLS) Uint8 colwise scales, GMEM order
     valid_cols: Int64,  # the tile's columns before the tensor ends
     limit: Optional[Float32],  # clamped SwiGLU only
     alpha: Optional[Float32],  # clamped SwiGLU only
@@ -227,22 +228,15 @@ def scaled_swiglu_quantize_mxfp8_gmem_tile_colwise(
                     exp2f_rcp(rS[2 * pair_idx]), exp2f_rcp(rS[2 * pair_idx + 1])
                 )
 
-        # One lane per column stages the scales. Columns past valid_cols get zero scales, as in
-        # the CUDA kernel.
-        if lane_y == 0:
-            if cutlass.const_expr(WITH_GEMM_SWIZZLED_SCALES):
-                # In a tile, scale (r, c) is at (c % 32) * 16 + (c // 32 % 4) * 4 + r: a
-                # thread's columns stay in one 32-column group, 16 bytes apart.
-                tile_offset = (tile_col % 32) * 16 + (tile_col // 32) * 4 + warp_y
-                sS_thread = cute.make_tensor(
-                    sS_col_tile.iterator + tile_offset,
-                    cute.make_layout((ELEMENTS_X,), stride=(16,)),
-                )
-            else:
-                sS_thread = cute.make_tensor(
-                    (sS_col_tile.iterator + warp_y * TILE_COLS + tile_col).align(ELEMENTS_X),
-                    cute.make_layout((ELEMENTS_X,)),
-                )
+        # This thread's scales: row warp_y of the staged scales, its ELEMENTS_X columns
+        sS_thread = cute.local_tile(sS_col_tile, (1, ELEMENTS_X), (warp_y, thread_col_coord))
+        sS_thread = sS_thread[0, None]
+        if cutlass.const_expr(WITH_GEMM_SWIZZLED_SCALES):
+            # The columns are 16 bytes apart in the swizzled tile, so these are byte stores,
+            # and one of the lanes sharing the columns makes them.
+            if lane_y == 0:
+                cute.autovec_copy(cute.recast_tensor(rS, Uint8), sS_thread)
+        else:
             cute.autovec_copy(cute.recast_tensor(rS, Uint8), sS_thread)
 
         if in_bounds:
@@ -343,8 +337,8 @@ class MXFP8GroupScaledSwiGLUKernel:
     """Grouped scaled SwiGLU + columnwise MXFP8, on group_scaled_swiglu_mxfp8_kernel's jobs.
 
     A CTA processes one (TILE_ROWS, TILE_COLS) job of the [M, H] output, as each iteration of
-    the CUDA kernel's persistent CTAs does; every member's rows are a multiple of TILE_ROWS, so
-    a job belongs to a single member. scaled_swiglu_quantize_mxfp8_gmem_tile_colwise computes
+    the CUDA kernel's persistent CTAs does; every member's rows must be a multiple of TILE_ROWS,
+    so a job belongs to a single member. scaled_swiglu_quantize_mxfp8_gmem_tile_colwise computes
     the job in registers and stages its scales in SMEM, which one warp then writes with 16-byte
     stores.
     """
@@ -366,8 +360,9 @@ class MXFP8GroupScaledSwiGLUKernel:
 
     def __init__(self, cfg: MXFP8GroupScaledSwiGLUConfig) -> None:
         self.cfg = cfg
-        # Thread's amount of work depends on the dtype
-        self.ELEMENTS_X_PER_THREAD = 128 // cfg.DTYPE.width
+        # A thread handles 32 elements with one 16-byte load per row: 8 columns x 4 rows for
+        # 16-bit input, 4 x 8 for FP32
+        self.ELEMENTS_X_PER_THREAD = 4 if cfg.DTYPE is Float32 else 8
         self.ELEMENTS_Y_PER_THREAD = 8 if cfg.DTYPE is Float32 else 4
         # A hyperparameter tuned for better performance
         self.MIN_BLOCKS_PER_MP = 3 if cfg.DTYPE is Float32 else 4
@@ -536,6 +531,23 @@ class MXFP8GroupScaledSwiGLUKernel:
                 glu_linear_offset,
             )
 
+        if cutlass.const_expr(cfg.SHAPE_REP == VARYING_FIRST_DIM):
+            # Each CTA validates the rows of its job's member, as the CUDA kernel's decode_job
+            # does, including for jobs with no work. Like NVTE_DEVICE_ERROR in a release build,
+            # this only prints. It runs after the job: a printf before it stops ptxas from
+            # treating the job's code as warp-converged.
+            tidx, _, _ = cute.arch.thread_idx()
+            if tidx == 0:
+                member_id = find_tensor_from_offsets(
+                    mOffsets, num_tensors, job_start_row * member_cols
+                )
+                if Int64(mFirstDims[member_id]) % 128 != 0:
+                    cute.printf(
+                        "tensor %d: First dimension of each tensor in a group must be"
+                        " divisible by 128.\n",
+                        member_id,
+                    )
+
     @cute.jit
     def _process_job(
         self,
@@ -571,10 +583,17 @@ class MXFP8GroupScaledSwiGLUKernel:
             (mO_col.iterator + job_start_row * member_cols + job_start_col).align(16),
             cute.make_layout(TILE_SHAPE, stride=(member_cols, 1)),
         )
+        # The job's (TILE_ROWS // 32, TILE_COLS) colwise scales, staged in their GMEM layout:
+        # one GEMM-swizzled 128 x 4 tile, or row-major
+        if cutlass.const_expr(cfg.WITH_GEMM_SWIZZLED_SCALES):
+            _, sS_col_layout = swizzled_scale_layouts(self.TILE_ROWS, self.TILE_COLS, False, True)
+        else:
+            sS_col_layout = cute.make_layout(
+                (self.TILE_ROWS // MXFP8_BLOCK_SCALING_SIZE, self.TILE_COLS),
+                stride=(self.TILE_COLS, 1),
+            )
         smem = cutlass.memory.SmemAllocator()
-        sS_col_tile = smem.allocate_tensor(
-            Uint8, cute.make_layout((self.SCALES_PER_JOB,)), byte_alignment=16
-        )
+        sS_col_tile = smem.allocate_tensor(Uint8, sS_col_layout, byte_alignment=16)
 
         scaled_swiglu_quantize_mxfp8_gmem_tile_colwise(
             gAct_tile,
@@ -681,7 +700,7 @@ class MXFP8GroupScaledSwiGLUKernel:
         JOB_SCALE_ROWS = self.TILE_ROWS // MXFP8_BLOCK_SCALING_SIZE
         JOB_SCALE_COLS = self.TILE_COLS
         scale_start_row = (job_start_row - member_start_row) // MXFP8_BLOCK_SCALING_SIZE
-        gS_job = cute.local_tile(
+        gS_col = cute.local_tile(
             cute.recast_tensor(col_scales, Uint8),
             (JOB_SCALE_ROWS, JOB_SCALE_COLS),  # scale tile shape
             (
@@ -692,9 +711,6 @@ class MXFP8GroupScaledSwiGLUKernel:
 
         # Each lane stores 16 scales that are contiguous in both SMEM and GMEM
         if cutlass.const_expr(cfg.WITH_GEMM_SWIZZLED_SCALES):
-            _, sS_job = derive_swizzled_scale_layout(
-                self.TILE_ROWS, self.TILE_COLS, False, True, None, sS_col
-            )
             # Each lane takes 16 consecutive bytes of the swizzled tile
             _, tv_layout = derive_swizzled_scale_vectorized_tv_layout(
                 self.TILE_ROWS,
@@ -705,18 +721,14 @@ class MXFP8GroupScaledSwiGLUKernel:
                 num_values=self.SCALE_STORE_BYTES,
             )
         else:
-            sS_job = cute.make_tensor(
-                sS_col.iterator,
-                cute.make_layout((JOB_SCALE_ROWS, JOB_SCALE_COLS), stride=(JOB_SCALE_COLS, 1)),
-            )
             # 8 lanes per row, each taking 16 consecutive columns
             _, tv_layout = cute.make_layout_tv(
                 thr_layout=cute.make_layout((4, 8), stride=(8, 1)),
                 val_layout=cute.make_layout((1, 16)),  # Each thread does 16 bytes vectorized store
             )
 
-        src_frag = cute.composition(sS_job, tv_layout)[lane_idx, None]
-        dst_frag = cute.composition(gS_job, tv_layout)[lane_idx, None]
+        src_frag = cute.composition(sS_col, tv_layout)[lane_idx, None]
+        dst_frag = cute.composition(gS_col, tv_layout)[lane_idx, None]
         # The row stride of compact GMEM scales is runtime, so restate the 16-byte alignment
         src_frag = cute.make_tensor(
             src_frag.iterator.align(self.SCALE_STORE_BYTES), src_frag.layout
