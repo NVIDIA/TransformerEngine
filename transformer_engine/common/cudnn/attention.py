@@ -220,7 +220,7 @@ def build_attention_graph(cudnn, graph, spec, *, score_mod=None, score_mod_bprop
 
     for name, desc in zip(names, outputs):
         if name not in specs:
-            # Unbound MXFP8 amax outputs stay virtual. Their descriptors are still required.
+            # Unbound amax outputs stay virtual. Their descriptors are still required.
             if desc is not None:
                 apply_tensor_spec(cudnn, desc, TensorSpec((1, 1, 1, 1), (1, 1, 1, 1), "FLOAT"))
             continue

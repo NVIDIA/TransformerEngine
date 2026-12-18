@@ -1134,8 +1134,13 @@ def test_fused_attn_python_fp8_thd_sink_support(
 
 
 @pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
-def test_fused_attn_python_dropout_cuda_graph():
-    """Dropout must reproduce seeded eager results and advance its mask on graph replay."""
+@pytest.mark.parametrize(
+    "dropout,requires_backward",
+    [(0.0, True), (0.125, False), (0.125, True)],
+    ids=["no-dropout", "dropout-forward", "dropout-forward-backward"],
+)
+def test_fused_attn_python_fp8_cuda_graph(dropout, requires_backward):
+    """FP8 graphs reproduce eager results and advance any dropout mask across replays."""
     from transformer_engine.pytorch.tensor.float8_tensor import Float8Quantizer
 
     layout = "bshd_bshd_bshd"
@@ -1155,11 +1160,12 @@ def test_fused_attn_python_dropout_cuda_graph():
         head_dim_v=64,
         max_seqlen_q=128,
         max_seqlen_kv=128,
-        dropout=0.125,
+        dropout=dropout,
+        requires_backward=requires_backward,
     )
     backend, message = get_fused_attn_backend(config)
     if backend == FusedAttnBackend.No_Backend:
-        pytest.skip(f"cuDNN FP8 dropout is unavailable: {message}")
+        pytest.skip(f"This cuDNN FP8 graph is unavailable: {message}")
 
     def quantizer(dtype, scale=1.0):
         return Float8Quantizer(
@@ -1172,7 +1178,6 @@ def test_fused_attn_python_dropout_cuda_graph():
     source = torch.ones(2, 128, 4, 64, dtype=torch.float16, device="cuda")
     q, k, v = [quantizer(DType.kFloat8E4M3)(source) for _ in range(3)]
     d_o = quantizer(DType.kFloat8E5M2)(source)
-    s_quantizer = quantizer(DType.kFloat8E4M3, 128.0)
     dp_quantizer = quantizer(DType.kFloat8E5M2)
     o_quantizer = quantizer(DType.kFloat8E4M3)
     dqkv_quantizer = quantizer(DType.kFloat8E5M2)
@@ -1182,7 +1187,6 @@ def test_fused_attn_python_dropout_cuda_graph():
         "o_format": "bshd",
         "attn_mask_type": "no_mask",
         "dropout": config.dropout,
-        "s_quantizer": s_quantizer,
     }
 
     def run():
@@ -1200,6 +1204,8 @@ def test_fused_attn_python_dropout_cuda_graph():
             o_quantizer=o_quantizer,
             **kwargs,
         )
+        if not requires_backward:
+            return (out.dequantize(),)
         dq, dk, dv, *_ = fused_attn_bwd(
             128,
             128,
@@ -1223,13 +1229,11 @@ def test_fused_attn_python_dropout_cuda_graph():
 
     torch.cuda.manual_seed(1234)
     eager = run()
-    # With uniform scores and values, inverted dropout has expected output and dV equal to one.
-    torch.testing.assert_close(
-        eager[0].float().mean(), torch.ones((), device="cuda"), atol=0.05, rtol=0
-    )
-    torch.testing.assert_close(
-        eager[3].float().mean(), torch.ones((), device="cuda"), atol=0.05, rtol=0
-    )
+    # With uniform scores and values, output and dV have expected means of one.
+    expected_mean = torch.ones((), device="cuda")
+    torch.testing.assert_close(eager[0].float().mean(), expected_mean, atol=0.05, rtol=0)
+    if requires_backward:
+        torch.testing.assert_close(eager[3].float().mean(), expected_mean, atol=0.05, rtol=0)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -1245,7 +1249,8 @@ def test_fused_attn_python_dropout_cuda_graph():
     for actual, expected in zip(first, eager):
         torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
     graph.replay()
-    assert not torch.equal(captured[0], first[0])
+    if dropout:
+        assert not torch.equal(captured[0], first[0])
     torch.cuda.manual_seed(1234)
     graph.replay()
     for actual, expected in zip(captured, first):
@@ -4464,6 +4469,108 @@ def _run_mha_fp8_vs_f16(
     if is_training:
         return out, param_names, tuple(x.grad for x in params)
     return out, param_names, tuple(None for x in params)
+
+
+@pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
+@pytest.mark.parametrize("recipe_type", [recipe.DelayedScaling, recipe.Float8CurrentScaling])
+def test_dpa_fp8_diffuse_attention_after_scale_update(recipe_type, monkeypatch):
+    """Diffuse attention should retain accuracy after the delayed scaling update."""
+    monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
+    monkeypatch.setitem(_attention_backends, "backend_selection_requires_update", True)
+
+    batch_size, seq_len, heads, head_dim = 1, 2048, 2, 128
+    fp8_recipe = recipe_type(fp8_format=recipe.Format.HYBRID, fp8_dpa=True)
+    _, _, use_fused_attention, _, _, _ = get_attention_backend(
+        AttentionParams(
+            batch_size=batch_size,
+            num_heads=heads,
+            num_gqa_groups=heads,
+            max_seqlen_q=seq_len,
+            max_seqlen_kv=seq_len,
+            head_dim_qk=head_dim,
+            head_dim_v=head_dim,
+            qkv_dtype=torch.float8_e4m3fn,
+            nominal_dtype=torch.bfloat16,
+            qkv_layout="bshd_bshd_bshd",
+            fp8=True,
+            fp8_meta={"recipe": fp8_recipe},
+            is_training=False,
+        )
+    )
+    if not use_fused_attention:
+        pytest.skip("cuDNN per-tensor FP8 attention is unavailable for this configuration")
+
+    dpa = DotProductAttention(heads, head_dim, qkv_format="bshd", attn_mask_type="no_mask").eval()
+    generator = torch.Generator(device="cuda").manual_seed(43)
+    shape = (batch_size, seq_len, heads, head_dim)
+    # Use input magnitudes that are exactly representable before and after scaling.
+    q, k, v = [
+        torch.randn(shape, device="cuda", generator=generator).sign().to(torch.bfloat16) * magnitude
+        for magnitude in (0.25, 0.25, 1.0)
+    ]
+    q_ref, k_ref, v_ref = (x.float().transpose(1, 2) for x in (q, k, v))
+    scores = (q_ref @ k_ref.transpose(-1, -2)) * head_dim**-0.5
+    reference = (scores.softmax(-1) @ v_ref).transpose(1, 2).reshape(batch_size, seq_len, -1)
+
+    # Each autocast exit advances delayed scaling. A single call only tests initial scales.
+    for step in range(2):
+        with autocast(recipe=fp8_recipe):
+            actual = dpa(q, k, v)
+        assert _attention_backends["fused_attention_backend"] == FusedAttnBackend.FP8
+        relative_error = (actual.float() - reference).norm() / reference.norm()
+        assert relative_error < 0.08, f"step {step}: relative L2 error {relative_error.item():.4f}"
+
+
+@pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
+@pytest.mark.parametrize("recipe_type", [recipe.DelayedScaling, recipe.Float8CurrentScaling])
+@pytest.mark.parametrize("kv_length", [131072, 524288])
+def test_dpa_fp8_diffuse_attention_value_gradient(recipe_type, kv_length, monkeypatch):
+    """Long, uniform attention should distribute the value gradient over every key."""
+    monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
+    monkeypatch.setenv("NVTE_FP8_DPA_BWD", "1")
+    monkeypatch.setitem(_attention_backends, "backend_selection_requires_update", True)
+
+    q_length, heads, kv_heads, head_dim = 128, 4, 2, 128
+    fp8_recipe = recipe_type(fp8_dpa=True)
+    _, _, use_fused_attention, _, _, _ = get_attention_backend(
+        AttentionParams(
+            batch_size=1,
+            num_heads=heads,
+            num_gqa_groups=kv_heads,
+            max_seqlen_q=q_length,
+            max_seqlen_kv=kv_length,
+            head_dim_qk=head_dim,
+            head_dim_v=head_dim,
+            qkv_dtype=torch.float8_e4m3fn,
+            nominal_dtype=torch.bfloat16,
+            qkv_layout="bshd_bshd_bshd",
+            fp8=True,
+            fp8_meta={"recipe": fp8_recipe},
+            deterministic=_deterministic,
+            requires_backward=True,
+        )
+    )
+    if not use_fused_attention:
+        pytest.skip("cuDNN per-tensor FP8 forward and fused backward are unavailable")
+
+    dpa = DotProductAttention(
+        heads, head_dim, num_gqa_groups=kv_heads, qkv_format="bshd", attn_mask_type="no_mask"
+    )
+    q = torch.ones((1, q_length, heads, head_dim), dtype=torch.bfloat16, device="cuda")
+    k = torch.ones((1, kv_length, kv_heads, head_dim), dtype=q.dtype, device=q.device)
+    v = torch.zeros_like(k, requires_grad=True)
+    with autocast(recipe=fp8_recipe):
+        out = dpa(q, k, v)
+    assert _attention_backends["fused_attention_backend"] == FusedAttnBackend.FP8
+
+    (dv,) = torch.autograd.grad(out, v, torch.ones_like(out))
+    # Each KV head receives 1 / kv_length from every query in its head group.
+    expected = dv.new_full((), q_length * (heads // kv_heads) / kv_length)
+    torch.testing.assert_close(dv, expected.expand_as(dv), rtol=0.01, atol=0)
 
 
 @pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
