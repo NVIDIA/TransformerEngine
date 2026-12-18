@@ -245,10 +245,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("last_dims") = py::none(), py::arg("tensor_offsets") = py::none(),
         py::arg("noop_flag") = py::none(), py::arg("output") = py::none());
   m.def("group_scaled_swiglu", transformer_engine::pytorch::group_scaled_swiglu,
-        "Grouped scaled SwiGLU recompute fused with columnwise MXFP8 quantization",
+        "Grouped weighted SwiGLU with columnwise MXFP8 or Hopper 1D blockwise FP8 quantization. "
+        "Input rows must be in [act | gate] order (glu_interleave_size=0).",
         py::arg("input_2h"), py::arg("prob"), py::arg("quantizer"), py::arg("num_tensors"),
         py::arg("first_dims") = py::none(), py::arg("last_dims") = py::none(),
-        py::arg("tensor_offsets") = py::none());
+        py::arg("tensor_offsets") = py::none(), py::arg("glu_interleave_size") = 0);
   m.def("group_scaled_clamped_swiglu", transformer_engine::pytorch::group_scaled_clamped_swiglu,
         "Grouped scaled clamped-SwiGLU recompute fused with columnwise MXFP8 quantization",
         py::arg("input_2h"), py::arg("prob"), py::arg("quantizer"), py::arg("num_tensors"),
