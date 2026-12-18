@@ -89,11 +89,7 @@ def get_wheel_url():
     # We're using the CUDA version used to build torch, not the one currently installed
     # _, cuda_version_raw = get_cuda_bare_metal_version(CUDA_HOME)
     torch_cuda_version = parse(torch.version.cuda)
-    # For CUDA 12 we only compile for CUDA 12.3
-    # to save CI time. Minor versions should be compatible.
-    if torch_cuda_version.major == 12:
-        torch_cuda_version = parse("12.3")
-    elif torch_cuda_version.major == 13:
+    if torch_cuda_version.major == 13:
         torch_cuda_version = parse("13.0")
     else:
         raise ValueError(f"CUDA version {torch_cuda_version} not supported")
@@ -173,7 +169,7 @@ if __name__ == "__main__":
     # choose the correct wheel for te core lib.
     __version__ = te_version()
     cuda_major_version = parse(torch.version.cuda).major
-    assert cuda_major_version in (12, 13), f"Unsupported cuda version {torch.version.cuda}."
+    assert cuda_major_version == 13, f"Unsupported cuda version {torch.version.cuda}."
     te_core = f"transformer_engine_cu{cuda_major_version}=={__version__}"
     install_requires = install_requirements() + [te_core]
 

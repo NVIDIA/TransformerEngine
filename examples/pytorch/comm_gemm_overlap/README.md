@@ -4,8 +4,8 @@
 
 - Tensor-parallel GPUs must be on a single node, and connected over NVLink/NVSwitch.
 - `CUDA_DEVICE_MAX_CONNECTIONS=1` must be enabled in the environment.
-- For best performance, point-to-point communication via _CUDA Multicast_ needs CUDA Toolkit 12.0+
-  and CUDA driver 535+ on devices with compute capability 9.0 or newer.
+- For best performance, point-to-point communication via _CUDA Multicast_ is used on devices with
+  compute capability 9.0 or newer.
 - Devices older than compute capability 9.0 require `UB_SKIPMC=1` in the environment in order to fall
   back on a less performant implementation based on CUDA Inter-Process Communication (IPC) handles.
 
