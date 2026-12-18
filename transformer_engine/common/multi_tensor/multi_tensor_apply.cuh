@@ -10,44 +10,156 @@
 #include <transformer_engine/multi_tensor.h>
 #include <transformer_engine/transformer_engine.h>
 
+#include <algorithm>
+#include <limits>
+#include <vector>
+
 #include "../common.h"
 
 // This header is the one-stop shop for all your multi-tensor apply needs.
 
-// TODO:  Kernel arg size limit may be <4KB for some other cards (ie Jetson)
-constexpr int depth_to_max_tensors[6] = {110, 64, 48, 36, 30, 24};
-constexpr int depth_to_max_blocks[6] = {320, 320, 320, 320, 320, 320};
+namespace {
 
-template <int n, bool USE_FP8 = false>
+// Small tier fits under 4 KB so small tensor lists pay minimal parameter-copy overhead.
+// Large tier fits under 28 KB (CUDA 12.1+ on sm_70+ supports up to 32 KB kernel parameters).
+template <int depth, bool USE_FP8>
+constexpr int mta_small_max_tensors() {
+  if constexpr (USE_FP8) {
+    return 44;
+  } else if constexpr (depth == 1) {
+    return 144;
+  } else if constexpr (depth == 2) {
+    return 112;
+  } else if constexpr (depth == 3) {
+    return 92;
+  } else if constexpr (depth == 4) {
+    return 76;
+  } else if constexpr (depth == 5) {
+    return 64;
+  } else {
+    return 56;
+  }
+}
+
+template <int depth, bool USE_FP8>
+constexpr int mta_large_max_tensors() {
+  if constexpr (USE_FP8) {
+    return 320;
+  } else if constexpr (depth == 1) {
+    return 1024;
+  } else if constexpr (depth == 2) {
+    return 768;
+  } else if constexpr (depth == 3) {
+    return 640;
+  } else if constexpr (depth == 4) {
+    return 512;
+  } else if constexpr (depth == 5) {
+    return 448;
+  } else {
+    return 384;
+  }
+}
+
+}  // namespace
+
+template <int n, int MAX_TENSORS, bool USE_FP8 = false>
 struct TensorListMetadataBase {
-  void *addresses[n][depth_to_max_tensors[n - 1]];
-  int64_t sizes[depth_to_max_tensors[n - 1]];
-  unsigned char block_to_tensor[depth_to_max_blocks[n - 1]];
-  int block_to_chunk[depth_to_max_blocks[n - 1]];
+  void *addresses[n][MAX_TENSORS];
+  int64_t sizes[MAX_TENSORS];
+  int64_t chunk_offsets[MAX_TENSORS + 1];
+  int num_tensors;
   int start_tensor_this_launch;
 };
 
-template <int n, bool USE_FP8 = false>
-struct TensorListMetadata : public TensorListMetadataBase<n, USE_FP8> {};
+template <int n, int MAX_TENSORS, bool USE_FP8 = false>
+struct TensorListMetadata : public TensorListMetadataBase<n, MAX_TENSORS, USE_FP8> {};
 
-template <int n>
-struct TensorListMetadata<n, true> : public TensorListMetadataBase<n, true> {
-  void *fp8_meta_addresses[3][depth_to_max_tensors[n - 1]];
+template <int n, int MAX_TENSORS>
+struct TensorListMetadata<n, MAX_TENSORS, true>
+    : public TensorListMetadataBase<n, MAX_TENSORS, true> {
+  void *fp8_meta_addresses[3][MAX_TENSORS];
 };
+
+__device__ __forceinline__ int mta_find_tensor_loc(const int64_t *chunk_offsets, int num_tensors,
+                                                   int64_t chunk_id) {
+  int lo = 0;
+  int hi = num_tensors;
+  while (lo + 1 < hi) {
+    int mid = (lo + hi) >> 1;
+    if (chunk_offsets[mid] <= chunk_id) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
 
 template <typename T, typename U, typename... ArgTypes>
 __global__ void multi_tensor_apply_kernel(int64_t chunk_size, volatile int *noop_flag, T tl,
                                           U callable, ArgTypes... args) {
-  // Hand the chunk information to the user-supplied functor to process however
-  // it likes.
-  callable(chunk_size, noop_flag, tl, args...);
+  const int64_t total_chunks = tl.chunk_offsets[tl.num_tensors];
+  for (int64_t chunk_id = blockIdx.x; chunk_id < total_chunks; chunk_id += gridDim.x) {
+    const int tensor_loc = mta_find_tensor_loc(tl.chunk_offsets, tl.num_tensors, chunk_id);
+    const int64_t chunk_idx = chunk_id - tl.chunk_offsets[tensor_loc];
+    callable(chunk_size, noop_flag, tl, tensor_loc, chunk_idx, args...);
+    if (chunk_id + gridDim.x < total_chunks) {
+      __syncthreads();
+    }
+  }
+}
+
+template <int depth, int MAX_TENSORS, bool USE_FP8, typename T, typename... ArgTypes>
+void multi_tensor_apply_impl(
+    int64_t block_size, int64_t chunk_size, int64_t max_grid_size,
+    const transformer_engine::Tensor &noop_flag,
+    const std::vector<std::vector<transformer_engine::Tensor *>> &tensor_lists, T callable,
+    cudaStream_t stream, ArgTypes... args) {
+  static_assert(sizeof(TensorListMetadata<depth, MAX_TENSORS, USE_FP8>) <= 28672,
+                "TensorListMetadata exceeds safe CUDA kernel parameter budget");
+
+  const size_t num_tensors_per_list = tensor_lists[0].size();
+  TensorListMetadata<depth, MAX_TENSORS, USE_FP8> tl;
+
+  for (size_t start = 0; start < num_tensors_per_list; start += MAX_TENSORS) {
+    const int batch_tensors =
+        static_cast<int>(std::min<size_t>(MAX_TENSORS, num_tensors_per_list - start));
+    tl.num_tensors = batch_tensors;
+    tl.start_tensor_this_launch = static_cast<int>(start);
+    tl.chunk_offsets[0] = 0;
+
+    for (int i = 0; i < batch_tensors; i++) {
+      const size_t t = start + i;
+      const int64_t numel = tensor_lists[0][t]->numel();
+      tl.sizes[i] = numel;
+      for (int d = 0; d < depth; d++) {
+        tl.addresses[d][i] = tensor_lists[d][t]->data.dptr;
+      }
+      if constexpr (USE_FP8) {
+        for (int m = 0; m < 3; m++) {
+          tl.fp8_meta_addresses[m][i] = tensor_lists[depth + m][t]->data.dptr;
+        }
+      }
+      const int64_t chunks_this_tensor = (numel + chunk_size - 1) / chunk_size;
+      NVTE_CHECK(chunks_this_tensor > 0,
+                 "multi_tensor_apply expects tensors with at least one chunk; zero-sized tensors "
+                 "must be filtered before launch because they skip the chunk loop");
+      tl.chunk_offsets[i + 1] = tl.chunk_offsets[i] + chunks_this_tensor;
+    }
+
+    const int64_t total_chunks = tl.chunk_offsets[batch_tensors];
+    const int grid_x = static_cast<int>(std::min<int64_t>(total_chunks, max_grid_size));
+    multi_tensor_apply_kernel<<<grid_x, block_size, 0, stream>>>(
+        chunk_size, reinterpret_cast<int *>(noop_flag.data.dptr), tl, callable, args...);
+    NVTE_CHECK_CUDA(cudaGetLastError());
+  }
 }
 
 template <int depth, bool USE_FP8 = false, typename T, typename... ArgTypes>
-void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
-                        const transformer_engine::Tensor &noop_flag,
-                        std::vector<std::vector<transformer_engine::Tensor *>> tensor_lists,
-                        T callable, cudaStream_t stream, ArgTypes... args) {
+void multi_tensor_apply_grid(int64_t block_size, int64_t chunk_size, int64_t max_grid_size,
+                             const transformer_engine::Tensor &noop_flag,
+                             std::vector<std::vector<transformer_engine::Tensor *>> tensor_lists,
+                             T callable, cudaStream_t stream, ArgTypes... args) {
   const size_t num_tensor_lists = tensor_lists.size();
   const size_t num_tensors_per_list = tensor_lists[0].size();
 
@@ -59,60 +171,23 @@ void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
     NVTE_CHECK(num_tensor_lists == depth, "tensor_lists.size() != depth");
   }
 
-  TensorListMetadata<depth, USE_FP8> tl;
-
-  tl.start_tensor_this_launch = 0;
-  int loc_block_info = 0;
-  int loc_tensor_info = 0;
-  for (int t = 0; t < num_tensors_per_list; t++) {
-    tl.sizes[loc_tensor_info] = tensor_lists[0][t]->numel();
-    for (int d = 0; d < depth; d++)
-      tl.addresses[d][loc_tensor_info] = tensor_lists[d][t]->data.dptr;
-    if constexpr (USE_FP8) {
-      for (int i = 0; i < 3; i++)
-        tl.fp8_meta_addresses[i][loc_tensor_info] = tensor_lists[depth + i][t]->data.dptr;
-    }
-    loc_tensor_info++;
-
-    auto chunks_this_tensor = (tensor_lists[0][t]->numel() + chunk_size - 1) / chunk_size;
-    NVTE_CHECK(chunks_this_tensor > 0,
-               "multi_tensor_apply expects tensors with at least one chunk; zero-sized tensors "
-               "must be filtered before launch because they skip the chunk loop");
-
-    for (auto chunk = 0; chunk < chunks_this_tensor; chunk++) {
-      tl.block_to_tensor[loc_block_info] = loc_tensor_info - 1;
-      tl.block_to_chunk[loc_block_info] = chunk;
-      loc_block_info++;
-
-      bool tensors_full =
-          (loc_tensor_info == depth_to_max_tensors[depth - 1] && chunk == chunks_this_tensor - 1);
-      bool blocks_full = (loc_block_info == depth_to_max_blocks[depth - 1]);
-      bool last_chunk = (t == num_tensors_per_list - 1 && chunk == chunks_this_tensor - 1);
-      if (tensors_full || blocks_full || last_chunk) {
-        multi_tensor_apply_kernel<<<loc_block_info, block_size, 0, stream>>>(
-            chunk_size, reinterpret_cast<int *>(noop_flag.data.dptr), tl, callable, args...);
-
-        NVTE_CHECK_CUDA(cudaGetLastError());
-
-        // Reset.  The control flow possibilities here make my brain hurt.
-        loc_block_info = 0;
-        if (chunk == chunks_this_tensor - 1) {
-          loc_tensor_info = 0;
-          tl.start_tensor_this_launch = t + 1;
-        } else {
-          tl.sizes[0] = tl.sizes[loc_tensor_info - 1];
-          for (int d = 0; d < depth; d++) {
-            tl.addresses[d][0] = tl.addresses[d][loc_tensor_info - 1];
-          }
-          if constexpr (USE_FP8) {
-            for (int i = 0; i < 3; i++) {
-              tl.fp8_meta_addresses[i][0] = tl.fp8_meta_addresses[i][loc_tensor_info - 1];
-            }
-          }
-          loc_tensor_info = 1;
-          tl.start_tensor_this_launch = t;
-        }
-      }
-    }
+  constexpr int small_max = mta_small_max_tensors<depth, USE_FP8>();
+  constexpr int large_max = mta_large_max_tensors<depth, USE_FP8>();
+  if (num_tensors_per_list <= small_max) {
+    multi_tensor_apply_impl<depth, small_max, USE_FP8>(
+        block_size, chunk_size, max_grid_size, noop_flag, tensor_lists, callable, stream, args...);
+  } else {
+    multi_tensor_apply_impl<depth, large_max, USE_FP8>(
+        block_size, chunk_size, max_grid_size, noop_flag, tensor_lists, callable, stream, args...);
   }
+}
+
+template <int depth, bool USE_FP8 = false, typename T, typename... ArgTypes>
+void multi_tensor_apply(int64_t block_size, int64_t chunk_size,
+                        const transformer_engine::Tensor &noop_flag,
+                        std::vector<std::vector<transformer_engine::Tensor *>> tensor_lists,
+                        T callable, cudaStream_t stream, ArgTypes... args) {
+  multi_tensor_apply_grid<depth, USE_FP8>(block_size, chunk_size, std::numeric_limits<int>::max(),
+                                          noop_flag, std::move(tensor_lists), callable, stream,
+                                          args...);
 }
