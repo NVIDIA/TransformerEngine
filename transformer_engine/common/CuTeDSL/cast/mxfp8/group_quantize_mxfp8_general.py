@@ -130,7 +130,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
             cute.make_ptr(
                 Float8E8M0FNU,
                 mS.iterator.toint() + base,
-                cute.AddressSpace.gmem,
+                cutlass.AddressSpace.gmem,
                 assumed_align=4,
             ),
             layout,
@@ -955,7 +955,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
                     tXg[(None, (tile_y, tile_x))],
                     tXs[(None, prod_state.index)],
                     tma_bar_ptr=barrier,
-                    tma_desc_ptr=tmap.get_tensormap_ptr(desc, cute.AddressSpace.generic),
+                    tma_desc_ptr=tmap.get_tensormap_ptr(desc, cutlass.AddressSpace.generic),
                 )
         # Notify the consumer that this SMEM buffer is ready for consumption
         pipeline_obj.producer_commit(prod_state)
@@ -1182,7 +1182,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
                                 tXs[(None, cons_state.index)],
                                 tXg[(None, (row_tile, tile_id_X))],
                                 tma_desc_ptr=tmap.get_tensormap_ptr(
-                                    desc, cute.AddressSpace.generic
+                                    desc, cutlass.AddressSpace.generic
                                 ),
                             )
                     # Commit all TMA operations of this iteration

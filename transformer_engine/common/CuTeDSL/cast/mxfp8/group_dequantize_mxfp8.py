@@ -247,7 +247,7 @@ class MXFP8GroupDequantizeKernel:
             cute.make_ptr(
                 Float8E8M0FNU,
                 mS.iterator.toint() + base,
-                cute.AddressSpace.gmem,
+                cutlass.AddressSpace.gmem,
                 assumed_align=4,
             ),
             cute.make_ordered_layout(scale_shape, order=(1, 0)),
@@ -438,7 +438,7 @@ class MXFP8GroupDequantizeKernel:
         tma_desc_kwargs = {}
         if cutlass.const_expr(desc_in is not None):
             tma_desc_kwargs["tma_desc_ptr"] = tmap.get_tensormap_ptr(
-                desc_in, cute.AddressSpace.generic
+                desc_in, cutlass.AddressSpace.generic
             )
         cute.copy(
             tma_atom_in,
@@ -513,7 +513,7 @@ class MXFP8GroupDequantizeKernel:
                 tma_desc_kwargs = {}
                 if cutlass.const_expr(desc_out is not None):
                     tma_desc_kwargs["tma_desc_ptr"] = tmap.get_tensormap_ptr(
-                        desc_out, cute.AddressSpace.generic
+                        desc_out, cutlass.AddressSpace.generic
                     )
                 cute.copy(
                     tma_atom_out,
@@ -546,7 +546,7 @@ def compile_group_dequantize_function_from_cfg(cfg: MXFP8GroupDequantizeConfig):
             dtype,
             shape,
             stride_order=tuple(reversed(range(len(shape)))),
-            memspace=cute.AddressSpace.gmem,
+            memspace=cutlass.AddressSpace.gmem,
             assumed_align=align,
         )
 
