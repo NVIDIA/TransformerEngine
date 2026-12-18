@@ -92,7 +92,7 @@ def scaled_swiglu_quantize_mxfp8_gmem_tile_colwise(
     sS_col_tile, compact (row-major) or as one 128 x 4 GEMM-swizzled tile; columns past
     valid_cols get zero scales and no output.
     """
-    TILE_ROWS, TILE_COLS = gO_col_tile.shape
+    _, TILE_COLS = gO_col_tile.shape
     ELEMENTS_X = ELEMENTS_X_PER_THREAD
     ELEMENTS_Y = ELEMENTS_Y_PER_THREAD
     THREAD_SHAPE = (ELEMENTS_Y, ELEMENTS_X)
@@ -108,7 +108,6 @@ def scaled_swiglu_quantize_mxfp8_gmem_tile_colwise(
     # The warps sweep the tile's columns in COL_ITERS steps
     COL_ITERS = TILE_COLS // (WARPS_X * WARP_COLS)
     assert COL_ITERS * WARPS_X * WARP_COLS == TILE_COLS
-    SCALE_ROWS = TILE_ROWS // MXFP8_BLOCK_SCALING_SIZE
     # log2 of the FP8 format's largest power of two, for the BF16 scale helpers
     MAX_EXPONENT = 8 if FP8_DTYPE is cutlass.Float8E4M3FN else 15
 
@@ -150,8 +149,10 @@ def scaled_swiglu_quantize_mxfp8_gmem_tile_colwise(
     )
 
     for col_iter in cutlass.range_constexpr(COL_ITERS):
-        # This thread's columns, as a tile coordinate in units of ELEMENTS_X columns
-        thread_col_coord = (col_iter * WARPS_X + warp_x) * LANES_X + lane_x
+        # This thread's columns, as a tile coordinate in units of ELEMENTS_X columns: a pass
+        # covers WARPS_X warps' columns, and a warp covers LANES_X lanes' columns
+        warp_col_coord = col_iter * WARPS_X + warp_x
+        thread_col_coord = warp_col_coord * LANES_X + lane_x
         tile_col = thread_col_coord * ELEMENTS_X
         # H % 16 == 0, so a thread's columns are either all in bounds or all out
         in_bounds = Int64(tile_col) < valid_cols
@@ -229,12 +230,9 @@ def scaled_swiglu_quantize_mxfp8_gmem_tile_colwise(
                     exp2f_rcp(rS[2 * pair_idx]), exp2f_rcp(rS[2 * pair_idx + 1])
                 )
 
-        # Each iteration we process half of the tile's columns
-        sS_iter = cute.local_tile(sS_col_tile, (SCALE_ROWS, TILE_COLS // COL_ITERS), (0, col_iter))
-        # The slice that this warp is responsible for writing
-        sS_warp = cute.local_tile(sS_iter, (1, WARP_COLS), (warp_y, warp_x))
-        # The slice that this lane is responsible for writing
-        sS_thread = cute.local_tile(sS_warp, (1, ELEMENTS_X), (0, lane_x))[0, None]
+        # The scales this thread writes: its warp's scale row, its ELEMENTS_X columns
+        sS_thread = cute.local_tile(sS_col_tile, (1, ELEMENTS_X), (warp_y, thread_col_coord))
+        sS_thread = sS_thread[0, None]
         if cutlass.const_expr(WITH_GEMM_SWIZZLED_SCALES):
             # The columns are 16 bytes apart in the swizzled tile, so these are byte stores,
             # and one of the lanes sharing the columns makes them.
