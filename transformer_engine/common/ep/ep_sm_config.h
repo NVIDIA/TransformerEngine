@@ -40,9 +40,10 @@ inline NVTEEpGroupConfig resolve_sm_overrides(NVTEEpGroupConfig config, int devi
   const auto override_sms = [device_sms](const char* name, int fallback, const char*& source) {
     const char* value = std::getenv(name);
     if (value == nullptr) return fallback;
-    // NCCL EP accepts numeric prefixes and ignores values outside the device's SM range.
     const auto sms = std::strtoul(value, nullptr, 10);
-    if (sms >= 1 && sms <= static_cast<unsigned int>(device_sms)) {
+    NVTE_CHECK(sms <= static_cast<unsigned int>(device_sms),
+               "Requested ", name, "=", sms, ", but device has ", device_sms, " SMs.");
+    if (sms >= 1) {
       source = name;
       return static_cast<int>(sms);
     }
