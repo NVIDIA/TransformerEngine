@@ -414,12 +414,14 @@ __device__ void swizzle_row_scaling_kernel_impl(const void* input, void* output,
     // shuffle regs
     regs_shuffle<LType>(regs_vec);
 
-// store, regs -> shared
+    // store, regs -> shared
+    constexpr int SF_TILE_V4 = SF_TILE_SIZE_I32 / 4;
+    constexpr bool kSwizzleSlm = (SF_TILE_V4 % 8 == 0);
 #pragma unroll
     for (int i = 0; i < N_TILE_PER_TD; i++) {
-      /* TODO rotate i */
-      slm_v4i[(threadIdx.x * N_TILE_PER_TD + i) * SF_TILE_SIZE_I32 / 4 + threadIdx.y] =
-          reinterpret_cast<int4*>(regs_vec)[i];
+      const int tile = threadIdx.x * N_TILE_PER_TD + i;
+      const int col = kSwizzleSlm ? (threadIdx.y ^ (threadIdx.x & 7)) : threadIdx.y;
+      slm_v4i[tile * SF_TILE_V4 + col] = reinterpret_cast<int4*>(regs_vec)[i];
     }
   }
   __syncthreads();
@@ -427,9 +429,18 @@ __device__ void swizzle_row_scaling_kernel_impl(const void* input, void* output,
   // store, shared -> global
   int linear_id = threadIdx.y * blockDim.x + threadIdx.x;
   __align__(16) int4* output_v4i = reinterpret_cast<int4*>(output_i32);
+  constexpr int SF_TILE_V4 = SF_TILE_SIZE_I32 / 4;
+  constexpr bool kSwizzleSlm = (SF_TILE_V4 % 8 == 0);
 #pragma unroll
-  for (int i = linear_id; i < SF_TILE_SIZE_I32 * n_tiles_in_tb / 4; i += blockDim.x * blockDim.y) {
-    output_v4i[i] = slm_v4i[i];
+  for (int i = linear_id; i < SF_TILE_V4 * n_tiles_in_tb; i += blockDim.x * blockDim.y) {
+    if constexpr (kSwizzleSlm) {
+      const int tile = i / SF_TILE_V4;
+      const int elem = i % SF_TILE_V4;
+      const int rot = (tile / N_TILE_PER_TD) & 7;
+      output_v4i[i] = slm_v4i[tile * SF_TILE_V4 + (elem ^ rot)];
+    } else {
+      output_v4i[i] = slm_v4i[i];
+    }
   }
 }
 
@@ -498,9 +509,18 @@ __device__ void unswizzle_row_scaling_kernel_impl(const void* input, void* outpu
 
   int linear_id = threadIdx.y * blockDim.x + threadIdx.x;
   const int4* input_v4i = reinterpret_cast<const int4*>(input_i32);
+  constexpr int SF_TILE_V4 = SF_TILE_SIZE_I32 / 4;
+  constexpr bool kSwizzleSlm = (SF_TILE_V4 % 8 == 0);
 #pragma unroll
-  for (int i = linear_id; i < SF_TILE_SIZE_I32 * n_tiles_in_tb / 4; i += blockDim.x * blockDim.y) {
-    slm_v4i[i] = input_v4i[i];
+  for (int i = linear_id; i < SF_TILE_V4 * n_tiles_in_tb; i += blockDim.x * blockDim.y) {
+    if constexpr (kSwizzleSlm) {
+      const int tile = i / SF_TILE_V4;
+      const int elem = i % SF_TILE_V4;
+      const int rot = (tile / N_TILE_PER_TD) & 7;
+      slm_v4i[tile * SF_TILE_V4 + (elem ^ rot)] = input_v4i[i];
+    } else {
+      slm_v4i[i] = input_v4i[i];
+    }
   }
   __syncthreads();
 
@@ -508,8 +528,9 @@ __device__ void unswizzle_row_scaling_kernel_impl(const void* input, void* outpu
   if (threadIdx.x * N_TILE_PER_TD < n_tiles_in_tb) {
 #pragma unroll
     for (int i = 0; i < N_TILE_PER_TD; i++) {
-      reinterpret_cast<int4*>(regs_vec)[i] =
-          slm_v4i[(threadIdx.x * N_TILE_PER_TD + i) * SF_TILE_SIZE_I32 / 4 + threadIdx.y];
+      const int tile = threadIdx.x * N_TILE_PER_TD + i;
+      const int col = kSwizzleSlm ? (threadIdx.y ^ (threadIdx.x & 7)) : threadIdx.y;
+      reinterpret_cast<int4*>(regs_vec)[i] = slm_v4i[tile * SF_TILE_V4 + col];
     }
 
     regs_unshuffle<LType>(regs_vec);
