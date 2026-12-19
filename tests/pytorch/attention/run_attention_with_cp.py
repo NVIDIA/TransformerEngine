@@ -1200,8 +1200,117 @@ def run_dpa_with_cp(
             pass
 
 
+def run_cp_fp8_no_grad_and_dp_scale_update(
+    cp_comm_type="p2p",
+    scaling_mode="delayed",
+    deterministic="False",
+    log_level=logging.WARNING,
+):
+    """Verify CP FP8 DPA under torch.no_grad() preserves backward scale updates across chunks."""
+    from transformer_engine.pytorch.constants import META_DP, META_DQKV, META_O
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+
+    logging.root.setLevel(log_level)
+    os.environ["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] = "0" if deterministic == "True" else "1"
+    os.environ["NVTE_FP8_DPA_BWD"] = "1"
+    os.environ["NVTE_DPA_FP8CS_O_in_F16"] = "0"
+    os.environ["NVTE_FLASH_ATTN"] = "0"
+    os.environ["NVTE_FUSED_ATTN"] = "1"
+    os.environ["NVTE_UNFUSED_ATTN"] = "0"
+
+    rank = int(os.getenv("RANK", "0"))
+    world_size = int(os.getenv("WORLD_SIZE", "1"))
+    _pool_managed_pg = os.getenv("NVTE_CP_POOL_PG", "0") == "1"
+    if dist.is_initialized():
+        world_size = dist.get_world_size()
+        rank = dist.get_rank()
+    else:
+        torch.cuda.set_device(rank % torch.cuda.device_count())
+        dist.init_process_group(backend="nccl", world_size=world_size, rank=rank)
+
+    _reusing_pool_groups = _pool_managed_pg and _pool_cp_comm_group is not None
+    cp_comm_group = (
+        _pool_cp_comm_group
+        if _reusing_pool_groups
+        else dist.new_group(range(world_size), backend="nccl")
+    )
+    cp_stream = torch.cuda.Stream()
+
+    try:
+        fp8_recipe = (
+            Float8CurrentScaling(fp8_format=Format.E4M3, fp8_dpa=True)
+            if scaling_mode == "current"
+            else DelayedScaling(
+                fp8_format=Format.HYBRID,
+                amax_history_len=1,
+                amax_compute_algo="most_recent",
+                fp8_dpa=True,
+            )
+        )
+        dpa_eval = DotProductAttention(8, 128, qkv_format="bshd", attn_mask_type="causal").cuda()
+        dpa_train = DotProductAttention(8, 128, qkv_format="bshd", attn_mask_type="causal").cuda()
+        dpa_eval.eval()
+        cp_ranks = list(range(world_size))
+        for mod in (dpa_eval, dpa_train):
+            mod.set_context_parallel_group(
+                cp_comm_group, cp_ranks, cp_stream, cp_comm_type=cp_comm_type
+            )
+
+        torch.manual_seed(123 + rank)
+        q = torch.randn(1, 256, 8, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        k = torch.randn(1, 256, 8, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        v = torch.randn(1, 256, 8, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        base_do = torch.randn(1, 256, 8 * 128, device="cuda", dtype=torch.bfloat16)
+        chunk_scale_pairs = (
+            [(50.0, 1e-3), (1e-3, 50.0)] if cp_comm_type == "all_gather" else [(50.0, 1e-3)]
+        )
+
+        for step_idx, (chunk0_mult, chunk1_mult) in enumerate(chunk_scale_pairs):
+            q.grad = k.grad = v.grad = None
+            do = base_do.clone()
+            do[:, :128].mul_(chunk0_mult)
+            do[:, 128:].mul_(chunk1_mult)
+
+            with autocast(enabled=True, recipe=fp8_recipe, amax_reduction_group=cp_comm_group):
+                if step_idx == 0:
+                    with torch.no_grad():
+                        _ = dpa_eval(q, k, v)
+                else:
+                    with torch.inference_mode():
+                        _ = dpa_eval(q.detach().clone(), k.detach().clone(), v.detach().clone())
+                assert FP8GlobalStateManager.quantization_state.is_first_fp8_module
+                out = dpa_train(q, k, v)
+                assert not FP8GlobalStateManager.quantization_state.is_first_fp8_module
+            out.backward(do)
+
+            # Check the exact META_DP slot directly so dO cannot mask a broken dP max reduction.
+            dp_scale = float(dpa_train.quantizers["scaling_bwd"][META_DP].scale.item())
+            assert dp_scale != 1.0 and dp_scale < 5000.0, dp_scale
+            if scaling_mode == "delayed":
+                eval_o_scale = float(dpa_eval.quantizers["scaling_fwd"][META_O].scale.item())
+                assert eval_o_scale != 1.0, eval_o_scale
+                if cp_comm_type == "all_gather":
+                    dqkv_scale = float(dpa_train.quantizers["scaling_bwd"][META_DQKV].scale.item())
+                    assert dqkv_scale != 1.0 and dqkv_scale < 5000.0, dqkv_scale
+    finally:
+        os.environ.pop("NVTE_UNFUSED_ATTN", None)
+        if not _reusing_pool_groups and cp_comm_group is not None:
+            try:
+                dist.destroy_process_group(cp_comm_group)
+            except Exception:
+                pass
+        if not _pool_managed_pg:
+            try:
+                dist.destroy_process_group()
+            except Exception:
+                pass
+
+
 def main(**kwargs):
-    run_dpa_with_cp(**kwargs)
+    if kwargs.pop("test_case", None) == "fp8_no_grad_scale_update":
+        run_cp_fp8_no_grad_and_dp_scale_update(**kwargs)
+    else:
+        run_dpa_with_cp(**kwargs)
 
 
 if __name__ == "__main__":

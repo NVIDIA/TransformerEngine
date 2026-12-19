@@ -60,7 +60,10 @@ import torch.distributed as dist
 # Make sibling modules importable when launched directly.
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
-from run_attention_with_cp import run_dpa_with_cp
+from run_attention_with_cp import (
+    run_cp_fp8_no_grad_and_dp_scale_update,
+    run_dpa_with_cp,
+)
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 
 
@@ -139,7 +142,11 @@ def _run_one(req: dict, rank: int) -> tuple[bool, str]:
     ok = True
     err = ""
     try:
-        run_dpa_with_cp(**req.get("kwargs", {}))
+        kwargs = dict(req.get("kwargs", {}))
+        if kwargs.pop("test_case", None) == "fp8_no_grad_scale_update":
+            run_cp_fp8_no_grad_and_dp_scale_update(**kwargs)
+        else:
+            run_dpa_with_cp(**kwargs)
     except Exception:
         ok = False
         err = f"[Rank {rank}] {traceback.format_exc()}"
