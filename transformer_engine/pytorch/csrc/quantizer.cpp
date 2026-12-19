@@ -8,6 +8,7 @@
 #include <pybind.h>
 
 #include "common.h"
+#include "common/cast/nvfp4/cutedsl_gemm_swizzled_scales.h"
 #include "common/util/cuda_runtime.h"
 #include "common/util/system.h"
 #include "pybind.h"
@@ -1954,7 +1955,8 @@ bool NVFP4Quantizer::meets_alignment(const std::vector<size_t>& shape,
 
 NVFP4Quantizer::ShapeAlignment NVFP4Quantizer::gemm_swizzled_scales_alignment(
     bool optimize_for_gemm, bool with_rht, bool with_2d_quantization, bool row_scaled_nvfp4,
-    bool nvfp4_use_4over6, int sm_arch, std::optional<bool> disable_rht_cast_fusion) {
+    bool nvfp4_use_4over6, int sm_arch, std::optional<bool> disable_rht_cast_fusion,
+    DType scale_dtype, bool with_amax, bool rowwise_usage, bool stochastic_rounding) {
   if (!optimize_for_gemm || row_scaled_nvfp4) {
     return std::nullopt;
   }
@@ -1968,7 +1970,16 @@ NVFP4Quantizer::ShapeAlignment NVFP4Quantizer::gemm_swizzled_scales_alignment(
   if (with_2d_quantization && !row_scaled_nvfp4 && !nvfp4_use_4over6) {
     return get_2d_swizzle_fusion_alignment(sm_arch);
   }
-  return std::nullopt;
+  const auto alignment = cutedsl_backend::nvfp4_gemm_swizzled_scales_alignment(
+      with_rht, with_2d_quantization, row_scaled_nvfp4, nvfp4_use_4over6, sm_arch, scale_dtype,
+      with_amax, rowwise_usage, stochastic_rounding);
+  if (!alignment) {
+    return std::nullopt;
+  }
+  // If the backend then declines the quantization, the CUDA kernel it falls back to writes the
+  // swizzled scales.
+  const bool enabled = transformer_engine::getenv<bool>("NVTE_ENABLE_CUTEDSL_BACKEND", true);
+  return enabled ? alignment : std::nullopt;
 }
 
 bool NVFP4Quantizer::is_eligible_for_rht_cast_fusion(const std::vector<size_t>& shape,
@@ -1983,10 +1994,12 @@ bool NVFP4Quantizer::is_eligible_for_2d_swizzle_fusion(const std::vector<size_t>
 }
 
 bool NVFP4Quantizer::emits_gemm_swizzled_scales(const std::vector<size_t>& shape) const {
-  return meets_alignment(shape, gemm_swizzled_scales_alignment(
-                                    optimize_for_gemm, with_rht, with_2d_quantization,
-                                    row_scaled_nvfp4, nvfp4_4over6_mode != kNVTENVFP44Over6Disabled,
-                                    transformer_engine::cuda::sm_arch(), std::nullopt));
+  return meets_alignment(
+      shape, gemm_swizzled_scales_alignment(
+                 optimize_for_gemm, with_rht, with_2d_quantization, row_scaled_nvfp4,
+                 nvfp4_4over6_mode != kNVTENVFP44Over6Disabled, transformer_engine::cuda::sm_arch(),
+                 std::nullopt, scale_dtype, !disable_second_level_scale, rowwise_usage,
+                 stochastic_rounding));
 }
 
 std::pair<TensorWrapper, py::object> NVFP4Quantizer::create_tensor(
@@ -2697,7 +2710,15 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
     // Generate RNG state for rowwise quantization
     at::PhiloxCudaState philox_args = init_philox_state(gen, rng_elts_per_thread);
     rng_state = torch::empty({2}, opts);
-    philox_unpack(philox_args, static_cast<int64_t*>(rng_state.data_ptr()));
+    if (this->with_rht) {
+      philox_unpack(philox_args, static_cast<int64_t*>(rng_state.data_ptr()));
+    } else {
+      // nvte_quantize unpacks the state into rng_state only for a kernel that reads it there.
+      quant_config.set_philox_state({philox_args.captured_, philox_args.seed_.ptr,
+                                     philox_args.seed_.val, philox_args.offset_.ptr,
+                                     philox_args.offset_.val,
+                                     static_cast<uint32_t>(philox_args.offset_intragraph_)});
+    }
     te_rng_state = makeTransformerEngineTensor(rng_state);
     quant_config.set_rng_state(te_rng_state.data());
 

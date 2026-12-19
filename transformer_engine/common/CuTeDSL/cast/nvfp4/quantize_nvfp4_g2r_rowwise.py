@@ -26,8 +26,12 @@ from transformer_engine.common.CuTeDSL.utils_nvfp4 import (
     compute_global_encode_sf,
     load_rows,
     pack_row_block,
+    philox_seed_and_offset,
+    PhiloxState,
+    quad_transposed_tv,
     row_major,
     thread_tile,
+    transpose_quad_bytes,
     with_int32_row_stride,
 )
 from transformer_engine.common.CuTeDSL.philox_rng import (
@@ -54,7 +58,8 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
     per row in flight while the next tile is prefetched into L2. The per-block coefficient
     depends only on the block's scale byte, so its IEEE divide is evaluated once per CTA into a
     shared-memory table indexed by that byte. Stochastic rounding draws Philox once per block
-    (philox_rng.make_block_philox_fold).
+    (philox_rng.make_block_philox_fold). With GEMM-swizzled scales a lane quad transposes its
+    4x4 scale bytes, so that each lane stores one row's four scales as one word.
     """
 
     # One thread per non-negative E4M3 scale byte: each fills that byte's coefficient-table entry.
@@ -112,8 +117,8 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
             and mO_row.iterator.toint() % 8 == 0
         )
         if cutlass.const_expr(cfg.USE_STOCHASTIC_ROUNDING):
-            # SR addresses rows with 32-bit strides (see kernel), so every element offset must
-            # fit in an Int32; larger inputs go to the g2s kernel.
+            # SR with compact scales addresses rows with 32-bit strides (see kernel), so every
+            # element offset must fit in an Int32; larger SR inputs go to the g2s kernel.
             eligible = eligible and Int64(M) * K < 2**31
         return eligible
 
@@ -131,7 +136,7 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
         mAmaxRow: cute.Tensor,
         mAmaxCol: Optional[cute.Tensor],  # Unused, kept for API compatibility
         mNoop: cute.Pointer,
-        mRngState: Optional[cute.Tensor],
+        mRngState: Optional[PhiloxState],
         stream: CUstream,
     ):
         if cutlass.const_expr(CUTEDSL_DEBUG_LOGGING):
@@ -184,19 +189,21 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
         mS_row: cute.Tensor,
         mAmaxRow: cute.Tensor,
         mNoop: cute.Pointer,
-        mRngState: Optional[cute.Tensor],
+        mRngState: Optional[PhiloxState],
         NUM_TILES: cutlass.Constexpr,
     ):
         """Device entry for the rowwise-only register kernel."""
         STOCHASTIC = self.cfg.USE_STOCHASTIC_ROUNDING
+        SWIZZLED = self.cfg.WITH_GEMM_SWIZZLED_SCALES
         BLOCK = NVFP4_BLOCK_SCALING_SIZE
         ROWS = self._VAL[0]  # a thread's rows in a tile, one 32-byte load each
         tidx, _, _ = cute.arch.thread_idx()
         bidx, bidy, _ = cute.arch.block_idx()
-        if cutlass.const_expr(STOCHASTIC):
+        if cutlass.const_expr(STOCHASTIC and not SWIZZLED):
             # SR is issue-bound, and 32-bit row strides address rows in fewer instructions than
             # CuTe's 64-bit layout math; they need the size limit in eligible_to_dispatch. Rows
             # start on a whole block.
+            # GEMM-swizzled scales skip the views, which can spill next to the quad transpose.
             mX = with_int32_row_stride(mX, BLOCK)
             mO_row = with_int32_row_stride(mO_row, BLOCK)
             mS_row = with_int32_row_stride(mS_row)
@@ -208,6 +215,11 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
         blk_tiler, tv_blk = cute.make_layout_tv(
             row_major(self._THR), row_major((self._VAL[0], self._VAL[1] // BLOCK))
         )
+        # GEMM-swizzled scales leave four bytes of a row at a time, through the block layout's
+        # quad transpose.
+        if cutlass.const_expr(SWIZZLED):
+            quad_tiler, tv_quad = quad_transposed_tv(self._THR)
+            quad_atom = cute.make_copy_atom(cute.nvgpu.CopyR2GOp(), Uint8, num_bits_per_copy=32)
         mO_blk = cute.recast_tensor(mO_row, Int64)
         mS_blk = cute.recast_tensor(mS_row, Uint8)
         cX = cute.make_identity_tensor(mX.shape)
@@ -238,8 +250,7 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
         rng_seed = Uint64(0)
         rng_offset = Uint64(0)
         if cutlass.const_expr(STOCHASTIC):
-            rng_seed = Uint64(mRngState[0])
-            rng_offset = Uint64(mRngState[1])
+            rng_seed, rng_offset = philox_seed_and_offset(mRngState)
 
         # TODO(tdophung): load through the read-only path too once
         # https://github.com/NVIDIA/cutlass/issues/3726 is fixed.
@@ -301,6 +312,13 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
                 codes = [block_scale_code(v[i], S_enc_div6) for i in range(ROWS)]
                 if cutlass.const_expr(t == 0):
                     cute.arch.sync_threads()  # the coefficient table is read only from here on
+                if cutlass.const_expr(SWIZZLED):
+                    # Stored before the blocks pack, so that the word is not held across them.
+                    rS_quad = cute.make_rmem_tensor(ROWS, Uint8)
+                    cute.recast_tensor(rS_quad, Uint32)[0] = transpose_quad_bytes(codes, tidx)
+                    if in_bounds:
+                        gS_quad = thread_tile(mS_blk, quad_tiler, tv_quad, tiles[t], tidx)
+                        cute.copy(quad_atom, rS_quad, gS_quad)
 
                 rO = cute.make_rmem_tensor(ROWS, Int64)
                 rS = cute.make_rmem_tensor(ROWS, Uint8)
@@ -324,4 +342,5 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
                     gO = thread_tile(mO_blk, blk_tiler, tv_blk, tiles[t], tidx)
                     gS = thread_tile(mS_blk, blk_tiler, tv_blk, tiles[t], tidx)
                     cute.copy(payload_atom, rO, gO)
-                    cute.copy(scale_atom, rS, gS)
+                    if cutlass.const_expr(not SWIZZLED):
+                        cute.copy(scale_atom, rS, gS)

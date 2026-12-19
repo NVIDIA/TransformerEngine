@@ -24,6 +24,8 @@
 #include <transformer_engine/cast.h>
 #include <transformer_engine/activation.h>
 #include <transformer_engine/hadamard_transform.h>
+#include <transformer_engine/recipe.h>
+#include <transformer_engine/swizzle.h>
 #include "../test_common.h"
 #include "transformer_engine/transformer_engine.h"
 
@@ -838,6 +840,25 @@ void compare_rowwise_amax(Tensor &output, const std::vector<float> &ref_amax) {
     }
 }
 
+// One direction of a compact NVFP4 tensor's scales, swizzled for GEMM by
+// nvte_swizzle_scaling_factors, which takes one direction at a time.
+Tensor gemm_swizzled_scales(const Tensor& compact, const std::vector<size_t>& shape,
+                            const bool columnwise) {
+    const NVTETensorParam param = columnwise ? kNVTEColumnwiseScaleInv : kNVTERowwiseScaleInv;
+    const NVTEBasicTensor src = get_tensor_param(compact.data(), param);
+    const DType scale_type = static_cast<DType>(src.dtype);
+    Tensor compact_scales("compact_scales", shape, DType::kFloat4E2M1, !columnwise, columnwise,
+                          NVTE_NVFP4_1D_SCALING, scale_type);
+    Tensor swizzled("swizzled", shape, DType::kFloat4E2M1, !columnwise, columnwise,
+                    NVTE_NVFP4_1D_SCALING, scale_type);
+    swizzled.set_with_gemm_swizzled_scales(true);
+    NVTE_CHECK_CUDA(cudaMemcpy(get_tensor_param(compact_scales.data(), param).data_ptr,
+                               src.data_ptr, bytes(src.shape, scale_type),
+                               cudaMemcpyDeviceToDevice));
+    nvte_swizzle_scaling_factors(compact_scales.data(), swizzled.data(), 0);
+    return swizzled;
+}
+
 template <typename InputType, typename ScaleType = fp8e4m3>
 void performTest(float (*OP)(const float),
                  const std::vector<size_t>& shape,
@@ -1126,6 +1147,115 @@ void performTest(float (*OP)(const float),
     }
 
     compare_rowwise_amax(output, ref_amax);
+
+    // An output with GEMM-swizzled scales gets the compact output's data, and its scales swizzled
+    // by nvte_swizzle_scaling_factors. Multiples of 128 fill whole 128x4 scale tiles.
+    if (!use_4over6 && !row_scaled_nvfp4 && !is_2d_quantization && rows % 128 == 0 &&
+        cols % 128 == 0) {
+        Tensor swizzled("swizzled", shape, otype, rowwise, columnwise, NVTE_NVFP4_1D_SCALING,
+                        scale_type);
+        swizzled.set_with_gemm_swizzled_scales(true);
+        swizzled.cpu_rowwise_amax_ptr<float>()[0] = ref_amax[0];
+        swizzled.cpu_columnwise_amax_ptr<float>()[0] = ref_amax[0];
+        swizzled.from_cpu();
+        nvte_quantize(input.data(), swizzled.data(), quant_config, 0);
+        swizzled.to_cpu();
+        Tensor ref = gemm_swizzled_scales(output, shape, /*columnwise=*/false);
+        Tensor ref_t = gemm_swizzled_scales(output, shape, /*columnwise=*/true);
+        compare_nvfp4_tensors("swizzled_scales_data", swizzled.rowwise_cpu_dptr<fp4e2m1>(),
+                              output.rowwise_cpu_dptr<fp4e2m1>(), static_cast<int>(rows),
+                              static_cast<int>(cols), /*atol=*/0.0, /*rtol=*/0.0);
+        compare_nvfp4_tensors("swizzled_scales_data_t", swizzled.columnwise_cpu_dptr<fp4e2m1>(),
+                              output.columnwise_cpu_dptr<fp4e2m1>(), static_cast<int>(cols),
+                              static_cast<int>(rows), /*atol=*/0.0, /*rtol=*/0.0);
+        compareResults("swizzled_scales", swizzled.rowwise_cpu_scale_inv_ptr<uint8_t>(),
+                       ref.rowwise_cpu_scale_inv_ptr<uint8_t>(),
+                       product(swizzled.rowwise_scale_inv_shape()));
+        compareResults("swizzled_scales_t", swizzled.columnwise_cpu_scale_inv_ptr<uint8_t>(),
+                       ref_t.columnwise_cpu_scale_inv_ptr<uint8_t>(),
+                       product(swizzled.columnwise_scale_inv_shape()));
+    }
+
+    // Stochastic rounding takes its seed and offset from kNVTEQuantizationConfigPhiloxState, when
+    // set, in place of the RNG state tensor: by value, or read from device memory as under CUDA
+    // graph capture. The tensor is then filled only for a kernel that reads it.
+    if (!use_4over6 && !row_scaled_nvfp4) {
+        Tensor zero_rng_state("zero_rng_state", std::vector<size_t>{2}, DType::kInt64);
+        Tensor offset("offset", std::vector<size_t>{1}, DType::kInt64);
+        offset.rowwise_cpu_dptr<int64_t>()[0] = 257;
+        offset.from_cpu();
+        const auto sr_data = [&](const Tensor &rng, const NVTEPhiloxState *philox_state) {
+            QuantizationConfigWrapper sr_config;
+            sr_config.set_stochastic_rounding(true);
+            sr_config.set_rng_state(rng.data());
+            sr_config.set_nvfp4_2d_quantization(is_2d_quantization);
+            if (philox_state != nullptr) {
+                sr_config.set_philox_state(*philox_state);
+            }
+            nvte_quantize(input.data(), output.data(), sr_config, 0);
+            output.to_cpu();
+            const auto *data =
+                reinterpret_cast<const uint8_t *>(output.rowwise_cpu_dptr<fp4e2m1>());
+            const auto *data_t =
+                reinterpret_cast<const uint8_t *>(output.columnwise_cpu_dptr<fp4e2m1>());
+            std::vector<uint8_t> bytes(data, data + rows * cols / 2);
+            bytes.insert(bytes.end(), data_t, data_t + rows * cols / 2);
+            return bytes;
+        };
+        const std::vector<uint8_t> from_tensor = sr_data(rng_state, nullptr);  // {123, 321}
+        NVTEPhiloxState by_value{};
+        by_value.seed_val = 123;
+        by_value.offset_val = 321;
+        NVTEPhiloxState captured{};
+        captured.captured = true;
+        captured.seed_ptr = static_cast<int64_t *>(rng_state.rowwise_dptr());
+        captured.offset_ptr = static_cast<int64_t *>(offset.rowwise_dptr());
+        captured.offset_intragraph = 64;
+        EXPECT_EQ(sr_data(zero_rng_state, &by_value), from_tensor);
+        EXPECT_EQ(sr_data(zero_rng_state, &captured), from_tensor);
+        by_value.seed_val = 124;
+        EXPECT_NE(sr_data(zero_rng_state, &by_value), from_tensor) << "the seed is not used";
+    }
+
+    // nvte_compute_amax replaces the output's amaxes, here the golden amax, with the amax of the
+    // input's elements [begin, end), or leaves them under the noop flag. The two elements at each
+    // end are made the largest, each larger than those it encloses, so each range's amax is one of
+    // them: a range that starts or ends inside a vector must read its elements there and no
+    // others. Each call must leave the next one a clean start.
+    if (!row_scaled_nvfp4) {
+        InputType *input_vals = input.rowwise_cpu_dptr<InputType>();
+        const size_t numel = rows * cols;
+        input_vals[0] = static_cast<InputType>(1024.0f);
+        input_vals[1] = static_cast<InputType>(256.0f);
+        input_vals[numel - 2] = static_cast<InputType>(128.0f);
+        input_vals[numel - 1] = static_cast<InputType>(512.0f);
+        input.from_cpu();
+        Tensor noop("noop", std::vector<size_t>{1}, DType::kFloat32);
+        noop.rowwise_cpu_dptr<float>()[0] = 1.0f;
+        noop.from_cpu();
+        QuantizationConfigWrapper noop_config;
+        noop_config.set_noop_tensor(noop.data());
+        const std::tuple<size_t, size_t, bool, float> element_ranges[] = {
+            {0, numel, false, 1024.0f},
+            {1, numel, false, 512.0f},
+            {0, numel, true, 512.0f},  // noop: the amaxes stay those of the range before
+            {0, 0, false, 0.0f},
+            {1, numel - 1, false, 256.0f},
+            {2, numel - 1, false, 128.0f}};
+        for (const auto &[begin, end, skip, expected_amax] : element_ranges) {
+            TensorWrapper elements(static_cast<InputType *>(input.rowwise_dptr()) + begin,
+                                   std::vector<size_t>{end - begin}, input.dtype());
+            nvte_compute_amax_with_config(elements.data(), output.data(),
+                                          skip ? static_cast<NVTEQuantizationConfig>(noop_config)
+                                               : nullptr,
+                                          0);
+            output.to_cpu();
+            EXPECT_EQ(output.cpu_rowwise_amax_ptr<float>()[0], expected_amax)
+                << "elements [" << begin << ", " << end << ")" << (skip ? " under noop" : "");
+            EXPECT_EQ(output.cpu_columnwise_amax_ptr<float>()[0], expected_amax)
+                << "elements [" << begin << ", " << end << ")" << (skip ? " under noop" : "");
+        }
+    }
 }
 
 // Columnwise-only 2D NVFP4 must match the columnwise half of both-directions output
