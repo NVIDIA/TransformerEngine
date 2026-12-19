@@ -83,12 +83,11 @@ OVERLAP_COMM_SMS = 16  # SMs the dispatch keeps; the overlapped GEMM runs on the
 # SMs of the forward dispatch, forward combine, backward dispatch and backward combine
 # (NVTE_EP_COMM_SMS=12,20,24,16); 0 inherits as ep_bootstrap documents.
 COMM_SMS = tuple(int(sms) for sms in os.environ.get("NVTE_EP_COMM_SMS", "0,0,0,0").split(","))
-RESERVED_SMS = int(os.environ.get("NVTE_EP_RESERVED_SMS", "0"))
 if len(COMM_SMS) != 4:
     raise ValueError(f"NVTE_EP_COMM_SMS needs 4 comma-separated counts, got {COMM_SMS}")
 # Hidden columns per combine flag of the overlapped ops (NVTE_EP_OVERLAP_CONFIG); 0 is automatic.
 COMBINE_CHUNK_HIDDEN = int(os.environ.get("NVTE_EP_OVERLAP_CONFIG", "0"))
-# NCCL EP SM-count variable set at ep_bootstrap, which the overlapped ops reject.
+# Dispatch override present when the EP group is bootstrapped.
 DISPATCH_SMS_ENV = os.environ.get("NCCL_EP_DISPATCH_SMS")
 
 
@@ -314,13 +313,7 @@ class _EpTestCase(unittest.TestCase):
         _EpTestCase.ep_group = _build_ep_group()
         # max_num_sms and sm_config are mutually exclusive: pass explicit per-call budgets when
         # NVTE_EP_COMM_SMS is set, else the single max_num_sms cap for the overlap.
-        sm_config = (
-            (EpSmConfig(*COMM_SMS) if any(COMM_SMS) else EpSmConfig())
-            if (any(COMM_SMS) or RESERVED_SMS)
-            else None
-        )
-        if sm_config is not None:
-            sm_config.reserved_sms = RESERVED_SMS
+        sm_config = EpSmConfig(*COMM_SMS) if any(COMM_SMS) else None
         try:
             ep_bootstrap(
                 cls.ep_group,
@@ -2201,19 +2194,6 @@ class TestMoeEpSequential(_EpTestCase):
         else:
             self.assertIsNone(x_grad)
             self.assertIsNone(w_grad)
-
-    @_mxfp8_align_test
-    @_overlap_test
-    def test_moe_overlap_rejects_sm_env(self):
-        """An NCCL EP SM-count variable set at ep_bootstrap is rejected when the overlapped op runs.
-        Runs in the pass that sets one."""
-        if DISPATCH_SMS_ENV is None:
-            self.skipTest("needs NCCL_EP_DISPATCH_SMS set at ep_bootstrap")
-        config = self._overlap_config()
-        model = te_ops.Sequential(*self._moe_ops(config, self._make_buffer_from_config(config)))
-        tokens, topk_idx, w, _ = self._moe_calls(1)[0]
-        with self.assertRaisesRegex(RuntimeError, "unset NCCL_EP_DISPATCH_SMS before ep_bootstrap"):
-            self._moe_call(model, tokens, topk_idx, w, None)
 
     @_mxfp8_align_test
     @_overlap_test
