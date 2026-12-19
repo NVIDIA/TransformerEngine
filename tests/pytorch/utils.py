@@ -285,26 +285,41 @@ def compare_and_assert(a, b, name_a, name_b, atol, rtol, rmse_tol, is_fp8):
         logging.debug(f"{name_a} vs {name_b}: both are None")
         return
 
+    assert (
+        a is not None and b is not None
+    ), f"{name_a} vs {name_b}: expected two tensors or two Nones, got {type(a)} and {type(b)}"
+
     if not is_fp8:
         torch.testing.assert_close(a, b, atol=atol, rtol=rtol)
         return
 
+    assert a.shape == b.shape, f"{name_a} vs {name_b}: shape mismatch {a.shape} vs {b.shape}"
+
     try:
-        if a.dtype != b.dtype:
-            a = a.to(b.dtype)
-        torch.testing.assert_close(a, b, atol=atol, rtol=rtol)
+        a_close = a.to(b.dtype) if a.dtype != b.dtype else a
+        torch.testing.assert_close(a_close, b, atol=atol, rtol=rtol)
     except Exception as e:
         logging.debug(e)
 
-    rmse = torch.sqrt((a - b).square().mean()).item()
+    if a.numel() == 0:
+        return
+
+    a_fp32 = a.float()
+    b_fp32 = b.float()
+    assert (
+        torch.isfinite(a_fp32).all() and torch.isfinite(b_fp32).all()
+    ), f"{name_a} vs {name_b}: non-finite values detected"
+
+    rmse = torch.sqrt((a_fp32 - b_fp32).square().mean()).item()
     logging.debug(name_a + " vs " + name_b + " RMSE: {:.6f}".format(rmse))
-    rmse_range = max(a.max().item(), b.max().item()) - min(a.min().item(), b.min().item())
-    assert rmse < rmse_tol * rmse_range, (
+    rms_ref = torch.sqrt(b_fp32.square().mean()).item()
+    rmse_limit = max(rmse_tol * rms_ref, min(atol, 1e-5))
+    assert rmse <= rmse_limit, (
         name_a
         + " vs "
         + name_b
         + " RMSE {:.5f} is over tolerance {:.5f} ({:.5f} * {:.5f})".format(
-            rmse, rmse_tol * rmse_range, rmse_tol, rmse_range
+            rmse, rmse_limit, rmse_tol, rms_ref
         )
     )
 
