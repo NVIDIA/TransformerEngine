@@ -93,11 +93,11 @@ gc.disable()
 class Utils:
     # Tensor used for simulating long-running GPU work in long_job()
     tensor1 = torch.randn((1024, 1024), device="cuda", dtype=torch.bfloat16)
-    # Test tensor dimensions: _B x _S x _D = 128 x 512 x 256 = 16,777,216 elements
-    # This exceeds the 256K element threshold for offloading (cpu_offload.py line 443).
-    # For quantized tensors, scale_inv tensors (~524K elements for block scaling) also exceed threshold.
+    # Test tensor dimensions: _B x _S x _D = 128 x 1024 x 256 = 33,554,432 elements
+    # This exceeds the 256K element threshold for offloading.
+    # Quantized tensor scales (~262K elements for FP8 block scaling) also exceed threshold.
     _B = 128
-    _S = 512
+    _S = 1024
     _H = 4
     _D = 256
 
