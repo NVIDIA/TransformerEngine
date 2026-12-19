@@ -1545,6 +1545,7 @@ def _layernorm_mlp_backward_impl(
         # --------------------------------------------------
 
         fc2_wgrad = None
+        delayed_fc2 = None
         if args.fc2_weight_requires_grad:
             # Prepare grad output tensor
             # Note: Synchronize tensor-parallel communication and
@@ -1638,7 +1639,7 @@ def _layernorm_mlp_backward_impl(
 
             # Choose whether to call wgrad GEMM now or delay
             if args.wgrad_store is not None and args.wgrad_store.delay_wgrad_compute():
-                args.wgrad_store.put([act_out, grad_output], fc2_wgrad_gemm)
+                delayed_fc2 = ([act_out, grad_output], fc2_wgrad_gemm)
             else:
 
                 # Call wgrad GEMM now
@@ -1862,6 +1863,7 @@ def _layernorm_mlp_backward_impl(
         # FC1 WGRAD
         # --------------------------------------------------
         fc1_wgrad = None
+        delayed_fc1 = None
         if args.fc1_weight_requires_grad:
 
             # Prepare input tensor
@@ -1944,7 +1946,7 @@ def _layernorm_mlp_backward_impl(
                         "Delayed weight grad computation is not supported "
                         "with Userbuffers (tensor-parallel communication overlapping)"
                     )
-                args.wgrad_store.put([ln_out_total, dact], fc1_wgrad_gemm)
+                delayed_fc1 = ([ln_out_total, dact], fc1_wgrad_gemm)
                 if fuse_gemm_and_bias_fc1_wgrad:
                     fc1_bias_grad = None
             else:
@@ -1969,6 +1971,17 @@ def _layernorm_mlp_backward_impl(
                     fc1_dgrad = ub_obj_fc1_wgrad.get_buffer(
                         local_chunk=True, shape=fc1_dgrad_shape
                     ).clone()
+
+        if delayed_fc2 is not None or delayed_fc1 is not None:
+            fc2_inputs, fc2_fn = delayed_fc2 if delayed_fc2 is not None else (None, None)
+            fc1_inputs, fc1_fn = delayed_fc1 if delayed_fc1 is not None else (None, None)
+
+            def mlp_wgrad_gemm(fc2_args, fc1_args):
+                fc2_out = fc2_fn(*fc2_args) if fc2_fn is not None else (None, None)
+                fc1_out = fc1_fn(*fc1_args) if fc1_fn is not None else (None, None)
+                return fc2_out[0], fc2_out[1], fc1_out[0], fc1_out[1]
+
+            args.wgrad_store.put([fc2_inputs, fc1_inputs], mlp_wgrad_gemm)
 
         # --------------------------------------------------
         # Finished FC1 WGRAD...
@@ -3617,9 +3630,10 @@ class LayerNormMLP(TransformerEngineBaseModule):
         """Execute delayed weight-gradient GEMMs and accumulate their contributions."""
         if not self.need_backward_dw():
             return
+        if self.wgrad_store.context is None or self.wgrad_store.context.empty():
+            return
         with get_nvtx_range_context("_LayerNormMLP_wgrad"):
-            (fc2_wgrad, fc2_bias_grad_, *_), _ = self.wgrad_store.pop()
-            (fc1_wgrad, fc1_bias_grad, *_), _ = self.wgrad_store.pop()
+            (fc2_wgrad, fc2_bias_grad_, fc1_wgrad, fc1_bias_grad), _ = self.wgrad_store.pop()
             if self.use_bias:
                 # Unfused bias gradients are already returned by the main backward.
                 for bias, bgrad in (
@@ -3634,11 +3648,12 @@ class LayerNormMLP(TransformerEngineBaseModule):
                             bias.grad.add_(bgrad)
             if not self.fuse_wgrad_accumulation:
                 for weight, wgrad in ((self.fc2_weight, fc2_wgrad), (self.fc1_weight, fc1_wgrad)):
-                    wgrad = wgrad.to(weight.dtype)
-                    if weight.grad is None:
-                        weight.grad = wgrad
-                    else:
-                        weight.grad.add_(wgrad)
+                    if wgrad is not None:
+                        wgrad = wgrad.to(weight.dtype)
+                        if weight.grad is None:
+                            weight.grad = wgrad
+                        else:
+                            weight.grad.add_(wgrad)
             del fc2_bias_grad_
             del fc2_wgrad
             del fc1_wgrad
