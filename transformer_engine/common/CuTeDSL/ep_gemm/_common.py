@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 import tvm_ffi
 
 from ... import _cudnn_frontend_at_least
-from ..utils import MXFP8_1D_SCALING, device_compute_capability, tvm_ffi_function
+from ..utils import INT64, MXFP8_1D_SCALING, device_compute_capability, tvm_ffi_function
 
 logger = logging.getLogger(__name__)
 
@@ -205,12 +205,24 @@ def blockscaled_kwargs(num_experts):
     }
 
 
-def tail_fakes(rows, experts, ws_bytes):
-    """Fake int64 row ends, alpha, prob and workspace operands shared by every launch."""
+def row_ends_fake(experts, row_ends_dtype):
+    """Fake per-expert row ends of row_ends_dtype (NVTEDType): int64 16-byte aligned, or int32 at
+    the element alignment, so that any int32 buffer of the expert token offsets works (its row ends
+    start at its second entry)."""
+    import cutlass  # pylint: disable=import-outside-toplevel
+
+    if row_ends_dtype == INT64:
+        return fake_tensor(cutlass.Int64, (experts,), (0,), 16)
+    return fake_tensor(cutlass.Int32, (experts,), (0,), 4)
+
+
+def tail_fakes(rows, experts, ws_bytes, row_ends_dtype=INT64):
+    """Fake row ends (int64 or int32), alpha, prob and workspace operands shared by every
+    launch."""
     import cutlass  # pylint: disable=import-outside-toplevel
 
     return (
-        fake_tensor(cutlass.Int64, (experts,), (0,), 16),
+        row_ends_fake(experts, row_ends_dtype),
         fake_tensor(cutlass.Float32, (experts,), (0,), 16),
         fake_tensor(cutlass.Float32, (rows,), (0,), 16),
         fake_tensor(cutlass.Uint8, (ws_bytes,), (0,), 128),
