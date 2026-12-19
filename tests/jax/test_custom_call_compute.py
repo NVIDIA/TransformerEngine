@@ -2044,6 +2044,107 @@ class TestGroupedDense:
         assert_allclose(prim_dbias, ref_dbias, dtype=dtype)
 
 
+def test_grouped_gemm_v1_tail_padding(monkeypatch):
+    """V1 grouped GEMM handles sum(group_sizes) < buffer capacity and zeroes tail rows."""
+    gemm_module = importlib.import_module("transformer_engine.jax.cpp_extensions.gemm")
+    monkeypatch.setattr(
+        gemm_module,
+        "is_v2_grouped_gemm_supported",
+        lambda *args, **kwargs: (False, "force V1 grouped GEMM"),
+    )
+
+    dtype = jnp.bfloat16
+    group_sizes = jnp.array([32, 0, 64, 32], dtype=jnp.int32)
+    active_rows = int(group_sizes.sum())
+    tail_rows = 64
+    padded_rows = active_rows + tail_rows
+    n_groups, k, n = 4, 128, 64
+
+    keys = jax.random.split(jax.random.PRNGKey(0), 4)
+    lhs_active = jax.random.uniform(keys[0], (active_rows, k), dtype=dtype)
+    lhs_padded = jnp.concatenate([lhs_active, jnp.full((tail_rows, k), 3.0, dtype=dtype)], axis=0)
+    rhs = jax.random.uniform(keys[1], (n_groups, k, n), dtype=dtype)
+
+    # LHS-ragged (!is_rhs_ragged): sum(group_sizes) < m.
+    lhs_tensor = GroupedNoScaleTensor(
+        data=lhs_padded,
+        amax=None,
+        first_dims=group_sizes,
+        last_dims=None,
+        original_shape=lhs_padded.shape,
+    )
+    rhs_tensor = GroupedNoScaleTensor(
+        data=rhs, amax=None, first_dims=None, last_dims=None, original_shape=rhs.shape
+    )
+    fwd_out = jit(tex.grouped_gemm, static_argnames=("contracting_dims",))(
+        lhs_tensor, rhs_tensor, contracting_dims=((1,), (1,))
+    )
+    assert fwd_out.shape == (padded_rows, n)
+
+    splits = jnp.cumulative_sum(group_sizes)[:-1]
+    lhs_groups = jnp.split(lhs_active, splits, axis=0)
+    out_groups = jnp.split(fwd_out[:active_rows], splits, axis=0)
+    for i in range(n_groups):
+        ref_i = jax.lax.dot_general(
+            lhs_groups[i], rhs[i], (((1,), (0,)), ((), ())), precision=jax.lax.Precision.HIGHEST
+        )
+        assert_allclose(out_groups[i], ref_i, dtype=dtype)
+    np.testing.assert_array_equal(np.asarray(fwd_out[active_rows:], dtype=np.float32), 0.0)
+
+    # RHS-ragged wgrad (is_rhs_ragged): sum(group_sizes) < k, non-zero tail rows ignored.
+    grad_active = jax.random.uniform(keys[2], (active_rows, n), dtype=dtype)
+    grad_padded = jnp.concatenate([grad_active, jnp.full((tail_rows, n), 5.0, dtype=dtype)], axis=0)
+    grad_tensor = GroupedNoScaleTensor(
+        data=grad_padded,
+        amax=None,
+        first_dims=group_sizes,
+        last_dims=None,
+        original_shape=grad_padded.shape,
+    )
+    wgrad_out = jit(tex.grouped_gemm, static_argnames=("contracting_dims",))(
+        lhs_tensor, grad_tensor, contracting_dims=((0,), (0,))
+    )
+    assert wgrad_out.shape == (n_groups, k, n)
+
+    grad_groups = jnp.split(grad_active, splits, axis=0)
+    for i in range(n_groups):
+        if int(group_sizes[i]) == 0:
+            np.testing.assert_array_equal(np.asarray(wgrad_out[i], dtype=np.float32), 0.0)
+        else:
+            ref_wgrad_i = jax.lax.dot_general(
+                lhs_groups[i],
+                grad_groups[i],
+                (((0,), (0,)), ((), ())),
+                precision=jax.lax.Precision.HIGHEST,
+            )
+            assert_allclose(wgrad_out[i], ref_wgrad_i, dtype=dtype)
+
+    # All-zero padded groups: both LHS-ragged fwd and RHS-ragged wgrad must return exact zeros.
+    zero_sizes = jnp.zeros((n_groups,), dtype=jnp.int32)
+    lhs_all_pad = GroupedNoScaleTensor(
+        data=lhs_padded,
+        amax=None,
+        first_dims=zero_sizes,
+        last_dims=None,
+        original_shape=lhs_padded.shape,
+    )
+    grad_all_pad = GroupedNoScaleTensor(
+        data=grad_padded,
+        amax=None,
+        first_dims=zero_sizes,
+        last_dims=None,
+        original_shape=grad_padded.shape,
+    )
+    fwd_all_zero = jit(tex.grouped_gemm, static_argnames=("contracting_dims",))(
+        lhs_all_pad, rhs_tensor, contracting_dims=((1,), (1,))
+    )
+    np.testing.assert_array_equal(np.asarray(fwd_all_zero, dtype=np.float32), 0.0)
+    wgrad_all_zero = jit(tex.grouped_gemm, static_argnames=("contracting_dims",))(
+        lhs_all_pad, grad_all_pad, contracting_dims=((0,), (0,))
+    )
+    np.testing.assert_array_equal(np.asarray(wgrad_all_zero, dtype=np.float32), 0.0)
+
+
 class TestDebugInspectFFI:
 
     @pytest_parametrize_wrapper("shape", [(256, 128)])

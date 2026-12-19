@@ -34,8 +34,11 @@ __device__ __constant__ float one_device;
 __device__ __constant__ float zero_device;
 
 inline float *GetScalarOne() {
-  static std::once_flag init_flag;
-  std::call_once(init_flag, []() {
+  const int num_devices = transformer_engine::cuda::num_devices();
+  const int device_id = transformer_engine::cuda::current_device();
+  NVTE_CHECK(0 <= device_id && device_id < num_devices, "Invalid CUDA device ID ", device_id);
+  static std::vector<std::once_flag> init_flags(num_devices);
+  std::call_once(init_flags[device_id], []() {
     float one = 1.0f;
     NVTE_CHECK_CUDA(cudaMemcpyToSymbol(one_device, &one, sizeof(float)));
   });
@@ -46,8 +49,11 @@ inline float *GetScalarOne() {
 }
 
 inline float *GetScalarZero() {
-  static std::once_flag init_flag;
-  std::call_once(init_flag, []() {
+  const int num_devices = transformer_engine::cuda::num_devices();
+  const int device_id = transformer_engine::cuda::current_device();
+  NVTE_CHECK(0 <= device_id && device_id < num_devices, "Invalid CUDA device ID ", device_id);
+  static std::vector<std::once_flag> init_flags(num_devices);
+  std::call_once(init_flags[device_id], []() {
     float zero = 0.0f;
     NVTE_CHECK_CUDA(cudaMemcpyToSymbol(zero_device, &zero, sizeof(float)));
   });
