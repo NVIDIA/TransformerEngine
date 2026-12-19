@@ -90,6 +90,15 @@ import gc
 gc.disable()
 
 
+@pytest.fixture
+def graphed_callables():
+    """Release captured graph state even when a numerical assertion fails."""
+    callables = []
+    yield callables
+    for callable_ in callables:
+        callable_.reset()
+
+
 class Utils:
     # Tensor used for simulating long-running GPU work in long_job()
     tensor1 = torch.randn((1024, 1024), device="cuda", dtype=torch.bfloat16)
@@ -746,6 +755,7 @@ class TestTELayers:
         use_cuda_graphs,
         backend,
         retain_pinned_cpu_buffers,
+        graphed_callables,
     ):
         skip_unsupported_backward_override(layer_type, recipe, backward_override)
         if recipe is not None:
@@ -839,6 +849,7 @@ class TestTELayers:
                 enabled=recipe is not None,
                 recipe=recipe,
             )
+            graphed_callables.append(callable_offload)
 
         # warm up (for example to compute sf for delayed scaling)
         for _ in range(4):
