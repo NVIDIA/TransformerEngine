@@ -73,6 +73,37 @@ def device_compute_capability(device_id: Optional[int] = None) -> tuple:
 
 
 @functools.lru_cache(maxsize=None)
+def device_smem_per_cta(ctas_per_sm: int) -> int:
+    """Dynamic SMEM per CTA that fits at most ``ctas_per_sm`` CTAs on an SM of the current device.
+
+    CUDA has no API to cap CTAs per SM, but launching with ``smem=`` set to this does it
+    indirectly: at most ``ctas_per_sm`` CTAs then reside on an SM. Never pass less than the
+    kernel's own SMEM, or the launch fails."""
+    # pylint: disable=c-extension-no-member
+    from cuda.bindings import runtime as cudart  # pylint: disable=no-name-in-module
+
+    def check(result):
+        err, value = result
+        if err != cudart.cudaError_t.cudaSuccess:
+            raise RuntimeError(f"CUDA runtime error {err}")
+        return value
+
+    device = check(cudart.cudaGetDevice())
+    attr = cudart.cudaDeviceAttr
+    # SMEM an SM can give its resident CTAs.
+    per_sm = check(
+        cudart.cudaDeviceGetAttribute(attr.cudaDevAttrMaxSharedMemoryPerMultiprocessor, device)
+    )
+    # SMEM the system reserves for each CTA on top of its request.
+    reserved_per_cta = check(
+        cudart.cudaDeviceGetAttribute(attr.cudaDevAttrReservedSharedMemoryPerBlock, device)
+    )
+    # Each CTA then takes per_sm // ctas_per_sm, so no more than ctas_per_sm fit.
+    smem_request_per_cta = per_sm // ctas_per_sm - reserved_per_cta
+    return smem_request_per_cta
+
+
+@functools.lru_cache(maxsize=None)
 def device_sm_count() -> int:
     """SM count of the current device, which kernels size their grids against. Read when a
     kernel is compiled, so a compiled kernel assumes the SM count of the device it was compiled
