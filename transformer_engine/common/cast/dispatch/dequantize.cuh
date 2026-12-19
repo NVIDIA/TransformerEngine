@@ -23,6 +23,7 @@
 #include "../mxfp8/dequantize_mxfp8_cutedsl.cuh"
 #include "../mxfp8/group_dequantize_mxfp8.cuh"
 #include "../nvfp4/dequantize_nvfp4.cuh"
+#include "../nvfp4/group_dequantize_nvfp4.cuh"
 
 namespace transformer_engine {
 namespace dispatch {
@@ -90,6 +91,12 @@ inline void group_dequantize_helper(const GroupedTensor &input, GroupedTensor *o
     case NVTE_BLOCK_SCALING_2D: {
       query_workspace_or_launch_kernel(convertNVTETensor(workspace), 0, 1, [&](Tensor *) {
         fp8_blockwise::group_dequantize(&input, output, stream);
+      });
+      break;
+    }
+    case NVTE_NVFP4_1D_SCALING: {
+      query_workspace_or_launch_kernel(convertNVTETensor(workspace), 0, 1, [&](Tensor *) {
+        nvfp4::group_dequantize(&input, output, stream);
       });
       break;
     }
