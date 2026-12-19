@@ -3869,3 +3869,47 @@ def test_swizzle_scales_and_pack_ptrs_for_discrete_weights(
         swizzled_scales_buffer,
         expected_swizzled_scales_buffer,
     )
+
+
+@pytest.mark.parametrize("offsets_dtype", [torch.int64, torch.int32])
+def test_grouped_dbias_dscales_noncontiguous_dy(offsets_dtype):
+    from transformer_engine.pytorch.triton.grouped_dbias_dscales import (
+        compute_grouped_dbias,
+        compute_grouped_dbias_dscales,
+    )
+
+    torch.manual_seed(0)
+    total_tokens, hidden, num_groups = 512, 256, 4
+    offsets = torch.tensor([0, 100, 260, 400, total_tokens], device="cuda", dtype=offsets_dtype)
+    scales = torch.randn(total_tokens, device="cuda", dtype=torch.float32)
+    bias = torch.randn(num_groups, hidden, device="cuda", dtype=torch.bfloat16)
+
+    # Column-sliced 2D view: stride(0) == 512 != hidden, stride(1) == 1 (zero-copy path)
+    dy_slice = torch.randn(
+        total_tokens, hidden * 2, device="cuda", dtype=torch.bfloat16
+    )[:, :hidden]
+    # Transposed 2D view: stride(1) != 1 (fallback to contiguous)
+    dy_trans = torch.randn(hidden, total_tokens, device="cuda", dtype=torch.bfloat16).t()
+
+    for dy in (dy_slice, dy_trans):
+        ref_dbias = torch.zeros(num_groups, hidden, device="cuda", dtype=torch.float32)
+        ref_dbias_s = torch.zeros_like(ref_dbias)
+        ref_dscales = torch.zeros(total_tokens, device="cuda", dtype=torch.float32)
+        for g in range(num_groups):
+            s0, s1 = int(offsets[g]), int(offsets[g + 1])
+            d = dy[s0:s1].float()
+            ref_dbias[g] = d.sum(dim=0)
+            ref_dbias_s[g] = (d * scales[s0:s1, None]).sum(dim=0)
+            ref_dscales[s0:s1] = (d * bias[g][None, :].float()).sum(dim=1)
+
+        got_dbias = compute_grouped_dbias(dy, offsets, num_groups)
+        got_dbias_s, got_dscales = compute_grouped_dbias_dscales(dy, scales, bias, offsets)
+        torch.testing.assert_close(got_dbias, ref_dbias, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(got_dbias_s, ref_dbias_s, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(got_dscales, ref_dscales, atol=1e-4, rtol=1e-4)
+
+    noncontig_dbias = torch.zeros(
+        num_groups, hidden * 2, device="cuda", dtype=torch.float32
+    )[:, :hidden]
+    with pytest.raises(AssertionError, match="dbias must be contiguous"):
+        compute_grouped_dbias(dy_slice, offsets, num_groups, dbias=noncontig_dbias)
