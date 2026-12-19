@@ -3885,9 +3885,9 @@ def test_grouped_dbias_dscales_noncontiguous_dy(offsets_dtype):
     bias = torch.randn(num_groups, hidden, device="cuda", dtype=torch.bfloat16)
 
     # Column-sliced 2D view: stride(0) == 512 != hidden, stride(1) == 1 (zero-copy path)
-    dy_slice = torch.randn(
-        total_tokens, hidden * 2, device="cuda", dtype=torch.bfloat16
-    )[:, :hidden]
+    dy_slice = torch.randn(total_tokens, hidden * 2, device="cuda", dtype=torch.bfloat16)[
+        :, :hidden
+    ]
     # Transposed 2D view: stride(1) != 1 (fallback to contiguous)
     dy_trans = torch.randn(hidden, total_tokens, device="cuda", dtype=torch.bfloat16).t()
 
@@ -3908,8 +3908,8 @@ def test_grouped_dbias_dscales_noncontiguous_dy(offsets_dtype):
         torch.testing.assert_close(got_dbias_s, ref_dbias_s, atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(got_dscales, ref_dscales, atol=1e-4, rtol=1e-4)
 
-    noncontig_dbias = torch.zeros(
-        num_groups, hidden * 2, device="cuda", dtype=torch.float32
-    )[:, :hidden]
+    noncontig_dbias = torch.zeros(num_groups, hidden * 2, device="cuda", dtype=torch.float32)[
+        :, :hidden
+    ]
     with pytest.raises(AssertionError, match="dbias must be contiguous"):
         compute_grouped_dbias(dy_slice, offsets, num_groups, dbias=noncontig_dbias)
