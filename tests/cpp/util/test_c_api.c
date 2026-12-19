@@ -445,6 +445,7 @@ void call_every_c_api_function(void) {
   nvte_swap_first_dims(NULL, NULL, NULL);
   nvte_nvfp4_data_transpose(NULL, NULL, NULL);
   nvte_nvfp4_scale_transpose(NULL, NULL, 0, 0, NULL);
+  nvte_nvfp4_2d_multi_tensor_transpose(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL);
 
   /* utils.h */
   nvte_copy_host_to_device_via_kernel(NULL, NULL, 0, NULL);
