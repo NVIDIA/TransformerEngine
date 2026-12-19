@@ -474,7 +474,8 @@ def test_fa4_sm12x_varlen_gqa_backend_selection(
     [
         ((12, 0), (9, 27, 0), False),
         ((12, 0), (9, 28, 0), True),
-        ((12, 1), (9, 28, 0), False),
+        ((12, 1), (9, 27, 0), False),
+        ((12, 1), (9, 28, 0), True),
         ((8, 9), (9, 28, 0), False),
     ],
 )
