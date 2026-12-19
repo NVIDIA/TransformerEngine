@@ -62,7 +62,7 @@ Error_Type RHTAmaxCalculationFFI(cudaStream_t stream, Buffer_Type input_buf, Res
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
+NVTE_JAX_DEFINE_FFI_HANDLER(
     RHTAmaxCalculationHandler, RHTAmaxCalculationFFI,
     FFI::Bind()
         .Ctx<FFI_Stream_Type>()                          // stream
@@ -83,7 +83,7 @@ Error_Type RHTAmaxCalculationInitializeFFI(cudaStream_t stream, Buffer_Type inpu
                              flatten_axis);
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
+NVTE_JAX_DEFINE_FFI_HANDLER(
     RHTAmaxCalculationInitializeHandler, RHTAmaxCalculationInitializeFFI,
     FFI::Bind<FFI_Initialize>()
         .Ctx<FFI_Stream_Type>()                          // stream

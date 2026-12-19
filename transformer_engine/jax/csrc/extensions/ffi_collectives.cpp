@@ -93,12 +93,12 @@ Error_Type FfiRequestCliqueFFI(FfiCollectivesCtx coll, Span_Type<int64_t> replic
   return ffi_collectives::RequestClique(coll, groups, communication_id);
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(FfiRequestCliqueHandler, FfiRequestCliqueFFI,
-                              FFI::BindPrepare()
-                                  .Ctx<::xla::ffi::Extension<FfiCollectives>>()
-                                  .Attr<Span_Type<int64_t>>("replica_groups")
-                                  .Attr<int64_t>("group_size")
-                                  .Attr<int64_t>("communication_id"));
+NVTE_JAX_DEFINE_FFI_HANDLER(FfiRequestCliqueHandler, FfiRequestCliqueFFI,
+                            FFI::BindPrepare()
+                                .Ctx<::xla::ffi::Extension<FfiCollectives>>()
+                                .Attr<Span_Type<int64_t>>("replica_groups")
+                                .Attr<int64_t>("group_size")
+                                .Attr<int64_t>("communication_id"));
 
 }  // namespace jax
 }  // namespace transformer_engine

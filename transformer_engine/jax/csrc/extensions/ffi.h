@@ -7,9 +7,11 @@
 #include <transformer_engine/transformer_engine.h>
 #include <xla/ffi/api/ffi.h>
 
+#include <exception>
 #include <numeric>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include "common/util/logging.h"
 
@@ -49,6 +51,48 @@ Error_Type ffi_guard(const std::string& context, F&& f) {
   }
   return ffi_with_cuda_error_check();
 }
+
+namespace detail {
+
+template <auto Fn, typename Signature = decltype(Fn)>
+struct FfiSafeWrapper;
+
+template <auto Fn, typename... Args>
+struct FfiSafeWrapper<Fn, Error_Type (*)(Args...)> {
+  static Error_Type Call(Args... args) {
+    try {
+      return Fn(std::forward<Args>(args)...);
+    } catch (const std::exception& e) {
+      return ffi_internal_error("Transformer Engine JAX FFI error: ", e);
+    } catch (...) {
+      return Error_Type::Internal("Transformer Engine JAX FFI error: unknown exception");
+    }
+  }
+};
+
+template <auto Fn, typename R, typename... Args>
+struct FfiSafeWrapper<Fn, ::xla::ffi::ErrorOr<R> (*)(Args...)> {
+  static ::xla::ffi::ErrorOr<R> Call(Args... args) {
+    try {
+      return Fn(std::forward<Args>(args)...);
+    } catch (const std::exception& e) {
+      return ::xla::ffi::Unexpected(ffi_internal_error("Transformer Engine JAX FFI error: ", e));
+    } catch (...) {
+      return ::xla::ffi::Unexpected(
+          Error_Type::Internal("Transformer Engine JAX FFI error: unknown exception"));
+    }
+  }
+};
+
+}  // namespace detail
+
+// Wraps an XLA FFI handler function so C++ exceptions return an xla::ffi::Error
+// instead of unwinding across extern "C" into XLA's -fno-exceptions runtime.
+template <auto Fn>
+inline constexpr auto ffi_safe_handler = &detail::FfiSafeWrapper<Fn>::Call;
+
+#define NVTE_JAX_DEFINE_FFI_HANDLER(name, fn, ...) \
+  XLA_FFI_DEFINE_HANDLER_SYMBOL(name, ::transformer_engine::jax::ffi_safe_handler<fn>, __VA_ARGS__)
 
 // source_location is not available in C++17, so we implement it ourselves
 #if defined(__GNUC__) || defined(__clang__)
@@ -176,9 +220,22 @@ Error_Type wrapInStreamCapture(std::function<Error_Type(cudaStream_t, Args...)> 
   cudaStream_t capture = captureStreamForCurrentDevice();
   cudaGraph_t graph{};
   NVTE_CHECK_CUDA(cudaStreamBeginCapture(capture, cudaStreamCaptureModeRelaxed));
+  struct CaptureGuard {
+    cudaStream_t stream;
+    bool active = true;
+    ~CaptureGuard() {
+      if (active) {
+        cudaGraph_t discarded{};
+        if (cudaStreamEndCapture(stream, &discarded) == cudaSuccess && discarded != nullptr) {
+          cudaGraphDestroy(discarded);
+        }
+      }
+    }
+  } guard{capture};
 
   Error_Type error = func(capture, std::forward<Args>(args)...);
 
+  guard.active = false;
   NVTE_CHECK_CUDA(cudaStreamEndCapture(capture, &graph));
   NVTE_CHECK_CUDA(cudaGraphDestroy(graph));
 

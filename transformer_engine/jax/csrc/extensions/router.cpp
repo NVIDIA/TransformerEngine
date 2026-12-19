@@ -83,24 +83,24 @@ Error_Type FusedTopkWithScoreFunctionForwardFFI(
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(FusedTopkWithScoreFunctionForwardHandler,
-                              FusedTopkWithScoreFunctionForwardFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // logits
-                                  .Arg<Buffer_Type>()      // expert_bias
-                                  .Ret<Buffer_Type>()      // probs (or scores)
-                                  .Ret<Buffer_Type>()      // routing_map
-                                  .Ret<Buffer_Type>()      // intermediate_output
-                                  .Attr<int64_t>("topk")
-                                  .Attr<int64_t>("use_pre_softmax")
-                                  .Attr<int64_t>("num_groups")
-                                  .Attr<int64_t>("group_topk")
-                                  .Attr<double>("scaling_factor")
-                                  .Attr<JAXX_Score_Function>("score_function")
-                                  .Attr<int64_t>("compute_aux_scores")
-                                  .Attr<JAXX_Routing_Map_Format>("routing_map_format"),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(FusedTopkWithScoreFunctionForwardHandler,
+                            FusedTopkWithScoreFunctionForwardFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // logits
+                                .Arg<Buffer_Type>()      // expert_bias
+                                .Ret<Buffer_Type>()      // probs (or scores)
+                                .Ret<Buffer_Type>()      // routing_map
+                                .Ret<Buffer_Type>()      // intermediate_output
+                                .Attr<int64_t>("topk")
+                                .Attr<int64_t>("use_pre_softmax")
+                                .Attr<int64_t>("num_groups")
+                                .Attr<int64_t>("group_topk")
+                                .Attr<double>("scaling_factor")
+                                .Attr<JAXX_Score_Function>("score_function")
+                                .Attr<int64_t>("compute_aux_scores")
+                                .Attr<JAXX_Routing_Map_Format>("routing_map_format"),
+                            FFI_CudaGraph_Traits);
 
 // ============================================================================
 // Fused Top-K with Score Function - Backward
@@ -160,21 +160,21 @@ Error_Type FusedTopkWithScoreFunctionBackwardFFI(
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(FusedTopkWithScoreFunctionBackwardHandler,
-                              FusedTopkWithScoreFunctionBackwardFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // routing_map
-                                  .Arg<Buffer_Type>()      // intermediate_output
-                                  .Arg<Buffer_Type>()      // grad_probs
-                                  .Ret<Buffer_Type>()      // grad_logits
-                                  .Attr<int64_t>("topk")
-                                  .Attr<int64_t>("use_pre_softmax")
-                                  .Attr<double>("scaling_factor")
-                                  .Attr<JAXX_Score_Function>("score_function")
-                                  .Attr<int64_t>("compute_aux_scores")
-                                  .Attr<JAXX_Routing_Map_Format>("routing_map_format"),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(FusedTopkWithScoreFunctionBackwardHandler,
+                            FusedTopkWithScoreFunctionBackwardFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // routing_map
+                                .Arg<Buffer_Type>()      // intermediate_output
+                                .Arg<Buffer_Type>()      // grad_probs
+                                .Ret<Buffer_Type>()      // grad_logits
+                                .Attr<int64_t>("topk")
+                                .Attr<int64_t>("use_pre_softmax")
+                                .Attr<double>("scaling_factor")
+                                .Attr<JAXX_Score_Function>("score_function")
+                                .Attr<int64_t>("compute_aux_scores")
+                                .Attr<JAXX_Routing_Map_Format>("routing_map_format"),
+                            FFI_CudaGraph_Traits);
 
 // ============================================================================
 // Fused MoE Aux Loss - Forward
@@ -216,17 +216,17 @@ Error_Type FusedMoEAuxLossForwardFFI(cudaStream_t stream,
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(FusedMoEAuxLossForwardHandler, FusedMoEAuxLossForwardFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // probs
-                                  .Arg<Buffer_Type>()      // tokens_per_expert
-                                  .Ret<Buffer_Type>()      // aux_loss
-                                  .Ret<Buffer_Type>()      // const_buf
-                                  .Ret<Buffer_Type>()      // workspace
-                                  .Attr<int64_t>("topk")
-                                  .Attr<double>("coeff"),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(FusedMoEAuxLossForwardHandler, FusedMoEAuxLossForwardFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // probs
+                                .Arg<Buffer_Type>()      // tokens_per_expert
+                                .Ret<Buffer_Type>()      // aux_loss
+                                .Ret<Buffer_Type>()      // const_buf
+                                .Ret<Buffer_Type>()      // workspace
+                                .Attr<int64_t>("topk")
+                                .Attr<double>("coeff"),
+                            FFI_CudaGraph_Traits);
 
 pybind11::tuple GetFusedMoEAuxLossWorkspaceSizes() {
   // Query with an empty workspace; the operation reports a fixed capacity for all input shapes.
@@ -273,14 +273,14 @@ Error_Type FusedMoEAuxLossBackwardFFI(cudaStream_t stream,
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(FusedMoEAuxLossBackwardHandler, FusedMoEAuxLossBackwardFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // const_buf
-                                  .Arg<Buffer_Type>()      // tokens_per_expert
-                                  .Arg<Buffer_Type>()      // grad_aux_loss
-                                  .Ret<Buffer_Type>(),     // grad_probs
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(FusedMoEAuxLossBackwardHandler, FusedMoEAuxLossBackwardFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // const_buf
+                                .Arg<Buffer_Type>()      // tokens_per_expert
+                                .Arg<Buffer_Type>()      // grad_aux_loss
+                                .Ret<Buffer_Type>(),     // grad_probs
+                            FFI_CudaGraph_Traits);
 
 }  // namespace jax
 }  // namespace transformer_engine

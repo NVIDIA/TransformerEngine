@@ -2576,3 +2576,48 @@ class TestGroupedGemmGluFallback:
         assert inspect.signature(_moe_module.moe).parameters["use_cudnn_fusion"].default is True
         parameters = list(inspect.signature(_moe_module._moe).parameters)
         assert parameters.index("use_cudnn_fusion") in _moe_module._moe.nondiff_argnums
+
+
+def test_ffi_handler_exception_recovery():
+    """C++ exceptions in JAX FFI execute and initialize handlers raise Python errors and recover."""
+    # Execute-only handler (te_topk_ffi) throwing NVTE_CHECK raises RuntimeError instead of SIGSEGV.
+    bad_topk = jit(
+        lambda keys, lengths: jax.ffi.ffi_call(
+            "te_topk_ffi",
+            (
+                jax.ShapeDtypeStruct((4, 2), jnp.float16),
+                jax.ShapeDtypeStruct((4, 2), jnp.int32),
+                jax.ShapeDtypeStruct((16,), jnp.uint8),
+            ),
+        )(keys, lengths, k_value=np.int64(2))
+    )
+    with pytest.raises(RuntimeError, match="input and output key dtypes must match"):
+        jax.block_until_ready(
+            bad_topk(jnp.ones((4, 8), dtype=jnp.float32), jnp.full((4,), 8, dtype=jnp.int32))
+        )
+
+    # Initialize handler inside wrapInStreamCapture (te_rht_amax_ffi) throwing NVTE_CHECK
+    # raises RuntimeError and ends stream capture so subsequent initializers still succeed.
+    bad_rht_amax = jit(
+        lambda x: jax.ffi.ffi_call(
+            "te_rht_amax_ffi",
+            (
+                jax.ShapeDtypeStruct((1,), jnp.float32),
+                jax.ShapeDtypeStruct((1,), jnp.float32),
+            ),
+        )(
+            x,
+            rht_matrix_random_sign_mask_t=np.int64(0),
+            produce_regular_amax=True,
+            flatten_axis=np.int64(99),
+        )
+    )
+    with pytest.raises(RuntimeError, match="Flatten axis is out of bounds"):
+        jax.block_until_ready(bad_rht_amax(jnp.ones((4, 16), dtype=jnp.bfloat16)))
+
+    # Subsequent FFI call with wrapInStreamCapture initializer (layernorm) must still succeed.
+    x = jnp.ones((16, 64), dtype=jnp.bfloat16)
+    gamma = jnp.ones((64,), dtype=jnp.bfloat16)
+    beta = jnp.zeros((64,), dtype=jnp.bfloat16)
+    out = jit(layernorm, static_argnums=(3, 4, 5))(x, gamma, beta, "layernorm", False, 1e-5)
+    assert_allclose(out, jnp.zeros_like(x), dtype=jnp.bfloat16)

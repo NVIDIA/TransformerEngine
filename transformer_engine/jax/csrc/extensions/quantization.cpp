@@ -260,29 +260,29 @@ Error_Type DBiasQuantizeFFI(cudaStream_t stream, Buffer_Type input_buf, Buffer_T
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(DBiasQuantizeHandler, DBiasQuantizeFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // input
-                                  .Arg<Buffer_Type>()      // scale
-                                  .Arg<Buffer_Type>()      // amax
-                                  .Arg<Buffer_Type>()      // sr_rng_state
-                                  .Arg<Buffer_Type>()      // colwise amax
-                                  .Arg<Buffer_Type>()      // rht matrix
-                                  .Ret<Buffer_Type>()      // output
-                                  .Ret<Buffer_Type>()      // colwise output
-                                  .Ret<Buffer_Type>()      // scale_inv
-                                  .Ret<Buffer_Type>()      // scale_inv colwise
-                                  .Ret<Buffer_Type>()      // amax
-                                  .Ret<Buffer_Type>()      // dbias
-                                  .Ret<Buffer_Type>()      // wkspace
-                                  .Attr<JAXX_Scaling_Mode>("scaling_mode")
-                                  .Attr<JAXX_Quantize_Layout>("q_layout")
-                                  .Attr<bool>("is_dbias")
-                                  .Attr<int64_t>("flatten_axis")
-                                  .Attr<bool>("stochastic_rounding")
-                                  .Attr<bool>("use_rht"),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(DBiasQuantizeHandler, DBiasQuantizeFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // input
+                                .Arg<Buffer_Type>()      // scale
+                                .Arg<Buffer_Type>()      // amax
+                                .Arg<Buffer_Type>()      // sr_rng_state
+                                .Arg<Buffer_Type>()      // colwise amax
+                                .Arg<Buffer_Type>()      // rht matrix
+                                .Ret<Buffer_Type>()      // output
+                                .Ret<Buffer_Type>()      // colwise output
+                                .Ret<Buffer_Type>()      // scale_inv
+                                .Ret<Buffer_Type>()      // scale_inv colwise
+                                .Ret<Buffer_Type>()      // amax
+                                .Ret<Buffer_Type>()      // dbias
+                                .Ret<Buffer_Type>()      // wkspace
+                                .Attr<JAXX_Scaling_Mode>("scaling_mode")
+                                .Attr<JAXX_Quantize_Layout>("q_layout")
+                                .Attr<bool>("is_dbias")
+                                .Attr<int64_t>("flatten_axis")
+                                .Attr<bool>("stochastic_rounding")
+                                .Attr<bool>("use_rht"),
+                            FFI_CudaGraph_Traits);
 
 Error_Type DequantizeFFI(cudaStream_t stream, Buffer_Type input_buf, Buffer_Type amax_buf,
                          Buffer_Type scale_buf, Buffer_Type scale_inv_buf, Result_Type output_buf) {
@@ -305,15 +305,15 @@ Error_Type DequantizeFFI(cudaStream_t stream, Buffer_Type input_buf, Buffer_Type
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(DequantizeHandler, DequantizeFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // input
-                                  .Arg<Buffer_Type>()      // amax
-                                  .Arg<Buffer_Type>()      // scale
-                                  .Arg<Buffer_Type>()      // scale_inv
-                                  .Ret<Buffer_Type>(),     // output
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(DequantizeHandler, DequantizeFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // input
+                                .Arg<Buffer_Type>()      // amax
+                                .Arg<Buffer_Type>()      // scale
+                                .Arg<Buffer_Type>()      // scale_inv
+                                .Ret<Buffer_Type>(),     // output
+                            FFI_CudaGraph_Traits);
 
 Error_Type GroupedQuantizeFFI(cudaStream_t stream, Buffer_Type inputs, Buffer_Type scales,
                               Buffer_Type group_sizes, Result_Type outputs,
@@ -486,22 +486,21 @@ Error_Type GroupedQuantizeFFI(cudaStream_t stream, Buffer_Type inputs, Buffer_Ty
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    GroupedQuantizeHandler, GroupedQuantizeFFI,
-    FFI::Bind()
-        .Ctx<FFI_Stream_Type>()  // stream
-        .Arg<Buffer_Type>()      // input
-        .Arg<Buffer_Type>()      // scale
-        .Arg<Buffer_Type>()      // group_sizes
-        .Ret<Buffer_Type>()      // output
-        .Ret<Buffer_Type>()      // colwise output
-        .Ret<Buffer_Type>()      // scale_inv
-        .Ret<Buffer_Type>()      // scale_inv colwise
-        .Ret<Buffer_Type>()      // amax
-        .Ret<Buffer_Type>()      // unused (for compatibility with V2 interface)
-        .Attr<JAXX_Scaling_Mode>("scaling_mode")
-        .Attr<JAXX_Quantize_Layout>("q_layout")
-        .Attr<int64_t>("flatten_axis"));
+NVTE_JAX_DEFINE_FFI_HANDLER(GroupedQuantizeHandler, GroupedQuantizeFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // input
+                                .Arg<Buffer_Type>()      // scale
+                                .Arg<Buffer_Type>()      // group_sizes
+                                .Ret<Buffer_Type>()      // output
+                                .Ret<Buffer_Type>()      // colwise output
+                                .Ret<Buffer_Type>()      // scale_inv
+                                .Ret<Buffer_Type>()      // scale_inv colwise
+                                .Ret<Buffer_Type>()      // amax
+                                .Ret<Buffer_Type>()  // unused (for compatibility with V2 interface)
+                                .Attr<JAXX_Scaling_Mode>("scaling_mode")
+                                .Attr<JAXX_Quantize_Layout>("q_layout")
+                                .Attr<int64_t>("flatten_axis"));
 
 Error_Type GroupedQuantizeV2FFI(cudaStream_t stream, Buffer_Type inputs, Buffer_Type scale_unused,
                                 Buffer_Type group_sizes, Result_Type rowwise_out,
@@ -619,21 +618,21 @@ Error_Type GroupedQuantizeV2FFI(cudaStream_t stream, Buffer_Type inputs, Buffer_
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(GroupedQuantizeV2Handler, GroupedQuantizeV2FFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // inputs
-                                  .Arg<Buffer_Type>()      // scale (unused, for input arity match)
-                                  .Arg<Buffer_Type>()      // group_sizes (int32)
-                                  .Ret<Buffer_Type>()      // rowwise_out
-                                  .Ret<Buffer_Type>()      // colwise_out
-                                  .Ret<Buffer_Type>()      // rowwise_sinv
-                                  .Ret<Buffer_Type>()      // colwise_sinv
-                                  .Ret<Buffer_Type>()      // updated_amaxs
-                                  .Ret<Buffer_Type>()      // int64_workspace
-                                  .Attr<JAXX_Quantize_Layout>("q_layout")
-                                  .Attr<int64_t>("flatten_axis"),
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(GroupedQuantizeV2Handler, GroupedQuantizeV2FFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // inputs
+                                .Arg<Buffer_Type>()      // scale (unused, for input arity match)
+                                .Arg<Buffer_Type>()      // group_sizes (int32)
+                                .Ret<Buffer_Type>()      // rowwise_out
+                                .Ret<Buffer_Type>()      // colwise_out
+                                .Ret<Buffer_Type>()      // rowwise_sinv
+                                .Ret<Buffer_Type>()      // colwise_sinv
+                                .Ret<Buffer_Type>()      // updated_amaxs
+                                .Ret<Buffer_Type>()      // int64_workspace
+                                .Attr<JAXX_Quantize_Layout>("q_layout")
+                                .Attr<int64_t>("flatten_axis"),
+                            FFI_CudaGraph_Traits);
 
 // Rebuild the GEMM operands of a rowwise-prequantized MXFP8 grouped tensor: swizzled rowwise
 // scales and the columnwise copy. The rowwise data itself is consumed in place.
@@ -721,17 +720,17 @@ Error_Type GroupedRequantizeFFI(cudaStream_t stream, Buffer_Type rowwise_data,
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(GroupedRequantizeHandler, GroupedRequantizeFFI,
-                              FFI::Bind()
-                                  .Ctx<FFI_Stream_Type>()  // stream
-                                  .Arg<Buffer_Type>()      // rowwise_data
-                                  .Arg<Buffer_Type>()      // rowwise_sinv (compact)
-                                  .Arg<Buffer_Type>()      // group_sizes (int32)
-                                  .Ret<Buffer_Type>()      // colwise_out
-                                  .Ret<Buffer_Type>()      // colwise_sinv
-                                  .Ret<Buffer_Type>()      // swizzled_rowwise_sinv
-                                  .Ret<Buffer_Type>(),     // int64_workspace
-                              FFI_CudaGraph_Traits);
+NVTE_JAX_DEFINE_FFI_HANDLER(GroupedRequantizeHandler, GroupedRequantizeFFI,
+                            FFI::Bind()
+                                .Ctx<FFI_Stream_Type>()  // stream
+                                .Arg<Buffer_Type>()      // rowwise_data
+                                .Arg<Buffer_Type>()      // rowwise_sinv (compact)
+                                .Arg<Buffer_Type>()      // group_sizes (int32)
+                                .Ret<Buffer_Type>()      // colwise_out
+                                .Ret<Buffer_Type>()      // colwise_sinv
+                                .Ret<Buffer_Type>()      // swizzled_rowwise_sinv
+                                .Ret<Buffer_Type>(),     // int64_workspace
+                            FFI_CudaGraph_Traits);
 
 }  // namespace jax
 }  // namespace transformer_engine

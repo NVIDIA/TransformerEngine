@@ -17,7 +17,7 @@ Error_Type CublasHandleInitFFI(Variadic_Buffer_Type args, Variadic_Result_Type r
   return ffi_with_cuda_error_check();
 }
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(CublasHandleInitHandler, CublasHandleInitFFI,
-                              FFI::Bind<FFI_Prepare>().RemainingArgs().RemainingRets().Attrs());
+NVTE_JAX_DEFINE_FFI_HANDLER(CublasHandleInitHandler, CublasHandleInitFFI,
+                            FFI::Bind<FFI_Prepare>().RemainingArgs().RemainingRets().Attrs());
 }  // namespace jax
 }  // namespace transformer_engine
