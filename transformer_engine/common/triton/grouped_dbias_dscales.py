@@ -17,6 +17,7 @@ def _grouped_dbias_kernel(
     bias_ptr,
     dscales_ptr,
     hidden,
+    dy_stride_row,
     HAS_SCALES: tl.constexpr,
     N_ROW_SPLITS: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -50,8 +51,8 @@ def _grouped_dbias_kernel(
     row_split = tl.program_id(1)
     col_block = tl.program_id(2)
 
-    row_start = tl.load(offsets_ptr + group_idx)
-    row_end = tl.load(offsets_ptr + group_idx + 1)
+    row_start = tl.load(offsets_ptr + group_idx).to(tl.int64)
+    row_end = tl.load(offsets_ptr + group_idx + 1).to(tl.int64)
 
     group_rows = row_end - row_start
     total_tiles = (group_rows + BLOCK_M - 1) // BLOCK_M
@@ -75,7 +76,7 @@ def _grouped_dbias_kernel(
         row_mask = global_rows < row_end
         tile_mask = row_mask[:, None] & col_mask[None, :]
         dy_tile = tl.load(
-            dy_ptr + global_rows[:, None] * hidden + col_offs[None, :],
+            dy_ptr + global_rows[:, None] * dy_stride_row + col_offs[None, :],
             mask=tile_mask,
             other=0.0,
         ).to(tl.float32)
