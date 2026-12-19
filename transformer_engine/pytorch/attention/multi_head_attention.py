@@ -46,6 +46,9 @@ _dpa_fp8_recipe_dpa = os.getenv("NVTE_DPA_FP8_RECIPE_DPA", "0") == "1"
 _dpa_fp8_recipe_mha = os.getenv("NVTE_DPA_FP8_RECIPE_MHA", "0") == "1"
 
 
+_projection_ops = None  # Imported on the first explicit projection-fusion setup.
+
+
 class MultiheadAttention(torch.nn.Module):
     r"""
     Multi-head Attention (MHA), including Query,
@@ -669,6 +672,10 @@ class MultiheadAttention(torch.nn.Module):
         cp_stream: torch.cuda.Stream,
         cp_comm_type: str = "p2p",
         load_balancing_strategy=CPLoadBalancingStrategy.DUAL_CHUNK_SWAP,
+        *,
+        fuse_qkv_proj_cp: bool | None = None,
+        fuse_out_proj_cp: bool | None = None,
+        max_local_tokens: int | None = None,
     ) -> None:
         """
         Set the context parallel attributes for the given
@@ -700,7 +707,32 @@ class MultiheadAttention(torch.nn.Module):
                         p2p between sub-groups (e.g., via IBLink).
         load_balancing_strategy : CPLoadBalancingStrategy
                                   token partition strategy for context-parallel attention.
+        fuse_qkv_proj_cp, fuse_out_proj_cp : optional bool
+                      Fuse the selected self-attention projection's forward and input-gradient
+                      GEMMs with all-to-all. Both default off. On the same CP group, omitted
+                      switches keep their values. Configure the group on one layer on every CP rank,
+                      including updates that turn both projections off. All ranks must use
+                      matching inputs and gradient routes. Keep choices fixed for recomputation.
+                      With both off, attention uses its native CP path.
+                      Fusion requires packed QKV (fuse_qkv_params=True), interleaved GQA,
+                      mega_up >= 0.4.0.dev0, CUDA compute capability 10.x, bias-free BF16, TP1,
+                      zero dropout and dual-chunk A2A on 2, 4 or 8 ranks. A disabled projection
+                      calls its native module and hooks. An enabled projection bypasses its hooks.
+        max_local_tokens : optional int
+                      Fixed local token capacity shared by this group's layers. Set a positive
+                      size before or when first enabling fusion. Workspaces allocate on first
+                      use; larger batches use native attention.
         """
+        if any(
+            value is not None for value in (fuse_qkv_proj_cp, fuse_out_proj_cp, max_local_tokens)
+        ):
+            global _projection_ops
+            from . import fused_projection_cp
+
+            fused_projection_cp._configure_group(
+                cp_group, fuse_qkv_proj_cp, fuse_out_proj_cp, max_local_tokens
+            )
+            _projection_ops = fused_projection_cp
         if isinstance(cp_group, dist_group_type):
             self.cp_size = get_distributed_world_size(cp_group)
             self.cp_rank = get_distributed_rank(cp_group)
@@ -902,6 +934,51 @@ class MultiheadAttention(torch.nn.Module):
             core_attention_bias_type in AttnBiasTypes
         ), f"core_attention_bias_type {core_attention_bias_type} is not supported!"
 
+        projection_ops = _projection_ops
+        projection_cp_fusion_plan = None
+        if (
+            projection_ops is not None
+            and self.core_attention.cp_comm_type == "a2a"
+            and projection_ops._group_mask(self.core_attention.cp_group)
+        ):
+            projection_cp_fusion_plan = projection_ops.prepare_projection_cp_fusion(
+                self,
+                hidden_states,
+                eligible_call=(
+                    not checkpoint_core_attention
+                    and thd_attention_policies is None
+                    and not pad_between_seqs
+                    and softcap == 0.0
+                    and core_attention_bias_type == "no_bias"
+                    # The fused path uses the mask's default window. A different
+                    # explicit window must retain the native attention path.
+                    and window_size in (None, (-1, 0) if "causal" in attn_mask_type else (-1, -1))
+                    and all(
+                        value is None
+                        for value in (
+                            attention_mask,
+                            encoder_output,
+                            inference_params,
+                            core_attention_bias,
+                            alibi_slopes,
+                        )
+                    )
+                ),
+                rotary_pos_emb=rotary_pos_emb,
+                attn_mask_type=attn_mask_type,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_kv=cu_seqlens_kv,
+                cu_seqlens_q_padded=cu_seqlens_q_padded,
+                cu_seqlens_kv_padded=cu_seqlens_kv_padded,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_kv=max_seqlen_kv,
+            )
+            if projection_cp_fusion_plan is not None:
+                max_seqlen_q, max_seqlen_kv = projection_cp_fusion_plan.maxima
+                pad_between_seqs = False
+                if projection_cp_fusion_plan.cu is not None and cu_seqlens_q_padded is None:
+                    cu_seqlens_q_padded, cu_seqlens_kv_padded = cu_seqlens_q, cu_seqlens_kv
+
         # =================================================
         # Pre-allocate memory for key-value cache for inference
         # =================================================
@@ -992,30 +1069,52 @@ class MultiheadAttention(torch.nn.Module):
         layernorm_output = None
         if self.attention_type == "self":
             # Attention heads [sq, b, h] --> [sq, b, ng * (np/ng + 2) * hn]
-            if self.input_layernorm:
-                layernorm_qkv_outputs = self.layernorm_qkv(
-                    hidden_states,
-                    is_first_microbatch=is_first_microbatch,
-                    fp8_output=qkv_fp8_output,
-                )
-                if self.return_layernorm_output:
-                    mixed_x_layer, layernorm_output = layernorm_qkv_outputs
+            qkv_proj_module = self.layernorm_qkv if self.input_layernorm else self.qkv
+            if (
+                projection_cp_fusion_plan is not None
+                and projection_cp_fusion_plan.qkv_proj is not None
+            ):
+                rows = projection_cp_fusion_plan.local_rows(hidden_states)
+                if self.input_layernorm:
+                    mixed_x_layer, normalized = projection_ops.layernorm_linear_with_cp_a2a(
+                        qkv_proj_module, rows, projection_cp_fusion_plan.qkv_proj
+                    )
+                    if self.return_layernorm_output:
+                        layernorm_output = projection_cp_fusion_plan.restore_output(normalized)
                 else:
-                    mixed_x_layer = layernorm_qkv_outputs
+                    mixed_x_layer = projection_ops.linear_with_cp_a2a(
+                        qkv_proj_module, rows, projection_cp_fusion_plan.qkv_proj
+                    )
             else:
-                mixed_x_layer = self.qkv(
+                mixed_x_layer = qkv_proj_module(
                     hidden_states,
                     is_first_microbatch=is_first_microbatch,
                     fp8_output=qkv_fp8_output,
                 )
+                if self.input_layernorm and self.return_layernorm_output:
+                    mixed_x_layer, layernorm_output = mixed_x_layer
 
+                if projection_cp_fusion_plan is not None:
+                    mixed_x_layer = projection_cp_fusion_plan.exchange_native_qkv(
+                        mixed_x_layer, self.qkv_weight_interleaved
+                    )
+            if projection_cp_fusion_plan is not None:
+                mixed_x_layer = projection_cp_fusion_plan.to_attention_order(mixed_x_layer)
+
+            # The exchanged projection contains complete KV groups (queries, K, V) for this rank.
+            local_gqa_groups = self.num_gqa_groups_per_partition // (
+                projection_cp_fusion_plan.cp if projection_cp_fusion_plan is not None else 1
+            )
+            effective_interleaved = (
+                projection_cp_fusion_plan is not None or self.qkv_weight_interleaved
+            )
             num_queries_per_key_value = (
                 self.num_attention_heads_per_partition // self.num_gqa_groups_per_partition
             )
-            if self.qkv_weight_interleaved:
+            if effective_interleaved:
                 # [sq, b, ng * (np/ng + 2) * hn] --> [sq, b, ng, (np/ng + 2), hn]
                 new_tensor_shape = mixed_x_layer.size()[:-1] + (
-                    self.num_gqa_groups_per_partition,
+                    local_gqa_groups,
                     (num_queries_per_key_value + 2),
                     self.hidden_size_per_attention_head,
                 )
@@ -1025,7 +1124,7 @@ class MultiheadAttention(torch.nn.Module):
                 # [sq, b, ng * (np/ng + 2) * hn] --> [sq, b, (np/ng + 2), ng, hn]
                 new_tensor_shape = mixed_x_layer.size()[:-1] + (
                     (num_queries_per_key_value + 2),
-                    self.num_gqa_groups_per_partition,
+                    local_gqa_groups,
                     self.hidden_size_per_attention_head,
                 )
                 # split along third last dimension
@@ -1213,8 +1312,8 @@ class MultiheadAttention(torch.nn.Module):
                 self.qkv_format,
                 fused=True,
                 cu_seqlens=rotary_pos_cu_seq_lens_q,
-                cp_size=self.cp_size,
-                cp_rank=self.cp_rank,
+                cp_size=1 if projection_cp_fusion_plan is not None else self.cp_size,
+                cp_rank=0 if projection_cp_fusion_plan is not None else self.cp_rank,
                 start_positions=sequence_start_positions,
                 interleaved=self.rotary_pos_interleaved,
             )
@@ -1224,8 +1323,8 @@ class MultiheadAttention(torch.nn.Module):
                 self.qkv_format,
                 fused=True,
                 cu_seqlens=rotary_pos_cu_seq_lens_kv,
-                cp_size=self.cp_size,
-                cp_rank=self.cp_rank,
+                cp_size=1 if projection_cp_fusion_plan is not None else self.cp_size,
+                cp_rank=0 if projection_cp_fusion_plan is not None else self.cp_rank,
                 start_positions=sequence_start_positions,
                 interleaved=self.rotary_pos_interleaved,
             )
@@ -1272,22 +1371,31 @@ class MultiheadAttention(torch.nn.Module):
             qkv_layer=packed_qkv_layer,
             kv_layer=packed_kv_layer,
             qkv_interleave_dim=packed_interleave_dim,
+            is_gemm_a2a_fused=projection_cp_fusion_plan is not None,
         )
 
         # ===================
         # Output. [sq, b, h]
         # ===================
-        projection_output = self.proj(
-            context_layer,
-            is_first_microbatch=is_first_microbatch,
-            fp8_grad=proj_fp8_grad,
-        )
-
-        if self.return_bias:
-            attention_output, attention_bias = projection_output
+        out_proj_module = self.proj
+        if projection_cp_fusion_plan is not None:
+            context_layer = projection_cp_fusion_plan.to_output_projection_order(context_layer)
+        if projection_cp_fusion_plan is not None and projection_cp_fusion_plan.out_proj is not None:
+            attention_output = projection_ops.linear_with_cp_a2a(
+                out_proj_module, context_layer, projection_cp_fusion_plan.out_proj
+            )
+            attention_output = projection_cp_fusion_plan.restore_output(attention_output)
+            attention_bias = None
         else:
-            attention_output, attention_bias = projection_output, None
-
+            if projection_cp_fusion_plan is not None:
+                context_layer = projection_cp_fusion_plan.native_output_input(context_layer)
+            projection_output = out_proj_module(
+                context_layer, is_first_microbatch=is_first_microbatch, fp8_grad=proj_fp8_grad
+            )
+            if self.return_bias:
+                attention_output, attention_bias = projection_output
+            else:
+                attention_output, attention_bias = projection_output, None
         outputs = (attention_output,)
         if self.return_bias:
             outputs += (attention_bias,)
