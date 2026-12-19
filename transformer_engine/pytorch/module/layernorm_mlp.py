@@ -318,6 +318,7 @@ class LayerNormMLPBwdArgs:
     fc1_weight_requires_grad: bool = False
     fc1_bias_requires_grad: bool = False
     fc2_weight_requires_grad: bool = False
+    fc2_bias_requires_grad: bool = False
 
     # --- Normalization ---
     normalization: str = "LayerNorm"
@@ -1117,6 +1118,7 @@ def _layernorm_mlp_setup_ctx(
     bwd_args.fc1_weight_requires_grad = fc1_weight_requires_grad
     bwd_args.fc1_bias_requires_grad = fwd_args.fc1_bias_requires_grad
     bwd_args.fc2_weight_requires_grad = fc2_weight_requires_grad
+    bwd_args.fc2_bias_requires_grad = fwd_args.fc2_bias_requires_grad
 
     # Normalization
     bwd_args.normalization = fwd_args.normalization
@@ -1651,6 +1653,8 @@ def _layernorm_mlp_backward_impl(
                         fc2_bias_grad_ = sum_bias_grad(act_out)
                     fc2_bias_grad = fc2_bias_grad_
                 del fc2_bias_grad_
+        elif args.use_bias and args.fc2_bias_requires_grad and fc2_bias_grad is None:
+            fc2_bias_grad = sum_bias_grad(cast_if_needed(grad_output, args.activation_dtype))
 
         # Deallocate input tensor if permitted
         if args.wgrad_store is not None and not args.wgrad_store.delay_wgrad_compute():
@@ -2437,7 +2441,7 @@ def _layernorm_mlp_backward_fake(
         )
     fc2_bias_grad = None
     fp8_bwd = args.fp8 and args.backward_override is None
-    if args.use_bias and (args.fc2_weight_requires_grad or fp8_bwd):
+    if args.use_bias and (args.fc2_weight_requires_grad or args.fc2_bias_requires_grad or fp8_bwd):
         fc2_bias_grad = TensorSpec(shape=(fc2_out_features,), dtype=out_dtype, device=device)
 
     return dgrad, dgamma, dbeta, fc1_wgrad, fc1_bias_grad, fc2_wgrad, fc2_bias_grad
