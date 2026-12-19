@@ -374,6 +374,8 @@ def test_single_grouped_weight_dispatches():
     """
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
+    if not is_module_grouped_tensor_path_supported(None, DTYPE):
+        pytest.skip("Single grouped weights require native grouped-tensor GEMM.")
 
     torch.manual_seed(0)
     num_gemms = 2

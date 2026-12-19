@@ -10,8 +10,8 @@ import random
 import subprocess
 from collections.abc import Iterable
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Optional, Sequence, Tuple, Dict, Any, List
-from packaging.version import Version as PkgVersion
 
 import pytest
 import torch
@@ -491,8 +491,8 @@ def get_available_attention_backends(
             return_max_logit=config.return_max_logit,
             has_score_mod=score_mod,
             has_score_mod_bprop=score_mod_bprop,
-            # allow all backends to pass so they can be used for testing;
-            # check for FA3 availability later
+            # Permit reference backends that do not implement SplitKV;
+            # query the actual FlashAttention request separately below.
             num_splits=1,
         )
         (
@@ -503,10 +503,10 @@ def get_available_attention_backends(
             use_unfused_attention,
             available_backends,
         ) = get_attention_backend(attention_params)
-        # Check if FA3 is an available backend when num_splits != 1
-        if available_backends[0]:
-            if config.num_splits != 1 and not flash_attention_backend > PkgVersion("3.0.0b"):
-                available_backends[0] = False
+        if available_backends[0] and config.num_splits != 1:
+            available_backends[0] = get_attention_backend(
+                replace(attention_params, num_splits=config.num_splits)
+            )[5][0]
         # Set attention.py _attention_backends var using return value
         # from get_attention_backend()
         _attention_backends["use_flash_attention"] = use_flash_attention
