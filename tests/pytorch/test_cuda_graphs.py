@@ -1101,6 +1101,65 @@ def test_graphed_delayed_wgrad_preserves_main_grad(with_order):
         graphed.reset()
 
 
+_delayed_wgrad_bias_recipes = [None]
+if fp8_available:
+    _delayed_wgrad_bias_recipes.append(recipe.Float8CurrentScaling())
+if fp8_block_scaling_available:
+    _delayed_wgrad_bias_recipes.append(recipe.Float8BlockScaling())
+
+
+@pytest.mark.parametrize("capture", ("default", "order", "order_reuse"))
+@pytest.mark.parametrize("fp8_recipe", _delayed_wgrad_bias_recipes, ids=recipe_id)
+@pytest.mark.parametrize(
+    "module_cls", (Linear, LayerNormLinear, LayerNormMLP), ids=lambda cls: cls.__name__
+)
+def test_graphed_delayed_wgrad_accumulates_returned_param_grads(module_cls, fp8_recipe, capture):
+    """Param grads returned by the main backward accumulate across microbatches.
+
+    With delayed wgrad, the main backward still returns bias grads when the backward runs
+    in FP8, and LayerNormMLP returns its FC1 bias grad with GELU without FP8 too. Covers the default
+    and the `_order` capture paths, with and without reused graph buffers.
+    """
+    reset_rng_states()
+    fp8 = fp8_recipe is not None
+    graph_options = {}
+    if capture != "default":
+        graph_options = {
+            "_order": [1, -1, -1.5],
+            "_num_layers_per_chunk": [1],
+            "_reuse_graph_input_output_buffers": capture == "order_reuse",
+        }
+    module_kwargs = {"bias": True, "params_dtype": torch.float32, "delay_wgrad_compute": True}
+    module = module_cls(32, 32, **module_kwargs)
+    reference = module_cls(32, 32, **module_kwargs)
+    reference.load_state_dict(module.state_dict())
+    graphed = make_graphed_callables(
+        module,
+        (torch.ones(32, 32, device="cuda", requires_grad=True),),
+        enabled=fp8,
+        recipe=fp8_recipe,
+        **graph_options,
+    )
+    try:
+        module.zero_grad(set_to_none=True)
+        for _ in range(2):
+            input_ = torch.randint(-2, 3, (32, 32), device="cuda").float() / 4
+            grad_output = torch.randint(-2, 3, (32, 32), device="cuda").float() / 4
+            for model in (graphed, reference):
+                with autocast(enabled=fp8, recipe=fp8_recipe):
+                    output = model(input_.detach().clone().requires_grad_(True))
+                output.backward(grad_output)
+                model.backward_dw()
+        for (name, param), reference_param in zip(
+            module.named_parameters(), reference.parameters()
+        ):
+            torch.testing.assert_close(
+                param.grad, reference_param.grad, rtol=0, atol=0, msg=lambda m, n=name: f"{n}: {m}"
+            )
+    finally:
+        graphed.reset()
+
+
 def test_make_graphed_callables_returns_owned_parameter_grads() -> None:
     """Parameter grads returned from graph replay must not alias static graph buffers."""
     reset_rng_states()
@@ -1182,8 +1241,8 @@ def test_make_graphed_callables_accumulates_owned_parameter_grads() -> None:
         reset_graphs(model)
 
 
-def test_make_graphed_callables_preserves_skipped_parameter_grad_alias() -> None:
-    """Delayed-wgrad parameters are excluded from returned-grad clone handling."""
+def test_make_graphed_callables_returns_owned_skipped_parameter_grads() -> None:
+    """Grads returned for delayed-wgrad parameters must not alias static graph buffers."""
     reset_rng_states()
     model_config = model_configs["small"]
     dtype = torch.float32
@@ -1212,7 +1271,9 @@ def test_make_graphed_callables_preserves_skipped_parameter_grad_alias() -> None
         output.backward(generate_data(model_config, dtype, requires_grad=False))
 
         assert len(seen_grads) == 1
-        first_grad_ptr = seen_grads[0].data_ptr()
+        first_grad = seen_grads[0]
+        first_grad_ptr = first_grad.data_ptr()
+        first_grad_snapshot = first_grad.clone()
 
         model.zero_grad(set_to_none=True)
 
@@ -1220,7 +1281,8 @@ def test_make_graphed_callables_preserves_skipped_parameter_grad_alias() -> None
         output.backward(generate_data(model_config, dtype, requires_grad=False))
 
         assert len(seen_grads) == 2
-        assert seen_grads[1].data_ptr() == first_grad_ptr
+        assert seen_grads[1].data_ptr() != first_grad_ptr
+        torch.testing.assert_close(first_grad, first_grad_snapshot, rtol=0, atol=0)
     finally:
         hook.remove()
         reset_graphs(model)
@@ -1265,53 +1327,6 @@ def test_make_graphed_callables_can_skip_returned_parameter_grad_clone() -> None
 
         assert len(seen_grads) == 2
         assert seen_grads[1].data_ptr() == first_grad_ptr
-    finally:
-        hook.remove()
-        reset_graphs(model)
-
-
-def test_make_graphed_callables_snapshots_parameter_grad_clone_policy() -> None:
-    """Parameter grad clone policy is fixed at capture time."""
-    reset_rng_states()
-    model_config = model_configs["small"]
-    dtype = torch.float32
-    model = torch.nn.Linear(
-        model_config.hidden_size,
-        model_config.hidden_size,
-        bias=False,
-        device="cuda",
-        dtype=dtype,
-    )
-    model = make_graphed_callables(
-        model,
-        (generate_data(model_config, dtype, warmup=True, requires_grad=False),),
-    )
-    model.weight.skip_backward_post_hook = True
-
-    seen_grads = []
-
-    def save_grad(grad):
-        seen_grads.append(grad)
-        return grad
-
-    hook = model.weight.register_hook(save_grad)
-    try:
-        output = model(generate_data(model_config, dtype, requires_grad=False))
-        output.backward(generate_data(model_config, dtype, requires_grad=False))
-
-        assert len(seen_grads) == 1
-        first_grad = seen_grads[0]
-        first_grad_ptr = first_grad.data_ptr()
-        first_grad_snapshot = first_grad.clone()
-
-        model.zero_grad(set_to_none=True)
-
-        output = model(generate_data(model_config, dtype, requires_grad=False))
-        output.backward(generate_data(model_config, dtype, requires_grad=False))
-
-        assert len(seen_grads) == 2
-        assert seen_grads[1].data_ptr() != first_grad_ptr
-        torch.testing.assert_close(first_grad, first_grad_snapshot, rtol=0, atol=0)
     finally:
         hook.remove()
         reset_graphs(model)
