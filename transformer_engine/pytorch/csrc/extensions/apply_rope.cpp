@@ -25,14 +25,19 @@ at::Tensor fused_rope_forward(const at::Tensor &input, const at::Tensor &freqs,
   auto act_options = at::TensorOptions().dtype(input.scalar_type()).device(input.device());
   auto output = at::empty(input.sizes(), act_options);
 
+  auto freqs_contig = freqs.contiguous();
   auto input_cu = makeTransformerEngineTensor(input);
-  auto freqs_cu = makeTransformerEngineTensor(freqs);
+  auto freqs_cu = makeTransformerEngineTensor(freqs_contig);
   auto output_cu = makeTransformerEngineTensor(output);
 
+  at::Tensor start_positions_i32;
   auto start_positions_cu = TensorWrapper();  // empty start_positions tensor
   if (start_positions) {
-    start_positions_cu = makeTransformerEngineTensor(start_positions.value());
-    TORCH_CHECK(start_positions_cu.ndim() == 1, "expected 1D tensor");
+    TORCH_CHECK(start_positions->dim() == 1, "expected 1D tensor");
+    TORCH_CHECK(at::isIntegralType(start_positions->scalar_type(), /*includeBool=*/false),
+                "start_positions must be an integer tensor");
+    start_positions_i32 = start_positions->to(at::kInt).contiguous();
+    start_positions_cu = makeTransformerEngineTensor(start_positions_i32);
   }
 
   if (qkv_format == NVTE_QKV_Format::NVTE_THD) {
@@ -60,7 +65,10 @@ at::Tensor fused_rope_forward(const at::Tensor &input, const at::Tensor &freqs,
     const int max_s = freqs.size(0);
     const int d2 = freqs.size(3);
 
-    auto cu_seqlens_cu = makeTransformerEngineTensor(cu_seqlens.value());
+    TORCH_CHECK(at::isIntegralType(cu_seqlens->scalar_type(), /*includeBool=*/false),
+                "cu_seqlens must be an integer tensor");
+    auto cu_seqlens_i32 = cu_seqlens->to(at::kInt).contiguous();
+    auto cu_seqlens_cu = makeTransformerEngineTensor(cu_seqlens_i32);
 
     nvte_fused_rope_forward(input_cu.data(), cu_seqlens_cu.data(), freqs_cu.data(),
                             start_positions_cu.data(), output_cu.data(), qkv_format, interleaved,
@@ -133,15 +141,21 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_qkv_rope_forward(
   auto v_out = at::empty(v_out_size, act_options);
 
   auto qkv_cu = makeTransformerEngineTensor(qkv_input);
-  auto q_freqs_cu = makeTransformerEngineTensor(q_freqs);
-  auto k_freqs_cu = makeTransformerEngineTensor(k_freqs);
+  auto q_freqs_contig = q_freqs.contiguous();
+  auto k_freqs_contig = k_freqs.contiguous();
+  auto q_freqs_cu = makeTransformerEngineTensor(q_freqs_contig);
+  auto k_freqs_cu = makeTransformerEngineTensor(k_freqs_contig);
   auto q_out_cu = makeTransformerEngineTensor(q_out);
   auto k_out_cu = makeTransformerEngineTensor(k_out);
   auto v_out_cu = makeTransformerEngineTensor(v_out);
 
   auto start_positions_cu = TensorWrapper();  // empty cu_seqlens tensor
+  at::Tensor start_positions_i32;
   if (start_positions) {
-    start_positions_cu = makeTransformerEngineTensor(start_positions.value());
+    TORCH_CHECK(at::isIntegralType(start_positions->scalar_type(), /*includeBool=*/false),
+                "start_positions must be an integer tensor");
+    start_positions_i32 = start_positions->to(at::kInt).contiguous();
+    start_positions_cu = makeTransformerEngineTensor(start_positions_i32);
   }
 
   TORCH_CHECK(qkv_input.dim() == 4, "expected 4D input tensor");
@@ -178,14 +192,19 @@ at::Tensor fused_rope_backward(const at::Tensor &output_grads, const at::Tensor 
       at::TensorOptions().dtype(output_grads.scalar_type()).device(output_grads.device());
   auto input_grads = at::empty(output_grads.sizes(), act_options);
 
+  auto freqs_contig = freqs.contiguous();
   auto output_grads_cu = makeTransformerEngineTensor(output_grads);
-  auto freqs_cu = makeTransformerEngineTensor(freqs);
+  auto freqs_cu = makeTransformerEngineTensor(freqs_contig);
   auto input_grads_cu = makeTransformerEngineTensor(input_grads);
 
+  at::Tensor start_positions_i32;
   auto start_positions_cu = TensorWrapper();  // empty start_positions tensor
   if (start_positions) {
-    start_positions_cu = makeTransformerEngineTensor(start_positions.value());
-    TORCH_CHECK(start_positions_cu.ndim() == 1, "expected 1D tensor");
+    TORCH_CHECK(start_positions->dim() == 1, "expected 1D tensor");
+    TORCH_CHECK(at::isIntegralType(start_positions->scalar_type(), /*includeBool=*/false),
+                "start_positions must be an integer tensor");
+    start_positions_i32 = start_positions->to(at::kInt).contiguous();
+    start_positions_cu = makeTransformerEngineTensor(start_positions_i32);
   }
 
   if (qkv_format == NVTE_QKV_Format::NVTE_THD) {
@@ -213,7 +232,10 @@ at::Tensor fused_rope_backward(const at::Tensor &output_grads, const at::Tensor 
     const int max_s = freqs.size(0);
     const int d2 = freqs.size(3);
 
-    auto cu_seqlens_cu = makeTransformerEngineTensor(cu_seqlens.value());
+    TORCH_CHECK(at::isIntegralType(cu_seqlens->scalar_type(), /*includeBool=*/false),
+                "cu_seqlens must be an integer tensor");
+    auto cu_seqlens_i32 = cu_seqlens->to(at::kInt).contiguous();
+    auto cu_seqlens_cu = makeTransformerEngineTensor(cu_seqlens_i32);
 
     nvte_fused_rope_backward(output_grads_cu.data(), cu_seqlens_cu.data(), freqs_cu.data(),
                              start_positions_cu.data(), input_grads_cu.data(), qkv_format,
@@ -286,8 +308,10 @@ at::Tensor fused_qkv_rope_backward(const at::Tensor &q_grad_out, const at::Tenso
   auto q_grad_out_cu = makeTransformerEngineTensor(q_grad_out);
   auto k_grad_out_cu = makeTransformerEngineTensor(k_grad_out);
   auto v_grad_out_cu = makeTransformerEngineTensor(v_grad_out);
-  auto q_freqs_cu = makeTransformerEngineTensor(q_freqs);
-  auto k_freqs_cu = makeTransformerEngineTensor(k_freqs);
+  auto q_freqs_contig = q_freqs.contiguous();
+  auto k_freqs_contig = k_freqs.contiguous();
+  auto q_freqs_cu = makeTransformerEngineTensor(q_freqs_contig);
+  auto k_freqs_cu = makeTransformerEngineTensor(k_freqs_contig);
   auto qkv_grad_cu = makeTransformerEngineTensor(qkv_grad_input);
 
   nvte_fused_qkv_rope_backward(q_grad_out_cu.data(), k_grad_out_cu.data(), v_grad_out_cu.data(),
