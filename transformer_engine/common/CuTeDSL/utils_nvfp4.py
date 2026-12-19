@@ -2,13 +2,14 @@
 #
 # See LICENSE for license information.
 
-"""NVFP4 scaling math, E2M1 conversion and TV-layout helpers for the CuTeDSL kernels."""
+"""NVFP4 scaling math, E2M1 conversion, the Philox state of stochastic rounding and TV-layout
+helpers for the CuTeDSL kernels."""
 
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import cutlass
 from cutlass import cute
-from cutlass import BFloat16, Float32, Float8E4M3FN, Int32, Int64, Uint32
+from cutlass import BFloat16, Float32, Float8E4M3FN, Int32, Int64, Uint32, Uint64
 
 from transformer_engine.common.CuTeDSL.utils import (
     BFLOAT16_MAX,
@@ -229,6 +230,40 @@ def mul_cvt_bf16x8_to_fp4x8_sr(
         write_only_types=[Uint32],
         read_only_args=[v01, v23, v45, v67, coeff, rbits03, rbits47],
     )
+
+
+class PhiloxState(NamedTuple):
+    """Philox seed and offset of stochastic rounding, as philox_seed_and_offset reads them.
+
+    The seed is *seed_ptr, or seed_val if seed_ptr is null, and the offset is offset_val plus
+    *offset_ptr if offset_ptr is not null. A captured CUDA graph passes the pointers, so each
+    replay reads the values current when it runs.
+    """
+
+    seed_ptr: cute.Pointer
+    offset_ptr: cute.Pointer
+    seed_val: Int64
+    offset_val: Int64
+
+
+@cute.jit
+def philox_seed_and_offset(philox_state: PhiloxState):
+    """The Philox seed and offset of stochastic rounding, as (Uint64, Uint64). Each address is
+    checked before it is dereferenced."""
+    seed = philox_state.seed_val
+    if philox_state.seed_ptr.toint() != Int64(0):
+        seed = cute.make_tensor(philox_state.seed_ptr, cute.make_layout((1,)))[0]
+    offset = philox_state.offset_val
+    if philox_state.offset_ptr.toint() != Int64(0):
+        offset = offset + cute.make_tensor(philox_state.offset_ptr, cute.make_layout((1,)))[0]
+    return Uint64(seed), Uint64(offset)
+
+
+@cute.jit
+def zero_b32() -> Int32:
+    """A zero the packed abs-max can start from. As a literal it would be folded into an
+    immediate operand, which max.xorsign.abs.bf16x2 does not accept."""
+    return cute.arch.inline_ptx("mov.b32 {$w0}, 0;", write_only_types=[Int32])
 
 
 # --- Register-resident (g2r) kernels: the numeric core ---
