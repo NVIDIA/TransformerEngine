@@ -125,13 +125,15 @@ EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg,
              "the overlapped ops split the SMs by the ep_bootstrap counts; unset ",
              backend.sm_count_env(), " before ep_bootstrap");
   // ep_sm_count() caps the concurrent fused-EP SMs (device minus reserved_sms). combine_clusters
-  // also leaves the combine reduce (combine_reserve_sms()) room beside the GEMM.
+  // also leaves the combine reduce (combine_reserve_sms(bwd)) room beside the GEMM.
   const int ep_sm = backend.ep_sm_count();
   const int comm_sms_count = group.*comm_sms;
   NVTE_CHECK(comm_sms_count > 0,
              "the overlapped ops need an explicit SM budget for the NCCL EP call they overlap; set "
              "it at ep_bootstrap");
-  const int combine_reserve = backend.combine_reserve_sms();
+  const bool bwd = comm_sms == &NVTEEpGroupConfig::dispatch_bwd_num_sms ||
+                   comm_sms == &NVTEEpGroupConfig::combine_bwd_num_sms;
+  const int combine_reserve = backend.combine_reserve_sms(bwd);
   NVTE_CHECK(ep_sm - comm_sms_count >= static_cast<int>(kClusterSize), "fewer than ", kClusterSize,
              " SMs left beside the ", comm_sms_count, " communication SMs");
   // The dispatch writes one flag per alignment rows and the GEMM waits on it.

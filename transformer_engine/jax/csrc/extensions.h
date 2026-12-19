@@ -212,7 +212,7 @@ void SetEpBootstrapParams(pybind11::bytes unique_id_bytes, int ep_size, int rank
                           bool borrowed_comm, bool deterministic, int num_topk,
                           int dispatch_fwd_num_sms, int combine_fwd_num_sms,
                           int dispatch_bwd_num_sms, int combine_bwd_num_sms, int shuffle_num_sms,
-                          int preprocess_num_sms);
+                          int preprocess_num_sms, int shuffle_bwd_num_sms);
 void ReleaseEpResources();
 // Atexit-safe variant of ReleaseEpResources; never shuts down a borrowed
 // backend (see definition).
