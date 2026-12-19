@@ -3030,7 +3030,10 @@ class LayerNormMLP(TransformerEngineBaseModule):
                              When set, this parameter enables additional optimizations:
 
                              * during FP8 training, it allows caching of the FP8 versions of
-                               the weights
+                               the weights; for weights that are already quantized (e.g. from
+                               ``quantized_model_init``) with MXFP8 or NVFP4 scales, it allows
+                               caching of the GEMM-swizzled scales. After such weights are
+                               updated in place, the next call must pass ``True``.
                              * it also allows skipping gradient accumulation during the
                                first microbatch (since it is the first gradient being
                                produced)
@@ -3138,12 +3141,23 @@ class LayerNormMLP(TransformerEngineBaseModule):
                     if getattr(quantizer, "amax_reduction_group", None) is not None:
                         set_quantizer_amax_reduction_group(quantizer, None)
 
-            cache_name_fc1 = (
-                None if (is_first_microbatch is None or self.is_fsdp2) else "fc1_weight"
+            cache_weight = (
+                is_first_microbatch is not None
+                and not self.is_fsdp2
+                and not any(
+                    isinstance(weight, QuantizedTensor)
+                    and (self.fsdp_group is not None or getattr(weight, "__fsdp_param__", False))
+                    for weight in (fc1_weight, fc2_weight)
+                )
             )
-            cache_name_fc2 = (
-                None if (is_first_microbatch is None or self.is_fsdp2) else "fc2_weight"
-            )
+            cache_name_fc1 = "fc1_weight" if cache_weight else None
+            cache_name_fc2 = "fc2_weight" if cache_weight else None
+            if use_compiled_op and (
+                isinstance(fc1_weight, QuantizedTensor) or isinstance(fc2_weight, QuantizedTensor)
+            ):
+                # See LayerNormLinear: the compiled op can't return a GEMM-swizzled-scales view of
+                # a primary quantized weight as a new workspace, since it aliases the weight.
+                cache_name_fc1 = cache_name_fc2 = None
             fc1_weight_workspace = None
             fc2_weight_workspace = None
             if cache_name_fc1 is not None and not (use_compiled_op and is_first_microbatch):

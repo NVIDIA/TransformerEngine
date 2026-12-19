@@ -539,7 +539,6 @@ def _linear_forward_impl(
     weightmat = weight
     if fp8 or debug:
         # Configure quantizer
-        # No need to set the quantizer states if weight is already quantized
         # for debug mode we create quantizer every iteration, thus we need to set the quantizer states
         if weight_quantizer is not None and (not isinstance(weight, QuantizedTensor) or debug):
             if is_grad_enabled:
@@ -2400,7 +2399,10 @@ class Linear(TransformerEngineBaseModule):
                              When set, this parameter enables additional optimizations:
 
                              * during FP8 training, it allows caching of the FP8 versions of
-                               the weights
+                               the weights; for weights that are already quantized (e.g. from
+                               ``quantized_model_init``) with MXFP8 or NVFP4 scales, it allows
+                               caching of the GEMM-swizzled scales. After such weights are
+                               updated in place, the next call must pass ``True``.
                              * it also allows skipping gradient accumulation during the
                                first microbatch (since it is the first gradient being
                                produced)
@@ -2487,9 +2489,22 @@ class Linear(TransformerEngineBaseModule):
                     is_first_microbatch is None
                     or self.is_fsdp2
                     or is_distributed_weight(weight_tensor)
+                    or (
+                        isinstance(weight_tensor, QuantizedTensor)
+                        and (
+                            self.fsdp_group is not None
+                            or getattr(weight_tensor, "__fsdp_param__", False)
+                        )
+                    )
                 )
                 else "weight"
             )
+            if use_compiled_op and isinstance(weight_tensor, QuantizedTensor):
+                # The custom op's fake implementation uses a primary quantized weight as
+                # ``weightmat`` directly, and a custom op may not return a tensor that aliases
+                # an input. The GEMM-swizzled-scales view shares the weight's data, so it can't
+                # be returned as a new workspace; compiled calls keep swizzling in the GEMMs.
+                cache_name = None
             # A compiled refresh must not pass the old cache into the functional op.
             weight_workspace = None
             if cache_name is not None and not (use_compiled_op and is_first_microbatch):

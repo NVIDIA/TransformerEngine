@@ -744,13 +744,17 @@ void fused_multi_row_unpadding(at::Tensor input, at::Tensor output,
 void inplace_swizzle_scale_for_gemm(py::handle &tensor);
 
 void inplace_multi_tensor_swizzle_scales_for_gemm(std::vector<py::object> &tensors,
-                                                  bool rowwise_usage, bool columnwise_usage);
+                                                  bool rowwise_usage, bool columnwise_usage,
+                                                  py::object out = py::none(),
+                                                  std::optional<at::Tensor> noop = std::nullopt);
 
 void inplace_multi_tensor_swizzle_scales_for_gemm_unchecked(std::vector<py::object> &tensors,
                                                             bool rowwise_usage,
                                                             bool columnwise_usage);
 
-void grouped_swizzle_for_gemm(py::handle &tensor, bool rowwise, bool columnwise);
+void grouped_swizzle_for_gemm(py::handle &tensor, bool rowwise, bool columnwise,
+                              py::object out = py::none(),
+                              std::optional<at::Tensor> noop = std::nullopt);
 
 /***************************************************************************************************
  * Expert Parallelism
