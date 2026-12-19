@@ -41,8 +41,8 @@ inline NVTEEpGroupConfig resolve_sm_overrides(NVTEEpGroupConfig config, int devi
     const char* value = std::getenv(name);
     if (value == nullptr) return fallback;
     const auto sms = std::strtoul(value, nullptr, 10);
-    NVTE_CHECK(sms <= static_cast<unsigned int>(device_sms),
-               "Requested ", name, "=", sms, ", but device has ", device_sms, " SMs.");
+    NVTE_CHECK(sms <= static_cast<unsigned int>(device_sms), "Requested ", name, "=", sms,
+               ", but device has ", device_sms, " SMs.");
     if (sms >= 1) {
       source = name;
       return static_cast<int>(sms);
@@ -80,8 +80,8 @@ inline NVTEEpGroupConfig resolve_sm_overrides(NVTEEpGroupConfig config, int devi
   if (reserved != nullptr && *reserved != '\0') {
     char* end = nullptr;
     const auto sms = std::strtol(reserved, &end, 10);
-    NVTE_CHECK(sms >=0 && sms <= device_sms,
-               "Requested ", kReservedName, "=", sms, ", but device has ", device_sms, " SMs.");
+    NVTE_CHECK(sms >= 0 && sms <= device_sms, "Requested ", kReservedName, "=", sms,
+               ", but device has ", device_sms, " SMs.");
     config.reserved_sms = static_cast<int>(sms);
     sources[kReserved] = kReservedName;
   }
