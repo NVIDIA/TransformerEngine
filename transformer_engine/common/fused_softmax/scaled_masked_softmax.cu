@@ -282,7 +282,7 @@ __global__ void scaled_masked_softmax_warp_forward(output_t *dst, const input_t 
           if (temp_mask[element] != 1) {
             elements[i][it + element] = (acc_t)temp_data[element] * scale;
           } else {
-            elements[i][it + element] = -10000.0;
+            elements[i][it + element] = neg_infinity<acc_t>();
           }
         }
       } else {
@@ -306,11 +306,14 @@ __global__ void scaled_masked_softmax_warp_forward(output_t *dst, const input_t 
   }
   warp_reduce<acc_t, WARP_BATCH, WARP_SIZE, Max>(max_value);
 
-  // compute scale value to account for full mask
-  acc_t scale_value[WARP_BATCH];
+  // account for fully masked rows where every element is -inf
+  bool all_masked[WARP_BATCH];
 #pragma unroll
   for (int i = 0; i < WARP_BATCH; ++i) {
-    scale_value[i] = (max_value[i] == -10000.0) ? 0.0 : 1.0;
+    all_masked[i] = (max_value[i] == neg_infinity<acc_t>());
+    if (all_masked[i]) {
+      max_value[i] = 0.0f;
+    }
   }
 
   acc_t sum[WARP_BATCH]{0.0f};
@@ -324,6 +327,13 @@ __global__ void scaled_masked_softmax_warp_forward(output_t *dst, const input_t 
   }
   warp_reduce<acc_t, WARP_BATCH, WARP_SIZE, Add>(sum);
 
+#pragma unroll
+  for (int i = 0; i < WARP_BATCH; ++i) {
+    if (all_masked[i]) {
+      sum[i] = 1.0f;
+    }
+  }
+
   // store result
   output_t out[ELEMENTS_PER_LDG_STG];
 #pragma unroll
@@ -335,7 +345,7 @@ __global__ void scaled_masked_softmax_warp_forward(output_t *dst, const input_t 
       if (element_index < element_count) {
 #pragma unroll
         for (int element = 0; element < ELEMENTS_PER_LDG_STG; ++element) {
-          out[element] = elements[i][it + element] * scale_value[i] / sum[i];
+          out[element] = elements[i][it + element] / sum[i];
         }
         copy_vector<output_t, ELEMENTS_PER_LDG_STG>(dst + i * element_count + it * WARP_SIZE, out);
       } else {
