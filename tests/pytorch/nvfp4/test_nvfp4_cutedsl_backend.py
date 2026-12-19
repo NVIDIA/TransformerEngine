@@ -11,11 +11,17 @@ TMA-staged (g2s) kernel. Only configs the CuTeDSL backend serves are tested.
 
 Stochastic rounding is checked statistically rather than byte for byte, since the g2r kernels draw
 Philox per output block and the CUDA kernel per thread.
+
+The kernels of NVFP4 quantization with the random Hadamard transform (RHT) are checked against
+the reference in test_nvfp4_rht_quantize_exact.py. Here they get the stochastic rounding check, the
+checks of the amax kernel's workspace (repeated calls, CUDA graphs, concurrent streams) and the
+routing of large calls to CUDA.
 """
 
 # pylint: disable=wrong-import-position
 
 import ctypes
+import math
 import os
 
 import pytest
@@ -29,6 +35,8 @@ import transformer_engine.pytorch as te
 from transformer_engine.common import _get_shared_object_file
 from transformer_engine.common.CuTeDSL.utils import device_compute_capability
 from transformer_engine.pytorch import NVFP4Quantizer
+from transformer_engine.pytorch.custom_recipes import reference_utils
+from transformer_engine.pytorch.custom_recipes.reference_nvfp4 import NVFP4QuantizerRef
 
 recipe_available, reason_for_no_recipe = te.is_nvfp4_available(return_reason=True)
 
@@ -70,9 +78,11 @@ def set_cutedsl_backend(enabled):
     CORE_LIB.nvte_set_cutedsl_backend(1 if enabled else 0)
 
 
-@pytest.fixture(scope="module", autouse=True)
+@pytest.fixture(autouse=True)
 def _restore_backend_choice_from_env():
-    """Restore the flag that decides the CuTeDSL / CUDA backend choice when this pytest module is done."""
+    """Start each test from the environment's choice of the CuTeDSL / CUDA backend, which the
+    tests that compare the two change, and restore it after."""
+    set_cutedsl_backend(cutedsl_enabled)
     yield
     set_cutedsl_backend(cutedsl_enabled)
 
@@ -123,11 +133,15 @@ def quantize(quantizer, x, noop_flag=None, out=None):
     return out.quantize_(x, noop_flag=noop_flag)
 
 
-def get_cfg_key(stochastic_rounding, fast_math, row_scaled, columnwise):
-    """Mirror of NVFP4QuantConfig::to_key (quantize_transpose_nvfp4_cutedsl.cuh)."""
+def get_cfg_key(stochastic_rounding, fast_math, row_scaled, columnwise, rht=None):
+    """Mirror of NVFP4QuantConfig::to_key (quantize_transpose_nvfp4_cutedsl.cuh). For the RHT cast
+    fusion, rht is (rowwise, swizzled scales)."""
     major, minor = device_compute_capability()
     flags = (stochastic_rounding, fast_math, row_scaled, columnwise)
-    return f"cutedsl_nvfp4_sm{major * 10 + minor}_" + "_".join("1" if f else "0" for f in flags)
+    key = f"cutedsl_nvfp4_sm{major * 10 + minor}_" + "_".join("1" if f else "0" for f in flags)
+    if rht is not None:
+        key += "_rht_" + "_".join("1" if f else "0" for f in rht)
+    return key
 
 
 def extract_quantized_output(out, shape, rowwise, columnwise):
@@ -281,12 +295,15 @@ def test_cast_noop_flag(flag_is_set):
     device_compute_capability()[0] != 10, reason="CuTeDSL stochastic rounding needs SM 10.x"
 )
 @pytest.mark.parametrize("direction", DIRECTIONS, ids=get_direction_id)
-@pytest.mark.parametrize("kernel", ["g2r", "g2s-unaligned", "g2s-fastmath"])
+@pytest.mark.parametrize("kernel", ["g2r", "g2s-unaligned", "g2s-fastmath", "rht", "rht-swizzled"])
 def test_stochastic_rounding(kernel, direction, monkeypatch):
     """Every 16-element block holds one exact 6.0, which makes the encode coefficient exactly 1.0,
     and the other elements are 2.75: 3/4 of the way from 2 to 3 on the E2M1 grid. Correct
     stochastic rounding sends them to 3 with probability 0.75 and is deterministic for a fixed
-    seed. The g2s cases force the g2s kernel with a 16-byte-aligned input or fast math."""
+    seed. The g2s cases force the g2s kernel with a 16-byte-aligned input or fast math. The rht
+    cases quantize with the RHT, with compact or GEMM-swizzled scales; the columnwise output takes
+    its own input (see rht_columnwise_probe_input). On random input, their scales and amaxes must
+    equal those of round to nearest."""
     rowwise, columnwise = direction
     fast_math = kernel == "g2s-fastmath"
     monkeypatch.setenv("NVTE_USE_FAST_MATH", "1" if fast_math else "0")
@@ -299,19 +316,42 @@ def test_stochastic_rounding(kernel, direction, monkeypatch):
     x[:, ::NVFP4_BLOCK_SIZE] = 6.0
     probe = x == 2.75
     quantizer = make_quantizer(rowwise, columnwise, stochastic_rounding=True)
+    rht = kernel.startswith("rht")
+    swizzled = kernel == "rht-swizzled"
+    if rht:
+        quantizer = make_rht_quantizer(rowwise, columnwise, swizzled, stochastic_rounding=True)
+        x_col, probe_col = rht_columnwise_probe_input(quantizer, shape)
+    else:
+        x_col, probe_col = x, probe.T.contiguous()
 
     set_cutedsl_backend(True)
     try:
         out = extract_quantized_output(quantize(quantizer, x), shape, rowwise, columnwise)
         out_again = extract_quantized_output(quantize(quantizer, x), shape, rowwise, columnwise)
+        if rht and columnwise:
+            for o in (out, out_again):
+                o["columnwise data"] = extract_quantized_output(
+                    quantize(quantizer, x_col), shape, rowwise, columnwise
+                )["columnwise data"]
+        if rht:
+            # Stochastic rounding changes only the data: scales and amaxes equal round to nearest's.
+            x_rand = generate_input(shape)
+            rn_quantizer = make_rht_quantizer(rowwise, columnwise, swizzled)
+            sr = extract_quantized_output(quantize(quantizer, x_rand), shape, rowwise, columnwise)
+            rn = extract_quantized_output(
+                quantize(rn_quantizer, x_rand), shape, rowwise, columnwise
+            )
+            for name in sr:
+                if "data" not in name:
+                    assert torch.equal(sr[name], rn[name]), f"{name}: differs from round to nearest"
     finally:
         set_cutedsl_backend(False)
-    key = get_cfg_key(True, fast_math, False, columnwise)
+    key = get_cfg_key(True, fast_math, False, columnwise, rht=(rowwise, swizzled) if rht else None)
     assert tvm_ffi.get_global_func(key, allow_missing=True) is not None, key
 
     masks = {"rowwise data": probe}
     if columnwise:
-        masks["columnwise data"] = probe.T.contiguous()
+        masks["columnwise data"] = probe_col
     for name, mask in masks.items():
         assert torch.equal(out[name], out_again[name]), f"{name}: not deterministic"
         data = out[name]
@@ -386,3 +426,228 @@ def test_block_philox_matches_philox4x32():
             (seed_lo, seed_hi), (offset_lo, offset_hi, sub_lo, sub_hi), philox_rng.NUM_PHILOX_ROUNDS
         )
         assert [w & 0xFFFFFFFF for w in out] == expected, f"draw for {row}"
+
+
+# The CuTeDSL RHT kernels serve SM 10.x only; elsewhere the call stays on CUDA.
+requires_rht_cutedsl = pytest.mark.skipif(
+    device_compute_capability()[0] != 10, reason="the CuTeDSL RHT kernels need SM 10.x"
+)
+
+
+def make_rht_quantizer(rowwise, columnwise, swizzled_scales=False, stochastic_rounding=False):
+    quantizer = NVFP4Quantizer(
+        rowwise=rowwise,
+        columnwise=columnwise,
+        with_rht=True,
+        with_post_rht_amax=True,
+        stochastic_rounding=stochastic_rounding,
+    )
+    quantizer.optimize_for_gemm = swizzled_scales
+    return quantizer
+
+
+def rht_columnwise_probe_input(quantizer, shape):
+    """An input whose 16-element blocks of the columnwise output, after the transform, each hold
+    one 6.0 and fifteen 2.75s, and the mask of the 2.75s in that output."""
+    rows, cols = shape
+    # The columnwise output quantizes v @ rht_matrix for each 16-row block v of a column. The
+    # matrix is orthogonal and this v is exact in BF16, so the transform returns y exactly.
+    rht = quantizer.rht_matrix.double()
+    y = torch.full((NVFP4_BLOCK_SIZE,), 2.75, dtype=torch.float64, device="cuda")
+    y[0] = 6.0
+    v = (y @ rht.T).to(torch.bfloat16)
+    assert torch.equal(v.double() @ rht, y)
+    x = v.repeat(rows // NVFP4_BLOCK_SIZE)[:, None].expand(shape).contiguous()
+    probe = torch.arange(rows, device="cuda") % NVFP4_BLOCK_SIZE != 0
+    return x, probe.expand(cols, rows)
+
+
+# Waves of the CUDA kernel's grid above which RN calls with both outputs and compact scales stay on
+# CUDA, on SM 10.x (lower on SM 10.7).
+COMPACT_SCALES_MIN_WAVES = 2.5
+COMPACT_SCALES_MIN_WAVES_SM107 = 1.45
+
+
+@requires_rht_cutedsl
+@pytest.mark.parametrize(
+    "direction,swizzled_scales,stochastic_rounding,waves,cutedsl",
+    [
+        ((True, True), True, False, "many", True),
+        ((True, True), False, False, "above", False),
+        ((True, True), False, False, "below", True),
+        ((True, False), False, False, "above", True),
+        ((False, True), False, False, "above", True),
+        ((True, True), False, True, "above", True),
+    ],
+    ids=[
+        "swizzled-many",
+        "compact-above",
+        "compact-below",
+        "rowwise-compact-above",
+        "columnwise-compact-above",
+        "stochastic-compact-above",
+    ],
+)
+def test_rht_many_waves_use_cuda(direction, swizzled_scales, stochastic_rounding, waves, cutedsl):
+    """A call with compact scales whose CUDA grid of 128x1024 tiles covers the SMs more times than
+    the threshold stays on CUDA without a report if it rounds to nearest and has both outputs.
+    Fewer waves, one output, or stochastic rounding stay on CuTeDSL, and so do GEMM-swizzled
+    scales at many waves."""
+    if device_compute_capability() == (10, 7):
+        min_waves = COMPACT_SCALES_MIN_WAVES_SM107
+    else:
+        min_waves = COMPACT_SCALES_MIN_WAVES
+    rows = 16384
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    if waves == "many":
+        col_tiles = 18432 // 128
+    else:
+        col_tiles = math.ceil((math.floor(min_waves * sms) + 1) / (rows // 1024))
+        col_tiles -= waves == "below"
+    shape = (rows, 128 * col_tiles)
+    quantizer = make_rht_quantizer(*direction, swizzled_scales, stochastic_rounding)
+    x = generate_input(shape)
+    quantize(quantizer, x)  # compile outside the profile
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        quantize(quantizer, x)
+    names = [event.name for event in prof.events()]
+    assert any("NVFP4QuantizeRHTG2SKernel" in name for name in names) == cutedsl
+    assert any("row_col_rht_gemm_device" in name for name in names) != cutedsl
+
+
+RHT_DIRECTIONS = [(True, False), (False, True), (True, True)]
+
+get_rht_direction_id = lambda d: "-".join(n for n, f in zip(("rowwise", "columnwise"), d) if f)
+
+
+def amax_bits(out):
+    """The amaxes of a quantized output as int32 bits, so NaN and the sign of zero compare too."""
+    amaxes = {"rowwise amax": out._amax_rowwise, "columnwise amax": out._amax_columnwise}
+    return {name: a.view(torch.int32).clone() for name, a in amaxes.items() if a is not None}
+
+
+def rht_amax_bits(quantizer, x, out=None):
+    """The amaxes the RHT quantizer computes for x. Also assert that the CuTeDSL RHT amax kernel was
+    registered, so the CUDA kernels did not serve it."""
+    out = quantize(quantizer, x, out=out)
+    major, minor = device_compute_capability()
+    flags = (out._amax_rowwise is not None, out._amax_columnwise is not None)
+    key = f"cutedsl_nvfp4_rht_amax_sm{major * 10 + minor}_" + "_".join(
+        "1" if f else "0" for f in flags
+    )
+    assert tvm_ffi.get_global_func(key, allow_missing=True) is not None, key
+    return amax_bits(out)
+
+
+def reference_amax_bits(quantizer, x):
+    """The amaxes of x and of RHT(X^T) from the reference quantizer, as amax_bits gives them."""
+    ref = NVFP4QuantizerRef(
+        dtype=reference_utils.Fp4Formats.E2M1,
+        rowwise=quantizer.rowwise_usage,
+        columnwise=quantizer.columnwise_usage,
+        with_rht=True,
+    ).quantize(x)
+    amaxes = {
+        "rowwise amax": ref.global_amax_row if quantizer.rowwise_usage else None,
+        "columnwise amax": ref.global_amax_col if quantizer.columnwise_usage else None,
+    }
+    return {name: a.view(torch.int32).clone() for name, a in amaxes.items() if a is not None}
+
+
+def assert_same_bits(got, expected, tag):
+    assert got.keys() == expected.keys(), tag
+    for name, bits in expected.items():
+        assert torch.equal(got[name], bits), f"{tag}: {name} {got[name]} != {bits}"
+
+
+@requires_rht_cutedsl
+@pytest.mark.parametrize("direction", RHT_DIRECTIONS, ids=get_rht_direction_id)
+def test_rht_amax_fresh(direction):
+    """Calls into the same output, the second with smaller amaxes, each give their own amaxes:
+    nothing of a call is left for the next."""
+    shape = (1024, 2048)
+    quantizer = make_rht_quantizer(*direction)
+    inputs = [generate_input(shape), generate_input(shape, seed=SEED + 1) * 2.0**-8]
+    out = quantizer.make_empty(shape, dtype=torch.bfloat16, device="cuda")
+    for x in inputs + inputs:
+        assert_same_bits(
+            rht_amax_bits(quantizer, x, out=out),
+            reference_amax_bits(quantizer, x),
+            get_rht_direction_id(direction),
+        )
+
+
+@requires_rht_cutedsl
+@pytest.mark.parametrize("direction", RHT_DIRECTIONS, ids=get_rht_direction_id)
+def test_rht_amax_cuda_graph(direction):
+    """A captured RHT quantize gives each replay the amaxes of an eager call."""
+    shape = (1024, 2048)
+    quantizer = make_rht_quantizer(*direction)
+    inputs = [generate_input(shape, seed=SEED + i) * 2.0 ** (-4 * i) for i in range(3)]
+    expected = [rht_amax_bits(quantizer, x) for x in inputs]
+    x_static = inputs[0].clone()
+    out = quantizer.make_empty(shape, dtype=torch.bfloat16, device="cuda")
+    # Compile and load the kernels before the capture.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        out.quantize_(x_static)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out.quantize_(x_static)
+    for i in (1, 0, 2, 2, 1):
+        x_static.copy_(inputs[i])
+        graph.replay()
+        assert_same_bits(amax_bits(out), expected[i], f"replay of input {i}")
+
+
+@requires_rht_cutedsl
+def test_rht_amax_cuda_graph_many_calls():
+    """Graphs with more captured calls than one workspace chunk holds, captured one after another,
+    give each call the amaxes of an eager call."""
+    shape, calls = (64, 128), 1100
+    quantizer = make_rht_quantizer(True, True)
+    outs = [quantizer.make_empty(shape, dtype=torch.bfloat16, device="cuda") for _ in range(calls)]
+    for capture in range(2):
+        scale = 2.0 ** (-8 * capture)
+        x = generate_input((calls * shape[0], shape[1]), seed=SEED + capture) * scale
+        inputs = x.split(shape[0])
+        expected = [rht_amax_bits(quantizer, x_i) for x_i in inputs]
+        # Compile and load the kernels before the capture.
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            outs[0].quantize_(inputs[0])
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for x_i, out in zip(inputs, outs):
+                out.quantize_(x_i)
+        graph.replay()
+        for i, out in enumerate(outs):
+            assert_same_bits(amax_bits(out), expected[i], f"capture {capture}, call {i}")
+        # The next capture may take this graph's workspace slots.
+        del graph
+        torch.cuda.synchronize()
+
+
+@requires_rht_cutedsl
+def test_rht_amax_concurrent_streams():
+    """Calls on two streams at once each give the amaxes of an eager call on the default stream."""
+    shape = (2048, 4096)
+    quantizer = make_rht_quantizer(True, True)
+    inputs = [generate_input(shape, seed=SEED + i) * 2.0 ** (-4 * i) for i in range(2)]
+    expected = [rht_amax_bits(quantizer, x) for x in inputs]
+    outs = [quantizer.make_empty(shape, dtype=torch.bfloat16, device="cuda") for _ in inputs]
+    streams = [torch.cuda.Stream() for _ in inputs]
+    for stream in streams:
+        stream.wait_stream(torch.cuda.current_stream())
+    for _ in range(8):
+        for x, out, stream in zip(inputs, outs, streams):
+            with torch.cuda.stream(stream):
+                out.quantize_(x)
+    for stream in streams:
+        torch.cuda.current_stream().wait_stream(stream)
+    for i, out in enumerate(outs):
+        assert_same_bits(amax_bits(out), expected[i], f"stream {i}")

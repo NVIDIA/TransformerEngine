@@ -57,20 +57,47 @@ class NVFP4QuantizeConfig:
         use_fast_math: bool,
         row_scaled_nvfp4: bool,
         return_transpose: bool,
+        with_rht: bool = False,
+        return_rowwise: bool = True,
+        with_gemm_swizzled_scales: bool = False,
+        rht_amax: bool = False,
     ):
         self.USE_STOCHASTIC_ROUNDING = use_stochastic_rounding
         self.USE_FAST_MATH = use_fast_math
         if row_scaled_nvfp4 and return_transpose:
             raise ValueError("row-scaled NVFP4 with a transposed output is not implemented")
+        if with_rht and (row_scaled_nvfp4 or use_fast_math):
+            raise ValueError("the RHT cast fusion with row scaling or fast math is not implemented")
+        if not with_rht and (not return_rowwise or with_gemm_swizzled_scales):
+            raise ValueError(
+                "NVFP4 quantization without the RHT always returns rowwise data with compact scales"
+            )
+        if not (return_rowwise or return_transpose):
+            raise ValueError("NVFP4 quantization must return rowwise or columnwise data")
+        if rht_amax and (not with_rht or use_stochastic_rounding or with_gemm_swizzled_scales):
+            raise ValueError(
+                "the RHT amax kernel is an RHT config without stochastic rounding or a scale layout"
+            )
         self.ROW_SCALED_NVFP4 = row_scaled_nvfp4
         self.RETURN_TRANSPOSE = return_transpose
+        # The columnwise output is the quantized RHT(X^T) (nvte_quantize_with_hadamard_transform).
+        self.WITH_RHT = with_rht
+        self.RETURN_ROWWISE = return_rowwise
+        self.WITH_GEMM_SWIZZLED_SCALES = with_gemm_swizzled_scales
+        # The kernel computes the amaxes of nvte_hadamard_transform_amax instead of quantizing:
+        # the amax of X if RETURN_ROWWISE, and the amax of RHT(X^T) if RETURN_TRANSPOSE.
+        self.RHT_AMAX = rht_amax
 
     def __str__(self):
         return (
             f"NVFP4QuantizeConfig(use_stochastic_rounding={self.USE_STOCHASTIC_ROUNDING}, "
             f"use_fast_math={self.USE_FAST_MATH}, "
             f"row_scaled_nvfp4={self.ROW_SCALED_NVFP4}, "
-            f"return_transpose={self.RETURN_TRANSPOSE})"
+            f"return_transpose={self.RETURN_TRANSPOSE}, "
+            f"with_rht={self.WITH_RHT}, "
+            f"return_rowwise={self.RETURN_ROWWISE}, "
+            f"with_gemm_swizzled_scales={self.WITH_GEMM_SWIZZLED_SCALES}, "
+            f"rht_amax={self.RHT_AMAX})"
         )
 
     __repr__ = __str__
@@ -172,8 +199,21 @@ def compile_cutedsl_function_from_cfg(cfg):
     Return the compiled CuTeDSL function object for the given NVFP4 quantization config.
 
     The fake tensors below are what fix the compiled ABI, so they must agree with `__call__`'s
-    signature.
+    signature. The RHT cast fusion (quantize_nvfp4_rht_g2s) and the RHT amax kernel
+    (quantize_nvfp4_rht_amax) have their own ABIs.
     """
+
+    if cfg.RHT_AMAX:
+        # pylint: disable-next=import-outside-toplevel
+        from .quantize_nvfp4_rht_amax import compile_rht_amax_function_from_cfg
+
+        return compile_rht_amax_function_from_cfg(cfg)
+
+    if cfg.WITH_RHT:
+        # pylint: disable-next=import-outside-toplevel
+        from .quantize_nvfp4_rht_g2s import compile_rht_function_from_cfg
+
+        return compile_rht_function_from_cfg(cfg)
 
     kernel_obj = NVFP4QuantizeEntry(cfg)
 
@@ -274,11 +314,18 @@ def get_nvfp4_quantization_function(
     use_fast_math: bool,
     row_scaled_nvfp4: bool,
     return_transpose: bool,
+    with_rht: bool = False,
+    return_rowwise: bool = True,
+    with_gemm_swizzled_scales: bool = False,
+    rht_amax: bool = False,
 ) -> bool:
     """Compile the NVFP4 quantize kernel for this config and register it in the TVM-FFI global
     registry under EXACTLY `fn_name` (the key the C++ dispatcher built). Returns True if a kernel
     is registered under `fn_name`, False if the config is unsupported or compilation failed, in
     which case the caller caches the negative result and falls back to the CUDA C++ kernel.
+
+    With rht_amax the kernel is the amax stage of NVFP4 quantization with the RHT instead
+    (nvte_hadamard_transform_amax, hadamard_transform_amax_cutedsl.cuh).
     """
 
     # Already registered (e.g. by a prior call) -> supported.
@@ -301,6 +348,10 @@ def get_nvfp4_quantization_function(
             use_fast_math=use_fast_math,
             row_scaled_nvfp4=row_scaled_nvfp4,
             return_transpose=return_transpose,
+            with_rht=with_rht,
+            return_rowwise=return_rowwise,
+            with_gemm_swizzled_scales=with_gemm_swizzled_scales,
+            rht_amax=rht_amax,
         )
     except ValueError as e:
         # The exception message states exactly why the config is unsupported. Surfacing it as a

@@ -16,6 +16,7 @@
 #include "common/common.h"
 #include "common/util/ptx.cuh"
 #include "common/utils.cuh"
+#include "hadamard_transform_amax_cutedsl.cuh"
 #include "hadamard_transform_utils.cuh"
 
 namespace transformer_engine {
@@ -589,6 +590,12 @@ void hadamard_transform_amax(const Tensor& input_, Tensor& output_, uint16_t ran
   const bool return_transposed_amax = output_transpose_amax.dptr != nullptr;
   if (!return_identity_amax && !return_transposed_amax &&
       !return_pre_rht_amax) {  // Nothing to do/ill-defined behavior.
+    return;
+  }
+
+  if (cutedsl_backend::hadamard_transform_amax_cutedsl(
+          input_, reinterpret_cast<float*>(output_pre_rht_amax.dptr),
+          reinterpret_cast<float*>(output_transpose_amax.dptr), random_sign_mask_t, stream)) {
     return;
   }
 
