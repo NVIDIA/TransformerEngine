@@ -360,6 +360,90 @@ INSTANTIATE_TEST_SUITE_P(OperatorTest, MXFP4MXFP8GemmTestSuite,
                                             ::testing::ValuesIn(mxfp4_gemm_shapes)),
                          mxfp4_gemm_test_name);
 
+TEST(GemmTest, MXFP4MXFP8Bias) {
+  if (getDeviceComputeCapability() < blackwellComputeCapability) {
+    GTEST_SKIP() << "MXFP4 x MXFP8 GEMM requires compute capability 10.0+";
+  }
+  const size_t m = 128, n = 128, k = 128;
+  std::mt19937 gen(5678);
+  Tensor workspace("workspace", std::vector<size_t>{kWorkspaceBytes}, DType::kByte);
+  const float alpha = 1.f;
+  const float beta = 0.f;
+
+  for (const bool transa : {true, false}) {
+    const auto A_shape = transa ? std::vector<size_t>{m, k} : std::vector<size_t>{k, m};
+    const std::vector<size_t> B_shape{n, k};
+    const auto A_values = exact_mx_values(A_shape[0], A_shape[1], transa, e2m1_grid, &gen);
+    const auto B_values = exact_mx_values(n, k, true, mxfp8_grid, &gen);
+    Tensor A_fp32("A_fp32", A_shape, DType::kFloat32);
+    Tensor B_fp32("B_fp32", B_shape, DType::kFloat32);
+    set_data(&A_fp32, A_values);
+    set_data(&B_fp32, B_values);
+    Tensor A("A", A_shape, DType::kFloat4E2M1, transa, !transa, NVTE_MXFP4_1D_SCALING);
+    Tensor B("B", B_shape, DType::kFloat8E4M3, true, false, NVTE_MXFP8_1D_SCALING);
+    A.set_with_gemm_swizzled_scales(true);
+    B.set_with_gemm_swizzled_scales(true);
+    nvte_quantize(A_fp32.data(), A.data(), nullptr, 0);
+    nvte_quantize(B_fp32.data(), B.data(), nullptr, 0);
+
+    const std::vector<float> zero_c(n * m, 0.f);
+    const auto base_ref =
+        reference_gemm(A_values, transa, B_values, false, zero_c, alpha, 0.f, m, n, k);
+    const auto bias_values = random_values(m, &gen);
+
+    for (const DType bias_dtype : {DType::kFloat32, DType::kFloat16, DType::kBFloat16}) {
+      Tensor bias("bias", std::vector<size_t>{m}, bias_dtype);
+      set_data(&bias, bias_values);
+
+      std::vector<float> expected = base_ref;
+      for (size_t row = 0; row < n; ++row) {
+        for (size_t col = 0; col < m; ++col) {
+          expected[row * m + col] += bias_values[col];
+        }
+      }
+
+      for (const DType out_dtype : {DType::kBFloat16, DType::kFloat32}) {
+        Tensor D("D", std::vector<size_t>{n, m}, out_dtype);
+        MatmulConfigWrapper config;
+        config.set_bias_tensor(bias.data());
+        nvte_cublas_gemm(transa, false, &alpha, A.data(), B.data(), &beta, nullptr, D.data(),
+                         workspace.data(), config, 0);
+        NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+
+        const auto expected_cast = cast_values(expected, out_dtype);
+        const auto [atol, rtol] = getTolerances(out_dtype);
+        compareResults("D", D, expected_cast.data(), true, atol, rtol);
+      }
+    }
+  }
+}
+
+TEST(GemmTest, MXFP4MXFP8NonTileAlignedM) {
+  for (const DType out_dtype : {DType::kBFloat16, DType::kFloat32}) {
+    run_mxfp4_mxfp8_gemm_test({out_dtype, true, {24, 128, 128}}, Accumulation::None);
+  }
+}
+
+TEST(GemmTest, MXFP4MXFP8InsufficientWorkspaceOnSM12x) {
+  const int32_t cc = getDeviceComputeCapability();
+  if (cc < 120 || cc >= 130) {
+    GTEST_SKIP() << "SM12x workspace transpose check only applies to SM 12.x";
+  }
+  const size_t m = 128, n = 128, k = 128;
+  Tensor A("A", std::vector<size_t>{k, m}, DType::kFloat4E2M1, false, true, NVTE_MXFP4_1D_SCALING);
+  Tensor B("B", std::vector<size_t>{n, k}, DType::kFloat8E4M3, true, false, NVTE_MXFP8_1D_SCALING);
+  A.set_with_gemm_swizzled_scales(true);
+  B.set_with_gemm_swizzled_scales(true);
+  Tensor D("D", std::vector<size_t>{n, m}, DType::kBFloat16);
+  Tensor tiny_workspace("workspace", std::vector<size_t>{(m * k) / 2 - 1}, DType::kByte);
+  const float alpha = 1.f;
+  const float beta = 0.f;
+  MatmulConfigWrapper config;
+  EXPECT_THROW(nvte_cublas_gemm(false, false, &alpha, A.data(), B.data(), &beta, nullptr, D.data(),
+                                tiny_workspace.data(), config, 0),
+               std::runtime_error);
+}
+
 /* GEMM with C that is incompatible with D */
 TEST(GemmTest, InvalidAccumulationInput) {
   const size_t m = 32, n = 64, k = 16;
