@@ -59,28 +59,28 @@ Format support by compute capability
      - No
    * - 8.9 (Ada)
      - Yes
-     - Yes [1]_
+     - Yes
      - No
      - No
      - No
    * - 9.0 (Hopper)
      - Yes
      - Yes
-     - Yes [2]_
+     - Yes
      - No
      - No
    * - 10.0, 10.3 (Blackwell DC)
      - Yes
      - Yes
-     - Yes [2]_
+     - Yes
      - Yes
      - Yes
    * - 12.0 (Blackwell workstation)
      - Yes
      - Yes
-     - Yes [2]_
-     - No [3]_
-     - Partial [4]_
+     - Yes
+     - No [1]_
+     - Partial [2]_
 
 * **BF16** requires compute capability 8.0 or higher.
 * **FP8 (per tensor)** covers the :class:`~transformer_engine.common.recipe.DelayedScaling`
@@ -91,15 +91,10 @@ Format support by compute capability
 * **MXFP8** is the :class:`~transformer_engine.common.recipe.MXFP8BlockScaling` recipe.
 * **NVFP4** is the :class:`~transformer_engine.common.recipe.NVFP4BlockScaling` recipe.
 
-.. [1] On Ada (compute capability 8.9), FP8 additionally requires cuBLASLt
-   version 12.1.3.x or higher.
-
-.. [2] FP8 block scaling additionally requires CUDA 12.9 or higher.
-
-.. [3] MXFP8 is not yet supported on compute capability 12.0 and higher
+.. [1] MXFP8 is not yet supported on compute capability 12.0 and higher
    (support is currently limited to compute capability 10.0 through 10.x).
 
-.. [4] The full NVFP4 recipe is supported on compute capability 10.x GPUs. On
+.. [2] The full NVFP4 recipe is supported on compute capability 10.x GPUs. On
    12.x GPUs, NVFP4 supports the forward pass or training with random Hadamard
    transform (RHT) and stochastic rounding disabled.
 

@@ -60,7 +60,7 @@ UV and virtual environments
 
    ``CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED`` can occur when Transformer Engine is built against
    the container's system cuDNN while packages inside the virtual environment install a different
-   ``nvidia-cudnn-cu12`` or ``nvidia-cudnn-cu13`` version. When building from source, point the
+   ``nvidia-cudnn-cu13`` version. When building from source, point the
    build and runtime to cuDNN in the virtual environment:
 
    .. code-block:: bash
