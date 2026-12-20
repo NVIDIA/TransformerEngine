@@ -359,6 +359,44 @@ def test_unfused_rope_thd_vs_bshd(
         assert output_unfused_sbhd.is_contiguous()
 
 
+# A short frequency table uses the original THD grid; a long one, the linear grid.
+@pytest.mark.parametrize("freqs_length", [64, 65536])
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_fused_rope_thd_rows_past_last_sequence(freqs_length: int, cp_size: int) -> None:
+    device = torch.device("cuda:0")
+    head_num, hidden_size = 4, 128
+    # Sequences of 16 and 24 tokens on this CP rank, then 8 rows that belong to no sequence.
+    num_valid, num_tokens = 40, 48
+    cu_seqlens = torch.tensor([0, 16, num_valid], dtype=torch.int32, device=device) * cp_size
+    t = torch.rand(num_tokens, head_num, hidden_size, device=device, requires_grad=True)
+    grad_output = torch.rand_like(t)
+    freqs = RotaryPositionEmbedding(hidden_size)(freqs_length)
+    kwargs = dict(tensor_format="thd", cu_seqlens=cu_seqlens, cp_size=cp_size, cp_rank=0)
+
+    # Fill new allocations with NaN, so rows the kernels leave unwritten show up.
+    deterministic = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    fill = torch.utils.deterministic.fill_uninitialized_memory
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.utils.deterministic.fill_uninitialized_memory = True
+    try:
+        output = apply_rotary_pos_emb(t, freqs, fused=True, **kwargs)
+        output.backward(grad_output)
+    finally:
+        torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
+        torch.utils.deterministic.fill_uninitialized_memory = fill
+
+    # The unfused path takes only the rows of the sequences.
+    t_valid = t[:num_valid].detach().clone().requires_grad_(True)
+    output_unfused = apply_rotary_pos_emb(t_valid, freqs, fused=False, **kwargs)
+    output_unfused.backward(grad_output[:num_valid])
+
+    torch.testing.assert_close(output[:num_valid], output_unfused)
+    torch.testing.assert_close(t.grad[:num_valid], t_valid.grad)
+    assert torch.equal(output[num_valid:], torch.zeros_like(output[num_valid:]))
+    assert torch.equal(t.grad[num_valid:], torch.zeros_like(t.grad[num_valid:]))
+
+
 @pytest.mark.parametrize("start_positions", [True, False])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("seq_length", [2, 8, 2048, 4096])
