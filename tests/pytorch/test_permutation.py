@@ -2344,9 +2344,7 @@ def test_make_row_id_masked_load_well_defined():
         # the running count of routed entries across experts in expert-major
         # order, matching the pass-1/pass-2 block-cumsum construction.
         n_routed = rm.sum(dim=1)
-        row_id_map = torch.full(
-            (num_tokens, num_experts * 2 + 1), -1, dtype=torch.int32
-        )
+        row_id_map = torch.full((num_tokens, num_experts * 2 + 1), -1, dtype=torch.int32)
         row_id_map[:, -1] = n_routed
         # Build the dense destination rows in expert-major order.
         dest = 0
@@ -2365,7 +2363,14 @@ def test_make_row_id_masked_load_well_defined():
 
     torch.manual_seed(0)
     for num_tokens, num_experts in [
-        (3, 2), (5, 3), (1, 1), (17, 4), (64, 8), (129, 6), (256, 16), (1025, 8),
+        (3, 2),
+        (5, 3),
+        (1, 1),
+        (17, 4),
+        (64, 8),
+        (129, 6),
+        (256, 16),
+        (1025, 8),
     ]:
         routing_map = (torch.rand(num_tokens, num_experts) > 0.5).to(torch.int32)
         num_out_tokens = int(routing_map.sum().item())
@@ -2373,11 +2378,15 @@ def test_make_row_id_masked_load_well_defined():
         ref = reference_row_id_map(routing_map, num_tokens, num_experts, num_out_tokens)
         # n_routed (last column) must match exactly.
         assert torch.equal(got[:, -1], ref[:, -1]), (
-            num_tokens, num_experts, got[:, -1], ref[:, -1]
+            num_tokens,
+            num_experts,
+            got[:, -1],
+            ref[:, -1],
         )
         # Destination rows (columns [0, num_experts)) must match exactly.
         assert torch.equal(got[:, :num_experts], ref[:, :num_experts]), (
-            num_tokens, num_experts,
-            got[:, :num_experts].tolist(), ref[:, :num_experts].tolist(),
+            num_tokens,
+            num_experts,
+            got[:, :num_experts].tolist(),
+            ref[:, :num_experts].tolist(),
         )
-
