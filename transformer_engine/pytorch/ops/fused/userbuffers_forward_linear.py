@@ -416,7 +416,7 @@ class UserbuffersForwardLinear(FusedOperation):
             if not isinstance(window[0], BasicLinear):
                 continue
             linear = window[0]
-            if linear._userbuffers_options is None:
+            if linear._userbuffers_options is None or linear.batch_invariant:
                 continue
 
             # Check if next op is bias

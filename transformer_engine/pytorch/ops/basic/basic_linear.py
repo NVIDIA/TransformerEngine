@@ -23,7 +23,7 @@ from ...distributed import (
 )
 from ...quantization import FP8GlobalStateManager, QuantizerRole, Recipe
 from ...module._common import set_quantizer_amax_reduction_group
-from ...tensor import Quantizer
+from ...tensor import MXFP4Quantizer, MXFP8Quantizer, Quantizer
 from ...tensor.float8_tensor import Float8Quantizer
 from ...tensor.storage.float8_tensor_storage import Float8TensorStorage
 from ...utils import (
@@ -64,6 +64,7 @@ class BasicLinearFwdArgs:
     tensor_parallel_size: int
     sequence_parallel: bool
     bias: Optional[torch.Tensor] = None
+    batch_invariant: bool = False
 
 
 @dataclass(slots=True)
@@ -155,12 +156,17 @@ class BasicLinear(BasicOperation):
         Megatron-LM. This argument along with weight tensor having
         attribute ``overwrite_main_grad`` set to ``True`` will
         overwrite ``main_grad`` instead of accumulating.
+    batch_invariant : bool, default = False
+        Use cuDNN's batch-invariant dense BF16 or block-scaled forward GEMM.
+        The backward GEMMs use the standard implementation.
     userbuffers_options, dict, optional
         Options for overlapping tensor-parallel communication with
         compute using Userbuffers. This feature is highly
         experimental.
 
     """
+
+    batch_invariant = False
 
     def __init__(
         self,
@@ -175,6 +181,7 @@ class BasicLinear(BasicOperation):
         rng_state_tracker_function: Optional[Callable[[], CudaRNGStatesTracker]] = None,
         accumulate_into_main_grad: bool = False,
         userbuffers_options: Optional[dict[str, Any]] = None,
+        batch_invariant: bool = False,
     ) -> None:
         super().__init__()
 
@@ -232,6 +239,7 @@ class BasicLinear(BasicOperation):
 
         # Whether to accumulate weight gradient into main_grad
         self._accumulate_into_main_grad: bool = accumulate_into_main_grad
+        self.batch_invariant = batch_invariant
 
         # Userbuffers options
         self._userbuffers_options: Optional[dict[str, Any]] = userbuffers_options
@@ -479,6 +487,12 @@ class BasicLinear(BasicOperation):
                 or getattr(self, "_with_quantized_weight", False)
                 or is_quantized_tensor(weight)
             )
+            if (
+                self.batch_invariant
+                and weight_quantizer.internal
+                and isinstance(weight_quantizer, (MXFP8Quantizer, MXFP4Quantizer))
+            ):
+                weight_quantizer.optimize_for_gemm = True
 
         # Recipe-specific configuration
         # Note: This function may be called in base class constructor,
@@ -526,6 +540,7 @@ class BasicLinear(BasicOperation):
         output_quantizer: Optional[Quantizer] = None,
         input_requires_grad: bool = True,
         weight_requires_grad: bool = True,
+        batch_invariant: bool = False,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """Functional API for forward pass
 
@@ -574,6 +589,8 @@ class BasicLinear(BasicOperation):
         weight_requires_grad: bool, default = True
             Whether the loss gradient w.r.t. the weight tensor is
             required in the backward pass.
+        batch_invariant: bool, default = False
+            Use cuDNN's batch-invariant dense BF16 or block-scaled GEMM.
 
         Returns
         -------
@@ -701,7 +718,9 @@ class BasicLinear(BasicOperation):
         _wait_async(x_async)
         x_async = None
 
-        # Perform GEMM
+        if batch_invariant and bias is not None:
+            bias = bias.to(dtype)
+
         y, *_ = general_gemm(
             w,
             x,
@@ -712,6 +731,7 @@ class BasicLinear(BasicOperation):
             accumulate=accumulate_into_out,
             out=y,
             bias=bias,
+            batch_invariant=batch_invariant,
         )
 
         # Reduce tensor-parallel output if needed
@@ -1109,6 +1129,7 @@ class BasicLinear(BasicOperation):
         return BasicLinearFwdArgs(
             input_=input_,
             weight=self.weight,
+            batch_invariant=self.batch_invariant,
             dtype=maybe_autocast_dtype(default_dtype=self.weight.dtype),
             input_requires_grad=basic_op_ctxs[0].requires_grad,
             weight_requires_grad=basic_op_ctxs[0].requires_grad and self.weight.requires_grad,
@@ -1134,6 +1155,7 @@ class BasicLinear(BasicOperation):
             input=args.input_,
             weight=args.weight,
             bias=args.bias,
+            batch_invariant=args.batch_invariant,
             dtype=args.dtype,
             input_requires_grad=args.input_requires_grad,
             weight_requires_grad=args.weight_requires_grad,

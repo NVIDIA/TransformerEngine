@@ -354,6 +354,56 @@ Optimizers
 .. autoapiclass:: transformer_engine.pytorch.optimizers.FusedAdam
   :members: update_param
 
+Batch-invariant GEMM
+--------------------
+
+.. autoapifunction:: transformer_engine.pytorch.cpp_extensions.general_gemm
+
+Pass ``batch_invariant=True`` to :class:`transformer_engine.pytorch.Linear` or
+:class:`transformer_engine.pytorch.ops.Linear` to select the same cuDNN forward
+GEMM. Both layers provide backward. Callers that manage their own gradients
+can call the low-level forward directly:
+
+.. code-block:: python
+
+    from transformer_engine.pytorch.cpp_extensions import general_gemm
+
+    output, *_ = general_gemm(weight, inputs, layout="TN", bias=bias, batch_invariant=True)
+
+Dense BF16 accepts an optional bias. Block-scaled GEMM takes rowwise quantized
+TE operands and returns BF16 or FP16. Use the same call with ``bias=None``
+and an explicit ``out_dtype``. Supported activation and weight pairs are MXFP8
+with MXFP8 or MXFP4, MXFP4 with MXFP4, NVFP4 with NVFP4 (per-tensor global
+scales), and E4M3 FP8 with 1x128 activation scales and 128x128 weight scales.
+Support depends on the GPU and cuDNN Frontend. Pre-swizzled MX and NV scales
+bind directly. Other supported scale layouts are converted when needed.
+
+To reuse buffers, pass a contiguous, 16-byte-aligned ``out`` with the result
+shape, dtype and device. The first return value is this tensor.
+An optional ``workspace`` supplies scratch space for plans that need it.
+Use a contiguous, 16-byte-aligned FP32 tensor on the input device. cuDNN
+uses only the required prefix. The output and this prefix must be disjoint
+from each other and from the inputs. Omit either buffer to let TE
+allocate it as needed.
+
+TE reuses validated operand geometry across allocations with matching tensor
+types, shapes, strides, dtypes, devices and base alignment. Dense inputs
+with non-unit inner strides, overlapping rows or unaligned rows
+are prepared on each call. Block-scaled inputs with plain scales are reordered
+on each call. The dense and block-scaled layout caches each hold up to 512
+metadata entries. Each result uses the caller's current buffers.
+
+Both paths use the input's exact row count. cuDNN Frontend's graph cache
+reuses plans for the same GPU, geometry and format across PyTorch streams
+and threads. On a cache miss, TE requests a batch-invariant plan using cuDNN's
+A and fallback heuristics. Each call binds its current tensors by UID.
+Warm up each shape before CUDA Graph capture. TE retains captured plans for
+the life of the process so that replay remains valid after cache eviction.
+
+The numerical guarantee applies to the GEMM with fixed quantized values and
+scales. A quantizer that derives a global scale from the current batch can
+change the values presented to GEMM when the batch changes.
+
 Deprecated functions
 --------------------
 

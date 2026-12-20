@@ -121,9 +121,11 @@ class ForwardLinearBiasActivation(FusedOperation):
                 # Row tensor-parallelism requires communication after
                 # the GEMM
                 matches_pattern = False
-            elif window[0].weight.dtype not in (torch.float16, torch.bfloat16):
-                # cuBLAS only supports fused GEMM+bias+activation with
-                # FP16 and BF16 output
+            elif not window[0].batch_invariant and window[0].weight.dtype not in (
+                torch.float16,
+                torch.bfloat16,
+            ):
+                # The cuDNN path uses the compute dtype for both weight and bias.
                 matches_pattern = False
 
             if matches_pattern:
