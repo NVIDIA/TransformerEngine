@@ -157,7 +157,8 @@ __device__ __forceinline__ PARAM_T stochastic_round_fp32_to_16bit(const float x,
   }
 }
 
-// Reconstruct a 31-bit FP32 value from the self-contained SR remainder layout:
+// Reconstruct an FP31 master weight (1 sign + 8 exponent + 22 mantissa bits, LSB = 0) from
+// the self-contained SR remainder layout:
 //   p_rem[15:1] = upper 15 bits of the 16-bit FP32 remainder (in native FP32 bit positions)
 //   p_rem[0]    = stochastic-rounding carry bit added to truncated BF16 bits
 __device__ __forceinline__ float reconstruct_bf16_remainder_sr(const int16_t p_bf16,
@@ -168,15 +169,16 @@ __device__ __forceinline__ float reconstruct_bf16_remainder_sr(const int16_t p_b
   return __uint_as_float((hi << 16) | (raw & 0xFFFEu));
 }
 
-// Two-stage unbiased stochastic rounding into the self-contained 31-bit remainder format:
-//   1. Stochastically round bit 0 to obtain an unbiased 31-bit float (22-bit mantissa),
+// Two-stage unbiased stochastic rounding into the self-contained FP31 + carry remainder format
+// (effective FP31 master weight with 22-bit mantissa; bit 0 reserved for the SR carry flag):
+//   1. Stochastically round bit 0 to obtain an unbiased FP31 master (u32_even, LSB = 0),
 //      guarding max finite FP32 (0x7F7FFFFF) against overflowing to Inf.
 //   2. Independently stochastically round the upper 15 remainder bits (u32_even[15:1]) to BF16
 //      with P(carry = 1 | u32_even) = (u32_even & 0xFFFE) / 65536 for all values in
 //      [-BF16_MAX, BF16_MAX]. By iterated expectation, E[bf16(hi + carry)] == E[u32_even] == x.
 //   3. Mirroring TE's satfinite SR convention, finite values with |x| >= BF16_MAX clamp carry = 0
 //      so the model-visible BF16 value saturates to +/-BF16_MAX instead of +/-Inf while (p, rem)
-//      preserves the finite 31-bit master.
+//      preserves the finite FP31 master.
 __device__ __forceinline__ void split_bf16_remainder_sr(const float x, const uint32_t rand16,
                                                         int16_t &out_p, int16_t &out_rem) {
   const uint32_t u32 = __float_as_uint(x);

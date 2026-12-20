@@ -116,11 +116,11 @@ class FusedAdam(torch.optim.Optimizer):
             ``capturable=True`` (CUDA graphs). Rounding is unbiased across each target
             format's finite range and saturates finite values strictly outside that range to
             ``+/-MAX_NORM``. When combined with ``store_param_remainders=True`` on BF16
-            parameters, encodes a self-contained 31-bit master parameter (22-bit mantissa) in
-            ``(param_bf16, int16_remainder)`` with bits [15:1] storing the upper 15
-            remainder bits in their native FP32 bit positions and bit 0 storing the carry
-            bit; checkpoints saved in that mode should be loaded with the same
-            ``stochastic_rounding`` setting.
+            parameters, master weights use an effective FP31 format (1 sign + 8 exponent +
+            22 mantissa bits) stored in ``(param_bf16, int16_remainder)``, with remainder
+            bits [15:1] holding the upper 15 FP32 remainder bits in native bit positions
+            and bit 0 reserved for the stochastic-rounding carry flag; checkpoints saved
+            in that mode should be loaded with the same ``stochastic_rounding`` setting.
             (default: False)
     """
 
@@ -555,9 +555,9 @@ class FusedAdam(torch.optim.Optimizer):
         if store_remainders:
             bits = local_values.float().contiguous().view(torch.int32)
             if self.stochastic_rounding:
-                # Pack into the 31-bit stochastic-rounding remainder layout:
+                # Pack into the FP31 + bit-0 carry stochastic-rounding remainder layout:
                 #   bits 15:1 = upper 15 bits of the 16-bit FP32 remainder (native FP32 positions)
-                #   bit 0     = carry bit added to truncated BF16 bits
+                #   bit 0     = stochastic-rounding carry bit added to truncated BF16 bits
                 is_nonfinite = (bits & 0x7F800000) == 0x7F800000
                 is_nan = (bits & 0x7FFFFFFF) > 0x7F800000
                 can_round = (~is_nonfinite) & ((bits & 0x7FFFFFFF) < 0x7F7FFFFF)
