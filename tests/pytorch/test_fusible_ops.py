@@ -6,6 +6,7 @@ from __future__ import annotations
 
 
 from collections.abc import Iterable, Sequence
+import contextlib
 import io
 import os
 import math
@@ -1419,7 +1420,7 @@ class TestFuser:
         size: int,
         num_groups: int,
         dtype: torch.dtype,
-        device: torch.device | str,
+        device: torch.device | str | None,
     ) -> torch.nn.Module:
         """Construct an op for the deferred initialization tests"""
         kwargs = {"device": device, "dtype": dtype}
@@ -1469,11 +1470,17 @@ class TestFuser:
         ),
     )
     @pytest.mark.parametrize("reset_submodules", (False, True))
+    @pytest.mark.parametrize(
+        "meta_device",
+        ("meta", torch.device("meta"), None),
+        ids=("str", "torch.device", "default_device"),
+    )
     def test_deferred_param_init(
         self,
         *,
         op_type: str,
         reset_submodules: bool,
+        meta_device: torch.device | str | None,
         size: int = 32,
         num_groups: int = 2,
         dtype: torch.dtype = torch.bfloat16,
@@ -1492,9 +1499,10 @@ class TestFuser:
         x = torch.randn(in_shape, dtype=dtype, device=device, requires_grad=True)
         x_ref = x.detach().clone().requires_grad_()
 
-        # Construct op on meta device
+        # Construct op on meta device. None requests PyTorch's default device.
         op_kwargs = {"size": size, "num_groups": num_groups, "dtype": dtype}
-        op = self._make_op(op_type, device="meta", **op_kwargs)
+        with torch.device("meta") if meta_device is None else contextlib.nullcontext():
+            op = self._make_op(op_type, device=meta_device, **op_kwargs)
         with pytest.raises(RuntimeError, match="reset_parameters"):
             op(x, *extra_inputs)
 

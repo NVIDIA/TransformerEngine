@@ -25,6 +25,7 @@ from ...utils import (
     canonicalize_dtype,
     devices_match,
     get_default_init_method,
+    is_meta_device,
 )
 from .._common import (
     get_accumulate_flag_in_param,
@@ -66,7 +67,8 @@ class BatchedLinear(BasicOperation):
     bias : bool, default = True
         Add one learned bias of shape ``[G, R]``.
     device : torch.device, default = default CUDA device
-        Parameter device.
+        Parameter device. If ``None`` and PyTorch's default device is meta,
+        parameters are created on the meta device.
     dtype : torch.dtype, default = default dtype
         Parameter datatype.
     rng_state_tracker_function : callable, optional
@@ -122,7 +124,7 @@ class BatchedLinear(BasicOperation):
                 f"(got {input_batch_dim})"
             )
 
-        device = canonicalize_device(device)
+        device = torch.device("meta") if is_meta_device(device) else canonicalize_device(device)
         dtype = canonicalize_dtype(dtype)
         if dtype not in _HIGH_PRECISION_DTYPES:
             raise ValueError(

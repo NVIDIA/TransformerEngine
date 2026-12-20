@@ -53,7 +53,12 @@ from transformer_engine.pytorch.distributed import (
     CudaRNGStatesTracker,
 )
 from transformer_engine.pytorch.jit import no_torch_dynamo
-from transformer_engine.pytorch.utils import SplitAlongDim
+from transformer_engine.pytorch.utils import (
+    SplitAlongDim,
+    canonicalize_device,
+    init_method_constant,
+    is_meta_device,
+)
 from transformer_engine.pytorch.graph import is_graph_capturing
 from transformer_engine.pytorch.attention.inference import InferenceParams
 
@@ -821,6 +826,10 @@ class DotProductAttention(TransformerEngineBaseModule):
                      and :math:`\text{max_logit}` is of shape ``[h]``.
     name : Optional[str], default = None
                 module instance name.
+    device : Optional[Union[torch.device, str]], default = None
+                device of the ``'learnable'`` softmax offset. If ``None``, the default CUDA
+                device, or the meta device if PyTorch's default device is meta. Parameters
+                on the meta device are initialized by :meth:`reset_parameters`.
 
     Parallelism parameters
     ----------------------
@@ -882,6 +891,7 @@ class DotProductAttention(TransformerEngineBaseModule):
         softmax_type: str = "vanilla",
         return_max_logit: Optional[bool] = False,
         name: Optional[str] = None,
+        device: Optional[Union[torch.device, str]] = None,
     ) -> None:
         super().__init__(name=name)
 
@@ -971,11 +981,11 @@ class DotProductAttention(TransformerEngineBaseModule):
                 self.num_attention_heads // self.tp_size, device=te_device_type()
             )
         if self.softmax_type == "learnable":
+            device = torch.device("meta") if is_meta_device(device) else canonicalize_device(device)
             self.register_parameter(
                 "softmax_offset",
-                Parameter(
-                    torch.zeros(self.num_attention_heads // self.tp_size, device=te_device_type())
-                ),
+                Parameter(torch.zeros(self.num_attention_heads // self.tp_size, device=device)),
+                init_fn=init_method_constant(0.0),
                 get_rng_state_tracker=get_rng_state_tracker,
             )
 
