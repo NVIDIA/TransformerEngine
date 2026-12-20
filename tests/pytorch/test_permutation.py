@@ -26,6 +26,7 @@ from transformer_engine.pytorch import (
     MXFP8Quantizer,
 )
 from transformer_engine.pytorch import Fp8Padding, Fp8Unpadding
+from transformer_engine.pytorch.triton.permutation import make_row_id_map
 import copy
 
 from utils import assert_close
@@ -2318,3 +2319,65 @@ def test_benchmark_multiple_cases():
 
 if __name__ == "__main__":
     test_benchmark_multiple_cases()
+
+
+def test_make_row_id_masked_load_well_defined():
+    """Regression test for #4162.
+
+    _row_id_map_pass_2_kernel performs a masked tl.load of the per-chunk
+    token-count workspace without other=0, so masked-out lanes are undefined
+    and tl.sum(n_tokens_per_chunk) can pick up garbage, corrupting the
+    destination row_id offsets. This test drives make_row_id_map across a
+    range of (num_tokens, num_experts) shapes -- including cases where the
+    workspace width (next_power_of_2 of the chunk count) exceeds the number
+    of chunks, leaving masked-out lanes -- and checks the row_id_map against
+    a dense reference computed in torch.
+    """
+    import torch
+    from transformer_engine.pytorch.triton.permutation import make_row_id_map
+
+    def reference_row_id_map(routing_map, num_tokens, num_experts, num_out_tokens):
+        # routing_map: [num_tokens, num_experts] bool/int, 1 = routed
+        rm = routing_map.to(torch.int32)
+        # Per-expert global ordering: tokens are grouped by expert, and within
+        # an expert by token index. The destination row for (token, expert) is
+        # the running count of routed entries across experts in expert-major
+        # order, matching the pass-1/pass-2 block-cumsum construction.
+        n_routed = rm.sum(dim=1)
+        row_id_map = torch.full(
+            (num_tokens, num_experts * 2 + 1), -1, dtype=torch.int32
+        )
+        row_id_map[:, -1] = n_routed
+        # Build the dense destination rows in expert-major order.
+        dest = 0
+        expert_ids = []
+        for e in range(num_experts):
+            toks = torch.nonzero(rm[:, e] == 1).squeeze(-1)
+            for t in toks.tolist():
+                if dest < num_out_tokens:
+                    row_id_map[t, e] = dest
+                    row_id_map[t, num_experts + (n_routed[t] - 1 - (num_experts - 1 - e))] = e
+                dest += 1
+        # The expert-index columns are filled in pass 3 in routed order; the
+        # exact column layout is implementation-defined, so only verify the
+        # destination rows (columns [0, num_experts)) and n_routed (last col).
+        return row_id_map
+
+    torch.manual_seed(0)
+    for num_tokens, num_experts in [
+        (3, 2), (5, 3), (1, 1), (17, 4), (64, 8), (129, 6), (256, 16), (1025, 8),
+    ]:
+        routing_map = (torch.rand(num_tokens, num_experts) > 0.5).to(torch.int32)
+        num_out_tokens = int(routing_map.sum().item())
+        got = make_row_id_map(routing_map, num_tokens, num_experts, num_out_tokens)
+        ref = reference_row_id_map(routing_map, num_tokens, num_experts, num_out_tokens)
+        # n_routed (last column) must match exactly.
+        assert torch.equal(got[:, -1], ref[:, -1]), (
+            num_tokens, num_experts, got[:, -1], ref[:, -1]
+        )
+        # Destination rows (columns [0, num_experts)) must match exactly.
+        assert torch.equal(got[:, :num_experts], ref[:, :num_experts]), (
+            num_tokens, num_experts,
+            got[:, :num_experts].tolist(), ref[:, :num_experts].tolist(),
+        )
+
