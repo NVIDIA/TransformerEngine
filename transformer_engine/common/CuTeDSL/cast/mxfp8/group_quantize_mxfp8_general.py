@@ -18,8 +18,7 @@ from cutlass import pipeline
 from cutlass import Boolean, Float32, Int32, Int64, Float8E8M0FNU
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.testing import assert_ as runtime_assert
-from cutlass.utils import TensorMapUpdateMode
-from cutlass.tensor_utils import TensorMapManager
+from cutlass.tensor_utils import TensorMapManager, TensorMapUpdateMode
 from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 
 from .quantize_mxfp8_common import (
@@ -44,12 +43,9 @@ from .group_quantize_mxfp8_common import (
     VARYING_FIRST_DIM,
     VARYING_LAST_DIM,
     VARYING_BOTH_DIMS,
-    MAX_SUPPORTED_TENSORS,
     BYTES_PER_TENSORMAP,
     INT64_PER_TENSORMAP,
-    ROWS_OFFSET,
-    COLS_OFFSET,
-    OFFSETS_OFFSET,
+    grouped_tma_metadata_offsets,
     MXFP8GroupQuantizeConfig,
     MXFP8GroupQuantizeKernelBase,
 )
@@ -132,14 +128,12 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
         """Index of the tensor whose element range holds `offset` (find_tensor_from_offsets)."""
         low = Int32(1)
         hi = Int32(num_tensors)
-        # Enough bisection steps for any group of up to MAX_SUPPORTED_TENSORS members.
-        for _ in cutlass.range_constexpr(MAX_SUPPORTED_TENSORS.bit_length()):
-            if low < hi:
-                mid = low + (hi - low) // 2
-                if Int64(mOffsets[mid]) <= offset:
-                    low = mid + 1
-                else:
-                    hi = mid
+        while low < hi:
+            mid = low + (hi - low) // 2
+            if Int64(mOffsets[mid]) <= offset:
+                low = mid + 1
+            else:
+                hi = mid
         return low - 1
 
     @cute.jit
@@ -149,7 +143,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
             cute.make_ptr(
                 Float8E8M0FNU,
                 mS.iterator.toint() + base,
-                cute.AddressSpace.gmem,
+                cutlass.AddressSpace.gmem,
                 assumed_align=4,
             ),
             layout,
@@ -210,7 +204,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
         mLastDims: Optional[
             cute.Tensor
         ],  # int64[num_tensors] (VARYING_LAST_DIM / VARYING_BOTH_DIMS)
-        mTensormaps: Optional[cute.Tensor],  # flat int64 view of CUDA TensorMapStorage
+        mTensormaps: Optional[cute.Tensor],  # flat int64 view of the caller's TMA workspace
         num_tensors: Int32,
         mNoop: cute.Pointer,  # f32 cast_noop flag; may be null, checked on device
         mActInput: Optional[cute.Tensor],  # activation input, only with WITH_DACT
@@ -303,6 +297,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
                 mFirstDims,
                 mLastDims,
                 mTensormaps,
+                num_tensors,
                 first_logical_dim,
                 last_logical_dim,
                 mX.element_type,
@@ -353,6 +348,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
         mFirstDims: Optional[cute.Tensor],
         mLastDims: Optional[cute.Tensor],
         mTensormaps: cute.Tensor,
+        num_tensors: Int32,
         first_logical_dim: Int64,
         last_logical_dim: Int64,
         dtype: cutlass.Constexpr[Type[cutlass.Numeric]],
@@ -363,7 +359,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
     ) -> None:
         """Update the per-tensor TMA descriptors for the group quantization kernel.
 
-        mTensormaps is a flat int64 view of CUDA's TensorMapStorage: four descriptor
+        mTensormaps is a flat int64 view of the caller's TMA workspace: four descriptor
         arrays followed by the rows, cols, and offsets arrays.
         """
         cfg = self.cfg
@@ -398,27 +394,28 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
                     tensor_id,
                 )
 
-        mTensormaps[ROWS_OFFSET + tensor_id] = Int64(rows)
-        mTensormaps[COLS_OFFSET + tensor_id] = Int64(cols)
-        mTensormaps[OFFSETS_OFFSET + tensor_id] = base_offset
+        rows_offset, cols_offset, offsets_offset = grouped_tma_metadata_offsets(num_tensors)
+        mTensormaps[rows_offset + tensor_id] = Int64(rows)
+        mTensormaps[cols_offset + tensor_id] = Int64(cols)
+        mTensormaps[offsets_offset + tensor_id] = base_offset
 
         tmap = TensorMapManager(TensorMapUpdateMode.GMEM, BYTES_PER_TENSORMAP)
         # Obtain the pointers of these descriptors
         desc_x = tmap.get_tensormap_ptr(
             mTensormaps.iterator
-            + (INPUT_SLOT * MAX_SUPPORTED_TENSORS + tensor_id) * INT64_PER_TENSORMAP
+            + (INPUT_SLOT * Int64(num_tensors) + tensor_id) * INT64_PER_TENSORMAP
         )
         desc_orow = tmap.get_tensormap_ptr(
             mTensormaps.iterator
-            + (ROWWISE_OUTPUT_SLOT * MAX_SUPPORTED_TENSORS + tensor_id) * INT64_PER_TENSORMAP
+            + (ROWWISE_OUTPUT_SLOT * Int64(num_tensors) + tensor_id) * INT64_PER_TENSORMAP
         )
         desc_ocol = tmap.get_tensormap_ptr(
             mTensormaps.iterator
-            + (COLWISE_OUTPUT_SLOT * MAX_SUPPORTED_TENSORS + tensor_id) * INT64_PER_TENSORMAP
+            + (COLWISE_OUTPUT_SLOT * Int64(num_tensors) + tensor_id) * INT64_PER_TENSORMAP
         )
         desc_act = tmap.get_tensormap_ptr(
             mTensormaps.iterator
-            + (ACT_INPUT_SLOT * MAX_SUPPORTED_TENSORS + tensor_id) * INT64_PER_TENSORMAP
+            + (ACT_INPUT_SLOT * Int64(num_tensors) + tensor_id) * INT64_PER_TENSORMAP
         )
 
         # Zero-sized groups: creating a descriptor with a zero extent is invalid,
@@ -431,7 +428,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
                     cute.make_ptr(
                         elt_dtype,
                         tensor.iterator.toint() + base_offset * (elt_dtype.width // 8),
-                        cute.AddressSpace.gmem,
+                        cutlass.AddressSpace.gmem,
                         assumed_align=16,
                     ),
                     member_layout,
@@ -469,7 +466,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
     @cute.jit
     def _make_shared_storage(
         self,
-        smem: cutlass.Constexpr[cutlass.utils.SmemAllocator],
+        smem: cutlass.Constexpr[cutlass.memory.SmemAllocator],
         dtype: cutlass.Constexpr[Type[cutlass.Numeric]],
     ) -> tuple[
         cute.Pointer,
@@ -694,7 +691,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
                             tidx,
                         )
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         # Layouts for sX, sO_row, sO_col, sActInput:
         # ((TILE_ROWS, TILE_COLS), PIPELINE_DEPTH):((TILE_COLS, 1), TILE_ROWS * TILE_COLS)
         # Layout for sDbias:
@@ -785,9 +782,10 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
             # grid = [workers_per_tensor, num_tensors, 1]
             tensor_id = Int32(bidy)
             # Extract tensor's metadata
-            member_rows = Int64(mTensormaps[ROWS_OFFSET + tensor_id])
-            member_cols = Int64(mTensormaps[COLS_OFFSET + tensor_id])
-            member_base = Int64(mTensormaps[OFFSETS_OFFSET + tensor_id])
+            rows_offset, cols_offset, offsets_offset = grouped_tma_metadata_offsets(num_tensors)
+            member_rows = Int64(mTensormaps[rows_offset + tensor_id])
+            member_cols = Int64(mTensormaps[cols_offset + tensor_id])
+            member_base = Int64(mTensormaps[offsets_offset + tensor_id])
             if member_rows > 0 and member_cols > 0:
                 # How many jobs does this tensor have in both directions
                 jobs_X_in_tensor = cute.ceil_div(member_cols, (self.TILE_COLS * self.NUM_TILES_X))
@@ -888,21 +886,19 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
                 # For non-single tensor case, we use persistent kernel so each CTA keeps processing jobs until none is left
                 desc_x = tmap.get_tensormap_ptr(
                     mTensormaps.iterator
-                    + (INPUT_SLOT * MAX_SUPPORTED_TENSORS + tensor_id) * INT64_PER_TENSORMAP
+                    + (INPUT_SLOT * Int64(num_tensors) + tensor_id) * INT64_PER_TENSORMAP
                 )
                 desc_out_row = tmap.get_tensormap_ptr(
                     mTensormaps.iterator
-                    + (ROWWISE_OUTPUT_SLOT * MAX_SUPPORTED_TENSORS + tensor_id)
-                    * INT64_PER_TENSORMAP
+                    + (ROWWISE_OUTPUT_SLOT * Int64(num_tensors) + tensor_id) * INT64_PER_TENSORMAP
                 )
                 desc_out_col = tmap.get_tensormap_ptr(
                     mTensormaps.iterator
-                    + (COLWISE_OUTPUT_SLOT * MAX_SUPPORTED_TENSORS + tensor_id)
-                    * INT64_PER_TENSORMAP
+                    + (COLWISE_OUTPUT_SLOT * Int64(num_tensors) + tensor_id) * INT64_PER_TENSORMAP
                 )
                 desc_act = tmap.get_tensormap_ptr(
                     mTensormaps.iterator
-                    + (ACT_INPUT_SLOT * MAX_SUPPORTED_TENSORS + tensor_id) * INT64_PER_TENSORMAP
+                    + (ACT_INPUT_SLOT * Int64(num_tensors) + tensor_id) * INT64_PER_TENSORMAP
                 )
 
                 if tidx == 0:
@@ -1019,7 +1015,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
                     tXg[(None, (tile_y, tile_x))],
                     tXs[(None, prod_state.index)],
                     tma_bar_ptr=barrier,
-                    tma_desc_ptr=tmap.get_tensormap_ptr(desc, cute.AddressSpace.generic),
+                    tma_desc_ptr=tmap.get_tensormap_ptr(desc, cutlass.AddressSpace.generic),
                 )
         # Notify the consumer that this SMEM buffer is ready for consumption
         pipeline_obj.producer_commit(prod_state)
@@ -1038,7 +1034,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
         sDbias: Optional[
             cute.Tensor
         ],  # SMEM buffer for the rowwise dbias reduction (rowwise-only dbias)
-        smem: cutlass.Constexpr[cutlass.utils.SmemAllocator],  # 2D tile scratch
+        smem: cutlass.Constexpr[cutlass.memory.SmemAllocator],  # 2D tile scratch
         descs: tuple[
             Optional[cute.Pointer], ...
         ],  # Per-tensor descriptors (x, act, out_row, out_col), None if single-tensor
@@ -1246,7 +1242,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
                                 tXs[(None, cons_state.index)],
                                 tXg[(None, (row_tile, tile_id_X))],
                                 tma_desc_ptr=tmap.get_tensormap_ptr(
-                                    desc, cute.AddressSpace.generic
+                                    desc, cutlass.AddressSpace.generic
                                 ),
                             )
                     # Commit all TMA operations of this iteration

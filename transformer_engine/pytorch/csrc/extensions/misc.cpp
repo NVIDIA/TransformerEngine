@@ -89,15 +89,15 @@ std::tuple<at::Tensor, std::vector<at::Tensor>> splits_to_offsets_multi(
     NVTEShape shape = nvte_make_shape(&length, 1);
     NVTEBasicTensor data = {outputs[i].data_ptr(),
                             static_cast<NVTEDType>(GetTransformerEngineDType(dtypes[i])), shape};
-    nvte_set_tensor_param_v2(outputs_nvte[i], kNVTERowwiseData, &data, sizeof(data));
+    nvte_set_tensor_param(outputs_nvte[i], kNVTERowwiseData, &data, sizeof(data));
     include_leading_zero_int[i] = include_leading_zero[i] ? 1 : 0;
   }
 
   auto split_sizes_nvte = makeTransformerEngineTensor(split_sizes_out);
   NVTE_SCOPED_GIL_RELEASE({
-    nvte_splits_to_offsets_multi_v2(split_sizes_nvte.data(), split_alignment, outputs_nvte.data(),
-                                    strides.data(), include_leading_zero_int.data(), num_outputs,
-                                    at::cuda::getCurrentCUDAStream());
+    nvte_splits_to_offsets_multi(split_sizes_nvte.data(), split_alignment, outputs_nvte.data(),
+                                 strides.data(), include_leading_zero_int.data(), num_outputs,
+                                 at::cuda::getCurrentCUDAStream());
   });
 
   return {split_sizes_out, std::move(outputs)};

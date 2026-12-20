@@ -23,7 +23,6 @@
 
 #include <cuda_runtime_api.h>
 #include <stddef.h>
-#include <stdint.h>
 #include <transformer_engine/comm_window.h>
 #include <transformer_engine/transformer_engine.h>
 
@@ -53,8 +52,6 @@ typedef struct {
   int max_recv_tokens_per_rank;
   /*! Token hidden dimension. */
   int hidden_dim;
-  /*! Max SMs for NCCL EP dispatch/combine kernels. 0 = default (32, clamped to device SM count). */
-  int num_comm_sms;
   /*! Widest token dtype the group will dispatch; sizes staging buffers.
    *  Required (no default): must be set to a real token dtype. Per-dispatch
    *  tensors may use any dtype with element size <= this. */
@@ -63,12 +60,37 @@ typedef struct {
    *  by NVTECommWindow handles and transfer in place (no staging copies);
    *  0 (default) = staged. */
   int zero_copy;
-  /*! Per-token top-k; sizes NCCL EP internal buffers. Required in eager mode
-   *  (max_recv_tokens_per_rank == 0); 0 = unset. */
+  /*! Upper bound on the per-layer top_k; sizes NCCL EP internal buffers. Required in eager
+   *  mode (max_recv_tokens_per_rank == 0); 0 = unset, which skips the bound check. */
   int num_topk;
   /*! Recv overflow policy. Nonzero drops tokens past max_recv_tokens_per_rank
    *  and continues; 0 (default) traps. Not supported in eager mode. */
   int drop_on_overflow;
+  /*! Nonzero makes EP outputs and gradients reproducible (with a slight performance overhead);
+   *  0 (default) allows nondeterministic token delivery and accumulation order. */
+  int deterministic;
+  /*! Nonzero when the overlapped ep_gemm.h ops run on this group. With deterministic, it forces
+   *  the scan metadata exchange. 0 (default) leaves the exchange to NCCL EP. */
+  int overlap;
+  /*! SMs the overlapped ep_gemm.h ops leave free for other streams; 0 (default) uses all SMs.
+   *  The MXFP8 backward requant is not bounded by it. */
+  int reserved_sms;
+  /*! SM budget of the forward dispatch NCCL EP kernels: nvte_ep_dispatch(_v2),
+   *  nvte_ep_prepare_and_dispatch. 0 (default) leaves it to NCCL EP. */
+  int dispatch_fwd_num_sms;
+  /*! SM budget of the forward combine NCCL EP kernels: nvte_ep_combine(_v2). 0 (default) leaves
+   *  it to NCCL EP. */
+  int combine_fwd_num_sms;
+  /*! SM budget of the backward dispatch NCCL EP kernels, which carry the combine's gradient:
+   *  nvte_ep_combine_bwd(_v2). 0 (default) inherits dispatch_fwd_num_sms. */
+  int dispatch_bwd_num_sms;
+  /*! SM budget of the backward combine NCCL EP kernels, which carry the dispatch's gradient:
+   *  nvte_ep_dispatch_bwd(_v2). 0 (default) inherits combine_fwd_num_sms. */
+  int combine_bwd_num_sms;
+  /*! SM budget of the local shuffle/permute kernels. 0 (default) leaves it to NCCL EP. */
+  int shuffle_num_sms;
+  /*! SM budget of the dispatch/combine preprocess kernels. 0 (default) leaves it to NCCL EP. */
+  int preprocess_num_sms;
 } NVTEEpGroupConfig;
 
 /*! \brief Per-layer configuration consumed by nvte_ep_handle_mem_size,
@@ -146,12 +168,16 @@ size_t nvte_ep_handle_mem_size(const NVTEEpLayerConfig* layer_cfg);
  *  \param[out]    recv_tokens_per_expert     [num_local_experts] int32/int64 counts.
  *  \param[out]    total_recv_tokens_per_rank Optional [1] int32/int64 scalar: padded
  *                                            recv-slot total for this rank. May be null.
+ *  \param[out]    expert_offsets             Optional [num_local_experts] int32/int64 padded
+ *                                            start row of each expert. May be null.
  *  \param[in]     layer_cfg                  Per-call layer configuration (struct_size set).
  *  \param[in]     stream                     CUDA stream.
+ *
+ *  The int outputs share one dtype.
  */
 void nvte_ep_prepare(NVTETensor handle_mem, NVTETensor topk_idx, NVTETensor recv_tokens_per_expert,
-                     NVTETensor total_recv_tokens_per_rank, const NVTEEpLayerConfig* layer_cfg,
-                     cudaStream_t stream);
+                     NVTETensor total_recv_tokens_per_rank, NVTETensor expert_offsets,
+                     const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
 
 /*! \brief Dispatch tokens (and routing weights) to expert ranks.
  *
@@ -186,13 +212,21 @@ void nvte_ep_dispatch(NVTETensor handle_mem, NVTETensor topk_idx, NVTETensor tok
                       NVTECommWindow recv_topk_weights_win, const NVTEEpLayerConfig* layer_cfg,
                       cudaStream_t stream);
 
-/*! \brief Deprecated alias for nvte_ep_dispatch. */
-void nvte_ep_dispatch_v2(NVTETensor handle_mem, NVTETensor topk_idx, NVTETensor tokens,
-                         NVTECommWindow tokens_win, NVTETensor topk_weights,
-                         NVTECommWindow topk_weights_win, NVTETensor recv_tokens,
-                         NVTECommWindow recv_tokens_win, NVTETensor recv_topk_weights,
-                         NVTECommWindow recv_topk_weights_win, const NVTEEpLayerConfig* layer_cfg,
-                         cudaStream_t stream);
+/*! \brief Deprecated alias for nvte_ep_dispatch.
+ *
+ *  \deprecated Use nvte_ep_dispatch instead.
+ */
+static inline void nvte_ep_dispatch_v2(NVTETensor handle_mem, NVTETensor topk_idx,
+                                       NVTETensor tokens, NVTECommWindow tokens_win,
+                                       NVTETensor topk_weights, NVTECommWindow topk_weights_win,
+                                       NVTETensor recv_tokens, NVTECommWindow recv_tokens_win,
+                                       NVTETensor recv_topk_weights,
+                                       NVTECommWindow recv_topk_weights_win,
+                                       const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream) {
+  nvte_ep_dispatch(handle_mem, topk_idx, tokens, tokens_win, topk_weights, topk_weights_win,
+                   recv_tokens, recv_tokens_win, recv_topk_weights, recv_topk_weights_win,
+                   layer_cfg, stream);
+}
 
 /*! \brief Fused prepare + dispatch.
  *
@@ -214,7 +248,7 @@ void nvte_ep_dispatch_v2(NVTETensor handle_mem, NVTETensor topk_idx, NVTETensor 
  *  \param[out]    recv_topk_weights      [recv_T] float32 per-slot weights.
  *  \param[in]     recv_topk_weights_win  Optional symmem window for recv_topk_weights.
  *  \param[out]    recv_tokens_per_expert [num_local_experts] int32/int64 counts.
- *  \param[out]    total_recv_tokens_per_rank Optional [1] int32/int64 scalar recv total. May be null.
+ *  \param[out]    total_recv_tokens_per_rank [1] int32/int64 scalar recv total, or null.
  *  \param[in]     layer_cfg              Per-call layer configuration (struct_size set).
  *  \param[in]     stream                 CUDA stream.
  */
@@ -244,9 +278,15 @@ void nvte_ep_prepare_and_dispatch(NVTETensor handle_mem, NVTETensor topk_idx, NV
 void nvte_ep_combine(NVTETensor handle_mem, NVTETensor expert_out, NVTECommWindow expert_out_win,
                      NVTETensor result, const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
 
-/*! \brief Deprecated alias for nvte_ep_combine. */
-void nvte_ep_combine_v2(NVTETensor handle_mem, NVTETensor expert_out, NVTECommWindow expert_out_win,
-                        NVTETensor result, const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
+/*! \brief Deprecated alias for nvte_ep_combine.
+ *
+ *  \deprecated Use nvte_ep_combine instead.
+ */
+static inline void nvte_ep_combine_v2(NVTETensor handle_mem, NVTETensor expert_out,
+                                      NVTECommWindow expert_out_win, NVTETensor result,
+                                      const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream) {
+  nvte_ep_combine(handle_mem, expert_out, expert_out_win, result, layer_cfg, stream);
+}
 
 /*! \brief Backward of dispatch: route per-recv-slot grads back to source.
  *
@@ -269,11 +309,19 @@ void nvte_ep_dispatch_bwd(NVTETensor handle_mem, NVTETensor grad, NVTECommWindow
                           NVTETensor grad_tokens, NVTETensor grad_topk_weights,
                           const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
 
-/*! \brief Deprecated alias for nvte_ep_dispatch_bwd. */
-void nvte_ep_dispatch_bwd_v2(NVTETensor handle_mem, NVTETensor grad, NVTECommWindow grad_win,
-                             NVTETensor g_recv_topk_weights, NVTECommWindow g_recv_topk_weights_win,
-                             NVTETensor grad_tokens, NVTETensor grad_topk_weights,
-                             const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
+/*! \brief Deprecated alias for nvte_ep_dispatch_bwd.
+ *
+ *  \deprecated Use nvte_ep_dispatch_bwd instead.
+ */
+static inline void nvte_ep_dispatch_bwd_v2(NVTETensor handle_mem, NVTETensor grad,
+                                           NVTECommWindow grad_win, NVTETensor g_recv_topk_weights,
+                                           NVTECommWindow g_recv_topk_weights_win,
+                                           NVTETensor grad_tokens, NVTETensor grad_topk_weights,
+                                           const NVTEEpLayerConfig* layer_cfg,
+                                           cudaStream_t stream) {
+  nvte_ep_dispatch_bwd(handle_mem, grad, grad_win, g_recv_topk_weights, g_recv_topk_weights_win,
+                       grad_tokens, grad_topk_weights, layer_cfg, stream);
+}
 
 /*! \brief Backward of combine: replicate each source-token grad to its recv
  *         slots from the forward.
@@ -293,10 +341,17 @@ void nvte_ep_combine_bwd(NVTETensor handle_mem, NVTETensor grad, NVTECommWindow 
                          NVTETensor grad_expert_out, NVTECommWindow grad_expert_out_win,
                          const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
 
-/*! \brief Deprecated alias for nvte_ep_combine_bwd. */
-void nvte_ep_combine_bwd_v2(NVTETensor handle_mem, NVTETensor grad, NVTECommWindow grad_win,
-                            NVTETensor grad_expert_out, NVTECommWindow grad_expert_out_win,
-                            const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream);
+/*! \brief Deprecated alias for nvte_ep_combine_bwd.
+ *
+ *  \deprecated Use nvte_ep_combine_bwd instead.
+ */
+static inline void nvte_ep_combine_bwd_v2(NVTETensor handle_mem, NVTETensor grad,
+                                          NVTECommWindow grad_win, NVTETensor grad_expert_out,
+                                          NVTECommWindow grad_expert_out_win,
+                                          const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream) {
+  nvte_ep_combine_bwd(handle_mem, grad, grad_win, grad_expert_out, grad_expert_out_win, layer_cfg,
+                      stream);
+}
 
 #ifdef __cplusplus
 }
