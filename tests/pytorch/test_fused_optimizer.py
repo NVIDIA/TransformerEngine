@@ -1607,10 +1607,9 @@ class TestFusedAdamStochasticRounding:
         param_bf16: torch.Tensor, remainder_i16: torch.Tensor
     ) -> torch.Tensor:
         raw = remainder_i16.to(torch.int32) & 0xFFFF
-        carry = raw >> 15
-        lo15 = raw & 0x7FFF
+        carry = raw & 1
         hi = ((param_bf16.view(torch.int16).to(torch.int32) & 0xFFFF) - carry) & 0xFFFF
-        return ((hi << 16) | (lo15 << 1)).to(torch.int32).view(torch.float32)
+        return ((hi << 16) | (raw & 0xFFFE)).to(torch.int32).view(torch.float32)
 
     @staticmethod
     def _make_opt(params, lr=1e-4, weight_decay=0.0, stochastic_rounding=True, **kwargs):
@@ -1915,6 +1914,8 @@ class TestFusedAdamStochasticRounding:
         )
         opt.update_param(param, source)
         rem = opt.state[param]["master_param"]
+        # 1.00390625 == 0x3F808000 -> hi=0x3F80, lo16_even=0x8000, carry=1 -> rem=0x8001 (-32767).
+        assert (rem[0].item() & 0xFFFF) == 0x8001
         restored = self._reconstruct_sr_master(param, rem)
         finite_mask = torch.isfinite(source)
         torch.testing.assert_close(

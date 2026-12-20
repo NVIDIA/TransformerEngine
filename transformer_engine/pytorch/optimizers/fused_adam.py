@@ -117,9 +117,10 @@ class FusedAdam(torch.optim.Optimizer):
             format's finite range and saturates finite values strictly outside that range to
             ``+/-MAX_NORM``. When combined with ``store_param_remainders=True`` on BF16
             parameters, encodes a self-contained 31-bit master parameter (22-bit mantissa) in
-            ``(param_bf16, int16_remainder)`` with bit 15 storing the carry bit and bits
-            [14:0] storing the upper 15 remainder bits; checkpoints saved in that mode
-            should be loaded with the same ``stochastic_rounding`` setting.
+            ``(param_bf16, int16_remainder)`` with bits [15:1] storing the upper 15
+            remainder bits in their native FP32 bit positions and bit 0 storing the carry
+            bit; checkpoints saved in that mode should be loaded with the same
+            ``stochastic_rounding`` setting.
             (default: False)
     """
 
@@ -555,17 +556,17 @@ class FusedAdam(torch.optim.Optimizer):
             bits = local_values.float().contiguous().view(torch.int32)
             if self.stochastic_rounding:
                 # Pack into the 31-bit stochastic-rounding remainder layout:
-                #   bit 15   = carry bit added to truncated BF16 bits
-                #   bits 14:0 = upper 15 bits of the 16-bit FP32 remainder
+                #   bits 15:1 = upper 15 bits of the 16-bit FP32 remainder (native FP32 positions)
+                #   bit 0     = carry bit added to truncated BF16 bits
                 is_nonfinite = (bits & 0x7F800000) == 0x7F800000
                 is_nan = (bits & 0x7FFFFFFF) > 0x7F800000
                 can_round = (~is_nonfinite) & ((bits & 0x7FFFFFFF) < 0x7F7FFFFF)
                 round_up_bit0 = can_round & ((bits & 1) != 0) & (((bits >> 1) & 1) != 0)
                 bits_even = (bits + round_up_bit0.to(torch.int32)) & ~1
                 hi = (bits_even >> 16) & 0xFFFF
-                lo15 = (bits_even >> 1) & 0x7FFF
+                lo16_even = bits_even & 0xFFFE
                 # Saturate finite masters above BF16_MAX to +/-BF16_MAX (carry = 0) instead of Inf.
-                carry = ((lo15 >= 0x4000) & ((hi & 0x7FFF) < 0x7F7F)).to(torch.int32)
+                carry = ((lo16_even >= 0x8000) & ((hi & 0x7FFF) < 0x7F7F)).to(torch.int32)
                 high_bits = torch.where(
                     is_nonfinite,
                     ((bits >> 16) & 0xFFFF) | torch.where(is_nan, 0x0040, 0),
@@ -573,8 +574,8 @@ class FusedAdam(torch.optim.Optimizer):
                 ).to(torch.int16)
                 remainders = torch.where(
                     is_nonfinite,
-                    torch.zeros_like(lo15),
-                    (carry << 15) | lo15,
+                    torch.zeros_like(lo16_even),
+                    lo16_even | carry,
                 ).to(torch.int16)
             else:
                 remainders = bits.to(torch.int16)

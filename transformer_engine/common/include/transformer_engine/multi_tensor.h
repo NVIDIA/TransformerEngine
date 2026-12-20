@@ -167,10 +167,10 @@ void nvte_multi_tensor_adam_param_remainder_cuda(
  *
  *  Each BF16 parameter and its INT16 remainder jointly encode a 31-bit master
  *  parameter (22-bit mantissa) using a self-contained bit layout:
- *  - remainder bit 15: carry bit added to the truncated BF16 bits
- *  - remainder bits [14:0]: upper 15 bits of the 16-bit FP32 remainder
+ *  - remainder bits [15:1]: upper 15 bits of the 16-bit FP32 remainder (in native FP32 bit positions)
+ *  - remainder bit 0: carry bit added to the truncated BF16 bits
  *  Master reconstruction subtracts the carry bit from the BF16 bits and
- *  appends ``(lo15 << 1)`` as the lower 16 bits, so reconstruction is
+ *  appends ``(rem & 0xFFFE)`` as the lower 16 bits, so reconstruction is
  *  independent of RNG state and safe across checkpoint resharding.
  *  Rounding is unbiased for all finite values in ``[-BF16_MAX, BF16_MAX]``;
  *  finite masters with ``|w| > BF16_MAX`` saturate the BF16 parameter to

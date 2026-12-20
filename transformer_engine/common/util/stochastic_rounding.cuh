@@ -158,23 +158,22 @@ __device__ __forceinline__ PARAM_T stochastic_round_fp32_to_16bit(const float x,
 }
 
 // Reconstruct a 31-bit FP32 value from the self-contained SR remainder layout:
-//   p_rem[15]   = stochastic-rounding carry bit added to truncated BF16 bits
-//   p_rem[14:0] = upper 15 bits (lo15) of the 16-bit FP32 remainder
+//   p_rem[15:1] = upper 15 bits of the 16-bit FP32 remainder (in native FP32 bit positions)
+//   p_rem[0]    = stochastic-rounding carry bit added to truncated BF16 bits
 __device__ __forceinline__ float reconstruct_bf16_remainder_sr(const int16_t p_bf16,
                                                                const int16_t p_rem) {
   const uint32_t raw = static_cast<uint16_t>(p_rem);
-  const uint32_t carry = raw >> 15;
-  const uint32_t lo15 = raw & 0x7FFFu;
+  const uint32_t carry = raw & 1u;
   const uint32_t hi = (static_cast<uint32_t>(static_cast<uint16_t>(p_bf16)) - carry) & 0xFFFFu;
-  return __uint_as_float((hi << 16) | (lo15 << 1));
+  return __uint_as_float((hi << 16) | (raw & 0xFFFEu));
 }
 
 // Two-stage unbiased stochastic rounding into the self-contained 31-bit remainder format:
 //   1. Stochastically round bit 0 to obtain an unbiased 31-bit float (22-bit mantissa),
 //      guarding max finite FP32 (0x7F7FFFFF) against overflowing to Inf.
-//   2. Independently stochastically round the upper 15 remainder bits (lo15) to BF16 with
-//      P(carry = 1 | u32_even) = lo15 / 32768 for all values in [-BF16_MAX, BF16_MAX].
-//      By iterated expectation, E[bf16(hi + carry)] == E[u32_even] == x.
+//   2. Independently stochastically round the upper 15 remainder bits (u32_even[15:1]) to BF16
+//      with P(carry = 1 | u32_even) = (u32_even & 0xFFFE) / 65536 for all values in
+//      [-BF16_MAX, BF16_MAX]. By iterated expectation, E[bf16(hi + carry)] == E[u32_even] == x.
 //   3. Mirroring TE's satfinite SR convention, finite values with |x| >= BF16_MAX clamp carry = 0
 //      so the model-visible BF16 value saturates to +/-BF16_MAX instead of +/-Inf while (p, rem)
 //      preserves the finite 31-bit master.
@@ -186,17 +185,17 @@ __device__ __forceinline__ void split_bf16_remainder_sr(const float x, const uin
   const uint32_t add_bit0 = (abs_u32 < 0x7F7FFFFFu) ? (rand16 & 1u) : 0u;
   const uint32_t u32_even = is_finite ? ((u32 + add_bit0) & ~1u) : u32;
   uint32_t hi = u32_even >> 16;
-  const uint32_t lo15 = is_finite ? ((u32_even >> 1) & 0x7FFFu) : 0u;
-  const uint32_t rand15 = (rand16 >> 1) & 0x7FFFu;
-  // When abs_u32 == 0x7F7EFFFF and add_bit0 == 1, u32_even == 0x7F7F0000 has lo15 == 0,
-  // so (lo15 + rand15) >> 15 == 0; thus abs_u32 < 0x7F7F0000 is bit-identical to
+  const uint32_t lo16_even = is_finite ? (u32_even & 0xFFFEu) : 0u;
+  const uint32_t rand16_even = rand16 & 0xFFFEu;
+  // When abs_u32 == 0x7F7EFFFF and add_bit0 == 1, u32_even == 0x7F7F0000 has lo16_even == 0,
+  // so (lo16_even + rand16_even) >> 16 == 0; thus abs_u32 < 0x7F7F0000 is bit-identical to
   // (hi & 0x7FFF) < 0x7F7F without a serial dependency on u32_even.
-  const uint32_t carry = (abs_u32 < 0x7F7F0000u) ? ((lo15 + rand15) >> 15) : 0u;
+  const uint32_t carry = (abs_u32 < 0x7F7F0000u) ? ((lo16_even + rand16_even) >> 16) : 0u;
   if (abs_u32 > 0x7F800000u) {
     hi |= 0x0040u;  // Ensure quiet NaN if payload lived only in lower 16 bits.
   }
   out_p = static_cast<int16_t>(hi + carry);
-  out_rem = static_cast<int16_t>((carry << 15) | lo15);
+  out_rem = static_cast<int16_t>(lo16_even | carry);
 }
 
 }  // namespace stochastic_rounding
