@@ -562,8 +562,12 @@ class _InjectGrad(torch.autograd.Function):
     # Only the primary-weight case avoids the unsupported tensor-scaled grouped cast.
     + [("nvfp4_rht", "grouped", True, True)],
 )
-def test_grouped_weight_cache(quantization, path, single_grouped_weight, quantized_weight):
+def test_grouped_weight_cache(
+    monkeypatch, quantization, path, single_grouped_weight, quantized_weight
+):
     """Check cache lifetime, independent FC flags and caller-owned output buffers."""
+    # Let the requested split alignment select the grouped or split path.
+    monkeypatch.delenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", raising=False)
     if quantization == "mxfp8" and not mxfp8_available:
         pytest.skip(reason_for_no_mxfp8)
     if quantization in nvfp4_variant_names and not nvfp4_available:

@@ -4031,8 +4031,10 @@ class TestFusedOps:
 
     @pytest.mark.parametrize("quantization", ("mxfp8", "nvfp4"))
     @pytest.mark.parametrize("grouped", (False, True))
-    def test_cached_weight_recipe_switch(self, quantization, grouped):
+    def test_cached_weight_recipe_switch(self, monkeypatch, quantization, grouped):
         """Returning to a cached fusion plan must restore its weight quantization too."""
+        # The deprecated override forces split_alignment=256, even on an unfused op.
+        monkeypatch.delenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", raising=False)
         maybe_skip_quantization(quantization)
         options = dict(device="cuda", dtype=torch.bfloat16)
         if grouped:
