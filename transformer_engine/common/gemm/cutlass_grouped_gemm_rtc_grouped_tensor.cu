@@ -49,14 +49,14 @@ struct NativeSetup {
   NativeExpert* experts;
   ScalePair* scales;
   uint64_t pack;
-  bool mx_tma, pack_b_scales;
+  bool mx_tma, pack_b_scales, dw48;
   NativeControl* control;
   const float *alpha, *beta;
   int groups, scalar_count, ta, tb, output_bytes, sms, tile_m_shift, tile_n_shift;
   bool has_c, packed_in_place, ne4;
   // V900 uses two descriptor templates for the whole launch. Each lane
   // specializes its own copies using GPU-resident expert dimensions.
-  uint32_t maps[2][32];
+  uint32_t maps[4][32];
 };
 
 __device__ __forceinline__ void require_metadata(bool valid) {
@@ -332,6 +332,20 @@ __global__ void prepare_native_grouped_metadata(NativeSetup p) {
         if (p.b_list) offsets[5] = 0;
         p.scales[i] = {scale_slice(p.a, m, k, offsets[4]),
                        scale_slice(p.b_list ? p.b_list[i] : p.b, n, k, offsets[5])};
+#if defined(__HGGCCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        if (p.dw48 && m && n && k) {
+          // Rebuild the scale strides from the actual expert K on every
+          // replay. No host readback or assumption of equal routing splits.
+          auto* maps = reinterpret_cast<uint32_t*>(p.experts + p.groups);
+          const int pitch = ((k + 127) / 128) * 128;
+          const int64_t rows = int64_t(n / 128) * (pitch / 32);
+          require_metadata(rows <= INT_MAX);
+          make_expert_map(maps + (2 * p.groups + i) * 32, p.maps[2],
+                          {p.scales[i].a, m / 128, pitch}, 4);
+          make_expert_map(maps + (3 * p.groups + i) * 32, p.maps[3], {p.scales[i].b, int(rows), 32},
+                          4);
+        }
+#endif
         if (p.pack_b_scales && m && n && k) {
           // The B tensor map already records its transpose destination.
           // Reuse that pointer slot for the scale source during packing.
@@ -556,14 +570,14 @@ bool rtc::mega_moe_grouped_forward_supported() {
 
 size_t native_grouped_gemm_workspace_size(size_t groups) {
   using namespace grouped_gemm_rtc;
-  NVTE_CHECK(
-      groups <= size_t(INT_MAX) && groups <= (std::numeric_limits<size_t>::max() - 768) /
-                   (sizeof(NativeExpert) + 2 * sizeof(CUtensorMap) + 2 * sizeof(ScalePair) +
-                    3 * sizeof(NativeStorage)),
-      "native grouped GEMM workspace size overflow");
+  NVTE_CHECK(groups <= size_t(INT_MAX) &&
+                 groups <= (std::numeric_limits<size_t>::max() - 768) /
+                               (sizeof(NativeExpert) + 4 * sizeof(CUtensorMap) +
+                                2 * sizeof(ScalePair) + 3 * sizeof(NativeStorage)),
+             "native grouped GEMM workspace size overflow");
   return DIVUP_TO_MULTIPLE(sizeof(NativeControl), size_t(128)) +
          DIVUP_TO_MULTIPLE(groups * sizeof(NativeExpert), size_t(128)) +
-         2 * groups * (sizeof(CUtensorMap) + sizeof(ScalePair)) +
+         groups * (4 * sizeof(CUtensorMap) + 2 * sizeof(ScalePair)) +
          3 * DIVUP_TO_MULTIPLE(groups * sizeof(NativeStorage), size_t(128));
 }
 
@@ -681,7 +695,7 @@ bool try_native_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGr
   memory += DIVUP_TO_MULTIPLE(sizeof(NativeControl), size_t(128));
   setup.experts = reinterpret_cast<NativeExpert*>(memory);
   memory += DIVUP_TO_MULTIPLE(groups * sizeof(NativeExpert), size_t(128));
-  if (v900) memory += 2 * groups * sizeof(CUtensorMap);
+  if (v900) memory += 4 * groups * sizeof(CUtensorMap);
   if (mx) {
     setup.scales = reinterpret_cast<ScalePair*>(memory);
     memory += 2 * groups * sizeof(ScalePair);
@@ -813,9 +827,23 @@ bool try_native_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGr
         uniform_n % chosen.tile_n == 0) {
       kernel.vector_mode = uniform_m > 0 && uniform_m % chosen.tile_m == 0 ? 3 : 2;
     }
+    const bool fp32_mx = kernel.mx_tma && output_dtype == DType::kFloat32 &&
+                         v900_dual_m(chosen, tma, 3) && uniform_n > 0 && uniform_n % 128 == 0 &&
+                         uniform_m > 0 && uniform_m % 256 == 0;
+    if (fp32_mx) kernel.vector_mode = 3;
+    setup.dw48 = fp32_mx && chosen.stages == 4 && k >= 1024 && v900_dw48_enabled();
+    if (setup.dw48) {
+      const SimpleTensor words(ws->data.dptr, {256, 256}, DType::kFloat32);
+      alignas(64) CUtensorMap map{};
+      create_2D_tensor_map(map, words, 256, 256, 2, 128, 256, 0, 32);
+      std::memcpy(setup.maps[2], &map, sizeof(map));
+      create_2D_tensor_map(map, words, 256, 256, 4, 32, 256, 0, 32, CU_TENSOR_MAP_SWIZZLE_128B);
+      std::memcpy(setup.maps[3], &map, sizeof(map));
+      kernel.vector_mode = kV900MxDw48;
+    }
     kernel.dual_m = v900_dual_m(chosen, tma, kernel.vector_mode);
     const int64_t uniform_k = transb ? setup.a.common_first : setup.a.common_last;
-    if (kernel.dual_m && uniform_n > 0) {
+    if (!fp32_mx && kernel.dual_m && uniform_n > 0) {
       const bool fixed_grid = kernel.vector_mode == 3;
       if (uniform_k > 0 && ((fixed_grid && uniform_k <= 1024) ||
                             (mx && (uniform_k <= 512 || uniform_k >= 4096))))
@@ -876,8 +904,11 @@ bool try_native_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGr
     V900Params params{setup.experts, setup.scales, setup.groups, setup.control};
     void* args[] = {&params};
     const uint64_t tasks = groups * uint64_t(DIVUP(m, chosen.tile_m)) * DIVUP(n, chosen.tile_n);
-    const int blocks = v900_grid(setup.sms, tasks, tma, kernel.dual_m, m, n, k, mx,
-                                 kernel.short_wgrad);
+    // Full MX FP32 tiles fit one resident CTA per SM. The device metadata
+    // still supplies each expert's exact K (including uneven route splits).
+    const int blocks =
+        fp32_mx ? static_cast<int>(std::min<uint64_t>(tasks, std::min(141, setup.sms)))
+                : v900_grid(setup.sms, tasks, tma, kernel.dual_m, m, n, k, mx, kernel.short_wgrad);
     NVTE_CALL_CHECK_CUDA_DRIVER(cuLaunchKernel, compiled.function, blocks, 1, 1,
                                 v900_threads(chosen, tma, kernel.dual_m), 1, 1, compiled.smem_size,
                                 static_cast<CUstream>(stream), args, nullptr);

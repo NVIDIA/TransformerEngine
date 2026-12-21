@@ -305,3 +305,46 @@ def test_v900_group_scale_and_transpose_bytes(token_major):
     assert torch.equal(col, ref.columnwise_data.view_as(x).transpose(1, 2).reshape(-1))
     assert torch.equal(sr, ref.scale_inv)
     assert torch.equal(sc, ref.columnwise_scale_inv)
+
+
+@pytest.mark.parametrize("width", [2048, 4096])
+def test_v900_indexer_reduction(monkeypatch, width):
+    """Keep the FP32 selection scores identical across the fused reduction."""
+    query = random_bf16(32, 2, 32, 128)
+    key = random_bf16(width, 2, 128)
+    weights = torch.randn(32, 2, 32, device="cuda")
+    monkeypatch.setenv("NVTE_V900_INDEXER", "0")
+    expected = v900_gemm.indexer_scores(query, key, weights)
+    monkeypatch.setenv("NVTE_V900_INDEXER", "1")
+    assert torch.equal(v900_gemm.indexer_scores(query, key, weights), expected)
+
+
+@pytest.mark.parametrize("width", [2048, 4096])
+def test_v900_indexer_selection_ties(width):
+    """Keep stable ties, padding holes and empty rows in the hard Top-K."""
+    pytest.importorskip("deep_select")
+    from transformer_engine.pytorch.cpp_extensions.v900_indexer import select
+
+    scores = torch.randint(-4, 4, (64, width), device="cuda").float()
+    scores[0] = -torch.inf
+    scores[1:5, ::2] = -torch.inf
+    scores[1:3, 300:] = -torch.inf
+    scores[5:10] = 0
+    ids = scores.argsort(dim=-1, descending=True, stable=True)[:, :512].sort(-1).values
+    expected = ids.masked_fill(~scores.gather(1, ids).isfinite(), -1).int()
+    assert torch.equal(select(scores, 512), expected)
+
+
+def test_v900_main_grad_guards(monkeypatch):
+    """Only use an eligible MCore FP32 buffer for direct accumulation."""
+    w = torch.nn.Parameter(random_bf16(256, 128))
+    monkeypatch.setenv("NVTE_V900_MAIN_GRAD", "1")
+    w.main_grad = torch.zeros_like(w, dtype=torch.float32)
+    assert not v900_gemm.has_main_grad(w)
+    w.grad_added_to_main_grad = False
+    assert v900_gemm.has_main_grad(w)
+    w.zero_out_wgrad = True
+    assert not v900_gemm.has_main_grad(w)
+    w.zero_out_wgrad = False
+    w.main_grad = torch.zeros_like(w)
+    assert not v900_gemm.has_main_grad(w)

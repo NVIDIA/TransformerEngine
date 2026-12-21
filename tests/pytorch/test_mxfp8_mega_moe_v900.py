@@ -121,73 +121,82 @@ def test_v900_tirx_peer_pack():
     assert torch.equal(dst.view(torch.int32).view_as(expected), expected)
 
 
-@pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
-def test_v900_two_stage_ep8(monkeypatch):
-    """Check the opt-in path, skipped and repeated slots and collective fallback."""
-    from transformer_engine.pytorch import _mega_moe_mx_two_stage as two_stage
-
+@pytest.fixture(scope="module")
+def ep8_group():
+    """Share one rendezvous and communicator across the two torchrun cases."""
     rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     dist.init_process_group("nccl", device_id=device)
     try:
-        torch.manual_seed(41000 + rank)
-
-        def sample(m, n, scale=1.0):
-            return (torch.randn(m, n, device=device) * scale).bfloat16().requires_grad_()
-
-        x = sample(4096, 5120)
-        w1 = sample(4608, 5120, 5120**-0.5)
-        w2 = sample(5120, 2304, 2304**-0.5)
-        ids = torch.rand(4096, 8, device=device).argsort(1)[:, :6].int()
-        ids[::13, 1] = ids[::13, 0]
-        ids[::17, 3] = -1
-        scores = torch.rand(4096, 6, device=device).softmax(1)
-        scores[::11, 0] = 0
-        scores.requires_grad_()
-        dy = torch.randn_like(x)
-        dy[:, ::89] *= 32
-        dy[:, 32:64] = 0
-
-        def forward(enabled, expected):
-            monkeypatch.setenv("NVTE_MOE_MX_FUSION", "two" if enabled else "0")
-            y = te.mxfp8_mega_moe(
-                x, ids, scores, [w1], [w2], ep_group=dist.group.WORLD, clamp_value=10.0
-            )
-            assert (type(y.grad_fn).__name__ == "MXTwoStageBackward") == expected
-            return y
-
-        def step(enabled):
-            y = forward(enabled, enabled)
-            return (y.detach(), *torch.autograd.grad(y, (x, scores, w1, w2), dy))
-
-        ref = step(False)
-        # Keep the four symbols recognized by the MegaMoE training profiler.
-        with patch.object(two_stage, "launch", wraps=two_stage.launch) as launch:
-            got = step(True)
-        names = [call.args[0] for call in launch.call_args_list]
-        assert [name for name in names if name.startswith("nvte_mega_moe_")] == [
-            "nvte_mega_moe_fwd_pull",
-            "nvte_mega_moe_fwd_scatter",
-            "nvte_mega_moe_dgrad_pull",
-            "nvte_mega_moe_dgrad_scatter",
-        ]
-        for actual, expected in zip(got[:-1], ref[:-1]):
-            assert torch.equal(actual, expected)
-        # Source dY has been row-quantized before column packing for dW2.
-        error = (got[-1].float() - ref[-1].float()).norm() / ref[-1].float().norm()
-        assert error < 1e-3, error.item()
-        with torch.no_grad():
-            checkpoint_output = te.mxfp8_mega_moe(
-                x, ids, scores, [w1], [w2], ep_group=dist.group.WORLD, clamp_value=10.0
-            )
-            assert torch.equal(checkpoint_output, ref[0])
-        assert torch.equal(forward(rank != 0, False), ref[0])
-        # Only six owners receive anything. All eight ranks must fall back.
-        ids.copy_(torch.arange(6, device=device))
-        assert torch.isfinite(forward(True, False)).all()
+        yield rank, device
     finally:
         dist.destroy_process_group()
+
+
+@pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
+def test_v900_two_stage_ep8(monkeypatch, ep8_group):
+    """Check the opt-in path, skipped and repeated slots and collective fallback."""
+    from transformer_engine.pytorch import _mega_moe_mx_two_stage as two_stage
+
+    monkeypatch.delenv("NVTE_MOE_MX_SOURCE", raising=False)
+
+    rank, device = ep8_group
+    torch.manual_seed(41000 + rank)
+
+    def sample(m, n, scale=1.0):
+        return (torch.randn(m, n, device=device) * scale).bfloat16().requires_grad_()
+
+    x = sample(4096, 5120)
+    w1 = sample(4608, 5120, 5120**-0.5)
+    w2 = sample(5120, 2304, 2304**-0.5)
+    ids = torch.rand(4096, 8, device=device).argsort(1)[:, :6].int()
+    ids[::13, 1] = ids[::13, 0]
+    ids[::17, 3] = -1
+    scores = torch.rand(4096, 6, device=device).softmax(1)
+    scores[::11, 0] = 0
+    scores.requires_grad_()
+    dy = torch.randn_like(x)
+    dy[:, ::89] *= 32
+    dy[:, 32:64] = 0
+
+    def forward(enabled, expected):
+        monkeypatch.setenv("NVTE_MOE_MX_FUSION", "two" if enabled else "0")
+        y = te.mxfp8_mega_moe(
+            x, ids, scores, [w1], [w2], ep_group=dist.group.WORLD, clamp_value=10.0
+        )
+        assert (type(y.grad_fn).__name__ == "MXTwoStageBackward") == expected
+        return y
+
+    def step(enabled):
+        y = forward(enabled, enabled)
+        return (y.detach(), *torch.autograd.grad(y, (x, scores, w1, w2), dy))
+
+    ref = step(False)
+    # Keep the four symbols recognized by the MegaMoE training profiler.
+    with patch.object(two_stage, "launch", wraps=two_stage.launch) as launch:
+        got = step(True)
+    names = [call.args[0] for call in launch.call_args_list]
+    assert [name for name in names if name.startswith("nvte_mega_moe_")] == [
+        "nvte_mega_moe_fwd_pull",
+        "nvte_mega_moe_fwd_scatter",
+        "nvte_mega_moe_dgrad_pull",
+        "nvte_mega_moe_dgrad_scatter",
+    ]
+    for actual, expected in zip(got[:-1], ref[:-1]):
+        assert torch.equal(actual, expected)
+    # Source dY has been row-quantized before column packing for dW2.
+    error = (got[-1].float() - ref[-1].float()).norm() / ref[-1].float().norm()
+    assert error < 1e-3, error.item()
+    with torch.no_grad():
+        checkpoint_output = te.mxfp8_mega_moe(
+            x, ids, scores, [w1], [w2], ep_group=dist.group.WORLD, clamp_value=10.0
+        )
+        assert torch.equal(checkpoint_output, ref[0])
+    assert torch.equal(forward(rank != 0, False), ref[0])
+    # Only six owners receive anything. All eight ranks must fall back.
+    ids.copy_(torch.arange(6, device=device))
+    assert torch.isfinite(forward(True, False)).all()
 
 
 @pytest.mark.parametrize(
@@ -271,3 +280,60 @@ def test_v900_mx_weight_list_guards():
         assert not mx._use_weight_list(invalid)
         with pytest.raises(RuntimeError):
             tex._v900_mxfp8_multi_quantize(invalid)
+
+
+@pytest.mark.skipif(os.getenv("WORLD_SIZE") != "8", reason="launch with torchrun on one V900 node")
+def test_v900_mx_source_ep8(monkeypatch, ep8_group):
+    """Verify six local experts, FP32 wgrad and collective source-layout fallback."""
+    rank, device = ep8_group
+    torch.manual_seed(410 + rank)
+    monkeypatch.setenv("NVTE_V900_MAIN_GRAD", "1")
+    monkeypatch.setenv("NVTE_MOE_EP8_FUSED", "1")
+    local = 6
+
+    def sample(m, n):
+        return torch.randn(m, n, dtype=torch.bfloat16, device=device)
+
+    x = sample(4096, 5120).requires_grad_()
+    dy = sample(4096, 5120)
+    ids = torch.rand(4096, 48, device=device).topk(6).indices.int()
+    probs = torch.rand(4096, 6, device=device).softmax(-1).requires_grad_()
+    weights = [
+        torch.nn.Parameter(0.012 * sample(n, k))
+        for n, k in [(4608, 5120), (5120, 2304)]
+        for _ in range(local)
+    ]
+
+    def step(enabled, source, expected):
+        monkeypatch.setenv("NVTE_MOE_MX_FUSION", "two" if enabled else "0")
+        monkeypatch.setenv("NVTE_MOE_MX_SOURCE", "1" if source else "0")
+        for w in weights:
+            w.main_grad = torch.zeros_like(w, dtype=torch.float32)
+            w.grad_added_to_main_grad = False
+            w.grad = None
+        x.grad = probs.grad = None
+        y = te.mxfp8_mega_moe(
+            x,
+            ids,
+            probs,
+            weights[:local],
+            weights[local:],
+            ep_group=dist.group.WORLD,
+            clamp_value=10.0,
+        )
+        assert type(y.grad_fn).__name__ == expected
+        y.backward(dy)
+        assert all(w.grad_added_to_main_grad for w in weights)
+        return (y.detach(), x.grad, probs.grad, *(w.main_grad for w in weights))
+
+    ref = step(False, False, "_MXTrainBackward")
+    got = step(True, True, "MXSourceTrainBackward")
+    # One disagreeing rank must make every owner use ordinary RTC.
+    fallback = step(True, rank != 7, "_MXTrainBackward")
+    for i, (actual, expected, ordinary) in enumerate(zip(got, ref, fallback, strict=True)):
+        assert torch.equal(ordinary, expected)
+        if i < 3:
+            assert torch.equal(actual, expected)
+        else:
+            error = (actual - expected).norm() / expected.norm().clamp_min(1e-30)
+            assert error < 1e-3, (i, error.item())

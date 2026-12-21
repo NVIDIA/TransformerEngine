@@ -135,6 +135,36 @@ dense and grouped V900 tests can be run from the repository root.
 python -m pytest -q tests/pytorch/test_mxfp8_mega_moe_v900.py tests/pytorch/test_v900_dense_gemm.py
 ```
 
+### FP32 weight gradients and index selection on V900
+
+The following options are off by default in TE. Rebuild the common
+library and update the RTC overlay headers together. Use a fresh RTC
+cache after changing the headers.
+
+- `NVTE_V900_MAIN_GRAD=1` lets eligible dense, packed projection and
+  expert GEMMs add to an existing MCore FP32 `main_grad`. The weight must
+  be trainable BF16 and the gradient must be contiguous, 16-byte aligned,
+  on the same device and have the same shape. This requires MCore's
+  `grad_added_to_main_grad` hook. Disable it for ordinary autograd gradients.
+- `NVTE_V900_MX_DW_K48=1` enables a separate RTC variant for E4M3 MXFP8
+  operands and FP32 output. It uses 256 × 128 full tiles, four stages and
+  K48 + K48 + K32 per 128-element panel. The descriptor setup uses the
+  actual reduction length of each expert. The scheduling heuristic
+  considers this path at K ≥ 1,024. Search for `_dual_m_vec12` in the
+  kernel name. Rounding can differ from the default K32 implementation.
+  Both paths support in-place FP32 reduction when alpha and beta are 1.
+- `NVTE_V900_INDEXER=1` fuses ReLU, FP32 weighting and reduction over
+  32 heads for 2,048 or 4,096 keys. The separate `v900_indexer.select`
+  helper requires `deep_select`. Megatron can opt in for hard Top-512
+  selection. Equal scores use the lowest eligible positions first and
+  invalid entries produce -1. The differentiable loss still uses the
+  original query, key and weight tensors.
+
+```bash
+python -m pytest -q tests/pytorch/test_grouped_gemm_rtc.py -k 'v900_mxfp8 or v900_short_wgrad_dispatch'
+python -m pytest -q tests/pytorch/test_v900_dense_gemm.py -k 'indexer or main_grad'
+```
+
 ### MegaMoE
 
 Use `transformer_engine.pytorch.mxfp8_mega_moe` for eager V900 MXFP8
@@ -156,13 +186,22 @@ python -m pytest -q tests/pytorch/test_mxfp8_mega_moe_v900.py
 
 Set `NVTE_MOE_MX_FUSION=two` on all eight ranks to opt in. The default
 is off. The existing V900 symmetric-memory path must be available on a
-single node, with EP=8, one local expert, Top-6 and SwiGLU clamp 10.
+single node, with EP=8, Top-6 and SwiGLU clamp 10. The default source layout
+uses one local expert.
 Each rank supplies a contiguous BF16 input of shape `[4096, 5120]` and
-contiguous BF16 weights `[4608, 5120]` and `[5120, 2304]`, all 16-byte
+contiguous BF16 weights `[4608, 5120]` and `[5120, 2304]` per expert, all 16-byte
 aligned. This includes micro-batch 2 at sequence length 2048. A disabled
 rank, a different supported shape or an empty owner selects the usual MXFP8
 path for the whole group before any source panel is published. Checkpointed
 training uses the same layout for the initial forward and recomputation.
+
+Set `NVTE_MOE_MX_SOURCE=1` with `NVTE_MOE_MX_FUSION=two` to quantize X
+at the source and transport X and dY as MXFP8. This mode supports one
+or six local experts (8 or 48 globally) and uses `nvte_mega_moe_fwd_pull_mx`
+for FC1. A disagreement about the source layout or an empty owner makes
+all ranks fall back. Quantizing X before packing K-major data for dW1
+can change rounding. The EP8 tests below exercise both source layouts
+and mixed-rank fallback.
 
 Use the V900 PPU SDK, its CUDA-compatible NVRTC and the Python
 `cuda.bindings` package. Build with the V900 CUTLASS 1.7 headers described
@@ -178,7 +217,7 @@ export NVTE_MOE_EP8_FUSED=1
 export NVTE_MOE_MX_FUSION=two
 python -m pytest -q tests/pytorch/test_mxfp8_mega_moe_v900.py -k tirx_peer_pack
 torchrun --standalone --nproc-per-node=8 -m pytest -q \
-    tests/pytorch/test_mxfp8_mega_moe_v900.py -k two_stage_ep8
+    tests/pytorch/test_mxfp8_mega_moe_v900.py -k 'two_stage_ep8 or mx_source_ep8'
 ```
 
 - A TIRx-generated kernel packs X into warp stripes. For X and dY, a
@@ -194,7 +233,8 @@ torchrun --standalone --nproc-per-node=8 -m pytest -q \
   compared with quantizing directly from BF16. Disable the option for
   the original rounding behavior.
 
-The four training kernels use the same names as the SM89 MegaMoE path.
+With the default BF16 source layout, the four training kernels use the
+same names as the SM89 MegaMoE path.
 `nvte_mega_moe_fwd_pull` and `nvte_mega_moe_fwd_scatter` run FC1 and FC2.
 `nvte_mega_moe_dgrad_pull` and `nvte_mega_moe_dgrad_scatter` compute dH
 and dX. The pull kernels include the tail of dispatch. The scatter kernels

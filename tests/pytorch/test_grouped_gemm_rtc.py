@@ -1425,6 +1425,67 @@ def test_v900_short_wgrad_dispatch(auto_backend, mx, n, fixed_k, packed):
                 torch.testing.assert_close(actual.float(), expected, atol=0.0003, rtol=0.005)
 
 
+@pytest.mark.parametrize("offset", [0, 4])
+@pytest.mark.parametrize("k48", [False, True])
+def test_v900_mxfp8_inplace_fp32_wgrad(offset, k48, monkeypatch):
+    """Exercise multiple persistent tiles, mixed device scalars and FP32 accumulation."""
+    if torch.cuda.get_device_capability() != (9, 0) or not is_grouped_rtc_ppu():
+        pytest.skip("V900 PPU required")
+    torch.manual_seed(410)
+    # An odd panel count changes the swizzle phase before the next expert.
+    ks = [4096, 4224, 3840, 4352, 384, 4096] if k48 else [4096, 4352, 3840, 4352, 4096, 4096]
+    groups, m, n = len(ks), 1536, 1024
+    sizes = torch.tensor(ks, dtype=torch.int64, device="cuda")
+
+    def quantize(cols):
+        q = te.MXFP8Quantizer(te.DType.kFloat8E4M3)
+        a = GroupedTensorStorage.make_grouped_tensor(
+            groups, sizes, None, sum(ks), cols, quantizer=q, device="cuda", dtype=torch.bfloat16
+        )
+        a.quantize([torch.randn(k, cols, device="cuda", dtype=torch.bfloat16) * 0.125 for k in ks])
+        return a
+
+    a, b = quantize(n), quantize(m)
+    buf = torch.full((groups * m * n + offset + 4,), -37.0, device="cuda", dtype=torch.float32)
+    dst = buf[offset:-4].view(groups, m, n)
+    out = GroupedTensorStorage((groups * m, n), dst.dtype, num_tensors=groups, data=dst.flatten())
+    alpha = torch.ones(groups, device="cuda")
+    beta = torch.zeros_like(alpha)
+
+    def wgrad():
+        gemm_ext.general_grouped_gemm_for_grouped_tensor(
+            a, b, out, layout="NT", accumulate=True, alpha=alpha, beta=beta
+        )
+
+    # Exercise both RTC cache keys on exactly the same inputs and workspace.
+    monkeypatch.setenv("NVTE_V900_MX_DW_K48", "0")
+    wgrad()
+    product = dst.clone()
+    if k48:
+        monkeypatch.setenv("NVTE_V900_MX_DW_K48", "1")
+        wgrad()
+        # K48 regroups the FP32 partial sums. The subsequent accumulation
+        # and mixed-coefficient checks still require exact equality.
+        torch.testing.assert_close(dst, product, atol=3e-5, rtol=3e-5)
+        product.copy_(dst)
+    dst.normal_()
+    expected = dst.clone()
+    beta.fill_(1.0)
+    for _ in range(32):
+        wgrad()
+        expected.add_(product)
+    torch.testing.assert_close(dst, expected, atol=0, rtol=0)
+
+    # Switch the last two experts back to the generic epilogue in the same launch.
+    alpha[-1] = -0.5
+    beta[-1] = 0.25
+    beta[-2] = 0
+    wgrad()
+    expected.mul_(beta[:, None, None]).add_(alpha[:, None, None] * product)
+    torch.testing.assert_close(dst, expected, atol=0, rtol=0)
+    assert (buf[:offset] == -37).all() and (buf[-4:] == -37).all()
+
+
 @pytest.mark.parametrize("short", [False, True])
 def test_v900_mxfp8_wgrad_device_reductions(auto_backend, short):
     """Check each reduction and scalar, including groups beyond the first warp."""

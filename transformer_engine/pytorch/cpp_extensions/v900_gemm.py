@@ -181,11 +181,42 @@ class _Projection(torch.autograd.Function):
         return dx, dw, None
 
 
-def _project_tn(a, b, groups, m, n, k):
+def has_main_grad(w):
+    """Opt in only for MCore-owned FP32 accumulation buffers on V900."""
+    if os.getenv("NVTE_V900_MAIN_GRAD") != "1" or not hasattr(w, "grad_added_to_main_grad"):
+        return False
+    dst = getattr(w, "main_grad", None)
+    return (
+        w.requires_grad
+        and w.dtype == torch.bfloat16
+        and not getattr(w, "zero_out_wgrad", False)
+        and not getattr(w, "overwrite_main_grad", False)
+        and isinstance(dst, torch.Tensor)
+        and dst.dtype == torch.float32
+        and w.shape == dst.shape
+        and dst.device == w.device
+        and dst.is_contiguous()
+        and dst.data_ptr() % 16 == 0
+        and is_enabled(w.device)
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
+def mark_accumulated(w):
+    """MCore's overlap hook needs a grad, but skips the add for marked weights."""
+    from ..module.base import get_dummy_wgrad
+
+    w.grad_added_to_main_grad = True
+    return get_dummy_wgrad(list(w.shape), w.dtype)
+
+
+def _project_tn(a, b, groups, m, n, k, out=None):
     from ..tensor.storage.grouped_tensor_storage import GroupedTensorStorage
     from .gemm import general_grouped_gemm_for_grouped_tensor
 
-    out = torch.empty((groups, m, n), device=a[0].device, dtype=torch.bfloat16)
+    accumulate = out is not None
+    if not accumulate:
+        out = torch.empty((groups, m, n), device=a[0].device, dtype=torch.bfloat16)
     target = GroupedTensorStorage(
         (groups * m, n), out.dtype, num_tensors=groups, data=out.flatten()
     )
@@ -194,6 +225,7 @@ def _project_tn(a, b, groups, m, n, k):
         mx_storage(*b, groups, (groups * m, k)),
         target,
         layout="TN",
+        accumulate=accumulate,
     )
     return out
 
@@ -207,14 +239,14 @@ class _PackedProjection(torch.autograd.Function):
         m, n = x.numel() // (groups * k), weight.size(0) // groups
         a, at, sa, sat = tex._v900_mxfp8_quantize_transpose(x.view(m, groups, k).transpose(0, 1))
         w, wt, sw, swt = tex._v900_mxfp8_quantize_transpose(weight.view(groups, n, k))
-        ctx.save_for_backward(at, sat, wt, swt)
+        ctx.save_for_backward(at, sat, wt, swt, weight if has_main_grad(weight) else None)
         ctx.shape = x.shape
         out = _project_tn((w, sw), (a, sa), groups, m, n, k)
         return out.transpose(0, 1).contiguous().view(*x.shape[:-1], n)
 
     @staticmethod
     def backward(ctx, dy):
-        at, sat, wt, swt = ctx.saved_tensors
+        at, sat, wt, swt, weight = ctx.saved_tensors
         groups, k = ctx.shape[-2:]
         m, n = math.prod(ctx.shape[:-2]), dy.size(-1)
         grad = dy.reshape(m, groups, n).transpose(0, 1)
@@ -225,7 +257,10 @@ class _PackedProjection(torch.autograd.Function):
             grad = grad.clone(memory_format=torch.contiguous_format)
         g, gt, sg, sgt = tex._v900_mxfp8_quantize_transpose(grad)
         dx = _project_tn((wt, swt), (g, sg), groups, m, k, n)
-        dw = _project_tn((at, sat), (gt, sgt), groups, n, k, m)
+        dst = weight.main_grad if weight is not None else None
+        dw = _project_tn((at, sat), (gt, sgt), groups, n, k, m, dst)
+        if weight is not None:
+            dw = mark_accumulated(weight)
         return dx.transpose(0, 1).contiguous().view(ctx.shape), dw.view(groups * n, k)
 
 
@@ -280,6 +315,20 @@ def indexer_scores(q, k, scaled_weights):
         qx = _quant(torch.nn.functional.pad(x, (0, 0, 0, -x.size(0) % 32)), False)
         qk = _quant(torch.nn.functional.pad(y, (0, 0, 0, -y.size(0) % 32)), False)
         dots = general_gemm(qk, qx, out_dtype=torch.float32)[0][: s * h, : y.size(0)]
-        dots = dots.view(s, h, y.size(0)).relu_()
-        outputs.append((dots * scaled_weights[:, batch, :, None]).sum(dim=1))
+        dots = dots.view(s, h, y.size(0))
+        if (
+            os.getenv("NVTE_V900_INDEXER") == "1"
+            and h == 32
+            and y.size(0) in (2048, 4096)
+            and scaled_weights.dtype == torch.float32
+            and is_enabled(x.device)
+        ):
+            from .v900_indexer import reduce_scores
+
+            scores = reduce_scores(dots, scaled_weights[:, batch])
+            if b == 1:
+                return scores.unsqueeze(0)
+            outputs.append(scores)
+        else:
+            outputs.append((dots.relu_() * scaled_weights[:, batch, :, None]).sum(dim=1))
     return torch.stack(outputs)

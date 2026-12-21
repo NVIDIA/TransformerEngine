@@ -1,7 +1,7 @@
 // Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // See LICENSE for license information.
 
-// V900 MXFP8, one expert per rank. Compile with NVRTC for the EP8 fast path.
+// V900 MXFP8, 256-token panels per expert. Compile with NVRTC for the EP8 fast path.
 #pragma once
 #define NVTE_GG_ARCH 90
 #define NVTE_GG_DTYPE 2
@@ -36,8 +36,9 @@ struct Args {
   U peers[8];
   U route, input, data, sa, sb, out;
   U rows, cap, ready, prefix, batch, k, rank;
+  U tiles, offsets;
 };
-static_assert(sizeof(Args) == 21 * sizeof(U));
+static_assert(sizeof(Args) == 23 * sizeof(U));
 
 constexpr int H = 5120, I = 2304;
 using Byte = unsigned char;
@@ -86,7 +87,7 @@ __device__ __forceinline__ int physical(int i, int rows) {
 // Stage dY directly into the peer-visible region; unpacked scale order
 // lets the receiver fetch 160 E8M0 scales as one aligned 512-byte warp load.
 // The value and padded scale regions fit inside the original BF16 source slot.
-ENTRY(mx_source_dy) {
+__device__ __forceinline__ void source_mx(const Args& a) {
   int cap = a.cap;
   auto* values = reinterpret_cast<const uint4*>(a.input);
   U* data = reinterpret_cast<U*>(a.data);
@@ -99,6 +100,16 @@ ENTRY(mx_source_dy) {
     if ((i & 3) == 0) scales[(i / (H / 8)) * 512 + (i % (H / 8)) / 4] = exp;
   }
   flush();
+}
+
+ENTRY(mx_source_x) { source_mx(a); }
+ENTRY(mx_source_dy) { source_mx(a); }
+
+// The arithmetic warps store into one logical N-wide output. Only the
+// TMA producer addresses a row of the stacked expert weights and scales.
+__device__ __forceinline__ int weight_column(const Args& a, int m, int n, int width) {
+  if (threadIdx.x != 256 || !a.tiles) return n;
+  return n + reinterpret_cast<const int*>(a.tiles)[m / 256] * width;
 }
 
 // Each dispatch warp reads one source token per owner row. The source
@@ -214,6 +225,7 @@ __device__ __forceinline__ void dense(const Args& a, const Maps& maps, char* sme
       int m = j / (N / 128) * 256, n = j % (N / 128) * 128;
       if constexpr (Remote) {
         m = physical(m, e.m);
+        n = weight_column(a, m, n, N);
       } else if constexpr (M == 2 * I && N == H) {
         // dW1 has 18 x 40 output tiles. Traverse two N columns at a
         // time so neighboring CTAs reuse the same long X panels.
@@ -247,7 +259,7 @@ ENTRY(mx_prep_x) { transfer_fast<false, false>(a, 0, a.prefix, blockIdx.x, gridD
 // warps publish disjoint input slices, one monotone counter per 2048 rows.
 // Only the TMA leader waits for the next slice. The existing full barriers
 // communicate TMA completion to the math warps. No grid-wide barrier per tile.
-template <bool Back>
+template <bool Back, bool SourceMX = Back>
 __device__ __forceinline__ void pipe(const Args& a, const Maps& maps, char* smem) {
   constexpr int N = Back ? I : 2 * I;
   const int rows = static_cast<int>(a.rows), pre = static_cast<int>(a.prefix),
@@ -259,7 +271,7 @@ __device__ __forceinline__ void pipe(const Args& a, const Maps& maps, char* smem
     const int count = gridDim.x * pw;
     const int wid = blockIdx.x * pw + static_cast<int>(threadIdx.x / 32) - 9;
     for (int row = pre, g = 0; row < rows; row += batch, ++g) {
-      transfer_fast<Back, true>(a, row, min(batch, rows - row), wid, count);
+      transfer_fast<SourceMX, true>(a, row, min(batch, rows - row), wid, count);
       __threadfence_system();
       flush();
       __syncwarp();
@@ -291,24 +303,27 @@ __device__ __forceinline__ void pipe(const Args& a, const Maps& maps, char* smem
           prev = group;
         }
       }
-      PG::tma_tile<false, 3, true>(e, m, n, smem, cursor, maps.map[0], maps.map[1], 0, sf);
+      PG::tma_tile<false, 3, true>(e, m, weight_column(a, m, n, N), smem, cursor, maps.map[0],
+                                   maps.map[1], 0, sf);
     }
   }
 }
-#define PIPE_ENTRY(name, back)                                                                   \
+#define PIPE_ENTRY(name, ...)                                                                    \
   extern "C" __global__ __launch_bounds__(352, 1) void name(Args a,                              \
                                                             const __grid_constant__ Maps maps) { \
     extern __shared__ __align__(1024) char smem[];                                               \
-    pipe<back>(a, maps, smem);                                                                   \
+    pipe<__VA_ARGS__>(a, maps, smem);                                                            \
   }
 PIPE_ENTRY(nvte_mega_moe_fwd_pull, false)
+PIPE_ENTRY(nvte_mega_moe_fwd_pull_mx, false, true)
 PIPE_ENTRY(nvte_mega_moe_dgrad_pull, true)
 
 // Convert [m,n] BF16 to K-major [n,m] MXFP8. Scale groups follow expert
 // order (not source-token order), always including exactly 32 owner rows.
 template <bool Decode = false>
 __device__ __forceinline__ void column(const B* in, Byte* out, Byte* scales, int m, int n,
-                                       const Byte* sf = nullptr) {
+                                       const Byte* sf = nullptr, const int* tiles = nullptr,
+                                       const int* offsets = nullptr) {
   const int lane = threadIdx.x & 31, w = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
   const int total = gridDim.x * (blockDim.x / 32);
   for (int i = w; i < (m / 32) * (n / 32); i += total) {
@@ -329,7 +344,11 @@ __device__ __forceinline__ void column(const B* in, Byte* out, Byte* scales, int
       maxval = fmaxf(maxval, fabsf(static_cast<float>(data[j])));
     }
     const Byte e = exponent(maxval);
-    scales[scale_off(col, row, m)] = e;
+    // Segments are 256-aligned. The K-major layout resets for each expert.
+    const int expert = tiles ? tiles[row / 256] : 0;
+    const int base = offsets ? offsets[expert] : 0;
+    const int rows = offsets ? offsets[expert + 1] - base : m;
+    scales[base * (n / 32) + scale_off(col, row - base, rows)] = e;
     const float s = __uint_as_float((254u - static_cast<unsigned>(e)) << 23);
 #pragma unroll
     for (int part = 0; part < 2; ++part) {
@@ -341,7 +360,7 @@ __device__ __forceinline__ void column(const B* in, Byte* out, Byte* scales, int
             make_float2(static_cast<float>(data[t]) * s, static_cast<float>(data[t + 1]) * s),
             __NV_SATFINITE, __NV_E4M3);
       }
-      *reinterpret_cast<uint4*>(out + col * m + row + 16 * part) = packed;
+      *reinterpret_cast<uint4*>(out + base * n + col * rows + row - base + 16 * part) = packed;
     }
   }
 }
@@ -354,5 +373,6 @@ ENTRY(mx_pack_col) {
 ENTRY(mx_pack_dy_col) {
   column<true>(reinterpret_cast<const B*>(a.input), reinterpret_cast<Byte*>(a.data),
                reinterpret_cast<Byte*>(a.sa), static_cast<int>(a.rows), static_cast<int>(a.k),
-               reinterpret_cast<Byte*>(a.sb));
+               reinterpret_cast<Byte*>(a.sb), reinterpret_cast<const int*>(a.tiles),
+               reinterpret_cast<const int*>(a.offsets));
 }

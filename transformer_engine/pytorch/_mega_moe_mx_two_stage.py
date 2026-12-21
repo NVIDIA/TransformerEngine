@@ -22,7 +22,7 @@ def _row(q):
     return q._rowwise_data, q._rowwise_scale_inv
 
 
-def _column(tensor, scales=None):
+def _column(tensor, scales=None, *, tiles=0, offsets=0):
     """Pack columns in K-major order, decoding the dispatched MXFP8 dY if needed."""
     m, n = tensor.shape
     values = tensor.new_empty((n, m), dtype=torch.uint8)
@@ -30,16 +30,20 @@ def _column(tensor, scales=None):
     launch(
         "mx_pack_col" if scales is None else "mx_pack_dy_col",
         input=tensor,
+        tiles=tiles,
+        offsets=offsets,
         data=values,
         sa=sf,
         sb=0 if scales is None else scales,
         rows=m,
         k=n,
     )
+    if isinstance(tiles, torch.Tensor):
+        return values.flatten(), sf.flatten()
     return values, sf
 
 
-def _first(plan, route, packed, peers, weight, *, backward=False):
+def _first(plan, route, packed, peers, weight, *, backward=False, tiles=None):
     """Dispatch X or dY, then overlap the tail with FC1 or dH."""
     m, h = route.numel(), _HIDDEN
     n = _WIDTH if backward else 2 * _WIDTH
@@ -53,7 +57,8 @@ def _first(plan, route, packed, peers, weight, *, backward=False):
     params = dict(
         peers=peers,
         route=route,
-        input=0 if backward else packed,
+        input=0 if backward or tiles is not None else packed,
+        tiles=0 if tiles is None else tiles,
         data=a,
         sa=sa,
         sb=sb,
@@ -65,24 +70,31 @@ def _first(plan, route, packed, peers, weight, *, backward=False):
         rank=plan.group.rank(),
     )
     if prefix:
-        launch("mx_prep_dy" if backward else "mx_prep_x", **params)
+        launch("mx_prep_dy" if backward or tiles is not None else "mx_prep_x", **params)
     ready = route.new_zeros(((m - prefix + _BATCH - 1) // _BATCH,), dtype=torch.int32)
     launch(
-        "nvte_mega_moe_dgrad_pull" if backward else "nvte_mega_moe_fwd_pull",
+        (
+            "nvte_mega_moe_dgrad_pull"
+            if backward
+            else ("nvte_mega_moe_fwd_pull_mx" if tiles is not None else "nvte_mega_moe_fwd_pull")
+        ),
         **params,
         ready=ready,
-        maps=[(a, m, h, 256), (b, n, h, 128)],
+        maps=[(a, m, h, 256), (b, b.numel() // h, h, 128)],
         threads=352,
     )
-    return (out, (a, sa)) if backward else out
+    return (out, (a, sa)) if backward or tiles is not None else out
 
 
-def _second(plan, route, x, peers, weight, *, backward=False):
+def _second(plan, route, x, peers, weight, *, backward=False, tiles=None, splits=None):
     """Project directly into source slots. The caller barriers before combine."""
     m, k = x.shape
     b, sb = weight
     destinations = torch.empty_like(route)
-    a, sa = _row(_weights([x], False)[0])
+    if tiles is not None:
+        a, col, sa, cs = tex._v900_mxfp8_quantize_transpose(x, splits)
+    else:
+        a, sa = _row(_weights([x], False)[0])
     launch(
         "mx_pointer",
         peers=peers,
@@ -99,10 +111,13 @@ def _second(plan, route, x, peers, weight, *, backward=False):
         sa=sa,
         sb=sb,
         out=destinations,
+        tiles=0 if tiles is None else tiles,
         rows=m,
         threads=288,
-        maps=[(a, m, k, 256), (b, _HIDDEN, k, 128)],
+        maps=[(a, m, k, 256), (b, b.numel() // k, k, 128)],
     )
+    if tiles is not None:
+        return col, cs
 
 
 def _stage_dy(state, plan, dy):
@@ -201,3 +216,69 @@ class MXTwoStage(torch.autograd.Function):
             dx = tex.mega_moe_combine(slots)
             state.done.record(cur)
         return dx, dp_out, None, None, dw1, dw2
+
+
+class MXSourceTrain(torch.autograd.Function):
+    """Two-stage EP8. Pull E4M3 + E8M0 X/dY, write BF16 FC2/dX to peer slots."""
+
+    @staticmethod
+    def forward(ctx, x, probs, peer, clamp, *weights):
+        plan, route, tiles, offsets, prob, (peers, slots), _, _ = peer
+        splits = offsets.diff().long()
+        e = len(weights) // 2
+        a, t1, s, s1 = tex._v900_mxfp8_multi_quantize(weights[:e])
+        z, (qx, sx) = _first(plan, route, x, peers, (a, s), tiles=tiles)
+        y = x.new_empty((route.numel(), _WIDTH))
+        _save_activation(z, prob, None, y, clamp_value=clamp)
+        b, t2, sb, s2 = tex._v900_mxfp8_multi_quantize(weights[e:])
+        cy, sy = _second(plan, route, y, peers, (b, sb), tiles=tiles, splits=splits)
+        _workspace(plan.group).handle.barrier(channel=2)
+        ctx.plan, ctx.clamp, ctx.e = plan, clamp, e
+        ctx.save_for_backward(
+            qx, sx, z, cy, sy, prob, route, tiles, offsets, splits, t1, s1, t2, s2, *weights
+        )
+        return tex.mega_moe_combine(slots)
+
+    @staticmethod
+    def backward(ctx, dy):
+        from ._mega_moe_mx import _wgrad as grouped_dw
+
+        qx, sx, z, cy, sy, prob, route, tiles, offsets, splits, t1, s1, t2, s2, *w = (
+            ctx.saved_tensors
+        )
+        plan = ctx.plan
+        state = _workspace(plan.group)
+        with state.lock:
+            peers, slots = _stage_dy(state, plan, dy)
+            if not hasattr(state, "mx_aux"):
+                state.mx_aux = torch.cuda.Stream(device=dy.device)
+            aux, cur = state.mx_aux, torch.cuda.current_stream(dy.device)
+            aux.wait_stream(cur)
+            with torch.cuda.stream(aux):
+                cx, csx = _column(qx, sx, tiles=tiles, offsets=offsets)
+            dh, (g, sg) = _first(plan, route, z, peers, (t2, s2), backward=True, tiles=tiles)
+            aux.wait_stream(cur)
+            with torch.cuda.stream(aux):
+                cg, csg = _column(g, sg, tiles=tiles, offsets=offsets)
+            dz, dp = torch.empty_like(z), torch.empty_like(prob)
+            _activation_grad[(dh.size(0),)](
+                dh, z, prob, None, dz, dp, _WIDTH, 4096, LIMIT=ctx.clamp
+            )
+            cdz, sdz = _second(
+                plan, route, dz, peers, (t1, s1), backward=True, tiles=tiles, splits=splits
+            )
+            cur.wait_stream(aux)
+            aux.wait_stream(cur)
+            with torch.cuda.stream(aux):
+                state.handle.barrier(channel=2)
+                dp_out = return_grad(dp, route, plan)
+                dp_out.record_stream(cur)
+            # Consume the auxiliary column buffers on the main stream before
+            # reusing them. Both source operands are grouped by destination expert.
+            dw1 = grouped_dw(cx, cdz, w[: ctx.e], splits, csx, sdz)
+            dw2 = grouped_dw(cy, cg, w[ctx.e :], splits, sy, csg)
+            aux.wait_stream(cur)
+            cur.wait_stream(aux)
+            dx = tex.mega_moe_combine(slots)
+            state.done.record(cur)
+        return dx, dp_out, None, None, *dw1, *dw2

@@ -127,7 +127,10 @@ def _bases(
         tl.store(report + WORLD + 3, tl.max(dropped, 0))
         # All peers must use the same source representation, even if a
         # single rank has an unsupported layout or disabled the fast path.
-        tl.store(report + WORLD + 4, tl.min(flags & 8, 0))
+        mode = (flags >> 3) & 3
+        tl.store(
+            report + WORLD + 4, tl.where(tl.min(mode, 0) == tl.max(mode, 0), tl.min(mode, 0), 0)
+        )
         tl.store(sizes + expert, total, expert < E)
         # Wgrad reduces along the token dimension in groups of 64. The remaining
         # padding has zero input and adds no contributions to either weight gradient.
@@ -304,12 +307,16 @@ class TrainingRoute:
     topk: int
     dropped: bool
     any_dropped: bool
-    two_stage: bool = False
+    two_stage: int = 0  # 0 regular, 1 BF16 X, 2 source MXFP8 X and dY
 
 
 def stage_source(local, source, cap, topk, dropped, *, two_stage=False):
     tokens, hidden = source.shape
-    if two_stage:
+    if two_stage == 2:
+        from ._mega_moe_mx_rtc import launch
+
+        launch("mx_source_x", input=source, data=local, cap=cap, grid=128)
+    elif two_stage:
         from ._mega_moe_mx_rtc import stage_source as pack_source
 
         pack_source(local[:tokens], source)
@@ -384,7 +391,7 @@ def prepare(x, ids, probs, experts, width, aligned, group, *, two_stage=False):
         tokens,
         k,
         # Two-stage MXFP8, BF16, grad enabled, local route eligibility.
-        (8 if two_stage else 0) | 4 | 2 | int(eligible),
+        (int(two_stage) << 3) | 4 | 2 | int(eligible),
         bins,
         triton.next_power_of_2(scan_blocks),
     )
@@ -417,7 +424,7 @@ def prepare(x, ids, probs, experts, width, aligned, group, *, two_stage=False):
         return None
     # Empty owners cannot launch a cooperative GEMM. Fall back collectively
     # before staging X, including on ranks which have nonempty local routes.
-    two_stage = bool(agreed) and min(host[:world]) > 0
+    two_stage = agreed if min(host[:world]) > 0 else 0
     rows = host[rank]
     # For at most two dgrad2 output-column tiles, routing overhead is small
     # relative to repeated peer reads. The gathered width is identical on all ranks.

@@ -168,16 +168,20 @@ def _project(x, weights, splits, fused, *, backward=False):
 
 
 def _wgrad(x, grad, weights, splits, x_scales=None, grad_scales=None):
-    outputs = [torch.empty_like(w, memory_format=torch.contiguous_format) for w in weights]
+    accumulate = all(v900_gemm.has_main_grad(w) for w in weights)
+    outputs = [
+        w.main_grad if accumulate else torch.empty_like(w, memory_format=torch.contiguous_format)
+        for w in weights
+    ]
     if x_scales is not None:
         n, k = weights[0].shape
         xt = _mx_storage(x, x_scales, splits, k, transposed=True)
         gt = _mx_storage(grad, grad_scales, splits, n, transposed=True)
-        grouped_gemm(xt, gt, outputs, layout="TN")
+        grouped_gemm(xt, gt, outputs, layout="TN", accumulate=accumulate)
     else:
         xq = _quantize(x, splits, rowwise=False, columnwise=True)
-        grouped_gemm(xq, grad, outputs, layout="NT")
-    return outputs
+        grouped_gemm(xq, grad, outputs, layout="NT", accumulate=accumulate)
+    return [v900_gemm.mark_accumulated(w) for w in weights] if accumulate else outputs
 
 
 def _pad_routes(x, prob, offsets):
@@ -312,10 +316,11 @@ def mx_forward(x, ids, probs, w1, w2, group, clamp_value=None):
                 # Only advertise the alternate source layout. The existing
                 # routing collective must agree before any rank uses it.
                 # Include the no-grad forward of checkpointed training.
+                source_mx = os.getenv("NVTE_MOE_MX_SOURCE") == "1"
                 two_stage = (
                     os.getenv("NVTE_MOE_MX_FUSION") == "two"
                     and group.size() == 8
-                    and len(w1) == 1
+                    and (len(w1) == 1 or (source_mx and len(w1) == 6))
                     and x.shape == (4096, 5120)
                     and x.is_contiguous()
                     and x.data_ptr() % 16 == 0
@@ -323,12 +328,18 @@ def mx_forward(x, ids, probs, w1, w2, group, clamp_value=None):
                     and w2[0].size(1) == 2304
                     and clamp_value == 10.0
                 )
+                if two_stage and source_mx:
+                    two_stage = 2
                 with torch.no_grad():
                     peer = prepare(
                         x, ids, probs, len(w1), w2[0].size(1), aligned, group, two_stage=two_stage
                     )
                 if peer is not None:
                     try:
+                        if peer[0].two_stage == 2:
+                            from ._mega_moe_mx_two_stage import MXSourceTrain
+
+                            return MXSourceTrain.apply(x, probs, peer, clamp_value, *w1, *w2)
                         if peer[0].two_stage:
                             from ._mega_moe_mx_two_stage import MXTwoStage
 

@@ -426,15 +426,22 @@ bool v900_list(const NVTETensor* A, const NVTETensor* B, NVTETensor* D, int grou
     if (!is_fp8_dtype(config.weight_dtype)) return false;
   }
   static_assert(sizeof(NativeExpert) == 64 && sizeof(CUtensorMap) == 128);
-  const size_t bytes = size_t(groups) * (sizeof(NativeExpert) +
+  size_t bytes = size_t(groups) * (sizeof(NativeExpert) +
                                        (2 * sizeof(CUtensorMap) + (mx ? 2 * sizeof(ScalePair) : 0)));
+  // Keep the original two-map ABI when an older caller supplies a small workspace.
+  const size_t extra = size_t(groups) * 2 * sizeof(CUtensorMap);
+  const bool dw48 = mx && accumulate && config.output_dtype == DType::kFloat32 &&
+                    v900_dw48_enabled() && bytes + extra <= kCPUWorkSpaceSize &&
+                    bytes + extra <= workspace.numel();
+  if (dw48) bytes += extra;
+  const size_t map_bytes = size_t(groups) * (dw48 ? 4 : 2) * sizeof(CUtensorMap);
   NVTE_CHECK(bytes <= kCPUWorkSpaceSize && bytes <= workspace.numel() && workspace.data.dptr,
              "Insufficient V900 grouped GEMM workspace");
   if (!mx && reinterpret_cast<uintptr_t>(workspace.data.dptr) % 64) return false;
   HostStaging staging(device, bytes);
   auto* experts = reinterpret_cast<NativeExpert*>(staging.data());
-  auto* scales = reinterpret_cast<ScalePair*>(reinterpret_cast<char*>(experts + groups) +
-                                            groups * 2 * sizeof(CUtensorMap));
+  auto* scales =
+      reinterpret_cast<ScalePair*>(reinterpret_cast<char*>(experts + groups) + map_bytes);
   V900Packing pack(stream);
   config.mx_tma = mx && config.input_dtype == DType::kFloat8E4M3 &&
                   config.weight_dtype == DType::kFloat8E4M3 &&
@@ -541,10 +548,38 @@ bool v900_list(const NVTETensor* A, const NVTETensor* B, NVTETensor* D, int grou
   }
   if (!tiles) return true;
   config.vector_mode = full_n ? (full_m ? 3 : 2) : 1;
+  // Only full aligned MX output panels can use the FP32 striped epilogue.
+  // Do not enter the BF16-only direct or split-K specializations below.
+  const bool fp32_add = config.mx_tma && accumulate && config.output_dtype == DType::kFloat32 &&
+                        v900_dual_m(tile, tma, 3) &&
+                        std::all_of(experts, experts + groups, [&](const auto& e) {
+                          return e.m % 256 == 0 && e.n % 128 == 0 && e.d % 16 == 0;
+                        });
+  if (fp32_add) config.vector_mode = 3;
+  if (dw48 && fp32_add && tile.stages == 4 && sum_k >= int64_t(groups) * 1024) {
+    // The scale data are already in 128-row panels. Treat each four-byte
+    // E8M0 word as one opaque element so one TMA request spans both A panels.
+    auto* scale_maps = reinterpret_cast<char*>(experts + groups) + extra;
+    for (int i = 0; i < groups; ++i) {
+      const auto& e = experts[i];
+      if (!e.m || !e.n || !e.k) continue;
+      const size_t pitch = size_t((e.k + 127) / 128) * 128;
+      const size_t rows = size_t(e.n / 128) * (pitch / 32);
+      const SimpleTensor sa(reinterpret_cast<void*>(scales[i].a), {size_t(e.m / 128), pitch},
+                            DType::kFloat32);
+      const SimpleTensor sb(reinterpret_cast<void*>(scales[i].b), {rows, 32}, DType::kFloat32);
+      alignas(64) CUtensorMap map{};
+      create_2D_tensor_map(map, sa, e.m / 128, pitch, 2, 128, pitch, 0, 32);
+      std::memcpy(scale_maps + i * sizeof(map), &map, sizeof(map));
+      create_2D_tensor_map(map, sb, rows, 32, 4, 32, 32, 0, 32, CU_TENSOR_MAP_SWIZZLE_128B);
+      std::memcpy(scale_maps + (groups + i) * sizeof(map), &map, sizeof(map));
+    }
+    config.vector_mode = kV900MxDw48;
+  }
   config.dual_m = v900_dual_m(tile, tma, config.vector_mode);
   // A fixed output grid also admits direct addressing when Wgrad K is ragged.
   // Prove each shared dimension independently before baking it into the RTC key.
-  if (config.dual_m && experts[0].n > 0 &&
+  if (!fp32_add && config.dual_m && experts[0].n > 0 &&
       std::all_of(experts, experts + groups,
                   [&](const auto& e) { return e.n == experts[0].n; })) {
     const int k = experts[0].k;
@@ -653,8 +688,8 @@ bool v900_list(const NVTETensor* A, const NVTETensor* B, NVTETensor* D, int grou
   ListLaunch launch{};
   if (config.direct_mx) launch.direct = {experts[0].d, experts[0].c, scales[0]};
   staging.upload(reinterpret_cast<char*>(dest), bytes, true, stream);
-  auto* device_scales = reinterpret_cast<ScalePair*>(
-      reinterpret_cast<char*>(dest + groups) + groups * 2 * sizeof(CUtensorMap));
+  auto* device_scales =
+      reinterpret_cast<ScalePair*>(reinterpret_cast<char*>(dest + groups) + map_bytes);
   launch.params = {dest, mx ? device_scales : nullptr, groups, nullptr};
   if (config.mx_tma)
     pack_v900_mx(dest, device_scales, groups, config.trans_a, config.trans_b, sms, stream, false,
@@ -677,7 +712,9 @@ bool v900_list(const NVTETensor* A, const NVTETensor* B, NVTETensor* D, int grou
   te_profiling::TeHgtxGuard profile(tag);
   // Four-stage dual-warpgroup tiles do not co-reside. Avoid starting a
   // second wave for a single extra CTA on short reductions.
-  const int width = config.direct_mx
+  // FP32 MX dW also uses four stages and one resident CTA per SM. Keep
+  // workers persistent for the full reduction instead of relaunching waves.
+  const int width = (config.direct_mx || fp32_add)
                         ? std::min(141, sms)
                         : v900_grid(sms, tiles, tma, config.dual_m, sum_m / groups, sum_n / groups,
                                     sum_k / groups, mx, config.short_wgrad);

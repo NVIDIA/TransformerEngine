@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cstdlib>
 
 #include "cutlass_grouped_gemm_rtc_kernel.h"
 #include "nvte/grouped.hpp"
@@ -11,6 +12,15 @@
 namespace transformer_engine::grouped_gemm_rtc {
 using cutlass::gemm::kernel::NativeExpert;
 using cutlass::gemm::kernel::ScalePair;
+
+// Mode 12 is a distinct RTC cache key for the K48/K48/K32 dW loop.
+// Changing the grouping of FP32 partial sums can change their last bits.
+constexpr int kV900MxDw48 = 12;
+
+inline bool v900_dw48_enabled() {
+  const auto* opt = std::getenv("NVTE_V900_MX_DW_K48");
+  return opt && opt[0] == '1' && opt[1] == '\0';
+}
 
 inline int v900_smem(const TileConfig& tile, bool mx, bool tma, bool dual_m = false,
                      bool wide_store = false) {

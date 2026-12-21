@@ -22,7 +22,7 @@ class _Args(ct.Structure):
 
     _fields_ = [("peers", _U64 * 8)] + [
         (name, _U64)
-        for name in "route input data sa sb out rows cap ready prefix batch k rank".split()
+        for name in "route input data sa sb out rows cap ready prefix batch k rank tiles offsets".split()
     ]
 
 

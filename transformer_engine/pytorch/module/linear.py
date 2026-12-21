@@ -648,7 +648,10 @@ def _linear_setup_ctx(
 
     backward_override = fwd_args.backward_override
     fp8 = fwd_args.fp8
-    fuse_wgrad_accumulation = fwd_args.fuse_wgrad_accumulation
+    from ..cpp_extensions.v900_gemm import has_main_grad
+
+    direct = not fwd_args.tensor_parallel and not fwd_args.is_fsdp2 and has_main_grad(weight)
+    fuse_wgrad_accumulation = fwd_args.fuse_wgrad_accumulation or direct
 
     # Quantizers
     bwd_args.input_quantizer = fwd_args.input_quantizer
@@ -696,7 +699,7 @@ def _linear_setup_ctx(
     bwd_args.is_fsdp2 = fwd_args.is_fsdp2
 
     # Weight-grad scheduling / accumulation
-    bwd_args.is_first_microbatch = fwd_args.is_first_microbatch
+    bwd_args.is_first_microbatch = None if direct else fwd_args.is_first_microbatch
     bwd_args.fuse_wgrad_accumulation = fuse_wgrad_accumulation
     bwd_args.wgrad_store = fwd_args.wgrad_store
     if fuse_wgrad_accumulation and fwd_args.weight_requires_grad:

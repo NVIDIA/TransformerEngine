@@ -74,7 +74,10 @@ struct Gemm {
   static_assert(!AcrossN ||
                 (BM == 128 && BN == 256 && DualM && MX && Stages == 4 && NVTE_GG_COMMON_K >= 1024 &&
                  NVTE_GG_COMMON_K % 256 == 0 && !NVTE_GG_GROUPED_TENSOR && !NVTE_GG_PACK_B_SCALES));
-  static_assert(!DualM || ((AcrossN || (BM == 256 && BN == 128)) && !Hybrid && !OutHalf && !FP32));
+  static_assert(!DualM || ((AcrossN || (BM == 256 && BN == 128)) && !Hybrid && !OutHalf));
+  static_assert(!DualM || !FP32 ||
+                (MX && !AcrossN && Stages == 4 &&
+                 (NVTE_GG_VECTOR_MODE == 3 || NVTE_GG_VECTOR_MODE == 12)));
   static constexpr int MaxThreadsPerBlock = Threads;
   static constexpr int StageBytes = (BM + BN) * 128;
   static constexpr int ScaleBytes = MX && !Hybrid ? (BM + BN) * 4 : 0;
@@ -595,16 +598,71 @@ struct Gemm {
     }
   }
 
+
+#if NVTE_GG_VECTOR_MODE == 12
+  // The bundled cutlass3 K48 wrapper fixes the A scale selector to zero.
+  // Keep both 64-row halves in one 128-row panel and select the right
+  // lanes explicitly. Offset counts 16-byte units, not 32-element scales.
+  template <int Wave, int Offset>
+  __device__ static __forceinline__ void mx48(uint64_t a, uint64_t b, unsigned sa,
+                                              const unsigned* sb, float* d, bool accumulate) {
+    static_assert(Offset == 0 || Offset == 3);
+    asm volatile(
+        "{\n.reg .pred p;\nsetp.ne.b32 p, %80, 0;\n"
+        "ppu.wgmma.mma_async.sync.aligned.m64n128k48.kind::mxf8f6f4.block_scale.scale_vec::1X."
+        "f32.e4m3.e4m3.ue8m0 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7,"
+        " %8, %9, %10, %11, %12, %13, %14, %15,"
+        " %16, %17, %18, %19, %20, %21, %22, %23,"
+        " %24, %25, %26, %27, %28, %29, %30, %31,"
+        " %32, %33, %34, %35, %36, %37, %38, %39,"
+        " %40, %41, %42, %43, %44, %45, %46, %47,"
+        " %48, %49, %50, %51, %52, %53, %54, %55,"
+        " %56, %57, %58, %59, %60, %61, %62, %63},"
+        " %64, %65, {%66, %67}, {%68, %69},"
+        " {%70, %71, %72, %73, %74, %75, %76, %77}, {%78, %79}, p, %81, %82;\n}\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]),
+          "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]),
+          "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]),
+          "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]),
+          "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]),
+          "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]),
+          "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]),
+          "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]),
+          "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]),
+          "+f"(d[63])
+        : "l"(a), "l"(b), "r"(sa), "r"(sa), "n"(Offset), "n"(Wave), "r"(sb[0]), "r"(sb[1]),
+          "r"(sb[2]), "r"(sb[3]), "r"(sb[0]), "r"(sb[1]), "r"(sb[2]), "r"(sb[3]), "n"(Offset),
+          "n"(0), "r"(int(accumulate)), "n"(1), "n"(1));
+  }
+#endif
+
   __device__ static __forceinline__ void dual_step(char* stage, int k, int wg, unsigned* sc,
                                                    int ia, int ib, float (&accum)[2][1][64]) {
     const auto b = descriptor(stage + (BM + (AcrossN ? wg * 128 : 0)) * 128, !MX && !TB);
     unsigned sa = 0;
     alignas(16) unsigned sb[4]{};
     if constexpr (MX) {
+#if NVTE_GG_VECTOR_MODE == 12
+      // Undo the SW128 byte permutation on the 4 x 32 word B tile.
+      const unsigned offset = __cvta_generic_to_shared(sc + ib);
+      ib ^= (offset >> 5) & 28;
+#endif
       *reinterpret_cast<uint4*>(sb) = *reinterpret_cast<uint4*>(sc + ib);
       sa = sc[ia];
     }
     const auto a = descriptor(stage + (AcrossN ? 0 : wg * 128 * 128), !MX && TA);
+#if NVTE_GG_VECTOR_MODE == 12
+    // Two physical K48 operations and an exact K32 tail cover K128.
+    // No read crosses the current stage, including the last partial panel.
+    constexpr int next = 64 * 128 / 16;
+    mx48<0, 0>(a, b, sa, sb, accum[0][0], k != 0);
+    mx48<0, 3>(a + 3, b + 3, sa, sb, accum[0][0], true);
+    step<3, 0>(a, b, sa, sb, accum[0][0], true);
+    mx48<1, 0>(a + next, b, sa, sb, accum[1][0], k != 0);
+    mx48<1, 3>(a + next + 3, b + 3, sa, sb, accum[1][0], true);
+    step<3, 1>(a + next, b, sa, sb, accum[1][0], true);
+#else
     step<0, 0>(a, b, sa, sb, accum[0][0], k != 0);
     step<1, 0>(a, b, sa, sb, accum[0][0], true);
     step<2, 0>(a, b, sa, sb, accum[0][0], true);
@@ -615,6 +673,7 @@ struct Gemm {
     step<1, 1>(a + next, b, sa, sb, accum[1][0], true);
     step<2, 1>(a + next, b, sa, sb, accum[1][0], true);
     step<3, 1>(a + next, b, sa, sb, accum[1][0], true);
+#endif
     cute::warpgroup_commit_batch();
   }
 
@@ -860,6 +919,47 @@ struct Gemm {
   }
 #endif
 
+  // Each warp owns 16 rows. Stage four complete 512-byte FP32 rows in
+  // the existing 544-word warp scratch. AIU reduces directly into the
+  // aligned, in-place main_grad slice. No accumulator reload or extra map.
+  __device__ static void add_f32(NativeExpert e, int m, int n, char* smem,
+                                 const float (&acc)[1][64]) {
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    auto* tile = reinterpret_cast<float*>(smem + SharedStorageSize + Stages * 16) + warp * 544;
+    auto* dst = reinterpret_cast<float*>(e.d) + int64_t(m + 16 * warp) * e.n + n;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        if (lane / 16 == half) {
+#pragma unroll
+          for (int j = 0; j < 16; ++j) {
+            const int idx = j * 4 + r * 2;
+            auto* p = tile + (lane / 4 % 4) * 136 + j * 8 + lane % 4 * 2;
+            *reinterpret_cast<float2*>(p) = make_float2(acc[0][idx], acc[0][idx + 1]);
+          }
+        }
+        cute::tma_store_fence();
+        __syncwarp();
+        if (lane < 4) {
+          auto* row = dst + int64_t(r * 8 + half * 4 + lane) * e.n;
+          const auto src = static_cast<uint32_t>(__cvta_generic_to_shared(tile + lane * 136));
+          asm volatile(
+              "cp.reduce.async.bulk.global.shared::cta.bulk_group.add.noftz.f32 "
+              "[%0], [%1], %2;"
+              :
+              : "l"(row), "r"(src), "r"(512)
+              : "memory");
+          cute::tma_store_arrive();
+          // The next stripe reuses these rows. Only the shared reads
+          // must have retired here. Global destinations are disjoint.
+          cute::tma_store_wait<0>();
+        }
+        __syncwarp();
+      }
+    }
+  }
+
   // A single warpgroup covers a 128-row scale panel. The two instructions
   // select disjoint lane pairs for A and reuse the four B scale words.
   template <int Mode, bool ClipK, bool PairScales>
@@ -936,6 +1036,16 @@ struct Gemm {
       return;
     }
 #endif
+    if constexpr (FP32) {
+      if (e.alpha == 1.f && e.beta == 1.f && e.c == e.d && e.d % 16 == 0) {
+        add_f32(e, m + wg * 64, n, smem, accum[0]);
+        add_f32(e, m + wg * 64 + 64, n, smem, accum[1]);
+      } else {
+        store_tile<Mode>(e, m + wg * 64, n, smem, accum[0]);
+        store_tile<Mode>(e, m + wg * 64 + 64, n, smem, accum[1]);
+      }
+      return;
+    }
     if constexpr (AcrossN) {
       // store_vector already adds 64 rows per warpgroup. Both groups
       // own the same 128 rows here, each with its own 128-column strip.
@@ -1022,6 +1132,20 @@ struct Gemm {
         const int s = cursor % Stages;
         char* dst = smem + s * StageBytes;
         if (!DualM || cursor >= Stages) empty[s].wait(((cursor / Stages) & 1) ^ 1);
+#if NVTE_GG_VECTOR_MODE == 12
+        static_assert(FP32 && DualM && MX && BM == 256 && BN == 128 && !PairScales);
+        // Start the smaller B transaction first. The barrier counts all
+        // four requests, including the contiguous pair of A scale panels.
+        auto* bar = reinterpret_cast<uint64_t*>(full + s);
+        char* sc = smem + Stages * StageBytes + s * ScaleBytes;
+        copy_panel<BN, false>(map_b, full + s, dst + BM * 128, n, k * BK);
+        copy_panel<BM, false>(map_a, full + s, dst, m, k * BK);
+        cute::SM90_TMA_LOAD_2D::copy(reinterpret_cast<const void*>(sf.a), bar, 0, sc, k * 128,
+                                     m / 128);
+        cute::SM90_TMA_LOAD_2D::copy(reinterpret_cast<const void*>(sf.b), bar, 0, sc + BM * 4, 0,
+                                     4 * (n / 128 * blocks + k));
+        full[s].arrive_and_expect_tx(StageBytes + ScaleBytes);
+#else
         const int bytes = PairScales ? (k % 2 == 0 ? 2 * ScaleBytes : 0) : ScaleBytes;
         full[s].arrive_and_expect_tx(StageBytes + bytes);
         // Issue the larger panel first on the medium N-split grids.
@@ -1064,6 +1188,7 @@ struct Gemm {
                                            sc + i * 512, 512);
           }
         }
+#endif
       }
     } else if constexpr (DualM) {
       if constexpr (cuda::std::is_same_v<Store, ColumnTilePart>) {
@@ -1432,7 +1557,12 @@ struct Gemm {
 #endif
       const int nt = (e.n + BN - 1) / BN;
       int m, n;
-      if constexpr (DualM || (BN == 256 && !WideStore)) {
+      if constexpr (FP32 && DualM) {
+        // The persistent dW grid reuses a 256-row A panel across the
+        // entire output row before moving to the next one.
+        m = int(work / nt) * BM;
+        n = int(work % nt) * BN;
+      } else if constexpr (DualM || (BN == 256 && !WideStore)) {
         // Reuse B across adjacent row tiles without evicting the A panels.
 #if NVTE_GG_COMMON_K == 512
         constexpr int cluster = DualM ? (MX ? 4 : 2) : 8;
@@ -1463,8 +1593,16 @@ struct Gemm {
 #else
       constexpr bool pairs = false;
 #endif
+#if NVTE_GG_VECTOR_MODE == 12
+      // Operand maps are interleaved. The two scale map arrays follow
+      // them in A-then-B order and share the expert index.
+      ScalePair scale_maps{reinterpret_cast<uint64_t>(maps + (2 * p.groups + group) * 128),
+                           reinterpret_cast<uint64_t>(maps + (3 * p.groups + group) * 128)};
+      tma_tile<false, Mode, false>(e, m, n, smem, cursor, map, map + 128, 0, scale_maps);
+#else
       tma_tile<false, Mode, pairs>(e, m, n, smem, cursor, map, map + 128, 0,
                                    MX ? p.scales[group] : ScalePair{});
+#endif
     }
   }
 #endif
