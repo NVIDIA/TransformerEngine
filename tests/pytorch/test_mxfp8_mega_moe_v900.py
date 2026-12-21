@@ -200,7 +200,15 @@ def test_v900_two_stage_ep8(monkeypatch, ep8_group):
 
 
 @pytest.mark.parametrize(
-    "heights,cols", [([128], 128), ([0, 128, 0, 384, 256, 0], 512), ([128, 0] * 16, 256)]
+    "heights,cols",
+    [
+        ([128], 128),
+        ([0, 128, 0, 384, 256, 0], 512),
+        ([128, 0] * 16, 256),
+        # Exactly 5 and 20 Mi elements exercise the two larger V900 tiles.
+        ([128, 0, 896], 5120),
+        ([384, 0, 3712], 5120),
+    ],
 )
 def test_expert_quantize_transpose(heights, cols):
     """Compare every output byte, including per-expert scale-panel order."""
@@ -215,6 +223,9 @@ def test_expert_quantize_transpose(heights, cols):
         device=x.device,
     )
     x[64:96, 64:96] = 2.0**-125
+    # Isolate the E4M3 maximum and the next BF16 value in separate 32x32 blocks.
+    x[96:128, :32] = 448.0
+    x[96:128, 32:64] = 450.0
     ref = mx._quantize(x, splits, columnwise=True)
     row, col, sr, sc = tex._v900_mxfp8_quantize_transpose(x, splits)
     expected = torch.cat(
