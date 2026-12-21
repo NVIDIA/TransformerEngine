@@ -62,7 +62,13 @@ from ..distributed_weight import (
     materialize_weight_for_backward,
     finalize_weight_grads,
 )
-from ..constants import FP8BwdTensorIdx, FP8FwdTensorIdx, GemmParallelModes, dist_group_type
+from ..constants import (
+    FP8BwdTensorIdx,
+    FP8FwdTensorIdx,
+    GemmParallelModes,
+    MAIN_GRAD_ZEROED_BY_OWNER,
+    dist_group_type,
+)
 from ..jit import no_torch_dynamo
 from ..graph import is_graph_capturing
 from ._common import (
@@ -276,6 +282,7 @@ class LayerNormLinearBwdArgs:
     wgrad_store: Optional[Any] = None
     origin_weight_ref: Optional[Any] = None
     origin_weight_overwrites_main_grad: bool = False
+    origin_weight_main_grad_zeroed_by_owner: bool = False
     main_grad_func: Optional[Callable[[], torch.Tensor]] = None
 
     # --- FP8 reduce-and-update bookkeeping ---
@@ -829,6 +836,9 @@ def _layernorm_linear_setup_ctx(
         # when we need to modify the weight python object
         bwd_args.origin_weight_ref = weakref.ref(weight)
         bwd_args.origin_weight_overwrites_main_grad = getattr(weight, "overwrite_main_grad", False)
+        bwd_args.origin_weight_main_grad_zeroed_by_owner = getattr(
+            weight, MAIN_GRAD_ZEROED_BY_OWNER, False
+        )
         # MCore FSDP creates main_grad lazily before backward, so don't touch it here
         if hasattr(weight, "__fsdp_param__"):
             bwd_args.main_grad_func = weight.get_main_grad
@@ -1340,7 +1350,10 @@ def _layernorm_linear_backward_impl(
             if is_dist_weight:
                 # Distributed weight (e.g. GTP): accumulation happens downstream in finalize.
                 accumulate_wgrad_into_param_main_grad = False
-            elif args.is_first_microbatch is not None:
+            elif (
+                args.is_first_microbatch is not None
+                and not args.origin_weight_main_grad_zeroed_by_owner
+            ):
                 accumulate_wgrad_into_param_main_grad = (
                     args.fuse_wgrad_accumulation and not args.is_first_microbatch
                 )
@@ -2044,6 +2057,10 @@ class LayerNormLinear(TransformerEngineBaseModule):
                              size to accumulate gradients in. This argument along with
                              weight tensor having attribute 'overwrite_main_grad' set to True
                              will overwrite ``main_grad`` instead of accumulating.
+                             A weight with attribute ``main_grad_zeroed_by_owner`` set to True
+                             (the owner of ``main_grad`` sets it to zero before each step) always
+                             accumulates into ``main_grad``, also when ``is_first_microbatch=True``.
+                             This lets more than one module use one weight.
     return_bias : bool, default = False
                  when set to ``True``, this module will not apply the additive bias itself, but
                  instead return the bias value during the forward pass together with the
@@ -2456,7 +2473,7 @@ class LayerNormLinear(TransformerEngineBaseModule):
                                updated in place, the next call must pass ``True``.
                              * it also allows skipping gradient accumulation during the
                                first microbatch (since it is the first gradient being
-                               produced)
+                               produced); not for a weight with ``main_grad_zeroed_by_owner=True``
 
                              With ``torch.compile`` and ``mode="reduce-overhead"``, call
                              ``torch.compiler.cudagraph_mark_step_begin()`` once before
