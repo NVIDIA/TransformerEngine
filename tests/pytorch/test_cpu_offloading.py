@@ -75,13 +75,10 @@ if mxfp8_available and nvfp4_available:
     quantization_recipes.append(recipe.CustomRecipe(qfactory=hybrid_mxfp8_nvfp4_qfactory))
 
 
-model_config = {
-    "small": ModelConfig(8, 512, 8, 64, num_layers=5, eps=0.1),
-}
-SIZE = model_config["small"].hidden_size
-NUM_HEADS = model_config["small"].num_heads
-NUM_LAYERS = model_config["small"].num_layers
-EPSILON = model_config["small"].eps
+# Activations have batch_size x max_seqlen_q x hidden_size = 128 x 512 x 256
+# = 16,777,216 elements, which exceeds the 256K-element offload threshold.
+_default_model_config = ModelConfig(128, 512, 4, 64)
+EPSILON = 0.1
 
 # Disable garbage collection to tests if there are reference cycles.
 # We do not want them, because they can result in CUDA out of memory errors.
@@ -93,13 +90,6 @@ gc.disable()
 class Utils:
     # Tensor used for simulating long-running GPU work in long_job()
     tensor1 = torch.randn((1024, 1024), device="cuda", dtype=torch.bfloat16)
-    # Test tensor dimensions: _B x _S x _D = 128 x 1024 x 256 = 33,554,432 elements
-    # This exceeds the 256K element threshold for offloading.
-    # Quantized tensor scales (~262K elements for FP8 block scaling) also exceed threshold.
-    _B = 128
-    _S = 1024
-    _H = 4
-    _D = 256
 
     @staticmethod
     def long_job(stream: Optional[torch.cuda.Stream] = None):
@@ -150,43 +140,51 @@ class Utils:
         ]
 
     @staticmethod
-    def create_layer(layer_type: str):
+    def create_layer(config: ModelConfig, layer_type: str):
+        hidden_size = config.hidden_size
+        num_heads = config.num_heads
         if layer_type == "linear":
-            return te.Linear(Utils._D, Utils._D, params_dtype=torch.bfloat16)
+            return te.Linear(hidden_size, hidden_size, params_dtype=torch.bfloat16)
         elif layer_type == "layernorm_linear":
-            return te.LayerNormLinear(Utils._D, Utils._D, params_dtype=torch.bfloat16)
+            return te.LayerNormLinear(hidden_size, hidden_size, params_dtype=torch.bfloat16)
         elif layer_type == "layernorm_mlp":
-            return te.LayerNormMLP(Utils._D, Utils._D, params_dtype=torch.bfloat16)
+            return te.LayerNormMLP(hidden_size, hidden_size, params_dtype=torch.bfloat16)
         elif layer_type == "multihead_attention":
             return te.MultiheadAttention(
-                Utils._D, Utils._H, attention_dropout=0.0, params_dtype=torch.bfloat16
+                hidden_size, num_heads, attention_dropout=0.0, params_dtype=torch.bfloat16
             )
         elif layer_type == "grouped_linear":
-            return te.GroupedLinear(Utils._H, Utils._D, Utils._D, params_dtype=torch.bfloat16)
+            return te.GroupedLinear(
+                num_heads, hidden_size, hidden_size, params_dtype=torch.bfloat16
+            )
         elif layer_type == "transformer_layer":
             return te.TransformerLayer(
-                Utils._D,
-                Utils._D,
-                Utils._H,
+                hidden_size,
+                hidden_size,
+                num_heads,
                 attention_dropout=0.0,
                 hidden_dropout=0.0,
                 params_dtype=torch.bfloat16,
             )
         elif layer_type == "linear_op":
-            return te.ops.Linear(Utils._D, Utils._D, dtype=torch.bfloat16)
+            return te.ops.Linear(hidden_size, hidden_size, dtype=torch.bfloat16)
         elif layer_type == "layernorm_mlp_ops":
             return te.ops.Sequential(
-                te.ops.LayerNorm(Utils._D, dtype=torch.bfloat16),
-                te.ops.Linear(Utils._D, Utils._D, dtype=torch.bfloat16),
+                te.ops.LayerNorm(hidden_size, dtype=torch.bfloat16),
+                te.ops.Linear(hidden_size, hidden_size, dtype=torch.bfloat16),
                 te.ops.GELU(),
-                te.ops.Linear(Utils._D, Utils._D, dtype=torch.bfloat16),
+                te.ops.Linear(hidden_size, hidden_size, dtype=torch.bfloat16),
             )
         else:
             raise ValueError(f"Unknown layer type: {layer_type}")
 
     @staticmethod
-    def create_tensor(recipe: Optional[recipe.Recipe], requires_grad: bool = False) -> torch.Tensor:
-        shape = (Utils._B, Utils._S, Utils._D)
+    def create_tensor(
+        config: ModelConfig,
+        recipe: Optional[recipe.Recipe],
+        requires_grad: bool = False,
+    ) -> torch.Tensor:
+        shape = (config.batch_size, config.max_seqlen_q, config.hidden_size)
         tensor = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
         if recipe is None:
             tensor = tensor.requires_grad_() if requires_grad else tensor
@@ -294,6 +292,7 @@ class TestsOffloadableLayerState:
         Then do backward pass for each layer, and check if reloaded tensors are equal to original tensors.
         """
         Utils.memory_leak_check()
+        config = _default_model_config
         NUM_ITERATIONS = 10
 
         stream = torch.cuda.Stream()
@@ -307,7 +306,7 @@ class TestsOffloadableLayerState:
             tensors_ids = []
             NUM_TENSORS = random.choice([1, 20]) if random_num_tensors else 1
             for _ in range(NUM_TENSORS):
-                tensor = Utils.create_tensor(recipe)
+                tensor = Utils.create_tensor(config, recipe)
                 original_tensors.append(tensor)
                 tensor_id = offload_layer_state.push_tensor(tensor)
                 assert tensor.device.type == "cuda"
@@ -328,12 +327,13 @@ class TestsOffloadableLayerState:
 
     def test_offload_base_tensor(self):
         Utils.memory_leak_check()
+        config = _default_model_config
         stream = torch.cuda.Stream()
         offload_layer_state = OffloadableLayerState(
             offload_stream=stream,
         )
         init_cuda_memory = Utils.get_cuda_memory_mb()
-        x = Utils.create_tensor(None)
+        x = Utils.create_tensor(config, None)
         x_size = Utils.get_tensor_size_mb(x)
         x_1 = x[::2]
         x_2 = x[1::2]
@@ -371,6 +371,7 @@ class TestsDefaultOffloadSynchronizer:
         Then do backward pass for each layer, and check if reloaded tensors are equal to original tensors.
         """
         Utils.memory_leak_check()
+        config = _default_model_config
         NUM_LAYERS = 10
         NUM_ITERATIONS = 10
 
@@ -390,7 +391,7 @@ class TestsDefaultOffloadSynchronizer:
                 layer_tensors_ids = []
                 layer_id = offload_synchronizer.fwd_step()
                 for _ in range(NUM_LAYER_TENSORS):
-                    tensor = Utils.create_tensor(recipe)
+                    tensor = Utils.create_tensor(config, recipe)
                     layer_tensors.append(tensor)
                     tensor_id = offload_synchronizer.push_tensor(tensor)
                     assert tensor.device.type == "cuda"
@@ -413,6 +414,7 @@ class TestsDefaultOffloadSynchronizer:
     def test_memory(self, recipe):
         torch.cuda.synchronize()
         Utils.memory_leak_check()
+        config = _default_model_config
         NUM_LAYERS = 10
 
         torch.cuda.reset_peak_memory_stats()
@@ -429,7 +431,7 @@ class TestsDefaultOffloadSynchronizer:
         torch.cuda.synchronize()
         for _ in range(NUM_LAYERS):
             offload_synchronizer.fwd_step()
-            tensor = Utils.create_tensor(recipe)
+            tensor = Utils.create_tensor(config, recipe)
             tensor_size = Utils.get_tensor_size_mb(tensor)
             tensor_id = offload_synchronizer.push_tensor(tensor)
             assert tensor.device.type == "cuda"
@@ -467,13 +469,14 @@ class TestsDefaultOffloadSynchronizer:
     @pytest.mark.parametrize("recipe", quantization_recipes, ids=recipe_id)
     def test_multiple_tensor_offload(self, recipe):
         Utils.memory_leak_check()
+        config = _default_model_config
         init_cpu_memory = Utils.get_cpu_memory_mb()
         init_cuda_memory = Utils.get_cuda_memory_mb()
         offload_synchronizer = DefaultOffloadSynchronizer(
             num_layers=2,
             num_offloaded_layers=1,
         )
-        x1 = Utils.create_tensor(recipe)
+        x1 = Utils.create_tensor(config, recipe)
         x_size = Utils.get_tensor_size_mb(x1)
         offload_synchronizer.fwd_step()
         offload_synchronizer.push_tensor(x1)
@@ -499,6 +502,7 @@ class TestTELayers:
     @pytest.mark.parametrize("backward_override", [None, "high_precision", "dequantized"])
     def test_sanity(self, layer_type, recipe, backward_override):
         Utils.memory_leak_check()
+        config = _default_model_config
 
         skip_unsupported_backward_override(layer_type, recipe, backward_override)
         if recipe is not None:
@@ -531,10 +535,13 @@ class TestTELayers:
             num_layers=OFFLOAD_LAYERS,
             model_layers=NUM_LAYERS,
         )
-        layers = [Utils.create_layer(layer_type) for _ in range(NUM_LAYERS)]
-        inp = Utils.create_tensor(None)
+        layers = [Utils.create_layer(config, layer_type) for _ in range(NUM_LAYERS)]
+        inp = Utils.create_tensor(config, None)
         m_splits = (
-            {"m_splits": [Utils._B * Utils._S // Utils._H] * Utils._H}
+            {
+                "m_splits": [config.batch_size * config.max_seqlen_q // config.num_heads]
+                * config.num_heads
+            }
             if layer_type == "grouped_linear"
             else {}
         )
@@ -556,6 +563,10 @@ class TestTELayers:
     @pytest.mark.parametrize("backward_override", [None, "high_precision", "dequantized"])
     def test_memory(self, layer_type, recipe, backward_override):
         Utils.memory_leak_check()
+        # Longer sequences so that FP8 block scales (1 per 128 elements)
+        # exceed the 256K-element offload threshold.
+        config = copy.copy(_default_model_config)
+        config.max_seqlen_q = config.max_seqlen_kv = 2 * config.max_seqlen_q
 
         skip_unsupported_backward_override(layer_type, recipe, backward_override)
         if recipe is not None:
@@ -589,11 +600,14 @@ class TestTELayers:
             offload_weights=False,
         )
         recipe_ctx = Utils.create_recipe_ctx(recipe)
-        layer = Utils.create_layer(layer_type)
-        inp = Utils.create_tensor(None)
+        layer = Utils.create_layer(config, layer_type)
+        inp = Utils.create_tensor(config, None)
 
         m_splits = (
-            {"m_splits": [Utils._B * Utils._S // Utils._H] * Utils._H}
+            {
+                "m_splits": [config.batch_size * config.max_seqlen_q // config.num_heads]
+                * config.num_heads
+            }
             if layer_type == "grouped_linear"
             else {}
         )
@@ -612,7 +626,7 @@ class TestTELayers:
         init_cuda_memory = Utils.get_cuda_memory_mb()
 
         # run layer without offload
-        inp = Utils.create_tensor(None)
+        inp = Utils.create_tensor(config, None)
         with recipe_ctx():
             if is_ops_layer:
                 out = layer(inp, **m_splits)
@@ -625,7 +639,7 @@ class TestTELayers:
 
         out.sum().backward()
         # run layer with offload
-        inp = Utils.create_tensor(None)
+        inp = Utils.create_tensor(config, None)
         with offload_ctx, recipe_ctx():
             if is_ops_layer:
                 out = layer(inp, **m_splits)
@@ -660,6 +674,7 @@ class TestTELayers:
     @pytest.mark.parametrize("backward_override", [None, "high_precision", "dequantized"])
     def test_manual_synchronization(self, recipe, layer_type, backward_override):
         Utils.memory_leak_check()
+        config = _default_model_config
 
         skip_unsupported_backward_override(layer_type, recipe, backward_override)
         if recipe is not None:
@@ -687,15 +702,18 @@ class TestTELayers:
             offload_activations=True,
             manual_synchronization=True,
         )
-        layer_1 = Utils.create_layer(layer_type)
-        layer_2 = Utils.create_layer(layer_type)
-        inp1 = Utils.create_tensor(None)
-        inp2 = Utils.create_tensor(None)
+        layer_1 = Utils.create_layer(config, layer_type)
+        layer_2 = Utils.create_layer(config, layer_type)
+        inp1 = Utils.create_tensor(config, None)
+        inp2 = Utils.create_tensor(config, None)
 
         recipe_ctx = Utils.create_recipe_ctx(recipe)
 
         m_splits = (
-            {"m_splits": [Utils._B * Utils._S // Utils._H] * Utils._H}
+            {
+                "m_splits": [config.batch_size * config.max_seqlen_q // config.num_heads]
+                * config.num_heads
+            }
             if layer_type == "grouped_linear"
             else {}
         )
@@ -747,6 +765,7 @@ class TestTELayers:
         backend,
         retain_pinned_cpu_buffers,
     ):
+        config = _default_model_config
         skip_unsupported_backward_override(layer_type, recipe, backward_override)
         if recipe is not None:
             recipe = copy.deepcopy(recipe)
@@ -799,14 +818,17 @@ class TestTELayers:
             def __init__(self, offload_ctx=None, sync_function=None):
                 super().__init__()
                 self.layers = torch.nn.ModuleList(
-                    [Utils.create_layer(layer_type) for _ in range(2)]
+                    [Utils.create_layer(config, layer_type) for _ in range(2)]
                 )
                 self.offload_ctx = offload_ctx
                 self.sync_function = sync_function
 
             def forward(self, x):
                 m_splits = (
-                    {"m_splits": [Utils._B * Utils._S // Utils._H] * Utils._H}
+                    {
+                        "m_splits": [config.batch_size * config.max_seqlen_q // config.num_heads]
+                        * config.num_heads
+                    }
                     if layer_type == "grouped_linear"
                     else {}
                 )
@@ -830,7 +852,7 @@ class TestTELayers:
         ):
             param_offload.data.copy_(param_no_offload.data)
 
-        x = Utils.create_tensor(None, requires_grad=True)
+        x = Utils.create_tensor(config, None, requires_grad=True)
 
         if use_cuda_graphs:
             callable_offload = te.make_graphed_callables(
@@ -907,10 +929,11 @@ class TestTELayers:
         torch.cuda.synchronize()
 
     def test_example_from_doc(self):
+        config = _default_model_config
         offload_stream = torch.cuda.Stream()
         num_layers = 10
-        layers = [Utils.create_layer("transformer_layer") for _ in range(num_layers)]
-        inp = [Utils.create_tensor(None) for _ in range(num_layers)]
+        layers = [Utils.create_layer(config, "transformer_layer") for _ in range(num_layers)]
+        inp = [Utils.create_tensor(config, None) for _ in range(num_layers)]
         out = [None] * num_layers
         cpu_offload_context, sync_function, manual_controller = get_cpu_offload_context(
             enabled=True,
