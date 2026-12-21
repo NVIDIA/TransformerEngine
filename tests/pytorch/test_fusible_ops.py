@@ -4028,6 +4028,50 @@ class TestBasicOps:
 class TestFusedOps:
     """Tests for fused operations"""
 
+    @pytest.mark.parametrize("quantization", ("mxfp8", "nvfp4"))
+    @pytest.mark.parametrize("grouped", (False, True))
+    def test_cached_weight_recipe_switch(self, quantization, grouped):
+        """Returning to a cached fusion plan must restore its weight quantization too."""
+        maybe_skip_quantization(quantization)
+        options = dict(device="cuda", dtype=torch.bfloat16)
+        if grouped:
+            op = te_ops.GroupedLinear(2, 128, 128, bias=False, split_alignment=32, **options)
+            extra = (torch.tensor([128, 128], device="cuda"),)
+        else:
+            op = te_ops.BasicLinear(128, 128, **options)
+            extra = ()
+        model = te_ops.Sequential(op)
+        x = torch.randn(256, 128, **options)
+        first = None
+        # The last two calls also exercise a second fuser sharing the same basic op.
+        other = te_ops.Sequential(op)
+        ordinary = te_ops.Sequential(op)
+        reference = ordinary(x, *extra)
+        for seq, two_dimensional in (
+            (model, False),
+            (model, True),
+            (model, False),
+            (other, True),
+            (model, False),
+        ):
+            if quantization == "mxfp8":
+                recipe = make_recipe(quantization, enable_2d_quantization=two_dimensional)
+            else:
+                recipe = make_recipe(quantization, disable_2d_quantization=not two_dimensional)
+            with te.autocast(recipe=recipe):
+                y = seq(x, *extra, is_first_microbatch=first is None)
+                cached = op._weight_cache._value
+                assert cached is not None
+                assert op.get_quantizer("forward", 1).with_2d_quantization == two_dimensional
+                seq(x, *extra, is_first_microbatch=False)
+                assert op._weight_cache._value is cached
+            if first is None:
+                first = y
+            elif not two_dimensional:
+                torch.testing.assert_close(y, first, rtol=0, atol=0)
+        torch.testing.assert_close(ordinary(x, *extra), reference, rtol=0, atol=0)
+        assert op.get_quantizer("forward", 1) is None
+
     @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
     @pytest.mark.parametrize("quantized_weight", (False, True))
     @pytest.mark.parametrize("fusion", ("basic", "bias", "bias_add", "scale_add"))

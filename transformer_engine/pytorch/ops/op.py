@@ -345,6 +345,7 @@ class BasicOperation(FusibleOperation, metaclass=abc.ABCMeta):
         # Objects for quantization
         self._fp8_metas: Optional[dict[str, dict[str, Any]]] = None
         self._quantizers: Optional[dict[str, list[Quantizer]]] = None
+        self._block_quantizer_recipe = None
 
     def _lock_extra_tensor_channels(self) -> None:
         """Freeze channel routing after an OperationFuser has captured it."""
@@ -463,6 +464,7 @@ class BasicOperation(FusibleOperation, metaclass=abc.ABCMeta):
 
         # Clear quantization state if necessary
         if recipe is None:
+            self._block_quantizer_recipe = None
             self._fp8_metas = None
             self._quantizers = None
             return
@@ -474,7 +476,12 @@ class BasicOperation(FusibleOperation, metaclass=abc.ABCMeta):
         # This could happen for example if calling BasicOperation.forward directly, as in that
         # case, the OperationFuser is not persistent, or when loading from a checkpoint
         need_to_reset_recipe_state = False
-        if self._fp8_metas is None or self._quantizers is None:
+        block_recipe = str(recipe) if recipe.mxfp8() or recipe.nvfp4() else None
+        if (
+            self._fp8_metas is None
+            or self._quantizers is None
+            or self._block_quantizer_recipe != block_recipe
+        ):
             need_to_reset_recipe_state = True
         else:
             for mode in ("forward", "backward"):
@@ -490,6 +497,7 @@ class BasicOperation(FusibleOperation, metaclass=abc.ABCMeta):
 
         if need_to_reset_recipe_state:
             # Construct quantization recipe states
+            self._block_quantizer_recipe = block_recipe
             self._fp8_metas = {"forward": None, "backward": None}
             self._quantizers = {"forward": [], "backward": []}
             for mode in ("forward", "backward"):

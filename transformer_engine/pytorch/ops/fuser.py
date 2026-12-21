@@ -683,6 +683,15 @@ class OperationFuser:
         recipe_type = type(recipe)
         need_to_reset_recipe_state = self.recipe_type != recipe_type
 
+        # Quantizers belong to the basic ops, which can be shared across fusers.
+        # A cached fusion plan may need to restore e.g. a 1D or 2D weight recipe.
+        recipe_key = str(recipe) if recipe is not None else ""
+        block_recipe = (
+            recipe_key if recipe is not None and (recipe.mxfp8() or recipe.nvfp4()) else None
+        )
+        if any(op._block_quantizer_recipe != block_recipe for op in self._basic_ops):
+            need_to_reset_recipe_state = True
+
         backward_override = recipe.backward_override if recipe is not None else None
         if backward_override != self.backward_override:
             self.backward_override = backward_override
@@ -711,10 +720,7 @@ class OperationFuser:
         # backward boundary in the key, but pay construction cost only once for
         # each configuration. Full recompute therefore builds at most one
         # no-grad plan and one grad-enabled plan for a stable recipe.
-        fusion_params: _FusionParams = (
-            str(recipe) if recipe is not None else "",
-            first_op_requiring_backward,
-        )
+        fusion_params: _FusionParams = (recipe_key, first_op_requiring_backward)
         cached_ops = self._fused_ops_cache.get(fusion_params)
         if cached_ops is not None:
             self._forward_ops, self._backward_ops = cached_ops
