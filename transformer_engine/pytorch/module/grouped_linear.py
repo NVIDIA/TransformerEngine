@@ -143,6 +143,16 @@ class _GroupedLinear(torch.autograd.Function):
         if (debug or cpu_offloading or fp8_calibration or backward_override is not None
                 or save_original_input or any(q is not None for q in output_quantizers)):
             return False
+        try:
+            from ..deepgemm_backend.grouped import (  # pylint: disable=import-outside-toplevel
+                grouped_path_supported,
+            )
+
+            recipe = FP8GlobalStateManager.get_fp8_recipe() if fp8 else None
+            if grouped_path_supported(recipe, activation_dtype):
+                return True
+        except Exception:  # pragma: no cover - DeepGEMM is optional
+            pass
         device_capability = get_device_compute_capability()
         if is_grouped_rtc_ppu():
             return (

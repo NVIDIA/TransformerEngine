@@ -13,6 +13,8 @@ from ..constants import TE_DType, DType
 from ..utils import get_sm_count, _empty_tensor
 
 from ..quantized_tensor import Quantizer
+from ..deepgemm_backend import try_gemm as _deepgemm_try_gemm
+from ..deepgemm_backend import try_grouped_gemm as _deepgemm_try_grouped_gemm
 from ..tensor.float8_blockwise_tensor import Float8BlockQuantizer
 from ..tensor.storage.float8_blockwise_tensor_storage import Float8BlockwiseQTensorStorage
 from ..tensor.storage.grouped_tensor_storage import GroupedTensorStorage
@@ -136,6 +138,29 @@ def general_gemm(
     assert layout in ("TN", "NN", "NT"), f"GEMM layout {layout} not supported."
     transa = layout[0] == "T"
     transb = layout[1] == "T"
+
+    # Optional DeepGEMM backend (BF16 / MXFP8 dense). Returns None whenever the
+    # call does not match its contract, in which case the native path runs.
+    deepgemm_out = _deepgemm_try_gemm(
+        A,
+        B,
+        out,
+        out_dtype,
+        quantization_params,
+        gelu,
+        gelu_in,
+        alpha,
+        beta,
+        accumulate,
+        layout,
+        bias,
+        grad,
+        ub,
+        extra_output,
+        bulk_overlap,
+    )
+    if deepgemm_out is not None:
+        return deepgemm_out
 
     alpha = validate_gemm_scale(alpha, True)
     beta = validate_gemm_scale(beta, accumulate)
@@ -497,6 +522,21 @@ def general_grouped_gemm_for_grouped_tensor(
     assert layout in ("TN", "NN", "NT"), f"GEMM layout {layout} not supported."
     if grad:
         raise NotImplementedError("grad is not supported for grouped_tensor GEMM yet.")
+    deepgemm_grouped_out = _deepgemm_try_grouped_gemm(
+        A,
+        B,
+        out,
+        layout=layout,
+        accumulate=accumulate,
+        use_split_accumulator=use_split_accumulator,
+        bias=bias,
+        bias_scale=bias_scale,
+        grad=grad,
+        alpha=alpha,
+        beta=beta,
+    )
+    if deepgemm_grouped_out is not None:
+        return deepgemm_grouped_out
     transa = layout[0] == "T"
     transb = layout[1] == "T"
     is_discrete_out = isinstance(out, list)
