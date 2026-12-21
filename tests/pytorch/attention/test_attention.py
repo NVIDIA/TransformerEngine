@@ -3757,6 +3757,14 @@ def _select_dpa_backend(backend: str) -> None:
     _attention_backends["backend_selection_requires_update"] = True
 
 
+def _assert_grad_close(actual: torch.Tensor, ref: torch.Tensor, dtype: torch.dtype) -> None:
+    """Compare a gradient tensor using tolerances scaled to the reference magnitude."""
+    ref_max = ref.abs().max().item()
+    assert ref_max > 0.0, "Reference gradient is identically zero"
+    rel_tol = 2e-2 if dtype == torch.float16 else 5e-2
+    torch.testing.assert_close(actual, ref, atol=rel_tol * ref_max, rtol=rel_tol)
+
+
 @pytest.mark.parametrize("dtype", param_types)
 @pytest.mark.parametrize("qkv_format", ["sbhd", "bshd"])
 @pytest.mark.parametrize("num_gqa_groups", [1, 4])
@@ -3794,13 +3802,13 @@ def test_dpa_noncontiguous_gqa_split(dtype, qkv_format, num_gqa_groups):
             if qkv_format == "sbhd"
             else (batch, seqlen, total_heads, head_dim)
         )
-        qkv_base = 0.1 * torch.randn(qkv_shape, dtype=dtype, device="cuda")
+        qkv_base = torch.randn(qkv_shape, dtype=dtype, device="cuda")
         out_grad_shape = (
             (seqlen, batch, num_heads * head_dim)
             if qkv_format == "sbhd"
             else (batch, seqlen, num_heads * head_dim)
         )
-        out_grad = 0.1 * torch.randn(out_grad_shape, dtype=dtype, device="cuda")
+        out_grad = torch.randn(out_grad_shape, dtype=dtype, device="cuda")
 
         def run_backend(backend, make_contiguous=False):
             _select_dpa_backend(backend)
@@ -3820,24 +3828,28 @@ def test_dpa_noncontiguous_gqa_split(dtype, qkv_format, num_gqa_groups):
             ).to(device="cuda", dtype=dtype)
             out = dpa(q, k, v)
             out.backward(out_grad)
-            return out, qkv_in.grad
+            dq, dk, dv = qkv_in.grad.split([num_heads, num_gqa_groups, num_gqa_groups], dim=2)
+            return out, (dq, dk, dv)
 
-        fused_nc_out, fused_nc_grad = run_backend("FusedAttention", make_contiguous=False)
+        fused_nc_out, fused_nc_grads = run_backend("FusedAttention", make_contiguous=False)
         assert _attention_backends["use_fused_attention"]
-        fused_c_out, fused_c_grad = run_backend("FusedAttention", make_contiguous=True)
+        fused_c_out, fused_c_grads = run_backend("FusedAttention", make_contiguous=True)
         torch.testing.assert_close(fused_nc_out, fused_c_out, **tols)
-        torch.testing.assert_close(fused_nc_grad, fused_c_grad, **tols)
+        for g_nc, g_c in zip(fused_nc_grads, fused_c_grads):
+            _assert_grad_close(g_nc, g_c, dtype)
 
         if flash_supported:
-            flash_out, flash_grad = run_backend("FlashAttention", make_contiguous=False)
+            flash_out, flash_grads = run_backend("FlashAttention", make_contiguous=False)
             torch.testing.assert_close(fused_nc_out, flash_out, **tols)
-            torch.testing.assert_close(fused_nc_grad, flash_grad, **tols)
+            for g_nc, g_fl in zip(fused_nc_grads, flash_grads):
+                _assert_grad_close(g_nc, g_fl, dtype)
         if unfused_supported:
-            unfused_out, unfused_grad = run_backend(
+            unfused_out, unfused_grads = run_backend(
                 "UnfusedDotProductAttention", make_contiguous=False
             )
             torch.testing.assert_close(fused_nc_out, unfused_out, **tols)
-            torch.testing.assert_close(fused_nc_grad, unfused_grad, **tols)
+            for g_nc, g_un in zip(fused_nc_grads, unfused_grads):
+                _assert_grad_close(g_nc, g_un, dtype)
 
 
 @pytest.mark.parametrize("dtype", param_types)
@@ -3870,38 +3882,26 @@ def test_dpa_noncontiguous_strided_qkv(dtype, num_gqa_groups, slice_mode):
 
         reset_rng_states()
         if slice_mode == "all_seq_stride":
-            q_src = 0.1 * torch.randn(
-                seqlen * 2, batch, num_heads, head_dim, dtype=dtype, device="cuda"
-            )
-            k_src = 0.1 * torch.randn(
+            q_src = torch.randn(seqlen * 2, batch, num_heads, head_dim, dtype=dtype, device="cuda")
+            k_src = torch.randn(
                 seqlen * 2, batch, num_gqa_groups, head_dim, dtype=dtype, device="cuda"
             )
-            v_src = 0.1 * torch.randn(
+            v_src = torch.randn(
                 seqlen * 2, batch, num_gqa_groups, head_dim, dtype=dtype, device="cuda"
             )
         elif slice_mode == "all_head_slice":
-            q_src = 0.1 * torch.randn(
-                seqlen, batch, num_heads * 2, head_dim, dtype=dtype, device="cuda"
-            )
-            k_src = 0.1 * torch.randn(
+            q_src = torch.randn(seqlen, batch, num_heads * 2, head_dim, dtype=dtype, device="cuda")
+            k_src = torch.randn(
                 seqlen, batch, num_gqa_groups * 2, head_dim, dtype=dtype, device="cuda"
             )
-            v_src = 0.1 * torch.randn(
+            v_src = torch.randn(
                 seqlen, batch, num_gqa_groups * 2, head_dim, dtype=dtype, device="cuda"
             )
         else:
-            q_src = 0.1 * torch.randn(
-                seqlen * 2, batch, num_heads, head_dim, dtype=dtype, device="cuda"
-            )
-            k_src = 0.1 * torch.randn(
-                seqlen, batch, num_gqa_groups, head_dim, dtype=dtype, device="cuda"
-            )
-            v_src = 0.1 * torch.randn(
-                seqlen, batch, num_gqa_groups, head_dim, dtype=dtype, device="cuda"
-            )
-        out_grad = 0.1 * torch.randn(
-            seqlen, batch, num_heads * head_dim, dtype=dtype, device="cuda"
-        )
+            q_src = torch.randn(seqlen * 2, batch, num_heads, head_dim, dtype=dtype, device="cuda")
+            k_src = torch.randn(seqlen, batch, num_gqa_groups, head_dim, dtype=dtype, device="cuda")
+            v_src = torch.randn(seqlen, batch, num_gqa_groups, head_dim, dtype=dtype, device="cuda")
+        out_grad = torch.randn(seqlen, batch, num_heads * head_dim, dtype=dtype, device="cuda")
 
         def make_views(q_buf, k_buf, v_buf):
             if slice_mode == "all_seq_stride":
@@ -3944,20 +3944,20 @@ def test_dpa_noncontiguous_strided_qkv(dtype, num_gqa_groups, slice_mode):
         fused_c_out, fused_c_grads = run_backend("FusedAttention", make_contiguous=True)
         torch.testing.assert_close(fused_nc_out, fused_c_out, **tols)
         for g_nc, g_c in zip(fused_nc_grads, fused_c_grads):
-            torch.testing.assert_close(g_nc, g_c, **tols)
+            _assert_grad_close(g_nc, g_c, dtype)
 
         if flash_supported:
             flash_out, flash_grads = run_backend("FlashAttention", make_contiguous=False)
             torch.testing.assert_close(fused_nc_out, flash_out, **tols)
             for g_nc, g_fl in zip(fused_nc_grads, flash_grads):
-                torch.testing.assert_close(g_nc, g_fl, **tols)
+                _assert_grad_close(g_nc, g_fl, dtype)
         if unfused_supported:
             unfused_out, unfused_grads = run_backend(
                 "UnfusedDotProductAttention", make_contiguous=False
             )
             torch.testing.assert_close(fused_nc_out, unfused_out, **tols)
             for g_nc, g_un in zip(fused_nc_grads, unfused_grads):
-                torch.testing.assert_close(g_nc, g_un, **tols)
+                _assert_grad_close(g_nc, g_un, dtype)
 
 
 @pytest.mark.parametrize("dtype", param_types)
