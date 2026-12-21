@@ -170,6 +170,7 @@ class LinearFwdArgs:
 
     # --- Weight-grad scheduling ---
     fuse_wgrad_accumulation: bool
+    accumulate_wgrad_on_first_microbatch: bool
     wgrad_store: Optional[Any]
 
     # --- Misc ---
@@ -282,7 +283,7 @@ class LinearBwdArgs:
     is_fsdp2: bool = False
 
     # --- Weight-grad scheduling / accumulation ---
-    is_first_microbatch: Optional[bool] = None
+    accumulate_wgrad: bool = False
     fuse_wgrad_accumulation: bool = False
     wgrad_store: Optional[Any] = None
     origin_weight_ref: Optional[Any] = None
@@ -1057,7 +1058,9 @@ def _linear_setup_ctx(
     bwd_args.is_fsdp2 = fwd_args.is_fsdp2
 
     # Weight-grad scheduling / accumulation
-    bwd_args.is_first_microbatch = fwd_args.is_first_microbatch
+    bwd_args.accumulate_wgrad = fuse_wgrad_accumulation and (
+        not fwd_args.is_first_microbatch or fwd_args.accumulate_wgrad_on_first_microbatch
+    )
     bwd_args.fuse_wgrad_accumulation = fuse_wgrad_accumulation
     bwd_args.wgrad_store = fwd_args.wgrad_store
     if fuse_wgrad_accumulation and fwd_args.weight_requires_grad:
@@ -1593,17 +1596,6 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
                     grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
                     grad_output = grad_output_quantizer(grad_output)
 
-            # Figure out whether to output wgrad GEMM directly into main grad
-            if is_dist_weight:
-                # Distributed weight (e.g. GTP): accumulation happens downstream in finalize.
-                accumulate_wgrad_into_param_main_grad = False
-            elif bwd_args.is_first_microbatch is not None:
-                accumulate_wgrad_into_param_main_grad = (
-                    bwd_args.fuse_wgrad_accumulation and not bwd_args.is_first_microbatch
-                )
-            else:
-                accumulate_wgrad_into_param_main_grad = bwd_args.fuse_wgrad_accumulation
-
             # Output buffer for overlapping FP8 grad input
             # reduce-scatter with wgrad GEMM
             reduce_scatter_out = None
@@ -1623,9 +1615,9 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
                 ),
                 "quantization_params": grad_weight_quantizer,
                 "accumulate": (
-                    accumulate_wgrad_into_param_main_grad
-                    if not origin_weight_overwrites_main_grad
-                    else False
+                    bwd_args.accumulate_wgrad
+                    and not is_dist_weight
+                    and not origin_weight_overwrites_main_grad
                 ),
                 "layout": "NT",
                 "out": main_grad if bwd_args.fuse_wgrad_accumulation else None,
@@ -2003,6 +1995,11 @@ class Linear(TransformerEngineBaseModule):
                              size to accumulate gradients in. This argument along with
                              weight tensor having attribute 'overwrite_main_grad' set to True
                              will overwrite ``main_grad`` instead of accumulating.
+    accumulate_wgrad_on_first_microbatch : bool, default = False
+                  With fused weight gradient accumulation, add to ``main_grad`` even when
+                  ``is_first_microbatch=True`` refreshes the weight cache. Use this for a
+                  shared weight when another backward has already initialized the buffer.
+                  The weight's ``overwrite_main_grad`` flag still takes precedence.
     return_bias : bool, default = False
                  when set to ``True``, this module will not apply the additive bias itself, but
                  instead return the bias value during the forward pass together with the
@@ -2064,6 +2061,8 @@ class Linear(TransformerEngineBaseModule):
         save_original_input: bool = False,
         name: Optional[str] = None,
         return_input: bool = False,
+        *,
+        accumulate_wgrad_on_first_microbatch: bool = False,
     ) -> None:
         super().__init__(name)
 
@@ -2071,6 +2070,7 @@ class Linear(TransformerEngineBaseModule):
         self.in_features = in_features
         self.out_features = out_features
         self.fuse_wgrad_accumulation = fuse_wgrad_accumulation
+        self.accumulate_wgrad_on_first_microbatch = accumulate_wgrad_on_first_microbatch
         self.use_bias = bias
         self.return_bias = return_bias
         self.apply_bias = bias and not return_bias
@@ -2404,8 +2404,8 @@ class Linear(TransformerEngineBaseModule):
                                caching of the GEMM-swizzled scales. After such weights are
                                updated in place, the next call must pass ``True``.
                              * it also allows skipping gradient accumulation during the
-                               first microbatch (since it is the first gradient being
-                               produced)
+                               first microbatch unless ``accumulate_wgrad_on_first_microbatch``
+                               is enabled.
 
                              Under ``torch.compile``, the FP8 weight cache is replaced on
                              the first microbatch and reused on subsequent microbatches.
@@ -2595,6 +2595,7 @@ class Linear(TransformerEngineBaseModule):
                 is_fsdp2=self.is_fsdp2,
                 # weight-grad scheduling
                 fuse_wgrad_accumulation=self.fuse_wgrad_accumulation,
+                accumulate_wgrad_on_first_microbatch=self.accumulate_wgrad_on_first_microbatch,
                 wgrad_store=wgrad_store,
                 # misc
                 cpu_offloading=is_cpu_offload_enabled(),

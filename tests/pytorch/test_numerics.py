@@ -2957,3 +2957,41 @@ def test_noncontiguous():
     out = _run_module(g2, b)
 
     assert_allclose(out, outT, 1e-7)
+
+
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+@pytest.mark.parametrize("accumulate,overwrite", [(False, False), (True, False), (True, True)])
+def test_linear_cache_refresh_and_wgrad_accumulation(accumulate, overwrite):
+    """A first microbatch can refresh the weight and retain a previous gradient."""
+    layer = Linear(
+        128,
+        128,
+        bias=False,
+        params_dtype=torch.bfloat16,
+        fuse_wgrad_accumulation=True,
+        accumulate_wgrad_on_first_microbatch=accumulate,
+    )
+    weight = layer.weight
+    weight.overwrite_main_grad = overwrite
+    weight.main_grad = torch.full_like(weight, 7, dtype=torch.float32)
+    x = torch.ones(128, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+
+    # Powers of two are exact in MXFP8. Change the source between calls to distinguish
+    # reuse from refresh without inspecting the module's workspace.
+    expected_grad = 7
+    for first, value, cached_value in [(True, 1, 1), (False, 2, 1), (True, 4, 4)]:
+        with torch.no_grad():
+            weight.fill_(value)
+        with autocast(enabled=True, recipe=recipe.MXFP8BlockScaling()):
+            y = layer(x, is_first_microbatch=first)
+        y.backward(torch.ones_like(y))
+        if overwrite or (first and not accumulate):
+            expected_grad = 0
+        expected_grad += x.size(0)
+        expected = torch.full_like(y, cached_value * x.size(1))
+        torch.testing.assert_close(y, expected, rtol=0, atol=0)
+        torch.testing.assert_close(x.grad, expected, rtol=0, atol=0)
+        torch.testing.assert_close(
+            weight.main_grad, torch.full_like(weight.main_grad, expected_grad), rtol=0, atol=0
+        )
+        x.grad = None
