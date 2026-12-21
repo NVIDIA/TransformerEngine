@@ -175,7 +175,8 @@ def ep_bootstrap(
             at EP=1, where dispatch sizes its receive buffer to the dropless bound
             of its local token count and cannot overflow.
         hidden_dim: Feature dimension of token tensors passed to ep_dispatch.
-        max_token_dtype: Widest dtype the group will dispatch (only bfloat16 supported).
+        max_token_dtype: Widest dtype the group will dispatch; sizes staging buffers.
+            Per-dispatch tensors may use any dtype with element size <= this.
         max_num_sms: SM budget for the forward dispatch/combine kernels, which the backward
             ones inherit; 0 = left to NCCL EP. Mutually exclusive with sm_config.
         drop_on_overflow: Drop tokens exceeding recv_capacity_per_rank instead of
@@ -203,11 +204,6 @@ def ep_bootstrap(
     sm_kwargs = {name: int(value) for name, value in asdict(sm_config).items()}
     if rank is None:
         rank = jax.process_index()
-    if jnp.dtype(max_token_dtype) != jnp.bfloat16:
-        raise NotImplementedError(
-            "ep_bootstrap: only max_token_dtype=jnp.bfloat16 is supported today, got"
-            f" {jnp.dtype(max_token_dtype)}."
-        )
 
     resource = global_mesh_resource() if mesh_resource is None else mesh_resource
     ep_resource = resource.ep_resource

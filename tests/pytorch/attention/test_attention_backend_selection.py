@@ -260,6 +260,52 @@ def test_fa4_d256_seqused_backend_selection(monkeypatch, version, backward, expe
     assert bool(available[0]) is expected
 
 
+@pytest.mark.parametrize(
+    "capability, qkv_format, comm_type, fused_fallback, expect_fa2",
+    [
+        pytest.param((9, 0), "thd", "all_gather", True, False, id="hopper-fused-fallback"),
+        pytest.param((12, 0), "thd", "all_gather", False, False, id="sm120-no-fallback"),
+        pytest.param((9, 0), "bshd", "all_gather", False, True, id="dense-all-gather"),
+        pytest.param((12, 0), "thd", "p2p", False, True, id="packed-p2p"),
+    ],
+)
+def test_fa2_cp_all_gather_selection(
+    monkeypatch, capability, qkv_format, comm_type, fused_fallback, expect_fa2
+):
+    monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
+    monkeypatch.setenv("NVTE_FLASH_ATTN_V2", "1")
+    monkeypatch.setenv("NVTE_FLASH_ATTN_V4", "0")
+    monkeypatch.setenv("NVTE_FUSED_ATTN", str(int(fused_fallback)))
+    monkeypatch.setattr(dpa_utils, "get_device_compute_capability", lambda device: capability)
+    monkeypatch.setattr(dpa_utils, "get_cudnn_version", lambda: (9, 28, 0))
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "is_installed", True)
+    monkeypatch.setattr(
+        dpa_utils,
+        "_get_fused_attn_backend",
+        Mock(return_value=(dpa_utils.FusedAttnBackend.F16.value, "")),
+    )
+    params = dpa_utils.AttentionParams(
+        device=torch.device("cuda:0"),
+        qkv_dtype=torch.bfloat16,
+        qkv_layout=f"{qkv_format}_{qkv_format}_{qkv_format}",
+        num_heads=8,
+        num_gqa_groups=8,
+        head_dim_qk=64,
+        head_dim_v=64,
+        attn_mask_type="padding_causal" if qkv_format == "thd" else "causal",
+        window_size=(-1, 0),
+        context_parallel=True,
+        cp_comm_type=comm_type,
+        cp_size=2,
+        deterministic=False,
+    )
+    flash, _, fused, _, unfused, available = dpa_utils.get_attention_backend(params)
+    assert bool(flash) is expect_fa2
+    assert bool(available[0]) is expect_fa2
+    assert bool(fused) is fused_fallback
+    assert not unfused
+
+
 @pytest.mark.parametrize("changed_field", ["device", "requires_backward"])
 def test_thd_backend_cache_tracks_execution_context(monkeypatch, changed_field):
     selector = Mock(return_value=(False, None, False, None, True, [False, False, True]))

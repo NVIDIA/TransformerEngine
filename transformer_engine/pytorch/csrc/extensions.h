@@ -152,7 +152,8 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
                              CommOverlapCore *comm_overlap = nullptr,
                              std::optional<CommOverlapType> comm_type = std::nullopt,
                              MaybeTensor extra_output = std::nullopt, bool bulk_overlap = false,
-                             float alpha = 1.0f, std::optional<float> beta = std::nullopt);
+                             float alpha = 1.0f, std::optional<float> beta = std::nullopt,
+                             MaybeTensor C = std::nullopt);
 
 at::Tensor strided_batched_gemm(py::handle A, bool transa, int64_t batch_dim_a, py::handle B,
                                 bool transb, int64_t batch_dim_b, at::Tensor D, int64_t batch_dim_d,
@@ -743,13 +744,17 @@ void fused_multi_row_unpadding(at::Tensor input, at::Tensor output,
 void inplace_swizzle_scale_for_gemm(py::handle &tensor);
 
 void inplace_multi_tensor_swizzle_scales_for_gemm(std::vector<py::object> &tensors,
-                                                  bool rowwise_usage, bool columnwise_usage);
+                                                  bool rowwise_usage, bool columnwise_usage,
+                                                  py::object out = py::none(),
+                                                  std::optional<at::Tensor> noop = std::nullopt);
 
 void inplace_multi_tensor_swizzle_scales_for_gemm_unchecked(std::vector<py::object> &tensors,
                                                             bool rowwise_usage,
                                                             bool columnwise_usage);
 
-void grouped_swizzle_for_gemm(py::handle &tensor, bool rowwise, bool columnwise);
+void grouped_swizzle_for_gemm(py::handle &tensor, bool rowwise, bool columnwise,
+                              py::object out = py::none(),
+                              std::optional<at::Tensor> noop = std::nullopt);
 
 /***************************************************************************************************
  * Expert Parallelism
