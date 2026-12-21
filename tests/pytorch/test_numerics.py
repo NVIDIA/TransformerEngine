@@ -1184,6 +1184,275 @@ def test_checkpoint_without_autograd_preserves_forward_context():
     assert all(len(stashed) == 0 for stashed in recompute_buffer)
 
 
+def _collect_bwd_fp8_scales(model: nn.Module) -> List[Tuple[str, torch.Tensor]]:
+    """Return cloned CPU backward FP8 scale tensors for all delayed-scaling submodules."""
+    scales = []
+    for name, submodule in model.named_modules():
+        fp8_meta = getattr(submodule, "fp8_meta", None)
+        if fp8_meta is not None and "scaling_bwd" in fp8_meta:
+            scales.append((name, fp8_meta["scaling_bwd"].scale.detach().clone().cpu()))
+    return scales
+
+
+def _run_multistep_delayed_scaling_recompute(
+    model_builder,
+    input_shape: Tuple[int, ...],
+    dtype: torch.dtype,
+    steps: int,
+    forward_fn,
+    backward_inside_autocast: bool = False,
+) -> List[Dict[str, object]]:
+    """Run multiple DelayedScaling forward/backward steps and record outputs, grads, and scales."""
+    reset_rng_states()
+    FP8GlobalStateManager.reset()
+
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    model = model_builder()
+    records = []
+
+    for _ in range(steps):
+        model.zero_grad(set_to_none=True)
+        inp = torch.randn(input_shape, dtype=dtype, device="cuda", requires_grad=True)
+        grad_out = torch.randn_like(inp)
+
+        with autocast(enabled=True, recipe=fp8_recipe):
+            out = forward_fn(model, inp)
+            if backward_inside_autocast:
+                out.backward(grad_out)
+        if not backward_inside_autocast:
+            out.backward(grad_out)
+        torch.cuda.synchronize()
+
+        param_grads = {
+            name: param.grad.detach().clone()
+            for name, param in model.named_parameters()
+            if param.requires_grad and param.grad is not None
+        }
+        records.append(
+            {
+                "out": out.detach().clone(),
+                "x_grad": inp.grad.detach().clone(),
+                "param_grads": param_grads,
+                "bwd_scales": _collect_bwd_fp8_scales(model),
+            }
+        )
+
+    return records
+
+
+def _assert_multistep_recompute_bwd_scale_parity(
+    ref_records: List[Dict[str, object]],
+    ckpt_records: List[Dict[str, object]],
+    dtype: torch.dtype,
+) -> None:
+    """Assert backward FP8 scales update and stay aligned with non-checkpointed execution."""
+    assert len(ref_records) == len(ckpt_records) >= 2
+    tols = dtype_tols(dtype)
+
+    for step_idx, (ref, ckpt) in enumerate(zip(ref_records, ckpt_records)):
+        ref_scales = ref["bwd_scales"]
+        ckpt_scales = ckpt["bwd_scales"]
+        assert ref_scales, f"No scaling_bwd metadata found at step {step_idx}"
+        assert [name for name, _ in ckpt_scales] == [name for name, _ in ref_scales]
+
+        updated_submodules = 0
+        for (name, ref_scale), (_, ckpt_scale) in zip(ref_scales, ckpt_scales):
+            ref_updated = not torch.equal(ref_scale, torch.ones_like(ref_scale))
+            if ref_updated:
+                updated_submodules += 1
+                assert not torch.equal(ckpt_scale, torch.ones_like(ckpt_scale)), (
+                    f"Step {step_idx}: scaling_bwd.scale for '{name}' stayed at initial 1.0 "
+                    "under activation recompute"
+                )
+            torch.testing.assert_close(
+                ckpt_scale,
+                ref_scale,
+                rtol=0,
+                atol=0,
+                msg=f"Step {step_idx}: scaling_bwd.scale mismatch for '{name}'",
+            )
+        assert (
+            updated_submodules > 0
+        ), f"Step {step_idx}: no submodule updated scaling_bwd.scale from initial 1.0"
+
+        torch.testing.assert_close(
+            ckpt["out"],
+            ref["out"],
+            msg=f"Step {step_idx}: output mismatch under activation recompute",
+            **tols,
+        )
+        torch.testing.assert_close(
+            ckpt["x_grad"],
+            ref["x_grad"],
+            msg=f"Step {step_idx}: input grad mismatch under activation recompute",
+            **tols,
+        )
+        assert ckpt["param_grads"].keys() == ref["param_grads"].keys()
+        for param_name, ref_grad in ref["param_grads"].items():
+            torch.testing.assert_close(
+                ckpt["param_grads"][param_name],
+                ref_grad,
+                msg=f"Step {step_idx}: param '{param_name}' grad mismatch under recompute",
+                **tols,
+            )
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize(
+    "module_name", ["Linear", "LayerNormLinear", "LayerNormMLP", "TransformerLayer"]
+)
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.float32, torch.bfloat16] if is_bf16_available() else [torch.float32],
+    ids=lambda d: str(d).split(".")[-1],
+)
+@pytest.mark.parametrize("use_reentrant", all_boolean)
+def test_activation_recompute_delayed_scaling_bwd_scale_update(
+    module_name, dtype, use_reentrant, monkeypatch
+):
+    """Verify multi-step DelayedScaling updates scaling_bwd under te.checkpoint.
+
+    A single iteration starts with scale=1.0 on both checkpointed and non-checkpointed
+    paths; running multiple iterations checks that backward scale updates take effect
+    and keep outputs and gradients aligned on subsequent steps.
+    """
+    if not use_reentrant:
+        # Non-reentrant checkpoint becomes non-deterministic with bias+GELU fusion.
+        monkeypatch.setenv("NVTE_BIAS_GELU_NVFUSION", "0")
+
+    hidden_size = 128
+
+    def build_model():
+        if module_name == "Linear":
+            return Linear(hidden_size, hidden_size, params_dtype=dtype).cuda()
+        if module_name == "LayerNormLinear":
+            return LayerNormLinear(hidden_size, hidden_size, params_dtype=dtype).cuda()
+        if module_name == "LayerNormMLP":
+            return LayerNormMLP(hidden_size, 4 * hidden_size, params_dtype=dtype).cuda()
+        if module_name == "TransformerLayer":
+            return TransformerLayer(
+                hidden_size,
+                4 * hidden_size,
+                4,
+                hidden_dropout=0.0,
+                attention_dropout=0.0,
+                fuse_qkv_params=True,
+                params_dtype=dtype,
+            ).cuda()
+        raise ValueError(f"Unsupported module_name: {module_name}")
+
+    input_shape = (16, 4, hidden_size) if module_name == "TransformerLayer" else (64, hidden_size)
+
+    ref_records = _run_multistep_delayed_scaling_recompute(
+        build_model,
+        input_shape,
+        dtype,
+        steps=3,
+        forward_fn=lambda model, inp: model(inp),
+    )
+    ckpt_records = _run_multistep_delayed_scaling_recompute(
+        build_model,
+        input_shape,
+        dtype,
+        steps=3,
+        forward_fn=lambda model, inp: te_checkpoint(model, inp, use_reentrant=use_reentrant),
+    )
+    _assert_multistep_recompute_bwd_scale_parity(ref_records, ckpt_records, dtype)
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize("use_reentrant", all_boolean)
+def test_multi_checkpoint_delayed_scaling_bwd_scale_update(use_reentrant, monkeypatch):
+    """Verify multi-step DelayedScaling across multiple checkpointed layers in one autocast."""
+    if not use_reentrant:
+        monkeypatch.setenv("NVTE_BIAS_GELU_NVFUSION", "0")
+
+    hidden_size = 128
+    dtype = torch.bfloat16 if is_bf16_available() else torch.float32
+
+    def build_model():
+        return nn.ModuleList(
+            [
+                Linear(hidden_size, hidden_size, params_dtype=dtype),
+                LayerNormLinear(hidden_size, hidden_size, params_dtype=dtype),
+                LayerNormMLP(hidden_size, 4 * hidden_size, params_dtype=dtype),
+            ]
+        ).cuda()
+
+    def run_ref(model, inp):
+        out = inp
+        for layer in model:
+            out = layer(out)
+        return out
+
+    def run_ckpt(model, inp):
+        out = inp
+        for layer in model:
+            out = te_checkpoint(layer, out, use_reentrant=use_reentrant)
+        return out
+
+    ref_records = _run_multistep_delayed_scaling_recompute(
+        build_model,
+        (64, hidden_size),
+        dtype,
+        steps=3,
+        forward_fn=run_ref,
+    )
+    ckpt_records = _run_multistep_delayed_scaling_recompute(
+        build_model,
+        (64, hidden_size),
+        dtype,
+        steps=3,
+        forward_fn=run_ckpt,
+    )
+    _assert_multistep_recompute_bwd_scale_parity(ref_records, ckpt_records, dtype)
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize("use_reentrant", all_boolean)
+def test_activation_recompute_delayed_scaling_bwd_scale_inside_autocast(use_reentrant, monkeypatch):
+    """Verify scaling_bwd updates when backward runs inside an active FP8 autocast.
+
+    When backward executes while an outer autocast is active (autocast_depth >= 1),
+    the recompute-phase autocast does not reset is_first_fp8_module, so the first
+    checkpointed module relies on activation_recompute_forward preserving and
+    restoring is_first_fp8_module across recomputation.
+    """
+    if not use_reentrant:
+        monkeypatch.setenv("NVTE_BIAS_GELU_NVFUSION", "0")
+
+    hidden_size = 128
+    dtype = torch.bfloat16 if is_bf16_available() else torch.float32
+
+    def build_model():
+        return nn.ModuleList(
+            [
+                Linear(hidden_size, hidden_size, params_dtype=dtype),
+                Linear(hidden_size, hidden_size, params_dtype=dtype),
+            ]
+        ).cuda()
+
+    ref_records = _run_multistep_delayed_scaling_recompute(
+        build_model,
+        (64, hidden_size),
+        dtype,
+        steps=3,
+        forward_fn=lambda model, inp: model[1](model[0](inp)),
+        backward_inside_autocast=True,
+    )
+    ckpt_records = _run_multistep_delayed_scaling_recompute(
+        build_model,
+        (64, hidden_size),
+        dtype,
+        steps=3,
+        forward_fn=lambda model, inp: model[1](
+            te_checkpoint(model[0], inp, use_reentrant=use_reentrant)
+        ),
+        backward_inside_autocast=True,
+    )
+    _assert_multistep_recompute_bwd_scale_parity(ref_records, ckpt_records, dtype)
+
+
 def _test_e2e_checkpointing_get_model(config, dtype):
     sigma = 0.023
     init_method = init_method_normal(sigma)
