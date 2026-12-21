@@ -11,6 +11,7 @@ import subprocess
 import sys
 import pathlib
 import copy
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any, Dict, List, NamedTuple, Tuple, Union
 from unittest.mock import Mock
@@ -3732,6 +3733,306 @@ def test_te_layer_mqa_gqa(dtype, model_configs, model):
         )
 
 
+@contextmanager
+def _preserve_attention_backend_env():
+    """Save and restore backend selection env vars and cache flag across a test."""
+    keys = ("NVTE_FLASH_ATTN", "NVTE_FUSED_ATTN", "NVTE_UNFUSED_ATTN")
+    saved_env = {k: os.environ.get(k) for k in keys}
+    try:
+        yield
+    finally:
+        for k, val in saved_env.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+        _attention_backends["backend_selection_requires_update"] = True
+
+
+def _select_dpa_backend(backend: str) -> None:
+    """Configure environment variables to force a single DotProductAttention backend."""
+    os.environ["NVTE_FLASH_ATTN"] = "1" if backend == "FlashAttention" else "0"
+    os.environ["NVTE_FUSED_ATTN"] = "1" if backend == "FusedAttention" else "0"
+    os.environ["NVTE_UNFUSED_ATTN"] = "1" if backend == "UnfusedDotProductAttention" else "0"
+    _attention_backends["backend_selection_requires_update"] = True
+
+
+@pytest.mark.parametrize("dtype", param_types)
+@pytest.mark.parametrize("qkv_format", ["sbhd", "bshd"])
+@pytest.mark.parametrize("num_gqa_groups", [1, 4])
+def test_dpa_noncontiguous_gqa_split(dtype, qkv_format, num_gqa_groups):
+    """DotProductAttention must handle non-contiguous GQA/MQA views from qkv.split."""
+    seqlen, num_heads, head_dim = 512, 16, 64
+    batch = 1 if num_gqa_groups == 1 else 2
+    config = ModelConfig(
+        batch,
+        seqlen,
+        num_heads,
+        head_dim,
+        num_gqa_groups=num_gqa_groups,
+        attn_mask_type="causal",
+        window_size=(-1, 0),
+    )
+    qkv_layout = f"{qkv_format}_{qkv_format}_{qkv_format}"
+    tols = dict(atol=5e-3, rtol=5e-3) if dtype == torch.float16 else dict(atol=2.5e-2, rtol=2.5e-2)
+    with _preserve_attention_backend_env():
+        available_backends, _, _ = get_available_attention_backends(
+            config,
+            qkv_dtype=dtype,
+            qkv_layout=qkv_layout,
+            is_training=True,
+            deterministic=_deterministic,
+        )
+        flash_supported, fused_supported, unfused_supported = available_backends
+        if not fused_supported:
+            pytest.skip("FusedAttention backend not supported for this configuration.")
+
+        reset_rng_states()
+        total_heads = num_heads + 2 * num_gqa_groups
+        qkv_shape = (
+            (seqlen, batch, total_heads, head_dim)
+            if qkv_format == "sbhd"
+            else (batch, seqlen, total_heads, head_dim)
+        )
+        qkv_base = 0.1 * torch.randn(qkv_shape, dtype=dtype, device="cuda")
+        out_grad_shape = (
+            (seqlen, batch, num_heads * head_dim)
+            if qkv_format == "sbhd"
+            else (batch, seqlen, num_heads * head_dim)
+        )
+        out_grad = 0.1 * torch.randn(out_grad_shape, dtype=dtype, device="cuda")
+
+        def run_backend(backend, make_contiguous=False):
+            _select_dpa_backend(backend)
+            qkv_in = qkv_base.detach().clone().requires_grad_(True)
+            q, k, v = qkv_in.split([num_heads, num_gqa_groups, num_gqa_groups], dim=2)
+            assert not q.is_contiguous() and not k.is_contiguous() and not v.is_contiguous()
+            if make_contiguous:
+                q, k, v = (t.contiguous() for t in (q, k, v))
+            dpa = DotProductAttention(
+                num_heads,
+                kv_channels=head_dim,
+                num_gqa_groups=num_gqa_groups,
+                attention_dropout=0.0,
+                qkv_format=qkv_format,
+                attn_mask_type="causal",
+                window_size=(-1, 0),
+            ).to(device="cuda", dtype=dtype)
+            out = dpa(q, k, v)
+            out.backward(out_grad)
+            return out, qkv_in.grad
+
+        fused_nc_out, fused_nc_grad = run_backend("FusedAttention", make_contiguous=False)
+        assert _attention_backends["use_fused_attention"]
+        fused_c_out, fused_c_grad = run_backend("FusedAttention", make_contiguous=True)
+        torch.testing.assert_close(fused_nc_out, fused_c_out, **tols)
+        torch.testing.assert_close(fused_nc_grad, fused_c_grad, **tols)
+
+        if flash_supported:
+            flash_out, flash_grad = run_backend("FlashAttention", make_contiguous=False)
+            torch.testing.assert_close(fused_nc_out, flash_out, **tols)
+            torch.testing.assert_close(fused_nc_grad, flash_grad, **tols)
+        if unfused_supported:
+            unfused_out, unfused_grad = run_backend(
+                "UnfusedDotProductAttention", make_contiguous=False
+            )
+            torch.testing.assert_close(fused_nc_out, unfused_out, **tols)
+            torch.testing.assert_close(fused_nc_grad, unfused_grad, **tols)
+
+
+@pytest.mark.parametrize("dtype", param_types)
+@pytest.mark.parametrize("num_gqa_groups", [1, 4])
+@pytest.mark.parametrize("slice_mode", ["all_seq_stride", "all_head_slice", "q_only_seq_stride"])
+def test_dpa_noncontiguous_strided_qkv(dtype, num_gqa_groups, slice_mode):
+    """DotProductAttention FusedAttention must respect non-contiguous offset-0 tensor strides."""
+    seqlen, batch, num_heads, head_dim = 512, 2, 16, 64
+    config = ModelConfig(
+        batch,
+        seqlen,
+        num_heads,
+        head_dim,
+        num_gqa_groups=num_gqa_groups,
+        attn_mask_type="causal",
+        window_size=(-1, 0),
+    )
+    tols = dict(atol=5e-3, rtol=5e-3) if dtype == torch.float16 else dict(atol=2.5e-2, rtol=2.5e-2)
+    with _preserve_attention_backend_env():
+        available_backends, _, _ = get_available_attention_backends(
+            config,
+            qkv_dtype=dtype,
+            qkv_layout="sbhd_sbhd_sbhd",
+            is_training=True,
+            deterministic=_deterministic,
+        )
+        flash_supported, fused_supported, unfused_supported = available_backends
+        if not fused_supported:
+            pytest.skip("FusedAttention backend not supported for this configuration.")
+
+        reset_rng_states()
+        if slice_mode == "all_seq_stride":
+            q_src = 0.1 * torch.randn(
+                seqlen * 2, batch, num_heads, head_dim, dtype=dtype, device="cuda"
+            )
+            k_src = 0.1 * torch.randn(
+                seqlen * 2, batch, num_gqa_groups, head_dim, dtype=dtype, device="cuda"
+            )
+            v_src = 0.1 * torch.randn(
+                seqlen * 2, batch, num_gqa_groups, head_dim, dtype=dtype, device="cuda"
+            )
+        elif slice_mode == "all_head_slice":
+            q_src = 0.1 * torch.randn(
+                seqlen, batch, num_heads * 2, head_dim, dtype=dtype, device="cuda"
+            )
+            k_src = 0.1 * torch.randn(
+                seqlen, batch, num_gqa_groups * 2, head_dim, dtype=dtype, device="cuda"
+            )
+            v_src = 0.1 * torch.randn(
+                seqlen, batch, num_gqa_groups * 2, head_dim, dtype=dtype, device="cuda"
+            )
+        else:
+            q_src = 0.1 * torch.randn(
+                seqlen * 2, batch, num_heads, head_dim, dtype=dtype, device="cuda"
+            )
+            k_src = 0.1 * torch.randn(
+                seqlen, batch, num_gqa_groups, head_dim, dtype=dtype, device="cuda"
+            )
+            v_src = 0.1 * torch.randn(
+                seqlen, batch, num_gqa_groups, head_dim, dtype=dtype, device="cuda"
+            )
+        out_grad = 0.1 * torch.randn(
+            seqlen, batch, num_heads * head_dim, dtype=dtype, device="cuda"
+        )
+
+        def make_views(q_buf, k_buf, v_buf):
+            if slice_mode == "all_seq_stride":
+                return q_buf[::2], k_buf[::2], v_buf[::2]
+            if slice_mode == "all_head_slice":
+                return (
+                    q_buf[:, :, :num_heads, :],
+                    k_buf[:, :, :num_gqa_groups, :],
+                    v_buf[:, :, :num_gqa_groups, :],
+                )
+            return q_buf[::2], k_buf, v_buf
+
+        def run_backend(backend, make_contiguous=False):
+            _select_dpa_backend(backend)
+            qb = q_src.detach().clone().requires_grad_(True)
+            kb = k_src.detach().clone().requires_grad_(True)
+            vb = v_src.detach().clone().requires_grad_(True)
+            q, k, v = make_views(qb, kb, vb)
+            assert not q.is_contiguous() and q.storage_offset() == 0
+            if slice_mode != "q_only_seq_stride":
+                assert not k.is_contiguous() and k.storage_offset() == 0
+                assert not v.is_contiguous() and v.storage_offset() == 0
+            if make_contiguous:
+                q, k, v = (t.contiguous() for t in (q, k, v))
+            dpa = DotProductAttention(
+                num_heads,
+                kv_channels=head_dim,
+                num_gqa_groups=num_gqa_groups,
+                attention_dropout=0.0,
+                qkv_format="sbhd",
+                attn_mask_type="causal",
+                window_size=(-1, 0),
+            ).to(device="cuda", dtype=dtype)
+            out = dpa(q, k, v)
+            out.backward(out_grad)
+            return out, (qb.grad, kb.grad, vb.grad)
+
+        fused_nc_out, fused_nc_grads = run_backend("FusedAttention", make_contiguous=False)
+        assert _attention_backends["use_fused_attention"]
+        fused_c_out, fused_c_grads = run_backend("FusedAttention", make_contiguous=True)
+        torch.testing.assert_close(fused_nc_out, fused_c_out, **tols)
+        for g_nc, g_c in zip(fused_nc_grads, fused_c_grads):
+            torch.testing.assert_close(g_nc, g_c, **tols)
+
+        if flash_supported:
+            flash_out, flash_grads = run_backend("FlashAttention", make_contiguous=False)
+            torch.testing.assert_close(fused_nc_out, flash_out, **tols)
+            for g_nc, g_fl in zip(fused_nc_grads, flash_grads):
+                torch.testing.assert_close(g_nc, g_fl, **tols)
+        if unfused_supported:
+            unfused_out, unfused_grads = run_backend(
+                "UnfusedDotProductAttention", make_contiguous=False
+            )
+            torch.testing.assert_close(fused_nc_out, unfused_out, **tols)
+            for g_nc, g_un in zip(fused_nc_grads, unfused_grads):
+                torch.testing.assert_close(g_nc, g_un, **tols)
+
+
+@pytest.mark.parametrize("dtype", param_types)
+@pytest.mark.parametrize("qkv_format", ["sbhd", "bshd"])
+@pytest.mark.parametrize("qkv_weight_interleaved", [True, False])
+@pytest.mark.parametrize("num_gqa_groups", [1, 4])
+def test_te_layer_mqa_gqa_fused_qkv_no_rope(
+    dtype, qkv_format, qkv_weight_interleaved, num_gqa_groups
+):
+    """Test TransformerLayer MQA/GQA with fuse_qkv_params=True, RoPE=False, and interleaved QKV."""
+    batch = 1 if num_gqa_groups == 1 else 2
+    config = ModelConfig(
+        batch,
+        512,
+        16,
+        64,
+        num_gqa_groups=num_gqa_groups,
+        attn_mask_type="causal",
+        window_size=(-1, 0),
+    )
+    tols = dict(atol=5e-2, rtol=5e-2)
+    qkv_layout = f"{qkv_format}_{qkv_format}_{qkv_format}"
+    with _preserve_attention_backend_env():
+        available_backends, _, _ = get_available_attention_backends(
+            config,
+            qkv_dtype=dtype,
+            qkv_layout=qkv_layout,
+            is_training=True,
+            deterministic=_deterministic,
+        )
+        flash_supported, fused_supported, unfused_supported = available_backends
+        if not fused_supported or not (flash_supported or unfused_supported):
+            pytest.skip("Need FusedAttention plus a reference backend to compare.")
+
+        fused_fwd, fused_bwd = _run_transformer_layer(
+            dtype,
+            config,
+            "FusedAttention",
+            False,
+            qkv_format,
+            True,
+            False,
+            True,
+            qkv_weight_interleaved=qkv_weight_interleaved,
+        )
+        if flash_supported:
+            flash_fwd, flash_bwd = _run_transformer_layer(
+                dtype,
+                config,
+                "FlashAttention",
+                False,
+                qkv_format,
+                True,
+                False,
+                True,
+                qkv_weight_interleaved=qkv_weight_interleaved,
+            )
+            torch.testing.assert_close(fused_fwd, flash_fwd, **tols)
+            torch.testing.assert_close(fused_bwd, flash_bwd, **tols)
+        if unfused_supported:
+            unfused_fwd, unfused_bwd = _run_transformer_layer(
+                dtype,
+                config,
+                "UnfusedDotProductAttention",
+                False,
+                qkv_format,
+                True,
+                False,
+                True,
+                qkv_weight_interleaved=qkv_weight_interleaved,
+            )
+            torch.testing.assert_close(fused_fwd, unfused_fwd, **tols)
+            torch.testing.assert_close(fused_bwd, unfused_bwd, **tols)
+
+
 def _run_transformer_layer(
     dtype: torch.dtype,
     config: ModelConfig,
@@ -3741,6 +4042,7 @@ def _run_transformer_layer(
     fused_qkv_params: bool,
     RoPE: bool,
     is_training: bool,
+    qkv_weight_interleaved: bool = False,
 ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Run TransformerLayer module with one forward pass and one backward pass"""
 
@@ -3892,7 +4194,7 @@ def _run_transformer_layer(
         set_parallel_mode=True,
         fuse_qkv_params=fused_qkv_params,
         zero_centered_gamma=False,
-        qkv_weight_interleaved=False,
+        qkv_weight_interleaved=qkv_weight_interleaved,
         ub_tp_comm_overlap=False,
         bias=True,
         attn_input_format=qkv_format,
