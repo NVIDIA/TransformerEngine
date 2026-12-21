@@ -347,7 +347,7 @@ def _discrete_weight_ptrs(weights, device, *, columnwise: bool, use_nvfp4: bool)
     else:
         data = [w._rowwise_data for w in weights]
         scales = [w._rowwise_scale_inv for w in weights]
-    if not use_nvfp4 and weights[0]._with_gemm_swizzled_scales:
+    if weights[0]._with_gemm_swizzled_scales:
         return (
             tex.copy_data_ptrs_to_device(data, device),
             tex.copy_data_ptrs_to_device(scales, device),
@@ -1501,6 +1501,13 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
         fc2_input_quantizer = fc2_op.get_quantizer("forward", 0)
         fc2_weight_quantizer = fc2_op.get_quantizer("forward", 1)
         fc2_grad_output_quantizer = fc2_op.get_quantizer("backward", 0)
+        use_nvfp4 = isinstance(fc1_input_quantizer, NVFP4Quantizer) or isinstance(
+            fc1_weight_param, NVFP4Tensor
+        )
+        if use_nvfp4 and (fc1_op.single_grouped_weight or fc2_op.single_grouped_weight):
+            raise NotImplementedError(
+                "The fused grouped MLP does not support NVFP4 with single_grouped_weight=True."
+            )
         # Per-expert weight quantizer lists are built lazily, only on the discrete-weight and
         # distributed-weight paths that consume them.
         fc1_weight_quantizers = None
@@ -1730,13 +1737,6 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 use_dense_single_group=use_dense_single_group,
             )
 
-        use_nvfp4 = isinstance(fc1_input_quantizer, NVFP4Quantizer) or isinstance(
-            fc1_weight_param, NVFP4Tensor
-        )
-        if use_nvfp4 and (fc1_op.single_grouped_weight or fc2_op.single_grouped_weight):
-            raise NotImplementedError(
-                "The fused grouped MLP does not support NVFP4 with single_grouped_weight=True."
-            )
         data_dtype = torch.float4_e2m1fn_x2 if use_nvfp4 else torch.float8_e4m3fn
         scale_view_dtype = torch.float8_e4m3fn if use_nvfp4 else torch.float8_e8m0fnu
         sf_vec_size = NVFP4_BLOCK_SCALING_SIZE if use_nvfp4 else MXFP8_BLOCK_SCALING_SIZE

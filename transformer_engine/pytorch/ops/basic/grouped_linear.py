@@ -21,6 +21,7 @@ from ...constants import DType, TE_DType
 from ...cpp_extensions import general_grouped_gemm, general_grouped_gemm_for_grouped_tensor
 from ...distributed import CudaRNGStatesTracker
 from ...module._common import WeightGradStore
+from ...module.base import can_fuse_weight_swizzle
 from ...module._split_quantization import _split_quantize
 from ...cpu_offload import is_cpu_offload_enabled, mark_activation_offload, start_offload
 from ...quantization import FP8GlobalStateManager, QuantizerRole
@@ -29,6 +30,7 @@ from ...tensor import (
     Float8BlockQuantizer,
     MXFP8Quantizer,
     MXFP8Tensor,
+    NVFP4Quantizer,
     Quantizer,
 )
 from ...tensor.utils import make_grouped_tensor_optimized_for_gemm, make_tensors_optimized_for_gemm
@@ -211,10 +213,10 @@ class GroupedLinear(BasicOperation):
     MXFP8, NVFP4, or FP8 block scaling, it relies on every split size being a
     multiple of 128, as ``split_alignment`` declares.
 
-    For MXFP8 training, pass ``is_first_microbatch=True`` after each weight
+    For MXFP8 or NVFP4 training, pass ``is_first_microbatch=True`` after each weight
     update and ``False`` on later microbatches to reuse the quantized weights
-    or the GEMM scales of primary MXFP8 weights. Omitting the flag disables
-    caching. This applies to fused grouped MLPs and EP overlap as well.
+    or the GEMM scales of primary quantized weights. Omitting the flag disables
+    caching. This also applies to fused grouped MLPs and MXFP8 EP overlap.
 
     Parameters
     ----------
@@ -976,7 +978,7 @@ class GroupedLinear(BasicOperation):
         *,
         wrap_single: Optional[Callable] = None,
     ) -> Optional[GroupedTensor | list[torch.Tensor]]:
-        """Prepare MXFP8 weights for the basic op or a fused grouped MLP.
+        """Prepare MXFP8 or NVFP4 weights for the basic op or a fused grouped MLP.
 
         Return None to leave preparation to the original path. Distributed
         weights must be gathered on every call and re-materialized in backward.
@@ -984,7 +986,7 @@ class GroupedLinear(BasicOperation):
         quantizer = self.get_quantizer("forward", 1)
         if (
             is_first_microbatch is None
-            or not isinstance(quantizer, MXFP8Quantizer)
+            or not isinstance(quantizer, (MXFP8Quantizer, NVFP4Quantizer))
             or not FP8GlobalStateManager.is_fp8_enabled()
             or FP8GlobalStateManager.get_fp8_recipe().backward_override is not None
             or self._is_distributed_weight()
@@ -1015,7 +1017,10 @@ class GroupedLinear(BasicOperation):
                     return wrap_single(data, tex.quantize(data, q), q, None)
                 # Fusing the swizzle requires whole 128-row tiles per expert.
                 # Compact quantization can handle smaller expert boundaries.
-                q.optimize_for_gemm = self.out_features % 128 == 0
+                q.optimize_for_gemm = self.out_features % 128 == 0 and (
+                    isinstance(q, MXFP8Quantizer)
+                    or (q.row_scaled_nvfp4 and self.in_features % 128 == 0)
+                )
                 view = tex.group_quantize(data, q, self.num_groups, None)
                 if not view._with_gemm_swizzled_scales:
                     tex.grouped_swizzle_for_gemm(view, rowwise=True, columnwise=columnwise)
@@ -1024,14 +1029,16 @@ class GroupedLinear(BasicOperation):
             quantizers = [
                 self.get_quantizer("forward", 2 * i + 1).copy() for i in range(self.num_groups)
             ]
-            primary = is_quantized_tensor(weights[0])
+            preswizzle = not is_quantized_tensor(weights[0]) and can_fuse_weight_swizzle(
+                quantizer, weights[0]
+            )
             for q in quantizers:
                 q.internal = False
-                q.optimize_for_gemm = not primary
+                q.optimize_for_gemm = preswizzle
             operands = self._get_discrete_weights_for_gemm(
                 weights, quantizers, columnwise, True, dtype
             )
-            if primary:
+            if not operands[0]._with_gemm_swizzled_scales:
                 return make_tensors_optimized_for_gemm(operands)
             return operands
 

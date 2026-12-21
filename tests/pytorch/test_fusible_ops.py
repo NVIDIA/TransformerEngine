@@ -53,13 +53,13 @@ from utils import (
     MegatronTrainingHelper,
     assert_close,
     assert_close_grads,
-    double_weight_values,
     dtype_tols,
     make_recipe,
     nvfp4_variant_names,
     quantization_tols,
     record_weight_preparations,
     reset_rng_states,
+    update_weight_values,
 )
 
 # Check for supported quantization schemes
@@ -503,10 +503,11 @@ def to_cpu(tensor: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
 class TestSequentialContainer:
     """Tests for sequential container"""
 
-    @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
-    def test_sequential_microbatch(self, monkeypatch):
+    @pytest.mark.parametrize("quantization", ("mxfp8", "nvfp4"))
+    def test_sequential_microbatch(self, monkeypatch, quantization):
         """An optimizer step refreshes both linears. Replacement updates the autograd inputs."""
-        recipe = make_recipe("mxfp8")
+        maybe_skip_quantization(quantization)
+        recipe = make_recipe(quantization)
         options = dict(device="cuda", dtype=torch.bfloat16)
         fc1 = te_ops.BasicLinear(128, 128, **options)
         fc2 = te_ops.BasicLinear(128, 128, **options)
@@ -4072,12 +4073,46 @@ class TestFusedOps:
         torch.testing.assert_close(ordinary(x, *extra), reference, rtol=0, atol=0)
         assert op.get_quantizer("forward", 1) is None
 
-    @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+    @pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
+    def test_nvfp4_weight_cache_tracks_amax(self):
+        """A cached NVFP4 view must follow independently rebound amax buffers."""
+        recipe = make_recipe("nvfp4_rht", disable_2d_quantization=False)
+        options = dict(device="cuda", dtype=torch.bfloat16)
+        with te.quantized_model_init(recipe=recipe):
+            linear = te_ops.BasicLinear(128, 128, **options)
+        model = te_ops.Sequential(linear)
+        x = torch.randn(128, 128, requires_grad=True, **options)
+        dy = torch.randn_like(x)
+        with te.autocast(recipe=recipe):
+            initial = model(x, is_first_microbatch=True)
+            for attr in ("_amax_rowwise", "_amax_columnwise"):
+                old = linear._weight_cache._value
+                previous = getattr(linear.weight, attr)
+                setattr(linear.weight, attr, previous * 0.5)
+                y = model(x, is_first_microbatch=False)
+                new = linear._weight_cache._value
+                assert new is not old
+                assert getattr(old, attr) is previous
+                assert getattr(new, attr) is getattr(linear.weight, attr)
+        with te.autocast(recipe=recipe):
+            expected = model(x)
+        assert not torch.equal(initial, expected)
+        torch.testing.assert_close(y, expected, rtol=0, atol=0)
+        torch.testing.assert_close(
+            torch.autograd.grad(y, x, dy), torch.autograd.grad(expected, x, dy), rtol=0, atol=0
+        )
+
+    @pytest.mark.parametrize("quantization", ("mxfp8", "nvfp4-2d", "nvfp4-1d"))
     @pytest.mark.parametrize("quantized_weight", (False, True))
     @pytest.mark.parametrize("fusion", ("basic", "bias", "bias_add", "scale_add"))
-    def test_linear_weight_cache(self, monkeypatch, quantized_weight, fusion):
-        """The same swizzled weight serves consecutive forwards and their dgrads."""
-        recipe = make_recipe("mxfp8")
+    def test_linear_weight_cache(self, monkeypatch, quantization, quantized_weight, fusion):
+        """The same prepared weight serves consecutive forwards and their dgrads."""
+        if quantization == "mxfp8":
+            maybe_skip_quantization("mxfp8")
+            recipe = make_recipe("mxfp8")
+        else:
+            maybe_skip_quantization("nvfp4")
+            recipe = make_recipe("nvfp4_rht", disable_2d_quantization=quantization == "nvfp4-1d")
         options = dict(device="cuda", dtype=torch.bfloat16)
         with te.quantized_model_init(enabled=quantized_weight, recipe=recipe):
             linear = te_ops.BasicLinear(128, 128, **options)
@@ -4110,6 +4145,13 @@ class TestFusedOps:
 
         expected = forward(None)
         expected_grads = gradients(expected)
+        expected_op = {
+            "basic": te_ops.BasicLinear,
+            "bias": ForwardLinearBiasActivation,
+            "bias_add": ForwardLinearBiasAdd,
+            "scale_add": ForwardLinearScaleAdd,
+        }[fusion]
+        assert isinstance(model._module_groups[0]._forward_ops[0][0], expected_op)
         preparation = "swizzle" if quantized_weight else "quantize"
         with record_weight_preparations([linear.weight]) as calls:
             first = forward(True)
@@ -4124,7 +4166,7 @@ class TestFusedOps:
 
         # Mutate the compact scales or the full-precision weight in place.
         # Both pending backwards still need the old GEMM scales.
-        double_weight_values([linear.weight])
+        update_weight_values([linear.weight])
         updated = forward(False)
         assert weights[-1] is not weights[-2]
         with record_weight_preparations([linear.weight]) as calls:
@@ -4134,6 +4176,7 @@ class TestFusedOps:
             reused = forward(False)
             assert calls == [preparation]
         updated_expected = forward(None)
+        assert not torch.equal(updated_expected, expected)
         updated_grads = gradients(updated_expected)
         for y in (reused, refreshed, updated):
             torch.testing.assert_close(y, updated_expected, rtol=0, atol=0)

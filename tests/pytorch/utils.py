@@ -36,7 +36,6 @@ from transformer_engine.pytorch.attention.dot_product_attention.utils import (
 )
 from transformer_engine.pytorch.constants import FusedAttnBackend
 
-
 # NVFP4 recipe names
 nvfp4_variant_names: Tuple[str, ...] = (
     "nvfp4",
@@ -50,35 +49,46 @@ nvfp4_variant_names: Tuple[str, ...] = (
 
 
 @torch.no_grad()
-def double_weight_values(weights):
-    """Double BF16 or primary MXFP8 weights without changing their backing storage."""
+def update_weight_values(weights):
+    """Change weights in place without rewriting payloads shared by pending backwards."""
     for weight in weights:
         if isinstance(weight, QuantizedTensor):
-            # Adding one to a compact E8M0 exponent doubles the decoded scale.
-            weight._rowwise_scale_inv.add_(1)
-            weight._columnwise_scale_inv.add_(1)
+            scales = (weight._rowwise_scale_inv, weight._columnwise_scale_inv)
+            quantizer = weight._quantizer
         elif getattr(weight, "quantizer", None) is not None:
-            weight.scale_inv.add_(1)
-            weight.columnwise_scale_inv.add_(1)
+            scales = (weight.scale_inv, weight.columnwise_scale_inv)
+            quantizer = weight.quantizer
         else:
             getattr(weight, "rowwise_data", weight).mul_(2)
+            continue
+        for scale in scales:
+            if isinstance(quantizer, NVFP4Quantizer):
+                # Halve E4M3 block scales without overflowing or changing the shared amax.
+                fp8_scale = scale.view(torch.float8_e4m3fn)
+                fp8_scale.copy_(fp8_scale.float() * 0.5)
+            else:
+                # Adding one to a compact MXFP8 E8M0 exponent doubles the decoded scale.
+                scale.add_(1)
 
 
 @contextmanager
 def record_weight_preparations(weights):
     """Record native weight preparation calls, excluding activation and gradient casts."""
-    pointers = {
-        getattr(w, "rowwise_data", w).data_ptr()
-        for w in weights
-        if not isinstance(w, QuantizedTensor)
-    }
+
+    def data_ptr(tensor):
+        # Swizzling may operate on detached views that share the primary weight's data.
+        data = getattr(tensor, "rowwise_data", getattr(tensor, "_rowwise_data", tensor))
+        return data.data_ptr() if data is not None else None
+
+    pointers = {data_ptr(w) for w in weights}
     calls = []
 
     def instrument(name, kind):
         native = getattr(tex, name)
 
         def record(source, *args, **kwargs):
-            if kind == "swizzle" or source.data_ptr() in pointers:
+            inputs = source if isinstance(source, (tuple, list)) else (source,)
+            if any(data_ptr(t) in pointers for t in inputs):
                 calls.append(kind)
             return native(source, *args, **kwargs)
 
@@ -87,10 +97,7 @@ def record_weight_preparations(weights):
     with pytest.MonkeyPatch.context() as patch:
         for name in ("quantize", "group_quantize"):
             patch.setattr(tex, name, instrument(name, "quantize"))
-        for name in (
-            "multi_tensor_swizzle_scales_for_gemm_",
-            "grouped_swizzle_for_gemm",
-        ):
+        for name in ("multi_tensor_swizzle_scales_for_gemm_", "grouped_swizzle_for_gemm"):
             patch.setattr(tex, name, instrument(name, "swizzle"))
         yield calls
 

@@ -188,11 +188,11 @@ class Sequential(torch.nn.Module):
             preallocated output or grad input buffers to a grouped linear
             or grouped MLP.
         is_first_microbatch : bool, optional
-            Enable MXFP8 weight caching for BasicLinear and GroupedLinear,
+            Enable MXFP8 or NVFP4 weight caching for BasicLinear and GroupedLinear,
             including their fused implementations. Pass True on the first
             microbatch after a weight update or rematerialization and False
             for later microbatches with the same weights. High-precision
-            weights cache their quantization. Primary MXFP8 weights retain
+            weights cache their quantization. Primary quantized weights retain
             compact scales and cache separate GEMM-swizzled scales. The
             default (None) disables caching. Per-op values in op_kwargs
             override this default, including an explicit None. This does

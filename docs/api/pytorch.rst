@@ -253,7 +253,7 @@ Tensor saving and restoring functions
 Operation fuser
 ---------------
 
-When accumulating gradients with MXFP8, use the first microbatch of each
+When accumulating gradients with MXFP8 or NVFP4, use the first microbatch of each
 optimizer step to prepare the GEMM operands of the linear operations.
 
 .. code-block:: python
@@ -263,14 +263,16 @@ optimizer step to prepare the GEMM operands of the linear operations.
            y = sequence(x, is_first_microbatch=(i == 0))
        loss_fn(y).backward()
 
-High-precision weights reuse their quantized copies. Primary MXFP8 parameters
+High-precision weights reuse their quantized copies. Primary MXFP8 and NVFP4 parameters
 keep compact scales for checkpointing and dequantization. The linear operations
 cache the GEMM scales separately. Pass ``True`` again after updating or
 rematerializing weights, including writes through an alias that PyTorch cannot
 track. Omit the hint to disable reuse. An individual linear can opt out with
 ``op_kwargs={linear: {"is_first_microbatch": None}}``. This hint also applies
-to a fused grouped MLP or a fused MoE with EP overlap. It leaves gradient
-accumulation unchanged. Graph capture and compilation use the uncached path.
+to fused grouped MLPs with discrete NVFP4 weights and to MXFP8 grouped MLPs
+and EP overlap. It does not enable NVFP4 kernels for EP overlap or fused MLPs
+with a single packed weight. Gradient accumulation is unchanged. Graph
+capture and compilation use the uncached path.
 
 .. autoapiclass:: transformer_engine.pytorch.ops.Sequential
    :members: forward

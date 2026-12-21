@@ -23,10 +23,12 @@ from ...distributed import (
 )
 from ...quantization import FP8GlobalStateManager, QuantizerRole, Recipe
 from ...module._common import set_quantizer_amax_reduction_group
-from ...module.base import quantize_weight
+from ...module.base import can_fuse_weight_swizzle, quantize_weight
 from ...tensor import Quantizer
 from ...tensor.float8_tensor import Float8Quantizer
 from ...tensor.mxfp8_tensor import MXFP8Quantizer
+from ...tensor.nvfp4_tensor import NVFP4Quantizer
+from ...tensor.utils import make_tensors_optimized_for_gemm
 from ...tensor.storage.float8_tensor_storage import Float8TensorStorage
 from ...utils import (
     canonicalize_device,
@@ -127,9 +129,9 @@ class BasicLinear(BasicOperation):
     This is a drop-in replacement for ``torch.nn.Linear`` with
     ``bias=False``.
 
-    During MXFP8 training, pass ``is_first_microbatch=True`` to forward
+    During MXFP8 or NVFP4 training, pass ``is_first_microbatch=True`` to forward
     after each weight update and ``False`` on subsequent microbatches to
-    reuse the quantized weight or the GEMM scales of a primary MXFP8
+    reuse the quantized weight or the GEMM scales of a primary quantized
     weight. Omitting the flag disables caching.
 
     Parameters
@@ -1094,7 +1096,7 @@ class BasicLinear(BasicOperation):
         quantizer = self.get_quantizer("forward", 1)
         if (
             is_first_microbatch is None
-            or not isinstance(quantizer, MXFP8Quantizer)
+            or not isinstance(quantizer, (MXFP8Quantizer, NVFP4Quantizer))
             or not FP8GlobalStateManager.is_fp8_enabled()
             or FP8GlobalStateManager.get_fp8_recipe().backward_override is not None
         ):
@@ -1105,8 +1107,14 @@ class BasicLinear(BasicOperation):
             # Fuse swizzling into a temporary weight's quantization. The
             # primary weight and its quantizer must keep compact scales.
             gemm_quantizer = quantizer.copy()
-            gemm_quantizer.optimize_for_gemm = not is_quantized_tensor(weight)
-            return quantize_weight(tensor=weight, quantizer=gemm_quantizer, cache=True)[0]
+            gemm_quantizer.optimize_for_gemm = not is_quantized_tensor(
+                weight
+            ) and can_fuse_weight_swizzle(quantizer, weight)
+            operand, _ = quantize_weight(tensor=weight, quantizer=gemm_quantizer, cache=True)
+            if not operand._with_gemm_swizzled_scales:
+                # NVFP4 1D and unaligned casts produce compact scales.
+                operand = make_tensors_optimized_for_gemm([operand])[0]
+            return operand
 
         cached = self._weight_cache.get_or_create(
             is_first_microbatch,

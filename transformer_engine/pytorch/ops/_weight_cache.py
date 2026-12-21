@@ -12,7 +12,7 @@ from typing import Optional, TypeVar
 import torch
 
 from ..quantization import FP8GlobalStateManager
-from ..tensor import GroupedTensor, MXFP8Tensor
+from ..tensor import GroupedTensor, MXFP8Tensor, NVFP4Tensor
 
 _T = TypeVar("_T")
 
@@ -40,6 +40,7 @@ def _weight_key(weight: torch.Tensor) -> tuple:
             weight.num_tensors,
             tuple(weight.logical_shape),
             weight.quantizer.dtype if weight.quantizer is not None else None,
+            getattr(weight.quantizer, "scale_dtype", None),
         )
         buffers = (
             weight.rowwise_data,
@@ -47,14 +48,22 @@ def _weight_key(weight: torch.Tensor) -> tuple:
             weight.scale_inv,
             weight.columnwise_scale_inv,
         )
-    elif isinstance(weight, MXFP8Tensor):
-        layout = weight._fp8_dtype
+        if weight.amax is not None or weight.columnwise_amax is not None:
+            buffers += (weight.amax, weight.columnwise_amax)
+    elif isinstance(weight, (MXFP8Tensor, NVFP4Tensor)):
+        layout = (
+            (weight._fp4_dtype, weight._scale_dtype)
+            if isinstance(weight, NVFP4Tensor)
+            else weight._fp8_dtype
+        )
         buffers = (
             weight._rowwise_data,
             weight._columnwise_data,
             weight._rowwise_scale_inv,
             weight._columnwise_scale_inv,
         )
+        if isinstance(weight, NVFP4Tensor):
+            buffers += (weight._amax_rowwise, weight._amax_columnwise)
     else:
         return _buffer_key(weight)
     return (
