@@ -21,6 +21,7 @@ namespace multi_tensor_scale {
 
 #define BLOCK_SIZE 512
 #define ILP 4
+#define VEC_UNROLL 4
 
 template <typename T>
 __device__ __forceinline__ bool is_aligned(T *p) {
@@ -28,7 +29,7 @@ __device__ __forceinline__ bool is_aligned(T *p) {
 }
 
 template <typename T>
-__device__ __forceinline__ void load_store(T *dst, T *src, int dst_offset, int src_offset) {
+__device__ __forceinline__ void load_store(T *dst, T *src, int64_t dst_offset, int64_t src_offset) {
   typedef typename std::aligned_storage<ILP * sizeof(T), ILP * alignof(T)>::type LT;
   ((LT *)dst)[dst_offset] = ((LT *)src)[src_offset];  // NOLINT(*)
 }
@@ -44,8 +45,9 @@ __device__ __forceinline__ void scale_chunk(int64_t chunk_size, volatile int *is
   // if(*noop_gmem == 1)
   //   return;
   const float scale = get_scale_value(scale_arg);
-  int tensor_loc = tl.block_to_tensor[blockIdx.x];
-  int chunk_idx = tl.block_to_chunk[blockIdx.x];
+  int tensor_loc;
+  int64_t chunk_idx;
+  tl.get_tensor_and_chunk(blockIdx.x, tensor_loc, chunk_idx);
   int64_t n = tl.sizes[tensor_loc];
 
   in_t *in = reinterpret_cast<in_t *>(tl.addresses[0][tensor_loc]);
@@ -55,33 +57,58 @@ __device__ __forceinline__ void scale_chunk(int64_t chunk_size, volatile int *is
   out += chunk_idx * chunk_size;
 
   n -= chunk_idx * chunk_size;
+  const int64_t chunk_len = n < chunk_size ? n : chunk_size;
 
   bool finite = true;
   in_t r_in[ILP];
   out_t r_out[ILP];
 
   // to make things simple, we put aligned case in a different code path
-  if (n % ILP == 0 && chunk_size % ILP == 0 && is_aligned(in) && is_aligned(out)) {
-    for (int i_start = threadIdx.x; i_start * ILP < n && i_start * ILP < chunk_size;
-         i_start += blockDim.x) {
+  if (chunk_len % ILP == 0 && is_aligned(in) && is_aligned(out)) {
+    const int64_t n_vec = chunk_len / ILP;
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * VEC_UNROLL;
+    int64_t base = threadIdx.x;
+    for (; base + static_cast<int64_t>(blockDim.x) * (VEC_UNROLL - 1) < n_vec; base += stride) {
+      in_t u_in[VEC_UNROLL][ILP];
+      out_t u_out[VEC_UNROLL][ILP];
+#pragma unroll
+      for (int u = 0; u < VEC_UNROLL; u++) {
+        load_store(u_in[u], in, 0, base + static_cast<int64_t>(u) * blockDim.x);
+      }
+#pragma unroll
+      for (int u = 0; u < VEC_UNROLL; u++) {
+#pragma unroll
+        for (int ii = 0; ii < ILP; ii++) {
+          float val = static_cast<float>(u_in[u][ii]);
+          u_out[u][ii] = val * scale;
+          finite = finite && isfinite(val);
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < VEC_UNROLL; u++) {
+        load_store(out, u_out[u], base + static_cast<int64_t>(u) * blockDim.x, 0);
+      }
+    }
+    for (int64_t i_start = base; i_start < n_vec; i_start += blockDim.x) {
       // load
       load_store(r_in, in, 0, i_start);
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
-        r_out[ii] = static_cast<float>(r_in[ii]) * scale;
-        finite = finite && isfinite(static_cast<float>(r_in[ii]));
+        float val = static_cast<float>(r_in[ii]);
+        r_out[ii] = val * scale;
+        finite = finite && isfinite(val);
       }
       // store
       load_store(out, r_out, i_start, 0);
     }
   } else {
     // Non-divergent exit condition for __syncthreads, not necessary here
-    for (int i_start = 0; i_start < n && i_start < chunk_size; i_start += blockDim.x * ILP) {
+    for (int64_t i_start = 0; i_start < chunk_len; i_start += blockDim.x * ILP) {
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
         r_in[ii] = 0.f;
-        int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) r_in[ii] = in[i];
+        int64_t i = i_start + threadIdx.x + ii * blockDim.x;
+        if (i < chunk_len) r_in[ii] = in[i];
       }
       // From a pure memory dependency perspective, there's likely no point unrolling
       // the write loop, since writes just fire off once their LDGs arrive.
@@ -94,8 +121,8 @@ __device__ __forceinline__ void scale_chunk(int64_t chunk_size, volatile int *is
       }
 #pragma unroll
       for (int ii = 0; ii < ILP; ii++) {
-        int i = i_start + threadIdx.x + ii * blockDim.x;
-        if (i < n && i < chunk_size) out[i] = r_out[ii];
+        int64_t i = i_start + threadIdx.x + ii * blockDim.x;
+        if (i < chunk_len) out[i] = r_out[ii];
       }
     }
   }
