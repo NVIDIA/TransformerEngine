@@ -592,6 +592,32 @@ class TestEP(_EpTestCase):
             self.assertEqual(sum(actual), recv.size(0))
 
     @_eager_test_include
+    def test_host_expert_counts_round_trip(self):
+        """Compare functional dispatch, combine and both input gradients with a local reference."""
+        if not EAGER:
+            self.skipTest("eager-only assertions")
+        buf = self._make_buffer_from_config(self._make_config(), host_expert_counts=True)
+        indices, tokens, weights = _make_identity_inputs(self.cfg.rank, self.cfg.ep_size)
+        tokens.requires_grad_()
+        weights.requires_grad_()
+
+        recv, gates, counts = ep_dispatch(buf, tokens, indices, weights)
+        # Give each local expert a distinct scale so split and gate order matter.
+        parts = recv.split(counts.tolist())
+        expert_out = torch.cat([part * (i + 1) for i, part in enumerate(parts)])
+        out = ep_combine(buf, self._weighted(expert_out, gates))
+
+        # Evaluate the same experts in the original token order without communication.
+        scales = (indices % NUM_LOCAL_EXPERTS + 1).unsqueeze(-1)
+        ref = self._weighted(tokens.unsqueeze(1) * scales, weights).sum(dim=1)
+        grad = tokens.detach()
+        dx, dw = torch.autograd.grad(out, (tokens, weights), grad)
+        ref_dx, ref_dw = torch.autograd.grad(ref, (tokens, weights), grad)
+        torch.testing.assert_close(out, ref)
+        torch.testing.assert_close(dx, ref_dx)
+        torch.testing.assert_close(dw, ref_dw)
+
+    @_eager_test_include
     def test_eager_recv_sizing(self):
         """Eager mode sizes dispatch outputs to the exact per-step recv-token total."""
         if not EAGER:
