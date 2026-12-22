@@ -2968,102 +2968,84 @@ def test_noncontiguous():
 _MG_HIDDEN = 64
 _MG_TOKENS = 32
 _MG_DTYPE = torch.bfloat16
-_MG_MODULES = ["Linear", "LayerNormLinear", "LayerNormMLP", "GroupedLinear"]
-
-
-def _mg_close(actual, expected):
-    """FP32 main_grad compared with a sum of BF16-GEMM results: allow a few roundings."""
-    atol = max(1e-3, 8 * torch.finfo(torch.float32).eps * expected.abs().max().item())
-    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=atol)
-
-
-def _mg_set_main_grad(params, value):
-    for param in params:
-        param.main_grad = torch.full(param.shape, value, dtype=torch.float32, device="cuda")
-        param.grad_added_to_main_grad = False
 
 
 def _mg_make(kind):
-    """Build one module; return its weight parameters and a forward function."""
+    """Build one module; return it, the names of its weights and a forward function."""
     torch.manual_seed(1234)
     common = dict(params_dtype=_MG_DTYPE, device="cuda", fuse_wgrad_accumulation=True, bias=False)
     if kind == "Linear":
-        module = Linear(_MG_HIDDEN, _MG_HIDDEN, **common)
-        params = [module.weight]
+        module, names = Linear(_MG_HIDDEN, _MG_HIDDEN, **common), ["weight"]
     elif kind == "LayerNormLinear":
-        module = LayerNormLinear(_MG_HIDDEN, _MG_HIDDEN, **common)
-        params = [module.weight]
+        module, names = LayerNormLinear(_MG_HIDDEN, _MG_HIDDEN, **common), ["weight"]
     elif kind == "LayerNormMLP":
         module = LayerNormMLP(_MG_HIDDEN, 2 * _MG_HIDDEN, **common)
-        params = [module.fc1_weight, module.fc2_weight]
+        names = ["fc1_weight", "fc2_weight"]
     elif kind == "GroupedLinear":
         module = GroupedLinear(2, _MG_HIDDEN, _MG_HIDDEN, **common)
-        params = [getattr(module, f"weight{i}") for i in range(2)]
+        names = ["weight0", "weight1"]
         splits = [_MG_TOKENS // 2, _MG_TOKENS - _MG_TOKENS // 2]
-        return params, lambda x, first: module(x, splits, is_first_microbatch=first)
+        return module, names, lambda x, first: module(x, splits, is_first_microbatch=first)
     else:
         raise ValueError(kind)
-    return params, lambda x, first: module(x, is_first_microbatch=first)
+    return module, names, lambda x, first: module(x, is_first_microbatch=first)
 
 
-def _mg_run(fwd, x, dy, first):
-    x = x.detach().clone().requires_grad_(True)
-    fwd(x, first).backward(dy)
+@pytest.mark.parametrize("kind", ["Linear", "LayerNormLinear", "LayerNormMLP", "GroupedLinear"])
+def test_fused_wgrad_shared_weight_accumulates(kind):
+    """Two modules on the same weights, three microbatches with is_first_microbatch True, False
+    and None.
 
-
-def _mg_inputs():
-    torch.manual_seed(0)
-    x = torch.randn(_MG_TOKENS, _MG_HIDDEN, dtype=_MG_DTYPE, device="cuda")
-    dy = torch.randn(_MG_TOKENS, _MG_HIDDEN, dtype=_MG_DTYPE, device="cuda")
-    return x, dy
-
-
-@pytest.mark.parametrize("first", [True, False, None])
-@pytest.mark.parametrize("kind", _MG_MODULES)
-def test_fused_wgrad_accumulation_adds_on_first_microbatch(kind, first):
-    """The wgrad is added into a pre-filled main_grad, also with is_first_microbatch=True."""
-    params, fwd = _mg_make(kind)
-    x, dy = _mg_inputs()
-    _mg_set_main_grad(params, 0.0)
-    _mg_run(fwd, x, dy, first)
-    wgrads = [p.main_grad.clone() for p in params]
-    assert all(g.abs().max() > 0 for g in wgrads)
-
-    _mg_set_main_grad(params, 0.5)
-    _mg_run(fwd, x, dy, first)
-    for p, g in zip(params, wgrads):
-        _mg_close(p.main_grad, g + 0.5)
-
-
-def test_fused_wgrad_shared_weight_first_microbatch():
-    """Two Linear modules on one weight, both with is_first_microbatch=True on microbatch 1
-    and False on microbatch 2.
-
-    Module B's backward runs after module A's. After each microbatch, main_grad must hold the
-    sum of all wgrads so far.
+    In each microbatch, module A runs forward and backward, then module B. main_grad starts at a
+    non-zero value. After each microbatch it must hold that value plus all wgrads so far, so no
+    backward may write over main_grad, also with is_first_microbatch=True.
     """
-    torch.manual_seed(1234)
-    common = dict(params_dtype=_MG_DTYPE, device="cuda", fuse_wgrad_accumulation=True, bias=False)
-    mod_a = Linear(_MG_HIDDEN, _MG_HIDDEN, **common)
-    mod_b = Linear(_MG_HIDDEN, _MG_HIDDEN, **common)
-    mod_b.weight = mod_a.weight
-    weight = mod_a.weight
-    torch.manual_seed(0)
-    xs = [torch.randn(_MG_TOKENS, _MG_HIDDEN, dtype=_MG_DTYPE, device="cuda") for _ in range(4)]
-    dys = [torch.randn(_MG_TOKENS, _MG_HIDDEN, dtype=_MG_DTYPE, device="cuda") for _ in range(4)]
+    mod_a, names, fwd_a = _mg_make(kind)
+    mod_b, _, fwd_b = _mg_make(kind)
+    for name in names:
+        setattr(mod_b, name, getattr(mod_a, name))
+    params = [getattr(mod_a, name) for name in names]
 
-    _mg_set_main_grad([weight], 0.0)
-    expected = torch.zeros_like(weight.main_grad)
-    for mb, first in enumerate((True, False)):
-        ya = mod_a(xs[2 * mb].clone().requires_grad_(True), is_first_microbatch=first)
-        yb = mod_b(xs[2 * mb + 1].clone().requires_grad_(True), is_first_microbatch=first)
-        torch.autograd.backward([ya], [dys[2 * mb]])
-        torch.autograd.backward([yb], [dys[2 * mb + 1]])
-        for i in (2 * mb, 2 * mb + 1):
-            expected += dys[i].float().t() @ xs[i].float()
-        torch.testing.assert_close(
-            weight.main_grad, expected, rtol=2e-2, atol=2e-2, msg=f"microbatch {mb + 1}"
-        )
+    def set_main_grad(value):
+        for param in params:
+            param.main_grad = torch.full(param.shape, value, dtype=torch.float32, device="cuda")
+            param.grad_added_to_main_grad = False
+
+    def run(fwd, x, dy, first):
+        fwd(x.clone().requires_grad_(True), first).backward(dy)
+
+    torch.manual_seed(0)
+    calls = [
+        (fwd, first, torch.randn(_MG_TOKENS, _MG_HIDDEN, dtype=_MG_DTYPE, device="cuda"))
+        for first in (True, False, None)
+        for fwd in (fwd_a, fwd_b)
+    ]
+    dys = [torch.randn(_MG_TOKENS, _MG_HIDDEN, dtype=_MG_DTYPE, device="cuda") for _ in calls]
+
+    # Reference wgrad of each call, each written into a zero main_grad.
+    wgrads = []
+    for (fwd, _, x), dy in zip(calls, dys):
+        set_main_grad(0.0)
+        run(fwd, x, dy, None)
+        wgrads.append([param.main_grad.clone() for param in params])
+        assert all(g.abs().max() > 0 for g in wgrads[-1])
+
+    start = 0.5
+    set_main_grad(start)
+    expected = [torch.full_like(param.main_grad, start) for param in params]
+    for i, ((fwd, first, x), dy) in enumerate(zip(calls, dys)):
+        run(fwd, x, dy, first)
+        expected = [e + g for e, g in zip(expected, wgrads[i])]
+        if i % 2 == 1:
+            for name, param, e in zip(names, params, expected):
+                atol = max(1e-3, 64 * torch.finfo(torch.float32).eps * e.abs().max().item())
+                torch.testing.assert_close(
+                    param.main_grad,
+                    e,
+                    rtol=1e-5,
+                    atol=atol,
+                    msg=f"{name}, microbatch {i // 2 + 1} (is_first_microbatch={first})",
+                )
 
 
 @pytest.mark.parametrize("capture", [False, True])
