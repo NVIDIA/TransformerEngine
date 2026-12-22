@@ -1130,9 +1130,9 @@ py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::o
   const NVTECommWindow tokens_win = symm_input ? make_input_window(tokens) : kNoWindow;
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
                                   get_contiguous_topk_idx_te_dtype(topk_idx));
-  const auto overlap_cfg = make_overlap_cfg(combine_chunk_hidden, glu_gate_then_up, swiglu_limit,
-                                            activation, probability_in_fc2, geglu_alpha,
-                                            linear_offset);
+  const auto overlap_cfg =
+      make_overlap_cfg(combine_chunk_hidden, glu_gate_then_up, swiglu_limit, activation,
+                       probability_in_fc2, geglu_alpha, linear_offset);
   // Forward: no weight gradient.
   auto workspace_t = allocate_overlap_workspace(hidden, ffn, num_experts, rows, false, mxfp8,
                                                 layer_cfg, overlap_cfg, tokens_per_expert);

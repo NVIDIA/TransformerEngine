@@ -215,12 +215,12 @@ struct EpDispatchGemmConfig {
 
   // In the parameter order of the get_ep_* function of CuTeDSL/ep_gemm/dispatch_gemm.py.
   auto args() const {
-    return std::make_tuple(
-        static_cast<int64_t>(rows), static_cast<int64_t>(k), static_cast<int64_t>(n),
-        static_cast<int64_t>(num_experts), num_clusters, backward,
-        static_cast<int64_t>(scaling_mode), static_cast<int64_t>(token_alignment), device_layout,
-        d_col, h, deterministic, glu_gate_then_up, swiglu_limit, activation, probability_in_fc2,
-        geglu_alpha, linear_offset);
+    return std::make_tuple(static_cast<int64_t>(rows), static_cast<int64_t>(k),
+                           static_cast<int64_t>(n), static_cast<int64_t>(num_experts), num_clusters,
+                           backward, static_cast<int64_t>(scaling_mode),
+                           static_cast<int64_t>(token_alignment), device_layout, d_col, h,
+                           deterministic, glu_gate_then_up, swiglu_limit, activation,
+                           probability_in_fc2, geglu_alpha, linear_offset);
   }
 
   std::string to_key() const { return config_key("ep_dispatch_gemm", args()); }
