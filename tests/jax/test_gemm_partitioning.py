@@ -293,6 +293,20 @@ CASES = {
         ("fsdp", "tp"),
         None,
     ),
+    # Batch dim on a tuple holding the weight's axis -> gather only that axis from LHS.
+    "batch_tuple_weight_on_member_axis": Case(
+        ("data", "expert"),
+        dict(dp_resource="data", ep_resource="expert"),
+        (128, 512),
+        (("data", "expert"), None),
+        (512, 256),
+        (None, "expert"),
+        ((1,), (0,)),
+        ("data", None),
+        (None, "expert"),
+        ("data", "expert"),
+        None,
+    ),
 }
 
 
