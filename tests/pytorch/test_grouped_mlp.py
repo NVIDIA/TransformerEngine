@@ -51,6 +51,7 @@ import transformer_engine_torch as tex
 
 # Import utility functions
 from utils import (
+    check_weight_cache_graph,
     assert_close,
     assert_close_grads,
     assert_close_rms,
@@ -621,11 +622,17 @@ def test_grouped_weight_cache(
     def gradients(y):
         return torch.autograd.grad(y, (*inputs, *model.parameters()), dy.clone())
 
-    expected = forward(None)
-    expected_grads = gradients(expected)
     weights = list(model.parameters())
     # A single batched swizzle covers all discrete primary weights of one layer.
     preparations = ["swizzle"] * len(layers) if quantized_weight else ["quantize"] * len(weights)
+    if path in ("grouped", "fused", "fused_single"):
+        check_weight_cache_graph(forward, gradients, weights, preparations)
+
+    expected = forward(None)
+    expected_grads = gradients(expected)
+    if quantization == "mxfp8" and path != "fused_single":
+        for layer in layers:
+            assert layer.get_quantizer("forward", 1).optimize_for_gemm is not quantized_weight
     with record_weight_preparations(weights) as calls:
         first = forward(True)
         assert calls == preparations

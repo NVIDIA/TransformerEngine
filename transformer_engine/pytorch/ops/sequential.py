@@ -196,8 +196,11 @@ class Sequential(torch.nn.Module):
             compact scales and cache separate GEMM-swizzled scales. The
             default (None) disables caching. Per-op values in op_kwargs
             override this default, including an explicit None. This does
-            not change gradient accumulation. During CUDA graph capture or
-            compilation the operations prepare weights on each invocation.
+            not change gradient accumulation. During CUDA graph capture,
+            the first use records weight preparation for every replay. With
+            CUDA Python bindings, later microbatches on the same stream in
+            that capture can reuse the result. Separate captures never share
+            operands. Compilation disables caching.
         """
 
         if is_first_microbatch is not None and not isinstance(is_first_microbatch, bool):

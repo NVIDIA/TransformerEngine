@@ -150,7 +150,7 @@ def _wrap_single_quantized_as_grouped(
 ) -> GroupedTensor:
     """Wrap a single quantized tensor in GroupedTensor storage."""
     with_gemm_swizzled_scales = quantized._with_gemm_swizzled_scales
-    if quantizer.optimize_for_gemm:
+    if quantizer.optimize_for_gemm and not with_gemm_swizzled_scales:
         tex.swizzle_scales_for_gemm_(quantized)
         with_gemm_swizzled_scales = True
 
@@ -211,6 +211,15 @@ def _group_quantize_for_grouped_mlp(
             tensor_offsets=tensor_offsets,
         )
 
+    # A single MXFP8 expert weight uses a dense cast, which can emit swizzled
+    # scales even when its rows do not fill the grouped kernel's 128-row tile.
+    if (
+        split_sizes is None
+        and isinstance(quantizer, MXFP8Quantizer)
+        and not quantizer.optimize_for_gemm
+    ):
+        quantizer = quantizer.copy()
+        quantizer.optimize_for_gemm = True
     quantized = tex.quantize(tensor, quantizer)
     return _wrap_single_quantized_as_grouped(
         tensor,

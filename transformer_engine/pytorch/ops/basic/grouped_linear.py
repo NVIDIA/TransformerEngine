@@ -921,6 +921,16 @@ class GroupedLinear(BasicOperation):
                     or getattr(self, "_with_quantized_weight", False)
                     or weight_is_quantized
                 )
+                # Both ordinary GroupedLinear and fused MLP consume these quantizers
+                # when caching is disabled. Keep primary weights in compact layout.
+                if isinstance(weight_quantizer, (MXFP8Quantizer, NVFP4Quantizer)):
+                    weight_quantizer.optimize_for_gemm = (
+                        weight is not None
+                        and weight_quantizer.internal
+                        and recipe.backward_override is None
+                        and not is_distributed_weight(weight)
+                        and self._can_fuse_weight_swizzle(weight_quantizer, weight)
+                    )
 
             # Recipe-specific configuration
             if recipe is not None:
@@ -975,6 +985,15 @@ class GroupedLinear(BasicOperation):
             "It overrides `fuser_backward` instead of `op_backward`."
         )
 
+    def _can_fuse_weight_swizzle(self, quantizer, weight) -> bool:
+        if not self.single_grouped_weight:
+            return can_fuse_weight_swizzle(quantizer, weight)
+        # Grouped casts need whole 128-row tiles per expert.
+        return self.out_features % 128 == 0 and (
+            isinstance(quantizer, MXFP8Quantizer)
+            or (quantizer.row_scaled_nvfp4 and self.in_features % 128 == 0)
+        )
+
     def _get_cached_weight(
         self,
         is_first_microbatch: Optional[bool],
@@ -1020,12 +1039,7 @@ class GroupedLinear(BasicOperation):
                     # when the total rows do not fill a grouped 128-row tile.
                     q.optimize_for_gemm = True
                     return wrap_single(data, tex.quantize(data, q), q, None)
-                # Fusing the swizzle requires whole 128-row tiles per expert.
-                # Compact quantization can handle smaller expert boundaries.
-                q.optimize_for_gemm = self.out_features % 128 == 0 and (
-                    isinstance(q, MXFP8Quantizer)
-                    or (q.row_scaled_nvfp4 and self.in_features % 128 == 0)
-                )
+                q.optimize_for_gemm = self._can_fuse_weight_swizzle(q, weight)
                 view = tex.group_quantize(data, q, self.num_groups, None)
                 if not view._with_gemm_swizzled_scales:
                     tex.grouped_swizzle_for_gemm(view, rowwise=True, columnwise=columnwise)

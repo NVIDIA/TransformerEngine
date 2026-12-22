@@ -2421,11 +2421,21 @@ class TestMoeEpSequential(_EpTestCase):
                         x.grad = None
                         probs.grad = None
                         with te.autocast(enabled=True, recipe=recipe):
-                            outputs[mb] = model(x, ids, probs, ids)
+                            outputs[mb] = model(x, ids, probs, ids, is_first_microbatch=mb == 0)
                             outputs[mb].backward(dy)
 
-                graph = self._capture(step)
+                preparations = []
+                prepare = tex.ep_mxfp8_weight_operands
+
+                def record(*args):
+                    if torch.cuda.is_current_stream_capturing():
+                        preparations.append(args[0])
+                    return prepare(*args)
+
+                with mock.patch.object(tex, "ep_mxfp8_weight_operands", record):
+                    graph = self._capture(step)
                 try:
+                    self.assertEqual(len(preparations), 2)  # One each for FC1 and FC2.
                     self._assert_fusion(model, True)
                     # Run every replay and snapshot its results first; assert afterward. Both the
                     # replayed graph and the unfused reference are collective, so an assertion that

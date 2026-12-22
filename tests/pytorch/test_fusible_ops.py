@@ -50,6 +50,7 @@ from transformer_engine.pytorch import (
 
 # Import utility functions
 from utils import (
+    check_weight_cache_graph,
     MegatronTrainingHelper,
     assert_close,
     assert_close_grads,
@@ -4028,6 +4029,35 @@ class TestBasicOps:
 
 class TestFusedOps:
     """Tests for fused operations"""
+
+    @pytest.mark.parametrize("quantization", ("mxfp8", "nvfp4_rht"))
+    @pytest.mark.parametrize("primary", (False, True))
+    def test_linear_weight_cache_full_iteration(self, quantization, primary):
+        """Record one preparation per graph, even on the same stream after a cache hit."""
+        maybe_skip_quantization("mxfp8" if quantization == "mxfp8" else "nvfp4")
+        recipe = (
+            make_recipe(quantization, disable_2d_quantization=False)
+            if quantization == "nvfp4_rht"
+            else make_recipe(quantization)
+        )
+        options = dict(device="cuda", dtype=torch.bfloat16)
+        with te.quantized_model_init(enabled=primary, recipe=recipe):
+            linear = te_ops.BasicLinear(128, 128, **options)
+        model = te_ops.Sequential(linear)
+        x = torch.randn(128, 128, requires_grad=True, **options)
+        dy = torch.randn_like(x)
+
+        def forward(first):
+            with te.autocast(recipe=recipe):
+                return model(x, is_first_microbatch=first)
+
+        def gradients(y):
+            return torch.autograd.grad(y, (x, linear.weight), dy)
+
+        check_weight_cache_graph(
+            forward, gradients, [linear.weight], ["swizzle" if primary else "quantize"]
+        )
+        assert linear.get_quantizer("forward", 1).optimize_for_gemm is not primary
 
     @pytest.mark.parametrize("quantization", ("mxfp8", "nvfp4"))
     @pytest.mark.parametrize("grouped", (False, True))

@@ -17,6 +17,25 @@ from ..tensor import GroupedTensor, MXFP8Tensor, NVFP4Tensor
 _T = TypeVar("_T")
 
 
+def _capture_id(stream: torch.cuda.Stream) -> Optional[int]:
+    """Identify one capture, even when several graphs are recorded on the same stream."""
+    try:
+        from cuda.bindings import runtime
+    except ImportError:
+        try:
+            from cuda import cudart as runtime
+        except ImportError:
+            return None
+
+    error, status, capture_id, *_ = runtime.cudaStreamGetCaptureInfo(stream.cuda_stream)
+    if (
+        error != runtime.cudaError_t.cudaSuccess
+        or status != runtime.cudaStreamCaptureStatus.cudaStreamCaptureStatusActive
+    ):
+        return None
+    return capture_id
+
+
 def _buffer_key(tensor: Optional[torch.Tensor]) -> tuple:
     """Catch replacement, storage rebinding and tracked in-place writes."""
     if tensor is None:
@@ -105,13 +124,10 @@ class WeightCache:
         prepare: Callable[[], _T],
     ) -> Optional[_T]:
         """Return compatible operands, or None to use ordinary uncached preparation."""
-        # A captured graph must replay preparation after an optimizer step,
-        # even if capture itself happened on a cache hit. Keep graph allocations
-        # out of the eager cache. Never cache transient gathered parameters.
+        # Never cache transient gathered parameters.
         if (
             is_first_microbatch is None
             or torch.compiler.is_compiling()
-            or torch.cuda.is_current_stream_capturing()
             or torch.is_inference_mode_enabled()
             or any(
                 getattr(w, "__fsdp_param__", False)
@@ -123,12 +139,22 @@ class WeightCache:
             self.clear()
             return None
 
-        # Confine reuse to the producing stream. A different stream builds its
-        # own operands after the caller's usual parameter synchronization.
+        # Capture the first preparation in the graph, even after an eager hit or
+        # when capture starts with False. Every replay refreshes from the current
+        # weights. Later microbatches in that capture can reuse the same buffers.
+        stream = torch.cuda.current_stream(weights[0].device.index)
+        capture_id = None
+        if torch.cuda.is_current_stream_capturing():
+            capture_id = _capture_id(stream)
+            if capture_id is None:
+                self.clear()
+                return None
+
         key = (
             usage,
             str(FP8GlobalStateManager.get_fp8_recipe()),
-            torch.cuda.current_stream(weights[0].device.index).cuda_stream,
+            stream.cuda_stream,
+            capture_id,
             tuple(map(_weight_key, weights)),
         )
         if is_first_microbatch is False and key == self._key:

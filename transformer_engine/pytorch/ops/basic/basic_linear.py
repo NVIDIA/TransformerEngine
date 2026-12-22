@@ -478,6 +478,15 @@ class BasicLinear(BasicOperation):
                 or getattr(self, "_with_quantized_weight", False)
                 or is_quantized_tensor(weight)
             )
+            # A temporary weight can emit GEMM-ready scales even without a cache.
+            # Primary weights and backward overrides still need compact scales.
+            if isinstance(weight_quantizer, (MXFP8Quantizer, NVFP4Quantizer)):
+                weight_quantizer.optimize_for_gemm = (
+                    weight is not None
+                    and weight_quantizer.internal
+                    and recipe.backward_override is None
+                    and can_fuse_weight_swizzle(weight_quantizer, weight)
+                )
 
         # Recipe-specific configuration
         # Note: This function may be called in base class constructor,

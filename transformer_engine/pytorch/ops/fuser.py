@@ -766,8 +766,8 @@ class OperationFuser:
             # kwarg changes per call, and on the second value Dynamo hands over a
             # symbolic scalar, which cannot go into an opaque value bundle. Pass a
             # 0-d tensor instead -- it is a graph input, so it does not recompile.
-            # The microbatch hint only controls eager weight preparation. It
-            # never enters a compiled op's argument bundle.
+            # The microbatch hint controls weight reuse in eager execution and
+            # CUDA graph capture. It never enters a compiled op's argument bundle.
             values = sorted(
                 name
                 for name, v in kwargs.items()

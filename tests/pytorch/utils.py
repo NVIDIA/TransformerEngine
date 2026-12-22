@@ -102,6 +102,46 @@ def record_weight_preparations(weights):
         yield calls
 
 
+def check_weight_cache_graph(forward, gradients, weights, preparations):
+    """Check two microbatches per graph, including a weight update between replays."""
+
+    def step(flags):
+        outputs = []
+        for first in flags:
+            y = forward(first)
+            outputs.append((y.detach(), *gradients(y)))
+        return outputs
+
+    # Warm up before creating autograd nodes on the default stream.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        reference = step((None, None))
+        for _ in range(3):
+            step((True, False))
+
+    # Each graph must record its own preparation even after an eager hit or
+    # a different capture on the same stream, including when starting with False.
+    graphs = []
+    for flags in ((True, False), (False, False)):
+        graph = torch.cuda.CUDAGraph()
+        with record_weight_preparations(weights) as calls:
+            with torch.cuda.graph(graph, stream=stream):
+                outputs = step(flags)
+        assert calls == preparations
+        graphs.append((graph, outputs))
+
+    for graph, outputs in graphs:
+        graph.replay()
+        torch.testing.assert_close(outputs, reference, rtol=0, atol=0)
+    update_weight_values(weights)
+    updated = step((None, None))
+    assert not torch.equal(updated[0][0], reference[0][0])
+    for graph, outputs in graphs:
+        graph.replay()
+        torch.testing.assert_close(outputs, updated, rtol=0, atol=0)
+
+
 def str_to_dtype(dtype: str | torch.dtype) -> torch.dtype:
     """Convert type name to PyTorch dtype"""
     if isinstance(dtype, torch.dtype):
