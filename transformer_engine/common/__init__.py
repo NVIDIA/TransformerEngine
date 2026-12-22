@@ -311,21 +311,6 @@ def _cuda_runtime_major(cuda_runtime: ctypes.CDLL) -> Optional[int]:
     return runtime_version.value // 1000
 
 
-def _nvidia_package_roots() -> Tuple[Path, ...]:
-    """Directories of the importable `nvidia` package, in import order."""
-
-    try:
-        import nvidia
-    except ModuleNotFoundError:
-        return ()
-
-    # NVIDIA packages may use either a regular package or a namespace package spread
-    # across multiple package roots.
-    if nvidia.__file__ is not None:
-        return (Path(nvidia.__file__).parent,)
-    return tuple(Path(path) for path in nvidia.__path__)
-
-
 @functools.lru_cache(maxsize=None)
 def _nvidia_cudart_include_dir(cuda_major_version: int) -> str:
     """Returns the include directory for cuda_runtime.h if exists in python environment."""
@@ -333,7 +318,17 @@ def _nvidia_cudart_include_dir(cuda_major_version: int) -> str:
     # This is primarily here to support editable installs. cuda_runtime.cpp handles the
     # resolution for install via wheel or when using the shared library ABI directly.
 
-    nvidia_roots = _nvidia_package_roots()
+    try:
+        import nvidia
+    except ModuleNotFoundError:
+        return ""
+
+    # NVIDIA packages may use either a regular package or a namespace package spread
+    # across multiple package roots.
+    if nvidia.__file__ is not None:
+        nvidia_roots = (Path(nvidia.__file__).parent,)
+    else:
+        nvidia_roots = tuple(Path(path) for path in nvidia.__path__)
 
     layouts = [f"cu{cuda_major_version}"]
     if cuda_major_version == 12:
@@ -380,12 +375,11 @@ def _load_cuda_library_from_python(lib_name: str, strict: bool = False):
     """
 
     # The wheels may be outside `purelib` (e.g. `uv run --with` runs Python from an
-    # overlay environment), so also search every root of the `nvidia` package.
-    nvidia_dirs = [os.path.join(sysconfig.get_path("purelib"), "nvidia")]
-    nvidia_dirs.extend(str(root) for root in _nvidia_package_roots())
-
+    # overlay environment), so also search every `sys.path` entry. Do not rely on
+    # `nvidia.__path__`: one `nvidia/__init__.py` hides the other `nvidia` directories.
     so_paths = []
-    for nvidia_dir in nvidia_dirs:
+    for python_path in (sysconfig.get_path("purelib"), *sys.path):
+        nvidia_dir = os.path.join(python_path, "nvidia")
         so_paths = _find_cuda_library_in_nvidia_dir(nvidia_dir, lib_name)
         if so_paths:
             break

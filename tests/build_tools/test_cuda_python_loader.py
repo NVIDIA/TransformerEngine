@@ -20,12 +20,9 @@ def envs(monkeypatch, tmp_path):
     monkeypatch.setattr(te_common.sysconfig, "get_path", lambda name: str(overlay))
     monkeypatch.setattr(te_common.ctypes, "CDLL", lambda path, mode: path)
     monkeypatch.setattr(sys, "path", [str(overlay), str(project)])
-    for name in [name for name in sys.modules if name.split(".")[0] == "nvidia"]:
-        monkeypatch.delitem(sys.modules, name)
     te_common._load_cuda_library_from_python.cache_clear()
     yield overlay, project
     te_common._load_cuda_library_from_python.cache_clear()
-    sys.modules.pop("nvidia", None)
 
 
 def _add_library(env, path):
@@ -49,6 +46,14 @@ def test_finds_library_outside_purelib(envs, lib_name, path):
     (overlay / "nvidia" / "other").mkdir(parents=True)
     library = _add_library(project, path)
     assert te_common._load_cuda_library_from_python(lib_name) == (True, [library])
+
+
+def test_regular_nvidia_package_does_not_hide_library(envs):
+    overlay, project = envs
+    (overlay / "nvidia").mkdir()
+    (overlay / "nvidia" / "__init__.py").touch()
+    library = _add_library(project, "cudnn/lib/libcudnn.so.9")
+    assert te_common._load_cuda_library_from_python("cudnn") == (True, [library])
 
 
 def test_prefers_purelib(envs):
