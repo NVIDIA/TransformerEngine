@@ -525,7 +525,8 @@ void multi_tensor_unscale_l2norm_cuda(int chunk_size, Tensor noop_flag,
                                       Tensor ret_per_tensor, Tensor inv_scale, bool per_tensor,
                                       int max_chunks_per_tensor, cudaStream_t stream) {
   const int output_size = static_cast<int>(output.numel());
-  NVTE_CHECK(output_size > 0, "multi_tensor_unscale_l2norm output scratch buffer must be non-empty");
+  NVTE_CHECK(output_size > 0,
+             "multi_tensor_unscale_l2norm output scratch buffer must be non-empty");
   const int max_grid_size = get_multi_tensor_persistent_grid_cap(output_size);
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       tensor_lists[0][0]->dtype(), dtype,

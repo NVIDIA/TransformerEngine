@@ -187,9 +187,9 @@ void multi_tensor_count_zeros_cuda(int chunk_size, Tensor noop_flag,
   const int max_grid_size = get_multi_tensor_persistent_grid_cap(output_size);
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       expected_dtype, dtype,
-      multi_tensor_apply_with_max_blocks<1>(
-          BLOCK_SIZE, chunk_size, max_grid_size, noop_flag, tensor_lists, CountZerosFunctor<dtype>(),
-          stream, reinterpret_cast<int64_t *>(output.data.dptr));)
+      multi_tensor_apply_with_max_blocks<1>(BLOCK_SIZE, chunk_size, max_grid_size, noop_flag,
+                                            tensor_lists, CountZerosFunctor<dtype>(), stream,
+                                            reinterpret_cast<int64_t *>(output.data.dptr));)
 
   NVTE_CHECK_CUDA(cudaGetLastError());
 
