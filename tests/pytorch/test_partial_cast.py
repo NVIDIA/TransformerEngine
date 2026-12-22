@@ -277,6 +277,37 @@ def test_rowwise_partial_kernels(offset, length, with_columnwise_scales):
 
 
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+def test_mxfp8_partial_kernels_int32_index_overflow():
+    """A shard starting at element offset 2^31 must index with 64-bit arithmetic."""
+    h, w, start_offset = 65664, 32768, 1 << 31
+    row = start_offset // w
+    inp = torch.full((w,), 3.5, dtype=torch.bfloat16, device="cuda")
+    amax_rowwise = torch.zeros((h + 127) // 128 * 128, w // 32, dtype=inp.dtype, device="cuda")
+    amax_colwise = torch.zeros((h // 32 + 3) // 4 * 4, w, dtype=inp.dtype, device="cuda")
+    tex.mxfp8_scaling_compute_partial_amax(inp, amax_rowwise, amax_colwise, h, w, start_offset)
+    assert amax_rowwise[row, 0].item() == 3.5
+    assert amax_colwise[row // 32, 0].item() == 3.5
+
+    scale_inv_rowwise = torch.full_like(amax_rowwise, 127, dtype=torch.uint8)
+    scale_inv_colwise = torch.full_like(amax_colwise, 127, dtype=torch.uint8)
+    output_rowwise = torch.zeros(w, dtype=torch.uint8, device="cuda")
+    output_colwise = torch.zeros(w, dtype=torch.uint8, device="cuda")
+    tex.mxfp8_scaling_partial_cast(
+        inp,
+        output_rowwise,
+        output_colwise,
+        scale_inv_rowwise,
+        scale_inv_colwise,
+        h,
+        w,
+        start_offset,
+    )
+    expected = inp.to(torch.float8_e4m3fn).view(torch.uint8)
+    torch.testing.assert_close(output_rowwise, expected, atol=0, rtol=0)
+    torch.testing.assert_close(output_colwise, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
 def test_mxfp8_partial_cast_requires_columnwise_scales():
     inp = torch.randn(3, device="cuda", dtype=torch.bfloat16)
     row = torch.empty(3, device="cuda", dtype=torch.uint8)

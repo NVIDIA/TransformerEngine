@@ -57,7 +57,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   float col_amax = 0.0f;
 #pragma unroll
   for (int i = 0; i < kRowsPerTile; i++) {
-    size_t idx = r * cols + c;
+    size_t idx = static_cast<size_t>(r) * cols + c;
     float row_amax = 0.0f;
 
     if (r < rows && c < cols && idx >= start_offset && idx < end_offset) {
@@ -80,7 +80,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   }
 
   if constexpr (kWithColumnwise) {
-    amax_colwise[tile_row * amax_colwise_stride + c] = static_cast<IType>(col_amax);
+    amax_colwise[static_cast<size_t>(tile_row) * amax_colwise_stride + c] =
+        static_cast<IType>(col_amax);
   }
 
   __syncthreads();
@@ -89,7 +90,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   int c_ = threadIdx.x % (kColsPerTile / 32);  // cols in shared memory
   r = tile_row * kRowsPerTile + r_;
   c = blockIdx.x * kColsPerTile / 32 + c_;
-  amax_rowwise[r * amax_rowwise_stride + c] = static_cast<IType>(smem_amax_rowwise[r_][c_]);
+  amax_rowwise[static_cast<size_t>(r) * amax_rowwise_stride + c] =
+      static_cast<IType>(smem_amax_rowwise[r_][c_]);
 }
 
 template <typename IType, typename OType, bool kWithColumnwise>
@@ -109,7 +111,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     int c_ = threadIdx.x % (kColsPerTile / 32);  // cols in shared memory
     int r = tile_row * kRowsPerTile + r_;
     int c = blockIdx.x * kColsPerTile / 32 + c_;
-    size_t idx = r * scale_inv_rowwise_stride + c;
+    size_t idx = static_cast<size_t>(r) * scale_inv_rowwise_stride + c;
     smem_scales_rowwise[r_][c_] = ptx::exp2f_rcp<float>(scale_inv_rowwise[idx]);
   }
 
@@ -118,7 +120,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     int c_ = threadIdx.x;
     int r = tile_row;
     int c = blockIdx.x * kColsPerTile + c_;
-    size_t idx = r * scale_inv_colwise_stride + c;
+    size_t idx = static_cast<size_t>(r) * scale_inv_colwise_stride + c;
     smem_scales_colwise[c_] = ptx::exp2f_rcp<float>(scale_inv_colwise[idx]);
   }
 
@@ -135,7 +137,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
 
 #pragma unroll
   for (int i = 0; i < kRowsPerTile; i++) {
-    size_t idx = r * cols + c;
+    size_t idx = static_cast<size_t>(r) * cols + c;
 
     if (r < rows && c < cols && idx >= start_offset && idx < end_offset) {
       float inp = static_cast<float>(input_minus_offset[idx]);
