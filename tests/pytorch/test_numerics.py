@@ -3036,9 +3036,11 @@ def test_fused_wgrad_accumulation_adds_on_first_microbatch(kind, first):
 
 
 def test_fused_wgrad_shared_weight_first_microbatch():
-    """Two Linear modules on one weight, both with is_first_microbatch=True on microbatch 1.
+    """Two Linear modules on one weight, both with is_first_microbatch=True on microbatch 1
+    and False on microbatch 2.
 
-    Module B's backward runs after module A's. main_grad must hold the sum of all four wgrads.
+    Module B's backward runs after module A's. After each microbatch, main_grad must hold the
+    sum of all wgrads so far.
     """
     torch.manual_seed(1234)
     common = dict(params_dtype=_MG_DTYPE, device="cuda", fuse_wgrad_accumulation=True, bias=False)
@@ -3051,15 +3053,17 @@ def test_fused_wgrad_shared_weight_first_microbatch():
     dys = [torch.randn(_MG_TOKENS, _MG_HIDDEN, dtype=_MG_DTYPE, device="cuda") for _ in range(4)]
 
     _mg_set_main_grad([weight], 0.0)
-    for mb in range(2):
-        first = mb == 0
+    expected = torch.zeros_like(weight.main_grad)
+    for mb, first in enumerate((True, False)):
         ya = mod_a(xs[2 * mb].clone().requires_grad_(True), is_first_microbatch=first)
         yb = mod_b(xs[2 * mb + 1].clone().requires_grad_(True), is_first_microbatch=first)
         torch.autograd.backward([ya], [dys[2 * mb]])
         torch.autograd.backward([yb], [dys[2 * mb + 1]])
-
-    expected = sum(dy.float().t() @ x.float() for x, dy in zip(xs, dys))
-    torch.testing.assert_close(weight.main_grad, expected, rtol=2e-2, atol=2e-2)
+        for i in (2 * mb, 2 * mb + 1):
+            expected += dys[i].float().t() @ xs[i].float()
+        torch.testing.assert_close(
+            weight.main_grad, expected, rtol=2e-2, atol=2e-2, msg=f"microbatch {mb + 1}"
+        )
 
 
 @pytest.mark.parametrize("capture", [False, True])
