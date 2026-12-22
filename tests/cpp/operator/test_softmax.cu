@@ -245,8 +245,18 @@ void test_masked_softmax_large_negative_and_full_mask(DType dtype, size_t cols) 
     for (size_t r = 0; r < rows; ++r) {
       ref_softmax_row(ref.get() + r * cols, in_cpu + r * cols, mask_cpu + r * cols, cols, c.scale);
     }
+    softmax.to_cpu();
+    const Type *out_cpu = softmax.rowwise_cpu_dptr<Type>();
+    for (size_t i = 0; i < elements_total; ++i) {
+      ASSERT_TRUE(std::isfinite(static_cast<float>(out_cpu[i])))
+          << "Non-finite output at index " << i
+          << ", val=" << c.val << ", scale=" << c.scale
+          << ", all_masked=" << c.all_masked;
+    }
+
     auto [atol, rtol] = getTolerances(dtype);
-    compareResults("masked_softmax_large_neg", softmax, ref.get(), true, atol, rtol);
+    compareResults("masked_softmax_large_neg", softmax, ref.get(), true, atol, rtol,
+                   /*if_on_gpus=*/false);
   }
 }
 
