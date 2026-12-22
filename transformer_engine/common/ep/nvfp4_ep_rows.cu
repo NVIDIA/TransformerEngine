@@ -645,7 +645,7 @@ __global__ void __launch_bounds__(kThreads, 3)
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && FP4_TYPE_SUPPORTED
   __shared__ Groups s;
   extern __shared__ __align__(16) uint8_t dsm[];
-  uint8_t *s_codes_base = dsm;                                 // [2][128 * kMmaCodePitch]
+  uint8_t *s_codes_base = dsm;                                // [2][128 * kMmaCodePitch]
   uint8_t *s_bscale_base = s_codes_base + 2 * kMmaCodeBytes;  // [2][128][16]
   float *s_tscale_base = reinterpret_cast<float *>(s_bscale_base + 2 * kTileM * (kTileK / 16));
   // Per-token column factor (FP16), [RHT block][scale col][q][h][parity] = token 2q + 8h + parity.
@@ -847,8 +847,8 @@ __global__ void __launch_bounds__(kThreads, 3)
           Xw[r] = *reinterpret_cast<const uint2 *>(
               s_codes + x_off + ((r & 1) + 8 * (r >> 1)) * kMmaCodePitch + 64 * up);
         }
-        const uint2 hsw = *reinterpret_cast<const uint2 *>(
-            reinterpret_cast<const __half2 *>(s_hs) + ((wblk * 16 + 8 * up + gq) * 4 + q) * 2);
+        const uint2 hsw = *reinterpret_cast<const uint2 *>(reinterpret_cast<const __half2 *>(s_hs) +
+                                                           ((wblk * 16 + 8 * up + gq) * 4 + q) * 2);
         const __half2 hsA = u2h(hsw.x), hsB = u2h(hsw.y);
 #pragma unroll
         for (int hu = 0; hu < 2; ++hu) {
@@ -909,9 +909,9 @@ __global__ void __launch_bounds__(kThreads, 3)
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
             const __half2 rA = __low2half2(u2h(R[j])), rB = __high2half2(u2h(R[j]));
-            sw[j] = half2x4_to_e2m1x8(
-                h2u(__hmul2(u2h(D[j][0]), rA)), h2u(__hmul2(u2h(D[j][2]), rA)),
-                h2u(__hmul2(u2h(D[j][1]), rB)), h2u(__hmul2(u2h(D[j][3]), rB)));
+            sw[j] =
+                half2x4_to_e2m1x8(h2u(__hmul2(u2h(D[j][0]), rA)), h2u(__hmul2(u2h(D[j][2]), rA)),
+                                  h2u(__hmul2(u2h(D[j][1]), rB)), h2u(__hmul2(u2h(D[j][3]), rB)));
           }
           *reinterpret_cast<uint4 *>(s_stage + (hu ? st1 : st0) + 64 * up) =
               make_uint4(sw[0], sw[1], sw[2], sw[3]);
@@ -921,8 +921,8 @@ __global__ void __launch_bounds__(kThreads, 3)
     // The write-back of this tile happens after the next barrier (or after the loop).
     have_prev = true;
     prev_stride = g_rows / 2;
-    prev_col = col_data + (g_off * half_h + local / 2) + (c0 + 4 * rb_cpp) * prev_stride +
-               rb_ch * 16;
+    prev_col =
+        col_data + (g_off * half_h + local / 2) + (c0 + 4 * rb_cpp) * prev_stride + rb_ch * 16;
     cur_r = nxt_r;
     cur_c = nxt_c;
     nxt_r += step_r;
