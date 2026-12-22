@@ -19,39 +19,6 @@ namespace multi_tensor_l2norm {
 #define ILP 4
 #define VEC_UNROLL 4
 
-namespace {
-
-int get_l2norm_grid_cap(int output_size) {
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0) return output_size;
-  static int cached_sm_counts[64] = {0};
-  int sm_count = 0;
-  if (device < 64) {
-    sm_count = cached_sm_counts[device];
-    if (sm_count == 0) {
-      if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
-          sm_count > 0) {
-        cached_sm_counts[device] = sm_count;
-      }
-    }
-  } else {
-    cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device);
-  }
-  if (sm_count <= 0) return output_size;
-  // BLOCK_SIZE=512 allows up to 4 resident CTAs/SM on Ampere/Hopper/Blackwell/Rubin.
-  // Aligning the persistent grid cap to a full wave avoids tail-wave quantization.
-  const int wave_ctas = sm_count * 4;
-  if (output_size >= wave_ctas) {
-    return (output_size / wave_ctas) * wave_ctas;
-  }
-  if (output_size >= sm_count) {
-    return (output_size / sm_count) * sm_count;
-  }
-  return output_size;
-}
-
-}  // namespace
-
 template <typename T>
 __device__ __forceinline__ bool is_aligned(T *p) {
   return ((uint64_t)p) % (ILP * sizeof(T)) == 0;
@@ -529,7 +496,7 @@ void multi_tensor_l2norm_cuda(int chunk_size, Tensor noop_flag,
                               bool per_tensor, int max_chunks_per_tensor, cudaStream_t stream) {
   const int output_size = static_cast<int>(output.numel());
   NVTE_CHECK(output_size > 0, "multi_tensor_l2norm output scratch buffer must be non-empty");
-  const int max_grid_size = get_l2norm_grid_cap(output_size);
+  const int max_grid_size = get_multi_tensor_persistent_grid_cap(output_size);
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       tensor_lists[0][0]->dtype(), dtype,
       multi_tensor_apply_with_max_blocks<1>(
@@ -559,7 +526,7 @@ void multi_tensor_unscale_l2norm_cuda(int chunk_size, Tensor noop_flag,
                                       int max_chunks_per_tensor, cudaStream_t stream) {
   const int output_size = static_cast<int>(output.numel());
   NVTE_CHECK(output_size > 0, "multi_tensor_unscale_l2norm output scratch buffer must be non-empty");
-  const int max_grid_size = get_l2norm_grid_cap(output_size);
+  const int max_grid_size = get_multi_tensor_persistent_grid_cap(output_size);
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       tensor_lists[0][0]->dtype(), dtype,
       multi_tensor_apply_with_max_blocks<1>(
