@@ -353,12 +353,13 @@ def _find_cuda_wheel_libraries(lib_name: str, patterns: Tuple[str, ...]) -> list
         except PackageNotFoundError:
             continue
 
-        # Use only recorded package files. Do not scan arbitrary Python search paths.
-        files = tuple(file for file in wheel.files or () if file.parts[:1] == ("nvidia",))
+        # Match the full recorded directory, not a suffix of a nested path.
+        files = wheel.files or ()
         for pattern in patterns:
+            directory, filename = os.path.split(pattern)
             paths = []
             for file in files:
-                if file.match(pattern):
+                if file.parent.as_posix() == directory and file.match(filename):
                     path = wheel.locate_file(file)
                     if path.is_file():
                         paths.append(os.fspath(path))
@@ -385,6 +386,9 @@ def _load_cuda_library_from_python(lib_name: str, strict: bool = False):
         f"nvidia/{lib_name}/{library_glob}",
         f"nvidia/cuda_{lib_name}/{library_glob}",
     )
+    if lib_name == "cudart" and ext == ".so":
+        # The runtime wheel uses cuda_runtime rather than cuda_cudart.
+        patterns += ("nvidia/cuda_runtime/lib/libcudart.so.*[0-9]",)
     purelib = sysconfig.get_path("purelib")
     so_paths = []
     for pattern in patterns:

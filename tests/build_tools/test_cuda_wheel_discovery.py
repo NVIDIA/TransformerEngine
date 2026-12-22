@@ -4,10 +4,10 @@
 
 """Smoke tests for CUDA wheel discovery without requiring an installed toolkit."""
 
+import importlib.metadata
 import importlib.util
 import os
 from pathlib import Path
-import sys
 from unittest.mock import Mock, call
 
 import pytest
@@ -32,8 +32,15 @@ def _wheel_environment(tmp_path, monkeypatch):
     common = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(common)
 
-    # Constrain metadata resolution to this test's interpreter search roots.
-    monkeypatch.setattr(sys, "path", [str(overlay), str(base)])
+    # Limit wheel lookup without hiding lazy standard-library imports on Python 3.13.
+    def find_distribution(name):
+        matches = importlib.metadata.distributions(name=name, path=[str(overlay), str(base)])
+        match = next(matches, None)
+        if match is None:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return match
+
+    monkeypatch.setattr(common, "distribution", find_distribution)
     monkeypatch.setattr(common.sysconfig, "get_path", lambda name: str(overlay))
     monkeypatch.setattr(common.platform, "system", lambda: "Linux")
     load = Mock()
@@ -66,6 +73,10 @@ def _install(root, dist_name, files):
                 "nvidia/cu13/cudnn/lib/libcudnn_graph.so.9",
             ),
         ),
+        ("cudart", "nvidia-cuda-runtime-cu12", ("nvidia/cuda_runtime/lib/libcudart.so.12",)),
+        ("cudart", "nvidia-cuda-runtime", ("nvidia/cu13/lib/libcudart.so.13",)),
+        ("nvrtc", "nvidia-cuda-nvrtc", ("nvidia/cu13/lib/libnvrtc.so.13",)),
+        ("cublas", "nvidia-cublas-cu12", ("nvidia/cublas/lib/libcublas.so.12",)),
         ("curand", "nvidia-curand", ("nvidia/cu13/lib/libcurand.so.10",)),
         ("nvrtc", "nvidia-cuda-nvrtc-cu12", ("nvidia/cuda_nvrtc/lib/libnvrtc.so.12",)),
     ],
@@ -144,3 +155,30 @@ def test_missing_recorded_files_do_not_mask_next_installed_wheel(wheel_environme
     found, handles = common._load_cuda_library_from_python("curand", strict=True)
     assert found and len(handles) == 1
     load.assert_called_once_with(os.fspath(base / fallback), mode=common.ctypes.RTLD_GLOBAL)
+
+
+def test_runtime_in_purelib_precedes_external_wheel(wheel_environment):
+    """Prefer a local runtime over a runtime in a separate distribution."""
+    common, overlay, base, load = wheel_environment
+    runtime = overlay / "nvidia/cuda_runtime/lib/libcudart.so.12"
+    runtime.parent.mkdir(parents=True)
+    runtime.touch()
+    _install(base, "nvidia-cuda-runtime", ("nvidia/cu13/lib/libcudart.so.13",))
+
+    common._load_cuda_library_from_python("cudart", strict=True)
+    load.assert_called_once_with(os.fspath(runtime), mode=common.ctypes.RTLD_GLOBAL)
+
+
+def test_runtime_ignores_unrelated_files(wheel_environment):
+    """Only load the runtime from the recorded package layout."""
+    common, _, base, load = wheel_environment
+    runtime = "nvidia/cuda_runtime/lib/libcudart.so.12"
+    files = (
+        runtime,
+        "nvidia/cuda_runtime/lib/libother.so.12",
+        "nvidia/cuda_runtime/lib/libcudart.so",
+        "nvidia/backup/nvidia/cuda_runtime/lib/libcudart.so.12",
+    )
+    _install(base, "nvidia-cuda-runtime-cu12", files)
+    common._load_cuda_library_from_python("cudart", strict=True)
+    load.assert_called_once_with(os.fspath(base / runtime), mode=common.ctypes.RTLD_GLOBAL)
