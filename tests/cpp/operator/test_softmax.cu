@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -24,12 +25,18 @@ namespace {
 
 template <typename Type>
 void ref_softmax_row(Type *out, const Type *in, const uint8_t *mask, int cols, float scale) {
-  float max_value = -10000.0f;
+  float max_value = -std::numeric_limits<float>::infinity();
   bool has_unmasked = false;
   for (int j = 0; j < cols; ++j) {
     if (mask != nullptr && mask[j] == 1) continue;
     max_value = std::max(max_value, static_cast<float>(in[j]) * scale);
     has_unmasked = true;
+  }
+  if (!has_unmasked) {
+    for (int j = 0; j < cols; ++j) {
+      out[j] = static_cast<Type>(0.0f);
+    }
+    return;
   }
   float sum = 0.0f;
   for (int j = 0; j < cols; ++j) {
@@ -37,7 +44,7 @@ void ref_softmax_row(Type *out, const Type *in, const uint8_t *mask, int cols, f
       out[j] = static_cast<Type>(0.0f);
       continue;
     }
-    const float val = has_unmasked ? std::exp(static_cast<float>(in[j]) * scale - max_value) : 0.0f;
+    const float val = std::exp(static_cast<float>(in[j]) * scale - max_value);
     sum += val;
     out[j] = static_cast<Type>(val);
   }
@@ -195,6 +202,64 @@ void test_upper_softmax(DType dtype, size_t seq) {
   compareResults("upper_softmax_bwd", grad_out, ref_grad.get(), true, atol, rtol);
 }
 
+template <typename Type>
+void test_masked_softmax_large_negative_and_full_mask(DType dtype, size_t cols) {
+  using namespace test;
+  constexpr size_t batches = 1;
+  constexpr size_t heads = 1;
+  constexpr size_t rows = 16;
+  const size_t elements_total = batches * heads * rows * cols;
+  Tensor input("input", std::vector<size_t>{batches, heads, rows, cols}, dtype);
+  Tensor mask("mask", std::vector<size_t>{1, 1, rows, cols}, DType::kByte);
+  Tensor softmax("softmax", std::vector<size_t>{batches, heads, rows, cols}, dtype);
+
+  // Exercise exact -9999 (-101 * 99), -10000 (-100 * 100), -12000 (-120 * 100),
+  // and fully masked rows across both FP16 and BF16.
+  struct Case {
+    float val;
+    float scale;
+    bool all_masked;
+  };
+  const Case cases[] = {
+      {-101.0f, 99.0f, false},
+      {-100.0f, 100.0f, false},
+      {-120.0f, 100.0f, false},
+      {1.0f, 1.0f, true},
+  };
+  for (const auto &c : cases) {
+    Type *in_cpu = input.rowwise_cpu_dptr<Type>();
+    uint8_t *mask_cpu = mask.rowwise_cpu_dptr<uint8_t>();
+    for (size_t r = 0; r < rows; ++r) {
+      for (size_t j = 0; j < cols; ++j) {
+        in_cpu[r * cols + j] = static_cast<Type>(c.val);
+        mask_cpu[r * cols + j] = (c.all_masked || j >= cols / 2) ? 1 : 0;
+      }
+    }
+    input.from_cpu();
+    mask.from_cpu();
+    nvte_scaled_masked_softmax_forward(input.data(), mask.data(), softmax.data(), c.scale, 0);
+    cudaDeviceSynchronize();
+    ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+
+    std::unique_ptr<Type[]> ref = std::make_unique<Type[]>(elements_total);
+    for (size_t r = 0; r < rows; ++r) {
+      ref_softmax_row(ref.get() + r * cols, in_cpu + r * cols, mask_cpu + r * cols, cols, c.scale);
+    }
+    softmax.to_cpu();
+    const Type *out_cpu = softmax.rowwise_cpu_dptr<Type>();
+    for (size_t i = 0; i < elements_total; ++i) {
+      ASSERT_TRUE(std::isfinite(static_cast<float>(out_cpu[i])))
+          << "Non-finite output at index " << i
+          << ", val=" << c.val << ", scale=" << c.scale
+          << ", all_masked=" << c.all_masked;
+    }
+
+    auto [atol, rtol] = getTolerances(dtype);
+    compareResults("masked_softmax_large_neg", softmax, ref.get(), true, atol, rtol,
+                   /*if_on_gpus=*/false);
+  }
+}
+
 }  // namespace
 
 // Dispatch a 16-bit float dtype to a templated test body. Mirrors
@@ -225,6 +290,11 @@ TEST_P(SoftmaxApiTestSuite, ScaledSoftmax) {
 TEST_P(SoftmaxApiTestSuite, MaskedSoftmax) {
   const auto [dtype, cols] = GetParam();
   SOFTMAX_TEST_DISPATCH_16BIT(dtype, test_masked_softmax, cols);
+}
+
+TEST_P(SoftmaxApiTestSuite, MaskedSoftmaxLargeNegativeAndFullMask) {
+  const auto [dtype, cols] = GetParam();
+  SOFTMAX_TEST_DISPATCH_16BIT(dtype, test_masked_softmax_large_negative_and_full_mask, cols);
 }
 
 TEST_P(SoftmaxApiTestSuite, UpperTriangularSoftmax) {
