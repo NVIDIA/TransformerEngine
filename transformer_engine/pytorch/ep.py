@@ -430,6 +430,9 @@ def is_symm_backed(t: torch.Tensor) -> bool:
 class EpBuffer:
     """Per-microbatch EP layer state: handle_mem, tokens_per_expert, and shape/dtype config.
 
+    Set ``host_expert_counts=True`` for eager, unquantized BF16 callers that need a
+    host split list. Counts are then returned in pinned CPU memory and can be read
+    immediately after ep_dispatch or ep_prepare. By default they stay on the device.
     Use one EpBuffer per concurrently-in-flight call (e.g. per PP-1F1B microbatch).
     ``alignment`` defaults to 256 tokens per expert to support grouped MLP
     fusion. ``recv_capacity_per_rank`` must accommodate the padded token counts.
@@ -467,6 +470,8 @@ class EpBuffer:
         device: Optional[torch.device] = None,
         dispatch_fwd_quant_recipe: Optional["Recipe"] = None,
         combine_bwd_quant_recipe: Optional["Recipe"] = None,
+        *,
+        host_expert_counts: bool = False,
     ) -> None:
         if not _BOOTSTRAPPED:
             raise RuntimeError("EpBuffer requires ep_bootstrap() to be called first.")
@@ -503,10 +508,23 @@ class EpBuffer:
         self.dispatch_fwd_quant_recipe = dispatch_fwd_quant_recipe
         self.combine_bwd_quant_recipe = combine_bwd_quant_recipe
 
+        if host_expert_counts and not (
+            self.eager
+            and payload_dtype == torch.bfloat16
+            and dispatch_fwd_quant_recipe is None
+            and combine_bwd_quant_recipe is None
+        ):
+            raise ValueError("Host expert counts require eager, unquantized BF16 dispatch")
+
         size_bytes = tex.ep_handle_mem_size(self.top_k, self.alignment)
         self.handle_mem = torch.empty(int(size_bytes), dtype=torch.uint8, device=device)
+        # Prepare can write the splits directly to pinned memory. The eager dispatch
+        # wait for total_recv_tokens also makes these stores visible to the host.
         self.tokens_per_expert = torch.empty(
-            self.num_local_experts, dtype=torch.int64, device=device
+            self.num_local_experts,
+            dtype=torch.int64,
+            device="cpu" if host_expert_counts else device,
+            pin_memory=host_expert_counts,
         )
         self.num_local_tokens = self.max_tokens_per_rank
         # Persistent tensor; keep resident if activation CPU offloading is on.
@@ -724,7 +742,8 @@ def _(*_args, **_kw):
 def ep_prepare(buffer: "EpBuffer", topk_idx: torch.Tensor) -> torch.Tensor:
     """Compute the routing plan; fills ``buffer.handle_mem`` and returns
     ``buffer.tokens_per_expert`` (int64, shape [num_local_experts]). topk_idx must
-    be int32 or int64.
+    be int32 or int64. With host_expert_counts enabled, this call waits for the
+    current stream so the returned CPU counts are ready to read.
 
     Also fills ``buffer.total_recv_tokens`` (int64 [1]; pinned host in eager mode,
     device otherwise) with the per-step recv total; graph mode reads it device-side
@@ -739,6 +758,9 @@ def ep_prepare(buffer: "EpBuffer", topk_idx: torch.Tensor) -> torch.Tensor:
         buffer.alignment,
         buffer.total_recv_tokens,
     )
+    # Standalone prepare skips the receive-sizing wait in eager ep_dispatch.
+    if buffer.tokens_per_expert.is_cpu:
+        torch.cuda.current_stream().synchronize()
     return buffer.tokens_per_expert
 
 

@@ -425,7 +425,7 @@ class _EpTestCase(unittest.TestCase):
             combine_chunk_hidden=COMBINE_CHUNK_HIDDEN,
         )
 
-    def _make_buffer_from_config(self, config):
+    def _make_buffer_from_config(self, config, *, host_expert_counts=False):
         """Build the NCCL EP buffer that a config describes, recipes included."""
         return EpBuffer(
             top_k=config.top_k,
@@ -437,6 +437,7 @@ class _EpTestCase(unittest.TestCase):
             payload_dtype=config.payload_dtype,
             dispatch_fwd_quant_recipe=config.dispatch_fwd_quant_recipe,
             combine_bwd_quant_recipe=config.combine_bwd_quant_recipe,
+            host_expert_counts=host_expert_counts,
         )
 
     def _make_buffer(
@@ -541,6 +542,37 @@ class TestEP(_EpTestCase):
         total = torch.tensor([local], dtype=torch.int64, device=self.cfg.device)
         dist.all_reduce(total, op=dist.ReduceOp.SUM, group=self.ep_group)
         self.assertEqual(int(total.item()), self.cfg.world_size * TOKENS_PER_RANK * TOP_K)
+
+    @_eager_test_include
+    def test_host_expert_counts(self):
+        """Read pinned counts before any later operation can synchronize the stream."""
+        if not EAGER:
+            with self.assertRaisesRegex(ValueError, "require eager"):
+                self._make_buffer_from_config(self._make_config(), host_expert_counts=True)
+            return
+
+        for recipe in ("dispatch_fwd_quant_recipe", "combine_bwd_quant_recipe"):
+            config = self._make_config(**{recipe: MXFP8BlockScaling()})
+            with self.assertRaisesRegex(ValueError, "unquantized BF16"):
+                self._make_buffer_from_config(config, host_expert_counts=True)
+
+        host_buf = self._make_buffer_from_config(self._make_config(), host_expert_counts=True)
+        device_buf = self._make_buffer()
+        indices, tokens, weights = _make_identity_inputs(self.cfg.rank, self.cfg.ep_size)
+        masked = indices.clone()
+        masked[::2] = -1
+        for routes in (indices, masked, torch.full_like(indices, -1), indices):
+            expected = ep_prepare(device_buf, routes).tolist()
+            host_buf.tokens_per_expert.fill_(-1)
+            self.assertEqual(ep_prepare(host_buf, routes).tolist(), expected)
+            _, _, device_counts = ep_dispatch(device_buf, tokens, routes, weights)
+            host_buf.tokens_per_expert.fill_(-1)
+            recv, _, host_counts = ep_dispatch(host_buf, tokens, routes, weights)
+            actual = host_counts.tolist()
+            self.assertTrue(host_counts.is_pinned())
+            self.assertTrue(device_counts.is_cuda)
+            self.assertEqual(actual, device_counts.tolist())
+            self.assertEqual(sum(actual), recv.size(0))
 
     @_eager_test_include
     def test_eager_recv_sizing(self):
