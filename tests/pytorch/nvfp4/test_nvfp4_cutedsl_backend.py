@@ -511,7 +511,16 @@ def test_rht_many_waves_use_cuda(direction, swizzled_scales, stochastic_rounding
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
         quantize(quantizer, x)
     names = [event.name for event in prof.events()]
-    assert any("NVFP4QuantizeRHTGeneralG2SKernel" in name for name in names) == cutedsl
+    # Any of the CuTeDSL RHT cast kernels (NVFP4QuantizeRHT*Kernel); the amax kernel does not match.
+    assert any("NVFP4QuantizeRHT" in name for name in names) == cutedsl
+    # GEMM-swizzled scales at many waves take the bidimensional kernel; compact scales take the
+    # general kernel.
+    kernel = (
+        "NVFP4QuantizeRHTBidimensionalG2SKernel"
+        if swizzled_scales
+        else "NVFP4QuantizeRHTGeneralG2SKernel"
+    )
+    assert any(kernel in name for name in names) == cutedsl
     assert any("row_col_rht_gemm_device" in name for name in names) != cutedsl
 
 

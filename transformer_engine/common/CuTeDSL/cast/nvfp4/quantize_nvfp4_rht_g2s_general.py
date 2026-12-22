@@ -12,6 +12,9 @@ CTAs take the tiles of CTAs that have not launched yet through cluster launch co
 SMs that run faster take more tiles. Every warp quantizes eight tile rows and owns 16 tile
 columns of the columnwise direction, whose RHT is a warp MMA (m16n8k16, twice per 16x16 block)
 from a zero accumulator, rounded to BF16 as the CUDA kernel does.
+
+Calls that round to nearest, return both directions with GEMM-swizzled scales and have enough
+tiles (eligible_to_dispatch of its kernel) take quantize_nvfp4_rht_g2s_bidim instead.
 """
 
 from typing import Optional
@@ -137,6 +140,11 @@ class NVFP4QuantizeRHTGeneralG2SKernel:
         if cfg.RETURN_ROWWISE:
             other_bytes += self.TABLE * 4
             stage_bytes += self.TILE_M * self.ROW_SCALE_PITCH
+        return self.stages_that_fit(stage_bytes, other_bytes)
+
+    def stages_that_fit(self, stage_bytes: int, other_bytes: int) -> int:
+        """Stages of stage_bytes each that fit beside other_bytes of the CTA's other shared memory
+        in an SM's share for CTAS_PER_SM CTAs, at least two and at most three."""
         # The capacity is what one CTA may allocate: the SM's shared memory less the 1 KB that
         # the driver reserves for every resident CTA.
         reserved = 1024
@@ -545,7 +553,7 @@ class NVFP4QuantizeRHTGeneralG2SKernel:
         cfg = self.cfg
         mbar = tma[3]
         _, gS_row, _, gS_col = outs
-        _, _, sRowSc, sColSc = smem_tensors
+        sX, _, sRowSc, sColSc = smem_tensors
         sTile = claims[0]
 
         # The previous tile's barrier released the stage before this one, so the tile
@@ -560,7 +568,9 @@ class NVFP4QuantizeRHTGeneralG2SKernel:
         if cutlass.const_expr(cfg.RETURN_TRANSPOSE):
             self.colwise_pass(outs, consts, smem_tensors, tm, tn, stage, tidx, warp_idx, lane)
         else:
-            self.rowwise_pass(outs, consts, smem_tensors, tm, tn, stage, tidx)
+            self.rowwise_pass(
+                outs, consts, sX[None, None, stage], sRowSc[None, None, stage], tm, tn, tidx
+            )
 
         # Every thread arrives after its last shared-memory access of the tile; the barrier
         # completes once the next stage has landed too. The first stage's barrier is a phase
@@ -606,21 +616,28 @@ class NVFP4QuantizeRHTGeneralG2SKernel:
 
     @cute.jit
     def rowwise_pass(
-        self, outs, consts, smem_tensors, tm: Int32, tn: Int32, stage: cutlass.Constexpr[int], tidx
+        self,
+        outs,
+        consts,
+        sX_tile: cute.Tensor,
+        sRowSc_tile: cute.Tensor,
+        tm: Int32,
+        tn: Int32,
+        tidx,
     ):
-        """Quantize the tile's rows: a thread takes two blocks (32 contiguous elements) of one
-        row, at the place of the rowwise thread layout, and stores their output to the rowwise
-        output and their scale bytes to the stage's staged row scales."""
+        """Quantize the tile's rows from sX_tile, the stage's x tile: a thread takes two blocks
+        (32 contiguous elements) of one row, at the place of the rowwise thread layout, and stores
+        their output to the rowwise output and their scale bytes to sRowSc_tile, the stage's
+        staged row scales."""
         S_enc_div6, _, table, _, _, philox, cX = consts
         gO_row = outs[0]
-        sX, _, sRowSc, _ = smem_tensors
         thr = self.rowwise_thr_layout()
         tiler, tv_x = cute.make_layout_tv(thr, row_major((1, 2 * BLOCK)))
         _, tv_words = cute.make_layout_tv(thr, row_major((1, 4)))
         _, tv_scales = cute.make_layout_tv(thr, row_major((1, 2)))
 
         rX = cute.make_rmem_tensor(2 * BLOCK, BFloat16)
-        cute.autovec_copy(cute.composition(sX[None, None, stage], tv_x)[tidx, None], rX)
+        cute.autovec_copy(cute.composition(sX_tile, tv_x)[tidx, None], rX)
         rbits = [None, None]
         if cutlass.const_expr(self.cfg.USE_STOCHASTIC_ROUNDING):
             row, col = cute.composition(cute.local_tile(cX, tiler, (tm, tn)), tv_x)[tidx, 0]
@@ -630,7 +647,7 @@ class NVFP4QuantizeRHTGeneralG2SKernel:
         out, codes = self.quantize_blocks(rX, S_enc_div6, table, rbits)
         gO_tile = cute.local_tile(gO_row, (self.TILE_M, self.TILE_N // 8), (tm, tn))
         self.store_global(out, cute.composition(gO_tile, tv_words)[tidx, None])
-        cute.autovec_copy(codes, cute.composition(sRowSc[None, None, stage], tv_scales)[tidx, None])
+        cute.autovec_copy(codes, cute.composition(sRowSc_tile, tv_scales)[tidx, None])
 
     @cute.jit
     def colwise_pass(
@@ -652,7 +669,7 @@ class NVFP4QuantizeRHTGeneralG2SKernel:
         cfg = self.cfg
         _, _, gO_col, gS_col = outs
         _, S_enc_div6, _, table, rB, philox, cX = consts
-        sX, sR, _, sColSc = smem_tensors
+        sX, sR, sRowSc, sColSc = smem_tensors
         tiled_mma = self.rht_mma()
         thr_mma = tiled_mma.get_slice(lane)
         ldsm = cute.make_tiled_copy_A(
@@ -695,7 +712,7 @@ class NVFP4QuantizeRHTGeneralG2SKernel:
             rD.store(tCrD.load().to(BFloat16))
             cute.copy(stsm, stsm.retile(rD), stsm.partition_D(sD))
             if cutlass.const_expr(g == 1 and cfg.RETURN_ROWWISE):
-                self.rowwise_pass(outs, consts, smem_tensors, tm, tn, stage, tidx)
+                self.rowwise_pass(outs, consts, sX_tile, sRowSc[None, None, stage], tm, tn, tidx)
         cute.arch.sync_warp()
 
         thr = self.colwise_thr_layout()
@@ -787,9 +804,52 @@ def gemm_swizzled_scale_words(scales: cute.Tensor) -> cute.Tensor:
     )
 
 
+class NVFP4QuantizeRHTEntry:
+    """Select the RHT cast fusion kernel from the configuration and the runtime shapes."""
+
+    def __init__(self, cfg: NVFP4QuantizeConfig):
+        # pylint: disable-next=import-outside-toplevel
+        from .quantize_nvfp4_rht_g2s_bidim import NVFP4QuantizeRHTBidimensionalG2SKernel
+
+        self.cfg = cfg
+        # The general kernel handles every config; the specialized ones, in dispatch priority order,
+        # take the calls they are eligible for.
+        self.general_kernel = NVFP4QuantizeRHTGeneralG2SKernel(cfg)
+        self.specialized_kernels = [
+            kernel_cls(cfg)
+            for kernel_cls in (NVFP4QuantizeRHTBidimensionalG2SKernel,)
+            if kernel_cls.supports(cfg)
+        ]
+
+    @cute.jit
+    def __call__(
+        self,
+        mX: cute.Tensor,
+        mO_row: Optional[cute.Tensor],
+        mS_row: Optional[cute.Tensor],
+        mO_col: Optional[cute.Tensor],
+        mS_col: Optional[cute.Tensor],
+        mAmaxRow: Optional[cute.Tensor],
+        mAmaxCol: Optional[cute.Tensor],
+        mRHT: cute.Tensor,
+        mRngState: Optional[cute.Tensor],
+        stream: CUstream,
+    ):
+        """Host entrypoint: the arguments of NVFP4QuantizeRHTGeneralG2SKernel.__call__."""
+        args = (mX, mO_row, mS_row, mO_col, mS_col, mAmaxRow, mAmaxCol, mRHT, mRngState, stream)
+        dispatched_to_specialized = False
+        for kernel in self.specialized_kernels:
+            if not dispatched_to_specialized:
+                if kernel.eligible_to_dispatch(self.cfg, mX, mO_row, mS_row, mO_col, mS_col):
+                    dispatched_to_specialized = True
+                    kernel(*args)
+        if not dispatched_to_specialized:
+            self.general_kernel(*args)
+
+
 def _compile(cfg: NVFP4QuantizeConfig):
-    """cute.compile the kernel for cfg against fake tensors, which fix the tvm-ffi ABI of
-    NVFP4QuantizeRHTGeneralG2SKernel.__call__."""
+    """cute.compile the RHT cast fusion entry for cfg against fake tensors, which fix the tvm-ffi
+    ABI of NVFP4QuantizeRHTGeneralG2SKernel.__call__."""
 
     def gmem(dtype, shape, align):
         return cute.runtime.make_fake_compact_tensor(
@@ -816,7 +876,7 @@ def _compile(cfg: NVFP4QuantizeConfig):
     row = cfg.RETURN_ROWWISE
     col = cfg.RETURN_TRANSPOSE
     return cute.compile(
-        K(cfg),
+        NVFP4QuantizeRHTEntry(cfg),
         gmem(BFloat16, (rows, cols), 16),  # mX
         gmem(Float4E2M1FN, (rows, cols), 16) if row else None,  # mO_row
         gmem(Float8E4M3FN, row_scales, 16) if row else None,  # mS_row

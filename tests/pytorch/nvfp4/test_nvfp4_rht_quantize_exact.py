@@ -24,6 +24,29 @@ import torch
 recipe_available, reason_for_no_recipe = te.is_nvfp4_available(return_reason=True)
 
 
+# The edges of the tile walk of the CuTeDSL RHT cast with both outputs, as (64x128 tiles per SM,
+# tiles more): one tile more than the general kernel's resident CTAs (target_ctas_per_sm, three
+# with both outputs), one more than the bidimensional kernel's RN_MIN_TILES_PER_SM tiles per SM,
+# twice the resident CTAs, and one tile more.
+RHT_CAST_WALK_EDGES = {
+    "walk-3-tiles-per-sm-plus-1": (3, 1),
+    "walk-4-tiles-per-sm-plus-1": (4, 1),
+    "walk-6-tiles-per-sm": (6, 0),
+    "walk-6-tiles-per-sm-plus-1": (6, 1),
+}
+
+
+def rht_cast_walk_edges():
+    """The shapes of RHT_CAST_WALK_EDGES on this GPU, with IDs that do not depend on its SMs."""
+    if not torch.cuda.is_available():
+        return []
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    return [
+        pytest.param(64 * (per_sm * sms + more), 128, id=edge)
+        for edge, (per_sm, more) in RHT_CAST_WALK_EDGES.items()
+    ]
+
+
 def unpack_fp4(x: torch.Tensor) -> torch.Tensor:
     repeated = x.repeat_interleave(2, dim=1)
     repeated[:, 0::2] &= 0x0F
@@ -255,13 +278,14 @@ def check_quantization_nvfp4_versus_reference(
         (3584, 8192),
         (4096, 16384),
         (14336, 16384),
-        # Tiles of the CuTeDSL RHT kernels (64x128): one, a few, and 65 rows of them (a partial
-        # last group of the cast's tile walk)
+        # Tiles of the CuTeDSL RHT kernels (64x128): one, a few, 65 rows of them (a partial last
+        # group of the cast's tile walk), and the edges of the walk with both outputs
         (64, 128),
         (192, 384),
         (448, 1280),
         (4096, 7168),
         (4160, 7168),
+        *rht_cast_walk_edges(),
         # Less than one tile, three rows of tiles, and not a multiple of the tile in either dim
         (16, 16),
         (48, 80),
