@@ -344,6 +344,29 @@ def _nvidia_cudart_include_dir(cuda_major_version: int) -> str:
     return ""
 
 
+def _find_cuda_wheel_libraries(lib_name: str, patterns: Tuple[str, ...]) -> list[str]:
+    """Find an installed NVIDIA wheel's recorded libraries outside purelib."""
+    package_component = {"cudart": "cuda-runtime", "nvrtc": "cuda-nvrtc"}.get(lib_name, lib_name)
+    for suffix in ("", "-cu13", "-cu12"):
+        try:
+            wheel = distribution(f"nvidia-{package_component}{suffix}")
+        except PackageNotFoundError:
+            continue
+
+        # Use only recorded package files. Do not scan arbitrary Python search paths.
+        files = tuple(file for file in wheel.files or () if file.parts[:1] == ("nvidia",))
+        for pattern in patterns:
+            paths = []
+            for file in files:
+                if file.match(pattern):
+                    path = wheel.locate_file(file)
+                    if path.is_file():
+                        paths.append(os.fspath(path))
+            if paths:
+                return paths
+    return []
+
+
 @functools.lru_cache(maxsize=None)
 def _load_cuda_library_from_python(lib_name: str, strict: bool = False):
     """
@@ -354,38 +377,29 @@ def _load_cuda_library_from_python(lib_name: str, strict: bool = False):
     """
 
     ext = _get_sys_extension()
-    nvidia_dir = os.path.join(sysconfig.get_path("purelib"), "nvidia")
+    library_glob = f"lib/lib*{ext}.*[0-9]"
+    # Preserve layout priority for existing installs.
+    patterns = (
+        f"nvidia/cu13/{lib_name}/{library_glob}",
+        f"nvidia/cu13/lib/lib{lib_name}*{ext}.*[0-9]",
+        f"nvidia/{lib_name}/{library_glob}",
+        f"nvidia/cuda_{lib_name}/{library_glob}",
+    )
+    purelib = sysconfig.get_path("purelib")
+    so_paths = []
+    for pattern in patterns:
+        so_paths = glob.glob(os.path.join(purelib, pattern))
+        if so_paths:
+            break
+    if not so_paths and ext == ".so":
+        # For example, uv can run a Python environment with a separate dependency overlay.
+        so_paths = _find_cuda_wheel_libraries(lib_name, patterns)
 
-    # PyPI packages provided by nvidia libs exist
-    # in 4 possible locations inside `nvidia`.
-    # Check by order of priority.
-    path_found = False
-    if os.path.isdir(os.path.join(nvidia_dir, "cu13", lib_name)):
-        so_paths = glob.glob(os.path.join(nvidia_dir, "cu13", lib_name, f"lib/lib*{ext}.*[0-9]"))
-        path_found = len(so_paths) > 0
-
-    if not path_found and os.path.isdir(os.path.join(nvidia_dir, "cu13")):
-        so_paths = glob.glob(os.path.join(nvidia_dir, "cu13", f"lib/lib{lib_name}*{ext}.*[0-9]"))
-        path_found = len(so_paths) > 0
-
-    if not path_found and os.path.isdir(os.path.join(nvidia_dir, lib_name)):
-        so_paths = glob.glob(os.path.join(nvidia_dir, lib_name, f"lib/lib*{ext}.*[0-9]"))
-        path_found = len(so_paths) > 0
-
-    if not path_found:
-        so_paths = glob.glob(os.path.join(nvidia_dir, f"cuda_{lib_name}", f"lib/lib*{ext}.*[0-9]"))
-        path_found = len(so_paths) > 0
-
-    ctypes_handles = []
-
-    if path_found:
-        for so_path in so_paths:
-            ctypes_handles.append(ctypes.CDLL(so_path, mode=ctypes.RTLD_GLOBAL))
-
-    if strict and not path_found:
+    if strict and not so_paths:
         raise RuntimeError(f"{lib_name} shared object not found.")
 
-    return path_found, ctypes_handles
+    ctypes_handles = [ctypes.CDLL(so_path, mode=ctypes.RTLD_GLOBAL) for so_path in so_paths]
+    return bool(so_paths), ctypes_handles
 
 
 @functools.lru_cache(maxsize=None)
