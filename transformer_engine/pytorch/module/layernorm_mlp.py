@@ -61,12 +61,7 @@ from ..distributed import (
     _get_cuda_rng_state,
     _set_cuda_rng_state,
 )
-from ..constants import (
-    FP8BwdTensorIdx,
-    FP8FwdTensorIdx,
-    MAIN_GRAD_ZEROED_BY_OWNER,
-    dist_group_type,
-)
+from ..constants import FP8BwdTensorIdx, FP8FwdTensorIdx, dist_group_type
 from ..jit import no_torch_dynamo
 from ..graph import is_graph_capturing
 from ..tensor.float8_tensor import Float8Tensor
@@ -371,8 +366,6 @@ class LayerNormMLPBwdArgs:
     fc2_weight_ref: Optional[Any] = None
     fc1_weight_overwrites_main_grad: bool = False
     fc2_weight_overwrites_main_grad: bool = False
-    fc1_weight_main_grad_zeroed_by_owner: bool = False
-    fc2_weight_main_grad_zeroed_by_owner: bool = False
     fc1_main_grad_func: Optional[Callable[[], torch.Tensor]] = None
     fc2_main_grad_func: Optional[Callable[[], torch.Tensor]] = None
 
@@ -1185,12 +1178,6 @@ def _layernorm_mlp_setup_ctx(
         bwd_args.fc2_weight_ref = weakref.ref(fc2_weight) if fc2_weight_requires_grad else None
         bwd_args.fc1_weight_overwrites_main_grad = getattr(fc1_weight, "overwrite_main_grad", False)
         bwd_args.fc2_weight_overwrites_main_grad = getattr(fc2_weight, "overwrite_main_grad", False)
-        bwd_args.fc1_weight_main_grad_zeroed_by_owner = getattr(
-            fc1_weight, MAIN_GRAD_ZEROED_BY_OWNER, False
-        )
-        bwd_args.fc2_weight_main_grad_zeroed_by_owner = getattr(
-            fc2_weight, MAIN_GRAD_ZEROED_BY_OWNER, False
-        )
         # MCore FSDP creates main_grad lazily before backward, so don't touch it here
         if hasattr(fc1_weight, "__fsdp_param__") and hasattr(fc2_weight, "__fsdp_param__"):
             bwd_args.fc1_main_grad_func = (
@@ -1437,19 +1424,9 @@ def _layernorm_mlp_backward_impl(
             ln_out_total = ln_out
 
         # Check whether to output wgrad GEMM directly into main grad
-        if args.is_first_microbatch is not None:
-            accumulate_wgrad_into_param_main_grad = (
-                args.fuse_wgrad_accumulation and not args.is_first_microbatch
-            )
-        else:
-            accumulate_wgrad_into_param_main_grad = args.fuse_wgrad_accumulation
-        # The owner of main_grad sets it to zero before each step: always accumulate.
-        fc1_accumulate_wgrad_into_param_main_grad = accumulate_wgrad_into_param_main_grad or (
-            args.fuse_wgrad_accumulation and args.fc1_weight_main_grad_zeroed_by_owner
-        )
-        fc2_accumulate_wgrad_into_param_main_grad = accumulate_wgrad_into_param_main_grad or (
-            args.fuse_wgrad_accumulation and args.fc2_weight_main_grad_zeroed_by_owner
-        )
+        # Always add into main_grad: its owner sets it to zero at the start of each step.
+        # is_first_microbatch only controls the weight cache.
+        accumulate_wgrad_into_param_main_grad = args.fuse_wgrad_accumulation
 
         # --------------------------------------------------
         # FC2 DGRAD
@@ -1633,7 +1610,7 @@ def _layernorm_mlp_backward_impl(
                 ),
                 "quantization_params": args.fc2_grad_weight_quantizer,  # wgrad in high precision
                 "accumulate": (
-                    fc2_accumulate_wgrad_into_param_main_grad
+                    accumulate_wgrad_into_param_main_grad
                     if not args.fc2_weight_overwrites_main_grad
                     else False
                 ),
@@ -1924,7 +1901,7 @@ def _layernorm_mlp_backward_impl(
                 ),
                 "quantization_params": args.fc1_grad_weight_quantizer,
                 "accumulate": (
-                    fc1_accumulate_wgrad_into_param_main_grad
+                    accumulate_wgrad_into_param_main_grad
                     if not args.fc1_weight_overwrites_main_grad
                     else False
                 ),
@@ -2683,10 +2660,9 @@ class LayerNormMLP(TransformerEngineBaseModule):
                              size to accumulate gradients in. This argument along with
                              weight tensor having attribute ``'overwrite_main_grad'`` set to True
                              will overwrite ``main_grad`` instead of accumulating.
-                             A weight with attribute ``main_grad_zeroed_by_owner`` set to True
-                             (the owner of ``main_grad`` sets it to zero before each step) always
-                             accumulates into ``main_grad``, also when ``is_first_microbatch=True``.
-                             This lets more than one module use one weight.
+                             Otherwise the weight gradient is always added into ``main_grad``,
+                             also when ``is_first_microbatch=True``. The caller must set
+                             ``main_grad`` to zero at the start of each step.
     return_bias : bool, default = False
                  when set to ``True``, this module will not apply the additive bias for FC2, but
                  instead return the bias value during the forward pass together with the
@@ -3058,9 +3034,10 @@ class LayerNormMLP(TransformerEngineBaseModule):
                                ``quantized_model_init``) with MXFP8 or NVFP4 scales, it allows
                                caching of the GEMM-swizzled scales. After such weights are
                                updated in place, the next call must pass ``True``.
-                             * it also allows skipping gradient accumulation during the
-                               first microbatch (since it is the first gradient being
-                               produced); not for a weight with ``main_grad_zeroed_by_owner=True``
+
+                             It does not change how the weight gradient is written: with
+                             ``fuse_wgrad_accumulation=True`` the weight gradient is always
+                             added into ``main_grad``.
 
                              With ``torch.compile`` and ``mode="reduce-overhead"``, call
                              ``torch.compiler.cudagraph_mark_step_begin()`` once before

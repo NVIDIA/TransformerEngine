@@ -12,14 +12,6 @@ import transformer_engine_torch as tex
 from .dtype import DType
 
 
-# Name of an optional weight attribute. The owner of a weight's ``main_grad`` sets it to
-# ``True`` when it sets ``main_grad`` to zero before each step. With fused weight-gradient
-# accumulation, a module then always adds its weight gradient into ``main_grad``, also when
-# ``is_first_microbatch=True``. ``is_first_microbatch`` then only controls the weight cache.
-# This lets more than one module use one weight. ``overwrite_main_grad=True`` takes precedence.
-MAIN_GRAD_ZEROED_BY_OWNER = "main_grad_zeroed_by_owner"
-
-
 class CPLoadBalancingStrategy(enum.Enum):
     """Token partition strategy for context-parallel attention.
 

@@ -17,7 +17,6 @@ from transformer_engine.pytorch.quantization import (
     RecipeState,
 )
 from transformer_engine.pytorch._extra_state import UNSAFE_PICKLE_EXTRA_STATE_ENV
-from transformer_engine.pytorch.constants import MAIN_GRAD_ZEROED_BY_OWNER
 from transformer_engine.pytorch.utils import (
     init_method_normal,
     scaled_init_method_normal,
@@ -25,9 +24,9 @@ from transformer_engine.pytorch.utils import (
 )
 from transformer_engine.pytorch import (
     autocast,
-    GroupedLinear,
     quantized_model_init,
     DotProductAttention,
+    GroupedLinear,
     LayerNormLinear,
     LayerNormMLP,
     Linear,
@@ -2962,146 +2961,119 @@ def test_noncontiguous():
 
 
 # ---------------------------------------------------------------------------
-# ``main_grad_zeroed_by_owner``: with fused wgrad accumulation, is_first_microbatch=True makes the
-# wgrad GEMM write over main_grad. A weight whose owner sets main_grad to zero before each step
-# can set the attribute: the wgrad GEMM then always adds, so more than one module can use it.
+# Fused wgrad accumulation always adds into main_grad. is_first_microbatch only controls the
+# weight cache. A weight with overwrite_main_grad=True still overwrites.
 # ---------------------------------------------------------------------------
 
-_MGZ_HIDDEN = 64
-_MGZ_TOKENS = 32
-_MGZ_DTYPE = torch.bfloat16
+_MG_HIDDEN = 64
+_MG_TOKENS = 32
+_MG_DTYPE = torch.bfloat16
+_MG_MODULES = ["Linear", "LayerNormLinear", "LayerNormMLP", "GroupedLinear"]
 
 
-def _mgz_close(actual, expected):
+def _mg_close(actual, expected):
     """FP32 main_grad compared with a sum of BF16-GEMM results: allow a few roundings."""
     atol = max(1e-3, 8 * torch.finfo(torch.float32).eps * expected.abs().max().item())
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=atol)
 
 
-def _mgz_set_main_grad(params, value, *, zeroed_by_owner, overwrite=False):
+def _mg_set_main_grad(params, value, *, overwrite=False):
     for param in params:
         param.main_grad = torch.full(param.shape, value, dtype=torch.float32, device="cuda")
         param.grad_added_to_main_grad = False
-        if zeroed_by_owner is not None:
-            setattr(param, MAIN_GRAD_ZEROED_BY_OWNER, zeroed_by_owner)
-        if overwrite:
-            param.overwrite_main_grad = True
+        param.overwrite_main_grad = overwrite
 
 
-def _mgz_make(kind):
-    """Build one module and return it, its weight parameters and a forward function."""
+def _mg_make(kind):
+    """Build one module; return its weight parameters and a forward function."""
     torch.manual_seed(1234)
-    common = dict(params_dtype=_MGZ_DTYPE, device="cuda", fuse_wgrad_accumulation=True, bias=False)
+    common = dict(params_dtype=_MG_DTYPE, device="cuda", fuse_wgrad_accumulation=True, bias=False)
     if kind == "Linear":
-        module = Linear(_MGZ_HIDDEN, _MGZ_HIDDEN, **common)
+        module = Linear(_MG_HIDDEN, _MG_HIDDEN, **common)
         params = [module.weight]
-        fwd = lambda x, first: module(x, is_first_microbatch=first)
     elif kind == "LayerNormLinear":
-        module = LayerNormLinear(_MGZ_HIDDEN, _MGZ_HIDDEN, **common)
+        module = LayerNormLinear(_MG_HIDDEN, _MG_HIDDEN, **common)
         params = [module.weight]
-        fwd = lambda x, first: module(x, is_first_microbatch=first)
     elif kind == "LayerNormMLP":
-        module = LayerNormMLP(_MGZ_HIDDEN, 2 * _MGZ_HIDDEN, **common)
+        module = LayerNormMLP(_MG_HIDDEN, 2 * _MG_HIDDEN, **common)
         params = [module.fc1_weight, module.fc2_weight]
-        fwd = lambda x, first: module(x, is_first_microbatch=first)
     elif kind == "GroupedLinear":
-        module = GroupedLinear(2, _MGZ_HIDDEN, _MGZ_HIDDEN, **common)
+        module = GroupedLinear(2, _MG_HIDDEN, _MG_HIDDEN, **common)
         params = [getattr(module, f"weight{i}") for i in range(2)]
-        splits = [_MGZ_TOKENS // 2, _MGZ_TOKENS - _MGZ_TOKENS // 2]
-        fwd = lambda x, first: module(x, splits, is_first_microbatch=first)
+        splits = [_MG_TOKENS // 2, _MG_TOKENS - _MG_TOKENS // 2]
+        return params, lambda x, first: module(x, splits, is_first_microbatch=first)
     else:
         raise ValueError(kind)
-    return module, params, fwd
+    return params, lambda x, first: module(x, is_first_microbatch=first)
 
 
-def _mgz_run(fwd, x, dy, first):
+def _mg_run(fwd, x, dy, first):
     x = x.detach().clone().requires_grad_(True)
     fwd(x, first).backward(dy)
 
 
-_MGZ_MODULES = ["Linear", "LayerNormLinear", "LayerNormMLP", "GroupedLinear"]
-
-
-@pytest.mark.parametrize("kind", _MGZ_MODULES)
-def test_main_grad_zeroed_by_owner_first_microbatch_adds(kind):
-    """With the attribute, is_first_microbatch=True adds into main_grad; without it, it overwrites."""
-    _, params, fwd = _mgz_make(kind)
+def _mg_inputs():
     torch.manual_seed(0)
-    x = torch.randn(_MGZ_TOKENS, _MGZ_HIDDEN, dtype=_MGZ_DTYPE, device="cuda")
-    dy = torch.randn(_MGZ_TOKENS, _MGZ_HIDDEN, dtype=_MGZ_DTYPE, device="cuda")
+    x = torch.randn(_MG_TOKENS, _MG_HIDDEN, dtype=_MG_DTYPE, device="cuda")
+    dy = torch.randn(_MG_TOKENS, _MG_HIDDEN, dtype=_MG_DTYPE, device="cuda")
+    return x, dy
 
-    # Reference wgrad: overwrite a buffer that holds garbage.
-    _mgz_set_main_grad(params, 7.0, zeroed_by_owner=None)
-    _mgz_run(fwd, x, dy, True)
+
+@pytest.mark.parametrize("first", [True, False, None])
+@pytest.mark.parametrize("kind", _MG_MODULES)
+def test_fused_wgrad_accumulation_adds_on_first_microbatch(kind, first):
+    """The wgrad is added into a pre-filled main_grad, also with is_first_microbatch=True."""
+    params, fwd = _mg_make(kind)
+    x, dy = _mg_inputs()
+    _mg_set_main_grad(params, 0.0)
+    _mg_run(fwd, x, dy, first)
     wgrads = [p.main_grad.clone() for p in params]
     assert all(g.abs().max() > 0 for g in wgrads)
 
-    # Attribute False: same as no attribute (overwrite).
-    _mgz_set_main_grad(params, 7.0, zeroed_by_owner=False)
-    _mgz_run(fwd, x, dy, True)
+    _mg_set_main_grad(params, 0.5)
+    _mg_run(fwd, x, dy, first)
     for p, g in zip(params, wgrads):
-        _mgz_close(p.main_grad, g)
-
-    # Attribute True: add into the existing value.
-    _mgz_set_main_grad(params, 0.5, zeroed_by_owner=True)
-    _mgz_run(fwd, x, dy, True)
-    for p, g in zip(params, wgrads):
-        _mgz_close(p.main_grad, g + 0.5)
-
-    # The next microbatch adds too, as before.
-    _mgz_run(fwd, x, dy, False)
-    for p, g in zip(params, wgrads):
-        _mgz_close(p.main_grad, 2 * g + 0.5)
+        _mg_close(p.main_grad, g + 0.5)
 
 
-@pytest.mark.parametrize("kind", _MGZ_MODULES)
-def test_main_grad_zeroed_by_owner_overwrite_takes_precedence(kind):
-    """overwrite_main_grad=True still overwrites, also with the new attribute."""
-    _, params, fwd = _mgz_make(kind)
-    torch.manual_seed(0)
-    x = torch.randn(_MGZ_TOKENS, _MGZ_HIDDEN, dtype=_MGZ_DTYPE, device="cuda")
-    dy = torch.randn(_MGZ_TOKENS, _MGZ_HIDDEN, dtype=_MGZ_DTYPE, device="cuda")
-    _mgz_set_main_grad(params, 0.0, zeroed_by_owner=None)
-    _mgz_run(fwd, x, dy, True)
+@pytest.mark.parametrize("kind", _MG_MODULES)
+def test_fused_wgrad_overwrite_main_grad_still_overwrites(kind):
+    """overwrite_main_grad=True writes over main_grad on every backward."""
+    params, fwd = _mg_make(kind)
+    x, dy = _mg_inputs()
+    _mg_set_main_grad(params, 0.0)
+    _mg_run(fwd, x, dy, True)
     wgrads = [p.main_grad.clone() for p in params]
 
-    _mgz_set_main_grad(params, 7.0, zeroed_by_owner=True, overwrite=True)
-    _mgz_run(fwd, x, dy, True)
-    for p, g in zip(params, wgrads):
-        _mgz_close(p.main_grad, g)
+    for first in (True, False):
+        _mg_set_main_grad(params, 7.0, overwrite=True)
+        _mg_run(fwd, x, dy, first)
+        for p, g in zip(params, wgrads):
+            _mg_close(p.main_grad, g)
 
 
-@pytest.mark.parametrize("zeroed_by_owner", [False, True])
-def test_main_grad_zeroed_by_owner_shared_weight(zeroed_by_owner):
-    """Two Linear modules on one weight, both with is_first_microbatch=True.
+def test_fused_wgrad_shared_weight_first_microbatch():
+    """Two Linear modules on one weight, both with is_first_microbatch=True on microbatch 1.
 
-    The owner sets main_grad to zero. Module B's backward runs after module A's. Without the
-    attribute, B writes over A's gradient. With it, main_grad holds the sum.
+    Module B's backward runs after module A's. main_grad must hold the sum of all four wgrads.
     """
     torch.manual_seed(1234)
-    common = dict(params_dtype=_MGZ_DTYPE, device="cuda", fuse_wgrad_accumulation=True, bias=False)
-    mod_a = Linear(_MGZ_HIDDEN, _MGZ_HIDDEN, **common)
-    mod_b = Linear(_MGZ_HIDDEN, _MGZ_HIDDEN, **common)
+    common = dict(params_dtype=_MG_DTYPE, device="cuda", fuse_wgrad_accumulation=True, bias=False)
+    mod_a = Linear(_MG_HIDDEN, _MG_HIDDEN, **common)
+    mod_b = Linear(_MG_HIDDEN, _MG_HIDDEN, **common)
     mod_b.weight = mod_a.weight
     weight = mod_a.weight
     torch.manual_seed(0)
-    xs = [torch.randn(_MGZ_TOKENS, _MGZ_HIDDEN, dtype=_MGZ_DTYPE, device="cuda") for _ in range(4)]
-    dys = [torch.randn(_MGZ_TOKENS, _MGZ_HIDDEN, dtype=_MGZ_DTYPE, device="cuda") for _ in range(4)]
+    xs = [torch.randn(_MG_TOKENS, _MG_HIDDEN, dtype=_MG_DTYPE, device="cuda") for _ in range(4)]
+    dys = [torch.randn(_MG_TOKENS, _MG_HIDDEN, dtype=_MG_DTYPE, device="cuda") for _ in range(4)]
 
-    def wgrad(x, dy):
-        return dy.float().t() @ x.float()
-
-    _mgz_set_main_grad([weight], 0.0, zeroed_by_owner=zeroed_by_owner)
+    _mg_set_main_grad([weight], 0.0)
     for mb in range(2):
         first = mb == 0
-        xa = xs[2 * mb].clone().requires_grad_(True)
-        xb = xs[2 * mb + 1].clone().requires_grad_(True)
-        ya = mod_a(xa, is_first_microbatch=first)
-        yb = mod_b(xb, is_first_microbatch=first)
-        # Module A's backward runs first, then module B's.
+        ya = mod_a(xs[2 * mb].clone().requires_grad_(True), is_first_microbatch=first)
+        yb = mod_b(xs[2 * mb + 1].clone().requires_grad_(True), is_first_microbatch=first)
         torch.autograd.backward([ya], [dys[2 * mb]])
         torch.autograd.backward([yb], [dys[2 * mb + 1]])
 
-    g = [wgrad(x, dy) for x, dy in zip(xs, dys)]
-    expected = g[0] + g[1] + g[2] + g[3] if zeroed_by_owner else g[1] + g[2] + g[3]
+    expected = sum(dy.float().t() @ x.float() for x, dy in zip(xs, dys))
     torch.testing.assert_close(weight.main_grad, expected, rtol=2e-2, atol=2e-2)

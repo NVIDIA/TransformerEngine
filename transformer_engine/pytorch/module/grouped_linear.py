@@ -60,7 +60,7 @@ from ..cpp_extensions import (
     general_grouped_gemm,
     general_grouped_gemm_for_grouped_tensor,
 )
-from ..constants import GemmParallelModes, MAIN_GRAD_ZEROED_BY_OWNER, dist_group_type
+from ..constants import GemmParallelModes, dist_group_type
 from ..jit import no_torch_dynamo
 from ..cpu_offload import is_cpu_offload_enabled, mark_not_offload, start_offload
 from ..triton.grouped_dbias_dscales import compute_grouped_dbias
@@ -289,7 +289,6 @@ class GroupedLinearBwdArgs:
     wgrad_store: Optional[Any] = None
     origin_weight_refs: Optional[Any] = None
     origin_weights_overwrite_main_grad: bool = False
-    origin_weights_main_grad_zeroed_by_owner: bool = False
     main_grad_funcs: Optional[Any] = None
 
     reduce_and_update_bwd_fp8_tensors: bool = False
@@ -555,9 +554,6 @@ def _grouped_linear_setup_ctx(
         bwd_args.origin_weights_overwrite_main_grad = getattr(
             weights[0], "overwrite_main_grad", False
         )
-        bwd_args.origin_weights_main_grad_zeroed_by_owner = getattr(
-            weights[0], MAIN_GRAD_ZEROED_BY_OWNER, False
-        )
         # MCore FSDP creates main_grad lazily before backward
         if hasattr(weights[0], "__fsdp_param__"):
             bwd_args.main_grad_funcs = [weights[i].get_main_grad for i in range(num_gemms)]
@@ -665,13 +661,9 @@ def _grouped_linear_backward_impl(
 
     if is_dist_weight:
         accumulate_wgrad_into_param_main_grad = False
-    elif args.is_first_microbatch is not None and not getattr(
-        args, "origin_weights_main_grad_zeroed_by_owner", False
-    ):
-        accumulate_wgrad_into_param_main_grad = (
-            args.fuse_wgrad_accumulation and not args.is_first_microbatch
-        )
     else:
+        # Always add into main_grad: its owner sets it to zero at the start of each step.
+        # is_first_microbatch only controls the weight cache.
         accumulate_wgrad_into_param_main_grad = args.fuse_wgrad_accumulation
 
     if is_dist_weight:
@@ -848,7 +840,6 @@ class GroupedLinearGraphSafeBwdArgs:
     fuse_wgrad_accumulation: bool = False
     origin_weight_refs: Optional[Any] = None
     origin_weights_overwrite_main_grad: bool = False
-    origin_weights_main_grad_zeroed_by_owner: bool = False
     main_grad_funcs: Optional[Any] = None
     wgrad_store: Optional[WeightGradStore] = None
     reduce_and_update_bwd_fp8_tensors: bool = False
@@ -1076,9 +1067,6 @@ def _grouped_linear_graph_safe_setup(
         bwd_args.origin_weights_overwrite_main_grad = getattr(
             weights[0], "overwrite_main_grad", False
         )
-        bwd_args.origin_weights_main_grad_zeroed_by_owner = getattr(
-            weights[0], MAIN_GRAD_ZEROED_BY_OWNER, False
-        )
         if hasattr(weights[0], "__fsdp_param__"):
             bwd_args.main_grad_funcs = [weight.get_main_grad for weight in weights]
         elif bwd_args.is_dist_weight:
@@ -1245,13 +1233,9 @@ def _grouped_linear_graph_safe_backward(
 
     if is_dist_weight:
         accumulate_wgrad_into_param_main_grad = False
-    elif args.is_first_microbatch is not None and not getattr(
-        args, "origin_weights_main_grad_zeroed_by_owner", False
-    ):
-        accumulate_wgrad_into_param_main_grad = (
-            args.fuse_wgrad_accumulation and not args.is_first_microbatch
-        )
     else:
+        # Always add into main_grad: its owner sets it to zero at the start of each step.
+        # is_first_microbatch only controls the weight cache.
         accumulate_wgrad_into_param_main_grad = args.fuse_wgrad_accumulation
 
     if args.weights_requires_grad:
@@ -1776,10 +1760,9 @@ class GroupedLinear(TransformerEngineBaseModule):
                              size to accumulate gradients in. This argument along with
                              weight tensor having attribute 'overwrite_main_grad' set to True
                              will overwrite ``main_grad`` instead of accumulating.
-                             A weight with attribute ``main_grad_zeroed_by_owner`` set to True
-                             (the owner of ``main_grad`` sets it to zero before each step) always
-                             accumulates into ``main_grad``, also when ``is_first_microbatch=True``.
-                             This lets more than one module use one weight.
+                             Otherwise the weight gradient is always added into ``main_grad``,
+                             also when ``is_first_microbatch=True``. The caller must set
+                             ``main_grad`` to zero at the start of each step.
     return_bias : bool, default = False
                  when set to ``True``, this module will not apply the additive bias itself, but
                  instead return the bias value during the forward pass together with the
@@ -2392,9 +2375,10 @@ class GroupedLinear(TransformerEngineBaseModule):
                                ``quantized_model_init``) with MXFP8 or NVFP4 scales, it allows
                                caching of the GEMM-swizzled scales. After such weights are
                                updated in place, the next call must pass ``True``.
-                             * it also allows skipping gradient accumulation during the
-                               first microbatch (since it is the first gradient being
-                               produced); not for a weight with ``main_grad_zeroed_by_owner=True``
+
+                             It does not change how the weight gradient is written: with
+                             ``fuse_wgrad_accumulation=True`` the weight gradient is always
+                             added into ``main_grad``.
         out : torch.Tensor, default = None
              Optional preallocated buffer for the forward output; the returned tensor
              aliases it with no copy. Must be a 2D, contiguous, non-grad tensor of shape
