@@ -49,22 +49,18 @@ inline bool nvfp4_quantize_with_rht_cutedsl(const Tensor &input, Tensor *output,
     return false;
   }
   const auto [rows, cols] = input.flat_2d_dims();
-  // A round-to-nearest call with both outputs streams faster through the CUDA kernel once that
-  // kernel's grid of 128x1024 tiles covers the SMs more times than the threshold for its scales,
-  // so it keeps those calls. Each threshold is the lowest crossover measured: with compact scales,
-  // whose stores scatter one or two words per row of each tile, on SM 10.0 and 10.3, and on
-  // SM 10.7, where it is lower; with GEMM-swizzled scales on SM 10.0 and 10.3 (SM 10.7 stays
-  // ahead at the sizes measured).
+  // A round-to-nearest call with both outputs and compact scales, whose stores scatter one or two
+  // words per row of each tile, streams faster through the CUDA kernel once that kernel's grid of
+  // 128x1024 tiles covers the SMs more times than the threshold, so it keeps those calls. Each
+  // threshold is the lowest crossover measured: on SM 10.0 and 10.3, and on SM 10.7, where it is
+  // lower. With GEMM-swizzled scales the CuTeDSL kernel stays ahead at the sizes measured.
   // TODO(tdophung): make the CuTeDSL kernel as fast on these calls, and drop this routing.
   constexpr double kCompactScalesMinWaves = 2.5;
   constexpr double kCompactScalesMinWavesSm107 = 1.45;
-  constexpr double kSwizzledScalesMinWaves = 10.5;
   const bool swizzled_scales = output->with_gemm_swizzled_scales;
-  const double cuda_kernel_min_waves = swizzled_scales          ? kSwizzledScalesMinWaves
-                                       : cuda::sm_arch() == 107 ? kCompactScalesMinWavesSm107
-                                                                : kCompactScalesMinWaves;
-  if (!quant_config.stochastic_rounding && return_rowwise && return_transpose &&
-      (!swizzled_scales || cuda::sm_arch() == 100 || cuda::sm_arch() == 103) &&
+  const double cuda_kernel_min_waves =
+      cuda::sm_arch() == 107 ? kCompactScalesMinWavesSm107 : kCompactScalesMinWaves;
+  if (!quant_config.stochastic_rounding && return_rowwise && return_transpose && !swizzled_scales &&
       static_cast<double>(DIVUP(cols, size_t{128}) * DIVUP(rows, size_t{1024})) >
           cuda_kernel_min_waves * cuda::sm_count()) {
     return false;

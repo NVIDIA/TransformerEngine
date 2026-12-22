@@ -462,19 +462,17 @@ def rht_columnwise_probe_input(quantizer, shape):
     return x, probe.expand(cols, rows)
 
 
-# Waves of the CUDA kernel's grid above which RN calls with both outputs stay on CUDA: with compact
-# scales on SM 10.x (lower on SM 10.7), with GEMM-swizzled scales on SM 10.0 and 10.3.
+# Waves of the CUDA kernel's grid above which RN calls with both outputs and compact scales stay on
+# CUDA, on SM 10.x (lower on SM 10.7).
 COMPACT_SCALES_MIN_WAVES = 2.5
 COMPACT_SCALES_MIN_WAVES_SM107 = 1.45
-SWIZZLED_SCALES_MIN_WAVES = 10.5
 
 
 @requires_rht_cutedsl
 @pytest.mark.parametrize(
     "direction,swizzled_scales,stochastic_rounding,waves,cutedsl",
     [
-        ((True, True), True, False, "above", False),
-        ((True, True), True, False, "below", True),
+        ((True, True), True, False, "many", True),
         ((True, True), False, False, "above", False),
         ((True, True), False, False, "below", True),
         ((True, False), False, False, "above", True),
@@ -482,8 +480,7 @@ SWIZZLED_SCALES_MIN_WAVES = 10.5
         ((True, True), False, True, "above", True),
     ],
     ids=[
-        "swizzled-above",
-        "swizzled-below",
+        "swizzled-many",
         "compact-above",
         "compact-below",
         "rowwise-compact-above",
@@ -492,22 +489,21 @@ SWIZZLED_SCALES_MIN_WAVES = 10.5
     ],
 )
 def test_rht_many_waves_use_cuda(direction, swizzled_scales, stochastic_rounding, waves, cutedsl):
-    """A call whose CUDA grid of 128x1024 tiles covers the SMs more times than the threshold for its
-    scales stays on CUDA without a report if it rounds to nearest and has both outputs. Fewer
-    waves, one output, or stochastic rounding stay on CuTeDSL, and so do GEMM-swizzled scales
-    outside SM 10.0 and 10.3."""
-    if swizzled_scales and device_compute_capability() not in ((10, 0), (10, 3)):
-        cutedsl = True
-    if swizzled_scales:
-        min_waves = SWIZZLED_SCALES_MIN_WAVES
-    elif device_compute_capability() == (10, 7):
+    """A call with compact scales whose CUDA grid of 128x1024 tiles covers the SMs more times than
+    the threshold stays on CUDA without a report if it rounds to nearest and has both outputs.
+    Fewer waves, one output, or stochastic rounding stay on CuTeDSL, and so do GEMM-swizzled
+    scales at many waves."""
+    if device_compute_capability() == (10, 7):
         min_waves = COMPACT_SCALES_MIN_WAVES_SM107
     else:
         min_waves = COMPACT_SCALES_MIN_WAVES
     rows = 16384
     sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-    col_tiles = math.ceil((math.floor(min_waves * sms) + 1) / (rows // 1024))
-    col_tiles -= waves == "below"
+    if waves == "many":
+        col_tiles = 18432 // 128
+    else:
+        col_tiles = math.ceil((math.floor(min_waves * sms) + 1) / (rows // 1024))
+        col_tiles -= waves == "below"
     shape = (rows, 128 * col_tiles)
     quantizer = make_rht_quantizer(*direction, swizzled_scales, stochastic_rounding)
     x = generate_input(shape)
