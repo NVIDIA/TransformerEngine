@@ -44,7 +44,7 @@ import os
 import warnings
 from dataclasses import replace
 from functools import partial
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Optional, Tuple, Union
 
 import flax.struct
@@ -240,8 +240,11 @@ _ALIGN_SIZE = 128
 _CUDNN_JAX_ALIGN_SIZE = 256
 
 
-def _select_cudnn_jax_fusion(rejection_reasons: list[str], *, activation_type="silu") -> bool:
-    """Select shared cuDNN GLU/dGLU fusion or the unfused TE path."""
+def _is_cudnn_jax_fusion_supported(
+    activation_type: str = "silu",
+    rejection_reasons: Sequence[str] = (),
+) -> tuple[bool, str]:
+    """Return whether cuDNN grouped GLU/dGLU fusion is supported for this GPU and call."""
     from transformer_engine_jax import get_device_compute_capability
 
     reasons = list(rejection_reasons)
@@ -260,13 +263,23 @@ def _select_cudnn_jax_fusion(rejection_reasons: list[str], *, activation_type="s
                 act_func="situglu" if is_situ else "swiglu"
             )
             if available:
-                return True
+                return True, ""
             reasons.append(f"shared fused API is incompatible: {error}")
+    return False, "; ".join(reasons)
+
+
+def _select_cudnn_jax_fusion(rejection_reasons: list[str], *, activation_type="silu") -> bool:
+    """Select shared cuDNN GLU/dGLU fusion or the unfused TE path."""
+    supported, reason = _is_cudnn_jax_fusion_supported(
+        activation_type=activation_type, rejection_reasons=rejection_reasons
+    )
+    if supported:
+        return True
     if activation_type == "situglu":
-        raise ValueError("SiTU requires cuDNN MXFP8 fusion: " + "; ".join(reasons))
+        raise ValueError("SiTU requires cuDNN MXFP8 fusion: " + reason)
     warnings.warn(
         "use_cudnn_fusion=True: falling back to the unfused TE grouped-GEMM path: "
-        + "; ".join(reasons)
+        + reason
         + ". Install cuDNN Frontend with shared grouped_gemm_glu/grouped_gemm_dglu "
         "JAX APIs for dense MXFP8 and CuTeDSL JAX support; use supported GPU hardware.",
         UserWarning,
