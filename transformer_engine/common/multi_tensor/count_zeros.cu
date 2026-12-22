@@ -98,7 +98,7 @@ struct CountZerosFunctor {
   __device__ __forceinline__ void operator()(int64_t chunk_size, volatile int *noop_gmem,
                                              TensorListMetadata<1> &tl,  // NOLINT(*)
                                              int64_t *output) {
-    if (*noop_gmem == 1) return;
+    if (*noop_gmem) return;
 
     constexpr int64_t kVecElems = static_cast<int64_t>(sizeof(uint4) / sizeof(x_t));
     const uint32_t total_chunks = tl.chunk_offsets[tl.num_tensors];

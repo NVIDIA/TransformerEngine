@@ -460,10 +460,21 @@ def test_multi_tensor_count_zeros_edge_cases(in_type):
     count = applier(tex.multi_tensor_count_zeros, overflow_buf, [tensors])
     assert count.item() == expected
 
-    # noop_flag=1 returns 0 cleanly.
-    noop_buf = torch.ones(1, dtype=torch.int32, device=device)
-    noop_count = applier(tex.multi_tensor_count_zeros, noop_buf, [tensors])
-    assert noop_count.item() == 0
+    # Any non-zero noop_flag returns 0 cleanly.
+    for noop_val in (1, 2, -1):
+        noop_buf = torch.full((1,), noop_val, dtype=torch.int32, device=device)
+        noop_count = applier(tex.multi_tensor_count_zeros, noop_buf, [tensors])
+        assert noop_count.item() == 0
+
+    # Non-default GPU device guard check (when >= 2 GPUs are visible).
+    if torch.cuda.device_count() >= 2:
+        dev1 = torch.device("cuda:1")
+        with torch.cuda.device(0):
+            t1 = [torch.tensor([0.0, -0.0, 1.0, 0.0], dtype=in_type, device=dev1)]
+            ov1 = torch.zeros(1, dtype=torch.int32, device=dev1)
+            c1 = applier(tex.multi_tensor_count_zeros, ov1, [t1])
+            assert c1.device == dev1
+            assert c1.item() == 3
 
     # CUDA graph capture and replay with in-place mutation.
     g_tensors = [torch.ones(131073, dtype=in_type, device=device) for _ in range(4)]

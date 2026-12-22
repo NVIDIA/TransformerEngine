@@ -14,6 +14,7 @@
 #include <cstdint>
 
 #include "../common.h"
+#include "../util/cuda_runtime.h"
 
 // This header is the one-stop shop for all your multi-tensor apply needs.
 
@@ -24,22 +25,7 @@ constexpr int depth_to_max_tensors[6] = {160, 112, 88, 72, 44, 48};
 constexpr uint32_t kMultiTensorMaxChunksPerLaunch = 1u << 24;
 
 inline int get_multi_tensor_persistent_grid_cap(int output_size) {
-  int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0) return output_size;
-  static int cached_sm_counts[64] = {0};
-  int sm_count = 0;
-  if (device < 64) {
-    sm_count = cached_sm_counts[device];
-    if (sm_count == 0) {
-      if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device) ==
-              cudaSuccess &&
-          sm_count > 0) {
-        cached_sm_counts[device] = sm_count;
-      }
-    }
-  } else {
-    cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device);
-  }
+  const int sm_count = transformer_engine::cuda::sm_count();
   if (sm_count <= 0) return output_size;
   // BLOCK_SIZE=512 allows up to 4 resident CTAs/SM on Ampere/Hopper/Blackwell/Rubin.
   // Aligning the persistent grid cap to a full wave avoids tail-wave quantization.
