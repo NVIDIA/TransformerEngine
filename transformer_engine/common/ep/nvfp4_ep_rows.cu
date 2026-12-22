@@ -317,242 +317,6 @@ __global__ void group_max_kernel(const uint8_t *__restrict__ packed, const int64
   }
 }
 
-// Receive pass 2: rowwise copy + scale re-expression, and columnwise RHT quantization, per
-// 128x256 tile. Values are handled relative to the expert scale G (x / G): the codes times the
-// re-expressed block scales. The columnwise math runs in half2 (two adjacent hidden columns share
-// every E2M1 byte, block scale and token scale), with the RHT's 1/4 and random signs folded into
-// the per-token scale. Relative values are <= 4 * 6 * 448, well inside FP16.
-template <bool kFastMath, bool kStochastic>
-__global__ void __launch_bounds__(kThreads)
-    direct_receive_kernel(const uint8_t *__restrict__ packed, const int64_t *counts, int num_groups,
-                          int64_t capacity, int H, int64_t row_bytes,
-                          const int *__restrict__ gmax_bits, uint32_t sign_mask,
-                          const int64_t *__restrict__ rng_state, uint8_t *__restrict__ row_data,
-                          uint8_t *__restrict__ row_scale, uint8_t *__restrict__ col_data,
-                          uint8_t *__restrict__ col_scale, float *__restrict__ row_amax,
-                          float *__restrict__ col_amax) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && FP4_TYPE_SUPPORTED
-  __shared__ Groups s;
-  // Double-buffered tile inputs, filled with cp.async one tile ahead.
-  __shared__ __align__(16) uint8_t s_codes_buf[2][kTileM][kTileK / 2];
-  __shared__ __align__(16) uint8_t s_bscale_buf[2][kTileM][kTileK / 16];
-  __shared__ __align__(16) float s_tscale_buf[2][kTileM];
-  __shared__ __align__(16) __half2 s_hscale[kTileM][kTileK / 16];  // b * ts / G * sign / 4, x2
-  load_groups(counts, num_groups, s);
-  if (blockIdx.x == 0) {
-    for (int g = threadIdx.x; g < num_groups; g += blockDim.x) {
-      const float G = group_scale(gmax_bits, g);
-      row_amax[g] = kNvfp4Max * G;
-      col_amax[g] = 4.0f * kNvfp4Max * G;
-    }
-  }
-
-  const int64_t total = min(s.ends[num_groups - 1], capacity);
-  const int col_tiles = H / kTileK;
-  const int64_t num_tiles = (total / kTileM) * col_tiles;
-  const int64_t num_scale_cols_row = H / 16;
-  const int64_t tscale_offset = H / 2 + H / 16;
-
-  auto issue_loads = [&](int64_t tile, int buf) {
-    const int64_t lr0 = (tile / col_tiles) * kTileM;
-    const int lc0 = static_cast<int>(tile % col_tiles) * kTileK;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int idx = threadIdx.x + i * kThreads;  // 0..1023
-      const int rr = idx >> 3;                     // 8 x 16 B per row
-      const int cb = (idx & 7) * 16;
-      cp_async16(&s_codes_buf[buf][rr][cb], packed + (lr0 + rr) * row_bytes + lc0 / 2 + cb);
-    }
-    if (threadIdx.x < kTileM) {
-      const int rr = threadIdx.x;
-      cp_async16(&s_bscale_buf[buf][rr][0], packed + (lr0 + rr) * row_bytes + H / 2 + lc0 / 16);
-    } else {
-      const int rr = threadIdx.x - kTileM;
-      cp_async4(&s_tscale_buf[buf][rr], packed + (lr0 + rr) * row_bytes + tscale_offset);
-    }
-    cp_async_commit();
-  };
-
-  int buf = 0;
-  if (blockIdx.x < num_tiles) issue_loads(blockIdx.x, 0);
-  for (int64_t t = blockIdx.x; t < num_tiles; t += gridDim.x, buf ^= 1) {
-    if (t + gridDim.x < num_tiles) {
-      issue_loads(t + gridDim.x, buf ^ 1);
-      cp_async_wait<1>();
-    } else {
-      cp_async_wait<0>();
-    }
-    __syncthreads();
-    auto &s_codes = s_codes_buf[buf];
-    auto &s_bscale = s_bscale_buf[buf];
-    auto &s_tscale = s_tscale_buf[buf];
-    const int64_t r0 = (t / col_tiles) * kTileM;
-    const int c0 = static_cast<int>(t % col_tiles) * kTileK;
-    const int g = group_of_row(s, r0);
-    const int64_t g_end = s.ends[g];
-    const int64_t g_rows = g == 0 ? g_end : g_end - s.ends[g - 1];
-    const int64_t g_off = g_end - g_rows;
-    const float inv_G = 1.0f / group_scale(gmax_bits, g);  // exact: G is a power of two
-
-    // The rowwise data is the sender's codes, unchanged.
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int idx = threadIdx.x + i * kThreads;
-      const int rr = idx >> 3;
-      const int cb = (idx & 7) * 16;
-      *reinterpret_cast<uint4 *>(row_data + (r0 + rr) * (H / 2) + c0 / 2 + cb) =
-          *reinterpret_cast<const uint4 *>(&s_codes[rr][cb]);
-    }
-
-    // Re-expressed block scales: rowwise E4M3 (swizzled, one 4-byte word per item) and the FP16
-    // columnwise factors.
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-      const int idx = threadIdx.x + i * kThreads;  // 0..511: 128 rows x 4 words
-      const int rr = idx & (kTileM - 1);
-      const int m = idx >> 7;
-      const float ratio = s_tscale[rr] * inv_G;
-      const float col_factor = (((sign_mask >> (rr & 15)) & 1) ? -0.25f : 0.25f);
-      uint32_t word = 0;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const float b = e4m3_to_float(s_bscale[rr][m * 4 + j]) * ratio;
-        word |= static_cast<uint32_t>(float_to_e4m3_satfinite(b)) << (8 * j);
-        s_hscale[rr][m * 4 + j] = __float2half2_rn(b * col_factor);
-      }
-      const int64_t off = swizzled_scale_offset(r0 + rr, c0 / 16 + m * 4, num_scale_cols_row);
-      *reinterpret_cast<uint32_t *>(row_scale + off) = word;
-    }
-    __syncthreads();
-
-    // Columnwise: thread = 2 adjacent hidden columns x 4 RHT blocks of 16 tokens.
-    {
-      const int cp = threadIdx.x & 127;
-      const int th = threadIdx.x >> 7;
-      const int sc = cp >> 3;
-      uint32_t out_x[8], out_y[8];
-      uint8_t scl_x[4], scl_y[4];
-      Philox rng;
-      if constexpr (kStochastic) {
-        rng = make_rng(rng_state, static_cast<uint64_t>(t) * kThreads + threadIdx.x);
-      }
-#pragma unroll
-      for (int b4 = 0; b4 < 4; ++b4) {
-        const int rbase = (th * 4 + b4) * 16;
-        __half2 v[16];
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-          const int rr = rbase + i;
-          const __half2_raw raw = __nv_cvt_fp4x2_to_halfraw2(
-              static_cast<__nv_fp4x2_storage_t>(s_codes[rr][cp]), __NV_E2M1);
-          v[i] = __hmul2(__half2(raw), s_hscale[rr][sc]);
-        }
-        // In-place 16-point Walsh-Hadamard butterfly.
-#pragma unroll
-        for (int h = 1; h < 16; h <<= 1) {
-#pragma unroll
-          for (int i = 0; i < 16; ++i) {
-            if ((i & h) == 0) {
-              const __half2 a = v[i], b = v[i + h];
-              v[i] = __hadd2(a, b);
-              v[i + h] = __hsub2(a, b);
-            }
-          }
-        }
-        __half2 m2 = __habs2(v[0]);
-#pragma unroll
-        for (int i = 1; i < 16; ++i) m2 = __hmax2(m2, __habs2(v[i]));
-        const float2 bmax = __half22float2(m2);
-        // Relative to G: block scale = bmax_rel / 24, value = y_rel / (4 * block scale).
-        const uint8_t sbx = float_to_e4m3_satfinite(fminf(bmax.x * (1.0f / 24.0f), 448.0f));
-        const uint8_t sby = float_to_e4m3_satfinite(fminf(bmax.y * (1.0f / 24.0f), 448.0f));
-        scl_x[b4] = sbx;
-        scl_y[b4] = sby;
-        const __half2 rx = __float2half2_rn(reciprocal<kFastMath>(4.0f * e4m3_to_float(sbx)));
-        const __half2 ry = __float2half2_rn(reciprocal<kFastMath>(4.0f * e4m3_to_float(sby)));
-        if constexpr (kStochastic) {
-          // 4 random words per 8 tokens of both columns.
-          const __half2 r2 = __halves2half2(__low2half(rx), __low2half(ry));
-#pragma unroll
-          for (int w = 0; w < 2; ++w) {
-            const uint4 rb = rng.generate4();
-            float fx[8], fy[8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-              const float2 f = __half22float2(__hmul2(v[w * 8 + j], r2));
-              fx[j] = f.x;
-              fy[j] = f.y;
-            }
-            out_x[b4 * 2 + w] =
-                static_cast<uint32_t>(float4_to_e2m1x4_sr(fx[0], fx[1], fx[2], fx[3], rb.x)) |
-                (static_cast<uint32_t>(float4_to_e2m1x4_sr(fx[4], fx[5], fx[6], fx[7], rb.y))
-                 << 16);
-            out_y[b4 * 2 + w] =
-                static_cast<uint32_t>(float4_to_e2m1x4_sr(fy[0], fy[1], fy[2], fy[3], rb.z)) |
-                (static_cast<uint32_t>(float4_to_e2m1x4_sr(fy[4], fy[5], fy[6], fy[7], rb.w))
-                 << 16);
-          }
-        } else {
-#pragma unroll
-          for (int w = 0; w < 2; ++w) {
-            uint32_t wx = 0, wy = 0;
-#pragma unroll
-            for (int p = 0; p < 4; ++p) {
-              const int i = w * 8 + p * 2;
-              // Regroup (col c, col c+1) pairs into (token i, token i+1) pairs per column.
-              const __half2 qx = __hmul2(__lows2half2(v[i], v[i + 1]), rx);
-              const __half2 qy = __hmul2(__highs2half2(v[i], v[i + 1]), ry);
-              wx |= static_cast<uint32_t>(half2_to_e2m1x2(qx)) << (8 * p);
-              wy |= static_cast<uint32_t>(half2_to_e2m1x2(qy)) << (8 * p);
-            }
-            out_x[b4 * 2 + w] = wx;
-            out_y[b4 * 2 + w] = wy;
-          }
-        }
-      }
-      const int64_t local = r0 - g_off;
-      const int64_t k = c0 + 2 * cp;
-      uint8_t *dst = col_data + g_off * (H / 2) + k * (g_rows / 2) + local / 2 + th * 32;
-      *reinterpret_cast<uint4 *>(dst) = make_uint4(out_x[0], out_x[1], out_x[2], out_x[3]);
-      *reinterpret_cast<uint4 *>(dst + 16) = make_uint4(out_x[4], out_x[5], out_x[6], out_x[7]);
-      dst += g_rows / 2;
-      *reinterpret_cast<uint4 *>(dst) = make_uint4(out_y[0], out_y[1], out_y[2], out_y[3]);
-      *reinterpret_cast<uint4 *>(dst + 16) = make_uint4(out_y[4], out_y[5], out_y[6], out_y[7]);
-      const int64_t blk = local / 16 + th * 4;
-      const int64_t ncols = g_rows / 16;
-      const uint32_t sx =
-          scl_x[0] | (scl_x[1] << 8) | (scl_x[2] << 16) | (static_cast<uint32_t>(scl_x[3]) << 24);
-      const uint32_t sy =
-          scl_y[0] | (scl_y[1] << 8) | (scl_y[2] << 16) | (static_cast<uint32_t>(scl_y[3]) << 24);
-      *reinterpret_cast<uint32_t *>(col_scale + g_off * (H / 16) +
-                                    swizzled_scale_offset(k, blk, ncols)) = sx;
-      *reinterpret_cast<uint32_t *>(col_scale + g_off * (H / 16) +
-                                    swizzled_scale_offset(k + 1, blk, ncols)) = sy;
-    }
-    __syncthreads();
-  }
-#else
-  NVTE_DEVICE_ERROR("NVFP4 EP direct receive requires SM 10.0+.");
-#endif
-}
-
-// Receive pass 2 with the columnwise RHT on tensor cores (round-to-nearest only). The rowwise
-// output, the amaxes and the scale arithmetic are the same as in direct_receive_kernel. Only the
-// 16-point RHT runs as mma.sync m16n8k16 with FP16 inputs and FP16 accumulation:
-//   D (16 hidden columns x 16 RHT outputs) = X^T (16 columns x 16 tokens) * B (16 x 16),
-// with B the +-1 Sylvester Hadamard (constant per lane) and the per-token factor (block scale *
-// token scale / G * sign / 4) applied to X in FP16, as above. Only the FP16 summation order
-// differs from the butterfly, so a few codes can differ by one step; the error against the exact
-// RHT stays the same.
-//
-// Warp w owns RHT block w (16 tokens) of the 128x256 tile. Unit u (4 per tile) is 4 MMA M tiles.
-// Lane (gq, q) holds the 8 columns 128 (u >> 1) + 16 gq + 8 (u & 1) + [0, 8) of tokens 2q, 2q + 1,
-// 2q + 8 and 2q + 9 (one 64-bit shared-memory load serves units 2p and 2p + 1). A nibble
-// interleave of two token words gives the (token 2q, token 2q + 1) FP16 pairs of the A fragment
-// straight from the E2M1 decode. The B columns are permuted so that lane q holds RHT outputs
-// 4q..4q+3 of its two columns. Per-column amax: quad reduce-scatter; one lane per column pair
-// computes the E4M3 scale and the reciprocal, then a quad gather. The codes are staged in shared
-// memory and written as 16-byte chunks after the next tile's first barrier (2 barriers per tile).
 constexpr int kMmaCodePitch = 144;  // code tile row pitch (bytes): conflict-free column reads
 constexpr int kMmaCodeBytes = kTileM * kMmaCodePitch;
 constexpr int kMmaStageBytes = 8 * 4 * (kTileK / 2) * 4;
@@ -599,13 +363,45 @@ __device__ __forceinline__ __half2 e2m1x2_byte_to_half2(uint32_t w) {
   }
 }
 
-// Four RN E2M1 pairs -> 32 bits (bytes a, b, c, d), satfinite.
+// Same with a runtime byte index: PRMT moves byte c to byte 0, then byte 0 is converted.
+__device__ __forceinline__ __half2 e2m1x2_byte_to_half2_rt(uint32_t w, int c) {
+  constexpr bool is_blackwell = ARCH_BLACKWELL_FAMILY;
+  if constexpr (is_blackwell) {
+    const uint32_t sel = 0x4440u | static_cast<uint32_t>(c);
+    uint32_t b, out;
+    asm("prmt.b32 %0, %1, 0, %2;" : "=r"(b) : "r"(w), "r"(sel));
+    asm("{.reg .b8 b0, b1, b2, b3;\n mov.b32 {b0, b1, b2, b3}, %1;\n cvt.rn.f16x2.e2m1x2 %0, b0;}"
+        : "=r"(out)
+        : "r"(b));
+    return u2h(out);
+  } else {
+    return __half2(__nv_cvt_fp4x2_to_halfraw2(
+        static_cast<__nv_fp4x2_storage_t>((w >> (8 * c)) & 0xFFu), __NV_E2M1));
+  }
+}
+
+// Four RN E2M1 pairs -> 32 bits (bytes a, b, c, d), satfinite. On Blackwell the four byte
+// results go straight into one register, without shifts and ORs.
 __device__ __forceinline__ uint32_t half2x4_to_e2m1x8(uint32_t a, uint32_t b, uint32_t c,
                                                       uint32_t d) {
-  return static_cast<uint32_t>(half2_to_e2m1x2(u2h(a))) |
-         (static_cast<uint32_t>(half2_to_e2m1x2(u2h(b))) << 8) |
-         (static_cast<uint32_t>(half2_to_e2m1x2(u2h(c))) << 16) |
-         (static_cast<uint32_t>(half2_to_e2m1x2(u2h(d))) << 24);
+  constexpr bool is_blackwell = ARCH_BLACKWELL_FAMILY;
+  if constexpr (is_blackwell) {
+    uint32_t out;
+    asm("{.reg .b8 q0, q1, q2, q3;\n"
+        " cvt.rn.satfinite.e2m1x2.f16x2 q0, %1;\n"
+        " cvt.rn.satfinite.e2m1x2.f16x2 q1, %2;\n"
+        " cvt.rn.satfinite.e2m1x2.f16x2 q2, %3;\n"
+        " cvt.rn.satfinite.e2m1x2.f16x2 q3, %4;\n"
+        " mov.b32 %0, {q0, q1, q2, q3};}\n"
+        : "=r"(out)
+        : "r"(a), "r"(b), "r"(c), "r"(d));
+    return out;
+  } else {
+    return static_cast<uint32_t>(half2_to_e2m1x2(u2h(a))) |
+           (static_cast<uint32_t>(half2_to_e2m1x2(u2h(b))) << 8) |
+           (static_cast<uint32_t>(half2_to_e2m1x2(u2h(c))) << 16) |
+           (static_cast<uint32_t>(half2_to_e2m1x2(u2h(d))) << 24);
+  }
 }
 
 template <int J>
@@ -619,6 +415,288 @@ __device__ __forceinline__ void decode_j(uint32_t L01, uint32_t H01, uint32_t L8
 
 #endif  // FP4_TYPE_SUPPORTED
 
+// Receive pass 2: rowwise copy + scale re-expression, and columnwise RHT quantization, per
+// 128x256 tile. Values are handled relative to the expert scale G (x / G): the codes times the
+// re-expressed block scales. The columnwise math runs in half2 (two adjacent hidden columns share
+// every E2M1 byte, block scale and token scale), with the RHT's 1/4 and random signs folded into
+// the per-token scale. Relative values are <= 4 * 6 * 448, well inside FP16.
+//
+// Columnwise work: lane = (RHT block blk of 16 tokens, lane group); a thread handles 4 adjacent
+// column pairs of one block, so each token row costs one 32-bit code load and one scale load.
+// Shared memory is XOR-swizzled by the row's RHT block (16-byte code chunks and scale columns),
+// so these column reads have no bank conflicts. IdxT is uint32_t when every offset fits in 31
+// bits (the host checks), else uint64_t. Per (column pair, RHT block) the arithmetic and the
+// stochastic-rounding random bits are the same as for one thread per column pair.
+
+// Shared-memory swizzle of tile row rr: 16-byte code chunk c is stored at chunk c ^ blk and scale
+// column sc at sc ^ (2 * blk), with blk = (rr / 16) % 8 the row's RHT block.
+__device__ __forceinline__ int row_blk(int rr) { return (rr >> 4) & 7; }
+__device__ __forceinline__ int code_off(int rr, int byte) {
+  return ((((byte >> 4) ^ row_blk(rr)) << 4) | (byte & 15));
+}
+__device__ __forceinline__ int hscale_col(int rr, int sc) { return sc ^ (2 * row_blk(rr)); }
+
+template <typename IdxT>
+__device__ __forceinline__ IdxT swizzled_scale_offset_t(IdxT r, IdxT c, IdxT ncw) {
+  return (((r >> 7) * ncw + (c >> 2)) << 9) + ((r & 31) << 4) + (((r >> 5) & 3) << 2) + (c & 3);
+}
+
+template <bool kFastMath, bool kStochastic, typename IdxT>
+__global__ void __launch_bounds__(kThreads, 3)
+    direct_receive_kernel(const uint8_t *__restrict__ packed, const int64_t *counts, int num_groups,
+                          int64_t capacity, int H, int64_t row_bytes,
+                          const int *__restrict__ gmax_bits, uint32_t sign_mask,
+                          const int64_t *__restrict__ rng_state, uint8_t *__restrict__ row_data,
+                          uint8_t *__restrict__ row_scale, uint8_t *__restrict__ col_data,
+                          uint8_t *__restrict__ col_scale, float *__restrict__ row_amax,
+                          float *__restrict__ col_amax) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && FP4_TYPE_SUPPORTED
+  __shared__ Groups s;
+  // Double-buffered tile inputs, filled with cp.async one tile ahead.
+  __shared__ __align__(16) uint8_t s_codes_buf[2][kTileM][kTileK / 2];
+  __shared__ __align__(16) uint8_t s_bscale_buf[2][kTileM][kTileK / 16];
+  __shared__ __align__(16) float s_tscale_buf[2][kTileM];
+  __shared__ __align__(16) __half2 s_hscale[kTileM][kTileK / 16];  // b * ts / G * sign / 4, x2
+  load_groups(counts, num_groups, s);
+  size_t rng_seed = 0, rng_offset = 0;
+  if constexpr (kStochastic) {
+    rng_seed = static_cast<size_t>(rng_state[0]);
+    rng_offset = static_cast<size_t>(rng_state[1]);
+  }
+  if (blockIdx.x == 0) {
+    for (int g = threadIdx.x; g < num_groups; g += blockDim.x) {
+      const float G = group_scale(gmax_bits, g);
+      row_amax[g] = kNvfp4Max * G;
+      col_amax[g] = 4.0f * kNvfp4Max * G;
+    }
+  }
+
+  const IdxT total = static_cast<IdxT>(min(s.ends[num_groups - 1], capacity));
+  const IdxT col_tiles = static_cast<IdxT>(H / kTileK);
+  const IdxT num_tiles = (total / kTileM) * col_tiles;
+  const IdxT ncw_row = static_cast<IdxT>((H / 16 + 3) / 4);
+  const IdxT tscale_offset = static_cast<IdxT>(H / 2 + H / 16);
+  const IdxT rb = static_cast<IdxT>(row_bytes);
+  const IdxT half_h = static_cast<IdxT>(H / 2);
+
+  auto issue_loads = [&](IdxT tile, int buf) {
+    const IdxT lr0 = (tile / col_tiles) * kTileM;
+    const IdxT lc0 = (tile % col_tiles) * kTileK;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int idx = threadIdx.x + i * kThreads;  // 0..1023
+      const int rr = idx >> 3;                     // 8 x 16 B per row
+      const int cb = (idx & 7) * 16;
+      cp_async16(&s_codes_buf[buf][rr][code_off(rr, cb)],
+                 packed + ((lr0 + rr) * rb + lc0 / 2 + cb));
+    }
+    if (threadIdx.x < kTileM) {
+      const int rr = threadIdx.x;
+      cp_async16(&s_bscale_buf[buf][rr][0], packed + ((lr0 + rr) * rb + half_h + lc0 / 16));
+    } else {
+      const int rr = threadIdx.x - kTileM;
+      cp_async4(&s_tscale_buf[buf][rr], packed + ((lr0 + rr) * rb + tscale_offset));
+    }
+    cp_async_commit();
+  };
+
+  int buf = 0;
+  if (blockIdx.x < num_tiles) issue_loads(blockIdx.x, 0);
+  for (IdxT t = blockIdx.x; t < num_tiles; t += gridDim.x, buf ^= 1) {
+    if (t + gridDim.x < num_tiles) {
+      issue_loads(t + gridDim.x, buf ^ 1);
+      cp_async_wait<1>();
+    } else {
+      cp_async_wait<0>();
+    }
+    __syncthreads();
+    auto &s_codes = s_codes_buf[buf];
+    auto &s_bscale = s_bscale_buf[buf];
+    auto &s_tscale = s_tscale_buf[buf];
+    const IdxT r0 = (t / col_tiles) * kTileM;
+    const IdxT c0 = (t % col_tiles) * kTileK;
+    const int g = group_of_row(s, static_cast<int64_t>(r0));
+    const IdxT g_end = static_cast<IdxT>(s.ends[g]);
+    const IdxT g_rows = g == 0 ? g_end : g_end - static_cast<IdxT>(s.ends[g - 1]);
+    const IdxT g_off = g_end - g_rows;
+    const float inv_G = 1.0f / group_scale(gmax_bits, g);  // exact: G is a power of two
+
+    // The rowwise data is the sender's codes, unchanged.
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int idx = threadIdx.x + i * kThreads;
+      const int rr = idx >> 3;
+      const int cb = (idx & 7) * 16;
+      *reinterpret_cast<uint4 *>(row_data + ((r0 + rr) * half_h + c0 / 2 + cb)) =
+          *reinterpret_cast<const uint4 *>(&s_codes[rr][code_off(rr, cb)]);
+    }
+
+    // Re-expressed block scales: rowwise E4M3 (swizzled, one 4-byte word per item) and the FP16
+    // columnwise factors.
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int idx = threadIdx.x + i * kThreads;  // 0..511: 128 rows x 4 words
+      const int rr = idx & (kTileM - 1);
+      const int m = idx >> 7;
+      const float ratio = s_tscale[rr] * inv_G;
+      const float col_factor = (((sign_mask >> (rr & 15)) & 1) ? -0.25f : 0.25f);
+      uint32_t word = 0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float b = e4m3_to_float(s_bscale[rr][m * 4 + j]) * ratio;
+        word |= static_cast<uint32_t>(float_to_e4m3_satfinite(b)) << (8 * j);
+        s_hscale[rr][hscale_col(rr, m * 4 + j)] = __float2half2_rn(b * col_factor);
+      }
+      const IdxT off = swizzled_scale_offset_t<IdxT>(r0 + rr, c0 / 16 + m * 4, ncw_row);
+      *reinterpret_cast<uint32_t *>(row_scale + off) = word;
+    }
+    __syncthreads();
+
+    // Columnwise.
+    {
+      const int lane = threadIdx.x & 31;
+      const int blk = lane & 7;
+      const int cpb = (threadIdx.x >> 5) * 16 + (lane >> 3) * 4;  // first of 4 column pairs
+      const int sc = cpb >> 3;
+      const int rbase = blk * 16;
+      uint32_t cw[16];
+      __half2 hs[16];
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const int rr = rbase + i;
+        cw[i] = *reinterpret_cast<const uint32_t *>(&s_codes[rr][code_off(rr, cpb)]);
+        hs[i] = s_hscale[rr][hscale_col(rr, sc)];
+      }
+      const IdxT local = r0 - g_off;
+      const IdxT ncols = g_rows / 16;
+      const IdxT cblk = local / 16 + blk;
+      // Column k = c0 + 2 * (cpb + c) (+1) stays inside one 8-aligned group of 32 rows for c < 4,
+      // so the swizzled scale offset is base + (k % 32) * 16 and the data rows step by g_rows / 2.
+      const IdxT col_stride = g_rows / 2;
+      const IdxT k0 = c0 + 2 * cpb;
+      uint8_t *col_ptr = col_data + (g_off * half_h + local / 2 + blk * 8) + k0 * col_stride;
+      uint8_t *scl_ptr = col_scale + g_off * static_cast<IdxT>(H / 16) +
+                         swizzled_scale_offset_t<IdxT>(k0, cblk, (ncols + 3) / 4);
+      // Round to nearest: rolled (fewer registers). Stochastic: unrolled.
+      constexpr int kCUnroll = kStochastic ? 4 : 1;
+#pragma unroll kCUnroll
+      for (int c = 0; c < 4; ++c) {
+        const int cp = cpb + c;
+        __half2 v[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+          __half2 dec;
+          if constexpr (kCUnroll == 4) {
+            if (c == 0) {
+              dec = e2m1x2_byte_to_half2<0>(cw[i]);
+            } else if (c == 1) {
+              dec = e2m1x2_byte_to_half2<1>(cw[i]);
+            } else if (c == 2) {
+              dec = e2m1x2_byte_to_half2<2>(cw[i]);
+            } else {
+              dec = e2m1x2_byte_to_half2<3>(cw[i]);
+            }
+          } else {
+            dec = e2m1x2_byte_to_half2_rt(cw[i], c);
+          }
+          v[i] = __hmul2(dec, hs[i]);
+        }
+        // In-place 16-point Walsh-Hadamard butterfly.
+#pragma unroll
+        for (int h = 1; h < 16; h <<= 1) {
+#pragma unroll
+          for (int i = 0; i < 16; ++i) {
+            if ((i & h) == 0) {
+              const __half2 a = v[i], b = v[i + h];
+              v[i] = __hadd2(a, b);
+              v[i + h] = __hsub2(a, b);
+            }
+          }
+        }
+        __half2 m2 = __habs2(v[0]);
+#pragma unroll
+        for (int i = 1; i < 16; ++i) m2 = __hmax2(m2, __habs2(v[i]));
+        const float2 bmax = __half22float2(m2);
+        // Relative to G: block scale = bmax_rel / 24, value = y_rel / (4 * block scale).
+        const uint8_t sbx = float_to_e4m3_satfinite(fminf(bmax.x * (1.0f / 24.0f), 448.0f));
+        const uint8_t sby = float_to_e4m3_satfinite(fminf(bmax.y * (1.0f / 24.0f), 448.0f));
+        const __half2 rx = __float2half2_rn(reciprocal<kFastMath>(4.0f * e4m3_to_float(sbx)));
+        const __half2 ry = __float2half2_rn(reciprocal<kFastMath>(4.0f * e4m3_to_float(sby)));
+        uint32_t ox[2], oy[2];
+        if constexpr (kStochastic) {
+          // Random bits: the Philox subsequence of (tile, column pair, block half) and offsets
+          // 2 * (block % 4) + w, 4 words per 8 tokens of both columns.
+          const __half2 r2 = __halves2half2(__low2half(rx), __low2half(ry));
+          const uint64_t tid0 = static_cast<uint64_t>((blk >> 2) * 128 + cp);
+          Philox rng;
+          rng.init(rng_seed, static_cast<uint64_t>(t) * kThreads + tid0,
+                   rng_offset + 2 * (blk & 3));
+#pragma unroll
+          for (int w = 0; w < 2; ++w) {
+            const uint4 rbits = rng.generate4();
+            float fx[8], fy[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              const float2 f = __half22float2(__hmul2(v[w * 8 + j], r2));
+              fx[j] = f.x;
+              fy[j] = f.y;
+            }
+            ox[w] =
+                static_cast<uint32_t>(float4_to_e2m1x4_sr(fx[0], fx[1], fx[2], fx[3], rbits.x)) |
+                (static_cast<uint32_t>(float4_to_e2m1x4_sr(fx[4], fx[5], fx[6], fx[7], rbits.y))
+                 << 16);
+            oy[w] =
+                static_cast<uint32_t>(float4_to_e2m1x4_sr(fy[0], fy[1], fy[2], fy[3], rbits.z)) |
+                (static_cast<uint32_t>(float4_to_e2m1x4_sr(fy[4], fy[5], fy[6], fy[7], rbits.w))
+                 << 16);
+          }
+        } else {
+#pragma unroll
+          for (int w = 0; w < 2; ++w) {
+            uint32_t wx = 0, wy = 0;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+              const int i = w * 8 + p * 2;
+              // Regroup (col c, col c+1) pairs into (token i, token i+1) pairs per column.
+              const __half2 qx = __hmul2(__lows2half2(v[i], v[i + 1]), rx);
+              const __half2 qy = __hmul2(__highs2half2(v[i], v[i + 1]), ry);
+              wx |= static_cast<uint32_t>(half2_to_e2m1x2(qx)) << (8 * p);
+              wy |= static_cast<uint32_t>(half2_to_e2m1x2(qy)) << (8 * p);
+            }
+            ox[w] = wx;
+            oy[w] = wy;
+          }
+        }
+        *reinterpret_cast<uint2 *>(col_ptr + (2 * c) * col_stride) = make_uint2(ox[0], ox[1]);
+        *reinterpret_cast<uint2 *>(col_ptr + (2 * c + 1) * col_stride) = make_uint2(oy[0], oy[1]);
+        scl_ptr[(2 * c) * 16] = sbx;
+        scl_ptr[(2 * c + 1) * 16] = sby;
+      }
+    }
+    __syncthreads();
+  }
+#else
+  NVTE_DEVICE_ERROR("NVFP4 EP direct receive requires SM 10.0+.");
+#endif
+}
+
+// Receive pass 2 with the columnwise RHT on tensor cores (round-to-nearest only). The rowwise
+// output, the amaxes and the scale arithmetic are the same as in direct_receive_kernel. Only the
+// 16-point RHT runs as mma.sync m16n8k16 with FP16 inputs and FP16 accumulation:
+//   D (16 hidden columns x 16 RHT outputs) = X^T (16 columns x 16 tokens) * B (16 x 16),
+// with B the +-1 Sylvester Hadamard (constant per lane) and the per-token factor (block scale *
+// token scale / G * sign / 4) applied to X in FP16, as above. Only the FP16 summation order
+// differs from the butterfly, so a few codes can differ by one step; the error against the exact
+// RHT stays the same.
+//
+// Warp w owns RHT block w (16 tokens) of the 128x256 tile. Unit u (4 per tile) is 4 MMA M tiles.
+// Lane (gq, q) holds the 8 columns 128 (u >> 1) + 16 gq + 8 (u & 1) + [0, 8) of tokens 2q, 2q + 1,
+// 2q + 8 and 2q + 9 (one 64-bit shared-memory load serves units 2p and 2p + 1). A nibble
+// interleave of two token words gives the (token 2q, token 2q + 1) FP16 pairs of the A fragment
+// straight from the E2M1 decode. The B columns are permuted so that lane q holds RHT outputs
+// 4q..4q+3 of its two columns. Per-column amax: quad reduce-scatter; one lane per column pair
+// computes the E4M3 scale and the reciprocal, then a quad gather. The codes are staged in shared
+// memory and written as 16-byte chunks after the next tile's first barrier (2 barriers per tile).
 // D (2 x half2) = A (16x16 FP16) * B (16x8 FP16), FP16 accumulation from zero.
 __device__ __forceinline__ void mma_rht(uint32_t &d0, uint32_t &d1, uint32_t a0, uint32_t a1,
                                         uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
@@ -839,7 +917,8 @@ __global__ void __launch_bounds__(kThreads, 3)
                          (((((c0 >> 7) * ncw_col) + (cblk >> 2)) << 9) + ((ysc & 31) << 4) +
                           (((ysc >> 5) & 3) << 2) + (cblk & 3));
       const idx_t scl_step = ncw_col << 9;
-#pragma unroll
+      // Unrolled by 2 only: a full unroll needs more registers than 3 CTAs per SM allow.
+#pragma unroll 2
       for (int up = 0; up < 2; ++up) {
         uint2 Xw[4];
 #pragma unroll
@@ -1075,10 +1154,12 @@ void direct_receive(const Tensor &packed, const Tensor &counts, Tensor &workspac
                                           reinterpret_cast<float *>(row_amax.data.dptr),
                                           reinterpret_cast<float *>(col_amax.data.dptr));
   };
-  // Round to nearest: columnwise RHT on tensor cores. That kernel uses 32-bit offsets, so larger
-  // buffers use the CUDA-core kernel. Stochastic rounding always uses the CUDA-core kernel.
+  // Round to nearest: columnwise RHT on tensor cores. Stochastic rounding: CUDA cores. Both use
+  // 32-bit offsets when every offset fits; larger buffers use the CUDA-core kernel with 64-bit
+  // offsets.
   constexpr size_t kMax32 = size_t{1} << 31;
-  const bool use_mma = rng == nullptr && capacity * row_bytes < kMax32 && data_bytes < kMax32;
+  const bool fits32 = capacity * row_bytes < kMax32 && data_bytes < kMax32;
+  const bool use_mma = rng == nullptr && fits32;
   auto launch_mma = [&](auto kernel) {
     NVTE_CHECK_CUDA(
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMmaSmemBytes));
@@ -1099,12 +1180,20 @@ void direct_receive(const Tensor &packed, const Tensor &counts, Tensor &workspac
   if (use_mma) {
     use_fast_math ? launch_mma(direct_receive_mma_kernel<true>)
                   : launch_mma(direct_receive_mma_kernel<false>);
+  } else if (fits32) {
+    if (use_fast_math) {
+      rng != nullptr ? launch(direct_receive_kernel<true, true, uint32_t>)
+                     : launch(direct_receive_kernel<true, false, uint32_t>);
+    } else {
+      rng != nullptr ? launch(direct_receive_kernel<false, true, uint32_t>)
+                     : launch(direct_receive_kernel<false, false, uint32_t>);
+    }
   } else if (use_fast_math) {
-    rng != nullptr ? launch(direct_receive_kernel<true, true>)
-                   : launch(direct_receive_kernel<true, false>);
+    rng != nullptr ? launch(direct_receive_kernel<true, true, uint64_t>)
+                   : launch(direct_receive_kernel<true, false, uint64_t>);
   } else {
-    rng != nullptr ? launch(direct_receive_kernel<false, true>)
-                   : launch(direct_receive_kernel<false, false>);
+    rng != nullptr ? launch(direct_receive_kernel<false, true, uint64_t>)
+                   : launch(direct_receive_kernel<false, false, uint64_t>);
   }
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
