@@ -2961,8 +2961,7 @@ def test_noncontiguous():
 
 
 # ---------------------------------------------------------------------------
-# Fused wgrad accumulation always adds into main_grad. is_first_microbatch only controls the
-# weight cache.
+# Fused wgrad accumulation always adds into main_grad.
 # ---------------------------------------------------------------------------
 
 _MG_HIDDEN = 64

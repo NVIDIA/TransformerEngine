@@ -756,9 +756,6 @@ class TransformerLayer(torch.nn.Module):
 
             * during FP8 training, it allows caching of the FP8 versions of
               the weights
-            * it does not change how weight gradients are written: with
-              ``fuse_wgrad_accumulation=True`` they are always added into
-              ``main_grad``
         checkpoint_core_attention: bool, default = False
             If ``True``, forward activations for core attention are recomputed
             during the backward pass in order to save memory that would

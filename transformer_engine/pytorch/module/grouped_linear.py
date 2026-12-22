@@ -663,7 +663,6 @@ def _grouped_linear_backward_impl(
         accumulate_wgrad_into_param_main_grad = False
     else:
         # Always add into main_grad: its owner sets it to zero at the start of each step.
-        # is_first_microbatch only controls the weight cache.
         accumulate_wgrad_into_param_main_grad = args.fuse_wgrad_accumulation
 
     if is_dist_weight:
@@ -1235,7 +1234,6 @@ def _grouped_linear_graph_safe_backward(
         accumulate_wgrad_into_param_main_grad = False
     else:
         # Always add into main_grad: its owner sets it to zero at the start of each step.
-        # is_first_microbatch only controls the weight cache.
         accumulate_wgrad_into_param_main_grad = args.fuse_wgrad_accumulation
 
     if args.weights_requires_grad:
@@ -1760,9 +1758,8 @@ class GroupedLinear(TransformerEngineBaseModule):
                              size to accumulate gradients in. This argument along with
                              weight tensor having attribute 'overwrite_main_grad' set to True
                              will overwrite ``main_grad`` instead of accumulating.
-                             Otherwise the weight gradient is always added into ``main_grad``,
-                             also when ``is_first_microbatch=True``. The caller must set
-                             ``main_grad`` to zero at the start of each step.
+                             Otherwise the weight gradient is always added into ``main_grad``.
+                             The caller must set ``main_grad`` to zero at the start of each step.
     return_bias : bool, default = False
                  when set to ``True``, this module will not apply the additive bias itself, but
                  instead return the bias value during the forward pass together with the
@@ -2376,9 +2373,6 @@ class GroupedLinear(TransformerEngineBaseModule):
                                caching of the GEMM-swizzled scales. After such weights are
                                updated in place, the next call must pass ``True``.
 
-                             It does not change how the weight gradient is written: with
-                             ``fuse_wgrad_accumulation=True`` the weight gradient is always
-                             added into ``main_grad``.
         out : torch.Tensor, default = None
              Optional preallocated buffer for the forward output; the returned tensor
              aliases it with no copy. Must be a 2D, contiguous, non-grad tensor of shape
