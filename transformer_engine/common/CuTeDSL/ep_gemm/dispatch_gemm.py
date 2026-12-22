@@ -251,12 +251,12 @@ def _glu_parameters(cfg):
     """The clamped gate uses SiLU, with no shift of the up branch."""
     if not cfg.swiglu_limit:
         return {}
-    return dict(
-        linear_offset=0.0,
-        geglu_alpha=1.0,
-        glu_clamp_max=cfg.swiglu_limit,
-        glu_clamp_min=-cfg.swiglu_limit,
-    )
+    return {
+        "linear_offset": 0.0,
+        "geglu_alpha": 1.0,
+        "glu_clamp_max": cfg.swiglu_limit,
+        "glu_clamp_min": -cfg.swiglu_limit,
+    }
 
 
 def _compile_forward(cfg: DispatchGemmConfig):
