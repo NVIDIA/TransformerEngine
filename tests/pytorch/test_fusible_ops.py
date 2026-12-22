@@ -2949,6 +2949,18 @@ class TestBasicOps:
         )
 
     @pytest.mark.parametrize("dtype", _dtypes)
+    def test_swiglu_fast_math(self, monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype) -> None:
+        """SwiGLU with NVTE_USE_FAST_MATH=1 (fast SiLU in the forward)"""
+        monkeypatch.setenv("NVTE_USE_FAST_MATH", "1")
+        self.test_swiglu(
+            out_shape=(64, 256),
+            dtype=dtype,
+            quantization=None,
+            quantize_forward=False,
+            quantize_backward=False,
+        )
+
+    @pytest.mark.parametrize("dtype", _dtypes)
     @pytest.mark.parametrize("glu_interleave_size", (None, 32))
     @pytest.mark.parametrize("betas", ((4.0, 25.0), (3.0, 12.0)))
     def test_situglu(
