@@ -398,6 +398,8 @@ void nvte_ep_nvfp4_unpack(const NVTETensor packed, const NVTETensor counts, NVTE
  *  tokens, quantized in the same pass. Second-level amaxes are row_amax[g] = 6 * 448 * G and
  *  col_amax[g] = 4 * 6 * 448 * G (a bound of the post-RHT amax, so no amax pass is needed).
  *  Scales use the GEMM-swizzled layout. Bounded on device by ``counts`` (CUDA-graph safe).
+ *  With round-to-nearest, the RHT runs on tensor cores (FP16 MMA); with stochastic rounding, on
+ *  CUDA cores. The two summation orders can change a few columnwise codes by one step.
  *
  *  \param[in]     packed         Packed rows (see above), kByte [R, row_bytes]; R % 128 == 0.
  *  \param[in]     counts         int64 [G] on device, 1 <= G <= 128.

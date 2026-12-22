@@ -292,6 +292,110 @@ def test_direct_receive_rowwise_exact_and_columnwise_quality(hidden, counts_list
     assert got_err < 1.05 * te_err + 1e-4
 
 
+def _e2m1_rn(q):
+    """Round to the E2M1 grid, nearest with ties to even, satfinite; returns the grid values."""
+    a = q.abs()
+    code = torch.zeros_like(a, dtype=torch.int64)
+    for thr, strict in ((0.25, True), (0.75, False), (1.25, True), (1.75, False), (2.5, True)):
+        code += (a > thr) if strict else (a >= thr)
+    code += (a >= 3.5).long() + (a > 5.0).long()
+    return E2M1.to(q.device, torch.float64)[code] * torch.sign(q)
+
+
+def _columnwise_rht_reference(packed, hidden, counts_list):
+    """FP64 reference of the round-to-nearest columnwise operand: the same FP16 inputs as the
+    kernel (codes times the FP16 per-token factor) and the same scale arithmetic, but an exact
+    16-point RHT. Returns (E4M3 block scales as float, dequantized values, exact RHT values), each
+    as a list of [hidden, n] tensors per non-empty group."""
+    lut = LUT.to("cuda", torch.float64)
+    signs = get_wgrad_sign_vector("cuda").to(torch.float64)
+    had = (get_hadamard_matrix(16, "cuda").to(torch.float64) * 4).round()  # +-1 Sylvester
+    ts = _token_scales(packed, hidden).double()
+    codes = lut[_codes(packed[:, : hidden // 2])]  # [rows, hidden]
+    bscale = packed[:, hidden // 2 : hidden // 2 + hidden // 16].contiguous()
+    bscale = bscale.view(torch.float8_e4m3fn).double()
+    scales, deq, exact = [], [], []
+    off = 0
+    for n in counts_list:
+        if n == 0:
+            continue
+        seg = ts[off : off + n]
+        G = seg.max().item() if seg.max().item() > 0 else 1.0
+        b = bscale[off : off + n] * (seg / G)[:, None]  # [n, hidden / 16]
+        factor = (b * (0.25 * signs.repeat(n // 16))[:, None]).half().double()
+        x = codes[off : off + n] * factor.repeat_interleave(16, dim=1)  # [n, hidden]
+        y = torch.einsum("ij,bjk->bik", had, x.view(n // 16, 16, hidden))  # exact RHT
+        y = y.permute(2, 0, 1)  # [hidden, n / 16, 16]
+        bmax = y.abs().amax(dim=-1).float()
+        sb = (bmax * (1.0 / 24.0)).clamp_max(448.0).to(torch.float8_e4m3fn).double()
+        q = y / (4 * sb[..., None]).clamp_min(1e-30)
+        deq.append((_e2m1_rn(q) * 4 * sb[..., None]).reshape(hidden, n))
+        scales.append(sb)
+        exact.append(y.reshape(hidden, n))
+        off += n
+    return scales, deq, exact
+
+
+@pytest.mark.parametrize("hidden", [512, 7168])
+@pytest.mark.parametrize("counts_list", [[256, 0, 512, 256], [384, 128]])
+def test_direct_receive_tensor_core_rht_matches_fp64_reference(hidden, counts_list):
+    """The round-to-nearest receive runs the RHT on tensor cores (FP16 MMA). Only the FP16
+    summation order differs from an exact RHT: few block scales and codes may move by one step,
+    and the error against the exact RHT stays at the reference level."""
+    counts = torch.tensor(counts_list, dtype=torch.int64, device="cuda")
+    total = sum(counts_list)
+    x = _tokens(total + 128, hidden, seed=11 * total + hidden, spread=(-0.45, 0.45))
+    packed = _pack(x)
+    g = _receive(packed, hidden, counts)
+    ref_scales, ref_deq, exact = _columnwise_rht_reference(packed[:total], hidden, counts_list)
+    lut = LUT.to("cuda", torch.float64)
+    grid = torch.cat([-E2M1[1:].flip(0), E2M1]).to("cuda", torch.float64)  # one zero
+    off = 0
+    gi = 0
+    scale_diff = code_diff = blocks = values = 0
+    got_err2 = ref_err2 = exact2 = 0.0
+    for n in counts_list:
+        if n == 0:
+            continue
+        data = g.columnwise_data[off * hidden // 2 : (off + n) * hidden // 2].view(hidden, n // 2)
+        k = torch.arange(hidden, device="cuda")[:, None]
+        blk = torch.arange(n // 16, device="cuda")[None, :]
+        sb_bits = g.columnwise_scale_inv[off * hidden // 16 + _swz(k, blk, n // 16)]
+        sb = sb_bits.view(torch.float8_e4m3fn).double()
+        sb_ref = ref_scales[gi]
+        # A block scale may move by at most one E4M3 step (positive E4M3 bits are monotonic).
+        ref_bits = sb_ref.to(torch.float8_e4m3fn).view(torch.uint8)
+        diff = sb_bits != ref_bits
+        steps = (sb_bits.to(torch.int64) - ref_bits.to(torch.int64)).abs()
+        assert bool((steps <= 1).all()), "a block scale moved by more than one step"
+        scale_diff += int(diff.sum())
+        blocks += sb.numel()
+        # Where the block scales agree, a code may move by at most one grid step.
+        vals = lut[_codes(data)]
+        vals_ref = ref_deq[gi] / (4 * sb_ref.repeat_interleave(16, dim=1)).clamp_min(1e-30)
+        same = (~diff).repeat_interleave(16, dim=1)
+        idx = torch.searchsorted(grid, vals.contiguous())
+        idx_ref = torch.searchsorted(grid, vals_ref.contiguous())
+        moved = same & (vals != vals_ref)
+        assert bool(((idx - idx_ref).abs()[moved] <= 1).all()), "a code moved by > 1 step"
+        code_diff += int(moved.sum())
+        values += int(same.sum())
+        got = vals * 4 * sb.repeat_interleave(16, dim=1)
+        got_err2 += float(((got - exact[gi]) ** 2).sum())
+        ref_err2 += float(((ref_deq[gi] - exact[gi]) ** 2).sum())
+        exact2 += float((exact[gi] ** 2).sum())
+        off += n
+        gi += 1
+    got_err, ref_err = (got_err2 / exact2) ** 0.5, (ref_err2 / exact2) ** 0.5
+    print(
+        f"tensor-core RHT: scales differ {scale_diff / blocks:.4%}, codes differ"
+        f" {code_diff / values:.4%}, rel err {got_err:.6f} (FP64 reference {ref_err:.6f})"
+    )
+    assert scale_diff <= 0.01 * blocks
+    assert code_diff <= 0.03 * values
+    assert got_err <= 1.01 * ref_err
+
+
 def test_direct_receive_wide_token_range_rowwise_quality():
     """With token magnitudes spread over 1000x, small tokens' block scales underflow against the
     expert scale; the rowwise error stays at TE's per-tensor level."""
