@@ -452,6 +452,16 @@ def test_bf16_clamped_swiglu_v41_forward(gate_then_up):
     assert torch.count_nonzero(d[used:]) == 0
 
 
+def _clamped_v41_backward(raw_g, raw_u, da):
+    """TE retains the derivatives at g=10 and u=+/-10, before MXFP8 block scaling."""
+    g, u = raw_g.clamp(max=10), raw_u.clamp(-10, 10)
+    sigmoid = torch.sigmoid(g)
+    silu = g * sigmoid
+    dg = da * u * sigmoid * (1 + g * (1 - sigmoid)) * (raw_g <= 10)
+    du = da * silu * ((raw_u >= -10) & (raw_u <= 10))
+    return dg, du, silu * u
+
+
 @pytest.mark.parametrize("gate_then_up", [False, True])
 @requires_kernels
 def test_bf16_clamped_swiglu_v41_backward(gate_then_up):
@@ -498,11 +508,7 @@ def test_bf16_clamped_swiglu_v41_backward(gate_then_up):
     finally:
         torch.backends.cuda.matmul.allow_tf32 = previous_tf32
     raw_g, raw_u = gate[:used].float(), up[:used].float()
-    g, u = raw_g.clamp(max=10), raw_u.clamp(-10, 10)
-    sigmoid = torch.sigmoid(g)
-    silu = g * sigmoid
-    dg = da * u * sigmoid * (1 + g * (1 - sigmoid)) * (raw_g <= 10)
-    du = da * silu * ((raw_u >= -10) & (raw_u <= 10))
+    dg, du, act = _clamped_v41_backward(raw_g, raw_u, da)
     if gate_then_up:
         ref_d = torch.cat((dg, du), dim=1)
     else:
@@ -510,7 +516,7 @@ def test_bf16_clamped_swiglu_v41_backward(gate_then_up):
         ref_d = ref_d.reshape(used, 2 * ffn)
     error = (d[:used].float() - ref_d).abs()
     assert torch.all(error <= ref_d.abs() * 2**-8 + 2e-4)
-    ref_dp = (da * silu * u).sum(dim=1)
+    ref_dp = (da * act).sum(dim=1)
     torch.testing.assert_close(dprob[:used], ref_dp, rtol=2e-4, atol=0.05)
     assert torch.count_nonzero(d[used:]) == 0
     assert torch.count_nonzero(dprob[used:]) == 0
@@ -629,20 +635,37 @@ def test_ep_gemm_bf16_probability_controls_reject_mxfp8():
             tvm_ffi.get_global_func(name)(*args)
 
 
+@requires_kernels
+def test_rubin_routed_provider_requires_both_kernels(monkeypatch):
+    """A provider with only the forward activation cannot train the routed MLP."""
+    from types import SimpleNamespace
+
+    kernels = {
+        "dispatch_fwd_mxfp8_rubin": SimpleNamespace(supported_mxfp8_activations=("geglu",)),
+        "dispatch_bwd_mxfp8_rubin": SimpleNamespace(),
+    }
+    monkeypatch.setattr(dispatch_gemm, "kernel_class", kernels.__getitem__)
+    assert not dispatch_gemm.supports_rubin_mxfp8_activation(situ=False)
+    kernels["dispatch_bwd_mxfp8_rubin"].supported_mxfp8_h_activations = ("dgeglu", "dsituglu")
+    assert dispatch_gemm.supports_rubin_mxfp8_activation(situ=False)
+    assert not dispatch_gemm.supports_rubin_mxfp8_activation(situ=True)
+
+
 @pytest.mark.parametrize("situ", [False, True], ids=["clamped", "situ"])
 @requires_kernels
 def test_ep_mxfp8_routed(situ):
     """Check both probability placements, the saved BF16 state and columnwise dW2 input."""
     from dataclasses import fields
 
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("The clamped and SiTU providers require SM100 or SM103")
+    if torch.cuda.get_device_capability() == (10, 7):
+        if not dispatch_gemm.supports_rubin_mxfp8_activation(situ=situ):
+            pytest.skip("cuDNN frontend lacks Rubin MXFP8 routed activation support")
     FP8, SF = torch.float8_e4m3fn, torch.float8_e8m0fnu
     T = dispatch_gemm.ROWS_PER_TILE
     M, N, E, R, LIVE = 1024, 512, 3, 3 * T, 2 * T
 
     def _pack(scale):
-        """SM100 scale atom, 32 adjacent K elements per scale, 128 rows by four scale columns."""
+        """MXFP8 scale atom, 32 adjacent K elements per scale, 128 rows by four scale columns."""
         m, n = scale.shape
         return (
             scale.reshape(m // 128, 4, 32, n // 4, 4).permute(0, 3, 2, 1, 4).contiguous().flatten()
@@ -842,7 +865,12 @@ def test_ep_mxfp8_routed(situ):
         href = backward_act.detach() * prob[:LIVE, None]
         _, hs, hr = _qcols(href)
         observed = _uncol(h, sh)[:LIVE]
-        (grad,) = torch.autograd.grad(backward_act, c, da * prob[:LIVE, None], retain_graph=True)
+        upstream = da * prob[:LIVE, None]
+        if situ:
+            (grad,) = torch.autograd.grad(backward_act, c, upstream, retain_graph=True)
+        else:
+            dg, du, _ = _clamped_v41_backward(*c.detach().chunk(2, dim=1), upstream)
+            grad = torch.cat((dg, du), dim=1)
         dp_error = (dprob[:LIVE].double() - dot).abs()
         assert (dp_error <= bound).all()
         torch.testing.assert_close(

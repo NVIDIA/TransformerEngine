@@ -11,7 +11,7 @@ An M tile starts once each of its slots s has ``signal[s] == s``. Rows = receive
     backward  [rows,k]  [E,k,n]     d [rows,2n] = grad of c; dprob [rows] FP32, added to
 
 Forward is FC1 (gate and up alternate in 32-column blocks of ``c``, or the gate half comes first,
-as ``glu_layout`` says). Backward is the FC2 data gradient with the SwiGLU backward in the
+as ``glu_layout`` says). Backward is the FC2 data gradient with the GLU backward in the
 epilogue; its ``c`` is the FC1 output [rows,2n].
 
 Operands:
@@ -118,12 +118,23 @@ def _backward_kernel_class(mxfp8: bool):
     return kernel_class("dispatch_bwd_mxfp8_rubin" if is_sm107() else "dispatch_bwd_mxfp8")
 
 
+def supports_rubin_mxfp8_activation(*, situ: bool) -> bool:
+    """Check both halves of training before routing a window to the SM107 provider."""
+    activation = "situglu" if situ else "geglu"
+    fwd = kernel_class("dispatch_fwd_mxfp8_rubin")
+    bwd = kernel_class("dispatch_bwd_mxfp8_rubin")
+    return activation in getattr(fwd, "supported_mxfp8_activations", ()) and (
+        "d" + activation in getattr(bwd, "supported_mxfp8_h_activations", ())
+    )
+
+
 def build_kernel(cfg: DispatchGemmConfig):
     """Kernel for ``cfg``; row tiles wait on ``signal[]`` and the kernel behind it may start at
     entry."""
     rubin = is_sm107()
     if rubin and cfg.mxfp8 and (cfg.activation or cfg.swiglu_limit):
-        raise ValueError("MXFP8 SiTU and clamped SwiGLU require a Blackwell provider")
+        if not supports_rubin_mxfp8_activation(situ=bool(cfg.activation)):
+            raise ValueError("cuDNN frontend lacks the requested Rubin MXFP8 GLU or dGLU h output")
     activation = "situglu" if cfg.activation else ("geglu" if cfg.swiglu_limit else "swiglu")
     deterministic = {"deterministic": True} if cfg.backward and cfg.deterministic else {}
     if cfg.mxfp8:
@@ -350,14 +361,15 @@ def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
     n_slots = _dprob_slots_per_row(n) if cfg.deterministic else 1
     rubin = is_sm107()
     params = _glu_parameters(cfg)
+    # SM107 takes linear_offset positionally before dbias, not again in **params.
+    offset = params.pop("linear_offset", 0.0) if rubin else None
 
     @cute.jit
     def launch(
         a, b, sfb, sfa, c, d, d_col, sfd_row, sfd_col, h, sfh_col, dprob, expert_row_ends, alpha,
         prob, norm_const, workspace, stream,
     ):  # fmt: skip
-        # The SM 10.7 kernel takes the SwiGLU linear offset ahead of dbias.
-        linear_offset = (cutlass.Float32(0.0),) if rubin else ()
+        linear_offset = (cutlass.Float32(offset),) if rubin else ()
         weight = weight_view(b, n, k, experts, n_major=True)
         dprob_out = _dprob_view(cfg, dprob, rows, n_slots)
         kernel(

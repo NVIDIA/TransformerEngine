@@ -70,7 +70,8 @@ class FusedMoE(FusedOperation):
     Requirements:
       - Packed weights (``single_grouped_weight=True``) without bias: BF16 parameters, or MXFP8
         primary weights (``quantized_model_init``) under ``MXFP8BlockScaling``.
-      - ``ScaledSwiGLU`` with ``glu_interleave_size`` of 32 (the FC1 gate and up rows in
+      - ``ScaledSwiGLU``, ``ScaledClampedQGeGLU`` or ``ScaledSiTUGLU`` with
+        ``glu_interleave_size`` of 32 (the FC1 gate and up rows in
         alternating blocks of 32) or of ``None`` (the gate rows then the up rows, which needs an
         FFN size multiple of 128).
       - Contiguous forward inputs.
@@ -769,8 +770,6 @@ def _window_unsupported_reason(
         kind = "swiglu"
     else:
         return "unsupported activation"
-    if recipe is not None and kind != "swiglu" and torch.cuda.get_device_capability() == (10, 7):
-        return "MXFP8 SiTU and clamped SwiGLU require a Blackwell provider"
     config = dispatch.config
     dtypes = {w.dtype for fc in (fc1, fc2) for w in fc._get_weight_tensors()}
     reason = _moe_overlap_unsupported_reason(
@@ -791,6 +790,13 @@ def _window_unsupported_reason(
     )
     if reason is not None:
         return reason
+    if recipe is not None and kind != "swiglu" and torch.cuda.get_device_capability() == (10, 7):
+        from ....common.CuTeDSL.ep_gemm.dispatch_gemm import (  # pylint: disable=import-outside-toplevel
+            supports_rubin_mxfp8_activation,
+        )
+
+        if not supports_rubin_mxfp8_activation(situ=kind == "situglu"):
+            return "cuDNN frontend lacks the requested Rubin MXFP8 GLU or dGLU h output"
     if any(
         not isinstance(getattr(fc.weight, "quantizer", None), (type(None), MXFP8Quantizer))
         for fc in (fc1, fc2)

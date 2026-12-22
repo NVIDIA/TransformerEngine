@@ -283,7 +283,14 @@ def _make_cfg() -> _Cfg:
     T = TOKENS_PER_RANK
     active = min(cfg.num_experts, T * cfg.ep_size * TOP_K)
     overconc = cfg.num_experts // active
-    cfg.recv_capacity_per_rank = NUM_LOCAL_EXPERTS * max(T * cfg.ep_size * TOP_K, 16) * overconc * 2
+    if OVERLAP:
+        # Even if every route targets this rank, padding adds less than one tile per expert.
+        tiles = (T * cfg.ep_size * TOP_K + OVERLAP_ALIGNMENT - 1) // OVERLAP_ALIGNMENT
+        cfg.recv_capacity_per_rank = (tiles + NUM_LOCAL_EXPERTS) * OVERLAP_ALIGNMENT
+    else:
+        cfg.recv_capacity_per_rank = (
+            NUM_LOCAL_EXPERTS * max(T * cfg.ep_size * TOP_K, 16) * overconc * 2
+        )
     if OVERFLOW:
         # Undersize recv capacity so identity routing overflows a rank's budget;
         # HT requires capacity >= max_tokens_per_rank. Each expert pads to 256 rows, so one slab
@@ -1890,12 +1897,17 @@ class TestMoeEpSequential(_EpTestCase):
         if OVERFLOW or TOKENS_PER_RANK % 32:
             self.skipTest("reference needs untruncated 32-token groups")
         for recipe in _overlap_recipes():
-            if recipe is not None and torch.cuda.get_device_capability() == (10, 7):
-                continue
             for situ in (False, True):
                 if (TOP_K == 6 and situ) or (TOP_K == 16 and not situ):
                     continue
                 with self.subTest(situ=situ, recipe=recipe):
+                    if recipe is not None and torch.cuda.get_device_capability() == (10, 7):
+                        from transformer_engine.common.CuTeDSL.ep_gemm import dispatch_gemm
+
+                        if not dispatch_gemm.supports_rubin_mxfp8_activation(situ=situ):
+                            self.skipTest(
+                                "cuDNN frontend lacks Rubin MXFP8 routed activation support"
+                            )
                     self._check_routed_activation(recipe, situ)
 
     def _check_routed_activation(self, recipe, situ):
@@ -1930,7 +1942,9 @@ class TestMoeEpSequential(_EpTestCase):
             # Route to a subset of experts, leaving empty and unevenly loaded experts.
             blocks = torch.arange(TOKENS_PER_RANK, device=device)[:, None] // 32
             slots = torch.arange(TOP_K, device=device)
-            ids = (blocks + rank + seed + slots) % self.cfg.num_experts
+            # Spread each source's contiguous window across EP ranks, including at large EP.
+            start = (rank + 1) * NUM_LOCAL_EXPERTS + seed
+            ids = (blocks + start + slots) % self.cfg.num_experts
             p = torch.rand(ids.shape, device=device, generator=gen)
             p[::4, 0] = 0
             p[1::4, 0] = 0.375
