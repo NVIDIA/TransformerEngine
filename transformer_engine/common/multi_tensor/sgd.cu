@@ -43,8 +43,9 @@ struct SGDFunctor {
     // Early exit if we don't need to do anything
     if (*noop_gmem) return;
 
-    int tensor_loc = tl.block_to_tensor[blockIdx.x];
-    int chunk_idx = tl.block_to_chunk[blockIdx.x];
+    int tensor_loc;
+    int64_t chunk_idx;
+    tl.get_tensor_and_chunk(blockIdx.x, tensor_loc, chunk_idx);
     int64_t n = tl.sizes[tensor_loc];
 
     T_grad* grad_in = reinterpret_cast<T_grad*>(tl.addresses[0][tensor_loc]);

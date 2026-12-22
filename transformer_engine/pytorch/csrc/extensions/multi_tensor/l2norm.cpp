@@ -14,7 +14,8 @@ std::tuple<at::Tensor, at::Tensor> multi_tensor_l2norm_cuda(
   bool per_tensor = per_tensor_python.has_value() ? per_tensor_python.value() : false;
 
   auto float_options = tensor_lists[0][0].options().dtype(at::kFloat);
-  auto output = at::zeros({320}, float_options);
+  constexpr int kL2NormOutputSize = 2048;
+  auto output = at::zeros({kL2NormOutputSize}, float_options);
 
   at::Tensor output_per_tensor;
   at::Tensor ret_per_tensor;
@@ -58,7 +59,8 @@ std::tuple<at::Tensor, at::Tensor> multi_tensor_unscale_l2norm_cuda(
   bool per_tensor = per_tensor_python.has_value() ? per_tensor_python.value() : false;
 
   auto float_options = tensor_lists[0][0].options().dtype(at::kFloat);
-  auto output = at::zeros({320}, float_options);
+  constexpr int kL2NormOutputSize = 2048;
+  auto output = at::zeros({kL2NormOutputSize}, float_options);
 
   at::Tensor output_per_tensor;
   at::Tensor ret_per_tensor;
