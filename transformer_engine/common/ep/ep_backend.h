@@ -83,14 +83,21 @@ class EPBackend {
   void combine(NVTETensor handle_mem, const NVTETensor expert_out,
                const NVTECommWindow& expert_out_win, NVTETensor result,
                const EpSignal* combine_signal, const NVTEEpLayerConfig& layer_cfg,
-               cudaStream_t stream);
+               cudaStream_t stream, const ncclEpCombineConfig_t* config = nullptr);
+
+  // Read-only NCCL preflight, used before any routed/shared GPU initialization or launch.
+  void validate_combine_config(NVTETensor handle_mem, const NVTETensor expert_out,
+                               NVTETensor result, const EpSignal& combine_signal,
+                               const NVTEEpLayerConfig& layer_cfg,
+                               const ncclEpCombineConfig_t& config);
 
   // g_recv_topk_weights: 1D [recv_capacity] f32; grad_topk_weights: 2D [T, top_k] f32.
   void dispatch_bwd(NVTETensor handle_mem, const NVTETensor grad, const NVTECommWindow& grad_win,
                     const NVTETensor g_recv_topk_weights,
                     const NVTECommWindow& g_recv_topk_weights_win, NVTETensor grad_tokens,
                     NVTETensor grad_topk_weights, const EpSignal* combine_signal,
-                    const NVTEEpLayerConfig& layer_cfg, cudaStream_t stream);
+                    const NVTEEpLayerConfig& layer_cfg, cudaStream_t stream, int reduce_sms = 0,
+                    bool release_dependents = false);
 
   // dispatch_signal covers the rows of grad_expert_out.
   void combine_bwd(NVTETensor handle_mem, const NVTETensor grad, const NVTECommWindow& grad_win,

@@ -9,4 +9,4 @@ combine_gemm: publishes column chunks for a combine to send (FC2 forward, FC1 da
 wgrad_gemm: weight gradients chained behind the backward GEMMs.
 """
 
-from . import dispatch_gemm, combine_gemm, wgrad_gemm
+from . import dispatch_gemm, combine_gemm, wgrad_gemm, shared_gemm
