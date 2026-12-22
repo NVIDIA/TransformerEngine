@@ -98,11 +98,23 @@ class KeyedCache {
   std::unordered_map<std::string, Value> map_;
 };
 
+// std::to_string(float) rounds distinct FP32 activation parameters to the same string.
+inline std::string config_arg_key(float value) {
+  uint32_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  return std::to_string(bits);
+}
+
+template <typename T>
+std::string config_arg_key(T value) {
+  return std::to_string(value);
+}
+
 // Cache key: the prefix, every argument of the configuration, and the device architecture.
 template <typename Args>
 std::string config_key(const char *prefix, const Args &args) {
   std::string key = prefix;
-  std::apply([&](const auto &...value) { ((key += "_" + std::to_string(value)), ...); }, args);
+  std::apply([&](const auto &...value) { ((key += "_" + config_arg_key(value)), ...); }, args);
   return key + arch_key();
 }
 
@@ -198,6 +210,8 @@ struct EpDispatchGemmConfig {
   float swiglu_limit = 0.0f;
   int activation = 0;
   bool probability_in_fc2 = false;
+  float geglu_alpha = 1.0f;
+  float linear_offset = 0.0f;
 
   // In the parameter order of the get_ep_* function of CuTeDSL/ep_gemm/dispatch_gemm.py.
   auto args() const {
@@ -205,15 +219,11 @@ struct EpDispatchGemmConfig {
         static_cast<int64_t>(rows), static_cast<int64_t>(k), static_cast<int64_t>(n),
         static_cast<int64_t>(num_experts), num_clusters, backward,
         static_cast<int64_t>(scaling_mode), static_cast<int64_t>(token_alignment), device_layout,
-        d_col, h, deterministic, glu_gate_then_up, swiglu_limit, activation, probability_in_fc2);
+        d_col, h, deterministic, glu_gate_then_up, swiglu_limit, activation, probability_in_fc2,
+        geglu_alpha, linear_offset);
   }
 
-  std::string to_key() const {
-    // std::to_string rounds floating-point arguments; retain every clamp bit in the cache key.
-    uint32_t limit_bits;
-    std::memcpy(&limit_bits, &swiglu_limit, sizeof(limit_bits));
-    return config_key("ep_dispatch_gemm", args()) + "_limit" + std::to_string(limit_bits);
-  }
+  std::string to_key() const { return config_key("ep_dispatch_gemm", args()); }
 
   bool retrieve_func_from_python(const std::string &fn_name) const {
     return retrieve_from_python(*this, fn_name);

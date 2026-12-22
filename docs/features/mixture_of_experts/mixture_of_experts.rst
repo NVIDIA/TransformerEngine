@@ -761,22 +761,32 @@ Complete runnable examples:
 `examples/pytorch/ep <https://github.com/NVIDIA/TransformerEngine/tree/main/examples/pytorch/ep>`_
 and `examples/jax/ep <https://github.com/NVIDIA/TransformerEngine/tree/main/examples/jax/ep>`_.
 
-Clamped SwiGLU and SiTU with EP overlap
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Clamped SwiGLU, QGeGLU and SiTU with EP overlap
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Set ``swiglu_limit`` to a positive finite limit to clamp the gate from
-above and the up branch symmetrically. The sigmoid uses unit scale and the up
-branch has zero offset. SiTU uses 4*tanh(g/4)*sigmoid(g) times 25*tanh(u/25)
-and rejects a hard clamp. FC1 computes either activation directly from FP32
-accumulators and saves BF16 gate/up separately for backward.
+Use ``ScaledClampedQGeGLU(limit=7.0, alpha=1.702, glu_linear_offset=1.0)``
+for clamped QGeGLU. Setting ``alpha=1.0`` and ``glu_linear_offset=0.0``
+gives clamped SwiGLU. Both support contiguous gate and up halves
+(``glu_interleave_size=None``) and alternating blocks of 32.
+
+For direct EP GEMM calls, pass the same ``swiglu_limit``, ``geglu_alpha``
+and ``linear_offset`` to forward and backward. With a positive limit, clamp
+the gate from above and the up branch symmetrically, then evaluate
+``g * sigmoid(geglu_alpha * g) * (u + linear_offset)``. The sigmoid scale
+must be positive and finite and the offset finite. A zero limit disables
+clamping and requires the default scale and offset (1 and 0).
+
+SiTU uses ``4*tanh(g/4)*sigmoid(g) * 25*tanh(u/25)`` and rejects a hard
+clamp. FC1 evaluates each activation on FP32 accumulators and saves BF16
+gate/up separately for backward.
 
 For BF16 SiTU set ``activation="situglu"`` and ``probability_in_fc2=True`` on the dispatch GEMM.
 Pass the returned ``recv_topk_weights`` to the combine GEMM to apply probabilities once
-to its FP32 accumulators. Standard and clamped BF16 SwiGLU weight FC1 instead.
+to its FP32 accumulators. BF16 SwiGLU and both clamped variants weight FC1 instead.
 For MXFP8, leave the probability flag at its default. FC1 quantizes the
 unweighted activation, FC2 applies the probability and backward emits the
 columnwise weighted activation with scales. Use a cuDNN frontend supporting
-the requested dGLU activation output on Blackwell.
+the requested GLU and dGLU activation output on Blackwell or Rubin.
 
 BF16 backward can write the recomputed activation needed by the FC2 weight
 gradient directly from its fused epilogue. Allocate BF16 ``pact`` with shape

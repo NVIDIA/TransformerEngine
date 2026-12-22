@@ -67,7 +67,7 @@ bool g_ep_initialized = false;
 std::atomic<bool> g_zero_copy_enabled{false};
 
 // Sizing arguments and every layer and overlap config field of nvte_ep_overlap_workspace_size.
-using OverlapWorkspaceKey = std::array<int64_t, 14>;
+using OverlapWorkspaceKey = std::array<int64_t, 16>;
 // nvte_ep_overlap_workspace_size of the bootstrapped group by key; cleared by ep_finalize.
 std::map<OverlapWorkspaceKey, size_t> g_overlap_workspace_bytes;
 std::mutex g_overlap_workspace_mutex;
@@ -433,12 +433,13 @@ NVTEEpLayerConfig make_layer_cfg(int64_t top_k, int64_t dispatch_output_per_expe
 
 NVTEEpOverlapConfig make_overlap_cfg(int64_t combine_chunk_hidden, bool glu_gate_then_up = false,
                                      float swiglu_limit = 0.0f,
-
                                      const std::string& activation = "swiglu",
-                                     bool probability_in_fc2 = false) {
+                                     bool probability_in_fc2 = false, float geglu_alpha = 1.0f,
+                                     float linear_offset = 0.0f) {
   NVTE_CHECK(combine_chunk_hidden >= 0 && combine_chunk_hidden <= std::numeric_limits<int>::max(),
              "combine_chunk_hidden out of range: ", combine_chunk_hidden);
   NVTE_CHECK(activation == "swiglu" || activation == "situglu", "unsupported EP activation");
+  NVTE_CHECK(geglu_alpha > 0.0f, "geglu_alpha must be positive");
   return NVTEEpOverlapConfig{
       .struct_size = sizeof(NVTEEpOverlapConfig),
       .combine_chunk_hidden = static_cast<int>(combine_chunk_hidden),
@@ -446,6 +447,8 @@ NVTEEpOverlapConfig make_overlap_cfg(int64_t combine_chunk_hidden, bool glu_gate
       .swiglu_limit = swiglu_limit,
       .activation = activation == "situglu" ? NVTE_EP_ACTIVATION_SITU : NVTE_EP_ACTIVATION_SWIGLU,
       .probability_in_fc2 = probability_in_fc2 ? 1 : 0,
+      .geglu_alpha = geglu_alpha,
+      .linear_offset = linear_offset,
   };
 }
 
@@ -897,9 +900,12 @@ at::Tensor allocate_overlap_workspace(int64_t hidden_dim, int64_t ffn_dim,
                                       const NVTEEpOverlapConfig& overlap_cfg,
                                       const at::Tensor& like) {
   static_assert(sizeof(NVTEEpLayerConfig) == 32, "key every NVTEEpLayerConfig field");
-  static_assert(sizeof(NVTEEpOverlapConfig) == 32, "key every NVTEEpOverlapConfig field");
-  uint32_t swiglu_limit_bits;
-  std::memcpy(&swiglu_limit_bits, &overlap_cfg.swiglu_limit, sizeof(swiglu_limit_bits));
+  static_assert(sizeof(NVTEEpOverlapConfig) == 40, "key every NVTEEpOverlapConfig field");
+  const auto float_bits = [](float value) {
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+  };
   const OverlapWorkspaceKey key{
       hidden_dim,
       ffn_dim,
@@ -912,9 +918,11 @@ at::Tensor allocate_overlap_workspace(int64_t hidden_dim, int64_t ffn_dim,
       layer_cfg.topk_idx_dtype,
       overlap_cfg.combine_chunk_hidden,
       overlap_cfg.glu_gate_then_up,
-      swiglu_limit_bits,
+      float_bits(overlap_cfg.swiglu_limit),
       overlap_cfg.activation,
-      overlap_cfg.probability_in_fc2};
+      overlap_cfg.probability_in_fc2,
+      float_bits(overlap_cfg.geglu_alpha),
+      float_bits(overlap_cfg.linear_offset)};
   size_t bytes = 0;
   {
     std::lock_guard<std::mutex> lock(g_overlap_workspace_mutex);
@@ -1036,7 +1044,8 @@ py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::o
                                bool glu_gate_then_up, py::object transport_quantizer,
                                py::object transport_out, py::object counts_ready,
                                int64_t combine_chunk_hidden, float swiglu_limit,
-                               const std::string& activation, bool probability_in_fc2) {
+                               const std::string& activation, bool probability_in_fc2,
+                               float geglu_alpha, float linear_offset) {
   init_extension();
   check_cuda_operands({{"handle_mem", operand(handle_mem)},
                        {"topk_idx", operand(topk_idx)},
@@ -1122,7 +1131,8 @@ py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::o
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
                                   get_contiguous_topk_idx_te_dtype(topk_idx));
   const auto overlap_cfg = make_overlap_cfg(combine_chunk_hidden, glu_gate_then_up, swiglu_limit,
-                                            activation, probability_in_fc2);
+                                            activation, probability_in_fc2, geglu_alpha,
+                                            linear_offset);
   // Forward: no weight gradient.
   auto workspace_t = allocate_overlap_workspace(hidden, ffn, num_experts, rows, false, mxfp8,
                                                 layer_cfg, overlap_cfg, tokens_per_expert);
@@ -1204,7 +1214,7 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
                          std::optional<at::Tensor> weight_grad, bool accumulate_weight_grad,
                          bool symm_input, bool glu_gate_then_up, py::object transport_quantizer,
                          py::object transport_out, int64_t combine_chunk_hidden, float swiglu_limit,
-                         const std::string& activation) {
+                         const std::string& activation, float geglu_alpha, float linear_offset) {
   init_extension();
   check_cuda_operands({{"handle_mem", operand(handle_mem)},
                        {"gemm_out", operand(gemm_out)},
@@ -1246,8 +1256,8 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
   const NVTECommWindow grad_result_win = symm_input ? make_input_window(grad_result) : kNoWindow;
   auto layer_cfg = make_layer_cfg(top_k, dispatch_output_per_expert_alignment,
                                   get_topk_idx_te_dtype(topk_idx_dtype));
-  const auto overlap_cfg =
-      make_overlap_cfg(combine_chunk_hidden, glu_gate_then_up, swiglu_limit, activation);
+  const auto overlap_cfg = make_overlap_cfg(combine_chunk_hidden, glu_gate_then_up, swiglu_limit,
+                                            activation, false, geglu_alpha, linear_offset);
   // FC2 weight is [experts, hidden, ffn]; size the wgrad region when a weight gradient is written.
   const NVTEShape weight_shape = weight_te.shape();
   NVTE_CHECK(weight_shape.ndim == 3, "weight must be [experts, out_features, in_features]");
@@ -1387,7 +1397,8 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("transport_quantizer") = py::none(), py::arg("transport_out") = py::none(),
         py::arg("counts_ready") = py::none(), py::arg("combine_chunk_hidden") = 0,
         py::arg("swiglu_limit") = 0.0f, py::arg("activation") = "swiglu",
-        py::arg("probability_in_fc2") = false);
+        py::arg("probability_in_fc2") = false, py::arg("geglu_alpha") = 1.0f,
+        py::arg("linear_offset") = 0.0f);
   m.def("ep_combine_gemm_fwd", &ep_combine_gemm_fwd, "EP second GEMM overlapped with the combine",
         py::arg("handle_mem"), py::arg("gemm_in"), py::arg("expert_token_offsets"),
         py::arg("weight"), py::arg("expert_out"), py::arg("result"), py::arg("top_k"),
@@ -1404,7 +1415,8 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("accumulate_weight_grad") = false, py::arg("symm_input") = false,
         py::arg("glu_gate_then_up") = false, py::arg("transport_quantizer") = py::none(),
         py::arg("transport_out") = py::none(), py::arg("combine_chunk_hidden") = 0,
-        py::arg("swiglu_limit") = 0.0f, py::arg("activation") = "swiglu");
+        py::arg("swiglu_limit") = 0.0f, py::arg("activation") = "swiglu",
+        py::arg("geglu_alpha") = 1.0f, py::arg("linear_offset") = 0.0f);
   m.def("ep_dispatch_gemm_bwd", &ep_dispatch_gemm_bwd,
         "Backward of the first GEMM and the dispatch", py::arg("handle_mem"),
         py::arg("grad_gemm_out"), py::arg("grad_recv_topk_weights"),

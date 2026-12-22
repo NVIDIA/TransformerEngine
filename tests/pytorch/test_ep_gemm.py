@@ -6,6 +6,7 @@
 
 # pylint: disable=wrong-import-position
 
+import math
 import os
 
 import pytest
@@ -379,7 +380,7 @@ def test_ep_gemm_config_field_order():
         dispatch_gemm.DispatchGemmConfig: [
             "rows", "k", "n", "num_experts", "num_clusters", "backward", "scaling_mode",
             "token_alignment", "device_layout", "d_col", "h", "deterministic", "glu_gate_then_up",
-            "swiglu_limit", "activation", "probability_in_fc2",
+            "swiglu_limit", "activation", "probability_in_fc2", "geglu_alpha", "linear_offset",
         ],
         combine_gemm.CombineGemmConfig: [
             "rows", "k", "n", "num_experts", "num_clusters", "n_chunk", "dependents_at_entry",
@@ -407,11 +408,39 @@ def test_ep_gemm_requires_cudnn_frontend(monkeypatch, supported):
             common.require_cudnn_frontend()
 
 
+_CLAMPED_CASES = pytest.mark.parametrize(
+    "hidden,ffn,limit,slope,offset",
+    [
+        pytest.param(5120, 2304, 10.0, 1.0, 0.0, id="clamped_swiglu"),
+        pytest.param(6144, 3072, 7.0, 1.702, 1.0, id="clamped_qgeglu"),
+    ],
+)
+
+
+def _split_glu(x, gate_then_up):
+    if gate_then_up:
+        return x.chunk(2, dim=1)
+    pairs = x.reshape(x.shape[0], -1, 2, 32)
+    return pairs[:, :, 0].flatten(1), pairs[:, :, 1].flatten(1)
+
+
+def _join_glu(g, u, gate_then_up):
+    if gate_then_up:
+        return torch.cat((g, u), dim=1)
+    return torch.stack((g.unflatten(1, (-1, 32)), u.unflatten(1, (-1, 32))), dim=2).flatten(1)
+
+
+def _clamped_glu(g, u, limit, slope, offset):
+    g = g.clamp(max=limit)
+    return g * torch.sigmoid(slope * g) * (u.clamp(-limit, limit) + offset)
+
+
+@_CLAMPED_CASES
 @pytest.mark.parametrize("gate_then_up", [False, True])
 @requires_kernels
-def test_bf16_clamped_swiglu_v41_forward(gate_then_up):
-    """V4.1 widths: fused activation uses FP32 gate/up, including saturation."""
-    hidden, ffn, experts, rows = 5120, 2304, 3, 3 * TILE
+def test_bf16_clamped_glu_forward(gate_then_up, hidden, ffn, limit, slope, offset):
+    """Fused activation uses FP32 gate/up, including saturation."""
+    experts, rows = 3, 3 * TILE
     cfg = dispatch_gemm.DispatchGemmConfig(
         rows,
         hidden,
@@ -419,7 +448,9 @@ def test_bf16_clamped_swiglu_v41_forward(gate_then_up):
         experts,
         8,
         glu_gate_then_up=gate_then_up,
-        swiglu_limit=10.0,
+        swiglu_limit=limit,
+        geglu_alpha=slope,
+        linear_offset=offset,
     )
     gen = torch.Generator(device="cuda").manual_seed(310)
     a = torch.randn(rows, hidden, generator=gen, device="cuda").bfloat16()
@@ -439,34 +470,34 @@ def test_bf16_clamped_swiglu_v41_forward(gate_then_up):
         [a[:TILE].double() @ b[0].double().T, a[TILE:used].double() @ b[2].double().T]
     ).float()
     torch.testing.assert_close(c[:used].float(), raw, rtol=2**-8, atol=2e-4)
-    if gate_then_up:
-        gate, up = raw.chunk(2, dim=1)
-    else:
-        paired = raw.reshape(used, ffn // 32, 2, 32)
-        gate, up = paired[:, :, 0].flatten(1), paired[:, :, 1].flatten(1)
-    assert (gate > 10).any() and (up < -10).any() and (up > 10).any()
-    ref = torch.nn.functional.silu(gate.clamp(max=10)) * up.clamp(-10, 10)
+    gate, up = _split_glu(raw, gate_then_up)
+    assert (gate > limit).any() and (up < -limit).any() and (up > limit).any()
+    ref = _clamped_glu(gate, up, limit, slope, offset)
     error = (d[:used].float() - ref).abs()
     assert torch.all(error <= ref.abs() * 2**-8 + 1e-3)
     assert torch.count_nonzero(c[used:]) == 0
     assert torch.count_nonzero(d[used:]) == 0
 
 
-def _clamped_v41_backward(raw_g, raw_u, da):
-    """TE retains the derivatives at g=10 and u=+/-10, before MXFP8 block scaling."""
-    g, u = raw_g.clamp(max=10), raw_u.clamp(-10, 10)
-    sigmoid = torch.sigmoid(g)
+def _clamped_backward(raw_g, raw_u, da, limit, slope, offset):
+    """Retain the derivatives at the clamp endpoints, before MXFP8 block scaling."""
+    g, u = raw_g.clamp(max=limit), raw_u.clamp(-limit, limit) + offset
+    # Match the scalar dGLU fast exponential and multiply order before E4M3 rounding.
+    # A one-ULP difference in sigmoid can move dGate across a quantization midpoint.
+    z = slope * g
+    sigmoid = (1 + torch.exp2(-z * math.log2(math.e))).reciprocal()
     silu = g * sigmoid
-    dg = da * u * sigmoid * (1 + g * (1 - sigmoid)) * (raw_g <= 10)
-    du = da * silu * ((raw_u >= -10) & (raw_u <= 10))
+    dg = da * sigmoid * (1 + z * (1 - sigmoid)) * u * (raw_g <= limit)
+    du = da * g * sigmoid * (raw_u.abs() <= limit)
     return dg, du, silu * u
 
 
+@_CLAMPED_CASES
 @pytest.mark.parametrize("gate_then_up", [False, True])
 @requires_kernels
-def test_bf16_clamped_swiglu_v41_backward(gate_then_up):
-    """V4.1 dGLU retains FP32 dactivation and uses inclusive masks at both clamp boundaries."""
-    hidden, ffn, experts, rows = 5120, 2304, 3, 3 * TILE
+def test_bf16_clamped_glu_backward(gate_then_up, hidden, ffn, limit, slope, offset):
+    """dGLU retains FP32 dactivation and uses inclusive masks at both clamp boundaries."""
+    experts, rows = 3, 3 * TILE
     cfg = dispatch_gemm.DispatchGemmConfig(
         rows,
         hidden,
@@ -476,24 +507,34 @@ def test_bf16_clamped_swiglu_v41_backward(gate_then_up):
         backward=True,
         h=False,
         glu_gate_then_up=gate_then_up,
-        swiglu_limit=10.0,
+        swiglu_limit=limit,
+        geglu_alpha=slope,
+        linear_offset=offset,
     )
     gen = torch.Generator(device="cuda").manual_seed(311)
     a = torch.randn(rows, hidden, generator=gen, device="cuda").bfloat16()
     b = (torch.randn(experts, hidden, ffn, generator=gen, device="cuda") / hidden**0.5).bfloat16()
     boundaries = torch.tensor(
-        [-11, -10.0625, -10, -9.9375, -1, 0, 1, 9.9375, 10, 10.0625, 11],
+        [
+            -limit - 1,
+            -limit - 0.0625,
+            -limit,
+            -limit + 0.0625,
+            -1,
+            0,
+            1,
+            limit - 0.0625,
+            limit,
+            limit + 0.0625,
+            limit + 1,
+        ],
         device="cuda",
         dtype=torch.bfloat16,
     )
     col = torch.arange(ffn, device="cuda")
     gate = boundaries[col % boundaries.numel()].expand(rows, -1)
     up = boundaries[(col // boundaries.numel()) % boundaries.numel()].expand(rows, -1)
-    if gate_then_up:
-        c = torch.cat((gate, up), dim=1).contiguous()
-    else:
-        c = torch.stack((gate.reshape(rows, -1, 32), up.reshape(rows, -1, 32)), dim=2)
-        c = c.reshape(rows, 2 * ffn).contiguous()
+    c = _join_glu(gate, up, gate_then_up)
     d = torch.zeros_like(c)
     dprob = torch.zeros(rows, device="cuda")
     ends = torch.tensor([TILE, TILE, 2 * TILE], dtype=torch.int64, device="cuda")
@@ -508,12 +549,8 @@ def test_bf16_clamped_swiglu_v41_backward(gate_then_up):
     finally:
         torch.backends.cuda.matmul.allow_tf32 = previous_tf32
     raw_g, raw_u = gate[:used].float(), up[:used].float()
-    dg, du, act = _clamped_v41_backward(raw_g, raw_u, da)
-    if gate_then_up:
-        ref_d = torch.cat((dg, du), dim=1)
-    else:
-        ref_d = torch.stack((dg.reshape(used, -1, 32), du.reshape(used, -1, 32)), dim=2)
-        ref_d = ref_d.reshape(used, 2 * ffn)
+    dg, du, act = _clamped_backward(raw_g, raw_u, da, limit, slope, offset)
+    ref_d = _join_glu(dg, du, gate_then_up)
     error = (d[:used].float() - ref_d).abs()
     assert torch.all(error <= ref_d.abs() * 2**-8 + 2e-4)
     ref_dp = (da * act).sum(dim=1)
@@ -595,7 +632,7 @@ def _launch_bf16_dispatch_test(cfg, a, b, c, d, ends, alpha, prob, dprob=None, h
     from dataclasses import fields
 
     args = tuple(getattr(cfg, field.name) for field in fields(cfg) if field.name != "capability")
-    name = f"test_ep_glu_{cfg.activation}_{int(cfg.backward)}_{int(cfg.glu_gate_then_up)}"
+    name = f"test_ep_glu_{cfg.activation}_{cfg.backward}_{cfg.glu_gate_then_up}_{cfg.k}_{cfg.n}"
     assert dispatch_gemm.get_ep_dispatch_gemm_function(name, *args)
     launch = tvm_ffi.get_global_func(name)
     ws_bytes, _, signal_offset, _ = dispatch_gemm.workspace_layout(cfg)
@@ -651,12 +688,27 @@ def test_rubin_routed_provider_requires_both_kernels(monkeypatch):
     assert not dispatch_gemm.supports_rubin_mxfp8_activation(situ=True)
 
 
-@pytest.mark.parametrize("situ", [False, True], ids=["clamped", "situ"])
+@pytest.mark.parametrize(
+    "limit,slope,offset",
+    [(7, 0, 1), (7, float("inf"), 1), (7, 1, float("nan")), (0, 1.702, 0), (0, 1, 1)],
+)
 @requires_kernels
-def test_ep_mxfp8_routed(situ):
+def test_ep_clamped_config_rejects_invalid_parameters(limit, slope, offset):
+    with pytest.raises(ValueError, match="geglu_alpha|swiglu_limit"):
+        dispatch_gemm.DispatchGemmConfig(
+            TILE, 1024, 512, 1, 8, swiglu_limit=limit, geglu_alpha=slope, linear_offset=offset
+        )
+
+
+@pytest.mark.parametrize("kind", ["clamped", "situ", "qgeglu"])
+@pytest.mark.parametrize("gate_then_up", [False, True])
+@requires_kernels
+def test_ep_mxfp8_routed(gate_then_up, kind):
     """Check both probability placements, the saved BF16 state and columnwise dW2 input."""
     from dataclasses import fields
 
+    situ = kind == "situ"
+    limit, slope, offset = (7.0, 1.702, 1.0) if kind == "qgeglu" else (10.0, 1.0, 0.0)
     if torch.cuda.get_device_capability() == (10, 7):
         if not dispatch_gemm.supports_rubin_mxfp8_activation(situ=situ):
             pytest.skip("cuDNN frontend lacks Rubin MXFP8 routed activation support")
@@ -725,7 +777,7 @@ def test_ep_mxfp8_routed(situ):
 
     def _launch(cfg, *args):
         fields_ = [getattr(cfg, field.name) for field in fields(cfg) if field.name != "capability"]
-        name = f"test_ep_mx_ref_{cfg.activation}_{cfg.backward}_{cfg.glu_gate_then_up}"
+        name = f"test_ep_mx_ref_{kind}_{cfg.backward}_{cfg.glu_gate_then_up}"
         assert dispatch_gemm.get_ep_dispatch_gemm_function(name, *fields_)
         size, _, offset, _ = dispatch_gemm.workspace_layout(cfg)
         workspace = torch.zeros(size, dtype=torch.uint8, device="cuda")
@@ -737,11 +789,11 @@ def test_ep_mxfp8_routed(situ):
         )
         torch.cuda.synchronize()
 
-    def _act(c, situ):
-        gate, up = c.chunk(2, 1)
+    def _act(c):
+        gate, up = _split_glu(c, gate_then_up)
         if situ:
             return (4 * torch.tanh(gate / 4) * torch.sigmoid(gate)) * (25 * torch.tanh(up / 25))
-        return torch.nn.functional.silu(gate.clamp(max=10)) * up.clamp(-10, 10)
+        return _clamped_glu(gate, up, limit, slope, offset)
 
     stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
     gen = torch.Generator(device="cuda").manual_seed(184)
@@ -778,8 +830,10 @@ def test_ep_mxfp8_routed(situ):
         num_clusters=8,
         scaling_mode=MXFP8_1D_SCALING,
         activation=int(situ),
-        glu_gate_then_up=True,
-        swiglu_limit=0.0 if situ else 10.0,
+        glu_gate_then_up=gate_then_up,
+        swiglu_limit=0.0 if situ else limit,
+        geglu_alpha=slope,
+        linear_offset=offset,
     )
     saved = zeros(R, 2 * N, dtype=torch.bfloat16)
     a = zeros(R, N, dtype=FP8)
@@ -800,18 +854,18 @@ def test_ep_mxfp8_routed(situ):
     expected = _grouped(xr, w1r.mT)
     torch.testing.assert_close(saved[:LIVE], expected.bfloat16(), rtol=0, atol=0)
     assert saved[LIVE:].count_nonzero() == 0
-    act = _act(expected, situ)
+    act = _act(expected)
     aq, asf, ar = _q(act)
     actual = _decode(a, sa)[:LIVE]
     torch.testing.assert_close(
         sa[: asf.numel()].view(torch.uint8), asf.view(torch.uint8), rtol=0, atol=0
     )
     assert (aq.float() != a[:LIVE].float()).sum() < 1e-4 * ar.numel()
-    assert (_q(_act(saved[:LIVE].float(), situ))[2] != ar).any()
+    assert (_q(_act(saved[:LIVE].float()))[2] != ar).any()
     # Reuse real FC1 outputs as FC2 inputs. Weight once on the FP32 result before BF16 storage.
     p = torch.tensor([0.0, 0.375, 0.75, 1.0, 0.37, 0.71, 0.11, 0.91], device="cuda").repeat(R // 8)
     args = (R, N, M, E, 8, 0, False, False, MXFP8_1D_SCALING)
-    name = f"test_ep_mx_fc2_{situ}"
+    name = f"test_ep_mx_fc2_{kind}_{gate_then_up}"
     assert combine_gemm.get_ep_combine_gemm_function(name, *args)
     ws = zeros(combine_gemm.get_ep_combine_gemm_workspace_layout(*args)[0], dtype=torch.uint8)
     y = zeros(R, M, dtype=torch.bfloat16)
@@ -827,7 +881,7 @@ def test_ep_mxfp8_routed(situ):
     dyc, dycs, dycr = _qcols(dy)
     da = _grouped(dyr, w2cr)
     c = saved[:LIVE].float().requires_grad_()
-    backward_act = _act(c, situ)
+    backward_act = _act(c)
     terms = da.double() * backward_act.double()
     dot = terms.sum(1)
     # The SiTU epilogue uses approximate tanh. Use a cancellation-aware
@@ -869,16 +923,24 @@ def test_ep_mxfp8_routed(situ):
         if situ:
             (grad,) = torch.autograd.grad(backward_act, c, upstream, retain_graph=True)
         else:
-            dg, du, _ = _clamped_v41_backward(*c.detach().chunk(2, dim=1), upstream)
-            grad = torch.cat((dg, du), dim=1)
+            dg, du, _ = _clamped_backward(
+                *_split_glu(c.detach(), gate_then_up), upstream, limit, slope, offset
+            )
+            grad = _join_glu(dg, du, gate_then_up)
         dp_error = (dprob[:LIVE].double() - dot).abs()
         assert (dp_error <= bound).all()
         torch.testing.assert_close(
             sh[: hs.numel()].view(torch.uint8), hs.view(torch.uint8), rtol=0, atol=0
         )
+        _, row_sf, row_grad = _q(grad)
+        if not situ:
+            # Require exact clamped dGLU scales except for zero blocks (no unique scale).
+            nonzero = _pack(grad.reshape(LIVE, -1, 32).ne(0).any(-1))
+            actual_sf = sd[: row_sf.numel()].view(torch.uint8)
+            assert torch.equal(actual_sf[nonzero], row_sf.view(torch.uint8)[nonzero])
         for got, want in (
             (observed, hr),
-            (_decode(d, sd)[:LIVE], _q(grad)[2]),
+            (_decode(d, sd)[:LIVE], row_grad),
             (_uncol(dc, sdc)[:LIVE], _qcols(grad)[2]),
         ):
             if situ:
@@ -901,7 +963,7 @@ def test_ep_mxfp8_routed(situ):
             assert (first != observed).any()
         # dW2 consumes this very h, including its per-expert column scales.
         wargs = (R, M, N, E, 8, True, False, False, MXFP8_1D_SCALING, T, LIVE)
-        name = f"test_ep_mx_dw2_{situ}_{iteration}"
+        name = f"test_ep_mx_dw2_{kind}_{gate_then_up}_{iteration}"
         assert wgrad_gemm.get_ep_wgrad_function(name, *wargs)
         wws = zeros(wgrad_gemm.get_ep_wgrad_workspace_layout(*wargs)[0], dtype=torch.uint8)
         counter = zeros(1, dtype=torch.int32)

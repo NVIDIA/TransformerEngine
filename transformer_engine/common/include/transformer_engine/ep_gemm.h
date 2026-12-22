@@ -76,6 +76,12 @@ typedef struct {
   int activation;
   /*! BF16 forward: leave FC1 activation unweighted; FC2 receives routing weights. */
   int probability_in_fc2;
+  /*! Tail padding of the original 32-byte config; ignored. */
+  int reserved;
+  /*! Positive sigmoid scale for clamped GLU. Zero-initialized configs use 1. */
+  float geglu_alpha;
+  /*! Shift of the up branch after clamping (default 0). */
+  float linear_offset;
 } NVTEEpOverlapConfig;
 
 #define NVTE_EP_OVERLAP_CONFIG_INIT {sizeof(NVTEEpOverlapConfig)}
@@ -91,6 +97,8 @@ typedef struct {
  *
  *  FC1 evaluates the activation on FP32 accumulators and saves BF16 gate/up for backward.
  *  A positive swiglu_limit clamps gate from above and up to [-limit, limit].
+ *  The clamped result is gate * sigmoid(geglu_alpha * gate) * (up + linear_offset).
+ *  Non-default scale or offset requires a positive limit.
  *  SiTU uses beta1=4 and beta2=25. BF16 probability_in_fc2 and all MXFP8 calls leave
  *  the activation unweighted. Pass recv_topk_weights to FC2 in those cases.
  *

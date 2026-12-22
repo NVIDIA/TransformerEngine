@@ -1890,29 +1890,53 @@ class TestMoeEpSequential(_EpTestCase):
         for recipe in _overlap_recipes():
             self._check_moe_overlap_op(recipe)
 
+    def _require_routed_activation(self, recipe, *, situ):
+        if recipe is not None and torch.cuda.get_device_capability() == (10, 7):
+            from transformer_engine.common.CuTeDSL.ep_gemm import dispatch_gemm
+
+            if not dispatch_gemm.supports_rubin_mxfp8_activation(situ=situ):
+                self.skipTest("cuDNN frontend lacks Rubin MXFP8 routed activation support")
+
     @_mxfp8_align_test
     @_overlap_test
     def test_moe_overlap_routed_activations(self):
         """Compare two in-flight calls with an independent reference in token and slot order."""
         if OVERFLOW or TOKENS_PER_RANK % 32:
             self.skipTest("reference needs untruncated 32-token groups")
+        # Match the routed expert widths at their model top-k. Exercise every activation
+        # for the smaller generic CI shapes.
+        cases = {4: ("qgeglu", 3072), 6: ("clamped", 2304), 16: ("situ", 3072)}
+        selected = (
+            [cases[TOP_K]] if TOP_K in cases else [(k, HIDDEN_DIM) for k, _ in cases.values()]
+        )
         for recipe in _overlap_recipes():
-            for situ in (False, True):
-                if (TOP_K == 6 and situ) or (TOP_K == 16 and not situ):
-                    continue
-                with self.subTest(situ=situ, recipe=recipe):
-                    if recipe is not None and torch.cuda.get_device_capability() == (10, 7):
-                        from transformer_engine.common.CuTeDSL.ep_gemm import dispatch_gemm
+            for kind, ffn in selected:
+                with self.subTest(kind=kind, recipe=recipe):
+                    self._require_routed_activation(recipe, situ=kind == "situ")
+                    clamp = {"qgeglu": (7.0, 1.702, 1.0), "clamped": (10.0, 1.0, 0.0)}.get(kind)
+                    self._check_routed_activation(recipe, ffn, clamp, situ=kind == "situ")
 
-                        if not dispatch_gemm.supports_rubin_mxfp8_activation(situ=situ):
-                            self.skipTest(
-                                "cuDNN frontend lacks Rubin MXFP8 routed activation support"
-                            )
-                    self._check_routed_activation(recipe, situ)
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_clamped_cache(self):
+        """Switch one parameter at a time with identical weights, routing and shapes."""
+        if OVERFLOW or TOKENS_PER_RANK % 32:
+            self.skipTest("reference needs untruncated 32-token groups")
+        for recipe in _overlap_recipes():
+            self._require_routed_activation(recipe, situ=False)
+            for clamp in (
+                None,
+                (7.0, 1.0, 0.0),
+                (7.0, 1.702, 0.0),
+                (7.0, 1.702, 1.0),
+                (0.75, 1.702, 1.0),
+                (7.0, 1.0, 0.0),
+            ):
+                with self.subTest(clamp=clamp, recipe=recipe):
+                    self._check_routed_activation(recipe, 512, clamp, exact_fc1=True)
 
-    def _check_routed_activation(self, recipe, situ):
+    def _check_routed_activation(self, recipe, ffn, clamp, *, situ=False, exact_fc1=False):
         cfg = self._overlap_config(recipe)
-        ffn = {6: 2304, 16: 3072}.get(TOP_K, HIDDEN_DIM)
         # An EpBuffer owns mutable routing state until its matching backward finishes.
         pending = []
         for seed in (17, 42):
@@ -1921,11 +1945,15 @@ class TestMoeEpSequential(_EpTestCase):
             )
             if situ:
                 act = te_ops.ScaledSiTUGLU(beta1=4.0, beta2=25.0, glu_interleave_size=None)
-            else:
+            elif clamp is not None:
+                limit, slope, offset = clamp
                 act = te_ops.ScaledClampedQGeGLU(
-                    alpha=1.0, limit=10.0, glu_linear_offset=0.0, glu_interleave_size=None
+                    alpha=slope, limit=limit, glu_linear_offset=offset, glu_interleave_size=None
                 )
-            act.set_extra_input_channel(0, "routing_weights")
+            else:
+                act = ops[2]
+            if act is not ops[2]:
+                act.set_extra_input_channel(0, "routing_weights")
             model = te_ops.Sequential(*ops[:2], act, *ops[3:])
             device, rank = self.cfg.device, self.cfg.rank
             w1, w2 = ops[1].weight, ops[3].weight
@@ -1933,10 +1961,17 @@ class TestMoeEpSequential(_EpTestCase):
                 gen = torch.Generator(device=device).manual_seed(23 + rank)
                 for op in (ops[1], ops[3]):
                     op.weight.rowwise_data.normal_(std=op.in_features**-0.5, generator=gen)
+                # In the cache test, use small multiples of powers of two for W1 and X.
+                # FP32 reduction order must not flip the saved BF16 clamp mask at 0.75.
+                if exact_fc1:
+                    w1.rowwise_data.mul_(128).round_().mul_(1 / 128)
             a, b = (self._reference_weights(op).transpose(1, 2) for op in (ops[1], ops[3]))
             gen = torch.Generator(device=device).manual_seed(seed + rank)
             shape = TOKENS_PER_RANK, HIDDEN_DIM
-            x = torch.randn(shape, device=device, generator=gen).bfloat16().requires_grad_()
+            x = torch.randn(shape, device=device, generator=gen).bfloat16()
+            if exact_fc1:
+                x.mul_(4).round_().mul_(0.25)
+            x.requires_grad_()
             dy = torch.randn(shape, device=device, generator=gen).bfloat16()
             # Complete 32-token blocks preserve columnwise scales under rank permutations.
             # Route to a subset of experts, leaving empty and unevenly loaded experts.
@@ -1956,7 +1991,7 @@ class TestMoeEpSequential(_EpTestCase):
         for model, x, ids, p, dy, y, w1, w2, a, b in reversed(pending):
             model.zero_grad(set_to_none=True)
             y.backward(dy)
-            expected = self._routed_reference(x, ids, p, dy, a, b, situ, recipe is not None)
+            expected = self._routed_reference(x, ids, p, dy, a, b, situ, clamp, recipe is not None)
             actual = (y, x.grad, p.grad, w1.grad, w2.grad)
             for name, got, ref in zip(("y", "dx", "dp", "dw1", "dw2"), actual, expected):
                 with self.subTest(tensor=name):
@@ -1964,7 +1999,7 @@ class TestMoeEpSequential(_EpTestCase):
                         got.detach(), ref.to(got.dtype), rtol=1 / 32 if recipe else 0.02
                     )
 
-    def _routed_reference(self, x, ids, p, dy, w1, w2, situ, mx):
+    def _routed_reference(self, x, ids, p, dy, w1, w2, situ, clamp, mx):
         """Use explicit GEMMs and quantization, with no EP calls or grouped kernels."""
 
         def gather(t):
@@ -1981,7 +2016,13 @@ class TestMoeEpSequential(_EpTestCase):
             gate, up = t.chunk(2, dim=1)
             if situ:
                 return 4 * (gate / 4).tanh() * gate.sigmoid() * 25 * (up / 25).tanh()
-            return torch.nn.functional.silu(gate.clamp(max=10)) * up.clamp(-10, 10)
+            if clamp is None:
+                return torch.nn.functional.silu(gate) * up
+            limit, slope, offset = clamp
+            # Keep both endpoint derivatives, including for a saved BF16 value at the limit.
+            gate = torch.where(gate > limit, limit, gate)
+            up = torch.where(up.abs() > limit, up.sign() * limit, up)
+            return gate * torch.sigmoid(slope * gate) * (up + offset)
 
         x, ids, p, dy = map(gather, (x, ids, p, dy))
         y, dx, dp = torch.zeros_like(x).float(), torch.zeros_like(x).float(), torch.zeros_like(p)

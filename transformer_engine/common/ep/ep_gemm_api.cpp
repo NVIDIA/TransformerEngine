@@ -229,6 +229,8 @@ ep::EpDispatchGemmConfig dispatch_fwd_config(const EpGemmContext& ctx, size_t ro
                                   scaling_mode, ctx.alignment(),  dispatch_writes_layout(ctx)};
   config.glu_gate_then_up = ctx.overlap_cfg.glu_gate_then_up != 0;
   config.swiglu_limit = ctx.overlap_cfg.swiglu_limit;
+  config.geglu_alpha = ctx.overlap_cfg.geglu_alpha;
+  config.linear_offset = ctx.overlap_cfg.linear_offset;
   config.activation = ctx.overlap_cfg.activation;
   config.probability_in_fc2 = ctx.overlap_cfg.probability_in_fc2 != 0;
   NVTE_CHECK(scaling_mode != NVTE_MXFP8_1D_SCALING || !config.probability_in_fc2,
@@ -246,6 +248,8 @@ ep::EpDispatchGemmConfig fc2_dgrad_config(const EpGemmContext& ctx, size_t rows,
   config.deterministic = ctx.group.deterministic != 0;
   config.glu_gate_then_up = ctx.overlap_cfg.glu_gate_then_up != 0;
   config.swiglu_limit = ctx.overlap_cfg.swiglu_limit;
+  config.geglu_alpha = ctx.overlap_cfg.geglu_alpha;
+  config.linear_offset = ctx.overlap_cfg.linear_offset;
   config.activation = ctx.overlap_cfg.activation;
   config.probability_in_fc2 = ctx.overlap_cfg.probability_in_fc2 != 0;
   NVTE_CHECK(scaling_mode != NVTE_MXFP8_1D_SCALING || !config.probability_in_fc2,

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from collections.abc import Sequence
 from typing import Any, NamedTuple, Optional
@@ -128,9 +129,10 @@ class FusedMoE(FusedOperation):
         # The FC1 gate and up rows are whole halves instead of alternating 32-row blocks.
         self._glu_gate_then_up = activation.glu_interleave_size is None
         self._situ = isinstance(activation, ScaledSiTUGLU)
-        self._limit = (
-            activation._clamped.limit if isinstance(activation, ScaledClampedQGeGLU) else 0.0
-        )
+        clamp = activation._clamped if isinstance(activation, ScaledClampedQGeGLU) else None
+        self._limit = clamp.limit if clamp else 0.0
+        self._geglu_alpha = clamp.alpha if clamp else 1.0
+        self._linear_offset = clamp.glu_linear_offset if clamp else 0.0
         self._combine_chunk_hidden = dispatch.config.combine_chunk_hidden
         # The dispatch and combine share one EpBuffer; it is read from basic_ops[0] at each forward.
 
@@ -199,6 +201,7 @@ class FusedMoE(FusedOperation):
             *operands.recv_quantizers(), **transport,
             glu_gate_then_up=self._glu_gate_then_up, counts_ready=counts_ready,
             activation="situglu" if self._situ else "swiglu", swiglu_limit=self._limit,
+            geglu_alpha=self._geglu_alpha, linear_offset=self._linear_offset,
             probability_in_fc2=self._situ and not self._mxfp8,
             combine_chunk_hidden=self._combine_chunk_hidden,
         )  # fmt: skip
@@ -338,6 +341,7 @@ class FusedMoE(FusedOperation):
             grad_recv_topk_weights, buffer.top_k, buffer.alignment, buffer.topk_idx_dtype,
             act_out=act_columnwise, **transport,
             activation="situglu" if self._situ else "swiglu", swiglu_limit=self._limit,
+            geglu_alpha=self._geglu_alpha, linear_offset=self._linear_offset,
             glu_gate_then_up=self._glu_gate_then_up,
             wgrad_input=fc2_wgrad_input, weight_grad=fc2_weight_grads[0],
             accumulate_weight_grad=fc2_accumulate, combine_chunk_hidden=self._combine_chunk_hidden,
@@ -733,7 +737,7 @@ def _moe_overlap_unsupported_reason(
     if ffn_hidden_size % 64 != 0:
         return "ffn_hidden_size must be a multiple of 64"
     if activation not in ("swiglu", "situglu", "clamped_swiglu"):
-        return "needs SwiGLU, clamped SwiGLU or SiTU"
+        return "needs SwiGLU, clamped SwiGLU/QGeGLU or SiTU"
     if glu_interleave_size not in (_GLU_BLOCK, None):
         return f"needs glu_interleave_size {_GLU_BLOCK} or None"
     if glu_interleave_size is None and ffn_hidden_size % 128 != 0:
@@ -760,11 +764,11 @@ def _window_unsupported_reason(
     elif isinstance(activation, ScaledClampedQGeGLU):
         clamp = activation._clamped
         if (
-            clamp.alpha != 1.0
-            or clamp.glu_linear_offset != 0.0
-            or not 0 < clamp.limit < float("inf")
+            not 0 < clamp.alpha < math.inf
+            or not math.isfinite(clamp.glu_linear_offset)
+            or not 0 < clamp.limit < math.inf
         ):
-            return "overlapped clamped SwiGLU needs alpha=1, offset=0 and a positive finite limit"
+            return "clamped GLU needs positive finite alpha and limit and a finite offset"
         kind = "clamped_swiglu"
     elif isinstance(activation, ScaledSwiGLU):
         kind = "swiglu"

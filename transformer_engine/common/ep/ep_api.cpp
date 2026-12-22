@@ -63,6 +63,7 @@ NVTEEpOverlapConfig transformer_engine::ep::normalize_overlap_config(
     const NVTEEpOverlapConfig* cfg) {
   // All appended fields are 32-bit. Never copy a partial activation, clamp or SM count.
   static_assert(sizeof(float) == sizeof(int) && sizeof(int) == 4);
+  static_assert(offsetof(NVTEEpOverlapConfig, geglu_alpha) == 32);
   NVTE_CHECK(cfg == nullptr || cfg->struct_size >= sizeof(NVTEEpOverlapConfig) ||
                  cfg->struct_size % sizeof(int) == 0,
              "overlap_cfg.struct_size ends inside a field");
@@ -73,6 +74,12 @@ NVTEEpOverlapConfig transformer_engine::ep::normalize_overlap_config(
              out.combine_chunk_hidden);
   NVTE_CHECK(std::isfinite(out.swiglu_limit) && out.swiglu_limit >= 0.0f,
              "swiglu_limit must be finite and >= 0 (0 = disabled), got ", out.swiglu_limit);
+  if (out.geglu_alpha == 0.0f) out.geglu_alpha = 1.0f;  // Legacy or zero-initialized config.
+  NVTE_CHECK(std::isfinite(out.geglu_alpha) && out.geglu_alpha > 0.0f &&
+                 std::isfinite(out.linear_offset),
+             "geglu_alpha must be positive and finite and linear_offset finite");
+  NVTE_CHECK(out.swiglu_limit > 0.0f || (out.geglu_alpha == 1.0f && out.linear_offset == 0.0f),
+             "non-default GLU parameters require a positive swiglu_limit");
   NVTE_CHECK(out.probability_in_fc2 == 0 || out.probability_in_fc2 == 1,
              "probability_in_fc2 must be 0 or 1");
   NVTE_CHECK(

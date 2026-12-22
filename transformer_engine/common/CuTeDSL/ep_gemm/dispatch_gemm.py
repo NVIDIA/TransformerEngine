@@ -84,6 +84,8 @@ class DispatchGemmConfig(EpGemmConfig):
     swiglu_limit: float = 0.0  # Gate upper clamp and symmetric up clamp
     activation: int = 0
     probability_in_fc2: bool = False
+    geglu_alpha: float = 1.0
+    linear_offset: float = 0.0
 
     def __post_init__(self):
         if self.mxfp8 and self.probability_in_fc2:
@@ -94,6 +96,10 @@ class DispatchGemmConfig(EpGemmConfig):
             raise ValueError("SiTU does not support SwiGLU clamping")
         if not math.isfinite(self.swiglu_limit) or self.swiglu_limit < 0:
             raise ValueError("swiglu_limit must be finite and >= 0 (0 = disabled)")
+        if not 0 < self.geglu_alpha < math.inf or not math.isfinite(self.linear_offset):
+            raise ValueError("geglu_alpha must be positive and finite and linear_offset finite")
+        if not self.swiglu_limit and (self.geglu_alpha != 1.0 or self.linear_offset != 0.0):
+            raise ValueError("non-default GLU parameters require a positive swiglu_limit")
 
     @property
     def glu_layout(self) -> str:
@@ -194,7 +200,9 @@ def build_kernel(cfg: DispatchGemmConfig):
     if cfg.backward:
         if cfg.swiglu_limit:
             common.update(
-                geglu_alpha=1.0, glu_clamp_max=cfg.swiglu_limit, glu_clamp_min=-cfg.swiglu_limit
+                geglu_alpha=cfg.geglu_alpha,
+                glu_clamp_max=cfg.swiglu_limit,
+                glu_clamp_min=-cfg.swiglu_limit,
             )
         return _backward_kernel_class(False)(
             weight_mode=moe_utils.MoEWeightMode.DENSE,
@@ -248,12 +256,12 @@ def _dprob_view(cfg: DispatchGemmConfig, dprob, rows, n_slots):
 
 
 def _glu_parameters(cfg):
-    """The clamped gate uses SiLU, with no shift of the up branch."""
+    """Clamped SwiGLU and QGeGLU share the parameterized GeGLU epilogue."""
     if not cfg.swiglu_limit:
         return {}
     return {
-        "linear_offset": 0.0,
-        "geglu_alpha": 1.0,
+        "linear_offset": cfg.linear_offset,
+        "geglu_alpha": cfg.geglu_alpha,
         "glu_clamp_max": cfg.swiglu_limit,
         "glu_clamp_min": -cfg.swiglu_limit,
     }
@@ -299,7 +307,7 @@ def _compile_backward(cfg: DispatchGemmConfig):
             rows_view(a, rows, k), weight, cutlass.Int32(0), cutlass.Int32(0), cutlass.Int64(0),
             OperandMajorMode.K, workspace.iterator, rows_view(c, rows, 2 * n),
             rows_view(d, rows, 2 * n), expert_row_ends, alpha, alpha, prob_view(prob, rows),
-            dprob_out, cutlass.Float32(0.0), None, num_clusters, stream,
+            dprob_out, cutlass.Float32(cfg.linear_offset), None, num_clusters, stream,
             activation=rows_view(h, rows, n) if cfg.h else None,
         )  # fmt: skip
 
