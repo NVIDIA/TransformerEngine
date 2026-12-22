@@ -23,7 +23,12 @@ from ...distributed import CudaRNGStatesTracker
 from ...module._common import WeightGradStore
 from ...module.base import can_fuse_weight_swizzle
 from ...module._split_quantization import _split_quantize
-from ...cpu_offload import is_cpu_offload_enabled, mark_activation_offload, start_offload
+from ...cpu_offload import (
+    is_cpu_offload_enabled,
+    mark_activation_offload,
+    mark_not_offload,
+    start_offload,
+)
 from ...quantization import FP8GlobalStateManager, QuantizerRole
 from ...quantized_tensor import QuantizedTensorStorage
 from ...tensor import (
@@ -1371,6 +1376,9 @@ class GroupedLinear(BasicOperation):
                 live_xs = [t for t in saved[offset : offset + self.num_groups] if t is not None]
                 if live_xs:
                     mark_activation_offload(*live_xs)
+            # Saved-tensor hooks may otherwise treat persistent weight wrappers as activations.
+            weight_start = offset + (1 if use_grouped_tensor_path else self.num_groups)
+            mark_not_offload(*saved[weight_start:])
 
         ctx.save_for_backward(*tensors_to_save[0])
 

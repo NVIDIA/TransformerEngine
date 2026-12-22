@@ -20,7 +20,12 @@ from packaging.version import Version as PkgVersion
 import transformer_engine_torch as tex
 from ....common.recipe import Format as RecipeFormat
 from ...constants import DType, MXFP8_BLOCK_SCALING_SIZE, NVFP4_BLOCK_SCALING_SIZE, TE_DType
-from ...cpu_offload import is_cpu_offload_enabled, mark_activation_offload, start_offload
+from ...cpu_offload import (
+    is_cpu_offload_enabled,
+    mark_activation_offload,
+    mark_not_offload,
+    start_offload,
+)
 from ...cpp_extensions import general_gemm, general_grouped_gemm_for_grouped_tensor
 from ...distributed_weight import (
     is_distributed_weight,
@@ -2406,6 +2411,12 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 fc1_weight_tensors = fc1_weights
             if fc2_is_dist:
                 fc2_weight_tensors = fc2_weights
+            if cpu_offloading:
+                # The cached GEMM operands must remain resident across microbatches.
+                if not fc1_is_dist:
+                    mark_not_offload(*fc1_weight_tensors)
+                if not fc2_is_dist:
+                    mark_not_offload(*fc2_weight_tensors)
             fc1_ctx.save_for_backward(
                 split_sizes,
                 base_split_offsets,

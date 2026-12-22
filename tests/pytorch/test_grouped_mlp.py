@@ -632,12 +632,23 @@ def test_grouped_weight_cache(
         if fused:
             _assert_fused(model)
         cached = [layer._weight_cache._value for layer in layers]
+        # Enter an offloaded region on a cache hit. Both the basic and fused
+        # operations must keep persistent weight operands out of saved-tensor offload.
+        from transformer_engine.pytorch.ops.basic import grouped_linear
+
+        offload_module = grouped_mlp_module if fused else grouped_linear
+        monkeypatch.setattr(offload_module, "is_cpu_offload_enabled", lambda: True)
         second = forward(False)
         assert calls == preparations
     for layer, entry in zip(layers, cached):
         assert entry is not None and layer._weight_cache._value is entry
         operands = [entry] if single_grouped_weight else entry
         assert all(w._with_gemm_swizzled_scales for w in operands)
+        for weight in operands:
+            # V2 marks the wrapper. V1 marks the underlying data tensors.
+            if not getattr(weight, "_TE_do_not_offload", False):
+                buffers = [t for t in weight.get_data_tensors() if t is not None]
+                assert buffers and all(getattr(t, "_TE_do_not_offload", False) for t in buffers)
 
     # Per-op None invalidates just that op, even in a fused MLP.
     third = forward(False, disable_last=True)
