@@ -5,6 +5,7 @@
  ************************************************************************/
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -24,6 +25,9 @@
 
 using namespace transformer_engine;
 using namespace test;
+
+// Exported by the TE library for tests, not declared in a public header.
+extern "C" void nvte_set_cutedsl_backend(int enabled);
 
 namespace {
 
@@ -266,7 +270,7 @@ void fill_output_sentinel(OwnedGroupedTensor &tensor) {
 }
 
 void expect_bytes_equal(const std::string &name, const void *actual_dptr,
-                        const void *expected_dptr, size_t bytes) {
+                        const void *expected_dptr, size_t bytes, bool ignore_zero_sign = false) {
   std::vector<uint8_t> actual(bytes);
   std::vector<uint8_t> expected(bytes);
   NVTE_CHECK_CUDA(
@@ -275,11 +279,27 @@ void expect_bytes_equal(const std::string &name, const void *actual_dptr,
       cudaMemcpy(expected.data(), expected_dptr, bytes, cudaMemcpyDeviceToHost));
 
   for (size_t i = 0; i < bytes; ++i) {
+    if (ignore_zero_sign && ((actual[i] | expected[i]) & 0x7F) == 0) {
+      continue;
+    }
     ASSERT_EQ(actual[i], expected[i])
         << name << " mismatch at byte " << i << ": actual="
         << static_cast<int>(actual[i]) << ", expected=" << static_cast<int>(expected[i]);
   }
 }
+
+bool cutedsl_backend_env_enabled() {
+  const char *flag = std::getenv("NVTE_ENABLE_CUTEDSL_BACKEND");
+  return flag == nullptr || flag[0] == '\0' || std::atoi(flag) != 0;
+}
+
+// Selects the CuTeDSL or CUDA kernels while in scope, then restores the
+// NVTE_ENABLE_CUTEDSL_BACKEND choice.
+class CuTeDSLBackendGuard {
+ public:
+  explicit CuTeDSLBackendGuard(bool enabled) { nvte_set_cutedsl_backend(enabled); }
+  ~CuTeDSLBackendGuard() { nvte_set_cutedsl_backend(cutedsl_backend_env_enabled()); }
+};
 
 using RequantizeParam = std::tuple<GroupShapeCase, DType, bool, bool>;
 
@@ -290,9 +310,9 @@ TEST(GroupedRequantizeTest, RejectsUnsupportedScalingModes) {
   GroupedTensorWrapper delayed(1, shape, NVTE_DELAYED_TENSOR_SCALING);
   GroupedTensorWrapper mxfp8(1, shape, NVTE_MXFP8_1D_SCALING);
 
-  EXPECT_THROW(nvte_group_requantize(delayed.data(), mxfp8.data(), nullptr, nullptr, 0),
+  EXPECT_THROW(nvte_group_requantize(delayed.data(), mxfp8.data(), nullptr, nullptr, nullptr, 0),
                std::runtime_error);
-  EXPECT_THROW(nvte_group_requantize(mxfp8.data(), delayed.data(), nullptr, nullptr, 0),
+  EXPECT_THROW(nvte_group_requantize(mxfp8.data(), delayed.data(), nullptr, nullptr, nullptr, 0),
                std::runtime_error);
 }
 
@@ -311,7 +331,7 @@ TEST(GroupedRequantizeTest, OptionalRowwiseOutputsAndAliasRules) {
                                    NVTE_MXFP8_1D_SCALING,
                                    /*rowwise=*/true, /*columnwise=*/false);
   fill_source(source, shape_info);
-  nvte_group_quantize(source.data(), input.data(), nullptr, 0);
+  nvte_group_quantize(source.data(), input.data(), nullptr, nullptr, 0);
 
   auto output = make_grouped_tensor(shape_info, DType::kFloat8E4M3,
                                     NVTE_MXFP8_1D_SCALING,
@@ -320,40 +340,40 @@ TEST(GroupedRequantizeTest, OptionalRowwiseOutputsAndAliasRules) {
   // Both rowwise output fields may be absent, including with an unallocated
   // optional dequantized descriptor (the faster path must still be selected).
   TensorWrapper unallocated;
-  nvte_group_requantize(input.data(), output.data(), unallocated.data(), nullptr, 0);
+  nvte_group_requantize(input.data(), output.data(), unallocated.data(), nullptr, nullptr, 0);
 
   auto dequantized = test::cuda_alloc(shape_info.total_elements * sizeof(bf16));
   TensorWrapper dequantized_nvte(dequantized.get(), shape_info.logical_shape, DType::kBFloat16);
-  nvte_group_requantize(input.data(), output.data(), dequantized_nvte.data(), nullptr, 0);
+  nvte_group_requantize(input.data(), output.data(), dequantized_nvte.data(), nullptr, nullptr, 0);
   output.tensor->set_with_gemm_swizzled_scales(false);
-  nvte_group_requantize(input.data(), output.data(), dequantized_nvte.data(), nullptr, 0);
+  nvte_group_requantize(input.data(), output.data(), dequantized_nvte.data(), nullptr, nullptr, 0);
   output.tensor->set_with_gemm_swizzled_scales(true);
 
   output.tensor->set_rowwise_data(input.rowwise_data.get(), DType::kFloat8E4M3,
                                    data_shape);
   // The data may alias the input even when no rowwise scale output is requested.
-  nvte_group_requantize(input.data(), output.data(), nullptr, nullptr, 0);
+  nvte_group_requantize(input.data(), output.data(), nullptr, nullptr, nullptr, 0);
 
   auto unrelated_data = test::cuda_alloc(shape_info.total_elements);
   output.tensor->set_rowwise_data(unrelated_data.get(), DType::kFloat8E4M3,
                                    data_shape);
-  EXPECT_THROW(nvte_group_requantize(input.data(), output.data(), nullptr, nullptr, 0),
+  EXPECT_THROW(nvte_group_requantize(input.data(), output.data(), nullptr, nullptr, nullptr, 0),
                std::runtime_error);
   output.tensor->set_rowwise_data(input.rowwise_data.get(), DType::kFloat8E4M3,
                                    data_shape);
 
   output.tensor->set_rowwise_scale_inv(input.rowwise_scale_inv.get(),
                                         DType::kFloat8E8M0, scale_shape);
-  EXPECT_THROW(nvte_group_requantize(input.data(), output.data(), nullptr, nullptr, 0),
+  EXPECT_THROW(nvte_group_requantize(input.data(), output.data(), nullptr, nullptr, nullptr, 0),
                std::runtime_error);
 
   output.tensor->set_with_gemm_swizzled_scales(false);
-  nvte_group_requantize(input.data(), output.data(), nullptr, nullptr, 0);
+  nvte_group_requantize(input.data(), output.data(), nullptr, nullptr, nullptr, 0);
 
   auto unrelated_scales = test::cuda_alloc(shape_info.rowwise_scale_elements);
   output.tensor->set_rowwise_scale_inv(unrelated_scales.get(),
                                         DType::kFloat8E8M0, scale_shape);
-  EXPECT_THROW(nvte_group_requantize(input.data(), output.data(), nullptr, nullptr, 0),
+  EXPECT_THROW(nvte_group_requantize(input.data(), output.data(), nullptr, nullptr, nullptr, 0),
                std::runtime_error);
   NVTE_CHECK_CUDA(cudaDeviceSynchronize());
 }
@@ -375,7 +395,7 @@ TEST(GroupedRequantizeTest, BF16IntermediateIgnoresFastMath) {
                                       /*rowwise=*/false, /*columnwise=*/true);
   auto dequantized = test::cuda_alloc(shape_info.total_elements * sizeof(bf16));
   TensorWrapper dequantized_nvte(dequantized.get(), shape_info.logical_shape, DType::kBFloat16);
-  nvte_group_requantize(input.data(), baseline.data(), dequantized_nvte.data(), nullptr, 0);
+  nvte_group_requantize(input.data(), baseline.data(), dequantized_nvte.data(), nullptr, nullptr, 0);
   std::vector<bf16> decoded(shape_info.total_elements);
   NVTE_CHECK_CUDA(cudaMemcpy(decoded.data(), dequantized.get(), decoded.size() * sizeof(bf16),
                             cudaMemcpyDeviceToHost));
@@ -389,7 +409,7 @@ TEST(GroupedRequantizeTest, BF16IntermediateIgnoresFastMath) {
                                       /*rowwise=*/false, /*columnwise=*/true);
     for (const bool return_dequantized : {false, true}) {
       nvte_group_requantize(input.data(), actual.data(),
-                           return_dequantized ? dequantized_nvte.data() : nullptr, config, 0);
+                           return_dequantized ? dequantized_nvte.data() : nullptr, nullptr, config, 0);
       expect_bytes_equal("columnwise data", actual.columnwise_data.get(),
                          baseline.columnwise_data.get(), actual.data_bytes);
       expect_bytes_equal("columnwise scales", actual.columnwise_scale_inv.get(),
@@ -397,6 +417,101 @@ TEST(GroupedRequantizeTest, BF16IntermediateIgnoresFastMath) {
     }
   }
   NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+}
+
+// Raw FP8 codes with NaN, Inf, -0, max-normal and subnormal values, and all-NaN and all -0
+// columns. The CuTeDSL kernel for varying first dims is compared byte for byte with the general
+// CUDA kernel, which requesting the dequantized output selects.
+TEST(GroupedRequantizeTest, SpecialValuesMatchGeneralKernel) {
+  if (test::getDeviceComputeCapability() < test::blackwellComputeCapability) {
+    GTEST_SKIP();
+  }
+  if (!cutedsl_backend_env_enabled()) {
+    GTEST_SKIP() << "Needs the CuTeDSL backend (disabled by NVTE_ENABLE_CUTEDSL_BACKEND=0).";
+  }
+  // An odd number of live 128 x 128 tiles, an empty member and a capacity tail.
+  const auto shape_info = make_shape_info({"Special", {{256, 384}, {0, 384}, {128, 384}}, 512});
+  const size_t cols = shape_info.logical_shape[1];
+  const std::vector<uint8_t> scale_codes = {1, 100, 110, 120, 127, 134, 200};
+  for (const DType input_dtype : {DType::kFloat8E4M3, DType::kFloat8E5M2}) {
+    const bool e5m2 = input_dtype == DType::kFloat8E5M2;
+    const uint8_t nan = e5m2 ? 0x7E : 0x7F;
+    const uint8_t max_normal = e5m2 ? 0x7B : 0x7E;
+    const uint8_t inf_or_max = e5m2 ? 0x7C : max_normal;
+    const std::vector<uint8_t> special = {nan,        static_cast<uint8_t>(nan | 0x80),
+                                          0x80,       0x00,
+                                          0x01,       0x81,
+                                          max_normal, static_cast<uint8_t>(max_normal | 0x80),
+                                          inf_or_max, static_cast<uint8_t>(inf_or_max | 0x80)};
+    std::vector<uint8_t> data(shape_info.total_elements);
+    for (size_t i = 0; i < data.size(); ++i) {
+      const size_t col = i % cols;
+      if (col == 5) {
+        data[i] = nan;
+      } else if (col == 6) {
+        data[i] = 0x80;
+      } else if (col == 7) {
+        data[i] = inf_or_max;
+      } else if (col % 4 == 0) {
+        data[i] = special[(i / cols + col) % special.size()];
+      } else {
+        data[i] = static_cast<uint8_t>((i * 2654435761u) >> 24);
+      }
+    }
+    std::vector<uint8_t> scales(shape_info.rowwise_scale_elements);
+    for (size_t i = 0; i < scales.size(); ++i) {
+      scales[i] = scale_codes[i % scale_codes.size()];
+    }
+    auto input = make_grouped_tensor(shape_info, input_dtype, NVTE_MXFP8_1D_SCALING,
+                                     /*rowwise=*/true, /*columnwise=*/false);
+    NVTE_CHECK_CUDA(
+        cudaMemcpy(input.rowwise_data.get(), data.data(), data.size(), cudaMemcpyHostToDevice));
+    NVTE_CHECK_CUDA(cudaMemcpy(input.rowwise_scale_inv.get(), scales.data(), scales.size(),
+                               cudaMemcpyHostToDevice));
+    auto dequantized = test::cuda_alloc(shape_info.total_elements * sizeof(bf16));
+    TensorWrapper dequantized_nvte(dequantized.get(), shape_info.logical_shape, DType::kBFloat16);
+
+    for (const bool swizzled : {false, true}) {
+      SCOPED_TRACE(std::string(e5m2 ? "E5M2" : "E4M3") + (swizzled ? " swizzled" : " compact"));
+      std::vector<OwnedGroupedTensor> outputs;
+      for (const bool return_dequantized : {false, true}) {
+        auto output = make_grouped_tensor(shape_info, DType::kFloat8E4M3, NVTE_MXFP8_1D_SCALING,
+                                          /*rowwise=*/false, /*columnwise=*/true, swizzled);
+        output.rowwise_scale_bytes = shape_info.rowwise_scale_elements;
+        if (swizzled) {
+          output.rowwise_scale_inv = test::cuda_alloc(output.rowwise_scale_bytes);
+        }
+        output.tensor->set_rowwise_data(input.rowwise_data.get(), input_dtype,
+                                        std::vector<size_t>{shape_info.total_elements});
+        output.tensor->set_rowwise_scale_inv(
+            swizzled ? output.rowwise_scale_inv.get() : input.rowwise_scale_inv.get(),
+            DType::kFloat8E8M0, std::vector<size_t>{shape_info.rowwise_scale_elements});
+        fill_output_sentinel(output);
+        const CuTeDSLBackendGuard backend(!return_dequantized);
+        nvte_group_requantize(input.data(), output.data(),
+                              return_dequantized ? dequantized_nvte.data() : nullptr,
+                              nullptr, nullptr, 0);
+        outputs.push_back(std::move(output));
+      }
+      NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+      const auto &fast = outputs[0];
+      const auto &general = outputs[1];
+#if CUDA_VERSION < 13010
+      // Before CUDA 13.1 the general kernel writes +0 where CuTeDSL keeps -0.
+      constexpr bool ignore_zero_sign = true;
+#else
+      constexpr bool ignore_zero_sign = false;
+#endif
+      expect_bytes_equal("columnwise data", fast.columnwise_data.get(),
+                         general.columnwise_data.get(), fast.data_bytes, ignore_zero_sign);
+      expect_bytes_equal("columnwise scales", fast.columnwise_scale_inv.get(),
+                         general.columnwise_scale_inv.get(), fast.columnwise_scale_bytes);
+      if (swizzled) {
+        expect_bytes_equal("rowwise scales", fast.rowwise_scale_inv.get(),
+                           general.rowwise_scale_inv.get(), fast.rowwise_scale_bytes);
+      }
+    }
+  }
 }
 
 TEST_P(GroupedRequantizeMXFP8TestSuite, MatchesDequantizeThenQuantize) {
@@ -422,7 +537,11 @@ TEST_P(GroupedRequantizeMXFP8TestSuite, MatchesDequantizeThenQuantize) {
                                    /*swizzled=*/false);
   fill_source(source, shape_info);
   fill_output_sentinel(input);
-  nvte_group_quantize(source.data(), input.data(), nullptr, 0);
+  TensorWrapper workspace;
+  nvte_group_quantize(source.data(), input.data(), workspace.data(), nullptr, 0);
+  auto workspace_data = test::cuda_alloc(workspace.shape().data[0]);
+  workspace.set_rowwise_data(workspace_data.get(), workspace.dtype(), workspace.shape());
+  nvte_group_quantize(source.data(), input.data(), workspace.data(), nullptr, 0);
 
   // Code under test.
   auto actual = make_grouped_tensor(shape_info, DType::kFloat8E4M3,
@@ -449,8 +568,22 @@ TEST_P(GroupedRequantizeMXFP8TestSuite, MatchesDequantizeThenQuantize) {
     dequantized_nvte.set_rowwise_data(dequantized_out.get(), DType::kBFloat16,
                                     shape_info.logical_shape);
   }
-  nvte_group_requantize(input.data(), actual.data(),
-                       return_dequantized ? dequantized_nvte.data() : nullptr, nullptr, 0);
+  test::CudaPtr<> requantize_workspace_data;
+  if (shape_info.same_last_dim) {
+    nvte_group_requantize(input.data(), actual.data(),
+                         return_dequantized ? dequantized_nvte.data() : nullptr, nullptr, nullptr, 0);
+  } else {
+    TensorWrapper requantize_workspace;
+    nvte_group_requantize(input.data(), actual.data(),
+                            return_dequantized ? dequantized_nvte.data() : nullptr,
+                            requantize_workspace.data(), nullptr, 0);
+    requantize_workspace_data = test::cuda_alloc(requantize_workspace.shape().data[0]);
+    requantize_workspace.set_rowwise_data(
+        requantize_workspace_data.get(), requantize_workspace.dtype(), requantize_workspace.shape());
+    nvte_group_requantize(input.data(), actual.data(),
+                            return_dequantized ? dequantized_nvte.data() : nullptr,
+                            requantize_workspace.data(), nullptr, 0);
+  }
 
   // Reference descriptors delimit the live prefix, while allocations retain
   // full capacity so byte comparisons also check untouched tails.
@@ -472,13 +605,27 @@ TEST_P(GroupedRequantizeMXFP8TestSuite, MatchesDequantizeThenQuantize) {
                                          NVTE_DELAYED_TENSOR_SCALING,
                                          /*rowwise=*/true, /*columnwise=*/false);
   fill_output_sentinel(dequantized);
-  nvte_group_dequantize(reference_input.data(), dequantized.data(), 0);
+  TensorWrapper dequantize_workspace;
+  nvte_group_dequantize(reference_input.data(), dequantized.data(),
+                           dequantize_workspace.data(), 0);
+  auto dequantize_workspace_data = test::cuda_alloc(dequantize_workspace.shape().data[0]);
+  dequantize_workspace.set_rowwise_data(dequantize_workspace_data.get(), dequantize_workspace.dtype(),
+                                        dequantize_workspace.shape());
+  nvte_group_dequantize(reference_input.data(), dequantized.data(),
+                           dequantize_workspace.data(), 0);
 
   auto reference_compact = make_grouped_tensor(
       reference_shape_info, DType::kFloat8E4M3, NVTE_MXFP8_1D_SCALING,
       /*rowwise=*/false, /*columnwise=*/true, /*swizzled=*/false);
   fill_output_sentinel(reference_compact);
-  nvte_group_quantize(dequantized.data(), reference_compact.data(), nullptr, 0);
+  TensorWrapper reference_workspace;
+  nvte_group_quantize(dequantized.data(), reference_compact.data(), reference_workspace.data(),
+                         nullptr, 0);
+  auto reference_workspace_data = test::cuda_alloc(reference_workspace.shape().data[0]);
+  reference_workspace.set_rowwise_data(reference_workspace_data.get(), reference_workspace.dtype(),
+                                       reference_workspace.shape());
+  nvte_group_quantize(dequantized.data(), reference_compact.data(), reference_workspace.data(),
+                         nullptr, 0);
 
   std::unique_ptr<OwnedGroupedTensor> reference_swizzled;
   if (output_swizzled) {
@@ -524,10 +671,85 @@ TEST_P(GroupedRequantizeMXFP8TestSuite, MatchesDequantizeThenQuantize) {
   EXPECT_EQ(actual.tensor->get_with_gemm_swizzled_scales(), output_swizzled);
 }
 
+// More than 32 groups, with empty groups across the 32-group boundary.
+GroupShapeCase many_groups_case() {
+  GroupShapeCase test_case{"ManyGroupsWithEmpty", {}};
+  for (size_t i = 0; i < 40; ++i) {
+    const size_t rows = (i >= 31 && i <= 33) ? 0 : 128 * (1 + i % 3);
+    test_case.shapes.emplace_back(rows, 256);
+  }
+  return test_case;
+}
+
+TEST(GroupedRequantizeTest, WorkspaceQueryAndValidation) {
+  if (test::getDeviceComputeCapability() < test::blackwellComputeCapability) GTEST_SKIP();
+  for (const auto &shape : {GroupShapeCase{"Uniform", {{128, 128}, {128, 128}}},
+                            GroupShapeCase{"VaryingLast", {{128, 128}, {128, 256}}}}) {
+    SCOPED_TRACE(shape.name);
+    const auto info = make_shape_info(shape);
+    auto input = make_grouped_tensor(info, DType::kFloat8E4M3, NVTE_MXFP8_1D_SCALING,
+                                     /*rowwise=*/true, /*columnwise=*/false);
+    auto output = make_grouped_tensor(info, DType::kFloat8E4M3, NVTE_MXFP8_1D_SCALING,
+                                      /*rowwise=*/false, /*columnwise=*/true);
+    fill_output_sentinel(output);
+    if (!info.same_last_dim) {
+      EXPECT_THROW(nvte_group_requantize(input.data(), output.data(), nullptr, nullptr, nullptr, 0),
+                   std::runtime_error);
+    }
+    TensorWrapper requirement;
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    NVTE_CHECK_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    NVTE_CHECK_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    nvte_group_requantize(input.data(), output.data(), nullptr, requirement.data(), nullptr,
+                             stream);
+    NVTE_CHECK_CUDA(cudaStreamEndCapture(stream, &graph));
+    size_t nodes = 0;
+    NVTE_CHECK_CUDA(cudaGraphGetNodes(graph, nullptr, &nodes));
+    EXPECT_EQ(nodes, 0);
+    NVTE_CHECK_CUDA(cudaGraphDestroy(graph));
+    NVTE_CHECK_CUDA(cudaStreamDestroy(stream));
+    EXPECT_EQ(requirement.dtype(), DType::kByte);
+    if (info.same_last_dim) {
+      EXPECT_EQ(requirement.shape().data[0], 1);
+    } else {
+      EXPECT_GT(requirement.shape().data[0], 1);
+    }
+    for (const auto &[ptr, bytes] :
+         {std::make_pair(output.columnwise_data.get(), output.data_bytes),
+          std::make_pair(output.columnwise_scale_inv.get(), output.columnwise_scale_bytes)}) {
+      std::vector<uint8_t> untouched(bytes);
+      NVTE_CHECK_CUDA(cudaMemcpy(untouched.data(), ptr, bytes, cudaMemcpyDeviceToHost));
+      EXPECT_EQ(untouched, std::vector<uint8_t>(bytes, 0xA5));
+    }
+    const size_t bytes = requirement.shape().data[0];
+    auto storage = test::cuda_alloc(bytes);
+    TensorWrapper workspace(storage.get(), std::vector<size_t>{bytes - 1}, DType::kByte);
+    EXPECT_THROW(nvte_group_requantize(input.data(), output.data(), nullptr, workspace.data(),
+                                          nullptr, 0),
+                 std::runtime_error);
+    if (!info.same_last_dim) {
+      workspace.set_rowwise_data(static_cast<char *>(storage.get()) + 1, DType::kByte,
+                                 std::vector<size_t>{bytes});
+      EXPECT_THROW(nvte_group_requantize(input.data(), output.data(), nullptr, workspace.data(),
+                                            nullptr, 0),
+                   std::runtime_error);
+    }
+    input.tensor->set_rowwise_data(input.rowwise_data.get(), DType::kByte,
+                                   std::vector<size_t>{info.total_elements});
+    EXPECT_THROW(nvte_group_requantize(input.data(), output.data(), nullptr, requirement.data(),
+                                          nullptr, 0),
+                 std::runtime_error);
+  }
+}
+
 const std::vector<GroupShapeCase> kGroupShapeCases = {
     {"Single", {{1024, 512}}},
     {"UniformSmall", {{512, 512}, {512, 512}, {512, 512}, {512, 512}}},
     {"VaryingFirstSmall", {{256, 256}, {1024, 256}, {128, 256}, {640, 256}}},
+    // An odd number of 128 x 128 tiles.
+    {"VaryingFirstOddTiles", {{256, 384}, {128, 384}}},
+    many_groups_case(),
     {"EmptyFront", {{0, 512}, {512, 512}, {256, 512}}},
     {"EmptyAdjacent", {{256, 384}, {0, 384}, {0, 384}, {512, 384}}},
     {"EmptyEnd", {{512, 512}, {256, 512}, {0, 512}}},

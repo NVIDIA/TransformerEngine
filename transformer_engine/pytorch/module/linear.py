@@ -17,18 +17,16 @@ from transformer_engine.common.recipe import Recipe
 
 from transformer_engine.pytorch.device import te_device_type
 from .base import (
+    dequantize_unusable_grad_output,
     fill_userbuffers_buffer_for_all_gather,
     get_cublasmp_all_gather_output,
-    get_dummy_wgrad,
+    check_ub_name_initialized,
     get_ub,
     get_ub_is_fp8,
     is_ub_initialized,
     using_cublasmp_backend,
     quantize_weight,
     TransformerEngineBaseModule,
-    _2X_ACC_FPROP,
-    _2X_ACC_DGRAD,
-    _2X_ACC_WGRAD,
 )
 from ._common import (
     can_reconstruct_wgrad_input_from_original,
@@ -70,10 +68,7 @@ from ..distributed_weight import (
     materialize_weight_for_backward,
     finalize_weight_grads,
 )
-from ..cpp_extensions import (
-    general_gemm,
-    get_cublas_workspace,
-)
+from ..cpp_extensions import general_gemm
 from ..constants import FP8BwdTensorIdx, FP8FwdTensorIdx, GemmParallelModes, dist_group_type
 from ..graph import is_graph_capturing
 from ..jit import no_torch_dynamo
@@ -139,8 +134,6 @@ class LinearFwdArgs:
     fp8_output: bool
     save_original_input: bool
     backward_override: Optional[str]
-    dgrad_use_split_accumulator: bool
-    wgrad_use_split_accumulator: bool
     custom: bool
     debug: bool
 
@@ -179,6 +172,7 @@ class LinearFwdArgs:
     # --- Misc ---
     cpu_offloading: bool
     is_grad_enabled: bool
+    return_input: bool
 
     def compile_unsupported_reason(self) -> Optional[str]:
         """Reason this config can't use the torch.compile custom-op path (else None)."""
@@ -235,6 +229,8 @@ class LinearBwdArgs:
 
     # --- Saved / restored tensors (populated at backward entry) ---
     grad_output: Optional[torch.Tensor] = None
+    # Gradient w.r.t. the input returned by forward (``return_input=True``)
+    grad_returned_input: Optional[torch.Tensor] = None
     inputmat: Optional[TensorOrQuantized] = None
     weight_fp8: Optional[TensorOrQuantized] = None
     saved_weight: Optional[TensorOrQuantized] = None
@@ -256,8 +252,6 @@ class LinearBwdArgs:
     # --- Numerical / dtype config ---
     activation_dtype: Optional[torch.dtype] = None
     fp8: bool = False
-    dgrad_use_split_accumulator: bool = _2X_ACC_DGRAD
-    wgrad_use_split_accumulator: bool = _2X_ACC_WGRAD
     backward_override: Optional[str] = None
     is_weight_param_quantized: bool = False
     custom: bool = False
@@ -542,17 +536,25 @@ def _linear_forward_impl(
     weightmat = weight
     if fp8 or debug:
         # Configure quantizer
-        # No need to set the quantizer states if weight is already quantized
         # for debug mode we create quantizer every iteration, thus we need to set the quantizer states
         if weight_quantizer is not None and (not isinstance(weight, QuantizedTensor) or debug):
-            columnwise_usage = is_grad_enabled and args.input_requires_grad and not is_fsdp2
-            if backward_override is not None:
-                columnwise_usage = False
-            if not columnwise_usage:
+            if is_grad_enabled:
+                columnwise_usage = args.input_requires_grad
+            else:
+                # If recompute is enabled, grads are disabled in the first forward pass
+                # (and intermediate inputs have requires_grad=False).
+                # Make sure cached weights have column-wise usage in this case.
                 columnwise_usage = (
-                    is_fp8_activation_recompute_enabled()
+                    args.cache_weight
+                    and is_fp8_activation_recompute_enabled()
                     and not in_fp8_activation_recompute_phase()
                 )
+            if columnwise_usage and backward_override is not None:
+                columnwise_usage = False
+            if columnwise_usage and (is_fsdp2 or is_dist_weight):
+                # FSDP2 and GTP rematerialize weights in backward,
+                # so no need to precompute data for dgrad GEMM
+                columnwise_usage = False
             weight_quantizer.set_usage(rowwise=True, columnwise=columnwise_usage)
         elif isinstance(weight, QuantizedTensor):
             weight_quantizer = weight._quantizer
@@ -590,13 +592,6 @@ def _linear_forward_impl(
         if weight_quantizer is not None:
             weight_quantizer.calibrate(weight)
 
-    # Choose whether to use GEMM kernel with split accumulator
-    use_split_accumulator = _2X_ACC_FPROP
-    if fp8:
-        recipe = FP8GlobalStateManager.get_fp8_recipe()
-        if hasattr(recipe, "fp8_gemm_fprop"):
-            use_split_accumulator = recipe.fp8_gemm_fprop.use_split_accumulator
-
     # Configure output quantizer
     if output_quantizer is not None:
         output_quantizer.set_usage(rowwise=True, columnwise=False)
@@ -620,7 +615,6 @@ def _linear_forward_impl(
         quantization_params=output_quantizer,
         out_dtype=activation_dtype,
         bias=bias,
-        use_split_accumulator=use_split_accumulator,
         ub=ub_obj,
         ub_type=ub_type,
         extra_output=reduce_scatter_out,
@@ -838,14 +832,23 @@ def _linear_forward_fake(
     weightmat_aliases_weight = False
     if fp8_or_debug:
         if weight_quantizer is not None and (not weight.is_quantized or debug):
-            columnwise_usage = is_grad_enabled and args.input_requires_grad and not args.is_fsdp2
-            if args.backward_override is not None:
-                columnwise_usage = False
-            if not columnwise_usage:
+            if is_grad_enabled:
+                columnwise_usage = args.input_requires_grad
+            else:
+                # If recompute is enabled, grads are disabled in the first forward pass
+                # (and intermediate inputs have requires_grad=False).
+                # Make sure cached weights have column-wise usage in this case.
                 columnwise_usage = (
-                    is_fp8_activation_recompute_enabled()
+                    args.cache_weight
+                    and is_fp8_activation_recompute_enabled()
                     and not in_fp8_activation_recompute_phase()
                 )
+            if columnwise_usage and args.backward_override is not None:
+                columnwise_usage = False
+            if columnwise_usage and args.is_fsdp2:
+                # FSDP2 rematerializes weights in backward,
+                # so no need to precompute data for dgrad GEMM
+                columnwise_usage = False
             weight_quantizer.set_usage(rowwise=True, columnwise=columnwise_usage)
         elif weight.is_quantized:
             weight_quantizer = weight.quantizer
@@ -1025,8 +1028,6 @@ def _linear_setup_ctx(
     # Numerical / dtype config
     bwd_args.activation_dtype = fwd_args.activation_dtype
     bwd_args.fp8 = fp8
-    bwd_args.dgrad_use_split_accumulator = fwd_args.dgrad_use_split_accumulator
-    bwd_args.wgrad_use_split_accumulator = fwd_args.wgrad_use_split_accumulator
     bwd_args.backward_override = backward_override
     bwd_args.is_weight_param_quantized = isinstance(weight, QuantizedTensorStorage)
     bwd_args.custom = fwd_args.custom
@@ -1215,7 +1216,14 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
         # Note: Cast to expected dtype and perform tensor-parallel communication
         # --------------------------------------------------
 
-        # Unmodified grad output tensor
+        # Grad output tensor before communication, which the wgrad path
+        # reuses. A quantized one this backward cannot use is dequantized.
+        grad_output = dequantize_unusable_grad_output(
+            bwd_args,
+            grad_output,
+            grad_output_quantizer,
+            requires_wgrad=bwd_args.requires_wgrad,
+        )
         grad_output_arg = grad_output
 
         # Configure quantizer for grad output tensor
@@ -1334,6 +1342,7 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
 
         dgrad = None
         dgrad_work = None
+        dgrad_includes_returned_input = False
 
         # Distributed weight (e.g. GTP): re-gather the sharded weight; runs even when
         # requires_dgrad=False so the prev_w prefetch is issued for the next layer's bwd.
@@ -1375,9 +1384,6 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
             ):
                 weight_fp8.update_usage(columnwise_usage=True)
 
-            # Choose whether to use GEMM kernel with split accumulator
-            use_split_accumulator = bwd_args.dgrad_use_split_accumulator
-
             # Update grad input quantizer
             if grad_input_quantizer is not None:
                 grad_input_quantizer.set_usage(rowwise=True, columnwise=False)
@@ -1410,6 +1416,20 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
                 weight_for_dgrad = saved_weight
                 if isinstance(weight_for_dgrad, QuantizedTensorStorage):
                     weight_for_dgrad = weight_for_dgrad.dequantize(dtype=bwd_args.activation_dtype)
+
+            # The GEMM can add the gradient w.r.t. the returned input if its
+            # output is the final, unquantized dgrad
+            gemm_out_is_dgrad = (
+                gemm_out is None
+                and ub_obj_dgrad is None
+                and grad_input_quantizer is None
+                and not (bwd_args.parallel_mode == "column" and bwd_args.tp_size > 1)
+            )
+            dgrad_includes_returned_input = (
+                gemm_out_is_dgrad
+                and bwd_args.grad_returned_input is not None
+                and bwd_args.grad_returned_input.dtype == bwd_args.activation_dtype
+            )
             gemm_out, *_, reduce_scatter_out = general_gemm(
                 weight_for_dgrad,
                 grad_output,
@@ -1418,11 +1438,11 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
                 quantization_params=grad_input_quantizer,
                 out=gemm_out,
                 out_dtype=bwd_args.activation_dtype,
-                use_split_accumulator=use_split_accumulator,
                 ub=ub_obj_dgrad,
                 ub_type=ub_type_dgrad,
                 extra_output=reduce_scatter_out,
                 bulk_overlap=bwd_args.ub_bulk_dgrad,
+                C=bwd_args.grad_returned_input if dgrad_includes_returned_input else None,
             )
             nvtx_range_pop(f"{nvtx_label}.dgrad_gemm")
 
@@ -1549,9 +1569,7 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
 
                 grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
 
-                # We use the send stream to copy into the userbuffers.
-                # This is the same stream that we will use to access the data in the AG,
-                # so we dont need to add any syncs yet.
+                # bulk_overlap_ag_with_external_gemm waits for the UB copy before sending.
                 with torch.cuda.stream(dgrad_send_stream):
                     grad_output, _ = fill_userbuffers_buffer_for_all_gather(
                         ub_obj_overlap_wgrad,
@@ -1571,9 +1589,6 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
                 else:
                     grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
                     grad_output = grad_output_quantizer(grad_output)
-
-            # Figure out whether to use split accumulator
-            use_split_accumulator = bwd_args.wgrad_use_split_accumulator
 
             # Figure out whether to output wgrad GEMM directly into main grad
             if is_dist_weight:
@@ -1612,7 +1627,6 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
                 "layout": "NT",
                 "out": main_grad if bwd_args.fuse_wgrad_accumulation else None,
                 "bias": (bias if (grad_bias is None and not bwd_args.fp8) else None),
-                "use_split_accumulator": use_split_accumulator,
                 "grad": True,
                 "ub": ub_obj_wgrad,
                 "ub_type": ub_type_wgrad,
@@ -1702,30 +1716,23 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
             dgrad_work.wait()
             dgrad_work = None
 
+        # Gradient w.r.t. the returned input, if the dgrad GEMM did not add it
+        if (
+            bwd_args.requires_dgrad
+            and bwd_args.grad_returned_input is not None
+            and not dgrad_includes_returned_input
+        ):
+            if isinstance(dgrad, QuantizedTensorStorage):
+                dgrad = dgrad.dequantize(dtype=bwd_args.activation_dtype)
+            dgrad = dgrad + bwd_args.grad_returned_input
+
     if bwd_args.requires_wgrad:
         # Handle custom DDP from mcore.
         if bwd_args.fuse_wgrad_accumulation and hasattr(
             origin_weight_python_object, "grad_added_to_main_grad"
         ):
             origin_weight_python_object.grad_added_to_main_grad = True
-            # Use the param's local shape (sharded under GTP) so the dummy wgrad
-            # matches the saved weight shape; main_grad_func() under GTP returns
-            # an unsharded scratch and would otherwise mismatch.
-            wgrad_shape = list(origin_weight_python_object.shape)
-            if getattr(origin_weight_python_object, "zero_out_wgrad", False):
-                wgrad = get_dummy_wgrad(
-                    wgrad_shape,
-                    origin_weight_python_object.dtype,
-                    zero=True,
-                )
-            else:
-                wgrad = get_dummy_wgrad(
-                    wgrad_shape,
-                    origin_weight_python_object.dtype,
-                    zero_tensor=getattr(
-                        origin_weight_python_object, "zero_tensor_dummy_wgrad", False
-                    ),
-                )
+            wgrad = None
         elif bwd_args.fuse_wgrad_accumulation:
             wgrad = None
     else:
@@ -1833,7 +1840,7 @@ class _Linear(torch.autograd.Function):
         inp: torch.Tensor,
         bias: Optional[torch.Tensor],
         fwd_args: LinearFwdArgs,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """Forward pass: compute linear output and set up autograd context.
 
         ``weight``, ``inp`` and ``bias`` are positional Tensor arguments so
@@ -1844,6 +1851,10 @@ class _Linear(torch.autograd.Function):
         non-differentiable cached tensor passed in via
         ``fwd_args.weight_workspace`` and the freshly produced workspace is
         returned as a separate output so the module can refresh its cache.
+
+        With ``fwd_args.return_input``, ``inp`` is also returned. Autograd
+        makes it a view owned by this function, so its gradient is passed to
+        backward and added to the input gradient there.
         """
         fwd_args.weight = weight
         fwd_args.inp = inp
@@ -1876,17 +1887,20 @@ class _Linear(torch.autograd.Function):
             if fwd_args.backward_override is not None:
                 bwd_args.reduce_and_update_bwd_fp8_tensors = False
 
-        return out, new_weight_workspace
+        returned_input = inp if fwd_args.return_input else None
+        return out, new_weight_workspace, returned_input
 
     @staticmethod
     def backward(
         ctx,
         grad_output: torch.Tensor,
         _grad_weight_workspace,
+        grad_returned_input: Optional[torch.Tensor],
     ) -> Tuple[Union[torch.Tensor, None], ...]:
         """Backward pass: compute gradients and reduce FP8 scaling factors."""
         bwd_args: LinearBwdArgs = ctx.backward_objects
         bwd_args.grad_output = grad_output
+        bwd_args.grad_returned_input = grad_returned_input
         bwd_args.setup_saved_tensors(ctx)
         nvtx_label = "transformer_engine._Linear.backward"
         if bwd_args.ub_name is not None:
@@ -1911,7 +1925,7 @@ def _linear_eager(
     bias: Optional[torch.Tensor],
     fwd_args: LinearFwdArgs,
     is_grad_enabled: bool,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Run ``_Linear`` eagerly, bypassing Dynamo."""
     if is_grad_enabled:
         return _Linear.apply(weight_tensor, inp, bias, fwd_args)
@@ -1991,6 +2005,14 @@ class Linear(TransformerEngineBaseModule):
                  instead return the bias value during the forward pass together with the
                  output of the linear transformation :math:`y = xA^T`. This is useful when
                  the bias addition can be fused to subsequent operations.
+    return_input : bool, default = False
+                  when set to ``True``, the forward pass also returns its input, as the last
+                  output. Gradients w.r.t. the returned tensor are added to the input gradient
+                  in this module's backward pass, in the epilogue of the input-gradient GEMM
+                  when possible. Use the returned tensor instead of the input for its other
+                  consumers to save a separate gradient addition. The GEMM adds it if it has
+                  the activation dtype, except with column tensor parallelism, Userbuffers
+                  overlap of the input-gradient GEMM or a quantized input gradient.
     params_dtype : torch.dtype, default = torch.get_default_dtype()
                   it controls the type used to allocate the initial parameters. Useful when
                   the model is trained with lower precision and the original FP32 parameters
@@ -2038,6 +2060,7 @@ class Linear(TransformerEngineBaseModule):
         symmetric_ar_type: Optional[str] = None,
         save_original_input: bool = False,
         name: Optional[str] = None,
+        return_input: bool = False,
     ) -> None:
         super().__init__(name)
 
@@ -2048,6 +2071,7 @@ class Linear(TransformerEngineBaseModule):
         self.use_bias = bias
         self.return_bias = return_bias
         self.apply_bias = bias and not return_bias
+        self.return_input = return_input
         self.get_rng_state_tracker = get_rng_state_tracker
         self.rng_tracker_name = rng_tracker_name
         self.symmetric_ar_type = symmetric_ar_type
@@ -2120,6 +2144,7 @@ class Linear(TransformerEngineBaseModule):
         ):
             assert is_ub_initialized(), "initialize_ub() must be called before layer construction."
             assert ub_name is not None, f"Comm+GEMM overlap layer '{ub_name}' is not initialized."
+            check_ub_name_initialized(ub_name)
         self.ub_name = ub_name
 
         if using_cublasmp_backend():
@@ -2314,40 +2339,6 @@ class Linear(TransformerEngineBaseModule):
                     elif self.parallel_mode == "column":
                         set_tensor_model_parallel_attributes(getattr(self, bias), True, 0, 1)
 
-            self._prealloc_cublas_workspace()
-
-    def _apply(self, *args, **kwargs):
-        out = super()._apply(*args, **kwargs)
-        # Params may have just landed on CUDA (.to()/.cuda()/to_empty()).
-        self._prealloc_cublas_workspace()
-        return out
-
-    def _prealloc_cublas_workspace(self) -> None:
-        """Allocate the process-global cuBLAS workspaces before the first GEMM:
-        under torch.compile it can run inside a cudagraph pool, and a workspace
-        first allocated there would not survive across graph generations."""
-        # pylint: disable=import-outside-toplevel
-        from torch._guards import detect_fake_mode
-        from torch._subclasses.fake_tensor import is_fake
-
-        weight = getattr(self, self.weight_names[0], None)
-        if weight is None or weight.device.type != te_device_type():
-            return
-        if is_fake(weight) or detect_fake_mode():
-            return
-        get_cublas_workspace(weight.device.index, False, False)
-        if self.ub_name is not None and any(
-            (
-                self.ub_overlap_rs_fprop,
-                self.ub_overlap_ag_dgrad,
-                self.ub_overlap_ag_fprop,
-                self.ub_overlap_rs_dgrad,
-                self.ub_bulk_dgrad,
-                self.ub_bulk_wgrad,
-            )
-        ):
-            get_cublas_workspace(weight.device.index, True, False)
-
     def forward(
         self,
         inp: torch.Tensor,
@@ -2371,7 +2362,10 @@ class Linear(TransformerEngineBaseModule):
                              When set, this parameter enables additional optimizations:
 
                              * during FP8 training, it allows caching of the FP8 versions of
-                               the weights
+                               the weights; for weights that are already quantized (e.g. from
+                               ``quantized_model_init``) with MXFP8 or NVFP4 scales, it allows
+                               caching of the GEMM-swizzled scales. After such weights are
+                               updated in place, the next call must pass ``True``.
                              * it also allows skipping gradient accumulation during the
                                first microbatch (since it is the first gradient being
                                produced)
@@ -2452,21 +2446,36 @@ class Linear(TransformerEngineBaseModule):
                     if getattr(quantizer, "amax_reduction_group", None) is not None:
                         set_quantizer_amax_reduction_group(quantizer, None)
 
-            cache_name = None if (is_first_microbatch is None or self.is_fsdp2) else "weight"
+            cache_name = (
+                None
+                if (
+                    is_first_microbatch is None
+                    or self.is_fsdp2
+                    or is_distributed_weight(weight_tensor)
+                    or (
+                        isinstance(weight_tensor, QuantizedTensor)
+                        and (
+                            self.fsdp_group is not None
+                            or getattr(weight_tensor, "__fsdp_param__", False)
+                        )
+                    )
+                )
+                else "weight"
+            )
+            if use_compiled_op and isinstance(weight_tensor, QuantizedTensor):
+                # The custom op's fake implementation uses a primary quantized weight as
+                # ``weightmat`` directly, and a custom op may not return a tensor that aliases
+                # an input. The GEMM-swizzled-scales view shares the weight's data, so it can't
+                # be returned as a new workspace; compiled calls keep swizzling in the GEMMs.
+                cache_name = None
             # A compiled refresh must not pass the old cache into the functional op.
             weight_workspace = None
             if cache_name is not None and not (use_compiled_op and is_first_microbatch):
                 weight_workspace = self._fp8_workspaces.get(cache_name)
 
-            dgrad_use_split_accumulator = _2X_ACC_DGRAD
-            wgrad_use_split_accumulator = _2X_ACC_WGRAD
             if self.fp8:
                 _recipe = FP8GlobalStateManager.get_fp8_recipe()
                 backward_override = _recipe.backward_override
-                if hasattr(_recipe, "fp8_gemm_dgrad"):
-                    dgrad_use_split_accumulator = _recipe.fp8_gemm_dgrad.use_split_accumulator
-                if hasattr(_recipe, "fp8_gemm_wgrad"):
-                    wgrad_use_split_accumulator = _recipe.fp8_gemm_wgrad.use_split_accumulator
             else:
                 backward_override = None
             custom = is_custom(input_quantizer) or is_custom(weight_quantizer)
@@ -2522,8 +2531,6 @@ class Linear(TransformerEngineBaseModule):
                 fp8_output=fp8_output,
                 save_original_input=self.save_original_input,
                 backward_override=backward_override,
-                dgrad_use_split_accumulator=dgrad_use_split_accumulator,
-                wgrad_use_split_accumulator=wgrad_use_split_accumulator,
                 custom=custom,
                 debug=debug,
                 # weight-workspace caching
@@ -2555,6 +2562,7 @@ class Linear(TransformerEngineBaseModule):
                 # misc
                 cpu_offloading=is_cpu_offload_enabled(),
                 is_grad_enabled=is_grad_enabled,
+                return_input=self.return_input,
             )
 
             if use_compiled_op:
@@ -2570,8 +2578,11 @@ class Linear(TransformerEngineBaseModule):
             if use_compiled_op:
                 check_gemm_dims(inp, weight_tensor)
                 out, new_weight_workspace = _linear_op(fwd_args)
+                # Compiled op does not support returning input if it requires grad.
+                # We can return input directly since it doesn't require special handling for grads.
+                returned_input = inp
             else:
-                out, new_weight_workspace = _linear_eager(
+                out, new_weight_workspace, returned_input = _linear_eager(
                     weight_tensor, inp, linear_bias_tensor, fwd_args, is_grad_enabled
                 )
 
@@ -2585,9 +2596,12 @@ class Linear(TransformerEngineBaseModule):
         if self.gemm_bias_unfused_add:
             out = out + cast_if_needed(bias_tensor, self.activation_dtype)
 
+        outputs = [out]
         if self.return_bias:
-            return out, cast_if_needed(bias_tensor, self.activation_dtype)
-        return out
+            outputs.append(cast_if_needed(bias_tensor, self.activation_dtype))
+        if self.return_input:
+            outputs.append(returned_input)
+        return tuple(outputs) if len(outputs) > 1 else out
 
     def _get_quantizers(self, fp8_output, fp8_grad, is_grad_enabled):
         if not self.fp8:
@@ -2685,6 +2699,8 @@ class Linear(TransformerEngineBaseModule):
             return "fuse_wgrad_accumulation (main_grad)"
         fp8 = FP8GlobalStateManager.is_fp8_enabled()
         needs_dgrad = is_grad_enabled and inp.requires_grad
+        if self.return_input and needs_dgrad:
+            return "differentiable return_input=True"
         if (
             fp8
             and fp8_grad
@@ -2745,6 +2761,7 @@ class Linear(TransformerEngineBaseModule):
             output_quantizer,
             *_,
         ) = self._get_quantizers(fp8_output, False, is_grad_enabled)
+        original_inp = inp
         inp_dtype = inp.dtype
 
         if input_quantizer is not None:
@@ -2767,10 +2784,12 @@ class Linear(TransformerEngineBaseModule):
         if output_quantizer is not None:
             raise NotImplementedError("ONNX export of quantized output is not supported")
 
+        outputs = [output]
         if self.return_bias:
-            return output, bias_tensor
-
-        return output
+            outputs.append(bias_tensor)
+        if self.return_input:
+            outputs.append(original_inp)
+        return tuple(outputs) if len(outputs) > 1 else output
 
     def _customize_quantizers_float8_current_scaling(self, fwd: bool, recipe: Recipe) -> None:
         """Customize quantizers based on current scaling recipe + linear."""

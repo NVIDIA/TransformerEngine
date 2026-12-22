@@ -15,7 +15,7 @@
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
-#include <transformer_engine/transpose.h>
+#include <transformer_engine/cast.h>
 #include "../test_common.h"
 
 using namespace transformer_engine;
@@ -104,22 +104,22 @@ void performTest(const size_t N, const size_t H) {
 
   Tensor workspace;
 
-  nvte_cast_transpose_dbias_dgelu(input.data(),
-                                  gelu_input.data(),
-                                  output.data(),
-                                  dbias.data(),
-                                  workspace.data(),
-                                  0);
+  nvte_quantize_dbias_dgelu(input.data(),
+                            gelu_input.data(),
+                            output.data(),
+                            dbias.data(),
+                            workspace.data(),
+                            0);
 
   workspace = Tensor("workspace", workspace.rowwise_shape(), workspace.dtype());
 
 
-  nvte_cast_transpose_dbias_dgelu(input.data(),
-                                  gelu_input.data(),
-                                  output.data(),
-                                  dbias.data(),
-                                  workspace.data(),
-                                  0);
+  nvte_quantize_dbias_dgelu(input.data(),
+                            gelu_input.data(),
+                            output.data(),
+                            dbias.data(),
+                            workspace.data(),
+                            0);
 
   cudaDeviceSynchronize();
   auto err = cudaGetLastError();

@@ -48,10 +48,20 @@ from transformer_engine.pytorch.distributed import (
     is_fp8_activation_recompute_enabled,
     in_fp8_activation_recompute_phase,
 )
-from transformer_engine.pytorch.cpp_extensions import general_gemm
+from transformer_engine.pytorch.cpp_extensions import general_gemm, general_grouped_gemm
+from transformer_engine.pytorch.module import (
+    layernorm_linear as layernorm_linear_impl,
+    linear as linear_impl,
+)
 from transformer_engine.common import recipe
 from transformer_engine.pytorch import DType
-from utils import ModelConfig, recipe_id, reset_rng_states, skip_unsupported_backward_override
+from utils import (
+    ModelConfig,
+    dtype_tols,
+    recipe_id,
+    reset_rng_states,
+    skip_unsupported_backward_override,
+)
 
 # Only run FP8 tests on supported devices.
 fp8_available, reason_for_no_fp8 = is_fp8_available(return_reason=True)
@@ -138,17 +148,14 @@ def nvfp4_rht_and_2d_quantization():
 
 
 def nvfp4_row_scaled():
-    nvfp4_recipe = recipe.NVFP4BlockScaling(
-        disable_rht=True,
+    return recipe.NVFP4BlockScaling(
+        disable_rht=False,
         disable_stochastic_rounding=True,
         disable_2d_quantization=True,
         row_scaled_activation=True,
-        backward_override="high_precision",
+        row_scaled_weight=True,
+        backward_override=None,
     )
-    nvfp4_recipe.fp4_quant_fwd_inp = recipe.QParams()
-    nvfp4_recipe.fp4_quant_fwd_weight = recipe.QParams()
-    nvfp4_recipe.fp4_quant_bwd_grad = recipe.QParams()
-    return nvfp4_recipe
 
 
 def nvfp4_4over6():
@@ -273,6 +280,22 @@ def _disable_bf16_reduced_precision_reduction():
 @pytest.fixture(autouse=True)
 def disable_bf16_reduced_precision_reduction():
     with _disable_bf16_reduced_precision_reduction():
+        yield
+
+
+@contextmanager
+def _enable_tf32_matmul():
+    original_value = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = original_value
+
+
+@pytest.fixture(autouse=True)
+def enable_tf32_matmul():
+    with _enable_tf32_matmul():
         yield
 
 
@@ -1765,13 +1788,17 @@ def test_linear_tight_dims(recipe, inference, dtype):
         torch.testing.assert_close(te_out, ref_out, **tols)
 
         if not inference:
-            # Linear quantizes the raw gradient internally. Give the reference
-            # its quantize-dequantize equivalent rather than requantizing it.
-            bwd_state = RecipeState.create(recipe, mode="backward", num_quantizers=2)
-            grad_output_quantizer = bwd_state.make_quantizers()[0]
-            grad_output_quantizer.set_usage(rowwise=True, columnwise=True)
+            # Linear quantizes the raw gradient internally unless the recipe
+            # overrides backward. Give the reference its quantize-dequantize
+            # equivalent rather than requantizing it.
             grad_raw = torch.randn_like(te_out)
-            grad_qdq = grad_output_quantizer(grad_raw).dequantize()
+            if recipe.backward_override is None:
+                bwd_state = RecipeState.create(recipe, mode="backward", num_quantizers=2)
+                grad_output_quantizer = bwd_state.make_quantizers()[0]
+                grad_output_quantizer.set_usage(rowwise=True, columnwise=True)
+                grad_qdq = grad_output_quantizer(grad_raw).dequantize()
+            else:
+                grad_qdq = grad_raw
 
             te_out.backward(grad_raw)
             ref_out.backward(grad_qdq)
@@ -2204,6 +2231,113 @@ def test_layernorm_linear_accuracy_delay_wgrad_compute(
     # Shoule be bit-wise match
     for i, (o, o_ref) in enumerate(zip(te_outputs, te_outputs_ref)):
         torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", param_types)
+@pytest.mark.parametrize("recipe", fp8_recipes + [None], ids=recipe_id)
+@pytest.mark.parametrize(
+    "module_type,normalization,zero_centered_gamma",
+    [
+        ("Linear", None, False),
+        ("LayerNormLinear", "LayerNorm", False),
+        ("LayerNormLinear", "RMSNorm", False),
+        ("LayerNormLinear", "RMSNorm", True),
+    ],
+    ids=["Linear", "LayerNorm", "RMSNorm", "RMSNorm-zero_centered_gamma"],
+)
+def test_return_input_accuracy(
+    dtype, recipe, module_type, normalization, zero_centered_gamma, monkeypatch
+):
+    """Using the returned input instead of the input gives the same gradients"""
+    config = model_configs["small"]
+    fp8 = recipe is not None
+    if fp8 and recipe.nvfp4() and dtype not in get_nvfp4_inp_supported_dtypes(recipe, dtype):
+        pytest.skip(
+            f"Input dtype {dtype} not supported for NVFP4 Recipe {recipe.__class__.__name__}"
+        )
+    skip_unsupported_backward_override(
+        "linear" if module_type == "Linear" else "layernorm_linear",
+        recipe,
+        getattr(recipe, "backward_override", None),
+    )
+
+    def make_module(return_input):
+        if module_type == "Linear":
+            return Linear(
+                config.hidden_size,
+                4 * config.hidden_size,
+                params_dtype=dtype,
+                device="cuda",
+                return_input=return_input,
+            )
+        return LayerNormLinear(
+            config.hidden_size,
+            4 * config.hidden_size,
+            config.eps,
+            normalization=normalization,
+            zero_centered_gamma=zero_centered_gamma,
+            params_dtype=dtype,
+            device="cuda",
+            return_input=return_input,
+        )
+
+    module_ref = make_module(return_input=False)
+    module = make_module(return_input=True)
+    with torch.no_grad():
+        for param, param_ref in zip(module.parameters(), module_ref.parameters()):
+            param.copy_(param_ref)
+
+    # Record the kernel calls that add the returned input's gradient
+    fused_calls = []
+    if module_type == "Linear":
+        general_gemm_ = linear_impl.general_gemm
+
+        def checked_gemm(*args, **kwargs):
+            if kwargs.get("C") is not None:
+                fused_calls.append("dgrad GEMM")
+            return general_gemm_(*args, **kwargs)
+
+        monkeypatch.setattr(linear_impl, "general_gemm", checked_gemm)
+    elif normalization == "RMSNorm":
+        rmsnorm_bwd_add_ = layernorm_linear_impl.tex.rmsnorm_bwd_add
+
+        def checked_rmsnorm_bwd_add(*args, **kwargs):
+            fused_calls.append("rmsnorm_bwd_add")
+            return rmsnorm_bwd_add_(*args, **kwargs)
+
+        monkeypatch.setattr(layernorm_linear_impl.tex, "rmsnorm_bwd_add", checked_rmsnorm_bwd_add)
+
+    reset_rng_states()
+    shape = (config.max_seqlen_q, 2, config.hidden_size)
+    x_ref = torch.randn(shape, dtype=dtype, device="cuda", requires_grad=True)
+    x = x_ref.detach().clone().requires_grad_()
+    dy = torch.randn((*shape[:-1], 4 * config.hidden_size), dtype=dtype, device="cuda")
+    dx_other = torch.randn(shape, dtype=dtype, device="cuda")
+
+    # The input has a second consumer whose gradient is dx_other
+    FP8GlobalStateManager.reset()
+    with autocast(enabled=fp8, recipe=recipe):
+        y_ref = module_ref(x_ref)
+    ((y_ref * dy).sum() + (x_ref * dx_other).sum()).backward()
+
+    FP8GlobalStateManager.reset()
+    with autocast(enabled=fp8, recipe=recipe):
+        y, x_returned = module(x)
+    ((y * dy).sum() + (x_returned * dx_other).sum()).backward()
+
+    if not NVTE_TEST_NVINSPECT_ENABLED and (module_type == "Linear" or normalization == "RMSNorm"):
+        assert fused_calls, "The returned input's gradient was not added by a fused kernel"
+    torch.testing.assert_close(x_returned, x, rtol=0, atol=0)
+    torch.testing.assert_close(y, y_ref, rtol=0, atol=0)
+    for param, param_ref in zip(module.parameters(), module_ref.parameters()):
+        torch.testing.assert_close(param.grad, param_ref.grad, **dtype_tols(dtype))
+
+    # A fused kernel rounds the sum once, while autograd first rounds the
+    # module's own input gradient, so allow rounding errors at its magnitude
+    dgrad_magnitude = (x_ref.grad.float() - dx_other.float()).abs().max().item()
+    tols = dtype_tols(dtype)
+    tols["atol"] = max(tols["atol"], 2 * torch.finfo(dtype).eps * dgrad_magnitude)
+    torch.testing.assert_close(x.grad, x_ref.grad, **tols)
 
 
 @pytest.mark.parametrize("dtype", param_types)
@@ -2752,7 +2886,6 @@ def test_fp8gemm_with_unfused_quantization(N, datatype, input_quantizer, out_qua
         outp_type,
         quantization_params=out_quantizer,
         bias=None,
-        use_split_accumulator=False,
     )
 
     out, *_ = general_gemm(
@@ -2761,7 +2894,6 @@ def test_fp8gemm_with_unfused_quantization(N, datatype, input_quantizer, out_qua
         outp_type,
         quantization_params=None,
         bias=None,
-        use_split_accumulator=False,
     )
     expected_quantized_out = out_quantizer(out)
 
@@ -2825,3 +2957,114 @@ def test_noncontiguous():
     out = _run_module(g2, b)
 
     assert_allclose(out, outT, 1e-7)
+
+
+@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize("layout", ["NT", "NN"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_concurrent_gemms(capture, layout, dtype):
+    """Check independent caller streams, including two graphs captured on one stream."""
+    hidden, experts = 4096, 128
+    tokens = 16384 if layout == "NT" else 8192
+    input_shape = (tokens, hidden) if layout == "NT" else (experts, hidden)
+    output_shape = (experts, hidden) if layout == "NT" else (tokens, hidden)
+    reduction = tokens if layout == "NT" else experts
+    inputs = [torch.full(input_shape, v, device="cuda", dtype=dtype) for v in (1, 2)]
+    grads = [torch.full((tokens, experts), v, device="cuda", dtype=dtype) for v in (1, 3)]
+    outputs = [torch.empty(output_shape, device="cuda", dtype=dtype) for _ in inputs]
+
+    def run(i):
+        general_gemm(inputs[i], grads[i], dtype, layout=layout, grad=True, out=outputs[i])
+
+    streams = [torch.cuda.Stream() for _ in inputs]
+    for stream in streams:
+        stream.wait_stream(torch.cuda.current_stream())
+
+    graphs = []
+    if capture:
+        capture_stream = torch.cuda.Stream()
+        capture_stream.wait_stream(torch.cuda.current_stream())
+        for i in range(len(inputs)):
+            with torch.cuda.stream(capture_stream):
+                run(i)
+            capture_stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=capture_stream):
+                run(i)
+            graphs.append(graph)
+
+    for stream, output in zip(streams, outputs):
+        with torch.cuda.stream(stream):
+            output.zero_()
+
+    for _ in range(4):
+        for i, stream in enumerate(streams):
+            with torch.cuda.stream(stream):
+                if capture:
+                    graphs[i].replay()
+                else:
+                    run(i)
+
+    for stream, output, value in zip(streams, outputs, (reduction, 6 * reduction)):
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.testing.assert_close(output, torch.full_like(output, value), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("capture", [False, True])
+def test_grouped_gemm_partial_submission(capture, monkeypatch):
+    """The first GEMM must complete when a later GEMM throws."""
+    monkeypatch.setenv("NVTE_USE_CUTLASS_GROUPED_GEMM", "0")
+    dtype = torch.bfloat16
+    reduction, hidden, experts = 8192, 512, 64
+    inputs = [torch.ones((reduction, hidden), device="cuda", dtype=dtype) for _ in range(2)]
+    grads = [torch.ones((reduction, experts), device="cuda", dtype=dtype) for _ in inputs]
+    outputs = [torch.empty((experts, hidden), device="cuda", dtype=dtype) for _ in inputs]
+    no_bias = torch.empty(0, device="cuda", dtype=dtype)
+    valid_bias = torch.zeros(hidden, device="cuda", dtype=dtype)
+    invalid_bias = torch.zeros_like(valid_bias, dtype=torch.float32)
+
+    def run(second_bias):
+        general_grouped_gemm(
+            inputs,
+            grads,
+            outputs,
+            [None, None],
+            dtype,
+            layout="NT",
+            m_splits=[experts, experts],
+            bias=[no_bias, second_bias],
+            use_bias=True,
+        )
+
+    def reject_second_gemm():
+        for out in outputs:
+            out.fill_(-1)
+        # Native bias validation rejects the second call after the first was enqueued.
+        with pytest.raises(
+            RuntimeError, match="Non-FP8/FP4 GEMM bias dtype must match output dtype"
+        ):
+            run(invalid_bias)
+        return [out.clone() for out in outputs]
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run(valid_bias)
+    stream.synchronize()
+    for out in outputs:
+        torch.testing.assert_close(out, torch.full_like(out, reduction), atol=0, rtol=0)
+
+    with torch.cuda.stream(stream):
+        if capture:
+            graph = torch.cuda.CUDAGraph()
+            # Capture must end successfully even though a helper-stream GEMM threw.
+            with torch.cuda.graph(graph, stream=stream):
+                observed = reject_second_gemm()
+            inputs[0].fill_(2)
+            graph.replay()
+        else:
+            inputs[0].fill_(2)
+            observed = reject_second_gemm()
+    stream.synchronize()
+    for out, value in zip(observed, (2 * reduction, -1)):
+        torch.testing.assert_close(out, torch.full_like(out, value), atol=0, rtol=0)

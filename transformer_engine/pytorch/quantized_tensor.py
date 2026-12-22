@@ -18,6 +18,7 @@ import transformer_engine_torch as tex
 
 from transformer_engine.common.recipe import Recipe
 from transformer_engine.pytorch.constants import dist_group_type
+from transformer_engine.pytorch.dtype import DType, _LegacyDType
 
 from transformer_engine.pytorch.device import te_device_type
 from transformer_engine.pytorch.tensor._quantization_helpers import (
@@ -486,6 +487,20 @@ class Quantizer(abc.ABC):
         self.internal = False
         self.optimize_for_gemm = False
 
+    def __setstate__(self, state):
+        """Restore pickled attributes, upgrading legacy Transformer Engine dtypes."""
+        slot_state = None
+        if isinstance(state, tuple) and len(state) == 2:
+            state, slot_state = state
+        if state is not None:
+            self.__dict__.update(
+                (name, DType(value) if isinstance(value, _LegacyDType) else value)
+                for name, value in state.items()
+            )
+        if slot_state is not None:
+            for name, value in slot_state.items():
+                setattr(self, name, DType(value) if isinstance(value, _LegacyDType) else value)
+
     def __repr__(self):
         return (
             f"{self.__class__.__name__}("
@@ -885,6 +900,22 @@ class QuantizedTensor(torch.Tensor):
         """
         return type(self).make_like(self)
 
+    def clone(self) -> QuantizedTensor:
+        # pylint: disable=missing-function-docstring
+        def _clone_value(value: Any) -> Any:
+            if isinstance(value, torch.Tensor):
+                return value.detach().clone()
+            if isinstance(value, QuantizedTensorStorage):
+                return type(value)(**{k: _clone_value(v) for k, v in value.get_metadata().items()})
+            return value
+
+        init_kwargs = {
+            name: _clone_value(value)
+            for name, value in self.get_metadata().items()
+            if isinstance(value, (torch.Tensor, QuantizedTensorStorage))
+        }
+        return _IdentityFunc.apply(self, init_kwargs)
+
     def clear(self):
         """Deallocate this tensor's memory. Typically not needed and must be used carefully"""
         raise NotImplementedError(
@@ -944,6 +975,10 @@ class QuantizedTensor(torch.Tensor):
         if func == torch.ops.aten.detach.default:
             return args[0].detach()
 
+        # Clone op
+        if func == torch.ops.aten.clone.default:
+            return args[0].clone()
+
         # In-place copy op
         if func == torch.ops.aten.copy_.default:
             dst = args[0]
@@ -952,11 +987,9 @@ class QuantizedTensor(torch.Tensor):
                 isinstance(dst, QuantizedTensor)
                 and isinstance(src, QuantizedTensor)
                 and type(dst._quantizer) is type(src._quantizer)
-                and set(src.get_usages().keys()) == set(dst.get_usages().keys())
-                and all(
-                    src.get_usages()[usage] == dst.get_usages()[usage]
-                    for usage in src.get_usages().keys()
-                )
+                and getattr(dst, "_with_gemm_swizzled_scales", False)
+                == getattr(src, "_with_gemm_swizzled_scales", False)
+                and src.get_usages() == dst.get_usages()
             ):
 
                 dst_tensors, dst_tensor_obj = dst.prepare_for_saving()

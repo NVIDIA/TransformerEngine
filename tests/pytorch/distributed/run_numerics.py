@@ -351,10 +351,26 @@ def _apply_models(
     return output_single_node, output_distributed
 
 
-def _loss_backward(output_single_node, output_distributed):
+def _loss_backward(output_single_node, output_distributed, extra_losses=(0, 0)):
     target = torch.randn_like(output_single_node)
-    LOSS_FN(output_single_node, target).backward()
-    LOSS_FN(output_distributed, target).backward()
+    (LOSS_FN(output_single_node, target) + extra_losses[0]).backward()
+    (LOSS_FN(output_distributed, target) + extra_losses[1]).backward()
+
+
+def _returned_tensor_losses(
+    returned_single_node, returned_distributed, parallel_mode, sequence_parallel
+):
+    """Losses of a second consumer of a returned tensor with the input's layout"""
+    weight_single_node = torch.randn_like(returned_single_node)
+    weight_distributed = weight_single_node
+    if parallel_mode == "row":
+        weight_distributed = _shard_tensor(weight_single_node, WORLD_SIZE, 1)[WORLD_RANK]
+    elif sequence_parallel:
+        weight_distributed = _shard_tensor(weight_single_node, WORLD_SIZE, 0)[WORLD_RANK]
+    return (
+        (returned_single_node * weight_single_node).sum(),
+        (returned_distributed * weight_distributed).sum(),
+    )
 
 
 def _loss_backward_dw(model_single_node, model_distributed):
@@ -734,6 +750,14 @@ def _test_linear(
         compile_mode=compile_mode,
     )
 
+    extra_losses = (0, 0)
+    if "return_input" in kwargs:
+        output_single_node, returned_input_s = output_single_node
+        output_distributed, returned_input_d = output_distributed
+        extra_losses = _returned_tensor_losses(
+            returned_input_s, returned_input_d, parallel_mode, sequence_parallel
+        )
+
     if "return_bias" in kwargs:
         output_single_node, bias_s = output_single_node
         output_distributed, bias_d = output_distributed
@@ -746,7 +770,7 @@ def _test_linear(
         output_distributed = _gather(output_distributed, dim=1 if parallel_mode == "column" else 0)
 
     # Compute loss and backpropagate
-    _loss_backward(output_single_node, output_distributed)
+    _loss_backward(output_single_node, output_distributed, extra_losses)
 
     # Compute delayed weight gradient
     if "delay_wgrad_compute" in kwargs:
@@ -777,6 +801,7 @@ def test_linear():
         {"params_dtype": torch.float16 if QUANTIZATION != "nvfp4" else torch.bfloat16},
         {"delay_wgrad_compute": True},
         {"save_original_input": True},
+        {"return_input": True},
         {"use_compile": True},
         {"use_compile": True, "compile_mode": "reduce-overhead"},
     ]
@@ -920,12 +945,26 @@ def _test_layernorm_linear(parallel_mode=None, sequence_parallel=False, **kwargs
         model_single_node, model_distributed, input_single_node, input_distributed
     )
 
+    extra_losses = (0, 0)
+    if "return_input" in kwargs:
+        output_single_node, returned_input_s = output_single_node
+        output_distributed, returned_input_d = output_distributed
+        extra_losses = _returned_tensor_losses(
+            returned_input_s, returned_input_d, parallel_mode, sequence_parallel
+        )
+
     if "return_layernorm_output" in kwargs:
         output_single_node, norm_s = output_single_node
         output_distributed, norm_d = output_distributed
-        if sequence_parallel and not kwargs.get("return_layernorm_output_gathered", False):
-            norm_d = _gather(norm_d)
-        _check_outputs(norm_s, norm_d)
+        norm_d_total = norm_d
+        if sequence_parallel:
+            if kwargs.get("return_layernorm_output_gathered", False):
+                # Consume this rank's sequence chunk, as a sequence-parallel layer would
+                norm_d = torch.chunk(norm_d_total, WORLD_SIZE)[WORLD_RANK]
+            else:
+                norm_d_total = _gather(norm_d)
+        _check_outputs(norm_s, norm_d_total)
+        extra_losses = _returned_tensor_losses(norm_s, norm_d, parallel_mode, sequence_parallel)
 
     if "return_bias" in kwargs:
         output_single_node, bias_s = output_single_node
@@ -939,7 +978,7 @@ def _test_layernorm_linear(parallel_mode=None, sequence_parallel=False, **kwargs
         output_distributed = _gather(output_distributed, dim=1 if parallel_mode == "column" else 0)
 
     # Compute loss and backpropagate
-    _loss_backward(output_single_node, output_distributed)
+    _loss_backward(output_single_node, output_distributed, extra_losses)
 
     # Compute delayed weight gradient
     if "delay_wgrad_compute" in kwargs:
@@ -956,6 +995,9 @@ def _test_layernorm_linear(parallel_mode=None, sequence_parallel=False, **kwargs
             main_grad_check=("fuse_wgrad_accumulation" in kwargs),
         )
 
+    if "return_input" in kwargs or "return_layernorm_output" in kwargs:
+        _check_input_grads(input_single_node, input_distributed, parallel_mode, sequence_parallel)
+
 
 def test_layernorm_linear():
     kwargs_list = [
@@ -967,7 +1009,10 @@ def test_layernorm_linear():
         {"params_dtype": torch.float16 if QUANTIZATION != "nvfp4" else torch.bfloat16},
         {"zero_centered_gamma": False},
         {"return_layernorm_output": True},
+        {"return_layernorm_output": True, "return_layernorm_output_gathered": True},
         {"delay_wgrad_compute": True},
+        {"return_input": True},
+        {"return_input": True, "normalization": "RMSNorm"},
     ]
 
     for kwargs in kwargs_list:
@@ -1032,12 +1077,19 @@ def _test_layernorm_mlp(set_parallel_mode=None, sequence_parallel=False, **kwarg
         model_single_node, model_distributed, input_single_node, input_distributed
     )
 
+    extra_losses = (0, 0)
     if "return_layernorm_output" in kwargs:
         output_single_node, norm_s = output_single_node
         output_distributed, norm_d = output_distributed
-        if sequence_parallel and not kwargs.get("return_layernorm_output_gathered", False):
-            norm_d = _gather(norm_d)
-        _check_outputs(norm_s, norm_d)
+        norm_d_total = norm_d
+        if sequence_parallel:
+            if kwargs.get("return_layernorm_output_gathered", False):
+                # Consume this rank's sequence chunk, as a sequence-parallel layer would
+                norm_d = torch.chunk(norm_d_total, WORLD_SIZE)[WORLD_RANK]
+            else:
+                norm_d_total = _gather(norm_d)
+        _check_outputs(norm_s, norm_d_total)
+        extra_losses = _returned_tensor_losses(norm_s, norm_d, "column", sequence_parallel)
 
     if "return_bias" in kwargs:
         output_single_node, bias_s = output_single_node
@@ -1048,7 +1100,7 @@ def _test_layernorm_mlp(set_parallel_mode=None, sequence_parallel=False, **kwarg
         output_distributed = _gather(output_distributed)
 
     # Compute loss and backpropagate
-    _loss_backward(output_single_node, output_distributed)
+    _loss_backward(output_single_node, output_distributed, extra_losses)
 
     if "delay_wgrad_compute" in kwargs:
         _loss_backward_dw(model_single_node, model_distributed)
@@ -1064,6 +1116,9 @@ def _test_layernorm_mlp(set_parallel_mode=None, sequence_parallel=False, **kwarg
             main_grad_check=("fuse_wgrad_accumulation" in kwargs),
         )
 
+    if "return_layernorm_output" in kwargs:
+        _check_input_grads(input_single_node, input_distributed, "column", sequence_parallel)
+
 
 def test_layernorm_mlp():
     kwargs_list = [
@@ -1078,6 +1133,7 @@ def test_layernorm_mlp():
         {"fuse_wgrad_accumulation": True},
         {"return_bias": True},
         {"return_layernorm_output": True},
+        {"return_layernorm_output": True, "return_layernorm_output_gathered": True},
         {"delay_wgrad_compute": True},
         {"checkpoint": True},
     ]

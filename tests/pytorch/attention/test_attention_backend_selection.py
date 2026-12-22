@@ -5,10 +5,12 @@
 """Focused FA4 eligibility and backend-cache regressions."""
 
 from unittest.mock import Mock
+from types import SimpleNamespace
 
 import pytest
 import torch
 from packaging.version import Version as PkgVersion
+from transformer_engine.common import recipe
 
 from transformer_engine.pytorch import DotProductAttention
 from transformer_engine.pytorch.attention.dot_product_attention import (
@@ -84,6 +86,142 @@ def test_fa4_deterministic_backend_selection(
     assert available == [expect_flash, False, unfused]
 
 
+@pytest.mark.parametrize("is_training", (False, True))
+@pytest.mark.parametrize("requires_backward", (False, True))
+def test_fused_backend_backward_requirement(monkeypatch, is_training, requires_backward):
+    """Pass the autograd requirement to the fused backend independently of training."""
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+    probe = Mock(return_value=(dpa_utils.FusedAttnBackend.F16.value, ""))
+    monkeypatch.setattr(dpa_utils, "_get_fused_attn_backend", probe)
+    params = dpa_utils.AttentionParams(
+        device=torch.device("cuda:0"),
+        qkv_dtype=torch.bfloat16,
+        qkv_layout="bshd_bshd_bshd",
+        num_heads=4,
+        num_gqa_groups=4,
+        head_dim_qk=64,
+        head_dim_v=64,
+        deterministic=False,
+        is_training=is_training,
+        requires_backward=requires_backward,
+    )
+    _, _, fused, _, _, _ = dpa_utils.get_attention_backend(params)
+    assert fused
+    probe.assert_called_once()
+    assert probe.call_args.kwargs["is_training"] is is_training
+    assert probe.call_args.kwargs["requires_backward"] is requires_backward
+
+
+@pytest.mark.parametrize("grad_target", ("bias", "softmax_offset"))
+def test_backward_requirement_with_frozen_qkv(monkeypatch, grad_target):
+    """Bias and sink parameters still need backward support when Q/K/V are frozen."""
+    selector = Mock(return_value=(False, None, False, None, True, [False, False, True]))
+    monkeypatch.setattr(dpa_utils, "get_attention_backend", selector)
+    attention = (
+        DotProductAttention(
+            num_attention_heads=4,
+            kv_channels=64,
+            qkv_format="bshd",
+            attn_mask_type="no_mask",
+            softmax_type="learnable" if grad_target == "softmax_offset" else "vanilla",
+        )
+        .cuda()
+        .eval()
+    )
+    qkv = [torch.randn(2, 128, 4, 64, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+    kwargs = {}
+    if grad_target == "bias":
+        kwargs = {
+            "core_attention_bias_type": "post_scale_bias",
+            "core_attention_bias": torch.zeros(
+                1, 4, 128, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
+            ),
+        }
+    output = attention(*qkv, **kwargs)
+    assert output.requires_grad
+    assert selector.call_args.args[0].requires_backward
+
+
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability() < (9, 0),
+    reason="Deterministic fused attention backward requires SM90 or later",
+)
+def test_fused_eval_backward_after_forward_only(monkeypatch, dtype):
+    """Evaluation with autograd must retain numerical parity after a cached inference call."""
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+    qkv = [
+        torch.randn(2, 128, 4, 64, device="cuda", dtype=dtype, requires_grad=True) for _ in range(3)
+    ]
+    attention = (
+        DotProductAttention(
+            num_attention_heads=4,
+            kv_channels=64,
+            qkv_format="bshd",
+            attn_mask_type="no_mask",
+            attention_dropout=0.125,
+        )
+        .cuda()
+        .eval()
+    )
+    with torch.no_grad():
+        inference = attention(*qkv)
+    output = attention(*qkv)
+    assert dpa_module._attention_backends["use_fused_attention"]
+    torch.testing.assert_close(output, inference)
+    refs = [tensor.detach().float().requires_grad_() for tensor in qkv]
+    qr, kr, vr = [tensor.transpose(1, 2) for tensor in refs]
+    reference = (torch.softmax(qr @ kr.transpose(-1, -2) / 8, dim=-1) @ vr).transpose(1, 2)
+    reference = reference.reshape_as(output)
+    gradient = torch.randn_like(output)
+    output.backward(gradient)
+    reference.backward(gradient.float())
+    rtol, atol = (2e-2, 1e-2) if dtype == torch.bfloat16 else (3e-3, 2e-3)
+    torch.testing.assert_close(output.float(), reference, rtol=rtol, atol=atol)
+    for actual, ref in zip(qkv, refs):
+        torch.testing.assert_close(actual.grad.float(), ref.grad, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("capability", ((12, 0), (12, 1), (12, 9)))
+@pytest.mark.parametrize("case", ("fp8", "kv_cache", "mla", "thd_packed"))
+def test_sm12x_fused_backend_restrictions(monkeypatch, capability, case):
+    """SM121 and other SM12x variants must retain the SM120 backend restrictions."""
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+    monkeypatch.setattr(dpa_utils, "get_device_compute_capability", lambda _device: capability)
+    monkeypatch.setattr(dpa_utils, "get_cudnn_version", lambda: (9, 27, 0))
+    probe = Mock(return_value=(dpa_utils.FusedAttnBackend.F16.value, ""))
+    monkeypatch.setattr(dpa_utils, "_get_fused_attn_backend", probe)
+    options = dict(
+        device=torch.device("cuda:0"),
+        qkv_dtype=torch.bfloat16,
+        qkv_layout="bshd_bshd_bshd",
+        num_heads=4,
+        num_gqa_groups=4,
+        head_dim_qk=64,
+        head_dim_v=64,
+        deterministic=False,
+    )
+    if case == "fp8":
+        options.update(fp8=True, fp8_meta={"recipe": recipe.DelayedScaling(fp8_dpa=True)})
+    elif case == "kv_cache":
+        options.update(inference_params=SimpleNamespace(is_paged=False), is_training=False)
+    elif case == "mla":
+        options.update(head_dim_qk=192, head_dim_v=128)
+    else:
+        options.update(
+            qkv_layout="t3hd",
+            attn_mask_type="padding",
+            num_tokens_q=128,
+            num_tokens_kv=128,
+        )
+    result = dpa_utils.get_attention_backend(dpa_utils.AttentionParams(**options))
+    assert not result[2]
+    probe.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "version,backward,expect_flash",
     [
@@ -120,6 +258,52 @@ def test_fa4_d256_seqused_backend_selection(monkeypatch, version, backward, expe
     assert bool(flash) is expected
     assert selected_version == (dpa_utils.FlashAttentionUtils.fa4_version if expected else None)
     assert bool(available[0]) is expected
+
+
+@pytest.mark.parametrize(
+    "capability, qkv_format, comm_type, fused_fallback, expect_fa2",
+    [
+        pytest.param((9, 0), "thd", "all_gather", True, False, id="hopper-fused-fallback"),
+        pytest.param((12, 0), "thd", "all_gather", False, False, id="sm120-no-fallback"),
+        pytest.param((9, 0), "bshd", "all_gather", False, True, id="dense-all-gather"),
+        pytest.param((12, 0), "thd", "p2p", False, True, id="packed-p2p"),
+    ],
+)
+def test_fa2_cp_all_gather_selection(
+    monkeypatch, capability, qkv_format, comm_type, fused_fallback, expect_fa2
+):
+    monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
+    monkeypatch.setenv("NVTE_FLASH_ATTN_V2", "1")
+    monkeypatch.setenv("NVTE_FLASH_ATTN_V4", "0")
+    monkeypatch.setenv("NVTE_FUSED_ATTN", str(int(fused_fallback)))
+    monkeypatch.setattr(dpa_utils, "get_device_compute_capability", lambda device: capability)
+    monkeypatch.setattr(dpa_utils, "get_cudnn_version", lambda: (9, 28, 0))
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "is_installed", True)
+    monkeypatch.setattr(
+        dpa_utils,
+        "_get_fused_attn_backend",
+        Mock(return_value=(dpa_utils.FusedAttnBackend.F16.value, "")),
+    )
+    params = dpa_utils.AttentionParams(
+        device=torch.device("cuda:0"),
+        qkv_dtype=torch.bfloat16,
+        qkv_layout=f"{qkv_format}_{qkv_format}_{qkv_format}",
+        num_heads=8,
+        num_gqa_groups=8,
+        head_dim_qk=64,
+        head_dim_v=64,
+        attn_mask_type="padding_causal" if qkv_format == "thd" else "causal",
+        window_size=(-1, 0),
+        context_parallel=True,
+        cp_comm_type=comm_type,
+        cp_size=2,
+        deterministic=False,
+    )
+    flash, _, fused, _, unfused, available = dpa_utils.get_attention_backend(params)
+    assert bool(flash) is expect_fa2
+    assert bool(available[0]) is expect_fa2
+    assert bool(fused) is fused_fallback
+    assert not unfused
 
 
 @pytest.mark.parametrize("changed_field", ["device", "requires_backward"])

@@ -855,11 +855,6 @@ class GroupedTensorStorage:
             nvfp4_use_4over6 = quantizer.nvfp4_use_4over6
             nvfp4_e4m3_max = quantizer.nvfp4_e4m3_max
             disable_second_level_scale = quantizer.disable_second_level_scale
-            if row_scaled_nvfp4:
-                if not rowwise_usage:
-                    raise ValueError(
-                        "Row-scaled NVFP4 grouped quantization requires rowwise usage."
-                    )
             total_amax_elements = (
                 sum(math.prod(s[:-1]) for s in shape) if row_scaled_nvfp4 else num_tensors
             )
@@ -1244,7 +1239,7 @@ class GroupedTensorStorage:
                     columnwise_scale_inv=columnwise_scale_inv,
                     fp8_dtype=quantizer.dtype,
                     quantizer=quantizer,
-                    with_gemm_swizzled_scales=quantizer.optimize_for_gemm,
+                    with_gemm_swizzled_scales=self._with_gemm_swizzled_scales,
                 )
                 result.append(tensor)
 
@@ -1378,7 +1373,7 @@ class GroupedTensorStorage:
                     amax_columnwise=amax_columnwise,
                     fp4_dtype=quantizer.dtype,
                     quantizer=quantizer,
-                    with_gemm_swizzled_scales=quantizer.optimize_for_gemm,
+                    with_gemm_swizzled_scales=self._with_gemm_swizzled_scales,
                     row_scaled_nvfp4=row_scaled_nvfp4,
                     nvfp4_use_4over6=nvfp4_use_4over6,
                     nvfp4_e4m3_max=nvfp4_e4m3_max,

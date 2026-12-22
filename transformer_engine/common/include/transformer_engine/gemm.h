@@ -11,6 +11,9 @@
 #ifndef TRANSFORMER_ENGINE_GEMM_H_
 #define TRANSFORMER_ENGINE_GEMM_H_
 
+#include <cuda_runtime_api.h>
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "transformer_engine.h"
@@ -28,7 +31,7 @@ typedef void *NVTEGroupedMatmulConfig;
 /*! \enum NVTEMatmulConfigAttribute
  * \brief Type of option for matrix multiplication.
  */
-enum NVTEMatmulConfigAttribute {
+typedef enum NVTEMatmulConfigAttribute {
   /*! Bias tensor
    *
    * If provided, the bias tensor is applied in the GEMM epilogue.
@@ -50,10 +53,8 @@ enum NVTEMatmulConfigAttribute {
    * input.
    */
   kNVTEMatmulConfigEpilogueAuxTensor = 4,
-  /*! Whether to use split accumulator for FP8 GEMM. */
-  kNVTEMatmulConfigUseSplitAccumulator = 5,
   /*! Number of streaming multiprocessors to use in GEMM kernel. */
-  kNVTEMatmulConfigSMCount = 6,
+  kNVTEMatmulConfigSMCount = 5,
   /*! Whether alpha and beta are device pointers. Default: false.
    *
    *  Known bugs: only supported with NVFP4, NVFP4 amaxes are ignored when alpha and beta are device pointers.
@@ -61,14 +62,14 @@ enum NVTEMatmulConfigAttribute {
    *  \todo Generalize to all tensor formats
    *  \todo Correctly handle NVFP4 amaxes when alpha and beta are device pointers
    */
-  kNVTEMatmulConfigAlphaBetaOnDevice = 7,
+  kNVTEMatmulConfigAlphaBetaOnDevice = 6,
   kNVTEMatmulConfigNumAttributes
-};
+} NVTEMatmulConfigAttribute;
 
 /*! \enum NVTEGroupedMatmulConfigAttribute
  * \brief Type of option for grouped matrix multiplication.
  */
-enum NVTEGroupedMatmulConfigAttribute {
+typedef enum NVTEGroupedMatmulConfigAttribute {
   /*! Average M dimension hint
    *
    * Optional hint for average M dimension across all matrices in the group.
@@ -92,16 +93,19 @@ enum NVTEGroupedMatmulConfigAttribute {
   kNVTEGroupedMatmulConfigAvgK = 2,
   /*! Number of streaming multiprocessors to use in GEMM kernel. */
   kNVTEGroupedMatmulConfigSMCount = 3,
-  /*! Split accumulator mode. Only taken into account on Hopper. Default: true. */
-  kNVTEGroupedMatmulConfigUseSplitAccumulator = 4,
+  /*! Whether alpha and beta are in device memory. Default: true.
+   *
+   *  Host alpha and beta hold one value each and let cuBLAS specialize the GEMM epilogue on beta.
+   */
+  kNVTEGroupedMatmulConfigAlphaBetaOnDevice = 4,
   kNVTEGroupedMatmulConfigNumAttributes
-};
+} NVTEGroupedMatmulConfigAttribute;
 
 /*! \brief Get the cuBLASLt version that Transformer Engine was built against. */
-int nvte_get_cublaslt_build_version();
+int nvte_get_cublaslt_build_version(void);
 
 /*! \brief Create a matrix multiplication configuration. */
-NVTEMatmulConfig nvte_create_matmul_config();
+NVTEMatmulConfig nvte_create_matmul_config(void);
 
 /*! \brief Query an option in matrix multiplication configuration.
  *
@@ -131,7 +135,7 @@ void nvte_set_matmul_config_attribute(NVTEMatmulConfig config, NVTEMatmulConfigA
 void nvte_destroy_matmul_config(NVTEMatmulConfig config);
 
 /*! \brief Create a grouped matrix multiplication configuration. */
-NVTEGroupedMatmulConfig nvte_create_grouped_matmul_config();
+NVTEGroupedMatmulConfig nvte_create_grouped_matmul_config(void);
 
 /*! \brief Query an option in grouped matrix multiplication configuration.
  *
@@ -162,35 +166,6 @@ void nvte_set_grouped_matmul_config_attribute(NVTEGroupedMatmulConfig config,
 /*! \brief Destroy a grouped matrix multiplication configuration. */
 void nvte_destroy_grouped_matmul_config(NVTEGroupedMatmulConfig config);
 
-/*! \brief Compute matrix multiplication of 2 matrices, potentially fused with other operations (deprecated).
- *
- * This has been deprecated in favor of nvte_cublas_gemm_v2.
- *
- * Computes:
- *  - `D = AB` if both `bias` and `pre_gelu_out` are empty tensors
- *  - `D = AB + bias` if `pre_gelu_out` is empty and `bias` is not empty
- *  - `D = GELU(AB + bias)` if both `bias` and `pre_gelu_out` are not empty tensors
- *
- *  \param[in]     A                     The A matrix.
- *  \param[in]     B                     The B matrix.
- *  \param[in,out] D                     Output matrix.
- *  \param[in]     bias                  Bias tensor.
- *  \param[in,out] pre_gelu_out          Output matrix before GELU activation.
- *  \param[in]     transa                Whether A matrix is transposed.
- *  \param[in]     transb                Whether B matrix is transposed.
- *  \param[in]     grad                  Whether this operation is part of the
- *                                       gradient computation.
- *  \param[out]    workspace             Workspace tensor.
- *  \param[in]     accumulate            Whether to accumulate the result into the D matrix.
- *  \param[in]     use_split_accumulator Whether to use split accumulator in the FP8 GEMM.
- *  \param[in]     math_sm_count         Number of GPU SMs to use (default=0: use cuBLAS heuristics)
- *  \param[in]     stream                CUDA stream used for the operation.
- */
-void nvte_cublas_gemm(const NVTETensor A, const NVTETensor B, NVTETensor D, const NVTETensor bias,
-                      NVTETensor pre_gelu_out, bool transa, bool transb, bool grad,
-                      NVTETensor workspace, bool accumulate, bool use_split_accumulator,
-                      int math_sm_count, cudaStream_t stream);
-
 /*! \brief Compute matrix multiplication of 2 matrices, potentially fused with other operations.
  *
  * Computes:
@@ -214,9 +189,20 @@ void nvte_cublas_gemm(const NVTETensor A, const NVTETensor B, NVTETensor D, cons
  *  \param[in]  config    Additional configuration.
  *  \param[in]  stream    CUDA stream used for the operation.
  */
-void nvte_cublas_gemm_v2(int transa, int transb, const float *alpha, const NVTETensor A,
-                         const NVTETensor B, const float *beta, const NVTETensor C, NVTETensor D,
-                         NVTETensor workspace, NVTEMatmulConfig config, cudaStream_t stream);
+void nvte_cublas_gemm(bool transa, bool transb, const float *alpha, const NVTETensor A,
+                      const NVTETensor B, const float *beta, const NVTETensor C, NVTETensor D,
+                      NVTETensor workspace, NVTEMatmulConfig config, cudaStream_t stream);
+
+/*! \brief Deprecated alias for nvte_cublas_gemm.
+ *
+ *  \deprecated Use nvte_cublas_gemm instead.
+ */
+static inline void nvte_cublas_gemm_v2(bool transa, bool transb, const float *alpha,
+                                       const NVTETensor A, const NVTETensor B, const float *beta,
+                                       const NVTETensor C, NVTETensor D, NVTETensor workspace,
+                                       NVTEMatmulConfig config, cudaStream_t stream) {
+  nvte_cublas_gemm(transa, transb, alpha, A, B, beta, C, D, workspace, config, stream);
+}
 
 /*! \brief Compute a strided batched matrix multiplication.
  *
@@ -248,7 +234,7 @@ void nvte_cublas_gemm_v2(int transa, int transb, const float *alpha, const NVTET
  *  \param[in]  config       Additional configuration.
  *  \param[in]  stream       CUDA stream used for the operation.
  */
-void nvte_cublas_gemm_strided_batched(int transa, int transb, const float *alpha,
+void nvte_cublas_gemm_strided_batched(bool transa, bool transb, const float *alpha,
                                       const NVTETensor A, int batch_dim_a, const NVTETensor B,
                                       int batch_dim_b, const float *beta, const NVTETensor C,
                                       NVTETensor D, int batch_dim_d, NVTETensor workspace,
@@ -283,45 +269,13 @@ void nvte_cublas_gemm_strided_batched(int transa, int transb, const float *alpha
  *  \param[in]  config       Additional configuration.
  *  \param[in]  stream       CUDA stream used for the operation.
  */
-void nvte_cublas_gemm_strided_batched_mxfp8(int transa, int transb, const float *alpha,
+void nvte_cublas_gemm_strided_batched_mxfp8(bool transa, bool transb, const float *alpha,
                                             const NVTETensor A_data, const NVTETensor A_scale_inv,
                                             int batch_dim_a, const NVTETensor B_data,
                                             const NVTETensor B_scale_inv, int batch_dim_b,
                                             const float *beta, const NVTETensor C, NVTETensor D,
                                             int batch_dim_d, NVTETensor workspace,
                                             NVTEMatmulConfig config, cudaStream_t stream);
-
-/*! \brief Compute matrix multiplication of 2 matrices, potentially fused with other operations,
- * allowing for using a scaling factor for the GEMM result and the accumulation input (deprecated)
- *
- * This has been deprecated in favor of nvte_cublas_gemm_v2.
- *
- * Computes:
- *  - `D = alpha*AB` if both `bias` and `pre_gelu_out` are empty tensors
- *  - `D = alpha*AB + bias` if `pre_gelu_out` is empty and `bias` is not empty
- *  - `D = GELU(alpha*AB + bias)` if both `bias` and `pre_gelu_out` are not empty tensors
- *
- *  \param[in]     A                     The A matrix.
- *  \param[in]     B                     The B matrix.
- *  \param[in,out] D                     Output matrix.
- *  \param[in]     bias                  Bias tensor.
- *  \param[in,out] pre_gelu_out          Output matrix before GELU activation.
- *  \param[in]     transa                Whether A matrix is transposed.
- *  \param[in]     transb                Whether B matrix is transposed.
- *  \param[in]     grad                  Whether this operation is part of the
- *                                       gradient computation.
- *  \param[out]    workspace             Workspace tensor.
- *  \param[in]     alpha                 Scaling factor applied to the result of the GEMM
- *  \param[in]     beta                  Scaling factor applied to original value of D when
- *                                       accumulating into it. beta=0 means no accumulation.
- *  \param[in]     use_split_accumulator Whether to use split accumulator in the FP8 GEMM.
- *  \param[in]     math_sm_count         Number of GPU SMs to use (default=0: use cuBLAS heuristics)
- *  \param[in]     stream                CUDA stream used for the operation.
- */
-void nvte_cublas_gemm_scaled(const NVTETensor A, const NVTETensor B, NVTETensor D,
-                             const NVTETensor bias, NVTETensor pre_gelu_out, bool transa,
-                             bool transb, bool grad, NVTETensor workspace, float alpha, float beta,
-                             bool use_split_accumulator, int math_sm_count, cudaStream_t stream);
 
 /*! \brief Compute matrix multiplication of 2 matrices with chunking and atomic counters.
  *
@@ -343,7 +297,6 @@ void nvte_cublas_gemm_scaled(const NVTETensor A, const NVTETensor B, NVTETensor 
  *                                       gradient computation.
  *  \param[out]    workspace             Workspace tensor.
  *  \param[in]     accumulate            Whether to accumulate the result into the D matrix.
- *  \param[in]     use_split_accumulator Whether to use split accumulator in the FP8 GEMM.
  *  \param[in]     math_sm_count         Number of GPU SMs to use (default=0: use cuBLAS heuristics)
  *  \param[in]     m_split               Number of chunks/splits along m-dimension for Atomic GEMM.
  *  \param[in]     n_split               Number of chunks/splits along n-dimension for Atomic GEMM.
@@ -354,9 +307,8 @@ void nvte_cublas_gemm_scaled(const NVTETensor A, const NVTETensor B, NVTETensor 
 void nvte_cublas_atomic_gemm(const NVTETensor A, const NVTETensor B, NVTETensor D,
                              const NVTETensor bias, NVTETensor pre_gelu_out, bool transa,
                              bool transb, bool grad, NVTETensor workspace, bool accumulate,
-                             bool use_split_accumulator, int math_sm_count, int m_split,
-                             int n_split, bool gemm_producer, const NVTETensor counter,
-                             cudaStream_t stream);
+                             int math_sm_count, int m_split, int n_split, bool gemm_producer,
+                             const NVTETensor counter, cudaStream_t stream);
 
 /*! \brief Compute multiple pairs of matrix multiplication, potentially fused with other operations,
  * on multiple streams.
@@ -378,15 +330,13 @@ void nvte_cublas_atomic_gemm(const NVTETensor A, const NVTETensor B, NVTETensor 
  *                                       gradient computation.
  *  \param[out]    workspace             List of workspace tensors.
  *  \param[in]     accumulate            Whether to accumulate the result into the D matrix.
- *  \param[in]     use_split_accumulator Whether to use split accumulator in the FP8 GEMM.
  *  \param[in]     math_sm_count         Number of GPU SMs to use (default=0: use cuBLAS heuristics)
  *  \param[in]     stream                CUDA stream to wait on.
  */
 void nvte_multi_tensor_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor *D,
                             const NVTETensor *bias, NVTETensor *pre_gelu_out, const int num_gemms,
                             bool transa, bool transb, bool grad, NVTETensor *workspace,
-                            bool accumulate, bool use_split_accumulator, int math_sm_count,
-                            cudaStream_t stream);
+                            bool accumulate, int math_sm_count, cudaStream_t stream);
 
 /*! \brief Return the required size in bytes for the setup workspace of grouped GEMM.
  *
@@ -460,8 +410,12 @@ void nvte_compute_grouped_tensor_offsets(const int64_t *first_dims, int64_t *off
  *  \param[in]  transb           Whether to transpose B matrices.
  *  \param[in]  C                Input grouped tensor C (can be NULL for beta=0).
  *  \param[out] D                Output grouped tensor D.
- *  \param[in]  alpha            Scale multipliers for A @ B (NVTETensor with num_tensors elements).
- *  \param[in]  beta             Scale multipliers for C (NVTETensor with num_tensors elements).
+ *  \param[in]  alpha            Scale multipliers for A @ B (NVTETensor with num_tensors elements,
+ *                               or one element in host memory, see
+ *                               kNVTEGroupedMatmulConfigAlphaBetaOnDevice).
+ *  \param[in]  beta             Scale multipliers for C (NVTETensor with num_tensors elements,
+ *                               or one element in host memory, see
+ *                               kNVTEGroupedMatmulConfigAlphaBetaOnDevice).
  *  \param[in]  workspace_setup  Workspace tensor for pointer array setup.
  *  \param[in]  workspace_cublas Workspace tensor for cuBLAS operations.
  *  \param[in]  config           Additional configuration (can be NULL for defaults).
@@ -475,9 +429,9 @@ void nvte_compute_grouped_tensor_offsets(const int64_t *first_dims, int64_t *off
  * - Shape compatibility: if transa=false, transb=false:
  *   - A[i]: (M[i], K[i]), B[i]: (K[i], N[i]), D[i]: (M[i], N[i])
  */
-void nvte_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGroupedTensor B, int transb,
-                       const NVTEGroupedTensor C, NVTEGroupedTensor D, const NVTETensor alpha,
-                       const NVTETensor beta, NVTETensor workspace_setup,
+void nvte_grouped_gemm(const NVTEGroupedTensor A, bool transa, const NVTEGroupedTensor B,
+                       bool transb, const NVTEGroupedTensor C, NVTEGroupedTensor D,
+                       const NVTETensor alpha, const NVTETensor beta, NVTETensor workspace_setup,
                        NVTETensor workspace_cublas, NVTEGroupedMatmulConfig config,
                        cudaStream_t stream);
 
@@ -495,15 +449,19 @@ void nvte_grouped_gemm(const NVTEGroupedTensor A, int transa, const NVTEGroupedT
  *  \param[in]  transb           Whether to transpose B matrices.
  *  \param[in]  C                Input grouped tensor C (can be NULL for beta=0).
  *  \param[out] D                Output grouped tensor D.
- *  \param[in]  alpha            Scale multipliers for A @ B (NVTETensor with num_tensors elements).
- *  \param[in]  beta             Scale multipliers for C (NVTETensor with num_tensors elements).
+ *  \param[in]  alpha            Scale multipliers for A @ B (NVTETensor with num_tensors elements,
+ *                               or one element in host memory, see
+ *                               kNVTEGroupedMatmulConfigAlphaBetaOnDevice).
+ *  \param[in]  beta             Scale multipliers for C (NVTETensor with num_tensors elements,
+ *                               or one element in host memory, see
+ *                               kNVTEGroupedMatmulConfigAlphaBetaOnDevice).
  *  \param[in]  workspace_setup  Workspace tensor for pointer array setup.
  *  \param[in]  workspace_cublas Workspace tensor for cuBLAS operations.
  *  \param[in]  config           Additional configuration (can be NULL for defaults).
  *  \param[in]  stream           CUDA stream for the operation.
  */
 void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num_a_tensors,
-                                            int transa, const NVTEGroupedTensor B, int transb,
+                                            bool transa, const NVTEGroupedTensor B, bool transb,
                                             const NVTEGroupedTensor C, NVTEGroupedTensor D,
                                             const NVTETensor alpha, const NVTETensor beta,
                                             NVTETensor workspace_setup, NVTETensor workspace_cublas,
@@ -524,16 +482,20 @@ void nvte_grouped_gemm_with_discrete_inputA(const NVTETensor *A_list, size_t num
 *  \param[in]  num_c_tensors    Number of tensors in C_list (Can be 0 if C is not provided).
 *  \param[out] D_list           List of D tensors (length = num_d_tensors).
 *  \param[in]  num_d_tensors    Number of tensors in D_list.
-*  \param[in]  alpha            Scale multipliers for A @ B (NVTETensor with num_tensors elements).
-*  \param[in]  beta             Scale multipliers for C (NVTETensor with num_tensors elements).
+*  \param[in]  alpha            Scale multipliers for A @ B (NVTETensor with num_tensors elements,
+*                               or one element in host memory, see
+*                               kNVTEGroupedMatmulConfigAlphaBetaOnDevice).
+*  \param[in]  beta             Scale multipliers for C (NVTETensor with num_tensors elements,
+*                               or one element in host memory, see
+*                               kNVTEGroupedMatmulConfigAlphaBetaOnDevice).
 *  \param[in]  workspace_setup  Workspace tensor for pointer array setup.
 *  \param[in]  workspace_cublas Workspace tensor for cuBLAS operations.
 *  \param[in]  config           Additional configuration (can be NULL for defaults).
 *  \param[in]  stream           CUDA stream for the operation.
 *  \note  All tensors in C_list and D_list must share the same dtype.
 */
-void nvte_grouped_gemm_with_discrete_out(const NVTEGroupedTensor A, int transa,
-                                         const NVTEGroupedTensor B, int transb,
+void nvte_grouped_gemm_with_discrete_out(const NVTEGroupedTensor A, bool transa,
+                                         const NVTEGroupedTensor B, bool transb,
                                          const NVTETensor *C_list, size_t num_c_tensors,
                                          NVTETensor *D_list, size_t num_d_tensors,
                                          const NVTETensor alpha, const NVTETensor beta,
@@ -557,6 +519,12 @@ void nvte_grouped_bias_add(const NVTEGroupedTensor output, const NVTEGroupedTens
 void nvte_grouped_scaled_bias_add(const NVTEGroupedTensor output, const NVTEGroupedTensor bias,
                                   const NVTETensor scale, cudaStream_t stream);
 
+/*! \brief TE/JAX cudaGraph requires the cuBLAS initialization to happen outside of the capturing
+ * region. This function is a helper to call cublasCreate() which allocate memory for the handle.
+ * The function will be called in the initialize phase of the related XLA custom calls.
+ */
+void nvte_cublas_handle_init(void);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus
@@ -566,13 +534,6 @@ void nvte_grouped_scaled_bias_add(const NVTEGroupedTensor output, const NVTEGrou
 /*! \namespace transformer_engine
  */
 namespace transformer_engine {
-
-/*! \brief TE/JAX cudaGraph requires the cuBLAS initialization to happen outside of the capturing
- * region. This function is a helper to call cublasCreate() which allocate memory for the handle.
- * The function will be called in the initialize phase of the related XLA custom calls.
- */
-
-void nvte_cublas_handle_init();
 
 /*! \struct MatmulConfigWrapper
  *  \brief C++ wrapper for NVTEMatmulConfig.
@@ -640,13 +601,6 @@ class MatmulConfigWrapper {
   void set_epilogue_aux_tensor(NVTETensor epilogue_aux_tensor) {
     nvte_set_matmul_config_attribute(config_, kNVTEMatmulConfigEpilogueAuxTensor,
                                      &epilogue_aux_tensor, sizeof(NVTETensor));
-  }
-
-  /*! \brief Set whether to use split accumulator for FP8 GEMM. */
-  void set_use_split_accumulator(bool use_split_accumulator) {
-    const auto val = static_cast<uint8_t>(use_split_accumulator);
-    nvte_set_matmul_config_attribute(config_, kNVTEMatmulConfigUseSplitAccumulator, &val,
-                                     sizeof(val));
   }
 
   /*! \brief Set number of streaming multiprocessors to use in GEMM kernel. */
@@ -726,10 +680,10 @@ class GroupedMatmulConfigWrapper {
                                              sizeof(int));
   }
 
-  /*! \brief Set split accumulator mode. Only taken into account on Hopper. */
-  void set_use_split_accumulator(bool use_split_accumulator) {
-    const auto val = static_cast<uint8_t>(use_split_accumulator);
-    nvte_set_grouped_matmul_config_attribute(config_, kNVTEGroupedMatmulConfigUseSplitAccumulator,
+  /*! \brief Set whether alpha and beta are in device memory. */
+  void set_alpha_beta_on_device(bool alpha_beta_on_device) {
+    const auto val = static_cast<uint8_t>(alpha_beta_on_device);
+    nvte_set_grouped_matmul_config_attribute(config_, kNVTEGroupedMatmulConfigAlphaBetaOnDevice,
                                              &val, sizeof(val));
   }
 

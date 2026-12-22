@@ -11,6 +11,10 @@
 #ifndef TRANSFORMER_ENGINE_SWIZZLE_H_
 #define TRANSFORMER_ENGINE_SWIZZLE_H_
 
+#include <cuda_runtime_api.h>
+#include <stddef.h>
+#include <stdint.h>
+
 #include "transformer_engine.h"
 
 #ifdef __cplusplus
@@ -25,7 +29,10 @@ extern "C" {
  *
  *  Requirements:
  *  - scale_inv is stored in row-major.
- *  - scale_inv size is padded to 128x4 for row-scale and 4x128 for col-scale.
+ *  - Output scale_inv size is padded to 128x4 for row-scale and 4x128 for col-scale.
+ *  - MXFP8 and NVFP4 input scale_inv may omit padding on the outer dimension, while retaining
+ *    contiguous-dimension padding so each scale row is 4-byte aligned. Missing outer-dimension
+ *    padding is filled with zeros during swizzling.
  *  - Input and output scale_inv buffer pointers used by this operation must be 16-byte aligned.
  *  - data is quantized along K-dimension, i.e. 1D-scaling block lies along the K-dimension.
  */
@@ -73,12 +80,33 @@ void nvte_pack_mxfp8_columnwise_scales_for_batched_gemm(const NVTETensor input, 
  *
  *  Requirements:
  *  - scale_inv is stored in row-major.
- *  - scale_inv size is padded to 128x4 for row-scale and 4x128 for col-scale.
+ *  - Output scale_inv size is padded to 128x4 for row-scale and 4x128 for col-scale.
+ *  - MXFP8 and NVFP4 input scale_inv may omit padding on the outer dimension, while retaining
+ *    contiguous-dimension padding so each scale row is 4-byte aligned. Missing outer-dimension
+ *    padding is filled with zeros during swizzling.
  *  - Input and output scale_inv buffer pointers used by this operation must be 16-byte aligned.
  *  - data is quantized along K-dimension, i.e. 1D-scaling block lies along the K-dimension.
  */
 void nvte_multi_tensor_swizzle_scaling_factors(const NVTETensor* inputs, NVTETensor* outputs,
                                                const size_t num_tensors, cudaStream_t stream);
+
+/*! \brief Same as nvte_multi_tensor_swizzle_scaling_factors, but the kernels return without
+ *         writing ``outputs`` when ``noop`` holds 1.0.
+ *
+ *  The flag is read on the device, so the decision can change between CUDA graph replays.
+ *  Inputs and outputs are validated on the host either way.
+ *
+ *  \param[in]     inputs                  Input tensors with non-swizzled scale_inv.
+ *  \param[in,out] outputs                 Output tensors which hosts swizzled scale_inv.
+ *  \param[in]     num_tensors             Number of input and output tensors.
+ *  \param[in]     noop                    Single FP32 value; skip the swizzle if it equals 1.0.
+ *                                         May be null or an empty tensor, in which case the
+ *                                         swizzle always runs.
+ *  \param[in]     stream                  CUDA stream used for the operation.
+ */
+void nvte_multi_tensor_swizzle_scaling_factors_noop(const NVTETensor* inputs, NVTETensor* outputs,
+                                                    const size_t num_tensors, const NVTETensor noop,
+                                                    cudaStream_t stream);
 
 /*! \brief Same as nvte_multi_tensor_swizzle_scaling_factors, but skips
  *         scale_inv shape/padding validation.
@@ -201,14 +229,34 @@ size_t nvte_get_grouped_block_scaling_to_mxfp8_scale_inv_size(const NVTEGroupedT
  *  \param[in]     stream       CUDA stream used for the operation.
  *
  *  Requirements(for now, more features will be added later):
- *  - scaling mode must be MXFP8 1D scaling.
+ *  - scaling mode must be MXFP8 or NVFP4 1D scaling. NVFP4 column-wise scales use the
+ *    row-wise layout because NVFP4 column-wise data is transposed.
  *  - scale_inv is stored in row-major per group.
  *  - scale_inv size is padded to 128x4 for row-scale and 4x128 for col-scale.
  *  - data is quantitized along K-dimension, i.e. 1D-scaling block lies along the K-dimension.
- *  - all tensors in the grouped tensor must have the same shape.
+ *  - with uniform shapes, the input scales may be compact (unpadded first dimension).
+ *  - with varying shapes, the input scales of each tensor must already use the padded
+ *    128x4 layout. This is not checked, since the shapes are only known on the device.
  */
 void nvte_swizzle_grouped_scaling_factors(const NVTEGroupedTensor input, NVTEGroupedTensor output,
                                           cudaStream_t stream);
+
+/*! \brief Same as nvte_swizzle_grouped_scaling_factors, but the kernels return without
+ *         writing ``output`` when ``noop`` holds 1.0.
+ *
+ *  The flag is read on the device, so the decision can change between CUDA graph replays.
+ *  Inputs and outputs are validated on the host either way.
+ *
+ *  \param[in]     input        Grouped input tensor with non-swizzled scale_inv.
+ *  \param[in,out] output       Grouped output tensor which hosts swizzled scale_inv.
+ *  \param[in]     noop         Single FP32 value; skip the swizzle if it equals 1.0.
+ *                              May be null or an empty tensor, in which case the swizzle
+ *                              always runs.
+ *  \param[in]     stream       CUDA stream used for the operation.
+ */
+void nvte_swizzle_grouped_scaling_factors_noop(const NVTEGroupedTensor input,
+                                               NVTEGroupedTensor output, const NVTETensor noop,
+                                               cudaStream_t stream);
 
 /*! \brief Unswizzling scaling factors from the interleaved GEMM layout back to row-major (grouped)
  *

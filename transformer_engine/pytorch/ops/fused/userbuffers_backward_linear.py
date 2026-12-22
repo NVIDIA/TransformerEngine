@@ -15,8 +15,6 @@ from transformer_engine.pytorch.device import te_device_type
 from ...cpp_extensions import general_gemm
 from ...distributed import gather_along_first_dim, get_distributed_world_size
 from ...module.base import (
-    _2X_ACC_DGRAD,
-    _2X_ACC_WGRAD,
     fill_userbuffers_buffer_for_all_gather,
     get_cublasmp_all_gather_output,
     get_ub,
@@ -28,7 +26,7 @@ from ...utils import canonicalize_device, canonicalize_dtype, clear_tensor_data
 from ..basic import BasicLinear, Bias, ReduceScatter
 from .._common import (
     get_accumulate_flag_in_param,
-    get_dummy_wgrads_for_params,
+    mark_wgrads_accumulated,
     get_main_grad_from_param,
     is_quantized_tensor,
     maybe_dequantize,
@@ -428,7 +426,6 @@ class UserbuffersBackwardLinear(FusedOperation):
                 quantization_params=grad_input_quantizer,
                 layout="NN",
                 out=dx,
-                use_split_accumulator=_2X_ACC_DGRAD,
                 grad=True,
                 ub=ub_comm_dgrad,
                 ub_type=ub_type_dgrad,
@@ -490,9 +487,7 @@ class UserbuffersBackwardLinear(FusedOperation):
 
                 grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
 
-                # We use the send stream to copy into the userbuffers.
-                # This is the same stream that we will use to access the data in the AG,
-                # so we dont need to add any syncs yet.
+                # bulk_overlap_ag_with_external_gemm waits for the UB copy before sending.
                 with torch.cuda.stream(dgrad_send_stream):
                     dy, _ = fill_userbuffers_buffer_for_all_gather(
                         ub_obj_overlap_wgrad,
@@ -551,7 +546,6 @@ class UserbuffersBackwardLinear(FusedOperation):
                 accumulate=accumulate_into_grad_weight,
                 layout="NT",
                 out=dw,
-                use_split_accumulator=_2X_ACC_WGRAD,
                 grad=True,
                 ub=ub_comm_wgrad,
                 ub_type=ub_type_wgrad,
@@ -638,9 +632,9 @@ class UserbuffersBackwardLinear(FusedOperation):
         clear_tensor_data(x_local)
 
         # Megatron-LM wgrad fusion
-        # Note: Return dummy tensor for grad weight if needed.
+        # Return None for the weight grad once main_grad is updated.
         if accumulate_into_main_grad:
-            grad_weight = get_dummy_wgrads_for_params([linear_op.weight])[0]
+            grad_weight = mark_wgrads_accumulated([linear_op.weight])[0]
 
         # Return gradients
         grad_params = [() for _ in range(len(self.basic_ops))]
@@ -653,7 +647,7 @@ class UserbuffersBackwardLinear(FusedOperation):
     @staticmethod
     def fuse_backward_ops(
         ops: list[FusibleOperation],
-        **unused,  # pylint: disable=unused-argument
+        **_unused,
     ) -> list[FusibleOperation]:
         """Apply operation fusion for backward pass.
 

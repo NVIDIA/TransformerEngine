@@ -174,6 +174,7 @@ struct EPBuffers {
     layer_cfg_ = NVTE_EP_LAYER_CONFIG_INIT;
     layer_cfg_.top_k = top_k;
     layer_cfg_.dispatch_output_per_expert_alignment = alignment;
+    layer_cfg_.topk_idx_dtype = kNVTEInt64;
     recv_capacity = static_cast<size_t>(ep_size) * max_tokens_per_rank * 2;
 
     topk_idx.alloc(num_tokens * top_k);
@@ -215,6 +216,7 @@ struct EPTensors {
     layer_cfg_ = NVTE_EP_LAYER_CONFIG_INIT;
     layer_cfg_.top_k = top_k;
     layer_cfg_.dispatch_output_per_expert_alignment = b.alignment_;
+    layer_cfg_.topk_idx_dtype = kNVTEInt64;
     constexpr DType kTokDType = test::TypeInfo<T>::dtype;
     using Shape = std::vector<size_t>;
     topk_idx          = TensorWrapper(b.topk_idx.get(),
@@ -329,11 +331,11 @@ TYPED_TEST(EPDispatchTest, PrepareAndDispatch) {
   cudaStream_t stream;
   NVTE_CHECK_CUDA(cudaStreamCreate(&stream));
 
-  ASSERT_NO_THROW(nvte_ep_prepare(t.handle_mem.data(), t.topk_idx.data(), t.recv_tokens_per_expert.data(), nullptr, &t.layer_cfg_, stream));
+  ASSERT_NO_THROW(nvte_ep_prepare(t.handle_mem.data(), t.topk_idx.data(), t.recv_tokens_per_expert.data(), nullptr, nullptr, &t.layer_cfg_, stream));
   ASSERT_NO_THROW(nvte_ep_dispatch(t.handle_mem.data(), t.topk_idx.data(),
                                    t.tokens.data(), NVTECommWindow{}, t.topk_weights.data(),
                                    NVTECommWindow{}, t.recv_tokens.data(), NVTECommWindow{},
-                                   t.recv_topk_weights.data(), NVTECommWindow{}, stream));
+                                   t.recv_topk_weights.data(), NVTECommWindow{}, &t.layer_cfg_, stream));
   NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));
 
   // 1. Per-expert counts.
@@ -387,6 +389,46 @@ TYPED_TEST(EPDispatchTest, PrepareAndDispatch) {
     printf("  PrepareAndDispatch: passed (recv=%d, values + weights exact)\n", total_recv);
 
   NVTE_CHECK_CUDA(cudaStreamDestroy(stream));
+}
+
+// nvte_ep_prepare writes the padded start row of each local expert to expert_offsets.
+TYPED_TEST(EPDispatchTest, PrepareExpertOffsets) {
+  using Tok = TypeParam;
+  EP_PULL_FIXTURE();
+  for (const size_t alignment : {size_t{0}, size_t{16}}) {
+    EPBuffers<Tok> buf;
+    buf.alloc(num_tokens_, top_k_, hidden_dim_, num_local_experts_,
+              ep_size_, max_tokens_per_rank_, alignment);
+    this->template upload_inputs<Tok>(buf);
+    EPTensors<Tok> t(buf, num_tokens_, top_k_, hidden_dim_, num_local_experts_);
+    DevBuf<int32_t> d_offsets;
+    d_offsets.alloc(num_local_experts_);
+    NVTE_CHECK_CUDA(cudaMemset(d_offsets.get(), 0xFF, d_offsets.bytes()));  // -1: unwritten
+    TensorWrapper offsets(d_offsets.get(), std::vector<size_t>{(size_t)num_local_experts_},
+                          DType::kInt32);
+
+    cudaStream_t stream;
+    NVTE_CHECK_CUDA(cudaStreamCreate(&stream));
+    ASSERT_NO_THROW(nvte_ep_prepare(t.handle_mem.data(), t.topk_idx.data(),
+                                    t.recv_tokens_per_expert.data(), nullptr, offsets.data(),
+                                    &t.layer_cfg_, stream));
+    NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));
+
+    std::vector<int32_t> counts(num_local_experts_), starts(num_local_experts_);
+    NVTE_CHECK_CUDA(cudaMemcpy(counts.data(), buf.recv_tokens_per_expert.get(),
+                               counts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    NVTE_CHECK_CUDA(cudaMemcpy(starts.data(), d_offsets.get(), starts.size() * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost));
+    int32_t expected_start = 0;
+    for (int e = 0; e < num_local_experts_; ++e) {
+      EXPECT_EQ(starts[e], expected_start) << "alignment " << alignment << ", local expert " << e;
+      const int32_t align = static_cast<int32_t>(alignment);
+      expected_start += align > 1 ? (counts[e] + align - 1) / align * align : counts[e];
+    }
+    ASSERT_LE(expected_start, static_cast<int>(buf.recv_capacity));
+    NVTE_CHECK_CUDA(cudaStreamDestroy(stream));
+  }
+  if (g_process_id == 0) printf("  PrepareExpertOffsets: passed (starts follow the counts)\n");
 }
 
 // =============================================================================
@@ -454,11 +496,11 @@ TEST_F(EpOpTestBase, MXFP8DispatchScales) {
   cudaStream_t stream;
   NVTE_CHECK_CUDA(cudaStreamCreate(&stream));
   ASSERT_NO_THROW(nvte_ep_prepare(t.handle_mem.data(), t.topk_idx.data(),
-                                  t.recv_tokens_per_expert.data(), nullptr, &t.layer_cfg_, stream));
+                                  t.recv_tokens_per_expert.data(), nullptr, nullptr, &t.layer_cfg_, stream));
   ASSERT_NO_THROW(nvte_ep_dispatch(t.handle_mem.data(), t.topk_idx.data(),
                                    tokens.data(), NVTECommWindow{}, t.topk_weights.data(),
                                    NVTECommWindow{}, recv_tokens.data(), NVTECommWindow{},
-                                   t.recv_topk_weights.data(), NVTECommWindow{}, stream));
+                                   t.recv_topk_weights.data(), NVTECommWindow{}, &t.layer_cfg_, stream));
   NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));
 
   std::vector<int32_t> counts(num_local_experts_);
@@ -525,13 +567,13 @@ TYPED_TEST(EPCombineTest, Combine) {
   cudaStream_t stream;
   NVTE_CHECK_CUDA(cudaStreamCreate(&stream));
 
-  ASSERT_NO_THROW(nvte_ep_prepare(t.handle_mem.data(), t.topk_idx.data(), t.recv_tokens_per_expert.data(), nullptr, &t.layer_cfg_, stream));
+  ASSERT_NO_THROW(nvte_ep_prepare(t.handle_mem.data(), t.topk_idx.data(), t.recv_tokens_per_expert.data(), nullptr, nullptr, &t.layer_cfg_, stream));
   ASSERT_NO_THROW(nvte_ep_dispatch(t.handle_mem.data(), t.topk_idx.data(),
                                    t.tokens.data(), NVTECommWindow{}, t.topk_weights.data(),
                                    NVTECommWindow{}, t.recv_tokens.data(), NVTECommWindow{},
-                                   t.recv_topk_weights.data(), NVTECommWindow{}, stream));
+                                   t.recv_topk_weights.data(), NVTECommWindow{}, &t.layer_cfg_, stream));
   ASSERT_NO_THROW(nvte_ep_combine(t.handle_mem.data(), t.recv_tokens.data(), NVTECommWindow{},
-                                  t.result.data(), stream));
+                                  t.result.data(), &t.layer_cfg_, stream));
   NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));
 
   std::vector<Tok> h_result(num_tokens_ * hidden_dim_);
@@ -553,7 +595,7 @@ TYPED_TEST(EPCombineTest, Combine) {
   NVTE_CHECK_CUDA(cudaStreamDestroy(stream));
 }
 
-// v2 ops take the layer config explicitly.
+// Covers the deprecated *_v2 alias ops, which forward to the base ops.
 TYPED_TEST(EPCombineTest, CombineV2) {
   using Tok = TypeParam;
   EP_PULL_FIXTURE();
@@ -568,7 +610,7 @@ TYPED_TEST(EPCombineTest, CombineV2) {
 
   NVTEEpLayerConfig cfg = t.layer_cfg_;
   cfg.topk_idx_dtype = kNVTEInt64;
-  ASSERT_NO_THROW(nvte_ep_prepare(t.handle_mem.data(), t.topk_idx.data(), t.recv_tokens_per_expert.data(), nullptr, &cfg, stream));
+  ASSERT_NO_THROW(nvte_ep_prepare(t.handle_mem.data(), t.topk_idx.data(), t.recv_tokens_per_expert.data(), nullptr, nullptr, &cfg, stream));
   ASSERT_NO_THROW(nvte_ep_dispatch_v2(t.handle_mem.data(), t.topk_idx.data(),
                                       t.tokens.data(), NVTECommWindow{}, t.topk_weights.data(),
                                       NVTECommWindow{}, t.recv_tokens.data(), NVTECommWindow{},
@@ -612,13 +654,13 @@ TYPED_TEST(EPCombineBwdTest, CombineBwdCheck) {
   cudaStream_t stream;
   NVTE_CHECK_CUDA(cudaStreamCreate(&stream));
 
-  ASSERT_NO_THROW(nvte_ep_prepare(t.handle_mem.data(), t.topk_idx.data(), t.recv_tokens_per_expert.data(), nullptr, &t.layer_cfg_, stream));
+  ASSERT_NO_THROW(nvte_ep_prepare(t.handle_mem.data(), t.topk_idx.data(), t.recv_tokens_per_expert.data(), nullptr, nullptr, &t.layer_cfg_, stream));
   ASSERT_NO_THROW(nvte_ep_dispatch(t.handle_mem.data(), t.topk_idx.data(),
                                    t.tokens.data(), NVTECommWindow{}, t.topk_weights.data(),
                                    NVTECommWindow{}, t.recv_tokens.data(), NVTECommWindow{},
-                                   t.recv_topk_weights.data(), NVTECommWindow{}, stream));
+                                   t.recv_topk_weights.data(), NVTECommWindow{}, &t.layer_cfg_, stream));
   ASSERT_NO_THROW(nvte_ep_combine(t.handle_mem.data(), t.recv_tokens.data(), NVTECommWindow{},
-                                  t.result.data(), stream));
+                                  t.result.data(), &t.layer_cfg_, stream));
 
   std::vector<Tok> h_grad_r(num_tokens_ * hidden_dim_, tok_from_float<Tok>(0.1f));
   NVTE_CHECK_CUDA(cudaMemcpyAsync(buf.grad_result.get(), h_grad_r.data(),
@@ -627,7 +669,7 @@ TYPED_TEST(EPCombineBwdTest, CombineBwdCheck) {
   NVTE_CHECK_CUDA(cudaMemsetAsync(buf.grad_expert.get(), 0, buf.grad_expert.bytes(), stream));
 
   ASSERT_NO_THROW(nvte_ep_combine_bwd(t.handle_mem.data(), t.grad_result.data(), NVTECommWindow{},
-                                      t.grad_expert.data(), NVTECommWindow{}, stream));
+                                      t.grad_expert.data(), NVTECommWindow{}, &t.layer_cfg_, stream));
   NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));
 
   int total_recv = this->template read_total_recv<Tok>(buf);
@@ -681,13 +723,13 @@ TYPED_TEST(EPDispatchBwdTest, DispatchBwdCheck) {
   cudaStream_t stream;
   NVTE_CHECK_CUDA(cudaStreamCreate(&stream));
 
-  ASSERT_NO_THROW(nvte_ep_prepare(t.handle_mem.data(), t.topk_idx.data(), t.recv_tokens_per_expert.data(), nullptr, &t.layer_cfg_, stream));
+  ASSERT_NO_THROW(nvte_ep_prepare(t.handle_mem.data(), t.topk_idx.data(), t.recv_tokens_per_expert.data(), nullptr, nullptr, &t.layer_cfg_, stream));
   ASSERT_NO_THROW(nvte_ep_dispatch(t.handle_mem.data(), t.topk_idx.data(),
                                    t.tokens.data(), NVTECommWindow{}, t.topk_weights.data(),
                                    NVTECommWindow{}, t.recv_tokens.data(), NVTECommWindow{},
-                                   t.recv_topk_weights.data(), NVTECommWindow{}, stream));
+                                   t.recv_topk_weights.data(), NVTECommWindow{}, &t.layer_cfg_, stream));
   ASSERT_NO_THROW(nvte_ep_combine(t.handle_mem.data(), t.recv_tokens.data(), NVTECommWindow{},
-                                  t.result.data(), stream));
+                                  t.result.data(), &t.layer_cfg_, stream));
 
   std::vector<Tok> h_grad(num_tokens_ * hidden_dim_, tok_from_float<Tok>(0.1f));
   NVTE_CHECK_CUDA(cudaMemcpyAsync(buf.grad_result.get(), h_grad.data(),
@@ -698,10 +740,10 @@ TYPED_TEST(EPDispatchBwdTest, DispatchBwdCheck) {
   NVTE_CHECK_CUDA(cudaMemsetAsync(buf.grad_topk_weights.get(),   0, buf.grad_topk_weights.bytes(),   stream));
 
   ASSERT_NO_THROW(nvte_ep_combine_bwd(t.handle_mem.data(), t.grad_result.data(), NVTECommWindow{},
-                                      t.grad_expert.data(), NVTECommWindow{}, stream));
+                                      t.grad_expert.data(), NVTECommWindow{}, &t.layer_cfg_, stream));
   ASSERT_NO_THROW(nvte_ep_dispatch_bwd(t.handle_mem.data(), t.grad_expert.data(), NVTECommWindow{},
                                        t.g_recv_topk_weights.data(), NVTECommWindow{},
-                                       t.grad_tokens.data(), t.grad_topk_weights.data(), stream));
+                                       t.grad_tokens.data(), t.grad_topk_weights.data(), &t.layer_cfg_, stream));
   NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));
 
   std::vector<Tok> h_gt(num_tokens_ * hidden_dim_);
@@ -749,13 +791,13 @@ TYPED_TEST(EPDispatchBwdGradWeightsTest, RoundTrip) {
   cudaStream_t stream;
   NVTE_CHECK_CUDA(cudaStreamCreate(&stream));
 
-  ASSERT_NO_THROW(nvte_ep_prepare(t.handle_mem.data(), t.topk_idx.data(), t.recv_tokens_per_expert.data(), nullptr, &t.layer_cfg_, stream));
+  ASSERT_NO_THROW(nvte_ep_prepare(t.handle_mem.data(), t.topk_idx.data(), t.recv_tokens_per_expert.data(), nullptr, nullptr, &t.layer_cfg_, stream));
   NVTE_CHECK_CUDA(cudaMemsetAsync(buf.recv_topk_weights.get(), 0,
                              buf.recv_topk_weights.bytes(), stream));
   ASSERT_NO_THROW(nvte_ep_dispatch(t.handle_mem.data(), t.topk_idx.data(),
                                    t.tokens.data(), NVTECommWindow{}, t.topk_weights.data(),
                                    NVTECommWindow{}, t.recv_tokens.data(), NVTECommWindow{},
-                                   t.recv_topk_weights.data(), NVTECommWindow{}, stream));
+                                   t.recv_topk_weights.data(), NVTECommWindow{}, &t.layer_cfg_, stream));
 
   // Sentinel: NaN so any (t, k) the bwd kernel fails to write is immediately visible.
   std::vector<float> h_nan(num_tokens_ * top_k_,
@@ -770,7 +812,7 @@ TYPED_TEST(EPDispatchBwdGradWeightsTest, RoundTrip) {
                                    std::vector<size_t>{buf.recv_capacity}, DType::kFloat32);
   ASSERT_NO_THROW(nvte_ep_dispatch_bwd(t.handle_mem.data(), t.grad_expert.data(),
                                        NVTECommWindow{}, g_recv_t.data(), NVTECommWindow{},
-                                       t.grad_tokens.data(), t.grad_topk_weights.data(), stream));
+                                       t.grad_tokens.data(), t.grad_topk_weights.data(), &t.layer_cfg_, stream));
   NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));
 
   std::vector<float> h_grad_w(num_tokens_ * top_k_);
@@ -820,13 +862,13 @@ class EPPipelineTest : public EpOpTestBase, public ::testing::WithParamInterface
     cudaStream_t stream;
     NVTE_CHECK_CUDA(cudaStreamCreate(&stream));
 
-    ASSERT_NO_THROW(nvte_ep_prepare(t.handle_mem.data(), t.topk_idx.data(), t.recv_tokens_per_expert.data(), nullptr, &t.layer_cfg_, stream));
+    ASSERT_NO_THROW(nvte_ep_prepare(t.handle_mem.data(), t.topk_idx.data(), t.recv_tokens_per_expert.data(), nullptr, nullptr, &t.layer_cfg_, stream));
     ASSERT_NO_THROW(nvte_ep_dispatch(t.handle_mem.data(), t.topk_idx.data(),
                                      t.tokens.data(), NVTECommWindow{}, t.topk_weights.data(),
                                      NVTECommWindow{}, t.recv_tokens.data(), NVTECommWindow{},
-                                     t.recv_topk_weights.data(), NVTECommWindow{}, stream));
+                                     t.recv_topk_weights.data(), NVTECommWindow{}, &t.layer_cfg_, stream));
     ASSERT_NO_THROW(nvte_ep_combine(t.handle_mem.data(), t.recv_tokens.data(), NVTECommWindow{},
-                                    t.result.data(), stream));
+                                    t.result.data(), &t.layer_cfg_, stream));
 
     std::vector<Tok> h_grad(num_tokens_ * hidden_dim_, tok_from_float<Tok>(0.1f));
     NVTE_CHECK_CUDA(cudaMemcpyAsync(buf.grad_result.get(), h_grad.data(),
@@ -837,10 +879,10 @@ class EPPipelineTest : public EpOpTestBase, public ::testing::WithParamInterface
     NVTE_CHECK_CUDA(cudaMemsetAsync(buf.grad_topk_weights.get(),   0, buf.grad_topk_weights.bytes(),   stream));
 
     ASSERT_NO_THROW(nvte_ep_combine_bwd(t.handle_mem.data(), t.grad_result.data(), NVTECommWindow{},
-                                        t.grad_expert.data(), NVTECommWindow{}, stream));
+                                        t.grad_expert.data(), NVTECommWindow{}, &t.layer_cfg_, stream));
     ASSERT_NO_THROW(nvte_ep_dispatch_bwd(t.handle_mem.data(), t.grad_expert.data(), NVTECommWindow{},
                                          t.g_recv_topk_weights.data(), NVTECommWindow{},
-                                         t.grad_tokens.data(), t.grad_topk_weights.data(), stream));
+                                         t.grad_tokens.data(), t.grad_topk_weights.data(), &t.layer_cfg_, stream));
     NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));
 
     ASSERT_TRUE(check_no_nan_inf<Tok>(buf.result.get(),      num_tokens_ * hidden_dim_, "result"));
@@ -852,11 +894,6 @@ class EPPipelineTest : public EpOpTestBase, public ::testing::WithParamInterface
 
 TEST_P(EPPipelineTest, FullForwardBackward) {
   const DType dtype = GetParam();
-  // NCCL EP backend currently asserts ncclBfloat16 in ncclEpDispatch
-  // (nccl_ep/nccl_ep.cc); skip FP16/FP32 until the backend supports them.
-  if (dtype != DType::kBFloat16) {
-    GTEST_SKIP() << test::typeName(dtype) << " not yet supported by NCCL EP backend";
-  }
   switch (dtype) {
     case DType::kBFloat16: run_full_forward_backward<nv_bfloat16>(); break;
     case DType::kFloat16:  run_full_forward_backward<__half>     (); break;
@@ -946,13 +983,13 @@ TYPED_TEST(EPZeroCopyTest, IdentityAllSymm) {
   cudaStream_t stream;
   NVTE_CHECK_CUDA(cudaStreamCreate(&stream));
 
-  ASSERT_NO_THROW(nvte_ep_prepare(ref_t.handle_mem.data(), ref_t.topk_idx.data(), ref_t.recv_tokens_per_expert.data(), nullptr, &ref_t.layer_cfg_, stream));
+  ASSERT_NO_THROW(nvte_ep_prepare(ref_t.handle_mem.data(), ref_t.topk_idx.data(), ref_t.recv_tokens_per_expert.data(), nullptr, nullptr, &ref_t.layer_cfg_, stream));
   ASSERT_NO_THROW(nvte_ep_dispatch(ref_t.handle_mem.data(), ref_t.topk_idx.data(),
                                    ref_t.tokens.data(), NVTECommWindow{}, ref_t.topk_weights.data(),
                                    NVTECommWindow{}, ref_t.recv_tokens.data(), NVTECommWindow{},
-                                   ref_t.recv_topk_weights.data(), NVTECommWindow{}, stream));
+                                   ref_t.recv_topk_weights.data(), NVTECommWindow{}, &ref_t.layer_cfg_, stream));
   ASSERT_NO_THROW(nvte_ep_combine(ref_t.handle_mem.data(), ref_t.recv_tokens.data(), NVTECommWindow{},
-                                  ref_t.result.data(), stream));
+                                  ref_t.result.data(), &ref_t.layer_cfg_, stream));
   NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));
 
   std::vector<Tok> ref_result(num_tokens_ * hidden_dim_);
@@ -984,14 +1021,14 @@ TYPED_TEST(EPZeroCopyTest, IdentityAllSymm) {
   sym_t.recv_tokens = TensorWrapper(sym_recv.ptr,
                           std::vector<size_t>{sym_buf.recv_capacity, (size_t)hidden_dim_}, kTokDType);
 
-  ASSERT_NO_THROW(nvte_ep_prepare(sym_t.handle_mem.data(), sym_t.topk_idx.data(), sym_t.recv_tokens_per_expert.data(), nullptr, &sym_t.layer_cfg_, stream));
+  ASSERT_NO_THROW(nvte_ep_prepare(sym_t.handle_mem.data(), sym_t.topk_idx.data(), sym_t.recv_tokens_per_expert.data(), nullptr, nullptr, &sym_t.layer_cfg_, stream));
   ASSERT_NO_THROW(nvte_ep_dispatch(sym_t.handle_mem.data(), sym_t.topk_idx.data(),
                                    sym_t.tokens.data(), symm_window(sym_tokens),
                                    sym_t.topk_weights.data(), NVTECommWindow{},
                                    sym_t.recv_tokens.data(), symm_window(sym_recv),
-                                   sym_t.recv_topk_weights.data(), NVTECommWindow{}, stream));
+                                   sym_t.recv_topk_weights.data(), NVTECommWindow{}, &sym_t.layer_cfg_, stream));
   ASSERT_NO_THROW(nvte_ep_combine(sym_t.handle_mem.data(), sym_t.recv_tokens.data(),
-                                  symm_window(sym_recv), sym_t.result.data(), stream));
+                                  symm_window(sym_recv), sym_t.result.data(), &sym_t.layer_cfg_, stream));
   NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));
 
   std::vector<Tok> sym_result(num_tokens_ * hidden_dim_);
@@ -1013,8 +1050,6 @@ TYPED_TEST(EPZeroCopyTest, IdentityAllSymm) {
 // -- main ----------------------------------------------------------------------
 
 int main(int argc, char* argv[]) {
-  // The non-v2 ops under test require the handle cache.
-  setenv("NVTE_EP_HANDLE_CACHE_SIZE", "4096", 0);
   if (!ep_bootstrap(argc, argv)) return 0;
   int ret = RUN_ALL_TESTS();
   ep_teardown();
