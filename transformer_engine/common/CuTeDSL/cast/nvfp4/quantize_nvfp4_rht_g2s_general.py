@@ -110,6 +110,17 @@ class NVFP4QuantizeRHTGeneralG2SKernel:
         self.cfg = cfg
         self.CTAS_PER_SM = self.target_ctas_per_sm(cfg)
         self.STAGES = self.num_stages()
+        # The first thread of each scale flush, which has TILE_M and TILE_N threads. Round to
+        # nearest flushes on the CTA's last warps, away from warp 0, which fetches the tiles.
+        # Stochastic rounding runs at its register cap, where that costs more than it saves, so
+        # it flushes from thread 0.
+        if cfg.USE_STOCHASTIC_ROUNDING:
+            self.ROW_FLUSH_TID0 = 0
+            self.COL_FLUSH_TID0 = 0
+        else:
+            self.COL_FLUSH_TID0 = self.THREADS - self.TILE_N
+            self.ROW_FLUSH_TID0 = self.COL_FLUSH_TID0 - self.TILE_M
+            assert self.ROW_FLUSH_TID0 >= 32
 
     def num_stages(self) -> int:
         """Stages of the x ring, each with its barrier, its tile's coordinates and its tile's
@@ -653,20 +664,33 @@ class NVFP4QuantizeRHTGeneralG2SKernel:
             tiled_mma,
         ).get_slice(lane)
 
+        # The A operands of the warp's 16 tile columns, one per 16-row group. Under round to nearest
+        # the warp loads two groups ahead of their MMAs, which keeps the later groups' operands
+        # out of the registers of the rowwise pass; stochastic rounding runs at its register cap,
+        # so it loads each group just before its MMAs.
+        GROUPS = self.TILE_M // 16
+        GROUPS_PER_LOAD = 1 if cfg.USE_STOCHASTIC_ROUNDING else 2
         # TODO(tdophung): one swizzled address per thread, to which the stage and the group add
         # constants, makes this loop a little faster. Slicing the stage and the group off the
         # swizzled view, as here, recomputes the address of each group per tile. Partitioning
         # the whole stage ring once and indexing the group and the stage last gives the single
         # address back under round to nearest, but on SM 10.7 it slows stochastic rounding,
         # which runs at its register cap.
-        for g in cutlass.range_constexpr(self.TILE_M // 16):
-            sA = transposed(cute.local_tile(sX[None, None, stage], (16, 16), (g, warp_idx)))
-            tCrA = thr_mma.make_fragment_A(thr_mma.partition_A(sA))
-            cute.copy(ldsm, ldsm.partition_S(sA), ldsm.retile(tCrA))
+        sX_tile = sX[None, None, stage]
+        tXsA = []
+        tCrA = []
+        for g in cutlass.range_constexpr(GROUPS):
+            sA = transposed(cute.local_tile(sX_tile, (16, 16), (g, warp_idx)))
+            tXsA.append(ldsm.partition_S(sA))
+            tCrA.append(thr_mma.make_fragment_A(thr_mma.partition_A(sA)))
+        for g in cutlass.range_constexpr(GROUPS):
+            if cutlass.const_expr(g % GROUPS_PER_LOAD == 0):
+                for h in cutlass.range_constexpr(g, g + GROUPS_PER_LOAD):
+                    cute.copy(ldsm, tXsA[h], ldsm.retile(tCrA[h]))
             sD = cute.local_tile(sR, (16, 16), (warp_idx, g))
             tCrD = thr_mma.make_fragment_C(thr_mma.partition_C(sD))
             tCrD.fill(0.0)
-            cute.gemm(tiled_mma, tCrD, tCrA, rB, tCrD)
+            cute.gemm(tiled_mma, tCrD, tCrA[g], rB, tCrD)
             rD = cute.make_fragment_like(tCrD, BFloat16)
             rD.store(tCrD.load().to(BFloat16))
             cute.copy(stsm, stsm.retile(rD), stsm.partition_D(sD))
@@ -709,9 +733,9 @@ class NVFP4QuantizeRHTGeneralG2SKernel:
 
     @cute.jit
     def flush_row_scales(self, gS_row: cute.Tensor, staged: cute.Tensor, tm, tn, tidx: Int32):
-        """Store the tile's staged rowwise scales to gS_row, the scale tensor's words, from the
-        first TILE_M threads: a row's words per thread, or with GEMM-swizzled scales one word of
-        rows r and r + 32 per thread, which the swizzled layout puts next to each other."""
+        """Store the tile's staged rowwise scales to gS_row, the scale tensor's words, from
+        threads ROW_FLUSH_TID0 on: a row's words per thread, or with GEMM-swizzled scales one word
+        of rows r and r + 32 per thread, which the swizzled layout puts next to each other."""
         WORDS = self.TILE_N // BLOCK // 4
         if cutlass.const_expr(self.cfg.WITH_GEMM_SWIZZLED_SCALES):
             # Thread (r, word) -> rows r and r + 32 of the word.
@@ -719,23 +743,25 @@ class NVFP4QuantizeRHTGeneralG2SKernel:
         else:
             _, tv = cute.make_layout_tv(cute.make_layout((self.TILE_M, 1)), row_major((1, WORDS)))
         assert cute.size(tv, mode=[0]) == self.TILE_M
-        if tidx < self.TILE_M:
+        t = tidx - self.ROW_FLUSH_TID0
+        if 0 <= t < self.TILE_M:
             words = cute.make_rmem_tensor(2, Uint32)
-            src = cute.composition(cute.recast_tensor(staged, Uint32), tv)[tidx, None]
+            src = cute.composition(cute.recast_tensor(staged, Uint32), tv)[t, None]
             cute.autovec_copy(src, words)
             tile = cute.local_tile(gS_row, (self.TILE_M, WORDS), (tm, tn))
-            self.store_global(words, cute.composition(tile, tv)[tidx, None])
+            self.store_global(words, cute.composition(tile, tv)[t, None])
 
     @cute.jit
     def flush_col_scales(self, gS_col: cute.Tensor, staged: cute.Tensor, tm, tn, tidx: Int32):
         """Store the tile's staged columnwise scales, TILE_N output rows of one word and exactly
-        one 128x4 atom of the GEMM-swizzled layout, to gS_col, the scale tensor's words: thread p
-        stores atom word p, which holds tile column (p % 4) * 32 + p / 4."""
+        one 128x4 atom of the GEMM-swizzled layout, to gS_col, the scale tensor's words: thread
+        COL_FLUSH_TID0 + p stores atom word p, which holds tile column (p % 4) * 32 + p / 4."""
         tv = cute.make_layout(((4, self.TILE_N // 4), 1), stride=((32, 1), 0))
-        if tidx < self.TILE_N:
+        p = tidx - self.COL_FLUSH_TID0
+        if 0 <= p < self.TILE_N:
             tile = cute.local_tile(gS_col, (self.TILE_N, 1), (tn, tm))
-            src = cute.composition(cute.recast_tensor(staged, Uint32), tv)[tidx, None]
-            cute.autovec_copy(src, cute.composition(tile, tv)[tidx, None])
+            src = cute.composition(cute.recast_tensor(staged, Uint32), tv)[p, None]
+            cute.autovec_copy(src, cute.composition(tile, tv)[p, None])
 
 
 def transposed(tensor: cute.Tensor) -> cute.Tensor:
