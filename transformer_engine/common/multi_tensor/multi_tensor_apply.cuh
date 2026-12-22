@@ -31,7 +31,8 @@ inline int get_multi_tensor_persistent_grid_cap(int output_size) {
   if (device < 64) {
     sm_count = cached_sm_counts[device];
     if (sm_count == 0) {
-      if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
+      if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device) ==
+              cudaSuccess &&
           sm_count > 0) {
         cached_sm_counts[device] = sm_count;
       }
@@ -162,9 +163,9 @@ void multi_tensor_apply_with_max_blocks(
         reset_batch(t, chunk_start);
       }
 
-      const uint32_t chunks_to_take = static_cast<uint32_t>(std::min<int64_t>(
-          chunks_this_tensor - chunk_start,
-          static_cast<int64_t>(kMultiTensorMaxChunksPerLaunch - total_chunks)));
+      const uint32_t chunks_to_take = static_cast<uint32_t>(
+          std::min<int64_t>(chunks_this_tensor - chunk_start,
+                            static_cast<int64_t>(kMultiTensorMaxChunksPerLaunch - total_chunks)));
 
       const int loc = tl.num_tensors;
       if (loc == 0) {
