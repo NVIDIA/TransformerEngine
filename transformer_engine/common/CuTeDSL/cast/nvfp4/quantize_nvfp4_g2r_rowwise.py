@@ -26,6 +26,8 @@ from transformer_engine.common.CuTeDSL.utils_nvfp4 import (
     compute_global_encode_sf,
     load_rows,
     pack_row_block,
+    philox_seed_and_offset,
+    PhiloxState,
     row_major,
     thread_tile,
     with_int32_row_stride,
@@ -131,7 +133,7 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
         mAmaxRow: cute.Tensor,
         mAmaxCol: Optional[cute.Tensor],  # Unused, kept for API compatibility
         mNoop: cute.Pointer,
-        mRngState: Optional[cute.Tensor],
+        mRngState: Optional[PhiloxState],
         stream: CUstream,
     ):
         if cutlass.const_expr(CUTEDSL_DEBUG_LOGGING):
@@ -184,7 +186,7 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
         mS_row: cute.Tensor,
         mAmaxRow: cute.Tensor,
         mNoop: cute.Pointer,
-        mRngState: Optional[cute.Tensor],
+        mRngState: Optional[PhiloxState],
         NUM_TILES: cutlass.Constexpr,
     ):
         """Device entry for the rowwise-only register kernel."""
@@ -238,8 +240,7 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
         rng_seed = Uint64(0)
         rng_offset = Uint64(0)
         if cutlass.const_expr(STOCHASTIC):
-            rng_seed = Uint64(mRngState[0])
-            rng_offset = Uint64(mRngState[1])
+            rng_seed, rng_offset = philox_seed_and_offset(mRngState)
 
         # TODO(tdophung): load through the read-only path too once
         # https://github.com/NVIDIA/cutlass/issues/3726 is fixed.

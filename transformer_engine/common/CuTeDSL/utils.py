@@ -491,15 +491,18 @@ def rcp_rn_f32(x: Float32) -> Float32:
     )
 
 
+def abs_max_tree(words, abs_max):
+    """Reduce a power-of-two count of Int32 words with abs_max, an abs-max of two words, as a
+    balanced tree."""
+    level = [Int32(word) for word in words]
+    assert len(level) & (len(level) - 1) == 0, "expected a power-of-two count of words"
+    while len(level) > 1:
+        level = [abs_max(level[2 * i], level[2 * i + 1]) for i in range(len(level) // 2)]
+    return level[0]
+
+
 def abs_max_tree_bf16x2(words):
     """Packed abs-max over a power-of-two count of words (Uint32 registers, each two bf16
     values), as a balanced tree: the magnitudes of both halves are the abs-maxes of the even and
     odd elements (signs are unreliable, max.xorsign.abs leaves the XOR of the operands' signs)."""
-    level = list(words)
-    assert len(level) & (len(level) - 1) == 0, "expected a power-of-two count of words"
-    while len(level) > 1:
-        level = [
-            Uint32(abs_max_x2_bf16(Int32(level[2 * i]), Int32(level[2 * i + 1])))
-            for i in range(len(level) // 2)
-        ]
-    return level[0]
+    return Uint32(abs_max_tree(words, abs_max_x2_bf16))
