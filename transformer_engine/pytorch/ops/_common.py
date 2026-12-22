@@ -87,6 +87,12 @@ def validate_ep_buffer(
             f"got {type(buffer).__name__}."
         )
 
+    if buffer.tokens_per_expert.is_cpu:
+        raise ValueError(
+            f"{op_name} requires device expert counts. Construct EpBuffer with "
+            "host_expert_counts=False or use the functional ep_dispatch/ep_combine API."
+        )
+
     mismatches = {
         name: (getattr(buffer, name), getattr(expected_config, name))
         for name in (

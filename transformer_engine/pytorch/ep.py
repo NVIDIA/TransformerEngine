@@ -430,12 +430,16 @@ def is_symm_backed(t: torch.Tensor) -> bool:
 class EpBuffer:
     """Per-microbatch EP layer state: handle_mem, tokens_per_expert, and shape/dtype config.
 
-    Set ``host_expert_counts=True`` for eager, unquantized BF16 callers that need a
-    host split list. Counts are then returned in pinned CPU memory and can be read
-    immediately after ep_dispatch or ep_prepare. By default they stay on the device.
     Use one EpBuffer per concurrently-in-flight call (e.g. per PP-1F1B microbatch).
     ``alignment`` defaults to 256 tokens per expert to support grouped MLP
     fusion. ``recv_capacity_per_rank`` must accommodate the padded token counts.
+
+    For the functional ``ep_dispatch`` / ``ep_combine`` API, set
+    ``host_expert_counts=True`` to read a Python split list without copying counts
+    from the GPU after dispatch. Counts are ready in pinned CPU memory on return
+    from ``ep_dispatch`` or ``ep_prepare``. This option is limited to eager,
+    unquantized BF16, the split-list path validated so far. Leave it disabled
+    for ``te.ops`` and other consumers that need device counts.
     """
 
     __slots__ = (
@@ -486,6 +490,14 @@ class EpBuffer:
                 "EpBuffer requires recv_capacity_per_rank unless the EP group was "
                 "bootstrapped in eager mode (recv_capacity_per_rank omitted)."
             )
+        if host_expert_counts and not (
+            self.eager
+            and payload_dtype == torch.bfloat16
+            and dispatch_fwd_quant_recipe is None
+            and combine_bwd_quant_recipe is None
+        ):
+            raise ValueError("Host expert counts require eager, unquantized BF16 dispatch")
+
         self.top_k = int(top_k)
         self.alignment = alignment
         self.topk_idx_dtype = torch.int32
@@ -507,14 +519,6 @@ class EpBuffer:
         self.zero_copy = bool(tex.ep_get_zero_copy())
         self.dispatch_fwd_quant_recipe = dispatch_fwd_quant_recipe
         self.combine_bwd_quant_recipe = combine_bwd_quant_recipe
-
-        if host_expert_counts and not (
-            self.eager
-            and payload_dtype == torch.bfloat16
-            and dispatch_fwd_quant_recipe is None
-            and combine_bwd_quant_recipe is None
-        ):
-            raise ValueError("Host expert counts require eager, unquantized BF16 dispatch")
 
         size_bytes = tex.ep_handle_mem_size(self.top_k, self.alignment)
         self.handle_mem = torch.empty(int(size_bytes), dtype=torch.uint8, device=device)

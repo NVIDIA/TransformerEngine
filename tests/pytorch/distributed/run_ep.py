@@ -551,18 +551,34 @@ class TestEP(_EpTestCase):
                 self._make_buffer_from_config(self._make_config(), host_expert_counts=True)
             return
 
+        for dtype in (torch.float16, torch.float32):
+            with self.assertRaisesRegex(ValueError, "unquantized BF16"):
+                self._make_buffer_from_config(
+                    self._make_config(payload_dtype=dtype), host_expert_counts=True
+                )
         for recipe in ("dispatch_fwd_quant_recipe", "combine_bwd_quant_recipe"):
             config = self._make_config(**{recipe: MXFP8BlockScaling()})
             with self.assertRaisesRegex(ValueError, "unquantized BF16"):
                 self._make_buffer_from_config(config, host_expert_counts=True)
 
-        host_buf = self._make_buffer_from_config(self._make_config(), host_expert_counts=True)
+        config = self._make_config()
+        host_buf = self._make_buffer_from_config(config, host_expert_counts=True)
         device_buf = self._make_buffer()
         indices, tokens, weights = _make_identity_inputs(self.cfg.rank, self.cfg.ep_size)
+        with self.assertRaisesRegex(ValueError, "host_expert_counts=False"):
+            te_ops.MoeDispatch(config, host_buf)(tokens, indices, weights)
+        with self.assertRaisesRegex(ValueError, "host_expert_counts=False"):
+            te_ops.MoeCombine(config, host_buf)(tokens, indices)
+
         masked = indices.clone()
         masked[::2] = -1
         for routes in (indices, masked, torch.full_like(indices, -1), indices):
-            expected = ep_prepare(device_buf, routes).tolist()
+            # Count valid assignments independently of prepare, including empty receives.
+            histogram = torch.bincount(
+                (routes + 1).flatten(), minlength=self.cfg.ep_size * NUM_LOCAL_EXPERTS + 1
+            )[1:]
+            dist.all_reduce(histogram, group=self.ep_group)
+            expected = histogram.view(-1, NUM_LOCAL_EXPERTS)[dist.get_rank(self.ep_group)].tolist()
             host_buf.tokens_per_expert.fill_(-1)
             self.assertEqual(ep_prepare(host_buf, routes).tolist(), expected)
             _, _, device_counts = ep_dispatch(device_buf, tokens, routes, weights)
@@ -571,6 +587,7 @@ class TestEP(_EpTestCase):
             actual = host_counts.tolist()
             self.assertTrue(host_counts.is_pinned())
             self.assertTrue(device_counts.is_cuda)
+            self.assertEqual(actual, expected)
             self.assertEqual(actual, device_counts.tolist())
             self.assertEqual(sum(actual), recv.size(0))
 
