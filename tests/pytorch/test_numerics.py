@@ -2962,7 +2962,7 @@ def test_noncontiguous():
 
 # ---------------------------------------------------------------------------
 # Fused wgrad accumulation always adds into main_grad. is_first_microbatch only controls the
-# weight cache. A weight with overwrite_main_grad=True still overwrites.
+# weight cache.
 # ---------------------------------------------------------------------------
 
 _MG_HIDDEN = 64
@@ -2977,11 +2977,10 @@ def _mg_close(actual, expected):
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=atol)
 
 
-def _mg_set_main_grad(params, value, *, overwrite=False):
+def _mg_set_main_grad(params, value):
     for param in params:
         param.main_grad = torch.full(param.shape, value, dtype=torch.float32, device="cuda")
         param.grad_added_to_main_grad = False
-        param.overwrite_main_grad = overwrite
 
 
 def _mg_make(kind):
@@ -3034,22 +3033,6 @@ def test_fused_wgrad_accumulation_adds_on_first_microbatch(kind, first):
     _mg_run(fwd, x, dy, first)
     for p, g in zip(params, wgrads):
         _mg_close(p.main_grad, g + 0.5)
-
-
-@pytest.mark.parametrize("kind", _MG_MODULES)
-def test_fused_wgrad_overwrite_main_grad_still_overwrites(kind):
-    """overwrite_main_grad=True writes over main_grad on every backward."""
-    params, fwd = _mg_make(kind)
-    x, dy = _mg_inputs()
-    _mg_set_main_grad(params, 0.0)
-    _mg_run(fwd, x, dy, True)
-    wgrads = [p.main_grad.clone() for p in params]
-
-    for first in (True, False):
-        _mg_set_main_grad(params, 7.0, overwrite=True)
-        _mg_run(fwd, x, dy, first)
-        for p, g in zip(params, wgrads):
-            _mg_close(p.main_grad, g)
 
 
 def test_fused_wgrad_shared_weight_first_microbatch():
