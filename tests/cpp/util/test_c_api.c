@@ -290,6 +290,7 @@ void call_every_c_api_function(void) {
   nvte_multi_tensor_l2norm_cuda(0, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL, 0, 0, NULL);
   nvte_multi_tensor_unscale_l2norm_cuda(0, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, 0, 0,
                                         NULL);
+  nvte_multi_tensor_count_zeros_cuda(0, NULL, NULL, 0, 0, NULL, NULL, NULL);
   nvte_multi_tensor_adam_cuda(0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL);
   nvte_multi_tensor_adam_param_remainder_cuda(0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL);
   nvte_multi_tensor_adam_fp8_cuda(0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL);
