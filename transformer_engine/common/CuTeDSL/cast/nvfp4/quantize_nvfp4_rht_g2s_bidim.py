@@ -3,10 +3,11 @@
 # See LICENSE for license information.
 
 """NVFP4 quantization fused with the 16-point random Hadamard transform (RHT), with the columnwise
-RHT as tcgen05 UMMAs into tensor memory: the calls that round to nearest, return both directions
-with GEMM-swizzled scales and have more than RN_MIN_TILES_PER_SM tiles per SM, more than the
-resident CTAs of quantize_nvfp4_rht_g2s_general. Same outputs as that module's kernel, which
-handles every other call (NVFP4QuantizeRHTEntry selects per call).
+RHT as tcgen05 UMMAs into tensor memory: the calls that return both directions with GEMM-swizzled
+scales and have more tiles than the resident CTAs of quantize_nvfp4_rht_g2s_general (under round
+to nearest, more than RN_MIN_TILES_PER_SM per SM). Same outputs as that module's kernel, which
+handles every other call (NVFP4QuantizeRHTEntry selects per call). Stochastic rounding takes
+quantize_nvfp4_rht_g2s_bidim_sr instead.
 
 The CTA is warp specialized. A producer warp claims tiles through cluster launch control, stages
 them by TMA, issues the RHT of each tile's columns as UMMAs and stores the columnwise data by TMA.
@@ -27,6 +28,7 @@ from transformer_engine.common.CuTeDSL.utils import (
     device_sm_count,
     fabs_f32,
     rcp_rn_f32,
+    select_f32,
     tcgen05_fence_after_thread_sync,
     tcgen05_fence_before_thread_sync,
     tmem_load_reduces,
@@ -83,10 +85,14 @@ def load_block(src: cute.Tensor, lane: Int32):
 
 
 @cute.jit
-def quantize_block_f32(values: cute.Tensor, amax: Float32, S_enc_div6: Float32, table: cute.Tensor):
-    """Quantize one block given as its 16 FP32 RHT sums and their largest magnitude: its two output
-    words and its scale byte. The sums round to BF16 first, as the RHT's output is BF16; the
-    rounding keeps the order, so the BF16 amax is the rounded FP32 amax."""
+def quantize_block_f32(
+    values: cute.Tensor, amax: Float32, S_enc_div6: Float32, table: cute.Tensor, rbits
+):
+    """Quantize one block given as 16 FP32 values and their largest magnitude: its two output
+    words and its scale byte, with stochastic rounding by rbits unless it is None. The values are
+    RHT sums, or a row's BF16 elements widened by an identity UMMA. They round to BF16 first, as
+    the RHT's output is BF16; the rounding keeps the order, so the BF16 amax is the rounded FP32
+    amax."""
     code = cvt_f32_to_fp8e4m3_code(Float32(BFloat16(amax)) * S_enc_div6)
     coeff = table[Int32(code)]
     rounded = cute.make_rmem_tensor(BLOCK, BFloat16)
@@ -99,9 +105,12 @@ def quantize_block_f32(values: cute.Tensor, amax: Float32, S_enc_div6: Float32, 
         scaled[2 * i] = x2_lo_to_f32_bf16(pairs[i])
         scaled[2 * i + 1] = x2_hi_to_f32_bf16(pairs[i])
     scaled.store(scaled.load() * coeff)
+    STOCHASTIC = rbits is not None
     words = []
     for half in cutlass.range_constexpr(2):
-        words.append(pack_half_block([scaled[8 * half + i] for i in range(8)], None, None, False))
+        r0 = rbits[2 * half] if cutlass.const_expr(STOCHASTIC) else None
+        r1 = rbits[2 * half + 1] if cutlass.const_expr(STOCHASTIC) else None
+        words.append(pack_half_block([scaled[8 * half + i] for i in range(8)], r0, r1, STOCHASTIC))
     return words[0], words[1], Uint8(code)
 
 
@@ -139,7 +148,8 @@ class NVFP4QuantizeRHTBidimensionalG2SKernel(NVFP4QuantizeRHTGeneralG2SKernel):
 
     @staticmethod
     def supports(cfg: NVFP4QuantizeConfig) -> bool:
-        """Compile-time check: whether this kernel handles cfg."""
+        """Compile-time check: whether this kernel handles cfg. The SR kernel takes
+        stochastic rounding with GEMM-swizzled scales."""
         return (
             NVFP4QuantizeRHTGeneralG2SKernel.supports(cfg)
             and cfg.RETURN_ROWWISE
@@ -353,7 +363,7 @@ class NVFP4QuantizeRHTBidimensionalG2SKernel(NVFP4QuantizeRHTGeneralG2SKernel):
                 cute.arch.mbarrier_init(clc_mbar, 1)
                 cute.arch.mbarrier_init(umma_mbar, 1)
                 cute.arch.mbarrier_init_fence()
-            self.fetch_tile(tma, tm, tn, 0)
+            self.fetch_x_tile(tma, tm, tn, 0)
             if claiming:
                 self.issue_claim(clc_mbar, clc_resp)
         tmem.allocate(self.TMEM_COLS)
@@ -362,14 +372,14 @@ class NVFP4QuantizeRHTBidimensionalG2SKernel(NVFP4QuantizeRHTGeneralG2SKernel):
         # ---- per-tensor constants ----
         S_enc_div6_row = self.coefficient_table(mAmaxRow, sTable_row, tidx, 0)
         S_enc_div6_col = self.coefficient_table(mAmaxCol, sTable_col, tidx, self.TABLE)
-        self.stage_b_operands(mRHT, sR, tidx)
+        self.stage_b_operands(mRHT, sR, None, tidx)
         # The UMMA reads R through the async proxy.
         cute.arch.fence_view_async_shared()
         # Publishes the barriers, the tables, R and the tensor-memory address.
         tmem.wait_for_alloc()
 
         # ---- the UMMA operands ----
-        tCrA, tCrB, tCtAcc, tmem_ptr = self.rht_operands(tiled_mma, sX, sR, tmem)
+        tCrA, tCrB, tCtAcc, tmem_ptr = self.rht_operands(tiled_mma, sX, sR, tmem, 0)
         # An UMMA as issue_umma takes it: the tiled MMA, its A fragments (one per stage) and B
         # fragment, its accumulator in tensor memory, and the barrier its completion arrives on.
         umma = (tiled_mma, tCrA, tCrB, tCtAcc, umma_mbar)
@@ -488,7 +498,7 @@ class NVFP4QuantizeRHTBidimensionalG2SKernel(NVFP4QuantizeRHTGeneralG2SKernel):
         store_view: cute.Tensor,
         sBox: cute.Tensor,
     ):
-        """The x tiles' TMA, as fetch_tile takes it: its atom, X's tiles, the stages of sX it
+        """The x tiles' TMA, as fetch_x_tile takes it: its atom, X's tiles, the stages of sX it
         writes and their barriers. The columnwise data boxes' TMA store, as store_box takes it:
         its atom, the stages of sBox it reads, the output's tiles and the stores' pipeline."""
         gX = cute.zipped_divide(tma_view, (self.TILE_M, self.TILE_N))
@@ -508,10 +518,14 @@ class NVFP4QuantizeRHTBidimensionalG2SKernel(NVFP4QuantizeRHTGeneralG2SKernel):
         return (tma_atom, tXgX, tXsX, mbar), (store_atom, tBsBox, tBgBox, store)
 
     @cute.jit
-    def rht_operands(self, tiled_mma: cute.TiledMma, sX: cute.Tensor, sR: cute.Tensor, tmem):
+    def rht_operands(
+        self, tiled_mma: cute.TiledMma, sX: cute.Tensor, sR: cute.Tensor, tmem, warp_group
+    ):
         """The RHT UMMA's operands: A the stages' transposes, one (TILE_N, 16) operand per group
-        and stage; B R; the accumulator, (TILE_N, TILE_M) in tensor memory, one (TILE_N, 16) part
-        per group. Also returns the tensor-memory allocation's address."""
+        and stage; B R; the accumulator, (TILE_N, TILE_M) in tensor memory from consumer warp
+        group `warp_group`'s first column (TMEM_COLS per consumer warp group of the SR kernel; this
+        kernel passes 0), one (TILE_N, 16) part per group. Also returns the tensor-memory
+        allocation's address."""
         tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
         thr_mma = tiled_mma.get_slice(0)
         sXt = cute.make_tensor(sX.iterator, cute.select(sX.layout, mode=[1, 0, 2]))
@@ -519,7 +533,8 @@ class NVFP4QuantizeRHTBidimensionalG2SKernel(NVFP4QuantizeRHTGeneralG2SKernel):
         tCrB = tiled_mma.make_fragment_B(sR)
         acc_shape = tiled_mma.partition_shape_C((self.TILE_N, self.TILE_M))
         tmem_ptr = tmem.retrieve_ptr(Float32)
-        tCtAcc = cute.make_tensor(tmem_ptr, tiled_mma.make_fragment_C(acc_shape).layout)
+        acc_ptr = tmem_ptr + warp_group * self.TMEM_COLS
+        tCtAcc = cute.make_tensor(acc_ptr, tiled_mma.make_fragment_C(acc_shape).layout)
         return tCrA, tCrB, tCtAcc, tmem_ptr
 
     @cute.jit
@@ -535,27 +550,40 @@ class NVFP4QuantizeRHTBidimensionalG2SKernel(NVFP4QuantizeRHTGeneralG2SKernel):
         return S_enc_div6
 
     @cute.jit
-    def stage_b_operands(self, mRHT: cute.Tensor, sR: cute.Tensor, tidx: Int32):
-        """The first CONSUMER_THREADS threads store R as the UMMA's B operand (N = 16 by K = 16):
-        B[n, k] = R[k, n]."""
+    def stage_b_operands(self, mRHT: cute.Tensor, sR: cute.Tensor, sI, tidx: Int32):
+        """The first CONSUMER_THREADS threads store R, and with sI the identity, as UMMA B operands
+        (N = 16 by K = 16): B[n, k] = R[k, n], I[n, k] = (n == k)."""
         VALUES = BLOCK * BLOCK // self.CONSUMER_THREADS
         thr = cute.make_layout((BLOCK, BLOCK // VALUES))
         assert cute.size(thr) == self.CONSUMER_THREADS
-        _, tv = cute.make_layout_tv(thr, cute.make_layout((1, VALUES)))
+        tiler, tv = cute.make_layout_tv(thr, cute.make_layout((1, VALUES)))
         if tidx < self.CONSUMER_THREADS:
             cute.autovec_copy(
                 cute.composition(transposed(mRHT), tv)[tidx, None],
                 cute.composition(sR[None, 0, 0, 0], tv)[tidx, None],
             )
+            if cutlass.const_expr(sI is not None):
+                coords = cute.composition(cute.make_identity_tensor(tiler), tv)[tidx, None]
+                identity = cute.make_rmem_tensor(VALUES, BFloat16)
+                for v in cutlass.range_constexpr(VALUES):
+                    n, k = coords[v]
+                    identity[v] = BFloat16(select_f32(n == k, Float32(1.0), Float32(0.0)))
+                cute.autovec_copy(identity, cute.composition(sI[None, 0, 0, 0], tv)[tidx, None])
 
     @cute.jit
-    def fetch_tile(self, tma, tm: Int32, tn: Int32, stage: cutlass.Constexpr[int]):
+    def fetch_x_tile(self, tma, tm: Int32, tn: Int32, stage: cutlass.Constexpr[int]):
         """The producer warp fetches x tile (tm, tn) into `stage`, whose barrier completes when the
         tile's bytes have landed."""
         tma_atom, tXgX, tXsX, mbar = tma
         with cute.arch.elect_one():
             cute.arch.mbarrier_arrive_and_expect_tx(mbar + stage, self.TILE_M * self.TILE_N * 2)
         cute.copy(tma_atom, tXgX[(None, (tm, tn))], tXsX[(None, stage)], tma_bar_ptr=mbar + stage)
+
+    @cute.jit
+    def fetch_tile(self, fetch, tm: Int32, tn: Int32, stage: cutlass.Constexpr[int]):
+        """The producer warp fetches tile (tm, tn) into `stage`: its x tile, `fetch` the x tiles'
+        TMA."""
+        self.fetch_x_tile(fetch, tm, tn, stage)
 
     @cute.jit
     def record_tile(self, sTile: cute.Tensor, tm: Int32, tn: Int32, stage: cutlass.Constexpr[int]):
@@ -761,7 +789,7 @@ class NVFP4QuantizeRHTBidimensionalG2SKernel(NVFP4QuantizeRHTGeneralG2SKernel):
         for b in cutlass.range_constexpr(2):
             values, amax = blocks[b]
             out[2 * b], out[2 * b + 1], codes[b] = quantize_block_f32(
-                values, amax, S_enc_div6, table
+                values, amax, S_enc_div6, table, None
             )
         cute.autovec_copy(
             cute.recast_tensor(out, Uint8), cute.composition(sBox_tile, tv_box)[tidx, None]

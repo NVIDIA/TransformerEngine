@@ -146,20 +146,24 @@ def get_cfg_key(stochastic_rounding, fast_math, row_scaled, columnwise, rht=None
 
 def extract_quantized_output(out, shape, rowwise, columnwise):
     """The bytes both backends must agree on. Scale padding is not written, so only the valid
-    region of the scales is taken."""
+    region of the scales is taken, after GEMM-swizzled scales are put back in row-major order."""
     rows, cols = flat_dims(shape)
+    swizzled = out._with_gemm_swizzled_scales
+    recover = NVFP4QuantizerRef._recover_swizzled_scales
     parts = {}
     if rowwise:
         parts["rowwise data"] = out._rowwise_data.view(torch.uint8).clone()
-        parts["rowwise scales"] = out._rowwise_scale_inv.view(torch.uint8)[
-            :rows, : cols // NVFP4_BLOCK_SIZE
-        ].clone()
+        scales = recover(
+            swizzled, out._rowwise_scale_inv.view(torch.uint8), rows, cols, NVFP4_BLOCK_SIZE
+        )
+        parts["rowwise scales"] = scales[:rows, : cols // NVFP4_BLOCK_SIZE].clone()
         parts["rowwise amax"] = out._amax_rowwise.clone()
     if columnwise:
         parts["columnwise data"] = out._columnwise_data.view(torch.uint8).clone()
-        parts["columnwise scales"] = out._columnwise_scale_inv.view(torch.uint8)[
-            :cols, : rows // NVFP4_BLOCK_SIZE
-        ].clone()
+        scales = recover(
+            swizzled, out._columnwise_scale_inv.view(torch.uint8), cols, rows, NVFP4_BLOCK_SIZE
+        )
+        parts["columnwise scales"] = scales[:cols, : rows // NVFP4_BLOCK_SIZE].clone()
         parts["columnwise amax"] = out._amax_columnwise.clone()
     return parts
 
@@ -291,35 +295,74 @@ def test_cast_noop_flag(flag_is_set):
         assert torch.equal(after[name], reference[name]), f"{name} differ"
 
 
+# Edges of the tile walk of the CuTeDSL RHT cast's SR kernel (stochastic rounding, GEMM-swizzled
+# scales), in 64x128 tiles per SM and tiles more: past three and four resident CTAs per SM, the
+# first claimed tile, and both sides of 16 tiles per SM (four warp groups per CTA).
+RHT_SR_WALK_EDGES = {
+    "rht-swizzled-3-tiles-per-sm-plus-1": (3, 1),
+    "rht-swizzled-4-tiles-per-sm-plus-1": (4, 1),
+    "rht-swizzled-8-tiles-per-sm-plus-1": (8, 1),
+    "rht-swizzled-16-tiles-per-sm-minus-1": (16, -1),
+    "rht-swizzled-16-tiles-per-sm": (16, 0),
+}
+
+
 @pytest.mark.skipif(
     device_compute_capability()[0] != 10, reason="CuTeDSL stochastic rounding needs SM 10.x"
 )
 @pytest.mark.parametrize("direction", DIRECTIONS, ids=get_direction_id)
-@pytest.mark.parametrize("kernel", ["g2r", "g2s-unaligned", "g2s-fastmath", "rht", "rht-swizzled"])
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        "g2r",
+        "g2s-unaligned",
+        "g2s-fastmath",
+        # The RHT with compact or GEMM-swizzled scales, on fewer 64x128 tiles than the resident
+        # CTAs, on several times as many (waves), on 16 tiles per SM and 8 more (warp groups), and
+        # at the edges of the SR kernel's tile walk
+        "rht",
+        "rht-swizzled",
+        "rht-waves",
+        "rht-swizzled-waves",
+        "rht-warp-groups",
+        "rht-swizzled-warp-groups",
+        *RHT_SR_WALK_EDGES,
+    ],
+)
 def test_stochastic_rounding(kernel, direction, monkeypatch):
     """Every 16-element block holds one exact 6.0, which makes the encode coefficient exactly 1.0,
     and the other elements are 2.75: 3/4 of the way from 2 to 3 on the E2M1 grid. Correct
     stochastic rounding sends them to 3 with probability 0.75 and is deterministic for a fixed
-    seed. The g2s cases force the g2s kernel with a 16-byte-aligned input or fast math. The rht
-    cases quantize with the RHT, with compact or GEMM-swizzled scales; the columnwise output takes
-    its own input (see rht_columnwise_probe_input). On random input, their scales and amaxes must
-    equal those of round to nearest."""
+    seed. The g2s cases force the g2s kernel with a 16-byte-aligned input or fast math. With the
+    RHT, the scales and amaxes of random input also equal those of round to nearest."""
     rowwise, columnwise = direction
     fast_math = kernel == "g2s-fastmath"
     monkeypatch.setenv("NVTE_USE_FAST_MATH", "1" if fast_math else "0")
     shape = (256, 1024)
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    if kernel.endswith("-waves"):
+        shape = (2048, 8192)
+    elif kernel.endswith("-warp-groups"):
+        shape = (64 * (2 * sms + 1), 1024)
+    elif kernel in RHT_SR_WALK_EDGES:
+        per_sm, more = RHT_SR_WALK_EDGES[kernel]
+        shape = (64 * (per_sm * sms + more), 128)
     offset = 8 if kernel == "g2s-unaligned" else 0
     x = torch.full((shape[0] * shape[1] + offset,), 2.75, dtype=torch.bfloat16, device="cuda")
     x = x[offset:].view(shape)
     assert x.data_ptr() % 32 == 2 * offset
     x[::NVFP4_BLOCK_SIZE, :] = 6.0
     x[:, ::NVFP4_BLOCK_SIZE] = 6.0
+    # Where the SR kernel widens the rows in tensor memory (SM 10.3 and 10.7), a
+    # zero in column 1 sends the rows that hold it to its shared-memory path.
+    x[:, 1] = 0.0
     probe = x == 2.75
     quantizer = make_quantizer(rowwise, columnwise, stochastic_rounding=True)
     rht = kernel.startswith("rht")
-    swizzled = kernel == "rht-swizzled"
+    swizzled = kernel.startswith("rht-swizzled")
     if rht:
         quantizer = make_rht_quantizer(rowwise, columnwise, swizzled, stochastic_rounding=True)
+        # The columnwise output, the RHT's, takes its own input.
         x_col, probe_col = rht_columnwise_probe_input(quantizer, shape)
     else:
         x_col, probe_col = x, probe.T.contiguous()
@@ -478,6 +521,7 @@ COMPACT_SCALES_MIN_WAVES_SM107 = 1.45
         ((True, False), False, False, "above", True),
         ((False, True), False, False, "above", True),
         ((True, True), False, True, "above", True),
+        ((True, True), True, True, "many", True),
     ],
     ids=[
         "swizzled-many",
@@ -486,13 +530,15 @@ COMPACT_SCALES_MIN_WAVES_SM107 = 1.45
         "rowwise-compact-above",
         "columnwise-compact-above",
         "stochastic-compact-above",
+        "stochastic-swizzled-many",
     ],
 )
 def test_rht_many_waves_use_cuda(direction, swizzled_scales, stochastic_rounding, waves, cutedsl):
     """A call with compact scales whose CUDA grid of 128x1024 tiles covers the SMs more times than
     the threshold stays on CUDA without a report if it rounds to nearest and has both outputs.
     Fewer waves, one output, or stochastic rounding stay on CuTeDSL, and so do GEMM-swizzled
-    scales at many waves."""
+    scales at many waves. A call on CuTeDSL runs the general kernel, or with GEMM-swizzled scales
+    at many waves a bidimensional kernel (the SR one under stochastic rounding)."""
     if device_compute_capability() == (10, 7):
         min_waves = COMPACT_SCALES_MIN_WAVES_SM107
     else:
@@ -513,13 +559,15 @@ def test_rht_many_waves_use_cuda(direction, swizzled_scales, stochastic_rounding
     names = [event.name for event in prof.events()]
     # Any of the CuTeDSL RHT cast kernels (NVFP4QuantizeRHT*Kernel); the amax kernel does not match.
     assert any("NVFP4QuantizeRHT" in name for name in names) == cutedsl
-    # GEMM-swizzled scales at many waves take the bidimensional kernel; compact scales take the
-    # general kernel.
+    # GEMM-swizzled scales at many waves take the bidimensional kernels (the SR one under
+    # stochastic rounding, with four warp groups per CTA); compact scales take the general kernel.
     kernel = (
         "NVFP4QuantizeRHTBidimensionalG2SKernel"
         if swizzled_scales
         else "NVFP4QuantizeRHTGeneralG2SKernel"
     )
+    if swizzled_scales and stochastic_rounding:
+        kernel = "NVFP4QuantizeRHTBidimensionalSRG2SKernel4WarpGroups"
     assert any(kernel in name for name in names) == cutedsl
     assert any("row_col_rht_gemm_device" in name for name in names) != cutedsl
 

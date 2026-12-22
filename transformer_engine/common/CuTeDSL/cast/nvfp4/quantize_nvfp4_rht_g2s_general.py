@@ -13,8 +13,9 @@ SMs that run faster take more tiles. Every warp quantizes eight tile rows and ow
 columns of the columnwise direction, whose RHT is a warp MMA (m16n8k16, twice per 16x16 block)
 from a zero accumulator, rounded to BF16 as the CUDA kernel does.
 
-Calls that round to nearest, return both directions with GEMM-swizzled scales and have enough
-tiles (eligible_to_dispatch of its kernel) take quantize_nvfp4_rht_g2s_bidim instead.
+Calls that return both directions with GEMM-swizzled scales and enough tiles (eligible_to_dispatch
+of each kernel) take quantize_nvfp4_rht_g2s_bidim instead, or under stochastic rounding
+quantize_nvfp4_rht_g2s_bidim_sr.
 """
 
 from typing import Optional
@@ -809,15 +810,20 @@ class NVFP4QuantizeRHTEntry:
 
     def __init__(self, cfg: NVFP4QuantizeConfig):
         # pylint: disable-next=import-outside-toplevel
-        from .quantize_nvfp4_rht_g2s_bidim import NVFP4QuantizeRHTBidimensionalG2SKernel
+        from .quantize_nvfp4_rht_g2s_bidim import NVFP4QuantizeRHTBidimensionalG2SKernel as RN
+        from .quantize_nvfp4_rht_g2s_bidim_sr import NVFP4QuantizeRHTBidimensionalSRG2SKernel as SR
 
         self.cfg = cfg
         # The general kernel handles every config; the specialized ones, in dispatch priority order,
         # take the calls they are eligible for.
         self.general_kernel = NVFP4QuantizeRHTGeneralG2SKernel(cfg)
         self.specialized_kernels = [
-            kernel_cls(cfg)
-            for kernel_cls in (NVFP4QuantizeRHTBidimensionalG2SKernel,)
+            kernel_cls(cfg, *args)
+            for kernel_cls, args in (
+                (SR, (SR.WARP_GROUPS_PER_SM,)),
+                (SR, (1,)),
+                (RN, ()),
+            )
             if kernel_cls.supports(cfg)
         ]
 
