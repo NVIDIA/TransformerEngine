@@ -23,6 +23,7 @@
 #include "../../utils.cuh"
 #include "../core/common.cuh"
 #include "swizzle.cuh"
+#include "v900_quantize.h"
 
 namespace transformer_engine {
 namespace dispatch {
@@ -865,6 +866,12 @@ void group_quantize(const GroupedTensor *input, const GroupedTensor *activations
   if (use_colwise_scaling) {
     NVTE_CHECK(scales_colwise_ptr != nullptr, "Columnwise scaling tensor must be allocated");
   }
+
+#if defined(__HGGCCC__)
+  if constexpr (!IS_ACT && !IS_DACT && !IS_DBIAS) {
+    if (is_single_tensor && rtc::try_v900_group_quantize(*input, *output, *noop, stream)) return;
+  }
+#endif
 
   if constexpr (IS_DBIAS) {
     NVTE_CHECK(is_single_tensor,

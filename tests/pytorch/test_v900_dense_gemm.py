@@ -289,7 +289,7 @@ def test_indexer_tail_and_batch_isolation():
 
 
 @pytest.mark.parametrize("token_major", [False, True])
-def test_v900_group_scale_and_transpose_bytes(token_major):
+def test_v900_group_scale_and_transpose_bytes(token_major, monkeypatch):
     import transformer_engine_torch as tex
 
     x = random_bf16(256, 4, 512).transpose(0, 1)
@@ -300,6 +300,7 @@ def test_v900_group_scale_and_transpose_bytes(token_major):
     q = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=True, columnwise=True)
     q.optimize_for_gemm = True
     sizes = torch.full((4,), 256, device=x.device, dtype=torch.int64)
+    monkeypatch.setenv("NVTE_V900_MX_GROUP_QUANTIZE", "0")
     ref = tex.group_quantize(x.reshape(-1, 512), q, 4, sizes)
     assert torch.equal(row, ref.rowwise_data)
     assert torch.equal(col, ref.columnwise_data.view_as(x).transpose(1, 2).reshape(-1))

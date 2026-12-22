@@ -120,12 +120,31 @@ when installing the kernels.
 | `NVTE_MOE_MX_QUANT_TRANSPOSE` | Fused activation and gradient packing for MegaMoE, including the weight batching below. |
 | `NVTE_MOE_MX_MULTI_WEIGHT` | Batching 2–32 uniform, contiguous BF16 expert matrices per projection. |
 | `NVTE_V900_MX_PACKED_PROJECTION` | Packing uniform MXFP8 output projection groups and running them together. |
+| `NVTE_V900_MX_GROUP_QUANTIZE` | V900 dispatch for public grouped BF16 to MXFP8 E4M3 casts. |
 
-The MegaMoE path expects at most 32 experts with 128-aligned padded sizes
+The fused MegaMoE path expects at most 32 experts with 128-aligned padded sizes
 and feature dimensions. Weight inputs can have independent allocations.
 The projection path also requires 128-aligned token and per-group matrix
 dimensions. Inputs outside these constraints retain the existing dispatch.
 The public `MXFP8Quantizer.multi_quantize` interface is unchanged.
+
+The public `group_quantize` path uses the same warp reductions for rowwise,
+columnwise and dual casts. Both data buffers keep their original matrix
+order. Scales may be plain or GEMM-swizzled. Groups can have different
+128-aligned row counts, including zero, and must share a 128-aligned width.
+This path also handles more than 32 groups. It requires 16-byte aligned
+buffers and 32-bit element indices. Other dtypes, varying widths and casts
+fused with an activation or bias reduction keep the generic dispatch.
+
+Compare paired CUDA graph replays using the same inputs. The default timing
+includes computing the offsets from the expert sizes. Use
+`--precompute-offsets` for the cast alone or `--plain` for unswizzled scales.
+
+```bash
+python benchmarks/benchmark_v900_group_quantize.py
+python benchmarks/benchmark_v900_group_quantize.py --groups 6 --ragged --cols 2304 4608 5120
+python -m pytest -q tests/pytorch/test_v900_group_quantize.py
+```
 
 When comparing timings, include both quantization and GEMM in forward,
 dgrad and wgrad. Use the same padded expert counts in both runs. The

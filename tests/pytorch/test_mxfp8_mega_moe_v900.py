@@ -210,7 +210,7 @@ def test_v900_two_stage_ep8(monkeypatch, ep8_group):
         ([384, 0, 3712], 5120),
     ],
 )
-def test_expert_quantize_transpose(heights, cols):
+def test_expert_quantize_transpose(heights, cols, monkeypatch):
     """Compare every output byte, including per-expert scale-panel order."""
     import transformer_engine_torch as tex
     from transformer_engine.pytorch import _mega_moe_mx as mx
@@ -226,6 +226,7 @@ def test_expert_quantize_transpose(heights, cols):
     # Isolate the E4M3 maximum and the next BF16 value in separate 32x32 blocks.
     x[96:128, :32] = 448.0
     x[96:128, 32:64] = 450.0
+    monkeypatch.setenv("NVTE_V900_MX_GROUP_QUANTIZE", "0")
     ref = mx._quantize(x, splits, columnwise=True)
     row, col, sr, sc = tex._v900_mxfp8_quantize_transpose(x, splits)
     expected = torch.cat(
@@ -260,8 +261,12 @@ def test_mx_training_quantize_transpose_toggle(monkeypatch):
         out = te.mxfp8_mega_moe(x, ids, probs, w1, w2)
         return (out, *torch.autograd.grad(out, (x, probs, *w1, *w2), grad))
 
-    for actual, expected in zip(run(True), run(False)):
-        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    monkeypatch.setenv("NVTE_V900_MX_GROUP_QUANTIZE", "0")
+    reference = run(False)
+    monkeypatch.setenv("NVTE_V900_MX_GROUP_QUANTIZE", "1")
+    for result in (run(False), run(True)):
+        for actual, expected in zip(result, reference):
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("groups,m,n", [(2, 128, 512), (6, 512, 256), (32, 128, 128)])
