@@ -1133,7 +1133,7 @@ class GroupedTensorStorage:
                 rows = math.prod(tensor_shape[:-1])
                 hidden = tensor_shape[-1]
                 return rows, (hidden + self.quantizer.block_len - 1) // self.quantizer.block_len
-            return quantizer.get_scale_shape(tensor_shape, False)
+            return self.quantizer.get_scale_shape(tensor_shape, False)
 
         if self.scale_inv is not None and self.scale_inv_offsets is None:
             if recipe.nvfp4() or recipe.mxfp8() or recipe.float8_block_scaling():
@@ -1303,7 +1303,7 @@ class GroupedTensorStorage:
                     scale_end = self.scale_inv_offsets[i + 1]
 
                     # Get scale shape from quantizer
-                    scale_shape = quantizer.get_scale_shape(tensor_shape, False)
+                    scale_shape = rowwise_scale_shape(tensor_shape)
                     rowwise_scale_inv = scale_inv_buffer[scale_start:scale_end].view(scale_shape)
 
                 if (
@@ -1356,7 +1356,7 @@ class GroupedTensorStorage:
                     scale_end = self.scale_inv_offsets[i + 1]
 
                     # Get scale shape from quantizer
-                    scale_shape = quantizer.get_scale_shape(tensor_shape, False)
+                    scale_shape = rowwise_scale_shape(tensor_shape)
                     rowwise_scale_inv = scale_inv_buffer[scale_start:scale_end].view(scale_shape)
 
                 if (
