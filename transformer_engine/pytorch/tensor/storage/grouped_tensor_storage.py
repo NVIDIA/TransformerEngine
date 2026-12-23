@@ -1122,13 +1122,26 @@ class GroupedTensorStorage:
         recipe = self.quantizer._get_compatible_recipe()
 
         # populate scale_inv_offsets from the tensor offsets
+        def rowwise_scale_shape(tensor_shape):
+            """Return the rowwise scale shape represented by this grouped storage."""
+            if (
+                recipe.float8_block_scaling()
+                and self.quantizer.block_scaling_dim == 1
+                and self._block_scaling_rowwise_scale_layout
+                == int(tex.FP8BlockwiseRowwiseOption.ROWWISE_COMPACT)
+            ):
+                rows = math.prod(tensor_shape[:-1])
+                hidden = tensor_shape[-1]
+                return rows, (hidden + self.quantizer.block_len - 1) // self.quantizer.block_len
+            return quantizer.get_scale_shape(tensor_shape, False)
+
         if self.scale_inv is not None and self.scale_inv_offsets is None:
             if recipe.nvfp4() or recipe.mxfp8() or recipe.float8_block_scaling():
                 cum = 0
                 scale_inv_offsets = [0]
                 for i in range(self.num_tensors):
                     tensor_shape = self.tensor_shapes[i]
-                    scale_shape = self.quantizer.get_scale_shape(tensor_shape, False)
+                    scale_shape = rowwise_scale_shape(tensor_shape)
                     cum += math.prod(scale_shape)
                     scale_inv_offsets.append(cum)
                 self.scale_inv_offsets = scale_inv_offsets
@@ -1220,7 +1233,7 @@ class GroupedTensorStorage:
                     scale_end = self.scale_inv_offsets[i + 1]
 
                     # Calculate expected scale shape for MXFP8
-                    scale_shape = quantizer.get_scale_shape(tensor_shape, False)
+                    scale_shape = rowwise_scale_shape(tensor_shape)
                     rowwise_scale_inv = scale_inv_buffer[scale_start:scale_end].view(scale_shape)
 
                 if (
@@ -1325,6 +1338,7 @@ class GroupedTensorStorage:
                     fp8_dtype=quantizer.dtype,
                     quantizer=quantizer,
                     is_2D_scaled=is_2D_scaled,
+                    block_scaling_rowwise_scale_layout=self._block_scaling_rowwise_scale_layout,
                 )
                 result.append(tensor)
 

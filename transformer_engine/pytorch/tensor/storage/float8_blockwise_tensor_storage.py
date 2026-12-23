@@ -272,7 +272,6 @@ class Float8BlockwiseQTensorStorage(QuantizedTensorStorage):
                 k_pad_amount = (block_len - q_K % block_len) % block_len
                 if k_pad_amount:
                     q = torch.nn.functional.pad(q, (0, k_pad_amount)).contiguous()
-                    scale_inv = torch.nn.functional.pad(scale_inv, (0, 1)).contiguous()
                 q_tiled = q.reshape(q_M, scale_inv.shape[-1], block_len)
                 result = q_tiled.view(TE_DType_To_Torch[self._fp8_dtype]).to(torch.float32)
                 result = result * scale_inv.unsqueeze(-1)

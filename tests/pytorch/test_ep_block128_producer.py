@@ -24,6 +24,8 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("power_of_two", [False, True])
 @pytest.mark.parametrize("zero", [False, True])
 def test_producer_quantization_matches_native(rows, hidden, power_of_two, zero):
+    if not power_of_two and torch.cuda.get_device_capability()[0] >= 10:
+        pytest.skip("Blackwell blockwise quantization requires power-of-two scales")
     torch.manual_seed(123)
     source = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
     if zero:

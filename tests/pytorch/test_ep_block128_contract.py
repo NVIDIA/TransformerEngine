@@ -55,6 +55,7 @@ def quantize_payload(source, epsilon, power_of_two, columnwise):
 
 def main():
     torch.manual_seed(123)
+    supports_non_power_of_two = torch.cuda.get_device_capability()[0] < 10
     source = torch.randn(256, 4096, device="cuda", dtype=torch.bfloat16)
     source_ref = weakref.ref(source)
     carrier, wire = _quantize_float8_blockwise(source, Float8BlockScaling(), columnwise=True)
@@ -74,8 +75,9 @@ def main():
     for hidden in (4096, 8192):
         for rows in (0, 1, 127, 128, 129, 256):
             x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
-            row_only = quantize_payload(x, 0.0, False, False)
-            both = quantize_payload(x, 0.0, False, True)
+            power_of_two = not supports_non_power_of_two
+            row_only = quantize_payload(x, 0.0, power_of_two, False)
+            both = quantize_payload(x, 0.0, power_of_two, True)
             assert len(row_only) == 3 and len(both) == 5
             for old, new in zip(row_only, both[:3]):
                 torch.testing.assert_close(old, new, rtol=0, atol=0)
@@ -86,7 +88,7 @@ def main():
             graph = torch.cuda.CUDAGraph()
             torch.cuda.synchronize()
             with torch.cuda.graph(graph):
-                captured = quantize_payload(x, 0.0, False, True)
+                captured = quantize_payload(x, 0.0, power_of_two, True)
             graph.replay()
             torch.cuda.synchronize()
             for expected, actual in zip(both, captured):
@@ -123,6 +125,8 @@ def main():
     print("PASS unified single-group GEMM-layout BF16 return", flush=True)
 
     for power_of_two in (False, True):
+        if not power_of_two and torch.cuda.get_device_capability()[0] >= 10:
+            continue
         for epsilon in (0.0, 16.0):
             config_quantizer = Float8BlockQuantizer(
                 te.DType.kFloat8E4M3,
@@ -155,47 +159,48 @@ def main():
             )
     print("PASS unified power-of-two and epsilon configuration", flush=True)
 
-    # Non-power-of-two row scales make the intermediate rounding observable.
-    fast_data, fast_wire, fast_gemm = quantize_payload(x, 0.0, False, False)
-    precise = fast_data.view(torch.float8_e4m3fn).float() * fast_wire.repeat_interleave(128, 1)
-    rounded = precise.bfloat16().float()
-    assert torch.any(precise != rounded)
-    previous_fast_math = os.environ.get("NVTE_USE_FAST_MATH")
-    try:
-        for fast_math in (False, True):
-            os.environ["NVTE_USE_FAST_MATH"] = str(int(fast_math))
-            configured = GroupedTensor(
-                (rows, hidden),
-                torch.bfloat16,
-                num_tensors=1,
-                quantizer=quantizer,
-                data=fast_data.flatten(),
-                scale_inv=fast_gemm.flatten(),
-                first_dims=counts,
-                tensor_offsets=offsets,
-                with_gemm_swizzled_scales=True,
-            )
-            graph = torch.cuda.CUDAGraph()
-            torch.cuda.synchronize()
-            with torch.cuda.graph(graph):
-                result = tex.group_requantize_inplace(
-                    configured, quantizer, 1, counts, te.DType.kBFloat16, offsets, True
+    if supports_non_power_of_two:
+        # Non-power-of-two row scales make the intermediate rounding observable.
+        fast_data, fast_wire, fast_gemm = quantize_payload(x, 0.0, False, False)
+        precise = fast_data.view(torch.float8_e4m3fn).float() * fast_wire.repeat_interleave(128, 1)
+        rounded = precise.bfloat16().float()
+        assert torch.any(precise != rounded)
+        previous_fast_math = os.environ.get("NVTE_USE_FAST_MATH")
+        try:
+            for fast_math in (False, True):
+                os.environ["NVTE_USE_FAST_MATH"] = str(int(fast_math))
+                configured = GroupedTensor(
+                    (rows, hidden),
+                    torch.bfloat16,
+                    num_tensors=1,
+                    quantizer=quantizer,
+                    data=fast_data.flatten(),
+                    scale_inv=fast_gemm.flatten(),
+                    first_dims=counts,
+                    tensor_offsets=offsets,
+                    with_gemm_swizzled_scales=True,
                 )
-            graph.replay()
-            torch.cuda.synchronize()
-            torch.testing.assert_close(result, precise.bfloat16(), rtol=0, atol=0)
-            check_columnwise(
-                configured.columnwise_data.view(hidden, rows),
-                configured.columnwise_scale_inv,
-                rounded,
-                power_of_two=True,
-            )
-    finally:
-        if previous_fast_math is None:
-            os.environ.pop("NVTE_USE_FAST_MATH", None)
-        else:
-            os.environ["NVTE_USE_FAST_MATH"] = previous_fast_math
-    print("PASS FP32 and BF16-intermediate requant with graph replay", flush=True)
+                graph = torch.cuda.CUDAGraph()
+                torch.cuda.synchronize()
+                with torch.cuda.graph(graph):
+                    result = tex.group_requantize_inplace(
+                        configured, quantizer, 1, counts, te.DType.kBFloat16, offsets, True
+                    )
+                graph.replay()
+                torch.cuda.synchronize()
+                torch.testing.assert_close(result, precise.bfloat16(), rtol=0, atol=0)
+                check_columnwise(
+                    configured.columnwise_data.view(hidden, rows),
+                    configured.columnwise_scale_inv,
+                    rounded,
+                    power_of_two=True,
+                )
+        finally:
+            if previous_fast_math is None:
+                os.environ.pop("NVTE_USE_FAST_MATH", None)
+            else:
+                os.environ["NVTE_USE_FAST_MATH"] = previous_fast_math
+        print("PASS FP32 and BF16-intermediate requant with graph replay", flush=True)
 
     saved_cw = grouped.columnwise_data
     saved_scale = grouped.columnwise_scale_inv

@@ -27,23 +27,25 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def make_quantizer(option, columnwise):
+def make_quantizer(option, columnwise, force_pow_2_scales=None):
+    if force_pow_2_scales is None:
+        force_pow_2_scales = torch.cuda.get_device_capability()[0] >= 10
     return Float8BlockQuantizer(
         te.DType.kFloat8E4M3,
         rowwise=True,
         columnwise=columnwise,
         block_scaling_dim=1,
-        force_pow_2_scales=False,
+        force_pow_2_scales=force_pow_2_scales,
         rowwise_scale_layout=option,
     )
 
 
-@pytest.mark.parametrize("rows,hidden", [(256, 256), (130, 384), (512, 640)])
+@pytest.mark.parametrize("rows,hidden", [(256, 129), (256, 256), (130, 384), (512, 640)])
 def test_rowwise_layout_option_single_tensor(rows, hidden):
     source = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda")
     gemm = make_quantizer(tex.FP8BlockwiseRowwiseOption.ROWWISE_GEMM_READY, True)(source)
     compact = make_quantizer(tex.FP8BlockwiseRowwiseOption.ROWWISE_COMPACT, True)(source)
-    assert compact._rowwise_scale_inv.shape == (rows, hidden // 128)
+    assert compact._rowwise_scale_inv.shape == (rows, (hidden + 127) // 128)
     torch.testing.assert_close(compact._rowwise_data, gemm._rowwise_data, rtol=0, atol=0)
     torch.testing.assert_close(
         compact._rowwise_scale_inv,
