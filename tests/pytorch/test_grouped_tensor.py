@@ -902,9 +902,16 @@ class TestGroupedTensor:
         # Each tensor occupies a contiguous chunk of a flat buffer; the kernel
         # locates each chunk via tensor_offsets, so the 2D view below only needs
         # to encode the correct total number of elements.
-        input_tensors = [
-            torch.randn(s, dtype=torch.bfloat16, device="cuda") for s in per_tensor_shapes
-        ]
+        if output_dbias:
+            # Bounded multiples of 1/64 keep the FP32 bias sums exact across reduction orders.
+            input_tensors = [
+                torch.randint(-512, 513, s, device="cuda").to(torch.bfloat16) / 64
+                for s in per_tensor_shapes
+            ]
+        else:
+            input_tensors = [
+                torch.randn(s, dtype=torch.bfloat16, device="cuda") for s in per_tensor_shapes
+            ]
         flat_buffer = torch.cat([t.reshape(-1) for t in input_tensors])
 
         first_dims_host: Optional[List[int]]
