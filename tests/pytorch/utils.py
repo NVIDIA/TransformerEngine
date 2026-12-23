@@ -88,15 +88,20 @@ def record_weight_preparations(weights):
 
         def record(source, *args, **kwargs):
             inputs = source if isinstance(source, (tuple, list)) else (source,)
-            if any(data_ptr(t) in pointers for t in inputs):
+            is_weight = any(data_ptr(t) in pointers for t in inputs)
+            result = native(source, *args, **kwargs)
+            if is_weight:
                 calls.append(kind)
-            return native(source, *args, **kwargs)
+                if name == "group_quantize":
+                    # A separate swizzle reads the new quantized storage, not the BF16 weight.
+                    pointers.add(data_ptr(result))
+            return result
 
         return record
 
     with pytest.MonkeyPatch.context() as patch:
         for name in ("quantize", "group_quantize"):
-            patch.setattr(tex, name, instrument(name, "quantize"))
+            patch.setattr(tex, name, instrument(name, name))
         for name in ("multi_tensor_swizzle_scales_for_gemm_", "grouped_swizzle_for_gemm"):
             patch.setattr(tex, name, instrument(name, "swizzle"))
         yield calls

@@ -554,14 +554,13 @@ class _InjectGrad(torch.autograd.Function):
             ("mxfp8", "fused_single", True),
             ("nvfp4", "split", False),
             ("nvfp4_rht", "grouped", False),
+            ("nvfp4_rht", "grouped", True),
             ("nvfp4_rht", "fused", False),
             ("nvfp4_row_scaled", "split", False),
             ("nvfp4_row_scaled", "grouped", True),
         )
         for primary in (False, True)
-    ]
-    # Only the primary-weight case avoids the unsupported tensor-scaled grouped cast.
-    + [("nvfp4_rht", "grouped", True, True)],
+    ],
 )
 def test_grouped_weight_cache(
     monkeypatch, quantization, path, single_grouped_weight, quantized_weight
@@ -624,13 +623,20 @@ def test_grouped_weight_cache(
 
     weights = list(model.parameters())
     # A single batched swizzle covers all discrete primary weights of one layer.
-    preparations = ["swizzle"] * len(layers) if quantized_weight else ["quantize"] * len(weights)
+    if quantized_weight:
+        preparations = ["swizzle"] * len(layers)
+    elif single_grouped_weight and path != "fused_single":
+        preparations = ["group_quantize"] * len(layers)
+    else:
+        preparations = ["quantize"] * len(weights)
     if path in ("grouped", "fused", "fused_single"):
         check_weight_cache_graph(forward, gradients, weights, preparations)
 
     expected = forward(None)
     expected_grads = gradients(expected)
-    if quantization == "mxfp8" and path != "fused_single":
+    if path != "fused_single" and (
+        quantization == "mxfp8" or (quantization == "nvfp4_rht" and single_grouped_weight)
+    ):
         for layer in layers:
             assert layer.get_quantizer("forward", 1).optimize_for_gemm is not quantized_weight
     with record_weight_preparations(weights) as calls:

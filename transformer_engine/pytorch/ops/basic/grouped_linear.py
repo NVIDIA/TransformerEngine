@@ -992,6 +992,7 @@ class GroupedLinear(BasicOperation):
         return self.out_features % 128 == 0 and (
             isinstance(quantizer, MXFP8Quantizer)
             or (quantizer.row_scaled_nvfp4 and self.in_features % 128 == 0)
+            or (not quantizer.with_rht and can_fuse_weight_swizzle(quantizer, weight))
         )
 
     def _get_cached_weight(
