@@ -1123,8 +1123,12 @@ def _layernorm_mlp_setup_ctx(
     bwd_args.zero_centered_gamma = fwd_args.zero_centered_gamma
     bwd_args.bwd_ln_sm_margin = fwd_args.bwd_ln_sm_margin
     bwd_args.return_layernorm_output = fwd_args.return_layernorm_output
+    # Whether the returned norm output is all-gathered, which is only done
+    # with sequence parallelism
     bwd_args.return_layernorm_output_gathered = (
-        fwd_args.return_layernorm_output_gathered and fwd_args.sequence_parallel
+        fwd_args.return_layernorm_output
+        and fwd_args.return_layernorm_output_gathered
+        and fwd_args.sequence_parallel
     )
 
     # Activation
@@ -1780,6 +1784,25 @@ def _layernorm_mlp_backward_impl(
                 local_chunk=False, shape=(*dact.shape[:-1], fc1_dgrad_shape[-1])
             )
 
+        # The gradient w.r.t. a gathered norm output must be reduce-scattered
+        # like dgrad, so the dgrad GEMM adds it to its output. If the GEMM
+        # cannot, because of comm+GEMM overlap, quantized output or a dtype
+        # mismatch, it is reduce-scattered separately.
+        grad_ln_out = args.grad_ln_out
+        grad_ln_out_work = None
+        dgrad_includes_grad_ln_out = (
+            args.return_layernorm_output_gathered
+            and ub_obj_fc1_dgrad is None
+            and args.fc1_grad_input_quantizer is None
+            and grad_ln_out.dtype == args.activation_dtype
+        )
+        if args.return_layernorm_output_gathered and not dgrad_includes_grad_ln_out:
+            grad_ln_out, grad_ln_out_work = reduce_scatter_along_first_dim(
+                grad_ln_out,
+                args.tp_group,
+                async_op=True,
+            )
+
         # dgrad GEMM
         gemm_out, *_, reduce_scatter_out = general_gemm(
             fc1_weight,
@@ -1793,6 +1816,7 @@ def _layernorm_mlp_backward_impl(
             ub_type=ub_type_fc1_dgrad,
             extra_output=reduce_scatter_out,
             bulk_overlap=ub_bulk_dgrad,
+            C=grad_ln_out if dgrad_includes_grad_ln_out else None,
         )
 
         # FSDP2: Clear columnwise/transpose caches after FC1 dgrad GEMM
@@ -1820,8 +1844,6 @@ def _layernorm_mlp_backward_impl(
         elif args.set_parallel_mode and not ub_bulk_wgrad:
             fc1_dgrad = gemm_out
             if args.sequence_parallel:
-                if args.return_layernorm_output and args.return_layernorm_output_gathered:
-                    fc1_dgrad = fc1_dgrad + args.grad_ln_out
                 fc1_dgrad, fc1_dgrad_work = reduce_scatter_along_first_dim(
                     fc1_dgrad,
                     args.tp_group,
@@ -1959,11 +1981,14 @@ def _layernorm_mlp_backward_impl(
         if fc1_dgrad_work is not None:
             fc1_dgrad_work.wait()
             fc1_dgrad_work = None
+        if grad_ln_out_work is not None:
+            grad_ln_out_work.wait()
+            grad_ln_out_work = None
 
-        # Residual gradient
+        # Gradient w.r.t. the returned norm output, unless the dgrad GEMM added it
         dgrad = fc1_dgrad
-        if args.return_layernorm_output and not args.return_layernorm_output_gathered:
-            dgrad = dgrad + args.grad_ln_out
+        if args.return_layernorm_output and not dgrad_includes_grad_ln_out:
+            dgrad = dgrad + grad_ln_out
 
         # Norm gradient
         dgamma = None
@@ -3005,7 +3030,10 @@ class LayerNormMLP(TransformerEngineBaseModule):
                              When set, this parameter enables additional optimizations:
 
                              * during FP8 training, it allows caching of the FP8 versions of
-                               the weights
+                               the weights; for weights that are already quantized (e.g. from
+                               ``quantized_model_init``) with MXFP8 or NVFP4 scales, it allows
+                               caching of the GEMM-swizzled scales. After such weights are
+                               updated in place, the next call must pass ``True``.
                              * it also allows skipping gradient accumulation during the
                                first microbatch (since it is the first gradient being
                                produced)
@@ -3113,12 +3141,23 @@ class LayerNormMLP(TransformerEngineBaseModule):
                     if getattr(quantizer, "amax_reduction_group", None) is not None:
                         set_quantizer_amax_reduction_group(quantizer, None)
 
-            cache_name_fc1 = (
-                None if (is_first_microbatch is None or self.is_fsdp2) else "fc1_weight"
+            cache_weight = (
+                is_first_microbatch is not None
+                and not self.is_fsdp2
+                and not any(
+                    isinstance(weight, QuantizedTensor)
+                    and (self.fsdp_group is not None or getattr(weight, "__fsdp_param__", False))
+                    for weight in (fc1_weight, fc2_weight)
+                )
             )
-            cache_name_fc2 = (
-                None if (is_first_microbatch is None or self.is_fsdp2) else "fc2_weight"
-            )
+            cache_name_fc1 = "fc1_weight" if cache_weight else None
+            cache_name_fc2 = "fc2_weight" if cache_weight else None
+            if use_compiled_op and (
+                isinstance(fc1_weight, QuantizedTensor) or isinstance(fc2_weight, QuantizedTensor)
+            ):
+                # See LayerNormLinear: the compiled op can't return a GEMM-swizzled-scales view of
+                # a primary quantized weight as a new workspace, since it aliases the weight.
+                cache_name_fc1 = cache_name_fc2 = None
             fc1_weight_workspace = None
             fc2_weight_workspace = None
             if cache_name_fc1 is not None and not (use_compiled_op and is_first_microbatch):

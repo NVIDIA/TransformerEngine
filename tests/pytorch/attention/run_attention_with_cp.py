@@ -631,6 +631,22 @@ def run_dpa_with_cp(
     if not cp_bench_only:
         ############ run without CP ############
         logging.info(f"[Rank {rank}] Run without context parallelism")
+        check_dkv_l2 = (
+            is_training
+            and fp8_bwd
+            and cp_comm_type == "p2p"
+            and qkv_format == "sbhd"
+            and model == "cp_2_0"
+            and world_size == 2
+        )
+        if check_dkv_l2 and scaling_mode in ("current", "delayed"):
+            # Both recipes use delayed scaling for softmax probabilities.
+            with autocast(enabled=True, recipe=fp8_recipe, amax_reduction_group=cp_comm_group):
+                warmup_out = core_attn(q, k, v, fp8_output=fp8_mha)
+                warmup_out.backward(dout_quantizer(dout) if fp8_mha else dout)
+            del warmup_out
+            q.grad = k.grad = v.grad = None
+
         max_logit = None
         with fp8_context:
             # q, k, v, out in FP8; dout in F16
@@ -1013,6 +1029,17 @@ def run_dpa_with_cp(
         else:
             out = out.index_select(0, seq_idx_q).contiguous()
             out_ = out_
+
+    if check_dkv_l2:
+        # Keep a separate error for each sequence chunk and batch element.
+        dims = (1, 3, 4)
+        for name, ref, actual in (("dk", dk, dk_), ("dv", dv, dv_)):
+            ref = ref.float()
+            error = torch.linalg.vector_norm(actual.float() - ref, dim=dims)
+            relative_error = error / torch.linalg.vector_norm(ref, dim=dims)
+            assert (
+                relative_error < 0.15
+            ).all(), f"Rank {rank} {name} relative L2 error by chunk and batch: {relative_error}"
 
     atol, rtol, rmse_tol = get_tols(config, dtype)
     tensors_cp = [out_, dq_, dk_, dv_, dbias_, d_softmax_offset_, max_logit_]

@@ -68,10 +68,7 @@ from ..distributed_weight import (
     materialize_weight_for_backward,
     finalize_weight_grads,
 )
-from ..cpp_extensions import (
-    general_gemm,
-    get_cublas_workspace,
-)
+from ..cpp_extensions import general_gemm
 from ..constants import FP8BwdTensorIdx, FP8FwdTensorIdx, GemmParallelModes, dist_group_type
 from ..graph import is_graph_capturing
 from ..jit import no_torch_dynamo
@@ -539,7 +536,6 @@ def _linear_forward_impl(
     weightmat = weight
     if fp8 or debug:
         # Configure quantizer
-        # No need to set the quantizer states if weight is already quantized
         # for debug mode we create quantizer every iteration, thus we need to set the quantizer states
         if weight_quantizer is not None and (not isinstance(weight, QuantizedTensor) or debug):
             if is_grad_enabled:
@@ -2343,40 +2339,6 @@ class Linear(TransformerEngineBaseModule):
                     elif self.parallel_mode == "column":
                         set_tensor_model_parallel_attributes(getattr(self, bias), True, 0, 1)
 
-            self._prealloc_cublas_workspace()
-
-    def _apply(self, *args, **kwargs):
-        out = super()._apply(*args, **kwargs)
-        # Params may have just landed on CUDA (.to()/.cuda()/to_empty()).
-        self._prealloc_cublas_workspace()
-        return out
-
-    def _prealloc_cublas_workspace(self) -> None:
-        """Allocate the process-global cuBLAS workspaces before the first GEMM:
-        under torch.compile it can run inside a cudagraph pool, and a workspace
-        first allocated there would not survive across graph generations."""
-        # pylint: disable=import-outside-toplevel
-        from torch._guards import detect_fake_mode
-        from torch._subclasses.fake_tensor import is_fake
-
-        weight = getattr(self, self.weight_names[0], None)
-        if weight is None or weight.device.type != te_device_type():
-            return
-        if is_fake(weight) or detect_fake_mode():
-            return
-        get_cublas_workspace(weight.device.index, False, False)
-        if self.ub_name is not None and any(
-            (
-                self.ub_overlap_rs_fprop,
-                self.ub_overlap_ag_dgrad,
-                self.ub_overlap_ag_fprop,
-                self.ub_overlap_rs_dgrad,
-                self.ub_bulk_dgrad,
-                self.ub_bulk_wgrad,
-            )
-        ):
-            get_cublas_workspace(weight.device.index, True, False)
-
     def forward(
         self,
         inp: torch.Tensor,
@@ -2400,7 +2362,10 @@ class Linear(TransformerEngineBaseModule):
                              When set, this parameter enables additional optimizations:
 
                              * during FP8 training, it allows caching of the FP8 versions of
-                               the weights
+                               the weights; for weights that are already quantized (e.g. from
+                               ``quantized_model_init``) with MXFP8 or NVFP4 scales, it allows
+                               caching of the GEMM-swizzled scales. After such weights are
+                               updated in place, the next call must pass ``True``.
                              * it also allows skipping gradient accumulation during the
                                first microbatch (since it is the first gradient being
                                produced)
@@ -2487,9 +2452,22 @@ class Linear(TransformerEngineBaseModule):
                     is_first_microbatch is None
                     or self.is_fsdp2
                     or is_distributed_weight(weight_tensor)
+                    or (
+                        isinstance(weight_tensor, QuantizedTensor)
+                        and (
+                            self.fsdp_group is not None
+                            or getattr(weight_tensor, "__fsdp_param__", False)
+                        )
+                    )
                 )
                 else "weight"
             )
+            if use_compiled_op and isinstance(weight_tensor, QuantizedTensor):
+                # The custom op's fake implementation uses a primary quantized weight as
+                # ``weightmat`` directly, and a custom op may not return a tensor that aliases
+                # an input. The GEMM-swizzled-scales view shares the weight's data, so it can't
+                # be returned as a new workspace; compiled calls keep swizzling in the GEMMs.
+                cache_name = None
             # A compiled refresh must not pass the old cache into the functional op.
             weight_workspace = None
             if cache_name is not None and not (use_compiled_op and is_first_microbatch):
