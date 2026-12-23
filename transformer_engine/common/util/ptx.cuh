@@ -1173,7 +1173,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, const bf16x4 &in, con
       "mov.b64 {val1, val2}, val_1_2;\n\t"
       "mov.b64 {val3, val4}, val_3_4;\n\t"
 #if (defined _LOOSE_PRECISION)
-      "cvt.rs.satfinite.e4m3x4.f32 %0, {val4, val3, val2, val1}, %4;\n\t"
+      "cvt.rs.satfinite.e4m3x4.f32 %0, {val4, val3, val2, val1}, %5;\n\t"
 #else
       ".reg.b16 r1;\n\t"
       ".reg.b16 r2;\n\t"
@@ -1260,7 +1260,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, const bf16x4 &in, con
       "mov.b64 {val1, val2}, val_1_2;\n\t"
       "mov.b64 {val3, val4}, val_3_4;\n\t"
 #if (defined _LOOSE_PRECISION)
-      "cvt.rs.satfinite.e5m2x4.f32 %0, {val4, val3, val2, val1}, %4;\n\t"
+      "cvt.rs.satfinite.e5m2x4.f32 %0, {val4, val3, val2, val1}, %5;\n\t"
 #else
       ".reg.b16 r1;\n\t"
       ".reg.b16 r2;\n\t"
@@ -1359,7 +1359,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, const fp16x4 &in, con
       "mov.b64 {val1, val2}, val_1_2;\n\t"
       "mov.b64 {val3, val4}, val_3_4;\n\t"
 #if (defined _LOOSE_PRECISION)
-      "cvt.rs.satfinite.e4m3x4.f32 %0, {val4, val3, val2, val1}, %4;\n\t"
+      "cvt.rs.satfinite.e4m3x4.f32 %0, {val4, val3, val2, val1}, %5;\n\t"
 #else
       ".reg.b16 r1;\n\t"
       ".reg.b16 r2;\n\t"
@@ -1458,7 +1458,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, const fp16x4 &in, con
       "mov.b64 {val1, val2}, val_1_2;\n\t"
       "mov.b64 {val3, val4}, val_3_4;\n\t"
 #if (defined _LOOSE_PRECISION)
-      "cvt.rs.satfinite.e5m2x4.f32 %0, {val4, val3, val2, val1}, %4;\n\t"
+      "cvt.rs.satfinite.e5m2x4.f32 %0, {val4, val3, val2, val1}, %5;\n\t"
 #else
       ".reg.b16 r1;\n\t"
       ".reg.b16 r2;\n\t"
@@ -1534,7 +1534,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, floatx4 const &in,
       "mov.b64 {val1, val2}, re1;\n\t"
       "mov.b64 {val3, val4}, re2;\n\t"
 #if (defined _LOOSE_PRECISION)
-      "cvt.rs.satfinite.e5m2x4.f32 %0, {val4, val3, val2, val1}, %4;\n\t"
+      "cvt.rs.satfinite.e5m2x4.f32 %0, {val4, val3, val2, val1}, %5;\n\t"
 #else
       ".reg.b16 r1;\n\t"
       ".reg.b16 r2;\n\t"
@@ -1610,7 +1610,7 @@ __device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, floatx4 const &in,
       "mov.b64 {val1, val2}, re1;\n\t"
       "mov.b64 {val3, val4}, re2;\n\t"
 #if (defined _LOOSE_PRECISION)
-      "cvt.rs.satfinite.e4m3x4.f32 %0, {val4, val3, val2, val1}, %4;\n\t"
+      "cvt.rs.satfinite.e4m3x4.f32 %0, {val4, val3, val2, val1}, %5;\n\t"
 #else
       ".reg.b16 r1;\n\t"
       ".reg.b16 r2;\n\t"
