@@ -261,6 +261,11 @@ def _parse_args(argv=None, namespace=None):
         help="Print out additional debug information.",
     )
     parser.add_argument(
+        "--report-numerics",
+        action="store_true",
+        help="Continue through numerical mismatches and report them without failing the worker.",
+    )
+    parser.add_argument(
         "--first-last-layers-bf16",
         action="store_true",
         default=False,
@@ -702,7 +707,7 @@ def _train(opts):
                 dist_print(grad_info, src=WORLD_RANK, error=grad_failed)
                 numerics_failed[0] = int(grad_failed)
                 dist.all_reduce(numerics_failed, dist.ReduceOp.MAX, nccl_world)
-                if bool(numerics_failed.item()) and not opts.debug:
+                if bool(numerics_failed.item()) and not (opts.debug or opts.report_numerics):
                     break
 
     ub_aliases_failed = torch.tensor([len(ub_aliases) > 0], dtype=torch.uint8, device="cuda")
@@ -743,7 +748,9 @@ def _train(opts):
     if opts.debug and WORLD_RANK == 0:
         print("Exiting...\n", end="", flush=True)
 
-    return int(numerics_failed[0].item() or ub_aliases_failed[0].item())
+    return int(
+        (not opts.report_numerics and numerics_failed[0].item()) or ub_aliases_failed[0].item()
+    )
 
 
 if __name__ == "__main__":

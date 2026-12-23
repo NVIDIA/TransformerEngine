@@ -1194,10 +1194,11 @@ bool nvte_is_non_tn_fp8_gemm_supported(void) {
   int device_id = transformer_engine::cuda::current_device();
   std::call_once(flags[device_id], [&]() {
     int deviceComputeCapability = transformer_engine::cuda::sm_arch(device_id);
-    // Note: this is temporary restriction and should be lifted in the future.
-    // (remove the note once it's done.)
+    // SM120 and SM121 need cuBLASLt 13.6+ for ordinary per-tensor FP8 training layouts.
+    const bool sm12x = deviceComputeCapability == 120 || deviceComputeCapability == 121;
     cache[device_id] = (deviceComputeCapability >= 100 && deviceComputeCapability < 120) ||
-                       deviceComputeCapability >= 130;
+                       deviceComputeCapability >= 130 ||
+                       (sm12x && transformer_engine::cuda::cublas_version() >= 130600);
   });
   return cache[device_id];
 }

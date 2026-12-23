@@ -24,6 +24,7 @@ from transformer_engine.common.CuTeDSL.utils import (
     x2_hi_to_f32_bf16,
     x2_hi_to_f32_f16,
     fabs_f32,
+    warp_max_f32,
     exp2f_rcp,
     pack_f32x2,
 )
@@ -134,8 +135,8 @@ def quantize_mxfp8_smem_tile_bidimensional(
                 row_amax2 = abs_max_x2(row_amax2, pair)
             a_lo = fabs_f32(x2_lo_to_f32(pair))
             a_hi = fabs_f32(x2_hi_to_f32(pair))
-            col_lo = cute.arch.warp_redux_sync(a_lo, kind="fmax")
-            col_hi = cute.arch.warp_redux_sync(a_hi, kind="fmax")
+            col_lo = warp_max_f32(a_lo)
+            col_hi = warp_max_f32(a_hi)
             with cute.arch.elect_one():
                 sColReduce_2x[i] = pack_f32x2(col_lo, col_hi)
 
@@ -187,7 +188,7 @@ def quantize_mxfp8_smem_tile_bidimensional(
         for c in cutlass.range_constexpr(MXFP8_BLOCK_SCALING_SIZE):
             a = fabs_f32(rX[c])
             row_amax = cute.arch.fmax(row_amax, a)
-            col_amax = cute.arch.warp_redux_sync(a, kind="fmax")
+            col_amax = warp_max_f32(a)
             with cute.arch.elect_one():
                 sColReduce_warp[c] = col_amax
 
