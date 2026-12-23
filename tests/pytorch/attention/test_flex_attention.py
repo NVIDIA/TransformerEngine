@@ -897,11 +897,11 @@ def test_dot_product_attention_score_mod(
     except (UnsupportedGraph, cudnn.cudnnGraphNotSupportedError) as exc:
         if (
             score_mod_case == "softcap"
-            and get_device_compute_capability() == (12, 0)
+            and get_device_compute_capability() in {(12, 0), (12, 1)}
             and "Backward activations are not supported" in str(exc)
         ):
-            # TODO(vcherepanov-nv): Consider a nonlinear callback with SM120 support.
-            pytest.xfail("cuDNN has no SM120 execution plan for softcap score_mod backward.")
+            # TODO(vcherepanov-nv): Consider a nonlinear callback with SM120 and SM121 support.
+            pytest.xfail("cuDNN has no SM12x execution plan for softcap score_mod backward.")
         raise
 
     (out_ref.sum() if scalar_loss else out_ref).backward(d_out)
