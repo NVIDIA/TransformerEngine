@@ -23,8 +23,12 @@ from ...distributed import (
 )
 from ...quantization import FP8GlobalStateManager, QuantizerRole, Recipe
 from ...module._common import set_quantizer_amax_reduction_group
+from ...module.base import can_fuse_weight_swizzle, quantize_weight
 from ...tensor import Quantizer
 from ...tensor.float8_tensor import Float8Quantizer
+from ...tensor.mxfp8_tensor import MXFP8Quantizer
+from ...tensor.nvfp4_tensor import NVFP4Quantizer
+from ...tensor.utils import make_tensors_optimized_for_gemm
 from ...tensor.storage.float8_tensor_storage import Float8TensorStorage
 from ...utils import (
     canonicalize_device,
@@ -33,6 +37,7 @@ from ...utils import (
     devices_match,
 )
 from ..op import BasicOperation
+from .._weight_cache import WeightCache
 from .._common import (
     get_accumulate_flag_in_param,
     mark_wgrads_accumulated,
@@ -124,6 +129,11 @@ class BasicLinear(BasicOperation):
     This is a drop-in replacement for ``torch.nn.Linear`` with
     ``bias=False``.
 
+    During MXFP8 or NVFP4 training, pass ``is_first_microbatch=True`` to forward
+    after each weight update and ``False`` on subsequent microbatches to
+    reuse the quantized weight or the GEMM scales of a primary quantized
+    weight. Omitting the flag disables caching.
+
     Parameters
     ----------
     in_features : int
@@ -177,6 +187,7 @@ class BasicLinear(BasicOperation):
         userbuffers_options: Optional[dict[str, Any]] = None,
     ) -> None:
         super().__init__()
+        self._weight_cache = WeightCache()
 
         # Weight tensor dimensions
         self.in_features: int = in_features
@@ -366,6 +377,7 @@ class BasicLinear(BasicOperation):
 
     def reset_parameters(self) -> None:
         """Initialize parameter buffers and values"""
+        self._weight_cache.clear()
 
         # Parameter device
         weight = self.weight
@@ -418,6 +430,10 @@ class BasicLinear(BasicOperation):
             weight = torch.nn.Parameter(weight)
         self.weight = weight
 
+    def _apply(self, *args, **kwargs):
+        self._weight_cache.clear()
+        return super()._apply(*args, **kwargs)
+
     def pre_fuser_forward(self, *, requires_grad: bool) -> None:
         super().pre_fuser_forward(requires_grad=requires_grad)
         if FP8GlobalStateManager.is_fp8_enabled():
@@ -462,6 +478,15 @@ class BasicLinear(BasicOperation):
                 or getattr(self, "_with_quantized_weight", False)
                 or is_quantized_tensor(weight)
             )
+            # A temporary weight can emit GEMM-ready scales even without a cache.
+            # Primary weights and backward overrides still need compact scales.
+            if isinstance(weight_quantizer, (MXFP8Quantizer, NVFP4Quantizer)):
+                weight_quantizer.optimize_for_gemm = (
+                    weight is not None
+                    and weight_quantizer.internal
+                    and recipe.backward_override is None
+                    and can_fuse_weight_swizzle(weight_quantizer, weight)
+                )
 
         # Recipe-specific configuration
         # Note: This function may be called in base class constructor,
@@ -1071,6 +1096,48 @@ class BasicLinear(BasicOperation):
             return "CPU offloading"
         return super().compile_unsupported_reason(mode)
 
+    def _get_weight_for_gemm(self, op_kwargs: dict[str, Any]) -> torch.Tensor:
+        """Prepare the weight shared by the basic and fused linear forwards."""
+        if op_kwargs and op_kwargs.keys() - {"is_first_microbatch"}:
+            raise ValueError("BasicLinear forward only accepts is_first_microbatch")
+        is_first_microbatch = op_kwargs.get("is_first_microbatch")
+        weight = self.weight
+        quantizer = self.get_quantizer("forward", 1)
+        if (
+            is_first_microbatch is None
+            or not isinstance(quantizer, (MXFP8Quantizer, NVFP4Quantizer))
+            or not FP8GlobalStateManager.is_fp8_enabled()
+            or FP8GlobalStateManager.get_fp8_recipe().backward_override is not None
+        ):
+            self._weight_cache.clear()
+            return weight
+
+        def prepare_weight():
+            # Fuse swizzling into a temporary weight's quantization. The
+            # primary weight and its quantizer must keep compact scales.
+            gemm_quantizer = quantizer.copy()
+            gemm_quantizer.optimize_for_gemm = not is_quantized_tensor(
+                weight
+            ) and can_fuse_weight_swizzle(quantizer, weight)
+            operand, _ = quantize_weight(tensor=weight, quantizer=gemm_quantizer, cache=True)
+            if not operand._with_gemm_swizzled_scales:
+                # NVFP4 1D and unaligned casts produce compact scales.
+                operand = make_tensors_optimized_for_gemm([operand])[0]
+            return operand
+
+        cached = self._weight_cache.get_or_create(
+            is_first_microbatch,
+            [weight],
+            (
+                quantizer.dtype,
+                quantizer.with_2d_quantization,
+                quantizer.columnwise_usage,
+                self.training,
+            ),
+            prepare_weight,
+        )
+        return weight if cached is None else cached
+
     def pack_forward_args(
         self,
         basic_op_ctxs,
@@ -1081,8 +1148,6 @@ class BasicLinear(BasicOperation):
         basic_op_kwargs,
         **_unused,
     ) -> BasicLinearFwdArgs:
-        if basic_op_kwargs[0]:
-            raise ValueError("BasicLinear forward does not expect keyword arguments")
         with_quantized_compute = FP8GlobalStateManager.is_fp8_enabled()
         backward_override = (
             FP8GlobalStateManager.get_fp8_recipe().backward_override
@@ -1091,7 +1156,7 @@ class BasicLinear(BasicOperation):
         )
         return BasicLinearFwdArgs(
             input_=input_,
-            weight=self.weight,
+            weight=self._get_weight_for_gemm(basic_op_kwargs[0]),
             dtype=maybe_autocast_dtype(default_dtype=self.weight.dtype),
             input_requires_grad=basic_op_ctxs[0].requires_grad,
             weight_requires_grad=basic_op_ctxs[0].requires_grad and self.weight.requires_grad,
