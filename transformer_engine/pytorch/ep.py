@@ -894,11 +894,7 @@ def _ep_prepare_and_dispatch_fwd(
                 recv_tokens,
                 num_recv_tokens,
                 hidden,
-                (
-                    hidden // 128
-                    if tokens_scale_inv.dtype == torch.float32
-                    else tokens_scale_inv.shape[-1]
-                ),
+                tokens_scale_inv.shape[-1],
                 tokens_data.dtype,
                 tokens_scale_inv.dtype,
                 device,
@@ -1535,6 +1531,7 @@ def _make_grouped_blockwise(
         or data.dtype != torch.uint8
         or not data.is_contiguous()
         or scale_inv.ndim != 2
+        or not scale_inv.is_contiguous()
         or scale_inv.dtype != torch.float32
     ):
         raise ValueError(
@@ -1546,11 +1543,11 @@ def _make_grouped_blockwise(
     if (
         hidden % 128 != 0
         or scale_inv.shape[0] != capacity_rows
-        or scale_inv.shape[1] < logical_blocks
+        or scale_inv.shape[1] != logical_blocks
     ):
         raise ValueError(
             "Float8BlockScaling EP receive scales must have shape "
-            f"[{capacity_rows}, >= {logical_blocks}] with optional four-column padding, "
+            f"[{capacity_rows}, {logical_blocks}], "
             f"got {tuple(scale_inv.shape)}"
         )
     quantizer = Float8BlockQuantizer(
@@ -1568,7 +1565,6 @@ def _make_grouped_blockwise(
         raise ValueError("Block128 grouped EP requires at least one expert.")
     if token_counts.device != data.device or token_counts.dtype != torch.int64:
         raise ValueError("Block128 expert counts must be int64 tensors on the data device.")
-    ends = token_counts.cumsum(0)
     # Keep compact wire scales flat; GroupedLinear converts them when preparing GEMM input.
     grouped_scales = scale_inv.reshape(-1)
     if tensor_offsets is None:

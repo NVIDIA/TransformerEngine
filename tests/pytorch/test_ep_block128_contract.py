@@ -16,7 +16,7 @@ from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8Bloc
 from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
 
 
-def check_columnwise(data, scales, source, power_of_two=False, epsilon=0.0):
+def check_columnwise(data, scales, source, *, power_of_two, epsilon=0.0):
     rows, hidden = source.shape
     assert data.shape == (hidden, rows)
     scales = scales.flatten()
@@ -58,7 +58,9 @@ def main():
     supports_non_power_of_two = torch.cuda.get_device_capability()[0] < 10
     source = torch.randn(256, 4096, device="cuda", dtype=torch.bfloat16)
     source_ref = weakref.ref(source)
-    carrier, wire = _quantize_float8_blockwise(source, Float8BlockScaling(), columnwise=True)
+    carrier, wire = _quantize_float8_blockwise(
+        source, Float8BlockScaling(use_f32_scales=False), columnwise=True
+    )
     assert not hasattr(carrier, "_original_tensor")
     assert carrier._columnwise_data is not None
     assert carrier._rowwise_scale_inv is wire
@@ -75,16 +77,15 @@ def main():
     for hidden in (4096, 8192):
         for rows in (0, 1, 127, 128, 129, 256):
             x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
-            power_of_two = not supports_non_power_of_two
+            power_of_two = not supports_non_power_of_two or rows % 128 == 0
             row_only = quantize_payload(x, 0.0, power_of_two, False)
             both = quantize_payload(x, 0.0, power_of_two, True)
             assert len(row_only) == 3 and len(both) == 5
             for old, new in zip(row_only, both[:3]):
                 torch.testing.assert_close(old, new, rtol=0, atol=0)
-            check_columnwise(both[3], both[4], x)
-            row_data, wire, _ = row_only
-            reconstructed = row_data.view(torch.float8_e4m3fn).float()
-            reconstructed *= wire[:, : hidden // 128].repeat_interleave(128, dim=1)
+            check_columnwise(both[3], both[4], x, power_of_two=power_of_two)
+            if rows == 0:
+                continue  # The empty producer does not launch a kernel to capture.
             graph = torch.cuda.CUDAGraph()
             torch.cuda.synchronize()
             with torch.cuda.graph(graph):
@@ -371,20 +372,24 @@ def main():
                 tensor_offsets=empty_offsets,
                 with_gemm_swizzled_scales=True,
             )
-            graph = torch.cuda.CUDAGraph()
-            torch.cuda.synchronize()
-            with torch.cuda.graph(graph):
-                result = tex.group_requantize_inplace(
-                    empty,
-                    empty_quantizer,
-                    3,
-                    empty_counts,
-                    te.DType.kBFloat16,
-                    empty_offsets,
-                    True,
-                )
-            graph.replay()
-            torch.cuda.synchronize()
+            args = (
+                empty,
+                empty_quantizer,
+                3,
+                empty_counts,
+                te.DType.kBFloat16,
+                empty_offsets,
+                True,
+            )
+            if capacity:
+                graph = torch.cuda.CUDAGraph()
+                torch.cuda.synchronize()
+                with torch.cuda.graph(graph):
+                    result = tex.group_requantize_inplace(*args)
+                graph.replay()
+                torch.cuda.synchronize()
+            else:
+                result = tex.group_requantize_inplace(*args)
             assert result.shape == (capacity, hidden)
             assert result.dtype == torch.bfloat16
             if request_cw:

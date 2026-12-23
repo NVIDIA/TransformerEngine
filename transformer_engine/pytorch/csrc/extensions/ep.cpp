@@ -190,15 +190,18 @@ NVTEScalingMode scaling_mode_for_scale_dtype(at::ScalarType st) {
 // to their row counts times cols; the recv scale must be symm-mem-backed under zero-copy.
 size_t check_block_scale_pair(const at::Tensor& send_scale, const at::Tensor& recv_scale,
                               size_t send_rows, size_t recv_rows, size_t H, const char* recv_name) {
+  NVTE_CHECK(send_scale.dim() >= 2 && recv_scale.dim() >= 2,
+             "scale-inverses must be at least 2D [..., H/block]");
   NVTE_CHECK(send_scale.is_contiguous() && recv_scale.is_contiguous(),
              "scale-inverses must be contiguous");
   NVTE_CHECK(send_scale.scalar_type() == recv_scale.scalar_type(),
              "send/recv scale dtypes must match");
-  const size_t sc_cols = static_cast<size_t>(send_scale.size(-1));
-  NVTE_CHECK(sc_cols > 0 && H % sc_cols == 0, "scale cols (", sc_cols,
-             ") must be a non-zero divisor of hidden (", H, ")");
-  NVTE_CHECK(static_cast<size_t>(recv_scale.size(-1)) == sc_cols,
-             "recv scale cols must match send scale cols");
+  const size_t block_size = send_scale.scalar_type() == at::kFloat ? 128 : 32;
+  NVTE_CHECK(H % block_size == 0, "Hidden dimension must be divisible by ", block_size);
+  const size_t sc_cols = H / block_size;
+  NVTE_CHECK(static_cast<size_t>(send_scale.size(-1)) == sc_cols &&
+                 static_cast<size_t>(recv_scale.size(-1)) == sc_cols,
+             "EP requires exactly ", sc_cols, " packed scale columns per row");
   NVTE_CHECK(static_cast<size_t>(send_scale.numel()) == send_rows * sc_cols,
              "send scale numel must equal rows * cols");
   NVTE_CHECK(static_cast<size_t>(recv_scale.numel()) == recv_rows * sc_cols,
@@ -589,12 +592,10 @@ void ep_dispatch_impl(at::Tensor handle_mem, at::Tensor topk_idx, at::Tensor tok
                 : makeTransformerEngineTensor(tokens.data_ptr(), Shape{T_flat, H}, tok_dtype);
   auto topk_w_te =
       makeTransformerEngineTensor(topk_weights.data_ptr(), Shape{T_flat, topk_n}, DType::kFloat32);
-  const size_t recv_scale_cols =
-      is_scaled && scaling_mode == NVTE_BLOCK_SCALING_1D ? H / 128 : sc_cols;
   auto recv_tokens_te =
       is_scaled ? makeTransformerEngineTensor(recv_tokens.data_ptr(), Shape{recv_pr, H}, tok_dtype,
                                               nullptr, nullptr, recv_scale_inv->data_ptr(),
-                                              Shape{recv_pr, recv_scale_cols}, scaling_mode)
+                                              Shape{recv_pr, sc_cols}, scaling_mode)
                 : makeTransformerEngineTensor(recv_tokens.data_ptr(), Shape{recv_pr, H}, tok_dtype);
   auto recv_topk_w_te =
       makeTransformerEngineTensor(recv_topk_weights.data_ptr(), Shape{recv_pr}, DType::kFloat32);
@@ -718,16 +719,8 @@ std::vector<at::Tensor> ep_prepare_and_dispatch(
     const int64_t H = tokens.size(-1);
     rt = at::empty({num_recv, H}, tokens.options());
     rw = at::empty({num_recv}, topk_weights.options());
-    if (is_scaled) {
-      const int64_t scale_cols = tokens_scale_inv->size(-1);
-      const size_t hidden = static_cast<size_t>(tokens.size(-1));
-      NVTE_CHECK(scale_cols > 0 && hidden % scale_cols == 0,
-                 "tokens_scale_inv columns must divide the hidden dimension");
-      const auto scale_options = tokens_scale_inv->options();
-      const int64_t output_scale_cols =
-          tokens_scale_inv->scalar_type() == at::kFloat ? hidden / 128 : scale_cols;
-      rsi = at::empty({num_recv, output_scale_cols}, scale_options);
-    }
+    if (is_scaled)
+      rsi = at::empty({num_recv, tokens_scale_inv->size(-1)}, tokens_scale_inv->options());
   } else {
     rt = *recv_tokens;
     rw = *recv_topk_weights;

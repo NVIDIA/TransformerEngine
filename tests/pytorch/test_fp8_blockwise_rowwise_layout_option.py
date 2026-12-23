@@ -10,7 +10,12 @@ import torch
 import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
 
+from transformer_engine.pytorch.cpp_extensions.gemm import (
+    general_gemm,
+    general_grouped_gemm_for_grouped_tensor,
+)
 from transformer_engine.pytorch.dynamo.tensor_spec import TensorSpec
+from transformer_engine.pytorch.ep import _make_grouped_blockwise, _make_grouped_mxfp8
 from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockQuantizer
 from transformer_engine.pytorch.tensor.float8_blockwise_tensor import (
     Float8BlockwiseQTensor,
@@ -55,9 +60,67 @@ def test_rowwise_layout_option_single_tensor(rows, hidden):
     )
     torch.testing.assert_close(compact._columnwise_data, gemm._columnwise_data, rtol=0, atol=0)
     torch.testing.assert_close(
-        compact._columnwise_scale_inv, gemm._columnwise_scale_inv, rtol=0, atol=0
+        compact._columnwise_scale_inv[:, :hidden],
+        gemm._columnwise_scale_inv[:, :hidden],
+        rtol=0,
+        atol=0,
     )
     torch.testing.assert_close(compact.dequantize(), gemm.dequantize(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("compact_first", [True, False])
+def test_gemm_rejects_compact_rowwise_scales(compact_first):
+    source = torch.randn(256, 4096, dtype=torch.bfloat16, device="cuda")
+    compact = make_quantizer(tex.FP8BlockwiseRowwiseOption.ROWWISE_COMPACT, False)(source)
+    gemm = make_quantizer(tex.FP8BlockwiseRowwiseOption.ROWWISE_GEMM_READY, False)(source)
+    operands = (compact, gemm) if compact_first else (gemm, compact)
+    with pytest.raises(RuntimeError, match="GEMM-ready rowwise scales"):
+        general_gemm(*operands, out_dtype=torch.bfloat16)
+
+
+def test_split_mxfp8_receiver_without_scale_offsets():
+    counts = torch.tensor([128, 256], device="cuda", dtype=torch.int64)
+    data = torch.zeros(384, 512, device="cuda", dtype=torch.uint8)
+    scales = torch.randint(256, (384, 16), device="cuda", dtype=torch.uint8)
+    grouped = _make_grouped_mxfp8(data, scales, counts, te.DType.kFloat8E4M3, torch.bfloat16)
+    assert grouped.scale_inv_offsets is None
+    members = grouped.split_into_quantized_tensors()
+    assert len(members) == 2
+    for member, expected in zip(members, scales.split([128, 256])):
+        torch.testing.assert_close(member._rowwise_scale_inv, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("internal", [True, False])
+def test_split_blockwise_receiver_before_and_after_requant(internal):
+    counts = torch.tensor([128, 256], device="cuda", dtype=torch.int64)
+    source = torch.randn(384, 512, device="cuda", dtype=torch.bfloat16)
+    options = tex.FP8BlockwiseRowwiseOption
+    wire = make_quantizer(options.ROWWISE_COMPACT, False)(source)
+    scales = wire._rowwise_scale_inv
+    grouped = _make_grouped_blockwise(
+        wire._rowwise_data, scales, counts, te.DType.kFloat8E4M3, source.dtype
+    )
+    grouped.quantizer.internal = internal
+    expected = wire.dequantize(dtype=source.dtype).split([128, 256])
+    outputs = [torch.empty(n, n, device="cuda", dtype=source.dtype) for n in (128, 256)]
+    with pytest.raises(RuntimeError, match="group_requantize_inplace"):
+        general_grouped_gemm_for_grouped_tensor(grouped, grouped, outputs)
+    for layout in (options.ROWWISE_COMPACT, options.ROWWISE_GEMM_READY):
+        if layout == options.ROWWISE_GEMM_READY:
+            tex.group_requantize_inplace(
+                grouped, grouped.quantizer, 2, counts, te.DType.kBFloat16, grouped.tensor_offsets
+            )
+        members = grouped.split_into_quantized_tensors()
+        assert len(members) == 2
+        for member, values, scale in zip(members, expected, scales.split([128, 256])):
+            assert member._block_scaling_rowwise_scale_layout == int(layout)
+            assert member._quantizer.rowwise_scale_layout == layout
+            if layout == options.ROWWISE_GEMM_READY:
+                scale = scale.T
+            torch.testing.assert_close(member._rowwise_scale_inv, scale, rtol=0, atol=0)
+            torch.testing.assert_close(
+                member.dequantize(dtype=source.dtype), values, rtol=0, atol=0
+            )
 
 
 def test_in_place_quantization_rejects_rowwise_layout_mismatch():
@@ -107,6 +170,10 @@ def test_grouped_quantizer_remains_gemm_ready():
         tex.FP8BlockwiseRowwiseOption.ROWWISE_GEMM_READY
     )
     torch.testing.assert_close(grouped.scale_inv, expected_scales, rtol=0, atol=0)
+    members = grouped.split_into_quantized_tensors()
+    for member, rows in zip(members, [128, 256]):
+        assert member._rowwise_scale_inv.shape == (hidden // 128, rows)
+    assert compact_quantizer.rowwise_scale_layout == tex.FP8BlockwiseRowwiseOption.ROWWISE_COMPACT
 
 
 @pytest.mark.parametrize("rebuild", ["view", "reshape", "flatten", "pickle"])

@@ -8,7 +8,7 @@ import sys
 
 import pytest
 import torch
-import transformer_engine.pytorch
+import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
 
 from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockQuantizer
@@ -23,7 +23,7 @@ pytestmark = pytest.mark.skipif(
 
 def _compact_payload(source):
     quantizer = Float8BlockQuantizer(
-        tex.DType.kFloat8E4M3,
+        te.DType.kFloat8E4M3,
         rowwise=True,
         columnwise=False,
         block_scaling_dim=1,
@@ -67,7 +67,7 @@ def _partial_final_group(last_rows, hidden):
     counts = torch.tensor([128, 0, last_rows, 0], device="cuda", dtype=torch.int64)
     offsets = torch.cat((counts.new_zeros(1), counts.cumsum(0))) * hidden
     quantizer = Float8BlockQuantizer(
-        tex.DType.kFloat8E4M3,
+        te.DType.kFloat8E4M3,
         rowwise=True,
         columnwise=True,
         block_scaling_dim=1,
@@ -92,7 +92,7 @@ def _partial_final_group(last_rows, hidden):
             quantizer,
             4,
             counts,
-            tex.DType.kBFloat16,
+            te.DType.kBFloat16,
             offsets,
             True,
         )
@@ -124,7 +124,7 @@ def _small_capacity_group(rows, hidden):
     counts = torch.tensor([0, rows, 0], device="cuda", dtype=torch.int64)
     offsets = torch.cat((counts.new_zeros(1), counts.cumsum(0))) * hidden
     quantizer = Float8BlockQuantizer(
-        tex.DType.kFloat8E4M3,
+        te.DType.kFloat8E4M3,
         rowwise=True,
         columnwise=True,
         block_scaling_dim=1,
@@ -149,7 +149,7 @@ def _small_capacity_group(rows, hidden):
             quantizer,
             3,
             counts,
-            tex.DType.kBFloat16,
+            te.DType.kBFloat16,
             offsets,
             True,
         )

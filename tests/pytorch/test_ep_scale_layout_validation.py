@@ -17,7 +17,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_dispatch_rejects_padded_scale_rows():
+@pytest.mark.parametrize("send_cols,recv_cols", [(5, 4), (8, 8), (4, 8), (2, 2)])
+def test_dispatch_rejects_unpacked_scale_rows(send_cols, recv_cols):
     rows, capacity, hidden, top_k = 32, 128, 512, 2
     tokens = torch.empty(rows, hidden, dtype=torch.float8_e4m3fn, device="cuda")
     recv_tokens = torch.empty(capacity, hidden, dtype=torch.float8_e4m3fn, device="cuda")
@@ -30,8 +31,8 @@ def test_dispatch_rejects_padded_scale_rows():
         recv_topk_weights=torch.empty(capacity, device="cuda"),
         top_k=top_k,
         dispatch_output_per_expert_alignment=0,
-        tokens_scale_inv=torch.empty(rows, hidden // 128 + 1, device="cuda"),
-        recv_scale_inv=torch.empty(capacity, hidden // 128, device="cuda"),
+        tokens_scale_inv=torch.empty(rows, send_cols, device="cuda"),
+        recv_scale_inv=torch.empty(capacity, recv_cols, device="cuda"),
     )
-    with pytest.raises(RuntimeError, match="non-zero divisor|must equal rows|must match send"):
+    with pytest.raises(RuntimeError, match="exactly 4 packed scale columns"):
         tex.ep_dispatch(**kwargs)

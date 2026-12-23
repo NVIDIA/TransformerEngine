@@ -5,7 +5,7 @@
 
 import pytest
 import torch
-import transformer_engine.pytorch  # Load the common library before the extension.
+import transformer_engine.pytorch as te  # Load the common library before the extension.
 import transformer_engine_torch as tex
 
 from transformer_engine.common.recipe import Float8BlockScaling
@@ -31,7 +31,7 @@ def test_producer_quantization_matches_native(rows, hidden, power_of_two, zero):
     if zero:
         source.zero_()
     quantizer = Float8BlockQuantizer(
-        tex.DType.kFloat8E4M3,
+        te.DType.kFloat8E4M3,
         rowwise=True,
         columnwise=True,
         block_scaling_dim=1,
@@ -39,7 +39,7 @@ def test_producer_quantization_matches_native(rows, hidden, power_of_two, zero):
     )
     native = quantizer.quantize(source)
     compact_quantizer = Float8BlockQuantizer(
-        tex.DType.kFloat8E4M3,
+        te.DType.kFloat8E4M3,
         rowwise=True,
         columnwise=True,
         block_scaling_dim=1,
@@ -63,10 +63,10 @@ def test_producer_quantization_matches_native(rows, hidden, power_of_two, zero):
 @pytest.mark.parametrize("hidden", [4096, 8192])
 def test_wire_only_does_not_allocate_columnwise(rows, hidden):
     source = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
-    recipe = Float8BlockScaling()
+    recipe = Float8BlockScaling(use_f32_scales=False)
     wire_only, wire = _quantize_float8_blockwise(source, recipe)
     shared_quantizer = Float8BlockQuantizer(
-        tex.DType.kFloat8E4M3,
+        te.DType.kFloat8E4M3,
         rowwise=True,
         columnwise=True,
         block_scaling_dim=1,

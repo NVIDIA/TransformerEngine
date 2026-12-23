@@ -799,6 +799,7 @@ class GroupedTensorStorage:
         row_scaled_nvfp4 = False
         nvfp4_use_4over6 = False
         nvfp4_e4m3_max = 0
+        rowwise_layout = tex.FP8BlockwiseRowwiseOption.ROWWISE_GEMM_READY
         if no_quantization:
             assert dtype is not None, "dtype must be provided for unquantized GroupedTensor"
             if rowwise_usage:
@@ -908,6 +909,7 @@ class GroupedTensorStorage:
                     )
         elif compatible_recipe.float8_block_scaling():
             scale_inv_dtype = DType.kFloat32
+            rowwise_layout = quantizer.rowwise_scale_layout
 
             if rowwise_usage:
                 # Allocate rowwise data buffer (1D flattened, uint8)
@@ -994,6 +996,7 @@ class GroupedTensorStorage:
             offsets=offsets,
             scale_inv_offsets=scale_inv_offsets,
             columnwise_scale_inv_offsets=columnwise_scale_inv_offsets,
+            block_scaling_rowwise_scale_layout=rowwise_layout,
             with_gemm_swizzled_scales=(
                 quantizer.optimize_for_gemm if quantizer is not None else False
             ),
@@ -1118,22 +1121,17 @@ class GroupedTensorStorage:
 
             return result
 
-        # Case 2: Quantized tensors
-        recipe = self.quantizer._get_compatible_recipe()
-
-        # populate scale_inv_offsets from the tensor offsets
-        def rowwise_scale_shape(tensor_shape):
-            """Return the rowwise scale shape represented by this grouped storage."""
-            if (
-                recipe.float8_block_scaling()
-                and self.quantizer.block_scaling_dim == 1
-                and self._block_scaling_rowwise_scale_layout
-                == int(tex.FP8BlockwiseRowwiseOption.ROWWISE_COMPACT)
-            ):
-                rows = math.prod(tensor_shape[:-1])
-                hidden = tensor_shape[-1]
-                return rows, (hidden + self.quantizer.block_len - 1) // self.quantizer.block_len
-            return self.quantizer.get_scale_shape(tensor_shape, False)
+        # Grouped quantization and requantization can produce GEMM-ready scales
+        # even when the original quantizer produces compact wire scales.
+        quantizer = self.quantizer
+        recipe = quantizer._get_compatible_recipe()
+        if (
+            recipe.float8_block_scaling()
+            and quantizer.block_scaling_dim == 1
+            and quantizer.rowwise_scale_layout_value != self._block_scaling_rowwise_scale_layout
+        ):
+            quantizer = quantizer.copy()
+            quantizer.rowwise_scale_layout = self._block_scaling_rowwise_scale_layout
 
         if self.scale_inv is not None and self.scale_inv_offsets is None:
             if recipe.nvfp4() or recipe.mxfp8() or recipe.float8_block_scaling():
@@ -1141,7 +1139,7 @@ class GroupedTensorStorage:
                 scale_inv_offsets = [0]
                 for i in range(self.num_tensors):
                     tensor_shape = self.tensor_shapes[i]
-                    scale_shape = rowwise_scale_shape(tensor_shape)
+                    scale_shape = quantizer.get_scale_shape(tensor_shape, False)
                     cum += math.prod(scale_shape)
                     scale_inv_offsets.append(cum)
                 self.scale_inv_offsets = scale_inv_offsets
@@ -1151,7 +1149,7 @@ class GroupedTensorStorage:
                 columnwise_scale_inv_offsets = [0]
                 for i in range(self.num_tensors):
                     tensor_shape = self.tensor_shapes[i]
-                    scale_shape = self.quantizer.get_scale_shape(tensor_shape, True)
+                    scale_shape = quantizer.get_scale_shape(tensor_shape, True)
                     cum += math.prod(scale_shape)
                     columnwise_scale_inv_offsets.append(cum)
                 self.columnwise_scale_inv_offsets = columnwise_scale_inv_offsets
@@ -1180,7 +1178,6 @@ class GroupedTensorStorage:
                 nvfp4_columnwise_amax_offsets = list(range(self.num_tensors + 1))
 
         for i in range(self.num_tensors):
-            quantizer = self.quantizer
             # Get tensor shape
             tensor_shape = self.tensor_shapes[i]
             numel = math.prod(tensor_shape)
@@ -1233,7 +1230,7 @@ class GroupedTensorStorage:
                     scale_end = self.scale_inv_offsets[i + 1]
 
                     # Calculate expected scale shape for MXFP8
-                    scale_shape = rowwise_scale_shape(tensor_shape)
+                    scale_shape = quantizer.get_scale_shape(tensor_shape, False)
                     rowwise_scale_inv = scale_inv_buffer[scale_start:scale_end].view(scale_shape)
 
                 if (
@@ -1303,7 +1300,7 @@ class GroupedTensorStorage:
                     scale_end = self.scale_inv_offsets[i + 1]
 
                     # Get scale shape from quantizer
-                    scale_shape = rowwise_scale_shape(tensor_shape)
+                    scale_shape = quantizer.get_scale_shape(tensor_shape, False)
                     rowwise_scale_inv = scale_inv_buffer[scale_start:scale_end].view(scale_shape)
 
                 if (
@@ -1356,7 +1353,7 @@ class GroupedTensorStorage:
                     scale_end = self.scale_inv_offsets[i + 1]
 
                     # Get scale shape from quantizer
-                    scale_shape = rowwise_scale_shape(tensor_shape)
+                    scale_shape = quantizer.get_scale_shape(tensor_shape, False)
                     rowwise_scale_inv = scale_inv_buffer[scale_start:scale_end].view(scale_shape)
 
                 if (

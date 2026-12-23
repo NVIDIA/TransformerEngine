@@ -34,6 +34,11 @@ class Float8BlockQuantizer(Quantizer):
     This class is typically used to convert a high-precision tensor
     (e.g. in FP32 or BF16) into a quantized tensor (e.g. in FP8).
 
+    For 1D blocks, ``rowwise_scale_layout`` defaults to ``ROWWISE_GEMM_READY``.
+    ``ROWWISE_COMPACT`` stores one row of scales per token for EP transport.
+    Compact rowwise scales must be converted before GEMM; columnwise scales
+    are unaffected.
+
     """
 
     dtype: DType
@@ -186,8 +191,8 @@ class Float8BlockQuantizer(Quantizer):
         """Scaling tensor shape.
 
         This method determines the shape of the scaling tensor based
-        on the quantizer configuration. The scales are padded to
-        multiples of 4 for compatibility with GEMM.
+        on the quantizer configuration. GEMM-ready scales are padded to
+        multiples of 4. Compact rowwise scales are not padded.
 
         Parameters
         ----------
@@ -293,7 +298,7 @@ class Float8BlockwiseQTensor(Float8BlockwiseQTensorStorage, QuantizedTensor):
     rowwise_data : torch.Tensor
           FP8 data in a uint8 tensor matching shape of dequantized tensor.
     rowwise_scale_inv : torch.Tensor
-          FP32 dequantization scales in GEMM format for dequantizing rowwise_data.
+          FP32 dequantization scales in GEMM-ready or compact rowwise format.
     columnwise_data : Optional[torch.Tensor]
           FP8 data in a uint8 tensor matching shape of dequantized tensor transpose.
     columnwise_scale_inv : Optional[torch.Tensor]
@@ -560,6 +565,8 @@ class Float8BlockwiseQTensor(Float8BlockwiseQTensorStorage, QuantizedTensor):
             dst._fp8_dtype = src._fp8_dtype
             dst._rowwise_scale_inv = src._rowwise_scale_inv
             dst._columnwise_scale_inv = src._columnwise_scale_inv
+            dst._is_2D_scaled = src._is_2D_scaled
+            dst._block_scaling_rowwise_scale_layout = src._block_scaling_rowwise_scale_layout
 
         # Check that tensor dimensions match
         if (

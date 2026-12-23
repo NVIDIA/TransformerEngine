@@ -71,6 +71,7 @@ python3 -m pytest $SPLIT_ACROSS_GPUS --tb=auto --junitxml=$XML_LOG_DIR/pytest_te
 python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_float8blockwisetensor.xml $TE_PATH/tests/pytorch/test_float8blockwisetensor.py || test_fail "test_float8blockwisetensor.py"
 python3 -m pytest --tb=auto --junitxml=$XML_LOG_DIR/pytest_test_float8_blockwise_scaling_exact.xml $TE_PATH/tests/pytorch/test_float8_blockwise_scaling_exact.py || test_fail "test_float8_blockwise_scaling_exact.py"
 python3 -m pytest --tb=auto --junitxml="$XML_LOG_DIR/pytest_test_ep_block128.xml" \
+    "$TE_PATH/tests/pytorch/test_ep_scale_layout_validation.py" \
     "$TE_PATH/tests/pytorch/test_ep_block128_producer.py" \
     "$TE_PATH/tests/pytorch/test_ep_block128_contract.py" \
     "$TE_PATH/tests/pytorch/test_ep_block128_partial_group.py" \

@@ -917,6 +917,7 @@ void group_requantize(const GroupedTensor &input, GroupedTensor *output, Tensor 
 }  // namespace mxfp8
 }  // namespace dispatch
 }  // namespace transformer_engine
+
 void nvte_group_requantize(const NVTEGroupedTensor input, NVTEGroupedTensor output,
                            NVTETensor dequantized, NVTETensor workspace,
                            const NVTEQuantizationConfig quant_config, cudaStream_t stream) {
@@ -925,10 +926,12 @@ void nvte_group_requantize(const NVTEGroupedTensor input, NVTEGroupedTensor outp
   const GroupedTensor *const input_cu = convertNVTEGroupedTensorCheck(input);
   GroupedTensor *const output_cu = convertNVTEGroupedTensorCheck(output);
   if (input_cu->scaling_mode == NVTE_BLOCK_SCALING_1D) {
-    requantize::group_requantize_block_scaling(
-        *input_cu, output_cu,
-        dequantized != nullptr ? convertNVTETensorCheck(dequantized) : nullptr,
-        reinterpret_cast<const QuantizationConfig *>(quant_config), stream);
+    query_workspace_or_launch_kernel(convertNVTETensor(workspace), 0, 1, [&](Tensor *) {
+      requantize::group_requantize_block_scaling(
+          *input_cu, output_cu,
+          dequantized != nullptr ? convertNVTETensorCheck(dequantized) : nullptr,
+          reinterpret_cast<const QuantizationConfig *>(quant_config), stream);
+    });
     return;
   }
   dispatch::mxfp8::group_requantize(

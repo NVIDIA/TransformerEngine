@@ -24,12 +24,11 @@ struct Block128Contract {
   TensorWrapper dequantized;
 
   explicit Block128Contract(size_t rows = 0)
-      : input(0, std::vector<size_t>{rows, 128}, NVTE_BLOCK_SCALING_1D),
-        output(0, std::vector<size_t>{rows, 128}, NVTE_BLOCK_SCALING_1D) {
+      : input(1, std::vector<size_t>{rows, 128}, NVTE_BLOCK_SCALING_1D),
+        output(1, std::vector<size_t>{rows, 128}, NVTE_BLOCK_SCALING_1D) {
     input.set_rowwise_data(nullptr, DType::kFloat8E4M3, std::vector<size_t>{rows * 128});
     input.set_rowwise_scale_inv(nullptr, DType::kFloat32, std::vector<size_t>{rows});
     input.set_with_gemm_swizzled_scales(true);
-    input.set_tensor_offsets(nullptr, DType::kInt64, std::vector<size_t>{1});
     output.set_rowwise_scale_inv(nullptr, DType::kFloat32, std::vector<size_t>{rows});
     dequantized.set_rowwise_data(nullptr, DType::kBFloat16, std::vector<size_t>{rows, 128});
   }
@@ -50,10 +49,25 @@ void expect_error(Block128Contract& tensors, const char* message) {
 }
 
 TEST(Block128GroupRequantizeContract, EmptyWorkDoesNotRequireStorage) {
-  for (size_t capacity : {0, 128}) {
-    Block128Contract tensors(capacity);
-    EXPECT_NO_THROW(tensors.run());
-  }
+  Block128Contract tensors;
+  EXPECT_NO_THROW(tensors.run());
+}
+
+TEST(Block128GroupRequantizeContract, WorkspaceQueryDoesNotExecute) {
+  Block128Contract tensors;
+  TensorWrapper workspace;
+  nvte_group_requantize(tensors.input.data(), tensors.output.data(), tensors.dequantized.data(),
+                        workspace.data(), nullptr, nullptr);
+  EXPECT_EQ(workspace.dtype(), DType::kByte);
+  ASSERT_EQ(workspace.shape().ndim, 1);
+  EXPECT_EQ(workspace.shape().data[0], 1);
+  EXPECT_FALSE(tensors.output.get_with_gemm_swizzled_scales());
+
+  uint8_t scratch = 0;
+  workspace.set_rowwise_data(&scratch, DType::kByte, std::vector<size_t>{1});
+  nvte_group_requantize(tensors.input.data(), tensors.output.data(), tensors.dequantized.data(),
+                        workspace.data(), nullptr, nullptr);
+  EXPECT_TRUE(tensors.output.get_with_gemm_swizzled_scales());
 }
 
 TEST(Block128GroupRequantizeContract, ValidatesScaleCapacityBeforeEmptyReturn) {
@@ -64,9 +78,7 @@ TEST(Block128GroupRequantizeContract, ValidatesScaleCapacityBeforeEmptyReturn) {
 
 TEST(Block128GroupRequantizeContract, ValidatesOffsetsMetadataBeforeEmptyReturn) {
   Block128Contract tensors;
-  tensors.input.set_tensor_offsets(nullptr, DType::kInt32, std::vector<size_t>{1});
-  expect_error(tensors, "int64 tensor offsets");
-  tensors.input.set_tensor_offsets(nullptr, DType::kInt64, std::vector<size_t>{0});
+  tensors.input.set_tensor_offsets(nullptr, DType::kInt64, std::vector<size_t>{1});
   expect_error(tensors, "num_tensors + 1 offsets");
 }
 
