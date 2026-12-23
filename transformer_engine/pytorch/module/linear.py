@@ -1594,11 +1594,8 @@ def _linear_backward_impl(args: LinearBwdArgs) -> Tuple[Union[torch.Tensor, None
             if is_dist_weight:
                 # Distributed weight (e.g. GTP): accumulation happens downstream in finalize.
                 accumulate_wgrad_into_param_main_grad = False
-            elif bwd_args.is_first_microbatch is not None:
-                accumulate_wgrad_into_param_main_grad = (
-                    bwd_args.fuse_wgrad_accumulation and not bwd_args.is_first_microbatch
-                )
             else:
+                # Always add into main_grad: its owner sets it to zero at the start of each step.
                 accumulate_wgrad_into_param_main_grad = bwd_args.fuse_wgrad_accumulation
 
             # Output buffer for overlapping FP8 grad input
@@ -2000,6 +1997,8 @@ class Linear(TransformerEngineBaseModule):
                              size to accumulate gradients in. This argument along with
                              weight tensor having attribute 'overwrite_main_grad' set to True
                              will overwrite ``main_grad`` instead of accumulating.
+                             Otherwise the weight gradient is always added into ``main_grad``.
+                             The caller must set ``main_grad`` to zero at the start of each step.
     return_bias : bool, default = False
                  when set to ``True``, this module will not apply the additive bias itself, but
                  instead return the bias value during the forward pass together with the
@@ -2366,9 +2365,6 @@ class Linear(TransformerEngineBaseModule):
                                ``quantized_model_init``) with MXFP8 or NVFP4 scales, it allows
                                caching of the GEMM-swizzled scales. After such weights are
                                updated in place, the next call must pass ``True``.
-                             * it also allows skipping gradient accumulation during the
-                               first microbatch (since it is the first gradient being
-                               produced)
 
                              Under ``torch.compile``, the FP8 weight cache is replaced on
                              the first microbatch and reused on subsequent microbatches.

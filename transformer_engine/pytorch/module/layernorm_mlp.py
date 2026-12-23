@@ -1424,12 +1424,8 @@ def _layernorm_mlp_backward_impl(
             ln_out_total = ln_out
 
         # Check whether to output wgrad GEMM directly into main grad
-        if args.is_first_microbatch is not None:
-            accumulate_wgrad_into_param_main_grad = (
-                args.fuse_wgrad_accumulation and not args.is_first_microbatch
-            )
-        else:
-            accumulate_wgrad_into_param_main_grad = args.fuse_wgrad_accumulation
+        # Always add into main_grad: its owner sets it to zero at the start of each step.
+        accumulate_wgrad_into_param_main_grad = args.fuse_wgrad_accumulation
 
         # --------------------------------------------------
         # FC2 DGRAD
@@ -2663,6 +2659,8 @@ class LayerNormMLP(TransformerEngineBaseModule):
                              size to accumulate gradients in. This argument along with
                              weight tensor having attribute ``'overwrite_main_grad'`` set to True
                              will overwrite ``main_grad`` instead of accumulating.
+                             Otherwise the weight gradient is always added into ``main_grad``.
+                             The caller must set ``main_grad`` to zero at the start of each step.
     return_bias : bool, default = False
                  when set to ``True``, this module will not apply the additive bias for FC2, but
                  instead return the bias value during the forward pass together with the
@@ -3034,9 +3032,6 @@ class LayerNormMLP(TransformerEngineBaseModule):
                                ``quantized_model_init``) with MXFP8 or NVFP4 scales, it allows
                                caching of the GEMM-swizzled scales. After such weights are
                                updated in place, the next call must pass ``True``.
-                             * it also allows skipping gradient accumulation during the
-                               first microbatch (since it is the first gradient being
-                               produced)
 
                              With ``torch.compile`` and ``mode="reduce-overhead"``, call
                              ``torch.compiler.cudagraph_mark_step_begin()`` once before

@@ -661,11 +661,8 @@ def _grouped_linear_backward_impl(
 
     if is_dist_weight:
         accumulate_wgrad_into_param_main_grad = False
-    elif args.is_first_microbatch is not None:
-        accumulate_wgrad_into_param_main_grad = (
-            args.fuse_wgrad_accumulation and not args.is_first_microbatch
-        )
     else:
+        # Always add into main_grad: its owner sets it to zero at the start of each step.
         accumulate_wgrad_into_param_main_grad = args.fuse_wgrad_accumulation
 
     if is_dist_weight:
@@ -1235,11 +1232,8 @@ def _grouped_linear_graph_safe_backward(
 
     if is_dist_weight:
         accumulate_wgrad_into_param_main_grad = False
-    elif args.is_first_microbatch is not None:
-        accumulate_wgrad_into_param_main_grad = (
-            args.fuse_wgrad_accumulation and not args.is_first_microbatch
-        )
     else:
+        # Always add into main_grad: its owner sets it to zero at the start of each step.
         accumulate_wgrad_into_param_main_grad = args.fuse_wgrad_accumulation
 
     if args.weights_requires_grad:
@@ -1764,6 +1758,8 @@ class GroupedLinear(TransformerEngineBaseModule):
                              size to accumulate gradients in. This argument along with
                              weight tensor having attribute 'overwrite_main_grad' set to True
                              will overwrite ``main_grad`` instead of accumulating.
+                             Otherwise the weight gradient is always added into ``main_grad``.
+                             The caller must set ``main_grad`` to zero at the start of each step.
     return_bias : bool, default = False
                  when set to ``True``, this module will not apply the additive bias itself, but
                  instead return the bias value during the forward pass together with the
@@ -2376,9 +2372,7 @@ class GroupedLinear(TransformerEngineBaseModule):
                                ``quantized_model_init``) with MXFP8 or NVFP4 scales, it allows
                                caching of the GEMM-swizzled scales. After such weights are
                                updated in place, the next call must pass ``True``.
-                             * it also allows skipping gradient accumulation during the
-                               first microbatch (since it is the first gradient being
-                               produced)
+
         out : torch.Tensor, default = None
              Optional preallocated buffer for the forward output; the returned tensor
              aliases it with no copy. Must be a 2D, contiguous, non-grad tensor of shape
