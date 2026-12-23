@@ -1224,16 +1224,16 @@ def test_trt_integration(fp8_recipe: recipe.Recipe):
             text=True,
             check=False,
         )
-        # Fusing FP32 bias into MXFP8 GEMM can fail tactic selection on SM120.
+        # Fusing FP32 bias into MXFP8 GEMM can fail tactic selection on SM120 and SM121.
         # Match the builder error until we have more info from TensorRT
         if (
             build.returncode != 0
             and isinstance(fp8_recipe, recipe.MXFP8BlockScaling)
-            and torch.cuda.get_device_capability() == (12, 0)
+            and torch.cuda.get_device_capability() in {(12, 0), (12, 1)}
             and "Autotuner: no tactics to implement operation" in build.stderr
             and "node_mxfp8_dequantize" in build.stderr
         ):
-            pytest.xfail("TensorRT has no tactic for the MXFP8 GEMM on SM120")
+            pytest.xfail("TensorRT has no tactic for the MXFP8 GEMM on SM120 or SM121")
         assert build.returncode == 0, build.stdout + build.stderr
 
         # Run TRT engine
