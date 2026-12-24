@@ -46,6 +46,7 @@ struct EpBootstrapParams {
   int combine_bwd_num_sms = 0;
   int shuffle_num_sms = 0;
   int preprocess_num_sms = 0;
+  int shuffle_bwd_num_sms = 0;
   NVTEDType max_token_dtype = kNVTEBFloat16;
   bool drop_on_overflow = false;
   bool deterministic = true;
@@ -72,7 +73,8 @@ static NVTEEpGroupConfig MakeEpGroupConfig(const EpBootstrapParams& p) {
                            .dispatch_bwd_num_sms = p.dispatch_bwd_num_sms,
                            .combine_bwd_num_sms = p.combine_bwd_num_sms,
                            .shuffle_num_sms = p.shuffle_num_sms,
-                           .preprocess_num_sms = p.preprocess_num_sms};
+                           .preprocess_num_sms = p.preprocess_num_sms,
+                           .shuffle_bwd_num_sms = p.shuffle_bwd_num_sms};
 }
 
 class EpResources {
@@ -208,7 +210,7 @@ void SetEpBootstrapParams(pybind11::bytes unique_id_bytes_obj, int ep_size, int 
                           bool borrowed_comm, bool deterministic, int num_topk,
                           int dispatch_fwd_num_sms, int combine_fwd_num_sms,
                           int dispatch_bwd_num_sms, int combine_bwd_num_sms, int shuffle_num_sms,
-                          int preprocess_num_sms) {
+                          int preprocess_num_sms, int shuffle_bwd_num_sms) {
   std::string uid_str = unique_id_bytes_obj;
   NVTE_CHECK(static_cast<int>(uid_str.size()) >= 128,
              "unique_id_bytes must be at least 128 bytes (ncclUniqueId size).");
@@ -236,6 +238,7 @@ void SetEpBootstrapParams(pybind11::bytes unique_id_bytes_obj, int ep_size, int 
     g_ep_params.combine_bwd_num_sms = combine_bwd_num_sms;
     g_ep_params.shuffle_num_sms = shuffle_num_sms;
     g_ep_params.preprocess_num_sms = preprocess_num_sms;
+    g_ep_params.shuffle_bwd_num_sms = shuffle_bwd_num_sms;
     g_ep_params.max_token_dtype = static_cast<NVTEDType>(max_token_dtype);
     g_ep_params.drop_on_overflow = drop_on_overflow;
     g_ep_params.borrowed_comm = borrowed_comm;
