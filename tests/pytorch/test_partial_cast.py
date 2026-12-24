@@ -286,3 +286,346 @@ def test_mxfp8_partial_cast_requires_columnwise_scales():
         tex.mxfp8_scaling_partial_cast(
             inp, row, col, scales, scales.flatten()[:0].view(0, 0), 64, 64, 31
         )
+
+
+def _nvfp4_transpose_reference(
+    rowwise_data: torch.Tensor, rowwise_scale: torch.Tensor, M: int, K: int
+):
+    """Independent reference for packed NVFP4 2D data and scale transpose."""
+    lo = rowwise_data & 0x0F
+    hi = (rowwise_data >> 4) & 0x0F
+    unpacked = torch.stack([lo, hi], dim=-1).reshape(M, K)
+    transposed = unpacked.T.contiguous()
+    expected_data = (transposed[:, 0::2] | (transposed[:, 1::2] << 4)).contiguous()
+
+    m_tiles = (M + 15) // 16
+    k_tiles = (K + 15) // 16
+    k_padded = ((K + 127) // 128) * 128
+    m_stride = ((m_tiles + 3) // 4) * 4
+    expected_scale = torch.zeros(
+        (k_padded, m_stride), dtype=torch.uint8, device=rowwise_scale.device
+    )
+    tile_scales = rowwise_scale[: m_tiles * 16 : 16, :k_tiles]  # [m_tiles, k_tiles]
+    expanded = tile_scales.T.repeat_interleave(16, dim=0)  # [k_tiles * 16, m_tiles]
+    expected_scale[: expanded.shape[0], :m_tiles] = expanded
+    return expected_data, expected_scale
+
+
+@pytest.mark.skipif(not te.is_nvfp4_available(), reason="NVFP4 requires supported GPU and toolkit")
+def test_nvfp4_2d_multi_tensor_global_amax_and_fused_scale():
+    """Verify multi-CTA vectorized global_amax and vec4/scalar fused_scale across boundary cases."""
+    torch.manual_seed(2026)
+
+    # Exceed kMaxGlobalAmaxTensors (128) and include >65536-element tensors (multi-CTA path),
+    # all-zero tensors, odd lengths, and misaligned float slices.
+    backing = torch.rand(64, dtype=torch.float32, device="cuda") * 5.0
+    block_amaxes = [
+        torch.rand(512, 300, dtype=torch.float32, device="cuda") * 3.0,  # 153,600 (multi-CTA)
+        torch.zeros(512, 300, dtype=torch.float32, device="cuda"),  # multi-CTA all-zero
+        torch.rand(1024, 256, dtype=torch.float32, device="cuda") * 7.0,  # 262,144 (multi-CTA)
+        torch.zeros(16, 16, dtype=torch.float32, device="cuda"),  # single-CTA all-zero
+        backing[1:18].view(1, 17),  # 1-float misaligned, odd length
+        backing[2:25].view(1, 23),  # 2-float misaligned
+        backing[3:10].view(1, 7),  # 3-float misaligned
+    ]
+    # Place clear outliers in the middle and tail of the multi-CTA buffers.
+    block_amaxes[0][255, 299] = 42.5
+    block_amaxes[2][1023, 255] = 99.25
+    for i in range(130):
+        tr = 1 + (i % 7)
+        tc = 1 + ((i * 3) % 13)
+        block_amaxes.append(torch.rand(tr, tc, dtype=torch.float32, device="cuda") * (i + 1))
+
+    # Pre-poison outputs to ensure stale values are overwritten even for multi-CTA/all-zero cases.
+    global_amaxes = [
+        torch.full((1,), 9999.0, dtype=torch.float32, device="cuda") for _ in block_amaxes
+    ]
+    tex.nvfp4_2d_multi_tensor_global_amax(block_amaxes, global_amaxes)
+    for idx, (ba, ga) in enumerate(zip(block_amaxes, global_amaxes)):
+        expected = ba.amax().reshape(1)
+        torch.testing.assert_close(
+            ga, expected, rtol=0, atol=0, msg=f"global_amax mismatch at {idx}"
+        )
+
+    # Test fused_scale across >64 tensors covering vec16 (stride%16==0, full & partial tile_cols),
+    # vec4 (stride%4==0, partial tile_cols, padded rows), and scalar fallback (stride%4!=0).
+    # Include enough large tensors in the first batch to exceed the SM-occupancy threshold so
+    # vec_mode == 2 (vec16) is exercised alongside the second small batch (vec_mode == 1 fallback).
+    scale_cases = [
+        (512, 512, 8192, 512),  # large vec16 full
+        (512, 502, 8192, 512),  # large vec16 with tile_cols < scale_stride
+        (512, 512, 8192, 512),
+        (512, 506, 8192, 512),
+        (512, 512, 8192, 512),
+        (512, 499, 8192, 512),
+        (512, 512, 8192, 512),
+        (512, 500, 8192, 512),
+    ] + [
+        (3, 6, 128, 8),  # vec4 with tile_cols=6 < scale_stride=8 and padded rows
+        (16, 32, 256, 32),  # vec16 interior (demoted to vec4 in small second batch)
+        (16, 22, 256, 32),  # vec16 with tile_cols=22 < scale_stride=32
+        (8, 48, 256, 48),  # vec16 multi-group
+        (3, 5, 128, 5),  # scalar fallback (scale_stride % 4 != 0)
+        (2, 3, 64, 3),  # scalar fallback with rows_padded < 128
+        (4, 1, 128, 4),  # vec4 with 1 valid col, 3 zero-padded cols
+    ] * 10  # 78 tensors > kMaxScaleTensors (64)
+    ba_list, ga_list, ts_list, ta_list = [], [], [], []
+    ref_ts_list, ref_ta_list = [], []
+    for idx, (tr, tc, rp, stride) in enumerate(scale_cases):
+        ba = torch.rand(tr, tc, dtype=torch.float32, device="cuda") * (0.5 + idx)
+        if idx % 7 == 0:
+            ba.zero_()
+        ga = ba.amax().reshape(1)
+        ts = torch.full((rp, stride), 0xA5, dtype=torch.uint8, device="cuda")
+        ta = torch.full((1,), -1.0, dtype=torch.float32, device="cuda")
+        ref_ts = torch.full((rp, stride), 0xA5, dtype=torch.uint8, device="cuda")
+        ref_ta = torch.full((1,), -1.0, dtype=torch.float32, device="cuda")
+        tex.nvfp4_fused_scale(ba, ga, ref_ts, ref_ta, tr, tc, rp, 16, te.DType.kFloat8E4M3)
+        ba_list.append(ba)
+        ga_list.append(ga)
+        ts_list.append(ts)
+        ta_list.append(ta)
+        ref_ts_list.append(ref_ts)
+        ref_ta_list.append(ref_ta)
+
+    tex.nvfp4_2d_multi_tensor_fused_scale(
+        ba_list, ga_list, ts_list, ta_list, 16, te.DType.kFloat8E4M3
+    )
+    for idx, (ts, ta, rts, rta) in enumerate(zip(ts_list, ta_list, ref_ts_list, ref_ta_list)):
+        torch.testing.assert_close(ts, rts, rtol=0, atol=0, msg=f"fused_scale mismatch at {idx}")
+        torch.testing.assert_close(ta, rta, rtol=0, atol=0, msg=f"target_amax mismatch at {idx}")
+
+
+@pytest.mark.skipif(not te.is_nvfp4_available(), reason="NVFP4 requires supported GPU and toolkit")
+def test_nvfp4_2d_multi_tensor_transpose():
+    """Verify fused 32-bit multi-tensor NVFP4 2D transpose (data, scales, amax, fallback, graph)."""
+    torch.manual_seed(2027)
+
+    # Mix large interior/boundary shapes, vec16/vec4 scale strides crossing 128x32 scale CTA
+    # boundaries, K_padded > K shapes, and M%8!=0 / K%8!=0 fallback shapes; >64 tensors total to
+    # span multiple data and scale transpose launches.
+    shapes = [
+        (256, 512),
+        (512, 256),
+        (3072, 1024),
+        (2560, 2048),  # 160x128 scale tiles (crosses 128x32 scale CTA boundary, vec16)
+        (2112, 1024),  # 132x64 scale tiles (scale_out_stride=132: vec4, not vec16)
+        (272, 288),  # multi-256-tile boundary with M%32 != 0, K%32 != 0
+        (136, 152),  # M%8==0, K%8==0, not multiple of 16
+        (48, 64),  # K_padded (128) > K (64)
+        (40, 96),  # non-multiple-of-16 M and K_padded > K
+        (16, 16),
+        (12, 20),  # fallback path (M%8 != 0, K%8 != 0)
+        (36, 28),  # fallback path
+        (128, 128),
+    ] * 6  # 78 tensors > kMaxScaleTransposeTensors (64)
+
+    row_data, col_data = [], []
+    row_scale, col_scale = [], []
+    amax_row, amax_col = [], []
+    M_list, K_list = [], []
+    for idx, (M, K) in enumerate(shapes):
+        rd = torch.randint(0, 256, (M, K // 2), dtype=torch.uint8, device="cuda")
+        cd = torch.full((K, M // 2), 0x5A, dtype=torch.uint8, device="cuda")
+        m_tiles = (M + 15) // 16
+        k_tiles = (K + 15) // 16
+        m_padded = ((M + 127) // 128) * 128
+        k_padded = ((K + 127) // 128) * 128
+        k_stride = ((k_tiles + 3) // 4) * 4
+        m_stride = ((m_tiles + 3) // 4) * 4
+        tile_vals = torch.randint(1, 255, (m_tiles, k_tiles), dtype=torch.uint8, device="cuda")
+        rs = torch.zeros((m_padded, k_stride), dtype=torch.uint8, device="cuda")
+        rs[: m_tiles * 16, :k_tiles] = tile_vals.repeat_interleave(16, dim=0)
+        cs = torch.full((k_padded, m_stride), 0xA5, dtype=torch.uint8, device="cuda")
+        row_data.append(rd)
+        col_data.append(cd)
+        row_scale.append(rs)
+        col_scale.append(cs)
+        M_list.append(M)
+        K_list.append(K)
+        if idx % 5 == 0:
+            amax_row.append(None)
+            amax_col.append(None)
+        else:
+            amax_row.append(torch.tensor([float(idx) + 0.25], dtype=torch.float32, device="cuda"))
+            amax_col.append(torch.full((1,), -99.0, dtype=torch.float32, device="cuda"))
+
+    # 1. Fused multi-tensor call with optional amaxes (including mixed None entries).
+    tex.nvfp4_2d_multi_tensor_transpose(
+        row_data, col_data, row_scale, col_scale, M_list, K_list, amax_row, amax_col
+    )
+    for idx, (rd, cd, rs, cs, ar, ac, M, K) in enumerate(
+        zip(row_data, col_data, row_scale, col_scale, amax_row, amax_col, M_list, K_list)
+    ):
+        exp_data, exp_scale = _nvfp4_transpose_reference(rd, rs, M, K)
+        m_tiles = (M + 15) // 16
+        torch.testing.assert_close(
+            cd, exp_data, rtol=0, atol=0, msg=f"data mismatch at {idx} ({M}x{K})"
+        )
+        torch.testing.assert_close(
+            cs[:, :m_tiles],
+            exp_scale[:, :m_tiles],
+            rtol=0,
+            atol=0,
+            msg=f"scale mismatch at {idx} ({M}x{K})",
+        )
+        if ar is not None:
+            torch.testing.assert_close(ac, ar, rtol=0, atol=0, msg=f"amax mismatch at {idx}")
+
+    # 2. Backward-compatible 6-argument call without amax lists.
+    for cd, cs in zip(col_data, col_scale):
+        cd.fill_(0x3C)
+        cs.fill_(0xC3)
+    tex.nvfp4_2d_multi_tensor_transpose(row_data, col_data, row_scale, col_scale, M_list, K_list)
+    for idx, (rd, cd, rs, cs, M, K) in enumerate(
+        zip(row_data, col_data, row_scale, col_scale, M_list, K_list)
+    ):
+        exp_data, exp_scale = _nvfp4_transpose_reference(rd, rs, M, K)
+        m_tiles = (M + 15) // 16
+        torch.testing.assert_close(cd, exp_data, rtol=0, atol=0)
+        torch.testing.assert_close(cs[:, :m_tiles], exp_scale[:, :m_tiles], rtol=0, atol=0)
+
+    # 3. CUDA graph capture and replay with in-place updates.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        tex.nvfp4_2d_multi_tensor_transpose(
+            row_data, col_data, row_scale, col_scale, M_list, K_list, amax_row, amax_col
+        )
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        tex.nvfp4_2d_multi_tensor_transpose(
+            row_data, col_data, row_scale, col_scale, M_list, K_list, amax_row, amax_col
+        )
+
+    for idx, (rd, rs, ar, M, K) in enumerate(zip(row_data, row_scale, amax_row, M_list, K_list)):
+        rd.random_(0, 256)
+        m_tiles = (M + 15) // 16
+        k_tiles = (K + 15) // 16
+        tile_vals = torch.randint(1, 255, (m_tiles, k_tiles), dtype=torch.uint8, device="cuda")
+        rs[: m_tiles * 16, :k_tiles] = tile_vals.repeat_interleave(16, dim=0)
+        if ar is not None:
+            ar.fill_(float(idx) + 10.5)
+    graph.replay()
+    torch.cuda.synchronize()
+    for idx, (rd, cd, rs, cs, ar, ac, M, K) in enumerate(
+        zip(row_data, col_data, row_scale, col_scale, amax_row, amax_col, M_list, K_list)
+    ):
+        exp_data, exp_scale = _nvfp4_transpose_reference(rd, rs, M, K)
+        m_tiles = (M + 15) // 16
+        torch.testing.assert_close(cd, exp_data, rtol=0, atol=0)
+        torch.testing.assert_close(cs[:, :m_tiles], exp_scale[:, :m_tiles], rtol=0, atol=0)
+        if ar is not None:
+            torch.testing.assert_close(ac, ar, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not te.is_nvfp4_available(), reason="NVFP4 requires supported GPU and toolkit")
+@pytest.mark.parametrize(
+    "inp_dtype,cast_dtype,ref_dtype",
+    [
+        (torch.float32, te.DType.kBFloat16, torch.bfloat16),
+        (torch.bfloat16, te.DType.kBFloat16, torch.bfloat16),
+    ],
+)
+def test_nvfp4_2d_multi_tensor_partial_amax_and_cast_large_batch(inp_dtype, cast_dtype, ref_dtype):
+    """Verify multi-launch partial_amax (>64) and partial_cast (>48) against per-tensor refs."""
+    torch.manual_seed(2028)
+
+    # 16 shard patterns repeated 5x = 80 same-dtype shards (> kMaxAmaxTensors=64 and
+    # > kMaxCastTensors=48), placing empty shards at launch boundaries (0, 48, 64) and
+    # mixing cut tiles, odd shard lengths, non-multiple-of-16 shapes, and misaligned offsets
+    # across both the first and second launches of each kernel.
+    shard_specs = [
+        (32, 32, 0, 0),  # empty shard (hits indices 0, 48, 64)
+        (32, 32, 0, 1024),  # full matrix, vec load + vec4 store
+        (48, 32, 10, 700),  # cut tiles at start and end
+        (64, 48, 48 * 17 + 6, 48 * 18 - 4),  # first_tile_row=1, cut + interior full tiles
+        (32, 48, 48 * 16 + 2, 48 * 15 - 3),  # odd length, first_tile_row=1, cut tiles
+        (20, 20, 4, 300),  # non-multiple-of-16 H & W (w%4==0, w%8!=0)
+        (25, 18, 2, 220),  # odd H, w%4!=0 (scalar load & store)
+        (48, 32, 16, 0),  # empty shard with non-zero even start_offset
+        (64, 64, 64 * 32, 64 * 32),  # exact tile-row boundary, first_tile_row=2
+        (48, 32, 32 * 16 + 8, 24),  # tiny shard within one cut tile row
+        (32, 32, 2, 1020),  # misaligned start_offset=2 (out_base % 4 != 0)
+        (36, 24, 24 * 16 + 4, 24 * 18 - 5),  # non-multiple-of-16 H & W, odd length
+        (16, 16, 6, 10),  # single tile cut on both ends
+        (40, 32, 32 * 33 + 12, 32 * 6 - 10),  # tail shard ending at non-multiple-of-16 H edge
+        (32, 36, 36 * 15 + 14, 36 * 16 + 10),  # w%4==0, w%8!=0 crossing tile-row boundary
+        (64, 32, 32 * 31 + 14, 32 * 17 + 3),  # odd length at launch-0 tail (indices 47, 63)
+    ] * 5  # 80 shards
+
+    inp_list = []
+    amax_list, ref_amax_list = [], []
+    out_list, ref_out_list = [], []
+    scale_list, global_scale_list = [], []
+    h_list, w_list, start_list = [], [], []
+
+    for idx, (h, w, start, length) in enumerate(shard_specs):
+        inp = torch.randn(length, dtype=inp_dtype, device="cuda") * (0.5 + (idx % 7))
+        ref_inp = inp.to(ref_dtype)
+        tile_rows = (h + 15) // 16
+        tile_cols = (w + 15) // 16
+        amax = torch.zeros((tile_rows, tile_cols), dtype=torch.float32, device="cuda")
+        ref_amax = torch.zeros((tile_rows, tile_cols), dtype=torch.float32, device="cuda")
+        tex.nvfp4_2d_compute_partial_amax(ref_inp, ref_amax, h, w, start, 16)
+
+        rows_padded = ((h + 127) // 128) * 128
+        scale_stride = ((tile_cols + 3) // 4) * 4 if idx % 3 != 0 else tile_cols
+        tile_scales = torch.randint(
+            1, 120, (tile_rows, tile_cols), dtype=torch.uint8, device="cuda"
+        )
+        if idx % 11 == 0:
+            tile_scales[0, 0] = 0
+        scales = torch.zeros((rows_padded, scale_stride), dtype=torch.uint8, device="cuda")
+        scales[: tile_rows * 16, :tile_cols] = tile_scales.repeat_interleave(16, dim=0)
+        global_scale = torch.tensor([1.0 + 0.25 * (idx % 5)], dtype=torch.float32, device="cuda")
+
+        packed_bytes = (length + 1) // 2
+        out = torch.full((packed_bytes,), 0x5A, dtype=torch.uint8, device="cuda")
+        ref_out = torch.full((packed_bytes,), 0x5A, dtype=torch.uint8, device="cuda")
+        tex.nvfp4_2d_partial_cast(ref_inp, ref_out, scales, global_scale, h, w, start, 16)
+
+        inp_list.append(inp)
+        amax_list.append(amax)
+        ref_amax_list.append(ref_amax)
+        out_list.append(out)
+        ref_out_list.append(ref_out)
+        scale_list.append(scales)
+        global_scale_list.append(global_scale)
+        h_list.append(h)
+        w_list.append(w)
+        start_list.append(start)
+
+    tex.nvfp4_2d_multi_tensor_partial_amax(
+        inp_list, amax_list, h_list, w_list, start_list, 16, cast_dtype
+    )
+    for idx, (amax, ref_amax) in enumerate(zip(amax_list, ref_amax_list)):
+        torch.testing.assert_close(
+            amax,
+            ref_amax,
+            rtol=0,
+            atol=0,
+            msg=f"partial_amax mismatch at shard {idx} {shard_specs[idx]}",
+        )
+
+    tex.nvfp4_2d_multi_tensor_partial_cast(
+        inp_list,
+        out_list,
+        scale_list,
+        global_scale_list,
+        h_list,
+        w_list,
+        start_list,
+        16,
+        cast_dtype,
+    )
+    for idx, (out, ref_out) in enumerate(zip(out_list, ref_out_list)):
+        torch.testing.assert_close(
+            out,
+            ref_out,
+            rtol=0,
+            atol=0,
+            msg=f"partial_cast mismatch at shard {idx} {shard_specs[idx]}",
+        )
