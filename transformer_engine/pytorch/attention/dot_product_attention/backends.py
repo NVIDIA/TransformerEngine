@@ -54,8 +54,13 @@ from transformer_engine.pytorch.cpp_extensions.fused_attn import (
     fused_attn_fwd,
     fused_attn_bwd,
 )
+from transformer_engine.pytorch.module._common import check_fp8_reduce_and_update
 from transformer_engine.pytorch.quantization import get_fp8_torch_dtype, FP8GlobalStateManager
-from transformer_engine.pytorch.distributed import get_distributed_world_size
+from transformer_engine.pytorch.distributed import (
+    get_distributed_world_size,
+    in_fp8_activation_recompute_phase,
+    is_fp8_activation_recompute_enabled,
+)
 from transformer_engine.pytorch.attention.custom_ops import (
     convert_bshd_to_thd,
     convert_thd_to_bshd,
@@ -363,9 +368,21 @@ class FP8EmulationFunc(torch.autograd.Function):
                 tensors = (tensor1, tensor2, tensor3)
         else:
             tensors = (tensor1, tensor2, tensor3)
-        ctx.quantizer = quantizer
-        ctx.quantizer_name = quantizer_name
-        ctx.qkv_layout = qkv_layout
+        if ctx is not None:
+            ctx.quantizer = quantizer
+            ctx.quantizer_name = quantizer_name
+            ctx.qkv_layout = qkv_layout
+            ctx.reduce_and_update_bwd_fp8_tensors = bool(
+                quantizer_name == "QKV_quantizer"
+                and any(t is not None and t.requires_grad for t in (tensor1, tensor2, tensor3))
+                and check_fp8_reduce_and_update()
+            )
+        elif (
+            quantizer_name == "QKV_quantizer"
+            and is_fp8_activation_recompute_enabled()
+            and not in_fp8_activation_recompute_phase()
+        ):
+            FP8GlobalStateManager.is_first_fp8_module()
         return tensors[0], tensors[1], tensors[2]
 
     @staticmethod
@@ -396,6 +413,8 @@ class FP8EmulationFunc(torch.autograd.Function):
                 tensors = [x.permute(2, 0, 1, 3).contiguous() for x in tensors]
         else:
             tensors = grad1, grad2, grad3
+        if ctx.reduce_and_update_bwd_fp8_tensors and not is_graph_capturing():
+            FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)
         return tensors[0], tensors[1], tensors[2], None, None, None
 
     @staticmethod
@@ -654,6 +673,13 @@ class UnfusedDotProductAttention(torch.nn.Module):
         if apply_qk_layer_scaling:
             scale /= self.layer_number
 
+        is_grad_enabled = torch.is_grad_enabled()
+
+        def _emulate_fp8(first, second, third, quant, qname, layout):
+            if is_grad_enabled:
+                return FP8EmulationFunc.apply(first, second, third, quant, qname, layout)
+            return FP8EmulationFunc.forward(None, first, second, third, quant, qname, layout)
+
         if fp8:
             # get fp8 recipe for DPA
             fp8_recipe = FP8GlobalStateManager.get_fp8_recipe()
@@ -686,7 +712,7 @@ class UnfusedDotProductAttention(torch.nn.Module):
 
             # q, k, v are in sbhd after previous reshaping
             # quantize and dequantize QKV to emulate FP8
-            query_layer, key_layer, value_layer = FP8EmulationFunc.apply(
+            query_layer, key_layer, value_layer = _emulate_fp8(
                 query_layer,
                 key_layer,
                 value_layer,
@@ -695,7 +721,7 @@ class UnfusedDotProductAttention(torch.nn.Module):
                 "sbhd_sbhd_sbhd",
             )
             # quantize and dequantize dQKV to emulate FP8
-            query_layer, key_layer, value_layer = FP8EmulationFunc.apply(
+            query_layer, key_layer, value_layer = _emulate_fp8(
                 query_layer,
                 key_layer,
                 value_layer,
@@ -771,7 +797,7 @@ class UnfusedDotProductAttention(torch.nn.Module):
 
         if fp8:
             # quantize and dequantize dP to emulate FP8
-            matmul_result, *_ = FP8EmulationFunc.apply(
+            matmul_result, *_ = _emulate_fp8(
                 matmul_result, None, None, dP_quantizer, "dP_quantizer", None
             )
 
@@ -846,7 +872,7 @@ class UnfusedDotProductAttention(torch.nn.Module):
 
         if fp8:
             # quantize and dequantize S to emulate FP8
-            attention_probs, *_ = FP8EmulationFunc.apply(
+            attention_probs, *_ = _emulate_fp8(
                 attention_probs, None, None, S_quantizer, "S_quantizer", None
             )
 
@@ -886,11 +912,11 @@ class UnfusedDotProductAttention(torch.nn.Module):
 
         if fp8:
             # quantize and dequantize O to emulate FP8
-            context_layer, *_ = FP8EmulationFunc.apply(
+            context_layer, *_ = _emulate_fp8(
                 context_layer, None, None, O_quantizer, "O_quantizer", None
             )
             # quantize and dequantize dO to emulate FP8
-            context_layer, *_ = FP8EmulationFunc.apply(
+            context_layer, *_ = _emulate_fp8(
                 context_layer, None, None, dO_quantizer, "dO_quantizer", None
             )
 
@@ -1668,6 +1694,7 @@ class FusedAttnBwdArgs:
     dQKV_quantizer: Optional[Any] = None
     dO_quantizer: Optional[Any] = None
     dP_quantizer: Optional[Any] = None
+    reduce_and_update_bwd_fp8_tensors: bool = False
 
     def setup_saved_tensors(self, ctx: torch.autograd.function.FunctionCtx) -> None:
         """Pull saved tensors from ``ctx`` into the fields backward consumes."""
@@ -2419,14 +2446,34 @@ class FusedAttnFunc(torch.autograd.Function):
         fwd_args.attn_bias = attn_bias
         fwd_args.softmax_offset = softmax_offset
         out, max_logit, tensors_to_save_from_forward, ctx_attrs = _fused_attn_forward_impl(fwd_args)
-        bwd_args = FusedAttnBwdArgs()
-        tensors_to_save = _fused_attn_setup_ctx(
-            bwd_args, fwd_args, (out, max_logit), ctx_attrs, tensors_to_save_from_forward
-        )
-        tensors_to_save, tensor_objects = prepare_for_saving(*tensors_to_save)
-        ctx.save_for_backward(*tensors_to_save)
-        ctx.tensor_objects = tensor_objects
-        ctx.backward_objects = bwd_args
+        if ctx is not None:
+            bwd_args = FusedAttnBwdArgs()
+            tensors_to_save = _fused_attn_setup_ctx(
+                bwd_args, fwd_args, (out, max_logit), ctx_attrs, tensors_to_save_from_forward
+            )
+            tensors_to_save, tensor_objects = prepare_for_saving(*tensors_to_save)
+            ctx.save_for_backward(*tensors_to_save)
+            ctx.tensor_objects = tensor_objects
+            ctx.backward_objects = bwd_args
+            if fwd_args.fp8 and any(
+                t is not None and t.requires_grad
+                for t in (
+                    fwd_args.q,
+                    fwd_args.k,
+                    fwd_args.v,
+                    fwd_args.packed_qkv,
+                    fwd_args.packed_kv,
+                    fwd_args.attn_bias,
+                    fwd_args.softmax_offset,
+                )
+            ):
+                bwd_args.reduce_and_update_bwd_fp8_tensors = check_fp8_reduce_and_update()
+        elif (
+            fwd_args.fp8
+            and is_fp8_activation_recompute_enabled()
+            and not in_fp8_activation_recompute_phase()
+        ):
+            FP8GlobalStateManager.is_first_fp8_module()
         if fwd_args.return_max_logit:
             return out, max_logit
         return out
@@ -2437,8 +2484,12 @@ class FusedAttnFunc(torch.autograd.Function):
         bwd_args: FusedAttnBwdArgs = ctx.backward_objects
         bwd_args.grad_output = d_out
         bwd_args.setup_saved_tensors(ctx)
+        reduce_and_update_bwd_fp8_tensors = bwd_args.reduce_and_update_bwd_fp8_tensors
         ctx.backward_objects = None
-        return (*_fused_attn_backward_impl(bwd_args), None)
+        result = (*_fused_attn_backward_impl(bwd_args), None)
+        if reduce_and_update_bwd_fp8_tensors and not is_graph_capturing():
+            FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)
+        return result
 
 
 def _fused_attn_q_shape(args) -> Tuple[int, ...]:
@@ -2948,6 +2999,7 @@ class FusedAttention(torch.nn.Module):
                 bf16_backward=bf16_backward,
                 layer_number=self.layer_number,
             )
+            is_grad_enabled = torch.is_grad_enabled()
             with self.attention_dropout_ctx():
                 if torch.compiler.is_compiling() and _fused_attn_op is not None:
                     if packed_qkv is not None:
@@ -2957,8 +3009,18 @@ class FusedAttention(torch.nn.Module):
                     output = _fused_attn_op(fwd_args)
                     if not self.return_max_logit:
                         output = output[0]
-                else:
+                elif is_grad_enabled:
                     output = FusedAttnFunc.apply(
+                        query_layer,
+                        key_layer,
+                        value_layer,
+                        core_attention_bias,
+                        softmax_offset,
+                        fwd_args,
+                    )
+                else:
+                    output = FusedAttnFunc.forward(
+                        None,
                         query_layer,
                         key_layer,
                         value_layer,

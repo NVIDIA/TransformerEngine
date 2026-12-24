@@ -835,3 +835,46 @@ def test_cp_with_flash_attention_no_load_balance(cp_pool, model):
         deterministic=_deterministic,
         log_level=pytest_logging_level,
     )
+
+
+@pytest.mark.skipif(
+    get_device_compute_capability() < (9, 0) or get_device_compute_capability() >= (12, 0),
+    reason="FP8 context-parallel fused attention requires SM90-SM10x.",
+)
+@pytest.mark.parametrize("cp_comm_type", ["p2p", "all_gather", "a2a"])
+@pytest.mark.parametrize("scaling_mode", ["delayed", "current"])
+def test_cp_fp8_no_grad_and_dp_scale_update(cp_pool, cp_comm_type, scaling_mode):
+    """Verify CP FP8 DPA under torch.no_grad() preserves backward scale updates across chunks."""
+    pool = cp_pool(2)
+    config = ModelConfig(1, 512, 8, 128, attn_mask_type="causal")
+    config.context_parallel = True
+    config.cp_comm_type = cp_comm_type
+    ds_recipe = DelayedScaling(fp8_dpa=True)
+    fp8_meta = {
+        "recipe": ds_recipe,
+        "local_recipes": (
+            [Float8CurrentScaling(fp8_dpa=True), ds_recipe]
+            if scaling_mode == "current"
+            else [ds_recipe]
+        ),
+    }
+    available_backends, *_ = get_available_attention_backends(
+        config,
+        qkv_dtype=torch.float8_e4m3fn,
+        qkv_layout="bshd_bshd_bshd",
+        fp8=True,
+        fp8_meta=fp8_meta,
+        is_training=True,
+        deterministic=_deterministic,
+        cp_size=2,
+    )
+    if not available_backends[1]:
+        pytest.skip(f"FP8 CP FusedAttention unavailable for {cp_comm_type}/{scaling_mode}.")
+    _submit(
+        pool,
+        test_case="fp8_no_grad_scale_update",
+        cp_comm_type=cp_comm_type,
+        scaling_mode=scaling_mode,
+        deterministic=_deterministic,
+        log_level=pytest_logging_level,
+    )
