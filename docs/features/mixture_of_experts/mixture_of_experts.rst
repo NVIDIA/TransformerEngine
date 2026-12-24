@@ -760,3 +760,52 @@ same static capacity to ``ep_bootstrap``.
 Complete runnable examples:
 `examples/pytorch/ep <https://github.com/NVIDIA/TransformerEngine/tree/main/examples/pytorch/ep>`_
 and `examples/jax/ep <https://github.com/NVIDIA/TransformerEngine/tree/main/examples/jax/ep>`_.
+
+Clamped SwiGLU, QGeGLU and SiTU with EP overlap
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``ScaledClampedQGeGLU(limit=7.0, alpha=1.702, glu_linear_offset=1.0)``
+for clamped QGeGLU. Setting ``alpha=1.0`` and ``glu_linear_offset=0.0``
+gives clamped SwiGLU. Both support contiguous gate and up halves
+(``glu_interleave_size=None``) and alternating blocks of 32.
+
+For direct EP GEMM calls, pass the same ``swiglu_limit``, ``geglu_alpha``
+and ``linear_offset`` to forward and backward. With a positive limit, clamp
+the gate from above and the up branch symmetrically, then evaluate
+``g * sigmoid(geglu_alpha * g) * (u + linear_offset)``. The sigmoid scale
+must be positive and finite and the offset finite. A zero limit disables
+clamping and requires the default scale and offset (1 and 0).
+
+SiTU uses ``4*tanh(g/4)*sigmoid(g) * 25*tanh(u/25)`` and rejects a hard
+clamp. FC1 evaluates each activation on FP32 accumulators and saves BF16
+gate/up separately for backward.
+
+For BF16 SiTU set ``activation="situglu"`` and ``probability_in_fc2=True`` on the dispatch GEMM.
+Pass the returned ``recv_topk_weights`` to the combine GEMM to apply probabilities once
+to its FP32 accumulators. BF16 SwiGLU and both clamped variants weight FC1 instead.
+For MXFP8, leave the probability flag at its default. FC1 quantizes the
+unweighted activation, FC2 applies the probability and backward emits the
+columnwise weighted activation with scales. Use a cuDNN frontend supporting
+the requested GLU and dGLU activation output on Blackwell or Rubin.
+
+BF16 backward can write the recomputed activation needed by the FC2 weight
+gradient directly from its fused epilogue. Allocate BF16 ``pact`` with shape
+``[receive_capacity, ffn]`` and pass it as both ``act_out`` and ``wgrad_input``
+to ``ep_combine_gemm_bwd``, together with ``activation="situglu"``. The
+operation computes the following saved-gate/up recipe:
+
+* ``dA = dY @ W2`` retains its FP32 accumulator.
+* ``dP = sum(dA * SiTU(saved_gate, saved_up))``.
+* ``dGateUp = BF16(P * dA * SiTU'(saved_gate, saved_up))``.
+* ``pact = BF16(P * SiTU(saved_gate, saved_up))``.
+* ``dW2 = dY.T @ pact`` accumulates in FP32 when the caller supplies FP32
+  weight-gradient storage.
+
+The weight-gradient GEMM follows the epilogue that writes ``pact`` on the same
+stream. The saved forward activation is not its input. This recipe deliberately
+reconstructs SiTU from saved BF16 gate/up even though forward evaluates it from
+FP32 accumulators. It also differs from rounding ``P*dY`` before GEMM.
+
+Combine retains its existing local pre-reduction, intermediate BF16 storage
+and reduction order. It does not promise bitwise agreement with a backend
+that scales and reduces independent expert-output slots in FP32.
