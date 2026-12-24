@@ -35,16 +35,16 @@ namespace multi_tensor_sgd {
  **/
 template <int N, typename T_grad, typename T_weight>
 struct SGDFunctor {
+  template <typename Metadata>
   __device__ __forceinline__ void operator()(int64_t chunk_size, volatile int* noop_gmem,
-                                             TensorListMetadata<N>& tl,  // NOLINT(*)
-                                             float wd, float momentum, float dampening, float lr,
+                                             Metadata& tl,  // NOLINT(*)
+                                             int tensor_loc, int64_t chunk_idx, float wd,
+                                             float momentum, float dampening, float lr,
                                              bool nesterov, bool first_run, bool wd_after_momentum,
                                              float scale) {
     // Early exit if we don't need to do anything
     if (*noop_gmem) return;
 
-    int tensor_loc = tl.block_to_tensor[blockIdx.x];
-    int chunk_idx = tl.block_to_chunk[blockIdx.x];
     int64_t n = tl.sizes[tensor_loc];
 
     T_grad* grad_in = reinterpret_cast<T_grad*>(tl.addresses[0][tensor_loc]);

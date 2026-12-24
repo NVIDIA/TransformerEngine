@@ -140,41 +140,72 @@ transformer_engine::TensorWrapper makeTransformerEngineTensor(at::Tensor tensor)
   return makeTransformerEngineTensor(tensor.data_ptr(), shape, dtype);
 }
 
-std::tuple<std::vector<transformer_engine::TensorWrapper>, std::vector<std::vector<NVTETensor>>,
-           std::vector<NVTETensor*>, size_t, size_t>
-makeTransformerEngineTensorList(std::vector<std::vector<at::Tensor>> at_tensor_lists) {
-  size_t num_lists = at_tensor_lists.size();
+NVTETensorListGuard makeTransformerEngineTensorList(py::handle tensor_lists) {
+  PyObject* outer_fast =
+      PySequence_Fast(tensor_lists.ptr(), "Expected a sequence of tensor lists.");
+  if (outer_fast == nullptr) {
+    throw py::error_already_set();
+  }
+  py::object outer_guard = py::reinterpret_steal<py::object>(outer_fast);
 
+  const size_t num_lists = static_cast<size_t>(PySequence_Fast_GET_SIZE(outer_fast));
   NVTE_CHECK(num_lists > 0, "List of tensors is empty.");
+  PyObject** outer_items = PySequence_Fast_ITEMS(outer_fast);
 
-  size_t num_tensors = at_tensor_lists[0].size();
-
-  std::vector<std::vector<NVTETensor>> nvte_tensor_lists;
-  std::vector<NVTETensor*> nvte_tensor_list_ptrs;
-  std::vector<transformer_engine::TensorWrapper> tensorWrappers;
-  nvte_tensor_lists.reserve(num_lists);
-  nvte_tensor_list_ptrs.reserve(num_lists);
-  tensorWrappers.reserve(num_lists * num_tensors);
-
-  for (const auto& at_list : at_tensor_lists) {
-    NVTE_CHECK(at_list.size() == num_tensors, "Wrong number of tensors");
-    std::vector<NVTETensor> te_list;
-    te_list.reserve(num_tensors);
-
-    for (const auto& at_tensor : at_list) {
-      tensorWrappers.push_back(makeTransformerEngineTensor(at_tensor));
-      te_list.push_back(tensorWrappers.back().data());
+  std::vector<py::object> inner_guards;
+  inner_guards.reserve(num_lists);
+  size_t num_tensors = 0;
+  for (size_t l = 0; l < num_lists; ++l) {
+    PyObject* inner_fast = PySequence_Fast(outer_items[l], "Expected a sequence of tensors.");
+    if (inner_fast == nullptr) {
+      throw py::error_already_set();
     }
-
-    nvte_tensor_lists.push_back(std::move(te_list));
+    inner_guards.emplace_back(py::reinterpret_steal<py::object>(inner_fast));
+    const size_t len = static_cast<size_t>(PySequence_Fast_GET_SIZE(inner_fast));
+    if (l == 0) {
+      num_tensors = len;
+    } else {
+      NVTE_CHECK(len == num_tensors, "Wrong number of tensors");
+    }
   }
 
-  for (auto& te_tensor_list : nvte_tensor_lists) {
-    nvte_tensor_list_ptrs.push_back(te_tensor_list.data());
+  NVTETensorListGuard guard;
+  guard.num_lists = num_lists;
+  guard.num_tensors = num_tensors;
+  const size_t total = num_lists * num_tensors;
+  guard.flat_tensors.resize(total);
+  guard.list_ptrs.resize(num_lists);
+  if (total > 0) {
+    nvte_create_tensors(NVTE_DELAYED_TENSOR_SCALING, guard.flat_tensors.data(), total);
   }
 
-  return std::make_tuple(std::move(tensorWrappers), std::move(nvte_tensor_lists),
-                         std::move(nvte_tensor_list_ptrs), num_lists, num_tensors);
+  for (size_t l = 0; l < num_lists; ++l) {
+    PyObject** items = PySequence_Fast_ITEMS(inner_guards[l].ptr());
+    NVTETensor* dst = guard.flat_tensors.data() + l * num_tensors;
+    guard.list_ptrs[l] = dst;
+    for (size_t t = 0; t < num_tensors; ++t) {
+      NVTE_CHECK(THPVariable_Check(items[t]), "Expected a torch.Tensor in multi-tensor list.");
+      const at::Tensor& at_tensor = THPVariable_Unpack(items[t]);
+      const int64_t numel = at_tensor.numel();
+      if (l == 0) {
+        if (t == 0) {
+          guard.first_options = at_tensor.options();
+        }
+        if (numel > guard.max_numel) {
+          guard.max_numel = numel;
+        }
+      }
+      NVTEShape shape;
+      shape.ndim = 1;
+      shape.data[0] = static_cast<size_t>(numel);
+      NVTEBasicTensor data = {
+          at_tensor.data_ptr(),
+          static_cast<NVTEDType>(GetTransformerEngineDType(at_tensor.scalar_type())), shape};
+      nvte_set_tensor_param_v2(dst[t], kNVTERowwiseData, &data, sizeof(data));
+    }
+  }
+
+  return guard;
 }
 
 transformer_engine::TensorWrapper makeTransformerEngineTensor(
