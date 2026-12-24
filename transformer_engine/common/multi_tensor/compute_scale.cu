@@ -32,8 +32,9 @@ struct ComputeScaleAndScaleInvFunctor {
     // if(*noop_gmem == 1)
     //   return;
 
-    int tensor_loc = tl.block_to_tensor[blockIdx.x];
-    int chunk_idx = tl.block_to_chunk[blockIdx.x];
+    int tensor_loc;
+    int64_t chunk_idx;
+    tl.get_tensor_and_chunk(blockIdx.x, tensor_loc, chunk_idx);
     int64_t n = tl.sizes[tensor_loc];
 
     float *amax = reinterpret_cast<float *>(tl.addresses[0][tensor_loc]);
@@ -59,8 +60,9 @@ struct ComputeScaleAndScaleInvFunctor {
 struct ComputeScaleInvE8M0Functor {
   __device__ __forceinline__ void operator()(int64_t chunk_size, volatile int *unused,
                                              TensorListMetadata<2> &tl) {
-    int tensor_loc = tl.block_to_tensor[blockIdx.x];
-    int chunk_idx = tl.block_to_chunk[blockIdx.x];
+    int tensor_loc;
+    int64_t chunk_idx;
+    tl.get_tensor_and_chunk(blockIdx.x, tensor_loc, chunk_idx);
     int64_t n = tl.sizes[tensor_loc];
 
     bf16 *amax = reinterpret_cast<bf16 *>(tl.addresses[0][tensor_loc]);

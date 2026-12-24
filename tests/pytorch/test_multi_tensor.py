@@ -404,3 +404,93 @@ def test_multi_tensor_compute_scale_inv_e8m0(input_size_pair, applier, repeat):
             ((mantissa > 0) & (exponent != 0xFE)) & ~((exponent == 0) & (mantissa <= 0x400000))
         ).to(torch.int)
         torch.testing.assert_close(exponent.to(torch.uint8), scale_inv)
+
+
+@pytest.mark.parametrize("input_size_pair", input_size_pairs)
+@pytest.mark.parametrize("applier", appliers)
+@pytest.mark.parametrize("repeat", [1, 55])
+@pytest.mark.parametrize("in_type", [torch.float32, torch.float16, torch.bfloat16])
+def test_multi_tensor_count_zeros(input_size_pair, applier, repeat, in_type):
+    sizea, sizeb = input_size_pair
+    device = torch.device("cuda")
+    overflow_buf = torch.zeros(1, dtype=torch.int32, device=device)
+
+    torch.manual_seed(0)
+    a = torch.randn([sizea], dtype=torch.float32, device=device).to(in_type)
+    b = torch.randn([sizeb], dtype=torch.float32, device=device).to(in_type)
+    a[::3] = 0.0
+    a[::7] = -0.0
+    b[::5] = 0.0
+    b[::11] = -0.0
+
+    in_list = []
+    for _ in range(repeat):
+        in_list += [a.clone(), b.clone()]
+
+    count = applier(tex.multi_tensor_count_zeros, overflow_buf, [in_list])
+    assert count.dtype == torch.int64
+    assert count.shape == (1,)
+    expected = sum(int((t == 0).sum().item()) for t in in_list)
+    assert count.item() == expected
+    assert overflow_buf.item() == 0
+
+
+@pytest.mark.parametrize("in_type", [torch.float32, torch.float16, torch.bfloat16])
+def test_multi_tensor_count_zeros_edge_cases(in_type):
+    device = torch.device("cuda")
+    applier = MultiTensorApply(2048 * 32)
+    overflow_buf = torch.zeros(1, dtype=torch.int32, device=device)
+
+    int_dtype = torch.int32 if in_type == torch.float32 else torch.int16
+    subnormal = torch.tensor([1], dtype=int_dtype, device=device).view(in_type).item()
+    assert subnormal > 0.0
+    special = torch.tensor(
+        [0.0, -0.0, subnormal, -subnormal, float("inf"), float("-inf"), float("nan"), 1.0, -1.0],
+        dtype=in_type,
+        device=device,
+    )
+    # Include unaligned slices and >160 tensors to exercise multi-launch & unaligned paths.
+    base = torch.zeros(1024, dtype=in_type, device=device)
+    base[::2] = 1.0
+    unaligned_1 = base[1:513]
+    unaligned_3 = base[3:777]
+    tensors = [special, unaligned_1, unaligned_3] + [special.clone() for _ in range(180)]
+
+    expected = sum(int((t == 0).sum().item()) for t in tensors)
+    count = applier(tex.multi_tensor_count_zeros, overflow_buf, [tensors])
+    assert count.item() == expected
+
+    # Any non-zero noop_flag returns 0 cleanly.
+    for noop_val in (1, 2, -1):
+        noop_buf = torch.full((1,), noop_val, dtype=torch.int32, device=device)
+        noop_count = applier(tex.multi_tensor_count_zeros, noop_buf, [tensors])
+        assert noop_count.item() == 0
+
+    # Non-default GPU device guard check (when >= 2 GPUs are visible).
+    if torch.cuda.device_count() >= 2:
+        dev1 = torch.device("cuda:1")
+        with torch.cuda.device(0):
+            t1 = [torch.tensor([0.0, -0.0, 1.0, 0.0], dtype=in_type, device=dev1)]
+            ov1 = torch.zeros(1, dtype=torch.int32, device=dev1)
+            c1 = applier(tex.multi_tensor_count_zeros, ov1, [t1])
+            assert c1.device == dev1
+            assert c1.item() == 3
+
+    # CUDA graph capture and replay with in-place mutation.
+    g_tensors = [torch.ones(131073, dtype=in_type, device=device) for _ in range(4)]
+    g_tensors[0][::4] = 0.0
+    g_tensors[1][::8] = -0.0
+    # Warmup before capture
+    _ = applier(tex.multi_tensor_count_zeros, overflow_buf, [g_tensors])
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        g_out = applier(tex.multi_tensor_count_zeros, overflow_buf, [g_tensors])
+    g.replay()
+    torch.cuda.synchronize()
+    assert g_out.item() == sum(int((t == 0).sum().item()) for t in g_tensors)
+
+    g_tensors[2].zero_()
+    g.replay()
+    torch.cuda.synchronize()
+    assert g_out.item() == sum(int((t == 0).sum().item()) for t in g_tensors)
