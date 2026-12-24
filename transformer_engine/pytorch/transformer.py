@@ -287,21 +287,25 @@ class TransformerLayer(torch.nn.Module):
                     :attr:`fuse_wgrad_accumulation`.
     qk_norm_type : Optional[str], default = None
                     type of normalization to apply to query and key tensors.
-                    Options: ``None``, ``'L2Normalization'``, ``'RMSNorm'``, ``'LayerNorm'``. When ``None``, no normalization is applied.
-                    When ``'L2Normalization'``, L2 normalization is applied to query and key tensors.
-                    When ``'RMSNorm'``, RMS normalization is applied to query and key tensors.
-                    When ``'LayerNorm'``, layer normalization is applied to query and key tensors.
-                    Normalization is applied after RoPE (if applicable) but before attention computation
-                    when ``qk_norm_before_rope`` is ``False``. This follows the e.g. Llama4 approach for
-                    QK normalization to improve training stability and model performance.
+                    Options: ``None``, ``'L2Normalization'``, ``'RMSNorm'``, ``'LayerNorm'``.
+                    When ``None``, no normalization is applied.
+                    When ``'L2Normalization'``, parameter-free L2 normalization is applied.
+                    When ``'RMSNorm'``, RMS normalization is applied.
+                    When ``'LayerNorm'``, layer normalization is applied.
+                    Normalization is applied before RoPE by default (``qk_norm_before_rope=True``)
+                    so all normalization types preserve RoPE relative-position shift invariance.
+                    ``'L2Normalization'`` commutes identically with orthogonal RoPE (e.g. Llama 4),
+                    whereas ``'RMSNorm'`` and ``'LayerNorm'`` do not.
     qk_norm_eps : float, default = 1e-6
                     epsilon value for normalization of query and key tensors.
                     Only used when ``qk_norm_type`` is not ``None``.
-    qk_norm_before_rope : bool, default = False
-                    if set to ``True``, query and key normalization is applied before rotary position
-                    embedding. When ``False`` (default), normalization is applied after RoPE.
-                    This parameter allows supporting different architectural variants that apply
-                    QK normalization at different points.
+    qk_norm_before_rope : bool, default = True
+                    if set to ``True`` (default), query and key normalization is applied before
+                    rotary position embedding, preserving RoPE relative-position shift invariance
+                    for all normalization types. When ``False``, normalization is applied after
+                    RoPE; for ``'RMSNorm'`` and ``'LayerNorm'``, post-RoPE application breaks
+                    RoPE shift invariance when ``rotary_pos_emb`` is used (emits a
+                    ``UserWarning``).
     """
 
     def __init__(
@@ -357,7 +361,7 @@ class TransformerLayer(torch.nn.Module):
         name: str = None,
         qk_norm_type: Optional[str] = None,
         qk_norm_eps: float = 1e-6,
-        qk_norm_before_rope: bool = False,
+        qk_norm_before_rope: bool = True,
         softmax_type: str = "vanilla",
     ) -> None:
         super().__init__()
