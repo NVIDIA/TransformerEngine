@@ -16,7 +16,7 @@ import subprocess
 import sys
 import sysconfig
 import logging
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 import warnings
 
 # Minimum cuDNN version supported by Transformer Engine, as (major, minor, patch).
@@ -344,6 +344,27 @@ def _nvidia_cudart_include_dir(cuda_major_version: int) -> str:
     return ""
 
 
+def _find_cuda_library_in_nvidia_dir(nvidia_dir: str, lib_name: str) -> List[str]:
+    """Paths of the shared objects of `lib_name` in one `nvidia` package directory."""
+
+    ext = _get_sys_extension()
+
+    # PyPI packages provided by nvidia libs exist
+    # in 4 possible locations inside `nvidia`.
+    # Check by order of priority.
+    patterns = (
+        os.path.join("cu13", lib_name, f"lib/lib*{ext}.*[0-9]"),
+        os.path.join("cu13", f"lib/lib{lib_name}*{ext}.*[0-9]"),
+        os.path.join(lib_name, f"lib/lib*{ext}.*[0-9]"),
+        os.path.join(f"cuda_{lib_name}", f"lib/lib*{ext}.*[0-9]"),
+    )
+    for pattern in patterns:
+        so_paths = glob.glob(os.path.join(nvidia_dir, pattern))
+        if so_paths:
+            return so_paths
+    return []
+
+
 @functools.lru_cache(maxsize=None)
 def _load_cuda_library_from_python(lib_name: str, strict: bool = False):
     """
@@ -353,28 +374,16 @@ def _load_cuda_library_from_python(lib_name: str, strict: bool = False):
     `strict` : If set to `True`, throw an error if lib is not found.
     """
 
-    ext = _get_sys_extension()
-    nvidia_dir = os.path.join(sysconfig.get_path("purelib"), "nvidia")
-
-    # PyPI packages provided by nvidia libs exist
-    # in 4 possible locations inside `nvidia`.
-    # Check by order of priority.
-    path_found = False
-    if os.path.isdir(os.path.join(nvidia_dir, "cu13", lib_name)):
-        so_paths = glob.glob(os.path.join(nvidia_dir, "cu13", lib_name, f"lib/lib*{ext}.*[0-9]"))
-        path_found = len(so_paths) > 0
-
-    if not path_found and os.path.isdir(os.path.join(nvidia_dir, "cu13")):
-        so_paths = glob.glob(os.path.join(nvidia_dir, "cu13", f"lib/lib{lib_name}*{ext}.*[0-9]"))
-        path_found = len(so_paths) > 0
-
-    if not path_found and os.path.isdir(os.path.join(nvidia_dir, lib_name)):
-        so_paths = glob.glob(os.path.join(nvidia_dir, lib_name, f"lib/lib*{ext}.*[0-9]"))
-        path_found = len(so_paths) > 0
-
-    if not path_found:
-        so_paths = glob.glob(os.path.join(nvidia_dir, f"cuda_{lib_name}", f"lib/lib*{ext}.*[0-9]"))
-        path_found = len(so_paths) > 0
+    # The wheels may be outside `purelib` (e.g. `uv run --with` runs Python from an
+    # overlay environment), so also search every `sys.path` entry. Do not rely on
+    # `nvidia.__path__`: one `nvidia/__init__.py` hides the other `nvidia` directories.
+    so_paths = []
+    for python_path in (sysconfig.get_path("purelib"), *sys.path):
+        nvidia_dir = os.path.join(python_path, "nvidia")
+        so_paths = _find_cuda_library_in_nvidia_dir(nvidia_dir, lib_name)
+        if so_paths:
+            break
+    path_found = len(so_paths) > 0
 
     ctypes_handles = []
 
