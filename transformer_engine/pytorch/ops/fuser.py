@@ -583,7 +583,17 @@ class OperationFuser:
         # between the checkpointed forward and the grad-enabled recomputation.
         self.first_op_requiring_backward = 0
 
-        # Flatten list of parameters
+        self._refresh_parameters()
+
+    def _refresh_parameters(self) -> None:
+        """Keep autograd inputs in sync with the parameters used to prepare GEMM operands."""
+        self._weight_params = [
+            (op, name, param)
+            for op in self._basic_ops
+            if hasattr(op, "_weight_cache")
+            for name, param in op._parameters.items()
+            if param is not None
+        ]
         self._basic_op_params = [list(op.parameters()) for op in self._basic_ops]
         self._basic_op_num_params = list(map(len, self._basic_op_params))
         self._flat_basic_op_params = sum(self._basic_op_params, [])
@@ -673,6 +683,15 @@ class OperationFuser:
         recipe_type = type(recipe)
         need_to_reset_recipe_state = self.recipe_type != recipe_type
 
+        # Quantizers belong to the basic ops, which can be shared across fusers.
+        # A cached fusion plan may need to restore e.g. a 1D or 2D weight recipe.
+        recipe_key = str(recipe) if recipe is not None else ""
+        block_recipe = (
+            recipe_key if recipe is not None and (recipe.mxfp8() or recipe.nvfp4()) else None
+        )
+        if any(op._block_quantizer_recipe != block_recipe for op in self._basic_ops):
+            need_to_reset_recipe_state = True
+
         backward_override = recipe.backward_override if recipe is not None else None
         if backward_override != self.backward_override:
             self.backward_override = backward_override
@@ -701,10 +720,7 @@ class OperationFuser:
         # backward boundary in the key, but pay construction cost only once for
         # each configuration. Full recompute therefore builds at most one
         # no-grad plan and one grad-enabled plan for a stable recipe.
-        fusion_params: _FusionParams = (
-            str(recipe) if recipe is not None else "",
-            first_op_requiring_backward,
-        )
+        fusion_params: _FusionParams = (recipe_key, first_op_requiring_backward)
         cached_ops = self._fused_ops_cache.get(fusion_params)
         if cached_ops is not None:
             self._forward_ops, self._backward_ops = cached_ops
@@ -750,7 +766,14 @@ class OperationFuser:
             # kwarg changes per call, and on the second value Dynamo hands over a
             # symbolic scalar, which cannot go into an opaque value bundle. Pass a
             # 0-d tensor instead -- it is a graph input, so it does not recompile.
-            values = sorted(name for name, v in kwargs.items() if not isinstance(v, torch.Tensor))
+            # The microbatch hint controls weight reuse in eager execution and
+            # CUDA graph capture. It never enters a compiled op's argument bundle.
+            values = sorted(
+                name
+                for name, v in kwargs.items()
+                if not isinstance(v, torch.Tensor)
+                and not (name == "is_first_microbatch" and hasattr(op, "_weight_cache"))
+            )
             if values:
                 return f"{type(op).__name__} with non-tensor keyword arguments {values}"
         for op in self._basic_ops:
@@ -806,6 +829,13 @@ class OperationFuser:
         if FP8GlobalStateManager.is_fp8_enabled():
             recipe = FP8GlobalStateManager.get_fp8_recipe()
         is_grad_enabled = torch.is_grad_enabled()
+
+        # Reassignment (including load_state_dict(assign=True)) must route gradients
+        # to the new parameter even when the fusion plan can be reused.
+        if not torch.compiler.is_compiling() and any(
+            op._parameters.get(name) is not param for op, name, param in self._weight_params
+        ):
+            self._refresh_parameters()
 
         # Attempt to fuse operations if neccesary
         self.maybe_fuse_ops(is_grad_enabled, recipe, input, basic_op_extra_inputs)
