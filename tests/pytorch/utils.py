@@ -17,6 +17,7 @@ import pytest
 import torch
 
 import transformer_engine
+import transformer_engine_torch as tex
 from transformer_engine.common.recipe import Format as RecipeFormat, Recipe
 from transformer_engine.pytorch import (
     DType,
@@ -35,7 +36,6 @@ from transformer_engine.pytorch.attention.dot_product_attention.utils import (
 )
 from transformer_engine.pytorch.constants import FusedAttnBackend
 
-
 # NVFP4 recipe names
 nvfp4_variant_names: Tuple[str, ...] = (
     "nvfp4",
@@ -46,6 +46,105 @@ nvfp4_variant_names: Tuple[str, ...] = (
     "nvfp4_ue5m3",
     "nvfp4_rht_ue5m3",
 )
+
+
+@torch.no_grad()
+def update_weight_values(weights):
+    """Change weights in place without rewriting payloads shared by pending backwards."""
+    for weight in weights:
+        if isinstance(weight, QuantizedTensor):
+            scales = (weight._rowwise_scale_inv, weight._columnwise_scale_inv)
+            quantizer = weight._quantizer
+        elif getattr(weight, "quantizer", None) is not None:
+            scales = (weight.scale_inv, weight.columnwise_scale_inv)
+            quantizer = weight.quantizer
+        else:
+            getattr(weight, "rowwise_data", weight).mul_(2)
+            continue
+        for scale in scales:
+            if isinstance(quantizer, NVFP4Quantizer):
+                # Halve E4M3 block scales without overflowing or changing the shared amax.
+                fp8_scale = scale.view(torch.float8_e4m3fn)
+                fp8_scale.copy_(fp8_scale.float() * 0.5)
+            else:
+                # Adding one to a compact MXFP8 E8M0 exponent doubles the decoded scale.
+                scale.add_(1)
+
+
+@contextmanager
+def record_weight_preparations(weights):
+    """Record native weight preparation calls, excluding activation and gradient casts."""
+
+    def data_ptr(tensor):
+        # Swizzling may operate on detached views that share the primary weight's data.
+        data = getattr(tensor, "rowwise_data", getattr(tensor, "_rowwise_data", tensor))
+        return data.data_ptr() if data is not None else None
+
+    pointers = {data_ptr(w) for w in weights}
+    calls = []
+
+    def instrument(name, kind):
+        native = getattr(tex, name)
+
+        def record(source, *args, **kwargs):
+            inputs = source if isinstance(source, (tuple, list)) else (source,)
+            is_weight = any(data_ptr(t) in pointers for t in inputs)
+            result = native(source, *args, **kwargs)
+            if is_weight:
+                calls.append(kind)
+                if name == "group_quantize":
+                    # A separate swizzle reads the new quantized storage, not the BF16 weight.
+                    pointers.add(data_ptr(result))
+            return result
+
+        return record
+
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("quantize", "group_quantize"):
+            patch.setattr(tex, name, instrument(name, name))
+        for name in ("multi_tensor_swizzle_scales_for_gemm_", "grouped_swizzle_for_gemm"):
+            patch.setattr(tex, name, instrument(name, "swizzle"))
+        yield calls
+
+
+def check_weight_cache_graph(forward, gradients, weights, preparations):
+    """Check two microbatches per graph, including a weight update between replays."""
+
+    def step(flags):
+        outputs = []
+        for first in flags:
+            y = forward(first)
+            outputs.append((y.detach(), *gradients(y)))
+        return outputs
+
+    # Warm up before creating autograd nodes on the default stream.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        reference = step((None, None))
+        for _ in range(3):
+            step((True, False))
+
+    # Each graph must record its own preparation even after an eager hit or
+    # a different capture on the same stream, including when starting with False.
+    graphs = []
+    for flags in ((True, False), (False, False)):
+        graph = torch.cuda.CUDAGraph()
+        with record_weight_preparations(weights) as calls:
+            with torch.cuda.graph(graph, stream=stream):
+                outputs = step(flags)
+        assert calls == preparations
+        graphs.append((graph, outputs))
+
+    for graph, outputs in graphs:
+        graph.replay()
+        torch.testing.assert_close(outputs, reference, rtol=0, atol=0)
+    update_weight_values(weights)
+    updated = step((None, None))
+    assert not torch.equal(updated[0][0], reference[0][0])
+    for graph, outputs in graphs:
+        graph.replay()
+        torch.testing.assert_close(outputs, updated, rtol=0, atol=0)
 
 
 def str_to_dtype(dtype: str | torch.dtype) -> torch.dtype:
