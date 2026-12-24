@@ -629,6 +629,13 @@ the cumulative per-expert counts; any remaining capacity forms an unused tail.
 
   * This costs a host synchronization per step and is not CUDA-graph
     capturable; ``drop_on_overflow`` does not apply.
+  * In the PyTorch functional API, an eager BF16 expert layer that needs
+    a Python split list can use ``EpBuffer(..., host_expert_counts=True)``.
+    Prepare writes the counts directly into pinned host memory. The existing
+    receive-size wait makes them ready when ``ep_dispatch`` returns, avoiding
+    a second wait for a device-to-host copy. Calling ``ep_prepare`` separately
+    waits for the current stream before returning host counts. Keep the default
+    device counts for ``te.ops``, quantized communication and other payload dtypes.
 
 JAX requires a static receive capacity. In the high-level ``moe`` API,
 ``recv_capacity_per_rank=None`` selects an aligned dropless worst-case bound;

@@ -425,7 +425,7 @@ class _EpTestCase(unittest.TestCase):
             combine_chunk_hidden=COMBINE_CHUNK_HIDDEN,
         )
 
-    def _make_buffer_from_config(self, config):
+    def _make_buffer_from_config(self, config, *, host_expert_counts=False):
         """Build the NCCL EP buffer that a config describes, recipes included."""
         return EpBuffer(
             top_k=config.top_k,
@@ -437,6 +437,7 @@ class _EpTestCase(unittest.TestCase):
             payload_dtype=config.payload_dtype,
             dispatch_fwd_quant_recipe=config.dispatch_fwd_quant_recipe,
             combine_bwd_quant_recipe=config.combine_bwd_quant_recipe,
+            host_expert_counts=host_expert_counts,
         )
 
     def _make_buffer(
@@ -541,6 +542,80 @@ class TestEP(_EpTestCase):
         total = torch.tensor([local], dtype=torch.int64, device=self.cfg.device)
         dist.all_reduce(total, op=dist.ReduceOp.SUM, group=self.ep_group)
         self.assertEqual(int(total.item()), self.cfg.world_size * TOKENS_PER_RANK * TOP_K)
+
+    @_eager_test_include
+    def test_host_expert_counts(self):
+        """Read pinned counts before any later operation can synchronize the stream."""
+        if not EAGER:
+            with self.assertRaisesRegex(ValueError, "require eager"):
+                self._make_buffer_from_config(self._make_config(), host_expert_counts=True)
+            return
+
+        for dtype in (torch.float16, torch.float32):
+            with self.assertRaisesRegex(ValueError, "unquantized BF16"):
+                self._make_buffer_from_config(
+                    self._make_config(payload_dtype=dtype), host_expert_counts=True
+                )
+        for recipe in ("dispatch_fwd_quant_recipe", "combine_bwd_quant_recipe"):
+            config = self._make_config(**{recipe: MXFP8BlockScaling()})
+            with self.assertRaisesRegex(ValueError, "unquantized BF16"):
+                self._make_buffer_from_config(config, host_expert_counts=True)
+
+        config = self._make_config()
+        host_buf = self._make_buffer_from_config(config, host_expert_counts=True)
+        device_buf = self._make_buffer()
+        indices, tokens, weights = _make_identity_inputs(self.cfg.rank, self.cfg.ep_size)
+        with self.assertRaisesRegex(ValueError, "host_expert_counts=False"):
+            te_ops.MoeDispatch(config, host_buf)(tokens, indices, weights)
+        with self.assertRaisesRegex(ValueError, "host_expert_counts=False"):
+            te_ops.MoeCombine(config, host_buf)(tokens, indices)
+
+        masked = indices.clone()
+        masked[::2] = -1
+        for routes in (indices, masked, torch.full_like(indices, -1), indices):
+            # Count valid assignments independently of prepare, including empty receives.
+            histogram = torch.bincount(
+                (routes + 1).flatten(), minlength=self.cfg.ep_size * NUM_LOCAL_EXPERTS + 1
+            )[1:]
+            dist.all_reduce(histogram, group=self.ep_group)
+            expected = histogram.view(-1, NUM_LOCAL_EXPERTS)[dist.get_rank(self.ep_group)].tolist()
+            host_buf.tokens_per_expert.fill_(-1)
+            self.assertEqual(ep_prepare(host_buf, routes).tolist(), expected)
+            _, _, device_counts = ep_dispatch(device_buf, tokens, routes, weights)
+            host_buf.tokens_per_expert.fill_(-1)
+            recv, _, host_counts = ep_dispatch(host_buf, tokens, routes, weights)
+            actual = host_counts.tolist()
+            self.assertTrue(host_counts.is_pinned())
+            self.assertTrue(device_counts.is_cuda)
+            self.assertEqual(actual, expected)
+            self.assertEqual(actual, device_counts.tolist())
+            self.assertEqual(sum(actual), recv.size(0))
+
+    @_eager_test_include
+    def test_host_expert_counts_round_trip(self):
+        """Compare functional dispatch, combine and both input gradients with a local reference."""
+        if not EAGER:
+            self.skipTest("eager-only assertions")
+        buf = self._make_buffer_from_config(self._make_config(), host_expert_counts=True)
+        indices, tokens, weights = _make_identity_inputs(self.cfg.rank, self.cfg.ep_size)
+        tokens.requires_grad_()
+        weights.requires_grad_()
+
+        recv, gates, counts = ep_dispatch(buf, tokens, indices, weights)
+        # Give each local expert a distinct scale so split and gate order matter.
+        parts = recv.split(counts.tolist())
+        expert_out = torch.cat([part * (i + 1) for i, part in enumerate(parts)])
+        out = ep_combine(buf, self._weighted(expert_out, gates))
+
+        # Evaluate the same experts in the original token order without communication.
+        scales = (indices % NUM_LOCAL_EXPERTS + 1).unsqueeze(-1)
+        ref = self._weighted(tokens.unsqueeze(1) * scales, weights).sum(dim=1)
+        grad = tokens.detach()
+        dx, dw = torch.autograd.grad(out, (tokens, weights), grad)
+        ref_dx, ref_dw = torch.autograd.grad(ref, (tokens, weights), grad)
+        torch.testing.assert_close(out, ref)
+        torch.testing.assert_close(dx, ref_dx)
+        torch.testing.assert_close(dw, ref_dw)
 
     @_eager_test_include
     def test_eager_recv_sizing(self):
