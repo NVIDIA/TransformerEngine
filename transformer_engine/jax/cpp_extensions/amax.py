@@ -48,9 +48,16 @@ class AmaxScope(Enum):
         # Run AR across TPSP only when tensor-sequence is detected in the input spec
         if self is AmaxScope.TPSP and data_spec[sequence_dim] == gmesh.tpsp_resource:
             return lax_paral_op(amax, jax.lax.pmax, gmesh.tpsp_resource, mesh)
-        # Run AR across FSDP
+        # Run AR across all axes the tensor is sharded on, since GEMM may all-gather it over any of them
         if self is AmaxScope.FSDP:
-            return lax_paral_op(amax, jax.lax.pmax, gmesh.fsdp_resource, mesh)
+            sharded_axes = tuple(
+                axis
+                for dim_spec in data_spec
+                if dim_spec is not None
+                for axis in (dim_spec if isinstance(dim_spec, tuple) else (dim_spec,))
+            )
+            if sharded_axes:
+                return lax_paral_op(amax, jax.lax.pmax, sharded_axes, mesh)
         return amax
 
 
