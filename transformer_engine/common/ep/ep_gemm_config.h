@@ -63,24 +63,32 @@ inline std::string arch_key() { return "_sm" + std::to_string(cuda::sm_arch()); 
 // Cache of compiled TVM-FFI GEMM functions keyed by a configuration string, read under a shared
 // lock. The first lookup of a configuration compiles, so warm up outside graph capture.
 // Configurations carry sizes that do not fit the 32-bit id of tvm_ffi_bridge::TVMFFIConfigCache.
+//
+// A miss runs make() under tvm_ffi_bridge::cutedsl_python_mutex() (process-wide; make() calls into
+// Python), after looking the key up again: threads missing the same key at once (XLA's per-device
+// threads when one process drives several GPUs) run make() once, and the others wait and then
+// read the cached value. Only a present value is cached, so a kernel that registers later is
+// found; a make() that throws or returns nothing releases the mutex, and the next waiter runs
+// make() itself. The map's lock is never held across make(). A waiter holding the GIL releases it
+// while it waits (tvm_ffi_bridge::lock_releasing_gil), as make() needs the GIL.
 template <typename Value>
 class KeyedCache {
  public:
   // Process lifetime, as TVMFFIConfigCache: nothing is destroyed at static teardown.
   static KeyedCache &create() { return *new KeyedCache(); }
 
-  // The value of key, from make() on a miss. Only a present value is cached, so a kernel that
-  // registers later is found. make() runs unlocked: it calls into Python and may compile. Threads
-  // missing the same key may each run it, which is harmless as registering a compiled function
-  // overrides; the first value stored wins.
+  // The value of key, from make() on a miss (see above).
   template <typename Make>
   std::optional<Value> get(const std::string &key, Make &&make) {
-    {
-      std::shared_lock<std::shared_mutex> lock(mutex_);
-      auto it = map_.find(key);
-      if (it != map_.end()) {
-        return it->second;
-      }
+    if (std::optional<Value> value = find(key)) {
+      return value;
+    }
+    std::unique_lock<std::recursive_mutex> python_lock(tvm_ffi_bridge::cutedsl_python_mutex(),
+                                                       std::defer_lock);
+    tvm_ffi_bridge::lock_releasing_gil(&python_lock);
+    // Another thread may have made it while this one waited.
+    if (std::optional<Value> value = find(key)) {
+      return value;
     }
     std::optional<Value> value = make();
     if (!value.has_value()) {
@@ -92,6 +100,15 @@ class KeyedCache {
 
  private:
   KeyedCache() = default;
+
+  std::optional<Value> find(const std::string &key) {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    auto it = map_.find(key);
+    if (it != map_.end()) {
+      return it->second;
+    }
+    return std::nullopt;
+  }
 
   std::shared_mutex mutex_;
   std::unordered_map<std::string, Value> map_;
@@ -113,6 +130,7 @@ std::optional<tvm::ffi::Function> get_cached_kernel(const Config &config) {
   }
   static auto &cache = KeyedCache<tvm::ffi::Function>::create();
   // A failed compile throws and a missing kernel is not cached; both are retried on the next call.
+  // Concurrent first calls compile once (KeyedCache).
   return cache.get(config.to_key(), [&] { return central.load_tvm_ffi_function(config); });
 }
 
@@ -194,6 +212,8 @@ struct EpDispatchGemmConfig {
   // The GLU gate and up are whole halves of the GEMM output instead of alternating 32-column
   // blocks.
   bool glu_gate_then_up = false;
+  // Dtype of the per-expert row ends (expert token offsets): int32 or int64.
+  DType row_ends_dtype = DType::kInt64;
 
   // In the parameter order of the get_ep_* function of CuTeDSL/ep_gemm/dispatch_gemm.py.
   auto args() const {
@@ -201,7 +221,7 @@ struct EpDispatchGemmConfig {
                            static_cast<int64_t>(n), static_cast<int64_t>(num_experts), num_clusters,
                            backward, static_cast<int64_t>(scaling_mode),
                            static_cast<int64_t>(token_alignment), device_layout, d_col, h,
-                           deterministic, glu_gate_then_up);
+                           deterministic, glu_gate_then_up, static_cast<int64_t>(row_ends_dtype));
   }
 
   std::string to_key() const { return config_key("ep_dispatch_gemm", args()); }
@@ -231,13 +251,16 @@ struct EpCombineGemmConfig {
   NVTEScalingMode scaling_mode;  // operand scaling: delayed for BF16, MXFP8 1D for MXFP8
   // Clusters launched, 0: num_clusters. Those past num_clusters stop after the first chunk.
   int grid_clusters = 0;
+  // Dtype of the per-expert row ends (expert token offsets): int32 or int64.
+  DType row_ends_dtype = DType::kInt64;
 
   // In the parameter order of the get_ep_* function of CuTeDSL/ep_gemm/combine_gemm.py.
   auto args() const {
     return std::make_tuple(static_cast<int64_t>(rows), static_cast<int64_t>(k),
                            static_cast<int64_t>(n), static_cast<int64_t>(num_experts), num_clusters,
                            static_cast<int64_t>(n_chunk), dependents_at_entry, backward,
-                           static_cast<int64_t>(scaling_mode), grid_clusters);
+                           static_cast<int64_t>(scaling_mode), grid_clusters,
+                           static_cast<int64_t>(row_ends_dtype));
   }
 
   std::string to_key() const { return config_key("ep_combine_gemm", args()); }
@@ -269,6 +292,7 @@ struct EpWgradConfig {
   NVTEScalingMode scaling_mode;  // operand scaling: delayed for BF16, MXFP8 1D for MXFP8
   size_t token_alignment;        // rows per expert slab are a multiple of it
   size_t routed_tokens;          // rows a rank receives at capacity under uniform routing, unpadded
+  DType row_ends_dtype = DType::kInt64;  // dtype of the per-expert row ends: int32 or int64
 
   bool is_mxfp8() const { return scaling_mode == NVTE_MXFP8_1D_SCALING; }
 
@@ -278,7 +302,7 @@ struct EpWgradConfig {
         static_cast<int64_t>(rows), static_cast<int64_t>(m), static_cast<int64_t>(n),
         static_cast<int64_t>(num_experts), num_clusters, fp32_out, accumulate, dependents_at_entry,
         static_cast<int64_t>(scaling_mode), static_cast<int64_t>(token_alignment),
-        static_cast<int64_t>(routed_tokens));
+        static_cast<int64_t>(routed_tokens), static_cast<int64_t>(row_ends_dtype));
   }
 
   std::string to_key() const { return config_key("ep_wgrad", args()); }

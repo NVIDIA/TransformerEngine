@@ -10,8 +10,8 @@
 Operands:
 - BF16: ``grad`` and ``x`` BF16.
 - MXFP8: ``grad`` and ``x`` columnwise E4M3 with GEMM-swizzled columnwise scales.
-- Both: ``weight_grad`` BF16 or FP32, ``expert_row_ends`` [experts] int64, ``workspace`` uint8,
-  ``counter`` [1] int32, stream.
+- Both: ``weight_grad`` BF16 or FP32, ``expert_row_ends`` [experts] int32 or int64
+  (``row_ends_dtype``), ``workspace`` uint8, ``counter`` [1] int32, stream.
 
 Schedule: a persistent grid that claims output tiles from ``counter`` (in ``workspace``). It is a
 plain launch that starts once the kernel before it completes and, with ``dependents_at_entry``,
@@ -24,7 +24,7 @@ from dataclasses import dataclass
 import cutlass
 from cutlass import cute
 
-from ..utils import DELAYED_TENSOR_SCALING
+from ..utils import DELAYED_TENSOR_SCALING, INT64
 from ._common import (
     EpGemmConfig,
     compile_launch,
@@ -37,6 +37,7 @@ from ._common import (
     is_sm107,
     kernel_class,
     register_function,
+    row_ends_fake,
     scale_fake,
 )
 
@@ -56,6 +57,7 @@ class WgradConfig(EpGemmConfig):
     scaling_mode: int = DELAYED_TENSOR_SCALING  # operand scaling (NVTEScalingMode)
     token_alignment: int = 0  # rows per expert slab are a multiple of it
     routed_tokens: int = 0  # rows a rank receives on average
+    row_ends_dtype: int = INT64  # dtype of expert_row_ends (NVTEDType): int32 or int64
 
     @property
     def wide(self) -> bool:
@@ -177,7 +179,7 @@ def _compile(cfg: WgradConfig):
         cutlass.Float32 if cfg.fp32_out else cutlass.BFloat16, (experts, m, n), (2, 1, 0), 16
     )
     tail = (
-        fake_tensor(cutlass.Int64, (experts,), (0,), 16),
+        row_ends_fake(experts, cfg.row_ends_dtype),
         fake_tensor(cutlass.Uint8, (workspace_layout(cfg)[0],), (0,), 128),
         # Tile counter in the workspace, zeroed by the caller.
         fake_tensor(cutlass.Int32, (1,), (0,), 16),

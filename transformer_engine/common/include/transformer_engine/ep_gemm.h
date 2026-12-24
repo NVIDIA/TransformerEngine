@@ -26,7 +26,9 @@
  *    - dispatch_output_per_expert_alignment is 256.
  *    - The CuTeDSL backend with the EP grouped GEMM kernels.
  *    - NCCL EP runtime 0.3.1 or newer, for signaling.
- *    - recv_tokens_per_expert, expert_token_offsets and total_recv_tokens are int64.
+ *    - recv_tokens_per_expert, expert_token_offsets and total_recv_tokens share one dtype, int32 or
+ *      int64. expert_token_offsets are expert token offsets in rows (not element offsets); int64
+ *      ones need expert_token_offsets[1:] to start 16-byte aligned.
  *    - MXFP8: hidden_dim a multiple of 512, ffn_dim a multiple of 256.
  *    - First call per shape compiles its GEMM: run it at warmup, outside CUDA graph capture.
  *    - Run a group's calls on one stream, in the same order on every rank. This is not checked;
@@ -101,17 +103,19 @@ typedef struct {
  *  \param[out]    recv_topk_weights      [recv_capacity] float32 per-row routing weights.
  *  \param[out]    gemm_out               [recv_capacity, 2 * ffn_dim] GEMM output.
  *  \param[out]    act_out                [recv_capacity, ffn_dim] SwiGLU output.
- *  \param[in,out] recv_tokens_per_expert [num_local_experts] int64 padded per-expert row counts.
- *                                        Eager mode passes the ones nvte_ep_prepare wrote;
+ *  \param[in,out] recv_tokens_per_expert [num_local_experts] int32 or int64 padded per-expert row
+ *                                        counts. Eager mode passes the ones nvte_ep_prepare wrote;
  *                                        capacity mode writes them.
- *  \param[in,out] expert_token_offsets   [num_local_experts + 1] int64 expert layout in rows:
- *                                        expert 0's start (0), then each expert's padded row end.
+ *  \param[in,out] expert_token_offsets   [num_local_experts + 1] expert token offsets (rows), of
+ *                                        the dtype of recv_tokens_per_expert: expert 0's start
+ *                                        (0), then each expert's padded row end. int64:
  *                                        expert_token_offsets[1:] must start 16-byte aligned. The
  *                                        last entry is the padded row total after any overflow
  *                                        drop. Eager mode: nvte_ep_prepare writes the starts.
- *  \param[out]    total_recv_tokens      [1] int64 receive total before any overflow drop, or null.
- *                                        Optional in capacity mode. In eager mode request the
- *                                        total from nvte_ep_prepare and pass null here.
+ *  \param[out]    total_recv_tokens      [1] receive total in rows before any overflow drop, of
+ *                                        the dtype of recv_tokens_per_expert, or null. Optional
+ *                                        in capacity mode. In eager mode request the total from
+ *                                        nvte_ep_prepare and pass null here.
  *  \param[in,out] workspace              uint8 scratch of the size nvte_ep_overlap_workspace_size returns.
  *  \param[in]     activation             Activation between the grouped GEMMs; only
  *                                        NVTE_EP_ACTIVATION_SWIGLU is supported.
@@ -147,9 +151,10 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
  *                                        nvte_ep_dispatch_gemm_fwd, bfloat16 or MXFP8.
  *  \param[in]     recv_topk_weights      [recv_capacity] float32 per-row routing weights; null for
  *                                        unit weights (bfloat16 act_out carries them).
- *  \param[in]     expert_token_offsets   [num_local_experts + 1] int64 expert layout from
- *                                        nvte_ep_dispatch_gemm_fwd (the GEMM reads its row ends);
- *                                        expert_token_offsets[1:] must start 16-byte aligned.
+ *  \param[in]     expert_token_offsets   [num_local_experts + 1] int32 or int64 expert token
+ *                                        offsets (rows) from nvte_ep_dispatch_gemm_fwd (the GEMM
+ *                                        reads its row ends); int64: expert_token_offsets[1:]
+ *                                        must start 16-byte aligned.
  *  \param[in]     weight                 [num_local_experts, hidden_dim, ffn_dim] weights.
  *  \param[out]    expert_out             [recv_capacity, hidden_dim] GEMM output.
  *  \param[out]    result                 [T, hidden_dim] combined output.
@@ -194,9 +199,9 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
  *  \param[in]     gemm_out               [recv_capacity, 2 * ffn_dim] gemm_out of
  *                                        nvte_ep_dispatch_gemm_fwd.
  *  \param[in]     recv_topk_weights      [recv_capacity] float32 per-row routing weights.
- *  \param[in]     expert_token_offsets   [num_local_experts + 1] int64 expert layout from
- *                                        nvte_ep_dispatch_gemm_fwd; expert_token_offsets[1:]
- *                                        must start 16-byte aligned.
+ *  \param[in]     expert_token_offsets   [num_local_experts + 1] int32 or int64 expert token
+ *                                        offsets (rows) from nvte_ep_dispatch_gemm_fwd; int64:
+ *                                        expert_token_offsets[1:] must start 16-byte aligned.
  *  \param[in]     weight                 [num_local_experts, hidden_dim, ffn_dim] forward weights.
  *  \param[in]     wgrad_input            [recv_capacity, ffn_dim] bfloat16 act_out of
  *                                        nvte_ep_dispatch_gemm_fwd, or MXFP8 act_out of this
@@ -263,9 +268,9 @@ void nvte_ep_combine_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_resul
  *                                        nvte_ep_combine_gemm_bwd; MXFP8 with weight_grad: also
  *                                        columnwise.
  *  \param[in]     grad_recv_topk_weights [recv_capacity] float32 from nvte_ep_combine_gemm_bwd.
- *  \param[in]     expert_token_offsets   [num_local_experts + 1] int64 expert layout from
- *                                        nvte_ep_dispatch_gemm_fwd; expert_token_offsets[1:]
- *                                        must start 16-byte aligned.
+ *  \param[in]     expert_token_offsets   [num_local_experts + 1] int32 or int64 expert token
+ *                                        offsets (rows) from nvte_ep_dispatch_gemm_fwd; int64:
+ *                                        expert_token_offsets[1:] must start 16-byte aligned.
  *  \param[in]     weight                 [num_local_experts, 2 * ffn_dim, hidden_dim] forward
  *                                        weights.
  *  \param[in,out] wgrad_input            [recv_capacity, hidden_dim] recv_tokens of

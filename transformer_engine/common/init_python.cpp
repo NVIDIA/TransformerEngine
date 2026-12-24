@@ -6,6 +6,8 @@
 
 #include <Python.h>
 
+#include <mutex>
+
 #include "tvm_ffi_bridge.h"
 
 namespace transformer_engine {
@@ -75,6 +77,28 @@ PythonGCPause::~PythonGCPause() {
   if (!active_) return;
   const PyGILState_STATE gil = PyGILState_Ensure();
   if (--num_gc_pauses == 0 && gc_was_enabled) PyGC_Enable();
+  PyGILState_Release(gil);
+}
+
+void lock_releasing_gil(std::unique_lock<std::recursive_mutex> *lock) {
+  if (lock->try_lock()) {
+    return;
+  }
+  if (!Py_IsInitialized()) {
+    lock->lock();
+    return;
+  }
+  // PyGILState_Check is not in the limited API. PyGILState_Ensure returns PyGILState_LOCKED when
+  // this thread already held the GIL; otherwise it took the GIL, which is released again at once.
+  const PyGILState_STATE gil = PyGILState_Ensure();
+  if (gil == PyGILState_UNLOCKED) {
+    PyGILState_Release(gil);
+    lock->lock();
+    return;
+  }
+  PyThreadState *state = PyEval_SaveThread();
+  lock->lock();
+  PyEval_RestoreThread(state);
   PyGILState_Release(gil);
 }
 
