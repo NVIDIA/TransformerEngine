@@ -65,6 +65,9 @@ bool g_ep_initialized = false;
 // Zero-copy toggle captured at ep_initialize; atomic as dispatch/combine release the GIL.
 std::atomic<bool> g_zero_copy_enabled{false};
 
+// Fused dispatch toggle cached on first use; -1 means unset. Cleared by ep_finalize.
+std::atomic<int> g_fused_prepare_dispatch{-1};
+
 // Sizing arguments and every layer and overlap config field of nvte_ep_overlap_workspace_size.
 using OverlapWorkspaceKey = std::array<int64_t, 11>;
 // nvte_ep_overlap_workspace_size of the bootstrapped group by key; cleared by ep_finalize.
@@ -407,6 +410,7 @@ void ep_initialize(uintptr_t comm_ptr, const std::string& group_name, int64_t nu
 }
 
 void ep_finalize() {
+  g_fused_prepare_dispatch.store(-1, std::memory_order_relaxed);
   if (!g_ep_initialized) return;
   // The borrowed comm is owned by torch's symm-mem layer; don't destroy it.
   nvte_ep_shutdown();
@@ -673,7 +677,8 @@ std::vector<at::Tensor> ep_prepare_and_dispatch(
 
   // Opt-in: the fused NCCL count-mode dispatch replaces the AllGather-based prepare + dispatch.
   // Off by default; the standard path stays unfused.
-  static const bool fused_prepare_dispatch = [] {
+  int fused_prepare_dispatch = g_fused_prepare_dispatch.load(std::memory_order_relaxed);
+  if (fused_prepare_dispatch < 0) {
     const char* env = std::getenv("NVTE_EP_FUSED_PREPARE_DISPATCH");
     const bool enabled = env != nullptr && env[0] == '1';
     if (enabled) {
@@ -681,8 +686,9 @@ std::vector<at::Tensor> ep_prepare_and_dispatch(
           "NVTE_EP_FUSED_PREPARE_DISPATCH is set: fused prepare+dispatch only supports EP within a "
           "single NVLink domain.");
     }
-    return enabled;
-  }();
+    fused_prepare_dispatch = enabled;
+    g_fused_prepare_dispatch.store(fused_prepare_dispatch, std::memory_order_relaxed);
+  }
 
   if (fused_prepare_dispatch && !caller_omitted_recv) {
     ep_prepare_and_dispatch_fused(handle_mem, topk_idx, tokens, topk_weights, *recv_tokens,
