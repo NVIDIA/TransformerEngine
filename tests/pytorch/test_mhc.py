@@ -325,6 +325,95 @@ def test_mhc_projection(cfg: MHCConfig, dtypes, has_norm_weight, use_split_k):
         torch.testing.assert_close(norm_weight.grad, norm_weight_ref.grad, **tols)
 
 
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] < 9, reason="TMA requires a Hopper or newer GPU"
+)
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        MHCConfig(8, 128, 16 * 64),
+        MHCConfig(13, 1, 16 * 128),
+        MHCConfig(2, 2048, 24 * 128),
+        MHCConfig(1, 4096, 4096),  # DeepSeek-V4 hidden size, K = 16384
+    ],
+    ids=MHCConfig.desc,
+)
+@pytest.mark.parametrize("has_norm_weight", [False, True], ids=["no_norm_weight", "norm_weight"])
+def test_mhc_projection_tma_vs_pointer(cfg: MHCConfig, has_norm_weight, monkeypatch):
+    """The TMA and pointer paths of the projection kernels (forward, dx, dphi) agree."""
+    import transformer_engine.pytorch.triton.mhc as mhc_module
+
+    reset_rng_states()
+    s, b, C, n = cfg.s, cfg.b, cfg.C, cfg.n
+    nC = n * C
+    N = 2 * n + n * n
+
+    x0 = torch.randn(s * b, nC, device="cuda", dtype=torch.bfloat16)
+    phi0 = torch.randn(N, nC, device="cuda", dtype=torch.float32) * nC**-0.5
+    norm_weight0 = 1 + 0.1 * torch.randn(nC, device="cuda") if has_norm_weight else None
+    grad_H = torch.randn(s * b, 32, device="cuda")
+    grad_ms = torch.randn(s * b, device="cuda")
+
+    def run():
+        x = x0.clone().requires_grad_(True)
+        phi = phi0.clone().requires_grad_(True)
+        norm_weight = norm_weight0.clone().requires_grad_(True) if has_norm_weight else None
+        H, ms = mhc_fused_projection(x, phi, use_tf32=True, norm_weight=norm_weight)
+        torch.autograd.backward((H, ms), (grad_H, grad_ms))
+        grads = [x.grad, phi.grad] + ([norm_weight.grad] if has_norm_weight else [])
+        return [H[:, :N], ms] + grads
+
+    tma = run()
+    monkeypatch.setattr(mhc_module, "_support_tma", lambda _: False)
+    pointer = run()
+
+    # grad_x is a per-element dot over N, the same in both paths. The other outputs are
+    # reductions over K or M whose order can differ between the configs the two paths autotune to.
+    torch.testing.assert_close(tma[2], pointer[2], rtol=0, atol=0)
+    for a, b_ in zip(tma[:2] + tma[3:], pointer[:2] + pointer[3:]):
+        torch.testing.assert_close(a, b_, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "cfg", [MHCConfig(8, 128, 16 * 64), MHCConfig(1, 4096, 4096)], ids=MHCConfig.desc
+)
+@pytest.mark.parametrize("has_norm_weight", [False, True], ids=["no_norm_weight", "norm_weight"])
+@pytest.mark.parametrize("use_tma", [False, True], ids=["pointer", "tma"])
+def test_mhc_projection_grad_h_padding(cfg: MHCConfig, has_norm_weight, use_tma, monkeypatch):
+    """NaN in the padding columns (>= N) of grad_H does not reach any gradient."""
+    import transformer_engine.pytorch.triton.mhc as mhc_module
+
+    if use_tma and torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("TMA requires a Hopper or newer GPU")
+    if not use_tma:
+        monkeypatch.setattr(mhc_module, "_support_tma", lambda _: False)
+    reset_rng_states()
+    s, b, C, n = cfg.s, cfg.b, cfg.C, cfg.n
+    nC = n * C
+    N = 2 * n + n * n
+
+    x0 = torch.randn(s * b, nC, device="cuda", dtype=torch.bfloat16)
+    phi0 = torch.randn(N, nC, device="cuda", dtype=torch.float32) * nC**-0.5
+    norm_weight0 = 1 + 0.1 * torch.randn(nC, device="cuda") if has_norm_weight else None
+    grad_H = torch.zeros(s * b, 32, device="cuda")
+    grad_H[:, :N] = torch.randn(s * b, N, device="cuda")
+    grad_ms = torch.randn(s * b, device="cuda")
+
+    def grads(grad_H):
+        x = x0.clone().requires_grad_(True)
+        phi = phi0.clone().requires_grad_(True)
+        norm_weight = norm_weight0.clone().requires_grad_(True) if has_norm_weight else None
+        H, ms = mhc_fused_projection(x, phi, use_tf32=True, norm_weight=norm_weight)
+        torch.autograd.backward((H, ms), (grad_H, grad_ms))
+        return [x.grad, phi.grad] + ([norm_weight.grad] if has_norm_weight else [])
+
+    ref = grads(grad_H)
+    grad_H[:, N:] = float("nan")
+    for g, g_ref in zip(grads(grad_H), ref):
+        assert torch.isfinite(g).all()
+        torch.testing.assert_close(g, g_ref, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("cfg", mhc_configs, ids=MHCConfig.desc)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 def test_mhc_scale(cfg: MHCConfig, dtype):
