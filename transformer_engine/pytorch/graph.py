@@ -835,6 +835,12 @@ def _make_graphed_callables(
                                 f"get {ceil(c_id) - c_id}."
                             )
                         if not need_bwd_dw_graph[per_callable_bwd_idx]:
+                            if any(
+                                getattr(module, "wgrad_store", None) is not None
+                                and module.wgrad_store.delay_wgrad_compute()
+                                for module in visited_te_modules.get(per_callable_bwd_idx, ())
+                            ):
+                                continue
                             raise RuntimeError(
                                 "No module needs wgrad computation but get float in order"
                             )
