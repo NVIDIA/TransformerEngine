@@ -1024,6 +1024,9 @@ def moe_permute_and_pad_with_probs(
                 .to(inp.device, non_blocking=True)
             )
         num_out_tokens = int(target_tokens_per_expert.sum().item())
+        target_tokens_per_expert = target_tokens_per_expert.pin_memory().to(
+            inp.device, non_blocking=True
+        )
     else:
         # Ensure tokens_per_expert is on the same device as input to avoid device transfers
         if tokens_per_expert.device != inp.device:
