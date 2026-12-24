@@ -22,6 +22,7 @@ For reproducibility use: torch.manual_seed(0)
 """
 
 import os
+import subprocess
 import tempfile
 import pytest
 import warnings
@@ -1217,7 +1218,23 @@ def test_trt_integration(fp8_recipe: recipe.Recipe):
                     custom_translation_table=te_translation_table,
                 )
 
-        os.system(f"trtexec --onnx={onnx_path} --saveEngine={onnx_path}.engine")
+        build = subprocess.run(
+            ["trtexec", f"--onnx={onnx_path}", f"--saveEngine={onnx_path}.engine"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        # Fusing FP32 bias into MXFP8 GEMM can fail tactic selection on SM120.
+        # Match the builder error until we have more info from TensorRT
+        if (
+            build.returncode != 0
+            and isinstance(fp8_recipe, recipe.MXFP8BlockScaling)
+            and torch.cuda.get_device_capability() == (12, 0)
+            and "Autotuner: no tactics to implement operation" in build.stderr
+            and "node_mxfp8_dequantize" in build.stderr
+        ):
+            pytest.xfail("TensorRT has no tactic for the MXFP8 GEMM on SM120")
+        assert build.returncode == 0, build.stdout + build.stderr
 
         # Run TRT engine
         logger = trt.Logger(trt.Logger.WARNING)

@@ -1428,6 +1428,10 @@ void group_hadamard_transform_cast_fusion_graph_safe(const GroupedTensor *input,
   NVTE_CHECK(is_const_last_dim,
              "Currently we only support const last dimension for graph safe hadamard transform.");
 
+  const int sm = transformer_engine::cuda::sm_arch();
+  // TODO(KshitijLakhani): Dispatch to the SM12x grouped RHT cast when it lands.
+  NVTE_CHECK(sm / 10 != 12, "Graph-safe grouped NVFP4 RHT is unavailable on SM12x.");
+
   auto sm_count = transformer_engine::cuda::sm_count();
 
   int k_tile_size = 1024;
