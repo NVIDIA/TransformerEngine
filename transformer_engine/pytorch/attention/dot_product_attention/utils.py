@@ -2391,7 +2391,10 @@ def get_alibi(
         _alibi_cache["_num_heads"] = num_heads
         _alibi_cache["_alibi_slopes_require_update"] = False
 
-    if _alibi_cache["_alibi_bias_require_update"]:
+    # A padding-aware bias depends on the per-sequence lengths, which the cache does not key on.
+    # Build it on every call, and keep the flag set so that no later call reuses it.
+    padding_aware = actual_seqlens_q is not None or actual_seqlens_kv is not None
+    if _alibi_cache["_alibi_bias_require_update"] or padding_aware:
         assert _alibi_cache["_alibi_slopes"] is not None, "ALiBi slopes can not be None!"
         if _alibi_cache["_alibi_slopes"].dim() == 1:
             slopes_shape = torch.Size([1, _alibi_cache["_alibi_slopes"].shape[0], 1, 1])
@@ -2425,7 +2428,7 @@ def get_alibi(
         _alibi_cache["_alibi_bias"] = bias.contiguous().to(
             dtype=bias_dtype, device=te_device_type()
         )
-        _alibi_cache["_alibi_bias_require_update"] = False
+        _alibi_cache["_alibi_bias_require_update"] = padding_aware
 
     return _alibi_cache["_alibi_slopes"], _alibi_cache["_alibi_bias"]
 
