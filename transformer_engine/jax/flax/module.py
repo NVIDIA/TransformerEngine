@@ -432,7 +432,7 @@ class DenseGeneral(TransformerEngineBase):
         It should be a callable object with three arguments ``(jax.random.PRNGKey, shape, dtype)``.
     kernel_axes : Tuple[str, ...], default = ()
         The name of axes used to shard the weights with a corresponding mesh.
-    use_bias: bool, default = False
+    use_bias: bool, default = True
         Indicate whether to enable bias shifting.
         If set to ``False``, the layer will not learn an additive bias.
     bias_init: Initializer, default = flax.linen.initializers.zeros
