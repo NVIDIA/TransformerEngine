@@ -10,6 +10,7 @@ from typing import List, Optional, Tuple
 import pytest
 import torch
 import transformer_engine.pytorch as te
+from transformer_engine.common.recipe import MXFP8BlockScaling
 from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
 from transformer_engine.pytorch import (
     Quantizer,
@@ -97,6 +98,28 @@ def test_grouped_parameter_device_conversion(swap):
         torch.__future__.set_swap_module_params_on_conversion(previous_swap)
 
 
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+def test_grouped_parameter_noop_conversion_preserves_members():
+    """Moving an MXFP8 module to its current device or dtype keeps the expert views."""
+    with te.quantized_model_init(recipe=MXFP8BlockScaling()):
+        module = te.GroupedLinear(
+            2,
+            256,
+            256,
+            bias=False,
+            device="cuda",
+            params_dtype=torch.bfloat16,
+            single_grouped_weight=True,
+            use_grouped_tensor=True,
+        )
+    members = module.weight.quantized_tensors
+    assert members is not None and len(members) == 2
+    module.cuda(torch.cuda.current_device())
+    assert module.weight.quantized_tensors is members
+    module.bfloat16()
+    assert module.weight.quantized_tensors is members
+
+
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
 def test_quantized_grouped_tensor_device_conversion():
     """Conversion moves quantized buffers without changing their values or storage dtypes."""
@@ -134,18 +157,29 @@ def test_quantized_grouped_tensor_device_conversion():
 
 def test_grouped_parameter_data_assignment():
     """The data setter updates backing storage, not just the wrapper's TensorImpl."""
-    original = torch.randn(2, 32, 16)
-    parameter = torch.nn.Parameter(
-        GroupedTensor(
+
+    def grouped(data):
+        tensor = GroupedTensor(
             shape=(64, 16),
-            dtype=original.dtype,
+            dtype=data.dtype,
             num_tensors=2,
             shapes=[(32, 16)] * 2,
-            data=original.reshape(-1),
+            data=data.reshape(-1),
         )
-    )
+        tensor.quantized_tensors = tensor.split_into_quantized_tensors()
+        return tensor
+
+    original = torch.randn(2, 32, 16)
+    parameter = torch.nn.Parameter(grouped(original))
+    # A different storage on the same device must bring its own member views.
+    other = grouped(torch.randn_like(original))
+    parameter.data = other
+    assert parameter.quantized_tensors is other.quantized_tensors
+    assert parameter.rowwise_data.data_ptr() == other.rowwise_data.data_ptr()
+
     replacement = torch.randn_like(original, device="cuda")
     parameter.data = replacement
+    assert parameter.quantized_tensors is None
     assert parameter.device == parameter.rowwise_data.device == replacement.device
     assert parameter.rowwise_data.data_ptr() == replacement.data_ptr()
     torch.testing.assert_close(torch.stack(parameter.split_into_quantized_tensors()), replacement)
