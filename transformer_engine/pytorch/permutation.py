@@ -485,6 +485,7 @@ def moe_permute_mask_map_backward(
     num_tokens: int,
     num_experts: int,
     hidden_size: int,
+    fwd_padding_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Backward pass for MoE permute with mask router map."""
     act_grad, probs_grad = triton_permutation.unpermute_with_mask_map(
@@ -496,6 +497,7 @@ def moe_permute_mask_map_backward(
         num_tokens,
         num_experts,
         hidden_size,
+        (fwd_padding_mask if fwd_padding_mask is not None and fwd_padding_mask.numel() else None),
     )
     if probs_grad is None:
         probs_grad = torch.empty(0, device=permuted_act_grad.device)
@@ -511,6 +513,7 @@ def _moe_permute_mask_map_backward_fake(  # pylint: disable=unused-argument
     num_tokens: int,
     num_experts: int,
     hidden_size: int,
+    fwd_padding_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fake for backward shape inference."""
     act_grad = torch.empty(
@@ -530,9 +533,12 @@ def _moe_permute_mask_map_backward_fake(  # pylint: disable=unused-argument
 def _moe_permute_mask_map_setup_context(ctx, inputs, output):
     """Save context for backward pass."""
     inp, routing_map, _num_out_tokens, probs, pad_offsets = inputs
-    _output_tensor, row_id_map, _permuted_probs = output
+    _output_tensor, row_id_map, permuted_probs = output
     ctx.empty_input = inp.size(0) == 0
     ctx.save_for_backward(row_id_map, pad_offsets)
+    ctx.padding_rows = (
+        (permuted_probs.detach() == 0.0).contiguous() if permuted_probs.numel() else None
+    )
     ctx.num_experts = routing_map.size(1)
     ctx.num_tokens = inp.size(0)
     ctx.hidden_size = inp.size(1) if not ctx.empty_input else 0
@@ -571,6 +577,7 @@ def _moe_permute_mask_map_backward_wrapper(
         ctx.num_tokens,
         ctx.num_experts,
         ctx.hidden_size,
+        ctx.padding_rows,
     )
 
     if not ctx.needs_probs_grad or probs_grad.numel() == 0:
