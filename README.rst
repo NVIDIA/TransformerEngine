@@ -37,7 +37,9 @@ Highlights
 News
 ====
 
+* **[12/2026]** `Ensuring Causality in MXFP8 Attention <https://www.sarvam.ai/blogs/causal-mxfp8-attention>`_ identifies future-token leakage in stock cuDNN MXFP8 attention and describes Sarvam's upstream fix for Transformer Engine.
 * **[09/2026]** `Transformer Engine v2.19 <https://github.com/NVIDIA/TransformerEngine/releases/tag/v2.19>`_ adds Rubin support, hybrid quantization, MXFP8 EP communication, and expanded FP8 attention support.
+* **[09/2026]** `Efficient MoE Training for Biological Foundation Models <https://developer.nvidia.com/blog/?p=122860>`_ shows how Transformer Engine grouped operations, fusion, and MXFP8 accelerate MoE training.
 * **[09/2026]** `Accelerating Dropless MoE Training in JAX with NVIDIA Transformer Engine <https://developer.nvidia.com/blog/accelerating-dropless-moe-training-in-jax-with-nvidia-transformer-engine/>`_ describes optimized JAX MoE training on GB200 and GB300 systems.
 * **[08/2026]** `Transformer Engine v2.18 <https://github.com/NVIDIA/TransformerEngine/releases/tag/v2.18>`_ adds FP8 block scaling in PyTorch, zero-copy EP, and CUDA Graph support for THD attention.
 * **[07/2026]** `Transformer Engine v2.17 <https://github.com/NVIDIA/TransformerEngine/releases/tag/v2.17>`_ introduces NCCL-backed EP for PyTorch and JAX, faster MoE routing, and a JAX Flax MoE block.
@@ -80,7 +82,7 @@ Transformer Engine has been integrated with popular LLM frameworks such as:
 * `NVIDIA BioNeMo Recipes <https://github.com/NVIDIA-BioNeMo/bionemo-recipes>`_
 * `NVIDIA JAX Toolbox <https://github.com/NVIDIA/JAX-Toolbox>`_
 * `NVIDIA Megatron-LM <https://github.com/NVIDIA/Megatron-LM>`_
-* `NVIDIA NeMo Megatron Bridge <https://github.com/NVIDIA-NeMo/Megatron-Bridge>`_
+* `MaxText <https://github.com/AI-Hypercomputer/maxtext>`_
 * `Amazon SageMaker Model Parallel Library <https://docs.aws.amazon.com/sagemaker/latest/dg/model-parallel-core-features-v2-tensor-parallelism.html>`_
 
 See `Ecosystem and historical integrations <docs/ecosystem.rst>`_ for additional
