@@ -47,6 +47,10 @@ class MakeExtraOutput(BasicOperation):
         super().__init__()
         self._in_place: bool = in_place
 
+    def compile_unsupported_reason(self, mode: str) -> Optional[str]:
+        del mode
+        return f"{self.__class__.__name__} with in_place=True" if self._in_place else None
+
     def op_forward(self, *args, **kwargs) -> None:
         raise RuntimeError(
             f"{self.__class__.__name__} operation has "
@@ -72,8 +76,16 @@ class MakeExtraOutput(BasicOperation):
         prev_op_grad_output_quantizer: Optional[Quantizer],
         next_op_input_quantizer: Optional[Quantizer],
         basic_op_kwargs: list[dict[str, Any]],
+        use_custom_ops: bool = False,
     ) -> tuple[torch.Tensor, Sequence[Sequence[torch.Tensor]]]:
-        return input_, [(input_,)]
+        del use_custom_ops
+        # Dynamo's AutogradFunctionApply fails if forward returns the same proxy node twice.
+        extra_output = (
+            input_.view_as(input_)
+            if torch.compiler.is_compiling() and isinstance(input_, torch.Tensor)
+            else input_
+        )
+        return input_, [(extra_output,)]
 
     def fuser_backward(
         self,
@@ -81,11 +93,13 @@ class MakeExtraOutput(BasicOperation):
         grad_output: torch.Tensor,
         *,
         basic_op_grad_extra_outputs: list[tuple[Optional[torch.Tensor], ...]],
+        use_custom_ops: bool = False,
     ) -> tuple[
         torch.Tensor,
         Iterable[Iterable[Optional[torch.Tensor]]],
         Iterable[Iterable[Optional[torch.Tensor]]],
     ]:
+        del use_custom_ops
         grad_extra_output = basic_op_grad_extra_outputs[0][0]
         if grad_extra_output is None:
             # Extra output is not consumed, so its gradient is zero
