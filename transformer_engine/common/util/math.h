@@ -42,7 +42,27 @@ __device__ inline OType sigmoid(const IType val, const Empty&) {
   return 1.f / (1.f + expf(-cval));
 }
 
-__device__ inline float sigmoidf(const float x) { return __frcp_rn(1.0f + __expf(-x)); }
+// Branch-free bitwise-equivalent reciprocal for 1 / (1 + __expf(-x)) under --use_fast_math.
+// nvcc expands __frcp_rn (rcp.rn.ftz.f32) into a Newton refinement behind a per-element divergent
+// branch for exponents {0, 253..255}. Since y = 1 + __expf(-x) is always >= 1 or NaN, exponent 0
+// cannot occur and the remaining special cases reduce to a single select on !(y < 2^126).
+// Guarded by NVTE_FAST_MATH (set alongside --use_fast_math in CMakeLists.txt, since nvcc
+// --use_fast_math does not define a preprocessor macro).
+__device__ inline float sigmoidf(const float x) {
+#if defined(__CUDA_ARCH__) && defined(NVTE_FAST_MATH)
+  const float y = 1.0f + __expf(-x);
+  float r0, e, r1;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r0) : "f"(y));
+  asm("fma.rn.f32 %0, %1, %2, 0fBF800000;" : "=f"(e) : "f"(y), "f"(r0));
+  asm("{\n\t.reg .f32 t;\n\tneg.f32 t, %1;\n\tadd.ftz.f32 %0, t, 0f80000000;\n\t}"
+      : "=f"(e)
+      : "f"(e));
+  asm("fma.rn.f32 %0, %1, %2, %1;" : "=f"(r1) : "f"(r0), "f"(e));
+  return !(y < 0x1p126f) ? r0 : r1;
+#else
+  return __frcp_rn(1.0f + __expf(-x));
+#endif
+}
 
 template <typename OType, typename IType>
 __device__ inline OType dsigmoid(const IType val, const Empty& e) {
