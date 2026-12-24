@@ -1199,6 +1199,95 @@ def test_custom_recipe_ds_multi_step():
     assert not torch.all(amax_snapshots[0] == 0), "amax_history should be updated after first step"
 
 
+def _forward_only_ds_factory(role):
+    """Delayed scaling for forward slots, high precision for backward slots."""
+    from transformer_engine.pytorch.quantization import DelayedScalingRequest
+    from transformer_engine.common.recipe import Format
+
+    if role is not None and role.tensor_type in ("input", "weight", "output"):
+        return DelayedScalingRequest(fp8_format=Format.HYBRID, amax_history_len=4)
+    return te.IdentityQuantizer()
+
+
+def test_custom_recipe_one_sided_ds_registers_only_ds_buffers():
+    """Only directions that own delayed-scaling buffers join the amax reduction."""
+    from transformer_engine.pytorch.quantization import CustomRecipeState, FP8GlobalStateManager
+
+    custom_recipe = recipe.CustomRecipe(qfactory=_forward_only_ds_factory)
+    device = torch.device("cpu")
+    fwd_state = CustomRecipeState(
+        custom_recipe,
+        mode="forward",
+        num_quantizers=3,
+        device=device,
+        roles=[
+            QuantizerRole(module_type="linear", tensor_type=t)
+            for t in ("input", "weight", "output")
+        ],
+    )
+    bwd_state = CustomRecipeState(
+        custom_recipe,
+        mode="backward",
+        num_quantizers=2,
+        device=device,
+        roles=[
+            QuantizerRole(module_type="linear", tensor_type=t)
+            for t in ("grad_output", "grad_input")
+        ],
+    )
+    fwd_state.make_quantizers()
+    bwd_state.make_quantizers()
+    assert fwd_state._has_delayed_scaling
+    assert not bwd_state._has_delayed_scaling
+
+    fp8_meta = {
+        "recipe": custom_recipe,
+        "scaling_fwd": fwd_state,
+        "scaling_bwd": bwd_state,
+        "fp8_group": None,
+    }
+    FP8GlobalStateManager.reset()
+    try:
+        FP8GlobalStateManager.add_fp8_tensors_to_global_buffer(fp8_meta)
+        keys = list(FP8GlobalStateManager.quantization_state.global_amax_history_buffer)
+        assert len(keys) == 1 and keys[0].startswith("forward")
+        assert (
+            FP8GlobalStateManager.quantization_state.global_amax_history_buffer[keys[0]][0]
+            is fwd_state.amax_history
+        )
+    finally:
+        FP8GlobalStateManager.reset()
+
+
+def test_custom_recipe_forward_only_ds_checkpoint(monkeypatch):
+    """Train, save and load a module whose CustomRecipe uses delayed scaling only in forward."""
+    available, reason = te.is_fp8_available(return_reason=True)
+    if not torch.cuda.is_available() or not available:
+        pytest.skip(f"FP8 unsupported: {reason}")
+    monkeypatch.setenv("NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE", "1")
+
+    torch.manual_seed(0)
+    custom_recipe = recipe.CustomRecipe(qfactory=_forward_only_ds_factory)
+    model = Linear(64, 64, params_dtype=torch.bfloat16, bias=False).cuda()
+    for _ in range(2):
+        inp = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        with autocast(enabled=True, recipe=custom_recipe):
+            out = model(inp)
+        out.float().sum().backward()
+
+    fwd_state = model.fp8_meta["scaling_fwd"]
+    assert fwd_state._has_delayed_scaling
+    assert not model.fp8_meta["scaling_bwd"]._has_delayed_scaling
+    assert not torch.all(fwd_state.amax_history == 0)
+
+    state_dict = model.state_dict()
+    loaded = Linear(64, 64, params_dtype=torch.bfloat16, bias=False).cuda()
+    loaded.load_state_dict(state_dict)
+    loaded_state = loaded.fp8_meta["scaling_fwd"]
+    torch.testing.assert_close(loaded_state.scale, fwd_state.scale)
+    torch.testing.assert_close(loaded_state.amax_history, fwd_state.amax_history)
+
+
 # ----------------------------------------------------------------------
 # State preservation across role-driven rebuilds
 # ----------------------------------------------------------------------
