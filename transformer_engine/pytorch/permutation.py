@@ -1019,7 +1019,7 @@ def moe_permute_and_pad_with_probs(
             pad_lengths = target_tokens_per_expert - tokens_per_expert_i64
             cum_pad = torch.cumsum(pad_lengths, dim=0)
             pad_offsets = (
-                torch.cat([torch.zeros(1, dtype=cum_pad.dtype), cum_pad[:-1]])
+                torch.cat([cum_pad.new_zeros(1), cum_pad[:-1]])
                 .pin_memory()
                 .to(inp.device, non_blocking=True)
             )
