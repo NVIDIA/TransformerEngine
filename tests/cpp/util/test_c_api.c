@@ -291,12 +291,19 @@ void call_every_c_api_function(void) {
   nvte_multi_tensor_unscale_l2norm_cuda(0, NULL, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, 0, 0,
                                         NULL);
   nvte_multi_tensor_adam_cuda(0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL);
+  nvte_multi_tensor_adam_sr_cuda(0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, NULL);
   nvte_multi_tensor_adam_param_remainder_cuda(0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL);
+  nvte_multi_tensor_adam_param_remainder_sr_cuda(0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL,
+                                                 NULL);
   nvte_multi_tensor_adam_fp8_cuda(0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL);
   nvte_multi_tensor_adam_capturable_cuda(0, NULL, NULL, 0, 0, NULL, 0, 0, 0, NULL, 0, 0, 0, NULL,
                                          NULL);
+  nvte_multi_tensor_adam_capturable_sr_cuda(0, NULL, NULL, 0, 0, NULL, 0, 0, 0, NULL, 0, 0, 0, NULL,
+                                            NULL, NULL);
   nvte_multi_tensor_adam_capturable_master_cuda(0, NULL, NULL, 0, 0, NULL, 0, 0, 0, NULL, 0, 0, 0,
                                                 NULL, NULL);
+  nvte_multi_tensor_adam_capturable_master_sr_cuda(0, NULL, NULL, 0, 0, NULL, 0, 0, 0, NULL, 0, 0,
+                                                   0, NULL, NULL, NULL);
   nvte_multi_tensor_sgd_cuda(0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL);
   nvte_multi_tensor_scale_cuda(0, NULL, NULL, 0, 0, 0, NULL);
   nvte_multi_tensor_scale_tensor_cuda(0, NULL, NULL, 0, 0, NULL, NULL);
