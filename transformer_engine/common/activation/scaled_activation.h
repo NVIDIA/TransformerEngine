@@ -73,6 +73,20 @@ void launch_scaled_gated_backward(const NVTETensor grad, const NVTETensor input,
                                   int64_t glu_interleave_size, cudaStream_t stream,
                                   const char *api_name);
 
+// Grouped variants: unquantized grouped tensors whose rows past the last group are skipped. The
+// output (grad_input in the backward) carries the group metadata. Contiguous GLU layout only.
+template <typename ParamOP, float (*ActOP)(float, const ParamOP &)>
+void launch_group_scaled_gated_forward(const NVTEGroupedTensor input, const NVTETensor act_scales,
+                                       NVTEGroupedTensor output, ParamOP param, cudaStream_t stream,
+                                       const char *api_name);
+
+template <typename ParamOP, float (*ActOP)(float, const ParamOP &),
+          float (*DActOP)(float, const ParamOP &)>
+void launch_group_scaled_gated_backward(const NVTEGroupedTensor grad, const NVTEGroupedTensor input,
+                                        const NVTETensor act_scales, NVTEGroupedTensor grad_input,
+                                        NVTETensor grad_act_scales, ParamOP param,
+                                        cudaStream_t stream, const char *api_name);
+
 template <typename ParamOP, float (*ActOP)(float, const ParamOP &)>
 void launch_scaled_unary_forward(const NVTETensor input, const NVTETensor act_scales,
                                  NVTETensor output, ParamOP param, cudaStream_t stream,
