@@ -34,6 +34,11 @@ class Float8BlockQuantizer(Quantizer):
     This class is typically used to convert a high-precision tensor
     (e.g. in FP32 or BF16) into a quantized tensor (e.g. in FP8).
 
+    For 1D blocks, ``rowwise_scale_layout`` defaults to ``ROWWISE_GEMM_READY``.
+    ``ROWWISE_COMPACT`` stores one row of scales per token for EP transport.
+    Compact rowwise scales must be converted before GEMM; columnwise scales
+    are unaffected.
+
     """
 
     dtype: DType
@@ -41,6 +46,7 @@ class Float8BlockQuantizer(Quantizer):
     amax_epsilon: float
     force_pow_2_scales: bool
     block_scaling_dim: int
+    rowwise_scale_layout_value: int
 
     def __init__(
         self,
@@ -51,6 +57,9 @@ class Float8BlockQuantizer(Quantizer):
         amax_epsilon: float = 0.0,
         force_pow_2_scales: bool = True,
         block_scaling_dim: int = 2,
+        rowwise_scale_layout: tex.FP8BlockwiseRowwiseOption = (
+            tex.FP8BlockwiseRowwiseOption.ROWWISE_GEMM_READY
+        ),
     ) -> None:
         super().__init__(rowwise=rowwise, columnwise=columnwise)
         self.dtype = fp8_dtype
@@ -58,6 +67,21 @@ class Float8BlockQuantizer(Quantizer):
         self.force_pow_2_scales = force_pow_2_scales
         self.amax_epsilon = amax_epsilon
         self.block_scaling_dim = block_scaling_dim
+        if rowwise_scale_layout not in (
+            tex.FP8BlockwiseRowwiseOption.ROWWISE_GEMM_READY,
+            tex.FP8BlockwiseRowwiseOption.ROWWISE_COMPACT,
+        ):
+            raise ValueError("rowwise_scale_layout must be GEMM_READY or COMPACT")
+        self.rowwise_scale_layout = int(rowwise_scale_layout)
+
+    @property
+    def rowwise_scale_layout(self):
+        """Public pybind enum, backed by a compile-safe integer value field."""
+        return tex.FP8BlockwiseRowwiseOption(self.rowwise_scale_layout_value)
+
+    @rowwise_scale_layout.setter
+    def rowwise_scale_layout(self, value):
+        self.rowwise_scale_layout_value = int(value)
 
     def copy(self) -> Float8BlockQuantizer:
         """Create shallow copy"""
@@ -69,6 +93,7 @@ class Float8BlockQuantizer(Quantizer):
             block_scaling_dim=self.block_scaling_dim,
             amax_epsilon=self.amax_epsilon,
             force_pow_2_scales=self.force_pow_2_scales,
+            rowwise_scale_layout=self.rowwise_scale_layout,
         )
         quantizer.internal = self.internal
         quantizer.optimize_for_gemm = self.optimize_for_gemm
@@ -84,6 +109,7 @@ class Float8BlockQuantizer(Quantizer):
                 "fp8_dtype": self.dtype,
                 "quantizer": self,
                 "is_2D_scaled": self.block_scaling_dim == 2,
+                "block_scaling_rowwise_scale_layout": self.rowwise_scale_layout_value,
                 "fake_dtype": fake_dtype,
             },
         }
@@ -165,8 +191,8 @@ class Float8BlockQuantizer(Quantizer):
         """Scaling tensor shape.
 
         This method determines the shape of the scaling tensor based
-        on the quantizer configuration. The scales are padded to
-        multiples of 4 for compatibility with GEMM.
+        on the quantizer configuration. GEMM-ready scales are padded to
+        multiples of 4. Compact rowwise scales are not padded.
 
         Parameters
         ----------
@@ -207,6 +233,8 @@ class Float8BlockQuantizer(Quantizer):
                 (dim0 + self.block_len - 1) // self.block_len,
                 round_up_to_nearest_multiple(dim1, 4),
             )
+        if self.rowwise_scale_layout == tex.FP8BlockwiseRowwiseOption.ROWWISE_COMPACT:
+            return (dim0, (dim1 + self.block_len - 1) // self.block_len)
         return (
             (dim1 + self.block_len - 1) // self.block_len,
             round_up_to_nearest_multiple(dim0, 4),
@@ -270,7 +298,7 @@ class Float8BlockwiseQTensor(Float8BlockwiseQTensorStorage, QuantizedTensor):
     rowwise_data : torch.Tensor
           FP8 data in a uint8 tensor matching shape of dequantized tensor.
     rowwise_scale_inv : torch.Tensor
-          FP32 dequantization scales in GEMM format for dequantizing rowwise_data.
+          FP32 dequantization scales in GEMM-ready or compact rowwise format.
     columnwise_data : Optional[torch.Tensor]
           FP8 data in a uint8 tensor matching shape of dequantized tensor transpose.
     columnwise_scale_inv : Optional[torch.Tensor]
@@ -468,6 +496,7 @@ class Float8BlockwiseQTensor(Float8BlockwiseQTensorStorage, QuantizedTensor):
                 self._quantizer,
                 self._is_2D_scaled,
                 None,  # data_format
+                self._block_scaling_rowwise_scale_layout,
             ),
         )
 
@@ -484,6 +513,9 @@ class Float8BlockwiseQTensor(Float8BlockwiseQTensorStorage, QuantizedTensor):
         quantizer: Quantizer,
         is_2D_scaled: bool,
         data_format: Any = None,
+        block_scaling_rowwise_scale_layout: int = int(
+            tex.FP8BlockwiseRowwiseOption.ROWWISE_GEMM_READY
+        ),
     ) -> Float8BlockwiseQTensor:
         """This classmethod is kept for backward compatibility only.
         ``__reduce_ex__`` used to point at this classmethod, but bound
@@ -508,6 +540,7 @@ class Float8BlockwiseQTensor(Float8BlockwiseQTensorStorage, QuantizedTensor):
             quantizer,
             is_2D_scaled,
             data_format,
+            block_scaling_rowwise_scale_layout,
         )
 
     def _get_data(self) -> Float8BlockwiseQTensor:
@@ -532,6 +565,8 @@ class Float8BlockwiseQTensor(Float8BlockwiseQTensorStorage, QuantizedTensor):
             dst._fp8_dtype = src._fp8_dtype
             dst._rowwise_scale_inv = src._rowwise_scale_inv
             dst._columnwise_scale_inv = src._columnwise_scale_inv
+            dst._is_2D_scaled = src._is_2D_scaled
+            dst._block_scaling_rowwise_scale_layout = src._block_scaling_rowwise_scale_layout
 
         # Check that tensor dimensions match
         if (
@@ -712,6 +747,7 @@ def _make_float8_blockwise_tensor_in_reduce_ex(
     quantizer: Quantizer,
     is_2D_scaled: bool,
     data_format: Any = None,  # pylint: disable=unused-argument
+    block_scaling_rowwise_scale_layout: int = int(tex.FP8BlockwiseRowwiseOption.ROWWISE_GEMM_READY),
 ) -> Float8BlockwiseQTensor:
     """Reconstruct a ``Float8BlockwiseQTensor`` from its ``__reduce_ex__`` payload."""
     # Infer device from inner buffers so the wrapper subclass stays
@@ -731,6 +767,7 @@ def _make_float8_blockwise_tensor_in_reduce_ex(
         dtype=dtype,
         quantizer=quantizer,
         is_2D_scaled=is_2D_scaled,
+        block_scaling_rowwise_scale_layout=block_scaling_rowwise_scale_layout,
         device=device,
     )
 
@@ -815,6 +852,7 @@ class _ViewFunc(torch.autograd.Function):
             columnwise_scale_inv=tensor._columnwise_scale_inv,
             quantizer=tensor._quantizer,
             is_2D_scaled=tensor._is_2D_scaled,
+            block_scaling_rowwise_scale_layout=tensor._block_scaling_rowwise_scale_layout,
             requires_grad=tensor.requires_grad,
             device=tensor.device,
         )
@@ -845,6 +883,7 @@ class _ViewFunc(torch.autograd.Function):
                 fp8_dtype=grad._fp8_dtype,
                 quantizer=grad._quantizer,
                 is_2D_scaled=grad._is_2D_scaled,
+                block_scaling_rowwise_scale_layout=grad._block_scaling_rowwise_scale_layout,
                 requires_grad=grad.requires_grad,
                 device=grad.device,
             )
@@ -931,6 +970,7 @@ class _ReshapeFunc(torch.autograd.Function):
             columnwise_scale_inv=tensor._columnwise_scale_inv,
             quantizer=tensor._quantizer,
             is_2D_scaled=tensor._is_2D_scaled,
+            block_scaling_rowwise_scale_layout=tensor._block_scaling_rowwise_scale_layout,
             requires_grad=tensor.requires_grad,
             device=tensor.device,
         )
@@ -960,6 +1000,7 @@ class _ReshapeFunc(torch.autograd.Function):
                 fp8_dtype=grad._fp8_dtype,
                 quantizer=grad._quantizer,
                 is_2D_scaled=grad._is_2D_scaled,
+                block_scaling_rowwise_scale_layout=grad._block_scaling_rowwise_scale_layout,
                 requires_grad=grad.requires_grad,
                 device=grad.device,
             )

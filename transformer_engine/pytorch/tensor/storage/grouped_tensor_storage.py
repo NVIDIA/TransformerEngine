@@ -8,6 +8,7 @@ from typing import Optional, Tuple, List, Union
 import math
 
 import torch
+import transformer_engine_torch as tex
 from ...quantized_tensor import QuantizedTensorStorage, Quantizer
 from ...constants import DType, TE_DType
 
@@ -75,6 +76,9 @@ class GroupedTensorStorage:
         requires_grad: bool = False,
         stride: Optional[List[int]] = None,
         with_gemm_swizzled_scales: bool = False,
+        block_scaling_rowwise_scale_layout: int = int(
+            tex.FP8BlockwiseRowwiseOption.ROWWISE_GEMM_READY
+        ),
         row_scaled_nvfp4: bool = False,
         nvfp4_use_4over6: bool = False,
         nvfp4_e4m3_max: int = 0,
@@ -156,6 +160,7 @@ class GroupedTensorStorage:
         instance.quantized_tensors = None
 
         instance._with_gemm_swizzled_scales = with_gemm_swizzled_scales
+        instance._block_scaling_rowwise_scale_layout = int(block_scaling_rowwise_scale_layout)
         instance.row_scaled_nvfp4 = row_scaled_nvfp4
         instance.nvfp4_use_4over6 = nvfp4_use_4over6
         instance.nvfp4_e4m3_max = nvfp4_e4m3_max
@@ -185,6 +190,9 @@ class GroupedTensorStorage:
         requires_grad: bool = False,
         stride: Optional[List[int]] = None,
         with_gemm_swizzled_scales: bool = False,
+        block_scaling_rowwise_scale_layout: int = int(
+            tex.FP8BlockwiseRowwiseOption.ROWWISE_GEMM_READY
+        ),
         row_scaled_nvfp4: bool = False,
         nvfp4_use_4over6: bool = False,
         nvfp4_e4m3_max: int = 0,
@@ -214,6 +222,7 @@ class GroupedTensorStorage:
             requires_grad=requires_grad,
             stride=stride,
             with_gemm_swizzled_scales=with_gemm_swizzled_scales,
+            block_scaling_rowwise_scale_layout=block_scaling_rowwise_scale_layout,
             row_scaled_nvfp4=row_scaled_nvfp4,
             nvfp4_use_4over6=nvfp4_use_4over6,
             nvfp4_e4m3_max=nvfp4_e4m3_max,
@@ -652,6 +661,7 @@ class GroupedTensorStorage:
             scale_inv_offsets=self.scale_inv_offsets,
             columnwise_scale_inv_offsets=self.columnwise_scale_inv_offsets,
             with_gemm_swizzled_scales=self._with_gemm_swizzled_scales,
+            block_scaling_rowwise_scale_layout=self._block_scaling_rowwise_scale_layout,
             row_scaled_nvfp4=self.row_scaled_nvfp4,
             nvfp4_use_4over6=self.nvfp4_use_4over6,
             nvfp4_e4m3_max=self.nvfp4_e4m3_max,
@@ -789,6 +799,7 @@ class GroupedTensorStorage:
         row_scaled_nvfp4 = False
         nvfp4_use_4over6 = False
         nvfp4_e4m3_max = 0
+        rowwise_layout = tex.FP8BlockwiseRowwiseOption.ROWWISE_GEMM_READY
         if no_quantization:
             assert dtype is not None, "dtype must be provided for unquantized GroupedTensor"
             if rowwise_usage:
@@ -898,6 +909,7 @@ class GroupedTensorStorage:
                     )
         elif compatible_recipe.float8_block_scaling():
             scale_inv_dtype = DType.kFloat32
+            rowwise_layout = quantizer.rowwise_scale_layout
 
             if rowwise_usage:
                 # Allocate rowwise data buffer (1D flattened, uint8)
@@ -984,6 +996,7 @@ class GroupedTensorStorage:
             offsets=offsets,
             scale_inv_offsets=scale_inv_offsets,
             columnwise_scale_inv_offsets=columnwise_scale_inv_offsets,
+            block_scaling_rowwise_scale_layout=rowwise_layout,
             with_gemm_swizzled_scales=(
                 quantizer.optimize_for_gemm if quantizer is not None else False
             ),
@@ -1108,17 +1121,25 @@ class GroupedTensorStorage:
 
             return result
 
-        # Case 2: Quantized tensors
-        recipe = self.quantizer._get_compatible_recipe()
+        # Grouped quantization and requantization can produce GEMM-ready scales
+        # even when the original quantizer produces compact wire scales.
+        quantizer = self.quantizer
+        recipe = quantizer._get_compatible_recipe()
+        if (
+            recipe.float8_block_scaling()
+            and quantizer.block_scaling_dim == 1
+            and quantizer.rowwise_scale_layout_value != self._block_scaling_rowwise_scale_layout
+        ):
+            quantizer = quantizer.copy()
+            quantizer.rowwise_scale_layout = self._block_scaling_rowwise_scale_layout
 
-        # populate scale_inv_offsets from the tensor offsets
         if self.scale_inv is not None and self.scale_inv_offsets is None:
             if recipe.nvfp4() or recipe.mxfp8() or recipe.float8_block_scaling():
                 cum = 0
                 scale_inv_offsets = [0]
                 for i in range(self.num_tensors):
                     tensor_shape = self.tensor_shapes[i]
-                    scale_shape = self.quantizer.get_scale_shape(tensor_shape, False)
+                    scale_shape = quantizer.get_scale_shape(tensor_shape, False)
                     cum += math.prod(scale_shape)
                     scale_inv_offsets.append(cum)
                 self.scale_inv_offsets = scale_inv_offsets
@@ -1128,7 +1149,7 @@ class GroupedTensorStorage:
                 columnwise_scale_inv_offsets = [0]
                 for i in range(self.num_tensors):
                     tensor_shape = self.tensor_shapes[i]
-                    scale_shape = self.quantizer.get_scale_shape(tensor_shape, True)
+                    scale_shape = quantizer.get_scale_shape(tensor_shape, True)
                     cum += math.prod(scale_shape)
                     columnwise_scale_inv_offsets.append(cum)
                 self.columnwise_scale_inv_offsets = columnwise_scale_inv_offsets
@@ -1157,7 +1178,6 @@ class GroupedTensorStorage:
                 nvfp4_columnwise_amax_offsets = list(range(self.num_tensors + 1))
 
         for i in range(self.num_tensors):
-            quantizer = self.quantizer
             # Get tensor shape
             tensor_shape = self.tensor_shapes[i]
             numel = math.prod(tensor_shape)
@@ -1315,6 +1335,7 @@ class GroupedTensorStorage:
                     fp8_dtype=quantizer.dtype,
                     quantizer=quantizer,
                     is_2D_scaled=is_2D_scaled,
+                    block_scaling_rowwise_scale_layout=self._block_scaling_rowwise_scale_layout,
                 )
                 result.append(tensor)
 
