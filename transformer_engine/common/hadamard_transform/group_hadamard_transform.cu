@@ -489,7 +489,7 @@ void group_hadamard_transform_amax(const Tensor& input_, std::vector<Tensor*>& o
   constexpr uint64_t kBuffDimX = 64;
   constexpr uint64_t kBuffDimY = 64;
 
-  alignas(64) CUtensorMap tensor_map_input{};
+  alignas(128) CUtensorMap tensor_map_input{};
 
   create_2D_tensor_map(
       /*tensorMap=*/tensor_map_input,
