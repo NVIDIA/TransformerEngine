@@ -1045,6 +1045,7 @@ class FlashAttention(torch.nn.Module):
         cu_seqlens_q_padded: Optional[torch.Tensor] = None,
         cu_seqlens_kv_padded: Optional[torch.Tensor] = None,
         load_balancing_strategy=CPLoadBalancingStrategy.DUAL_CHUNK_SWAP,
+        is_gemm_a2a_fused=False,
     ) -> torch.Tensor:
         """flash-attn fprop"""
 
@@ -1122,8 +1123,8 @@ class FlashAttention(torch.nn.Module):
             if qkv_format in ["sbhd", "bshd"]:
                 batch_size = query_layer.shape[0]
                 max_seqlen_q, max_seqlen_kv = query_layer.shape[1], key_layer.shape[1]
-                max_seqlen_q *= cp_size
-                max_seqlen_kv *= cp_size
+                max_seqlen_q *= 1 if is_gemm_a2a_fused else cp_size
+                max_seqlen_kv *= 1 if is_gemm_a2a_fused else cp_size
 
                 if "padding" in attn_mask_type:
                     assert (
@@ -1302,6 +1303,7 @@ class FlashAttention(torch.nn.Module):
                     use_flash_attn_4=use_flash_attn_4,
                     fp8_output=fp8_output,
                     load_balancing_strategy=load_balancing_strategy,
+                    is_gemm_a2a_fused=is_gemm_a2a_fused,
                 )
         else:
             if is_cpu_offload_enabled():
@@ -1535,6 +1537,11 @@ class FlashAttention(torch.nn.Module):
                     batch_size,
                     context_len,
                 )
+
+        if is_gemm_a2a_fused:
+            # The projection exchanged QKV, so Flash has the full sequence in BSHD or THD.
+            output = output.flatten(-2)
+            return output.transpose(0, 1) if q_format == "sbhd" else output
 
         if q_format == "sbhd":
             # (bs)hd -> bs(hd) -> sb(hd)
@@ -2726,6 +2733,7 @@ class FusedAttention(torch.nn.Module):
         packed_kv: Optional[torch.Tensor] = None,
         bf16_backward: bool = False,
         load_balancing_strategy=CPLoadBalancingStrategy.DUAL_CHUNK_SWAP,
+        is_gemm_a2a_fused=False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """fused attention fprop"""
         assert (
@@ -2774,8 +2782,8 @@ class FusedAttention(torch.nn.Module):
                     batch_size = query_layer.shape[0]
                     max_seqlen_q = query_layer.shape[1]
                     max_seqlen_kv = key_layer.shape[1]
-                max_seqlen_q *= cp_size
-                max_seqlen_kv *= cp_size
+                max_seqlen_q *= 1 if is_gemm_a2a_fused else cp_size
+                max_seqlen_kv *= 1 if is_gemm_a2a_fused else cp_size
                 if "padding" in attn_mask_type:
                     assert (
                         not context_parallel
@@ -2893,6 +2901,7 @@ class FusedAttention(torch.nn.Module):
                     layer_number=self.layer_number,
                     return_max_logit=self.return_max_logit,
                     load_balancing_strategy=load_balancing_strategy,
+                    is_gemm_a2a_fused=is_gemm_a2a_fused,
                 )
         elif score_mod is not None:
             output = FusedAttentionWithScoreModFunc.apply(

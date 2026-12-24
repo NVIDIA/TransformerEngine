@@ -51,8 +51,13 @@ def _make_policies(policy_specs):
     ]
 
 
-@pytest.mark.parametrize("module_type", ("multihead_attention", "transformer_layer"))
-def test_thd_attention_policies_plumbed_through_attention_layers(module_type):
+@pytest.mark.parametrize(
+    "module_type,projection_cp_fusion",
+    (("multihead_attention", False), ("transformer_layer", False), ("multihead_attention", True)),
+)
+def test_thd_attention_policies_plumbed_through_attention_layers(
+    module_type, projection_cp_fusion, monkeypatch
+):
     """MHA and TransformerLayer should pass mixed THD policies to DPA."""
     dtype = torch.float16
     cu_seqlens = _make_cu_seqlens((7, 3, 5, 4))
@@ -85,6 +90,13 @@ def test_thd_attention_policies_plumbed_through_attention_layers(module_type):
             attn_input_format="thd",
             params_dtype=dtype,
         ).to(device="cuda")
+    if projection_cp_fusion:
+        from transformer_engine.pytorch.attention import fused_projection_cp, multi_head_attention
+
+        # Exercise MHA's eligibility predicate without a distributed group in this unit test.
+        monkeypatch.setattr(module.core_attention, "cp_comm_type", "a2a")
+        monkeypatch.setattr(multi_head_attention, "_projection_ops", fused_projection_cp)
+        monkeypatch.setattr(fused_projection_cp, "_group_mask", lambda group: True)
     module.eval()
 
     with torch.inference_mode():
