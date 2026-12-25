@@ -1044,6 +1044,7 @@ class GroupedRequantizeWarpTile:
         stream: cuda.CUstream,
     ):
         tiles = src_data.shape[0] // self.TILE * (self.hidden // self.TILE)
+        # TODO(Phuong): cap the grid with a persistent tile loop so EP can bound it by reserved_sms.
         self.kernel(src_data, src_sf, offsets, dst_data, dst_row_sf, dst_col_sf).launch(
             grid=((tiles + self.WarpsPerCta - 1) // self.WarpsPerCta, 1, 1),
             block=(self.WarpsPerCta * 32, 1, 1),
@@ -1247,7 +1248,7 @@ def _compile_warp_tile_requantization(input_dtype, hidden, swizzled, rowwise_out
             element_type,
             shape,
             stride_order=tuple(reversed(range(len(shape)))),
-            memspace=cute.AddressSpace.gmem,
+            memspace=cutlass.AddressSpace.gmem,
             assumed_align=16,
         )
 
@@ -1312,7 +1313,7 @@ def get_mxfp8_requantization_function(
                 element_type,
                 shape,
                 stride_order=tuple(reversed(range(len(shape)))),
-                memspace=cute.AddressSpace.gmem,
+                memspace=cutlass.AddressSpace.gmem,
                 assumed_align=16,
             )
 

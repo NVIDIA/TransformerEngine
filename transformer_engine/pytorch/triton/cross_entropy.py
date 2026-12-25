@@ -93,7 +93,8 @@ def cross_entropy_forward(
             COUNT_NON_IGNORE=reduce_loss,
             COPY_INPUT=not overwrite_input,
             COMPUTE_ARGMAX=compute_argmax,
-            BLOCK_SIZE=min(_FWD_BLOCK_SIZE, BLOCK_SIZE),
+            # At least 4: the argmax folds 4 positions per lane.
+            BLOCK_SIZE=max(4, min(_FWD_BLOCK_SIZE, BLOCK_SIZE)),
             num_warps=_FWD_NUM_WARPS,
         )
     else:

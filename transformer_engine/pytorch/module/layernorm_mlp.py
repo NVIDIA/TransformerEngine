@@ -1123,8 +1123,12 @@ def _layernorm_mlp_setup_ctx(
     bwd_args.zero_centered_gamma = fwd_args.zero_centered_gamma
     bwd_args.bwd_ln_sm_margin = fwd_args.bwd_ln_sm_margin
     bwd_args.return_layernorm_output = fwd_args.return_layernorm_output
+    # Whether the returned norm output is all-gathered, which is only done
+    # with sequence parallelism
     bwd_args.return_layernorm_output_gathered = (
-        fwd_args.return_layernorm_output_gathered and fwd_args.sequence_parallel
+        fwd_args.return_layernorm_output
+        and fwd_args.return_layernorm_output_gathered
+        and fwd_args.sequence_parallel
     )
 
     # Activation
@@ -1420,12 +1424,8 @@ def _layernorm_mlp_backward_impl(
             ln_out_total = ln_out
 
         # Check whether to output wgrad GEMM directly into main grad
-        if args.is_first_microbatch is not None:
-            accumulate_wgrad_into_param_main_grad = (
-                args.fuse_wgrad_accumulation and not args.is_first_microbatch
-            )
-        else:
-            accumulate_wgrad_into_param_main_grad = args.fuse_wgrad_accumulation
+        # Always add into main_grad: its owner sets it to zero at the start of each step.
+        accumulate_wgrad_into_param_main_grad = args.fuse_wgrad_accumulation
 
         # --------------------------------------------------
         # FC2 DGRAD
@@ -1564,9 +1564,7 @@ def _layernorm_mlp_backward_impl(
 
                 args.fc2_grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
 
-                # We use the send stream to copy into the userbuffers.
-                # This is the same stream that we will use to access the data in the AG,
-                # so we dont need to add any syncs yet.
+                # bulk_overlap_ag_with_external_gemm waits for the UB copy before sending.
                 with torch.cuda.stream(dgrad_send_stream):
                     grad_output, _ = fill_userbuffers_buffer_for_all_gather(
                         ub_obj_fc2_wgrad,
@@ -1674,19 +1672,30 @@ def _layernorm_mlp_backward_impl(
         elif args.debug:
             dact_func = _act_func(args.activation)[1]
             dact = dact_func(fc2_dgrad, fc1_out.to(args.activation_dtype), None, **act_params)
-            fc1_bias_grad = sum_bias_grad(dact)
+            if fc1_bias is not None:
+                fc1_bias_grad = sum_bias_grad(dact)
             dact = args.fc1_grad_output_quantizer(dact)
         elif (
             args.fp8 and args.recipe_dbias_dact_fusion and _act_func(args.activation)[2] is not None
         ):
-            # Fusion: gemm, bias + gelu + quantize
-            dbias_dact_quantize_func = _act_func(args.activation)[2]
-            fc1_bias_grad, dact = dbias_dact_quantize_func(
-                fc2_dgrad,
-                fc1_out.to(args.activation_dtype),
-                args.fc1_grad_output_quantizer,
-                **act_params,
-            )  # quantize bgrad gelu fused
+            if fc1_bias is None:
+                # Fusion: gemm, gelu + quantize
+                dact_quantize_func = _act_func(args.activation)[1]
+                dact = dact_quantize_func(
+                    fc2_dgrad,
+                    fc1_out.to(args.activation_dtype),
+                    args.fc1_grad_output_quantizer,
+                    **act_params,
+                )
+            else:
+                # Fusion: gemm, bias + gelu + quantize
+                dbias_dact_quantize_func = _act_func(args.activation)[2]
+                fc1_bias_grad, dact = dbias_dact_quantize_func(
+                    fc2_dgrad,
+                    fc1_out.to(args.activation_dtype),
+                    args.fc1_grad_output_quantizer,
+                    **act_params,
+                )  # quantize bgrad gelu fused
         else:
             # Fusion: gemm + gelu,
             if not fc2_dgrad_gemm_gelu_fusion:
@@ -1695,7 +1704,9 @@ def _layernorm_mlp_backward_impl(
                     fc2_dgrad, fc1_out.to(args.activation_dtype), None, **act_params
                 )  # activation in high precision
 
-            if args.fp8:
+            if args.fp8 and fc1_bias is None:
+                dact = args.fc1_grad_output_quantizer(dact)
+            elif args.fp8:
                 # TODO float8 blockwise current scaling (as well as custom quantizers) has no bgrad fusion for now
                 if (
                     isinstance(
@@ -1769,6 +1780,25 @@ def _layernorm_mlp_backward_impl(
                 local_chunk=False, shape=(*dact.shape[:-1], fc1_dgrad_shape[-1])
             )
 
+        # The gradient w.r.t. a gathered norm output must be reduce-scattered
+        # like dgrad, so the dgrad GEMM adds it to its output. If the GEMM
+        # cannot, because of comm+GEMM overlap, quantized output or a dtype
+        # mismatch, it is reduce-scattered separately.
+        grad_ln_out = args.grad_ln_out
+        grad_ln_out_work = None
+        dgrad_includes_grad_ln_out = (
+            args.return_layernorm_output_gathered
+            and ub_obj_fc1_dgrad is None
+            and args.fc1_grad_input_quantizer is None
+            and grad_ln_out.dtype == args.activation_dtype
+        )
+        if args.return_layernorm_output_gathered and not dgrad_includes_grad_ln_out:
+            grad_ln_out, grad_ln_out_work = reduce_scatter_along_first_dim(
+                grad_ln_out,
+                args.tp_group,
+                async_op=True,
+            )
+
         # dgrad GEMM
         gemm_out, *_, reduce_scatter_out = general_gemm(
             fc1_weight,
@@ -1782,6 +1812,7 @@ def _layernorm_mlp_backward_impl(
             ub_type=ub_type_fc1_dgrad,
             extra_output=reduce_scatter_out,
             bulk_overlap=ub_bulk_dgrad,
+            C=grad_ln_out if dgrad_includes_grad_ln_out else None,
         )
 
         # FSDP2: Clear columnwise/transpose caches after FC1 dgrad GEMM
@@ -1809,8 +1840,6 @@ def _layernorm_mlp_backward_impl(
         elif args.set_parallel_mode and not ub_bulk_wgrad:
             fc1_dgrad = gemm_out
             if args.sequence_parallel:
-                if args.return_layernorm_output and args.return_layernorm_output_gathered:
-                    fc1_dgrad = fc1_dgrad + args.grad_ln_out
                 fc1_dgrad, fc1_dgrad_work = reduce_scatter_along_first_dim(
                     fc1_dgrad,
                     args.tp_group,
@@ -1948,11 +1977,14 @@ def _layernorm_mlp_backward_impl(
         if fc1_dgrad_work is not None:
             fc1_dgrad_work.wait()
             fc1_dgrad_work = None
+        if grad_ln_out_work is not None:
+            grad_ln_out_work.wait()
+            grad_ln_out_work = None
 
-        # Residual gradient
+        # Gradient w.r.t. the returned norm output, unless the dgrad GEMM added it
         dgrad = fc1_dgrad
-        if args.return_layernorm_output and not args.return_layernorm_output_gathered:
-            dgrad = dgrad + args.grad_ln_out
+        if args.return_layernorm_output and not dgrad_includes_grad_ln_out:
+            dgrad = dgrad + grad_ln_out
 
         # Norm gradient
         dgamma = None
@@ -2627,6 +2659,8 @@ class LayerNormMLP(TransformerEngineBaseModule):
                              size to accumulate gradients in. This argument along with
                              weight tensor having attribute ``'overwrite_main_grad'`` set to True
                              will overwrite ``main_grad`` instead of accumulating.
+                             Otherwise the weight gradient is always added into ``main_grad``.
+                             The caller must set ``main_grad`` to zero at the start of each step.
     return_bias : bool, default = False
                  when set to ``True``, this module will not apply the additive bias for FC2, but
                  instead return the bias value during the forward pass together with the
@@ -2994,10 +3028,10 @@ class LayerNormMLP(TransformerEngineBaseModule):
                              When set, this parameter enables additional optimizations:
 
                              * during FP8 training, it allows caching of the FP8 versions of
-                               the weights
-                             * it also allows skipping gradient accumulation during the
-                               first microbatch (since it is the first gradient being
-                               produced)
+                               the weights; for weights that are already quantized (e.g. from
+                               ``quantized_model_init``) with MXFP8 or NVFP4 scales, it allows
+                               caching of the GEMM-swizzled scales. After such weights are
+                               updated in place, the next call must pass ``True``.
 
                              With ``torch.compile`` and ``mode="reduce-overhead"``, call
                              ``torch.compiler.cudagraph_mark_step_begin()`` once before
@@ -3102,12 +3136,23 @@ class LayerNormMLP(TransformerEngineBaseModule):
                     if getattr(quantizer, "amax_reduction_group", None) is not None:
                         set_quantizer_amax_reduction_group(quantizer, None)
 
-            cache_name_fc1 = (
-                None if (is_first_microbatch is None or self.is_fsdp2) else "fc1_weight"
+            cache_weight = (
+                is_first_microbatch is not None
+                and not self.is_fsdp2
+                and not any(
+                    isinstance(weight, QuantizedTensor)
+                    and (self.fsdp_group is not None or getattr(weight, "__fsdp_param__", False))
+                    for weight in (fc1_weight, fc2_weight)
+                )
             )
-            cache_name_fc2 = (
-                None if (is_first_microbatch is None or self.is_fsdp2) else "fc2_weight"
-            )
+            cache_name_fc1 = "fc1_weight" if cache_weight else None
+            cache_name_fc2 = "fc2_weight" if cache_weight else None
+            if use_compiled_op and (
+                isinstance(fc1_weight, QuantizedTensor) or isinstance(fc2_weight, QuantizedTensor)
+            ):
+                # See LayerNormLinear: the compiled op can't return a GEMM-swizzled-scales view of
+                # a primary quantized weight as a new workspace, since it aliases the weight.
+                cache_name_fc1 = cache_name_fc2 = None
             fc1_weight_workspace = None
             fc2_weight_workspace = None
             if cache_name_fc1 is not None and not (use_compiled_op and is_first_microbatch):

@@ -4505,13 +4505,15 @@ class _FakeDistWeight(torch.nn.Parameter):
     def finalize_group_grads(self, wgrads, **kwargs):
         self.calls["finalize"] += 1
         wl = list(wgrads) if isinstance(wgrads, (list, tuple)) else [wgrads]
+        self.finalized_ptrs = [g.data_ptr() for g in wl]
         for w, g in zip(self._group, wl):
             w.main_grad.add_(g.to(w.main_grad.dtype))
             w.grad_added_to_main_grad = True
         return None  # real gradients are already in main_grad
 
     def grad_buffer(self):
-        return torch.empty_like(self.data)
+        self.grad_buffer_calls += 1
+        return self.wgrad_scratch
 
 
 def _make_fake_dist_leader(op, num_gemms, *, fwd_scale, bwd_scale, gather_quantized):
@@ -4520,11 +4522,14 @@ def _make_fake_dist_leader(op, num_gemms, *, fwd_scale, bwd_scale, gather_quanti
     for i in range(num_gemms):
         shard = _FakeDistWeight(getattr(op, f"weight{i}").data)
         shard.main_grad = torch.zeros_like(shard, dtype=torch.float32)
+        shard.wgrad_scratch = torch.full_like(shard.data, 1234.0)
+        shard.grad_buffer_calls = 0
         shard.grad_added_to_main_grad = False  # DDP initializes this on every param
         setattr(op, f"weight{i}", shard)
         shards.append(shard)
     leader = shards[0]
     leader.calls = {"fwd": 0, "bwd": 0, "finalize": 0}
+    leader.finalized_ptrs = []
     leader.fwd_scale = fwd_scale
     leader.bwd_scale = bwd_scale
     leader.gather_quantized = gather_quantized
@@ -4545,7 +4550,14 @@ def _skip_unless_fused_mxfp8_supported(device: str, dtype: torch.dtype) -> None:
 
 
 def _make_dist_grouped_mlp(
-    group_size, hidden_size, split_alignment, glu_interleave_size, dtype, device
+    group_size,
+    hidden_size,
+    split_alignment,
+    glu_interleave_size,
+    dtype,
+    device,
+    *,
+    accumulate_into_main_grad: bool = False,
 ):
     fc1 = te.ops.GroupedLinear(
         group_size,
@@ -4555,6 +4567,7 @@ def _make_dist_grouped_mlp(
         device=device,
         dtype=dtype,
         split_alignment=split_alignment,
+        accumulate_into_main_grad=accumulate_into_main_grad,
     )
     fc2 = te.ops.GroupedLinear(
         group_size,
@@ -4564,6 +4577,7 @@ def _make_dist_grouped_mlp(
         device=device,
         dtype=dtype,
         split_alignment=split_alignment,
+        accumulate_into_main_grad=accumulate_into_main_grad,
     )
     module = te.ops.Sequential(
         fc1, te.ops.ScaledSwiGLU(glu_interleave_size=glu_interleave_size), fc2
@@ -4640,7 +4654,13 @@ class TestGroupedMLPDistributedWeight:
         total_tokens = int(split_sizes.sum().item())
 
         module, fc1, fc2 = _make_dist_grouped_mlp(
-            group_size, hidden_size, split_alignment, glu_interleave_size, dtype, device
+            group_size,
+            hidden_size,
+            split_alignment,
+            glu_interleave_size,
+            dtype,
+            device,
+            accumulate_into_main_grad=True,
         )
         reference, ref_fc1, ref_fc2 = _make_dist_grouped_mlp(
             group_size, hidden_size, split_alignment, glu_interleave_size, dtype, device
@@ -4688,11 +4708,13 @@ class TestGroupedMLPDistributedWeight:
         _assert_fused(module)
         _assert_fused(reference)
 
-        # Every dispatch hook fired on both groups.
+        # Every dispatch hook fired on both groups, and wgrad wrote directly into grad_buffer().
         for leader in (fc1_leader, fc2_leader):
             assert (
                 leader.calls["fwd"] > 0 and leader.calls["bwd"] > 0 and leader.calls["finalize"] > 0
             )
+            assert [w.grad_buffer_calls for w in leader._group] == [1] * group_size
+            assert leader.finalized_ptrs == [w.wgrad_scratch.data_ptr() for w in leader._group]
 
         # fwd used the gathered FC2 weights (scale commutes exactly through quantization).
         torch.testing.assert_close(out, _DIST_FC2_FWD_SCALE * ref_out, rtol=0, atol=0)
@@ -5080,7 +5102,7 @@ class TestGroupedMLPDeterminism:
         else:
             monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", allow_nondeterministic)
         torch.use_deterministic_algorithms(torch_flag)
-        assert grouped_mlp_module._deterministic_algorithms_required() is expected
+        assert grouped_mlp_module._deterministic_requested() is expected
 
     def test_bf16_refuses_determinism(self, monkeypatch) -> None:
         """The BF16 dGLU reduces ``dprob`` with atomics, so a determinism request raises."""
@@ -5703,15 +5725,18 @@ class TestGroupedMLPBf16FusedOp:
             )
         )
         offsets = torch.tensor([256, 512], dtype=torch.int32, device="cuda")
-        factory = grouped_mlp_module._bf16_wgrad_fn_factory(
+        grouped_mlp_module._bf16_cudnn_wgrad(
+            x,
+            dy,
+            wgrad,
             weight_shape=(out_features, in_features),
             offsets=offsets,
+            accumulate=accumulate,
             wgrad_kernel_fn=fake_wgrad_kernel,
             single_grouped_weight=True,
             num_groups=num_groups,
             current_stream=0,
         )
-        factory(accumulate)(x, dy, wgrad)
 
         assert "descriptor_workspace" not in captured
         assert captured["sfa_tensor"] is None and captured["sfb_tensor"] is None
@@ -5737,16 +5762,19 @@ class TestGroupedMLPBf16FusedOp:
             wgrad = types.SimpleNamespace(rowwise_data=buffer.view(-1))
         else:
             wgrad = [buffer[idx] for idx in range(num_groups)]
-        factory = grouped_mlp_module._bf16_wgrad_fn_factory(
+        x = torch.empty(0, in_features, dtype=torch.bfloat16, device="cuda")
+        dy = torch.empty(0, out_features, dtype=torch.bfloat16, device="cuda")
+        grouped_mlp_module._bf16_cudnn_wgrad(
+            x,
+            dy,
+            wgrad,
             weight_shape=(out_features, in_features),
             offsets=torch.zeros(num_groups, dtype=torch.int32, device="cuda"),
+            accumulate=accumulate,
             wgrad_kernel_fn=wgrad_kernel_must_not_run,
             single_grouped_weight=single_grouped_weight,
             num_groups=num_groups,
         )
-        x = torch.empty(0, in_features, dtype=torch.bfloat16, device="cuda")
-        dy = torch.empty(0, out_features, dtype=torch.bfloat16, device="cuda")
-        factory(accumulate)(x, dy, wgrad)
         expected = torch.full_like(buffer, 3.0) if accumulate else torch.zeros_like(buffer)
         torch.testing.assert_close(buffer, expected, rtol=0, atol=0)
 

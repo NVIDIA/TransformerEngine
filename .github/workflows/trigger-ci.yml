@@ -64,6 +64,7 @@ jobs:
            || github.actor == 'YangFei1990'
            || github.actor == 'sraman-rgb'
            || github.actor == 'rapatel'
+           || github.actor == 'dinodeep'
          )
     steps:
       - name: Check if comment is issued by authorized person
