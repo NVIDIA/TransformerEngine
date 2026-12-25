@@ -27,6 +27,9 @@ from transformer_engine.pytorch import (
     is_bf16_available,
 )
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+from transformer_engine.pytorch.module.grouped_linear import (
+    is_module_grouped_tensor_path_supported,
+)
 import transformer_engine.pytorch.cpp_extensions.gemm as gemm_module
 import transformer_engine.pytorch.ops as te_ops
 from transformer_engine.common import recipe
@@ -250,7 +253,13 @@ class _GroupedLinearWrapper(torch.nn.Module):
     graphs.
     """
 
-    def __init__(self, hidden_size: int, num_gemms: int, params_dtype: torch.dtype) -> None:
+    def __init__(
+        self,
+        hidden_size: int,
+        num_gemms: int,
+        params_dtype: torch.dtype,
+        single_grouped_weight: bool = False,
+    ) -> None:
         super().__init__()
         self.num_gemms = num_gemms
         self.grouped_linear = GroupedLinear(
@@ -259,6 +268,9 @@ class _GroupedLinearWrapper(torch.nn.Module):
             hidden_size,
             device="cuda",
             params_dtype=params_dtype,
+            single_grouped_weight=single_grouped_weight,
+            use_grouped_tensor=True if single_grouped_weight else None,
+            bias=not single_grouped_weight,
         )
 
     def forward(self, input_: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -268,8 +280,25 @@ class _GroupedLinearWrapper(torch.nn.Module):
         assert total_tokens % self.num_gemms == 0, "tokens must split evenly across GEMMs"
         split = total_tokens // self.num_gemms
         m_splits = [split] * self.num_gemms
+        if self.grouped_linear.single_grouped_weight:
+            m_splits = torch.full((self.num_gemms,), split, dtype=torch.int64, device=input_.device)
         out = self.grouped_linear(x, m_splits, **kwargs)
         return out.reshape(seqlen, batch, hidden)
+
+
+def _primary_weight_cache_scales(model):
+    for module in model.modules():
+        for name, workspace in getattr(module, "_fp8_workspaces", {}).items():
+            weight = getattr(module, name)
+            scale_names = (
+                ("scale_inv", "columnwise_scale_inv")
+                if hasattr(weight, "scale_inv")
+                else ("_rowwise_scale_inv", "_columnwise_scale_inv")
+            )
+            for attribute in scale_names:
+                source = getattr(weight, attribute, None)
+                if source is not None:
+                    yield source.view(torch.uint8), getattr(workspace, attribute).view(torch.uint8)
 
 
 # Supported modules
@@ -297,6 +326,7 @@ def _test_cuda_graphs(
     fp8_params: bool,
     fp8_weight_caching: bool,
     fp8_recipe: recipe.Recipe,
+    check_weight_cache_skip: bool = False,
 ) -> List[torch.Tensor]:
     """Helper function for CUDA graph test."""
     reset_rng_states()
@@ -371,12 +401,13 @@ def _test_cuda_graphs(
                 )
                 for _ in range(num_layers)
             ]
-        elif module == "grouped_linear":
+        elif module in ("grouped_linear", "grouped_linear_packed"):
             modules = [
                 _GroupedLinearWrapper(
                     model_config.hidden_size,
                     num_gemms=2,
                     params_dtype=dtype,
+                    single_grouped_weight=module == "grouped_linear_packed",
                 )
                 for _ in range(num_layers)
             ]
@@ -431,26 +462,42 @@ def _test_cuda_graphs(
     # Optimizer.
     optimizer = torch.optim.SGD(model.parameters(), lr=0.001)
 
-    # Training steps.
-    for _ in range(3):
-        optimizer.zero_grad(set_to_none=False)
-        for grad_accumulation_step in range(2):
-            input_ = generate_data(model_config, dtype)
-            grad_output = generate_data(model_config, dtype, requires_grad=False)
-            with autocast(enabled=fp8, recipe=fp8_recipe):
-                kwargs = {}
-                if fp8_weight_caching:
-                    kwargs["is_first_microbatch"] = grad_accumulation_step == 0
-                output = model(input_, **kwargs)
-            output.backward(grad_output)
-        optimizer.step()
+    try:
+        # Training steps.
+        for _ in range(3):
+            optimizer.zero_grad(set_to_none=False)
+            for grad_accumulation_step in range(2):
+                input_ = generate_data(model_config, dtype)
+                grad_output = generate_data(model_config, dtype, requires_grad=False)
+                saved_scales = []
+                if check_weight_cache_skip and graph_mode != "none" and grad_accumulation_step:
+                    saved_scales = [
+                        (source, source.clone(), cached, cached.clone())
+                        for source, cached in _primary_weight_cache_scales(model)
+                    ]
+                    assert saved_scales
+                try:
+                    for source, _, _, _ in saved_scales:
+                        source.bitwise_xor_(0x40)
+                    with autocast(enabled=fp8, recipe=fp8_recipe):
+                        kwargs = {}
+                        if fp8_weight_caching:
+                            kwargs["is_first_microbatch"] = grad_accumulation_step == 0
+                        output = model(input_, **kwargs)
+                    output.backward(grad_output)
+                    for _, _, cached, saved in saved_scales:
+                        torch.testing.assert_close(cached, saved, rtol=0, atol=0)
+                finally:
+                    for source, saved, _, _ in saved_scales:
+                        source.copy_(saved)
+            optimizer.step()
 
-    outputs = get_outputs(model, output)
-    if graph_mode == "full":
-        reset_graphs(model)
-    elif graph_mode == "individual":
-        reset_graphs(modules)
-    return outputs
+        return get_outputs(model, output)
+    finally:
+        if graph_mode == "full":
+            reset_graphs(model)
+        elif graph_mode == "individual":
+            reset_graphs(modules)
 
 
 @pytest.mark.parametrize("module", _test_cuda_graphs_modules)
@@ -518,6 +565,14 @@ def test_make_graphed_callables(
         fp8_params=fp8_params,
         fp8_weight_caching=fp8_weight_caching,
         fp8_recipe=fp8_recipe,
+        check_weight_cache_skip=(
+            fp8_weight_caching
+            and fp8_params
+            and fp8_recipe.mxfp8()
+            and module == "linear"
+            and dtype == torch.bfloat16
+            and backward_override is None
+        ),
     )
     # Put graphed callables first to test the case where the cuda context might not be set in
     # creating TMA descriptor for MXFP8 quantization.
@@ -574,14 +629,37 @@ if fp8_available:
 
 
 @pytest.mark.skipif(not fp8_available, reason="FP8 is not supported")
-@pytest.mark.parametrize("dtype", dtypes)
-@pytest.mark.parametrize("fp8_params", (False, True))
-@pytest.mark.parametrize("fp8_recipe", _grouped_linear_fp8_weight_caching_recipes, ids=recipe_id)
+@pytest.mark.parametrize(
+    "dtype,fp8_params,fp8_recipe,single_grouped_weight",
+    [
+        pytest.param(
+            dtype,
+            fp8_params,
+            fp8_recipe,
+            False,
+            id=f"{recipe_id(fp8_recipe)}-{fp8_params}-dtype{dtype_index}",
+        )
+        for fp8_recipe in _grouped_linear_fp8_weight_caching_recipes
+        for fp8_params in (False, True)
+        for dtype_index, dtype in enumerate(dtypes)
+    ]
+    + [
+        pytest.param(
+            torch.bfloat16,
+            True,
+            recipe.NVFP4BlockScaling(disable_stochastic_rounding=True),
+            True,
+            marks=pytest.mark.skipif(not nvfp4_available, reason="NVFP4 is not supported"),
+            id="packed-nvfp4-primary",
+        ),
+    ],
+)
 def test_make_graphed_callables_grouped_linear_with_fp8_weight_caching(
     *,
     dtype: torch.dtype,
     fp8_params: bool,
     fp8_recipe: recipe.Recipe,
+    single_grouped_weight: bool,
     model_config: str = "small",
     num_layers: int = 3,
 ) -> None:
@@ -593,19 +671,23 @@ def test_make_graphed_callables_grouped_linear_with_fp8_weight_caching(
     fix, GroupedLinear hardcoded it to `None`, so the cached FP8 weights diverged
     from the eager reference. This regresses if that propagation is dropped again.
     """
-    config = model_configs[model_config]
+    if single_grouped_weight and not is_module_grouped_tensor_path_supported(fp8_recipe, dtype):
+        pytest.skip("GroupedTensor GEMM is unavailable for this recipe")
+    config = ModelConfig(2, 128, 2, 64) if single_grouped_weight else model_configs[model_config]
     kwargs = dict(
-        module="grouped_linear",
+        module="grouped_linear_packed" if single_grouped_weight else "grouped_linear",
         model_config=config,
-        num_layers=num_layers,
+        num_layers=1 if single_grouped_weight else num_layers,
         dtype=dtype,
         fp8=True,
         fp8_params=fp8_params,
         fp8_weight_caching=True,
         fp8_recipe=fp8_recipe,
+        check_weight_cache_skip=single_grouped_weight,
     )
     graph_outputs_full = _test_cuda_graphs(graph_mode="full", **kwargs)
     graph_outputs_individual = _test_cuda_graphs(graph_mode="individual", **kwargs)
+    kwargs["fp8_weight_caching"] = not single_grouped_weight
     outputs = _test_cuda_graphs(graph_mode="none", **kwargs)
 
     assert_all_equal(outputs, graph_outputs_full)

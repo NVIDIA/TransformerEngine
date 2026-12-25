@@ -44,14 +44,17 @@ void *get_symbol(const char *symbol, int cuda_version) {
   return entry_point;
 }
 
-void ensure_context_exists() {
-  static thread_local bool need_check = []() {
+void ensure_context_exists(int device_id) {
+  static thread_local bool need_check = [&]() {
     CUcontext context;
     NVTE_CALL_CHECK_CUDA_DRIVER(cuCtxGetCurrent, &context);
     if (context == nullptr) {
       // Add primary context to context stack
+      if (device_id < 0) {
+        device_id = cuda::current_device();
+      }
       CUdevice device;
-      NVTE_CALL_CHECK_CUDA_DRIVER(cuDeviceGet, &device, cuda::current_device());
+      NVTE_CALL_CHECK_CUDA_DRIVER(cuDeviceGet, &device, device_id);
       NVTE_CALL_CHECK_CUDA_DRIVER(cuDevicePrimaryCtxRetain, &context, device);
       NVTE_CALL_CHECK_CUDA_DRIVER(cuCtxSetCurrent, context);
       NVTE_CALL_CHECK_CUDA_DRIVER(cuDevicePrimaryCtxRelease, device);

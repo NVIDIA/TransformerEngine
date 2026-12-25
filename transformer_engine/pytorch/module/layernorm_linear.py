@@ -785,7 +785,14 @@ def _layernorm_linear_setup_ctx(
     bwd_args.zero_centered_gamma = fwd_args.zero_centered_gamma
     bwd_args.bwd_ln_sm_margin = fwd_args.bwd_ln_sm_margin
     bwd_args.return_layernorm_output = fwd_args.return_layernorm_output
-    bwd_args.return_layernorm_output_gathered = fwd_args.return_layernorm_output_gathered
+    # Whether the returned norm output is all-gathered, which is only done
+    # when the GEMM input is all-gathered
+    bwd_args.return_layernorm_output_gathered = (
+        fwd_args.return_layernorm_output
+        and fwd_args.return_layernorm_output_gathered
+        and fwd_args.parallel_mode == "column"
+        and fwd_args.sequence_parallel
+    )
 
     # Numerical / dtype config
     bwd_args.activation_dtype = fwd_args.activation_dtype
@@ -1148,6 +1155,25 @@ def _layernorm_linear_backward_impl(
                 local_chunk=False, shape=(*args.grad_output.shape[:-1], dgrad_shape[-1])
             )
 
+        # The gradient w.r.t. a gathered norm output must be reduce-scattered
+        # like dgrad, so the dgrad GEMM adds it to its output. If the GEMM
+        # cannot, because of comm+GEMM overlap, quantized output or a dtype
+        # mismatch, it is reduce-scattered separately.
+        grad_ln_out = args.grad_ln_out
+        grad_ln_out_work = None
+        dgrad_includes_grad_ln_out = (
+            args.return_layernorm_output_gathered
+            and ub_obj_dgrad is None
+            and args.grad_input_quantizer is None
+            and grad_ln_out.dtype == args.activation_dtype
+        )
+        if args.return_layernorm_output_gathered and not dgrad_includes_grad_ln_out:
+            grad_ln_out, grad_ln_out_work = reduce_scatter_along_first_dim(
+                grad_ln_out,
+                args.tp_group,
+                async_op=True,
+            )
+
         # dgrad GEMM
         # Note: dx = dy * w
         nvtx_range_push(f"{nvtx_label}.dgrad_gemm")
@@ -1173,6 +1199,7 @@ def _layernorm_linear_backward_impl(
             ub_type=ub_type_dgrad,
             extra_output=reduce_scatter_out,
             bulk_overlap=args.ub_bulk_dgrad,
+            C=grad_ln_out if dgrad_includes_grad_ln_out else None,
         )
         nvtx_range_pop(f"{nvtx_label}.dgrad_gemm")
 
@@ -1275,9 +1302,7 @@ def _layernorm_linear_backward_impl(
 
                 args.grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
 
-                # We use the send stream to copy into the userbuffers.
-                # This is the same stream that we will use to access the data in the AG,
-                # so we dont need to add any syncs yet.
+                # bulk_overlap_ag_with_external_gemm waits for the UB copy before sending.
                 with torch.cuda.stream(dgrad_send_stream):
                     grad_output, _ = fill_userbuffers_buffer_for_all_gather(
                         ub_obj_overlap_wgrad,
@@ -1315,11 +1340,8 @@ def _layernorm_linear_backward_impl(
             if is_dist_weight:
                 # Distributed weight (e.g. GTP): accumulation happens downstream in finalize.
                 accumulate_wgrad_into_param_main_grad = False
-            elif args.is_first_microbatch is not None:
-                accumulate_wgrad_into_param_main_grad = (
-                    args.fuse_wgrad_accumulation and not args.is_first_microbatch
-                )
             else:
+                # Always add into main_grad: its owner sets it to zero at the start of each step.
                 accumulate_wgrad_into_param_main_grad = args.fuse_wgrad_accumulation
 
             # Output buffer for overlapping FP8 grad input
@@ -1432,10 +1454,13 @@ def _layernorm_linear_backward_impl(
         if dgrad_work is not None:
             dgrad_work.wait()
             dgrad_work = None
+        if grad_ln_out_work is not None:
+            grad_ln_out_work.wait()
+            grad_ln_out_work = None
 
-        # Residual gradient
-        if args.return_layernorm_output and not args.return_layernorm_output_gathered:
-            dgrad = dgrad + args.grad_ln_out
+        # Gradient w.r.t. the returned norm output, unless the dgrad GEMM added it
+        if args.return_layernorm_output and not dgrad_includes_grad_ln_out:
+            dgrad = dgrad + grad_ln_out
 
         # Norm gradient, plus the gradient w.r.t. the returned input. The RMSNorm
         # backward kernel can add the latter if it has the norm weight's dtype and
@@ -2016,6 +2041,8 @@ class LayerNormLinear(TransformerEngineBaseModule):
                              size to accumulate gradients in. This argument along with
                              weight tensor having attribute 'overwrite_main_grad' set to True
                              will overwrite ``main_grad`` instead of accumulating.
+                             Otherwise the weight gradient is always added into ``main_grad``.
+                             The caller must set ``main_grad`` to zero at the start of each step.
     return_bias : bool, default = False
                  when set to ``True``, this module will not apply the additive bias itself, but
                  instead return the bias value during the forward pass together with the
@@ -2422,10 +2449,10 @@ class LayerNormLinear(TransformerEngineBaseModule):
                              When set, this parameter enables additional optimizations:
 
                              * during FP8 training, it allows caching of the FP8 versions of
-                               the weights
-                             * it also allows skipping gradient accumulation during the
-                               first microbatch (since it is the first gradient being
-                               produced)
+                               the weights; for weights that are already quantized (e.g. from
+                               ``quantized_model_init``) with MXFP8 or NVFP4 scales, it allows
+                               caching of the GEMM-swizzled scales. After such weights are
+                               updated in place, the next call must pass ``True``.
 
                              With ``torch.compile`` and ``mode="reduce-overhead"``, call
                              ``torch.compiler.cudagraph_mark_step_begin()`` once before
@@ -2518,9 +2545,22 @@ class LayerNormLinear(TransformerEngineBaseModule):
                     is_first_microbatch is None
                     or self.is_fsdp2
                     or is_distributed_weight(weight_tensor)
+                    or (
+                        isinstance(weight_tensor, QuantizedTensor)
+                        and (
+                            self.fsdp_group is not None
+                            or getattr(weight_tensor, "__fsdp_param__", False)
+                        )
+                    )
                 )
                 else "weight"
             )
+            if use_compiled_op and isinstance(weight_tensor, QuantizedTensor):
+                # The custom op's fake implementation uses a primary quantized weight as
+                # ``weightmat`` directly, and a custom op may not return a tensor that aliases
+                # an input. The GEMM-swizzled-scales view shares the weight's data, so it can't
+                # be returned as a new workspace; compiled calls keep swizzling in the GEMMs.
+                cache_name = None
             weight_workspace = None
             if cache_name is not None and not (use_compiled_op and is_first_microbatch):
                 weight_workspace = self._fp8_workspaces.get(cache_name)

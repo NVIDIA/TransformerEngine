@@ -72,7 +72,10 @@ from ..tensor import (
     HybridQuantizer,
     IdentityQuantizer,
     MXFP8Quantizer,
+    MXFP8Tensor,
+    NVFP4Tensor,
 )
+from ..tensor.utils import get_quantized_weight_workspaces, get_group_quantized_weight_workspace
 from ..quantized_tensor import (
     QuantizedTensorStorage,
     Quantizer,
@@ -408,19 +411,33 @@ def _grouped_linear_forward_impl(
     weights_fp8: list
     new_workspaces = [None] * num_gemms
     if fp8 or debug:
-        weights_fp8 = []
-        update_ws = args.is_first_microbatch is None or args.is_first_microbatch
-        for i in range(num_gemms):
-            weight_fp8, new_workspaces[i] = quantize_weight(
-                tensor=weights[i],
-                quantizer=weight_quantizers[i],
-                workspace=args.weight_workspaces[i] if args.weight_workspaces else None,
-                update_workspace=update_ws,
-                skip_update_flag=args.skip_fp8_weight_update,
-                workspace_dtype=activation_dtype,
-                cache=args.cache_weight and not is_dist_weight,
+        update_workspace = args.is_first_microbatch is None or args.is_first_microbatch
+        cache_weight = args.cache_weight
+        if cache_weight and all(
+            isinstance(weight, (MXFP8Tensor, NVFP4Tensor))
+            and type(weight) is type(weights[0])
+            and not isinstance(quantizer, DebugQuantizer)
+            for weight, quantizer in zip(weights, weight_quantizers)
+        ):
+            weights_fp8, new_workspaces = get_quantized_weight_workspaces(
+                weights,
+                args.weight_workspaces or new_workspaces,
+                update_workspace,
+                args.skip_fp8_weight_update,
             )
-            weights_fp8.append(weight_fp8)
+        else:
+            weights_fp8 = []
+            for index, weight in enumerate(weights):
+                weight_fp8, new_workspaces[index] = quantize_weight(
+                    tensor=weight,
+                    quantizer=weight_quantizers[index],
+                    workspace=args.weight_workspaces[index] if args.weight_workspaces else None,
+                    update_workspace=update_workspace,
+                    skip_update_flag=args.skip_fp8_weight_update,
+                    workspace_dtype=activation_dtype,
+                    cache=cache_weight,
+                )
+                weights_fp8.append(weight_fp8)
     else:
         weights_fp8 = [cast_if_needed(weight, activation_dtype) for weight in weights]
 
@@ -644,11 +661,8 @@ def _grouped_linear_backward_impl(
 
     if is_dist_weight:
         accumulate_wgrad_into_param_main_grad = False
-    elif args.is_first_microbatch is not None:
-        accumulate_wgrad_into_param_main_grad = (
-            args.fuse_wgrad_accumulation and not args.is_first_microbatch
-        )
     else:
+        # Always add into main_grad: its owner sets it to zero at the start of each step.
         accumulate_wgrad_into_param_main_grad = args.fuse_wgrad_accumulation
 
     if is_dist_weight:
@@ -944,7 +958,7 @@ def _grouped_linear_graph_safe_forward(args: GroupedLinearFwdArgs) -> Tuple[Any,
         activation_dtype=activation_dtype,
         is_first_microbatch=is_first_microbatch,
         skip_fp8_weight_update=skip_fp8_weight_update,
-        cache_weight=cache_weight and not is_dist_weight,
+        cache_weight=cache_weight,
     )
 
     out = _GroupedLinear._validate_or_alloc_output(
@@ -1218,11 +1232,8 @@ def _grouped_linear_graph_safe_backward(
 
     if is_dist_weight:
         accumulate_wgrad_into_param_main_grad = False
-    elif args.is_first_microbatch is not None:
-        accumulate_wgrad_into_param_main_grad = (
-            args.fuse_wgrad_accumulation and not args.is_first_microbatch
-        )
     else:
+        # Always add into main_grad: its owner sets it to zero at the start of each step.
         accumulate_wgrad_into_param_main_grad = args.fuse_wgrad_accumulation
 
     if args.weights_requires_grad:
@@ -1422,6 +1433,14 @@ class _GroupedLinear(torch.autograd.Function):
                     rowwise=True if rowwise_usage else None,
                     columnwise=True if columnwise_usage else None,
                 )
+                if not cache_weight:
+                    return weight, new_workspaces
+                weight, new_workspaces[0] = get_group_quantized_weight_workspace(
+                    weight,
+                    weight_workspaces[0] if weight_workspaces else None,
+                    update_workspace=is_first_microbatch is None or is_first_microbatch,
+                    skip_update_flag=skip_fp8_weight_update,
+                )
                 return weight, new_workspaces
 
             if not with_quantized_compute:
@@ -1491,15 +1510,13 @@ class _GroupedLinear(torch.autograd.Function):
                 new_workspaces[0] = grouped_weight
             return grouped_weight, new_workspaces
 
-        weights_for_gemm: List[torch.Tensor] = []
-        new_workspaces: List[Optional[QuantizedTensorStorage]] = [None] * len(weights)
         if not with_quantized_compute:
             return (
                 [_GroupedLinear._maybe_dequantize(weight, activation_dtype) for weight in weights],
-                new_workspaces,
+                [None] * len(weights),
             )
 
-        update_ws = is_first_microbatch is None or is_first_microbatch
+        quantizers = []
         for idx, weight in enumerate(weights):
             if isinstance(weight, QuantizedTensorStorage):
                 weight_quantizer = weight._quantizer
@@ -1518,11 +1535,28 @@ class _GroupedLinear(torch.autograd.Function):
                     )
                 )
                 weight_quantizer.set_usage(rowwise=effective_rowwise, columnwise=columnwise_usage)
-            weight_fp8, new_workspaces[idx] = quantize_weight(
+            quantizers.append(weight_quantizer)
+        update_workspace = is_first_microbatch is None or is_first_microbatch
+        new_workspaces = [None] * len(weights)
+        if cache_weight and all(
+            isinstance(weight, (MXFP8Tensor, NVFP4Tensor))
+            and type(weight) is type(weights[0])
+            and not isinstance(quantizer, DebugQuantizer)
+            for weight, quantizer in zip(weights, quantizers)
+        ):
+            return get_quantized_weight_workspaces(
+                weights,
+                weight_workspaces or new_workspaces,
+                update_workspace,
+                skip_fp8_weight_update,
+            )
+        weights_for_gemm = []
+        for index, (weight, weight_quantizer) in enumerate(zip(weights, quantizers)):
+            weight_fp8, new_workspaces[index] = quantize_weight(
                 tensor=weight,
                 quantizer=weight_quantizer,
-                workspace=weight_workspaces[idx] if weight_workspaces else None,
-                update_workspace=update_ws,
+                workspace=weight_workspaces[index] if weight_workspaces else None,
+                update_workspace=update_workspace,
                 skip_update_flag=skip_fp8_weight_update,
                 workspace_dtype=activation_dtype,
                 cache=cache_weight,
@@ -1724,6 +1758,8 @@ class GroupedLinear(TransformerEngineBaseModule):
                              size to accumulate gradients in. This argument along with
                              weight tensor having attribute 'overwrite_main_grad' set to True
                              will overwrite ``main_grad`` instead of accumulating.
+                             Otherwise the weight gradient is always added into ``main_grad``.
+                             The caller must set ``main_grad`` to zero at the start of each step.
     return_bias : bool, default = False
                  when set to ``True``, this module will not apply the additive bias itself, but
                  instead return the bias value during the forward pass together with the
@@ -2332,10 +2368,11 @@ class GroupedLinear(TransformerEngineBaseModule):
                              When set, this parameter enables additional optimizations:
 
                              * during FP8 training, it allows caching of the FP8 versions of
-                               the weights
-                             * it also allows skipping gradient accumulation during the
-                               first microbatch (since it is the first gradient being
-                               produced)
+                               the weights; for weights that are already quantized (e.g. from
+                               ``quantized_model_init``) with MXFP8 or NVFP4 scales, it allows
+                               caching of the GEMM-swizzled scales. After such weights are
+                               updated in place, the next call must pass ``True``.
+
         out : torch.Tensor, default = None
              Optional preallocated buffer for the forward output; the returned tensor
              aliases it with no copy. Must be a 2D, contiguous, non-grad tensor of shape
@@ -2456,8 +2493,19 @@ class GroupedLinear(TransformerEngineBaseModule):
                 for q in weight_quantizers:
                     q.optimize_for_gemm = optimize_for_gemm
 
-            cache_weight = is_first_microbatch is not None and not is_distributed_weight(
-                weight_tensors[0]
+            cache_weight = (
+                is_first_microbatch is not None
+                and not is_distributed_weight(weight_tensors[0])
+                and not (
+                    getattr(weight_tensors[0], "__fsdp_param__", False)
+                    and (
+                        isinstance(weight_tensors[0], QuantizedTensorStorage)
+                        or (
+                            isinstance(weight_tensors[0], GroupedTensorStorage)
+                            and weight_tensors[0].quantizer is not None
+                        )
+                    )
+                )
             )
             if self.single_grouped_weight:
                 weight_workspaces = [self._fp8_workspaces.get("weight")] if cache_weight else [None]

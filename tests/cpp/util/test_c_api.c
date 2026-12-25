@@ -371,6 +371,7 @@ void call_every_c_api_function(void) {
   nvte_pack_mxfp8_scales_for_batched_gemm(NULL, NULL, 0, 0, NULL);
   nvte_pack_mxfp8_columnwise_scales_for_batched_gemm(NULL, NULL, 0, NULL);
   nvte_multi_tensor_swizzle_scaling_factors(NULL, NULL, 0, NULL);
+  nvte_multi_tensor_swizzle_scaling_factors_noop(NULL, NULL, 0, NULL, NULL);
   nvte_multi_tensor_swizzle_scaling_factors_unchecked(NULL, NULL, 0, NULL);
   nvte_unswizzle_scaling_factors(NULL, NULL, NULL);
   nvte_multi_tensor_unswizzle_scaling_factors(NULL, NULL, 0, NULL);
@@ -379,6 +380,7 @@ void call_every_c_api_function(void) {
   nvte_swizzle_grouped_block_scaling_to_mxfp8_scaling_factors(NULL, NULL, NULL);
   nvte_get_grouped_block_scaling_to_mxfp8_scale_inv_size(NULL);
   nvte_swizzle_grouped_scaling_factors(NULL, NULL, NULL);
+  nvte_swizzle_grouped_scaling_factors_noop(NULL, NULL, NULL, NULL);
   nvte_unswizzle_grouped_scaling_factors(NULL, NULL, NULL);
 
   /* topk.h */
