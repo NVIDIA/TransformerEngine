@@ -28,27 +28,32 @@ class BlockwiseDynamicRangeStat(
 
 @torch.compile
 def _compute_dynamic_range_top(tensor):
-    """Computes the log2 of the amax of the tensor"""
-    tensor_abs = tensor.abs()
-    tensor_abs = tensor_abs[tensor_abs != 0]
-    if tensor_abs.numel() == 0:
-        return torch.inf
-    amax = tensor_abs.max().float()
-    if not amax.all():
-        amax = torch.tensor(1, device=tensor.device).to(torch.float)
+    """Computes the log2 of the amax of the tensor.
+
+    Returns -inf if the tensor has no nonzero element, so that taking the max over
+    buffers (microbatches or ranks) ignores such a buffer.
+    """
+    amax = tensor.abs().max().float()
     return torch.log2(amax)
 
 
 @torch.compile
 def _compute_dynamic_range_bottom(tensor):
-    """Computes the log2 of the amin of the tensor"""
-    tensor_abs = tensor.abs()
-    tensor_abs = tensor_abs[tensor_abs != 0]
-    if tensor_abs.any():
-        amin = tensor_abs.min().float()
-    else:
-        amin = torch.tensor(1, device=tensor.device).to(torch.float)
+    """Computes the log2 of the smallest nonzero absolute value of the tensor.
+
+    Returns inf if the tensor has no nonzero element, so that taking the min over
+    buffers (microbatches or ranks) ignores such a buffer.
+    """
+    tensor_abs = tensor.abs().float()
+    amin = tensor_abs.masked_fill(tensor_abs == 0, float("inf")).min()
     return torch.log2(amin)
+
+
+def _combine_dynamic_range(top, bottom):
+    """Computes log2(amax) - log2(nonzero_amin), or 0 if there is no nonzero element."""
+    top = torch.as_tensor(top)
+    bottom = torch.as_tensor(bottom, device=top.device)
+    return torch.where(torch.isneginf(top), torch.zeros_like(top), top - bottom)
 
 
 def compute_max_blockwise_dynamic_range(tensor, stat_config):
@@ -252,9 +257,12 @@ STATS = {
         ),
     ),
     "dynamic_range": (
-        lambda x, aux_dict: _compute_dynamic_range_top(x) - _compute_dynamic_range_bottom(x),
-        lambda buffers: max(_get(buffers, "dynamic_range_top"))
-        - min(_get(buffers, "dynamic_range_bottom")),
+        lambda x, aux_dict: _combine_dynamic_range(
+            _compute_dynamic_range_top(x), _compute_dynamic_range_bottom(x)
+        ),
+        lambda buffers: _combine_dynamic_range(
+            max(_get(buffers, "dynamic_range_top")), min(_get(buffers, "dynamic_range_bottom"))
+        ),
     ),
     "fp8_delayed_scaling_overflows_num": (
         lambda x, aux_dict: compute_fp8_delayed_scaling_overflows_num(
