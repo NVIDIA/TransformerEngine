@@ -6,9 +6,9 @@
 
 #include <transformer_engine/recipe.h>
 
-#include &lt; algorithm & gt;
-#include &lt; limits & gt;
-#include &lt; utility & gt;
+#include <algorithm>
+#include <limits>
+#include <utility>
 
 #include "../common.h"
 #include "../util/ptx.cuh"
@@ -34,12 +34,8 @@ std::pair<int, int> partial_row_tiles(int rows, int cols, size_t start_offset, s
   if (len == 0) return {0, 0};
   const size_t first_tile = start_offset / cols / kRowsPerTile;
   const size_t last_tile = (start_offset + len - 1) / cols / kRowsPerTile;
-  return {
-    static_cast &lt;
-    int &gt;
-    (first_tile * kRowsPerTile),
-        std::min(static_cast & lt; int &gt; ((last_tile + 1) * kRowsPerTile), rows)
-  };
+  return {static_cast<int>(first_tile * kRowsPerTile),
+          std::min(static_cast<int>((last_tile + 1) * kRowsPerTile), rows)};
 }
 
 template <typename IType, bool kWithColumnwise>
@@ -84,9 +80,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   }
 
   if constexpr (kWithColumnwise) {
-    amax_colwise[static_cast<size_t>(tile_row) * amax_colwise_stride + c] = static_cast & lt;
-    IType & gt;
-    (col_amax);
+    amax_colwise[static_cast<size_t>(tile_row) * amax_colwise_stride + c] = static_cast<IType>(col_amax);
   }
 
   __syncthreads();
@@ -95,9 +89,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   int c_ = threadIdx.x % (kColsPerTile / 32);  // cols in shared memory
   r = tile_row * kRowsPerTile + r_;
   c = blockIdx.x * kColsPerTile / 32 + c_;
-  amax_rowwise[static_cast<size_t>(r) * amax_rowwise_stride + c] = static_cast & lt;
-  IType & gt;
-  (smem_amax_rowwise[r_][c_]);
+  amax_rowwise[static_cast<size_t>(r) * amax_rowwise_stride + c] = static_cast<IType>(smem_amax_rowwise[r_][c_]);
 }
 
 template <typename IType, typename OType, bool kWithColumnwise>
@@ -118,9 +110,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     int r = tile_row * kRowsPerTile + r_;
     int c = blockIdx.x * kColsPerTile / 32 + c_;
     size_t idx = static_cast<size_t>(r) * scale_inv_rowwise_stride + c;
-    smem_scales_rowwise[r_][c_] = ptx::exp2f_rcp & lt;
-    float &gt;
-    (scale_inv_rowwise[idx]);
+    smem_scales_rowwise[r_][c_] = ptx::exp2f_rcp<float>(scale_inv_rowwise[idx]);
   }
 
   // Load scales_colwise
@@ -129,9 +119,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
     int r = tile_row;
     int c = blockIdx.x * kColsPerTile + c_;
     size_t idx = static_cast<size_t>(r) * scale_inv_colwise_stride + c;
-    smem_scales_colwise[c_] = ptx::exp2f_rcp & lt;
-    float &gt;
-    (scale_inv_colwise[idx]);
+    smem_scales_colwise[c_] = ptx::exp2f_rcp<float>(scale_inv_colwise[idx]);
   }
 
   __syncthreads();
@@ -231,15 +219,11 @@ void mxfp8_scaling_compute_partial_amax(const Tensor input, Tensor amax_rowwise,
 
 void partial_cast(const Tensor &input, const Tensor &output, const Tensor &full, size_t h, size_t w,
                   size_t start_offset, cudaStream_t stream) {
-  NVTE_CHECK(h <= static_cast<size_t>(std::numeric_limits & lt; int &gt; ::max()) &&
-                 w <= static_cast<size_t>(std::numeric_limits & lt; int &gt; ::max()),
+  NVTE_CHECK(h <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
+                 w <= static_cast<size_t>(std::numeric_limits<int>::max()),
              "MXFP8 matrix dimensions exceed int range");
-  const int rows = static_cast & lt;
-  int &gt;
-  (h);
-  const int cols = static_cast & lt;
-  int &gt;
-  (w);
+  const int rows = static_cast<int>(h);
+  const int cols = static_cast<int>(w);
   const auto &output_rowwise = output.data;
   const auto &output_colwise = output.columnwise_data;
   const auto &scale_inv_rowwise = full.scale_inv;
