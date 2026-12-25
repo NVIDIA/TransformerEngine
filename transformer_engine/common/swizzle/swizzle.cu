@@ -23,6 +23,11 @@
 namespace transformer_engine {
 namespace {
 
+// Same convention as the quantize kernels: skip all work when noop[0] == 1.
+__device__ __forceinline__ bool swizzle_is_noop(const float* noop) {
+  return noop != nullptr && noop[0] == 1.0f;
+}
+
 constexpr int MXFP8_BLOCK_SIZE = 32;
 constexpr int NVFP4_BLOCK_SIZE = 16;
 
@@ -631,6 +636,8 @@ struct MultiSwizzleArgs {
   int block_range[kMaxTensorsPerKernel + 1];
   // Number of tensors being processed by kernel
   int num_tensors;
+  // Skip all work when noop[0] == 1 (swizzle kernels only)
+  const float* noop = nullptr;
 };
 
 template <typename LType, int SF_TILE_DIM_M, int SF_TILE_DIM_K>
@@ -639,7 +646,9 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
                                                      const int K, const int original_M,
                                                      const int original_K,
                                                      const size_t input_stride_bytes,
-                                                     const size_t output_stride_bytes) {
+                                                     const size_t output_stride_bytes,
+                                                     const float* noop) {
+  if (swizzle_is_noop(noop)) return;
   const int tensor_id = blockIdx.z;
   // Input and output strides may differ: input is in the kernel-produced "compact"
   // layout (per-tensor stride = original_M * padded_k * elem_size) when callers
@@ -661,7 +670,9 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
                                                      const int K, const int original_M,
                                                      const int original_K,
                                                      const size_t input_stride_bytes,
-                                                     const size_t output_stride_bytes) {
+                                                     const size_t output_stride_bytes,
+                                                     const float* noop) {
+  if (swizzle_is_noop(noop)) return;
   const int tensor_id = blockIdx.z;
   // See the rowwise kernel for stride semantics. For columnwise the per-tensor
   // compact stride is DIVUP(original_K, 1) * padded_m * elem_size (i.e. the
@@ -752,6 +763,7 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
 template <typename LType, int SF_TILE_DIM_M, int SF_TILE_DIM_K>
 __global__ void __launch_bounds__(TB_DIM* TB_DIM)
     multi_tensor_swizzle_row_scaling_kernel(MultiSwizzleArgs kernel_args) {
+  if (swizzle_is_noop(kernel_args.noop)) return;
   // Find tensor corresponding to block
   const int bid = blockIdx.x;
   int tensor_id = 0;
@@ -1007,6 +1019,7 @@ struct MultiTensorSwizzleArgs {
   uint32_t words_per_row_magic[kMaxTensorsPerLaunch];  // row-wise only
   int row_tiles_per_block;                             // row-wise only
   int num_tensors;
+  const float* noop = nullptr;  // skip all work when noop[0] == 1
 };
 
 __device__ __forceinline__ int tensor_of_block(const MultiTensorSwizzleArgs& args, int block) {
@@ -1018,6 +1031,7 @@ __device__ __forceinline__ int tensor_of_block(const MultiTensorSwizzleArgs& arg
 template <bool kUnpaddedOuterDim>
 __global__ void __launch_bounds__(kRowwiseThreadsPerBlock)
     multi_tensor_swizzle_rowwise_full_width_kernel(const MultiTensorSwizzleArgs args) {
+  if (swizzle_is_noop(args.noop)) return;
   extern __shared__ uint32_t rowwise_multi_smem[];
   const int t = tensor_of_block(args, blockIdx.x);
   const int row_tiles_per_block = args.row_tiles_per_block;
@@ -1033,6 +1047,7 @@ __global__ void __launch_bounds__(kRowwiseThreadsPerBlock)
 template <int kChunkRows, bool kUnpaddedOuterDim>
 __global__ void __launch_bounds__(kColumnwiseThreadsPerBlock)
     multi_tensor_swizzle_columnwise_chunk_kernel(const MultiTensorSwizzleArgs args) {
+  if (swizzle_is_noop(args.noop)) return;
   __shared__ int4 columnwise_multi_smem[kChunkRows * kVectorsPerMSpan];
   const int t = tensor_of_block(args, blockIdx.x);
   const int block_in_tensor = blockIdx.x - args.first_block[t];
@@ -1071,9 +1086,11 @@ inline bool should_use_rowwise_full_width_swizzle(int padded_k, int64_t total_ro
 // that keeps the grid within kRowwiseMaxBlocks, subject to the shared-memory limit.
 template <bool kUnpaddedOuterDim>
 inline void launch_multi_tensor_rowwise_full_width_swizzle(const SwizzleTensorDescriptor* tensors,
-                                                           int num_tensors, cudaStream_t stream) {
+                                                           int num_tensors, cudaStream_t stream,
+                                                           const float* noop = nullptr) {
   MultiTensorSwizzleArgs args{};
   args.num_tensors = num_tensors;
+  args.noop = noop;
   args.first_block[0] = 0;
   int64_t total_row_tiles = 0;
   int max_smem_row_words = 1;
@@ -1113,9 +1130,11 @@ inline void launch_multi_tensor_rowwise_full_width_swizzle(const SwizzleTensorDe
 // exceed kColumnwiseMaxBlocksWith32RowChunks blocks.
 template <bool kUnpaddedOuterDim>
 inline void launch_multi_tensor_columnwise_chunk_swizzle(const SwizzleTensorDescriptor* tensors,
-                                                         int num_tensors, cudaStream_t stream) {
+                                                         int num_tensors, cudaStream_t stream,
+                                                         const float* noop = nullptr) {
   MultiTensorSwizzleArgs args{};
   args.num_tensors = num_tensors;
+  args.noop = noop;
   args.first_block[0] = 0;
   int64_t total_chunks = 0;
   for (int i = 0; i < num_tensors; i++) {
@@ -1575,7 +1594,7 @@ namespace {
 // (16-byte) stores and loads, except for scalar 4-byte loads for a partial rowwise input vector.
 void int4_vectorized_multi_tensor_swizzle(const std::vector<Tensor*>& input,
                                           std::vector<Tensor*>& output, bool rowwise,
-                                          cudaStream_t stream) {
+                                          cudaStream_t stream, const float* noop) {
   const size_t num_tensors = input.size();
   std::vector<SwizzleTensorDescriptor> tensors(num_tensors);
   for (size_t i = 0; i < num_tensors; i++) {
@@ -1628,16 +1647,19 @@ void int4_vectorized_multi_tensor_swizzle(const std::vector<Tensor*>& input,
     const int count = static_cast<int>(end - first);
     if (rowwise) {
       if (tensors[first].input_has_unpadded_outer_dim) {
-        launch_multi_tensor_rowwise_full_width_swizzle<true>(tensors.data() + first, count, stream);
+        launch_multi_tensor_rowwise_full_width_swizzle<true>(tensors.data() + first, count, stream,
+                                                             noop);
       } else {
-        launch_multi_tensor_rowwise_full_width_swizzle<false>(tensors.data() + first, count,
-                                                              stream);
+        launch_multi_tensor_rowwise_full_width_swizzle<false>(tensors.data() + first, count, stream,
+                                                              noop);
       }
     } else {
       if (tensors[first].input_has_unpadded_outer_dim) {
-        launch_multi_tensor_columnwise_chunk_swizzle<true>(tensors.data() + first, count, stream);
+        launch_multi_tensor_columnwise_chunk_swizzle<true>(tensors.data() + first, count, stream,
+                                                           noop);
       } else {
-        launch_multi_tensor_columnwise_chunk_swizzle<false>(tensors.data() + first, count, stream);
+        launch_multi_tensor_columnwise_chunk_swizzle<false>(tensors.data() + first, count, stream,
+                                                            noop);
       }
     }
     first = end;
@@ -1648,7 +1670,8 @@ void int4_vectorized_multi_tensor_swizzle(const std::vector<Tensor*>& input,
 
 void multi_tensor_swizzle_scaling_factors(const std::vector<Tensor*>& input,
                                           std::vector<Tensor*>& output, cudaStream_t stream,
-                                          bool check_scale_inv_shapes) {
+                                          bool check_scale_inv_shapes,
+                                          const float* noop = nullptr) {
   auto num_tensors = input.size();
   bool all_has_data = true;
   bool all_has_columnwise_data = true;
@@ -1707,11 +1730,11 @@ void multi_tensor_swizzle_scaling_factors(const std::vector<Tensor*>& input,
   }
   if (rowwise_swizzle) {
     if (should_use_rowwise_full_width_swizzle(max_rowwise_padded_k, total_rowwise_tiles)) {
-      int4_vectorized_multi_tensor_swizzle(input, output, true, stream);
+      int4_vectorized_multi_tensor_swizzle(input, output, true, stream, noop);
       return;
     }
   } else if (columnwise_swizzle) {
-    int4_vectorized_multi_tensor_swizzle(input, output, false, stream);
+    int4_vectorized_multi_tensor_swizzle(input, output, false, stream, noop);
     return;
   }
   // Fallback to the generic rowwise swizzle kernel.
@@ -1720,6 +1743,7 @@ void multi_tensor_swizzle_scaling_factors(const std::vector<Tensor*>& input,
   if (rowwise_swizzle) {
     MultiSwizzleArgs kernel_args;
     kernel_args.num_tensors = 0;
+    kernel_args.noop = noop;
     kernel_args.block_range[0] = 0;
     int vec_load_size = 4;
     for (size_t i = 0; i < num_tensors; i++) {
@@ -2290,6 +2314,20 @@ void nvte_pack_mxfp8_columnwise_scales_for_batched_gemm(const NVTETensor input, 
                                                 convertNVTETensorCheck(output), batch_dim, stream);
 }
 
+namespace {
+
+// Device pointer of an optional single-FP32 noop tensor, or nullptr if it is null or empty.
+const float* swizzle_noop_ptr(const NVTETensor noop) {
+  const transformer_engine::Tensor* noop_tensor = transformer_engine::convertNVTETensor(noop);
+  if (noop_tensor == nullptr || !noop_tensor->data.has_data()) {
+    return nullptr;
+  }
+  transformer_engine::CheckNoopTensor(*noop_tensor, "swizzle");
+  return reinterpret_cast<const float*>(noop_tensor->data.dptr);
+}
+
+}  // namespace
+
 void nvte_multi_tensor_swizzle_scaling_factors(const NVTETensor* inputs, NVTETensor* outputs,
                                                const size_t num_tensors, cudaStream_t stream) {
   NVTE_API_CALL(nvte_multi_tensor_swizzle_scaling_factors);
@@ -2304,6 +2342,23 @@ void nvte_multi_tensor_swizzle_scaling_factors(const NVTETensor* inputs, NVTETen
   }
   multi_tensor_swizzle_scaling_factors(input_list, output_list, stream,
                                        /*check_scale_inv_shapes=*/true);
+}
+
+void nvte_multi_tensor_swizzle_scaling_factors_noop(const NVTETensor* inputs, NVTETensor* outputs,
+                                                    const size_t num_tensors, const NVTETensor noop,
+                                                    cudaStream_t stream) {
+  NVTE_API_CALL(nvte_multi_tensor_swizzle_scaling_factors_noop);
+  using namespace transformer_engine;
+  NVTE_CHECK(num_tensors > 0, "Number of tensors should be greater than 0.");
+  std::vector<Tensor*> input_list, output_list;
+  input_list.reserve(num_tensors);
+  output_list.reserve(num_tensors);
+  for (size_t i = 0; i < num_tensors; i++) {
+    input_list.push_back(convertNVTETensorCheck(inputs[i]));
+    output_list.push_back(convertNVTETensorCheck(outputs[i]));
+  }
+  multi_tensor_swizzle_scaling_factors(input_list, output_list, stream,
+                                       /*check_scale_inv_shapes=*/true, swizzle_noop_ptr(noop));
 }
 
 void nvte_multi_tensor_swizzle_scaling_factors_unchecked(const NVTETensor* inputs,
@@ -2348,9 +2403,11 @@ template <int SF_TILE_DIM_M, int SF_TILE_DIM_K>
 __global__ void __launch_bounds__(TB_DIM* TB_DIM)
     grouped_swizzle_scaling_variable_shape_kernel(const void* input, void* output,
                                                   const int64_t* m_array, const int64_t* k_array,
-                                                  int num_tensors, bool rowwise,
-                                                  size_t scale_elem_size, size_t common_m,
-                                                  size_t common_k) {
+                                                  int num_tensors, bool rowwise, bool row_layout,
+                                                  size_t block_size, size_t scale_elem_size,
+                                                  size_t common_m, size_t common_k,
+                                                  const float* noop) {
+  if (swizzle_is_noop(noop)) return;
   extern __shared__ int s_metadata[];
   int* s_total_blocks = &s_metadata[0];
 
@@ -2360,19 +2417,20 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
     for (int i = threadIdx.x; i < num_tensors; i += 32) {
       size_t m = rowwise ? (m_array ? m_array[i] : common_m) : (k_array ? k_array[i] : common_k);
       size_t k = rowwise ? (k_array ? k_array[i] : common_k) : (m_array ? m_array[i] : common_m);
+      if (m == 0 || k == 0) continue;
 
       size_t padded_m = DIVUP_TO_MULTIPLE(m, 128);
-      size_t padded_k = DIVUP_TO_MULTIPLE(DIVUP(k, static_cast<size_t>(MXFP8_BLOCK_SIZE)), 4);
+      size_t padded_k = DIVUP_TO_MULTIPLE(DIVUP(k, block_size), 4);
 
       int num_tiles_m = padded_m / SF_TILE_DIM_M;
       int num_tiles_k = padded_k / SF_TILE_DIM_K;
 
-      int vec_load_size = (rowwise ? ((num_tiles_k - 1) % 4 + 1) : ((num_tiles_m - 1) % 4 + 1));
+      int vec_load_size = (row_layout ? ((num_tiles_k - 1) % 4 + 1) : ((num_tiles_m - 1) % 4 + 1));
       if (vec_load_size == 3) vec_load_size = 1;
       int n_tiles_in_tb = TB_DIM * vec_load_size;
 
-      int grid_dim_x = rowwise ? DIVUP(num_tiles_k, n_tiles_in_tb) : DIVUP(num_tiles_k, TB_DIM);
-      int grid_dim_y = rowwise ? num_tiles_m : DIVUP(num_tiles_m, vec_load_size);
+      int grid_dim_x = row_layout ? DIVUP(num_tiles_k, n_tiles_in_tb) : DIVUP(num_tiles_k, TB_DIM);
+      int grid_dim_y = row_layout ? num_tiles_m : DIVUP(num_tiles_m, vec_load_size);
       local_blocks += grid_dim_x * grid_dim_y;
     }
 
@@ -2400,19 +2458,20 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
     for (int i = 0; i < num_tensors; ++i) {
       M = rowwise ? (m_array ? m_array[i] : common_m) : (k_array ? k_array[i] : common_k);
       K = rowwise ? (k_array ? k_array[i] : common_k) : (m_array ? m_array[i] : common_m);
+      if (M == 0 || K == 0) continue;
 
       size_t padded_m = DIVUP_TO_MULTIPLE(M, 128);
-      size_t padded_k = DIVUP_TO_MULTIPLE(DIVUP(K, static_cast<size_t>(MXFP8_BLOCK_SIZE)), 4);
+      size_t padded_k = DIVUP_TO_MULTIPLE(DIVUP(K, block_size), 4);
 
       int num_tiles_m = padded_m / SF_TILE_DIM_M;
       int num_tiles_k = padded_k / SF_TILE_DIM_K;
 
-      vec_load_size = (rowwise ? ((num_tiles_k - 1) % 4 + 1) : ((num_tiles_m - 1) % 4 + 1));
+      vec_load_size = (row_layout ? ((num_tiles_k - 1) % 4 + 1) : ((num_tiles_m - 1) % 4 + 1));
       if (vec_load_size == 3) vec_load_size = 1;
       int n_tiles_in_tb = TB_DIM * vec_load_size;
 
-      grid_dim_x = rowwise ? DIVUP(num_tiles_k, n_tiles_in_tb) : DIVUP(num_tiles_k, TB_DIM);
-      grid_dim_y = rowwise ? num_tiles_m : DIVUP(num_tiles_m, vec_load_size);
+      grid_dim_x = row_layout ? DIVUP(num_tiles_k, n_tiles_in_tb) : DIVUP(num_tiles_k, TB_DIM);
+      grid_dim_y = row_layout ? num_tiles_m : DIVUP(num_tiles_m, vec_load_size);
       int blocks_i = grid_dim_x * grid_dim_y;
 
       if (linear_block_id < current_block_base + blocks_i) {
@@ -2431,14 +2490,13 @@ __global__ void __launch_bounds__(TB_DIM* TB_DIM)
     uint8_t* output_base = reinterpret_cast<uint8_t*>(output) + current_scale_base;
 
     const int padded_m = static_cast<int>(DIVUP_TO_MULTIPLE(M, 128));
-    const int padded_k =
-        static_cast<int>(DIVUP_TO_MULTIPLE(DIVUP(K, static_cast<size_t>(MXFP8_BLOCK_SIZE)), 4));
+    const int padded_k = static_cast<int>(DIVUP_TO_MULTIPLE(DIVUP(K, block_size), 4));
     const int original_M = static_cast<int>(M);
-    const int original_K = static_cast<int>(DIVUP(K, static_cast<size_t>(MXFP8_BLOCK_SIZE)));
+    const int original_K = static_cast<int>(DIVUP(K, block_size));
     const bool padding_m = (block_y == grid_dim_y - 1) && (original_M < padded_m);
     const bool padding_k = (block_x == grid_dim_x - 1) && (original_K < padded_k);
 
-    if (rowwise) {
+    if (row_layout) {
       if (vec_load_size == 4) {
         dispatch_swizzle_row_scaling_kernel_impl<int4, SF_TILE_DIM_M, SF_TILE_DIM_K>(
             input_base, output_base, padded_m, padded_k, original_M, original_K, block_x, block_y,
@@ -2493,10 +2551,15 @@ int grouped_swizzle_variable_max_active_blocks_per_sm(int device_id) {
 }
 
 void swizzle_grouped_scaling_factors(const GroupedTensor* input, GroupedTensor* output,
-                                     cudaStream_t stream) {
+                                     cudaStream_t stream, const float* noop = nullptr) {
   // Check scaling mode
-  NVTE_CHECK(input->scaling_mode == NVTE_MXFP8_1D_SCALING,
-             "Grouped swizzle supports only MXFP8 scaling.");
+  const bool nvfp4 = input->scaling_mode == NVTE_NVFP4_1D_SCALING;
+  NVTE_CHECK(input->scaling_mode == NVTE_MXFP8_1D_SCALING || nvfp4,
+             "Grouped swizzle supports only MXFP8 and NVFP4 scaling.");
+  NVTE_CHECK(output->scaling_mode == input->scaling_mode,
+             "Grouped swizzle input and output scaling modes must match.");
+  // NVFP4 column-wise data is transposed, so both scale directions use the row-wise layout.
+  const size_t scale_block_size = nvfp4 ? NVFP4_BLOCK_SIZE : MXFP8_BLOCK_SIZE;
 
   // Check tensors
   CheckInputGroupedTensor(*input, "input");
@@ -2530,10 +2593,12 @@ void swizzle_grouped_scaling_factors(const GroupedTensor* input, GroupedTensor* 
     const dim3 block_size(TB_DIM, TB_DIM);
 
     auto launch_grouped_swizzle = [&](bool rowwise) {
+      const bool row_layout = rowwise || nvfp4;
       const size_t m = rowwise ? first_dim : last_dim;
       const size_t k = rowwise ? last_dim : first_dim;
       const size_t padded_m = DIVUP_TO_MULTIPLE(m, 128);
-      const size_t padded_k = DIVUP_TO_MULTIPLE(DIVUP(k, static_cast<size_t>(MXFP8_BLOCK_SIZE)), 4);
+      const size_t scale_k = DIVUP(k, scale_block_size);
+      const size_t padded_k = DIVUP_TO_MULTIPLE(scale_k, 4);
       // Per-tensor scale-element counts:
       //  - "padded" layout: each tensor occupies padded_m * padded_k elements
       //    (total buffer = num_tensors * padded_m * padded_k).
@@ -2549,14 +2614,17 @@ void swizzle_grouped_scaling_factors(const GroupedTensor* input, GroupedTensor* 
       // either layout; the kernel handles the compact case safely by using
       // different per-tensor strides for input vs output and skipping loads past
       // the per-tensor extent.
+      // Each tensor's scales are row-major [outer, inner]: [m, padded_k] for the row-wise
+      // layout, [scale_k, padded_m] otherwise. Quantizers allocate compact NVFP4 column-wise
+      // scales from the transposed grouped shape, i.e. [padded_m, num_tensors * scale_k].
+      const size_t outer = row_layout ? m : scale_k;
+      const size_t inner = row_layout ? padded_k : padded_m;
       const size_t padded_scale_elems = padded_m * padded_k;
-      const size_t compact_scale_elems =
-          rowwise ? m * padded_k : DIVUP(k, static_cast<size_t>(MXFP8_BLOCK_SIZE)) * padded_m;
+      const size_t compact_scale_elems = outer * inner;
       const size_t compact_total_scale_elems =
-          rowwise ? DIVUP_TO_MULTIPLE(input->num_tensors * m, 128) * padded_k
-                  : DIVUP_TO_MULTIPLE(
-                        input->num_tensors * DIVUP(k, static_cast<size_t>(MXFP8_BLOCK_SIZE)), 4) *
-                        padded_m;
+          (nvfp4 && !rowwise)
+              ? padded_m * DIVUP_TO_MULTIPLE(input->num_tensors * scale_k, 4)
+              : DIVUP_TO_MULTIPLE(input->num_tensors * outer, row_layout ? 128 : 4) * inner;
 
       const size_t scale_elem_size = rowwise ? typeToSize(input->scale_inv.dtype)
                                              : typeToSize(input->columnwise_scale_inv.dtype);
@@ -2571,6 +2639,10 @@ void swizzle_grouped_scaling_factors(const GroupedTensor* input, GroupedTensor* 
         input_is_compact = false;
       } else if (input_scale_numel == compact_total_scale_elems) {
         input_is_compact = true;
+        NVTE_CHECK(rowwise || !nvfp4 || scale_k == padded_k,
+                   "Grouped NVFP4 swizzle of compact column-wise scales requires the first "
+                   "dimension of each tensor (",
+                   first_dim, ") to be a multiple of ", 4 * NVFP4_BLOCK_SIZE, ".");
       } else {
         NVTE_ERROR("Grouped input ", (rowwise ? "scale_inv" : "columnwise_scale_inv"),
                    " size does not match expected packed size (got ", input_scale_numel,
@@ -2587,12 +2659,12 @@ void swizzle_grouped_scaling_factors(const GroupedTensor* input, GroupedTensor* 
 
       const int num_tiles_m = padded_m / SF_TILE_DIM_M;
       const int num_tiles_k = padded_k / SF_TILE_DIM_K;
-      int vec_load_size = (rowwise ? ((num_tiles_k - 1) % 4 + 1) : ((num_tiles_m - 1) % 4 + 1));
+      int vec_load_size = (row_layout ? ((num_tiles_k - 1) % 4 + 1) : ((num_tiles_m - 1) % 4 + 1));
       if (vec_load_size == 3) vec_load_size = 1;
       const int n_tiles_in_tb = TB_DIM * vec_load_size;
 
       dim3 num_blocks;
-      if (rowwise) {
+      if (row_layout) {
         num_blocks = dim3(DIVUP(num_tiles_k, n_tiles_in_tb), num_tiles_m, input->num_tensors);
       } else {
         num_blocks =
@@ -2600,12 +2672,12 @@ void swizzle_grouped_scaling_factors(const GroupedTensor* input, GroupedTensor* 
       }
       const int slm_size = n_tiles_in_tb * SF_TILE_DIM_M * SF_TILE_DIM_K * sizeof(int8_t);
 
-      const int original_M = static_cast<int>(rowwise ? first_dim : last_dim);
-      const int original_K = static_cast<int>(DIVUP(k, static_cast<size_t>(MXFP8_BLOCK_SIZE)));
+      const int original_M = static_cast<int>(m);
+      const int original_K = static_cast<int>(scale_k);
       const void* input_ptr = rowwise ? input->scale_inv.dptr : input->columnwise_scale_inv.dptr;
       void* output_ptr = rowwise ? output->scale_inv.dptr : output->columnwise_scale_inv.dptr;
 
-      if (rowwise) {
+      if (row_layout) {
         TRANSFORMER_ENGINE_VECTORIZED_LOAD_INTEGER_TYPE_SWITCH(vec_load_size, LType, {
           NVTE_CHECK_CUDA(cudaFuncSetAttribute(
               grouped_swizzle_row_scaling_uniform_shape_kernel<LType, SF_TILE_DIM_M, SF_TILE_DIM_K>,
@@ -2613,7 +2685,7 @@ void swizzle_grouped_scaling_factors(const GroupedTensor* input, GroupedTensor* 
           grouped_swizzle_row_scaling_uniform_shape_kernel<LType, SF_TILE_DIM_M, SF_TILE_DIM_K>
               <<<num_blocks, block_size, slm_size, stream>>>(
                   input_ptr, output_ptr, padded_m, padded_k, original_M, original_K,
-                  input_stride_bytes, output_stride_bytes);
+                  input_stride_bytes, output_stride_bytes, noop);
         });
       } else {
         TRANSFORMER_ENGINE_VECTORIZED_LOAD_INTEGER_TYPE_SWITCH(vec_load_size, LType, {
@@ -2623,7 +2695,7 @@ void swizzle_grouped_scaling_factors(const GroupedTensor* input, GroupedTensor* 
           grouped_swizzle_col_scaling_uniform_shape_kernel<LType, SF_TILE_DIM_M, SF_TILE_DIM_K>
               <<<num_blocks, block_size, slm_size, stream>>>(
                   input_ptr, output_ptr, padded_m, padded_k, original_M, original_K,
-                  input_stride_bytes, output_stride_bytes);
+                  input_stride_bytes, output_stride_bytes, noop);
         });
       }
       NVTE_CHECK_CUDA(cudaGetLastError());
@@ -2669,8 +2741,8 @@ void swizzle_grouped_scaling_factors(const GroupedTensor* input, GroupedTensor* 
 
       grouped_swizzle_scaling_variable_shape_kernel<SF_TILE_DIM_M, SF_TILE_DIM_K>
           <<<num_blocks, block_size, dynamic_smem_size, stream>>>(
-              input_ptr, output_ptr, m_array, k_array, num_tensors, rowwise, scale_elem_size,
-              common_m, common_k);
+              input_ptr, output_ptr, m_array, k_array, num_tensors, rowwise, rowwise || nvfp4,
+              scale_block_size, scale_elem_size, common_m, common_k, noop);
 
       NVTE_CHECK_CUDA(cudaGetLastError());
     };
@@ -2798,6 +2870,16 @@ void nvte_swizzle_grouped_scaling_factors(const NVTEGroupedTensor input, NVTEGro
   using namespace transformer_engine;
   swizzle_grouped_scaling_factors(convertNVTEGroupedTensorCheck(input),
                                   convertNVTEGroupedTensorCheck(output), stream);
+}
+
+void nvte_swizzle_grouped_scaling_factors_noop(const NVTEGroupedTensor input,
+                                               NVTEGroupedTensor output, const NVTETensor noop,
+                                               cudaStream_t stream) {
+  NVTE_API_CALL(nvte_swizzle_grouped_scaling_factors_noop);
+  using namespace transformer_engine;
+  swizzle_grouped_scaling_factors(convertNVTEGroupedTensorCheck(input),
+                                  convertNVTEGroupedTensorCheck(output), stream,
+                                  swizzle_noop_ptr(noop));
 }
 
 void nvte_unswizzle_grouped_scaling_factors(const NVTEGroupedTensor input, NVTEGroupedTensor output,
