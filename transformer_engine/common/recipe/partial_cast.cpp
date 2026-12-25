@@ -32,6 +32,9 @@ void check_partial_cast(const Tensor &input, const Tensor &output, const Tensor 
                  full.scaling_mode == NVTE_MXFP8_1D_SCALING ||
                  full.scaling_mode == NVTE_NVFP4_1D_SCALING,
              "Unsupported scaling mode for partial cast: ", to_string(full.scaling_mode));
+  // NVFP4 kernels write two adjacent elements as one byte, which must not span two rows.
+  NVTE_CHECK(full.scaling_mode != NVTE_NVFP4_1D_SCALING || w % 2 == 0,
+             "NVFP4 partial cast requires an even number of columns, got ", w, ".");
 }
 
 void dispatch_partial_cast(const Tensor &input, const Tensor &output, const Tensor &full,
