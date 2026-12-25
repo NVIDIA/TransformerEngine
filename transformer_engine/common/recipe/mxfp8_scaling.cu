@@ -80,7 +80,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   }
 
   if constexpr (kWithColumnwise) {
-    amax_colwise[static_cast<size_t>(tile_row) * amax_colwise_stride + c] = static_cast<IType>(col_amax);
+    amax_colwise[static_cast<size_t>(tile_row) * amax_colwise_stride + c] =
+        static_cast<IType>(col_amax);
   }
 
   __syncthreads();
@@ -89,7 +90,8 @@ __global__ void __launch_bounds__(kThreadsPerBlock)
   int c_ = threadIdx.x % (kColsPerTile / 32);  // cols in shared memory
   r = tile_row * kRowsPerTile + r_;
   c = blockIdx.x * kColsPerTile / 32 + c_;
-  amax_rowwise[static_cast<size_t>(r) * amax_rowwise_stride + c] = static_cast<IType>(smem_amax_rowwise[r_][c_]);
+  amax_rowwise[static_cast<size_t>(r) * amax_rowwise_stride + c] =
+      static_cast<IType>(smem_amax_rowwise[r_][c_]);
 }
 
 template <typename IType, typename OType, bool kWithColumnwise>
