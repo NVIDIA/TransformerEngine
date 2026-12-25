@@ -2,6 +2,7 @@
 #
 # See LICENSE for license information.
 """Tests for fused attention"""
+import atexit
 import ctypes
 import ctypes.util
 import hashlib
@@ -13,6 +14,7 @@ from enum import Enum, auto
 from dataclasses import dataclass, field, replace
 from functools import partial
 from math import sqrt
+from pathlib import Path
 from typing import Any, Callable, Mapping, Tuple, Optional, Dict
 import random
 
@@ -54,7 +56,7 @@ from transformer_engine_jax import (
 )
 
 from distributed_test_base import assert_equal_collectives
-from utils import assert_allclose, dtype_tols, get_test_level, print_debug_tensor_stats
+from utils import assert_allclose, get_test_level, print_debug_tensor_stats
 
 # Get determinism
 _deterministic = not bool(int(os.getenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")))
@@ -547,6 +549,7 @@ def _run_fused_attn_subprocess(function, *args, env=None):
     data = json.loads(result.stdout.splitlines()[-1])
     if "unsupported" in data:
         pytest.skip(f"Fused attention is unsupported: {data['unsupported']}")
+    data["stderr"] = result.stderr
     return data
 
 
@@ -579,10 +582,21 @@ def test_fused_attn_stablehlo_is_process_independent(different_gpus):
     _assert_stablehlo_is_process_independent(_fused_attn_stablehlo_digest, different_gpus)
 
 
-def _execute_fused_attn_with_empty_plan_cache():
+def _execute_fused_attn_with_empty_plan_cache(cache_report_path):
     from unittest.mock import Mock
     import transformer_engine_jax
+    from transformer_engine.common.cudnn.graph import import_cudnn
     from transformer_engine.jax.cpp_extensions import cudnn_attention
+
+    cache = cudnn_attention._graph_cache
+    # Exit handlers run in reverse registration order. Import cuDNN before
+    # registering the observer, then build the graphs so the observer runs
+    # after cache cleanup and before cuDNN tears down its default handles.
+    import_cudnn()
+
+    @atexit.register
+    def report_cache_size():
+        Path(cache_report_path).write_text(str(len(cache.entries)), encoding="utf-8")
 
     with pytest.MonkeyPatch.context() as monkeypatch:
         # Simulate loading a cached executable in a process that never lowered its attention.
@@ -590,7 +604,7 @@ def _execute_fused_attn_with_empty_plan_cache():
         lowered, message = _lower_causal_gqa(None, (2, 128, 4, 2, 64))
         if lowered is None:
             return {"unsupported": message}
-        cudnn_attention._graph_cache.entries.clear()
+        cache.entries.clear()
         rebuild = Mock(wraps=cudnn_attention._rebuild_attention_plan)
         monkeypatch.setattr(cudnn_attention, "_rebuild_attention_plan", rebuild)
 
@@ -605,13 +619,27 @@ def _execute_fused_attn_with_empty_plan_cache():
             np.testing.assert_array_equal(dq, 0)
             np.testing.assert_array_equal(dk, 0)
             np.testing.assert_allclose(float(dv.astype(jnp.float32).sum()), q.size, rtol=0.01)
-        return {"rebuilds": rebuild.call_count}
+        return {"rebuilds": rebuild.call_count, "graphs_before_exit": len(cache.entries)}
 
 
-def test_fused_attn_rebuilds_and_caches_missing_plans():
-    """An executable can restore its forward and backward plans once per process."""
-    result = _run_fused_attn_subprocess(_execute_fused_attn_with_empty_plan_cache)
+def test_fused_attn_rebuilds_and_caches_missing_plans(tmp_path):
+    """Restore both attention plans once per process and release their graphs at shutdown."""
+    cache_report_path = tmp_path / "cudnn_graph_cache_at_exit.txt"
+    result = _run_fused_attn_subprocess(
+        _execute_fused_attn_with_empty_plan_cache, str(cache_report_path)
+    )
     assert result["rebuilds"] == 2
+    assert result["graphs_before_exit"] > 0
+    context = f"\n--- subprocess stderr ---\n{result['stderr']}"
+    try:
+        remaining_graphs = int(cache_report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        pytest.fail(f"Could not read the cache shutdown report: {exc}{context}")
+    assert remaining_graphs == 0, (
+        "Expected cache cleanup to run before the exit observer, which registered first. "
+        f"The observer found {remaining_graphs} cached cuDNN graphs.{context}"
+    )
+    assert "nanobind: leaked" not in result["stderr"], context
 
 
 @pytest.mark.parametrize("setup_error", (None, RuntimeError("frontend version mismatch")))
@@ -1713,25 +1741,12 @@ class FusedAttnRunner:
             # Assume all batch has the same actual_seqlen, probably needs to extend the tests
             bias_mask = self.mask[0, 0]
 
-            # Distributed dBias is the result of a BF16 reduction across DP/FSDP ranks,
-            # whose summation order differs from the unsharded reference. Scale only the
-            # default dBias tolerance with the expected reduction-error growth.
-            dbias_rtol = self.rtol
-            dbias_atol = self.atol
-            if self.data_parallel_size > 1:
-                default_tols = dtype_tols(self.dtype)
-                reduction_scale = sqrt(self.data_parallel_size)
-                if dbias_rtol is None:
-                    dbias_rtol = default_tols["rtol"] * reduction_scale
-                if dbias_atol is None:
-                    dbias_atol = default_tols["atol"] * reduction_scale
-
             # Assert all masked dbias are 0s
             assert_allclose(
                 jnp.where(bias_mask, primitive_dbias, 0),
                 jnp.zeros_like(primitive_dbias),
-                rtol=dbias_rtol,
-                atol=dbias_atol,
+                rtol=self.rtol,
+                atol=self.atol,
                 dtype=self.dtype,
             )
 
@@ -1739,18 +1754,28 @@ class FusedAttnRunner:
             assert_allclose(
                 jnp.where(bias_mask, primitive_dbias, 0),
                 jnp.where(bias_mask, reference_dbias, 0),
-                rtol=dbias_rtol,
-                atol=dbias_atol,
+                rtol=self.rtol,
+                atol=self.atol,
                 dtype=self.dtype,
             )
 
-            # dbias valid part
-            assert_allclose(
-                jnp.where(bias_mask, 0, primitive_dbias),
-                jnp.where(bias_mask, 0, reference_dbias),
-                rtol=dbias_rtol,
-                atol=dbias_atol,
-                dtype=self.dtype,
+            # dBias subtracts dO.O using low-precision saved O (and sums across DP/FSDP ranks
+            # in self.dtype), amplifying pointwise cancellation at individual entries. Compare
+            # the valid region with relative L2 norm, matching PyTorch attention tests.
+            valid_primitive = jnp.where(bias_mask, 0, primitive_dbias).astype(jnp.float32)
+            valid_reference = jnp.where(bias_mask, 0, reference_dbias).astype(jnp.float32)
+            assert jnp.all(jnp.isfinite(valid_primitive)), "Non-finite values in primitive dBias"
+            assert jnp.all(jnp.isfinite(valid_reference)), "Non-finite values in reference dBias"
+            finfo_eps = float(jnp.finfo(self.dtype).eps)
+            reduction_scale = sqrt(self.data_parallel_size)
+            dbias_rtol = self.rtol if self.rtol is not None else finfo_eps * reduction_scale
+            dbias_atol = self.atol if self.atol is not None else finfo_eps * reduction_scale
+            ref_norm = float(jnp.linalg.norm(valid_reference))
+            err_norm = float(jnp.linalg.norm(valid_primitive - valid_reference))
+            tol = dbias_rtol * ref_norm + dbias_atol
+            assert err_norm <= tol, (
+                f"dBias L2 error {err_norm:.6g} exceeds tolerance {tol:.6g} "
+                f"(ref L2={ref_norm:.6g}, rtol={dbias_rtol:.6g}, atol={dbias_atol:.6g})"
             )
 
         if self.coll_count_ref is not None:

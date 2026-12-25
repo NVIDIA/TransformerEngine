@@ -33,9 +33,6 @@ namespace transformer_engine {
 namespace dispatch {
 namespace fp8_blockwise {
 
-using transformer_engine::detail::FP8BlockwiseColumnwiseOption;
-using transformer_engine::detail::FP8BlockwiseRowwiseOption;
-
 constexpr int kTileDim = 128;
 constexpr int kThreadsPerWarp = 32;
 constexpr int kThreadsPerBlock = 256;
@@ -989,14 +986,14 @@ inline void group_quantize_blockwise_1d(const GroupedTensor* input, GroupedTenso
                         auto tma_kernel =
                             group_block_scaled_1d_tma_kernel<kSameBothDims, kRowwise, kColwise,
                                                              CType, IType, OType>;
+                        CUtensorMap tensor_map_input{};
+                        create_2D_tensor_map(tensor_map_input, input->data, info.R_total, info.K,
+                                             kTileDim, kTileDim, info.K, 0, sizeof(IType) * 8);
                         if (total_smem_tma >= 48 * 1024) {
                           NVTE_CHECK_CUDA(cudaFuncSetAttribute(
                               tma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                               static_cast<int>(tma_smem_bytes)));
                         }
-                        CUtensorMap tensor_map_input{};
-                        create_2D_tensor_map(tensor_map_input, input->data, info.R_total, info.K,
-                                             kTileDim, kTileDim, info.K, 0, sizeof(IType) * 8);
                         tma_kernel<<<grid, kThreadsPerBlock, tma_smem_bytes, stream>>>(
                             tensor_map_input,
                             kRowwise ? reinterpret_cast<OType*>(output->data.dptr) : nullptr,

@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 import torch
 
-from ...cpp_extensions import general_gemm, get_cublas_workspace
+from ...cpp_extensions import general_gemm
 from ...dynamo import TensorOrQuantized, TensorSpec
 from ...cpu_offload import is_cpu_offload_enabled, mark_activation_offload
 from ...distributed import (
@@ -22,11 +22,6 @@ from ...distributed import (
     reduce_scatter_along_first_dim,
 )
 from ...quantization import FP8GlobalStateManager, QuantizerRole, Recipe
-from ...module.base import (
-    _2X_ACC_FPROP,
-    _2X_ACC_DGRAD,
-    _2X_ACC_WGRAD,
-)
 from ...module._common import set_quantizer_amax_reduction_group
 from ...tensor import Quantizer
 from ...tensor.float8_tensor import Float8Quantizer
@@ -422,23 +417,6 @@ class BasicLinear(BasicOperation):
         if not isinstance(weight, torch.nn.Parameter):
             weight = torch.nn.Parameter(weight)
         self.weight = weight
-        self._prealloc_cublas_workspace()
-
-    def _apply(self, *args, **kwargs):
-        out = super()._apply(*args, **kwargs)
-        self._prealloc_cublas_workspace()
-        return out
-
-    def _prealloc_cublas_workspace(self) -> None:
-        """Keep the cached GEMM workspace outside CUDA graph private pools."""
-        # pylint: disable=import-outside-toplevel
-        from torch._guards import detect_fake_mode
-        from torch._subclasses.fake_tensor import is_fake
-
-        weight = self.weight
-        if weight.device.type != "cuda" or is_fake(weight) or detect_fake_mode():
-            return
-        get_cublas_workspace(weight.device.index, False, False)
 
     def pre_fuser_forward(self, *, requires_grad: bool) -> None:
         super().pre_fuser_forward(requires_grad=requires_grad)
@@ -717,7 +695,6 @@ class BasicLinear(BasicOperation):
             accumulate=accumulate_into_out,
             out=y,
             bias=bias,
-            use_split_accumulator=_2X_ACC_FPROP,
         )
 
         # Reduce tensor-parallel output if needed
@@ -1025,7 +1002,6 @@ class BasicLinear(BasicOperation):
                 accumulate=accumulate_into_grad_input,
                 layout="NN",
                 out=dx,
-                use_split_accumulator=_2X_ACC_DGRAD,
                 grad=True,
             )
 
@@ -1076,7 +1052,6 @@ class BasicLinear(BasicOperation):
                 accumulate=accumulate_into_grad_weight,
                 layout="NT",
                 out=dw,
-                use_split_accumulator=_2X_ACC_WGRAD,
                 grad=True,
             )
 

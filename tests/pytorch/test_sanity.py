@@ -3,6 +3,9 @@
 # See LICENSE for license information.
 
 from typing import Optional, List
+import subprocess
+import sys
+import textwrap
 
 import torch
 import pytest
@@ -11,6 +14,7 @@ import copy
 
 import transformer_engine
 import transformer_engine.pytorch as te
+import transformer_engine_torch as tex
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 from transformer_engine.pytorch.utils import (
     init_method_normal,
@@ -743,6 +747,34 @@ def test_sanity_layernorm_mlp(
     _test_sanity_common(block, dtype, config, fp8_recipe, skip_wgrad, skip_dgrad, microbatching)
 
 
+def test_sanity_layernorm_mlp_checkpoint_fresh_process():
+    """With checkpoint=True, the first CUDA work of the backward is the norm recompute on
+    PyTorch's autograd thread, which may not have a CUDA context yet. Only a fresh process
+    has such a thread, hence the subprocess."""
+    code = textwrap.dedent(
+        """
+        import torch
+        import transformer_engine.pytorch as te
+
+        block = te.LayerNormMLP(32, 128, params_dtype=torch.bfloat16, checkpoint=True)
+        x = torch.randn(64, 32, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        block(x).sum().backward()
+        torch.cuda.synchronize()
+        """
+    )
+    # Keep the norm on the NVRTC path
+    env = {**os.environ, "NVTE_NORM_FWD_USE_CUDNN": "0", "NVTE_DISABLE_NVRTC": "0"}
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize(
     "kind",
     ["linear", "lnlinear", "rmslinear", "mlp_gelu", "rmsmlp_swiglu"],
@@ -1288,6 +1320,22 @@ def test_sanity_gemm_with_unalignment(N, offset, datatype):
     torch.cuda.synchronize()
 
 
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pytest.param(int(te.DType.kFloat32), id="integer-tag"),
+        pytest.param(-1, id="negative-tag"),
+        pytest.param(len(te.DType), id="out-of-range-tag"),
+        pytest.param(True, id="true"),
+        pytest.param(False, id="false"),
+    ],
+)
+def test_native_caster_rejects_non_dtype(dtype):
+    """Reject non-DType arguments before entering the dequantization implementation."""
+    with pytest.raises(TypeError, match="incompatible function arguments"):
+        tex.dequantize(None, dtype)
+
+
 def test_sanity_general_gemm_non_fp8_bias_dtype_must_match_out():
     """BF16 bias + FP32 out must raise on the non-FP8/FP4 path (issue 3562)."""
     E, H, T = 128, 256, 64
@@ -1296,6 +1344,29 @@ def test_sanity_general_gemm_non_fp8_bias_dtype_must_match_out():
     bias = torch.randn(E, dtype=torch.bfloat16, device="cuda")
     with pytest.raises(RuntimeError, match="bias dtype must match output dtype"):
         general_gemm(weight, inp, torch.float32, layout="TN", bias=bias)
+
+
+@pytest.mark.parametrize("datatype", param_types)
+def test_sanity_general_gemm_accumulation_input(datatype):
+    """general_gemm adds C to the product without modifying C"""
+    weight = torch.randn(64, 32, dtype=datatype, device="cuda")
+    inp = torch.randn(16, 32, dtype=datatype, device="cuda")
+    c = torch.randn(16, 64, dtype=datatype, device="cuda")
+    c_copy = c.clone()
+
+    out, *_ = general_gemm(weight, inp, beta=0.5, C=c)
+    expected, *_ = general_gemm(weight, inp, beta=0.5, accumulate=True, out=c_copy.clone())
+    torch.testing.assert_close(out, expected)
+    torch.testing.assert_close(c, c_copy, rtol=0, atol=0)
+
+    # Empty product
+    empty_weight = torch.empty(64, 0, dtype=datatype, device="cuda")
+    empty_inp = torch.empty(16, 0, dtype=datatype, device="cuda")
+    out, *_ = general_gemm(empty_weight, empty_inp, beta=0.5, C=c)
+    torch.testing.assert_close(out, 0.5 * c_copy, rtol=0, atol=0)
+
+    with pytest.raises(ValueError, match="either accumulate=True or C"):
+        general_gemm(weight, inp, accumulate=True, out=c_copy.clone(), C=c)
 
 
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
@@ -1320,7 +1391,6 @@ def test_sanity_fp8_gemm_with_unalignment(N, datatype):
         inp_fp8,
         outp_type,
         bias=None,
-        use_split_accumulator=False,
     )
     torch.cuda.synchronize()
 

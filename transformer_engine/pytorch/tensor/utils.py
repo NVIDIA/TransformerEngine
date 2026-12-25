@@ -4,7 +4,7 @@
 
 """Helper functions for using fp8/nvfp4 tensors as weights"""
 
-from typing import Optional, Union, List
+from typing import Optional, Union, List, Tuple
 import torch
 
 import transformer_engine_torch as tex
@@ -18,13 +18,138 @@ from ..quantized_tensor import QuantizedTensor, Quantizer, QuantizedTensorStorag
 from .float8_tensor import Float8Tensor, Float8Quantizer, Float8CurrentScalingQuantizer
 from .nvfp4_tensor import NVFP4Tensor, NVFP4Quantizer
 from .mxfp8_tensor import MXFP8Tensor, MXFP8Quantizer
+from .mxfp4_tensor import MXFP4Tensor
 from .float8_blockwise_tensor import Float8BlockwiseQTensor, Float8BlockQuantizer
 from .hybrid_tensor import HybridQuantizedTensor, HybridQuantizer
 from .identity_tensor import IdentityQuantizer
+from .grouped_tensor import GroupedTensor
+from .storage.grouped_tensor_storage import GroupedTensorStorage
 from .storage.identity_tensor_storage import IdentityTensorStorage
 from ..optimizers.multi_tensor_apply import multi_tensor_applier
 from ..utils import is_non_tn_fp8_gemm_supported
 from ..constants import NVFP4_BLOCK_SCALING_SIZE, DType, TE_DType
+
+
+def make_tensors_optimized_for_gemm(
+    tensors: List[torch.Tensor],
+    out: Optional[List[torch.Tensor]] = None,
+    skip_update_flag: Optional[torch.Tensor] = None,
+) -> List[torch.Tensor]:
+    """Convert tensors with the same quantization format into GEMM-friendly operands.
+
+    Without ``out``, return already-optimized tensors unchanged and otherwise create
+    detached operands without modifying the inputs. The operands may share input storage.
+    With ``out``, refresh the supplied operands from inputs in their original,
+    unoptimized format. A device-side ``skip_update_flag`` can skip this update
+    during CUDA graph replay and requires ``out``.
+    """
+    if not tensors or not isinstance(tensors[0], (MXFP8Tensor, MXFP4Tensor, NVFP4Tensor)):
+        return list(tensors) if out is None else out
+    if out is None:
+        out = [
+            tensor if tensor._with_gemm_swizzled_scales else tensor.detach() for tensor in tensors
+        ]
+        tex.multi_tensor_swizzle_scales_for_gemm_(out, True, True, noop=skip_update_flag)
+    else:
+        tex.multi_tensor_swizzle_scales_for_gemm_(
+            tensors, True, True, out=out, noop=skip_update_flag
+        )
+    return out
+
+
+def make_grouped_tensor_optimized_for_gemm(
+    tensor: GroupedTensorStorage,
+    out: Optional[GroupedTensor] = None,
+    skip_update_flag: Optional[torch.Tensor] = None,
+) -> GroupedTensorStorage:
+    """Convert a grouped tensor into a GEMM-friendly operand without modifying its storage.
+
+    Without ``out``, return an already-optimized tensor unchanged or create a detached
+    operand that may share input storage. With ``out``, refresh the supplied operand
+    from the input in its original, unoptimized format. The device-side
+    ``skip_update_flag`` gates this update and requires ``out``.
+    """
+    if not isinstance(tensor, GroupedTensor) or not isinstance(
+        tensor.quantizer, (MXFP8Quantizer, NVFP4Quantizer)
+    ):
+        return tensor if out is None else out
+    if out is None:
+        if tensor._with_gemm_swizzled_scales:
+            return tensor
+        out = tensor.detach()
+        tex.grouped_swizzle_for_gemm(out, True, True, noop=skip_update_flag)
+    else:
+        tex.grouped_swizzle_for_gemm(tensor, True, True, out=out, noop=skip_update_flag)
+    return out
+
+
+def get_quantized_weight_workspaces(
+    tensors: List[QuantizedTensor],
+    workspaces: List[Optional[QuantizedTensor]],
+    update_workspace: bool,
+    skip_update_flag: Optional[torch.Tensor],
+) -> Tuple[List[QuantizedTensor], List[Optional[QuantizedTensor]]]:
+    """Prepare quantized weights for GEMM, reusing cached operands between microbatches.
+
+    Create missing workspaces unconditionally. Refresh existing workspaces when
+    ``update_workspace`` is true or under device-side ``skip_update_flag`` control.
+    Return the operands and newly created workspaces for the caller to cache.
+    """
+    operands, new_workspaces = list(tensors), [None] * len(tensors)
+    create_indices, refresh_tensors, refresh_workspaces = [], [], []
+    for index, (tensor, workspace) in enumerate(zip(tensors, workspaces)):
+        if workspace is not None and (
+            workspace._rowwise_data is not tensor._rowwise_data
+            or workspace._columnwise_data is not tensor._columnwise_data
+        ):
+            workspace = None
+        if workspace is None:
+            create_indices.append(index)
+        else:
+            operands[index] = workspace
+            if update_workspace or skip_update_flag is not None:
+                refresh_tensors.append(tensor)
+                refresh_workspaces.append(workspace)
+
+    if create_indices:
+        created = make_tensors_optimized_for_gemm([tensors[index] for index in create_indices])
+        for index, workspace in zip(create_indices, created):
+            operands[index] = workspace
+            if workspace is not tensors[index]:
+                new_workspaces[index] = workspace
+
+    if refresh_tensors:
+        make_tensors_optimized_for_gemm(
+            refresh_tensors, out=refresh_workspaces, skip_update_flag=skip_update_flag
+        )
+    return operands, new_workspaces
+
+
+def get_group_quantized_weight_workspace(
+    tensor: GroupedTensorStorage,
+    workspace: Optional[GroupedTensor],
+    update_workspace: bool,
+    skip_update_flag: Optional[torch.Tensor],
+) -> Tuple[GroupedTensorStorage, Optional[GroupedTensor]]:
+    """Prepare a quantized grouped weight for GEMM and cache the converted operand.
+
+    Create a missing workspace unconditionally. Reuse it on later microbatches,
+    refreshing when ``update_workspace`` is true or under ``skip_update_flag`` control.
+    Return the operand and a newly created workspace, if any, for the caller to cache.
+    """
+    if workspace is not None and (
+        workspace.rowwise_data is not tensor.rowwise_data
+        or workspace.columnwise_data is not tensor.columnwise_data
+    ):
+        workspace = None
+    if workspace is None:
+        operand = make_grouped_tensor_optimized_for_gemm(tensor)
+        return operand, operand if operand is not tensor else None
+    if update_workspace or skip_update_flag is not None:
+        make_grouped_tensor_optimized_for_gemm(
+            tensor, out=workspace, skip_update_flag=skip_update_flag
+        )
+    return workspace, None
 
 
 def replace_raw_data(tensor: QuantizedTensor, new_raw_data: torch.Tensor):
@@ -804,9 +929,7 @@ def _cast_master_weights_to_nvfp4_2d(
             "quantize_master_weights requires a single NVFP4 scale dtype per call, "
             f"but got {scale_dtypes}."
         )
-    # NVFP4Quantizer.scale_dtype is the pure-python constants.DType; the pybind
-    # entry points want tex.DType. The enum values are shared, so map by value.
-    scale_dtype = tex.DType(int(scale_dtypes.pop()))
+    scale_dtype = scale_dtypes.pop()
 
     tile_shapes: List[tuple[int, int]] = []
     cu_tiles = [0]
@@ -816,13 +939,8 @@ def _cast_master_weights_to_nvfp4_2d(
         cu_tiles.append(cu_tiles[-1] + tile_shapes[-1][0] * tile_shapes[-1][1])
     # Tiles outside this rank's shards keep a zero amax for the max all-reduce.
     packed_amaxes = torch.zeros(cu_tiles[-1], dtype=torch.float32, device=device)
-    packed_scales = torch.empty(cu_tiles[-1], dtype=torch.float32, device=device)
     amaxes = [
         packed_amaxes[cu_tiles[i] : cu_tiles[i + 1]].view(tile_shapes[i])
-        for i in range(len(params))
-    ]
-    scales = [
-        packed_scales[cu_tiles[i] : cu_tiles[i + 1]].view(tile_shapes[i])
         for i in range(len(params))
     ]
     global_amaxes = torch.empty(len(params), dtype=torch.float32, device=device)
@@ -864,7 +982,7 @@ def _cast_master_weights_to_nvfp4_2d(
             w_list,
             start_offsets,
             block_len,
-            cast_dtype=tex.DType(int(TE_DType[model_dtype])),
+            cast_dtype=TE_DType[model_dtype],
         )
 
     if packed_amaxes.numel() > 0:
@@ -889,11 +1007,11 @@ def _cast_master_weights_to_nvfp4_2d(
         )
         for model_weight, _, _, _ in params
     ]
+    target_scales = [model_weight._rowwise_scale_inv for model_weight, _, _, _ in params]
     tex.nvfp4_2d_multi_tensor_fused_scale(
         amaxes,
         global_amax_views,
-        scales,
-        [model_weight._rowwise_scale_inv for model_weight, _, _, _ in params],
+        target_scales,
         target_amaxes,
         block_len,
         scale_dtype=scale_dtype,
@@ -904,13 +1022,13 @@ def _cast_master_weights_to_nvfp4_2d(
         tex.nvfp4_2d_multi_tensor_partial_cast(
             inputs,
             [output for _, _, output in shards],
-            [scales[i] for i, _, _ in shards],
+            [target_scales[i] for i, _, _ in shards],
             [global_scale_views[i] for i, _, _ in shards],
             h_list,
             w_list,
             start_offsets,
             block_len,
-            cast_dtype=tex.DType(int(TE_DType[model_dtype])),
+            cast_dtype=TE_DType[model_dtype],
             scale_dtype=scale_dtype,
         )
 
