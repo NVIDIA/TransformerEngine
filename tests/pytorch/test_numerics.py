@@ -1925,6 +1925,64 @@ def test_linear_delay_wgrad_compute_with_consumed_fp8_bias_grad():
     assert linear.weight.grad is not None and torch.isfinite(linear.weight.grad).all()
 
 
+@pytest.mark.parametrize(
+    "module_type,frozen_weights",
+    [
+        ("linear", ("weight",)),
+        ("layernorm_linear", ("weight",)),
+        ("layernorm_mlp", ("fc1_weight", "fc2_weight")),
+        ("layernorm_mlp", ("fc1_weight",)),
+        ("layernorm_mlp", ("fc2_weight",)),
+    ],
+)
+@pytest.mark.parametrize("input_requires_grad", (True, False))
+def test_delay_wgrad_compute_frozen_weight(module_type, frozen_weights, input_requires_grad):
+    """backward_dw() skips frozen weights and still runs the wgrad hooks."""
+    if NVTE_TEST_NVINSPECT_ENABLED:
+        pytest.skip("Delayed wgrad compute is not supported in debug mode.")
+
+    reset_rng_states()
+    hidden_size, ffn_hidden_size, num_tokens, num_microbatches = 32, 64, 16, 2
+    dtype = torch.bfloat16
+
+    def make_module(delay_wgrad_compute):
+        kwargs = dict(
+            bias=True,
+            params_dtype=dtype,
+            device="cuda",
+            delay_wgrad_compute=delay_wgrad_compute,
+        )
+        if module_type == "linear":
+            return Linear(hidden_size, hidden_size, **kwargs)
+        if module_type == "layernorm_linear":
+            return LayerNormLinear(hidden_size, hidden_size, **kwargs)
+        return LayerNormMLP(hidden_size, ffn_hidden_size, **kwargs)
+
+    reference = make_module(delay_wgrad_compute=False)
+    module = make_module(delay_wgrad_compute=True)
+    module.load_state_dict(reference.state_dict())
+    for model in (reference, module):
+        for name in frozen_weights:
+            getattr(model, name).requires_grad_(False)
+    hook_calls = []
+    module.register_wgrad_accumulation_and_reduce_hooks(lambda: hook_calls.append(None))
+
+    # Queue every microbatch before the first backward_dw(), as pipelined schedules do.
+    for _ in range(num_microbatches):
+        inp = torch.randn(num_tokens, hidden_size, device="cuda", dtype=dtype)
+        grad_output = torch.randn(num_tokens, hidden_size, device="cuda", dtype=dtype)
+        for model in (reference, module):
+            model(inp.detach().clone().requires_grad_(input_requires_grad)).backward(grad_output)
+    for _ in range(num_microbatches):
+        module.backward_dw()
+
+    assert len(hook_calls) == num_microbatches
+    for (name, param), ref_param in zip(module.named_parameters(), reference.parameters()):
+        if name in frozen_weights:
+            assert param.grad is None
+        torch.testing.assert_close(param.grad, ref_param.grad, **dtype_tols(dtype))
+
+
 @pytest.mark.parametrize("dtype", param_types)
 @pytest.mark.parametrize("model", ["small"])
 @pytest.mark.parametrize("recipe", fp8_recipes + [None], ids=recipe_id)

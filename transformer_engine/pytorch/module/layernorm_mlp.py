@@ -3627,8 +3627,13 @@ class LayerNormMLP(TransformerEngineBaseModule):
         if not self.need_backward_dw():
             return
         with get_nvtx_range_context("_LayerNormMLP_wgrad"):
-            (fc2_wgrad, fc2_bias_grad_, *_), _ = self.wgrad_store.pop()
-            (fc1_wgrad, fc1_bias_grad, *_), _ = self.wgrad_store.pop()
+            # The backward pass queues the FC2 wgrad GEMM, then the FC1 one, each only
+            # when that weight requires grad.
+            fc2_wgrad = fc2_bias_grad_ = fc1_wgrad = fc1_bias_grad = None
+            if self.fc2_weight.requires_grad:
+                (fc2_wgrad, fc2_bias_grad_, *_), _ = self.wgrad_store.pop()
+            if self.fc1_weight.requires_grad:
+                (fc1_wgrad, fc1_bias_grad, *_), _ = self.wgrad_store.pop()
             if self.use_bias:
                 # Unfused bias gradients are already returned by the main backward.
                 for bias, bgrad in (
@@ -3643,6 +3648,8 @@ class LayerNormMLP(TransformerEngineBaseModule):
                             bias.grad.add_(bgrad)
             if not self.fuse_wgrad_accumulation:
                 for weight, wgrad in ((self.fc2_weight, fc2_wgrad), (self.fc1_weight, fc1_wgrad)):
+                    if wgrad is None:
+                        continue
                     wgrad = wgrad.to(weight.dtype)
                     if weight.grad is None:
                         weight.grad = wgrad

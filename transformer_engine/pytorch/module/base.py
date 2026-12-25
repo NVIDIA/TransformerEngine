@@ -2154,6 +2154,12 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         """
         if not self.need_backward_dw():
             return
+        if not any(getattr(self, name).requires_grad for name in self.weight_names):
+            # The backward pass defers the wgrad GEMM only for a weight that requires
+            # grad, so nothing was queued. The hooks still run: they report the grads
+            # of the other parameters (e.g. a trainable bias) as ready.
+            self._trigger_wgrad_accumulation_and_reduce_hooks()
+            return
         with get_nvtx_range_context(f"_{self.__class__.__name__}_wgrad"):
             (wgrad, bgrad), _ = self.wgrad_store.pop()
             if not self.fuse_wgrad_accumulation:
