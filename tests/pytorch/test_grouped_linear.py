@@ -1489,7 +1489,7 @@ def _make_grouped_tensor_quantized_mxfp8(
     if not tensors:
         raise ValueError("Expected non-empty tensor list for grouped quantization.")
     quantizer = MXFP8Quantizer(
-        fp8_dtype=tex.DType.kFloat8E4M3,
+        fp8_dtype=te.DType.kFloat8E4M3,
         rowwise=rowwise,
         columnwise=columnwise,
     )
@@ -1512,7 +1512,7 @@ def _per_tensor_quantize_mxfp8(
     Used to build reference discrete inputs for grouped GEMM.
     """
     quantizer = MXFP8Quantizer(
-        fp8_dtype=tex.DType.kFloat8E4M3,
+        fp8_dtype=te.DType.kFloat8E4M3,
         rowwise=rowwise,
         columnwise=columnwise,
     )
@@ -1645,7 +1645,7 @@ def _tile_scaled_randn(shape, dtype) -> torch.Tensor:
 
 def _quantize_fp8bs(tensors, *, rowwise, columnwise, block_scaling_dim, grouped, is_weight):
     quantizer = Float8BlockQuantizer(
-        fp8_dtype=tex.DType.kFloat8E4M3,
+        fp8_dtype=te.DType.kFloat8E4M3,
         rowwise=rowwise,
         columnwise=columnwise,
         force_pow_2_scales=True,
@@ -1829,11 +1829,11 @@ def test_grouped_gemm_grouped_tensor_cuda_graph_changed_splits(quant_type, layou
     def _make_quantizer(*, rowwise, columnwise, is_weight, optimize_for_gemm=True):
         if quant_type == "mxfp8":
             quantizer = MXFP8Quantizer(
-                fp8_dtype=tex.DType.kFloat8E4M3, rowwise=rowwise, columnwise=columnwise
+                fp8_dtype=te.DType.kFloat8E4M3, rowwise=rowwise, columnwise=columnwise
             )
         else:
             quantizer = Float8BlockQuantizer(
-                fp8_dtype=tex.DType.kFloat8E4M3,
+                fp8_dtype=te.DType.kFloat8E4M3,
                 rowwise=rowwise,
                 columnwise=columnwise,
                 force_pow_2_scales=True,
@@ -1974,7 +1974,7 @@ def test_fp8_grouped_gemm(shape, accumulate):
         Float8Quantizer(
             scale.clone(),
             amax.clone(),
-            tex.DType.kFloat8E4M3,
+            te.DType.kFloat8E4M3,
         )
         for _ in range(z)
     ]
@@ -1982,7 +1982,7 @@ def test_fp8_grouped_gemm(shape, accumulate):
         Float8Quantizer(
             scale.clone(),
             amax.clone(),
-            tex.DType.kFloat8E4M3,
+            te.DType.kFloat8E4M3,
         )
         for _ in range(z)
     ]
@@ -2126,6 +2126,16 @@ def test_single_grouped_weight_rejects_host_m_splits(m_splits, exception):
                 reason=_reason_for_no_fp8_block_scaling,
             ),
             id="fp8-block-scaling",
+        ),
+        pytest.param(
+            recipe.NVFP4BlockScaling(
+                disable_stochastic_rounding=True,
+                disable_2d_quantization=True,
+                row_scaled_activation=True,
+                row_scaled_weight=True,
+            ),
+            marks=pytest.mark.skipif(not _nvfp4_available, reason=_reason_for_no_nvfp4),
+            id="nvfp4-row-scaled",
         ),
     ],
 )
@@ -2287,16 +2297,15 @@ def test_single_grouped_weight_with_disabled_weight_preswizzle(fp8_recipe):
     )
 
     assert weight_quantizer.optimize_for_gemm is False
+    assert grouped_linear.weight._with_gemm_swizzled_scales is False
     assert len(new_workspaces) == 1
-    assert new_workspaces[0] is None
-    assert grouped_weight is grouped_linear.weight
-    assert hasattr(grouped_weight, "_with_gemm_swizzled_scales")
-    assert grouped_weight._with_gemm_swizzled_scales is False
+    assert new_workspaces[0] is grouped_weight
+    assert grouped_weight._with_gemm_swizzled_scales is True
 
 
 @pytest.mark.skipif(not _mxfp8_available, reason=_reason_for_no_mxfp8)
 def test_single_grouped_primary_mxfp8_bypasses_weight_workspace():
-    """An MXFP8 primary grouped parameter is already GEMM-ready and is not requantized."""
+    """An MXFP8 primary grouped parameter is not requantized; only its scales are swizzled."""
     mxfp8_recipe = recipe.MXFP8BlockScaling()
     if not is_module_grouped_tensor_path_supported(
         mxfp8_recipe,
@@ -2320,8 +2329,11 @@ def test_single_grouped_primary_mxfp8_bypasses_weight_workspace():
     m_splits = torch.tensor([256, 256], dtype=torch.int64, device="cuda")
     with torch.no_grad(), autocast(enabled=True, recipe=mxfp8_recipe):
         grouped_linear(x, m_splits, is_first_microbatch=True)
-    assert grouped_linear.weight.quantizer is not None
-    assert "weight" not in grouped_linear._fp8_workspaces
+    weight = grouped_linear.weight
+    assert weight.quantizer is not None
+    view = grouped_linear._fp8_workspaces["weight"]
+    assert view.rowwise_data.data_ptr() == weight.rowwise_data.data_ptr()
+    assert weight._with_gemm_swizzled_scales is False
 
 
 @pytest.mark.skipif(not _mxfp8_available, reason=_reason_for_no_mxfp8)
@@ -2782,10 +2794,7 @@ def test_grouped_tensor_save_original_input_matches_saved_grouped_input(
     if not is_module_grouped_tensor_path_supported(fp8_recipe, torch.bfloat16):
         pytest.skip("Recipe is not supported by the module GroupedTensor path on this system.")
     if single_grouped_weight and fp8_recipe is not None and fp8_recipe.nvfp4():
-        pytest.skip(
-            "NVFP4 grouped GEMM with single_grouped_weight is not supported yet; "
-            "only discrete weights are supported."
-        )
+        pytest.skip("NVFP4 grouped quantization does not support 2D weight quantization.")
 
     def reject_split_fallback(*_args, **_kwargs):
         pytest.fail("save_original_input unexpectedly selected the split-quantize path")
@@ -3764,7 +3773,7 @@ def test_swizzle_scales_and_pack_ptrs_for_discrete_weights(
     quantizer = None
     if swizzle_type in ("mxfp8_rowwise", "mxfp8_columnwise"):
         quantizer = MXFP8Quantizer(
-            fp8_dtype=tex.DType.kFloat8E4M3,
+            fp8_dtype=te.DType.kFloat8E4M3,
             rowwise=swizzle_type == "mxfp8_rowwise",
             columnwise=swizzle_type == "mxfp8_columnwise",
         )

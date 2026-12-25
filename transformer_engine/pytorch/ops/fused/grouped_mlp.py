@@ -29,6 +29,7 @@ from ...distributed_weight import (
     finalize_weight_grads,
     weight_grad_dtype,
 )
+from ...ep import _deterministic_requested
 from ...quantization import Recipe, get_fp8_torch_dtype
 from ...tensor import NVFP4Quantizer, NVFP4Tensor, NVFP4TensorStorage, Quantizer
 from ...tensor.grouped_tensor import GroupedTensor
@@ -57,8 +58,8 @@ from ..fuser import register_forward_backward_fusion
 from ..op import FusedOperation, FusibleOperation, OperationContext
 from .._common import (
     get_accumulate_flag_in_param,
+    get_main_grad_buffers_for_group,
     mark_wgrads_accumulated,
-    get_main_grad_from_param,
     is_quantized_tensor,
     maybe_autocast_dtype,
     maybe_dequantize,
@@ -126,17 +127,6 @@ def _cudnn_frontend_supports_single_group_runtime_offsets(
     """Check cuDNN FE support for single-group runtime offsets."""
     # The srelu/dsrelu wrappers do not accept use_single_group_runtime_offsets.
     return not issubclass(activation_type, (ScaledSReLU, ScaledTanhSReLU))
-
-
-def _deterministic_algorithms_required() -> bool:
-    """Whether bit-exact reproducibility was asked for. Same union as ``DotProductAttention``.
-
-    Uncached: both knobs can change during the process.
-    """
-    return (
-        not bool(int(os.getenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")))
-        or torch.are_deterministic_algorithms_enabled()
-    )
 
 
 _DETERMINISM_REQUESTED = (
@@ -860,6 +850,105 @@ def _cudnn_compute_wgrad(
         )
 
 
+def _prepare_weight_grad(fc_op, ctx, dtype, device, label=""):
+    """Select the wgrad destination without launching a GEMM or marking it accumulated.
+
+    Return the GEMM output (a GroupedTensor or per-expert list), its tensor views
+    in weight registration order, and whether the GEMM should accumulate.
+    Frozen weights return no output and a list of None placeholders.
+    """
+    num_groups = fc_op.num_groups
+    weight_shape = (fc_op.out_features, fc_op.in_features)
+    accumulate_into_main_grad = False
+    grouped_wgrad = None
+    wgrad_output = None
+    op_label = f"Grouped MLP fused backward ({label})" if label else "Grouped MLP fused backward"
+    weights = fc_op._get_weight_tensors()
+    is_dist_weight = is_distributed_weight(weights[0])
+    main_grads = (
+        get_main_grad_buffers_for_group(weights, op_label=op_label, is_dist_weight=is_dist_weight)
+        if ctx.weight_requires_grad and fc_op._accumulate_into_main_grad
+        else None
+    )
+    if fc_op.single_grouped_weight:
+        weight_grads = [None]
+        if ctx.weight_requires_grad:
+            if main_grads is not None:
+                # Main-grad fusion: GEMM writes directly into ``main_grad``
+                # (or ``grad_buffer()`` for distributed weights).
+                # ``overwrite_main_grad`` / distributed weights flip the GEMM's
+                # ``accumulate`` flag (overwrite vs. accumulate).
+                main_grad = view_main_grad_as_grouped_buffer(
+                    main_grads[0], num_groups, weight_shape, label=f"{op_label} weight"
+                )
+                grouped_wgrad = GroupedTensor.make_grouped_tensor_from_rowwise_data(
+                    num_tensors=num_groups,
+                    tensor_shape=weight_shape,
+                    rowwise_data=main_grad,
+                    dtype=main_grad.dtype,
+                )
+                accumulate_into_main_grad = get_accumulate_flag_in_param(weights[0])
+            else:
+                wgrad_dtype = weight_grad_dtype(weights, dtype)
+                grouped_wgrad = GroupedTensor.make_grouped_tensor_from_rowwise_data(
+                    num_tensors=num_groups,
+                    tensor_shape=weight_shape,
+                    rowwise_data=torch.empty(
+                        (num_groups, *weight_shape), dtype=wgrad_dtype, device=device
+                    ),
+                    dtype=wgrad_dtype,
+                )
+            wgrad_output = grouped_wgrad
+            weight_grads = [grouped_wgrad.rowwise_data.view(num_groups, *weight_shape)]
+    else:
+        weight_grads = [None] * num_groups
+        if ctx.weight_requires_grad:
+            if main_grads is not None:
+                weight_grads = main_grads
+                accumulate_into_main_grad = get_accumulate_flag_in_param(weights[0])
+            else:
+                wgrad_packed = torch.empty(
+                    num_groups,
+                    *weight_shape,
+                    dtype=weight_grad_dtype(weights, dtype),
+                    device=device,
+                )
+                weight_grads = [wgrad_packed[group_idx] for group_idx in range(num_groups)]
+            wgrad_output = weight_grads
+
+    return wgrad_output, weight_grads, accumulate_into_main_grad
+
+
+def _postprocess_param_grads(
+    fc_op, ctx, weight_grads, bias_grads=None, bias_grad_packed=None, *, delay_wgrad=False
+):
+    """Finalize wgrads after launch or enqueue, then return grads in registration order.
+
+    Distributed wgrads must be computed before finalization. Main-grad and delayed
+    paths return None for weights so autograd does not accumulate them again.
+    """
+    if ctx.weight_requires_grad:
+        weights = fc_op._get_weight_tensors()
+        is_dist_weight = is_distributed_weight(weights[0])
+        if is_dist_weight and not delay_wgrad:
+            finalize_weight_grads(weights, weight_grads)
+        if fc_op._accumulate_into_main_grad or is_dist_weight:
+            weight_grads = mark_wgrads_accumulated(weights)
+        elif delay_wgrad:
+            weight_grads = [None] * len(weight_grads)
+
+    if not fc_op.has_bias:
+        return weight_grads
+
+    if fc_op.single_grouped_bias:
+        return weight_grads + [bias_grad_packed]
+
+    bias_list = bias_grads if bias_grads is not None else [None] * fc_op.num_groups
+    if fc_op.single_grouped_weight:
+        return bias_list + weight_grads
+    return weight_grads + bias_list
+
+
 def _compute_grad_params(
     fc_op,
     ctx,
@@ -880,82 +969,30 @@ def _compute_grad_params(
     sf_vec_size,
     offsets,
     use_dense_single_group,
-    wgrad_gemm_fn_factory=None,
 ):
-    """Compute weight gradients and build grad_params for a GroupedLinear layer.
-    Returns the grad_params list in parameter registration order.
-
-    ``wgrad_gemm_fn_factory``, if given, replaces the wgrad GEMM chosen below. It is
-    called as ``factory(accumulate)`` with the flag decided here and returns
-    ``fn(grouped_x, grouped_dy, wgrad_output)``. The BF16 fused grouped MLP uses it
-    for its unquantized cuDNN wgrad.
-    """
-
-    # Allocate grad buffers, determine accumulate flag.
-    accumulate_into_main_grad = False
-    grouped_wgrad = None
-    wgrad_output = None
-    op_label = f"Grouped MLP fused backward ({label})" if label else "Grouped MLP fused backward"
-    weights = fc_op._get_weight_tensors()
-    is_dist_weight = is_distributed_weight(weights[0])
-    if fc_op.single_grouped_weight:
-        w_list = [None]
-        if ctx.weight_requires_grad:
-            if fc_op._accumulate_into_main_grad:
-                # Main-grad fusion: GEMM writes directly into ``main_grad``.
-                # ``overwrite_main_grad`` only flips the GEMM's ``accumulate``
-                # flag (overwrite vs. accumulate); it does not change the
-                # output buffer.
-                main_grad = get_main_grad_from_param(weights[0], op_label=op_label)
-                main_grad = view_main_grad_as_grouped_buffer(
-                    main_grad, num_groups, weight_shape, label=f"{op_label} weight"
-                )
-                grouped_wgrad = GroupedTensor.make_grouped_tensor_from_rowwise_data(
-                    num_tensors=num_groups,
-                    tensor_shape=weight_shape,
-                    rowwise_data=main_grad,
-                    dtype=main_grad.dtype,
-                )
-                accumulate_into_main_grad = get_accumulate_flag_in_param(weights[0])
-            else:
-                wgrad_dtype = weight_grad_dtype(weights, dtype)
-                grouped_wgrad = GroupedTensor.make_grouped_tensor_from_rowwise_data(
-                    num_tensors=num_groups,
-                    tensor_shape=weight_shape,
-                    rowwise_data=torch.empty(
-                        (num_groups, *weight_shape), dtype=wgrad_dtype, device=device
-                    ),
-                    dtype=wgrad_dtype,
-                )
-            wgrad_output = grouped_wgrad
-            w_list = [grouped_wgrad.rowwise_data.view(num_groups, *weight_shape)]
-    else:
-        w_list = [None] * num_groups
-        if ctx.weight_requires_grad:
-            # Distributed weight: the GEMM produces full-sized wgrads but main_grad is sharded,
-            # so use a full-sized scratch buffer (the reduce-scatter below lands it in main_grad).
-            if fc_op._accumulate_into_main_grad and not is_dist_weight:
-                w_list = [get_main_grad_from_param(w, op_label=op_label) for w in weights]
-                accumulate_into_main_grad = get_accumulate_flag_in_param(weights[0])
-            else:
-                wgrad_packed = torch.empty(
-                    num_groups,
-                    *weight_shape,
-                    dtype=weight_grad_dtype(weights, dtype),
-                    device=device,
-                )
-                w_list = [wgrad_packed[i] for i in range(num_groups)]
-            wgrad_output = w_list
+    """Prepare, compute or defer wgrad, and return grads in parameter registration order."""
+    wgrad_output, weight_grads, accumulate_into_main_grad = _prepare_weight_grad(
+        fc_op, ctx, dtype, device, label
+    )
+    delay_wgrad = False
 
     if ctx.weight_requires_grad:
         # Launch or defer the GEMM
-        delay_wgrad = fc_op.wgrad_store is not None and fc_op.wgrad_store.delay_wgrad_compute()
-        if is_dist_weight and delay_wgrad:
+        delay_wgrad = fc_op.need_backward_dw()
+        if delay_wgrad and fc_op._is_distributed_weight():
             raise RuntimeError(
                 "distributed-weight fused grouped-MLP requires delay_wgrad_compute=False."
             )
-        if wgrad_gemm_fn_factory is not None:
-            gemm_fn = wgrad_gemm_fn_factory(accumulate_into_main_grad)
+        if data_dtype == torch.bfloat16:
+            gemm_fn = functools.partial(
+                _bf16_cudnn_wgrad,
+                weight_shape=weight_shape,
+                offsets=offsets,
+                accumulate=accumulate_into_main_grad,
+                wgrad_kernel_fn=cudnn_wgrad_kernel_fn,
+                single_grouped_weight=fc_op.single_grouped_weight,
+                num_groups=num_groups,
+            )
         elif (
             use_dense_single_group
             and isinstance(grouped_x, (GroupedTensor, GroupedTensorStorage))
@@ -993,29 +1030,10 @@ def _compute_grad_params(
             fc_op.wgrad_store.put([grouped_x, grouped_dy, wgrad_output], gemm_fn)
         else:
             gemm_fn(grouped_x, grouped_dy, wgrad_output)
-            # Distributed weight: reduce-scatter the wgrads into main_grad.
-            # The returned grads are discarded after finalization writes main_grad.
-            if is_dist_weight:
-                finalize_weight_grads(weights, w_list)
 
-        # Return None after wgrad fusion or distributed-weight reduce-scatter has
-        # written main_grad, so autograd does not accumulate a second grad.
-        if fc_op._accumulate_into_main_grad or is_dist_weight:
-            w_list = mark_wgrads_accumulated(weights)
-        elif delay_wgrad:
-            w_list = [None] if fc_op.single_grouped_weight else [None] * num_groups
-
-    # Assemble grad_params in parameter registration order.
-    if not fc_op.has_bias:
-        return w_list
-
-    if fc_op.single_grouped_bias:
-        return w_list + [bias_grad_packed]
-
-    bias_list = bias_grads if bias_grads is not None else [None] * num_groups
-    if fc_op.single_grouped_weight:
-        return bias_list + w_list
-    return w_list + bias_list
+    return _postprocess_param_grads(
+        fc_op, ctx, weight_grads, bias_grads, bias_grad_packed, delay_wgrad=delay_wgrad
+    )
 
 
 def is_glu_activation(activation_op) -> bool:
@@ -2644,9 +2662,7 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
 
         unit_activation_scale = bool(getattr(fc1_ctx, "unit_activation_scale", False))
         # A unit activation scale produces no dprob, so there is nothing to make deterministic.
-        deterministic_dactivation = (
-            not unit_activation_scale and _deterministic_algorithms_required()
-        )
+        deterministic_dactivation = not unit_activation_scale and _deterministic_requested()
         if deterministic_dactivation:
             # Two kernels write dprob and both have to be exact. The cuDNN dactivation
             # epilogue produces it below; then, when scale_bias is set, it is passed to
@@ -3630,37 +3646,6 @@ def _bf16_dgrad_weight_kwargs(
     }
 
 
-def _bf16_wgrad_fn_factory(
-    *,
-    weight_shape: tuple[int, int],
-    offsets: torch.Tensor,
-    wgrad_kernel_fn: Callable,
-    single_grouped_weight: bool,
-    num_groups: int,
-    current_stream=None,
-) -> Callable[[bool], Callable]:
-    """Build the ``factory(accumulate) -> gemm_fn`` that ``_compute_grad_params`` expects.
-
-    ``accumulate`` is decided by the shared main_grad logic, so it is not bound here.
-    Leaving ``current_stream`` unset resolves the stream when the GEMM runs, as in
-    ``_cudnn_compute_wgrad``, so a delayed wgrad runs on the ``backward_dw()`` stream.
-    """
-
-    def factory(accumulate: bool) -> Callable:
-        return functools.partial(
-            _bf16_cudnn_wgrad,
-            weight_shape=weight_shape,
-            offsets=offsets,
-            accumulate=accumulate,
-            wgrad_kernel_fn=wgrad_kernel_fn,
-            single_grouped_weight=single_grouped_weight,
-            num_groups=num_groups,
-            current_stream=current_stream,
-        )
-
-    return factory
-
-
 def _bf16_packed_wgrad_buffer(
     wgrad_output: list[torch.Tensor], num_groups: int, weight_shape: tuple[int, int]
 ) -> Optional[torch.Tensor]:
@@ -3761,17 +3746,17 @@ def fuse_bf16_grouped_mlp_ops(ops, *, recipe, fused_op_cls=None):
     window, ops = ops[:3], ops[3:]
     while len(window) == 3:
         matches_pattern = _bf16_window_matches(window)
-        if matches_pattern and (
-            window[0].split_alignment % _BF16_M_ALIGNMENT != 0
-            or window[2].split_alignment % _BF16_M_ALIGNMENT != 0
-        ):
-            warnings.warn(
-                "BF16 grouped MLP fusion was skipped because both GroupedLinear operations "
-                f"require split_alignment to be divisible by {_BF16_M_ALIGNMENT} "
-                f"(got {window[0].split_alignment} and {window[2].split_alignment}).",
-                stacklevel=2,
-            )
-            matches_pattern = False
+        if matches_pattern:
+            fc1_alignment = window[0]._resolve_split_alignment(recipe)
+            fc2_alignment = window[2]._resolve_split_alignment(recipe)
+            if fc1_alignment % _BF16_M_ALIGNMENT != 0 or fc2_alignment % _BF16_M_ALIGNMENT != 0:
+                warnings.warn(
+                    "BF16 grouped MLP fusion was skipped because both GroupedLinear operations "
+                    f"require split_alignment to be divisible by {_BF16_M_ALIGNMENT} "
+                    f"(got {fc1_alignment} and {fc2_alignment}).",
+                    stacklevel=2,
+                )
+                matches_pattern = False
         if matches_pattern:
             out.append(fused_op_cls(fc1=window[0], activation=window[1], fc2=window[2]))
             window = ops[:3]
@@ -4206,7 +4191,7 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
         if (
             not empty_batch
             and (not unit_activation_scale or fc2_op._scale_bias)
-            and _deterministic_algorithms_required()
+            and _deterministic_requested()
             and not self.grouped_gemm_dactivation_is_deterministic()
         ):
             raise RuntimeError(
@@ -4322,13 +4307,6 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
             sf_vec_size=None,
             offsets=wgrad_offsets,
             use_dense_single_group=False,
-            wgrad_gemm_fn_factory=_bf16_wgrad_fn_factory(
-                weight_shape=fc2_weight_shape,
-                offsets=wgrad_offsets,
-                wgrad_kernel_fn=wgrad_kernel_fn,
-                single_grouped_weight=fc2_op.single_grouped_weight,
-                num_groups=num_groups,
-            ),
         )
 
         # FC1 dgrad.
@@ -4375,13 +4353,6 @@ class GroupedMLP_CuTeGEMMGLUBf16(FusedOperation):
             sf_vec_size=None,
             offsets=wgrad_offsets,
             use_dense_single_group=False,
-            wgrad_gemm_fn_factory=_bf16_wgrad_fn_factory(
-                weight_shape=fc1_weight_shape,
-                offsets=wgrad_offsets,
-                wgrad_kernel_fn=wgrad_kernel_fn,
-                single_grouped_weight=fc1_op.single_grouped_weight,
-                num_groups=num_groups,
-            ),
         )
 
         # Free saved activations unless a delayed wgrad still needs them.

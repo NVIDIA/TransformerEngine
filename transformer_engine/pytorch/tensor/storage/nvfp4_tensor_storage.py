@@ -115,8 +115,8 @@ class NVFP4TensorStorage(QuantizedTensorStorage):
         columnwise_scale_inv: torch.Tensor,
         amax_rowwise: torch.Tensor,
         amax_columnwise: torch.Tensor,
-        fp4_dtype: Union[DType, tex.DType],
-        scale_dtype: Union[DType, tex.DType],
+        fp4_dtype: DType,
+        scale_dtype: DType,
         quantizer: Optional[Quantizer],
         with_gemm_swizzled_scales: bool,
         *args,
@@ -134,8 +134,8 @@ class NVFP4TensorStorage(QuantizedTensorStorage):
 
         instance._rowwise_data = rowwise_data
         instance._columnwise_data = columnwise_data
-        instance._fp4_dtype = DType.cast(fp4_dtype)
-        instance._scale_dtype = DType.cast(scale_dtype)
+        instance._fp4_dtype = DType(fp4_dtype)
+        instance._scale_dtype = DType(scale_dtype)
         instance._quantizer = quantizer.copy() if quantizer is not None else None
         instance._rowwise_scale_inv = rowwise_scale_inv
         instance._columnwise_scale_inv = columnwise_scale_inv
@@ -436,11 +436,11 @@ class NVFP4TensorStorage(QuantizedTensorStorage):
             self._amax_columnwise = None
 
     def _create_columnwise(self):
-        """
-        Update columnwise data and columnwise scale inv. Can only be used when using 2D scaling.
-        """
+        """Create columnwise data and scale inverses from unswizzled 2D-scaled data."""
         if self._quantizer is None or not self._quantizer.with_2d_quantization:
             raise RuntimeError("Cannot create columnwise data without 2D quantization enabled.")
+        if self._with_gemm_swizzled_scales:
+            raise RuntimeError("Cannot create columnwise data from GEMM-swizzled scales.")
         rowwise_data = self._rowwise_data
         if not rowwise_data.is_contiguous():
             rowwise_data = rowwise_data.contiguous()

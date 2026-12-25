@@ -127,6 +127,7 @@ if mxfp8_available:
     _quantization_list.append("mxfp8")
 if nvfp4_available:
     _quantization_list.append("nvfp4")
+    _quantization_list.append("nvfp4_row_scaled")
     _quantization_list.append("nvfp4_4over6")
 
 # Quantization recipes supported by grouped MLP fused op
@@ -872,6 +873,72 @@ class TestGroupedLinearOp:
                     else:
                         assert b_test.grad is None
 
+    @pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
+    @pytest.mark.parametrize("bias", (False, True))
+    @pytest.mark.parametrize("input_requires_grad", (False, True))
+    def test_grouped_linear_row_scaled_nvfp4_split_quantize_path(
+        self,
+        monkeypatch,
+        *,
+        bias: bool,
+        input_requires_grad: bool,
+        group_size: int = 4,
+        in_features: int = 128,
+        out_features: int = 256,
+        dtype: torch.dtype = torch.bfloat16,
+        device: torch.device = "cuda",
+    ) -> None:
+        """Row-scaled NVFP4 split-quantize fallback matches the grouped-tensor path"""
+        recipe = make_recipe("nvfp4_row_scaled")
+        if not is_op_fuser_grouped_tensor_path_supported(recipe, dtype):
+            pytest.skip("Row-scaled NVFP4 requires the native grouped-tensor path as reference")
+
+        split_quantize_calls = []
+        split_quantize_forward = te.ops.GroupedLinear._fuser_forward_split_quantize
+
+        def track_split_quantize(op, *args, **kwargs):
+            split_quantize_calls.append(op)
+            return split_quantize_forward(op, *args, **kwargs)
+
+        monkeypatch.setattr(
+            te.ops.GroupedLinear, "_fuser_forward_split_quantize", track_split_quantize
+        )
+
+        split_sizes = torch.tensor([256, 0, 128, 384], dtype=torch.int64, device=device)
+        num_tokens = int(split_sizes.sum().item())
+        x = torch.randn((num_tokens, in_features), dtype=dtype, device=device)
+        dy = torch.randn((num_tokens, out_features), dtype=dtype, device=device)
+
+        ops, results = [], []
+        for split_alignment in (128, 64):
+            op = te.ops.GroupedLinear(
+                group_size,
+                in_features,
+                out_features,
+                bias=bias,
+                device=device,
+                dtype=dtype,
+                split_alignment=split_alignment,
+            )
+            if ops:
+                with torch.no_grad():
+                    for param, ref_param in zip(op.parameters(), ops[0].parameters()):
+                        param.copy_(ref_param)
+            x_test = x.clone().requires_grad_(input_requires_grad)
+            with te.autocast(enabled=True, recipe=recipe):
+                y = op(x_test, split_sizes)
+            y.backward(dy)
+            ops.append(op)
+            results.append([y, x_test.grad, *(param.grad for param in op.parameters())])
+
+        assert split_quantize_calls == [ops[1]]
+        tols = dict(rtol=0.05, atol=0.05)
+        for grouped_tensor_result, split_quantize_result in zip(*results):
+            if grouped_tensor_result is None:
+                assert split_quantize_result is None
+                continue
+            torch.testing.assert_close(split_quantize_result, grouped_tensor_result, **tols)
+
     @staticmethod
     def _make_rowwise_mxfp8_wire_input(
         x_hp: torch.Tensor,
@@ -1061,7 +1128,7 @@ class TestGroupedLinearOp:
         [None]
         + (["fp8_current_scaling"] if fp8_available else [])
         + (["mxfp8"] if mxfp8_available else [])
-        + (["nvfp4_rht"] if nvfp4_available else []),
+        + (["nvfp4_rht", "nvfp4_row_scaled"] if nvfp4_available else []),
     )
     @pytest.mark.parametrize("quantized_weight", (False, True))
     @pytest.mark.parametrize("bias", (False, True))
@@ -1094,16 +1161,17 @@ class TestGroupedLinearOp:
             pytest.skip("quantized_weight requires a quantization recipe")
         if quantization in nvfp4_variant_names and dtype != torch.bfloat16:
             pytest.skip("NVFP4 grouped GEMM only supports BF16 output")
-        if single_grouped_weight and quantization in nvfp4_variant_names:
-            # Currently, split_quantization is used which is not cuda graph safe.
-            # We should either support grouped weight quantization without rht or need to do
-            # inplace per tensor weight quantization to make this use-case cuda graphable if needed.
-            pytest.skip(
-                "NVFP4 grouped GEMM with single_grouped_weight is not supported yet; "
-                "only discrete weights (single_grouped_weight=False) are supported."
-            )
-
         recipe = make_recipe(quantization)
+        if (
+            single_grouped_weight
+            and recipe is not None
+            and recipe.nvfp4()
+            and not recipe.row_scaled_weight
+        ):
+            pytest.skip(
+                "Graph-safe grouped NVFP4 quantization of tensor-scaled weights is not "
+                "implemented; single_grouped_weight needs it."
+            )
         if not is_op_fuser_grouped_tensor_path_supported(
             recipe,
             dtype,
@@ -1146,6 +1214,15 @@ class TestGroupedLinearOp:
                 single_grouped_bias=single_grouped_bias,
             )
         reference_op.load_state_dict(op.state_dict())
+        if quantized_weight and single_grouped_weight:
+            # Copying into a quantized GroupedTensor requantizes from the dequantized
+            # row-wise values, which is not exact for 1D column-wise quantization.
+            with torch.no_grad():
+                for dst, src in zip(
+                    reference_op.weight.get_data_tensors(), op.weight.get_data_tensors()
+                ):
+                    if dst is not None:
+                        dst.copy_(src)
 
         def _weight_params(module: torch.nn.Module) -> list[torch.nn.Parameter]:
             if single_grouped_weight:
@@ -2127,6 +2204,30 @@ class TestGroupedMLPFusedOp:
                         fc.bias.grad[idx] if single_grouped_bias else getattr(fc, f"bias{idx}").grad
                     )
                     assert_close_rms(grad.cpu(), biases_ref[idx].grad.cpu(), rtol=tolerance)
+
+    @pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
+    @pytest.mark.parametrize("bias", (False, True))
+    @pytest.mark.parametrize(
+        "activation", ("scaled_swiglu", "scaled_clamped_qgeglu", "scaled_srelu")
+    )
+    @pytest.mark.parametrize("accumulate_into_main_grad", (False, True))
+    def test_grouped_mlp_row_scaled_nvfp4(
+        self,
+        *,
+        bias: bool,
+        activation: str,
+        accumulate_into_main_grad: bool,
+    ) -> None:
+        """GroupedLinear + scaled activation + GroupedLinear with row-scaled NVFP4"""
+        self.test_grouped_mlp(
+            enable_fusion=True,
+            bias=bias,
+            hidden_size=256,
+            quantization="nvfp4_row_scaled",
+            single_grouped_weight=False,
+            activation=activation,
+            accumulate_into_main_grad=accumulate_into_main_grad,
+        )
 
     @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
     @pytest.mark.parametrize("situ_betas", ((4.0, 25.0), (2.0, 8.0)))
@@ -4404,13 +4505,15 @@ class _FakeDistWeight(torch.nn.Parameter):
     def finalize_group_grads(self, wgrads, **kwargs):
         self.calls["finalize"] += 1
         wl = list(wgrads) if isinstance(wgrads, (list, tuple)) else [wgrads]
+        self.finalized_ptrs = [g.data_ptr() for g in wl]
         for w, g in zip(self._group, wl):
             w.main_grad.add_(g.to(w.main_grad.dtype))
             w.grad_added_to_main_grad = True
         return None  # real gradients are already in main_grad
 
     def grad_buffer(self):
-        return torch.empty_like(self.data)
+        self.grad_buffer_calls += 1
+        return self.wgrad_scratch
 
 
 def _make_fake_dist_leader(op, num_gemms, *, fwd_scale, bwd_scale, gather_quantized):
@@ -4419,11 +4522,14 @@ def _make_fake_dist_leader(op, num_gemms, *, fwd_scale, bwd_scale, gather_quanti
     for i in range(num_gemms):
         shard = _FakeDistWeight(getattr(op, f"weight{i}").data)
         shard.main_grad = torch.zeros_like(shard, dtype=torch.float32)
+        shard.wgrad_scratch = torch.full_like(shard.data, 1234.0)
+        shard.grad_buffer_calls = 0
         shard.grad_added_to_main_grad = False  # DDP initializes this on every param
         setattr(op, f"weight{i}", shard)
         shards.append(shard)
     leader = shards[0]
     leader.calls = {"fwd": 0, "bwd": 0, "finalize": 0}
+    leader.finalized_ptrs = []
     leader.fwd_scale = fwd_scale
     leader.bwd_scale = bwd_scale
     leader.gather_quantized = gather_quantized
@@ -4444,7 +4550,14 @@ def _skip_unless_fused_mxfp8_supported(device: str, dtype: torch.dtype) -> None:
 
 
 def _make_dist_grouped_mlp(
-    group_size, hidden_size, split_alignment, glu_interleave_size, dtype, device
+    group_size,
+    hidden_size,
+    split_alignment,
+    glu_interleave_size,
+    dtype,
+    device,
+    *,
+    accumulate_into_main_grad: bool = False,
 ):
     fc1 = te.ops.GroupedLinear(
         group_size,
@@ -4454,6 +4567,7 @@ def _make_dist_grouped_mlp(
         device=device,
         dtype=dtype,
         split_alignment=split_alignment,
+        accumulate_into_main_grad=accumulate_into_main_grad,
     )
     fc2 = te.ops.GroupedLinear(
         group_size,
@@ -4463,6 +4577,7 @@ def _make_dist_grouped_mlp(
         device=device,
         dtype=dtype,
         split_alignment=split_alignment,
+        accumulate_into_main_grad=accumulate_into_main_grad,
     )
     module = te.ops.Sequential(
         fc1, te.ops.ScaledSwiGLU(glu_interleave_size=glu_interleave_size), fc2
@@ -4539,7 +4654,13 @@ class TestGroupedMLPDistributedWeight:
         total_tokens = int(split_sizes.sum().item())
 
         module, fc1, fc2 = _make_dist_grouped_mlp(
-            group_size, hidden_size, split_alignment, glu_interleave_size, dtype, device
+            group_size,
+            hidden_size,
+            split_alignment,
+            glu_interleave_size,
+            dtype,
+            device,
+            accumulate_into_main_grad=True,
         )
         reference, ref_fc1, ref_fc2 = _make_dist_grouped_mlp(
             group_size, hidden_size, split_alignment, glu_interleave_size, dtype, device
@@ -4587,11 +4708,13 @@ class TestGroupedMLPDistributedWeight:
         _assert_fused(module)
         _assert_fused(reference)
 
-        # Every dispatch hook fired on both groups.
+        # Every dispatch hook fired on both groups, and wgrad wrote directly into grad_buffer().
         for leader in (fc1_leader, fc2_leader):
             assert (
                 leader.calls["fwd"] > 0 and leader.calls["bwd"] > 0 and leader.calls["finalize"] > 0
             )
+            assert [w.grad_buffer_calls for w in leader._group] == [1] * group_size
+            assert leader.finalized_ptrs == [w.wgrad_scratch.data_ptr() for w in leader._group]
 
         # fwd used the gathered FC2 weights (scale commutes exactly through quantization).
         torch.testing.assert_close(out, _DIST_FC2_FWD_SCALE * ref_out, rtol=0, atol=0)
@@ -4979,7 +5102,7 @@ class TestGroupedMLPDeterminism:
         else:
             monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", allow_nondeterministic)
         torch.use_deterministic_algorithms(torch_flag)
-        assert grouped_mlp_module._deterministic_algorithms_required() is expected
+        assert grouped_mlp_module._deterministic_requested() is expected
 
     def test_bf16_refuses_determinism(self, monkeypatch) -> None:
         """The BF16 dGLU reduces ``dprob`` with atomics, so a determinism request raises."""
@@ -5563,10 +5686,11 @@ class TestGroupedMLPBf16FusedOp:
         fused, fused_cls = self._fuse(monkeypatch, ops, None)
         self._assert_declined(fused, ops, fused_cls)
 
-    def test_declines_split_alignment_below_256(self, monkeypatch) -> None:
+    @pytest.mark.parametrize("split_alignment", (None, 128))
+    def test_declines_split_alignment_below_256(self, monkeypatch, split_alignment) -> None:
         """Both GroupedLinear ops must declare 256-aligned splits."""
         ops = _bf16_mlp_ops()
-        ops[0].split_alignment = 128
+        ops[0].split_alignment = split_alignment
         with pytest.warns(UserWarning, match="split_alignment.*divisible by 256"):
             fused, fused_cls = self._fuse(monkeypatch, ops, None)
         self._assert_declined(fused, ops, fused_cls)
@@ -5601,15 +5725,18 @@ class TestGroupedMLPBf16FusedOp:
             )
         )
         offsets = torch.tensor([256, 512], dtype=torch.int32, device="cuda")
-        factory = grouped_mlp_module._bf16_wgrad_fn_factory(
+        grouped_mlp_module._bf16_cudnn_wgrad(
+            x,
+            dy,
+            wgrad,
             weight_shape=(out_features, in_features),
             offsets=offsets,
+            accumulate=accumulate,
             wgrad_kernel_fn=fake_wgrad_kernel,
             single_grouped_weight=True,
             num_groups=num_groups,
             current_stream=0,
         )
-        factory(accumulate)(x, dy, wgrad)
 
         assert "descriptor_workspace" not in captured
         assert captured["sfa_tensor"] is None and captured["sfb_tensor"] is None
@@ -5635,16 +5762,19 @@ class TestGroupedMLPBf16FusedOp:
             wgrad = types.SimpleNamespace(rowwise_data=buffer.view(-1))
         else:
             wgrad = [buffer[idx] for idx in range(num_groups)]
-        factory = grouped_mlp_module._bf16_wgrad_fn_factory(
+        x = torch.empty(0, in_features, dtype=torch.bfloat16, device="cuda")
+        dy = torch.empty(0, out_features, dtype=torch.bfloat16, device="cuda")
+        grouped_mlp_module._bf16_cudnn_wgrad(
+            x,
+            dy,
+            wgrad,
             weight_shape=(out_features, in_features),
             offsets=torch.zeros(num_groups, dtype=torch.int32, device="cuda"),
+            accumulate=accumulate,
             wgrad_kernel_fn=wgrad_kernel_must_not_run,
             single_grouped_weight=single_grouped_weight,
             num_groups=num_groups,
         )
-        x = torch.empty(0, in_features, dtype=torch.bfloat16, device="cuda")
-        dy = torch.empty(0, out_features, dtype=torch.bfloat16, device="cuda")
-        factory(accumulate)(x, dy, wgrad)
         expected = torch.full_like(buffer, 3.0) if accumulate else torch.zeros_like(buffer)
         torch.testing.assert_close(buffer, expected, rtol=0, atol=0)
 
