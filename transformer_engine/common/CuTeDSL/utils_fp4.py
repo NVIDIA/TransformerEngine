@@ -26,6 +26,8 @@ from transformer_engine.common.CuTeDSL.utils_fp8 import (
 
 # Largest finite E2M1 value.
 FP4E2M1_MAX_NORM = 6.0
+# The RHT acts on one 16-element NVFP4 block.
+RHT_DIM = 16
 
 
 @cute.jit
@@ -375,3 +377,25 @@ def load_rows(atom: cute.CopyAtom, gX: cute.Tensor, cache_policy: Optional[Int64
         cute.copy(atom, gX[(None, i),], rX[None, i], cache_policy=cache_policy)
     words = cute.recast_tensor(rX, Uint32)
     return [[words[k, i] for k in range(BLOCK // 2)] for i in range(ROWS)]
+
+
+@cute.jit
+def make_RHT_matrix(
+    sRHT: cute.Tensor,
+    rht_sign_mask: Int32,  # one sign bit per row
+    tidx: Int32,
+    THREADS: cutlass.Constexpr[int],
+):
+    """Fill sRHT with diag(signs) @ hadamard / 4, as get_rht_matrix does. Sync before use."""
+    assert sRHT.shape == (RHT_DIM, RHT_DIM)
+    NUM_ENTRIES = RHT_DIM * RHT_DIM
+    # Iterations we need to let all threads fill the matrix
+    ITERS = 1 if THREADS >= NUM_ENTRIES else cute.ceil_div(NUM_ENTRIES, THREADS)
+    for i in cutlass.range_constexpr(ITERS):
+        idx = tidx + i * THREADS
+        NO_OOB = cutlass.const_expr((i + 1) * THREADS <= NUM_ENTRIES)
+        if NO_OOB or idx < NUM_ENTRIES:  # This element is inside the RHT matrix
+            r = idx // RHT_DIM
+            c = idx % RHT_DIM
+            negative = ((cute.arch.popc(Uint32(r & c)) ^ (rht_sign_mask >> r)) & 1) != 0
+            sRHT[r, c] = select_f32(negative, Float32(-0.25), Float32(0.25))
