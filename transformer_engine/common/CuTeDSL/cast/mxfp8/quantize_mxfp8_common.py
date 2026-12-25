@@ -303,7 +303,7 @@ class MXFP8QuantizeConfig:
             self.DTYPE,
             in_shape,
             stride_order=(1, 0),
-            memspace=cute.AddressSpace.gmem,
+            memspace=cutlass.AddressSpace.gmem,
             assumed_align=16,
         )
         out_row_fake = (
@@ -311,7 +311,7 @@ class MXFP8QuantizeConfig:
                 out_dtype,
                 out_shape,
                 stride_order=(1, 0),
-                memspace=cute.AddressSpace.gmem,
+                memspace=cutlass.AddressSpace.gmem,
                 assumed_align=16,
             )
             if self.ROWWISE
@@ -322,7 +322,7 @@ class MXFP8QuantizeConfig:
                 scale_dtype,
                 scale_rowwise_shape,
                 stride_order=(1, 0),
-                memspace=cute.AddressSpace.gmem,
+                memspace=cutlass.AddressSpace.gmem,
                 assumed_align=4,
             )
             if self.ROWWISE
@@ -333,7 +333,7 @@ class MXFP8QuantizeConfig:
                 out_dtype,
                 out_shape,
                 stride_order=(1, 0),
-                memspace=cute.AddressSpace.gmem,
+                memspace=cutlass.AddressSpace.gmem,
                 assumed_align=16,
             )
             if self.COLWISE
@@ -344,7 +344,7 @@ class MXFP8QuantizeConfig:
                 scale_dtype,
                 scale_colwise_shape,
                 stride_order=(1, 0),
-                memspace=cute.AddressSpace.gmem,
+                memspace=cutlass.AddressSpace.gmem,
                 assumed_align=4,
             )
             if self.COLWISE
@@ -352,7 +352,11 @@ class MXFP8QuantizeConfig:
         )
         amax_fake = (
             cute.runtime.make_fake_compact_tensor(
-                Float32, (1,), stride_order=(0,), memspace=cute.AddressSpace.gmem, assumed_align=4
+                Float32,
+                (1,),
+                stride_order=(0,),
+                memspace=cutlass.AddressSpace.gmem,
+                assumed_align=4,
             )
             if self.WITH_AMAX
             else None
@@ -361,13 +365,15 @@ class MXFP8QuantizeConfig:
         # the same compiled kernel serves both an absent and a present flag (see noop_flag_is_set).
         # The null address here is only a compile-time placeholder for the pointer the C++ dispatcher
         # passes at launch.
-        noop_fake = cute.runtime.nullptr(Float32, mem_space=cute.AddressSpace.gmem, assumed_align=4)
+        noop_fake = cute.runtime.nullptr(
+            Float32, mem_space=cutlass.AddressSpace.gmem, assumed_align=4
+        )
         act_input_fake = (
             cute.runtime.make_fake_compact_tensor(
                 self.DTYPE,
                 in_shape,
                 stride_order=(1, 0),
-                memspace=cute.AddressSpace.gmem,
+                memspace=cutlass.AddressSpace.gmem,
                 assumed_align=16,
             )
             if self.WITH_DACT
@@ -375,14 +381,14 @@ class MXFP8QuantizeConfig:
         )
         # Like the noop flag, the activation table is an always-present pointer, null without a table.
         act_table_fake = cute.runtime.nullptr(
-            cutlass.Uint8, mem_space=cute.AddressSpace.gmem, assumed_align=16
+            cutlass.Uint8, mem_space=cutlass.AddressSpace.gmem, assumed_align=16
         )
         workspace_fake = (
             cute.runtime.make_fake_compact_tensor(
                 Float32,
                 ws_shape,
                 stride_order=(1, 0),
-                memspace=cute.AddressSpace.gmem,
+                memspace=cutlass.AddressSpace.gmem,
                 assumed_align=4,
             )
             if self.WITH_DBIAS
@@ -415,7 +421,7 @@ def _fake_gmem_tensor(dtype, shape, align):
         dtype,
         shape,
         stride_order=tuple(reversed(range(len(shape)))),
-        memspace=cute.AddressSpace.gmem,
+        memspace=cutlass.AddressSpace.gmem,
         assumed_align=align,
     )
 
