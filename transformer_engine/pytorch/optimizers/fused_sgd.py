@@ -215,6 +215,9 @@ class FusedSGD(Optimizer):
             # 3. fp16, fp32, fp32, Yes
 
             first_runs = [True, True]
+            # Remember which parameters already own a momentum buffer, so a rejected
+            # step can drop the buffers it created and leave first_run intact.
+            had_momentum = {p for p, state in self.state.items() if "momentum_buffer" in state}
 
             # I think a bit of code divergence in exchange for naming clarity is worthwhile
             if explicit_master_params:
@@ -297,8 +300,15 @@ class FusedSGD(Optimizer):
                 ]
 
             # Check every list before launching any kernel for this group.
-            for launch_set in launch_sets:
-                check_multi_tensor_layouts("FusedSGD", launch_set)
+            try:
+                for launch_set in launch_sets:
+                    check_multi_tensor_layouts("FusedSGD", launch_set)
+            except ValueError:
+                for launch_set in launch_sets:
+                    for p in launch_set[1]:
+                        if p not in had_momentum:
+                            self.state[p].pop("momentum_buffer", None)
+                raise
 
             for _, (launch_set, first_run) in enumerate(zip(launch_sets, first_runs)):
                 assert len(launch_set[0]) == len(launch_set[1])

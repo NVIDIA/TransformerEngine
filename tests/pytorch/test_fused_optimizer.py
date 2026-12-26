@@ -1347,6 +1347,22 @@ class TestFusedOptimizerMemoryLayout:
         torch.testing.assert_close(fused, torch.ones_like(fused), rtol=0, atol=0)
         torch.testing.assert_close(other, torch.ones_like(other), rtol=0, atol=0)
 
+    def test_rejected_sgd_step_keeps_first_run(self):
+        """A rejected step must not create momentum buffers that skew the retry."""
+        param = nn.Parameter(torch.ones(16, 16, device="cuda"))
+        bad_grad = torch.ones(16, 48, device="cuda")[:, :16]
+        param.grad = bad_grad
+        optim = te.optimizers.FusedSGD([param], lr=0.1, momentum=0.9, dampening=0.5)
+
+        with pytest.raises(ValueError, match="non-contiguous"):
+            optim.step()
+        assert "momentum_buffer" not in optim.state[param]
+
+        param.grad = bad_grad.contiguous()
+        optim.step()
+        # First step uses the gradient unchanged, not scaled by (1 - dampening)
+        torch.testing.assert_close(param, torch.full_like(param, 0.9))
+
     @pytest.mark.parametrize("optimizer", ["adam", "sgd"])
     def test_non_contiguous_grad(self, optimizer):
         param = nn.Parameter(torch.ones(16, 16, device="cuda"))
