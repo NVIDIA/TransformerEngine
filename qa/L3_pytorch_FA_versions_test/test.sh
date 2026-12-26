@@ -181,6 +181,11 @@ do
       "$TE_PATH/tests/pytorch/attention/test_attention_backend_selection.py" \
       || test_fail "FA4 backend-selection tests (FA $fa_version)"
   fi
+
+  if [ "$sm_arch" -eq 100 ] && [[ "$fa_version" == 4.* ]]; then
+    python3 -m pytest -v -s --junitxml="$XML_LOG_DIR/pytest_test_mixed_cp.xml" \
+      "$TE_PATH/tests/pytorch/attention/test_mixed_cp.py" || test_fail "test_mixed_cp.py"
+  fi
 done
 
 if [ "$RET" -ne 0 ]; then
