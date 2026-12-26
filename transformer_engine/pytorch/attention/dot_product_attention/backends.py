@@ -2673,10 +2673,10 @@ class FusedAttention(torch.nn.Module):
             rather than FusedAttention's _extra_state. This hook will be
             phased out in Transformer Engine 2.0.
             """
-            for key in incompatible_keys.missing_keys:
+            for key in list(incompatible_keys.missing_keys):
                 if "fused_attention._extra_state" in key:
                     incompatible_keys.missing_keys.remove(key)
-            for key in incompatible_keys.unexpected_keys:
+            for key in list(incompatible_keys.unexpected_keys):
                 if "fused_attention._extra_state" in key:
                     incompatible_keys.unexpected_keys.remove(key)
                     warnings.warn(
