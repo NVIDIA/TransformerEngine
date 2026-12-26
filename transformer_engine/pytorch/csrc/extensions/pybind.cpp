@@ -199,12 +199,12 @@ void init_router_bindings(pybind11::module &m) {
   m.def("fused_moe_aux_loss_fwd", &fused_moe_aux_loss_fwd, py::arg("probs"),
         py::arg("tokens_per_expert"), py::arg("total_num_tokens"), py::arg("num_experts"),
         py::arg("num_rows"), py::arg("num_cols"), py::arg("topk"), py::arg("coeff"),
-        py::arg("deterministic") = false, py::arg("workspace") = py::none(),
+        py::arg("workspace"),
         "Fused aux loss fwd (host-int total_num_tokens, host-folded C_coeff)");
   m.def("fused_moe_aux_loss_fwd_graph_safe", &fused_moe_aux_loss_fwd_graph_safe, py::arg("probs"),
         py::arg("tokens_per_expert"), py::arg("total_num_tokens"), py::arg("num_experts"),
         py::arg("num_rows"), py::arg("num_cols"), py::arg("topk"), py::arg("coeff"),
-        py::arg("deterministic") = false, py::arg("workspace") = py::none(),
+        py::arg("workspace"),
         "Fused aux loss fwd (device-tensor total_num_tokens, CUDA-graph-safe)");
   m.def("fused_moe_aux_loss_bwd", &fused_moe_aux_loss_bwd, py::arg("Const_buf"),
         py::arg("tokens_per_expert"), py::arg("num_rows"), py::arg("num_cols"),
@@ -229,20 +229,8 @@ void bind_quantize_with_amax_extensions(py::module_ &m) {
 #include "common/util/pybind_helper.h"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  transformer_engine::pytorch::detail::InitializeDTypeCaster(m);
   NVTE_DECLARE_COMMON_PYBIND11_HANDLES(m)
-
-  // Register __eq__/__ne__ on the pybind ``DType`` enum so it compares by integer.
-  py::object dtype_class = m.attr("DType");
-  dtype_class.attr("__eq__") = py::cpp_function(
-      [](transformer_engine::DType self, py::object other) -> py::object {
-        return py::cast(static_cast<int>(self) == other.cast<int>());
-      },
-      py::is_method(dtype_class));
-  dtype_class.attr("__ne__") = py::cpp_function(
-      [](transformer_engine::DType self, py::object other) -> py::object {
-        return py::cast(static_cast<int>(self) != other.cast<int>());
-      },
-      py::is_method(dtype_class));
 
   m.def("quantize", transformer_engine::pytorch::quantize, py::arg("tensor"), py::arg("quantizer"),
         py::arg("output") = py::none(), py::arg("noop") = py::none());
@@ -285,16 +273,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("A"), py::arg("transA"), py::arg("B"), py::arg("transB"), py::arg("D"),
         py::arg("quantizer"), py::arg("output_dtype"), py::arg("bias"), py::arg("bias_type"),
         py::arg("gelu"), py::arg("gelu_in"), py::arg("grad"), py::arg("workspace"),
-        py::arg("workspace_size"), py::arg("accumulate"), py::arg("use_split_accumulator"),
-        py::arg("comm_overlap") = nullptr, py::arg("comm_type") = std::nullopt,
-        py::arg("extra_output") = std::nullopt, py::arg("bulk_overlap") = false,
-        py::arg("alpha") = 1.0f, py::arg("beta") = std::nullopt);
+        py::arg("workspace_size"), py::arg("accumulate"), py::arg("comm_overlap") = nullptr,
+        py::arg("comm_type") = std::nullopt, py::arg("extra_output") = std::nullopt,
+        py::arg("bulk_overlap") = false, py::arg("alpha") = 1.0f, py::arg("beta") = std::nullopt,
+        py::arg("C") = std::nullopt);
   m.def("strided_batched_gemm", transformer_engine::pytorch::strided_batched_gemm,
         "Compute experimental strided batched GEMM", py::arg("A"), py::arg("transA"),
         py::arg("batch_dim_A"), py::arg("B"), py::arg("transB"), py::arg("batch_dim_B"),
         py::arg("D"), py::arg("batch_dim_D"), py::arg("workspace"), py::arg("accumulate"),
-        py::arg("use_split_accumulator"), py::arg("math_sm_count"), py::arg("alpha") = 1.0f,
-        py::arg("beta") = std::nullopt);
+        py::arg("math_sm_count"), py::arg("alpha") = 1.0f, py::arg("beta") = std::nullopt);
   /* GLU (sigmoid gate) */
   m.def("glu", transformer_engine::pytorch::glu, "GLU activation", py::arg("input"),
         py::arg("quantizer"));
@@ -502,19 +489,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::call_guard<py::gil_scoped_release>());
   m.def("nvfp4_fused_scale", &transformer_engine::pytorch::nvfp4_fused_scale,
         "Fused kernel: compute per-block decode scale, copy global amax, expand to row-level FP8",
-        py::arg("block_amax"), py::arg("global_amax"), py::arg("per_block_scale"),
-        py::arg("target_scale"), py::arg("target_amax"), py::arg("tile_rows"), py::arg("tile_cols"),
-        py::arg("rows_padded"), py::arg("block_len"),
-        py::arg("scale_dtype") = transformer_engine::DType::kFloat8E4M3,
-        py::call_guard<py::gil_scoped_release>());
-  m.def("nvfp4_multi_tensor_fused_scale",
-        &transformer_engine::pytorch::nvfp4_multi_tensor_fused_scale,
-        "Batched fused scale: compute per-block decode scale, copy global amax, expand to FP8 for "
-        "multiple tensors",
-        py::arg("block_amax_list"), py::arg("global_amax_list"), py::arg("per_block_scale_list"),
-        py::arg("target_scale_list"), py::arg("target_amax_list"), py::arg("tile_rows_list"),
-        py::arg("tile_cols_list"), py::arg("rows_padded_list"), py::arg("block_len"),
-        py::arg("scale_dtype") = transformer_engine::DType::kFloat8E4M3,
+        py::arg("block_amax"), py::arg("global_amax"), py::arg("target_scale"),
+        py::arg("target_amax"), py::arg("tile_rows"), py::arg("tile_cols"), py::arg("rows_padded"),
+        py::arg("block_len"), py::arg("scale_dtype") = transformer_engine::DType::kFloat8E4M3,
         py::call_guard<py::gil_scoped_release>());
   m.def("nvfp4_2d_multi_tensor_transpose",
         &transformer_engine::pytorch::nvfp4_2d_multi_tensor_transpose,
@@ -549,23 +526,38 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Compute partial amax from master weights for NVFP4 2D", py::arg("tensor"), py::arg("amax"),
         py::arg("h"), py::arg("w"), py::arg("start_offset"), py::arg("block_len") = 16,
         py::call_guard<py::gil_scoped_release>());
-  m.def("nvfp4_multi_tensor_compute_partial_amax",
-        &transformer_engine::pytorch::nvfp4_multi_tensor_compute_partial_amax,
-        "Batched compute partial and global amax from master weights for NVFP4 2D",
-        py::arg("master_weight_list"), py::arg("partial_amax_list"), py::arg("global_amax_list"),
-        py::arg("h_list"), py::arg("w_list"), py::arg("start_offset_list"),
-        py::arg("block_len") = 16, py::call_guard<py::gil_scoped_release>());
   m.def("nvfp4_2d_partial_cast", &transformer_engine::pytorch::nvfp4_2d_partial_cast,
         "Partial cast from master weights for NVFP4 2D", py::arg("inp"), py::arg("out"),
         py::arg("scale"), py::arg("global_scale"), py::arg("h"), py::arg("w"),
         py::arg("start_offset"), py::arg("block_len") = 16,
         py::arg("scale_dtype") = transformer_engine::DType::kFloat8E4M3,
         py::call_guard<py::gil_scoped_release>());
-  m.def("nvfp4_multi_tensor_2d_partial_cast",
-        &transformer_engine::pytorch::nvfp4_multi_tensor_2d_partial_cast,
-        "Batched partial cast from master weights for NVFP4 2D", py::arg("inp_list"),
-        py::arg("out_list"), py::arg("scale_list"), py::arg("global_scale_list"), py::arg("h_list"),
-        py::arg("w_list"), py::arg("start_offset_list"), py::arg("block_len") = 16,
+  m.def("nvfp4_2d_multi_tensor_partial_amax",
+        &transformer_engine::pytorch::nvfp4_2d_multi_tensor_partial_amax,
+        "NVFP4 2D tile amaxes of several partial shards, of the shards converted to cast_dtype",
+        py::arg("inp_list"), py::arg("amax_list"), py::arg("h_list"), py::arg("w_list"),
+        py::arg("start_offset_list"), py::arg("block_len") = 16,
+        py::arg("cast_dtype") = transformer_engine::DType::kFloat32,
+        py::call_guard<py::gil_scoped_release>());
+  m.def("nvfp4_2d_multi_tensor_global_amax",
+        &transformer_engine::pytorch::nvfp4_2d_multi_tensor_global_amax,
+        "Per-tensor global amax as the maximum of the (reduced) NVFP4 2D tile amaxes",
+        py::arg("block_amax_list"), py::arg("global_amax_list"),
+        py::call_guard<py::gil_scoped_release>());
+  m.def("nvfp4_2d_multi_tensor_fused_scale",
+        &transformer_engine::pytorch::nvfp4_2d_multi_tensor_fused_scale,
+        "Multi-tensor nvfp4_fused_scale, with the shapes taken from the tensors",
+        py::arg("block_amax_list"), py::arg("global_amax_list"), py::arg("target_scale_list"),
+        py::arg("target_amax_list"), py::arg("block_len") = 16,
+        py::arg("scale_dtype") = transformer_engine::DType::kFloat8E4M3,
+        py::call_guard<py::gil_scoped_release>());
+  m.def("nvfp4_2d_multi_tensor_partial_cast",
+        &transformer_engine::pytorch::nvfp4_2d_multi_tensor_partial_cast,
+        "NVFP4 2D partial cast of several shards, of the shards converted to cast_dtype",
+        py::arg("inp_list"), py::arg("out_list"), py::arg("scale_list"),
+        py::arg("global_scale_list"), py::arg("h_list"), py::arg("w_list"),
+        py::arg("start_offset_list"), py::arg("block_len") = 16,
+        py::arg("cast_dtype") = transformer_engine::DType::kFloat32,
         py::arg("scale_dtype") = transformer_engine::DType::kFloat8E4M3,
         py::call_guard<py::gil_scoped_release>());
   m.def("mxfp8_scaling_compute_partial_amax",
@@ -587,7 +579,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("multi_tensor_swizzle_scales_for_gemm_",
         &transformer_engine::pytorch::inplace_multi_tensor_swizzle_scales_for_gemm,
         "Convert multiple tensors' block scales into GEMM swizzled format", py::arg("tensors"),
-        py::arg("rowwise_usage"), py::arg("columnwise_usage"));
+        py::arg("rowwise_usage"), py::arg("columnwise_usage"), py::arg("out") = py::none(),
+        py::arg("noop") = py::none());
   m.def(
       "multi_tensor_swizzle_scales_for_gemm_unchecked_",
       &transformer_engine::pytorch::inplace_multi_tensor_swizzle_scales_for_gemm_unchecked,
@@ -595,7 +588,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("tensors"), py::arg("rowwise_usage"), py::arg("columnwise_usage"));
   m.def("grouped_swizzle_for_gemm", &transformer_engine::pytorch::grouped_swizzle_for_gemm,
         "In-place swizzle of grouped tensor scales for GEMM", py::arg("tensor"), py::arg("rowwise"),
-        py::arg("columnwise"));
+        py::arg("columnwise"), py::arg("out") = py::none(), py::arg("noop") = py::none());
 
   // Tensor allocation
   m.def("bulk_allocate", &transformer_engine::pytorch::bulk_allocate,

@@ -16,7 +16,8 @@ from transformer_engine.pytorch.cpp_extensions import (
 from transformer_engine.pytorch.custom_recipes.reference_nvfp4 import NVFP4QuantizerRef
 from transformer_engine.pytorch.custom_recipes import reference_utils
 from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
-from transformer_engine.pytorch.tensor.storage.nvfp4_tensor_storage import NVFP4TensorStorage
+
+from nvfp4_utils import dequantize_nvfp4_usage
 
 
 recipe_available, reason_for_no_recipe = te.is_nvfp4_available(return_reason=True)
@@ -64,7 +65,6 @@ def test_gemm_with_missing_nvfp4_amax(disable_x: bool, disable_w: bool) -> None:
             False,
             workspace,
             workspace.numel(),
-            False,
             False,
         )[0]
 
@@ -244,7 +244,6 @@ def check_nvfp4_gemm_versus_reference(
     use_gelu = False
     gelu_input = None
     use_grad = False
-    use_split_accumulator = False
 
     if x_columnwise:
         x_nvfp4_native.update_usage(rowwise_usage=False)
@@ -280,7 +279,6 @@ def check_nvfp4_gemm_versus_reference(
             workspace,
             workspace.shape[0],
             accumulate,
-            use_split_accumulator,
         )[0]
 
     # just in case of accumulation, make sure y_ref and y_native are not the same tensor
@@ -475,25 +473,6 @@ def check_nvfp4_row_scaled_gemm_matches_emulated(
         torch.testing.assert_close(y_row_scaled, y_emulated, atol=3.0517578125e-5, rtol=0.0)
 
 
-def _dequantize_nvfp4_usage(
-    tensor: NVFP4TensorStorage,
-    *,
-    columnwise: bool,
-) -> torch.Tensor:
-    """Dequantize one independently-quantized tensor orientation."""
-    if not columnwise:
-        return tensor.dequantize(dtype=torch.float32)
-
-    metadata = tensor.get_metadata()
-    metadata["rowwise_data"] = metadata["columnwise_data"]
-    metadata["rowwise_scale_inv"] = metadata["columnwise_scale_inv"]
-    metadata["amax_rowwise"] = metadata["amax_columnwise"]
-    metadata["columnwise_data"] = None
-    metadata["columnwise_scale_inv"] = None
-    metadata["amax_columnwise"] = None
-    return NVFP4TensorStorage(**metadata).dequantize(dtype=torch.float32)
-
-
 @pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
 @pytest.mark.parametrize(
     "layout,a_shape,b_shape",
@@ -527,8 +506,8 @@ def test_nvfp4_bilateral_row_scaled_gemm_matches_dequantized(
 
     actual = general_gemm(a_nvfp4, b_nvfp4, out_dtype=torch.float32, layout=layout)[0]
     transa, transb = layout[0] == "T", layout[1] == "T"
-    a_dequant = _dequantize_nvfp4_usage(a_nvfp4, columnwise=not transa)
-    b_dequant = _dequantize_nvfp4_usage(b_nvfp4, columnwise=transb)
+    a_dequant = dequantize_nvfp4_usage(a_nvfp4, columnwise=not transa)
+    b_dequant = dequantize_nvfp4_usage(b_nvfp4, columnwise=transb)
     expected = b_dequant @ a_dequant.T
 
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
@@ -729,8 +708,8 @@ def _check_ue5m3_gemm_versus_dequantized(
     w = torch.randn(w_shape, dtype=dtype, device=device)
 
     common = dict(
-        fp4_dtype=tex.DType.kFloat4E2M1,
-        scale_dtype=tex.DType.kFloat8UE5M3,
+        fp4_dtype=te.DType.kFloat4E2M1,
+        scale_dtype=te.DType.kFloat8UE5M3,
         rowwise=True,
         columnwise=True,
         with_amax_reduction=False,
@@ -750,9 +729,9 @@ def _check_ue5m3_gemm_versus_dequantized(
         assert w_q._amax_rowwise is None, "disable_second_level_scale should drop the amax"
 
     # Reference: dequantize the orientation each operand is actually read in.
-    x_ref = _dequantize_nvfp4_usage(x_q, columnwise=x_columnwise)
-    w_ref = _dequantize_nvfp4_usage(w_q, columnwise=w_columnwise)
-    # _dequantize_nvfp4_usage returns each operand canonically as (rows, K), so
+    x_ref = dequantize_nvfp4_usage(x_q, columnwise=x_columnwise)
+    w_ref = dequantize_nvfp4_usage(w_q, columnwise=w_columnwise)
+    # dequantize_nvfp4_usage returns each operand canonically as (rows, K), so
     # the reference is the same expression for every layout.
     ref = x_ref @ w_ref.t()
 
@@ -841,8 +820,8 @@ def test_nvfp4_ue5m3_gemm_leaves_operands_unswizzled(M: int, K: int, N: int):
     x = torch.randn((M, K), dtype=dtype, device=device)
     w = torch.randn((N, K), dtype=dtype, device=device)
     quantizer = NVFP4Quantizer(
-        fp4_dtype=tex.DType.kFloat4E2M1,
-        scale_dtype=tex.DType.kFloat8UE5M3,
+        fp4_dtype=te.DType.kFloat4E2M1,
+        scale_dtype=te.DType.kFloat8UE5M3,
         rowwise=True,
         columnwise=True,
         with_rht=False,

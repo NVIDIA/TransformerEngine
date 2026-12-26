@@ -19,6 +19,7 @@ import transformer_engine.jax.cpp_extensions as tex
 from transformer_engine.jax import autocast
 from transformer_engine.jax.cpp_extensions.misc import is_all_reduce_in_float32
 from transformer_engine.jax.dense import dense
+from transformer_engine.jax.sharding import MeshResource
 
 
 DTYPES = [jnp.bfloat16]
@@ -180,6 +181,39 @@ class TestDistributedDense:
 
             # Compare results
             assert_allclose(gathered_te, gathered_jax, dtype=dtype)
+
+    def test_distributed_gemm_batch_on_axis_tuple_weight_on_member_axis(self):
+        """A batch dim sharded on ("dp", "ep") and a weight dim sharded on "ep" must not shard the
+        output on "ep" twice."""
+        if jax.device_count() < 4:
+            pytest.skip("Requires 4 devices")
+        mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("dp", "ep"))
+        mesh_resource = MeshResource(dp_resource="dp", ep_resource="ep")
+
+        x, weight, bias = _generate_inputs(GEMM_INPUT_SHAPES[0], WEIGHT_SHAPES[0], jnp.bfloat16)
+        x_sharded = jax.device_put(x, NamedSharding(mesh, PartitionSpec(("dp", "ep"), None, None)))
+        weight_sharded = jax.device_put(weight, NamedSharding(mesh, PartitionSpec(None, "ep")))
+        bias_sharded = jax.device_put(bias, NamedSharding(mesh, PartitionSpec("ep")))
+        output_sharding = NamedSharding(mesh, PartitionSpec("dp", None, "ep"))
+        contracting_dims = ((2,), (0,))
+
+        with mesh, autocast(enabled=False, mesh_resource=mesh_resource):
+            te_result = _jitted_gemm(
+                x_sharded,
+                weight_sharded,
+                bias_sharded,
+                contracting_dims=contracting_dims,
+                output_sharding=output_sharding,
+            )
+            jax_result = (
+                jax.lax.dot_general(
+                    x_sharded, weight_sharded, dimension_numbers=(contracting_dims, ((), ()))
+                )
+                + bias_sharded
+            )
+            assert_allclose(
+                jax.device_get(te_result), jax.device_get(jax_result), dtype=jnp.bfloat16
+            )
 
     def _te_sum_dense(self, x, weight, bias, contracting_dims, output_sharding):
         """TE GEMM function for gradient testing"""

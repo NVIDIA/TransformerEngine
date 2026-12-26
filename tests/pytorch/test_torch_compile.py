@@ -1473,13 +1473,13 @@ def test_get_attention_backend_traceable(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _mxfp8(dtype=tex.DType.kFloat8E4M3):
+def _mxfp8(dtype=te.DType.kFloat8E4M3):
     return MXFP8Quantizer(fp8_dtype=dtype)
 
 
 def _blockwise(force_pow_2_scales=True):
     return Float8BlockQuantizer(
-        fp8_dtype=tex.DType.kFloat8E4M3,
+        fp8_dtype=te.DType.kFloat8E4M3,
         rowwise=True,
         columnwise=True,
         force_pow_2_scales=force_pow_2_scales,
@@ -1488,7 +1488,7 @@ def _blockwise(force_pow_2_scales=True):
 
 def _current_scaling(amax_epsilon=0.0):
     return Float8CurrentScalingQuantizer(
-        fp8_dtype=tex.DType.kFloat8E4M3,
+        fp8_dtype=te.DType.kFloat8E4M3,
         device=torch.device("cpu"),
         amax_epsilon=amax_epsilon,
     )
@@ -1500,7 +1500,7 @@ def _nvfp4(with_rht=True):
     # value-key reconstruction). Post-RHT amax is required by the kernel
     # whenever RHT is on (pre-RHT amax is unsupported).
     return NVFP4Quantizer(
-        fp4_dtype=tex.DType.kFloat4E2M1,
+        fp4_dtype=te.DType.kFloat4E2M1,
         rowwise=True,
         columnwise=True,
         with_rht=with_rht,
@@ -1544,6 +1544,9 @@ def test_quantizer_value_object(factory):
     rebuilt = eval(repr_str, dict(globals_))  # pylint: disable=eval-used
     assert rebuilt == a and rebuilt is not a
     assert hash(rebuilt) == hash(a)
+    assert rebuilt.dtype is a.dtype
+    if hasattr(a, "scale_dtype"):
+        assert rebuilt.scale_dtype is a.scale_dtype
     # The deprecated amax-reduction group is never part of the value.
     assert getattr(rebuilt, "amax_reduction_group", None) is None
 
@@ -1566,7 +1569,7 @@ def test_value_quantizer_rejects_process_group():
     if created:
         dist.init_process_group(backend="gloo", store=dist.HashStore(), rank=0, world_size=1)
     try:
-        q = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3)
+        q = MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3)
         q.amax_reduction_group = dist.group.WORLD
         # Every value-materialization path must reject it (hash, eq, __fx_repr__).
         with pytest.raises(TypeError):
@@ -1716,8 +1719,9 @@ def test_alloc_tensors_fake(factory, shape):
 
 
 @pytest.mark.parametrize("factory, shape", _SPEC_QUANTIZERS)
-def test_storage_flatten_unflatten_roundtrip(factory, shape):
-    """Storage ``__tensor_flatten__`` / ``__tensor_unflatten__`` round-trips.
+@pytest.mark.parametrize("dtype_as_int", [False, True], ids=["enum", "integer"])
+def test_storage_flatten_unflatten_roundtrip(factory, shape, dtype_as_int):
+    """Storage flatten/unflatten round-trips with enum or integer dtype metadata.
 
     Build a tensor from ``alloc_tensors`` + ``create_metadata``, flatten it, then
     unflatten and verify shape/dtype and every inner buffer match before vs after.
@@ -1737,6 +1741,16 @@ def test_storage_flatten_unflatten_roundtrip(factory, shape):
 
     flat_names, flat_ctx = tensor.__tensor_flatten__()
     assert set(flat_names) == set(names)
+    dtype_kwargs = {
+        name: value
+        for name, value in flat_ctx["nontensor_kwargs"].items()
+        if isinstance(value, te.DType)
+    }
+    assert dtype_kwargs
+    if dtype_as_int:
+        flat_ctx["nontensor_kwargs"].update(
+            {name: int(value) for name, value in dtype_kwargs.items()}
+        )
     inner = {name: getattr(tensor, name) for name in flat_names}
     rebuilt = type(tensor).__tensor_unflatten__(
         inner, flat_ctx, tuple(tensor.shape), tensor.stride()
@@ -1744,6 +1758,8 @@ def test_storage_flatten_unflatten_roundtrip(factory, shape):
 
     assert isinstance(rebuilt, QuantizedTensor)
     assert _signature(rebuilt, flat_names) == before
+    for name, expected_dtype in dtype_kwargs.items():
+        assert rebuilt.get_metadata()[name] is expected_dtype
     # The reconstructed tensor dequantizes to the same values.
     torch.testing.assert_close(rebuilt.dequantize(), expected, atol=0, rtol=0, equal_nan=True)
 
@@ -1995,7 +2011,7 @@ def test_to_tensor_spec_quantized(factory, shape):
         [
             recipe.CustomRecipe(
                 qfactory=lambda _role: Float8CurrentScalingQuantizer(
-                    tex.DType.kFloat8E4M3, device="cuda"
+                    te.DType.kFloat8E4M3, device="cuda"
                 )
             )
         ]
@@ -2251,9 +2267,7 @@ def test_te_modules_compile_eager_fallback(module, case):
         torch.manual_seed(1)
         x = torch.randn(32, 64, dtype=dtype, device=device)
         if case == "quantized_input":
-            quantizer = Float8CurrentScalingQuantizer(
-                fp8_dtype=tex.DType.kFloat8E4M3, device=device
-            )
+            quantizer = Float8CurrentScalingQuantizer(fp8_dtype=te.DType.kFloat8E4M3, device=device)
             return quantizer(x)
         return x.requires_grad_(mode != "no_grad")
 
@@ -3187,7 +3201,7 @@ def test_te_ops_forward_kwargs_compile():
     model = te.ops.Sequential(_AffineOp())
     compiled, graphs = _compile_with_graphs(model)
     quantizer = Float8CurrentScalingQuantizer(
-        fp8_dtype=tex.DType.kFloat8E4M3, device=torch.device("cuda")
+        fp8_dtype=te.DType.kFloat8E4M3, device=torch.device("cuda")
     )
     x = torch.randn(8, 16, device="cuda", requires_grad=True)
     dy = torch.randn_like(x)
@@ -3210,7 +3224,7 @@ def test_te_ops_forward_kwargs_compile():
 def test_te_ops_bias_compile_with_fp8_input(backward):
     """A quantized tensor subclass must cross the Bias custom-op boundary."""
     torch._dynamo.reset()
-    quantizer = Float8CurrentScalingQuantizer(fp8_dtype=tex.DType.kFloat8E4M3, device="cuda")
+    quantizer = Float8CurrentScalingQuantizer(fp8_dtype=te.DType.kFloat8E4M3, device="cuda")
     x = quantizer(torch.randn(32, 64, device="cuda", dtype=torch.bfloat16))
     model = te.ops.Bias(64, device="cuda", dtype=torch.bfloat16)
     compiled = torch.compile(lambda inp: model(inp), fullgraph=True)
@@ -3364,19 +3378,7 @@ def test_te_ops_linear_saved_fp8_dtype_with_autocast(input_dtype, weight_dtype):
     assert saved_weight.dtype == model.weight.dtype
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_te_ops_linear_workspace_fake_mode(monkeypatch):
-    def unexpected_allocation(*args, **kwargs):
-        pytest.fail("Fake initialization must not populate the real workspace cache")
-
-    monkeypatch.setattr(
-        "transformer_engine.pytorch.ops.basic.basic_linear.get_cublas_workspace",
-        unexpected_allocation,
-    )
-    with FakeTensorMode():
-        te.ops.BasicLinear(32, 64, device="cuda", dtype=torch.bfloat16)
-
-
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("training", [False, True])
 @pytest.mark.parametrize(
@@ -3384,7 +3386,7 @@ def test_te_ops_linear_workspace_fake_mode(monkeypatch):
     [("cuda", None), ("cpu", None), ("meta", None), ("cuda", "nvfp4"), ("cuda", "nvfp4-no-rht")],
 )
 def test_te_ops_linear_bias_cold_cudagraphs(training, initial_device, quantization):
-    """A fresh process prevents earlier GEMMs from hiding lazy workspace allocation."""
+    """Check compiled forward and backward against eager execution in a fresh process."""
     if quantization is not None and not nvfp4_available:
         pytest.skip(reason_for_no_nvfp4)
     script = textwrap.dedent(
@@ -3395,7 +3397,6 @@ def test_te_ops_linear_bias_cold_cudagraphs(training, initial_device, quantizati
         import torch
         import transformer_engine.pytorch as te
         from transformer_engine.common import recipe
-        from transformer_engine.pytorch.cpp_extensions.gemm import get_cublas_workspace
         from torch._dynamo.utils import counters
 
         training, initial_device, quantization = sys.argv[1:]
@@ -3410,28 +3411,19 @@ def test_te_ops_linear_bias_cold_cudagraphs(training, initial_device, quantizati
             else None
         )
         in_features, out_features = (128, 128) if is_nvfp4 else (32, 64)
-        batch_size = 32
+        # Exercise a second capture and then replay the original shape.
+        batch_sizes = (32, 64, 32) if training and initial_device == "cuda" and not is_nvfp4 else (32,)
         eager_tols = {"rtol": 0, "atol": 0} if is_nvfp4 else {}
-        assert get_cublas_workspace.cache_info().currsize == 0
         linear = te.ops.BasicLinear(
             in_features, out_features, device=initial_device, dtype=torch.bfloat16
         )
         if initial_device == "cpu":
-            assert get_cublas_workspace.cache_info().currsize == 0
             linear.cuda()
         elif initial_device == "meta":
-            assert get_cublas_workspace.cache_info().currsize == 0
             linear.to_empty(device="cuda")
             linear.reset_parameters()
-        assert get_cublas_workspace.cache_info().currsize > 0
         model = te.ops.Sequential(linear, te.ops.Bias(out_features, dtype=torch.bfloat16))
         reference_model = copy.deepcopy(model)
-        x = torch.randn(
-            batch_size, in_features, device="cuda", dtype=torch.bfloat16, requires_grad=training
-        )
-        targets = (x, *model.parameters())
-        reference_targets = (x, *reference_model.parameters())
-        dy = torch.randn(batch_size, out_features, device="cuda", dtype=torch.bfloat16)
 
         def forward(x, module):
             if quant_recipe is None:
@@ -3439,27 +3431,39 @@ def test_te_ops_linear_bias_cold_cudagraphs(training, initial_device, quantizati
             with te.autocast(recipe=quant_recipe):
                 return module(x)
 
-        compiled = torch.compile(forward, fullgraph=True, mode="reduce-overhead")
+        compiled = torch.compile(forward, fullgraph=True, mode="reduce-overhead", dynamic=False)
         counters.clear()
+        seen_batch_sizes = set()
         with contextlib.nullcontext() if training else torch.no_grad():
-            for _ in range(5):
-                torch.compiler.cudagraph_mark_step_begin()
-                actual = compiled(x, model)
-                if training:
-                    grads = torch.autograd.grad(actual, targets, dy)
-                # Eager reference runs only after the first compiled invocation.
-                expected = forward(x, reference_model)
-                torch.testing.assert_close(actual, expected, **eager_tols)
-                if training:
-                    expected_grads = torch.autograd.grad(expected, reference_targets, dy)
-                    torch.testing.assert_close(grads, expected_grads, **eager_tols)
-                    del grads, expected_grads
-                del actual, expected
+            for batch_size in batch_sizes:
+                x = torch.randn(
+                    batch_size, in_features, device="cuda", dtype=torch.bfloat16,
+                    requires_grad=training,
+                )
+                targets = (x, *model.parameters())
+                reference_targets = (x, *reference_model.parameters())
+                dy = torch.randn(batch_size, out_features, device="cuda", dtype=torch.bfloat16)
+                records = counters["inductor"]["cudagraph_recorded_non_static_inputs"]
+                for _ in range(5):
+                    torch.compiler.cudagraph_mark_step_begin()
+                    actual = compiled(x, model)
+                    if training:
+                        grads = torch.autograd.grad(actual, targets, dy)
+                    # Eager reference runs only after the first compiled invocation.
+                    expected = forward(x, reference_model)
+                    torch.testing.assert_close(actual, expected, **eager_tols)
+                    if training:
+                        expected_grads = torch.autograd.grad(expected, reference_targets, dy)
+                        torch.testing.assert_close(grads, expected_grads, **eager_tols)
+                        del grads, expected_grads
+                    del actual, expected
+                if batch_size not in seen_batch_sizes:
+                    assert counters["inductor"]["cudagraph_recorded_non_static_inputs"] > records, (
+                        batch_size, dict(counters["inductor"])
+                    )
+                    seen_batch_sizes.add(batch_size)
         torch.cuda.synchronize()
         assert not counters["inductor"]["cudagraph_skips"], counters["inductor"]
-        assert counters["inductor"]["cudagraph_recorded_non_static_inputs"] > 0, dict(
-            counters["inductor"]
-        )
         """
     )
     result = subprocess.run(
@@ -3665,7 +3669,7 @@ def _check_te_ops_activation_compile(
         shape = (rows, 64) if dynamic else (2, 16, 64)
         x = torch.randn(shape, device="cuda", dtype=dtype)
         if layout == "fp8" or (cache_input and not eager_reference):
-            quantizer = Float8CurrentScalingQuantizer(tex.DType.kFloat8E4M3, device="cuda")
+            quantizer = Float8CurrentScalingQuantizer(te.DType.kFloat8E4M3, device="cuda")
             x = quantizer(x)
             if layout != "fp8":
                 x = x.dequantize()
@@ -3791,46 +3795,62 @@ def test_te_ops_clamped_swiglu_parameters_compile(limit, alpha, glu_linear_offse
     )
 
 
-@pytest.mark.parametrize("quantization", [None, "fp8", "nvfp4", "nvfp4_no_rht"])
 @pytest.mark.parametrize(
-    "activation,training,mode",
+    "normalization,activation,quantization,training,mode",
     [
-        ("GELU", True, "default"),
-        ("ReLU", True, "default"),
-        ("GEGLU", True, "default"),
-        ("SwiGLU", True, "default"),
-        ("SiTUGLU", True, "default"),
-        ("ClampedSwiGLU", True, "default"),
-        ("GELU", False, "default"),
-        ("SwiGLU", False, "default"),
-        ("GELU", True, "reduce-overhead"),
-        ("SwiGLU", True, "reduce-overhead"),
+        (norm, act, quant, training, mode)
+        for quant in (None, "fp8", "nvfp4", "nvfp4_no_rht")
+        for norm, act, training, mode in (
+            ("LayerNorm", "GELU", True, "default"),
+            (None, "ReLU", True, "default"),
+            (None, "GEGLU", True, "default"),
+            ("RMSNorm", "SwiGLU", True, "default"),
+            (None, "SiTUGLU", True, "default"),
+            (None, "ClampedSwiGLU", True, "default"),
+            ("LayerNorm", "GELU", False, "default"),
+            ("RMSNorm", "SwiGLU", False, "default"),
+            ("LayerNorm", "GELU", True, "reduce-overhead"),
+            ("RMSNorm", "SwiGLU", True, "reduce-overhead"),
+        )
+    ]
+    + [
+        ("LayerNorm", "GELU", "mxfp8", True, "default"),
+        ("RMSNorm", "SwiGLU", "mxfp8", True, "default"),
+        ("LayerNorm", "GELU", "mxfp8", False, "default"),
+        ("LayerNorm", "GELU", "mxfp8", True, "reduce-overhead"),
+        ("RMSNorm", "SwiGLU", "mxfp8", True, "reduce-overhead"),
     ],
 )
-def test_te_ops_activation_mlp_compile(activation, quantization, training, mode, monkeypatch):
+def test_te_ops_mlp_compile(normalization, activation, quantization, training, mode, monkeypatch):
     nvfp4 = quantization in ("nvfp4", "nvfp4_no_rht")
     if nvfp4 and not nvfp4_available:
         pytest.skip(reason_for_no_nvfp4)
     if quantization == "fp8" and not fp8_available:
         pytest.skip(reason_for_no_fp8)
+    if quantization == "mxfp8" and not mxfp8_available:
+        pytest.skip(reason_for_no_mxfp8)
     dtype = torch.float16 if quantization is None else torch.bfloat16
     tols = {"rtol": 0, "atol": 0} if nvfp4 or not training else {}
     torch._dynamo.reset()
     counters.clear()
     monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
-    in_features, hidden = (128, 128) if nvfp4 else (32, 64)
+    in_features, hidden = (128, 128) if nvfp4 or quantization == "mxfp8" else (32, 64)
     gated = activation in ("GEGLU", "SwiGLU", "SiTUGLU", "ClampedSwiGLU")
     cache_input = training and activation == "GELU" and quantization == "fp8"
-    rows = 64 if activation == "GELU" and quantization == "nvfp4" else 32
-    model = (
-        te.ops.Sequential(
-            te.ops.Linear(in_features, hidden * (2 if gated else 1), device="cuda", dtype=dtype),
-            getattr(te.ops, activation)(cache_quantized_input=cache_input),
-            te.ops.Linear(hidden, in_features, device="cuda", dtype=dtype),
-        )
-        .train(training)
-        .requires_grad_(training)
-    )
+    if quantization == "mxfp8":
+        rows = 128
+    elif quantization == "nvfp4" and (activation == "GELU" or normalization is not None):
+        rows = 64
+    else:
+        rows = 32
+    ops = [
+        te.ops.Linear(in_features, hidden * (2 if gated else 1), device="cuda", dtype=dtype),
+        getattr(te.ops, activation)(cache_quantized_input=cache_input),
+        te.ops.Linear(hidden, in_features, device="cuda", dtype=dtype),
+    ]
+    if normalization is not None:
+        ops.insert(0, getattr(te.ops, normalization)(in_features, device="cuda", dtype=dtype))
+    model = te.ops.Sequential(*ops).train(training).requires_grad_(training)
     if training:
         with torch.no_grad():
             for param in model.parameters():
@@ -3840,6 +3860,8 @@ def test_te_ops_activation_mlp_compile(activation, quantization, training, mode,
         quant_recipe = recipe.NVFP4BlockScaling(
             disable_rht=quantization == "nvfp4_no_rht", disable_stochastic_rounding=True
         )
+    elif quantization == "mxfp8":
+        quant_recipe = recipe.MXFP8BlockScaling()
     else:
         quant_recipe = recipe.Float8CurrentScaling(backward_override=None) if quantization else None
 
@@ -3878,7 +3900,7 @@ def test_te_ops_activation_mlp_compile(activation, quantization, training, mode,
         torch.testing.assert_close(x.grad, eager_x.grad, **tols)
         for param, reference in zip(model.parameters(), eager_model.parameters()):
             torch.testing.assert_close(param.grad, reference.grad, **tols)
-        if quantization is None and step == 0:
+        if quantization is None and normalization is None and step == 0:
             ref_x = x.detach().clone().requires_grad_()
             params = [p.detach().clone().requires_grad_() for p in model.parameters()]
             ref = torch.nn.functional.linear(ref_x.float(), *[p.float() for p in params[:2]])
@@ -3899,9 +3921,186 @@ def test_te_ops_activation_mlp_compile(activation, quantization, training, mode,
             assert len(graphs) == graph_count
         del actual, expected, x, eager_x
     if mode == "default":
+        if normalization is not None:
+            _assert_custom_ops(graphs, normalization.lower(), backward=training)
         fused = training and quantization is not None and activation in ("GELU", "ReLU")
         _assert_custom_ops(graphs, activation.lower(), backward=training and not fused)
         _assert_custom_ops(graphs, "backwardactivationbias", forward=False, backward=fused)
     else:
         assert not counters["inductor"]["cudagraph_skips"], counters["inductor"]
         assert counters["inductor"]["cudagraph_recorded_non_static_inputs"] > 0
+
+
+def _ops_normalization_reference(normalization, x, params, *, eps, zero_centered_gamma):
+    if normalization == "L2Normalization":
+        return x * torch.rsqrt(x.square().sum(-1, keepdim=True) + eps)
+    weight = params[0] + 1 if zero_centered_gamma else params[0]
+    if normalization == "RMSNorm":
+        return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * weight
+    return torch.nn.functional.layer_norm(x, weight.shape, weight, params[1], eps)
+
+
+def _check_te_ops_normalization_compile(
+    normalization,
+    *,
+    dtype=torch.float32,
+    layout="contiguous",
+    zero_centered_gamma=False,
+    autocast=False,
+    training=True,
+    dynamic=False,
+    use_module=False,
+):
+    if layout == "fp8" and not fp8_available:
+        pytest.skip(reason_for_no_fp8)
+    torch._dynamo.reset()
+    eps = 1e-5
+    if normalization == "L2Normalization":
+        model = te.ops.Sequential(te.ops.L2Normalization(eps=eps))
+    elif use_module:
+        model = getattr(te, normalization)(
+            64, eps=eps, zero_centered_gamma=zero_centered_gamma, device="cuda", dtype=dtype
+        )
+    else:
+        model = te.ops.Sequential(
+            getattr(te.ops, normalization)(
+                64, eps=eps, zero_centered_gamma=zero_centered_gamma, device="cuda", dtype=dtype
+            )
+        )
+    params = tuple(model.parameters())
+    with torch.no_grad():
+        for param in params:
+            param.copy_(torch.randn_like(param))
+
+    def run(x):
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+            return model(x)
+
+    compiled, graphs = _compile_with_graphs(run)
+    eager_reference = autocast or dynamic
+    tols = {} if eager_reference else dtype_tols(dtype)
+    for step, rows in enumerate((16, 16, 32, 48) if dynamic else (32,)):
+        shape = (rows, 64) if dynamic else (2, 16, 64)
+        x = torch.randn(shape, device="cuda", dtype=dtype)
+        if layout == "fp8":
+            quantizer = Float8CurrentScalingQuantizer(te.DType.kFloat8E4M3, device="cuda")
+            x = quantizer(x)
+        if layout == "strided":
+            x = x.transpose(0, 1)
+        x = x.detach().requires_grad_(training)
+        if dynamic:
+            torch._dynamo.mark_dynamic(x, 0)
+        if eager_reference:
+            ref_x = x.detach().clone().requires_grad_(training)
+            ref_params = params
+        else:
+            ref_x = (x.dequantize() if layout == "fp8" else x).detach().double()
+            ref_x.requires_grad_(training)
+            ref_params = tuple(p.detach().double().requires_grad_(training) for p in params)
+        with torch.set_grad_enabled(training):
+            if layout == "strided":
+                with pytest.raises(
+                    Exception, match="requires contiguous inputs under torch.compile"
+                ):
+                    compiled(x)
+                actual = run(x)
+            else:
+                actual = compiled(x)
+            expected = (
+                run(ref_x)
+                if eager_reference
+                else _ops_normalization_reference(
+                    normalization,
+                    ref_x,
+                    ref_params,
+                    eps=eps,
+                    zero_centered_gamma=zero_centered_gamma,
+                )
+            )
+            torch.testing.assert_close(actual.to(expected.dtype), expected, **tols)
+            if training:
+                dy = torch.randn_like(actual)
+                got = torch.autograd.grad(actual, (x, *params), dy)
+                want = torch.autograd.grad(expected, (ref_x, *ref_params), dy.to(expected.dtype))
+                for grad, reference in zip(got, want):
+                    torch.testing.assert_close(grad.to(reference.dtype), reference, **tols)
+        if autocast and normalization != "L2Normalization":
+            assert actual.dtype == torch.bfloat16
+        if dynamic:
+            if step == 1:
+                graph_count = len(graphs)
+            elif step > 1:
+                assert len(graphs) == graph_count
+    if layout != "strided":
+        _assert_custom_ops(graphs, normalization.lower(), backward=training)
+
+
+@pytest.mark.parametrize(
+    "normalization,dtype,layout,training",
+    [
+        ("LayerNorm", torch.float32, "contiguous", True),
+        ("LayerNorm", torch.float16, "contiguous", False),
+        ("LayerNorm", torch.bfloat16, "strided", True),
+        ("LayerNorm", torch.bfloat16, "fp8", True),
+        ("RMSNorm", torch.float16, "contiguous", False),
+        ("RMSNorm", torch.bfloat16, "fp8", True),
+        ("L2Normalization", torch.bfloat16, "contiguous", True),
+        ("L2Normalization", torch.float16, "contiguous", False),
+        ("L2Normalization", torch.bfloat16, "fp8", True),
+    ],
+)
+def test_te_ops_normalization_variants_compile(normalization, dtype, layout, training):
+    _check_te_ops_normalization_compile(
+        normalization, dtype=dtype, layout=layout, training=training
+    )
+
+
+@pytest.mark.parametrize("normalization", ["LayerNorm", "RMSNorm"])
+def test_te_ops_normalization_autocast_compile(normalization):
+    _check_te_ops_normalization_compile(
+        normalization, zero_centered_gamma=True, autocast=True, use_module=True
+    )
+
+
+@pytest.mark.parametrize("normalization", ["LayerNorm", "RMSNorm"])
+def test_te_ops_normalization_dynamic_compile(normalization):
+    _check_te_ops_normalization_compile(normalization, dynamic=True)
+
+
+@pytest.mark.parametrize("normalization", ["LayerNorm", "RMSNorm"])
+@pytest.mark.parametrize("quantization", [None, "fp8"])
+def test_te_ops_normalization_multidim_compile(normalization, quantization):
+    if quantization == "fp8" and not fp8_available:
+        pytest.skip(reason_for_no_fp8)
+    torch._dynamo.reset()
+    dtype = torch.bfloat16
+    norm = getattr(te.ops, normalization)((2, 32), device="cuda", dtype=dtype)
+    with torch.no_grad():
+        for param in norm.parameters():
+            param.copy_(torch.randn_like(param))
+    ops = [norm]
+    if quantization == "fp8":
+        ops.append(te.ops.BasicLinear(32, 32, device="cuda", dtype=dtype))
+    model = te.ops.Sequential(*ops)
+    eager_model = copy.deepcopy(model)
+    quant_recipe = recipe.Float8CurrentScaling(backward_override=None) if quantization else None
+
+    def run(x, module=model):
+        if quant_recipe is None:
+            return module(x)
+        with te.autocast(recipe=quant_recipe):
+            return module(x)
+
+    compiled, graphs = _compile_with_graphs(run)
+    x = torch.randn(16, 2, 32, device="cuda", dtype=dtype, requires_grad=True)
+    eager_x = x.detach().clone().requires_grad_()
+    actual = compiled(x)
+    expected = run(eager_x, eager_model)
+    torch.testing.assert_close(actual, expected)
+    dy = torch.randn_like(actual)
+    actual.backward(dy)
+    expected.backward(dy)
+    torch.testing.assert_close(x.grad, eager_x.grad)
+    for param, reference in zip(model.parameters(), eager_model.parameters()):
+        torch.testing.assert_close(param.grad, reference.grad)
+    _assert_custom_ops(graphs, normalization.lower(), backward=True)

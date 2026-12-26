@@ -153,7 +153,7 @@ inline cudaStream_t captureStreamForCurrentDevice() {
       int current = 0;
       if (cudaGetDevice(&current) != cudaSuccess) return;  // the runtime is already torn down
       for (auto& [device, stream] : by_device) {
-        if (cudaSetDevice(device) == cudaSuccess) cudaStreamDestroy(stream);
+        if (stream != nullptr && cudaSetDevice(device) == cudaSuccess) cudaStreamDestroy(stream);
       }
       cudaSetDevice(current);
     }
@@ -161,11 +161,13 @@ inline cudaStream_t captureStreamForCurrentDevice() {
   thread_local Streams streams;
   int device = 0;
   NVTE_CHECK_CUDA(cudaGetDevice(&device));
-  auto [it, inserted] = streams.by_device.try_emplace(device, nullptr);
-  if (inserted) {
-    NVTE_CHECK_CUDA(cudaStreamCreateWithFlags(&it->second, cudaStreamNonBlocking));
+  auto& stream = streams.by_device[device];
+  if (stream == nullptr) {
+    cudaStream_t created;
+    NVTE_CHECK_CUDA(cudaStreamCreateWithFlags(&created, cudaStreamNonBlocking));
+    stream = created;
   }
-  return it->second;
+  return stream;
 }
 
 template <typename... Args>

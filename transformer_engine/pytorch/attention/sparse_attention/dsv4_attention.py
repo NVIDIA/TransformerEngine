@@ -8,6 +8,7 @@ from typing import Optional
 
 import torch
 
+from transformer_engine.pytorch.jit import jit_fuser
 from transformer_engine.pytorch.module import Linear, RMSNorm
 
 from .compressor import Compressor
@@ -18,7 +19,7 @@ from .indexer import Indexer
 __all__ = ["DSv4Attention"]
 
 
-@torch.compile
+@jit_fuser
 def _compiled_q_rms_norm(q: torch.Tensor, eps: float) -> torch.Tensor:
     """Compile DSv4's weightless per-head query normalization."""
     return torch.nn.functional.rms_norm(q, (q.shape[-1],), eps=eps)

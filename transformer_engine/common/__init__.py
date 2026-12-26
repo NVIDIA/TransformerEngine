@@ -21,7 +21,7 @@ import warnings
 
 # Minimum cuDNN version supported by Transformer Engine, as (major, minor, patch).
 # Keep in sync with kMinCudnnVersion in transformer_engine/common/cudnn_min_version.h.
-MIN_CUDNN_VERSION = (9, 12, 0)
+MIN_CUDNN_VERSION = (9, 18, 1)
 
 
 def decode_cudnn_version(encoded_version: int) -> Tuple[int, int, int]:
@@ -467,19 +467,29 @@ def _load_tvm_ffi_library() -> bool:
         return False
 
 
+_EP_GEMM_BACKENDS_REGISTERED = False
+
+
+def ep_gemm_backends_registered() -> bool:
+    """Whether the EP grouped GEMM CuTeDSL backends were registered at import."""
+    return _EP_GEMM_BACKENDS_REGISTERED
+
+
 @functools.lru_cache(maxsize=None)
 def _register_cutedsl_backends() -> bool:
     """
     Attempt to register CuTeDSL backends for on-demand compilation via TVM-FFI.
-    Returns True if the CuTeDSL backends are successfully registered.
-    Otherwise, return False. In this case C++ will fail to retrieve CuTeDSL kernels via TVM-FFI,
-    and skip dispatching to CuTeDSL kernels, falling back to the default TE CUDA C++ kernels.
+    Returns True if the general quantization backends registered; the EP grouped GEMM backends are
+    tracked separately via ep_gemm_backends_registered(). On False, C++ fails to retrieve CuTeDSL
+    kernels via TVM-FFI and falls back to the default TE CUDA C++ kernels.
     """
     try:
         from transformer_engine.common import CuTeDSL
 
-        CuTeDSL.register_cutedsl_backends()
-        return True
+        core_registered, ep_registered = CuTeDSL.register_cutedsl_backends()
+        global _EP_GEMM_BACKENDS_REGISTERED  # pylint: disable=global-statement
+        _EP_GEMM_BACKENDS_REGISTERED = ep_registered
+        return core_registered
     except Exception as e:  # pylint: disable=broad-exception-caught
         logging.warning(
             "Failed to register CuTeDSL backends: %s. Will fall back to default TE CUDA C++"
@@ -493,6 +503,17 @@ def _register_cutedsl_backends() -> bool:
 def _load_core_library():
     """Load shared library with Transformer Engine C extensions"""
     return ctypes.CDLL(_get_shared_object_file("core"), mode=ctypes.RTLD_GLOBAL | os.RTLD_LAZY)
+
+
+@functools.lru_cache(maxsize=None)
+def _cudnn_frontend_at_least(minimum: str) -> bool:
+    """Whether nvidia-cudnn-frontend is installed at version ``minimum`` or newer."""
+    from packaging.version import Version  # pylint: disable=import-outside-toplevel
+
+    try:
+        return Version(version("nvidia-cudnn-frontend")) >= Version(minimum)
+    except PackageNotFoundError:
+        return False
 
 
 if "NVTE_PROJECT_BUILDING" not in os.environ or bool(int(os.getenv("NVTE_RELEASE_BUILD", "0"))):
@@ -514,8 +535,8 @@ if "NVTE_PROJECT_BUILDING" not in os.environ or bool(int(os.getenv("NVTE_RELEASE
         _CUDART_LIB_CTYPES = _load_cuda_library_from_python("cudart", strict=True)
         _CUDNN_ALL_LIB_CTYPES = _load_cuda_library_from_python("cudnn", strict=True)
 
-    # Prepare CuTeDSL backend for on-demand compilation via TVM-FFI if user enables it.
-    if os.environ.get("NVTE_ENABLE_CUTEDSL_BACKEND", "0") != "0":
+    # Prepare CuTeDSL backend for on-demand compilation via TVM-FFI unless the user disables it.
+    if os.environ.get("NVTE_ENABLE_CUTEDSL_BACKEND", "1") != "0":
         _load_tvm_ffi_library()
         _register_cutedsl_backends()
 

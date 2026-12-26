@@ -39,9 +39,9 @@ if(CUDNN_INCLUDE_DIR)
         set(CUDNN_VERSION
             "${CUDNN_VERSION_MAJOR}.${CUDNN_VERSION_MINOR}.${CUDNN_VERSION_PATCH}")
         # Keep in sync with kMinCudnnVersion in transformer_engine/common/cudnn_min_version.h.
-        if(CUDNN_VERSION VERSION_LESS "9.12.0")
+        if(CUDNN_VERSION VERSION_LESS "9.18.1")
             message(FATAL_ERROR
-                    "Transformer Engine requires cuDNN 9.12.0 or later, but found ${CUDNN_VERSION} "
+                    "Transformer Engine requires cuDNN 9.18.1 or later, but found ${CUDNN_VERSION} "
                     "headers in ${CUDNN_INCLUDE_DIR}.")
         endif()
     endif()

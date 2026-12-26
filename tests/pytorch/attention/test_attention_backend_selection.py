@@ -185,14 +185,13 @@ def test_fused_eval_backward_after_forward_only(monkeypatch, dtype):
 
 
 @pytest.mark.parametrize("capability", ((12, 0), (12, 1), (12, 9)))
-@pytest.mark.parametrize("case", ("fp8", "kv_cache", "mla", "thd_version", "thd_packed"))
+@pytest.mark.parametrize("case", ("fp8", "kv_cache", "mla", "thd_packed"))
 def test_sm12x_fused_backend_restrictions(monkeypatch, capability, case):
     """SM121 and other SM12x variants must retain the SM120 backend restrictions."""
     monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
     monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
     monkeypatch.setattr(dpa_utils, "get_device_compute_capability", lambda _device: capability)
-    version = (9, 18, 0) if case == "thd_version" else (9, 27, 0)
-    monkeypatch.setattr(dpa_utils, "get_cudnn_version", lambda: version)
+    monkeypatch.setattr(dpa_utils, "get_cudnn_version", lambda: (9, 27, 0))
     probe = Mock(return_value=(dpa_utils.FusedAttnBackend.F16.value, ""))
     monkeypatch.setattr(dpa_utils, "_get_fused_attn_backend", probe)
     options = dict(
@@ -213,7 +212,7 @@ def test_sm12x_fused_backend_restrictions(monkeypatch, capability, case):
         options.update(head_dim_qk=192, head_dim_v=128)
     else:
         options.update(
-            qkv_layout="t3hd" if case == "thd_packed" else "thd_thd_thd",
+            qkv_layout="t3hd",
             attn_mask_type="padding",
             num_tokens_q=128,
             num_tokens_kv=128,
@@ -259,6 +258,52 @@ def test_fa4_d256_seqused_backend_selection(monkeypatch, version, backward, expe
     assert bool(flash) is expected
     assert selected_version == (dpa_utils.FlashAttentionUtils.fa4_version if expected else None)
     assert bool(available[0]) is expected
+
+
+@pytest.mark.parametrize(
+    "capability, qkv_format, comm_type, fused_fallback, expect_fa2",
+    [
+        pytest.param((9, 0), "thd", "all_gather", True, False, id="hopper-fused-fallback"),
+        pytest.param((12, 0), "thd", "all_gather", False, False, id="sm120-no-fallback"),
+        pytest.param((9, 0), "bshd", "all_gather", False, True, id="dense-all-gather"),
+        pytest.param((12, 0), "thd", "p2p", False, True, id="packed-p2p"),
+    ],
+)
+def test_fa2_cp_all_gather_selection(
+    monkeypatch, capability, qkv_format, comm_type, fused_fallback, expect_fa2
+):
+    monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
+    monkeypatch.setenv("NVTE_FLASH_ATTN_V2", "1")
+    monkeypatch.setenv("NVTE_FLASH_ATTN_V4", "0")
+    monkeypatch.setenv("NVTE_FUSED_ATTN", str(int(fused_fallback)))
+    monkeypatch.setattr(dpa_utils, "get_device_compute_capability", lambda device: capability)
+    monkeypatch.setattr(dpa_utils, "get_cudnn_version", lambda: (9, 28, 0))
+    monkeypatch.setattr(dpa_utils.FlashAttentionUtils, "is_installed", True)
+    monkeypatch.setattr(
+        dpa_utils,
+        "_get_fused_attn_backend",
+        Mock(return_value=(dpa_utils.FusedAttnBackend.F16.value, "")),
+    )
+    params = dpa_utils.AttentionParams(
+        device=torch.device("cuda:0"),
+        qkv_dtype=torch.bfloat16,
+        qkv_layout=f"{qkv_format}_{qkv_format}_{qkv_format}",
+        num_heads=8,
+        num_gqa_groups=8,
+        head_dim_qk=64,
+        head_dim_v=64,
+        attn_mask_type="padding_causal" if qkv_format == "thd" else "causal",
+        window_size=(-1, 0),
+        context_parallel=True,
+        cp_comm_type=comm_type,
+        cp_size=2,
+        deterministic=False,
+    )
+    flash, _, fused, _, unfused, available = dpa_utils.get_attention_backend(params)
+    assert bool(flash) is expect_fa2
+    assert bool(available[0]) is expect_fa2
+    assert bool(fused) is fused_fallback
+    assert not unfused
 
 
 @pytest.mark.parametrize("changed_field", ["device", "requires_backward"])

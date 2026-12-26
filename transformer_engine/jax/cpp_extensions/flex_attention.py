@@ -4,7 +4,7 @@
 """cuDNN frontend score_mod fused attention helpers."""
 
 import os
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import partial
 from typing import Any, Callable, Mapping, Optional, Sequence, Tuple
 
@@ -21,6 +21,7 @@ from transformer_engine.common.cudnn.attention import (
 from transformer_engine.common.cudnn.graph import (
     TensorSpec,
     create_graph,
+    create_tensor,
     attention_tensor_spec,
     row_major_stride as _row_major_stride,
 )
@@ -32,6 +33,7 @@ from transformer_engine.common.cudnn.score_mod import (
     freeze_cache_key,
     wrap_score_mod as _wrap_score_mod,
 )
+from transformer_engine.common.cudnn.score_mod_replay import ScoreModRecorder, ScoreModReplay
 
 from .cudnn_graph import (
     SerializedGraph as _SerializedScoreModGraph,
@@ -42,6 +44,7 @@ from .cudnn_graph import (
     serialize_graph as _serialized_score_mod_graph,
     finalize_graph as _finalize_score_mod_graph,
     import_cudnn as _import_cudnn_for_score_mod,
+    attention_graph_description,
     graph_attributes,
     _graph_cache,
     _diagnostics,
@@ -352,49 +355,36 @@ def _cudnn_data_type_from_name(cudnn, dtype_name: str):
     return _cudnn_data_type(cudnn, np.dtype(dtype_name))
 
 
-def _graph_tensor_from_aval(cudnn, graph, name: str, aval, uid: int):
-    shape = tuple(int(dim) for dim in aval.shape)
-    return graph.tensor(
-        name=name,
-        dim=shape,
-        stride=_row_major_stride(shape),
-        data_type=_cudnn_data_type(cudnn, aval.dtype),
-        uid=uid,
-    )
-
-
-def _score_mod_graph_tensors(
+def _score_mod_tensor_specs(
     cudnn,
-    graph,
     names: Tuple[str, ...],
     avals: Sequence[Any],
     scalars: Tuple[_ScoreModScalarSpec, ...],
     tensor_uid_base: int,
     scalar_uid_base: int,
 ):
-    graph_tensors = {}
-    tensor_uids = []
-    for index, (name, aval) in enumerate(zip(names, avals)):
-        uid = tensor_uid_base + index
-        graph_tensors[name] = _graph_tensor_from_aval(cudnn, graph, name, aval, uid)
-        tensor_uids.append(uid)
-
-    scalar_uids = []
-    scalar_values = []
-    for index, scalar in enumerate(scalars):
-        uid = scalar_uid_base + index
-        graph_tensors[scalar.name] = graph.tensor(
-            name=scalar.name,
-            dim=scalar.dim,
-            stride=scalar.stride,
-            is_pass_by_value=True,
-            data_type=_cudnn_data_type_from_name(cudnn, scalar.dtype),
-            uid=uid,
+    specs = []
+    for index, (name, aval) in enumerate(zip(names, avals, strict=True)):
+        shape = tuple(int(dim) for dim in aval.shape)
+        specs.append(
+            (
+                name,
+                tensor_uid_base + index,
+                TensorSpec(
+                    shape, _row_major_stride(shape), _cudnn_data_type(cudnn, aval.dtype).name
+                ),
+            )
         )
-        scalar_uids.append(uid)
-        scalar_values.append(scalar.value)
-
-    return graph_tensors, tuple(tensor_uids), tuple(scalar_uids), tuple(scalar_values)
+    for index, scalar in enumerate(scalars):
+        dtype = _cudnn_data_type_from_name(cudnn, scalar.dtype).name
+        specs.append(
+            (
+                scalar.name,
+                scalar_uid_base + index,
+                TensorSpec(scalar.dim, scalar.stride, dtype, by_value=True),
+            )
+        )
+    return specs
 
 
 def _graph_cache_key(
@@ -427,12 +417,101 @@ def _score_mod_cache_event(direction, event, key=None):
         _diagnostics.event("f16", direction, capabilities, event, key)
 
 
-def _build_score_mod_fwd_graph(q_aval, k_aval, v_aval, score_mod_avals, config):
-    cudnn = _import_cudnn_for_score_mod()
-    graph = create_graph(cudnn, _cudnn_data_type(cudnn, q_aval.dtype))
-    extra, tensor_uids, scalar_uids, scalar_values = _score_mod_graph_tensors(
+def _build_score_mod_graph(cudnn, spec, tensors, bprop_tensors, modifier, bprop_modifier):
+    graph = create_graph(cudnn, dict(spec.tensors)["o"].dtype)
+
+    def bind(callback, operands):
+        extra = {
+            name: create_tensor(cudnn, graph, name, tensor, uid) for name, uid, tensor in operands
+        }
+        return _wrap_score_mod(callback, extra)
+
+    return build_attention_graph(
         cudnn,
         graph,
+        spec,
+        score_mod=bind(modifier, tensors),
+        score_mod_bprop=bind(bprop_modifier, bprop_tensors),
+    )
+
+
+def _rebuild_score_mod_plan(cudnn, spec, description):
+    replay = ScoreModReplay(cudnn, description["callbacks"])
+    tensors = [(name, uid, TensorSpec(**tensor)) for name, uid, tensor in description["tensors"]]
+    bprop_tensors = [
+        (name, uid, TensorSpec(**tensor)) for name, uid, tensor in description["bprop_tensors"]
+    ]
+    built = _build_score_mod_graph(
+        cudnn,
+        spec,
+        tensors,
+        bprop_tensors,
+        replay.callback("forward"),
+        replay.callback("backward") if description["has_bprop"] else None,
+    )
+    direction = "bwd" if spec.options.backward else "fwd"
+    workspace_size, data, _ = _finalize_score_mod_graph(
+        cudnn, built.graph, partial(_diagnostics.run, "f16", direction), has_score_mod=True
+    )
+    replay.check_complete()
+    return workspace_size, data
+
+
+def _compile_score_mod(cudnn, spec, tensors, bprop_tensors, config, input_names, output_names):
+    recorder = ScoreModRecorder(cudnn)
+    backward = spec.options.backward
+    bprop = config.score_mod_bprop if backward else None
+    built = _build_score_mod_graph(
+        cudnn,
+        spec,
+        tensors,
+        bprop_tensors,
+        recorder.wrap("forward", config.score_mod),
+        recorder.wrap("backward", bprop),
+    )
+    direction = "bwd" if backward else "fwd"
+    _score_mod_cache_event(direction, "CREATE_GRAPH")
+    workspace_size, data, frontend_version = _finalize_score_mod_graph(
+        cudnn, built.graph, partial(_diagnostics.run, "f16", direction), has_score_mod=True
+    )
+    _score_mod_cache_event(direction, "BUILD_PLANS")
+    description = None
+    callbacks = recorder.finish()
+    if callbacks is not None:
+        description = attention_graph_description(
+            spec,
+            int(cudnn.backend_version()),
+            workspace_size,
+            score_mod={
+                "callbacks": callbacks,
+                "tensors": [(name, uid, asdict(tensor)) for name, uid, tensor in tensors],
+                "bprop_tensors": [
+                    (name, uid, asdict(tensor)) for name, uid, tensor in bprop_tensors
+                ],
+                "has_bprop": bprop is not None,
+            },
+        )
+    all_tensors = (*tensors, *bprop_tensors)
+    scalars = config.score_mod_scalars
+    if backward:
+        scalars += config.score_mod_bprop_scalars
+    return _serialized_score_mod_graph(
+        serialized_graph=data,
+        graph_description=description,
+        cudnn_frontend_version=frontend_version,
+        workspace_size=workspace_size,
+        input_uids=[built.uids[name] for name in input_names]
+        + [uid for _, uid, tensor in all_tensors if not tensor.by_value],
+        output_uids=[built.uids[name] for name in output_names],
+        scalar_uids=[uid for _, uid, tensor in all_tensors if tensor.by_value],
+        scalar_values=[scalar.value for scalar in scalars],
+    )
+
+
+def _build_score_mod_fwd_graph(q_aval, k_aval, v_aval, score_mod_avals, config):
+    cudnn = _import_cudnn_for_score_mod()
+    tensors = _score_mod_tensor_specs(
+        cudnn,
         config.score_mod_tensor_names,
         score_mod_avals,
         config.score_mod_scalars,
@@ -452,29 +531,10 @@ def _build_score_mod_fwd_graph(q_aval, k_aval, v_aval, score_mod_avals, config):
         shape = (batch, heads, seqlen, 1)
         specs["stats"] = TensorSpec(shape, _row_major_stride(shape), "FLOAT", output=True)
         output_names.append("stats")
-    built = build_attention_graph(
-        cudnn,
-        graph,
-        AttentionGraphSpec.from_dict(
-            AttentionOptions(attn_scale=config.scaling_factor, generate_stats=config.is_training),
-            specs,
-        ),
-        score_mod=_wrap_score_mod(config.score_mod, extra),
+    spec = AttentionGraphSpec.from_dict(
+        AttentionOptions(attn_scale=config.scaling_factor, generate_stats=config.is_training), specs
     )
-    _score_mod_cache_event("fwd", "CREATE_GRAPH")
-    workspace_size, data, frontend_version = _finalize_score_mod_graph(
-        cudnn, graph, partial(_diagnostics.run, "f16", "fwd"), has_score_mod=True
-    )
-    _score_mod_cache_event("fwd", "BUILD_PLANS")
-    return _serialized_score_mod_graph(
-        serialized_graph=data,
-        cudnn_frontend_version=frontend_version,
-        workspace_size=workspace_size,
-        input_uids=[built.uids[name] for name in ("q", "k", "v")] + list(tensor_uids),
-        output_uids=[built.uids[name] for name in output_names],
-        scalar_uids=scalar_uids,
-        scalar_values=scalar_values,
-    )
+    return _compile_score_mod(cudnn, spec, tensors, (), config, ("q", "k", "v"), output_names)
 
 
 def _build_score_mod_bwd_graph(
@@ -489,26 +549,21 @@ def _build_score_mod_bwd_graph(
     config,
 ):
     cudnn = _import_cudnn_for_score_mod()
-    graph = create_graph(cudnn, _cudnn_data_type(cudnn, q_aval.dtype))
-    extra, tensor_uids, scalar_uids, scalar_values = _score_mod_graph_tensors(
+    tensors = _score_mod_tensor_specs(
         cudnn,
-        graph,
         config.score_mod_tensor_names,
         score_mod_avals,
         config.score_mod_scalars,
         _SCORE_MOD_FWD_TENSOR_UID_BASE,
         _SCORE_MOD_FWD_SCALAR_UID_BASE,
     )
-    bprop_extra, bprop_tensor_uids, bprop_scalar_uids, bprop_scalar_values = (
-        _score_mod_graph_tensors(
-            cudnn,
-            graph,
-            config.score_mod_bprop_tensor_names,
-            score_mod_bprop_avals,
-            config.score_mod_bprop_scalars,
-            _SCORE_MOD_BPROP_TENSOR_UID_BASE,
-            _SCORE_MOD_BPROP_SCALAR_UID_BASE,
-        )
+    bprop_tensors = _score_mod_tensor_specs(
+        cudnn,
+        config.score_mod_bprop_tensor_names,
+        score_mod_bprop_avals,
+        config.score_mod_bprop_scalars,
+        _SCORE_MOD_BPROP_TENSOR_UID_BASE,
+        _SCORE_MOD_BPROP_SCALAR_UID_BASE,
     )
     specs = {
         "q": _tensor_spec(cudnn, q_aval),
@@ -521,33 +576,20 @@ def _build_score_mod_bwd_graph(
         "dk": _tensor_spec(cudnn, k_aval, output=True),
         "dv": _tensor_spec(cudnn, v_aval, output=True),
     }
-    built = build_attention_graph(
-        cudnn,
-        graph,
-        AttentionGraphSpec.from_dict(
-            AttentionOptions(
-                backward=True, attn_scale=config.scaling_factor, deterministic=config.deterministic
-            ),
-            specs,
+    spec = AttentionGraphSpec.from_dict(
+        AttentionOptions(
+            backward=True, attn_scale=config.scaling_factor, deterministic=config.deterministic
         ),
-        score_mod=_wrap_score_mod(config.score_mod, extra),
-        score_mod_bprop=_wrap_score_mod(config.score_mod_bprop, bprop_extra),
+        specs,
     )
-    _score_mod_cache_event("bwd", "CREATE_GRAPH")
-    workspace_size, data, frontend_version = _finalize_score_mod_graph(
-        cudnn, graph, partial(_diagnostics.run, "f16", "bwd"), has_score_mod=True
-    )
-    _score_mod_cache_event("bwd", "BUILD_PLANS")
-    return _serialized_score_mod_graph(
-        serialized_graph=data,
-        cudnn_frontend_version=frontend_version,
-        workspace_size=workspace_size,
-        input_uids=[built.uids[name] for name in ("q", "k", "v", "o", "do", "stats")]
-        + list(tensor_uids)
-        + list(bprop_tensor_uids),
-        output_uids=[built.uids[name] for name in ("dq", "dk", "dv")],
-        scalar_uids=[*scalar_uids, *bprop_scalar_uids],
-        scalar_values=[*scalar_values, *bprop_scalar_values],
+    return _compile_score_mod(
+        cudnn,
+        spec,
+        tensors,
+        bprop_tensors,
+        config,
+        ("q", "k", "v", "o", "do", "stats"),
+        ("dq", "dk", "dv"),
     )
 
 
