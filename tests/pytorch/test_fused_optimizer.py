@@ -861,6 +861,22 @@ class TestFusedAdam(TestFusedOptimizer):
             master_atol=2e-3,
         )
 
+    def test_fp16_scalar_restore(self):
+        param = nn.Parameter(torch.tensor(1.0, device="cuda"))
+        source = self.fused_optim([param], betas=(0.5, 0.999))
+        param.grad = torch.ones_like(param)
+        source.step()
+        checkpoint = source.state_dict()
+        expected = torch.tensor(0.5, device="cuda")
+
+        restored = self.fused_optim([param], exp_avg_dtype=torch.float16)
+        for _ in range(2):
+            restored.load_state_dict(checkpoint)
+            torch.testing.assert_close(checkpoint["state"][0]["exp_avg"], expected, rtol=0, atol=0)
+            torch.testing.assert_close(
+                restored.get_unscaled_state(param, "exp_avg"), expected, rtol=0, atol=0
+            )
+
     @pytest.mark.skipif(not is_bf16_available(), reason="bf16 if not supported")
     def test_fp16_exp_avg(self):
         self.gen_precision_aware_test(
