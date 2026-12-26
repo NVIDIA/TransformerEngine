@@ -780,6 +780,18 @@ class TestFusedAdam(TestFusedOptimizer):
             store_param_remainders=store_param_remainders,
             **options,
         )
+        # The saved FP32 states must remain usable for a second restore.
+        tst_optim.load_state_dict(state_dict)
+        if exp_avg_dtype == torch.float16:
+            param = model_params[0]
+            row = torch.ones_like(param[:1], dtype=torch.float32)
+            tst_optim.set_scaled_state(param, "exp_avg", row)
+            if not torch.equal(
+                tst_optim.get_unscaled_state(param, "exp_avg"), row.expand_as(param)
+            ):
+                raise RuntimeError("A broadcast moment must fill the parameter's state")
+            with pytest.raises(RuntimeError):
+                tst_optim.set_scaled_state(param, "exp_avg", row.unsqueeze(0))
         tst_optim.load_state_dict(state_dict)
 
         for i in range(self.iters):
@@ -848,6 +860,22 @@ class TestFusedAdam(TestFusedOptimizer):
             master_rtol=2e-3,
             master_atol=2e-3,
         )
+
+    def test_fp16_scalar_restore(self):
+        param = nn.Parameter(torch.tensor(1.0, device="cuda"))
+        source = self.fused_optim([param], betas=(0.5, 0.999))
+        param.grad = torch.ones_like(param)
+        source.step()
+        checkpoint = source.state_dict()
+        expected = torch.tensor(0.5, device="cuda")
+
+        restored = self.fused_optim([param], exp_avg_dtype=torch.float16)
+        for _ in range(2):
+            restored.load_state_dict(checkpoint)
+            torch.testing.assert_close(checkpoint["state"][0]["exp_avg"], expected, rtol=0, atol=0)
+            torch.testing.assert_close(
+                restored.get_unscaled_state(param, "exp_avg"), expected, rtol=0, atol=0
+            )
 
     @pytest.mark.skipif(not is_bf16_available(), reason="bf16 if not supported")
     def test_fp16_exp_avg(self):
