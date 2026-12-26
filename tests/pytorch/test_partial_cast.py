@@ -286,3 +286,101 @@ def test_mxfp8_partial_cast_requires_columnwise_scales():
         tex.mxfp8_scaling_partial_cast(
             inp, row, col, scales, scales.flatten()[:0].view(0, 0), 64, 64, 31
         )
+
+
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+@pytest.mark.parametrize("with_columnwise", [False, True])
+def test_mxfp8_partial_kernels_exceed_int32_max(with_columnwise):
+    """Exercise partial_amax and partial_cast past INT32_MAX without allocating the full input."""
+    torch.cuda.manual_seed(1234)
+    h, w = 65632, 32768
+    start_offset = 65567 * w + 17
+    n = w + 64
+    assert h * w > 2**31 - 1
+    assert start_offset > 2**31 - 1
+
+    tile_begin = 65536
+    tile_end = 65600
+    local_h = tile_end - tile_begin
+    local_offset = start_offset - tile_begin * w
+    sentinel = 7.0
+
+    def _pad(x, padding):
+        return (x + padding - 1) // padding * padding
+
+    row_shape = [_pad(h, 128), _pad(w // 32, 4)]
+    col_shape = [_pad(h // 32, 4), _pad(w, 128)]
+
+    inp = torch.randn(n, dtype=torch.bfloat16, device="cuda")
+    amax_rowwise = torch.full(row_shape, sentinel, dtype=inp.dtype, device="cuda")
+    amax_colwise = torch.full(col_shape, sentinel, dtype=inp.dtype, device="cuda")
+    omitted_amax = amax_colwise.flatten()[:0].view(0, 0)
+
+    tex.mxfp8_scaling_compute_partial_amax(
+        inp, amax_rowwise, amax_colwise if with_columnwise else omitted_amax, h, w, start_offset
+    )
+
+    local_amax_row_ref = torch.zeros((local_h, w // 32), dtype=inp.dtype, device="cuda")
+    local_amax_col_ref = torch.zeros((local_h // 32, w), dtype=inp.dtype, device="cuda")
+    compute_partial_amax_reference(
+        inp, local_amax_row_ref, local_amax_col_ref, local_h, w, local_offset
+    )
+
+    assert (amax_rowwise[:tile_begin] == 0).all()
+    torch.testing.assert_close(
+        amax_rowwise[tile_begin:tile_end], local_amax_row_ref, atol=0, rtol=0
+    )
+    assert (amax_rowwise[tile_end:h] == 0).all()
+    assert (amax_rowwise[h:] == sentinel).all()
+    if with_columnwise:
+        assert (amax_colwise[: tile_begin // 32] == 0).all()
+        torch.testing.assert_close(
+            amax_colwise[tile_begin // 32 : tile_end // 32], local_amax_col_ref, atol=0, rtol=0
+        )
+        assert (amax_colwise[tile_end // 32 : h // 32] == 0).all()
+        assert (amax_colwise[h // 32 :] == sentinel).all()
+    else:
+        assert (amax_colwise == sentinel).all()
+
+    scale_inv_rowwise = torch.empty_like(amax_rowwise, dtype=torch.uint8)
+    scale_inv_colwise = torch.empty_like(amax_colwise, dtype=torch.uint8)
+    multi_tensor_applier(
+        multi_tensor_compute_scale_inv_e8m0,
+        None,
+        [
+            [amax_rowwise, amax_colwise],
+            [scale_inv_rowwise, scale_inv_colwise],
+        ],
+    )
+    omitted_scales = scale_inv_colwise.flatten()[:0].view(0, 0)
+
+    out_row = torch.full((n,), 0x5A, dtype=torch.uint8, device="cuda")
+    out_col = torch.full((n,), 0x5A, dtype=torch.uint8, device="cuda")
+    tex.mxfp8_scaling_partial_cast(
+        inp,
+        out_row,
+        out_col if with_columnwise else out_col[:0],
+        scale_inv_rowwise,
+        scale_inv_colwise if with_columnwise else omitted_scales,
+        h,
+        w,
+        start_offset,
+    )
+
+    out_row_ref = torch.empty_like(out_row)
+    out_col_ref = torch.empty_like(out_col)
+    partial_cast_reference(
+        inp,
+        out_row_ref,
+        out_col_ref,
+        scale_inv_rowwise[tile_begin:tile_end],
+        scale_inv_colwise[tile_begin // 32 : tile_end // 32],
+        local_h,
+        w,
+        local_offset,
+    )
+    torch.testing.assert_close(out_row, out_row_ref, atol=0, rtol=0)
+    if with_columnwise:
+        torch.testing.assert_close(out_col, out_col_ref, atol=0, rtol=0)
+    else:
+        assert (out_col == 0x5A).all()
