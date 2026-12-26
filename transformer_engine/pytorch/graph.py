@@ -534,14 +534,19 @@ def _make_graphed_callables(
     need_bwd_dw_graph = {}
     per_callable_static_wgrads = [()] * len(flatten_sample_args)
 
-    def _capture_backward_dw(func_idx, bwd_dw_graph):
-        """Capture deferred contributions without retaining ordinary-allocator grad targets."""
+    def _backward_dw_modules_and_params(func_idx):
+        """Return TE modules deferring wgrad to backward_dw for a callable, and their params."""
         modules = tuple(
             module
-            for module in visited_te_modules[func_idx]
+            for module in visited_te_modules.get(func_idx, ())
             if hasattr(module, "need_backward_dw") and module.need_backward_dw()
         )
         params = tuple(dict.fromkeys(param for module in modules for param in module.parameters()))
+        return modules, params
+
+    def _capture_backward_dw(func_idx, bwd_dw_graph):
+        """Capture deferred contributions without retaining ordinary-allocator grad targets."""
+        modules, params = _backward_dw_modules_and_params(func_idx)
         # Warmup grads belong to the ordinary allocator. Capture fresh results
         # in the graph pool so zero_grad() cannot free an accumulation target.
         with _none_grad_context_wrapper(params), _graph_context_wrapper(bwd_dw_graph, pool=mempool):
@@ -653,13 +658,15 @@ def _make_graphed_callables(
             per_callable_static_input_surfaces[func_idx] = static_input_surface
 
         # Run wgrad. This is essential for some TE modules when they have
-        # delay_wgrad_compute enabled.
-        need_backward_dw = False
-        for module in visited_te_modules.get(func_idx, set()):
-            if hasattr(module, "need_backward_dw") and module.need_backward_dw():
-                need_backward_dw = True
-                module.backward_dw()
-        need_bwd_dw_graph[func_idx] = need_backward_dw
+        # delay_wgrad_compute enabled. Wrap in _none_grad_context_wrapper so
+        # warmup wgrads computed from uninitialized grad_outputs do not leak
+        # into or corrupt callers' parameter .grad tensors.
+        dw_modules, dw_params = _backward_dw_modules_and_params(func_idx)
+        if dw_modules:
+            with _none_grad_context_wrapper(dw_params):
+                for module in dw_modules:
+                    module.backward_dw()
+        need_bwd_dw_graph[func_idx] = bool(dw_modules)
 
     # Run warmup and do the above filtering.
     warmup_stream = torch.cuda.Stream()
