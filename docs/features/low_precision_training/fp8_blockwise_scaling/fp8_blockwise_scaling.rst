@@ -10,8 +10,10 @@ FP8 Blockwise Scaling
 
    ``Float8BlockScaling`` is **currently not supported** in JAX.
 
-FP8 Blockwise Scaling recipe is inspired by the quantization scheme used to train the `DeepSeek-v3 model <https://arxiv.org/abs/2412.19437>`__ –
-the first open-source large-scale LLM trained entirely in FP8 precision.
+The FP8 Blockwise Scaling recipe is inspired by the quantization scheme used in
+`DeepSeek-V3's FP8 mixed-precision training <https://arxiv.org/abs/2412.19437>`__.
+DeepSeek-V3 uses FP8 inputs for linear-layer matrix multiplications and keeps
+operations such as attention and normalization in higher precision.
 Unlike the previous recipes, it assigns a dedicated scaling factor to each block of elements.
 
 
