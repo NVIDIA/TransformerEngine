@@ -573,6 +573,7 @@ class Float8BlockwiseQTensorStorage(QuantizedTensorStorage):
             )
 
         block_len = self._FSDP_BLOCK_LEN
+        logical_shape = self.size()
         m, n = self._fsdp_logical_mn()
         if m % block_len != 0:
             raise RuntimeError(
@@ -595,11 +596,14 @@ class Float8BlockwiseQTensorStorage(QuantizedTensorStorage):
             extracted.extend((self._rowwise_data, row_scale))
 
         if has_columnwise:
-            # Columnwise data is N-major (N, M); transpose to M-major (M, N).
+            # Columnwise data is N-major (N, *leading); flatten to (N, M) before
+            # transposing so tex.fp8_transpose (which moves the last dim first)
+            # restores M-major (*leading, N) for tensors of any rank >= 2.
             col_data = self._columnwise_data
             if not col_data.is_contiguous():
                 col_data = col_data.contiguous()
-            data_m = tex.fp8_transpose(col_data, self._fp8_dtype, out=None)
+            data_m = tex.fp8_transpose(col_data.reshape(n, m), self._fp8_dtype, out=None)
+            data_m = data_m.reshape(logical_shape)
             # Columnwise scale is (last_tiles, round_up(m_tiles, 4)); transpose to
             # (round_up(m_tiles, 4), last_tiles) and strip dim-0 to m_tiles so the
             # gathered (dim-0) axis is the M-tiles, matching the rowwise layout.

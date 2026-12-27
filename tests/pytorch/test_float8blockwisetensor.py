@@ -142,7 +142,7 @@ class TestFloat8BlockwiseTensor:
 
     @staticmethod
     def _make_2d_fsdp_shard(
-        shape: Tuple[int, int],
+        shape: Tuple[int, ...],
         *,
         rowwise: bool,
         columnwise: bool,
@@ -198,14 +198,17 @@ class TestFloat8BlockwiseTensor:
             device="cuda",
         )
 
-    def test_fsdp_extract_and_assign_both_directions(self):
+    @pytest.mark.parametrize("shape", [(128, 384), (2, 128, 384)])
+    def test_fsdp_extract_and_assign_both_directions(self, shape: Tuple[int, ...]):
         """Extract and assign both rowwise and columnwise 2D blockwise buffers."""
-        shard0 = self._make_2d_fsdp_shard((128, 384), rowwise=True, columnwise=True)
-        shard1 = self._make_2d_fsdp_shard((128, 384), rowwise=True, columnwise=True)
+        shard0 = self._make_2d_fsdp_shard(shape, rowwise=True, columnwise=True)
+        shard1 = self._make_2d_fsdp_shard(shape, rowwise=True, columnwise=True)
 
         bufs0, meta0 = shard0.fsdp_extract_buffers()
         bufs1, meta1 = shard1.fsdp_extract_buffers()
 
+        m_tiles = math.prod(shape[:-1]) // 128
+        last_tiles = shape[-1] // 128
         expected_fields = (
             "_rowwise_data",
             "_rowwise_scale_inv",
@@ -215,62 +218,77 @@ class TestFloat8BlockwiseTensor:
         assert meta0 == {"direction": "both", "field_names": expected_fields}
         assert meta1 == meta0
         assert len(bufs0) == len(expected_fields) == 4
-        assert tuple(b.shape for b in bufs0) == ((128, 384), (1, 3), (128, 384), (1, 3))
+        assert tuple(b.shape for b in bufs0) == (
+            shape,
+            (m_tiles, last_tiles),
+            shape,
+            (m_tiles, last_tiles),
+        )
 
         gathered = tuple(torch.cat([b0, b1], dim=0) for b0, b1 in zip(bufs0, bufs1))
-        rebuilt = Float8BlockwiseQTensor.make_like(shard0, shape=(256, 384))
+        full_shape = (shape[0] * 2, *shape[1:])
+        rebuilt = Float8BlockwiseQTensor.make_like(shard0, shape=full_shape)
         rebuilt.fsdp_assign_gathered(gathered, meta0)
 
         expected_row_data = torch.cat([shard0._rowwise_data, shard1._rowwise_data], dim=0)
         expected_row_scale = torch.cat(
-            [shard0._rowwise_scale_inv[:, :3], shard1._rowwise_scale_inv[:, :3]], dim=0
+            [shard0._rowwise_scale_inv[:, :last_tiles], shard1._rowwise_scale_inv[:, :last_tiles]],
+            dim=0,
         )
         expected_col_data = torch.cat([shard0._columnwise_data, shard1._columnwise_data], dim=1)
         expected_col_scale = torch.cat(
-            [shard0._columnwise_scale_inv[:, :1], shard1._columnwise_scale_inv[:, :1]], dim=1
+            [shard0._columnwise_scale_inv[:, :m_tiles], shard1._columnwise_scale_inv[:, :m_tiles]],
+            dim=1,
         )
 
-        assert rebuilt._rowwise_data.shape == (256, 384)
+        assert rebuilt._rowwise_data.shape == full_shape
         assert torch.equal(rebuilt._rowwise_data, expected_row_data)
-        assert rebuilt._rowwise_scale_inv.shape == (2, 4)
-        assert torch.equal(rebuilt._rowwise_scale_inv[:, :3], expected_row_scale)
+        assert rebuilt._rowwise_scale_inv.shape == (m_tiles * 2, 4)
+        assert torch.equal(rebuilt._rowwise_scale_inv[:, :last_tiles], expected_row_scale)
 
-        assert rebuilt._columnwise_data.shape == (384, 256)
+        assert rebuilt._columnwise_data.shape == (shape[-1], *full_shape[:-1])
         assert torch.equal(rebuilt._columnwise_data, expected_col_data)
-        assert rebuilt._columnwise_scale_inv.shape == (3, 4)
-        assert torch.equal(rebuilt._columnwise_scale_inv[:, :2], expected_col_scale)
+        assert rebuilt._columnwise_scale_inv.shape == (last_tiles, 4)
+        assert torch.equal(rebuilt._columnwise_scale_inv[:, : m_tiles * 2], expected_col_scale)
 
+    @pytest.mark.parametrize("shape", [(128, 384), (2, 128, 384)])
     @pytest.mark.parametrize("rowwise,columnwise", [(True, False), (False, True)])
-    def test_fsdp_extract_and_assign_single_direction(self, rowwise: bool, columnwise: bool):
+    def test_fsdp_extract_and_assign_single_direction(
+        self, shape: Tuple[int, ...], rowwise: bool, columnwise: bool
+    ):
         """Preserve single-direction rowwise-only and columnwise-only FSDP2 round-trips."""
-        shard0 = self._make_2d_fsdp_shard((128, 384), rowwise=rowwise, columnwise=columnwise)
-        shard1 = self._make_2d_fsdp_shard((128, 384), rowwise=rowwise, columnwise=columnwise)
+        shard0 = self._make_2d_fsdp_shard(shape, rowwise=rowwise, columnwise=columnwise)
+        shard1 = self._make_2d_fsdp_shard(shape, rowwise=rowwise, columnwise=columnwise)
 
         bufs0, meta0 = shard0.fsdp_extract_buffers()
         bufs1, _ = shard1.fsdp_extract_buffers()
 
+        m_tiles = math.prod(shape[:-1]) // 128
+        last_tiles = shape[-1] // 128
         assert meta0["direction"] == ("rowwise" if rowwise else "columnwise")
         assert len(bufs0) == len(meta0["field_names"]) == 2
+        assert tuple(b.shape for b in bufs0) == (shape, (m_tiles, last_tiles))
 
         gathered = tuple(torch.cat([b0, b1], dim=0) for b0, b1 in zip(bufs0, bufs1))
-        rebuilt = Float8BlockwiseQTensor.make_like(shard0, shape=(256, 384))
+        full_shape = (shape[0] * 2, *shape[1:])
+        rebuilt = Float8BlockwiseQTensor.make_like(shard0, shape=full_shape)
         rebuilt.fsdp_assign_gathered(gathered, meta0)
 
         if rowwise:
-            assert rebuilt._rowwise_data.shape == (256, 384)
+            assert rebuilt._rowwise_data.shape == full_shape
             assert torch.equal(
                 rebuilt._rowwise_data,
                 torch.cat([shard0._rowwise_data, shard1._rowwise_data], dim=0),
             )
-            assert rebuilt._rowwise_scale_inv.shape == (2, 4)
+            assert rebuilt._rowwise_scale_inv.shape == (m_tiles * 2, 4)
             assert rebuilt._columnwise_data is None
         else:
-            assert rebuilt._columnwise_data.shape == (384, 256)
+            assert rebuilt._columnwise_data.shape == (shape[-1], *full_shape[:-1])
             assert torch.equal(
                 rebuilt._columnwise_data,
                 torch.cat([shard0._columnwise_data, shard1._columnwise_data], dim=1),
             )
-            assert rebuilt._columnwise_scale_inv.shape == (3, 4)
+            assert rebuilt._columnwise_scale_inv.shape == (last_tiles, 4)
             assert rebuilt._rowwise_data is None
 
     def test_fsdp_assign_gathered_both_is_atomic_on_invalid_columnwise_scale(self):
