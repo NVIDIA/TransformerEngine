@@ -121,39 +121,93 @@ def _classify_extra_state_pickle(data: bytes) -> _PickledExtraStateAction:
         return _PickledExtraStateAction.UNSAFE_LOAD
 
 
+_STRING_OPCODES = frozenset(
+    {
+        "STRING",
+        "BINSTRING",
+        "SHORT_BINSTRING",
+        "UNICODE",
+        "BINUNICODE",
+        "BINUNICODE8",
+        "SHORT_BINUNICODE",
+    }
+)
+_MEMO_PUT_OPCODES = frozenset({"PUT", "BINPUT", "LONG_BINPUT"})
+_MEMO_GET_OPCODES = frozenset({"GET", "BINGET", "LONG_BINGET"})
+_OPAQUE_EXTERNAL_OPCODES = frozenset({"EXT1", "EXT2", "EXT4", "PERSID", "BINPERSID"})
+
+_MARK = object()
+_UNKNOWN = object()
+
+
 def _classify_extra_state_pickle_impl(data: bytes) -> _PickledExtraStateAction:
-    strings: list[str] = []
+    stack: list[object] = []
+    memo: dict[int, object] = {}
     has_recipe_key = False
     has_delayed_state_keys = False
     has_global = False
     policies: set[CheckpointExtraStatePolicy] = set()
 
     for opcode, arg, _pos in pickletools.genops(data):
-        if opcode.name in {
-            "STRING",
-            "BINSTRING",
-            "SHORT_BINSTRING",
-            "UNICODE",
-            "BINUNICODE",
-            "BINUNICODE8",
-            "SHORT_BINUNICODE",
-        }:
+        name = opcode.name
+        if name in _STRING_OPCODES:
             text = _string_opcode_arg(arg)
             if text is not None:
-                strings.append(text)
                 has_recipe_key = has_recipe_key or text == _RECIPE_KEY
                 has_delayed_state_keys = (
                     has_delayed_state_keys or text in _FLOAT8_DELAYED_SCALING_STATE_KEYS
                 )
+                stack.append(text)
+            else:
+                stack.append(_UNKNOWN)
             continue
 
-        if opcode.name == "GLOBAL":
+        if name == "MARK":
+            stack.append(_MARK)
+            continue
+
+        if name == "DUP":
+            if not stack or stack[-1] is _MARK:
+                raise ValueError("Invalid DUP on pickle stack.")
+            stack.append(stack[-1])
+            continue
+
+        if name == "MEMOIZE":
+            if not stack or stack[-1] is _MARK:
+                raise ValueError("Invalid MEMOIZE on pickle stack.")
+            memo[len(memo)] = stack[-1]
+            continue
+
+        if name in _MEMO_PUT_OPCODES:
+            if not stack or stack[-1] is _MARK:
+                raise ValueError(f"Invalid {name} on pickle stack.")
+            memo[arg] = stack[-1]
+            continue
+
+        if name in _MEMO_GET_OPCODES:
+            stack.append(memo[arg])
+            continue
+
+        if name in _OPAQUE_EXTERNAL_OPCODES:
+            # Extension registry codes and persistent IDs depend on external
+            # unpickler state and cannot be statically classified as stateless.
+            return _PickledExtraStateAction.UNSAFE_LOAD
+
+        if name == "GLOBAL":
             has_global = True
             global_ref = _global_opcode_arg(arg)
-        elif opcode.name == "STACK_GLOBAL":
+            stack.append(_UNKNOWN)
+        elif name == "INST":
             has_global = True
-            global_ref = _stack_global_args(strings)
+            global_ref = _global_opcode_arg(arg)
+            _pop_to_mark(stack)
+            stack.append(_UNKNOWN)
+        elif name == "STACK_GLOBAL":
+            has_global = True
+            global_ref = _pop_stack_global_args(stack)
+            stack.append(_UNKNOWN)
         else:
+            _apply_stack_transition(stack, opcode)
             continue
 
         if global_ref is None:
@@ -207,7 +261,41 @@ def _global_opcode_arg(arg: object) -> Optional[tuple[str, str]]:
     return parts[0], parts[1]
 
 
-def _stack_global_args(strings: list[str]) -> Optional[tuple[str, str]]:
-    if len(strings) < 2:
-        return None
-    return strings[-2], strings[-1]
+def _pop_to_mark(stack: list[object]) -> int:
+    popped = 0
+    while stack:
+        if stack.pop() is _MARK:
+            return popped
+        popped += 1
+    raise ValueError("Pickle stack missing MARK.")
+
+
+def _pop_stack_global_args(stack: list[object]) -> tuple[str, str]:
+    if len(stack) < 2:
+        raise ValueError("Pickle stack underflow for STACK_GLOBAL.")
+    attr = stack.pop()
+    module = stack.pop()
+    if not isinstance(module, str) or not isinstance(attr, str):
+        raise ValueError("STACK_GLOBAL requires string operands.")
+    return module, attr
+
+
+def _apply_stack_transition(stack: list[object], opcode: pickletools.OpcodeInfo) -> None:
+    if pickletools.markobject in opcode.stack_before:
+        mark_idx = opcode.stack_before.index(pickletools.markobject)
+        min_above_mark = sum(
+            1 for item in opcode.stack_before[mark_idx + 1 :] if item is not pickletools.stackslice
+        )
+        if _pop_to_mark(stack) < min_above_mark:
+            raise ValueError(f"Pickle stack underflow for {opcode.name}.")
+        num_pop = mark_idx
+    else:
+        num_pop = len(opcode.stack_before)
+
+    if len(stack) < num_pop:
+        raise ValueError(f"Pickle stack underflow for {opcode.name}.")
+    for _ in range(num_pop):
+        if stack.pop() is _MARK:
+            raise ValueError(f"Unexpected MARK on pickle stack for {opcode.name}.")
+    for _ in opcode.stack_after:
+        stack.append(_UNKNOWN)

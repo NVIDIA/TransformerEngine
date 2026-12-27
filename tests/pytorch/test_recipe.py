@@ -38,8 +38,10 @@ from transformer_engine.common.recipe import (
     DelayedScaling,
     Float8CurrentScaling,
     Float8BlockScaling,
+    Format,
     MXFP8BlockScaling,
     NVFP4BlockScaling,
+    QParams,
     Recipe,
 )
 from transformer_engine.pytorch._extra_state import (
@@ -882,10 +884,81 @@ def test_global_free_pickled_extra_state_is_ignored(payload):
         ),
         pickle.dumps({"scale_inv_fwd": torch.ones(1), "extra_fp8_variables": {}}),
         pickle.dumps({"recipe": object(), "extra_fp8_variables": {}}),
+        # Protocol 4+ STACK_GLOBAL where both module and class strings come from memo (BINGET).
+        pickle.dumps(
+            {
+                "extra_fp8_variables": {"format": Format.HYBRID, "class_name": "DelayedScaling"},
+                "recipe": DelayedScaling(),
+            },
+            protocol=4,
+        ),
         b"not a pickle",
+        # Protocol 0 INST global resolution (standalone and under a "recipe" key).
+        b"(itransformer_engine.common.recipe\nDelayedScaling\n.",
+        b"(dVrecipe\n(itransformer_engine.common.recipe\nDelayedScaling\ns.",
+        # Opaque external references (EXT1 / PERSID) and malformed stack opcodes.
+        b"\x80\x02\x82\x01.",
+        (
+            b"\x80\x04}\x94(\x8c\x06recipe\x94\x8c transformer_engine.common.recipe\x94"
+            b"\x8c\x14Float8CurrentScaling\x94\x93\x94\x8c\x03ext\x94\x82\x01u."
+        ),
+        b"P1\n.",
+        b".",
+        b"\x80\x04K\x01\x8c\x01x\x93.",
     ],
 )
 def test_stateful_unknown_or_malformed_pickled_extra_state_requires_opt_in(payload, monkeypatch):
+    with pytest.raises(RuntimeError, match=UNSAFE_PICKLE_EXTRA_STATE_ENV):
+        should_load_extra_state_pickle(payload, "test")
+
+    monkeypatch.setenv(UNSAFE_PICKLE_EXTRA_STATE_ENV, "1")
+    assert should_load_extra_state_pickle(payload, "test")
+
+
+@pytest.mark.parametrize(
+    "recipe_obj",
+    [
+        Float8CurrentScaling(),
+        MXFP8BlockScaling(),
+        Float8BlockScaling(),
+        NVFP4BlockScaling(),
+    ],
+)
+@pytest.mark.parametrize("leading_obj", [Format.HYBRID, QParams()], ids=["Format", "QParams"])
+@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+def test_stateless_pickled_extra_state_with_memoized_recipe_module_is_ignored(
+    recipe_obj, leading_obj, protocol
+):
+    # Under pickle protocol 4+, the earlier object from transformer_engine.common.recipe
+    # memoizes the module string so STACK_GLOBAL for recipe_obj reads it via BINGET.
+    payload = pickle.dumps(
+        {"extra_fp8_variables": {"leading": leading_obj}, "recipe": recipe_obj},
+        protocol=protocol,
+    )
+    assert not should_load_extra_state_pickle(payload, "test")
+
+
+@pytest.mark.parametrize(
+    "leading_recipe",
+    [
+        Float8CurrentScaling(),
+        CustomRecipe(qfactory=_custom_recipe_qfactory),
+    ],
+    ids=["Float8CurrentScaling", "CustomRecipe"],
+)
+@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+def test_mixed_mode_delayed_scaling_pickled_extra_state_requires_opt_in(
+    leading_recipe, protocol, monkeypatch
+):
+    # Mirrors BasicOperation.get_extra_state() with distinct forward/backward recipes,
+    # where protocol 4+ memoizes the recipe module name before DelayedScaling.
+    payload = pickle.dumps(
+        {
+            "forward": {"recipe": leading_recipe, "extra_fp8_variables": {}},
+            "backward": {"recipe": DelayedScaling(), "extra_fp8_variables": {}},
+        },
+        protocol=protocol,
+    )
     with pytest.raises(RuntimeError, match=UNSAFE_PICKLE_EXTRA_STATE_ENV):
         should_load_extra_state_pickle(payload, "test")
 
