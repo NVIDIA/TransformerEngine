@@ -202,6 +202,10 @@ class FusedSGD(Optimizer):
             self._amp_stash, "fp32_from_fp16_groups"
         )
 
+        # Remember which parameters already own a momentum buffer, so a rejected
+        # step can drop the buffers it created and leave first_run intact.
+        had_momentum = {p for p, state in self.state.items() if "momentum_buffer" in state}
+
         for gid, group in enumerate(self.param_groups):
             weight_decay = group["weight_decay"]
             momentum = group["momentum"]
@@ -215,9 +219,6 @@ class FusedSGD(Optimizer):
             # 3. fp16, fp32, fp32, Yes
 
             first_runs = [True, True]
-            # Remember which parameters already own a momentum buffer, so a rejected
-            # step can drop the buffers it created and leave first_run intact.
-            had_momentum = {p for p, state in self.state.items() if "momentum_buffer" in state}
 
             # I think a bit of code divergence in exchange for naming clarity is worthwhile
             if explicit_master_params:
