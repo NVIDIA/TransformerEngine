@@ -140,6 +140,162 @@ class TestFloat8BlockwiseTensor:
 
         assert tensor._rowwise_data is original_data
 
+    @staticmethod
+    def _make_2d_fsdp_shard(
+        shape: Tuple[int, int],
+        *,
+        rowwise: bool,
+        columnwise: bool,
+    ) -> Float8BlockwiseQTensor:
+        quantizer = Float8BlockQuantizer(
+            fp8_dtype=DType.kFloat8E4M3,
+            rowwise=rowwise,
+            columnwise=columnwise,
+            block_scaling_dim=2,
+        )
+        row_data = (
+            torch.randint(1, 120, shape, device="cuda", dtype=torch.uint8) if rowwise else None
+        )
+        row_scale = (
+            torch.rand(
+                quantizer.get_scale_shape(shape, columnwise=False),
+                device="cuda",
+                dtype=torch.float32,
+            )
+            if rowwise
+            else None
+        )
+        col_data = (
+            torch.randint(
+                1,
+                120,
+                quantizer.get_columnwise_shape(shape),
+                device="cuda",
+                dtype=torch.uint8,
+            )
+            if columnwise
+            else None
+        )
+        col_scale = (
+            torch.rand(
+                quantizer.get_scale_shape(shape, columnwise=True),
+                device="cuda",
+                dtype=torch.float32,
+            )
+            if columnwise
+            else None
+        )
+        return Float8BlockwiseQTensor(
+            shape=shape,
+            dtype=torch.bfloat16,
+            rowwise_data=row_data,
+            rowwise_scale_inv=row_scale,
+            columnwise_data=col_data,
+            columnwise_scale_inv=col_scale,
+            fp8_dtype=DType.kFloat8E4M3,
+            is_2D_scaled=True,
+            quantizer=quantizer,
+            device="cuda",
+        )
+
+    def test_fsdp_extract_and_assign_both_directions(self):
+        """Extract and assign both rowwise and columnwise 2D blockwise buffers."""
+        shard0 = self._make_2d_fsdp_shard((128, 384), rowwise=True, columnwise=True)
+        shard1 = self._make_2d_fsdp_shard((128, 384), rowwise=True, columnwise=True)
+
+        bufs0, meta0 = shard0.fsdp_extract_buffers()
+        bufs1, meta1 = shard1.fsdp_extract_buffers()
+
+        expected_fields = (
+            "_rowwise_data",
+            "_rowwise_scale_inv",
+            "_columnwise_data",
+            "_columnwise_scale_inv",
+        )
+        assert meta0 == {"direction": "both", "field_names": expected_fields}
+        assert meta1 == meta0
+        assert len(bufs0) == len(expected_fields) == 4
+        assert tuple(b.shape for b in bufs0) == ((128, 384), (1, 3), (128, 384), (1, 3))
+
+        gathered = tuple(torch.cat([b0, b1], dim=0) for b0, b1 in zip(bufs0, bufs1))
+        rebuilt = Float8BlockwiseQTensor.make_like(shard0, shape=(256, 384))
+        rebuilt.fsdp_assign_gathered(gathered, meta0)
+
+        expected_row_data = torch.cat([shard0._rowwise_data, shard1._rowwise_data], dim=0)
+        expected_row_scale = torch.cat(
+            [shard0._rowwise_scale_inv[:, :3], shard1._rowwise_scale_inv[:, :3]], dim=0
+        )
+        expected_col_data = torch.cat([shard0._columnwise_data, shard1._columnwise_data], dim=1)
+        expected_col_scale = torch.cat(
+            [shard0._columnwise_scale_inv[:, :1], shard1._columnwise_scale_inv[:, :1]], dim=1
+        )
+
+        assert rebuilt._rowwise_data.shape == (256, 384)
+        assert torch.equal(rebuilt._rowwise_data, expected_row_data)
+        assert rebuilt._rowwise_scale_inv.shape == (2, 4)
+        assert torch.equal(rebuilt._rowwise_scale_inv[:, :3], expected_row_scale)
+
+        assert rebuilt._columnwise_data.shape == (384, 256)
+        assert torch.equal(rebuilt._columnwise_data, expected_col_data)
+        assert rebuilt._columnwise_scale_inv.shape == (3, 4)
+        assert torch.equal(rebuilt._columnwise_scale_inv[:, :2], expected_col_scale)
+
+    @pytest.mark.parametrize("rowwise,columnwise", [(True, False), (False, True)])
+    def test_fsdp_extract_and_assign_single_direction(self, rowwise: bool, columnwise: bool):
+        """Preserve single-direction rowwise-only and columnwise-only FSDP2 round-trips."""
+        shard0 = self._make_2d_fsdp_shard((128, 384), rowwise=rowwise, columnwise=columnwise)
+        shard1 = self._make_2d_fsdp_shard((128, 384), rowwise=rowwise, columnwise=columnwise)
+
+        bufs0, meta0 = shard0.fsdp_extract_buffers()
+        bufs1, _ = shard1.fsdp_extract_buffers()
+
+        assert meta0["direction"] == ("rowwise" if rowwise else "columnwise")
+        assert len(bufs0) == len(meta0["field_names"]) == 2
+
+        gathered = tuple(torch.cat([b0, b1], dim=0) for b0, b1 in zip(bufs0, bufs1))
+        rebuilt = Float8BlockwiseQTensor.make_like(shard0, shape=(256, 384))
+        rebuilt.fsdp_assign_gathered(gathered, meta0)
+
+        if rowwise:
+            assert rebuilt._rowwise_data.shape == (256, 384)
+            assert torch.equal(
+                rebuilt._rowwise_data,
+                torch.cat([shard0._rowwise_data, shard1._rowwise_data], dim=0),
+            )
+            assert rebuilt._rowwise_scale_inv.shape == (2, 4)
+            assert rebuilt._columnwise_data is None
+        else:
+            assert rebuilt._columnwise_data.shape == (384, 256)
+            assert torch.equal(
+                rebuilt._columnwise_data,
+                torch.cat([shard0._columnwise_data, shard1._columnwise_data], dim=1),
+            )
+            assert rebuilt._columnwise_scale_inv.shape == (3, 4)
+            assert rebuilt._rowwise_data is None
+
+    def test_fsdp_assign_gathered_both_is_atomic_on_invalid_columnwise_scale(self):
+        """Reject invalid columnwise scale without partially mutating rowwise buffers."""
+        tensor = self._make_2d_fsdp_shard((128, 384), rowwise=True, columnwise=True)
+        orig_row_data = tensor._rowwise_data
+        orig_row_scale = tensor._rowwise_scale_inv
+        orig_col_data = tensor._columnwise_data
+        orig_col_scale = tensor._columnwise_scale_inv
+
+        valid_data = torch.zeros((256, 384), device="cuda", dtype=torch.uint8)
+        valid_row_scale = torch.ones((2, 3), device="cuda", dtype=torch.float32)
+        invalid_col_scale = torch.ones((3, 3), device="cuda", dtype=torch.float32)
+
+        with pytest.raises(RuntimeError, match="gathered scale geometry"):
+            tensor.fsdp_assign_gathered(
+                (valid_data, valid_row_scale, valid_data, invalid_col_scale),
+                {"direction": "both"},
+            )
+
+        assert tensor._rowwise_data is orig_row_data
+        assert tensor._rowwise_scale_inv is orig_row_scale
+        assert tensor._columnwise_data is orig_col_data
+        assert tensor._columnwise_scale_inv is orig_col_scale
+
     def _test_quantize_dequantize(
         self,
         quantizer: Float8BlockQuantizer,
