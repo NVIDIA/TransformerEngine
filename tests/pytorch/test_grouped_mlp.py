@@ -5842,8 +5842,8 @@ class TestGroupedMLPBf16FusedOp:
             grouped_mlp_module, "is_distributed_weight", lambda w: w is ops[0].weight
         )
         with pytest.raises(RuntimeError, match="single_grouped_weight=False"):
-            grouped_mlp_module._bf16_materialize_distributed(ops[0], for_backward=False)
-        assert grouped_mlp_module._bf16_materialize_distributed(ops[2], for_backward=False) is None
+            grouped_mlp_module._bf16_materialize_weights(ops[0], for_backward=False)
+        assert grouped_mlp_module._bf16_materialize_weights(ops[2], for_backward=False) is None
 
     def test_distributed_weight_dispatch(self) -> None:
         """Every GEMM uses gathered weights and wgrads are finalized into main_grad.
@@ -5888,6 +5888,81 @@ class TestGroupedMLPBf16FusedOp:
                 torch.testing.assert_close(
                     shard.main_grad.bfloat16(), ref_grad[: shard.shape[0]], rtol=0, atol=0
                 )
+
+    @pytest.mark.parametrize("quantization", ("mxfp8", "nvfp4"))
+    def test_quantized_weights(self, quantization: str) -> None:
+        """Quantized per-expert weights run outside their recipe, as in a BF16 evaluation.
+
+        They have no BF16 storage, so the fused op dequantizes them for its GEMMs. The
+        output and dgrad match the fused op on BF16 weights holding the dequantized values,
+        and a CUDA graph replay reads weights updated in place after the capture.
+        """
+        self._skip_unless_bf16_fusion()
+        maybe_skip_quantization(quantization, device="cuda")
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+        torch.manual_seed(0)
+        num_groups = 3
+        with te.quantized_model_init(enabled=True, recipe=make_recipe(quantization)):
+            ops = _bf16_mlp_ops(num_groups=num_groups, in_features=128, ffn_hidden=128)
+        ref_ops = _bf16_mlp_ops(num_groups=num_groups, in_features=128, ffn_hidden=128)
+
+        def sync_reference_weights() -> None:
+            with torch.no_grad():
+                for fc, ref_fc in ((ops[0], ref_ops[0]), (ops[2], ref_ops[2])):
+                    for idx in range(num_groups):
+                        weight = getattr(fc, f"weight{idx}")
+                        assert is_quantized_tensor(weight)
+                        getattr(ref_fc, f"weight{idx}").copy_(
+                            weight.dequantize(dtype=torch.bfloat16)
+                        )
+
+        sync_reference_weights()
+        # Evaluation freezes the weights; the inputs still take gradients through dgrad.
+        for op in (*ops, *ref_ops):
+            for param in op.parameters():
+                param.requires_grad_(False)
+        model, ref_model = te.ops.Sequential(*ops), te.ops.Sequential(*ref_ops)
+        split_sizes, x0, probs0 = _bf16_mlp_inputs(ops, num_groups)
+        dy = torch.randn(x0.shape[0], ops[2].out_features, dtype=torch.bfloat16, device="cuda")
+
+        outs = []
+        for m in (model, ref_model):
+            x = x0.clone().requires_grad_(True)
+            probs = probs0.clone().requires_grad_(True)
+            y = m(x, split_sizes, probs, split_sizes)
+            y.backward(dy)
+            assert isinstance(m._module_groups[0]._forward_ops[0][0], fused_cls)
+            outs.append((y, x.grad, probs.grad))
+        (y, dx, dprobs), (y_ref, dx_ref, dprobs_ref) = outs
+        torch.testing.assert_close(y, y_ref, rtol=0, atol=0)
+        torch.testing.assert_close(dx, dx_ref, rtol=0, atol=0)
+        # dprob is reduced with atomics.
+        torch.testing.assert_close(dprobs, dprobs_ref, **dtype_tols(torch.bfloat16))
+
+        # Evaluation forward in a CUDA graph: the dequantized copies live in the graph's
+        # pool, and a replay must read the quantized weights' current values.
+        static_x = x0.clone()
+        side_stream = torch.cuda.Stream()
+        side_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side_stream), torch.no_grad():
+            for _ in range(2):
+                model(static_x, split_sizes, probs0, split_sizes)
+        torch.cuda.current_stream().wait_stream(side_stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.no_grad(), torch.cuda.graph(graph):
+            static_y = model(static_x, split_sizes, probs0, split_sizes)
+        with torch.no_grad():
+            for fc in (ops[0], ops[2]):
+                for idx in range(num_groups):
+                    weight = getattr(fc, f"weight{idx}")
+                    weight.quantize_(torch.randn_like(weight.dequantize(dtype=torch.bfloat16)))
+            static_x.copy_(torch.randn_like(static_x))
+        sync_reference_weights()
+        graph.replay()
+        with torch.no_grad():
+            y_ref = ref_model(static_x, split_sizes, probs0, split_sizes)
+        assert not torch.equal(y_ref, y)
+        torch.testing.assert_close(static_y, y_ref, rtol=0, atol=0)
 
     @pytest.mark.parametrize(
         "fc1_scale_bias,fc2_scale_bias,should_fuse",
