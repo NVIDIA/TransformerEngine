@@ -2029,6 +2029,47 @@ def test_te_modules_compile(module, fp8_recipe, compile_mode):
     _run_module_compile_test(model, fp8_recipe, compile_mode, 64)
 
 
+@pytest.mark.skipif(not _opaque_available, reason="torch opaque object API not available")
+@pytest.mark.parametrize("compile_mode", _compile_modes)
+@pytest.mark.parametrize(
+    "fp8_recipe",
+    [
+        pytest.param(None, id="bf16"),
+        *(
+            [
+                pytest.param(
+                    recipe.Float8CurrentScaling(backward_override="high_precision"),
+                    id="fp8-bwd-high-precision",
+                ),
+                pytest.param(
+                    recipe.Float8CurrentScaling(backward_override="dequantized"),
+                    id="fp8-bwd-dequantized",
+                ),
+            ]
+            if fp8_available
+            else []
+        ),
+    ],
+)
+@pytest.mark.parametrize("module", _LINEAR_MODULES)
+def test_te_modules_compile_frozen_weight_trainable_bias(module, fp8_recipe, compile_mode):
+    """Compiled modules return bias gradients matching eager when GEMM weights are frozen."""
+    if module == "LayerNormMLP" and getattr(fp8_recipe, "backward_override", None) is not None:
+        pytest.skip("LayerNormMLP does not support backward_override, including in eager mode")
+    model = _make_module(module)
+    trainable_biases = []
+    for pname, param in model.named_parameters():
+        if pname.startswith("layer_norm"):
+            continue
+        if pname.endswith("weight"):
+            param.requires_grad_(False)
+        else:
+            trainable_biases.append(pname)
+    _run_module_compile_test(model, fp8_recipe, compile_mode, 64)
+    for pname in trainable_biases:
+        assert getattr(model, pname).grad is not None, f"{module}.{pname}.grad should not be None"
+
+
 _non_2d_cases = [
     pytest.param((64,), None, id="rank1-bf16"),
     pytest.param((2, 4, 4, 64), None, id="rank4-bf16"),
