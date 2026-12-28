@@ -2854,6 +2854,59 @@ def test_dpa_alibi_slopes(dtype, model_configs, model):
     test_dot_product_attention(dtype, model_configs, model, False, None, False, False)
 
 
+def _new_alibi_cache():
+    """An ALiBi cache as DotProductAttention flags it for a new key"""
+    return {
+        "_num_heads": None,
+        "_alibi_slopes": None,
+        "_max_seqlen_q": None,
+        "_max_seqlen_kv": None,
+        "_bottom_right_alignment": True,
+        "_alibi_bias": None,
+        "_alibi_slopes_require_update": True,
+        "_alibi_bias_require_update": True,
+    }
+
+
+def test_alibi_bias_cache_with_padding():
+    """Test that a cached ALiBi bias follows the per-sequence lengths
+
+    The cache key holds the head count, the maximum sequence lengths and the diagonal alignment,
+    not the lengths. KV-cache decoding keeps the key fixed while the lengths grow, so every call
+    below reuses the same key.
+    """
+    num_heads, max_seqlen_q, max_seqlen_kv = 8, 1, 64
+    cache = _new_alibi_cache()
+    calls = [
+        ([1, 1], [6, 13]),  # decode step
+        ([1, 1], [7, 14]),  # next decode step, longer sequences
+        ([1], [20]),  # smaller batch
+        (None, None),  # no padding mask
+        ([1, 1], [8, 15]),
+    ]
+    for seqlens_q, seqlens_kv in calls:
+        if seqlens_q is not None:
+            seqlens_q = torch.tensor(seqlens_q, dtype=torch.int32, device="cuda")
+            seqlens_kv = torch.tensor(seqlens_kv, dtype=torch.int32, device="cuda")
+        _, bias = dpa_utils.get_alibi(
+            cache,
+            num_heads,
+            max_seqlen_q,
+            max_seqlen_kv,
+            actual_seqlens_q=seqlens_q,
+            actual_seqlens_kv=seqlens_kv,
+        )
+        _, expected = dpa_utils.get_alibi(
+            _new_alibi_cache(),
+            num_heads,
+            max_seqlen_q,
+            max_seqlen_kv,
+            actual_seqlens_q=seqlens_q,
+            actual_seqlens_kv=seqlens_kv,
+        )
+        torch.testing.assert_close(bias, expected, rtol=0, atol=0)
+
+
 qkv_layouts = [
     "sb3hd",
     "sbh3d",
