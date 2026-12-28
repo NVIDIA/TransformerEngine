@@ -77,7 +77,7 @@ __global__ void __launch_bounds__(512)
   float final_scale = static_cast<float>(scale) * amax * factor_inv;
 #pragma unroll
   for (int i = 0; i < 4; i++) {
-    float4 current = static_cast<float4>(value.small_vec[i]);
+    const float4 current = ptx::decode_fp4x4(value.small_vec[i].__x);
     OVec out;
     out.data.elt[0] = static_cast<OType>(current.x * final_scale);
     out.data.elt[1] = static_cast<OType>(current.y * final_scale);
