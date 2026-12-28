@@ -20,7 +20,7 @@ from transformer_engine.common.CuTeDSL.utils import (
     pack_u32x2,
     rcp_rn_f32,
 )
-from transformer_engine.common.CuTeDSL.utils_nvfp4 import (
+from transformer_engine.common.CuTeDSL.utils_fp4 import (
     block_scale_code,
     coefficient_of,
     compute_global_encode_sf,

@@ -28,6 +28,12 @@ from transformer_engine.common.CuTeDSL.cast.mxfp8.requantize_mxfp8 import (
 from transformer_engine.common.CuTeDSL.cast.nvfp4.quantize_nvfp4_common import (
     get_nvfp4_quantization_function,
 )
+from transformer_engine.common.CuTeDSL.cast.nvfp4.group_quantize_nvfp4_row_scaled_common import (
+    get_nvfp4_row_scaled_group_quantize_graph_safe_function,
+)
+from transformer_engine.common.CuTeDSL.cast.nvfp4.group_amax_nvfp4_row_scaled import (
+    get_nvfp4_row_scaled_group_amax_graph_safe_function,
+)
 
 logger = logging.getLogger("transformer_engine.cutedsl")
 
@@ -67,6 +73,8 @@ def _register_core_backends() -> bool:
             get_mxfp8_dequantization_function,
             get_mxfp8_requantization_function,
             get_nvfp4_quantization_function,
+            get_nvfp4_row_scaled_group_quantize_graph_safe_function,
+            get_nvfp4_row_scaled_group_amax_graph_safe_function,
         ):
             tvm_ffi.register_global_func(entrypoint.__name__, entrypoint, override=True)
     except Exception as e:  # pylint: disable=broad-exception-caught

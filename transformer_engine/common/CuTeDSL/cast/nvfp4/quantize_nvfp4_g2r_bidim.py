@@ -25,7 +25,7 @@ from transformer_engine.common.CuTeDSL.utils import (
 from transformer_engine.common.CuTeDSL.utils_fp8 import (
     cvt_f32_to_fp8e4m3_code,
 )
-from transformer_engine.common.CuTeDSL.utils_nvfp4 import (
+from transformer_engine.common.CuTeDSL.utils_fp4 import (
     block_scale_code,
     coefficient_of,
     compute_global_encode_sf,
