@@ -218,6 +218,48 @@ def run_worker():
 
 
 @pytest.mark.skipif(not is_mxfp8_available(), reason="MXFP8 is not supported")
+def test_mxfp8_triton_master_cast_rejects_bad_shards() -> None:
+    """Bad shard bounds or undersized output buffers raise before any kernel launch."""
+    quantizer = MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    weight = quantizer.make_empty((32, 32), dtype=torch.bfloat16, device="cuda")
+    quantizer.update_quantized(torch.zeros(32, 32, dtype=torch.bfloat16, device="cuda"), weight)
+
+    def _call(master, start_offset, fragment=None, fsdp=False):
+        mxfp8_master_weights._cache.clear()
+        with pytest.raises(ValueError):
+            mxfp8_master_weights.cast_master_weights_to_mxfp8(
+                [(weight, master, start_offset, fragment)],
+                group=None,
+                use_fsdp_shard_model_weights=fsdp,
+                gemm_swizzled_scales=[False],
+            )
+        assert len(mxfp8_master_weights._cache) == 0
+
+    # Master shard exceeds the 32x32 (1024-element) weight from offset 0 or a non-zero offset.
+    _call(torch.randn(1025, device="cuda"), 0)
+    _call(torch.randn(513, device="cuda"), 512)
+    _call(torch.randn(32, device="cuda"), -1)
+
+    # Undersized, oversized, or missing FSDP output fragments.
+    shard = torch.randn(512, device="cuda")
+    ok_buf = torch.empty(512, dtype=torch.uint8, device="cuda")
+    short_buf = torch.empty(511, dtype=torch.uint8, device="cuda")
+    long_buf = torch.empty(513, dtype=torch.uint8, device="cuda")
+    _call(shard, 0, fragment=(short_buf, ok_buf), fsdp=True)
+    _call(shard, 0, fragment=(ok_buf, short_buf), fsdp=True)
+    _call(shard, 0, fragment=(long_buf, ok_buf), fsdp=True)
+    _call(shard, 0, fragment=None, fsdp=True)
+
+    # Undersized non-FSDP quantized data buffer on the model weight itself.
+    orig_colwise = weight._columnwise_data
+    try:
+        weight._columnwise_data = torch.empty(512, dtype=torch.uint8, device="cuda")
+        _call(torch.randn(1024, device="cuda"), 0)
+    finally:
+        weight._columnwise_data = orig_colwise
+
+
+@pytest.mark.skipif(not is_mxfp8_available(), reason="MXFP8 is not supported")
 @pytest.mark.parametrize("world_size", [1, 2, 4])
 def test_mxfp8_triton_master_cast(world_size: int) -> None:
     if torch.cuda.device_count() < world_size:

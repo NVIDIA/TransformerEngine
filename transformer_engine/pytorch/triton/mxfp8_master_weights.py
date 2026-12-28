@@ -194,13 +194,24 @@ def _tl_dtype(dtype: torch.dtype):
     ]
 
 
-def _fragments(model_weight, start_offset, fragment, use_fsdp_shard_model_weights):
+def _fragments(model_weight, start_offset, numel, fragment, use_fsdp_shard_model_weights):
     has_col = model_weight._columnwise_scale_inv is not None
     if use_fsdp_shard_model_weights:
-        return fragment[0], (fragment[1] if has_col else None)
+        if fragment is None or len(fragment) < (2 if has_col else 1):
+            raise ValueError("FSDP shard model weight fragment is missing required output buffers")
+        rf = fragment[0]
+        cf = fragment[1] if has_col else None
+        if rf is None or (has_col and cf is None):
+            raise ValueError("FSDP shard model weight fragment contains None output buffer")
+        return rf, cf
+    rowwise_data = model_weight._rowwise_data
+    colwise_data = model_weight._columnwise_data if has_col else None
+    if rowwise_data is None or (has_col and colwise_data is None):
+        raise ValueError("Model weight is missing quantized data buffers")
+    end_offset = start_offset + numel
     return (
-        model_weight._rowwise_data.reshape(-1)[start_offset:],
-        model_weight._columnwise_data.reshape(-1)[start_offset:] if has_col else None,
+        rowwise_data.reshape(-1)[start_offset:end_offset],
+        colwise_data.reshape(-1)[start_offset:end_offset] if has_col else None,
     )
 
 
@@ -219,23 +230,58 @@ def _supported(params, use_fsdp_shard_model_weights) -> Optional[tuple]:
         rsi, csi = model_weight._rowwise_scale_inv, model_weight._columnwise_scale_inv
         if rsi is None or rsi.dim() != 2 or (csi is not None and csi.dim() != 2):
             return None
+        if rsi.dtype != torch.uint8 or not rsi.is_contiguous():
+            return None
+        if csi is not None and (csi.dtype != torch.uint8 or not csi.is_contiguous()):
+            return None
         h, w = model_weight.shape
         if h % 32 or w % 32:
             return None
+        if rsi.shape[0] < h or rsi.shape[1] < w // 32 or rsi.shape[0] % 128 or rsi.shape[1] % 4:
+            raise ValueError(
+                f"Invalid rowwise scale_inv shape {tuple(rsi.shape)} for weight shape {(h, w)}"
+            )
+        if csi is not None and (
+            csi.shape[0] < h // 32 or csi.shape[1] < w or csi.shape[0] % 4 or csi.shape[1] % 128
+        ):
+            raise ValueError(
+                f"Invalid columnwise scale_inv shape {tuple(csi.shape)} for weight shape {(h, w)}"
+            )
         entry = [rsi.data_ptr(), tuple(rsi.shape), h, w]
         if csi is not None:
             entry += [csi.data_ptr(), tuple(csi.shape)]
-        if master_weight is not None and master_weight.numel() > 0:
-            if in_dtype is None:
-                in_dtype = master_weight.dtype
-            if master_weight.dtype != in_dtype or not master_weight.is_contiguous():
-                return None
-            rf, cf = _fragments(model_weight, start_offset, fragment, use_fsdp_shard_model_weights)
-            if not rf.is_contiguous() or (cf is not None and not cf.is_contiguous()):
-                return None
-            entry += [master_weight.data_ptr(), master_weight.numel(), start_offset, rf.data_ptr()]
-            if cf is not None:
-                entry.append(cf.data_ptr())
+        if master_weight is not None:
+            n = master_weight.numel()
+            if start_offset < 0 or start_offset + n > h * w:
+                raise ValueError(
+                    f"Shard [{start_offset}, {start_offset + n}) is out of bounds for "
+                    f"weight shape {(h, w)}"
+                )
+            if n > 0:
+                rf, cf = _fragments(
+                    model_weight, start_offset, n, fragment, use_fsdp_shard_model_weights
+                )
+                if rf.numel() != n:
+                    raise ValueError(
+                        f"Rowwise output size {rf.numel()} does not match shard size {n}"
+                    )
+                if cf is not None and cf.numel() != n:
+                    raise ValueError(
+                        f"Columnwise output size {cf.numel()} does not match shard size {n}"
+                    )
+                if rf.dtype not in (torch.uint8, torch.float8_e4m3fn) or (
+                    cf is not None and cf.dtype not in (torch.uint8, torch.float8_e4m3fn)
+                ):
+                    raise ValueError("MXFP8 output buffers must have uint8 or float8_e4m3fn dtype")
+                if in_dtype is None:
+                    in_dtype = master_weight.dtype
+                if master_weight.dtype != in_dtype or not master_weight.is_contiguous():
+                    return None
+                if not rf.is_contiguous() or (cf is not None and not cf.is_contiguous()):
+                    return None
+                entry += [master_weight.data_ptr(), n, start_offset, rf.data_ptr()]
+                if cf is not None:
+                    entry.append(cf.data_ptr())
         key.append(tuple(entry))
     if in_dtype not in (None, torch.float32, torch.bfloat16, torch.float16):
         return None
@@ -296,7 +342,13 @@ def _build_state(params, use_fsdp_shard_model_weights, gemm_swizzled_scales, blo
         if master_weight is None or master_weight.numel() == 0:
             continue
         w = model_weight.shape[1]
-        rf, cf = _fragments(model_weight, start_offset, fragment, use_fsdp_shard_model_weights)
+        rf, cf = _fragments(
+            model_weight,
+            start_offset,
+            master_weight.numel(),
+            fragment,
+            use_fsdp_shard_model_weights,
+        )
         has_col = cf is not None
         t = len(cols["in_ptrs"])
         end = start_offset + master_weight.numel()
