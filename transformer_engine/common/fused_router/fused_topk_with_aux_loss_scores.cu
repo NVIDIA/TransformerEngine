@@ -594,8 +594,8 @@ void fused_topk_with_aux_loss_scores_backward(const Tensor &logits, const Tensor
 }  // namespace fused_router
 }  // namespace transformer_engine
 
-int nvte_fused_topk_with_aux_loss_scores_is_supported(int num_experts, int topk, int num_groups,
-                                                      int group_topk, int score_function) {
+bool nvte_fused_topk_with_aux_loss_scores_is_supported(int num_experts, int topk, int num_groups,
+                                                       int group_topk, int score_function) {
   using namespace transformer_engine::fused_router;
   const bool supported =
       separate_topk_is_naive(topk) &&

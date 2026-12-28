@@ -467,19 +467,29 @@ def _load_tvm_ffi_library() -> bool:
         return False
 
 
+_EP_GEMM_BACKENDS_REGISTERED = False
+
+
+def ep_gemm_backends_registered() -> bool:
+    """Whether the EP grouped GEMM CuTeDSL backends were registered at import."""
+    return _EP_GEMM_BACKENDS_REGISTERED
+
+
 @functools.lru_cache(maxsize=None)
 def _register_cutedsl_backends() -> bool:
     """
     Attempt to register CuTeDSL backends for on-demand compilation via TVM-FFI.
-    Returns True if the CuTeDSL backends are successfully registered.
-    Otherwise, return False. In this case C++ will fail to retrieve CuTeDSL kernels via TVM-FFI,
-    and skip dispatching to CuTeDSL kernels, falling back to the default TE CUDA C++ kernels.
+    Returns True if the general quantization backends registered; the EP grouped GEMM backends are
+    tracked separately via ep_gemm_backends_registered(). On False, C++ fails to retrieve CuTeDSL
+    kernels via TVM-FFI and falls back to the default TE CUDA C++ kernels.
     """
     try:
         from transformer_engine.common import CuTeDSL
 
-        CuTeDSL.register_cutedsl_backends()
-        return True
+        core_registered, ep_registered = CuTeDSL.register_cutedsl_backends()
+        global _EP_GEMM_BACKENDS_REGISTERED  # pylint: disable=global-statement
+        _EP_GEMM_BACKENDS_REGISTERED = ep_registered
+        return core_registered
     except Exception as e:  # pylint: disable=broad-exception-caught
         logging.warning(
             "Failed to register CuTeDSL backends: %s. Will fall back to default TE CUDA C++"
@@ -493,6 +503,17 @@ def _register_cutedsl_backends() -> bool:
 def _load_core_library():
     """Load shared library with Transformer Engine C extensions"""
     return ctypes.CDLL(_get_shared_object_file("core"), mode=ctypes.RTLD_GLOBAL | os.RTLD_LAZY)
+
+
+@functools.lru_cache(maxsize=None)
+def _cudnn_frontend_at_least(minimum: str) -> bool:
+    """Whether nvidia-cudnn-frontend is installed at version ``minimum`` or newer."""
+    from packaging.version import Version  # pylint: disable=import-outside-toplevel
+
+    try:
+        return Version(version("nvidia-cudnn-frontend")) >= Version(minimum)
+    except PackageNotFoundError:
+        return False
 
 
 if "NVTE_PROJECT_BUILDING" not in os.environ or bool(int(os.getenv("NVTE_RELEASE_BUILD", "0"))):

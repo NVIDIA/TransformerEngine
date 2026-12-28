@@ -36,6 +36,7 @@ with mesh, global_shard_guard(mesh_resource):
         recv_capacity_per_rank=recv_capacity_per_rank,
         hidden_dim=x.shape[-1],
         max_token_dtype=x.dtype,
+        num_topk=top_k,
     )
 record_ep_bootstrap_signature_for_moe(
     num_experts=num_experts,

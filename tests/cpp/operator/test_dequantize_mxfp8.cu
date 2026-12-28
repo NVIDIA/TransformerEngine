@@ -280,7 +280,7 @@ void performTest_quantize_then_dequantize(const size_t rows,
     const size_t copy_size = sizeof(InputType) * rows * cols;
     cudaMemcpy(input_cpu.get(), input.rowwise_dptr(), copy_size, cudaMemcpyDeviceToHost);
 
-    nvte_quantize(input.data(), quantized.data(), 0);
+    nvte_quantize(input.data(), quantized.data(), nullptr, 0);
     cudaDeviceSynchronize();
 
     const size_t copy_size_quantized = sizeof(IntermediateType) * rows * cols;

@@ -192,6 +192,54 @@ def nvfp4_1d_weight_factory(
     return nvfp4_factory(role)
 
 
+def nvfp4_ue5m3_tensor_scaled_grad_factory(
+    role: Optional[QuantizerRole],
+):
+    """Quantizer factory: NVFP4 with UE5M3 block scales, single-level scaling for weights and
+    activations, and two-level scaling for gradients.
+
+    Base NVFP4 recipe (:func:`nvfp4_factory`) with every block scale stored as
+    UE5M3 instead of E4M3, and the per-tensor FP32 (second-level) scale
+    removed for weights and activations:
+
+        * ``linear`` / ``grouped_linear`` ``input`` -> 1D NVFP4, RHT,
+          single-level UE5M3 scales
+        * ``linear`` / ``grouped_linear`` ``weight`` -> 2D (16x16) NVFP4,
+          single-level UE5M3 scales
+        * everything else, including ``grad_output`` -> 1D NVFP4, RHT,
+          two-level scaling (UE5M3 block scales and an FP32 per-tensor scale);
+          gradients also use stochastic rounding
+
+    UE5M3 spans 33.8 binades versus 17.8 for E4M3, which is enough range for
+    weights and activations without a per-tensor scale. Without that scale,
+    quantization needs no global amax reduction and can be fused into the
+    producer kernel. Gradients have a much wider dynamic range and would mostly
+    flush to zero with single-level scaling, so they keep the per-tensor scale.
+
+    UE5M3 scales require a Rubin GPU (compute capability 10.7), CUDA 13.4+,
+    and cuBLAS 13.11+; see
+    :func:`transformer_engine.pytorch.is_fp8_ue5m3_available`.
+    """
+    from transformer_engine.pytorch.tensor.nvfp4_tensor import NVFP4Quantizer
+
+    is_linear = role is not None and role.module_type in ("linear", "grouped_linear")
+    is_weight = is_linear and role.tensor_type == "weight"
+    is_input = is_linear and role.tensor_type == "input"
+    is_grad = is_linear and role.tensor_type == "grad_output"
+
+    with_rht = not is_weight
+    return NVFP4Quantizer(
+        fp4_dtype=DType.kFloat4E2M1,
+        scale_dtype=DType.kFloat8UE5M3,
+        with_rht=with_rht,
+        with_post_rht_amax=with_rht,
+        with_2d_quantization=is_weight,
+        stochastic_rounding=is_grad,
+        with_random_sign_mask=True,
+        disable_second_level_scale=is_weight or is_input,
+    )
+
+
 # -----------------------------------------------------------------------------
 # RL-Oriented Recipes
 # -----------------------------------------------------------------------------

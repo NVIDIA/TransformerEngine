@@ -5,7 +5,6 @@
  ************************************************************************/
 
 #include <cuda_runtime.h>
-#include <transformer_engine/cast_transpose_noop.h>
 #include <transformer_engine/transpose.h>
 
 #include <algorithm>

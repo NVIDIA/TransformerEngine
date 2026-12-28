@@ -284,7 +284,8 @@ TEST(PartialCast, Nvfp4FusedScalePaddedWidth) {
                                              block, kNVTEFloat8E4M3, nullptr);
     } else {
       nvte_nvfp4_fused_scale(block_amax.data(), global_amax.data(), scales.data(),
-                             output_amax.data(), tile_rows, tile_cols, h, block, nullptr);
+                             output_amax.data(), tile_rows, tile_cols, h, block, kNVTEFloat8E4M3,
+                             nullptr);
     }
     TensorWrapper output_cu;
     output_cu.set_rowwise_data(output.rowwise_dptr(), DType::kFloat4E2M1,

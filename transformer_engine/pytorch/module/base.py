@@ -3,6 +3,7 @@
 # See LICENSE for license information.
 
 """Base modules and utilities for TransformerEngine PyTorch API"""
+
 import functools
 import io
 import math
@@ -57,12 +58,13 @@ from ..tensor.nvfp4_tensor import NVFP4Quantizer
 from ..tensor.float8_blockwise_tensor import Float8BlockQuantizer
 from ..tensor.hybrid_tensor import HybridQuantizer
 from ..tensor.identity_tensor import IdentityQuantizer
-from ..tensor.utils import is_custom
+from ..tensor.utils import is_custom, get_quantized_weight_workspaces
 from ..tensor.storage.float8_tensor_storage import Float8TensorStorage
 from ..tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
 from ..tensor.storage.mxfp4_tensor_storage import MXFP4TensorStorage
 from ..tensor.storage.nvfp4_tensor_storage import NVFP4TensorStorage
 from ..tensor.storage.hybrid_tensor_storage import HybridQuantizedTensorStorage
+from ..tensor.storage.grouped_tensor_storage import GroupedTensorStorage
 from ..utils import (
     is_non_tn_fp8_gemm_supported,
     torch_get_autocast_gpu_dtype,
@@ -964,6 +966,14 @@ def _is_weight_workspace_valid(
             return False
         if quantizer.columnwise_usage and workspace._columnwise_storage is None:
             return False
+    elif isinstance(workspace, QuantizedTensorStorage) and is_custom(workspace):
+        # A custom storage reports the directions it holds; a cached entry whose
+        # rowwise data was released after a previous forward must be rebuilt.
+        usages = workspace.get_usages()
+        if quantizer.rowwise_usage and not usages["rowwise"]:
+            return False
+        if quantizer.columnwise_usage and not usages["columnwise"]:
+            return False
     if isinstance(workspace, DebugQuantizedTensor) != isinstance(quantizer, DebugQuantizer):
         return False
     return True
@@ -980,12 +990,15 @@ def quantize_weight(
     workspace_dtype: Optional[torch.dtype] = None,
     cache: bool = False,
 ) -> Tuple[QuantizedTensorStorage, Optional[QuantizedTensorStorage]]:
-    """Quantize a weight tensor, optionally reusing a cached workspace.
+    """Prepare a weight tensor for GEMM, optionally reusing a cached workspace.
+
+    Convert the weight into a GEMM-compatible representation as needed. Caching
+    allows later microbatches to reuse that representation instead of converting again.
 
     Parameters
     ----------
     tensor: torch.Tensor, optional
-        Weight tensor to quantize.
+        Weight tensor to quantize, or an already-quantized weight.
     quantizer: Quantizer, optional
         Quantizer for casting the weight.
     workspace: QuantizedTensorStorage, optional
@@ -1014,15 +1027,19 @@ def quantize_weight(
 
     # Already-quantized weight (primary FP8 parameters)
     if isinstance(tensor, QuantizedTensor):
-        update_rowwise = True if quantizer.rowwise_usage else None
-        update_columnwise = True if quantizer.columnwise_usage else None
         tensor.update_usage(
-            rowwise_usage=update_rowwise,
-            columnwise_usage=update_columnwise,
+            rowwise_usage=True if quantizer.rowwise_usage else None,
+            columnwise_usage=True if quantizer.columnwise_usage else None,
         )
         if isinstance(quantizer, DebugQuantizer):
             tensor = quantizer.wrap_quantized_tensor(tensor)
-        return tensor, None
+            return tensor, None
+        if not cache:
+            return tensor, None
+        (weightmat,), (new_workspace,) = get_quantized_weight_workspaces(
+            [tensor], [workspace], update_workspace, skip_update_flag
+        )
+        return weightmat, new_workspace
 
     # Validate workspace
     if workspace is not None and quantizer is not None:
@@ -1120,7 +1137,7 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         super().__setattr__(name, value)
 
     def _apply(self, *args, **kwargs):
-        """Re-attach attributes that ``swap_tensors`` moves off a quantized parameter.
+        """Re-attach attributes that ``swap_tensors`` moves off a quantized or grouped parameter.
 
         ``_apply`` moves wrapper subclasses by exchanging the parameter's whole
         ``__dict__``, which carries the inner buffers over but takes externally
@@ -1129,7 +1146,7 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         snapshots = {
             name: (param, dict(param.__dict__))
             for name, param in self._parameters.items()
-            if isinstance(param, QuantizedTensorStorage)
+            if isinstance(param, (QuantizedTensorStorage, GroupedTensorStorage))
         }
         out = super()._apply(*args, **kwargs)
         for name, (old_param, attrs) in snapshots.items():

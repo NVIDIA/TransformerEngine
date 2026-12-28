@@ -141,7 +141,7 @@ void check_swizzled(Tensor &input, Tensor &swizzled, const std::vector<size_t> &
   Tensor compact("compact", shape, DType::kFloat4E2M1, rowwise, !rowwise, NVTE_MXFP4_1D_SCALING);
   Tensor ref("ref", shape, DType::kFloat4E2M1, rowwise, !rowwise, NVTE_MXFP4_1D_SCALING);
   ref.set_with_gemm_swizzled_scales(true);
-  nvte_quantize(input.data(), compact.data(), 0);
+  nvte_quantize(input.data(), compact.data(), nullptr, 0);
   cudaMemcpy(rowwise ? ref.rowwise_dptr() : ref.columnwise_dptr(),
              rowwise ? compact.rowwise_dptr() : compact.columnwise_dptr(), data_bytes,
              cudaMemcpyDeviceToDevice);
@@ -185,7 +185,7 @@ void performTest(const std::vector<size_t> &shape, bool rowwise, bool columnwise
   fillUniform(&input);
   quantized.set_with_gemm_swizzled_scales(swizzled);
 
-  nvte_quantize(input.data(), quantized.data(), 0);
+  nvte_quantize(input.data(), quantized.data(), nullptr, 0);
   nvte_dequantize(quantized.data(), output.data(), 0);
   cudaDeviceSynchronize();
   auto err = cudaGetLastError();
@@ -249,7 +249,7 @@ TEST(CastMXFP4Test, RejectsMismatchedOutputShape) {
   Tensor input("input", std::vector<size_t>{256, 128}, DType::kBFloat16);
   Tensor output("output", std::vector<size_t>{128, 128}, DType::kFloat4E2M1, true, true,
                 NVTE_MXFP4_1D_SCALING);
-  EXPECT_THROW(nvte_quantize(input.data(), output.data(), 0), std::runtime_error);
+  EXPECT_THROW(nvte_quantize(input.data(), output.data(), nullptr, 0), std::runtime_error);
 }
 
 #endif  // FP4_TYPE_SUPPORTED

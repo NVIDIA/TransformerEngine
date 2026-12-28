@@ -55,7 +55,7 @@ void performTest(const std::vector<size_t>& shape) {
   setRandomScale(&output_c);
   const float ref_scale = isFp8Type(otype) ? output_c.scale() : 1.0f;
 
-  nvte_quantize(input.data(), output_c.data(), 0);
+  nvte_quantize(input.data(), output_c.data(), nullptr, 0);
 
   float ref_amax;
 

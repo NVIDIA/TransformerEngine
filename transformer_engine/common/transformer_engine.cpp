@@ -842,67 +842,8 @@ NVTEShape nvte_tensor_scale_inv_shape(const NVTETensor tensor) {
   return nvte_make_shape(t->scale_inv.shape.data(), t->scale_inv.shape.size());
 }
 
-void nvte_set_tensor_param(NVTETensor *tensor, NVTETensorParam param_name,
-                           const NVTEBasicTensor *param) {
-  NVTE_CHECK(tensor != nullptr, "Tensor pointer can't be NULL.");
-  auto *t = transformer_engine::convertNVTETensor(*tensor);
-  NVTE_CHECK(t != nullptr, "Tensor is not allocated.");
-  switch (param_name) {
-    case kNVTERowwiseData:
-      t->data = *param;
-      break;
-    case kNVTEColumnwiseData:
-      t->columnwise_data = *param;
-      break;
-    case kNVTEScale:
-      t->scale = *param;
-      break;
-    case kNVTEAmax:
-      t->amax = *param;
-      break;
-    case kNVTERowwiseScaleInv:
-      t->scale_inv = *param;
-      break;
-    case kNVTEColumnwiseScaleInv:
-      t->columnwise_scale_inv = *param;
-      break;
-    case kNVTEColumnwiseAmax:
-      t->columnwise_amax = *param;
-      break;
-    default:
-      NVTE_ERROR("Unsupported tensor parameter (", static_cast<int>(param_name),
-                 "). Consider using nvte_set_tensor_param_v2 instead.");
-  }
-}
-
-NVTEBasicTensor nvte_get_tensor_param(const NVTETensor tensor, NVTETensorParam param_name) {
-  if (tensor == nullptr) {
-    return {nullptr, kNVTEFloat32, nvte_make_shape(nullptr, 1)};
-  }
-  const auto &t = *transformer_engine::convertNVTETensorCheck(tensor);
-  switch (param_name) {
-    case kNVTERowwiseData:
-      return t.data;
-    case kNVTEColumnwiseData:
-      return t.columnwise_data;
-    case kNVTEScale:
-      return t.scale;
-    case kNVTEAmax:
-      return t.amax;
-    case kNVTERowwiseScaleInv:
-      return t.scale_inv;
-    case kNVTEColumnwiseScaleInv:
-      return t.columnwise_scale_inv;
-    case kNVTEColumnwiseAmax:
-      return t.columnwise_amax;
-    default:
-      NVTE_ERROR("Unsupported tensor parameter (", static_cast<int>(param_name),
-                 "). Consider using nvte_set_tensor_param_v2 instead.");
-  }
-}
-
-void nvte_set_tensor_param_v2(NVTETensor tensor, NVTETensorParam param, const void *buf,
-                              size_t size_in_bytes) {
+void nvte_set_tensor_param(NVTETensor tensor, NVTETensorParam param, const void *buf,
+                           size_t size_in_bytes) {
   // Check attribute and buffer
   NVTE_CHECK(param < kNVTENumTensorParams, "Invalid NVTETensorParam (got ", static_cast<int>(param),
              ")");
@@ -971,8 +912,8 @@ void nvte_set_tensor_param_v2(NVTETensor tensor, NVTETensorParam param, const vo
   }
 }
 
-void nvte_get_tensor_param_v2(const NVTETensor tensor, NVTETensorParam param, void *buf,
-                              size_t size_in_bytes, size_t *size_written) {
+void nvte_get_tensor_param(const NVTETensor tensor, NVTETensorParam param, void *buf,
+                           size_t size_in_bytes, size_t *size_written) {
   using namespace transformer_engine;
 
   // Check param
@@ -1067,12 +1008,13 @@ NVTEScalingMode nvte_tensor_scaling_mode(const NVTETensor tensor) {
 }
 
 void nvte_tensor_pack_create(NVTETensorPack *pack) {
-  transformer_engine::TensorAllocator::instance().Allocate(NVTE_DELAYED_TENSOR_SCALING,
-                                                           pack->tensors, pack->MAX_SIZE);
+  transformer_engine::TensorAllocator::instance().Allocate(
+      NVTE_DELAYED_TENSOR_SCALING, pack->tensors, NVTE_TENSOR_PACK_MAX_SIZE);
+  pack->size = 0;
 }
 
 void nvte_tensor_pack_destroy(NVTETensorPack *pack) {
-  transformer_engine::TensorAllocator::instance().Free(pack->tensors, pack->MAX_SIZE);
+  transformer_engine::TensorAllocator::instance().Free(pack->tensors, NVTE_TENSOR_PACK_MAX_SIZE);
 }
 
 void nvte_zero_tensor(const NVTETensor tensor, cudaStream_t stream) {
@@ -1144,12 +1086,6 @@ void nvte_get_quantization_config_attribute(NVTEQuantizationConfig config,
     case kNVTEQuantizationConfigNoopTensor:
       std::memcpy(buf, &config_.noop_tensor, attr_size);
       break;
-    case kNVTEQuantizationConfigFloat8BlockScaleTensorFormat: {
-      // Deprecated
-      const auto invalid = Float8BlockScaleTensorFormat::INVALID;
-      std::memcpy(buf, &invalid, attr_size);
-      break;
-    }
     case kNVTEQuantizationConfigRNGState:
       std::memcpy(buf, &config_.rng_state, attr_size);
       break;
@@ -1213,9 +1149,6 @@ void nvte_set_quantization_config_attribute(NVTEQuantizationConfig config,
     case kNVTEQuantizationConfigNoopTensor:
       std::memcpy(&config_.noop_tensor, buf, attr_size);
       break;
-    case kNVTEQuantizationConfigFloat8BlockScaleTensorFormat:
-      // Deprecated
-      break;
     case kNVTEQuantizationConfigRNGState:
       std::memcpy(&config_.rng_state, buf, attr_size);
       break;
@@ -1254,7 +1187,7 @@ void nvte_destroy_quantization_config(NVTEQuantizationConfig config) {
   }
 }
 
-int nvte_is_non_tn_fp8_gemm_supported() {
+bool nvte_is_non_tn_fp8_gemm_supported(void) {
   int num_devices = transformer_engine::cuda::num_devices();
   static std::vector<int> cache(num_devices, -1);
   static std::vector<std::once_flag> flags(num_devices);

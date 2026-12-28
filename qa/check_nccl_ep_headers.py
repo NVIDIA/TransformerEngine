@@ -11,6 +11,7 @@ from pathlib import Path
 
 _INCLUDE_PATTERN = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
 _EXTERNAL_HEADERS = {"nccl.h", "nccl_device.h"}
+_EXTERNAL_HEADER_PREFIXES = ("nccl_device/",)
 _HEADER_SUFFIXES = {".cuh", ".h", ".hh", ".hpp", ".inc", ".inl"}
 
 
@@ -34,7 +35,7 @@ def main() -> None:
             if match is None:
                 continue
             include = match.group(1)
-            if include in _EXTERNAL_HEADERS:
+            if include in _EXTERNAL_HEADERS or include.startswith(_EXTERNAL_HEADER_PREFIXES):
                 continue
             candidates = (
                 header.parent / include,

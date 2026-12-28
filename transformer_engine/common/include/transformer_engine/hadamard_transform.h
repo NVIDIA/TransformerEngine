@@ -11,6 +11,9 @@
 #ifndef TRANSFORMER_ENGINE_HADAMARD_TRANSFORM_H_
 #define TRANSFORMER_ENGINE_HADAMARD_TRANSFORM_H_
 
+#include <cuda_runtime_api.h>
+#include <stddef.h>
+
 #include "transformer_engine.h"
 
 #ifdef __cplusplus
@@ -48,7 +51,7 @@ void nvte_hadamard_transform_amax(const NVTETensor input, NVTETensor output, int
 
 /*! \brief Perform the columnwise hadamard transform cast fusion.
  *
- *  \deprecated This function has been deprecated in favor of nvte_quantize_with_hadamard_transform.
+ *  \deprecated Use nvte_quantize_with_hadamard_transform instead.
  *
  *  \param[in]      input           Input tensor to apply Hadamard transform.
  *  \param[in,out]  output          Output tensor.
@@ -101,11 +104,17 @@ void nvte_group_hadamard_transform_amax_host_split(const NVTETensor input, NVTET
                                                    int random_sign_mask, int random_sign_mask_t,
                                                    cudaStream_t stream);
 
-/*! \deprecated Use nvte_group_hadamard_transform_amax_host_split. */
-void nvte_group_hadamard_transform_amax(const NVTETensor input, NVTETensor* outputs,
-                                        const size_t* split_sections, size_t num_tensors,
-                                        int random_sign_mask, int random_sign_mask_t,
-                                        cudaStream_t stream);
+/*! \brief Deprecated alias for nvte_group_hadamard_transform_amax_host_split.
+ *
+ *  \deprecated Use nvte_group_hadamard_transform_amax_host_split instead.
+ */
+static inline void nvte_group_hadamard_transform_amax(const NVTETensor input, NVTETensor* outputs,
+                                                      const size_t* split_sections,
+                                                      size_t num_tensors, int random_sign_mask,
+                                                      int random_sign_mask_t, cudaStream_t stream) {
+  nvte_group_hadamard_transform_amax_host_split(input, outputs, split_sections, num_tensors,
+                                                random_sign_mask, random_sign_mask_t, stream);
+}
 
 /*! \brief Grouped-tensor amax with Hadamard transform (graph safe, device-managed grouping).
  *
@@ -128,9 +137,10 @@ void nvte_group_hadamard_transform_amax_graph_safe(const NVTEGroupedTensor input
 /*!
  * \brief Perform the grouped-tensor columnwise Hadamard transform cast fusion operation.
  *
- * \deprecated Legacy host-split columnwise-only quantization. The implementation is retained
- *             for compatibility. Use the fused host-split entry for eligible shapes or a
- *             single-tensor RHT path otherwise; their alignment requirements differ.
+ * \deprecated Legacy host-split columnwise-only quantization. Use
+ *             nvte_group_hadamard_transform_cast_fusion_host_split instead for eligible shapes
+ *             or nvte_quantize_with_hadamard_transform otherwise; their alignment requirements
+ *             differ.
  *
  *  This function is experimental and the API is not stable. Group_ prefix means contiguous input concatenated
  *
@@ -166,12 +176,18 @@ void nvte_group_hadamard_transform_cast_fusion_host_split(
     const size_t* split_sections, size_t num_tensors, const NVTEQuantizationConfig quant_config,
     NVTETensor quant_workspace, cudaStream_t stream);
 
-/*! \deprecated Use nvte_group_hadamard_transform_cast_fusion_host_split. */
-void nvte_group_hadamard_transform_cast_fusion(const NVTETensor input, NVTETensor* outputs,
-                                               const NVTETensor hadamard_matrix,
-                                               const size_t* split_sections, size_t num_tensors,
-                                               const NVTEQuantizationConfig quant_config,
-                                               NVTETensor quant_workspace, cudaStream_t stream);
+/*! \brief Deprecated alias for nvte_group_hadamard_transform_cast_fusion_host_split.
+ *
+ *  \deprecated Use nvte_group_hadamard_transform_cast_fusion_host_split instead.
+ */
+static inline void nvte_group_hadamard_transform_cast_fusion(
+    const NVTETensor input, NVTETensor* outputs, const NVTETensor hadamard_matrix,
+    const size_t* split_sections, size_t num_tensors, const NVTEQuantizationConfig quant_config,
+    NVTETensor quant_workspace, cudaStream_t stream) {
+  nvte_group_hadamard_transform_cast_fusion_host_split(input, outputs, hadamard_matrix,
+                                                       split_sections, num_tensors, quant_config,
+                                                       quant_workspace, stream);
+}
 
 /*!
  * \brief Perform the grouped-tensor Hadamard transform cast fusion operation in graph-safe mode.

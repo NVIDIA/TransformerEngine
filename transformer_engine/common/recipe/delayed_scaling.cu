@@ -403,12 +403,11 @@ void nvte_delayed_scaling_recipe_amax_and_scale_update(
 }
 
 void nvte_delayed_scaling_recipe_amax_and_scale_update_after_reduction(
-    const NVTETensor amax_reduction_buffer, std::vector<NVTETensor> amax_histories,
-    std::vector<NVTETensor> scales, const char* amax_compute_algo, NVTEDType fp8_dtype,
-    float margin, cudaStream_t stream) {
+    const NVTETensor amax_reduction_buffer, NVTETensor* amax_histories, NVTETensor* scales,
+    size_t num_tensors, const char* amax_compute_algo, NVTEDType fp8_dtype, float margin,
+    cudaStream_t stream) {
   NVTE_API_CALL(nvte_delayed_scaling_recipe_amax_and_scale_update_after_reduction);
   using namespace transformer_engine;
-  size_t num_tensors = amax_histories.size();
   std::vector<Tensor*> t_amax_histories, t_scales;
   for (size_t i = 0; i < num_tensors; i++) {
     t_amax_histories.push_back(convertNVTETensor(amax_histories[i]));

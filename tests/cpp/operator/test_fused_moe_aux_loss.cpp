@@ -20,11 +20,11 @@ using transformer_engine::TensorWrapper;
 // calls also verify invalid workspaces fail before accessing other tensors.
 void call_aux_loss(bool graph_safe, NVTETensor workspace, int num_rows) {
   if (graph_safe) {
-    nvte_fused_moe_aux_loss_forward_graph_safe_v2(nullptr, nullptr, nullptr, 0, num_rows, 0, 0,
-                                                  0.0f, nullptr, nullptr, workspace, nullptr);
+    nvte_fused_moe_aux_loss_forward_graph_safe(nullptr, nullptr, nullptr, 0, num_rows, 0, 0,
+                                               0.0f, nullptr, nullptr, workspace, nullptr);
   } else {
-    nvte_fused_moe_aux_loss_forward_v2(nullptr, nullptr, 0, 0, num_rows, 0, 0, 0.0f, nullptr,
-                                       nullptr, workspace, nullptr);
+    nvte_fused_moe_aux_loss_forward(nullptr, nullptr, 0, 0, num_rows, 0, 0, 0.0f, nullptr,
+                                    nullptr, workspace, nullptr);
   }
 }
 

@@ -17,7 +17,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-project(transformer_engine_tests LANGUAGES CUDA CXX)
+project(transformer_engine_tests LANGUAGES C CUDA CXX)
 
 add_subdirectory(../../3rdparty/googletest ${PROJECT_BINARY_DIR}/googletest)
 
@@ -40,7 +40,17 @@ include_directories(../../transformer_engine/common)
 include_directories(../../transformer_engine)
 include_directories(${CMAKE_SOURCE_DIR})
 
+# Configure dependencies
 find_package(CUDAToolkit REQUIRED)
+find_package(Python COMPONENTS Interpreter REQUIRED)
+find_path(NCCL_INCLUDE_DIR
+          NAMES nccl.h
+          HINTS "${Python_SITEARCH}/nvidia/nccl"
+                "/opt/nvidia/nccl"
+                "/usr/local/nccl"
+          PATH_SUFFIXES include
+          REQUIRED)
+include_directories(SYSTEM ${NCCL_INCLUDE_DIR})
 include(${CMAKE_SOURCE_DIR}/../../transformer_engine/common/cmake/cuDNN.cmake)
 
 add_subdirectory(operator)

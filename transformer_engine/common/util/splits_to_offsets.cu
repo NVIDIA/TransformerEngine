@@ -251,18 +251,11 @@ void nvte_splits_to_offsets_2d(const NVTETensor first_dims, const NVTETensor las
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
-void nvte_splits_to_offsets_multi(NVTETensor split_sizes, NVTETensor *outputs,
-                                  const int64_t *strides, const int *include_leading_zero,
-                                  size_t num_outputs, cudaStream_t stream) {
-  nvte_splits_to_offsets_multi_v2(split_sizes, 1, outputs, strides, include_leading_zero,
-                                  num_outputs, stream);
-}
-
-void nvte_splits_to_offsets_multi_v2(NVTETensor split_sizes, size_t split_alignment,
-                                     NVTETensor *outputs, const int64_t *strides,
-                                     const int *include_leading_zero, size_t num_outputs,
-                                     cudaStream_t stream) {
-  NVTE_API_CALL(nvte_splits_to_offsets_multi_v2);
+void nvte_splits_to_offsets_multi(NVTETensor split_sizes, size_t split_alignment,
+                                  NVTETensor *outputs, const int64_t *strides,
+                                  const int *include_leading_zero, size_t num_outputs,
+                                  cudaStream_t stream) {
+  NVTE_API_CALL(nvte_splits_to_offsets_multi);
   using namespace transformer_engine;
   namespace s2o = transformer_engine::splits_to_offsets;
 
