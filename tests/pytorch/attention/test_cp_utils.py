@@ -1308,6 +1308,67 @@ class TestTHDKernels(unittest.TestCase):
         self.assertTrue(torch.equal(second_half_lse, expected))
         self.assertTrue(torch.equal(packed_second_half_lse, expected_packed))
 
+    def test_thd_second_half_lse_correction_edge_cases(self):
+        cu_seqlens = torch.tensor([0, 24], dtype=torch.int32, device="cuda")
+        # Second half covers 12 positions testing +/-inf merges and NaN propagation.
+        a_vals = torch.tensor(
+            [
+                float("-inf"),
+                float("-inf"),
+                2.5,
+                float("inf"),
+                float("inf"),
+                2.0,
+                float("nan"),
+                1.0,
+                float("nan"),
+                float("-inf"),
+                float("nan"),
+                float("inf"),
+            ],
+            dtype=torch.float32,
+            device="cuda",
+        )
+        b_vals = torch.tensor(
+            [
+                float("-inf"),
+                3.0,
+                float("-inf"),
+                float("inf"),
+                2.0,
+                float("inf"),
+                1.0,
+                float("nan"),
+                float("-inf"),
+                float("nan"),
+                float("nan"),
+                float("nan"),
+            ],
+            dtype=torch.float32,
+            device="cuda",
+        )
+        expected_second_half = torch.logaddexp(a_vals, b_vals)
+
+        for packed in (False, True):
+            with self.subTest(packed=packed):
+                shape = (1, 24) if packed else (1, 1, 24)
+                half_shape = (1, 12) if packed else (1, 1, 12)
+                lse = torch.zeros(shape, dtype=torch.float32, device="cuda")
+                lse.reshape(24)[12:] = a_vals
+                half_lse = b_vals.reshape(half_shape)
+
+                tex.thd_second_half_lse_correction(lse, half_lse, cu_seqlens, packed)
+                actual = lse.reshape(24)[12:]
+
+                self.assertEqual(actual[0].item(), float("-inf"))
+                self.assertAlmostEqual(actual[1].item(), 3.0, places=6)
+                self.assertAlmostEqual(actual[2].item(), 2.5, places=6)
+                self.assertEqual(actual[3].item(), float("inf"))
+                self.assertEqual(actual[4].item(), float("inf"))
+                self.assertEqual(actual[5].item(), float("inf"))
+                self.assertTrue(torch.isnan(actual[6:]).all())
+                torch.testing.assert_close(actual, expected_second_half, equal_nan=True)
+
 
 if __name__ == "__main__":
     unittest.main()

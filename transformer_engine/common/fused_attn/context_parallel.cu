@@ -37,9 +37,14 @@ struct LseCorrectionFunctor {
                                              size_t half_idx) {
     float val = lse[idx];
     float val_per_step = half_lse[half_idx];
-    float max_scale = max(val, val_per_step);
-    float min_scale = min(val, val_per_step);
-    lse[idx] = max_scale + log1pf(expf(min_scale - max_scale));
+    // Avoid (+/-inf) - (+/-inf) = NaN when merging two empty/masked partitions,
+    // while keeping standard comparison order so NaN inputs propagate like torch.logaddexp.
+    const float neg_inf = __int_as_float(0xff800000);
+    const bool val_ge = (val >= val_per_step);
+    float max_scale = val_ge ? val : val_per_step;
+    float min_scale = val_ge ? val_per_step : val;
+    float diff = (val == val_per_step && isinf(val)) ? neg_inf : (min_scale - max_scale);
+    lse[idx] = max_scale + log1pf(expf(diff));
   }
 };
 
