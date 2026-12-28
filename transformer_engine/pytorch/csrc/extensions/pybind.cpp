@@ -579,7 +579,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("multi_tensor_swizzle_scales_for_gemm_",
         &transformer_engine::pytorch::inplace_multi_tensor_swizzle_scales_for_gemm,
         "Convert multiple tensors' block scales into GEMM swizzled format", py::arg("tensors"),
-        py::arg("rowwise_usage"), py::arg("columnwise_usage"));
+        py::arg("rowwise_usage"), py::arg("columnwise_usage"), py::arg("out") = py::none(),
+        py::arg("noop") = py::none());
   m.def(
       "multi_tensor_swizzle_scales_for_gemm_unchecked_",
       &transformer_engine::pytorch::inplace_multi_tensor_swizzle_scales_for_gemm_unchecked,
@@ -587,7 +588,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("tensors"), py::arg("rowwise_usage"), py::arg("columnwise_usage"));
   m.def("grouped_swizzle_for_gemm", &transformer_engine::pytorch::grouped_swizzle_for_gemm,
         "In-place swizzle of grouped tensor scales for GEMM", py::arg("tensor"), py::arg("rowwise"),
-        py::arg("columnwise"));
+        py::arg("columnwise"), py::arg("out") = py::none(), py::arg("noop") = py::none());
 
   // Tensor allocation
   m.def("bulk_allocate", &transformer_engine::pytorch::bulk_allocate,

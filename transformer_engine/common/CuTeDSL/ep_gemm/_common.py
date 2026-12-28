@@ -134,10 +134,11 @@ def unsupported_device_reason(what):
 
 def fake_tensor(dtype, shape, order, align):
     """A compact fake gmem tensor to compile against."""
+    import cutlass  # pylint: disable=import-outside-toplevel
     from cutlass import cute  # pylint: disable=import-outside-toplevel
 
     return cute.runtime.make_fake_compact_tensor(
-        dtype, shape, stride_order=order, memspace=cute.AddressSpace.gmem, assumed_align=align
+        dtype, shape, stride_order=order, memspace=cutlass.AddressSpace.gmem, assumed_align=align
     )
 
 
