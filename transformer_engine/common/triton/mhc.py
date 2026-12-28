@@ -1833,9 +1833,15 @@ def _mhc_expand_combine_bwd(
             out_dtype=tl.float32,
         )  # (BLOCK_SIZE_M, 1, n)
         if HAS_BIAS:
+            # Match the dot operands without rounding an FP32 bias to BF16.
+            bias_dot_dtype: tl.constexpr = (
+                bias.dtype if bias.dtype == grad_out.dtype else tl.float32
+            )
             grad_H_post_acc = tl.dot(
-                tl.broadcast_to(bias[None, None, :], (BLOCK_SIZE_M, 1, STEP_SIZE_C)),
-                tl.reshape(grad_out, (BLOCK_SIZE_M, STEP_SIZE_C, n)),
+                tl.broadcast_to(bias[None, None, :], (BLOCK_SIZE_M, 1, STEP_SIZE_C)).to(
+                    bias_dot_dtype
+                ),
+                grad_out.to(bias_dot_dtype),
                 acc=grad_H_post_acc,
                 input_precision=precision,
                 out_dtype=tl.float32,

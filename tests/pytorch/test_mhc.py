@@ -571,6 +571,23 @@ def test_mhc_aggregate(cfg: MHCConfig, dtype):
     torch.testing.assert_close(H_pre.grad, H_pre_ref.grad, **tols)
 
 
+def test_mhc_expand_combine_fp32_bias():
+    """The FP32 bias contribution to grad_H_post must survive BF16 cancellation."""
+    s, b, C, n = 4, 2, 128, 4
+    f = torch.full((s, b, C), -1.0, device="cuda", dtype=torch.bfloat16)
+    # Rounding the bias to BF16 would cancel f exactly.
+    bias = torch.full((C,), 1.0 + 2**-9, device="cuda", dtype=torch.float32, requires_grad=True)
+    H_post = torch.ones(s, b, n, device="cuda", dtype=torch.float32, requires_grad=True)
+    x = torch.zeros(s, b, C, n, device="cuda", dtype=torch.bfloat16)
+    H_res = torch.zeros(s, b, n, n, device="cuda", dtype=torch.float32)
+
+    out = mhc_fused_expand_combine(f, bias, H_post, x, H_res, n=n, use_tf32=False)
+    out.sum().backward()
+
+    torch.testing.assert_close(H_post.grad, torch.full_like(H_post, C * 2**-9))
+    torch.testing.assert_close(bias.grad, torch.full_like(bias, s * b * n))
+
+
 @pytest.mark.parametrize("cfg", mhc_configs, ids=MHCConfig.desc)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("with_bias", [True, False], ids=["with_bias", "no_bias"])
