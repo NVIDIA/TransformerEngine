@@ -565,7 +565,15 @@ class Float8BlockwiseQTensorStorage(QuantizedTensorStorage):
         padding is stripped so dim-0 concatenation across shards is well-defined.
         """
         names = self.fsdp_buffer_fields()
+        has_rowwise = self._rowwise_data is not None
+        has_columnwise = self._columnwise_data is not None
+        if not has_rowwise and not has_columnwise:
+            raise RuntimeError(
+                "Float8BlockwiseQTensorStorage has no data buffers to extract for FSDP2."
+            )
+
         block_len = self._FSDP_BLOCK_LEN
+        logical_shape = self.size()
         m, n = self._fsdp_logical_mn()
         if m % block_len != 0:
             raise RuntimeError(
@@ -577,31 +585,43 @@ class Float8BlockwiseQTensorStorage(QuantizedTensorStorage):
         m_tiles = (m + block_len - 1) // block_len
         last_tiles = (n + block_len - 1) // block_len
 
-        if self._rowwise_data is not None:
+        extracted = []
+        if has_rowwise:
             # Rowwise scale is (m_tiles, round_up(last_tiles, 4)); m_tiles sits in
             # dim-0 (sharded/gathered) unpadded, the round-up padding is on dim-1
             # (not sharded). Strip dim-1 to the compact tile count.
-            scale = self._rowwise_scale_inv
-            if scale is not None and scale.size(1) > last_tiles:
-                scale = scale[:, :last_tiles].contiguous()
-            buffers = (self._rowwise_data, scale)
-            direction = "rowwise"
-        else:
-            # Columnwise data is N-major (N, M); transpose to M-major (M, N).
+            row_scale = self._rowwise_scale_inv
+            if row_scale is not None and row_scale.size(1) > last_tiles:
+                row_scale = row_scale[:, :last_tiles].contiguous()
+            extracted.extend((self._rowwise_data, row_scale))
+
+        if has_columnwise:
+            # Columnwise data is N-major (N, *leading); flatten to (N, M) before
+            # transposing so tex.fp8_transpose (which moves the last dim first)
+            # restores M-major (*leading, N) for tensors of any rank >= 2.
             col_data = self._columnwise_data
             if not col_data.is_contiguous():
                 col_data = col_data.contiguous()
-            data_m = tex.fp8_transpose(col_data, self._fp8_dtype, out=None)
+            data_m = tex.fp8_transpose(col_data.reshape(n, m), self._fp8_dtype, out=None)
+            data_m = data_m.reshape(logical_shape)
             # Columnwise scale is (last_tiles, round_up(m_tiles, 4)); transpose to
             # (round_up(m_tiles, 4), last_tiles) and strip dim-0 to m_tiles so the
             # gathered (dim-0) axis is the M-tiles, matching the rowwise layout.
-            scale = self._columnwise_scale_inv.transpose(0, 1).contiguous()
-            if scale.size(0) > m_tiles:
-                scale = scale[:m_tiles].contiguous()
-            buffers = (data_m, scale)
+            col_scale = self._columnwise_scale_inv
+            if col_scale is not None:
+                col_scale = col_scale.transpose(0, 1).contiguous()
+                if col_scale.size(0) > m_tiles:
+                    col_scale = col_scale[:m_tiles].contiguous()
+            extracted.extend((data_m, col_scale))
+
+        if has_rowwise and has_columnwise:
+            direction = "both"
+        elif has_rowwise:
+            direction = "rowwise"
+        else:
             direction = "columnwise"
 
-        return buffers, {"direction": direction, "field_names": names}
+        return tuple(extracted), {"direction": direction, "field_names": names}
 
     def fsdp_assign_gathered(
         self,
@@ -617,51 +637,84 @@ class Float8BlockwiseQTensorStorage(QuantizedTensorStorage):
         """
         block_len = self._FSDP_BLOCK_LEN
         direction = meta["direction"]
-        data, scale = gathered
-        if direction not in ("rowwise", "columnwise"):
+        if direction not in ("rowwise", "columnwise", "both"):
             raise RuntimeError(f"Invalid Float8Block FSDP gather direction: {direction!r}")
-        if data is None or scale is None:
+
+        expected_count = 4 if direction == "both" else 2
+        if len(gathered) != expected_count:
             raise RuntimeError(
-                "Float8Block FSDP gathered data and scale buffers must both be present."
+                f"Float8Block FSDP gather direction {direction!r} expects "
+                f"{expected_count} buffers, got {len(gathered)}."
             )
 
-        m_full = 1
-        for dim in data.shape[:-1]:
-            m_full *= dim
-        last_dim = data.size(-1) if data.dim() > 0 else 1
-        expected_scale_shape = (
-            (m_full + block_len - 1) // block_len,
-            (last_dim + block_len - 1) // block_len,
-        )
-        if tuple(scale.shape) != expected_scale_shape:
+        def _validate_pair(data: Optional[torch.Tensor], scale: Optional[torch.Tensor]) -> int:
+            """Validate one gathered (data, scale) pair and return flattened M."""
+            if data is None or scale is None:
+                raise RuntimeError(
+                    "Float8Block FSDP gathered data and scale buffers must both be present."
+                )
+            m_full = 1
+            for dim in data.shape[:-1]:
+                m_full *= dim
+            last_dim = data.size(-1) if data.dim() > 0 else 1
+            expected_scale_shape = (
+                (m_full + block_len - 1) // block_len,
+                (last_dim + block_len - 1) // block_len,
+            )
+            if tuple(scale.shape) != expected_scale_shape:
+                raise RuntimeError(
+                    "Float8Block FSDP gathered scale geometry does not match gathered data: "
+                    f"got scale shape {tuple(scale.shape)}, expected {expected_scale_shape} "
+                    f"for gathered data shape {tuple(data.shape)}."
+                )
+            return m_full
+
+        row_pair = None
+        col_pair = None
+        idx = 0
+        if direction in ("rowwise", "both"):
+            row_data, row_scale = gathered[idx], gathered[idx + 1]
+            idx += 2
+            _validate_pair(row_data, row_scale)
+            row_pair = (row_data, row_scale)
+
+        if direction in ("columnwise", "both"):
+            col_data, col_scale = gathered[idx], gathered[idx + 1]
+            m_full = _validate_pair(col_data, col_scale)
+            col_pair = (col_data, col_scale, m_full)
+
+        if row_pair is not None and col_pair is not None and row_pair[0].shape != col_pair[0].shape:
             raise RuntimeError(
-                "Float8Block FSDP gathered scale geometry does not match gathered data: "
-                f"got scale shape {tuple(scale.shape)}, expected {expected_scale_shape} "
-                f"for gathered data shape {tuple(data.shape)}."
+                "Float8Block FSDP gathered rowwise and columnwise data shapes must match: "
+                f"got {tuple(row_pair[0].shape)} and {tuple(col_pair[0].shape)}."
             )
 
-        if direction == "rowwise":
-            last_dim = data.size(-1)
+        new_row = None
+        if row_pair is not None:
+            row_data, row_scale = row_pair
+            last_dim = row_data.size(-1) if row_data.dim() > 0 else 1
             last_tiles = (last_dim + block_len - 1) // block_len
-            if scale is not None:
-                pad = round_up_to_nearest_multiple(last_tiles, 4) - last_tiles
-                if pad > 0:
-                    scale = torch.nn.functional.pad(scale, (0, pad))
-            self._rowwise_data = data
-            self._rowwise_scale_inv = scale
-            return
+            pad = round_up_to_nearest_multiple(last_tiles, 4) - last_tiles
+            if pad > 0:
+                row_scale = torch.nn.functional.pad(row_scale, (0, pad))
+            new_row = (row_data, row_scale)
 
-        # Columnwise: gathered data is M-major (M_full, N); transpose to N-major.
-        data_m = data if data.is_contiguous() else data.contiguous()
-        self._columnwise_data = tex.fp8_transpose(data_m, self._fp8_dtype, out=None)
-        m_full = 1
-        for dim in data.shape[:-1]:
-            m_full *= dim
-        m_tiles_full = (m_full + block_len - 1) // block_len
-        # Gathered scale is compact (m_tiles_full, last_tiles); transpose to
-        # (last_tiles, m_tiles_full) and re-pad the M-tile dim to multiple of 4.
-        scale_t = scale.transpose(0, 1).contiguous()
-        pad = round_up_to_nearest_multiple(m_tiles_full, 4) - m_tiles_full
-        if pad > 0:
-            scale_t = torch.nn.functional.pad(scale_t, (0, pad))
-        self._columnwise_scale_inv = scale_t.contiguous()
+        new_col = None
+        if col_pair is not None:
+            col_data, col_scale, m_full = col_pair
+            # Columnwise: gathered data is M-major (M_full, N); transpose to N-major.
+            data_m = col_data if col_data.is_contiguous() else col_data.contiguous()
+            col_data_n = tex.fp8_transpose(data_m, self._fp8_dtype, out=None)
+            m_tiles_full = (m_full + block_len - 1) // block_len
+            # Gathered scale is compact (m_tiles_full, last_tiles); transpose to
+            # (last_tiles, m_tiles_full) and re-pad the M-tile dim to multiple of 4.
+            scale_t = col_scale.transpose(0, 1).contiguous()
+            pad = round_up_to_nearest_multiple(m_tiles_full, 4) - m_tiles_full
+            if pad > 0:
+                scale_t = torch.nn.functional.pad(scale_t, (0, pad))
+            new_col = (col_data_n, scale_t.contiguous())
+
+        if new_row is not None:
+            self._rowwise_data, self._rowwise_scale_inv = new_row
+        if new_col is not None:
+            self._columnwise_data, self._columnwise_scale_inv = new_col
