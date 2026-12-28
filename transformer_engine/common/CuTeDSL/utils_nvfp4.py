@@ -246,10 +246,24 @@ def mul_cvt_bf16x8_to_fp4x8_sr(
 
 
 @cute.jit
-def coefficient_of(code: Uint32, S_dec: Float32) -> Float32:
+def min_nan_f32(a: Float32, b: Float32) -> Float32:
+    """min(a, b) that returns NaN when either operand is NaN."""
+    return cute.arch.inline_ptx(
+        "min.NaN.f32 {$w0}, {$r0}, {$r1};", write_only_types=[Float32], read_only_args=[a, b]
+    )
+
+
+@cute.jit
+def coefficient_of(
+    code: Uint32, S_dec: Float32, PROPAGATE_NAN: cutlass.Constexpr[bool] = False
+) -> Float32:
     """compute_nvfp4_scaling_coefficient<float> for scale byte `code`:
-    min(1 / (scale * S_dec), FLT_MAX) with S_dec = 1 / S_enc computed once by the caller."""
-    return cute.arch.fmin(rcp_rn_f32(cvt_fp8e4m3_code_to_f32(code) * S_dec), Float32(FLOAT32_MAX))
+    min(1 / (scale * S_dec), FLT_MAX) with S_dec = 1 / S_enc computed once by the caller.
+    PROPAGATE_NAN keeps the NaN of the NaN scale byte, as the fused RHT cast's clamp does."""
+    coeff = rcp_rn_f32(cvt_fp8e4m3_code_to_f32(code) * S_dec)
+    if cutlass.const_expr(PROPAGATE_NAN):
+        return min_nan_f32(coeff, Float32(FLOAT32_MAX))
+    return cute.arch.fmin(coeff, Float32(FLOAT32_MAX))
 
 
 @cute.jit
@@ -283,13 +297,40 @@ def scale_bf16x2x2_halves(a: Uint32, b: Uint32, coeff2: Int64, LOW: cutlass.Cons
 
 
 @cute.jit
-def block_scale_code(words, S_enc_div6: Float32) -> Uint32:
+def abs_max_nan_bf16x2(a: Uint32, b: Uint32) -> Uint32:
+    """Packed abs-max of two bf16 pairs; a lane is NaN if either input lane is."""
+    return cute.arch.inline_ptx(
+        "max.NaN.xorsign.abs.bf16x2 {$w0}, {$r0}, {$r1};",
+        write_only_types=[Uint32],
+        read_only_args=[a, b],
+    )
+
+
+def abs_max_nan_tree_bf16x2(words):
+    """abs_max_tree_bf16x2 with NaN propagation."""
+    level = list(words)
+    assert len(level) & (len(level) - 1) == 0, "expected a power-of-two count of words"
+    while len(level) > 1:
+        level = [abs_max_nan_bf16x2(level[2 * i], level[2 * i + 1]) for i in range(len(level) // 2)]
+    return level[0]
+
+
+@cute.jit
+def block_scale_code(
+    words, S_enc_div6: Float32, PROPAGATE_NAN: cutlass.Constexpr[bool] = False
+) -> Uint32:
     """E4M3 scale byte of one rowwise block, given as its words, for the encode scale
-    S_enc_div6 = S_enc * (1 / 6)."""
+    S_enc_div6 = S_enc * (1 / 6). PROPAGATE_NAN gives a block holding a NaN the NaN scale byte,
+    as the fused RHT cast's NaN-propagating block max does."""
     assert len(words) == 8
-    m = abs_max_tree_bf16x2(words)
     # Fold the two halves with the same unit: swap them and take one more abs-max.
-    folded = abs_max_tree_bf16x2([m, swap_halves_b32(m)]) & Uint32(0x7FFF0000)
+    if cutlass.const_expr(PROPAGATE_NAN):
+        m = abs_max_nan_tree_bf16x2(words)
+        folded = abs_max_nan_tree_bf16x2([m, swap_halves_b32(m)])
+    else:
+        m = abs_max_tree_bf16x2(words)
+        folded = abs_max_tree_bf16x2([m, swap_halves_b32(m)])
+    folded = folded & Uint32(0x7FFF0000)
     return cvt_f32_to_fp8e4m3_code(folded.bitcast(Float32) * S_enc_div6)
 
 

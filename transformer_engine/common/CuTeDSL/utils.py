@@ -9,10 +9,11 @@ import logging
 from typing import Optional
 
 import cutlass
-from cutlass import cute
+from cutlass import cute, pipeline
 from cutlass import Boolean, Float32, Int64, Int32, Uint16, Uint32
 from cutlass._mlir.dialects import arith as mlir_arith
-from cutlass.cutlass_dsl import dsl_user_op
+from cutlass._mlir.dialects import nvvm
+from cutlass.cutlass_dsl import BaseDSL, dsl_user_op
 
 # This must match `inline std::string to_string(const DType type)`` in transformer_engine/common/common.h exactly
 # which is how we encode types to strings in C++
@@ -503,3 +504,40 @@ def abs_max_tree_bf16x2(words):
             for i in range(len(level) // 2)
         ]
     return level[0]
+
+
+def tmem_load_reduces() -> bool:
+    """Whether the compile target has tcgen05.ld.red, a tensor-memory load that also returns the
+    largest magnitude it loaded: the arch-specific (a) and family (f) targets of SM 10.3 and later
+    in the SM 10.x family, and of SM 11.0."""
+    arch = BaseDSL._get_dsl().get_arch_enum()
+    return arch.is_family_of(cutlass.Arch.sm_103f) or arch.is_family_of(cutlass.Arch.sm_110f)
+
+
+@cute.jit
+def tcgen05_fence_before_thread_sync():
+    """Order this thread's tcgen05 operations before the thread synchronization that follows."""
+    # cute.arch has no tcgen05.fence.
+    cute.arch.inline_ptx("tcgen05.fence::before_thread_sync;")
+
+
+@cute.jit
+def tcgen05_fence_after_thread_sync():
+    """Order this thread's tcgen05 operations after the thread synchronization before them."""
+    # cute.arch has no tcgen05.fence.
+    cute.arch.inline_ptx("tcgen05.fence::after_thread_sync;")
+
+
+# TODO(tdophung): use NamedBarrier.wait_unaligned once it emits barrier.cta.sync without .aligned;
+# in nvidia-cutlass-dsl 4.8 it emits the aligned barrier, as arrive_and_wait does.
+@dsl_user_op
+def arrive_and_wait_unaligned(barrier: pipeline.NamedBarrier, *, loc=None, ip=None):
+    """NamedBarrier.arrive_and_wait for threads that reach the barrier from different code, such
+    as a producer warp and consumer warps."""
+    nvvm.barrier_cta_sync(
+        Int32(barrier.barrier_id).ir_value(loc=loc, ip=ip),
+        thread_count=Int32(barrier.num_threads).ir_value(loc=loc, ip=ip),
+        aligned=False,
+        loc=loc,
+        ip=ip,
+    )

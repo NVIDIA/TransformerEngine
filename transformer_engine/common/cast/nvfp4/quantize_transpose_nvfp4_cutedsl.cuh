@@ -33,15 +33,20 @@ struct NVFP4QuantConfig {
   bool use_fast_math;            // If fast math approximations are used during quantization
   bool row_scaled_nvfp4;         // If scales are computed per row (row-scaled NVFP4)
   bool return_transpose;         // If columnwise (transposed) output is produced
+  bool with_rht = false;         // If the columnwise output is RHT(X^T) (the RHT cast fusion)
+  bool return_rowwise = true;    // If rowwise output is produced (always, without the RHT)
+  bool with_gemm_swizzled_scales = false;  // If scales are in the GEMM-swizzled layout
   uint32_t sm_arch = static_cast<uint32_t>(cuda::sm_arch());
 
-  // Bit layout: flags [3:0], SM architecture [12:4] (9 used/reserved).
+  // Bit layout: flags [6:0], SM architecture [15:7] (9 used/reserved).
   uint32_t to_id() const {
     NVTE_CHECK(sm_arch < 512, "SM architecture no longer fits in the 9 bits to_id() gives it.");
     return static_cast<uint32_t>(use_stochastic_rounding) |
            (static_cast<uint32_t>(use_fast_math) << 1) |
            (static_cast<uint32_t>(row_scaled_nvfp4) << 2) |
-           (static_cast<uint32_t>(return_transpose) << 3) | (sm_arch << 4);
+           (static_cast<uint32_t>(return_transpose) << 3) | (static_cast<uint32_t>(with_rht) << 4) |
+           (static_cast<uint32_t>(return_rowwise) << 5) |
+           (static_cast<uint32_t>(with_gemm_swizzled_scales) << 6) | (sm_arch << 7);
   }
 
   std::optional<tvm::ffi::Function> get_kernel() const {
@@ -64,6 +69,12 @@ struct NVFP4QuantConfig {
         .append(row_scaled_nvfp4 ? "1" : "0")
         .append("_")
         .append(return_transpose ? "1" : "0");
+    if (with_rht) {
+      key.append("_rht_")
+          .append(return_rowwise ? "1" : "0")
+          .append("_")
+          .append(with_gemm_swizzled_scales ? "1" : "0");
+    }
     return key;
   }
 
@@ -73,7 +84,8 @@ struct NVFP4QuantConfig {
       return false;
     }
     tvm::ffi::Any result = (*entrypoint)(tvm::ffi::String(fn_name), use_stochastic_rounding,
-                                         use_fast_math, row_scaled_nvfp4, return_transpose);
+                                         use_fast_math, row_scaled_nvfp4, return_transpose,
+                                         with_rht, return_rowwise, with_gemm_swizzled_scales);
     return result.try_cast<bool>().value_or(false);
   }
 };

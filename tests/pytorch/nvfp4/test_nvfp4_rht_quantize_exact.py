@@ -24,6 +24,29 @@ import torch
 recipe_available, reason_for_no_recipe = te.is_nvfp4_available(return_reason=True)
 
 
+# The edges of the tile walk of the CuTeDSL RHT cast with both outputs, as (64x128 tiles per SM,
+# tiles more): one tile more than the general kernel's resident CTAs (target_ctas_per_sm, three
+# with both outputs), one more than the bidimensional kernel's RN_MIN_TILES_PER_SM tiles per SM,
+# twice the resident CTAs, and one tile more.
+RHT_CAST_WALK_EDGES = {
+    "walk-3-tiles-per-sm-plus-1": (3, 1),
+    "walk-4-tiles-per-sm-plus-1": (4, 1),
+    "walk-6-tiles-per-sm": (6, 0),
+    "walk-6-tiles-per-sm-plus-1": (6, 1),
+}
+
+
+def rht_cast_walk_edges():
+    """The shapes of RHT_CAST_WALK_EDGES on this GPU, with IDs that do not depend on its SMs."""
+    if not torch.cuda.is_available():
+        return []
+    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    return [
+        pytest.param(64 * (per_sm * sms + more), 128, id=edge)
+        for edge, (per_sm, more) in RHT_CAST_WALK_EDGES.items()
+    ]
+
+
 def unpack_fp4(x: torch.Tensor) -> torch.Tensor:
     repeated = x.repeat_interleave(2, dim=1)
     repeated[:, 0::2] &= 0x0F
@@ -45,6 +68,7 @@ def check_quantization_nvfp4_versus_reference(
     with_post_rht_amax: bool = True,
     with_random_sign_mask: bool = True,
     row_scaled: bool = False,
+    input_kind: str = "normal",
 ) -> None:
     assert with_rht and with_post_rht_amax, "RHT and post-RHT amax reduction must be enabled."
 
@@ -58,6 +82,16 @@ def check_quantization_nvfp4_versus_reference(
 
     # Input
     x = torch.randn((M, N), dtype=x_dtype, device=device)
+    if input_kind == "all_zero":
+        x.zero_()
+    elif input_kind != "normal":
+        # Every 37th 16-element block of the flattened input: all zeros, or with an infinity or
+        # a NaN.
+        blocks = x.view(-1, 16)[::37]
+        if input_kind == "zero_blocks":
+            blocks.zero_()
+        else:
+            blocks[:, 5] = float("inf") if input_kind == "inf_blocks" else float("nan")
 
     x = x.transpose(0, 1) if not contiguous else x
 
@@ -73,6 +107,7 @@ def check_quantization_nvfp4_versus_reference(
         with_random_sign_mask=with_random_sign_mask,
         row_scaled_nvfp4=row_scaled,
     )
+    nvfp4_quantizer.optimize_for_gemm = swizzled_scale
     if use_cpp_allocator:
         x_nvfp4_sut = nvfp4_quantizer(x)
     else:
@@ -94,6 +129,13 @@ def check_quantization_nvfp4_versus_reference(
         else None
     )
     sx_t = x_nvfp4_sut._columnwise_scale_inv
+    if x_nvfp4_sut._with_gemm_swizzled_scales:
+        # Back to the row-major layout of the reference's scales
+        rows, cols = x.shape
+        if sx is not None:
+            sx = NVFP4QuantizerRef._recover_swizzled_scales(True, sx, rows, cols, 16)
+        if sx_t is not None:
+            sx_t = NVFP4QuantizerRef._recover_swizzled_scales(True, sx_t, cols, rows, 16)
     amax_rowwise = x_nvfp4_sut._amax_rowwise
     amax_colwise = x_nvfp4_sut._amax_columnwise
 
@@ -112,6 +154,17 @@ def check_quantization_nvfp4_versus_reference(
         with_random_sign_mask=with_random_sign_mask,
         row_scaled_nvfp4=row_scaled,
     )
+    if input_kind == "nan_blocks":
+        # The reference propagates NaN. The kernels drop it from the amaxes and give the NaN
+        # scale byte to exactly the blocks holding one.
+        if return_rowwise:
+            assert torch.equal(amax_rowwise.view(-1), x.nan_to_num(0).abs().amax().float().view(-1))
+            assert torch.equal(sx[:M, : N // 16] == 0x7F, x.isnan().view(M, -1, 16).any(-1))
+        if return_transpose:
+            y = ref_quantizer._apply_rht(x.t().contiguous())
+            assert torch.equal(amax_colwise.view(-1), y.nan_to_num(0).abs().amax().float().view(-1))
+            assert torch.equal(sx_t[:N, : M // 16] == 0x7F, y.isnan().view(N, -1, 16).any(-1))
+        return
     x_nvfp4_ref = ref_quantizer.quantize(x)
     # Extract data from RefNVFP4Tensor
     qx_ref = (
@@ -225,6 +278,19 @@ def check_quantization_nvfp4_versus_reference(
         (3584, 8192),
         (4096, 16384),
         (14336, 16384),
+        # Tiles of the CuTeDSL RHT kernels (64x128): one, a few, 65 rows of them (a partial last
+        # group of the cast's tile walk), and the edges of the walk with both outputs
+        (64, 128),
+        (192, 384),
+        (448, 1280),
+        (4096, 7168),
+        (4160, 7168),
+        *rht_cast_walk_edges(),
+        # Less than one tile, three rows of tiles, and not a multiple of the tile in either dim
+        (16, 16),
+        (48, 80),
+        (192, 7168),
+        (4128, 7200),
     ],
 )
 @pytest.mark.parametrize("x_dtype", [torch.bfloat16], ids=str)
@@ -236,6 +302,10 @@ def check_quantization_nvfp4_versus_reference(
     "with_random_sign_mask", [True, False], ids=["with_random_sign_mask", "no_random_sign_mask"]
 )
 @pytest.mark.parametrize("row_scaled", [False, True], ids=["tensor_scaled", "row_scaled"])
+@pytest.mark.parametrize("swizzled_scale", [False, True], ids=["linear_scale", "swizzled_scale"])
+@pytest.mark.parametrize(
+    "input_kind", ["normal", "zero_blocks", "all_zero", "inf_blocks", "nan_blocks"]
+)
 def test_rht_with_quantization_block_tiling_versus_reference(
     x_dtype: torch.dtype,
     M: int,
@@ -244,6 +314,8 @@ def test_rht_with_quantization_block_tiling_versus_reference(
     use_cpp_allocator: bool,
     with_random_sign_mask: bool,
     row_scaled: bool,
+    swizzled_scale: bool,
+    input_kind: str,
 ) -> None:
 
     if quantize_mode == "rowwise_only":
@@ -257,6 +329,10 @@ def test_rht_with_quantization_block_tiling_versus_reference(
         return_transpose = True
     else:
         raise ValueError(f"Invalid quantize mode: {quantize_mode}")
+    if input_kind == "nan_blocks" and (
+        torch.cuda.get_device_capability()[0] != 10 or row_scaled or M % 64 or N % 128
+    ):
+        pytest.skip("NaN inputs are checked on the shapes the SM 10.x RHT cast fusion takes")
 
     check_quantization_nvfp4_versus_reference(
         x_dtype=x_dtype,
@@ -268,6 +344,8 @@ def test_rht_with_quantization_block_tiling_versus_reference(
         use_cpp_allocator=use_cpp_allocator,
         with_random_sign_mask=with_random_sign_mask,
         row_scaled=row_scaled,
+        swizzled_scale=swizzled_scale,
+        input_kind=input_kind,
     )
 
 

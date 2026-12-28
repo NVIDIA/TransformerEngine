@@ -40,6 +40,7 @@
 #include "cutlass/util/GPU_Clock.hpp"
 #include "cutlass/util/command_line.h"
 #include "cutlass/util/print_error.hpp"
+#include "hadamard_transform_cast_fusion_cutedsl.cuh"
 
 // clang-format off
 
@@ -1331,6 +1332,11 @@ void hadamard_transform_cast_fusion(const Tensor &input_, Tensor &output_,
   NVTE_CHECK(n % hadamard_dimension == 0, "row_length must be divisible by hadamard_dimension.");
 
   NVTE_CHECK(m % hadamard_dimension == 0, "num_rows must be divisible by hadamard_dimension");
+
+  if (cutedsl_backend::nvfp4_quantize_with_rht_cutedsl(input_, &output_, hadamard_matrix_,
+                                                       quant_config, stream)) {
+    return;
+  }
 
   // SM120/121 do not provide TMEM. Reuse the NVFP4 1D TMA pipeline and perform the
   // 16-point columnwise RHT in registers, while leaving the SM100/110 UMMA/TMEM path below intact.
