@@ -150,7 +150,9 @@ def _row_id_map_pass_2_kernel(
     )
 
     workspace_off = tl.arange(0, WORKSPACE_LOAD_WIDTH)
-    n_tokens_per_chunk = tl.load(workspace_ptr + workspace_off, mask=workspace_off < chunk_idx)
+    n_tokens_per_chunk = tl.load(
+        workspace_ptr + workspace_off, mask=workspace_off < chunk_idx, other=0
+    )
     row_id = tl.where(
         row_id_within_token_block == 0,
         -1,
