@@ -26,7 +26,8 @@ from typing import List, Optional, Tuple
 import torch
 import triton
 import triton.language as tl
-import transformer_engine_torch as tex
+
+from transformer_engine.pytorch.constants import DType
 
 __all__ = ["cast_master_weights_to_mxfp8"]
 
@@ -213,7 +214,7 @@ def _supported(params, use_fsdp_shard_model_weights) -> Optional[tuple]:
     for model_weight, master_weight, start_offset, fragment in params:
         if model_weight.dtype != model_dtype or len(model_weight.shape) != 2:
             return None
-        if model_weight._fp8_dtype != tex.DType.kFloat8E4M3:
+        if model_weight._fp8_dtype != DType.kFloat8E4M3:
             return None
         rsi, csi = model_weight._rowwise_scale_inv, model_weight._columnwise_scale_inv
         if rsi is None or rsi.dim() != 2 or (csi is not None and csi.dim() != 2):
