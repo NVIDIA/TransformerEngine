@@ -4604,6 +4604,7 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
         softmax_type,
         softmax_offset,
         fp8_output,
+        is_gemm_a2a_fused,
     ):
         # pylint: disable=missing-function-docstring
         nvtx_range_push("transformer_engine.AttnFuncWithCPAndQKVOA2A.forward")
@@ -4643,7 +4644,7 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
             "cp_comm_type='a2a' requires seq_len % 2 == 0 for Q, K, V. Found seq_len_q ="
             f" {q.shape[seq_dim_qkv]}, seq_len_kv = {k.shape[seq_dim_qkv]}, cp_size = {cp_size}."
         )
-        assert q.shape[-2] % cp_size == 0 and k.shape[-2] % cp_size == 0, (
+        assert is_gemm_a2a_fused or (q.shape[-2] % cp_size == 0 and k.shape[-2] % cp_size == 0), (
             "cp_comm_type='a2a' requires num_heads % cp_size == 0 for Q, K, V. Found num_heads_q ="
             f" {q.shape[-2]}, num_heads_kv = {k.shape[-2]}, cp_size = {cp_size}."
         )
@@ -4740,24 +4741,25 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
         # FP8DS/FP8CS: torch.uint8
         # MXFP8:       torch.float16 or torch.bfloat16
         # F16:         torch.float16 or torch.bfloat16
-        # a2a: gather s and split h
-        # [b, s//cp, h, d] -> [b, s, h//cp, d]
-        # [s//cp, b, h, d] -> [s, b, h//cp, d]
-        # [t//cp, h, d] -> [t, h//cp, d]
-        chunk_ids_for_a2a = get_seq_chunk_ids_for_reordering_before_attn(cp_size, q.device)
-        q, k, v = flash_attn_a2a_communicate(
-            [q, k, v],
-            chunk_ids_for_a2a,
-            seq_dim_qkv,
-            cp_size,
-            cp_group,
-            cp_stream,
-            before_attn=True,
-            qkv_format=qkv_format,
-            cu_seqlens_q_padded=cu_seqlens_q_padded,
-            cu_seqlens_kv_padded=cu_seqlens_kv_padded,
-            a2a_input_names=["q", "k", "v"],
-        )
+        if not is_gemm_a2a_fused:
+            # a2a: gather s and split h
+            # [b, s//cp, h, d] -> [b, s, h//cp, d]
+            # [s//cp, b, h, d] -> [s, b, h//cp, d]
+            # [t//cp, h, d] -> [t, h//cp, d]
+            chunk_ids_for_a2a = get_seq_chunk_ids_for_reordering_before_attn(cp_size, q.device)
+            q, k, v = flash_attn_a2a_communicate(
+                [q, k, v],
+                chunk_ids_for_a2a,
+                seq_dim_qkv,
+                cp_size,
+                cp_group,
+                cp_stream,
+                before_attn=True,
+                qkv_format=qkv_format,
+                cu_seqlens_q_padded=cu_seqlens_q_padded,
+                cu_seqlens_kv_padded=cu_seqlens_kv_padded,
+                a2a_input_names=["q", "k", "v"],
+            )
 
         # softmax_offset: split h
         # [1, h, 1, 1] -> [1, h//cp, 1, 1]
@@ -4912,28 +4914,29 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
             if qkv_format == "thd" and pad_between_seqs:
                 _zero_thd_padding((out_,), cu_seqlens_q, cu_seqlens_q_padded)
 
-        # a2a: split s and gather h
-        # [b, s, h//cp, d] -> [b*s//cp, h, d]
-        # [s, b, h//cp, d] -> [s//cp*b, h, d]
-        # [t, h//cp, d] -> [t//cp, h, d]
         if isinstance(out_, Float8TensorStorage):
             out_ = out_._data
-        chunk_ids_for_a2a = get_seq_chunk_ids_for_reordering_after_attn(cp_size, out_.device)
-        out_ = flash_attn_a2a_communicate(
-            out_,
-            chunk_ids_for_a2a,
-            seq_dim_o,
-            cp_size,
-            cp_group,
-            cp_stream,
-            before_attn=False,
-            qkv_format=o_format,
-            cu_seqlens_q_padded=cu_seqlens_q_padded,
-            a2a_input_names=["out"],
-        )
-        # [b*s//cp, h, d] -> [b, s//cp, h, d]
-        # [s//cp*b, h, d] -> [s//cp, b, h, d]
-        # [t//cp, h, d] -> [t//cp, h, d]
+        if not is_gemm_a2a_fused:
+            # a2a: split s and gather h
+            # [b, s, h//cp, d] -> [b*s//cp, h, d]
+            # [s, b, h//cp, d] -> [s//cp*b, h, d]
+            # [t, h//cp, d] -> [t//cp, h, d]
+            chunk_ids_for_a2a = get_seq_chunk_ids_for_reordering_after_attn(cp_size, out_.device)
+            out_ = flash_attn_a2a_communicate(
+                out_,
+                chunk_ids_for_a2a,
+                seq_dim_o,
+                cp_size,
+                cp_group,
+                cp_stream,
+                before_attn=False,
+                qkv_format=o_format,
+                cu_seqlens_q_padded=cu_seqlens_q_padded,
+                a2a_input_names=["out"],
+            )
+            # [b*s//cp, h, d] -> [b, s//cp, h, d]
+            # [s//cp*b, h, d] -> [s//cp, b, h, d]
+            # [t//cp, h, d] -> [t//cp, h, d]
         out_ = out_.view(orig_o_shape)
 
         # out_ret: output tensor for forward pass
@@ -5010,6 +5013,9 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
             cu_seqlens_kv_padded,
             *aux_ctx_tensors,
         )
+        if is_gemm_a2a_fused:
+            assert all(obj is None for obj in tensor_objects)
+        ctx.is_gemm_a2a_fused = is_gemm_a2a_fused
         ctx.save_for_backward(*tensors_to_save)
         ctx.tensor_objects = tensor_objects
 
@@ -5061,6 +5067,9 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
         nvtx_range_push("transformer_engine.AttnFuncWithCPAndQKVOA2A.backward")
         cp_size = get_distributed_world_size(ctx.cp_group)
 
+        # Plain external tensors remain owned by autograd, including retained
+        # graphs; do not consume restoration metadata on the first backward.
+        saved = ctx.saved_tensors if ctx.is_gemm_a2a_fused else restore_from_func_ctx(ctx)
         (
             q_fp8,
             k_fp8,
@@ -5075,7 +5084,7 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
             cu_seqlens_q_padded,
             cu_seqlens_kv_padded,
             *aux_ctx_tensors,
-        ) = restore_from_func_ctx(ctx)
+        ) = saved
 
         _, seq_dim_dqkv, _ = get_bsh_dims(ctx.dqkv_format)
         _, seq_dim_do, _ = get_bsh_dims(ctx.o_format)
@@ -5108,23 +5117,24 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
         # dout:
         # FP8DS/CS: torch.uint8
         # MXFP8/F16: torch.float16 or torch.bfloat16
-        # a2a: gather s and split h
-        # [b, s//cp, h, d] -> [b, s, h//cp, d]
-        # [s//cp, b, h, d] -> [s, b, h//cp, d]
-        # [t//cp, h, d] -> [t, h//cp, d]
-        chunk_ids_for_a2a = get_seq_chunk_ids_for_reordering_before_attn(cp_size, dout.device)
-        dout = flash_attn_a2a_communicate(
-            dout,
-            chunk_ids_for_a2a,
-            seq_dim_do,
-            cp_size,
-            ctx.cp_group,
-            ctx.cp_stream,
-            before_attn=True,
-            qkv_format=ctx.o_format,
-            cu_seqlens_q_padded=cu_seqlens_q_padded,
-            a2a_input_names=["dout"],
-        )
+        if not ctx.is_gemm_a2a_fused:
+            # a2a: gather s and split h
+            # [b, s//cp, h, d] -> [b, s, h//cp, d]
+            # [s//cp, b, h, d] -> [s, b, h//cp, d]
+            # [t//cp, h, d] -> [t, h//cp, d]
+            chunk_ids_for_a2a = get_seq_chunk_ids_for_reordering_before_attn(cp_size, dout.device)
+            dout = flash_attn_a2a_communicate(
+                dout,
+                chunk_ids_for_a2a,
+                seq_dim_do,
+                cp_size,
+                ctx.cp_group,
+                ctx.cp_stream,
+                before_attn=True,
+                qkv_format=ctx.o_format,
+                cu_seqlens_q_padded=cu_seqlens_q_padded,
+                a2a_input_names=["dout"],
+            )
 
         flash_attn_bwd = None
         if not ctx.use_fused_attention:
@@ -5318,24 +5328,25 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
         # dq, dk, dv:
         # FP8DS: torch.uint8
         # FP8CS/MXFP8/F16: torch.float16 or torch.bfloat16
-        # a2a: gather s and split h
-        # [b, s//cp, h, d] -> [b, s, h//cp, d]
-        # [s//cp, b, h, d] -> [s, b, h//cp, d]
-        # [t//cp, h, d] -> [t, h//cp, d]
-        chunk_ids_for_a2a = get_seq_chunk_ids_for_reordering_after_attn(cp_size, dq.device)
-        dq, dk, dv = flash_attn_a2a_communicate(
-            [dq, dk, dv],
-            chunk_ids_for_a2a,
-            seq_dim_dqkv,
-            cp_size,
-            ctx.cp_group,
-            ctx.cp_stream,
-            before_attn=False,
-            qkv_format=ctx.dqkv_format,
-            cu_seqlens_q_padded=cu_seqlens_q_padded,
-            cu_seqlens_kv_padded=cu_seqlens_kv_padded,
-            a2a_input_names=["dq", "dk", "dv"],
-        )
+        if not ctx.is_gemm_a2a_fused:
+            # a2a: split s and gather h
+            # [b, s, h//cp, d] -> [b*s//cp, h, d]
+            # [s, b, h//cp, d] -> [s//cp*b, h, d]
+            # [t, h//cp, d] -> [t//cp, h, d]
+            chunk_ids_for_a2a = get_seq_chunk_ids_for_reordering_after_attn(cp_size, dq.device)
+            dq, dk, dv = flash_attn_a2a_communicate(
+                [dq, dk, dv],
+                chunk_ids_for_a2a,
+                seq_dim_dqkv,
+                cp_size,
+                ctx.cp_group,
+                ctx.cp_stream,
+                before_attn=False,
+                qkv_format=ctx.dqkv_format,
+                cu_seqlens_q_padded=cu_seqlens_q_padded,
+                cu_seqlens_kv_padded=cu_seqlens_kv_padded,
+                a2a_input_names=["dq", "dk", "dv"],
+            )
         dq, dk, dv = [
             x.view(y)
             for x, y in zip([dq, dk, dv], [ctx.orig_q_shape, ctx.orig_k_shape, ctx.orig_v_shape])
@@ -5409,6 +5420,7 @@ class AttnFuncWithCPAndQKVOA2A(torch.autograd.Function):
             None,
             d_softmax_offset,
             None,
+            None,  # is_gemm_a2a_fused
         )
 
 
@@ -5562,6 +5574,7 @@ def attn_forward_func_with_cp(
     layer_number=1,
     return_max_logit=False,
     load_balancing_strategy=CPLoadBalancingStrategy.DUAL_CHUNK_SWAP,
+    is_gemm_a2a_fused=False,
 ) -> torch.Tensor:
     """
     Attention implementation with context parallelism (CP). CP partitions tensors along the sequence
@@ -5733,6 +5746,15 @@ def attn_forward_func_with_cp(
         softcap,
     ]
 
+    if is_gemm_a2a_fused:
+        assert (
+            cp_comm_type == "a2a"
+            and load_balancing_strategy is CPLoadBalancingStrategy.DUAL_CHUNK_SWAP
+        )
+        assert not fp8 and q.dtype == torch.bfloat16 and get_distributed_world_size(cp_group) > 1
+        assert dropout_p == 0 and softmax_type == "vanilla" and not return_max_logit
+        assert not pad_between_seqs
+
     if cp_comm_type in ["p2p", "a2a+p2p"]:
         args += [
             fp8,
@@ -5777,6 +5799,7 @@ def attn_forward_func_with_cp(
             softmax_type,
             softmax_offset,
             fp8_output,
+            is_gemm_a2a_fused,
         ]
         out = AttnFuncWithCPAndQKVOA2A.apply(*args)
     else:

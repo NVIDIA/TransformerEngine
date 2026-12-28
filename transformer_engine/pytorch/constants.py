@@ -12,6 +12,14 @@ import transformer_engine_torch as tex
 from .dtype import DType
 
 
+class _FusedProjectionsWithCP(enum.IntFlag):
+    """CP projections whose forward and input-gradient use fused kernels."""
+
+    QKV = 1
+    OUT = 2
+    ALL = QKV | OUT
+
+
 class CPLoadBalancingStrategy(enum.Enum):
     """Token partition strategy for context-parallel attention.
 
