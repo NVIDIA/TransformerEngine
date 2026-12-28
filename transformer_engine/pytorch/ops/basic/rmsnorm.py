@@ -323,6 +323,8 @@ class RMSNorm(BasicOperation):
     ) -> torch.Tensor:
         """Every operand in this function has a defined ONNX translation."""
         weight = self.weight + 1 if self.zero_centered_gamma else self.weight
-        variance = input_.pow(2).mean(-1, keepdim=True)
-        normalized = input_ * torch.rsqrt(variance + self.eps)
-        return normalized * weight
+        out_dtype = torch.promote_types(input_.dtype, weight.dtype)
+        x = input_.to(torch.float32)
+        variance = x.pow(2).mean(-1, keepdim=True)
+        normalized = x * torch.rsqrt(variance + self.eps)
+        return (normalized * weight.to(torch.float32)).to(out_dtype)
