@@ -469,21 +469,15 @@ def _make_graphed_callables(
     graph_callables = [None for _ in range(len(flatten_sample_args))]
 
     def _returned_param_grad_clone_slots(static_grad_inputs, module_params):
-        """Snapshot static grad slots that need clones before returning from Graphed.backward."""
+        """Return, per static grad slot, whether Graphed.backward clones the returned grad."""
         if not clone_param_grads_on_return:
             return (False,) * len(static_grad_inputs)
         module_param_start = len(static_grad_inputs) - len(module_params)
-        # `skip_backward_post_hook` marks parameters whose gradient lifetime is
-        # managed by the delayed-wgrad module hook. With fused accumulation,
-        # the actual wgrad is written directly to `main_grad` and no weight grad
-        # is returned. These slots do not need clones.
-        return tuple(
-            idx >= module_param_start
-            and not getattr(
-                module_params[idx - module_param_start], "skip_backward_post_hook", False
-            )
-            for idx in range(len(static_grad_inputs))
-        )
+        # Every module-param slot is cloned, including those of delayed-wgrad parameters
+        # (`skip_backward_post_hook`): their main backward still returns bias grads when the
+        # backward runs in FP8, and LayerNormMLP's FC1 bias grad with GELU without FP8.
+        # Slots of parameters that get no grad are None and are not cloned.
+        return tuple(idx >= module_param_start for idx in range(len(static_grad_inputs)))
 
     # For cases with multiple active RNG states, e.g. TP.
     for _, state in get_all_rng_states().items():
