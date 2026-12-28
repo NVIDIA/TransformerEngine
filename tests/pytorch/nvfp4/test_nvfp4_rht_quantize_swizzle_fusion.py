@@ -6,7 +6,7 @@
 
 Mirrors ``tests/pytorch/mxfp8/test_mxfp8_quantize_swizzle_fusion.py``: when
 the quantizer has ``optimize_for_gemm=True`` and the input is eligible for
-the RHT cast-fusion kernel (bf16, rows%64==0, cols%128==0, SM 100/110), the
+the RHT cast-fusion kernel (bf16, rows%64==0, cols%64==0 on SM 100/110), the
 kernel should emit scale factors directly in the GEMM-swizzled layout
 ``cuBLAS LT`` consumes, eliminating the otherwise-required
 ``nvte_swizzle_scaling_factors`` pass between quantize and GEMM.
@@ -211,8 +211,10 @@ def _make_swizzle_fusion_quantizer() -> NVFP4Quantizer:
     [
         # Eligible shapes (fused cast-fusion kernel bakes swizzled SF in).
         (64, 128),
+        (64, 192),
+        (128, 192),
         (128, 256),
-        # Ineligible shapes (cols%128 != 0 / rows%64 != 0): the fused kernel is
+        # Ineligible shapes (cols%64 != 0 / rows%64 != 0): the fused kernel is
         # gated off, so they take the unfused quantize path and their compact SF
         # are swizzled afterwards. (8192, 11328)-class production shapes.
         (64, 144),
@@ -243,3 +245,84 @@ def test_nvfp4_rht_swizzle_fusion_end_to_end_swizzled(M: int, N: int) -> None:
         f"({M}, {N}) with optimize_for_gemm=True + with_rht=True, "
         f"got {result._with_gemm_swizzled_scales}"
     )
+
+
+@pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
+@pytest.mark.parametrize(
+    "M, N",
+    [
+        (64, 64),
+        (64, 192),
+        (128, 192),
+        (192, 192),
+        (256, 320),
+        (256, 61760),
+    ],
+)
+@pytest.mark.parametrize("quantize_mode", ["rowwise_only", "both_directions", "columnwise_only"])
+def test_nvfp4_rht_quantize_swizzle_fusion_64_aligned_padded(
+    M: int,
+    N: int,
+    quantize_mode: str,
+) -> None:
+    """In-kernel swizzled SF output matches zero-padded reference swizzle for 64-aligned shapes."""
+    return_rowwise = quantize_mode in ("rowwise_only", "both_directions")
+    return_transpose = quantize_mode in ("columnwise_only", "both_directions")
+
+    torch.manual_seed(0)
+    x = torch.randn((M, N), dtype=torch.bfloat16, device="cuda")
+
+    quantizer = NVFP4Quantizer(
+        fp4_dtype=te.DType.kFloat4E2M1,
+        rowwise=return_rowwise,
+        columnwise=return_transpose,
+        with_amax_reduction=False,
+        amax_reduction_group=None,
+        with_rht=True,
+        with_post_rht_amax=True,
+        with_random_sign_mask=True,
+    )
+    quantizer_swf = quantizer.copy()
+    quantizer_swf.optimize_for_gemm = True
+
+    out_swf = quantizer_swf(x)
+    assert out_swf._with_gemm_swizzled_scales is True
+
+    if (10, 0) <= torch.cuda.get_device_capability() <= (11, 0) and (M, N) == (128, 192):
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            quantizer_swf(x)
+        names = [event.name for event in prof.events()]
+        assert any("row_col_rht_gemm_device" in name for name in names)
+        assert not any(
+            "swizzle_row_scaling" in name for name in names
+        ), f"Unexpected separate swizzle kernel launched for (128, 192): {names}"
+
+    qx_swf, sx_swf, amax_row_swf, qx_t_swf, sx_t_swf, amax_col_swf = _unpack_quantized_tensor(
+        out_swf
+    )
+    qx_ref, sx_ref, amax_row_ref, qx_t_ref, sx_t_ref, amax_col_ref = _unpack_quantized_tensor(
+        quantizer(x)
+    )
+
+    if return_rowwise:
+        torch.testing.assert_close(qx_swf, qx_ref, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(amax_row_swf, amax_row_ref, atol=0.0, rtol=0.0)
+        sx_ref_padded = torch.zeros_like(sx_ref)
+        sx_ref_padded[:M, : N // 16] = sx_ref[:M, : N // 16]
+        sx_ref_swizzled = swizzle_nvfp4_scale(
+            sx_ref_padded.shape[0], sx_ref_padded.shape[1] * 16, sx_ref_padded, columnwise=False
+        )
+        torch.testing.assert_close(sx_swf, sx_ref_swizzled, atol=0.0, rtol=0.0)
+
+    if return_transpose:
+        torch.testing.assert_close(qx_t_swf, qx_t_ref, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(amax_col_swf, amax_col_ref, atol=0.0, rtol=0.0)
+        sx_t_ref_padded = torch.zeros_like(sx_t_ref)
+        sx_t_ref_padded[:N, : M // 16] = sx_t_ref[:N, : M // 16]
+        sx_t_ref_swizzled = swizzle_nvfp4_scale(
+            sx_t_ref_padded.shape[0],
+            sx_t_ref_padded.shape[1] * 16,
+            sx_t_ref_padded,
+            columnwise=False,
+        )
+        torch.testing.assert_close(sx_t_swf, sx_t_ref_swizzled, atol=0.0, rtol=0.0)

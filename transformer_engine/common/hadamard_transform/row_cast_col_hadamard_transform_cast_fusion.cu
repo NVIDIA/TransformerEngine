@@ -1348,7 +1348,25 @@ void hadamard_transform_cast_fusion(const Tensor &input_, Tensor &output_,
     return;
   }
 
+  // Pick k_tile_size (multiple of 128 in [256, 1024]) to minimize SM wave-tail waste
+  // on smaller M (e.g. [8192 x 10240] and [8192 x 5120] on GB300 152 SMs / Rubin 212 SMs).
   int k_tile_size = 1024;
+  {
+    const uint32_t tiles_in_m = static_cast<uint32_t>((n + 127) / 128);
+    const uint32_t n_epilogue_tiles = static_cast<uint32_t>((m + 127) / 128);
+    const uint32_t max_k = std::min<uint32_t>(8u, std::max<uint32_t>(1u, n_epilogue_tiles));
+    double best_cost = 1e30;
+    for (uint32_t k = max_k; k >= 2; --k) {
+      const uint32_t sched_n = (n_epilogue_tiles + k - 1) / k;
+      const uint32_t total_tiles = tiles_in_m * sched_n;
+      const uint32_t waves = (total_tiles + sm_count - 1) / sm_count;
+      const double cost = static_cast<double>(waves) * (static_cast<double>(k) + 0.35);
+      if (cost < best_cost) {
+        best_cost = cost;
+        k_tile_size = static_cast<int>(k * 128);
+      }
+    }
+  }
 
   // Honor the output tensor's GEMM-swizzled-scales flag: when set, emit
   // scale factors directly in the layout that the downstream cuBLAS LT NVFP4

@@ -1430,7 +1430,7 @@ void group_hadamard_transform_cast_fusion_graph_safe(const GroupedTensor *input,
 
   auto sm_count = transformer_engine::cuda::sm_count();
 
-  int k_tile_size = 1024;
+  int k_tile_size = (last_logical_dim <= 5120) ? 512 : 1024;
 
   const bool use_swizzle_sf_output = output->with_gemm_swizzled_scales;
 

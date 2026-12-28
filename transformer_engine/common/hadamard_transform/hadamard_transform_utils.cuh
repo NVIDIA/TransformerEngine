@@ -121,6 +121,29 @@ __device__ __forceinline__ void mma_m16_n16_k16_b16_b16_b16_noacc(
   }
 }
 
+__device__ __forceinline__ void mma_m16_n16_k16_bf16_amax_f32(uint32_t a0, uint32_t a1, uint32_t a2,
+                                                              uint32_t a3, uint32_t b0, uint32_t b1,
+                                                              uint32_t b2, uint32_t b3,
+                                                              float& local_amax) {
+  float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n\t"
+      : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+  local_amax = fmaxf(local_amax, fmaxf(fmaxf(fabsf(d0), fabsf(d1)), fmaxf(fabsf(d2), fabsf(d3))));
+  d0 = 0.0f;
+  d1 = 0.0f;
+  d2 = 0.0f;
+  d3 = 0.0f;
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n\t"
+      : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b2), "r"(b3), "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+  local_amax = fmaxf(local_amax, fmaxf(fmaxf(fabsf(d0), fabsf(d1)), fmaxf(fabsf(d2), fabsf(d3))));
+}
+
 template <bool kReturnIdentity, bool kReturnTransposed, bool kInverseHadamardIdentity,
           bool kInverseHadamardTransposed>
 __device__ __forceinline__ void get_hadamard_matrix_fragment(uint32_t* had_frag_i,
