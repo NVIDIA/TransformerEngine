@@ -4,6 +4,9 @@
  * See LICENSE for license information.
  ************************************************************************/
 
+#include <algorithm>
+#include <cstdint>
+
 #include "../common.h"
 #include "transformer_engine/fused_attn.h"
 
@@ -29,12 +32,13 @@ __global__ void reindex_kv_cache_kernel(dtype *k_cache, dtype *v_cache, int *bat
     if (flag || ((batch_indices[batch_idx] - batch_indices[0]) != batch_idx)) {
       int num_tokens = (cu_cached_lens[batch_idx + 1] - cu_cached_lens[batch_idx]) -
                        (cu_new_lens[batch_idx + 1] - cu_new_lens[batch_idx]);
-      int num_elts_k = h_kv * d_k;
-      int num_elts_v = h_kv * d_v;
-      int num_elts = max(num_elts_k, num_elts_v);
+      int64_t num_elts_k = static_cast<int64_t>(h_kv) * d_k;
+      int64_t num_elts_v = static_cast<int64_t>(h_kv) * d_v;
+      int num_elts = h_kv * max(d_k, d_v);
       for (int token_idx = blockIdx.x; token_idx < num_tokens; token_idx += gridDim.x) {
-        int src_offset = batch_indices[batch_idx] * max_seq_len + token_idx;
-        int des_offset = batch_idx * max_seq_len + token_idx;
+        int64_t src_offset =
+            static_cast<int64_t>(batch_indices[batch_idx]) * max_seq_len + token_idx;
+        int64_t des_offset = static_cast<int64_t>(batch_idx) * max_seq_len + token_idx;
         dtype *k_cache_src_offset = k_cache + src_offset * num_elts_k;
         dtype *k_cache_des_offset = k_cache + des_offset * num_elts_k;
         dtype *v_cache_src_offset = v_cache + src_offset * num_elts_v;
@@ -64,20 +68,22 @@ __global__ void copy_to_kv_cache_kernel(dtype *new_k, dtype *new_v, dtype *k_cac
   int page_size = max_seq_len / max_pages_per_seq;
   if (qkv_format == NVTE_QKV_Format::NVTE_BSHD) {
     for (int batch_idx = blockIdx.x; batch_idx < b; batch_idx += gridDim.x) {
-      int *page_list = is_non_paged ? nullptr : page_table + batch_idx * max_pages_per_seq;
+      int *page_list =
+          is_non_paged ? nullptr : page_table + static_cast<int64_t>(batch_idx) * max_pages_per_seq;
       int cached_len = cu_cached_lens[batch_idx + 1] - cu_cached_lens[batch_idx];
       int new_len = cu_new_lens[batch_idx + 1] - cu_new_lens[batch_idx];
-      int num_elts_k = h_kv * d_k;
-      int num_elts_v = h_kv * d_v;
+      int64_t num_elts_k = static_cast<int64_t>(h_kv) * d_k;
+      int64_t num_elts_v = static_cast<int64_t>(h_kv) * d_v;
       int hd = h_kv * max(d_k, d_v);
       for (int i = blockIdx.y; i < new_len; i += gridDim.y) {
         int page_idx = is_non_paged ? batch_idx : page_list[(cached_len - new_len + i) / page_size];
-        dtype *new_token_id_k = new_k + (batch_idx * max_ctx_len + i) * num_elts_k;
-        dtype *new_token_id_v = new_v + (batch_idx * max_ctx_len + i) * num_elts_v;
-        dtype *token_id_k =
-            k_cache + (page_idx * page_size + (cached_len - new_len + i) % page_size) * num_elts_k;
-        dtype *token_id_v =
-            v_cache + (page_idx * page_size + (cached_len - new_len + i) % page_size) * num_elts_v;
+        int64_t new_token_offset = static_cast<int64_t>(batch_idx) * max_ctx_len + i;
+        int64_t cache_token_offset =
+            static_cast<int64_t>(page_idx) * page_size + (cached_len - new_len + i) % page_size;
+        dtype *new_token_id_k = new_k + new_token_offset * num_elts_k;
+        dtype *new_token_id_v = new_v + new_token_offset * num_elts_v;
+        dtype *token_id_k = k_cache + cache_token_offset * num_elts_k;
+        dtype *token_id_v = v_cache + cache_token_offset * num_elts_v;
         for (int j = threadIdx.x; j < hd; j += blockDim.x) {
           if (j < num_elts_k) {
             *(token_id_k + j) = *(new_token_id_k + j);
@@ -90,20 +96,22 @@ __global__ void copy_to_kv_cache_kernel(dtype *new_k, dtype *new_v, dtype *k_cac
     }
   } else if (qkv_format == NVTE_QKV_Format::NVTE_SBHD) {
     for (int batch_idx = blockIdx.x; batch_idx < b; batch_idx += gridDim.x) {
-      int *page_list = is_non_paged ? nullptr : page_table + batch_idx * max_pages_per_seq;
+      int *page_list =
+          is_non_paged ? nullptr : page_table + static_cast<int64_t>(batch_idx) * max_pages_per_seq;
       int cached_len = cu_cached_lens[batch_idx + 1] - cu_cached_lens[batch_idx];
       int new_len = cu_new_lens[batch_idx + 1] - cu_new_lens[batch_idx];
-      int num_elts_k = h_kv * d_k;
-      int num_elts_v = h_kv * d_v;
+      int64_t num_elts_k = static_cast<int64_t>(h_kv) * d_k;
+      int64_t num_elts_v = static_cast<int64_t>(h_kv) * d_v;
       int hd = h_kv * max(d_k, d_v);
       for (int i = blockIdx.y; i < new_len; i += gridDim.y) {
         int page_idx = is_non_paged ? batch_idx : page_list[(cached_len - new_len + i) / page_size];
-        dtype *new_token_id_k = new_k + (i * b + batch_idx) * num_elts_k;
-        dtype *new_token_id_v = new_v + (i * b + batch_idx) * num_elts_v;
-        dtype *token_id_k =
-            k_cache + (page_idx * page_size + (cached_len - new_len + i) % page_size) * num_elts_k;
-        dtype *token_id_v =
-            v_cache + (page_idx * page_size + (cached_len - new_len + i) % page_size) * num_elts_v;
+        int64_t new_token_offset = static_cast<int64_t>(i) * b + batch_idx;
+        int64_t cache_token_offset =
+            static_cast<int64_t>(page_idx) * page_size + (cached_len - new_len + i) % page_size;
+        dtype *new_token_id_k = new_k + new_token_offset * num_elts_k;
+        dtype *new_token_id_v = new_v + new_token_offset * num_elts_v;
+        dtype *token_id_k = k_cache + cache_token_offset * num_elts_k;
+        dtype *token_id_v = v_cache + cache_token_offset * num_elts_v;
         for (int j = threadIdx.x; j < hd; j += blockDim.x) {
           if (j < num_elts_k) {
             *(token_id_k + j) = *(new_token_id_k + j);
@@ -116,20 +124,22 @@ __global__ void copy_to_kv_cache_kernel(dtype *new_k, dtype *new_v, dtype *k_cac
     }
   } else if (qkv_format == NVTE_QKV_Format::NVTE_THD) {
     for (int batch_idx = blockIdx.x; batch_idx < b; batch_idx += gridDim.x) {
-      int *page_list = is_non_paged ? nullptr : page_table + batch_idx * max_pages_per_seq;
+      int *page_list =
+          is_non_paged ? nullptr : page_table + static_cast<int64_t>(batch_idx) * max_pages_per_seq;
       int cached_len = cu_cached_lens[batch_idx + 1] - cu_cached_lens[batch_idx];
       int new_len = cu_new_lens[batch_idx + 1] - cu_new_lens[batch_idx];
-      int num_elts_k = h_kv * d_k;
-      int num_elts_v = h_kv * d_v;
+      int64_t num_elts_k = static_cast<int64_t>(h_kv) * d_k;
+      int64_t num_elts_v = static_cast<int64_t>(h_kv) * d_v;
       int hd = h_kv * max(d_k, d_v);
       for (int i = blockIdx.y; i < new_len; i += gridDim.y) {
         int page_idx = is_non_paged ? batch_idx : page_list[(cached_len - new_len + i) / page_size];
-        dtype *new_token_id_k = new_k + (cu_new_lens[batch_idx] + i) * num_elts_k;
-        dtype *new_token_id_v = new_v + (cu_new_lens[batch_idx] + i) * num_elts_v;
-        dtype *token_id_k =
-            k_cache + (page_idx * page_size + (cached_len - new_len + i) % page_size) * num_elts_k;
-        dtype *token_id_v =
-            v_cache + (page_idx * page_size + (cached_len - new_len + i) % page_size) * num_elts_v;
+        int64_t new_token_offset = static_cast<int64_t>(cu_new_lens[batch_idx]) + i;
+        int64_t cache_token_offset =
+            static_cast<int64_t>(page_idx) * page_size + (cached_len - new_len + i) % page_size;
+        dtype *new_token_id_k = new_k + new_token_offset * num_elts_k;
+        dtype *new_token_id_v = new_v + new_token_offset * num_elts_v;
+        dtype *token_id_k = k_cache + cache_token_offset * num_elts_k;
+        dtype *token_id_v = v_cache + cache_token_offset * num_elts_v;
         for (int j = threadIdx.x; j < hd; j += blockDim.x) {
           if (j < num_elts_k) {
             *(token_id_k + j) = *(new_token_id_k + j);
@@ -159,7 +169,7 @@ void copy_to_kv_cache_launcher(Tensor new_k, Tensor new_v, Tensor k_cache, Tenso
           reinterpret_cast<int *>(cu_cached_lens.data.dptr), h_kv, d_k, d_v, b, max_seq_len);
       NVTE_CHECK_CUDA(cudaGetLastError());
     }
-    dim3 grid_size(b, max_ctx_len);
+    dim3 grid_size(b, std::min(max_ctx_len, 65535));
     copy_to_kv_cache_kernel<<<grid_size, block_size, 0, stream>>>(
         reinterpret_cast<dtype *>(new_k.data.dptr), reinterpret_cast<dtype *>(new_v.data.dptr),
         reinterpret_cast<dtype *>(k_cache.data.dptr), reinterpret_cast<dtype *>(v_cache.data.dptr),
@@ -198,12 +208,13 @@ __global__ void convert_thd_to_bshd_kernel(scalar_t *tensor, scalar_t *new_tenso
   // tensor: thd; new_tensor: bshd
   // cu_seqlens: [b + 1]
   for (int batch_idx = blockIdx.x; batch_idx < b; batch_idx += gridDim.x) {
-    int num_elts = (cu_seqlens[batch_idx + 1] - cu_seqlens[batch_idx]) * h * d;
-    int thd_offset = cu_seqlens[batch_idx] * h * d;
-    int bshd_offset = batch_idx * max_seq_len * h * d;
+    int64_t num_elts =
+        static_cast<int64_t>(cu_seqlens[batch_idx + 1] - cu_seqlens[batch_idx]) * h * d;
+    int64_t thd_offset = static_cast<int64_t>(cu_seqlens[batch_idx]) * h * d;
+    int64_t bshd_offset = static_cast<int64_t>(batch_idx) * max_seq_len * h * d;
     scalar_t *thd_token = tensor + thd_offset;
     scalar_t *bshd_token = new_tensor + bshd_offset;
-    for (int i = threadIdx.x; i < num_elts; i += blockDim.x) {
+    for (int64_t i = threadIdx.x; i < num_elts; i += blockDim.x) {
       *(bshd_token + i) = *(thd_token + i);
     }
   }
@@ -237,13 +248,13 @@ __global__ void convert_bshd_to_thd_kernel(scalar_t *tensor, scalar_t *new_tenso
   // tensor: bshd; new_tensor: thd
   // cu_seqlens: [b + 1]
   for (int batch_idx = blockIdx.x; batch_idx < b; batch_idx += gridDim.x) {
-    int seqlen = cu_seqlens[batch_idx + 1] - cu_seqlens[batch_idx];
-    int num_elts = seqlen * h * d;
-    int bshd_offset = batch_idx * max_seq_len * h * d;
-    int thd_offset = cu_seqlens[batch_idx] * h * d;
+    int64_t seqlen = static_cast<int64_t>(cu_seqlens[batch_idx + 1] - cu_seqlens[batch_idx]);
+    int64_t num_elts = seqlen * h * d;
+    int64_t bshd_offset = static_cast<int64_t>(batch_idx) * max_seq_len * h * d;
+    int64_t thd_offset = static_cast<int64_t>(cu_seqlens[batch_idx]) * h * d;
     scalar_t *bshd_token = tensor + bshd_offset;
     scalar_t *thd_token = new_tensor + thd_offset;
-    for (int i = threadIdx.x; i < num_elts; i += blockDim.x) {
+    for (int64_t i = threadIdx.x; i < num_elts; i += blockDim.x) {
       *(thd_token + i) = *(bshd_token + i);
     }
   }
