@@ -15,6 +15,7 @@
 
 #include "../../common.h"
 #include "../../transpose/transpose.h"
+#include "../../util/system.h"
 #include "../../utils.cuh"
 #include "../fp8/gated_fp8.cuh"
 #include "../mxfp8/gated_mxfp8.cuh"
@@ -22,6 +23,31 @@
 
 namespace transformer_engine {
 namespace dispatch {
+
+// Function-pointer comparison is not a constant expression on older GCC,
+// so match the activation through template specialization instead.
+template <auto F, auto G>
+struct is_same_act : std::false_type {};
+template <auto F>
+struct is_same_act<F, F> : std::true_type {};
+
+/*! \brief Gated forward with the vectorized pointwise kernel.
+ *
+ *  With NVTE_USE_FAST_MATH=1, SwiGLU with a non-FP8 output computes SiLU with silu_fast.
+ */
+template <typename ParamOP, float (*ActOP)(float, const ParamOP &)>
+void cast_gated_fwd_pointwise(const Tensor &input, Tensor *output, ParamOP &p,
+                              cudaStream_t stream) {
+  if constexpr (std::is_same_v<ParamOP, Empty>) {
+    if constexpr (is_same_act<ActOP, &silu<fp32, fp32>>::value) {
+      if (!is_fp8_dtype(output->dtype()) && getenv<bool>("NVTE_USE_FAST_MATH")) {
+        fp8::cast_gated_fwd<Empty, silu_fast<fp32, fp32>>(input, output, p, stream);
+        return;
+      }
+    }
+  }
+  fp8::cast_gated_fwd<ParamOP, ActOP>(input, output, p, stream);
+}
 
 template <typename ParamOP, float (*ActOP)(float, const ParamOP &)>
 void quantize_gated_fwd_helper(const NVTETensor nvte_input, NVTETensor nvte_output, ParamOP &p,
@@ -59,7 +85,7 @@ void quantize_gated_fwd_helper(const NVTETensor nvte_input, NVTETensor nvte_outp
         fp8::cast_gated_tma</*IS_BWD=*/false, ParamOP, ActOP, nullptr>(input, dummy_grad_tensor,
                                                                        output, p, stream);
       } else {
-        fp8::cast_gated_fwd<ParamOP, ActOP>(input, output, p, stream);
+        cast_gated_fwd_pointwise<ParamOP, ActOP>(input, output, p, stream);
       }
       if (is_fp8_dtype(output->dtype()) && output->has_columnwise_data()) {
         // FP8 kernel only populates row-wise data, so perform

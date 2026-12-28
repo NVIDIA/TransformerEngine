@@ -82,6 +82,15 @@ __device__ inline OType silu(const IType val, const Empty& e) {
   return cval * sigmoid<float, float>(cval, e);
 }
 
+// SiLU computed as nvcc --use_fast_math computes silu above: the fast exponential and an
+// approximate division. torch.compile's Triton kernels also compute SiLU this way. The
+// gated forward uses it for non-FP8 outputs when NVTE_USE_FAST_MATH=1.
+template <typename OType, typename IType>
+__device__ inline OType silu_fast(const IType val, const Empty&) {
+  const float cval = val;
+  return cval * __fdividef(1.0f, 1.0f + __expf(-cval));
+}
+
 template <typename OType, typename IType>
 __device__ inline OType clamped_silu(const IType val, const ClampedSwiGLUParam& p) {
   const float cval = min(p.limit, static_cast<float>(val));  // Clamping
