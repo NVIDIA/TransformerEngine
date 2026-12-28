@@ -2138,6 +2138,19 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         """
         self.wgrad_accumulation_and_reduce_hooks.append(wgrad_accumulation_and_reduce_hook)
 
+    def _has_trainable_weights(self) -> bool:
+        """Return whether any GEMM weight parameter requires gradients."""
+        if hasattr(self, "weight_names") and self.weight_names:
+            return any(
+                weight is not None and weight.requires_grad
+                for weight in (getattr(self, name, None) for name in self.weight_names)
+            )
+        try:
+            weights = self._get_weight_tensors()
+        except NotImplementedError:
+            return True
+        return any(weight is not None and weight.requires_grad for weight in weights)
+
     def need_backward_dw(self):
         """
         Check if this module needs to execute the delayed weight gradient computation.
@@ -2145,7 +2158,11 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         should actually be executed or just return without doing anything.
         User can also manually call this method to check that before calling into backward_dw().
         """
-        return self.wgrad_store is not None and self.wgrad_store.delay_wgrad_compute()
+        if self.wgrad_store is None or not self.wgrad_store.delay_wgrad_compute():
+            return False
+        if self.wgrad_store.context is not None and not self.wgrad_store.context.empty():
+            return True
+        return self._has_trainable_weights()
 
     def backward_dw(self):
         """
@@ -2153,6 +2170,8 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
         This method is called after the main backward pass to compute weight gradients.
         """
         if not self.need_backward_dw():
+            return
+        if self.wgrad_store.context is None or self.wgrad_store.context.empty():
             return
         with get_nvtx_range_context(f"_{self.__class__.__name__}_wgrad"):
             (wgrad, bgrad), _ = self.wgrad_store.pop()

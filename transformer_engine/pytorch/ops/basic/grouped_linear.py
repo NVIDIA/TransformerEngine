@@ -430,7 +430,17 @@ class GroupedLinear(BasicOperation):
 
     def need_backward_dw(self) -> bool:
         """Return whether :meth:`backward_dw` must run to finish weight gradients."""
-        return self.wgrad_store is not None and self.wgrad_store.delay_wgrad_compute()
+        if self.wgrad_store is None or not self.wgrad_store.delay_wgrad_compute():
+            return False
+        if self.wgrad_store.context is not None and not self.wgrad_store.context.empty():
+            return True
+        if self.single_grouped_weight:
+            weight = getattr(self, "weight", None)
+            return weight is not None and weight.requires_grad
+        return any(
+            getattr(self, f"weight{group_idx}").requires_grad
+            for group_idx in range(self.num_groups)
+        )
 
     def backward_dw(self) -> None:
         """Execute delayed weight gradient grouped GEMMs (see ``delay_wgrad_compute``)."""
