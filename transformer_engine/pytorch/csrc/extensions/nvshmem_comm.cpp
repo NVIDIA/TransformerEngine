@@ -200,8 +200,8 @@ std::vector<at::Tensor> nvshmem_cp_global_grad_return_execute(
     const std::vector<at::Tensor> &peer_grad_key_returns,
     const std::vector<at::Tensor> &peer_grad_value_returns,
     const std::vector<at::Tensor> &peer_grad_committed_epochs, int cp_size, int rank) {
-  NVTE_CHECK(cp_size == 4 && rank >= 0 && rank < cp_size,
-             "NVSHMEM global gradient return currently requires CP=4.");
+  NVTE_CHECK(cp_size > 0 && rank >= 0 && rank < cp_size,
+             "CP size must be positive and rank must be in [0, CP size).");
   cp_check_current_device(key, "key");
   cp_check_current_device(value, "value");
   cp_check_current_device(dk_global, "dk_global");
