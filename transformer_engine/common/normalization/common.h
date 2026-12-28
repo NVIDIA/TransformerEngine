@@ -186,7 +186,7 @@ class CudnnNormalizationPlan : public NormalizationPlanBase {
                          DType itype, DType otype, DType ctype, const size_t batch_size,
                          const size_t hidden_size, const size_t sm_count,
                          const bool zero_centered_gamma, const NVTEScalingMode mode,
-                         const bool training);
+                         const bool training, const bool disable_cooperative);
 
   Shape getWorkspaceShape() const override;
 
@@ -240,8 +240,18 @@ class NormalizationPlanRegistry {
   NormalizationPlanRegistry(const NormalizationPlanRegistry&) = delete;
   NormalizationPlanRegistry& operator=(const NormalizationPlanRegistry&) = delete;
 
-  using PlanMap =
-      std::unordered_map<TupleKeyType, std::unique_ptr<NormalizationPlanBase>, TupleHash>;
+  // Kernel registries share TupleKeyType, but execution plans also retain the SM target
+  // and the cooperative-launch policy used when they were built.
+  using PlanKey = std::tuple<TupleKeyType, size_t, bool>;
+  struct PlanHash {
+    size_t operator()(const PlanKey& key) const {
+      size_t seed = TupleHash{}(std::get<0>(key));
+      seed ^= std::hash<size_t>{}(std::get<1>(key)) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
+      seed ^= std::hash<bool>{}(std::get<2>(key)) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
+      return seed;
+    }
+  };
+  using PlanMap = std::unordered_map<PlanKey, std::unique_ptr<NormalizationPlanBase>, PlanHash>;
   std::unordered_map<int, PlanMap> normalizationPlanMaps;
 };
 

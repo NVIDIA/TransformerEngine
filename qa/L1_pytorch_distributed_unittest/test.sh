@@ -83,6 +83,27 @@ pytest -v -s --junitxml=$XML_LOG_DIR/pytest_test_distributed.xml $TE_PATH/tests/
 # standard numerics tests with initialized debug
 NVTE_TEST_NVINSPECT_ENABLED=1 NVTE_TEST_NVINSPECT_CONFIG_FILE=$NVTE_TEST_NVINSPECT_DUMMY_CONFIG_FILE NVTE_TEST_NVINSPECT_FEATURE_DIRS=$NVTE_TEST_NVINSPECT_FEATURE_DIRS pytest -v -s --junitxml=$XML_LOG_DIR/pytest_test_numerics_2.xml $TE_PATH/tests/pytorch/distributed/test_numerics.py || test_fail "debug test_numerics.py"
 
+# Run the resource-sensitive norm regression serially after the distributed jobs.
+# An explicit request must fail on unsupported software rather than silently skip.
+if [ "${NVTE_TEST_CUDNN_NORM_OVERLAP:-auto}" = "1" ] || \
+   { [ "${NVTE_TEST_CUDNN_NORM_OVERLAP:-auto}" != "0" ] && python3 - <<'PY'
+import importlib.metadata
+import torch
+import transformer_engine.pytorch
+import transformer_engine_torch as tex
+
+version = importlib.metadata.version("nvidia-cudnn-frontend")
+prop = torch.cuda.get_device_properties(0)
+supported = (torch.cuda.device_count() >= 2 and (prop.major, prop.minor) == (10, 0)
+             and prop.multi_processor_count == 148
+             and tuple(int(v) for v in version.split(".")[:2]) >= (1, 36)
+             and tex.get_cudnn_version() >= 93100)
+raise SystemExit(0 if supported else 1)
+PY
+   }; then
+    bash "$TE_PATH/qa/L1_cudnn_norm_overlap/test.sh" || test_fail "cuDNN norm overlap"
+fi
+
 if [ "$RET" -ne 0 ]; then
     echo "Error in the following test cases:$FAILED_CASES"
     exit 1

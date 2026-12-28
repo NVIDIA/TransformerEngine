@@ -478,6 +478,26 @@ LayerNorm/RMSNorm SM Margins
    :Default: ``0``
    :Description: Number of SMs (Streaming Multiprocessors) to reserve (not use) during forward LayerNorm/RMSNorm operations. This can be used to control resource allocation and overlap computation with communication.
 
+   The SM target is not a physical reservation and does not prevent cooperative
+   normalization launches from waiting for SM-holding communication kernels.
+   Use ``NVTE_CUDNN_MXFP8_NORM_DISABLE_COOPERATIVE=1`` when these operations overlap,
+   independently of whether the SM margin is zero or positive.
+
+.. envvar:: NVTE_CUDNN_MXFP8_NORM_DISABLE_COOPERATIVE
+
+   :Type: ``bool``
+   :Default: ``0``
+   :Description: Disable cooperative execution plans for cuDNN MXFP8 LayerNorm/RMSNorm
+                 training forward. Cluster plans remain available. This applies to both
+                 PyTorch and JAX, independently of the SM margin, and may reduce performance
+                 when there is no overlapping work. The default retains cuDNN's launch policy.
+
+   Set this variable before the first normalization call; its value is read once per process.
+   Enabling it requires cuDNN Frontend 1.36 or newer and cuDNN 9.31 or newer headers
+   and runtime. An affected operation raises an error if the requested protection is
+   unavailable. The setting does not change TE-backend, inference, backward, or
+   non-MXFP8 operations. An SM margin alone does not enable this protection.
+
 .. envvar:: NVTE_BWD_LAYERNORM_SM_MARGIN
 
    :Type: ``int``
