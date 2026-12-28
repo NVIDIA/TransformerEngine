@@ -112,6 +112,14 @@ StochasticNumericConverter(cutlass::Array<float, kFp4ConvertFullElements> const 
   return output;
 }
 
+// Round a non-negative finite float to 3 mantissa bits, to nearest even, without limiting the
+// exponent. In the E4M3 normal range this equals the E4M3 rounding of the value.
+__device__ __forceinline__ float round_to_3_mantissa_bits(float x) {
+  uint32_t b = __float_as_uint(x);
+  b += 0x7FFFFu + ((b >> 20) & 1u);
+  return __uint_as_float(b & ~0xFFFFFu);
+}
+
 template <
   class ElementA,
   class ElementB,
@@ -168,7 +176,8 @@ template <class MShape, class NShape, class KShape, class ClusterShape, class Cl
           bool kEnableStochasticRounding_ = false,
           bool kEnableRHTColQuant_ = true,
           bool kEnableRowQuant_ = true,
-          bool kUseFastMath_ = true>
+          bool kUseFastMath_ = true,
+          bool kDeferredScale_ = false>
 __launch_bounds__(512, 1)
 __global__ static void row_col_rht_gemm_device(
     MShape M,
@@ -196,7 +205,9 @@ __global__ static void row_col_rht_gemm_device(
     TiledMMA mma,
     float const* a_global_amax,
     float const* c_global_amax,
-    const size_t* rng_state) {
+    const size_t* rng_state,
+    float* a_amax_out,
+    float* c_amax_out) {
   using namespace cute;
 
   // Abort immediately if compilation is not supported
@@ -224,6 +235,12 @@ __global__ static void row_col_rht_gemm_device(
   static constexpr bool kEnableRHTColQuant = kEnableRHTColQuant_;
   static constexpr bool kEnableRowQuant = kEnableRowQuant_;
   static constexpr bool kUseFastMath = kUseFastMath_;
+  // Deferred scale: the global amax is not known yet. Quantize with a global encode scale of
+  // 1, store block scales rounded to 3 mantissa bits in a wide-exponent type (TSFD/TSFA =
+  // BF16), and accumulate the amaxes into a_amax_out/c_amax_out. A follow-up kernel picks a
+  // power-of-two global scale and rescales the block scales to E4M3; since the global scale is
+  // a power of two, the FP4 data does not change.
+  static constexpr bool kDeferredScale = kDeferredScale_;
   static int constexpr RhtTensorSize = 16;
   static int constexpr kTmaRhtTensorTransactionBytes = cutlass::bits_to_bytes(
       RhtTensorSize * RhtTensorSize * cute::sizeof_bits_v<TB>);
@@ -665,10 +682,14 @@ __global__ static void row_col_rht_gemm_device(
     if constexpr (kEnableRHTColQuant) {
       using TMEM_LOAD_NEW = cute::SM100::TMEM::LOAD::SM100_TMEM_LOAD_32dp32b64x;
 
-      float const c_global_amax_val =
+      float c_global_amax_val = 0.0f;
+      if constexpr (!kDeferredScale) {
+        c_global_amax_val =
           c_global_amax == nullptr
               ? TypeExtrema<TSFD>::max * TypeExtrema<fp4e2m1>::max
               : *c_global_amax;
+      }
+      float thread_amax_deferred = 0.0f;
       auto acc_epilogue_pipelined_shape = append(acc_shape_epilogue, Int<AccumulatorPipelineStageCount / EpilogueUnrollFactor>{});
       auto bulk_tmem_epilogue_layout = make_layout(
         acc_epilogue_pipelined_shape,
@@ -728,9 +749,12 @@ __global__ static void row_col_rht_gemm_device(
       static constexpr float fp4_max =
           transformer_engine::detail::TypeExtrema<fp4e2m1>::max;
       float const fp4_max_inv = 1.0f / fp4_max;
-      float const global_encode_scale =
+      float global_encode_scale = 1.0f;
+      if constexpr (!kDeferredScale) {
+        global_encode_scale =
           dispatch::nvfp4::core::compute_global_encode_scaling_factor_FP4<TSFD>(
               c_global_amax_val);
+      }
 
       float const global_decode_scale = 1.0f / global_encode_scale;
       // Scaling factor for fast math path
@@ -808,6 +832,13 @@ __global__ static void row_col_rht_gemm_device(
 
           pvscales = cutlass::multiplies<cutlass::Array<ElementAccumulator, NumVecs>>{}(
             vec_maxs, global_encode_scale_multiplier);
+          if constexpr (kDeferredScale) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int v = 0; v < NumVecs; v++) {
+              thread_amax_deferred = fmaxf(thread_amax_deferred, vec_maxs[v]);
+              pvscales[v] = round_to_3_mantissa_bits(pvscales[v]);
+            }
+          }
           auto pvscales_cvted = cutlass::NumericArrayConverter<TSFD, ElementAccumulator, NumVecs>{}(pvscales);
 
           tD_rRowSFD_frg(_0{}) = pvscales_cvted;
@@ -868,15 +899,25 @@ __global__ static void row_col_rht_gemm_device(
         }
         scheduler.update_work_tile_info();
       } while (scheduler.is_valid());
+      if constexpr (kDeferredScale) {
+        const float warp_amax = warp_reduce_max<32>(thread_amax_deferred);
+        if (threadIdx.x % 32 == 0 && c_amax_out != nullptr) {
+          atomicMaxFloat(c_amax_out, warp_amax);
+        }
+      }
     }
   } else if (is_epilogue_row_quant_warp) {
     cutlass::arch::warpgroup_reg_alloc<136>();
     if constexpr (kEnableRowQuant) {
       using S2RVectorType = uint128_t;
-      float const a_global_amax_val =
+      float a_global_amax_val = 0.0f;
+      if constexpr (!kDeferredScale) {
+        a_global_amax_val =
           a_global_amax == nullptr
               ? TypeExtrema<TSFA>::max * TypeExtrema<fp4e2m1>::max
               : *a_global_amax;
+      }
+      float thread_amax_deferred = 0.0f;
       int global_thread_idx = threadIdx.x;
       int local_thread_idx = global_thread_idx % 256;
       size_t rng_seed = 0;
@@ -925,9 +966,12 @@ __global__ static void row_col_rht_gemm_device(
       static constexpr float fp4_max =
           transformer_engine::detail::TypeExtrema<fp4e2m1>::max;
       float const fp4_max_inv = 1.0f / fp4_max;
-      float const global_encode_scale =
+      float global_encode_scale = 1.0f;
+      if constexpr (!kDeferredScale) {
+        global_encode_scale =
           dispatch::nvfp4::core::compute_global_encode_scaling_factor_FP4<TSFA>(
               a_global_amax_val);
+      }
 
       float const global_decode_scale = 1.0f / global_encode_scale;
       // Scaling factor for fast math path
@@ -969,6 +1013,10 @@ __global__ static void row_col_rht_gemm_device(
             // declare pvscales
             ElementAccumulator pvscales;
             pvscales = cutlass::multiplies<ElementAccumulator>{}(amax, global_encode_scale_multiplier);
+            if constexpr (kDeferredScale) {
+              thread_amax_deferred = fmaxf(thread_amax_deferred, amax);
+              pvscales = round_to_3_mantissa_bits(pvscales);
+            }
             filter(tQArSFA)(v) = sfa_converter(pvscales);
             auto qpvscale_ups = cutlass::NumericConverter<ElementAccumulator, TSFA>{}(filter(tQArSFA)(v));
             auto qpvscale_scaled = cutlass::multiplies<ElementAccumulator>{}(qpvscale_ups, global_decode_scale);
@@ -1015,6 +1063,12 @@ __global__ static void row_col_rht_gemm_device(
         ++clc_pipeline_consumer_state;
         scheduler.update_work_tile_info();
       }while (scheduler.is_valid());
+      if constexpr (kDeferredScale) {
+        const float warp_amax = warp_reduce_max<32>(thread_amax_deferred);
+        if (threadIdx.x % 32 == 0 && a_amax_out != nullptr) {
+          atomicMaxFloat(a_amax_out, warp_amax);
+        }
+      }
     }
   } else {
       cutlass::arch::warpgroup_reg_dealloc<32>();
@@ -1032,7 +1086,7 @@ __global__ static void row_col_rht_gemm_device(
 // QA: m x n: col-major
 // SFA: m/16 x n: col-major
 template <bool kEnableStochasticRounding, bool kEnableRHTColQuant, bool kEnableRowQuant, bool kEnableSwizzleSFOutput,
-class TA, class TB, class TD, class TSFD, class TQA, class TSFA, bool kUseFastMath=true>
+class TA, class TB, class TD, class TSFD, class TQA, class TSFA, bool kUseFastMath=true, bool kDeferredScale=false>
 void row_col_rht_gemm_ntt_w_sfc(
     int sequence_length,
     int hidden_size,
@@ -1047,7 +1101,9 @@ void row_col_rht_gemm_ntt_w_sfc(
     const size_t* rng_state,
     uint32_t sm_count,
     cudaStream_t stream,
-    int k_tile_size = 1024) {
+    int k_tile_size = 1024,
+    float* a_amax_out = nullptr,
+    float* d_amax_out = nullptr) {
   using namespace cute;
   static int constexpr SFVecSize = 16;
   static int constexpr RhtTensorSize = 16;
@@ -1212,7 +1268,8 @@ void row_col_rht_gemm_ntt_w_sfc(
     kEnableStochasticRounding,
     kEnableRHTColQuant,
     kEnableRowQuant,
-    kUseFastMath>;
+    kUseFastMath,
+    kDeferredScale>;
 
   NVTE_CHECK_CUDA(cudaFuncSetAttribute(*kernel_ptr, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
 
@@ -1225,7 +1282,7 @@ void row_col_rht_gemm_ntt_w_sfc(
      tensorSFD.data(), sfd_layout,
      tensorQA.data(), dQA,
      tensorSFA.data(), sfa_layout,
-     mma, a_global_amax, d_global_amax, rng_state);
+     mma, a_global_amax, d_global_amax, rng_state, a_amax_out, d_amax_out);
 
   NVTE_CHECK_CUDA(cudaGetLastError());
   NVTE_CHECK(status == cutlass::Status::kSuccess, "Kernel launch failed.");
@@ -1239,7 +1296,9 @@ void row_col_rht_gemm_ntt_w_sfc(
 
 void hadamard_transform_cast_fusion(const Tensor &input_, Tensor &output_,
                                     const Tensor &hadamard_matrix_, QuantizationConfig quant_config,
-                                    cudaStream_t stream) {
+                                    cudaStream_t stream, void *rowwise_scale_tmp = nullptr,
+                                    void *columnwise_scale_tmp = nullptr,
+                                    bool deferred_scale = false) {
   NVTE_API_CALL(hadamard_transform_cast_fusion);
 
   // Check input and output tensors
@@ -1356,6 +1415,39 @@ void hadamard_transform_cast_fusion(const Tensor &input_, Tensor &output_,
   // nvte_swizzle_scaling_factors pass between quantize and GEMM.
   const bool use_swizzle_sf_output = output_.with_gemm_swizzled_scales;
 
+  if (deferred_scale) {
+    NVTE_CHECK(scale_dtype == DType::kFloat8E4M3, "Deferred NVFP4 scale needs E4M3 scales.");
+    NVTE_CHECK(!quant_config.use_fast_math, "Deferred NVFP4 scale does not support fast math.");
+    NVTE_CHECK(!has_rowwise_quant || rowwise_scale_tmp != nullptr, "Missing rowwise scale tmp.");
+    NVTE_CHECK(!has_columnwise_quant || columnwise_scale_tmp != nullptr,
+               "Missing columnwise scale tmp.");
+    using ScaleType = cutlass::bfloat16_t;
+    TRANSFORMER_ENGINE_SWITCH_CONDITION(
+        use_stochastic_rounding, kEnableStochasticRounding,
+        TRANSFORMER_ENGINE_SWITCH_CONDITION(
+            has_columnwise_quant, kEnableRhtColQuant,
+            TRANSFORMER_ENGINE_SWITCH_CONDITION(
+                has_rowwise_quant, kEnableRowQuant,
+                TRANSFORMER_ENGINE_SWITCH_CONDITION(
+                    use_swizzle_sf_output, kEnableSwizzleSFOutput,
+                    if constexpr (kEnableRhtColQuant || kEnableRowQuant) {
+                      detail::row_col_rht_gemm_ntt_w_sfc<
+                          kEnableStochasticRounding, kEnableRhtColQuant, kEnableRowQuant,
+                          kEnableSwizzleSFOutput, TA, TB, TD, ScaleType, TQA, ScaleType,
+                          /*kUseFastMath=*/false, /*kDeferredScale=*/true>(
+                          m, n, reinterpret_cast<TA const *>(input.dptr),
+                          reinterpret_cast<TB const *>(hadamard_matrix.dptr),
+                          reinterpret_cast<TD *>(columnwise_data_ptr),
+                          reinterpret_cast<ScaleType *>(columnwise_scale_tmp),
+                          reinterpret_cast<TQA *>(rowwise_data_ptr),
+                          reinterpret_cast<ScaleType *>(rowwise_scale_tmp), nullptr, nullptr,
+                          rng_state, sm_count, stream, k_tile_size,
+                          reinterpret_cast<float *>(rowwise_amax_ptr),
+                          reinterpret_cast<float *>(columnwise_amax_ptr));
+                    }););););
+    return;
+  }
+
   TRANSFORMER_ENGINE_NVFP4_SCALE_TYPE_SWITCH(
       scale_dtype, ScaleType,
       TRANSFORMER_ENGINE_SWITCH_CONDITION(
@@ -1414,4 +1506,122 @@ void nvte_quantize_with_hadamard_transform(const NVTETensor input, NVTETensor ou
   hadamard_transform_cast_fusion(*convertNVTETensorCheck(input), output_cpp,
                                  *convertNVTETensorCheck(hadamard_matrix), quant_config_cpp,
                                  stream);
+}
+
+namespace transformer_engine {
+namespace {
+
+// Power-of-two global encode scale for an amax: the largest 2^k with amax * 2^k <= 448 * 6.
+// Returns 2^k and writes the amax that represents it exactly, 448 * 6 * 2^-k, to amax_pow2:
+// computing the global encode scale from amax_pow2 gives 2^k again.
+__device__ __forceinline__ float nvfp4_pow2_global_encode_scale(const float amax,
+                                                                float *amax_pow2) {
+  constexpr float kMax = 448.0f * 6.0f;
+  if (!(amax > 0.0f) || !isfinite(amax)) {
+    *amax_pow2 = amax;
+    return 1.0f;
+  }
+  int e;
+  frexpf(kMax / amax, &e);
+  int k = e - 1;
+  if (ldexpf(amax, k) > kMax) {
+    --k;
+  }
+  k = max(min(k, 126), -126);
+  *amax_pow2 = ldexpf(kMax, -k);
+  return ldexpf(1.0f, k);
+}
+
+constexpr int kFinalizeThreads = 256;
+
+__device__ __forceinline__ void finalize_scales(const bf16 *__restrict__ tmp,
+                                                uint8_t *__restrict__ out, const size_t n,
+                                                float *amax) {
+  if (tmp == nullptr || out == nullptr) {
+    return;
+  }
+  float amax_pow2;
+  const float s = nvfp4_pow2_global_encode_scale(*amax, &amax_pow2);
+  const size_t nvec = n / 8;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < nvec; i += stride) {
+    const uint4 v = reinterpret_cast<const uint4 *>(tmp)[i];
+    const bf16 *e = reinterpret_cast<const bf16 *>(&v);
+    uint2 o;
+    uint8_t *ob = reinterpret_cast<uint8_t *>(&o);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      ob[j] = __nv_cvt_float_to_fp8(static_cast<float>(e[j]) * s, __NV_SATFINITE, __NV_E4M3);
+    }
+    reinterpret_cast<uint2 *>(out)[i] = o;
+  }
+  for (size_t i = nvec * 8 + blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+    out[i] = __nv_cvt_float_to_fp8(static_cast<float>(tmp[i]) * s, __NV_SATFINITE, __NV_E4M3);
+  }
+  // Idempotent: other threads that read the new value compute the same scale.
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    *amax = amax_pow2;
+  }
+}
+
+__global__ void __launch_bounds__(kFinalizeThreads)
+    nvfp4_finalize_deferred_scale_kernel(const bf16 *row_tmp, uint8_t *row_out, size_t n_row,
+                                         float *row_amax, const bf16 *col_tmp, uint8_t *col_out,
+                                         size_t n_col, float *col_amax) {
+  finalize_scales(row_tmp, row_out, n_row, row_amax);
+  finalize_scales(col_tmp, col_out, n_col, col_amax);
+}
+
+}  // namespace
+}  // namespace transformer_engine
+
+void nvte_quantize_with_hadamard_transform_deferred_scale(const NVTETensor input, NVTETensor output,
+                                                          const NVTETensor hadamard_matrix,
+                                                          const NVTEQuantizationConfig quant_config,
+                                                          void *rowwise_scale_tmp,
+                                                          void *columnwise_scale_tmp,
+                                                          cudaStream_t stream) {
+  NVTE_API_CALL(nvte_quantize_with_hadamard_transform_deferred_scale);
+  using namespace transformer_engine;
+  Tensor &output_cpp = *convertNVTETensorCheck(output);
+  QuantizationConfig quant_config_cpp;
+  if (quant_config != nullptr) {
+    quant_config_cpp = *reinterpret_cast<QuantizationConfig *>(quant_config);
+  }
+  for (float *p : {reinterpret_cast<float *>(output_cpp.amax.dptr),
+                   reinterpret_cast<float *>(output_cpp.columnwise_amax.dptr)}) {
+    if (p != nullptr) {
+      NVTE_CHECK_CUDA(cudaMemsetAsync(p, 0, sizeof(float), stream));
+    }
+  }
+  hadamard_transform_cast_fusion(*convertNVTETensorCheck(input), output_cpp,
+                                 *convertNVTETensorCheck(hadamard_matrix), quant_config_cpp, stream,
+                                 rowwise_scale_tmp, columnwise_scale_tmp,
+                                 /*deferred_scale=*/true);
+}
+
+void nvte_nvfp4_finalize_deferred_scale(NVTETensor output, const void *rowwise_scale_tmp,
+                                        const void *columnwise_scale_tmp, cudaStream_t stream) {
+  NVTE_API_CALL(nvte_nvfp4_finalize_deferred_scale);
+  using namespace transformer_engine;
+  Tensor &out = *convertNVTETensorCheck(output);
+  const bool row = out.data.dptr != nullptr && rowwise_scale_tmp != nullptr;
+  const bool col = out.columnwise_data.dptr != nullptr && columnwise_scale_tmp != nullptr;
+  const size_t n_row = row ? out.scale_inv.numel() : 0;
+  const size_t n_col = col ? out.columnwise_scale_inv.numel() : 0;
+  const size_t n = std::max(n_row, n_col);
+  if (n == 0) {
+    return;
+  }
+  const size_t max_blocks = static_cast<size_t>(4 * transformer_engine::cuda::sm_count());
+  const int blocks = static_cast<int>(
+      std::min<size_t>(DIVUP(n / 8 + 1, static_cast<size_t>(kFinalizeThreads)), max_blocks));
+  nvfp4_finalize_deferred_scale_kernel<<<blocks, kFinalizeThreads, 0, stream>>>(
+      row ? reinterpret_cast<const bf16 *>(rowwise_scale_tmp) : nullptr,
+      row ? reinterpret_cast<uint8_t *>(out.scale_inv.dptr) : nullptr, n_row,
+      reinterpret_cast<float *>(out.amax.dptr),
+      col ? reinterpret_cast<const bf16 *>(columnwise_scale_tmp) : nullptr,
+      col ? reinterpret_cast<uint8_t *>(out.columnwise_scale_inv.dptr) : nullptr, n_col,
+      reinterpret_cast<float *>(out.columnwise_amax.dptr));
+  NVTE_CHECK_CUDA(cudaGetLastError());
 }

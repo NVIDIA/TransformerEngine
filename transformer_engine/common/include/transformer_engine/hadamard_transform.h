@@ -205,6 +205,51 @@ void nvte_group_hadamard_transform_cast_fusion_graph_safe(
     const NVTEGroupedTensor input, NVTEGroupedTensor output, const NVTETensor hadamard_matrix,
     const NVTEQuantizationConfig quant_config, NVTETensor quant_workspace, cudaStream_t stream);
 
+/*! \brief Fused row-wise cast and column-wise RHT cast to NVFP4 without a precomputed amax.
+ *
+ *  Same as nvte_quantize_with_hadamard_transform, but the amaxes of the output are computed
+ *  by the kernel instead of read. Block scales are written in BF16, rounded to E4M3
+ *  precision, to rowwise_scale_tmp and columnwise_scale_tmp, which have the shapes of the
+ *  output's scale tensors. nvte_nvfp4_finalize_deferred_scale must run afterwards (after any
+ *  amax reduction) to write the E4M3 scales. The result equals quantizing with the global
+ *  scale rounded down to a power of two.
+ *
+ *  This function is experimental and the API is not stable.
+ *
+ *  \param[in]      input                 Input tensor (BF16).
+ *  \param[in,out]  output                NVFP4 output tensor. Its amaxes are overwritten with the
+ *                                        computed amaxes; its scale tensors are not written.
+ *  \param[in]      hadamard_matrix       16x16 RHT matrix.
+ *  \param[in]      quant_config          Quantization configuration (fast math not supported).
+ *  \param[out]     rowwise_scale_tmp     BF16 buffer for the row-wise block scales, or null if
+ *                                        the output has no row-wise data.
+ *  \param[out]     columnwise_scale_tmp  BF16 buffer for the column-wise block scales, or null
+ *                                        if the output has no column-wise data.
+ *  \param[in]      stream                CUDA stream used for the operation.
+ */
+void nvte_quantize_with_hadamard_transform_deferred_scale(const NVTETensor input, NVTETensor output,
+                                                          const NVTETensor hadamard_matrix,
+                                                          const NVTEQuantizationConfig quant_config,
+                                                          void* rowwise_scale_tmp,
+                                                          void* columnwise_scale_tmp,
+                                                          cudaStream_t stream);
+
+/*! \brief Write the E4M3 block scales of a deferred-scale NVFP4 quantization.
+ *
+ *  Picks the power-of-two global scale from the amaxes in output, rescales the BF16 block
+ *  scales to E4M3, and replaces each amax with the amax that represents the chosen scale.
+ *
+ *  This function is experimental and the API is not stable.
+ *
+ *  \param[in,out]  output                NVFP4 output tensor of
+ *                                        nvte_quantize_with_hadamard_transform_deferred_scale.
+ *  \param[in]      rowwise_scale_tmp     BF16 row-wise block scales, or null.
+ *  \param[in]      columnwise_scale_tmp  BF16 column-wise block scales, or null.
+ *  \param[in]      stream                CUDA stream used for the operation.
+ */
+void nvte_nvfp4_finalize_deferred_scale(NVTETensor output, const void* rowwise_scale_tmp,
+                                        const void* columnwise_scale_tmp, cudaStream_t stream);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

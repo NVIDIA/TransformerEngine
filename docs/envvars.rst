@@ -414,6 +414,12 @@ Kernel Configuration
    :Default: ``0``
    :Description: **Experimental** and subject to change without notice. In the fused grouped MLP backward with NVFP4 and a GLU activation, derive the per-expert amaxes for quantizing the FC1 grad output from the amax that the FC2 dGLU epilogue already computes, instead of a separate amax pass over the FC1 grad output. The rowwise amax is exact. With RHT, the columnwise (wgrad) amax is replaced by the upper bound ``4 * rowwise amax`` on the post-RHT amax (the 16-point RHT is normalized by 1/4), which is looser than the exact post-RHT amax (8-13x on DeepSeek-V3 gradients, i.e. up to about 3.7 binades of FP8 scale range left unused in the wgrad operand). The bound can never overflow; it only reduces the precision headroom of the columnwise quantization.
 
+.. envvar:: NVTE_NVFP4_DEFERRED_SCALE
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: In NVFP4 quantization with RHT and post-RHT amax (the ``NVFP4BlockScaling`` recipe default for activations and gradients), skip the separate amax pass over the input. The fused row-wise cast and column-wise RHT cast kernel computes both amaxes itself and writes provisional block scales, and a small follow-up kernel (run after the amax reduction, if any) picks the per-tensor global scale and writes the E4M3 block scales. The global scale is rounded down to a power of two, so the result is bitwise equal to the default quantization with the amax rounded up to ``448 * 6 * 2^-k``, the next value whose global scale is a power of two. This costs up to one binade of FP8 scale range. Only applies when the fused RHT cast kernel is used (BF16 input with supported shapes) with E4M3 block scales, and not with :envvar:`NVTE_USE_FAST_MATH`, row-scaled NVFP4 or 4over6; otherwise the default path is used.
+
 .. envvar:: NVTE_NVFP4_4OVER6
 
    :Type: ``str`` (``none``, ``weights``, ``activations``, or ``all``)
