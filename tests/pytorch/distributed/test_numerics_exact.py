@@ -86,5 +86,7 @@ def test_distributed_mxfp4_mxfp8(batch_size, hidden_size, out_size):
         pytest.skip(reason_for_no_mxfp4)
     if not mxfp8_available:
         pytest.skip(reason_for_no_mxfp8)
+    if torch.cuda.get_device_capability()[0] not in (10, 11):
+        pytest.skip("MXFP4 x MXFP8 GEMM requires SM10x or SM11x")
 
     _run_test("mxfp4_mxfp8", batch_size, hidden_size, out_size)

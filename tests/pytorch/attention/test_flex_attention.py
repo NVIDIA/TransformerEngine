@@ -22,7 +22,7 @@ from transformer_engine.common.cudnn.attention import (
     AttentionGraphSpec,
     BuiltAttentionGraph,
 )
-from transformer_engine.common.cudnn.graph import GraphCache, GraphCacheEntry
+from transformer_engine.common.cudnn.graph import GraphCache, GraphCacheEntry, UnsupportedGraph
 from transformer_engine.pytorch import DotProductAttention, is_bf16_available
 from transformer_engine.pytorch.attention.dot_product_attention import _attention_backends
 import transformer_engine.pytorch.attention.dot_product_attention.flex_attention as flex_attention
@@ -749,7 +749,7 @@ def test_dot_product_attention_score_mod(
     compile_plan = Mock(wraps=flex_attention.compile_graph)
     monkeypatch.setattr(flex_attention, "compile_graph", compile_plan)
     try:
-        flex_attention._import_cudnn_frontend()
+        cudnn = flex_attention._import_cudnn_frontend()
     except ImportError:
         pytest.skip("cuDNN frontend Python package is required for score_mod attention.")
     if score_mod_case == "softcap" and get_device_compute_capability() < (9, 0):
@@ -890,15 +890,21 @@ def test_dot_product_attention_score_mod(
         **score_mod_kwargs,
     )
 
-    if scalar_loss:
-        out.sum().backward()
-        out_ref.sum().backward()
-    else:
-        d_out = torch.randn_like(out)
-        out.backward(d_out)
-        out_ref.backward(d_out)
-
     torch.testing.assert_close(out, out_ref, **tols)
+    d_out = None if scalar_loss else torch.randn_like(out)
+    try:
+        (out.sum() if scalar_loss else out).backward(d_out)
+    except (UnsupportedGraph, cudnn.cudnnGraphNotSupportedError) as exc:
+        if (
+            score_mod_case == "softcap"
+            and get_device_compute_capability() == (12, 0)
+            and "Backward activations are not supported" in str(exc)
+        ):
+            # TODO(vcherepanov-nv): Consider a nonlinear callback with SM120 support.
+            pytest.xfail("cuDNN has no SM120 execution plan for softcap score_mod backward.")
+        raise
+
+    (out_ref.sum() if scalar_loss else out_ref).backward(d_out)
     torch.testing.assert_close(q.grad, q_ref.grad, **tols)
     torch.testing.assert_close(k.grad, k_ref.grad, **tols)
     torch.testing.assert_close(v.grad, v_ref.grad, **tols)

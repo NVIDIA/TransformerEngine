@@ -983,6 +983,13 @@ class TestGroupedLinearOp:
             pytest.skip(reason_for_no_mxfp8)
         maybe_skip_quantization("mxfp8", dims=weight_shape, device=device, dtype=dtype)
 
+        # Packed inputs need the native path. SM12x will run this test once that path is enabled.
+        recipe = make_recipe("mxfp8")
+        if not is_op_fuser_grouped_tensor_path_supported(
+            recipe, dtype, split_alignment, torch.device(device)
+        ):
+            pytest.skip("Prequantized GroupedTensor input requires the graph-safe grouped path")
+
         # Split sizes (including an empty group)
         split_sizes = [split_alignment * i for i in range(group_size)]
         random.shuffle(split_sizes)
@@ -998,7 +1005,6 @@ class TestGroupedLinearOp:
         x_ref = tex.group_dequantize(x_wire, TE_DType[dtype]).rowwise_data.view(in_shape)
 
         dy = torch.rand((total_tokens, out_features), dtype=dtype, device=device) - 0.5
-        recipe = make_recipe("mxfp8")
         op = te.ops.GroupedLinear(
             group_size, in_features, out_features, bias=False, device=device, dtype=dtype
         )
@@ -1057,6 +1063,13 @@ class TestGroupedLinearOp:
             pytest.skip(reason_for_no_mxfp8)
         maybe_skip_quantization("mxfp8", dims=weight_shape, device=device, dtype=dtype)
 
+        # Packed gradients need the native path. SM12x will run this test once that path is enabled.
+        recipe = make_recipe("mxfp8")
+        if not is_op_fuser_grouped_tensor_path_supported(
+            recipe, dtype, split_alignment, torch.device(device)
+        ):
+            pytest.skip("Prequantized GroupedTensor gradients require the graph-safe grouped path")
+
         has_bias = bias_mode != "none"
         use_scale_bias = bias_mode == "scaled"
 
@@ -1078,7 +1091,6 @@ class TestGroupedLinearOp:
             total_tokens, out_features
         )
 
-        recipe = make_recipe("mxfp8")
         op = te.ops.GroupedLinear(
             group_size,
             in_features,
@@ -1583,7 +1595,7 @@ class TestGroupedMLPFusedOp:
         assert result == ops
 
     def test_fusion_requires_supported_grad_output_format(self, monkeypatch) -> None:
-        """Fuse E4M3 MXFP8 and NVFP4, but decline MXFP8 with an E5M2 backward."""
+        """Check grouped MLP fusion eligibility for this stack and recipe format."""
         from transformer_engine.common.recipe import Format, MXFP8BlockScaling, NVFP4BlockScaling
 
         # Skip invalid configurations
@@ -1591,7 +1603,6 @@ class TestGroupedMLPFusedOp:
         maybe_skip_quantization("nvfp4")
 
         fused_op_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLU
-        monkeypatch.setattr(fused_op_cls, "is_supported", classmethod(lambda cls: True))
 
         fc1 = te.ops.GroupedLinear(1, 64, 128, bias=False, device="cuda", split_alignment=256)
         activation = te.ops.ScaledSwiGLU(glu_interleave_size=32)
@@ -1612,6 +1623,9 @@ class TestGroupedMLPFusedOp:
         assert fuse(hybrid) is ops
 
         e4m3 = MXFP8BlockScaling(fp8_format=Format.E4M3)
+        if not fused_op_cls.is_supported():
+            assert fuse(e4m3) is ops
+            return
         assert_fused(e4m3)
 
         fc1.split_alignment = 128
@@ -1701,12 +1715,11 @@ class TestGroupedMLPFusedOp:
         # Unquantized packed weights run through the BF16 fused grouped MLP.
         if single_grouped_weight and quantization not in ("mxfp8", None):
             pytest.skip("single_grouped_weight is only supported for MXFP8 or BF16")
-        if (
-            single_grouped_weight
-            and quantization is None
-            and not is_op_fuser_grouped_tensor_path_supported(None, dtype)
+        # The split-quantize fallback needs separate weights for each expert.
+        recipe = make_recipe(quantization)
+        if single_grouped_weight and not is_op_fuser_grouped_tensor_path_supported(
+            recipe, dtype, split_alignment, torch.device(device)
         ):
-            # Single grouped parameters have no split-quantize fallback.
             pytest.skip("Single grouped parameters require the native grouped-tensor path")
         if single_grouped_bias and not bias:
             pytest.skip("single_grouped_bias requires bias=True")
@@ -1885,8 +1898,6 @@ class TestGroupedMLPFusedOp:
         y_ref.backward(dy_ref)
 
         # Construct operations
-        recipe = make_recipe(quantization)
-
         def _make_scaled_act():
             return _make_scaled_activation(
                 activation,
@@ -5290,8 +5301,9 @@ class TestGroupedMLPDeterminism:
 def test_grouped_gemm_quant_cute_matches_mxfp8_quantized() -> None:
     if not mxfp8_available:
         pytest.skip(reason_for_no_mxfp8)
-    if torch.cuda.get_device_capability() < (10, 0):
-        pytest.skip("Requires SM100+ for grouped GEMM quant kernel.")
+    major, _ = torch.cuda.get_device_capability()
+    if major < 10 or major == 12:
+        pytest.skip("cuDNN's grouped GEMM quant kernel requires tcgen05.")
 
     try:
         from cudnn import grouped_gemm_quant_wrapper_sm100  # pylint: disable=no-name-in-module

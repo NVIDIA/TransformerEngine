@@ -1238,8 +1238,12 @@ class TestIdentityTEModuleCoverage:
             target = torch.randn_like(y)
             loss = torch.nn.functional.mse_loss(y, target)
             loss.backward()
-            wgrads = [p.grad.detach().clone() for p in model.parameters() if p.grad is not None]
-            return y.detach().clone(), x.grad.detach().clone(), wgrads
+            grads = {
+                name: param.grad.detach().clone()
+                for name, param in model.named_parameters()
+                if param.grad is not None
+            }
+            return y.detach().clone(), x.grad.detach().clone(), grads
 
         torch.manual_seed(8300)
         ref = te.GroupedLinear(2, 64, 64, params_dtype=torch.bfloat16).cuda()
@@ -1251,12 +1255,12 @@ class TestIdentityTEModuleCoverage:
 
         torch.manual_seed(8302)
         x = torch.randn(64, 64, device="cuda", dtype=torch.bfloat16)
-        y_bo, dx_bo, wg_bo = run(
+        y_bo, dx_bo, grads_bo = run(
             ref,
             x,
             CustomRecipe(qfactory=mxfp8_all_factory, backward_override="high_precision"),
         )
-        y_id, dx_id, wg_id = run(
+        y_id, dx_id, grads_id = run(
             test,
             x,
             CustomRecipe(qfactory=_hybrid_quantized_fwd_identity_bwd_factory("mxfp8")),
@@ -1264,9 +1268,11 @@ class TestIdentityTEModuleCoverage:
 
         torch.testing.assert_close(y_id, y_bo, rtol=0.0, atol=0.0)
         torch.testing.assert_close(dx_id, dx_bo, rtol=0.0, atol=0.0)
-        assert len(wg_id) == len(wg_bo)
-        for g_id, g_bo in zip(wg_id, wg_bo):
-            torch.testing.assert_close(g_id, g_bo, rtol=0.0, atol=0.0)
+        assert grads_id.keys() == grads_bo.keys()
+        for name, grad_bo in grads_bo.items():
+            # Fusing the bias-gradient reduction can change BF16 weight-gradient rounding.
+            rtol = torch.finfo(torch.bfloat16).eps if name.startswith("weight") else 0.0
+            torch.testing.assert_close(grads_id[name], grad_bo, rtol=rtol, atol=0.0)
 
 
 class TestIdentityHybridFormatProtocols:
@@ -1542,7 +1548,7 @@ class TestZooHighPrecisionBackwardFactoryModuleCoverage:
 
     @pytest.mark.parametrize("case_name", _ZOO_DEQUANTIZED_CASES)
     @pytest.mark.parametrize("module_name", _ZOO_DEQUANTIZED_MODULES)
-    def test_matches_base_recipe_bitwise(self, case_name, module_name):
+    def test_matches_base_recipe(self, case_name, module_name):
         ref, test = _make_zoo_dequantized_module_pair(module_name)
         inp = _zoo_dequantized_input(module_name)
         ref_recipe, qfactory_recipe = _zoo_dequantized_recipes(case_name)
@@ -1558,10 +1564,14 @@ class TestZooHighPrecisionBackwardFactoryModuleCoverage:
         torch.testing.assert_close(dx_test, dx_ref, rtol=0.0, atol=0.0)
         assert grads_test.keys() == grads_ref.keys()
         for name, grad_ref in grads_ref.items():
+            rtol = 0.0
+            if case_name == "nvfp4_row_scaled" and grad_ref.ndim >= 2:
+                # Fusing the bias gradient can change rounding in the BF16 weight GEMM.
+                rtol = torch.finfo(torch.bfloat16).eps
             torch.testing.assert_close(
                 grads_test[name],
                 grad_ref,
-                rtol=0.0,
+                rtol=rtol,
                 atol=0.0,
                 msg=f"{case_name}/{module_name} grad mismatch for {name}",
             )

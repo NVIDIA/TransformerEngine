@@ -813,6 +813,9 @@ class DotProductAttention(TransformerEngineBaseModule):
                  ``'off-by-one'`` and ``'learnable'`` softmax types are also called sink attention
                  (``'zero sink'`` and ``'learnable sink'``).
 
+                 On SM12x with affected cuDNN versions, backward with a sink in THD format
+                 can use unfused attention for compact sequences without CP.
+
     return_max_logit : Optional[bool], default = False
                      If true, returns the maximum attention score that can be used in a Muon optimizer to
                      rescale the Q and K projection weights (see `Muon is Scalable for LLM Training
@@ -2174,9 +2177,9 @@ class DotProductAttention(TransformerEngineBaseModule):
         fp8_output: Optional[bool], default = False
             Whether to enforce output to be in FP8 or not.
         num_splits: Optional[int], default = 1
-            Optional split control for FlashAttention-3 only. When set, this value is forwarded
-            to the FA3 backend to control internal kernel splitting behavior for non-context-parallel
-            cases. It is ignored for other backends and when context parallelism is enabled.
+            Number of key/value sequence splits for FlashAttention 3 and 4 without CP.
+            A value of 1 uses a single split. Values below 1 request automatic split selection.
+            Supported values depend on the GPU architecture and FlashAttention version.
         score_mod: Optional[Callable], default = None
             Experimental cuDNN frontend score modification callback. This is a cuDNN-only path
             and is mutually exclusive with masks, bias, ALiBi, sink attention, dropout, FP8,

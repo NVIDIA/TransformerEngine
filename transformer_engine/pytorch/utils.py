@@ -729,13 +729,12 @@ def is_bf16_available(return_reason: bool = False) -> Union[bool, Tuple[bool, st
     return available, reason
 
 
-@functools.lru_cache(maxsize=None)
+@torch.compiler.assume_constant_result
 def is_non_tn_fp8_gemm_supported() -> bool:
-    """Checks whether the device supports
-    non-TN layouts for FP8 GEMMs.
-    """
-    device_capability = torch.cuda.get_device_capability()
-    return (10, 0) <= device_capability < (12, 0) or device_capability >= (13, 0)
+    """Check ordinary per-tensor FP8 layouts using common's device/library policy."""
+    import transformer_engine_torch as tex
+
+    return tex.is_non_tn_fp8_gemm_supported()
 
 
 @functools.lru_cache(maxsize=None)

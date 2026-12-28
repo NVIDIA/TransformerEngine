@@ -72,6 +72,10 @@ if tex.ubuf_built_with_mpi():
 OUTPUT_TAIL_CHARS = 4000
 
 
+class LayerNumericsMismatch(AssertionError):
+    """A completed layer run reported an output or input-gradient mismatch."""
+
+
 def _assert_subprocess_succeeded(result):
     if (
         result.returncode != 0
@@ -156,6 +160,7 @@ def _run_layer_with_overlap(
     use_cublasmp=False,
     use_compile=False,
     compile_mode="default",
+    report_numerics=False,
 ):
     test_path = TEST_ROOT / "run_layer_with_overlap.py"
     test_cmd = LAUNCH_CMD + [
@@ -173,6 +178,9 @@ def _run_layer_with_overlap(
 
     if overlap_rs_dgrad:
         test_cmd.append("--overlap-rs-dgrad")
+
+    if report_numerics:
+        test_cmd.append("--report-numerics")
 
     if use_compile:
         test_cmd.append("--compile")
@@ -213,6 +221,17 @@ def _run_layer_with_overlap(
         test_env["NVTE_FUSED_ATTN"] = "0"
 
     result = subprocess.run(test_cmd, env=test_env, capture_output=True, text=True, check=False)
+
+    if report_numerics and result.returncode == 0:
+        prefix = "NUMERICAL CHECK FAILED: "
+        failures = [
+            line.split(prefix, 1)[1] for line in result.stderr.splitlines() if prefix in line
+        ]
+        if failures and all(
+            failure.startswith(("output not close enough", "input.grad not close enough"))
+            for failure in failures
+        ):
+            raise LayerNumericsMismatch("\n".join(failures))
 
     _assert_subprocess_succeeded(result)
 
@@ -404,6 +423,7 @@ def test_layers_with_overlap_fp8(
     overlap_rs_dgrad,
     quantization,
     use_cublasmp,
+    request,
 ):
     """
     Test Transformer Engine layers with comm+GEMM overlap.
@@ -413,6 +433,22 @@ def test_layers_with_overlap_fp8(
     runner checks that output and gradient shapes match the non-overlap reference in addition to
     checking their values.
     """
+    expect_numerics_mismatch = (
+        layer_type == te.TransformerLayer.__name__
+        and quantization == "fp8_current_scaling"
+        and NUM_PROCS == 4
+        and te.get_device_compute_capability() == (12, 0)
+    )
+    if expect_numerics_mismatch:
+        # QKV GEMM tactics round differently on SM120, and FP8 quantization amplifies the error.
+        # TODO(KshitijLakhani): Revisit after the cuBLASLt investigation.
+        request.node.add_marker(
+            pytest.mark.xfail(
+                reason="SM120 FP8 TransformerLayer overlap numerical mismatch",
+                raises=LayerNumericsMismatch,
+                strict=True,
+            )
+        )
     _run_layer_with_overlap(
         layer_type,
         linear_parallel_mode,
@@ -420,4 +456,5 @@ def test_layers_with_overlap_fp8(
         True,
         quantization,
         use_cublasmp=use_cublasmp,
+        report_numerics=expect_numerics_mismatch,
     )

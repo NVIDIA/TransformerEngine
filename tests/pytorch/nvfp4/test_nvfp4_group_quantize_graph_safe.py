@@ -25,6 +25,8 @@ from nvfp4_utils import (
 )
 
 recipe_available, reason_for_no_recipe = te.is_nvfp4_available(return_reason=True)
+sm12x = recipe_available and torch.cuda.get_device_capability()[0] == 12
+reason_for_no_graph_safe_rht = "Graph-safe grouped NVFP4 RHT is unavailable on SM12x."
 
 
 def fused_grouped_quantize(
@@ -42,6 +44,7 @@ def fused_grouped_quantize(
 
 
 @pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
+@pytest.mark.skipif(sm12x, reason=reason_for_no_graph_safe_rht)
 @pytest.mark.parametrize(
     "return_transpose", [False, True], ids=["rowwise", "rowwise_and_columnwise"]
 )
@@ -377,6 +380,8 @@ def test_grouped_tensor_nvfp4_versus_reference(
     with_rht: bool,
     optimize_for_gemm: bool,
 ) -> None:
+    if M > 0 and sm12x:
+        pytest.skip(reason_for_no_graph_safe_rht)
 
     split_sections = generate_split_sections(M, N, edge_cases, least_multiple=128)
 
@@ -410,6 +415,7 @@ def test_grouped_tensor_nvfp4_versus_reference(
 
 
 @pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
+@pytest.mark.skipif(sm12x, reason=reason_for_no_graph_safe_rht)
 @pytest.mark.parametrize(
     "M, N",
     [
