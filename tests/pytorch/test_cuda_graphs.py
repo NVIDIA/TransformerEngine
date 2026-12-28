@@ -1054,6 +1054,72 @@ def test_make_graphed_callables_with_delayed_wgrad(with_order, set_to_none, bias
 
 
 @pytest.mark.parametrize("with_order", (False, True))
+@pytest.mark.parametrize("preexisting_grad", (False, True))
+def test_make_graphed_callables_with_delayed_wgrad_preserves_param_grads(
+    with_order, preexisting_grad
+):
+    """Warmup backward_dw() calls must not leak grads into or mutate parameter .grad."""
+    reset_rng_states()
+    hidden_size, batch_size = 16, 8
+    module = Linear(
+        hidden_size,
+        hidden_size,
+        bias=True,
+        params_dtype=torch.float32,
+        delay_wgrad_compute=True,
+        fuse_wgrad_accumulation=False,
+    )
+    reference = torch.nn.Linear(
+        hidden_size, hidden_size, bias=True, device="cuda", dtype=torch.float32
+    )
+    with torch.no_grad():
+        module.weight.fill_(0.25)
+        module.bias.fill_(0.125)
+        reference.weight.copy_(module.weight)
+        reference.bias.copy_(module.bias)
+
+    expected_initial_grads = {}
+    if preexisting_grad:
+        for name, param in module.named_parameters():
+            grad = torch.full_like(param, 3.0 if name == "weight" else 1.5)
+            param.grad = grad.clone()
+            expected_initial_grads[name] = grad
+        for name, ref_param in reference.named_parameters():
+            ref_param.grad = expected_initial_grads[name].clone()
+
+    graph_options = {}
+    if with_order:
+        graph_options = {"_order": [1, -1, -1.5], "_num_layers_per_chunk": [1]}
+    graphed = make_graphed_callables(
+        module,
+        (torch.ones(batch_size, hidden_size, device="cuda", requires_grad=True),),
+        **graph_options,
+    )
+    try:
+        for name, param in module.named_parameters():
+            if preexisting_grad:
+                assert param.grad is not None
+                torch.testing.assert_close(param.grad, expected_initial_grads[name], rtol=0, atol=0)
+            else:
+                assert param.grad is None
+
+        # A first step without an extra zero_grad() after make_graphed_callables must match eager.
+        input_ = torch.randint(-2, 3, (batch_size, hidden_size), device="cuda").float() / 4
+        grad_output = torch.randint(-2, 3, (batch_size, hidden_size), device="cuda").float() / 8
+        graph_input = input_.detach().requires_grad_(True)
+        reference_input = input_.detach().clone().requires_grad_(True)
+        output, expected = graphed(graph_input), reference(reference_input)
+        output.backward(grad_output)
+        expected.backward(grad_output)
+        graphed.backward_dw()
+        for param, ref_param in zip(module.parameters(), reference.parameters()):
+            assert param.grad is not None
+            torch.testing.assert_close(param.grad, ref_param.grad, rtol=0, atol=0)
+    finally:
+        graphed.reset()
+
+
+@pytest.mark.parametrize("with_order", (False, True))
 @pytest.mark.parametrize("set_to_none", (False, True))
 @pytest.mark.parametrize("tied", (False, True))
 def test_graphed_delayed_wgrad_accumulates_microbatches(with_order, set_to_none, tied):
