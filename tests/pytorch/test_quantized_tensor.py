@@ -526,6 +526,82 @@ class TestFloat8Tensor:
         assert tensor.view(16, 32)._transpose is None
         assert tensor.reshape(16, 32)._transpose is None
 
+    def test_fsdp_post_all_gather_out_reuse(self) -> None:
+        """Reusing ``out`` in ``fsdp_post_all_gather`` refreshes scale, dtype, and transpose."""
+        quantizer = Float8CurrentScalingQuantizer(
+            fp8_dtype=te.DType.kFloat8E4M3,
+            device=torch.device("cuda"),
+            rowwise=True,
+            columnwise=True,
+        )
+        shard = Float8Tensor(
+            shape=(16, 32),
+            dtype=torch.bfloat16,
+            data=torch.ones((16, 32), dtype=torch.uint8, device="cuda"),
+            fp8_scale_inv=torch.tensor([1.0], dtype=torch.float32, device="cuda"),
+            fp8_dtype=te.DType.kFloat8E4M3,
+            quantizer=quantizer,
+            device="cuda",
+        )
+
+        # Iteration 1: construct `out` from gathered weights and metadata.
+        data_iter1 = torch.randint(1, 64, (32, 32), dtype=torch.uint8, device="cuda")
+        scale_inv_iter1 = torch.tensor([0.5], dtype=torch.float32, device="cuda")
+        meta_iter1 = (scale_inv_iter1, True, True, te.DType.kFloat8E4M3)
+        out, _ = shard.fsdp_post_all_gather((data_iter1,), meta_iter1, torch.bfloat16, out=None)
+
+        assert out._data is data_iter1
+        assert out._scale_inv is scale_inv_iter1
+        assert out._fp8_dtype == te.DType.kFloat8E4M3
+        if not is_non_tn_fp8_gemm_supported():
+            assert out._transpose is not None
+            assert not out._transpose_invalid
+            assert torch.equal(out._transpose, data_iter1.t().contiguous())
+
+        # Iteration 2 (reshard_after_forward=False): reuse `out` with updated data/scale/dtype.
+        data_iter2 = torch.randint(64, 120, (32, 32), dtype=torch.uint8, device="cuda")
+        scale_inv_iter2 = torch.tensor([2.0], dtype=torch.float32, device="cuda")
+        meta_iter2 = (scale_inv_iter2, True, True, te.DType.kFloat8E5M2)
+        out2, _ = shard.fsdp_post_all_gather((data_iter2,), meta_iter2, torch.bfloat16, out=out)
+
+        assert out2 is out
+        assert out2._data is data_iter2
+        assert out2._scale_inv is scale_inv_iter2
+        torch.testing.assert_close(out2._scale_inv, scale_inv_iter2, atol=0, rtol=0)
+        assert out2._fp8_dtype == te.DType.kFloat8E5M2
+        expected_iter2 = Float8Tensor(
+            shape=(32, 32),
+            dtype=torch.bfloat16,
+            data=data_iter2,
+            fp8_scale_inv=scale_inv_iter2,
+            fp8_dtype=te.DType.kFloat8E5M2,
+            quantizer=quantizer,
+            device="cuda",
+        )
+        torch.testing.assert_close(out2.dequantize(), expected_iter2.dequantize(), atol=0, rtol=0)
+        if not is_non_tn_fp8_gemm_supported():
+            assert out2._transpose is not None
+            assert not out2._transpose_invalid
+            assert torch.equal(out2._transpose, data_iter2.t().contiguous())
+
+        # Iteration 3 (reshard_after_forward=True backward): columnwise-only reuse of `out`.
+        data_iter3 = torch.randint(1, 64, (32, 32), dtype=torch.uint8, device="cuda")
+        scale_inv_iter3 = torch.tensor([4.0], dtype=torch.float32, device="cuda")
+        meta_iter3 = (scale_inv_iter3, False, True, te.DType.kFloat8E4M3)
+        out3, _ = shard.fsdp_post_all_gather((data_iter3,), meta_iter3, torch.bfloat16, out=out2)
+
+        assert out3 is out
+        assert out3._scale_inv is scale_inv_iter3
+        assert out3._fp8_dtype == te.DType.kFloat8E4M3
+        if not is_non_tn_fp8_gemm_supported():
+            assert out3._data is None
+            assert out3._transpose is not None
+            assert not out3._transpose_invalid
+            assert torch.equal(out3._transpose, data_iter3.t().contiguous())
+        else:
+            assert out3._data is data_iter3
+            assert out3._transpose is None
+
 
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
 class TestCurrentScalingFloat8Tensor:

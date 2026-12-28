@@ -983,6 +983,9 @@ class Float8Tensor(Float8TensorStorage, QuantizedTensor):
         # internally in the update_usage method.
         if out is not None:
             out._data = data
+            out._scale_inv = fp8_scale_inv
+            out._fp8_dtype = DType(fp8_dtype)
+            out._transpose_invalid = True
         else:
             # We ll be here when post all gather is called the first time.
             # Float8Tensor constructor makes a copy of the quantizer to
