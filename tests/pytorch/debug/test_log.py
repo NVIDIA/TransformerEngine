@@ -555,6 +555,41 @@ def test_log_grouped_gemm(feature_dirs):
     assert "gemm_2" in output, "gemm2 not found in output"
 
 
+def test_dynamic_range_ignores_buffers_without_nonzero_elements():
+    """An all-zero tensor has no dynamic range and must not affect the combined stat.
+
+    An all-zero buffer (e.g. a microbatch whose gradient is zero because all of its tokens
+    are masked out of the loss) used to log a dynamic range of inf for the whole step.
+    """
+    from transformer_engine.debug.features.utils.stats_computation import (
+        DEPENDENCIES,
+        STATS,
+        stats_to_num,
+    )
+
+    def combine(chunks):
+        buffers = torch.zeros(len(chunks), len(stats_to_num))
+        for i, chunk in enumerate(chunks):
+            for name in DEPENDENCIES["dynamic_range"]:
+                buffers[i, stats_to_num[name]] = STATS[name][0](chunk, {})
+        return float(STATS["dynamic_range"][1](buffers))
+
+    compute = lambda x: float(STATS["dynamic_range"][0](x, {}))
+    zeros = torch.zeros(8)
+    large = torch.tensor([2.0, -4.0, 0.0, 8.0])  # all nonzero magnitudes above 1
+    small = torch.tensor([0.25, -0.5, 0.0])  # all nonzero magnitudes below 1
+
+    assert compute(zeros) == 0.0
+    assert compute(large) == pytest.approx(2.0)
+    assert compute(small) == pytest.approx(1.0)
+
+    assert combine([zeros, zeros]) == 0.0
+    assert combine([large, zeros]) == pytest.approx(2.0)
+    assert combine([zeros, large]) == pytest.approx(2.0)
+    assert combine([small, zeros]) == pytest.approx(1.0)
+    assert combine([large, small, zeros]) == pytest.approx(math.log2(8.0 / 0.25))
+
+
 def test_compute_max_blockwise_dynamic_range_direct():
     """Direct unit test for compute_max_blockwise_dynamic_range function.
 
