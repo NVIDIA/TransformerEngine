@@ -228,6 +228,7 @@ def unpermute_with_mask_map(
     num_tokens: int,
     num_experts: int,
     hidden_size: int,
+    fwd_padding_mask: Union[torch.Tensor, None] = None,
 ):
     """
     Unpermute the input tensor based on the row_id_map.
@@ -238,6 +239,12 @@ def unpermute_with_mask_map(
         Input tensor of shape `[num_out_tokens, hidden_size]`.
     row_id_map : torch.Tensor
         The token to expert mapping tensor of shape `[num_tokens, num_experts * 2 + 1]`.
+    fwd_padding_mask : torch.Tensor, optional
+        Bool tensor of the forward `permute_with_mask_map`'s output rows, True
+        where that row was routing_map padding (forward probability 0.0). Those
+        rows hold a constant 0.0 written by the forward, so they are not part of
+        the differentiated function; summing their incoming gradient into the
+        token overstates it.
     merging_probs : torch.Tensor
         The merging probabilities of the input tensor. If it is not None, it will be used as weights
         to reduce the unpermuted tokens.
@@ -283,6 +290,8 @@ def unpermute_with_mask_map(
         permuted_probs.stride(0) if permuted_probs is not None else None,
         unpermuted_probs.stride(0) if unpermuted_probs is not None else None,
         unpermuted_probs.stride(1) if unpermuted_probs is not None else None,
+        fwd_padding_mask,
+        fwd_padding_mask.stride(0) if fwd_padding_mask is not None else None,
         output,
         unpermuted_probs,
         num_experts,
@@ -291,6 +300,7 @@ def unpermute_with_mask_map(
         WITH_MERGING_PROBS=merging_probs is not None,
         PERMUTE_PROBS=permuted_probs is not None,
         FUSION_UNPAD=pad_offsets is not None,
+        MASK_ZERO_PROBS=fwd_padding_mask is not None,
     )
     return output, unpermuted_probs
 

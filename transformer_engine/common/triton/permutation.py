@@ -340,6 +340,8 @@ def _unpermute_kernel(
     stride_permuted_probs_token,
     stride_unpermuted_probs_token,
     stride_unpermuted_probs_expert,
+    fwd_padding_mask_ptr,
+    stride_fwd_padding_mask_token,
     # output pointers
     output_ptr,
     unpermuted_probs_ptr,
@@ -350,6 +352,7 @@ def _unpermute_kernel(
     WITH_MERGING_PROBS: tl.constexpr,
     PERMUTE_PROBS: tl.constexpr,
     FUSION_UNPAD: tl.constexpr,
+    MASK_ZERO_PROBS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     data_type = input_ptr.dtype.element_ty
@@ -396,6 +399,9 @@ def _unpermute_kernel(
         input_off = src_row * stride_input_token + current_offset * stride_input_hidden
         inp = tl.load(input_ptr + input_off, mask=mask)
         inp = inp.to(compute_type)
+        if MASK_ZERO_PROBS:
+            is_padding = tl.load(fwd_padding_mask_ptr + src_row * stride_fwd_padding_mask_token)
+            inp = tl.where(is_padding, 0.0, inp)
         if WITH_MERGING_PROBS:
             merging_prob_off = (
                 pid_t * stride_merging_probs_token + expert_idx * stride_merging_probs_expert
