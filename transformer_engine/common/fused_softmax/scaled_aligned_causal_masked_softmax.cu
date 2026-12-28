@@ -160,7 +160,7 @@ __global__ void scaled_aligned_causal_masked_softmax_warp_forward(output_t *dst,
   const int global_row_idx = (blockIdx.x * blockDim.y + threadIdx.y) * WARP_ROWS;
   const int col = threadIdx.x * ELEMENTS_PER_LDG_STG;
 
-  const size_t thread_offset = global_row_idx * cols + col;
+  const size_t thread_offset = static_cast<size_t>(global_row_idx) * cols + col;
 
   src += thread_offset;
   dst += thread_offset;
@@ -280,7 +280,7 @@ __global__ void scaled_aligned_causal_masked_softmax_warp_backward(
   const int global_row_idx = (blockIdx.x * blockDim.y + threadIdx.y) * WARP_ROWS;
   const int col = threadIdx.x * ELEMENTS_PER_LDG_STG;
 
-  const size_t thread_offset = global_row_idx * cols + col;
+  const size_t thread_offset = static_cast<size_t>(global_row_idx) * cols + col;
 
   grad += thread_offset;
   softmax_output += thread_offset;
