@@ -195,8 +195,11 @@ class Linear(FusedOperation):
         self,
         state_dict: dict[str, Any],
         prefix: str,
-        *args,
-        **kwargs,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
     ) -> None:
 
         # Add basic op params to state dict
@@ -205,12 +208,25 @@ class Linear(FusedOperation):
         # bias params in the linear op for convenience. We remove
         # these redudant params from the checkpoint for backward
         # compatibility.
-        if f"{prefix}weight" not in state_dict:
-            state_dict[f"{prefix}weight"] = state_dict[
-                f"{prefix}basic_ops.{self._linear_idx}.weight"
-            ]
-        if self._bias_idx is not None and f"{prefix}bias" not in state_dict:
-            state_dict[f"{prefix}bias"] = state_dict[f"{prefix}basic_ops.{self._bias_idx}.bias"]
+        param_keys = {f"{prefix}weight": f"{prefix}basic_ops.{self._linear_idx}.weight"}
+        if self._bias_idx is not None:
+            param_keys[f"{prefix}bias"] = f"{prefix}basic_ops.{self._bias_idx}.bias"
+        for key, basic_op_key in param_keys.items():
+            if key not in state_dict and basic_op_key in state_dict:
+                state_dict[key] = state_dict[basic_op_key]
 
         # Load state dict
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+
+        # Missing params are reported by the basic ops that own them
+        for key in param_keys:
+            if key in missing_keys:
+                missing_keys.remove(key)

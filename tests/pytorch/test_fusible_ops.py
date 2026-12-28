@@ -4834,6 +4834,35 @@ class TestCheckpointing:
         for x_load, x_save in zip(xs_load, xs_save):
             torch.testing.assert_close(x_load.grad, x_save.grad, **tols)
 
+    @pytest.mark.parametrize("bias", (False, True))
+    def test_linear_missing_params(
+        self,
+        *,
+        bias: bool,
+        device: torch.device = "cuda",
+    ) -> None:
+        """Check loading a checkpoint without the linear op's params"""
+
+        # Checkpoint without the weight and bias
+        model = te_ops.Sequential(te_ops.Linear(32, 32, bias=bias, device=device))
+        state_dict = {
+            key: value
+            for key, value in model.state_dict().items()
+            if not key.endswith((".weight", ".bias"))
+        }
+        expected_missing_keys = ["0.basic_ops.0.weight"]
+        if bias:
+            expected_missing_keys.append("0.basic_ops.1.bias")
+
+        # Non-strict load reports the missing params
+        incompatible_keys = model.load_state_dict(state_dict, strict=False)
+        assert sorted(incompatible_keys.missing_keys) == expected_missing_keys
+        assert not incompatible_keys.unexpected_keys
+
+        # Strict load fails on the missing params
+        with pytest.raises(RuntimeError, match="Missing key"):
+            model.load_state_dict(state_dict)
+
 
 class TestSequentialModules:
     """Test for larger Sequentials with modules commonly used together"""
