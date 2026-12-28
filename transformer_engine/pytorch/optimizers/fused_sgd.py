@@ -12,7 +12,7 @@ import torch
 from torch.optim.optimizer import Optimizer, required
 
 import transformer_engine_torch as tex
-from .multi_tensor_apply import multi_tensor_applier
+from .multi_tensor_apply import check_multi_tensor_layouts, multi_tensor_applier
 
 
 class FusedSGD(Optimizer):
@@ -33,6 +33,10 @@ class FusedSGD(Optimizer):
         opt.step()
 
     :class:`te.optimizers.FusedSGD` may be used with or without Amp.
+
+    Parameters, gradients and momentum buffers must be contiguous, or be dense with an
+    identical memory layout (e.g. all ``channels_last``); ``step()`` raises a ``ValueError``
+    otherwise.
 
     Nesterov momentum is based on the formula from
     `On the importance of initialization and momentum in deep learning`__.
@@ -198,6 +202,10 @@ class FusedSGD(Optimizer):
             self._amp_stash, "fp32_from_fp16_groups"
         )
 
+        # Remember which parameters already own a momentum buffer, so a rejected
+        # step can drop the buffers it created and leave first_run intact.
+        had_momentum = {p for p, state in self.state.items() if "momentum_buffer" in state}
+
         for gid, group in enumerate(self.param_groups):
             weight_decay = group["weight_decay"]
             momentum = group["momentum"]
@@ -291,6 +299,17 @@ class FusedSGD(Optimizer):
                     [fp16_grads, fp16_params, fp16_momentums],
                     [fp32_grads, fp32_params, fp32_momentums],
                 ]
+
+            # Check every list before launching any kernel for this group.
+            try:
+                for launch_set in launch_sets:
+                    check_multi_tensor_layouts("FusedSGD", launch_set)
+            except ValueError:
+                for launch_set in launch_sets:
+                    for p in launch_set[1]:
+                        if p not in had_momentum:
+                            self.state[p].pop("momentum_buffer", None)
+                raise
 
             for _, (launch_set, first_run) in enumerate(zip(launch_sets, first_runs)):
                 assert len(launch_set[0]) == len(launch_set[1])
