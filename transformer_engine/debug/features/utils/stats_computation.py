@@ -122,11 +122,20 @@ def compute_max_blockwise_dynamic_range(tensor, stat_config):
 
 @torch.compile
 def compute_variance(variances, numels, sums):
-    """Welford algorithm is used for numerically stable distributed variance computation."""
-    mean = torch.sum(sums) / torch.sum(numels)
+    """Combine per-buffer variances into the variance of all their elements.
+
+    Each buffer holds the unbiased variance (``torch.var``), element count and sum of the
+    elements it saw, e.g. one microbatch or one rank. The sum of squared deviations of the
+    union is the within-buffer part ``(n_i - 1) * var_i`` plus the between-buffer part
+    ``n_i * (mean_i - mean) ** 2``, so the result matches ``torch.var`` of all elements.
+    """
+    total_numel = torch.sum(numels)
+    mean = torch.sum(sums) / total_numel
     means = sums / numels
-    var = torch.sum(numels * (variances - torch.pow((means - mean), 2))) / torch.sum(numels)
-    return var
+    # torch.var of a single element is NaN; such a buffer only contributes its mean.
+    within = torch.where(numels > 1, (numels - 1) * variances, torch.zeros_like(variances))
+    between = numels * torch.pow(means - mean, 2)
+    return (torch.sum(within) + torch.sum(between)) / (total_numel - 1)
 
 
 @torch.compile
