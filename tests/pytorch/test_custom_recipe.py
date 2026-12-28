@@ -237,6 +237,189 @@ def test_custom_recipe_grouped_linear_matches_current_scaling():
         torch.testing.assert_close(ref_param.grad, custom_param.grad, rtol=0, atol=0)
 
 
+_REF_FACTORIES = {
+    "nvfp4_ref": nvfp4_ref_rht_2d_factory,
+    "current_scaling_ref": current_scaling_ref_factory,
+}
+
+
+@pytest.mark.parametrize("fuse_wgrad_accumulation", [False, True], ids=["wgrad", "main_grad"])
+@pytest.mark.parametrize("factory_name", list(_REF_FACTORIES))
+@pytest.mark.parametrize("module_type", ["GroupedLinear", "OpsGroupedLinear"])
+def test_custom_recipe_grouped_linear_matches_linear(
+    module_type, factory_name, fuse_wgrad_accumulation
+):
+    """GroupedLinear with Python reference quantizers equals one Linear per expert, bitwise.
+
+    Both run the same quantizer and the same ``qgemm`` per expert, so forward output, input
+    gradient and weight gradients must agree exactly, including an empty expert.
+    """
+    available, reason = te.is_fp8_available(return_reason=True)
+    if not torch.cuda.is_available() or not available:
+        pytest.skip(f"FP8 unsupported on this device: {reason}")
+    torch.manual_seed(0)
+
+    in_features = out_features = 128
+    # Reference FP4 GEMMs need M to be a multiple of 32 in WGRAD.
+    m_splits = [64, 32, 0, 32]
+    num_gemms = len(m_splits)
+    dtype = torch.bfloat16
+    custom_recipe = recipe.CustomRecipe(qfactory=_REF_FACTORIES[factory_name])
+
+    if module_type == "OpsGroupedLinear":
+        grouped = te_ops.GroupedLinear(
+            num_gemms,
+            in_features,
+            out_features,
+            bias=False,
+            device="cuda",
+            dtype=dtype,
+            accumulate_into_main_grad=fuse_wgrad_accumulation,
+        )
+        split_arg = torch.tensor(m_splits, device="cuda")
+    else:
+        grouped = GroupedLinear(
+            num_gemms,
+            in_features,
+            out_features,
+            bias=False,
+            params_dtype=dtype,
+            fuse_wgrad_accumulation=fuse_wgrad_accumulation,
+        ).cuda()
+        split_arg = m_splits
+    linears = [
+        Linear(
+            in_features,
+            out_features,
+            bias=False,
+            params_dtype=dtype,
+            fuse_wgrad_accumulation=fuse_wgrad_accumulation,
+        ).cuda()
+        for _ in range(num_gemms)
+    ]
+    with torch.no_grad():
+        for i, linear in enumerate(linears):
+            linear.weight.copy_(getattr(grouped, f"weight{i}"))
+    if fuse_wgrad_accumulation:
+        # Accumulation must add to, not overwrite, what main_grad already holds.
+        for i, linear in enumerate(linears):
+            init = torch.randn(out_features, in_features, device="cuda", dtype=torch.float32)
+            linear.weight.main_grad = init.clone()
+            getattr(grouped, f"weight{i}").main_grad = init.clone()
+
+    base_inp = torch.randn(sum(m_splits), in_features, device="cuda", dtype=dtype)
+    scale = torch.randn(out_features, device="cuda", dtype=torch.float32)
+
+    inp_grouped = base_inp.clone().requires_grad_(True)
+    with autocast(enabled=True, recipe=custom_recipe):
+        out_grouped = grouped(inp_grouped, split_arg)
+    (out_grouped.float() * scale).sum().backward()
+
+    inp_split = [x.clone().requires_grad_(True) for x in torch.split(base_inp, m_splits)]
+    out_split = []
+    for linear, x, rows in zip(linears, inp_split, m_splits):
+        if rows == 0:
+            out_split.append(torch.empty(0, out_features, device="cuda", dtype=dtype))
+            continue
+        with autocast(enabled=True, recipe=custom_recipe):
+            out = linear(x)
+        (out.float() * scale).sum().backward()
+        out_split.append(out.detach())
+
+    torch.testing.assert_close(out_grouped, torch.cat(out_split), rtol=0, atol=0)
+    inp_grad_split = [x.grad if x.grad is not None else torch.zeros_like(x) for x in inp_split]
+    torch.testing.assert_close(inp_grouped.grad, torch.cat(inp_grad_split), rtol=0, atol=0)
+    for i, (linear, rows) in enumerate(zip(linears, m_splits)):
+        weight = getattr(grouped, f"weight{i}")
+        actual = weight.main_grad if fuse_wgrad_accumulation else weight.grad
+        expected = linear.weight.main_grad if fuse_wgrad_accumulation else linear.weight.grad
+        if rows == 0 and not fuse_wgrad_accumulation:
+            expected = torch.zeros_like(weight)
+        assert actual is not None, f"weight{i} has no gradient"
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("schedule", ["sequential", "pipeline"])
+@pytest.mark.parametrize("module_type", ["Linear", "LayerNormLinear", "GroupedLinear"])
+@pytest.mark.parametrize("factory_name", list(_REF_FACTORIES))
+def test_custom_recipe_cached_weight_matches_uncached(
+    factory_name, module_type, schedule, monkeypatch
+):
+    """Weight caching across microbatches is exact for Python reference quantizers.
+
+    With the ``pipeline`` schedule all forwards run before any backward, so a cached
+    reference weight has released its rowwise data after the first forward and must be
+    re-quantized rather than reused. With the ``sequential`` schedule the cached weight
+    stays valid and is quantized only on the first microbatch.
+    """
+    available, reason = te.is_fp8_available(return_reason=True)
+    if not torch.cuda.is_available() or not available:
+        pytest.skip(f"FP8 unsupported on this device: {reason}")
+    hidden, tokens, num_microbatches = 128, 64, 3
+    num_gemms = 2 if module_type == "GroupedLinear" else 1
+    factory = _REF_FACTORIES[factory_name]
+    custom_recipe = recipe.CustomRecipe(qfactory=factory)
+
+    # Count quantizations of the weight parameters themselves.
+    quantizer_cls = type(factory(None))
+    original_quantize = quantizer_cls._quantize
+    weight_ptrs = set()
+    weight_quantizations = []
+
+    def counting_quantize(self, tensor):
+        if tensor.data_ptr() in weight_ptrs:
+            weight_quantizations[-1] += 1
+        return original_quantize(self, tensor)
+
+    monkeypatch.setattr(quantizer_cls, "_quantize", counting_quantize)
+
+    def run(cached):
+        torch.manual_seed(0)
+        if module_type == "GroupedLinear":
+            model = GroupedLinear(
+                num_gemms, hidden, hidden, bias=False, params_dtype=torch.bfloat16
+            )
+        else:
+            module_cls = Linear if module_type == "Linear" else LayerNormLinear
+            model = module_cls(hidden, hidden, bias=False, params_dtype=torch.bfloat16)
+        model = model.cuda()
+        weight_ptrs.clear()
+        weight_ptrs.update(
+            p.data_ptr()
+            for name, p in model.named_parameters()
+            if "weight" in name and p.dim() == 2
+        )
+        weight_quantizations.append(0)
+        extra_args = ([tokens // 2, tokens // 2],) if module_type == "GroupedLinear" else ()
+        inputs, outputs = [], []
+        for step in range(num_microbatches):
+            torch.manual_seed(100 + step)
+            x = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+            x.requires_grad_(True)
+            with autocast(enabled=True, recipe=custom_recipe):
+                y = model(x, *extra_args, is_first_microbatch=(step == 0) if cached else None)
+            if schedule == "sequential":
+                y.float().sum().backward()
+            inputs.append(x)
+            outputs.append(y)
+        if schedule == "pipeline":
+            for y in outputs:
+                y.float().sum().backward()
+        return (
+            [y.detach() for y in outputs]
+            + [x.grad for x in inputs]
+            + [p.grad for p in model.parameters()]
+        )
+
+    for expected, actual in zip(run(cached=False), run(cached=True)):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    uncached_count, cached_count = weight_quantizations
+    assert uncached_count == num_gemms * num_microbatches
+    if schedule == "sequential":
+        assert cached_count == num_gemms, "cached weights were re-quantized"
+
+
 def test_custom_recipe_matches_current_scaling():
     available, reason = te.is_fp8_available(return_reason=True)
     if not torch.cuda.is_available() or not available:

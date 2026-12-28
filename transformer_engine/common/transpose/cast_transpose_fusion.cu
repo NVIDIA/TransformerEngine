@@ -1243,6 +1243,9 @@ template void cast_transpose_fused<true, false, false, float, transformer_engine
       const Tensor &, const Tensor *, Tensor *, Tensor *, Tensor *, cudaStream_t);         \
   template void cast_transpose_fused<false, true, false, float, transformer_engine::Empty, \
                                      transformer_engine::d##op<float, float>>(             \
+      const Tensor &, const Tensor *, Tensor *, Tensor *, Tensor *, cudaStream_t);         \
+  template void cast_transpose_fused<true, true, false, float, transformer_engine::Empty,  \
+                                     transformer_engine::d##op<float, float>>(             \
       const Tensor &, const Tensor *, Tensor *, Tensor *, Tensor *, cudaStream_t);
 NVTE_INSTANTIATE_ACTIVATION(relu);
 NVTE_INSTANTIATE_ACTIVATION(srelu);
@@ -1256,108 +1259,6 @@ NVTE_INSTANTIATE_ACTIVATION(silu);
 }  // namespace transformer_engine
 
 using ComputeType = typename transformer_engine::fp32;
-
-void nvte_cast_transpose_dbias(const NVTETensor input, NVTETensor output, NVTETensor dbias,
-                               NVTETensor workspace, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_cast_transpose_dbias);
-  using namespace transformer_engine;
-  using namespace transformer_engine::detail;
-
-  constexpr bool IS_DBIAS = true;
-  constexpr bool IS_DACT = false;
-  constexpr bool IS_ACT = false;
-
-  constexpr const NVTETensor activation_input = nullptr;
-
-  cast_transpose_fused<IS_DBIAS, IS_DACT, IS_ACT, ComputeType, Empty, nullptr>(
-      *convertNVTETensorCheck(input), convertNVTETensor(activation_input),
-      convertNVTETensor(output), convertNVTETensor(dbias), convertNVTETensor(workspace), stream);
-}
-
-void nvte_cast_transpose_dbias_dgelu(const NVTETensor input, const NVTETensor act_input,
-                                     NVTETensor output, NVTETensor dbias, NVTETensor workspace,
-                                     cudaStream_t stream) {
-  NVTE_API_CALL(nvte_cast_transpose_dbias_dgelu);
-  using namespace transformer_engine;
-  using namespace transformer_engine::detail;
-
-  constexpr bool IS_DBIAS = true;
-  constexpr bool IS_DACT = true;
-  constexpr bool IS_ACT = false;
-
-  cast_transpose_fused<IS_DBIAS, IS_DACT, IS_ACT, ComputeType, Empty, dgelu<fp32, fp32>>(
-      *convertNVTETensorCheck(input), convertNVTETensorCheck(act_input),
-      convertNVTETensorCheck(output), convertNVTETensorCheck(dbias), convertNVTETensor(workspace),
-      stream);
-}
-
-void nvte_cast_transpose_dbias_dsilu(const NVTETensor input, const NVTETensor silu_input,
-                                     NVTETensor output, NVTETensor dbias, NVTETensor workspace,
-                                     cudaStream_t stream) {
-  NVTE_API_CALL(nvte_cast_transpose_dbias_dsilu);
-  using namespace transformer_engine;
-  using namespace transformer_engine::detail;
-
-  constexpr bool IS_DBIAS = true;
-  constexpr bool IS_DACT = true;
-  constexpr bool IS_ACT = false;
-
-  cast_transpose_fused<IS_DBIAS, IS_DACT, IS_ACT, ComputeType, Empty, dsilu<fp32, fp32>>(
-      *convertNVTETensorCheck(input), convertNVTETensorCheck(silu_input),
-      convertNVTETensorCheck(output), convertNVTETensorCheck(dbias), convertNVTETensor(workspace),
-      stream);
-}
-
-void nvte_cast_transpose_dbias_drelu(const NVTETensor input, const NVTETensor relu_input,
-                                     NVTETensor output, NVTETensor dbias, NVTETensor workspace,
-                                     cudaStream_t stream) {
-  NVTE_API_CALL(nvte_cast_transpose_dbias_drelu);
-  using namespace transformer_engine;
-  using namespace transformer_engine::detail;
-
-  constexpr bool IS_DBIAS = true;
-  constexpr bool IS_DACT = true;
-  constexpr bool IS_ACT = false;
-
-  cast_transpose_fused<IS_DBIAS, IS_DACT, IS_ACT, ComputeType, Empty, drelu<fp32, fp32>>(
-      *convertNVTETensorCheck(input), convertNVTETensorCheck(relu_input),
-      convertNVTETensorCheck(output), convertNVTETensorCheck(dbias), convertNVTETensor(workspace),
-      stream);
-}
-
-void nvte_cast_transpose_dbias_dsrelu(const NVTETensor input, const NVTETensor srelu_input,
-                                      NVTETensor output, NVTETensor dbias, NVTETensor workspace,
-                                      cudaStream_t stream) {
-  NVTE_API_CALL(nvte_cast_transpose_dbias_dsrelu);
-  using namespace transformer_engine;
-  using namespace transformer_engine::detail;
-
-  constexpr bool IS_DBIAS = true;
-  constexpr bool IS_DACT = true;
-  constexpr bool IS_ACT = false;
-
-  cast_transpose_fused<IS_DBIAS, IS_DACT, IS_ACT, ComputeType, Empty, dsrelu<fp32, fp32>>(
-      *convertNVTETensorCheck(input), convertNVTETensorCheck(srelu_input),
-      convertNVTETensorCheck(output), convertNVTETensorCheck(dbias), convertNVTETensor(workspace),
-      stream);
-}
-
-void nvte_cast_transpose_dbias_dqgelu(const NVTETensor input, const NVTETensor qgelu_input,
-                                      NVTETensor output, NVTETensor dbias, NVTETensor workspace,
-                                      cudaStream_t stream) {
-  NVTE_API_CALL(nvte_cast_transpose_dbias_dqgelu);
-  using namespace transformer_engine;
-  using namespace transformer_engine::detail;
-
-  constexpr bool IS_DBIAS = true;
-  constexpr bool IS_DACT = true;
-  constexpr bool IS_ACT = false;
-
-  cast_transpose_fused<IS_DBIAS, IS_DACT, IS_ACT, ComputeType, Empty, dqgelu<fp32, fp32>>(
-      *convertNVTETensorCheck(input), convertNVTETensorCheck(qgelu_input),
-      convertNVTETensorCheck(output), convertNVTETensorCheck(dbias), convertNVTETensor(workspace),
-      stream);
-}
 
 void nvte_dgeglu_cast_transpose(const NVTETensor input, const NVTETensor gated_act_input,
                                 NVTETensor output, cudaStream_t stream) {

@@ -11,18 +11,18 @@
 #ifndef TRANSFORMER_ENGINE_MULTI_STREAM_H
 #define TRANSFORMER_ENGINE_MULTI_STREAM_H
 
-#include "cuda_runtime.h"
+#include <cuda_runtime_api.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /*! \brief Number of CUDA streams to use in multi-stream operations */
-int nvte_get_num_compute_streams();
+int nvte_get_num_compute_streams(void);
 
 /*! \brief Get a CUDA stream for compute operations.
  *
- *  \param[in] idx Index of the stream to retrieve.Add commentMore actions
+ *  \param[in] idx Index of the stream to retrieve.
  *  \return A cudaStream_t.
  *
  *  This function returns a CUDA stream that can be used for compute operations.

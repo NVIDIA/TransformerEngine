@@ -347,6 +347,13 @@ class TVMFFICentral {
 
   void move_error(TVMFFIObjectHandle *result) const noexcept { move_error_(result); }
 
+  // Returns an empty backtrace if libtvm_ffi is not loaded or does not export TVMFFIBacktrace.
+  const TVMFFIByteArray *backtrace(const char *filename, int lineno, const char *func,
+                                   int cross_ffi_boundary) const noexcept {
+    static const TVMFFIByteArray empty{"", 0};
+    return backtrace_ != nullptr ? backtrace_(filename, lineno, func, cross_ffi_boundary) : &empty;
+  }
+
   // Optionally warn or fail when CuTeDSL kernels are not chosen based on NVTE_REPORT_IF_CUTEDSL_BACKEND_NOT_CHOSEN.
   template <typename... Args>
   // No-op while the CuTeDSL backend is disabled, since falling back is then expected.
@@ -393,6 +400,7 @@ class TVMFFICentral {
     get_global_ = reinterpret_cast<GetGlobalFn>(dlsym(tvm_ffi_handle_, "TVMFFIFunctionGetGlobal"));
     move_error_ =
         reinterpret_cast<MoveErrorFn>(dlsym(tvm_ffi_handle_, "TVMFFIErrorMoveFromRaised"));
+    backtrace_ = reinterpret_cast<BacktraceFn>(dlsym(tvm_ffi_handle_, "TVMFFIBacktrace"));
     if (get_global_ == nullptr || move_error_ == nullptr) {
       NVTE_WARN(
           "The CuTeDSL kernel is not chosen because the TVM-FFI library could not be loaded.");
@@ -436,9 +444,11 @@ class TVMFFICentral {
   // These are symbols dynamically loaded from TVM-FFI
   using GetGlobalFn = decltype(&::TVMFFIFunctionGetGlobal);
   using MoveErrorFn = decltype(&::TVMFFIErrorMoveFromRaised);
+  using BacktraceFn = decltype(&::TVMFFIBacktrace);
 
   GetGlobalFn get_global_ = nullptr;
   MoveErrorFn move_error_ = nullptr;
+  BacktraceFn backtrace_ = nullptr;
 };
 
 // A utility class that each Config struct can use to cache the registered TVM-FFI functions
@@ -511,6 +521,13 @@ extern "C" inline int TVMFFIFunctionGetGlobal(const TVMFFIByteArray *name,
 
 extern "C" inline void TVMFFIErrorMoveFromRaised(TVMFFIObjectHandle *result) {
   transformer_engine::tvm_ffi_bridge::TVMFFICentral::getInstance().move_error(result);
+}
+
+// TVM-FFI error construction (e.g. in try_cast) references this symbol.
+extern "C" inline const TVMFFIByteArray *TVMFFIBacktrace(const char *filename, int lineno,
+                                                         const char *func, int cross_ffi_boundary) {
+  return transformer_engine::tvm_ffi_bridge::TVMFFICentral::getInstance().backtrace(
+      filename, lineno, func, cross_ffi_boundary);
 }
 
 #endif  // TRANSFORMER_ENGINE_COMMON_TVM_FFI_BRIDGE_H_

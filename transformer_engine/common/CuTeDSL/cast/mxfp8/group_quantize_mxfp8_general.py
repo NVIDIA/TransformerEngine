@@ -18,8 +18,7 @@ from cutlass import pipeline
 from cutlass import Boolean, Float32, Int32, Int64, Float8E8M0FNU
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.testing import assert_ as runtime_assert
-from cutlass.utils import TensorMapUpdateMode
-from cutlass.tensor_utils import TensorMapManager
+from cutlass.tensor_utils import TensorMapManager, TensorMapUpdateMode
 from cuda.bindings.driver import CUstream  # pylint: disable=no-name-in-module
 
 from .quantize_mxfp8_common import (
@@ -144,7 +143,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
             cute.make_ptr(
                 Float8E8M0FNU,
                 mS.iterator.toint() + base,
-                cute.AddressSpace.gmem,
+                cutlass.AddressSpace.gmem,
                 assumed_align=4,
             ),
             layout,
@@ -429,7 +428,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
                     cute.make_ptr(
                         elt_dtype,
                         tensor.iterator.toint() + base_offset * (elt_dtype.width // 8),
-                        cute.AddressSpace.gmem,
+                        cutlass.AddressSpace.gmem,
                         assumed_align=16,
                     ),
                     member_layout,
@@ -467,7 +466,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
     @cute.jit
     def _make_shared_storage(
         self,
-        smem: cutlass.Constexpr[cutlass.utils.SmemAllocator],
+        smem: cutlass.Constexpr[cutlass.memory.SmemAllocator],
         dtype: cutlass.Constexpr[Type[cutlass.Numeric]],
     ) -> tuple[
         cute.Pointer,
@@ -692,7 +691,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
                             tidx,
                         )
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         # Layouts for sX, sO_row, sO_col, sActInput:
         # ((TILE_ROWS, TILE_COLS), PIPELINE_DEPTH):((TILE_COLS, 1), TILE_ROWS * TILE_COLS)
         # Layout for sDbias:
@@ -1016,7 +1015,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
                     tXg[(None, (tile_y, tile_x))],
                     tXs[(None, prod_state.index)],
                     tma_bar_ptr=barrier,
-                    tma_desc_ptr=tmap.get_tensormap_ptr(desc, cute.AddressSpace.generic),
+                    tma_desc_ptr=tmap.get_tensormap_ptr(desc, cutlass.AddressSpace.generic),
                 )
         # Notify the consumer that this SMEM buffer is ready for consumption
         pipeline_obj.producer_commit(prod_state)
@@ -1035,7 +1034,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
         sDbias: Optional[
             cute.Tensor
         ],  # SMEM buffer for the rowwise dbias reduction (rowwise-only dbias)
-        smem: cutlass.Constexpr[cutlass.utils.SmemAllocator],  # 2D tile scratch
+        smem: cutlass.Constexpr[cutlass.memory.SmemAllocator],  # 2D tile scratch
         descs: tuple[
             Optional[cute.Pointer], ...
         ],  # Per-tensor descriptors (x, act, out_row, out_col), None if single-tensor
@@ -1243,7 +1242,7 @@ class MXFP8GroupQuantizeKernel(MXFP8GroupQuantizeKernelBase):
                                 tXs[(None, cons_state.index)],
                                 tXg[(None, (row_tile, tile_id_X))],
                                 tma_desc_ptr=tmap.get_tensormap_ptr(
-                                    desc, cute.AddressSpace.generic
+                                    desc, cutlass.AddressSpace.generic
                                 ),
                             )
                     # Commit all TMA operations of this iteration

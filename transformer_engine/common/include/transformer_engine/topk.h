@@ -7,6 +7,8 @@
 #ifndef TRANSFORMER_ENGINE_TOPK_H_
 #define TRANSFORMER_ENGINE_TOPK_H_
 
+#include <cuda_runtime_api.h>
+
 #include "transformer_engine.h"
 
 #ifdef __cplusplus

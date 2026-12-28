@@ -356,7 +356,7 @@ std::pair<TensorWrapper, py::object> Float8Quantizer::create_tensor(
     std::optional<at::Device> device_opt, bool pin_memory) const {
   const auto device = resolve_device(device_opt, data);
   using namespace pybind11::literals;
-  int is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
+  const bool is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
   // Initialize data tensor
   const bool with_data = rowwise_usage || is_non_tn_fp8_gemm_supported;
   if (with_data && !data) {
@@ -393,7 +393,7 @@ std::pair<TensorWrapper, py::object> Float8Quantizer::create_tensor(
     py::tuple args(0);
     kwargs["data"] = data_py;
     kwargs["fp8_scale_inv"] = scale_inv_py;
-    kwargs["fp8_dtype"] = MakePythonDType(this->dtype);
+    kwargs["fp8_dtype"] = py::cast(this->dtype);
     kwargs["data_transpose"] = transpose_py;
     kwargs["quantizer"] = this->quantizer;
     kwargs["fake_dtype"] = GetATenDType(dtype);
@@ -417,7 +417,7 @@ std::pair<TensorWrapper, py::object> Float8Quantizer::create_tensor(
     kwargs["dtype"] = py::cast(GetATenDType(dtype));
     kwargs["data"] = data_py;
     kwargs["fp8_scale_inv"] = scale_inv_py;
-    kwargs["fp8_dtype"] = MakePythonDType(this->dtype);
+    kwargs["fp8_dtype"] = py::cast(this->dtype);
     kwargs["data_transpose"] = transpose_py;
     kwargs["quantizer"] = this->quantizer;
     kwargs["device"] = py::cast(device);
@@ -539,7 +539,7 @@ std::pair<GroupedTensorWrapper, py::object> Float8Quantizer::create_grouped_tens
 std::pair<TensorWrapper, py::object> Float8Quantizer::convert_and_update_tensor(
     py::object tensor) const {
   NVTE_CHECK(detail::IsFloat8Tensor(tensor.ptr()), "Float8Quantizer must output to Float8Tensor.");
-  int is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
+  const bool is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
   // Expected buffers
   const bool need_data = rowwise_usage || is_non_tn_fp8_gemm_supported;
   const bool need_transpose = columnwise_usage && !is_non_tn_fp8_gemm_supported;
@@ -607,7 +607,7 @@ std::pair<TensorWrapper, py::object> Float8Quantizer::convert_and_update_tensor(
   tensor.attr("_transpose_invalid") = !need_transpose;
 
   // Coerce other attrs
-  tensor.attr("_fp8_dtype") = MakePythonDType(dtype);
+  tensor.attr("_fp8_dtype") = py::cast(dtype);
 
   // Construct C++ FP8 tensor
   TensorWrapper out_cpp;
@@ -637,9 +637,8 @@ void Float8Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
   if (noop_flag) {
     quant_config.set_noop_tensor(noop_flag->data());
   }
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize_v2(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
-  });
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
 }
 
 Float8CurrentScalingQuantizer::Float8CurrentScalingQuantizer(const py::handle& quantizer)
@@ -673,7 +672,7 @@ std::pair<TensorWrapper, py::object> Float8CurrentScalingQuantizer::create_tenso
 
   // Initialize data tensor
   at::Tensor data_tensor;
-  int is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
+  const bool is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
   const bool with_data = rowwise_usage || is_non_tn_fp8_gemm_supported;
   if (with_data) {
     const std::vector<int64_t> shape_int64(shape.begin(), shape.end());
@@ -709,7 +708,7 @@ std::pair<TensorWrapper, py::object> Float8CurrentScalingQuantizer::create_tenso
     py::dict kwargs;
     kwargs["data"] = data_py;
     kwargs["fp8_scale_inv"] = scale_inv_py;
-    kwargs["fp8_dtype"] = MakePythonDType(this->dtype);
+    kwargs["fp8_dtype"] = py::cast(this->dtype);
     kwargs["data_transpose"] = transpose_py;
     kwargs["quantizer"] = this->quantizer;
     kwargs["fake_dtype"] = GetATenDType(dtype);
@@ -732,7 +731,7 @@ std::pair<TensorWrapper, py::object> Float8CurrentScalingQuantizer::create_tenso
     kwargs["dtype"] = py::cast(GetATenDType(dtype));
     kwargs["data"] = data_py;
     kwargs["fp8_scale_inv"] = scale_inv_py;
-    kwargs["fp8_dtype"] = MakePythonDType(this->dtype);
+    kwargs["fp8_dtype"] = py::cast(this->dtype);
     kwargs["data_transpose"] = transpose_py;
     kwargs["quantizer"] = this->quantizer;
     kwargs["device"] = py::cast(device);
@@ -887,7 +886,7 @@ std::pair<TensorWrapper, py::object> Float8CurrentScalingQuantizer::convert_and_
     py::object tensor) const {
   NVTE_CHECK(detail::IsFloat8Tensor(tensor.ptr()),
              "Float8CurrentScalingQuantizer must output to Float8Tensor.");
-  int is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
+  const bool is_non_tn_fp8_gemm_supported = nvte_is_non_tn_fp8_gemm_supported();
   // Expected buffers
   const bool need_data = rowwise_usage || is_non_tn_fp8_gemm_supported;
   const bool need_transpose = columnwise_usage && !is_non_tn_fp8_gemm_supported;
@@ -955,7 +954,7 @@ std::pair<TensorWrapper, py::object> Float8CurrentScalingQuantizer::convert_and_
   tensor.attr("_transpose_invalid") = !need_transpose;
 
   // Coerce other attrs
-  tensor.attr("_fp8_dtype") = MakePythonDType(dtype);
+  tensor.attr("_fp8_dtype") = py::cast(dtype);
 
   // Construct C++ FP8 tensor
   TensorWrapper out_cpp;
@@ -1023,7 +1022,7 @@ void Float8CurrentScalingQuantizer::quantize_impl(const TensorWrapper& input, Te
 
   // Cast to FP8
   out.set_amax(nullptr, DType::kFloat32, out.defaultShape);  // Avoid atomic amax updates
-  NVTE_SCOPED_GIL_RELEASE({ nvte_quantize_v2(input.data(), out.data(), quant_config, stream); });
+  NVTE_SCOPED_GIL_RELEASE({ nvte_quantize(input.data(), out.data(), quant_config, stream); });
 
   // Clear scale pointer defensively: amax_buf/scale_buf are caller-owned locals
   // that may be released right after this call, leaving a dangling raw pointer in `out`.
@@ -1121,7 +1120,7 @@ std::pair<TensorWrapper, py::object> Float8BlockQuantizer::create_tensor(
     kwargs["columnwise_data"] = py::cast(data_colwise);
     kwargs["rowwise_scale_inv"] = py::cast(scale_inv_rowwise);
     kwargs["columnwise_scale_inv"] = py::cast(scale_inv_colwise);
-    kwargs["fp8_dtype"] = MakePythonDType(this->dtype);
+    kwargs["fp8_dtype"] = py::cast(this->dtype);
     kwargs["quantizer"] = this->quantizer;
     kwargs["is_2D_scaled"] = py::cast(block_scaling_dim == 2);
     kwargs["fake_dtype"] = GetATenDType(dtype);
@@ -1147,7 +1146,7 @@ std::pair<TensorWrapper, py::object> Float8BlockQuantizer::create_tensor(
     kwargs["columnwise_data"] = py::cast(data_colwise);
     kwargs["rowwise_scale_inv"] = py::cast(scale_inv_rowwise);
     kwargs["columnwise_scale_inv"] = py::cast(scale_inv_colwise);
-    kwargs["fp8_dtype"] = MakePythonDType(this->dtype);
+    kwargs["fp8_dtype"] = py::cast(this->dtype);
     kwargs["quantizer"] = this->quantizer;
     kwargs["is_2D_scaled"] = py::cast(block_scaling_dim == 2);
     kwargs["device"] = py::cast(device);
@@ -1431,9 +1430,8 @@ void Float8BlockQuantizer::quantize(const TensorWrapper& input, TensorWrapper& o
   }
   quant_config.set_force_pow_2_scales(force_pow_2_scales);
   quant_config.set_amax_epsilon(amax_epsilon);
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize_v2(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
-  });
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
 }
 
 std::vector<size_t> Float8BlockQuantizer::get_scale_shape(const std::vector<size_t>& shape,
@@ -1549,7 +1547,7 @@ std::pair<TensorWrapper, py::object> MXFP8Quantizer::create_tensor(
     kwargs["columnwise_data"] = columnwise_data_py;
     kwargs["rowwise_scale_inv"] = rowwise_scale_inv_py;
     kwargs["columnwise_scale_inv"] = columnwise_scale_inv_py;
-    kwargs["fp8_dtype"] = MakePythonDType(this->dtype);
+    kwargs["fp8_dtype"] = py::cast(this->dtype);
     kwargs["quantizer"] = this->quantizer;
     kwargs["with_gemm_swizzled_scales"] = py::cast(with_gemm_swizzled_scales);
     kwargs["fake_dtype"] = GetATenDType(dtype);
@@ -1573,7 +1571,7 @@ std::pair<TensorWrapper, py::object> MXFP8Quantizer::create_tensor(
     kwargs["columnwise_data"] = columnwise_data_py;
     kwargs["rowwise_scale_inv"] = rowwise_scale_inv_py;
     kwargs["columnwise_scale_inv"] = columnwise_scale_inv_py;
-    kwargs["fp8_dtype"] = MakePythonDType(this->dtype);
+    kwargs["fp8_dtype"] = py::cast(this->dtype);
     kwargs["quantizer"] = this->quantizer;
     kwargs["with_gemm_swizzled_scales"] = py::cast(with_gemm_swizzled_scales);
     kwargs["device"] = py::cast(device);
@@ -1707,7 +1705,7 @@ std::pair<GroupedTensorWrapper, py::object> MXFP8Quantizer::create_grouped_tenso
   kwargs["last_dims"] = last_dims.has_value() ? py::cast(*last_dims) : py::none();
   kwargs["tensor_offsets"] = tensor_offsets.has_value() ? py::cast(*tensor_offsets) : py::none();
   kwargs["with_gemm_swizzled_scales"] = this->optimize_for_gemm;
-  kwargs["scale_inv_dtype"] = MakePythonDType(DType::kFloat8E8M0);
+  kwargs["scale_inv_dtype"] = py::cast(DType::kFloat8E8M0);
   PyObject* result = PyObject_Call(GroupedTensorClass.ptr(), args.ptr(), kwargs.ptr());
   if (result == nullptr) {
     PyErr_Print();
@@ -1807,7 +1805,7 @@ std::pair<TensorWrapper, py::object> MXFP8Quantizer::convert_and_update_tensor(
   }
 
   // Coerce other attrs
-  tensor.attr("_fp8_dtype") = MakePythonDType(dtype);
+  tensor.attr("_fp8_dtype") = py::cast(dtype);
   tensor.attr("_with_gemm_swizzled_scales") = with_gemm_swizzled_scales;
 
   // Construct C++ MXFP8 tensor
@@ -1840,9 +1838,8 @@ void MXFP8Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
   if (this->with_2d_quantization) {
     quant_config.set_mxfp8_2d_quantization(true);
   }
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize_v2(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
-  });
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
 }
 
 std::vector<size_t> MXFP8Quantizer::get_scale_shape(const std::vector<size_t>& shape,
@@ -2084,8 +2081,8 @@ std::pair<TensorWrapper, py::object> NVFP4Quantizer::create_tensor(
     kwargs["columnwise_scale_inv"] = columnwise_scale_inv_py;
     kwargs["amax_rowwise"] = amax_rowwise_py;
     kwargs["amax_columnwise"] = amax_columnwise_py;
-    kwargs["fp4_dtype"] = MakePythonDType(this->dtype);
-    kwargs["scale_dtype"] = MakePythonDType(this->scale_dtype);
+    kwargs["fp4_dtype"] = py::cast(this->dtype);
+    kwargs["scale_dtype"] = py::cast(this->scale_dtype);
     kwargs["quantizer"] = this->quantizer;
     kwargs["with_gemm_swizzled_scales"] = py::cast(this->optimize_for_gemm);
     kwargs["row_scaled_nvfp4"] = py::cast(row_scaled_nvfp4);
@@ -2116,8 +2113,8 @@ std::pair<TensorWrapper, py::object> NVFP4Quantizer::create_tensor(
     kwargs["columnwise_scale_inv"] = columnwise_scale_inv_py;
     kwargs["amax_rowwise"] = amax_rowwise_py;
     kwargs["amax_columnwise"] = amax_columnwise_py;
-    kwargs["fp4_dtype"] = MakePythonDType(this->dtype);
-    kwargs["scale_dtype"] = MakePythonDType(this->scale_dtype);
+    kwargs["fp4_dtype"] = py::cast(this->dtype);
+    kwargs["scale_dtype"] = py::cast(this->scale_dtype);
     kwargs["quantizer"] = this->quantizer;
     kwargs["with_gemm_swizzled_scales"] = py::cast(this->optimize_for_gemm);
     kwargs["device"] = py::cast(device);
@@ -2284,7 +2281,7 @@ std::pair<GroupedTensorWrapper, py::object> NVFP4Quantizer::create_grouped_tenso
   kwargs["row_scaled_nvfp4"] = py::cast(row_scaled_nvfp4);
   kwargs["nvfp4_use_4over6"] = py::cast(nvfp4_use_4over6);
   kwargs["nvfp4_e4m3_max"] = py::cast(this->nvfp4_e4m3_max);
-  kwargs["scale_inv_dtype"] = MakePythonDType(this->scale_dtype);
+  kwargs["scale_inv_dtype"] = py::cast(this->scale_dtype);
   PyObject* result = PyObject_Call(GroupedTensorClass.ptr(), args.ptr(), kwargs.ptr());
   if (result == nullptr) {
     PyErr_Print();
@@ -2364,7 +2361,7 @@ std::pair<TensorWrapper, py::object> NVFP4Quantizer::convert_and_update_tensor(
   tensor.attr("_with_gemm_swizzled_scales") = this->optimize_for_gemm;
   tensor.attr("_nvfp4_use_4over6") = py::cast(nvfp4_use_4over6);
   tensor.attr("_nvfp4_e4m3_max") = py::cast(this->nvfp4_e4m3_max);
-  tensor.attr("_scale_dtype") = MakePythonDType(this->scale_dtype);
+  tensor.attr("_scale_dtype") = py::cast(this->scale_dtype);
 
   // Coerce row-wise data
   if (rowwise_usage) {
@@ -2517,7 +2514,7 @@ void NVFP4Quantizer::quantize_with_rht_unfused_helper(
     out_identity.set_row_scaled_nvfp4(out.get_row_scaled_nvfp4());
 
     NVTE_SCOPED_GIL_RELEASE(
-        { nvte_quantize_v2(input.data(), out_identity.data(), quant_config, stream); });
+        { nvte_quantize(input.data(), out_identity.data(), quant_config, stream); });
   }
 
   if (columnwise_usage) {
@@ -2558,8 +2555,7 @@ void NVFP4Quantizer::quantize_with_rht_unfused_helper(
     // Quantize kernel will treat everything as rowwise input/output, which is
     // intended.
     NVTE_SCOPED_GIL_RELEASE({
-      nvte_quantize_v2(rht_output_t_cpp.data(), out_transpose.data(), quant_config_columnwise,
-                       stream);
+      nvte_quantize(rht_output_t_cpp.data(), out_transpose.data(), quant_config_columnwise, stream);
     });
   }
 }
@@ -2809,7 +2805,7 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
     }
   } else {
     NVTE_SCOPED_GIL_RELEASE(
-        { nvte_quantize_v2(input.data(), kernel_out.data(), quant_config, stream); });
+        { nvte_quantize(input.data(), kernel_out.data(), quant_config, stream); });
   }
   for (auto& scale_view : scale_inputs) {
     NVTE_SCOPED_GIL_RELEASE(
@@ -3036,9 +3032,8 @@ void MXFP4Quantizer::quantize(const TensorWrapper& input, TensorWrapper& out,
   if (noop_flag) {
     quant_config.set_noop_tensor(noop_flag->data());
   }
-  NVTE_SCOPED_GIL_RELEASE({
-    nvte_quantize_v2(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream());
-  });
+  NVTE_SCOPED_GIL_RELEASE(
+      { nvte_quantize(input.data(), out.data(), quant_config, at::cuda::getCurrentCUDAStream()); });
 }
 
 std::vector<size_t> MXFP4Quantizer::get_scale_shape(const std::vector<size_t>& shape,

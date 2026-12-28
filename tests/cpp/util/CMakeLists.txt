@@ -4,6 +4,8 @@
 
 add_executable(test_util
                test_activation_table.cu
+               test_c_api.c
+               test_c_api.cpp
                test_nvrtc.cpp
                test_string.cpp
                ../test_common.cu)
@@ -20,6 +22,17 @@ target_link_libraries(test_util PUBLIC
                       OpenMP::OpenMP_CXX
                       Threads::Threads)
 target_compile_options(test_util PRIVATE -O2 -fopenmp)
+
+# test_c_api.c checks that the public headers are valid C, so compile it strictly.
+set_source_files_properties(test_c_api.c PROPERTIES
+                            COMPILE_OPTIONS "-pedantic-errors;-Werror;-Wall;-Wextra;-Wstrict-prototypes")
+set_target_properties(test_util PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+
+# Check that test_c_api.c calls every function in the C API.
+add_test(NAME CApiCoverage
+         COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/check_c_api_coverage.py
+                 ${CMAKE_SOURCE_DIR}/../../transformer_engine/common/include/transformer_engine
+                 ${CMAKE_CURRENT_SOURCE_DIR}/test_c_api.c)
 
 include(GoogleTest)
 # MALLOC_PERTURB_ makes glibc overwrite freed memory, so a destructor that reads a destroyed object

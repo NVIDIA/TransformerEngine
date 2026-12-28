@@ -16,7 +16,7 @@ pass reads it back from SMEM, or, when there is no colwise pass, reduces its per
 the block's 32 rows itself.
 
 Only a plain cast is implemented: the C APIs that fuse dbias or an activation pass no
-quantization config, so only plain casts (nvte_quantize_v2, nvte_multi_tensor_quantize) can
+quantization config, so only plain casts (nvte_quantize, nvte_multi_tensor_quantize) can
 request 2D scaling.
 """
 

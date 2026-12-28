@@ -12,19 +12,19 @@
 #define TRANSFORMER_ENGINE_TRANSFORMER_ENGINE_H_
 
 #include <cuda_runtime_api.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <transformer_engine/nvfp4/4over6.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#include <transformer_engine/nvfp4/4over6.h>
-
 /*! \enum NVTEDType
  *  \brief TE datatype.
  */
-enum NVTEDType {
+typedef enum NVTEDType {
   kNVTEByte = 0,         /*!< Byte */
   kNVTEInt16 = 1,        /*!< 16-bit integer */
   kNVTEInt32 = 2,        /*!< 32-bit integer */
@@ -38,35 +38,35 @@ enum NVTEDType {
   kNVTEFloat4E2M1 = 10,  /*!< 4-bit float (E2M1) */
   kNVTEFloat8UE5M3 = 11, /*!< 8-bit float (UE5M3) */
   kNVTENumTypes          /*!< Number of supported types */
-};
+} NVTEDType;
 
 /*! \struct NVTEShape
  *  \brief Shape of the tensor.
  */
-struct NVTEShape {
+typedef struct NVTEShape {
   /*! \brief Shape data, with ndim valid elements. */
   size_t data[15];
   /*! \brief Number of dimensions. */
   size_t ndim;
-};
+} NVTEShape;
 
 /*! \struct NVTEBasicTensor
  *  \brief A basic tensor type used to populate parameters of NVTETensor.
  *  It does not own the memory it points to.
  */
-struct NVTEBasicTensor {
+typedef struct NVTEBasicTensor {
   /*! Pointer to data buffer. */
   void *data_ptr;
   /*! Data type. */
   NVTEDType dtype;
   /*! Tensor shape. */
   NVTEShape shape;
-};
+} NVTEBasicTensor;
 
 /*! \enum NVTETensorParam
  *  \brief Indicates the kind of the tensor parameter to set/get.
  */
-enum NVTETensorParam {
+typedef enum NVTETensorParam {
   kNVTERowwiseData = 0,            /*!< Data usable in rowwise manner */
   kNVTEColumnwiseData = 1,         /*!< Data usable in columnwise manner */
   kNVTEScale = 2,                  /*!< Scale tensor */
@@ -98,12 +98,12 @@ enum NVTETensorParam {
    */
   kNVTENVFP4E4M3Max = 9,
   kNVTENumTensorParams
-};
+} NVTETensorParam;
 
 /*! \enum NVTEScalingMode
  * \brief Tensor data format.
  */
-enum NVTEScalingMode {
+typedef enum NVTEScalingMode {
   /*! Either an unquantized tensor or an FP8 tensor with per-tensor scaling
    *
    * Not necessary used for delayed tensor scaling. The unintuitive
@@ -126,7 +126,7 @@ enum NVTEScalingMode {
    * in either rowwise or columnwise direction. */
   NVTE_MXFP4_1D_SCALING = 5,
   NVTE_INVALID_SCALING = 100
-};
+} NVTEScalingMode;
 
 /*! \brief TE Tensor type
  *
@@ -320,26 +320,6 @@ NVTEShape nvte_tensor_scale_inv_shape(const NVTETensor tensor);
  */
 void nvte_zero_tensor(const NVTETensor tensor, cudaStream_t stream);
 
-/*! \brief Set a parameter of the tensor.
- *
- *  \warning Deprecated in favor of nvte_set_tensor_param_v2.
- *
- *  \param[in,out] tensor Tensor.
- *  \param[in] param_name The parameter to be set.
- *  \param[in] param The value to be set.
- */
-void nvte_set_tensor_param(NVTETensor *tensor, NVTETensorParam param_name,
-                           const NVTEBasicTensor *param);
-
-/*! \brief Get a value of the parameter of the tensor.
- *
- *  \warning Deprecated in favor of nvte_set_tensor_param_v2.
- *
- *  \param[in] tensor Tensor.
- *  \param[in] param_name The parameter to be set.
- */
-NVTEBasicTensor nvte_get_tensor_param(const NVTETensor tensor, NVTETensorParam param_name);
-
 /*! \brief Set a tensor parameter.
  *
  *  \param[in,out] tensor        Tensor.
@@ -347,8 +327,17 @@ NVTEBasicTensor nvte_get_tensor_param(const NVTETensor tensor, NVTETensorParam p
  *  \param[in]     buf           Memory address to read parameter value.
  *  \param[in]     size_in_bytes Size of buf.
  */
-void nvte_set_tensor_param_v2(NVTETensor tensor, NVTETensorParam param, const void *buf,
-                              size_t size_in_bytes);
+void nvte_set_tensor_param(NVTETensor tensor, NVTETensorParam param, const void *buf,
+                           size_t size_in_bytes);
+
+/*! \brief Deprecated alias for nvte_set_tensor_param.
+ *
+ *  \deprecated Use nvte_set_tensor_param instead.
+ */
+static inline void nvte_set_tensor_param_v2(NVTETensor tensor, NVTETensorParam param,
+                                            const void *buf, size_t size_in_bytes) {
+  nvte_set_tensor_param(tensor, param, buf, size_in_bytes);
+}
 
 /*! \brief Query a tensor parameter.
  *
@@ -361,8 +350,17 @@ void nvte_set_tensor_param_v2(NVTETensor tensor, NVTETensorParam param, const vo
  *                            buf. If buf is NULL, then the number of
  *                            bytes that would have been written.
  */
-void nvte_get_tensor_param_v2(const NVTETensor tensor, NVTETensorParam param, void *buf,
-                              size_t size_in_bytes, size_t *size_written);
+void nvte_get_tensor_param(const NVTETensor tensor, NVTETensorParam param, void *buf,
+                           size_t size_in_bytes, size_t *size_written);
+
+/*! \brief Deprecated alias for nvte_get_tensor_param.
+ *
+ *  \deprecated Use nvte_get_tensor_param instead.
+ */
+static inline void nvte_get_tensor_param_v2(const NVTETensor tensor, NVTETensorParam param,
+                                            void *buf, size_t size_in_bytes, size_t *size_written) {
+  nvte_get_tensor_param(tensor, param, buf, size_in_bytes, size_written);
+}
 
 /*! \brief Get the granularity of scaling of this tensor.
  *
@@ -372,19 +370,20 @@ void nvte_get_tensor_param_v2(const NVTETensor tensor, NVTETensorParam param, vo
  */
 NVTEScalingMode nvte_tensor_scaling_mode(const NVTETensor tensor);
 
+/*! Max number of tensors in an NVTETensorPack. */
+#define NVTE_TENSOR_PACK_MAX_SIZE 10
+
 /*! \struct NVTETensorPack
     \brief Pack of tensors, generally used for auxiliary outputs.
  */
-struct NVTETensorPack {
-  /*! Max number of tensors in the pack. Assumed <= 10. */
-  static const int MAX_SIZE = 10;
+typedef struct NVTETensorPack {
   /*! Wrappers of tensors. They do not hold the associated memory. */
-  NVTETensor tensors[MAX_SIZE];
-  /*! Actual number of tensors in the pack, 0 <= size <= MAX_SIZE. */
-  size_t size = 0;
-};
+  NVTETensor tensors[NVTE_TENSOR_PACK_MAX_SIZE];
+  /*! Actual number of tensors in the pack, 0 <= size <= NVTE_TENSOR_PACK_MAX_SIZE. */
+  size_t size;
+} NVTETensorPack;
 
-/*! \brief Create `tensors` in NVTETensorPack.
+/*! \brief Create `tensors` in NVTETensorPack and set its size to 0.
  */
 void nvte_tensor_pack_create(NVTETensorPack *pack);
 
@@ -398,7 +397,7 @@ typedef void *NVTEQuantizationConfig;
 /*! \enum NVTEQuantizationConfigAttribute
  * \brief Type of option for tensor quantization.
  */
-enum NVTEQuantizationConfigAttribute {
+typedef enum NVTEQuantizationConfigAttribute {
   /*! Whether to force power of 2 scales */
   kNVTEQuantizationConfigForcePow2Scales = 0,
   /*! Small value to add to amax for numerical stability */
@@ -409,8 +408,6 @@ enum NVTEQuantizationConfigAttribute {
    conditional early even when captured in a static CUDA graph.
   */
   kNVTEQuantizationConfigNoopTensor = 2,
-  /*! \warning Deprecated */
-  kNVTEQuantizationConfigFloat8BlockScaleTensorFormat = 3,
   /*! RNG state (NVTETensor with 2 elements - seed and offset */
   kNVTEQuantizationConfigRNGState = 4,
   /*! Whether to use 2D block scaling for NVFP4 */
@@ -440,12 +437,12 @@ enum NVTEQuantizationConfigAttribute {
   /*! Whether to use 2D block scaling for MXFP8 */
   kNVTEQuantizationConfigMXFP82DQuantization = 10,
   kNVTEQuantizationConfigNumAttributes
-};
+} NVTEQuantizationConfigAttribute;
 
 /*! \brief Create a new quantization config.
  *  \return A new quantization config.
  */
-NVTEQuantizationConfig nvte_create_quantization_config();
+NVTEQuantizationConfig nvte_create_quantization_config(void);
 
 /*! \brief Query an option in quantization config.
  *
@@ -483,7 +480,7 @@ void nvte_destroy_quantization_config(NVTEQuantizationConfig config);
  *
  *  \return A flag which indicates whether non-TN FP8 Gemm is supported or not.
  */
-int nvte_is_non_tn_fp8_gemm_supported();
+bool nvte_is_non_tn_fp8_gemm_supported(void);
 
 /*! \brief Performs a memset of the data at the given pointer and size in bytes.
  *
@@ -536,7 +533,13 @@ void nvte_splits_to_offsets_2d(const NVTETensor first_dims, const NVTETensor las
  *  output multiplies the prefix-sum by a stride. Inputs and outputs
  *  can be any combination of int32 and int64 tensors.
  *
+ *  Every split size must be a multiple of split_alignment. This is
+ *  asserted on the device without synchronizing the host, so the
+ *  validation remains active during CUDA graph replay.
+ *
  *  \param[in] split_sizes Device int32/int64 split sizes with shape [N].
+ *  \param[in] split_alignment Positive required divisor of every split size.
+ *             Pass 1 to skip the alignment check.
  *  \param[out] outputs Array of int32/int64 1D output tensors, one per scan.
  *  \param[in] strides Per-output scale factor. Length num_outputs.
  *  \param[in] include_leading_zero Per-output flag: 0 if outputs[i] has length N
@@ -545,22 +548,22 @@ void nvte_splits_to_offsets_2d(const NVTETensor first_dims, const NVTETensor las
  *  \param[in] num_outputs Number of output tensors.
  *  \param[in] stream CUDA stream to use for the operation.
  */
-void nvte_splits_to_offsets_multi(NVTETensor split_sizes, NVTETensor *outputs,
-                                  const int64_t *strides, const int *include_leading_zero,
-                                  size_t num_outputs, cudaStream_t stream);
+void nvte_splits_to_offsets_multi(NVTETensor split_sizes, size_t split_alignment,
+                                  NVTETensor *outputs, const int64_t *strides,
+                                  const int *include_leading_zero, size_t num_outputs,
+                                  cudaStream_t stream);
 
-/*! \brief Compute multiple scaled offsets and assert row split alignment on the device.
+/*! \brief Deprecated alias for nvte_splits_to_offsets_multi.
  *
- * This uses the same prefix-sum kernel as nvte_splits_to_offsets_multi and does not synchronize
- * the host, so the validation remains active during CUDA graph replay.
- *
- * \param[in] split_alignment Positive required divisor of every split size.
- * \see nvte_splits_to_offsets_multi for the remaining parameters.
+ *  \deprecated Use nvte_splits_to_offsets_multi instead.
  */
-void nvte_splits_to_offsets_multi_v2(NVTETensor split_sizes, size_t split_alignment,
-                                     NVTETensor *outputs, const int64_t *strides,
-                                     const int *include_leading_zero, size_t num_outputs,
-                                     cudaStream_t stream);
+static inline void nvte_splits_to_offsets_multi_v2(NVTETensor split_sizes, size_t split_alignment,
+                                                   NVTETensor *outputs, const int64_t *strides,
+                                                   const int *include_leading_zero,
+                                                   size_t num_outputs, cudaStream_t stream) {
+  nvte_splits_to_offsets_multi(split_sizes, split_alignment, outputs, strides, include_leading_zero,
+                               num_outputs, stream);
+}
 
 /*! \brief TE Grouped Tensor type
  *
@@ -572,7 +575,7 @@ typedef void *NVTEGroupedTensor;
 /*! \enum NVTEGroupedTensorParam
  *  \brief Indicates the kind of the grouped tensor parameter to set/get.
  */
-enum NVTEGroupedTensorParam {
+typedef enum NVTEGroupedTensorParam {
   kNVTEGroupedRowwiseData = 0,        /*!< Data usable in rowwise manner */
   kNVTEGroupedColumnwiseData = 1,     /*!< Data usable in columnwise manner */
   kNVTEGroupedScale = 2,              /*!< Scale tensor */
@@ -589,7 +592,7 @@ enum NVTEGroupedTensorParam {
   kNVTEGroupedRowScaledNVFP4 =
       11, /*!< Whether NVFP4 data uses row scaling instead of tensor scaling */
   kNVTENumGroupedTensorParams
-};
+} NVTEGroupedTensorParam;
 
 /* EXPERIMENTAL FEATURE AND SUBJECT TO CHANGE. */
 /*! \brief Create a new TE grouped tensor.
@@ -763,20 +766,20 @@ class TensorWrapper {
                 const NVTEScalingMode scaling_mode = NVTE_DELAYED_TENSOR_SCALING) {
     tensor_ = nvte_create_tensor(scaling_mode);
     NVTEBasicTensor data = {dptr, static_cast<NVTEDType>(dtype), shape};
-    nvte_set_tensor_param_v2(tensor_, kNVTERowwiseData, &data, sizeof(data));
+    nvte_set_tensor_param(tensor_, kNVTERowwiseData, &data, sizeof(data));
     NVTEBasicTensor amax = {amax_dptr, kNVTEFloat32,
                             amax_dptr != nullptr ? defaultShape : emptyShape};
-    nvte_set_tensor_param_v2(tensor_, kNVTEAmax, &amax, sizeof(amax));
+    nvte_set_tensor_param(tensor_, kNVTEAmax, &amax, sizeof(amax));
     NVTEBasicTensor scale = {scale_dptr, kNVTEFloat32,
                              scale_dptr != nullptr ? defaultShape : emptyShape};
-    nvte_set_tensor_param_v2(tensor_, kNVTEScale, &scale, sizeof(scale));
+    nvte_set_tensor_param(tensor_, kNVTEScale, &scale, sizeof(scale));
     if (scale_inv_dptr == nullptr && scale_inv_shape.ndim == defaultShape.ndim &&
         scale_inv_shape.ndim == 1 && scale_inv_shape.data[0] == defaultShape.data[0]) {
       // Scale-inv pointer has not been provided and shape matches default
       scale_inv_shape = emptyShape;
     }
     NVTEBasicTensor scale_inv = {scale_inv_dptr, kNVTEFloat32, scale_inv_shape};
-    nvte_set_tensor_param_v2(tensor_, kNVTERowwiseScaleInv, &scale_inv, sizeof(scale_inv));
+    nvte_set_tensor_param(tensor_, kNVTERowwiseScaleInv, &scale_inv, sizeof(scale_inv));
   }
 
   /*! \brief Constructs new TensorWrapper.
@@ -847,7 +850,7 @@ class TensorWrapper {
                                const ShapeType &shape) noexcept {
     NVTEShape nvte_shape = this->convertShape(shape);
     NVTEBasicTensor data = {dptr, static_cast<NVTEDType>(type), nvte_shape};
-    nvte_set_tensor_param_v2(tensor_, param, &data, sizeof(data));
+    nvte_set_tensor_param(tensor_, param, &data, sizeof(data));
     return *this;
   }
 
@@ -888,24 +891,24 @@ class TensorWrapper {
 
   void set_with_gemm_swizzled_scales(bool with_gemm_swizzled_scales) {
     const auto val = static_cast<uint8_t>(with_gemm_swizzled_scales);
-    nvte_set_tensor_param_v2(tensor_, kNVTEWithGEMMSwizzledScales, &val, sizeof(val));
+    nvte_set_tensor_param(tensor_, kNVTEWithGEMMSwizzledScales, &val, sizeof(val));
   }
 
   void set_row_scaled_nvfp4(bool row_scaled_nvfp4) {
     const auto val = static_cast<uint8_t>(row_scaled_nvfp4);
-    nvte_set_tensor_param_v2(tensor_, kNVTERowScaledNVFP4, &val, sizeof(val));
+    nvte_set_tensor_param(tensor_, kNVTERowScaledNVFP4, &val, sizeof(val));
   }
 
   void set_nvfp4_e4m3_max(int nvfp4_e4m3_max) {
     const auto val = nvfp4_e4m3_max;
-    nvte_set_tensor_param_v2(tensor_, kNVTENVFP4E4M3Max, &val, sizeof(val));
+    nvte_set_tensor_param(tensor_, kNVTENVFP4E4M3Max, &val, sizeof(val));
   }
 
   // Parameter getters
 
   NVTEBasicTensor get_parameter(const NVTETensorParam param) const noexcept {
     NVTEBasicTensor ret;
-    nvte_get_tensor_param_v2(tensor_, param, &ret, sizeof(ret), nullptr);
+    nvte_get_tensor_param(tensor_, param, &ret, sizeof(ret), nullptr);
     return ret;
   }
 
@@ -933,19 +936,19 @@ class TensorWrapper {
 
   bool get_with_gemm_swizzled_scales() const {
     uint8_t val = 0;
-    nvte_get_tensor_param_v2(tensor_, kNVTEWithGEMMSwizzledScales, &val, sizeof(val), nullptr);
+    nvte_get_tensor_param(tensor_, kNVTEWithGEMMSwizzledScales, &val, sizeof(val), nullptr);
     return static_cast<bool>(val);
   }
 
   bool get_row_scaled_nvfp4() const {
     uint8_t val = 0;
-    nvte_get_tensor_param_v2(tensor_, kNVTERowScaledNVFP4, &val, sizeof(val), nullptr);
+    nvte_get_tensor_param(tensor_, kNVTERowScaledNVFP4, &val, sizeof(val), nullptr);
     return static_cast<bool>(val);
   }
 
   int get_nvfp4_e4m3_max() const {
     int val = 0;
-    nvte_get_tensor_param_v2(tensor_, kNVTENVFP4E4M3Max, &val, sizeof(val), nullptr);
+    nvte_get_tensor_param(tensor_, kNVTENVFP4E4M3Max, &val, sizeof(val), nullptr);
     return val;
   }
 
@@ -1425,17 +1428,6 @@ class GroupedTensorWrapper {
   NVTEGroupedTensor tensor_ = nullptr;
 };
 
-/*! \enum Float8BlockScaleTensorFormat
- *  \brief Data format for an FP8 block-scaled tensor
- */
-enum class Float8BlockScaleTensorFormat {
-  /*! FP8 data is transposed if needed and scales are swizzled */
-  GEMM_READY = 0,
-  /*! FP8 data is untransposed and scales are not swizzled or padded */
-  COMPACT = 1,
-  INVALID
-};
-
 /*! \struct QuantizationConfigWrapper
  *  \brief C++ wrapper for NVTEQuantizationConfigWrapper.
  */
@@ -1491,9 +1483,6 @@ class QuantizationConfigWrapper {
     nvte_set_quantization_config_attribute(config_, kNVTEQuantizationConfigNoopTensor, &noop_tensor,
                                            sizeof(NVTETensor));
   }
-
-  /*! \warning Deprecated */
-  void set_float8_block_scale_tensor_format(Float8BlockScaleTensorFormat format) {}
 
   /*! \brief Set stochastic rounding state */
   void set_rng_state(NVTETensor rng_state) {

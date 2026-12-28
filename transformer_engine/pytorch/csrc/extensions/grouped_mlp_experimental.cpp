@@ -114,14 +114,14 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> swizzle_scales_and_pack_ptrs_for_
   auto set_param = [](NVTETensor t, NVTETensorParam param, void *dptr,
                       transformer_engine::DType dtype, const NVTEShape &shape) {
     NVTEBasicTensor data{dptr, static_cast<NVTEDType>(dtype), shape};
-    nvte_set_tensor_param_v2(t, param, &data, sizeof(data));
+    nvte_set_tensor_param(t, param, &data, sizeof(data));
   };
 
   // Configure NVTETensors
   for (size_t i = 0; i < num_tensors; ++i) {
     const uint8_t swizzled_flag = 1;
-    nvte_set_tensor_param_v2(outputs_nvte[i], kNVTEWithGEMMSwizzledScales, &swizzled_flag,
-                             sizeof(swizzled_flag));
+    nvte_set_tensor_param(outputs_nvte[i], kNVTEWithGEMMSwizzledScales, &swizzled_flag,
+                          sizeof(swizzled_flag));
     void *in_scale_ptr = scale_tensors[i].data_ptr();
     void *out_scale_ptr = swizzled_scales_dptr + i * swizzled_scales_stride;
     set_param(inputs_nvte[i], data_param_name, nullptr, data_dtype, data_shape);

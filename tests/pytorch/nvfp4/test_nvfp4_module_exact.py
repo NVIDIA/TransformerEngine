@@ -9,6 +9,8 @@ from transformer_engine.common import recipe
 from transformer_engine.pytorch.custom_recipes import reference_nvfp4
 from transformer_engine.pytorch.custom_recipes import reference_utils
 
+from nvfp4_utils import dequantize_nvfp4_usage
+
 
 recipe_available, reason_for_no_recipe = te.is_nvfp4_available(return_reason=True)
 
@@ -749,3 +751,305 @@ def test_nvfp4_layernorm_linear_versus_reference(
         with_rht=with_rht,
         with_2d_quantization=with_2d_quantization,
     )
+
+
+ue5m3_available, reason_for_no_ue5m3 = te.is_fp8_ue5m3_available(return_reason=True)
+
+
+# Amax for which the two-level NVFP4 encode scale with UE5M3 block scales is exactly
+# one (UE5M3 max * FP4 max), so that two-level quantization equals single-level.
+NVFP4_UE5M3_AMAX_FOR_UNIT_GLOBAL_SCALE = 114688.0 * 6.0
+
+
+def _make_unit_global_scale_operand(rows: int, cols: int, *, with_rht: bool) -> torch.Tensor:
+    """Random BF16 operand whose NVFP4 amaxes are exactly the unit-global-scale amax.
+
+    One element sets the rowwise amax. With RHT, the columnwise amax is taken after
+    the transform, so one 16-row block of a column is set to a column of the RHT
+    matrix scaled by that amax: the orthogonal transform maps it to a single element
+    of exactly that magnitude.
+    """
+    from transformer_engine.pytorch.tensor.nvfp4_tensor import get_rht_matrix
+
+    amax = NVFP4_UE5M3_AMAX_FOR_UNIT_GLOBAL_SCALE
+    tensor = torch.randn(rows, cols, dtype=torch.float32, device="cuda")
+    tensor[0, 0] = amax
+    if with_rht:
+        rht_matrix = get_rht_matrix(True, torch.cuda.current_device()).float()
+        tensor[16:32, 1] = amax * rht_matrix[:, 0]
+    return tensor.to(torch.bfloat16)
+
+
+def _nvfp4_gemm_reference(A, B, layout: str) -> torch.Tensor:
+    """FP32 GEMM of the dequantized NVFP4 operands in TE's ``general_gemm`` convention.
+
+    RHT is applied along the shared GEMM dimension of both columnwise operands, so
+    it cancels in the product and the transformed values can be used directly.
+    """
+    a = dequantize_nvfp4_usage(A, columnwise=layout[0] == "N")
+    b = dequantize_nvfp4_usage(B, columnwise=layout[1] == "T")
+    return b @ a.t()
+
+
+@pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
+class TestNVFP4UE5M3TensorScaledGradFactory:
+    """Zoo factory: UE5M3 block scales, single-level weights and activations,
+    two-level gradients."""
+
+    @staticmethod
+    def _factory(role):
+        from transformer_engine.pytorch.custom_recipes.quantizer_factory_zoo import (
+            nvfp4_ue5m3_tensor_scaled_grad_factory,
+        )
+
+        return nvfp4_ue5m3_tensor_scaled_grad_factory(role)
+
+    @staticmethod
+    def _assert_matches_base_nvfp4_recipe(quantizer, role):
+        from transformer_engine.pytorch.custom_recipes.quantizer_factories import (
+            nvfp4_factory,
+        )
+
+        expected = nvfp4_factory(role)
+        assert isinstance(quantizer, te.NVFP4Quantizer)
+        assert quantizer.dtype == expected.dtype
+        assert quantizer.rowwise_usage == expected.rowwise_usage
+        assert quantizer.columnwise_usage == expected.columnwise_usage
+        assert quantizer.with_rht == expected.with_rht
+        assert quantizer.with_post_rht_amax == expected.with_post_rht_amax
+        assert quantizer.with_2d_quantization == expected.with_2d_quantization
+        assert quantizer.stochastic_rounding == expected.stochastic_rounding
+        assert quantizer.rht_matrix_random_sign_mask_t == expected.rht_matrix_random_sign_mask_t
+        assert quantizer.row_scaled_nvfp4 is False
+        assert quantizer.nvfp4_use_4over6 is False
+        assert quantizer.scale_dtype == te.DType.kFloat8UE5M3
+
+    @pytest.mark.parametrize("module_type", ["linear", "grouped_linear"])
+    @pytest.mark.parametrize("tensor_type", ["input", "weight"])
+    def test_weight_and_input_roles_use_single_level_scaling(self, module_type, tensor_type):
+        from transformer_engine.pytorch.quantization import QuantizerRole
+
+        role = QuantizerRole(module_type=module_type, tensor_type=tensor_type)
+        quantizer = self._factory(role)
+
+        self._assert_matches_base_nvfp4_recipe(quantizer, role)
+        assert quantizer.disable_second_level_scale is True
+
+    @pytest.mark.parametrize(
+        "role_kwargs",
+        [
+            dict(module_type="linear", tensor_type="grad_output"),
+            dict(module_type="grouped_linear", tensor_type="grad_output"),
+            dict(module_type="linear", tensor_type="grad_input"),
+            dict(module_type="linear", tensor_type="output"),
+            dict(module_type="dpa", tensor_type="qkv"),
+            dict(),
+        ],
+        ids=["linear_grad", "grouped_linear_grad", "grad_input", "output", "dpa", "unknown"],
+    )
+    def test_other_roles_keep_second_level_scaling(self, role_kwargs):
+        from transformer_engine.pytorch.quantization import QuantizerRole
+
+        role = QuantizerRole(**role_kwargs)
+        quantizer = self._factory(role)
+
+        self._assert_matches_base_nvfp4_recipe(quantizer, role)
+        assert quantizer.disable_second_level_scale is False
+
+    def test_none_role_keeps_second_level_scaling(self):
+        quantizer = self._factory(None)
+
+        self._assert_matches_base_nvfp4_recipe(quantizer, None)
+        assert quantizer.disable_second_level_scale is False
+
+    @pytest.mark.skipif(not ue5m3_available, reason=reason_for_no_ue5m3)
+    @pytest.mark.parametrize(
+        "tensor_type,single_level",
+        [("input", True), ("weight", True), ("grad_output", False)],
+    )
+    def test_quantized_tensors_use_ue5m3_scales(self, tensor_type, single_level):
+        from transformer_engine.pytorch.quantization import QuantizerRole
+
+        torch.manual_seed(2026)
+        src = torch.randn(256, 512, dtype=torch.bfloat16, device="cuda")
+        quantizer = self._factory(QuantizerRole(module_type="linear", tensor_type=tensor_type))
+
+        out = quantizer(src)
+
+        assert isinstance(out, te.NVFP4Tensor)
+        assert out._scale_dtype == te.DType.kFloat8UE5M3
+        assert (out._amax_rowwise is None) is single_level
+        assert (out._amax_columnwise is None) is single_level
+
+    @pytest.mark.skipif(not ue5m3_available, reason=reason_for_no_ue5m3)
+    def test_single_level_ue5m3_preserves_small_activation_blocks(self):
+        """UE5M3 reaches block scales that single-level E4M3 flushes to zero."""
+        from transformer_engine.pytorch.quantization import QuantizerRole
+
+        torch.manual_seed(2026)
+        src = torch.randn(256, 256, dtype=torch.bfloat16, device="cuda")
+        # Block scales of about 2^-16 lie below E4M3's smallest subnormal (2^-9)
+        # but inside UE5M3's range (down to 2^-17).
+        src[:, :128] *= 2.0**-14
+        small = src[:, :128].float()
+        quantizer = self._factory(QuantizerRole(module_type="linear", tensor_type="input"))
+        quantizer.set_usage(rowwise=True, columnwise=False)
+        single_level_e4m3 = te.NVFP4Quantizer(
+            columnwise=False,
+            disable_second_level_scale=True,
+        )
+
+        ue5m3 = quantizer(src).dequantize(dtype=torch.float32)[:, :128]
+        e4m3 = single_level_e4m3(src).dequantize(dtype=torch.float32)[:, :128]
+
+        assert torch.count_nonzero(e4m3) == 0
+        # NVFP4's relative quantization error for Gaussian data is about 10%.
+        assert (ue5m3 - small).norm() / small.norm() < 0.15
+
+    @pytest.mark.skipif(not ue5m3_available, reason=reason_for_no_ue5m3)
+    @pytest.mark.parametrize("module_type", ["linear", "grouped_linear"])
+    def test_matches_two_level_ue5m3_recipe_at_unit_global_scale(self, module_type):
+        """Bitwise match with built-in two-level UE5M3 NVFP4 where the two must agree.
+
+        When every weight and input amax yields an encode scale of exactly one,
+        dropping the second-level scale changes nothing, so forward, dgrad and wgrad
+        must equal ``NVFP4BlockScaling(fp8_format=Format.UE5M3)`` bit for bit. This
+        checks the UE5M3 encoding, the GEMM's handling of absent amaxes, and the RHT,
+        stochastic rounding and 2D settings exactly; it cannot tell single- from
+        two-level scaling, which the GEMM operand test above covers.
+        """
+        in_features, out_features = 256, 384
+        m_splits = [128, 256] if module_type == "grouped_linear" else [256]
+        # Each group is quantized separately, so each needs unit-global-scale amaxes.
+        inp = torch.cat(
+            [_make_unit_global_scale_operand(m, in_features, with_rht=True) for m in m_splits]
+        )
+        weights = [
+            _make_unit_global_scale_operand(out_features, in_features, with_rht=False)
+            for _ in m_splits
+        ]
+        grad_out = torch.randn(inp.size(0), out_features, dtype=torch.bfloat16, device="cuda")
+
+        def run(quantization_recipe, inp):
+            if module_type == "linear":
+                module = te.Linear(
+                    in_features, out_features, bias=False, params_dtype=torch.bfloat16
+                )
+            else:
+                module = te.GroupedLinear(
+                    len(m_splits),
+                    in_features,
+                    out_features,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                )
+            module = module.cuda()
+            with torch.no_grad():
+                for i, weight in enumerate(weights):
+                    getattr(module, "weight" if module_type == "linear" else f"weight{i}").copy_(
+                        weight
+                    )
+            inp = inp.detach().clone().requires_grad_(True)
+            # Same seed for both recipes: gradients use stochastic rounding.
+            torch.manual_seed(2026)
+            with te.autocast(enabled=True, recipe=quantization_recipe):
+                out = module(inp, m_splits) if module_type == "grouped_linear" else module(inp)
+            out.backward(grad_out)
+            wgrads = [p.grad for p in module.parameters()]
+            return [out, inp.grad, *wgrads]
+
+        factory_recipe = recipe.CustomRecipe(qfactory=self._factory)
+        two_level_recipe = recipe.NVFP4BlockScaling(fp8_format=recipe.Format.UE5M3)
+
+        for actual, expected in zip(run(factory_recipe, inp), run(two_level_recipe, inp)):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        # Without unit global scales the recipes differ, so the match above is not vacuous.
+        other_inp = torch.randn_like(inp)
+        assert not torch.equal(
+            run(factory_recipe, other_inp)[0], run(two_level_recipe, other_inp)[0]
+        )
+
+    @pytest.mark.skipif(not ue5m3_available, reason=reason_for_no_ue5m3)
+    @pytest.mark.parametrize("module_type", ["linear", "grouped_linear"])
+    def test_module_gemms_use_expected_operands(self, module_type, monkeypatch):
+        """Each GEMM reads UE5M3 operands, single-level except for gradients.
+
+        Every GEMM output also matches the FP32 GEMM of its dequantized operands,
+        which holds only if cuBLAS decodes the block scales as UE5M3.
+        """
+        import transformer_engine.pytorch.module.grouped_linear as grouped_linear_module
+        import transformer_engine.pytorch.module.linear as linear_module
+
+        gemms = []
+
+        def describe(tensor):
+            assert isinstance(tensor, (te.NVFP4Tensor, te.NVFP4TensorStorage))
+            assert tensor._scale_dtype == te.DType.kFloat8UE5M3
+            return tensor._amax_rowwise is not None or tensor._amax_columnwise is not None
+
+        def check_output(layout, actual, expected):
+            # Both sides use identical quantized operands, so only accumulation order
+            # and BF16 output rounding differ.
+            rel_err = (actual.float() - expected).norm() / expected.norm()
+            assert rel_err < 5e-3, f"{layout} GEMM: relative error {rel_err:.2e}"
+
+        original_gemm = linear_module.general_gemm
+
+        def gemm_spy(A, B, *args, layout="TN", **kwargs):
+            outputs = original_gemm(A, B, *args, layout=layout, **kwargs)
+            check_output(layout, outputs[0], _nvfp4_gemm_reference(A, B, layout))
+            gemms.append((layout, describe(A), describe(B)))
+            return outputs
+
+        original_grouped_gemm = grouped_linear_module.general_grouped_gemm
+
+        def grouped_gemm_spy(A, B, out, *args, layout="TN", single_output=False, **kwargs):
+            outputs = original_grouped_gemm(
+                A, B, out, *args, layout=layout, single_output=single_output, **kwargs
+            )
+            expected = [_nvfp4_gemm_reference(a, b, layout) for a, b in zip(A, B)]
+            if single_output:
+                actual, expected = out[0], torch.cat(expected)
+            else:
+                actual, expected = torch.stack(out), torch.stack(expected)
+            check_output(layout, actual, expected)
+            gemms.extend((layout, describe(a), describe(b)) for a, b in zip(A, B))
+            return outputs
+
+        monkeypatch.setattr(linear_module, "general_gemm", gemm_spy)
+        monkeypatch.setattr(grouped_linear_module, "general_grouped_gemm", grouped_gemm_spy)
+
+        torch.manual_seed(2026)
+        in_features, out_features = 256, 384
+        custom_recipe = recipe.CustomRecipe(qfactory=self._factory)
+        if module_type == "linear":
+            module = te.Linear(in_features, out_features, bias=False, params_dtype=torch.bfloat16)
+            m_splits = []
+        else:
+            m_splits = [128, 256]
+            module = te.GroupedLinear(
+                len(m_splits), in_features, out_features, bias=False, params_dtype=torch.bfloat16
+            )
+        module = module.cuda()
+        inp = torch.randn(
+            sum(m_splits) or 256,
+            in_features,
+            dtype=torch.bfloat16,
+            device="cuda",
+            requires_grad=True,
+        )
+        grad_out = torch.randn(inp.size(0), out_features, dtype=torch.bfloat16, device="cuda")
+
+        with te.autocast(enabled=True, recipe=custom_recipe):
+            out = module(inp, m_splits) if m_splits else module(inp)
+        out.backward(grad_out)
+
+        # (layout, A has a second-level scale, B has a second-level scale)
+        expected = {
+            ("TN", False, False),  # fprop:  W x X
+            ("NN", False, True),  # dgrad: W x dY
+            ("NT", False, True),  # wgrad: X x dY
+        }
+        assert set(gemms) == expected
+        assert len(gemms) == 3 * max(len(m_splits), 1)

@@ -401,6 +401,14 @@ for judgment.
   For example, add cases to an existing test suite instead of creating
   a new test file for each change.
 
+## Task-specific guidance
+
+Read only the matching skill and the references it points to (paths relative to the repo root):
+
+- [Develop](skills/develop/SKILL.md): writing or changing code or unit tests (references cover
+  PyTorch, JAX, and tests).
+- [Review](skills/review/SKILL.md): reviewing a change or preparing a PR for review.
+
 ## Contribution Requirements
 
 Follow `CONTRIBUTING.rst` and `.github/PULL_REQUEST_TEMPLATE.md`.

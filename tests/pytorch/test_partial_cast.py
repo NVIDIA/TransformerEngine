@@ -219,7 +219,7 @@ def test_block_scaling_partial_cast():
     scale = torch.arange(1, 5, device="cuda", dtype=torch.float32).reshape(2, 2).T
     output = torch.empty(n, device="cuda", dtype=torch.uint8)
     tex.fp8_block_scaling_partial_cast(
-        inp, output, scale, h, w, start_offset, 128, tex.DType.kFloat8E5M2
+        inp, output, scale, h, w, start_offset, 128, te.DType.kFloat8E5M2
     )
     indices = torch.arange(start_offset, start_offset + n, device="cuda")
     multipliers = scale[(indices // w) // 128, (indices % w) // 128]

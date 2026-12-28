@@ -130,7 +130,7 @@ void performTest(const size_t N, const size_t H) {
     amax_to_check = output.amax();
     output.set_tensor_amax_nullptr();
   }
-  nvte_quantize(input.data(), output.data(), 0);
+  nvte_quantize(input.data(), output.data(), nullptr, 0);
 
   float ref_amax;
   float ref_scale;

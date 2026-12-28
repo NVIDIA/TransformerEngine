@@ -27,6 +27,31 @@
 using transformer_engine::DType;
 using transformer_engine::TypeInfo;
 
+namespace {
+
+// Single-GPU reference GEMM with an optional bias and GELU epilogue. In the backward pass
+// (grad=true), bias receives the bias gradient and pre_gelu_out provides the GELU input.
+void ReferenceGemm(NVTETensor a, NVTETensor b, NVTETensor d, NVTETensor bias,
+                   NVTETensor pre_gelu_out, bool transa, bool transb, bool grad,
+                   NVTETensor workspace, bool accumulate, cudaStream_t stream) {
+  const bool with_gelu = nvte_tensor_data(pre_gelu_out) != nullptr;
+  transformer_engine::MatmulConfigWrapper config;
+  if (grad) {
+    config.set_dbias_tensor(bias);
+    config.set_with_dgelu_epilogue(with_gelu);
+  } else {
+    config.set_bias_tensor(bias);
+    config.set_with_gelu_epilogue(with_gelu);
+  }
+  config.set_epilogue_aux_tensor(pre_gelu_out);
+  const float alpha = 1.0f;
+  const float beta = accumulate ? 1.0f : 0.0f;
+  nvte_cublas_gemm(transa, transb, &alpha, a, b, &beta, accumulate ? d : nullptr, d, workspace,
+                   config, stream);
+}
+
+}  // namespace
+
 #define CHECK_MPI(expr)                                              \
   do {                                                               \
     int err = (expr);                                                \
@@ -363,9 +388,8 @@ class CommGemmFixure : public ::testing::TestWithParam<Params> {
                  : MakeFromData<BType>(b_global_data, 0, 0, k, n, k, b_scale);
       auto d_ref = Make<DType>(dims.d_rows_num, dims.d_cols_num, d_scale);
       auto aux_ref = Make<DType>(dims.d_rows_num, dims.d_cols_num, d_scale);
-      nvte_cublas_gemm(a.data(), b_ref.data(), d_ref.data(), bias.data(), aux_ref.data(), transa,
-                       transb, grad, workspace.data(), accumulate,
-                       0 /* math_sm_count */, stream);
+      ReferenceGemm(a.data(), b_ref.data(), d_ref.data(), bias.data(), aux_ref.data(), transa,
+                    transb, grad, workspace.data(), accumulate, stream);
 
       std::vector<DType> out_ref(dims.d_rows_num * dims.d_cols_num);
       NVTE_CHECK_CUDA(cudaMemcpy(out_ref.data(), d_ref.rowwise_dptr(),
@@ -376,9 +400,8 @@ class CommGemmFixure : public ::testing::TestWithParam<Params> {
                                                    TypeInfo<BiasType>::dtype);
       auto d_partial = Make<DType>(m, n, d_scale);
       auto aux_partial = Make<DType>(m, n, d_scale);
-      nvte_cublas_gemm(a.data(), b.data(), d_partial.data(), empty_bias.data(),
-                       aux_partial.data(), transa, transb, grad, workspace.data(), accumulate,
-                       0 /* math_sm_count */, stream);
+      ReferenceGemm(a.data(), b.data(), d_partial.data(), empty_bias.data(), aux_partial.data(),
+                    transa, transb, grad, workspace.data(), accumulate, stream);
 
       std::vector<DType> partial_host(m * n);
       NVTE_CHECK_CUDA(cudaMemcpy(partial_host.data(), d_partial.rowwise_dptr(),

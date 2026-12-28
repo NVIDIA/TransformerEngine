@@ -10,6 +10,8 @@ import torch.distributed as dist
 
 import triton
 
+from transformer_engine.pytorch.constants import DType
+
 from transformer_engine.common.triton.cross_entropy import (
     cross_entropy_forward_kernel,
     cross_entropy_tp_pre_kernel,
@@ -91,7 +93,8 @@ def cross_entropy_forward(
             COUNT_NON_IGNORE=reduce_loss,
             COPY_INPUT=not overwrite_input,
             COMPUTE_ARGMAX=compute_argmax,
-            BLOCK_SIZE=min(_FWD_BLOCK_SIZE, BLOCK_SIZE),
+            # At least 4: the argmax folds 4 positions per lane.
+            BLOCK_SIZE=max(4, min(_FWD_BLOCK_SIZE, BLOCK_SIZE)),
             num_warps=_FWD_NUM_WARPS,
         )
     else:
@@ -156,11 +159,10 @@ def _mxfp8_backward_block_cols(saved_input: torch.Tensor, grad_quantizer) -> Opt
     """Tile width of the fused MXFP8 backward, or None if it cannot write this gradient."""
     # pylint: disable=import-outside-toplevel
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
-    import transformer_engine_torch as tex
 
     if not isinstance(grad_quantizer, MXFP8Quantizer):
         return None
-    if grad_quantizer.dtype not in (tex.DType.kFloat8E4M3, tex.DType.kFloat8E5M2):
+    if grad_quantizer.dtype not in (DType.kFloat8E4M3, DType.kFloat8E5M2):
         return None
     # 2D blocks are left to the quantizer.
     if grad_quantizer.with_2d_quantization:
@@ -209,8 +211,6 @@ def cross_entropy_backward(
     if grad_quantizer is not None:
         block_cols = _mxfp8_backward_block_cols(saved_input, grad_quantizer)
         if block_cols is not None:
-            import transformer_engine_torch as tex  # pylint: disable=import-outside-toplevel
-
             grad_input = grad_quantizer.make_empty(
                 saved_input.shape, dtype=saved_input.dtype, device=saved_input.device
             )
@@ -242,7 +242,7 @@ def cross_entropy_backward(
                 label_smoothing=label_smoothing,
                 ROWWISE=rowwise,
                 COLUMNWISE=columnwise,
-                FP8_E5M2=grad_quantizer.dtype == tex.DType.kFloat8E5M2,
+                FP8_E5M2=grad_quantizer.dtype == DType.kFloat8E5M2,
                 SWIZZLED_SCALES=grad_input._with_gemm_swizzled_scales,
                 BLOCK_COLS=block_cols,
                 num_warps=_MXFP8_BWD_NUM_WARPS,

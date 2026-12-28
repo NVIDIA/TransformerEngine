@@ -307,7 +307,9 @@ void run_case(const Mode mode, const Fill fill, const size_t rows, const size_t 
   Tensor ref("ref", shape, otype, rowwise, colwise, NVTE_MXFP8_1D_SCALING);
   ref.set_with_gemm_swizzled_scales(swizzled);
   Tensor noop("noop", std::vector<size_t>{1}, DType::kFloat32);
-  nvte_quantize_noop(y.data(), ref.data(), noop.data(), 0);
+  QuantizationConfigWrapper quant_config;
+  quant_config.set_noop_tensor(noop.data());
+  nvte_quantize(y.data(), ref.data(), quant_config, 0);
 
   // Fused.
   Tensor out("out", shape, otype, rowwise, colwise, NVTE_MXFP8_1D_SCALING);
@@ -318,7 +320,7 @@ void run_case(const Mode mode, const Fill fill, const size_t rows, const size_t 
     ASSERT_EQ(cudaMemset(amax_dev, 0, sizeof(float)), cudaSuccess);
     const size_t one = 1;
     const NVTEBasicTensor amax = {amax_dev, kNVTEFloat32, nvte_make_shape(&one, 1)};
-    nvte_set_tensor_param_v2(out.data(), kNVTEAmax, &amax, sizeof(amax));
+    nvte_set_tensor_param(out.data(), kNVTEAmax, &amax, sizeof(amax));
   }
   Tensor dbias("dbias", std::vector<size_t>{cols}, itype);
   Tensor workspace;

@@ -6,7 +6,6 @@ import pytest
 import torch
 
 import transformer_engine.pytorch as te
-import transformer_engine_torch as tex
 from transformer_engine.common.recipe import CustomRecipe
 from transformer_engine.pytorch.custom_recipes.quantizer_factory_zoo import (
     mxfp4_weight_mxfp8_activation_factory,
@@ -30,7 +29,7 @@ def _dequantized(quantizer, x):
 
 def _mxfp8(x, columnwise):
     return _dequantized(
-        MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=not columnwise, columnwise=columnwise), x
+        MXFP8Quantizer(te.DType.kFloat8E4M3, rowwise=not columnwise, columnwise=columnwise), x
     )
 
 

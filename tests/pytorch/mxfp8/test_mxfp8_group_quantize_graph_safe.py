@@ -994,9 +994,11 @@ def test_grouped_swizzle_variable_shape_preserves_scale_capacity(
         for t in tensor.split_into_quantized_tensors()
     ]
 
-    tex.grouped_swizzle_for_gemm(tensor, not columnwise, columnwise)
+    compact_source = tensor.copy()
+    tex.grouped_swizzle_for_gemm(tensor, True, True)
 
     assert tensor._with_gemm_swizzled_scales
+    assert getattr(tensor, "scale_inv" if columnwise else "columnwise_scale_inv") is None
     assert (
         getattr(tensor, scale_attr).shape == compact_shape
     ), "grouped swizzle must preserve the scale buffer's shape for variable-shape tensors"
@@ -1015,3 +1017,12 @@ def test_grouped_swizzle_variable_shape_preserves_scale_capacity(
             atol=0.0,
             rtol=0.0,
         )
+
+    scales = getattr(tensor, scale_attr)
+    expected = scales.clone()
+    pointer = scales.data_ptr()
+    scales.fill_(0xAB)
+    tex.grouped_swizzle_for_gemm(compact_source, True, True, out=tensor)
+    assert not compact_source._with_gemm_swizzled_scales
+    assert getattr(tensor, scale_attr).data_ptr() == pointer
+    torch.testing.assert_close(getattr(tensor, scale_attr), expected, rtol=0, atol=0)

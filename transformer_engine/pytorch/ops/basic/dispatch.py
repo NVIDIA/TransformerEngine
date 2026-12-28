@@ -70,6 +70,14 @@ class MoeDispatch(BasicOperation):
 
     The quantization format of the communication is an EP backend detail, so it
     is configured by ``EpConfig`` rather than this operation's quantizers.
+
+    The operation shares an ``EpConfig`` and an ``EpBuffer`` with ``MoeCombine``. A buffer
+    holds the routing state of one call until its backward has run, so several calls in flight
+    (for example pipeline microbatches) each need their own ``EpBuffer`` and operation instance.
+    The per-expert token counts and the routing weights reach the expert operations through the
+    extra-tensor channels of ``transformer_engine.pytorch.ops.Sequential``. A dispatch, grouped
+    MLP and combine sequence can run as one operation that overlaps the communication with the
+    expert GEMMs; see ``NVTE_MOE_OVERLAP``.
     """
 
     num_extra_inputs: int = 2

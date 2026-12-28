@@ -1287,6 +1287,18 @@ def get_attention_backend(
             "Disabling UnfusedDotProductAttention as it does not support context parallelism"
         )
         use_unfused_attention = False
+    if (
+        use_flash_attention_2
+        and context_parallel
+        and cp_comm_type == "all_gather"
+        and qkv_format == "thd"
+    ):
+        if FlashAttentionUtils.is_installed:
+            logger.debug(
+                "Disabling FlashAttention 2 for THD CP all-gather, which requires separate "
+                "tensor offsets and visible token counts"
+            )
+        use_flash_attention_2 = False
     if context_parallel and use_flash_attention_4:
         fa4_cp_supported = cp_comm_type in ["p2p", "all_gather", "a2a"]
         if not fa4_cp_supported:
@@ -3523,7 +3535,7 @@ def fused_mla_kv_rope_mxfp8(
         (
             quantizer
             if quantizer is not None
-            else MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+            else MXFP8Quantizer(fp8_dtype=DType.kFloat8E4M3, rowwise=True, columnwise=True)
         )
         for quantizer in (key_quantizer, value_quantizer)
     ]
@@ -3622,10 +3634,7 @@ def _mxfp8_transpose_swizzle_unfused(fp8_tensors, src_format):
         t._rowwise_scale_inv = rp.view(-1, rp.shape[-1]) if rp is not None else None
         t._columnwise_scale_inv = cp.view(-1, cp.shape[-1]) if cp is not None else None
 
-    tex.multi_tensor_swizzle_scales_for_gemm_unchecked_(fp8_tensors, True, False)
-    tex.multi_tensor_swizzle_scales_for_gemm_unchecked_(fp8_tensors, False, True)
-    for t in fp8_tensors:
-        t._with_gemm_swizzled_scales = True
+    tex.multi_tensor_swizzle_scales_for_gemm_unchecked_(fp8_tensors, True, True)
 
 
 def combine_and_quantize(

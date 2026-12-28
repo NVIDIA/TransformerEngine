@@ -7,6 +7,9 @@
 #ifndef TRANSFORMER_ENGINE_FUSED_ROPE_H_
 #define TRANSFORMER_ENGINE_FUSED_ROPE_H_
 
+#include <cuda_runtime_api.h>
+#include <stdbool.h>
+
 #include "fused_attn.h"
 #include "transformer_engine.h"
 
