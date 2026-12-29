@@ -297,6 +297,11 @@ void call_every_c_api_function(void) {
                                          NULL);
   nvte_multi_tensor_adam_capturable_master_cuda(0, NULL, NULL, 0, 0, NULL, 0, 0, 0, NULL, 0, 0, 0,
                                                 NULL, NULL);
+  nvte_multi_tensor_adam_flat_cuda(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                                   NULL, NULL, NULL, 0, 0, NULL);
+  nvte_multi_tensor_adam_flat_hparams(NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL);
+  nvte_multi_tensor_adam_flat_capturable_cuda(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0,
+                                              NULL);
   nvte_multi_tensor_sgd_cuda(0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL);
   nvte_multi_tensor_scale_cuda(0, NULL, NULL, 0, 0, 0, NULL);
   nvte_multi_tensor_scale_tensor_cuda(0, NULL, NULL, 0, 0, NULL, NULL);
