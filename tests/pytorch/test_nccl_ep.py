@@ -327,3 +327,88 @@ def test_grouped_main_grad_view_requires_contiguous():
     flat = torch.zeros(24)
     view = view_main_grad_as_grouped_buffer(flat, 2, (3, 4))
     assert view.shape == (2, 3, 4) and view.data_ptr() == flat.data_ptr()
+
+
+def test_moe_overlap_distributed_weight_gating(monkeypatch):
+    """FusedMoE allows both FC1 and FC2 distributed, but rejects mixed distributed/plain."""
+    import types
+    import torch
+    from transformer_engine.pytorch.ops.basic import ScaledSwiGLU
+    from transformer_engine.pytorch.ops.fused import moe_overlap
+
+    monkeypatch.setattr(moe_overlap.FusedMoE, "is_supported", classmethod(lambda cls: True))
+    cfg, buf = _overlap_ep_config(), object()
+
+    class _DistTensor(torch.Tensor):
+        is_distributed_weight = True
+
+    def _fc(out_f, in_f, dist):
+        w = torch.empty(out_f, in_f, dtype=torch.bfloat16)
+        w = w.as_subclass(_DistTensor) if dist else w
+        return types.SimpleNamespace(
+            weight=w,
+            num_groups=4,
+            out_features=out_f,
+            in_features=in_f,
+            has_bias=False,
+            single_grouped_weight=True,
+            _extra_input_channels=(0,),
+            _get_weight_tensors=lambda: [w],
+        )
+
+    dispatch = types.SimpleNamespace(
+        config=cfg,
+        buffer=buf,
+        _extra_output_channels=(0, 1),
+        _extra_output_to_caller=(False, False),
+    )
+    combine = types.SimpleNamespace(config=cfg, buffer=buf)
+    act = ScaledSwiGLU(glu_interleave_size=32)
+    act._extra_input_channels = (1,)
+
+    fc1 = _fc(2048, 1024, True)
+    assert (
+        moe_overlap._window_unsupported_reason(dispatch, fc1, act, _fc(1024, 1024, True), combine)
+        is None
+    )
+    reason = moe_overlap._window_unsupported_reason(
+        dispatch, fc1, act, _fc(1024, 1024, False), combine
+    )
+    assert reason is not None and "both use distributed weights" in reason
+
+
+@pytest.mark.parametrize(
+    ("for_backward", "bad_out", "match"),
+    [
+        (False, lambda: [None, None], "expected 1 GroupedTensor"),
+        (False, lambda: ["not-a-grouped-tensor"], "must materialize a GroupedTensor"),
+        (True, "wrong_groups", "must materialize a GroupedTensor"),
+    ],
+)
+def test_moe_overlap_materialize_distributed_weight_validation(
+    monkeypatch, for_backward, bad_out, match
+):
+    """_materialize_distributed_weight rejects malformed materialized outputs."""
+    import types
+    import torch
+    from transformer_engine.pytorch.ops.fused import moe_overlap
+    from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+
+    fc_op = types.SimpleNamespace(
+        weight=torch.empty(2, 4, dtype=torch.bfloat16), num_groups=2, out_features=4, in_features=8
+    )
+    if bad_out == "wrong_groups":
+        out = [
+            GroupedTensor.make_grouped_tensor_from_rowwise_data(
+                num_tensors=1,
+                tensor_shape=(4, 8),
+                rowwise_data=torch.empty(32, dtype=torch.bfloat16),
+                dtype=torch.bfloat16,
+            )
+        ]
+    else:
+        out = bad_out()
+    hook = "materialize_weight_for_backward" if for_backward else "materialize_weight_for_forward"
+    monkeypatch.setattr(moe_overlap, hook, lambda _w: out)
+    with pytest.raises(RuntimeError, match=match):
+        moe_overlap._materialize_distributed_weight(fc_op, for_backward=for_backward, label="FC1")

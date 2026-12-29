@@ -30,8 +30,13 @@ from ...ep import (
     _moe_overlap_available,
     _moe_overlap_enabled,
 )
-from ...distributed_weight import is_distributed_weight
+from ...distributed_weight import (
+    is_distributed_weight,
+    materialize_weight_for_backward,
+    materialize_weight_for_forward,
+)
 from ...quantization import Recipe
+from ...tensor.grouped_tensor import GroupedTensor
 from ...tensor.mxfp8_tensor import MXFP8Quantizer
 from ...tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
 from ...utils import clear_tensor_data, mark_grouped_tensor
@@ -183,7 +188,9 @@ class FusedMoE(FusedOperation):
             )  # fmt: skip
             counts_ready = torch.cuda.Event()
             counts_ready.record()
-        fc1_weight, fc2_weight = (self._weight_operands(idx, backward) for idx in (1, 3))
+        is_dist = is_distributed_weight(self.basic_ops[1].weight)
+        fc1_weight = self._forward_weight_operands(1, backward and not is_dist, is_dist=is_dist)
+        fc2_weight = None if is_dist else self._forward_weight_operands(3, backward, is_dist=False)
         tokens, transport = operands.dispatch_input(input_, device)
 
         # Eager sizes the recv buffers to this receive; the GEMMs compile once at the dropless ceiling.
@@ -195,6 +202,11 @@ class FusedMoE(FusedOperation):
             glu_gate_then_up=self._glu_gate_then_up, counts_ready=counts_ready,
             combine_chunk_hidden=self._combine_chunk_hidden,
         )  # fmt: skip
+        if is_dist:
+            # Defer FC2 materialization until after FC1 so its all-gather overlaps with FC1.
+            del fc1_weight
+            fc1_weight = None
+            fc2_weight = self._forward_weight_operands(3, False, is_dist=True)
         rows = gemm_out.shape[0]
         expert_out = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
         result = torch.empty(buffer.num_local_tokens, hidden, dtype=torch.bfloat16, device=device)
@@ -204,6 +216,9 @@ class FusedMoE(FusedOperation):
             recv_topk_weights if self._mxfp8 else None,
             combine_chunk_hidden=self._combine_chunk_hidden,
         )  # fmt: skip
+        if is_dist:
+            del fc2_weight
+            fc2_weight = None
 
         if backward:
             row_tensors, other_tensors = operands.saved_tensors(
@@ -211,7 +226,7 @@ class FusedMoE(FusedOperation):
             )
             self._save_for_backward(
                 basic_op_ctxs, buffer, row_tensors, other_tensors, topk_weights,
-                expert_token_offsets,
+                expert_token_offsets, is_dist=is_dist,
             )  # fmt: skip
         return result, [(tokens_per_expert, recv_topk_weights), (), (), (), ()]
 
@@ -229,7 +244,8 @@ class FusedMoE(FusedOperation):
             )
 
     def _save_for_backward(
-        self, basic_op_ctxs, buffer, row_tensors, other_tensors, topk_weights, expert_token_offsets,
+        self, basic_op_ctxs, buffer, row_tensors, other_tensors, topk_weights,
+        expert_token_offsets, *, is_dist: bool = False,
     ):  # fmt: skip
         """Save the tensors the backward reads. The operands of the weight gradient of a frozen
         weight are not saved."""
@@ -237,6 +253,7 @@ class FusedMoE(FusedOperation):
         fc1_ctx, fc2_ctx = basic_op_ctxs[1], basic_op_ctxs[3]
         fc1_ctx.weight_requires_grad = fc1_op.weight.requires_grad
         fc2_ctx.weight_requires_grad = fc2_op.weight.requires_grad
+        fc1_ctx.is_distributed_weight = is_dist
         operands = self._operands
         row_tensors = list(row_tensors)
         for ctx, wgrad_inputs in (
@@ -264,14 +281,29 @@ class FusedMoE(FusedOperation):
         # The backward GEMMs read the forward's expert layout.
         fc1_ctx.expert_token_offsets = expert_token_offsets
 
-    def _weight_operands(self, idx, for_backward):
+    def _forward_weight_operands(self, idx: int, columnwise: bool, *, is_dist: bool):
         """GEMM operands of the weight of the GroupedLinear at ``idx``, as ``_MXFP8WeightOperands``
-        or the BF16 weight. The backward reads the columnwise MXFP8 operands, so it asks for them
-        here. Prepared fresh at each forward."""
+        or the BF16 weight. Prepared fresh at each forward; distributed weights are materialized
+        on demand and re-materialized in backward rather than saved."""
         fc_op = self.basic_ops[idx]
+        label = "FC1" if idx == 1 else "FC2"
+        weight = (
+            _materialize_distributed_weight(fc_op, for_backward=False, label=label)
+            if is_dist
+            else fc_op.weight
+        )
         if self._mxfp8:
-            return _mxfp8_weight_operands(fc_op, fc_op.num_groups, for_backward)
-        return _bf16_weight_operand(fc_op, fc_op.num_groups)
+            return _mxfp8_weight_operands(fc_op, fc_op.num_groups, columnwise, weight=weight)
+        return _bf16_weight_operand(fc_op, fc_op.num_groups, weight=weight)
+
+    def _backward_weight_operand(self, idx: int):
+        """Re-materialize a distributed weight for the backward GEMM at ``idx``."""
+        fc_op = self.basic_ops[idx]
+        label = "FC1" if idx == 1 else "FC2"
+        weight = _materialize_distributed_weight(fc_op, for_backward=True, label=label)
+        if self._mxfp8:
+            return _mxfp8_backward_weight_operand(fc_op, fc_op.num_groups, weight)
+        return _bf16_weight_operand(fc_op, fc_op.num_groups, weight=weight)
 
     def fuser_backward(
         self,
@@ -284,8 +316,9 @@ class FusedMoE(FusedOperation):
         _check_deterministic()
         _, fc1_op, _, fc2_op, _ = self.basic_ops
         dispatch_ctx, fc1_ctx, _, fc2_ctx, _ = basic_op_ctxs
+        is_dist = fc1_ctx.is_distributed_weight
         operands = self._operands
-        saved = operands.backward_inputs(fc1_ctx.saved_tensors)
+        saved = operands.backward_inputs(fc1_ctx.saved_tensors, is_dist=is_dist)
         buffer = fc1_ctx.buffer
         device = buffer.device
         hidden = buffer.hidden_dim
@@ -317,15 +350,17 @@ class FusedMoE(FusedOperation):
         fc2_wgrad_input = None
         if fc2_ctx.weight_requires_grad:
             fc2_wgrad_input = saved.act_out if act_columnwise is None else act_columnwise
+        fc2_weight = self._backward_weight_operand(3) if is_dist else saved.fc2_weight
         tex.ep_combine_gemm_bwd(
             buffer.handle_mem, grad_result, saved.gemm_out, saved.recv_topk_weights,
-            expert_token_offsets, saved.fc2_weight, grad_expert_out, grad_gemm_out,
+            expert_token_offsets, fc2_weight, grad_expert_out, grad_gemm_out,
             grad_recv_topk_weights, buffer.top_k, buffer.alignment, buffer.topk_idx_dtype,
             act_out=act_columnwise, **transport,
             glu_gate_then_up=self._glu_gate_then_up,
             wgrad_input=fc2_wgrad_input, weight_grad=fc2_weight_grads[0],
             accumulate_weight_grad=fc2_accumulate, combine_chunk_hidden=self._combine_chunk_hidden,
         )  # fmt: skip
+        del fc2_weight
         fc2_grads = _postprocess_param_grads(fc2_op, fc2_ctx, fc2_weight_grads)
 
         _, fc1_weight_grads, fc1_accumulate = _prepare_weight_grad(
@@ -339,13 +374,15 @@ class FusedMoE(FusedOperation):
         grad_topk_weights = torch.empty(
             fc1_ctx.topk_weights_shape, dtype=torch.float32, device=device
         )
+        fc1_weight = self._backward_weight_operand(1) if is_dist else saved.fc1_weight
         tex.ep_dispatch_gemm_bwd(
             buffer.handle_mem, grad_gemm_out, grad_recv_topk_weights, expert_token_offsets,
-            saved.fc1_weight, grad_recv_tokens, grad_tokens, grad_topk_weights, buffer.top_k,
+            fc1_weight, grad_recv_tokens, grad_tokens, grad_topk_weights, buffer.top_k,
             buffer.alignment, buffer.topk_idx_dtype,
             wgrad_input=fc1_wgrad_input, weight_grad=fc1_weight_grads[0],
             accumulate_weight_grad=fc1_accumulate, combine_chunk_hidden=self._combine_chunk_hidden,
         )  # fmt: skip
+        del fc1_weight
         fc1_grads = _postprocess_param_grads(fc1_op, fc1_ctx, fc1_weight_grads)
         if not dispatch_ctx.requires_grad:
             grad_tokens = grad_topk_weights = None
@@ -406,12 +443,17 @@ class _Bf16Operands:
     def saved_tensors(recv_tokens, recv_topk_weights, gemm_out, act_out, fc1_weight, fc2_weight):
         """Row-sized tensors and the other tensors saved for the backward."""
         # The BF16 SwiGLU backward GEMM cannot write the SwiGLU output, so the FC2 wgrad reads it.
-        return (recv_tokens, gemm_out, act_out, recv_topk_weights), (fc1_weight, fc2_weight)
+        other = () if fc1_weight is None else (fc1_weight, fc2_weight)
+        return (recv_tokens, gemm_out, act_out, recv_topk_weights), other
 
     @staticmethod
-    def backward_inputs(saved):
+    def backward_inputs(saved, *, is_dist: bool = False):
         """Backward inputs from the saved tensors."""
-        recv_tokens, gemm_out, act_out, recv_topk_weights, fc1_weight, fc2_weight = saved
+        if is_dist:
+            recv_tokens, gemm_out, act_out, recv_topk_weights = saved
+            fc1_weight = fc2_weight = None
+        else:
+            recv_tokens, gemm_out, act_out, recv_topk_weights, fc1_weight, fc2_weight = saved
         return _BackwardInputs(
             recv_tokens, gemm_out, recv_topk_weights, act_out, fc1_weight, fc2_weight
         )
@@ -494,32 +536,43 @@ class _MXFP8Operands:
         """Tensors saved for the backward; the FC2 dgrad recomputes the SwiGLU output for the FC2
         wgrad, so it is not saved."""
         del act_out
+        other = (
+            ()
+            if fc1_weight is None
+            else (
+                fc1_weight.columnwise._columnwise_data,
+                fc1_weight.columnwise._columnwise_scale_inv,
+                fc2_weight.columnwise._columnwise_data,
+                fc2_weight.columnwise._columnwise_scale_inv,
+            )
+        )
         return (
             recv_tokens._rowwise_data,
             recv_tokens._rowwise_scale_inv,
             gemm_out,
             recv_topk_weights,
-        ), (
-            fc1_weight.columnwise._columnwise_data,
-            fc1_weight.columnwise._columnwise_scale_inv,
-            fc2_weight.columnwise._columnwise_data,
-            fc2_weight.columnwise._columnwise_scale_inv,
-        )
+        ), other
 
     @staticmethod
-    def backward_inputs(saved):
-        """Backward inputs from the saved tensors, which hold the columnwise weights."""
-        (
-            recv_data, recv_scale, gemm_out, recv_topk_weights, fc1_col, fc1_col_scale, fc2_col,
-            fc2_col_scale,
-        ) = saved  # fmt: skip
+    def backward_inputs(saved, *, is_dist: bool = False):
+        """Backward inputs from the saved tensors, which hold the columnwise weights when plain."""
+        if is_dist:
+            recv_data, recv_scale, gemm_out, recv_topk_weights = saved
+            fc1_weight = fc2_weight = None
+        else:
+            (
+                recv_data, recv_scale, gemm_out, recv_topk_weights, fc1_col, fc1_col_scale,
+                fc2_col, fc2_col_scale,
+            ) = saved  # fmt: skip
+            fc1_weight = _make_mxfp8_storage(columnwise=(fc1_col, fc1_col_scale), swizzled=True)
+            fc2_weight = _make_mxfp8_storage(columnwise=(fc2_col, fc2_col_scale), swizzled=True)
         return _BackwardInputs(
             _make_mxfp8_storage(recv_data, recv_scale),
             gemm_out,
             recv_topk_weights,
             None,
-            _make_mxfp8_storage(columnwise=(fc1_col, fc1_col_scale), swizzled=True),
-            _make_mxfp8_storage(columnwise=(fc2_col, fc2_col_scale), swizzled=True),
+            fc1_weight,
+            fc2_weight,
         )
 
     def backward_buffers(self, rows, hidden, ffn, device, fc1_wgrad, fc2_wgrad):
@@ -607,14 +660,46 @@ def _make_mxfp8_storage(
     )  # fmt: skip
 
 
+def _materialize_distributed_weight(
+    fc_op: GroupedLinear, *, for_backward: bool, label: str
+) -> GroupedTensor:
+    """Materialize a distributed ``single_grouped_weight=True`` weight and validate its layout."""
+    materialize = (
+        materialize_weight_for_backward if for_backward else materialize_weight_for_forward
+    )
+    gathered = materialize(fc_op.weight)
+    if len(gathered) != 1:
+        raise RuntimeError(
+            f"FusedMoE {label} distributed weight materialized {len(gathered)} tensors, "
+            "but expected 1 GroupedTensor."
+        )
+    weight = gathered[0]
+    expected_shape = (fc_op.num_groups * fc_op.out_features, fc_op.in_features)
+    if (
+        not isinstance(weight, GroupedTensor)
+        or weight.num_tensors != fc_op.num_groups
+        or tuple(weight.logical_shape) != expected_shape
+    ):
+        raise RuntimeError(
+            f"FusedMoE {label} distributed weight must materialize a GroupedTensor of "
+            f"{fc_op.num_groups} experts with shape ({fc_op.out_features}, {fc_op.in_features})."
+        )
+    return weight
+
+
 def _mxfp8_weight_operands(
-    fc_op: GroupedLinear, num_groups: int, columnwise: bool
+    fc_op: GroupedLinear,
+    num_groups: int,
+    columnwise: bool,
+    *,
+    weight: Optional[GroupedTensor] = None,
 ) -> _MXFP8WeightOperands:
     """MXFP8 GEMM operands of the weight, with the columnwise ones when asked; data is flat and the
     bindings shape it as [num_groups, out_features, in_features]. BF16 weights are quantized with
     GEMM-swizzled scales by the op's weight quantizer; the scales of MXFP8 weight parameters are
     swizzled into new buffers."""
-    weight = fc_op.weight
+    if weight is None:
+        weight = fc_op.weight
     if weight.quantizer is not None:
         # Only add usages, never drop: later weight updates keep what this op needs.
         weight.quantizer.set_usage(rowwise=True, columnwise=True if columnwise else None)
@@ -622,6 +707,8 @@ def _mxfp8_weight_operands(
             raise RuntimeError("FusedMoE needs columnwise data in the MXFP8 weight parameters.")
         quantizer = None
     else:
+        if weight.rowwise_data is None:
+            raise RuntimeError("FusedMoE grouped weight has no rowwise_data to quantize.")
         quantizer = fc_op.get_quantizer("forward", 1)
         quantizer.set_usage(rowwise=True, columnwise=columnwise)
         quantizer.optimize_for_gemm = True
@@ -631,10 +718,51 @@ def _mxfp8_weight_operands(
     )
 
 
-def _bf16_weight_operand(fc_op: GroupedLinear, num_groups: int) -> torch.Tensor:
+def _mxfp8_backward_weight_operand(
+    fc_op: GroupedLinear, num_groups: int, weight: GroupedTensor
+) -> MXFP8TensorStorage:
+    """Columnwise MXFP8 operand of a materialized distributed weight for backward GEMMs."""
+    if weight.quantizer is not None:
+        weight.quantizer.set_usage(columnwise=True)
+        if weight.columnwise_data is None:
+            raise RuntimeError("FusedMoE needs columnwise data in the MXFP8 weight parameters.")
+        weight_for_gemm = weight.copy()
+        tex.grouped_swizzle_for_gemm(weight_for_gemm, rowwise=False, columnwise=True)
+        return _make_mxfp8_storage(
+            columnwise=(
+                weight_for_gemm.columnwise_data.view(torch.uint8),
+                weight_for_gemm.columnwise_scale_inv,
+            ),
+            swizzled=True,
+        )
+    if weight.rowwise_data is None:
+        raise RuntimeError("FusedMoE grouped weight has no rowwise_data to quantize.")
+    quantizer = fc_op.get_quantizer("forward", 1)
+    quantizer.set_usage(rowwise=False, columnwise=True)
+    quantizer.optimize_for_gemm = True
+    quantized = tex.group_quantize(
+        weight.rowwise_data.view(weight.logical_shape), quantizer, num_groups, None
+    )
+    return _make_mxfp8_storage(
+        columnwise=(
+            quantized.columnwise_data.view(torch.uint8),
+            quantized.columnwise_scale_inv,
+        ),
+        swizzled=True,
+    )
+
+
+def _bf16_weight_operand(
+    fc_op: GroupedLinear, num_groups: int, *, weight: Optional[GroupedTensor] = None
+) -> torch.Tensor:
     """Expert-major BF16 weight of a packed GroupedLinear weight, cast when its data has another
     dtype, as after ``Module.to(torch.bfloat16)`` on FP32 weights."""
-    return _bf16_packed_weight(fc_op, num_groups).to(torch.bfloat16)
+    if weight is None:
+        return _bf16_packed_weight(fc_op, num_groups).to(torch.bfloat16)
+    data = weight.rowwise_data
+    if data is None:
+        raise RuntimeError("Grouped weight has no rowwise_data.")
+    return data.view(num_groups, fc_op.out_features, fc_op.in_features).to(torch.bfloat16)
 
 
 def _routing_extras_internal(dispatch, fc1, activation, fc2) -> bool:
@@ -768,8 +896,8 @@ def _window_unsupported_reason(
         return "dispatch and combine must share one EpBuffer"
     if not _routing_extras_internal(dispatch, fc1, activation, fc2):
         return "the dispatch extra outputs must feed the grouped MLP and not the caller"
-    if any(is_distributed_weight(fc.weight) for fc in (fc1, fc2)):
-        return "distributed (sharded) weights are not supported"
+    if is_distributed_weight(fc1.weight) != is_distributed_weight(fc2.weight):
+        return "FC1 and FC2 must both use distributed weights or both use plain weights"
     try:
         validate_grouped_mlp_dims(fc1, activation, fc2, allow_gate_then_up=True)
     except (TypeError, ValueError) as err:
