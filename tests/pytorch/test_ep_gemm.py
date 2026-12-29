@@ -6,6 +6,7 @@
 
 # pylint: disable=wrong-import-position
 
+import math
 import os
 
 import pytest
@@ -379,6 +380,7 @@ def test_ep_gemm_config_field_order():
         dispatch_gemm.DispatchGemmConfig: [
             "rows", "k", "n", "num_experts", "num_clusters", "backward", "scaling_mode",
             "token_alignment", "device_layout", "d_col", "h", "deterministic", "glu_gate_then_up",
+            "swiglu_limit", "activation", "probability_in_fc2", "geglu_alpha", "linear_offset",
         ],
         combine_gemm.CombineGemmConfig: [
             "rows", "k", "n", "num_experts", "num_clusters", "n_chunk", "dependents_at_entry",
@@ -404,3 +406,591 @@ def test_ep_gemm_requires_cudnn_frontend(monkeypatch, supported):
     else:
         with pytest.raises(ImportError, match="nvidia-cudnn-frontend"):
             common.require_cudnn_frontend()
+
+
+_CLAMPED_CASES = pytest.mark.parametrize(
+    "hidden,ffn,limit,slope,offset",
+    [
+        pytest.param(5120, 2304, 10.0, 1.0, 0.0, id="clamped_swiglu"),
+        pytest.param(6144, 3072, 7.0, 1.702, 1.0, id="clamped_qgeglu"),
+    ],
+)
+
+
+def _split_glu(x, gate_then_up):
+    if gate_then_up:
+        return x.chunk(2, dim=1)
+    pairs = x.reshape(x.shape[0], -1, 2, 32)
+    return pairs[:, :, 0].flatten(1), pairs[:, :, 1].flatten(1)
+
+
+def _join_glu(g, u, gate_then_up):
+    if gate_then_up:
+        return torch.cat((g, u), dim=1)
+    return torch.stack((g.unflatten(1, (-1, 32)), u.unflatten(1, (-1, 32))), dim=2).flatten(1)
+
+
+def _clamped_glu(g, u, limit, slope, offset):
+    g = g.clamp(max=limit)
+    return g * torch.sigmoid(slope * g) * (u.clamp(-limit, limit) + offset)
+
+
+@_CLAMPED_CASES
+@pytest.mark.parametrize("gate_then_up", [False, True])
+@requires_kernels
+def test_bf16_clamped_glu_forward(gate_then_up, hidden, ffn, limit, slope, offset):
+    """Fused activation uses FP32 gate/up, including saturation."""
+    experts, rows = 3, 3 * TILE
+    cfg = dispatch_gemm.DispatchGemmConfig(
+        rows,
+        hidden,
+        2 * ffn,
+        experts,
+        8,
+        glu_gate_then_up=gate_then_up,
+        swiglu_limit=limit,
+        geglu_alpha=slope,
+        linear_offset=offset,
+    )
+    gen = torch.Generator(device="cuda").manual_seed(310)
+    a = torch.randn(rows, hidden, generator=gen, device="cuda").bfloat16()
+    b = (
+        torch.randn(experts, 2 * ffn, hidden, generator=gen, device="cuda") * (7 / hidden**0.5)
+    ).bfloat16()
+    c = torch.zeros(rows, 2 * ffn, dtype=torch.bfloat16, device="cuda")
+    d = torch.zeros(rows, ffn, dtype=torch.bfloat16, device="cuda")
+    # The middle expert is empty, and the last capacity tile is outside all experts.
+    ends = torch.tensor([TILE, TILE, 2 * TILE], dtype=torch.int64, device="cuda")
+    alpha = torch.ones(experts, device="cuda")
+    prob = torch.ones(rows, device="cuda")
+    _launch_bf16_dispatch_test(cfg, a, b, c, d, ends, alpha, prob)
+    used = 2 * TILE
+    # BF16 operands are exactly representable in FP32. Use double for the independent dot.
+    raw = torch.cat(
+        [a[:TILE].double() @ b[0].double().T, a[TILE:used].double() @ b[2].double().T]
+    ).float()
+    torch.testing.assert_close(c[:used].float(), raw, rtol=2**-8, atol=2e-4)
+    gate, up = _split_glu(raw, gate_then_up)
+    assert (gate > limit).any() and (up < -limit).any() and (up > limit).any()
+    ref = _clamped_glu(gate, up, limit, slope, offset)
+    error = (d[:used].float() - ref).abs()
+    assert torch.all(error <= ref.abs() * 2**-8 + 1e-3)
+    assert torch.count_nonzero(c[used:]) == 0
+    assert torch.count_nonzero(d[used:]) == 0
+
+
+def _clamped_backward(raw_g, raw_u, da, limit, slope, offset):
+    """Retain the derivatives at the clamp endpoints, before MXFP8 block scaling."""
+    g, u = raw_g.clamp(max=limit), raw_u.clamp(-limit, limit) + offset
+    # Match the scalar dGLU fast exponential and multiply order before E4M3 rounding.
+    # A one-ULP difference in sigmoid can move dGate across a quantization midpoint.
+    z = slope * g
+    sigmoid = (1 + torch.exp2(-z * math.log2(math.e))).reciprocal()
+    silu = g * sigmoid
+    dg = da * sigmoid * (1 + z * (1 - sigmoid)) * u * (raw_g <= limit)
+    du = da * g * sigmoid * (raw_u.abs() <= limit)
+    return dg, du, silu * u
+
+
+@_CLAMPED_CASES
+@pytest.mark.parametrize("gate_then_up", [False, True])
+@requires_kernels
+def test_bf16_clamped_glu_backward(gate_then_up, hidden, ffn, limit, slope, offset):
+    """dGLU retains FP32 dactivation and uses inclusive masks at both clamp boundaries."""
+    experts, rows = 3, 3 * TILE
+    cfg = dispatch_gemm.DispatchGemmConfig(
+        rows,
+        hidden,
+        ffn,
+        experts,
+        8,
+        backward=True,
+        h=False,
+        glu_gate_then_up=gate_then_up,
+        swiglu_limit=limit,
+        geglu_alpha=slope,
+        linear_offset=offset,
+    )
+    gen = torch.Generator(device="cuda").manual_seed(311)
+    a = torch.randn(rows, hidden, generator=gen, device="cuda").bfloat16()
+    b = (torch.randn(experts, hidden, ffn, generator=gen, device="cuda") / hidden**0.5).bfloat16()
+    boundaries = torch.tensor(
+        [
+            -limit - 1,
+            -limit - 0.0625,
+            -limit,
+            -limit + 0.0625,
+            -1,
+            0,
+            1,
+            limit - 0.0625,
+            limit,
+            limit + 0.0625,
+            limit + 1,
+        ],
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    col = torch.arange(ffn, device="cuda")
+    gate = boundaries[col % boundaries.numel()].expand(rows, -1)
+    up = boundaries[(col // boundaries.numel()) % boundaries.numel()].expand(rows, -1)
+    c = _join_glu(gate, up, gate_then_up)
+    d = torch.zeros_like(c)
+    dprob = torch.zeros(rows, device="cuda")
+    ends = torch.tensor([TILE, TILE, 2 * TILE], dtype=torch.int64, device="cuda")
+    alpha = torch.ones(experts, device="cuda")
+    prob = torch.ones(rows, device="cuda")
+    _launch_bf16_dispatch_test(cfg, a, b, c, d, ends, alpha, prob, dprob)
+    used = 2 * TILE
+    previous_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        da = torch.cat((a[:TILE].float() @ b[0].float(), a[TILE:used].float() @ b[2].float()))
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous_tf32
+    raw_g, raw_u = gate[:used].float(), up[:used].float()
+    dg, du, act = _clamped_backward(raw_g, raw_u, da, limit, slope, offset)
+    ref_d = _join_glu(dg, du, gate_then_up)
+    error = (d[:used].float() - ref_d).abs()
+    assert torch.all(error <= ref_d.abs() * 2**-8 + 2e-4)
+    ref_dp = (da * act).sum(dim=1)
+    torch.testing.assert_close(dprob[:used], ref_dp, rtol=2e-4, atol=0.05)
+    assert torch.count_nonzero(d[used:]) == 0
+    assert torch.count_nonzero(dprob[used:]) == 0
+
+
+@requires_kernels
+def test_situ_bf16_dprob_and_weighted_activation():
+    """A zero probability erases h and dGateUp but leaves dP intact."""
+    rows, n = TILE, 512
+    cfg = dispatch_gemm.DispatchGemmConfig(
+        rows, n, n, 1, 8, backward=True, h=True, activation=1, glu_gate_then_up=True
+    )
+    gen = torch.Generator(device="cuda").manual_seed(417)
+    c = torch.randn(rows, 2 * n, generator=gen, device="cuda", dtype=torch.bfloat16)
+    a = torch.randn(rows, n, generator=gen, device="cuda", dtype=torch.bfloat16)
+    b = torch.eye(n, device="cuda", dtype=torch.bfloat16)[None]
+    prob = torch.tensor([0.0, 0.375, 0.75, 1.0], device="cuda").repeat(rows // 4)
+    dp = torch.zeros_like(prob)
+    d, h = torch.empty_like(c), torch.empty_like(a)
+    a[1].zero_()
+    _launch_bf16_dispatch_test(
+        cfg,
+        a,
+        b,
+        c,
+        d,
+        torch.tensor([rows], device="cuda", dtype=torch.int64),
+        torch.ones(1, device="cuda"),
+        prob,
+        dp,
+        h,
+    )
+    raw = c.double().requires_grad_()
+    gate, up = raw.chunk(2, dim=1)
+    act = 4 * torch.tanh(gate / 4) * torch.sigmoid(gate) * 25 * torch.tanh(up / 25)
+    ref = prob[:, None] * act
+    (grad,) = torch.autograd.grad(ref, raw, a.double())
+    torch.testing.assert_close(h.float(), ref.float(), rtol=2**-8, atol=1e-5)
+    torch.testing.assert_close(d.float(), grad.float(), rtol=2**-8, atol=2e-5)
+    # dP is a signed dot product. Account for FP32 fast tanh and the reduction
+    # tree using the size of the summands, including rows with cancellation.
+    terms = a.double() * act
+    eps = torch.finfo(torch.float32).eps
+    # tanh.approx contributes more error than the FP32 reduction itself.
+    # On SM100 the observed error is below 21 eps times the L1 norm.
+    bound = 32 * eps * terms.abs().sum(1)
+    torch.testing.assert_close(
+        ((dp.double() - terms.sum(1)).abs() - bound).clamp_min(0),
+        torch.zeros_like(bound),
+        rtol=0,
+        atol=0,
+    )
+    assert torch.count_nonzero(h[0]) == 0 and dp[0] != 0
+    assert torch.count_nonzero(h[1]) > 0 and dp[1] == 0
+
+    # Changing only P must leave dP intact on every row.
+    replay = torch.zeros_like(dp)
+    _launch_bf16_dispatch_test(
+        cfg,
+        a,
+        b,
+        c,
+        d,
+        torch.tensor([rows], device="cuda", dtype=torch.int64),
+        torch.ones(1, device="cuda"),
+        torch.zeros_like(prob),
+        replay,
+        h,
+    )
+    assert torch.equal(dp, replay)
+    assert torch.count_nonzero(h) == 0 and torch.count_nonzero(d) == 0
+
+
+def _launch_bf16_dispatch_test(cfg, a, b, c, d, ends, alpha, prob, dprob=None, h=None):
+    """Run one fused dispatch-side GEMM with ready signals and unused capacity."""
+    from dataclasses import fields
+
+    args = tuple(getattr(cfg, field.name) for field in fields(cfg) if field.name != "capability")
+    name = f"test_ep_glu_{cfg.activation}_{cfg.backward}_{cfg.glu_gate_then_up}_{cfg.k}_{cfg.n}"
+    assert dispatch_gemm.get_ep_dispatch_gemm_function(name, *args)
+    launch = tvm_ffi.get_global_func(name)
+    ws_bytes, _, signal_offset, _ = dispatch_gemm.workspace_layout(cfg)
+    workspace = torch.zeros(ws_bytes, dtype=torch.uint8, device="cuda")
+    workspace.view(torch.int32)[signal_offset // 4 :][: cfg.signal_capacity] = torch.arange(
+        cfg.signal_capacity, dtype=torch.int32, device="cuda"
+    )
+    stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+    if cfg.backward:
+        launch(a, b, c, d, dprob, h, ends, alpha, prob, workspace, stream)
+    else:
+        launch(a, b, c, d, ends, alpha, prob, workspace, stream)
+    torch.cuda.synchronize()
+
+
+@requires_kernels
+def test_ep_gemm_bf16_probability_controls_reject_mxfp8():
+    with pytest.raises(ValueError, match="BF16"):
+        dispatch_gemm.DispatchGemmConfig(
+            256, 512, 512, 1, 1, scaling_mode=MXFP8_1D_SCALING, probability_in_fc2=True
+        )
+    # The C++ workspace query calls these registered Python functions, not embedded source.
+    import dataclasses
+
+    configs = [
+        (
+            dispatch_gemm.DispatchGemmConfig(256, 512, 512, 1, 1, scaling_mode=MXFP8_1D_SCALING),
+            "probability_in_fc2",
+            "get_ep_dispatch_gemm_workspace_layout",
+        ),
+    ]
+    for cfg, field, name in configs:
+        names = [f.name for f in dataclasses.fields(cfg) if f.name != "capability"]
+        args = [getattr(cfg, key) for key in names]
+        args[names.index(field)] = True
+        with pytest.raises(Exception, match="BF16"):
+            tvm_ffi.get_global_func(name)(*args)
+
+
+@requires_kernels
+def test_rubin_routed_provider_requires_both_kernels(monkeypatch):
+    """A provider with only the forward activation cannot train the routed MLP."""
+    from types import SimpleNamespace
+
+    kernels = {
+        "dispatch_fwd_mxfp8_rubin": SimpleNamespace(supported_mxfp8_activations=("geglu",)),
+        "dispatch_bwd_mxfp8_rubin": SimpleNamespace(),
+    }
+    monkeypatch.setattr(dispatch_gemm, "kernel_class", kernels.__getitem__)
+    assert not dispatch_gemm.supports_rubin_mxfp8_activation(situ=False)
+    kernels["dispatch_bwd_mxfp8_rubin"].supported_mxfp8_h_activations = ("dgeglu", "dsituglu")
+    assert dispatch_gemm.supports_rubin_mxfp8_activation(situ=False)
+    assert not dispatch_gemm.supports_rubin_mxfp8_activation(situ=True)
+
+
+@pytest.mark.parametrize(
+    "limit,slope,offset",
+    [(7, 0, 1), (7, float("inf"), 1), (7, 1, float("nan")), (0, 1.702, 0), (0, 1, 1)],
+)
+@requires_kernels
+def test_ep_clamped_config_rejects_invalid_parameters(limit, slope, offset):
+    with pytest.raises(ValueError, match="geglu_alpha|swiglu_limit"):
+        dispatch_gemm.DispatchGemmConfig(
+            TILE, 1024, 512, 1, 8, swiglu_limit=limit, geglu_alpha=slope, linear_offset=offset
+        )
+
+
+@pytest.mark.parametrize("kind", ["clamped", "situ", "qgeglu"])
+@pytest.mark.parametrize("gate_then_up", [False, True])
+@requires_kernels
+def test_ep_mxfp8_routed(gate_then_up, kind):
+    """Check both probability placements, the saved BF16 state and columnwise dW2 input."""
+    from dataclasses import fields
+
+    situ = kind == "situ"
+    limit, slope, offset = (7.0, 1.702, 1.0) if kind == "qgeglu" else (10.0, 1.0, 0.0)
+    if torch.cuda.get_device_capability() == (10, 7):
+        if not dispatch_gemm.supports_rubin_mxfp8_activation(situ=situ):
+            pytest.skip("cuDNN frontend lacks Rubin MXFP8 routed activation support")
+    FP8, SF = torch.float8_e4m3fn, torch.float8_e8m0fnu
+    T = dispatch_gemm.ROWS_PER_TILE
+    M, N, E, R, LIVE = 1024, 512, 3, 3 * T, 2 * T
+
+    def _pack(scale):
+        """MXFP8 scale atom, 32 adjacent K elements per scale, 128 rows by four scale columns."""
+        m, n = scale.shape
+        return (
+            scale.reshape(m // 128, 4, 32, n // 4, 4).permute(0, 3, 2, 1, 4).contiguous().flatten()
+        )
+
+    def _join(parts, stack=False):
+        # Reinterpret the one-byte formats so this also works on Torch without E8M0 cat.
+        dtype = parts[0].dtype
+        join = torch.stack if stack else torch.cat
+        if dtype in (FP8, SF):
+            return join([p.view(torch.uint8) for p in parts]).view(dtype)
+        return join(parts)
+
+    def _q(x, *, column=False, compact=False):
+        """Blockwise absmax, power-of-two round-up, nearest even E4M3 with independently laid out scales."""
+        if x.ndim == 3:
+            blocks = [_q(t, column=column, compact=compact) for t in x]
+            return tuple(_join([z[i] for z in blocks], stack=i != 1) for i in range(3))
+        src = x.T if column else x
+        grouped = src.float().reshape(src.shape[0], -1, 32)
+        amax = grouped.abs().amax(-1)
+        exponents = (amax / 448).log2().ceil().clamp(-127, 127)
+        exponents.masked_fill_(amax == 0, 0)
+        scale = torch.exp2(exponents)[:, :, None]
+        bits = (exponents + 127).to(torch.uint8)
+        q = (grouped / scale).to(FP8)
+        deq = (q.float() * scale).view_as(src)
+        q = q.view_as(src)
+        if column:
+            q, deq = q.T.contiguous(), deq.T.contiguous()
+        return q, (bits.flatten() if compact else _pack(bits)).view(SF), deq
+
+    def _qcols(t):
+        pieces = [_q(b, column=True) for b in t.split(T)]
+        return tuple(_join([z[i] for z in pieces]) for i in range(3))
+
+    def _decode(q, sf, column=False):
+        src = q.float().T if column else q.float()
+        m, n = src.shape
+        b = sf.view(torch.uint8).reshape(m // 128, n // 128, 32, 4, 4)
+        b = b.permute(0, 3, 2, 1, 4).reshape(m, n // 32)
+        value = src * torch.exp2(b.float() - 127).repeat_interleave(32, dim=1)
+        return value.T if column else value
+
+    def _uncol(q, sf):
+        return torch.cat(
+            [
+                _decode(b, scales, True)
+                for b, scales in zip(q.split(T), sf.split(T * q.shape[1] // 32), strict=True)
+            ]
+        )
+
+    def _grouped(a, b):
+        return torch.cat(
+            [a[:T].double() @ b[0].double(), a[T:LIVE].double() @ b[2].double()]
+        ).float()
+
+    def _launch(cfg, *args):
+        fields_ = [getattr(cfg, field.name) for field in fields(cfg) if field.name != "capability"]
+        name = f"test_ep_mx_ref_{kind}_{cfg.backward}_{cfg.glu_gate_then_up}"
+        assert dispatch_gemm.get_ep_dispatch_gemm_function(name, *fields_)
+        size, _, offset, _ = dispatch_gemm.workspace_layout(cfg)
+        workspace = torch.zeros(size, dtype=torch.uint8, device="cuda")
+        workspace.view(torch.int32)[offset // 4 :][: cfg.signal_capacity] = torch.arange(
+            cfg.signal_capacity, device="cuda", dtype=torch.int32
+        )
+        tvm_ffi.get_global_func(name)(
+            *args, workspace, ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+        )
+        torch.cuda.synchronize()
+
+    def _act(c):
+        gate, up = _split_glu(c, gate_then_up)
+        if situ:
+            return (4 * torch.tanh(gate / 4) * torch.sigmoid(gate)) * (25 * torch.tanh(up / 25))
+        return _clamped_glu(gate, up, limit, slope, offset)
+
+    stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+    gen = torch.Generator(device="cuda").manual_seed(184)
+
+    def zeros(*dims, dtype=torch.float32):
+        return torch.zeros(*dims, device="cuda", dtype=dtype)
+
+    def values(levels, *dims):
+        return torch.tensor(levels, device="cuda", dtype=torch.float32)[
+            torch.randint(len(levels), dims, generator=gen, device="cuda")
+        ]
+
+    # Independent, varying compact dispatch scales and expert-local swizzled weight scales.
+    x = values([-14, -10, -7, -2, -0.5, 0.25, 1, 2, 3, 4, 10, 12], R, M)
+    x *= values([0.25, 0.5, 1, 2], R, 1)
+    xq, xs, xr = _q(x, compact=True)
+    assert xs.view(torch.uint8).unique().numel() >= 4
+    identity = torch.eye(M, device="cuda")
+    w1 = torch.stack([(identity + identity.roll(3, 1) / 64) * a for a in (1.0, 0.5, 2.0)])
+    w1q, w1s, w1r = _q(w1)
+    eye = torch.eye(N, device="cuda").repeat(2, 1)
+    w2 = torch.stack(
+        [
+            (eye * 1.125 + eye.roll(1, 1) * 0.1875 - eye.roll(8, 1) * 0.75) * a
+            for a in (1.0, 0.5, 2.0)
+        ]
+    )
+    w2q, w2s, w2r = _q(w2)
+    w2c, w2cs, w2cr = _q(w2, column=True)
+    ends = torch.tensor([T, T, LIVE], device="cuda", dtype=torch.int64)
+    alpha = torch.ones(E, device="cuda")
+    norm = torch.ones(1, device="cuda")
+    cfg = dict(
+        num_clusters=8,
+        scaling_mode=MXFP8_1D_SCALING,
+        activation=int(situ),
+        glu_gate_then_up=gate_then_up,
+        swiglu_limit=0.0 if situ else limit,
+        geglu_alpha=slope,
+        linear_offset=offset,
+    )
+    saved = zeros(R, 2 * N, dtype=torch.bfloat16)
+    a = zeros(R, N, dtype=FP8)
+    sa = zeros(R * N // 32, dtype=torch.uint8).view(SF)
+    _launch(
+        dispatch_gemm.DispatchGemmConfig(R, M, 2 * N, E, **cfg),
+        xq,
+        w1q,
+        w1s,
+        xs,
+        saved,
+        a,
+        sa,
+        ends,
+        alpha,
+        norm,
+    )
+    expected = _grouped(xr, w1r.mT)
+    torch.testing.assert_close(saved[:LIVE], expected.bfloat16(), rtol=0, atol=0)
+    assert saved[LIVE:].count_nonzero() == 0
+    act = _act(expected)
+    aq, asf, ar = _q(act)
+    actual = _decode(a, sa)[:LIVE]
+    torch.testing.assert_close(
+        sa[: asf.numel()].view(torch.uint8), asf.view(torch.uint8), rtol=0, atol=0
+    )
+    assert (aq.float() != a[:LIVE].float()).sum() < 1e-4 * ar.numel()
+    assert (_q(_act(saved[:LIVE].float()))[2] != ar).any()
+    # Reuse real FC1 outputs as FC2 inputs. Weight once on the FP32 result before BF16 storage.
+    p = torch.tensor([0.0, 0.375, 0.75, 1.0, 0.37, 0.71, 0.11, 0.91], device="cuda").repeat(R // 8)
+    args = (R, N, M, E, 8, 0, False, False, MXFP8_1D_SCALING)
+    name = f"test_ep_mx_fc2_{kind}_{gate_then_up}"
+    assert combine_gemm.get_ep_combine_gemm_function(name, *args)
+    ws = zeros(combine_gemm.get_ep_combine_gemm_workspace_layout(*args)[0], dtype=torch.uint8)
+    y = zeros(R, M, dtype=torch.bfloat16)
+    tvm_ffi.get_global_func(name)(a, w2q, w2s, sa, y, ends, alpha, p, ws, stream)
+    acc = _grouped(actual, w2r.mT)
+    y_ref = (acc * p[:LIVE, None]).bfloat16()
+    assert ((acc.bfloat16().float() * p[:LIVE, None]).bfloat16() != y_ref).any()
+    torch.testing.assert_close(y[:LIVE], y_ref, rtol=0, atol=0)
+    assert y[LIVE:].count_nonzero() == 0
+    dy = values([-1, -0.75, -0.25, 0, 0.125, 0.25, 0.75, 1], R, M) * values([0.5, 1.0, 2.0], R, 1)
+    dy[1].zero_()
+    dyq, dys, dyr = _q(dy, compact=True)
+    dyc, dycs, dycr = _qcols(dy)
+    da = _grouped(dyr, w2cr)
+    c = saved[:LIVE].float().requires_grad_()
+    backward_act = _act(c)
+    terms = da.double() * backward_act.double()
+    dot = terms.sum(1)
+    # The SiTU epilogue uses approximate tanh. Use a cancellation-aware
+    # envelope for these inputs, and independently check dP invariance below.
+    eps = torch.finfo(torch.float32).eps
+    bound = eps * (32 if situ else N.bit_length() + 4) * terms.abs().sum(1)
+    d = zeros(R, 2 * N, dtype=FP8)
+    dc = torch.zeros_like(d)
+    sd = zeros(R * 2 * N // 32, dtype=torch.uint8).view(SF)
+    sdc = torch.zeros_like(sd.view(torch.uint8)).view(SF)
+    h = zeros(R, N, dtype=FP8)
+    sh = zeros(R * N // 32, dtype=torch.uint8).view(SF)
+    dprob = torch.zeros_like(p)
+    for iteration, prob in enumerate((p, p.roll(3))):
+        dprob.zero_()
+        _launch(
+            dispatch_gemm.DispatchGemmConfig(R, M, N, E, backward=True, h=True, d_col=True, **cfg),
+            dyq,
+            w2c,
+            w2cs,
+            dys,
+            saved,
+            d,
+            dc,
+            sd,
+            sdc,
+            h,
+            sh,
+            dprob,
+            ends,
+            alpha,
+            prob,
+            norm,
+        )
+        href = backward_act.detach() * prob[:LIVE, None]
+        _, hs, hr = _qcols(href)
+        observed = _uncol(h, sh)[:LIVE]
+        upstream = da * prob[:LIVE, None]
+        if situ:
+            (grad,) = torch.autograd.grad(backward_act, c, upstream, retain_graph=True)
+        else:
+            dg, du, _ = _clamped_backward(
+                *_split_glu(c.detach(), gate_then_up), upstream, limit, slope, offset
+            )
+            grad = _join_glu(dg, du, gate_then_up)
+        dp_error = (dprob[:LIVE].double() - dot).abs()
+        assert (dp_error <= bound).all()
+        torch.testing.assert_close(
+            sh[: hs.numel()].view(torch.uint8), hs.view(torch.uint8), rtol=0, atol=0
+        )
+        _, row_sf, row_grad = _q(grad)
+        if not situ:
+            # Require exact clamped dGLU scales except for zero blocks (no unique scale).
+            nonzero = _pack(grad.reshape(LIVE, -1, 32).ne(0).any(-1))
+            actual_sf = sd[: row_sf.numel()].view(torch.uint8)
+            assert torch.equal(actual_sf[nonzero], row_sf.view(torch.uint8)[nonzero])
+        for got, want in (
+            (observed, hr),
+            (_decode(d, sd)[:LIVE], row_grad),
+            (_uncol(dc, sdc)[:LIVE], _qcols(grad)[2]),
+        ):
+            if situ:
+                assert (got - want).norm() < 1e-3 * want.norm()
+            else:
+                torch.testing.assert_close(got, want, rtol=0, atol=0)
+        if not iteration:
+            first_dp = dprob[:LIVE].clone()
+        else:
+            assert (
+                (dprob[:LIVE] - first_dp).abs()
+                <= 2 * eps * (N.bit_length() + 4) * terms.abs().sum(1)
+            ).all()
+        assert h[LIVE:].float().count_nonzero() == 0 and dprob[LIVE:].count_nonzero() == 0
+        assert observed[1].count_nonzero() > 0 and dprob[1] == 0
+        if not iteration:
+            assert observed[0].count_nonzero() == 0 and dprob[0] != 0
+            first = observed.clone()
+        else:
+            assert (first != observed).any()
+        # dW2 consumes this very h, including its per-expert column scales.
+        wargs = (R, M, N, E, 8, True, False, False, MXFP8_1D_SCALING, T, LIVE)
+        name = f"test_ep_mx_dw2_{kind}_{gate_then_up}_{iteration}"
+        assert wgrad_gemm.get_ep_wgrad_function(name, *wargs)
+        wws = zeros(wgrad_gemm.get_ep_wgrad_workspace_layout(*wargs)[0], dtype=torch.uint8)
+        counter = zeros(1, dtype=torch.int32)
+        dw = zeros(E, M, N)
+        tvm_ffi.get_global_func(name)(dyc, h, dycs, sh, dw, ends, wws, counter, stream)
+        refs = torch.stack(
+            [
+                dycr[:T].double().T @ observed[:T].double(),
+                torch.zeros_like(dw[1]).double(),
+                dycr[T:LIVE].double().T @ observed[T:].double(),
+            ]
+        )
+        scale = torch.stack(
+            [
+                dycr[:T].double().abs().T @ observed[:T].double().abs(),
+                torch.zeros_like(dw[1]).double(),
+                dycr[T:LIVE].double().abs().T @ observed[T:].double().abs(),
+            ]
+        )
+        independent = torch.stack(
+            [
+                dycr[:T].double().T @ hr[:T].double(),
+                torch.zeros_like(dw[1]).double(),
+                dycr[T:LIVE].double().T @ hr[T:].double(),
+            ]
+        )
+        assert (dw.double() - independent).norm() < 1e-3 * independent.norm()
+        assert (
+            (dw.double() - refs).abs() <= torch.finfo(torch.float32).eps * (T // 32) * scale
+        ).all()

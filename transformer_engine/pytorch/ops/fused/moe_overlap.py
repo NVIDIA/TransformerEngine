@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from collections.abc import Sequence
 from typing import Any, NamedTuple, Optional
@@ -70,7 +71,8 @@ class FusedMoE(FusedOperation):
     Requirements:
       - Packed weights (``single_grouped_weight=True``) without bias: BF16 parameters, or MXFP8
         primary weights (``quantized_model_init``) under ``MXFP8BlockScaling``.
-      - ``ScaledSwiGLU`` with ``glu_interleave_size`` of 32 (the FC1 gate and up rows in
+      - ``ScaledSwiGLU``, ``ScaledClampedQGeGLU`` or ``ScaledSiTUGLU`` with
+        ``glu_interleave_size`` of 32 (the FC1 gate and up rows in
         alternating blocks of 32) or of ``None`` (the gate rows then the up rows, which needs an
         FFN size multiple of 128).
       - Contiguous forward inputs.
@@ -88,7 +90,7 @@ class FusedMoE(FusedOperation):
       - With a fixed receive capacity the op can be captured in a CUDA graph after a warmup call;
         with eager receive sizing (no ``recv_capacity_per_rank``) it synchronizes the host and
         cannot be captured.
-      - Without a recipe the routing weights are applied in the activation. Under
+      - BF16 SwiGLU applies routing weights in the activation. SiTU uses FC2. Under
         ``MXFP8BlockScaling`` the GEMMs and the EP transport run in MXFP8 and the routing weights
         scale the second GEMM's output. Their gradient goes to the dispatch's ``topk_weights``
         either way.
@@ -106,7 +108,7 @@ class FusedMoE(FusedOperation):
         *,
         dispatch: MoeDispatch,
         fc1: GroupedLinear,
-        activation: ScaledSwiGLU,
+        activation: ScaledSwiGLU | ScaledSiTUGLU | ScaledClampedQGeGLU,
         fc2: GroupedLinear,
         combine: MoeCombine,
         recipe: Optional[Recipe] = None,
@@ -126,6 +128,11 @@ class FusedMoE(FusedOperation):
         self._operands = _MXFP8Operands() if self._mxfp8 else _Bf16Operands()
         # The FC1 gate and up rows are whole halves instead of alternating 32-row blocks.
         self._glu_gate_then_up = activation.glu_interleave_size is None
+        self._situ = isinstance(activation, ScaledSiTUGLU)
+        clamp = activation._clamped if isinstance(activation, ScaledClampedQGeGLU) else None
+        self._limit = clamp.limit if clamp else 0.0
+        self._geglu_alpha = clamp.alpha if clamp else 1.0
+        self._linear_offset = clamp.glu_linear_offset if clamp else 0.0
         self._combine_chunk_hidden = dispatch.config.combine_chunk_hidden
         # The dispatch and combine share one EpBuffer; it is read from basic_ops[0] at each forward.
 
@@ -193,6 +200,9 @@ class FusedMoE(FusedOperation):
             buffer.total_recv_tokens, None if buffer.eager else buffer.recv_capacity_per_rank,
             *operands.recv_quantizers(), **transport,
             glu_gate_then_up=self._glu_gate_then_up, counts_ready=counts_ready,
+            activation="situglu" if self._situ else "swiglu", swiglu_limit=self._limit,
+            geglu_alpha=self._geglu_alpha, linear_offset=self._linear_offset,
+            probability_in_fc2=self._situ and not self._mxfp8,
             combine_chunk_hidden=self._combine_chunk_hidden,
         )  # fmt: skip
         rows = gemm_out.shape[0]
@@ -201,13 +211,18 @@ class FusedMoE(FusedOperation):
         tex.ep_combine_gemm_fwd(
             buffer.handle_mem, act_out, expert_token_offsets, operands.forward_weight(fc2_weight),
             expert_out, result, buffer.top_k, buffer.alignment, buffer.topk_idx_dtype,
-            recv_topk_weights if self._mxfp8 else None,
+            recv_topk_weights if self._mxfp8 or self._situ else None,
             combine_chunk_hidden=self._combine_chunk_hidden,
         )  # fmt: skip
 
         if backward:
             row_tensors, other_tensors = operands.saved_tensors(
-                recv_tokens, recv_topk_weights, gemm_out, act_out, fc1_weight, fc2_weight
+                recv_tokens,
+                recv_topk_weights,
+                gemm_out,
+                None if self._situ else act_out,
+                fc1_weight,
+                fc2_weight,
             )
             self._save_for_backward(
                 basic_op_ctxs, buffer, row_tensors, other_tensors, topk_weights,
@@ -316,12 +331,17 @@ class FusedMoE(FusedOperation):
         )
         fc2_wgrad_input = None
         if fc2_ctx.weight_requires_grad:
+            # SiTU weights FC2. Its dGLU recomputes the weighted input from saved gate/up.
+            if self._situ and not self._mxfp8:
+                act_columnwise = torch.empty(rows, ffn, dtype=torch.bfloat16, device=device)
             fc2_wgrad_input = saved.act_out if act_columnwise is None else act_columnwise
         tex.ep_combine_gemm_bwd(
             buffer.handle_mem, grad_result, saved.gemm_out, saved.recv_topk_weights,
             expert_token_offsets, saved.fc2_weight, grad_expert_out, grad_gemm_out,
             grad_recv_topk_weights, buffer.top_k, buffer.alignment, buffer.topk_idx_dtype,
             act_out=act_columnwise, **transport,
+            activation="situglu" if self._situ else "swiglu", swiglu_limit=self._limit,
+            geglu_alpha=self._geglu_alpha, linear_offset=self._linear_offset,
             glu_gate_then_up=self._glu_gate_then_up,
             wgrad_input=fc2_wgrad_input, weight_grad=fc2_weight_grads[0],
             accumulate_weight_grad=fc2_accumulate, combine_chunk_hidden=self._combine_chunk_hidden,
@@ -405,7 +425,7 @@ class _Bf16Operands:
     @staticmethod
     def saved_tensors(recv_tokens, recv_topk_weights, gemm_out, act_out, fc1_weight, fc2_weight):
         """Row-sized tensors and the other tensors saved for the backward."""
-        # The BF16 SwiGLU backward GEMM cannot write the SwiGLU output, so the FC2 wgrad reads it.
+        # SwiGLU reuses its weighted activation. SiTU reconstructs it in backward.
         return (recv_tokens, gemm_out, act_out, recv_topk_weights), (fc1_weight, fc2_weight)
 
     @staticmethod
@@ -716,8 +736,8 @@ def _moe_overlap_unsupported_reason(
         return f"recv_capacity_per_rank must be a multiple of {_TILE}"
     if ffn_hidden_size % 64 != 0:
         return "ffn_hidden_size must be a multiple of 64"
-    if activation != "swiglu":
-        return "needs the SwiGLU activation"
+    if activation not in ("swiglu", "situglu", "clamped_swiglu"):
+        return "needs SwiGLU, clamped SwiGLU/QGeGLU or SiTU"
     if glu_interleave_size not in (_GLU_BLOCK, None):
         return f"needs glu_interleave_size {_GLU_BLOCK} or None"
     if glu_interleave_size is None and ffn_hidden_size % 128 != 0:
@@ -737,6 +757,23 @@ def _window_unsupported_reason(
     dispatch, fc1, activation, fc2, combine, recipe=None
 ) -> Optional[str]:
     """Why a window cannot use the overlapped ops, or ``None`` when it can."""
+    if isinstance(activation, ScaledSiTUGLU):
+        if (activation.beta1, activation.beta2) != (4.0, 25.0):
+            return "overlapped SiTU needs beta1=4 and beta2=25"
+        kind = "situglu"
+    elif isinstance(activation, ScaledClampedQGeGLU):
+        clamp = activation._clamped
+        if (
+            not 0 < clamp.alpha < math.inf
+            or not math.isfinite(clamp.glu_linear_offset)
+            or not 0 < clamp.limit < math.inf
+        ):
+            return "clamped GLU needs positive finite alpha and limit and a finite offset"
+        kind = "clamped_swiglu"
+    elif isinstance(activation, ScaledSwiGLU):
+        kind = "swiglu"
+    else:
+        return "unsupported activation"
     config = dispatch.config
     dtypes = {w.dtype for fc in (fc1, fc2) for w in fc._get_weight_tensors()}
     reason = _moe_overlap_unsupported_reason(
@@ -744,7 +781,7 @@ def _window_unsupported_reason(
         fc2.in_features,
         num_groups=fc1.num_groups,
         params_dtype=dtypes.pop() if len(dtypes) == 1 else None,
-        activation="swiglu" if isinstance(activation, ScaledSwiGLU) else type(activation).__name__,
+        activation=kind,
         glu_interleave_size=activation.glu_interleave_size,
         bias=fc1.has_bias or fc2.has_bias,
         single_grouped_weight=fc1.single_grouped_weight and fc2.single_grouped_weight,
@@ -757,6 +794,13 @@ def _window_unsupported_reason(
     )
     if reason is not None:
         return reason
+    if recipe is not None and kind != "swiglu" and torch.cuda.get_device_capability() == (10, 7):
+        from ....common.CuTeDSL.ep_gemm.dispatch_gemm import (  # pylint: disable=import-outside-toplevel
+            supports_rubin_mxfp8_activation,
+        )
+
+        if not supports_rubin_mxfp8_activation(situ=kind == "situglu"):
+            return "cuDNN frontend lacks the requested Rubin MXFP8 GLU or dGLU h output"
     if any(
         not isinstance(getattr(fc.weight, "quantizer", None), (type(None), MXFP8Quantizer))
         for fc in (fc1, fc2)
@@ -771,7 +815,13 @@ def _window_unsupported_reason(
     if any(is_distributed_weight(fc.weight) for fc in (fc1, fc2)):
         return "distributed (sharded) weights are not supported"
     try:
-        validate_grouped_mlp_dims(fc1, activation, fc2, allow_gate_then_up=True)
+        validate_grouped_mlp_dims(
+            fc1,
+            activation,
+            fc2,
+            allow_gate_then_up=True,
+            gate_then_up_types=(ScaledSwiGLU, ScaledClampedQGeGLU, ScaledSiTUGLU),
+        )
     except (TypeError, ValueError) as err:
         return str(err)
     if fc1.in_features != config.hidden_dim or fc2.out_features != config.hidden_dim:
