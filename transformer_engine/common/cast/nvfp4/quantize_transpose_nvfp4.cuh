@@ -102,7 +102,8 @@ __launch_bounds__(BLOCK_SIZE)
   if (row_idx >= num_rows) return;
 
   const int num_vec2 = num_cols / 2;
-  const IType2 *input_row = reinterpret_cast<const IType2 *>(input + row_idx * num_cols);
+  const size_t row_offset = static_cast<size_t>(row_idx) * num_cols;
+  const IType2 *input_row = reinterpret_cast<const IType2 *>(input + row_offset);
 
   IType2 thread_amax_2x = {static_cast<IType>(0.0f), static_cast<IType>(0.0f)};
   for (int i = threadIdx.x; i < num_vec2; i += BLOCK_SIZE) {
@@ -135,7 +136,8 @@ __global__ void __launch_bounds__(BLOCK_SIZE)
 
   float thread_max = 0.0f;
   for (int row_idx = threadIdx.x; row_idx < num_rows; row_idx += BLOCK_SIZE) {
-    thread_max = fmaxf(thread_max, fabsf(static_cast<float>(input[row_idx * num_cols + col_idx])));
+    const size_t row_offset = static_cast<size_t>(row_idx) * num_cols;
+    thread_max = fmaxf(thread_max, fabsf(static_cast<float>(input[row_offset + col_idx])));
   }
   const float col_amax =
       reduce_max<BLOCK_SIZE / THREADS_PER_WARP>(thread_max, threadIdx.x / THREADS_PER_WARP);
