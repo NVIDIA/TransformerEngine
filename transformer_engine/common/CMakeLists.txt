@@ -800,11 +800,18 @@ if (NVTE_BUILD_ACTIVATION_WITH_FAST_MATH)
 endif()
 
 foreach(cuda_source IN LISTS nvte_sources_with_fast_math)
+  # nvcc --use_fast_math does not define a preprocessor macro, so also set NVTE_FAST_MATH
+  # for device helpers (e.g., util/math.h) that specialize on fast-math FTZ semantics.
   set_property(
     SOURCE ${cuda_source}
     APPEND
     PROPERTY
     COMPILE_OPTIONS "--use_fast_math")
+  set_property(
+    SOURCE ${cuda_source}
+    APPEND
+    PROPERTY
+    COMPILE_DEFINITIONS "NVTE_FAST_MATH=1")
 endforeach()
 
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr")
