@@ -230,16 +230,28 @@ class _FakeDistWeightMXFP8(_FakeDistWeightPlain):
 @pytest.mark.parametrize(
     "split_alignment", [128, 32], ids=["grouped_tensor_path", "split_quantize_path"]
 )
-def test_ops_grouped_linear_distributed_rowwise_mxfp8_weight(split_alignment):
-    """A distributed weight materialized in rowwise-only MXFP8 must run forward and backward.
+@pytest.mark.parametrize(
+    "weight_cls,reset_recipe",
+    [
+        (_FakeDistWeightMXFP8, False),
+        (_FakeDistWeightPlain, False),
+        (_FakeDistWeightPlain, True),
+    ],
+    ids=["native_mxfp8", "bf16", "bf16_reset_recipe"],
+)
+def test_ops_grouped_linear_distributed_mxfp8_compute(
+    split_alignment, weight_cls, reset_recipe, monkeypatch
+):
+    """Both native MXFP8 and BF16 gathers must match the non-distributed op.
 
-    Forward must not ask the gathered weight for columnwise data: it has none, and dgrad uses the
-    columnwise weights re-materialized in backward instead. Results must match a plain op with
-    the same weights.
+    Native weights provide only the layout for the current pass. BF16 weights
+    need quantization on both passes, including when dgrad uses a fresh gather.
     """
     torch.manual_seed(0)
     num_gemms, in_f, out_f, tokens_per_gemm = 2, 128, 128, 128
     dtype, device = torch.bfloat16, "cuda"
+    # The deprecated override forces both cases onto the same path.
+    monkeypatch.delenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", raising=False)
     recipe = MXFP8BlockScaling()
     expect_grouped_tensor_path = split_alignment % 128 == 0
     if (
@@ -260,15 +272,9 @@ def test_ops_grouped_linear_distributed_rowwise_mxfp8_weight(split_alignment):
         )
 
     op, reference = make_op(), make_op()
-    # Weights exactly representable in MXFP8, so both ops quantize them identically.
-    quantizer = te.MXFP8Quantizer(te.DType.kFloat8E4M3)
-    with torch.no_grad():
-        for i in range(num_gemms):
-            w = getattr(op, f"weight{i}")
-            w.copy_(quantizer(w).dequantize())
     reference.load_state_dict(op.state_dict())
 
-    leader = _make_fake_dist_leader(op, num_gemms, cls=_FakeDistWeightMXFP8)
+    leader = _make_fake_dist_leader(op, num_gemms, cls=weight_cls)
     for i in range(num_gemms):
         w = getattr(op, f"weight{i}")
         w.main_grad = torch.zeros((out_f, in_f), dtype=torch.float32, device=device)
@@ -282,6 +288,11 @@ def test_ops_grouped_linear_distributed_rowwise_mxfp8_weight(split_alignment):
 
     with te.autocast(enabled=True, recipe=recipe):
         out = op(x, split_sizes)
+    if reset_recipe:
+        # Reuse the op without FP8 before backward for the original MXFP8 graph.
+        with torch.no_grad():
+            op(x, split_sizes)
+        assert op.get_quantizer("forward", 1) is None
     out.backward(dy)
     with te.autocast(enabled=True, recipe=recipe):
         ref_out = reference(ref_x, split_sizes)

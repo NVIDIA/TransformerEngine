@@ -1061,12 +1061,20 @@ class GroupedLinear(BasicOperation):
             weights = materialize_weight_for_forward(weights)
         return weights
 
-    def _backward_weight_setup(self):
+    def _backward_weight_setup(self, ctx: OperationContext):
         """Return ``(origin_weights, is_dist_weight, dgrad_weights)``; dgrad weights are the
         re-materialized (all-gathered) weights when distributed, else ``None``."""
         origin_weights = self._get_weight_tensors()
         is_dist_weight = is_distributed_weight(origin_weights[0])
         dgrad_weights = materialize_weight_for_backward(origin_weights) if is_dist_weight else None
+        if ctx.dgrad_weight_quantizers is not None:
+            # Forward discards its rowwise copy. A high-precision all-gather needs
+            # a columnwise copy for dgrad. Native MXFP8 shards already have one.
+            for idx, weight in enumerate(dgrad_weights):
+                if not is_quantized_tensor(weight):
+                    quantizer = ctx.dgrad_weight_quantizers[idx].copy()
+                    quantizer.set_usage(rowwise=False, columnwise=True)
+                    dgrad_weights[idx] = quantizer(weight)
         return origin_weights, is_dist_weight, dgrad_weights
 
     def _is_distributed_weight(self) -> bool:
@@ -1222,6 +1230,7 @@ class GroupedLinear(BasicOperation):
             next_op_input_quantizer=next_op_input_quantizer,
             basic_op_kwargs=basic_op_kwargs,
             use_grouped_tensor_path=use_grouped_tensor_path,
+            weight_quantizers=weight_quantizers,
         )
 
         return out, [()]
@@ -1240,6 +1249,7 @@ class GroupedLinear(BasicOperation):
         next_op_input_quantizer: Optional[Quantizer],  # pylint: disable=unused-argument
         basic_op_kwargs: list[dict[str, Any]],  # pylint: disable=unused-argument
         use_grouped_tensor_path: bool,
+        weight_quantizers: Sequence[Optional[Quantizer]],
     ) -> None:
         """
         Save tensors and autograd metadata in context.
@@ -1286,6 +1296,14 @@ class GroupedLinear(BasicOperation):
         ctx.use_grouped_tensor_path = use_grouped_tensor_path
         ctx.with_quantized_compute = with_quantized_compute
         ctx.grad_output_quantizers = grad_output_quantizers
+        # A later forward can replace or clear the live op's quantizers before dgrad.
+        ctx.dgrad_weight_quantizers = None
+        if (
+            with_quantized_compute
+            and isinstance(grad_output_quantizers[0], MXFP8Quantizer)
+            and is_distributed_weight(weight_param)
+        ):
+            ctx.dgrad_weight_quantizers = weight_quantizers
         ctx.grad_input_quantizers = None
         # ``split_sizes``, offset metadata, and related tensors are routed
         # through ``save_for_backward`` (see ``_fuser_forward_split_quantize``
@@ -1633,7 +1651,7 @@ class GroupedLinear(BasicOperation):
     ]:
         num_groups = self.num_groups
         has_bias = self.has_bias
-        weights, is_dist_weight, dist_dgrad_weights = self._backward_weight_setup()
+        weights, is_dist_weight, dist_dgrad_weights = self._backward_weight_setup(ctx)
         device = weights[0].device
 
         # Saved tensors from forward pass. Layout:
@@ -1827,7 +1845,7 @@ class GroupedLinear(BasicOperation):
         """Graph-safe GroupedTensor backward path."""
         num_groups = self.num_groups
         has_bias = self.has_bias
-        weights, is_dist_weight, dist_dgrad_weights = self._backward_weight_setup()
+        weights, is_dist_weight, dist_dgrad_weights = self._backward_weight_setup(ctx)
         device = weights[0].device
         dtype = ctx.dtype
         with_quantized_compute = bool(getattr(ctx, "with_quantized_compute", False))
