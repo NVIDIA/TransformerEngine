@@ -51,6 +51,7 @@ import transformer_engine_torch as tex
 
 # Import utility functions
 from utils import (
+    check_weight_cache_graph,
     assert_close,
     assert_close_grads,
     assert_close_rms,
@@ -59,7 +60,9 @@ from utils import (
     MegatronTrainingHelper,
     nvfp4_variant_names,
     quantization_tols,
+    record_weight_preparations,
     reset_rng_states,
+    update_weight_values,
 )
 
 # Check for supported quantization schemes
@@ -536,6 +539,155 @@ class _InjectGrad(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):  # pylint: disable=arguments-differ
         return ctx.injected_grad, None
+
+
+@pytest.mark.parametrize(
+    "quantization,path,single_grouped_weight,quantized_weight",
+    [
+        (*case, primary)
+        for case in (
+            ("mxfp8", "split", False),
+            ("mxfp8", "grouped", False),
+            ("mxfp8", "grouped", True),
+            ("mxfp8", "fused", False),
+            ("mxfp8", "fused", True),
+            ("mxfp8", "fused_single", True),
+            ("nvfp4", "split", False),
+            ("nvfp4_rht", "grouped", False),
+            ("nvfp4_rht", "fused", False),
+            ("nvfp4_row_scaled", "split", False),
+            ("nvfp4_row_scaled", "grouped", True),
+        )
+        for primary in (False, True)
+    ]
+    # Only the primary-weight case avoids the unsupported tensor-scaled grouped cast.
+    + [("nvfp4_rht", "grouped", True, True)],
+)
+def test_grouped_weight_cache(
+    monkeypatch, quantization, path, single_grouped_weight, quantized_weight
+):
+    """Check cache lifetime, independent FC flags and caller-owned output buffers."""
+    # Let the requested split alignment select the grouped or split path.
+    monkeypatch.delenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", raising=False)
+    if quantization == "mxfp8" and not mxfp8_available:
+        pytest.skip(reason_for_no_mxfp8)
+    if quantization in nvfp4_variant_names and not nvfp4_available:
+        pytest.skip(reason_for_no_nvfp4)
+    # Exercise 1D weights on the split path and 2D weights with RHT activations.
+    recipe = (
+        make_recipe(quantization, disable_2d_quantization=False)
+        if quantization == "nvfp4_rht"
+        else make_recipe(quantization)
+    )
+    fused = path.startswith("fused")
+    # The dense one-expert FC2 supports rows that do not fill a grouped 128-row tile.
+    groups, hidden, ffn = (1, 192, 128) if path == "fused_single" else (2, 256, 256)
+    if fused and not GroupedMLP_CuTeGEMMGLU.is_supported():
+        pytest.skip(f"Fused {quantization} grouped MLP is unavailable")
+    if path == "grouped" and not is_op_fuser_grouped_tensor_path_supported(recipe, torch.bfloat16):
+        pytest.skip(f"Native grouped {quantization} GEMM is unavailable")
+
+    options = dict(device="cuda", dtype=torch.bfloat16)
+    linear_options = dict(
+        **options,
+        bias=False,
+        single_grouped_weight=single_grouped_weight,
+        split_alignment=32 if path == "split" else 256,
+    )
+    with te.quantized_model_init(enabled=quantized_weight, recipe=recipe):
+        fc1 = te.ops.GroupedLinear(groups, hidden, 2 * ffn if fused else hidden, **linear_options)
+        model = te.ops.Sequential(fc1)
+        if fused:
+            model.append(te.ops.ScaledSwiGLU(glu_interleave_size=32))
+            model.append(te.ops.GroupedLinear(groups, ffn, hidden, **linear_options))
+    splits = torch.full((groups,), 512 // groups, device="cuda", dtype=torch.int64)
+    x = torch.randn(512, hidden, **options, requires_grad=True)
+    probs = torch.rand(512, **options, requires_grad=True)
+    dy = torch.randn_like(x)
+    inputs = (x, probs) if fused else (x,)
+    extra = (splits, probs, splits) if fused else (splits,)
+    layers = (fc1, model[2]) if fused else (fc1,)
+
+    def forward(first, disable_last=False):
+        out = torch.empty_like(x)
+        kwargs = {OUTPUT_BUFFER_KEY: out}
+        if disable_last:
+            kwargs["is_first_microbatch"] = None
+        with te.autocast(recipe=recipe):
+            y = model(x, *extra, is_first_microbatch=first, op_kwargs={-1: kwargs})
+        assert y.data_ptr() == out.data_ptr()
+        assert ("is_first_microbatch" in kwargs) == disable_last
+        return y
+
+    def gradients(y):
+        return torch.autograd.grad(y, (*inputs, *model.parameters()), dy.clone())
+
+    weights = list(model.parameters())
+    # A single batched swizzle covers all discrete primary weights of one layer.
+    preparations = ["swizzle"] * len(layers) if quantized_weight else ["quantize"] * len(weights)
+    if path in ("grouped", "fused", "fused_single"):
+        check_weight_cache_graph(forward, gradients, weights, preparations)
+
+    expected = forward(None)
+    expected_grads = gradients(expected)
+    if quantization == "mxfp8" and path != "fused_single":
+        for layer in layers:
+            assert layer.get_quantizer("forward", 1).optimize_for_gemm is not quantized_weight
+    with record_weight_preparations(weights) as calls:
+        first = forward(True)
+        assert calls == preparations
+        if fused:
+            _assert_fused(model)
+        cached = [layer._weight_cache._value for layer in layers]
+        # Enter an offloaded region on a cache hit. Both the basic and fused
+        # operations must keep persistent weight operands out of saved-tensor offload.
+        from transformer_engine.pytorch.ops.basic import grouped_linear
+
+        offload_module = grouped_mlp_module if fused else grouped_linear
+        monkeypatch.setattr(offload_module, "is_cpu_offload_enabled", lambda: True)
+        second = forward(False)
+        assert calls == preparations
+    for layer, entry in zip(layers, cached):
+        assert entry is not None and layer._weight_cache._value is entry
+        operands = [entry] if single_grouped_weight else entry
+        assert all(w._with_gemm_swizzled_scales for w in operands)
+        for weight in operands:
+            # V2 marks the wrapper. V1 marks the underlying data tensors.
+            if not getattr(weight, "_TE_do_not_offload", False):
+                buffers = [t for t in weight.get_data_tensors() if t is not None]
+                assert buffers and all(getattr(t, "_TE_do_not_offload", False) for t in buffers)
+
+    # Per-op None invalidates just that op, even in a fused MLP.
+    third = forward(False, disable_last=True)
+    assert layers[-1]._weight_cache._value is None
+    if fused:
+        assert fc1._weight_cache._value is cached[0]
+    for y in (third, second, first):
+        torch.testing.assert_close(y, expected, rtol=0, atol=0)
+        torch.testing.assert_close(gradients(y), expected_grads, rtol=0, atol=0)
+
+    # A missing entry must be rebuilt, and a checkpoint must only contain compact scales.
+    forward(False)
+    assert layers[-1]._weight_cache._value is not None
+
+    update_weight_values(weights)
+    with record_weight_preparations(weights) as calls:
+        refreshed = forward(True)
+        assert calls == preparations
+        reused = forward(False)
+        assert calls == preparations
+    updated = forward(None)
+    assert not torch.equal(updated, expected)
+    updated_grads = gradients(updated)
+    for y in (refreshed, reused):
+        torch.testing.assert_close(y, updated, rtol=0, atol=0)
+        torch.testing.assert_close(gradients(y), updated_grads, rtol=0, atol=0)
+
+    forward(False)
+    state = model.state_dict()
+    assert not any(getattr(t, "_with_gemm_swizzled_scales", False) for t in state.values())
+    model.load_state_dict(state)
+    assert all(layer._weight_cache._value is None for layer in layers)
 
 
 class TestGroupedLinearOp:
@@ -4085,7 +4237,7 @@ class TestGroupedMLPFusedOp:
         try:
             with pytest.raises(NotImplementedError, match="single_grouped_weight=True"):
                 with te.autocast(enabled=True, recipe=recipe):
-                    module(x, split_sizes, probs, split_sizes)
+                    module(x, split_sizes, probs, split_sizes, is_first_microbatch=True)
         finally:
             grouped_mlp_module._cudnn_unfused_gemm_disabled.cache_clear()
 
@@ -5336,32 +5488,36 @@ def test_grouped_gemm_quant_cute_matches_mxfp8_quantized() -> None:
         device=device,
     )
     inputs = {
-        "a_tensor": torch.empty(1, total_m, k, dtype=torch.float8_e4m3fn, device=device).permute(
-            1, 2, 0
+        "a_tensor": (
+            torch.empty(1, total_m, k, dtype=torch.float8_e4m3fn, device=device).permute(1, 2, 0)
         ),
-        "b_tensor": torch.empty(num_groups, n, k, dtype=torch.float8_e4m3fn, device=device).permute(
-            1, 2, 0
+        "b_tensor": (
+            torch.empty(num_groups, n, k, dtype=torch.float8_e4m3fn, device=device).permute(1, 2, 0)
         ),
-        "sfa_tensor": torch.empty(
-            1,
-            total_m // 128,
-            k // 128,
-            32,
-            4,
-            4,
-            dtype=torch.float8_e8m0fnu,
-            device=device,
-        ).permute(3, 4, 1, 5, 2, 0),
-        "sfb_tensor": torch.empty(
-            num_groups,
-            n // 128,
-            k // 128,
-            32,
-            4,
-            4,
-            dtype=torch.float8_e8m0fnu,
-            device=device,
-        ).permute(3, 4, 1, 5, 2, 0),
+        "sfa_tensor": (
+            torch.empty(
+                1,
+                total_m // 128,
+                k // 128,
+                32,
+                4,
+                4,
+                dtype=torch.float8_e8m0fnu,
+                device=device,
+            ).permute(3, 4, 1, 5, 2, 0)
+        ),
+        "sfb_tensor": (
+            torch.empty(
+                num_groups,
+                n // 128,
+                k // 128,
+                32,
+                4,
+                4,
+                dtype=torch.float8_e8m0fnu,
+                device=device,
+            ).permute(3, 4, 1, 5, 2, 0)
+        ),
         "alpha_tensor": torch.empty(num_groups, dtype=torch.float32, device=device),
         "prob_tensor": torch.empty(total_m, 1, 1, dtype=torch.float32, device=device),
         "padded_offsets_tensor": padded_offsets,
