@@ -1917,46 +1917,57 @@ class TestMoeEpSequential(_EpTestCase):
     @_overlap_test
     def test_moe_overlap_distributed_weight(self):
         """FusedMoE supports distributed single_grouped_weight=True in BF16 and MXFP8
-        (both BF16 all-gather and native MXFP8 rowwise-fwd / columnwise-bwd all-gather) across
-        two steps without saving gathered weights."""
+        (BF16 and native MXFP8 rowwise-fwd/columnwise-bwd gather) across two steps."""
         from transformer_engine.pytorch.constants import DType
         from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
         from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
         import transformer_engine_torch as tex
 
-        class _FakeSingleGroupedDistWeight(GroupedTensor):
+        class _FakeDistWeight(GroupedTensor):
             is_distributed_weight = True
 
-            def _gathered(self, *, for_backward: bool):
+            @classmethod
+            def wrap(cls, fc_op, *, gather_quantized: bool):
+                num_gemms, shape = fc_op.num_groups, (fc_op.out_features, fc_op.in_features)
+                full = fc_op.weight.rowwise_data.view(num_gemms, *shape).detach().clone()
+                owned = max(1, num_gemms // 2)
+                shard = GroupedTensor.make_grouped_tensor_from_rowwise_data(
+                    num_tensors=owned, tensor_shape=shape,
+                    rowwise_data=full[:owned].clone().contiguous().view(-1), dtype=full.dtype,
+                )
+                p = torch.nn.Parameter(shard)
+                p.__class__ = cls
+                p._full, p._num_gemms, p._owned, p._shape = full, num_gemms, owned, shape
+                p.main_grad = torch.zeros(owned, *shape, dtype=torch.float32, device=full.device)
+                p.wgrad_scratch = torch.full_like(full, 1234.0, dtype=torch.float32)
+                p.calls = {"fwd": 0, "bwd": 0, "fin": 0}
+                p.grad_buffer_calls, p.finalized_ptrs = 0, []
+                p.grad_added_to_main_grad, p.gather_quantized = False, gather_quantized
+                fc_op._parameters["weight"] = p
+                return p
+
+            def _gathered(self, *, bwd: bool):
                 if self.gather_quantized:
-                    q = MXFP8Quantizer(
-                        DType.kFloat8E4M3, rowwise=not for_backward, columnwise=for_backward
-                    )
+                    q = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=not bwd, columnwise=bwd)
                     return tex.group_quantize(
-                        self._full_data.view(
-                            self._num_gemms * self._weight_shape[0], self._weight_shape[1]
-                        ),
-                        q,
-                        self._num_gemms,
-                        None,
+                        self._full.view(self._num_gemms * self._shape[0], self._shape[1]),
+                        q, self._num_gemms, None,
                     )
                 return GroupedTensor.make_grouped_tensor_from_rowwise_data(
-                    num_tensors=self._num_gemms,
-                    tensor_shape=self._weight_shape,
-                    rowwise_data=self._full_data.reshape(-1),
-                    dtype=self._full_data.dtype,
+                    num_tensors=self._num_gemms, tensor_shape=self._shape,
+                    rowwise_data=self._full.reshape(-1), dtype=self._full.dtype,
                 )
 
             def materialize_group_for_forward(self):
                 self.calls["fwd"] += 1
-                return self._gathered(for_backward=False)
+                return self._gathered(bwd=False)
 
             def materialize_group_for_backward(self):
                 self.calls["bwd"] += 1
-                return self._gathered(for_backward=True)
+                return self._gathered(bwd=True)
 
             def finalize_group_grads(self, wgrads, **kwargs):
-                self.calls["finalize"] += 1
+                self.calls["fin"] += 1
                 g = wgrads[0] if isinstance(wgrads, (list, tuple)) else wgrads
                 self.finalized_ptrs = [g.data_ptr()]
                 self.main_grad.add_(g[: self._owned].to(self.main_grad.dtype))
@@ -1967,45 +1978,9 @@ class TestMoeEpSequential(_EpTestCase):
                 self.grad_buffer_calls += 1
                 return self.wgrad_scratch
 
-        def _wrap_dist_weight(fc_op, num_gemms, *, gather_quantized: bool):
-            full_data = (
-                fc_op.weight.rowwise_data.view(num_gemms, fc_op.out_features, fc_op.in_features)
-                .detach()
-                .clone()
-            )
-            owned = max(1, num_gemms // 2)
-            shard_data = full_data[:owned].clone().contiguous()
-            shard = GroupedTensor.make_grouped_tensor_from_rowwise_data(
-                num_tensors=owned,
-                tensor_shape=(fc_op.out_features, fc_op.in_features),
-                rowwise_data=shard_data.view(-1),
-                dtype=shard_data.dtype,
-            )
-            param = torch.nn.Parameter(shard)
-            param.__class__ = _FakeSingleGroupedDistWeight
-            param._full_data = full_data
-            param._num_gemms = num_gemms
-            param._owned = owned
-            param._weight_shape = (fc_op.out_features, fc_op.in_features)
-            param.main_grad = torch.zeros(
-                (owned, fc_op.out_features, fc_op.in_features),
-                dtype=torch.float32,
-                device=full_data.device,
-            )
-            param.wgrad_scratch = torch.full_like(full_data, 1234.0, dtype=param.main_grad.dtype)
-            param.grad_buffer_calls = 0
-            param.grad_added_to_main_grad = False
-            param.calls = {"fwd": 0, "bwd": 0, "finalize": 0}
-            param.finalized_ptrs = []
-            param.gather_quantized = gather_quantized
-            fc_op._parameters["weight"] = param
-            return fc_op.weight
-
-        device = self.cfg.device
         cases = [(None, False)]
         if len(_overlap_recipes()) > 1:
-            mxfp8 = MXFP8BlockScaling()
-            cases += [(mxfp8, False), (mxfp8, True)]
+            cases += [(MXFP8BlockScaling(), False), (MXFP8BlockScaling(), True)]
 
         for recipe, gather_quantized in cases:
             with self.subTest(recipe=recipe, gather_quantized=gather_quantized):
@@ -2021,83 +1996,63 @@ class TestMoeEpSequential(_EpTestCase):
                         "SM 10.7 MXFP8 main_grad weight gradients need more than 256 rows"
                     )
 
-                buffer = self._make_buffer_from_config(config)
-                dist_ops = self._moe_ops(
-                    config, buffer, accumulate_into_main_grad=True, dtype=torch.bfloat16
-                )
-                ref_ops = self._moe_ops(
-                    config, buffer, accumulate_into_main_grad=True, dtype=torch.bfloat16
-                )
+                buf = self._make_buffer_from_config(config)
+                dist_ops = self._moe_ops(config, buf, accumulate_into_main_grad=True)
+                ref_ops = self._moe_ops(config, buf, accumulate_into_main_grad=True)
                 if recipe is not None:
                     self._scale_weights(dist_ops)
                 with torch.no_grad():
                     for d_fc, r_fc in ((dist_ops[1], ref_ops[1]), (dist_ops[3], ref_ops[3])):
                         r_fc.weight.rowwise_data.copy_(d_fc.weight.rowwise_data)
                         r_fc.weight.main_grad = torch.zeros(
-                            (d_fc.num_groups * d_fc.out_features, d_fc.in_features),
-                            dtype=torch.float32,
-                            device=device,
+                            d_fc.num_groups * d_fc.out_features, d_fc.in_features,
+                            dtype=torch.float32, device=self.cfg.device,
                         )
                         r_fc.weight.grad_added_to_main_grad = False
 
-                num_gemms = dist_ops[1].num_groups
                 leaders = [
-                    _wrap_dist_weight(dist_ops[1], num_gemms, gather_quantized=gather_quantized),
-                    _wrap_dist_weight(dist_ops[3], num_gemms, gather_quantized=gather_quantized),
+                    _FakeDistWeight.wrap(dist_ops[i], gather_quantized=gather_quantized)
+                    for i in (1, 3)
                 ]
-                calls = self._moe_calls(2)
+                dist_model, ref_model = te_ops.Sequential(*dist_ops), te_ops.Sequential(*ref_ops)
                 norm_rtol = 2e-2 if recipe is None else 1 / 32
 
-                dist_model = te_ops.Sequential(*dist_ops)
-                ref_model = te_ops.Sequential(*ref_ops)
-
-                for step, (tokens, topk_idx, w, grad_out) in enumerate(calls, start=1):
+                for step, (tokens, topk_idx, w, grad_out) in enumerate(self._moe_calls(2), 1):
                     if step == 2:
                         with torch.no_grad():
                             for leader, r_fc in zip(leaders, (ref_ops[1], ref_ops[3])):
-                                leader._full_data = (leader._full_data * 0.5).contiguous()
-                                r_fc.weight.rowwise_data.copy_(leader._full_data.reshape(-1))
+                                leader._full = (leader._full * 0.5).contiguous()
+                                r_fc.weight.rowwise_data.copy_(leader._full.reshape(-1))
 
-                    with self._moe_fusion(True), te.autocast(
-                        enabled=recipe is not None, recipe=recipe
-                    ):
-                        x = tokens.clone().requires_grad_(True)
-                        topk_w = w.clone().requires_grad_(True)
-                        y = dist_model(x, topk_idx, topk_w, topk_idx)
-                        y.backward(grad_out)
-
-                    with self._moe_fusion(False), te.autocast(
-                        enabled=recipe is not None, recipe=recipe
-                    ):
-                        x_ref = tokens.clone().requires_grad_(True)
-                        topk_w_ref = w.clone().requires_grad_(True)
-                        y_ref = ref_model(x_ref, topk_idx, topk_w_ref, topk_idx)
-                        y_ref.backward(grad_out)
-
+                    outs = []
+                    for model, fused in ((dist_model, True), (ref_model, False)):
+                        with self._moe_fusion(fused), te.autocast(
+                            enabled=recipe is not None, recipe=recipe
+                        ):
+                            x = tokens.clone().requires_grad_(True)
+                            tw = w.clone().requires_grad_(True)
+                            y = model(x, topk_idx, tw, topk_idx)
+                            y.backward(grad_out)
+                        self._assert_fusion(model, fused)
+                        outs.append((y.detach(), x.grad, tw.grad))
                     torch.cuda.synchronize()
-                    self._assert_fusion(dist_model, True)
-                    self._assert_fusion(ref_model, False)
 
                     for leader in leaders:
-                        self.assertEqual(leader.calls, {"fwd": step, "bwd": step, "finalize": step})
+                        self.assertEqual(leader.calls, {"fwd": step, "bwd": step, "fin": step})
                         self.assertEqual(leader.grad_buffer_calls, step)
                         self.assertEqual(leader.finalized_ptrs, [leader.wgrad_scratch.data_ptr()])
                         self.assertTrue(leader.grad_added_to_main_grad)
                         self.assertIsNone(leader.grad)
 
-                    for got, want in (
-                        (y.detach(), y_ref.detach()),
-                        (x.grad, x_ref.grad),
-                        (topk_w.grad, topk_w_ref.grad),
-                    ):
+                    for got, want in zip(*outs):
                         if recipe is None and UNFUSED_BF16_MLP_REFERENCE:
                             _assert_close_in_norm(got, want, rtol=norm_rtol)
                         else:
                             torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2)
                     for leader, r_fc in zip(leaders, (ref_ops[1], ref_ops[3])):
-                        ref_g = r_fc.weight.main_grad.view(
-                            num_gemms, r_fc.out_features, r_fc.in_features
-                        )[: leader._owned]
+                        ref_g = r_fc.weight.main_grad.view(leader._num_gemms, *leader._shape)[
+                            : leader._owned
+                        ]
                         if recipe is None and not UNFUSED_BF16_MLP_REFERENCE:
                             torch.testing.assert_close(
                                 leader.main_grad, ref_g, rtol=2e-2, atol=2e-2
