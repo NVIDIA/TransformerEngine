@@ -2716,13 +2716,15 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
   // Opt-in (NVTE_NVFP4_DEFERRED_SCALE): skip the separate amax pass. The fused RHT cast kernel
   // computes the amaxes itself and writes BF16 block scales; after the amax reduction, a small
   // kernel picks a power-of-two global scale and writes the E4M3 block scales.
-  const bool use_deferred_scale = transformer_engine::getenv<bool>("NVTE_NVFP4_DEFERRED_SCALE") &&
-                                  compute_amax && this->with_rht && this->with_post_rht_amax &&
-                                  eligible_for_rht_cast_fusion &&
-                                  !this->disable_second_level_scale && !row_scaled_nvfp4 &&
-                                  this->nvfp4_4over6_mode == kNVTENVFP44Over6Disabled &&
-                                  this->scale_dtype == DType::kFloat8E4M3 &&
-                                  !transformer_engine::getenv<bool>("NVTE_USE_FAST_MATH");
+  // SM120/SM121 use a different RHT cast kernel that does not support it.
+  const int deferred_sm_arch = transformer_engine::cuda::sm_arch();
+  const bool use_deferred_scale =
+      transformer_engine::getenv<bool>("NVTE_NVFP4_DEFERRED_SCALE") && deferred_sm_arch != 120 &&
+      deferred_sm_arch != 121 && compute_amax && this->with_rht && this->with_post_rht_amax &&
+      eligible_for_rht_cast_fusion && !this->disable_second_level_scale && !row_scaled_nvfp4 &&
+      this->nvfp4_4over6_mode == kNVTENVFP44Over6Disabled &&
+      this->scale_dtype == DType::kFloat8E4M3 &&
+      !transformer_engine::getenv<bool>("NVTE_USE_FAST_MATH");
 
   // Compute amax.
   if (!compute_amax || this->disable_second_level_scale || row_scaled_nvfp4 || use_deferred_scale) {

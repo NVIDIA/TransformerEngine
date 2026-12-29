@@ -1395,6 +1395,7 @@ void hadamard_transform_cast_fusion(const Tensor &input_, Tensor &output_,
   // 16-point columnwise RHT in registers, while leaving the SM100/110 UMMA/TMEM path below intact.
   const int sm_arch = transformer_engine::cuda::sm_arch(transformer_engine::cuda::current_device());
   if (sm_arch == 120 || sm_arch == 121) {
+    NVTE_CHECK(!deferred_scale, "Deferred NVFP4 scale is not supported on SM120/SM121.");
     Tensor noop;
     if (output_.columnwise_data.dptr != nullptr) {
       dispatch::nvfp4::quantize_transpose<true, true>(input_, &noop, &output_, &quant_config,
@@ -1527,7 +1528,10 @@ __device__ __forceinline__ float nvfp4_pow2_global_encode_scale(const float amax
   if (ldexpf(amax, k) > kMax) {
     --k;
   }
-  k = max(min(k, 126), -126);
+  // The stored amax, kMax * 2^-k, must stay finite because the GEMM uses it directly.
+  // kMax < 2^12, so k >= -115 keeps it below FLT_MAX. For an amax above about 1.1e38,
+  // the largest block scales then saturate at 448 instead of the amax overflowing.
+  k = max(min(k, 126), -115);
   *amax_pow2 = ldexpf(kMax, -k);
   return ldexpf(1.0f, k);
 }
