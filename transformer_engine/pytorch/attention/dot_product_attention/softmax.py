@@ -6,7 +6,9 @@
 
 # pylint: disable=unidiomatic-typecheck
 
+from collections import OrderedDict
 import os
+from threading import Lock
 from typing import Callable, Optional
 import torch
 from torch import nn
@@ -296,24 +298,64 @@ scaled_aligned_causal_masked_softmax_forward.register_autograd(
 )
 
 
-_default_causal_mask = {}
+# Bound both storage and metadata retained by the process-wide eager mask cache.
+_DEFAULT_CAUSAL_MASK_CACHE_BYTES = 256 * 1024**2
+_DEFAULT_CAUSAL_MASK_CACHE_ENTRIES = 64
+_default_causal_mask = OrderedDict()
+_default_causal_mask_lock = Lock()
 
 
-def _get_default_causal_mask(mask_type: str, sq: int, sk: int) -> torch.Tensor:
-    """Return the causal upper triangular mask for softmax input"""
+def _get_default_causal_mask(
+    mask_type: str, sq: int, sk: int, device: Optional[torch.device] = None
+) -> torch.Tensor:
+    """Return the causal upper triangular mask for softmax input."""
+    if device is None:
+        device = torch.device(te_device_type())
 
     def _get_mask():
         diagonal_offset = sk - sq + 1 if "bottom_right" in mask_type else 1
         return torch.triu(
-            torch.ones(sq, sk, dtype=torch.bool, device=te_device_type()), diagonal=diagonal_offset
+            torch.ones(sq, sk, dtype=torch.bool, device=device), diagonal=diagonal_offset
         )
 
-    if is_in_onnx_export_mode():
+    if is_in_onnx_export_mode() or torch.compiler.is_compiling() or device.type != "cuda":
         return _get_mask()
-    matrix_identifiers = (mask_type, sq, sk)
-    if matrix_identifiers not in _default_causal_mask:
-        _default_causal_mask[matrix_identifiers] = _get_mask()
-    return _default_causal_mask[matrix_identifiers]
+
+    if device.index is None:
+        device = torch.device(device.type, torch.cuda.current_device())
+    with torch.cuda.device(device):
+        # A captured graph must not depend on an evictable external tensor.
+        if torch.cuda.is_current_stream_capturing():
+            return _get_mask()
+        stream = torch.cuda.current_stream(device)
+
+    # Boolean masks occupy one byte per element. Do not evict smaller, reusable
+    # masks for a request that cannot fit in the cache.
+    mask_bytes = sq * sk
+    if mask_bytes > _DEFAULT_CAUSAL_MASK_CACHE_BYTES:
+        return _get_mask()
+
+    # Stream identity prevents an evicted tensor from being reused before work
+    # on a different stream has completed. Inference tensors cannot be saved for backward.
+    key = (mask_type, sq, sk, device, stream, torch.is_inference_mode_enabled())
+    with _default_causal_mask_lock:
+        mask = _default_causal_mask.get(key)
+        if mask is not None:
+            _default_causal_mask.move_to_end(key)
+            return mask
+
+        cached_bytes = sum(t.numel() * t.element_size() for t in _default_causal_mask.values())
+        while (
+            len(_default_causal_mask) >= _DEFAULT_CAUSAL_MASK_CACHE_ENTRIES
+            or cached_bytes + mask_bytes > _DEFAULT_CAUSAL_MASK_CACHE_BYTES
+        ):
+            _, evicted = _default_causal_mask.popitem(last=False)
+            cached_bytes -= evicted.numel() * evicted.element_size()
+            del evicted
+
+        mask = _get_mask()
+        _default_causal_mask[key] = mask
+        return mask
 
 
 class FusedScaleMaskSoftmax(nn.Module):
@@ -464,7 +506,9 @@ class FusedScaleMaskSoftmax(nn.Module):
 
         if self.attn_mask_type in ["causal", "causal_bottom_right"]:
             seq_len_q, seq_len_k = inp.size(2), inp.size(3)
-            causal_mask = _get_default_causal_mask(self.attn_mask_type, seq_len_q, seq_len_k)
+            causal_mask = _get_default_causal_mask(
+                self.attn_mask_type, seq_len_q, seq_len_k, inp.device
+            )
 
             if mask is None:
                 mask = causal_mask
