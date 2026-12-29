@@ -53,10 +53,11 @@ template <typename PARAM_T, typename GRAD_T, typename FULL_T, typename MOMENT_T,
 struct AdamFunctorMaster {
   static constexpr bool is_fp8_type = is_fp8<PARAM_T>::value;
 
+  template <typename Metadata>
   __device__ __forceinline__ void operator()(index_t chunk_size, volatile int *noop_gmem,
-                                             TensorListMetadata<5, is_fp8_type> &tl,  // NOLINT(*)
-                                             const float beta1, const float beta2,
-                                             const float beta1_correction,
+                                             Metadata &tl,  // NOLINT(*)
+                                             int tensor_loc, index_t chunk_idx, const float beta1,
+                                             const float beta2, const float beta1_correction,
                                              const float beta2_correction, const float epsilon,
                                              const float lr, adamMode_t mode, const float decay) {
     // I'd like this kernel to propagate infs/nans.
@@ -65,12 +66,9 @@ struct AdamFunctorMaster {
 
     FP8Data<is_fp8_type> fp8_data;
 
-    index_t tensor_loc = tl.block_to_tensor[blockIdx.x];
-
     // potentially use to pass in list of scalar
     // int tensor_num = tl.start_tensor_this_launch + tensor_loc;
 
-    index_t chunk_idx = tl.block_to_chunk[blockIdx.x];
     index_t n = tl.sizes[tensor_loc];
 
     GRAD_T *g = reinterpret_cast<GRAD_T *>(tl.addresses[0][tensor_loc]);
@@ -177,15 +175,13 @@ struct AdamFunctorMaster {
 
 template <typename GRAD_T, typename FULL_T, typename MOMENT_T, typename index_t>
 struct AdamFunctorMasterParamRemainder {
+  template <typename Metadata>
   __device__ __forceinline__ void operator()(index_t chunk_size, volatile int *noop_gmem,
-                                             TensorListMetadata<5> &tl,  // NOLINT(*)
-                                             const float beta1, const float beta2,
-                                             const float beta1_correction,
+                                             Metadata &tl,  // NOLINT(*)
+                                             int tensor_loc, index_t chunk_idx, const float beta1,
+                                             const float beta2, const float beta1_correction,
                                              const float beta2_correction, const float epsilon,
                                              const float lr, adamMode_t mode, const float decay) {
-    index_t tensor_loc = tl.block_to_tensor[blockIdx.x];
-
-    index_t chunk_idx = tl.block_to_chunk[blockIdx.x];
     index_t n = tl.sizes[tensor_loc];
 
     GRAD_T *g = reinterpret_cast<GRAD_T *>(tl.addresses[0][tensor_loc]);
@@ -293,22 +289,20 @@ struct AdamFunctorMasterParamRemainder {
 
 template <typename PARAM_T, typename GRAD_T, typename FULL_T, typename MOMENT_T, typename index_t>
 struct AdamFunctor {
+  template <typename Metadata>
   __device__ __forceinline__ void operator()(index_t chunk_size, volatile int *noop_gmem,
-                                             TensorListMetadata<4> &tl,  // NOLINT(*)
-                                             const float beta1, const float beta2,
-                                             const float beta1_correction,
+                                             Metadata &tl,  // NOLINT(*)
+                                             int tensor_loc, index_t chunk_idx, const float beta1,
+                                             const float beta2, const float beta1_correction,
                                              const float beta2_correction, const float epsilon,
                                              const float lr, adamMode_t mode, const float decay) {
     // I'd like this kernel to propagate infs/nans.
     // if(*noop_gmem == 1)
     //   return;
 
-    index_t tensor_loc = tl.block_to_tensor[blockIdx.x];
-
     // potentially use to pass in list of scalar
     // int tensor_num = tl.start_tensor_this_launch + tensor_loc;
 
-    index_t chunk_idx = tl.block_to_chunk[blockIdx.x];
     index_t n = tl.sizes[tensor_loc];
 
     GRAD_T *g = reinterpret_cast<GRAD_T *>(tl.addresses[0][tensor_loc]);
@@ -382,9 +376,11 @@ struct AdamFunctor {
 
 template <typename PARAM_T, typename GRAD_T, typename MOMENT_T, typename index_t>
 struct AdamCapturableFunctor {
+  template <typename Metadata>
   __device__ __forceinline__ void operator()(index_t chunk_size, volatile int *noop_gmem,
-                                             TensorListMetadata<4> &tl,  // NOLINT(*)
-                                             const float beta1, const float beta2, const int *step,
+                                             Metadata &tl,  // NOLINT(*)
+                                             int tensor_loc, index_t chunk_idx, const float beta1,
+                                             const float beta2, const int *step,
                                              const int bias_correction, const float epsilon,
                                              const float *lr_ptr, adamMode_t mode,
                                              const float decay, const float *inv_scale_ptr) {
@@ -410,12 +406,9 @@ struct AdamCapturableFunctor {
     const float inv_scale = *inv_scale_ptr;
     const bool write_unscaled_grads = inv_scale != 1.0f;
 
-    index_t tensor_loc = tl.block_to_tensor[blockIdx.x];
-
     // potentially use to pass in list of scalar
     // int tensor_num = tl.start_tensor_this_launch + tensor_loc;
 
-    index_t chunk_idx = tl.block_to_chunk[blockIdx.x];
     index_t n = tl.sizes[tensor_loc];
 
     GRAD_T *g = reinterpret_cast<GRAD_T *>(tl.addresses[0][tensor_loc]);
@@ -498,9 +491,11 @@ struct AdamCapturableFunctor {
 
 template <typename PARAM_T, typename GRAD_T, typename FULL_T, typename MOMENT_T, typename index_t>
 struct AdamCapturableMasterFunctor {
+  template <typename Metadata>
   __device__ __forceinline__ void operator()(index_t chunk_size, volatile int *noop_gmem,
-                                             TensorListMetadata<5> &tl,  // NOLINT(*)
-                                             const float beta1, const float beta2, const int *step,
+                                             Metadata &tl,  // NOLINT(*)
+                                             int tensor_loc, index_t chunk_idx, const float beta1,
+                                             const float beta2, const int *step,
                                              const int bias_correction, const float epsilon,
                                              const float *lr_ptr, adamMode_t mode,
                                              const float decay, const float *inv_scale_ptr) {
@@ -526,12 +521,9 @@ struct AdamCapturableMasterFunctor {
     const float inv_scale = *inv_scale_ptr;
     const bool write_unscaled_grads = inv_scale != 1.0f;
 
-    index_t tensor_loc = tl.block_to_tensor[blockIdx.x];
-
     // potentially use to pass in list of scalar
     // int tensor_num = tl.start_tensor_this_launch + tensor_loc;
 
-    index_t chunk_idx = tl.block_to_chunk[blockIdx.x];
     index_t n = tl.sizes[tensor_loc];
 
     GRAD_T *g = reinterpret_cast<GRAD_T *>(tl.addresses[0][tensor_loc]);
