@@ -8,6 +8,7 @@ import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
 
 from transformer_engine.pytorch.constants import TE_DType
+from transformer_engine.pytorch.cpp_extensions.gemm import get_cublas_workspace
 from transformer_engine.pytorch import (
     Float8BlockQuantizer,
     get_device_compute_capability,
@@ -143,8 +144,7 @@ def cublas_gemm_fp8_blockwise_case(
     )
 
     # Allocate cuBLAS workspace
-    workspace_size = 0
-    workspace = torch.empty(0, dtype=torch.uint8, device=device)
+    workspace = get_cublas_workspace(torch.cuda.current_device(), ub=False, grouped_gemm=False)
 
     transa = True if not w_columnwise else False
     transb = False if not x_columnwise else True
@@ -278,8 +278,7 @@ def cublas_gemm_test_constraint_enforced(
         bias = torch.randn((1, N), dtype=torch.bfloat16, device=device)
 
     # Allocate cuBLAS workspace
-    workspace_size = 0
-    workspace = torch.empty(0, dtype=torch.uint8, device=device)
+    workspace = get_cublas_workspace(torch.cuda.current_device(), ub=False, grouped_gemm=False)
 
     transa = True if not w_columnwise else False
     transb = False if not x_columnwise else True

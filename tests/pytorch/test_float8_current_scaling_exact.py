@@ -13,6 +13,7 @@ import transformer_engine_torch as tex
 from transformer_engine.common.recipe import Float8CurrentScaling
 from transformer_engine.pytorch.quantization import autocast, get_fp8_torch_dtype
 from transformer_engine.pytorch.constants import TE_DType
+from transformer_engine.pytorch.cpp_extensions.gemm import get_cublas_workspace
 from transformer_engine.pytorch.custom_recipes.gemm import MMParams
 from transformer_engine.pytorch.custom_recipes.reference_current_scaling import (
     CurrentScalingQuantizerRef,
@@ -859,6 +860,7 @@ class TestFP8CurrentScalingNativeVsRef:
 
         # Native TE GEMM
         # return type is out, bias_grad, gelu_input, extra_output
+        workspace = get_cublas_workspace(torch.cuda.current_device(), ub=False, grouped_gemm=False)
         y_native = tex.generic_gemm(
             qw_native,  # A
             True,  # transa (treat (N,K) as (K,N))
@@ -872,12 +874,23 @@ class TestFP8CurrentScalingNativeVsRef:
             False,  # use_gelu
             None,  # gelu_input
             False,  # use_grad
-            torch.empty(0, dtype=torch.uint8, device=device),
-            0,
+            workspace,
+            workspace.shape[0],
             accumulate,
         )[0]
 
-        torch.testing.assert_close(y_native, y_ref, atol=0.0, rtol=0.0)
+        if torch.cuda.get_device_capability() >= (10, 0):
+            # Blackwell FP8 tensor cores accumulate in full IEEE FP32.
+            atol, rtol = 0.0, 0.0
+        else:
+            # On Ada/Hopper with FAST_ACCUM=0, FP8 tensor cores accumulate in reduced
+            # precision before promoting to FP32. TE restricts cuBLASLt reduction schemes
+            # to COMPUTE_TYPE and fuses beta=1, whereas torch._scaled_mm leaves the mask
+            # unrestricted and adds out separately, so different split-K/promotion
+            # schedules can differ by a few FP22 ULPs.
+            atol, rtol = 2e-2, 1e-2
+
+        torch.testing.assert_close(y_native, y_ref, atol=atol, rtol=rtol)
 
 
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
