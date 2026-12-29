@@ -45,6 +45,55 @@ def test_scale_reordering_matches_graph(dim, columnwise):
     assert sorted(permutation) == list(range(len(tiled)))
 
 
+@pytest.mark.parametrize("dim", ((2, 3, 256, 64), (2, 3, 256, 192), (1, 2, 384, 320)))
+def test_columnwise_scale_layout_is_head_dim_tile_major(dim):
+    """Columnwise scales put 128-wide head-dim tiles outermost, as cuDNN's backward expects."""
+    batch, heads, seqlen, head_dim = dim
+    shape = (batch, heads, seqlen // 32, head_dim)
+    scale = np.arange(math.prod(shape), dtype=np.int64).reshape(shape)
+    padded, tiled, permutation = mxfp8.scale_reordering(shape, columnwise=True)
+    pad = tuple((0, target - size) for size, target in zip(shape, padded))
+    storage = np.pad(scale, pad, constant_values=-1).swapaxes(-2, -1)
+    storage = storage.reshape(tiled).transpose(permutation).reshape(-1)
+    s_tiles = padded[2] // 4
+    for b, h, s, d in np.ndindex(*shape):
+        tile = ((d // 128 * batch + b) * heads + h) * s_tiles + s // 4
+        offset = tile * 512 + (d % 32) * 16 + (d % 128 // 32) * 4 + s % 4
+        assert storage[offset] == scale[b, h, s, d]
+
+
+@pytest.mark.parametrize("num_gqa_groups", (4, 2))
+@pytest.mark.parametrize("head_dims", ((192, 128), (128, 128)))
+def test_mla_head_dimensions_fp8_backward(head_dims, num_gqa_groups, monkeypatch):
+    """MXFP8 backward is accurate for MLA head dims (d_qk 192, d_v 128)."""
+    _require_mxfp8()
+    monkeypatch.setenv("NVTE_FP8_DPA_BWD", "1")
+    dq, dv = head_dims
+    keys = jax.random.split(jax.random.PRNGKey(0), 4)
+    q = jax.random.normal(keys[0], (2, 256, 4, dq), jnp.float32).astype(jnp.bfloat16)
+    k = jax.random.normal(keys[1], (2, 256, num_gqa_groups, dq), jnp.float32).astype(q.dtype)
+    v = jax.random.normal(keys[2], (2, 256, num_gqa_groups, dv), jnp.float32).astype(q.dtype)
+    do = jax.random.normal(keys[3], (2, 256, 4, dv), jnp.float32)
+    inputs = (q, k, v)
+    scale = dq**-0.5
+
+    def mxfp8_loss(xs):
+        return (_attention(xs, scaling_factor=scale).astype(jnp.float32) * do).sum()
+
+    def reference_loss(xs):
+        xs = tuple(x.astype(jnp.float32) for x in xs)
+        return (_reference(xs, scaling_factor=scale) * do).sum()
+
+    actual = jax.jit(jax.grad(mxfp8_loss))(inputs)
+    expected = jax.jit(jax.grad(reference_loss))(inputs)
+    for name, grad, ref in zip(("dq", "dk", "dv"), actual, expected):
+        grad, ref = np.asarray(grad, np.float64), np.asarray(ref, np.float64)
+        for start in range(0, grad.shape[-1], 32):
+            g, r = grad[..., start : start + 32], ref[..., start : start + 32]
+            rel = float(np.linalg.norm(g - r) / np.linalg.norm(r))
+            assert rel < 0.15, f"{name} dims {start}-{start + 31}: relative L2 error {rel:.3f}"
+
+
 def test_quantization_directions():
     """Forward V contracts over sequence; backward Q/K need both directions."""
     assert mxfp8.quantization_direction() == ((True, False), (True, False), (False, True))

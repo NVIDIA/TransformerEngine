@@ -46,9 +46,11 @@ def shape_error(seqlen_q, seqlen_kv, head_dim_qk, head_dim_v):
 def scale_reordering(shape, columnwise=False):
     """Describe padding and the F8_128x4 permutation of logical BHSD scales.
 
-    Return the padded BHSD shape, the tiled reshape, and its permutation. The
-    frontend applies these operations to the scale tensor independently for
-    each batch and head, including for columnwise scales.
+    Return the padded BHSD shape, the tiled reshape, and its permutation.
+    Rowwise scales are swizzled independently for each batch and head.
+    Columnwise scales follow cuDNN's GEMM layout of the flattened
+    (B*H*S/32, D) scale matrix, with 128-wide head-dim tiles outermost; this
+    only differs from a per-head swizzle when D > 128 (e.g. MLA d_qk = 192).
     """
     batch, heads, rows, cols = shape
     if columnwise:
@@ -56,4 +58,5 @@ def scale_reordering(shape, columnwise=False):
     rows, cols = round_up(rows, 128), round_up(cols, 4)
     padded_shape = (batch, heads, cols, rows) if columnwise else (batch, heads, rows, cols)
     tiled_shape = (batch, heads, rows // 128, 4, 32, cols // 4, 4)
-    return padded_shape, tiled_shape, (0, 1, 2, 5, 4, 3, 6)
+    permutation = (2, 0, 1, 5, 4, 3, 6) if columnwise else (0, 1, 2, 5, 4, 3, 6)
+    return padded_shape, tiled_shape, permutation
