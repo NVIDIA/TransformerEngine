@@ -26,7 +26,9 @@ def dtype_tols(dtype, rtol=None, atol=None):
     elif dtype in [jnp.float16, "float16"]:
         return {"rtol": 1e-3, "atol": 1e-6}
     elif dtype in [jnp.bfloat16, "bfloat16"]:
-        return {"rtol": 1e-2, "atol": 1e-5}
+        # Allow 2-ULP (2/128 = 0.015625) BF16 double-rounding across chunked
+        # collective GEMM and DP all-reduce, matching PyTorch's BF16 default.
+        return {"rtol": 1.6e-2, "atol": 1e-5}
     elif dtype in [jnp.float8_e4m3fn, "float8_e4m3fn", jnp.float8_e5m2, "float8_e5m2"]:
         # FP8 quantization introduces ~1% error; match C++ getTolerances for fp8 types
         return {"rtol": 1e-2, "atol": 1e-2}

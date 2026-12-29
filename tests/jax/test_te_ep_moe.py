@@ -131,6 +131,7 @@ from transformer_engine.jax.flax import _MoEBlock as MoEBlock
 from transformer_engine.jax.moe import (
     RouterComputationInfo,
     RoutingMapInfo,
+    _is_cudnn_jax_fusion_supported,
     get_moe_recv_capacity_per_rank,
     moe,
     record_ep_bootstrap_signature_for_moe,
@@ -1599,9 +1600,7 @@ class TestTeEpMoeCudnnCutedslFusion:
             pytest.skip("requires the cuDNN fusion fixture parameter")
         from transformer_engine.jax import cpp_extensions as tex
 
-        available, reason = tex.grouped_gemm_glu_dependencies_available(
-            act_func="situglu" if activation_type == "situglu" else "swiglu"
-        )
+        available, reason = _is_cudnn_jax_fusion_supported(activation_type=activation_type)
         if not available:
             pytest.skip(reason)
 
@@ -1728,7 +1727,7 @@ class TestTeEpMoeCudnnCutedslFusion:
             pytest.skip("cuDNN grouped GEMM fusion is disabled")
         from transformer_engine.jax import cpp_extensions as tex
 
-        available, reason = tex.grouped_gemm_glu_dependencies_available()
+        available, reason = _is_cudnn_jax_fusion_supported()
         if not available:
             pytest.skip(reason)
 

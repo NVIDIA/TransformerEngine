@@ -54,15 +54,16 @@ def _get_logical_axes(collective_op):
 
 
 def _get_operand_sharding(mesh, collective_op):
-    input_axes, weight_axes, bias_axes, _ = _get_logical_axes(collective_op)
+    input_axes, weight_axes, bias_axes, output_axes = _get_logical_axes(collective_op)
     x_sharding = NamedSharding(mesh, PartitionSpec(*input_axes))
     weight_sharding = NamedSharding(mesh, PartitionSpec(*weight_axes))
     bias_sharding = NamedSharding(mesh, PartitionSpec(*bias_axes))
-    return x_sharding, weight_sharding, bias_sharding
+    output_sharding = NamedSharding(mesh, PartitionSpec(*output_axes))
+    return x_sharding, weight_sharding, bias_sharding, output_sharding
 
 
-def _mean_dense(
-    x, weight, bias, input_axes, weight_axes, output_axes, collective_op_set, quantizer_set
+def _loss_dense(
+    x, weight, bias, target, input_axes, weight_axes, output_axes, collective_op_set, quantizer_set
 ):
     output = dense(
         x,
@@ -75,14 +76,31 @@ def _mean_dense(
         collective_op_set=collective_op_set,
         quantizer_set=quantizer_set,
     )
-    return jnp.mean(output.astype(jnp.float32))
+    # The target makes the backward depend on the forward output. With a plain jnp.mean the
+    # output gradient is a constant, so XLA may run forward and backward collective GEMMs
+    # concurrently, and those sharing an internal communication buffer then corrupt each other.
+    # Mean over tokens, with a sum over the hidden dimension to keep gradients measurable.
+    return jnp.mean(
+        jnp.sum((output.astype(jnp.float32) - target.astype(jnp.float32)) ** 2, axis=-1)
+    )
 
 
 def _value_and_grad_dense(
-    x, weight, bias, input_axes, weight_axes, output_axes, collective_op_set, quantizer_set
+    x, weight, bias, target, input_axes, weight_axes, output_axes, collective_op_set, quantizer_set
 ):
-    return jax.jit(jax.value_and_grad(_mean_dense, (0, 1, 2)), static_argnums=(3, 4, 5, 6))(
-        x, weight, bias, input_axes, weight_axes, output_axes, collective_op_set, quantizer_set
+    return jax.jit(
+        jax.value_and_grad(_loss_dense, (0, 1, 2)),
+        static_argnums=(4, 5, 6, 7),
+    )(
+        x,
+        weight,
+        bias,
+        target,
+        input_axes,
+        weight_axes,
+        output_axes,
+        collective_op_set,
+        quantizer_set,
     )
 
 
@@ -94,7 +112,7 @@ def run_dense_grad_tests(args, mesh=None):
 
     # Create test data
     rng = jax.random.PRNGKey(0)
-    rng, x_rng, weight_rng, bias_rng = jax.random.split(rng, 4)
+    rng, x_rng, weight_rng, bias_rng, target_rng = jax.random.split(rng, 5)
     std = jnp.asarray(args.std, dtype=jnp.bfloat16)
     x = std * jax.random.normal(
         x_rng, (args.batch_size, args.seq_len, args.hidden_in), dtype=jnp.bfloat16
@@ -103,6 +121,9 @@ def run_dense_grad_tests(args, mesh=None):
         weight_rng, (args.hidden_in, args.hidden_out), dtype=jnp.bfloat16
     )
     bias = std * jax.random.normal(bias_rng, (args.hidden_out,), dtype=jnp.bfloat16)
+    target = std * jax.random.normal(
+        target_rng, (args.batch_size, args.seq_len, args.hidden_out), dtype=jnp.bfloat16
+    )
 
     collective_op = (
         CollectiveOp.ALL_GATHER
@@ -127,16 +148,20 @@ def run_dense_grad_tests(args, mesh=None):
         te_extended_axis_rules = te_flax.extend_logical_axis_rules(axis_rules)
         with flax.linen.logical_axis_rules(te_extended_axis_rules):
 
-            x_sharding, weight_sharding, bias_sharding = _get_operand_sharding(mesh, collective_op)
+            x_sharding, weight_sharding, bias_sharding, output_sharding = _get_operand_sharding(
+                mesh, collective_op
+            )
             x_sharded = jax.device_put(x, x_sharding)
             weight_sharded = jax.device_put(weight, weight_sharding)
             bias_sharded = jax.device_put(bias, bias_sharding)
+            target_sharded = jax.device_put(target, output_sharding)
 
             input_axes, weight_axes, _, output_axes = _get_logical_axes(collective_op)
             ref_output, ref_grads = _value_and_grad_dense(
                 x_sharded,
                 weight_sharded,
                 bias_sharded,
+                target_sharded,
                 input_axes,
                 weight_axes,
                 output_axes,
@@ -147,6 +172,7 @@ def run_dense_grad_tests(args, mesh=None):
                 x_sharded,
                 weight_sharded,
                 bias_sharded,
+                target_sharded,
                 input_axes,
                 weight_axes,
                 output_axes,
