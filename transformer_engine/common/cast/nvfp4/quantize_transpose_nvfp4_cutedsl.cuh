@@ -72,8 +72,10 @@ struct NVFP4QuantConfig {
     if (!entrypoint.has_value()) {
       return false;
     }
-    tvm::ffi::Any result = (*entrypoint)(tvm::ffi::String(fn_name), use_stochastic_rounding,
-                                         use_fast_math, row_scaled_nvfp4, return_transpose);
+    // The Philox round count is fixed for the build, so to_id() and to_key() leave it out.
+    tvm::ffi::Any result =
+        (*entrypoint)(tvm::ffi::String(fn_name), use_stochastic_rounding, use_fast_math,
+                      row_scaled_nvfp4, return_transpose, NVTE_BUILD_NUM_PHILOX_ROUNDS);
     return result.try_cast<bool>().value_or(false);
   }
 };

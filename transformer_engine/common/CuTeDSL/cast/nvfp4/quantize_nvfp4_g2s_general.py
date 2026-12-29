@@ -645,6 +645,7 @@ class NVFP4QuantizeGeneralG2SKernel(NVFP4QuantizeKernelBase):
                 seed=Uint64(mRngState[0]),
                 subsequence=Uint64(rng_sequence),
                 offset=Uint64(mRngState[1]),
+                num_rounds=cfg.NUM_PHILOX_ROUNDS,
             )
 
         # Main loop over tiles/stages in chunk

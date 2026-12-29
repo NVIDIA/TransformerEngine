@@ -36,7 +36,7 @@ from transformer_engine.common.CuTeDSL.utils_nvfp4 import (
     thread_tile,
 )
 from transformer_engine.common.CuTeDSL.philox_rng import (
-    BLOCK_PHILOX_FOLD_SUPPORTED,
+    BLOCK_PHILOX_FOLD_MIN_ROUNDS,
     block_philox_draws,
     columnwise_sub_hi,
     columnwise_sub_lo,
@@ -135,7 +135,10 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
             cfg.RETURN_TRANSPOSE
             and not cfg.ROW_SCALED_NVFP4
             and not cfg.USE_FAST_MATH
-            and (not cfg.USE_STOCHASTIC_ROUNDING or BLOCK_PHILOX_FOLD_SUPPORTED)
+            and (
+                not cfg.USE_STOCHASTIC_ROUNDING
+                or cfg.NUM_PHILOX_ROUNDS >= BLOCK_PHILOX_FOLD_MIN_ROUNDS
+            )
         )
 
     @staticmethod
@@ -520,7 +523,7 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
         if cutlass.const_expr(STOCHASTIC):
             rows = [Uint32(cX[(0, i),][0]) for i in range(ROWS)]
             for g in cutlass.range_constexpr(0, ROWS, 2):
-                draws = block_philox_draws([rows[g], rows[g + 1]], fold)
+                draws = block_philox_draws([rows[g], rows[g + 1]], fold, self.cfg.NUM_PHILOX_ROUNDS)
                 rnd[g] = draws[0]
                 rnd[g + 1] = draws[1]
         codes = [block_scale_code(v[i], S_enc_div6) for i in range(ROWS)]
@@ -581,6 +584,7 @@ class NVFP4QuantizeBidimensionalG2RKernel(NVFP4QuantizeKernelBase):
                         columnwise_sub_hi(row_block, Uint32(g + 1)),
                     ],
                     fold,
+                    self.cfg.NUM_PHILOX_ROUNDS,
                 )
                 rnd[g] = draws[0]
                 rnd[g + 1] = draws[1]

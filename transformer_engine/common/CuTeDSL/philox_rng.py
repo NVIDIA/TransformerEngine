@@ -4,14 +4,9 @@
 
 """Philox random-number generation for CuTeDSL kernels. Based on curanddx.hpp"""
 
-import os
-
 import cutlass
 from cutlass import cute
 from cutlass import Boolean, Uint32, Uint64
-
-# per envvars.rst
-NUM_PHILOX_ROUNDS = int(os.environ.get("NVTE_BUILD_NUM_PHILOX_ROUNDS", "10"))
 
 # per curanddx.hpp
 PHILOX_W32_0 = 0x9E3779B9
@@ -59,8 +54,9 @@ class PhiloxRng:
     core::get_rbits is a Python-side list rather than a device-side index.
     """
 
-    def __init__(self, seed: Uint64, subsequence: Uint64, offset: Uint64):
+    def __init__(self, seed: Uint64, subsequence: Uint64, offset: Uint64, num_rounds: int):
         self._key = (u64_lo32(seed), u64_hi32(seed))
+        self._num_rounds = num_rounds
         self._ctr_lo = offset
         self._ctr_hi = subsequence
         self._buf = []
@@ -75,7 +71,7 @@ class PhiloxRng:
             u64_hi32(self._ctr_hi),
         ]
         k0, k1 = self._key
-        for round_idx in range(NUM_PHILOX_ROUNDS):
+        for round_idx in range(self._num_rounds):
             if round_idx > 0:
                 k0 = k0 + Uint32(PHILOX_W32_0)
                 k1 = k1 + Uint32(PHILOX_W32_1)
@@ -110,7 +106,7 @@ class PhiloxRng:
 #    cancels round 0's own XOR.
 
 # make_block_philox_fold consumes rounds 0..2, so callers need a plain generator below 3 rounds.
-BLOCK_PHILOX_FOLD_SUPPORTED = NUM_PHILOX_ROUNDS >= 3
+BLOCK_PHILOX_FOLD_MIN_ROUNDS = 3
 
 
 # Subsequence of each output block, as (low word, logical high word). The low word is the
@@ -202,7 +198,7 @@ def make_block_philox_fold(state, sub_lo: Uint32):
 
 
 @cute.jit
-def block_philox_draws(logical_hi, fold):
+def block_philox_draws(logical_hi, fold, NUM_PHILOX_ROUNDS: cutlass.Constexpr[int]):
     """One draw per entry of `logical_hi` (the varying coordinate of a block sharing the fold's
     low word; the draw's subsequence high word is logical_hi ^ b), as a list of 4-word lists.
     The draws advance together, so the key schedule is paid once per batch."""

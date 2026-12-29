@@ -340,7 +340,9 @@ def _philox4x32(key, counter, rounds):
     return c
 
 
-def test_block_philox_matches_philox4x32():
+# NVTE_BUILD_NUM_PHILOX_ROUNDS values: the fewest the fold takes, a non-default one, the default.
+@pytest.mark.parametrize("num_rounds", [3, 7, 10])
+def test_block_philox_matches_philox4x32(num_rounds):
     """The g2r kernels' per-block draw is plain Philox4x32 of the counter
     {offset_lo, offset_hi, subsequence_lo, subsequence_hi} with key = seed, where
     subsequence_hi = logical_hi ^ hi(offset_lo * M0) ^ seed_hi (philox_rng.py)."""
@@ -349,9 +351,6 @@ def test_block_philox_matches_philox4x32():
     from cutlass import cute, Int32, Uint32, Uint64
     from cutlass.cute.runtime import from_dlpack
     from transformer_engine.common.CuTeDSL import philox_rng
-
-    if not philox_rng.BLOCK_PHILOX_FOLD_SUPPORTED:
-        pytest.skip("the per-block draw needs at least 3 Philox rounds")
 
     @cute.kernel
     def draw_kernel(mIn: cute.Tensor, mOut: cute.Tensor):
@@ -364,7 +363,7 @@ def test_block_philox_matches_philox4x32():
         fold = philox_rng.make_block_philox_fold(
             philox_rng.make_block_philox(seed, offset), word[4]
         )
-        draw = philox_rng.block_philox_draws([word[5]], fold)[0]
+        draw = philox_rng.block_philox_draws([word[5]], fold, num_rounds)[0]
         for i in cutlass.range_constexpr(4):
             mOut[t, i] = Int32(draw[i])
 
@@ -383,6 +382,6 @@ def test_block_philox_matches_philox4x32():
         seed_lo, seed_hi, offset_lo, offset_hi, sub_lo, logical_hi = row
         sub_hi = logical_hi ^ ((offset_lo * 0xD2511F53) >> 32) ^ seed_hi
         expected = _philox4x32(
-            (seed_lo, seed_hi), (offset_lo, offset_hi, sub_lo, sub_hi), philox_rng.NUM_PHILOX_ROUNDS
+            (seed_lo, seed_hi), (offset_lo, offset_hi, sub_lo, sub_hi), num_rounds
         )
         assert [w & 0xFFFFFFFF for w in out] == expected, f"draw for {row}"

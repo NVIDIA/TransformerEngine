@@ -57,6 +57,7 @@ class NVFP4QuantizeConfig:
         use_fast_math: bool,
         row_scaled_nvfp4: bool,
         return_transpose: bool,
+        num_philox_rounds: int,
     ):
         self.USE_STOCHASTIC_ROUNDING = use_stochastic_rounding
         self.USE_FAST_MATH = use_fast_math
@@ -64,13 +65,16 @@ class NVFP4QuantizeConfig:
             raise ValueError("row-scaled NVFP4 with a transposed output is not implemented")
         self.ROW_SCALED_NVFP4 = row_scaled_nvfp4
         self.RETURN_TRANSPOSE = return_transpose
+        # The build's NVTE_BUILD_NUM_PHILOX_ROUNDS, which the CUDA kernels round with too.
+        self.NUM_PHILOX_ROUNDS = num_philox_rounds
 
     def __str__(self):
         return (
             f"NVFP4QuantizeConfig(use_stochastic_rounding={self.USE_STOCHASTIC_ROUNDING}, "
             f"use_fast_math={self.USE_FAST_MATH}, "
             f"row_scaled_nvfp4={self.ROW_SCALED_NVFP4}, "
-            f"return_transpose={self.RETURN_TRANSPOSE})"
+            f"return_transpose={self.RETURN_TRANSPOSE}, "
+            f"num_philox_rounds={self.NUM_PHILOX_ROUNDS})"
         )
 
     __repr__ = __str__
@@ -274,6 +278,7 @@ def get_nvfp4_quantization_function(
     use_fast_math: bool,
     row_scaled_nvfp4: bool,
     return_transpose: bool,
+    num_philox_rounds: int,
 ) -> bool:
     """Compile the NVFP4 quantize kernel for this config and register it in the TVM-FFI global
     registry under EXACTLY `fn_name` (the key the C++ dispatcher built). Returns True if a kernel
@@ -301,6 +306,7 @@ def get_nvfp4_quantization_function(
             use_fast_math=use_fast_math,
             row_scaled_nvfp4=row_scaled_nvfp4,
             return_transpose=return_transpose,
+            num_philox_rounds=num_philox_rounds,
         )
     except ValueError as e:
         # The exception message states exactly why the config is unsupported. Surfacing it as a

@@ -31,7 +31,7 @@ from transformer_engine.common.CuTeDSL.utils_nvfp4 import (
     with_int32_row_stride,
 )
 from transformer_engine.common.CuTeDSL.philox_rng import (
-    BLOCK_PHILOX_FOLD_SUPPORTED,
+    BLOCK_PHILOX_FOLD_MIN_ROUNDS,
     block_philox_draws,
     make_block_philox,
     make_block_philox_fold,
@@ -88,7 +88,10 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
             not cfg.RETURN_TRANSPOSE
             and not cfg.ROW_SCALED_NVFP4
             and not cfg.USE_FAST_MATH
-            and (not cfg.USE_STOCHASTIC_ROUNDING or BLOCK_PHILOX_FOLD_SUPPORTED)
+            and (
+                not cfg.USE_STOCHASTIC_ROUNDING
+                or cfg.NUM_PHILOX_ROUNDS >= BLOCK_PHILOX_FOLD_MIN_ROUNDS
+            )
         )
 
     @staticmethod
@@ -296,7 +299,7 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
                 # the amax trees that stall on the loads.
                 rnd0 = None
                 if cutlass.const_expr(STOCHASTIC):
-                    rnd0 = block_philox_draws(rows[0:2], fold)
+                    rnd0 = block_philox_draws(rows[0:2], fold, self.cfg.NUM_PHILOX_ROUNDS)
                 # Every block's amax tree and scale byte resolve before any of them packs.
                 codes = [block_scale_code(v[i], S_enc_div6) for i in range(ROWS)]
                 if cutlass.const_expr(t == 0):
@@ -310,7 +313,9 @@ class NVFP4QuantizeRowwiseG2RKernel(NVFP4QuantizeKernelBase):
                         if cutlass.const_expr(g == 0):
                             rnd = rnd0
                         else:
-                            rnd = block_philox_draws(rows[g : g + 2], fold)
+                            rnd = block_philox_draws(
+                                rows[g : g + 2], fold, self.cfg.NUM_PHILOX_ROUNDS
+                            )
                     for i in cutlass.range_constexpr(g, g + 2):
                         if cutlass.const_expr(STOCHASTIC):
                             coeff = table[Int32(codes[i])]
